@@ -53,7 +53,13 @@ type q1ReceiveTransfer struct {
 }
 
 func q1TransferKey(r *pool.Message, remoteAddr net.Addr, tag []byte) string {
-	key := qTransferKey(r, remoteAddr, tag, false)
+	return qTransferKey(r, remoteAddr, tag, false)
+}
+
+// withOSCOREIdentity scopes a transfer key to the OSCORE identity that
+// authenticated r, so a request protected under another identity, or not
+// protected at all, cannot continue or resume that transfer.
+func withOSCOREIdentity(r *pool.Message, key string) string {
 	info, ok := oscore.RequestInfoFromContext(r.Context())
 	if !ok || !info.Protected {
 		return key
@@ -99,7 +105,7 @@ func qTransferKey(r *pool.Message, remoteAddr net.Addr, tag []byte, response boo
 		_, _ = h.Write(option.Value)
 	}
 	blocks.WriteExchangeKeyPart(h, tag)
-	return string(h.Sum(nil))
+	return withOSCOREIdentity(r, string(h.Sum(nil)))
 }
 
 func optionCount(r *pool.Message, id message.OptionID) int {

@@ -175,6 +175,9 @@ type sendingMessage struct {
 	completed   bool
 	requestCode codes.Code
 	endpoint    string
+	// identity is the OSCORE protection identity of the request this response
+	// answers. A continuation must present the same identity to resume it.
+	identity blockProtectionIdentity
 }
 
 // sendingMatch describes the request whose response is sent block-wise.
@@ -182,6 +185,7 @@ type sendingMatch struct {
 	key      uint64
 	code     codes.Code
 	endpoint string
+	identity blockProtectionIdentity
 }
 
 func newSendingMessage(msg *pool.Message) *sendingMessage {
@@ -399,8 +403,9 @@ func getRequestMatchingKeyWithObserve(r *pool.Message, remoteAddr net.Addr, incl
 }
 
 func getSendingMatch(r, response *pool.Message, requestCode codes.Code, remoteAddr net.Addr) sendingMatch {
+	identity := blockProtectionIdentityFor(r)
 	if remoteAddr == nil || (requestCode != codes.GET && !isBodyMethod(requestCode)) {
-		return sendingMatch{}
+		return sendingMatch{identity: identity}
 	}
 	matchKey := getRequestMatchingKey(r, remoteAddr)
 	if requestCode == codes.FETCH && isObserveResponse(response) {
@@ -408,7 +413,7 @@ func getSendingMatch(r, response *pool.Message, requestCode codes.Code, remoteAd
 		// the same way so a changed-token continuation finds its response.
 		matchKey = getRequestMatchingKeyWithObserve(r, remoteAddr, false)
 	}
-	return sendingMatch{key: matchKey, code: requestCode, endpoint: remoteAddr.String()}
+	return sendingMatch{key: matchKey, code: requestCode, endpoint: remoteAddr.String(), identity: identity}
 }
 
 func (b *BlockWise[C]) resolveBlock1ExchangeKey(r *pool.Message, remoteAddr net.Addr, exchangeKey uint64) (uint64, error) {
@@ -529,10 +534,10 @@ func mayResumeBlock2(r *pool.Message) bool {
 	return false
 }
 
-func matchesBlock2Request(sending *sendingMessage, requestKey, fetchObserveKey uint64, isFetch bool) bool {
+func matchesBlock2Request(sending *sendingMessage, requestKey, fetchObserveKey uint64, isFetch bool, identity blockProtectionIdentity) bool {
 	sending.mutex.Lock()
 	defer sending.mutex.Unlock()
-	if sending.Message == nil {
+	if sending.Message == nil || sending.identity != identity {
 		return false
 	}
 	return sending.matchingKey == requestKey ||
@@ -552,6 +557,7 @@ func (b *BlockWise[C]) resolveBlock2ExchangeKey(r *pool.Message, remoteAddr net.
 	if r.Code() == codes.FETCH {
 		fetchObserveKey = getRequestMatchingKeyWithObserve(r, remoteAddr, false)
 	}
+	identity := blockProtectionIdentityFor(r)
 	now := time.Now()
 	var matchingKey uint64
 	matches := 0
@@ -559,7 +565,7 @@ func (b *BlockWise[C]) resolveBlock2ExchangeKey(r *pool.Message, remoteAddr net.
 		if element.IsExpired(now) {
 			return true
 		}
-		if matchesBlock2Request(element.Data(), requestKey, fetchObserveKey, r.Code() == codes.FETCH) {
+		if matchesBlock2Request(element.Data(), requestKey, fetchObserveKey, r.Code() == codes.FETCH, identity) {
 			matchingKey = key
 			matches++
 		}
@@ -747,7 +753,11 @@ func wantsToBeReceived(r *pool.Message) bool {
 	return true
 }
 
-func (b *BlockWise[C]) getSendingMessageCode(token uint64) (codes.Code, bool) {
+// getSendingMessageCode reports the stored response of a transfer that identity
+// may continue. A request authenticated under another OSCORE identity, or none,
+// must not resume it, so its continuation regenerates the representation
+// (RFC 7959 section 2.4) instead of reading the stored body.
+func (b *BlockWise[C]) getSendingMessageCode(token uint64, identity blockProtectionIdentity) (codes.Code, bool) {
 	v := b.sendingMessagesCache.Load(token)
 	if v == nil {
 		return codes.Empty, false
@@ -755,7 +765,7 @@ func (b *BlockWise[C]) getSendingMessageCode(token uint64) (codes.Code, bool) {
 	sending := v.Data()
 	sending.mutex.Lock()
 	defer sending.mutex.Unlock()
-	if sending.Message == nil {
+	if sending.Message == nil || sending.identity != identity {
 		return codes.Empty, false
 	}
 	return sending.Code(), true
@@ -800,7 +810,7 @@ func (b *BlockWise[C]) Handle(w *responsewriter.ResponseWriter[C], r *pool.Messa
 		return
 	}
 
-	sendingMessageCode, sendingMessageExist := b.getSendingMessageCode(exchangeKey)
+	sendingMessageCode, sendingMessageExist := b.getSendingMessageCode(exchangeKey, blockProtectionIdentityFor(r))
 	if !sendingMessageExist || wantsToBeReceived(r) {
 		err = b.handleReceivedMessage(w, r, maxSZX, maxMessageSize, remoteAddr, exchangeKey, next)
 		if err != nil {
@@ -1085,6 +1095,7 @@ func (b *BlockWise[C]) startSendingMessage(w *responsewriter.ResponseWriter[C], 
 	sending.matchingKey = match.key
 	sending.requestCode = match.code
 	sending.endpoint = match.endpoint
+	sending.identity = match.identity
 	el, loaded := b.sendingMessagesCache.LoadOrStore(exchangeKey, cache.NewElement(sending, expire, nil))
 	if loaded {
 		defer b.cc.ReleaseMessage(originalSendingMessage)
