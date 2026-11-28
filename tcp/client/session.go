@@ -412,7 +412,7 @@ func (s *Session) shouldDropRequest(cc *Conn, req *pool.Message, requestSize int
 }
 
 func (s *Session) handleReceivedRequest(cc *Conn, req *pool.Message, requestSize int) (bool, error) {
-	if req.Code() >= codes.GET && req.Code() <= codes.IPATCH {
+	if codes.IsRequestClassCode(req.Code()) {
 		if err := cc.unprotectIncomingRequest(req); err != nil {
 			if responseErr := cc.respondToOSCOREProcessingError(req, err); responseErr != nil {
 				s.errors(responseErr)
