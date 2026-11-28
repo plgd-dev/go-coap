@@ -110,7 +110,7 @@ func (cc *Conn) protectOutgoingRequest(req *pool.Message) (*pool.Message, func(b
 		}
 		return req, nil, nil
 	}
-	if req.Code() < codes.GET || req.Code() > codes.IPATCH {
+	if !codes.IsRequestClassCode(req.Code()) {
 		return req, nil, nil
 	}
 	return cc.protectRequestMessage(req)
@@ -471,7 +471,7 @@ func qBlockResponseHasMore(options message.Options) bool {
 
 func (cc *Conn) processIncomingOSCORERequest(req *pool.Message, datagram []byte) (bool, error) {
 	if cc.oscoreProcessor == nil ||
-		!req.HasOption(message.OSCORE) && (req.Code() < codes.GET || req.Code() > codes.IPATCH) {
+		!req.HasOption(message.OSCORE) && !codes.IsRequestClassCode(req.Code()) {
 		return false, nil
 	}
 	digest := sha256.Sum256(datagram)
