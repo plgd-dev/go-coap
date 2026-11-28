@@ -155,7 +155,7 @@ func CloneOptions(options message.Options) message.Options {
 }
 
 func isRequestCode(code codes.Code) bool {
-	return code >= codes.GET && code <= codes.IPATCH
+	return codes.IsRequestClassCode(code)
 }
 
 // IsResponseCode reports whether code is a CoAP response code.

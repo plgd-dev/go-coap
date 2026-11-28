@@ -311,7 +311,7 @@ func (cc *Conn) do(req *pool.Message) (*pool.Message, error) {
 }
 
 func (cc *Conn) writeMessage(req *pool.Message) error {
-	if cc.oscoreProcessor != nil && req.Code() >= codes.GET && req.Code() <= codes.IPATCH {
+	if cc.oscoreProcessor != nil && codes.IsRequestClassCode(req.Code()) {
 		return cc.writeProtectedRequest(req)
 	}
 	if cc.oscoreProcessor != nil && req.Code() >= codes.Created && req.Code() < 192 {
@@ -986,7 +986,7 @@ func (cc *Conn) ProcessReceivedMessageWithHandler(req *pool.Message, handler Han
 	}
 	var err error
 	if cc.oscoreProcessor != nil && !hasRequestBinding &&
-		w.Message().Code() >= codes.GET && w.Message().Code() <= codes.IPATCH {
+		codes.IsRequestClassCode(w.Message().Code()) {
 		err = cc.writeMessage(w.Message())
 	} else {
 		err = cc.Session().WriteMessage(w.Message())
