@@ -402,8 +402,10 @@ func getRequestMatchingKeyWithObserve(r *pool.Message, remoteAddr net.Addr, incl
 	return h.Sum64()
 }
 
-func getSendingMatch(r, response *pool.Message, requestCode codes.Code, remoteAddr net.Addr) sendingMatch {
-	identity := blockProtectionIdentityFor(r)
+// getSendingMatch describes the request whose response is stored for block-wise
+// sending. identity is passed in rather than read from r, because the handler
+// may already own r by the time the match is built.
+func getSendingMatch(r, response *pool.Message, requestCode codes.Code, remoteAddr net.Addr, identity blockProtectionIdentity) sendingMatch {
 	if remoteAddr == nil || (requestCode != codes.GET && !isBodyMethod(requestCode)) {
 		return sendingMatch{identity: identity}
 	}
@@ -810,9 +812,12 @@ func (b *BlockWise[C]) Handle(w *responsewriter.ResponseWriter[C], r *pool.Messa
 		return
 	}
 
-	sendingMessageCode, sendingMessageExist := b.getSendingMessageCode(exchangeKey, blockProtectionIdentityFor(r))
+	// Read the protection identity while the request is still owned here: next()
+	// may transfer ownership of r to the handler or to a waiting requester.
+	identity := blockProtectionIdentityFor(r)
+	sendingMessageCode, sendingMessageExist := b.getSendingMessageCode(exchangeKey, identity)
 	if !sendingMessageExist || wantsToBeReceived(r) {
-		err = b.handleReceivedMessage(w, r, maxSZX, maxMessageSize, remoteAddr, exchangeKey, next)
+		err = b.handleReceivedMessage(w, r, maxSZX, maxMessageSize, remoteAddr, exchangeKey, identity, next)
 		if err != nil {
 			if isUnpairedConfirmableResponse(r, err) {
 				next(w, r)
@@ -864,7 +869,7 @@ func handleBlock2Request[C Client](w *responsewriter.ResponseWriter[C], r *pool.
 	return startBlock
 }
 
-func (b *BlockWise[C]) handleReceivedMessage(w *responsewriter.ResponseWriter[C], r *pool.Message, maxSZX SZX, maxMessageSize uint32, remoteAddr net.Addr, exchangeKey uint64, next func(w *responsewriter.ResponseWriter[C], r *pool.Message)) error {
+func (b *BlockWise[C]) handleReceivedMessage(w *responsewriter.ResponseWriter[C], r *pool.Message, maxSZX SZX, maxMessageSize uint32, remoteAddr net.Addr, exchangeKey uint64, identity blockProtectionIdentity, next func(w *responsewriter.ResponseWriter[C], r *pool.Message)) error {
 	startSendingMessageBlock, err := EncodeBlockOption(maxSZX, 0, true)
 	if err != nil {
 		return fmt.Errorf("cannot encode start sending message block option(%v,%v,%v): %w", maxSZX, 0, true, err)
@@ -897,7 +902,7 @@ func (b *BlockWise[C]) handleReceivedMessage(w *responsewriter.ResponseWriter[C]
 			return errP
 		}
 	}
-	match := getSendingMatch(r, w.Message(), receivedCode, remoteAddr)
+	match := getSendingMatch(r, w.Message(), receivedCode, remoteAddr, identity)
 	if receivedCode == codes.GET && isObserveResponse(w.Message()) && match.endpoint != "" {
 		matchingKey := getRequestMatchingKeyWithObserve(r, remoteAddr, false)
 		b.invalidateObservationTransfers(match.endpoint, &matchingKey, false)
@@ -1102,6 +1107,13 @@ func (b *BlockWise[C]) startSendingMessage(w *responsewriter.ResponseWriter[C], 
 		existing := el.Data()
 		existing.mutex.Lock()
 		defer existing.mutex.Unlock()
+		if existing.identity != match.identity {
+			// The transfer stored under this key answers a request of another
+			// OSCORE identity, so it must neither be replaced nor resumed. The
+			// response already in w is a freshly generated representation
+			// (RFC 7959 section 2.4); send it without storing the transfer.
+			return nil
+		}
 		return fmt.Errorf("cannot add message (%v) to sending message cache: message(%v) with token(%v) already exist", originalSendingMessage, existing.Message, sendingMessage.Token())
 	}
 	return nil

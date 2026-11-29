@@ -100,7 +100,53 @@ func TestBlock2ContinuationKeepsOSCOREIdentity(t *testing.T) {
 			}
 			require.Len(t, served, 2, "continuation read the stored response of another identity")
 			require.Equal(t, tt.info != nil, served[1].Protected)
+			// The mismatched request gets the block of a representation
+			// generated for it (RFC 7959 section 2.4), not an error and not a
+			// block of the stored body.
+			require.Equal(t, codes.Content, second.code)
+			require.Equal(t, bytes.Repeat([]byte{2}, testBlock1Size), second.payload)
 			require.NotEqual(t, bytes.Repeat([]byte{1}, testBlock1Size), second.payload)
+
+			// The transfer of the original identity survives untouched.
+			resumed := r.getWithRequestInfo(message.Token{0x01}, encode(1), &clientA, h)
+			require.Equal(t, codes.Content, resumed.code)
+			require.Equal(t, bytes.Repeat([]byte{1}, testBlock1Size), resumed.payload)
+			require.Len(t, served, 2)
 		})
 	}
+}
+
+// TestBlock2IdentityReadBeforeHandlerOwnsRequest checks that the protection
+// identity stored with a transfer is read from the request before the handler
+// runs. A handler may release and reuse the request it was given, so anything
+// read from it afterwards can belong to an unrelated message.
+func TestBlock2IdentityReadBeforeHandlerOwnsRequest(t *testing.T) {
+	clientA := oscore.RequestInfo{Protected: true, RecipientID: []byte("client-a")}
+	clientB := oscore.RequestInfo{Protected: true, RecipientID: []byte("client-b")}
+
+	block1, err := EncodeBlockOption(SZX1024, 1, false)
+	require.NoError(t, err)
+	const size = 2 * testBlock1Size
+
+	r := newBlock1Receiver(t, time.Minute)
+	calls := 0
+	h := func(w *responsewriter.ResponseWriter[*testClient], req *pool.Message) {
+		calls++
+		body := bytes.Repeat([]byte{byte(calls)}, size)
+		require.NoError(t, w.SetResponse(codes.Content, message.TextPlain, bytes.NewReader(body)))
+		// The handler takes over the request: a reused message can carry the
+		// identity of another exchange by the time the match is built.
+		req.SetContext(oscore.ContextWithRequestInfo(req.Context(), clientB))
+	}
+
+	first := r.getWithRequestInfo(message.Token{0x01}, nil, &clientA, h)
+	require.Equal(t, codes.Content, first.code)
+	require.Equal(t, bytes.Repeat([]byte{1}, testBlock1Size), first.payload)
+	require.Equal(t, 1, calls)
+
+	// client-a sent the request, so client-a may resume it.
+	second := r.getWithRequestInfo(message.Token{0x01}, &block1, &clientA, h)
+	require.Equal(t, codes.Content, second.code)
+	require.Equal(t, bytes.Repeat([]byte{1}, testBlock1Size), second.payload)
+	require.Equal(t, 1, calls, "transfer was stored under the identity of the reused request")
 }
