@@ -10,6 +10,7 @@ import (
 	"github.com/plgd-dev/go-coap/v3/message/pool"
 	"github.com/plgd-dev/go-coap/v3/net/oscore"
 	"github.com/plgd-dev/go-coap/v3/net/responsewriter"
+	"github.com/plgd-dev/go-coap/v3/pkg/cache"
 	"github.com/stretchr/testify/require"
 )
 
@@ -149,4 +150,63 @@ func TestBlock2IdentityReadBeforeHandlerOwnsRequest(t *testing.T) {
 	require.Equal(t, codes.Content, second.code)
 	require.Equal(t, bytes.Repeat([]byte{1}, testBlock1Size), second.payload)
 	require.Equal(t, 1, calls, "transfer was stored under the identity of the reused request")
+}
+
+// TestBlock2ContinuationRechecksIdentityAfterReload models the window between
+// the identity check in Handle and the cache load in continueSendingMessage.
+// The exchange key carries no identity, so a transfer of another identity can
+// take that key in between; the body must only be read from an entry whose
+// identity still matches.
+func TestBlock2ContinuationRechecksIdentityAfterReload(t *testing.T) {
+	clientA := oscore.RequestInfo{Protected: true, RecipientID: []byte("client-a")}
+	clientB := oscore.RequestInfo{Protected: true, RecipientID: []byte("client-b")}
+
+	for _, tt := range []struct {
+		name string
+		info *oscore.RequestInfo
+	}{
+		{name: "other identity", info: &clientB},
+		{name: "plaintext", info: nil},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cli := newTestClient()
+			b := New(cli, time.Hour, func(error) {}, nil)
+			token := message.Token{0x01}
+			secret := bytes.Repeat([]byte{0xAA}, 2*testBlock1Size)
+
+			// The entry client-a stored after its request was authenticated.
+			stored := cli.AcquireMessage(t.Context())
+			defer cli.ReleaseMessage(stored)
+			stored.SetCode(codes.Content)
+			stored.SetToken(token)
+			stored.SetBody(bytes.NewReader(secret))
+			sending := newSendingMessage(stored)
+			sending.identity = blockProtectionIdentityFor(requestWithInfo(t, cli, token, &clientA))
+			b.sendingMessagesCache.LoadOrStore(token.Hash(), cache.NewElement(sending, time.Now().Add(time.Hour), nil))
+
+			block, err := EncodeBlockOption(SZX1024, 1, false)
+			require.NoError(t, err)
+			r := requestWithInfo(t, cli, token, tt.info)
+			defer cli.ReleaseMessage(r)
+			r.SetOptionUint32(message.Block2, block)
+
+			w := responsewriter.New(cli.AcquireMessage(t.Context()), cli)
+			defer func() { cli.ReleaseMessage(w.Message()) }()
+			_, _, err = b.continueSendingMessage(w, r, SZX1024, 64*1024, codes.Content,
+				token.Hash(), blockProtectionIdentityFor(r))
+			require.ErrorIs(t, err, ErrBlock2TransferIdentityMismatch)
+			require.Nil(t, w.Message().Body(), "continuation read the body of another identity")
+		})
+	}
+}
+
+func requestWithInfo(t *testing.T, cli *testClient, token message.Token, info *oscore.RequestInfo) *pool.Message {
+	t.Helper()
+	r := cli.AcquireMessage(t.Context())
+	r.SetCode(codes.GET)
+	r.SetToken(token)
+	if info != nil {
+		r.SetContext(oscore.ContextWithRequestInfo(r.Context(), *info))
+	}
+	return r
 }
