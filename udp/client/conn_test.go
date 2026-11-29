@@ -1736,9 +1736,20 @@ func TestConnObserveNotificationRejectedByReset(t *testing.T) {
 
 // TestConnUnmatchedResponseIsNotAnswered checks that a response matching no request is
 // rejected with Reset when confirmable and ignored otherwise (RFC 7252 section 5.3.2).
-// Answering it with the handler's 4.04 let one spoofed datagram start an endless
-// CON/ACK loop between two servers.
+// Answering it with the handler's reply let one spoofed datagram start an endless
+// CON/ACK loop between two servers. Both a handler that answers with 4.04 and one that
+// answers with an Empty message are covered, because an Empty reply to an unmatched NON
+// is answered with 4.04 by the default handler and loops just as well.
 func TestConnUnmatchedResponseIsNotAnswered(t *testing.T) {
+	t.Run("NotFound handler", func(t *testing.T) {
+		testConnUnmatchedResponseIsNotAnswered(t, codes.NotFound)
+	})
+	t.Run("Empty handler", func(t *testing.T) {
+		testConnUnmatchedResponseIsNotAnswered(t, codes.Empty)
+	})
+}
+
+func testConnUnmatchedResponseIsNotAnswered(t *testing.T, handlerCode codes.Code) {
 	l, err := coapNet.NewListenUDP("udp", "")
 	require.NoError(t, err)
 	defer func() {
@@ -1748,7 +1759,9 @@ func TestConnUnmatchedResponseIsNotAnswered(t *testing.T) {
 	var wg sync.WaitGroup
 	defer wg.Wait()
 
-	s := udp.NewServer()
+	s := udp.NewServer(options.WithHandlerFunc(func(w *responsewriter.ResponseWriter[*client.Conn], _ *pool.Message) {
+		w.Message().SetCode(handlerCode)
+	}))
 	defer s.Stop()
 
 	wg.Add(1)
@@ -1830,6 +1843,6 @@ func TestConnUnmatchedResponseIsNotAnswered(t *testing.T) {
 	resp := exchange(message.Message{Code: codes.GET, Token: []byte{0x02}, MessageID: 0x1238, Type: message.Confirmable})
 	require.NotNil(t, resp)
 	require.Equal(t, message.Acknowledgement, resp.Type())
-	require.Equal(t, codes.NotFound, resp.Code())
+	require.Equal(t, handlerCode, resp.Code())
 	require.Equal(t, int32(0x1238), resp.MessageID())
 }

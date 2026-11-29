@@ -1567,6 +1567,23 @@ func isResponseToNonRequest(reqCode codes.Code, w *responsewriter.ResponseWriter
 	return w.Message().IsModified() && !isRequestClassCode(reqCode) && !isRequestClassCode(w.Message().Code())
 }
 
+// rejectResponseToNonRequest applies RFC 7252 section 5.3.2 to a handler reply addressed to a
+// message that is not a request: a confirmable one is rejected with an empty Reset and anything
+// else is dropped. Answering it with another response, even an Empty one, lets a single spoofed
+// datagram start an endless loop between two endpoints.
+func rejectResponseToNonRequest(reqType message.Type, reqMessageID int32, w *responsewriter.ResponseWriter[*Conn]) {
+	if reqType != message.Confirmable {
+		w.Message().SetModified(false)
+		return
+	}
+	w.Message().ResetOptionsTo(nil)
+	w.Message().SetBody(nil)
+	w.Message().SetToken(nil)
+	w.Message().SetCode(codes.Empty)
+	w.Message().SetType(message.Reset)
+	w.Message().SetMessageID(reqMessageID)
+}
+
 func (cc *Conn) processResponse(
 	reqType message.Type,
 	reqCode codes.Code,
@@ -1588,6 +1605,10 @@ func (cc *Conn) processResponse(
 			w.Message().SetMessageID(reqMessageID)
 			return nil
 		}
+		if isResponseToNonRequest(reqCode, w) {
+			rejectResponseToNonRequest(reqType, reqMessageID, w)
+			return nil
+		}
 		if reqType == message.Confirmable {
 			w.Message().SetType(message.Acknowledgement)
 			w.Message().SetMessageID(reqMessageID)
@@ -1606,19 +1627,7 @@ func (cc *Conn) processResponse(
 		// CON requests can be acknowledged while a separate response is pending.
 		return cc.cacheResponseIfRequested(true, reqMessageID, "cannot cache response", w.Message())
 	case isResponseToNonRequest(reqCode, w):
-		// RFC 7252 section 5.3.2: a response that matches no request is rejected with
-		// Reset when confirmable and silently ignored otherwise. Answering it with another
-		// response lets one spoofed datagram start an endless loop between two endpoints.
-		if reqType != message.Confirmable {
-			w.Message().SetModified(false)
-			return nil
-		}
-		w.Message().ResetOptionsTo(nil)
-		w.Message().SetBody(nil)
-		w.Message().SetToken(nil)
-		w.Message().SetCode(codes.Empty)
-		w.Message().SetType(message.Reset)
-		w.Message().SetMessageID(reqMessageID)
+		rejectResponseToNonRequest(reqType, reqMessageID, w)
 		return nil
 	case isQNonResponse(reqType, qResponse, w.Message()):
 		w.Message().SetType(message.NonConfirmable)
