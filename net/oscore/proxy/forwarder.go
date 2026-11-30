@@ -25,7 +25,12 @@ var (
 	ErrRateLimited            = errors.New("OSCORE proxy request rate limited")
 	ErrUnsupportedOperation   = errors.New("unsupported OSCORE proxy operation")
 	ErrInvalidForwarderConfig = errors.New("invalid OSCORE proxy forwarder configuration")
+	ErrHopLimitReached        = errors.New("OSCORE proxy hop limit reached")
 )
+
+// defaultInitialHopLimit is the initial Hop-Limit RFC 8768 section 3 mandates
+// when no value is explicitly configured.
+const defaultInitialHopLimit = 16
 
 // RoundTripper sends a CoAP request to the selected target and returns its
 // response. Implementations should use a fresh transport connection per
@@ -147,6 +152,10 @@ type Forwarder struct {
 	// metadata.
 	RateLimit func(context.Context, net.Addr, oscore.ProxyTarget) bool
 	OnError   func(error)
+	// InitialHopLimit is the Hop-Limit inserted into a forwarded request that
+	// carries none, so that loops through proxies which omit the option are
+	// still bounded (RFC 8768 section 3). Zero selects 16.
+	InitialHopLimit uint8
 }
 
 // Forward validates and routes an opaque OSCORE request. The Proxy-Uri must
@@ -165,7 +174,7 @@ func (f *Forwarder) ForwardFrom(ctx context.Context, peer net.Addr, request mess
 	if f.RateLimit != nil && !f.RateLimit(ctx, peer, target) {
 		return message.Message{}, fmt.Errorf("%w: %s", ErrRateLimited, target.AuthorityURI())
 	}
-	forwarded, err := prepareForwardedRequest(request, target)
+	forwarded, err := prepareForwardedRequest(request, target, f.InitialHopLimit)
 	if err != nil {
 		return message.Message{}, err
 	}
@@ -215,7 +224,13 @@ func (f *Forwarder) validate(ctx context.Context, request message.Message) (osco
 	return target, nil
 }
 
-func prepareForwardedRequest(request message.Message, target oscore.ProxyTarget) (message.Message, error) {
+func prepareForwardedRequest(
+	request message.Message, target oscore.ProxyTarget, initialHopLimit uint8,
+) (message.Message, error) {
+	hopLimit, err := nextHopLimit(request.Options, initialHopLimit)
+	if err != nil {
+		return message.Message{}, err
+	}
 	forwarded := message.Message{
 		Token:     append(message.Token(nil), request.Token...),
 		Code:      request.Code,
@@ -226,7 +241,7 @@ func prepareForwardedRequest(request message.Message, target oscore.ProxyTarget)
 	}
 	for _, option := range request.Options {
 		switch option.ID {
-		case message.ProxyURI, message.ProxyScheme, message.URIHost, message.URIPort:
+		case message.ProxyURI, message.ProxyScheme, message.URIHost, message.URIPort, message.HopLimit:
 			continue
 		default:
 			forwarded.Options = append(forwarded.Options, message.Option{
@@ -235,6 +250,8 @@ func prepareForwardedRequest(request message.Message, target oscore.ProxyTarget)
 		}
 	}
 	forwarded.Options = append(forwarded.Options, message.Option{
+		ID: message.HopLimit, Value: []byte{hopLimit},
+	}, message.Option{
 		ID: message.URIHost, Value: []byte(target.Host),
 	})
 	if target.Port != defaultPort(target.Scheme) {
@@ -253,6 +270,28 @@ func prepareForwardedRequest(request message.Message, target oscore.ProxyTarget)
 	}
 	sortOptions(forwarded.Options)
 	return forwarded, nil
+}
+
+// nextHopLimit returns the Hop-Limit to forward: the received value decremented
+// by one, or a fresh initial value when the request carries none. A request that
+// cannot be forwarded another hop yields ErrHopLimitReached.
+func nextHopLimit(options message.Options, initial uint8) (uint8, error) {
+	for _, option := range options {
+		if option.ID != message.HopLimit {
+			continue
+		}
+		if len(option.Value) != 1 || option.Value[0] == 0 {
+			return 0, fmt.Errorf("%w: Hop-Limit must be one byte between 1 and 255", ErrInvalidRequest)
+		}
+		if option.Value[0] == 1 {
+			return 0, ErrHopLimitReached
+		}
+		return option.Value[0] - 1, nil
+	}
+	if initial == 0 {
+		initial = defaultInitialHopLimit
+	}
+	return initial, nil
 }
 
 // ServeCOAP adapts the forwarder to a mux.Handler.
@@ -301,6 +340,8 @@ func errorCode(err error) codes.Code {
 		return codes.TooManyRequests
 	case errors.Is(err, ErrUnsupportedOperation):
 		return codes.ProxyingNotSupported
+	case errors.Is(err, ErrHopLimitReached):
+		return codes.HopLimitReached
 	default:
 		return codes.BadGateway
 	}

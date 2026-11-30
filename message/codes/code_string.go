@@ -38,6 +38,7 @@ var codeToString = map[Code]string{
 	ServiceUnavailable:    "ServiceUnavailable",
 	GatewayTimeout:        "GatewayTimeout",
 	ProxyingNotSupported:  "ProxyingNotSupported",
+	HopLimitReached:       "HopLimitReached",
 	CSM:                   "Capabilities and Settings Messages",
 	Ping:                  "Ping",
 	Pong:                  "Pong",

@@ -328,3 +328,150 @@ func validProtectedProxyRequest(t *testing.T) message.Message {
 	}
 	return request
 }
+
+func TestForwarderDecrementsHopLimit(t *testing.T) {
+	for _, test := range []struct {
+		name            string
+		received        []byte
+		initialHopLimit uint8
+		want            uint32
+	}{
+		{name: "received", received: []byte{4}, want: 3},
+		{name: "absent", want: defaultInitialHopLimit},
+		{name: "absent with configured initial", initialHopLimit: 3, want: 3},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var forwarded message.Message
+			forwarder := Forwarder{
+				RoundTripper: RoundTripperFunc(func(
+					_ context.Context, _ oscore.ProxyTarget, request message.Message,
+				) (message.Message, error) {
+					forwarded = request
+					return message.Message{Code: codes.Content, Token: request.Token}, nil
+				}),
+				AllowTarget:     func(context.Context, oscore.ProxyTarget) bool { return true },
+				InitialHopLimit: test.initialHopLimit,
+			}
+			request := validProtectedProxyRequest(t)
+			if test.received != nil {
+				request.Options = append(request.Options, message.Option{
+					ID: message.HopLimit, Value: test.received,
+				})
+				sortOptions(request.Options)
+			}
+			if _, err := forwarder.Forward(context.Background(), request); err != nil {
+				t.Fatal(err)
+			}
+			got, err := forwarded.Options.GetUint32(message.HopLimit)
+			if err != nil {
+				t.Fatalf("forwarded request has no Hop-Limit: %v", err)
+			}
+			if got != test.want {
+				t.Fatalf("forwarded Hop-Limit = %d, want %d", got, test.want)
+			}
+		})
+	}
+}
+
+func TestForwarderRejectsExhaustedAndInvalidHopLimit(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		value    []byte
+		wantErr  error
+		wantCode codes.Code
+	}{
+		{name: "exhausted", value: []byte{1}, wantErr: ErrHopLimitReached, wantCode: codes.HopLimitReached},
+		{name: "zero", value: []byte{0}, wantErr: ErrInvalidRequest, wantCode: codes.BadRequest},
+		{name: "empty", value: []byte{}, wantErr: ErrInvalidRequest, wantCode: codes.BadRequest},
+		{name: "too long", value: []byte{0, 1}, wantErr: ErrInvalidRequest, wantCode: codes.BadRequest},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			originCalled := false
+			forwarder := Forwarder{
+				RoundTripper: RoundTripperFunc(func(
+					context.Context, oscore.ProxyTarget, message.Message,
+				) (message.Message, error) {
+					originCalled = true
+					return message.Message{}, nil
+				}),
+				AllowTarget: func(context.Context, oscore.ProxyTarget) bool { return true },
+			}
+			request := validProtectedProxyRequest(t)
+			request.Options = append(request.Options, message.Option{
+				ID: message.HopLimit, Value: test.value,
+			})
+			sortOptions(request.Options)
+			_, err := forwarder.Forward(context.Background(), request)
+			if !errors.Is(err, test.wantErr) {
+				t.Fatalf("Forward error = %v, want %v", err, test.wantErr)
+			}
+			if got := errorCode(err); got != test.wantCode {
+				t.Fatalf("errorCode = %v, want %v", got, test.wantCode)
+			}
+			if originCalled {
+				t.Fatal("request was forwarded although it cannot take another hop")
+			}
+		})
+	}
+}
+
+func TestForwarderStopsForwardingLoop(t *testing.T) {
+	const loopGuard = 200
+	var (
+		forwarder Forwarder
+		hops      int
+	)
+	loopGuardReached := errors.New("loop guard reached")
+	forwarder = Forwarder{
+		RoundTripper: RoundTripperFunc(func(
+			ctx context.Context, _ oscore.ProxyTarget, request message.Message,
+		) (message.Message, error) {
+			hops++
+			if hops > loopGuard {
+				return message.Message{}, loopGuardReached
+			}
+			// The next proxy in the loop is routed back to this one.
+			return forwarder.Forward(ctx, relayedProxyRequest(request))
+		}),
+		AllowTarget: func(_ context.Context, target oscore.ProxyTarget) bool {
+			return target.Host == testOriginHost
+		},
+	}
+	_, err := forwarder.Forward(context.Background(), validProtectedProxyRequest(t))
+	if errors.Is(err, loopGuardReached) {
+		t.Fatalf("request was forwarded %d times without reaching a hop limit", hops)
+	}
+	if !errors.Is(err, ErrHopLimitReached) {
+		t.Fatalf("Forward error = %v, want ErrHopLimitReached", err)
+	}
+	if hops != defaultInitialHopLimit {
+		t.Fatalf("forwarded hops = %d, want %d", hops, defaultInitialHopLimit)
+	}
+	if got := errorCode(err); got != codes.HopLimitReached {
+		t.Fatalf("errorCode = %v, want 5.08", got)
+	}
+}
+
+// relayedProxyRequest restores the Proxy-Uri a looping proxy would present,
+// keeping the outer options the previous hop forwarded.
+func relayedProxyRequest(request message.Message) message.Message {
+	relayed := message.Message{
+		Token:     request.Token,
+		Code:      request.Code,
+		Type:      request.Type,
+		MessageID: request.MessageID,
+		Payload:   request.Payload,
+	}
+	for _, option := range request.Options {
+		if option.ID == message.URIHost || option.ID == message.URIPort {
+			continue
+		}
+		relayed.Options = append(relayed.Options, option)
+	}
+	relayed.Options = append(relayed.Options, message.Option{
+		ID:    message.ProxyURI,
+		Value: []byte("coap://" + testOriginHost),
+	})
+	sortOptions(relayed.Options)
+	return relayed
+}
