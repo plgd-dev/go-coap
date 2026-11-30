@@ -5,7 +5,8 @@
 #
 # Each case uses the inputs of RFC 8613 Appendix C.1, C.4, C.7 and C.8 with
 # a different AEAD algorithm and HKDF hash. One more case per algorithm uses a
-# client Sender ID of the algorithm's maximum length and an ID Context.
+# client Sender ID of the algorithm's maximum length, an ID Context and a
+# 5-byte Partial IV, filling every byte of the request nonce.
 
 import json
 from importlib.metadata import version
@@ -20,6 +21,7 @@ CLIENT_ID = b""
 SERVER_ID = bytes.fromhex("01")
 ID_CONTEXT = bytes.fromhex("37cbf3210017a2d3")
 REQUEST_SEQUENCE = 20
+LONG_REQUEST_SEQUENCE = 0xA1B2C3D4E5
 
 ALGORITHMS = [
     ("A128GCM", 1),
@@ -96,8 +98,8 @@ def long_ids(algorithm):
     return bytes(range(0xA1, 0xA1 + size)), b""
 
 
-def case(name, value, hashfun, client_id=CLIENT_ID, server_id=SERVER_ID, id_context=None):
-    client = Context(name, hashfun, client_id, server_id, id_context, REQUEST_SEQUENCE)
+def case(name, value, hashfun, client_id=CLIENT_ID, server_id=SERVER_ID, id_context=None, sequence=REQUEST_SEQUENCE):
+    client = Context(name, hashfun, client_id, server_id, id_context, sequence)
     server = Context(name, hashfun, server_id, client_id, id_context, 0)
     protected_request, _ = client.protect(request())
     response_reused = protect_response(server, protected_request, True)
@@ -105,6 +107,7 @@ def case(name, value, hashfun, client_id=CLIENT_ID, server_id=SERVER_ID, id_cont
     return {
         "algorithm": value,
         "hkdf": hashfun,
+        "requestSequence": sequence,
         "clientId": client_id.hex(),
         "serverId": server_id.hex(),
         "idContext": None if id_context is None else id_context.hex(),
@@ -125,7 +128,7 @@ print(
         {
             "generator": "aiocoap " + version("aiocoap"),
             "cases": [case(n, v, h) for n, v in ALGORITHMS for h in HASHES]
-            + [case(n, v, "sha256", *long_ids(n), ID_CONTEXT) for n, v in ALGORITHMS],
+            + [case(n, v, "sha256", *long_ids(n), ID_CONTEXT, LONG_REQUEST_SEQUENCE) for n, v in ALGORITHMS],
         },
         indent=2,
     )

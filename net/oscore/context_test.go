@@ -13,6 +13,7 @@ import (
 
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
+	"golang.org/x/crypto/chacha20poly1305"
 )
 
 func mustHex(t *testing.T, value string) []byte {
@@ -386,6 +387,22 @@ func TestNewContextDefaultsHKDFHashToSHA256(t *testing.T) {
 		if want := mustHex(t, "4622d4dd6d944168eefb54987c"); !bytes.Equal(context.commonIV, want) {
 			t.Fatalf("HKDF hash %v Common IV = %x, want %x", hash, context.commonIV, want)
 		}
+	}
+}
+
+func TestBoundedAEADOpenRejectsOversizeCiphertext(t *testing.T) {
+	aead, err := chacha20poly1305.New(make([]byte, chacha20poly1305.KeySize))
+	if err != nil {
+		t.Fatal(err)
+	}
+	bounded := boundedAEAD{AEAD: aead, maxLength: 4}
+	nonce := make([]byte, aead.NonceSize())
+	if _, err := bounded.Open(nil, nonce, make([]byte, 4+aead.Overhead()+1), nil); !errors.Is(err, errBoundedAEADOpen) {
+		t.Fatalf("oversize Open error = %v, want errBoundedAEADOpen", err)
+	}
+	sealed := bounded.Seal(nil, nonce, []byte("data"), nil)
+	if opened, err := bounded.Open(nil, nonce, sealed, nil); err != nil || string(opened) != "data" {
+		t.Fatalf("Open at the limit = %q, %v", opened, err)
 	}
 }
 

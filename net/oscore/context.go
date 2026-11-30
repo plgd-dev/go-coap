@@ -515,6 +515,17 @@ func (a boundedAEAD) MaxLength() int {
 	return a.maxLength
 }
 
+// Open rejects ciphertext over the limit for GCM and ChaCha20-Poly1305;
+// x/crypto's ChaCha20-Poly1305 would otherwise panic on it.
+func (a boundedAEAD) Open(dst, nonce, ciphertext, additionalData []byte) ([]byte, error) {
+	if len(ciphertext)-a.Overhead() > a.maxLength {
+		return nil, errBoundedAEADOpen
+	}
+	return a.AEAD.Open(dst, nonce, ciphertext, additionalData)
+}
+
+var errBoundedAEADOpen = errors.New("OSCORE ciphertext exceeds AEAD limit")
+
 const (
 	// gcmMaxLength is the NIST SP 800-38D plaintext limit, 2^39-256 bits.
 	gcmMaxLength = uint64(1<<36 - 32)
