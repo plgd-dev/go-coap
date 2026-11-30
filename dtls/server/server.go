@@ -142,7 +142,7 @@ func (s *Server) serveConnection(connections *connections.Connections, rw net.Co
 
 	inactivityMonitor := s.cfg.CreateInactivityMonitor()
 	requestMonitor := s.cfg.RequestMonitor
-	dtlsConn := coapNet.NewConnV1(rw, func(err error) {
+	dtlsConn := coapNet.NewConnWithErrors(rw, func(err error) {
 		s.reportCloseError(fmt.Errorf("dtls: %v: %w", rw.RemoteAddr(), err))
 	})
 	cc := s.createConn(dtlsConn, inactivityMonitor, requestMonitor)

@@ -66,9 +66,10 @@ waiting for the connection's write gate.
 
 Interruption of a write after its worker has started, including request
 cancellation or timeout, makes the connection unusable even if the underlying
-write has not yet started. A timeout or cancellation reported after the
-underlying write starts also makes the connection unusable if it reports zero
-bytes written. The call returns without waiting for Pion's
+write has not yet started. Any error reported after the underlying DTLS write
+starts also makes the connection unusable, even if it reports zero bytes
+written and regardless of whether the context can be canceled. When a
+cancellable write is interrupted, the call returns without waiting for Pion's
 underlying write or close to finish; those operations can remain blocked until
 the shared UDP socket write completes. Errors from the asynchronous close are
 reported through the configured `options.WithErrors` callback.

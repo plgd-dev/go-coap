@@ -30,12 +30,12 @@ type Conn struct {
 
 // NewConn creates connection over net.Conn.
 func NewConn(c net.Conn) *Conn {
-	return NewConnV1(c, func(error) {})
+	return NewConnWithErrors(c, func(error) {})
 }
 
-// NewConnV1 creates a connection and reports asynchronous close errors through
+// NewConnWithErrors creates a connection and reports asynchronous close errors through
 // onError. A nil callback disables error reporting.
-func NewConnV1(c net.Conn, onError func(error)) *Conn {
+func NewConnWithErrors(c net.Conn, onError func(error)) *Conn {
 	if onError == nil {
 		onError = func(error) {}
 	}
@@ -94,6 +94,7 @@ func (c *Conn) handshake(ctx context.Context) error {
 
 // WriteWithContext writes data with context. A failure after any bytes have
 // been written closes the connection to prevent reuse of an incomplete frame.
+// A DTLS write failure after starting also closes the connection.
 func (c *Conn) WriteWithContext(ctx context.Context, data []byte) error {
 	if c.closed.Load() {
 		return ErrConnectionIsClosed
@@ -113,7 +114,7 @@ func (c *Conn) WriteWithContext(ctx context.Context, data []byte) error {
 	if c.closed.Load() {
 		return ErrConnectionIsClosed
 	}
-	if _, ok := c.connection.(interface{ ConnectionState() (dtls.State, bool) }); ok && ctx.Done() != nil {
+	if _, ok := c.connection.(interface{ ConnectionState() (dtls.State, bool) }); ok {
 		return c.writeDTLSWithContext(ctx, data)
 	}
 	return c.writeStreamWithContext(ctx, data)
@@ -169,6 +170,13 @@ func waitDTLSWriteResult(ctx context.Context, result <-chan dtlsWriteResult) (dt
 }
 
 func (c *Conn) writeDTLSWithContext(ctx context.Context, data []byte) error {
+	if ctx.Done() == nil {
+		_, started, err := c.writeAll(ctx, data)
+		if err != nil && started {
+			c.closeDTLSAsync()
+		}
+		return err
+	}
 	const (
 		writePending int32 = iota
 		writeStarted
@@ -201,7 +209,7 @@ func (c *Conn) writeDTLSWithContext(ctx context.Context, data []byte) error {
 		c.closeDTLSAsync()
 		return writecontext.Error(ctx)
 	})
-	if err != nil && (written > 0 || (started && (errors.Is(err, context.Canceled) || isWriteTimeout(err)))) {
+	if err != nil && (written > 0 || started) {
 		c.closeDTLSAsync()
 	}
 	return err

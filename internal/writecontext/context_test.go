@@ -87,6 +87,24 @@ func TestNewPreservesRequestDeadlineCause(t *testing.T) {
 	require.NotErrorIs(t, Error(ctx), ErrWriteTimeout)
 }
 
+func TestNewWriteTimeoutPrecedesRequestDeadline(t *testing.T) {
+	cause := errors.New("request deadline")
+	request, cancelRequest := context.WithTimeoutCause(context.Background(), 5*time.Second, cause)
+	defer cancelRequest()
+	ctx, cancel := New(request, context.Background(), 100*time.Millisecond)
+	defer cancel()
+
+	select {
+	case <-ctx.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("write timeout did not cancel context")
+	}
+	require.ErrorIs(t, ctx.Err(), context.DeadlineExceeded)
+	require.ErrorIs(t, Error(ctx), ErrWriteTimeout)
+	require.NotErrorIs(t, Error(ctx), cause)
+	require.NoError(t, request.Err())
+}
+
 func TestNewFirstCancellationRemainsStable(t *testing.T) {
 	for _, timeout := range []time.Duration{0, time.Second} {
 		for _, sessionFirst := range []bool{true, false} {
