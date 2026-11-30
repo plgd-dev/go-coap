@@ -1,8 +1,8 @@
 # OSCORE (RFC 8613)
 
 OSCORE protects CoAP request and response messages end to end using
-application-provisioned security contexts. It supports the four AES-CCM
-algorithm suites with a 13-byte nonce described below. Contexts are
+application-provisioned security contexts. It supports the AES-CCM, AES-GCM
+and ChaCha20-Poly1305 algorithms described below. Contexts are
 pre-established; OSCORE does not perform key establishment or identity
 provisioning.
 
@@ -16,25 +16,41 @@ boundaries and test scope.
 Set `ContextConfig.Algorithm` to the same COSE algorithm on both peers. Its
 zero value preserves the existing AES-CCM-16-64-128 default:
 
-| Go constant | COSE ID | Key | Tag |
-|---|---:|---:|---:|
-| `AEADAlgorithmAESCCM16_64_128` | 10 | 128 bits | 64 bits |
-| `AEADAlgorithmAESCCM16_64_256` | 11 | 256 bits | 64 bits |
-| `AEADAlgorithmAESCCM16_128_128` | 30 | 128 bits | 128 bits |
-| `AEADAlgorithmAESCCM16_128_256` | 31 | 256 bits | 128 bits |
+| Go constant | COSE ID | Key | Tag | Nonce | Max ID |
+|---|---:|---:|---:|---:|---:|
+| `AEADAlgorithmA128GCM` | 1 | 128 bits | 128 bits | 12 bytes | 6 bytes |
+| `AEADAlgorithmA192GCM` | 2 | 192 bits | 128 bits | 12 bytes | 6 bytes |
+| `AEADAlgorithmA256GCM` | 3 | 256 bits | 128 bits | 12 bytes | 6 bytes |
+| `AEADAlgorithmAESCCM16_64_128` | 10 | 128 bits | 64 bits | 13 bytes | 7 bytes |
+| `AEADAlgorithmAESCCM16_64_256` | 11 | 256 bits | 64 bits | 13 bytes | 7 bytes |
+| `AEADAlgorithmAESCCM64_64_128` | 12 | 128 bits | 64 bits | 7 bytes | 1 byte |
+| `AEADAlgorithmAESCCM64_64_256` | 13 | 256 bits | 64 bits | 7 bytes | 1 byte |
+| `AEADAlgorithmChaCha20Poly1305` | 24 | 256 bits | 128 bits | 12 bytes | 6 bytes |
+| `AEADAlgorithmAESCCM16_128_128` | 30 | 128 bits | 128 bits | 13 bytes | 7 bytes |
+| `AEADAlgorithmAESCCM16_128_256` | 31 | 256 bits | 128 bits | 13 bytes | 7 bytes |
+| `AEADAlgorithmAESCCM64_128_128` | 32 | 128 bits | 128 bits | 7 bytes | 1 byte |
+| `AEADAlgorithmAESCCM64_128_256` | 33 | 256 bits | 128 bits | 7 bytes | 1 byte |
+
+The Common IV and AEAD nonce have the algorithm's nonce length, and Sender and
+Recipient IDs are at most the nonce length minus 6 bytes (RFC 8613 Section
+3.3).
 
 For example, select `oscore.AEADAlgorithmAESCCM16_128_256` in both peers'
-`ContextConfig` values. Algorithm 10 is the default. Algorithm 11 has a
-64-bit authentication tag and therefore
-offers less forgery resistance than the 128-bit-tag variants. Peers must use
-matching algorithms; mismatches fail authentication. Other COSE AEAD suites
-and AES-CCM variants that require a nonce other than 13 bytes are unsupported.
+`ContextConfig` values. Algorithm 10 is the default. Algorithms with a
+64-bit authentication tag offer less forgery resistance than the 128-bit-tag
+variants. Peers must use matching algorithms; mismatches fail authentication.
+Other COSE AEAD algorithms are unsupported.
 
-AES-256 with a 128-bit CCM tag (algorithm 31) is the strongest supported
-choice against generic quantum search over the symmetric key: Grover's
-algorithm is commonly estimated to reduce AES-256's effective key-search
-strength to about 128 bits. This is not a claim that the complete OSCORE
-deployment is post-quantum secure. OSCORE here uses HKDF-SHA-256 and
+Set `ContextConfig.HKDFHash` to the same `crypto.SHA256`, `crypto.SHA384` or
+`crypto.SHA512` on both peers to select the HKDF hash; the zero value selects SHA-256, the
+RFC 8613 default. Other hashes are rejected with `ErrUnsupportedHKDFHash`.
+SHAKE256, which EDHOC cipher suite 25 uses, is not supported.
+
+Algorithms with a 256-bit key and a 128-bit tag (3, 24, 31 and 33) are the
+strongest supported choices against generic quantum search over the symmetric
+key: Grover's algorithm is commonly estimated to reduce a 256-bit key's
+effective search strength to about 128 bits. This is not a claim that the
+complete OSCORE deployment is post-quantum secure. OSCORE here uses HKDF and
 application-provisioned master secrets, not a post-quantum key-establishment
 protocol; the security of provisioning and any external key exchange remains
 separate.
@@ -620,9 +636,9 @@ timeouts, and response-size limits.
 
 ## Supported scope and limitations
 
-- HKDF-SHA-256 and AES-CCM-16-64-128, AES-CCM-16-64-256,
-  AES-CCM-16-128-128, and AES-CCM-16-128-256. The default remains
-  AES-CCM-16-64-128.
+- HKDF with SHA-256, SHA-384 or SHA-512, and the AES-CCM, AES-GCM and
+  ChaCha20-Poly1305 algorithms listed above. The defaults remain HKDF-SHA-256
+  and AES-CCM-16-64-128.
 - UDP, DTLS, TCP, and TLS transports.
 - TCP non-Observe OSCORE exchanges are removed when their request consumer
   (`Do`) returns, is canceled, or times out. Standalone protected writes expire

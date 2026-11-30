@@ -2,6 +2,7 @@ package oscore
 
 import (
 	"bytes"
+	"crypto"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -142,14 +143,14 @@ func TestRFC8613AppendixC2DerivationAndNonce(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	senderKey, err := deriveKey(
+	senderKey, err := deriveKey(crypto.SHA256,
 		mustHex(t, "0102030405060708090a0b0c0d0e0f10"),
 		nil, mustHex(t, "00"), nil, "Key", 16, AEADAlgorithmAESCCM16_64_128,
 	)
 	if err != nil {
 		t.Fatal(err)
 	}
-	recipientKey, err := deriveKey(
+	recipientKey, err := deriveKey(crypto.SHA256,
 		mustHex(t, "0102030405060708090a0b0c0d0e0f10"),
 		nil, mustHex(t, "01"), nil, "Key", 16, AEADAlgorithmAESCCM16_64_128,
 	)
@@ -195,14 +196,14 @@ func TestRFC8613AppendixC1DerivationWithMasterSalt(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	senderKey, err := deriveKey(
+	senderKey, err := deriveKey(crypto.SHA256,
 		mustHex(t, "0102030405060708090a0b0c0d0e0f10"),
 		mustHex(t, "9e7ca92223786340"), []byte{}, nil, "Key", 16, AEADAlgorithmAESCCM16_64_128,
 	)
 	if err != nil {
 		t.Fatal(err)
 	}
-	recipientKey, err := deriveKey(
+	recipientKey, err := deriveKey(crypto.SHA256,
 		mustHex(t, "0102030405060708090a0b0c0d0e0f10"),
 		mustHex(t, "9e7ca92223786340"), mustHex(t, "01"), nil, "Key", 16, AEADAlgorithmAESCCM16_64_128,
 	)
@@ -234,7 +235,7 @@ func TestRFC8613AppendixC3DerivationWithIDContext(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	senderKey, err := deriveKey(
+	senderKey, err := deriveKey(crypto.SHA256,
 		mustHex(t, "0102030405060708090a0b0c0d0e0f10"),
 		mustHex(t, "9e7ca92223786340"), []byte{},
 		mustHex(t, "37cbf3210017a2d3"), "Key", 16, AEADAlgorithmAESCCM16_64_128,
@@ -242,7 +243,7 @@ func TestRFC8613AppendixC3DerivationWithIDContext(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	recipientKey, err := deriveKey(
+	recipientKey, err := deriveKey(crypto.SHA256,
 		mustHex(t, "0102030405060708090a0b0c0d0e0f10"),
 		mustHex(t, "9e7ca92223786340"), mustHex(t, "01"),
 		mustHex(t, "37cbf3210017a2d3"), "Key", 16, AEADAlgorithmAESCCM16_64_128,
@@ -268,10 +269,18 @@ func TestSupportedAEADAlgorithms(t *testing.T) {
 		keySize int
 		tagSize int
 	}{
+		{"A128GCM", AEADAlgorithmA128GCM, 16, 16},
+		{"A192GCM", AEADAlgorithmA192GCM, 24, 16},
+		{"A256GCM", AEADAlgorithmA256GCM, 32, 16},
 		{"AES-CCM-16-64-128", AEADAlgorithmAESCCM16_64_128, 16, 8},
 		{"AES-CCM-16-64-256", AEADAlgorithmAESCCM16_64_256, 32, 8},
+		{"AES-CCM-64-64-128", AEADAlgorithmAESCCM64_64_128, 16, 8},
+		{"AES-CCM-64-64-256", AEADAlgorithmAESCCM64_64_256, 32, 8},
+		{"ChaCha20-Poly1305", AEADAlgorithmChaCha20Poly1305, 32, 16},
 		{"AES-CCM-16-128-128", AEADAlgorithmAESCCM16_128_128, 16, 16},
 		{"AES-CCM-16-128-256", AEADAlgorithmAESCCM16_128_256, 32, 16},
+		{"AES-CCM-64-128-128", AEADAlgorithmAESCCM64_128_128, 16, 16},
+		{"AES-CCM-64-128-256", AEADAlgorithmAESCCM64_128_256, 32, 16},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -301,7 +310,7 @@ func TestSupportedAEADAlgorithms(t *testing.T) {
 			if client.Algorithm() != tt.id || client.senderAEAD.Overhead() != tt.tagSize {
 				t.Fatalf("algorithm parameters = %d/%d", client.Algorithm(), client.senderAEAD.Overhead())
 			}
-			derivedKey, err := deriveKey(secret, nil, []byte{0}, nil, "Key", tt.keySize, tt.id)
+			derivedKey, err := deriveKey(crypto.SHA256, secret, nil, []byte{0}, nil, "Key", tt.keySize, tt.id)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -340,6 +349,82 @@ func TestNewContextRejectsUnsupportedAEADAlgorithm(t *testing.T) {
 	})
 	if !errors.Is(err, ErrUnsupportedAlgorithm) {
 		t.Fatalf("unsupported algorithm error = %v", err)
+	}
+}
+
+func TestNewContextRejectsUnsupportedHKDFHash(t *testing.T) {
+	for _, hash := range []crypto.Hash{crypto.MD5, crypto.SHA1, crypto.SHA224, crypto.SHA3_256, crypto.SHA512_256, crypto.Hash(999)} {
+		_, err := NewContext(ContextConfig{
+			UnsafeVolatileSenderSequence: true,
+			AcceptReplayStateLoss:        true,
+			HKDFHash:                     hash,
+			MasterSecret:                 []byte{1},
+			SenderID:                     []byte{0},
+			RecipientID:                  []byte{1},
+		})
+		if !errors.Is(err, ErrUnsupportedHKDFHash) {
+			t.Fatalf("HKDF hash %v error = %v, want ErrUnsupportedHKDFHash", hash, err)
+		}
+	}
+}
+
+func TestNewContextDefaultsHKDFHashToSHA256(t *testing.T) {
+	for _, hash := range []crypto.Hash{0, crypto.SHA256} {
+		context, err := NewContext(ContextConfig{
+			UnsafeVolatileSenderSequence: true,
+			AcceptReplayStateLoss:        true,
+			HKDFHash:                     hash,
+			MasterSecret:                 mustHex(t, "0102030405060708090a0b0c0d0e0f10"),
+			MasterSalt:                   mustHex(t, "9e7ca92223786340"),
+			SenderID:                     []byte{},
+			RecipientID:                  mustHex(t, "01"),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// RFC 8613 Appendix C.1.1 Common IV.
+		if want := mustHex(t, "4622d4dd6d944168eefb54987c"); !bytes.Equal(context.commonIV, want) {
+			t.Fatalf("HKDF hash %v Common IV = %x, want %x", hash, context.commonIV, want)
+		}
+	}
+}
+
+func TestNewContextLimitsIDsToAlgorithmNonce(t *testing.T) {
+	for _, tt := range []struct {
+		algorithm AEADAlgorithm
+		maxID     int
+	}{
+		{AEADAlgorithmAESCCM16_64_128, 7},
+		{AEADAlgorithmA128GCM, 6},
+		{AEADAlgorithmChaCha20Poly1305, 6},
+		{AEADAlgorithmAESCCM64_64_128, 1},
+		{AEADAlgorithmAESCCM64_128_256, 1},
+	} {
+		newContext := func(senderID, recipientID []byte) (*Context, error) {
+			return NewContext(ContextConfig{
+				UnsafeVolatileSenderSequence: true,
+				AcceptReplayStateLoss:        true,
+				Algorithm:                    tt.algorithm,
+				MasterSecret:                 []byte{1},
+				SenderID:                     senderID,
+				RecipientID:                  recipientID,
+			})
+		}
+		longest := bytes.Repeat([]byte{1}, tt.maxID)
+		context, err := newContext(longest, []byte{})
+		if err != nil {
+			t.Fatalf("algorithm %d with %d-byte sender ID: %v", tt.algorithm, tt.maxID, err)
+		}
+		if _, _, err := context.Seal(nil, func([]byte) ([]byte, error) { return nil, nil }); err != nil {
+			t.Fatalf("algorithm %d seal with %d-byte sender ID: %v", tt.algorithm, tt.maxID, err)
+		}
+		tooLong := bytes.Repeat([]byte{2}, tt.maxID+1)
+		if _, err := newContext(tooLong, []byte{}); !errors.Is(err, ErrInvalidContext) {
+			t.Fatalf("algorithm %d with %d-byte sender ID error = %v, want ErrInvalidContext", tt.algorithm, tt.maxID+1, err)
+		}
+		if _, err := newContext([]byte{}, tooLong); !errors.Is(err, ErrInvalidContext) {
+			t.Fatalf("algorithm %d with %d-byte recipient ID error = %v, want ErrInvalidContext", tt.algorithm, tt.maxID+1, err)
+		}
 	}
 }
 

@@ -4,23 +4,31 @@ package oscore
 
 import (
 	"bytes"
+	"crypto"
 	"crypto/aes"
+	"crypto/cipher"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
+	_ "crypto/sha512" // registers SHA-384 and SHA-512 for crypto.Hash
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"sync"
 	"time"
 
 	"github.com/pion/dtls/v3/pkg/crypto/ccm"
+	"golang.org/x/crypto/chacha20poly1305"
 	"golang.org/x/crypto/hkdf"
 )
 
 const (
-	aeadNonceSize                 = 13
-	maxPartialIV                  = uint64(1<<40 - 1)
+	maxPartialIV = uint64(1<<40 - 1)
+	// maxIdentifierSize is the largest sender ID any supported algorithm
+	// allows: the 13-byte AES-CCM-16 nonce minus 6. The option codec and
+	// exchange validation use it as an upper bound; NewContext and nonce
+	// construction enforce the smaller limit of the context's algorithm.
 	maxIdentifierSize             = 7
 	replayRecoveryChallengeLimit  = 8
 	replayRecoveryChallengeWindow = time.Second
@@ -31,23 +39,48 @@ const (
 type AEADAlgorithm uint64
 
 const (
-	// AEADAlgorithmAESCCM16_64_128 is AES-CCM with a 64-bit tag and 128-bit key.
+	// AEADAlgorithmA128GCM is AES-GCM with a 128-bit key.
+	AEADAlgorithmA128GCM AEADAlgorithm = 1
+	// AEADAlgorithmA192GCM is AES-GCM with a 192-bit key.
+	AEADAlgorithmA192GCM AEADAlgorithm = 2
+	// AEADAlgorithmA256GCM is AES-GCM with a 256-bit key.
+	AEADAlgorithmA256GCM AEADAlgorithm = 3
+	// AEADAlgorithmAESCCM16_64_128 is AES-CCM with a 13-byte nonce, 64-bit tag
+	// and 128-bit key.
 	AEADAlgorithmAESCCM16_64_128 AEADAlgorithm = 10
-	// AEADAlgorithmAESCCM16_64_256 is AES-CCM with a 64-bit tag and 256-bit key.
+	// AEADAlgorithmAESCCM16_64_256 is AES-CCM with a 13-byte nonce, 64-bit tag
+	// and 256-bit key.
 	AEADAlgorithmAESCCM16_64_256 AEADAlgorithm = 11
-	// AEADAlgorithmAESCCM16_128_128 is AES-CCM with a 128-bit tag and 128-bit key.
+	// AEADAlgorithmAESCCM64_64_128 is AES-CCM with a 7-byte nonce, 64-bit tag
+	// and 128-bit key. Sender and recipient IDs are at most 1 byte.
+	AEADAlgorithmAESCCM64_64_128 AEADAlgorithm = 12
+	// AEADAlgorithmAESCCM64_64_256 is AES-CCM with a 7-byte nonce, 64-bit tag
+	// and 256-bit key. Sender and recipient IDs are at most 1 byte.
+	AEADAlgorithmAESCCM64_64_256 AEADAlgorithm = 13
+	// AEADAlgorithmChaCha20Poly1305 is ChaCha20-Poly1305 with a 256-bit key.
+	AEADAlgorithmChaCha20Poly1305 AEADAlgorithm = 24
+	// AEADAlgorithmAESCCM16_128_128 is AES-CCM with a 13-byte nonce, 128-bit
+	// tag and 128-bit key.
 	AEADAlgorithmAESCCM16_128_128 AEADAlgorithm = 30
-	// AEADAlgorithmAESCCM16_128_256 is AES-CCM with a 128-bit tag and 256-bit key.
+	// AEADAlgorithmAESCCM16_128_256 is AES-CCM with a 13-byte nonce, 128-bit
+	// tag and 256-bit key.
 	AEADAlgorithmAESCCM16_128_256 AEADAlgorithm = 31
+	// AEADAlgorithmAESCCM64_128_128 is AES-CCM with a 7-byte nonce, 128-bit tag
+	// and 128-bit key. Sender and recipient IDs are at most 1 byte.
+	AEADAlgorithmAESCCM64_128_128 AEADAlgorithm = 32
+	// AEADAlgorithmAESCCM64_128_256 is AES-CCM with a 7-byte nonce, 128-bit tag
+	// and 256-bit key. Sender and recipient IDs are at most 1 byte.
+	AEADAlgorithmAESCCM64_128_256 AEADAlgorithm = 33
 )
 
 var (
 	ErrInvalidContext          = errors.New("invalid OSCORE security context")
 	ErrUnsupportedAlgorithm    = errors.New("unsupported OSCORE AEAD algorithm")
+	ErrUnsupportedHKDFHash     = errors.New("unsupported OSCORE HKDF hash")
 	ErrSenderSequenceExhausted = errors.New("OSCORE sender sequence number exhausted")
 	ErrReplay                  = errors.New("OSCORE replay detected")
 	ErrInvalidPartialIV        = errors.New("invalid OSCORE Partial IV")
-	ErrPlaintextTooLarge       = errors.New("OSCORE plaintext exceeds AES-CCM limit")
+	ErrPlaintextTooLarge       = errors.New("OSCORE plaintext exceeds AEAD limit")
 )
 
 // ContextConfig contains pre-established RFC 8613 security-context parameters.
@@ -63,6 +96,11 @@ var (
 type ContextConfig struct {
 	// Algorithm is a COSE AEAD algorithm. Zero selects AES-CCM-16-64-128.
 	Algorithm AEADAlgorithm
+	// HKDFHash is the hash used by HKDF to derive the keys and Common IV:
+	// crypto.SHA256, crypto.SHA384 or crypto.SHA512. Zero selects SHA-256,
+	// the RFC 8613 default. Other values are rejected; SHAKE256, which EDHOC
+	// cipher suite 25 uses, is not supported.
+	HKDFHash crypto.Hash
 	// MasterSecret is high-entropy secret material provisioned securely to
 	// both peers, not a human password. NewContext derives its keys immediately
 	// and does not retain this slice.
@@ -140,8 +178,9 @@ type Context struct {
 	idContext                []byte
 	idContextSet             bool
 	algorithm                AEADAlgorithm
-	senderAEAD               ccm.CCM
-	recipientAEAD            ccm.CCM
+	maxIDSize                int
+	senderAEAD               contextAEAD
+	recipientAEAD            contextAEAD
 	replay                   *ReplayWindow
 	replayRecoveryMu         sync.Mutex
 	replayRecoveryEcho       []byte
@@ -239,8 +278,9 @@ func (c *Context) newReplayRecoveryPeerState(peer string, now time.Time) *replay
 	return state
 }
 
-// NewContext derives keys for the configured AEAD algorithm. The zero-value
-// Algorithm selects AES-CCM-16-64-128. Input byte slices are consumed during
+// NewContext derives keys for the configured AEAD algorithm and HKDF hash.
+// The zero-value Algorithm selects AES-CCM-16-64-128 and the zero-value
+// HKDFHash selects SHA-256. Input byte slices are consumed during
 // construction; identifier slices retained by the
 // Context are copied. Go cannot guarantee complete zeroization of temporary
 // secret copies.
@@ -258,15 +298,15 @@ func NewContext(cfg ContextConfig) (*Context, error) {
 	recipientID := append([]byte{}, cfg.RecipientID...)
 	algorithm := algorithmParameters(cfg.Algorithm)
 
-	senderKey, err := deriveKey(cfg.MasterSecret, cfg.MasterSalt, senderID, idContext, "Key", algorithm.keySize, cfg.Algorithm)
+	senderKey, err := deriveKey(cfg.HKDFHash, cfg.MasterSecret, cfg.MasterSalt, senderID, idContext, "Key", algorithm.keySize, cfg.Algorithm)
 	if err != nil {
 		return nil, err
 	}
-	recipientKey, err := deriveKey(cfg.MasterSecret, cfg.MasterSalt, recipientID, idContext, "Key", algorithm.keySize, cfg.Algorithm)
+	recipientKey, err := deriveKey(cfg.HKDFHash, cfg.MasterSecret, cfg.MasterSalt, recipientID, idContext, "Key", algorithm.keySize, cfg.Algorithm)
 	if err != nil {
 		return nil, err
 	}
-	commonIV, err := deriveKey(cfg.MasterSecret, cfg.MasterSalt, []byte{}, idContext, "IV", aeadNonceSize, cfg.Algorithm)
+	commonIV, err := deriveKey(cfg.HKDFHash, cfg.MasterSecret, cfg.MasterSalt, []byte{}, idContext, "IV", algorithm.nonceSize, cfg.Algorithm)
 	if err != nil {
 		return nil, err
 	}
@@ -277,11 +317,11 @@ func NewContext(cfg ContextConfig) (*Context, error) {
 		}
 	}
 
-	senderAEAD, err := newContextAEAD(senderKey, algorithm.tagSize, "sender")
+	senderAEAD, err := newContextAEAD(senderKey, algorithm, "sender")
 	if err != nil {
 		return nil, err
 	}
-	recipientAEAD, err := newContextAEAD(recipientKey, algorithm.tagSize, "recipient")
+	recipientAEAD, err := newContextAEAD(recipientKey, algorithm, "recipient")
 	if err != nil {
 		return nil, err
 	}
@@ -309,6 +349,7 @@ func NewContext(cfg ContextConfig) (*Context, error) {
 		idContext:                idContext,
 		idContextSet:             cfg.IDContext != nil,
 		algorithm:                cfg.Algorithm,
+		maxIDSize:                algorithm.nonceSize - 6,
 		senderAEAD:               senderAEAD,
 		recipientAEAD:            recipientAEAD,
 		replay:                   replay,
@@ -332,17 +373,15 @@ func senderSequenceFingerprint(senderKey, commonIV []byte) [sha256.Size]byte {
 }
 
 func validateContextConfig(cfg ContextConfig) (ContextConfig, error) {
-	if cfg.Algorithm == 0 {
-		cfg.Algorithm = AEADAlgorithmAESCCM16_64_128
-	}
-	if algorithmParameters(cfg.Algorithm).keySize == 0 {
-		return cfg, fmt.Errorf("%w: COSE algorithm %d", ErrUnsupportedAlgorithm, cfg.Algorithm)
+	if err := validateContextAlgorithms(&cfg); err != nil {
+		return cfg, err
 	}
 	if len(cfg.MasterSecret) == 0 {
 		return cfg, fmt.Errorf("%w: master secret is empty", ErrInvalidContext)
 	}
-	if len(cfg.SenderID) > maxIdentifierSize || len(cfg.RecipientID) > maxIdentifierSize {
-		return cfg, fmt.Errorf("%w: AES-CCM sender and recipient IDs must be at most %d bytes", ErrInvalidContext, maxIdentifierSize)
+	if maxIDSize := algorithmParameters(cfg.Algorithm).nonceSize - 6; len(cfg.SenderID) > maxIDSize || len(cfg.RecipientID) > maxIDSize {
+		return cfg, fmt.Errorf("%w: sender and recipient IDs must be at most %d bytes for COSE algorithm %d",
+			ErrInvalidContext, maxIDSize, cfg.Algorithm)
 	}
 	if bytes.Equal(cfg.SenderID, cfg.RecipientID) {
 		return cfg, fmt.Errorf("%w: sender and recipient IDs must differ", ErrInvalidContext)
@@ -373,6 +412,22 @@ func validateContextConfig(cfg ContextConfig) (ContextConfig, error) {
 	return cfg, nil
 }
 
+func validateContextAlgorithms(cfg *ContextConfig) error {
+	if cfg.Algorithm == 0 {
+		cfg.Algorithm = AEADAlgorithmAESCCM16_64_128
+	}
+	if algorithmParameters(cfg.Algorithm).keySize == 0 {
+		return fmt.Errorf("%w: COSE algorithm %d", ErrUnsupportedAlgorithm, cfg.Algorithm)
+	}
+	if cfg.HKDFHash == 0 {
+		cfg.HKDFHash = crypto.SHA256
+	}
+	if cfg.HKDFHash != crypto.SHA256 && cfg.HKDFHash != crypto.SHA384 && cfg.HKDFHash != crypto.SHA512 {
+		return fmt.Errorf("%w: %v", ErrUnsupportedHKDFHash, cfg.HKDFHash)
+	}
+	return nil
+}
+
 func validateQBlock2ObserveWindowSize(cfg *ContextConfig) error {
 	if cfg.QBlock2ObserveWindowSize == 0 {
 		cfg.QBlock2ObserveWindowSize = defaultQBlock2ObserveWindowSize
@@ -397,32 +452,103 @@ func validateContextPersistencePolicy(cfg ContextConfig) error {
 	return nil
 }
 
+type aeadKind uint8
+
+const (
+	aeadKindCCM aeadKind = iota + 1
+	aeadKindGCM
+	aeadKindChaCha20Poly1305
+)
+
 type aeadParameters struct {
-	keySize int
-	tagSize int
+	kind      aeadKind
+	keySize   int
+	tagSize   int
+	nonceSize int
 }
 
 func algorithmParameters(algorithm AEADAlgorithm) aeadParameters {
 	switch algorithm {
+	case AEADAlgorithmA128GCM:
+		return aeadParameters{kind: aeadKindGCM, keySize: 16, tagSize: 16, nonceSize: 12}
+	case AEADAlgorithmA192GCM:
+		return aeadParameters{kind: aeadKindGCM, keySize: 24, tagSize: 16, nonceSize: 12}
+	case AEADAlgorithmA256GCM:
+		return aeadParameters{kind: aeadKindGCM, keySize: 32, tagSize: 16, nonceSize: 12}
 	case AEADAlgorithmAESCCM16_64_128:
-		return aeadParameters{keySize: 16, tagSize: 8}
+		return aeadParameters{kind: aeadKindCCM, keySize: 16, tagSize: 8, nonceSize: 13}
 	case AEADAlgorithmAESCCM16_64_256:
-		return aeadParameters{keySize: 32, tagSize: 8}
+		return aeadParameters{kind: aeadKindCCM, keySize: 32, tagSize: 8, nonceSize: 13}
+	case AEADAlgorithmAESCCM64_64_128:
+		return aeadParameters{kind: aeadKindCCM, keySize: 16, tagSize: 8, nonceSize: 7}
+	case AEADAlgorithmAESCCM64_64_256:
+		return aeadParameters{kind: aeadKindCCM, keySize: 32, tagSize: 8, nonceSize: 7}
+	case AEADAlgorithmChaCha20Poly1305:
+		return aeadParameters{kind: aeadKindChaCha20Poly1305, keySize: 32, tagSize: 16, nonceSize: 12}
 	case AEADAlgorithmAESCCM16_128_128:
-		return aeadParameters{keySize: 16, tagSize: 16}
+		return aeadParameters{kind: aeadKindCCM, keySize: 16, tagSize: 16, nonceSize: 13}
 	case AEADAlgorithmAESCCM16_128_256:
-		return aeadParameters{keySize: 32, tagSize: 16}
+		return aeadParameters{kind: aeadKindCCM, keySize: 32, tagSize: 16, nonceSize: 13}
+	case AEADAlgorithmAESCCM64_128_128:
+		return aeadParameters{kind: aeadKindCCM, keySize: 16, tagSize: 16, nonceSize: 7}
+	case AEADAlgorithmAESCCM64_128_256:
+		return aeadParameters{kind: aeadKindCCM, keySize: 32, tagSize: 16, nonceSize: 7}
 	default:
 		return aeadParameters{}
 	}
 }
 
-func newContextAEAD(key []byte, tagSize int, endpoint string) (ccm.CCM, error) {
+// contextAEAD is an AEAD that also reports its largest accepted plaintext.
+type contextAEAD interface {
+	cipher.AEAD
+	MaxLength() int
+}
+
+// boundedAEAD adds a fixed plaintext limit to an AEAD that has none of its
+// own in its interface.
+type boundedAEAD struct {
+	cipher.AEAD
+	maxLength int
+}
+
+func (a boundedAEAD) MaxLength() int {
+	return a.maxLength
+}
+
+const (
+	// gcmMaxLength is the NIST SP 800-38D plaintext limit, 2^39-256 bits.
+	gcmMaxLength = uint64(1<<36 - 32)
+	// chaCha20Poly1305MaxLength is the RFC 8439 plaintext limit.
+	chaCha20Poly1305MaxLength = uint64(1<<38 - 64)
+)
+
+func clampMaxLength(limit uint64) int {
+	if limit > uint64(math.MaxInt) {
+		return math.MaxInt
+	}
+	return int(limit)
+}
+
+func newContextAEAD(key []byte, algorithm aeadParameters, endpoint string) (contextAEAD, error) {
+	if algorithm.kind == aeadKindChaCha20Poly1305 {
+		aead, err := chacha20poly1305.New(key)
+		if err != nil {
+			return nil, fmt.Errorf("create OSCORE %s AEAD: %w", endpoint, err)
+		}
+		return boundedAEAD{AEAD: aead, maxLength: clampMaxLength(chaCha20Poly1305MaxLength)}, nil
+	}
 	block, err := aes.NewCipher(key)
 	if err != nil {
 		return nil, fmt.Errorf("create OSCORE %s cipher: %w", endpoint, err)
 	}
-	aead, err := ccm.NewCCM(block, tagSize, aeadNonceSize)
+	if algorithm.kind == aeadKindGCM {
+		aead, gcmErr := cipher.NewGCM(block)
+		if gcmErr != nil {
+			return nil, fmt.Errorf("create OSCORE %s AEAD: %w", endpoint, gcmErr)
+		}
+		return boundedAEAD{AEAD: aead, maxLength: clampMaxLength(gcmMaxLength)}, nil
+	}
+	aead, err := ccm.NewCCM(block, algorithm.tagSize, algorithm.nonceSize)
 	if err != nil {
 		return nil, fmt.Errorf("create OSCORE %s AEAD: %w", endpoint, err)
 	}
@@ -465,7 +591,7 @@ func (c *Context) IDContext() ([]byte, bool) {
 	return append([]byte{}, c.idContext...), true
 }
 
-func deriveKey(secret, salt, id, idContext []byte, label string, length int, algorithm AEADAlgorithm) ([]byte, error) {
+func deriveKey(hash crypto.Hash, secret, salt, id, idContext []byte, label string, length int, algorithm AEADAlgorithm) ([]byte, error) {
 	info := make([]byte, 0, 32+len(id)+len(idContext))
 	info = appendCBORHead(info, 4, 5)
 	info = appendCBORBytes(info, id)
@@ -480,7 +606,7 @@ func deriveKey(secret, salt, id, idContext []byte, label string, length int, alg
 	info = appendCBORHead(info, 0, uint64(uint(length)))
 
 	key := make([]byte, length)
-	if _, err := io.ReadFull(hkdf.New(sha256.New, secret, salt, info), key); err != nil {
+	if _, err := io.ReadFull(hkdf.New(hash.New, secret, salt, info), key); err != nil {
 		return nil, fmt.Errorf("derive OSCORE %s: %w", label, err)
 	}
 	return key, nil
@@ -581,13 +707,14 @@ func (c *Context) nonce(partialIV, senderID []byte) ([]byte, error) {
 	if _, err := decodePartialIV(partialIV); err != nil {
 		return nil, err
 	}
-	if len(senderID) > maxIdentifierSize {
-		return nil, fmt.Errorf("%w: sender ID exceeds %d bytes", ErrInvalidContext, maxIdentifierSize)
+	if len(senderID) > c.maxIDSize {
+		return nil, fmt.Errorf("%w: sender ID exceeds %d bytes", ErrInvalidContext, c.maxIDSize)
 	}
-	nonceInput := make([]byte, aeadNonceSize)
+	nonceSize := len(c.commonIV)
+	nonceInput := make([]byte, nonceSize)
 	nonceInput[0] = byte(len(senderID) & 0xff)
-	copy(nonceInput[1+aeadNonceSize-6-len(senderID):1+aeadNonceSize-6], senderID)
-	copy(nonceInput[aeadNonceSize-len(partialIV):], partialIV)
+	copy(nonceInput[1+c.maxIDSize-len(senderID):1+c.maxIDSize], senderID)
+	copy(nonceInput[nonceSize-len(partialIV):], partialIV)
 	for i := range nonceInput {
 		nonceInput[i] ^= c.commonIV[i]
 	}
