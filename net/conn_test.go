@@ -5,10 +5,12 @@ import (
 	"errors"
 	"io"
 	"net"
+	"os"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/pion/dtls/v3"
 	"github.com/plgd-dev/go-coap/v3/internal/requestnotsent"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -173,6 +175,43 @@ func (c *cancelOnDeadlineConn) Write(data []byte) (int, error) {
 	return c.Conn.Write(data)
 }
 
+func TestConnWriteWithContextPreservesWriteError(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		err  error
+	}{
+		{name: "sentinel", err: io.EOF},
+		{name: "typed", err: &net.OpError{Op: "write", Err: io.EOF}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			raw, peer := net.Pipe()
+			defer peer.Close()
+			conn := NewConn(&scriptedWriteConn{Conn: raw, results: []scriptedWriteResult{{err: tt.err}}})
+			defer conn.Close()
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			err := conn.WriteWithContext(ctx, []byte("frame"))
+			require.Same(t, tt.err, err)
+		})
+	}
+}
+
+func TestConnWriteWithContextJoinsCancellationAndWriteError(t *testing.T) {
+	raw, peer := net.Pipe()
+	defer peer.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	conn := NewConn(&scriptedWriteConn{
+		Conn: raw, results: []scriptedWriteResult{{err: io.EOF}}, onWrite: cancel,
+	})
+	defer conn.Close()
+
+	err := conn.WriteWithContext(ctx, []byte("frame"))
+	require.ErrorIs(t, err, io.EOF)
+	require.ErrorIs(t, err, context.Canceled)
+}
+
 func TestConnWriteCanceledBeforeFirstWriteIsNotSent(t *testing.T) {
 	raw, peer := net.Pipe()
 	defer peer.Close()
@@ -201,6 +240,127 @@ func TestDTLSCompletedWriteWinsCancellation(t *testing.T) {
 	}
 	_, ok := waitDTLSWriteResult(ctx, make(chan dtlsWriteResult, 1))
 	require.False(t, ok)
+}
+
+type partialDatagramDTLSConn struct {
+	net.Conn
+	writeErr  error
+	datagrams chan []byte
+	writes    int
+}
+
+func (c *partialDatagramDTLSConn) ConnectionState() (dtls.State, bool) { return dtls.State{}, true }
+
+func (c *partialDatagramDTLSConn) Write(data []byte) (int, error) {
+	c.writes++
+	c.datagrams <- append([]byte(nil), data[:1]...)
+	return 0, c.writeErr
+}
+
+func TestDTLSCompletedWriteErrorAfterDatagram(t *testing.T) {
+	otherErr := errors.New("write failed")
+	for _, tt := range []struct {
+		name       string
+		err        error
+		wantClosed bool
+	}{
+		{name: "context deadline", err: context.DeadlineExceeded, wantClosed: true},
+		{name: "transport timeout", err: os.ErrDeadlineExceeded, wantClosed: true},
+		{name: "context canceled", err: context.Canceled, wantClosed: true},
+		{name: "other error", err: otherErr},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			raw, peer := net.Pipe()
+			defer peer.Close()
+			underlying := &partialDatagramDTLSConn{Conn: raw, writeErr: tt.err, datagrams: make(chan []byte, 2)}
+			conn := NewConn(underlying)
+			defer conn.Close()
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			require.ErrorIs(t, conn.WriteWithContext(ctx, []byte("frame")), tt.err)
+			require.Equal(t, []byte("f"), <-underlying.datagrams)
+			err := conn.WriteWithContext(ctx, []byte("next"))
+			if tt.wantClosed {
+				require.ErrorIs(t, err, ErrConnectionIsClosed)
+				require.Equal(t, 1, underlying.writes)
+			} else {
+				require.ErrorIs(t, err, tt.err)
+				require.Equal(t, 2, underlying.writes)
+			}
+		})
+	}
+}
+
+type blockedDTLSWriteConn struct {
+	net.Conn
+	started  chan struct{}
+	stopped  chan struct{}
+	finished chan struct{}
+	closeErr error
+}
+
+func (c *blockedDTLSWriteConn) ConnectionState() (dtls.State, bool) { return dtls.State{}, true }
+
+func (c *blockedDTLSWriteConn) SetWriteDeadline(time.Time) error { return nil }
+
+func (c *blockedDTLSWriteConn) Write([]byte) (int, error) {
+	close(c.started)
+	defer close(c.finished)
+	<-c.stopped
+	return 0, net.ErrClosed
+}
+
+func (c *blockedDTLSWriteConn) Close() error {
+	close(c.stopped)
+	return errors.Join(c.Conn.Close(), c.closeErr)
+}
+
+func TestDTLSInterruptedWriteReportsCloseError(t *testing.T) {
+	raw, peer := net.Pipe()
+	defer peer.Close()
+	closeErr := errors.New("close failed")
+	underlying := &blockedDTLSWriteConn{
+		Conn: raw, started: make(chan struct{}), stopped: make(chan struct{}),
+		finished: make(chan struct{}), closeErr: closeErr,
+	}
+	reported := make(chan error, 2)
+	conn := NewConnV1(underlying, func(err error) { reported <- err })
+	defer conn.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	result := make(chan error, 1)
+	go func() { result <- conn.WriteWithContext(ctx, []byte("frame")) }()
+	select {
+	case <-underlying.started:
+	case <-time.After(time.Second):
+		t.Fatal("DTLS write did not start")
+	}
+	cancel()
+	select {
+	case err := <-result:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-time.After(time.Second):
+		t.Fatal("DTLS write did not return after cancellation")
+	}
+	select {
+	case err := <-reported:
+		require.ErrorIs(t, err, closeErr)
+		require.ErrorContains(t, err, "cannot close DTLS connection")
+	case <-time.After(time.Second):
+		t.Fatal("DTLS close error was not reported")
+	}
+	select {
+	case <-underlying.finished:
+	case <-time.After(time.Second):
+		t.Fatal("underlying DTLS write did not finish")
+	}
+	conn.closeDTLSAsync()
+	select {
+	case err := <-reported:
+		t.Fatalf("close error reported more than once: %v", err)
+	default:
+	}
 }
 
 type observedContext struct {

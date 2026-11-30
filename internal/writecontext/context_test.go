@@ -132,6 +132,66 @@ func TestNewFirstCancellationRemainsStable(t *testing.T) {
 	}
 }
 
+type expiredDeadlineContext struct {
+	context.Context
+	deadline time.Time
+	done     chan struct{}
+}
+
+func (c expiredDeadlineContext) Deadline() (time.Time, bool) {
+	return c.deadline, true
+}
+
+func (c expiredDeadlineContext) Done() <-chan struct{} { return c.done }
+
+func (c expiredDeadlineContext) Err() error {
+	select {
+	case <-c.done:
+		return context.Canceled
+	default:
+		return nil
+	}
+}
+
+func TestErrorExpiredDeadlineDoesNotWaitForDone(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		wrap    bool
+		nilDone bool
+		timeout time.Duration
+	}{
+		{name: "direct"},
+		{name: "direct with nil done", nilDone: true},
+		{name: "wrapped", wrap: true},
+		{name: "wrapped with nil done", wrap: true, nilDone: true},
+		{name: "wrapped with later timeout", wrap: true, timeout: time.Hour},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			request := expiredDeadlineContext{
+				Context: context.Background(), deadline: time.Now().Add(-time.Second),
+			}
+			if !tt.nilDone {
+				request.done = make(chan struct{})
+				defer close(request.done)
+			}
+			var ctx context.Context = request
+			if tt.wrap {
+				var cancel func()
+				ctx, cancel = New(request, context.Background(), tt.timeout)
+				defer cancel()
+			}
+			result := make(chan error, 1)
+			go func() { result <- Error(ctx) }()
+			select {
+			case err := <-result:
+				require.ErrorIs(t, err, context.DeadlineExceeded)
+			case <-time.After(time.Second):
+				t.Fatal("Error blocked waiting for the context to cancel")
+			}
+		})
+	}
+}
+
 func TestNewRequestDeadlineAndDisabledTimeout(t *testing.T) {
 	for _, timeout := range []time.Duration{0, -time.Second} {
 		t.Run(timeout.String(), func(t *testing.T) {

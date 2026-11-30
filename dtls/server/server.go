@@ -29,8 +29,9 @@ type Server struct {
 	cancel context.CancelFunc
 	cfg    *Config
 
-	listenMutex sync.Mutex
-	listen      Listener
+	reportCloseError func(error)
+	listenMutex      sync.Mutex
+	listen           Listener
 }
 
 // A Option sets options such as credentials, codec and keepalive parameters, etc.
@@ -81,9 +82,10 @@ func New(opt ...Option) *Server {
 	}
 
 	return &Server{
-		ctx:    ctx,
-		cancel: cancel,
-		cfg:    &cfg,
+		ctx:              ctx,
+		cancel:           cancel,
+		cfg:              &cfg,
+		reportCloseError: errorsFunc,
 	}
 }
 
@@ -140,7 +142,9 @@ func (s *Server) serveConnection(connections *connections.Connections, rw net.Co
 
 	inactivityMonitor := s.cfg.CreateInactivityMonitor()
 	requestMonitor := s.cfg.RequestMonitor
-	dtlsConn := coapNet.NewConn(rw)
+	dtlsConn := coapNet.NewConnV1(rw, func(err error) {
+		s.reportCloseError(fmt.Errorf("dtls: %v: %w", rw.RemoteAddr(), err))
+	})
 	cc := s.createConn(dtlsConn, inactivityMonitor, requestMonitor)
 	if s.cfg.OnNewConn != nil {
 		s.cfg.OnNewConn(cc)

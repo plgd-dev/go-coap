@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"net"
 	stdatomic "sync/atomic"
 	"time"
@@ -25,13 +24,24 @@ type Conn struct {
 	connection       net.Conn
 	closed           atomic.Bool
 	handshakeContext func(ctx context.Context) error
+	onError          func(error)
 	writeGate        chan struct{}
 }
 
 // NewConn creates connection over net.Conn.
 func NewConn(c net.Conn) *Conn {
+	return NewConnV1(c, func(error) {})
+}
+
+// NewConnV1 creates a connection and reports asynchronous close errors through
+// onError. A nil callback disables error reporting.
+func NewConnV1(c net.Conn, onError func(error)) *Conn {
+	if onError == nil {
+		onError = func(error) {}
+	}
 	connection := Conn{
 		connection: c,
+		onError:    onError,
 		writeGate:  make(chan struct{}, 1),
 	}
 
@@ -140,6 +150,7 @@ func (c *Conn) abortStream() error {
 
 type dtlsWriteResult struct {
 	written int
+	started bool
 	err     error
 }
 
@@ -167,19 +178,21 @@ func (c *Conn) writeDTLSWithContext(ctx context.Context, data []byte) error {
 	data = bytes.Clone(data)
 	var state stdatomic.Int32
 	var written int
+	var started bool
 	err := c.withWriteContext(ctx, func() error {
 		go func() {
 			if !state.CompareAndSwap(writePending, writeStarted) {
 				return
 			}
-			n, started, writeErr := c.writeAll(ctx, data)
-			if !started && writeErr != nil && ctx.Err() != nil {
+			n, didStart, writeErr := c.writeAll(ctx, data)
+			if !didStart && writeErr != nil && ctx.Err() != nil {
 				writeErr = &requestnotsent.Error{Err: writecontext.Error(ctx)}
 			}
-			result <- dtlsWriteResult{written: n, err: writeErr}
+			result <- dtlsWriteResult{written: n, started: didStart, err: writeErr}
 		}()
 		if r, ok := waitDTLSWriteResult(ctx, result); ok {
 			written = r.written
+			started = r.started
 			return r.err
 		}
 		if state.CompareAndSwap(writePending, writeCanceled) {
@@ -188,7 +201,7 @@ func (c *Conn) writeDTLSWithContext(ctx context.Context, data []byte) error {
 		c.closeDTLSAsync()
 		return writecontext.Error(ctx)
 	})
-	if err != nil && written > 0 {
+	if err != nil && (written > 0 || (started && (errors.Is(err, context.Canceled) || isWriteTimeout(err)))) {
 		c.closeDTLSAsync()
 	}
 	return err
@@ -200,7 +213,7 @@ func (c *Conn) closeDTLSAsync() {
 	}
 	go func() {
 		if err := c.connection.Close(); err != nil {
-			log.Printf("cannot close DTLS connection after interrupted write: %v", err)
+			c.onError(fmt.Errorf("cannot close DTLS connection after interrupted write: %w", err))
 		}
 	}()
 }
@@ -209,6 +222,10 @@ func (c *Conn) tlsWriteTimedOut(err error, started bool) bool {
 	if _, ok := c.connection.(*tls.Conn); !ok || !started {
 		return false
 	}
+	return isWriteTimeout(err)
+}
+
+func isWriteTimeout(err error) bool {
 	var netErr net.Error
 	return errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout())
 }
@@ -260,7 +277,9 @@ func (c *Conn) withWriteContext(ctx context.Context, write func() error) (err er
 	}()
 	err = write()
 	if err != nil {
-		err = errors.Join(writecontext.Error(ctx), err)
+		if ctxErr := writecontext.Error(ctx); ctxErr != nil {
+			err = errors.Join(ctxErr, err)
+		}
 	}
 	return err
 }

@@ -16,14 +16,58 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+const tcpTransport = "tcp"
+
 type startedConn struct {
 	net.Conn
 	started chan struct{}
 }
 
+type expiredContext struct {
+	context.Context
+	deadline time.Time
+}
+
+func (c expiredContext) Deadline() (time.Time, bool) {
+	return c.deadline, true
+}
+
 func (c *startedConn) Write(data []byte) (int, error) {
 	close(c.started)
 	return c.Conn.Write(data)
+}
+
+func TestTransportWriteExpiredCustomContext(t *testing.T) {
+	for _, transport := range []string{tcpTransport, "udp"} {
+		t.Run(transport, func(t *testing.T) {
+			parent, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			ctx := expiredContext{Context: parent, deadline: time.Now().Add(-time.Second)}
+			var write func() error
+			switch transport {
+			case tcpTransport:
+				raw, peer := net.Pipe()
+				defer peer.Close()
+				conn := coapNet.NewConn(raw)
+				defer conn.Close()
+				write = func() error { return conn.WriteWithContext(ctx, []byte("frame")) }
+			case "udp":
+				conn, err := coapNet.NewListenUDP("udp4", "127.0.0.1:0")
+				require.NoError(t, err)
+				defer conn.Close()
+				addr := conn.LocalAddr().(*net.UDPAddr)
+				write = func() error { return conn.WriteWithContext(ctx, addr, []byte("frame")) }
+			}
+			result := make(chan error, 1)
+			go func() { result <- write() }()
+			select {
+			case err := <-result:
+				require.ErrorIs(t, err, context.DeadlineExceeded)
+			case <-time.After(time.Second):
+				t.Fatal("write blocked waiting for the context to cancel")
+			}
+		})
+	}
 }
 
 func TestStreamSessionWriteCauses(t *testing.T) {
@@ -35,7 +79,7 @@ func TestStreamSessionWriteCauses(t *testing.T) {
 		serverTimeout   = "server timeout"
 		sessionClose    = "session close"
 	)
-	for _, transport := range []string{"tcp", dtlsTransport} {
+	for _, transport := range []string{tcpTransport, dtlsTransport} {
 		for _, cause := range []string{requestDeadline, serverTimeout, requestCancel, sessionClose, inheritedClose} {
 			t.Run(transport+"/"+cause, func(t *testing.T) {
 				raw, peer := net.Pipe()
@@ -47,7 +91,7 @@ func TestStreamSessionWriteCauses(t *testing.T) {
 				var closeSession func() error
 				var sessionCtx context.Context
 				switch transport {
-				case "tcp":
+				case tcpTransport:
 					session := tcpClient.NewSession(context.Background(), conn, 1024, nil, true, false, nil, nil, 1024, pool.New(0, 0))
 					write, closeSession = session.WriteMessage, session.Close
 					sessionCtx = session.Context()

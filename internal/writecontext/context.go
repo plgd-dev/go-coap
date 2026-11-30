@@ -14,8 +14,9 @@ var ErrWriteTimeout = fmt.Errorf("server write timeout: %w", context.DeadlineExc
 
 type requestDeadline struct {
 	context.Context
-	request      context.Context
-	cancellation *cancellation
+	request       context.Context
+	cancellation  *cancellation
+	cancelRequest func()
 }
 
 type cancellation struct {
@@ -74,14 +75,14 @@ func New(ctx, closeCtx context.Context, timeout time.Duration) (context.Context,
 	stop := context.AfterFunc(closeCtx, func() { cancellation.cancelWith(context.Canceled, net.ErrClosed) })
 	if timeout > 0 {
 		timedCtx, timedCancel := context.WithTimeoutCause(ctx, timeout, ErrWriteTimeout)
-		return requestDeadline{Context: timedCtx, request: request, cancellation: cancellation}, func() {
+		return requestDeadline{Context: timedCtx, request: request, cancellation: cancellation, cancelRequest: cancelRequest}, func() {
 			stopRequest()
 			stop()
 			cancellation.cancelWith(context.Canceled, context.Canceled)
 			timedCancel()
 		}
 	}
-	return requestDeadline{Context: ctx, request: request, cancellation: cancellation}, func() {
+	return requestDeadline{Context: ctx, request: request, cancellation: cancellation, cancelRequest: cancelRequest}, func() {
 		stopRequest()
 		stop()
 		cancellation.cancelWith(context.Canceled, context.Canceled)
@@ -89,13 +90,34 @@ func New(ctx, closeCtx context.Context, timeout time.Duration) (context.Context,
 }
 
 // Error joins a context's cancellation and cause, preserving both identities.
+// An expired external deadline is reported without waiting for its cancellation.
 func Error(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return errors.Join(err, context.Cause(ctx))
 	}
-	if deadline, ok := ctx.Deadline(); ok && !time.Now().Before(deadline) {
-		<-ctx.Done()
-		return errors.Join(ctx.Err(), context.Cause(ctx))
+	deadline, ok := ctx.Deadline()
+	if !ok || time.Now().Before(deadline) {
+		return nil
 	}
-	return nil
+	if err := ctx.Err(); err != nil {
+		return errors.Join(err, context.Cause(ctx))
+	}
+	c, ok := ctx.(requestDeadline)
+	if !ok {
+		return context.DeadlineExceeded
+	}
+	// This deadline belongs to the standard-library timer created by New.
+	if timeout, ok := c.Context.Deadline(); ok && !time.Now().Before(timeout) {
+		<-c.Done()
+		return errors.Join(c.Err(), context.Cause(c))
+	}
+	err := Error(c.request)
+	if c.request.Err() != nil {
+		c.cancelRequest()
+		return errors.Join(c.Err(), context.Cause(c))
+	}
+	if err != nil {
+		return err
+	}
+	return context.DeadlineExceeded
 }
