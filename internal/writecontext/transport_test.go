@@ -97,6 +97,7 @@ func TestStreamSessionWriteCauses(t *testing.T) {
 					switch cause {
 					case requestDeadline:
 						require.ErrorIs(t, err, context.DeadlineExceeded)
+						require.NotErrorIs(t, err, context.Canceled)
 						require.NotErrorIs(t, err, coapNet.ErrWriteTimeout)
 					case serverTimeout:
 						require.ErrorIs(t, err, context.DeadlineExceeded)

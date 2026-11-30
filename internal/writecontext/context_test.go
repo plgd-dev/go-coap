@@ -70,6 +70,23 @@ func TestNewPreservesRequestCauseAndValues(t *testing.T) {
 	require.ErrorIs(t, Error(ctx), cause)
 }
 
+func TestNewPreservesRequestDeadlineCause(t *testing.T) {
+	cause := errors.New("request deadline")
+	request, cancelRequest := context.WithTimeoutCause(context.Background(), 100*time.Millisecond, cause)
+	defer cancelRequest()
+	ctx, cancel := New(request, context.Background(), time.Second)
+	defer cancel()
+	select {
+	case <-ctx.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("request deadline did not propagate")
+	}
+	require.ErrorIs(t, ctx.Err(), context.DeadlineExceeded)
+	require.ErrorIs(t, Error(ctx), cause)
+	require.NotErrorIs(t, Error(ctx), context.Canceled)
+	require.NotErrorIs(t, Error(ctx), ErrWriteTimeout)
+}
+
 func TestNewRequestDeadlineAndDisabledTimeout(t *testing.T) {
 	for _, timeout := range []time.Duration{0, -time.Second} {
 		t.Run(timeout.String(), func(t *testing.T) {
@@ -87,6 +104,8 @@ func TestNewRequestDeadlineAndDisabledTimeout(t *testing.T) {
 				t.Fatal("request deadline did not cancel write context")
 			}
 			require.ErrorIs(t, context.Cause(ctx), context.DeadlineExceeded)
+			require.ErrorIs(t, ctx.Err(), context.DeadlineExceeded)
+			require.NotErrorIs(t, Error(ctx), context.Canceled)
 			require.NotErrorIs(t, Error(ctx), ErrWriteTimeout)
 		})
 	}

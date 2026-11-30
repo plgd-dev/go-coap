@@ -45,8 +45,7 @@ type Session struct {
 // NewSession creates a UDP session. Optional error handlers receive recoverable
 // datagram errors; otherwise the default client error handler is used.
 func NewSession(
-	ctx context.Context,
-	doneCtx context.Context,
+	ctx, doneCtx context.Context,
 	connection *coapNet.UDPConn,
 	raddr *net.UDPAddr,
 	maxMessageSize uint32,
@@ -54,38 +53,42 @@ func NewSession(
 	closeSocket bool,
 	errorHandlers ...client.ErrorFunc,
 ) *Session {
-	return newSession(ctx, doneCtx, connection, raddr, maxMessageSize, mtu, closeSocket, 0, errorHandlers...)
+	return newSession(sessionConfig{
+		ctx: ctx, doneCtx: doneCtx, connection: connection, raddr: raddr,
+		maxMessageSize: maxMessageSize, mtu: mtu, closeSocket: closeSocket, errorHandlers: errorHandlers,
+	})
 }
 
-func newSession(
-	ctx context.Context,
-	doneCtx context.Context,
-	connection *coapNet.UDPConn,
-	raddr *net.UDPAddr,
-	maxMessageSize uint32,
-	mtu uint16,
-	closeSocket bool,
-	writeTimeout time.Duration,
-	errorHandlers ...client.ErrorFunc,
-) *Session {
-	ctx, cancel := context.WithCancel(ctx)
+type sessionConfig struct {
+	ctx, doneCtx   context.Context
+	connection     *coapNet.UDPConn
+	raddr          *net.UDPAddr
+	maxMessageSize uint32
+	mtu            uint16
+	closeSocket    bool
+	writeTimeout   time.Duration
+	errorHandlers  []client.ErrorFunc
+}
 
-	doneCtx, doneCancel := context.WithCancel(doneCtx)
+func newSession(cfg sessionConfig) *Session {
+	ctx, cancel := context.WithCancel(cfg.ctx)
+
+	doneCtx, doneCancel := context.WithCancel(cfg.doneCtx)
 	s := &Session{
 		cancel:         cancel,
-		connection:     connection,
-		raddr:          raddr,
-		maxMessageSize: maxMessageSize,
-		mtu:            mtu,
-		closeSocket:    closeSocket,
+		connection:     cfg.connection,
+		raddr:          cfg.raddr,
+		maxMessageSize: cfg.maxMessageSize,
+		mtu:            cfg.mtu,
+		closeSocket:    cfg.closeSocket,
 		doneCtx:        doneCtx,
 		doneCancel:     doneCancel,
 		errors:         client.DefaultConfig.Errors,
-		writeTimeout:   writeTimeout,
+		writeTimeout:   cfg.writeTimeout,
 	}
-	if len(errorHandlers) > 0 {
+	if len(cfg.errorHandlers) > 0 {
 		s.errors = func(err error) {
-			for _, handler := range errorHandlers {
+			for _, handler := range cfg.errorHandlers {
 				if handler != nil {
 					handler(err)
 				}

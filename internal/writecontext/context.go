@@ -25,6 +25,15 @@ func (c requestDeadline) Deadline() (time.Time, bool) {
 	return deadline, hasDeadline
 }
 
+func (c requestDeadline) Err() error {
+	err := c.Context.Err()
+	if err == context.Canceled && c.request.Err() == context.DeadlineExceeded &&
+		errors.Is(context.Cause(c.Context), context.Cause(c.request)) {
+		return context.DeadlineExceeded
+	}
+	return err
+}
+
 // New returns a context canceled with the request, session close, or timeout.
 func New(ctx, closeCtx context.Context, timeout time.Duration) (context.Context, func()) {
 	request := ctx

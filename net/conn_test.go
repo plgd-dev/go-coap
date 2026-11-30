@@ -5,9 +5,11 @@ import (
 	"errors"
 	"io"
 	"net"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/plgd-dev/go-coap/v3/internal/requestnotsent"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -153,13 +155,62 @@ type limitedWriteConn struct {
 	limit int
 }
 
+type cancelOnDeadlineConn struct {
+	net.Conn
+	cancel context.CancelFunc
+	writes int
+}
+
+func (c *cancelOnDeadlineConn) SetWriteDeadline(deadline time.Time) error {
+	if !deadline.IsZero() {
+		c.cancel()
+	}
+	return c.Conn.SetWriteDeadline(deadline)
+}
+
+func (c *cancelOnDeadlineConn) Write(data []byte) (int, error) {
+	c.writes++
+	return c.Conn.Write(data)
+}
+
+func TestConnWriteCanceledBeforeFirstWriteIsNotSent(t *testing.T) {
+	raw, peer := net.Pipe()
+	defer peer.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	underlying := &cancelOnDeadlineConn{Conn: raw, cancel: cancel}
+	conn := NewConn(underlying)
+	defer conn.Close()
+	err := conn.WriteWithContext(ctx, []byte("frame"))
+	var notSent *requestnotsent.Error
+	require.ErrorAs(t, err, &notSent)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Zero(t, underlying.writes)
+}
+
+func TestDTLSCompletedWriteWinsCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	for range 1000 {
+		result := make(chan dtlsWriteResult, 1)
+		result <- dtlsWriteResult{written: 4}
+		got, ok := waitDTLSWriteResult(ctx, result)
+		require.True(t, ok)
+		require.Equal(t, 4, got.written)
+		require.NoError(t, got.err)
+	}
+	_, ok := waitDTLSWriteResult(ctx, make(chan dtlsWriteResult, 1))
+	require.False(t, ok)
+}
+
 type observedContext struct {
 	context.Context
 	waiting chan struct{}
+	once    sync.Once
 }
 
-func (c observedContext) Done() <-chan struct{} {
-	close(c.waiting)
+func (c *observedContext) Done() <-chan struct{} {
+	c.once.Do(func() { close(c.waiting) })
 	return c.Context.Done()
 }
 
@@ -269,6 +320,7 @@ func TestConnWriteWithContextTimeoutAfterPartialWrite(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			client, peer := net.Pipe()
 			defer peer.Close()
+			require.NoError(t, peer.SetReadDeadline(time.Now().Add(2*time.Second)))
 			underlying := client
 			if tt.limitWrites {
 				underlying = &limitedWriteConn{Conn: client, limit: 2}
@@ -350,7 +402,11 @@ func TestConnWriteWithContextQueuedWriteAfterPartialFailure(t *testing.T) {
 	second := make(chan error, 1)
 	go func() { first <- conn.WriteWithContext(context.Background(), []byte("test")) }()
 	<-started
-	go func() { second <- conn.WriteWithContext(context.Background(), []byte("next")) }()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	observed := &observedContext{Context: ctx, waiting: make(chan struct{})}
+	go func() { second <- conn.WriteWithContext(observed, []byte("next")) }()
+	<-observed.waiting
 	close(release)
 	require.ErrorIs(t, <-first, writeErr)
 	require.ErrorIs(t, <-second, ErrConnectionIsClosed)
@@ -384,7 +440,7 @@ func TestConnWriteWithContextCancellationWhileWaiting(t *testing.T) {
 	<-started
 
 	ctx, cancel := context.WithCancel(context.Background())
-	observed := observedContext{Context: ctx, waiting: make(chan struct{})}
+	observed := &observedContext{Context: ctx, waiting: make(chan struct{})}
 	second := make(chan error, 1)
 	go func() { second <- conn.WriteWithContext(observed, []byte("second")) }()
 	<-observed.waiting

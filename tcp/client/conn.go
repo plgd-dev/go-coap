@@ -206,18 +206,13 @@ func NewConnWithOpts(connection *coapNet.Conn, cfg *Config, opts ...Option) *Con
 	cc.observationHandler = observation.NewHandler(&cc, cfg.Handler, limitParallelRequests.Do)
 	cc.Client = client.New(&cc, cc.observationHandler, cfg.GetToken, limitParallelRequests)
 	cc.blockWise = cfgOpts.CreateBlockWise(&cc)
-	session := newSession(cfg.Ctx,
-		connection,
-		cfg.MaxMessageSize,
-		cfg.Errors,
-		cfg.DisableTCPSignalMessageCSM,
-		cfg.CloseSocket,
-		cfgOpts.InactivityMonitor,
-		cfgOpts.RequestMonitor,
-		cfg.ConnectionCacheSize,
-		cfg.MessagePool,
-		cfg.WriteTimeout,
-	)
+	session := newSession(sessionConfig{
+		ctx: cfg.Ctx, connection: connection, maxMessageSize: cfg.MaxMessageSize,
+		errors: cfg.Errors, disableTCPSignalMessageCSM: cfg.DisableTCPSignalMessageCSM,
+		closeSocket: cfg.CloseSocket, inactivityMonitor: cfgOpts.InactivityMonitor,
+		requestMonitor: cfgOpts.RequestMonitor, connectionCacheSize: cfg.ConnectionCacheSize,
+		messagePool: cfg.MessagePool, writeTimeout: cfg.WriteTimeout,
+	})
 	cc.session = session
 	if cc.processReceivedMessage == nil {
 		cc.processReceivedMessage = processReceivedMessage

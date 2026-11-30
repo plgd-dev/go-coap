@@ -584,17 +584,11 @@ func (s *Server) getOrCreateConn(udpConn *coapNet.UDPConn, raddr, laddr *net.UDP
 	warnOverflow = warn
 
 	createBlockWise := s.blockWiseFactory()
-	session := newSession(
-		s.ctx,
-		s.doneCtx,
-		udpConn,
-		raddr,
-		s.cfg.MaxMessageSize,
-		s.cfg.MTU,
-		false,
-		s.cfg.WriteTimeout,
-		s.cfg.Errors,
-	)
+	session := newSession(sessionConfig{
+		ctx: s.ctx, doneCtx: s.doneCtx, connection: udpConn, raddr: raddr,
+		maxMessageSize: s.cfg.MaxMessageSize, mtu: s.cfg.MTU,
+		writeTimeout: s.cfg.WriteTimeout, errorHandlers: []client.ErrorFunc{s.cfg.Errors},
+	})
 	monitor := s.cfg.CreateInactivityMonitor()
 	cfg := client.DefaultConfig
 	cfg.TransmissionNStart = s.cfg.TransmissionNStart

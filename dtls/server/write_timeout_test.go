@@ -44,6 +44,8 @@ type singleConnListener struct {
 	closed    chan struct{}
 }
 
+type wrappedDTLSConn struct{ *piondtls.Conn }
+
 func (l *singleConnListener) AcceptWithContext(ctx context.Context) (net.Conn, error) {
 	var conn net.Conn
 	l.once.Do(func() { conn = l.conn })
@@ -86,7 +88,7 @@ func TestServerWriteTimeoutInterruptsBlockedDTLSWrite(t *testing.T) {
 	clientConn, err := piondtls.ClientWithOptions(clientSocket, serverSocket.LocalAddr(), psk, identity, cipher)
 	require.NoError(t, err)
 	defer clientConn.Close()
-	listener := &singleConnListener{conn: serverConn, closed: make(chan struct{})}
+	listener := &singleConnListener{conn: &wrappedDTLSConn{serverConn}, closed: make(chan struct{})}
 	connections := make(chan *client.Conn, 1)
 	s := server.New(options.WithServerWriteTimeout(200*time.Millisecond), options.WithOnNewConn(func(cc *client.Conn) {
 		connections <- cc

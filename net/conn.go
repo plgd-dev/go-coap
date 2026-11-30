@@ -103,9 +103,13 @@ func (c *Conn) WriteWithContext(ctx context.Context, data []byte) error {
 	if c.closed.Load() {
 		return ErrConnectionIsClosed
 	}
-	if _, ok := c.connection.(*dtls.Conn); ok && ctx.Done() != nil {
+	if _, ok := c.connection.(interface{ ConnectionState() (dtls.State, bool) }); ok && ctx.Done() != nil {
 		return c.writeDTLSWithContext(ctx, data)
 	}
+	return c.writeStreamWithContext(ctx, data)
+}
+
+func (c *Conn) writeStreamWithContext(ctx context.Context, data []byte) error {
 	written := 0
 	started := false
 	err := c.withWriteContext(ctx, func() error {
@@ -113,12 +117,44 @@ func (c *Conn) WriteWithContext(ctx context.Context, data []byte) error {
 		written, started, writeErr = c.writeAll(ctx, data)
 		return writeErr
 	})
+	if err != nil && !started && ctx.Err() != nil {
+		return &requestnotsent.Error{Err: err}
+	}
 	if err != nil && (written > 0 || c.tlsWriteTimedOut(err, started)) {
-		if closeErr := c.Close(); closeErr != nil {
+		if closeErr := c.abortStream(); closeErr != nil {
 			return errors.Join(err, fmt.Errorf("cannot close connection after partial write: %w", closeErr))
 		}
 	}
 	return err
+}
+
+func (c *Conn) abortStream() error {
+	if !c.closed.CompareAndSwap(false, true) {
+		return nil
+	}
+	if tlsConn, ok := c.connection.(*tls.Conn); ok {
+		return tlsConn.NetConn().Close()
+	}
+	return c.connection.Close()
+}
+
+type dtlsWriteResult struct {
+	written int
+	err     error
+}
+
+func waitDTLSWriteResult(ctx context.Context, result <-chan dtlsWriteResult) (dtlsWriteResult, bool) {
+	select {
+	case r := <-result:
+		return r, true
+	case <-ctx.Done():
+		select {
+		case r := <-result:
+			return r, true
+		default:
+			return dtlsWriteResult{}, false
+		}
+	}
 }
 
 func (c *Conn) writeDTLSWithContext(ctx context.Context, data []byte) error {
@@ -127,11 +163,7 @@ func (c *Conn) writeDTLSWithContext(ctx context.Context, data []byte) error {
 		writeStarted
 		writeCanceled
 	)
-	type writeResult struct {
-		written int
-		err     error
-	}
-	result := make(chan writeResult, 1)
+	result := make(chan dtlsWriteResult, 1)
 	data = bytes.Clone(data)
 	var state stdatomic.Int32
 	var written int
@@ -144,19 +176,17 @@ func (c *Conn) writeDTLSWithContext(ctx context.Context, data []byte) error {
 			if !started && writeErr != nil && ctx.Err() != nil {
 				writeErr = &requestnotsent.Error{Err: writecontext.Error(ctx)}
 			}
-			result <- writeResult{written: n, err: writeErr}
+			result <- dtlsWriteResult{written: n, err: writeErr}
 		}()
-		select {
-		case r := <-result:
+		if r, ok := waitDTLSWriteResult(ctx, result); ok {
 			written = r.written
 			return r.err
-		case <-ctx.Done():
-			if state.CompareAndSwap(writePending, writeCanceled) {
-				return &requestnotsent.Error{Err: writecontext.Error(ctx)}
-			}
-			c.closeDTLSAsync()
-			return writecontext.Error(ctx)
 		}
+		if state.CompareAndSwap(writePending, writeCanceled) {
+			return &requestnotsent.Error{Err: writecontext.Error(ctx)}
+		}
+		c.closeDTLSAsync()
+		return writecontext.Error(ctx)
 	})
 	if err != nil && written > 0 {
 		c.closeDTLSAsync()
@@ -222,8 +252,10 @@ func (c *Conn) withWriteContext(ctx context.Context, write func() error) (err er
 				err = errors.Join(err, fmt.Errorf("cannot interrupt connection write: %w", deadlineErr))
 			}
 		}
-		if deadlineErr := c.connection.SetWriteDeadline(time.Time{}); deadlineErr != nil && !c.closed.Load() {
-			err = errors.Join(err, fmt.Errorf("cannot clear connection write deadline: %w", deadlineErr))
+		if !c.closed.Load() {
+			if deadlineErr := c.connection.SetWriteDeadline(time.Time{}); deadlineErr != nil {
+				err = errors.Join(err, fmt.Errorf("cannot clear connection write deadline: %w", deadlineErr))
+			}
 		}
 	}()
 	err = write()

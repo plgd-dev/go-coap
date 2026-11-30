@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -88,7 +89,10 @@ func TestSessionCloseDoesNotWaitForMessageMarshalling(t *testing.T) {
 }
 
 func TestSessionWriteContextTimeoutAndClose(t *testing.T) {
-	s := newSession(context.Background(), context.Background(), nil, nil, 1024, 1024, false, 200*time.Millisecond)
+	s := newSession(sessionConfig{
+		ctx: context.Background(), doneCtx: context.Background(), maxMessageSize: 1024,
+		mtu: 1024, writeTimeout: 200 * time.Millisecond,
+	})
 	ctx, cancel := writecontext.New(context.Background(), s.Context(), s.writeTimeout)
 	defer cancel()
 	select {
@@ -158,10 +162,12 @@ func TestMulticastInterfaceErrorCallbackCanCloseSession(t *testing.T) {
 	callbacks := make(chan error, 1)
 	written := make(chan error, 1)
 	go func() {
-		written <- s.WriteMulticastMessage(req, &net.UDPAddr{IP: net.IPv4(224, 0, 1, 187), Port: 5683},
+		completed := false
+		err := s.WriteMulticastMessage(req, &net.UDPAddr{IP: net.IPv4(224, 0, 1, 187), Port: 5683},
 			coapNet.WithMulticastInterface(iface),
 			coapNet.WithMulticastSource(net.IPv4(127, 0, 0, 1)),
 			coapNet.WithMulticastInterfaceError(func(got *net.Interface, writeErr error) {
+				defer func() { completed = true }()
 				if got == nil || got.Index != iface.Index {
 					callbacks <- fmt.Errorf("unexpected interface: %v", got)
 					return
@@ -173,12 +179,14 @@ func TestMulticastInterfaceErrorCallbackCanCloseSession(t *testing.T) {
 				callbacks <- s.Close()
 			}),
 		)
+		if !completed {
+			err = errors.Join(err, errors.New("multicast returned before callback completed"))
+		}
+		written <- err
 	}()
 	select {
 	case callbackErr := <-callbacks:
 		require.NoError(t, callbackErr)
-	case writeErr := <-written:
-		t.Fatalf("multicast returned before callback: %v", writeErr)
 	case <-time.After(time.Second):
 		t.Fatal("multicast interface error callback did not complete")
 	}

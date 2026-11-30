@@ -47,62 +47,67 @@ func NewSession(
 	connection *coapNet.Conn,
 	maxMessageSize uint32,
 	errors ErrorFunc,
-	disableTCPSignalMessageCSM bool,
-	closeSocket bool,
+	disableTCPSignalMessageCSM, closeSocket bool,
 	inactivityMonitor InactivityMonitor,
 	requestMonitor RequestMonitorFunc,
 	connectionCacheSize uint16,
 	messagePool *pool.Pool,
 ) *Session {
-	return newSession(ctx, connection, maxMessageSize, errors, disableTCPSignalMessageCSM,
-		closeSocket, inactivityMonitor, requestMonitor, connectionCacheSize, messagePool, 0)
+	return newSession(sessionConfig{
+		ctx: ctx, connection: connection, maxMessageSize: maxMessageSize, errors: errors,
+		disableTCPSignalMessageCSM: disableTCPSignalMessageCSM, closeSocket: closeSocket,
+		inactivityMonitor: inactivityMonitor, requestMonitor: requestMonitor,
+		connectionCacheSize: connectionCacheSize, messagePool: messagePool,
+	})
 }
 
-func newSession(
-	ctx context.Context,
-	connection *coapNet.Conn,
-	maxMessageSize uint32,
-	errors ErrorFunc,
-	disableTCPSignalMessageCSM bool,
-	closeSocket bool,
-	inactivityMonitor InactivityMonitor,
-	requestMonitor RequestMonitorFunc,
-	connectionCacheSize uint16,
-	messagePool *pool.Pool,
-	writeTimeout time.Duration,
-) *Session {
-	ctx, cancel := context.WithCancel(ctx)
-	if errors == nil {
-		errors = func(error) {
+type sessionConfig struct {
+	ctx                        context.Context
+	connection                 *coapNet.Conn
+	maxMessageSize             uint32
+	errors                     ErrorFunc
+	disableTCPSignalMessageCSM bool
+	closeSocket                bool
+	inactivityMonitor          InactivityMonitor
+	requestMonitor             RequestMonitorFunc
+	connectionCacheSize        uint16
+	messagePool                *pool.Pool
+	writeTimeout               time.Duration
+}
+
+func newSession(cfg sessionConfig) *Session {
+	ctx, cancel := context.WithCancel(cfg.ctx)
+	if cfg.errors == nil {
+		cfg.errors = func(error) {
 			// default no-op
 		}
 	}
-	if inactivityMonitor == nil {
-		inactivityMonitor = inactivity.NewNilMonitor[*Conn]()
+	if cfg.inactivityMonitor == nil {
+		cfg.inactivityMonitor = inactivity.NewNilMonitor[*Conn]()
 	}
-	if requestMonitor == nil {
-		requestMonitor = func(*Conn, *pool.Message) (bool, error) {
+	if cfg.requestMonitor == nil {
+		cfg.requestMonitor = func(*Conn, *pool.Message) (bool, error) {
 			return false, nil
 		}
 	}
 
 	s := &Session{
 		cancel:                     cancel,
-		connection:                 connection,
-		maxMessageSize:             maxMessageSize,
-		errors:                     errors,
-		disableTCPSignalMessageCSM: disableTCPSignalMessageCSM,
-		closeSocket:                closeSocket,
-		inactivityMonitor:          inactivityMonitor,
-		requestMonitor:             requestMonitor,
+		connection:                 cfg.connection,
+		maxMessageSize:             cfg.maxMessageSize,
+		errors:                     cfg.errors,
+		disableTCPSignalMessageCSM: cfg.disableTCPSignalMessageCSM,
+		closeSocket:                cfg.closeSocket,
+		inactivityMonitor:          cfg.inactivityMonitor,
+		requestMonitor:             cfg.requestMonitor,
 		done:                       make(chan struct{}),
-		connectionCacheSize:        connectionCacheSize,
-		messagePool:                messagePool,
-		writeTimeout:               writeTimeout,
+		connectionCacheSize:        cfg.connectionCacheSize,
+		messagePool:                cfg.messagePool,
+		writeTimeout:               cfg.writeTimeout,
 	}
 	s.ctx.Store(&ctx)
 
-	if !disableTCPSignalMessageCSM {
+	if !cfg.disableTCPSignalMessageCSM {
 		err := s.sendCSM()
 		if err != nil {
 			s.errSendCSM = fmt.Errorf("cannot send CSM: %w", err)

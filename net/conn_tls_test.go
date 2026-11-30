@@ -41,7 +41,9 @@ func TestTLSZeroByteWriteTimeoutClosesConnection(t *testing.T) {
 	defer conn.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cancel()
+	start := time.Now()
 	err = conn.WriteWithContext(ctx, []byte("frame"))
+	require.Less(t, time.Since(start), 2*time.Second)
 	var netErr net.Error
 	require.ErrorAs(t, err, &netErr)
 	require.True(t, netErr.Timeout())
@@ -129,6 +131,7 @@ func TestTLSWriteContextCauses(t *testing.T) {
 				switch cause {
 				case requestDeadline:
 					require.ErrorIs(t, err, context.DeadlineExceeded)
+					require.NotErrorIs(t, err, context.Canceled)
 					require.NotErrorIs(t, err, coapNet.ErrWriteTimeout)
 				case serverTimeout:
 					require.ErrorIs(t, err, context.DeadlineExceeded)
@@ -139,7 +142,7 @@ func TestTLSWriteContextCauses(t *testing.T) {
 					require.ErrorIs(t, err, context.Canceled)
 					require.ErrorIs(t, err, net.ErrClosed)
 				}
-			case <-time.After(8 * time.Second):
+			case <-time.After(2 * time.Second):
 				t.Fatal("TLS write did not stop")
 			}
 		})
