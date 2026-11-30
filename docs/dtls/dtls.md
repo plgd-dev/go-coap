@@ -64,18 +64,25 @@ Server writes use a five-second timeout by default, configurable with
 hand-built server `Config` with a zero `WriteTimeout`. The timeout includes
 waiting for the connection's write gate.
 
-If cancellation or timeout is handled after the write worker has started but
-before its result is available, the connection is made unusable even if the
-underlying write has not yet started. If the worker's result is received and
-shows that the underlying write never started, it does not itself close the
-connection.
-Any error reported after the underlying DTLS write starts makes the connection
-unusable, even if it reports zero bytes written and regardless of whether the
-context can be canceled. When a cancellable write is interrupted, the call
-returns without waiting for Pion's underlying write or close to finish; those
-operations can remain blocked until the shared UDP socket write completes.
-Errors from the asynchronous close are reported through the configured
+Writes are synchronous. Cancellation and timeout interrupt a write through the
+connection write deadline. Pion's per-session deadline cannot interrupt a write
+already in flight on the shared UDP socket, so the call waits for that write to
+finish; UDP socket writes do not block indefinitely, which bounds the wait. A
+write that completes successfully despite an expired context returns no error.
+
+For server connections, an error after a write reports bytes written, or a
+timeout or cancellation after the underlying write started, makes the
+connection unusable, even when the context cannot be canceled. Other write
+errors reporting zero bytes do not themselves close the connection. Pion
+v3.1.15 can report the payload length on error even when it did not send the
+datagram, so such errors can still make the connection unusable. Errors from
+the asynchronous close are reported through the configured
 `options.WithErrors` callback.
+
+For DTLS clients, a write timeout or cancellation does not itself close the
+connection. Later writes wait for the write gate and can be canceled by their
+own contexts. A failed handshake or transport error may independently close
+the connection.
 
 The library manages connection write deadlines for context cancellation. Do not
 change the underlying connection's write deadline or wrap the same stream

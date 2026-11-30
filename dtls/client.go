@@ -170,7 +170,7 @@ func Client(conn *dtls.Conn, opts ...udp.Option) *udpClient.Conn {
 	}
 
 	monitor := cfg.CreateInactivityMonitor()
-	l := coapNet.NewConnWithErrors(conn, func(err error) {
+	l := coapNet.NewDTLSClientConn(conn, func(err error) {
 		errorsFunc(fmt.Errorf("dtls: %v: %w", conn.RemoteAddr(), err))
 	})
 	session := server.NewSession(cfg.Ctx,

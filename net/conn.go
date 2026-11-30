@@ -1,14 +1,12 @@
 package net
 
 import (
-	"bytes"
 	"context"
 	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
 	"net"
-	stdatomic "sync/atomic"
 	"time"
 
 	"github.com/pion/dtls/v3"
@@ -26,6 +24,7 @@ type Conn struct {
 	handshakeContext func(ctx context.Context) error
 	onError          func(error)
 	writeGate        chan struct{}
+	dtlsClient       bool
 }
 
 // NewConn creates connection over net.Conn.
@@ -52,6 +51,14 @@ func NewConnWithErrors(c net.Conn, onError func(error)) *Conn {
 	}
 
 	return &connection
+}
+
+// NewDTLSClientConn creates a connection that keeps the DTLS client open when
+// a write is canceled or times out. Later writes wait for the interrupted write.
+func NewDTLSClientConn(c net.Conn, onError func(error)) *Conn {
+	conn := NewConnWithErrors(c, onError)
+	conn.dtlsClient = true
+	return conn
 }
 
 // LocalAddr returns the local network address. The Addr returned is shared by all invocations of LocalAddr, so do not modify it.
@@ -83,6 +90,9 @@ func (c *Conn) handshake(ctx context.Context) error {
 		if err == nil {
 			return nil
 		}
+		if c.dtlsClient && (errors.Is(err, context.Canceled) || isWriteTimeout(err)) {
+			return err
+		}
 		errC := c.Close()
 		if errC == nil {
 			return err
@@ -94,10 +104,19 @@ func (c *Conn) handshake(ctx context.Context) error {
 
 // WriteWithContext writes data with context. A failure after any bytes have
 // been written closes the connection to prevent reuse of an incomplete frame.
-// A DTLS write failure after starting also closes the connection.
+// Writes are synchronous: cancellation interrupts them through the connection
+// write deadline where the transport honors one, and the call waits for the
+// underlying write to finish. A started DTLS server write that fails with a
+// timeout or cancellation also closes the connection; DTLS client connections
+// created with NewDTLSClientConn remain open on cancellation or timeout.
 func (c *Conn) WriteWithContext(ctx context.Context, data []byte) error {
 	if c.closed.Load() {
 		return ErrConnectionIsClosed
+	}
+	if c.dtlsClient {
+		if err := writecontext.Error(ctx); err != nil {
+			return &requestnotsent.Error{Err: err}
+		}
 	}
 	if err := c.handshake(ctx); err != nil {
 		return err
@@ -114,8 +133,11 @@ func (c *Conn) WriteWithContext(ctx context.Context, data []byte) error {
 	if c.closed.Load() {
 		return ErrConnectionIsClosed
 	}
+	if c.dtlsClient {
+		return c.writeDatagramWithContext(ctx, data, shouldCloseDTLSClientWrite)
+	}
 	if _, ok := c.connection.(interface{ ConnectionState() (dtls.State, bool) }); ok {
-		return c.writeDTLSWithContext(ctx, data)
+		return c.writeDatagramWithContext(ctx, data, shouldCloseDTLSWrite)
 	}
 	return c.writeStreamWithContext(ctx, data)
 }
@@ -149,67 +171,30 @@ func (c *Conn) abortStream() error {
 	return c.connection.Close()
 }
 
-type dtlsWriteResult struct {
-	written int
-	started bool
-	err     error
+func shouldCloseDTLSWrite(err error, written int, started bool) bool {
+	return err != nil && (written > 0 || (started && (errors.Is(err, context.Canceled) || isWriteTimeout(err))))
 }
 
-func waitDTLSWriteResult(ctx context.Context, result <-chan dtlsWriteResult) (dtlsWriteResult, bool) {
-	select {
-	case r := <-result:
-		return r, true
-	case <-ctx.Done():
-		select {
-		case r := <-result:
-			return r, true
-		default:
-			return dtlsWriteResult{}, false
-		}
-	}
+func shouldCloseDTLSClientWrite(err error, written int, _ bool) bool {
+	return err != nil && written > 0 && !errors.Is(err, context.Canceled) && !isWriteTimeout(err)
 }
 
-func (c *Conn) writeDTLSWithContext(ctx context.Context, data []byte) error {
-	if ctx.Done() == nil {
-		_, started, err := c.writeAll(ctx, data)
-		if err != nil && started {
-			c.closeDTLSAsync()
-		}
-		return err
-	}
-	const (
-		writePending int32 = iota
-		writeStarted
-		writeCanceled
-	)
-	result := make(chan dtlsWriteResult, 1)
-	data = bytes.Clone(data)
-	var state stdatomic.Int32
+// writeDatagramWithContext writes synchronously: a UDP socket write does not
+// block indefinitely, so the call is bounded. Cancellation interrupts the
+// write through the connection write deadline where the transport honors one;
+// a write that completes anyway returns its own result.
+func (c *Conn) writeDatagramWithContext(ctx context.Context, data []byte, shouldClose func(err error, written int, started bool) bool) error {
 	var written int
 	var started bool
 	err := c.withWriteContext(ctx, func() error {
-		go func() {
-			if !state.CompareAndSwap(writePending, writeStarted) {
-				return
-			}
-			n, didStart, writeErr := c.writeAll(ctx, data)
-			if !didStart && writeErr != nil && ctx.Err() != nil {
-				writeErr = &requestnotsent.Error{Err: writecontext.Error(ctx)}
-			}
-			result <- dtlsWriteResult{written: n, started: didStart, err: writeErr}
-		}()
-		if r, ok := waitDTLSWriteResult(ctx, result); ok {
-			written = r.written
-			started = r.started
-			return r.err
-		}
-		if state.CompareAndSwap(writePending, writeCanceled) {
-			return &requestnotsent.Error{Err: writecontext.Error(ctx)}
-		}
-		c.closeDTLSAsync()
-		return writecontext.Error(ctx)
+		var writeErr error
+		written, started, writeErr = c.writeAll(ctx, data)
+		return writeErr
 	})
-	if err != nil && (written > 0 || started) {
+	if err != nil && !started && ctx.Err() != nil {
+		return &requestnotsent.Error{Err: err}
+	}
+	if shouldClose(err, written, started) {
 		c.closeDTLSAsync()
 	}
 	return err

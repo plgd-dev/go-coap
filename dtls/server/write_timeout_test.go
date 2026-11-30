@@ -2,7 +2,6 @@ package server_test
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -20,6 +19,7 @@ import (
 	coapNet "github.com/plgd-dev/go-coap/v3/net"
 	"github.com/plgd-dev/go-coap/v3/options"
 	"github.com/plgd-dev/go-coap/v3/udp/client"
+	"github.com/plgd-dev/go-coap/v3/udp/coder"
 	"github.com/stretchr/testify/require"
 )
 
@@ -40,15 +40,6 @@ func (c *blockedPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 }
 
 func (c *blockedPacketConn) SetWriteDeadline(time.Time) error { return nil }
-
-type closeErrorPacketConn struct {
-	net.PacketConn
-	closeErr error
-}
-
-func (c *closeErrorPacketConn) Close() error {
-	return errors.Join(c.PacketConn.Close(), c.closeErr)
-}
 
 type failSecondPacketConn struct {
 	net.PacketConn
@@ -98,15 +89,6 @@ type singleConnListener struct {
 	once      sync.Once
 	closeOnce sync.Once
 	closed    chan struct{}
-}
-
-type wrappedDTLSConn struct {
-	*piondtls.Conn
-	closeErr error
-}
-
-func (c *wrappedDTLSConn) Close() error {
-	return errors.Join(c.Conn.Close(), c.closeErr)
 }
 
 func (l *singleConnListener) AcceptWithContext(ctx context.Context) (net.Conn, error) {
@@ -173,7 +155,7 @@ func TestDTLSCompletedTimeoutAfterDatagramClosesConnection(t *testing.T) {
 	}
 }
 
-func TestServerWriteTimeoutInterruptsBlockedDTLSWrite(t *testing.T) {
+func TestServerWriteTimeoutWhileDTLSTransportBlocked(t *testing.T) {
 	serverSocket, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	require.NoError(t, err)
 	defer serverSocket.Close()
@@ -196,18 +178,11 @@ func TestServerWriteTimeoutInterruptsBlockedDTLSWrite(t *testing.T) {
 	clientConn, err := piondtls.ClientWithOptions(clientSocket, serverSocket.LocalAddr(), psk, identity, cipher)
 	require.NoError(t, err)
 	defer clientConn.Close()
-	closeErr := fmt.Errorf("DTLS close failed: %w", net.ErrClosed)
-	listener := &singleConnListener{conn: &wrappedDTLSConn{Conn: serverConn, closeErr: closeErr}, closed: make(chan struct{})}
+	listener := &singleConnListener{conn: serverConn, closed: make(chan struct{})}
 	connections := make(chan *client.Conn, 1)
-	closeErrors := make(chan error, 1)
 	s := server.New(
 		options.WithServerWriteTimeout(200*time.Millisecond),
 		options.WithOnNewConn(func(cc *client.Conn) { connections <- cc }),
-		options.WithErrors(func(err error) {
-			if errors.Is(err, closeErr) {
-				closeErrors <- err
-			}
-		}),
 	)
 	served := make(chan error, 1)
 	go func() { served <- s.Serve(listener) }()
@@ -233,34 +208,66 @@ func TestServerWriteTimeoutInterruptsBlockedDTLSWrite(t *testing.T) {
 	req.SetType(message.NonConfirmable)
 	req.SetCode(codes.Content)
 	req.SetMessageID(42)
+	req.SetToken([]byte{1})
 	done := make(chan error, 1)
-	start := time.Now()
 	go func() { done <- conn.WriteMessage(req) }()
 	select {
 	case <-packet.started:
 	case <-ctx.Done():
 		t.Fatal("DTLS socket write did not start")
 	}
+	// A write waiting for the gate is bounded by the server write timeout.
+	waiting := pool.NewMessage(context.Background())
+	waiting.SetType(message.NonConfirmable)
+	waiting.SetCode(codes.Content)
+	waiting.SetMessageID(43)
+	err = conn.WriteMessage(waiting)
+	require.ErrorIs(t, err, coapNet.ErrWriteTimeout)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	// The blocked transport write cannot be interrupted on the shared socket.
 	select {
 	case err = <-done:
-		require.ErrorIs(t, err, coapNet.ErrWriteTimeout)
-		require.ErrorIs(t, err, context.DeadlineExceeded)
-		require.Less(t, time.Since(start), time.Second)
-	case <-time.After(time.Second):
-		t.Fatal("DTLS write did not time out")
+		t.Fatalf("blocked DTLS write returned before the transport unblocked: %v", err)
+	default:
 	}
-	err = conn.WriteMessage(req)
-	require.ErrorIs(t, err, coapNet.ErrConnectionIsClosed)
+	packet.block.Store(false)
 	release()
 	select {
-	case err = <-closeErrors:
-		require.ErrorIs(t, err, closeErr)
-	case <-time.After(time.Second):
-		t.Fatal("DTLS close error was not reported to the server error handler")
+	case err = <-done:
+		require.NoError(t, err)
+	case <-ctx.Done():
+		t.Fatal("blocked DTLS write did not finish")
+	}
+	// The completed write keeps the connection usable.
+	next := pool.NewMessage(context.Background())
+	next.SetType(message.NonConfirmable)
+	next.SetCode(codes.Content)
+	next.SetMessageID(44)
+	next.SetToken([]byte{2})
+	require.NoError(t, conn.WriteMessage(next))
+
+	require.NoError(t, clientConn.SetReadDeadline(time.Now().Add(2*time.Second)))
+	for _, token := range [][]byte{{1}, {2}} {
+		buf := make([]byte, 1024)
+		n, readErr := clientConn.Read(buf)
+		require.NoError(t, readErr)
+		received := pool.NewMessage(context.Background())
+		_, readErr = received.UnmarshalWithDecoder(coder.DefaultCoder, buf[:n])
+		require.NoError(t, readErr)
+		require.Equal(t, token, []byte(received.Token()))
 	}
 }
 
-func TestClientInterruptedWriteReportsCloseError(t *testing.T) {
+func TestClientInterruptedWriteKeepsConnection(t *testing.T) {
+	for _, timeout := range []bool{false, true} {
+		t.Run(fmt.Sprintf("timeout=%t", timeout), func(t *testing.T) {
+			testClientInterruptedWriteKeepsConnection(t, timeout)
+		})
+	}
+}
+
+func testClientInterruptedWriteKeepsConnection(t *testing.T, timeout bool) {
+	t.Helper()
 	serverSocket, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	require.NoError(t, err)
 	defer serverSocket.Close()
@@ -274,9 +281,8 @@ func TestClientInterruptedWriteReportsCloseError(t *testing.T) {
 	serverConn, err := piondtls.ServerWithOptions(serverSocket, clientSocket.LocalAddr(), psk, identity, cipher)
 	require.NoError(t, err)
 	defer serverConn.Close()
-	closeErr := fmt.Errorf("DTLS client close failed: %w", net.ErrClosed)
 	packet := &blockedPacketConn{
-		PacketConn: &closeErrorPacketConn{PacketConn: clientSocket, closeErr: closeErr},
+		PacketConn: clientSocket,
 		started:    make(chan struct{}),
 		release:    make(chan struct{}),
 	}
@@ -285,12 +291,7 @@ func TestClientInterruptedWriteReportsCloseError(t *testing.T) {
 	defer release()
 	clientConn, err := piondtls.ClientWithOptions(packet, serverSocket.LocalAddr(), psk, identity, cipher)
 	require.NoError(t, err)
-	closeErrors := make(chan error, 1)
-	cc := coapDTLS.Client(clientConn, options.WithErrors(func(err error) {
-		if errors.Is(err, closeErr) {
-			closeErrors <- err
-		}
-	}))
+	cc := coapDTLS.Client(clientConn)
 	defer func() {
 		release()
 		_ = cc.Close()
@@ -301,12 +302,19 @@ func TestClientInterruptedWriteReportsCloseError(t *testing.T) {
 	require.NoError(t, serverConn.HandshakeContext(ctx))
 	require.NoError(t, clientConn.HandshakeContext(ctx))
 	packet.block.Store(true)
-	requestCtx, cancelRequest := context.WithCancel(context.Background())
+	var requestCtx context.Context
+	var cancelRequest context.CancelFunc
+	if timeout {
+		requestCtx, cancelRequest = context.WithTimeout(context.Background(), 200*time.Millisecond)
+	} else {
+		requestCtx, cancelRequest = context.WithCancel(context.Background())
+	}
 	defer cancelRequest()
 	req := pool.NewMessage(requestCtx)
 	req.SetType(message.NonConfirmable)
 	req.SetCode(codes.Content)
 	req.SetMessageID(42)
+	req.SetToken([]byte{1})
 	result := make(chan error, 1)
 	go func() { result <- cc.WriteMessage(req) }()
 	select {
@@ -314,18 +322,47 @@ func TestClientInterruptedWriteReportsCloseError(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("DTLS client write did not start")
 	}
-	cancelRequest()
+	if !timeout {
+		cancelRequest()
+	}
+	waitCtx, cancelWait := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancelWait()
+	waiting := pool.NewMessage(waitCtx)
+	waiting.SetType(message.NonConfirmable)
+	waiting.SetCode(codes.Content)
+	waiting.SetMessageID(43)
+	require.ErrorIs(t, cc.WriteMessage(waiting), context.DeadlineExceeded)
+	<-requestCtx.Done()
+	// The blocked transport write cannot be interrupted; the call waits for it.
 	select {
 	case err = <-result:
-		require.ErrorIs(t, err, context.Canceled)
-	case <-ctx.Done():
-		t.Fatal("DTLS client write did not return after cancellation")
+		t.Fatalf("interrupted write returned before the transport unblocked: %v", err)
+	default:
 	}
+
+	packet.block.Store(false)
 	release()
 	select {
-	case err = <-closeErrors:
-		require.ErrorIs(t, err, closeErr)
+	case err = <-result:
+		require.NoError(t, err)
 	case <-ctx.Done():
-		t.Fatal("DTLS close error was not reported to the client error handler")
+		t.Fatal("DTLS client write did not finish")
+	}
+	next := pool.NewMessage(ctx)
+	next.SetType(message.NonConfirmable)
+	next.SetCode(codes.Content)
+	next.SetMessageID(44)
+	next.SetToken([]byte{2})
+	require.NoError(t, cc.WriteMessage(next))
+
+	require.NoError(t, serverConn.SetReadDeadline(time.Now().Add(time.Second)))
+	for _, token := range [][]byte{{1}, {2}} {
+		buf := make([]byte, 1024)
+		n, readErr := serverConn.Read(buf)
+		require.NoError(t, readErr)
+		received := pool.NewMessage(context.Background())
+		_, readErr = received.UnmarshalWithDecoder(coder.DefaultCoder, buf[:n])
+		require.NoError(t, readErr)
+		require.Equal(t, token, []byte(received.Token()))
 	}
 }
