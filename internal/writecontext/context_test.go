@@ -87,6 +87,51 @@ func TestNewPreservesRequestDeadlineCause(t *testing.T) {
 	require.NotErrorIs(t, Error(ctx), ErrWriteTimeout)
 }
 
+func TestNewFirstCancellationRemainsStable(t *testing.T) {
+	for _, timeout := range []time.Duration{0, time.Second} {
+		for _, sessionFirst := range []bool{true, false} {
+			name := "request deadline first"
+			if sessionFirst {
+				name = "session close first"
+			}
+			t.Run(timeout.String()+"/"+name, func(t *testing.T) {
+				request, cancelRequest := context.WithTimeoutCause(context.Background(), 100*time.Millisecond, net.ErrClosed)
+				defer cancelRequest()
+				session, closeSession := context.WithCancel(context.Background())
+				defer closeSession()
+				ctx, cancel := New(request, session, timeout)
+				defer cancel()
+
+				if sessionFirst {
+					closeSession()
+				}
+				select {
+				case <-ctx.Done():
+				case <-time.After(2 * time.Second):
+					t.Fatal("write context did not finish")
+				}
+				wantErr := context.DeadlineExceeded
+				if sessionFirst {
+					wantErr = context.Canceled
+				}
+				require.Equal(t, wantErr, ctx.Err())
+				require.ErrorIs(t, Error(ctx), net.ErrClosed)
+				if sessionFirst {
+					<-request.Done()
+				} else {
+					closeSession()
+				}
+				require.Equal(t, wantErr, ctx.Err())
+				require.ErrorIs(t, Error(ctx), wantErr)
+				require.ErrorIs(t, Error(ctx), net.ErrClosed)
+				if sessionFirst {
+					require.NotErrorIs(t, Error(ctx), context.DeadlineExceeded)
+				}
+			})
+		}
+	}
+}
+
 func TestNewRequestDeadlineAndDisabledTimeout(t *testing.T) {
 	for _, timeout := range []time.Duration{0, -time.Second} {
 		t.Run(timeout.String(), func(t *testing.T) {

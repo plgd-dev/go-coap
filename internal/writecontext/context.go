@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"sync"
 	"time"
 )
 
@@ -13,7 +14,24 @@ var ErrWriteTimeout = fmt.Errorf("server write timeout: %w", context.DeadlineExc
 
 type requestDeadline struct {
 	context.Context
-	request context.Context
+	request      context.Context
+	cancellation *cancellation
+}
+
+type cancellation struct {
+	mu     sync.Mutex
+	err    error
+	cancel context.CancelCauseFunc
+}
+
+func (c *cancellation) cancelWith(err, cause error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.err == nil {
+		// Record the winning error before cancellation makes it observable.
+		c.err = err
+		c.cancel(cause)
+	}
 }
 
 func (c requestDeadline) Deadline() (time.Time, bool) {
@@ -27,9 +45,10 @@ func (c requestDeadline) Deadline() (time.Time, bool) {
 
 func (c requestDeadline) Err() error {
 	err := c.Context.Err()
-	if err == context.Canceled && c.request.Err() == context.DeadlineExceeded &&
-		errors.Is(context.Cause(c.Context), context.Cause(c.request)) {
-		return context.DeadlineExceeded
+	if err == context.Canceled {
+		c.cancellation.mu.Lock()
+		err = c.cancellation.err
+		c.cancellation.mu.Unlock()
 	}
 	return err
 }
@@ -38,33 +57,34 @@ func (c requestDeadline) Err() error {
 func New(ctx, closeCtx context.Context, timeout time.Duration) (context.Context, func()) {
 	request := ctx
 	ctx, cancel := context.WithCancelCause(context.WithoutCancel(request))
+	cancellation := &cancellation{cancel: cancel}
 	cancelRequest := func() {
 		if closeCtx.Err() != nil {
-			cancel(net.ErrClosed)
+			cancellation.cancelWith(context.Canceled, net.ErrClosed)
 		} else {
-			cancel(context.Cause(request))
+			cancellation.cancelWith(request.Err(), context.Cause(request))
 		}
 	}
 	stopRequest := context.AfterFunc(request, cancelRequest)
 	if closeCtx.Err() != nil {
-		cancel(net.ErrClosed)
+		cancellation.cancelWith(context.Canceled, net.ErrClosed)
 	} else if request.Err() != nil {
 		cancelRequest()
 	}
-	stop := context.AfterFunc(closeCtx, func() { cancel(net.ErrClosed) })
+	stop := context.AfterFunc(closeCtx, func() { cancellation.cancelWith(context.Canceled, net.ErrClosed) })
 	if timeout > 0 {
 		timedCtx, timedCancel := context.WithTimeoutCause(ctx, timeout, ErrWriteTimeout)
-		return requestDeadline{Context: timedCtx, request: request}, func() {
+		return requestDeadline{Context: timedCtx, request: request, cancellation: cancellation}, func() {
 			stopRequest()
 			stop()
+			cancellation.cancelWith(context.Canceled, context.Canceled)
 			timedCancel()
-			cancel(context.Canceled)
 		}
 	}
-	return requestDeadline{Context: ctx, request: request}, func() {
+	return requestDeadline{Context: ctx, request: request, cancellation: cancellation}, func() {
 		stopRequest()
 		stop()
-		cancel(context.Canceled)
+		cancellation.cancelWith(context.Canceled, context.Canceled)
 	}
 }
 
