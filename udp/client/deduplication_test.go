@@ -65,7 +65,10 @@ func TestPeerMessageIDMatchesOutgoingID(t *testing.T) {
 	var calls atomic.Int32
 	cfg := DefaultConfig
 	cfg.Errors = func(err error) { assert.NoError(t, err) }
-	cfg.Handler = func(w *responsewriter.ResponseWriter[*Conn], _ *pool.Message) {
+	cfg.Handler = func(w *responsewriter.ResponseWriter[*Conn], req *pool.Message) {
+		if req.Type() != message.Confirmable || req.Code() != codes.GET {
+			return
+		}
 		calls.Add(1)
 		assert.NoError(t, w.SetResponse(codes.Content, message.TextPlain, nil))
 	}
@@ -112,6 +115,13 @@ func TestPeerMessageIDMatchesOutgoingID(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("outgoing ping was not matched by its reset")
 	}
+	select {
+	case <-completed:
+	case <-time.After(time.Second):
+		t.Fatal("reset was not processed")
+	}
+	require.Equal(t, int32(1), calls.Load())
+	require.Equal(t, 3, session.writtenCount())
 	require.Equal(t, int32(43), cc.GetMessageID())
 }
 

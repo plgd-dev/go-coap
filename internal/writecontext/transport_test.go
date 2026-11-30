@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pion/dtls/v3"
 	dtlsServer "github.com/plgd-dev/go-coap/v3/dtls/server"
 	"github.com/plgd-dev/go-coap/v3/internal/writecontext"
 	"github.com/plgd-dev/go-coap/v3/message"
@@ -22,6 +23,12 @@ type startedConn struct {
 	net.Conn
 	started chan struct{}
 }
+
+type startedDTLSConn struct {
+	*startedConn
+}
+
+func (c *startedDTLSConn) ConnectionState() (dtls.State, bool) { return dtls.State{}, true }
 
 type expiredContext struct {
 	context.Context
@@ -85,7 +92,12 @@ func TestStreamSessionWriteCauses(t *testing.T) {
 				raw, peer := net.Pipe()
 				defer peer.Close()
 				started := make(chan struct{})
-				conn := coapNet.NewConn(&startedConn{Conn: raw, started: started})
+				startedTransport := &startedConn{Conn: raw, started: started}
+				var transportConn net.Conn = startedTransport
+				if transport == dtlsTransport {
+					transportConn = &startedDTLSConn{startedConn: startedTransport}
+				}
+				conn := coapNet.NewConn(transportConn)
 				defer conn.Close()
 				var write func(*pool.Message) error
 				var closeSession func() error
@@ -151,6 +163,14 @@ func TestStreamSessionWriteCauses(t *testing.T) {
 					case sessionClose, inheritedClose:
 						require.ErrorIs(t, err, net.ErrClosed)
 						require.ErrorIs(t, err, context.Canceled)
+					}
+					checkCtx, cancel := context.WithCancel(context.Background())
+					cancel()
+					checkErr := conn.WriteWithContext(checkCtx, []byte("frame"))
+					if transport == dtlsTransport {
+						require.ErrorIs(t, checkErr, coapNet.ErrConnectionIsClosed)
+					} else {
+						require.ErrorIs(t, checkErr, context.Canceled)
 					}
 				case <-time.After(2 * time.Second):
 					t.Fatal("write did not stop")
