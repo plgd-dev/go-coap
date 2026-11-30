@@ -125,9 +125,10 @@ context with `AddContext`, and returns the request to unprotect. Only the
 returned options and payload are used; the options passed in are a copy owned
 by the hook, while the token and payload share memory with the caller and must
 not be modified in place. The context is then looked up by the returned
-request's OSCORE option. The hook runs for every request whose OSCORE option is
-valid and carries a KID, whether or not it carries the EDHOC option, and must
-be safe for concurrent use; a panic in the hook is not recovered. Hook errors
+request's OSCORE option. The hook runs for every request whose OSCORE option and
+outer options are valid and whose OSCORE option carries a KID, whether or not
+it carries the EDHOC option, and must be safe for concurrent use; a panic in
+the hook is not recovered. Hook errors
 are returned from `ProcessIncomingRequest` and classified by
 `ProcessingErrorCode`; `ErrInvalidContext` and `ErrInvalidReplayState`, such as
 from `AddContext`, are treated as internal processing errors.

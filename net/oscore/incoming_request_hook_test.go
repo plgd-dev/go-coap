@@ -357,6 +357,8 @@ func TestProcessorIncomingRequestHookSkipsInvalidOSCOREOption(t *testing.T) {
 		"no KID with EDHOC":                  {{ID: message.OSCORE, Value: withoutKID}, {ID: message.EDHOC}},
 		"malformed OSCORE option":            {{ID: message.OSCORE, Value: []byte{0xff}}},
 		"unsorted duplicate OSCORE option":   {{ID: message.OSCORE, Value: withKID}, {ID: message.URIPath, Value: []byte("a")}, {ID: message.OSCORE, Value: withKID}},
+		"invalid Hop-Limit with EDHOC":       {{ID: message.OSCORE, Value: withKID}, {ID: message.HopLimit, Value: []byte{0}}, {ID: message.EDHOC}},
+		"invalid Hop-Limit":                  {{ID: message.OSCORE, Value: withKID}, {ID: message.HopLimit, Value: []byte{0}}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			request := message.Message{Code: codes.POST, Options: options}
