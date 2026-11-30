@@ -1104,15 +1104,23 @@ func TestOSCORETCPEDHOCWithoutOSCORE(t *testing.T) {
 	for _, test := range []struct {
 		policy         oscore.PlaintextPolicy
 		errorResponses bool
+		registered     bool       // EDHOC option registered in message.CoapOptionDefs
 		want           codes.Code // codes.Empty: no response
 	}{
-		{oscore.PlaintextAllowed, false, codes.BadOption},
-		{oscore.PlaintextAllowed, true, codes.BadRequest},
-		{oscore.PlaintextDisabled, false, codes.Empty},
-		{oscore.PlaintextDisabled, true, codes.BadRequest},
+		{oscore.PlaintextAllowed, false, false, codes.Empty},
+		{oscore.PlaintextAllowed, false, true, codes.Empty},
+		{oscore.PlaintextAllowed, true, false, codes.BadRequest},
+		{oscore.PlaintextDisabled, false, false, codes.Empty},
+		{oscore.PlaintextDisabled, true, false, codes.BadRequest},
+		{oscore.PlaintextOnly, false, false, codes.BadOption},
+		{oscore.PlaintextOnly, true, false, codes.BadOption},
 	} {
 		errorResponses := test.errorResponses
-		t.Run(fmt.Sprintf("policy %d error responses %v", test.policy, errorResponses), func(t *testing.T) {
+		t.Run(fmt.Sprintf("policy %d error responses %v registered %v", test.policy, errorResponses, test.registered), func(t *testing.T) {
+			if test.registered {
+				message.CoapOptionDefs[message.EDHOC] = message.OptionDef{ValueFormat: message.ValueEmpty}
+				defer delete(message.CoapOptionDefs, message.EDHOC)
+			}
 			processor, err := oscore.NewProcessor(oscore.ProcessorConfig{
 				PlaintextPolicy: test.policy,
 				IncomingRequestHook: func(_ *oscore.Processor, request message.Message) (message.Message, error) {

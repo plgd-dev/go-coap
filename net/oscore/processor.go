@@ -167,26 +167,34 @@ func IsUnprotectedProxyErrorCode(code codes.Code) bool {
 type OutgoingContextSelector func(request message.Message, contexts []*Context) (*Context, error)
 
 // IncomingRequestHook runs for each incoming OSCORE-protected request whose
-// OSCORE option is valid and carries a KID, before the Processor looks up its
-// security context. It allows a mechanism such as
-// the RFC 9668 EDHOC + OSCORE request to establish the context from data
-// carried in the request itself, by adding it with processor.AddContext. The
-// hook must be safe for concurrent use.
+// OSCORE option is valid and carries a KID, with or without the EDHOC option,
+// before the Processor looks up its security context. It allows a mechanism
+// such as the RFC 9668 EDHOC + OSCORE request to establish the context from
+// data carried in the request itself, by adding it with processor.AddContext.
+// The hook must be safe for concurrent use. A panic in the hook is not
+// recovered.
 //
-// The hook returns the request to unprotect, which may be a modified copy of
-// the input; its options are a copy owned by the hook. The context is then
-// looked up by the returned request's OSCORE option. A returned error stops
-// processing and is returned by ProcessIncomingRequest; wrap
-// ErrInternalProcessing for local faults. As for UnprotectRequest errors,
-// ErrInvalidContext and ErrInvalidReplayState, such as from AddContext, are
-// treated as internal processing errors. A request that carries the EDHOC
-// option more than once, or still carries it after the hook, is rejected with
-// ErrUnprocessedEDHOCOption. While a hook is set and the plaintext policy is not
-// PlaintextOnly, a request that carries the EDHOC option without the OSCORE
-// option is rejected with ErrEDHOCWithoutOSCORE (4.00 Bad Request), which
-// also wraps ErrPlaintextDisabled under PlaintextDisabled. Without OSCORE
-// error responses, transports handle such a request as they would without a
-// hook.
+// The hook runs before the OSCORE replay and integrity checks, so it must
+// itself reject replayed data it acts on, such as a repeated EDHOC message_3.
+// A context the hook adds stays in the Processor when the later OSCORE
+// processing fails, as RFC 9668 Section 3.3.1 keeps the context established
+// before the request is decrypted; the hook owner removes such contexts with
+// RemoveContext.
+//
+// The hook returns the request to unprotect. Only the returned Options and
+// Payload are used: the options passed in are a copy owned by the hook, while
+// the Token and Payload share memory with the caller and must not be modified
+// in place. The context is then looked up by the returned request's OSCORE
+// option. A returned error stops processing and is returned by
+// ProcessIncomingRequest; wrap ErrInternalProcessing for local faults. As for
+// UnprotectRequest errors, ErrInvalidContext and ErrInvalidReplayState, such
+// as from AddContext, are treated as internal processing errors. A request
+// that carries the EDHOC option more than once, or still carries it after the
+// hook, is rejected with ErrUnprocessedEDHOCOption. While a hook is set and
+// the plaintext policy is not PlaintextOnly, a request that carries the EDHOC
+// option without the OSCORE option is rejected with ErrEDHOCWithoutOSCORE
+// (4.00 Bad Request), which also wraps ErrPlaintextDisabled under
+// PlaintextDisabled.
 type IncomingRequestHook func(processor *Processor, request message.Message) (message.Message, error)
 
 // PlaintextPolicy defines which incoming message protection modes a Processor
@@ -557,18 +565,14 @@ func (p *Processor) runIncomingHook(request message.Message) (message.Message, e
 	if start, end, err := request.Options.Find(message.EDHOC); err == nil && end-start > 1 {
 		return message.Message{}, fmt.Errorf("%w: repeated EDHOC option", ErrUnprocessedEDHOCOption)
 	}
-	if p.incomingHook != nil {
-		option, _, err := parseOSCOREOuter(request.Options)
+	if p.incomingHook != nil && hasRequestKID(request.Options) {
+		hooked := request
+		hooked.Options = CloneOptions(request.Options)
+		hooked, err := p.incomingHook(p, hooked)
 		if err != nil {
-			return message.Message{}, err
-		}
-		if !option.SenderIDSet {
-			return message.Message{}, fmt.Errorf("%w: request has no KID", ErrInvalidOSCOREMessage)
-		}
-		request.Options = CloneOptions(request.Options)
-		if request, err = p.incomingHook(p, request); err != nil {
 			return message.Message{}, classifyLocalFault(err)
 		}
+		request.Options, request.Payload = hooked.Options, hooked.Payload
 	}
 	for _, option := range request.Options {
 		if option.ID == message.EDHOC {
@@ -576,6 +580,18 @@ func (p *Processor) runIncomingHook(request message.Message) (message.Message, e
 		}
 	}
 	return request, nil
+}
+
+// hasRequestKID reports whether options carry a single valid OSCORE option
+// with a KID. Other requests skip the hook and fail the context lookup as
+// they would without one.
+func hasRequestKID(options message.Options) bool {
+	start, end, err := options.Find(message.OSCORE)
+	if err != nil || end-start != 1 {
+		return false
+	}
+	option, err := UnmarshalOption(options[start].Value)
+	return err == nil && option.SenderIDSet
 }
 
 // IsInternalProcessingError reports whether processing failed because of a

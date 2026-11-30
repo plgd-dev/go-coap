@@ -14,6 +14,7 @@ import (
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
 	coapNet "github.com/plgd-dev/go-coap/v3/net"
+	"github.com/plgd-dev/go-coap/v3/net/blockwise"
 	"github.com/plgd-dev/go-coap/v3/net/oscore"
 	"github.com/plgd-dev/go-coap/v3/net/responsewriter"
 	"github.com/plgd-dev/go-coap/v3/options"
@@ -171,17 +172,25 @@ func TestOSCOREUDPEDHOCWithoutOSCORE(t *testing.T) {
 		policy         oscore.PlaintextPolicy
 		errorResponses bool
 		requestType    message.Type
+		registered     bool       // EDHOC option registered in message.CoapOptionDefs
 		want           codes.Code // codes.Empty: no response
 	}{
-		{oscore.PlaintextAllowed, false, message.Confirmable, codes.BadOption},
-		{oscore.PlaintextAllowed, true, message.Confirmable, codes.BadRequest},
-		{oscore.PlaintextDisabled, false, message.Confirmable, codes.Empty},
-		{oscore.PlaintextDisabled, true, message.Confirmable, codes.BadRequest},
-		{oscore.PlaintextAllowed, false, message.NonConfirmable, codes.Empty},
-		{oscore.PlaintextAllowed, true, message.NonConfirmable, codes.Empty},
+		{oscore.PlaintextAllowed, false, message.Confirmable, false, codes.Empty},
+		{oscore.PlaintextAllowed, false, message.Confirmable, true, codes.Empty},
+		{oscore.PlaintextAllowed, true, message.Confirmable, false, codes.BadRequest},
+		{oscore.PlaintextDisabled, false, message.Confirmable, false, codes.Empty},
+		{oscore.PlaintextDisabled, true, message.Confirmable, false, codes.BadRequest},
+		{oscore.PlaintextOnly, false, message.Confirmable, false, codes.BadOption},
+		{oscore.PlaintextOnly, true, message.Confirmable, false, codes.BadOption},
+		{oscore.PlaintextAllowed, false, message.NonConfirmable, false, codes.Empty},
+		{oscore.PlaintextAllowed, true, message.NonConfirmable, false, codes.Empty},
 	} {
 		errorResponses := test.errorResponses
-		t.Run(fmt.Sprintf("policy %d error responses %v %v", test.policy, errorResponses, test.requestType), func(t *testing.T) {
+		name := fmt.Sprintf("policy %d error responses %v %v registered %v", test.policy, errorResponses, test.requestType, test.registered)
+		t.Run(name, func(t *testing.T) {
+			if test.registered {
+				registerEDHOCOption(t)
+			}
 			processor, err := oscore.NewProcessor(oscore.ProcessorConfig{
 				PlaintextPolicy: test.policy,
 				IncomingRequestHook: func(_ *oscore.Processor, request message.Message) (message.Message, error) {
@@ -240,6 +249,15 @@ func TestOSCOREUDPEDHOCWithoutOSCORE(t *testing.T) {
 	}
 }
 
+// registerEDHOCOption registers the EDHOC option in message.CoapOptionDefs
+// until the test ends, so the request is not rejected as an unrecognized
+// critical option.
+func registerEDHOCOption(t *testing.T) {
+	t.Helper()
+	message.CoapOptionDefs[message.EDHOC] = message.OptionDef{ValueFormat: message.ValueEmpty}
+	t.Cleanup(func() { delete(message.CoapOptionDefs, message.EDHOC) })
+}
+
 func TestOSCOREUDPEDHOCWithoutOSCOREKeepsPlaintextDisabled(t *testing.T) {
 	processor, err := oscore.NewProcessor(oscore.ProcessorConfig{
 		PlaintextPolicy: oscore.PlaintextDisabled,
@@ -276,4 +294,161 @@ func TestOSCOREUDPEDHOCWithoutOSCOREKeepsPlaintextDisabled(t *testing.T) {
 		require.NoError(t, err)
 	}
 	require.Never(t, func() bool { return handled.Load() != 0 }, 500*time.Millisecond, 10*time.Millisecond)
+}
+
+type udpEDHOCHookCall struct {
+	hasEDHOC   bool
+	payloadLen int
+}
+
+// startUDPOuterBlockwiseEDHOCServer starts an Outer Blockwise server whose
+// hook establishes serverContext from a combined request.
+func startUDPOuterBlockwiseEDHOCServer(
+	t *testing.T, serverContext *oscore.Context,
+) (string, <-chan udpEDHOCHookCall, <-chan []byte) {
+	t.Helper()
+	hookCalls := make(chan udpEDHOCHookCall, 4)
+	processor, err := oscore.NewProcessor(oscore.ProcessorConfig{
+		PlaintextPolicy: oscore.PlaintextDisabled,
+		IncomingRequestHook: func(processor *oscore.Processor, request message.Message) (message.Message, error) {
+			hookCalls <- udpEDHOCHookCall{hasEDHOC: request.Options.HasOption(message.EDHOC), payloadLen: len(request.Payload)}
+			if !request.Options.HasOption(message.EDHOC) {
+				return request, nil
+			}
+			if !bytes.HasPrefix(request.Payload, udpTestEDHOCMessage3) {
+				return message.Message{}, errors.New("malformed EDHOC + OSCORE payload")
+			}
+			if err := processor.AddContext(serverContext); err != nil {
+				return message.Message{}, err
+			}
+			request.Options = request.Options.Remove(message.EDHOC)
+			request.Payload = request.Payload[len(udpTestEDHOCMessage3):]
+			return request, nil
+		},
+	})
+	require.NoError(t, err)
+	listener, err := coapNet.NewListenUDP("udp", "127.0.0.1:0")
+	require.NoError(t, err)
+	handled := make(chan []byte, 1)
+	server := udp.NewServer(
+		options.WithOSCORE(processor),
+		options.WithOSCOREOuterBlockwise(),
+		options.WithErrors(func(error) {}),
+		options.WithHandlerFunc(func(w *responsewriter.ResponseWriter[*client.Conn], r *pool.Message) {
+			body, readErr := r.ReadBody()
+			if readErr != nil {
+				t.Errorf("read reassembled request body: %v", readErr)
+			}
+			if r.HasOption(message.EDHOC) {
+				t.Error("EDHOC option reached the handler")
+			}
+			handled <- body
+			if err := w.SetResponse(codes.Changed, message.TextPlain, nil); err != nil {
+				t.Errorf("set response: %v", err)
+			}
+		}),
+	)
+	serverDone := make(chan error, 1)
+	go func() { serverDone <- server.Serve(listener) }()
+	t.Cleanup(func() {
+		server.Stop()
+		require.NoError(t, <-serverDone)
+	})
+	return listener.LocalAddr().String(), hookCalls, handled
+}
+
+func TestOSCOREUDPOuterBlockwiseCombinedRequest(t *testing.T) {
+	clientContext, serverContext := newUDPOSCOREContextPair(t, "client", "server")
+	addr, hookCalls, handled := startUDPOuterBlockwiseEDHOCServer(t, serverContext)
+	payload := bytes.Repeat([]byte("combined-outer-blockwise-"), 120)
+	protected, _, err := clientContext.ProtectRequest(message.Message{
+		Code: codes.POST, Token: message.Token{0x25},
+		Options: message.Options{{ID: message.URIPath, Value: []byte("upload")}},
+		Payload: payload,
+	})
+	require.NoError(t, err)
+	combined := append(append([]byte(nil), udpTestEDHOCMessage3...), protected.Payload...)
+	require.Greater(t, len(combined), 2*1024, "message_3 and the ciphertext must span several blocks")
+
+	// The client's Blockwise layer fragments the combined request and repeats
+	// its options, including the EDHOC option, in every block.
+	cc, err := udp.Dial(addr, options.WithBlockwise(true, blockwise.SZX1024, 5*time.Second))
+	require.NoError(t, err)
+	defer func() { require.NoError(t, cc.Close()) }()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	request := cc.AcquireMessage(ctx)
+	defer cc.ReleaseMessage(request)
+	request.SetCode(protected.Code)
+	request.SetToken(protected.Token)
+	request.SetType(message.Confirmable)
+	request.ResetOptionsTo(protected.Options.Add(message.Option{ID: message.EDHOC}))
+	request.SetBody(bytes.NewReader(combined))
+	response, err := cc.Do(request)
+	require.NoError(t, err)
+	defer cc.ReleaseMessage(response)
+	require.True(t, response.HasOption(message.OSCORE), "combined request response must be OSCORE-protected")
+
+	select {
+	case call := <-hookCalls:
+		require.True(t, call.hasEDHOC, "reassembled request lost the EDHOC option")
+		require.Equal(t, len(combined), call.payloadLen)
+	default:
+		require.FailNow(t, "hook did not run for the reassembled combined request")
+	}
+	select {
+	case body := <-handled:
+		require.Equal(t, payload, body)
+	default:
+		require.FailNow(t, "reassembled combined request did not reach the handler")
+	}
+}
+
+// RFC 9668 Section 3.2.2 puts the EDHOC option only in the first inner block.
+// Outer Block1 blocks are matched by their options (RFC 9175 Section 3.3), so
+// later outer blocks without it do not continue the transfer.
+func TestOSCOREUDPOuterBlockwiseEDHOCOnlyInFirstBlock(t *testing.T) {
+	clientContext, serverContext := newUDPOSCOREContextPair(t, "client", "server")
+	addr, hookCalls, handled := startUDPOuterBlockwiseEDHOCServer(t, serverContext)
+	protected, _, err := clientContext.ProtectRequest(message.Message{
+		Code: codes.POST, Token: message.Token{0x26},
+		Payload: bytes.Repeat([]byte("combined-outer-blockwise-"), 120),
+	})
+	require.NoError(t, err)
+	oscoreOption, err := protected.Options.GetBytes(message.OSCORE)
+	require.NoError(t, err)
+	combined := append(append([]byte(nil), udpTestEDHOCMessage3...), protected.Payload...)
+
+	cc, err := udp.Dial(addr, options.WithBlockwise(false, blockwise.SZX1024, time.Second))
+	require.NoError(t, err)
+	defer func() { require.NoError(t, cc.Close()) }()
+	const blockSize = 1024
+	var codesReceived []codes.Code
+	for offset, num := 0, int64(0); offset < len(combined); num++ {
+		end := min(offset+blockSize, len(combined))
+		block, encodeErr := blockwise.EncodeBlockOption(blockwise.SZX1024, num, end < len(combined))
+		require.NoError(t, encodeErr)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		request := cc.AcquireMessage(ctx)
+		request.SetCode(protected.Code)
+		request.SetType(message.Confirmable)
+		request.SetMessageID(cc.GetMessageID())
+		request.SetToken(protected.Token)
+		requestOptions := message.Options{{ID: message.OSCORE, Value: oscoreOption}}
+		if num == 0 {
+			requestOptions = requestOptions.Add(message.Option{ID: message.EDHOC})
+		}
+		request.ResetOptionsTo(requestOptions)
+		request.SetOptionUint32(message.Block1, block)
+		request.SetBody(bytes.NewReader(combined[offset:end]))
+		response, doErr := cc.Do(request)
+		cc.ReleaseMessage(request)
+		cancel()
+		require.NoError(t, doErr)
+		codesReceived = append(codesReceived, response.Code())
+		cc.ReleaseMessage(response)
+		offset = end
+	}
+	require.Equal(t, []codes.Code{codes.Continue, codes.RequestEntityIncomplete, codes.RequestEntityIncomplete}, codesReceived)
+	require.Never(t, func() bool { return len(hookCalls) != 0 || len(handled) != 0 }, 200*time.Millisecond, 10*time.Millisecond)
 }

@@ -3,6 +3,7 @@ package oscore
 import (
 	"bytes"
 	"errors"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -326,7 +327,7 @@ func TestUnprotectResponseDropsOuterEDHOCOption(t *testing.T) {
 func TestProcessorIncomingRequestHookSkipsInvalidOSCOREOption(t *testing.T) {
 	_, server := pairedContexts(t, 0, 0)
 	var calls atomic.Int32
-	processor, err := NewProcessor(ProcessorConfig{
+	hooked, err := NewProcessor(ProcessorConfig{
 		Contexts:        []*Context{server},
 		PlaintextPolicy: PlaintextDisabled,
 		IncomingRequestHook: func(_ *Processor, request message.Message) (message.Message, error) {
@@ -334,6 +335,10 @@ func TestProcessorIncomingRequestHookSkipsInvalidOSCOREOption(t *testing.T) {
 			return request, nil
 		},
 	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	plain, err := NewProcessor(ProcessorConfig{Contexts: []*Context{server}, PlaintextPolicy: PlaintextDisabled})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -346,17 +351,224 @@ func TestProcessorIncomingRequestHookSkipsInvalidOSCOREOption(t *testing.T) {
 		t.Fatal(err)
 	}
 	for name, options := range map[string]message.Options{
-		"duplicate OSCORE option": {{ID: message.OSCORE, Value: withKID}, {ID: message.OSCORE, Value: withKID}, {ID: message.EDHOC}},
-		"no KID":                  {{ID: message.OSCORE, Value: withoutKID}, {ID: message.EDHOC}},
+		"duplicate OSCORE option":            {{ID: message.OSCORE, Value: withKID}, {ID: message.OSCORE, Value: withKID}},
+		"duplicate OSCORE option with EDHOC": {{ID: message.OSCORE, Value: withKID}, {ID: message.OSCORE, Value: withKID}, {ID: message.EDHOC}},
+		"no KID":                             {{ID: message.OSCORE, Value: withoutKID}},
+		"no KID with EDHOC":                  {{ID: message.OSCORE, Value: withoutKID}, {ID: message.EDHOC}},
+		"malformed OSCORE option":            {{ID: message.OSCORE, Value: []byte{0xff}}},
 	} {
 		t.Run(name, func(t *testing.T) {
-			_, _, _, err := processor.ProcessIncomingRequest(message.Message{Code: codes.POST, Options: options})
-			if !errors.Is(err, ErrInvalidOSCOREMessage) {
-				t.Fatalf("ProcessIncomingRequest error = %v, want ErrInvalidOSCOREMessage", err)
+			request := message.Message{Code: codes.POST, Options: options}
+			_, _, _, hookErr := hooked.ProcessIncomingRequest(request)
+			_, _, _, plainErr := plain.ProcessIncomingRequest(request)
+			if hookErr == nil || plainErr == nil || hookErr.Error() != plainErr.Error() {
+				t.Fatalf("error with hook = %v, without hook = %v, want the same error", hookErr, plainErr)
+			}
+			if got, want := ProcessingErrorCode(hookErr), ProcessingErrorCode(plainErr); got != want {
+				t.Fatalf("ProcessingErrorCode with hook = %v, without hook = %v", got, want)
 			}
 		})
 	}
 	if got := calls.Load(); got != 0 {
 		t.Fatalf("hook called %d times for requests with an invalid OSCORE option", got)
+	}
+}
+
+func TestProcessorIncomingRequestHookUsesOnlyOptionsAndPayload(t *testing.T) {
+	client, server := pairedContexts(t, 0, 0)
+	established := edhocHook(server)
+	processor, err := NewProcessor(ProcessorConfig{
+		PlaintextPolicy: PlaintextDisabled,
+		IncomingRequestHook: func(processor *Processor, request message.Message) (message.Message, error) {
+			request, err := established(processor, request)
+			request.Code = codes.DELETE
+			request.Token = message.Token{9, 9}
+			request.MessageID = 99
+			request.Type = message.Reset
+			return request, err
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	request, _ := combinedRequest(t, client, message.Message{Code: codes.PUT, Token: message.Token{1}, Payload: []byte("body")})
+	request.MessageID = 7
+	request.Type = message.Confirmable
+	plaintext, _, _, err := processor.ProcessIncomingRequest(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plaintext.Code != codes.PUT || !bytes.Equal(plaintext.Token, message.Token{1}) ||
+		plaintext.MessageID != 7 || plaintext.Type != message.Confirmable || string(plaintext.Payload) != "body" {
+		t.Fatalf("plaintext = %+v, want the request's code, token, message ID and type", plaintext)
+	}
+}
+
+func TestProcessorIncomingRequestHookContextLookupFails(t *testing.T) {
+	client, _ := pairedContexts(t, 0, 0)
+	tests := []struct {
+		name  string
+		added *Context
+	}{
+		{name: "hook adds no context"},
+		{name: "hook adds a context for another KID", added: newTestContext(t, []byte{7}, []byte{8})},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			processor, err := NewProcessor(ProcessorConfig{
+				PlaintextPolicy: PlaintextDisabled,
+				IncomingRequestHook: func(processor *Processor, request message.Message) (message.Message, error) {
+					if test.added != nil {
+						if err := processor.AddContext(test.added); err != nil {
+							return message.Message{}, err
+						}
+					}
+					request.Options = request.Options.Remove(message.EDHOC)
+					request.Payload = request.Payload[len(testEDHOCMessage3):]
+					return request, nil
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			request, _ := combinedRequest(t, client, message.Message{Code: codes.GET, Token: message.Token{1}})
+			_, context, _, err := processor.ProcessIncomingRequest(request)
+			if !errors.Is(err, ErrNoSecurityContext) || context != nil {
+				t.Fatalf("ProcessIncomingRequest = context %p, error %v, want ErrNoSecurityContext", context, err)
+			}
+			if got := ProcessingErrorCode(err); got != codes.Unauthorized {
+				t.Fatalf("ProcessingErrorCode = %v, want %v", got, codes.Unauthorized)
+			}
+		})
+	}
+}
+
+func TestProcessorIncomingRequestHookContextStaysAfterFailedUnprotect(t *testing.T) {
+	client, server := pairedContexts(t, 0, 0)
+	processor, err := NewProcessor(ProcessorConfig{
+		PlaintextPolicy:     PlaintextDisabled,
+		IncomingRequestHook: edhocHook(server),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	request, _ := combinedRequest(t, client, message.Message{Code: codes.GET, Token: message.Token{1}})
+	request.Payload[len(request.Payload)-1] ^= 0x01
+	_, context, _, err := processor.ProcessIncomingRequest(request)
+	if err == nil || context != nil {
+		t.Fatalf("tampered combined request: context %p, error %v, want an error", context, err)
+	}
+	if got := ProcessingErrorCode(err); got != codes.BadRequest {
+		t.Fatalf("tampered combined request: ProcessingErrorCode(%v) = %v, want %v", err, got, codes.BadRequest)
+	}
+
+	protected, _, err := client.ProtectRequest(message.Message{Code: codes.GET, Token: message.Token{2}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, context, _, err = processor.ProcessIncomingRequest(protected); err != nil || context != server {
+		t.Fatalf("request after the failed combined request: context %p, error %v, want context %p", context, err, server)
+	}
+
+	if err = processor.RemoveContext(server.RecipientID(), nil); err != nil {
+		t.Fatal(err)
+	}
+	if protected, _, err = client.ProtectRequest(message.Message{Code: codes.GET, Token: message.Token{3}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err = processor.ProcessIncomingRequest(protected); !errors.Is(err, ErrNoSecurityContext) {
+		t.Fatalf("request after RemoveContext error = %v, want ErrNoSecurityContext", err)
+	}
+}
+
+func TestProcessorIncomingRequestHookDuplicateContext(t *testing.T) {
+	client, server := pairedContexts(t, 0, 0)
+	processor, err := NewProcessor(ProcessorConfig{
+		Contexts:            []*Context{server},
+		PlaintextPolicy:     PlaintextDisabled,
+		IncomingRequestHook: edhocHook(newTestContext(t, []byte{2}, server.RecipientID())),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	request, _ := combinedRequest(t, client, message.Message{Code: codes.GET, Token: message.Token{1}})
+	_, context, _, err := processor.ProcessIncomingRequest(request)
+	if !errors.Is(err, ErrInvalidContext) || !IsInternalProcessingError(err) || context != nil {
+		t.Fatalf("ProcessIncomingRequest = context %p, error %v, want internal ErrInvalidContext", context, err)
+	}
+	if got := ProcessingErrorCode(err); got != codes.InternalServerError {
+		t.Fatalf("ProcessingErrorCode = %v, want %v", got, codes.InternalServerError)
+	}
+
+	protected, _, err := client.ProtectRequest(message.Message{Code: codes.GET, Token: message.Token{2}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, context, _, err := processor.ProcessIncomingRequest(protected); err != nil || context != server {
+		t.Fatalf("request after the duplicate: context %p, error %v, want the configured context %p", context, err, server)
+	}
+}
+
+func TestProcessorIncomingRequestHookConcurrent(t *testing.T) {
+	const peers = 16
+	clients := make([]*Context, peers)
+	servers := make(map[string]*Context, peers)
+	for i := range peers {
+		clientID, serverID := []byte{byte(i)}, []byte{byte(0x80 + i)}
+		clients[i] = newTestContext(t, clientID, serverID)
+		servers[string(clientID)] = newTestContext(t, serverID, clientID)
+	}
+	processor, err := NewProcessor(ProcessorConfig{
+		PlaintextPolicy: PlaintextDisabled,
+		IncomingRequestHook: func(processor *Processor, request message.Message) (message.Message, error) {
+			if !request.Options.HasOption(message.EDHOC) {
+				return request, nil
+			}
+			oscoreOption, err := request.Options.GetBytes(message.OSCORE)
+			if err != nil {
+				return message.Message{}, err
+			}
+			option, err := UnmarshalOption(oscoreOption)
+			if err != nil {
+				return message.Message{}, err
+			}
+			return edhocHook(servers[string(option.SenderID)])(processor, request)
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	requests := make([][]message.Message, peers)
+	for i, client := range clients {
+		combined, _ := combinedRequest(t, client, message.Message{Code: codes.GET, Token: message.Token{byte(i)}})
+		requests[i] = append(requests[i], combined)
+		for range 8 {
+			protected, _, err := client.ProtectRequest(message.Message{Code: codes.GET, Token: message.Token{byte(i)}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			requests[i] = append(requests[i], protected)
+		}
+	}
+	errs := make(chan error, peers)
+	var wg sync.WaitGroup
+	for i := range peers {
+		wg.Go(func() {
+			for _, request := range requests[i] {
+				_, context, _, err := processor.ProcessIncomingRequest(request)
+				if err == nil && context != servers[string([]byte{byte(i)})] {
+					err = errors.New("request matched another peer's context")
+				}
+				if err != nil {
+					errs <- err
+					return
+				}
+			}
+		})
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Error(err)
 	}
 }
