@@ -145,8 +145,10 @@ once, or still carries it after the hook, fails with
 Option. With a hook and a plaintext policy other than `PlaintextOnly`, a request
 that carries it without the OSCORE option fails with `ErrEDHOCWithoutOSCORE`
 (4.00 Bad Request). TCP and, for Confirmable requests, UDP send that response
-when OSCORE error responses are enabled and otherwise drop the request, as for
-other OSCORE processing errors. Without a hook, the option is not in
+under `PlaintextAllowed`, and under `PlaintextDisabled` only when OSCORE error
+responses are enabled, otherwise dropping the request as for other plaintext.
+With UDP Outer Blockwise, such a request carrying a Block option is instead
+rejected as an unrecognized critical option. Without a hook, the option is not in
 `message.CoapOptionDefs`, so under `PlaintextAllowed` a plaintext request
 carrying it is rejected as an unrecognized critical option. An outer EDHOC
 option on a protected response is discarded. With a hook, `PlaintextDisabled`

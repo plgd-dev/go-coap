@@ -287,7 +287,7 @@ func TestProcessorRejectsEDHOCWithoutOSCORE(t *testing.T) {
 				t.Fatal(err)
 			}
 			_, _, _, err = processor.ProcessIncomingRequest(request)
-			if test.wantErr == nil && err != nil || test.wantErr != nil && !errors.Is(err, test.wantErr) {
+			if (test.wantErr == nil && err != nil) || (test.wantErr != nil && !errors.Is(err, test.wantErr)) {
 				t.Fatalf("ProcessIncomingRequest error = %v, want %v", err, test.wantErr)
 			}
 			if disabled := errors.Is(err, ErrPlaintextDisabled); disabled != (test.policy == PlaintextDisabled && test.hook != nil) {
@@ -356,6 +356,7 @@ func TestProcessorIncomingRequestHookSkipsInvalidOSCOREOption(t *testing.T) {
 		"no KID":                             {{ID: message.OSCORE, Value: withoutKID}},
 		"no KID with EDHOC":                  {{ID: message.OSCORE, Value: withoutKID}, {ID: message.EDHOC}},
 		"malformed OSCORE option":            {{ID: message.OSCORE, Value: []byte{0xff}}},
+		"unsorted duplicate OSCORE option":   {{ID: message.OSCORE, Value: withKID}, {ID: message.URIPath, Value: []byte("a")}, {ID: message.OSCORE, Value: withKID}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			request := message.Message{Code: codes.POST, Options: options}

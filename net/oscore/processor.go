@@ -194,7 +194,7 @@ type OutgoingContextSelector func(request message.Message, contexts []*Context) 
 // the plaintext policy is not PlaintextOnly, a request that carries the EDHOC
 // option without the OSCORE option is rejected with ErrEDHOCWithoutOSCORE
 // (4.00 Bad Request), which also wraps ErrPlaintextDisabled under
-// PlaintextDisabled.
+// PlaintextDisabled; see IsPlaintextEDHOCError.
 type IncomingRequestHook func(processor *Processor, request message.Message) (message.Message, error)
 
 // PlaintextPolicy defines which incoming message protection modes a Processor
@@ -512,8 +512,8 @@ func containsContext(contexts []*Context, selected *Context) bool {
 }
 
 // ProcessIncomingRequest returns plaintext requests unchanged only when the
-// configured policy allows them and, with an IncomingRequestHook, they do not
-// carry the EDHOC option. Once an OSCORE option is present, all parse,
+// configured policy allows them and, with an IncomingRequestHook and a policy
+// other than PlaintextOnly, they do not carry the EDHOC option. Once an OSCORE option is present, all parse,
 // context, replay, and authentication failures are returned without fallback.
 // For protected requests, the returned context and Exchange must be retained
 // to protect any corresponding response.
@@ -562,10 +562,21 @@ func classifyLocalFault(err error) error {
 }
 
 func (p *Processor) runIncomingHook(request message.Message) (message.Message, error) {
-	if start, end, err := request.Options.Find(message.EDHOC); err == nil && end-start > 1 {
+	oscoreOptions, edhocOptions := 0, 0
+	var oscoreOption message.Option
+	for _, option := range request.Options {
+		switch option.ID {
+		case message.OSCORE:
+			oscoreOptions++
+			oscoreOption = option
+		case message.EDHOC:
+			edhocOptions++
+		}
+	}
+	if edhocOptions > 1 {
 		return message.Message{}, fmt.Errorf("%w: repeated EDHOC option", ErrUnprocessedEDHOCOption)
 	}
-	if p.incomingHook != nil && hasRequestKID(request.Options) {
+	if p.incomingHook != nil && oscoreOptions == 1 && hasKID(oscoreOption.Value) {
 		hooked := request
 		hooked.Options = CloneOptions(request.Options)
 		hooked, err := p.incomingHook(p, hooked)
@@ -582,16 +593,20 @@ func (p *Processor) runIncomingHook(request message.Message) (message.Message, e
 	return request, nil
 }
 
-// hasRequestKID reports whether options carry a single valid OSCORE option
-// with a KID. Other requests skip the hook and fail the context lookup as
-// they would without one.
-func hasRequestKID(options message.Options) bool {
-	start, end, err := options.Find(message.OSCORE)
-	if err != nil || end-start != 1 {
-		return false
-	}
-	option, err := UnmarshalOption(options[start].Value)
+// hasKID reports whether an OSCORE option value is valid and carries a KID.
+// Requests without one skip the hook and fail the context lookup as they
+// would without a hook.
+func hasKID(value []byte) bool {
+	option, err := UnmarshalOption(value)
 	return err == nil && option.SenderIDSet
+}
+
+// IsPlaintextEDHOCError reports whether err rejects a request that carries the
+// EDHOC option without the OSCORE option on an endpoint that accepts
+// plaintext. RFC 9668 Section 3.3.1 requires a 4.00 Bad Request response, so
+// transports send it even when OSCORE error responses are disabled.
+func IsPlaintextEDHOCError(err error) bool {
+	return errors.Is(err, ErrEDHOCWithoutOSCORE) && !errors.Is(err, ErrPlaintextDisabled)
 }
 
 // IsInternalProcessingError reports whether processing failed because of a

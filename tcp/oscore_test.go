@@ -1107,8 +1107,8 @@ func TestOSCORETCPEDHOCWithoutOSCORE(t *testing.T) {
 		registered     bool       // EDHOC option registered in message.CoapOptionDefs
 		want           codes.Code // codes.Empty: no response
 	}{
-		{oscore.PlaintextAllowed, false, false, codes.Empty},
-		{oscore.PlaintextAllowed, false, true, codes.Empty},
+		{oscore.PlaintextAllowed, false, false, codes.BadRequest},
+		{oscore.PlaintextAllowed, false, true, codes.BadRequest},
 		{oscore.PlaintextAllowed, true, false, codes.BadRequest},
 		{oscore.PlaintextDisabled, false, false, codes.Empty},
 		{oscore.PlaintextDisabled, true, false, codes.BadRequest},

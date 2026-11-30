@@ -599,7 +599,7 @@ func shouldRespondToOSCOREProcessingError(
 ) bool {
 	if oscore.IsInternalProcessingError(processingErr) ||
 		(!req.HasOption(message.OSCORE) && !errors.Is(processingErr, oscore.ErrEDHOCWithoutOSCORE)) ||
-		(!sendProcessingErrors && !requiresEchoRecovery) {
+		(!sendProcessingErrors && !requiresEchoRecovery && !oscore.IsPlaintextEDHOCError(processingErr)) {
 		return false
 	}
 	return req.Type() == message.Confirmable ||
