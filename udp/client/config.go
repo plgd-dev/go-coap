@@ -38,7 +38,7 @@ var DefaultConfig = func() Config {
 		MaxPendingMessages:                  DefaultMaxPendingMessages,
 	}
 	opts.Handler = func(w *responsewriter.ResponseWriter[*Conn], r *pool.Message) {
-		if r.Type() == message.Confirmable && r.Code() >= 64 && r.Code() < 192 {
+		if r.Type() == message.Confirmable && codes.IsResponseClassCode(r.Code()) {
 			w.Message().SetType(message.Reset)
 			return
 		}

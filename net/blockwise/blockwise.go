@@ -763,7 +763,7 @@ func (b *BlockWise[C]) getSendingMessageCode(token uint64) (codes.Code, bool) {
 
 func isUnpairedConfirmableResponse(r *pool.Message, err error) bool {
 	return errors.Is(err, errNoPairedRequest) && r.Type() == message.Confirmable &&
-		r.Code() >= 64 && r.Code() < 192
+		codes.IsResponseClassCode(r.Code())
 }
 
 // Handle middleware which constructs COAP request from blockwise transfer and send COAP response via blockwise.
@@ -1117,10 +1117,11 @@ func (b *BlockWise[C]) getSentRequest(exchangeKey uint64, token message.Token) *
 	return nil
 }
 
-// IsResponseExpected reports whether a Block2 response belongs to a request
-// tracked by this BlockWise instance.
+// IsResponseExpected reports whether a Block1 or Block2 response belongs to a
+// request tracked by this BlockWise instance.
 func (b *BlockWise[C]) IsResponseExpected(r *pool.Message, remoteAddr net.Addr) bool {
-	if r.Code() < 64 || r.Code() >= 192 || !r.HasOption(message.Block2) {
+	if !codes.IsResponseClassCode(r.Code()) ||
+		(!r.HasOption(message.Block1) && !r.HasOption(message.Block2)) {
 		return false
 	}
 	exchangeKey, err := getMessageExchangeKey(r, remoteAddr)
@@ -1129,6 +1130,10 @@ func (b *BlockWise[C]) IsResponseExpected(r *pool.Message, remoteAddr net.Addr) 
 	}
 	request := b.getSentRequest(exchangeKey, r.Token())
 	if request == nil {
+		return false
+	}
+	if r.HasOption(message.Block1) && !isBodyMethod(request.Code()) {
+		b.cc.ReleaseMessage(request)
 		return false
 	}
 	b.cc.ReleaseMessage(request)

@@ -377,7 +377,11 @@ func TestOuterBlockwiseOSCOREUnchangedHandlerResponseRemainsUnmodified(t *testin
 	require.False(t, response.IsModified(), "request options must not mark an unchanged response modified")
 	require.Empty(t, response.Options())
 
-	require.NoError(t, cc.processResponse(request.Type(), isRequestClassCode(request.Code()), request.MessageID(), false, false, false, writer))
+	require.NoError(t, cc.processResponse(responseContext{
+		reqType:      request.Type(),
+		reqIsRequest: isRequestClassCode(request.Code()),
+		reqMessageID: request.MessageID(),
+	}, writer))
 	require.Equal(t, codes.Empty, response.Code())
 	require.Equal(t, message.Acknowledgement, response.Type(),
 		"an unchanged response to a confirmable request must produce an empty ACK")
@@ -2493,8 +2497,10 @@ func TestOSCOREEmptyControlMessagesWithTokenlessExchange(t *testing.T) {
 			require.NoError(t, err)
 			require.False(t, cc.processIncomingOSCOREMessage(ack, ackDatagram),
 				"valid Empty ACK must continue through normal CoAP processing")
-			require.False(t, cc.handleSpecialMessages(ack),
+			handled, matched := cc.handleSpecialMessages(ack)
+			require.False(t, handled,
 				"Empty ACK must be matched by Message ID in the transport layer")
+			require.True(t, matched)
 			cc.ReleaseMessage(ack)
 			require.EqualValues(t, 1, ackHandlerCalled.Load())
 			require.True(t, cc.requiresOSCOREResponse(token),
@@ -2574,7 +2580,9 @@ func TestOSCOREEmptyResetUsesNormalControlMessagePath(t *testing.T) {
 	datagram, err := reset.MarshalWithEncoder(coder.DefaultCoder)
 	require.NoError(t, err)
 	require.False(t, cc.processIncomingOSCOREMessage(reset, datagram))
-	require.False(t, cc.handleSpecialMessages(reset))
+	handled, matched := cc.handleSpecialMessages(reset)
+	require.False(t, handled)
+	require.True(t, matched)
 	require.EqualValues(t, 1, rstHandlerCalled.Load())
 	cc.ReleaseMessage(reset)
 	cc.ReleaseMessage(request)

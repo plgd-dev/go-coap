@@ -160,7 +160,7 @@ func isRequestCode(code codes.Code) bool {
 
 // IsResponseCode reports whether code is a CoAP response code.
 func IsResponseCode(code codes.Code) bool {
-	return code >= 64 && code < 192
+	return codes.IsResponseClassCode(code)
 }
 
 func observeRegistrationFromOptions(options message.Options) (bool, error) {

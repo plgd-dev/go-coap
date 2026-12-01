@@ -99,6 +99,123 @@ func TestEmptyConfirmableWithResponseHandlerIsReset(t *testing.T) {
 	require.Equal(t, []byte{0x70, 0x00, 0x34, 0x56}, wire)
 }
 
+func TestUnregisteredObserveResponseIsReset(t *testing.T) {
+	session := newRecordingSession()
+	cfg := DefaultConfig
+	cc := NewConnWithOpts(session, &cfg)
+	defer func() { require.NoError(t, cc.Close()) }()
+
+	req := cc.AcquireMessage(context.Background())
+	req.SetType(message.Confirmable)
+	req.SetMessageID(0x4567)
+	req.SetToken([]byte{0xaa})
+	req.SetCode(codes.Content)
+	req.SetObserve(1)
+	cc.ProcessReceivedMessageWithHandler(req, cc.handleReq)
+
+	require.Equal(t, 1, session.writtenCount())
+	wire, err := session.lastWritten().MarshalWithEncoder(coder.DefaultCoder)
+	require.NoError(t, err)
+	require.Equal(t, []byte{0x70, 0x00, 0x45, 0x67}, wire)
+}
+
+func TestRequestClassHandlerCodeAcknowledgesConfirmableRequest(t *testing.T) {
+	session := newRecordingSession()
+	cfg := DefaultConfig
+	cfg.Handler = func(w *responsewriter.ResponseWriter[*Conn], _ *pool.Message) {
+		w.Message().SetCode(codes.GET)
+	}
+	cc := NewConnWithOpts(session, &cfg)
+	defer func() { require.NoError(t, cc.Close()) }()
+
+	req := cc.AcquireMessage(context.Background())
+	req.SetType(message.Confirmable)
+	req.SetMessageID(0x5678)
+	req.SetToken([]byte{0xbb})
+	req.SetCode(codes.GET)
+	cc.ProcessReceivedMessageWithHandler(req, cc.handleReq)
+
+	require.Equal(t, 1, session.writtenCount())
+	wire, err := session.lastWritten().MarshalWithEncoder(coder.DefaultCoder)
+	require.NoError(t, err)
+	require.Equal(t, []byte{0x60, 0x00, 0x56, 0x78}, wire)
+}
+
+func TestEmptyAcknowledgementCacheOwnsResponse(t *testing.T) {
+	session := newRecordingSession()
+	cfg := DefaultConfig
+	cc := NewConnWithOpts(session, &cfg)
+	defer func() { require.NoError(t, cc.Close()) }()
+
+	const mid = int32(0x5679)
+	require.NoError(t, cc.writeEmptyAcknowledgement(mid, true))
+	request := cc.AcquireMessage(context.Background())
+	defer cc.ReleaseMessage(request)
+	request.SetMessageID(mid)
+	request.SetType(message.Confirmable)
+	request.SetCode(codes.GET)
+	response := cc.AcquireMessage(context.Background())
+	defer cc.ReleaseMessage(response)
+	writer := responsewriter.New(response, cc)
+	ok, err := cc.checkResponseCache(request, writer)
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.Equal(t, codes.Empty, response.Code())
+	require.Equal(t, message.Acknowledgement, response.Type())
+	require.Equal(t, mid, response.MessageID())
+	require.Empty(t, response.Token())
+	require.Empty(t, response.Options())
+	require.Nil(t, response.Body())
+	require.Equal(t, 1, session.writtenCount())
+}
+
+func TestMatchedBlockwiseContinuationResponseTypes(t *testing.T) {
+	for _, test := range []struct {
+		name        string
+		requestType message.Type
+		wantAck     bool
+	}{
+		{name: "CON", requestType: message.Confirmable, wantAck: true},
+		{name: "NON", requestType: message.NonConfirmable},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			session := newRecordingSession()
+			cfg := DefaultConfig
+			cc := NewConnWithOpts(session, &cfg)
+			defer func() { require.NoError(t, cc.Close()) }()
+
+			const incomingMID = int32(0x6789)
+			response := cc.AcquireMessage(context.Background())
+			defer cc.ReleaseMessage(response)
+			response.SetCode(codes.GET)
+			response.SetToken([]byte{0xaa})
+			writer := responsewriter.New(response, cc)
+
+			err := cc.processResponse(responseContext{
+				reqType:         test.requestType,
+				reqIsRequest:    false,
+				reqMessageID:    incomingMID,
+				responseHandled: true,
+				cacheResponse:   true,
+			}, writer)
+			require.NoError(t, err)
+			require.Equal(t, codes.GET, response.Code())
+			require.Equal(t, message.Confirmable, response.Type())
+			require.NotEqual(t, incomingMID, response.MessageID(), "continuation needs its own MID")
+			if test.wantAck {
+				require.Equal(t, 1, session.writtenCount())
+				ack := session.lastWritten()
+				require.Equal(t, codes.Empty, ack.Code())
+				require.Equal(t, message.Acknowledgement, ack.Type())
+				require.Equal(t, incomingMID, ack.MessageID())
+				require.Empty(t, ack.Token())
+			} else {
+				require.Zero(t, session.writtenCount())
+			}
+		})
+	}
+}
+
 func TestClaimedConfirmableResponseStillAcknowledged(t *testing.T) {
 	session := newRecordingSession()
 	cfg := DefaultConfig
@@ -122,7 +239,7 @@ func TestClaimedConfirmableResponseStillAcknowledged(t *testing.T) {
 	require.Equal(t, []byte{0x60, 0x00, 0x12, 0x34}, wire)
 }
 
-func TestCustomHandlerCanClaimUnrecognizedResponse(t *testing.T) {
+func TestCustomHandlerDoesNotClaimUnrecognizedObserveResponse(t *testing.T) {
 	session := newRecordingSession()
 	cfg := DefaultConfig
 	called := false
@@ -143,7 +260,7 @@ func TestCustomHandlerCanClaimUnrecognizedResponse(t *testing.T) {
 	require.Equal(t, 1, session.writtenCount())
 	wire, err := session.lastWritten().MarshalWithEncoder(coder.DefaultCoder)
 	require.NoError(t, err)
-	require.Equal(t, []byte{0x60, 0x00, 0x12, 0x34}, wire)
+	require.Equal(t, []byte{0x70, 0x00, 0x12, 0x34}, wire)
 }
 
 func TestUnmatchedEmptyResetIsNotDispatched(t *testing.T) {
@@ -158,7 +275,37 @@ func TestUnmatchedEmptyResetIsNotDispatched(t *testing.T) {
 	reset.SetType(message.Reset)
 	reset.SetCode(codes.Empty)
 	reset.SetMessageID(0x1234)
-	require.True(t, cc.handleSpecialMessages(reset))
+	handled, matched := cc.handleSpecialMessages(reset)
+	require.True(t, handled)
+	require.False(t, matched)
 	require.False(t, called)
 	require.Zero(t, session.writtenCount())
+}
+
+func TestMatchedMIDResponseCarriesMatchResultToRequestHandler(t *testing.T) {
+	session := newRecordingSession()
+	cfg := DefaultConfig
+	cc := NewConnWithOpts(session, &cfg)
+	defer func() { require.NoError(t, cc.Close()) }()
+
+	const mid = int32(0x789a)
+	handlerCalled := false
+	cc.midHandlerContainer.Store(mid, &midElement{
+		handler: func(*responsewriter.ResponseWriter[*Conn], *pool.Message) {
+			handlerCalled = true
+		},
+	})
+	response := cc.AcquireMessage(context.Background())
+	defer cc.ReleaseMessage(response)
+	response.SetType(message.Acknowledgement)
+	response.SetCode(codes.Content)
+	response.SetMessageID(mid)
+	handled, matched := cc.handleSpecialMessages(response)
+	require.False(t, handled)
+	require.True(t, matched)
+	require.True(t, handlerCalled)
+
+	cc.rememberMatchedMessage(response.Sequence())
+	require.True(t, cc.takeMatchedMessage(response.Sequence()))
+	require.False(t, cc.takeMatchedMessage(response.Sequence()))
 }

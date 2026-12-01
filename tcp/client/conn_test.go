@@ -78,6 +78,26 @@ func TestUnmatchedResponseCannotTriggerAnotherResponse(t *testing.T) {
 	}
 }
 
+func TestPingSignalSendsPong(t *testing.T) {
+	transport := &tcpClientWriteRecorder{}
+	cfg := DefaultConfig
+	cc := NewConnWithOpts(coapNet.NewConn(transport), &cfg)
+	defer func() { require.NoError(t, cc.Close()) }()
+	transport.writes = nil
+
+	ping := cc.AcquireMessage(context.Background())
+	ping.SetCode(codes.Ping)
+	ping.SetToken([]byte{0x42})
+	require.True(t, cc.handleSignals(ping))
+
+	require.Len(t, transport.writes, 1)
+	pong := message.Message{}
+	_, err := coder.DefaultCoder.Decode(transport.writes[0], &pong)
+	require.NoError(t, err)
+	require.Equal(t, codes.Pong, pong.Code)
+	require.Equal(t, message.Token{0x42}, pong.Token)
+}
+
 func TestUnprotectedErrorResponseOnlyTerminatesOSCOREExchange(t *testing.T) {
 	for _, test := range []struct {
 		name                string

@@ -1824,10 +1824,9 @@ func testConnUnmatchedResponseIsNotAnswered(t *testing.T, handlerCode codes.Code
 		return read()
 	}
 
-	tests := []struct {
-		name      string
-		msg       message.Message
-		wantReset bool
+	noResponseCases := []struct {
+		name string
+		msg  message.Message
 	}{
 		{
 			name: "NON response",
@@ -1841,56 +1840,54 @@ func testConnUnmatchedResponseIsNotAnswered(t *testing.T, handlerCode codes.Code
 			name: "Reset",
 			msg:  message.Message{Code: codes.Empty, MessageID: 0x1236, Type: message.Reset},
 		},
+	}
+	resetCases := []struct {
+		name string
+		msg  message.Message
+	}{
 		{
-			name:      "CON response",
-			msg:       message.Message{Code: codes.NotFound, Token: []byte{0x01}, MessageID: 0x1237, Type: message.Confirmable},
-			wantReset: true,
+			name: "CON response",
+			msg:  message.Message{Code: codes.NotFound, Token: []byte{0x01}, MessageID: 0x1237, Type: message.Confirmable},
 		},
 		{
-			name:      "CON Empty ping",
-			msg:       message.Message{Code: codes.Empty, MessageID: 0x1239, Type: message.Confirmable},
-			wantReset: true,
+			name: "CON Empty ping",
+			msg:  message.Message{Code: codes.Empty, MessageID: 0x1239, Type: message.Confirmable},
 		},
 	}
-	for i, tc := range tests {
+	sendSentinel := func(mid int32) {
+		sentinel := message.Message{Code: codes.GET, Token: []byte{0x02}, MessageID: mid, Type: message.Confirmable}
+		send(sentinel)
+		resp := read()
+		require.NotNil(t, resp, "sentinel request should receive a response")
+		require.Equal(t, sentinel.MessageID, resp.MessageID(), "a previous unmatched message received a response")
+		require.Equal(t, message.Acknowledgement, resp.Type())
+		wantHandlerCode := handlerCode
+		if !modifyResponse {
+			wantHandlerCode = codes.Empty
+		}
+		require.Equal(t, wantHandlerCode, resp.Code())
+	}
+	for i, tc := range noResponseCases {
+		t.Run(tc.name, func(_ *testing.T) {
+			send(tc.msg)
+			sendSentinel(int32(0x1400 + i))
+		})
+	}
+	for i, tc := range resetCases {
 		t.Run(tc.name, func(t *testing.T) {
-			var resp *pool.Message
-			sentinel := message.Message{Code: codes.GET, Token: []byte{0x02}, MessageID: int32(0x1400 + i), Type: message.Confirmable}
-			if tc.wantReset {
-				resp = exchange(tc.msg)
-			} else {
-				send(tc.msg)
-				resp = nil
+			resp := exchange(tc.msg)
+			require.NotNil(t, resp)
+			require.Equal(t, message.Reset, resp.Type())
+			require.Equal(t, codes.Empty, resp.Code())
+			require.Equal(t, tc.msg.MessageID, resp.MessageID())
+			require.Empty(t, resp.Token())
+			if handlerCode == codes.NotFound {
+				require.Empty(t, resp.Options())
+				body, err := resp.ReadBody()
+				require.NoError(t, err)
+				require.Empty(t, body)
 			}
-			if !tc.wantReset {
-				send(sentinel)
-				resp = read()
-				require.NotNil(t, resp, "sentinel request should receive a response")
-				require.Equal(t, sentinel.MessageID, resp.MessageID(), "a previous unmatched message received a response")
-			} else {
-				require.NotNil(t, resp)
-				require.Equal(t, message.Reset, resp.Type())
-				require.Equal(t, codes.Empty, resp.Code())
-				require.Equal(t, tc.msg.MessageID, resp.MessageID())
-				require.Empty(t, resp.Token())
-				if handlerCode == codes.NotFound {
-					require.Empty(t, resp.Options())
-					body, err := resp.ReadBody()
-					require.NoError(t, err)
-					require.Empty(t, body)
-				}
-			}
-			if tc.wantReset {
-				send(sentinel)
-				resp = read()
-			}
-			require.Equal(t, message.Acknowledgement, resp.Type())
-			wantHandlerCode := handlerCode
-			if !modifyResponse {
-				wantHandlerCode = codes.Empty
-			}
-			require.Equal(t, wantHandlerCode, resp.Code())
-			require.Equal(t, sentinel.MessageID, resp.MessageID())
+			sendSentinel(int32(0x1500 + i))
 		})
 	}
 
@@ -1904,18 +1901,20 @@ func testConnUnmatchedResponseIsNotAnswered(t *testing.T, handlerCode codes.Code
 func TestConnRequestClassReplyToResponseIsRejected(t *testing.T) {
 	l, err := coapNet.NewListenUDP("udp", "")
 	require.NoError(t, err)
-	defer l.Close()
+	defer func() { require.NoError(t, l.Close()) }()
 	s := udp.NewServer(options.WithHandlerFunc(func(w *responsewriter.ResponseWriter[*client.Conn], _ *pool.Message) {
 		w.Message().SetCode(codes.GET)
 	}))
-	defer s.Stop()
 	serverDone := make(chan error, 1)
 	go func() { serverDone <- s.Serve(l) }()
-	defer func() { s.Stop(); require.NoError(t, <-serverDone) }()
+	defer func() {
+		s.Stop()
+		require.NoError(t, <-serverDone)
+	}()
 
 	conn, err := net.Dial("udp", l.LocalAddr().String())
 	require.NoError(t, err)
-	defer conn.Close()
+	defer func() { require.NoError(t, conn.Close()) }()
 	msg := message.Message{Code: codes.Content, Token: []byte{1}, MessageID: 0x2345, Type: message.Confirmable}
 	data := make([]byte, 64)
 	n, err := coder.DefaultCoder.Encode(msg, data)
@@ -1936,5 +1935,7 @@ func TestConnRequestClassReplyToResponseIsRejected(t *testing.T) {
 
 	require.NoError(t, conn.SetReadDeadline(time.Now().Add(100*time.Millisecond)))
 	_, err = conn.Read(buf)
-	require.Error(t, err)
+	var netErr net.Error
+	require.ErrorAs(t, err, &netErr)
+	require.True(t, netErr.Timeout())
 }

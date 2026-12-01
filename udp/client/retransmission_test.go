@@ -61,6 +61,45 @@ func TestMidElementExpiresAfterFinalAcknowledgmentWait(t *testing.T) {
 	require.True(t, m.IsExpired(finalAckDeadline.Add(time.Nanosecond), 4))
 }
 
+func TestMidElementCleanupSetAfterAcknowledgmentStillRuns(t *testing.T) {
+	var m midElement
+	cleanupCalls := 0
+
+	m.runCleanup()
+	m.setCleanup(func() {
+		cleanupCalls++
+	})
+	m.runCleanup()
+
+	require.Equal(t, 1, cleanupCalls)
+}
+
+func TestCloseCleansPendingMIDHandlers(t *testing.T) {
+	cc, _ := newTestConnWithSession(t)
+	msg := cc.AcquireMessage(context.Background())
+	const mid = 1
+	element := &midElement{
+		private: struct {
+			sync.Mutex
+			msg *pool.Message
+		}{msg: msg},
+	}
+	cleanupCalls := 0
+	element.setCleanup(func() {
+		cleanupCalls++
+	})
+	cc.midHandlerContainer.Store(mid, element)
+
+	require.NoError(t, cc.Close())
+
+	_, ok := cc.midHandlerContainer.Load(mid)
+	require.False(t, ok)
+	require.Equal(t, 1, cleanupCalls)
+	element.private.Lock()
+	require.Nil(t, element.private.msg)
+	element.private.Unlock()
+}
+
 func TestMidElementFailedRetransmissionDoesNotAdvanceBackoff(t *testing.T) {
 	cc, session := newTestConnWithSession(t)
 	session.setWriteError(context.DeadlineExceeded)
