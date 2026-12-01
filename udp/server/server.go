@@ -316,9 +316,6 @@ func (s *Server) Serve(l *coapNet.UDPConn) error {
 }
 
 func (s *Server) validateConfig() error {
-	if s.cfg.WriteTimeout <= 0 {
-		return errors.New("server write timeout must be positive")
-	}
 	if err := s.validateEndpointMessageIDCache(); err != nil {
 		return err
 	}

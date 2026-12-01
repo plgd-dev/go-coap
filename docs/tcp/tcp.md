@@ -26,9 +26,8 @@ simultaneous reconnects.
 ## Write deadlines
 
 Server writes use a five-second timeout by default, configurable with
-`options.WithServerWriteTimeout`. The value must be positive; `Serve` rejects a
-hand-built server `Config` with a zero `WriteTimeout`. The timeout includes
-waiting for the connection's write gate.
+`options.WithServerWriteTimeout`. Nonpositive values disable the timeout. The
+timeout includes waiting for the connection's write gate.
 
 The library manages connection write deadlines for context cancellation. Do not
 change the underlying connection's write deadline or wrap the same stream

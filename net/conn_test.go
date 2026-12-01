@@ -11,7 +11,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/pion/dtls/v3"
 	"github.com/plgd-dev/go-coap/v3/internal/requestnotsent"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -236,8 +235,6 @@ type partialDatagramDTLSConn struct {
 	writes    int
 }
 
-func (c *partialDatagramDTLSConn) ConnectionState() (dtls.State, bool) { return dtls.State{}, true }
-
 func (c *partialDatagramDTLSConn) Write(data []byte) (int, error) {
 	c.writes++
 	c.datagrams <- append([]byte(nil), data[:1]...)
@@ -255,8 +252,8 @@ func TestDTLSCompletedWriteErrorAfterDatagram(t *testing.T) {
 		{name: "context deadline", err: context.DeadlineExceeded, wantClosed: true},
 		{name: "transport timeout", err: os.ErrDeadlineExceeded, wantClosed: true},
 		{name: "context canceled", err: context.Canceled, wantClosed: true},
-		{name: "other error", err: otherErr},
-		{name: "other error with reported bytes", err: otherErr, written: 1, wantClosed: true},
+		{name: "other error without reported bytes", err: otherErr},
+		{name: "other error with reported bytes", err: otherErr, written: 1},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			for _, cancellable := range []bool{false, true} {
@@ -264,7 +261,7 @@ func TestDTLSCompletedWriteErrorAfterDatagram(t *testing.T) {
 					raw, peer := net.Pipe()
 					defer peer.Close()
 					underlying := &partialDatagramDTLSConn{Conn: raw, writeErr: tt.err, written: tt.written, datagrams: make(chan []byte, 2)}
-					conn := NewConn(underlying)
+					conn := NewDTLSServerConn(underlying, nil)
 					defer conn.Close()
 					ctx := context.Background()
 					if cancellable {
@@ -300,7 +297,7 @@ func TestDTLSClientCompletedWriteError(t *testing.T) {
 	}{
 		{name: "canceled with reported bytes", err: context.Canceled, written: 1},
 		{name: "timeout with reported bytes", err: os.ErrDeadlineExceeded, written: 1},
-		{name: "other error without reported bytes", err: otherErr},
+		{name: "other error without reported bytes", err: otherErr, wantClosed: true},
 		{name: "other error with reported bytes", err: otherErr, written: 1, wantClosed: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -338,19 +335,19 @@ func TestDTLSClientCompletedWriteError(t *testing.T) {
 type canceledHandshakeDTLSConn struct {
 	net.Conn
 	started chan struct{}
-}
-
-func (c *canceledHandshakeDTLSConn) ConnectionState() (dtls.State, bool) {
-	return dtls.State{}, true
+	err     error
 }
 
 func (c *canceledHandshakeDTLSConn) HandshakeContext(ctx context.Context) error {
 	close(c.started)
+	if c.err != nil {
+		return c.err
+	}
 	<-ctx.Done()
 	return ctx.Err()
 }
 
-func TestDTLSClientCanceledHandshakeDoesNotCloseConnection(t *testing.T) {
+func TestDTLSClientCanceledHandshakeClosesConnection(t *testing.T) {
 	raw, peer := net.Pipe()
 	defer peer.Close()
 	underlying := &canceledHandshakeDTLSConn{Conn: raw, started: make(chan struct{})}
@@ -372,7 +369,22 @@ func TestDTLSClientCanceledHandshakeDoesNotCloseConnection(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("handshake did not return after cancellation")
 	}
-	require.ErrorIs(t, conn.WriteWithContext(ctx, []byte("next")), context.Canceled)
+	require.ErrorIs(t, conn.WriteWithContext(context.Background(), []byte("next")), ErrConnectionIsClosed)
+}
+
+func TestDTLSClientHandshakeTransportTimeoutClosesConnection(t *testing.T) {
+	raw, peer := net.Pipe()
+	defer peer.Close()
+	underlying := &canceledHandshakeDTLSConn{
+		Conn:    raw,
+		started: make(chan struct{}),
+		err:     os.ErrDeadlineExceeded,
+	}
+	conn := NewDTLSClientConn(underlying, nil)
+	defer conn.Close()
+
+	require.ErrorIs(t, conn.WriteWithContext(context.Background(), []byte("frame")), os.ErrDeadlineExceeded)
+	require.ErrorIs(t, conn.WriteWithContext(context.Background(), []byte("next")), ErrConnectionIsClosed)
 }
 
 func TestDTLSCanceledBeforeWriteDoesNotCloseConnection(t *testing.T) {
@@ -380,7 +392,7 @@ func TestDTLSCanceledBeforeWriteDoesNotCloseConnection(t *testing.T) {
 	defer peer.Close()
 	writeErr := errors.New("write failed")
 	underlying := &partialDatagramDTLSConn{Conn: raw, writeErr: writeErr, datagrams: make(chan []byte, 1)}
-	conn := NewConn(underlying)
+	conn := NewDTLSServerConn(underlying, nil)
 	defer conn.Close()
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -398,8 +410,6 @@ type blockedDTLSWriteConn struct {
 	once     sync.Once
 	closeErr error
 }
-
-func (c *blockedDTLSWriteConn) ConnectionState() (dtls.State, bool) { return dtls.State{}, true }
 
 // SetWriteDeadline interrupts a blocked write like a real socket would.
 func (c *blockedDTLSWriteConn) SetWriteDeadline(deadline time.Time) error {
@@ -429,7 +439,7 @@ func TestDTLSInterruptedWriteReportsCloseError(t *testing.T) {
 		closeErr: closeErr,
 	}
 	reported := make(chan error, 2)
-	conn := NewConnWithErrors(underlying, func(err error) { reported <- err })
+	conn := NewDTLSServerConn(underlying, func(err error) { reported <- err })
 	defer conn.Close()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

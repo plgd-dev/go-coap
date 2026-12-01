@@ -31,6 +31,21 @@ func TestWithNilContextPreservesDefault(t *testing.T) {
 	require.Equal(t, defaultContext, readCfg.Ctx)
 }
 
+func TestDiscoverMulticastAnyInterfaceHasNoNilSource(t *testing.T) {
+	targets, err := discoverMulticastTargets(context.Background(), &net.UDPAddr{IP: net.IPv4(224, 0, 1, 187)}, MulticastOptions{
+		IFaceMode: MulticastAnyInterface,
+	})
+	require.NoError(t, err)
+	require.Empty(t, targets)
+}
+
+func TestWriteMulticastSpecificInterfaceWithoutTargetReturnsError(t *testing.T) {
+	conn := &UDPConn{}
+	err := conn.writeMulticast(context.Background(), &net.UDPAddr{IP: net.IPv4(224, 0, 1, 187)}, nil,
+		MulticastOptions{IFaceMode: MulticastSpecificInterface}, nil)
+	require.ErrorContains(t, err, "no target found")
+}
+
 type multicastWriteArgs struct {
 	ctx     context.Context
 	udpAddr *net.UDPAddr

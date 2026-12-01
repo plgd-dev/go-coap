@@ -42,7 +42,7 @@ func (o ServerWriteTimeoutOpt) DTLSServerApply(cfg *dtlsServer.Config) {
 }
 
 // WithServerWriteTimeout sets the maximum duration of a server network write.
-// It must be positive; the default is five seconds.
+// Nonpositive values disable the timeout; the default is five seconds.
 func WithServerWriteTimeout(timeout time.Duration) ServerWriteTimeoutOpt {
 	return ServerWriteTimeoutOpt{timeout: timeout}
 }

@@ -6,7 +6,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/pion/dtls/v3"
 	dtlsServer "github.com/plgd-dev/go-coap/v3/dtls/server"
 	"github.com/plgd-dev/go-coap/v3/internal/writecontext"
 	"github.com/plgd-dev/go-coap/v3/message"
@@ -23,12 +22,6 @@ type startedConn struct {
 	net.Conn
 	started chan struct{}
 }
-
-type startedDTLSConn struct {
-	*startedConn
-}
-
-func (c *startedDTLSConn) ConnectionState() (dtls.State, bool) { return dtls.State{}, true }
 
 type expiredContext struct {
 	context.Context
@@ -93,11 +86,13 @@ func TestStreamSessionWriteCauses(t *testing.T) {
 				defer peer.Close()
 				started := make(chan struct{})
 				startedTransport := &startedConn{Conn: raw, started: started}
-				var transportConn net.Conn = startedTransport
-				if transport == dtlsTransport {
-					transportConn = &startedDTLSConn{startedConn: startedTransport}
+				var conn *coapNet.Conn
+				switch transport {
+				case tcpTransport:
+					conn = coapNet.NewConn(startedTransport)
+				case dtlsTransport:
+					conn = coapNet.NewDTLSServerConn(startedTransport, nil)
 				}
-				conn := coapNet.NewConn(transportConn)
 				defer conn.Close()
 				var write func(*pool.Message) error
 				var closeSession func() error

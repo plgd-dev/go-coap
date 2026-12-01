@@ -117,7 +117,7 @@ type Config struct {
 	// Zero disables in-flight tracking.
 	MaxPendingMessages uint32
 	// WriteTimeout bounds a UDP write, including time waiting for the shared
-	// socket. It must be positive and defaults to five seconds.
+	// socket. Nonpositive values disable the timeout; the default is five seconds.
 	WriteTimeout time.Duration
 	// EndpointMessageIDCache configures retained per-peer outgoing MID sequences.
 	// Active peers and peers whose last connection closed less than

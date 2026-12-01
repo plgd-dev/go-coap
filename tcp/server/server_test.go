@@ -1,13 +1,24 @@
 package server
 
 import (
+	"context"
+	"net"
 	"testing"
 
+	coapNet "github.com/plgd-dev/go-coap/v3/net"
 	"github.com/stretchr/testify/require"
 )
 
-func TestServerRejectsNonPositiveWriteTimeout(t *testing.T) {
+type closedTestListener struct{}
+
+func (closedTestListener) Close() error { return nil }
+
+func (closedTestListener) AcceptWithContext(context.Context) (net.Conn, error) {
+	return nil, coapNet.ErrListenerIsClosed
+}
+
+func TestServerAllowsDisabledWriteTimeout(t *testing.T) {
 	s := New()
 	s.cfg.WriteTimeout = 0
-	require.ErrorContains(t, s.Serve(nil), "server write timeout must be positive")
+	require.NoError(t, s.Serve(closedTestListener{}))
 }

@@ -56,10 +56,9 @@ cannot deterministically select the initial MID.
 ## Write deadlines and session closure
 
 Server writes use a five-second timeout by default, configurable with
-`options.WithServerWriteTimeout`. The value must be positive; `Serve` rejects a
-hand-built server `Config` with a zero `WriteTimeout`. The timeout includes time
-waiting for the shared socket. Writes through the same `UDPConn` are serialized
-so their deadlines do not interfere.
+`options.WithServerWriteTimeout`. Nonpositive values disable the timeout. The
+timeout includes time waiting for the shared socket. Writes through the same
+`UDPConn` are serialized so their deadlines do not interfere.
 
 The library manages socket write deadlines for context cancellation. Do not
 change the underlying socket's write deadline or wrap the same socket in

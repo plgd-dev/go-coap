@@ -9,7 +9,6 @@ import (
 	"net"
 	"time"
 
-	"github.com/pion/dtls/v3"
 	"github.com/plgd-dev/go-coap/v3/internal/requestnotsent"
 	"github.com/plgd-dev/go-coap/v3/internal/writecontext"
 	"github.com/plgd-dev/go-coap/v3/pkg/sync/atomic"
@@ -25,17 +24,20 @@ type Conn struct {
 	onError          func(error)
 	writeGate        chan struct{}
 	dtlsClient       bool
+	dtlsServer       bool
 }
 
-// NewConn creates connection over net.Conn.
+// NewConn creates a connection over net.Conn. Asynchronous close errors are
+// not reported; use NewConnWithErrors to receive them.
 func NewConn(c net.Conn) *Conn {
-	return NewConnWithErrors(c, func(error) {})
+	return NewConnWithErrors(c, nil)
 }
 
 // NewConnWithErrors creates a connection and reports asynchronous close errors through
 // onError. A nil callback disables error reporting.
 func NewConnWithErrors(c net.Conn, onError func(error)) *Conn {
 	if onError == nil {
+		// Keep asynchronous error reporting optional while allowing the close path to call unconditionally.
 		onError = func(error) {}
 	}
 	connection := Conn{
@@ -58,6 +60,14 @@ func NewConnWithErrors(c net.Conn, onError func(error)) *Conn {
 func NewDTLSClientConn(c net.Conn, onError func(error)) *Conn {
 	conn := NewConnWithErrors(c, onError)
 	conn.dtlsClient = true
+	return conn
+}
+
+// NewDTLSServerConn creates a connection that closes after a DTLS write is
+// interrupted by cancellation or timeout.
+func NewDTLSServerConn(c net.Conn, onError func(error)) *Conn {
+	conn := NewConnWithErrors(c, onError)
+	conn.dtlsServer = true
 	return conn
 }
 
@@ -89,9 +99,6 @@ func (c *Conn) handshake(ctx context.Context) error {
 		err := c.handshakeContext(ctx)
 		if err == nil {
 			return nil
-		}
-		if c.dtlsClient && (errors.Is(err, context.Canceled) || isWriteTimeout(err)) {
-			return err
 		}
 		errC := c.Close()
 		if errC == nil {
@@ -136,7 +143,7 @@ func (c *Conn) WriteWithContext(ctx context.Context, data []byte) error {
 	if c.dtlsClient {
 		return c.writeDatagramWithContext(ctx, data, shouldCloseDTLSClientWrite)
 	}
-	if _, ok := c.connection.(interface{ ConnectionState() (dtls.State, bool) }); ok {
+	if c.dtlsServer {
 		return c.writeDatagramWithContext(ctx, data, shouldCloseDTLSWrite)
 	}
 	return c.writeStreamWithContext(ctx, data)
@@ -171,12 +178,13 @@ func (c *Conn) abortStream() error {
 	return c.connection.Close()
 }
 
-func shouldCloseDTLSWrite(err error, written int, started bool) bool {
-	return err != nil && (written > 0 || (started && (errors.Is(err, context.Canceled) || isWriteTimeout(err))))
+func shouldCloseDTLSWrite(err error, _ int, started bool) bool {
+	return err != nil && started && (errors.Is(err, context.Canceled) || isWriteTimeout(err))
 }
 
-func shouldCloseDTLSClientWrite(err error, written int, _ bool) bool {
-	return err != nil && written > 0 && !errors.Is(err, context.Canceled) && !isWriteTimeout(err)
+func shouldCloseDTLSClientWrite(err error, _ int, started bool) bool {
+	return err != nil && started &&
+		!errors.Is(err, context.Canceled) && !isWriteTimeout(err)
 }
 
 // writeDatagramWithContext writes synchronously: a UDP socket write does not

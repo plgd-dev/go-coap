@@ -71,6 +71,6 @@ type Config struct {
 	HandshakeTimeout time.Duration
 	// MaxPendingHandshakes limits concurrent TLS handshakes; zero disables the limit.
 	MaxPendingHandshakes uint32
-	// WriteTimeout bounds network writes. It must be positive.
+	// WriteTimeout bounds network writes. Nonpositive values disable the timeout.
 	WriteTimeout time.Duration
 }

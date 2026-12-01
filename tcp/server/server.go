@@ -140,9 +140,6 @@ func (s *Server) serveConnection(connections *connections.Connections, rw net.Co
 }
 
 func (s *Server) Serve(l Listener) error {
-	if s.cfg.WriteTimeout <= 0 {
-		return errors.New("server write timeout must be positive")
-	}
 	if s.cfg.BlockwiseSZX > blockwise.SZXBERT {
 		return errors.New("invalid blockwiseSZX")
 	}

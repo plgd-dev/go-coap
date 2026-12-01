@@ -142,7 +142,7 @@ func (s *Server) serveConnection(connections *connections.Connections, rw net.Co
 
 	inactivityMonitor := s.cfg.CreateInactivityMonitor()
 	requestMonitor := s.cfg.RequestMonitor
-	dtlsConn := coapNet.NewConnWithErrors(rw, func(err error) {
+	dtlsConn := coapNet.NewDTLSServerConn(rw, func(err error) {
 		s.reportCloseError(fmt.Errorf("dtls: %v: %w", rw.RemoteAddr(), err))
 	})
 	cc := s.createConn(dtlsConn, inactivityMonitor, requestMonitor)
@@ -158,9 +158,6 @@ func (s *Server) serveConnection(connections *connections.Connections, rw net.Co
 }
 
 func (s *Server) Serve(l Listener) error {
-	if s.cfg.WriteTimeout <= 0 {
-		return errors.New("server write timeout must be positive")
-	}
 	if _, err := s.cfg.QBlockwiseConfig.Resolve(); err != nil {
 		return err
 	}

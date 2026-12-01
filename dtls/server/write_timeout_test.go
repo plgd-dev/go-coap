@@ -128,7 +128,7 @@ func TestDTLSCompletedTimeoutAfterDatagramClosesConnection(t *testing.T) {
 	clientConn, err := piondtls.ClientWithOptions(packet, serverSocket.LocalAddr(), psk, identity, cipher)
 	require.NoError(t, err)
 	transport := &splitDTLSConn{Conn: clientConn, closed: make(chan struct{})}
-	conn := coapNet.NewConn(transport)
+	conn := coapNet.NewDTLSServerConn(transport, nil)
 	defer conn.Close()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

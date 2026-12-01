@@ -424,7 +424,7 @@ func multicastInterfaceTarget(iface *net.Interface, source *net.IP, raddr *net.U
 func discoverMulticastTargets(ctx context.Context, raddr *net.UDPAddr, opt MulticastOptions) ([]multicastTarget, error) {
 	switch opt.IFaceMode {
 	case MulticastAnyInterface:
-		return []multicastTarget{{sources: []*net.IP{opt.Source}}}, nil
+		return nil, nil
 	case MulticastSpecificInterface:
 		return []multicastTarget{multicastInterfaceTarget(opt.Iface, opt.Source, raddr)}, nil
 	case MulticastAllInterface:
@@ -582,6 +582,9 @@ func (c *UDPConn) writeMulticast(ctx context.Context, raddr *net.UDPAddr, buffer
 			return fmt.Errorf("cannot write multicast to any: %w", err)
 		}
 	case MulticastSpecificInterface:
+		if len(targets) == 0 {
+			return errors.New("cannot write multicast to invalid interface: no target found")
+		}
 		err := c.writeMulticastWithInterface(ctx, raddr, buffer, opt, targets[0])
 		if err != nil {
 			if ctxErr := udpWriteContextError(ctx); ctxErr != nil {

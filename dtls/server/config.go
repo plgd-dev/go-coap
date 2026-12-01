@@ -84,7 +84,7 @@ type Config struct {
 	// MaxPendingMessages limits in-flight duplicate suppression per connection.
 	// Zero disables in-flight tracking.
 	MaxPendingMessages uint32
-	// WriteTimeout bounds network writes. It must be positive.
+	// WriteTimeout bounds network writes. Nonpositive values disable the timeout.
 	WriteTimeout time.Duration
 	// QBlockwiseMode is Disabled by default.
 	QBlockwiseMode   blockwise.QBlockwiseMode
