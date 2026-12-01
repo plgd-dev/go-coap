@@ -40,8 +40,9 @@ func NewConn(c net.Conn) *Conn {
 // onError. A nil callback disables error reporting.
 func NewConnWithErrors(c net.Conn, onError func(error)) *Conn {
 	if onError == nil {
-		// Keep asynchronous error reporting optional while allowing the close path to call unconditionally.
-		onError = func(error) {}
+		onError = func(error) {
+			// A nil callback intentionally suppresses asynchronous close errors.
+		}
 	}
 	connection := Conn{
 		connection: c,
