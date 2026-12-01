@@ -65,9 +65,10 @@ timeout includes waiting for the connection's write gate.
 
 Writes are synchronous. Cancellation and timeout interrupt a write through the
 connection write deadline. Pion's per-session deadline cannot interrupt a write
-already in flight on the shared UDP socket, so the call waits for that write to
-finish; UDP socket writes do not block indefinitely, which bounds the wait. A
-write that completes successfully despite an expired context returns no error.
+already in flight on the shared UDP socket, so the call remains blocked until
+that write returns. A write on the shared UDP socket may block indefinitely;
+the DTLS server write timeout does not bound its duration. A write that
+completes successfully despite an expired context returns no error.
 
 For server connections, a timeout or cancellation after the underlying write
 starts makes the connection unusable, even if the write reports zero bytes.
@@ -80,8 +81,14 @@ through the configured
 `options.WithErrors` callback.
 
 For DTLS clients, a write timeout or cancellation does not itself close the
-connection. Other errors after the underlying write starts make it unusable.
-Later writes wait for the write gate and can be canceled by their own
+connection. Pion-classified temporary errors and definite datagram-size errors
+also leave it usable: they do not indicate that the DTLS association became
+invalid, and an oversized datagram was not sent. Other errors after the
+underlying write starts make the client connection unusable because Pion treats
+unclassified write failures as potentially fatal to its DTLS state. The server
+keeps ordinary transport errors open because its shared-socket send path does
+not use Pion's reported byte count to infer partial datagram transmission.
+Later client writes wait for the write gate and can be canceled by their own
 contexts. Any failed handshake closes the DTLS client connection; it cannot be
 reused for a handshake retry.
 
