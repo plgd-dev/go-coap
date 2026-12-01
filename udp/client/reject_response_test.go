@@ -78,6 +78,27 @@ func TestExplicitResetPreservesMIDAndIsEmpty(t *testing.T) {
 	}
 }
 
+func TestEmptyConfirmableWithResponseHandlerIsReset(t *testing.T) {
+	session := newRecordingSession()
+	cfg := DefaultConfig
+	cfg.Handler = func(w *responsewriter.ResponseWriter[*Conn], _ *pool.Message) {
+		w.Message().SetCode(codes.NotFound)
+	}
+	cc := NewConnWithOpts(session, &cfg)
+	defer func() { require.NoError(t, cc.Close()) }()
+
+	req := cc.AcquireMessage(context.Background())
+	req.SetType(message.Confirmable)
+	req.SetMessageID(0x3456)
+	req.SetCode(codes.Empty)
+	cc.ProcessReceivedMessageWithHandler(req, cc.handleReq)
+
+	require.Equal(t, 1, session.writtenCount())
+	wire, err := session.lastWritten().MarshalWithEncoder(coder.DefaultCoder)
+	require.NoError(t, err)
+	require.Equal(t, []byte{0x70, 0x00, 0x34, 0x56}, wire)
+}
+
 func TestClaimedConfirmableResponseStillAcknowledged(t *testing.T) {
 	session := newRecordingSession()
 	cfg := DefaultConfig

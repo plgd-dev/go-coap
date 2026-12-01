@@ -3,6 +3,7 @@ package client_test
 import (
 	"bytes"
 	"context"
+	"io"
 	"sync"
 	"testing"
 	"time"
@@ -186,6 +187,30 @@ func TestConnObserve(t *testing.T) {
 			_, err = cc.Get(ctx, tt.args.path)
 			require.NoError(t, err)
 			<-obs.done
+			obs.Lock()
+			observedMessages := append([]*pool.Message(nil), obs.msgs...)
+			obs.Unlock()
+			defer func() {
+				for _, msg := range observedMessages {
+					cc.ReleaseMessage(msg)
+				}
+			}()
+			if len(tt.args.payload) > 1024 {
+				require.Len(t, observedMessages, int(tt.args.numEvents))
+				for _, msg := range observedMessages {
+					require.NotNil(t, msg.Body())
+					_, err = msg.Body().Seek(0, io.SeekStart)
+					require.NoError(t, err)
+					gotPayload, readErr := io.ReadAll(msg.Body())
+					require.NoError(t, readErr)
+					require.Equal(t, tt.args.payload, gotPayload)
+					if tt.args.etag != nil {
+						gotETag, etagErr := msg.GetOptionBytes(message.ETag)
+						require.NoError(t, etagErr)
+						require.Equal(t, tt.args.etag, gotETag)
+					}
+				}
+			}
 
 			opts := make(message.Options, 0, 1)
 			if tt.args.etag != nil {

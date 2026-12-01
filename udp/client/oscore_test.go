@@ -377,7 +377,7 @@ func TestOuterBlockwiseOSCOREUnchangedHandlerResponseRemainsUnmodified(t *testin
 	require.False(t, response.IsModified(), "request options must not mark an unchanged response modified")
 	require.Empty(t, response.Options())
 
-	require.NoError(t, cc.processResponse(request.Type(), request.Code(), request.MessageID(), false, false, writer))
+	require.NoError(t, cc.processResponse(request.Type(), isRequestClassCode(request.Code()), request.MessageID(), false, false, false, writer))
 	require.Equal(t, codes.Empty, response.Code())
 	require.Equal(t, message.Acknowledgement, response.Type(),
 		"an unchanged response to a confirmable request must produce an empty ACK")

@@ -1117,6 +1117,24 @@ func (b *BlockWise[C]) getSentRequest(exchangeKey uint64, token message.Token) *
 	return nil
 }
 
+// IsResponseExpected reports whether a Block2 response belongs to a request
+// tracked by this BlockWise instance.
+func (b *BlockWise[C]) IsResponseExpected(r *pool.Message, remoteAddr net.Addr) bool {
+	if r.Code() < 64 || r.Code() >= 192 || !r.HasOption(message.Block2) {
+		return false
+	}
+	exchangeKey, err := getMessageExchangeKey(r, remoteAddr)
+	if err != nil {
+		return false
+	}
+	request := b.getSentRequest(exchangeKey, r.Token())
+	if request == nil {
+		return false
+	}
+	b.cc.ReleaseMessage(request)
+	return true
+}
+
 func (b *BlockWise[C]) handleObserveResponse(sentRequest *pool.Message) (message.Token, time.Time, error) {
 	// https://tools.ietf.org/html/rfc7959#section-2.6 - performs GET with new token.
 	if sentRequest == nil {

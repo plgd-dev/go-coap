@@ -952,6 +952,7 @@ func (cc *Conn) CancelObservation(token message.Token) {
 
 func (cc *Conn) ProcessReceivedMessageWithHandler(req *pool.Message, handler HandlerFunc) {
 	generation := req.Generation()
+	reqIsRequest := isTCPRequestClassCode(req.Code())
 	requestObserve, requestObserveErr := req.Observe()
 	requestToken := oscore.ExchangeTrackerKey(req.Token())
 	reqContext := req.Context()
@@ -969,6 +970,9 @@ func (cc *Conn) ProcessReceivedMessageWithHandler(req *pool.Message, handler Han
 	}
 	cc.session.messagePool.ReleaseMessageIfNotHijacked(req, generation)
 	if !w.Message().IsModified() {
+		return
+	}
+	if !reqIsRequest && !isTCPRequestClassCode(w.Message().Code()) {
 		return
 	}
 	if cc.oscoreProcessor != nil && hasRequestBinding {
@@ -992,6 +996,12 @@ func (cc *Conn) ProcessReceivedMessageWithHandler(req *pool.Message, handler Han
 		}
 		cc.Session().errors(fmt.Errorf("cannot write response to %v: %w", cc.RemoteAddr(), err))
 	}
+}
+
+const requestCodeClassLimit codes.Code = 32
+
+func isTCPRequestClassCode(code codes.Code) bool {
+	return code >= codes.GET && code < requestCodeClassLimit
 }
 
 func (cc *Conn) protectTCPResponseWithFallback(
