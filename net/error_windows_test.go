@@ -3,6 +3,7 @@
 package net
 
 import (
+	"context"
 	"fmt"
 	"net"
 	"os"
@@ -23,4 +24,20 @@ func TestIsMessageSizeError(t *testing.T) {
 		Err: os.NewSyscallError("wsarecvfrom", windows.WSAEMSGSIZE),
 	}
 	require.True(t, IsMessageSizeError(fmt.Errorf("cannot read from udp connection: %w", err)))
+}
+
+func TestDTLSClientMessageSizeErrorKeepsConnection(t *testing.T) {
+	raw, peer := net.Pipe()
+	defer peer.Close()
+	writeErr := os.NewSyscallError("write", windows.WSAEMSGSIZE)
+	underlying := &partialDatagramDTLSConn{
+		Conn: raw, writeErr: writeErr, noDatagram: true, datagrams: make(chan []byte, 2),
+	}
+	conn := NewDTLSClientConn(underlying, nil)
+	defer conn.Close()
+
+	require.ErrorIs(t, conn.WriteWithContext(context.Background(), []byte("frame")), writeErr)
+	require.ErrorIs(t, conn.WriteWithContext(context.Background(), []byte("next")), writeErr)
+	require.Equal(t, 2, underlying.writes)
+	require.Empty(t, underlying.datagrams)
 }

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/plgd-dev/go-coap/v3/internal/onclose"
+	"github.com/plgd-dev/go-coap/v3/internal/writecontext"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
@@ -38,6 +39,7 @@ type Session struct {
 	connectionCacheSize        uint16
 	disableTCPSignalMessageCSM bool
 	closeSocket                bool
+	writeTimeout               time.Duration
 }
 
 func NewSession(
@@ -45,44 +47,67 @@ func NewSession(
 	connection *coapNet.Conn,
 	maxMessageSize uint32,
 	errors ErrorFunc,
-	disableTCPSignalMessageCSM bool,
-	closeSocket bool,
+	disableTCPSignalMessageCSM, closeSocket bool,
 	inactivityMonitor InactivityMonitor,
 	requestMonitor RequestMonitorFunc,
 	connectionCacheSize uint16,
 	messagePool *pool.Pool,
 ) *Session {
-	ctx, cancel := context.WithCancel(ctx)
-	if errors == nil {
-		errors = func(error) {
+	return newSession(sessionConfig{
+		ctx: ctx, connection: connection, maxMessageSize: maxMessageSize, errors: errors,
+		disableTCPSignalMessageCSM: disableTCPSignalMessageCSM, closeSocket: closeSocket,
+		inactivityMonitor: inactivityMonitor, requestMonitor: requestMonitor,
+		connectionCacheSize: connectionCacheSize, messagePool: messagePool,
+	})
+}
+
+type sessionConfig struct {
+	ctx                        context.Context
+	connection                 *coapNet.Conn
+	maxMessageSize             uint32
+	errors                     ErrorFunc
+	disableTCPSignalMessageCSM bool
+	closeSocket                bool
+	inactivityMonitor          InactivityMonitor
+	requestMonitor             RequestMonitorFunc
+	connectionCacheSize        uint16
+	messagePool                *pool.Pool
+	writeTimeout               time.Duration
+}
+
+func newSession(cfg sessionConfig) *Session {
+	ctx, cancel := context.WithCancel(cfg.ctx)
+	if cfg.errors == nil {
+		cfg.errors = func(error) {
 			// default no-op
 		}
 	}
-	if inactivityMonitor == nil {
-		inactivityMonitor = inactivity.NewNilMonitor[*Conn]()
+	if cfg.inactivityMonitor == nil {
+		cfg.inactivityMonitor = inactivity.NewNilMonitor[*Conn]()
 	}
-	if requestMonitor == nil {
-		requestMonitor = func(*Conn, *pool.Message) (bool, error) {
+	if cfg.requestMonitor == nil {
+		cfg.requestMonitor = func(*Conn, *pool.Message) (bool, error) {
 			return false, nil
 		}
 	}
 
 	s := &Session{
 		cancel:                     cancel,
-		connection:                 connection,
-		maxMessageSize:             maxMessageSize,
-		errors:                     errors,
-		disableTCPSignalMessageCSM: disableTCPSignalMessageCSM,
-		closeSocket:                closeSocket,
-		inactivityMonitor:          inactivityMonitor,
-		requestMonitor:             requestMonitor,
+		connection:                 cfg.connection,
+		maxMessageSize:             cfg.maxMessageSize,
+		errors:                     cfg.errors,
+		disableTCPSignalMessageCSM: cfg.disableTCPSignalMessageCSM,
+		closeSocket:                cfg.closeSocket,
+		inactivityMonitor:          cfg.inactivityMonitor,
+		requestMonitor:             cfg.requestMonitor,
 		done:                       make(chan struct{}),
-		connectionCacheSize:        connectionCacheSize,
-		messagePool:                messagePool,
+		connectionCacheSize:        cfg.connectionCacheSize,
+		messagePool:                cfg.messagePool,
+		writeTimeout:               cfg.writeTimeout,
 	}
 	s.ctx.Store(&ctx)
 
-	if !disableTCPSignalMessageCSM {
+	if !cfg.disableTCPSignalMessageCSM {
 		err := s.sendCSM()
 		if err != nil {
 			s.errSendCSM = fmt.Errorf("cannot send CSM: %w", err)
@@ -263,7 +288,13 @@ func (s *Session) WriteMessage(req *pool.Message) error {
 	if err != nil {
 		return &netClient.RequestNotSentError{Err: fmt.Errorf("cannot marshal: %w", err)}
 	}
-	err = s.connection.WriteWithContext(req.Context(), data)
+	closeCtx := req.Context()
+	if sessionCtx := s.ctx.Load(); sessionCtx != nil {
+		closeCtx = *sessionCtx
+	}
+	ctx, cancel := writecontext.New(req.Context(), closeCtx, s.writeTimeout)
+	defer cancel()
+	err = s.connection.WriteWithContext(ctx, data)
 	if err != nil {
 		return fmt.Errorf("cannot write to connection: %w", err)
 	}

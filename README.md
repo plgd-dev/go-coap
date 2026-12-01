@@ -10,10 +10,7 @@
 [![GoDoc](https://pkg.go.dev/badge/github.com/plgd-dev/go-coap/v3?utm_source=godoc)](https://pkg.go.dev/github.com/plgd-dev/go-coap/v3?utm_source=godoc)
 <!-- [![Go Report](https://goreportcard.com/badge/github.com/plgd-dev/go-coap)](https://goreportcard.com/report/github.com/plgd-dev/go-coap) -->
 
-The Constrained Application Protocol (CoAP) is a specialized web transfer protocol for use with constrained nodes and constrained networks in the Internet of Things.
-The protocol is designed for machine-to-machine (M2M) applications such as smart energy and building automation.
-
-The go-coap provides servers and clients for DTLS, TCP-TLS, UDP, TCP in golang language.
+Go-CoAP provides CoAP servers and clients for UDP, DTLS, TCP and TLS.
 
 ## Features
 
@@ -47,92 +44,13 @@ The go-coap provides servers and clients for DTLS, TCP-TLS, UDP, TCP in golang l
 
 * Go 1.26 or higher
 
-## Server handshake limits
+## Documentation
 
-DTLS and TCP-TLS servers allow at most 1,024 concurrent handshakes by default,
-with a 30-second handshake timeout. At the limit, the oldest pending handshake
-is canceled and its connection starts closing. A new handshake is admitted
-when any pending handshake releases a slot; the evicted handshake remains
-counted until its cleanup finishes.
-`options.WithMaxPendingHandshakes` and `options.WithHandshakeTimeout` configure
-these settings; a zero limit removes the bound and a nonpositive timeout
-disables the timeout. Unlimited handshakes can exhaust server resources.
-
-Evicted handshakes and failures other than cancellation or closed-connection
-errors are reported through the configured error callback with
-`handshake failed`. TCP-TLS completes the handshake before creating the CoAP
-session and calling `OnNewConn`. Plain TCP is unaffected. A sustained flood can
-still prevent slow handshakes from completing; large fleets may need a higher
-limit for simultaneous reconnects.
-
-## UDP server message IDs
-
-UDP servers retain outgoing message ID sequences per remote endpoint across
-connections. `options.WithEndpointMessageIDCache` configures the cache limit
-(4096 by default) and overflow mode. With `MaxEntries: 0` and fail-open,
-no endpoint sequences are cached; connections use untracked sequences.
-Set `Unlimited: true` and `MaxEntries: 0` for an unlimited cache. Unlimited
-with a nonzero limit, or a zero limit with fail-closed, is invalid. Omitting
-the option preserves the default. Active endpoints and
-endpoints whose last connection closed less than `client.ExchangeLifetime`
-ago cannot be evicted.
-When the cache is full and no entry can be evicted, the default fail-open mode
-admits new endpoints using untracked random sequences. A warning is sent to
-the server error handler at most once per minute while overflow occurs.
-No overflow warning is emitted when retention is intentionally disabled with
-`MaxEntries: 0` and `Unlimited: false`.
-Untracked connections to the same endpoint can use different sequences, and
-reconnections can reuse MIDs within the exchange lifetime.
-Setting `OverflowMode` to `options.EndpointMessageIDFailClosed` instead rejects
-new endpoints: `NewConn` returns an error and incoming
-datagrams are reported through the error handler at most once per minute.
-
-```go
-cache := options.DefaultEndpointMessageIDCacheConfig()
-cache.MaxEntries = 8192
-cache.OverflowMode = options.EndpointMessageIDFailClosed
-server := udp.NewServer(options.WithEndpointMessageIDCache(cache))
-```
-
-For an unlimited cache, use
-`options.EndpointMessageIDCacheConfig{Unlimited: true}` instead. An unlimited
-cache can grow without bound.
-
-Plain UDP does not authenticate source addresses: spoofed endpoints can fill
-the cache, reducing MID protection in fail-open mode or preventing new peers
-from connecting in fail-closed mode. An unlimited cache instead allows
-unbounded memory growth. Retention does not prevent reuse after 16-bit
-MID wraparound, when applications assign their own MIDs, or across server
-restarts. The endpoint cache applies to UDP servers, not DTLS servers. In the
-advisory's DTLS reconnect scenario the peer establishes a new DTLS session and
-CoAP connection, so the prior connection's duplicate-response cache is not
-retained; this does not imply MID reuse is generally harmless.
-
-Closing a connection does not wait for writes already in progress. A delayed
-write can therefore complete after the endpoint's retention period starts; if
-it remains blocked for at least that period, its MID may be reused too early
-after the cache entry is evicted.
-The server's `GetMID` callback runs under the connection lock and must not block
-or re-enter the server. A random offset is added to its value, so it cannot
-deterministically select the initial MID.
-
-## Experimental Q-Block transfers
-
-Q-Block is opt-in for UDP/DTLS; existing blockwise defaults are unchanged.
-See the [QBlockwise guide](docs/qblockwise/qblockwise.md) for configuration, limits,
-libcoap interoperability tests for Blockwise and Q-Block transfers (including the
-RFC 8132 methods), and a runnable
-[client](examples/qblockwise/client/main.go) /
-[server](examples/qblockwise/server/main.go) example.
-
-## OSCORE
-
-OSCORE protects CoAP messages using application-provisioned security contexts.
-See the [OSCORE guide](docs/oscore/oscore.md) for configuration, sequence persistence,
-supported transports, and limitations. A runnable UDP
-[client/server example](examples/oscore/README.md) demonstrates protected
-requests and durable sender/replay state. Avoid volatile sender sequence state
-in production: restarting with the same sender key can reuse AEAD nonces.
+- [UDP](docs/udp/udp.md)
+- [DTLS](docs/dtls/dtls.md)
+- [TCP and TLS](docs/tcp/tcp.md)
+- [Q-Blockwise](docs/qblockwise/qblockwise.md)
+- [OSCORE](docs/oscore/oscore.md)
 
 ## Samples
 
@@ -210,7 +128,7 @@ go run ./examples/qblockwise/client
 
 ```go
     // Client
-    // See /examples/simpler/client/main.go
+    // See /examples/simple/client/main.go
     func main() {
         co, err := udp.Dial("localhost:5688")
 
@@ -241,42 +159,11 @@ go run ./examples/qblockwise/client
     }
 ```
 
-### DTLS Options-based API (pion/dtls v3)
+### DTLS
 
-> **Deprecation notice:** `*dtls.Config` is [deprecated in pion/dtls v3](https://github.com/pion/dtls) in favour of immutable options-based configurations. Its use in go-coap is consequently deprecated as well and may be removed in a future major version. Migrate to `net.NewDTLSServerOptions` / `dtls.NewDTLSClientOptions` as shown below.
-
-In addition to the legacy `*dtls.Config`, go-coap supports the **options-based API** introduced in pion/dtls v3. Both approaches are currently accepted by the same generic functions (`ListenAndServeDTLS`, `Dial`, `NewDTLSListener`).
-
-Use `net.NewDTLSServerOptions(...)` / `dtls.NewDTLSClientOptions(...)` to compose DTLS configurations from individual options:
-
-```go
-import (
-    coap   "github.com/plgd-dev/go-coap/v3"
-    coapnet "github.com/plgd-dev/go-coap/v3/net"
-    coapdtls "github.com/plgd-dev/go-coap/v3/dtls"
-    piondtls "github.com/pion/dtls/v3"
-)
-
-// Server
-serverOpts := coapnet.NewDTLSServerOptions(
-    piondtls.WithPSK(func(hint []byte) ([]byte, error) {
-        return []byte{0xAB, 0xC1, 0x23}, nil
-    }),
-    piondtls.WithCipherSuites(piondtls.TLS_PSK_WITH_AES_128_CCM_8),
-)
-log.Fatal(coap.ListenAndServeDTLS("udp", ":5688", serverOpts, r))
-
-// Client
-clientOpts := coapdtls.NewDTLSClientOptions(
-    piondtls.WithPSK(func(hint []byte) ([]byte, error) {
-        return []byte{0xAB, 0xC1, 0x23}, nil
-    }),
-    piondtls.WithCipherSuites(piondtls.TLS_PSK_WITH_AES_128_CCM_8),
-)
-co, err := coapdtls.Dial("localhost:5688", clientOpts)
-```
-
-See [examples/options/server/](examples/options/server/) and [examples/options/client/](examples/options/client/) for complete working examples using the options-based API.
+See the [DTLS guide](docs/dtls/dtls.md) and the
+[options-based server](examples/options/server/) and
+[client](examples/options/client/) examples.
 
 ### Observe / Notify
 
@@ -284,24 +171,18 @@ See [examples/options/server/](examples/options/server/) and [examples/options/c
 
 [Client](examples/observe/client/main.go) example.
 
-On UDP and DTLS, the default handlers reject unclaimed Confirmable responses,
-including notifications for unknown tokens, with an empty Reset. Custom handlers
-can handle unsolicited responses themselves.
-
 ### Multicast
 
 [Server](examples/mcast/server/main.go) example.
 
 [Client](examples/mcast/client/main.go) example.
 
+### OSCORE
+
+[Client/server example](examples/oscore/README.md).
+
 ## License
 
-Apache 2.0
+[Apache 2.0](LICENSE) | [Sponsor plgd-dev](https://github.com/sponsors/plgd-dev)
 
 [![FOSSA Status](https://app.fossa.io/api/projects/git%2Bgithub.com%2Fplgd-dev%2Fgo-coap.svg?type=large)](https://app.fossa.io/projects/git%2Bgithub.com%2Fplgd-dev%2Fgo-coap?ref=badge_large)
-
-## Support go-coap
-
-If go-coap is useful to you, you can buy us a coffee for $3 or choose another amount.
-
-* **By card:** [Sponsor plgd-dev on GitHub](https://github.com/sponsors/plgd-dev) and choose a one-time $3 sponsorship or enter a custom amount. This requires GitHub Sponsors to be enabled for the `plgd-dev` organization.

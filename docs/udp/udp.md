@@ -1,0 +1,94 @@
+# CoAP over UDP
+
+See the [simple server](../../examples/simple/server/main.go),
+[client](../../examples/simple/client/main.go) and
+[multicast examples](../../examples/mcast/). For secure datagrams, see the
+[DTLS guide](../dtls/dtls.md).
+
+## Server message IDs
+
+UDP servers retain outgoing message ID sequences per remote endpoint across
+connections. `options.WithEndpointMessageIDCache` configures the cache limit
+(4096 by default) and overflow mode. With `MaxEntries: 0` and fail-open,
+no endpoint sequences are cached; connections use untracked sequences.
+Set `Unlimited: true` and `MaxEntries: 0` for an unlimited cache. Unlimited
+with a nonzero limit, or a zero limit with fail-closed, is invalid. Omitting
+the option preserves the default. Active endpoints and endpoints whose last
+connection closed less than `client.ExchangeLifetime` ago cannot be evicted.
+
+When the cache is full and no entry can be evicted, the default fail-open mode
+admits new endpoints using untracked random sequences. A warning is sent to
+the server error handler at most once per minute while overflow occurs.
+No overflow warning is emitted when retention is intentionally disabled with
+`MaxEntries: 0` and `Unlimited: false`. Untracked connections to the same
+endpoint can use different sequences, and reconnections can reuse MIDs within
+the exchange lifetime.
+
+Setting `OverflowMode` to `options.EndpointMessageIDFailClosed` instead rejects
+new endpoints: `NewConn` returns an error and incoming datagrams are reported
+through the error handler at most once per minute.
+
+```go
+cache := options.DefaultEndpointMessageIDCacheConfig()
+cache.MaxEntries = 8192
+cache.OverflowMode = options.EndpointMessageIDFailClosed
+server := udp.NewServer(options.WithEndpointMessageIDCache(cache))
+```
+
+For an unlimited cache, use
+`options.EndpointMessageIDCacheConfig{Unlimited: true}` instead. An unlimited
+cache can grow without bound.
+
+Plain UDP does not authenticate source addresses: spoofed endpoints can fill
+the cache, reducing MID protection in fail-open mode or preventing new peers
+from connecting in fail-closed mode. An unlimited cache instead allows
+unbounded memory growth. Retention does not prevent reuse after 16-bit MID
+wraparound, when applications assign their own MIDs, or across server restarts.
+The endpoint cache applies to UDP servers, not DTLS servers. A DTLS reconnect
+establishes a new DTLS session and CoAP connection, so the prior connection's
+duplicate-response cache is not retained; this does not imply MID reuse is
+generally harmless.
+
+The server's `GetMID` callback runs under the connection lock and must not
+block or re-enter the server. A random offset is added to its value, so it
+cannot deterministically select the initial MID.
+
+## Write deadlines and session closure
+
+Server writes use a five-second timeout by default, configurable with
+`options.WithServerWriteTimeout`. Nonpositive values disable the timeout. The
+timeout includes time waiting for the shared socket. Writes through the same
+`UDPConn` are serialized so their deadlines do not interfere.
+
+The library manages socket write deadlines for context cancellation. Do not
+change the underlying socket's write deadline or wrap the same socket in
+multiple library `UDPConn` instances: those operations bypass coordination and
+can interfere with writes. For clients created by `udp.Dial`, do not change the
+deadline on the connection returned by `Conn.NetConn()`. For `udp.Client`, do
+not independently modify the deadline or wrap the supplied socket again. Use
+request contexts to control cancellation instead.
+
+After a cancellable write, any deadline previously set directly on the
+underlying socket is cleared rather than restored. When cancellation is
+detected before transmission, `UDPConn.WriteWithContext` can return a
+`*net/client.RequestNotSentError` wrapping the context error. Use `errors.Is`
+to check for `context.Canceled` or `context.DeadlineExceeded` rather than
+comparing errors directly.
+
+Closing a UDP session cancels its pending writes and drains them before the
+endpoint's retention period starts. Do not close a UDP session while holding a
+lock needed by its in-flight writes. Multicast interface discovery runs outside
+the socket write gate but inside the session write lock, so it can delay session
+closure. Discovery, message marshalling and application callbacks cannot be
+interrupted by the network write deadline. Multicast interface error callbacks
+run outside the session write lock. The write context may expire during
+discovery and is checked before transmission.
+
+## Observe and transfers
+
+The default handlers reject unclaimed Confirmable responses, including
+notifications for unknown tokens, with an empty Reset. Custom handlers can
+handle unsolicited responses themselves.
+
+See the [Q-Blockwise](../qblockwise/qblockwise.md) and
+[OSCORE](../oscore/oscore.md) guides for configuration and limitations.

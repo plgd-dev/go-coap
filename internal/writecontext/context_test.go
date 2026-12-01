@@ -1,0 +1,276 @@
+package writecontext
+
+import (
+	"context"
+	"errors"
+	"net"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+)
+
+func TestNewCauses(t *testing.T) {
+	tests := []struct {
+		name        string
+		timeout     time.Duration
+		prepare     func(context.CancelFunc, context.CancelFunc)
+		wantErr     error
+		wantCause   error
+		wantTimeout bool
+	}{
+		{name: "timeout", timeout: 200 * time.Millisecond, wantErr: context.DeadlineExceeded, wantCause: ErrWriteTimeout, wantTimeout: true},
+		{name: "request canceled", prepare: func(request, _ context.CancelFunc) { request() }, wantErr: context.Canceled, wantCause: context.Canceled},
+		{name: "session closed", prepare: func(_, closeSession context.CancelFunc) { closeSession() }, wantErr: context.Canceled, wantCause: net.ErrClosed},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			request, cancelRequest := context.WithCancel(context.Background())
+			defer cancelRequest()
+			closeCtx, cancelClose := context.WithCancel(context.Background())
+			defer cancelClose()
+			ctx, cancel := New(request, closeCtx, tt.timeout)
+			defer cancel()
+			if tt.prepare != nil {
+				tt.prepare(cancelRequest, cancelClose)
+			}
+			select {
+			case <-ctx.Done():
+			case <-time.After(2 * time.Second):
+				t.Fatal("write context did not finish")
+			}
+			require.ErrorIs(t, ctx.Err(), tt.wantErr)
+			require.ErrorIs(t, context.Cause(ctx), tt.wantCause)
+			require.ErrorIs(t, Error(ctx), tt.wantErr)
+			require.ErrorIs(t, Error(ctx), tt.wantCause)
+			if !tt.wantTimeout {
+				require.NotErrorIs(t, Error(ctx), ErrWriteTimeout)
+			}
+		})
+	}
+}
+
+func TestNewPreservesRequestCauseAndValues(t *testing.T) {
+	type key struct{}
+	request, cancelRequest := context.WithCancelCause(context.WithValue(context.Background(), key{}, "value"))
+	defer cancelRequest(nil)
+	ctx, cancel := New(request, context.Background(), time.Hour)
+	defer cancel()
+	require.Equal(t, "value", ctx.Value(key{}))
+	cause := errors.New("request aborted")
+	cancelRequest(cause)
+	select {
+	case <-ctx.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("request cancellation did not propagate")
+	}
+	require.ErrorIs(t, Error(ctx), context.Canceled)
+	require.ErrorIs(t, Error(ctx), cause)
+}
+
+func TestNewPreservesRequestDeadlineCause(t *testing.T) {
+	cause := errors.New("request deadline")
+	request, cancelRequest := context.WithTimeoutCause(context.Background(), 100*time.Millisecond, cause)
+	defer cancelRequest()
+	ctx, cancel := New(request, context.Background(), time.Second)
+	defer cancel()
+	select {
+	case <-ctx.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("request deadline did not propagate")
+	}
+	require.ErrorIs(t, ctx.Err(), context.DeadlineExceeded)
+	require.ErrorIs(t, Error(ctx), cause)
+	require.NotErrorIs(t, Error(ctx), context.Canceled)
+	require.NotErrorIs(t, Error(ctx), ErrWriteTimeout)
+}
+
+func TestNewWriteTimeoutPrecedesRequestDeadline(t *testing.T) {
+	cause := errors.New("request deadline")
+	request, cancelRequest := context.WithTimeoutCause(context.Background(), 5*time.Second, cause)
+	defer cancelRequest()
+	ctx, cancel := New(request, context.Background(), 100*time.Millisecond)
+	defer cancel()
+
+	select {
+	case <-ctx.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("write timeout did not cancel context")
+	}
+	require.ErrorIs(t, ctx.Err(), context.DeadlineExceeded)
+	require.ErrorIs(t, Error(ctx), ErrWriteTimeout)
+	require.NotErrorIs(t, Error(ctx), cause)
+	require.NoError(t, request.Err())
+}
+
+func TestNewFirstCancellationRemainsStable(t *testing.T) {
+	for _, timeout := range []time.Duration{0, time.Second} {
+		for _, sessionFirst := range []bool{true, false} {
+			name := "request deadline first"
+			if sessionFirst {
+				name = "session close first"
+			}
+			t.Run(timeout.String()+"/"+name, func(t *testing.T) {
+				request, cancelRequest := context.WithTimeoutCause(context.Background(), 100*time.Millisecond, net.ErrClosed)
+				defer cancelRequest()
+				session, closeSession := context.WithCancel(context.Background())
+				defer closeSession()
+				ctx, cancel := New(request, session, timeout)
+				defer cancel()
+
+				if sessionFirst {
+					closeSession()
+				}
+				select {
+				case <-ctx.Done():
+				case <-time.After(2 * time.Second):
+					t.Fatal("write context did not finish")
+				}
+				wantErr := context.DeadlineExceeded
+				if sessionFirst {
+					wantErr = context.Canceled
+				}
+				require.Equal(t, wantErr, ctx.Err())
+				require.ErrorIs(t, Error(ctx), net.ErrClosed)
+				if sessionFirst {
+					<-request.Done()
+				} else {
+					closeSession()
+				}
+				require.Equal(t, wantErr, ctx.Err())
+				require.ErrorIs(t, Error(ctx), wantErr)
+				require.ErrorIs(t, Error(ctx), net.ErrClosed)
+				if sessionFirst {
+					require.NotErrorIs(t, Error(ctx), context.DeadlineExceeded)
+				}
+			})
+		}
+	}
+}
+
+type expiredDeadlineContext struct {
+	context.Context
+	deadline time.Time
+	done     chan struct{}
+}
+
+func (c expiredDeadlineContext) Deadline() (time.Time, bool) {
+	return c.deadline, true
+}
+
+func (c expiredDeadlineContext) Done() <-chan struct{} { return c.done }
+
+func (c expiredDeadlineContext) Err() error {
+	select {
+	case <-c.done:
+		return context.Canceled
+	default:
+		return nil
+	}
+}
+
+func TestErrorExpiredDeadlineDoesNotWaitForDone(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		wrap    bool
+		nilDone bool
+		timeout time.Duration
+	}{
+		{name: "direct"},
+		{name: "direct with nil done", nilDone: true},
+		{name: "wrapped", wrap: true},
+		{name: "wrapped with nil done", wrap: true, nilDone: true},
+		{name: "wrapped with later timeout", wrap: true, timeout: time.Hour},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			request := expiredDeadlineContext{
+				Context: context.Background(), deadline: time.Now().Add(-time.Second),
+			}
+			if !tt.nilDone {
+				request.done = make(chan struct{})
+				defer close(request.done)
+			}
+			var ctx context.Context = request
+			if tt.wrap {
+				var cancel func()
+				ctx, cancel = New(request, context.Background(), tt.timeout)
+				defer cancel()
+			}
+			result := make(chan error, 1)
+			go func() { result <- Error(ctx) }()
+			select {
+			case err := <-result:
+				require.ErrorIs(t, err, context.DeadlineExceeded)
+			case <-time.After(time.Second):
+				t.Fatal("Error blocked waiting for the context to cancel")
+			}
+		})
+	}
+}
+
+func TestNewRequestDeadlineAndDisabledTimeout(t *testing.T) {
+	for _, timeout := range []time.Duration{0, -time.Second} {
+		t.Run(timeout.String(), func(t *testing.T) {
+			request, cancelRequest := context.WithTimeout(context.Background(), 200*time.Millisecond)
+			defer cancelRequest()
+			ctx, cancel := New(request, context.Background(), timeout)
+			defer cancel()
+			deadline, ok := ctx.Deadline()
+			require.True(t, ok)
+			expected, _ := request.Deadline()
+			require.Equal(t, expected, deadline)
+			select {
+			case <-ctx.Done():
+			case <-time.After(2 * time.Second):
+				t.Fatal("request deadline did not cancel write context")
+			}
+			require.ErrorIs(t, context.Cause(ctx), context.DeadlineExceeded)
+			require.ErrorIs(t, ctx.Err(), context.DeadlineExceeded)
+			require.NotErrorIs(t, Error(ctx), context.Canceled)
+			require.NotErrorIs(t, Error(ctx), ErrWriteTimeout)
+		})
+	}
+}
+
+type trackedContext struct {
+	context.Context
+	active atomic.Int32
+	done   chan struct{}
+}
+
+func (c *trackedContext) Done() <-chan struct{} { return c.done }
+
+func (c *trackedContext) AfterFunc(f func()) func() bool {
+	c.active.Add(1)
+	var once sync.Once
+	done := func() { once.Do(func() { c.active.Add(-1) }) }
+	stop := context.AfterFunc(c.Context, func() {
+		done()
+		f()
+	})
+	return func() bool {
+		stopped := stop()
+		if stopped {
+			done()
+		}
+		return stopped
+	}
+}
+
+func TestNewCancelUnregistersCallbacksAndCancelsTimerContext(t *testing.T) {
+	request := &trackedContext{Context: context.Background(), done: make(chan struct{})}
+	closeCtx := &trackedContext{Context: context.Background(), done: make(chan struct{})}
+	for range 100 {
+		ctx, cancel := New(request, closeCtx, time.Hour)
+		require.EqualValues(t, 1, request.active.Load())
+		require.EqualValues(t, 1, closeCtx.active.Load())
+		cancel()
+		require.ErrorIs(t, ctx.Err(), context.Canceled)
+		require.ErrorIs(t, context.Cause(ctx), context.Canceled)
+		require.EqualValues(t, 0, request.active.Load())
+		require.EqualValues(t, 0, closeCtx.active.Load())
+		cancel()
+	}
+}
