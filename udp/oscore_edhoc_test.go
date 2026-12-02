@@ -452,3 +452,57 @@ func TestOSCOREUDPOuterBlockwiseEDHOCOnlyInFirstBlock(t *testing.T) {
 	require.Equal(t, []codes.Code{codes.Continue, codes.RequestEntityIncomplete, codes.RequestEntityIncomplete}, codesReceived)
 	require.Never(t, func() bool { return len(hookCalls) != 0 || len(handled) != 0 }, 200*time.Millisecond, 10*time.Millisecond)
 }
+
+// RFC 9668 Section 3.3.1 Step 1: an EDHOC option without the OSCORE option is
+// answered with 4.00, with or without a Block1 option under Outer
+// Blockwise.
+func TestOSCOREEDHOCWithoutOSCOREOuterBlockwise(t *testing.T) {
+	for _, withBlock1 := range []bool{false, true} {
+		t.Run(fmt.Sprintf("Block1=%v", withBlock1), func(t *testing.T) {
+			processor, err := oscore.NewProcessor(oscore.ProcessorConfig{
+				PlaintextPolicy: oscore.PlaintextDisabled,
+				IncomingRequestHook: func(_ *oscore.Processor, request message.Message) (message.Message, error) {
+					return request, nil
+				},
+			})
+			require.NoError(t, err)
+			listener, err := coapNet.NewListenUDP("udp", "127.0.0.1:0")
+			require.NoError(t, err)
+			server := udp.NewServer(
+				options.WithOSCORE(processor),
+				options.WithOSCOREErrorResponses(),
+				options.WithOSCOREOuterBlockwise(),
+				options.WithHandlerFunc(func(*responsewriter.ResponseWriter[*client.Conn], *pool.Message) {}),
+			)
+			serverDone := make(chan error, 1)
+			go func() { serverDone <- server.Serve(listener) }()
+			defer func() {
+				server.Stop()
+				require.NoError(t, <-serverDone)
+			}()
+
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			cc, err := udp.Dial(listener.LocalAddr().String())
+			require.NoError(t, err)
+			defer func() { _ = cc.Close() }()
+			request := cc.AcquireMessage(ctx)
+			defer cc.ReleaseMessage(request)
+			request.SetCode(codes.POST)
+			request.SetToken(message.Token{0x23})
+			request.SetType(message.Confirmable)
+			request.SetMessageID(cc.GetMessageID())
+			opts := message.Options{{ID: message.EDHOC}}
+			if withBlock1 {
+				// Block1 NUM 0, M 0, SZX 2 (64 bytes): a single-block request.
+				opts = opts.Add(message.Option{ID: message.Block1, Value: []byte{0x02}})
+			}
+			request.ResetOptionsTo(opts)
+			request.SetBody(bytes.NewReader(udpTestEDHOCMessage3))
+			response, err := cc.Do(request)
+			require.NoError(t, err)
+			defer cc.ReleaseMessage(response)
+			require.Equal(t, codes.BadRequest, response.Code(), "EDHOC without OSCORE")
+		})
+	}
+}
