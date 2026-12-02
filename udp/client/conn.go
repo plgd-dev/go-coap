@@ -2431,7 +2431,15 @@ func (cc *Conn) processIncomingOSCOREMessage(req *pool.Message, datagram []byte)
 	if isControl, handled := cc.processIncomingOSCOREEmptyControl(req); isControl {
 		return handled
 	}
-	if cc.oscoreOuterBlockwise && (req.HasOption(message.Block1) || req.HasOption(message.Block2)) {
+	// An EDHOC option without the OSCORE option skips Outer Blockwise so the
+	// Processor handles the first block: with an IncomingRequestHook it is
+	// answered 4.00. Every block of an Outer Blockwise OSCORE request carries
+	// the OSCORE option, so the reassembled request would fail RFC 9668
+	// Section 3.3.1 step 1 with the same code.
+	edhocWithoutOSCORE := req.Code() >= codes.GET && req.Code() < 32 &&
+		req.HasOption(message.EDHOC) && !req.HasOption(message.OSCORE)
+	if cc.oscoreOuterBlockwise && !edhocWithoutOSCORE &&
+		(req.HasOption(message.Block1) || req.HasOption(message.Block2)) {
 		cc.normalizeOuterBlockwiseCode(req)
 		return false
 	}
