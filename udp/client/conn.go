@@ -1389,10 +1389,10 @@ func (cc *Conn) handle(w *responsewriter.ResponseWriter[*Conn], m *pool.Message)
 		return false
 	}
 	var responseHandled bool
-	if cc.handleBlockwise(w, m, func(w *responsewriter.ResponseWriter[*Conn], m *pool.Message) {
+	if handled, blockwiseResponseHandled := cc.handleBlockwise(w, m, func(w *responsewriter.ResponseWriter[*Conn], m *pool.Message) {
 		responseHandled = cc.handleResponse(w, m)
-	}) {
-		return responseHandled
+	}); handled {
+		return responseHandled || blockwiseResponseHandled
 	}
 	return cc.handleResponse(w, m)
 }
@@ -1442,9 +1442,9 @@ func (cc *Conn) handleResponse(rw *responsewriter.ResponseWriter[*Conn], rm *poo
 	return hasObservation
 }
 
-func (cc *Conn) handleBlockwise(w *responsewriter.ResponseWriter[*Conn], m *pool.Message, next HandlerFunc) bool {
+func (cc *Conn) handleBlockwise(w *responsewriter.ResponseWriter[*Conn], m *pool.Message, next HandlerFunc) (handled, responseHandled bool) {
 	if cc.blockWise == nil {
-		return false
+		return false, false
 	}
 	maxSZX, err := cc.messageBlockwiseSZX(m)
 	if err != nil {
@@ -1452,11 +1452,11 @@ func (cc *Conn) handleBlockwise(w *responsewriter.ResponseWriter[*Conn], m *pool
 		if responseErr := w.SetResponse(codes.RequestEntityTooLarge, message.TextPlain, nil); responseErr != nil {
 			cc.errors(responseErr)
 		}
-		return true
+		return true, false
 	}
 	next = cc.outerBlockwiseRequestHandler(m, next)
-	cc.blockWise.Handle(w, m, maxSZX, cc.session.MaxMessageSize(), cc.RemoteAddr(), next)
-	return true
+	responseHandled = cc.blockWise.HandleWithResult(w, m, maxSZX, cc.session.MaxMessageSize(), cc.RemoteAddr(), next)
+	return true, responseHandled
 }
 
 func (cc *Conn) messageBlockwiseSZX(m *pool.Message) (blockwise.SZX, error) {
@@ -1854,8 +1854,7 @@ func (cc *Conn) handleReq(w *responsewriter.ResponseWriter[*Conn], req *pool.Mes
 	reqMessageID := req.MessageID()
 	qResponse := req.HasOption(message.QBlock1) || req.HasOption(message.QBlock2)
 	cacheResponse := !hasOSCORERequestContext(req)
-	responseHandled := matchedMessageID || (cc.blockWise != nil && cc.blockWise.IsResponseExpected(req, cc.RemoteAddr()))
-	responseHandled = cc.handle(w, req) || responseHandled
+	responseHandled := cc.handle(w, req) || matchedMessageID
 
 	err := cc.processResponse(responseContext{
 		reqType:         reqType,

@@ -25,7 +25,7 @@ func TestDeliveredResponseCanBeReusedBeforeHandlerReturns(t *testing.T) {
 	writer.Message().SetCode(codes.Changed)
 	defer cc.ReleaseMessage(writer.Message())
 
-	err := bw.handleReceivedMessage(writer, response, SZX1024, 65535,
+	_, err := bw.handleReceivedMessage(writer, response, SZX1024, 65535,
 		&net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5683}, 1,
 		func(_ *responsewriter.ResponseWriter[*testClient], delivered *pool.Message) {
 			// A receiving application may immediately release and reuse its response.
@@ -74,4 +74,37 @@ func TestIsResponseExpectedReleasesOnlyItsRequestCopy(t *testing.T) {
 	response.SetToken(token)
 	response.SetCode(codes.GET)
 	require.False(t, bw.IsResponseExpected(response, remote), "non-response code")
+}
+
+func TestHandleWithResultDoesNotTrustExpiredPrecheck(t *testing.T) {
+	cc := newTestClient()
+	bw := New(cc, time.Minute, func(err error) { t.Error(err) }, nil)
+	token := message.Token("tracked-request")
+	request := cc.AcquireMessage(context.Background())
+	request.SetCode(codes.GET)
+	request.SetToken(token)
+	request.SetBody(bytes.NewReader([]byte("retained request")))
+	entry := cache.NewElement(newSendingMessage(request), time.Now().Add(time.Minute), nil)
+	_, loaded := bw.sendingMessagesCache.LoadOrStore(token.Hash(), entry)
+	require.False(t, loaded)
+	defer cc.ReleaseMessage(request)
+
+	remote := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5683}
+	response := pool.NewMessage(context.Background())
+	response.SetCode(codes.Content)
+	response.SetType(message.Confirmable)
+	response.SetToken(token)
+	block, err := EncodeBlockOption(SZX16, 0, false)
+	require.NoError(t, err)
+	response.SetOptionUint32(message.Block2, block)
+	require.True(t, bw.IsResponseExpected(response, remote), "precheck sees the tracked transfer")
+
+	bw.sendingMessagesCache.Delete(token.Hash())
+	writer := responsewriter.New(cc.AcquireMessage(context.Background()), cc)
+	defer cc.ReleaseMessage(writer.Message())
+	nextCalled := false
+	matched := bw.HandleWithResult(writer, response, SZX16, 1152, remote,
+		func(*responsewriter.ResponseWriter[*testClient], *pool.Message) { nextCalled = true })
+	require.True(t, nextCalled, "unpaired confirmable response proceeds to its caller")
+	require.False(t, matched, "a transfer removed after precheck is not a matched response")
 }
