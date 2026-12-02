@@ -316,9 +316,9 @@ func TestBlock2ContinuationContextLivesUntilMIDCleanup(t *testing.T) {
 	ack.SetType(message.Acknowledgement)
 	ack.SetCode(codes.Empty)
 	ack.SetMessageID(firstSend.MessageID())
-	_, matched := cc.handleSpecialMessages(ack)
+	handled := cc.handleSpecialMessages(ack)
 	cc.ReleaseMessage(ack)
-	require.True(t, matched)
+	require.False(t, handled)
 	select {
 	case <-continuationContext.Done():
 	case <-time.After(time.Second):

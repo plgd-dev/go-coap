@@ -506,10 +506,12 @@ func (r *Message) Sequence() uint64 {
 	return r.sequence
 }
 
+// SetMatchedByMessageID stores transient transport state for a MID-matched message.
 func (r *Message) SetMatchedByMessageID(matched bool) {
 	r.matchedByMessageID = matched
 }
 
+// MatchedByMessageID reports whether the transport matched this message by MID.
 func (r *Message) MatchedByMessageID() bool {
 	return r.matchedByMessageID
 }

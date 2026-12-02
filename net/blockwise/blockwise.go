@@ -174,7 +174,11 @@ type sendingMessage struct {
 	matchingKey uint64
 	completed   bool
 	requestCode codes.Code
-	endpoint    string
+	// endpoint identifies the endpoint that owns an outgoing Block2 response,
+	// and is used only when invalidating observation transfers.
+	endpoint string
+	// peerEndpoint records the destination of a request tracked by Do.
+	peerEndpoint string
 }
 
 // sendingMatch describes the request whose response is sent block-wise.
@@ -301,7 +305,7 @@ func (b *BlockWise[C]) Do(r *pool.Message, maxSzx SZX, maxMessageSize uint32, re
 	}
 	sending := newSendingMessage(r)
 	if remoteAddr != nil {
-		sending.endpoint = remoteAddr.String()
+		sending.peerEndpoint = remoteAddr.String()
 	}
 	sending.mutex.Lock()
 	_, loaded := b.sendingMessagesCache.LoadOrStore(exchangeKey, cache.NewElement(sending, expire, nil))
@@ -1126,7 +1130,7 @@ func (b *BlockWise[C]) getSentRequest(exchangeKey uint64, token message.Token, r
 		sending := value.Data()
 		sending.mutex.Lock()
 		if sending.Message != nil {
-			if sending.endpoint != "" && (remoteAddr == nil || sending.endpoint != remoteAddr.String()) {
+			if sending.peerEndpoint != "" && (remoteAddr == nil || sending.peerEndpoint != remoteAddr.String()) {
 				sending.mutex.Unlock()
 				return nil
 			}

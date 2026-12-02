@@ -119,6 +119,54 @@ func TestUnregisteredObserveResponseIsReset(t *testing.T) {
 	require.Equal(t, []byte{0x70, 0x00, 0x45, 0x67}, wire)
 }
 
+func TestMatchedResponseDoesNotGenerateAnotherResponse(t *testing.T) {
+	tests := []struct {
+		name        string
+		typ         message.Type
+		handlerCode codes.Code
+		wantAck     bool
+	}{
+		{name: "CON response handler NotFound", typ: message.Confirmable, handlerCode: codes.NotFound, wantAck: true},
+		{name: "NON response handler NotFound", typ: message.NonConfirmable, handlerCode: codes.NotFound},
+		{name: "CON response no-op handler", typ: message.Confirmable, wantAck: true},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			session := newRecordingSession()
+			cfg := DefaultConfig
+			cc := NewConnWithOpts(session, &cfg)
+			defer func() { require.NoError(t, cc.Close()) }()
+
+			token := message.Token{0xa1}
+			handlerCalled := false
+			cc.tokenHandlerContainer.Store(token.Hash(), func(w *responsewriter.ResponseWriter[*Conn], _ *pool.Message) {
+				handlerCalled = true
+				if test.handlerCode != codes.Empty {
+					w.Message().SetCode(test.handlerCode)
+				}
+			})
+
+			response := cc.AcquireMessage(context.Background())
+			response.SetType(test.typ)
+			response.SetCode(codes.Content)
+			response.SetMessageID(0x4569)
+			response.SetToken(token)
+			cc.ProcessReceivedMessageWithHandler(response, cc.handleReq)
+
+			require.True(t, handlerCalled)
+			if !test.wantAck {
+				require.Zero(t, session.writtenCount(), "NON response must not trigger another response")
+				return
+			}
+			require.Equal(t, 1, session.writtenCount())
+			wire, err := session.lastWritten().MarshalWithEncoder(coder.DefaultCoder)
+			require.NoError(t, err)
+			require.Equal(t, []byte{0x60, 0x00, 0x45, 0x69}, wire,
+				"matched CON response must receive only an Empty ACK")
+		})
+	}
+}
+
 func TestConfirmableObserveNotificationAfterForgetIsReset(t *testing.T) {
 	session := newRecordingSession()
 	cfg := DefaultConfig
@@ -329,9 +377,8 @@ func TestUnmatchedEmptyResetIsNotDispatched(t *testing.T) {
 	reset.SetType(message.Reset)
 	reset.SetCode(codes.Empty)
 	reset.SetMessageID(0x1234)
-	handled, matched := cc.handleSpecialMessages(reset)
+	handled := cc.handleSpecialMessages(reset)
 	require.True(t, handled)
-	require.False(t, matched)
 	require.False(t, called)
 	require.Zero(t, session.writtenCount())
 }
@@ -354,9 +401,8 @@ func TestMatchedMIDResponseCarriesMatchResultToRequestHandler(t *testing.T) {
 	response.SetType(message.Acknowledgement)
 	response.SetCode(codes.Content)
 	response.SetMessageID(mid)
-	handled, matched := cc.handleSpecialMessages(response)
+	handled := cc.handleSpecialMessages(response)
 	require.False(t, handled)
-	require.True(t, matched)
 	require.True(t, handlerCalled)
 	require.True(t, response.MatchedByMessageID())
 	response.Reset()

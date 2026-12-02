@@ -1691,6 +1691,17 @@ func (cc *Conn) processResponse(ctx responseContext, w *responsewriter.ResponseW
 	if isRequestClassCode(w.Message().Code()) {
 		return cc.processRequestClassResponse(ctx, w)
 	}
+	if !ctx.reqIsRequest && ctx.responseHandled {
+		if w.Message().IsModified() && w.Message().Type() == message.Reset {
+			return cc.processPongOrResetResponse(ctx.reqType, ctx.reqMessageID, w)
+		}
+		if ctx.reqType == message.Confirmable {
+			setEmptyAcknowledgement(ctx.reqMessageID, w)
+			return cc.cacheResponseIfRequested(true, ctx.reqMessageID, "cannot cache response", w.Message())
+		}
+		w.Message().SetModified(false)
+		return nil
+	}
 	if shouldRejectResponseToNonRequest(ctx.reqIsRequest, ctx.responseHandled, w) {
 		rejectResponseToNonRequest(ctx.reqType, ctx.reqMessageID, w)
 		return nil
@@ -2076,17 +2087,17 @@ func (cc *Conn) upsertControlInformation(msg *pool.Message) {
 	msg.UpsertControlMessage(&coapNet.ControlMessage{IfIndex: ifIndex, Src: localAddr})
 }
 
-func (cc *Conn) handleSpecialMessages(r *pool.Message) (handled, matched bool) {
+func (cc *Conn) handleSpecialMessages(r *pool.Message) bool {
 	cc.handleQNotificationAcknowledgement(r)
 	// ping request
 	if r.IsPing(false) {
 		cc.ProcessReceivedMessageWithHandler(r, cc.handlePong)
-		return true, false
+		return true
 	}
 
 	// if waits for concrete message handler
 	if r.Type() != message.Acknowledgement && r.Type() != message.Reset {
-		return false, false
+		return false
 	}
 	if elem, ok := cc.midHandlerContainer.LoadAndDelete(r.MessageID()); ok {
 		r.SetMatchedByMessageID(true)
@@ -2101,18 +2112,18 @@ func (cc *Conn) handleSpecialMessages(r *pool.Message) (handled, matched bool) {
 		elem.handler(w, r)
 		// we just confirmed that message was processed for cc.writeMessage
 		// the body of the message is need to be processed by the loopOverReceivedMessageQueue goroutine
-		return false, true
+		return false
 	}
 	if r.Type() == message.Reset && r.Code() == codes.Empty {
 		cc.ReleaseMessage(r)
-		return true, false
+		return true
 	}
 	// separate message
 	if r.IsSeparateMessage() {
 		// msg was processed by token handler - just drop it.
-		return true, false
+		return true
 	}
-	return false, false
+	return false
 }
 
 func newMalformedMessageError(err error, datagram []byte, req *pool.Message) *MalformedMessageError {
@@ -2222,8 +2233,7 @@ func (cc *Conn) enqueueIncomingRequest(req *pool.Message) error {
 		cc.qBlockPeerProgress()
 	}
 	cc.inactivityMonitor.Notify()
-	handled, _ := cc.handleSpecialMessages(req)
-	if handled {
+	if cc.handleSpecialMessages(req) {
 		return nil
 	}
 	if req.Type() == message.Confirmable || req.Type() == message.NonConfirmable {

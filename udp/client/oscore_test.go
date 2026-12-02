@@ -2497,10 +2497,9 @@ func TestOSCOREEmptyControlMessagesWithTokenlessExchange(t *testing.T) {
 			require.NoError(t, err)
 			require.False(t, cc.processIncomingOSCOREMessage(ack, ackDatagram),
 				"valid Empty ACK must continue through normal CoAP processing")
-			handled, matched := cc.handleSpecialMessages(ack)
+			handled := cc.handleSpecialMessages(ack)
 			require.False(t, handled,
 				"Empty ACK must be matched by Message ID in the transport layer")
-			require.True(t, matched)
 			require.True(t, ack.MatchedByMessageID(),
 				"the matched state must travel with the ACK message into the receive queue")
 			cc.ReleaseMessage(ack)
@@ -2582,9 +2581,8 @@ func TestOSCOREEmptyResetUsesNormalControlMessagePath(t *testing.T) {
 	datagram, err := reset.MarshalWithEncoder(coder.DefaultCoder)
 	require.NoError(t, err)
 	require.False(t, cc.processIncomingOSCOREMessage(reset, datagram))
-	handled, matched := cc.handleSpecialMessages(reset)
+	handled := cc.handleSpecialMessages(reset)
 	require.False(t, handled)
-	require.True(t, matched)
 	require.True(t, reset.MatchedByMessageID(),
 		"the matched state must travel with the RST message into the receive queue")
 	require.EqualValues(t, 1, rstHandlerCalled.Load())

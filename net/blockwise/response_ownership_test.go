@@ -100,37 +100,48 @@ func TestHandleWithResultDoesNotMatchRemovedTransfer(t *testing.T) {
 }
 
 func TestBlock2ResponseFromWrongEndpointIsUnmatched(t *testing.T) {
-	cc := newTestClient()
-	bw := New(cc, time.Minute, func(err error) { t.Error(err) }, nil)
-	token := message.Token("endpoint-request")
-	request := cc.AcquireMessage(context.Background())
-	defer cc.ReleaseMessage(request)
-	request.SetCode(codes.GET)
-	request.SetToken(token)
-	response := pool.NewMessage(context.Background())
-	defer cc.ReleaseMessage(response)
-	response.SetCode(codes.Content)
-	response.SetType(message.Confirmable)
-	response.SetToken(token)
-	block, err := EncodeBlockOption(SZX16, 0, false)
-	require.NoError(t, err)
-	response.SetOptionUint32(message.Block2, block)
-	writer := responsewriter.New(cc.AcquireMessage(context.Background()), cc)
-	defer cc.ReleaseMessage(writer.Message())
-
 	correctRemote := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5683}
 	wrongRemote := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 2), Port: 5683}
-	nextCalled := false
-	matched := true
-	received, err := bw.Do(request, SZX16, 1152, correctRemote, func(*pool.Message) (*pool.Message, error) {
-		matched = bw.HandleWithResult(writer, response, SZX16, 1152, wrongRemote,
-			func(*responsewriter.ResponseWriter[*testClient], *pool.Message) { nextCalled = true })
-		result := cc.AcquireMessage(context.Background())
-		result.SetCode(codes.Content)
-		return result, nil
-	})
-	require.NoError(t, err)
-	cc.ReleaseMessage(received)
-	require.True(t, nextCalled, "response from another endpoint must be treated as unmatched")
-	require.False(t, matched)
+	for _, test := range []struct {
+		name         string
+		responsePeer net.Addr
+		wantMatched  bool
+	}{
+		{name: "correct endpoint", responsePeer: correctRemote, wantMatched: true},
+		{name: "wrong endpoint", responsePeer: wrongRemote},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			cc := newTestClient()
+			bw := New(cc, time.Minute, func(err error) { t.Error(err) }, nil)
+			token := message.Token("endpoint-request")
+			request := cc.AcquireMessage(context.Background())
+			defer cc.ReleaseMessage(request)
+			request.SetCode(codes.GET)
+			request.SetToken(token)
+			response := pool.NewMessage(context.Background())
+			defer cc.ReleaseMessage(response)
+			response.SetCode(codes.Content)
+			response.SetType(message.Confirmable)
+			response.SetToken(token)
+			block, err := EncodeBlockOption(SZX16, 0, false)
+			require.NoError(t, err)
+			response.SetOptionUint32(message.Block2, block)
+			writer := responsewriter.New(cc.AcquireMessage(context.Background()), cc)
+			defer cc.ReleaseMessage(writer.Message())
+
+			nextCalled := false
+			matched := false
+			received, err := bw.Do(request, SZX16, 1152, correctRemote, func(*pool.Message) (*pool.Message, error) {
+				matched = bw.HandleWithResult(writer, response, SZX16, 1152, test.responsePeer,
+					func(*responsewriter.ResponseWriter[*testClient], *pool.Message) { nextCalled = true })
+				result := cc.AcquireMessage(context.Background())
+				result.SetCode(codes.Content)
+				return result, nil
+			})
+			require.NoError(t, err)
+			cc.ReleaseMessage(received)
+			require.True(t, nextCalled)
+			require.Equal(t, test.wantMatched, matched)
+		})
+	}
 }
