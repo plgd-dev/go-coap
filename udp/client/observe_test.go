@@ -80,6 +80,7 @@ func TestConnObserve(t *testing.T) {
 			}()
 			var wg sync.WaitGroup
 			defer wg.Wait()
+			notificationReceived := make(chan struct{}, tt.args.numEvents)
 
 			s := udp.NewServer(options.WithHandlerFunc(func(w *responsewriter.ResponseWriter[*client.Conn], r *pool.Message) {
 				switch r.Code() {
@@ -133,10 +134,26 @@ func TestConnObserve(t *testing.T) {
 							req.SetToken(token)
 							errW := cc.WriteMessage(req)
 							require.NoError(t, errW)
+							select {
+							case <-notificationReceived:
+							case <-cc.Context().Done():
+								return
+							case <-time.After(5 * time.Second):
+								t.Errorf("timed out waiting for Block2 Observe notification")
+								return
+							}
 						}
 					}
 					if tt.args.goFunc != nil {
 						tt.args.goFunc(f)
+						return
+					}
+					if len(tt.args.payload) > 1024 {
+						wg.Add(1)
+						go func() {
+							defer wg.Done()
+							f()
+						}()
 						return
 					}
 					f()
@@ -180,7 +197,10 @@ func TestConnObserve(t *testing.T) {
 				done:      make(chan bool, 1),
 				numEvents: tt.args.numEvents,
 			}
-			got, err := cc.Observe(ctx, tt.args.path, obs.observe)
+			got, err := cc.Observe(ctx, tt.args.path, func(req *pool.Message) {
+				obs.observe(req)
+				notificationReceived <- struct{}{}
+			})
 			if tt.wantErr {
 				require.Error(t, err)
 				return
