@@ -1756,23 +1756,14 @@ type responseContext struct {
 	cacheResponse   bool
 }
 
+const cannotCacheResponseError = "cannot cache response"
+
 func (cc *Conn) processResponse(ctx responseContext, w *responsewriter.ResponseWriter[*Conn]) error {
 	if isRequestClassCode(w.Message().Code()) {
 		return cc.processRequestClassResponse(ctx, w)
 	}
 	if !ctx.reqIsRequest && ctx.responseHandled {
-		if cc.debug != nil {
-			cc.debugf("udp response: matched response disposition: req_type=%v mid=%d output_code=%v modified=%t", ctx.reqType, ctx.reqMessageID, w.Message().Code(), w.Message().IsModified())
-		}
-		if w.Message().IsModified() && w.Message().Type() == message.Reset {
-			return cc.processPongOrResetResponse(ctx.reqType, ctx.reqMessageID, w)
-		}
-		if ctx.reqType == message.Confirmable {
-			setEmptyAcknowledgement(ctx.reqMessageID, w)
-			return cc.cacheResponseIfRequested(true, ctx.reqMessageID, "cannot cache response", w.Message())
-		}
-		w.Message().SetModified(false)
-		return nil
+		return cc.processMatchedNonRequestResponse(ctx, w)
 	}
 	if shouldRejectResponseToNonRequest(ctx.reqIsRequest, ctx.responseHandled, w) {
 		if cc.debug != nil {
@@ -1788,7 +1779,7 @@ func (cc *Conn) processResponse(ctx responseContext, w *responsewriter.ResponseW
 		setEmptyAcknowledgement(ctx.reqMessageID, w)
 		// Cache the Empty ACK so retransmission of this CON request is answered
 		// without invoking the handler again.
-		return cc.cacheResponseIfRequested(true, ctx.reqMessageID, "cannot cache response", w.Message())
+		return cc.cacheResponseIfRequested(true, ctx.reqMessageID, cannotCacheResponseError, w.Message())
 	}
 	if isQNonResponse(ctx.reqType, ctx.qResponse, w.Message()) {
 		w.Message().SetType(message.NonConfirmable)
@@ -1799,6 +1790,21 @@ func (cc *Conn) processResponse(ctx responseContext, w *responsewriter.ResponseW
 		return nil
 	}
 	return cc.sendRegularResponse(ctx.reqType, ctx.reqMessageID, ctx.cacheResponse, w)
+}
+
+func (cc *Conn) processMatchedNonRequestResponse(ctx responseContext, w *responsewriter.ResponseWriter[*Conn]) error {
+	if cc.debug != nil {
+		cc.debugf("udp response: matched response disposition: req_type=%v mid=%d output_code=%v modified=%t", ctx.reqType, ctx.reqMessageID, w.Message().Code(), w.Message().IsModified())
+	}
+	if w.Message().IsModified() && w.Message().Type() == message.Reset {
+		return cc.processPongOrResetResponse(ctx.reqType, ctx.reqMessageID, w)
+	}
+	if ctx.reqType != message.Confirmable {
+		w.Message().SetModified(false)
+		return nil
+	}
+	setEmptyAcknowledgement(ctx.reqMessageID, w)
+	return cc.cacheResponseIfRequested(true, ctx.reqMessageID, cannotCacheResponseError, w.Message())
 }
 
 func (cc *Conn) processRequestClassResponse(ctx responseContext, w *responsewriter.ResponseWriter[*Conn]) error {
@@ -1842,7 +1848,7 @@ func (cc *Conn) writeEmptyAcknowledgement(reqMessageID int32, cacheResponse bool
 	ack.SetToken(nil)
 	ack.ResetOptionsTo(nil)
 	ack.SetBody(nil)
-	if err := cc.cacheResponseIfRequested(cacheResponse, reqMessageID, "cannot cache response", ack); err != nil {
+	if err := cc.cacheResponseIfRequested(cacheResponse, reqMessageID, cannotCacheResponseError, ack); err != nil {
 		return err
 	}
 	cc.upsertControlInformation(ack)
@@ -1894,7 +1900,7 @@ func (cc *Conn) sendRegularResponse(reqType message.Type, reqMessageID int32, ca
 		w.Message().SetMessageID(cc.GetMessageID())
 	}
 	if reqType == message.Confirmable || reqType == message.NonConfirmable {
-		return cc.cacheResponseIfRequested(cacheResponse, reqMessageID, "cannot cache response", w.Message())
+		return cc.cacheResponseIfRequested(cacheResponse, reqMessageID, cannotCacheResponseError, w.Message())
 	}
 	return nil
 }
@@ -2000,8 +2006,8 @@ func isRequestCode(code codes.Code) bool {
 	return code >= codes.GET && code <= codes.IPATCH
 }
 
-func (cc *Conn) protectRequestResponseOrFallback(req handlerRequest, response *pool.Message) bool {
-	err := cc.protectResponseForRequestData(req.context, req.token, req.observe, req.hasObserve, response)
+func (cc *Conn) protectRequestResponseOrFallback(req handlerRequest, requestContext context.Context, response *pool.Message) bool {
+	err := cc.protectResponseForRequestData(requestContext, req.token, req.observe, req.hasObserve, response)
 	if err == nil {
 		return true
 	}
@@ -2013,7 +2019,7 @@ func (cc *Conn) protectRequestResponseOrFallback(req handlerRequest, response *p
 	response.SetCode(errorCode)
 	response.ResetOptionsTo(nil)
 	response.SetBody(nil)
-	if fallbackErr := cc.protectResponseForRequestData(req.context, req.token, req.observe, req.hasObserve, response); fallbackErr != nil {
+	if fallbackErr := cc.protectResponseForRequestData(requestContext, req.token, req.observe, req.hasObserve, response); fallbackErr != nil {
 		cc.errors(fmt.Errorf("cannot protect OSCORE error response: %w (initial response protection failed: %w)",
 			fallbackErr, err))
 		return false
@@ -2038,7 +2044,6 @@ func (cc *Conn) ProcessReceivedMessageWithHandler(req *pool.Message, handler con
 		typ:        reqType,
 		messageID:  reqMessageID,
 		token:      reqToken,
-		context:    ctx,
 		qResponse:  qResponse,
 		observe:    reqObserve,
 		hasObserve: reqObserveErr == nil,
@@ -2052,7 +2057,7 @@ func (cc *Conn) ProcessReceivedMessageWithHandler(req *pool.Message, handler con
 		cc.ReleaseMessage(w.Message())
 	}()
 	handler(w, req)
-	cc.processHandlerResponse(request, afterWrite, w)
+	cc.processHandlerResponse(request, ctx, afterWrite, w)
 }
 
 type handlerRequest struct {
@@ -2060,7 +2065,6 @@ type handlerRequest struct {
 	typ        message.Type
 	messageID  int32
 	token      message.Token
-	context    context.Context
 	qResponse  bool
 	observe    uint32
 	hasObserve bool
@@ -2068,6 +2072,7 @@ type handlerRequest struct {
 
 func (cc *Conn) processHandlerResponse(
 	req handlerRequest,
+	requestContext context.Context,
 	afterWrite func(),
 	w *responsewriter.ResponseWriter[*Conn],
 ) {
@@ -2089,11 +2094,11 @@ func (cc *Conn) processHandlerResponse(
 		}
 	}
 	if isRequestCode(req.code) {
-		if !cc.protectRequestResponseOrFallback(req, w.Message()) {
+		if !cc.protectRequestResponseOrFallback(req, requestContext, w.Message()) {
 			return
 		}
 	}
-	if hasOSCOREContext(req.context) && shouldCacheResponse(req.typ, w.Message()) {
+	if hasOSCOREContext(requestContext) && shouldCacheResponse(req.typ, w.Message()) {
 		w.Message().UpsertType(message.Confirmable)
 		cc.upsertMessageID(w.Message())
 		if err := cc.addResponseToCache(req.messageID, w.Message()); err != nil {
@@ -2109,7 +2114,7 @@ func (cc *Conn) processHandlerResponse(
 	}
 }
 
-func (cc *Conn) writeHandlerResponse(req *pool.Message, response *pool.Message, afterWrite func()) error {
+func (cc *Conn) writeHandlerResponse(req, response *pool.Message, afterWrite func()) error {
 	return cc.writeHandlerResponseForCode(req.Code(), response, afterWrite)
 }
 

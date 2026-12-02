@@ -57,14 +57,18 @@ func TestDeliveredResponseCanBeReusedBeforeHandlerReturns(t *testing.T) {
 	writer.Message().SetCode(codes.Changed)
 	defer cc.ReleaseMessage(writer.Message())
 
-	_, err := bw.handleReceivedMessage(writer, response, snapshotReceivedMessage(response), SZX1024, 65535,
-		&net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5683}, 1,
-		func(_ *responsewriter.ResponseWriter[*testClient], delivered *pool.Message) {
+	_, err := bw.handleReceivedMessage(writer, response, snapshotReceivedMessage(response), incomingMessageContext[*testClient]{
+		maxSZX:         SZX1024,
+		maxMessageSize: 65535,
+		remoteAddr:     &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5683},
+		exchangeKey:    1,
+		next: func(_ *responsewriter.ResponseWriter[*testClient], delivered *pool.Message) {
 			// A receiving application may immediately release and reuse its response.
 			delivered.Reset()
 			delivered.SetCode(codes.PUT)
 			delivered.SetOptionUint32(message.Block1, 0)
-		})
+		},
+	})
 	require.NoError(t, err)
 	require.False(t, writer.Message().HasOption(message.Block1),
 		"reused response metadata must not be interpreted as a new request")
