@@ -2,6 +2,8 @@ package observation
 
 import (
 	"context"
+	"fmt"
+	"net"
 	"sync/atomic"
 	"testing"
 
@@ -19,6 +21,15 @@ func (*ownershipClient) WriteMessage(*pool.Message) error { return nil }
 func (*ownershipClient) ReleaseMessage(msg *pool.Message) { msg.Reset() }
 func (*ownershipClient) AcquireMessage(ctx context.Context) *pool.Message {
 	return pool.NewMessage(ctx)
+}
+
+type endpointOwnershipClient struct {
+	*ownershipClient
+	remoteAddr net.Addr
+}
+
+func (c *endpointOwnershipClient) RemoteAddr() net.Addr {
+	return c.remoteAddr
 }
 
 func TestNotificationCleanupUsesMetadataBeforeCallback(t *testing.T) {
@@ -104,6 +115,40 @@ func TestHandleNotificationOrNextMatchesActiveObservation(t *testing.T) {
 	require.True(t, handler.HandleNotificationOrNext(writer, response))
 	require.Equal(t, 1, callbacks)
 	require.False(t, nextCalled, "matched notifications must not reach the next handler")
+}
+
+func TestHandleNotificationFromChecksPeerAndLogsBeforeOwnershipTransfer(t *testing.T) {
+	peerA := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 5683}
+	peerB := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 2), Port: 5683}
+	cc := &endpointOwnershipClient{ownershipClient: new(ownershipClient), remoteAddr: peerA}
+	var logs []string
+	handler := NewHandler[*endpointOwnershipClient](cc, nil, nil)
+	handler.SetDebug(func(format string, args ...any) {
+		logs = append(logs, fmt.Sprintf(format, args...))
+	})
+	token := message.Token("endpoint")
+	callbacks := 0
+	observation := newObservation(message.Message{Code: codes.GET, Token: token}, handler,
+		func(response *pool.Message) {
+			callbacks++
+			cc.ReleaseMessage(response)
+		}, make(chan respObservationMessage, 1))
+	observation.peerEndpoint = peerA.String()
+	_, loaded := handler.observations.LoadOrStore(token.Hash(), observation)
+	require.False(t, loaded)
+
+	response := pool.NewMessage(context.Background())
+	response.SetCode(codes.Content)
+	response.SetType(message.Confirmable)
+	response.SetMessageID(77)
+	response.SetToken(token)
+	response.SetObserve(1)
+	require.False(t, handler.HandleNotificationFrom(response, peerB))
+	require.Zero(t, callbacks)
+
+	require.True(t, handler.HandleNotificationFrom(response, peerA))
+	require.Equal(t, 1, callbacks)
+	require.Contains(t, logs[len(logs)-1], fmt.Sprintf("matched=true code=%v mid=%d token=%x", codes.Content, 77, token))
 }
 
 func TestNotificationRacingObservationCancellation(t *testing.T) {

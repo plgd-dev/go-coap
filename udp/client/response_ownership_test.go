@@ -2,6 +2,7 @@ package client
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"testing"
 	"time"
@@ -131,4 +132,122 @@ func TestBlock2ResponseFromWrongEndpointCannotMatchTokenHandler(t *testing.T) {
 	wire, err := session.lastWritten().MarshalWithEncoder(coder.DefaultCoder)
 	require.NoError(t, err)
 	require.Equal(t, []byte{0x70, 0x00, 0x45, 0x67}, wire, "wrong-endpoint CON Block2 response must receive an Empty RST")
+}
+
+func TestBlock2ResponseFromWrongEndpointCannotMatchObservation(t *testing.T) {
+	session := newRecordingSession()
+	cfg := DefaultConfig
+	cfg.BlockwiseEnable = true
+	cfg.Errors = func(err error) { t.Error(err) }
+	cc := NewConnWithOpts(session, &cfg, WithBlockWise(func(cc *Conn) *blockwise.BlockWise[*Conn] {
+		return blockwise.New(cc, time.Minute, func(err error) { t.Error(err) }, nil)
+	}))
+	defer func() { require.NoError(t, cc.Close()) }()
+
+	peerA := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 20), Port: 5683}
+	peerB := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 21), Port: 5683}
+	session.raddr = peerA
+	token := message.Token("observed-endpoint")
+	observeRequest := cc.AcquireMessage(context.Background())
+	defer cc.ReleaseMessage(observeRequest)
+	observeRequest.SetCode(codes.GET)
+	observeRequest.SetType(message.NonConfirmable)
+	observeRequest.SetToken(token)
+	observeRequest.SetObserve(0)
+
+	var callbackCount int
+	observationReady := make(chan error, 1)
+	go func() {
+		_, err := cc.observationHandler.NewObservation(observeRequest, func(*pool.Message) {
+			callbackCount++
+		})
+		observationReady <- err
+	}()
+	require.Eventually(t, func() bool {
+		_, ok := cc.observationHandler.GetObservation(token.Hash())
+		return ok
+	}, time.Second, time.Millisecond)
+
+	initial := cc.AcquireMessage(context.Background())
+	initial.SetCode(codes.Content)
+	initial.SetType(message.NonConfirmable)
+	initial.SetToken(token)
+	initial.SetObserve(0)
+	cc.ProcessReceivedMessageWithHandler(initial, cc.handleReq)
+	require.NoError(t, <-observationReady)
+	require.Equal(t, 1, callbackCount, "the initial observation response should be delivered")
+	callbackCount = 0
+
+	request := cc.AcquireMessage(context.Background())
+	defer cc.ReleaseMessage(request)
+	request.SetCode(codes.GET)
+	request.SetToken(token)
+	writtenBefore := session.writtenCount()
+	response, err := cc.blockWise.Do(request, blockwise.SZX1024, session.MaxMessageSize(), peerA,
+		func(*pool.Message) (*pool.Message, error) {
+			session.raddr = peerB
+			incoming := cc.AcquireMessage(context.Background())
+			incoming.SetCode(codes.Content)
+			incoming.SetType(message.Confirmable)
+			incoming.SetMessageID(0x5678)
+			incoming.SetToken(token)
+			incoming.SetObserve(1)
+			block, encodeErr := blockwise.EncodeBlockOption(blockwise.SZX16, 0, false)
+			require.NoError(t, encodeErr)
+			incoming.SetOptionUint32(message.Block2, block)
+			cc.ProcessReceivedMessageWithHandler(incoming, cc.handleReq)
+
+			received := cc.AcquireMessage(context.Background())
+			received.SetCode(codes.Content)
+			return received, nil
+		})
+	require.NoError(t, err)
+	cc.ReleaseMessage(response)
+
+	require.Zero(t, callbackCount, "a notification from another endpoint must not reach the active observation")
+	require.Equal(t, writtenBefore+1, session.writtenCount())
+	wire, err := session.lastWritten().MarshalWithEncoder(coder.DefaultCoder)
+	require.NoError(t, err)
+	require.Equal(t, []byte{0x70, 0x00, 0x56, 0x78}, wire, "wrong-endpoint CON Block2 response must receive an Empty RST")
+	observation, ok := cc.observationHandler.GetObservation(token.Hash())
+	require.True(t, ok)
+	require.False(t, observation.Canceled(),
+		"an endpoint-rejected notification must not cancel the observation")
+}
+
+func TestExternalHandlerDebugLogUsesCapturedMessageMetadata(t *testing.T) {
+	session := newRecordingSession()
+	var cc *Conn
+	cfg := DefaultConfig
+	cfg.BlockwiseEnable = false
+	cfg.UnmatchedResponseHandler = func(_ *responsewriter.ResponseWriter[*Conn], response *pool.Message) bool {
+		cc.ReleaseMessage(response)
+		reused := cc.AcquireMessage(context.Background())
+		reused.SetCode(codes.NotFound)
+		reused.SetType(message.NonConfirmable)
+		reused.SetMessageID(99)
+		reused.SetToken([]byte("reused"))
+		cc.ReleaseMessage(reused)
+		return true
+	}
+	cc = NewConnWithOpts(session, &cfg)
+	defer func() { require.NoError(t, cc.Close()) }()
+	var logs []string
+	cc.debug = func(format string, args ...any) {
+		logs = append(logs, fmt.Sprintf(format, args...))
+	}
+
+	token := message.Token("original")
+	request := cc.AcquireMessage(context.Background())
+	request.SetCode(codes.Content)
+	request.SetType(message.Confirmable)
+	request.SetMessageID(0x6789)
+	request.SetToken(token)
+	writer := responsewriter.New(cc.AcquireMessage(context.Background()), cc)
+	defer cc.ReleaseMessage(writer.Message())
+
+	require.True(t, cc.handleResponseClass(writer, request))
+	require.Contains(t, logs[len(logs)-1],
+		fmt.Sprintf("code=%v type=%v mid=%d token=%x", codes.Content, message.Confirmable, 0x6789, token))
+	require.NotContains(t, logs[len(logs)-1], "reused")
 }

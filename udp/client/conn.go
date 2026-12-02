@@ -1478,14 +1478,23 @@ func (cc *Conn) handleResponseClassWithRequestHandlers(rw *responsewriter.Respon
 		}
 	}
 	// Only an active observation may claim a response not matched by a request handler.
-	matched := cc.observationHandler.HandleNotification(rm)
+	code, typ, messageID, token := rm.Code(), rm.Type(), rm.MessageID(), rm.Token()
 	if cc.debug != nil {
-		cc.debugf("udp receive: response observation match=%t: code=%v type=%v mid=%d token=%x", matched, rm.Code(), rm.Type(), rm.MessageID(), rm.Token())
+		cc.debugf("udp receive: response observation dispatch: code=%v type=%v mid=%d token=%x", code, typ, messageID, token)
+	}
+	var matched bool
+	if allowRequestHandlers {
+		matched = cc.observationHandler.HandleNotification(rm)
+	} else {
+		matched = cc.observationHandler.HandleNotificationFrom(rm, cc.RemoteAddr())
+	}
+	if cc.debug != nil {
+		cc.debugf("udp receive: response observation match=%t", matched)
 	}
 	if !matched && cc.unmatchedResponseHandler != nil {
 		matched = cc.unmatchedResponseHandler(rw, rm)
 		if matched && cc.debug != nil {
-			cc.debugf("udp receive: response matched external handler: code=%v type=%v mid=%d token=%x", rm.Code(), rm.Type(), rm.MessageID(), rm.Token())
+			cc.debugf("udp receive: response matched external handler: code=%v type=%v mid=%d token=%x", code, typ, messageID, token)
 		}
 	}
 	return matched

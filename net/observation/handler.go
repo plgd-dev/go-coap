@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"sync"
 	"time"
 
@@ -89,15 +90,36 @@ func (h *Handler[C]) HandleNotificationOrNext(w *responsewriter.ResponseWriter[C
 
 // HandleNotification delivers a complete notification only while its observation exists.
 func (h *Handler[C]) HandleNotification(r *pool.Message) bool {
+	return h.handleNotification(r, nil, false)
+}
+
+// HandleNotificationFrom delivers a notification only when the observation's
+// peer endpoint matches remoteAddr. It is intended for dispatch paths where
+// endpoint validation has already rejected a request/response match.
+func (h *Handler[C]) HandleNotificationFrom(r *pool.Message, remoteAddr net.Addr) bool {
+	return h.handleNotification(r, remoteAddr, true)
+}
+
+func (h *Handler[C]) handleNotification(r *pool.Message, remoteAddr net.Addr, checkPeer bool) bool {
+	code, messageID, token := r.Code(), r.MessageID(), r.Token()
 	if o, ok := h.observations.Load(r.Token().Hash()); ok {
+		if checkPeer && !o.matchesPeerEndpoint(remoteAddr) {
+			if h.debug != nil {
+				h.debugf("observation: notification rejected for peer mismatch code=%v mid=%d token=%x", code, messageID, token)
+			}
+			return false
+		}
+		if h.debug != nil {
+			h.debugf("observation: notification dispatch code=%v mid=%d token=%x", code, messageID, token)
+		}
 		matched := o.handleNotification(r)
 		if h.debug != nil {
-			h.debugf("observation: notification matched=%t code=%v mid=%d token=%x", matched, r.Code(), r.MessageID(), r.Token())
+			h.debugf("observation: notification matched=%t code=%v mid=%d token=%x", matched, code, messageID, token)
 		}
 		return matched
 	}
 	if h.debug != nil {
-		h.debugf("observation: unknown token code=%v mid=%d token=%x", r.Code(), r.MessageID(), r.Token())
+		h.debugf("observation: unknown token code=%v mid=%d token=%x", code, messageID, token)
 	}
 	return false
 }
@@ -139,6 +161,11 @@ func (h *Handler[C]) NewObservation(req *pool.Message, observeFunc func(req *poo
 		Code:    req.Code(),
 		Options: options,
 	}, h, observeFunc, respObservationChan)
+	if peerClient, ok := any(h.cc).(interface{ RemoteAddr() net.Addr }); ok {
+		if remoteAddr := peerClient.RemoteAddr(); remoteAddr != nil {
+			o.peerEndpoint = remoteAddr.String()
+		}
+	}
 	defer func(err *error) {
 		if *err != nil {
 			o.cleanUp()
@@ -225,6 +252,7 @@ type respObservationMessage struct {
 // Observation represents subscription to resource on the server
 type Observation[C Client] struct {
 	req                 message.Message
+	peerEndpoint        string
 	observeFunc         func(req *pool.Message)
 	respObservationChan chan respObservationMessage
 	waitForResponse     atomic.Bool
@@ -239,6 +267,10 @@ type Observation[C Client] struct {
 		hasAuthenticatedSequence bool
 		etag                     []byte
 	}
+}
+
+func (o *Observation[C]) matchesPeerEndpoint(remoteAddr net.Addr) bool {
+	return o.peerEndpoint == "" || remoteAddr != nil && o.peerEndpoint == remoteAddr.String()
 }
 
 func (o *Observation[C]) Canceled() bool {
