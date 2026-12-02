@@ -54,8 +54,11 @@ var DefaultConfig = func() Config {
 
 type Config struct {
 	config.Common[*Conn]
-	CreateInactivityMonitor             CreateInactivityMonitorFunc
-	RequestMonitor                      RequestMonitorFunc
+	CreateInactivityMonitor CreateInactivityMonitorFunc
+	RequestMonitor          RequestMonitorFunc
+	// UnmatchedResponseHandler can claim response-class messages not matched
+	// by a request handler or active Observe registration.
+	UnmatchedResponseHandler            func(*responsewriter.ResponseWriter[*Conn], *pool.Message) bool
 	Net                                 string
 	GetMID                              GetMIDFunc
 	Handler                             HandlerFunc

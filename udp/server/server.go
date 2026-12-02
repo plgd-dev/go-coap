@@ -605,6 +605,14 @@ func (s *Server) getOrCreateConn(udpConn *coapNet.UDPConn, raddr, laddr *net.UDP
 		}
 		s.cfg.Handler(w, r)
 	}
+	cfg.UnmatchedResponseHandler = func(w *responsewriter.ResponseWriter[*client.Conn], r *pool.Message) bool {
+		h, ok := s.multicastHandler.Load(r.Token().Hash())
+		if !ok {
+			return false
+		}
+		h(w, r)
+		return true
+	}
 	cfg.BlockwiseSZX = s.cfg.BlockwiseSZX
 	cfg.Errors = s.cfg.Errors
 	cfg.Debug = s.cfg.Debug

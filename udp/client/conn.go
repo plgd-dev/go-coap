@@ -324,11 +324,12 @@ type Conn struct {
 	transmission       *Transmission
 	messagePool        *pool.Pool
 
-	processReceivedMessage config.ProcessReceivedMessageFunc[*Conn]
-	errors                 ErrorFunc
-	debug                  config.DebugFunc
-	responseMsgCache       MessageCache
-	msgIDMutex             *MutexMap
+	processReceivedMessage   config.ProcessReceivedMessageFunc[*Conn]
+	unmatchedResponseHandler func(*responsewriter.ResponseWriter[*Conn], *pool.Message) bool
+	errors                   ErrorFunc
+	debug                    config.DebugFunc
+	responseMsgCache         MessageCache
+	msgIDMutex               *MutexMap
 
 	tokenHandlerContainer *coapSync.Map[uint64, HandlerFunc]
 	midHandlerContainer   *coapSync.Map[int32, *midElement]
@@ -571,28 +572,29 @@ func newConn(session Session, cfg *Config, cfgOpts ConnOptions) *Conn {
 		blockwiseSZX:   cfg.BlockwiseSZX,
 		qBlockwiseMode: cfg.QBlockwiseMode,
 
-		tokenHandlerContainer:  coapSync.NewMap[uint64, HandlerFunc](),
-		midHandlerContainer:    coapSync.NewMap[int32, *midElement](),
-		processReceivedMessage: cfg.ProcessReceivedMessage,
-		oscoreProcessor:        cfg.OSCORE,
-		oscoreProxy:            cfg.OSCOREProxy,
-		oscoreErrorResponses:   cfg.OSCOREErrorResponses,
-		oscoreOuterBlockwise:   cfg.OSCOREOuterBlockwise,
+		tokenHandlerContainer:                         coapSync.NewMap[uint64, HandlerFunc](),
+		midHandlerContainer:                           coapSync.NewMap[int32, *midElement](),
+		processReceivedMessage:                        cfg.ProcessReceivedMessage,
+		unmatchedResponseHandler:                      cfg.UnmatchedResponseHandler,
+		oscoreProcessor:                               cfg.OSCORE,
+		oscoreProxy:                                   cfg.OSCOREProxy,
+		oscoreErrorResponses:                          cfg.OSCOREErrorResponses,
+		oscoreOuterBlockwise:                          cfg.OSCOREOuterBlockwise,
 		oscoreOuterBlockwiseMaxReassembledPayloadSize: cfg.OSCOREOuterBlockwiseMaxReassembledPayloadSize,
-		oscoreExchanges:           oscore.NewExchangeTracker[udpOSCOREExchange](),
-		oscoreRequiredResponses:   oscore.NewResponseRequirements(),
-		oscoreRequests:            make(map[int32]udpOSCORERequest),
-		oscoreResponses:           make(map[int32]udpOSCOREResponse),
-		oscoreObservations:        make(map[string]udpOSCORERequestContext),
-		errors:                    cfg.Errors,
-		debug:                     cfg.Debug,
-		msgIDMutex:                NewMutexMap(),
-		responseMsgCache:          cfgOpts.responseMsgCache,
-		inactivityMonitor:         cfgOpts.inactivityMonitor,
-		requestMonitor:            cfgOpts.requestMonitor,
-		messagePool:               cfg.MessagePool,
-		maxPendingMessages:        cfg.MaxPendingMessages,
-		numOutstandingInteraction: semaphore.NewWeighted(math.MaxInt64),
+		oscoreExchanges:                               oscore.NewExchangeTracker[udpOSCOREExchange](),
+		oscoreRequiredResponses:                       oscore.NewResponseRequirements(),
+		oscoreRequests:                                make(map[int32]udpOSCORERequest),
+		oscoreResponses:                               make(map[int32]udpOSCOREResponse),
+		oscoreObservations:                            make(map[string]udpOSCORERequestContext),
+		errors:                                        cfg.Errors,
+		debug:                                         cfg.Debug,
+		msgIDMutex:                                    NewMutexMap(),
+		responseMsgCache:                              cfgOpts.responseMsgCache,
+		inactivityMonitor:                             cfgOpts.inactivityMonitor,
+		requestMonitor:                                cfgOpts.requestMonitor,
+		messagePool:                                   cfg.MessagePool,
+		maxPendingMessages:                            cfg.MaxPendingMessages,
+		numOutstandingInteraction:                     semaphore.NewWeighted(math.MaxInt64),
 	}
 	cc.msgID = cfgOpts.messageIDCounter
 	if cc.msgID == nil {
@@ -1431,8 +1433,17 @@ func (cc *Conn) handleResponse(rw *responsewriter.ResponseWriter[*Conn], rm *poo
 	if !cc.unprotectIncomingOSCOREResponse(rm) {
 		return false
 	}
-	isResponse := codes.IsResponseClassCode(rm.Code())
-	if isResponse && len(rm.Token()) == 0 {
+	if codes.IsResponseClassCode(rm.Code()) {
+		return cc.handleResponseClass(rw, rm)
+	}
+	if cc.debug != nil {
+		cc.debugf("udp receive: request: code=%v type=%v mid=%d token=%x", rm.Code(), rm.Type(), rm.MessageID(), rm.Token())
+	}
+	return cc.observationHandler.HandleNotificationOrNext(rw, rm)
+}
+
+func (cc *Conn) handleResponseClass(rw *responsewriter.ResponseWriter[*Conn], rm *pool.Message) bool {
+	if len(rm.Token()) == 0 {
 		if h, ok := cc.tokenlessHandler.Load(true); ok {
 			if cc.debug != nil {
 				cc.debugf("udp receive: response matched tokenless handler: code=%v type=%v mid=%d", rm.Code(), rm.Type(), rm.MessageID())
@@ -1441,25 +1452,25 @@ func (cc *Conn) handleResponse(rw *responsewriter.ResponseWriter[*Conn], rm *poo
 			return true
 		}
 	}
-	if isResponse {
-		if h, ok := cc.tokenHandlerContainer.LoadAndDelete(rm.Token().Hash()); ok {
-			if cc.debug != nil {
-				cc.debugf("udp receive: response matched token handler: code=%v type=%v mid=%d token=%x", rm.Code(), rm.Type(), rm.MessageID(), rm.Token())
-			}
-			h(rw, rm)
-			return true
-		}
-		// Only an active observation may claim a response not matched by a request handler.
-		matched := cc.observationHandler.HandleNotification(rm)
+	if h, ok := cc.tokenHandlerContainer.LoadAndDelete(rm.Token().Hash()); ok {
 		if cc.debug != nil {
-			cc.debugf("udp receive: response observation match=%t: code=%v type=%v mid=%d token=%x", matched, rm.Code(), rm.Type(), rm.MessageID(), rm.Token())
+			cc.debugf("udp receive: response matched token handler: code=%v type=%v mid=%d token=%x", rm.Code(), rm.Type(), rm.MessageID(), rm.Token())
 		}
-		return matched
+		h(rw, rm)
+		return true
 	}
+	// Only an active observation may claim a response not matched by a request handler.
+	matched := cc.observationHandler.HandleNotification(rm)
 	if cc.debug != nil {
-		cc.debugf("udp receive: request: code=%v type=%v mid=%d token=%x", rm.Code(), rm.Type(), rm.MessageID(), rm.Token())
+		cc.debugf("udp receive: response observation match=%t: code=%v type=%v mid=%d token=%x", matched, rm.Code(), rm.Type(), rm.MessageID(), rm.Token())
 	}
-	return cc.observationHandler.HandleNotificationOrNext(rw, rm)
+	if !matched && cc.unmatchedResponseHandler != nil {
+		matched = cc.unmatchedResponseHandler(rw, rm)
+		if matched && cc.debug != nil {
+			cc.debugf("udp receive: response matched external handler: code=%v type=%v mid=%d token=%x", rm.Code(), rm.Type(), rm.MessageID(), rm.Token())
+		}
+	}
+	return matched
 }
 
 func (cc *Conn) unprotectIncomingOSCOREResponse(rm *pool.Message) bool {
