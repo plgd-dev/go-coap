@@ -2006,7 +2006,7 @@ func isRequestCode(code codes.Code) bool {
 	return code >= codes.GET && code <= codes.IPATCH
 }
 
-func (cc *Conn) protectRequestResponseOrFallback(req handlerRequest, requestContext context.Context, response *pool.Message) bool {
+func (cc *Conn) protectRequestResponseOrFallback(requestContext context.Context, req handlerRequest, response *pool.Message) bool {
 	err := cc.protectResponseForRequestData(requestContext, req.token, req.observe, req.hasObserve, response)
 	if err == nil {
 		return true
@@ -2057,7 +2057,7 @@ func (cc *Conn) ProcessReceivedMessageWithHandler(req *pool.Message, handler con
 		cc.ReleaseMessage(w.Message())
 	}()
 	handler(w, req)
-	cc.processHandlerResponse(request, ctx, afterWrite, w)
+	cc.processHandlerResponse(ctx, request, afterWrite, w)
 }
 
 type handlerRequest struct {
@@ -2071,8 +2071,8 @@ type handlerRequest struct {
 }
 
 func (cc *Conn) processHandlerResponse(
-	req handlerRequest,
 	requestContext context.Context,
+	req handlerRequest,
 	afterWrite func(),
 	w *responsewriter.ResponseWriter[*Conn],
 ) {
@@ -2094,7 +2094,7 @@ func (cc *Conn) processHandlerResponse(
 		}
 	}
 	if isRequestCode(req.code) {
-		if !cc.protectRequestResponseOrFallback(req, requestContext, w.Message()) {
+		if !cc.protectRequestResponseOrFallback(requestContext, req, w.Message()) {
 			return
 		}
 	}
