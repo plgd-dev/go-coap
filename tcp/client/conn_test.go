@@ -98,6 +98,28 @@ func TestPingSignalSendsPong(t *testing.T) {
 	require.Equal(t, message.Token{0x42}, pong.Token)
 }
 
+func TestPingHandlerCanSendPongSignal(t *testing.T) {
+	transport := &tcpClientWriteRecorder{}
+	cfg := DefaultConfig
+	cc := NewConnWithOpts(coapNet.NewConn(transport), &cfg)
+	defer func() { require.NoError(t, cc.Close()) }()
+	transport.writes = nil
+
+	ping := cc.AcquireMessage(context.Background())
+	ping.SetCode(codes.Ping)
+	ping.SetToken(message.Token{0x43})
+	cc.ProcessReceivedMessageWithHandler(ping, func(w *responsewriter.ResponseWriter[*Conn], _ *pool.Message) {
+		w.Message().SetCode(codes.Pong)
+	})
+
+	require.Len(t, transport.writes, 1, "the signaling response must pass the unmatched-response guard")
+	pong := message.Message{}
+	_, err := coder.DefaultCoder.Decode(transport.writes[0], &pong)
+	require.NoError(t, err)
+	require.Equal(t, codes.Pong, pong.Code)
+	require.Equal(t, message.Token{0x43}, pong.Token)
+}
+
 func TestUnprotectedErrorResponseOnlyTerminatesOSCOREExchange(t *testing.T) {
 	for _, test := range []struct {
 		name                string

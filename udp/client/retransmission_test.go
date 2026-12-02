@@ -2,14 +2,18 @@ package client
 
 import (
 	"context"
+	"errors"
 	"math"
+	"net"
 	"sync"
+	stdatomic "sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
+	"github.com/plgd-dev/go-coap/v3/net/responsewriter"
 	coapSync "github.com/plgd-dev/go-coap/v3/pkg/sync"
 	"github.com/plgd-dev/go-coap/v3/pkg/sync/atomic"
 	"github.com/stretchr/testify/require"
@@ -76,6 +80,191 @@ func TestMidElementCleanupSetAfterAcknowledgmentStillRuns(t *testing.T) {
 	require.Equal(t, 1, cleanupCalls)
 }
 
+func TestMidElementCleanupConcurrentRegistrationAndRequests(t *testing.T) {
+	for range 100 {
+		var m midElement
+		var cleanupCalls stdatomic.Int32
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		for range 16 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				m.runCleanup()
+			}()
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			m.setCleanup(func() { cleanupCalls.Add(1) })
+		}()
+		close(start)
+		wg.Wait()
+		m.runCleanup()
+		require.EqualValues(t, 1, cleanupCalls.Load())
+	}
+}
+
+func TestMIDHandlerACKRacesWithConnectionClose(t *testing.T) {
+	for range 100 {
+		cc, _ := newTestConnWithSession(t)
+		req := cc.AcquireMessage(context.Background())
+		req.SetType(message.Confirmable)
+		req.SetCode(codes.GET)
+		req.SetMessageID(123)
+		waitForAcknowledge := make(chan error, 2)
+		var cleanupCalls stdatomic.Int32
+		closeResult := make(chan error, 1)
+		closeFn, err := cc.prepareWriteMessage(req, func(_ *responsewriter.ResponseWriter[*Conn], _ *pool.Message) {
+			notifyWaitForAcknowledge(waitForAcknowledge, nil)
+		}, waitForAcknowledge, func() { cleanupCalls.Add(1) })
+		require.NoError(t, err)
+
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-start
+			ack := cc.AcquireMessage(context.Background())
+			ack.SetType(message.Acknowledgement)
+			ack.SetCode(codes.Empty)
+			ack.SetMessageID(123)
+			cc.handleSpecialMessages(ack)
+			cc.ReleaseMessage(ack)
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			closeResult <- cc.Close()
+		}()
+		close(start)
+		wg.Wait()
+		require.NoError(t, <-closeResult)
+		closeFn()
+
+		select {
+		case ackErr := <-waitForAcknowledge:
+			require.True(t, ackErr == nil || errors.Is(ackErr, net.ErrClosed),
+				"ACK or connection close should win, got %v", ackErr)
+		case <-time.After(time.Second):
+			require.FailNow(t, "ACK/close race leaked the acknowledgement notification")
+		}
+		select {
+		case err := <-waitForAcknowledge:
+			require.Failf(t, "duplicate acknowledgement notification", "got %v", err)
+		default:
+		}
+		_, exists := cc.midHandlerContainer.Load(123)
+		require.False(t, exists)
+		require.EqualValues(t, 1, cleanupCalls.Load())
+		cc.ReleaseMessage(req)
+	}
+}
+
+func TestMIDHandlerTimeoutRacesWithACK(t *testing.T) {
+	for range 100 {
+		cc, _ := newTestConnWithSession(t)
+		req := cc.AcquireMessage(context.Background())
+		req.SetType(message.Confirmable)
+		req.SetCode(codes.GET)
+		req.SetMessageID(124)
+		waitForAcknowledge := make(chan error, 2)
+		var cleanupCalls stdatomic.Int32
+		closeFn, err := cc.prepareWriteMessage(req, func(_ *responsewriter.ResponseWriter[*Conn], _ *pool.Message) {
+			notifyWaitForAcknowledge(waitForAcknowledge, nil)
+		}, waitForAcknowledge, func() { cleanupCalls.Add(1) })
+		require.NoError(t, err)
+		element, exists := cc.midHandlerContainer.Load(124)
+		require.True(t, exists)
+
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-start
+			cc.expireMidHandler(124, element)
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			ack := cc.AcquireMessage(context.Background())
+			ack.SetType(message.Acknowledgement)
+			ack.SetCode(codes.Empty)
+			ack.SetMessageID(124)
+			cc.handleSpecialMessages(ack)
+			cc.ReleaseMessage(ack)
+		}()
+		close(start)
+		wg.Wait()
+		closeFn()
+
+		select {
+		case ackErr := <-waitForAcknowledge:
+			require.True(t, ackErr == nil || errors.Is(ackErr, context.DeadlineExceeded),
+				"ACK or timeout should win, got %v", ackErr)
+		case <-time.After(time.Second):
+			require.FailNow(t, "timeout/ACK race leaked the acknowledgement notification")
+		}
+		select {
+		case err := <-waitForAcknowledge:
+			require.Failf(t, "duplicate acknowledgement notification", "got %v", err)
+		default:
+		}
+		_, exists = cc.midHandlerContainer.Load(124)
+		require.False(t, exists)
+		require.EqualValues(t, 1, cleanupCalls.Load())
+		require.NoError(t, cc.Close())
+		cc.ReleaseMessage(req)
+	}
+}
+
+func TestMIDWriteFailureRacesWithConnectionClose(t *testing.T) {
+	for range 50 {
+		cc, session := newTestConnWithSession(t)
+		req := cc.AcquireMessage(context.Background())
+		req.SetType(message.Confirmable)
+		req.SetCode(codes.GET)
+		req.SetMessageID(125)
+		session.setWriteError(context.DeadlineExceeded)
+		writeStarted := make(chan struct{})
+		continueWrite := make(chan struct{})
+		session.mu.Lock()
+		session.writeErrorHook = func() {
+			close(writeStarted)
+			<-continueWrite
+		}
+		session.mu.Unlock()
+		var cleanupCalls stdatomic.Int32
+		writeDone := make(chan error, 1)
+		go func() {
+			writeDone <- cc.writeMessageAsyncWithPendingResponseAndCleanup(req, true, func() {
+				cleanupCalls.Add(1)
+			})
+		}()
+		select {
+		case <-writeStarted:
+		case <-time.After(time.Second):
+			require.FailNow(t, "write did not reach its failure hook")
+		}
+		require.NoError(t, cc.Close())
+		close(continueWrite)
+		select {
+		case err := <-writeDone:
+			require.Error(t, err)
+		case <-time.After(time.Second):
+			require.FailNow(t, "write/close race deadlocked")
+		}
+		_, exists := cc.midHandlerContainer.Load(125)
+		require.False(t, exists)
+		require.EqualValues(t, 1, cleanupCalls.Load())
+		cc.ReleaseMessage(req)
+	}
+}
+
 func TestBlock2ContinuationContextLivesUntilMIDCleanup(t *testing.T) {
 	cc, session := newTestConnWithSession(t)
 	t.Cleanup(func() {
@@ -137,9 +326,55 @@ func TestBlock2ContinuationContextLivesUntilMIDCleanup(t *testing.T) {
 	}
 }
 
+func TestBlock2ContinuationDoesNotRetainReleasedHandlerMessages(t *testing.T) {
+	cc, session := newTestConnWithSession(t)
+	t.Cleanup(func() {
+		require.NoError(t, cc.Close())
+	})
+
+	afterWrite := make(chan struct{}, 1)
+	req := cc.AcquireMessage(context.Background())
+	req.SetCode(codes.Content)
+	req.SetType(message.Acknowledgement)
+	response := cc.AcquireMessage(context.Background())
+	response.SetCode(codes.GET)
+	response.SetOptionUint32(message.Block2, 1)
+	require.NoError(t, cc.writeHandlerResponse(req, response, func() {
+		afterWrite <- struct{}{}
+	}))
+
+	cc.ReleaseMessage(req)
+	cc.ReleaseMessage(response)
+	reusedReq := cc.AcquireMessage(context.Background())
+	reusedResponse := cc.AcquireMessage(context.Background())
+	reusedReq.SetCode(codes.GET)
+	reusedResponse.SetCode(codes.NotFound)
+
+	select {
+	case <-afterWrite:
+	case <-time.After(time.Second):
+		require.FailNow(t, "Block2 continuation did not complete its afterWrite callback")
+	}
+	require.Eventually(t, func() bool {
+		return session.writtenCount() == 1
+	}, time.Second, time.Millisecond, "continuation must be written using its owned clone")
+	require.Equal(t, codes.GET, reusedReq.Code())
+	require.Equal(t, codes.NotFound, reusedResponse.Code())
+
+	cc.ReleaseMessage(reusedReq)
+	cc.ReleaseMessage(reusedResponse)
+}
+
 func TestCloseCleansPendingMIDHandlers(t *testing.T) {
-	cc, _ := newTestConnWithSession(t)
+	session := newRecordingSession()
+	cfg := DefaultConfig
+	cfg.MessagePool = pool.New(1, 2048)
+	cc := NewConnWithOpts(session, &cfg)
+	t.Cleanup(func() {
+		_ = session.Close()
+	})
 	msg := cc.AcquireMessage(context.Background())
+	msg.SetMatchedByMessageID(true)
 	const mid = 1
 	element := &midElement{
 		private: struct {
@@ -158,6 +393,10 @@ func TestCloseCleansPendingMIDHandlers(t *testing.T) {
 	_, ok := cc.midHandlerContainer.Load(mid)
 	require.False(t, ok)
 	require.Equal(t, 1, cleanupCalls)
+	reused := cc.AcquireMessage(context.Background())
+	defer cc.ReleaseMessage(reused)
+	require.Same(t, msg, reused)
+	require.False(t, reused.MatchedByMessageID(), "closing must return cleared match state to the pool")
 	element.private.Lock()
 	require.Nil(t, element.private.msg)
 	element.private.Unlock()

@@ -333,42 +333,38 @@ type Conn struct {
 	midHandlerContainer   *coapSync.Map[int32, *midElement]
 	pendingMessagesMutex  sync.Mutex
 	pendingMessages       map[int32]pendingMessage
-	// The receive queue carries only pool.Message; sequence preserves the MID
-	// match result until that message reaches handleReq.
-	matchedMessagesMutex sync.Mutex
-	matchedMessages      map[uint64]struct{}
-	maxPendingMessages   uint32
-	tokenlessHandler     client.TokenlessHandler[HandlerFunc]
-	msgID                *atomic.Uint32
-	sharedMessageID      bool
-	blockwiseSZX         blockwise.SZX
-	qBlockwiseMode       blockwise.QBlockwiseMode
-	qParameters          blockwise.QBlockwiseConfig
-	qProbeMu             sync.Mutex
-	qProbeWait           chan struct{}
-	qProbeSupported      bool
-	qProbeExpires        time.Time
-	qProbeRetry          time.Time
-	qProbeRoute          string
-	qProbeResult         *qCapabilityResult
-	qConfigErr           error
-	qDatagramLimit       uint32
-	qRateMu              sync.Mutex
-	qRateWake            chan struct{}
-	qPeerActivity        time.Time
-	qLastControl         time.Time
-	qControlNotBefore    time.Time
-	qLastBody            time.Time
-	qBodyNotBefore       time.Time
-	qBodyTag             string
-	qRoutesMu            sync.Mutex
-	qRoutes              map[string]*qBlockRoute
-	qNotificationMIDs    map[int32]qNotificationMID
-	qActiveRoutes        int
-	qJobsMu              sync.Mutex
-	qJobs                map[string]qBlockJob
-	qJobsWake            chan struct{}
-	qAsyncSends          int
+	maxPendingMessages    uint32
+	tokenlessHandler      client.TokenlessHandler[HandlerFunc]
+	msgID                 *atomic.Uint32
+	sharedMessageID       bool
+	blockwiseSZX          blockwise.SZX
+	qBlockwiseMode        blockwise.QBlockwiseMode
+	qParameters           blockwise.QBlockwiseConfig
+	qProbeMu              sync.Mutex
+	qProbeWait            chan struct{}
+	qProbeSupported       bool
+	qProbeExpires         time.Time
+	qProbeRetry           time.Time
+	qProbeRoute           string
+	qProbeResult          *qCapabilityResult
+	qConfigErr            error
+	qDatagramLimit        uint32
+	qRateMu               sync.Mutex
+	qRateWake             chan struct{}
+	qPeerActivity         time.Time
+	qLastControl          time.Time
+	qControlNotBefore     time.Time
+	qLastBody             time.Time
+	qBodyNotBefore        time.Time
+	qBodyTag              string
+	qRoutesMu             sync.Mutex
+	qRoutes               map[string]*qBlockRoute
+	qNotificationMIDs     map[int32]qNotificationMID
+	qActiveRoutes         int
+	qJobsMu               sync.Mutex
+	qJobs                 map[string]qBlockJob
+	qJobsWake             chan struct{}
+	qAsyncSends           int
 
 	oscoreProcessor                               *oscore.Processor
 	oscoreProxy                                   bool
@@ -700,9 +696,6 @@ func (cc *Conn) Close() error {
 	cc.pendingMessagesMutex.Lock()
 	clear(cc.pendingMessages)
 	cc.pendingMessagesMutex.Unlock()
-	cc.matchedMessagesMutex.Lock()
-	clear(cc.matchedMessages)
-	cc.matchedMessagesMutex.Unlock()
 	if errors.Is(err, net.ErrClosed) {
 		return nil
 	}
@@ -1432,8 +1425,9 @@ func (cc *Conn) handleResponse(rw *responsewriter.ResponseWriter[*Conn], rm *poo
 	if cc.oscoreOuterBlockwise && cc.oscoreProcessor != nil && !isOSCOREResponseAlreadyProcessed(rm) &&
 		(rm.HasOption(message.OSCORE) || cc.requiresOSCOREResponse(rm.Token())) {
 		if err := cc.unprotectIncomingResponse(rm); err != nil {
-			// An unauthenticated response must not be treated as a matched
-			// Observe or request response; unmatched-CON handling rejects it.
+			// An unauthenticated response is treated as unmatched rather than
+			// accepted as a request/Observe response; unmatched-CON handling
+			// rejects it with RST as required by RFC 7252 §5.3.2.
 			cc.errors(fmt.Errorf("cannot unprotect reassembled OSCORE response: %w", err))
 			return false
 		}
@@ -1649,8 +1643,14 @@ func isRequestClassCode(code codes.Code) bool {
 	return codes.IsRequestClassCode(code)
 }
 
-// shouldRejectResponseToNonRequest reports whether an unmatched message that is not a
-// request is paired with an outgoing non-request message.
+// shouldRejectResponseToNonRequest applies RFC 7252 §5.3.2 and §4.2/§4.3
+// matching rules: responses that do not match a request must not provoke
+// another response. RFC 7641 §3.5 likewise requires an unknown CON Observe
+// notification to be rejected with RST, not acknowledged.
+//
+// The application handler is still called before this check, including for
+// unmatched messages. This differs from the "otherwise ignoring it" guidance
+// in RFC 7252 §4.2, but is retained for multicast and tokenless handlers.
 func shouldRejectResponseToNonRequest(reqIsRequest, responseHandled bool, w *responsewriter.ResponseWriter[*Conn]) bool {
 	if w.Message().IsModified() && w.Message().Type() == message.Reset {
 		return false
@@ -1660,9 +1660,11 @@ func shouldRejectResponseToNonRequest(reqIsRequest, responseHandled bool, w *res
 		(w.Message().IsModified() || !responseHandled)
 }
 
-// rejectResponseToNonRequest applies RFC 7252 section 5.3.2 to a message that is not a request:
-// a confirmable one is rejected with an empty Reset and anything else is dropped. Answering it
-// with another response, even an Empty one, lets a single spoofed datagram start an endless loop.
+// rejectResponseToNonRequest applies RFC 7252 §4.2, §4.3, and §5.3.2:
+// an unmatched CON response is rejected with Empty RST, while unmatched NON,
+// ACK, and RST messages are dropped. RFC 7641 §3.5 requires the same Empty RST
+// for an unknown CON notification. Answering with any other response could
+// allow a single datagram to start an endless response loop.
 func rejectResponseToNonRequest(reqType message.Type, reqMessageID int32, w *responsewriter.ResponseWriter[*Conn]) {
 	if reqType != message.Confirmable {
 		w.Message().SetModified(false)
@@ -1845,7 +1847,8 @@ func isQNonResponse(reqType message.Type, qResponse bool, response *pool.Message
 func (cc *Conn) handleReq(w *responsewriter.ResponseWriter[*Conn], req *pool.Message) {
 	defer cc.inactivityMonitor.Notify()
 	reqMid := req.MessageID()
-	matchedMessageID := cc.takeMatchedMessage(req.Sequence())
+	matchedMessageID := req.MatchedByMessageID()
+	req.SetMatchedByMessageID(false)
 
 	// The same message ID can not be handled concurrently
 	// for deduplication to work
@@ -2009,6 +2012,8 @@ func (cc *Conn) writeHandlerResponse(req, response *pool.Message, afterWrite fun
 				stopConnectionCancellation()
 			})
 		}
+		// The goroutine owns only the cloned continuation and afterWrite's
+		// callback state; req and response are not accessed after this point.
 		go func() {
 			defer cc.ReleaseMessage(continuation)
 			if err := cc.writeMessageAsyncWithPendingResponseAndCleanup(continuation, true, cleanupContinuation); err != nil {
@@ -2084,6 +2089,7 @@ func (cc *Conn) handleSpecialMessages(r *pool.Message) (handled, matched bool) {
 		return false, false
 	}
 	if elem, ok := cc.midHandlerContainer.LoadAndDelete(r.MessageID()); ok {
+		r.SetMatchedByMessageID(true)
 		elem.runCleanup()
 		elem.ReleaseMessage(cc)
 		resp := cc.AcquireMessage(cc.Context())
@@ -2216,14 +2222,9 @@ func (cc *Conn) enqueueIncomingRequest(req *pool.Message) error {
 		cc.qBlockPeerProgress()
 	}
 	cc.inactivityMonitor.Notify()
-	handled, matched := cc.handleSpecialMessages(req)
+	handled, _ := cc.handleSpecialMessages(req)
 	if handled {
 		return nil
-	}
-	if matched {
-		// ACK/RST messages matched by MID handlers still enter the receive loop
-		// so BlockWise can process their response body.
-		cc.rememberMatchedMessage(req.Sequence())
 	}
 	if req.Type() == message.Confirmable || req.Type() == message.NonConfirmable {
 		// Retransmissions received before the response is sent need no queued reply.
@@ -2243,9 +2244,6 @@ func (cc *Conn) enqueueIncomingRequest(req *pool.Message) error {
 	case cc.receivedMessageReader.C() <- req:
 	case <-cc.Context().Done():
 		cc.deletePendingMessage(reqMessageID, sequence)
-		if matched {
-			cc.takeMatchedMessage(sequence)
-		}
 		cc.ReleaseMessage(req)
 	}
 	return nil
@@ -2624,25 +2622,6 @@ func (cc *Conn) deletePendingMessage(mid int32, sequence uint64) {
 	if pending, ok := cc.pendingMessages[mid]; ok && pending.sequence == sequence {
 		delete(cc.pendingMessages, mid)
 	}
-}
-
-func (cc *Conn) rememberMatchedMessage(sequence uint64) {
-	cc.matchedMessagesMutex.Lock()
-	if cc.matchedMessages == nil {
-		cc.matchedMessages = make(map[uint64]struct{})
-	}
-	cc.matchedMessages[sequence] = struct{}{}
-	cc.matchedMessagesMutex.Unlock()
-}
-
-func (cc *Conn) takeMatchedMessage(sequence uint64) bool {
-	cc.matchedMessagesMutex.Lock()
-	defer cc.matchedMessagesMutex.Unlock()
-	if _, ok := cc.matchedMessages[sequence]; !ok {
-		return false
-	}
-	delete(cc.matchedMessages, sequence)
-	return true
 }
 
 // WriteMulticastMessage sends multicast to the remote multicast address.

@@ -119,6 +119,60 @@ func TestUnregisteredObserveResponseIsReset(t *testing.T) {
 	require.Equal(t, []byte{0x70, 0x00, 0x45, 0x67}, wire)
 }
 
+func TestConfirmableObserveNotificationAfterForgetIsReset(t *testing.T) {
+	session := newRecordingSession()
+	cfg := DefaultConfig
+	cfg.BlockwiseEnable = false
+	cc := NewConnWithOpts(session, &cfg)
+	defer func() { require.NoError(t, cc.Close()) }()
+
+	token := message.Token{0xab}
+	request := cc.AcquireMessage(context.Background())
+	defer cc.ReleaseMessage(request)
+	request.SetType(message.NonConfirmable)
+	request.SetCode(codes.GET)
+	request.SetToken(token)
+	request.SetObserve(0)
+	observationResult := make(chan error, 1)
+	go func() {
+		_, err := cc.observationHandler.NewObservation(request, func(*pool.Message) {})
+		observationResult <- err
+	}()
+
+	deadline := time.Now().Add(time.Second)
+	for {
+		if _, ok := cc.observationHandler.GetObservation(token.Hash()); ok {
+			break
+		}
+		if time.Now().After(deadline) {
+			require.FailNow(t, "observation was not registered")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	initial := cc.AcquireMessage(context.Background())
+	initial.SetCode(codes.Content)
+	initial.SetToken(token)
+	initial.SetObserve(0)
+	require.True(t, cc.observationHandler.HandleNotification(initial))
+	cc.ReleaseMessage(initial)
+	require.NoError(t, <-observationResult)
+	require.True(t, cc.observationHandler.ForgetObservation(token))
+
+	notification := cc.AcquireMessage(context.Background())
+	notification.SetType(message.Confirmable)
+	notification.SetMessageID(0x4568)
+	notification.SetToken(token)
+	notification.SetCode(codes.Content)
+	notification.SetObserve(1)
+	cc.ProcessReceivedMessageWithHandler(notification, cc.handleReq)
+
+	require.Equal(t, 2, session.writtenCount(), "observation request and reset response should be written")
+	wire, err := session.lastWritten().MarshalWithEncoder(coder.DefaultCoder)
+	require.NoError(t, err)
+	require.Equal(t, []byte{0x70, 0x00, 0x45, 0x68}, wire)
+}
+
 func TestRequestClassHandlerCodeAcknowledgesConfirmableRequest(t *testing.T) {
 	session := newRecordingSession()
 	cfg := DefaultConfig
@@ -304,8 +358,7 @@ func TestMatchedMIDResponseCarriesMatchResultToRequestHandler(t *testing.T) {
 	require.False(t, handled)
 	require.True(t, matched)
 	require.True(t, handlerCalled)
-
-	cc.rememberMatchedMessage(response.Sequence())
-	require.True(t, cc.takeMatchedMessage(response.Sequence()))
-	require.False(t, cc.takeMatchedMessage(response.Sequence()))
+	require.True(t, response.MatchedByMessageID())
+	response.Reset()
+	require.False(t, response.MatchedByMessageID(), "reused messages must not retain MID match state")
 }

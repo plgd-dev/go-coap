@@ -2,6 +2,7 @@ package observation
 
 import (
 	"context"
+	"sync/atomic"
 	"testing"
 
 	"github.com/plgd-dev/go-coap/v3/message"
@@ -77,4 +78,85 @@ func TestHandleNotificationOrNextForwardsUnmatchedMessages(t *testing.T) {
 
 	require.False(t, handler.HandleNotificationOrNext(writer, response))
 	require.True(t, nextCalled, "unmatched messages must reach the next handler")
+}
+
+func TestHandleNotificationOrNextMatchesActiveObservation(t *testing.T) {
+	cc := new(ownershipClient)
+	nextCalled := false
+	callbacks := 0
+	handler := NewHandler(cc, func(*responsewriter.ResponseWriter[*ownershipClient], *pool.Message) {
+		nextCalled = true
+	}, nil)
+	token := message.Token("observe")
+	observation := newObservation(message.Message{Code: codes.GET, Token: token}, handler,
+		func(*pool.Message) { callbacks++ }, make(chan respObservationMessage, 1))
+	_, loaded := handler.observations.LoadOrStore(token.Hash(), observation)
+	require.False(t, loaded)
+	response := pool.NewMessage(context.Background())
+	defer cc.ReleaseMessage(response)
+	response.SetCode(codes.Content)
+	response.SetToken(token)
+	response.SetObserve(1)
+	writerMessage := pool.NewMessage(context.Background())
+	defer cc.ReleaseMessage(writerMessage)
+	writer := responsewriter.New(writerMessage, cc)
+
+	require.True(t, handler.HandleNotificationOrNext(writer, response))
+	require.Equal(t, 1, callbacks)
+	require.False(t, nextCalled, "matched notifications must not reach the next handler")
+}
+
+func TestNotificationRacingObservationCancellation(t *testing.T) {
+	for range 100 {
+		cc := new(ownershipClient)
+		var callbacks, forwarded atomic.Int32
+		handler := NewHandler(cc, func(*responsewriter.ResponseWriter[*ownershipClient], *pool.Message) {
+			forwarded.Add(1)
+		}, nil)
+		token := message.Token("observe")
+		observation := newObservation(message.Message{Code: codes.GET, Token: token}, handler,
+			func(*pool.Message) { callbacks.Add(1) }, make(chan respObservationMessage, 1))
+		_, loaded := handler.observations.LoadOrStore(token.Hash(), observation)
+		require.False(t, loaded)
+
+		response := pool.NewMessage(context.Background())
+		response.SetCode(codes.Content)
+		response.SetToken(token)
+		response.SetObserve(1)
+		writer := responsewriter.New(pool.NewMessage(context.Background()), cc)
+		start := make(chan struct{})
+		matched := make(chan bool, 1)
+		cancelled := make(chan bool, 1)
+		go func() {
+			<-start
+			matched <- handler.HandleNotificationOrNext(writer, response)
+		}()
+		go func() {
+			<-start
+			cancelled <- handler.ForgetObservation(token)
+		}()
+		close(start)
+
+		require.True(t, <-cancelled)
+		wasMatched := <-matched
+		require.Equal(t, wasMatched, callbacks.Load() == 1)
+		require.Equal(t, !wasMatched, forwarded.Load() == 1)
+	}
+}
+
+func TestFailedObservationRegistrationDoesNotRemoveExistingObservation(t *testing.T) {
+	cc := new(ownershipClient)
+	handler := NewHandler(cc, nil, nil)
+	token := message.Token("observe")
+	existing := newObservation(message.Message{Code: codes.GET, Token: token}, handler,
+		func(*pool.Message) {}, make(chan respObservationMessage, 1))
+	_, loaded := handler.observations.LoadOrStore(token.Hash(), existing)
+	require.False(t, loaded)
+
+	failed := newObservation(message.Message{Code: codes.GET, Token: token}, handler,
+		func(*pool.Message) {}, make(chan respObservationMessage, 1))
+	require.False(t, failed.cleanUp())
+	current, ok := handler.GetObservation(token.Hash())
+	require.True(t, ok)
+	require.Same(t, existing, current)
 }

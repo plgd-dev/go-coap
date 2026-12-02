@@ -38,7 +38,7 @@ func TestDeliveredResponseCanBeReusedBeforeHandlerReturns(t *testing.T) {
 		"reused response metadata must not be interpreted as a new request")
 }
 
-func TestIsResponseExpectedReleasesOnlyItsRequestCopy(t *testing.T) {
+func TestGetSentRequestReturnsOwnedCopies(t *testing.T) {
 	cc := newTestClient()
 	bw := New(cc, time.Minute, func(err error) { t.Error(err) }, nil)
 	token := message.Token("tracked-request")
@@ -54,29 +54,20 @@ func TestIsResponseExpectedReleasesOnlyItsRequestCopy(t *testing.T) {
 		cc.ReleaseMessage(request)
 	}()
 
-	remote := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5683}
-	response := pool.NewMessage(context.Background())
-	response.SetCode(codes.Content)
-	response.SetToken(token)
-	response.SetOptionUint32(message.Block2, 8)
-
-	require.True(t, bw.IsResponseExpected(response, remote))
-	require.True(t, bw.IsResponseExpected(response, remote), "repeated lookup should remain valid")
+	firstCopy := bw.getSentRequest(token.Hash(), token, nil)
+	require.NotNil(t, firstCopy)
+	require.NotSame(t, request, firstCopy)
+	cc.ReleaseMessage(firstCopy)
+	secondCopy := bw.getSentRequest(token.Hash(), token, nil)
+	require.NotNil(t, secondCopy)
+	require.NotSame(t, request, secondCopy)
+	cc.ReleaseMessage(secondCopy)
 	require.Same(t, request, entry.Data().Message)
 	require.Equal(t, codes.GET, request.Code())
 	require.NotNil(t, request.Body())
-
-	response.Remove(message.Block2)
-	require.False(t, bw.IsResponseExpected(response, remote), "response without Block2")
-	response.SetOptionUint32(message.Block2, 8)
-	response.SetToken(message.Token("unknown"))
-	require.False(t, bw.IsResponseExpected(response, remote), "unknown token")
-	response.SetToken(token)
-	response.SetCode(codes.GET)
-	require.False(t, bw.IsResponseExpected(response, remote), "non-response code")
 }
 
-func TestHandleWithResultDoesNotTrustExpiredPrecheck(t *testing.T) {
+func TestHandleWithResultDoesNotMatchRemovedTransfer(t *testing.T) {
 	cc := newTestClient()
 	bw := New(cc, time.Minute, func(err error) { t.Error(err) }, nil)
 	token := message.Token("tracked-request")
@@ -91,14 +82,13 @@ func TestHandleWithResultDoesNotTrustExpiredPrecheck(t *testing.T) {
 
 	remote := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5683}
 	response := pool.NewMessage(context.Background())
+	defer cc.ReleaseMessage(response)
 	response.SetCode(codes.Content)
 	response.SetType(message.Confirmable)
 	response.SetToken(token)
 	block, err := EncodeBlockOption(SZX16, 0, false)
 	require.NoError(t, err)
 	response.SetOptionUint32(message.Block2, block)
-	require.True(t, bw.IsResponseExpected(response, remote), "precheck sees the tracked transfer")
-
 	bw.sendingMessagesCache.Delete(token.Hash())
 	writer := responsewriter.New(cc.AcquireMessage(context.Background()), cc)
 	defer cc.ReleaseMessage(writer.Message())
@@ -107,4 +97,40 @@ func TestHandleWithResultDoesNotTrustExpiredPrecheck(t *testing.T) {
 		func(*responsewriter.ResponseWriter[*testClient], *pool.Message) { nextCalled = true })
 	require.True(t, nextCalled, "unpaired confirmable response proceeds to its caller")
 	require.False(t, matched, "a transfer removed after precheck is not a matched response")
+}
+
+func TestBlock2ResponseFromWrongEndpointIsUnmatched(t *testing.T) {
+	cc := newTestClient()
+	bw := New(cc, time.Minute, func(err error) { t.Error(err) }, nil)
+	token := message.Token("endpoint-request")
+	request := cc.AcquireMessage(context.Background())
+	defer cc.ReleaseMessage(request)
+	request.SetCode(codes.GET)
+	request.SetToken(token)
+	response := pool.NewMessage(context.Background())
+	defer cc.ReleaseMessage(response)
+	response.SetCode(codes.Content)
+	response.SetType(message.Confirmable)
+	response.SetToken(token)
+	block, err := EncodeBlockOption(SZX16, 0, false)
+	require.NoError(t, err)
+	response.SetOptionUint32(message.Block2, block)
+	writer := responsewriter.New(cc.AcquireMessage(context.Background()), cc)
+	defer cc.ReleaseMessage(writer.Message())
+
+	correctRemote := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5683}
+	wrongRemote := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 2), Port: 5683}
+	nextCalled := false
+	matched := true
+	received, err := bw.Do(request, SZX16, 1152, correctRemote, func(*pool.Message) (*pool.Message, error) {
+		matched = bw.HandleWithResult(writer, response, SZX16, 1152, wrongRemote,
+			func(*responsewriter.ResponseWriter[*testClient], *pool.Message) { nextCalled = true })
+		result := cc.AcquireMessage(context.Background())
+		result.SetCode(codes.Content)
+		return result, nil
+	})
+	require.NoError(t, err)
+	cc.ReleaseMessage(received)
+	require.True(t, nextCalled, "response from another endpoint must be treated as unmatched")
+	require.False(t, matched)
 }

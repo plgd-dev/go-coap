@@ -2501,6 +2501,8 @@ func TestOSCOREEmptyControlMessagesWithTokenlessExchange(t *testing.T) {
 			require.False(t, handled,
 				"Empty ACK must be matched by Message ID in the transport layer")
 			require.True(t, matched)
+			require.True(t, ack.MatchedByMessageID(),
+				"the matched state must travel with the ACK message into the receive queue")
 			cc.ReleaseMessage(ack)
 			require.EqualValues(t, 1, ackHandlerCalled.Load())
 			require.True(t, cc.requiresOSCOREResponse(token),
@@ -2583,6 +2585,8 @@ func TestOSCOREEmptyResetUsesNormalControlMessagePath(t *testing.T) {
 	handled, matched := cc.handleSpecialMessages(reset)
 	require.False(t, handled)
 	require.True(t, matched)
+	require.True(t, reset.MatchedByMessageID(),
+		"the matched state must travel with the RST message into the receive queue")
 	require.EqualValues(t, 1, rstHandlerCalled.Load())
 	cc.ReleaseMessage(reset)
 	cc.ReleaseMessage(request)

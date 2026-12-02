@@ -75,8 +75,9 @@ func (h *Handler[C]) Handle(w *responsewriter.ResponseWriter[C], r *pool.Message
 // observation handled the message.
 func (h *Handler[C]) HandleNotificationOrNext(w *responsewriter.ResponseWriter[C], r *pool.Message) bool {
 	if o, ok := h.observations.Load(r.Token().Hash()); ok {
-		o.handle(r)
-		return true
+		if o.handleNotification(r) {
+			return true
+		}
 	}
 	h.next(w, r)
 	return false
@@ -85,8 +86,7 @@ func (h *Handler[C]) HandleNotificationOrNext(w *responsewriter.ResponseWriter[C
 // HandleNotification delivers a complete notification only while its observation exists.
 func (h *Handler[C]) HandleNotification(r *pool.Message) bool {
 	if o, ok := h.observations.Load(r.Token().Hash()); ok {
-		o.handle(r)
-		return true
+		return o.handleNotification(r)
 	}
 	return false
 }
@@ -174,8 +174,16 @@ func (h *Handler[C]) GetObservationRequest(token message.Token) (*pool.Message, 
 	return msg, true
 }
 
-func (h *Handler[C]) pullOutObservation(key uint64) (*Observation[C], bool) {
-	return h.observations.LoadAndDelete(key)
+func (h *Handler[C]) removeObservation(key uint64, expected *Observation[C]) bool {
+	removed := false
+	h.observations.ReplaceWithFunc(key, func(current *Observation[C], loaded bool) (*Observation[C], bool) {
+		if loaded && current == expected {
+			removed = true
+			return current, true
+		}
+		return current, !loaded
+	})
+	return removed
 }
 
 func NewHandler[C Client](cc C, next HandlerFunc[C], do DoFunc) *Handler[C] {
@@ -198,6 +206,7 @@ type Observation[C Client] struct {
 	observeFunc         func(req *pool.Message)
 	respObservationChan chan respObservationMessage
 	waitForResponse     atomic.Bool
+	active              atomic.Bool
 	observationHandler  *Handler[C]
 
 	private struct { // members guarded by mutex
@@ -216,13 +225,23 @@ func (o *Observation[C]) Canceled() bool {
 }
 
 func newObservation[C Client](req message.Message, observationHandler *Handler[C], observeFunc func(req *pool.Message), respObservationChan chan respObservationMessage) *Observation[C] {
-	return &Observation[C]{
+	o := &Observation[C]{
 		req:                 req,
 		waitForResponse:     *atomic.NewBool(true),
 		respObservationChan: respObservationChan,
 		observeFunc:         observeFunc,
 		observationHandler:  observationHandler,
 	}
+	o.active.Store(true)
+	return o
+}
+
+func (o *Observation[C]) handleNotification(r *pool.Message) bool {
+	if !o.active.Load() {
+		return false
+	}
+	o.handle(r)
+	return true
 }
 
 func (o *Observation[C]) handle(r *pool.Message) {
@@ -246,15 +265,16 @@ func (o *Observation[C]) handle(r *pool.Message) {
 }
 
 func (o *Observation[C]) cleanUp() bool {
-	// we can ignore err during cleanUp, if err != nil then some other
-	// part of code already removed the handler for the token
-	_, ok := o.observationHandler.pullOutObservation(o.req.Token.Hash())
-	if ok {
+	if !o.active.CompareAndSwap(true, false) {
+		return false
+	}
+	if o.observationHandler.removeObservation(o.req.Token.Hash(), o) {
 		if client, supports := any(o.client()).(interface{ CancelObservation(message.Token) }); supports {
 			client.CancelObservation(o.req.Token)
 		}
+		return true
 	}
-	return ok
+	return false
 }
 
 func (o *Observation[C]) client() C {
