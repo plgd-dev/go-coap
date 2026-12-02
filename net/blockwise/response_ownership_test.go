@@ -3,6 +3,7 @@ package blockwise
 import (
 	"bytes"
 	"context"
+	"errors"
 	"net"
 	"testing"
 	"time"
@@ -14,6 +15,37 @@ import (
 	"github.com/plgd-dev/go-coap/v3/pkg/cache"
 	"github.com/stretchr/testify/require"
 )
+
+type failingSeekBody struct{}
+
+func (failingSeekBody) Read([]byte) (int, error) {
+	return 0, errors.New("read should not be reached")
+}
+
+func (failingSeekBody) Seek(int64, int) (int64, error) {
+	return 0, errors.New("seek failed")
+}
+
+type messageReuseClient struct {
+	free []*pool.Message
+}
+
+func (c *messageReuseClient) AcquireMessage(ctx context.Context) *pool.Message {
+	if len(c.free) == 0 {
+		return pool.NewMessage(ctx)
+	}
+	last := len(c.free) - 1
+	msg := c.free[last]
+	c.free = c.free[:last]
+	msg.Reset()
+	msg.SetContext(ctx)
+	return msg
+}
+
+func (c *messageReuseClient) ReleaseMessage(msg *pool.Message) {
+	msg.Reset()
+	c.free = append(c.free, msg)
+}
 
 func TestDeliveredResponseCanBeReusedBeforeHandlerReturns(t *testing.T) {
 	cc := newTestClient()
@@ -36,6 +68,40 @@ func TestDeliveredResponseCanBeReusedBeforeHandlerReturns(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, writer.Message().HasOption(message.Block1),
 		"reused response metadata must not be interpreted as a new request")
+}
+
+func TestBlockwiseErrorKeepsTokenAfterReceivedMessageReuse(t *testing.T) {
+	cc := &messageReuseClient{}
+	bw := New(cc, time.Minute, func(error) {}, nil)
+	token := message.Token("original-token")
+	request := cc.AcquireMessage(context.Background())
+	request.SetCode(codes.GET)
+	request.SetType(message.Confirmable)
+	request.SetToken(token)
+	block, err := EncodeBlockOption(SZX16, 0, false)
+	require.NoError(t, err)
+	request.SetOptionUint32(message.Block2, block)
+	writer := responsewriter.New(cc.AcquireMessage(context.Background()), cc)
+	writer.Message().SetCode(codes.Content)
+	writer.Message().SetBody(failingSeekBody{})
+	defer cc.ReleaseMessage(writer.Message())
+
+	var reused *pool.Message
+	nextCalled := false
+	bw.HandleWithResult(writer, request, SZX16, 1152, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5683},
+		func(_ *responsewriter.ResponseWriter[*messageReuseClient], delivered *pool.Message) {
+			nextCalled = true
+			cc.ReleaseMessage(delivered)
+			reused = cc.AcquireMessage(context.Background())
+			reused.Reset()
+			reused.SetToken([]byte("reused-token"))
+		})
+	require.True(t, nextCalled)
+	require.Same(t, request, reused, "the incoming message should be reused from the pool")
+	cc.ReleaseMessage(reused)
+
+	require.Equal(t, codes.RequestEntityIncomplete, writer.Message().Code())
+	require.Equal(t, token, writer.Message().Token(), "the BlockWise error response must retain the original token")
 }
 
 func TestGetSentRequestReturnsOwnedCopies(t *testing.T) {

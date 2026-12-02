@@ -99,6 +99,11 @@ func EncodeBlockOption(szx SZX, blockNumber int64, moreBlocksFollowing bool) (ui
 	return blockVal, nil
 }
 
+func isUnpairedBlock2ResponseSnapshot(r receivedMessageSnapshot, err error) bool {
+	return errors.Is(err, errNoPairedRequest) && r.hasBlock2 &&
+		codes.IsResponseClassCode(r.code)
+}
+
 // DecodeBlockOption decodes coap block option to block values.
 func DecodeBlockOption(blockVal uint32) (szx SZX, blockNumber int64, moreBlocksFollowing bool, err error) {
 	if blockVal > maxBlockValue {
@@ -795,6 +800,7 @@ type receivedMessageSnapshot struct {
 	token       message.Token
 	options     message.Options
 	hasBlock1   bool
+	hasBlock2   bool
 	block1      uint32
 	block1Valid bool
 }
@@ -809,13 +815,15 @@ func snapshotReceivedMessage(r *pool.Message) receivedMessageSnapshot {
 		}
 	}
 	block1, block1Err := r.GetOptionUint32(message.Block1)
+	token := append(message.Token(nil), r.Token()...)
 	return receivedMessageSnapshot{
 		code:        r.Code(),
 		typ:         r.Type(),
 		messageID:   r.MessageID(),
-		token:       r.Token(),
+		token:       token,
 		options:     optionsCopy,
 		hasBlock1:   r.HasOption(message.Block1),
+		hasBlock2:   r.HasOption(message.Block2),
 		block1:      block1,
 		block1Valid: block1Err == nil,
 	}
@@ -839,6 +847,20 @@ func (b *BlockWise[C]) Handle(w *responsewriter.ResponseWriter[C], r *pool.Messa
 // response was matched. Responses delivered through next are not classified here;
 // the caller can determine whether its handler matched them.
 func (b *BlockWise[C]) HandleWithResult(w *responsewriter.ResponseWriter[C], r *pool.Message, maxSZX SZX, maxMessageSize uint32, remoteAddr net.Addr, next func(w *responsewriter.ResponseWriter[C], r *pool.Message)) bool {
+	return b.HandleWithResultAndUnpairedResponse(w, r, maxSZX, maxMessageSize, remoteAddr, next, nil)
+}
+
+// HandleWithResultAndUnpairedResponse handles blockwise messages while allowing
+// callers to route responses rejected for missing request context separately.
+func (b *BlockWise[C]) HandleWithResultAndUnpairedResponse(
+	w *responsewriter.ResponseWriter[C],
+	r *pool.Message,
+	maxSZX SZX,
+	maxMessageSize uint32,
+	remoteAddr net.Addr,
+	next func(w *responsewriter.ResponseWriter[C], r *pool.Message),
+	unpairedResponse func(w *responsewriter.ResponseWriter[C], r *pool.Message),
+) bool {
 	received := snapshotReceivedMessage(r)
 	if maxSZX > SZXBERT {
 		panic("invalid maxSZX")
@@ -870,7 +892,7 @@ func (b *BlockWise[C]) HandleWithResult(w *responsewriter.ResponseWriter[C], r *
 
 	sendingMessageCode, sendingMessageExist := b.getSendingMessageCode(exchangeKey)
 	if !sendingMessageExist || wantsToBeReceived(r) {
-		return b.handleIncomingMessage(w, r, received, maxSZX, maxMessageSize, remoteAddr, exchangeKey, next)
+		return b.handleIncomingMessage(w, r, received, maxSZX, maxMessageSize, remoteAddr, exchangeKey, next, unpairedResponse)
 	}
 	more, element, err := b.continueSendingMessage(w, r, maxSZX, maxMessageSize, sendingMessageCode, exchangeKey)
 	if err != nil {
@@ -894,12 +916,16 @@ func (b *BlockWise[C]) HandleWithResult(w *responsewriter.ResponseWriter[C], r *
 	return codes.IsResponseClassCode(received.code)
 }
 
-func (b *BlockWise[C]) handleIncomingMessage(w *responsewriter.ResponseWriter[C], r *pool.Message, received receivedMessageSnapshot, maxSZX SZX, maxMessageSize uint32, remoteAddr net.Addr, exchangeKey uint64, next func(w *responsewriter.ResponseWriter[C], r *pool.Message)) bool {
+func (b *BlockWise[C]) handleIncomingMessage(w *responsewriter.ResponseWriter[C], r *pool.Message, received receivedMessageSnapshot, maxSZX SZX, maxMessageSize uint32, remoteAddr net.Addr, exchangeKey uint64, next, unpairedResponse func(w *responsewriter.ResponseWriter[C], r *pool.Message)) bool {
 	matchedResponse, err := b.handleReceivedMessage(w, r, received, maxSZX, maxMessageSize, remoteAddr, exchangeKey, next)
 	if b.debug != nil {
 		b.debugf("blockwise: incoming result matched=%t code=%v mid=%d token=%x exchange=%x err=%v", matchedResponse, received.code, received.messageID, received.token, exchangeKey, err)
 	}
 	if err != nil {
+		if unpairedResponse != nil && isUnpairedBlock2ResponseSnapshot(received, err) {
+			unpairedResponse(w, r)
+			return false
+		}
 		if isUnpairedConfirmableResponseSnapshot(received, err) {
 			next(w, r)
 			return false

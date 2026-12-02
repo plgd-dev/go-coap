@@ -1443,7 +1443,23 @@ func (cc *Conn) handleResponse(rw *responsewriter.ResponseWriter[*Conn], rm *poo
 }
 
 func (cc *Conn) handleResponseClass(rw *responsewriter.ResponseWriter[*Conn], rm *pool.Message) bool {
-	if len(rm.Token()) == 0 {
+	return cc.handleResponseClassWithRequestHandlers(rw, rm, true)
+}
+
+func (cc *Conn) handleUnpairedBlock2Response(rw *responsewriter.ResponseWriter[*Conn], rm *pool.Message) bool {
+	if !cc.unprotectIncomingOSCOREResponse(rm) {
+		return false
+	}
+	if !codes.IsResponseClassCode(rm.Code()) {
+		return cc.observationHandler.HandleNotificationOrNext(rw, rm)
+	}
+	// BlockWise has already rejected this Block2 response because its tracked
+	// request or peer endpoint did not match. Do not let request handlers claim it.
+	return cc.handleResponseClassWithRequestHandlers(rw, rm, false)
+}
+
+func (cc *Conn) handleResponseClassWithRequestHandlers(rw *responsewriter.ResponseWriter[*Conn], rm *pool.Message, allowRequestHandlers bool) bool {
+	if allowRequestHandlers && len(rm.Token()) == 0 {
 		if h, ok := cc.tokenlessHandler.Load(true); ok {
 			if cc.debug != nil {
 				cc.debugf("udp receive: response matched tokenless handler: code=%v type=%v mid=%d", rm.Code(), rm.Type(), rm.MessageID())
@@ -1452,12 +1468,14 @@ func (cc *Conn) handleResponseClass(rw *responsewriter.ResponseWriter[*Conn], rm
 			return true
 		}
 	}
-	if h, ok := cc.tokenHandlerContainer.LoadAndDelete(rm.Token().Hash()); ok {
-		if cc.debug != nil {
-			cc.debugf("udp receive: response matched token handler: code=%v type=%v mid=%d token=%x", rm.Code(), rm.Type(), rm.MessageID(), rm.Token())
+	if allowRequestHandlers {
+		if h, ok := cc.tokenHandlerContainer.LoadAndDelete(rm.Token().Hash()); ok {
+			if cc.debug != nil {
+				cc.debugf("udp receive: response matched token handler: code=%v type=%v mid=%d token=%x", rm.Code(), rm.Type(), rm.MessageID(), rm.Token())
+			}
+			h(rw, rm)
+			return true
 		}
-		h(rw, rm)
-		return true
 	}
 	// Only an active observation may claim a response not matched by a request handler.
 	matched := cc.observationHandler.HandleNotification(rm)
@@ -1502,7 +1520,14 @@ func (cc *Conn) handleBlockwise(w *responsewriter.ResponseWriter[*Conn], m *pool
 		return true, false
 	}
 	next = cc.outerBlockwiseRequestHandler(m, next)
-	responseHandled = cc.blockWise.HandleWithResult(w, m, maxSZX, cc.session.MaxMessageSize(), cc.RemoteAddr(), next)
+	unpairedResponseHandled := false
+	blockwiseResponseHandled := cc.blockWise.HandleWithResultAndUnpairedResponse(
+		w, m, maxSZX, cc.session.MaxMessageSize(), cc.RemoteAddr(), next,
+		func(w *responsewriter.ResponseWriter[*Conn], m *pool.Message) {
+			unpairedResponseHandled = cc.handleUnpairedBlock2Response(w, m)
+		},
+	)
+	responseHandled = blockwiseResponseHandled || unpairedResponseHandled
 	if cc.debug != nil {
 		cc.debugf("udp blockwise: handled=true response_matched=%t code=%v type=%v mid=%d token=%x", responseHandled, code, typ, messageID, token)
 	}
