@@ -67,10 +67,19 @@ func AuthenticatedSequenceNumber(ctx context.Context) (uint64, bool) {
 }
 
 func (h *Handler[C]) Handle(w *responsewriter.ResponseWriter[C], r *pool.Message) {
-	if h.HandleNotification(r) {
-		return
+	h.HandleNotificationOrNext(w, r)
+}
+
+// HandleNotificationOrNext delivers a notification to its active observation,
+// or forwards the message to the next handler. It reports whether an
+// observation handled the message.
+func (h *Handler[C]) HandleNotificationOrNext(w *responsewriter.ResponseWriter[C], r *pool.Message) bool {
+	if o, ok := h.observations.Load(r.Token().Hash()); ok {
+		o.handle(r)
+		return true
 	}
 	h.next(w, r)
+	return false
 }
 
 // HandleNotification delivers a complete notification only while its observation exists.

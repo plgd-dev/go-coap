@@ -7,6 +7,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/plgd-dev/go-coap/v3/message"
+	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
 	coapSync "github.com/plgd-dev/go-coap/v3/pkg/sync"
 	"github.com/plgd-dev/go-coap/v3/pkg/sync/atomic"
@@ -72,6 +74,67 @@ func TestMidElementCleanupSetAfterAcknowledgmentStillRuns(t *testing.T) {
 	m.runCleanup()
 
 	require.Equal(t, 1, cleanupCalls)
+}
+
+func TestBlock2ContinuationContextLivesUntilMIDCleanup(t *testing.T) {
+	cc, session := newTestConnWithSession(t)
+	t.Cleanup(func() {
+		require.NoError(t, cc.Close())
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	req := cc.AcquireMessage(ctx)
+	defer cc.ReleaseMessage(req)
+	req.SetCode(codes.Content)
+	req.SetType(message.Acknowledgement)
+
+	response := cc.AcquireMessage(ctx)
+	defer cc.ReleaseMessage(response)
+	response.SetCode(codes.GET)
+	response.SetOptionUint32(message.Block2, 1)
+
+	afterWrite := make(chan struct{}, 1)
+	require.NoError(t, cc.writeHandlerResponse(req, response, func() {
+		afterWrite <- struct{}{}
+	}))
+	select {
+	case <-afterWrite:
+	case <-time.After(time.Second):
+		require.FailNow(t, "Block2 continuation was not sent")
+	}
+
+	firstSend := session.lastWritten()
+	require.NotNil(t, firstSend)
+	element, ok := cc.midHandlerContainer.Load(firstSend.MessageID())
+	require.True(t, ok)
+	continuationContext := element.private.msg.Context()
+	select {
+	case <-continuationContext.Done():
+		require.FailNow(t, "continuation context was canceled after its first send")
+	default:
+	}
+
+	cc.retransmitMidHandler(firstSend.MessageID(), cc.transmission.maxRetransmit.Load(), element)
+	require.Equal(t, 2, session.writtenCount(), "the retained continuation must be retransmittable")
+	select {
+	case <-continuationContext.Done():
+		require.FailNow(t, "continuation context was canceled before its MID handler was removed")
+	default:
+	}
+
+	ack := cc.AcquireMessage(context.Background())
+	ack.SetType(message.Acknowledgement)
+	ack.SetCode(codes.Empty)
+	ack.SetMessageID(firstSend.MessageID())
+	_, matched := cc.handleSpecialMessages(ack)
+	cc.ReleaseMessage(ack)
+	require.True(t, matched)
+	select {
+	case <-continuationContext.Done():
+	case <-time.After(time.Second):
+		require.FailNow(t, "continuation context was not canceled when its MID handler was removed")
+	}
 }
 
 func TestCloseCleansPendingMIDHandlers(t *testing.T) {

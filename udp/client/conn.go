@@ -1025,7 +1025,7 @@ func (cc *Conn) waitForAcknowledge(req *pool.Message, waitForResponseChan chan e
 	}
 }
 
-func (cc *Conn) prepareWriteMessage(req *pool.Message, handler HandlerFunc, waitForAcknowledge chan error) (func(), error) {
+func (cc *Conn) prepareWriteMessage(req *pool.Message, handler HandlerFunc, waitForAcknowledge chan error, midCleanup func()) (func(), error) {
 	var closeFns fn.FuncList
 	var element *midElement
 
@@ -1063,6 +1063,9 @@ func (cc *Conn) prepareWriteMessage(req *pool.Message, handler HandlerFunc, wait
 			closeFns.Execute()
 			return nil, fmt.Errorf("cannot insert mid(%v) handler: %w", messageID, coapErrors.ErrKeyAlreadyExists)
 		}
+		if midCleanup != nil {
+			closeFns = append(closeFns, midCleanup)
+		}
 		closeFns = append(closeFns, func() {
 			cc.removeMidHandlerIfCurrent(messageID, element)
 		})
@@ -1088,6 +1091,16 @@ func (cc *Conn) writeMessageAsync(req *pool.Message) error {
 }
 
 func (cc *Conn) writeMessageAsyncWithPendingResponse(req *pool.Message, keepHandler bool) error {
+	return cc.writeMessageAsyncWithPendingResponseAndCleanup(req, keepHandler, nil)
+}
+
+func (cc *Conn) writeMessageAsyncWithPendingResponseAndCleanup(req *pool.Message, keepHandler bool, midCleanup func()) error {
+	cleanupTransferred := false
+	defer func() {
+		if midCleanup != nil && !cleanupTransferred {
+			midCleanup()
+		}
+	}()
 	req.UpsertType(message.Confirmable)
 	cc.upsertMessageID(req)
 	if err := cc.rememberQNotification(req); err != nil {
@@ -1103,10 +1116,11 @@ func (cc *Conn) writeMessageAsyncWithPendingResponse(req *pool.Message, keepHand
 	}
 	closeFn, err := cc.prepareWriteMessage(wireReq, func(*responsewriter.ResponseWriter[*Conn], *pool.Message) {
 		// do nothing
-	}, nil)
+	}, nil, midCleanup)
 	if err != nil {
 		return &client.RequestNotSentError{Err: err}
 	}
+	cleanupTransferred = midCleanup != nil
 	if keepHandler {
 		defer func() {
 			if !sent {
@@ -1152,7 +1166,7 @@ func (cc *Conn) writeMessage(req *pool.Message) error {
 			responseErr = ErrMessageReset
 		}
 		notifyWaitForAcknowledge(respChan, responseErr)
-	}, respChan)
+	}, respChan, nil)
 	if err != nil {
 		return &client.RequestNotSentError{Err: err}
 	}
@@ -1437,9 +1451,7 @@ func (cc *Conn) handleResponse(rw *responsewriter.ResponseWriter[*Conn], rm *poo
 			return true
 		}
 	}
-	_, hasObservation := cc.observationHandler.GetObservation(rm.Token().Hash())
-	cc.observationHandler.Handle(rw, rm)
-	return hasObservation
+	return cc.observationHandler.HandleNotificationOrNext(rw, rm)
 }
 
 func (cc *Conn) handleBlockwise(w *responsewriter.ResponseWriter[*Conn], m *pool.Message, next HandlerFunc) (handled, responseHandled bool) {
@@ -1990,11 +2002,16 @@ func (cc *Conn) writeHandlerResponse(req, response *pool.Message, afterWrite fun
 		continuationContext, cancel := context.WithCancel(requestContext)
 		stopConnectionCancellation := context.AfterFunc(cc.Context(), cancel)
 		continuation.SetContext(continuationContext)
+		var cleanupOnce sync.Once
+		cleanupContinuation := func() {
+			cleanupOnce.Do(func() {
+				cancel()
+				stopConnectionCancellation()
+			})
+		}
 		go func() {
-			defer cancel()
-			defer stopConnectionCancellation()
 			defer cc.ReleaseMessage(continuation)
-			if err := cc.writeMessageAsyncWithPendingResponse(continuation, true); err != nil {
+			if err := cc.writeMessageAsyncWithPendingResponseAndCleanup(continuation, true, cleanupContinuation); err != nil {
 				cc.closeConnection()
 				cc.errors(fmt.Errorf("cannot write Block2 continuation request: %w", err))
 				return

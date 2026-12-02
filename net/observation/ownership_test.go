@@ -7,6 +7,7 @@ import (
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
+	"github.com/plgd-dev/go-coap/v3/net/responsewriter"
 	"github.com/stretchr/testify/require"
 )
 
@@ -61,4 +62,19 @@ func TestForgetObservationRemovesLocalRegistration(t *testing.T) {
 	require.True(t, handler.ForgetObservation(token))
 	require.True(t, observation.Canceled())
 	require.False(t, handler.ForgetObservation(token))
+}
+
+func TestHandleNotificationOrNextForwardsUnmatchedMessages(t *testing.T) {
+	cc := new(ownershipClient)
+	nextCalled := false
+	handler := NewHandler(cc, func(*responsewriter.ResponseWriter[*ownershipClient], *pool.Message) {
+		nextCalled = true
+	}, nil)
+	response := pool.NewMessage(context.Background())
+	response.SetCode(codes.Content)
+	response.SetToken(message.Token("unknown"))
+	writer := responsewriter.New(pool.NewMessage(context.Background()), cc)
+
+	require.False(t, handler.HandleNotificationOrNext(writer, response))
+	require.True(t, nextCalled, "unmatched messages must reach the next handler")
 }
