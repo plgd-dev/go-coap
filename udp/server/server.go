@@ -597,14 +597,7 @@ func (s *Server) getOrCreateConn(udpConn *coapNet.UDPConn, raddr, laddr *net.UDP
 	cfg.QBlockwiseConfig = s.cfg.QBlockwiseConfig
 	cfg.QBlockwiseSecure = false
 	cfg.MTU = s.cfg.MTU
-	cfg.Handler = func(w *responsewriter.ResponseWriter[*client.Conn], r *pool.Message) {
-		h, ok := s.multicastHandler.Load(r.Token().Hash())
-		if ok {
-			h(w, r)
-			return
-		}
-		s.cfg.Handler(w, r)
-	}
+	cfg.Handler = s.cfg.Handler
 	cfg.UnmatchedResponseHandler = func(w *responsewriter.ResponseWriter[*client.Conn], r *pool.Message) bool {
 		h, ok := s.multicastHandler.Load(r.Token().Hash())
 		if !ok {

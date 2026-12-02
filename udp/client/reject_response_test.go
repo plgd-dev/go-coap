@@ -121,6 +121,42 @@ func TestUnregisteredObserveResponseIsReset(t *testing.T) {
 	require.Equal(t, []byte{0x70, 0x00, 0x45, 0x67}, wire)
 }
 
+func TestUnmatchedResponseHandlerDisposition(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		claim    bool
+		wantWire []byte
+	}{
+		{name: "claimed response gets Empty ACK", claim: true, wantWire: []byte{0x60, 0x00, 0x45, 0x68}},
+		{name: "unclaimed response gets Empty RST", wantWire: []byte{0x70, 0x00, 0x45, 0x68}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			session := newRecordingSession()
+			cfg := DefaultConfig
+			handlerCalled := false
+			cfg.UnmatchedResponseHandler = func(*responsewriter.ResponseWriter[*Conn], *pool.Message) bool {
+				handlerCalled = true
+				return test.claim
+			}
+			cc := NewConnWithOpts(session, &cfg)
+			defer func() { require.NoError(t, cc.Close()) }()
+
+			response := cc.AcquireMessage(context.Background())
+			response.SetType(message.Confirmable)
+			response.SetCode(codes.Content)
+			response.SetMessageID(0x4568)
+			response.SetToken([]byte{0xaa})
+			cc.ProcessReceivedMessageWithHandler(response, cc.handleReq)
+
+			require.True(t, handlerCalled)
+			require.Equal(t, 1, session.writtenCount())
+			wire, err := session.lastWritten().MarshalWithEncoder(coder.DefaultCoder)
+			require.NoError(t, err)
+			require.Equal(t, test.wantWire, wire)
+		})
+	}
+}
+
 func TestMatchedResponseDoesNotGenerateAnotherResponse(t *testing.T) {
 	tests := []struct {
 		name        string
@@ -344,7 +380,10 @@ func TestMatchedBlockwiseContinuationIsWritten(t *testing.T) {
 			cc := NewConnWithOpts(session, &cfg)
 			t.Cleanup(func() {
 				require.NoError(t, cc.Close())
-				for _, written := range session.written {
+				session.mu.Lock()
+				writtenMessages := append([]*pool.Message(nil), session.written...)
+				session.mu.Unlock()
+				for _, written := range writtenMessages {
 					written.Reset()
 				}
 			})
@@ -367,7 +406,7 @@ func TestMatchedBlockwiseContinuationIsWritten(t *testing.T) {
 			}, time.Second, time.Millisecond)
 
 			if test.requestType == message.Confirmable {
-				ack := session.written[0]
+				ack := session.writtenAt(0)
 				require.Equal(t, []byte{0x60, 0x00, 0x67, 0x89}, mustMarshal(t, ack))
 			}
 			continuation := session.lastWritten()

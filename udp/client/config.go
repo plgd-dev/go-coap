@@ -56,8 +56,11 @@ type Config struct {
 	config.Common[*Conn]
 	CreateInactivityMonitor CreateInactivityMonitorFunc
 	RequestMonitor          RequestMonitorFunc
-	// UnmatchedResponseHandler can claim response-class messages not matched
-	// by a request handler or active Observe registration.
+	// UnmatchedResponseHandler can claim response-class messages not matched by
+	// a request handler or active Observe registration. Returning true treats
+	// the message as handled (an unmatched CON response receives an Empty ACK);
+	// returning false leaves it unmatched (an unmatched CON response receives
+	// an Empty RST).
 	UnmatchedResponseHandler            func(*responsewriter.ResponseWriter[*Conn], *pool.Message) bool
 	Net                                 string
 	GetMID                              GetMIDFunc

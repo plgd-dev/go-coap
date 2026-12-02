@@ -394,12 +394,16 @@ func getRequestMatchingKey(r *pool.Message, remoteAddr net.Addr) uint64 {
 }
 
 func getRequestMatchingKeyWithObserve(r *pool.Message, remoteAddr net.Addr, includeObserve bool) uint64 {
+	return getRequestMatchingKeyForOptions(r.Code(), r.Options(), remoteAddr, includeObserve)
+}
+
+func getRequestMatchingKeyForOptions(code codes.Code, options message.Options, remoteAddr net.Addr, includeObserve bool) uint64 {
 	h := fnv.New64a()
 	writeExchangeKeyPart(h, []byte(remoteAddr.String()))
-	var code [2]byte
-	binary.BigEndian.PutUint16(code[:], uint16(r.Code()))
-	_, _ = h.Write(code[:])
-	for _, option := range r.Options() {
+	var codeBytes [2]byte
+	binary.BigEndian.PutUint16(codeBytes[:], uint16(code))
+	_, _ = h.Write(codeBytes[:])
+	for _, option := range options {
 		if !includeObserve && option.ID == message.Observe {
 			continue
 		}
@@ -420,15 +424,15 @@ func getRequestMatchingKeyWithObserve(r *pool.Message, remoteAddr net.Addr, incl
 	return h.Sum64()
 }
 
-func getSendingMatch(r, response *pool.Message, requestCode codes.Code, remoteAddr net.Addr) sendingMatch {
+func getSendingMatchForOptions(code codes.Code, options message.Options, response *pool.Message, requestCode codes.Code, remoteAddr net.Addr) sendingMatch {
 	if remoteAddr == nil || (requestCode != codes.GET && !isBodyMethod(requestCode)) {
 		return sendingMatch{}
 	}
-	matchKey := getRequestMatchingKey(r, remoteAddr)
+	matchKey := getRequestMatchingKeyForOptions(code, options, remoteAddr, true)
 	if requestCode == codes.FETCH && isObserveResponse(response) {
 		// Block2 continuation requests omit Observe; key FETCH notifications
 		// the same way so a changed-token continuation finds its response.
-		matchKey = getRequestMatchingKeyWithObserve(r, remoteAddr, false)
+		matchKey = getRequestMatchingKeyForOptions(code, options, remoteAddr, false)
 	}
 	return sendingMatch{key: matchKey, code: requestCode, endpoint: remoteAddr.String()}
 }
@@ -783,9 +787,43 @@ func (b *BlockWise[C]) getSendingMessageCode(token uint64) (codes.Code, bool) {
 	return sending.Code(), true
 }
 
-func isUnpairedConfirmableResponse(r *pool.Message, err error) bool {
-	return errors.Is(err, errNoPairedRequest) && r.Type() == message.Confirmable &&
-		codes.IsResponseClassCode(r.Code())
+// receivedMessageSnapshot preserves metadata needed after next may transfer ownership.
+type receivedMessageSnapshot struct {
+	code        codes.Code
+	typ         message.Type
+	messageID   int32
+	token       message.Token
+	options     message.Options
+	hasBlock1   bool
+	block1      uint32
+	block1Valid bool
+}
+
+func snapshotReceivedMessage(r *pool.Message) receivedMessageSnapshot {
+	options := r.Options()
+	optionsCopy := make(message.Options, len(options))
+	for i, option := range options {
+		optionsCopy[i] = message.Option{
+			ID:    option.ID,
+			Value: append([]byte(nil), option.Value...),
+		}
+	}
+	block1, block1Err := r.GetOptionUint32(message.Block1)
+	return receivedMessageSnapshot{
+		code:        r.Code(),
+		typ:         r.Type(),
+		messageID:   r.MessageID(),
+		token:       r.Token(),
+		options:     optionsCopy,
+		hasBlock1:   r.HasOption(message.Block1),
+		block1:      block1,
+		block1Valid: block1Err == nil,
+	}
+}
+
+func isUnpairedConfirmableResponseSnapshot(r receivedMessageSnapshot, err error) bool {
+	return errors.Is(err, errNoPairedRequest) && r.typ == message.Confirmable &&
+		codes.IsResponseClassCode(r.code)
 }
 
 // Handle middleware which constructs COAP request from blockwise transfer and send COAP response via blockwise.
@@ -801,13 +839,14 @@ func (b *BlockWise[C]) Handle(w *responsewriter.ResponseWriter[C], r *pool.Messa
 // response was matched. Responses delivered through next are not classified here;
 // the caller can determine whether its handler matched them.
 func (b *BlockWise[C]) HandleWithResult(w *responsewriter.ResponseWriter[C], r *pool.Message, maxSZX SZX, maxMessageSize uint32, remoteAddr net.Addr, next func(w *responsewriter.ResponseWriter[C], r *pool.Message)) bool {
+	received := snapshotReceivedMessage(r)
 	if maxSZX > SZXBERT {
 		panic("invalid maxSZX")
 	}
 	if b.qblock.Handle(w, r, maxSZX, remoteAddr, next) {
 		return false
 	}
-	token := r.Token()
+	token := received.token
 
 	exchangeKey, err := getMessageExchangeKey(r, remoteAddr)
 	if err != nil {
@@ -831,7 +870,7 @@ func (b *BlockWise[C]) HandleWithResult(w *responsewriter.ResponseWriter[C], r *
 
 	sendingMessageCode, sendingMessageExist := b.getSendingMessageCode(exchangeKey)
 	if !sendingMessageExist || wantsToBeReceived(r) {
-		return b.handleIncomingMessage(w, r, maxSZX, maxMessageSize, remoteAddr, exchangeKey, next)
+		return b.handleIncomingMessage(w, r, received, maxSZX, maxMessageSize, remoteAddr, exchangeKey, next)
 	}
 	more, element, err := b.continueSendingMessage(w, r, maxSZX, maxMessageSize, sendingMessageCode, exchangeKey)
 	if err != nil {
@@ -852,35 +891,35 @@ func (b *BlockWise[C]) HandleWithResult(w *responsewriter.ResponseWriter[C], r *
 			})
 		}
 	}
-	return codes.IsResponseClassCode(r.Code())
+	return codes.IsResponseClassCode(received.code)
 }
 
-func (b *BlockWise[C]) handleIncomingMessage(w *responsewriter.ResponseWriter[C], r *pool.Message, maxSZX SZX, maxMessageSize uint32, remoteAddr net.Addr, exchangeKey uint64, next func(w *responsewriter.ResponseWriter[C], r *pool.Message)) bool {
-	matchedResponse, err := b.handleReceivedMessage(w, r, maxSZX, maxMessageSize, remoteAddr, exchangeKey, next)
+func (b *BlockWise[C]) handleIncomingMessage(w *responsewriter.ResponseWriter[C], r *pool.Message, received receivedMessageSnapshot, maxSZX SZX, maxMessageSize uint32, remoteAddr net.Addr, exchangeKey uint64, next func(w *responsewriter.ResponseWriter[C], r *pool.Message)) bool {
+	matchedResponse, err := b.handleReceivedMessage(w, r, received, maxSZX, maxMessageSize, remoteAddr, exchangeKey, next)
 	if b.debug != nil {
-		b.debugf("blockwise: incoming result matched=%t code=%v mid=%d token=%x exchange=%x err=%v", matchedResponse, r.Code(), r.MessageID(), r.Token(), exchangeKey, err)
+		b.debugf("blockwise: incoming result matched=%t code=%v mid=%d token=%x exchange=%x err=%v", matchedResponse, received.code, received.messageID, received.token, exchangeKey, err)
 	}
 	if err != nil {
-		if isUnpairedConfirmableResponse(r, err) {
+		if isUnpairedConfirmableResponseSnapshot(received, err) {
 			next(w, r)
 			return false
 		}
-		b.handleReceiveError(w, r, r.Token(), err)
+		b.handleReceiveError(w, received, err)
 		return false
 	}
 	return matchedResponse
 }
 
-func (b *BlockWise[C]) handleReceiveError(w *responsewriter.ResponseWriter[C], r *pool.Message, token message.Token, err error) {
+func (b *BlockWise[C]) handleReceiveError(w *responsewriter.ResponseWriter[C], r receivedMessageSnapshot, err error) {
 	switch {
 	case errors.Is(err, errReceivingMessagesCacheFull):
-		b.sendServiceUnavailable(w, token)
-	case errors.Is(err, ErrRequestEntityTooLarge) && r.HasOption(message.Block1):
-		b.sendEntityTooLarge(w, token)
+		b.sendServiceUnavailable(w, r.token)
+	case errors.Is(err, ErrRequestEntityTooLarge) && r.hasBlock1:
+		b.sendEntityTooLarge(w, r.token)
 	default:
-		b.sendEntityIncomplete(w, token)
+		b.sendEntityIncomplete(w, r.token)
 	}
-	b.errors(fmt.Errorf("handleReceivedMessage(%v): %w", r, err))
+	b.errors(fmt.Errorf("handleReceivedMessage(code=%v, mid=%d, token=%x): %w", r.code, r.messageID, r.token, err))
 }
 
 func handleBlock2Request[C Client](w *responsewriter.ResponseWriter[C], r *pool.Message, next func(*responsewriter.ResponseWriter[C], *pool.Message), startBlock uint32) uint32 {
@@ -892,12 +931,12 @@ func handleBlock2Request[C Client](w *responsewriter.ResponseWriter[C], r *pool.
 	return startBlock
 }
 
-func (b *BlockWise[C]) handleReceivedMessage(w *responsewriter.ResponseWriter[C], r *pool.Message, maxSZX SZX, maxMessageSize uint32, remoteAddr net.Addr, exchangeKey uint64, next func(w *responsewriter.ResponseWriter[C], r *pool.Message)) (bool, error) {
+func (b *BlockWise[C]) handleReceivedMessage(w *responsewriter.ResponseWriter[C], r *pool.Message, received receivedMessageSnapshot, maxSZX SZX, maxMessageSize uint32, remoteAddr net.Addr, exchangeKey uint64, next func(w *responsewriter.ResponseWriter[C], r *pool.Message)) (bool, error) {
 	startSendingMessageBlock, err := EncodeBlockOption(maxSZX, 0, true)
 	if err != nil {
 		return false, fmt.Errorf("cannot encode start sending message block option(%v,%v,%v): %w", maxSZX, 0, true, err)
 	}
-	receivedCode := r.Code()
+	receivedCode := received.code
 	matchedResponse := false
 	switch receivedCode {
 	case codes.Empty, codes.CSM, codes.Ping, codes.Pong, codes.Release, codes.Abort:
@@ -930,15 +969,15 @@ func (b *BlockWise[C]) handleReceivedMessage(w *responsewriter.ResponseWriter[C]
 		}
 		matchedResponse = isMatchedResponse(matchedRequest, receivedCode)
 	}
-	match := getSendingMatch(r, w.Message(), receivedCode, remoteAddr)
+	match := getSendingMatchForOptions(received.code, received.options, w.Message(), receivedCode, remoteAddr)
 	if receivedCode == codes.GET && isObserveResponse(w.Message()) && match.endpoint != "" {
-		matchingKey := getRequestMatchingKeyWithObserve(r, remoteAddr, false)
+		matchingKey := getRequestMatchingKeyForOptions(received.code, received.options, remoteAddr, false)
 		b.invalidateObservationTransfers(match.endpoint, &matchingKey, false)
 	}
 	if err = b.startSendingMessage(w, maxSZX, maxMessageSize, startSendingMessageBlock, exchangeKey, match); err != nil {
 		return matchedResponse, err
 	}
-	echoFinalBlock1(w.Message(), r, receivedCode)
+	echoFinalBlock1(w.Message(), received.block1, received.block1Valid, receivedCode)
 	return matchedResponse, nil
 }
 
@@ -949,12 +988,11 @@ func isMatchedResponse(matchedRequest bool, code codes.Code) bool {
 // echoFinalBlock1 adds the Block1 option of the last request block to the final
 // response (RFC 7959 §2.3, §3.2). It is set after startSendingMessage so the
 // stored Block2 response body does not carry Block1 in follow-up blocks.
-func echoFinalBlock1(resp, r *pool.Message, receivedCode codes.Code) {
+func echoFinalBlock1(resp *pool.Message, block uint32, valid bool, receivedCode codes.Code) {
 	if !isBodyMethod(receivedCode) {
 		return
 	}
-	block, err := r.GetOptionUint32(message.Block1)
-	if err != nil {
+	if !valid {
 		return
 	}
 	_, _, more, err := DecodeBlockOption(block)

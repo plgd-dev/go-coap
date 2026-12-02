@@ -1492,6 +1492,7 @@ func (cc *Conn) handleBlockwise(w *responsewriter.ResponseWriter[*Conn], m *pool
 	if cc.blockWise == nil {
 		return false, false
 	}
+	code, typ, messageID, token := m.Code(), m.Type(), m.MessageID(), m.Token()
 	maxSZX, err := cc.messageBlockwiseSZX(m)
 	if err != nil {
 		cc.errors(fmt.Errorf("cannot size Q-Block response: %w", err))
@@ -1503,7 +1504,7 @@ func (cc *Conn) handleBlockwise(w *responsewriter.ResponseWriter[*Conn], m *pool
 	next = cc.outerBlockwiseRequestHandler(m, next)
 	responseHandled = cc.blockWise.HandleWithResult(w, m, maxSZX, cc.session.MaxMessageSize(), cc.RemoteAddr(), next)
 	if cc.debug != nil {
-		cc.debugf("udp blockwise: handled=true response_matched=%t code=%v type=%v mid=%d token=%x", responseHandled, m.Code(), m.Type(), m.MessageID(), m.Token())
+		cc.debugf("udp blockwise: handled=true response_matched=%t code=%v type=%v mid=%d token=%x", responseHandled, code, typ, messageID, token)
 	}
 	return true, responseHandled
 }
@@ -1897,10 +1898,14 @@ func shouldCacheResponse(reqType message.Type, response *pool.Message) bool {
 }
 
 func hasOSCORERequestContext(req *pool.Message) bool {
-	if req.Context() == nil {
+	return hasOSCOREContext(req.Context())
+}
+
+func hasOSCOREContext(ctx context.Context) bool {
+	if ctx == nil {
 		return false
 	}
-	_, ok := req.Context().Value(udpOSCORERequestContextKey{}).(udpOSCORERequestContext)
+	_, ok := ctx.Value(udpOSCORERequestContextKey{}).(udpOSCORERequestContext)
 	return ok
 }
 
@@ -1929,14 +1934,15 @@ func (cc *Conn) handleReq(w *responsewriter.ResponseWriter[*Conn], req *pool.Mes
 	}
 
 	w.Message().SetModified(false)
+	reqCode := req.Code()
 	reqType := req.Type()
-	reqIsRequest := isRequestClassCode(req.Code())
+	reqIsRequest := isRequestClassCode(reqCode)
 	reqMessageID := req.MessageID()
 	if cc.debug != nil {
-		cc.debugf("udp receive: dispatch: code=%v type=%v mid=%d token=%x matched_mid=%t", req.Code(), req.Type(), reqMid, req.Token(), matchedMessageID)
+		cc.debugf("udp receive: dispatch: code=%v type=%v mid=%d token=%x matched_mid=%t", reqCode, reqType, reqMid, req.Token(), matchedMessageID)
 	}
 	qResponse := req.HasOption(message.QBlock1) || req.HasOption(message.QBlock2)
-	cacheResponse := !hasOSCORERequestContext(req)
+	cacheResponse := !hasOSCOREContext(req.Context())
 	responseHandled := cc.handle(w, req) || matchedMessageID
 
 	err := cc.processResponse(responseContext{
@@ -1969,8 +1975,8 @@ func isRequestCode(code codes.Code) bool {
 	return code >= codes.GET && code <= codes.IPATCH
 }
 
-func (cc *Conn) protectRequestResponseOrFallback(req, response *pool.Message) bool {
-	err := cc.protectResponseForRequest(req, response)
+func (cc *Conn) protectRequestResponseOrFallback(req handlerRequest, response *pool.Message) bool {
+	err := cc.protectResponseForRequestData(req.context, req.token, req.observe, req.hasObserve, response)
 	if err == nil {
 		return true
 	}
@@ -1982,7 +1988,7 @@ func (cc *Conn) protectRequestResponseOrFallback(req, response *pool.Message) bo
 	response.SetCode(errorCode)
 	response.ResetOptionsTo(nil)
 	response.SetBody(nil)
-	if fallbackErr := cc.protectResponseForRequest(req, response); fallbackErr != nil {
+	if fallbackErr := cc.protectResponseForRequestData(req.context, req.token, req.observe, req.hasObserve, response); fallbackErr != nil {
 		cc.errors(fmt.Errorf("cannot protect OSCORE error response: %w (initial response protection failed: %w)",
 			fallbackErr, err))
 		return false
@@ -1992,15 +1998,28 @@ func (cc *Conn) protectRequestResponseOrFallback(req, response *pool.Message) bo
 
 func (cc *Conn) ProcessReceivedMessageWithHandler(req *pool.Message, handler config.HandlerFunc[*Conn]) {
 	generation := req.Generation()
+	reqCode := req.Code()
 	reqType, reqMessageID := req.Type(), req.MessageID()
+	reqToken := req.Token()
 	qResponse := req.HasOption(message.QBlock1) || req.HasOption(message.QBlock2)
+	reqObserve, reqObserveErr := req.Observe()
 	defer func() {
 		cc.messagePool.ReleaseMessageIfNotHijacked(req, generation)
 	}()
 	ctx, afterWrite := responsewriter.WithPostWriteCallbacks(req.Context())
 	req.SetContext(ctx)
+	request := handlerRequest{
+		code:       reqCode,
+		typ:        reqType,
+		messageID:  reqMessageID,
+		token:      reqToken,
+		context:    ctx,
+		qResponse:  qResponse,
+		observe:    reqObserve,
+		hasObserve: reqObserveErr == nil,
+	}
 	resp := cc.AcquireMessage(cc.Context())
-	resp.SetToken(req.Token())
+	resp.SetToken(reqToken)
 	cc.setControlInformation(req.ControlMessage())
 
 	w := responsewriter.New(resp, cc, req.Options()...)
@@ -2008,14 +2027,22 @@ func (cc *Conn) ProcessReceivedMessageWithHandler(req *pool.Message, handler con
 		cc.ReleaseMessage(w.Message())
 	}()
 	handler(w, req)
-	cc.processHandlerResponse(req, reqType, reqMessageID, qResponse, afterWrite, w)
+	cc.processHandlerResponse(request, afterWrite, w)
+}
+
+type handlerRequest struct {
+	code       codes.Code
+	typ        message.Type
+	messageID  int32
+	token      message.Token
+	context    context.Context
+	qResponse  bool
+	observe    uint32
+	hasObserve bool
 }
 
 func (cc *Conn) processHandlerResponse(
-	req *pool.Message,
-	reqType message.Type,
-	reqMessageID int32,
-	qResponse bool,
+	req handlerRequest,
 	afterWrite func(),
 	w *responsewriter.ResponseWriter[*Conn],
 ) {
@@ -2028,7 +2055,7 @@ func (cc *Conn) processHandlerResponse(
 		// nothing to send
 		return
 	}
-	if qResponse {
+	if req.qResponse {
 		if err := cc.validateQBlockDatagram(w.Message()); err != nil {
 			cc.errors(err)
 			w.Message().SetCode(codes.RequestEntityTooLarge)
@@ -2036,28 +2063,32 @@ func (cc *Conn) processHandlerResponse(
 			w.Message().SetBody(nil)
 		}
 	}
-	if isRequestCode(req.Code()) {
+	if isRequestCode(req.code) {
 		if !cc.protectRequestResponseOrFallback(req, w.Message()) {
 			return
 		}
 	}
-	if hasOSCORERequestContext(req) && shouldCacheResponse(reqType, w.Message()) {
+	if hasOSCOREContext(req.context) && shouldCacheResponse(req.typ, w.Message()) {
 		w.Message().UpsertType(message.Confirmable)
 		cc.upsertMessageID(w.Message())
-		if err := cc.addResponseToCache(reqMessageID, w.Message()); err != nil {
+		if err := cc.addResponseToCache(req.messageID, w.Message()); err != nil {
 			cc.closeConnection()
 			cc.errors(fmt.Errorf("cannot cache protected response: %w", err))
 			return
 		}
 	}
 	cc.upsertControlInformation(w.Message())
-	if errW := cc.writeHandlerResponse(req, w.Message(), afterWrite); errW != nil {
+	if errW := cc.writeHandlerResponseForCode(req.code, w.Message(), afterWrite); errW != nil {
 		cc.closeConnection()
 		cc.errors(fmt.Errorf(errFmtWriteResponse, errW))
 	}
 }
 
-func (cc *Conn) writeHandlerResponse(req, response *pool.Message, afterWrite func()) error {
+func (cc *Conn) writeHandlerResponse(req *pool.Message, response *pool.Message, afterWrite func()) error {
+	return cc.writeHandlerResponseForCode(req.Code(), response, afterWrite)
+}
+
+func (cc *Conn) writeHandlerResponseForCode(reqCode codes.Code, response *pool.Message, afterWrite func()) error {
 	if !isRequestClassCode(response.Code()) {
 		err := cc.writeMessageAsync(response)
 		if err == nil {
@@ -2065,7 +2096,7 @@ func (cc *Conn) writeHandlerResponse(req, response *pool.Message, afterWrite fun
 		}
 		return err
 	}
-	if response.HasOption(message.Block2) && !isRequestClassCode(req.Code()) {
+	if response.HasOption(message.Block2) && !isRequestClassCode(reqCode) {
 		continuation := cc.AcquireMessage(response.Context())
 		if err := response.Clone(continuation); err != nil {
 			cc.ReleaseMessage(continuation)

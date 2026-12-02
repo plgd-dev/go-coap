@@ -230,7 +230,6 @@ type Observation[C Client] struct {
 	waitForResponse     atomic.Bool
 	active              atomic.Bool
 	observationHandler  *Handler[C]
-	deliveryMu          sync.RWMutex
 
 	private struct { // members guarded by mutex
 		mutex                    sync.Mutex
@@ -260,15 +259,10 @@ func newObservation[C Client](req message.Message, observationHandler *Handler[C
 }
 
 func (o *Observation[C]) handleNotification(r *pool.Message) bool {
-	o.deliveryMu.RLock()
-	active := o.active.Load()
-	o.deliveryMu.RUnlock()
-	if !active {
+	if !o.active.Load() {
 		return false
 	}
-	// A notification admitted before cleanup is in flight and may finish after
-	// cancellation. Releasing the lock before invoking user code lets callbacks
-	// cancel their own observation without deadlocking.
+	// A notification admitted before cleanup may finish after cancellation.
 	shouldCleanUp := o.handle(r)
 	if shouldCleanUp {
 		o.cleanUp()
@@ -304,13 +298,10 @@ func (o *Observation[C]) handle(r *pool.Message) bool {
 }
 
 func (o *Observation[C]) cleanUp() bool {
-	o.deliveryMu.Lock()
 	if !o.active.CompareAndSwap(true, false) {
-		o.deliveryMu.Unlock()
 		return false
 	}
 	removed := o.observationHandler.removeObservation(o.req.Token.Hash(), o)
-	o.deliveryMu.Unlock()
 	if !removed {
 		return false
 	}

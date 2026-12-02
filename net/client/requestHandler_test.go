@@ -1,9 +1,7 @@
 package client
 
 import (
-	"bytes"
 	"context"
-	"io"
 	"testing"
 
 	"github.com/plgd-dev/go-coap/v3/message"
@@ -72,7 +70,7 @@ func (c *requestHandlerClient) ReleaseMessage(msg *pool.Message) {
 	c.pool.ReleaseMessage(msg)
 }
 
-func TestRegisterRequestHandlerClonesResponseForAcquiringClient(t *testing.T) {
+func TestRegisterRequestHandlerTransfersHijackedResponse(t *testing.T) {
 	type handlerFunc = func(*responsewriter.ResponseWriter[*requestHandlerClient], *pool.Message)
 	handlers := coapSync.NewMap[uint64, handlerFunc]()
 	responses, remove, err := RegisterRequestHandler(
@@ -86,42 +84,17 @@ func TestRegisterRequestHandlerClonesResponseForAcquiringClient(t *testing.T) {
 	require.True(t, loaded)
 	cc := &requestHandlerClient{pool: pool.New(16, 2048)}
 	original := cc.AcquireMessage(context.Background())
-	originalBody := []byte("response payload")
-	originalETag := []byte{0x12, 0x34, 0x56}
 	original.SetCode(codes.Content)
 	original.SetToken(message.Token{1})
-	original.SetObserve(2)
-	original.SetSequence(42)
-	original.SetOptionBytes(message.ETag, originalETag)
-	original.SetBody(bytes.NewReader(originalBody))
 	writer := responsewriter.New(cc.AcquireMessage(context.Background()), cc)
 	defer cc.ReleaseMessage(writer.Message())
 
 	handler(writer, original)
-	cloned := <-responses
-	defer cc.ReleaseMessage(cloned)
-	require.NotSame(t, original, cloned)
-	require.False(t, original.IsHijacked(), "the receive loop must keep ownership of the original")
-	require.Equal(t, original.Code(), cloned.Code())
-	require.Equal(t, original.Token(), cloned.Token())
-	require.Equal(t, uint64(42), cloned.Sequence())
-	require.Equal(t, uint32(2), func() uint32 {
-		observe, observeErr := cloned.Observe()
-		require.NoError(t, observeErr)
-		return observe
-	}())
-	originalETagValue, err := original.GetOptionBytes(message.ETag)
-	require.NoError(t, err)
-	copy(originalBody, []byte("overwritten data"))
-	copy(originalETagValue, []byte{0xff, 0xff, 0xff})
+	transferred := <-responses
+	require.Same(t, original, transferred)
+	require.True(t, original.IsHijacked())
 	require.NoError(t, remove(nil))
-	cc.ReleaseMessage(original)
-	clonedBody, err := io.ReadAll(cloned.Body())
-	require.NoError(t, err)
-	require.Equal(t, []byte("response payload"), clonedBody)
-	clonedETag, err := cloned.GetOptionBytes(message.ETag)
-	require.NoError(t, err)
-	require.Equal(t, []byte{0x12, 0x34, 0x56}, clonedETag)
+	cc.ReleaseMessage(transferred)
 }
 
 func TestRegisterRequestHandlerLateResponse(t *testing.T) {

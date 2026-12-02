@@ -25,7 +25,7 @@ func TestDeliveredResponseCanBeReusedBeforeHandlerReturns(t *testing.T) {
 	writer.Message().SetCode(codes.Changed)
 	defer cc.ReleaseMessage(writer.Message())
 
-	_, err := bw.handleReceivedMessage(writer, response, SZX1024, 65535,
+	_, err := bw.handleReceivedMessage(writer, response, snapshotReceivedMessage(response), SZX1024, 65535,
 		&net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5683}, 1,
 		func(_ *responsewriter.ResponseWriter[*testClient], delivered *pool.Message) {
 			// A receiving application may immediately release and reuse its response.
