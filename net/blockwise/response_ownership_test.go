@@ -42,11 +42,15 @@ func TestGetSentRequestReturnsOwnedCopies(t *testing.T) {
 	cc := newTestClient()
 	bw := New(cc, time.Minute, func(err error) { t.Error(err) }, nil)
 	token := message.Token("tracked-request")
+	remote := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5683}
 	request := cc.AcquireMessage(context.Background())
 	request.SetCode(codes.GET)
 	request.SetToken(token)
 	request.SetBody(bytes.NewReader([]byte("retained request")))
-	entry := cache.NewElement(newSendingMessage(request), time.Now().Add(time.Minute), nil)
+	sending := newSendingMessage(request)
+	sending.trackedRequest = true
+	sending.peerEndpoint = remote.String()
+	entry := cache.NewElement(sending, time.Now().Add(time.Minute), nil)
 	_, loaded := bw.sendingMessagesCache.LoadOrStore(token.Hash(), entry)
 	require.False(t, loaded)
 	defer func() {
@@ -54,11 +58,11 @@ func TestGetSentRequestReturnsOwnedCopies(t *testing.T) {
 		cc.ReleaseMessage(request)
 	}()
 
-	firstCopy := bw.getSentRequest(token.Hash(), token, nil)
+	firstCopy := bw.getSentRequest(token.Hash(), token, remote)
 	require.NotNil(t, firstCopy)
 	require.NotSame(t, request, firstCopy)
 	cc.ReleaseMessage(firstCopy)
-	secondCopy := bw.getSentRequest(token.Hash(), token, nil)
+	secondCopy := bw.getSentRequest(token.Hash(), token, remote)
 	require.NotNil(t, secondCopy)
 	require.NotSame(t, request, secondCopy)
 	cc.ReleaseMessage(secondCopy)
@@ -133,7 +137,10 @@ func TestBlock2ResponseFromWrongEndpointIsUnmatched(t *testing.T) {
 			matched := false
 			received, err := bw.Do(request, SZX16, 1152, correctRemote, func(*pool.Message) (*pool.Message, error) {
 				matched = bw.HandleWithResult(writer, response, SZX16, 1152, test.responsePeer,
-					func(*responsewriter.ResponseWriter[*testClient], *pool.Message) { nextCalled = true })
+					func(_ *responsewriter.ResponseWriter[*testClient], delivered *pool.Message) {
+						nextCalled = true
+						delivered.SetCode(codes.PUT)
+					})
 				result := cc.AcquireMessage(context.Background())
 				result.SetCode(codes.Content)
 				return result, nil
@@ -144,4 +151,45 @@ func TestBlock2ResponseFromWrongEndpointIsUnmatched(t *testing.T) {
 			require.Equal(t, test.wantMatched, matched)
 		})
 	}
+}
+
+func TestCachedOutgoingBlock2ResponseDoesNotMatchIncomingResponse(t *testing.T) {
+	cc := newTestClient()
+	bw := New(cc, time.Minute, func(err error) { t.Error(err) }, nil)
+	token := message.Token("outgoing-response")
+	remote := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5683}
+	exchangeKey, err := getExchangeKey(token, remote)
+	require.NoError(t, err)
+
+	cachedResponse := cc.AcquireMessage(context.Background())
+	cachedResponse.SetCode(codes.Content)
+	cachedResponse.SetToken(token)
+	cachedResponse.SetBody(bytes.NewReader([]byte("cached response body")))
+	sending := newSendingMessage(cachedResponse)
+	sending.requestCode = codes.GET
+	sending.endpoint = remote.String()
+	_, loaded := bw.sendingMessagesCache.LoadOrStore(exchangeKey,
+		cache.NewElement(sending, time.Now().Add(time.Minute), nil))
+	require.False(t, loaded)
+	defer func() {
+		bw.sendingMessagesCache.Delete(exchangeKey)
+		cc.ReleaseMessage(cachedResponse)
+	}()
+
+	response := cc.AcquireMessage(context.Background())
+	defer cc.ReleaseMessage(response)
+	response.SetCode(codes.Content)
+	response.SetType(message.Confirmable)
+	response.SetToken(token)
+	block, err := EncodeBlockOption(SZX16, 0, false)
+	require.NoError(t, err)
+	response.SetOptionUint32(message.Block2, block)
+	writer := responsewriter.New(cc.AcquireMessage(context.Background()), cc)
+	defer cc.ReleaseMessage(writer.Message())
+
+	nextCalled := false
+	matched := bw.HandleWithResult(writer, response, SZX16, 1152, remote,
+		func(*responsewriter.ResponseWriter[*testClient], *pool.Message) { nextCalled = true })
+	require.True(t, nextCalled, "unpaired confirmable responses proceed to the caller for rejection")
+	require.False(t, matched, "a cached outgoing response is not a tracked request")
 }

@@ -3,6 +3,8 @@ package client
 import (
 	"bytes"
 	"context"
+	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -64,7 +66,7 @@ func TestExplicitResetPreservesMIDAndIsEmpty(t *testing.T) {
 			req.SetType(typ)
 			req.SetMessageID(0x2345)
 			req.SetToken([]byte{2})
-			req.SetCode(codes.Content)
+			req.SetCode(codes.GET)
 			cc.ProcessReceivedMessageWithHandler(req, cc.handleReq)
 			if typ == message.Acknowledgement || typ == message.Reset {
 				require.Zero(t, session.writtenCount())
@@ -358,7 +360,7 @@ func TestCustomHandlerDoesNotClaimUnrecognizedObserveResponse(t *testing.T) {
 	req.SetCode(codes.Content)
 	req.SetObserve(1)
 	cc.ProcessReceivedMessageWithHandler(req, cc.handleReq)
-	require.True(t, called)
+	require.False(t, called, "unmatched responses must not reach the application handler")
 	require.Equal(t, 1, session.writtenCount())
 	wire, err := session.lastWritten().MarshalWithEncoder(coder.DefaultCoder)
 	require.NoError(t, err)
@@ -381,6 +383,30 @@ func TestUnmatchedEmptyResetIsNotDispatched(t *testing.T) {
 	require.True(t, handled)
 	require.False(t, called)
 	require.Zero(t, session.writtenCount())
+}
+
+func TestUnmatchedResponseDebugTrace(t *testing.T) {
+	session := newRecordingSession()
+	cfg := DefaultConfig
+	var diagnostics []string
+	cfg.Debug = func(format string, args ...any) {
+		diagnostics = append(diagnostics, fmt.Sprintf(format, args...))
+	}
+	cc := NewConnWithOpts(session, &cfg)
+	defer func() { require.NoError(t, cc.Close()) }()
+
+	req := cc.AcquireMessage(context.Background())
+	req.SetType(message.Confirmable)
+	req.SetMessageID(0x4568)
+	req.SetToken([]byte{0xaa})
+	req.SetCode(codes.Content)
+	cc.ProcessReceivedMessageWithHandler(req, cc.handleReq)
+
+	require.Equal(t, 1, session.writtenCount())
+	trace := strings.Join(diagnostics, "\n")
+	require.Contains(t, trace, "udp receive: dispatch:")
+	require.Contains(t, trace, "observation: unknown token")
+	require.Contains(t, trace, "udp response: reject unmatched:")
 }
 
 func TestMatchedMIDResponseCarriesMatchResultToRequestHandler(t *testing.T) {

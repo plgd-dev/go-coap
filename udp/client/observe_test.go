@@ -164,7 +164,9 @@ func TestConnObserve(t *testing.T) {
 				assert.NoError(t, errS)
 			}()
 
-			cc, err := udp.Dial(l.LocalAddr().String())
+			cc, err := udp.Dial(l.LocalAddr().String(), options.WithDebug(func(format string, args ...any) {
+				t.Logf(format, args...)
+			}))
 			require.NoError(t, err)
 			defer func() {
 				errC := cc.Close()

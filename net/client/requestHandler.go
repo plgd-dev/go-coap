@@ -1,6 +1,7 @@
 package client
 
 import (
+	"context"
 	"errors"
 	"fmt"
 
@@ -21,7 +22,24 @@ func RegisterRequestHandler[C responsewriter.Client](
 	tokenlessHandler *TokenlessHandler[func(*responsewriter.ResponseWriter[C], *pool.Message)],
 ) (<-chan *pool.Message, func(error) error, error) {
 	responses := make(chan *pool.Message, 1)
-	handler := func(_ *responsewriter.ResponseWriter[C], response *pool.Message) {
+	handler := func(w *responsewriter.ResponseWriter[C], response *pool.Message) {
+		if w != nil {
+			if cc, ok := any(w.Conn()).(interface {
+				AcquireMessage(context.Context) *pool.Message
+			}); ok {
+				clonedResponse := cc.AcquireMessage(response.Context())
+				if err := response.Clone(clonedResponse); err == nil {
+					select {
+					case responses <- clonedResponse:
+						return
+					default:
+						w.Conn().ReleaseMessage(clonedResponse)
+						return
+					}
+				}
+				w.Conn().ReleaseMessage(clonedResponse)
+			}
+		}
 		response.Hijack()
 		select {
 		case responses <- response:

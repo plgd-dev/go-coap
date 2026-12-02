@@ -144,6 +144,39 @@ func TestNotificationRacingObservationCancellation(t *testing.T) {
 	}
 }
 
+func TestCancellationAllowsAdmittedNotificationToFinish(t *testing.T) {
+	cc := new(ownershipClient)
+	handler := NewHandler(cc, nil, nil)
+	token := message.Token("observe")
+	callbackStarted := make(chan struct{})
+	releaseCallback := make(chan struct{})
+	callbacks := atomic.Int32{}
+	observation := newObservation(message.Message{Code: codes.GET, Token: token}, handler,
+		func(*pool.Message) {
+			callbacks.Add(1)
+			close(callbackStarted)
+			<-releaseCallback
+		}, make(chan respObservationMessage, 1))
+	_, loaded := handler.observations.LoadOrStore(token.Hash(), observation)
+	require.False(t, loaded)
+
+	response := pool.NewMessage(context.Background())
+	response.SetCode(codes.Content)
+	response.SetToken(token)
+	response.SetObserve(1)
+	notificationDone := make(chan bool, 1)
+	go func() { notificationDone <- handler.HandleNotification(response) }()
+	<-callbackStarted
+
+	cancellationDone := make(chan bool, 1)
+	go func() { cancellationDone <- handler.ForgetObservation(token) }()
+	require.True(t, <-cancellationDone)
+	require.False(t, handler.HandleNotification(response), "cancellation must prevent new notification delivery")
+	close(releaseCallback)
+	require.True(t, <-notificationDone)
+	require.Equal(t, int32(1), callbacks.Load(), "only the notification admitted before cancellation may run")
+}
+
 func TestFailedObservationRegistrationDoesNotRemoveExistingObservation(t *testing.T) {
 	cc := new(ownershipClient)
 	handler := NewHandler(cc, nil, nil)

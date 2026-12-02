@@ -35,6 +35,7 @@ type Handler[C Client] struct {
 	observations *coapSync.Map[uint64, *Observation[C]]
 	next         HandlerFunc[C]
 	do           DoFunc
+	debug        func(format string, args ...any)
 }
 
 type authenticatedSequenceNumberKey struct{}
@@ -79,6 +80,7 @@ func (h *Handler[C]) HandleNotificationOrNext(w *responsewriter.ResponseWriter[C
 			return true
 		}
 	}
+	h.debugf("observation: unmatched notification code=%v mid=%d token=%x; forwarding to next handler", r.Code(), r.MessageID(), r.Token())
 	h.next(w, r)
 	return false
 }
@@ -86,13 +88,30 @@ func (h *Handler[C]) HandleNotificationOrNext(w *responsewriter.ResponseWriter[C
 // HandleNotification delivers a complete notification only while its observation exists.
 func (h *Handler[C]) HandleNotification(r *pool.Message) bool {
 	if o, ok := h.observations.Load(r.Token().Hash()); ok {
-		return o.handleNotification(r)
+		matched := o.handleNotification(r)
+		h.debugf("observation: notification matched=%t code=%v mid=%d token=%x", matched, r.Code(), r.MessageID(), r.Token())
+		return matched
 	}
+	h.debugf("observation: unknown token code=%v mid=%d token=%x", r.Code(), r.MessageID(), r.Token())
 	return false
 }
 
 func (h *Handler[C]) client() C {
 	return h.cc
+}
+
+// SetDebug enables protocol diagnostics for observation matching.
+func (h *Handler[C]) SetDebug(debug func(format string, args ...any)) {
+	if debug == nil {
+		debug = func(string, ...any) {}
+	}
+	h.debug = debug
+}
+
+func (h *Handler[C]) debugf(format string, args ...any) {
+	if h.debug != nil {
+		h.debug(format, args...)
+	}
 }
 
 func (h *Handler[C]) NewObservation(req *pool.Message, observeFunc func(req *pool.Message)) (*Observation[C], error) {
@@ -192,6 +211,7 @@ func NewHandler[C Client](cc C, next HandlerFunc[C], do DoFunc) *Handler[C] {
 		observations: coapSync.NewMap[uint64, *Observation[C]](),
 		next:         next,
 		do:           do,
+		debug:        func(string, ...any) {},
 	}
 }
 
@@ -208,6 +228,7 @@ type Observation[C Client] struct {
 	waitForResponse     atomic.Bool
 	active              atomic.Bool
 	observationHandler  *Handler[C]
+	deliveryMu          sync.RWMutex
 
 	private struct { // members guarded by mutex
 		mutex                    sync.Mutex
@@ -237,15 +258,25 @@ func newObservation[C Client](req message.Message, observationHandler *Handler[C
 }
 
 func (o *Observation[C]) handleNotification(r *pool.Message) bool {
-	if !o.active.Load() {
+	o.deliveryMu.RLock()
+	active := o.active.Load()
+	o.deliveryMu.RUnlock()
+	if !active {
 		return false
 	}
-	o.handle(r)
+	// A notification admitted before cleanup is in flight and may finish after
+	// cancellation. Releasing the lock before invoking user code lets callbacks
+	// cancel their own observation without deadlocking.
+	shouldCleanUp := o.handle(r)
+	if shouldCleanUp {
+		o.cleanUp()
+	}
 	return true
 }
 
-func (o *Observation[C]) handle(r *pool.Message) {
+func (o *Observation[C]) handle(r *pool.Message) bool {
 	hasObserve := r.HasOption(message.Observe)
+	unprotectedProcessingError := oscore.IsUnprotectedProcessingError(r.Context())
 	if o.waitForResponse.CompareAndSwap(true, false) {
 		select {
 		case o.respObservationChan <- respObservationMessage{
@@ -259,22 +290,24 @@ func (o *Observation[C]) handle(r *pool.Message) {
 	if o.wantBeNotified(r) {
 		o.observeFunc(r)
 	}
-	if !hasObserve && !oscore.IsUnprotectedProcessingError(r.Context()) {
-		o.cleanUp()
-	}
+	return !hasObserve && !unprotectedProcessingError
 }
 
 func (o *Observation[C]) cleanUp() bool {
+	o.deliveryMu.Lock()
 	if !o.active.CompareAndSwap(true, false) {
+		o.deliveryMu.Unlock()
 		return false
 	}
-	if o.observationHandler.removeObservation(o.req.Token.Hash(), o) {
-		if client, supports := any(o.client()).(interface{ CancelObservation(message.Token) }); supports {
-			client.CancelObservation(o.req.Token)
-		}
-		return true
+	removed := o.observationHandler.removeObservation(o.req.Token.Hash(), o)
+	o.deliveryMu.Unlock()
+	if !removed {
+		return false
 	}
-	return false
+	if client, supports := any(o.client()).(interface{ CancelObservation(message.Token) }); supports {
+		client.CancelObservation(o.req.Token)
+	}
+	return true
 }
 
 func (o *Observation[C]) client() C {

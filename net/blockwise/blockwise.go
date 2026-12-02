@@ -126,6 +126,7 @@ type Client interface {
 
 type BlockWise[C Client] struct {
 	cc                               C
+	debug                            func(format string, args ...any)
 	receivingMessagesCache           *cache.Cache[uint64, *messageGuard]
 	receivingMessagesCacheMaxEntries *atomic.Int64
 	sendingMessagesCache             *cache.Cache[uint64, *sendingMessage]
@@ -177,6 +178,8 @@ type sendingMessage struct {
 	// endpoint identifies the endpoint that owns an outgoing Block2 response,
 	// and is used only when invalidating observation transfers.
 	endpoint string
+	// trackedRequest distinguishes request entries from cached responses.
+	trackedRequest bool
 	// peerEndpoint records the destination of a request tracked by Do.
 	peerEndpoint string
 }
@@ -240,6 +243,7 @@ func New[C Client](
 	}
 	return &BlockWise[C]{
 		cc:                               cc,
+		debug:                            func(string, ...any) {},
 		receivingMessagesCache:           cache.NewCache[uint64, *messageGuard](),
 		receivingMessagesCacheMaxEntries: atomic.NewInt64(DefaultReceivingMessagesCacheMaxEntries),
 		sendingMessagesCache:             cache.NewCache[uint64, *sendingMessage](),
@@ -247,6 +251,20 @@ func New[C Client](
 		getSentRequestFromOutside:        getSentRequestFromOutside,
 		expiration:                       expiration,
 		qblock:                           qblock.New(cc, errors),
+	}
+}
+
+// SetDebug enables protocol diagnostics for BlockWise processing.
+func (b *BlockWise[C]) SetDebug(debug func(format string, args ...any)) {
+	if debug == nil {
+		debug = func(string, ...any) {}
+	}
+	b.debug = debug
+}
+
+func (b *BlockWise[C]) debugf(format string, args ...any) {
+	if b.debug != nil {
+		b.debug(format, args...)
 	}
 }
 
@@ -304,6 +322,7 @@ func (b *BlockWise[C]) Do(r *pool.Message, maxSzx SZX, maxMessageSize uint32, re
 		expire = time.Now().Add(b.expiration)
 	}
 	sending := newSendingMessage(r)
+	sending.trackedRequest = true
 	if remoteAddr != nil {
 		sending.peerEndpoint = remoteAddr.String()
 	}
@@ -841,7 +860,8 @@ func (b *BlockWise[C]) HandleWithResult(w *responsewriter.ResponseWriter[C], r *
 }
 
 func (b *BlockWise[C]) handleIncomingMessage(w *responsewriter.ResponseWriter[C], r *pool.Message, maxSZX SZX, maxMessageSize uint32, remoteAddr net.Addr, exchangeKey uint64, next func(w *responsewriter.ResponseWriter[C], r *pool.Message)) bool {
-	matchedRequest, err := b.handleReceivedMessage(w, r, maxSZX, maxMessageSize, remoteAddr, exchangeKey, next)
+	matchedResponse, err := b.handleReceivedMessage(w, r, maxSZX, maxMessageSize, remoteAddr, exchangeKey, next)
+	b.debugf("blockwise: incoming result matched=%t code=%v mid=%d token=%x exchange=%x err=%v", matchedResponse, r.Code(), r.MessageID(), r.Token(), exchangeKey, err)
 	if err != nil {
 		if isUnpairedConfirmableResponse(r, err) {
 			next(w, r)
@@ -850,7 +870,7 @@ func (b *BlockWise[C]) handleIncomingMessage(w *responsewriter.ResponseWriter[C]
 		b.handleReceiveError(w, r, r.Token(), err)
 		return false
 	}
-	return matchedRequest && codes.IsResponseClassCode(r.Code())
+	return matchedResponse
 }
 
 func (b *BlockWise[C]) handleReceiveError(w *responsewriter.ResponseWriter[C], r *pool.Message, token message.Token, err error) {
@@ -1130,7 +1150,10 @@ func (b *BlockWise[C]) getSentRequest(exchangeKey uint64, token message.Token, r
 		sending := value.Data()
 		sending.mutex.Lock()
 		if sending.Message != nil {
-			if sending.peerEndpoint != "" && (remoteAddr == nil || sending.peerEndpoint != remoteAddr.String()) {
+			// The same cache also stores outgoing Block2 responses, which must not
+			// match incoming replies.
+			if !sending.trackedRequest ||
+				(sending.peerEndpoint != "" && (remoteAddr == nil || sending.peerEndpoint != remoteAddr.String())) {
 				sending.mutex.Unlock()
 				return nil
 			}
@@ -1150,7 +1173,7 @@ func (b *BlockWise[C]) getSentRequest(exchangeKey uint64, token message.Token, r
 	return nil
 }
 
-func (b *BlockWise[C]) handleObserveResponse(sentRequest *pool.Message) (message.Token, time.Time, error) {
+func (b *BlockWise[C]) handleObserveResponse(sentRequest *pool.Message, remoteAddr net.Addr) (message.Token, time.Time, error) {
 	// https://tools.ietf.org/html/rfc7959#section-2.6 - performs GET with new token.
 	if sentRequest == nil {
 		return nil, time.Time{}, errors.New("observation is not registered")
@@ -1162,7 +1185,12 @@ func (b *BlockWise[C]) handleObserveResponse(sentRequest *pool.Message) (message
 	validUntil := time.Now().Add(b.expiration) // context of observation can be expired.
 	bwSentRequest := b.cloneMessage(sentRequest)
 	bwSentRequest.SetToken(token)
-	_, loaded := b.sendingMessagesCache.LoadOrStore(token.Hash(), cache.NewElement(newSendingMessage(bwSentRequest), validUntil, nil))
+	sending := newSendingMessage(bwSentRequest)
+	sending.trackedRequest = true
+	if remoteAddr != nil {
+		sending.peerEndpoint = remoteAddr.String()
+	}
+	_, loaded := b.sendingMessagesCache.LoadOrStore(token.Hash(), cache.NewElement(sending, validUntil, nil))
 	if loaded {
 		return nil, time.Time{}, errors.New("cannot process message: message with token already exist")
 	}
@@ -1470,12 +1498,13 @@ func (b *BlockWise[C]) processReceivedBlock(w *responsewriter.ResponseWriter[C],
 		defer b.cc.ReleaseMessage(sentRequest)
 	}
 	matchedRequest := sentRequest != nil
+	b.debugf("blockwise: process block=%v block_type=%v num=%d more=%t matched_request=%t code=%v token=%x", r.MessageID(), block.blockType, block.num, block.more, matchedRequest, r.Code(), r.Token())
 	validUntil := b.getValidUntil(sentRequest)
 	if block.blockType == message.Block2 && sentRequest == nil {
 		return false, errNoPairedRequest
 	}
 	if isObserveResponse(r) {
-		token, deadline, err := b.handleObserveResponse(sentRequest)
+		token, deadline, err := b.handleObserveResponse(sentRequest, block.remoteAddr)
 		if err != nil {
 			return matchedRequest, fmt.Errorf("cannot process message: %w", err)
 		}
@@ -1699,6 +1728,7 @@ func (b *BlockWise[C]) appendReceivedBlock(w *responsewriter.ResponseWriter[C], 
 	if err != nil {
 		return fmt.Errorf("cannot seek to start of cachedReceivedMessage request: %w", err)
 	}
+	b.debugf("blockwise: reassembly complete block_type=%v code=%v mid=%d token=%x payload_size=%d", block.blockType, cachedReceivedMessage.Code(), r.MessageID(), block.token, payloadSize)
 	next(w, cachedReceivedMessage)
 	return nil
 }

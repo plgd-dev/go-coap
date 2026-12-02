@@ -1768,10 +1768,12 @@ func testConnUnmatchedResponseIsNotAnswered(t *testing.T, handlerCode codes.Code
 	defer wg.Wait()
 
 	var s *server.Server
+	var handlerCalls atomic.Int32
 	if useMux {
 		s = udp.NewServer(options.WithMux(mux.NewRouter()))
 	} else {
 		s = udp.NewServer(options.WithHandlerFunc(func(w *responsewriter.ResponseWriter[*client.Conn], _ *pool.Message) {
+			handlerCalls.Add(1)
 			if modifyResponse {
 				w.Message().SetCode(handlerCode)
 				if handlerCode == codes.NotFound {
@@ -1871,6 +1873,9 @@ func testConnUnmatchedResponseIsNotAnswered(t *testing.T, handlerCode codes.Code
 		t.Run(tc.name, func(_ *testing.T) {
 			send(tc.msg)
 			sendSentinel(int32(0x1400 + i))
+			if !useMux {
+				require.Equal(t, int32(i+1), handlerCalls.Load(), "unmatched responses must not invoke the application handler")
+			}
 		})
 	}
 	for i, tc := range resetCases {
@@ -1888,6 +1893,9 @@ func testConnUnmatchedResponseIsNotAnswered(t *testing.T, handlerCode codes.Code
 				require.Empty(t, body)
 			}
 			sendSentinel(int32(0x1500 + i))
+			if !useMux {
+				require.Equal(t, int32(len(noResponseCases)+i+1), handlerCalls.Load(), "unmatched responses must not invoke the application handler")
+			}
 		})
 	}
 
@@ -1896,6 +1904,9 @@ func testConnUnmatchedResponseIsNotAnswered(t *testing.T, handlerCode codes.Code
 	require.Equal(t, message.Acknowledgement, resp.Type())
 	require.Equal(t, handlerCode, resp.Code())
 	require.Equal(t, int32(0x1238), resp.MessageID())
+	if !useMux {
+		require.Equal(t, int32(len(noResponseCases)+len(resetCases)+1), handlerCalls.Load())
+	}
 }
 
 func TestConnRequestClassReplyToResponseIsRejected(t *testing.T) {

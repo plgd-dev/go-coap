@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/plgd-dev/go-coap/v3/message"
+	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
 	"github.com/plgd-dev/go-coap/v3/net/responsewriter"
 	coapErrors "github.com/plgd-dev/go-coap/v3/pkg/errors"
@@ -55,6 +56,54 @@ func TestRegisterRequestHandler(t *testing.T) {
 			require.NoError(t, removeNext(nil))
 		})
 	}
+}
+
+type requestHandlerClient struct {
+	pool *pool.Pool
+}
+
+func (c *requestHandlerClient) AcquireMessage(ctx context.Context) *pool.Message {
+	return c.pool.AcquireMessage(ctx)
+}
+
+func (c *requestHandlerClient) ReleaseMessage(msg *pool.Message) {
+	c.pool.ReleaseMessage(msg)
+}
+
+func TestRegisterRequestHandlerClonesResponseForAcquiringClient(t *testing.T) {
+	type handlerFunc = func(*responsewriter.ResponseWriter[*requestHandlerClient], *pool.Message)
+	handlers := coapSync.NewMap[uint64, handlerFunc]()
+	responses, remove, err := RegisterRequestHandler(
+		message.Token{1},
+		handlers,
+		&TokenlessHandler[handlerFunc]{},
+	)
+	require.NoError(t, err)
+
+	handler, loaded := handlers.Load(message.Token{1}.Hash())
+	require.True(t, loaded)
+	cc := &requestHandlerClient{pool: pool.New(16, 2048)}
+	original := cc.AcquireMessage(context.Background())
+	original.SetCode(codes.Content)
+	original.SetToken(message.Token{1})
+	original.SetObserve(2)
+	writer := responsewriter.New(cc.AcquireMessage(context.Background()), cc)
+	defer cc.ReleaseMessage(writer.Message())
+
+	handler(writer, original)
+	cloned := <-responses
+	defer cc.ReleaseMessage(cloned)
+	require.NotSame(t, original, cloned)
+	require.False(t, original.IsHijacked(), "the receive loop must keep ownership of the original")
+	require.Equal(t, original.Code(), cloned.Code())
+	require.Equal(t, original.Token(), cloned.Token())
+	require.Equal(t, uint32(2), func() uint32 {
+		observe, observeErr := cloned.Observe()
+		require.NoError(t, observeErr)
+		return observe
+	}())
+	require.NoError(t, remove(nil))
+	cc.ReleaseMessage(original)
 }
 
 func TestRegisterRequestHandlerLateResponse(t *testing.T) {
