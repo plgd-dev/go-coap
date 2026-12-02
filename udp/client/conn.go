@@ -1831,6 +1831,8 @@ func setEmptyAcknowledgement(reqMessageID int32, w *responsewriter.ResponseWrite
 	w.Message().SetType(message.Acknowledgement)
 	w.Message().SetMessageID(reqMessageID)
 	w.Message().SetToken(nil)
+	w.Message().ResetOptionsTo(nil)
+	w.Message().SetBody(nil)
 }
 
 func (cc *Conn) processPongOrResetResponse(reqType message.Type, reqMessageID int32, w *responsewriter.ResponseWriter[*Conn]) error {

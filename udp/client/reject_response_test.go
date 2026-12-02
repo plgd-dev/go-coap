@@ -144,7 +144,9 @@ func TestMatchedResponseDoesNotGenerateAnotherResponse(t *testing.T) {
 			cc.tokenHandlerContainer.Store(token.Hash(), func(w *responsewriter.ResponseWriter[*Conn], _ *pool.Message) {
 				handlerCalled = true
 				if test.handlerCode != codes.Empty {
-					w.Message().SetCode(test.handlerCode)
+					require.NoError(t, w.SetResponse(test.handlerCode, message.TextPlain, bytes.NewReader([]byte("handler payload"))))
+					w.Message().SetObserve(7)
+					w.Message().SetOptionBytes(message.ETag, []byte{0x12, 0x34})
 				}
 			})
 
@@ -161,7 +163,14 @@ func TestMatchedResponseDoesNotGenerateAnotherResponse(t *testing.T) {
 				return
 			}
 			require.Equal(t, 1, session.writtenCount())
-			wire, err := session.lastWritten().MarshalWithEncoder(coder.DefaultCoder)
+			ack := session.lastWritten()
+			require.Equal(t, codes.Empty, ack.Code())
+			require.Equal(t, message.Acknowledgement, ack.Type())
+			require.Equal(t, int32(0x4569), ack.MessageID())
+			require.Empty(t, ack.Token())
+			require.Empty(t, ack.Options())
+			require.Nil(t, ack.Body())
+			wire, err := ack.MarshalWithEncoder(coder.DefaultCoder)
 			require.NoError(t, err)
 			require.Equal(t, []byte{0x60, 0x00, 0x45, 0x69}, wire,
 				"matched CON response must receive only an Empty ACK")
@@ -320,6 +329,77 @@ func TestMatchedBlockwiseContinuationResponseTypes(t *testing.T) {
 	}
 }
 
+func TestMatchedBlockwiseContinuationIsWritten(t *testing.T) {
+	for _, test := range []struct {
+		name        string
+		requestType message.Type
+		wantWrites  int
+	}{
+		{name: "CON", requestType: message.Confirmable, wantWrites: 2},
+		{name: "NON", requestType: message.NonConfirmable, wantWrites: 1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			session := newRecordingSession()
+			cfg := DefaultConfig
+			cc := NewConnWithOpts(session, &cfg)
+			t.Cleanup(func() {
+				require.NoError(t, cc.Close())
+				for _, written := range session.written {
+					written.Reset()
+				}
+			})
+
+			token := message.Token{0xaa}
+			cc.tokenHandlerContainer.Store(token.Hash(), func(w *responsewriter.ResponseWriter[*Conn], _ *pool.Message) {
+				w.Message().SetCode(codes.GET)
+				w.Message().SetOptionUint32(message.Block2, 1)
+			})
+
+			req := cc.AcquireMessage(context.Background())
+			req.SetType(test.requestType)
+			req.SetMessageID(0x6789)
+			req.SetToken(token)
+			req.SetCode(codes.Content)
+			cc.ProcessReceivedMessageWithHandler(req, cc.handleReq)
+
+			require.Eventually(t, func() bool {
+				return session.writtenCount() == test.wantWrites
+			}, time.Second, time.Millisecond)
+
+			if test.requestType == message.Confirmable {
+				ack := session.written[0]
+				require.Equal(t, []byte{0x60, 0x00, 0x67, 0x89}, mustMarshal(t, ack))
+			}
+			continuation := session.lastWritten()
+			require.Equal(t, codes.GET, continuation.Code())
+			require.Equal(t, message.Confirmable, continuation.Type())
+			require.NotEqual(t, int32(0x6789), continuation.MessageID())
+			require.Equal(t, token, continuation.Token())
+			block2, err := continuation.GetOptionUint32(message.Block2)
+			require.NoError(t, err)
+			require.Equal(t, uint32(1), block2)
+
+			_, ok := cc.midHandlerContainer.Load(continuation.MessageID())
+			require.True(t, ok, "the sent continuation must be registered for ACK cleanup")
+			ack := cc.AcquireMessage(context.Background())
+			ack.SetType(message.Acknowledgement)
+			ack.SetCode(codes.Empty)
+			ack.SetMessageID(continuation.MessageID())
+			require.False(t, cc.handleSpecialMessages(ack))
+			cc.ReleaseMessage(ack)
+			_, ok = cc.midHandlerContainer.Load(continuation.MessageID())
+			require.False(t, ok)
+		})
+	}
+}
+
+func mustMarshal(t *testing.T, msg *pool.Message) []byte {
+	t.Helper()
+	wire, err := msg.MarshalWithEncoder(coder.DefaultCoder)
+	require.NoError(t, err)
+	return wire
+}
+
 func TestClaimedConfirmableResponseStillAcknowledged(t *testing.T) {
 	session := newRecordingSession()
 	cfg := DefaultConfig
@@ -327,8 +407,11 @@ func TestClaimedConfirmableResponseStillAcknowledged(t *testing.T) {
 	defer func() { require.NoError(t, cc.Close()) }()
 	token := message.Token{0xaa}
 	called := false
-	cc.tokenHandlerContainer.Store(token.Hash(), func(*responsewriter.ResponseWriter[*Conn], *pool.Message) {
+	cc.tokenHandlerContainer.Store(token.Hash(), func(w *responsewriter.ResponseWriter[*Conn], _ *pool.Message) {
 		called = true
+		require.NoError(t, w.SetResponse(codes.NotFound, message.TextPlain, bytes.NewReader([]byte("handler payload"))))
+		w.Message().SetObserve(7)
+		w.Message().SetOptionBytes(message.ETag, []byte{0x12, 0x34})
 	})
 	req := cc.AcquireMessage(context.Background())
 	req.SetType(message.Confirmable)
@@ -338,7 +421,14 @@ func TestClaimedConfirmableResponseStillAcknowledged(t *testing.T) {
 	cc.ProcessReceivedMessageWithHandler(req, cc.handleReq)
 	require.True(t, called)
 	require.Equal(t, 1, session.writtenCount())
-	wire, err := session.lastWritten().MarshalWithEncoder(coder.DefaultCoder)
+	ack := session.lastWritten()
+	require.Equal(t, codes.Empty, ack.Code())
+	require.Equal(t, message.Acknowledgement, ack.Type())
+	require.Equal(t, int32(0x1234), ack.MessageID())
+	require.Empty(t, ack.Token())
+	require.Empty(t, ack.Options())
+	require.Nil(t, ack.Body())
+	wire, err := ack.MarshalWithEncoder(coder.DefaultCoder)
 	require.NoError(t, err)
 	require.Equal(t, []byte{0x60, 0x00, 0x12, 0x34}, wire)
 }
