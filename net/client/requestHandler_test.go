@@ -1,7 +1,9 @@
 package client
 
 import (
+	"bytes"
 	"context"
+	"io"
 	"testing"
 
 	"github.com/plgd-dev/go-coap/v3/message"
@@ -84,9 +86,14 @@ func TestRegisterRequestHandlerClonesResponseForAcquiringClient(t *testing.T) {
 	require.True(t, loaded)
 	cc := &requestHandlerClient{pool: pool.New(16, 2048)}
 	original := cc.AcquireMessage(context.Background())
+	originalBody := []byte("response payload")
+	originalETag := []byte{0x12, 0x34, 0x56}
 	original.SetCode(codes.Content)
 	original.SetToken(message.Token{1})
 	original.SetObserve(2)
+	original.SetSequence(42)
+	original.SetOptionBytes(message.ETag, originalETag)
+	original.SetBody(bytes.NewReader(originalBody))
 	writer := responsewriter.New(cc.AcquireMessage(context.Background()), cc)
 	defer cc.ReleaseMessage(writer.Message())
 
@@ -97,13 +104,24 @@ func TestRegisterRequestHandlerClonesResponseForAcquiringClient(t *testing.T) {
 	require.False(t, original.IsHijacked(), "the receive loop must keep ownership of the original")
 	require.Equal(t, original.Code(), cloned.Code())
 	require.Equal(t, original.Token(), cloned.Token())
+	require.Equal(t, uint64(42), cloned.Sequence())
 	require.Equal(t, uint32(2), func() uint32 {
 		observe, observeErr := cloned.Observe()
 		require.NoError(t, observeErr)
 		return observe
 	}())
+	originalETagValue, err := original.GetOptionBytes(message.ETag)
+	require.NoError(t, err)
+	copy(originalBody, []byte("overwritten data"))
+	copy(originalETagValue, []byte{0xff, 0xff, 0xff})
 	require.NoError(t, remove(nil))
 	cc.ReleaseMessage(original)
+	clonedBody, err := io.ReadAll(cloned.Body())
+	require.NoError(t, err)
+	require.Equal(t, []byte("response payload"), clonedBody)
+	clonedETag, err := cloned.GetOptionBytes(message.ETag)
+	require.NoError(t, err)
+	require.Equal(t, []byte{0x12, 0x34, 0x56}, clonedETag)
 }
 
 func TestRegisterRequestHandlerLateResponse(t *testing.T) {

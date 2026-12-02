@@ -243,7 +243,6 @@ func New[C Client](
 	}
 	return &BlockWise[C]{
 		cc:                               cc,
-		debug:                            func(string, ...any) {},
 		receivingMessagesCache:           cache.NewCache[uint64, *messageGuard](),
 		receivingMessagesCacheMaxEntries: atomic.NewInt64(DefaultReceivingMessagesCacheMaxEntries),
 		sendingMessagesCache:             cache.NewCache[uint64, *sendingMessage](),
@@ -256,9 +255,6 @@ func New[C Client](
 
 // SetDebug enables protocol diagnostics for BlockWise processing.
 func (b *BlockWise[C]) SetDebug(debug func(format string, args ...any)) {
-	if debug == nil {
-		debug = func(string, ...any) {}
-	}
 	b.debug = debug
 }
 
@@ -861,7 +857,9 @@ func (b *BlockWise[C]) HandleWithResult(w *responsewriter.ResponseWriter[C], r *
 
 func (b *BlockWise[C]) handleIncomingMessage(w *responsewriter.ResponseWriter[C], r *pool.Message, maxSZX SZX, maxMessageSize uint32, remoteAddr net.Addr, exchangeKey uint64, next func(w *responsewriter.ResponseWriter[C], r *pool.Message)) bool {
 	matchedResponse, err := b.handleReceivedMessage(w, r, maxSZX, maxMessageSize, remoteAddr, exchangeKey, next)
-	b.debugf("blockwise: incoming result matched=%t code=%v mid=%d token=%x exchange=%x err=%v", matchedResponse, r.Code(), r.MessageID(), r.Token(), exchangeKey, err)
+	if b.debug != nil {
+		b.debugf("blockwise: incoming result matched=%t code=%v mid=%d token=%x exchange=%x err=%v", matchedResponse, r.Code(), r.MessageID(), r.Token(), exchangeKey, err)
+	}
 	if err != nil {
 		if isUnpairedConfirmableResponse(r, err) {
 			next(w, r)
@@ -1498,7 +1496,9 @@ func (b *BlockWise[C]) processReceivedBlock(w *responsewriter.ResponseWriter[C],
 		defer b.cc.ReleaseMessage(sentRequest)
 	}
 	matchedRequest := sentRequest != nil
-	b.debugf("blockwise: process block=%v block_type=%v num=%d more=%t matched_request=%t code=%v token=%x", r.MessageID(), block.blockType, block.num, block.more, matchedRequest, r.Code(), r.Token())
+	if b.debug != nil {
+		b.debugf("blockwise: process block=%v block_type=%v num=%d more=%t matched_request=%t code=%v token=%x", r.MessageID(), block.blockType, block.num, block.more, matchedRequest, r.Code(), r.Token())
+	}
 	validUntil := b.getValidUntil(sentRequest)
 	if block.blockType == message.Block2 && sentRequest == nil {
 		return false, errNoPairedRequest
@@ -1728,7 +1728,9 @@ func (b *BlockWise[C]) appendReceivedBlock(w *responsewriter.ResponseWriter[C], 
 	if err != nil {
 		return fmt.Errorf("cannot seek to start of cachedReceivedMessage request: %w", err)
 	}
-	b.debugf("blockwise: reassembly complete block_type=%v code=%v mid=%d token=%x payload_size=%d", block.blockType, cachedReceivedMessage.Code(), r.MessageID(), block.token, payloadSize)
+	if b.debug != nil {
+		b.debugf("blockwise: reassembly complete block_type=%v code=%v mid=%d token=%x payload_size=%d", block.blockType, cachedReceivedMessage.Code(), r.MessageID(), block.token, payloadSize)
+	}
 	next(w, cachedReceivedMessage)
 	return nil
 }

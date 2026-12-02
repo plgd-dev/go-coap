@@ -133,8 +133,10 @@ func TestPoolAcquireClearsTransientState(t *testing.T) {
 		msg := p.AcquireMessage(context.Background())
 		require.False(t, msg.IsHijacked(), "a recycled message must not retain its previous owner's hijack")
 		require.False(t, msg.MatchedByMessageID(), "a recycled message must not retain its previous MID match")
+		require.Zero(t, msg.Sequence(), "a recycled message must not retain its previous sequence")
 		msg.Hijack()
 		msg.SetMatchedByMessageID(true)
+		msg.SetSequence(uint64(i + 1))
 		p.ReleaseMessage(msg)
 	}
 }

@@ -80,7 +80,9 @@ func (h *Handler[C]) HandleNotificationOrNext(w *responsewriter.ResponseWriter[C
 			return true
 		}
 	}
-	h.debugf("observation: unmatched notification code=%v mid=%d token=%x; forwarding to next handler", r.Code(), r.MessageID(), r.Token())
+	if h.debug != nil {
+		h.debugf("observation: unmatched notification code=%v mid=%d token=%x; forwarding to next handler", r.Code(), r.MessageID(), r.Token())
+	}
 	h.next(w, r)
 	return false
 }
@@ -89,10 +91,14 @@ func (h *Handler[C]) HandleNotificationOrNext(w *responsewriter.ResponseWriter[C
 func (h *Handler[C]) HandleNotification(r *pool.Message) bool {
 	if o, ok := h.observations.Load(r.Token().Hash()); ok {
 		matched := o.handleNotification(r)
-		h.debugf("observation: notification matched=%t code=%v mid=%d token=%x", matched, r.Code(), r.MessageID(), r.Token())
+		if h.debug != nil {
+			h.debugf("observation: notification matched=%t code=%v mid=%d token=%x", matched, r.Code(), r.MessageID(), r.Token())
+		}
 		return matched
 	}
-	h.debugf("observation: unknown token code=%v mid=%d token=%x", r.Code(), r.MessageID(), r.Token())
+	if h.debug != nil {
+		h.debugf("observation: unknown token code=%v mid=%d token=%x", r.Code(), r.MessageID(), r.Token())
+	}
 	return false
 }
 
@@ -102,9 +108,6 @@ func (h *Handler[C]) client() C {
 
 // SetDebug enables protocol diagnostics for observation matching.
 func (h *Handler[C]) SetDebug(debug func(format string, args ...any)) {
-	if debug == nil {
-		debug = func(string, ...any) {}
-	}
 	h.debug = debug
 }
 
@@ -211,7 +214,6 @@ func NewHandler[C Client](cc C, next HandlerFunc[C], do DoFunc) *Handler[C] {
 		observations: coapSync.NewMap[uint64, *Observation[C]](),
 		next:         next,
 		do:           do,
-		debug:        func(string, ...any) {},
 	}
 }
 
@@ -287,7 +289,15 @@ func (o *Observation[C]) handle(r *pool.Message) bool {
 		}
 		o.respObservationChan = nil
 	}
-	if o.wantBeNotified(r) {
+	notify := o.wantBeNotified(r)
+	if o.observationHandler.debug != nil {
+		observeValue, observeErr := r.Observe()
+		if observeErr != nil {
+			observeValue = 0
+		}
+		o.observationHandler.debugf("observation: callback accepted=%t code=%v mid=%d token=%x observe=%v", notify, r.Code(), r.MessageID(), r.Token(), observeValue)
+	}
+	if notify {
 		o.observeFunc(r)
 	}
 	return !hasObserve && !unprotectedProcessingError

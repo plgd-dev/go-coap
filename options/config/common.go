@@ -48,7 +48,6 @@ func NewCommon[C responsewriter.Client]() Common[C] {
 	return Common[C]{
 		Ctx:            context.Background(),
 		MaxMessageSize: 64 * 1024,
-		Debug:          func(string, ...any) {},
 		OSCOREOuterBlockwiseMaxReassembledPayloadSize: oscore.MaxUnfragmentedSize,
 		Errors: func(err error) {
 			fmt.Println(err)

@@ -158,6 +158,7 @@ func (r *Message) Reset() {
 	r.isModified = false
 	r.controlMessage = nil
 	r.matchedByMessageID = false
+	r.sequence = 0
 	if cap(r.bufferMarshal) > 1024 {
 		r.bufferMarshal = make([]byte, 256)
 	}
@@ -711,6 +712,7 @@ func (r *Message) Clone(msg *Message) error {
 	msg.SetType(r.Type())
 	msg.SetMessageID(r.MessageID())
 	msg.SetControlMessage(r.ControlMessage())
+	msg.SetSequence(r.Sequence())
 
 	if r.Body() == nil {
 		return nil

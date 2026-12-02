@@ -602,7 +602,7 @@ func newConn(session Session, cfg *Config, cfgOpts ConnOptions) *Conn {
 	}
 	cc.blockWise = cfgOpts.createBlockWise(&cc)
 	if cc.blockWise != nil {
-		cc.blockWise.SetDebug(cc.debugf)
+		cc.blockWise.SetDebug(cc.debug)
 	}
 	return &cc
 }
@@ -629,7 +629,7 @@ func (cc *Conn) initializeBlockwise() {
 func (cc *Conn) initializeQBlockwise(cfg *Config) {
 	limitParallelRequests := limitparallelrequests.New(cfg.LimitClientParallelRequests, cfg.LimitClientEndpointParallelRequests, cc.do, cc.doObserve)
 	cc.observationHandler = observation.NewHandler(cc, cfg.Handler, limitParallelRequests.Do)
-	cc.observationHandler.SetDebug(cc.debugf)
+	cc.observationHandler.SetDebug(cc.debug)
 	cc.Client = client.New(cc, cc.observationHandler, cfg.GetToken, limitParallelRequests)
 	if cc.processReceivedMessage == nil {
 		cc.processReceivedMessage = processReceivedMessage
@@ -1428,37 +1428,53 @@ func (cc *Conn) handleQDiscovery(w *responsewriter.ResponseWriter[*Conn], probeS
 }
 
 func (cc *Conn) handleResponse(rw *responsewriter.ResponseWriter[*Conn], rm *pool.Message) bool {
-	if cc.oscoreOuterBlockwise && cc.oscoreProcessor != nil && !isOSCOREResponseAlreadyProcessed(rm) &&
-		(rm.HasOption(message.OSCORE) || cc.requiresOSCOREResponse(rm.Token())) {
-		if err := cc.unprotectIncomingResponse(rm); err != nil {
-			// An unauthenticated response is treated as unmatched rather than
-			// accepted as a request/Observe response; unmatched-CON handling
-			// rejects it with RST as required by RFC 7252 §5.3.2.
-			cc.errors(fmt.Errorf("cannot unprotect reassembled OSCORE response: %w", err))
-			return false
-		}
+	if !cc.unprotectIncomingOSCOREResponse(rm) {
+		return false
 	}
 	isResponse := codes.IsResponseClassCode(rm.Code())
 	if isResponse && len(rm.Token()) == 0 {
 		if h, ok := cc.tokenlessHandler.Load(true); ok {
-			cc.debugf("udp receive: response matched tokenless handler: code=%v type=%v mid=%d", rm.Code(), rm.Type(), rm.MessageID())
+			if cc.debug != nil {
+				cc.debugf("udp receive: response matched tokenless handler: code=%v type=%v mid=%d", rm.Code(), rm.Type(), rm.MessageID())
+			}
 			h(rw, rm)
 			return true
 		}
 	}
 	if isResponse {
 		if h, ok := cc.tokenHandlerContainer.LoadAndDelete(rm.Token().Hash()); ok {
-			cc.debugf("udp receive: response matched token handler: code=%v type=%v mid=%d token=%x", rm.Code(), rm.Type(), rm.MessageID(), rm.Token())
+			if cc.debug != nil {
+				cc.debugf("udp receive: response matched token handler: code=%v type=%v mid=%d token=%x", rm.Code(), rm.Type(), rm.MessageID(), rm.Token())
+			}
 			h(rw, rm)
 			return true
 		}
 		// Only an active observation may claim a response not matched by a request handler.
 		matched := cc.observationHandler.HandleNotification(rm)
-		cc.debugf("udp receive: response observation match=%t: code=%v type=%v mid=%d token=%x", matched, rm.Code(), rm.Type(), rm.MessageID(), rm.Token())
+		if cc.debug != nil {
+			cc.debugf("udp receive: response observation match=%t: code=%v type=%v mid=%d token=%x", matched, rm.Code(), rm.Type(), rm.MessageID(), rm.Token())
+		}
 		return matched
 	}
-	cc.debugf("udp receive: request: code=%v type=%v mid=%d token=%x", rm.Code(), rm.Type(), rm.MessageID(), rm.Token())
+	if cc.debug != nil {
+		cc.debugf("udp receive: request: code=%v type=%v mid=%d token=%x", rm.Code(), rm.Type(), rm.MessageID(), rm.Token())
+	}
 	return cc.observationHandler.HandleNotificationOrNext(rw, rm)
+}
+
+func (cc *Conn) unprotectIncomingOSCOREResponse(rm *pool.Message) bool {
+	if !cc.oscoreOuterBlockwise || cc.oscoreProcessor == nil || isOSCOREResponseAlreadyProcessed(rm) ||
+		(!rm.HasOption(message.OSCORE) && !cc.requiresOSCOREResponse(rm.Token())) {
+		return true
+	}
+	if err := cc.unprotectIncomingResponse(rm); err != nil {
+		// An unauthenticated response is treated as unmatched rather than
+		// accepted as a request/Observe response; unmatched-CON handling
+		// rejects it with RST as required by RFC 7252 §5.3.2.
+		cc.errors(fmt.Errorf("cannot unprotect reassembled OSCORE response: %w", err))
+		return false
+	}
+	return true
 }
 
 func (cc *Conn) handleBlockwise(w *responsewriter.ResponseWriter[*Conn], m *pool.Message, next HandlerFunc) (handled, responseHandled bool) {
@@ -1475,7 +1491,9 @@ func (cc *Conn) handleBlockwise(w *responsewriter.ResponseWriter[*Conn], m *pool
 	}
 	next = cc.outerBlockwiseRequestHandler(m, next)
 	responseHandled = cc.blockWise.HandleWithResult(w, m, maxSZX, cc.session.MaxMessageSize(), cc.RemoteAddr(), next)
-	cc.debugf("udp blockwise: handled=true response_matched=%t code=%v type=%v mid=%d token=%x", responseHandled, m.Code(), m.Type(), m.MessageID(), m.Token())
+	if cc.debug != nil {
+		cc.debugf("udp blockwise: handled=true response_matched=%t code=%v type=%v mid=%d token=%x", responseHandled, m.Code(), m.Type(), m.MessageID(), m.Token())
+	}
 	return true, responseHandled
 }
 
@@ -1706,7 +1724,9 @@ func (cc *Conn) processResponse(ctx responseContext, w *responsewriter.ResponseW
 		return cc.processRequestClassResponse(ctx, w)
 	}
 	if !ctx.reqIsRequest && ctx.responseHandled {
-		cc.debugf("udp response: matched response disposition: req_type=%v mid=%d output_code=%v modified=%t", ctx.reqType, ctx.reqMessageID, w.Message().Code(), w.Message().IsModified())
+		if cc.debug != nil {
+			cc.debugf("udp response: matched response disposition: req_type=%v mid=%d output_code=%v modified=%t", ctx.reqType, ctx.reqMessageID, w.Message().Code(), w.Message().IsModified())
+		}
 		if w.Message().IsModified() && w.Message().Type() == message.Reset {
 			return cc.processPongOrResetResponse(ctx.reqType, ctx.reqMessageID, w)
 		}
@@ -1718,7 +1738,9 @@ func (cc *Conn) processResponse(ctx responseContext, w *responsewriter.ResponseW
 		return nil
 	}
 	if shouldRejectResponseToNonRequest(ctx.reqIsRequest, ctx.responseHandled, w) {
-		cc.debugf("udp response: reject unmatched: req_type=%v mid=%d response_handled=%t output_code=%v modified=%t", ctx.reqType, ctx.reqMessageID, ctx.responseHandled, w.Message().Code(), w.Message().IsModified())
+		if cc.debug != nil {
+			cc.debugf("udp response: reject unmatched: req_type=%v mid=%d response_handled=%t output_code=%v modified=%t", ctx.reqType, ctx.reqMessageID, ctx.responseHandled, w.Message().Code(), w.Message().IsModified())
+		}
 		rejectResponseToNonRequest(ctx.reqType, ctx.reqMessageID, w)
 		return nil
 	}
@@ -1751,7 +1773,9 @@ func (cc *Conn) processRequestClassResponse(ctx responseContext, w *responsewrit
 		return nil
 	}
 	if !ctx.responseHandled {
-		cc.debugf("udp response: no match, dropping/rejecting: req_type=%v mid=%d code=%v", ctx.reqType, ctx.reqMessageID, w.Message().Code())
+		if cc.debug != nil {
+			cc.debugf("udp response: no match, dropping/rejecting: req_type=%v mid=%d code=%v", ctx.reqType, ctx.reqMessageID, w.Message().Code())
+		}
 		rejectResponseToNonRequest(ctx.reqType, ctx.reqMessageID, w)
 		return nil
 	}
@@ -1895,7 +1919,9 @@ func (cc *Conn) handleReq(w *responsewriter.ResponseWriter[*Conn], req *pool.Mes
 	reqType := req.Type()
 	reqIsRequest := isRequestClassCode(req.Code())
 	reqMessageID := req.MessageID()
-	cc.debugf("udp receive: dispatch: code=%v type=%v mid=%d token=%x matched_mid=%t", req.Code(), req.Type(), reqMid, req.Token(), matchedMessageID)
+	if cc.debug != nil {
+		cc.debugf("udp receive: dispatch: code=%v type=%v mid=%d token=%x matched_mid=%t", req.Code(), req.Type(), reqMid, req.Token(), matchedMessageID)
+	}
 	qResponse := req.HasOption(message.QBlock1) || req.HasOption(message.QBlock2)
 	cacheResponse := !hasOSCORERequestContext(req)
 	responseHandled := cc.handle(w, req) || matchedMessageID
