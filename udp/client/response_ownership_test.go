@@ -134,7 +134,7 @@ func TestBlock2ResponseFromWrongEndpointCannotMatchTokenHandler(t *testing.T) {
 	require.Equal(t, []byte{0x70, 0x00, 0x45, 0x67}, wire, "wrong-endpoint CON Block2 response must receive an Empty RST")
 }
 
-func TestWriteMessageBlock2ResponseUsesCustomTokenHandlerWithoutBlockwisePair(t *testing.T) {
+func TestWriteMessageBlock2ResponseWithoutBlockwisePairCannotMatchTokenHandler(t *testing.T) {
 	session := newRecordingSession()
 	cfg := DefaultConfig
 	cfg.BlockwiseEnable = true
@@ -184,12 +184,44 @@ func TestWriteMessageBlock2ResponseUsesCustomTokenHandlerWithoutBlockwisePair(t 
 	incoming.SetOptionUint32(message.Block2, block)
 	cc.ProcessReceivedMessageWithHandler(incoming, cc.handleReq)
 
-	require.True(t, handlerCalled,
-		"a custom token handler should receive a Block2 response when BlockWise has no tracked request")
-	require.Equal(t, 2, session.writtenCount(), "the delivered CON response should be acknowledged")
+	require.False(t, handlerCalled,
+		"a token handler must not claim a Block2 response without a tracked request")
+	require.Equal(t, 2, session.writtenCount(), "the unmatched CON response should receive an Empty RST")
 	wire, err := session.lastWritten().MarshalWithEncoder(coder.DefaultCoder)
 	require.NoError(t, err)
-	require.Equal(t, []byte{0x60, 0x00, 0x45, 0x68}, wire)
+	require.Equal(t, []byte{0x70, 0x00, 0x45, 0x68}, wire)
+}
+
+func TestUnpairedBlock2ResponseCanBeClaimedByUnmatchedResponseHandler(t *testing.T) {
+	session := newRecordingSession()
+	cfg := DefaultConfig
+	cfg.BlockwiseEnable = true
+	cfg.Errors = func(err error) { t.Error(err) }
+	handlerCalled := false
+	cfg.UnmatchedResponseHandler = func(*responsewriter.ResponseWriter[*Conn], *pool.Message) bool {
+		handlerCalled = true
+		return true
+	}
+	cc := NewConnWithOpts(session, &cfg, WithBlockWise(func(cc *Conn) *blockwise.BlockWise[*Conn] {
+		return blockwise.New(cc, time.Minute, func(err error) { t.Error(err) }, nil)
+	}))
+	defer func() { require.NoError(t, cc.Close()) }()
+
+	incoming := cc.AcquireMessage(context.Background())
+	incoming.SetCode(codes.Content)
+	incoming.SetType(message.Confirmable)
+	incoming.SetMessageID(0x4569)
+	incoming.SetToken([]byte("multicast"))
+	block, err := blockwise.EncodeBlockOption(blockwise.SZX16, 0, false)
+	require.NoError(t, err)
+	incoming.SetOptionUint32(message.Block2, block)
+	cc.ProcessReceivedMessageWithHandler(incoming, cc.handleReq)
+
+	require.True(t, handlerCalled, "the unmatched-response handler must still see unpaired Block2 responses")
+	require.Equal(t, 1, session.writtenCount())
+	wire, err := session.lastWritten().MarshalWithEncoder(coder.DefaultCoder)
+	require.NoError(t, err)
+	require.Equal(t, []byte{0x60, 0x00, 0x45, 0x69}, wire, "a claimed CON response should receive an Empty ACK")
 }
 
 func TestBlock2ResponseFromWrongEndpointCannotMatchObservation(t *testing.T) {

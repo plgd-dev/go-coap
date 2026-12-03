@@ -949,7 +949,7 @@ func (b *BlockWise[C]) handleIncomingMessage(
 	}
 	if err != nil {
 		if ctx.unpairedResponse != nil && isUnpairedBlock2ResponseSnapshot(received, err) {
-			ctx.unpairedResponse(w, r, !errors.Is(err, errBlock2PeerEndpointMismatch))
+			ctx.unpairedResponse(w, r, false)
 			return false
 		}
 		if isUnpairedConfirmableResponseSnapshot(received, err) {

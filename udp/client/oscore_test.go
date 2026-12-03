@@ -1165,16 +1165,17 @@ func TestOSCOREUnmatchedBlock2ResponseDoesNotUnprotectTwice(t *testing.T) {
 	require.True(t, response.HasOption(message.Block2))
 
 	var delivered atomic.Int32
-	cc.tokenHandlerContainer.Store(request.Token().Hash(), func(_ *responsewriter.ResponseWriter[*Conn], got *pool.Message) {
+	cc.unmatchedResponseHandler = func(_ *responsewriter.ResponseWriter[*Conn], got *pool.Message) bool {
 		require.True(t, isOSCOREResponseAlreadyProcessed(got),
-			"the unpaired Block2 dispatch must preserve the already-unprotected marker")
+			"the unmatched Block2 dispatch must preserve the already-unprotected marker")
 		require.False(t, got.HasOption(message.OSCORE))
 		require.True(t, got.HasOption(message.Block2))
 		delivered.Add(1)
-	})
+		return true
+	}
 	cc.ProcessReceivedMessageWithHandler(response, cc.handleReq)
 	require.EqualValues(t, 1, delivered.Load(),
-		"the Block2 response rejected by BlockWise should be delivered without a second OSCORE unprotect")
+		"the unmatched-response handler should receive it without a second OSCORE unprotect")
 }
 
 func TestOSCOREOuterBlockwiseProxyWithoutProcessorDoesNotPanic(t *testing.T) {

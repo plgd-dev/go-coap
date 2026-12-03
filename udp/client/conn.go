@@ -1449,7 +1449,6 @@ func (cc *Conn) handleResponseClass(rw *responsewriter.ResponseWriter[*Conn], rm
 func (cc *Conn) handleUnpairedBlock2Response(
 	rw *responsewriter.ResponseWriter[*Conn],
 	rm *pool.Message,
-	allowTokenHandler bool,
 ) bool {
 	if !cc.unprotectIncomingOSCOREResponse(rm) {
 		return false
@@ -1457,12 +1456,13 @@ func (cc *Conn) handleUnpairedBlock2Response(
 	if !codes.IsResponseClassCode(rm.Code()) {
 		return cc.observationHandler.HandleNotificationOrNext(rw, rm)
 	}
-	// A CON Block2 response without BlockWise request state is delivered to its
-	// explicitly registered token handler and acknowledged. If BlockWise found a
-	// tracked request for another peer, reject it with RST instead of token-matching.
-	// This can reject legitimate traffic when a proxy changes the response source;
-	// see docs/kubernetes/kubernetes.md for the endpoint-matching constraints.
-	return cc.handleResponseClassWithRequestHandlers(rw, rm, allowTokenHandler, true)
+	if len(rm.Token()) == 0 && cc.handleTokenlessResponse(rw, rm) {
+		return true
+	}
+	// A Block2 response without a matching tracked request must not be claimed by
+	// a token handler alone. Keep peer-validated Observe and explicit unmatched
+	// response handling available for notifications and multicast.
+	return cc.handleUnmatchedResponse(rw, rm, true, true)
 }
 
 func (cc *Conn) handleResponseClassWithRequestHandlers(
@@ -1565,8 +1565,8 @@ func (cc *Conn) handleBlockwise(w *responsewriter.ResponseWriter[*Conn], m *pool
 	unpairedResponseHandled := false
 	blockwiseResponseHandled := cc.blockWise.HandleWithResultAndUnpairedResponse(
 		w, m, maxSZX, cc.session.MaxMessageSize(), cc.RemoteAddr(), next,
-		func(w *responsewriter.ResponseWriter[*Conn], m *pool.Message, allowTokenHandler bool) {
-			unpairedResponseHandled = cc.handleUnpairedBlock2Response(w, m, allowTokenHandler)
+		func(w *responsewriter.ResponseWriter[*Conn], m *pool.Message, _ bool) {
+			unpairedResponseHandled = cc.handleUnpairedBlock2Response(w, m)
 		},
 	)
 	responseHandled = blockwiseResponseHandled || unpairedResponseHandled
