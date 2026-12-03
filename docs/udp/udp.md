@@ -104,7 +104,9 @@ co, err := udp.Dial("localhost:5688",
 Block2 responses without a matching tracked blockwise request are not passed to
 token-based or tokenless request handlers. They can be handled only by a
 peer-validated Observe registration or `UnmatchedResponseHandler`. Otherwise, a
-Confirmable response receives an Empty RST.
+Confirmable response receives an Empty RST. Observe peer validation fails
+closed: if the observation has no recorded peer endpoint, a notification from
+an unpaired Block2 response is not accepted.
 
 The default handlers reject unclaimed Confirmable responses, including
 notifications for unknown tokens, with an empty Reset. Custom handlers can

@@ -31,6 +31,8 @@ An unpaired Block2 response is not delivered to a token-based or tokenless
 request handler, even when there is no conflicting tracked request. It may be
 handled by a peer-validated Observe registration or an explicitly configured
 `UnmatchedResponseHandler`; otherwise, a Confirmable response is reset.
+For the general unmatched Block2 and Observe behavior, see the
+[UDP guide](../udp/udp.md).
 
 ## When can the endpoint differ?
 

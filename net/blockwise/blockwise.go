@@ -869,7 +869,7 @@ func (b *BlockWise[C]) HandleWithResultAndUnpairedResponse(
 	maxSZX SZX,
 	maxMessageSize uint32,
 	remoteAddr net.Addr,
-	next func(w *responsewriter.ResponseWriter[C], r *pool.Message),
+	next,
 	unpairedResponse func(w *responsewriter.ResponseWriter[C], r *pool.Message),
 ) bool {
 	received := snapshotReceivedMessage(r)

@@ -141,6 +141,59 @@ func TestGetSentRequestReturnsOwnedCopies(t *testing.T) {
 	require.NotNil(t, request.Body())
 }
 
+func TestDoRemovesSendingCacheEntryOnEveryReturnPath(t *testing.T) {
+	requestErr := errors.New("request failed")
+	tests := []struct {
+		name        string
+		cancel      bool
+		callbackErr error
+		wantErr     error
+	}{
+		{name: "success"},
+		{name: "callback error", callbackErr: requestErr, wantErr: requestErr},
+		{name: "canceled context", cancel: true, wantErr: context.Canceled},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			cc := newTestClient()
+			bw := New(cc, time.Minute, func(err error) { t.Error(err) }, nil)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			if test.cancel {
+				cancel()
+			}
+
+			token := message.Token("do-cache-cleanup-" + test.name)
+			request := cc.AcquireMessage(ctx)
+			defer cc.ReleaseMessage(request)
+			request.SetCode(codes.GET)
+			request.SetToken(token)
+
+			response, err := bw.Do(request, SZX1024, 65535, nil,
+				func(*pool.Message) (*pool.Message, error) {
+					if test.cancel {
+						return nil, ctx.Err()
+					}
+					if test.callbackErr != nil {
+						return nil, test.callbackErr
+					}
+					result := cc.AcquireMessage(ctx)
+					result.SetCode(codes.Content)
+					return result, nil
+				})
+			if test.wantErr != nil {
+				require.ErrorIs(t, err, test.wantErr)
+			} else {
+				require.NoError(t, err)
+				require.NotNil(t, response)
+				cc.ReleaseMessage(response)
+			}
+			require.Nil(t, bw.sendingMessagesCache.Load(token.Hash()),
+				"Do must remove its tracked request after returning")
+		})
+	}
+}
+
 func TestHandleWithResultDoesNotMatchRemovedTransfer(t *testing.T) {
 	cc := newTestClient()
 	bw := New(cc, time.Minute, func(err error) { t.Error(err) }, nil)
