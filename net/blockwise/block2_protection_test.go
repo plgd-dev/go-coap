@@ -98,7 +98,7 @@ func (b *block1Receiver) getWithRequestInfoAndObserve(
 // is only continued by requests authenticated under the same OSCORE identity,
 // like the Block1 transfers guarded by ErrBlock1TransferIdentityMismatch.
 func TestBlock2ContinuationKeepsOSCOREIdentity(t *testing.T) {
-	clientA := oscore.RequestInfo{Protected: true, RecipientID: []byte("client-a")}
+	clientA := oscore.RequestInfo{Protected: true, RecipientID: []byte(testClientARecipientID)}
 	clientB := oscore.RequestInfo{Protected: true, RecipientID: []byte("client-b")}
 	clientAContextA := oscore.RequestInfo{
 		Protected: true, RecipientID: []byte("client"), IDContext: []byte("context-a"), IDContextSet: true,
@@ -196,7 +196,7 @@ func TestWriteMessageBlock2ContinuationUsesRequestInfoIdentity(t *testing.T) {
 	responseToken := message.Token{0x71}
 	const responseSize = 2 * testBlock1Size
 	info := oscore.RequestInfo{
-		Protected: true, RecipientID: []byte("client-a"),
+		Protected: true, RecipientID: []byte(testClientARecipientID),
 		IDContext: []byte("context-a"), IDContextSet: true,
 	}
 	response := r.cc.AcquireMessage(t.Context())
@@ -209,6 +209,7 @@ func TestWriteMessageBlock2ContinuationUsesRequestInfoIdentity(t *testing.T) {
 	var firstBlock []byte
 	require.NoError(t, r.bw.WriteMessage(response, SZX1024, 64*1024, r.remote,
 		func(msg *pool.Message) error {
+			defer r.cc.ReleaseMessage(msg)
 			require.Equal(t, codes.Content, msg.Code())
 			require.Equal(t, responseToken, msg.Token())
 			value, getErr := msg.GetOptionUint32(message.Block2)
@@ -270,11 +271,11 @@ func TestWriteMessageBlock2ContinuationRegeneratesForDifferentRequestInfoIdentit
 	responseToken := message.Token{0x72}
 	const responseSize = 2 * testBlock1Size
 	clientA := oscore.RequestInfo{
-		Protected: true, RecipientID: []byte("client-a"),
+		Protected: true, RecipientID: []byte(testClientARecipientID),
 		IDContext: []byte("context-a"), IDContextSet: true,
 	}
 	clientB := oscore.RequestInfo{
-		Protected: true, RecipientID: []byte("client-a"),
+		Protected: true, RecipientID: []byte(testClientARecipientID),
 		IDContext: []byte("context-b"), IDContextSet: true,
 	}
 	response := r.cc.AcquireMessage(t.Context())
@@ -317,7 +318,7 @@ func TestWriteMessageObserveNotificationIsNotRetainedAsBlock2Transfer(t *testing
 	r := newBlock1Receiver(t, time.Minute)
 	responseToken := message.Token{0x73}
 	const responseSize = 2 * testBlock1Size
-	clientA := oscore.RequestInfo{Protected: true, RecipientID: []byte("client-a")}
+	clientA := oscore.RequestInfo{Protected: true, RecipientID: []byte(testClientARecipientID)}
 	notification := r.cc.AcquireMessage(t.Context())
 	defer r.cc.ReleaseMessage(notification)
 	notification.SetCode(codes.Content)
@@ -349,7 +350,7 @@ func TestWriteMessageObserveNotificationIsNotRetainedAsBlock2Transfer(t *testing
 func TestGetSendingMessageCodeRejectsMismatchedIdentity(t *testing.T) {
 	cc := newTestClient()
 	bw := New(cc, time.Minute, func(error) {}, nil)
-	clientA := oscore.RequestInfo{Protected: true, RecipientID: []byte("client-a")}
+	clientA := oscore.RequestInfo{Protected: true, RecipientID: []byte(testClientARecipientID)}
 	clientB := oscore.RequestInfo{Protected: true, RecipientID: []byte("client-b")}
 	requestA := requestWithInfo(t, cc, message.Token{0x74}, &clientA)
 	defer cc.ReleaseMessage(requestA)
@@ -478,7 +479,7 @@ func TestBlock2ConcurrentTransfersRemainScopedToOSCOREIdentity(t *testing.T) {
 	cc := newTestClient()
 	bw := New(cc, time.Minute, func(error) {}, nil)
 	remote := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5683}
-	clientA := oscore.RequestInfo{Protected: true, RecipientID: []byte("client-a")}
+	clientA := oscore.RequestInfo{Protected: true, RecipientID: []byte(testClientARecipientID)}
 	clientB := oscore.RequestInfo{Protected: true, RecipientID: []byte(clientBRecipientID)}
 	var handlerCalls int
 	handlerCallsByIdentity := make(map[string]int)
@@ -544,7 +545,7 @@ func TestBlock2ConcurrentInitialResponsesDoNotReplaceAnotherIdentity(t *testing.
 	bw := New(cc, time.Minute, func(error) {}, nil)
 	remote := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5683}
 	identities := []oscore.RequestInfo{
-		{Protected: true, RecipientID: []byte("client-a")},
+		{Protected: true, RecipientID: []byte(testClientARecipientID)},
 		{Protected: true, RecipientID: []byte(clientBRecipientID)},
 	}
 	entered := make(chan struct{}, len(identities))
@@ -650,7 +651,7 @@ func TestBlock2FetchObserveContinuationRejectsDifferentIdentity(t *testing.T) {
 	cc := newTestClient()
 	bw := New(cc, time.Minute, func(error) {}, nil)
 	remote := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5683}
-	clientA := oscore.RequestInfo{Protected: true, RecipientID: []byte("client-a")}
+	clientA := oscore.RequestInfo{Protected: true, RecipientID: []byte(testClientARecipientID)}
 	clientB := oscore.RequestInfo{Protected: true, RecipientID: []byte("client-b")}
 	var handlerCalls int
 	handler := func(w *responsewriter.ResponseWriter[*testClient], _ *pool.Message) {
@@ -707,7 +708,7 @@ func TestBlock2FetchObserveContinuationRejectsDifferentIdentity(t *testing.T) {
 
 func TestBlock2GetObserveContinuationStillRegenerates(t *testing.T) {
 	r := newBlock1Receiver(t, time.Minute)
-	clientA := oscore.RequestInfo{Protected: true, RecipientID: []byte("client-a")}
+	clientA := oscore.RequestInfo{Protected: true, RecipientID: []byte(testClientARecipientID)}
 	clientB := oscore.RequestInfo{Protected: true, RecipientID: []byte("client-b")}
 	calls := 0
 	handler := func(w *responsewriter.ResponseWriter[*testClient], _ *pool.Message) {
@@ -733,7 +734,7 @@ func TestBlock2GetObserveContinuationStillRegenerates(t *testing.T) {
 // runs. A handler may release and reuse the request it was given, so anything
 // read from it afterwards can belong to an unrelated message.
 func TestBlock2IdentityReadBeforeHandlerOwnsRequest(t *testing.T) {
-	clientA := oscore.RequestInfo{Protected: true, RecipientID: []byte("client-a")}
+	clientA := oscore.RequestInfo{Protected: true, RecipientID: []byte(testClientARecipientID)}
 	clientB := oscore.RequestInfo{Protected: true, RecipientID: []byte("client-b")}
 
 	block1, err := EncodeBlockOption(SZX1024, 1, false)
@@ -766,7 +767,7 @@ func TestBlock2IdentityReadBeforeHandlerOwnsRequest(t *testing.T) {
 // TestBlock2ContinuationRechecksIdentityAfterReload models the window between
 // the identity check in Handle and the cache load in continueSendingMessage.
 func TestBlock2ContinuationRechecksIdentityAfterReload(t *testing.T) {
-	clientA := oscore.RequestInfo{Protected: true, RecipientID: []byte("client-a")}
+	clientA := oscore.RequestInfo{Protected: true, RecipientID: []byte(testClientARecipientID)}
 	clientB := oscore.RequestInfo{Protected: true, RecipientID: []byte("client-b")}
 
 	for _, tt := range []struct {
@@ -1023,7 +1024,7 @@ func TestBlock2TOCTOUIdentityMismatchRegeneratesResponse(t *testing.T) {
 	cli := &releaseCountingTestClient{testClient: newTestClient(), released: make(map[*pool.Message]int)}
 	remote := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5683}
 	b := New(cli, time.Hour, func(error) {}, nil)
-	clientA := oscore.RequestInfo{Protected: true, RecipientID: []byte("client-a")}
+	clientA := oscore.RequestInfo{Protected: true, RecipientID: []byte(testClientARecipientID)}
 	clientB := oscore.RequestInfo{Protected: true, RecipientID: []byte("client-b")}
 	token := message.Token{0x01}
 	request := requestWithInfo(t, cli, token, &clientA)

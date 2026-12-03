@@ -361,6 +361,45 @@ func TestHandleQBlock2BorrowedBodyPreservesOriginal(t *testing.T) {
 		"releasing the Q-Block2 metadata clone must not invalidate the caller's body")
 }
 
+func TestHandleOversizedQBlock2PreservesBodyPosition(t *testing.T) {
+	cc := newTrackedQTestTransport()
+	defer cc.requireBalancedMessages(t)
+	b := New(cc, func(error) {})
+	defer b.CloseQBlockTransfers()
+	request := cc.AcquireMessage(t.Context())
+	defer cc.ReleaseMessage(request)
+	request.SetCode(codes.FETCH)
+	request.SetType(message.Confirmable)
+	request.SetToken([]byte(q2TestTokenAlpha))
+	body := bytes.NewReader([]byte("query body"))
+	request.SetBody(body)
+	_, err := body.Seek(2, io.SeekStart)
+	require.NoError(t, err)
+	value, err := EncodeQBlockOption(SZX32, 0, false)
+	require.NoError(t, err)
+	request.SetOptionUint32(message.QBlock2, value)
+	writer := responsewriter.New(cc.AcquireMessage(request.Context()), cc)
+	defer func() { cc.ReleaseMessage(writer.Message()) }()
+
+	handlerCalled := false
+	err = b.handleQBlock2(writer, request, SZX16, nil,
+		func(w *responsewriter.ResponseWriter[*trackedQTestTransport], handlerRequest *pool.Message) {
+			handlerCalled = true
+			handlerBody, readErr := handlerRequest.ReadBody()
+			require.NoError(t, readErr)
+			require.Equal(t, []byte("query body"), handlerBody,
+				"negotiating down from an oversized SZX must deliver the complete request body")
+			require.NoError(t, w.SetResponse(codes.Content, message.AppOctets,
+				bytes.NewReader(bytes.Repeat([]byte("A"), 32))))
+		})
+	require.NoError(t, err)
+	require.True(t, handlerCalled)
+	position, err := body.Seek(0, io.SeekCurrent)
+	require.NoError(t, err)
+	require.EqualValues(t, 2, position,
+		"the recursive oversized-SZX path must restore the shared body's original position")
+}
+
 func TestLoadQ2ResponseDoesNotReleaseHijackedHandlerRequest(t *testing.T) {
 	cc := newTrackedQTestTransport()
 	defer cc.requireBalancedMessages(t)

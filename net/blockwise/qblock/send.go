@@ -57,8 +57,12 @@ func (b *Engine[C]) handleQBlock2(
 	if err != nil {
 		return err
 	}
+	negotiated := szx > maxSZX
 	if szx > maxSZX {
-		return b.handleOversizedQBlock2(w, r, maxSZX, remoteAddr, num, more, next)
+		if num != 0 || optionCount(r, message.QBlock2) != 1 {
+			return ErrQBlockTooLarge
+		}
+		szx = maxSZX
 	}
 	b.prepareQ2ObservationRequest(r, remoteAddr, num)
 	// Capture all cache and recovery identity inputs before next can transfer
@@ -67,6 +71,10 @@ func (b *Engine[C]) handleQBlock2(
 	request.SetMessageID(r.MessageID())
 	request.SetBody(r.Body())
 	defer b.releaseUnlessHijacked(request, request.Generation())
+	if negotiated {
+		value, _ := EncodeQBlockOption(szx, num, more)
+		request.SetOptionUint32(message.QBlock2, value)
+	}
 	identity := qTransferKey(request, remoteAddr, nil, true)
 	key, err := b.q2ResponseKey(r, remoteAddr, num, more, identity)
 	if err != nil {
@@ -100,27 +108,6 @@ func (b *Engine[C]) handleQBlock2(
 	}
 	w.SetMessage(response)
 	return b.continueQ2Response(request, key, szx, nums, count, wholeBody)
-}
-
-func (b *Engine[C]) handleOversizedQBlock2(
-	w *responsewriter.ResponseWriter[C],
-	r *pool.Message,
-	maxSZX SZX,
-	remoteAddr net.Addr,
-	num int64,
-	more bool,
-	next func(w *responsewriter.ResponseWriter[C], r *pool.Message),
-) error {
-	if num != 0 || optionCount(r, message.QBlock2) != 1 {
-		return ErrQBlockTooLarge
-	}
-	request := b.cloneMessage(r)
-	defer b.releaseUnlessHijacked(request, request.Generation())
-	request.SetBody(r.Body())
-	request.SetMessageID(r.MessageID())
-	value, _ := EncodeQBlockOption(maxSZX, 0, more)
-	request.SetOptionUint32(message.QBlock2, value)
-	return b.handleQBlock2(w, request, maxSZX, remoteAddr, next)
 }
 
 func (b *Engine[C]) prepareQ2ObservationRequest(r *pool.Message, remoteAddr net.Addr, num int64) {
