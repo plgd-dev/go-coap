@@ -75,6 +75,15 @@ detected before transmission, `UDPConn.WriteWithContext` can return a
 to check for `context.Canceled` or `context.DeadlineExceeded` rather than
 comparing errors directly.
 
+Closing a UDP session cancels its pending writes and drains them before the
+endpoint's retention period starts. Do not close a UDP session while holding a
+lock needed by its in-flight writes. Multicast interface discovery runs outside
+the socket write gate but inside the session write lock, so it can delay session
+closure. Discovery, message marshalling and application callbacks cannot be
+interrupted by the network write deadline. Multicast interface error callbacks
+run outside the session write lock. The write context may expire during
+discovery and is checked before transmission.
+
 ## Protocol diagnostics
 
 Pass `options.WithDebug` to a UDP client or server to receive protocol
@@ -90,16 +99,12 @@ co, err := udp.Dial("localhost:5688",
 )
 ```
 
-Closing a UDP session cancels its pending writes and drains them before the
-endpoint's retention period starts. Do not close a UDP session while holding a
-lock needed by its in-flight writes. Multicast interface discovery runs outside
-the socket write gate but inside the session write lock, so it can delay session
-closure. Discovery, message marshalling and application callbacks cannot be
-interrupted by the network write deadline. Multicast interface error callbacks
-run outside the session write lock. The write context may expire during
-discovery and is checked before transmission.
-
 ## Observe and transfers
+
+Block2 responses without a matching tracked blockwise request are not passed to
+token-based or tokenless request handlers. They can be handled only by a
+peer-validated Observe registration or `UnmatchedResponseHandler`. Otherwise, a
+Confirmable response receives an Empty RST.
 
 The default handlers reject unclaimed Confirmable responses, including
 notifications for unknown tokens, with an empty Reset. Custom handlers can

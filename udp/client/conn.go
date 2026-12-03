@@ -1456,11 +1456,8 @@ func (cc *Conn) handleUnpairedBlock2Response(
 	if !codes.IsResponseClassCode(rm.Code()) {
 		return cc.observationHandler.HandleNotificationOrNext(rw, rm)
 	}
-	if len(rm.Token()) == 0 && cc.handleTokenlessResponse(rw, rm) {
-		return true
-	}
 	// A Block2 response without a matching tracked request must not be claimed by
-	// a token handler alone. Keep peer-validated Observe and explicit unmatched
+	// a request handler alone. Keep peer-validated Observe and explicit unmatched
 	// response handling available for notifications and multicast.
 	return cc.handleUnmatchedResponse(rw, rm, true, true)
 }
@@ -1565,7 +1562,7 @@ func (cc *Conn) handleBlockwise(w *responsewriter.ResponseWriter[*Conn], m *pool
 	unpairedResponseHandled := false
 	blockwiseResponseHandled := cc.blockWise.HandleWithResultAndUnpairedResponse(
 		w, m, maxSZX, cc.session.MaxMessageSize(), cc.RemoteAddr(), next,
-		func(w *responsewriter.ResponseWriter[*Conn], m *pool.Message, _ bool) {
+		func(w *responsewriter.ResponseWriter[*Conn], m *pool.Message) {
 			unpairedResponseHandled = cc.handleUnpairedBlock2Response(w, m)
 		},
 	)

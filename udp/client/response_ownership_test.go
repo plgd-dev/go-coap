@@ -134,6 +134,60 @@ func TestBlock2ResponseFromWrongEndpointCannotMatchTokenHandler(t *testing.T) {
 	require.Equal(t, []byte{0x70, 0x00, 0x45, 0x67}, wire, "wrong-endpoint CON Block2 response must receive an Empty RST")
 }
 
+func TestBlock2ResponseFromWrongEndpointCannotMatchTokenlessHandler(t *testing.T) {
+	session := newRecordingSession()
+	cfg := DefaultConfig
+	cfg.BlockwiseEnable = true
+	cfg.Errors = func(err error) { t.Error(err) }
+	cc := NewConnWithOpts(session, &cfg, WithBlockWise(func(cc *Conn) *blockwise.BlockWise[*Conn] {
+		return blockwise.New(cc, time.Minute, func(err error) { t.Error(err) }, nil)
+	}))
+	defer func() { require.NoError(t, cc.Close()) }()
+
+	peerA := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 10), Port: 5683}
+	peerB := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 11), Port: 5683}
+	session.raddr = peerA
+	tokenlessHandlerCalled := false
+	removeTokenlessHandler, err := cc.tokenlessHandler.Register(
+		func(*responsewriter.ResponseWriter[*Conn], *pool.Message) {
+			tokenlessHandlerCalled = true
+		},
+	)
+	require.NoError(t, err)
+	defer removeTokenlessHandler(true)
+
+	request := cc.AcquireMessage(context.Background())
+	defer cc.ReleaseMessage(request)
+	request.SetCode(codes.GET)
+
+	response, err := cc.blockWise.Do(request, blockwise.SZX1024, session.MaxMessageSize(), peerA,
+		func(*pool.Message) (*pool.Message, error) {
+			session.raddr = peerB
+			incoming := cc.AcquireMessage(context.Background())
+			incoming.SetCode(codes.Content)
+			incoming.SetType(message.Confirmable)
+			incoming.SetMessageID(0x456a)
+			block, encodeErr := blockwise.EncodeBlockOption(blockwise.SZX16, 0, false)
+			require.NoError(t, encodeErr)
+			incoming.SetOptionUint32(message.Block2, block)
+			cc.ProcessReceivedMessageWithHandler(incoming, cc.handleReq)
+
+			received := cc.AcquireMessage(context.Background())
+			received.SetCode(codes.Content)
+			return received, nil
+		})
+	require.NoError(t, err)
+	cc.ReleaseMessage(response)
+
+	require.False(t, tokenlessHandlerCalled,
+		"a tokenless request handler must not bypass BlockWise endpoint validation")
+	require.Equal(t, 1, session.writtenCount())
+	wire, err := session.lastWritten().MarshalWithEncoder(coder.DefaultCoder)
+	require.NoError(t, err)
+	require.Equal(t, []byte{0x70, 0x00, 0x45, 0x6a}, wire,
+		"wrong-endpoint CON Block2 response must receive an Empty RST")
+}
+
 func TestWriteMessageBlock2ResponseWithoutBlockwisePairCannotMatchTokenHandler(t *testing.T) {
 	session := newRecordingSession()
 	cfg := DefaultConfig

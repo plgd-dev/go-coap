@@ -814,7 +814,7 @@ type incomingMessageContext[C Client] struct {
 	remoteAddr       net.Addr
 	exchangeKey      uint64
 	next             func(w *responsewriter.ResponseWriter[C], r *pool.Message)
-	unpairedResponse func(w *responsewriter.ResponseWriter[C], r *pool.Message, allowTokenHandler bool)
+	unpairedResponse func(w *responsewriter.ResponseWriter[C], r *pool.Message)
 }
 
 func snapshotReceivedMessage(r *pool.Message) receivedMessageSnapshot {
@@ -873,7 +873,7 @@ func (b *BlockWise[C]) HandleWithResultAndUnpairedResponse(
 	maxMessageSize uint32,
 	remoteAddr net.Addr,
 	next func(w *responsewriter.ResponseWriter[C], r *pool.Message),
-	unpairedResponse func(w *responsewriter.ResponseWriter[C], r *pool.Message, allowTokenHandler bool),
+	unpairedResponse func(w *responsewriter.ResponseWriter[C], r *pool.Message),
 ) bool {
 	received := snapshotReceivedMessage(r)
 	if maxSZX > SZXBERT {
@@ -949,7 +949,7 @@ func (b *BlockWise[C]) handleIncomingMessage(
 	}
 	if err != nil {
 		if ctx.unpairedResponse != nil && isUnpairedBlock2ResponseSnapshot(received, err) {
-			ctx.unpairedResponse(w, r, false)
+			ctx.unpairedResponse(w, r)
 			return false
 		}
 		if isUnpairedConfirmableResponseSnapshot(received, err) {

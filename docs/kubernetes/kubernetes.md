@@ -27,9 +27,10 @@ was sent. On endpoint-validated dispatch paths, a notification from a different
 source is not delivered to that observation or allowed to cancel it, even if
 the token matches.
 
-An unpaired Block2 response with no conflicting tracked request is different:
-an explicitly registered token handler may handle it. The stricter behavior is
-for an endpoint mismatch against a tracked request.
+An unpaired Block2 response is not delivered to a token-based or tokenless
+request handler, even when there is no conflicting tracked request. It may be
+handled by a peer-validated Observe registration or an explicitly configured
+`UnmatchedResponseHandler`; otherwise, a Confirmable response is reset.
 
 ## When can the endpoint differ?
 
@@ -99,8 +100,9 @@ peer.
 
 Use a stable peer address for the lifetime of the CoAP exchange/observation.
 Do not treat a changed `RemoteAddr()` alone as proof that an address migration
-is safe; a future implementation needs a stable DTLS-association identity and
-an explicit path-validation policy. Supporting DTLS CID peer-address migration
-will require a separate feature enhancement.
+is safe. Endpoint validation remains enabled for DTLS as well: accepting a new
+address requires a stable DTLS-association identity and an explicit
+path-validation policy. Supporting DTLS CID peer-address migration will require
+a separate feature enhancement.
 
 For the general UDP behavior, see the [UDP guide](../udp/udp.md).
