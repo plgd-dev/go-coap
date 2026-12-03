@@ -1468,8 +1468,7 @@ func (cc *Conn) handleUnpairedBlock2Response(
 func (cc *Conn) handleResponseClassWithRequestHandlers(
 	rw *responsewriter.ResponseWriter[*Conn],
 	rm *pool.Message,
-	allowRequestHandlers bool,
-	checkObservationPeer bool,
+	allowRequestHandlers, checkObservationPeer bool,
 ) bool {
 	if allowRequestHandlers && cc.handleTokenlessResponse(rw, rm) {
 		return true
@@ -1510,8 +1509,7 @@ func (cc *Conn) handleTokenResponse(rw *responsewriter.ResponseWriter[*Conn], rm
 func (cc *Conn) handleUnmatchedResponse(
 	rw *responsewriter.ResponseWriter[*Conn],
 	rm *pool.Message,
-	checkObservationPeer bool,
-	allowObservation bool,
+	checkObservationPeer, allowObservation bool,
 ) bool {
 	code, typ, messageID, token := rm.Code(), rm.Type(), rm.MessageID(), rm.Token()
 	if cc.debug != nil {
