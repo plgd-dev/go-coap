@@ -930,8 +930,7 @@ func newIncomingMessageContext[C Client](
 	remoteAddr net.Addr,
 	keys incomingExchangeKeys,
 	identity blockProtectionIdentity,
-	next func(w *responsewriter.ResponseWriter[C], r *pool.Message),
-	unpairedResponse func(w *responsewriter.ResponseWriter[C], r *pool.Message),
+	next, unpairedResponse func(w *responsewriter.ResponseWriter[C], r *pool.Message),
 ) incomingMessageContext[C] {
 	return incomingMessageContext[C]{
 		maxSZX:             maxSZX,

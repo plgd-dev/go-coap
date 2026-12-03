@@ -76,7 +76,7 @@ func (b *Engine[C]) handleQBlock2(
 		request.SetOptionUint32(message.QBlock2, value)
 	}
 	identity := qTransferKey(request, remoteAddr, nil, true)
-	key, err := b.q2ResponseKey(r, remoteAddr, num, more, identity)
+	key, err := b.q2ResponseKey(request, remoteAddr, num, more, identity)
 	if err != nil {
 		return err
 	}
