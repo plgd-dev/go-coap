@@ -525,10 +525,8 @@ func TestQBlock2NegotiatedSZXBodyCopyError(t *testing.T) {
 	request.SetCode(codes.POST)
 	request.SetType(message.Confirmable)
 	request.SetBody(&copyRequestBodySeeker{
-		reader: bytes.NewReader([]byte("payload")),
-		// BodySize makes four seeks before the handler clone is copied.
-		failSeekCall: 5,
-		seekErr:      errors.New("request body position failed"),
+		reader:  bytes.NewReader([]byte("payload")),
+		readErr: errors.New("request body copy failed"),
 	})
 	value, err := EncodeQBlockOption(SZX32, 0, false)
 	require.NoError(t, err)
@@ -541,7 +539,7 @@ func TestQBlock2NegotiatedSZXBodyCopyError(t *testing.T) {
 		func(*responsewriter.ResponseWriter[*qTestTransport], *pool.Message) {
 			handlerCalled = true
 		})
-	require.ErrorIs(t, err, request.Body().(*copyRequestBodySeeker).seekErr)
+	require.ErrorIs(t, err, request.Body().(*copyRequestBodySeeker).readErr)
 	require.False(t, handlerCalled)
 }
 

@@ -265,6 +265,90 @@ func TestWriteMessageBlock2ContinuationUsesRequestInfoIdentity(t *testing.T) {
 	})
 }
 
+func TestWriteMessageBlock2ContinuationRejectsDifferentRequestInfoIdentity(t *testing.T) {
+	r := newBlock1Receiver(t, time.Minute)
+	responseToken := message.Token{0x72}
+	const responseSize = 2 * testBlock1Size
+	clientA := oscore.RequestInfo{
+		Protected: true, RecipientID: []byte("client-a"),
+		IDContext: []byte("context-a"), IDContextSet: true,
+	}
+	clientB := oscore.RequestInfo{
+		Protected: true, RecipientID: []byte("client-a"),
+		IDContext: []byte("context-b"), IDContextSet: true,
+	}
+	response := r.cc.AcquireMessage(t.Context())
+	defer r.cc.ReleaseMessage(response)
+	response.SetCode(codes.Content)
+	response.SetToken(responseToken)
+	response.SetContext(oscore.ContextWithRequestInfo(response.Context(), clientA))
+	response.SetBody(bytes.NewReader(bytes.Repeat([]byte("A"), responseSize)))
+	require.NoError(t, r.bw.WriteMessage(response, SZX1024, 64*1024, r.remote,
+		func(*pool.Message) error { return nil }))
+
+	block, err := EncodeBlockOption(SZX1024, 1, false)
+	require.NoError(t, err)
+	var handlerCalls int
+	handler := func(w *responsewriter.ResponseWriter[*testClient], _ *pool.Message) {
+		handlerCalls++
+		require.NoError(t, w.SetResponse(codes.Content, message.TextPlain,
+			bytes.NewReader(bytes.Repeat([]byte("B"), responseSize))))
+	}
+	foreign := r.getWithRequestInfo(responseToken, &block, &clientB, handler)
+	require.Equal(t, codes.Content, foreign.code)
+	require.Equal(t, bytes.Repeat([]byte("B"), testBlock1Size), foreign.payload,
+		"a different ID Context must not receive the cached response body")
+	require.Equal(t, 1, handlerCalls)
+
+	resumed := r.getWithRequestInfo(responseToken, &block, &clientA, handler)
+	require.Equal(t, codes.Content, resumed.code)
+	require.Equal(t, bytes.Repeat([]byte("A"), testBlock1Size), resumed.payload,
+		"the original identity's cached representation must remain available")
+	require.Equal(t, 1, handlerCalls)
+
+	r.bw.sendingMessagesCache.Range(func(key uint64, element *cache.Element[*sendingMessage]) bool {
+		r.bw.sendingMessagesCache.Delete(key)
+		r.cc.ReleaseMessage(element.Data().Message)
+		return true
+	})
+}
+
+func TestWriteMessageObserveNotificationDoesNotServeDifferentIdentity(t *testing.T) {
+	r := newBlock1Receiver(t, time.Minute)
+	responseToken := message.Token{0x73}
+	const responseSize = 2 * testBlock1Size
+	clientA := oscore.RequestInfo{Protected: true, RecipientID: []byte("client-a")}
+	clientB := oscore.RequestInfo{Protected: true, RecipientID: []byte("client-b")}
+	notification := r.cc.AcquireMessage(t.Context())
+	defer r.cc.ReleaseMessage(notification)
+	notification.SetCode(codes.Content)
+	notification.SetToken(responseToken)
+	notification.SetObserve(1)
+	notification.SetContext(oscore.ContextWithRequestInfo(notification.Context(), clientA))
+	notification.SetBody(bytes.NewReader(bytes.Repeat([]byte("A"), responseSize)))
+	require.NoError(t, r.bw.WriteMessage(notification, SZX1024, 64*1024, r.remote,
+		func(*pool.Message) error { return nil }))
+
+	block, err := EncodeBlockOption(SZX1024, 1, false)
+	require.NoError(t, err)
+	handlerCalls := 0
+	continuation := r.getWithRequestInfo(responseToken, &block, &clientB,
+		func(w *responsewriter.ResponseWriter[*testClient], _ *pool.Message) {
+			handlerCalls++
+			require.NoError(t, w.SetResponse(codes.Content, message.TextPlain,
+				bytes.NewReader(bytes.Repeat([]byte("B"), responseSize))))
+		})
+	require.Equal(t, codes.Content, continuation.code)
+	require.Equal(t, bytes.Repeat([]byte("B"), testBlock1Size), continuation.payload,
+		"a continuation for another identity must not receive the Observe notification body")
+	require.Equal(t, 1, handlerCalls)
+	exchangeKey, err := getExchangeKey(responseToken, r.remote)
+	require.NoError(t, err)
+	require.Nil(t, r.bw.sendingMessagesCache.Load(scopeExchangeKeyToIdentity(exchangeKey,
+		blockProtectionIdentityFromRequestInfo(clientA))),
+		"ordinary Observe notifications are regenerated rather than retained as Block2 transfers")
+}
+
 func TestBlock2RawOSCOREContinuationIgnoresPartialIV(t *testing.T) {
 	cc := newTestClient()
 	bw := New(cc, time.Minute, func(error) {}, nil)
@@ -1021,31 +1105,41 @@ func TestReceivedGuardEvictionDeletesSendingEntryForMessageType(t *testing.T) {
 			identity := blockProtectionIdentityFor(probe)
 
 			exchangeKey := uint64(0x1234)
-			sendingKey := exchangeKeyForIdentity(test.code, exchangeKey, identity)
-			cachedMessage := cc.AcquireMessage(t.Context())
-			cachedMessage.SetCode(codes.Content)
-			sending := newSendingMessage(cachedMessage)
-			sending.identity = identity
-			sending.trackedRequest = test.trackedReq
-			_, loaded := bw.sendingMessagesCache.LoadOrStore(sendingKey,
-				cache.NewElement(sending, time.Now().Add(time.Hour), nil))
-			require.False(t, loaded)
-			defer cc.ReleaseMessage(cachedMessage)
+			for _, keyCase := range []struct {
+				name       string
+				sendingKey uint64
+			}{
+				{name: "explicit sending key", sendingKey: exchangeKeyForIdentity(test.code, exchangeKey, identity)},
+				{name: "legacy exchange key fallback"},
+			} {
+				t.Run(keyCase.name, func(t *testing.T) {
+					cachedKey := receivedMessageSendingKey(exchangeKey, keyCase.sendingKey)
+					cachedMessage := cc.AcquireMessage(t.Context())
+					cachedMessage.SetCode(codes.Content)
+					sending := newSendingMessage(cachedMessage)
+					sending.identity = identity
+					sending.trackedRequest = test.trackedReq
+					_, loaded := bw.sendingMessagesCache.LoadOrStore(cachedKey,
+						cache.NewElement(sending, time.Now().Add(time.Hour), nil))
+					require.False(t, loaded)
+					defer cc.ReleaseMessage(cachedMessage)
 
-			incoming := cc.AcquireMessage(t.Context())
-			defer cc.ReleaseMessage(incoming)
-			incoming.SetCode(test.code)
-			incoming.SetContext(oscore.ContextWithRequestInfo(incoming.Context(), identityInfo))
-			guard, locked, err := bw.getOrCreateReceivedMessageGuard(
-				incoming, exchangeKey, 0, sendingKey, time.Now().Add(-time.Second))
-			require.NoError(t, err)
-			require.True(t, locked)
-			guard.Release(1)
+					incoming := cc.AcquireMessage(t.Context())
+					defer cc.ReleaseMessage(incoming)
+					incoming.SetCode(test.code)
+					incoming.SetContext(oscore.ContextWithRequestInfo(incoming.Context(), identityInfo))
+					guard, locked, err := bw.getOrCreateReceivedMessageGuard(
+						incoming, exchangeKey, 0, keyCase.sendingKey, time.Now().Add(-time.Second))
+					require.NoError(t, err)
+					require.True(t, locked)
+					guard.Release(1)
 
-			bw.receivingMessagesCache.CheckExpirations(time.Now())
-			require.Nil(t, bw.sendingMessagesCache.Load(sendingKey),
-				"eviction must remove the matching tracked request or identity-scoped response")
-			cc.ReleaseMessage(guard.Message)
+					bw.receivingMessagesCache.CheckExpirations(time.Now())
+					require.Nil(t, bw.sendingMessagesCache.Load(cachedKey),
+						"eviction must remove the matching tracked request or identity-scoped response")
+					cc.ReleaseMessage(guard.Message)
+				})
+			}
 		})
 	}
 }

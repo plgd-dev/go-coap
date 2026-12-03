@@ -319,6 +319,48 @@ func TestLoadQ2ResponseReleasesHandlerRequestWhenBodyCopyFails(t *testing.T) {
 	require.Zero(t, handlerCalls, "the handler must not run when its request body cannot be copied")
 }
 
+func TestHandleQBlock2BorrowedBodyPreservesOriginal(t *testing.T) {
+	cc := newTrackedQTestTransport()
+	defer cc.requireBalancedMessages(t)
+	b := New(cc, func(error) {})
+	defer b.CloseQBlockTransfers()
+	request := cc.AcquireMessage(t.Context())
+	defer cc.ReleaseMessage(request)
+	request.SetCode(codes.POST)
+	request.SetType(message.Confirmable)
+	request.SetToken([]byte(q2TestTokenAlpha))
+	body := bytes.NewReader([]byte("query body"))
+	request.SetBody(body)
+	_, err := body.Seek(2, io.SeekStart)
+	require.NoError(t, err)
+	value, err := EncodeQBlockOption(SZX16, 0, false)
+	require.NoError(t, err)
+	request.SetOptionUint32(message.QBlock2, value)
+	writer := responsewriter.New(cc.AcquireMessage(request.Context()), cc)
+	defer func() { cc.ReleaseMessage(writer.Message()) }()
+
+	handlerCalled := false
+	err = b.handleQBlock2(writer, request, SZX16, nil,
+		func(w *responsewriter.ResponseWriter[*trackedQTestTransport], handlerRequest *pool.Message) {
+			handlerCalled = true
+			handlerBody, readErr := handlerRequest.ReadBody()
+			require.NoError(t, readErr)
+			require.Equal(t, []byte("query body"), handlerBody)
+			require.NoError(t, w.SetResponse(codes.Content, message.AppOctets,
+				bytes.NewReader(bytes.Repeat([]byte("A"), 32))))
+		})
+	require.NoError(t, err)
+	require.True(t, handlerCalled)
+
+	position, err := body.Seek(0, io.SeekCurrent)
+	require.NoError(t, err)
+	require.EqualValues(t, 2, position, "copying the handler body must restore the borrowed seeker position")
+	remaining, err := io.ReadAll(body)
+	require.NoError(t, err)
+	require.Equal(t, []byte("ery body"), remaining,
+		"releasing the Q-Block2 metadata clone must not invalidate the caller's body")
+}
+
 func TestLoadQ2ResponseDoesNotReleaseHijackedHandlerRequest(t *testing.T) {
 	cc := newTrackedQTestTransport()
 	defer cc.requireBalancedMessages(t)

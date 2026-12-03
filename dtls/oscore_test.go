@@ -257,10 +257,12 @@ func TestOSCOREOuterBlockwiseDTLSExchange(t *testing.T) {
 	listener, err := coapNet.NewDTLSListener("udp", "127.0.0.1:0", testOSCOREDTLSServerOptions())
 	require.NoError(t, err)
 	payload := bytes.Repeat([]byte("dtls-outer-blockwise-"), 384)
+	var handlerCalls atomic.Int32
 	server := dtls.NewServer(
 		options.WithOSCORE(newDTLSOSCOREProcessor(t, "server", "client")),
 		options.WithOSCOREOuterBlockwise(),
 		options.WithHandlerFunc(func(w *responsewriter.ResponseWriter[*client.Conn], req *pool.Message) {
+			handlerCalls.Add(1)
 			if req.HasOption(message.OSCORE) || req.HasOption(message.Block1) || req.HasOption(message.Block2) {
 				t.Errorf("handler received outer OSCORE or Blockwise options: %v", req.Options())
 				return
@@ -314,6 +316,8 @@ func TestOSCOREOuterBlockwiseDTLSExchange(t *testing.T) {
 	require.Equal(t, payload, body)
 	require.False(t, response.HasOption(message.OSCORE))
 	require.False(t, response.HasOption(message.Block2))
+	require.EqualValues(t, 1, handlerCalls.Load(),
+		"the multi-fragment Outer Block1 upload must reassemble once; each OSCORE fragment advances the authenticated Partial IV")
 }
 
 func TestOSCOREOuterBlockwiseDTLSRejectsAuthenticationFailureDuringTransfer(t *testing.T) {

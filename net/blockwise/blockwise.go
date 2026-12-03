@@ -1623,6 +1623,13 @@ func cachedReceivedMessageGuardByToken[C Client](b *BlockWise[C], exchangeKey ui
 	return nil
 }
 
+func receivedMessageSendingKey(exchangeKey, sendingKey uint64) uint64 {
+	if sendingKey == 0 {
+		return exchangeKey
+	}
+	return sendingKey
+}
+
 func (b *BlockWise[C]) getOrCreateReceivedMessageGuard(
 	r *pool.Message,
 	exchangeKey, matchingKey, sendingKey uint64,
@@ -1638,7 +1645,7 @@ func (b *BlockWise[C]) getOrCreateReceivedMessageGuard(
 	msg.SetBody(memfile.New(make([]byte, 0, 1024)))
 	msg.SetCode(r.Code())
 	identity := blockProtectionIdentityFor(r)
-	mg := newRequestGuard(msg, matchingKey, sendingKey, identity)
+	mg := newRequestGuard(msg, matchingKey, receivedMessageSendingKey(exchangeKey, sendingKey), identity)
 	// Lock before publishing so later blocks cannot overtake the first block.
 	if err := acquireMessageGuard(mg); err != nil {
 		b.cc.ReleaseMessage(msg)
@@ -2046,7 +2053,7 @@ func (b *BlockWise[C]) appendReceivedBlock(w *responsewriter.ResponseWriter[C], 
 	cachedReceivedMessage.Remove(block.sizeType)
 	cachedReceivedMessage.SetType(r.Type())
 	if !bytes.Equal(cachedReceivedMessage.Token(), block.token) {
-		b.sendingMessagesCache.Delete(block.sendingKey)
+		b.sendingMessagesCache.Delete(receivedMessageSendingKey(block.exchangeKey, block.sendingKey))
 	}
 	if block.blockType == message.Block1 {
 		// The completed request belongs to the final block's exchange.
