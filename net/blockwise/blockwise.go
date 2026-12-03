@@ -412,8 +412,11 @@ func getRequestMatchingKeyForOptions(code codes.Code, options message.Options, r
 }
 
 func getRequestExchangeMatchingKey(r *pool.Message, remoteAddr net.Addr) uint64 {
-	// Preserve raw OSCORE option distinctions in the original Block1 exchange key.
-	return getRequestKeyForOptions(r.Code(), r.Options(), remoteAddr, true, true)
+	// Block1 exchange state is scoped by the authenticated OSCORE identity.
+	// Partial IV belongs to an individual message and is not part of that
+	// identity, while Sender/Recipient ID and ID Context remain transfer keys.
+	base := getRequestKeyForOptions(r.Code(), r.Options(), remoteAddr, true, false)
+	return scopeExchangeKeyToIdentity(base, blockProtectionIdentityFor(r))
 }
 
 func getRequestKeyForOptions(code codes.Code, options message.Options, remoteAddr net.Addr, includeObserve, includeOSCORE bool) uint64 {
@@ -511,6 +514,15 @@ func (b *BlockWise[C]) resolveBlock1ExchangeKey(r *pool.Message, remoteAddr net.
 	if matches == 1 {
 		return matchingKey, nil
 	}
+	foreignKey, foreignMatches := b.findForeignBlock1Transfer(requestKey, expectedOffset, blockProtectionIdentityFor(r))
+	if foreignMatches > 1 {
+		return 0, errors.New("cannot identify foreign Block1 continuation: multiple transfers match")
+	}
+	if foreignMatches == 1 {
+		// Route the foreign block to the existing guard so processReceivedBlock
+		// rejects its identity without discarding the original transfer.
+		return foreignKey, nil
+	}
 	return exchangeKey, nil
 }
 
@@ -536,6 +548,28 @@ func (b *BlockWise[C]) findMatchingBlock1Transfer(
 		return matches < 2
 	})
 	return matchingKey, matches
+}
+
+func (b *BlockWise[C]) findForeignBlock1Transfer(
+	requestKey uint64,
+	expectedOffset int64,
+	identity blockProtectionIdentity,
+) (uint64, int) {
+	now := time.Now()
+	var foreignKey uint64
+	matches := 0
+	b.receivingMessagesCache.Range(func(key uint64, element *cache.Element[*messageGuard]) bool {
+		if element.IsExpired(now) {
+			return true
+		}
+		guard := element.Data()
+		if guard.matchingKey == requestKey && guard.identity != identity && guard.received.Load() == expectedOffset {
+			foreignKey = key
+			matches++
+		}
+		return matches < 2
+	})
+	return foreignKey, matches
 }
 
 // isBlock2Continuation reports whether r requests a later block of a representation (RFC 7959 §2.4).
