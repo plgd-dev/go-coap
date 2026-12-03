@@ -65,11 +65,7 @@ func (b *Engine[C]) handleQBlock2(
 	// ownership of r or mutate its OSCORE context.
 	request := b.cloneMessage(r)
 	request.SetMessageID(r.MessageID())
-	if r.Body() != nil {
-		if copyErr := copyRequestBody(r, request); copyErr != nil {
-			return copyErr
-		}
-	}
+	request.SetBody(r.Body())
 	defer b.releaseUnlessHijacked(request, request.Generation())
 	identity := qTransferKey(request, remoteAddr, nil, true)
 	key, err := b.q2ResponseKey(r, remoteAddr, num, more, identity)
@@ -120,9 +116,7 @@ func (b *Engine[C]) handleOversizedQBlock2(
 	}
 	request := b.cloneMessage(r)
 	defer b.releaseUnlessHijacked(request, request.Generation())
-	if err := copyRequestBody(r, request); err != nil {
-		return err
-	}
+	request.SetBody(r.Body())
 	request.SetMessageID(r.MessageID())
 	value, _ := EncodeQBlockOption(maxSZX, 0, more)
 	request.SetOptionUint32(message.QBlock2, value)

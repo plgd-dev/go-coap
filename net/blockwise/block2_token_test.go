@@ -33,7 +33,7 @@ func TestBlock2CompletionPreservesInitialToken(t *testing.T) {
 	w := responsewriter.New(r.cc.AcquireMessage(t.Context()), r.cc)
 	defer func() { r.cc.ReleaseMessage(w.Message()) }()
 	calls := 0
-	err = r.bw.appendReceivedBlock(w, request, newRequestGuard(cached, 0, blockProtectionIdentity{}),
+	err = r.bw.appendReceivedBlock(w, request, newRequestGuard(cached, 0, 0, blockProtectionIdentity{}),
 		func(_ *responsewriter.ResponseWriter[*testClient], msg *pool.Message) {
 			calls++
 			require.Equal(t, initialToken, msg.Token())

@@ -215,6 +215,7 @@ type messageGuard struct {
 	// so a token-changed continuation never waits for another transfer.
 	matchingKey uint64
 	identity    blockProtectionIdentity
+	sendingKey  uint64
 }
 
 var (
@@ -233,12 +234,13 @@ type blockProtectionIdentity struct {
 	rawOption     string
 }
 
-func newRequestGuard(request *pool.Message, matchingKey uint64, identity blockProtectionIdentity) *messageGuard {
+func newRequestGuard(request *pool.Message, matchingKey, sendingKey uint64, identity blockProtectionIdentity) *messageGuard {
 	return &messageGuard{
 		Message:     request,
 		Weighted:    semaphore.NewWeighted(1),
 		matchingKey: matchingKey,
 		identity:    identity,
+		sendingKey:  sendingKey,
 	}
 }
 
@@ -779,15 +781,8 @@ func (b *BlockWise[C]) WriteMessage(request *pool.Message, maxSZX SZX, maxMessag
 	if !isRequestCode(request.Code()) {
 		// On an outgoing response the raw OSCORE option identifies its sender,
 		// not the authenticated request identity; only RequestInfo is authoritative.
-		if info, ok := oscore.RequestInfoFromContext(request.Context()); ok && info.Protected {
-			identity = blockProtectionIdentity{
-				protected:     true,
-				identityKnown: true,
-				senderIDSet:   true,
-				recipientID:   string(info.RecipientID),
-				idContext:     string(info.IDContext),
-				idContextSet:  info.IDContextSet,
-			}
+		if info, ok := oscore.RequestInfoFromContext(request.Context()); ok {
+			identity = blockProtectionIdentityFromRequestInfo(info)
 		}
 		exchangeKey = scopeExchangeKeyToIdentity(exchangeKey, identity)
 	}
@@ -1172,7 +1167,10 @@ func (b *BlockWise[C]) handleReceivedMessage(
 		}
 		ctx.maxSZX = fitSZX(r, message.Block1, ctx.maxSZX)
 		matchedRequest, errP := b.processReceivedMessage(w, r, ctx.maxSZX, ctx.next, ctx.remoteAddr,
-			transferKeys{exchange: ctx.exchangeKey, matching: requestMatchingKey(r, ctx.remoteAddr)},
+			transferKeys{
+				exchange: ctx.exchangeKey, matching: requestMatchingKey(r, ctx.remoteAddr),
+				sendingKey: ctx.sendingExchangeKey,
+			},
 			receivedBlockOptions{block: message.Block1, size: message.Size1})
 		if errP != nil {
 			return matchedRequest, errP
@@ -1185,7 +1183,7 @@ func (b *BlockWise[C]) handleReceivedMessage(
 		}
 		ctx.maxSZX = fitSZX(r, message.Block2, ctx.maxSZX)
 		matchedRequest, errP := b.processReceivedMessage(w, r, ctx.maxSZX, ctx.next, ctx.remoteAddr,
-			transferKeys{exchange: ctx.exchangeKey},
+			transferKeys{exchange: ctx.exchangeKey, sendingKey: ctx.sendingExchangeKey},
 			receivedBlockOptions{block: message.Block2, size: message.Size2})
 		if errP != nil {
 			return matchedRequest, errP
@@ -1406,6 +1404,9 @@ func (b *BlockWise[C]) startSendingMessage(w *responsewriter.ResponseWriter[C], 
 		existing.mutex.Lock()
 		defer existing.mutex.Unlock()
 		if existing.identity != match.identity {
+			// Identity comparison is the security boundary; the scoped exchange
+			// key is only a lookup optimization, so a hash collision cannot resume
+			// or overwrite another identity's transfer.
 			// The transfer stored under this key answers a request of another
 			// OSCORE identity, so it must neither be replaced nor resumed. The
 			// response already in w is a freshly generated representation
@@ -1622,7 +1623,11 @@ func cachedReceivedMessageGuardByToken[C Client](b *BlockWise[C], exchangeKey ui
 	return nil
 }
 
-func (b *BlockWise[C]) getOrCreateReceivedMessageGuard(r *pool.Message, exchangeKey, matchingKey uint64, validUntil time.Time) (*messageGuard, bool, error) {
+func (b *BlockWise[C]) getOrCreateReceivedMessageGuard(
+	r *pool.Message,
+	exchangeKey, matchingKey, sendingKey uint64,
+	validUntil time.Time,
+) (*messageGuard, bool, error) {
 	if mg := cachedReceivedMessageGuardByToken(b, exchangeKey); mg != nil {
 		return mg, false, nil
 	}
@@ -1632,7 +1637,8 @@ func (b *BlockWise[C]) getOrCreateReceivedMessageGuard(r *pool.Message, exchange
 	msg.SetSequence(r.Sequence())
 	msg.SetBody(memfile.New(make([]byte, 0, 1024)))
 	msg.SetCode(r.Code())
-	mg := newRequestGuard(msg, matchingKey, blockProtectionIdentityFor(r))
+	identity := blockProtectionIdentityFor(r)
+	mg := newRequestGuard(msg, matchingKey, sendingKey, identity)
 	// Lock before publishing so later blocks cannot overtake the first block.
 	if err := acquireMessageGuard(mg); err != nil {
 		b.cc.ReleaseMessage(msg)
@@ -1642,7 +1648,7 @@ func (b *BlockWise[C]) getOrCreateReceivedMessageGuard(r *pool.Message, exchange
 		if d == nil {
 			return
 		}
-		b.sendingMessagesCache.Delete(exchangeKeyForIdentity(d.Code(), exchangeKey, d.identity))
+		b.sendingMessagesCache.Delete(d.sendingKey)
 	}), int(b.receivingMessagesCacheMaxEntries.Load()))
 	if err != nil || loaded {
 		mg.Release(1)
@@ -1662,7 +1668,9 @@ func (b *BlockWise[C]) getCachedReceivedMessage(mg *messageGuard, r *pool.Messag
 	locked := false
 	if mg == nil {
 		var err error
-		mg, locked, err = b.getOrCreateReceivedMessageGuard(r, block.exchangeKey, block.matchingKey, validUntil)
+		mg, locked, err = b.getOrCreateReceivedMessageGuard(
+			r, block.exchangeKey, block.matchingKey, block.sendingKey, validUntil,
+		)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -1678,6 +1686,7 @@ func (b *BlockWise[C]) getCachedReceivedMessage(mg *messageGuard, r *pool.Messag
 type receivedBlock struct {
 	exchangeKey uint64
 	matchingKey uint64
+	sendingKey  uint64
 	remoteAddr  net.Addr
 	token       message.Token
 	blockType   message.OptionID
@@ -1693,8 +1702,9 @@ type receivedBlock struct {
 // transferKeys identify a received transfer: exchange is the cache key, matching
 // (RFC 9175 §3.3) finds it for a continuation with a changed token, 0 disables it.
 type transferKeys struct {
-	exchange uint64
-	matching uint64
+	exchange   uint64
+	matching   uint64
+	sendingKey uint64
 }
 
 type receivedBlockOptions struct {
@@ -1736,7 +1746,7 @@ func (b *BlockWise[C]) processReceivedMessage(
 		return false, fmt.Errorf("cannot decode block option: %w", err)
 	}
 	return b.processReceivedBlock(w, r, next, receivedBlock{
-		exchangeKey: keys.exchange, matchingKey: keys.matching, remoteAddr: remoteAddr,
+		exchangeKey: keys.exchange, matchingKey: keys.matching, sendingKey: keys.sendingKey, remoteAddr: remoteAddr,
 		token: token, blockType: options.block, sizeType: options.size,
 		identity: blockProtectionIdentityFor(r),
 		szx:      szx, reqSzx: szx, maxSzx: maxSzx, num: num, more: more,
@@ -1746,14 +1756,7 @@ func (b *BlockWise[C]) processReceivedMessage(
 func blockProtectionIdentityFor(r *pool.Message) blockProtectionIdentity {
 	info, ok := oscore.RequestInfoFromContext(r.Context())
 	if ok && info.Protected {
-		return blockProtectionIdentity{
-			protected:     true,
-			identityKnown: true,
-			senderIDSet:   true,
-			recipientID:   string(info.RecipientID),
-			idContext:     string(info.IDContext),
-			idContextSet:  info.IDContextSet,
-		}
+		return blockProtectionIdentityFromRequestInfo(info)
 	}
 	if r.HasOption(message.OSCORE) {
 		options := r.Options()
@@ -1783,6 +1786,20 @@ func blockProtectionIdentityFor(r *pool.Message) blockProtectionIdentity {
 		}
 	}
 	return blockProtectionIdentity{}
+}
+
+func blockProtectionIdentityFromRequestInfo(info oscore.RequestInfo) blockProtectionIdentity {
+	if !info.Protected {
+		return blockProtectionIdentity{}
+	}
+	return blockProtectionIdentity{
+		protected:     true,
+		identityKnown: true,
+		senderIDSet:   true,
+		recipientID:   string(info.RecipientID),
+		idContext:     string(info.IDContext),
+		idContextSet:  info.IDContextSet,
+	}
 }
 
 func rawOSCOREOptions(options message.Options) string {
@@ -2029,7 +2046,7 @@ func (b *BlockWise[C]) appendReceivedBlock(w *responsewriter.ResponseWriter[C], 
 	cachedReceivedMessage.Remove(block.sizeType)
 	cachedReceivedMessage.SetType(r.Type())
 	if !bytes.Equal(cachedReceivedMessage.Token(), block.token) {
-		b.sendingMessagesCache.Delete(exchangeKeyForIdentity(cachedReceivedMessage.Code(), block.exchangeKey, block.identity))
+		b.sendingMessagesCache.Delete(block.sendingKey)
 	}
 	if block.blockType == message.Block1 {
 		// The completed request belongs to the final block's exchange.

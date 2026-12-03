@@ -525,8 +525,9 @@ func TestQBlock2NegotiatedSZXBodyCopyError(t *testing.T) {
 	request.SetCode(codes.POST)
 	request.SetType(message.Confirmable)
 	request.SetBody(&copyRequestBodySeeker{
-		reader:       bytes.NewReader([]byte("payload")),
-		failSeekCall: 1,
+		reader: bytes.NewReader([]byte("payload")),
+		// BodySize makes four seeks before the handler clone is copied.
+		failSeekCall: 5,
 		seekErr:      errors.New("request body position failed"),
 	})
 	value, err := EncodeQBlockOption(SZX32, 0, false)

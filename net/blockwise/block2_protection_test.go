@@ -191,6 +191,80 @@ func TestBlock2ContinuationKeepsOSCOREIdentity(t *testing.T) {
 	}
 }
 
+func TestWriteMessageBlock2ContinuationUsesRequestInfoIdentity(t *testing.T) {
+	r := newBlock1Receiver(t, time.Minute)
+	responseToken := message.Token{0x71}
+	const responseSize = 2 * testBlock1Size
+	info := oscore.RequestInfo{
+		Protected: true, RecipientID: []byte("client-a"),
+		IDContext: []byte("context-a"), IDContextSet: true,
+	}
+	response := r.cc.AcquireMessage(t.Context())
+	defer r.cc.ReleaseMessage(response)
+	response.SetCode(codes.Content)
+	response.SetToken(responseToken)
+	response.SetContext(oscore.ContextWithRequestInfo(response.Context(), info))
+	response.SetBody(bytes.NewReader(bytes.Repeat([]byte("A"), responseSize)))
+
+	var firstBlock []byte
+	require.NoError(t, r.bw.WriteMessage(response, SZX1024, 64*1024, r.remote,
+		func(msg *pool.Message) error {
+			require.Equal(t, codes.Content, msg.Code())
+			require.Equal(t, responseToken, msg.Token())
+			value, getErr := msg.GetOptionUint32(message.Block2)
+			require.NoError(t, getErr)
+			_, num, _, decodeErr := DecodeBlockOption(value)
+			require.NoError(t, decodeErr)
+			require.Zero(t, num)
+			var readErr error
+			firstBlock, readErr = msg.ReadBody()
+			return readErr
+		}))
+	require.Equal(t, bytes.Repeat([]byte("A"), testBlock1Size), firstBlock)
+
+	continuation := r.cc.AcquireMessage(t.Context())
+	defer r.cc.ReleaseMessage(continuation)
+	continuation.SetCode(codes.GET)
+	continuation.SetType(message.Confirmable)
+	continuation.SetToken(responseToken)
+	continuation.SetContext(oscore.ContextWithRequestInfo(continuation.Context(), info))
+	require.NoError(t, continuation.SetPath("/notification"))
+	block, err := EncodeBlockOption(SZX1024, 1, false)
+	require.NoError(t, err)
+	continuation.SetOptionUint32(message.Block2, block)
+	writer := responsewriter.New(r.cc.AcquireMessage(t.Context()), r.cc)
+	defer r.cc.ReleaseMessage(writer.Message())
+	writer.Message().SetToken(responseToken)
+	handlerCalls := 0
+	r.bw.Handle(writer, continuation, SZX1024, 64*1024, r.remote,
+		func(w *responsewriter.ResponseWriter[*testClient], _ *pool.Message) {
+			handlerCalls++
+			require.NoError(t, w.SetResponse(codes.Content, message.TextPlain,
+				bytes.NewReader(bytes.Repeat([]byte("B"), responseSize))))
+		})
+
+	require.Equal(t, 0, handlerCalls, "the identity-matched Block2 continuation must use the WriteMessage transfer")
+	require.Equal(t, codes.Content, writer.Message().Code())
+	_, num, _, err := func() (SZX, int64, bool, error) {
+		value, getErr := writer.Message().GetOptionUint32(message.Block2)
+		if getErr != nil {
+			return 0, 0, false, getErr
+		}
+		return DecodeBlockOption(value)
+	}()
+	require.NoError(t, err)
+	require.Equal(t, int64(1), num)
+	secondBlock, err := writer.Message().ReadBody()
+	require.NoError(t, err)
+	require.Equal(t, bytes.Repeat([]byte("A"), testBlock1Size), secondBlock)
+
+	r.bw.sendingMessagesCache.Range(func(key uint64, element *cache.Element[*sendingMessage]) bool {
+		r.bw.sendingMessagesCache.Delete(key)
+		r.cc.ReleaseMessage(element.Data().Message)
+		return true
+	})
+}
+
 func TestBlock2RawOSCOREContinuationIgnoresPartialIV(t *testing.T) {
 	cc := newTestClient()
 	bw := New(cc, time.Minute, func(error) {}, nil)
@@ -720,6 +794,7 @@ func TestBlock2BodyMethodContinuationRejectsForeignIdentity(t *testing.T) {
 		{name: "POST", code: codes.POST},
 		{name: "PUT", code: codes.PUT},
 		{name: "FETCH", code: codes.FETCH},
+		{name: "PATCH", code: codes.PATCH},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			existingResponse := cc.AcquireMessage(t.Context())
@@ -749,18 +824,12 @@ func TestBlock2BodyMethodContinuationRejectsForeignIdentity(t *testing.T) {
 
 			writer := responsewriter.New(cc.AcquireMessage(t.Context()), cc)
 			defer cc.ReleaseMessage(writer.Message())
-			handledCalls := 0
-			handler := func(*responsewriter.ResponseWriter[*testClient], *pool.Message) {
-				handledCalls++
-			}
-			_ = handler
 
 			_, element, err := bw.continueSendingMessage(
 				writer, request, SZX1024, 64*1024, test.code, exchangeKey, identityB,
 			)
 			require.ErrorIs(t, err, ErrBlock2TransferIdentityMismatch)
 			require.Nil(t, element)
-			require.Zero(t, handledCalls, "foreign continuation must not reach the application handler")
 			require.Same(t, entry, bw.sendingMessagesCache.Load(exchangeKey),
 				"foreign continuation must not replace or delete the original transfer")
 		})
@@ -777,7 +846,7 @@ func TestBlock2BodyMethodIdentityCollisionReturnsIncomplete(t *testing.T) {
 	}
 	identityBInfo := oscore.RequestInfo{Protected: true, RecipientID: []byte("client-b")}
 
-	for _, code := range []codes.Code{codes.POST, codes.PUT, codes.FETCH} {
+	for _, code := range []codes.Code{codes.POST, codes.PUT, codes.FETCH, codes.PATCH} {
 		t.Run(code.String(), func(t *testing.T) {
 			defer func() {
 				cc.mu.Lock()
@@ -968,7 +1037,7 @@ func TestReceivedGuardEvictionDeletesSendingEntryForMessageType(t *testing.T) {
 			incoming.SetCode(test.code)
 			incoming.SetContext(oscore.ContextWithRequestInfo(incoming.Context(), identityInfo))
 			guard, locked, err := bw.getOrCreateReceivedMessageGuard(
-				incoming, exchangeKey, 0, time.Now().Add(-time.Second))
+				incoming, exchangeKey, 0, sendingKey, time.Now().Add(-time.Second))
 			require.NoError(t, err)
 			require.True(t, locked)
 			guard.Release(1)
