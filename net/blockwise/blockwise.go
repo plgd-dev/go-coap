@@ -185,7 +185,9 @@ type sendingMessage struct {
 	endpoint string
 	// trackedRequest distinguishes request entries from cached responses.
 	trackedRequest bool
-	// peerEndpoint records the destination of a request tracked by Do.
+	// peerEndpoint records the destination of a request tracked by Do. A reply
+	// arriving from another address (for example, through an asymmetric proxy)
+	// is not paired by token alone.
 	peerEndpoint string
 }
 
@@ -1243,6 +1245,10 @@ func (b *BlockWise[C]) getSentRequest(exchangeKey uint64, token message.Token, r
 	return request
 }
 
+// getSentRequestWithEndpointStatus pairs tracked requests by exchange and peer.
+// The peer check intentionally rejects a response whose observed source differs
+// from the request destination, which can happen when a proxy changes the return
+// path or source address.
 func (b *BlockWise[C]) getSentRequestWithEndpointStatus(exchangeKey uint64, token message.Token, remoteAddr net.Addr) (*pool.Message, bool) {
 	value := b.sendingMessagesCache.Load(exchangeKey)
 	if value == nil {

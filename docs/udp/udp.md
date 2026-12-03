@@ -75,6 +75,21 @@ detected before transmission, `UDPConn.WriteWithContext` can return a
 to check for `context.Canceled` or `context.DeadlineExceeded` rather than
 comparing errors directly.
 
+## Protocol diagnostics
+
+Pass `options.WithDebug` to a UDP client or server to receive protocol
+diagnostics. The callback takes a `fmt.Printf`-style format string and
+arguments; message text is intended for troubleshooting and may change between
+releases.
+
+```go
+co, err := udp.Dial("localhost:5688",
+    options.WithDebug(func(format string, args ...any) {
+        log.Printf(format, args...)
+    }),
+)
+```
+
 Closing a UDP session cancels its pending writes and drains them before the
 endpoint's retention period starts. Do not close a UDP session while holding a
 lock needed by its in-flight writes. Multicast interface discovery runs outside
@@ -89,6 +104,9 @@ discovery and is checked before transmission.
 The default handlers reject unclaimed Confirmable responses, including
 notifications for unknown tokens, with an empty Reset. Custom handlers can
 handle unsolicited responses themselves.
+
+For UDP peer matching behind proxies and Kubernetes Services, see the
+[Kubernetes networking guide](../kubernetes/kubernetes.md).
 
 See the [Q-Blockwise](../qblockwise/qblockwise.md) and
 [OSCORE](../oscore/oscore.md) guides for configuration and limitations.

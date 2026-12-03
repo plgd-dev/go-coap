@@ -1460,6 +1460,8 @@ func (cc *Conn) handleUnpairedBlock2Response(
 	// A CON Block2 response without BlockWise request state is delivered to its
 	// explicitly registered token handler and acknowledged. If BlockWise found a
 	// tracked request for another peer, reject it with RST instead of token-matching.
+	// This can reject legitimate traffic when a proxy changes the response source;
+	// see docs/kubernetes/kubernetes.md for the endpoint-matching constraints.
 	return cc.handleResponseClassWithRequestHandlers(rw, rm, allowTokenHandler, true)
 }
 
@@ -1791,6 +1793,7 @@ func rejectResponseToNonRequest(reqType message.Type, reqMessageID int32, w *res
 
 type responseContext struct {
 	reqType         message.Type
+	reqCode         codes.Code
 	reqIsRequest    bool
 	reqMessageID    int32
 	responseHandled bool
@@ -1809,7 +1812,7 @@ func (cc *Conn) processResponse(ctx responseContext, w *responsewriter.ResponseW
 	}
 	if shouldRejectResponseToNonRequest(ctx.reqIsRequest, ctx.responseHandled, w) {
 		if cc.debug != nil {
-			cc.debugf("udp response: reject unmatched: req_type=%v mid=%d response_handled=%t output_code=%v modified=%t", ctx.reqType, ctx.reqMessageID, ctx.responseHandled, w.Message().Code(), w.Message().IsModified())
+			cc.debugf("udp response: reject unmatched: req_type=%v req_code=%v mid=%d response_handled=%t", ctx.reqType, ctx.reqCode, ctx.reqMessageID, ctx.responseHandled)
 		}
 		rejectResponseToNonRequest(ctx.reqType, ctx.reqMessageID, w)
 		return nil
@@ -1836,7 +1839,7 @@ func (cc *Conn) processResponse(ctx responseContext, w *responsewriter.ResponseW
 
 func (cc *Conn) processMatchedNonRequestResponse(ctx responseContext, w *responsewriter.ResponseWriter[*Conn]) error {
 	if cc.debug != nil {
-		cc.debugf("udp response: matched response disposition: req_type=%v mid=%d output_code=%v modified=%t", ctx.reqType, ctx.reqMessageID, w.Message().Code(), w.Message().IsModified())
+		cc.debugf("udp response: matched response disposition: req_type=%v req_code=%v mid=%d", ctx.reqType, ctx.reqCode, ctx.reqMessageID)
 	}
 	if w.Message().IsModified() && w.Message().Type() == message.Reset {
 		return cc.processPongOrResetResponse(ctx.reqType, ctx.reqMessageID, w)
@@ -1859,7 +1862,7 @@ func (cc *Conn) processRequestClassResponse(ctx responseContext, w *responsewrit
 	}
 	if !ctx.responseHandled {
 		if cc.debug != nil {
-			cc.debugf("udp response: no match, dropping/rejecting: req_type=%v mid=%d code=%v", ctx.reqType, ctx.reqMessageID, w.Message().Code())
+			cc.debugf("udp response: no match, dropping/rejecting: req_type=%v req_code=%v mid=%d", ctx.reqType, ctx.reqCode, ctx.reqMessageID)
 		}
 		rejectResponseToNonRequest(ctx.reqType, ctx.reqMessageID, w)
 		return nil
@@ -2020,6 +2023,7 @@ func (cc *Conn) handleReq(w *responsewriter.ResponseWriter[*Conn], req *pool.Mes
 
 	err := cc.processResponse(responseContext{
 		reqType:         reqType,
+		reqCode:         reqCode,
 		reqIsRequest:    reqIsRequest,
 		reqMessageID:    reqMessageID,
 		responseHandled: responseHandled,

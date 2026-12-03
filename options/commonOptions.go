@@ -24,6 +24,7 @@ import (
 
 type (
 	ErrorFunc = config.ErrorFunc
+	// DebugFunc receives printf-style protocol diagnostic messages.
 	DebugFunc = config.DebugFunc
 )
 
@@ -52,7 +53,9 @@ func (o DebugOpt) UDPClientApply(cfg *udpClient.Config) {
 	cfg.Debug = o.debug
 }
 
-// WithDebug enables protocol diagnostics through the supplied callback.
+// WithDebug enables protocol diagnostics through the supplied printf-style
+// callback. Diagnostics are currently emitted by UDP clients and servers and
+// DTLS servers. TCP and TLS clients and servers accept this option but ignore it.
 func WithDebug(debug DebugFunc) DebugOpt {
 	return DebugOpt{debug: debug}
 }

@@ -3,6 +3,11 @@
 See the [simple server](../../examples/simple/server/main.go) and
 [client](../../examples/simple/client/main.go) examples.
 
+## Protocol diagnostics
+
+TCP and TLS clients and servers accept `options.WithDebug` for API consistency,
+but currently ignore it and do not emit protocol diagnostics.
+
 ## Server handshake limits
 
 TCP-TLS servers allow at most 1,024 concurrent handshakes by default, with a

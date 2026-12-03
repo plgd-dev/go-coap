@@ -76,13 +76,14 @@ func (h *Handler[C]) Handle(w *responsewriter.ResponseWriter[C], r *pool.Message
 // or forwards the message to the next handler. It reports whether an
 // observation handled the message.
 func (h *Handler[C]) HandleNotificationOrNext(w *responsewriter.ResponseWriter[C], r *pool.Message) bool {
+	code, messageID, token := r.Code(), r.MessageID(), r.Token()
 	if o, ok := h.observations.Load(r.Token().Hash()); ok {
 		if o.handleNotification(r) {
 			return true
 		}
 	}
 	if h.debug != nil {
-		h.debugf("observation: unmatched notification code=%v mid=%d token=%x; forwarding to next handler", r.Code(), r.MessageID(), r.Token())
+		h.debugf("observation: unmatched notification code=%v mid=%d token=%x; forwarding to next handler", code, messageID, token)
 	}
 	h.next(w, r)
 	return false
@@ -181,7 +182,7 @@ func (h *Handler[C]) NewObservation(req *pool.Message, observeFunc func(req *poo
 	if err != nil {
 		return nil, err
 	}
-	resp, err := waitForInitialResponse(req, h.cc.Context(), respObservationChan)
+	resp, err := waitForInitialResponse(req.Context(), h.cc.Context(), respObservationChan)
 	if err != nil {
 		return nil, err
 	}
@@ -195,10 +196,10 @@ func (h *Handler[C]) NewObservation(req *pool.Message, observeFunc func(req *poo
 	return o, nil
 }
 
-func waitForInitialResponse(req *pool.Message, connectionContext context.Context, respObservationChan <-chan respObservationMessage) (respObservationMessage, error) {
+func waitForInitialResponse(requestContext, connectionContext context.Context, respObservationChan <-chan respObservationMessage) (respObservationMessage, error) {
 	select {
-	case <-req.Context().Done():
-		return respObservationMessage{}, req.Context().Err()
+	case <-requestContext.Done():
+		return respObservationMessage{}, requestContext.Err()
 	case <-connectionContext.Done():
 		return respObservationMessage{}, fmt.Errorf("connection was closed: %w", connectionContext.Err())
 	case resp := <-respObservationChan:
@@ -258,7 +259,10 @@ type respObservationMessage struct {
 
 // Observation represents subscription to resource on the server
 type Observation[C Client] struct {
-	req                 message.Message
+	req message.Message
+	// peerEndpoint is the remote address captured when the Observe request was
+	// sent. Notifications from a different source are not accepted on endpoint-
+	// validated dispatch paths, even when their token matches.
 	peerEndpoint        string
 	observeFunc         func(req *pool.Message)
 	respObservationChan chan respObservationMessage

@@ -276,16 +276,20 @@ func TestBlock2ResponseFromWrongEndpointCannotMatchObservation(t *testing.T) {
 func TestExternalHandlerDebugLogUsesCapturedMessageMetadata(t *testing.T) {
 	session := newRecordingSession()
 	var cc *Conn
+	released := make(chan struct{})
 	cfg := DefaultConfig
 	cfg.BlockwiseEnable = false
 	cfg.UnmatchedResponseHandler = func(_ *responsewriter.ResponseWriter[*Conn], response *pool.Message) bool {
-		cc.ReleaseMessage(response)
-		reused := cc.AcquireMessage(context.Background())
-		reused.SetCode(codes.NotFound)
-		reused.SetType(message.NonConfirmable)
-		reused.SetMessageID(99)
-		reused.SetToken([]byte("reused"))
-		cc.ReleaseMessage(reused)
+		go func() {
+			cc.ReleaseMessage(response)
+			reused := cc.AcquireMessage(context.Background())
+			reused.SetCode(codes.NotFound)
+			reused.SetType(message.NonConfirmable)
+			reused.SetMessageID(99)
+			reused.SetToken([]byte("reused"))
+			cc.ReleaseMessage(reused)
+			close(released)
+		}()
 		return true
 	}
 	cc = NewConnWithOpts(session, &cfg)
@@ -305,6 +309,7 @@ func TestExternalHandlerDebugLogUsesCapturedMessageMetadata(t *testing.T) {
 	defer cc.ReleaseMessage(writer.Message())
 
 	require.True(t, cc.handleResponseClass(writer, request))
+	<-released
 	require.Contains(t, logs[len(logs)-1],
 		fmt.Sprintf("code=%v type=%v mid=%d token=%x", codes.Content, message.Confirmable, 0x6789, token))
 	require.NotContains(t, logs[len(logs)-1], "reused")

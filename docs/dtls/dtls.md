@@ -63,6 +63,14 @@ Server writes use a five-second timeout by default, configurable with
 `options.WithServerWriteTimeout`. Nonpositive values disable the timeout. The
 timeout includes waiting for the connection's write gate.
 
+## Protocol diagnostics
+
+DTLS servers emit protocol diagnostics when configured with
+`options.WithDebug`. Its callback receives a `fmt.Printf`-style format string
+and arguments; message text is intended for troubleshooting and may change
+between releases. DTLS clients currently accept the option but do not emit
+diagnostics.
+
 Writes are synchronous. Cancellation and timeout interrupt a write through the
 connection write deadline. Pion's per-session deadline cannot interrupt a write
 already in flight on the shared UDP socket, so the call remains blocked until

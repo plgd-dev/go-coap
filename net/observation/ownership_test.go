@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"runtime"
 	"sync/atomic"
 	"testing"
 
@@ -149,6 +150,45 @@ func TestHandleNotificationFromChecksPeerAndLogsBeforeOwnershipTransfer(t *testi
 	require.True(t, handler.HandleNotificationFrom(response, peerA))
 	require.Equal(t, 1, callbacks)
 	require.Contains(t, logs[len(logs)-1], fmt.Sprintf("matched=true code=%v mid=%d token=%x", codes.Content, 77, token))
+}
+
+func TestHandleNotificationDebugDoesNotReadMessageReleasedConcurrently(t *testing.T) {
+	peer := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 5683}
+	cc := &endpointOwnershipClient{ownershipClient: new(ownershipClient), remoteAddr: peer}
+	var logs []string
+	handler := NewHandler[*endpointOwnershipClient](cc, nil, nil)
+	handler.SetDebug(func(format string, args ...any) {
+		logs = append(logs, fmt.Sprintf(format, args...))
+	})
+
+	for i := range 100 {
+		token := message.Token(fmt.Sprintf("observe-%d", i))
+		releaseMessage := make(chan struct{})
+		released := make(chan struct{})
+		observation := newObservation(message.Message{Code: codes.GET, Token: token}, handler,
+			func(response *pool.Message) {
+				go func() {
+					<-releaseMessage
+					runtime.Gosched()
+					cc.ReleaseMessage(response)
+					close(released)
+				}()
+				close(releaseMessage)
+			}, make(chan respObservationMessage, 1))
+		_, loaded := handler.observations.LoadOrStore(token.Hash(), observation)
+		require.False(t, loaded)
+
+		response := pool.NewMessage(context.Background())
+		response.SetCode(codes.Content)
+		response.SetMessageID(int32(i))
+		response.SetToken(token)
+		response.SetObserve(1)
+		require.True(t, handler.HandleNotificationFrom(response, peer))
+		<-released
+		require.Contains(t, logs[len(logs)-1],
+			fmt.Sprintf("matched=true code=%v mid=%d token=%x", codes.Content, i, token))
+		handler.removeObservation(token.Hash(), observation)
+	}
 }
 
 func TestNotificationRacingObservationCancellation(t *testing.T) {

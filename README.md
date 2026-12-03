@@ -49,6 +49,7 @@ Go-CoAP provides CoAP servers and clients for UDP, DTLS, TCP and TLS.
 - [UDP](docs/udp/udp.md)
 - [DTLS](docs/dtls/dtls.md)
 - [TCP and TLS](docs/tcp/tcp.md)
+- [Kubernetes networking and UDP peer matching](docs/kubernetes/kubernetes.md)
 - [Q-Blockwise](docs/qblockwise/qblockwise.md)
 - [OSCORE](docs/oscore/oscore.md)
 

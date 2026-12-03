@@ -15,7 +15,9 @@ import (
 )
 
 type (
-	ErrorFunc                                           = func(error)
+	ErrorFunc = func(error)
+	// DebugFunc receives a printf-style format string and its arguments for
+	// protocol diagnostic messages.
 	DebugFunc                                           = func(format string, args ...any)
 	HandlerFunc[C responsewriter.Client]                func(w *responsewriter.ResponseWriter[C], r *pool.Message)
 	ProcessReceivedMessageFunc[C responsewriter.Client] func(req *pool.Message, cc C, handler HandlerFunc[C])
