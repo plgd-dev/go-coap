@@ -5,17 +5,21 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"testing"
 
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
+	"github.com/plgd-dev/go-coap/v3/message/pool"
+	"github.com/plgd-dev/go-coap/v3/mux"
 	"github.com/plgd-dev/go-coap/v3/net/oscore"
 )
 
 const (
 	testOriginHost = "origin.example"
 	testPublicIPv4 = "8.8.8.8"
+	testProxyID    = "proxy-a"
 )
 
 type testOrigin struct {
@@ -124,6 +128,36 @@ func TestForwarderRequiresTargetAllowlist(t *testing.T) {
 	_, err := forwarder.Forward(context.Background(), validProtectedProxyRequest(t))
 	if !errors.Is(err, ErrInvalidForwarderConfig) {
 		t.Fatalf("Forward error = %v", err)
+	}
+}
+
+func TestForwarderRejectsInvalidDiagnosticConfiguration(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		proxyID string
+		maxSize int
+	}{
+		{name: "proxy identifier contains space", proxyID: "proxy id"},
+		{name: "proxy identifier is not UTF-8", proxyID: string([]byte{0xff})},
+		{name: "negative payload size", proxyID: testProxyID, maxSize: -1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			forwarder := Forwarder{
+				ProxyID:                  test.proxyID,
+				MaxDiagnosticPayloadSize: test.maxSize,
+				RoundTripper: RoundTripperFunc(func(
+					context.Context, oscore.ProxyTarget, message.Message,
+				) (message.Message, error) {
+					t.Fatal("round trip called with invalid configuration")
+					return message.Message{}, nil
+				}),
+				AllowTarget: func(context.Context, oscore.ProxyTarget) bool { return true },
+			}
+			_, err := forwarder.Forward(context.Background(), validProtectedProxyRequest(t))
+			if !errors.Is(err, ErrInvalidForwarderConfig) {
+				t.Fatalf("Forward error = %v, want ErrInvalidForwarderConfig", err)
+			}
+		})
 	}
 }
 
@@ -336,9 +370,11 @@ func TestForwarderDecrementsHopLimit(t *testing.T) {
 		initialHopLimit uint8
 		want            uint32
 	}{
+		{name: "two", received: []byte{2}, want: 1},
 		{name: "received", received: []byte{4}, want: 3},
-		{name: "absent", want: defaultInitialHopLimit},
-		{name: "absent with configured initial", initialHopLimit: 3, want: 3},
+		{name: "maximum", received: []byte{255}, want: 254},
+		{name: "absent", want: defaultInitialHopLimit - 1},
+		{name: "absent with configured initial", initialHopLimit: 3, want: 2},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			var forwarded message.Message
@@ -373,6 +409,38 @@ func TestForwarderDecrementsHopLimit(t *testing.T) {
 	}
 }
 
+func TestForwarderIgnoresDuplicateHopLimitAsUnknownElectiveOption(t *testing.T) {
+	request := validProtectedProxyRequest(t)
+	request.Options = append(request.Options,
+		message.Option{ID: message.HopLimit, Value: []byte{4}},
+		message.Option{ID: message.HopLimit, Value: []byte{9}},
+	)
+	sortOptions(request.Options)
+
+	var forwarded message.Message
+	forwarder := Forwarder{
+		RoundTripper: RoundTripperFunc(func(
+			_ context.Context, _ oscore.ProxyTarget, request message.Message,
+		) (message.Message, error) {
+			forwarded = request
+			return message.Message{Code: codes.Content, Token: request.Token}, nil
+		}),
+		AllowTarget: func(context.Context, oscore.ProxyTarget) bool { return true },
+	}
+	if _, err := forwarder.Forward(context.Background(), request); err != nil {
+		t.Fatal(err)
+	}
+	var hopLimits []byte
+	for _, option := range forwarded.Options {
+		if option.ID == message.HopLimit {
+			hopLimits = append(hopLimits, option.Value[0])
+		}
+	}
+	if len(hopLimits) != 1 || hopLimits[0] != 3 {
+		t.Fatalf("forwarded Hop-Limit values = %v, want [3]", hopLimits)
+	}
+}
+
 func TestForwarderRejectsExhaustedAndInvalidHopLimit(t *testing.T) {
 	for _, test := range []struct {
 		name     string
@@ -383,7 +451,8 @@ func TestForwarderRejectsExhaustedAndInvalidHopLimit(t *testing.T) {
 		{name: "exhausted", value: []byte{1}, wantErr: ErrHopLimitReached, wantCode: codes.HopLimitReached},
 		{name: "zero", value: []byte{0}, wantErr: ErrInvalidRequest, wantCode: codes.BadRequest},
 		{name: "empty", value: []byte{}, wantErr: ErrInvalidRequest, wantCode: codes.BadRequest},
-		{name: "too long", value: []byte{0, 1}, wantErr: ErrInvalidRequest, wantCode: codes.BadRequest},
+		{name: "leading zero encoding", value: []byte{0, 1}, wantErr: ErrInvalidRequest, wantCode: codes.BadRequest},
+		{name: "too long", value: []byte{1, 1}, wantErr: ErrInvalidRequest, wantCode: codes.BadRequest},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			originCalled := false
@@ -412,6 +481,58 @@ func TestForwarderRejectsExhaustedAndInvalidHopLimit(t *testing.T) {
 				t.Fatal("request was forwarded although it cannot take another hop")
 			}
 		})
+	}
+}
+
+func TestForwarderRejectsInitialHopLimitOfOne(t *testing.T) {
+	originCalled := false
+	forwarder := Forwarder{
+		InitialHopLimit: 1,
+		RoundTripper: RoundTripperFunc(func(
+			context.Context, oscore.ProxyTarget, message.Message,
+		) (message.Message, error) {
+			originCalled = true
+			return message.Message{}, nil
+		}),
+		AllowTarget: func(context.Context, oscore.ProxyTarget) bool { return true },
+	}
+
+	_, err := forwarder.Forward(context.Background(), validProtectedProxyRequest(t))
+	if !errors.Is(err, ErrHopLimitReached) {
+		t.Fatalf("Forward error = %v, want ErrHopLimitReached", err)
+	}
+	if originCalled {
+		t.Fatal("request was forwarded with an exhausted initial Hop-Limit")
+	}
+}
+
+func TestForwarderRejectsExhaustedHopLimitBeforeRateLimit(t *testing.T) {
+	request := validProtectedProxyRequest(t)
+	request.Options = append(request.Options, message.Option{
+		ID: message.HopLimit, Value: []byte{1},
+	})
+	sortOptions(request.Options)
+	rateLimitCalled := false
+	forwarder := Forwarder{
+		RoundTripper: RoundTripperFunc(func(
+			context.Context, oscore.ProxyTarget, message.Message,
+		) (message.Message, error) {
+			t.Fatal("round trip called for exhausted Hop-Limit")
+			return message.Message{}, nil
+		}),
+		AllowTarget: func(context.Context, oscore.ProxyTarget) bool { return true },
+		RateLimit: func(context.Context, net.Addr, oscore.ProxyTarget) bool {
+			rateLimitCalled = true
+			return true
+		},
+	}
+
+	_, err := forwarder.Forward(context.Background(), request)
+	if !errors.Is(err, ErrHopLimitReached) {
+		t.Fatalf("Forward error = %v, want ErrHopLimitReached", err)
+	}
+	if rateLimitCalled {
+		t.Fatal("rate limiter called for an exhausted Hop-Limit")
 	}
 }
 
@@ -444,12 +565,299 @@ func TestForwarderStopsForwardingLoop(t *testing.T) {
 	if !errors.Is(err, ErrHopLimitReached) {
 		t.Fatalf("Forward error = %v, want ErrHopLimitReached", err)
 	}
-	if hops != defaultInitialHopLimit {
-		t.Fatalf("forwarded hops = %d, want %d", hops, defaultInitialHopLimit)
+	if hops != defaultInitialHopLimit-1 {
+		t.Fatalf("forwarded hops = %d, want %d", hops, defaultInitialHopLimit-1)
 	}
 	if got := errorCode(err); got != codes.HopLimitReached {
 		t.Fatalf("errorCode = %v, want 5.08", got)
 	}
+}
+
+func TestForwarderAddsProxyIDToReceivedHopLimitResponse(t *testing.T) {
+	request := validProtectedProxyRequest(t)
+	forwarder := Forwarder{
+		ProxyID:                  testProxyID,
+		MaxDiagnosticPayloadSize: 64,
+		RoundTripper: RoundTripperFunc(func(
+			_ context.Context, _ oscore.ProxyTarget, request message.Message,
+		) (message.Message, error) {
+			return message.Message{
+				Code:    codes.HopLimitReached,
+				Token:   request.Token,
+				Payload: []byte("proxy-origin"),
+				Options: message.Options{{
+					ID:    message.ContentFormat,
+					Value: []byte{byte(message.TextPlain)},
+				}},
+			}, nil
+		}),
+		AllowTarget: func(context.Context, oscore.ProxyTarget) bool { return true },
+	}
+
+	response, err := forwarder.Forward(context.Background(), request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := string(response.Payload), "proxy-a proxy-origin"; got != want {
+		t.Fatalf("diagnostic payload = %q, want %q", got, want)
+	}
+	if response.Options.HasOption(message.ContentFormat) {
+		t.Fatal("5.08 response has a Content-Format option")
+	}
+}
+
+func TestForwarderPropagatesHopLimitDiagnosticIdentifiers(t *testing.T) {
+	response := message.Message{Code: codes.HopLimitReached, Payload: []byte("origin")}
+	for _, proxyID := range []string{testProxyID, "proxy-b"} {
+		forwarder := Forwarder{MaxDiagnosticPayloadSize: 64}
+		var err error
+		response, err = forwarder.prepareHopLimitResponse(response, proxyID)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got, want := string(response.Payload), "proxy-b proxy-a origin"; got != want {
+		t.Fatalf("diagnostic payload = %q, want %q", got, want)
+	}
+}
+
+func TestForwarderDoesNotForwardHopLimitResponseContainingOwnID(t *testing.T) {
+	request := validProtectedProxyRequest(t)
+	forwarder := Forwarder{
+		ProxyID: testProxyID,
+		RoundTripper: RoundTripperFunc(func(
+			_ context.Context, _ oscore.ProxyTarget, request message.Message,
+		) (message.Message, error) {
+			return message.Message{
+				Code:    codes.HopLimitReached,
+				Token:   request.Token,
+				Payload: []byte("proxy-b proxy-a proxy-origin"),
+			}, nil
+		}),
+		AllowTarget: func(context.Context, oscore.ProxyTarget) bool { return true },
+	}
+
+	_, err := forwarder.Forward(context.Background(), request)
+	if !errors.Is(err, ErrHopLimitLoop) {
+		t.Fatalf("Forward error = %v, want ErrHopLimitLoop", err)
+	}
+	if got := errorCode(err); got != codes.HopLimitReached {
+		t.Fatalf("errorCode = %v, want 5.08", got)
+	}
+}
+
+func TestForwarderRespectsHopLimitDiagnosticPayloadSize(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		max  int
+		want string
+	}{
+		{name: "fits", max: len("proxy data"), want: "proxy data"},
+		{name: "does not fit", max: len("proxy data") - 1, want: "data"},
+		{name: "unknown path MTU budget", want: "data"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			response, err := (&Forwarder{MaxDiagnosticPayloadSize: test.max}).
+				prepareHopLimitResponse(message.Message{
+					Code:    codes.HopLimitReached,
+					Payload: []byte("data"),
+					Options: message.Options{{
+						ID:    message.ContentFormat,
+						Value: []byte{byte(message.TextPlain)},
+					}},
+				}, "proxy")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := string(response.Payload); got != test.want {
+				t.Fatalf("diagnostic payload = %q, want %q", got, test.want)
+			}
+			if response.Options.HasOption(message.ContentFormat) {
+				t.Fatal("5.08 response has a Content-Format option")
+			}
+		})
+	}
+}
+
+func TestForwarderStripsDiagnosticPayloadWhenConfigured(t *testing.T) {
+	for _, proxyID := range []string{testProxyID, ""} {
+		response, err := (&Forwarder{StripDiagnosticPayload: true}).
+			prepareHopLimitResponse(message.Message{
+				Code:    codes.HopLimitReached,
+				Payload: []byte("proxy-b proxy-origin"),
+				Options: message.Options{{
+					ID:    message.ContentFormat,
+					Value: []byte{byte(message.TextPlain)},
+				}},
+			}, proxyID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(response.Payload) != 0 {
+			t.Fatalf("diagnostic payload with proxy ID %q = %q, want empty", proxyID, response.Payload)
+		}
+		if response.Options.HasOption(message.ContentFormat) {
+			t.Fatal("5.08 response has a Content-Format option")
+		}
+	}
+}
+
+func TestSetHopLimitErrorResponseOmitsContentFormat(t *testing.T) {
+	response := pool.NewMessage(context.Background())
+	response.SetContentFormat(message.TextPlain)
+
+	setHopLimitErrorResponse(response, testProxyID, len(testProxyID), false)
+
+	if response.Code() != codes.HopLimitReached {
+		t.Fatalf("response code = %v, want 5.08", response.Code())
+	}
+	if response.Options().HasOption(message.ContentFormat) {
+		t.Fatal("5.08 response has a Content-Format option")
+	}
+	payload, err := response.ReadBody()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := string(payload), testProxyID; got != want {
+		t.Fatalf("diagnostic payload = %q, want %q", got, want)
+	}
+}
+
+func TestSetHopLimitErrorResponseCanStripPayload(t *testing.T) {
+	response := pool.NewMessage(context.Background())
+
+	setHopLimitErrorResponse(response, testProxyID, 64, true)
+
+	payload, err := response.ReadBody()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(payload) != 0 {
+		t.Fatalf("diagnostic payload = %q, want empty", payload)
+	}
+}
+
+func TestSetHopLimitErrorResponseOmitsIdentifierWithoutMTUBudget(t *testing.T) {
+	response := pool.NewMessage(context.Background())
+
+	setHopLimitErrorResponse(response, testProxyID, 0, false)
+
+	payload, err := response.ReadBody()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(payload) != 0 {
+		t.Fatalf("diagnostic payload = %q, want empty without an MTU budget", payload)
+	}
+}
+
+func TestServeCOAPReportsExhaustedHopLimit(t *testing.T) {
+	request := pool.NewMessage(context.Background())
+	coapRequest := validProtectedProxyRequest(t)
+	coapRequest.Options = append(coapRequest.Options, message.Option{
+		ID: message.HopLimit, Value: []byte{1},
+	})
+	sortOptions(coapRequest.Options)
+	request.SetMessage(coapRequest)
+	response := pool.NewMessage(context.Background())
+	writer := &forwarderTestResponseWriter{
+		message: response,
+		conn:    forwarderTestConn{},
+	}
+	var reported error
+	forwarder := Forwarder{
+		ProxyID:                  testProxyID,
+		MaxDiagnosticPayloadSize: 64,
+		RoundTripper: RoundTripperFunc(func(
+			context.Context, oscore.ProxyTarget, message.Message,
+		) (message.Message, error) {
+			t.Fatal("round trip called for exhausted Hop-Limit")
+			return message.Message{}, nil
+		}),
+		AllowTarget: func(context.Context, oscore.ProxyTarget) bool { return true },
+		OnError: func(err error) {
+			reported = err
+		},
+	}
+
+	forwarder.ServeCOAP(writer, &mux.Message{Message: request})
+
+	if !errors.Is(reported, ErrHopLimitReached) {
+		t.Fatalf("OnError received %v, want ErrHopLimitReached", reported)
+	}
+	if response.Code() != codes.HopLimitReached {
+		t.Fatalf("response code = %v, want 5.08", response.Code())
+	}
+	if response.Options().HasOption(message.ContentFormat) {
+		t.Fatal("5.08 response has a Content-Format option")
+	}
+	payload, err := response.ReadBody()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := string(payload), testProxyID; got != want {
+		t.Fatalf("diagnostic payload = %q, want %q", got, want)
+	}
+}
+
+type forwarderTestResponseWriter struct {
+	mux.ResponseWriter
+	message *pool.Message
+	conn    mux.Conn
+}
+
+func (w *forwarderTestResponseWriter) SetResponse(
+	code codes.Code,
+	_ message.MediaType,
+	body io.ReadSeeker,
+	opts ...message.Option,
+) error {
+	w.message.SetCode(code)
+	w.message.ResetOptionsTo(opts)
+	if body != nil {
+		w.message.SetBody(body)
+	}
+	return nil
+}
+
+func (w *forwarderTestResponseWriter) Conn() mux.Conn {
+	return w.conn
+}
+
+func (w *forwarderTestResponseWriter) Message() *pool.Message {
+	return w.message
+}
+
+type forwarderTestConn struct {
+	mux.Conn
+}
+
+func (forwarderTestConn) RemoteAddr() net.Addr {
+	return nil
+}
+
+func (forwarderTestConn) NetConn() net.Conn {
+	return nil
+}
+
+func TestLocalProxyIdentifierUsesServerConnectionAddress(t *testing.T) {
+	serverConn, clientConn := net.Pipe()
+	defer serverConn.Close()
+	defer clientConn.Close()
+
+	got := localProxyIdentifier(localAddressTestConn{conn: serverConn})
+	if want := serverConn.LocalAddr().String(); got != want {
+		t.Fatalf("local proxy identifier = %q, want %q", got, want)
+	}
+}
+
+type localAddressTestConn struct {
+	mux.Conn
+	conn net.Conn
+}
+
+func (c localAddressTestConn) NetConn() net.Conn {
+	return c.conn
 }
 
 // relayedProxyRequest restores the Proxy-Uri a looping proxy would present,

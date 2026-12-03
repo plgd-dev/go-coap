@@ -11,9 +11,12 @@ import (
 	"net"
 	"net/netip"
 	"strconv"
+	"strings"
+	"unicode/utf8"
 
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
+	"github.com/plgd-dev/go-coap/v3/message/pool"
 	"github.com/plgd-dev/go-coap/v3/mux"
 	"github.com/plgd-dev/go-coap/v3/net/oscore"
 )
@@ -26,9 +29,10 @@ var (
 	ErrUnsupportedOperation   = errors.New("unsupported OSCORE proxy operation")
 	ErrInvalidForwarderConfig = errors.New("invalid OSCORE proxy forwarder configuration")
 	ErrHopLimitReached        = errors.New("OSCORE proxy hop limit reached")
+	ErrHopLimitLoop           = errors.New("OSCORE proxy loop detected in diagnostic payload")
 )
 
-// defaultInitialHopLimit is the initial Hop-Limit RFC 8768 section 3 mandates
+// defaultInitialHopLimit is the default Hop-Limit RFC 8768 section 3 requires
 // when no value is explicitly configured.
 const defaultInitialHopLimit = 16
 
@@ -156,6 +160,19 @@ type Forwarder struct {
 	// carries none, so that loops through proxies which omit the option are
 	// still bounded (RFC 8768 section 3). Zero selects 16.
 	InitialHopLimit uint8
+	// ProxyID is included in diagnostic payloads for 5.08 responses and used
+	// to detect loops in received 5.08 responses. If empty, ServeCOAP uses the
+	// local address of the server connection.
+	ProxyID string
+	// MaxDiagnosticPayloadSize is the diagnostic payload budget, in bytes,
+	// remaining after accounting for the path MTU and other message fields.
+	// Oversized received payloads are passed through unchanged. Zero disables
+	// adding diagnostic identifiers because no path-MTU budget is known.
+	MaxDiagnosticPayloadSize int
+	// StripDiagnosticPayload removes received 5.08 diagnostic payloads and
+	// suppresses payloads generated locally. Use this at administrative
+	// boundaries to avoid disclosing topology information.
+	StripDiagnosticPayload bool
 }
 
 // Forward validates and routes an opaque OSCORE request. The Proxy-Uri must
@@ -167,16 +184,25 @@ func (f *Forwarder) Forward(ctx context.Context, request message.Message) (messa
 // ForwardFrom validates and routes an opaque OSCORE request while exposing the
 // transport peer to the optional rate limiter.
 func (f *Forwarder) ForwardFrom(ctx context.Context, peer net.Addr, request message.Message) (message.Message, error) {
+	return f.forwardFrom(ctx, peer, request, f.proxyIdentifier())
+}
+
+func (f *Forwarder) forwardFrom(
+	ctx context.Context,
+	peer net.Addr,
+	request message.Message,
+	proxyID string,
+) (message.Message, error) {
 	target, err := f.validate(ctx, request)
+	if err != nil {
+		return message.Message{}, err
+	}
+	forwarded, err := prepareForwardedRequest(request, target, f.InitialHopLimit)
 	if err != nil {
 		return message.Message{}, err
 	}
 	if f.RateLimit != nil && !f.RateLimit(ctx, peer, target) {
 		return message.Message{}, fmt.Errorf("%w: %s", ErrRateLimited, target.AuthorityURI())
-	}
-	forwarded, err := prepareForwardedRequest(request, target, f.InitialHopLimit)
-	if err != nil {
-		return message.Message{}, err
 	}
 	response, err := f.RoundTripper.RoundTrip(ctx, target, forwarded)
 	if err != nil {
@@ -185,12 +211,21 @@ func (f *Forwarder) ForwardFrom(ctx context.Context, peer net.Addr, request mess
 	if !oscore.IsResponseCode(response.Code) || !bytes.Equal(response.Token, request.Token) {
 		return message.Message{}, fmt.Errorf("%w: origin returned an invalid response code or token", ErrBadGateway)
 	}
+	if response.Code == codes.HopLimitReached {
+		response, err = f.prepareHopLimitResponse(response, proxyID)
+		if err != nil {
+			return message.Message{}, err
+		}
+	}
 	return response, nil
 }
 
 func (f *Forwarder) validate(ctx context.Context, request message.Message) (oscore.ProxyTarget, error) {
 	if f == nil || f.RoundTripper == nil || f.AllowTarget == nil {
 		return oscore.ProxyTarget{}, ErrInvalidForwarderConfig
+	}
+	if err := f.validateDiagnosticConfig(); err != nil {
+		return oscore.ProxyTarget{}, err
 	}
 	if request.Code != codes.POST {
 		return oscore.ProxyTarget{}, fmt.Errorf("%w: outer request code must be POST", ErrUnsupportedOperation)
@@ -224,6 +259,14 @@ func (f *Forwarder) validate(ctx context.Context, request message.Message) (osco
 	return target, nil
 }
 
+func (f *Forwarder) validateDiagnosticConfig() error {
+	if !utf8.ValidString(f.ProxyID) || strings.ContainsRune(f.ProxyID, ' ') ||
+		f.MaxDiagnosticPayloadSize < 0 {
+		return ErrInvalidForwarderConfig
+	}
+	return nil
+}
+
 func prepareForwardedRequest(
 	request message.Message, target oscore.ProxyTarget, initialHopLimit uint8,
 ) (message.Message, error) {
@@ -239,19 +282,28 @@ func prepareForwardedRequest(
 		Options:   make(message.Options, 0, len(request.Options)+2),
 		Payload:   append([]byte(nil), request.Payload...),
 	}
-	for _, option := range request.Options {
-		switch option.ID {
-		case message.ProxyURI, message.ProxyScheme, message.URIHost, message.URIPort, message.HopLimit:
-			continue
-		default:
-			forwarded.Options = append(forwarded.Options, message.Option{
-				ID: option.ID, Value: append([]byte(nil), option.Value...),
-			})
-		}
-	}
 	forwarded.Options = append(forwarded.Options, message.Option{
 		ID: message.HopLimit, Value: []byte{hopLimit},
-	}, message.Option{
+	})
+	hopLimitSeen := false
+	for _, option := range request.Options {
+		switch option.ID {
+		case message.ProxyURI, message.ProxyScheme, message.URIHost, message.URIPort:
+			continue
+		case message.HopLimit:
+			if !hopLimitSeen {
+				hopLimitSeen = true
+				continue
+			}
+			// Hop-Limit is elective, so ignore supernumerary occurrences
+			// as unknown elective options (RFC 7252 section 5.4.5).
+			continue
+		}
+		forwarded.Options = append(forwarded.Options, message.Option{
+			ID: option.ID, Value: append([]byte(nil), option.Value...),
+		})
+	}
+	forwarded.Options = append(forwarded.Options, message.Option{
 		ID: message.URIHost, Value: []byte(target.Host),
 	})
 	if target.Port != defaultPort(target.Scheme) {
@@ -280,6 +332,7 @@ func nextHopLimit(options message.Options, initial uint8) (uint8, error) {
 		if option.ID != message.HopLimit {
 			continue
 		}
+		// RFC 8768 defines Hop-Limit as a one-byte unsigned integer.
 		if len(option.Value) != 1 || option.Value[0] == 0 {
 			return 0, fmt.Errorf("%w: Hop-Limit must be one byte between 1 and 255", ErrInvalidRequest)
 		}
@@ -291,22 +344,29 @@ func nextHopLimit(options message.Options, initial uint8) (uint8, error) {
 	if initial == 0 {
 		initial = defaultInitialHopLimit
 	}
-	return initial, nil
+	if initial == 1 {
+		return 0, ErrHopLimitReached
+	}
+	return initial - 1, nil
 }
 
 // ServeCOAP adapts the forwarder to a mux.Handler.
 func (f *Forwarder) ServeCOAP(w mux.ResponseWriter, r *mux.Message) {
+	proxyID := f.proxyIdentifier()
+	if proxyID == "" {
+		proxyID = localProxyIdentifier(w.Conn())
+	}
 	body, err := r.ReadBody()
 	if err == nil {
 		var response message.Message
-		response, err = f.ForwardFrom(r.Context(), w.Conn().RemoteAddr(), message.Message{
+		response, err = f.forwardFrom(r.Context(), w.Conn().RemoteAddr(), message.Message{
 			Token:     r.Token(),
 			Code:      r.Code(),
 			Type:      r.Type(),
 			MessageID: r.MessageID(),
 			Options:   oscore.CloneOptions(r.Options()),
 			Payload:   body,
-		})
+		}, proxyID)
 		if err == nil {
 			out := w.Message()
 			out.SetCode(response.Code)
@@ -317,9 +377,88 @@ func (f *Forwarder) ServeCOAP(w mux.ResponseWriter, r *mux.Message) {
 	}
 	f.report(err)
 	code := errorCode(err)
+	if code == codes.HopLimitReached {
+		if responseErr := w.SetResponse(code, 0, nil); responseErr != nil {
+			f.report(fmt.Errorf("write OSCORE proxy error response: %w", responseErr))
+			return
+		}
+		setHopLimitErrorResponse(w.Message(), proxyID, f.MaxDiagnosticPayloadSize, f.StripDiagnosticPayload)
+		return
+	}
 	if responseErr := w.SetResponse(code, message.TextPlain, bytes.NewReader([]byte(code.String()))); responseErr != nil {
 		f.report(fmt.Errorf("write OSCORE proxy error response: %w", responseErr))
 	}
+}
+
+func (f *Forwarder) proxyIdentifier() string {
+	if f == nil {
+		return ""
+	}
+	return f.ProxyID
+}
+
+func localProxyIdentifier(conn mux.Conn) string {
+	if conn == nil {
+		return ""
+	}
+	netConn := conn.NetConn()
+	if netConn == nil || netConn.LocalAddr() == nil {
+		return ""
+	}
+	return netConn.LocalAddr().String()
+}
+
+func (f *Forwarder) prepareHopLimitResponse(
+	response message.Message,
+	proxyID string,
+) (message.Message, error) {
+	response.Options = response.Options.Remove(message.ContentFormat)
+	if proxyID != "" && diagnosticContainsProxyID(response.Payload, proxyID) {
+		return message.Message{}, fmt.Errorf("%w: %q", ErrHopLimitLoop, proxyID)
+	}
+	if f.StripDiagnosticPayload {
+		response.Payload = nil
+		return response, nil
+	}
+	if proxyID == "" || f.MaxDiagnosticPayloadSize == 0 {
+		return response, nil
+	}
+	payload := append([]byte(nil), proxyID...)
+	if len(response.Payload) != 0 {
+		payload = append(payload, ' ')
+		payload = append(payload, response.Payload...)
+	}
+	if f.MaxDiagnosticPayloadSize > 0 && len(payload) > f.MaxDiagnosticPayloadSize {
+		return response, nil
+	}
+	response.Payload = payload
+	return response, nil
+}
+
+func diagnosticContainsProxyID(payload []byte, proxyID string) bool {
+	for _, field := range bytes.Split(payload, []byte{' '}) {
+		if bytes.Equal(field, []byte(proxyID)) {
+			return true
+		}
+	}
+	return false
+}
+
+func hopLimitDiagnosticPayload(proxyID string, maxSize int) []byte {
+	if proxyID == "" || maxSize == 0 || len(proxyID) > maxSize {
+		return nil
+	}
+	return []byte(proxyID)
+}
+
+func setHopLimitErrorResponse(response *pool.Message, proxyID string, maxSize int, stripPayload bool) {
+	response.SetCode(codes.HopLimitReached)
+	response.ResetOptionsTo(nil)
+	var payload []byte
+	if !stripPayload {
+		payload = hopLimitDiagnosticPayload(proxyID, maxSize)
+	}
+	response.SetBody(bytes.NewReader(payload))
 }
 
 func (f *Forwarder) report(err error) {
@@ -341,6 +480,8 @@ func errorCode(err error) codes.Code {
 	case errors.Is(err, ErrUnsupportedOperation):
 		return codes.ProxyingNotSupported
 	case errors.Is(err, ErrHopLimitReached):
+		return codes.HopLimitReached
+	case errors.Is(err, ErrHopLimitLoop):
 		return codes.HopLimitReached
 	default:
 		return codes.BadGateway
