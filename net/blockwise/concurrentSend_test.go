@@ -108,7 +108,7 @@ func continueSendingBlock(b *BlockWise[*testClient], token message.Token, code c
 	}
 	r.SetOptionUint32(blockType, block)
 	w := responsewriter.New(b.cc.AcquireMessage(context.Background()), b.cc)
-	more, _, err := b.continueSendingMessage(w, r, SZX16, 1152, code, token.Hash())
+	more, _, err := b.continueSendingMessage(w, r, SZX16, 1152, code, token.Hash(), blockProtectionIdentityFor(r))
 	if err != nil {
 		b.cc.ReleaseMessage(w.Message())
 		return nil, false, err
@@ -285,6 +285,6 @@ func TestBlockWiseDoWaitsForSendingMessage(t *testing.T) {
 	require.ErrorContains(t, err, "cannot find sending message")
 	require.Nil(t, resp)
 	require.Nil(t, b.getSentRequest(token.Hash(), token, nil))
-	_, exists := b.getSendingMessageCode(token.Hash())
+	_, exists := b.getSendingMessageCode(token.Hash(), blockProtectionIdentity{})
 	require.False(t, exists)
 }
