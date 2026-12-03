@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"os"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -161,17 +162,21 @@ type Forwarder struct {
 	// still bounded (RFC 8768 section 3). Zero selects 16.
 	InitialHopLimit uint8
 	// ProxyID is included in diagnostic payloads for 5.08 responses and used
-	// to detect loops in received 5.08 responses. If empty, ServeCOAP uses the
-	// local address of the server connection.
+	// to detect loops in received 5.08 responses. If empty, ForwardFrom uses
+	// the hostname; ServeCOAP derives it from the local address, or hostname
+	// and port for wildcard listeners. Configure an explicit ID when a stable,
+	// deployment-unique value is needed.
 	ProxyID string
 	// MaxDiagnosticPayloadSize is the diagnostic payload budget, in bytes,
-	// remaining after accounting for the path MTU and other message fields.
-	// Oversized received payloads are passed through unchanged. Zero disables
-	// adding diagnostic identifiers because no path-MTU budget is known.
+	// remaining after accounting for the path MTU and other message fields
+	// when relaying received 5.08 responses. Oversized received payloads are
+	// passed through unchanged. Zero disables adding an intermediate proxy
+	// identifier because no path-MTU budget is known.
 	MaxDiagnosticPayloadSize int
-	// StripDiagnosticPayload removes received 5.08 diagnostic payloads and
-	// suppresses payloads generated locally. Use this at administrative
-	// boundaries to avoid disclosing topology information.
+	// StripDiagnosticPayload removes diagnostic payloads from received 5.08
+	// responses before forwarding them. Locally generated 5.08 responses keep
+	// the detecting proxy's identifier as required by RFC 8768 section 4. Use
+	// this privacy option only at an administrative-domain boundary (section 7).
 	StripDiagnosticPayload bool
 }
 
@@ -184,7 +189,11 @@ func (f *Forwarder) Forward(ctx context.Context, request message.Message) (messa
 // ForwardFrom validates and routes an opaque OSCORE request while exposing the
 // transport peer to the optional rate limiter.
 func (f *Forwarder) ForwardFrom(ctx context.Context, peer net.Addr, request message.Message) (message.Message, error) {
-	return f.forwardFrom(ctx, peer, request, f.proxyIdentifier())
+	proxyID := f.proxyIdentifier()
+	if proxyID == "" {
+		proxyID = hostnameProxyIdentifier()
+	}
+	return f.forwardFrom(ctx, peer, request, proxyID)
 }
 
 func (f *Forwarder) forwardFrom(
@@ -212,6 +221,10 @@ func (f *Forwarder) forwardFrom(
 		return message.Message{}, fmt.Errorf("%w: origin returned an invalid response code or token", ErrBadGateway)
 	}
 	if response.Code == codes.HopLimitReached {
+		if proxyID == "" {
+			return message.Message{}, fmt.Errorf("%w: configure ProxyID when no local identifier can be derived",
+				ErrInvalidForwarderConfig)
+		}
 		response, err = f.prepareHopLimitResponse(response, proxyID)
 		if err != nil {
 			return message.Message{}, err
@@ -260,11 +273,15 @@ func (f *Forwarder) validate(ctx context.Context, request message.Message) (osco
 }
 
 func (f *Forwarder) validateDiagnosticConfig() error {
-	if !utf8.ValidString(f.ProxyID) || strings.ContainsRune(f.ProxyID, ' ') ||
+	if !validProxyIdentifier(f.ProxyID) ||
 		f.MaxDiagnosticPayloadSize < 0 {
 		return ErrInvalidForwarderConfig
 	}
 	return nil
+}
+
+func validProxyIdentifier(proxyID string) bool {
+	return utf8.ValidString(proxyID) && !strings.ContainsRune(proxyID, ' ')
 }
 
 func prepareForwardedRequest(
@@ -356,6 +373,17 @@ func (f *Forwarder) ServeCOAP(w mux.ResponseWriter, r *mux.Message) {
 	if proxyID == "" {
 		proxyID = localProxyIdentifier(w.Conn())
 	}
+	if !validProxyIdentifier(proxyID) || proxyID == "" {
+		err := fmt.Errorf("%w: configure ProxyID when no valid local identifier can be derived",
+			ErrInvalidForwarderConfig)
+		f.report(err)
+		if responseErr := w.SetResponse(
+			errorCode(err), message.TextPlain, bytes.NewReader([]byte(errorCode(err).String())),
+		); responseErr != nil {
+			f.report(fmt.Errorf("write OSCORE proxy error response: %w", responseErr))
+		}
+		return
+	}
 	body, err := r.ReadBody()
 	if err == nil {
 		var response message.Message
@@ -382,7 +410,7 @@ func (f *Forwarder) ServeCOAP(w mux.ResponseWriter, r *mux.Message) {
 			f.report(fmt.Errorf("write OSCORE proxy error response: %w", responseErr))
 			return
 		}
-		setHopLimitErrorResponse(w.Message(), proxyID, f.MaxDiagnosticPayloadSize, f.StripDiagnosticPayload)
+		setHopLimitErrorResponse(w.Message(), proxyID)
 		return
 	}
 	if responseErr := w.SetResponse(code, message.TextPlain, bytes.NewReader([]byte(code.String()))); responseErr != nil {
@@ -399,13 +427,35 @@ func (f *Forwarder) proxyIdentifier() string {
 
 func localProxyIdentifier(conn mux.Conn) string {
 	if conn == nil {
-		return ""
+		return hostnameProxyIdentifier()
 	}
 	netConn := conn.NetConn()
-	if netConn == nil || netConn.LocalAddr() == nil {
+	if netConn == nil {
+		return hostnameProxyIdentifier()
+	}
+	localAddr := netConn.LocalAddr()
+	if localAddr == nil {
+		return hostnameProxyIdentifier()
+	}
+	host, port, err := net.SplitHostPort(localAddr.String())
+	if err == nil {
+		if ip, parseErr := netip.ParseAddr(strings.Trim(host, "[]")); parseErr == nil && ip.IsUnspecified() {
+			hostname := hostnameProxyIdentifier()
+			if hostname == "" {
+				return ""
+			}
+			return net.JoinHostPort(hostname, port)
+		}
+	}
+	return localAddr.String()
+}
+
+func hostnameProxyIdentifier() string {
+	hostname, err := os.Hostname()
+	if err != nil || hostname == "" || !validProxyIdentifier(hostname) {
 		return ""
 	}
-	return netConn.LocalAddr().String()
+	return hostname
 }
 
 func (f *Forwarder) prepareHopLimitResponse(
@@ -444,21 +494,14 @@ func diagnosticContainsProxyID(payload []byte, proxyID string) bool {
 	return false
 }
 
-func hopLimitDiagnosticPayload(proxyID string, maxSize int) []byte {
-	if proxyID == "" || maxSize == 0 || len(proxyID) > maxSize {
-		return nil
-	}
+func hopLimitDiagnosticPayload(proxyID string) []byte {
 	return []byte(proxyID)
 }
 
-func setHopLimitErrorResponse(response *pool.Message, proxyID string, maxSize int, stripPayload bool) {
+func setHopLimitErrorResponse(response *pool.Message, proxyID string) {
 	response.SetCode(codes.HopLimitReached)
 	response.ResetOptionsTo(nil)
-	var payload []byte
-	if !stripPayload {
-		payload = hopLimitDiagnosticPayload(proxyID, maxSize)
-	}
-	response.SetBody(bytes.NewReader(payload))
+	response.SetBody(bytes.NewReader(hopLimitDiagnosticPayload(proxyID)))
 }
 
 func (f *Forwarder) report(err error) {

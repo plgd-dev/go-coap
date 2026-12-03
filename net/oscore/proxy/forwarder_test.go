@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"testing"
 
 	"github.com/plgd-dev/go-coap/v3/message"
@@ -405,6 +406,11 @@ func TestForwarderDecrementsHopLimit(t *testing.T) {
 			if got != test.want {
 				t.Fatalf("forwarded Hop-Limit = %d, want %d", got, test.want)
 			}
+			for i := 1; i < len(forwarded.Options); i++ {
+				if forwarded.Options[i].ID < forwarded.Options[i-1].ID {
+					t.Fatalf("forwarded options are not sorted: %v", forwarded.Options)
+				}
+			}
 		})
 	}
 }
@@ -481,6 +487,45 @@ func TestForwarderRejectsExhaustedAndInvalidHopLimit(t *testing.T) {
 				t.Fatal("request was forwarded although it cannot take another hop")
 			}
 		})
+	}
+}
+
+func TestForwarderRejectsMalformedWireHopLimit(t *testing.T) {
+	request := validProtectedProxyRequest(t)
+	request.Options = append(request.Options, message.Option{
+		ID: message.HopLimit, Value: []byte{1, 1},
+	})
+	sortOptions(request.Options)
+	encoded := make([]byte, 256)
+	n, err := request.Options.Marshal(encoded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoded := make(message.Options, 0, len(request.Options))
+	if _, decodeErr := decoded.Unmarshal(encoded[:n], message.CoapOptionDefs); decodeErr != nil {
+		t.Fatal(decodeErr)
+	}
+	request.Options = decoded
+
+	originCalled := false
+	forwarder := Forwarder{
+		RoundTripper: RoundTripperFunc(func(
+			context.Context, oscore.ProxyTarget, message.Message,
+		) (message.Message, error) {
+			originCalled = true
+			return message.Message{}, nil
+		}),
+		AllowTarget: func(context.Context, oscore.ProxyTarget) bool { return true },
+	}
+	_, err = forwarder.Forward(context.Background(), request)
+	if !errors.Is(err, ErrInvalidRequest) {
+		t.Fatalf("Forward error = %v, want ErrInvalidRequest", err)
+	}
+	if got := errorCode(err); got != codes.BadRequest {
+		t.Fatalf("errorCode = %v, want 4.00", got)
+	}
+	if originCalled {
+		t.Fatal("request with malformed wire Hop-Limit was forwarded")
 	}
 }
 
@@ -706,7 +751,7 @@ func TestSetHopLimitErrorResponseOmitsContentFormat(t *testing.T) {
 	response := pool.NewMessage(context.Background())
 	response.SetContentFormat(message.TextPlain)
 
-	setHopLimitErrorResponse(response, testProxyID, len(testProxyID), false)
+	setHopLimitErrorResponse(response, testProxyID)
 
 	if response.Code() != codes.HopLimitReached {
 		t.Fatalf("response code = %v, want 5.08", response.Code())
@@ -723,31 +768,17 @@ func TestSetHopLimitErrorResponseOmitsContentFormat(t *testing.T) {
 	}
 }
 
-func TestSetHopLimitErrorResponseCanStripPayload(t *testing.T) {
+func TestSetHopLimitErrorResponseIncludesIdentifierWithoutBudget(t *testing.T) {
 	response := pool.NewMessage(context.Background())
 
-	setHopLimitErrorResponse(response, testProxyID, 64, true)
+	setHopLimitErrorResponse(response, testProxyID)
 
 	payload, err := response.ReadBody()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(payload) != 0 {
-		t.Fatalf("diagnostic payload = %q, want empty", payload)
-	}
-}
-
-func TestSetHopLimitErrorResponseOmitsIdentifierWithoutMTUBudget(t *testing.T) {
-	response := pool.NewMessage(context.Background())
-
-	setHopLimitErrorResponse(response, testProxyID, 0, false)
-
-	payload, err := response.ReadBody()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(payload) != 0 {
-		t.Fatalf("diagnostic payload = %q, want empty without an MTU budget", payload)
+	if got, want := string(payload), testProxyID; got != want {
+		t.Fatalf("diagnostic payload = %q, want %q without a configured budget", got, want)
 	}
 }
 
@@ -766,8 +797,8 @@ func TestServeCOAPReportsExhaustedHopLimit(t *testing.T) {
 	}
 	var reported error
 	forwarder := Forwarder{
-		ProxyID:                  testProxyID,
-		MaxDiagnosticPayloadSize: 64,
+		ProxyID:                testProxyID,
+		StripDiagnosticPayload: true,
 		RoundTripper: RoundTripperFunc(func(
 			context.Context, oscore.ProxyTarget, message.Message,
 		) (message.Message, error) {
@@ -851,13 +882,129 @@ func TestLocalProxyIdentifierUsesServerConnectionAddress(t *testing.T) {
 	}
 }
 
+func TestLocalProxyIdentifierRejectsWildcardAddress(t *testing.T) {
+	serverConn, clientConn := net.Pipe()
+	defer serverConn.Close()
+	defer clientConn.Close()
+
+	conn := localAddressTestConn{conn: localAddrNetConn{
+		Conn:      serverConn,
+		localAddr: &net.UDPAddr{IP: net.IPv4zero, Port: 5683},
+	}}
+	got := localProxyIdentifier(conn)
+	hostname, err := os.Hostname()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := net.JoinHostPort(hostname, "5683"); got != want {
+		t.Fatalf("local proxy identifier for wildcard address = %q, want %q", got, want)
+	}
+}
+
+func TestServeCOAPUsesDefaultProxyIDForWildcardListener(t *testing.T) {
+	serverConn, clientConn := net.Pipe()
+	defer serverConn.Close()
+	defer clientConn.Close()
+
+	request := pool.NewMessage(context.Background())
+	request.SetMessage(validProtectedProxyRequest(t))
+	response := pool.NewMessage(context.Background())
+	writer := &forwarderTestResponseWriter{
+		message: response,
+		conn: localAddressTestConn{conn: localAddrNetConn{
+			Conn:      serverConn,
+			localAddr: &net.UDPAddr{IP: net.IPv4zero, Port: 5683},
+		}},
+	}
+	roundTripCalled := false
+	forwarder := Forwarder{
+		RoundTripper: RoundTripperFunc(func(
+			_ context.Context, _ oscore.ProxyTarget, request message.Message,
+		) (message.Message, error) {
+			roundTripCalled = true
+			return message.Message{Code: codes.Content, Token: request.Token}, nil
+		}),
+		AllowTarget: func(context.Context, oscore.ProxyTarget) bool { return true },
+	}
+
+	forwarder.ServeCOAP(writer, &mux.Message{Message: request})
+
+	if !roundTripCalled {
+		t.Fatal("request not forwarded with default wildcard proxy identifier")
+	}
+	if response.Code() != codes.Content {
+		t.Fatalf("response code = %v, want Content", response.Code())
+	}
+}
+
+func TestServeCOAPIncludesDefaultProxyIDInHopLimitError(t *testing.T) {
+	serverConn, clientConn := net.Pipe()
+	defer serverConn.Close()
+	defer clientConn.Close()
+
+	request := pool.NewMessage(context.Background())
+	coapRequest := validProtectedProxyRequest(t)
+	coapRequest.Options = append(coapRequest.Options, message.Option{
+		ID: message.HopLimit, Value: []byte{1},
+	})
+	sortOptions(coapRequest.Options)
+	request.SetMessage(coapRequest)
+	response := pool.NewMessage(context.Background())
+	writer := &forwarderTestResponseWriter{
+		message: response,
+		conn: localAddressTestConn{conn: localAddrNetConn{
+			Conn:      serverConn,
+			localAddr: &net.UDPAddr{IP: net.IPv4zero, Port: 5683},
+		}},
+	}
+	forwarder := Forwarder{
+		RoundTripper: RoundTripperFunc(func(
+			context.Context, oscore.ProxyTarget, message.Message,
+		) (message.Message, error) {
+			t.Fatal("round trip called for exhausted Hop-Limit")
+			return message.Message{}, nil
+		}),
+		AllowTarget: func(context.Context, oscore.ProxyTarget) bool { return true },
+	}
+
+	forwarder.ServeCOAP(writer, &mux.Message{Message: request})
+
+	hostname, err := os.Hostname()
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload, err := response.ReadBody()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := string(payload), net.JoinHostPort(hostname, "5683"); got != want {
+		t.Fatalf("diagnostic payload = %q, want %q", got, want)
+	}
+	if response.Options().HasOption(message.ContentFormat) {
+		t.Fatal("5.08 response has a Content-Format option")
+	}
+}
+
 type localAddressTestConn struct {
 	mux.Conn
 	conn net.Conn
 }
 
+func (c localAddressTestConn) RemoteAddr() net.Addr {
+	return nil
+}
+
 func (c localAddressTestConn) NetConn() net.Conn {
 	return c.conn
+}
+
+type localAddrNetConn struct {
+	net.Conn
+	localAddr net.Addr
+}
+
+func (c localAddrNetConn) LocalAddr() net.Addr {
+	return c.localAddr
 }
 
 // relayedProxyRequest restores the Proxy-Uri a looping proxy would present,
