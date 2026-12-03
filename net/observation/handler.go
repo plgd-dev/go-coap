@@ -94,9 +94,10 @@ func (h *Handler[C]) HandleNotification(r *pool.Message) bool {
 	return h.handleNotification(r, nil, false)
 }
 
-// HandleNotificationFrom delivers a notification only when the observation's
-// peer endpoint matches remoteAddr. It is intended for dispatch paths where
-// endpoint validation has already rejected a request/response match.
+// HandleNotificationFrom delivers a notification only when the observation
+// has a known peer endpoint that matches remoteAddr. An unknown endpoint or nil
+// remoteAddr fails closed. Use HandleNotification when endpoint validation is
+// not available for the transport.
 func (h *Handler[C]) HandleNotificationFrom(r *pool.Message, remoteAddr net.Addr) bool {
 	return h.handleNotification(r, remoteAddr, true)
 }
@@ -281,7 +282,7 @@ type Observation[C Client] struct {
 }
 
 func (o *Observation[C]) matchesPeerEndpoint(remoteAddr net.Addr) bool {
-	return o.peerEndpoint == "" || remoteAddr != nil && o.peerEndpoint == remoteAddr.String()
+	return o.peerEndpoint != "" && remoteAddr != nil && o.peerEndpoint == remoteAddr.String()
 }
 
 func (o *Observation[C]) Canceled() bool {

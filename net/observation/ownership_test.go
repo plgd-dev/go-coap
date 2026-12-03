@@ -152,6 +152,84 @@ func TestHandleNotificationFromChecksPeerAndLogsBeforeOwnershipTransfer(t *testi
 	require.Contains(t, logs[len(logs)-1], fmt.Sprintf("matched=true code=%v mid=%d token=%x", codes.Content, 77, token))
 }
 
+func TestHandleNotificationFromRequiresKnownMatchingPeer(t *testing.T) {
+	peer := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 5683}
+	tests := []struct {
+		name        string
+		storedPeer  string
+		remoteAddr  net.Addr
+		wantHandled bool
+	}{
+		{
+			name:        "matching endpoint",
+			storedPeer:  peer.String(),
+			remoteAddr:  peer,
+			wantHandled: true,
+		},
+		{
+			name:       "unknown endpoint and remote address",
+			remoteAddr: peer,
+		},
+		{
+			name: "unknown endpoint and nil remote address",
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			cc := &endpointOwnershipClient{ownershipClient: new(ownershipClient), remoteAddr: peer}
+			handler := NewHandler[*endpointOwnershipClient](cc, nil, nil)
+			token := message.Token("endpoint-policy")
+			callbacks := 0
+			observation := newObservation(message.Message{Code: codes.GET, Token: token}, handler,
+				func(response *pool.Message) {
+					callbacks++
+					cc.ReleaseMessage(response)
+				}, make(chan respObservationMessage, 1))
+			observation.peerEndpoint = test.storedPeer
+			_, loaded := handler.observations.LoadOrStore(token.Hash(), observation)
+			require.False(t, loaded)
+
+			response := pool.NewMessage(context.Background())
+			response.SetCode(codes.Content)
+			response.SetToken(token)
+			response.SetObserve(1)
+			handled := handler.HandleNotificationFrom(response, test.remoteAddr)
+			if !handled {
+				cc.ReleaseMessage(response)
+			}
+
+			require.Equal(t, test.wantHandled, handled)
+			if test.wantHandled {
+				require.Equal(t, 1, callbacks)
+			} else {
+				require.Zero(t, callbacks)
+			}
+		})
+	}
+}
+
+func TestHandleNotificationWithoutPeerEndpointRemainsAvailable(t *testing.T) {
+	cc := new(ownershipClient)
+	handler := NewHandler(cc, nil, nil)
+	token := message.Token("endpoint-unavailable")
+	callbacks := 0
+	observation := newObservation(message.Message{Code: codes.GET, Token: token}, handler,
+		func(response *pool.Message) {
+			callbacks++
+			cc.ReleaseMessage(response)
+		}, make(chan respObservationMessage, 1))
+	_, loaded := handler.observations.LoadOrStore(token.Hash(), observation)
+	require.False(t, loaded)
+
+	response := pool.NewMessage(context.Background())
+	response.SetCode(codes.Content)
+	response.SetToken(token)
+	response.SetObserve(1)
+
+	require.True(t, handler.HandleNotification(response))
+	require.Equal(t, 1, callbacks)
+}
+
 func TestHandleNotificationDebugDoesNotReadMessageReleasedConcurrently(t *testing.T) {
 	peer := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 5683}
 	cc := &endpointOwnershipClient{ownershipClient: new(ownershipClient), remoteAddr: peer}
@@ -175,6 +253,7 @@ func TestHandleNotificationDebugDoesNotReadMessageReleasedConcurrently(t *testin
 				}()
 				close(releaseMessage)
 			}, make(chan respObservationMessage, 1))
+		observation.peerEndpoint = peer.String()
 		_, loaded := handler.observations.LoadOrStore(token.Hash(), observation)
 		require.False(t, loaded)
 
