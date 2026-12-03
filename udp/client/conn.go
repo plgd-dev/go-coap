@@ -1443,50 +1443,83 @@ func (cc *Conn) handleResponse(rw *responsewriter.ResponseWriter[*Conn], rm *poo
 }
 
 func (cc *Conn) handleResponseClass(rw *responsewriter.ResponseWriter[*Conn], rm *pool.Message) bool {
-	return cc.handleResponseClassWithRequestHandlers(rw, rm, true)
+	return cc.handleResponseClassWithRequestHandlers(rw, rm, true, false)
 }
 
-func (cc *Conn) handleUnpairedBlock2Response(rw *responsewriter.ResponseWriter[*Conn], rm *pool.Message) bool {
+func (cc *Conn) handleUnpairedBlock2Response(
+	rw *responsewriter.ResponseWriter[*Conn],
+	rm *pool.Message,
+	allowTokenHandler bool,
+) bool {
 	if !cc.unprotectIncomingOSCOREResponse(rm) {
 		return false
 	}
 	if !codes.IsResponseClassCode(rm.Code()) {
 		return cc.observationHandler.HandleNotificationOrNext(rw, rm)
 	}
-	// BlockWise has already rejected this Block2 response because its tracked
-	// request or peer endpoint did not match. Do not let request handlers claim it.
-	return cc.handleResponseClassWithRequestHandlers(rw, rm, false)
+	// A CON Block2 response without BlockWise request state is delivered to its
+	// explicitly registered token handler and acknowledged. If BlockWise found a
+	// tracked request for another peer, reject it with RST instead of token-matching.
+	return cc.handleResponseClassWithRequestHandlers(rw, rm, allowTokenHandler, true)
 }
 
-func (cc *Conn) handleResponseClassWithRequestHandlers(rw *responsewriter.ResponseWriter[*Conn], rm *pool.Message, allowRequestHandlers bool) bool {
-	if allowRequestHandlers && len(rm.Token()) == 0 {
-		if h, ok := cc.tokenlessHandler.Load(true); ok {
-			if cc.debug != nil {
-				cc.debugf("udp receive: response matched tokenless handler: code=%v type=%v mid=%d", rm.Code(), rm.Type(), rm.MessageID())
-			}
-			h(rw, rm)
-			return true
-		}
+func (cc *Conn) handleResponseClassWithRequestHandlers(
+	rw *responsewriter.ResponseWriter[*Conn],
+	rm *pool.Message,
+	allowRequestHandlers bool,
+	checkObservationPeer bool,
+) bool {
+	if allowRequestHandlers && cc.handleTokenlessResponse(rw, rm) {
+		return true
 	}
-	if allowRequestHandlers {
-		if h, ok := cc.tokenHandlerContainer.LoadAndDelete(rm.Token().Hash()); ok {
-			if cc.debug != nil {
-				cc.debugf("udp receive: response matched token handler: code=%v type=%v mid=%d token=%x", rm.Code(), rm.Type(), rm.MessageID(), rm.Token())
-			}
-			h(rw, rm)
-			return true
-		}
+	if allowRequestHandlers && cc.handleTokenResponse(rw, rm) {
+		return true
 	}
-	// Only an active observation may claim a response not matched by a request handler.
+	return cc.handleUnmatchedResponse(rw, rm, checkObservationPeer, allowRequestHandlers)
+}
+
+func (cc *Conn) handleTokenlessResponse(rw *responsewriter.ResponseWriter[*Conn], rm *pool.Message) bool {
+	if len(rm.Token()) != 0 {
+		return false
+	}
+	h, ok := cc.tokenlessHandler.Load(true)
+	if !ok {
+		return false
+	}
+	if cc.debug != nil {
+		cc.debugf("udp receive: response matched tokenless handler: code=%v type=%v mid=%d", rm.Code(), rm.Type(), rm.MessageID())
+	}
+	h(rw, rm)
+	return true
+}
+
+func (cc *Conn) handleTokenResponse(rw *responsewriter.ResponseWriter[*Conn], rm *pool.Message) bool {
+	h, ok := cc.tokenHandlerContainer.LoadAndDelete(rm.Token().Hash())
+	if !ok {
+		return false
+	}
+	if cc.debug != nil {
+		cc.debugf("udp receive: response matched token handler: code=%v type=%v mid=%d token=%x", rm.Code(), rm.Type(), rm.MessageID(), rm.Token())
+	}
+	h(rw, rm)
+	return true
+}
+
+func (cc *Conn) handleUnmatchedResponse(
+	rw *responsewriter.ResponseWriter[*Conn],
+	rm *pool.Message,
+	checkObservationPeer bool,
+	allowObservation bool,
+) bool {
 	code, typ, messageID, token := rm.Code(), rm.Type(), rm.MessageID(), rm.Token()
 	if cc.debug != nil {
 		cc.debugf("udp receive: response observation dispatch: code=%v type=%v mid=%d token=%x", code, typ, messageID, token)
 	}
 	var matched bool
-	if allowRequestHandlers {
-		matched = cc.observationHandler.HandleNotification(rm)
-	} else {
+	if checkObservationPeer {
 		matched = cc.observationHandler.HandleNotificationFrom(rm, cc.RemoteAddr())
+	} else if allowObservation {
+		matched = cc.observationHandler.HandleNotification(rm)
 	}
 	if cc.debug != nil {
 		cc.debugf("udp receive: response observation match=%t", matched)
@@ -1532,8 +1565,8 @@ func (cc *Conn) handleBlockwise(w *responsewriter.ResponseWriter[*Conn], m *pool
 	unpairedResponseHandled := false
 	blockwiseResponseHandled := cc.blockWise.HandleWithResultAndUnpairedResponse(
 		w, m, maxSZX, cc.session.MaxMessageSize(), cc.RemoteAddr(), next,
-		func(w *responsewriter.ResponseWriter[*Conn], m *pool.Message) {
-			unpairedResponseHandled = cc.handleUnpairedBlock2Response(w, m)
+		func(w *responsewriter.ResponseWriter[*Conn], m *pool.Message, allowTokenHandler bool) {
+			unpairedResponseHandled = cc.handleUnpairedBlock2Response(w, m, allowTokenHandler)
 		},
 	)
 	responseHandled = blockwiseResponseHandled || unpairedResponseHandled

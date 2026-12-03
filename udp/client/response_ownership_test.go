@@ -134,6 +134,64 @@ func TestBlock2ResponseFromWrongEndpointCannotMatchTokenHandler(t *testing.T) {
 	require.Equal(t, []byte{0x70, 0x00, 0x45, 0x67}, wire, "wrong-endpoint CON Block2 response must receive an Empty RST")
 }
 
+func TestWriteMessageBlock2ResponseUsesCustomTokenHandlerWithoutBlockwisePair(t *testing.T) {
+	session := newRecordingSession()
+	cfg := DefaultConfig
+	cfg.BlockwiseEnable = true
+	cfg.Errors = func(err error) { t.Error(err) }
+	cc := NewConnWithOpts(session, &cfg, WithBlockWise(func(cc *Conn) *blockwise.BlockWise[*Conn] {
+		return blockwise.New(cc, time.Minute, func(err error) { t.Error(err) }, nil)
+	}))
+	defer func() { require.NoError(t, cc.Close()) }()
+
+	token := message.Token("custom-token-handler")
+	handlerCalled := false
+	cc.tokenHandlerContainer.Store(token.Hash(), func(_ *responsewriter.ResponseWriter[*Conn], response *pool.Message) {
+		handlerCalled = true
+		require.Equal(t, token, response.Token())
+		require.True(t, response.HasOption(message.Block2))
+	})
+	defer cc.tokenHandlerContainer.Delete(token.Hash())
+	request := cc.AcquireMessage(context.Background())
+	defer cc.ReleaseMessage(request)
+	request.SetCode(codes.GET)
+	request.SetType(message.Confirmable)
+	request.SetToken(token)
+
+	writeDone := make(chan error, 1)
+	go func() {
+		writeDone <- cc.WriteMessage(request)
+	}()
+	require.Eventually(t, func() bool {
+		return session.writtenCount() == 1
+	}, time.Second, time.Millisecond)
+	outgoing := session.lastWritten()
+	ack := cc.AcquireMessage(context.Background())
+	ack.SetCode(codes.Empty)
+	ack.SetType(message.Acknowledgement)
+	ack.SetMessageID(outgoing.MessageID())
+	require.False(t, cc.handleSpecialMessages(ack))
+	cc.ReleaseMessage(ack)
+	require.NoError(t, <-writeDone)
+
+	incoming := cc.AcquireMessage(context.Background())
+	incoming.SetCode(codes.Content)
+	incoming.SetType(message.Confirmable)
+	incoming.SetMessageID(0x4568)
+	incoming.SetToken(token)
+	block, err := blockwise.EncodeBlockOption(blockwise.SZX16, 0, false)
+	require.NoError(t, err)
+	incoming.SetOptionUint32(message.Block2, block)
+	cc.ProcessReceivedMessageWithHandler(incoming, cc.handleReq)
+
+	require.True(t, handlerCalled,
+		"a custom token handler should receive a Block2 response when BlockWise has no tracked request")
+	require.Equal(t, 2, session.writtenCount(), "the delivered CON response should be acknowledged")
+	wire, err := session.lastWritten().MarshalWithEncoder(coder.DefaultCoder)
+	require.NoError(t, err)
+	require.Equal(t, []byte{0x60, 0x00, 0x45, 0x68}, wire)
+}
+
 func TestBlock2ResponseFromWrongEndpointCannotMatchObservation(t *testing.T) {
 	session := newRecordingSession()
 	cfg := DefaultConfig

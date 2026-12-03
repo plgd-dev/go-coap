@@ -102,26 +102,27 @@ func (h *Handler[C]) HandleNotificationFrom(r *pool.Message, remoteAddr net.Addr
 
 func (h *Handler[C]) handleNotification(r *pool.Message, remoteAddr net.Addr, checkPeer bool) bool {
 	code, messageID, token := r.Code(), r.MessageID(), r.Token()
-	if o, ok := h.observations.Load(r.Token().Hash()); ok {
-		if checkPeer && !o.matchesPeerEndpoint(remoteAddr) {
-			if h.debug != nil {
-				h.debugf("observation: notification rejected for peer mismatch code=%v mid=%d token=%x", code, messageID, token)
-			}
-			return false
-		}
+	o, ok := h.observations.Load(r.Token().Hash())
+	if !ok {
 		if h.debug != nil {
-			h.debugf("observation: notification dispatch code=%v mid=%d token=%x", code, messageID, token)
+			h.debugf("observation: unknown token code=%v mid=%d token=%x", code, messageID, token)
 		}
-		matched := o.handleNotification(r)
+		return false
+	}
+	if checkPeer && !o.matchesPeerEndpoint(remoteAddr) {
 		if h.debug != nil {
-			h.debugf("observation: notification matched=%t code=%v mid=%d token=%x", matched, code, messageID, token)
+			h.debugf("observation: notification rejected for peer mismatch code=%v mid=%d token=%x", code, messageID, token)
 		}
-		return matched
+		return false
 	}
 	if h.debug != nil {
-		h.debugf("observation: unknown token code=%v mid=%d token=%x", code, messageID, token)
+		h.debugf("observation: notification dispatch code=%v mid=%d token=%x", code, messageID, token)
 	}
-	return false
+	matched := o.handleNotification(r)
+	if h.debug != nil {
+		h.debugf("observation: notification matched=%t code=%v mid=%d token=%x", matched, code, messageID, token)
+	}
+	return matched
 }
 
 func (h *Handler[C]) client() C {
@@ -180,22 +181,28 @@ func (h *Handler[C]) NewObservation(req *pool.Message, observeFunc func(req *poo
 	if err != nil {
 		return nil, err
 	}
+	resp, err := waitForInitialResponse(req, h.cc.Context(), respObservationChan)
+	if err != nil {
+		return nil, err
+	}
+	if resp.code != codes.Content && resp.code != codes.Valid {
+		err = fmt.Errorf("unexpected return code(%v)", resp.code)
+		return nil, err
+	}
+	if resp.notSupported {
+		o.cleanUp()
+	}
+	return o, nil
+}
+
+func waitForInitialResponse(req *pool.Message, connectionContext context.Context, respObservationChan <-chan respObservationMessage) (respObservationMessage, error) {
 	select {
 	case <-req.Context().Done():
-		err = req.Context().Err()
-		return nil, err
-	case <-h.cc.Context().Done():
-		err = fmt.Errorf("connection was closed: %w", h.cc.Context().Err())
-		return nil, err
+		return respObservationMessage{}, req.Context().Err()
+	case <-connectionContext.Done():
+		return respObservationMessage{}, fmt.Errorf("connection was closed: %w", connectionContext.Err())
 	case resp := <-respObservationChan:
-		if resp.code != codes.Content && resp.code != codes.Valid {
-			err = fmt.Errorf("unexpected return code(%v)", resp.code)
-			return nil, err
-		}
-		if resp.notSupported {
-			o.cleanUp()
-		}
-		return o, nil
+		return resp, nil
 	}
 }
 
