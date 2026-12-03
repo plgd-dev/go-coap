@@ -53,22 +53,14 @@ func (b *Engine[C]) handleQBlock2(
 	remoteAddr net.Addr,
 	next func(w *responsewriter.ResponseWriter[C], r *pool.Message),
 ) error {
-	szx, num, more, err := b.parseQBlock2(r)
+	szx, num, more, negotiated, err := b.negotiateQBlock2(r, maxSZX)
 	if err != nil {
 		return err
-	}
-	negotiated := szx > maxSZX
-	if szx > maxSZX {
-		if num != 0 || optionCount(r, message.QBlock2) != 1 {
-			return ErrQBlockTooLarge
-		}
-		szx = maxSZX
 	}
 	b.prepareQ2ObservationRequest(r, remoteAddr, num)
 	// Capture all cache and recovery identity inputs before next can transfer
 	// ownership of r or mutate its OSCORE context.
 	request := b.cloneMessage(r)
-	request.SetMessageID(r.MessageID())
 	request.SetBody(r.Body())
 	defer b.releaseUnlessHijacked(request, request.Generation())
 	if negotiated {
@@ -108,6 +100,20 @@ func (b *Engine[C]) handleQBlock2(
 	}
 	w.SetMessage(response)
 	return b.continueQ2Response(request, key, szx, nums, count, wholeBody)
+}
+
+func (b *Engine[C]) negotiateQBlock2(r *pool.Message, maxSZX SZX) (SZX, int64, bool, bool, error) {
+	szx, num, more, err := b.parseQBlock2(r)
+	if err != nil {
+		return 0, 0, false, false, err
+	}
+	if szx <= maxSZX {
+		return szx, num, more, false, nil
+	}
+	if num != 0 || optionCount(r, message.QBlock2) != 1 {
+		return 0, 0, false, false, ErrQBlockTooLarge
+	}
+	return maxSZX, num, more, true, nil
 }
 
 func (b *Engine[C]) prepareQ2ObservationRequest(r *pool.Message, remoteAddr net.Addr, num int64) {

@@ -11,10 +11,48 @@ import (
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
+	coapNet "github.com/plgd-dev/go-coap/v3/net"
 	"github.com/plgd-dev/go-coap/v3/net/oscore"
 	"github.com/plgd-dev/go-coap/v3/net/responsewriter"
 	"github.com/stretchr/testify/require"
 )
+
+func TestQBlock2HandlerReceivesRequestMetadata(t *testing.T) {
+	cc := &qTestTransport{testClient: newTestClient(), jobs: make(map[string]qBlockTestJob)}
+	b := New(cc, func(error) {})
+	defer b.CloseQBlockTransfers()
+
+	request := cc.AcquireMessage(context.Background())
+	defer cc.ReleaseMessage(request)
+	request.SetCode(codes.POST)
+	request.SetType(message.Confirmable)
+	request.SetToken([]byte("metadata"))
+	request.SetMessageID(42)
+	request.SetSequence(123)
+	controlMessage := &coapNet.ControlMessage{IfIndex: 7}
+	request.SetControlMessage(controlMessage)
+	request.SetBody(bytes.NewReader([]byte("request body")))
+	require.NoError(t, request.SetPath("/resource"))
+	require.NoError(t, request.SetRequestTag([]byte("metadata")))
+	value, err := EncodeQBlockOption(SZX16, 0, false)
+	require.NoError(t, err)
+	request.SetOptionUint32(message.QBlock2, value)
+
+	writer := responsewriter.New(cc.AcquireMessage(request.Context()), cc)
+	defer cc.ReleaseMessage(writer.Message())
+
+	handlerCalled := false
+	err = b.handleQBlock2(writer, request, SZX16, nil,
+		func(w *responsewriter.ResponseWriter[*qTestTransport], handlerRequest *pool.Message) {
+			handlerCalled = true
+			require.Equal(t, int32(42), handlerRequest.MessageID())
+			require.Equal(t, uint64(123), handlerRequest.Sequence())
+			require.Same(t, controlMessage, handlerRequest.ControlMessage())
+			require.NoError(t, w.SetResponse(codes.Changed, message.AppOctets, bytes.NewReader([]byte("response"))))
+		})
+	require.NoError(t, err)
+	require.True(t, handlerCalled)
+}
 
 type trackedQTestTransport struct {
 	*qTestTransport
