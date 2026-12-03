@@ -141,7 +141,8 @@ func TestQBlock2CacheIdentitySurvivesHandlerRequestReuse(t *testing.T) {
 		return err
 	}
 
-	require.NoError(t, resumeTransfer(clientA), "original identity should recover after request reuse")
 	require.ErrorIs(t, resumeTransfer(clientB), ErrQBlockInvalidNUM,
-		"the identity written into a reused request must not own the original cached response")
+		"identity B must not recover A's cached body after the handler changes the context")
+	require.NoError(t, resumeTransfer(clientA),
+		"identity A must recover with a changed token after the handler context mutation")
 }

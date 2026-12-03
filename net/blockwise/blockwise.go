@@ -1350,6 +1350,13 @@ func (b *BlockWise[C]) startSendingMessage(w *responsewriter.ResponseWriter[C], 
 			// OSCORE identity, so it must neither be replaced nor resumed. The
 			// response already in w is a freshly generated representation
 			// (RFC 7959 section 2.4); send it without storing the transfer.
+			if isBodyMethod(match.code) {
+				// Continuation of a method with a request body cannot regenerate
+				// its representation safely: replaying a later block would repeat
+				// the application operation. Reject instead of announcing a partial
+				// response that cannot be completed.
+				return ErrBlock2TransferIdentityMismatch
+			}
 			return nil
 		}
 		return fmt.Errorf("cannot add message (%v) to sending message cache: message(%v) with token(%v) already exist", originalSendingMessage, existing.Message, sendingMessage.Token())

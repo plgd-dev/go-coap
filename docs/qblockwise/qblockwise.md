@@ -164,6 +164,9 @@ response because its identity differs, the legacy Block2 handler regenerates the
 representation as specified by RFC 7959 section 2.4. Q-Block2 cannot regenerate
 a requested nonzero NUM and returns `qblock.ErrQBlockInvalidNUM` when no response
 transfer for that identity can be recovered.
+For Block2 methods with a request body, an identity collision is rejected rather
+than advertised as a partial response; the application operation must not be
+replayed by a continuation.
 
 Experimental limits are 16 MiB and 65,536 blocks per body, with separate
 per-peer and process-wide body, transfer, and token budgets. A connection has

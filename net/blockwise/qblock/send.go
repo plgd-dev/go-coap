@@ -64,14 +64,17 @@ func (b *Engine[C]) handleQBlock2(
 		return b.handleQBlock2(w, request, maxSZX, remoteAddr, next)
 	}
 	b.prepareQ2ObservationRequest(r, remoteAddr, num)
-	key, err := b.q2ResponseKey(r, remoteAddr, num, more)
-	if err != nil {
-		return err
-	}
+	// Capture all cache and recovery identity inputs before next can transfer
+	// ownership of r or mutate its OSCORE context.
 	request := b.cloneMessage(r)
 	request.SetMessageID(r.MessageID())
 	defer b.cc.ReleaseMessage(request)
-	response, err := b.loadQ2Response(w, r, request, remoteAddr, key, szx, num, next)
+	identity := qTransferKey(request, remoteAddr, nil, true)
+	key, err := b.q2ResponseKey(r, remoteAddr, num, more, identity)
+	if err != nil {
+		return err
+	}
+	response, err := b.loadQ2Response(w, r, request, remoteAddr, key, identity, szx, num, next)
 	if err != nil {
 		return err
 	}
@@ -169,9 +172,8 @@ func (b *Engine[C]) validQ2Family(r *pool.Message) bool {
 		!r.HasOption(message.Block2) && !r.HasOption(message.QBlock1)
 }
 
-func (b *Engine[C]) q2ResponseKey(r *pool.Message, remoteAddr net.Addr, num int64, more bool) (string, error) {
+func (b *Engine[C]) q2ResponseKey(r *pool.Message, remoteAddr net.Addr, num int64, more bool, identity string) (string, error) {
 	key := q2TransferKey(r, remoteAddr)
-	identity := qTransferKey(r, remoteAddr, nil, true)
 	b.q2SendMu.Lock()
 	defer b.q2SendMu.Unlock()
 	newRequest := isQ2NewRequest(r, num)
@@ -247,7 +249,7 @@ func (b *Engine[C]) removeQ2SenderLocked(key string) {
 }
 
 func (b *Engine[C]) loadQ2Response(w *responsewriter.ResponseWriter[C], r, request *pool.Message, remote net.Addr,
-	key string, szx SZX, num int64, next func(*responsewriter.ResponseWriter[C], *pool.Message),
+	key, identity string, szx SZX, num int64, next func(*responsewriter.ResponseWriter[C], *pool.Message),
 ) (*pool.Message, error) {
 	response, err := b.buildQBlock2Response(r.Context(), key, r.Token(), szx, num)
 	if !errors.Is(err, errQBlock2ResponseNotFound) {
@@ -263,7 +265,7 @@ func (b *Engine[C]) loadQ2Response(w *responsewriter.ResponseWriter[C], r, reque
 	if w.Message().Body() == nil {
 		w.Message().SetBody(bytes.NewReader(nil))
 	}
-	if cacheErr := b.cacheQBlock2ResponseForRequest(request.Context(), key, qTransferKey(request, remote, nil, true),
+	if cacheErr := b.cacheQBlock2ResponseForRequest(request.Context(), key, identity,
 		w.Message(), request.Type(), request.MessageID()); cacheErr != nil {
 		return nil, cacheErr
 	}

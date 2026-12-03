@@ -615,6 +615,71 @@ func TestBlock2ContinuationRechecksIdentityAfterReload(t *testing.T) {
 	}
 }
 
+func TestBlock2StartSendingMessageRejectsUnregenerableIdentityCollision(t *testing.T) {
+	cc := newTestClient()
+	bw := New(cc, time.Hour, func(error) {}, nil)
+	remote := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5683}
+	token := message.Token{0x01}
+	block, err := EncodeBlockOption(SZX1024, 0, true)
+	require.NoError(t, err)
+	identityA := blockProtectionIdentity{
+		protected: true, identityKnown: true, senderIDSet: true,
+		recipientID: "client-a",
+	}
+	identityB := blockProtectionIdentity{
+		protected: true, identityKnown: true, senderIDSet: true,
+		recipientID: "client-b",
+	}
+
+	for _, test := range []struct {
+		name      string
+		code      codes.Code
+		wantError bool
+	}{
+		{name: "POST is not safely regenerable", code: codes.POST, wantError: true},
+		{name: "FETCH is not safely regenerable", code: codes.FETCH, wantError: true},
+		{name: "PUT is not safely regenerable", code: codes.PUT, wantError: true},
+		{name: "GET can regenerate", code: codes.GET},
+		{name: "DELETE can regenerate", code: codes.DELETE},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			existingResponse := cc.AcquireMessage(t.Context())
+			existingResponse.SetCode(codes.Content)
+			existingResponse.SetToken(token)
+			existingResponse.SetBody(bytes.NewReader(bytes.Repeat([]byte("A"), 2*testBlock1Size)))
+			existingSending := newSendingMessage(existingResponse)
+			existingSending.identity = identityA
+			exchangeKey := uint64(test.code)
+			entry := cache.NewElement(existingSending, time.Now().Add(time.Hour), nil)
+			_, loaded := bw.sendingMessagesCache.LoadOrStore(exchangeKey, entry)
+			require.False(t, loaded)
+			defer func() {
+				bw.sendingMessagesCache.Delete(exchangeKey)
+				cc.ReleaseMessage(existingResponse)
+			}()
+
+			response := cc.AcquireMessage(t.Context())
+			response.SetCode(codes.Content)
+			response.SetToken(token)
+			response.SetBody(bytes.NewReader(bytes.Repeat([]byte("B"), 2*testBlock1Size)))
+			writer := responsewriter.New(response, cc)
+			defer cc.ReleaseMessage(writer.Message())
+
+			err := bw.startSendingMessage(writer, SZX1024, 64*1024, block, exchangeKey,
+				sendingMatch{
+					code: test.code, endpoint: remote.String(), identity: identityB,
+				})
+			if test.wantError {
+				require.ErrorIs(t, err, ErrBlock2TransferIdentityMismatch)
+			} else {
+				require.NoError(t, err)
+			}
+			require.Same(t, entry, bw.sendingMessagesCache.Load(exchangeKey),
+				"identity collision must not replace or remove the existing transfer")
+		})
+	}
+}
+
 func TestBlock2TOCTOUIdentityMismatchRegeneratesResponse(t *testing.T) {
 	cli := &releaseCountingTestClient{testClient: newTestClient(), released: make(map[*pool.Message]int)}
 	remote := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5683}
