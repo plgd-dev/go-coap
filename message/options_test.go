@@ -483,6 +483,16 @@ func TestUnmarshalIllegalLengthOptions(t *testing.T) {
 	require.Equal(t, Options{{ID: IfNoneMatch, Value: []byte{0x00}}}, options)
 }
 
+func TestUnmarshalRetainsMalformedHopLimit(t *testing.T) {
+	data := []byte{0xD2, 0x03, 1, 1}
+	options := make(Options, 0, 1)
+
+	_, err := options.Unmarshal(data, CoapOptionDefs)
+
+	require.NoError(t, err)
+	require.Equal(t, Options{{ID: HopLimit, Value: []byte{1, 1}}}, options)
+}
+
 func TestRFC9175Options(t *testing.T) {
 	options := Options{
 		{ID: Echo, Value: []byte{1, 2, 3}},

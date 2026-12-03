@@ -57,6 +57,7 @@ const (
 	ServiceUnavailable      Code = 163
 	GatewayTimeout          Code = 164
 	ProxyingNotSupported    Code = 165
+	HopLimitReached         Code = 168
 )
 
 // IsRequestClassCode reports whether code belongs to the CoAP request class,
@@ -115,6 +116,7 @@ var strToCode = map[string]Code{
 	`"ServiceUnavailable"`:                 ServiceUnavailable,
 	`"GatewayTimeout"`:                     GatewayTimeout,
 	`"ProxyingNotSupported"`:               ProxyingNotSupported,
+	`"HopLimitReached"`:                    HopLimitReached,
 	`"Capabilities and Settings Messages"`: CSM,
 	`"Ping"`:                               Ping,
 	`"Pong"`:                               Pong,
