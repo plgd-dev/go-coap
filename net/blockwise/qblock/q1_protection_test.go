@@ -177,6 +177,52 @@ func TestQBlock1RequestInfoAndRawOSCOREIdentityAreEquivalent(t *testing.T) {
 		"protected and plaintext requests must not share transfer state")
 }
 
+func TestQBlock1RawOSCOREFallbackDistinguishesMalformedOptions(t *testing.T) {
+	transport := newTestClient()
+	tests := []struct {
+		name string
+		a    [][]byte
+		b    [][]byte
+	}{
+		{
+			name: "multiple options",
+			a:    [][]byte{{0x09, 0x01}, {0x09, 0x02}},
+			b:    [][]byte{{0x09, 0x01}, {0x09, 0x03}},
+		},
+		{
+			name: "invalid encoding",
+			a:    [][]byte{{0x09}},
+			b:    [][]byte{{0xe0}},
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			makeRequest := func(values [][]byte) *pool.Message {
+				req := transport.AcquireMessage(context.Background())
+				req.SetCode(codes.POST)
+				require.NoError(t, req.SetPath("/upload"))
+				require.NoError(t, req.SetRequestTag([]byte("same-tag")))
+				options := append(message.Options(nil), req.Options()...)
+				for _, value := range values {
+					options = append(options, message.Option{ID: message.OSCORE, Value: bytes.Clone(value)})
+				}
+				req.ResetOptionsTo(options)
+				return req
+			}
+			first := makeRequest(test.a)
+			defer transport.ReleaseMessage(first)
+			second := makeRequest(test.b)
+			defer transport.ReleaseMessage(second)
+
+			firstKey := qTransferKey(first, nil, []byte("same-tag"), false)
+			require.Equal(t, firstKey, qTransferKey(first, nil, []byte("same-tag"), false),
+				"the same raw options must produce a stable transfer key")
+			require.NotEqual(t, firstKey, qTransferKey(second, nil, []byte("same-tag"), false),
+				"different malformed raw options must remain isolated")
+		})
+	}
+}
+
 func TestQBlock1QBlock2ResponseKeepsOriginalRequestIdentity(t *testing.T) {
 	transport := &qTestTransport{testClient: newTestClient(), jobs: make(map[string]qBlockTestJob)}
 	engine := New(transport, func(error) {})

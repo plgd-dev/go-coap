@@ -325,22 +325,19 @@ func TestWriteMessageObserveNotificationIsNotRetainedAsBlock2Transfer(t *testing
 	notification.SetObserve(1)
 	notification.SetContext(oscore.ContextWithRequestInfo(notification.Context(), clientA))
 	notification.SetBody(bytes.NewReader(bytes.Repeat([]byte("A"), responseSize)))
-	var firstBlock *pool.Message
 	require.NoError(t, r.bw.WriteMessage(notification, SZX1024, 64*1024, r.remote,
 		func(msg *pool.Message) error {
-			firstBlock = msg
+			defer r.cc.ReleaseMessage(msg)
+			require.Equal(t, codes.Content, msg.Code())
+			require.True(t, msg.HasOption(message.Block2), "large notification is sent as a Block2 first block")
+			value, err := msg.GetOptionUint32(message.Block2)
+			require.NoError(t, err)
+			_, num, more, err := DecodeBlockOption(value)
+			require.NoError(t, err)
+			require.Zero(t, num)
+			require.True(t, more)
 			return nil
 		}))
-	require.NotNil(t, firstBlock)
-	defer r.cc.ReleaseMessage(firstBlock)
-	require.Equal(t, codes.Content, firstBlock.Code())
-	require.True(t, firstBlock.HasOption(message.Block2), "large notification is sent as a Block2 first block")
-	value, err := firstBlock.GetOptionUint32(message.Block2)
-	require.NoError(t, err)
-	_, num, more, err := DecodeBlockOption(value)
-	require.NoError(t, err)
-	require.Zero(t, num)
-	require.True(t, more)
 
 	exchangeKey, err := getExchangeKey(responseToken, r.remote)
 	require.NoError(t, err)
