@@ -377,7 +377,11 @@ func TestOuterBlockwiseOSCOREUnchangedHandlerResponseRemainsUnmodified(t *testin
 	require.False(t, response.IsModified(), "request options must not mark an unchanged response modified")
 	require.Empty(t, response.Options())
 
-	require.NoError(t, cc.processResponse(request.Type(), request.MessageID(), false, false, writer))
+	require.NoError(t, cc.processResponse(responseContext{
+		reqType:      request.Type(),
+		reqIsRequest: isRequestClassCode(request.Code()),
+		reqMessageID: request.MessageID(),
+	}, writer))
 	require.Equal(t, codes.Empty, response.Code())
 	require.Equal(t, message.Acknowledgement, response.Type(),
 		"an unchanged response to a confirmable request must produce an empty ACK")
@@ -1118,6 +1122,60 @@ func TestOSCOREOuterBlockwiseObserveResponseIsUnprotectedOnce(t *testing.T) {
 
 	cc.handleResponse(writer, response)
 	require.True(t, delivered, "authenticated Observe response must be delivered")
+}
+
+func TestOSCOREUnmatchedBlock2ResponseDoesNotUnprotectTwice(t *testing.T) {
+	serverContext, cc, _ := newOSCOREControlMessageTestConn(t)
+	cc.blockWise = blockwise.New(cc, time.Minute, func(err error) { t.Error(err) }, nil)
+	cc.oscoreOuterBlockwise = true
+
+	request := cc.AcquireMessage(context.Background())
+	defer cc.ReleaseMessage(request)
+	request.SetCode(codes.GET)
+	request.SetToken(message.Token{0x47})
+	wireRequest, finish, err := cc.protectOutgoingRequest(request)
+	require.NoError(t, err)
+	require.NotNil(t, finish)
+	outerRequest, err := udpPoolMessageToOSCOREMessage(wireRequest)
+	require.NoError(t, err)
+	finish(true)
+	_, exchange, err := serverContext.UnprotectRequest(outerRequest)
+	require.NoError(t, err)
+
+	block, err := blockwise.EncodeBlockOption(blockwise.SZX16, 0, false)
+	require.NoError(t, err)
+	responseOptions, _, err := (message.Options{}).SetUint32(nil, message.Block2, block)
+	require.NoError(t, err)
+	protectedResponse, err := serverContext.ProtectResponse(message.Message{
+		Code:      codes.Content,
+		Type:      message.Confirmable,
+		MessageID: 0x4569,
+		Token:     request.Token(),
+		Options:   responseOptions,
+		Payload:   []byte("block"),
+	}, exchange)
+	require.NoError(t, err)
+	response := cc.AcquireMessage(context.Background())
+	response.SetMessage(protectedResponse)
+	datagram, err := response.MarshalWithEncoder(coder.DefaultCoder)
+	require.NoError(t, err)
+	require.False(t, cc.processIncomingOSCOREMessage(response, datagram))
+	require.True(t, isOSCOREResponseAlreadyProcessed(response))
+	require.False(t, response.HasOption(message.OSCORE))
+	require.True(t, response.HasOption(message.Block2))
+
+	var delivered atomic.Int32
+	cc.unmatchedResponseHandler = func(_ *responsewriter.ResponseWriter[*Conn], got *pool.Message) bool {
+		require.True(t, isOSCOREResponseAlreadyProcessed(got),
+			"the unmatched Block2 dispatch must preserve the already-unprotected marker")
+		require.False(t, got.HasOption(message.OSCORE))
+		require.True(t, got.HasOption(message.Block2))
+		delivered.Add(1)
+		return true
+	}
+	cc.ProcessReceivedMessageWithHandler(response, cc.handleReq)
+	require.EqualValues(t, 1, delivered.Load(),
+		"the unmatched-response handler should receive it without a second OSCORE unprotect")
 }
 
 func TestOSCOREOuterBlockwiseProxyWithoutProcessorDoesNotPanic(t *testing.T) {
@@ -2493,8 +2551,11 @@ func TestOSCOREEmptyControlMessagesWithTokenlessExchange(t *testing.T) {
 			require.NoError(t, err)
 			require.False(t, cc.processIncomingOSCOREMessage(ack, ackDatagram),
 				"valid Empty ACK must continue through normal CoAP processing")
-			require.False(t, cc.handleSpecialMessages(ack),
+			handled := cc.handleSpecialMessages(ack)
+			require.False(t, handled,
 				"Empty ACK must be matched by Message ID in the transport layer")
+			require.True(t, ack.MatchedByMessageID(),
+				"the matched state must travel with the ACK message into the receive queue")
 			cc.ReleaseMessage(ack)
 			require.EqualValues(t, 1, ackHandlerCalled.Load())
 			require.True(t, cc.requiresOSCOREResponse(token),
@@ -2574,7 +2635,10 @@ func TestOSCOREEmptyResetUsesNormalControlMessagePath(t *testing.T) {
 	datagram, err := reset.MarshalWithEncoder(coder.DefaultCoder)
 	require.NoError(t, err)
 	require.False(t, cc.processIncomingOSCOREMessage(reset, datagram))
-	require.False(t, cc.handleSpecialMessages(reset))
+	handled := cc.handleSpecialMessages(reset)
+	require.False(t, handled)
+	require.True(t, reset.MatchedByMessageID(),
+		"the matched state must travel with the RST message into the receive queue")
 	require.EqualValues(t, 1, rstHandlerCalled.Load())
 	cc.ReleaseMessage(reset)
 	cc.ReleaseMessage(request)

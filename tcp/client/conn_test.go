@@ -43,6 +43,83 @@ func (c *tcpClientWriteRecorder) SetDeadline(time.Time) error      { return nil 
 func (c *tcpClientWriteRecorder) SetReadDeadline(time.Time) error  { return nil }
 func (c *tcpClientWriteRecorder) SetWriteDeadline(time.Time) error { return nil }
 
+func TestUnmatchedResponseCannotTriggerAnotherResponse(t *testing.T) {
+	for _, test := range []struct {
+		name         string
+		responseCode codes.Code
+		wantWrites   int
+	}{
+		{name: "response dropped", responseCode: codes.NotFound},
+		{name: "request class message preserved", responseCode: codes.GET, wantWrites: 1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			transport := &tcpClientWriteRecorder{}
+			cfg := DefaultConfig
+			cc := NewConnWithOpts(coapNet.NewConn(transport), &cfg)
+			defer func() { require.NoError(t, cc.Close()) }()
+			transport.writes = nil
+
+			req := cc.AcquireMessage(context.Background())
+			req.SetCode(codes.Content)
+			req.SetToken([]byte{1})
+			cc.ProcessReceivedMessageWithHandler(req, func(w *responsewriter.ResponseWriter[*Conn], _ *pool.Message) {
+				w.Message().SetCode(test.responseCode)
+			})
+
+			require.Len(t, transport.writes, test.wantWrites)
+			if test.wantWrites == 0 {
+				return
+			}
+			response := pool.NewMessage(context.Background())
+			_, err := response.UnmarshalWithDecoder(coder.DefaultCoder, transport.writes[0])
+			require.NoError(t, err)
+			require.Equal(t, test.responseCode, response.Code())
+		})
+	}
+}
+
+func TestPingSignalSendsPong(t *testing.T) {
+	transport := &tcpClientWriteRecorder{}
+	cfg := DefaultConfig
+	cc := NewConnWithOpts(coapNet.NewConn(transport), &cfg)
+	defer func() { require.NoError(t, cc.Close()) }()
+	transport.writes = nil
+
+	ping := cc.AcquireMessage(context.Background())
+	ping.SetCode(codes.Ping)
+	ping.SetToken([]byte{0x42})
+	require.True(t, cc.handleSignals(ping))
+
+	require.Len(t, transport.writes, 1)
+	pong := message.Message{}
+	_, err := coder.DefaultCoder.Decode(transport.writes[0], &pong)
+	require.NoError(t, err)
+	require.Equal(t, codes.Pong, pong.Code)
+	require.Equal(t, message.Token{0x42}, pong.Token)
+}
+
+func TestPingHandlerCanSendPongSignal(t *testing.T) {
+	transport := &tcpClientWriteRecorder{}
+	cfg := DefaultConfig
+	cc := NewConnWithOpts(coapNet.NewConn(transport), &cfg)
+	defer func() { require.NoError(t, cc.Close()) }()
+	transport.writes = nil
+
+	ping := cc.AcquireMessage(context.Background())
+	ping.SetCode(codes.Ping)
+	ping.SetToken(message.Token{0x43})
+	cc.ProcessReceivedMessageWithHandler(ping, func(w *responsewriter.ResponseWriter[*Conn], _ *pool.Message) {
+		w.Message().SetCode(codes.Pong)
+	})
+
+	require.Len(t, transport.writes, 1, "the signaling response must pass the unmatched-response guard")
+	pong := message.Message{}
+	_, err := coder.DefaultCoder.Decode(transport.writes[0], &pong)
+	require.NoError(t, err)
+	require.Equal(t, codes.Pong, pong.Code)
+	require.Equal(t, message.Token{0x43}, pong.Token)
+}
+
 func TestUnprotectedErrorResponseOnlyTerminatesOSCOREExchange(t *testing.T) {
 	for _, test := range []struct {
 		name                string

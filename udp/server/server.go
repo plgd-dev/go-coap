@@ -597,16 +597,18 @@ func (s *Server) getOrCreateConn(udpConn *coapNet.UDPConn, raddr, laddr *net.UDP
 	cfg.QBlockwiseConfig = s.cfg.QBlockwiseConfig
 	cfg.QBlockwiseSecure = false
 	cfg.MTU = s.cfg.MTU
-	cfg.Handler = func(w *responsewriter.ResponseWriter[*client.Conn], r *pool.Message) {
+	cfg.Handler = s.cfg.Handler
+	cfg.UnmatchedResponseHandler = func(w *responsewriter.ResponseWriter[*client.Conn], r *pool.Message) bool {
 		h, ok := s.multicastHandler.Load(r.Token().Hash())
-		if ok {
-			h(w, r)
-			return
+		if !ok {
+			return false
 		}
-		s.cfg.Handler(w, r)
+		h(w, r)
+		return true
 	}
 	cfg.BlockwiseSZX = s.cfg.BlockwiseSZX
 	cfg.Errors = s.cfg.Errors
+	cfg.Debug = s.cfg.Debug
 	cfg.GetMID = s.cfg.GetMID
 	cfg.GetToken = s.cfg.GetToken
 	cfg.MessagePool = s.cfg.MessagePool

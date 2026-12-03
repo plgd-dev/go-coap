@@ -105,6 +105,14 @@ detected before transmission, `Conn.WriteWithContext` can return a
 to check for `context.Canceled` or `context.DeadlineExceeded` rather than
 comparing errors directly.
 
+## Protocol diagnostics
+
+DTLS servers and clients emit protocol diagnostics when configured with
+`options.WithDebug`. Its callback receives a `fmt.Printf`-style format string
+and arguments; message text is intended for troubleshooting and may change
+between releases. Blockwise diagnostics are emitted only when blockwise
+transfer is enabled.
+
 ## Observe and transfers
 
 The default handlers reject unclaimed Confirmable responses, including

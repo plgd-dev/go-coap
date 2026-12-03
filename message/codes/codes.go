@@ -11,6 +11,12 @@ import (
 // A Code is an unsigned 16-bit coap code as defined in the coap spec.
 type Code uint16
 
+const (
+	RequestClassLimit  Code = 32
+	ResponseClassMin   Code = 64
+	ResponseClassLimit Code = 192
+)
+
 // Request Codes
 const (
 	GET    Code = 1
@@ -52,6 +58,17 @@ const (
 	GatewayTimeout          Code = 164
 	ProxyingNotSupported    Code = 165
 )
+
+// IsRequestClassCode reports whether code belongs to the CoAP request class,
+// including method codes that have not been assigned.
+func IsRequestClassCode(code Code) bool {
+	return code >= GET && code < RequestClassLimit
+}
+
+// IsResponseClassCode reports whether code belongs to a CoAP response class.
+func IsResponseClassCode(code Code) bool {
+	return code >= ResponseClassMin && code < ResponseClassLimit
+}
 
 // Signaling Codes for TCP
 const (

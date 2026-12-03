@@ -84,11 +84,36 @@ interrupted by the network write deadline. Multicast interface error callbacks
 run outside the session write lock. The write context may expire during
 discovery and is checked before transmission.
 
+## Protocol diagnostics
+
+Pass `options.WithDebug` to a UDP client or server to receive protocol
+diagnostics. The callback takes a `fmt.Printf`-style format string and
+arguments; message text is intended for troubleshooting and may change between
+releases.
+
+```go
+co, err := udp.Dial("localhost:5688",
+    options.WithDebug(func(format string, args ...any) {
+        log.Printf(format, args...)
+    }),
+)
+```
+
 ## Observe and transfers
+
+Block2 responses without a matching tracked blockwise request are not passed to
+token-based or tokenless request handlers. They can be handled only by a
+peer-validated Observe registration or `UnmatchedResponseHandler`. Otherwise, a
+Confirmable response receives an Empty RST. Observe peer validation fails
+closed: if the observation has no recorded peer endpoint, a notification from
+an unpaired Block2 response is not accepted.
 
 The default handlers reject unclaimed Confirmable responses, including
 notifications for unknown tokens, with an empty Reset. Custom handlers can
 handle unsolicited responses themselves.
+
+For UDP peer matching behind proxies and Kubernetes Services, see the
+[Kubernetes networking guide](../kubernetes/kubernetes.md).
 
 See the [Q-Blockwise](../qblockwise/qblockwise.md) and
 [OSCORE](../oscore/oscore.md) guides for configuration and limitations.

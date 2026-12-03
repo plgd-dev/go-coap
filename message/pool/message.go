@@ -28,16 +28,17 @@ type Message struct {
 	// Keep the 64-bit atomic first for alignment on 32-bit platforms.
 	lifetime atomic.Uint64
 	// Context context of request.
-	ctx             context.Context
-	msg             message.Message
-	controlMessage  *net.ControlMessage // control message for UDP
-	hijacked        atomic.Bool
-	isModified      bool
-	valueBuffer     []byte
-	origValueBuffer []byte
-	origOptions     message.Options
-	body            io.ReadSeeker
-	sequence        uint64
+	ctx                context.Context
+	msg                message.Message
+	controlMessage     *net.ControlMessage // control message for UDP
+	hijacked           atomic.Bool
+	isModified         bool
+	valueBuffer        []byte
+	origValueBuffer    []byte
+	origOptions        message.Options
+	body               io.ReadSeeker
+	sequence           uint64
+	matchedByMessageID bool
 
 	// local vars
 	bufferUnmarshal []byte
@@ -156,6 +157,8 @@ func (r *Message) Reset() {
 	r.body = nil
 	r.isModified = false
 	r.controlMessage = nil
+	r.matchedByMessageID = false
+	r.sequence = 0
 	if cap(r.bufferMarshal) > 1024 {
 		r.bufferMarshal = make([]byte, 256)
 	}
@@ -504,6 +507,16 @@ func (r *Message) Sequence() uint64 {
 	return r.sequence
 }
 
+// SetMatchedByMessageID stores transient transport state for a MID-matched message.
+func (r *Message) SetMatchedByMessageID(matched bool) {
+	r.matchedByMessageID = matched
+}
+
+// MatchedByMessageID reports whether the transport matched this message by MID.
+func (r *Message) MatchedByMessageID() bool {
+	return r.matchedByMessageID
+}
+
 func (r *Message) Hijack() {
 	r.hijacked.Store(true)
 }
@@ -699,6 +712,7 @@ func (r *Message) Clone(msg *Message) error {
 	msg.SetType(r.Type())
 	msg.SetMessageID(r.MessageID())
 	msg.SetControlMessage(r.ControlMessage())
+	msg.SetSequence(r.Sequence())
 
 	if r.Body() == nil {
 		return nil

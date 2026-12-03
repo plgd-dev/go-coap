@@ -127,12 +127,16 @@ func TestSetupRFC8132Requests(t *testing.T) {
 	}
 }
 
-func TestPoolAcquireClearsHijack(t *testing.T) {
+func TestPoolAcquireClearsTransientState(t *testing.T) {
 	p := pool.New(1, 2048)
 	for i := 0; i < 64; i++ {
 		msg := p.AcquireMessage(context.Background())
 		require.False(t, msg.IsHijacked(), "a recycled message must not retain its previous owner's hijack")
+		require.False(t, msg.MatchedByMessageID(), "a recycled message must not retain its previous MID match")
+		require.Zero(t, msg.Sequence(), "a recycled message must not retain its previous sequence")
 		msg.Hijack()
+		msg.SetMatchedByMessageID(true)
+		msg.SetSequence(uint64(i + 1))
 		p.ReleaseMessage(msg)
 	}
 }

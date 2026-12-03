@@ -684,13 +684,24 @@ func (cc *Conn) retransmitOSCOREResponse(req *pool.Message) error {
 }
 
 func (cc *Conn) protectResponseForRequest(req, resp *pool.Message) error {
-	if cc.oscoreProcessor == nil || req.Context() == nil {
+	observeValue, observeErr := req.Observe()
+	return cc.protectResponseForRequestData(req.Context(), req.Token(), observeValue, observeErr == nil, resp)
+}
+
+func (cc *Conn) protectResponseForRequestData(
+	reqContext context.Context,
+	reqToken message.Token,
+	reqObserve uint32,
+	hasObserve bool,
+	resp *pool.Message,
+) error {
+	if cc.oscoreProcessor == nil || reqContext == nil {
 		return nil
 	}
 	if resp.HasOption(message.OSCORE) {
 		return nil
 	}
-	binding, ok := req.Context().Value(udpOSCORERequestContextKey{}).(udpOSCORERequestContext)
+	binding, ok := reqContext.Value(udpOSCORERequestContextKey{}).(udpOSCORERequestContext)
 	if !ok || resp.Code() < codes.Created || resp.Code() >= 192 {
 		return nil
 	}
@@ -703,7 +714,7 @@ func (cc *Conn) protectResponseForRequest(req, resp *pool.Message) error {
 		return fmt.Errorf("protect OSCORE response: %w", err)
 	}
 	setMessagePreservingControlMessage(resp, protected)
-	return cc.updateOSCOREObservationForResponse(req, resp, binding)
+	return cc.updateOSCOREObservationForResponseData(reqToken, reqObserve, hasObserve, resp, binding)
 }
 
 func (cc *Conn) oscoreResponseExceedsOuterBlockwiseLimit(req, resp *pool.Message) (bool, error) {
@@ -751,16 +762,26 @@ func (cc *Conn) updateOSCOREObservationForResponse(
 	binding udpOSCORERequestContext,
 ) error {
 	observeValue, observeErr := req.Observe()
-	key := oscore.ExchangeTrackerKey(req.Token())
+	return cc.updateOSCOREObservationForResponseData(req.Token(), observeValue, observeErr == nil, resp, binding)
+}
+
+func (cc *Conn) updateOSCOREObservationForResponseData(
+	reqToken message.Token,
+	reqObserve uint32,
+	hasObserve bool,
+	resp *pool.Message,
+	binding udpOSCORERequestContext,
+) error {
+	key := oscore.ExchangeTrackerKey(reqToken)
 	cc.oscoreMu.Lock()
 	defer cc.oscoreMu.Unlock()
 	switch {
-	case observeErr == nil && observeValue == 1:
+	case hasObserve && reqObserve == 1:
 		if current, exists := cc.oscoreObservations[key]; exists &&
 			oscore.MatchesObserveRegistration(current.options, binding.options) {
 			delete(cc.oscoreObservations, key)
 		}
-	case observeErr == nil && observeValue == 0 &&
+	case hasObserve && reqObserve == 0 &&
 		resp.Code() >= codes.Created && resp.Code() < codes.BadRequest && resp.HasOption(message.Observe):
 		cc.oscoreObservations[key] = binding
 	case binding.exchange.IsObserve() && !resp.HasOption(message.Observe):

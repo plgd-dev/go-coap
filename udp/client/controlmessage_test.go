@@ -184,6 +184,15 @@ func (s *recordingSession) lastWritten() *pool.Message {
 	return s.written[len(s.written)-1]
 }
 
+func (s *recordingSession) writtenAt(index int) *pool.Message {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if index < 0 || index >= len(s.written) {
+		return nil
+	}
+	return s.written[index]
+}
+
 func (s *recordingSession) writtenCount() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()

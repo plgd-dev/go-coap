@@ -21,11 +21,14 @@ func RegisterRequestHandler[C responsewriter.Client](
 	tokenlessHandler *TokenlessHandler[func(*responsewriter.ResponseWriter[C], *pool.Message)],
 ) (<-chan *pool.Message, func(error) error, error) {
 	responses := make(chan *pool.Message, 1)
-	handler := func(_ *responsewriter.ResponseWriter[C], response *pool.Message) {
+	handler := func(w *responsewriter.ResponseWriter[C], response *pool.Message) {
 		response.Hijack()
 		select {
 		case responses <- response:
 		default:
+			if w != nil {
+				w.Conn().ReleaseMessage(response)
+			}
 		}
 	}
 	if len(token) == 0 {

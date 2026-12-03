@@ -952,6 +952,7 @@ func (cc *Conn) CancelObservation(token message.Token) {
 
 func (cc *Conn) ProcessReceivedMessageWithHandler(req *pool.Message, handler HandlerFunc) {
 	generation := req.Generation()
+	reqIsRequest := codes.IsRequestClassCode(req.Code())
 	requestObserve, requestObserveErr := req.Observe()
 	requestToken := oscore.ExchangeTrackerKey(req.Token())
 	reqContext := req.Context()
@@ -969,6 +970,9 @@ func (cc *Conn) ProcessReceivedMessageWithHandler(req *pool.Message, handler Han
 	}
 	cc.session.messagePool.ReleaseMessageIfNotHijacked(req, generation)
 	if !w.Message().IsModified() {
+		return
+	}
+	if !reqIsRequest && !codes.IsRequestClassCode(w.Message().Code()) && !isTCPSignalCode(w.Message().Code()) {
 		return
 	}
 	if cc.oscoreProcessor != nil && hasRequestBinding {
@@ -991,6 +995,15 @@ func (cc *Conn) ProcessReceivedMessageWithHandler(req *pool.Message, handler Han
 			cc.Session().errors(fmt.Errorf("cannot close connection: %w", errC))
 		}
 		cc.Session().errors(fmt.Errorf("cannot write response to %v: %w", cc.RemoteAddr(), err))
+	}
+}
+
+func isTCPSignalCode(code codes.Code) bool {
+	switch code {
+	case codes.CSM, codes.Ping, codes.Pong, codes.Release, codes.Abort:
+		return true
+	default:
+		return false
 	}
 }
 

@@ -136,12 +136,12 @@ func ifaceSupportsIPv4(iface net.Interface) bool {
 func TestServerDiscover(t *testing.T) {
 	ifs, err := net.Interfaces()
 	require.NoError(t, err)
-	log.Printf("ifs:%v", ifs)
+	t.Logf("available interfaces: %v", ifs)
 	var iface net.Interface
 	for _, i := range ifs {
 		if i.Flags&net.FlagMulticast == net.FlagMulticast && i.Flags&net.FlagUp == net.FlagUp && isRunningInterface(i) && ifaceSupportsIPv4(i) {
 			iface = i
-			log.Printf("first available multicast if:%v", iface)
+			t.Logf("selected multicast interface: %v", iface)
 			break
 		}
 	}
@@ -214,11 +214,19 @@ func TestServerDiscover(t *testing.T) {
 	var wg sync.WaitGroup
 	defer wg.Wait()
 
-	s := udp.NewServer(options.WithHandlerFunc(func(w *responsewriter.ResponseWriter[*client.Conn], _ *pool.Message) {
-		errS := w.SetResponse(codes.BadRequest, message.TextPlain, bytes.NewReader(make([]byte, 5330)))
-		require.NoError(t, errS)
-		require.NotNil(t, w.Conn())
-	}))
+	s := udp.NewServer(
+		options.WithDebug(t.Logf),
+		options.WithErrors(func(err error) {
+			t.Logf("multicast responder error: %v", err)
+		}),
+		options.WithHandlerFunc(func(w *responsewriter.ResponseWriter[*client.Conn], req *pool.Message) {
+			t.Logf("multicast responder received request: code=%v type=%v mid=%d token=%x", req.Code(), req.Type(), req.MessageID(), req.Token())
+			errS := w.SetResponse(codes.BadRequest, message.TextPlain, bytes.NewReader(make([]byte, 5330)))
+			require.NoError(t, errS)
+			require.NotNil(t, w.Conn())
+			t.Logf("multicast responder queued response: code=%v", codes.BadRequest)
+		}),
+	)
 	defer s.Stop()
 
 	wg.Add(1)
@@ -235,7 +243,12 @@ func TestServerDiscover(t *testing.T) {
 		require.NoError(t, errC)
 	}()
 
-	sd := udp.NewServer()
+	sd := udp.NewServer(
+		options.WithDebug(t.Logf),
+		options.WithErrors(func(err error) {
+			t.Logf("discovery client error: %v", err)
+		}),
+	)
 	defer sd.Stop()
 
 	wg.Add(1)
@@ -254,9 +267,19 @@ func TestServerDiscover(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), timeout)
 			defer cancel()
 			recv := &mcastreceiver{}
-			err = sd.Discover(ctx, multicastAddr, path, recv.process, tt.args.opts...)
+			opts := append([]coapNet.MulticastOption(nil), tt.args.opts...)
+			opts = append(opts, coapNet.WithMulticastInterfaceError(func(iface *net.Interface, writeErr error) {
+				t.Logf("multicast write failed on interface %v: %v", iface, writeErr)
+			}))
+			receiver := func(cc *client.Conn, resp *pool.Message) {
+				t.Logf("discovery received response: remote=%v code=%v type=%v mid=%d token=%x", cc.RemoteAddr(), resp.Code(), resp.Type(), resp.MessageID(), resp.Token())
+				recv.process(cc, resp)
+			}
+			t.Logf("starting discovery: address=%s path=%s options=%v local=%v", multicastAddr, path, tt.args.opts, ld.LocalAddr())
+			err = sd.Discover(ctx, multicastAddr, path, receiver, opts...)
 			require.NoError(t, err)
 			got := recv.pop()
+			t.Logf("discovery completed with %d responses", len(got))
 			require.NotEmpty(t, got)
 			require.Equal(t, codes.BadRequest, got[0].Code())
 		})

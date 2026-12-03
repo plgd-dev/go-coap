@@ -136,6 +136,37 @@ type midElement struct {
 		sync.Mutex
 		msg *pool.Message
 	}
+	cleanupMu        sync.Mutex
+	cleanup          func()
+	cleanupRequested bool
+	cleanupDone      bool
+}
+
+func (m *midElement) setCleanup(cleanup func()) {
+	m.cleanupMu.Lock()
+	m.cleanup = cleanup
+	runCleanup := cleanup != nil && m.cleanupRequested && !m.cleanupDone
+	if runCleanup {
+		m.cleanupDone = true
+	}
+	m.cleanupMu.Unlock()
+	if runCleanup {
+		cleanup()
+	}
+}
+
+func (m *midElement) runCleanup() {
+	m.cleanupMu.Lock()
+	m.cleanupRequested = true
+	cleanup := m.cleanup
+	runCleanup := cleanup != nil && !m.cleanupDone
+	if runCleanup {
+		m.cleanupDone = true
+	}
+	m.cleanupMu.Unlock()
+	if runCleanup {
+		cleanup()
+	}
 }
 
 func (m *midElement) ReleaseMessage(cc *Conn) {
@@ -220,6 +251,8 @@ func (m *midElement) GetMessage(cc *Conn) (*pool.Message, bool, error) {
 // MessageCache is a cache of CoAP messages.
 type MessageCache interface {
 	Load(key string, msg *pool.Message) (bool, error)
+	// Store must retain an independent representation; the message may be released
+	// or reused as soon as Store returns.
 	Store(key string, msg *pool.Message) error
 	CheckExpirations(time.Time)
 }
@@ -291,10 +324,12 @@ type Conn struct {
 	transmission       *Transmission
 	messagePool        *pool.Pool
 
-	processReceivedMessage config.ProcessReceivedMessageFunc[*Conn]
-	errors                 ErrorFunc
-	responseMsgCache       MessageCache
-	msgIDMutex             *MutexMap
+	processReceivedMessage   config.ProcessReceivedMessageFunc[*Conn]
+	unmatchedResponseHandler func(*responsewriter.ResponseWriter[*Conn], *pool.Message) bool
+	errors                   ErrorFunc
+	debug                    config.DebugFunc
+	responseMsgCache         MessageCache
+	msgIDMutex               *MutexMap
 
 	tokenHandlerContainer *coapSync.Map[uint64, HandlerFunc]
 	midHandlerContainer   *coapSync.Map[int32, *midElement]
@@ -537,27 +572,29 @@ func newConn(session Session, cfg *Config, cfgOpts ConnOptions) *Conn {
 		blockwiseSZX:   cfg.BlockwiseSZX,
 		qBlockwiseMode: cfg.QBlockwiseMode,
 
-		tokenHandlerContainer:  coapSync.NewMap[uint64, HandlerFunc](),
-		midHandlerContainer:    coapSync.NewMap[int32, *midElement](),
-		processReceivedMessage: cfg.ProcessReceivedMessage,
-		oscoreProcessor:        cfg.OSCORE,
-		oscoreProxy:            cfg.OSCOREProxy,
-		oscoreErrorResponses:   cfg.OSCOREErrorResponses,
-		oscoreOuterBlockwise:   cfg.OSCOREOuterBlockwise,
+		tokenHandlerContainer:                         coapSync.NewMap[uint64, HandlerFunc](),
+		midHandlerContainer:                           coapSync.NewMap[int32, *midElement](),
+		processReceivedMessage:                        cfg.ProcessReceivedMessage,
+		unmatchedResponseHandler:                      cfg.UnmatchedResponseHandler,
+		oscoreProcessor:                               cfg.OSCORE,
+		oscoreProxy:                                   cfg.OSCOREProxy,
+		oscoreErrorResponses:                          cfg.OSCOREErrorResponses,
+		oscoreOuterBlockwise:                          cfg.OSCOREOuterBlockwise,
 		oscoreOuterBlockwiseMaxReassembledPayloadSize: cfg.OSCOREOuterBlockwiseMaxReassembledPayloadSize,
-		oscoreExchanges:           oscore.NewExchangeTracker[udpOSCOREExchange](),
-		oscoreRequiredResponses:   oscore.NewResponseRequirements(),
-		oscoreRequests:            make(map[int32]udpOSCORERequest),
-		oscoreResponses:           make(map[int32]udpOSCOREResponse),
-		oscoreObservations:        make(map[string]udpOSCORERequestContext),
-		errors:                    cfg.Errors,
-		msgIDMutex:                NewMutexMap(),
-		responseMsgCache:          cfgOpts.responseMsgCache,
-		inactivityMonitor:         cfgOpts.inactivityMonitor,
-		requestMonitor:            cfgOpts.requestMonitor,
-		messagePool:               cfg.MessagePool,
-		maxPendingMessages:        cfg.MaxPendingMessages,
-		numOutstandingInteraction: semaphore.NewWeighted(math.MaxInt64),
+		oscoreExchanges:                               oscore.NewExchangeTracker[udpOSCOREExchange](),
+		oscoreRequiredResponses:                       oscore.NewResponseRequirements(),
+		oscoreRequests:                                make(map[int32]udpOSCORERequest),
+		oscoreResponses:                               make(map[int32]udpOSCOREResponse),
+		oscoreObservations:                            make(map[string]udpOSCORERequestContext),
+		errors:                                        cfg.Errors,
+		debug:                                         cfg.Debug,
+		msgIDMutex:                                    NewMutexMap(),
+		responseMsgCache:                              cfgOpts.responseMsgCache,
+		inactivityMonitor:                             cfgOpts.inactivityMonitor,
+		requestMonitor:                                cfgOpts.requestMonitor,
+		messagePool:                                   cfg.MessagePool,
+		maxPendingMessages:                            cfg.MaxPendingMessages,
+		numOutstandingInteraction:                     semaphore.NewWeighted(math.MaxInt64),
 	}
 	cc.msgID = cfgOpts.messageIDCounter
 	if cc.msgID == nil {
@@ -566,6 +603,9 @@ func newConn(session Session, cfg *Config, cfgOpts ConnOptions) *Conn {
 		cc.sharedMessageID = true
 	}
 	cc.blockWise = cfgOpts.createBlockWise(&cc)
+	if cc.blockWise != nil {
+		cc.blockWise.SetDebug(cc.debug)
+	}
 	return &cc
 }
 
@@ -591,6 +631,7 @@ func (cc *Conn) initializeBlockwise() {
 func (cc *Conn) initializeQBlockwise(cfg *Config) {
 	limitParallelRequests := limitparallelrequests.New(cfg.LimitClientParallelRequests, cfg.LimitClientEndpointParallelRequests, cc.do, cc.doObserve)
 	cc.observationHandler = observation.NewHandler(cc, cfg.Handler, limitParallelRequests.Do)
+	cc.observationHandler.SetDebug(cc.debug)
 	cc.Client = client.New(cc, cc.observationHandler, cfg.GetToken, limitParallelRequests)
 	if cc.processReceivedMessage == nil {
 		cc.processReceivedMessage = processReceivedMessage
@@ -652,6 +693,14 @@ func (cc *Conn) upsertMessageID(msg *pool.Message) {
 // Close closes connection without waiting for the end of the Run function.
 func (cc *Conn) Close() error {
 	err := cc.session.Close()
+	cc.midHandlerContainer.Range(func(key int32, value *midElement) bool {
+		if cc.removeMidHandlerIfCurrent(key, value) {
+			value.runCleanup()
+			value.ReleaseMessage(cc)
+			notifyWaitForAcknowledge(value.waitForAcknowledge, net.ErrClosed)
+		}
+		return true
+	})
 	cc.pendingMessagesMutex.Lock()
 	clear(cc.pendingMessages)
 	cc.pendingMessagesMutex.Unlock()
@@ -977,12 +1026,14 @@ func (cc *Conn) waitForAcknowledge(req *pool.Message, waitForResponseChan chan e
 	}
 }
 
-func (cc *Conn) prepareWriteMessage(req *pool.Message, handler HandlerFunc, waitForAcknowledge chan error) (func(), error) {
+func (cc *Conn) prepareWriteMessage(req *pool.Message, handler HandlerFunc, waitForAcknowledge chan error, midCleanup func()) (func(), error) {
 	var closeFns fn.FuncList
+	var element *midElement
 
 	// Only confirmable messages ever match an message ID
 	switch req.Type() {
 	case message.Confirmable:
+		messageID := req.MessageID()
 		msg := cc.AcquireMessage(req.Context())
 		if err := req.Clone(msg); err != nil {
 			cc.ReleaseMessage(msg)
@@ -998,7 +1049,7 @@ func (cc *Conn) prepareWriteMessage(req *pool.Message, handler HandlerFunc, wait
 			})
 		}
 		deadline, _ := req.Context().Deadline()
-		if _, loaded := cc.midHandlerContainer.LoadOrStore(req.MessageID(), &midElement{
+		element = &midElement{
 			handler:            handler,
 			start:              time.Now(),
 			deadline:           deadline,
@@ -1008,12 +1059,16 @@ func (cc *Conn) prepareWriteMessage(req *pool.Message, handler HandlerFunc, wait
 				sync.Mutex
 				msg *pool.Message
 			}{msg: msg},
-		}); loaded {
+		}
+		if _, loaded := cc.midHandlerContainer.LoadOrStore(messageID, element); loaded {
 			closeFns.Execute()
-			return nil, fmt.Errorf("cannot insert mid(%v) handler: %w", req.MessageID(), coapErrors.ErrKeyAlreadyExists)
+			return nil, fmt.Errorf("cannot insert mid(%v) handler: %w", messageID, coapErrors.ErrKeyAlreadyExists)
+		}
+		if midCleanup != nil {
+			closeFns = append(closeFns, midCleanup)
 		}
 		closeFns = append(closeFns, func() {
-			_, _ = cc.midHandlerContainer.LoadAndDelete(req.MessageID())
+			cc.removeMidHandlerIfCurrent(messageID, element)
 		})
 	case message.NonConfirmable:
 		/* TODO need to acquireOutstandingInteraction
@@ -1021,10 +1076,32 @@ func (cc *Conn) prepareWriteMessage(req *pool.Message, handler HandlerFunc, wait
 		}
 		*/
 	}
-	return closeFns.ToFunction(), nil
+	executeCloseFns := closeFns.ToFunction()
+	var closeOnce sync.Once
+	closeFn := func() {
+		closeOnce.Do(executeCloseFns)
+	}
+	if element != nil {
+		element.setCleanup(closeFn)
+	}
+	return closeFn, nil
 }
 
 func (cc *Conn) writeMessageAsync(req *pool.Message) error {
+	return cc.writeMessageAsyncWithPendingResponse(req, false)
+}
+
+func (cc *Conn) writeMessageAsyncWithPendingResponse(req *pool.Message, keepHandler bool) error {
+	return cc.writeMessageAsyncWithPendingResponseAndCleanup(req, keepHandler, nil)
+}
+
+func (cc *Conn) writeMessageAsyncWithPendingResponseAndCleanup(req *pool.Message, keepHandler bool, midCleanup func()) error {
+	cleanupTransferred := false
+	defer func() {
+		if midCleanup != nil && !cleanupTransferred {
+			midCleanup()
+		}
+	}()
 	req.UpsertType(message.Confirmable)
 	cc.upsertMessageID(req)
 	if err := cc.rememberQNotification(req); err != nil {
@@ -1040,11 +1117,20 @@ func (cc *Conn) writeMessageAsync(req *pool.Message) error {
 	}
 	closeFn, err := cc.prepareWriteMessage(wireReq, func(*responsewriter.ResponseWriter[*Conn], *pool.Message) {
 		// do nothing
-	}, nil)
+	}, nil, midCleanup)
 	if err != nil {
 		return &client.RequestNotSentError{Err: err}
 	}
-	defer closeFn()
+	cleanupTransferred = midCleanup != nil
+	if keepHandler {
+		defer func() {
+			if !sent {
+				closeFn()
+			}
+		}()
+	} else {
+		defer closeFn()
+	}
 	if err := cc.session.WriteMessage(wireReq); err != nil {
 		return fmt.Errorf(errFmtWriteRequest, err)
 	}
@@ -1081,7 +1167,7 @@ func (cc *Conn) writeMessage(req *pool.Message) error {
 			responseErr = ErrMessageReset
 		}
 		notifyWaitForAcknowledge(respChan, responseErr)
-	}, respChan)
+	}, respChan, nil)
 	if err != nil {
 		return &client.RequestNotSentError{Err: err}
 	}
@@ -1301,26 +1387,29 @@ func (cc *Conn) sendPong(w *responsewriter.ResponseWriter[*Conn], r *pool.Messag
 	}
 }
 
-func (cc *Conn) handle(w *responsewriter.ResponseWriter[*Conn], m *pool.Message) {
+func (cc *Conn) handle(w *responsewriter.ResponseWriter[*Conn], m *pool.Message) bool {
 	cc.checkQObservationCancellation(m)
 	if m.IsSeparateMessage() {
 		// msg was processed by token handler - just drop it.
-		return
+		return true
 	}
 	if cc.routeQBlockResponse(m) {
-		return
+		return true
 	}
 	if cc.startQBlockNotification(m) {
-		return
+		return true
 	}
 	if probeSZX, ok := cc.qDiscoveryRequestSZX(m); ok && cc.qBlockAllowed() {
 		cc.handleQDiscovery(w, probeSZX)
-		return
+		return false
 	}
-	if cc.handleBlockwise(w, m, cc.handleResponse) {
-		return
+	var responseHandled bool
+	if handled, blockwiseResponseHandled := cc.handleBlockwise(w, m, func(w *responsewriter.ResponseWriter[*Conn], m *pool.Message) {
+		responseHandled = cc.handleResponse(w, m)
+	}); handled {
+		return responseHandled || blockwiseResponseHandled
 	}
-	cc.handleResponse(w, m)
+	return cc.handleResponse(w, m)
 }
 
 func (cc *Conn) handleQDiscovery(w *responsewriter.ResponseWriter[*Conn], probeSZX blockwise.SZX) {
@@ -1340,45 +1429,148 @@ func (cc *Conn) handleQDiscovery(w *responsewriter.ResponseWriter[*Conn], probeS
 	w.Message().SetOptionBytes(message.ETag, etag[:8])
 }
 
-func (cc *Conn) handleResponse(rw *responsewriter.ResponseWriter[*Conn], rm *pool.Message) {
-	if cc.oscoreOuterBlockwise && cc.oscoreProcessor != nil && !isOSCOREResponseAlreadyProcessed(rm) &&
-		(rm.HasOption(message.OSCORE) || cc.requiresOSCOREResponse(rm.Token())) {
-		if err := cc.unprotectIncomingResponse(rm); err != nil {
-			cc.errors(fmt.Errorf("cannot unprotect reassembled OSCORE response: %w", err))
-			return
-		}
-	}
-	isResponse := rm.Code() >= 64 && rm.Code() < 192
-	if isResponse && len(rm.Token()) == 0 {
-		if h, ok := cc.tokenlessHandler.Load(true); ok {
-			h(rw, rm)
-			return
-		}
-	}
-	if isResponse {
-		if h, ok := cc.tokenHandlerContainer.LoadAndDelete(rm.Token().Hash()); ok {
-			h(rw, rm)
-			return
-		}
-	}
-	cc.observationHandler.Handle(rw, rm)
-}
-
-func (cc *Conn) handleBlockwise(w *responsewriter.ResponseWriter[*Conn], m *pool.Message, next HandlerFunc) bool {
-	if cc.blockWise == nil {
+func (cc *Conn) handleResponse(rw *responsewriter.ResponseWriter[*Conn], rm *pool.Message) bool {
+	if !cc.unprotectIncomingOSCOREResponse(rm) {
 		return false
 	}
+	if codes.IsResponseClassCode(rm.Code()) {
+		return cc.handleResponseClass(rw, rm)
+	}
+	if cc.debug != nil {
+		cc.debugf("udp receive: request: code=%v type=%v mid=%d token=%x", rm.Code(), rm.Type(), rm.MessageID(), rm.Token())
+	}
+	return cc.observationHandler.HandleNotificationOrNext(rw, rm)
+}
+
+func (cc *Conn) handleResponseClass(rw *responsewriter.ResponseWriter[*Conn], rm *pool.Message) bool {
+	return cc.handleResponseClassWithRequestHandlers(rw, rm, true, false)
+}
+
+func (cc *Conn) handleUnpairedBlock2Response(
+	rw *responsewriter.ResponseWriter[*Conn],
+	rm *pool.Message,
+) bool {
+	if !cc.unprotectIncomingOSCOREResponse(rm) {
+		return false
+	}
+	if !codes.IsResponseClassCode(rm.Code()) {
+		return cc.observationHandler.HandleNotificationOrNext(rw, rm)
+	}
+	// A Block2 response without a matching tracked request must not be claimed by
+	// a request handler alone. Keep peer-validated Observe and explicit unmatched
+	// response handling available for notifications and multicast.
+	return cc.handleUnmatchedResponse(rw, rm, true, true)
+}
+
+func (cc *Conn) handleResponseClassWithRequestHandlers(
+	rw *responsewriter.ResponseWriter[*Conn],
+	rm *pool.Message,
+	allowRequestHandlers, checkObservationPeer bool,
+) bool {
+	if allowRequestHandlers && cc.handleTokenlessResponse(rw, rm) {
+		return true
+	}
+	if allowRequestHandlers && cc.handleTokenResponse(rw, rm) {
+		return true
+	}
+	return cc.handleUnmatchedResponse(rw, rm, checkObservationPeer, allowRequestHandlers)
+}
+
+func (cc *Conn) handleTokenlessResponse(rw *responsewriter.ResponseWriter[*Conn], rm *pool.Message) bool {
+	if len(rm.Token()) != 0 {
+		return false
+	}
+	h, ok := cc.tokenlessHandler.Load(true)
+	if !ok {
+		return false
+	}
+	if cc.debug != nil {
+		cc.debugf("udp receive: response matched tokenless handler: code=%v type=%v mid=%d", rm.Code(), rm.Type(), rm.MessageID())
+	}
+	h(rw, rm)
+	return true
+}
+
+func (cc *Conn) handleTokenResponse(rw *responsewriter.ResponseWriter[*Conn], rm *pool.Message) bool {
+	h, ok := cc.tokenHandlerContainer.LoadAndDelete(rm.Token().Hash())
+	if !ok {
+		return false
+	}
+	if cc.debug != nil {
+		cc.debugf("udp receive: response matched token handler: code=%v type=%v mid=%d token=%x", rm.Code(), rm.Type(), rm.MessageID(), rm.Token())
+	}
+	h(rw, rm)
+	return true
+}
+
+func (cc *Conn) handleUnmatchedResponse(
+	rw *responsewriter.ResponseWriter[*Conn],
+	rm *pool.Message,
+	checkObservationPeer, allowObservation bool,
+) bool {
+	code, typ, messageID, token := rm.Code(), rm.Type(), rm.MessageID(), rm.Token()
+	if cc.debug != nil {
+		cc.debugf("udp receive: response observation dispatch: code=%v type=%v mid=%d token=%x", code, typ, messageID, token)
+	}
+	var matched bool
+	if checkObservationPeer {
+		matched = cc.observationHandler.HandleNotificationFrom(rm, cc.RemoteAddr())
+	} else if allowObservation {
+		matched = cc.observationHandler.HandleNotification(rm)
+	}
+	if cc.debug != nil {
+		cc.debugf("udp receive: response observation match=%t", matched)
+	}
+	if !matched && cc.unmatchedResponseHandler != nil {
+		matched = cc.unmatchedResponseHandler(rw, rm)
+		if matched && cc.debug != nil {
+			cc.debugf("udp receive: response matched external handler: code=%v type=%v mid=%d token=%x", code, typ, messageID, token)
+		}
+	}
+	return matched
+}
+
+func (cc *Conn) unprotectIncomingOSCOREResponse(rm *pool.Message) bool {
+	if !cc.oscoreOuterBlockwise || cc.oscoreProcessor == nil || isOSCOREResponseAlreadyProcessed(rm) ||
+		(!rm.HasOption(message.OSCORE) && !cc.requiresOSCOREResponse(rm.Token())) {
+		return true
+	}
+	if err := cc.unprotectIncomingResponse(rm); err != nil {
+		// An unauthenticated response is treated as unmatched rather than
+		// accepted as a request/Observe response; unmatched-CON handling
+		// rejects it with RST as required by RFC 7252 §5.3.2.
+		cc.errors(fmt.Errorf("cannot unprotect reassembled OSCORE response: %w", err))
+		return false
+	}
+	return true
+}
+
+func (cc *Conn) handleBlockwise(w *responsewriter.ResponseWriter[*Conn], m *pool.Message, next HandlerFunc) (handled, responseHandled bool) {
+	if cc.blockWise == nil {
+		return false, false
+	}
+	code, typ, messageID, token := m.Code(), m.Type(), m.MessageID(), m.Token()
 	maxSZX, err := cc.messageBlockwiseSZX(m)
 	if err != nil {
 		cc.errors(fmt.Errorf("cannot size Q-Block response: %w", err))
 		if responseErr := w.SetResponse(codes.RequestEntityTooLarge, message.TextPlain, nil); responseErr != nil {
 			cc.errors(responseErr)
 		}
-		return true
+		return true, false
 	}
 	next = cc.outerBlockwiseRequestHandler(m, next)
-	cc.blockWise.Handle(w, m, maxSZX, cc.session.MaxMessageSize(), cc.RemoteAddr(), next)
-	return true
+	unpairedResponseHandled := false
+	blockwiseResponseHandled := cc.blockWise.HandleWithResultAndUnpairedResponse(
+		w, m, maxSZX, cc.session.MaxMessageSize(), cc.RemoteAddr(), next,
+		func(w *responsewriter.ResponseWriter[*Conn], m *pool.Message) {
+			unpairedResponseHandled = cc.handleUnpairedBlock2Response(w, m)
+		},
+	)
+	responseHandled = blockwiseResponseHandled || unpairedResponseHandled
+	if cc.debug != nil {
+		cc.debugf("udp blockwise: handled=true response_matched=%t code=%v type=%v mid=%d token=%x", responseHandled, code, typ, messageID, token)
+	}
+	return true, responseHandled
 }
 
 func (cc *Conn) messageBlockwiseSZX(m *pool.Message) (blockwise.SZX, error) {
@@ -1555,62 +1747,200 @@ func sendJustAcknowledgeMessage(reqType message.Type, w *responsewriter.Response
 	return reqType == message.Confirmable && !w.Message().IsModified()
 }
 
-func (cc *Conn) processResponse(
-	reqType message.Type,
-	reqMessageID int32,
-	qResponse, cacheResponse bool,
-	w *responsewriter.ResponseWriter[*Conn],
-) error {
-	switch {
-	case isPongOrResetResponse(w):
-		if w.Message().Type() == message.Reset {
-			if reqType != message.Confirmable && reqType != message.NonConfirmable {
-				w.Message().SetModified(false)
-				return nil
-			}
-			w.Message().SetCode(codes.Empty)
-			w.Message().SetToken(nil)
-			w.Message().ResetOptionsTo(nil)
-			w.Message().SetBody(nil)
-			w.Message().SetMessageID(reqMessageID)
-			return nil
+func isRequestClassCode(code codes.Code) bool {
+	return codes.IsRequestClassCode(code)
+}
+
+// shouldRejectResponseToNonRequest applies RFC 7252 §5.3.2 and §4.2/§4.3
+// matching rules: responses that do not match a request must not provoke
+// another response. RFC 7641 §3.5 likewise requires an unknown CON Observe
+// notification to be rejected with RST, not acknowledged.
+//
+// The application handler is still called before this check, including for
+// unmatched messages. This differs from the "otherwise ignoring it" guidance
+// in RFC 7252 §4.2, but is retained for multicast and tokenless handlers.
+func shouldRejectResponseToNonRequest(reqIsRequest, responseHandled bool, w *responsewriter.ResponseWriter[*Conn]) bool {
+	if w.Message().IsModified() && w.Message().Type() == message.Reset {
+		return false
+	}
+	return !reqIsRequest &&
+		!isRequestClassCode(w.Message().Code()) &&
+		(w.Message().IsModified() || !responseHandled)
+}
+
+// rejectResponseToNonRequest applies RFC 7252 §4.2, §4.3, and §5.3.2:
+// an unmatched CON response is rejected with Empty RST, while unmatched NON,
+// ACK, and RST messages are dropped. RFC 7641 §3.5 requires the same Empty RST
+// for an unknown CON notification. Answering with any other response could
+// allow a single datagram to start an endless response loop.
+func rejectResponseToNonRequest(reqType message.Type, reqMessageID int32, w *responsewriter.ResponseWriter[*Conn]) {
+	if reqType != message.Confirmable {
+		w.Message().SetModified(false)
+		return
+	}
+	w.Message().ResetOptionsTo(nil)
+	w.Message().SetBody(nil)
+	w.Message().SetToken(nil)
+	w.Message().SetCode(codes.Empty)
+	w.Message().SetType(message.Reset)
+	w.Message().SetMessageID(reqMessageID)
+}
+
+type responseContext struct {
+	reqType         message.Type
+	reqCode         codes.Code
+	reqIsRequest    bool
+	reqMessageID    int32
+	responseHandled bool
+	qResponse       bool
+	cacheResponse   bool
+}
+
+const cannotCacheResponseError = "cannot cache response"
+
+func (cc *Conn) processResponse(ctx responseContext, w *responsewriter.ResponseWriter[*Conn]) error {
+	if isRequestClassCode(w.Message().Code()) {
+		return cc.processRequestClassResponse(ctx, w)
+	}
+	if !ctx.reqIsRequest && ctx.responseHandled {
+		return cc.processMatchedNonRequestResponse(ctx, w)
+	}
+	if shouldRejectResponseToNonRequest(ctx.reqIsRequest, ctx.responseHandled, w) {
+		if cc.debug != nil {
+			cc.debugf("udp response: reject unmatched: req_type=%v req_code=%v mid=%d response_handled=%t", ctx.reqType, ctx.reqCode, ctx.reqMessageID, ctx.responseHandled)
 		}
-		if reqType == message.Confirmable {
-			w.Message().SetType(message.Acknowledgement)
-			w.Message().SetMessageID(reqMessageID)
-		} else {
-			w.Message().SetType(message.NonConfirmable)
-			w.Message().SetMessageID(cc.GetMessageID())
-		}
-		return nil
-	case sendJustAcknowledgeMessage(reqType, w):
-		// send message to separate(confirm received) message, if response is not modified
-		w.Message().SetCode(codes.Empty)
-		w.Message().SetType(message.Acknowledgement)
-		w.Message().SetMessageID(reqMessageID)
-		w.Message().SetToken(nil)
-		// Empty ACKs are unprotected and must be cached so duplicate protected
-		// CON requests can be acknowledged while a separate response is pending.
-		return cc.cacheResponseIfRequested(true, reqMessageID, "cannot cache response", w.Message())
-	case isQNonResponse(reqType, qResponse, w.Message()):
-		w.Message().SetType(message.NonConfirmable)
-		w.Message().SetMessageID(cc.GetMessageID())
-		return cc.cacheResponseIfRequested(cacheResponse, reqMessageID, "cannot cache Q-Block response", w.Message())
-	case !w.Message().IsModified():
-		// don't send response
+		rejectResponseToNonRequest(ctx.reqType, ctx.reqMessageID, w)
 		return nil
 	}
+	if isPongOrResetResponse(w) {
+		return cc.processPongOrResetResponse(ctx.reqType, ctx.reqMessageID, w)
+	}
+	if sendJustAcknowledgeMessage(ctx.reqType, w) {
+		setEmptyAcknowledgement(ctx.reqMessageID, w)
+		// Cache the Empty ACK so retransmission of this CON request is answered
+		// without invoking the handler again.
+		return cc.cacheResponseIfRequested(true, ctx.reqMessageID, cannotCacheResponseError, w.Message())
+	}
+	if isQNonResponse(ctx.reqType, ctx.qResponse, w.Message()) {
+		w.Message().SetType(message.NonConfirmable)
+		w.Message().SetMessageID(cc.GetMessageID())
+		return cc.cacheResponseIfRequested(ctx.cacheResponse, ctx.reqMessageID, "cannot cache Q-Block response", w.Message())
+	}
+	if !w.Message().IsModified() {
+		return nil
+	}
+	return cc.sendRegularResponse(ctx.reqType, ctx.reqMessageID, ctx.cacheResponse, w)
+}
 
-	// send piggybacked response
+func (cc *Conn) processMatchedNonRequestResponse(ctx responseContext, w *responsewriter.ResponseWriter[*Conn]) error {
+	if cc.debug != nil {
+		cc.debugf("udp response: matched response disposition: req_type=%v req_code=%v mid=%d", ctx.reqType, ctx.reqCode, ctx.reqMessageID)
+	}
+	if w.Message().IsModified() && w.Message().Type() == message.Reset {
+		return cc.processPongOrResetResponse(ctx.reqType, ctx.reqMessageID, w)
+	}
+	if ctx.reqType != message.Confirmable {
+		w.Message().SetModified(false)
+		return nil
+	}
+	setEmptyAcknowledgement(ctx.reqMessageID, w)
+	return cc.cacheResponseIfRequested(true, ctx.reqMessageID, cannotCacheResponseError, w.Message())
+}
+
+func (cc *Conn) processRequestClassResponse(ctx responseContext, w *responsewriter.ResponseWriter[*Conn]) error {
+	if ctx.reqIsRequest {
+		w.Message().SetModified(false)
+		if ctx.reqType == message.Confirmable {
+			return cc.writeEmptyAcknowledgement(ctx.reqMessageID, ctx.cacheResponse)
+		}
+		return nil
+	}
+	if !ctx.responseHandled {
+		if cc.debug != nil {
+			cc.debugf("udp response: no match, dropping/rejecting: req_type=%v req_code=%v mid=%d", ctx.reqType, ctx.reqCode, ctx.reqMessageID)
+		}
+		rejectResponseToNonRequest(ctx.reqType, ctx.reqMessageID, w)
+		return nil
+	}
+	if ctx.reqType == message.Confirmable {
+		return cc.sendEmptyAcknowledgement(ctx.reqMessageID, w, ctx.cacheResponse)
+	}
+	w.Message().SetType(message.Confirmable)
+	w.Message().SetMessageID(cc.GetMessageID())
+	return nil
+}
+
+func (cc *Conn) sendEmptyAcknowledgement(reqMessageID int32, w *responsewriter.ResponseWriter[*Conn], cacheResponse bool) error {
+	if err := cc.writeEmptyAcknowledgement(reqMessageID, cacheResponse); err != nil {
+		return err
+	}
+	w.Message().SetType(message.Confirmable)
+	w.Message().SetMessageID(cc.GetMessageID())
+	return nil
+}
+
+func (cc *Conn) writeEmptyAcknowledgement(reqMessageID int32, cacheResponse bool) error {
+	ack := cc.AcquireMessage(cc.Context())
+	defer cc.ReleaseMessage(ack)
+	ack.SetCode(codes.Empty)
+	ack.SetType(message.Acknowledgement)
+	ack.SetMessageID(reqMessageID)
+	ack.SetToken(nil)
+	ack.ResetOptionsTo(nil)
+	ack.SetBody(nil)
+	if err := cc.cacheResponseIfRequested(cacheResponse, reqMessageID, cannotCacheResponseError, ack); err != nil {
+		return err
+	}
+	cc.upsertControlInformation(ack)
+	if err := cc.session.WriteMessage(ack); err != nil {
+		return fmt.Errorf(errFmtWriteResponse, err)
+	}
+	return nil
+}
+
+func setEmptyAcknowledgement(reqMessageID int32, w *responsewriter.ResponseWriter[*Conn]) {
+	w.Message().SetCode(codes.Empty)
+	w.Message().SetType(message.Acknowledgement)
+	w.Message().SetMessageID(reqMessageID)
+	w.Message().SetToken(nil)
+	w.Message().ResetOptionsTo(nil)
+	w.Message().SetBody(nil)
+}
+
+func (cc *Conn) processPongOrResetResponse(reqType message.Type, reqMessageID int32, w *responsewriter.ResponseWriter[*Conn]) error {
+	if w.Message().Type() == message.Reset {
+		if reqType != message.Confirmable && reqType != message.NonConfirmable {
+			w.Message().SetModified(false)
+			return nil
+		}
+		w.Message().SetCode(codes.Empty)
+		w.Message().SetToken(nil)
+		w.Message().ResetOptionsTo(nil)
+		w.Message().SetBody(nil)
+		w.Message().SetMessageID(reqMessageID)
+		return nil
+	}
 	if reqType == message.Confirmable {
 		w.Message().SetType(message.Acknowledgement)
 		w.Message().SetMessageID(reqMessageID)
 	} else {
+		w.Message().SetType(message.NonConfirmable)
+		w.Message().SetMessageID(cc.GetMessageID())
+	}
+	return nil
+}
+
+func (cc *Conn) sendRegularResponse(reqType message.Type, reqMessageID int32, cacheResponse bool, w *responsewriter.ResponseWriter[*Conn]) error {
+	if reqType == message.Confirmable {
+		w.Message().SetType(message.Acknowledgement)
+		w.Message().SetMessageID(reqMessageID)
+	} else {
+		// A response to NON is sent as a separate CON message with a fresh MID.
 		w.Message().SetType(message.Confirmable)
 		w.Message().SetMessageID(cc.GetMessageID())
 	}
 	if reqType == message.Confirmable || reqType == message.NonConfirmable {
-		return cc.cacheResponseIfRequested(cacheResponse, reqMessageID, "cannot cache response", w.Message())
+		return cc.cacheResponseIfRequested(cacheResponse, reqMessageID, cannotCacheResponseError, w.Message())
 	}
 	return nil
 }
@@ -1619,6 +1949,8 @@ func (cc *Conn) cacheResponseIfRequested(cacheResponse bool, reqMessageID int32,
 	if !cacheResponse {
 		return nil
 	}
+	// messageCache.Store serializes the response into an owned byte slice, so
+	// callers may safely release or reuse response after this returns.
 	if err := cc.addResponseToCache(reqMessageID, response); err != nil {
 		return fmt.Errorf("%s: %w", errorMessage, err)
 	}
@@ -1637,10 +1969,14 @@ func shouldCacheResponse(reqType message.Type, response *pool.Message) bool {
 }
 
 func hasOSCORERequestContext(req *pool.Message) bool {
-	if req.Context() == nil {
+	return hasOSCOREContext(req.Context())
+}
+
+func hasOSCOREContext(ctx context.Context) bool {
+	if ctx == nil {
 		return false
 	}
-	_, ok := req.Context().Value(udpOSCORERequestContextKey{}).(udpOSCORERequestContext)
+	_, ok := ctx.Value(udpOSCORERequestContextKey{}).(udpOSCORERequestContext)
 	return ok
 }
 
@@ -1652,6 +1988,8 @@ func isQNonResponse(reqType message.Type, qResponse bool, response *pool.Message
 func (cc *Conn) handleReq(w *responsewriter.ResponseWriter[*Conn], req *pool.Message) {
 	defer cc.inactivityMonitor.Notify()
 	reqMid := req.MessageID()
+	matchedMessageID := req.MatchedByMessageID()
+	req.SetMatchedByMessageID(false)
 
 	// The same message ID can not be handled concurrently
 	// for deduplication to work
@@ -1667,13 +2005,26 @@ func (cc *Conn) handleReq(w *responsewriter.ResponseWriter[*Conn], req *pool.Mes
 	}
 
 	w.Message().SetModified(false)
+	reqCode := req.Code()
 	reqType := req.Type()
+	reqIsRequest := isRequestClassCode(reqCode)
 	reqMessageID := req.MessageID()
+	if cc.debug != nil {
+		cc.debugf("udp receive: dispatch: code=%v type=%v mid=%d token=%x matched_mid=%t", reqCode, reqType, reqMid, req.Token(), matchedMessageID)
+	}
 	qResponse := req.HasOption(message.QBlock1) || req.HasOption(message.QBlock2)
-	cacheResponse := !hasOSCORERequestContext(req)
-	cc.handle(w, req)
+	cacheResponse := !hasOSCOREContext(req.Context())
+	responseHandled := cc.handle(w, req) || matchedMessageID
 
-	err := cc.processResponse(reqType, reqMessageID, qResponse, cacheResponse, w)
+	err := cc.processResponse(responseContext{
+		reqType:         reqType,
+		reqCode:         reqCode,
+		reqIsRequest:    reqIsRequest,
+		reqMessageID:    reqMessageID,
+		responseHandled: responseHandled,
+		qResponse:       qResponse,
+		cacheResponse:   cacheResponse,
+	}, w)
 	if err != nil {
 		cc.closeConnection()
 		cc.errors(fmt.Errorf(errFmtWriteResponse, err))
@@ -1686,12 +2037,18 @@ func (cc *Conn) closeConnection() {
 	}
 }
 
+func (cc *Conn) debugf(format string, args ...any) {
+	if cc.debug != nil {
+		cc.debug(format, args...)
+	}
+}
+
 func isRequestCode(code codes.Code) bool {
 	return code >= codes.GET && code <= codes.IPATCH
 }
 
-func (cc *Conn) protectRequestResponseOrFallback(req, response *pool.Message) bool {
-	err := cc.protectResponseForRequest(req, response)
+func (cc *Conn) protectRequestResponseOrFallback(requestContext context.Context, req handlerRequest, response *pool.Message) bool {
+	err := cc.protectResponseForRequestData(requestContext, req.token, req.observe, req.hasObserve, response)
 	if err == nil {
 		return true
 	}
@@ -1703,7 +2060,7 @@ func (cc *Conn) protectRequestResponseOrFallback(req, response *pool.Message) bo
 	response.SetCode(errorCode)
 	response.ResetOptionsTo(nil)
 	response.SetBody(nil)
-	if fallbackErr := cc.protectResponseForRequest(req, response); fallbackErr != nil {
+	if fallbackErr := cc.protectResponseForRequestData(requestContext, req.token, req.observe, req.hasObserve, response); fallbackErr != nil {
 		cc.errors(fmt.Errorf("cannot protect OSCORE error response: %w (initial response protection failed: %w)",
 			fallbackErr, err))
 		return false
@@ -1713,15 +2070,27 @@ func (cc *Conn) protectRequestResponseOrFallback(req, response *pool.Message) bo
 
 func (cc *Conn) ProcessReceivedMessageWithHandler(req *pool.Message, handler config.HandlerFunc[*Conn]) {
 	generation := req.Generation()
+	reqCode := req.Code()
 	reqType, reqMessageID := req.Type(), req.MessageID()
+	reqToken := req.Token()
 	qResponse := req.HasOption(message.QBlock1) || req.HasOption(message.QBlock2)
+	reqObserve, reqObserveErr := req.Observe()
 	defer func() {
 		cc.messagePool.ReleaseMessageIfNotHijacked(req, generation)
 	}()
 	ctx, afterWrite := responsewriter.WithPostWriteCallbacks(req.Context())
 	req.SetContext(ctx)
+	request := handlerRequest{
+		code:       reqCode,
+		typ:        reqType,
+		messageID:  reqMessageID,
+		token:      reqToken,
+		qResponse:  qResponse,
+		observe:    reqObserve,
+		hasObserve: reqObserveErr == nil,
+	}
 	resp := cc.AcquireMessage(cc.Context())
-	resp.SetToken(req.Token())
+	resp.SetToken(reqToken)
 	cc.setControlInformation(req.ControlMessage())
 
 	w := responsewriter.New(resp, cc, req.Options()...)
@@ -1729,6 +2098,25 @@ func (cc *Conn) ProcessReceivedMessageWithHandler(req *pool.Message, handler con
 		cc.ReleaseMessage(w.Message())
 	}()
 	handler(w, req)
+	cc.processHandlerResponse(ctx, request, afterWrite, w)
+}
+
+type handlerRequest struct {
+	code       codes.Code
+	typ        message.Type
+	messageID  int32
+	token      message.Token
+	qResponse  bool
+	observe    uint32
+	hasObserve bool
+}
+
+func (cc *Conn) processHandlerResponse(
+	requestContext context.Context,
+	req handlerRequest,
+	afterWrite func(),
+	w *responsewriter.ResponseWriter[*Conn],
+) {
 	select {
 	case <-cc.Context().Done():
 		return
@@ -1738,7 +2126,7 @@ func (cc *Conn) ProcessReceivedMessageWithHandler(req *pool.Message, handler con
 		// nothing to send
 		return
 	}
-	if qResponse {
+	if req.qResponse {
 		if err := cc.validateQBlockDatagram(w.Message()); err != nil {
 			cc.errors(err)
 			w.Message().SetCode(codes.RequestEntityTooLarge)
@@ -1746,28 +2134,85 @@ func (cc *Conn) ProcessReceivedMessageWithHandler(req *pool.Message, handler con
 			w.Message().SetBody(nil)
 		}
 	}
-	if isRequestCode(req.Code()) {
-		if !cc.protectRequestResponseOrFallback(req, w.Message()) {
+	if isRequestCode(req.code) {
+		if !cc.protectRequestResponseOrFallback(requestContext, req, w.Message()) {
 			return
 		}
 	}
-	if hasOSCORERequestContext(req) && shouldCacheResponse(reqType, w.Message()) {
+	if hasOSCOREContext(requestContext) && shouldCacheResponse(req.typ, w.Message()) {
 		w.Message().UpsertType(message.Confirmable)
 		cc.upsertMessageID(w.Message())
-		if err := cc.addResponseToCache(reqMessageID, w.Message()); err != nil {
+		if err := cc.addResponseToCache(req.messageID, w.Message()); err != nil {
 			cc.closeConnection()
 			cc.errors(fmt.Errorf("cannot cache protected response: %w", err))
 			return
 		}
 	}
 	cc.upsertControlInformation(w.Message())
-	errW := cc.writeMessageAsync(w.Message())
-	if errW != nil {
+	if errW := cc.writeHandlerResponseForCode(req.code, w.Message(), afterWrite); errW != nil {
 		cc.closeConnection()
 		cc.errors(fmt.Errorf(errFmtWriteResponse, errW))
-		return
 	}
-	afterWrite()
+}
+
+func (cc *Conn) writeHandlerResponse(req, response *pool.Message, afterWrite func()) error {
+	return cc.writeHandlerResponseForCode(req.Code(), response, afterWrite)
+}
+
+func (cc *Conn) writeHandlerResponseForCode(reqCode codes.Code, response *pool.Message, afterWrite func()) error {
+	if !isRequestClassCode(response.Code()) {
+		err := cc.writeMessageAsync(response)
+		if err == nil {
+			afterWrite()
+		}
+		return err
+	}
+	if response.HasOption(message.Block2) && !isRequestClassCode(reqCode) {
+		continuation := cc.AcquireMessage(response.Context())
+		if err := response.Clone(continuation); err != nil {
+			cc.ReleaseMessage(continuation)
+			return fmt.Errorf("cannot clone Block2 continuation request: %w", err)
+		}
+		// Acquiring an outstanding slot can wait for an ACK handled by this receive loop.
+		requestContext := continuation.Context()
+		if requestContext == nil {
+			requestContext = cc.Context()
+		}
+		continuationContext, cancel := context.WithCancel(requestContext)
+		stopConnectionCancellation := context.AfterFunc(cc.Context(), cancel)
+		continuation.SetContext(continuationContext)
+		var cleanupOnce sync.Once
+		cleanupContinuation := func() {
+			cleanupOnce.Do(func() {
+				cancel()
+				stopConnectionCancellation()
+			})
+		}
+		// The goroutine owns only the cloned continuation and afterWrite's
+		// callback state; req and response are not accessed after this point.
+		go func() {
+			defer cc.ReleaseMessage(continuation)
+			if err := cc.writeMessageAsyncWithPendingResponseAndCleanup(continuation, true, cleanupContinuation); err != nil {
+				cc.closeConnection()
+				cc.errors(fmt.Errorf("cannot write Block2 continuation request: %w", err))
+				return
+			}
+			afterWrite()
+		}()
+		return nil
+	}
+	if response.HasOption(message.Block2) {
+		err := cc.writeMessageAsyncWithPendingResponse(response, true)
+		if err == nil {
+			afterWrite()
+		}
+		return err
+	}
+	err := cc.writeMessage(response)
+	if err == nil {
+		afterWrite()
+	}
+	return err
 }
 
 func (cc *Conn) handlePong(w *responsewriter.ResponseWriter[*Conn], r *pool.Message) {
@@ -1820,6 +2265,8 @@ func (cc *Conn) handleSpecialMessages(r *pool.Message) bool {
 		return false
 	}
 	if elem, ok := cc.midHandlerContainer.LoadAndDelete(r.MessageID()); ok {
+		r.SetMatchedByMessageID(true)
+		elem.runCleanup()
 		elem.ReleaseMessage(cc)
 		resp := cc.AcquireMessage(cc.Context())
 		resp.SetToken(r.Token())
@@ -2010,7 +2457,7 @@ func (cc *Conn) processIncomingOSCOREEmptyControl(req *pool.Message) (bool, bool
 }
 
 func (cc *Conn) isOSCOREResponseMessage(req *pool.Message) bool {
-	return req.Code() >= codes.Created && req.Code() < 192 ||
+	return codes.IsResponseClassCode(req.Code()) ||
 		req.HasOption(message.OSCORE) || cc.requiresOSCOREResponse(req.Token())
 }
 
@@ -2231,6 +2678,7 @@ func (cc *Conn) expireMidHandler(key int32, value *midElement) {
 	if !cc.removeMidHandlerIfCurrent(key, value) {
 		return
 	}
+	value.runCleanup()
 	value.ReleaseMessage(cc)
 	expired := fmt.Errorf(errFmtWriteRequest, context.DeadlineExceeded)
 	notifyWaitForAcknowledge(value.waitForAcknowledge, expired)
@@ -2238,13 +2686,16 @@ func (cc *Conn) expireMidHandler(key int32, value *midElement) {
 }
 
 func (cc *Conn) reportMidHandlerMessageError(key int32, value *midElement, err error) {
-	cc.midHandlerContainer.Delete(key)
-	value.ReleaseMessage(cc)
+	if cc.removeMidHandlerIfCurrent(key, value) {
+		value.runCleanup()
+		value.ReleaseMessage(cc)
+	}
 	cc.errors(fmt.Errorf(errFmtWriteRequest, err))
 }
 
 func (cc *Conn) removeFailedMidHandler(key int32, value *midElement, err error) {
 	if cc.removeMidHandlerIfCurrent(key, value) {
+		value.runCleanup()
 		notifyWaitForAcknowledge(value.waitForAcknowledge, err)
 		value.ReleaseMessage(cc)
 	}

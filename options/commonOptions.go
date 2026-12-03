@@ -22,7 +22,43 @@ import (
 	udpServer "github.com/plgd-dev/go-coap/v3/udp/server"
 )
 
-type ErrorFunc = config.ErrorFunc
+type (
+	ErrorFunc = config.ErrorFunc
+	// DebugFunc receives printf-style protocol diagnostic messages.
+	DebugFunc = config.DebugFunc
+)
+
+// DebugOpt configures a diagnostic message callback.
+type DebugOpt struct {
+	debug DebugFunc
+}
+
+func (o DebugOpt) TCPServerApply(cfg *tcpServer.Config) {
+	cfg.Debug = o.debug
+}
+
+func (o DebugOpt) TCPClientApply(cfg *tcpClient.Config) {
+	cfg.Debug = o.debug
+}
+
+func (o DebugOpt) UDPServerApply(cfg *udpServer.Config) {
+	cfg.Debug = o.debug
+}
+
+func (o DebugOpt) DTLSServerApply(cfg *dtlsServer.Config) {
+	cfg.Debug = o.debug
+}
+
+func (o DebugOpt) UDPClientApply(cfg *udpClient.Config) {
+	cfg.Debug = o.debug
+}
+
+// WithDebug enables protocol diagnostics through the supplied printf-style
+// callback. Diagnostics are currently emitted by UDP clients and servers and
+// DTLS servers. TCP and TLS clients and servers accept this option but ignore it.
+func WithDebug(debug DebugFunc) DebugOpt {
+	return DebugOpt{debug: debug}
+}
 
 // ServerWriteTimeoutOpt configures a server connection write timeout.
 type ServerWriteTimeoutOpt struct {

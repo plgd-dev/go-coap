@@ -3,6 +3,7 @@ package client_test
 import (
 	"bytes"
 	"context"
+	"io"
 	"sync"
 	"testing"
 	"time"
@@ -79,6 +80,7 @@ func TestConnObserve(t *testing.T) {
 			}()
 			var wg sync.WaitGroup
 			defer wg.Wait()
+			notificationReceived := make(chan struct{}, tt.args.numEvents)
 
 			s := udp.NewServer(options.WithHandlerFunc(func(w *responsewriter.ResponseWriter[*client.Conn], r *pool.Message) {
 				switch r.Code() {
@@ -132,10 +134,26 @@ func TestConnObserve(t *testing.T) {
 							req.SetToken(token)
 							errW := cc.WriteMessage(req)
 							require.NoError(t, errW)
+							select {
+							case <-notificationReceived:
+							case <-cc.Context().Done():
+								return
+							case <-time.After(5 * time.Second):
+								t.Errorf("timed out waiting for Block2 Observe notification")
+								return
+							}
 						}
 					}
 					if tt.args.goFunc != nil {
 						tt.args.goFunc(f)
+						return
+					}
+					if len(tt.args.payload) > 1024 {
+						wg.Add(1)
+						go func() {
+							defer wg.Done()
+							f()
+						}()
 						return
 					}
 					f()
@@ -163,7 +181,9 @@ func TestConnObserve(t *testing.T) {
 				assert.NoError(t, errS)
 			}()
 
-			cc, err := udp.Dial(l.LocalAddr().String())
+			cc, err := udp.Dial(l.LocalAddr().String(), options.WithDebug(func(format string, args ...any) {
+				t.Logf(format, args...)
+			}))
 			require.NoError(t, err)
 			defer func() {
 				errC := cc.Close()
@@ -177,7 +197,10 @@ func TestConnObserve(t *testing.T) {
 				done:      make(chan bool, 1),
 				numEvents: tt.args.numEvents,
 			}
-			got, err := cc.Observe(ctx, tt.args.path, obs.observe)
+			got, err := cc.Observe(ctx, tt.args.path, func(req *pool.Message) {
+				obs.observe(req)
+				notificationReceived <- struct{}{}
+			})
 			if tt.wantErr {
 				require.Error(t, err)
 				return
@@ -186,6 +209,30 @@ func TestConnObserve(t *testing.T) {
 			_, err = cc.Get(ctx, tt.args.path)
 			require.NoError(t, err)
 			<-obs.done
+			obs.Lock()
+			observedMessages := append([]*pool.Message(nil), obs.msgs...)
+			obs.Unlock()
+			defer func() {
+				for _, msg := range observedMessages {
+					cc.ReleaseMessage(msg)
+				}
+			}()
+			if len(tt.args.payload) > 1024 {
+				require.Len(t, observedMessages, int(tt.args.numEvents))
+				for _, msg := range observedMessages {
+					require.NotNil(t, msg.Body())
+					_, err = msg.Body().Seek(0, io.SeekStart)
+					require.NoError(t, err)
+					gotPayload, readErr := io.ReadAll(msg.Body())
+					require.NoError(t, readErr)
+					require.Equal(t, tt.args.payload, gotPayload)
+					if tt.args.etag != nil {
+						gotETag, etagErr := msg.GetOptionBytes(message.ETag)
+						require.NoError(t, etagErr)
+						require.Equal(t, tt.args.etag, gotETag)
+					}
+				}
+			}
 
 			opts := make(message.Options, 0, 1)
 			if tt.args.etag != nil {
