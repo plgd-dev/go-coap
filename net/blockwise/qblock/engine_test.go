@@ -636,6 +636,10 @@ func TestQBlock2ChangedTokenRecoveryRejectsAmbiguousTransfers(t *testing.T) {
 		more bool
 	}{1, false})
 	ambiguous.SetCode(codes.POST)
+	_, keyErr := b.q2ResponseKey(ambiguous, nil, 1, false,
+		qTransferKey(ambiguous, nil, nil, true))
+	require.ErrorIs(t, keyErr, ErrInvalidOptionBlock2,
+		"ambiguous identity-scoped recovery must not select either cached response")
 	ambiguousResponse := responsewriter.New(cc.AcquireMessage(ambiguous.Context()), cc)
 	b.Handle(ambiguousResponse, ambiguous, SZX16, nil, handler)
 	cc.ReleaseMessage(ambiguous)

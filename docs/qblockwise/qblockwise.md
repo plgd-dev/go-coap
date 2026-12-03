@@ -163,7 +163,10 @@ distinct from a present, empty one. If a Block2 continuation cannot use a cached
 response because its identity differs, the legacy Block2 handler regenerates the
 representation as specified by RFC 7959 section 2.4. Q-Block2 cannot regenerate
 a requested nonzero NUM and returns `qblock.ErrQBlockInvalidNUM` when no response
-transfer for that identity can be recovered.
+transfer for that identity can be recovered. If more than one unexpired response
+transfer matches the identity, recovery is ambiguous and returns
+`qblock.ErrInvalidOptionBlock2` (a 4.00 Bad Request on the wire) rather than
+choosing a cached response.
 For Block2 methods with a request body, an identity collision is rejected rather
 than advertised as a partial response; the application operation must not be
 replayed by a continuation.

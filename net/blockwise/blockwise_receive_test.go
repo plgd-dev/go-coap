@@ -441,6 +441,26 @@ func TestBlockWiseReceiveBlock1ChangedTokenDoesNotMatchDifferentOSCOREIdentity(t
 	require.Equal(t, []byte("client-a"), r.identities[0].RecipientID)
 }
 
+func TestBlockWiseReceiveForeignBlockWithDifferentOffsetPreservesTransfer(t *testing.T) {
+	r := newBlock1Receiver(t, time.Minute)
+	tokenA := message.Token{0x49}
+	tokenB := message.Token{0x4a}
+	clientA := oscore.RequestInfo{Protected: true, RecipientID: []byte("client-a")}
+	clientB := oscore.RequestInfo{Protected: true, RecipientID: []byte("client-b")}
+
+	require.Equal(t, codes.Continue, r.sendPostBlockWithIdentity(0, true, tokenA, clientA).code)
+	require.Equal(t, codes.RequestEntityIncomplete,
+		r.sendPostBlockWithIdentity(2, false, tokenB, clientB).code,
+		"a foreign block at a different offset is missing transfer state, not a match for A's guard")
+	require.Empty(t, r.delivered)
+
+	require.Equal(t, codes.Changed,
+		r.sendPostBlockWithIdentity(1, false, message.Token{0x4b}, clientA).code,
+		"the foreign offset must not select, overwrite, or delete A's transfer")
+	require.Len(t, r.delivered, 1)
+	require.Equal(t, []byte("client-a"), r.identities[0].RecipientID)
+}
+
 func (b *block1Receiver) sendPostUnprotectedBlock(num int64, more, protected bool) block1Response {
 	return b.sendPostBlockWithIdentity(num, more, b.token, oscore.RequestInfo{Protected: protected})
 }

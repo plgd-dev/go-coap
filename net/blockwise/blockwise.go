@@ -474,6 +474,13 @@ func scopeExchangeKeyToIdentity(exchangeKey uint64, identity blockProtectionIden
 	return h.Sum64()
 }
 
+func exchangeKeyForIdentity(code codes.Code, exchangeKey uint64, identity blockProtectionIdentity) uint64 {
+	if !isRequestCode(code) {
+		return exchangeKey
+	}
+	return scopeExchangeKeyToIdentity(exchangeKey, identity)
+}
+
 func getSendingMatchForOptions(code codes.Code, options message.Options, response *pool.Message, requestCode codes.Code, remoteAddr net.Addr, identity blockProtectionIdentity) sendingMatch {
 	if remoteAddr == nil || (requestCode != codes.GET && !isBodyMethod(requestCode)) {
 		return sendingMatch{identity: identity}
@@ -555,6 +562,9 @@ func (b *BlockWise[C]) findForeignBlock1Transfer(
 	expectedOffset int64,
 	identity blockProtectionIdentity,
 ) (uint64, int) {
+	// Only route a foreign fragment to an existing guard when it targets the
+	// guard's next expected offset. Other offsets are ordinary missing-block
+	// requests and must not be used to select (or disturb) another transfer.
 	now := time.Now()
 	var foreignKey uint64
 	matches := 0
@@ -914,6 +924,32 @@ type incomingMessageContext[C Client] struct {
 	unpairedResponse   func(w *responsewriter.ResponseWriter[C], r *pool.Message)
 }
 
+type incomingExchangeKeys struct {
+	exchange        uint64
+	sendingExchange uint64
+}
+
+func newIncomingMessageContext[C Client](
+	maxSZX SZX,
+	maxMessageSize uint32,
+	remoteAddr net.Addr,
+	keys incomingExchangeKeys,
+	identity blockProtectionIdentity,
+	next func(w *responsewriter.ResponseWriter[C], r *pool.Message),
+	unpairedResponse func(w *responsewriter.ResponseWriter[C], r *pool.Message),
+) incomingMessageContext[C] {
+	return incomingMessageContext[C]{
+		maxSZX:             maxSZX,
+		maxMessageSize:     maxMessageSize,
+		remoteAddr:         remoteAddr,
+		exchangeKey:        keys.exchange,
+		sendingExchangeKey: keys.sendingExchange,
+		identity:           identity,
+		next:               next,
+		unpairedResponse:   unpairedResponse,
+	}
+}
+
 func snapshotReceivedMessage(r *pool.Message) receivedMessageSnapshot {
 	options := r.Options()
 	optionsCopy := make(message.Options, len(options))
@@ -1013,28 +1049,18 @@ func (b *BlockWise[C]) HandleWithResultAndUnpairedResponse(
 
 	sendingMessageCode, sendingMessageExist := b.getSendingMessageCode(sendingExchangeKey, identity)
 	if !sendingMessageExist || wantsToBeReceived(r) {
-		return b.handleIncomingMessage(w, r, received, incomingMessageContext[C]{
-			maxSZX:             maxSZX,
-			maxMessageSize:     maxMessageSize,
-			remoteAddr:         remoteAddr,
-			exchangeKey:        exchangeKey,
-			sendingExchangeKey: sendingExchangeKey,
-			identity:           identity,
-			next:               next,
-			unpairedResponse:   unpairedResponse,
-		})
+		return b.handleIncomingMessage(w, r, received, newIncomingMessageContext(
+			maxSZX, maxMessageSize, remoteAddr,
+			incomingExchangeKeys{exchange: exchangeKey, sendingExchange: sendingExchangeKey},
+			identity, next, unpairedResponse,
+		))
 	}
 	more, element, continued, matched := b.continueSendingMessageOrRegenerate(
-		w, r, received, incomingMessageContext[C]{
-			maxSZX:             maxSZX,
-			maxMessageSize:     maxMessageSize,
-			remoteAddr:         remoteAddr,
-			exchangeKey:        exchangeKey,
-			sendingExchangeKey: sendingExchangeKey,
-			identity:           identity,
-			next:               next,
-			unpairedResponse:   unpairedResponse,
-		}, sendingMessageCode,
+		w, r, received, newIncomingMessageContext(
+			maxSZX, maxMessageSize, remoteAddr,
+			incomingExchangeKeys{exchange: exchangeKey, sendingExchange: sendingExchangeKey},
+			identity, next, unpairedResponse,
+		), sendingMessageCode,
 	)
 	if !continued {
 		return matched
@@ -1616,7 +1642,7 @@ func (b *BlockWise[C]) getOrCreateReceivedMessageGuard(r *pool.Message, exchange
 		if d == nil {
 			return
 		}
-		b.sendingMessagesCache.Delete(scopeExchangeKeyToIdentity(exchangeKey, d.identity))
+		b.sendingMessagesCache.Delete(exchangeKeyForIdentity(d.Code(), exchangeKey, d.identity))
 	}), int(b.receivingMessagesCacheMaxEntries.Load()))
 	if err != nil || loaded {
 		mg.Release(1)
@@ -2003,7 +2029,7 @@ func (b *BlockWise[C]) appendReceivedBlock(w *responsewriter.ResponseWriter[C], 
 	cachedReceivedMessage.Remove(block.sizeType)
 	cachedReceivedMessage.SetType(r.Type())
 	if !bytes.Equal(cachedReceivedMessage.Token(), block.token) {
-		b.sendingMessagesCache.Delete(scopeExchangeKeyToIdentity(block.exchangeKey, block.identity))
+		b.sendingMessagesCache.Delete(exchangeKeyForIdentity(cachedReceivedMessage.Code(), block.exchangeKey, block.identity))
 	}
 	if block.blockType == message.Block1 {
 		// The completed request belongs to the final block's exchange.

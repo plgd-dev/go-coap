@@ -2,6 +2,7 @@ package blockwise
 
 import (
 	"bytes"
+	"context"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -17,10 +18,24 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+const testClientARecipientID = "client-a"
+
 type releaseCountingTestClient struct {
 	*testClient
 	mu       sync.Mutex
+	acquired map[*pool.Message]int
 	released map[*pool.Message]int
+}
+
+func (c *releaseCountingTestClient) AcquireMessage(ctx context.Context) *pool.Message {
+	msg := c.testClient.AcquireMessage(ctx)
+	c.mu.Lock()
+	if c.acquired == nil {
+		c.acquired = make(map[*pool.Message]int)
+	}
+	c.acquired[msg]++
+	c.mu.Unlock()
+	return msg
 }
 
 func (c *releaseCountingTestClient) ReleaseMessage(msg *pool.Message) {
@@ -624,7 +639,7 @@ func TestBlock2StartSendingMessageRejectsUnregenerableIdentityCollision(t *testi
 	require.NoError(t, err)
 	identityA := blockProtectionIdentity{
 		protected: true, identityKnown: true, senderIDSet: true,
-		recipientID: "client-a",
+		recipientID: testClientARecipientID,
 	}
 	identityB := blockProtectionIdentity{
 		protected: true, identityKnown: true, senderIDSet: true,
@@ -676,6 +691,155 @@ func TestBlock2StartSendingMessageRejectsUnregenerableIdentityCollision(t *testi
 			}
 			require.Same(t, entry, bw.sendingMessagesCache.Load(exchangeKey),
 				"identity collision must not replace or remove the existing transfer")
+		})
+	}
+}
+
+func TestBlock2BodyMethodContinuationRejectsForeignIdentity(t *testing.T) {
+	cc := newTestClient()
+	bw := New(cc, time.Hour, func(error) {}, nil)
+	token := message.Token{0x01}
+	block, err := EncodeBlockOption(SZX1024, 1, false)
+	require.NoError(t, err)
+	requestBlock, err := EncodeBlockOption(SZX1024, 1, false)
+	require.NoError(t, err)
+
+	identityA := blockProtectionIdentity{
+		protected: true, identityKnown: true, senderIDSet: true,
+		recipientID: testClientARecipientID,
+	}
+	identityB := blockProtectionIdentity{
+		protected: true, identityKnown: true, senderIDSet: true,
+		recipientID: "client-b",
+	}
+
+	for _, test := range []struct {
+		name string
+		code codes.Code
+	}{
+		{name: "POST", code: codes.POST},
+		{name: "PUT", code: codes.PUT},
+		{name: "FETCH", code: codes.FETCH},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			existingResponse := cc.AcquireMessage(t.Context())
+			existingResponse.SetCode(codes.Content)
+			existingResponse.SetToken(token)
+			existingResponse.SetBody(bytes.NewReader(bytes.Repeat([]byte("A"), 2*testBlock1Size)))
+			existingSending := newSendingMessage(existingResponse)
+			existingSending.identity = identityA
+			exchangeKey := uint64(test.code)
+			entry := cache.NewElement(existingSending, time.Now().Add(time.Hour), nil)
+			_, loaded := bw.sendingMessagesCache.LoadOrStore(exchangeKey, entry)
+			require.False(t, loaded)
+			defer func() {
+				bw.sendingMessagesCache.Delete(exchangeKey)
+				cc.ReleaseMessage(existingResponse)
+			}()
+
+			request := cc.AcquireMessage(t.Context())
+			defer cc.ReleaseMessage(request)
+			request.SetCode(test.code)
+			request.SetToken(token)
+			request.SetOptionUint32(message.Block2, block)
+			request.SetOptionUint32(message.Block1, requestBlock)
+			request.SetContext(oscore.ContextWithRequestInfo(request.Context(), oscore.RequestInfo{
+				Protected: true, RecipientID: []byte("client-b"),
+			}))
+
+			writer := responsewriter.New(cc.AcquireMessage(t.Context()), cc)
+			defer cc.ReleaseMessage(writer.Message())
+			handledCalls := 0
+			handler := func(*responsewriter.ResponseWriter[*testClient], *pool.Message) {
+				handledCalls++
+			}
+			_ = handler
+
+			_, element, err := bw.continueSendingMessage(
+				writer, request, SZX1024, 64*1024, test.code, exchangeKey, identityB,
+			)
+			require.ErrorIs(t, err, ErrBlock2TransferIdentityMismatch)
+			require.Nil(t, element)
+			require.Zero(t, handledCalls, "foreign continuation must not reach the application handler")
+			require.Same(t, entry, bw.sendingMessagesCache.Load(exchangeKey),
+				"foreign continuation must not replace or delete the original transfer")
+		})
+	}
+}
+
+func TestBlock2BodyMethodIdentityCollisionReturnsIncomplete(t *testing.T) {
+	cc := &releaseCountingTestClient{testClient: newTestClient(), released: make(map[*pool.Message]int)}
+	remote := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5683}
+	token := message.Token{0x01}
+	identityA := blockProtectionIdentity{
+		protected: true, identityKnown: true, senderIDSet: true,
+		recipientID: testClientARecipientID,
+	}
+	identityBInfo := oscore.RequestInfo{Protected: true, RecipientID: []byte("client-b")}
+
+	for _, code := range []codes.Code{codes.POST, codes.PUT, codes.FETCH} {
+		t.Run(code.String(), func(t *testing.T) {
+			defer func() {
+				cc.mu.Lock()
+				acquired := make(map[*pool.Message]int, len(cc.acquired))
+				released := make(map[*pool.Message]int, len(cc.released))
+				for msg, count := range cc.acquired {
+					acquired[msg] = count
+				}
+				for msg, count := range cc.released {
+					released[msg] = count
+				}
+				cc.mu.Unlock()
+				for msg, count := range acquired {
+					require.Equal(t, count, released[msg], "message %p must be released once per acquisition", msg)
+				}
+			}()
+			var reported []error
+			bw := New(cc, time.Hour, func(err error) { reported = append(reported, err) }, nil)
+			request := cc.AcquireMessage(t.Context())
+			defer cc.ReleaseMessage(request)
+			request.SetCode(code)
+			request.SetToken(token)
+			request.SetBody(bytes.NewReader([]byte("request payload")))
+			request.SetContext(oscore.ContextWithRequestInfo(request.Context(), identityBInfo))
+			exchangeKey, err := getMessageExchangeKey(request, remote)
+			require.NoError(t, err)
+			exchangeKey = scopeExchangeKeyToIdentity(exchangeKey, blockProtectionIdentityFor(request))
+
+			existingResponse := cc.AcquireMessage(t.Context())
+			existingResponse.SetCode(codes.Content)
+			existingResponse.SetToken(token)
+			existingResponse.SetBody(bytes.NewReader(bytes.Repeat([]byte("A"), 2*testBlock1Size)))
+			existingSending := newSendingMessage(existingResponse)
+			existingSending.identity = identityA
+			entry := cache.NewElement(existingSending, time.Now().Add(time.Hour), nil)
+			_, loaded := bw.sendingMessagesCache.LoadOrStore(exchangeKey, entry)
+			require.False(t, loaded)
+			defer func() {
+				bw.sendingMessagesCache.Delete(exchangeKey)
+				cc.ReleaseMessage(existingResponse)
+			}()
+
+			writer := responsewriter.New(cc.AcquireMessage(t.Context()), cc)
+			defer func() { cc.ReleaseMessage(writer.Message()) }()
+			handlerCalls := 0
+			bw.Handle(writer, request, SZX1024, 64*1024, remote,
+				func(w *responsewriter.ResponseWriter[*releaseCountingTestClient], _ *pool.Message) {
+					handlerCalls++
+					require.NoError(t, w.SetResponse(codes.Content, message.TextPlain,
+						bytes.NewReader(bytes.Repeat([]byte("B"), 2*testBlock1Size))))
+				})
+
+			require.Equal(t, codes.RequestEntityIncomplete, writer.Message().Code())
+			require.Equal(t, 1, handlerCalls)
+			require.Len(t, reported, 1)
+			require.ErrorIs(t, reported[0], ErrBlock2TransferIdentityMismatch)
+			require.Same(t, entry, bw.sendingMessagesCache.Load(exchangeKey),
+				"the collision must preserve identity A's cached response")
+			cachedBody, readErr := existingResponse.ReadBody()
+			require.NoError(t, readErr)
+			require.Equal(t, bytes.Repeat([]byte("A"), 2*testBlock1Size), cachedBody,
+				"identity B must not consume or replace A's cached response body")
 		})
 	}
 }
@@ -766,6 +930,55 @@ func TestBlock2TOCTOUIdentityMismatchRegeneratesResponse(t *testing.T) {
 	cli.mu.Unlock()
 	require.Equal(t, 1, releaseCount,
 		"the collision branch must release the uncached original response exactly once")
+}
+
+func TestReceivedGuardEvictionDeletesSendingEntryForMessageType(t *testing.T) {
+	for _, test := range []struct {
+		name       string
+		code       codes.Code
+		trackedReq bool
+	}{
+		{name: "protected response keeps token key", code: codes.Content, trackedReq: true},
+		{name: "protected request uses identity-scoped key", code: codes.POST},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			cc := newTestClient()
+			bw := New(cc, time.Minute, func(error) {}, nil)
+			identityInfo := oscore.RequestInfo{Protected: true, RecipientID: []byte(testClientARecipientID)}
+			probe := cc.AcquireMessage(t.Context())
+			defer cc.ReleaseMessage(probe)
+			probe.SetCode(test.code)
+			probe.SetContext(oscore.ContextWithRequestInfo(probe.Context(), identityInfo))
+			identity := blockProtectionIdentityFor(probe)
+
+			exchangeKey := uint64(0x1234)
+			sendingKey := exchangeKeyForIdentity(test.code, exchangeKey, identity)
+			cachedMessage := cc.AcquireMessage(t.Context())
+			cachedMessage.SetCode(codes.Content)
+			sending := newSendingMessage(cachedMessage)
+			sending.identity = identity
+			sending.trackedRequest = test.trackedReq
+			_, loaded := bw.sendingMessagesCache.LoadOrStore(sendingKey,
+				cache.NewElement(sending, time.Now().Add(time.Hour), nil))
+			require.False(t, loaded)
+			defer cc.ReleaseMessage(cachedMessage)
+
+			incoming := cc.AcquireMessage(t.Context())
+			defer cc.ReleaseMessage(incoming)
+			incoming.SetCode(test.code)
+			incoming.SetContext(oscore.ContextWithRequestInfo(incoming.Context(), identityInfo))
+			guard, locked, err := bw.getOrCreateReceivedMessageGuard(
+				incoming, exchangeKey, 0, time.Now().Add(-time.Second))
+			require.NoError(t, err)
+			require.True(t, locked)
+			guard.Release(1)
+
+			bw.receivingMessagesCache.CheckExpirations(time.Now())
+			require.Nil(t, bw.sendingMessagesCache.Load(sendingKey),
+				"eviction must remove the matching tracked request or identity-scoped response")
+			cc.ReleaseMessage(guard.Message)
+		})
+	}
 }
 
 func requestWithInfo[C Client](t *testing.T, cli C, token message.Token, info *oscore.RequestInfo) *pool.Message {

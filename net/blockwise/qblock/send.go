@@ -65,13 +65,18 @@ func (b *Engine[C]) handleQBlock2(
 	// ownership of r or mutate its OSCORE context.
 	request := b.cloneMessage(r)
 	request.SetMessageID(r.MessageID())
-	defer b.cc.ReleaseMessage(request)
+	if r.Body() != nil {
+		if copyErr := copyRequestBody(r, request); copyErr != nil {
+			return copyErr
+		}
+	}
+	defer b.releaseUnlessHijacked(request, request.Generation())
 	identity := qTransferKey(request, remoteAddr, nil, true)
 	key, err := b.q2ResponseKey(r, remoteAddr, num, more, identity)
 	if err != nil {
 		return err
 	}
-	response, err := b.loadQ2Response(w, r, request, q2ResponseLoadContext{
+	response, err := b.loadQ2Response(w, request, q2ResponseLoadContext{
 		remote: remoteAddr, key: key, identity: identity, szx: szx, num: num,
 	}, next)
 	if err != nil {
@@ -270,17 +275,24 @@ func (b *Engine[C]) removeQ2SenderLocked(key string) {
 	b.cc.ReleaseMessage(transfer.message)
 }
 
-func (b *Engine[C]) loadQ2Response(w *responsewriter.ResponseWriter[C], r, request *pool.Message,
+func (b *Engine[C]) loadQ2Response(w *responsewriter.ResponseWriter[C], request *pool.Message,
 	ctx q2ResponseLoadContext, next func(*responsewriter.ResponseWriter[C], *pool.Message),
 ) (*pool.Message, error) {
-	response, err := b.buildQBlock2Response(r.Context(), ctx.key, r.Token(), ctx.szx, ctx.num)
+	response, err := b.buildQBlock2Response(request.Context(), ctx.key, request.Token(), ctx.szx, ctx.num)
 	if !errors.Is(err, errQBlock2ResponseNotFound) {
 		return response, err
 	}
 	if ctx.num != 0 {
 		return nil, ErrQBlockInvalidNUM
 	}
-	next(w, r)
+	handlerRequest := b.cloneMessage(request)
+	defer b.releaseUnlessHijacked(handlerRequest, handlerRequest.Generation())
+	if request.Body() != nil {
+		if copyErr := copyRequestBody(request, handlerRequest); copyErr != nil {
+			return nil, copyErr
+		}
+	}
+	next(w, handlerRequest)
 	if w.Message().Code() < codes.Created {
 		return w.Message(), nil
 	}

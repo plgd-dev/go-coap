@@ -109,6 +109,7 @@ func TestQBlock2CacheIdentitySurvivesHandlerRequestReuse(t *testing.T) {
 	clientA := oscore.RequestInfo{Protected: true, RecipientID: []byte("client-a")}
 	clientB := oscore.RequestInfo{Protected: true, RecipientID: []byte("client-b")}
 	handler := func(w *responsewriter.ResponseWriter[*qTestTransport], r *pool.Message) {
+		r.SetToken([]byte(q2TestTokenBeta))
 		r.SetContext(oscore.ContextWithRequestInfo(r.Context(), clientB))
 		require.NoError(t, w.SetResponse(codes.Content, message.AppOctets,
 			bytes.NewReader(bytes.Repeat([]byte("A"), 64))))
@@ -120,6 +121,8 @@ func TestQBlock2CacheIdentitySurvivesHandlerRequestReuse(t *testing.T) {
 	firstRequest.SetContext(oscore.ContextWithRequestInfo(firstRequest.Context(), clientA))
 	firstWriter := responsewriter.New(cc.AcquireMessage(firstRequest.Context()), cc)
 	require.NoError(t, b.handleQBlock2(firstWriter, firstRequest, SZX16, nil, handler))
+	require.Equal(t, message.Token(q2TestTokenAlpha), firstWriter.Message().Token(),
+		"response construction must use the original token even if the handler mutates its request")
 	cc.ReleaseMessage(firstRequest)
 	cc.ReleaseMessage(firstWriter.Message())
 
