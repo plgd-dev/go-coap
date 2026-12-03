@@ -188,6 +188,66 @@ func TestBlock2ResponseFromWrongEndpointCannotMatchTokenlessHandler(t *testing.T
 		"wrong-endpoint CON Block2 response must receive an Empty RST")
 }
 
+func TestPendingTokenlessBlockwiseRequestRemainsPairedWithoutDeadline(t *testing.T) {
+	session := newRecordingSession()
+	cfg := DefaultConfig
+	cfg.BlockwiseEnable = true
+	cfg.Errors = func(err error) { t.Error(err) }
+	cc := NewConnWithOpts(session, &cfg, WithBlockWise(func(cc *Conn) *blockwise.BlockWise[*Conn] {
+		return blockwise.New(cc, 10*time.Millisecond, func(err error) { t.Error(err) }, nil)
+	}))
+
+	request := cc.AcquireMessage(context.Background())
+	defer func() {
+		require.NoError(t, cc.Close())
+		cc.ReleaseMessage(request)
+	}()
+	request.SetCode(codes.GET)
+	request.SetType(message.Confirmable)
+	responseResult := make(chan struct {
+		response *pool.Message
+		err      error
+	}, 1)
+	go func() {
+		response, err := cc.doBlockwise(request)
+		responseResult <- struct {
+			response *pool.Message
+			err      error
+		}{response: response, err: err}
+	}()
+
+	require.Eventually(t, func() bool {
+		return session.writtenCount() == 1
+	}, time.Second, time.Millisecond)
+	outgoing := session.lastWritten()
+	ack := cc.AcquireMessage(context.Background())
+	ack.SetCode(codes.Empty)
+	ack.SetType(message.Acknowledgement)
+	ack.SetMessageID(outgoing.MessageID())
+	require.False(t, cc.handleSpecialMessages(ack))
+	cc.ReleaseMessage(ack)
+	time.Sleep(30 * time.Millisecond)
+
+	incoming := cc.AcquireMessage(context.Background())
+	incoming.SetCode(codes.Content)
+	incoming.SetType(message.Confirmable)
+	incoming.SetMessageID(0x456b)
+	block, err := blockwise.EncodeBlockOption(blockwise.SZX16, 0, false)
+	require.NoError(t, err)
+	incoming.SetOptionUint32(message.Block2, block)
+	cc.ProcessReceivedMessageWithHandler(incoming, cc.handleReq)
+
+	select {
+	case result := <-responseResult:
+		require.NoError(t, result.err)
+		require.NotNil(t, result.response)
+		require.Equal(t, codes.Content, result.response.Code())
+		cc.ReleaseMessage(result.response)
+	case <-time.After(time.Second):
+		t.Fatal("same-peer Block2 response was not delivered to the pending tokenless request")
+	}
+}
+
 func TestWriteMessageBlock2ResponseWithoutBlockwisePairCannotMatchTokenHandler(t *testing.T) {
 	session := newRecordingSession()
 	cfg := DefaultConfig

@@ -321,10 +321,7 @@ func (b *BlockWise[C]) Do(r *pool.Message, maxSzx SZX, maxMessageSize uint32, re
 		return nil, err
 	}
 
-	expire, ok := r.Context().Deadline()
-	if !ok {
-		expire = time.Now().Add(b.expiration)
-	}
+	expire, _ := r.Context().Deadline()
 	sending := newSendingMessage(r)
 	sending.trackedRequest = true
 	if remoteAddr != nil {
