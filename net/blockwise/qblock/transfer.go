@@ -43,7 +43,9 @@ const (
 )
 
 var (
-	ErrQBlockInvalidSize    = errors.New("invalid Q-Block body size")
+	ErrQBlockInvalidSize = errors.New("invalid Q-Block body size")
+	// ErrQBlockInvalidNUM is also returned when a nonzero Q-Block2 NUM cannot
+	// be recovered for the requesting OSCORE identity.
 	ErrQBlockInvalidNUM     = errors.New("invalid Q-Block number")
 	ErrQBlockIncomplete     = errors.New("Q-Block body is incomplete")
 	ErrQBlockConflict       = errors.New("conflicting duplicate Q-Block")

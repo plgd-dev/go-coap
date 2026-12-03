@@ -68,7 +68,10 @@ func (b *Engine[C]) handleQBlock2(
 	if err != nil {
 		return err
 	}
-	response, err := b.loadQ2Response(w, r, remoteAddr, key, szx, num, next)
+	request := b.cloneMessage(r)
+	request.SetMessageID(r.MessageID())
+	defer b.cc.ReleaseMessage(request)
+	response, err := b.loadQ2Response(w, r, request, remoteAddr, key, szx, num, next)
 	if err != nil {
 		return err
 	}
@@ -77,13 +80,13 @@ func (b *Engine[C]) handleQBlock2(
 	}
 	size, _ := response.GetOptionUint32(message.Size2)
 	count := max(int64(1), (int64(size)+szx.Size()-1)/szx.Size())
-	nums, wholeBody, err := b.q2RequestedBlocks(r, szx, count)
+	nums, wholeBody, err := b.q2RequestedBlocks(request, szx, count)
 	if err != nil || !validQ2First(nums, num) {
 		b.cc.ReleaseMessage(response)
 		return ErrInvalidOptionBlock2
 	}
-	if r.Type() == message.NonConfirmable {
-		handled, prepareErr := b.prepareQ2NonSend(r, key, szx, nums, count, wholeBody)
+	if request.Type() == message.NonConfirmable {
+		handled, prepareErr := b.prepareQ2NonSend(request, key, szx, nums, count, wholeBody)
 		if handled || prepareErr != nil {
 			b.cc.ReleaseMessage(response)
 			return prepareErr
@@ -93,7 +96,7 @@ func (b *Engine[C]) handleQBlock2(
 		response.Remove(message.Observe)
 	}
 	w.SetMessage(response)
-	return b.continueQ2Response(r, key, szx, nums, count, wholeBody)
+	return b.continueQ2Response(request, key, szx, nums, count, wholeBody)
 }
 
 func (b *Engine[C]) prepareQ2ObservationRequest(r *pool.Message, remoteAddr net.Addr, num int64) {
@@ -243,7 +246,7 @@ func (b *Engine[C]) removeQ2SenderLocked(key string) {
 	b.cc.ReleaseMessage(transfer.message)
 }
 
-func (b *Engine[C]) loadQ2Response(w *responsewriter.ResponseWriter[C], r *pool.Message, remote net.Addr,
+func (b *Engine[C]) loadQ2Response(w *responsewriter.ResponseWriter[C], r, request *pool.Message, remote net.Addr,
 	key string, szx SZX, num int64, next func(*responsewriter.ResponseWriter[C], *pool.Message),
 ) (*pool.Message, error) {
 	response, err := b.buildQBlock2Response(r.Context(), key, r.Token(), szx, num)
@@ -260,16 +263,16 @@ func (b *Engine[C]) loadQ2Response(w *responsewriter.ResponseWriter[C], r *pool.
 	if w.Message().Body() == nil {
 		w.Message().SetBody(bytes.NewReader(nil))
 	}
-	if cacheErr := b.cacheQBlock2ResponseForRequest(r.Context(), key, qTransferKey(r, remote, nil, true),
-		w.Message(), r.Type(), r.MessageID()); cacheErr != nil {
+	if cacheErr := b.cacheQBlock2ResponseForRequest(request.Context(), key, qTransferKey(request, remote, nil, true),
+		w.Message(), request.Type(), request.MessageID()); cacheErr != nil {
 		return nil, cacheErr
 	}
-	if observe, observeErr := r.Observe(); observeErr == nil && observe == 0 && w.Message().HasOption(message.Observe) {
-		if registerErr := b.registerQObservation(r, remote, szx); registerErr != nil {
+	if observe, observeErr := request.Observe(); observeErr == nil && observe == 0 && w.Message().HasOption(message.Observe) {
+		if registerErr := b.registerQObservation(request, remote, szx); registerErr != nil {
 			return nil, registerErr
 		}
 	}
-	return b.buildQBlock2Response(r.Context(), key, r.Token(), szx, num)
+	return b.buildQBlock2Response(request.Context(), key, request.Token(), szx, num)
 }
 
 func (b *Engine[C]) prepareQ2NonSend(r *pool.Message, key string, szx SZX, nums []int64, count int64, wholeBody bool) (bool, error) {

@@ -156,6 +156,15 @@ the initial response and subsequent notifications use Q-Block2. The registration
 token is preserved across the FETCH upload. Original notification payloads carry
 Observe; recovery traffic does not re-register.
 
+Block2 response transfers are scoped by the authenticated OSCORE identity, so
+requests from different identities can safely share an endpoint and token.
+Recipient ID and ID Context are part of that identity; an absent ID Context is
+distinct from a present, empty one. If a Block2 continuation cannot use a cached
+response because its identity differs, the legacy Block2 handler regenerates the
+representation as specified by RFC 7959 section 2.4. Q-Block2 cannot regenerate
+a requested nonzero NUM and returns `qblock.ErrQBlockInvalidNUM` when no response
+transfer for that identity can be recovered.
+
 Experimental limits are 16 MiB and 65,536 blocks per body, with separate
 per-peer and process-wide body, transfer, and token budgets. A connection has
 a combined 32 MiB retained-body budget and 128 transfer/observation slots across

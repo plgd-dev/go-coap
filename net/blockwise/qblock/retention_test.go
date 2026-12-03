@@ -32,13 +32,13 @@ func TestQBlockTransferKeySizeIsIndependentOfRequestOptions(t *testing.T) {
 	remote := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5683}
 	otherRemote := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5684}
 
-	smallQ1Key := q1TransferKey(small, remote, []byte("tag"))
-	largeQ1Key := q1TransferKey(large, remote, []byte("tag"))
+	smallQ1Key := qTransferKey(small, remote, []byte("tag"), false)
+	largeQ1Key := qTransferKey(large, remote, []byte("tag"), false)
 	require.Len(t, smallQ1Key, sha256.Size)
 	require.Len(t, largeQ1Key, len(smallQ1Key))
 	require.NotEqual(t, smallQ1Key, largeQ1Key, "distinct requests must have distinct identities")
-	require.NotEqual(t, smallQ1Key, q1TransferKey(small, remote, []byte("other-tag")))
-	require.NotEqual(t, smallQ1Key, q1TransferKey(small, otherRemote, []byte("tag")))
+	require.NotEqual(t, smallQ1Key, qTransferKey(small, remote, []byte("other-tag"), false))
+	require.NotEqual(t, smallQ1Key, qTransferKey(small, otherRemote, []byte("tag"), false))
 
 	smallQ2Key := q2TransferKey(small, remote)
 	largeQ2Key := q2TransferKey(large, remote)

@@ -52,28 +52,67 @@ type q1ReceiveTransfer struct {
 	completionToken    string
 }
 
-func q1TransferKey(r *pool.Message, remoteAddr net.Addr, tag []byte) string {
-	return qTransferKey(r, remoteAddr, tag, false)
-}
-
 // withOSCOREIdentity scopes a transfer key to the OSCORE identity that
 // authenticated r, so a request protected under another identity, or not
 // protected at all, cannot continue or resume that transfer.
 func withOSCOREIdentity(r *pool.Message, key string) string {
 	info, ok := oscore.RequestInfoFromContext(r.Context())
-	if !ok || !info.Protected {
+	if ok && info.Protected {
+		return appendOSCOREIdentity(key, true, info.RecipientID, info.IDContext, info.IDContextSet)
+	}
+	if !r.HasOption(message.OSCORE) {
 		return key
 	}
+
+	options := r.Options()
+	start, end, err := options.Find(message.OSCORE)
+	if err != nil || end-start != 1 {
+		return appendRawOSCOREIdentity(key, options)
+	}
+	option, err := oscore.UnmarshalOption(options[start].Value)
+	if err != nil {
+		return appendRawOSCOREIdentity(key, options[start:end])
+	}
+	return appendOSCOREIdentity(key, option.SenderIDSet, option.SenderID, option.IDContext, option.IDContextSet)
+}
+
+func appendOSCOREIdentity(key string, senderIDSet bool, senderID, idContext []byte, idContextSet bool) string {
 	h := &bytes.Buffer{}
 	blocks.WriteExchangeKeyPart(h, []byte(key))
 	_, _ = h.Write([]byte{1})
-	blocks.WriteExchangeKeyPart(h, info.RecipientID)
-	if info.IDContextSet {
+	if senderIDSet {
 		_, _ = h.Write([]byte{1})
 	} else {
 		_, _ = h.Write([]byte{0})
 	}
-	blocks.WriteExchangeKeyPart(h, info.IDContext)
+	blocks.WriteExchangeKeyPart(h, senderID)
+	if idContextSet {
+		_, _ = h.Write([]byte{1})
+	} else {
+		_, _ = h.Write([]byte{0})
+	}
+	blocks.WriteExchangeKeyPart(h, idContext)
+	return h.String()
+}
+
+func appendRawOSCOREIdentity(key string, options message.Options) string {
+	h := &bytes.Buffer{}
+	blocks.WriteExchangeKeyPart(h, []byte(key))
+	_, _ = h.Write([]byte{2})
+	count := 0
+	for _, option := range options {
+		if option.ID == message.OSCORE {
+			count++
+		}
+	}
+	var countBytes [8]byte
+	binary.BigEndian.PutUint64(countBytes[:], uint64(count))
+	_, _ = h.Write(countBytes[:])
+	for _, option := range options {
+		if option.ID == message.OSCORE {
+			blocks.WriteExchangeKeyPart(h, option.Value)
+		}
+	}
 	return h.String()
 }
 
@@ -89,7 +128,8 @@ func qTransferKey(r *pool.Message, remoteAddr net.Addr, tag []byte, response boo
 	_, _ = h.Write(code[:])
 	for _, option := range r.Options() {
 		if option.ID == message.QBlock1 || option.ID == message.QBlock2 ||
-			option.ID == message.Size1 || option.ID == message.Block1 || option.ID == message.Block2 {
+			option.ID == message.Size1 || option.ID == message.Block1 || option.ID == message.Block2 ||
+			option.ID == message.OSCORE {
 			continue
 		}
 		if response && (option.ID == message.Observe || option.ID == message.ETag) {
@@ -105,6 +145,8 @@ func qTransferKey(r *pool.Message, remoteAddr net.Addr, tag []byte, response boo
 		_, _ = h.Write(option.Value)
 	}
 	blocks.WriteExchangeKeyPart(h, tag)
+	// SHA-256 provides a fixed-length base key; withOSCOREIdentity length-prefixes
+	// it before appending identity markers and length-prefixed identity fields.
 	return withOSCOREIdentity(r, string(h.Sum(nil)))
 }
 
@@ -260,7 +302,7 @@ func (b *Engine[C]) handleQBlock1(
 		return err
 	}
 	value := p.value
-	key := q1TransferKey(r, remoteAddr, p.tag)
+	key := qTransferKey(r, remoteAddr, p.tag, false)
 	b.q1ReceiveMu.Lock()
 	transfer, err := b.q1TransferLocked(r, key, p)
 	if err != nil {
@@ -506,10 +548,10 @@ func (b *Engine[C]) prepareQ1ResponseRequest(w *responsewriter.ResponseWriter[C]
 		request.SetToken(transfer.initialToken)
 	}
 	request.SetBody(body)
-	generation := request.Generation()
-	next(w, request)
 	q2Request := b.cloneMessage(request)
 	q2Request.SetBody(nil)
+	generation := request.Generation()
+	next(w, request)
 	b.releaseUnlessHijacked(request, generation)
 	return q2Request, nil
 }
@@ -679,7 +721,7 @@ func (b *Engine[C]) cacheQ1FinalError(r *pool.Message, remoteAddr net.Addr, resp
 	if err != nil {
 		return
 	}
-	key := q1TransferKey(r, remoteAddr, tag)
+	key := qTransferKey(r, remoteAddr, tag, false)
 	b.q1ReceiveMu.Lock()
 	defer b.q1ReceiveMu.Unlock()
 	transfer := b.q1Receivers[key]

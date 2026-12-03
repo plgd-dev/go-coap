@@ -2,6 +2,9 @@ package blockwise
 
 import (
 	"bytes"
+	"net"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -14,10 +17,33 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+type releaseCountingTestClient struct {
+	*testClient
+	mu       sync.Mutex
+	released map[*pool.Message]int
+}
+
+func (c *releaseCountingTestClient) ReleaseMessage(msg *pool.Message) {
+	c.mu.Lock()
+	c.released[msg]++
+	c.mu.Unlock()
+	c.testClient.ReleaseMessage(msg)
+}
+
 func (b *block1Receiver) getWithRequestInfo(
 	token message.Token,
 	block2 *uint32,
 	info *oscore.RequestInfo,
+	h func(*responsewriter.ResponseWriter[*testClient], *pool.Message),
+) block1Block2Exchange {
+	return b.getWithRequestInfoAndObserve(token, block2, info, false, h)
+}
+
+func (b *block1Receiver) getWithRequestInfoAndObserve(
+	token message.Token,
+	block2 *uint32,
+	info *oscore.RequestInfo,
+	observe bool,
 	h func(*responsewriter.ResponseWriter[*testClient], *pool.Message),
 ) block1Block2Exchange {
 	req := b.cc.AcquireMessage(b.t.Context())
@@ -28,6 +54,9 @@ func (b *block1Receiver) getWithRequestInfo(
 	require.NoError(b.t, req.SetPath("/big"))
 	if info != nil {
 		req.SetContext(oscore.ContextWithRequestInfo(req.Context(), *info))
+	}
+	if observe {
+		req.SetOptionUint32(message.Observe, 0)
 	}
 	if block2 != nil {
 		req.SetOptionUint32(message.Block2, *block2)
@@ -56,6 +85,14 @@ func (b *block1Receiver) getWithRequestInfo(
 func TestBlock2ContinuationKeepsOSCOREIdentity(t *testing.T) {
 	clientA := oscore.RequestInfo{Protected: true, RecipientID: []byte("client-a")}
 	clientB := oscore.RequestInfo{Protected: true, RecipientID: []byte("client-b")}
+	clientAContextA := oscore.RequestInfo{
+		Protected: true, RecipientID: []byte("client"), IDContext: []byte("context-a"), IDContextSet: true,
+	}
+	clientAContextB := oscore.RequestInfo{
+		Protected: true, RecipientID: []byte("client"), IDContext: []byte("context-b"), IDContextSet: true,
+	}
+	clientAContextAbsent := oscore.RequestInfo{Protected: true, RecipientID: []byte("client")}
+	clientAContextEmpty := oscore.RequestInfo{Protected: true, RecipientID: []byte("client"), IDContextSet: true}
 
 	encode := func(num int64) *uint32 {
 		value, err := EncodeBlockOption(SZX1024, num, false)
@@ -65,10 +102,12 @@ func TestBlock2ContinuationKeepsOSCOREIdentity(t *testing.T) {
 	const size = 2 * testBlock1Size
 
 	for _, tt := range []struct {
-		name      string
-		info      *oscore.RequestInfo
-		token     message.Token
-		continues bool
+		name         string
+		firstInfo    *oscore.RequestInfo
+		originalInfo *oscore.RequestInfo
+		info         *oscore.RequestInfo
+		token        message.Token
+		continues    bool
 	}{
 		{name: "same identity same token", info: &clientA, token: message.Token{0x01}, continues: true},
 		{name: "same identity new token", info: &clientA, token: message.Token{0x02}, continues: true},
@@ -76,6 +115,18 @@ func TestBlock2ContinuationKeepsOSCOREIdentity(t *testing.T) {
 		{name: "other identity new token", info: &clientB, token: message.Token{0x02}},
 		{name: "plaintext same token", token: message.Token{0x01}},
 		{name: "plaintext new token", token: message.Token{0x02}},
+		{
+			name: "same recipient different ID Context", firstInfo: &clientAContextA,
+			originalInfo: &clientAContextA, info: &clientAContextB, token: message.Token{0x01},
+		},
+		{
+			name: "same recipient different ID Context new token", firstInfo: &clientAContextA,
+			originalInfo: &clientAContextA, info: &clientAContextB, token: message.Token{0x02},
+		},
+		{
+			name: "absent versus empty ID Context", firstInfo: &clientAContextAbsent,
+			originalInfo: &clientAContextAbsent, info: &clientAContextEmpty, token: message.Token{0x01},
+		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			r := newBlock1Receiver(t, time.Minute)
@@ -87,7 +138,15 @@ func TestBlock2ContinuationKeepsOSCOREIdentity(t *testing.T) {
 				require.NoError(t, w.SetResponse(codes.Content, message.TextPlain, bytes.NewReader(body)))
 			}
 
-			first := r.getWithRequestInfo(message.Token{0x01}, nil, &clientA, h)
+			firstIdentity := tt.firstInfo
+			if firstIdentity == nil {
+				firstIdentity = &clientA
+			}
+			originalIdentity := tt.originalInfo
+			if originalIdentity == nil {
+				originalIdentity = &clientA
+			}
+			first := r.getWithRequestInfo(message.Token{0x01}, nil, firstIdentity, h)
 			require.Equal(t, codes.Content, first.code)
 			require.Equal(t, bytes.Repeat([]byte{1}, testBlock1Size), first.payload)
 			require.Len(t, served, 1)
@@ -109,12 +168,369 @@ func TestBlock2ContinuationKeepsOSCOREIdentity(t *testing.T) {
 			require.NotEqual(t, bytes.Repeat([]byte{1}, testBlock1Size), second.payload)
 
 			// The transfer of the original identity survives untouched.
-			resumed := r.getWithRequestInfo(message.Token{0x01}, encode(1), &clientA, h)
+			resumed := r.getWithRequestInfo(message.Token{0x01}, encode(1), originalIdentity, h)
 			require.Equal(t, codes.Content, resumed.code)
 			require.Equal(t, bytes.Repeat([]byte{1}, testBlock1Size), resumed.payload)
 			require.Len(t, served, 2)
 		})
 	}
+}
+
+func TestBlock2RawOSCOREContinuationIgnoresPartialIV(t *testing.T) {
+	cc := newTestClient()
+	bw := New(cc, time.Minute, func(error) {}, nil)
+	remote := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5683}
+	makeOption := func(partialIV byte) []byte {
+		value, err := (oscore.OptionValue{
+			PartialIV: []byte{partialIV}, SenderID: []byte("client"), SenderIDSet: true,
+			IDContext: []byte{}, IDContextSet: true,
+		}).MarshalBinary()
+		require.NoError(t, err)
+		return value
+	}
+	calls := 0
+	handler := func(w *responsewriter.ResponseWriter[*testClient], _ *pool.Message) {
+		calls++
+		require.NoError(t, w.SetResponse(codes.Content, message.TextPlain,
+			bytes.NewReader(bytes.Repeat([]byte("A"), 2*testBlock1Size))))
+	}
+	send := func(token message.Token, block2 *uint32, partialIV byte) block1Block2Exchange {
+		req := cc.AcquireMessage(t.Context())
+		defer cc.ReleaseMessage(req)
+		req.SetCode(codes.GET)
+		req.SetType(message.Confirmable)
+		req.SetToken(token)
+		require.NoError(t, req.SetPath("/raw-oscore"))
+		req.SetOptionBytes(message.OSCORE, makeOption(partialIV))
+		if block2 != nil {
+			req.SetOptionUint32(message.Block2, *block2)
+		}
+		w := responsewriter.New(cc.AcquireMessage(t.Context()), cc)
+		defer func() { cc.ReleaseMessage(w.Message()) }()
+		bw.Handle(w, req, SZX1024, 64*1024, remote, handler)
+		body, err := w.Message().ReadBody()
+		require.NoError(t, err)
+		return block1Block2Exchange{code: w.Message().Code(), payload: body}
+	}
+	first := send(message.Token{0x01}, nil, 1)
+	require.Equal(t, codes.Content, first.code)
+	require.Equal(t, bytes.Repeat([]byte("A"), testBlock1Size), first.payload)
+	block, err := EncodeBlockOption(SZX1024, 1, false)
+	require.NoError(t, err)
+	second := send(message.Token{0x02}, &block, 2)
+	require.Equal(t, codes.Content, second.code)
+	require.Equal(t, bytes.Repeat([]byte("A"), testBlock1Size), second.payload)
+	require.Equal(t, 1, calls, "Partial IV changes must not break same-identity continuation matching")
+}
+
+func TestBlock2RawOSCOREOptionWithoutRequestInfoIsolatesIdentities(t *testing.T) {
+	cc := newTestClient()
+	bw := New(cc, time.Minute, func(error) {}, nil)
+	remote := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5683}
+	makeOption := func(senderID string, partialIV byte) []byte {
+		value, err := (oscore.OptionValue{
+			PartialIV: []byte{partialIV}, SenderID: []byte(senderID), SenderIDSet: true,
+			IDContext: []byte("ctx"), IDContextSet: true,
+		}).MarshalBinary()
+		require.NoError(t, err)
+		return value
+	}
+	calls := 0
+	handler := func(w *responsewriter.ResponseWriter[*testClient], r *pool.Message) {
+		calls++
+		identity := blockProtectionIdentityFor(r)
+		value := byte('A')
+		if identity.recipientID == "clientB" {
+			value = 'B'
+		}
+		require.NoError(t, w.SetResponse(codes.Content, message.TextPlain,
+			bytes.NewReader(bytes.Repeat([]byte{value}, 2*testBlock1Size))))
+	}
+	send := func(token message.Token, block2 *uint32, senderID string, partialIV byte) block1Block2Exchange {
+		req := cc.AcquireMessage(t.Context())
+		defer cc.ReleaseMessage(req)
+		req.SetCode(codes.GET)
+		req.SetType(message.Confirmable)
+		req.SetToken(token)
+		require.NoError(t, req.SetPath("/raw-oscore-identities"))
+		req.SetOptionBytes(message.OSCORE, makeOption(senderID, partialIV))
+		if block2 != nil {
+			req.SetOptionUint32(message.Block2, *block2)
+		}
+		w := responsewriter.New(cc.AcquireMessage(t.Context()), cc)
+		defer func() { cc.ReleaseMessage(w.Message()) }()
+		bw.Handle(w, req, SZX1024, 64*1024, remote, handler)
+		body, err := w.Message().ReadBody()
+		require.NoError(t, err)
+		return block1Block2Exchange{code: w.Message().Code(), payload: body}
+	}
+	first := send(message.Token{0x01}, nil, "clientA", 1)
+	require.Equal(t, codes.Content, first.code)
+	require.Equal(t, bytes.Repeat([]byte("A"), testBlock1Size), first.payload)
+	block, err := EncodeBlockOption(SZX1024, 1, false)
+	require.NoError(t, err)
+	foreign := send(message.Token{0x02}, &block, "clientB", 2)
+	require.Equal(t, codes.Content, foreign.code)
+	require.Equal(t, bytes.Repeat([]byte("B"), testBlock1Size), foreign.payload)
+	resumed := send(message.Token{0x03}, &block, "clientA", 3)
+	require.Equal(t, codes.Content, resumed.code)
+	require.Equal(t, bytes.Repeat([]byte("A"), testBlock1Size), resumed.payload)
+	require.Equal(t, 2, calls, "raw OSCORE identities without RequestInfo must remain isolated")
+}
+
+func TestBlock2ConcurrentTransfersRemainScopedToOSCOREIdentity(t *testing.T) {
+	const clientBRecipientID = "client-b"
+	cc := newTestClient()
+	bw := New(cc, time.Minute, func(error) {}, nil)
+	remote := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5683}
+	clientA := oscore.RequestInfo{Protected: true, RecipientID: []byte("client-a")}
+	clientB := oscore.RequestInfo{Protected: true, RecipientID: []byte(clientBRecipientID)}
+	var handlerCalls int
+	handlerCallsByIdentity := make(map[string]int)
+	handler := func(w *responsewriter.ResponseWriter[*testClient], r *pool.Message) {
+		handlerCalls++
+		info, ok := oscore.RequestInfoFromContext(r.Context())
+		require.True(t, ok)
+		handlerCallsByIdentity[string(info.RecipientID)]++
+		value := byte('A')
+		if string(info.RecipientID) == clientBRecipientID {
+			value = 'B'
+		}
+		require.NoError(t, w.SetResponse(codes.Content, message.TextPlain,
+			bytes.NewReader(bytes.Repeat([]byte{value}, 3*testBlock1Size))))
+	}
+	send := func(token message.Token, block2 *uint32, info oscore.RequestInfo) block1Block2Exchange {
+		req := cc.AcquireMessage(t.Context())
+		defer cc.ReleaseMessage(req)
+		req.SetCode(codes.GET)
+		req.SetType(message.Confirmable)
+		req.SetToken(token)
+		require.NoError(t, req.SetPath("/shared"))
+		req.SetContext(oscore.ContextWithRequestInfo(req.Context(), info))
+		if block2 != nil {
+			req.SetOptionUint32(message.Block2, *block2)
+		}
+		w := responsewriter.New(cc.AcquireMessage(t.Context()), cc)
+		defer func() { cc.ReleaseMessage(w.Message()) }()
+		bw.Handle(w, req, SZX1024, 64*1024, remote, handler)
+		body, err := w.Message().ReadBody()
+		require.NoError(t, err)
+		return block1Block2Exchange{code: w.Message().Code(), token: w.Message().Token(), payload: body}
+	}
+	block1, err := EncodeBlockOption(SZX1024, 1, false)
+	require.NoError(t, err)
+	block2, err := EncodeBlockOption(SZX1024, 2, false)
+	require.NoError(t, err)
+
+	firstA := send(message.Token{0x01}, nil, clientA)
+	firstB := send(message.Token{0x01}, nil, clientB)
+	require.Equal(t, bytes.Repeat([]byte("A"), testBlock1Size), firstA.payload)
+	require.Equal(t, bytes.Repeat([]byte("B"), testBlock1Size), firstB.payload)
+	require.Equal(t, 2, handlerCalls)
+	require.Equal(t, 1, handlerCallsByIdentity["client-b"])
+
+	nextA := send(message.Token{0x01}, &block1, clientA)
+	nextB := send(message.Token{0x01}, &block1, clientB)
+	require.Equal(t, bytes.Repeat([]byte("A"), testBlock1Size), nextA.payload)
+	require.Equal(t, bytes.Repeat([]byte("B"), testBlock1Size), nextB.payload)
+	require.Equal(t, 2, handlerCalls, "continuations should use their own cached representations")
+
+	lastA := send(message.Token{0x01}, &block2, clientA)
+	lastB := send(message.Token{0x01}, &block2, clientB)
+	require.Equal(t, bytes.Repeat([]byte("A"), testBlock1Size), lastA.payload)
+	require.Equal(t, bytes.Repeat([]byte("B"), testBlock1Size), lastB.payload)
+	require.Equal(t, 2, handlerCalls, "identity B must store and complete its same-token transfer without re-entering the handler")
+	require.Equal(t, 1, handlerCallsByIdentity["client-b"], "identity B's handler should run exactly once")
+}
+
+func TestBlock2ConcurrentInitialResponsesDoNotReplaceAnotherIdentity(t *testing.T) {
+	const clientBRecipientID = "client-b"
+	cc := newTestClient()
+	bw := New(cc, time.Minute, func(error) {}, nil)
+	remote := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5683}
+	identities := []oscore.RequestInfo{
+		{Protected: true, RecipientID: []byte("client-a")},
+		{Protected: true, RecipientID: []byte(clientBRecipientID)},
+	}
+	entered := make(chan struct{}, len(identities))
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	defer releaseOnce.Do(func() { close(release) })
+	var handlerCalls atomic.Int32
+	handler := func(w *responsewriter.ResponseWriter[*testClient], r *pool.Message) {
+		call := handlerCalls.Add(1)
+		info, ok := oscore.RequestInfoFromContext(r.Context())
+		require.True(t, ok)
+		value := byte('A')
+		if string(info.RecipientID) == clientBRecipientID {
+			value = 'B'
+		}
+		if call <= int32(len(identities)) {
+			entered <- struct{}{}
+			<-release
+		}
+		require.NoError(t, w.SetResponse(codes.Content, message.TextPlain,
+			bytes.NewReader(bytes.Repeat([]byte{value}, 2*testBlock1Size))))
+	}
+	type result struct {
+		code    codes.Code
+		want    byte
+		payload []byte
+		err     error
+	}
+	results := make(chan result, len(identities))
+	for _, info := range identities {
+		info := info
+		go func() {
+			token := message.Token{0x01}
+			want := byte('A')
+			if string(info.RecipientID) == clientBRecipientID {
+				want = 'B'
+			}
+			req := cc.AcquireMessage(t.Context())
+			defer cc.ReleaseMessage(req)
+			req.SetCode(codes.GET)
+			req.SetType(message.Confirmable)
+			req.SetToken(token)
+			if err := req.SetPath("/shared"); err != nil {
+				results <- result{want: want, err: err}
+				return
+			}
+			req.SetContext(oscore.ContextWithRequestInfo(req.Context(), info))
+			w := responsewriter.New(cc.AcquireMessage(t.Context()), cc)
+			defer func() { cc.ReleaseMessage(w.Message()) }()
+			w.Message().SetToken(token)
+			bw.Handle(w, req, SZX1024, 64*1024, remote, handler)
+			payload, err := w.Message().ReadBody()
+			if err != nil {
+				results <- result{code: codes.Empty, want: want, err: err}
+			} else {
+				results <- result{code: w.Message().Code(), want: want, payload: payload}
+			}
+		}()
+	}
+	for range identities {
+		select {
+		case <-entered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("concurrent initial requests did not both reach the handler")
+		}
+	}
+	releaseOnce.Do(func() { close(release) })
+
+	for range identities {
+		got := <-results
+		require.NoError(t, got.err)
+		require.Equal(t, codes.Content, got.code)
+		require.Equal(t, bytes.Repeat([]byte{got.want}, testBlock1Size), got.payload)
+	}
+	require.LessOrEqual(t, handlerCalls.Load(), int32(3))
+
+	block, err := EncodeBlockOption(SZX1024, 1, false)
+	require.NoError(t, err)
+	for i, info := range identities {
+		func() {
+			req := cc.AcquireMessage(t.Context())
+			defer cc.ReleaseMessage(req)
+			req.SetCode(codes.GET)
+			req.SetType(message.Confirmable)
+			req.SetToken(message.Token{byte(i + 2)})
+			require.NoError(t, req.SetPath("/shared"))
+			req.SetContext(oscore.ContextWithRequestInfo(req.Context(), info))
+			req.SetOptionUint32(message.Block2, block)
+			w := responsewriter.New(cc.AcquireMessage(t.Context()), cc)
+			defer func() { cc.ReleaseMessage(w.Message()) }()
+			w.Message().SetToken(req.Token())
+			bw.Handle(w, req, SZX1024, 64*1024, remote, handler)
+			payload, readErr := w.Message().ReadBody()
+			require.NoError(t, readErr)
+			expected := byte('A' + i)
+			require.Equal(t, bytes.Repeat([]byte{expected}, testBlock1Size), payload,
+				"an identity can only continue its own cached representation or regenerate its own")
+		}()
+	}
+}
+
+func TestBlock2FetchObserveContinuationRejectsDifferentIdentity(t *testing.T) {
+	cc := newTestClient()
+	bw := New(cc, time.Minute, func(error) {}, nil)
+	remote := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5683}
+	clientA := oscore.RequestInfo{Protected: true, RecipientID: []byte("client-a")}
+	clientB := oscore.RequestInfo{Protected: true, RecipientID: []byte("client-b")}
+	var handlerCalls int
+	handler := func(w *responsewriter.ResponseWriter[*testClient], _ *pool.Message) {
+		handlerCalls++
+		require.NoError(t, w.SetResponse(codes.Content, message.TextPlain,
+			bytes.NewReader(bytes.Repeat([]byte("A"), 3*testBlock1Size))))
+		w.Message().SetOptionUint32(message.Observe, 1)
+	}
+	send := func(token message.Token, block2 *uint32, info oscore.RequestInfo, initial bool) block1Block2Exchange {
+		req := cc.AcquireMessage(t.Context())
+		defer cc.ReleaseMessage(req)
+		req.SetCode(codes.FETCH)
+		req.SetType(message.Confirmable)
+		req.SetToken(token)
+		require.NoError(t, req.SetPath("/fetch"))
+		req.SetContentFormat(message.AppJSON)
+		req.SetContext(oscore.ContextWithRequestInfo(req.Context(), info))
+		if initial {
+			req.SetOptionUint32(message.Observe, 0)
+			req.SetBody(bytes.NewReader([]byte("query")))
+		} else {
+			req.SetOptionUint32(message.Observe, 0)
+			req.SetOptionUint32(message.Block2, *block2)
+		}
+		w := responsewriter.New(cc.AcquireMessage(t.Context()), cc)
+		defer func() { cc.ReleaseMessage(w.Message()) }()
+		bw.Handle(w, req, SZX1024, 64*1024, remote, handler)
+		var body []byte
+		if w.Message().Body() != nil {
+			var err error
+			body, err = w.Message().ReadBody()
+			require.NoError(t, err)
+		}
+		return block1Block2Exchange{code: w.Message().Code(), token: w.Message().Token(), payload: body}
+	}
+	block1, err := EncodeBlockOption(SZX1024, 1, false)
+	require.NoError(t, err)
+
+	first := send(message.Token{0x01}, nil, clientA, true)
+	require.Equal(t, codes.Content, first.code)
+	require.Equal(t, bytes.Repeat([]byte("A"), testBlock1Size), first.payload)
+	require.Equal(t, 1, handlerCalls)
+
+	foreign := send(message.Token{0x02}, &block1, clientB, false)
+	require.Equal(t, codes.RequestEntityIncomplete, foreign.code)
+	require.NotEqual(t, first.payload, foreign.payload)
+	require.Equal(t, 1, handlerCalls, "foreign FETCH continuation must not reach the handler")
+
+	resumed := send(message.Token{0x03}, &block1, clientA, false)
+	require.Equal(t, codes.Content, resumed.code)
+	require.Equal(t, first.payload, resumed.payload)
+	require.Equal(t, 1, handlerCalls, "the original FETCH Observe representation must remain resumable")
+}
+
+func TestBlock2GetObserveContinuationStillRegenerates(t *testing.T) {
+	r := newBlock1Receiver(t, time.Minute)
+	clientA := oscore.RequestInfo{Protected: true, RecipientID: []byte("client-a")}
+	clientB := oscore.RequestInfo{Protected: true, RecipientID: []byte("client-b")}
+	calls := 0
+	handler := func(w *responsewriter.ResponseWriter[*testClient], _ *pool.Message) {
+		calls++
+		body := bytes.Repeat([]byte{byte('A' + calls - 1)}, 2*testBlock1Size)
+		require.NoError(t, w.SetResponse(codes.Content, message.TextPlain, bytes.NewReader(body)))
+		w.Message().SetOptionUint32(message.Observe, uint32(calls))
+	}
+	first := r.getWithRequestInfoAndObserve(message.Token{0x01}, nil, &clientA, true, handler)
+	require.Equal(t, bytes.Repeat([]byte("A"), testBlock1Size), first.payload)
+
+	block, err := EncodeBlockOption(SZX1024, 1, false)
+	require.NoError(t, err)
+	second := r.getWithRequestInfoAndObserve(message.Token{0x02}, &block, &clientB, false, handler)
+	require.Equal(t, codes.Content, second.code)
+	require.Equal(t, bytes.Repeat([]byte("B"), testBlock1Size), second.payload,
+		"GET Observe continuation should regenerate rather than reuse a cached notification")
+	require.Equal(t, 2, calls)
 }
 
 // TestBlock2IdentityReadBeforeHandlerOwnsRequest checks that the protection
@@ -154,9 +570,6 @@ func TestBlock2IdentityReadBeforeHandlerOwnsRequest(t *testing.T) {
 
 // TestBlock2ContinuationRechecksIdentityAfterReload models the window between
 // the identity check in Handle and the cache load in continueSendingMessage.
-// The exchange key carries no identity, so a transfer of another identity can
-// take that key in between; the body must only be read from an entry whose
-// identity still matches.
 func TestBlock2ContinuationRechecksIdentityAfterReload(t *testing.T) {
 	clientA := oscore.RequestInfo{Protected: true, RecipientID: []byte("client-a")}
 	clientB := oscore.RequestInfo{Protected: true, RecipientID: []byte("client-b")}
@@ -181,7 +594,9 @@ func TestBlock2ContinuationRechecksIdentityAfterReload(t *testing.T) {
 			stored.SetToken(token)
 			stored.SetBody(bytes.NewReader(secret))
 			sending := newSendingMessage(stored)
-			sending.identity = blockProtectionIdentityFor(requestWithInfo(t, cli, token, &clientA))
+			identityRequest := requestWithInfo(t, cli, token, &clientA)
+			sending.identity = blockProtectionIdentityFor(identityRequest)
+			defer cli.ReleaseMessage(identityRequest)
 			b.sendingMessagesCache.LoadOrStore(token.Hash(), cache.NewElement(sending, time.Now().Add(time.Hour), nil))
 
 			block, err := EncodeBlockOption(SZX1024, 1, false)
@@ -200,7 +615,95 @@ func TestBlock2ContinuationRechecksIdentityAfterReload(t *testing.T) {
 	}
 }
 
-func requestWithInfo(t *testing.T, cli *testClient, token message.Token, info *oscore.RequestInfo) *pool.Message {
+func TestBlock2TOCTOUIdentityMismatchRegeneratesResponse(t *testing.T) {
+	cli := &releaseCountingTestClient{testClient: newTestClient(), released: make(map[*pool.Message]int)}
+	remote := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5683}
+	b := New(cli, time.Hour, func(error) {}, nil)
+	clientA := oscore.RequestInfo{Protected: true, RecipientID: []byte("client-a")}
+	clientB := oscore.RequestInfo{Protected: true, RecipientID: []byte("client-b")}
+	token := message.Token{0x01}
+	request := requestWithInfo(t, cli, token, &clientA)
+	defer cli.ReleaseMessage(request)
+	require.NoError(t, request.SetPath("/resource"))
+	block, err := EncodeBlockOption(SZX1024, 1, false)
+	require.NoError(t, err)
+	request.SetOptionUint32(message.Block2, block)
+	identityA := blockProtectionIdentityFor(request)
+	exchangeKey, err := getMessageExchangeKey(request, remote)
+	require.NoError(t, err)
+	exchangeKey = scopeExchangeKeyToIdentity(exchangeKey, identityA)
+
+	secretA := cli.AcquireMessage(t.Context())
+	secretA.SetCode(codes.Content)
+	secretA.SetToken(token)
+	secretA.SetBody(bytes.NewReader(bytes.Repeat([]byte("A"), 2*testBlock1Size)))
+	sendingA := newSendingMessage(secretA)
+	sendingA.identity = identityA
+	entryA := cache.NewElement(sendingA, time.Now().Add(time.Hour), nil)
+	_, loaded := b.sendingMessagesCache.LoadOrStore(exchangeKey, entryA)
+	require.False(t, loaded)
+	_, exists := b.getSendingMessageCode(exchangeKey, identityA)
+	require.True(t, exists, "Handle's identity precheck should see A's entry")
+
+	// Replace A after the precheck but before continueSendingMessage's cache
+	// load, simulating a concurrent cache replacement at the TOCTOU boundary.
+	secretB := cli.AcquireMessage(t.Context())
+	secretB.SetCode(codes.Content)
+	secretB.SetToken(token)
+	secretB.SetBody(bytes.NewReader(bytes.Repeat([]byte("B"), 2*testBlock1Size)))
+	sendingB := newSendingMessage(secretB)
+	requestB := requestWithInfo(t, cli, token, &clientB)
+	sendingB.identity = blockProtectionIdentityFor(requestB)
+	cli.ReleaseMessage(requestB)
+	b.sendingMessagesCache.ReplaceWithFunc(exchangeKey, func(current *cache.Element[*sendingMessage], loaded bool) (*cache.Element[*sendingMessage], bool) {
+		require.True(t, loaded)
+		require.Same(t, entryA, current)
+		return cache.NewElement(sendingB, time.Now().Add(time.Hour), nil), false
+	})
+	cli.ReleaseMessage(secretA)
+	defer func() {
+		b.sendingMessagesCache.Delete(exchangeKey)
+		cli.ReleaseMessage(secretB)
+	}()
+
+	writer := responsewriter.New(cli.AcquireMessage(t.Context()), cli)
+	defer func() { cli.ReleaseMessage(writer.Message()) }()
+	cli.mu.Lock()
+	cli.released[writer.Message()] = 0
+	cli.mu.Unlock()
+	calls := 0
+	var generatedResponse *pool.Message
+	handler := func(w *responsewriter.ResponseWriter[*releaseCountingTestClient], _ *pool.Message) {
+		calls++
+		generatedResponse = w.Message()
+		require.NoError(t, w.SetResponse(codes.Content, message.TextPlain,
+			bytes.NewReader(bytes.Repeat([]byte("A"), 2*testBlock1Size))))
+	}
+	ctx := incomingMessageContext[*releaseCountingTestClient]{
+		maxSZX: SZX1024, maxMessageSize: 64 * 1024, remoteAddr: remote,
+		exchangeKey: exchangeKey, sendingExchangeKey: exchangeKey,
+		identity: identityA, next: handler,
+	}
+	more, element, continued, matched := b.continueSendingMessageOrRegenerate(
+		writer, request, snapshotReceivedMessage(request), ctx, codes.Content,
+	)
+	require.False(t, continued, "identity mismatch should regenerate rather than continue cached response")
+	require.False(t, more)
+	require.Nil(t, element)
+	require.False(t, matched)
+	require.Equal(t, 1, calls, "the request should be serviced by the handler")
+	body, err := writer.Message().ReadBody()
+	require.NoError(t, err)
+	require.Equal(t, bytes.Repeat([]byte("A"), testBlock1Size), body)
+	require.NotEqual(t, bytes.Repeat([]byte("B"), testBlock1Size), body)
+	cli.mu.Lock()
+	releaseCount := cli.released[generatedResponse]
+	cli.mu.Unlock()
+	require.Equal(t, 1, releaseCount,
+		"the collision branch must release the uncached original response exactly once")
+}
+
+func requestWithInfo[C Client](t *testing.T, cli C, token message.Token, info *oscore.RequestInfo) *pool.Message {
 	t.Helper()
 	r := cli.AcquireMessage(t.Context())
 	r.SetCode(codes.GET)
