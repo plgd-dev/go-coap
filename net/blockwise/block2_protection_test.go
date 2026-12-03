@@ -265,7 +265,7 @@ func TestWriteMessageBlock2ContinuationUsesRequestInfoIdentity(t *testing.T) {
 	})
 }
 
-func TestWriteMessageBlock2ContinuationRejectsDifferentRequestInfoIdentity(t *testing.T) {
+func TestWriteMessageBlock2ContinuationRegeneratesForDifferentRequestInfoIdentity(t *testing.T) {
 	r := newBlock1Receiver(t, time.Minute)
 	responseToken := message.Token{0x72}
 	const responseSize = 2 * testBlock1Size
@@ -313,12 +313,11 @@ func TestWriteMessageBlock2ContinuationRejectsDifferentRequestInfoIdentity(t *te
 	})
 }
 
-func TestWriteMessageObserveNotificationDoesNotServeDifferentIdentity(t *testing.T) {
+func TestWriteMessageObserveNotificationIsNotRetainedAsBlock2Transfer(t *testing.T) {
 	r := newBlock1Receiver(t, time.Minute)
 	responseToken := message.Token{0x73}
 	const responseSize = 2 * testBlock1Size
 	clientA := oscore.RequestInfo{Protected: true, RecipientID: []byte("client-a")}
-	clientB := oscore.RequestInfo{Protected: true, RecipientID: []byte("client-b")}
 	notification := r.cc.AcquireMessage(t.Context())
 	defer r.cc.ReleaseMessage(notification)
 	notification.SetCode(codes.Content)
@@ -326,27 +325,53 @@ func TestWriteMessageObserveNotificationDoesNotServeDifferentIdentity(t *testing
 	notification.SetObserve(1)
 	notification.SetContext(oscore.ContextWithRequestInfo(notification.Context(), clientA))
 	notification.SetBody(bytes.NewReader(bytes.Repeat([]byte("A"), responseSize)))
+	var firstBlock *pool.Message
 	require.NoError(t, r.bw.WriteMessage(notification, SZX1024, 64*1024, r.remote,
-		func(*pool.Message) error { return nil }))
-
-	block, err := EncodeBlockOption(SZX1024, 1, false)
+		func(msg *pool.Message) error {
+			firstBlock = msg
+			return nil
+		}))
+	require.NotNil(t, firstBlock)
+	defer r.cc.ReleaseMessage(firstBlock)
+	require.Equal(t, codes.Content, firstBlock.Code())
+	require.True(t, firstBlock.HasOption(message.Block2), "large notification is sent as a Block2 first block")
+	value, err := firstBlock.GetOptionUint32(message.Block2)
 	require.NoError(t, err)
-	handlerCalls := 0
-	continuation := r.getWithRequestInfo(responseToken, &block, &clientB,
-		func(w *responsewriter.ResponseWriter[*testClient], _ *pool.Message) {
-			handlerCalls++
-			require.NoError(t, w.SetResponse(codes.Content, message.TextPlain,
-				bytes.NewReader(bytes.Repeat([]byte("B"), responseSize))))
-		})
-	require.Equal(t, codes.Content, continuation.code)
-	require.Equal(t, bytes.Repeat([]byte("B"), testBlock1Size), continuation.payload,
-		"a continuation for another identity must not receive the Observe notification body")
-	require.Equal(t, 1, handlerCalls)
+	_, num, more, err := DecodeBlockOption(value)
+	require.NoError(t, err)
+	require.Zero(t, num)
+	require.True(t, more)
+
 	exchangeKey, err := getExchangeKey(responseToken, r.remote)
 	require.NoError(t, err)
 	require.Nil(t, r.bw.sendingMessagesCache.Load(scopeExchangeKeyToIdentity(exchangeKey,
 		blockProtectionIdentityFromRequestInfo(clientA))),
-		"ordinary Observe notifications are regenerated rather than retained as Block2 transfers")
+		"WriteMessage Observe notifications must not be retained as Block2 transfers")
+}
+
+func TestGetSendingMessageCodeRejectsMismatchedIdentity(t *testing.T) {
+	cc := newTestClient()
+	bw := New(cc, time.Minute, func(error) {}, nil)
+	clientA := oscore.RequestInfo{Protected: true, RecipientID: []byte("client-a")}
+	clientB := oscore.RequestInfo{Protected: true, RecipientID: []byte("client-b")}
+	requestA := requestWithInfo(t, cc, message.Token{0x74}, &clientA)
+	defer cc.ReleaseMessage(requestA)
+	requestB := requestWithInfo(t, cc, message.Token{0x74}, &clientB)
+	defer cc.ReleaseMessage(requestB)
+	key := uint64(0x1234)
+	stored := cc.AcquireMessage(t.Context())
+	defer cc.ReleaseMessage(stored)
+	stored.SetCode(codes.Content)
+	sending := newSendingMessage(stored)
+	sending.identity = blockProtectionIdentityFor(requestA)
+	_, loaded := bw.sendingMessagesCache.LoadOrStore(key, cache.NewElement(sending, time.Now().Add(time.Minute), nil))
+	require.False(t, loaded)
+	defer bw.sendingMessagesCache.Delete(key)
+
+	_, exists := bw.getSendingMessageCode(key, blockProtectionIdentityFor(requestB))
+	require.False(t, exists, "a different identity must not match the cached sending transfer")
+	_, exists = bw.getSendingMessageCode(key, blockProtectionIdentityFor(requestA))
+	require.True(t, exists, "the owner identity can still match its cached sending transfer")
 }
 
 func TestBlock2RawOSCOREContinuationIgnoresPartialIV(t *testing.T) {
