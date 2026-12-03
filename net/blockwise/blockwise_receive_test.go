@@ -317,6 +317,85 @@ func TestBlockWiseReceiveOverlappingOuterOSCORETransfers(t *testing.T) {
 		r.delivered[1][testBlock1Size:])
 }
 
+func TestBlockWiseReceiveOuterOSCOREFragmentsIgnorePartialIV(t *testing.T) {
+	makeOption := func(senderID string, partialIV byte, idContext []byte, idContextSet bool) []byte {
+		value, err := (oscore.OptionValue{
+			PartialIV: partialIVBytes(partialIV), SenderID: []byte(senderID), SenderIDSet: true,
+			IDContext: idContext, IDContextSet: idContextSet,
+		}).MarshalBinary()
+		require.NoError(t, err)
+		return value
+	}
+
+	tests := []struct {
+		name          string
+		firstOption   []byte
+		nextOption    []byte
+		firstToken    message.Token
+		nextToken     message.Token
+		wantDelivered bool
+	}{
+		{
+			name:          "same identity different Partial IV",
+			firstOption:   makeOption("client", 1, []byte("context"), true),
+			nextOption:    makeOption("client", 2, []byte("context"), true),
+			firstToken:    message.Token{0x71},
+			nextToken:     message.Token{0x72},
+			wantDelivered: true,
+		},
+		{
+			name:        "different Recipient ID",
+			firstOption: makeOption("clientA", 1, []byte("context"), true),
+			nextOption:  makeOption("clientB", 2, []byte("context"), true),
+			firstToken:  message.Token{0x73},
+			nextToken:   message.Token{0x74},
+		},
+		{
+			name:        "different ID Context",
+			firstOption: makeOption("client", 1, []byte("context-a"), true),
+			nextOption:  makeOption("client", 2, []byte("context-b"), true),
+			firstToken:  message.Token{0x75},
+			nextToken:   message.Token{0x76},
+		},
+		{
+			name:        "absent versus empty ID Context",
+			firstOption: makeOption("client", 1, nil, false),
+			nextOption:  makeOption("client", 2, nil, true),
+			firstToken:  message.Token{0x77},
+			nextToken:   message.Token{0x78},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			r := newBlock1Receiver(t, time.Minute)
+			require.Equal(t, codes.Continue,
+				r.sendPostBlockWithOSCOREOption(0, true, test.firstToken, test.firstOption, 0xa0).code)
+			if test.wantDelivered {
+				require.Equal(t, codes.Changed,
+					r.sendPostBlockWithOSCOREOption(1, false, test.nextToken, test.nextOption, 0xa1).code)
+				require.Len(t, r.delivered, 1)
+				require.Equal(t, append(
+					bytes.Repeat([]byte{0xa0}, testBlock1Size),
+					bytes.Repeat([]byte{0xa1}, testBlock1Size)...,
+				), r.delivered[0])
+				return
+			}
+			require.Equal(t, codes.RequestEntityIncomplete,
+				r.sendPostBlockWithOSCOREOption(1, false, test.nextToken, test.nextOption, 0xb1).code)
+			require.Empty(t, r.delivered)
+
+			require.Equal(t, codes.Changed,
+				r.sendPostBlockWithOSCOREOption(1, false, test.firstToken, test.firstOption, 0xa1).code)
+			require.Len(t, r.delivered, 1)
+		})
+	}
+}
+
+func partialIVBytes(value byte) []byte {
+	return []byte{value}
+}
+
 func TestBlockWiseReceiveOversizedForeignBlockPreservesTransfer(t *testing.T) {
 	const limit = 2 * testBlock1Size
 	r := newBlock1Receiver(t, time.Minute)
@@ -358,6 +437,26 @@ func TestBlockWiseReceiveBlock1ChangedTokenDoesNotMatchDifferentOSCOREIdentity(t
 	require.Empty(t, r.delivered, "block from a different identity reached the handler")
 
 	require.Equal(t, codes.Changed, r.sendPostBlockWithIdentity(1, false, message.Token{0x43}, firstIdentity).code)
+	require.Len(t, r.delivered, 1)
+	require.Equal(t, []byte("client-a"), r.identities[0].RecipientID)
+}
+
+func TestBlockWiseReceiveForeignBlockWithDifferentOffsetPreservesTransfer(t *testing.T) {
+	r := newBlock1Receiver(t, time.Minute)
+	tokenA := message.Token{0x49}
+	tokenB := message.Token{0x4a}
+	clientA := oscore.RequestInfo{Protected: true, RecipientID: []byte("client-a")}
+	clientB := oscore.RequestInfo{Protected: true, RecipientID: []byte("client-b")}
+
+	require.Equal(t, codes.Continue, r.sendPostBlockWithIdentity(0, true, tokenA, clientA).code)
+	require.Equal(t, codes.RequestEntityIncomplete,
+		r.sendPostBlockWithIdentity(2, false, tokenB, clientB).code,
+		"a foreign block at a different offset is missing transfer state, not a match for A's guard")
+	require.Empty(t, r.delivered)
+
+	require.Equal(t, codes.Changed,
+		r.sendPostBlockWithIdentity(1, false, message.Token{0x4b}, clientA).code,
+		"the foreign offset must not select, overwrite, or delete A's transfer")
 	require.Len(t, r.delivered, 1)
 	require.Equal(t, []byte("client-a"), r.identities[0].RecipientID)
 }

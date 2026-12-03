@@ -593,7 +593,7 @@ func testConnPost(t *testing.T, numParallel int) {
 	type args struct {
 		path          string
 		contentFormat message.MediaType
-		payload       io.ReadSeeker
+		payload       func() io.ReadSeeker
 		opts          message.Options
 	}
 	tests := []struct {
@@ -609,7 +609,7 @@ func testConnPost(t *testing.T, numParallel int) {
 			args: args{
 				path:          "/a",
 				contentFormat: message.TextPlain,
-				payload:       bytes.NewReader(make([]byte, 7000)),
+				payload:       func() io.ReadSeeker { return bytes.NewReader(make([]byte, 7000)) },
 			},
 			wantCode:          codes.BadRequest,
 			wantContentFormat: &message.TextPlain,
@@ -620,7 +620,7 @@ func testConnPost(t *testing.T, numParallel int) {
 			args: args{
 				path:          "/b",
 				contentFormat: message.TextPlain,
-				payload:       bytes.NewReader([]byte("b-send")),
+				payload:       func() io.ReadSeeker { return bytes.NewReader([]byte("b-send")) },
 			},
 			wantCode:          codes.Content,
 			wantContentFormat: &message.TextPlain,
@@ -631,7 +631,7 @@ func testConnPost(t *testing.T, numParallel int) {
 			args: args{
 				path:          "/c",
 				contentFormat: message.TextPlain,
-				payload:       bytes.NewReader(make([]byte, 21)),
+				payload:       func() io.ReadSeeker { return bytes.NewReader(make([]byte, 21)) },
 			},
 			wantCode: codes.NotFound,
 		},
@@ -701,7 +701,7 @@ func testConnPost(t *testing.T, numParallel int) {
 					defer wgNumParallel.Done()
 					ctx, cancel := context.WithTimeout(context.Background(), time.Second*30)
 					defer cancel()
-					got, err := cc.Post(ctx, tt.args.path, tt.args.contentFormat, tt.args.payload, tt.args.opts...)
+					got, err := cc.Post(ctx, tt.args.path, tt.args.contentFormat, tt.args.payload(), tt.args.opts...)
 					if tt.wantErr {
 						assert.Error(t, err)
 						return
@@ -736,7 +736,7 @@ func testConnPut(t *testing.T, numParallel int) {
 	type args struct {
 		path          string
 		contentFormat message.MediaType
-		payload       io.ReadSeeker
+		payload       func() io.ReadSeeker
 		opts          message.Options
 	}
 	tests := []struct {
@@ -752,7 +752,7 @@ func testConnPut(t *testing.T, numParallel int) {
 			args: args{
 				path:          "/a",
 				contentFormat: message.TextPlain,
-				payload:       bytes.NewReader(make([]byte, 7000)),
+				payload:       func() io.ReadSeeker { return bytes.NewReader(make([]byte, 7000)) },
 			},
 			wantCode:          codes.BadRequest,
 			wantContentFormat: &message.TextPlain,
@@ -763,7 +763,7 @@ func testConnPut(t *testing.T, numParallel int) {
 			args: args{
 				path:          "/b",
 				contentFormat: message.TextPlain,
-				payload:       bytes.NewReader([]byte("b-send")),
+				payload:       func() io.ReadSeeker { return bytes.NewReader([]byte("b-send")) },
 			},
 			wantCode:          codes.Content,
 			wantContentFormat: &message.TextPlain,
@@ -774,7 +774,7 @@ func testConnPut(t *testing.T, numParallel int) {
 			args: args{
 				path:          "/c",
 				contentFormat: message.TextPlain,
-				payload:       bytes.NewReader(make([]byte, 21)),
+				payload:       func() io.ReadSeeker { return bytes.NewReader(make([]byte, 21)) },
 			},
 			wantCode: codes.NotFound,
 		},
@@ -843,7 +843,7 @@ func testConnPut(t *testing.T, numParallel int) {
 					defer wgNumParallel.Done()
 					ctx, cancel := context.WithTimeout(context.Background(), time.Second*30)
 					defer cancel()
-					got, err := cc.Put(ctx, tt.args.path, tt.args.contentFormat, tt.args.payload, tt.args.opts...)
+					got, err := cc.Put(ctx, tt.args.path, tt.args.contentFormat, tt.args.payload(), tt.args.opts...)
 					if tt.wantErr {
 						assert.Error(t, err)
 						return

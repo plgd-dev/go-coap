@@ -39,6 +39,11 @@ var (
 	// requests authenticated under different OSCORE identities.
 	ErrBlock1TransferIdentityMismatch = errors.New("Block1 transfer uses different OSCORE identities")
 
+	// ErrBlock2TransferIdentityMismatch indicates that a Block2 continuation
+	// tried to read a response stored for another OSCORE identity. Handle
+	// regenerates the representation as described in RFC 7959 section 2.4.
+	ErrBlock2TransferIdentityMismatch = errors.New("Block2 transfer uses different OSCORE identities")
+
 	// ErrRequestEntityTooLarge request body exceeds the size limit
 	ErrRequestEntityTooLarge = blocks.ErrRequestEntityTooLarge
 )

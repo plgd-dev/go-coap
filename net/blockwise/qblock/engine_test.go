@@ -525,9 +525,8 @@ func TestQBlock2NegotiatedSZXBodyCopyError(t *testing.T) {
 	request.SetCode(codes.POST)
 	request.SetType(message.Confirmable)
 	request.SetBody(&copyRequestBodySeeker{
-		reader:       bytes.NewReader([]byte("payload")),
-		failSeekCall: 1,
-		seekErr:      errors.New("request body position failed"),
+		reader:  bytes.NewReader([]byte("payload")),
+		readErr: errors.New("request body copy failed"),
 	})
 	value, err := EncodeQBlockOption(SZX32, 0, false)
 	require.NoError(t, err)
@@ -540,7 +539,7 @@ func TestQBlock2NegotiatedSZXBodyCopyError(t *testing.T) {
 		func(*responsewriter.ResponseWriter[*qTestTransport], *pool.Message) {
 			handlerCalled = true
 		})
-	require.ErrorIs(t, err, request.Body().(*copyRequestBodySeeker).seekErr)
+	require.ErrorIs(t, err, request.Body().(*copyRequestBodySeeker).readErr)
 	require.False(t, handlerCalled)
 }
 
@@ -636,6 +635,10 @@ func TestQBlock2ChangedTokenRecoveryRejectsAmbiguousTransfers(t *testing.T) {
 		more bool
 	}{1, false})
 	ambiguous.SetCode(codes.POST)
+	_, keyErr := b.q2ResponseKey(ambiguous, nil, 1, false,
+		qTransferKey(ambiguous, nil, nil, true))
+	require.ErrorIs(t, keyErr, ErrInvalidOptionBlock2,
+		"ambiguous identity-scoped recovery must not select either cached response")
 	ambiguousResponse := responsewriter.New(cc.AcquireMessage(ambiguous.Context()), cc)
 	b.Handle(ambiguousResponse, ambiguous, SZX16, nil, handler)
 	cc.ReleaseMessage(ambiguous)

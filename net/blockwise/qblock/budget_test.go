@@ -183,7 +183,7 @@ func TestQBlockOSCOREReceiveLimitsAndRetransmission(t *testing.T) {
 	require.True(t, hasRequestInfo)
 	require.True(t, requestInfo.Protected)
 	p := q1Parameters{szx: SZX16, bodySize: 32, num: 0, more: true}
-	firstKey := q1TransferKey(request, nil, []byte("tag"))
+	firstKey := qTransferKey(request, nil, []byte("tag"), false)
 	transfer, err := b.q1TransferLocked(request, firstKey, p)
 	require.NoError(t, err)
 	transfer.expires = time.Now().Add(time.Hour)
@@ -193,7 +193,7 @@ func TestQBlockOSCOREReceiveLimitsAndRetransmission(t *testing.T) {
 		Protected:   true,
 		RecipientID: []byte("second"),
 	}))
-	secondKey := q1TransferKey(secondRequest, nil, []byte("tag"))
+	secondKey := qTransferKey(secondRequest, nil, []byte("tag"), false)
 	require.NotEqual(t, firstKey, secondKey, "distinct OSCORE identities must not share a Q-Block1 transfer")
 	originalTransfer, err := b.q1TransferLocked(request, firstKey, p)
 	require.NoError(t, err)

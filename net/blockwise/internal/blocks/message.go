@@ -25,6 +25,9 @@ func CloneMessage(cc Client, r *pool.Message) *pool.Message {
 	req.SetToken(r.Token())
 	req.ResetOptionsTo(r.Options())
 	req.SetType(r.Type())
+	req.SetMessageID(r.MessageID())
+	req.SetControlMessage(r.ControlMessage())
+	req.SetSequence(r.Sequence())
 	return req
 }
 
