@@ -46,6 +46,11 @@ Set `ContextConfig.HKDFHash` to the same `crypto.SHA256`, `crypto.SHA384` or
 RFC 8613 default. Other hashes are rejected with `ErrUnsupportedHKDFHash`.
 SHAKE256, which EDHOC cipher suite 25 uses, is not supported.
 
+As part of the added algorithm support, `ErrPlaintextTooLarge` now describes
+an exceedance of the selected AEAD plaintext limit, rather than only an
+"AES-CCM limit". Existing code should compare the exported error with
+`errors.Is`; the human-readable string changed.
+
 Algorithms with a 256-bit key and a 128-bit tag (3, 24, 31 and 33) are the
 strongest supported choices against generic quantum search over the symmetric
 key: Grover's algorithm is commonly estimated to reduce a 256-bit key's
@@ -420,6 +425,12 @@ requirements that prevent nonce reuse. For durable deployments, configure a
 persists a unique value before returning it. Coordinate reservations across all
 processes and `Context` instances that share a sender key. A reserved value
 remains consumed even if protection or transmission later fails.
+
+Nonce reuse is particularly severe for AES-GCM and ChaCha20-Poly1305: AES-GCM
+nonce reuse can expose authentication-key information and enable forgery,
+while both designs can undermine confidentiality and should never reuse
+`(key, nonce)` pairs. AES-CCM also requires nonce uniqueness. Never treat
+`UnsafeVolatileSenderSequence: true` as suitable for production restart behavior.
 
 The file store reserves sender values in windows, so file locking prevents
 reuse but does not guarantee that independently active stores transmit in

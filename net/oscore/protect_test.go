@@ -2,6 +2,7 @@ package oscore
 
 import (
 	"bytes"
+	"crypto"
 	"errors"
 	"sync"
 	"testing"
@@ -36,6 +37,77 @@ func pairedContexts(t *testing.T, clientSequence, serverSequence uint64) (*Conte
 		t.Fatal(err)
 	}
 	return client, server
+}
+
+func TestUnprotectRequestRejectsAlgorithmAndHKDFMismatchWithoutAdvancingReplay(t *testing.T) {
+	masterSecret := mustHex(t, "0102030405060708090a0b0c0d0e0f10")
+	for _, tt := range []struct {
+		name         string
+		clientAlgo   AEADAlgorithm
+		clientHash   crypto.Hash
+		mismatchAlgo AEADAlgorithm
+		mismatchHash crypto.Hash
+	}{
+		{
+			name:         "algorithm",
+			clientAlgo:   AEADAlgorithmA128GCM,
+			mismatchAlgo: AEADAlgorithmChaCha20Poly1305,
+		},
+		{
+			name:         "HKDF hash",
+			clientAlgo:   AEADAlgorithmA128GCM,
+			clientHash:   crypto.SHA256,
+			mismatchHash: crypto.SHA384,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			newContext := func(algo AEADAlgorithm, hash crypto.Hash, senderID, recipientID []byte) *Context {
+				t.Helper()
+				context, err := NewContext(ContextConfig{
+					UnsafeVolatileSenderSequence: true,
+					AcceptReplayStateLoss:        true,
+					Algorithm:                    algo,
+					HKDFHash:                     hash,
+					MasterSecret:                 masterSecret,
+					SenderID:                     senderID,
+					RecipientID:                  recipientID,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return context
+			}
+
+			client := newContext(tt.clientAlgo, tt.clientHash, []byte{0}, []byte{1})
+			protected, _, err := client.ProtectRequest(message.Message{Code: codes.GET})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			mismatchAlgo := tt.clientAlgo
+			if tt.mismatchAlgo != 0 {
+				mismatchAlgo = tt.mismatchAlgo
+			}
+			mismatchHash := tt.clientHash
+			if tt.mismatchHash != 0 {
+				mismatchHash = tt.mismatchHash
+			}
+			mismatchServer := newContext(mismatchAlgo, mismatchHash, []byte{1}, []byte{0})
+			if _, _, err := mismatchServer.UnprotectRequest(protected); err == nil {
+				t.Fatal("request with mismatched algorithm or HKDF hash was accepted")
+			}
+
+			receiver := newContext(tt.clientAlgo, tt.clientHash, []byte{1}, []byte{0})
+			sender := newContext(tt.clientAlgo, tt.clientHash, []byte{0}, []byte{1})
+			validProtected, _, err := sender.ProtectRequest(message.Message{Code: codes.GET})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, _, err := receiver.UnprotectRequest(validProtected); err != nil {
+				t.Fatalf("valid request after failed mismatch: %v", err)
+			}
+		})
+	}
 }
 
 func TestProtectRequestAndResponse(t *testing.T) {

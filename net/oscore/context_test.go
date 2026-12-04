@@ -442,6 +442,20 @@ func TestNewContextLimitsIDsToAlgorithmNonce(t *testing.T) {
 		if _, err := newContext([]byte{}, tooLong); !errors.Is(err, ErrInvalidContext) {
 			t.Fatalf("algorithm %d with %d-byte recipient ID error = %v, want ErrInvalidContext", tt.algorithm, tt.maxID+1, err)
 		}
+		if tt.maxID < maxIdentifierSize {
+			kid := bytes.Repeat([]byte{3}, maxIdentifierSize)
+			encoded, err := (OptionValue{PartialIV: []byte{0}, SenderID: kid, SenderIDSet: true}).MarshalBinary()
+			if err != nil {
+				t.Fatalf("algorithm %d encode 7-byte KID: %v", tt.algorithm, err)
+			}
+			decoded, _, err := parseOSCOREOuter(message.Options{{ID: message.OSCORE, Value: encoded}})
+			if err != nil {
+				t.Fatalf("algorithm %d decode 7-byte KID: %v", tt.algorithm, err)
+			}
+			if _, err := context.nonce(decoded.PartialIV, kid); err == nil {
+				t.Fatalf("algorithm %d accepted 7-byte KID despite %d-byte limit", tt.algorithm, tt.maxID)
+			}
+		}
 	}
 }
 
