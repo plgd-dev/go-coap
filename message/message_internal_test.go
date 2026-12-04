@@ -71,3 +71,18 @@ func TestMessageIsPing(t *testing.T) {
 		})
 	}
 }
+
+func TestMessageStringEscapesURIOptions(t *testing.T) {
+	msg := &Message{
+		Code:      codes.GET,
+		Type:      -1,
+		MessageID: -1,
+		Options: Options{
+			{ID: URIPath, Value: []byte("safe\r\n\x1b")},
+			{ID: URIQuery, Value: []byte("filter=x\r\n\x1b")},
+			{ID: URIQuery, Value: append([]byte("invalid="), 0xff)},
+		},
+	}
+
+	require.Equal(t, `Code: GET, Token: , Path: "/safe\r\n\x1b", Queries: ["filter=x\r\n\x1b" "invalid=\xff"]`, msg.String())
+}

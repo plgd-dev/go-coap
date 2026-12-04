@@ -27,7 +27,7 @@ func (r *Message) String() string {
 	buf := fmt.Sprintf("Code: %v, Token: %v", r.Code, r.Token)
 	path, err := r.Options.Path()
 	if err == nil {
-		buf = fmt.Sprintf("%s, Path: %v", buf, path)
+		buf = fmt.Sprintf("%s, Path: %q", buf, path)
 	}
 	cf, err := r.Options.ContentFormat()
 	if err == nil {
@@ -35,7 +35,7 @@ func (r *Message) String() string {
 	}
 	queries, err := r.Options.Queries()
 	if err == nil {
-		buf = fmt.Sprintf("%s, Queries: %+v", buf, queries)
+		buf = fmt.Sprintf("%s, Queries: %q", buf, queries)
 	}
 	if ValidateType(r.Type) {
 		buf = fmt.Sprintf("%s, Type: %v", buf, r.Type)

@@ -50,7 +50,7 @@ func periodicTransmitter(cc mux.Conn, token []byte) {
 func main() {
 	log.Fatal(coap.ListenAndServe("udp", ":5688",
 		mux.HandlerFunc(func(w mux.ResponseWriter, r *mux.Message) {
-			log.Printf("Got message path=%v: %+v from %v", getPath(r.Options()), r, w.Conn().RemoteAddr())
+			log.Printf("Got message path=%q: %+v from %v", getPath(r.Options()), r, w.Conn().RemoteAddr())
 			obs, err := r.Options().Observe()
 			switch {
 			case r.Code() == codes.GET && err == nil && obs == 0:
