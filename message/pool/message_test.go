@@ -289,6 +289,21 @@ func TestMessageSetPathValidLength(t *testing.T) {
 	}
 }
 
+func TestMessageStringOptionsRejectOverlongURIPath(t *testing.T) {
+	msg := pool.NewMessage(context.Background())
+	require.NoError(t, msg.SetOptionString(message.URIPath, "original"))
+	originalOptions := append(message.Options(nil), msg.Options()...)
+	overlongPath := strings.Repeat("x", maxURIPathLen+1)
+
+	err := msg.SetOptionString(message.URIPath, overlongPath)
+	require.ErrorIs(t, err, message.ErrInvalidValueLength)
+	require.Equal(t, originalOptions, msg.Options())
+
+	err = msg.AddOptionString(message.URIPath, overlongPath)
+	require.ErrorIs(t, err, message.ErrInvalidValueLength)
+	require.Equal(t, originalOptions, msg.Options())
+}
+
 func TestMessageMustSetPath(t *testing.T) {
 	type args struct {
 		p string
@@ -361,7 +376,7 @@ func TestMessageAddQuery(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			msg := pool.NewMessage(context.Background())
 			for _, q := range tt.args.queries {
-				msg.AddQuery(q)
+				require.NoError(t, msg.AddQuery(q))
 			}
 			queries, err := msg.Queries()
 			if tt.wantErr {
@@ -591,8 +606,8 @@ func TestMessageClone(t *testing.T) {
 	original.SetType(message.Confirmable)
 	err := original.SetPath("/test")
 	require.NoError(t, err)
-	original.AddQuery("q1")
-	original.AddQuery("q2")
+	require.NoError(t, original.AddQuery("q1"))
+	require.NoError(t, original.AddQuery("q2"))
 	original.SetBody(bytes.NewReader([]byte("test body")))
 
 	cloned := pool.NewMessage(original.Context())
@@ -659,7 +674,7 @@ func TestUnmarshalMessageWithMultipleOptions(t *testing.T) {
 
 func TestUnmarshalMessageWithZeroOptionCapacity(t *testing.T) {
 	req := pool.NewMessage(context.Background())
-	req.AddOptionString(message.URIPath, "resource")
+	require.NoError(t, req.AddOptionString(message.URIPath, "resource"))
 	data, err := req.MarshalWithEncoder(coder.DefaultCoder)
 	require.NoError(t, err)
 
@@ -698,8 +713,8 @@ func TestMessageResetReleasesOptions(t *testing.T) {
 
 func TestSetMessagePreservesAliasedOptions(t *testing.T) {
 	msg := pool.NewMessage(context.Background())
-	msg.AddOptionString(message.URIPath, "resource")
-	msg.AddOptionString(message.URIQuery, "key=value")
+	require.NoError(t, msg.AddOptionString(message.URIPath, "resource"))
+	require.NoError(t, msg.AddOptionString(message.URIQuery, "key=value"))
 	options := msg.Options()
 	want := append(message.Options(nil), options...)
 
