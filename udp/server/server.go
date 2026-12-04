@@ -31,7 +31,7 @@ type Server struct {
 	doneCtx           context.Context
 	ctx               context.Context
 	multicastRequests *client.RequestsMap
-	multicastHandler  *coapSync.Map[uint64, HandlerFunc]
+	multicastHandler  *coapSync.Map[uint64, *multicastResponseHandler]
 	serverStartedChan chan struct{}
 	doneCancel        context.CancelFunc
 	cancel            context.CancelFunc
@@ -127,7 +127,7 @@ func New(opt ...Option) *Server {
 	return &Server{
 		ctx:               ctx,
 		cancel:            cancel,
-		multicastHandler:  coapSync.NewMap[uint64, HandlerFunc](),
+		multicastHandler:  coapSync.NewMap[uint64, *multicastResponseHandler](),
 		multicastRequests: coapSync.NewMap[uint64, *pool.Message](),
 		serverStartedChan: serverStartedChan,
 		doneCtx:           doneCtx,
@@ -840,8 +840,7 @@ func (s *Server) getOrCreateConn(udpConn *coapNet.UDPConn, raddr, laddr *net.UDP
 		if !ok {
 			return false
 		}
-		h(w, r)
-		return true
+		return h.handle(w, r)
 	}
 	cfg.BlockwiseSZX = s.cfg.BlockwiseSZX
 	cfg.Errors = s.cfg.Errors
