@@ -191,6 +191,10 @@ func (b *Engine[C]) q2ResponseKey(r *pool.Message, remoteAddr net.Addr, num int6
 	b.q2SendMu.Lock()
 	defer b.q2SendMu.Unlock()
 	newRequest := isQ2NewRequest(r, num)
+	freshBodyRequest := num == 0 && more && !r.HasOption(message.RequestTag) && qBodyMethod(r.Code())
+	if freshBodyRequest {
+		newRequest = true
+	}
 	if newRequest {
 		if transfer := b.q2Senders[key]; transfer != nil &&
 			transfer.hasRequestMessageID && transfer.mode == r.Type() &&
@@ -230,7 +234,7 @@ func shouldFindQ2Response(r *pool.Message, num int64, more, newRequest, hasSende
 	if hasSender || newRequest {
 		return false
 	}
-	return num != 0 || !more || r.HasOption(message.RequestTag) || r.Code() != codes.GET
+	return num != 0 || !more || r.HasOption(message.RequestTag)
 }
 
 func (b *Engine[C]) findQ2ResponseLocked(identity string) (string, error) {

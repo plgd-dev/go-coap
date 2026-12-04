@@ -662,6 +662,36 @@ func TestQBlock2ChangedTokenRecoveryRejectsAmbiguousTransfers(t *testing.T) {
 	require.Equal(t, 2, calls, "recovery must not invoke the handler")
 }
 
+func TestQBlock2FirstBlockBodyRequestDoesNotReuseCachedResponse(t *testing.T) {
+	cc := &qTestTransport{testClient: newTestClient(), jobs: make(map[string]qBlockTestJob)}
+	b := New(cc, nil)
+	defer b.CloseQBlockTransfers()
+
+	request := qTestRequest(t, "fresh-post", struct {
+		num  int64
+		more bool
+	}{0, true})
+	request.SetCode(codes.POST)
+	request.SetBody(bytes.NewReader([]byte("new")))
+
+	key := q2TransferKey(request, nil)
+	b.q2SendMu.Lock()
+	b.q2Senders[key] = &q2SendTransfer{
+		message: pool.NewMessage(context.Background()),
+		expires: time.Now().Add(time.Minute),
+		size:    1, identity: qTransferKey(request, nil, nil, true),
+		mode: request.Type(), sentThrough: -1,
+	}
+	b.q2SendMu.Unlock()
+
+	resolved, err := b.q2ResponseKey(request, nil, 0, true,
+		qTransferKey(request, nil, nil, true))
+	require.NoError(t, err)
+	require.Equal(t, key, resolved)
+	require.Nil(t, b.q2Senders[key], "fresh body first block must remove the cached response")
+	cc.ReleaseMessage(request)
+}
+
 func TestQBlock2ConcurrentNewRequestsKeepSeparateSenders(t *testing.T) {
 	cc := &qTestTransport{testClient: newTestClient(), jobs: make(map[string]qBlockTestJob)}
 	b := New(cc, func(error) {})
