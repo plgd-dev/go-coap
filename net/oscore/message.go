@@ -193,6 +193,11 @@ func DecodeInner(plaintext []byte) (message.Message, error) {
 		return message.Message{}, err
 	}
 	if len(split.Outer) != 0 {
+		for _, option := range split.Outer {
+			if option.ID == message.EDHOC {
+				return message.Message{}, ErrUnprocessedEDHOCOption
+			}
+		}
 		return message.Message{}, fmt.Errorf("%w: plaintext contains Class U option", ErrInvalidInnerMessage)
 	}
 	return decoded, nil

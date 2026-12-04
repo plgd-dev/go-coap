@@ -168,19 +168,23 @@ type OutgoingContextSelector func(request message.Message, contexts []*Context) 
 
 // IncomingRequestHook runs for each incoming OSCORE-protected request whose
 // OSCORE option and outer options are valid and whose OSCORE option carries a
-// KID, with or without the EDHOC option,
-// before the Processor looks up its security context. It allows a mechanism
-// such as the RFC 9668 EDHOC + OSCORE request to establish the context from
-// data carried in the request itself, by adding it with processor.AddContext.
-// The hook must be safe for concurrent use. A panic in the hook is not
-// recovered.
+// KID, with or without the EDHOC option, before the Processor looks up its
+// security context. The Processor does not implement RFC 9668 EDHOC processing.
+// For a combined request, the hook must validate COMB_PAYLOAD; use the OSCORE
+// KID to identify the EDHOC connection identifier; extract, authenticate, and
+// process message_3; derive and add the OSCORE context; extract the OSCORE
+// ciphertext; and return the reconstructed CoAP request with message_3 and
+// the EDHOC option removed. The hook must be safe for concurrent use. A panic
+// in the hook is not recovered.
 //
 // The hook runs before the OSCORE replay and integrity checks, so it must
-// itself reject replayed data it acts on, such as a repeated EDHOC message_3.
+// itself reject replayed data it acts on, such as a repeated EDHOC message_3,
+// enforce the negotiated application profile, and not add a context until
+// EDHOC authentication succeeds.
 // A context the hook adds stays in the Processor when the later OSCORE
 // processing fails, as RFC 9668 Section 3.3.1 keeps the context established
-// before the request is decrypted; the hook owner removes such contexts with
-// RemoveContext.
+// before the request is decrypted; the hook owner expires or removes such
+// contexts with RemoveContext when appropriate.
 //
 // The hook returns the request to unprotect. Only the returned Options and
 // Payload are used: the options passed in are a copy owned by the hook, while

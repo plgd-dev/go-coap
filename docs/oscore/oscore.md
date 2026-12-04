@@ -127,23 +127,61 @@ by the hook, while the token and payload share memory with the caller and must
 not be modified in place. The context is then looked up by the returned
 request's OSCORE option. The hook runs for every request whose OSCORE option and
 outer options are valid and whose OSCORE option carries a KID, whether or not
-it carries the EDHOC option, and must be safe for concurrent use; a panic in
-the hook is not recovered. Hook errors
-are returned from `ProcessIncomingRequest` and classified by
-`ProcessingErrorCode`; `ErrInvalidContext` and `ErrInvalidReplayState`, such as
-from `AddContext`, are treated as internal processing errors.
+it carries the EDHOC option. This is before authentication: a peer can invoke
+the hook with an unauthenticated request and arbitrary payload. An
+EDHOC-specific hook should return immediately when EDHOC is absent and bound
+the work it performs on untrusted input. Hooks must be safe for concurrent
+use; a panic in the hook is not recovered. `AddContext` rejects a context whose
+recipient ID and ID Context already exist; it does not replace the existing
+context. Hook errors are returned from `ProcessIncomingRequest` and classified
+by `ProcessingErrorCode`; `ErrInvalidContext` and `ErrInvalidReplayState`, such
+as from `AddContext`, are treated as internal processing errors.
 
 The hook runs before the OSCORE replay and integrity checks, so replay
 protection for the data it acts on, such as EDHOC message_3, is the hook's
 job. A context the hook adds stays in the Processor when the later OSCORE
 processing fails: RFC 9668 Section 3.3.1 establishes the context before the
 request is decrypted and applies only the RFC 8613 error handling when
-decryption fails. The hook owner removes such contexts with `RemoveContext`.
+decryption fails. The hook owner is responsible for expiring or removing such
+contexts with `RemoveContext` if they are no longer useful.
+
+The Processor provides the hook point, not an RFC 9668 EDHOC implementation.
+For a combined request, the hook implementer must perform the RFC 9668
+Section 3.3.1 processing, in particular:
+
+1. Validate and parse the `COMB_PAYLOAD` structure. Reject malformed payloads
+   with the required 4.00 Bad Request behavior.
+2. Use the OSCORE option's KID to identify the EDHOC connection identifier
+   (`C_R`) according to the negotiated profile.
+3. Extract `message_3`, authenticate and process it, and enforce freshness and
+   one-time processing. Reject profiles that require `message_4` when the
+   combined exchange does not support it.
+4. On successful EDHOC authentication, derive the OSCORE context and add it
+   using `AddContext`. Do not add a context for unauthenticated EDHOC input.
+5. Extract the OSCORE ciphertext and return the reconstructed CoAP request for
+   normal OSCORE processing: remove the EDHOC option, remove `message_3` from
+   the payload, and preserve the OSCORE option and remaining request fields.
+
+The hook API returns an error, not a response: transports can map that error
+to a generic OSCORE processing-error response, but cannot use the hook to send
+the RFC 9668 EDHOC error message (code 1, with
+`application/edhoc+cbor-seq`, unprotected). Applications requiring that
+protocol-specific error response must provide that response path separately;
+the generic hook-error mapping does not satisfy this EDHOC requirement.
+
+For incoming requests using UDP Outer Blockwise, the server reassembles the
+outer blocks before OSCORE processing. The hook therefore receives the
+reassembled combined payload once, with message_3 and the OSCORE ciphertext
+together.
 
 The EDHOC option (21) is Class U. A protected request that carries it more than
 once, or still carries it after the hook, fails with
 `ErrUnprocessedEDHOCOption`, which `ProcessingErrorCode` maps to 4.02 Bad
-Option. With a hook and a plaintext policy other than `PlaintextOnly`, a request
+Option. The same 4.02 response applies if EDHOC is incorrectly encoded as an
+inner option in the encrypted request. A non-empty EDHOC option value is
+retained by option decoding, so a hook must ignore its contents as required by
+RFC 9668.
+With a hook and a plaintext policy other than `PlaintextOnly`, a request
 that carries it without the OSCORE option fails with `ErrEDHOCWithoutOSCORE`
 (4.00 Bad Request). TCP and, for Confirmable requests, UDP send that response
 under `PlaintextAllowed`, and under `PlaintextDisabled` only when OSCORE error

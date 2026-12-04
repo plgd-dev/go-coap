@@ -483,6 +483,25 @@ func TestUnmarshalIllegalLengthOptions(t *testing.T) {
 	require.Equal(t, Options{{ID: IfNoneMatch, Value: []byte{0x00}}}, options)
 }
 
+func TestUnmarshalEDHOCIgnoresNonEmptyValue(t *testing.T) {
+	defsWithEDHOC := make(map[OptionID]OptionDef, len(CoapOptionDefs)+1)
+	for id, def := range CoapOptionDefs {
+		defsWithEDHOC[id] = def
+	}
+	defsWithEDHOC[EDHOC] = OptionDef{ValueFormat: ValueEmpty}
+
+	for _, defs := range []map[OptionID]OptionDef{CoapOptionDefs, defsWithEDHOC} {
+		encoded := make([]byte, 8)
+		n, err := (Options{{ID: EDHOC, Value: []byte{0x01, 0x02}}}).Marshal(encoded)
+		require.NoError(t, err)
+
+		decoded := make(Options, 0, 1)
+		_, err = decoded.Unmarshal(encoded[:n], defs)
+		require.NoError(t, err)
+		require.Equal(t, Options{{ID: EDHOC, Value: []byte{0x01, 0x02}}}, decoded)
+	}
+}
+
 func TestUnmarshalRetainsMalformedHopLimit(t *testing.T) {
 	data := []byte{0xD2, 0x03, 1, 1}
 	options := make(Options, 0, 1)

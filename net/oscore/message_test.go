@@ -297,6 +297,22 @@ func TestDecodeInnerRejectsOuterOptionsAndEmptyPayloadMarker(t *testing.T) {
 	}
 }
 
+func TestDecodeInnerRejectsEDHOCAsUnprocessedCriticalOption(t *testing.T) {
+	for _, plaintext := range [][]byte{
+		{byte(codes.GET), 0xd0, 0x08},       // one empty EDHOC option
+		{byte(codes.GET), 0xd1, 0x08, 1},    // EDHOC with a value is still ignored, not malformed
+		{byte(codes.GET), 0xd0, 0x08, 0x00}, // repeated EDHOC option
+	} {
+		_, err := DecodeInner(plaintext)
+		if !errors.Is(err, ErrUnprocessedEDHOCOption) {
+			t.Errorf("DecodeInner(%x) error = %v, want ErrUnprocessedEDHOCOption", plaintext, err)
+		}
+		if got := ProcessingErrorCode(err); got != codes.BadOption {
+			t.Errorf("ProcessingErrorCode(%v) = %v, want %v", err, got, codes.BadOption)
+		}
+	}
+}
+
 func TestBuildAADRejectsNonIntegrityProtectedOptions(t *testing.T) {
 	_, err := BuildAAD(nil, nil, message.Options{{ID: message.URIPath, Value: []byte("private")}})
 	if err == nil {
