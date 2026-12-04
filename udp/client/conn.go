@@ -1357,7 +1357,9 @@ func (cc *Conn) Run() error {
 }
 
 // AddOnClose calls f when connection processing ends. If shutdown has already
-// started, f is called immediately.
+// started, f is called immediately. For UDP server connections, callbacks
+// registered before shutdown run asynchronously so they cannot block the
+// server's shared read and periodic loops.
 func (cc *Conn) AddOnClose(f EventFunc) {
 	cc.session.AddOnClose(f)
 }

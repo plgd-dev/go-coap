@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"net"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -50,6 +51,9 @@ func TestGetConnReplacesInactiveConnection(t *testing.T) {
 	require.True(t, created)
 	monitor.close.Store(true)
 	next, created, err := server.getConn(listener, remote, local, true)
+	require.ErrorIs(t, err, errConnectionClosing)
+	<-getClose(first)()
+	next, created, err = server.getConn(listener, remote, local, true)
 	require.NoError(t, err)
 	require.True(t, created)
 	require.NotSame(t, first, next)
@@ -57,6 +61,93 @@ func TestGetConnReplacesInactiveConnection(t *testing.T) {
 	require.Zero(t, monitor.notices.Load(), "closed connections must not be refreshed")
 	require.NoError(t, next.Context().Err())
 	getClose(next)()
+}
+
+func TestGetConnWaitsForOnCloseBeforeReplacement(t *testing.T) {
+	server := New()
+	defer server.Stop()
+	listener, err := coapNet.NewListenUDP("udp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer listener.Close()
+	remote := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 12345}
+	local := listener.LocalAddr().(*net.UDPAddr)
+	first, created, err := server.getConn(listener, remote, local, true)
+	require.NoError(t, err)
+	require.True(t, created)
+
+	onCloseStarted := make(chan struct{})
+	releaseOnClose := make(chan struct{})
+	onCloseFinished := make(chan struct{})
+	var releaseOnce sync.Once
+	defer func() { releaseOnce.Do(func() { close(releaseOnClose) }) }()
+	first.AddOnClose(func() {
+		close(onCloseStarted)
+		<-releaseOnClose
+		close(onCloseFinished)
+	})
+	require.NoError(t, first.Close())
+
+	got, created, err := server.getConn(listener, remote, local, true)
+	require.ErrorIs(t, err, errConnectionClosing)
+	require.Nil(t, got)
+	require.False(t, created)
+	<-onCloseStarted
+	closeDone := getClose(first)()
+
+	otherRemote := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 12346}
+	otherConn, created, err := server.getConn(listener, otherRemote, local, true)
+	require.NoError(t, err)
+	require.True(t, created)
+	<-getClose(otherConn)()
+
+	releaseOnce.Do(func() { close(releaseOnClose) })
+	<-onCloseFinished
+	<-closeDone
+	got, created, err = server.getConn(listener, remote, local, true)
+	require.NoError(t, err)
+	require.True(t, created)
+	require.NotSame(t, first, got)
+	<-getClose(got)()
+}
+
+func TestServerStopWaitsForOnCloseCallbacks(t *testing.T) {
+	server := New()
+	listener, err := coapNet.NewListenUDP("udp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer listener.Close()
+	remote := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 12345}
+	local := listener.LocalAddr().(*net.UDPAddr)
+	cc, created, err := server.getConn(listener, remote, local, true)
+	require.NoError(t, err)
+	require.True(t, created)
+
+	onCloseStarted := make(chan struct{})
+	releaseOnClose := make(chan struct{})
+	var releaseOnce sync.Once
+	defer func() { releaseOnce.Do(func() { close(releaseOnClose) }) }()
+	cc.AddOnClose(func() {
+		close(onCloseStarted)
+		<-releaseOnClose
+	})
+
+	stopped := make(chan struct{})
+	go func() {
+		server.Stop()
+		close(stopped)
+	}()
+	<-onCloseStarted
+	select {
+	case <-stopped:
+		t.Fatal("Stop returned before OnClose callbacks completed")
+	case <-time.After(25 * time.Millisecond):
+	}
+
+	releaseOnce.Do(func() { close(releaseOnClose) })
+	select {
+	case <-stopped:
+	case <-time.After(time.Second):
+		t.Fatal("Stop did not return after OnClose callbacks completed")
+	}
 }
 
 func TestGetConnOnlyChecksInactivity(t *testing.T) {

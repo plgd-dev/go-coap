@@ -34,6 +34,7 @@ type Server struct {
 
 	connsMutex             sync.Mutex
 	conns                  map[string]*client.Conn
+	closingConns           map[string]chan struct{}
 	messageIDs             *endpointMessageIDs
 	nextMIDOverflowWarning time.Time
 
@@ -41,6 +42,17 @@ type Server struct {
 	listen      *coapNet.UDPConn
 
 	cfg *Config
+}
+
+// Caller holds connsMutex.
+func (s *Server) findClosingConn(key string, raddr, laddr *net.UDPAddr) <-chan struct{} {
+	if done := s.closingConns[key]; done != nil {
+		return done
+	}
+	if localAddrCanFallbackToWildcard(laddr) {
+		return s.closingConns[getConnKey(raddr, toWildcardLocalAddr(laddr))]
+	}
+	return nil
 }
 
 // A Option sets options such as credentials, codec and keepalive parameters, etc.
@@ -98,6 +110,7 @@ func New(opt ...Option) *Server {
 		doneCtx:           doneCtx,
 		doneCancel:        doneCancel,
 		conns:             make(map[string]*client.Conn),
+		closingConns:      make(map[string]chan struct{}),
 		messageIDs:        newEndpointMessageIDs(cfg.EndpointMessageIDCache.MaxEntries, cfg.EndpointMessageIDCache.Unlimited),
 
 		cfg: &cfg,
@@ -329,6 +342,9 @@ func (s *Server) validateConfig() error {
 }
 
 func (s *Server) reportGetConnError(addr *net.UDPAddr, err error) {
+	if errors.Is(err, errConnectionClosing) {
+		return
+	}
 	if !errors.Is(err, ErrEndpointMessageIDsFull) || s.shouldReportMIDOverflow(time.Now()) {
 		s.cfg.Errors(fmt.Errorf("%v: cannot get client connection: %w", addr, err))
 	}
@@ -393,7 +409,7 @@ func (s *Server) closeSessions() {
 	for _, cc := range conns {
 		s.closeConnection(cc)
 		if closeFn := getClose(cc); closeFn != nil {
-			closeFn()
+			<-closeFn()
 		}
 	}
 }
@@ -412,6 +428,8 @@ func (s *Server) conn() *coapNet.UDPConn {
 }
 
 const closeKey = "gocoapCloseConnection"
+
+var errConnectionClosing = errors.New("connection is closing")
 
 func (s *Server) getConns() []*client.Conn {
 	s.connsMutex.Lock()
@@ -437,12 +455,12 @@ func (s *Server) handleInactivityMonitors(now time.Time) {
 	}
 }
 
-func getClose(cc *client.Conn) func() {
+func getClose(cc *client.Conn) func() <-chan struct{} {
 	v := cc.Context().Value(closeKey)
 	if v == nil {
 		return nil
 	}
-	closeFn, ok := v.(func())
+	closeFn, ok := v.(func() <-chan struct{})
 	if !ok {
 		panic(fmt.Errorf("invalid type(%T) of context value for key %s", v, closeKey))
 	}
@@ -572,6 +590,9 @@ func (s *Server) getOrCreateConn(udpConn *coapNet.UDPConn, raddr, laddr *net.UDP
 	if cc != nil {
 		return cc, false, nil
 	}
+	if s.findClosingConn(key, raddr, laddr) != nil {
+		return nil, false, errConnectionClosing
+	}
 
 	endpoint := getEndpointKey(raddr)
 	counter, tracked, warn, err := s.acquireEndpointMessageID(endpoint)
@@ -629,11 +650,27 @@ func (s *Server) getOrCreateConn(udpConn *coapNet.UDPConn, raddr, laddr *net.UDP
 		client.WithBlockWise(createBlockWise),
 		client.WithMessageIDCounter(counter),
 	)
-	cc.SetContextValue(closeKey, func() {
-		if err := session.Close(); err != nil {
-			s.cfg.Errors(fmt.Errorf("cannot close session: %w", err))
-		}
-		session.shutdown()
+	closeDone := make(chan struct{})
+	var closeOnce sync.Once
+	cc.SetContextValue(closeKey, func() <-chan struct{} {
+		closeOnce.Do(func() {
+			s.connsMutex.Lock()
+			s.closingConns[key] = closeDone
+			s.connsMutex.Unlock()
+			if err := session.Close(); err != nil {
+				s.cfg.Errors(fmt.Errorf("cannot close session: %w", err))
+			}
+			go func() {
+				session.shutdown()
+				s.connsMutex.Lock()
+				if s.closingConns[key] == closeDone {
+					delete(s.closingConns, key)
+				}
+				s.connsMutex.Unlock()
+				close(closeDone)
+			}()
+		})
+		return closeDone
 	})
 	cc.AddOnClose(func() {
 		s.connsMutex.Lock()
@@ -686,7 +723,14 @@ func (s *Server) getConn(l *coapNet.UDPConn, raddr *net.UDPAddr, laddr *net.UDPA
 	if cc.Context().Err() != nil {
 		// connection is closed so we need to create new one
 		if closeFn := getClose(cc); closeFn != nil {
-			closeFn()
+			select {
+			case <-closeFn():
+				if firstTime {
+					return s.getConn(l, raddr, laddr, false)
+				}
+			default:
+				return nil, false, errConnectionClosing
+			}
 		}
 		if firstTime {
 			return s.getConn(l, raddr, laddr, false)

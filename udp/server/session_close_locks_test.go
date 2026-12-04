@@ -155,5 +155,5 @@ func TestInactivityCloseWaitsForWritesWithoutHoldingConnectionMutex(t *testing.T
 		t.Fatal("inactivity monitor did not finish after the write drained")
 	}
 	require.ErrorIs(t, cc.Context().Err(), context.Canceled)
-	getClose(cc)()
+	<-getClose(cc)()
 }

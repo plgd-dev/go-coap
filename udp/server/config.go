@@ -20,7 +20,8 @@ type HandlerFunc = func(*responsewriter.ResponseWriter[*udpClient.Conn], *pool.M
 
 type ErrorFunc = func(error)
 
-// OnNewConnFunc is the callback for new connections.
+// OnNewConnFunc is the callback for new connections. For UDP servers it runs
+// in the datagram read loop and must not wait for messages from the server.
 type OnNewConnFunc = func(cc *udpClient.Conn)
 
 type GetMIDFunc = func() int32

@@ -25,7 +25,7 @@ func TestMalformedResetWithDisabledWriteTimeout(t *testing.T) {
 	cc, created, err := s.getConn(listener, peer.LocalAddr().(*net.UDPAddr), listener.LocalAddr().(*net.UDPAddr), true)
 	require.NoError(t, err)
 	require.True(t, created)
-	defer getClose(cc)()
+	defer func() { <-getClose(cc)() }()
 	s.maybeRejectMalformedConfirmable(listener, cc, nil, &client.MalformedMessageError{
 		Type: message.Confirmable, MessageID: 42, HasHeader: true, Err: errors.New("malformed"),
 	})
