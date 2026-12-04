@@ -1,44 +1,27 @@
 package message
 
 import (
-	"encoding/binary"
+	"crypto/sha256"
 	"errors"
-	"hash/crc64"
 	"io"
 )
 
-// GetETag calculates ETag from payload via CRC64
+// GetETag calculates an ETag from the payload using the first 8 bytes of SHA-256.
 func GetETag(r io.ReadSeeker) ([]byte, error) {
-	if r == nil {
-		return make([]byte, 8), nil
-	}
-	c64 := crc64.New(crc64.MakeTable(crc64.ISO))
-	orig, err := r.Seek(0, io.SeekCurrent)
-	if err != nil {
-		return nil, err
-	}
-	_, err = r.Seek(0, io.SeekStart)
-	if err != nil {
-		return nil, err
-	}
-	buf := make([]byte, 4096)
-	for {
-		bufR := buf
-		n, errR := r.Read(bufR)
-		if errors.Is(errR, io.EOF) {
-			break
+	hash := sha256.New()
+	if r != nil {
+		orig, err := r.Seek(0, io.SeekCurrent)
+		if err != nil {
+			return nil, err
 		}
-		if errR != nil {
-			return nil, errR
+		if _, err := r.Seek(0, io.SeekStart); err != nil {
+			return nil, err
 		}
-		bufR = bufR[:n]
-		c64.Write(bufR)
+		_, readErr := io.Copy(hash, r)
+		_, restoreErr := r.Seek(orig, io.SeekStart)
+		if err := errors.Join(readErr, restoreErr); err != nil {
+			return nil, err
+		}
 	}
-	_, err = r.Seek(orig, io.SeekStart)
-	if err != nil {
-		return nil, err
-	}
-	b := make([]byte, 8)
-	binary.BigEndian.PutUint64(b, c64.Sum64())
-	return b, nil
+	return hash.Sum(nil)[:8], nil
 }
