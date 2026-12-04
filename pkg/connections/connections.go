@@ -84,5 +84,16 @@ func (c *Connections) Close() {
 }
 
 func (c *Connections) Delete(conn Connection) {
-	c.data.Delete(conn.RemoteAddr().String())
+	key := conn.RemoteAddr().String()
+	value, ok := c.data.Load(key)
+	if !ok {
+		return
+	}
+	stored, ok := value.(*monitored)
+	if !ok || stored.Connection != conn {
+		// A peer that reconnects from the same address replaces the entry, so a
+		// connection that is closing must not remove its successor.
+		return
+	}
+	c.data.CompareAndDelete(key, stored)
 }
