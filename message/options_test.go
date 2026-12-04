@@ -1,6 +1,7 @@
 package message
 
 import (
+	"fmt"
 	"sort"
 	"strings"
 	"testing"
@@ -561,6 +562,24 @@ func TestMarshalRejectsOverlongOptionValue(t *testing.T) {
 	_, err = options.Marshal(nil)
 	require.ErrorIs(t, err, ErrInvalidValueLength)
 	_, err = options.Marshal(buf)
+	require.ErrorIs(t, err, ErrInvalidValueLength)
+}
+
+func TestOptionHeaderExtendedLengthBounds(t *testing.T) {
+	for _, length := range []int{65804, 65805} {
+		t.Run(fmt.Sprintf("length-%d", length), func(t *testing.T) {
+			options := Options{{ID: URIQuery, Value: make([]byte, length)}}
+			_, err := options.Marshal(nil)
+			if length == 65804 {
+				require.ErrorIs(t, err, ErrTooSmall)
+			} else {
+				require.ErrorIs(t, err, ErrInvalidValueLength)
+			}
+		})
+	}
+	_, err := marshalOptionHeaderExt(nil, ExtendOptionWordCode, 1<<16)
+	require.ErrorIs(t, err, ErrInvalidValueLength)
+	_, err = marshalOptionHeaderExt(nil, ExtendOptionWordCode, -1)
 	require.ErrorIs(t, err, ErrInvalidValueLength)
 }
 
