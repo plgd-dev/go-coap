@@ -1043,7 +1043,9 @@ func (o LimitClientEndpointParallelRequestOpt) UDPClientApply(cfg *udpClient.Con
 	cfg.LimitClientEndpointParallelRequests = o.limitClientEndpointParallelRequests
 }
 
-// WithLimitClientEndpointParallelRequest limits number of parallel requests to endpoint from client. (default: 1)
+// WithLimitClientEndpointParallelRequest limits parallel requests to the same CoAP target
+// (Uri-Host, Uri-Port, Uri-Path, Proxy-Uri, and Proxy-Scheme; Uri-Query is excluded).
+// The default limit is 1.
 func WithLimitClientEndpointParallelRequest(limitClientEndpointParallelRequests int64) LimitClientEndpointParallelRequestOpt {
 	return LimitClientEndpointParallelRequestOpt{limitClientEndpointParallelRequests: limitClientEndpointParallelRequests}
 }
