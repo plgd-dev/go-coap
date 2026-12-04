@@ -64,6 +64,46 @@ func TestUnmarshalMessage(t *testing.T) {
 	})
 }
 
+func TestEncodeMessageTooLong(t *testing.T) {
+	lenNib, extLen, err := getHeader(messageMaxLen - 1)
+	require.NoError(t, err)
+	require.Equal(t, uint8(15), lenNib)
+	require.Len(t, extLen, 4)
+
+	lenNib, extLen, err = getHeader(messageMaxLen)
+	require.ErrorIs(t, err, ErrMessageTooLong)
+	require.Zero(t, lenNib)
+	require.Nil(t, extLen)
+
+	_, _, err = getHeader(-1)
+	require.ErrorIs(t, err, ErrMessageTooLong)
+
+	msg := message.Message{Code: codes.Content}
+	value := make([]byte, math.MaxUint16)
+	options := make(message.Options, messageMaxLen/(len(value)+4))
+	for i := range options {
+		options[i] = message.Option{ID: message.URIQuery, Value: value}
+	}
+	msg.Options = options
+	optionsLen, err := options.Marshal(nil)
+	require.ErrorIs(t, err, message.ErrTooSmall)
+	require.Less(t, optionsLen, messageMaxLen)
+
+	_, err = DefaultCoder.Size(msg)
+	if optionsLen < messageMaxLen {
+		require.NoError(t, err)
+	} else {
+		require.ErrorIs(t, err, ErrMessageTooLong)
+	}
+	buf := make([]byte, 16)
+	_, err = DefaultCoder.Encode(msg, buf)
+	if optionsLen < messageMaxLen {
+		require.ErrorIs(t, err, message.ErrTooSmall)
+	} else {
+		require.ErrorIs(t, err, ErrMessageTooLong)
+	}
+}
+
 func TestDecodeHeaderMessageLength(t *testing.T) {
 	// Len=15 with TKL=1: the header is 5 bytes, followed by code and token.
 	header := func(extLen uint32) []byte {
