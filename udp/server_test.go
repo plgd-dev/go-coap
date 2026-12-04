@@ -91,7 +91,8 @@ func TestServerReceiveLoopDoesNotBlockOnFullPeerQueue(t *testing.T) {
 	writeRequest(slowPeer, 0x1002)
 	writeRequest(slowPeer, 0x1003)
 	select {
-	case <-queueFull:
+	case err := <-queueFull:
+		require.ErrorIs(t, err, client.ErrReceivedMessageQueueFull)
 	case <-time.After(time.Second):
 		t.Fatal("full peer queue was not reported")
 	}
