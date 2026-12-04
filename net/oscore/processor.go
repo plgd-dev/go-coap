@@ -19,6 +19,8 @@ var (
 	ErrOSCOREDisabled            = errors.New("OSCORE-protected CoAP is not permitted")
 	ErrReplayRecoveryRequired    = errors.New("OSCORE replay recovery Echo is required")
 	ErrReplayRecoveryRateLimited = errors.New("OSCORE replay recovery challenge rate limited")
+	ErrUnprocessedEDHOCOption    = errors.New("EDHOC option was not processed")
+	ErrEDHOCWithoutOSCORE        = errors.New("EDHOC option without OSCORE option")
 )
 
 type replayRecoveryRequiredError struct {
@@ -111,8 +113,10 @@ func ProcessingErrorCode(err error) codes.Code {
 		return codes.Unauthorized
 	case errors.Is(err, ErrReplayRecoveryRequired):
 		return codes.Unauthorized
-	case errors.Is(err, ErrInvalidOSCOREOption):
+	case errors.Is(err, ErrInvalidOSCOREOption), errors.Is(err, ErrUnprocessedEDHOCOption):
 		return codes.BadOption
+	case errors.Is(err, ErrEDHOCWithoutOSCORE):
+		return codes.BadRequest
 	default:
 		return codes.BadRequest
 	}
@@ -162,6 +166,38 @@ func IsUnprotectedProxyErrorCode(code codes.Code) bool {
 // treated as ErrNoSecurityContext.
 type OutgoingContextSelector func(request message.Message, contexts []*Context) (*Context, error)
 
+// IncomingRequestHook runs for each incoming OSCORE-protected request whose
+// OSCORE option and outer options are valid and whose OSCORE option carries a
+// KID, with or without the EDHOC option,
+// before the Processor looks up its security context. It allows a mechanism
+// such as the RFC 9668 EDHOC + OSCORE request to establish the context from
+// data carried in the request itself, by adding it with processor.AddContext.
+// The hook must be safe for concurrent use. A panic in the hook is not
+// recovered.
+//
+// The hook runs before the OSCORE replay and integrity checks, so it must
+// itself reject replayed data it acts on, such as a repeated EDHOC message_3.
+// A context the hook adds stays in the Processor when the later OSCORE
+// processing fails, as RFC 9668 Section 3.3.1 keeps the context established
+// before the request is decrypted; the hook owner removes such contexts with
+// RemoveContext.
+//
+// The hook returns the request to unprotect. Only the returned Options and
+// Payload are used: the options passed in are a copy owned by the hook, while
+// the Token and Payload share memory with the caller and must not be modified
+// in place. The context is then looked up by the returned request's OSCORE
+// option. A returned error stops processing and is returned by
+// ProcessIncomingRequest; wrap ErrInternalProcessing for local faults. As for
+// UnprotectRequest errors, ErrInvalidContext and ErrInvalidReplayState, such
+// as from AddContext, are treated as internal processing errors. A request
+// that carries the EDHOC option more than once, or still carries it after the
+// hook, is rejected with ErrUnprocessedEDHOCOption. While a hook is set and
+// the plaintext policy is not PlaintextOnly, a request that carries the EDHOC
+// option without the OSCORE option is rejected with ErrEDHOCWithoutOSCORE
+// (4.00 Bad Request), which also wraps ErrPlaintextDisabled under
+// PlaintextDisabled; see IsPlaintextEDHOCError.
+type IncomingRequestHook func(processor *Processor, request message.Message) (message.Message, error)
+
 // PlaintextPolicy defines which incoming message protection modes a Processor
 // accepts. The zero value rejects plaintext.
 type PlaintextPolicy uint8
@@ -185,6 +221,10 @@ type ProcessorConfig struct {
 	// PlaintextPolicy selects the accepted incoming message protection modes.
 	// Its zero value is PlaintextDisabled.
 	PlaintextPolicy PlaintextPolicy
+	// IncomingRequestHook optionally runs before the context lookup for
+	// incoming OSCORE-protected requests. With a hook, PlaintextDisabled
+	// does not require pre-established contexts.
+	IncomingRequestHook IncomingRequestHook
 }
 
 type contextKey struct {
@@ -205,6 +245,7 @@ type Processor struct {
 	outgoingContexts []*Context
 	outgoingSelector OutgoingContextSelector
 	plaintextPolicy  PlaintextPolicy
+	incomingHook     IncomingRequestHook
 }
 
 // NewProcessor validates the configured contexts and plaintext policy.
@@ -221,6 +262,7 @@ func NewProcessor(cfg ProcessorConfig) (*Processor, error) {
 		senderContexts:      make(map[[32]byte]*senderSequenceState, len(cfg.Contexts)),
 		outgoingSelector:    cfg.OutgoingContextSelector,
 		plaintextPolicy:     policy,
+		incomingHook:        cfg.IncomingRequestHook,
 	}
 	for _, context := range cfg.Contexts {
 		if context == nil {
@@ -239,7 +281,7 @@ func NewProcessor(cfg ProcessorConfig) (*Processor, error) {
 		processor.senderContexts[context.senderContextFingerprint] = context.senderSequence
 		processor.outgoingContexts = append(processor.outgoingContexts, context)
 	}
-	if policy == PlaintextDisabled && len(cfg.Contexts) == 0 {
+	if policy == PlaintextDisabled && len(cfg.Contexts) == 0 && cfg.IncomingRequestHook == nil {
 		return nil, fmt.Errorf("%w: required OSCORE has no security contexts", ErrInvalidContext)
 	}
 	return processor, nil
@@ -471,12 +513,20 @@ func containsContext(contexts []*Context, selected *Context) bool {
 }
 
 // ProcessIncomingRequest returns plaintext requests unchanged only when the
-// configured policy allows them. Once an OSCORE option is present, all parse,
-// context, replay, and authentication failures are returned without fallback.
+// configured policy allows them and, with an IncomingRequestHook and a policy
+// other than PlaintextOnly, they do not carry the EDHOC option. Once an OSCORE
+// option is present, all parse, context, replay, and authentication failures
+// are returned without fallback.
 // For protected requests, the returned context and Exchange must be retained
 // to protect any corresponding response.
 func (p *Processor) ProcessIncomingRequest(request message.Message) (message.Message, *Context, Exchange, error) {
 	if !request.Options.HasOption(message.OSCORE) {
+		if p.incomingHook != nil && p.plaintextPolicy != PlaintextOnly && request.Options.HasOption(message.EDHOC) {
+			if p.plaintextPolicy == PlaintextDisabled {
+				return message.Message{}, nil, Exchange{}, fmt.Errorf("%w: %w", ErrEDHOCWithoutOSCORE, ErrPlaintextDisabled)
+			}
+			return message.Message{}, nil, Exchange{}, ErrEDHOCWithoutOSCORE
+		}
 		switch p.plaintextPolicy {
 		case PlaintextDisabled:
 			return message.Message{}, nil, Exchange{}, ErrPlaintextDisabled
@@ -490,19 +540,73 @@ func (p *Processor) ProcessIncomingRequest(request message.Message) (message.Mes
 	if p.plaintextPolicy == PlaintextOnly {
 		return message.Message{}, nil, Exchange{}, ErrOSCOREDisabled
 	}
+	request, err := p.runIncomingHook(request)
+	if err != nil {
+		return message.Message{}, nil, Exchange{}, err
+	}
 	context, err := p.contextForRequest(request.Options)
 	if err != nil {
 		return message.Message{}, nil, Exchange{}, err
 	}
 	plaintext, exchange, err := context.UnprotectRequest(request)
 	if err != nil {
-		if !IsInternalProcessingError(err) &&
-			(errors.Is(err, ErrInvalidContext) || errors.Is(err, ErrInvalidReplayState)) {
-			err = fmt.Errorf("%w: %w", ErrInternalProcessing, err)
-		}
-		return message.Message{}, nil, Exchange{}, err
+		return message.Message{}, nil, Exchange{}, classifyLocalFault(err)
 	}
 	return plaintext, context, exchange, nil
+}
+
+func classifyLocalFault(err error) error {
+	if !IsInternalProcessingError(err) &&
+		(errors.Is(err, ErrInvalidContext) || errors.Is(err, ErrInvalidReplayState)) {
+		return fmt.Errorf("%w: %w", ErrInternalProcessing, err)
+	}
+	return err
+}
+
+func (p *Processor) runIncomingHook(request message.Message) (message.Message, error) {
+	edhocOptions := 0
+	for _, option := range request.Options {
+		if option.ID == message.EDHOC {
+			edhocOptions++
+		}
+	}
+	if edhocOptions > 1 {
+		return message.Message{}, fmt.Errorf("%w: repeated EDHOC option", ErrUnprocessedEDHOCOption)
+	}
+	if p.incomingHook != nil && hasValidOuterKID(request.Options) {
+		hooked := request
+		hooked.Options = CloneOptions(request.Options)
+		hooked, err := p.incomingHook(p, hooked)
+		if err != nil {
+			return message.Message{}, classifyLocalFault(err)
+		}
+		request.Options, request.Payload = hooked.Options, hooked.Payload
+	}
+	if edhocOptions > 0 {
+		for _, option := range request.Options {
+			if option.ID == message.EDHOC {
+				return message.Message{}, ErrUnprocessedEDHOCOption
+			}
+		}
+	}
+	return request, nil
+}
+
+// hasValidOuterKID reports whether the OSCORE option and outer options are
+// valid and the OSCORE option carries a KID. Other requests skip the hook and
+// fail the context lookup as they would without one.
+func hasValidOuterKID(options message.Options) bool {
+	option, _, err := parseOSCOREOuter(options)
+	return err == nil && option.SenderIDSet
+}
+
+// IsPlaintextEDHOCError reports whether err rejects a request that carries the
+// EDHOC option without the OSCORE option on an endpoint that accepts
+// plaintext. RFC 9668 Section 3.3.1 requires a 4.00 Bad Request response, so
+// TCP, and UDP for Confirmable requests, send it even when OSCORE error
+// responses are disabled.
+func IsPlaintextEDHOCError(err error) bool {
+	return errors.Is(err, ErrEDHOCWithoutOSCORE) && !errors.Is(err, ErrPlaintextDisabled)
 }
 
 // IsInternalProcessingError reports whether processing failed because of a

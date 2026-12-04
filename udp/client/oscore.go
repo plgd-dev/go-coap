@@ -598,8 +598,8 @@ func shouldRespondToOSCOREProcessingError(
 	requiresEchoRecovery bool,
 ) bool {
 	if oscore.IsInternalProcessingError(processingErr) ||
-		!req.HasOption(message.OSCORE) ||
-		!sendProcessingErrors && !requiresEchoRecovery {
+		(!req.HasOption(message.OSCORE) && !errors.Is(processingErr, oscore.ErrEDHOCWithoutOSCORE)) ||
+		(!sendProcessingErrors && !requiresEchoRecovery && !oscore.IsPlaintextEDHOCError(processingErr)) {
 		return false
 	}
 	return req.Type() == message.Confirmable ||

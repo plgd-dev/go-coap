@@ -693,8 +693,9 @@ func (cc *Conn) unprotectIncomingRequest(req *pool.Message) error {
 
 func (cc *Conn) respondToOSCOREProcessingError(req *pool.Message, processingErr error) error {
 	_, requiresEchoRecovery := oscore.ReplayRecoveryEcho(processingErr)
-	if oscore.IsInternalProcessingError(processingErr) || !req.HasOption(message.OSCORE) ||
-		!cc.oscoreErrorResponses && !requiresEchoRecovery {
+	if oscore.IsInternalProcessingError(processingErr) ||
+		(!req.HasOption(message.OSCORE) && !errors.Is(processingErr, oscore.ErrEDHOCWithoutOSCORE)) ||
+		(!cc.oscoreErrorResponses && !requiresEchoRecovery && !oscore.IsPlaintextEDHOCError(processingErr)) {
 		return nil
 	}
 	resp := cc.AcquireMessage(req.Context())
