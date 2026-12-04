@@ -4904,7 +4904,10 @@ func (b *BlockWise[C]) getValidUntil(block receivedBlock, sentRequest *pool.Mess
 		return time.Time{}
 	}
 	validUntil := time.Now().Add(b.expiration)
-	if sentRequest != nil {
+	// Block1 blocks come in a request of the peer: a request of ours that
+	// happens to use the same token does not bound its transfer, which
+	// expires after the transfer timeout like any other (RFC 7959 section 2.5).
+	if sentRequest != nil && block.blockType != message.Block1 {
 		if deadline, ok := sentRequest.Context().Deadline(); ok {
 			return deadline
 		}
