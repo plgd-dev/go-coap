@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"sync"
 	"time"
 
@@ -34,6 +35,7 @@ type Server struct {
 
 	connsMutex             sync.Mutex
 	conns                  map[string]*client.Conn
+	peerConns              map[string][]*client.Conn
 	messageIDs             *endpointMessageIDs
 	nextMIDOverflowWarning time.Time
 
@@ -98,6 +100,7 @@ func New(opt ...Option) *Server {
 		doneCtx:           doneCtx,
 		doneCancel:        doneCancel,
 		conns:             make(map[string]*client.Conn),
+		peerConns:         make(map[string][]*client.Conn),
 		messageIDs:        newEndpointMessageIDs(cfg.EndpointMessageIDCache.MaxEntries, cfg.EndpointMessageIDCache.Unlimited),
 
 		cfg: &cfg,
@@ -229,7 +232,8 @@ func (s *Server) resolvePacketLocalAddr(l *coapNet.UDPConn, cm *coapNet.ControlM
 	if err != nil {
 		return nil, err
 	}
-	if cm != nil && len(cm.Dst) > 0 && !cm.Dst.IsMulticast() {
+	if cm != nil && len(cm.Dst) > 0 && !cm.Dst.IsMulticast() &&
+		!(len(cm.Dst) == net.IPv4len && cm.Dst.To4()[3] == 255) {
 		laddr.IP = cm.Dst
 	}
 	return laddr, nil
@@ -389,6 +393,7 @@ func (s *Server) closeSessions() {
 	s.connsMutex.Lock()
 	conns := s.conns
 	s.conns = make(map[string]*client.Conn)
+	s.peerConns = make(map[string][]*client.Conn)
 	s.connsMutex.Unlock()
 	for _, cc := range conns {
 		s.closeConnection(cc)
@@ -572,6 +577,16 @@ func (s *Server) getOrCreateConn(udpConn *coapNet.UDPConn, raddr, laddr *net.UDP
 	if cc != nil {
 		return cc, false, nil
 	}
+	if laddr != nil && (len(laddr.IP) == 0 || laddr.IP.IsUnspecified()) {
+		peerKey := raddr.String()
+		if peerConns := s.peerConns[peerKey]; len(peerConns) > 0 {
+			for _, peerConn := range peerConns {
+				if peerConn.Context().Err() == nil {
+					return peerConn, false, nil
+				}
+			}
+		}
+	}
 
 	endpoint := getEndpointKey(raddr)
 	counter, tracked, warn, err := s.acquireEndpointMessageID(endpoint)
@@ -644,12 +659,20 @@ func (s *Server) getOrCreateConn(udpConn *coapNet.UDPConn, raddr, laddr *net.UDP
 		if cc == s.conns[key] {
 			delete(s.conns, key)
 		}
+		peerKey := raddr.String()
+		peerConns := slices.DeleteFunc(s.peerConns[peerKey], func(c *client.Conn) bool { return c == cc })
+		if len(peerConns) == 0 {
+			delete(s.peerConns, peerKey)
+		} else {
+			s.peerConns[peerKey] = peerConns
+		}
 		s.connsMutex.Unlock()
 		if releaseErr != nil {
 			s.cfg.Errors(releaseErr)
 		}
 	})
 	s.conns[key] = cc
+	s.peerConns[raddr.String()] = append(s.peerConns[raddr.String()], cc)
 	return cc, true, nil
 }
 

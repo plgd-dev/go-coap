@@ -19,6 +19,25 @@ func TestGetConnKeyIgnoresMulticastLocalAddress(t *testing.T) {
 	require.Equal(t, getConnKey(raddr, mcastV4), getConnKey(raddr, normalized))
 }
 
+func TestGetOrCreateConnMatchesWildcardLocalAddressToPeerConn(t *testing.T) {
+	l, err := coapNet.NewListenUDP("udp4", "0.0.0.0:0")
+	require.NoError(t, err)
+	defer l.Close()
+	s := New()
+	defer s.Stop()
+	remote := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 56830}
+	concrete := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 2), Port: 5683}
+	wildcard := &net.UDPAddr{Port: 5683}
+
+	first, created, err := s.getOrCreateConn(l, remote, concrete)
+	require.NoError(t, err)
+	require.True(t, created)
+	same, created, err := s.getOrCreateConn(l, remote, wildcard)
+	require.NoError(t, err)
+	require.False(t, created)
+	require.Same(t, first, same)
+}
+
 func TestGetConnKeyKeepsUnicastLocalAddressDistinct(t *testing.T) {
 	raddr := &net.UDPAddr{IP: net.ParseIP("2001:db8::1"), Port: 56830}
 	laddrA := &net.UDPAddr{IP: net.ParseIP("2001:db8::10"), Port: 5683}
