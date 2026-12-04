@@ -22,6 +22,7 @@ import (
 	netClient "github.com/plgd-dev/go-coap/v3/net/client"
 	"github.com/plgd-dev/go-coap/v3/net/oscore"
 	"github.com/plgd-dev/go-coap/v3/net/responsewriter"
+	"github.com/plgd-dev/go-coap/v3/options/config"
 	"github.com/plgd-dev/go-coap/v3/tcp/coder"
 	"github.com/stretchr/testify/require"
 )
@@ -383,6 +384,29 @@ func TestBlockwiseResponseWithExpiredForeignContext(t *testing.T) {
 	}
 	require.Equal(t, 1, calls)
 	require.NoError(t, cc.Context().Err())
+}
+
+func TestProcessReceivedMessageUsesConfiguredFunction(t *testing.T) {
+	transport := &tcpClientWriteRecorder{}
+	cfg := DefaultConfig
+	var processCalls, handlerCalls int
+	cfg.ProcessReceivedMessage = func(req *pool.Message, cc *Conn, handler config.HandlerFunc[*Conn]) {
+		processCalls++
+		cc.ProcessReceivedMessageWithHandler(req, handler)
+	}
+	cfg.Handler = func(*responsewriter.ResponseWriter[*Conn], *pool.Message) {
+		handlerCalls++
+	}
+	cc := NewConnWithOpts(coapNet.NewConn(transport), &cfg)
+	defer func() { require.NoError(t, cc.Close()) }()
+
+	req := cc.AcquireMessage(context.Background())
+	req.SetCode(codes.GET)
+	req.SetToken(message.Token{0x42})
+	cc.ProcessReceivedMessage(req)
+
+	require.Equal(t, 1, processCalls)
+	require.Equal(t, 1, handlerCalls)
 }
 
 func TestPingSignalSendsPong(t *testing.T) {

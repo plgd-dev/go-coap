@@ -220,6 +220,11 @@ func NewConnWithOpts(connection *coapNet.Conn, cfg *Config, opts ...Option) *Con
 		oscoreRequiredResponses:         oscore.NewResponseRequirements(),
 		oscoreObservations:              make(map[string]tcpOSCORERequestContext),
 	}
+	if cfg.ProcessReceivedMessage != nil {
+		cc.processReceivedMessage = func(req *pool.Message, cc *Conn, handler HandlerFunc) {
+			cfg.ProcessReceivedMessage(req, cc, handler)
+		}
+	}
 	limitParallelRequests := limitparallelrequests.New(cfg.LimitClientParallelRequests, cfg.LimitClientEndpointParallelRequests, cc.do, cc.doObserve,
 		limitparallelrequests.WithDestination(cc.RemoteAddr),
 		limitparallelrequests.WithBeforeWait(cc.handOffBeforeWait))
