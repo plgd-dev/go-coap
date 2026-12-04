@@ -179,11 +179,7 @@ func (h *Handler[C]) NewObservation(req *pool.Message, observeFunc func(req *poo
 		return nil, err
 	}
 
-	err = h.cc.WriteMessage(req)
-	if err != nil {
-		return nil, err
-	}
-	resp, err := waitForInitialResponse(req.Context(), h.cc.Context(), respObservationChan)
+	resp, err := o.register(req, respObservationChan)
 	if err != nil {
 		return nil, err
 	}
@@ -197,15 +193,26 @@ func (h *Handler[C]) NewObservation(req *pool.Message, observeFunc func(req *poo
 	return o, nil
 }
 
-func waitForInitialResponse(requestContext, connectionContext context.Context, respObservationChan <-chan respObservationMessage) (respObservationMessage, error) {
-	select {
-	case <-requestContext.Done():
-		return respObservationMessage{}, requestContext.Err()
-	case <-connectionContext.Done():
-		return respObservationMessage{}, fmt.Errorf("connection was closed: %w", connectionContext.Err())
-	case resp := <-respObservationChan:
-		return resp, nil
+func registrationAccepted(code codes.Code) bool {
+	return code == codes.Content || code == codes.Valid
+}
+
+func (o *Observation[C]) register(req *pool.Message, respObservationChan <-chan respObservationMessage) (respObservationMessage, error) {
+	err := o.client().WriteMessage(req)
+	if err == nil {
+		select {
+		case <-req.Context().Done():
+			err = req.Context().Err()
+		case <-o.client().Context().Done():
+			err = fmt.Errorf("connection was closed: %w", o.client().Context().Err())
+		case resp := <-respObservationChan:
+			return resp, nil
+		}
 	}
+	if o.registration.CompareAndSwap(registrationPending, registrationFailed) {
+		return respObservationMessage{}, err
+	}
+	return <-respObservationChan, nil
 }
 
 func (h *Handler[C]) GetObservation(key uint64) (*Observation[C], bool) {
@@ -258,6 +265,12 @@ type respObservationMessage struct {
 	notSupported bool
 }
 
+const (
+	registrationPending int32 = iota
+	registrationSucceeded
+	registrationFailed
+)
+
 // Observation represents subscription to resource on the server
 type Observation[C Client] struct {
 	req message.Message
@@ -267,8 +280,8 @@ type Observation[C Client] struct {
 	peerEndpoint        string
 	observeFunc         func(req *pool.Message)
 	respObservationChan chan respObservationMessage
-	waitForResponse     atomic.Bool
 	active              atomic.Bool
+	registration        atomic.Int32
 	observationHandler  *Handler[C]
 
 	private struct { // members guarded by mutex
@@ -293,7 +306,6 @@ func (o *Observation[C]) Canceled() bool {
 func newObservation[C Client](req message.Message, observationHandler *Handler[C], observeFunc func(req *pool.Message), respObservationChan chan respObservationMessage) *Observation[C] {
 	o := &Observation[C]{
 		req:                 req,
-		waitForResponse:     *atomic.NewBool(true),
 		respObservationChan: respObservationChan,
 		observeFunc:         observeFunc,
 		observationHandler:  observationHandler,
@@ -317,15 +329,19 @@ func (o *Observation[C]) handleNotification(r *pool.Message) bool {
 func (o *Observation[C]) handle(r *pool.Message) bool {
 	hasObserve := r.HasOption(message.Observe)
 	unprotectedProcessingError := oscore.IsUnprotectedProcessingError(r.Context())
-	if o.waitForResponse.CompareAndSwap(true, false) {
-		select {
-		case o.respObservationChan <- respObservationMessage{
+	registration := registrationFailed
+	if registrationAccepted(r.Code()) {
+		registration = registrationSucceeded
+	}
+	if o.registration.CompareAndSwap(registrationPending, registration) {
+		o.respObservationChan <- respObservationMessage{
 			code:         r.Code(),
 			notSupported: !hasObserve,
-		}:
-		default:
 		}
 		o.respObservationChan = nil
+	}
+	if o.registration.Load() == registrationFailed {
+		return false
 	}
 	notify := o.wantBeNotified(r)
 	if o.observationHandler.debug != nil {
