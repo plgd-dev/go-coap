@@ -210,6 +210,12 @@ var (
 	AppSenmlCbor            MediaType = 112   // application/senml+cbor
 	AppCoapGroup            MediaType = 256   // coap-group+json (RFC 7390)
 	AppMissingBlocksCBORSeq MediaType = 272   // application/missing-blocks+cbor-seq (RFC 9177)
+	AppPkcs7Skg             MediaType = 280   // application/pkcs7-mime; smime-type=server-generated-key (RFC 9148)
+	AppPkcs7Certs           MediaType = 281   // application/pkcs7-mime; smime-type=certs-only (RFC 9148)
+	AppPkcs8                MediaType = 284   // application/pkcs8 (RFC 9148)
+	AppCsrattrs             MediaType = 285   // application/csrattrs (RFC 9148)
+	AppPkcs10               MediaType = 286   // application/pkcs10 (RFC 9148)
+	AppPkixCert             MediaType = 287   // application/pkix-cert (RFC 9148)
 	AppSenmlEtchJSON        MediaType = 320   // application/senml-etch+json
 	AppSenmlEtchCbor        MediaType = 322   // application/senml-etch+cbor
 	AppOcfCbor              MediaType = 10000 // application/vnd.ocf+cbor
@@ -241,6 +247,12 @@ var mediaTypeToString = map[MediaType]string{
 	AppSenmlCbor:            "application/senml+cbor",
 	AppCoapGroup:            "coap-group+json",
 	AppMissingBlocksCBORSeq: "application/missing-blocks+cbor-seq",
+	AppPkcs7Skg:             "application/pkcs7-mime; smime-type=server-generated-key",
+	AppPkcs7Certs:           "application/pkcs7-mime; smime-type=certs-only",
+	AppPkcs8:                "application/pkcs8",
+	AppCsrattrs:             "application/csrattrs",
+	AppPkcs10:               "application/pkcs10",
+	AppPkixCert:             "application/pkix-cert",
 	AppSenmlEtchJSON:        "application/senml-etch+json",
 	AppSenmlEtchCbor:        "application/senml-etch+cbor",
 	AppOcfCbor:              "application/vnd.ocf+cbor",
