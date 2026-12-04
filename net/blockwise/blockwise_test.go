@@ -84,13 +84,25 @@ func (c *testClient) ReleaseMessage(m *pool.Message) {
 func makeDo[C Client](t *testing.T, sender, receiver *BlockWise[C], senderMaxSZX SZX, senderMaxMessageSize uint32, receiverMaxSZX SZX, receiverMaxMessageSize uint32, next func(*responsewriter.ResponseWriter[C], *pool.Message)) func(*pool.Message) (*pool.Message, error) {
 	return func(req *pool.Message) (*pool.Message, error) {
 		c := make(chan *pool.Message)
+		var requestTag []byte
 		go func() {
 			var roReq *pool.Message
 			roReq = req
 			for {
+				if roReq.HasOption(message.RequestTag) {
+					tag, err := roReq.RequestTag()
+					assert.NoError(t, err)
+					if requestTag == nil {
+						requestTag = append([]byte(nil), tag...)
+					}
+					assert.Equal(t, requestTag, tag)
+				}
 				var resp *pool.Message
 				receiverResp := responsewriter.New(receiver.cc.AcquireMessage(roReq.Context()), receiver.cc)
-				receiver.Handle(receiverResp, roReq, senderMaxSZX, senderMaxMessageSize, nil, next)
+				receiver.Handle(receiverResp, roReq, senderMaxSZX, senderMaxMessageSize, nil, func(w *responsewriter.ResponseWriter[C], r *pool.Message) {
+					r.Remove(message.RequestTag)
+					next(w, r)
+				})
 				t.Logf("receiver.Handle - receiverResp %v senderResp.Message: %v\n", receiverResp.Message(), roReq)
 				senderResp := responsewriter.New(sender.cc.AcquireMessage(roReq.Context()), sender.cc)
 				sender.Handle(senderResp, receiverResp.Message(), receiverMaxSZX, receiverMaxMessageSize, nil, func(_ *responsewriter.ResponseWriter[C], r *pool.Message) {
@@ -312,7 +324,10 @@ func TestBlockWiseDo(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := sender.Do(toPoolMessage(tt.args.r), tt.args.szx, uint32(tt.args.maxMessageSize), nil, tt.args.do)
+			req := toPoolMessage(tt.args.r)
+			got, err := sender.Do(req, tt.args.szx, uint32(tt.args.maxMessageSize), nil, tt.args.do)
+			require.False(t, req.HasOption(message.RequestTag),
+				"generated Request-Tag must not leak into the caller's message")
 			if tt.wantErr {
 				require.Error(t, err)
 				return
@@ -556,16 +571,26 @@ func TestDecodeBlockOption(t *testing.T) {
 	}
 }
 
-func makeWriteReq[C Client](sender, receiver *BlockWise[C], senderMaxSZX SZX, senderMaxMessageSize uint32, receiverMaxSZX SZX, receiverMaxMessageSize uint32, next func(*responsewriter.ResponseWriter[C], *pool.Message)) func(*pool.Message) error {
+func makeWriteReq[C Client](t *testing.T, sender, receiver *BlockWise[C], senderMaxSZX SZX, senderMaxMessageSize uint32, receiverMaxSZX SZX, receiverMaxMessageSize uint32, next func(*responsewriter.ResponseWriter[C], *pool.Message)) func(*pool.Message) error {
 	return func(req *pool.Message) error {
 		c := make(chan bool, 1)
+		var requestTag []byte
 		go func() {
 			var roReq *pool.Message
 			roReq = req
 			for {
+				if roReq.HasOption(message.RequestTag) {
+					tag, err := roReq.RequestTag()
+					assert.NoError(t, err)
+					if requestTag == nil {
+						requestTag = append([]byte(nil), tag...)
+					}
+					assert.Equal(t, requestTag, tag)
+				}
 				receiverResp := responsewriter.New(receiver.cc.AcquireMessage(roReq.Context()), receiver.cc)
 				receiver.Handle(receiverResp, roReq, senderMaxSZX, senderMaxMessageSize, nil, func(w *responsewriter.ResponseWriter[C], r *pool.Message) {
 					defer close(c)
+					r.Remove(message.RequestTag)
 					next(w, r)
 				})
 				senderResp := responsewriter.New(sender.cc.AcquireMessage(roReq.Context()), sender.cc)
@@ -619,7 +644,7 @@ func TestBlockWiseWriteTestMessage(t *testing.T) {
 				},
 				szx:            SZX16,
 				maxMessageSize: SZX16.Size(),
-				writetestmessage: makeWriteReq(sender, receiver, SZX16, uint32(SZX16.Size()), SZX16, uint32(SZX16.Size()), func(_ *responsewriter.ResponseWriter[*testClient], r *pool.Message) {
+				writetestmessage: makeWriteReq(t, sender, receiver, SZX16, uint32(SZX16.Size()), SZX16, uint32(SZX16.Size()), func(_ *responsewriter.ResponseWriter[*testClient], r *pool.Message) {
 					require.Failf(t, "Unexpected msg", "Received unexpected message: %+v", r)
 				}),
 			},
@@ -636,7 +661,7 @@ func TestBlockWiseWriteTestMessage(t *testing.T) {
 				},
 				szx:            SZX16,
 				maxMessageSize: SZX16.Size(),
-				writetestmessage: makeWriteReq(sender, receiver, SZX16, uint32(SZX16.Size()), SZX1024, uint32(SZX1024.Size()), func(_ *responsewriter.ResponseWriter[*testClient], r *pool.Message) {
+				writetestmessage: makeWriteReq(t, sender, receiver, SZX16, uint32(SZX16.Size()), SZX1024, uint32(SZX1024.Size()), func(_ *responsewriter.ResponseWriter[*testClient], r *pool.Message) {
 					require.Equal(t, &testmessage{
 						ctx:     context.Background(),
 						token:   []byte{2},
@@ -659,7 +684,7 @@ func TestBlockWiseWriteTestMessage(t *testing.T) {
 				},
 				szx:            SZXBERT,
 				maxMessageSize: SZXBERT.Size() * 2,
-				writetestmessage: makeWriteReq(sender, receiver, SZXBERT, uint32(SZXBERT.Size()*2), SZXBERT, uint32(SZXBERT.Size()*5), func(_ *responsewriter.ResponseWriter[*testClient], r *pool.Message) {
+				writetestmessage: makeWriteReq(t, sender, receiver, SZXBERT, uint32(SZXBERT.Size()*2), SZXBERT, uint32(SZXBERT.Size()*5), func(_ *responsewriter.ResponseWriter[*testClient], r *pool.Message) {
 					require.Equal(t, &testmessage{
 						ctx:     context.Background(),
 						token:   []byte{'B', 'E', 'R', 'T'},
@@ -674,7 +699,10 @@ func TestBlockWiseWriteTestMessage(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			err := sender.WriteMessage(toPoolMessage(tt.args.r), tt.args.szx, uint32(tt.args.maxMessageSize), nil, tt.args.writetestmessage)
+			req := toPoolMessage(tt.args.r)
+			err := sender.WriteMessage(req, tt.args.szx, uint32(tt.args.maxMessageSize), nil, tt.args.writetestmessage)
+			require.False(t, req.HasOption(message.RequestTag),
+				"generated Request-Tag must not leak into the caller's message")
 			if tt.wantErr {
 				require.Error(t, err)
 				return

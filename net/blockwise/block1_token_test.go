@@ -26,12 +26,14 @@ func TestBlock1HandlerReceivesFinalExchangeToken(t *testing.T) {
 		for _, test := range tests {
 			t.Run(code.String()+"/"+test.name, func(t *testing.T) {
 				r := newBlock1Receiver(t, time.Minute)
+				r.requestTag = []byte("upload1")
 				var calls int
 				send := func(num int64, more bool, token message.Token) {
 					req := r.cc.AcquireMessage(t.Context())
 					defer r.cc.ReleaseMessage(req)
 					req.SetCode(code)
 					req.SetToken(token)
+					require.NoError(t, req.SetRequestTag(r.requestTag))
 					req.SetType(message.Confirmable)
 					require.NoError(t, req.SetPath("/resource"))
 					value, err := EncodeBlockOption(SZX1024, num, more)
