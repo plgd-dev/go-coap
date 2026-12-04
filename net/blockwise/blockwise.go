@@ -1870,14 +1870,16 @@ func (b *BlockWise[C]) handleUncachedReceivedBlock(
 	w *responsewriter.ResponseWriter[C], r *pool.Message, next func(*responsewriter.ResponseWriter[C], *pool.Message),
 	block receivedBlock, sentRequest *pool.Message,
 ) (bool, error) {
+	if block.blockType == message.Block1 && block.num == 0 {
+		if tooLarge, err := b.rejectTooLarge(w, r, block.blockType, block.token, 0); tooLarge || err != nil {
+			return true, err
+		}
+	}
 	forward, err := forwardUncachedBlock(sentRequest, block)
 	if err != nil {
 		return true, err
 	}
 	if forward {
-		if tooLarge, errS := b.rejectTooLarge(w, r, block.blockType, block.token, 0); tooLarge || errS != nil {
-			return true, errS
-		}
 		next(w, r)
 		return true, nil
 	}

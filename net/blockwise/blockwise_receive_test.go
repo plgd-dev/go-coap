@@ -12,6 +12,7 @@ import (
 	"github.com/plgd-dev/go-coap/v3/message/pool"
 	"github.com/plgd-dev/go-coap/v3/net/oscore"
 	"github.com/plgd-dev/go-coap/v3/net/responsewriter"
+	"github.com/plgd-dev/go-coap/v3/pkg/cache"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -741,6 +742,20 @@ func TestBlockWiseReceiveMaxBodySize(t *testing.T) {
 		require.Equal(t, codes.Changed, r.send(1, false).code)
 		require.Len(t, r.delivered, 1)
 	})
+}
+
+func TestBlockWiseReceiveOversizedFirstBlockDoesNotSweepCache(t *testing.T) {
+	r := newBlock1Receiver(t, time.Minute)
+	const expiredKey = uint64(0xdead)
+	r.bw.SetMaxReceiveBodySize(testBlock1Size / 2)
+	r.bw.SetReceivingMessagesCacheMaxEntries(1)
+	r.bw.receivingMessagesCache.Store(expiredKey, cache.NewElement[*messageGuard](nil, time.Now().Add(-time.Second), nil))
+
+	resp := r.sendPayload(0, true, make([]byte, testBlock1Size))
+	require.Equal(t, codes.RequestEntityTooLarge, resp.code)
+	_, expiredEntryStillPresent := r.bw.receivingMessagesCache.Map.Load(expiredKey)
+	require.True(t, expiredEntryStillPresent, "rejecting the first block must not sweep the full cache")
+	require.Equal(t, 1, r.bw.receivingMessagesCache.Length())
 }
 
 func TestBlockWiseReceiveMaxBodySizeSingleBlock(t *testing.T) {
