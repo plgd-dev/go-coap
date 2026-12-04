@@ -1,6 +1,7 @@
 package observation
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -161,11 +162,16 @@ func (h *Handler[C]) NewObservation(req *pool.Message, observeFunc func(req *poo
 	if err != nil {
 		return nil, fmt.Errorf("cannot clone options: %w", err)
 	}
+	payload, err := req.ReadBody()
+	if err != nil {
+		return nil, fmt.Errorf("cannot read payload: %w", err)
+	}
 	respObservationChan := make(chan respObservationMessage, 1)
 	o := newObservation(message.Message{
 		Token:   req.Token(),
 		Code:    req.Code(),
 		Options: options,
+		Payload: payload,
 	}, h, observeFunc, respObservationChan)
 	if peerClient, ok := any(h.cc).(interface{ RemoteAddr() net.Addr }); ok {
 		if remoteAddr := peerClient.RemoteAddr(); remoteAddr != nil {
@@ -396,13 +402,20 @@ func (o *Observation[C]) Cancel(ctx context.Context, opts ...message.Option) err
 
 	req := o.client().AcquireMessage(ctx)
 	defer o.client().ReleaseMessage(req)
-	req.ResetOptionsTo(opts)
-	req.SetCode(codes.GET)
+	req.ResetOptionsTo(o.req.Options)
+	req.Remove(message.ETag)
+	req.Remove(message.QBlock2)
+	req.Remove(message.RequestTag)
+	for _, opt := range opts {
+		req.Remove(opt.ID)
+	}
+	for _, opt := range opts {
+		req.AddOptionBytes(opt.ID, opt.Value)
+	}
+	req.SetCode(o.req.Code)
 	req.SetObserve(1)
-	if path, err := o.req.Options.Path(); err == nil {
-		if err := req.SetPath(path); err != nil {
-			return fmt.Errorf("cannot set path(%v): %w", path, err)
-		}
+	if len(o.req.Payload) > 0 {
+		req.SetBody(bytes.NewReader(o.req.Payload))
 	}
 	req.SetToken(o.req.Token)
 	etag := o.etag()
