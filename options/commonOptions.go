@@ -731,7 +731,9 @@ func (o BlockwiseOpt) TCPClientApply(cfg *tcpClient.Config) {
 	cfg.BlockwiseTransferTimeout = o.transferTimeout
 }
 
-// WithBlockwise configure's blockwise transfer.
+// WithBlockwise configures blockwise transfer behavior. The transferTimeout applies
+// to cached transfer state; client-side partial Block2 responses for requests
+// without a context deadline are retained until the request call returns.
 func WithBlockwise(enable bool, szx blockwise.SZX, transferTimeout time.Duration) BlockwiseOpt {
 	return BlockwiseOpt{
 		enable:          enable,

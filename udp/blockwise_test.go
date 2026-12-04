@@ -176,6 +176,63 @@ func TestServerBlockwiseLargeResponse(t *testing.T) {
 	require.LessOrEqual(t, calls, int32(3))
 }
 
+func TestBlockwiseDoWithoutDeadlineOutlastsTransferTimeout(t *testing.T) {
+	body := bytes.Repeat([]byte("0123456789"), 300)
+	listener, err := coapNet.NewListenUDP("udp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer listener.Close()
+
+	var handlerCalls atomic.Int32
+	server := udp.NewServer(
+		options.WithBlockwise(true, blockwise.SZX1024, 5*time.Second),
+		options.WithHandlerFunc(func(w *responsewriter.ResponseWriter[*client.Conn], req *pool.Message) {
+			handlerCalls.Add(1)
+			if req.Code() == codes.GET {
+				require.NoError(t, w.SetResponse(codes.Content, message.TextPlain, bytes.NewReader(body)))
+				return
+			}
+			require.NoError(t, w.SetResponse(codes.Changed, message.TextPlain, nil))
+		}),
+		options.WithRequestMonitor(func(*client.Conn, *pool.Message) (bool, error) {
+			time.Sleep(150 * time.Millisecond)
+			return false, nil
+		}),
+	)
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		require.NoError(t, server.Serve(listener))
+	}()
+	defer func() {
+		server.Stop()
+		wg.Wait()
+	}()
+
+	conn, err := udp.Dial(listener.LocalAddr().String(),
+		options.WithBlockwise(true, blockwise.SZX1024, 100*time.Millisecond))
+	require.NoError(t, err)
+	defer conn.Close()
+
+	// This watchdog cancels only a stalled test; it does not set a request deadline.
+	ctx, cancel := context.WithCancel(context.Background())
+	timeout := time.AfterFunc(5*time.Second, cancel)
+	defer func() {
+		timeout.Stop()
+		cancel()
+	}()
+	get, err := conn.Get(ctx, "/config")
+	require.NoErrorf(t, err, "handler calls: %d", handlerCalls.Load())
+	post, err := conn.Post(ctx, "/config", message.TextPlain, bytes.NewReader(body))
+	require.NoError(t, err)
+	require.Equal(t, codes.Content, get.Code())
+	require.Equal(t, codes.Changed, post.Code())
+	got, err := get.ReadBody()
+	require.NoError(t, err)
+	require.Equal(t, body, got)
+	require.Equal(t, int32(2), handlerCalls.Load())
+}
+
 func TestServerBlockwiseMissingPreviousBlockReturnsRequestEntityIncomplete(t *testing.T) {
 	listener, err := coapNet.NewListenUDP("udp4", "127.0.0.1:0")
 	require.NoError(t, err)

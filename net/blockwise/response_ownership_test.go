@@ -227,6 +227,30 @@ func TestHandleWithResultDoesNotMatchRemovedTransfer(t *testing.T) {
 	require.False(t, matched, "a transfer removed after precheck is not a matched response")
 }
 
+func TestHandleDoesNotReplyToUnpairedAcknowledgementResponse(t *testing.T) {
+	cc := newTestClient()
+	var reported []error
+	bw := New(cc, time.Minute, func(err error) { reported = append(reported, err) }, nil)
+	response := cc.AcquireMessage(context.Background())
+	defer cc.ReleaseMessage(response)
+	response.SetCode(codes.Content)
+	response.SetType(message.Acknowledgement)
+	response.SetToken(message.Token("unpaired-response"))
+	block, err := EncodeBlockOption(SZX16, 1, true)
+	require.NoError(t, err)
+	response.SetOptionUint32(message.Block2, block)
+	writer := responsewriter.New(cc.AcquireMessage(context.Background()), cc)
+	defer cc.ReleaseMessage(writer.Message())
+
+	nextCalled := false
+	matched := bw.HandleWithResult(writer, response, SZX16, uint32(SZX16.Size()), nil,
+		func(*responsewriter.ResponseWriter[*testClient], *pool.Message) { nextCalled = true })
+	require.False(t, matched)
+	require.False(t, nextCalled)
+	require.Equal(t, codes.Empty, writer.Message().Code())
+	require.Len(t, reported, 1)
+}
+
 func TestBlock2ResponseFromWrongEndpointIsUnmatched(t *testing.T) {
 	correctRemote := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5683}
 	wrongRemote := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 2), Port: 5683}
