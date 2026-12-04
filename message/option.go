@@ -322,8 +322,12 @@ func marshalOptionHeaderExt(buf []byte, opt, ext int) (int, error) {
 		}
 		return 1, ErrTooSmall
 	case ExtendOptionWordCode:
+		v, err := math.SafeCastTo[uint16](ext)
+		if err != nil {
+			return 0, ErrInvalidValueLength
+		}
 		if len(buf) > 1 {
-			binary.BigEndian.PutUint16(buf, math.CastTo[uint16](ext))
+			binary.BigEndian.PutUint16(buf, v)
 			return 2, nil
 		}
 		return 2, ErrTooSmall
