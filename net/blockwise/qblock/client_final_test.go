@@ -195,6 +195,71 @@ func (c *q1IncompleteTestTransport) OpenQBlockExchange(context.Context, message.
 	return c.exchange, nil
 }
 
+func TestQBlockFinalRejectsPartialBlock2(t *testing.T) {
+	tests := []struct {
+		name     string
+		code     codes.Code
+		block2   [][]byte
+		complete bool
+		// wantErr is the error of an incomplete response,
+		// ErrInvalidOptionBlock2 by default.
+		wantErr error
+	}{
+		{name: "first of many", block2: [][]byte{{0x0e}}},
+		{name: "last of many", block2: [][]byte{{0x16}}},
+		{name: "reserved SZX", block2: [][]byte{{0x07}}},
+		{name: "too large", block2: [][]byte{{0x01, 0x00, 0x00, 0x00}}},
+		{name: "longer than 4 bytes", block2: [][]byte{{0, 0, 0, 0, 0x08}}},
+		{name: "repeated", block2: [][]byte{{0x06}, {0x16}}},
+		{name: "only block", block2: [][]byte{{0x06}}, complete: true},
+		{name: "bad option first of many", code: codes.BadOption, block2: [][]byte{{0x0e}}},
+		{name: "bad option only block", code: codes.BadOption, block2: [][]byte{{0x06}}, wantErr: ErrQBlockUnsupported},
+		{name: "bad option without Block2", code: codes.BadOption, wantErr: ErrQBlockUnsupported},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cc := &qTestTransport{testClient: newTestClient(), jobs: make(map[string]qBlockTestJob)}
+			b := New(cc, nil)
+			defer b.CloseQBlockTransfers()
+			request := pool.NewMessage(context.Background())
+			request.SetCode(codes.FETCH)
+			request.SetToken([]byte("upload"))
+			sender := &q1BodySender[*qTestTransport]{b: b, request: request}
+			response := cc.AcquireMessage(context.Background())
+			code := tt.code
+			if code == codes.Empty {
+				code = codes.Content
+			}
+			response.SetCode(code)
+			response.SetToken(request.Token())
+			for _, value := range tt.block2 {
+				response.AddOptionBytes(message.Block2, value)
+			}
+			response.SetBody(bytes.NewReader(make([]byte, 1024)))
+			got, err := sender.final(response)
+			if tt.complete {
+				require.NoError(t, err)
+				cc.ReleaseMessage(got)
+				return
+			}
+			require.Nil(t, got)
+			if tt.wantErr != nil {
+				require.ErrorIs(t, err, tt.wantErr)
+				return
+			}
+			require.ErrorIs(t, err, ErrInvalidOptionBlock2)
+			require.ErrorContains(t, err, code.String())
+			// A 4.02 (Bad Option) also tells that the peer does not
+			// support Q-Block.
+			if code == codes.BadOption {
+				require.ErrorIs(t, err, ErrQBlockUnsupported)
+			} else {
+				require.NotErrorIs(t, err, ErrQBlockUnsupported)
+			}
+		})
+	}
+}
+
 func TestQBlock1MissingReportRecoversEveryReportedSet(t *testing.T) {
 	cc := &qTestTransport{testClient: newTestClient(), jobs: make(map[string]qBlockTestJob)}
 	b := New(cc, nil)

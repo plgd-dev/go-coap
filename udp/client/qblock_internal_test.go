@@ -2040,7 +2040,7 @@ func TestQBlockRouteOfEndedObservationDoesNotTakeLaterResponse(t *testing.T) {
 	require.True(t, ok)
 	require.True(t, cc.observationHandler.ForgetObservation(token))
 	// The route of the observation that ended is still open.
-	route, err := cc.openQBlockExchange(ctx, token, ended)
+	route, err := cc.openQBlockExchange(ctx, token, ended, true)
 	require.NoError(t, err)
 	defer route.Close()
 
@@ -2081,7 +2081,7 @@ func TestQBlockEndOfObservationKeepsRouteThatReusesToken(t *testing.T) {
 			cc.Client = netclient.New[*Conn](cc, nil, message.GetToken, nil)
 			token := message.Token("observe")
 			earlier := &qTestObservation{}
-			_, err := cc.openQBlockExchange(context.Background(), token, earlier)
+			_, err := cc.openQBlockExchange(context.Background(), token, earlier, true)
 			require.NoError(t, err)
 			earlier.ended.Store(true)
 
@@ -2094,7 +2094,7 @@ func TestQBlockEndOfObservationKeepsRouteThatReusesToken(t *testing.T) {
 			cc.ReleaseMessage(resp)
 			require.Empty(t, cc.qRoutes)
 
-			later, err := cc.openQBlockExchange(context.Background(), token, tc.later)
+			later, err := cc.openQBlockExchange(context.Background(), token, tc.later, true)
 			require.NoError(t, err)
 			cc.CancelObservationInstance(token, earlier)
 			select {
