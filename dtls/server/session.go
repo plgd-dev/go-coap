@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -25,7 +26,10 @@ type EventFunc = func()
 type Session struct {
 	onClose onclose.Callbacks
 
-	ctx atomic.Pointer[context.Context]
+	ctx       atomic.Pointer[context.Context]
+	baseCtx   context.Context
+	ctxValues map[interface{}]interface{}
+	contextMu sync.Mutex
 
 	cancel     context.CancelFunc
 	connection *coapNet.Conn
@@ -60,6 +64,7 @@ func newSession(
 ) *Session {
 	ctx, cancel := context.WithCancel(ctx)
 	s := &Session{
+		baseCtx:        ctx,
 		cancel:         cancel,
 		connection:     connection,
 		maxMessageSize: maxMessageSize,
@@ -99,8 +104,20 @@ func (s *Session) Context() context.Context {
 }
 
 // SetContextValue stores the value associated with key to context of connection.
+// Setting a key again replaces its value.
 func (s *Session) SetContextValue(key interface{}, val interface{}) {
-	ctx := context.WithValue(s.Context(), key, val)
+	s.contextMu.Lock()
+	defer s.contextMu.Unlock()
+	ctx := context.WithValue(s.baseCtx, key, val)
+	for k, v := range s.ctxValues {
+		if k != key {
+			ctx = context.WithValue(ctx, k, v)
+		}
+	}
+	if s.ctxValues == nil {
+		s.ctxValues = make(map[interface{}]interface{})
+	}
+	s.ctxValues[key] = val
 	s.ctx.Store(&ctx)
 }
 
