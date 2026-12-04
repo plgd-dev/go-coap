@@ -78,6 +78,41 @@ func TestUnmatchedResponseCannotTriggerAnotherResponse(t *testing.T) {
 	}
 }
 
+func TestRequestWithPendingTokenIsNotResponse(t *testing.T) {
+	requestHandlerCalls := 0
+	cfg := DefaultConfig
+	cfg.Handler = func(*responsewriter.ResponseWriter[*Conn], *pool.Message) {
+		requestHandlerCalls++
+	}
+	transport := &tcpClientWriteRecorder{}
+	cc := NewConnWithOpts(coapNet.NewConn(transport), &cfg)
+	defer func() { require.NoError(t, cc.Close()) }()
+
+	token := message.Token{0x42}
+	responseHandlerCalls := 0
+	cc.tokenHandlerContainer.Store(token.Hash(), func(_ *responsewriter.ResponseWriter[*Conn], _ *pool.Message) {
+		responseHandlerCalls++
+	})
+	writerMessage := pool.NewMessage(context.Background())
+	defer cc.ReleaseMessage(writerMessage)
+	writer := responsewriter.New(writerMessage, cc)
+
+	request := pool.NewMessage(context.Background())
+	request.SetCode(codes.POST)
+	request.SetToken(token)
+	cc.handleResponse(writer, request, true)
+	require.Equal(t, 1, requestHandlerCalls)
+	require.Zero(t, responseHandlerCalls)
+	_, pending := cc.tokenHandlerContainer.Load(token.Hash())
+	require.True(t, pending, "a peer request must not consume the pending response handler")
+
+	response := pool.NewMessage(context.Background())
+	response.SetCode(codes.Content)
+	response.SetToken(token)
+	cc.handleResponse(writer, response, true)
+	require.Equal(t, 1, responseHandlerCalls)
+}
+
 func TestPingSignalSendsPong(t *testing.T) {
 	transport := &tcpClientWriteRecorder{}
 	cfg := DefaultConfig

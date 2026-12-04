@@ -1080,7 +1080,11 @@ func (cc *Conn) blockwiseHandle(w *responsewriter.ResponseWriter[*Conn], r *pool
 }
 
 func (cc *Conn) handleResponse(w *responsewriter.ResponseWriter[*Conn], r *pool.Message, removeHandler bool) {
-	if len(r.Token()) == 0 && r.Code() >= codes.Created {
+	if r.Code() < codes.Created {
+		cc.observationHandler.Handle(w, r)
+		return
+	}
+	if len(r.Token()) == 0 {
 		if h, ok := cc.tokenlessHandler.Load(removeHandler); ok {
 			h(w, r)
 			return

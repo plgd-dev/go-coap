@@ -118,6 +118,31 @@ func TestHandleNotificationOrNextMatchesActiveObservation(t *testing.T) {
 	require.False(t, nextCalled, "matched notifications must not reach the next handler")
 }
 
+func TestHandleNotificationOrNextForwardsRequestWithObservationToken(t *testing.T) {
+	cc := new(ownershipClient)
+	nextCalls, notificationCalls := 0, 0
+	handler := NewHandler(cc, func(*responsewriter.ResponseWriter[*ownershipClient], *pool.Message) {
+		nextCalls++
+	}, nil)
+	token := message.Token("observe")
+	observation := newObservation(message.Message{Code: codes.GET, Token: token}, handler,
+		func(*pool.Message) { notificationCalls++ }, make(chan respObservationMessage, 1))
+	_, loaded := handler.observations.LoadOrStore(token.Hash(), observation)
+	require.False(t, loaded)
+	request := pool.NewMessage(context.Background())
+	defer cc.ReleaseMessage(request)
+	request.SetCode(codes.POST)
+	request.SetToken(token)
+	writerMessage := pool.NewMessage(context.Background())
+	defer cc.ReleaseMessage(writerMessage)
+	writer := responsewriter.New(writerMessage, cc)
+
+	require.False(t, handler.HandleNotificationOrNext(writer, request))
+	require.Equal(t, 1, nextCalls)
+	require.Zero(t, notificationCalls)
+	require.False(t, observation.Canceled())
+}
+
 func TestHandleNotificationFromChecksPeerAndLogsBeforeOwnershipTransfer(t *testing.T) {
 	peerA := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 5683}
 	peerB := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 2), Port: 5683}

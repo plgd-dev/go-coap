@@ -77,6 +77,10 @@ func (h *Handler[C]) Handle(w *responsewriter.ResponseWriter[C], r *pool.Message
 // observation handled the message.
 func (h *Handler[C]) HandleNotificationOrNext(w *responsewriter.ResponseWriter[C], r *pool.Message) bool {
 	code, messageID, token := r.Code(), r.MessageID(), r.Token()
+	if code < codes.Created {
+		h.next(w, r)
+		return false
+	}
 	if o, ok := h.observations.Load(r.Token().Hash()); ok {
 		if o.handleNotification(r) {
 			return true
@@ -104,6 +108,9 @@ func (h *Handler[C]) HandleNotificationFrom(r *pool.Message, remoteAddr net.Addr
 
 func (h *Handler[C]) handleNotification(r *pool.Message, remoteAddr net.Addr, checkPeer bool) bool {
 	code, messageID, token := r.Code(), r.MessageID(), r.Token()
+	if code < codes.Created {
+		return false
+	}
 	o, ok := h.observations.Load(r.Token().Hash())
 	if !ok {
 		if h.debug != nil {
