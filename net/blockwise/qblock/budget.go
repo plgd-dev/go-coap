@@ -5,8 +5,8 @@ import (
 	"sync/atomic"
 )
 
-// Each engine shares one quota across Q1 receivers, Q2 senders, client bodies,
-// and observations: at most 1/8 of process bytes and 1/64 of process slots.
+// Each engine shares one quota across Q1 receivers, Q2 senders, and client
+// bodies: at most 1/8 of process bytes and 1/64 of process slots.
 // The byte quota still permits a complete 16 MiB representation.
 const (
 	qProcessMaxBytes     = 256 << 20
@@ -15,11 +15,17 @@ const (
 	qEngineMaxTransfers  = 128
 )
 
+const (
+	qProcessMaxObservations = 8192
+	qEngineMaxObservations  = 128
+)
+
 // These process-wide ceilings also bound aggregate retention across server
 // connections, not just the per-peer limits. They do not affect legacy bodies.
 var (
-	qRetainedBytes     atomic.Int64
-	qRetainedTransfers atomic.Int64
+	qRetainedBytes        atomic.Int64
+	qRetainedTransfers    atomic.Int64
+	qRetainedObservations atomic.Int64
 )
 
 func qReserve(counter *atomic.Int64, amount, limit int64) bool {
@@ -69,6 +75,16 @@ func (b *Engine[C]) qReleaseTransfer() {
 	qRetainedTransfers.Add(-1)
 }
 
+// qReserveObservationLocked requires q2SendMu, which guards qObservations.
+func (b *Engine[C]) qReserveObservationLocked() bool {
+	return len(b.qObservations) < qEngineMaxObservations &&
+		qReserve(&qRetainedObservations, 1, qProcessMaxObservations)
+}
+
+func qReleaseObservation() {
+	qRetainedObservations.Add(-1)
+}
+
 // CloseQBlockTransfers releases datagram body state when its owning connection
 // closes. It is idempotent and prevents new Q state from being retained.
 func (b *Engine[C]) CloseQBlockTransfers() {
@@ -88,7 +104,7 @@ func (b *Engine[C]) CloseQBlockTransfers() {
 	b.q2Closed = true
 	clear(b.qCanceledObservations)
 	for key := range b.qObservations {
-		b.qReleaseTransfer()
+		qReleaseObservation()
 		delete(b.qObservations, key)
 	}
 	for key, transfer := range b.q2Senders {

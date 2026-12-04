@@ -37,7 +37,7 @@ func (b *Engine[C]) CancelQBlockObservation(token message.Token, remote net.Addr
 	if observation != nil {
 		delete(b.qObservations, key)
 		b.rememberQCancellationLocked(key)
-		b.qReleaseTransfer()
+		qReleaseObservation()
 		if transfer := b.q2Senders[observation.key]; transfer != nil {
 			delete(b.q2Senders, observation.key)
 			b.q2SendBytes -= transfer.size
@@ -90,7 +90,7 @@ func (b *Engine[C]) registerQObservation(r *pool.Message, remote net.Addr, szx S
 			b.qReleaseTransfer()
 			b.cc.ReleaseMessage(transfer.message)
 		}
-	} else if len(b.qObservations) >= 128 || !b.qReserveTransfer() {
+	} else if !b.qReserveObservationLocked() {
 		return ErrQBlockTooLarge
 	}
 	b.qObservations[key] = &qObservation{
@@ -197,5 +197,5 @@ func (b *Engine[C]) finishQNotificationLocked(generation *qObservation, observeP
 	// Retire the registration, but leave the terminal body available to recovery.
 	delete(b.qObservations, generation.registrationKey)
 	b.rememberQCancellationLocked(generation.registrationKey)
-	b.qReleaseTransfer()
+	qReleaseObservation()
 }
