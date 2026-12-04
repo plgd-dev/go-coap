@@ -115,6 +115,29 @@ func TestQBlockFetchBodyPayloadIsNotChargedAsControl(t *testing.T) {
 	require.False(t, charge, "later FETCH payload blocks are not charged")
 }
 
+func TestQBlockRouteOverflowKeepsNewestResponse(t *testing.T) {
+	var reported int
+	cc := &Conn{
+		session:     qContextSession{ctx: context.Background()},
+		errors:      func(error) { reported++ },
+		messagePool: pool.New(0, 0),
+	}
+	route := &qBlockRoute{cc: cc, messages: make(chan *pool.Message, 1)}
+	oldest := pool.NewMessage(context.Background())
+	oldest.SetObserve(1)
+	newest := pool.NewMessage(context.Background())
+	newest.SetObserve(2)
+	route.enqueueLocked(oldest)
+	route.enqueueLocked(newest)
+
+	got := <-route.messages
+	observe, err := got.Observe()
+	require.NoError(t, err)
+	require.Equal(t, uint32(2), observe)
+	require.Equal(t, 1, reported)
+	cc.ReleaseMessage(got)
+}
+
 func TestQBlockConfiguredProbingCapAndRouteCapacity(t *testing.T) {
 	parameters := qblock.DefaultConfig()
 	parameters.MaxPayloads, parameters.NonMaxRetransmit, parameters.MaxLatency = 64, 0, time.Second
