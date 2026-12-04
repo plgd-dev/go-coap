@@ -1831,6 +1831,9 @@ func (b *BlockWise[C]) processReceivedBlock(w *responsewriter.ResponseWriter[C],
 		b.debugf("blockwise: process block=%v block_type=%v num=%d more=%t matched_request=%t code=%v token=%x", r.MessageID(), block.blockType, block.num, block.more, matchedRequest, r.Code(), r.Token())
 	}
 	validUntil := b.getValidUntil(sentRequest)
+	if block.blockType == message.Block1 {
+		validUntil = time.Now().Add(b.expiration)
+	}
 	if block.blockType == message.Block2 && sentRequest == nil {
 		if endpointMismatch {
 			return false, errBlock2PeerEndpointMismatch

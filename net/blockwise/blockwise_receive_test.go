@@ -2,6 +2,7 @@ package blockwise
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"net"
 	"testing"
@@ -145,6 +146,52 @@ func TestBlockWiseReceiveExpiredTransfer(t *testing.T) {
 			require.Len(t, r.delivered[0], 3*testBlock1Size)
 		})
 	}
+}
+
+func TestBlockWiseReceiveBlock1ExpirationIgnoresPairedRequestDeadline(t *testing.T) {
+	cc := newTestClient()
+	token := message.Token{0x42}
+	discoverDeadline := time.Now().Add(time.Hour)
+	discoverCtx, cancel := context.WithDeadline(t.Context(), discoverDeadline)
+	defer cancel()
+	discoverRequest := cc.AcquireMessage(discoverCtx)
+	defer cc.ReleaseMessage(discoverRequest)
+	discoverRequest.SetCode(codes.GET)
+	discoverRequest.SetToken(token)
+
+	bw := New(cc, time.Minute, func(err error) { t.Error(err) }, func(gotToken message.Token) (*pool.Message, bool) {
+		if !bytes.Equal(gotToken, token) {
+			return nil, false
+		}
+		request := cc.AcquireMessage(discoverCtx)
+		require.NoError(t, discoverRequest.Clone(request))
+		return request, true
+	})
+	remote := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5683}
+	request := cc.AcquireMessage(t.Context())
+	defer cc.ReleaseMessage(request)
+	request.SetCode(codes.PUT)
+	request.SetToken(token)
+	require.NoError(t, request.SetPath("/resource"))
+	block, err := EncodeBlockOption(SZX1024, 0, true)
+	require.NoError(t, err)
+	request.SetOptionUint32(message.Block1, block)
+	request.SetBody(bytes.NewReader(make([]byte, testBlock1Size)))
+
+	writer := responsewriter.New(cc.AcquireMessage(t.Context()), cc)
+	defer cc.ReleaseMessage(writer.Message())
+	bw.Handle(writer, request, SZX1024, 64*1024, remote, func(*responsewriter.ResponseWriter[*testClient], *pool.Message) {
+		t.Fatal("incomplete Block1 request must not be delivered")
+	})
+	require.Equal(t, codes.Continue, writer.Message().Code())
+
+	exchangeKey, err := getMessageExchangeKey(request, remote)
+	require.NoError(t, err)
+	entry := bw.receivingMessagesCache.Load(exchangeKey)
+	require.NotNil(t, entry)
+	require.True(t, entry.ValidUntil.Load().Before(discoverDeadline),
+		"an unrelated Discover request deadline must not extend Block1 transfer lifetime")
+	require.WithinDuration(t, time.Now().Add(time.Minute), entry.ValidUntil.Load(), time.Second)
 }
 
 func TestBlockWiseReceiveBlock1RejectsMixedProtection(t *testing.T) {
