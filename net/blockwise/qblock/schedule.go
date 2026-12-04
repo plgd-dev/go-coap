@@ -92,6 +92,7 @@ func (s *q2SetJob[C]) response(ctx context.Context, num int64) (*pool.Message, e
 	if s.wholeBody {
 		s.b.q2SendMu.Lock()
 		if s.b.q2Senders[s.key] == s.generation {
+			s.generation.markSent(num)
 			s.generation.sentThrough = max(s.generation.sentThrough, num)
 		}
 		s.b.q2SendMu.Unlock()

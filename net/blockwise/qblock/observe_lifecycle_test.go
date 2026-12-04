@@ -96,3 +96,34 @@ func TestQBlockObserveNotificationContinuesAfterSinglePayloadSet(t *testing.T) {
 	require.NoError(t, err)
 	require.EqualValues(t, 1, num)
 }
+
+func TestQBlockContinueDoesNotSkipOrUseNeverSentSet(t *testing.T) {
+	cc := &qTestTransport{testClient: newTestClient(), jobs: make(map[string]qBlockTestJob)}
+	b := New(cc, nil)
+	defer b.CloseQBlockTransfers()
+
+	key := "replacement"
+	b.q2SendMu.Lock()
+	b.q2Senders[key] = &q2SendTransfer{
+		message:     pool.NewMessage(context.Background()),
+		sentThrough: 9,
+		sentPrefix:  9,
+		delay:       time.Millisecond,
+	}
+	b.q2SendMu.Unlock()
+
+	request := pool.NewMessage(context.Background())
+	request.SetType(message.NonConfirmable)
+
+	handled, err := b.prepareQ2NonSend(request, key, SZX16, []int64{50}, 100, true)
+	require.NoError(t, err)
+	require.True(t, handled, "a Continue beyond the sent prefix must be ignored")
+
+	handled, err = b.prepareQ2NonSend(request, key, SZX16, []int64{9}, 100, true)
+	require.NoError(t, err)
+	require.True(t, handled, "an already sent set must not be retransmitted")
+
+	handled, err = b.prepareQ2NonSend(request, key, SZX16, []int64{10}, 100, true)
+	require.NoError(t, err)
+	require.False(t, handled, "the next set in the sent prefix may be requested")
+}
