@@ -107,10 +107,16 @@ func New[C Client](response *pool.Message, cc C, requestOptions ...message.Optio
 // sender retransmits to an older peer whose handler answers codes.Empty until
 // it times out. Leaving the response unset sends a clean Empty Acknowledgement
 // in every version. See the UDP guide.
+//
+// If the No-Response option suppresses the code, no response is sent and an earlier response is discarded.
 func (r *ResponseWriter[C]) SetResponse(code codes.Code, contentFormat message.MediaType, d io.ReadSeeker, opts ...message.Option) error {
 	if r.noResponseValue != nil {
 		err := noresponse.IsNoResponseCode(code, *r.noResponseValue)
 		if err != nil {
+			r.response.SetCode(codes.Empty)
+			r.response.ResetOptionsTo(nil)
+			r.response.SetBody(nil)
+			r.response.SetModified(false)
 			return err
 		}
 	}
@@ -119,8 +125,8 @@ func (r *ResponseWriter[C]) SetResponse(code codes.Code, contentFormat message.M
 	r.response.ResetOptionsTo(opts)
 	if d != nil {
 		r.response.SetContentFormat(contentFormat)
-		r.response.SetBody(d)
 	}
+	r.response.SetBody(d)
 	return nil
 }
 
