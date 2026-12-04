@@ -44,6 +44,61 @@ func sendAndReadUDPDatagram(t *testing.T, c *net.UDPConn, req []byte) []byte {
 	return buf[:n]
 }
 
+func TestServerRejectsBlock1BodyAboveConfiguredLimit(t *testing.T) {
+	listener, err := coapNet.NewListenUDP("udp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	var handlerCalls atomic.Int32
+	s := udp.NewServer(
+		options.WithBlockwise(true, blockwise.SZX16, time.Second),
+		options.WithBlockwiseMaxReceiveBodySize(16),
+		options.WithHandlerFunc(func(w *responsewriter.ResponseWriter[*client.Conn], _ *pool.Message) {
+			handlerCalls.Add(1)
+			assert.NoError(t, w.SetResponse(codes.Changed, message.TextPlain, nil))
+		}),
+	)
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		assert.NoError(t, s.Serve(listener))
+	}()
+	defer func() {
+		s.Stop()
+		wg.Wait()
+	}()
+
+	serverAddr, ok := listener.LocalAddr().(*net.UDPAddr)
+	require.True(t, ok)
+	peer, err := net.DialUDP("udp4", nil, serverAddr)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, peer.Close()) }()
+
+	sendBlock := func(mid int32, block int64, more bool, payload []byte) codes.Code {
+		t.Helper()
+		blockValue, errB := blockwise.EncodeBlockOption(blockwise.SZX16, block, more)
+		require.NoError(t, errB)
+		req := pool.NewMessage(context.Background())
+		req.SetCode(codes.POST)
+		req.SetType(message.Confirmable)
+		req.SetMessageID(mid)
+		req.SetToken([]byte{0x01})
+		require.NoError(t, req.SetPath("/upload"))
+		req.SetOptionUint32(message.Block1, blockValue)
+		req.SetBody(bytes.NewReader(payload))
+		datagram, errM := req.MarshalWithEncoder(coder.DefaultCoder)
+		require.NoError(t, errM)
+		responseDatagram := sendAndReadUDPDatagram(t, peer, datagram)
+		response := pool.NewMessage(context.Background())
+		_, errM = response.UnmarshalWithDecoder(coder.DefaultCoder, responseDatagram)
+		require.NoError(t, errM)
+		return response.Code()
+	}
+
+	require.Equal(t, codes.Continue, sendBlock(0x3001, 0, true, bytes.Repeat([]byte{1}, 16)))
+	require.Equal(t, codes.RequestEntityTooLarge, sendBlock(0x3002, 1, false, []byte{2}))
+	require.Zero(t, handlerCalls.Load(), "oversized Block1 body must not reach the application")
+}
+
 func requireResetWithMID(t *testing.T, datagram []byte, mid uint16) {
 	t.Helper()
 	require.GreaterOrEqual(t, len(datagram), 4)
