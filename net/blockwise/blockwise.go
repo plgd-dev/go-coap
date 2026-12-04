@@ -1837,7 +1837,7 @@ func (b *BlockWise[C]) processReceivedBlock(w *responsewriter.ResponseWriter[C],
 		}
 		return false, errNoPairedRequest
 	}
-	if isObserveResponse(r) {
+	if isObserveResponse(r) && (sentRequest == nil || sentRequest.Code() != codes.FETCH) {
 		token, deadline, err := b.handleObserveResponse(sentRequest, block.remoteAddr)
 		if err != nil {
 			return matchedRequest, fmt.Errorf("cannot process message: %w", err)
