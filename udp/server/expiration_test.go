@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"net"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -57,6 +58,55 @@ func TestGetConnReplacesInactiveConnection(t *testing.T) {
 	require.Zero(t, monitor.notices.Load(), "closed connections must not be refreshed")
 	require.NoError(t, next.Context().Err())
 	getClose(next)()
+}
+
+func TestGetConnWaitsForOnNewConn(t *testing.T) {
+	server := New()
+	listener, err := coapNet.NewListenUDP("udp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer listener.Close()
+	remote := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 12345}
+	local := listener.LocalAddr().(*net.UDPAddr)
+	onNewConnStarted := make(chan struct{})
+	releaseOnNewConn := make(chan struct{})
+	var releaseOnce sync.Once
+	server.cfg.OnNewConn = func(*client.Conn) {
+		close(onNewConnStarted)
+		<-releaseOnNewConn
+	}
+	defer func() {
+		releaseOnce.Do(func() { close(releaseOnNewConn) })
+		server.Stop()
+	}()
+
+	type result struct {
+		conn    *client.Conn
+		created bool
+		err     error
+	}
+	results := make(chan result, 2)
+	go func() {
+		conn, created, err := server.getConn(listener, remote, local, true)
+		results <- result{conn: conn, created: created, err: err}
+	}()
+	<-onNewConnStarted
+
+	go func() {
+		conn, created, err := server.getConn(listener, remote, local, true)
+		results <- result{conn: conn, created: created, err: err}
+	}()
+	select {
+	case got := <-results:
+		t.Fatalf("connection lookup returned before OnNewConn completed: %+v", got)
+	case <-time.After(25 * time.Millisecond):
+	}
+
+	releaseOnce.Do(func() { close(releaseOnNewConn) })
+	first, second := <-results, <-results
+	require.NoError(t, first.err)
+	require.NoError(t, second.err)
+	require.Same(t, first.conn, second.conn)
+	require.NotEqual(t, first.created, second.created, "only one lookup should create the connection")
 }
 
 func TestGetConnOnlyChecksInactivity(t *testing.T) {
