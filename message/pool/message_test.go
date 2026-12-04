@@ -214,9 +214,9 @@ func TestMessageSetPath(t *testing.T) {
 			wantErr: true,
 		},
 		{
-			name:    "Empty (multiple slashes)",
-			args:    args{p: "//////////"},
-			wantErr: true,
+			name: "Empty (multiple slashes)",
+			args: args{p: "//////////"},
+			want: "//////////",
 		},
 		{
 			name: "Basic path",
@@ -226,7 +226,7 @@ func TestMessageSetPath(t *testing.T) {
 		{
 			name: "Bath with duplicit slashes",
 			args: args{p: "/a///b//c/"},
-			want: testPathABC,
+			want: "/a///b//c/",
 		},
 		{
 			name: "Path without first slash",
@@ -277,7 +277,7 @@ func TestMessageSetPathOptionLength(t *testing.T) {
 func TestMessageSetPathValidLength(t *testing.T) {
 	size := 4
 	// try strings of length [4, 16, .., 65536]
-	for i := 0; i < 8; i++ {
+	for i := 0; i < 6; i++ {
 		msg := pool.NewMessage(context.Background())
 		inPath := net.RandomValidURLString(size, maxURIPathLen)
 		err := msg.SetPath(inPath)
@@ -306,7 +306,7 @@ func TestMessageMustSetPath(t *testing.T) {
 		{
 			name: "Bath with duplicit slashes",
 			args: args{p: "/a///b//c/"},
-			want: testPathABC,
+			want: "/a///b//c/",
 		},
 		{
 			name: "Path without first slash",

@@ -47,6 +47,9 @@ func setPath(options Options, optionID OptionID, buf []byte, path string) (Optio
 	if path[0] == '/' {
 		path = path[1:]
 	}
+	if len(path) == 0 {
+		return options, 0, nil
+	}
 	requiredSize, err := GetPathBufferSize(path)
 	if err != nil {
 		return options, -1, err
@@ -56,30 +59,23 @@ func setPath(options Options, optionID OptionID, buf []byte, path string) (Optio
 	}
 	o := options.Remove(optionID)
 	encoded := 0
-	for start := 0; start < len(path); {
-		subPath := path[start:]
-		end := strings.Index(subPath, "/")
-		if end == 0 {
-			start++
-			continue
-		}
-		if end < 0 {
-			end = len(subPath)
-		}
+	// Keep every segment, including empty segments, so SetPath re-encodes
+	// exactly the path returned by Path.
+	for _, segment := range strings.Split(path, "/") {
 		data := buf[encoded:]
 		var enc int
 		var err error
-		o, enc, err = o.AddString(data, optionID, subPath[:end])
+		o, enc, err = o.AddString(data, optionID, segment)
 		if err != nil {
 			return o, -1, err
 		}
 		encoded += enc
-		start += end + 1
 	}
 	return o, encoded, nil
 }
 
 // SetPath splits path by '/' to URIPath options and copies it to buffer.
+// Empty segments are kept, so "/a/b", "/a//b", and "/a/b/" are distinct paths.
 //
 // Returns modified options, number of used buf bytes and error if occurs.
 // On error, the original options remain unchanged.
@@ -91,6 +87,7 @@ func (options Options) SetPath(buf []byte, path string) (Options, int, error) {
 }
 
 // SetLocationPath splits path by '/' to LocationPath options and copies it to buffer.
+// Empty segments are kept, as in SetPath.
 //
 // Returns modified options, number of used buf bytes and error if occurs.
 // On error, the original options remain unchanged.
