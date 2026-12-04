@@ -1,11 +1,12 @@
 # Workflow to run tests, publish coverage to codecov and run SonarCloud scan
 name: Test
 
-# Run for events in main repository (for forked repository look in test-for-fork.yml)
+# Fork PRs also run the main test jobs when targeting the OSCORE integration branch.
 on:
   push:
     branches:
       - master
+      - feat/oscore-edhoc
   pull_request:
   workflow_dispatch:
 
@@ -28,6 +29,7 @@ jobs:
   qblock:
     if: github.event_name == 'push' ||
       (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) ||
+      (github.event_name == 'pull_request' && github.event.pull_request.base.ref == 'feat/oscore-edhoc') ||
       github.event_name == 'workflow_dispatch'
     permissions:
       contents: read
@@ -37,6 +39,7 @@ jobs:
   oscore-interop:
     if: github.event_name == 'push' ||
       (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) ||
+      (github.event_name == 'pull_request' && github.event.pull_request.base.ref == 'feat/oscore-edhoc') ||
       github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     permissions:
@@ -113,9 +116,9 @@ jobs:
           retention-days: 7
 
   test:
-    # don't run for forks
     if: github.event_name == 'push' ||
       (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) ||
+      (github.event_name == 'pull_request' && github.event.pull_request.base.ref == 'feat/oscore-edhoc') ||
       github.event_name == 'workflow_dispatch'
 
     runs-on: ${{ matrix.os }}
@@ -219,6 +222,7 @@ jobs:
   oscore-next-go:
     if: github.event_name == 'push' ||
       (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) ||
+      (github.event_name == 'pull_request' && github.event.pull_request.base.ref == 'feat/oscore-edhoc') ||
       github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     continue-on-error: true
@@ -238,6 +242,8 @@ jobs:
   
   coverage-sonar-cloud-scan:
     needs: test
+    if: github.event_name != 'pull_request' ||
+      github.event.pull_request.head.repo.full_name == github.repository
     # The type of runner that the job will run on
     runs-on: ubuntu-latest
     permissions:
