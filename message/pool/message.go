@@ -339,40 +339,42 @@ func (r *Message) RequestTags(b [][]byte) (int, error) {
 	return r.GetOptionAllBytes(message.RequestTag, b)
 }
 
-func (r *Message) AddQuery(query string) {
-	r.AddOptionString(message.URIQuery, query)
+func (r *Message) AddQuery(query string) error {
+	return r.AddOptionString(message.URIQuery, query)
 }
 
 func (r *Message) GetOptionUint32(id message.OptionID) (uint32, error) {
 	return r.msg.Options.GetUint32(id)
 }
 
-func (r *Message) SetOptionString(opt message.OptionID, value string) {
+func (r *Message) SetOptionString(opt message.OptionID, value string) error {
 	opts, used, err := r.msg.Options.SetString(r.valueBuffer, opt, value)
 	if errors.Is(err, message.ErrTooSmall) {
 		r.valueBuffer = append(r.valueBuffer, make([]byte, used)...)
 		opts, used, err = r.msg.Options.SetString(r.valueBuffer, opt, value)
 	}
 	if err != nil {
-		panic(fmt.Errorf("cannot set string option: %w", err))
+		return fmt.Errorf("cannot set string option: %w", err)
 	}
 	r.msg.Options = opts
 	r.valueBuffer = r.valueBuffer[used:]
 	r.isModified = true
+	return nil
 }
 
-func (r *Message) AddOptionString(opt message.OptionID, value string) {
+func (r *Message) AddOptionString(opt message.OptionID, value string) error {
 	opts, used, err := r.msg.Options.AddString(r.valueBuffer, opt, value)
 	if errors.Is(err, message.ErrTooSmall) {
 		r.valueBuffer = append(r.valueBuffer, make([]byte, used)...)
 		opts, used, err = r.msg.Options.AddString(r.valueBuffer, opt, value)
 	}
 	if err != nil {
-		panic(fmt.Errorf("cannot add string option: %w", err))
+		return fmt.Errorf("cannot add string option: %w", err)
 	}
 	r.msg.Options = opts
 	r.valueBuffer = r.valueBuffer[used:]
 	r.isModified = true
+	return nil
 }
 
 func (r *Message) AddOptionBytes(opt message.OptionID, value []byte) {
