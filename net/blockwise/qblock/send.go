@@ -38,6 +38,7 @@ type q2ResponseLoadContext struct {
 	identity string
 	szx      SZX
 	num      int64
+	more     bool
 }
 
 func q2TransferKey(r *pool.Message, remoteAddr net.Addr) string {
@@ -73,7 +74,7 @@ func (b *Engine[C]) handleQBlock2(
 		return err
 	}
 	response, err := b.loadQ2Response(w, request, q2ResponseLoadContext{
-		remote: remoteAddr, key: key, identity: identity, szx: szx, num: num,
+		remote: remoteAddr, key: key, identity: identity, szx: szx, num: num, more: more,
 	}, next)
 	if err != nil {
 		return err
@@ -148,6 +149,17 @@ func (b *Engine[C]) invalidateTerminalQ2Observation(r *pool.Message, remoteAddr 
 		transport.CancelQBlock("q2:" + key)
 	}
 	b.q2SendMu.Unlock()
+}
+
+func q2ResumesBodyRequest(r *pool.Message, more bool) bool {
+	if !qBodyMethod(r.Code()) {
+		return false
+	}
+	if r.Body() != nil {
+		return false
+	}
+	requestSize, _ := r.GetOptionUint32(message.Size1)
+	return !more || optionCount(r, message.QBlock2) != 1 || requestSize != 0
 }
 
 func validQ2First(nums []int64, first int64) bool {
@@ -269,7 +281,7 @@ func (b *Engine[C]) loadQ2Response(w *responsewriter.ResponseWriter[C], request 
 	if !errors.Is(err, errQBlock2ResponseNotFound) {
 		return response, err
 	}
-	if ctx.num != 0 {
+	if ctx.num != 0 || q2ResumesBodyRequest(request, ctx.more) {
 		return nil, ErrQBlockInvalidNUM
 	}
 	handlerRequest := b.cloneMessage(request)

@@ -470,6 +470,43 @@ func TestQBlock2NegotiatedSZXRetransmissionReusesCachedResponse(t *testing.T) {
 	require.Equal(t, bytes.Repeat([]byte("A"), 16), body)
 }
 
+func TestQBlock2BodyMethodRecoveryWithoutRetainedResponse(t *testing.T) {
+	tests := []struct {
+		name       string
+		code       codes.Code
+		num        int64
+		more       bool
+		oneQBlock2 bool
+		size1      bool
+		payload    bool
+		wantReject bool
+	}{
+		{name: "upload recovery block 0", code: codes.POST, num: 0, more: false, oneQBlock2: true, wantReject: true},
+		{name: "payloadless POST block 0", code: codes.POST, num: 0, more: false, oneQBlock2: true, wantReject: true},
+		{name: "whole response M=1", code: codes.POST, num: 0, more: true, oneQBlock2: true, wantReject: false},
+		{name: "GET block 0", code: codes.GET, num: 0, more: false, oneQBlock2: true, wantReject: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			request := pool.NewMessage(context.Background())
+			request.SetCode(tt.code)
+			value, err := EncodeQBlockOption(SZX16, tt.num, tt.more)
+			require.NoError(t, err)
+			request.SetOptionUint32(message.QBlock2, value)
+			if !tt.oneQBlock2 {
+				request.AddOptionUint32(message.QBlock2, value)
+			}
+			if tt.size1 {
+				request.SetOptionUint32(message.Size1, 1)
+			}
+			if tt.payload {
+				request.SetBody(bytes.NewReader([]byte("payload")))
+			}
+			require.Equal(t, tt.wantReject, q2ResumesBodyRequest(request, tt.more))
+		})
+	}
+}
+
 func TestQBlock2NegotiatedSZXHijackedRequestBodyIsIndependent(t *testing.T) {
 	cc := &qTestTransport{testClient: newTestClient(), jobs: make(map[string]qBlockTestJob)}
 	b := New(cc, func(error) {})
