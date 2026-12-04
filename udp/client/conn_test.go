@@ -1190,6 +1190,45 @@ func TestConnRejectUnknownCriticalOptions(t *testing.T) {
 	}
 }
 
+func TestConnRequestMonitorSeesUnknownCriticalOptions(t *testing.T) {
+	l, err := coapNet.NewListenUDP("udp", "")
+	require.NoError(t, err)
+	defer l.Close()
+	var wg sync.WaitGroup
+	defer wg.Wait()
+
+	seen := make(chan int32, 2)
+	s := udp.NewServer(options.WithRequestMonitor(func(_ *client.Conn, req *pool.Message) (bool, error) {
+		seen <- req.MessageID()
+		return true, nil
+	}))
+	defer s.Stop()
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		require.NoError(t, s.Serve(l))
+	}()
+
+	conn, err := net.Dial("udp", l.LocalAddr().String())
+	require.NoError(t, err)
+	defer conn.Close()
+
+	rawRequests := [][]byte{
+		{0x40, 0x01, 0x12, 0x34, 0xd0, 99 - 13},
+		{0x50, 0x01, 0x12, 0x35, 0xd0, 99 - 13},
+	}
+	for _, raw := range rawRequests {
+		_, err = conn.Write(raw)
+		require.NoError(t, err)
+		select {
+		case mid := <-seen:
+			require.Equal(t, int32(raw[2])<<8|int32(raw[3]), mid)
+		case <-time.After(time.Second):
+			t.Fatal("request monitor was not called")
+		}
+	}
+}
+
 func TestConnDropNonConfirmableWithUnknownCriticalOptions(t *testing.T) {
 	l, err := coapNet.NewListenUDP("udp", "")
 	require.NoError(t, err)

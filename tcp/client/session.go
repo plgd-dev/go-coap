@@ -225,17 +225,17 @@ func (s *Session) handleReceivedRequest(cc *Conn, req *pool.Message) (bool, erro
 			return true, nil
 		}
 	}
-	drop, err := s.shouldDropRequest(req)
+	drop, err := s.requestMonitor(cc, req)
 	if err != nil {
-		return false, err
+		return false, fmt.Errorf("request monitor: %w", err)
 	}
 	if drop {
 		return true, nil
 	}
 
-	drop, err = s.requestMonitor(cc, req)
+	drop, err = s.shouldDropRequest(req)
 	if err != nil {
-		return false, fmt.Errorf("request monitor: %w", err)
+		return false, err
 	}
 	if drop {
 		return true, nil
