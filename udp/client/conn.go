@@ -672,6 +672,14 @@ func (cc *Conn) ProcessReceivedMessage(req *pool.Message) {
 	cc.processReceivedMessage(req, cc, cc.handleReq)
 }
 
+// StopReceivedMessageProcessing stops dispatching received messages and waits
+// for any active handler to return.
+func (cc *Conn) StopReceivedMessageProcessing() {
+	if cc.receivedMessageReader != nil {
+		cc.receivedMessageReader.StopAndWait()
+	}
+}
+
 func (cc *Conn) Session() Session {
 	return cc.session
 }
@@ -1356,8 +1364,8 @@ func (cc *Conn) Run() error {
 	return cc.session.Run(cc)
 }
 
-// AddOnClose calls f when connection processing ends. If shutdown has already
-// started, f is called immediately.
+// AddOnClose calls f when connection processing ends. If close callbacks have
+// already run, f is called immediately.
 func (cc *Conn) AddOnClose(f EventFunc) {
 	cc.session.AddOnClose(f)
 }
@@ -2415,9 +2423,7 @@ func (cc *Conn) enqueueIncomingRequest(req *pool.Message) error {
 		}
 	}
 	reqMessageID, sequence := req.MessageID(), req.Sequence()
-	select {
-	case cc.receivedMessageReader.C() <- req:
-	case <-cc.Context().Done():
+	if !cc.receivedMessageReader.Push(req) {
 		cc.deletePendingMessage(reqMessageID, sequence)
 		cc.ReleaseMessage(req)
 	}

@@ -10,6 +10,7 @@ import (
 type ReceivedMessageReaderClient interface {
 	Done() <-chan struct{}
 	ProcessReceivedMessage(req *pool.Message)
+	ReleaseMessage(req *pool.Message)
 }
 
 type ReceivedMessageReader[C ReceivedMessageReaderClient] struct {
@@ -20,6 +21,10 @@ type ReceivedMessageReader[C ReceivedMessageReaderClient] struct {
 		mutex           sync.Mutex
 		loopDone        chan struct{}
 		readingMessages *atomic.Bool
+		stopping        chan struct{}
+		stopped         bool
+		loops           sync.WaitGroup
+		pushers         sync.WaitGroup
 	}
 }
 
@@ -32,12 +37,18 @@ func NewReceivedMessageReader[C ReceivedMessageReaderClient](cc C, queueSize int
 			mutex           sync.Mutex
 			loopDone        chan struct{}
 			readingMessages *atomic.Bool
+			stopping        chan struct{}
+			stopped         bool
+			loops           sync.WaitGroup
+			pushers         sync.WaitGroup
 		}{
 			loopDone:        make(chan struct{}),
 			readingMessages: atomic.NewBool(true),
+			stopping:        make(chan struct{}),
 		},
 	}
 
+	r.private.loops.Add(1)
 	go r.loop(r.private.loopDone, r.private.readingMessages)
 	return &r
 }
@@ -47,6 +58,27 @@ func (r *ReceivedMessageReader[C]) C() chan<- *pool.Message {
 	return r.queue
 }
 
+// Push queues a received message unless shutdown has started.
+func (r *ReceivedMessageReader[C]) Push(req *pool.Message) bool {
+	r.private.mutex.Lock()
+	if r.private.stopped {
+		r.private.mutex.Unlock()
+		return false
+	}
+	r.private.pushers.Add(1)
+	r.private.mutex.Unlock()
+	defer r.private.pushers.Done()
+
+	select {
+	case r.queue <- req:
+		return true
+	case <-r.private.stopping:
+		return false
+	case <-r.cc.Done():
+		return false
+	}
+}
+
 // The loop function continuously listens to messages. IT can be replaced with a new one by calling the TryToReplaceLoop function,
 // ensuring that only one loop is reading from the queue at a time.
 // The loopDone channel is used to signal when the loop should be closed.
@@ -54,13 +86,27 @@ func (r *ReceivedMessageReader[C]) C() chan<- *pool.Message {
 // When the loop is not reading from the queue, it sets readingMessages to false, and when it starts reading again, it sets it to true.
 // If the client is closed, the loop also closes.
 func (r *ReceivedMessageReader[C]) loop(loopDone chan struct{}, readingMessages *atomic.Bool) {
+	defer r.private.loops.Done()
 	for {
+		select {
+		case <-r.private.stopping:
+			return
+		default:
+		}
 		select {
 		// if the loop is replaced, the old loop will be closed
 		case <-loopDone:
 			return
+		case <-r.private.stopping:
+			return
 		// process received message until the queue is empty
 		case req := <-r.queue:
+			select {
+			case <-r.private.stopping:
+				r.cc.ReleaseMessage(req)
+				return
+			default:
+			}
 			// This signalizes that the loop is not reading messages.
 			readingMessages.Store(false)
 			r.cc.ProcessReceivedMessage(req)
@@ -82,7 +128,7 @@ func (r *ReceivedMessageReader[C]) loop(loopDone chan struct{}, readingMessages 
 // and new loopDone and readingMessages channels and variables are created.
 func (r *ReceivedMessageReader[C]) TryToReplaceLoop() {
 	r.private.mutex.Lock()
-	if r.private.readingMessages.Load() {
+	if r.private.stopped || r.private.readingMessages.Load() {
 		r.private.mutex.Unlock()
 		return
 	}
@@ -92,5 +138,28 @@ func (r *ReceivedMessageReader[C]) TryToReplaceLoop() {
 	readingMessages := atomic.NewBool(true)
 	r.private.loopDone = loopDone
 	r.private.readingMessages = readingMessages
+	r.private.loops.Add(1)
 	go r.loop(loopDone, readingMessages)
+}
+
+// StopAndWait stops message dispatch, waits for an active handler to return,
+// and releases messages that were queued but not yet processed.
+func (r *ReceivedMessageReader[C]) StopAndWait() {
+	r.private.mutex.Lock()
+	if !r.private.stopped {
+		r.private.stopped = true
+		close(r.private.stopping)
+	}
+	r.private.mutex.Unlock()
+
+	r.private.pushers.Wait()
+	r.private.loops.Wait()
+	for {
+		select {
+		case req := <-r.queue:
+			r.cc.ReleaseMessage(req)
+		default:
+			return
+		}
+	}
 }

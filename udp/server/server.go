@@ -633,7 +633,7 @@ func (s *Server) getOrCreateConn(udpConn *coapNet.UDPConn, raddr, laddr *net.UDP
 		if err := session.Close(); err != nil {
 			s.cfg.Errors(fmt.Errorf("cannot close session: %w", err))
 		}
-		session.shutdown()
+		session.shutdown(cc.StopReceivedMessageProcessing)
 	})
 	cc.AddOnClose(func() {
 		s.connsMutex.Lock()

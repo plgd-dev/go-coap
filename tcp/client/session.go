@@ -123,7 +123,7 @@ func (s *Session) SetContextValue(key interface{}, val interface{}) {
 	s.ctx.Store(&ctx)
 }
 
-// Done signalizes that connection is not more processed.
+// Done signals that connection shutdown has started.
 func (s *Session) Done() <-chan struct{} {
 	return s.done
 }
@@ -132,8 +132,11 @@ func (s *Session) AddOnClose(f EventFunc) {
 	s.onClose.Add(f)
 }
 
-func (s *Session) shutdown() {
-	defer close(s.done)
+func (s *Session) shutdown(stopReceivedMessages func()) {
+	close(s.done)
+	if stopReceivedMessages != nil {
+		stopReceivedMessages()
+	}
 	s.onClose.Close()
 }
 
@@ -327,7 +330,7 @@ func (s *Session) Run(cc *Conn) (err error) {
 		if err == nil {
 			err = err1
 		}
-		s.shutdown()
+		s.shutdown(cc.receivedMessageReader.StopAndWait)
 	}()
 	if s.errSendCSM != nil {
 		return s.errSendCSM
