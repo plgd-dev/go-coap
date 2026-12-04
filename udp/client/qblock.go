@@ -808,7 +808,8 @@ func (cc *Conn) qBlockProbeRate(msg *pool.Message) error {
 
 func qBlockRateIdentity(msg *pool.Message) (bool, string, int64, bool, error) {
 	control := msg.Code() == codes.RequestEntityIncomplete ||
-		(msg.Code() == codes.GET || msg.Code() == codes.FETCH) && msg.HasOption(message.QBlock2)
+		(msg.Code() == codes.GET || msg.Code() == codes.FETCH) &&
+			msg.HasOption(message.QBlock2) && !msg.HasOption(message.QBlock1)
 	if control {
 		wire, err := msg.MarshalWithEncoder(coder.DefaultCoder)
 		if err != nil {

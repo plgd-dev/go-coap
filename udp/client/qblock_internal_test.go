@@ -70,6 +70,30 @@ func TestQBlockProbingRateAndPeerProgress(t *testing.T) {
 	require.ErrorIs(t, cc.qBlockProbeRate(msg), context.Canceled)
 }
 
+func TestQBlockFetchBodyPayloadIsNotChargedAsControl(t *testing.T) {
+	msg := pool.NewMessage(context.Background())
+	msg.SetCode(codes.FETCH)
+	msg.SetType(message.NonConfirmable)
+	msg.SetMessageID(123)
+	msg.SetOptionUint32(message.QBlock2, 0)
+	control, _, _, charge, err := qBlockRateIdentity(msg)
+	require.NoError(t, err)
+	require.True(t, control)
+	require.True(t, charge)
+
+	msg.SetOptionUint32(message.QBlock1, 8)
+	require.NoError(t, msg.SetRequestTag([]byte("fetch")))
+	control, _, _, charge, err = qBlockRateIdentity(msg)
+	require.NoError(t, err)
+	require.False(t, control)
+	require.True(t, charge, "NUM 0 of a FETCH body is charged once")
+	msg.SetOptionUint32(message.QBlock1, 24)
+	control, _, _, charge, err = qBlockRateIdentity(msg)
+	require.NoError(t, err)
+	require.False(t, control)
+	require.False(t, charge, "later FETCH payload blocks are not charged")
+}
+
 func TestQBlockConfiguredProbingCapAndRouteCapacity(t *testing.T) {
 	parameters := qblock.DefaultConfig()
 	parameters.MaxPayloads, parameters.NonMaxRetransmit, parameters.MaxLatency = 64, 0, time.Second
