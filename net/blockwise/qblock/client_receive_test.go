@@ -144,6 +144,36 @@ func TestQBlock2FetchRecoveryPreservesSelectorBody(t *testing.T) {
 	require.Equal(t, []byte("selector"), body)
 }
 
+func TestQBlock2RepeatsOnlyUnacknowledgedIdempotentRequest(t *testing.T) {
+	tests := []struct {
+		name string
+		t    message.Type
+		code codes.Code
+		want bool
+	}{
+		{name: "CON POST", t: message.Confirmable, code: codes.POST, want: false},
+		{name: "CON GET", t: message.Confirmable, code: codes.GET, want: false},
+		{name: "NON POST", t: message.NonConfirmable, code: codes.POST, want: false},
+		{name: "NON PATCH", t: message.NonConfirmable, code: codes.PATCH, want: false},
+		{name: "NON GET", t: message.NonConfirmable, code: codes.GET, want: true},
+		{name: "NON PUT", t: message.NonConfirmable, code: codes.PUT, want: true},
+		{name: "NON FETCH", t: message.NonConfirmable, code: codes.FETCH, want: true},
+		{name: "NON iPATCH", t: message.NonConfirmable, code: codes.IPATCH, want: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			client := newTestClient()
+			engine := New(client, nil)
+			request := client.AcquireMessage(context.Background())
+			defer client.ReleaseMessage(request)
+			request.SetType(tt.t)
+			request.SetCode(tt.code)
+			receiver := q2BodyReceiver[*testClient]{b: engine, req: request}
+			require.Equal(t, tt.want, receiver.repeatable())
+		})
+	}
+}
+
 func TestCopyRequestBodyErrorsAndEmptyBody(t *testing.T) {
 	seekErr := errors.New("seek failed")
 	readErr := errors.New("read failed")
