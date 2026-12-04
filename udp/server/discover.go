@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"sync"
 
 	"github.com/plgd-dev/go-coap/v3/internal/writecontext"
 	"github.com/plgd-dev/go-coap/v3/message"
@@ -62,12 +63,15 @@ func (s *Server) DiscoveryRequest(req *pool.Message, address string, receiverFun
 	}
 	s.multicastRequests.Store(token.Hash(), req)
 	defer s.multicastRequests.Delete(token.Hash())
-	if _, loaded := s.multicastHandler.LoadOrStore(token.Hash(), func(w *responsewriter.ResponseWriter[*client.Conn], r *pool.Message) {
-		receiverFunc(w.Conn(), r)
-	}); loaded {
+	handler := &multicastResponseHandler{
+		active:       true,
+		receiverFunc: receiverFunc,
+	}
+	if _, loaded := s.multicastHandler.LoadOrStore(token.Hash(), handler); loaded {
 		return pkgErrors.ErrKeyAlreadyExists
 	}
 	defer func() {
+		handler.closeAndWait()
 		_, _ = s.multicastHandler.LoadAndDelete(token.Hash())
 	}()
 
@@ -88,4 +92,32 @@ func (s *Server) DiscoveryRequest(req *pool.Message, address string, receiverFun
 	case <-s.ctx.Done():
 		return fmt.Errorf("server was closed: %w", s.ctx.Err())
 	}
+}
+
+type multicastResponseHandler struct {
+	mutex        sync.Mutex
+	active       bool
+	callbacks    sync.WaitGroup
+	receiverFunc func(cc *client.Conn, resp *pool.Message)
+}
+
+func (h *multicastResponseHandler) handle(w *responsewriter.ResponseWriter[*client.Conn], r *pool.Message) bool {
+	h.mutex.Lock()
+	if !h.active {
+		h.mutex.Unlock()
+		return false
+	}
+	h.callbacks.Add(1)
+	h.mutex.Unlock()
+
+	defer h.callbacks.Done()
+	h.receiverFunc(w.Conn(), r)
+	return true
+}
+
+func (h *multicastResponseHandler) closeAndWait() {
+	h.mutex.Lock()
+	h.active = false
+	h.mutex.Unlock()
+	h.callbacks.Wait()
 }
