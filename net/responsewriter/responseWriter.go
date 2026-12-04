@@ -89,10 +89,15 @@ func New[C Client](response *pool.Message, cc C, requestOptions ...message.Optio
 }
 
 // SetResponse simplifies the setup of the response for the request. ETags must be set via options. For advanced setup, use Message().
+// If the No-Response option suppresses the code, no response is sent and an earlier response is discarded.
 func (r *ResponseWriter[C]) SetResponse(code codes.Code, contentFormat message.MediaType, d io.ReadSeeker, opts ...message.Option) error {
 	if r.noResponseValue != nil {
 		err := noresponse.IsNoResponseCode(code, *r.noResponseValue)
 		if err != nil {
+			r.response.SetCode(codes.Empty)
+			r.response.ResetOptionsTo(nil)
+			r.response.SetBody(nil)
+			r.response.SetModified(false)
 			return err
 		}
 	}
@@ -101,8 +106,8 @@ func (r *ResponseWriter[C]) SetResponse(code codes.Code, contentFormat message.M
 	r.response.ResetOptionsTo(opts)
 	if d != nil {
 		r.response.SetContentFormat(contentFormat)
-		r.response.SetBody(d)
 	}
+	r.response.SetBody(d)
 	return nil
 }
 
