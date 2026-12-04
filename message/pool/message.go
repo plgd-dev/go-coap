@@ -448,8 +448,10 @@ func (r *Message) SetContentFormat(contentFormat message.MediaType) {
 	r.SetOptionUint32(message.ContentFormat, uint32(contentFormat))
 }
 
+// SetObserve sets Observe option. Only the 24 least significant bits of observe
+// are used (RFC 7641 section 4.4).
 func (r *Message) SetObserve(observe uint32) {
-	r.SetOptionUint32(message.Observe, observe)
+	r.SetOptionUint32(message.Observe, observe&message.MaxObserve)
 }
 
 func (r *Message) Observe() (uint32, error) {

@@ -710,3 +710,32 @@ func TestSetMessagePreservesAliasedOptions(t *testing.T) {
 	require.Equal(t, want, msg.Options())
 	require.Equal(t, want, msg.Options())
 }
+
+func TestMessageSetObserveUses24Bits(t *testing.T) {
+	tests := []struct {
+		name    string
+		observe uint32
+		want    uint32
+	}{
+		{name: "max", observe: message.MaxObserve, want: message.MaxObserve},
+		{name: "wrap", observe: message.MaxObserve + 1, want: 0},
+		{name: "after-wrap", observe: message.MaxObserve + 6, want: 5},
+		{name: "max-uint32", observe: ^uint32(0), want: message.MaxObserve},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			msg := pool.NewMessage(context.Background())
+			msg.SetCode(codes.Content)
+			msg.SetObserve(tt.observe)
+			data, err := msg.MarshalWithEncoder(coder.DefaultCoder)
+			require.NoError(t, err)
+
+			received := pool.NewMessage(context.Background())
+			_, err = received.UnmarshalWithDecoder(coder.DefaultCoder, data)
+			require.NoError(t, err)
+			got, err := received.Observe()
+			require.NoError(t, err)
+			require.Equal(t, tt.want, got)
+		})
+	}
+}
