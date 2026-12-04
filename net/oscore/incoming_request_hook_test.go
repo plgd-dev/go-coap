@@ -575,3 +575,84 @@ func TestProcessorIncomingRequestHookConcurrent(t *testing.T) {
 		t.Error(err)
 	}
 }
+
+// An application that removes a peer's earlier context once a request under
+// the peer's new context is verified leaves one context: the old session's
+// keys no longer authenticate, and outgoing requests still find a context.
+func TestIncomingRequestHookReplacesPeerContext(t *testing.T) {
+	newPair := func(cR, cI byte, secret byte) (*Context, *Context) {
+		t.Helper()
+		master := []byte{secret, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}
+		c, err := NewContext(ContextConfig{
+			UnsafeVolatileSenderSequence: true, AcceptReplayStateLoss: true,
+			MasterSecret: master, SenderID: []byte{cR}, RecipientID: []byte{cI},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		s, err := NewContext(ContextConfig{
+			UnsafeVolatileSenderSequence: true, AcceptReplayStateLoss: true,
+			MasterSecret: master, SenderID: []byte{cI}, RecipientID: []byte{cR},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c, s
+	}
+	// The same peer runs EDHOC twice; each session has its own C_R (the
+	// server's recipient ID), as RFC 9528 requires for concurrent sessions.
+	oldClient, oldServer := newPair(0x10, 0x20, 1)
+	newClient, newServer := newPair(0x11, 0x20, 2)
+	var next, previous *Context
+	processor, err := NewProcessor(ProcessorConfig{
+		PlaintextPolicy: PlaintextDisabled,
+		IncomingRequestHook: func(p *Processor, request message.Message) (message.Message, error) {
+			if !request.Options.HasOption(message.EDHOC) {
+				return request, nil
+			}
+			if err := p.AddContext(next); err != nil {
+				return message.Message{}, err
+			}
+			request.Options = request.Options.Remove(message.EDHOC)
+			request.Payload = request.Payload[len(testEDHOCMessage3):]
+			return request, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, pair := range []struct{ client, server *Context }{{oldClient, oldServer}, {newClient, newServer}} {
+		next = pair.server
+		request, _ := combinedRequest(t, pair.client, message.Message{Code: codes.POST, Token: message.Token{byte(i)}})
+		if _, _, _, errP := processor.ProcessIncomingRequest(request); errP != nil {
+			t.Fatalf("handshake %d: %v", i, errP)
+		}
+		// Verified: the application knows both sessions are the same peer's.
+		if previous != nil {
+			if errR := processor.RemoveContext(previous.RecipientID(), nil); errR != nil {
+				t.Fatal(errR)
+			}
+		}
+		previous = pair.server
+	}
+
+	processor.mu.RLock()
+	held := len(processor.contexts)
+	outgoing := len(processor.outgoingContexts)
+	processor.mu.RUnlock()
+	if held != 1 || outgoing != 1 {
+		t.Errorf("after the peer's second handshake the processor holds %d contexts, %d outgoing; want 1, 1", held, outgoing)
+	}
+	// The superseded session's keys no longer authenticate requests.
+	stale, _, err := oldClient.ProtectRequest(message.Message{Code: codes.GET, Token: message.Token{9}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, errS := processor.ProcessIncomingRequest(stale); !errors.Is(errS, ErrNoSecurityContext) {
+		t.Errorf("request under the superseded session's context: %v, want ErrNoSecurityContext", errS)
+	}
+	// Server-initiated requests still pick a context.
+	if _, _, err := processor.ProtectRequest(message.Message{Code: codes.GET, Token: message.Token{8}}); err != nil {
+		t.Errorf("outgoing request after two handshakes: %v", err)
+	}
+}
