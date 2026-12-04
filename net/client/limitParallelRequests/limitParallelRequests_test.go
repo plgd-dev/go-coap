@@ -157,6 +157,33 @@ func TestLimitParallelRequestsDo(t *testing.T) {
 	}
 }
 
+func TestLimitParallelRequestsDoRejectsTokenlessObserve(t *testing.T) {
+	req := newReq(context.Background(), t)
+	req.SetObserve(0)
+
+	var mockedClient mockClient
+	c := New(0, 0, mockedClient.do, mockedClient.doObserve)
+	_, err := c.Do(req)
+
+	require.ErrorIs(t, err, ErrTokenlessObserve)
+	require.Zero(t, mockedClient.num.Load())
+	require.Zero(t, c.endpointQueues.Length())
+}
+
+func TestLimitParallelRequestsDoAllowsTokenlessObserveCancellation(t *testing.T) {
+	req := newReq(context.Background(), t)
+	req.SetObserve(1)
+
+	var mockedClient mockClient
+	c := New(0, 0, mockedClient.do, mockedClient.doObserve)
+	_, err := c.Do(req)
+
+	require.Error(t, err)
+	require.NotErrorIs(t, err, ErrTokenlessObserve)
+	require.EqualValues(t, 1, mockedClient.num.Load())
+	require.Zero(t, c.endpointQueues.Length())
+}
+
 func TestLimitParallelRequestsDoObserve(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second*8)
 	defer cancel()
