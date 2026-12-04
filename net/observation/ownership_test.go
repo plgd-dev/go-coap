@@ -357,3 +357,72 @@ func TestFailedObservationRegistrationDoesNotRemoveExistingObservation(t *testin
 	require.True(t, ok)
 	require.Same(t, existing, current)
 }
+
+type closedOwnershipClient struct{ ownershipClient }
+
+func (*closedOwnershipClient) Context() context.Context {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	return ctx
+}
+
+func TestFailedCancelCanBeRepeated(t *testing.T) {
+	token := message.Token("observe")
+	var deregistrations []*pool.Message
+	var doErr error
+	do := func(req *pool.Message) (*pool.Message, error) {
+		if doErr != nil {
+			return nil, doErr
+		}
+		sent := pool.NewMessage(req.Context())
+		require.NoError(t, req.Clone(sent))
+		deregistrations = append(deregistrations, sent)
+		resp := pool.NewMessage(req.Context())
+		resp.SetCode(codes.Content)
+		resp.SetToken(req.Token())
+		return resp, nil
+	}
+	handler := NewHandler(new(ownershipClient), nil, do)
+	newStored := func() *Observation[*ownershipClient] {
+		o := newObservation(message.Message{Code: codes.GET, Token: token}, handler,
+			func(*pool.Message) {}, make(chan respObservationMessage, 1))
+		_, loaded := handler.observations.LoadOrStore(token.Hash(), o)
+		require.False(t, loaded)
+		return o
+	}
+
+	observation := newStored()
+	doErr = context.DeadlineExceeded
+	require.ErrorIs(t, observation.Cancel(context.Background()), context.DeadlineExceeded)
+	require.True(t, observation.Canceled())
+	require.ErrorIs(t, observation.Cancel(context.Background()), context.DeadlineExceeded)
+	require.Empty(t, deregistrations)
+
+	doErr = nil
+	require.NoError(t, observation.Cancel(context.Background()))
+	require.Len(t, deregistrations, 1)
+	observe, err := deregistrations[0].Observe()
+	require.NoError(t, err)
+	require.Equal(t, uint32(1), observe)
+	require.Equal(t, token, deregistrations[0].Token())
+	require.NoError(t, observation.Cancel(context.Background()))
+	require.Len(t, deregistrations, 1)
+
+	doErr = context.DeadlineExceeded
+	ended := newStored()
+	require.ErrorIs(t, ended.Cancel(context.Background()), context.DeadlineExceeded)
+	successor := newStored()
+	doErr = nil
+	require.NoError(t, ended.Cancel(context.Background()))
+	require.Len(t, deregistrations, 1)
+	require.False(t, successor.Canceled())
+
+	closedHandler := NewHandler(new(closedOwnershipClient), nil, func(*pool.Message) (*pool.Message, error) {
+		return nil, context.Canceled
+	})
+	closed := newObservation(message.Message{Code: codes.GET, Token: token}, closedHandler,
+		func(*pool.Message) {}, make(chan respObservationMessage, 1))
+	closedHandler.observations.Store(token.Hash(), closed)
+	require.ErrorIs(t, closed.Cancel(context.Background()), context.Canceled)
+	require.NoError(t, closed.Cancel(context.Background()))
+}
