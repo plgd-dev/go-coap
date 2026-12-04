@@ -280,37 +280,34 @@ func (h *Handler[C]) newObservation(req *pool.Message, sent, registration messag
 }
 
 // sendRegistration writes the Observe registration and waits for its first
-// response. When it gives up after the request may have reached the server, the
+// response. When it gives up before the response arrives, the callback is
+// never invoked, and, if the request may have reached the server, the
 // registration is ended there too (RFC 7641 section 3.6, RFC 8323 section 7.4).
+// A response that arrives as the wait ends is taken, so the registration is
+// either accepted with its callback or given up without it.
 func (h *Handler[C]) sendRegistration(req *pool.Message, o *Observation[C], respObservationChan <-chan respObservationMessage) (respObservationMessage, error) {
-	if err := h.cc.WriteMessage(req); err != nil {
-		var notSent *requestnotsent.Error
-		if !errors.As(err, &notSent) && !refusalArrived(respObservationChan) {
-			o.deregister()
+	err := h.cc.WriteMessage(req)
+	if err == nil {
+		var resp respObservationMessage
+		resp, err = waitForInitialResponse(req.Context(), h.cc.Context(), respObservationChan)
+		if err == nil {
+			return resp, nil
 		}
-		return respObservationMessage{}, err
 	}
-	resp, err := waitForInitialResponse(req.Context(), h.cc.Context(), respObservationChan)
-	if err != nil && !refusalArrived(respObservationChan) {
+	if !o.registrationState.CompareAndSwap(registrationPending, registrationFailed) {
+		// The response arrived first: handle sends it right after it
+		// changes the state, and the channel has room for it.
+		return <-respObservationChan, nil
+	}
+	var notSent *requestnotsent.Error
+	if !errors.As(err, &notSent) {
 		o.deregister()
 	}
-	return resp, err
+	return respObservationMessage{}, err
 }
 
-// refusalArrived reports whether the server already refused the registration
-// when the wait for its first response ended: then there is nothing to end. An
-// unprotected OSCORE processing error is no proof that the server did not
-// register the observation, so it is not taken as a refusal.
-func refusalArrived(respObservationChan <-chan respObservationMessage) bool {
-	select {
-	case resp := <-respObservationChan:
-		if resp.unprotected {
-			return false
-		}
-		return resp.notSupported || (resp.code != codes.Content && resp.code != codes.Valid)
-	default:
-		return false
-	}
+func registrationAccepted(code codes.Code) bool {
+	return code == codes.Content || code == codes.Valid
 }
 
 func waitForInitialResponse(requestContext, connectionContext context.Context, respObservationChan <-chan respObservationMessage) (respObservationMessage, error) {
@@ -386,6 +383,12 @@ type respObservationMessage struct {
 	unprotected bool
 }
 
+const (
+	registrationPending int32 = iota
+	registrationSucceeded
+	registrationFailed
+)
+
 // Observation represents subscription to resource on the server
 type Observation[C Client] struct {
 	// req is the registration request as sent, with the options the
@@ -401,8 +404,8 @@ type Observation[C Client] struct {
 	peerEndpoint        string
 	observeFunc         func(req *pool.Message)
 	respObservationChan chan respObservationMessage
-	waitForResponse     atomic.Bool
 	active              atomic.Bool
+	registrationState   atomic.Int32
 	observationHandler  *Handler[C]
 
 	private struct { // members guarded by mutex
@@ -440,7 +443,6 @@ func newObservation[C Client](req message.Message, observationHandler *Handler[C
 	o := &Observation[C]{
 		req:                 req,
 		registration:        req,
-		waitForResponse:     *atomic.NewBool(true),
 		respObservationChan: respObservationChan,
 		observeFunc:         observeFunc,
 		observationHandler:  observationHandler,
@@ -467,16 +469,20 @@ func (o *Observation[C]) handleNotification(r *pool.Message) bool {
 func (o *Observation[C]) handle(r *pool.Message) bool {
 	hasObserve := r.HasOption(message.Observe)
 	unprotectedProcessingError := oscore.IsUnprotectedProcessingError(r.Context())
-	if o.waitForResponse.CompareAndSwap(true, false) {
-		select {
-		case o.respObservationChan <- respObservationMessage{
+	registration := registrationFailed
+	if registrationAccepted(r.Code()) {
+		registration = registrationSucceeded
+	}
+	if o.registrationState.CompareAndSwap(registrationPending, registration) {
+		o.respObservationChan <- respObservationMessage{
 			code:         r.Code(),
 			notSupported: !hasObserve,
 			unprotected:  unprotectedProcessingError,
-		}:
-		default:
 		}
 		o.respObservationChan = nil
+	}
+	if o.registrationState.Load() == registrationFailed {
+		return false
 	}
 	notify := o.wantBeNotified(r)
 	if o.observationHandler.debug != nil {
