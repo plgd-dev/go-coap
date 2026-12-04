@@ -350,9 +350,16 @@ func (options Options) SetContentFormat(buf []byte, contentFormat MediaType) (Op
 	return options.SetUint32(buf, ContentFormat, uint32(contentFormat))
 }
 
+// MaxObserve is the maximum value of the Observe option. The option value is
+// limited to 3 bytes (RFC 7641 section 2).
+const MaxObserve = max3ByteNumber
+
 // SetObserve sets Observe option.
+//
+// Only the 24 least significant bits of observe are used, so a strictly
+// increasing sequence number wraps as defined in RFC 7641 section 4.4.
 func (options Options) SetObserve(buf []byte, observe uint32) (Options, int, error) {
-	return options.SetUint32(buf, Observe, observe)
+	return options.SetUint32(buf, Observe, observe&MaxObserve)
 }
 
 // Observe gets Observe option.

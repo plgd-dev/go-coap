@@ -564,6 +564,31 @@ func TestMarshalRejectsOverlongOptionValue(t *testing.T) {
 	require.ErrorIs(t, err, ErrInvalidValueLength)
 }
 
+func TestOptionsSetObserveUses24Bits(t *testing.T) {
+	tests := []struct {
+		name    string
+		observe uint32
+		want    uint32
+	}{
+		{name: "zero", observe: 0, want: 0},
+		{name: "max", observe: MaxObserve, want: MaxObserve},
+		{name: "wrap", observe: MaxObserve + 1, want: 0},
+		{name: "after-wrap", observe: MaxObserve + 6, want: 5},
+		{name: "max-uint32", observe: ^uint32(0), want: MaxObserve},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			options, _, err := make(Options, 0, 1).SetObserve(make([]byte, 4), tt.observe)
+			require.NoError(t, err)
+			require.Len(t, options, 1)
+			require.True(t, VerifyOptLen(Observe, len(options[0].Value)))
+			got, err := options.Observe()
+			require.NoError(t, err)
+			require.Equal(t, tt.want, got)
+		})
+	}
+}
+
 func FuzzUnmarshalData(f *testing.F) {
 	f.Fuzz(func(_ *testing.T, input_data []byte) {
 		uoptions := make(Options, 0, 10)
