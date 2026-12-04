@@ -925,8 +925,9 @@ func (cc *Conn) doObserve(req *pool.Message, observeFunc func(req *pool.Message)
 	observation, err := cc.observationHandler.NewObservation(req, observeFunc)
 	if err != nil {
 		cc.releaseTCPOSCOREResponseRequirement(req)
+		return nil, err
 	}
-	return observation, err
+	return observation, nil
 }
 
 func (cc *Conn) CancelObservation(token message.Token) {
