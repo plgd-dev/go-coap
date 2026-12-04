@@ -81,11 +81,39 @@ func (c *LimitParallelRequests) acquireEndpoint(ctx context.Context, endpointLim
 	})
 	select {
 	case <-ctx.Done():
-		c.releaseEndpoint(endpointLimitKey)
+		if !c.dequeueEndpoint(endpointLimitKey, reqChan) {
+			c.releaseEndpoint(endpointLimitKey)
+		}
 		return ctx.Err()
 	case <-reqChan:
 		return nil
 	}
+}
+
+// dequeueEndpoint removes reqChan if it is still waiting. A missing channel
+// means releaseEndpoint granted the slot concurrently with cancellation.
+func (c *LimitParallelRequests) dequeueEndpoint(endpointLimitKey uint64, reqChan chan struct{}) bool {
+	dequeued := false
+	_, _ = c.endpointQueues.ReplaceWithFunc(endpointLimitKey, func(oldValue *endpointQueue, oldLoaded bool) (newValue *endpointQueue, doDelete bool) {
+		if !oldLoaded {
+			return nil, true
+		}
+		for i, queued := range oldValue.orderedRequest {
+			if queued == reqChan {
+				copy(oldValue.orderedRequest[i:], oldValue.orderedRequest[i+1:])
+				last := len(oldValue.orderedRequest) - 1
+				oldValue.orderedRequest[last] = nil
+				oldValue.orderedRequest = oldValue.orderedRequest[:last]
+				dequeued = true
+				if oldValue.processedCounter == 0 && len(oldValue.orderedRequest) == 0 {
+					return nil, true
+				}
+				return oldValue, false
+			}
+		}
+		return oldValue, false
+	})
+	return dequeued
 }
 
 func (c *LimitParallelRequests) releaseEndpoint(endpointLimitKey uint64) {
