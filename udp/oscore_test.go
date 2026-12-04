@@ -1827,3 +1827,79 @@ func newUDPOSCOREContextPair(t *testing.T, clientID, serverID string) (*oscore.C
 	require.NoError(t, err)
 	return clientContext, serverContext
 }
+
+// A peer sees the token of a protected request in the clear, so an unprotected
+// response carrying a different token must not answer that request even when
+// both tokens resolve to the same lookup key.
+func TestOSCOREUDPUnprotectedResponseWithCollidingTokenIsRejected(t *testing.T) {
+	peer, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1")})
+	require.NoError(t, err)
+	defer func() { require.NoError(t, peer.Close()) }()
+
+	cc, err := udp.Dial(peer.LocalAddr().String(),
+		options.WithOSCORE(newUDPOSCOREProcessor(t, "client", "server", false)))
+	require.NoError(t, err)
+	defer func() { require.NoError(t, cc.Close()) }()
+
+	requestToken := message.Token{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07}
+	// Shares a CRC64-ISO checksum with requestToken.
+	forgedToken := message.Token{0x42, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0xf7}
+
+	peerDone := make(chan error, 1)
+	go func() {
+		peerDone <- func() error {
+			buffer := make([]byte, 1500)
+			read, addr, readErr := peer.ReadFromUDP(buffer)
+			if readErr != nil {
+				return readErr
+			}
+			protected := message.Message{Options: make(message.Options, 0, 16)}
+			if _, decodeErr := coder.DefaultCoder.Decode(buffer[:read], &protected); decodeErr != nil {
+				return decodeErr
+			}
+			if !protected.Options.HasOption(message.OSCORE) {
+				return errors.New("request was not protected")
+			}
+			if !bytes.Equal(protected.Token, requestToken) {
+				return fmt.Errorf("request carried token %v", protected.Token)
+			}
+			forged := message.Message{
+				Code:      codes.Content,
+				Type:      message.NonConfirmable,
+				MessageID: 1,
+				Token:     forgedToken,
+				Payload:   []byte("forged"),
+			}
+			size, sizeErr := coder.DefaultCoder.Size(forged)
+			if sizeErr != nil {
+				return sizeErr
+			}
+			datagram := make([]byte, size)
+			written, encodeErr := coder.DefaultCoder.Encode(forged, datagram)
+			if encodeErr != nil {
+				return encodeErr
+			}
+			_, writeErr := peer.WriteToUDP(datagram[:written], addr)
+			return writeErr
+		}()
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	req, err := cc.NewGetRequest(ctx, "/secret")
+	require.NoError(t, err)
+	defer cc.ReleaseMessage(req)
+	req.SetToken(requestToken)
+	req.SetType(message.NonConfirmable)
+
+	response, err := cc.Do(req)
+	require.NoError(t, <-peerDone)
+	if err == nil {
+		defer cc.ReleaseMessage(response)
+		body, bodyErr := response.ReadBody()
+		require.NoError(t, bodyErr)
+		require.FailNowf(t, "unprotected response answered a protected request",
+			"code %v, token %v, payload %q", response.Code(), response.Token(), body)
+	}
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+}
