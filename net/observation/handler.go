@@ -549,6 +549,7 @@ type Observation[C Client] struct {
 	respObservationChan chan respObservationMessage
 	active              atomic.Bool
 	registrationState   atomic.Int32
+	cancelFailed        atomic.Bool
 	observationHandler  *Handler[C]
 
 	// callbacks orders observeFunc calls; see enqueue.
@@ -966,8 +967,18 @@ func (o *Observation[C]) deregister() {
 // any response with Observe over TCP cannot be told from a late
 // notification: against a server that sends one, Cancel waits until ctx is
 // done, so pass a ctx with a deadline.
+//
+// When the deregistration request fails, the next call repeats it. A newer
+// observation or a closed connection prevents repeating for the old token.
 func (o *Observation[C]) Cancel(ctx context.Context, opts ...message.Option) error {
-	if !o.cancel() {
+	if o.cancelFailed.CompareAndSwap(true, false) {
+		if o.client().Context().Err() != nil {
+			return nil
+		}
+		if successor, ok := o.observationHandler.GetObservationByToken(o.req.Token); ok && successor != o {
+			return nil
+		}
+	} else if !o.cancel() {
 		// observation was already cleanup
 		return nil
 	}
@@ -977,6 +988,7 @@ func (o *Observation[C]) Cancel(ctx context.Context, opts ...message.Option) err
 	o.setDeregistration(req, opts...)
 	resp, err := o.observationHandler.do(req)
 	if err != nil {
+		o.cancelFailed.Store(true)
 		return err
 	}
 	defer o.client().ReleaseMessage(resp)
