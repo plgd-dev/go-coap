@@ -20,6 +20,8 @@ import (
 	"github.com/plgd-dev/go-coap/v3/pkg/sync/atomic"
 )
 
+const deregisterTimeout = 30 * time.Second
+
 type DoFunc = func(req *pool.Message) (*pool.Message, error)
 
 type Client interface {
@@ -255,10 +257,14 @@ func (h *Handler[C]) newObservation(req *pool.Message, sent, registration messag
 
 	err = h.cc.WriteMessage(req)
 	if err != nil {
+		o.deregister()
 		return nil, err
 	}
 	resp, err := waitForInitialResponse(req.Context(), h.cc.Context(), respObservationChan)
 	if err != nil {
+		if req.Context().Err() != nil || h.cc.Context().Err() == nil {
+			o.deregister()
+		}
 		return nil, err
 	}
 	if resp.code != codes.Content && resp.code != codes.Valid {
@@ -470,6 +476,26 @@ func (o *Observation[C]) etag() []byte {
 	return o.private.etag
 }
 
+// deregister ends a registration that NewObservation gave up on at the
+// server, with the request Cancel sends.
+func (o *Observation[C]) deregister() {
+	o.cleanUp()
+	cc := o.client()
+	if cc.Context().Err() != nil {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(cc.Context(), deregisterTimeout)
+		defer cancel()
+		req := cc.AcquireMessage(ctx)
+		defer cc.ReleaseMessage(req)
+		o.setDeregistration(req)
+		if resp, err := o.observationHandler.do(req); err == nil {
+			cc.ReleaseMessage(resp)
+		}
+	}()
+}
+
 // Cancel removes the observation from the server (RFC 7641 section 3.6) by
 // repeating the registration request with Observe set to 1: the same code,
 // options and payload, as the caller made it, without the options the
@@ -499,6 +525,22 @@ func (o *Observation[C]) Cancel(ctx context.Context, opts ...message.Option) err
 
 	req := o.client().AcquireMessage(ctx)
 	defer o.client().ReleaseMessage(req)
+	o.setDeregistration(req, opts...)
+	resp, err := o.observationHandler.do(req)
+	if err != nil {
+		return err
+	}
+	defer o.client().ReleaseMessage(resp)
+	if resp.Code() != codes.Content && resp.Code() != codes.Valid {
+		return fmt.Errorf("unexpected return code(%v)", resp.Code())
+	}
+	return nil
+}
+
+// setDeregistration makes req the registration repeated with Observe set to
+// 1 (RFC 7641 section 3.6), with the ETag of the last notification and opts
+// as Cancel describes.
+func (o *Observation[C]) setDeregistration(req *pool.Message, opts ...message.Option) {
 	req.ResetOptionsTo(o.registration.Options)
 	req.Remove(message.ETag)
 	if etag := o.etag(); len(etag) > 0 {
@@ -524,15 +566,6 @@ func (o *Observation[C]) Cancel(ctx context.Context, opts ...message.Option) err
 		req.SetBody(bytes.NewReader(o.registration.Payload))
 	}
 	req.SetToken(o.registration.Token)
-	resp, err := o.observationHandler.do(req)
-	if err != nil {
-		return err
-	}
-	defer o.client().ReleaseMessage(resp)
-	if resp.Code() != codes.Content && resp.Code() != codes.Valid {
-		return fmt.Errorf("unexpected return code(%v)", resp.Code())
-	}
-	return nil
 }
 
 func (o *Observation[C]) wantBeNotified(r *pool.Message) bool {
