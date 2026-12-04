@@ -18,6 +18,8 @@ import (
 	"github.com/plgd-dev/go-coap/v3/pkg/sync/atomic"
 )
 
+const deregisterTimeout = 30 * time.Second
+
 type DoFunc = func(req *pool.Message) (*pool.Message, error)
 
 type Client interface {
@@ -181,10 +183,14 @@ func (h *Handler[C]) NewObservation(req *pool.Message, observeFunc func(req *poo
 
 	err = h.cc.WriteMessage(req)
 	if err != nil {
+		o.deregister()
 		return nil, err
 	}
 	resp, err := waitForInitialResponse(req.Context(), h.cc.Context(), respObservationChan)
 	if err != nil {
+		if req.Context().Err() != nil || h.cc.Context().Err() == nil {
+			o.deregister()
+		}
 		return nil, err
 	}
 	if resp.code != codes.Content && resp.code != codes.Valid {
@@ -367,6 +373,28 @@ func (o *Observation[C]) etag() []byte {
 	o.private.mutex.Lock()
 	defer o.private.mutex.Unlock()
 	return o.private.etag
+}
+
+// deregister ends a registration that NewObservation gave up on at the server.
+func (o *Observation[C]) deregister() {
+	o.cleanUp()
+	cc := o.client()
+	if cc.Context().Err() != nil {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(cc.Context(), deregisterTimeout)
+		defer cancel()
+		req := cc.AcquireMessage(ctx)
+		defer cc.ReleaseMessage(req)
+		req.ResetOptionsTo(o.req.Options)
+		req.SetCode(o.req.Code)
+		req.SetObserve(1)
+		req.SetToken(o.req.Token)
+		if resp, err := o.observationHandler.do(req); err == nil {
+			cc.ReleaseMessage(resp)
+		}
+	}()
 }
 
 // Cancel remove observation from server. For recreate observation use Observe.
