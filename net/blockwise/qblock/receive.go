@@ -390,7 +390,7 @@ func (b *Engine[C]) respondQ1Incomplete(w *responsewriter.ResponseWriter[C], r *
 		return nil
 	}
 	if err := b.scheduleQ1Missing(r.Context(), key); err != nil {
-		return err
+		b.errors(fmt.Errorf("cannot schedule Q-Block1 missing payload report: %w", err))
 	}
 	if duplicate {
 		b.q1ReceiveMu.Lock()

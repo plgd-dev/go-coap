@@ -9,6 +9,7 @@ import (
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
+	"github.com/plgd-dev/go-coap/v3/net/responsewriter"
 	"github.com/stretchr/testify/require"
 )
 
@@ -58,6 +59,36 @@ func TestQBlockObserveTerminalWriteCancelsRegistrationAndBody(t *testing.T) {
 	b.CloseQBlockTransfers()
 	require.Equal(t, bytesBefore, qRetainedBytes.Load())
 	require.Equal(t, transfersBefore, qRetainedTransfers.Load())
+}
+
+func TestQBlock1StoredPayloadIsNotRefusedWhenScheduleFull(t *testing.T) {
+	cc := &qTestTransport{
+		testClient:  newTestClient(),
+		jobs:        make(map[string]qBlockTestJob),
+		scheduleErr: ErrQBlockScheduleFull,
+	}
+	var reported error
+	b := New(cc, func(err error) { reported = err })
+	defer b.CloseQBlockTransfers()
+
+	request := pool.NewMessage(context.Background())
+	request.SetType(message.NonConfirmable)
+	request.SetCode(codes.POST)
+	assembly, err := NewAssembly(SZX16, 32, q1DefaultMaxBodySize, q1MaxTrackedBlocks)
+	require.NoError(t, err)
+	transfer := &q1ReceiveTransfer{
+		updated:  time.Now(),
+		assembly: assembly,
+	}
+	b.q1ReceiveMu.Lock()
+	b.q1Receivers["q1-test"] = transfer
+	b.q1ReceiveMu.Unlock()
+	writer := responsewriter.New(cc.AcquireMessage(context.Background()), cc)
+	defer cc.ReleaseMessage(writer.Message())
+	err = b.respondQ1Incomplete(writer, request, "q1-test", transfer, assembly,
+		q1Parameters{szx: SZX16, num: 0, more: true}, false)
+	require.NoError(t, err)
+	require.ErrorIs(t, reported, ErrQBlockScheduleFull)
 }
 
 func TestQBlockObserveNotificationContinuesAfterSinglePayloadSet(t *testing.T) {
