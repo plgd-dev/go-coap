@@ -101,8 +101,10 @@ func Dial(target string, opts ...Option) (*client.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	opts = append(opts, options.WithCloseSocket())
-	return Client(conn, opts...)
+	clientOptions := make([]Option, len(opts)+1)
+	copy(clientOptions, opts)
+	clientOptions[len(opts)] = options.WithCloseSocket()
+	return Client(conn, clientOptions...)
 }
 
 // Client creates client over tcp/tcp-tls connection.
