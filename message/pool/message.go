@@ -195,7 +195,10 @@ func (r *Message) SetToken(token message.Token) {
 		r.msg.Token = nil
 		return
 	}
-	r.msg.Token = append(r.msg.Token[:0], token...)
+	// Do not reuse the storage of the current token: after decoding it is a slice
+	// of bufferUnmarshal followed by the options and the payload, and after
+	// SetMessage it belongs to the caller.
+	r.msg.Token = append(r.msg.Token[:0:0], token...)
 }
 
 func (r *Message) ResetOptionsTo(in message.Options) {

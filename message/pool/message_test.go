@@ -710,3 +710,24 @@ func TestSetMessagePreservesAliasedOptions(t *testing.T) {
 	require.Equal(t, want, msg.Options())
 	require.Equal(t, want, msg.Options())
 }
+
+func TestMessageSetTokenDoesNotOverwriteSharedStorage(t *testing.T) {
+	msg := pool.NewMessage(context.Background())
+	_, err := msg.UnmarshalWithDecoder(coder.DefaultCoder, []byte("\xa1\x02t\xb1a\xffpayload"))
+	require.NoError(t, err)
+	msg.SetToken(message.Token("12345678"))
+	require.Equal(t, message.Token("12345678"), msg.Token())
+	path, err := msg.Path()
+	require.NoError(t, err)
+	require.Equal(t, "/a", path)
+	body, err := msg.ReadBody()
+	require.NoError(t, err)
+	require.Equal(t, "payload", string(body))
+
+	data := []byte("token---")
+	msg = pool.NewMessage(context.Background())
+	msg.SetMessage(message.Message{Code: codes.GET, Token: data[:5]})
+	msg.SetToken(message.Token("12345678"))
+	require.Equal(t, message.Token("12345678"), msg.Token())
+	require.Equal(t, "token---", string(data))
+}
