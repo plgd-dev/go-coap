@@ -388,13 +388,24 @@ func (cc *Conn) routeQBlockResponse(msg *pool.Message) bool {
 		return true
 	}
 	observation.CopyAuthenticatedSequenceNumber(msg.Context(), copyMsg)
-	select {
-	case route.messages <- copyMsg:
-	default:
-		cc.ReleaseMessage(copyMsg)
-		cc.errors(errors.New("Q-Block response route capacity exhausted"))
-	}
+	route.enqueueLocked(copyMsg)
 	return true
+}
+
+func (r *qBlockRoute) enqueueLocked(msg *pool.Message) {
+	for {
+		select {
+		case r.messages <- msg:
+			return
+		default:
+		}
+		select {
+		case oldest := <-r.messages:
+			r.cc.ReleaseMessage(oldest)
+			r.cc.errors(errors.New("Q-Block response route capacity exhausted"))
+		default:
+		}
+	}
 }
 
 // CancelObservation releases any partial notification and its recovery aliases.
