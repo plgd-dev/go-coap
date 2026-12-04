@@ -24,17 +24,20 @@ type (
 )
 
 type Common[C responsewriter.Client] struct {
-	LimitClientParallelRequests                   int64
-	LimitClientEndpointParallelRequests           int64
-	Ctx                                           context.Context
-	Errors                                        ErrorFunc
-	Debug                                         DebugFunc
-	PeriodicRunner                                periodic.Func
-	MessagePool                                   *pool.Pool
-	GetToken                                      client.GetTokenFunc
-	MaxMessageSize                                uint32
-	BlockwiseTransferTimeout                      time.Duration
-	BlockwiseReceivingMessagesCacheMaxEntries     int
+	LimitClientParallelRequests               int64
+	LimitClientEndpointParallelRequests       int64
+	Ctx                                       context.Context
+	Errors                                    ErrorFunc
+	Debug                                     DebugFunc
+	PeriodicRunner                            periodic.Func
+	MessagePool                               *pool.Pool
+	GetToken                                  client.GetTokenFunc
+	MaxMessageSize                            uint32
+	BlockwiseTransferTimeout                  time.Duration
+	BlockwiseReceivingMessagesCacheMaxEntries int
+	// BlockwiseMaxReceiveBodySize limits the total incoming Block1 body size.
+	// Zero disables the classic Block1 limit; Q-Block1 retains its own default.
+	BlockwiseMaxReceiveBodySize                   int64
 	BlockwiseSZX                                  blockwise.SZX
 	BlockwiseEnable                               bool
 	ProcessReceivedMessage                        ProcessReceivedMessageFunc[C]
@@ -45,6 +48,9 @@ type Common[C responsewriter.Client] struct {
 	OSCOREOuterBlockwise                          bool
 	OSCOREOuterBlockwiseMaxReassembledPayloadSize uint32
 }
+
+// DefaultBlockwiseMaxReceiveBodySize is the default maximum incoming Block1 body size.
+const DefaultBlockwiseMaxReceiveBodySize int64 = 16 << 20
 
 func NewCommon[C responsewriter.Client]() Common[C] {
 	return Common[C]{
@@ -58,6 +64,7 @@ func NewCommon[C responsewriter.Client]() Common[C] {
 		BlockwiseEnable:          true,
 		BlockwiseTransferTimeout: time.Second * 3,
 		BlockwiseReceivingMessagesCacheMaxEntries: blockwise.DefaultReceivingMessagesCacheMaxEntries,
+		BlockwiseMaxReceiveBodySize:               DefaultBlockwiseMaxReceiveBodySize,
 		PeriodicRunner: func(f func(now time.Time) bool) {
 			go func() {
 				for f(time.Now()) {

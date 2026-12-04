@@ -756,6 +756,38 @@ func WithBlockwise(enable bool, szx blockwise.SZX, transferTimeout time.Duration
 	}
 }
 
+// BlockwiseMaxReceiveBodySizeOpt sets the maximum total size of an incoming Block1 body.
+type BlockwiseMaxReceiveBodySizeOpt struct {
+	size int64
+}
+
+func (o BlockwiseMaxReceiveBodySizeOpt) UDPServerApply(cfg *udpServer.Config) {
+	cfg.BlockwiseMaxReceiveBodySize = o.size
+}
+
+func (o BlockwiseMaxReceiveBodySizeOpt) DTLSServerApply(cfg *dtlsServer.Config) {
+	cfg.BlockwiseMaxReceiveBodySize = o.size
+}
+
+func (o BlockwiseMaxReceiveBodySizeOpt) UDPClientApply(cfg *udpClient.Config) {
+	cfg.BlockwiseMaxReceiveBodySize = o.size
+}
+
+func (o BlockwiseMaxReceiveBodySizeOpt) TCPServerApply(cfg *tcpServer.Config) {
+	cfg.BlockwiseMaxReceiveBodySize = o.size
+}
+
+func (o BlockwiseMaxReceiveBodySizeOpt) TCPClientApply(cfg *tcpClient.Config) {
+	cfg.BlockwiseMaxReceiveBodySize = o.size
+}
+
+// WithBlockwiseMaxReceiveBodySize configures the maximum total body size of an
+// incoming Block1 transfer. The default is 16 MiB. A nonpositive value disables
+// the classic Block1 limit; Q-Block1 retains its existing default limit.
+func WithBlockwiseMaxReceiveBodySize(size int64) BlockwiseMaxReceiveBodySizeOpt {
+	return BlockwiseMaxReceiveBodySizeOpt{size: size}
+}
+
 // BlockwiseReceivingMessagesCacheMaxEntriesOpt network option.
 type BlockwiseReceivingMessagesCacheMaxEntriesOpt struct {
 	maxEntries int

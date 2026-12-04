@@ -546,3 +546,30 @@ func TestOSCOREOuterBlockwiseMaxReassembledPayloadSizeDefault(t *testing.T) {
 	require.Equal(t, uint32(65536), udpServer.DefaultConfig.OSCOREOuterBlockwiseMaxReassembledPayloadSize)
 	require.Equal(t, uint32(65536), dtlsServer.DefaultConfig.OSCOREOuterBlockwiseMaxReassembledPayloadSize)
 }
+
+func TestBlockwiseMaxReceiveBodySizeOption(t *testing.T) {
+	const maxSize int64 = 1234
+	opt := options.WithBlockwiseMaxReceiveBodySize(maxSize)
+
+	tcpServerCfg := server.Config{}
+	opt.TCPServerApply(&tcpServerCfg)
+	require.Equal(t, maxSize, tcpServerCfg.BlockwiseMaxReceiveBodySize)
+
+	dtlsServerCfg := dtlsServer.Config{}
+	opt.DTLSServerApply(&dtlsServerCfg)
+	require.Equal(t, maxSize, dtlsServerCfg.BlockwiseMaxReceiveBodySize)
+
+	udpServerCfg := udpServer.Config{}
+	opt.UDPServerApply(&udpServerCfg)
+	require.Equal(t, maxSize, udpServerCfg.BlockwiseMaxReceiveBodySize)
+
+	tcpClientCfg := client.Config{}
+	opt.TCPClientApply(&tcpClientCfg)
+	require.Equal(t, maxSize, tcpClientCfg.BlockwiseMaxReceiveBodySize)
+
+	udpClientCfg := udpClient.Config{}
+	opt.UDPClientApply(&udpClientCfg)
+	require.Equal(t, maxSize, udpClientCfg.BlockwiseMaxReceiveBodySize)
+
+	require.Equal(t, config.DefaultBlockwiseMaxReceiveBodySize, config.NewCommon[*udpClient.Conn]().BlockwiseMaxReceiveBodySize)
+}

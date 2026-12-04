@@ -151,7 +151,8 @@ func (b *BlockWise[C]) SetRollingExpiration(enabled bool) {
 	b.rollingExpiration = enabled
 }
 
-// SetMaxReceiveBodySize limits the Block1 body size, 0 means unlimited.
+// SetMaxReceiveBodySize limits incoming Block1 body size. Zero disables the
+// classic Block1 limit; Q-Block1 retains its built-in default limit.
 func (b *BlockWise[C]) SetMaxReceiveBodySize(size int64) {
 	b.maxReceiveBodySize = max(size, 0)
 	b.qblock.SetMaxReceiveBodySize(size)
