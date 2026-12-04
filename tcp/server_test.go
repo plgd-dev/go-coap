@@ -30,6 +30,55 @@ import (
 	"golang.org/x/sync/semaphore"
 )
 
+func TestProcessReceivedMessageFuncRunsOnTCPServer(t *testing.T) {
+	listener, err := coapNet.NewTCPListener("tcp", "")
+	require.NoError(t, err)
+	defer listener.Close()
+
+	processCalls := make(chan struct{}, 8)
+	handlerCalls := make(chan struct{}, 8)
+	server := tcp.NewServer(
+		options.WithProcessReceivedMessageFunc(func(req *pool.Message, cc *client.Conn, handler config.HandlerFunc[*client.Conn]) {
+			processCalls <- struct{}{}
+			cc.ProcessReceivedMessageWithHandler(req, handler)
+		}),
+		options.WithHandlerFunc(func(w *responsewriter.ResponseWriter[*client.Conn], _ *pool.Message) {
+			handlerCalls <- struct{}{}
+			require.NoError(t, w.SetResponse(codes.Content, message.TextPlain, nil))
+		}),
+	)
+	var serverWg sync.WaitGroup
+	defer func() {
+		server.Stop()
+		serverWg.Wait()
+	}()
+	serverWg.Add(1)
+	go func() {
+		defer serverWg.Done()
+		require.NoError(t, server.Serve(listener))
+	}()
+
+	cc, err := tcp.Dial(listener.Addr().String())
+	require.NoError(t, err)
+	defer cc.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	response, err := cc.Get(ctx, "/resource")
+	require.NoError(t, err)
+	defer cc.ReleaseMessage(response)
+	require.Equal(t, codes.Content, response.Code())
+	select {
+	case <-processCalls:
+	case <-ctx.Done():
+		t.Fatal("configured received-message processor was not called")
+	}
+	select {
+	case <-handlerCalls:
+	case <-ctx.Done():
+		t.Fatal("TCP server handler was not called")
+	}
+}
+
 func TestServerCleanUpConns(t *testing.T) {
 	ld, err := coapNet.NewTCPListener("tcp4", "")
 	require.NoError(t, err)
