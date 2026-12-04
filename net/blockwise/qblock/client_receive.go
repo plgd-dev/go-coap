@@ -620,6 +620,10 @@ func (b *Engine[C]) ReceiveQBlock2(req *pool.Message, szx SZX, exchange Exchange
 			continue
 		}
 		if !response.HasOption(message.QBlock2) {
+			if s.blockRequestRefused(response) {
+				b.cc.ReleaseMessage(response)
+				continue
+			}
 			return s.unblocked(response)
 		}
 		complete, err := s.accept(response)
@@ -632,6 +636,24 @@ func (b *Engine[C]) ReceiveQBlock2(req *pool.Message, szx SZX, exchange Exchange
 		}
 		b.cc.ReleaseMessage(response)
 	}
+}
+
+// blockRequestRefused reports whether an unblocked response only refuses a
+// stale request for further blocks of an Observe notification body.
+func (s *q2BodyReceiver[C]) blockRequestRefused(response *pool.Message) bool {
+	observe, err := s.req.Observe()
+	if err != nil || observe != 0 || s.assembly == nil || s.terminal ||
+		bytes.Equal(response.Token(), s.req.Token()) {
+		return false
+	}
+	switch response.Code() {
+	case codes.BadRequest,
+		codes.RequestEntityIncomplete,
+		codes.RequestEntityTooLarge,
+		codes.ServiceUnavailable:
+		return true
+	}
+	return false
 }
 
 func (s *q2BodyReceiver[C]) unblocked(response *pool.Message) (*pool.Message, error) {
