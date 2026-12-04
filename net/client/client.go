@@ -95,7 +95,9 @@ func (c *Client[C]) NewObserveRequest(ctx context.Context, path string, opts ...
 	return req, nil
 }
 
-// Observe subscribes for every change of resource on path.
+// Observe subscribes for every change of resource on path. Notification
+// callbacks are invoked serially on an ordered worker, so callbacks can issue
+// requests without blocking response processing.
 func (c *Client[C]) Observe(ctx context.Context, path string, observeFunc func(req *pool.Message), opts ...message.Option) (Observation, error) {
 	req, err := c.NewObserveRequest(ctx, path, opts...)
 	if err != nil {
