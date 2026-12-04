@@ -634,9 +634,21 @@ func (b *Engine[C]) ReceiveQBlock2(req *pool.Message, szx SZX, exchange Exchange
 	}
 }
 
+func partialBlock2(response *pool.Message) bool {
+	if !response.HasOption(message.Block2) {
+		return false
+	}
+	value, err := response.GetOptionUint32(message.Block2)
+	if err != nil {
+		return true
+	}
+	_, num, more, err := DecodeQBlockOption(value)
+	return err != nil || num != 0 || more
+}
+
 func (s *q2BodyReceiver[C]) unblocked(response *pool.Message) (*pool.Message, error) {
-	if s.registrationTerminal(response) ||
-		response.Code() >= codes.BadRequest && response.Code() != codes.BadOption {
+	if !partialBlock2(response) && (s.registrationTerminal(response) ||
+		response.Code() >= codes.BadRequest && response.Code() != codes.BadOption) {
 		response.SetToken(s.req.Token())
 		return response, nil
 	}
