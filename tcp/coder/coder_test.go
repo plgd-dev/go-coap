@@ -64,6 +64,51 @@ func TestUnmarshalMessage(t *testing.T) {
 	})
 }
 
+func TestEncodeMessageTooLong(t *testing.T) {
+	lenNib, extLen, err := getHeader(messageMaxLen - 1)
+	require.NoError(t, err)
+	require.Equal(t, uint8(15), lenNib)
+	require.Len(t, extLen, 4)
+
+	lenNib, extLen, err = getHeader(messageMaxLen)
+	require.ErrorIs(t, err, ErrMessageTooLong)
+	require.Zero(t, lenNib)
+	require.Nil(t, extLen)
+
+	_, _, err = getHeader(-1)
+	require.ErrorIs(t, err, ErrMessageTooLong)
+
+	// Build options and payload whose encoded length lands exactly on the
+	// limit. All options share one value buffer, so no 2 GiB allocation is
+	// needed: Size and Encode with a short buffer only compute the length.
+	value := make([]byte, math.MaxUint16)
+	options := make(message.Options, 32765)
+	for i := range options {
+		options[i] = message.Option{ID: message.URIQuery, Value: value}
+	}
+	optionsLen, err := options.Marshal(nil)
+	require.ErrorIs(t, err, message.ErrTooSmall)
+	// payload plus the 0xff marker fills the message up to messageMaxLen-1
+	payloadLen := messageMaxLen - 1 - optionsLen - 1
+	require.Positive(t, payloadLen)
+	payload := make([]byte, payloadLen+1)
+
+	// Largest encodable length: Size reports the full frame, Encode needs a bigger buffer.
+	msg := message.Message{Code: codes.Content, Options: options, Payload: payload[:payloadLen]}
+	size, err := DefaultCoder.Size(msg)
+	require.NoError(t, err)
+	require.Equal(t, 1+4+1+messageMaxLen-1, size)
+	_, err = DefaultCoder.Encode(msg, make([]byte, 16))
+	require.ErrorIs(t, err, message.ErrTooSmall)
+
+	// One byte more must be rejected rather than encoded with a wrong length.
+	msg.Payload = payload
+	_, err = DefaultCoder.Size(msg)
+	require.ErrorIs(t, err, ErrMessageTooLong)
+	_, err = DefaultCoder.Encode(msg, make([]byte, 16))
+	require.ErrorIs(t, err, ErrMessageTooLong)
+}
+
 func TestDecodeHeaderMessageLength(t *testing.T) {
 	// Len=15 with TKL=1: the header is 5 bytes, followed by code and token.
 	header := func(extLen uint32) []byte {
