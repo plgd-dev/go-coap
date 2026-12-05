@@ -78,11 +78,21 @@ func TestQBlockConfirmableSchedulerWaitsOutsideWorker(t *testing.T) {
 	}
 }
 
+type asyncTestContextKey struct{}
+
+func runAsyncTestJob(t *testing.T, cc *asyncTestTransport, key string) {
+	t.Helper()
+	job, ok := cc.jobs[key]
+	require.True(t, ok, "job %q is not scheduled", key)
+	delete(cc.jobs, key)
+	require.NoError(t, job.run())
+}
+
 func TestQBlockConfirmableRecoveryDoesNotDuplicatePendingSend(t *testing.T) {
 	cc := &asyncTestTransport{qTestTransport: &qTestTransport{
 		testClient: newTestClient(), jobs: make(map[string]qBlockTestJob),
 	}}
-	engine := New(cc, func(error) {})
+	engine := New(cc, func(err error) { t.Error(err) })
 	defer engine.CloseQBlockTransfers()
 	req := qTestRequest(t, "body", struct {
 		num  int64
@@ -99,44 +109,60 @@ func TestQBlockConfirmableRecoveryDoesNotDuplicatePendingSend(t *testing.T) {
 		}))
 	afterWrite()
 
-	for key, job := range cc.jobs {
-		delete(cc.jobs, key)
-		require.NoError(t, job.run())
-	}
-	require.Len(t, cc.sent, 1)
-	require.NotNil(t, cc.done)
-
 	var transferKey string
 	var transfer *q2SendTransfer
 	for transferKey, transfer = range engine.q2Senders {
 		break
 	}
 	require.NotNil(t, transfer)
+	bodyJob := q2JobKey(transferKey, nil, nil, false)
+	runAsyncTestJob(t, cc, bodyJob)
+	require.Len(t, cc.sent, 1)
+	bodyDone := cc.done
+	require.NotNil(t, bodyDone)
+
+	// A recovery request answered with its own exchange (e.g. its own OSCORE
+	// binding) while the body payload awaits its ACK.
+	recoveryToken := message.Token("recovery")
+	recoveryCtx := context.WithValue(context.Background(), asyncTestContextKey{}, "recovery")
 	recovery := &q2SetJob[*asyncTestTransport]{
-		transport: cc, key: transferKey, token: req.Token(), szx: SZX16,
-		mode: message.Confirmable, nums: []int64{1}, recovery: true,
+		transport: cc, key: transferKey, token: recoveryToken, szx: SZX16,
+		mode: message.Confirmable, nums: []int64{3}, recovery: true,
 		generation: transfer,
 	}
-	require.NoError(t, engine.scheduleQ2Set(context.Background(), recovery, time.Now()))
-	for key, job := range cc.jobs {
-		delete(cc.jobs, key)
-		require.NoError(t, job.run())
-	}
+	recoveryJob := q2JobKey(transferKey, recoveryToken, recovery.nums, true)
+	require.NoError(t, engine.scheduleQ2Set(recoveryCtx, recovery, time.Now()))
+	runAsyncTestJob(t, cc, recoveryJob)
 	require.Len(t, cc.sent, 1, "recovery must not start another send while awaiting the first ACK")
+	require.Contains(t, cc.jobs, recoveryJob, "recovery must wait for the pending send, not be dropped")
+
+	bodyDone(nil)
+	require.Contains(t, cc.jobs, bodyJob)
+	require.Contains(t, cc.jobs, recoveryJob)
+	runAsyncTestJob(t, cc, recoveryJob)
+	require.Len(t, cc.sent, 2)
+	require.Equal(t, recoveryToken, cc.sent[1].Token())
+	require.Equal(t, "recovery", cc.sendContext.Value(asyncTestContextKey{}),
+		"the send must keep the context of the request it answers")
+	recoveryDone := cc.done
+
+	runAsyncTestJob(t, cc, bodyJob)
+	require.Len(t, cc.sent, 2, "the body waits for the recovery ACK")
+	recoveryDone(nil)
+	runAsyncTestJob(t, cc, bodyJob)
+	require.Len(t, cc.sent, 3, "the body resumes after the recovery send completes")
+	require.Empty(t, cc.jobs)
 
 	sendContext := cc.sendContext
-	require.NotNil(t, sendContext)
-	cc.done(nil)
-	require.Len(t, cc.jobs, 1)
-	for key, job := range cc.jobs {
-		delete(cc.jobs, key)
-		require.NoError(t, job.run())
-	}
-	require.Len(t, cc.sent, 2, "the next block may start after the previous send completes")
-
+	pendingDone := cc.done
+	require.NoError(t, engine.scheduleQ2Set(recoveryCtx, recovery, time.Now()))
+	runAsyncTestJob(t, cc, recoveryJob)
+	require.Contains(t, cc.jobs, recoveryJob)
 	engine.CheckExpirations(transfer.expires.Add(time.Second))
-	require.ErrorIs(t, sendContext.Err(), context.Canceled)
-	cc.done(nil)
+	require.Eventually(t, func() bool { return errors.Is(sendContext.Err(), context.Canceled) },
+		time.Second, time.Millisecond)
+	require.Empty(t, cc.jobs, "parked sends of an expired transfer are canceled")
+	pendingDone(nil)
 	require.Empty(t, cc.jobs, "a completed send for an expired transfer must not schedule follow-up work")
 }
 
@@ -193,4 +219,49 @@ func TestQBlockScheduledResponseWithNilRequestContext(t *testing.T) {
 		require.NoError(t, job.run())
 	}
 	require.Len(t, cc.sent, 3)
+}
+
+func TestQBlockConfirmableRecoveryWaitersAreBounded(t *testing.T) {
+	cc := &asyncTestTransport{qTestTransport: &qTestTransport{
+		testClient: newTestClient(), jobs: make(map[string]qBlockTestJob),
+	}}
+	engine := New(cc, func(err error) { t.Error(err) })
+	defer engine.CloseQBlockTransfers()
+	req := qTestRequest(t, "body", struct {
+		num  int64
+		more bool
+	}{0, true})
+	req.SetType(message.Confirmable)
+	ctx, afterWrite := responsewriter.WithPostWriteCallbacks(req.Context())
+	req.SetContext(ctx)
+	writer := responsewriter.New(cc.AcquireMessage(req.Context()), cc)
+	defer cc.ReleaseMessage(writer.Message())
+	require.NoError(t, engine.handleQBlock2(writer, req, SZX16, nil,
+		func(w *responsewriter.ResponseWriter[*asyncTestTransport], _ *pool.Message) {
+			require.NoError(t, w.SetResponse(codes.Content, message.AppOctets, bytes.NewReader(make([]byte, 64))))
+		}))
+	afterWrite()
+	var transferKey string
+	var transfer *q2SendTransfer
+	for transferKey, transfer = range engine.q2Senders {
+		break
+	}
+	require.NotNil(t, transfer)
+	runAsyncTestJob(t, cc, q2JobKey(transferKey, nil, nil, false))
+	require.Len(t, cc.sent, 1)
+
+	for i := range q2MaxAsyncRecoveryWaiters + 4 {
+		token := message.Token{byte(i)}
+		recovery := &q2SetJob[*asyncTestTransport]{
+			transport: cc, key: transferKey, token: token, szx: SZX16,
+			mode: message.Confirmable, nums: []int64{2}, recovery: true,
+		}
+		require.NoError(t, engine.scheduleQ2Set(context.Background(), recovery, time.Now()))
+		runAsyncTestJob(t, cc, q2JobKey(transferKey, token, recovery.nums, true))
+	}
+	require.Len(t, cc.sent, 1)
+	require.Len(t, cc.jobs, q2MaxAsyncRecoveryWaiters)
+	engine.q2SendMu.Lock()
+	require.Len(t, transfer.asyncWaiters, q2MaxAsyncRecoveryWaiters)
+	engine.q2SendMu.Unlock()
 }

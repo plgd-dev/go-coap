@@ -27,6 +27,7 @@ type q2SendTransfer struct {
 	sentThrough            int64
 	delay                  time.Duration
 	asyncSendPending       bool
+	asyncWaiters           map[string]q2AsyncWaiter
 	identity               string
 	mode                   message.Type
 	hasRequestMessageID    bool
@@ -35,10 +36,22 @@ type q2SendTransfer struct {
 	recoveryUntil          time.Time
 }
 
+// q2AsyncWaiter is a CON payload job parked in the bounded connection
+// scheduler while another payload of the same transfer awaits its ACK.
+type q2AsyncWaiter struct {
+	transport Transport
+	run       func() error
+}
+
+// cancelPendingSends must be called with q2SendMu held.
 func (t *q2SendTransfer) cancelPendingSends() {
 	if t.cancelAsyncSend != nil {
 		t.cancelAsyncSend()
 	}
+	for key, waiter := range t.asyncWaiters {
+		waiter.transport.CancelQBlock(key)
+	}
+	t.asyncWaiters = nil
 }
 
 type q2ResponseLoadContext struct {
@@ -557,11 +570,8 @@ func (b *Engine[C]) cacheQBlock2Notification(ctx context.Context, key, identity 
 		requestMessageID: requestMID,
 		sentThrough:      -1, delay: b.config.nonDelay(),
 	}
-	sendParent := ctx
-	if sendParent == nil {
-		sendParent = context.Background()
-	}
-	transfer.asyncSendContext, transfer.cancelAsyncSend = context.WithCancel(sendParent)
+	// Only cancellation is used: each send keeps its own request context values.
+	transfer.asyncSendContext, transfer.cancelAsyncSend = context.WithCancel(context.Background())
 	b.q2Senders[key] = transfer
 	observePresent := response.HasOption(message.Observe)
 	if generation != nil && !observePresent {
