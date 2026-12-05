@@ -1,7 +1,9 @@
 package client
 
 import (
+	"context"
 	"sync"
+	stdatomic "sync/atomic"
 
 	"github.com/plgd-dev/go-coap/v3/message/pool"
 	"github.com/plgd-dev/go-coap/v3/pkg/sync/atomic"
@@ -23,6 +25,8 @@ type ReceivedMessageReader[C ReceivedMessageReaderClient] struct {
 		readingMessages *atomic.Bool
 		stopping        chan struct{}
 		stopped         bool
+		drained         chan struct{}
+		activeHandlers  stdatomic.Int32
 		loops           sync.WaitGroup
 		pushers         sync.WaitGroup
 	}
@@ -39,12 +43,15 @@ func NewReceivedMessageReader[C ReceivedMessageReaderClient](cc C, queueSize int
 			readingMessages *atomic.Bool
 			stopping        chan struct{}
 			stopped         bool
+			drained         chan struct{}
+			activeHandlers  stdatomic.Int32
 			loops           sync.WaitGroup
 			pushers         sync.WaitGroup
 		}{
 			loopDone:        make(chan struct{}),
 			readingMessages: atomic.NewBool(true),
 			stopping:        make(chan struct{}),
+			drained:         make(chan struct{}),
 		},
 	}
 
@@ -58,8 +65,9 @@ func (r *ReceivedMessageReader[C]) C() chan<- *pool.Message {
 	return r.queue
 }
 
-// Push queues a received message unless shutdown has started.
-func (r *ReceivedMessageReader[C]) Push(req *pool.Message) bool {
+// Push queues a received message unless shutdown has started or ctx is done.
+// It returns false when the message was not queued; the caller keeps ownership of it then.
+func (r *ReceivedMessageReader[C]) Push(ctx context.Context, req *pool.Message) bool {
 	r.private.mutex.Lock()
 	if r.private.stopped {
 		r.private.mutex.Unlock()
@@ -73,6 +81,8 @@ func (r *ReceivedMessageReader[C]) Push(req *pool.Message) bool {
 	case r.queue <- req:
 		return true
 	case <-r.private.stopping:
+		return false
+	case <-ctx.Done():
 		return false
 	case <-r.cc.Done():
 		return false
@@ -101,8 +111,12 @@ func (r *ReceivedMessageReader[C]) loop(loopDone chan struct{}, readingMessages 
 			return
 		// process received message until the queue is empty
 		case req := <-r.queue:
+			// Count the handler before checking stopping, so stop observes either
+			// the active handler or a loop that will not start one.
+			r.private.activeHandlers.Add(1)
 			select {
 			case <-r.private.stopping:
+				r.private.activeHandlers.Add(-1)
 				r.cc.ReleaseMessage(req)
 				return
 			default:
@@ -110,6 +124,7 @@ func (r *ReceivedMessageReader[C]) loop(loopDone chan struct{}, readingMessages 
 			// This signalizes that the loop is not reading messages.
 			readingMessages.Store(false)
 			r.cc.ProcessReceivedMessage(req)
+			r.private.activeHandlers.Add(-1)
 			// This signalizes that the loop is reading messages. We call mutex because we want to ensure that TryToReplaceLoop has ended and
 			// loopDone is closed if it was replaced.
 			r.private.mutex.Lock()
@@ -142,16 +157,22 @@ func (r *ReceivedMessageReader[C]) TryToReplaceLoop() {
 	go r.loop(loopDone, readingMessages)
 }
 
-// StopAndWait stops message dispatch, waits for an active handler to return,
-// and releases messages that were queued but not yet processed.
-func (r *ReceivedMessageReader[C]) StopAndWait() {
+// stop stops message dispatch. It returns a channel that is closed once every
+// active handler has returned and queued messages have been released, and
+// reports whether a handler was active when dispatch stopped.
+func (r *ReceivedMessageReader[C]) stop() (<-chan struct{}, bool) {
 	r.private.mutex.Lock()
+	defer r.private.mutex.Unlock()
 	if !r.private.stopped {
 		r.private.stopped = true
 		close(r.private.stopping)
+		go r.drain()
 	}
-	r.private.mutex.Unlock()
+	return r.private.drained, r.private.activeHandlers.Load() > 0
+}
 
+func (r *ReceivedMessageReader[C]) drain() {
+	defer close(r.private.drained)
 	r.private.pushers.Wait()
 	r.private.loops.Wait()
 	for {
@@ -162,4 +183,29 @@ func (r *ReceivedMessageReader[C]) StopAndWait() {
 			return
 		}
 	}
+}
+
+// StopAndWait stops message dispatch, waits for active handlers to return,
+// and releases messages that were queued but not yet processed.
+// It must not be called from a handler.
+func (r *ReceivedMessageReader[C]) StopAndWait() {
+	drained, _ := r.stop()
+	<-drained
+}
+
+// StopAndThen stops message dispatch and calls f once active handlers have
+// returned and queued messages have been released. When no handler is active,
+// f is called before StopAndThen returns; otherwise it is called from a new
+// goroutine, so StopAndThen may be called from a handler.
+func (r *ReceivedMessageReader[C]) StopAndThen(f func()) {
+	drained, active := r.stop()
+	if !active {
+		<-drained
+		f()
+		return
+	}
+	go func() {
+		<-drained
+		f()
+	}()
 }

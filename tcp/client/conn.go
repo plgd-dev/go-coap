@@ -1176,7 +1176,7 @@ func (cc *Conn) pushToReceivedMessageQueue(r *pool.Message) {
 	if cc.handleSignals(r) {
 		return
 	}
-	if !cc.receivedMessageReader.Push(r) {
+	if !cc.receivedMessageReader.Push(cc.Context(), r) {
 		cc.ReleaseMessage(r)
 	}
 }

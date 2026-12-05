@@ -680,6 +680,17 @@ func (cc *Conn) StopReceivedMessageProcessing() {
 	}
 }
 
+// StopReceivedMessageProcessingAndThen stops dispatching received messages and
+// calls f once active handlers have returned. It does not block while a handler
+// is active, so it may be called from a handler.
+func (cc *Conn) StopReceivedMessageProcessingAndThen(f func()) {
+	if cc.receivedMessageReader == nil {
+		f()
+		return
+	}
+	cc.receivedMessageReader.StopAndThen(f)
+}
+
 func (cc *Conn) Session() Session {
 	return cc.session
 }
@@ -2423,7 +2434,7 @@ func (cc *Conn) enqueueIncomingRequest(req *pool.Message) error {
 		}
 	}
 	reqMessageID, sequence := req.MessageID(), req.Sequence()
-	if !cc.receivedMessageReader.Push(req) {
+	if !cc.receivedMessageReader.Push(cc.Context(), req) {
 		cc.deletePendingMessage(reqMessageID, sequence)
 		cc.ReleaseMessage(req)
 	}
