@@ -357,3 +357,85 @@ func TestFailedObservationRegistrationDoesNotRemoveExistingObservation(t *testin
 	require.True(t, ok)
 	require.Same(t, existing, current)
 }
+
+type registrationClient struct {
+	ownershipClient
+	write func(*pool.Message) error
+}
+
+func (c *registrationClient) WriteMessage(req *pool.Message) error {
+	return c.write(req)
+}
+
+func newRegistrationRequest(ctx context.Context, token message.Token) *pool.Message {
+	req := pool.NewMessage(ctx)
+	req.SetCode(codes.GET)
+	req.SetToken(token)
+	req.SetObserve(0)
+	return req
+}
+
+func newRegistrationResponse(token message.Token, code codes.Code, observe bool) *pool.Message {
+	resp := pool.NewMessage(context.Background())
+	resp.SetCode(code)
+	resp.SetToken(token)
+	if observe {
+		resp.SetObserve(1)
+	}
+	return resp
+}
+
+func TestRefusedObservationRegistrationDoesNotInvokeCallback(t *testing.T) {
+	for _, observe := range []bool{false, true} {
+		t.Run(fmt.Sprintf("observe=%t", observe), func(t *testing.T) {
+			token := message.Token("refused")
+			cc := &registrationClient{}
+			handler := NewHandler[*registrationClient](cc, nil, nil)
+			cc.write = func(*pool.Message) error {
+				require.True(t, handler.HandleNotification(newRegistrationResponse(token, codes.NotFound, observe)))
+				return nil
+			}
+			var callbacks atomic.Int32
+			o, err := handler.NewObservation(newRegistrationRequest(context.Background(), token), func(*pool.Message) {
+				callbacks.Add(1)
+			})
+			require.Error(t, err)
+			require.Nil(t, o)
+			require.Zero(t, callbacks.Load(), "callback must not run for a refused registration")
+			_, ok := handler.GetObservation(token.Hash())
+			require.False(t, ok)
+			require.False(t, handler.HandleNotification(newRegistrationResponse(token, codes.Content, true)))
+			require.Zero(t, callbacks.Load())
+		})
+	}
+}
+
+func TestObservationRegistrationResultMatchesCallbackDelivery(t *testing.T) {
+	for range 200 {
+		token := message.Token("racing")
+		cc := &registrationClient{}
+		handler := NewHandler[*registrationClient](cc, nil, nil)
+		delivered := make(chan struct{})
+		cc.write = func(*pool.Message) error {
+			go func() {
+				defer close(delivered)
+				handler.HandleNotification(newRegistrationResponse(token, codes.Content, true))
+			}()
+			return nil
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		var callbacks atomic.Int32
+		o, err := handler.NewObservation(newRegistrationRequest(ctx, token), func(*pool.Message) {
+			callbacks.Add(1)
+		})
+		<-delivered
+		if err != nil {
+			require.Nil(t, o)
+			require.Zero(t, callbacks.Load(), "callback must not run when registration failed")
+			continue
+		}
+		require.NotNil(t, o)
+		require.Equal(t, int32(1), callbacks.Load())
+	}
+}
