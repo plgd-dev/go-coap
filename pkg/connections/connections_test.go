@@ -49,7 +49,7 @@ func TestCheckExpirationsDoesNotWaitForSlowConnections(t *testing.T) {
 		check:  func() { checked <- struct{}{} },
 	}
 	c.Store(fast)
-	fastValue, ok := c.data.Load(fast.remote.String())
+	fastValue, ok := c.data.Load(fast)
 	require.True(t, ok)
 	fastMonitor := fastValue.(*monitored)
 
@@ -87,4 +87,30 @@ func TestCheckExpirationsDoesNotWaitForSlowConnections(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("slow expiration check did not finish")
 	}
+}
+
+func TestDeleteDoesNotRemoveConnectionWithSameRemoteAddress(t *testing.T) {
+	c := New()
+	addr := &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 1}
+	secondChecked := make(chan struct{}, 1)
+	first := &testConn{
+		remote: addr,
+		check:  func() {},
+	}
+	second := &testConn{
+		remote: addr,
+		check:  func() { secondChecked <- struct{}{} },
+	}
+
+	c.Store(first)
+	c.Store(second)
+	c.Delete(first)
+	c.CheckExpirations(time.Now())
+
+	select {
+	case <-secondChecked:
+	case <-time.After(time.Second):
+		t.Fatal("deleting one connection removed another connection with the same remote address")
+	}
+	require.Zero(t, first.checks.Load())
 }
