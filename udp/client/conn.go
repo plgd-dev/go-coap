@@ -983,7 +983,11 @@ func (cc *Conn) doObserve(req *pool.Message, observeFunc func(req *pool.Message)
 			return nil, prepareErr
 		}
 	}
-	return cc.observationHandler.NewObservation(req, observeFunc)
+	obs, err := cc.observationHandler.NewObservation(req, observeFunc)
+	if err != nil {
+		return nil, err
+	}
+	return obs, nil
 }
 
 func (cc *Conn) releaseOutstandingInteraction() {
