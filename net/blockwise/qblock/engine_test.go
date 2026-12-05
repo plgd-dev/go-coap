@@ -470,6 +470,70 @@ func TestQBlock2NegotiatedSZXRetransmissionReusesCachedResponse(t *testing.T) {
 	require.Equal(t, bytes.Repeat([]byte("A"), 16), body)
 }
 
+func TestQBlock2BodyMethodRecoveryWithoutRetainedResponse(t *testing.T) {
+	tests := []struct {
+		name       string
+		code       codes.Code
+		num        int64
+		more       bool
+		oneQBlock2 bool
+		size1      bool
+		payload    bool
+		wantReject bool
+	}{
+		{name: "POST block 0 only", code: codes.POST, num: 0, more: false, oneQBlock2: true, wantReject: true},
+		{name: "PUT block 0 only", code: codes.PUT, num: 0, more: false, oneQBlock2: true, wantReject: true},
+		{name: "upload recovery whole response", code: codes.POST, num: 0, more: true, oneQBlock2: true, size1: true, wantReject: true},
+		{name: "multiple Q-Block2", code: codes.POST, num: 0, more: false, oneQBlock2: false, wantReject: true},
+		{name: "whole response M=1", code: codes.POST, num: 0, more: true, oneQBlock2: true, wantReject: false},
+		{name: "POST with payload", code: codes.POST, num: 0, more: false, oneQBlock2: true, size1: true, payload: true, wantReject: false},
+		{name: "GET block 0", code: codes.GET, num: 0, more: false, oneQBlock2: true, wantReject: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			request := pool.NewMessage(context.Background())
+			request.SetCode(tt.code)
+			request.SetType(message.NonConfirmable)
+			request.SetToken([]byte("recovery"))
+			require.NoError(t, request.SetPath("/q"))
+			value, err := EncodeQBlockOption(SZX16, tt.num, tt.more)
+			require.NoError(t, err)
+			request.SetOptionUint32(message.QBlock2, value)
+			if !tt.oneQBlock2 {
+				next, encodeErr := EncodeQBlockOption(SZX16, tt.num+1, false)
+				require.NoError(t, encodeErr)
+				request.AddOptionUint32(message.QBlock2, next)
+			}
+			if tt.size1 {
+				request.SetOptionUint32(message.Size1, 1)
+			}
+			if tt.payload {
+				request.SetBody(bytes.NewReader([]byte("p")))
+			}
+			require.Equal(t, tt.wantReject, q2ResumesBodyRequest(request, tt.more))
+
+			cc := &qTestTransport{testClient: newTestClient(), jobs: make(map[string]qBlockTestJob)}
+			b := New(cc, func(error) {})
+			defer b.CloseQBlockTransfers()
+			calls := 0
+			handler := func(w *responsewriter.ResponseWriter[*qTestTransport], _ *pool.Message) {
+				calls++
+				require.NoError(t, w.SetResponse(codes.Changed, message.AppOctets, bytes.NewReader([]byte("ok"))))
+			}
+			w := responsewriter.New(cc.AcquireMessage(request.Context()), cc)
+			defer cc.ReleaseMessage(w.Message())
+			err = b.handleQBlock2(w, request, SZX16, nil, handler)
+			if tt.wantReject {
+				require.ErrorIs(t, err, ErrQBlockInvalidNUM)
+				require.Zero(t, calls, "recovery without a retained response must not rerun the handler")
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, 1, calls)
+		})
+	}
+}
+
 func TestQBlock2NegotiatedSZXHijackedRequestBodyIsIndependent(t *testing.T) {
 	cc := &qTestTransport{testClient: newTestClient(), jobs: make(map[string]qBlockTestJob)}
 	b := New(cc, func(error) {})
