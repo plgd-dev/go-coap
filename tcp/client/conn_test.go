@@ -25,6 +25,22 @@ type tcpClientWriteRecorder struct {
 	writes [][]byte
 }
 
+type tcpClientWriteDeadlineFailure struct {
+	net.Conn
+	writeDeadline time.Time
+}
+
+func (c *tcpClientWriteDeadlineFailure) Write([]byte) (int, error) {
+	return 0, errors.New("write failed")
+}
+
+func (c *tcpClientWriteDeadlineFailure) SetWriteDeadline(deadline time.Time) error {
+	if !deadline.IsZero() {
+		c.writeDeadline = deadline
+	}
+	return nil
+}
+
 func (c *tcpClientWriteRecorder) Write(p []byte) (int, error) {
 	c.writes = append(c.writes, append([]byte(nil), p...))
 	return len(p), nil
@@ -96,6 +112,21 @@ func TestPingSignalSendsPong(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, codes.Pong, pong.Code)
 	require.Equal(t, message.Token{0x42}, pong.Token)
+}
+
+func TestAsyncPingBoundsWrite(t *testing.T) {
+	transport := &tcpClientWriteDeadlineFailure{}
+	cfg := DefaultConfig
+	cfg.DisableTCPSignalMessageCSM = true
+	cfg.WriteTimeout = 0
+	cc := NewConnWithOpts(coapNet.NewConn(transport), &cfg)
+	defer func() { require.NoError(t, cc.Close()) }()
+
+	_, err := cc.AsyncPing(func() {})
+	require.Error(t, err)
+	require.False(t, transport.writeDeadline.IsZero(), "keepalive Ping writes need a deadline even when WriteTimeout is disabled")
+	require.True(t, transport.writeDeadline.After(time.Now()), "deadline should remain in the future after the immediate write failure")
+	require.LessOrEqual(t, time.Until(transport.writeDeadline), tcpKeepAlivePingWriteTimeout)
 }
 
 func TestPingHandlerCanSendPongSignal(t *testing.T) {
