@@ -44,6 +44,88 @@ func sendAndReadUDPDatagram(t *testing.T, c *net.UDPConn, req []byte) []byte {
 	return buf[:n]
 }
 
+type block1LimitServer struct {
+	peer         *net.UDPConn
+	handlerCalls *atomic.Int32
+}
+
+func startBlock1LimitServer(t *testing.T, opts ...server.Option) block1LimitServer {
+	t.Helper()
+	listener, err := coapNet.NewListenUDP("udp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	handlerCalls := new(atomic.Int32)
+	opts = append([]server.Option{
+		options.WithBlockwise(true, blockwise.SZX16, time.Second),
+		options.WithHandlerFunc(func(w *responsewriter.ResponseWriter[*client.Conn], _ *pool.Message) {
+			handlerCalls.Add(1)
+			assert.NoError(t, w.SetResponse(codes.Changed, message.TextPlain, nil))
+		}),
+	}, opts...)
+	s := udp.NewServer(opts...)
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		assert.NoError(t, s.Serve(listener))
+	}()
+	t.Cleanup(func() {
+		s.Stop()
+		wg.Wait()
+	})
+
+	serverAddr, ok := listener.LocalAddr().(*net.UDPAddr)
+	require.True(t, ok)
+	peer, err := net.DialUDP("udp4", nil, serverAddr)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, peer.Close()) })
+	return block1LimitServer{peer: peer, handlerCalls: handlerCalls}
+}
+
+func (s block1LimitServer) sendBlock1(t *testing.T, mid int32, block int64, more bool, size1 uint32, payload []byte) *pool.Message {
+	t.Helper()
+	blockValue, err := blockwise.EncodeBlockOption(blockwise.SZX16, block, more)
+	require.NoError(t, err)
+	req := pool.NewMessage(context.Background())
+	req.SetCode(codes.POST)
+	req.SetType(message.Confirmable)
+	req.SetMessageID(mid)
+	req.SetToken([]byte{0x01})
+	require.NoError(t, req.SetPath("/upload"))
+	req.SetOptionUint32(message.Block1, blockValue)
+	if size1 > 0 {
+		req.SetOptionUint32(message.Size1, size1)
+	}
+	req.SetBody(bytes.NewReader(payload))
+	datagram, err := req.MarshalWithEncoder(coder.DefaultCoder)
+	require.NoError(t, err)
+	responseDatagram := sendAndReadUDPDatagram(t, s.peer, datagram)
+	response := pool.NewMessage(context.Background())
+	_, err = response.UnmarshalWithDecoder(coder.DefaultCoder, responseDatagram)
+	require.NoError(t, err)
+	return response
+}
+
+func TestServerRejectsBlock1BodyAboveConfiguredLimit(t *testing.T) {
+	s := startBlock1LimitServer(t, options.WithBlockwiseMaxReceiveBodySize(16))
+
+	require.Equal(t, codes.Continue, s.sendBlock1(t, 0x3001, 0, true, 0, bytes.Repeat([]byte{1}, 16)).Code())
+	require.Equal(t, codes.RequestEntityTooLarge, s.sendBlock1(t, 0x3002, 1, false, 0, []byte{2}).Code())
+	require.Zero(t, s.handlerCalls.Load(), "oversized Block1 body must not reach the application")
+}
+
+func TestServerRejectsBlock1BodyAboveDefaultLimit(t *testing.T) {
+	s := startBlock1LimitServer(t)
+
+	// RFC 7959 section 4: Size1 announces the total size; a server may reject
+	// early with 4.13 and indicate its limit in Size1.
+	resp := s.sendBlock1(t, 0x3101, 0, true, uint32(config.DefaultBlockwiseMaxReceiveBodySize)+1, bytes.Repeat([]byte{1}, 16))
+	require.Equal(t, codes.RequestEntityTooLarge, resp.Code())
+	size1, err := resp.GetOptionUint32(message.Size1)
+	require.NoError(t, err)
+	require.Equal(t, uint32(config.DefaultBlockwiseMaxReceiveBodySize), size1)
+	require.Zero(t, s.handlerCalls.Load(), "oversized Block1 body must not reach the application")
+}
+
 func requireResetWithMID(t *testing.T, datagram []byte, mid uint16) {
 	t.Helper()
 	require.GreaterOrEqual(t, len(datagram), 4)

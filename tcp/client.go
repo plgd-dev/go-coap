@@ -39,6 +39,7 @@ func createBlockWiseFactory(cfg *client.Config) func(*client.Conn) *blockwise.Bl
 			},
 		)
 		bw.SetReceivingMessagesCacheMaxEntries(cfg.BlockwiseReceivingMessagesCacheMaxEntries)
+		bw.SetMaxReceiveBodySize(cfg.BlockwiseMaxReceiveBodySize)
 		return bw
 	}
 }
