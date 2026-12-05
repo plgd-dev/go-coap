@@ -814,14 +814,24 @@ func (c *UDPConn) writeWithCfg(buffer []byte, cfg UDPWriteCfg) error {
 		return ErrConnectionIsClosed
 	}
 	return c.withWriteContext(cfg.Ctx, func() error {
-		n, err := udpConnWriteTo(c, cfg.RemoteAddr, cfg.ControlMessage, buffer)
-		if err != nil {
+		write := func() error {
+			n, err := udpConnWriteTo(c, cfg.RemoteAddr, cfg.ControlMessage, buffer)
+			if err != nil {
+				return err
+			}
+			if n != len(buffer) {
+				return ErrWriteInterrupted
+			}
+			return nil
+		}
+		err := write()
+		if !IsPeerUnreachableError(err) {
 			return err
 		}
-		if n != len(buffer) {
-			return ErrWriteInterrupted
+		if ctxErr := udpWriteContextError(cfg.Ctx); ctxErr != nil {
+			return errors.Join(ctxErr, err)
 		}
-		return nil
+		return write()
 	})
 }
 

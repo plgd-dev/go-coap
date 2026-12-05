@@ -273,6 +273,10 @@ func (s *Session) Run(cc *client.Conn) (err error) {
 				s.errors(fmt.Errorf("cannot read oversized datagram: %w", err))
 				continue
 			}
+			if coapNet.IsPeerUnreachableError(err) {
+				s.errors(fmt.Errorf("ignoring ICMP error: %w", err))
+				continue
+			}
 			return err
 		}
 		if n > int(s.mtu) {

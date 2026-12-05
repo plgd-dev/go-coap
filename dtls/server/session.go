@@ -256,8 +256,9 @@ const recordTooLargeMessage = "buffer is too small"
 
 // isDroppedRecordError reports whether a read failed for a DTLS record larger
 // than the read buffer, which pion/dtls dropped. Other temporary errors, such
-// as those of the handshake (run by the first read) and of the network (an
-// ICMP port unreachable reported as a refused connection), end the session.
+// as those of the handshake (run by the first read), end the session; an ICMP
+// error for an earlier datagram, reported as a refused connection, is handled
+// by isRecoverableNetworkError.
 func isDroppedRecordError(err error) bool {
 	var temporaryErr *piondtls.TemporaryError
 	if !errors.As(err, &temporaryErr) || temporaryErr.Err == nil {
@@ -276,6 +277,22 @@ func isDroppedRecordError(err error) bool {
 	return temporaryErr.Err.Error() == recordTooLargeMessage
 }
 
+// isRecoverableNetworkError reports whether a read, after the handshake, failed
+// because the system reported an ICMP/ICMPv6 error for an earlier datagram
+// (see coapNet.IsPeerUnreachableError) or a datagram over the socket buffer.
+// Such an error says nothing about the datagrams that follow: pion/dtls keeps
+// its read loop running after it, as for a lost datagram (RFC 6347 section
+// 4.1.2.7, RFC 7252 section 4.2), so the session is kept and CoAP
+// retransmission or the inactivity monitor ends the exchange or the session.
+// A handshake error is not recoverable: the connection is closed after it.
+func isRecoverableNetworkError(err error) bool {
+	var handshakeErr *piondtls.HandshakeError
+	if errors.As(err, &handshakeErr) {
+		return false
+	}
+	return coapNet.IsMessageSizeError(err) || coapNet.IsPeerUnreachableError(err)
+}
+
 // Run reads and processes requests from a connection, until the connection is closed.
 //
 // A datagram is read into a buffer of MTU bytes. A DTLS record larger than
@@ -284,9 +301,10 @@ func isDroppedRecordError(err error) bool {
 // datagram that fits the buffer but exceeds the max message size is dropped
 // and reported, and rejected with a Reset if it is confirmable. Neither ends
 // the session, and their reports are rate-limited like those of a full queue.
-// A failed handshake, a network error (an ICMP port unreachable included), a
-// record that pion/dtls answers with a fatal alert, or a DTLS alert received
-// ends the session.
+// An ICMP/ICMPv6 error for an earlier datagram after the handshake is reported
+// and does not end the session either (see isRecoverableNetworkError).
+// A failed handshake, another network error, a record that pion/dtls answers
+// with a fatal alert, or a DTLS alert received ends the session.
 func (s *Session) Run(cc *client.Conn) (err error) {
 	defer func() {
 		s.queueFull.Flush(s.errors)
@@ -305,6 +323,10 @@ func (s *Session) Run(cc *client.Conn) (err error) {
 		if err != nil {
 			if s.Context().Err() == nil && isDroppedRecordError(err) {
 				s.droppedRecords.Report(s.errors, s.RemoteAddr(), fmt.Errorf("DTLS record larger than the read buffer MTU(%v): %w", s.mtu, err))
+				continue
+			}
+			if s.Context().Err() == nil && isRecoverableNetworkError(err) {
+				s.errors(fmt.Errorf("ignoring recoverable datagram read error: %w", err))
 				continue
 			}
 			return fmt.Errorf("cannot read from connection: %w", err)
