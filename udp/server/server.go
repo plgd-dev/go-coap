@@ -32,8 +32,10 @@ type Server struct {
 	doneCancel        context.CancelFunc
 	cancel            context.CancelFunc
 
-	connsMutex             sync.Mutex
-	conns                  map[string]*client.Conn
+	connsMutex sync.Mutex
+	conns      map[string]*client.Conn
+	// connReady gates connection use until its OnNewConn callback completes.
+	connReady              map[*client.Conn]chan struct{}
 	messageIDs             *endpointMessageIDs
 	nextMIDOverflowWarning time.Time
 
@@ -98,6 +100,7 @@ func New(opt ...Option) *Server {
 		doneCtx:           doneCtx,
 		doneCancel:        doneCancel,
 		conns:             make(map[string]*client.Conn),
+		connReady:         make(map[*client.Conn]chan struct{}),
 		messageIDs:        newEndpointMessageIDs(cfg.EndpointMessageIDCache.MaxEntries, cfg.EndpointMessageIDCache.Unlimited),
 
 		cfg: &cfg,
@@ -389,6 +392,7 @@ func (s *Server) closeSessions() {
 	s.connsMutex.Lock()
 	conns := s.conns
 	s.conns = make(map[string]*client.Conn)
+	s.connReady = make(map[*client.Conn]chan struct{})
 	s.connsMutex.Unlock()
 	for _, cc := range conns {
 		s.closeConnection(cc)
@@ -421,6 +425,33 @@ func (s *Server) getConns() []*client.Conn {
 		conns = append(conns, c)
 	}
 	return conns
+}
+
+func (s *Server) waitForConnReady(cc *client.Conn) error {
+	s.connsMutex.Lock()
+	ready := s.connReady[cc]
+	s.connsMutex.Unlock()
+	if ready == nil {
+		return nil
+	}
+	select {
+	case <-ready:
+		return nil
+	case <-cc.Context().Done():
+		// The caller handles closed connections like any other closed lookup.
+		return nil
+	case <-s.ctx.Done():
+		return fmt.Errorf("server was closed: %w", s.ctx.Err())
+	}
+}
+
+func (s *Server) markConnReady(cc *client.Conn) {
+	s.connsMutex.Lock()
+	if ready := s.connReady[cc]; ready != nil {
+		delete(s.connReady, cc)
+		close(ready)
+	}
+	s.connsMutex.Unlock()
 }
 
 func (s *Server) handleInactivityMonitors(now time.Time) {
@@ -638,6 +669,7 @@ func (s *Server) getOrCreateConn(udpConn *coapNet.UDPConn, raddr, laddr *net.UDP
 	cc.AddOnClose(func() {
 		s.connsMutex.Lock()
 		var releaseErr error
+		delete(s.connReady, cc)
 		if tracked {
 			releaseErr = s.messageIDs.release(endpoint, time.Now())
 		}
@@ -650,6 +682,7 @@ func (s *Server) getOrCreateConn(udpConn *coapNet.UDPConn, raddr, laddr *net.UDP
 		}
 	})
 	s.conns[key] = cc
+	s.connReady[cc] = make(chan struct{})
 	return cc, true, nil
 }
 
@@ -670,10 +703,16 @@ func (s *Server) getConn(l *coapNet.UDPConn, raddr *net.UDPAddr, laddr *net.UDPA
 		return nil, false, err
 	}
 	if created {
-		if s.cfg.OnNewConn != nil {
-			s.cfg.OnNewConn(cc)
-		}
+		func() {
+			defer s.markConnReady(cc)
+			if s.cfg.OnNewConn != nil {
+				s.cfg.OnNewConn(cc)
+			}
+		}()
 	} else {
+		if err := s.waitForConnReady(cc); err != nil {
+			return nil, false, err
+		}
 		// Check inactivity before refreshing it; cache and retransmission expiry
 		// are handled by the periodic runner instead of the packet read loop.
 		cc.InactivityMonitor().CheckInactivity(time.Now().Add(10*time.Millisecond), cc)
