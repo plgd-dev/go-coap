@@ -19,3 +19,12 @@ func IsConnectionBrokenError(err error) bool {
 func IsMessageSizeError(err error) bool {
 	return errors.Is(err, windows.WSAEMSGSIZE)
 }
+
+// IsTransientSendError reports whether a datagram write failed because of a
+// transient local resource shortage. The datagram was not sent, which for UDP
+// is equivalent to a lost datagram (RFC 7252 §4.2): the connection stays
+// usable and CoAP retransmission recovers the exchange.
+func IsTransientSendError(err error) bool {
+	return errors.Is(err, windows.WSAENOBUFS) ||
+		errors.Is(err, windows.WSAEWOULDBLOCK)
+}
