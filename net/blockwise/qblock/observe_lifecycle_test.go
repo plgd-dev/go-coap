@@ -3,6 +3,7 @@ package qblock
 import (
 	"bytes"
 	"context"
+	"net"
 	"testing"
 	"time"
 
@@ -67,28 +68,39 @@ func TestQBlock1StoredPayloadIsNotRefusedWhenScheduleFull(t *testing.T) {
 		jobs:        make(map[string]qBlockTestJob),
 		scheduleErr: ErrQBlockScheduleFull,
 	}
-	var reported error
-	b := New(cc, func(err error) { reported = err })
+	var reported []error
+	b := New(cc, func(err error) { reported = append(reported, err) })
 	defer b.CloseQBlockTransfers()
-
-	request := pool.NewMessage(context.Background())
-	request.SetType(message.NonConfirmable)
-	request.SetCode(codes.POST)
-	assembly, err := NewAssembly(SZX16, 32, q1DefaultMaxBodySize, q1MaxTrackedBlocks)
-	require.NoError(t, err)
-	transfer := &q1ReceiveTransfer{
-		updated:  time.Now(),
-		assembly: assembly,
+	transfersBefore := qRetainedTransfers.Load()
+	remote := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5683}
+	var delivered [][]byte
+	handler := func(w *responsewriter.ResponseWriter[*qTestTransport], r *pool.Message) {
+		body, err := r.ReadBody()
+		require.NoError(t, err)
+		delivered = append(delivered, body)
+		require.NoError(t, w.SetResponse(codes.Changed, message.TextPlain, nil))
 	}
-	b.q1ReceiveMu.Lock()
-	b.q1Receivers["q1-test"] = transfer
-	b.q1ReceiveMu.Unlock()
-	writer := responsewriter.New(cc.AcquireMessage(context.Background()), cc)
-	defer cc.ReleaseMessage(writer.Message())
-	err = b.respondQ1Incomplete(writer, request, "q1-test", transfer, assembly,
-		q1Parameters{szx: SZX16, num: 0, more: true}, false)
-	require.NoError(t, err)
-	require.ErrorIs(t, reported, ErrQBlockScheduleFull)
+	send := func(num int64, more bool, value byte) codes.Code {
+		req := qBlock1Request(t, cc, nil, nil, num, more, bytes.Repeat([]byte{value}, 16))
+		defer cc.ReleaseMessage(req)
+		w := responsewriter.New(cc.AcquireMessage(req.Context()), cc)
+		defer cc.ReleaseMessage(w.Message())
+		require.True(t, b.Handle(w, req, SZX16, remote, handler))
+		return w.Message().Code()
+	}
+
+	// A payload that is retained must not be refused with 5.03, otherwise the
+	// client restarts a body the server later completes and executes.
+	require.NotEqual(t, codes.ServiceUnavailable, send(0, true, 'A'))
+	require.NotEmpty(t, reported)
+	require.ErrorIs(t, reported[0], ErrQBlockScheduleFull)
+	require.Empty(t, delivered)
+
+	require.Equal(t, codes.Changed, send(1, false, 'B'))
+	require.Equal(t, [][]byte{append(bytes.Repeat([]byte("A"), 16), bytes.Repeat([]byte("B"), 16)...)}, delivered)
+
+	b.CloseQBlockTransfers()
+	require.Equal(t, transfersBefore, qRetainedTransfers.Load())
 }
 
 func TestQBlockObserveNotificationContinuesAfterSinglePayloadSet(t *testing.T) {
