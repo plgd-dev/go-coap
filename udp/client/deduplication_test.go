@@ -440,6 +440,35 @@ func TestConnPendingMessagesPruneOnlyAtCapacity(t *testing.T) {
 	require.True(t, admittedPresent)
 }
 
+// A duplicate that arrives after the response was cached (and possibly already
+// delivered) but before processing of the original request returned must be
+// answered from the response cache, not dropped as in flight (RFC 7252 §4.5).
+func TestConnCachedResponseReleasesPendingMessage(t *testing.T) {
+	session := newRecordingSession()
+	defer func() { require.NoError(t, session.Close()) }()
+	cfg := DefaultConfig
+	cc := NewConnWithOpts(session, &cfg)
+	defer func() { require.NoError(t, cc.Close()) }()
+
+	duplicate, err := cc.addPendingMessage(42, 1, time.Now())
+	require.NoError(t, err)
+	require.False(t, duplicate)
+
+	resp := cc.AcquireMessage(context.Background())
+	defer cc.ReleaseMessage(resp)
+	resp.SetCode(codes.Content)
+	resp.SetType(message.Confirmable)
+	resp.SetMessageID(7)
+	require.NoError(t, cc.addResponseToCache(42, resp))
+	require.Zero(t, pendingMessageCount(cc), "a cached response must end in-flight suppression")
+
+	duplicate, err = cc.addPendingMessage(42, 2, time.Now())
+	require.NoError(t, err)
+	require.False(t, duplicate, "the duplicate must reach the response cache")
+	cc.deletePendingMessage(42, 1)
+	require.Equal(t, 1, pendingMessageCount(cc), "the original's cleanup must keep the duplicate's entry")
+}
+
 func TestConnPendingMessagesDisabled(t *testing.T) {
 	cfg := DefaultConfig
 	cfg.MaxPendingMessages = 0
