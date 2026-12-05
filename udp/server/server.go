@@ -636,12 +636,16 @@ func (s *Server) getOrCreateConn(udpConn *coapNet.UDPConn, raddr, laddr *net.UDP
 		client.WithBlockWise(createBlockWise),
 		client.WithMessageIDCounter(counter),
 	)
-	cc.SetContextValue(closeKey, func() {
+	closeSession := func() {
 		if err := session.Close(); err != nil {
 			s.cfg.Errors(fmt.Errorf("cannot close session: %w", err))
 		}
 		session.shutdown()
-	})
+	}
+	cc.SetContextValue(closeKey, closeSession)
+	// Finalize as soon as the connection is canceled so that a closed peer
+	// releases its MaxConnections slot without waiting for the periodic runner.
+	context.AfterFunc(cc.Context(), closeSession)
 	cc.AddOnClose(func() {
 		s.connsMutex.Lock()
 		var releaseErr error
