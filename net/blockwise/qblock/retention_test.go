@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
+	"io"
 	"net"
 	"testing"
 	"time"
@@ -12,6 +13,7 @@ import (
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
+	"github.com/plgd-dev/go-coap/v3/net/responsewriter"
 	"github.com/stretchr/testify/require"
 )
 
@@ -96,6 +98,71 @@ func TestQBlockServerRetentionCoversReceiveWindow(t *testing.T) {
 			gotAge, err := part.GetOptionUint32(message.MaxAge)
 			require.NoError(t, err)
 			require.Equal(t, age, gotAge, "retention must not increase cache freshness")
+		})
+	}
+}
+
+func TestQBlock2SingleBlockResponsesDoNotRetainTransfer(t *testing.T) {
+	tests := []struct {
+		name           string
+		code           codes.Code
+		body           []byte
+		requestObserve bool
+	}{
+		{name: "not found", code: codes.NotFound},
+		{name: "not found with Observe request", code: codes.NotFound, requestObserve: true},
+		{name: "small content", code: codes.Content, body: []byte("tiny")},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			cc := &qTestTransport{testClient: newTestClient(), jobs: make(map[string]qBlockTestJob)}
+			engine := New(cc, func(error) {})
+			defer engine.CloseQBlockTransfers()
+
+			type control = struct {
+				num  int64
+				more bool
+			}
+			for i := range qEngineMaxTransfers + 1 {
+				request := qTestRequest(t, fmt.Sprintf("token-%d", i), control{num: 0, more: true})
+				if test.requestObserve {
+					request.SetObserve(0)
+				}
+				writer := responsewriter.New(cc.AcquireMessage(request.Context()), cc)
+				err := engine.handleQBlock2(writer, request, SZX16, nil,
+					func(w *responsewriter.ResponseWriter[*qTestTransport], _ *pool.Message) {
+						var body io.ReadSeeker
+						if test.body != nil {
+							body = bytes.NewReader(test.body)
+						}
+						require.NoError(t, w.SetResponse(test.code, message.AppOctets, body))
+					})
+				require.NoError(t, err)
+
+				response := writer.Message()
+				require.Equal(t, test.code, response.Code())
+				value, err := response.GetOptionUint32(message.QBlock2)
+				require.NoError(t, err)
+				_, num, more, err := DecodeQBlockOption(value)
+				require.NoError(t, err)
+				require.Zero(t, num)
+				require.False(t, more)
+				size, err := response.GetOptionUint32(message.Size2)
+				require.NoError(t, err)
+				require.Equal(t, uint32(len(test.body)), size)
+				etag, err := response.GetOptionBytes(message.ETag)
+				require.NoError(t, err, "RFC 9177 Section 4.4: Q-Block2 responses carry an ETag")
+				require.NotEmpty(t, etag)
+				body, err := response.ReadBody()
+				require.NoError(t, err)
+				require.Equal(t, test.body, body)
+				require.Empty(t, engine.q2Senders)
+				require.Zero(t, engine.qRetainedTransfers.Load())
+
+				cc.ReleaseMessage(response)
+				cc.ReleaseMessage(request)
+			}
 		})
 	}
 }
