@@ -111,6 +111,17 @@ func TestRequestWithPendingTokenIsNotResponse(t *testing.T) {
 	response.SetToken(token)
 	cc.handleResponse(writer, response, true)
 	require.Equal(t, 1, responseHandlerCalls)
+
+	// 2.00 is an unassigned code of the success response class (RFC 7252 §5.9).
+	cc.tokenHandlerContainer.Store(token.Hash(), func(_ *responsewriter.ResponseWriter[*Conn], _ *pool.Message) {
+		responseHandlerCalls++
+	})
+	genericSuccess := pool.NewMessage(context.Background())
+	genericSuccess.SetCode(codes.ResponseClassMin)
+	genericSuccess.SetToken(token)
+	cc.handleResponse(writer, genericSuccess, true)
+	require.Equal(t, 2, responseHandlerCalls)
+	require.Equal(t, 1, requestHandlerCalls)
 }
 
 func TestPingSignalSendsPong(t *testing.T) {
