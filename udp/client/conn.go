@@ -334,13 +334,15 @@ func (m *messageCache) Store(key string, msg *pool.Message) error {
 
 	m.storeMu.Lock()
 	defer m.storeMu.Unlock()
-	now := time.Now()
-	m.c.CheckExpirations(now)
 	if m.c.Load(key) != nil {
 		return nil
 	}
-	if uint32(m.c.Length()) >= m.maxEntries {
-		m.evictOldest()
+	now := time.Now()
+	if pkgMath.CastTo[uint32](m.c.Length()) >= m.maxEntries {
+		m.c.CheckExpirations(now)
+		if pkgMath.CastTo[uint32](m.c.Length()) >= m.maxEntries {
+			m.evictOldest()
+		}
 	}
 	m.c.LoadOrStore(key, cache.NewElement(cacheMsg, now.Add(ExchangeLifetime), nil))
 	return nil

@@ -117,6 +117,28 @@ func TestMessageCacheEvictsOldestAtCapacity(t *testing.T) {
 	require.Equal(t, 2, messageCache.c.Length())
 }
 
+func TestMessageCacheReclaimsExpiredBeforeEvicting(t *testing.T) {
+	messageCache := newMessageCacheWithLimit(2)
+	store := func(key string) {
+		msg := pool.NewMessage(context.Background())
+		msg.SetType(message.Confirmable)
+		msg.SetMessageID(42)
+		msg.SetCode(codes.Content)
+		require.NoError(t, messageCache.Store(key, msg))
+	}
+	store("live")
+	store("expired")
+	now := time.Now()
+	messageCache.c.Load("live").ValidUntil.Store(now.Add(time.Hour))
+	messageCache.c.Load("expired").ValidUntil.Store(now.Add(-time.Second))
+
+	store("new")
+
+	require.NotNil(t, messageCache.c.Load("live"))
+	require.NotNil(t, messageCache.c.Load("new"))
+	require.Equal(t, 2, messageCache.c.Length())
+}
+
 func TestMessageCacheLimitFromConfig(t *testing.T) {
 	for _, test := range []struct {
 		name       string
