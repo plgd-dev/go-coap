@@ -34,6 +34,7 @@ type Server struct {
 
 	connsMutex             sync.Mutex
 	conns                  map[string]*client.Conn
+	closingConns           map[string]int
 	messageIDs             *endpointMessageIDs
 	nextMIDOverflowWarning time.Time
 
@@ -98,6 +99,7 @@ func New(opt ...Option) *Server {
 		doneCtx:           doneCtx,
 		doneCancel:        doneCancel,
 		conns:             make(map[string]*client.Conn),
+		closingConns:      make(map[string]int),
 		messageIDs:        newEndpointMessageIDs(cfg.EndpointMessageIDCache.MaxEntries, cfg.EndpointMessageIDCache.Unlimited),
 
 		cfg: &cfg,
@@ -329,6 +331,9 @@ func (s *Server) validateConfig() error {
 }
 
 func (s *Server) reportGetConnError(addr *net.UDPAddr, err error) {
+	if errors.Is(err, errConnectionClosing) {
+		return
+	}
 	if !errors.Is(err, ErrEndpointMessageIDsFull) || s.shouldReportMIDOverflow(time.Now()) {
 		s.cfg.Errors(fmt.Errorf("%v: cannot get client connection: %w", addr, err))
 	}
@@ -393,7 +398,7 @@ func (s *Server) closeSessions() {
 	for _, cc := range conns {
 		s.closeConnection(cc)
 		if closeFn := getClose(cc); closeFn != nil {
-			closeFn()
+			<-closeFn()
 		}
 	}
 }
@@ -412,6 +417,13 @@ func (s *Server) conn() *coapNet.UDPConn {
 }
 
 const closeKey = "gocoapCloseConnection"
+
+var errConnectionClosing = errors.New("connection is closing")
+
+// maxClosingConnsPerKey bounds how many replaced connections of one peer may
+// still be running OnClose callbacks. A replacement is created while fewer are
+// pending, so a closed peer stays reachable without waiting for its callbacks.
+const maxClosingConnsPerKey = 2
 
 func (s *Server) getConns() []*client.Conn {
 	s.connsMutex.Lock()
@@ -437,12 +449,12 @@ func (s *Server) handleInactivityMonitors(now time.Time) {
 	}
 }
 
-func getClose(cc *client.Conn) func() {
+func getClose(cc *client.Conn) func() <-chan struct{} {
 	v := cc.Context().Value(closeKey)
 	if v == nil {
 		return nil
 	}
-	closeFn, ok := v.(func())
+	closeFn, ok := v.(func() <-chan struct{})
 	if !ok {
 		panic(fmt.Errorf("invalid type(%T) of context value for key %s", v, closeKey))
 	}
@@ -572,6 +584,9 @@ func (s *Server) getOrCreateConn(udpConn *coapNet.UDPConn, raddr, laddr *net.UDP
 	if cc != nil {
 		return cc, false, nil
 	}
+	if s.closingConns[key] >= maxClosingConnsPerKey {
+		return nil, false, errConnectionClosing
+	}
 
 	endpoint := getEndpointKey(raddr)
 	counter, tracked, warn, err := s.acquireEndpointMessageID(endpoint)
@@ -629,11 +644,32 @@ func (s *Server) getOrCreateConn(udpConn *coapNet.UDPConn, raddr, laddr *net.UDP
 		client.WithBlockWise(createBlockWise),
 		client.WithMessageIDCounter(counter),
 	)
-	cc.SetContextValue(closeKey, func() {
-		if err := session.Close(); err != nil {
-			s.cfg.Errors(fmt.Errorf("cannot close session: %w", err))
-		}
-		session.shutdown()
+	closeDone := make(chan struct{})
+	var closeOnce sync.Once
+	cc.SetContextValue(closeKey, func() <-chan struct{} {
+		closeOnce.Do(func() {
+			s.connsMutex.Lock()
+			s.closingConns[key]++
+			// Unpublish the connection so the peer can be served by a replacement
+			// while OnClose callbacks run outside the read and periodic loops.
+			if s.conns[key] == cc {
+				delete(s.conns, key)
+			}
+			s.connsMutex.Unlock()
+			if err := session.Close(); err != nil {
+				s.cfg.Errors(fmt.Errorf("cannot close session: %w", err))
+			}
+			go func() {
+				session.shutdown()
+				s.connsMutex.Lock()
+				if s.closingConns[key]--; s.closingConns[key] <= 0 {
+					delete(s.closingConns, key)
+				}
+				s.connsMutex.Unlock()
+				close(closeDone)
+			}()
+		})
+		return closeDone
 	})
 	cc.AddOnClose(func() {
 		s.connsMutex.Lock()
