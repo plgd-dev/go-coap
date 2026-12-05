@@ -326,6 +326,11 @@ func (b *Engine[C]) singleQBlock2Response(request, response *pool.Message, szx S
 }
 
 func (b *Engine[C]) buildSingleQBlock2Response(request, response *pool.Message, szx SZX, size int64) error {
+	// RFC 9177 Section 4.4: Q-Block2 payloads carry the ETag of their body,
+	// even when the body fits into one block and is not retained.
+	if err := ensureQ2ETag(response); err != nil {
+		return err
+	}
 	sender, err := NewSender(response.Body(), szx, size)
 	if err != nil {
 		return err
