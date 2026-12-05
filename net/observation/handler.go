@@ -269,6 +269,7 @@ type Observation[C Client] struct {
 	respObservationChan chan respObservationMessage
 	waitForResponse     atomic.Bool
 	active              atomic.Bool
+	cancelFailed        atomic.Bool
 	observationHandler  *Handler[C]
 
 	private struct { // members guarded by mutex
@@ -370,8 +371,18 @@ func (o *Observation[C]) etag() []byte {
 }
 
 // Cancel remove observation from server. For recreate observation use Observe.
+//
+// When the deregistration request fails, the next call repeats it. A newer
+// observation or a closed connection prevents repeating for the old token.
 func (o *Observation[C]) Cancel(ctx context.Context, opts ...message.Option) error {
-	if !o.cleanUp() {
+	if o.cancelFailed.CompareAndSwap(true, false) {
+		if o.client().Context().Err() != nil {
+			return nil
+		}
+		if successor, ok := o.observationHandler.GetObservation(o.req.Token.Hash()); ok && successor != o {
+			return nil
+		}
+	} else if !o.cleanUp() {
 		// observation was already cleanup
 		return nil
 	}
@@ -383,6 +394,7 @@ func (o *Observation[C]) Cancel(ctx context.Context, opts ...message.Option) err
 	req.SetObserve(1)
 	if path, err := o.req.Options.Path(); err == nil {
 		if err := req.SetPath(path); err != nil {
+			o.cancelFailed.Store(true)
 			return fmt.Errorf("cannot set path(%v): %w", path, err)
 		}
 	}
@@ -393,10 +405,17 @@ func (o *Observation[C]) Cancel(ctx context.Context, opts ...message.Option) err
 	}
 	resp, err := o.observationHandler.do(req)
 	if err != nil {
+		o.cancelFailed.Store(true)
 		return err
 	}
 	defer o.client().ReleaseMessage(resp)
 	if resp.Code() != codes.Content && resp.Code() != codes.Valid {
+		// RFC 8613 section 8.2: an unprotected OSCORE processing error means the
+		// server did not process the deregistration, so the observer remains.
+		// An unprotected proxy error likewise means it was not forwarded.
+		if oscore.IsUnprotectedProcessingError(resp.Context()) || oscore.IsUnprotectedProxyError(resp.Context()) {
+			o.cancelFailed.Store(true)
+		}
 		return fmt.Errorf("unexpected return code(%v)", resp.Code())
 	}
 	return nil
