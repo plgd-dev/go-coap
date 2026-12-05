@@ -83,6 +83,18 @@ The server's `GetMID` callback runs under the connection lock and must not
 block or re-enter the server. A random offset is added to its value, so it
 cannot deterministically select the initial MID.
 
+## Duplicate response cache
+
+Each UDP/DTLS connection retains completed responses for duplicate requests
+for `client.ExchangeLifetime` (247 seconds). The cache is bounded to 1024
+responses per connection by default; when full, it evicts the response with
+the earliest expiration. Configure the limit for UDP and DTLS clients or
+servers with `options.WithResponseMessageCacheMaxEntries`. A zero value selects
+the default limit. A custom cache supplied through the lower-level
+`client.WithResponseMessageCache` replaces the default cache and must enforce
+its own bounds. This per-connection limit does not impose a process-wide memory
+budget.
+
 ## Write deadlines and session closure
 
 Server writes use a five-second timeout by default, configurable with

@@ -98,6 +98,30 @@ func WithMaxPendingMessages(maxPendingMessages uint32) MaxPendingMessagesOpt {
 	return MaxPendingMessagesOpt{maxPendingMessages: maxPendingMessages}
 }
 
+// ResponseMessageCacheMaxEntriesOpt configures the completed-response cache.
+type ResponseMessageCacheMaxEntriesOpt struct {
+	maxEntries uint32
+}
+
+func (o ResponseMessageCacheMaxEntriesOpt) UDPServerApply(cfg *udpServer.Config) {
+	cfg.ResponseMessageCacheMaxEntries = o.maxEntries
+}
+
+func (o ResponseMessageCacheMaxEntriesOpt) DTLSServerApply(cfg *dtlsServer.Config) {
+	cfg.ResponseMessageCacheMaxEntries = o.maxEntries
+}
+
+func (o ResponseMessageCacheMaxEntriesOpt) UDPClientApply(cfg *udpClient.Config) {
+	cfg.ResponseMessageCacheMaxEntries = o.maxEntries
+}
+
+// WithResponseMessageCacheMaxEntries limits completed responses retained per
+// UDP/DTLS connection (default: 1024). When full, the oldest response is evicted.
+// Zero uses the default limit.
+func WithResponseMessageCacheMaxEntries(maxEntries uint32) ResponseMessageCacheMaxEntriesOpt {
+	return ResponseMessageCacheMaxEntriesOpt{maxEntries: maxEntries}
+}
+
 // EndpointMessageIDOverflowMode selects the UDP server MID cache overflow policy.
 type EndpointMessageIDOverflowMode = udpServer.EndpointMessageIDOverflowMode
 

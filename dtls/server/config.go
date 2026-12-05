@@ -56,6 +56,7 @@ var DefaultConfig = func() Config {
 		MTU:                                 udpClient.DefaultMTU,
 		MaxPendingMessages:                  udpClient.DefaultMaxPendingMessages,
 		MaxConnections:                      DefaultMaxConnections,
+		ResponseMessageCacheMaxEntries:      udpClient.DefaultResponseMessageCacheMaxEntries,
 		WriteTimeout:                        5 * time.Second,
 	}
 	opts.Handler = func(w *responsewriter.ResponseWriter[*udpClient.Conn], r *pool.Message) {
@@ -93,6 +94,9 @@ type Config struct {
 	// MaxPendingMessages limits in-flight duplicate suppression per connection.
 	// Zero disables in-flight tracking.
 	MaxPendingMessages uint32
+	// ResponseMessageCacheMaxEntries limits completed responses retained per
+	// connection for duplicate requests. Zero uses the default limit.
+	ResponseMessageCacheMaxEntries uint32
 	// WriteTimeout bounds network writes. Nonpositive values disable the timeout.
 	WriteTimeout time.Duration
 	// QBlockwiseMode is Disabled by default.

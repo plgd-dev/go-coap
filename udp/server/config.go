@@ -89,6 +89,7 @@ var DefaultConfig = func() Config {
 		MTU:                                 udpClient.DefaultMTU,
 		MaxPendingMessages:                  udpClient.DefaultMaxPendingMessages,
 		MaxConnections:                      DefaultMaxConnections,
+		ResponseMessageCacheMaxEntries:      udpClient.DefaultResponseMessageCacheMaxEntries,
 		EndpointMessageIDCache:              DefaultEndpointMessageIDCacheConfig(),
 		WriteTimeout:                        5 * time.Second,
 	}
@@ -147,6 +148,9 @@ type Config struct {
 	// inactivity monitor or keepalive whose callback does not close the
 	// connection keeps it counted.
 	MaxConnections uint32
+	// ResponseMessageCacheMaxEntries limits completed responses retained per
+	// connection for duplicate requests. Zero uses the default limit.
+	ResponseMessageCacheMaxEntries uint32
 	// WriteTimeout bounds a UDP write, including time waiting for the shared
 	// socket. Nonpositive values disable the timeout; the default is five seconds.
 	WriteTimeout time.Duration

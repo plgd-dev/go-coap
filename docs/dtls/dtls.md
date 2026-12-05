@@ -150,5 +150,10 @@ establishes a new DTLS session and CoAP connection, so the prior connection's
 duplicate-response cache is not retained; this does not imply MID reuse is
 generally harmless.
 
+Completed responses retained for duplicate requests are bounded to 1024 entries
+per DTLS connection by default. Use
+`options.WithResponseMessageCacheMaxEntries` to configure the limit. See the
+[UDP guide](../udp/udp.md#duplicate-response-cache) for details.
+
 See the [Q-Blockwise](../qblockwise/qblockwise.md) and
 [OSCORE](../oscore/oscore.md) guides for configuration and limitations.

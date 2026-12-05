@@ -19,6 +19,9 @@ const DefaultMTU = 1472
 
 const DefaultMaxPendingMessages uint32 = 1024
 
+// DefaultResponseMessageCacheMaxEntries is the default completed-response cache limit per connection.
+const DefaultResponseMessageCacheMaxEntries uint32 = 1024
+
 var DefaultConfig = func() Config {
 	opts := Config{
 		Common: config.NewCommon[*Conn](),
@@ -38,6 +41,7 @@ var DefaultConfig = func() Config {
 		MTU:                                 DefaultMTU,
 		MaxPendingMessages:                  DefaultMaxPendingMessages,
 		HandshakeTimeout:                    handshake.DefaultTimeout,
+		ResponseMessageCacheMaxEntries:      DefaultResponseMessageCacheMaxEntries,
 	}
 	opts.Handler = func(w *responsewriter.ResponseWriter[*Conn], r *pool.Message) {
 		if r.Type() == message.Confirmable && codes.IsResponseClassCode(r.Code()) {
@@ -77,6 +81,9 @@ type Config struct {
 	// MaxPendingMessages limits in-flight duplicate suppression per connection.
 	// Zero disables in-flight tracking.
 	MaxPendingMessages uint32
+	// ResponseMessageCacheMaxEntries limits completed responses retained for
+	// duplicate requests. Zero uses the default limit.
+	ResponseMessageCacheMaxEntries uint32
 	// QBlockwiseMode is Disabled by default. QBlockwiseSecure is set by the DTLS
 	// client integration and must not be set for a plain UDP transport.
 	QBlockwiseMode   blockwise.QBlockwiseMode
