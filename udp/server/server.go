@@ -628,6 +628,7 @@ func (s *Server) getOrCreateConn(udpConn *coapNet.UDPConn, raddr, laddr *net.UDP
 		client.WithRequestMonitor(requestMonitor),
 		client.WithBlockWise(createBlockWise),
 		client.WithMessageIDCounter(counter),
+		client.WithDropOnFullReceivedMessageQueue(),
 	)
 	cc.SetContextValue(closeKey, func() {
 		if err := session.Close(); err != nil {

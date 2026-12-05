@@ -433,6 +433,69 @@ func TestServerCleanUpConns(t *testing.T) {
 	require.NoError(t, err)
 }
 
+func TestServerServesOtherPeersWhileOnePeerQueueIsFull(t *testing.T) {
+	ld, err := coapNet.NewListenUDP("udp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer func() {
+		errC := ld.Close()
+		require.NoError(t, errC)
+	}()
+
+	release := make(chan struct{})
+	handlerStarted := make(chan struct{})
+	r := mux.NewRouter()
+	err = r.Handle("/a", mux.HandlerFunc(func(w mux.ResponseWriter, _ *mux.Message) {
+		select {
+		case <-handlerStarted:
+		default:
+			close(handlerStarted)
+		}
+		<-release
+		_ = w.SetResponse(codes.Content, message.TextPlain, nil)
+	}))
+	require.NoError(t, err)
+	sd := udp.NewServer(options.WithMux(r))
+
+	var serverWg sync.WaitGroup
+	serverWg.Add(1)
+	go func() {
+		defer serverWg.Done()
+		errS := sd.Serve(ld)
+		assert.NoError(t, errS)
+	}()
+	t.Cleanup(func() {
+		close(release)
+		sd.Stop()
+		serverWg.Wait()
+	})
+
+	serverAddr, ok := ld.LocalAddr().(*net.UDPAddr)
+	require.True(t, ok)
+	busy, err := net.DialUDP("udp4", nil, serverAddr)
+	require.NoError(t, err)
+	defer busy.Close()
+	other, err := net.DialUDP("udp4", nil, serverAddr)
+	require.NoError(t, err)
+	defer other.Close()
+
+	_, err = busy.Write([]byte{0x40, 0x01, 0x00, 0x00, 0xb1, 'a'})
+	require.NoError(t, err)
+	select {
+	case <-handlerStarted:
+	case <-time.After(time.Second):
+		t.Fatal("server did not start handling the first peer's request")
+	}
+
+	for mid := byte(1); mid <= 40; mid++ {
+		_, err = busy.Write([]byte{0x40, 0x01, 0x00, mid, 0xb1, 'a'})
+		require.NoError(t, err)
+	}
+	time.Sleep(50 * time.Millisecond)
+
+	pong := sendAndReadUDPDatagram(t, other, []byte{0x40, 0x00, 0x11, 0x11})
+	requireResetWithMID(t, pong, 0x1111)
+}
+
 func TestServerInactiveMonitor(t *testing.T) {
 	var inactivityDetected atomic.Bool
 

@@ -53,6 +53,14 @@ The server's `GetMID` callback runs under the connection lock and must not
 block or re-enter the server. A random offset is added to its value, so it
 cannot deterministically select the initial MID.
 
+## Received-message queue overload
+
+The UDP server uses a bounded received-message queue for each peer. If a
+peer's queue is full, further messages from that peer are dropped rather than
+blocking the shared socket receive loop and delaying service to other peers.
+Applications should tolerate message loss during overload; confirmable requests
+can be retransmitted by their sender.
+
 ## Write deadlines and session closure
 
 Server writes use a five-second timeout by default, configurable with

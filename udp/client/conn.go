@@ -336,6 +336,7 @@ type Conn struct {
 	pendingMessagesMutex  sync.Mutex
 	pendingMessages       map[int32]pendingMessage
 	maxPendingMessages    uint32
+	dropOnFullQueue       bool
 	tokenlessHandler      client.TokenlessHandler[HandlerFunc]
 	msgID                 *atomic.Uint32
 	sharedMessageID       bool
@@ -446,6 +447,7 @@ type ConnOptions struct {
 	requestMonitor    RequestMonitorFunc
 	responseMsgCache  MessageCache
 	messageIDCounter  *atomic.Uint32
+	dropOnFullQueue   bool
 }
 
 type Option = func(opts *ConnOptions)
@@ -488,6 +490,16 @@ func WithRequestMonitor(requestMonitor RequestMonitorFunc) Option {
 func WithResponseMessageCache(cache MessageCache) Option {
 	return func(opts *ConnOptions) {
 		opts.responseMsgCache = cache
+	}
+}
+
+// WithDropOnFullReceivedMessageQueue drops incoming messages when the
+// connection's received-message queue is full instead of waiting for a slot.
+// It is intended for connections processed by a shared listener loop, where
+// blocking on one connection would stall all others.
+func WithDropOnFullReceivedMessageQueue() Option {
+	return func(opts *ConnOptions) {
+		opts.dropOnFullQueue = true
 	}
 }
 
@@ -590,6 +602,7 @@ func newConn(session Session, cfg *Config, cfgOpts ConnOptions) *Conn {
 		debug:                                         cfg.Debug,
 		msgIDMutex:                                    NewMutexMap(),
 		responseMsgCache:                              cfgOpts.responseMsgCache,
+		dropOnFullQueue:                               cfgOpts.dropOnFullQueue,
 		inactivityMonitor:                             cfgOpts.inactivityMonitor,
 		requestMonitor:                                cfgOpts.requestMonitor,
 		messagePool:                                   cfg.MessagePool,
@@ -2415,6 +2428,15 @@ func (cc *Conn) enqueueIncomingRequest(req *pool.Message) error {
 		}
 	}
 	reqMessageID, sequence := req.MessageID(), req.Sequence()
+	if cc.dropOnFullQueue {
+		select {
+		case cc.receivedMessageReader.C() <- req:
+		default:
+			cc.deletePendingMessage(reqMessageID, sequence)
+			cc.ReleaseMessage(req)
+		}
+		return nil
+	}
 	select {
 	case cc.receivedMessageReader.C() <- req:
 	case <-cc.Context().Done():
