@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"sync"
 
 	"github.com/plgd-dev/go-coap/v3/internal/writecontext"
 	"github.com/plgd-dev/go-coap/v3/message"
@@ -21,6 +22,8 @@ import (
 // address where was request sent. For Discover it allows the client to send a response from another address where was request send.
 // By default it is sent over all network interfaces and all compatible source IP addresses with hop limit 1.
 // Via opts you can specify the network interface, source IP address, and hop limit.
+// receiverFunc is never called after the function returns: before returning it waits for in-flight
+// receiverFunc calls to finish, so receiverFunc must not block on the caller of Discover/DiscoveryRequest.
 func (s *Server) Discover(ctx context.Context, address, path string, receiverFunc func(cc *client.Conn, resp *pool.Message), opts ...coapNet.MulticastOption) error {
 	token, err := s.cfg.GetToken()
 	if err != nil {
@@ -42,6 +45,8 @@ func (s *Server) Discover(ctx context.Context, address, path string, receiverFun
 // address where was request sent. For Discover it allows the client to send a response from another address where was request send.
 // By default it is sent over all network interfaces and all compatible source IP addresses with hop limit 1.
 // Via opts you can specify the network interface, source IP address, and hop limit.
+// receiverFunc is never called after the function returns: before returning it waits for in-flight
+// receiverFunc calls to finish, so receiverFunc must not block on the caller of Discover/DiscoveryRequest.
 func (s *Server) DiscoveryRequest(req *pool.Message, address string, receiverFunc func(cc *client.Conn, resp *pool.Message), opts ...coapNet.MulticastOption) error {
 	token := req.Token()
 	if len(token) == 0 {
@@ -60,14 +65,19 @@ func (s *Server) DiscoveryRequest(req *pool.Message, address string, receiverFun
 	if err != nil {
 		return fmt.Errorf("cannot marshal req: %w", err)
 	}
-	s.multicastRequests.Store(token.Hash(), req)
-	defer s.multicastRequests.Delete(token.Hash())
-	if _, loaded := s.multicastHandler.LoadOrStore(token.Hash(), func(w *responsewriter.ResponseWriter[*client.Conn], r *pool.Message) {
-		receiverFunc(w.Conn(), r)
-	}); loaded {
+	handler := &multicastResponseHandler{
+		active:       true,
+		receiverFunc: receiverFunc,
+	}
+	// Claim the token before publishing req, so a colliding discovery cannot
+	// replace or remove the request of the discovery that owns the token.
+	if _, loaded := s.multicastHandler.LoadOrStore(token.Hash(), handler); loaded {
 		return pkgErrors.ErrKeyAlreadyExists
 	}
+	s.multicastRequests.Store(token.Hash(), req)
 	defer func() {
+		handler.closeAndWait()
+		s.multicastRequests.Delete(token.Hash())
 		_, _ = s.multicastHandler.LoadAndDelete(token.Hash())
 	}()
 
@@ -88,4 +98,32 @@ func (s *Server) DiscoveryRequest(req *pool.Message, address string, receiverFun
 	case <-s.ctx.Done():
 		return fmt.Errorf("server was closed: %w", s.ctx.Err())
 	}
+}
+
+type multicastResponseHandler struct {
+	mutex        sync.Mutex
+	active       bool
+	callbacks    sync.WaitGroup
+	receiverFunc func(cc *client.Conn, resp *pool.Message)
+}
+
+func (h *multicastResponseHandler) handle(w *responsewriter.ResponseWriter[*client.Conn], r *pool.Message) bool {
+	h.mutex.Lock()
+	if !h.active {
+		h.mutex.Unlock()
+		return false
+	}
+	h.callbacks.Add(1)
+	h.mutex.Unlock()
+
+	defer h.callbacks.Done()
+	h.receiverFunc(w.Conn(), r)
+	return true
+}
+
+func (h *multicastResponseHandler) closeAndWait() {
+	h.mutex.Lock()
+	h.active = false
+	h.mutex.Unlock()
+	h.callbacks.Wait()
 }
