@@ -14,6 +14,14 @@ type ReceivedMessageReaderClient interface {
 	ProcessReceivedMessage(req *pool.Message)
 }
 
+// ObservationTokenChecker is implemented by clients that can tell whether a
+// token belongs to an active observation. Such clients route every response for
+// an active observation, including a final response without the Observe option
+// (RFC 7641, Section 3.2), through the ordered Observe worker.
+type ObservationTokenChecker interface {
+	HasObservation(token message.Token) bool
+}
+
 type ReceivedMessageReader[C ReceivedMessageReaderClient] struct {
 	queue        chan *pool.Message
 	observeQueue chan *pool.Message
@@ -71,7 +79,7 @@ func (r *ReceivedMessageReader[C]) loop(loopDone chan struct{}, readingMessages 
 			return
 		// process received message until the queue is empty
 		case req := <-r.queue:
-			if codes.IsResponseClassCode(req.Code()) && req.HasOption(message.Observe) {
+			if r.isObservationResponse(req) {
 				select {
 				case r.observeQueue <- req:
 				case <-r.cc.Done():
@@ -92,9 +100,20 @@ func (r *ReceivedMessageReader[C]) loop(loopDone chan struct{}, readingMessages 
 			r.private.mutex.Unlock()
 		// if the client is closed, the loop will be closed
 		case <-r.cc.Done():
+			r.private.queueMutex.Unlock()
 			return
 		}
 	}
+}
+
+func (r *ReceivedMessageReader[C]) isObservationResponse(req *pool.Message) bool {
+	if !codes.IsResponseClassCode(req.Code()) {
+		return false
+	}
+	if checker, ok := any(r.cc).(ObservationTokenChecker); ok {
+		return checker.HasObservation(req.Token())
+	}
+	return req.HasOption(message.Observe)
 }
 
 // observeLoop serializes Observe responses while the replaceable reader remains
