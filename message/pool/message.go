@@ -45,11 +45,16 @@ type Message struct {
 	bufferMarshal   []byte
 }
 
-const valueBufferSize = 256
+const (
+	valueBufferSize = 256
+
+	defaultOptionsCapacity = 16
+	maxDecodedOptions      = 1024
+)
 
 func NewMessage(ctx context.Context) *Message {
 	valueBuffer := make([]byte, valueBufferSize)
-	options := make(message.Options, 0, 16)
+	options := make(message.Options, 0, defaultOptionsCapacity)
 	return &Message{
 		ctx: ctx,
 		msg: message.Message{
@@ -625,12 +630,13 @@ func (r *Message) decode(decoder Decoder) (int, error) {
 	for {
 		n, err = decoder.Decode(r.bufferUnmarshal, &r.msg)
 		if errors.Is(err, message.ErrOptionsTooSmall) {
-			// increase buffer size and try again
-			capacity := cap(r.msg.Options) * 2
-			if capacity == 0 {
-				capacity = 1
+			size := len(r.msg.Options)
+			if size >= maxDecodedOptions {
+				return -1, message.ErrTooManyOptions
 			}
-			r.msg.Options = make(message.Options, 0, capacity)
+			// increase buffer size and try again
+			size = min(max(size*2, defaultOptionsCapacity), maxDecodedOptions)
+			r.msg.Options = make(message.Options, 0, size)
 			continue
 		}
 		return n, err
