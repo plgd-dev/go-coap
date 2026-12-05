@@ -11,6 +11,7 @@ import (
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
+	"github.com/plgd-dev/go-coap/v3/net/oscore"
 	"github.com/plgd-dev/go-coap/v3/net/responsewriter"
 	"github.com/stretchr/testify/require"
 )
@@ -425,4 +426,51 @@ func TestFailedCancelCanBeRepeated(t *testing.T) {
 	closedHandler.observations.Store(token.Hash(), closed)
 	require.ErrorIs(t, closed.Cancel(context.Background()), context.Canceled)
 	require.NoError(t, closed.Cancel(context.Background()))
+}
+
+func TestCancelRejectedByUnprotectedOSCOREErrorCanBeRepeated(t *testing.T) {
+	token := message.Token("observe")
+	var respCode codes.Code
+	var markResp func(context.Context) context.Context
+	sent := 0
+	handler := NewHandler(new(ownershipClient), nil, func(req *pool.Message) (*pool.Message, error) {
+		sent++
+		resp := pool.NewMessage(context.Background())
+		resp.SetCode(respCode)
+		resp.SetToken(req.Token())
+		if markResp != nil {
+			resp.SetContext(markResp(resp.Context()))
+		}
+		return resp, nil
+	})
+	newStored := func() *Observation[*ownershipClient] {
+		o := newObservation(message.Message{Code: codes.GET, Token: token}, handler,
+			func(*pool.Message) {}, make(chan respObservationMessage, 1))
+		_, loaded := handler.observations.LoadOrStore(token.Hash(), o)
+		require.False(t, loaded)
+		return o
+	}
+
+	for _, mark := range []func(context.Context) context.Context{
+		oscore.ContextWithUnprotectedProcessingError,
+		oscore.ContextWithUnprotectedProxyError,
+	} {
+		sent = 0
+		observation := newStored()
+		respCode, markResp = codes.Unauthorized, mark
+		require.Error(t, observation.Cancel(context.Background()))
+		respCode, markResp = codes.Content, nil
+		require.NoError(t, observation.Cancel(context.Background()))
+		require.Equal(t, 2, sent)
+		require.NoError(t, observation.Cancel(context.Background()))
+		require.Equal(t, 2, sent)
+	}
+
+	// An error response from the origin server still deregisters (RFC 7641 section 4.1).
+	sent = 0
+	observation := newStored()
+	respCode, markResp = codes.NotFound, nil
+	require.Error(t, observation.Cancel(context.Background()))
+	require.NoError(t, observation.Cancel(context.Background()))
+	require.Equal(t, 1, sent)
 }

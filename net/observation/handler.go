@@ -410,6 +410,12 @@ func (o *Observation[C]) Cancel(ctx context.Context, opts ...message.Option) err
 	}
 	defer o.client().ReleaseMessage(resp)
 	if resp.Code() != codes.Content && resp.Code() != codes.Valid {
+		// RFC 8613 section 8.2: an unprotected OSCORE processing error means the
+		// server did not process the deregistration, so the observer remains.
+		// An unprotected proxy error likewise means it was not forwarded.
+		if oscore.IsUnprotectedProcessingError(resp.Context()) || oscore.IsUnprotectedProxyError(resp.Context()) {
+			o.cancelFailed.Store(true)
+		}
 		return fmt.Errorf("unexpected return code(%v)", resp.Code())
 	}
 	return nil
