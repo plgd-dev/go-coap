@@ -35,6 +35,7 @@ type Common[C responsewriter.Client] struct {
 	MaxMessageSize                                uint32
 	BlockwiseTransferTimeout                      time.Duration
 	BlockwiseReceivingMessagesCacheMaxEntries     int
+	BlockwiseSendingMessagesCacheMaxEntries       int
 	BlockwiseSZX                                  blockwise.SZX
 	BlockwiseEnable                               bool
 	ProcessReceivedMessage                        ProcessReceivedMessageFunc[C]
@@ -58,6 +59,7 @@ func NewCommon[C responsewriter.Client]() Common[C] {
 		BlockwiseEnable:          true,
 		BlockwiseTransferTimeout: time.Second * 3,
 		BlockwiseReceivingMessagesCacheMaxEntries: blockwise.DefaultReceivingMessagesCacheMaxEntries,
+		BlockwiseSendingMessagesCacheMaxEntries:   blockwise.DefaultSendingMessagesCacheMaxEntries,
 		PeriodicRunner: func(f func(now time.Time) bool) {
 			go func() {
 				for f(time.Now()) {

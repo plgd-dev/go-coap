@@ -529,6 +529,7 @@ func (s *Server) blockWiseFactory() func(*client.Conn) *blockwise.BlockWise[*cli
 			},
 		)
 		bw.SetReceivingMessagesCacheMaxEntries(s.cfg.BlockwiseReceivingMessagesCacheMaxEntries)
+		bw.SetSendingMessagesCacheMaxEntries(s.cfg.BlockwiseSendingMessagesCacheMaxEntries)
 		return bw
 	}
 }

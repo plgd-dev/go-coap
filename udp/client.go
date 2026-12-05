@@ -95,6 +95,7 @@ func Client(conn *net.UDPConn, opts ...Option) *client.Conn {
 				},
 			)
 			bw.SetReceivingMessagesCacheMaxEntries(cfg.BlockwiseReceivingMessagesCacheMaxEntries)
+			bw.SetSendingMessagesCacheMaxEntries(cfg.BlockwiseSendingMessagesCacheMaxEntries)
 			return bw
 		}
 	}
