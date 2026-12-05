@@ -51,19 +51,17 @@ func TestGetConnReplacesInactiveConnection(t *testing.T) {
 	require.True(t, created)
 	monitor.close.Store(true)
 	next, created, err := server.getConn(listener, remote, local, true)
-	require.ErrorIs(t, err, errConnectionClosing)
-	<-getClose(first)()
-	next, created, err = server.getConn(listener, remote, local, true)
 	require.NoError(t, err)
 	require.True(t, created)
 	require.NotSame(t, first, next)
 	require.ErrorIs(t, first.Context().Err(), context.Canceled)
 	require.Zero(t, monitor.notices.Load(), "closed connections must not be refreshed")
 	require.NoError(t, next.Context().Err())
-	getClose(next)()
+	<-getClose(first)()
+	<-getClose(next)()
 }
 
-func TestGetConnWaitsForOnCloseBeforeReplacement(t *testing.T) {
+func TestGetConnBoundsReplacementsWhileOnCloseRuns(t *testing.T) {
 	server := New()
 	defer server.Stop()
 	listener, err := coapNet.NewListenUDP("udp4", "127.0.0.1:0")
@@ -71,28 +69,37 @@ func TestGetConnWaitsForOnCloseBeforeReplacement(t *testing.T) {
 	defer listener.Close()
 	remote := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 12345}
 	local := listener.LocalAddr().(*net.UDPAddr)
-	first, created, err := server.getConn(listener, remote, local, true)
-	require.NoError(t, err)
-	require.True(t, created)
 
-	onCloseStarted := make(chan struct{})
 	releaseOnClose := make(chan struct{})
-	onCloseFinished := make(chan struct{})
 	var releaseOnce sync.Once
 	defer func() { releaseOnce.Do(func() { close(releaseOnClose) }) }()
-	first.AddOnClose(func() {
-		close(onCloseStarted)
-		<-releaseOnClose
-		close(onCloseFinished)
-	})
-	require.NoError(t, first.Close())
+	closing := make([]*client.Conn, 0, maxClosingConnsPerKey)
+	for range maxClosingConnsPerKey {
+		cc, created, getErr := server.getConn(listener, remote, local, true)
+		require.NoError(t, getErr)
+		require.True(t, created)
+		onCloseStarted := make(chan struct{})
+		cc.AddOnClose(func() {
+			close(onCloseStarted)
+			<-releaseOnClose
+		})
+		require.NoError(t, cc.Close())
+		// A blocked OnClose callback must not block the caller (the read loop),
+		// and the peer must stay reachable while it runs.
+		closeDone := getClose(cc)()
+		<-onCloseStarted
+		select {
+		case <-closeDone:
+			t.Fatal("close finished before OnClose callbacks completed")
+		default:
+		}
+		closing = append(closing, cc)
+	}
 
 	got, created, err := server.getConn(listener, remote, local, true)
 	require.ErrorIs(t, err, errConnectionClosing)
 	require.Nil(t, got)
 	require.False(t, created)
-	<-onCloseStarted
-	closeDone := getClose(first)()
 
 	otherRemote := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 12346}
 	otherConn, created, err := server.getConn(listener, otherRemote, local, true)
@@ -101,12 +108,15 @@ func TestGetConnWaitsForOnCloseBeforeReplacement(t *testing.T) {
 	<-getClose(otherConn)()
 
 	releaseOnce.Do(func() { close(releaseOnClose) })
-	<-onCloseFinished
-	<-closeDone
+	for _, cc := range closing {
+		<-getClose(cc)()
+	}
 	got, created, err = server.getConn(listener, remote, local, true)
 	require.NoError(t, err)
 	require.True(t, created)
-	require.NotSame(t, first, got)
+	for _, cc := range closing {
+		require.NotSame(t, cc, got)
+	}
 	<-getClose(got)()
 }
 

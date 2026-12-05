@@ -34,7 +34,7 @@ type Server struct {
 
 	connsMutex             sync.Mutex
 	conns                  map[string]*client.Conn
-	closingConns           map[string]chan struct{}
+	closingConns           map[string]int
 	messageIDs             *endpointMessageIDs
 	nextMIDOverflowWarning time.Time
 
@@ -42,17 +42,6 @@ type Server struct {
 	listen      *coapNet.UDPConn
 
 	cfg *Config
-}
-
-// Caller holds connsMutex.
-func (s *Server) findClosingConn(key string, raddr, laddr *net.UDPAddr) <-chan struct{} {
-	if done := s.closingConns[key]; done != nil {
-		return done
-	}
-	if localAddrCanFallbackToWildcard(laddr) {
-		return s.closingConns[getConnKey(raddr, toWildcardLocalAddr(laddr))]
-	}
-	return nil
 }
 
 // A Option sets options such as credentials, codec and keepalive parameters, etc.
@@ -110,7 +99,7 @@ func New(opt ...Option) *Server {
 		doneCtx:           doneCtx,
 		doneCancel:        doneCancel,
 		conns:             make(map[string]*client.Conn),
-		closingConns:      make(map[string]chan struct{}),
+		closingConns:      make(map[string]int),
 		messageIDs:        newEndpointMessageIDs(cfg.EndpointMessageIDCache.MaxEntries, cfg.EndpointMessageIDCache.Unlimited),
 
 		cfg: &cfg,
@@ -431,6 +420,11 @@ const closeKey = "gocoapCloseConnection"
 
 var errConnectionClosing = errors.New("connection is closing")
 
+// maxClosingConnsPerKey bounds how many replaced connections of one peer may
+// still be running OnClose callbacks. A replacement is created while fewer are
+// pending, so a closed peer stays reachable without waiting for its callbacks.
+const maxClosingConnsPerKey = 2
+
 func (s *Server) getConns() []*client.Conn {
 	s.connsMutex.Lock()
 	defer s.connsMutex.Unlock()
@@ -590,7 +584,7 @@ func (s *Server) getOrCreateConn(udpConn *coapNet.UDPConn, raddr, laddr *net.UDP
 	if cc != nil {
 		return cc, false, nil
 	}
-	if s.findClosingConn(key, raddr, laddr) != nil {
+	if s.closingConns[key] >= maxClosingConnsPerKey {
 		return nil, false, errConnectionClosing
 	}
 
@@ -655,7 +649,12 @@ func (s *Server) getOrCreateConn(udpConn *coapNet.UDPConn, raddr, laddr *net.UDP
 	cc.SetContextValue(closeKey, func() <-chan struct{} {
 		closeOnce.Do(func() {
 			s.connsMutex.Lock()
-			s.closingConns[key] = closeDone
+			s.closingConns[key]++
+			// Unpublish the connection so the peer can be served by a replacement
+			// while OnClose callbacks run outside the read and periodic loops.
+			if s.conns[key] == cc {
+				delete(s.conns, key)
+			}
 			s.connsMutex.Unlock()
 			if err := session.Close(); err != nil {
 				s.cfg.Errors(fmt.Errorf("cannot close session: %w", err))
@@ -663,7 +662,7 @@ func (s *Server) getOrCreateConn(udpConn *coapNet.UDPConn, raddr, laddr *net.UDP
 			go func() {
 				session.shutdown()
 				s.connsMutex.Lock()
-				if s.closingConns[key] == closeDone {
+				if s.closingConns[key]--; s.closingConns[key] <= 0 {
 					delete(s.closingConns, key)
 				}
 				s.connsMutex.Unlock()
@@ -723,14 +722,7 @@ func (s *Server) getConn(l *coapNet.UDPConn, raddr *net.UDPAddr, laddr *net.UDPA
 	if cc.Context().Err() != nil {
 		// connection is closed so we need to create new one
 		if closeFn := getClose(cc); closeFn != nil {
-			select {
-			case <-closeFn():
-				if firstTime {
-					return s.getConn(l, raddr, laddr, false)
-				}
-			default:
-				return nil, false, errConnectionClosing
-			}
+			closeFn()
 		}
 		if firstTime {
 			return s.getConn(l, raddr, laddr, false)
