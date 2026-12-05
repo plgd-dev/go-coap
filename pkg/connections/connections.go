@@ -32,8 +32,11 @@ type monitored struct {
 	checking atomic.Bool
 }
 
+// Store tracks conn independently from other connections with the same remote
+// address. Connection implementations must be comparable values, typically
+// pointers.
 func (c *Connections) Store(conn Connection) {
-	c.data.Store(conn.RemoteAddr().String(), &monitored{Connection: conn})
+	c.data.Store(conn, &monitored{Connection: conn})
 }
 
 func (c *Connections) length() int {
@@ -84,5 +87,5 @@ func (c *Connections) Close() {
 }
 
 func (c *Connections) Delete(conn Connection) {
-	c.data.Delete(conn.RemoteAddr().String())
+	c.data.Delete(conn)
 }
