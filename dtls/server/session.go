@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	piondtls "github.com/pion/dtls/v3"
 	"github.com/plgd-dev/go-coap/v3/internal/onclose"
 	"github.com/plgd-dev/go-coap/v3/internal/writecontext"
 	"github.com/plgd-dev/go-coap/v3/message"
@@ -185,11 +186,16 @@ func (s *Session) Run(cc *client.Conn) (err error) {
 		readBuf := m
 		readLen, err := s.connection.ReadWithContext(s.Context(), readBuf)
 		if err != nil {
-			if coapNet.IsMessageSizeError(err) || coapNet.IsPeerUnreachableError(err) {
-				s.errors(fmt.Errorf("ignoring recoverable datagram read error: %w", err))
+			var temporaryErr *piondtls.TemporaryError
+			if coapNet.IsMessageSizeError(err) || coapNet.IsPeerUnreachableError(err) || errors.As(err, &temporaryErr) {
+				s.errors(fmt.Errorf("cannot read from connection: %w", err))
 				continue
 			}
 			return fmt.Errorf("cannot read from connection: %w", err)
+		}
+		if int64(readLen) > int64(s.maxMessageSize) {
+			s.errors(fmt.Errorf("max message size(%v) was exceeded %v", s.maxMessageSize, readLen))
+			continue
 		}
 		readBuf = readBuf[:readLen]
 		err = cc.Process(nil, readBuf)

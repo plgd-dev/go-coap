@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	piondtls "github.com/pion/dtls/v3"
 	coapNet "github.com/plgd-dev/go-coap/v3/net"
 	"github.com/stretchr/testify/require"
 )
@@ -32,7 +33,11 @@ func (c *transientReadErrorConn) Read(buffer []byte) (int, error) {
 }
 
 func TestSessionContinuesAfterRecoverableReadErrors(t *testing.T) {
-	for _, readErr := range []error{syscall.ECONNREFUSED, syscall.EMSGSIZE} {
+	for _, readErr := range []error{
+		syscall.ECONNREFUSED,
+		syscall.EMSGSIZE,
+		&piondtls.TemporaryError{Err: errors.New("buffer is too small")},
+	} {
 		t.Run(readErr.Error(), func(t *testing.T) {
 			raw, peer := net.Pipe()
 			defer peer.Close()
