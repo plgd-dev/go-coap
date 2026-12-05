@@ -15,7 +15,7 @@ type mutexMapEntry struct {
 	key interface{} // key in ma
 	m   *MutexMap   // point back to MutexMap, so we can synchronize removing this mutexMapEntry when cnt==0
 	el  sync.Mutex  // entry-specific lock
-	cnt uint16      // reference count
+	cnt int         // reference count
 }
 
 // Unlocker provides an Unlock method to release the lock.
