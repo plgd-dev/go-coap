@@ -19,6 +19,12 @@ type Exchange interface {
 	Close()
 }
 
+// AliasRetirer releases recovery tokens belonging to a replaced body while
+// keeping the exchange's original token routed.
+type AliasRetirer interface {
+	RetireAliases(message.Token)
+}
+
 // Transport is implemented by datagram connections. A connection owns
 // one bounded deadline worker, shared by all of its Q-Block bodies.
 type Transport interface {

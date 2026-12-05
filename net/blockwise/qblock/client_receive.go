@@ -412,7 +412,7 @@ func (s *q2BodyReceiver[C]) newRepresentation(response *pool.Message, szx SZX, s
 }
 
 // representation checks identity before retaining bytes; older representations
-// can still arrive on retained recovery tokens after a newer notification starts.
+// can still arrive late or from the route queue after a newer notification starts.
 func (s *q2BodyReceiver[C]) representation(response *pool.Message, szx SZX) (bool, error) {
 	size, etag, err := q2RepresentationIdentity(response)
 	if err != nil {
@@ -432,6 +432,9 @@ func (s *q2BodyReceiver[C]) representation(response *pool.Message, szx SZX) (boo
 		s.b.qReleaseBytes(s.retainedBytes)
 		s.retainedBytes, s.assembly = 0, nil
 		s.continued, s.retries, s.requestedSet = 0, 0, -1
+		if retirer, ok := s.exchange.(AliasRetirer); ok {
+			retirer.RetireAliases(s.req.Token())
+		}
 	}
 	if s.assembly == nil {
 		s.terminal = terminal

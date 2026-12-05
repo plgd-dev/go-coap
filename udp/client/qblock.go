@@ -187,12 +187,18 @@ type qCapabilityResult struct {
 	err       error
 }
 
+const (
+	// Match one connection's token share to 1/8 of the process-wide ceiling.
+	qConnectionMaxTokens = 131072
+	qProcessMaxTokens    = 8 * qConnectionMaxTokens
+)
+
 var qBlockRetainedTokens atomic.Int64
 
 func reserveQBlockToken() bool {
 	for {
 		current := qBlockRetainedTokens.Load()
-		if current >= 262144 {
+		if current >= qProcessMaxTokens {
 			return false
 		}
 		if qBlockRetainedTokens.CompareAndSwap(current, current+1) {
@@ -225,7 +231,7 @@ func (r *qBlockRoute) NewToken() (message.Token, error) {
 	if r.cc.qRoutes[key] != nil {
 		return nil, errors.New("Q-Block token generator returned an active token")
 	}
-	if len(r.tokens) >= 131072 || !reserveQBlockToken() {
+	if len(r.cc.qRoutes) >= qConnectionMaxTokens || !reserveQBlockToken() {
 		return nil, errors.New("Q-Block token capacity exhausted")
 	}
 	r.cc.qRoutes[key] = r
@@ -318,7 +324,7 @@ func (cc *Conn) failQBlockRoute(token message.Token, err error) {
 	}
 }
 
-func (r *qBlockRoute) retireAliases(token message.Token) {
+func (r *qBlockRoute) RetireAliases(token message.Token) {
 	r.cc.qRoutesMu.Lock()
 	defer r.cc.qRoutesMu.Unlock()
 	r.mu.Lock()
@@ -351,6 +357,9 @@ func (cc *Conn) OpenQBlockExchange(ctx context.Context, token message.Token) (bl
 	}
 	if cc.qRoutes[key] != nil || cc.qActiveRoutes >= 128 {
 		return nil, errors.New("Q-Block transfer token is active or route capacity exhausted")
+	}
+	if len(cc.qRoutes) >= qConnectionMaxTokens {
+		return nil, errors.New("Q-Block token capacity exhausted")
 	}
 	if !reserveQBlockToken() {
 		return nil, errors.New("Q-Block token capacity exhausted")
@@ -528,7 +537,7 @@ func setQObservationRequestType(req *pool.Message, notificationType message.Type
 func (cc *Conn) advanceQBlockObservation(req *pool.Message, szx blockwise.SZX, exchange blockwise.QBlockExchange, initial *pool.Message, sequence qBlockNotificationSequence) (*pool.Message, qBlockNotificationSequence, bool) {
 	response, err := cc.receiveQNotification(req, szx, exchange, initial)
 	if route, ok := exchange.(*qBlockRoute); ok {
-		route.retireAliases(req.Token())
+		route.RetireAliases(req.Token())
 	}
 	if errors.Is(err, context.Canceled) || cc.Context().Err() != nil {
 		return nil, sequence, false

@@ -262,6 +262,41 @@ func TestQBlockBodyTokenLifetime(t *testing.T) {
 	require.Equal(t, before, qBlockRetainedTokens.Load())
 }
 
+func TestQBlockTokenBudgetIsSharedPerConnection(t *testing.T) {
+	before := qBlockRetainedTokens.Load()
+	t.Cleanup(func() { require.Equal(t, before, qBlockRetainedTokens.Load()) })
+	newConn := func() *Conn {
+		cc := &Conn{session: qContextSession{ctx: context.Background()}, messagePool: pool.New(0, 0)}
+		cc.Client = netclient.New[*Conn](cc, nil, message.GetToken, nil)
+		t.Cleanup(cc.closeQBlocks)
+		return cc
+	}
+
+	greedy := newConn()
+	temperature, err := greedy.OpenQBlockExchange(context.Background(), []byte("temperature"))
+	require.NoError(t, err)
+	humidity, err := greedy.OpenQBlockExchange(context.Background(), []byte("humidity"))
+	require.NoError(t, err)
+	for _, exchange := range []blockwise.QBlockExchange{temperature, humidity} {
+		for {
+			if _, err = exchange.NewToken(); err != nil {
+				break
+			}
+		}
+	}
+	require.Len(t, greedy.qRoutes, qConnectionMaxTokens)
+	_, err = greedy.OpenQBlockExchange(context.Background(), []byte("pressure"))
+	require.Error(t, err)
+
+	other := newConn()
+	exchange, err := other.OpenQBlockExchange(context.Background(), []byte("valve"))
+	require.NoError(t, err)
+	_, err = exchange.NewToken()
+	require.NoError(t, err)
+	_, ok := exchange.(qblock.AliasRetirer)
+	require.True(t, ok)
+}
+
 func TestQBlockObservationRetainsTokenAcrossBodies(t *testing.T) {
 	before := qBlockRetainedTokens.Load()
 	cc := &Conn{session: qContextSession{ctx: context.Background()}, messagePool: pool.New(0, 0)}
@@ -277,7 +312,7 @@ func TestQBlockObservationRetainsTokenAcrossBodies(t *testing.T) {
 		nextNotification := cc.AcquireMessage(context.Background())
 		nextNotification.SetToken(token)
 		route.messages <- nextNotification
-		route.retireAliases(token)
+		route.RetireAliases(token)
 		require.Len(t, cc.qRoutes, 1)
 		require.Same(t, route, cc.qRoutes[string(token)])
 		require.Equal(t, before+1, qBlockRetainedTokens.Load())
