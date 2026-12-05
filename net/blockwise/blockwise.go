@@ -788,7 +788,7 @@ func (b *BlockWise[C]) WriteMessage(request *pool.Message, maxSZX SZX, maxMessag
 	}
 
 	if isObserveResponse(request) && remoteAddr != nil {
-		b.invalidateObservationTransfers(remoteAddr.String(), nil, true, identity)
+		b.invalidateObservationTransfers(remoteAddr.String(), nil, identity)
 	}
 	w := newWriteRequestResponse(b.cc, request)
 	err = b.startSendingMessage(w, maxSZX, maxMessageSize, startSendingMessageBlock, exchangeKey, sendingMatch{identity: identity})
@@ -798,14 +798,14 @@ func (b *BlockWise[C]) WriteMessage(request *pool.Message, maxSZX SZX, maxMessag
 	return writeMessage(w.Message())
 }
 
-// invalidateObservationTransfers invalidates cached transfers for an endpoint and
-// OSCORE identity. When matchingKey is non-nil, it further restricts by request key.
-func (b *BlockWise[C]) invalidateObservationTransfers(endpoint string, matchingKey *uint64, includeFETCH bool, identity blockProtectionIdentity) {
+// invalidateObservationTransfers invalidates cached GET transfers for an endpoint
+// and OSCORE identity. When matchingKey is non-nil, it further restricts by request key.
+func (b *BlockWise[C]) invalidateObservationTransfers(endpoint string, matchingKey *uint64, identity blockProtectionIdentity) {
 	var drop []uint64
 	b.sendingMessagesCache.Range(func(key uint64, element *cache.Element[*sendingMessage]) bool {
 		sending := element.Data()
 		sending.mutex.Lock()
-		if (sending.requestCode == codes.GET || (includeFETCH && sending.requestCode == codes.FETCH)) &&
+		if sending.requestCode == codes.GET &&
 			sending.endpoint == endpoint && sending.matchingKey != 0 &&
 			sending.identity == identity &&
 			(matchingKey == nil || sending.matchingKey == *matchingKey) {
@@ -1192,7 +1192,7 @@ func (b *BlockWise[C]) handleReceivedMessage(
 	match := getSendingMatchForOptions(received.code, received.options, w.Message(), receivedCode, ctx.remoteAddr, ctx.identity)
 	if receivedCode == codes.GET && isObserveResponse(w.Message()) && match.endpoint != "" {
 		matchingKey := getRequestMatchingKeyForOptions(received.code, received.options, ctx.remoteAddr, false)
-		b.invalidateObservationTransfers(match.endpoint, &matchingKey, false, ctx.identity)
+		b.invalidateObservationTransfers(match.endpoint, &matchingKey, ctx.identity)
 	}
 	if err = b.startSendingMessage(w, ctx.maxSZX, ctx.maxMessageSize, startSendingMessageBlock, ctx.sendingExchangeKey, match); err != nil {
 		return matchedResponse, err

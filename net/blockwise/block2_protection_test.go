@@ -347,6 +347,58 @@ func TestWriteMessageObserveNotificationIsNotRetainedAsBlock2Transfer(t *testing
 		"WriteMessage Observe notifications must not be retained as Block2 transfers")
 }
 
+func TestWriteMessageObserveNotificationKeepsUnrelatedFetchBlock2Transfer(t *testing.T) {
+	r := newBlock1Receiver(t, time.Minute)
+	const responseSize = 2*testBlock1Size + 100
+	responseBody := bytes.Repeat([]byte("A"), responseSize)
+	handlerCalls := 0
+	fetch := func(block *uint32) []byte {
+		req := r.cc.AcquireMessage(t.Context())
+		defer r.cc.ReleaseMessage(req)
+		req.SetCode(codes.FETCH)
+		require.NoError(t, req.SetPath("/records"))
+		if block == nil {
+			req.SetBody(bytes.NewReader([]byte("bob")))
+		} else {
+			req.SetOptionUint32(message.Block2, *block)
+		}
+
+		w := responsewriter.New(r.cc.AcquireMessage(t.Context()), r.cc)
+		defer func() { r.cc.ReleaseMessage(w.Message()) }()
+		r.bw.Handle(w, req, SZX1024, 64*1024, r.remote, func(w *responsewriter.ResponseWriter[*testClient], request *pool.Message) {
+			handlerCalls++
+			body, err := request.ReadBody()
+			require.NoError(t, err)
+			require.Equal(t, []byte("bob"), body)
+			require.NoError(t, w.SetResponse(codes.Content, message.TextPlain, bytes.NewReader(responseBody)))
+		})
+		require.Equal(t, codes.Content, w.Message().Code())
+		body, err := w.Message().ReadBody()
+		require.NoError(t, err)
+		return body
+	}
+
+	require.Equal(t, responseBody[:testBlock1Size], fetch(nil))
+
+	notification := r.cc.AcquireMessage(t.Context())
+	defer r.cc.ReleaseMessage(notification)
+	notification.SetCode(codes.Content)
+	notification.SetToken(message.Token{0x74})
+	require.NoError(t, notification.SetPath("/scratch"))
+	notification.SetObserve(1)
+	notification.SetBody(bytes.NewReader([]byte("update")))
+	require.NoError(t, r.bw.WriteMessage(notification, SZX1024, 64*1024, r.remote,
+		func(msg *pool.Message) error {
+			r.cc.ReleaseMessage(msg)
+			return nil
+		}))
+
+	block, err := EncodeBlockOption(SZX1024, 1, false)
+	require.NoError(t, err)
+	require.Equal(t, responseBody[testBlock1Size:2*testBlock1Size], fetch(&block))
+	require.Equal(t, 1, handlerCalls, "the notification must not rerun the unrelated FETCH handler")
+}
+
 func TestGetSendingMessageCodeRejectsMismatchedIdentity(t *testing.T) {
 	cc := newTestClient()
 	bw := New(cc, time.Minute, func(error) {}, nil)
