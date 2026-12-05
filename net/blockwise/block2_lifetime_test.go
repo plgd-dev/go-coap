@@ -95,6 +95,53 @@ func TestBlock2ContinuationCannotEndAnotherTransfer(t *testing.T) {
 	}
 }
 
+func TestBlock2RequestWithReusedTokenUsesMatchingResource(t *testing.T) {
+	for _, method := range []codes.Code{codes.GET, codes.DELETE} {
+		t.Run(method.String(), func(t *testing.T) {
+			r := newBlock1Receiver(t, time.Minute)
+			const responseSize = 2*testBlock1Size + 100
+			aliceBody := bytes.Repeat([]byte{1}, responseSize)
+			statusBody := []byte("status: ok")
+			aliceCalls := 0
+			statusCalls := 0
+			aliceHandler := func(w *responsewriter.ResponseWriter[*testClient], _ *pool.Message) {
+				aliceCalls++
+				require.NoError(t, w.SetResponse(codes.Content, message.TextPlain, bytes.NewReader(aliceBody)))
+			}
+			statusHandler := func(w *responsewriter.ResponseWriter[*testClient], _ *pool.Message) {
+				statusCalls++
+				require.NoError(t, w.SetResponse(codes.Content, message.TextPlain, bytes.NewReader(statusBody)))
+			}
+			send := func(path string, blockNum int64, handler func(*responsewriter.ResponseWriter[*testClient], *pool.Message)) []byte {
+				req := r.cc.AcquireMessage(t.Context())
+				defer r.cc.ReleaseMessage(req)
+				req.SetCode(method)
+				req.SetToken(message.Token{0x42})
+				require.NoError(t, req.SetPath(path))
+				block, err := EncodeBlockOption(SZX1024, blockNum, false)
+				require.NoError(t, err)
+				req.SetOptionUint32(message.Block2, block)
+
+				respMsg := r.cc.AcquireMessage(t.Context())
+				respMsg.SetToken(req.Token())
+				w := responsewriter.New(respMsg, r.cc)
+				defer func() { r.cc.ReleaseMessage(w.Message()) }()
+				r.bw.Handle(w, req, SZX1024, 64*1024, r.remote, handler)
+				require.Equal(t, codes.Content, w.Message().Code())
+				body, err := w.Message().ReadBody()
+				require.NoError(t, err)
+				return body
+			}
+
+			require.Equal(t, aliceBody[:testBlock1Size], send("/alice/records", 0, aliceHandler))
+			require.Equal(t, statusBody, send("/status", 0, statusHandler))
+			require.Equal(t, aliceBody[testBlock1Size:2*testBlock1Size], send("/alice/records", 1, aliceHandler))
+			require.Equal(t, 1, aliceCalls)
+			require.Equal(t, 1, statusCalls)
+		})
+	}
+}
+
 func TestBlock2CompletedTransferAllowsNewRequestWithOriginalToken(t *testing.T) {
 	for _, method := range []codes.Code{codes.GET, codes.POST, codes.PUT, codes.FETCH, codes.PATCH, codes.IPATCH} {
 		for _, useBlock2 := range []bool{false, true} {
