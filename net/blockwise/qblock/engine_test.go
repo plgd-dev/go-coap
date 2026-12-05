@@ -663,33 +663,43 @@ func TestQBlock2ChangedTokenRecoveryRejectsAmbiguousTransfers(t *testing.T) {
 }
 
 func TestQBlock2FirstBlockBodyRequestDoesNotReuseCachedResponse(t *testing.T) {
-	cc := &qTestTransport{testClient: newTestClient(), jobs: make(map[string]qBlockTestJob)}
-	b := New(cc, nil)
-	defer b.CloseQBlockTransfers()
+	for _, code := range []codes.Code{codes.POST, codes.FETCH} {
+		t.Run(code.String(), func(t *testing.T) {
+			cc := &qTestTransport{testClient: newTestClient(), jobs: make(map[string]qBlockTestJob)}
+			b := New(cc, func(error) {})
+			defer b.CloseQBlockTransfers()
+			calls := 0
+			handler := func(w *responsewriter.ResponseWriter[*qTestTransport], _ *pool.Message) {
+				calls++
+				fill := []byte{byte('0' + calls)}
+				require.NoError(t, w.SetResponse(codes.Changed, message.AppOctets, bytes.NewReader(bytes.Repeat(fill, 32))))
+			}
+			send := func(token, payload string) []byte {
+				req := qTestRequest(t, token, struct {
+					num  int64
+					more bool
+				}{0, true})
+				req.SetCode(code)
+				if payload != "" {
+					req.SetBody(bytes.NewReader([]byte(payload)))
+				}
+				w := responsewriter.New(cc.AcquireMessage(req.Context()), cc)
+				require.NoError(t, b.handleQBlock2(w, req, SZX16, nil, handler))
+				cc.ReleaseMessage(req)
+				defer cc.ReleaseMessage(w.Message())
+				body, err := io.ReadAll(w.Message().Body())
+				require.NoError(t, err)
+				return body
+			}
 
-	request := qTestRequest(t, "fresh-post", struct {
-		num  int64
-		more bool
-	}{0, true})
-	request.SetCode(codes.POST)
-	request.SetBody(bytes.NewReader([]byte("new")))
-
-	key := q2TransferKey(request, nil)
-	b.q2SendMu.Lock()
-	b.q2Senders[key] = &q2SendTransfer{
-		message: pool.NewMessage(context.Background()),
-		expires: time.Now().Add(time.Minute),
-		size:    1, identity: qTransferKey(request, nil, nil, true),
-		mode: request.Type(), sentThrough: -1,
+			require.Equal(t, bytes.Repeat([]byte("1"), 16), send(q2TestTokenAlpha, "A"))
+			// A new request for the entire body (NUM=0, M=1) without a payload
+			// and without a Request-Tag shares the identity of the cached
+			// response but must not be answered from it.
+			require.Equal(t, bytes.Repeat([]byte("2"), 16), send(q2TestTokenBeta, ""))
+			require.Equal(t, 2, calls, "a fresh body-method request must invoke the handler")
+		})
 	}
-	b.q2SendMu.Unlock()
-
-	resolved, err := b.q2ResponseKey(request, nil, 0, true,
-		qTransferKey(request, nil, nil, true))
-	require.NoError(t, err)
-	require.Equal(t, key, resolved)
-	require.Nil(t, b.q2Senders[key], "fresh body first block must remove the cached response")
-	cc.ReleaseMessage(request)
 }
 
 func TestQBlock2ConcurrentNewRequestsKeepSeparateSenders(t *testing.T) {

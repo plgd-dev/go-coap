@@ -190,11 +190,7 @@ func (b *Engine[C]) q2ResponseKey(r *pool.Message, remoteAddr net.Addr, num int6
 	key := q2TransferKey(r, remoteAddr)
 	b.q2SendMu.Lock()
 	defer b.q2SendMu.Unlock()
-	newRequest := isQ2NewRequest(r, num)
-	freshBodyRequest := num == 0 && more && !r.HasOption(message.RequestTag) && qBodyMethod(r.Code())
-	if freshBodyRequest {
-		newRequest = true
-	}
+	newRequest := isQ2NewRequest(r, num, more)
 	if newRequest {
 		if transfer := b.q2Senders[key]; transfer != nil &&
 			transfer.hasRequestMessageID && transfer.mode == r.Type() &&
@@ -220,11 +216,17 @@ func (b *Engine[C]) q2ResponseKey(r *pool.Message, remoteAddr net.Addr, num int6
 	return key, nil
 }
 
-// isQ2NewRequest identifies a NUM=0 request whose own payload may change the
-// response, rather than a bodyless request to resume a cached transfer.
-func isQ2NewRequest(r *pool.Message, num int64) bool {
+// isQ2NewRequest identifies a NUM=0 body-method request that must be answered
+// by its own handler invocation rather than by a cached transfer: either a
+// request for the entire body (RFC 9177 Section 4.4, NUM=0 with M set) that is
+// not bound to an earlier body by a Request-Tag, or a request whose own
+// payload may change the response.
+func isQ2NewRequest(r *pool.Message, num int64, more bool) bool {
 	if !qBodyMethod(r.Code()) || num != 0 {
 		return false
+	}
+	if more && !r.HasOption(message.RequestTag) {
+		return true
 	}
 	size, err := r.BodySize()
 	return err != nil || size > 0
