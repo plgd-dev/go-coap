@@ -622,6 +622,9 @@ func (b *Engine[C]) ReceiveQBlock2(req *pool.Message, szx SZX, exchange Exchange
 		if !response.HasOption(message.QBlock2) {
 			if s.blockRequestRefused(response) {
 				b.cc.ReleaseMessage(response)
+				if !s.observes() {
+					return nil, ErrQBlockIncomplete
+				}
 				continue
 			}
 			return s.unblocked(response)
@@ -639,11 +642,13 @@ func (b *Engine[C]) ReceiveQBlock2(req *pool.Message, szx SZX, exchange Exchange
 }
 
 // blockRequestRefused reports whether an unblocked response only refuses a
-// stale request for further blocks of an Observe notification body.
+// request for further blocks of a body in progress (RFC 9177, Section 4.4):
+// the server replaced, released or cannot serve that body now. It is not the
+// response to the original request. An Observe receiver keeps receiving newer
+// notifications; any other request fails as incomplete, because the original
+// request may already have been executed.
 func (s *q2BodyReceiver[C]) blockRequestRefused(response *pool.Message) bool {
-	observe, err := s.req.Observe()
-	if err != nil || observe != 0 || s.assembly == nil || s.terminal ||
-		bytes.Equal(response.Token(), s.req.Token()) {
+	if s.assembly == nil || s.terminal || bytes.Equal(response.Token(), s.req.Token()) {
 		return false
 	}
 	switch response.Code() {
@@ -654,6 +659,11 @@ func (s *q2BodyReceiver[C]) blockRequestRefused(response *pool.Message) bool {
 		return true
 	}
 	return false
+}
+
+func (s *q2BodyReceiver[C]) observes() bool {
+	observe, err := s.req.Observe()
+	return err == nil && observe == 0
 }
 
 func (s *q2BodyReceiver[C]) unblocked(response *pool.Message) (*pool.Message, error) {
