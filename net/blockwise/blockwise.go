@@ -1376,10 +1376,10 @@ func (b *BlockWise[C]) startSendingMessage(w *responsewriter.ResponseWriter[C], 
 	if payloadSize < maxSZX.Size() {
 		return nil
 	}
-	if codes.IsResponseClassCode(w.Message().Code()) && !w.Message().HasOption(message.ETag) {
-		etag, err := message.GetETag(w.Message().Body())
-		if err != nil {
-			return fmt.Errorf("cannot calculate Block2 response ETag: %w", err)
+	if requiresBlock2ETag(w.Message().Code()) && !w.Message().HasOption(message.ETag) {
+		etag, errE := message.GetETag(w.Message().Body())
+		if errE != nil {
+			return fmt.Errorf("cannot calculate Block2 response ETag: %w", errE)
 		}
 		w.Message().SetOptionBytes(message.ETag, etag)
 	}
@@ -1952,7 +1952,7 @@ func (b *BlockWise[C]) processCachedReceivedBlock(w *responsewriter.ResponseWrit
 		}
 	}()
 	if block.blockType == message.Block2 && codes.IsResponseClassCode(r.Code()) {
-		if err := validateBlock2ResponseETag(r, mg.Message, block.more); err != nil {
+		if err = validateBlock2ResponseETag(r, mg.Message, block.more); err != nil {
 			return err
 		}
 	}
@@ -1972,13 +1972,24 @@ func (b *BlockWise[C]) processCachedReceivedBlock(w *responsewriter.ResponseWrit
 	return b.appendReceivedBlock(w, r, mg, next, block, sentRequest, payloadFile, payloadSize, off)
 }
 
+// requiresBlock2ETag reports whether a multi-block response carries a tagged
+// representation in its payload. Only then does an ETag identify the body
+// (RFC 7252 §5.10.6.1); it is not meaningful in error responses and in
+// 2.01/2.04 it tags the target resource, not the payload.
+func requiresBlock2ETag(code codes.Code) bool {
+	return code == codes.Content
+}
+
+// validateBlock2ResponseETag ensures all blocks come from the same representation
+// (RFC 7959 §2.4). A 2.05 transfer must carry an ETag; other responses must
+// keep the ETag, or its absence, unchanged.
 func validateBlock2ResponseETag(response, cachedResponse *pool.Message, more bool) error {
 	responseETag, responseErr := response.GetOptionBytes(message.ETag)
 	cachedETag, cachedErr := cachedResponse.GetOptionBytes(message.ETag)
 	hasResponseETag := responseErr == nil && len(responseETag) > 0
 	hasCachedETag := cachedErr == nil && len(cachedETag) > 0
 
-	if more && !hasResponseETag {
+	if more && !hasResponseETag && requiresBlock2ETag(response.Code()) {
 		return fmt.Errorf("%w: non-final Block2 response has no ETag", ErrRequestEntityIncomplete)
 	}
 	if hasResponseETag != hasCachedETag || hasResponseETag && !bytes.Equal(responseETag, cachedETag) {

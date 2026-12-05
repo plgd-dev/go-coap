@@ -162,7 +162,6 @@ func TestBlockWiseDo(t *testing.T) {
 			want: &testmessage{
 				ctx:     context.Background(),
 				token:   []byte{2},
-				options: message.Options{{ID: message.ETag, Value: getETag(17)}},
 				code:    codes.Changed,
 				payload: memfile.New(make([]byte, 17)),
 			},
@@ -200,7 +199,6 @@ func TestBlockWiseDo(t *testing.T) {
 			want: &testmessage{
 				ctx:     context.Background(),
 				token:   []byte{2},
-				options: message.Options{{ID: message.ETag, Value: getETag(17)}},
 				code:    codes.Changed,
 				payload: memfile.New(make([]byte, 17)),
 			},
@@ -238,7 +236,6 @@ func TestBlockWiseDo(t *testing.T) {
 			want: &testmessage{
 				ctx:     context.Background(),
 				token:   []byte{'B', 'E', 'R', 'T'},
-				options: message.Options{{ID: message.ETag, Value: getETag(22222)}},
 				code:    codes.Changed,
 				payload: memfile.New(make([]byte, 22222)),
 			},
@@ -277,7 +274,6 @@ func TestBlockWiseDo(t *testing.T) {
 			want: &testmessage{
 				ctx:     context.Background(),
 				token:   []byte{2},
-				options: message.Options{{ID: message.ETag, Value: getETag(17)}},
 				code:    codes.Created,
 				payload: memfile.New(make([]byte, 17)),
 			},

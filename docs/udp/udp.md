@@ -108,11 +108,12 @@ Confirmable response receives an Empty RST. Observe peer validation fails
 closed: if the observation has no recorded peer endpoint, a notification from
 an unpaired Block2 response is not accepted.
 
-Multi-block Block2 responses must include the same non-empty ETag on every
-block. Responses with a missing or changed ETag are rejected rather than
-assembled from potentially different representations. The Blockwise middleware
-adds an ETag to outgoing multi-block responses when the application has not
-provided one.
+Multi-block 2.05 (Content) Block2 responses must include the same non-empty
+ETag on every block. Responses with a missing or changed ETag are rejected
+rather than assembled from potentially different representations. Other
+multi-block responses must keep their ETag, or its absence, unchanged across
+blocks. The Blockwise middleware adds an ETag to outgoing multi-block 2.05
+responses when the application has not provided one.
 
 The default handlers reject unclaimed Confirmable responses, including
 notifications for unknown tokens, with an empty Reset. Custom handlers can
