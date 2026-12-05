@@ -48,8 +48,8 @@ func TestClientConnSurvivesICMPPortUnreachable(t *testing.T) {
 
 	router := mux.NewRouter()
 	require.NoError(t, router.Handle("/a", mux.HandlerFunc(func(w mux.ResponseWriter, _ *mux.Message) {
-		if err := w.SetResponse(codes.Content, message.TextPlain, bytes.NewReader([]byte("a"))); err != nil {
-			t.Errorf("cannot set response: %v", err)
+		if errS := w.SetResponse(codes.Content, message.TextPlain, bytes.NewReader([]byte("a"))); errS != nil {
+			t.Errorf("cannot set response: %v", errS)
 		}
 	})))
 	srv := NewServer(options.WithMux(router))

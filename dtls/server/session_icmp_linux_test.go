@@ -71,7 +71,7 @@ func TestSessionContinuesAfterRecoverableReadErrors(t *testing.T) {
 
 			select {
 			case reportedErr := <-reported:
-				require.True(t, errors.Is(reportedErr, readErr), "%v", reportedErr)
+				require.ErrorIs(t, reportedErr, readErr)
 			case <-time.After(time.Second):
 				t.Fatal("session did not report the recoverable read error")
 			}

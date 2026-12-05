@@ -446,11 +446,11 @@ func TestServerDiscardsOversizedMessagesWithoutClosingSession(t *testing.T) {
 
 	sendAndRead := func(request []byte) []byte {
 		require.NoError(t, conn.SetDeadline(time.Now().Add(time.Second)))
-		_, err := conn.Write(request)
-		require.NoError(t, err)
+		_, errW := conn.Write(request)
+		require.NoError(t, errW)
 		response := make([]byte, 1500)
-		n, err := conn.Read(response)
-		require.NoError(t, err)
+		n, errR := conn.Read(response)
+		require.NoError(t, errR)
 		return response[:n]
 	}
 	assertPingResponse := func(messageID byte) {
@@ -458,8 +458,9 @@ func TestServerDiscardsOversizedMessagesWithoutClosingSession(t *testing.T) {
 		require.Equal(t, []byte{0x70, 0x00, messageID, messageID}, response)
 	}
 	makePost := func(size int, messageID byte) []byte {
-		request := []byte{0x50, 0x02, messageID, messageID, 0xff}
-		return append(request, make([]byte, size-len(request))...)
+		request := make([]byte, size)
+		copy(request, []byte{0x50, 0x02, messageID, messageID, 0xff})
+		return request
 	}
 
 	_, err = conn.Write(makePost(int(client.DefaultMTU)+1, 0x11))

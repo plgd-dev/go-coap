@@ -193,7 +193,8 @@ func shouldCloseDTLSWrite(err error, _ int, started bool) bool {
 }
 
 func shouldCloseDTLSClientWrite(err error, _ int, started bool) bool {
-	if err == nil || !started || errors.Is(err, context.Canceled) || isWriteTimeout(err) || IsMessageSizeError(err) {
+	if err == nil || !started || errors.Is(err, context.Canceled) || isWriteTimeout(err) || IsMessageSizeError(err) ||
+		IsPeerUnreachableError(err) {
 		return false
 	}
 	var temporaryErr interface{ Temporary() bool }
@@ -210,7 +211,9 @@ func (c *Conn) writeDatagramWithContext(ctx context.Context, data []byte, should
 	var transportErr error
 	err := c.withWriteContext(ctx, func() error {
 		written, started, transportErr = c.writeAll(ctx, data)
-		if written == 0 && IsPeerUnreachableError(transportErr) && ctx.Err() == nil {
+		// A datagram write that fails with a pending ICMP error sends nothing,
+		// even when the DTLS layer reports the payload length as written.
+		if IsPeerUnreachableError(transportErr) && ctx.Err() == nil {
 			written, started, transportErr = c.writeAll(ctx, data)
 		}
 		return transportErr
