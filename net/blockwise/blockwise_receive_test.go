@@ -40,11 +40,11 @@ func newBlock1Receiver(t *testing.T, expiration time.Duration) *block1Receiver {
 	}
 }
 
-func (b *block1Receiver) exchangeKey() uint64 {
+func (b *block1Receiver) exchangeKey() blockwiseKey {
 	return b.exchangeKeyWithPath("")
 }
 
-func (b *block1Receiver) exchangeKeyWithPath(path string) uint64 {
+func (b *block1Receiver) exchangeKeyWithPath(path string) blockwiseKey {
 	req := b.cc.AcquireMessage(b.t.Context())
 	defer b.cc.ReleaseMessage(req)
 	req.SetCode(codes.PUT)
@@ -1250,6 +1250,41 @@ func TestGetRequestMatchingKey(t *testing.T) {
 	require.NotEqual(t, base, getRequestMatchingKey(newRequest(codes.GET, "/a"), &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5684}), "remote")
 }
 
+func TestGetMessageExchangeKeyAvoidsTokenHashCollisions(t *testing.T) {
+	tokenA := message.Token{0x01}
+	tokenB := message.Token{0x42, 0x2f, 0xf4, 0x42, 0x2f, 0xf4, 0x42, 0xf1}
+	require.Equal(t, tokenA.Hash(), tokenB.Hash(), "the tokens collide under the legacy CRC64 hash")
+
+	cc := newTestClient()
+	remote := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5683}
+	makeRequest := func(code codes.Code, token message.Token, path string) *pool.Message {
+		req := cc.AcquireMessage(t.Context())
+		t.Cleanup(func() { cc.ReleaseMessage(req) })
+		req.SetCode(code)
+		req.SetToken(token)
+		require.NoError(t, req.SetPath(path))
+		return req
+	}
+
+	for _, code := range []codes.Code{codes.GET, codes.PUT} {
+		reqA := makeRequest(code, tokenA, "/resource")
+		reqB := makeRequest(code, tokenB, "/resource")
+		keyA, err := getMessageExchangeKey(reqA, remote)
+		require.NoError(t, err)
+		keyB, err := getMessageExchangeKey(reqB, remote)
+		require.NoError(t, err)
+		require.NotEqual(t, keyA, keyB, "different tokens must never alias a transfer")
+	}
+
+	requestA := makeRequest(codes.PUT, tokenA, "/first")
+	requestB := makeRequest(codes.PUT, tokenA, "/second")
+	keyA, err := getMessageExchangeKey(requestA, remote)
+	require.NoError(t, err)
+	keyB, err := getMessageExchangeKey(requestB, remote)
+	require.NoError(t, err)
+	require.NotEqual(t, keyA, keyB, "different request identities must produce independent transfer keys")
+}
+
 func (b *block1Receiver) get(token message.Token, block2 *uint32, h func(*responsewriter.ResponseWriter[*testClient], *pool.Message)) block1Block2Exchange {
 	return b.getWithObserve(token, block2, false, h)
 }
@@ -1475,7 +1510,7 @@ func TestBlockWiseReceiveBlock1ContinuationDoesNotWaitForBusyTransfer(t *testing
 	next := r.bw.receivingMessagesCache.Load(nextKey).Data()
 	require.NoError(t, acquireMessageGuard(next))
 
-	resolve := func(path string) uint64 {
+	resolve := func(path string) blockwiseKey {
 		req := r.cc.AcquireMessage(t.Context())
 		defer r.cc.ReleaseMessage(req)
 		req.SetCode(codes.PUT)
@@ -1486,7 +1521,7 @@ func TestBlockWiseReceiveBlock1ContinuationDoesNotWaitForBusyTransfer(t *testing
 		req.SetOptionUint32(message.Block1, block)
 		key, err := getMessageExchangeKey(req, r.remote)
 		require.NoError(t, err)
-		done := make(chan uint64, 1)
+		done := make(chan blockwiseKey, 1)
 		go func() {
 			resolved, errR := r.bw.resolveBlock1ExchangeKey(req, r.remote, key)
 			assert.NoError(t, errR)
@@ -1497,7 +1532,7 @@ func TestBlockWiseReceiveBlock1ContinuationDoesNotWaitForBusyTransfer(t *testing
 			return resolved
 		case <-time.After(time.Second):
 			require.FailNow(t, "resolveBlock1ExchangeKey waits for a busy transfer")
-			return 0
+			return blockwiseKey{}
 		}
 	}
 	// the matching transfer is busy, e.g. still processing a retransmission

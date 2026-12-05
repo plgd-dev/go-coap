@@ -795,7 +795,7 @@ func testReceivingMessagesCacheConcurrentLimit(t *testing.T, limit int) {
 			defer bw.cc.ReleaseMessage(req)
 			req.SetToken(message.Token{byte(i)})
 			<-start
-			_, closeFn, err := bw.getCachedReceivedMessage(nil, req, receivedBlock{exchangeKey: req.Token().Hash()}, time.Now().Add(time.Hour))
+			_, closeFn, err := bw.getCachedReceivedMessage(nil, req, receivedBlock{exchangeKey: tokenExchangeKey(req.Token())}, time.Now().Add(time.Hour))
 			if err == nil {
 				closeFn()
 			}
@@ -827,7 +827,7 @@ func TestReceivingMessagesCacheReusesExistingAndExpiredEntries(t *testing.T) {
 	req := bw.cc.AcquireMessage(context.Background())
 	defer bw.cc.ReleaseMessage(req)
 	req.SetToken(message.Token{1})
-	key := req.Token().Hash()
+	key := tokenExchangeKey(req.Token())
 	msg, closeFn, err := bw.getCachedReceivedMessage(nil, req, receivedBlock{exchangeKey: key}, time.Now().Add(time.Hour))
 	require.NoError(t, err)
 	closeFn()
@@ -839,7 +839,7 @@ func TestReceivingMessagesCacheReusesExistingAndExpiredEntries(t *testing.T) {
 
 	bw.receivingMessagesCache.Load(key).ValidUntil.Store(time.Now().Add(-time.Second))
 	req.SetToken(message.Token{2})
-	_, closeFn, err = bw.getCachedReceivedMessage(nil, req, receivedBlock{exchangeKey: req.Token().Hash()}, time.Now().Add(time.Hour))
+	_, closeFn, err = bw.getCachedReceivedMessage(nil, req, receivedBlock{exchangeKey: tokenExchangeKey(req.Token())}, time.Now().Add(time.Hour))
 	require.NoError(t, err)
 	closeFn()
 	require.Equal(t, 1, bw.receivingMessagesCache.Length())
