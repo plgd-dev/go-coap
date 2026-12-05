@@ -19,7 +19,10 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-const testPathABC = "/a/b/c"
+const (
+	testPathABC              = "/a/b/c"
+	testPathDuplicateSlashes = "/a///b//c/"
+)
 
 func TestMessageSetPathAfterBufferGrowth(t *testing.T) {
 	longSegment := strings.Repeat("a", 130)
@@ -225,8 +228,8 @@ func TestMessageSetPath(t *testing.T) {
 		},
 		{
 			name: "Bath with duplicit slashes",
-			args: args{p: "/a///b//c/"},
-			want: "/a///b//c/",
+			args: args{p: testPathDuplicateSlashes},
+			want: testPathDuplicateSlashes,
 		},
 		{
 			name: "Path without first slash",
@@ -277,14 +280,15 @@ func TestMessageSetPathOptionLength(t *testing.T) {
 func TestMessageSetPathValidLength(t *testing.T) {
 	size := 4
 	// try strings of length [4, 16, .., 65536]
-	for i := 0; i < 6; i++ {
+	for i := 0; i < 8; i++ {
 		msg := pool.NewMessage(context.Background())
 		inPath := net.RandomValidURLString(size, maxURIPathLen)
 		err := msg.SetPath(inPath)
 		require.NoError(t, err)
 		outPath, err := msg.Path()
 		require.NoError(t, err)
-		require.Equal(t, net.NormalizeURLPath(inPath), outPath)
+		// empty segments are preserved, so the path must round-trip exactly
+		require.Equal(t, inPath, outPath)
 		size *= 4
 	}
 }
@@ -305,8 +309,8 @@ func TestMessageMustSetPath(t *testing.T) {
 		},
 		{
 			name: "Bath with duplicit slashes",
-			args: args{p: "/a///b//c/"},
-			want: "/a///b//c/",
+			args: args{p: testPathDuplicateSlashes},
+			want: testPathDuplicateSlashes,
 		},
 		{
 			name: "Path without first slash",

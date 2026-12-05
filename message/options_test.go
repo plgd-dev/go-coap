@@ -257,13 +257,17 @@ func TestSetPath(t *testing.T) {
 }
 
 func TestSetPathKeepsEmptySegments(t *testing.T) {
+	const (
+		admin = "admin"
+		psk   = "psk"
+	)
 	tests := []struct {
 		path     string
 		segments []string
 	}{
-		{path: "//admin/psk", segments: []string{"", "admin", "psk"}},
-		{path: "/admin//psk", segments: []string{"admin", "", "psk"}},
-		{path: "/admin/psk/", segments: []string{"admin", "psk", ""}},
+		{path: "//admin/psk", segments: []string{"", admin, psk}},
+		{path: "/admin//psk", segments: []string{admin, "", psk}},
+		{path: "/admin/psk/", segments: []string{admin, psk, ""}},
 		{path: "//", segments: []string{"", ""}},
 		{path: "///", segments: []string{"", "", ""}},
 	}
@@ -300,6 +304,25 @@ func TestSetPathKeepsEmptySegments(t *testing.T) {
 		require.NoError(t, err)
 		require.Zero(t, used)
 		require.Empty(t, options)
+	}
+}
+
+func TestSetPathRootRemovesPath(t *testing.T) {
+	for _, id := range []OptionID{URIPath, LocationPath} {
+		options := Options{
+			{ID: id, Value: []byte("admin")},
+			{ID: URIQuery, Value: []byte("a=b")},
+		}
+		var err error
+		var used int
+		if id == LocationPath {
+			options, used, err = options.SetLocationPath(make([]byte, 32), "/")
+		} else {
+			options, used, err = options.SetPath(make([]byte, 32), "/")
+		}
+		require.NoError(t, err)
+		require.Zero(t, used)
+		require.Equal(t, Options{{ID: URIQuery, Value: []byte("a=b")}}, options)
 	}
 }
 

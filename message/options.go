@@ -48,7 +48,8 @@ func setPath(options Options, optionID OptionID, buf []byte, path string) (Optio
 		path = path[1:]
 	}
 	if len(path) == 0 {
-		return options, 0, nil
+		// "/" is the root path: it is encoded without any path option (RFC 7252, Section 6.4, step 8).
+		return options.Remove(optionID), 0, nil
 	}
 	requiredSize, err := GetPathBufferSize(path)
 	if err != nil {
