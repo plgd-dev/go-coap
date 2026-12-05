@@ -1,7 +1,8 @@
 package message
 
 import (
-	"sort"
+	"math"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -68,6 +69,7 @@ func TestResetOptionsToManyOptionsWithSameID(t *testing.T) {
 
 		out := make(Options, 0, count+1)
 		buf := make([]byte, 16)
+		runtime.GC()
 		start := time.Now()
 		out, used, err := out.ResetOptionsTo(buf, in)
 		elapsed := time.Since(start)
@@ -77,16 +79,22 @@ func TestResetOptionsToManyOptionsWithSameID(t *testing.T) {
 		return elapsed
 	}
 
-	const samples = 5
-	smallTimes := make([]time.Duration, samples)
-	largeTimes := make([]time.Duration, samples)
-	for i := range samples {
-		smallTimes[i] = resetTime(16000)
-		largeTimes[i] = resetTime(64000)
+	// The input grows 16 times. Copying is O(n log n) (about 21 times
+	// slower), a quadratic regression would be about 256 times slower. The
+	// fastest of several samples filters out scheduler and GC noise of a
+	// loaded CI runner, which only ever makes a sample slower.
+	const (
+		smallCount = 4000
+		largeCount = 16 * smallCount
+		samples    = 7
+		maxRatio   = 64
+	)
+	minSmall, minLarge := time.Duration(math.MaxInt64), time.Duration(math.MaxInt64)
+	for range samples {
+		minSmall = min(minSmall, resetTime(smallCount))
+		minLarge = min(minLarge, resetTime(largeCount))
 	}
-	sort.Slice(smallTimes, func(i, j int) bool { return smallTimes[i] < smallTimes[j] })
-	sort.Slice(largeTimes, func(i, j int) bool { return largeTimes[i] < largeTimes[j] })
-	require.Less(t, largeTimes[samples/2], 12*smallTimes[samples/2])
+	require.Less(t, minLarge, maxRatio*minSmall, "small=%v large=%v", minSmall, minLarge)
 }
 
 func testFindPositionBytesOption(t *testing.T, options Options, id OptionID, prepend bool, expectedIdx int) int {
