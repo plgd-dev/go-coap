@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"unicode/utf8"
@@ -86,8 +87,10 @@ func setPath(options Options, optionID OptionID, buf []byte, path string) (Optio
 //
 // @note the url encoded into URIHost, URIPort, URIPath is expected to be
 // absolute (https://www.rfc-editor.org/rfc/rfc7252.txt)
+// Dot segments are resolved (RFC 7252, Section 6.4, step 2), so "." and ".."
+// are never encoded as option values (RFC 7252, Section 5.10.1).
 func (options Options) SetPath(buf []byte, path string) (Options, int, error) {
-	return setPath(options, URIPath, buf, path)
+	return setPath(options, URIPath, buf, removeDotSegments(path))
 }
 
 // SetLocationPath splits path by '/' to LocationPath options and copies it to buffer.
@@ -97,8 +100,41 @@ func (options Options) SetPath(buf []byte, path string) (Options, int, error) {
 //
 // @note the url encoded into LocationPath is expected to be
 // absolute (https://www.rfc-editor.org/rfc/rfc7252.txt)
+// Dot segments are resolved as in SetPath (RFC 7252, Section 5.10.7).
 func (options Options) SetLocationPath(buf []byte, path string) (Options, int, error) {
-	return setPath(options, LocationPath, buf, path)
+	return setPath(options, LocationPath, buf, removeDotSegments(path))
+}
+
+func isDotSegment(segment string) bool {
+	return segment == "." || segment == ".."
+}
+
+// removeDotSegments resolves "." and ".." segments of an absolute path as
+// described in RFC 3986, Section 5.2.4. Empty segments are kept. A path
+// without dot segments is returned unchanged.
+func removeDotSegments(path string) string {
+	segments := strings.Split(strings.TrimPrefix(path, "/"), "/")
+	if !slices.ContainsFunc(segments, isDotSegment) {
+		return path
+	}
+	resolved := make([]string, 0, len(segments))
+	for i, segment := range segments {
+		switch segment {
+		case ".":
+		case "..":
+			if len(resolved) > 0 {
+				resolved = resolved[:len(resolved)-1]
+			}
+		default:
+			resolved = append(resolved, segment)
+			continue
+		}
+		// a trailing dot segment leaves a trailing slash: "/a/b/.." -> "/a/"
+		if i == len(segments)-1 {
+			resolved = append(resolved, "")
+		}
+	}
+	return "/" + strings.Join(resolved, "/")
 }
 
 func (options Options) path(buf []byte, id OptionID) (int, error) {

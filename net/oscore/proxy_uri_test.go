@@ -2,6 +2,7 @@ package oscore
 
 import (
 	"errors"
+	"slices"
 	"testing"
 
 	"github.com/plgd-dev/go-coap/v3/message"
@@ -26,6 +27,29 @@ func TestParseProxyURI(t *testing.T) {
 	}
 	if len(target.Query) != 2 || target.Query[0] != "q=a+b" || target.Query[1] != "x=/" {
 		t.Fatalf("target query = %#v", target.Query)
+	}
+}
+
+func TestParseProxyURIResolvesDotSegments(t *testing.T) {
+	for value, want := range map[string][]string{
+		"coap://host/a/b/c/./../../g": {"a", "g"},
+		"coap://host/fw/../key":       {"key"},
+		"coap://host/fw/%2E%2E/psk":   {"psk"},
+		"coap://host/fw/%2e/cfg":      {"fw", "cfg"},
+		"coap://host/../../id":        {"id"},
+		"coap://host/a/b/..":          {"a", ""},
+		"coap://host/a/..":            nil,
+		"coap://host/a/.../b":         {"a", "...", "b"},
+	} {
+		t.Run(value, func(t *testing.T) {
+			target, err := ParseProxyURI(value)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(target.Path, want) {
+				t.Fatalf("target path = %#v, want %#v", target.Path, want)
+			}
+		})
 	}
 }
 
