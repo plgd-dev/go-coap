@@ -81,16 +81,16 @@ func (b *block1Receiver) sendPayloadWithPath(num int64, more bool, payload []byt
 }
 
 func (b *block1Receiver) sendPayloadWithPathAndOSCORE(num int64, more bool, payload []byte, path string, protected bool, size1 ...uint32) block1Response {
-	return b.sendPayloadWithMetadata(num, more, payload, path, protected, b.t.Context(), nil, size1...)
+	return b.sendPayloadWithMetadata(b.t.Context(), num, more, payload, path, protected, nil, size1...)
 }
 
 func (b *block1Receiver) sendPayloadWithMetadata(
+	ctx context.Context,
 	num int64,
 	more bool,
 	payload []byte,
 	path string,
 	protected bool,
-	ctx context.Context,
 	controlMessage *coapNet.ControlMessage,
 	size1 ...uint32,
 ) block1Response {
@@ -990,11 +990,11 @@ func TestBlockWiseReceiveBlock1UsesFinalRequestMetadata(t *testing.T) {
 	finalControl := &coapNet.ControlMessage{IfIndex: 2}
 
 	first := r.sendPayloadWithMetadata(
-		0, true, bytes.Repeat([]byte{0}, testBlock1Size), "", false, firstContext, firstControl,
+		firstContext, 0, true, bytes.Repeat([]byte{0}, testBlock1Size), "", false, firstControl,
 	)
 	require.Equal(t, codes.Continue, first.code)
 	final := r.sendPayloadWithMetadata(
-		1, false, bytes.Repeat([]byte{1}, testBlock1Size), "", false, finalContext, finalControl,
+		finalContext, 1, false, bytes.Repeat([]byte{1}, testBlock1Size), "", false, finalControl,
 	)
 	require.Equal(t, codes.Changed, final.code)
 	require.Len(t, r.contexts, 1)
