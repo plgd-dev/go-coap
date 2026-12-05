@@ -173,6 +173,8 @@ func (b *BlockWise[C]) SetMaxOSCOREReassembledPayloadSize(size int64) {
 
 type sendingMessage struct {
 	*pool.Message
+	// originalToken remains stable when a continuation changes Message's token.
+	originalToken message.Token
 	// mutex protects Message's lifetime and the body's seek position.
 	mutex sync.Mutex
 	// matchingKey allows a Block2 continuation with a changed token to resume the
@@ -203,7 +205,10 @@ type sendingMatch struct {
 }
 
 func newSendingMessage(msg *pool.Message) *sendingMessage {
-	return &sendingMessage{Message: msg}
+	return &sendingMessage{
+		Message:       msg,
+		originalToken: append(message.Token(nil), msg.Token()...),
+	}
 }
 
 type messageGuard struct {
@@ -386,10 +391,11 @@ func getMessageExchangeKey(r *pool.Message, remoteAddr net.Addr) (uint64, error)
 		// requests for different resources from one endpoint do not share state.
 		return getRequestMatchingKey(r, remoteAddr), nil
 	}
-	if !isBodyMethod(r.Code()) {
-		return getExchangeKey(r.Token(), remoteAddr)
+	// Token reuse must not alias cached responses for different requests.
+	requestKey := getRequestMatchingKey(r, remoteAddr)
+	if isBodyMethod(r.Code()) {
+		requestKey = getRequestExchangeMatchingKey(r, remoteAddr)
 	}
-	requestKey := getRequestExchangeMatchingKey(r, remoteAddr)
 	h := fnv.New64a()
 	var key [8]byte
 	binary.BigEndian.PutUint64(key[:], requestKey)
@@ -414,10 +420,9 @@ func getRequestMatchingKeyForOptions(code codes.Code, options message.Options, r
 }
 
 func getRequestExchangeMatchingKey(r *pool.Message, remoteAddr net.Addr) uint64 {
-	// Block1 exchange state is scoped by the authenticated OSCORE identity.
-	// Partial IV belongs to an individual message and is not part of that
-	// identity, while Sender/Recipient ID and ID Context remain transfer keys.
-	base := getRequestKeyForOptions(r.Code(), r.Options(), remoteAddr, true, false)
+	// Block continuations omit Observe. Partial IV belongs to an individual
+	// message, while Sender/Recipient ID and ID Context remain transfer keys.
+	base := getRequestKeyForOptions(r.Code(), r.Options(), remoteAddr, false, false)
 	return scopeExchangeKeyToIdentity(base, blockProtectionIdentityFor(r))
 }
 
@@ -488,9 +493,9 @@ func getSendingMatchForOptions(code codes.Code, options message.Options, respons
 		return sendingMatch{identity: identity}
 	}
 	matchKey := getRequestMatchingKeyForOptions(code, options, remoteAddr, true)
-	if requestCode == codes.FETCH && isObserveResponse(response) {
-		// Block2 continuation requests omit Observe; key FETCH notifications
-		// the same way so a changed-token continuation finds its response.
+	if isBodyMethod(requestCode) || (requestCode == codes.GET && isObserveResponse(response)) {
+		// Block2 continuation requests omit Observe; key notifications the same
+		// way so a changed-token continuation finds its response.
 		matchKey = getRequestMatchingKeyForOptions(code, options, remoteAddr, false)
 	}
 	return sendingMatch{key: matchKey, code: requestCode, endpoint: remoteAddr.String(), identity: identity}
@@ -615,6 +620,11 @@ func isInitialBlockRequest(r *pool.Message) bool {
 	return true
 }
 
+// removeCompletedResponseForInitialRequest drops the stored response an initial
+// request would otherwise resume. Methods with a request body also drop
+// incomplete responses: the request body (e.g. the FETCH selector, RFC 8132 §2)
+// is not part of the exchange key, so a new request reusing the token must
+// reach the handler instead of resuming another body's response.
 func (b *BlockWise[C]) removeCompletedResponseForInitialRequest(r *pool.Message, exchangeKey uint64) {
 	if !isInitialBlockRequest(r) {
 		return
@@ -626,7 +636,9 @@ func (b *BlockWise[C]) removeCompletedResponseForInitialRequest(r *pool.Message,
 	sending := element.Data()
 	sending.mutex.Lock()
 	defer sending.mutex.Unlock()
-	if !sending.completed {
+	replacedByBody := isBodyMethod(r.Code()) && sending.Message != nil &&
+		!isRequestCode(sending.Code()) && sending.identity == blockProtectionIdentityFor(r)
+	if !sending.completed && !replacedByBody {
 		return
 	}
 	b.sendingMessagesCache.ReplaceWithFunc(exchangeKey, func(current *cache.Element[*sendingMessage], loaded bool) (*cache.Element[*sendingMessage], bool) {
@@ -658,11 +670,59 @@ func matchesBlock2Request(sending *sendingMessage, requestKey, fetchObserveKey u
 		(isFetch && isObserveResponse(sending.Message) && sending.matchingKey == fetchObserveKey)
 }
 
+func (b *BlockWise[C]) writeMessageBlock2ExchangeKey(
+	r *pool.Message,
+	remoteAddr net.Addr,
+	exchangeKey uint64,
+	identity blockProtectionIdentity,
+) (uint64, bool, error) {
+	if (r.Code() != codes.GET && r.Code() != codes.DELETE) || len(r.Token()) == 0 {
+		return 0, false, nil
+	}
+	tokenExchangeKey, err := getExchangeKey(r.Token(), remoteAddr)
+	if err != nil {
+		return 0, false, err
+	}
+	tokenExchangeKey = scopeExchangeKeyToIdentity(tokenExchangeKey, identity)
+	if tokenExchangeKey == exchangeKey {
+		return 0, false, nil
+	}
+	element := b.sendingMessagesCache.Load(tokenExchangeKey)
+	if element == nil || element.IsExpired(time.Now()) {
+		return 0, false, nil
+	}
+	sending := element.Data()
+	sending.mutex.Lock()
+	isWriteMessageTransfer := sending.Message != nil &&
+		sending.requestCode == codes.Empty && sending.matchingKey == 0 &&
+		sending.identity == identity
+	sending.mutex.Unlock()
+	if !isWriteMessageTransfer {
+		return 0, false, nil
+	}
+	return tokenExchangeKey, true, nil
+}
+
 // resolveBlock2ExchangeKey finds the Block2 transfer continued by a request with a
 // changed token. GET continuations can regenerate the representation when they cannot
 // be resolved unambiguously (RFC 7959 §2.4); methods with bodies cannot.
 func (b *BlockWise[C]) resolveBlock2ExchangeKey(r *pool.Message, remoteAddr net.Addr, exchangeKey uint64) (uint64, error) {
-	if !mayResumeBlock2(r) || b.sendingMessagesCache.Load(exchangeKey) != nil || remoteAddr == nil {
+	mayResume := mayResumeBlock2(r)
+	// DELETE continuations only resume with their original token.
+	isDeleteContinuation := r.Code() == codes.DELETE && isBlock2Continuation(r)
+	if (!mayResume && !isDeleteContinuation) || remoteAddr == nil {
+		return exchangeKey, nil
+	}
+	identity := blockProtectionIdentityFor(r)
+	if b.sendingMessagesCache.Load(exchangeKey) != nil {
+		return exchangeKey, nil
+	}
+	if tokenKey, found, err := b.writeMessageBlock2ExchangeKey(r, remoteAddr, exchangeKey, identity); err != nil {
+		return 0, err
+	} else if found {
+		return tokenKey, nil
+	}
+	if !mayResume {
 		return exchangeKey, nil
 	}
 	isGet := r.Code() == codes.GET
@@ -671,7 +731,6 @@ func (b *BlockWise[C]) resolveBlock2ExchangeKey(r *pool.Message, remoteAddr net.
 	if r.Code() == codes.FETCH {
 		fetchObserveKey = getRequestMatchingKeyWithObserve(r, remoteAddr, false)
 	}
-	identity := blockProtectionIdentityFor(r)
 	now := time.Now()
 	var matchingKey uint64
 	matches := 0
@@ -695,6 +754,29 @@ func (b *BlockWise[C]) resolveBlock2ExchangeKey(r *pool.Message, remoteAddr net.
 		return matchingKey, nil
 	}
 	return exchangeKey, nil
+}
+
+func (b *BlockWise[C]) finishBlock2Transfer(
+	requestExchangeKey, sendingExchangeKey uint64,
+	token message.Token,
+	element *cache.Element[*sendingMessage],
+) {
+	removeTransfer := requestExchangeKey == sendingExchangeKey
+	if !removeTransfer {
+		sending := element.Data()
+		sending.mutex.Lock()
+		removeTransfer = sending.Message != nil && bytes.Equal(sending.originalToken, token)
+		if !removeTransfer {
+			sending.matchingKey = 0
+			sending.completed = true
+		}
+		sending.mutex.Unlock()
+	}
+	if removeTransfer {
+		b.sendingMessagesCache.ReplaceWithFunc(sendingExchangeKey, func(current *cache.Element[*sendingMessage], loaded bool) (*cache.Element[*sendingMessage], bool) {
+			return current, !loaded || current == element
+		})
+	}
 }
 
 func writeExchangeKeyPart(h io.Writer, value []byte) {
@@ -1061,17 +1143,7 @@ func (b *BlockWise[C]) HandleWithResultAndUnpairedResponse(
 	}
 	// Keep request transfers until their paired response completes; clean up completed responses.
 	if !more && !isRequestCode(sendingMessageCode) {
-		if requestExchangeKey != sendingExchangeKey {
-			sending := element.Data()
-			sending.mutex.Lock()
-			sending.matchingKey = 0
-			sending.completed = true
-			sending.mutex.Unlock()
-		} else {
-			b.sendingMessagesCache.ReplaceWithFunc(sendingExchangeKey, func(current *cache.Element[*sendingMessage], loaded bool) (*cache.Element[*sendingMessage], bool) {
-				return current, !loaded || current == element
-			})
-		}
+		b.finishBlock2Transfer(requestExchangeKey, sendingExchangeKey, token, element)
 	}
 	return codes.IsResponseClassCode(received.code)
 }
