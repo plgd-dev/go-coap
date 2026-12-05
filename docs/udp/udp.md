@@ -58,8 +58,11 @@ cannot deterministically select the initial MID.
 For global unicast destinations, UDP server replies preserve the destination
 address as their source but leave interface selection to the operating
 system's routing table. An incoming datagram cannot pin later traffic for
-that peer to its arrival interface. Interface indices are retained for
-multicast and link-local destinations, where they may be required.
+that peer to its arrival interface. The same applies to multicast requests
+from a peer with a routable address: the response is unicast to the peer
+(RFC 7252, Section 8.2). Interface indices are retained for link-local
+destinations and for multicast requests from link-local peers, where they may
+be required.
 
 ## Write deadlines and session closure
 

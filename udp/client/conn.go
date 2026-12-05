@@ -2226,9 +2226,9 @@ func (cc *Conn) setControlInformation(cm *coapNet.ControlMessage) {
 		return
 	}
 
-	// Global unicast replies must follow routing instead of an untrusted ingress interface.
+	// Replies must follow routing instead of an untrusted ingress interface, unless the exchange is link-local.
 	ifIndex := 0
-	if len(cm.Dst) == 0 || cm.Dst.IsMulticast() || cm.Dst.IsLinkLocalUnicast() {
+	if cc.keepsIngressInterface(cm.Dst) {
 		ifIndex = cm.GetIfIndex()
 	}
 	cc.interfaceIndex.Store(int64(ifIndex))
@@ -2240,6 +2240,20 @@ func (cc *Conn) setControlInformation(cm *coapNet.ControlMessage) {
 	dst := make(net.IP, len(cm.Dst))
 	copy(dst, cm.Dst)
 	cc.localAddr.Store(&dst)
+}
+
+// keepsIngressInterface reports whether the replies must leave through the interface on which a datagram
+// sent to dst arrived. A multicast destination doesn't decide it: the response is unicast to the peer
+// (RFC 7252, Section 8.2) and a datagram to a group on another interface must not redirect the peer's traffic.
+func (cc *Conn) keepsIngressInterface(dst net.IP) bool {
+	if len(dst) == 0 || dst.IsLinkLocalUnicast() {
+		return true
+	}
+	if !dst.IsMulticast() || cc.session == nil {
+		return false
+	}
+	raddr, ok := cc.session.RemoteAddr().(*net.UDPAddr)
+	return ok && raddr != nil && raddr.IP.IsLinkLocalUnicast()
 }
 
 func (cc *Conn) upsertControlInformation(msg *pool.Message) {

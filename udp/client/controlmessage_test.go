@@ -46,7 +46,8 @@ func TestSetControlInformationUnicastCopiesAddress(t *testing.T) {
 }
 
 func TestSetControlInformationMulticastClearsAddress(t *testing.T) {
-	var cc Conn
+	cc, session := newTestConnWithSession(t)
+	session.raddr = &net.UDPAddr{IP: net.ParseIP("fe80::50"), Port: 5683, Zone: "eth0"}
 	addr := net.ParseIP("192.0.2.1").To4()
 	cc.localAddr.Store(&addr)
 
@@ -54,6 +55,30 @@ func TestSetControlInformationMulticastClearsAddress(t *testing.T) {
 
 	require.Equal(t, int64(11), cc.interfaceIndex.Load())
 	require.Nil(t, cc.localAddr.Load())
+}
+
+func TestSetControlInformationMulticastDoesNotPinGlobalPeerInterface(t *testing.T) {
+	cc, session := newTestConnWithSession(t)
+
+	publicIP := net.ParseIP("203.0.113.10").To4()
+	cc.setControlInformation(&coapNet.ControlMessage{Dst: publicIP, IfIndex: 2})
+	// A multicast datagram from the same peer address arriving on another interface
+	// must not redirect later traffic for the peer to that interface.
+	cc.setControlInformation(&coapNet.ControlMessage{Dst: net.ParseIP("224.0.1.187").To4(), IfIndex: 3})
+	require.Zero(t, cc.interfaceIndex.Load())
+
+	req := cc.AcquireMessage(context.Background())
+	req.SetType(message.NonConfirmable)
+	req.SetCode(codes.Content)
+	token, err := message.GetToken()
+	require.NoError(t, err)
+	req.SetToken(token)
+	req.SetMessageID(7)
+	require.NoError(t, cc.WriteMessage(req))
+
+	written := session.lastWritten()
+	require.NotNil(t, written)
+	require.Zero(t, written.ControlMessage().GetIfIndex())
 }
 
 func TestSetControlInformationLinkLocalKeepsInterfaceIndex(t *testing.T) {
