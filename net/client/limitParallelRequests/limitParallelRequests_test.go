@@ -227,9 +227,7 @@ func TestLimitParallelRequestsEndpointsAreIndependent(t *testing.T) {
 				}
 				return nil, errors.New("request completed")
 			}
-			c := New(2, 1, do, func(*pool.Message, func(*pool.Message)) (Observation, error) {
-				return nil, nil
-			})
+			c := New(2, 1, do, (&mockClient{}).doObserve)
 			var wg sync.WaitGroup
 			run := func(req *pool.Message) {
 				wg.Add(1)
