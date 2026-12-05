@@ -413,11 +413,14 @@ func (b *Engine[C]) q2RequestedBlocks(r *pool.Message, szx SZX, count int64) ([]
 	return nums, wholeBody, nil
 }
 
+// Bound M-bit recovery expansion to a single maximum-sized payload set.
+const q2MaxRequestedBlocks = maxQBlockPayloads
+
 func appendQ2Range(nums []int64, first, last int64) []int64 {
 	if len(nums) > 0 {
 		first = max(first, nums[len(nums)-1]+1)
 	}
-	for num := first; num <= last; num++ {
+	for num := first; num <= last && len(nums) < q2MaxRequestedBlocks; num++ {
 		nums = append(nums, num)
 	}
 	return nums
