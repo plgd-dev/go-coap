@@ -29,6 +29,26 @@ func TestMaxPendingMessagesDefaultsAndDisable(t *testing.T) {
 	require.Zero(t, dtlsCfg.MaxPendingMessages)
 }
 
+func TestResponseMessageCacheMaxEntriesDefaultsAndConfigure(t *testing.T) {
+	clientCfg := client.DefaultConfig
+	udpCfg := udpServer.DefaultConfig
+	dtlsCfg := dtlsServer.DefaultConfig
+	require.Equal(t, uint32(1024), clientCfg.ResponseMessageCacheMaxEntries)
+	require.Equal(t, client.DefaultResponseMessageCacheMaxEntries, udpCfg.ResponseMessageCacheMaxEntries)
+	require.Equal(t, client.DefaultResponseMessageCacheMaxEntries, dtlsCfg.ResponseMessageCacheMaxEntries)
+
+	opt := options.WithResponseMessageCacheMaxEntries(7)
+	opt.UDPClientApply(&clientCfg)
+	opt.UDPServerApply(&udpCfg)
+	opt.DTLSServerApply(&dtlsCfg)
+	require.Equal(t, uint32(7), clientCfg.ResponseMessageCacheMaxEntries)
+	require.Equal(t, uint32(7), udpCfg.ResponseMessageCacheMaxEntries)
+	require.Equal(t, uint32(7), dtlsCfg.ResponseMessageCacheMaxEntries)
+
+	options.WithResponseMessageCacheMaxEntries(0).UDPClientApply(&clientCfg)
+	require.Zero(t, clientCfg.ResponseMessageCacheMaxEntries)
+}
+
 func TestEndpointMessageIDCacheOption(t *testing.T) {
 	cfg := udpServer.DefaultConfig
 	defaults := options.DefaultEndpointMessageIDCacheConfig()
@@ -60,6 +80,7 @@ func TestUDPServerApply(t *testing.T) {
 		options.WithTransmission(10, time.Second, 5, 2.0),
 		options.WithMTU(1500),
 		options.WithMaxPendingMessages(7),
+		options.WithResponseMessageCacheMaxEntries(9),
 		options.WithServerWriteTimeout(3 * time.Second),
 		options.WithEndpointMessageIDCache(options.EndpointMessageIDCacheConfig{
 			MaxEntries: 8, OverflowMode: options.EndpointMessageIDFailClosed,
@@ -76,6 +97,7 @@ func TestUDPServerApply(t *testing.T) {
 	// WithMTU
 	require.Equal(t, uint16(1500), cfg.MTU)
 	require.Equal(t, uint32(7), cfg.MaxPendingMessages)
+	require.Equal(t, uint32(9), cfg.ResponseMessageCacheMaxEntries)
 	require.Equal(t, 3*time.Second, cfg.WriteTimeout)
 	require.Equal(t, uint32(8), cfg.EndpointMessageIDCache.MaxEntries)
 	require.Equal(t, options.EndpointMessageIDFailClosed, cfg.EndpointMessageIDCache.OverflowMode)
@@ -107,6 +129,7 @@ func TestDTLSServerApply(t *testing.T) {
 		options.WithDTLSHandshakeTimeout(12 * time.Second),
 		options.WithDTLSMaxPendingHandshakes(42),
 		options.WithMaxPendingMessages(7),
+		options.WithResponseMessageCacheMaxEntries(9),
 	}
 	for _, o := range opt {
 		o.DTLSServerApply(&cfg)
@@ -122,6 +145,7 @@ func TestDTLSServerApply(t *testing.T) {
 	require.Equal(t, 12*time.Second, cfg.HandshakeTimeout)
 	require.Equal(t, uint32(42), cfg.MaxPendingHandshakes)
 	require.Equal(t, uint32(7), cfg.MaxPendingMessages)
+	require.Equal(t, uint32(9), cfg.ResponseMessageCacheMaxEntries)
 	options.WithDTLSMaxPendingHandshakes(0).DTLSServerApply(&cfg)
 	require.Zero(t, cfg.MaxPendingHandshakes)
 }
@@ -132,6 +156,7 @@ func TestUDPClientApply(t *testing.T) {
 		options.WithTransmission(10, time.Second, 5, 2.0),
 		options.WithMTU(1500),
 		options.WithMaxPendingMessages(7),
+		options.WithResponseMessageCacheMaxEntries(9),
 	}
 	for _, o := range opt {
 		o.UDPClientApply(&cfg)
@@ -144,4 +169,5 @@ func TestUDPClientApply(t *testing.T) {
 	// WithMTU
 	require.Equal(t, uint16(1500), cfg.MTU)
 	require.Equal(t, uint32(7), cfg.MaxPendingMessages)
+	require.Equal(t, uint32(9), cfg.ResponseMessageCacheMaxEntries)
 }

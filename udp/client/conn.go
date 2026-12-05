@@ -259,13 +259,23 @@ type MessageCache interface {
 
 // messageCache is a CoAP message cache backed by an in-memory cache.
 type messageCache struct {
-	c *cache.Cache[string, []byte]
+	c          *cache.Cache[string, []byte]
+	maxEntries uint32
+	storeMu    sync.Mutex
 }
 
 // newMessageCache constructs a new CoAP message cache.
 func newMessageCache() *messageCache {
+	return newMessageCacheWithLimit(DefaultResponseMessageCacheMaxEntries)
+}
+
+func newMessageCacheWithLimit(maxEntries uint32) *messageCache {
+	if maxEntries == 0 {
+		maxEntries = DefaultResponseMessageCacheMaxEntries
+	}
 	return &messageCache{
-		c: cache.NewCache[string, []byte](),
+		c:          cache.NewCache[string, []byte](),
+		maxEntries: maxEntries,
 	}
 }
 
@@ -293,8 +303,39 @@ func (m *messageCache) Store(key string, msg *pool.Message) error {
 	}
 	cacheMsg := make([]byte, len(marshaledResp))
 	copy(cacheMsg, marshaledResp)
-	m.c.LoadOrStore(key, cache.NewElement(cacheMsg, time.Now().Add(ExchangeLifetime), nil))
+
+	m.storeMu.Lock()
+	defer m.storeMu.Unlock()
+	if m.c.Load(key) != nil {
+		return nil
+	}
+	now := time.Now()
+	if pkgMath.CastTo[uint32](m.c.Length()) >= m.maxEntries {
+		m.c.CheckExpirations(now)
+		if pkgMath.CastTo[uint32](m.c.Length()) >= m.maxEntries {
+			m.evictOldest()
+		}
+	}
+	m.c.LoadOrStore(key, cache.NewElement(cacheMsg, now.Add(ExchangeLifetime), nil))
 	return nil
+}
+
+func (m *messageCache) evictOldest() {
+	var oldestKey string
+	var oldestExpiration time.Time
+	foundOldest := false
+	m.c.Range(func(key string, element *cache.Element[[]byte]) bool {
+		expiration := element.ValidUntil.Load()
+		if !foundOldest || expiration.Before(oldestExpiration) {
+			oldestKey = key
+			oldestExpiration = expiration
+			foundOldest = true
+		}
+		return true
+	})
+	if foundOldest {
+		m.c.Delete(oldestKey)
+	}
 }
 
 // CheckExpirations checks the cache for any expirations.
@@ -504,7 +545,7 @@ func WithMessageIDCounter(counter *atomic.Uint32) Option {
 
 func NewConnWithOpts(session Session, cfg *Config, opts ...Option) *Conn {
 	normalizeConnConfig(cfg)
-	cfgOpts := resolveConnOptions(opts)
+	cfgOpts := resolveConnOptions(opts, cfg.ResponseMessageCacheMaxEntries)
 	cc := newConn(session, cfg, cfgOpts)
 	cc.initializeBlockwise()
 	cc.initializeQBlockwise(cfg)
@@ -540,7 +581,7 @@ func normalizeConnConfig(cfg *Config) {
 	}
 }
 
-func resolveConnOptions(opts []Option) ConnOptions {
+func resolveConnOptions(opts []Option, responseMessageCacheMaxEntries uint32) ConnOptions {
 	cfgOpts := ConnOptions{
 		createBlockWise: func(*Conn) *blockwise.BlockWise[*Conn] {
 			return nil
@@ -555,7 +596,7 @@ func resolveConnOptions(opts []Option) ConnOptions {
 	}
 	// Only construct cache if one was not set via options.
 	if cfgOpts.responseMsgCache == nil {
-		cfgOpts.responseMsgCache = newMessageCache()
+		cfgOpts.responseMsgCache = newMessageCacheWithLimit(responseMessageCacheMaxEntries)
 	}
 	return cfgOpts
 }
