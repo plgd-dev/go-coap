@@ -533,3 +533,83 @@ func newTestDebugLogger(t *testing.T) func(format string, args ...any) {
 		t.Logf(format, args...)
 	}
 }
+
+func TestConnObserveCancelRepeatsRegistration(t *testing.T) {
+	l, err := coapNet.NewListenUDP("udp", "")
+	require.NoError(t, err)
+	defer func() {
+		errC := l.Close()
+		require.NoError(t, errC)
+	}()
+	var wg sync.WaitGroup
+	defer wg.Wait()
+
+	type deregistration struct {
+		code    codes.Code
+		path    string
+		queries []string
+		payload []byte
+	}
+	deregistered := make(chan deregistration, 1)
+	registrationPayload := []byte(`{"filter":"temperature"}`)
+	s := udp.NewServer(options.WithHandlerFunc(func(w *responsewriter.ResponseWriter[*client.Conn], r *pool.Message) {
+		obs, errO := r.Observe()
+		require.NoError(t, errO)
+		switch obs {
+		case 0:
+			errS := w.SetResponse(codes.Content, message.TextPlain, bytes.NewReader([]byte("registered")))
+			require.NoError(t, errS)
+			w.Message().SetObserve(2)
+		case 1:
+			path, errP := r.Path()
+			require.NoError(t, errP)
+			queries, errQ := r.Queries()
+			require.NoError(t, errQ)
+			payload, errB := r.ReadBody()
+			require.NoError(t, errB)
+			deregistered <- deregistration{code: r.Code(), path: path, queries: queries, payload: payload}
+			errS := w.SetResponse(codes.Content, message.TextPlain, bytes.NewReader([]byte("deregistered")))
+			require.NoError(t, errS)
+		}
+	}))
+	defer s.Stop()
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		errS := s.Serve(l)
+		assert.NoError(t, errS)
+	}()
+
+	cc, err := udp.Dial(l.LocalAddr().String())
+	require.NoError(t, err)
+	defer func() {
+		errC := cc.Close()
+		require.NoError(t, errC)
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second*10)
+	defer cancel()
+	req, err := cc.NewFetchRequest(ctx, testObservePath, message.AppJSON, bytes.NewReader(registrationPayload))
+	require.NoError(t, err)
+	defer cc.ReleaseMessage(req)
+	req.SetObserve(0)
+	req.AddQuery("rt=sensor")
+	req.AddQuery("if=a")
+	obs, err := cc.DoObserve(req, func(*pool.Message) {
+		// no-op
+	})
+	require.NoError(t, err)
+
+	err = obs.Cancel(ctx)
+	require.NoError(t, err)
+	select {
+	case got := <-deregistered:
+		require.Equal(t, codes.FETCH, got.code)
+		require.Equal(t, testObservePath, got.path)
+		require.Equal(t, []string{"rt=sensor", "if=a"}, got.queries)
+		require.Equal(t, registrationPayload, got.payload)
+	case <-ctx.Done():
+		require.NoError(t, ctx.Err())
+	}
+}
