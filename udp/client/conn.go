@@ -2378,9 +2378,6 @@ func (cc *Conn) Process(cm *coapNet.ControlMessage, datagram []byte) error {
 	if cc.processIncomingOSCOREMessage(req, datagram) {
 		return nil
 	}
-	if handled, processErr := cc.processUnknownCriticalOptions(req); handled {
-		return processErr
-	}
 	drop, monitorErr := cc.requestMonitor(cc, req)
 	if monitorErr != nil {
 		cc.ReleaseMessage(req)
@@ -2389,6 +2386,9 @@ func (cc *Conn) Process(cm *coapNet.ControlMessage, datagram []byte) error {
 	if drop {
 		cc.ReleaseMessage(req)
 		return nil
+	}
+	if handled, processErr := cc.processUnknownCriticalOptions(req); handled {
+		return processErr
 	}
 	return cc.enqueueIncomingRequest(req)
 }
