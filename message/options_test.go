@@ -256,6 +256,76 @@ func TestSetPath(t *testing.T) {
 	require.Equal(t, options, uoptions)
 }
 
+func TestSetPathKeepsEmptySegments(t *testing.T) {
+	const (
+		admin = "admin"
+		psk   = "psk"
+	)
+	tests := []struct {
+		path     string
+		segments []string
+	}{
+		{path: "//admin/psk", segments: []string{"", admin, psk}},
+		{path: "/admin//psk", segments: []string{admin, "", psk}},
+		{path: "/admin/psk/", segments: []string{admin, psk, ""}},
+		{path: "//", segments: []string{"", ""}},
+		{path: "///", segments: []string{"", "", ""}},
+	}
+	for _, tt := range tests {
+		for _, id := range []OptionID{URIPath, LocationPath} {
+			received := make(Options, 0, 10)
+			for _, segment := range tt.segments {
+				received = received.Add(Option{ID: id, Value: []byte(segment)})
+			}
+			var path string
+			var err error
+			if id == LocationPath {
+				path, err = received.LocationPath()
+			} else {
+				path, err = received.Path()
+			}
+			require.NoError(t, err)
+			require.Equal(t, tt.path, path)
+
+			var forwarded Options
+			var used int
+			if id == LocationPath {
+				forwarded, used, err = make(Options, 0, 10).SetLocationPath(make([]byte, 32), path)
+			} else {
+				forwarded, used, err = make(Options, 0, 10).SetPath(make([]byte, 32), path)
+			}
+			require.NoError(t, err)
+			require.Equal(t, len(strings.Join(tt.segments, "")), used)
+			require.Equal(t, received, forwarded)
+		}
+	}
+	for _, path := range []string{"", "/"} {
+		options, used, err := make(Options, 0, 10).SetPath(make([]byte, 32), path)
+		require.NoError(t, err)
+		require.Zero(t, used)
+		require.Empty(t, options)
+	}
+}
+
+func TestSetPathRootRemovesPath(t *testing.T) {
+	for _, id := range []OptionID{URIPath, LocationPath} {
+		options := Options{
+			{ID: id, Value: []byte("admin")},
+			{ID: URIQuery, Value: []byte("a=b")},
+		}
+		var err error
+		var used int
+		if id == LocationPath {
+			options, used, err = options.SetLocationPath(make([]byte, 32), "/")
+		} else {
+			options, used, err = options.SetPath(make([]byte, 32), "/")
+		}
+		require.NoError(t, err)
+		require.Zero(t, used)
+		require.Equal(t, Options{{ID: URIQuery, Value: []byte("a=b")}}, options)
+	}
+}
+
 func TestLocationPath(t *testing.T) {
 	options := Options{
 		{ID: LocationPath, Value: []byte("foo")},
