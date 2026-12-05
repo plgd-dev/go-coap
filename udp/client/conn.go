@@ -2390,6 +2390,13 @@ func (cc *Conn) process(cm *coapNet.ControlMessage, datagram []byte, nonBlocking
 		cc.ReleaseMessage(req)
 		return nil
 	}
+	if nonBlocking && cc.receivedMessageQueueFull() {
+		// Drop before OSCORE replay and response state, message ID handlers or
+		// pending message records are updated, so that a retransmission of the
+		// dropped message is processed as new once the queue drains.
+		cc.ReleaseMessage(req)
+		return ErrReceivedMessageQueueFull
+	}
 	if cc.processIncomingOSCOREMessage(req, datagram) {
 		return nil
 	}
@@ -2406,6 +2413,16 @@ func (cc *Conn) process(cm *coapNet.ControlMessage, datagram []byte, nonBlocking
 		return nil
 	}
 	return cc.enqueueIncomingRequest(req, nonBlocking)
+}
+
+// receivedMessageQueueFull reports whether a non-blocking enqueue would fail.
+// The connection's receive path is the only producer of the queue, so a queue
+// with free capacity cannot become full before the message is enqueued. An
+// unbuffered queue is never reported as full; its non-blocking enqueue
+// depends on the reader being ready.
+func (cc *Conn) receivedMessageQueueFull() bool {
+	queue := cc.receivedMessageReader.C()
+	return cap(queue) > 0 && len(queue) >= cap(queue)
 }
 
 func (cc *Conn) enqueueIncomingRequest(req *pool.Message, nonBlocking bool) error {
