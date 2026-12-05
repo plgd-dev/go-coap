@@ -1723,6 +1723,10 @@ func (cc *Conn) addResponseToCache(reqMessageID int32, resp *pool.Message) error
 }
 
 func (cc *Conn) checkResponseCache(req *pool.Message, w *responsewriter.ResponseWriter[*Conn]) (bool, error) {
+	if req.Type() == message.NonConfirmable && !isRequestCode(req.Code()) {
+		// A NON response reusing a request MID is not a duplicate request.
+		return false, nil
+	}
 	if req.Type() == message.Confirmable || req.Type() == message.NonConfirmable {
 		if ok, err := cc.getResponseFromCache(req.MessageID(), w.Message()); ok {
 			w.Message().SetMessageID(req.MessageID())
