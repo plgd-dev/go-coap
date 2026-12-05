@@ -13,6 +13,9 @@ import (
 // ErrEndpointMessageIDsFull means that no endpoint sequence can be safely evicted.
 var ErrEndpointMessageIDsFull = errors.New("endpoint message ID cache is full")
 
+// ErrMaxConnectionsReached means that the UDP server has no active peer slots left.
+var ErrMaxConnectionsReached = errors.New("maximum UDP peer connections reached")
+
 type endpointMessageID struct {
 	endpoint string
 	counter  *atomic.Uint32

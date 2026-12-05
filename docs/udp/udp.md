@@ -5,6 +5,21 @@ See the [simple server](../../examples/simple/server/main.go),
 [multicast examples](../../examples/mcast/). For secure datagrams, see the
 [DTLS guide](../dtls/dtls.md).
 
+## Active peer connections
+
+The UDP server limits active peer connections to 4096 by default.
+`options.WithMaxConnections` changes the limit; zero disables it. Once the
+limit is reached, new peers are rejected while existing peers remain served.
+Incoming datagrams from rejected peers are reported through the error handler
+at most once per minute.
+
+```go
+server := udp.NewServer(options.WithMaxConnections(8192))
+```
+
+Plain UDP does not authenticate source addresses, so spoofed addresses can
+consume all active peer slots. Keep the limit enabled on exposed servers.
+
 ## Server message IDs
 
 UDP servers retain outgoing message ID sequences per remote endpoint across
