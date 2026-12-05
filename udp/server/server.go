@@ -32,10 +32,10 @@ type Server struct {
 	doneCancel        context.CancelFunc
 	cancel            context.CancelFunc
 
-	connsMutex             sync.Mutex
-	conns                  map[string]*client.Conn
-	messageIDs             *endpointMessageIDs
-	nextMIDOverflowWarning time.Time
+	connsMutex           sync.Mutex
+	conns                map[string]*client.Conn
+	messageIDs           *endpointMessageIDs
+	nextAdmissionWarning time.Time
 
 	listenMutex sync.Mutex
 	listen      *coapNet.UDPConn
@@ -329,9 +329,13 @@ func (s *Server) validateConfig() error {
 }
 
 func (s *Server) reportGetConnError(addr *net.UDPAddr, err error) {
-	if !errors.Is(err, ErrEndpointMessageIDsFull) || s.shouldReportMIDOverflow(time.Now()) {
+	if !isAdmissionLimitError(err) || s.shouldReportAdmissionLimit(time.Now()) {
 		s.cfg.Errors(fmt.Errorf("%v: cannot get client connection: %w", addr, err))
 	}
+}
+
+func isAdmissionLimitError(err error) bool {
+	return errors.Is(err, ErrEndpointMessageIDsFull) || errors.Is(err, ErrMaxConnectionsReached)
 }
 
 func (s *Server) validateEndpointMessageIDCache() error {
@@ -348,13 +352,13 @@ func (s *Server) validateEndpointMessageIDCache() error {
 	return nil
 }
 
-func (s *Server) shouldReportMIDOverflow(now time.Time) bool {
+func (s *Server) shouldReportAdmissionLimit(now time.Time) bool {
 	s.connsMutex.Lock()
 	defer s.connsMutex.Unlock()
-	if now.Before(s.nextMIDOverflowWarning) {
+	if now.Before(s.nextAdmissionWarning) {
 		return false
 	}
-	s.nextMIDOverflowWarning = now.Add(time.Minute)
+	s.nextAdmissionWarning = now.Add(time.Minute)
 	return true
 }
 
@@ -550,9 +554,9 @@ func (s *Server) acquireEndpointMessageID(endpoint string) (*atomic.Uint32, bool
 		return nil, false, false, fmt.Errorf("cannot track endpoint %s: %w", endpoint, err)
 	}
 	cache := s.cfg.EndpointMessageIDCache
-	warn := (cache.MaxEntries != 0 || cache.Unlimited) && !now.Before(s.nextMIDOverflowWarning)
+	warn := (cache.MaxEntries != 0 || cache.Unlimited) && !now.Before(s.nextAdmissionWarning)
 	if warn {
-		s.nextMIDOverflowWarning = now.Add(time.Minute)
+		s.nextAdmissionWarning = now.Add(time.Minute)
 	}
 	return atomic.NewUint32(initial()), false, warn, nil
 }
@@ -571,6 +575,9 @@ func (s *Server) getOrCreateConn(udpConn *coapNet.UDPConn, raddr, laddr *net.UDP
 
 	if cc != nil {
 		return cc, false, nil
+	}
+	if s.cfg.MaxConnections != 0 && uint64(len(s.conns)) >= uint64(s.cfg.MaxConnections) {
+		return nil, false, ErrMaxConnectionsReached
 	}
 
 	endpoint := getEndpointKey(raddr)
@@ -629,12 +636,16 @@ func (s *Server) getOrCreateConn(udpConn *coapNet.UDPConn, raddr, laddr *net.UDP
 		client.WithBlockWise(createBlockWise),
 		client.WithMessageIDCounter(counter),
 	)
-	cc.SetContextValue(closeKey, func() {
+	closeSession := func() {
 		if err := session.Close(); err != nil {
 			s.cfg.Errors(fmt.Errorf("cannot close session: %w", err))
 		}
 		session.shutdown()
-	})
+	}
+	cc.SetContextValue(closeKey, closeSession)
+	// Finalize as soon as the connection is canceled so that a closed peer
+	// releases its MaxConnections slot without waiting for the periodic runner.
+	context.AfterFunc(cc.Context(), closeSession)
 	cc.AddOnClose(func() {
 		s.connsMutex.Lock()
 		var releaseErr error
