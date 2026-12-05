@@ -2,6 +2,7 @@ package blockwise
 
 import (
 	"bytes"
+	"net"
 	"testing"
 	"time"
 
@@ -147,4 +148,62 @@ func TestBlock2TransferIndexTracksContinuationAndExpiration(t *testing.T) {
 			require.Zero(t, r.bw.block2Transfers.length())
 		})
 	}
+}
+
+func TestBlock2TransferIndexFetchObserveKeyOnlyMatchesNotifications(t *testing.T) {
+	cc := newTestClient()
+	bw := New(cc, time.Minute, func(err error) {
+		require.NoError(t, err)
+	}, nil)
+	remote := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5683}
+	newRequest := func(token message.Token, observe bool, blockNum int64) *pool.Message {
+		req := cc.AcquireMessage(t.Context())
+		req.SetCode(codes.FETCH)
+		req.SetToken(token)
+		require.NoError(t, req.SetPath("/resource"))
+		req.SetContentFormat(message.AppJSON)
+		if observe {
+			req.SetOptionUint32(message.Observe, 0)
+		}
+		if blockNum == 0 {
+			req.SetBody(bytes.NewReader([]byte("query")))
+			return req
+		}
+		block, err := EncodeBlockOption(SZX128, blockNum, false)
+		require.NoError(t, err)
+		req.SetOptionUint32(message.Block2, block)
+		return req
+	}
+
+	// A plain FETCH response (not a notification) is stored for Block2 continuations.
+	initial := newRequest(message.Token{1}, false, 0)
+	w := responsewriter.New(cc.AcquireMessage(t.Context()), cc)
+	bw.Handle(w, initial, SZX128, 1024, remote, func(w *responsewriter.ResponseWriter[*testClient], _ *pool.Message) {
+		require.NoError(t, w.SetResponse(codes.Content, message.AppOctets, bytes.NewReader(bytes.Repeat([]byte("fetch"), 64))))
+	})
+	require.Equal(t, codes.Content, w.Message().Code())
+	cc.ReleaseMessage(w.Message())
+	storedKey, err := getMessageExchangeKey(initial, remote)
+	require.NoError(t, err)
+	cc.ReleaseMessage(initial)
+	require.Equal(t, 1, bw.block2Transfers.length())
+
+	// An Observe FETCH continuation shares the plain FETCH's Observe-less key, but
+	// only stored notifications are reachable through it.
+	observeContinuation := newRequest(message.Token{2}, true, 1)
+	defer cc.ReleaseMessage(observeContinuation)
+	exchangeKey, err := getMessageExchangeKey(observeContinuation, remote)
+	require.NoError(t, err)
+	resolved, err := bw.resolveBlock2ExchangeKey(observeContinuation, remote, exchangeKey)
+	require.NoError(t, err)
+	require.Equal(t, exchangeKey, resolved)
+	require.Equal(t, 1, bw.block2Transfers.length(), "the plain FETCH transfer must stay indexed")
+
+	plainContinuation := newRequest(message.Token{3}, false, 1)
+	defer cc.ReleaseMessage(plainContinuation)
+	exchangeKey, err = getMessageExchangeKey(plainContinuation, remote)
+	require.NoError(t, err)
+	resolved, err = bw.resolveBlock2ExchangeKey(plainContinuation, remote, exchangeKey)
+	require.NoError(t, err)
+	require.Equal(t, storedKey, resolved)
 }
