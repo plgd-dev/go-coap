@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"sync"
 	"time"
 
 	"github.com/plgd-dev/go-coap/v3/message"
@@ -108,16 +109,46 @@ func (s *q2SetJob[C]) send(ctx context.Context, num int64) error {
 	return s.transport.SendQBlock(response)
 }
 
+func (s *q2SetJob[C]) claimAsyncSend() bool {
+	s.b.q2SendMu.Lock()
+	defer s.b.q2SendMu.Unlock()
+	if s.b.q2Senders[s.key] != s.generation || s.generation.asyncSendPending {
+		return false
+	}
+	s.generation.asyncSendPending = true
+	return true
+}
+
+func (s *q2SetJob[C]) releaseAsyncSend() {
+	s.b.q2SendMu.Lock()
+	if s.b.q2Senders[s.key] == s.generation {
+		s.generation.asyncSendPending = false
+	}
+	s.b.q2SendMu.Unlock()
+}
+
 func (s *q2SetJob[C]) sendAsync(ctx context.Context, transport AsyncSender) error {
+	if !s.claimAsyncSend() {
+		return nil
+	}
+	var releaseOnce sync.Once
+	release := func() {
+		releaseOnce.Do(s.releaseAsyncSend)
+	}
 	response, err := s.response(ctx, s.nums[0])
 	if err != nil {
+		release()
 		if errors.Is(err, errQBlock2ResponseNotFound) {
 			return nil
 		}
 		return err
 	}
 	defer s.b.cc.ReleaseMessage(response)
-	return transport.SendQBlockAsync(response, func(sendErr error) {
+	if s.generation.asyncSendContext != nil {
+		response.SetContext(s.generation.asyncSendContext)
+	}
+	err = transport.SendQBlockAsync(response, func(sendErr error) {
+		release()
 		if !s.current() || ctx.Err() != nil {
 			return
 		}
@@ -128,6 +159,10 @@ func (s *q2SetJob[C]) sendAsync(ctx context.Context, transport AsyncSender) erro
 			s.b.errors(sendErr)
 		}
 	})
+	if err != nil {
+		release()
+	}
+	return err
 }
 
 func (s *q2SetJob[C]) pauseNormalUntil(deadline time.Time) {
