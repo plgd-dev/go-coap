@@ -157,6 +157,120 @@ func TestLimitParallelRequestsDo(t *testing.T) {
 	}
 }
 
+func TestLimitParallelRequestsCanceledWaitingRequestKeepsEndpointLimit(t *testing.T) {
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseAll := func() {
+		releaseOnce.Do(func() { close(release) })
+	}
+
+	var activeMu sync.Mutex
+	active, maxActive := 0, 0
+	started := make(chan struct{}, 2)
+	do := func(*pool.Message) (*pool.Message, error) {
+		activeMu.Lock()
+		active++
+		if active > maxActive {
+			maxActive = active
+		}
+		activeMu.Unlock()
+
+		started <- struct{}{}
+		<-release
+
+		activeMu.Lock()
+		active--
+		activeMu.Unlock()
+		return nil, errors.New("request completed")
+	}
+	c := New(100, 1, do, func(*pool.Message, func(*pool.Message)) (Observation, error) {
+		return nil, errors.New("not implemented")
+	})
+	first := newReq(context.Background(), t)
+	key := hash(first.Options())
+	var wg sync.WaitGroup
+	cancelWaiters := make([]context.CancelFunc, 0, 4)
+	defer func() {
+		for _, cancel := range cancelWaiters {
+			cancel()
+		}
+		releaseAll()
+		wg.Wait()
+	}()
+	run := func(req *pool.Message) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, _ = c.Do(req)
+		}()
+	}
+	queueLength := func() int {
+		length := 0
+		c.endpointQueues.LoadWithFunc(key, func(value *endpointQueue) *endpointQueue {
+			length = len(value.orderedRequest)
+			return value
+		})
+		return length
+	}
+
+	run(first)
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("first request did not start")
+	}
+
+	liveWaiter := newReq(context.Background(), t)
+	run(liveWaiter)
+	require.Eventually(t, func() bool { return queueLength() == 1 }, time.Second, time.Millisecond)
+
+	canceledWaiters := make([]chan struct{}, 0, 4)
+	for range 4 {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancelWaiters = append(cancelWaiters, cancel)
+		req := newReq(ctx, t)
+		done := make(chan struct{})
+		canceledWaiters = append(canceledWaiters, done)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer close(done)
+			_, _ = c.Do(req)
+		}()
+		wantQueueLength := len(cancelWaiters) + 1
+		require.Eventually(t, func() bool { return queueLength() == wantQueueLength }, time.Second, time.Millisecond)
+	}
+	for _, cancel := range cancelWaiters {
+		cancel()
+	}
+	for _, done := range canceledWaiters {
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Fatal("canceled waiter did not return")
+		}
+	}
+
+	select {
+	case <-started:
+		t.Fatal("a canceled waiter released the live request before the first request completed")
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	releaseAll()
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("live waiter did not start after the first request completed")
+	}
+	wg.Wait()
+
+	activeMu.Lock()
+	require.Equal(t, 1, maxActive)
+	activeMu.Unlock()
+	require.Zero(t, c.endpointQueues.Length())
+}
+
 func TestLimitParallelRequestsDoObserve(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second*8)
 	defer cancel()
