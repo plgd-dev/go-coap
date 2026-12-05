@@ -57,19 +57,44 @@ type InactivityMonitor interface {
 
 type pendingConfirmableInactivityMonitor struct {
 	InactivityMonitor
+	deferredSince atomic.Time
 }
 
 // DeferInactivityWhileConfirmableMessagesPending postpones inactivity checks
-// until all outstanding Confirmable messages have completed.
+// while Confirmable messages are outstanding, but only for one maximum
+// Confirmable exchange unless the peer sends another message.
 func DeferInactivityWhileConfirmableMessagesPending(monitor InactivityMonitor) InactivityMonitor {
-	return pendingConfirmableInactivityMonitor{InactivityMonitor: monitor}
+	return &pendingConfirmableInactivityMonitor{InactivityMonitor: monitor}
 }
 
-func (m pendingConfirmableInactivityMonitor) CheckInactivity(now time.Time, cc *Conn) {
-	if cc.midHandlerContainer.Length() > 0 {
+func (m *pendingConfirmableInactivityMonitor) Notify() {
+	m.deferredSince.Store(time.Time{})
+	m.InactivityMonitor.Notify()
+}
+
+func (m *pendingConfirmableInactivityMonitor) CheckInactivity(now time.Time, cc *Conn) {
+	if m.deferCheck(now, cc) {
 		return
 	}
 	m.InactivityMonitor.CheckInactivity(now, cc)
+}
+
+func (m *pendingConfirmableInactivityMonitor) deferCheck(now time.Time, cc *Conn) bool {
+	if cc.midHandlerContainer.Length() == 0 {
+		m.deferredSince.Store(time.Time{})
+		return false
+	}
+	maxTransmitWait := cc.transmission.maxTransmitWait()
+	if maxTransmitWait <= 0 {
+		m.deferredSince.Store(time.Time{})
+		return false
+	}
+	since := m.deferredSince.Load()
+	if since.IsZero() {
+		m.deferredSince.Store(now)
+		return true
+	}
+	return now.Sub(since) < maxTransmitWait
 }
 
 // ErrMessageReset is returned by WriteMessage when the peer rejects a confirmable
@@ -438,6 +463,31 @@ func (t *Transmission) nextAcknowledgeTimeout() time.Duration {
 		return time.Duration(math.MaxInt64)
 	}
 	return time.Duration(randomizedTimeout)
+}
+
+// maxTransmitWait returns MAX_TRANSMIT_WAIT from RFC 7252 section 4.8.2.
+func (t *Transmission) maxTransmitWait() time.Duration {
+	timeout := t.acknowledgeTimeout.Load()
+	if timeout <= 0 {
+		return 0
+	}
+	factor := t.acknowledgeRandomFactor.Load()
+	if factor > 1 && !math.IsInf(factor, 0) {
+		randomizedTimeout := float64(timeout) * factor
+		if randomizedTimeout >= float64(math.MaxInt64) {
+			return time.Duration(math.MaxInt64)
+		}
+		timeout = time.Duration(randomizedTimeout)
+	}
+	maxRetransmit := t.maxRetransmit.Load()
+	if maxRetransmit >= 62 {
+		return time.Duration(math.MaxInt64)
+	}
+	spans := (int64(1) << (maxRetransmit + 1)) - 1
+	if int64(timeout) > math.MaxInt64/spans {
+		return time.Duration(math.MaxInt64)
+	}
+	return time.Duration(int64(timeout) * spans)
 }
 
 type ConnOptions struct {
