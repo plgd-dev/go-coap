@@ -101,6 +101,9 @@ func TestUnmarshalDataRemainsValidAfterReset(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "first body", string(gotBody))
 	require.Equal(t, "first query", string(query))
+
+	// Detaching the decoded buffer must not cost an allocation per Reset.
+	require.Zero(t, testing.AllocsPerRun(10, msg.Reset))
 }
 
 func TestSetupRFC8132Requests(t *testing.T) {
