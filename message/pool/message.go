@@ -616,6 +616,10 @@ func (r *Message) decode(decoder Decoder) (int, error) {
 			r.msg.Options = make(message.Options, 0, size)
 			continue
 		}
+		if err == nil && len(r.msg.Options) > maxDecodedOptions {
+			// the options buffer may already be larger than the limit (e.g. set by SetMessage)
+			return -1, message.ErrTooManyOptions
+		}
 		return n, err
 	}
 }
