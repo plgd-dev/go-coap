@@ -399,6 +399,71 @@ func TestWriteMessageObserveNotificationKeepsUnrelatedFetchBlock2Transfer(t *tes
 	require.Equal(t, 1, handlerCalls, "the notification must not rerun the unrelated FETCH handler")
 }
 
+func TestWriteMessageObserveNotificationSupersedesFetchObserveBlock2Transfer(t *testing.T) {
+	r := newBlock1Receiver(t, time.Minute)
+	observationToken := message.Token{0x01}
+	const responseSize = 3 * testBlock1Size
+	handlerCalls := 0
+	handler := func(w *responsewriter.ResponseWriter[*testClient], _ *pool.Message) {
+		handlerCalls++
+		require.NoError(t, w.SetResponse(codes.Content, message.TextPlain,
+			bytes.NewReader(bytes.Repeat([]byte("A"), responseSize))))
+		w.Message().SetObserve(1)
+	}
+	fetch := func(token message.Token, block2 *uint32) block1Block2Exchange {
+		req := r.cc.AcquireMessage(t.Context())
+		defer r.cc.ReleaseMessage(req)
+		req.SetCode(codes.FETCH)
+		req.SetToken(token)
+		require.NoError(t, req.SetPath("/fetch"))
+		req.SetContentFormat(message.AppJSON)
+		req.SetObserve(0)
+		if block2 == nil {
+			req.SetBody(bytes.NewReader([]byte("query")))
+		} else {
+			req.SetOptionUint32(message.Block2, *block2)
+		}
+		resp := r.cc.AcquireMessage(t.Context())
+		resp.SetToken(token)
+		w := responsewriter.New(resp, r.cc)
+		defer func() { r.cc.ReleaseMessage(w.Message()) }()
+		r.bw.Handle(w, req, SZX1024, 64*1024, r.remote, handler)
+		var body []byte
+		if w.Message().Body() != nil {
+			var err error
+			body, err = w.Message().ReadBody()
+			require.NoError(t, err)
+		}
+		return block1Block2Exchange{code: w.Message().Code(), payload: body}
+	}
+
+	first := fetch(observationToken, nil)
+	require.Equal(t, codes.Content, first.code)
+	require.Equal(t, bytes.Repeat([]byte("A"), testBlock1Size), first.payload)
+
+	notification := r.cc.AcquireMessage(t.Context())
+	defer r.cc.ReleaseMessage(notification)
+	notification.SetCode(codes.Content)
+	notification.SetToken(observationToken)
+	notification.SetObserve(2)
+	notification.SetBody(bytes.NewReader(bytes.Repeat([]byte("B"), responseSize)))
+	require.NoError(t, r.bw.WriteMessage(notification, SZX1024, 64*1024, r.remote,
+		func(msg *pool.Message) error {
+			r.cc.ReleaseMessage(msg)
+			return nil
+		}))
+
+	block, err := EncodeBlockOption(SZX1024, 1, false)
+	require.NoError(t, err)
+	for _, token := range []message.Token{observationToken, {0x02}} {
+		resumed := fetch(token, &block)
+		require.False(t, bytes.Equal(bytes.Repeat([]byte("A"), testBlock1Size), resumed.payload),
+			"a block of the superseded representation must not be served after a newer notification")
+		require.Equal(t, codes.RequestEntityIncomplete, resumed.code)
+	}
+	require.Equal(t, 1, handlerCalls)
+}
+
 func TestGetSendingMessageCodeRejectsMismatchedIdentity(t *testing.T) {
 	cc := newTestClient()
 	bw := New(cc, time.Minute, func(error) {}, nil)
