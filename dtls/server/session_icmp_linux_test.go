@@ -75,6 +75,8 @@ func TestSessionContinuesAfterRecoverableReadErrors(t *testing.T) {
 		// while its read loop keeps running.
 		&piondtls.TemporaryError{Err: &net.OpError{Op: "read", Net: "udp", Err: syscall.ECONNREFUSED}},
 		&piondtls.FatalError{Err: &net.OpError{Op: "read", Net: "udp", Err: syscall.ENETUNREACH}},
+		// A record larger than the read buffer, which pion/dtls dropped.
+		&piondtls.TemporaryError{Err: errors.New("buffer is too small")},
 	} {
 		t.Run(readErr.Error(), func(t *testing.T) {
 			underlying, session, reported, runDone := runSessionWithReadError(t, readErr)

@@ -144,6 +144,10 @@ Peer-unreachable errors encountered during a datagram write are retried once.
 Request retransmissions, request contexts and inactivity monitoring determine
 whether a peer is actually unavailable.
 
+DTLS sessions also report and discard DTLS records larger than the read
+buffer (`MTU`) and CoAP messages that exceed the configured `MaxMessageSize`;
+these conditions do not close the session.
+
 ## Protocol diagnostics
 
 DTLS servers and clients emit protocol diagnostics when configured with

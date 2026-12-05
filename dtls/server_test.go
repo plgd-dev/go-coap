@@ -405,6 +405,90 @@ func TestServerRejectsMalformedConfirmableWithoutClosingSession(t *testing.T) {
 	require.False(t, closed.Load())
 }
 
+func TestServerDiscardsOversizedMessagesWithoutClosingSession(t *testing.T) {
+	serverConfig, clientConfig, _, err := createDTLSConfig()
+	require.NoError(t, err)
+
+	listener, err := coapNet.NewDTLSListener("udp4", "", serverConfig)
+	require.NoError(t, err)
+	defer func() {
+		require.NoError(t, listener.Close())
+	}()
+
+	var opened atomic.Int32
+	var closed atomic.Bool
+	reported := make(chan error, 2)
+	server := dtls.NewServer(
+		options.WithMaxMessageSize(1024),
+		options.WithErrors(func(err error) { reported <- err }),
+		options.WithOnNewConn(func(conn *client.Conn) {
+			opened.Add(1)
+			conn.AddOnClose(func() { closed.Store(true) })
+		}),
+	)
+	var serverWg sync.WaitGroup
+	defer func() {
+		server.Stop()
+		serverWg.Wait()
+	}()
+	serverWg.Add(1)
+	go func() {
+		defer serverWg.Done()
+		assert.NoError(t, server.Serve(listener))
+	}()
+
+	conn, err := piondtls.Dial(
+		"udp4",
+		&net.UDPAddr{IP: []byte{127, 0, 0, 1}, Port: listener.Addr().(*net.UDPAddr).Port},
+		clientConfig,
+	)
+	require.NoError(t, err)
+	defer func() {
+		require.NoError(t, conn.Close())
+	}()
+
+	sendAndRead := func(request []byte) []byte {
+		require.NoError(t, conn.SetDeadline(time.Now().Add(time.Second)))
+		_, err := conn.Write(request)
+		require.NoError(t, err)
+		response := make([]byte, 1500)
+		n, err := conn.Read(response)
+		require.NoError(t, err)
+		return response[:n]
+	}
+	assertPingResponse := func(messageID byte) {
+		response := sendAndRead([]byte{0x40, 0x00, messageID, messageID})
+		require.Equal(t, []byte{0x70, 0x00, messageID, messageID}, response)
+	}
+	makePost := func(size int, messageID byte) []byte {
+		request := []byte{0x50, 0x02, messageID, messageID, 0xff}
+		return append(request, make([]byte, size-len(request))...)
+	}
+
+	_, err = conn.Write(makePost(int(client.DefaultMTU)+1, 0x11))
+	require.NoError(t, err)
+	assertPingResponse(0x33)
+	select {
+	case readErr := <-reported:
+		require.Contains(t, readErr.Error(), "buffer is too small")
+	case <-time.After(time.Second):
+		t.Fatal("oversized DTLS record was not reported")
+	}
+
+	_, err = conn.Write(makePost(1025, 0x22))
+	require.NoError(t, err)
+	assertPingResponse(0x44)
+	select {
+	case readErr := <-reported:
+		require.Contains(t, readErr.Error(), "max message size(1024) was exceeded 1025")
+	case <-time.After(time.Second):
+		t.Fatal("message exceeding MaxMessageSize was not reported")
+	}
+
+	require.Equal(t, int32(1), opened.Load())
+	require.False(t, closed.Load())
+}
+
 // createDTLSOptionsConfig builds DTLSServerOptions / DTLSClientOptions using
 // PKI certificates — mirrors createDTLSConfig but returns the options-based
 // wrappers instead of deprecated *piondtls.Config pointers.
