@@ -603,6 +603,76 @@ func TestServerHandshakeTimeout(t *testing.T) {
 	}
 }
 
+// TestServerReadsConnectionWhileHandlerIsBusy verifies that a session keeps
+// reading its connection while the handler is slower than the peer, and drops
+// datagrams beyond its bounded queue.
+func TestServerReadsConnectionWhileHandlerIsBusy(t *testing.T) {
+	clientSide, serverSide := net.Pipe()
+	defer func() {
+		_ = clientSide.Close()
+	}()
+
+	const requests = 1000
+	var handled atomic.Int32
+	release := make(chan struct{})
+	releaseHandler := sync.OnceFunc(func() { close(release) })
+	conHandled := make(chan struct{}, 1)
+	sd := dtls.NewServer(options.WithHandlerFunc(func(_ *responsewriter.ResponseWriter[*client.Conn], r *pool.Message) {
+		handled.Add(1)
+		<-release
+		if r.Type() == message.Confirmable {
+			select {
+			case conHandled <- struct{}{}:
+			default:
+			}
+		}
+	}))
+	var serverWg sync.WaitGroup
+	responseReaderDone := make(chan struct{})
+	defer func() {
+		releaseHandler()
+		sd.Stop()
+		serverWg.Wait()
+		<-responseReaderDone
+	}()
+	serverWg.Add(1)
+	go func() {
+		defer serverWg.Done()
+		errS := sd.Serve(newSingleConnListener(serverSide))
+		assert.NoError(t, errS)
+	}()
+	go func() {
+		defer close(responseReaderDone)
+		buf := make([]byte, 1500)
+		for {
+			if _, err := clientSide.Read(buf); err != nil {
+				return
+			}
+		}
+	}()
+
+	require.NoError(t, clientSide.SetWriteDeadline(time.Now().Add(Timeout)))
+	for mid := range requests {
+		_, err := clientSide.Write([]byte{0x50, 0x01, byte(mid >> 8), byte(mid)})
+		require.NoError(t, err, "request %v was not read", mid)
+	}
+	require.NoError(t, clientSide.SetWriteDeadline(time.Time{}))
+	releaseHandler()
+
+	require.Eventually(t, func() bool {
+		if _, err := clientSide.Write([]byte{0x40, 0x01, 0xff, 0xff}); err != nil {
+			return false
+		}
+		select {
+		case <-conHandled:
+			return true
+		case <-time.After(50 * time.Millisecond):
+			return false
+		}
+	}, Timeout, time.Millisecond)
+	require.Less(t, handled.Load(), int32(requests/2))
+}
+
 // TestServerCleanUpConnsWithOptions mirrors TestServerCleanUpConns but uses
 // the generic NewDTLSListener and Dial API.
 func TestServerCleanUpConnsWithOptions(t *testing.T) {
