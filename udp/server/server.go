@@ -438,7 +438,8 @@ func (s *Server) waitForConnReady(cc *client.Conn) error {
 	case <-ready:
 		return nil
 	case <-cc.Context().Done():
-		return errors.New("connection is closed")
+		// The caller handles closed connections like any other closed lookup.
+		return nil
 	case <-s.ctx.Done():
 		return fmt.Errorf("server was closed: %w", s.ctx.Err())
 	}

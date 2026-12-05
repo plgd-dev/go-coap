@@ -139,3 +139,56 @@ func TestGetConnOnlyChecksInactivity(t *testing.T) {
 	require.Equal(t, int32(101), monitor.checks.Load())
 	require.Equal(t, int32(1), cache.sweeps.Load())
 }
+
+func TestGetConnRecreatesConnectionClosedByOnNewConn(t *testing.T) {
+	server := New()
+	listener, err := coapNet.NewListenUDP("udp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer listener.Close()
+	remote := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 12345}
+	local := listener.LocalAddr().(*net.UDPAddr)
+	onNewConnStarted := make(chan struct{}, 2)
+	releaseOnNewConn := make(chan struct{})
+	var calls atomic.Int32
+	server.cfg.OnNewConn = func(cc *client.Conn) {
+		if calls.Add(1) > 1 {
+			return
+		}
+		onNewConnStarted <- struct{}{}
+		<-releaseOnNewConn
+		require.NoError(t, cc.Close())
+	}
+	defer server.Stop()
+
+	type result struct {
+		conn    *client.Conn
+		created bool
+		err     error
+	}
+	results := make(chan result, 2)
+	go func() {
+		conn, created, err := server.getConn(listener, remote, local, false)
+		results <- result{conn: conn, created: created, err: err}
+	}()
+	<-onNewConnStarted
+	go func() {
+		conn, created, err := server.getConn(listener, remote, local, true)
+		results <- result{conn: conn, created: created, err: err}
+	}()
+	select {
+	case got := <-results:
+		t.Fatalf("connection lookup returned before OnNewConn completed: %+v", got)
+	case <-time.After(25 * time.Millisecond):
+	}
+	close(releaseOnNewConn)
+
+	first, second := <-results, <-results
+	if first.err == nil {
+		first, second = second, first
+	}
+	require.Error(t, first.err, "connection closed by OnNewConn must not be returned")
+	require.NoError(t, second.err)
+	require.True(t, second.created, "waiting lookup should create a fresh connection")
+	require.NoError(t, second.conn.Context().Err())
+	require.Equal(t, int32(2), calls.Load())
+}

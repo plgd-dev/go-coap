@@ -104,8 +104,12 @@ type Config struct {
 	// while it remains in the server's endpoint cache.
 	// It is called while the server's connection lock is held and must not block
 	// or call back into the server. Its result does not determine the initial MID.
-	GetMID                              GetMIDFunc
-	Handler                             HandlerFunc
+	GetMID  GetMIDFunc
+	Handler HandlerFunc
+	// OnNewConn is called once for each new peer connection before any packet
+	// from that peer is processed. Lookups of the same peer, including the
+	// server's packet read loop, wait until it returns, so it must not block
+	// on traffic from the peer or call NewConn for the same peer.
 	OnNewConn                           OnNewConnFunc
 	RequestMonitor                      udpClient.RequestMonitorFunc
 	TransmissionNStart                  uint32
