@@ -239,6 +239,9 @@ type block1PositionWithoutIdentity struct {
 type block2Position struct {
 	matchingKey uint64
 	identity    blockProtectionIdentity
+	// observe marks stored notifications, the only transfers that a FETCH
+	// continuation can reach through its Observe-less matching key.
+	observe bool
 }
 
 var (
@@ -743,6 +746,20 @@ func matchesBlock2Request(sending *sendingMessage, requestKey, fetchObserveKey u
 		(isFetch && isObserveResponse(sending.Message) && sending.matchingKey == fetchObserveKey)
 }
 
+// findBlock2Transfer looks up stored responses by matching key and identity,
+// counting at most two matches. observeOnly limits it to stored notifications.
+func (b *BlockWise[C]) findBlock2Transfer(matchingKey uint64, identity blockProtectionIdentity, observeOnly bool) (uint64, int) {
+	key, matches := b.block2Transfers.find(block2Position{matchingKey: matchingKey, identity: identity, observe: true})
+	if observeOnly || matches > 1 {
+		return key, matches
+	}
+	otherKey, otherMatches := b.block2Transfers.find(block2Position{matchingKey: matchingKey, identity: identity})
+	if matches == 0 {
+		key = otherKey
+	}
+	return key, min(matches+otherMatches, 2)
+}
+
 // resolveBlock2ExchangeKey finds the Block2 transfer continued by a request with a
 // changed token. GET continuations can regenerate the representation when they cannot
 // be resolved unambiguously (RFC 7959 §2.4); methods with bodies cannot.
@@ -757,9 +774,9 @@ func (b *BlockWise[C]) resolveBlock2ExchangeKey(r *pool.Message, remoteAddr net.
 		fetchObserveKey = getRequestMatchingKeyWithObserve(r, remoteAddr, false)
 	}
 	identity := blockProtectionIdentityFor(r)
-	matchingKey, matches := b.block2Transfers.find(block2Position{matchingKey: requestKey, identity: identity})
-	if fetchObserveKey != 0 && fetchObserveKey != requestKey {
-		fetchKey, fetchMatches := b.block2Transfers.find(block2Position{matchingKey: fetchObserveKey, identity: identity})
+	matchingKey, matches := b.findBlock2Transfer(requestKey, identity, false)
+	if matches < 2 && fetchObserveKey != 0 && fetchObserveKey != requestKey {
+		fetchKey, fetchMatches := b.findBlock2Transfer(fetchObserveKey, identity, true)
 		if matches == 0 {
 			matchingKey = fetchKey
 		}
@@ -1532,7 +1549,11 @@ func (b *BlockWise[C]) startSendingMessage(w *responsewriter.ResponseWriter[C], 
 	}
 	sending.mutex.Lock()
 	if sending.matchingKey != 0 {
-		b.block2Transfers.insert(exchangeKey, sending, block2Position{matchingKey: sending.matchingKey, identity: sending.identity})
+		b.block2Transfers.insert(exchangeKey, sending, block2Position{
+			matchingKey: sending.matchingKey,
+			identity:    sending.identity,
+			observe:     isObserveResponse(sending.Message),
+		})
 	}
 	sending.mutex.Unlock()
 	return nil
