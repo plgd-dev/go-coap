@@ -101,7 +101,11 @@ func serveExpiredBlock2(server net.PacketConn, expire func(time.Time), first, la
 		}
 		response := message.Message{
 			Code: codes.Content, Type: message.Acknowledgement, MessageID: req.MessageID, Token: req.Token,
-			Options: message.Options{{ID: message.Block2, Value: encoded[:size]}}, Payload: payload,
+			Options: message.Options{
+				{ID: message.ETag, Value: []byte("version1")},
+				{ID: message.Block2, Value: encoded[:size]},
+			},
+			Payload: payload,
 		}
 		n, err = coder.DefaultCoder.Encode(response, buf)
 		if err != nil {

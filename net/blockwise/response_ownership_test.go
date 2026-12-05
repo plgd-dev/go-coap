@@ -317,3 +317,84 @@ func TestCachedOutgoingBlock2ResponseDoesNotMatchIncomingResponse(t *testing.T) 
 	require.True(t, nextCalled, "unpaired confirmable responses proceed to the caller for rejection")
 	require.False(t, matched, "a cached outgoing response is not a tracked request")
 }
+
+func TestBlock2MultiBlockResponseWithoutETagIsRejected(t *testing.T) {
+	cc := newTestClient()
+	var reported []error
+	bw := New(cc, time.Minute, func(err error) { reported = append(reported, err) }, nil)
+	remote := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5683}
+	request := cc.AcquireMessage(context.Background())
+	defer cc.ReleaseMessage(request)
+	request.SetCode(codes.GET)
+	request.SetToken(message.Token("missing-etag"))
+	require.NoError(t, request.SetPath("/resource"))
+
+	errNoResponse := errors.New("no response")
+	var responseCode codes.Code
+	received, err := bw.Do(request, SZX16, 1152, remote, func(*pool.Message) (*pool.Message, error) {
+		response := cc.AcquireMessage(context.Background())
+		defer cc.ReleaseMessage(response)
+		response.SetCode(codes.Content)
+		response.SetType(message.Confirmable)
+		response.SetToken(request.Token())
+		response.SetBody(bytes.NewReader(bytes.Repeat([]byte("a"), int(SZX16.Size()))))
+		block, err := EncodeBlockOption(SZX16, 0, true)
+		require.NoError(t, err)
+		response.SetOptionUint32(message.Block2, block)
+
+		writer := responsewriter.New(cc.AcquireMessage(context.Background()), cc)
+		defer cc.ReleaseMessage(writer.Message())
+		bw.HandleWithResult(writer, response, SZX16, 1152, remote,
+			func(*responsewriter.ResponseWriter[*testClient], *pool.Message) {
+				t.Fatal("an incomplete response must not be delivered")
+			})
+		responseCode = writer.Message().Code()
+		return nil, errNoResponse
+	})
+	require.ErrorIs(t, err, errNoResponse)
+	require.Nil(t, received)
+	require.Equal(t, codes.RequestEntityIncomplete, responseCode)
+	require.ErrorIs(t, errors.Join(reported...), ErrRequestEntityIncomplete)
+	require.Zero(t, bw.receivingMessagesCache.Length(), "rejected response must not retain partial body")
+}
+
+func TestValidateBlock2ResponseETag(t *testing.T) {
+	tests := []struct {
+		name         string
+		code         codes.Code
+		cachedETag   []byte
+		responseETag []byte
+		more         bool
+		wantErr      bool
+	}{
+		{name: "same ETag", code: codes.Content, cachedETag: []byte("version1"), responseETag: []byte("version1")},
+		{name: "changed ETag", code: codes.Content, cachedETag: []byte("version1"), responseETag: []byte("version2"), wantErr: true},
+		{name: "missing ETag", code: codes.Content, cachedETag: []byte("version1"), wantErr: true},
+		{name: "missing ETag on non-final block", code: codes.Content, cachedETag: []byte("version1"), more: true, wantErr: true},
+		{name: "no ETag in 2.05 transfer", code: codes.Content, more: true, wantErr: true},
+		{name: "no ETag in 2.04 transfer", code: codes.Changed, more: true},
+		{name: "no ETag in 4.00 transfer", code: codes.BadRequest, more: true},
+		{name: "added ETag in 2.04 transfer", code: codes.Changed, responseETag: []byte("version1"), wantErr: true},
+		{name: "changed ETag in 2.04 transfer", code: codes.Changed, cachedETag: []byte("version1"), responseETag: []byte("version2"), more: true, wantErr: true},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			response := pool.NewMessage(context.Background())
+			response.SetCode(test.code)
+			cachedResponse := pool.NewMessage(context.Background())
+			if len(test.cachedETag) > 0 {
+				cachedResponse.SetOptionBytes(message.ETag, test.cachedETag)
+			}
+			if len(test.responseETag) > 0 {
+				response.SetOptionBytes(message.ETag, test.responseETag)
+			}
+
+			err := validateBlock2ResponseETag(response, cachedResponse, test.more)
+			if test.wantErr {
+				require.ErrorIs(t, err, ErrRequestEntityIncomplete)
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+}
