@@ -3,8 +3,10 @@ package tcp
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"errors"
 	"io"
+	"net"
 	"sync"
 	"testing"
 	"time"
@@ -24,6 +26,36 @@ import (
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sync/semaphore"
 )
+
+func TestDialDoesNotModifyOptionSlice(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer listener.Close()
+
+	accepted := make(chan net.Conn, 1)
+	go func() {
+		conn, acceptErr := listener.Accept()
+		if acceptErr == nil {
+			accepted <- conn
+		}
+	}()
+
+	backing := []Option{options.WithTLS(&tls.Config{MinVersion: tls.VersionTLS12})}
+	opts := backing[:0]
+	conn, err := Dial(listener.Addr().String(), opts...)
+	require.NoError(t, err)
+	defer conn.Close()
+	defer func() {
+		select {
+		case serverConn := <-accepted:
+			require.NoError(t, serverConn.Close())
+		case <-time.After(time.Second):
+			t.Fatal("server did not accept the TCP connection")
+		}
+	}()
+
+	require.IsType(t, options.TLSOpt{}, backing[0], "Dial must not overwrite the caller's option backing array")
+}
 
 const (
 	testNameOKA      = "ok-a"

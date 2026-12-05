@@ -35,6 +35,27 @@ const (
 	testNameNotFound = "notfound"
 )
 
+func TestDialDoesNotModifyOptionSlice(t *testing.T) {
+	l, err := coapNet.NewListenUDP("udp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer func() {
+		errC := l.Close()
+		require.NoError(t, errC)
+	}()
+
+	backing := []Option{options.WithMTU(1024)}
+	opts := backing[:0]
+	cc, err := Dial(l.LocalAddr().String(), opts...)
+	require.NoError(t, err)
+	defer func() {
+		errC := cc.Close()
+		require.NoError(t, errC)
+		<-cc.Done()
+	}()
+
+	require.IsType(t, options.MTUOpt{}, backing[0], "Dial must not overwrite the caller's option backing array")
+}
+
 func TestConnGet(t *testing.T) {
 	type args struct {
 		path string
