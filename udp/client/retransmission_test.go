@@ -517,10 +517,13 @@ func TestMidElementRepeatedRetransmissionFailuresAreBounded(t *testing.T) {
 }
 
 type inactivityMonitorRecorder struct {
-	checks int
+	checks   int
+	notifies int
 }
 
-func (m *inactivityMonitorRecorder) Notify() {}
+func (m *inactivityMonitorRecorder) Notify() {
+	m.notifies++
+}
 
 func (m *inactivityMonitorRecorder) CheckInactivity(time.Time, *Conn) {
 	m.checks++
@@ -528,7 +531,14 @@ func (m *inactivityMonitorRecorder) CheckInactivity(time.Time, *Conn) {
 
 func TestInactivityDeferredWhileConfirmableMessagesPending(t *testing.T) {
 	monitor := &inactivityMonitorRecorder{}
-	cc := Conn{midHandlerContainer: coapSync.NewMap[int32, *midElement]()}
+	cc := Conn{
+		midHandlerContainer: coapSync.NewMap[int32, *midElement](),
+		transmission: &Transmission{
+			acknowledgeTimeout:      atomic.NewDuration(2 * time.Second),
+			acknowledgeRandomFactor: atomic.NewFloat64(1.5),
+			maxRetransmit:           atomic.NewUint32(4),
+		},
+	}
 	wrapped := DeferInactivityWhileConfirmableMessagesPending(monitor)
 
 	cc.midHandlerContainer.Store(1, &midElement{})
@@ -538,6 +548,85 @@ func TestInactivityDeferredWhileConfirmableMessagesPending(t *testing.T) {
 	cc.midHandlerContainer.Delete(1)
 	wrapped.CheckInactivity(time.Now(), &cc)
 	require.Equal(t, 1, monitor.checks)
+}
+
+func TestInactivityDeferralEndsForSilentPeer(t *testing.T) {
+	monitor := &inactivityMonitorRecorder{}
+	cc := Conn{
+		midHandlerContainer: coapSync.NewMap[int32, *midElement](),
+		transmission: &Transmission{
+			acknowledgeTimeout:      atomic.NewDuration(2 * time.Second),
+			acknowledgeRandomFactor: atomic.NewFloat64(1.5),
+			maxRetransmit:           atomic.NewUint32(4),
+		},
+	}
+	maxTransmitWait := cc.transmission.maxTransmitWait()
+	require.Equal(t, 93*time.Second, maxTransmitWait)
+	wrapped := DeferInactivityWhileConfirmableMessagesPending(monitor)
+
+	start := time.Now()
+	now := start
+	for mid := int32(1); now.Sub(start) < maxTransmitWait; mid++ {
+		cc.midHandlerContainer.Store(mid, &midElement{})
+		cc.midHandlerContainer.Delete(mid - 1)
+		wrapped.CheckInactivity(now, &cc)
+		now = now.Add(4 * time.Second)
+	}
+	require.Zero(t, monitor.checks)
+	wrapped.CheckInactivity(now, &cc)
+	require.Equal(t, 1, monitor.checks)
+
+	wrapped.Notify()
+	require.Equal(t, 1, monitor.notifies)
+	wrapped.CheckInactivity(now, &cc)
+	wrapped.CheckInactivity(now.Add(maxTransmitWait-time.Nanosecond), &cc)
+	require.Equal(t, 1, monitor.checks)
+	now = now.Add(maxTransmitWait)
+	wrapped.CheckInactivity(now, &cc)
+	require.Equal(t, 2, monitor.checks)
+
+	cc.midHandlerContainer.Range(func(mid int32, _ *midElement) bool {
+		cc.midHandlerContainer.Delete(mid)
+		return true
+	})
+	wrapped.CheckInactivity(now, &cc)
+	require.Equal(t, 3, monitor.checks)
+	cc.midHandlerContainer.Store(1, &midElement{})
+	wrapped.CheckInactivity(now, &cc)
+	wrapped.CheckInactivity(now.Add(maxTransmitWait-time.Nanosecond), &cc)
+	require.Equal(t, 3, monitor.checks)
+	wrapped.CheckInactivity(now.Add(maxTransmitWait), &cc)
+	require.Equal(t, 4, monitor.checks)
+}
+
+func TestTransmissionMaxTransmitWait(t *testing.T) {
+	tests := []struct {
+		name               string
+		acknowledgeTimeout time.Duration
+		randomFactor       float64
+		maxRetransmit      uint32
+		want               time.Duration
+	}{
+		{name: "defaults", acknowledgeTimeout: 2 * time.Second, randomFactor: 1.5, maxRetransmit: 4, want: 93 * time.Second},
+		{name: "no retransmission", acknowledgeTimeout: 2 * time.Second, randomFactor: 1.5, maxRetransmit: 0, want: 3 * time.Second},
+		{name: "no timeout", acknowledgeTimeout: 0, randomFactor: 1.5, maxRetransmit: 4, want: 0},
+		{name: "no random factor", acknowledgeTimeout: 2 * time.Second, randomFactor: 1, maxRetransmit: 4, want: 62 * time.Second},
+		{name: "invalid random factor", acknowledgeTimeout: 2 * time.Second, randomFactor: math.NaN(), maxRetransmit: 4, want: 62 * time.Second},
+		{name: "infinite random factor", acknowledgeTimeout: 2 * time.Second, randomFactor: math.Inf(1), maxRetransmit: 4, want: 62 * time.Second},
+		{name: "timeout limit", acknowledgeTimeout: time.Duration(math.MaxInt64), randomFactor: 2, maxRetransmit: 4, want: time.Duration(math.MaxInt64)},
+		{name: "retransmit limit", acknowledgeTimeout: 2 * time.Second, randomFactor: 1.5, maxRetransmit: math.MaxUint32, want: time.Duration(math.MaxInt64)},
+		{name: "duration limit", acknowledgeTimeout: 2 * time.Second, randomFactor: 1.5, maxRetransmit: 40, want: time.Duration(math.MaxInt64)},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			transmission := Transmission{
+				acknowledgeTimeout:      atomic.NewDuration(tt.acknowledgeTimeout),
+				acknowledgeRandomFactor: atomic.NewFloat64(tt.randomFactor),
+				maxRetransmit:           atomic.NewUint32(tt.maxRetransmit),
+			}
+			require.Equal(t, tt.want, transmission.maxTransmitWait())
+		})
+	}
 }
 
 func TestTransmissionNextAcknowledgeTimeoutRandomFactor(t *testing.T) {
