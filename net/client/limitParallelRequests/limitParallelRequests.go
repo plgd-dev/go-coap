@@ -412,8 +412,11 @@ func validateTokenlessObserve(req *pool.Message) error {
 	}
 	options := req.Options()
 	first, last, err := options.Find(message.Observe)
-	if err != nil {
+	if errors.Is(err, message.ErrOptionNotFound) {
 		return nil
+	}
+	if err != nil {
+		return ErrTokenlessObserve
 	}
 	if last-first != 1 || len(options[first].Value) > 3 {
 		return ErrTokenlessObserve
