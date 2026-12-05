@@ -124,6 +124,54 @@ func TestQBlock2RegistrationRequestPreservesObserveAndToken(t *testing.T) {
 	require.Equal(t, message.Token("observe"), part.Token())
 }
 
+func TestQBlock2AssemblyBudgetIncludesBlockOverhead(t *testing.T) {
+	bytesBefore := qRetainedBytes.Load()
+	client := newTestClient()
+	engine := New(client, nil)
+	defer engine.CloseQBlockTransfers()
+
+	payload := []byte("sixteen bytes!!")
+	require.Len(t, payload, 15)
+	payload = append(payload, '!')
+	cost := qBlockCost(payload)
+	receiver := q2BodyReceiver[*testClient]{
+		b:        engine,
+		assembly: mustNewAssembly(t, SZX16, 32),
+	}
+
+	precharged := qEngineMaxBytes - cost + 1
+	require.True(t, engine.qReserveBytes(precharged))
+	response := pool.NewMessage(context.Background())
+	response.SetBody(bytes.NewReader(payload))
+	_, _, err := receiver.add(response, 0, true)
+	require.ErrorIs(t, err, ErrQBlockTooLarge, "payload must not fit without its per-block overhead")
+	require.Zero(t, receiver.retainedBytes)
+	require.Empty(t, receiver.assembly.blocks)
+	engine.qReleaseBytes(precharged)
+
+	complete, duplicate, err := receiver.add(response, 0, true)
+	require.NoError(t, err)
+	require.False(t, complete)
+	require.False(t, duplicate)
+	_, duplicate, err = receiver.add(response, 0, true)
+	require.NoError(t, err)
+	require.True(t, duplicate)
+	require.Equal(t, cost, receiver.retainedBytes)
+	require.Equal(t, bytesBefore+cost, qRetainedBytes.Load())
+
+	engine.qReleaseBytes(receiver.retainedBytes)
+	receiver.retainedBytes = 0
+	client.ReleaseMessage(response)
+	require.Equal(t, bytesBefore, qRetainedBytes.Load())
+}
+
+func mustNewAssembly(t *testing.T, szx SZX, bodySize int64) *Assembly {
+	t.Helper()
+	assembly, err := NewAssembly(szx, bodySize, DefaultMaxBodySize, MaxTrackedBlocks)
+	require.NoError(t, err)
+	return assembly
+}
+
 func TestQBlock2FetchRecoveryPreservesSelectorBody(t *testing.T) {
 	client := newTestClient()
 	engine := New(client, nil)

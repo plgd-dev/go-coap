@@ -6,13 +6,14 @@ import (
 )
 
 // Each engine shares one quota across Q1 receivers, Q2 senders, client bodies,
-// and observations: at most 1/8 of process bytes and 1/64 of process slots.
-// The byte quota still permits a complete 16 MiB representation.
+// and observations. These connection-level limits are also charged to the
+// process-wide ceilings.
 const (
-	qProcessMaxBytes     = 256 << 20
-	qProcessMaxTransfers = 8192
-	qEngineMaxBytes      = 32 << 20
-	qEngineMaxTransfers  = 128
+	qProcessMaxBytes           = 256 << 20
+	qProcessMaxTransfers       = 8192
+	qEngineMaxBytes            = 40 << 20
+	qEngineMaxTransfers        = 128
+	qBlockOverhead       int64 = 96
 )
 
 // These process-wide ceilings also bound aggregate retention across server
@@ -21,6 +22,10 @@ var (
 	qRetainedBytes     atomic.Int64
 	qRetainedTransfers atomic.Int64
 )
+
+func qBlockCost(payload []byte) int64 {
+	return int64(len(payload)) + qBlockOverhead
+}
 
 func qReserve(counter *atomic.Int64, amount, limit int64) bool {
 	if amount < 0 {

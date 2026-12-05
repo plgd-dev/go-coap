@@ -97,7 +97,7 @@ func TestQBlockCombinedBudgetLifecycle(t *testing.T) {
 	_, duplicate, err := b.addQ1PayloadLocked("incoming", transfer, transfer.assembly, p, make([]byte, 16))
 	require.NoError(t, err)
 	require.True(t, duplicate)
-	require.Equal(t, int64(16), b.qRetainedBytes.Load())
+	require.Equal(t, qBlockCost(make([]byte, 16)), b.qRetainedBytes.Load())
 
 	response := pool.NewMessage(context.Background())
 	response.SetBody(bytes.NewReader([]byte{1}))
@@ -161,6 +161,9 @@ func TestQBlockBudgetPreservesMaximumBody(t *testing.T) {
 	for _, key := range []string{"first", "second"} {
 		require.NoError(t, b.cacheQBlock2Response(context.Background(), key, "", response, message.NonConfirmable))
 	}
+	require.Equal(t, int64(2*q1DefaultMaxBodySize), b.qRetainedBytes.Load())
+	response.SetBody(bytes.NewReader(make([]byte, qEngineMaxBytes-2*q1DefaultMaxBodySize)))
+	require.NoError(t, b.cacheQBlock2Response(context.Background(), "third", "", response, message.NonConfirmable))
 	require.Equal(t, int64(qEngineMaxBytes), b.qRetainedBytes.Load())
 	response.SetBody(bytes.NewReader([]byte{1}))
 	require.ErrorIs(t, b.cacheQBlock2Response(context.Background(), "overflow", "", response, message.NonConfirmable), ErrQBlockTooLarge)
@@ -208,8 +211,8 @@ func TestQBlockOSCOREReceiveLimitsAndRetransmission(t *testing.T) {
 	require.True(t, duplicate)
 	require.Len(t, b.q1Receivers, 1)
 	require.Len(t, transfer.assembly.blocks, 1)
-	require.Equal(t, int64(len(payload)), transfer.bytes)
-	require.Equal(t, bytesBefore+int64(len(payload)), qRetainedBytes.Load())
+	require.Equal(t, qBlockCost(payload), transfer.bytes)
+	require.Equal(t, bytesBefore+qBlockCost(payload), qRetainedBytes.Load())
 	require.Equal(t, transfersBefore+1, qRetainedTransfers.Load())
 
 	maxBody := New(newTestClient(), nil)

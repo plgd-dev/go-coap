@@ -351,11 +351,12 @@ func (b *Engine[C]) handleQBlock1(
 func (b *Engine[C]) addQ1PayloadLocked(key string, transfer *q1ReceiveTransfer, assembly *Assembly,
 	p q1Parameters, payload []byte,
 ) (bool, bool, error) {
-	if !b.qReserveBytes(int64(len(payload))) {
+	cost := qBlockCost(payload)
+	if !b.qReserveBytes(cost) {
 		return false, false, ErrQBlockTooLarge
 	}
-	b.q1ReceiveBytes += int64(len(payload))
-	transfer.bytes += int64(len(payload))
+	b.q1ReceiveBytes += cost
+	transfer.bytes += cost
 	firstMissingBefore, _ := assembly.FirstMissing()
 	complete, duplicate, err := assembly.Add(p.num, p.more, payload)
 	if !duplicate && err == nil {
@@ -365,9 +366,9 @@ func (b *Engine[C]) addQ1PayloadLocked(key string, transfer *q1ReceiveTransfer, 
 		}
 	}
 	if duplicate || err != nil {
-		b.q1ReceiveBytes -= int64(len(payload))
-		transfer.bytes -= int64(len(payload))
-		b.qReleaseBytes(int64(len(payload)))
+		b.q1ReceiveBytes -= cost
+		transfer.bytes -= cost
+		b.qReleaseBytes(cost)
 	}
 	if err != nil {
 		delete(b.q1Receivers, key)
