@@ -166,8 +166,9 @@ func (r *Message) Reset() {
 	if cap(r.bufferMarshal) > 1024 {
 		r.bufferMarshal = make([]byte, 256)
 	}
-	// A response may retain a body reader or option slice backed by this buffer.
-	r.bufferUnmarshal = make([]byte, 256)
+	// A response may retain a body reader or option slice backed by this buffer,
+	// so drop it; UnmarshalWithDecoder allocates a fresh one when needed.
+	r.bufferUnmarshal = nil
 	r.isModified = false
 }
 
