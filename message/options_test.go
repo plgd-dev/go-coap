@@ -284,6 +284,20 @@ func TestPathRejectsSlashInSegment(t *testing.T) {
 	require.ErrorIs(t, err, ErrInvalidEncoding)
 }
 
+func TestPathRejectsDotSegments(t *testing.T) {
+	for _, segment := range []string{".", ".."} {
+		t.Run(segment, func(t *testing.T) {
+			options := Options{{ID: URIPath, Value: []byte(segment)}}
+			_, err := options.Path()
+			require.ErrorIs(t, err, ErrInvalidEncoding)
+
+			options = Options{{ID: LocationPath, Value: []byte(segment)}}
+			_, err = options.LocationPath()
+			require.ErrorIs(t, err, ErrInvalidEncoding)
+		})
+	}
+}
+
 func TestSetLocationPath(t *testing.T) {
 	options := make(Options, 0, 10)
 	options, _, err := options.SetLocationPath(make([]byte, 32), "/light/2")

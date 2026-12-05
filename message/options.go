@@ -109,10 +109,13 @@ func (options Options) path(buf []byte, id OptionID) (int, error) {
 	var needed int
 	for i := firstIdx; i < lastIdx; i++ {
 		// A '/' inside a segment would be indistinguishable from a segment separator once joined.
-		if bytes.IndexByte(options[i].Value, '/') >= 0 {
+		value := options[i].Value
+		if bytes.IndexByte(value, '/') >= 0 ||
+			len(value) == 1 && value[0] == '.' ||
+			len(value) == 2 && value[0] == '.' && value[1] == '.' {
 			return -1, ErrInvalidEncoding
 		}
-		needed += len(options[i].Value)
+		needed += len(value)
 		needed++
 	}
 
@@ -129,9 +132,8 @@ func (options Options) path(buf []byte, id OptionID) (int, error) {
 	return needed, nil
 }
 
-// Path joins URIPath options by '/' to the buf.
-//
-// Returns number of used buf bytes or error when occurs.
+// Path returns URIPath options joined by '/'. Invalid UTF-8, slash-containing
+// segments, and dot segments return ErrInvalidEncoding.
 func (options Options) Path() (string, error) {
 	buf := make([]byte, 32)
 	m, err := options.path(buf, URIPath)
@@ -149,9 +151,8 @@ func (options Options) Path() (string, error) {
 	return string(buf), nil
 }
 
-// LocationPath joins Location-Path options by '/' to the buf.
-//
-// Returns number of used buf bytes or error when occurs.
+// LocationPath returns Location-Path options joined by '/'. Slash-containing
+// segments and dot segments return ErrInvalidEncoding.
 func (options Options) LocationPath() (string, error) {
 	buf := make([]byte, 32)
 	m, err := options.path(buf, LocationPath)
