@@ -420,10 +420,9 @@ func getRequestMatchingKeyForOptions(code codes.Code, options message.Options, r
 }
 
 func getRequestExchangeMatchingKey(r *pool.Message, remoteAddr net.Addr) uint64 {
-	// Block1 exchange state is scoped by the authenticated OSCORE identity.
-	// Partial IV belongs to an individual message and is not part of that
-	// identity, while Sender/Recipient ID and ID Context remain transfer keys.
-	base := getRequestKeyForOptions(r.Code(), r.Options(), remoteAddr, true, false)
+	// Block continuations omit Observe. Partial IV belongs to an individual
+	// message, while Sender/Recipient ID and ID Context remain transfer keys.
+	base := getRequestKeyForOptions(r.Code(), r.Options(), remoteAddr, false, false)
 	return scopeExchangeKeyToIdentity(base, blockProtectionIdentityFor(r))
 }
 
@@ -494,7 +493,7 @@ func getSendingMatchForOptions(code codes.Code, options message.Options, respons
 		return sendingMatch{identity: identity}
 	}
 	matchKey := getRequestMatchingKeyForOptions(code, options, remoteAddr, true)
-	if (requestCode == codes.GET || requestCode == codes.FETCH) && isObserveResponse(response) {
+	if isBodyMethod(requestCode) || (requestCode == codes.GET && isObserveResponse(response)) {
 		// Block2 continuation requests omit Observe; key notifications the same
 		// way so a changed-token continuation finds its response.
 		matchKey = getRequestMatchingKeyForOptions(code, options, remoteAddr, false)
