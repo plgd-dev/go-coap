@@ -175,3 +175,13 @@ func FuzzDecode(f *testing.F) {
 		_, _ = DefaultCoder.Decode(input_data, &msg)
 	})
 }
+
+func TestGetHeaderRejectsOversizedLength(t *testing.T) {
+	lenNib, ext, err := getHeader(messageMaxLen - 1)
+	require.NoError(t, err)
+	require.Equal(t, uint8(15), lenNib)
+	require.Equal(t, uint32(messageMaxLen-1-MessageLength15Base), binary.BigEndian.Uint32(ext))
+
+	_, _, err = getHeader(messageMaxLen)
+	require.ErrorIs(t, err, ErrMessageTooLong)
+}
