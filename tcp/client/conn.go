@@ -984,6 +984,9 @@ func (cc *Conn) ProcessReceivedMessageWithHandler(req *pool.Message, handler Han
 		}
 	}
 	var err error
+	// The handler may replace the response with a message from another
+	// connection. Only this connection's context may interrupt its write.
+	w.Message().SetContext(cc.Context())
 	if cc.oscoreProcessor != nil && !hasRequestBinding &&
 		w.Message().Code() >= codes.GET && w.Message().Code() <= codes.IPATCH {
 		err = cc.writeMessage(w.Message())

@@ -2148,6 +2148,9 @@ func (cc *Conn) processHandlerResponse(
 			return
 		}
 	}
+	// The handler may replace the response with a message from another
+	// connection. Only this connection's context may interrupt its write.
+	w.Message().SetContext(cc.Context())
 	cc.upsertControlInformation(w.Message())
 	if errW := cc.writeHandlerResponseForCode(req.code, w.Message(), afterWrite); errW != nil {
 		cc.closeConnection()
