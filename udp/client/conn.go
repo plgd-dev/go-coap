@@ -76,6 +76,10 @@ func (m pendingConfirmableInactivityMonitor) CheckInactivity(now time.Time, cc *
 // message with a Reset message (RFC 7252 section 4.2).
 var ErrMessageReset = errors.New("message rejected by peer with Reset")
 
+// ErrReceivedMessageQueueFull is returned when a non-blocking receive queue
+// enqueue cannot accept a message.
+var ErrReceivedMessageQueueFull = errors.New("received message queue is full")
+
 // MalformedMessageError contains best-effort CoAP header metadata extracted
 // during decode failure. HasHeader indicates whether Type and MessageID are
 // valid and can be used by callers for protocol-level decisions.
@@ -2348,6 +2352,17 @@ func qBlockCanUseUnknownCriticalOption(req *pool.Message) bool {
 }
 
 func (cc *Conn) Process(cm *coapNet.ControlMessage, datagram []byte) error {
+	return cc.process(cm, datagram, false)
+}
+
+// ProcessNonBlocking processes a datagram without blocking when the received
+// message queue is full. In that case the message is dropped and
+// ErrReceivedMessageQueueFull is returned.
+func (cc *Conn) ProcessNonBlocking(cm *coapNet.ControlMessage, datagram []byte) error {
+	return cc.process(cm, datagram, true)
+}
+
+func (cc *Conn) process(cm *coapNet.ControlMessage, datagram []byte, nonBlocking bool) error {
 	if cc.oscoreOuterBlockwiseErr != nil {
 		return cc.oscoreOuterBlockwiseErr
 	}
@@ -2375,6 +2390,13 @@ func (cc *Conn) Process(cm *coapNet.ControlMessage, datagram []byte) error {
 		cc.ReleaseMessage(req)
 		return nil
 	}
+	if nonBlocking && cc.receivedMessageQueueFull() {
+		// Drop before OSCORE replay and response state, message ID handlers or
+		// pending message records are updated, so that a retransmission of the
+		// dropped message is processed as new once the queue drains.
+		cc.ReleaseMessage(req)
+		return ErrReceivedMessageQueueFull
+	}
 	if cc.processIncomingOSCOREMessage(req, datagram) {
 		return nil
 	}
@@ -2390,10 +2412,20 @@ func (cc *Conn) Process(cm *coapNet.ControlMessage, datagram []byte) error {
 		cc.ReleaseMessage(req)
 		return nil
 	}
-	return cc.enqueueIncomingRequest(req)
+	return cc.enqueueIncomingRequest(req, nonBlocking)
 }
 
-func (cc *Conn) enqueueIncomingRequest(req *pool.Message) error {
+// receivedMessageQueueFull reports whether a non-blocking enqueue would fail.
+// The connection's receive path is the only producer of the queue, so a queue
+// with free capacity cannot become full before the message is enqueued. An
+// unbuffered queue is never reported as full; its non-blocking enqueue
+// depends on the reader being ready.
+func (cc *Conn) receivedMessageQueueFull() bool {
+	queue := cc.receivedMessageReader.C()
+	return cap(queue) > 0 && len(queue) >= cap(queue)
+}
+
+func (cc *Conn) enqueueIncomingRequest(req *pool.Message, nonBlocking bool) error {
 	if hasQBlock(req) {
 		cc.qBlockPeerProgress()
 	}
@@ -2415,6 +2447,19 @@ func (cc *Conn) enqueueIncomingRequest(req *pool.Message) error {
 		}
 	}
 	reqMessageID, sequence := req.MessageID(), req.Sequence()
+	if nonBlocking {
+		select {
+		case cc.receivedMessageReader.C() <- req:
+		case <-cc.Context().Done():
+			cc.deletePendingMessage(reqMessageID, sequence)
+			cc.ReleaseMessage(req)
+		default:
+			cc.deletePendingMessage(reqMessageID, sequence)
+			cc.ReleaseMessage(req)
+			return ErrReceivedMessageQueueFull
+		}
+		return nil
+	}
 	select {
 	case cc.receivedMessageReader.C() <- req:
 	case <-cc.Context().Done():

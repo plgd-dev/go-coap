@@ -27,6 +27,7 @@ import (
 	"github.com/plgd-dev/go-coap/v3/options"
 	"github.com/plgd-dev/go-coap/v3/udp"
 	"github.com/plgd-dev/go-coap/v3/udp/client"
+	udpServer "github.com/plgd-dev/go-coap/v3/udp/server"
 	"github.com/stretchr/testify/require"
 )
 
@@ -435,9 +436,10 @@ func startQGoServer(t *testing.T, secure bool, szx blockwise.SZX, payload []byte
 }
 
 type qGoServerOptions struct {
-	mtu       uint16
-	blockwise options.QBlockwiseConfig
-	path      string
+	mtu                      uint16
+	blockwise                options.QBlockwiseConfig
+	path                     string
+	receivedMessageQueueSize int
 }
 
 func startQGoServerWithMTU(t *testing.T, secure bool, szx blockwise.SZX, payload []byte, counts *qWireCounts, calls *atomic.Int32, config qGoServerOptions) string {
@@ -497,11 +499,18 @@ func startQGoServerWithMTU(t *testing.T, secure bool, szx blockwise.SZX, payload
 	}
 	l, err := coapNet.NewListenUDP("udp4", "127.0.0.1:0")
 	require.NoError(t, err)
-	s := udp.NewServer(options.WithMux(router),
+	serverOptions := []udpServer.Option{
+		options.WithMux(router),
 		options.WithMTU(config.mtu),
 		options.WithBlockwise(true, szx, 30*time.Second),
-		options.WithQBlockwise(options.QBlockwiseAuto), options.WithQBlockwiseConfig(config.blockwise), options.WithRequestMonitor(counts.monitor),
-	)
+		options.WithQBlockwise(options.QBlockwiseAuto),
+		options.WithQBlockwiseConfig(config.blockwise),
+		options.WithRequestMonitor(counts.monitor),
+	}
+	if config.receivedMessageQueueSize > 0 {
+		serverOptions = append(serverOptions, options.WithReceivedMessageQueueSize(config.receivedMessageQueueSize))
+	}
+	s := udp.NewServer(serverOptions...)
 	go func() { served <- s.Serve(l) }()
 	t.Cleanup(func() {
 		s.Stop()
