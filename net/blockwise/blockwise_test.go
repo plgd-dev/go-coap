@@ -771,6 +771,43 @@ func TestReceivingMessagesCacheIsBounded(t *testing.T) {
 	require.Len(t, bw.receivingMessagesCache.LoadAndDeleteAll(), 1)
 }
 
+func TestSendingMessagesCacheIsBounded(t *testing.T) {
+	var gotErr error
+	bw := New(newTestClient(), time.Hour, func(err error) { gotErr = err }, nil)
+	bw.SetSendingMessagesCacheMaxEntries(1)
+	defer func() {
+		for _, element := range bw.sendingMessagesCache.LoadAndDeleteAll() {
+			bw.cc.ReleaseMessage(element.Data().Message)
+		}
+	}()
+	ctx := context.Background()
+
+	handleRequest := func(token message.Token) *responsewriter.ResponseWriter[*testClient] {
+		req := bw.cc.AcquireMessage(ctx)
+		req.SetCode(codes.GET)
+		req.SetToken(token)
+		w := responsewriter.New(bw.cc.AcquireMessage(ctx), bw.cc)
+		bw.Handle(w, req, SZX16, uint32(2*SZX16.Size()), nil, func(w *responsewriter.ResponseWriter[*testClient], _ *pool.Message) {
+			w.Message().SetCode(codes.Content)
+			w.Message().SetBody(bytes.NewReader(make([]byte, int(2*SZX16.Size()))))
+		})
+		bw.cc.ReleaseMessage(req)
+		return w
+	}
+
+	first := handleRequest(message.Token{0x01})
+	defer bw.cc.ReleaseMessage(first.Message())
+	require.Equal(t, codes.Content, first.Message().Code())
+	require.Equal(t, 1, bw.sendingMessagesCache.Length())
+
+	gotErr = nil
+	second := handleRequest(message.Token{0x02})
+	defer bw.cc.ReleaseMessage(second.Message())
+	require.Equal(t, codes.ServiceUnavailable, second.Message().Code())
+	require.ErrorIs(t, gotErr, errSendingMessagesCacheFull)
+	require.Equal(t, 1, bw.sendingMessagesCache.Length())
+}
+
 func TestReceivingMessagesCacheConcurrentLimit(t *testing.T) {
 	for _, limit := range []int{0, 1, 8} {
 		t.Run(fmt.Sprint(limit), func(t *testing.T) {

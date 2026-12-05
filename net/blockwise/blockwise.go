@@ -54,6 +54,7 @@ const (
 	// szxMask last 3bits represents SZX (SZX)
 	szxMask                                 = 0x7
 	DefaultReceivingMessagesCacheMaxEntries = 4096
+	DefaultSendingMessagesCacheMaxEntries   = 4096
 )
 
 // SZX enum representation for the size of the block: https://tools.ietf.org/html/rfc7959#section-2.2
@@ -135,6 +136,7 @@ type BlockWise[C Client] struct {
 	receivingMessagesCache           *cache.Cache[uint64, *messageGuard]
 	receivingMessagesCacheMaxEntries *atomic.Int64
 	sendingMessagesCache             *cache.Cache[uint64, *sendingMessage]
+	sendingMessagesCacheMaxEntries   *atomic.Int64
 	errors                           func(error)
 	getSentRequestFromOutside        func(token message.Token) (*pool.Message, bool)
 	expiration                       time.Duration
@@ -220,6 +222,7 @@ type messageGuard struct {
 
 var (
 	errReceivingMessagesCacheFull = errors.New("receiving messages cache is full")
+	errSendingMessagesCacheFull   = errors.New("sending messages cache is full")
 	errNoPairedRequest            = errors.New("cannot request body without paired request")
 	errBlock2PeerEndpointMismatch = errors.New("block2 response peer endpoint does not match request")
 )
@@ -260,6 +263,7 @@ func New[C Client](
 		receivingMessagesCache:           cache.NewCache[uint64, *messageGuard](),
 		receivingMessagesCacheMaxEntries: atomic.NewInt64(DefaultReceivingMessagesCacheMaxEntries),
 		sendingMessagesCache:             cache.NewCache[uint64, *sendingMessage](),
+		sendingMessagesCacheMaxEntries:   atomic.NewInt64(DefaultSendingMessagesCacheMaxEntries),
 		errors:                           errors,
 		getSentRequestFromOutside:        getSentRequestFromOutside,
 		expiration:                       expiration,
@@ -284,6 +288,24 @@ func (b *BlockWise[C]) debugf(format string, args ...any) {
 func (b *BlockWise[C]) SetReceivingMessagesCacheMaxEntries(maxEntries int) {
 	b.receivingMessagesCacheMaxEntries.Store(int64(max(maxEntries, 0)))
 	b.qblock.SetReceivingMessagesCacheMaxEntries(maxEntries)
+}
+
+// SetSendingMessagesCacheMaxEntries sets the maximum number of in-flight
+// outgoing block-wise messages per BlockWise instance. Value 0 means unlimited.
+func (b *BlockWise[C]) SetSendingMessagesCacheMaxEntries(maxEntries int) {
+	b.sendingMessagesCacheMaxEntries.Store(int64(max(maxEntries, 0)))
+}
+
+func (b *BlockWise[C]) loadOrStoreSendingMessage(exchangeKey uint64, sending *sendingMessage, validUntil time.Time) (*cache.Element[*sendingMessage], bool, error) {
+	element, loaded, err := b.sendingMessagesCache.LoadOrStoreWithLimit(
+		exchangeKey,
+		cache.NewElement(sending, validUntil, nil),
+		int(b.sendingMessagesCacheMaxEntries.Load()),
+	)
+	if errors.Is(err, cache.ErrCacheFull) {
+		return nil, false, errSendingMessagesCacheFull
+	}
+	return element, loaded, err
 }
 
 func bufferSize(szx SZX, maxMessageSize uint32) int64 {
@@ -334,7 +356,11 @@ func (b *BlockWise[C]) Do(r *pool.Message, maxSzx SZX, maxMessageSize uint32, re
 		sending.peerEndpoint = remoteAddr.String()
 	}
 	sending.mutex.Lock()
-	_, loaded := b.sendingMessagesCache.LoadOrStore(exchangeKey, cache.NewElement(sending, expire, nil))
+	_, loaded, err := b.loadOrStoreSendingMessage(exchangeKey, sending, expire)
+	if err != nil {
+		sending.mutex.Unlock()
+		return nil, err
+	}
 	if loaded {
 		sending.mutex.Unlock()
 		if len(r.Token()) == 0 {
@@ -1122,7 +1148,7 @@ func (b *BlockWise[C]) handleIncomingMessage(
 
 func (b *BlockWise[C]) handleReceiveError(w *responsewriter.ResponseWriter[C], r receivedMessageSnapshot, err error) {
 	switch {
-	case errors.Is(err, errReceivingMessagesCacheFull):
+	case errors.Is(err, errReceivingMessagesCacheFull), errors.Is(err, errSendingMessagesCacheFull):
 		b.sendServiceUnavailable(w, r.token)
 	case errors.Is(err, ErrRequestEntityTooLarge) && r.hasBlock1:
 		b.sendEntityTooLarge(w, r.token)
@@ -1396,7 +1422,11 @@ func (b *BlockWise[C]) startSendingMessage(w *responsewriter.ResponseWriter[C], 
 	sending.requestCode = match.code
 	sending.endpoint = match.endpoint
 	sending.identity = match.identity
-	el, loaded := b.sendingMessagesCache.LoadOrStore(exchangeKey, cache.NewElement(sending, expire, nil))
+	el, loaded, err := b.loadOrStoreSendingMessage(exchangeKey, sending, expire)
+	if err != nil {
+		b.cc.ReleaseMessage(originalSendingMessage)
+		return err
+	}
 	if loaded {
 		defer b.cc.ReleaseMessage(originalSendingMessage)
 		existing := el.Data()
@@ -1483,8 +1513,13 @@ func (b *BlockWise[C]) handleObserveResponse(sentRequest *pool.Message, remoteAd
 	if remoteAddr != nil {
 		sending.peerEndpoint = remoteAddr.String()
 	}
-	_, loaded := b.sendingMessagesCache.LoadOrStore(token.Hash(), cache.NewElement(sending, validUntil, nil))
+	_, loaded, err := b.loadOrStoreSendingMessage(token.Hash(), sending, validUntil)
+	if err != nil {
+		b.cc.ReleaseMessage(bwSentRequest)
+		return nil, time.Time{}, err
+	}
 	if loaded {
+		b.cc.ReleaseMessage(bwSentRequest)
 		return nil, time.Time{}, errors.New("cannot process message: message with token already exist")
 	}
 	return token, validUntil, nil

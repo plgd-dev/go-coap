@@ -238,6 +238,7 @@ func (s *Server) createConn(connection *coapNet.Conn, inactivityMonitor udpClien
 				},
 			)
 			bw.SetReceivingMessagesCacheMaxEntries(s.cfg.BlockwiseReceivingMessagesCacheMaxEntries)
+			bw.SetSendingMessagesCacheMaxEntries(s.cfg.BlockwiseSendingMessagesCacheMaxEntries)
 			return bw
 		}
 	}
