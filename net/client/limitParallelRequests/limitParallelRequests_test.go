@@ -184,12 +184,12 @@ func TestLimitParallelRequestsCanceledWaitingRequestKeepsEndpointLimit(t *testin
 		return nil, errors.New("request completed")
 	}
 	c := New(100, 1, do, func(*pool.Message, func(*pool.Message)) (Observation, error) {
-		return nil, nil
+		return nil, errors.New("not implemented")
 	})
 	first := newReq(context.Background(), t)
 	key := hash(first.Options())
 	var wg sync.WaitGroup
-	var cancelWaiters []context.CancelFunc
+	cancelWaiters := make([]context.CancelFunc, 0, 4)
 	defer func() {
 		for _, cancel := range cancelWaiters {
 			cancel()
@@ -224,7 +224,7 @@ func TestLimitParallelRequestsCanceledWaitingRequestKeepsEndpointLimit(t *testin
 	run(liveWaiter)
 	require.Eventually(t, func() bool { return queueLength() == 1 }, time.Second, time.Millisecond)
 
-	var canceledWaiters []chan struct{}
+	canceledWaiters := make([]chan struct{}, 0, 4)
 	for range 4 {
 		ctx, cancel := context.WithCancel(context.Background())
 		cancelWaiters = append(cancelWaiters, cancel)
