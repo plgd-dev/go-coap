@@ -307,6 +307,41 @@ func TestPathRejectsDotSegments(t *testing.T) {
 	}
 }
 
+func TestSetPathResolvesDotSegments(t *testing.T) {
+	tests := []struct {
+		path     string
+		segments []string
+	}{
+		{path: "/a/b/c/./../../g", segments: []string{"a", "g"}},
+		{path: "/fw/../key", segments: []string{"key"}},
+		{path: "fw/./cfg", segments: []string{"fw", "cfg"}},
+		{path: "/../../psk", segments: []string{"psk"}},
+		{path: "/a/..", segments: nil},
+		{path: "..", segments: nil},
+		{path: "/a/.../b", segments: []string{"a", "...", "b"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.path, func(t *testing.T) {
+			for _, id := range []OptionID{URIPath, LocationPath} {
+				options := Options{{ID: id, Value: []byte("old")}}
+				var err error
+				if id == LocationPath {
+					options, _, err = options.SetLocationPath(make([]byte, 32), tt.path)
+				} else {
+					options, _, err = options.SetPath(make([]byte, 32), tt.path)
+				}
+				require.NoError(t, err)
+				var segments []string
+				for _, o := range options {
+					require.Equal(t, id, o.ID)
+					segments = append(segments, string(o.Value))
+				}
+				require.Equal(t, tt.segments, segments)
+			}
+		})
+	}
+}
+
 func TestSetLocationPath(t *testing.T) {
 	options := make(Options, 0, 10)
 	options, _, err := options.SetLocationPath(make([]byte, 32), "/light/2")

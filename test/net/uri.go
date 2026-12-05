@@ -63,6 +63,13 @@ func RandomValidURLString(n, maxSegmentLen int) string {
 		}
 		b[index] = '/'
 	}
+	// "." and ".." segments are resolved by SetPath and rejected by Path
+	// (RFC 7252, Section 5.10.1), so they must not be generated
+	for i := 1; i < n; i++ {
+		if b[i] == '.' && (i+1 == n || b[i+1] == '/' || b[i+1] == '.' && (i+2 == n || b[i+2] == '/')) && b[i-1] == '/' {
+			b[i] = 'a'
+		}
+	}
 	return string(b)
 }
 
