@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/pion/dtls/v3"
+	"github.com/plgd-dev/go-coap/v3/internal/handshake"
 	"github.com/plgd-dev/go-coap/v3/internal/requestnotsent"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -410,6 +411,73 @@ func (c *canceledHandshakeDTLSConn) HandshakeContext(ctx context.Context) error 
 	}
 	<-ctx.Done()
 	return ctx.Err()
+}
+
+type deadlineHandshakeConn struct {
+	net.Conn
+	deadline chan time.Time
+}
+
+func (c *deadlineHandshakeConn) HandshakeContext(ctx context.Context) error {
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return errors.New("handshake context has no deadline")
+	}
+	c.deadline <- deadline
+	return nil
+}
+
+func TestHandshakeUsesDefaultTimeout(t *testing.T) {
+	raw, peer := net.Pipe()
+	defer peer.Close()
+	underlying := &deadlineHandshakeConn{Conn: raw, deadline: make(chan time.Time, 1)}
+	conn := NewConn(underlying)
+	defer conn.Close()
+
+	start := time.Now()
+	require.NoError(t, conn.handshake(context.Background()))
+	deadline := <-underlying.deadline
+	require.WithinDuration(t, start.Add(handshake.DefaultTimeout), deadline, time.Second)
+}
+
+func TestHandshakeWaitRespectsCallerContext(t *testing.T) {
+	raw, peer := net.Pipe()
+	defer peer.Close()
+	underlying := &canceledHandshakeDTLSConn{Conn: raw, started: make(chan struct{})}
+	conn := NewDTLSClientConn(underlying, nil)
+	defer conn.Close()
+
+	handshakeCtx, cancelHandshake := context.WithCancel(context.Background())
+	defer cancelHandshake()
+	handshakeDone := make(chan error, 1)
+	go func() {
+		handshakeDone <- conn.handshake(handshakeCtx)
+	}()
+	select {
+	case <-underlying.started:
+	case <-time.After(time.Second):
+		t.Fatal("handshake did not start")
+	}
+
+	waitCtx, cancelWait := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancelWait()
+	start := time.Now()
+	err := conn.handshake(waitCtx)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.Less(t, time.Since(start), time.Second)
+	select {
+	case <-handshakeDone:
+		t.Fatal("the shared handshake ended before its context was canceled")
+	default:
+	}
+
+	cancelHandshake()
+	select {
+	case err = <-handshakeDone:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-time.After(time.Second):
+		t.Fatal("handshake did not return after cancellation")
+	}
 }
 
 func TestDTLSClientCanceledHandshakeClosesConnection(t *testing.T) {
