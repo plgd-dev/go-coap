@@ -11,6 +11,7 @@ var (
 	ErrOptionTruncated              = errors.New("option truncated")
 	ErrOptionUnexpectedExtendMarker = errors.New("option unexpected extend marker")
 	ErrOptionsTooSmall              = errors.New("too small options buffer")
+	ErrTooManyOptions               = errors.New("too many options")
 	ErrInvalidEncoding              = errors.New("invalid encoding")
 	ErrOptionNotFound               = errors.New("option not found")
 	ErrOptionDuplicate              = errors.New("duplicated option")

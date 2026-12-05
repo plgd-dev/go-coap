@@ -8,6 +8,11 @@ See the [simple server](../../examples/simple/server/main.go) and
 TCP and TLS clients and servers accept `options.WithDebug` for API consistency,
 but currently ignore it and do not emit protocol diagnostics.
 
+## Incoming option limits
+
+The shared message decoder accepts at most 1,024 options per message on TCP,
+TLS, UDP, and DTLS. Messages exceeding this limit are rejected as malformed.
+
 ## Server handshake limits
 
 TCP-TLS servers allow at most 1,024 concurrent handshakes by default, with a
