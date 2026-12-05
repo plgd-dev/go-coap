@@ -2,6 +2,7 @@ package blockwise
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"net"
 	"testing"
@@ -10,6 +11,7 @@ import (
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
+	coapNet "github.com/plgd-dev/go-coap/v3/net"
 	"github.com/plgd-dev/go-coap/v3/net/oscore"
 	"github.com/plgd-dev/go-coap/v3/net/responsewriter"
 	"github.com/stretchr/testify/assert"
@@ -19,14 +21,16 @@ import (
 const testBlock1Size = 1024
 
 type block1Receiver struct {
-	t          *testing.T
-	cc         *testClient
-	bw         *BlockWise[*testClient]
-	token      message.Token
-	remote     net.Addr
-	delivered  [][]byte
-	protected  []bool
-	identities []oscore.RequestInfo
+	t               *testing.T
+	cc              *testClient
+	bw              *BlockWise[*testClient]
+	token           message.Token
+	remote          net.Addr
+	delivered       [][]byte
+	protected       []bool
+	identities      []oscore.RequestInfo
+	contexts        []context.Context
+	controlMessages []*coapNet.ControlMessage
 }
 
 func newBlock1Receiver(t *testing.T, expiration time.Duration) *block1Receiver {
@@ -77,11 +81,25 @@ func (b *block1Receiver) sendPayloadWithPath(num int64, more bool, payload []byt
 }
 
 func (b *block1Receiver) sendPayloadWithPathAndOSCORE(num int64, more bool, payload []byte, path string, protected bool, size1 ...uint32) block1Response {
-	req := b.cc.AcquireMessage(b.t.Context())
+	return b.sendPayloadWithMetadata(num, more, payload, path, protected, b.t.Context(), nil, size1...)
+}
+
+func (b *block1Receiver) sendPayloadWithMetadata(
+	num int64,
+	more bool,
+	payload []byte,
+	path string,
+	protected bool,
+	ctx context.Context,
+	controlMessage *coapNet.ControlMessage,
+	size1 ...uint32,
+) block1Response {
+	req := b.cc.AcquireMessage(ctx)
 	defer b.cc.ReleaseMessage(req)
 	req.SetCode(codes.PUT)
 	req.SetToken(b.token)
 	req.SetType(message.Confirmable)
+	req.SetControlMessage(controlMessage)
 	if protected {
 		req.SetOptionBytes(message.OSCORE, []byte{0})
 	}
@@ -102,6 +120,8 @@ func (b *block1Receiver) sendPayloadWithPathAndOSCORE(num int64, more bool, payl
 		body, errR := r.ReadBody()
 		require.NoError(b.t, errR)
 		b.delivered = append(b.delivered, body)
+		b.contexts = append(b.contexts, r.Context())
+		b.controlMessages = append(b.controlMessages, r.ControlMessage())
 		require.NoError(b.t, w.SetResponse(codes.Changed, message.TextPlain, nil))
 	})
 	respSize1, _ := w.Message().GetOptionUint32(message.Size1)
@@ -961,6 +981,28 @@ func (b *block1Receiver) post(token message.Token, block1, block2 *uint32, paylo
 // Block1 and Block2): a large POST request is uploaded with Block1, the large
 // response is returned with Block2 and the client changes the token for every
 // request, as libcoap does.
+func TestBlockWiseReceiveBlock1UsesFinalRequestMetadata(t *testing.T) {
+	type contextKey struct{}
+	r := newBlock1Receiver(t, time.Minute)
+	firstContext := context.WithValue(context.Background(), contextKey{}, "first")
+	finalContext := context.WithValue(context.Background(), contextKey{}, "final")
+	firstControl := &coapNet.ControlMessage{IfIndex: 1}
+	finalControl := &coapNet.ControlMessage{IfIndex: 2}
+
+	first := r.sendPayloadWithMetadata(
+		0, true, bytes.Repeat([]byte{0}, testBlock1Size), "", false, firstContext, firstControl,
+	)
+	require.Equal(t, codes.Continue, first.code)
+	final := r.sendPayloadWithMetadata(
+		1, false, bytes.Repeat([]byte{1}, testBlock1Size), "", false, finalContext, finalControl,
+	)
+	require.Equal(t, codes.Changed, final.code)
+	require.Len(t, r.contexts, 1)
+	require.Equal(t, "final", r.contexts[0].Value(contextKey{}))
+	require.Len(t, r.controlMessages, 1)
+	require.Same(t, finalControl, r.controlMessages[0])
+}
+
 func TestBlockWiseReceivePostBlock1ThenBlock2(t *testing.T) {
 	const requestBlocks = 3
 	const responseSize = 2*testBlock1Size + 100

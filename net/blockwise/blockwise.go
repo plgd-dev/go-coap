@@ -211,6 +211,8 @@ type messageGuard struct {
 
 	*pool.Message
 	*semaphore.Weighted
+	// waitCtx stays stable when the message context is replaced by a later block.
+	waitCtx context.Context
 	// matchingKey (RFC 9175 §3.3) and received are read without the semaphore,
 	// so a token-changed continuation never waits for another transfer.
 	matchingKey uint64
@@ -238,6 +240,7 @@ func newRequestGuard(request *pool.Message, matchingKey, sendingKey uint64, iden
 	return &messageGuard{
 		Message:     request,
 		Weighted:    semaphore.NewWeighted(1),
+		waitCtx:     request.Context(),
 		matchingKey: matchingKey,
 		identity:    identity,
 		sendingKey:  sendingKey,
@@ -1609,7 +1612,7 @@ func copyToPayloadFromOffset(r *pool.Message, payloadFile *memfile.File, offset 
 }
 
 func acquireMessageGuard(mg *messageGuard) error {
-	if err := mg.Acquire(mg.Context(), 1); err != nil {
+	if err := mg.Acquire(mg.waitCtx, 1); err != nil {
 		return fmt.Errorf("processReceivedMessage: cannot lock message: %w", err)
 	}
 	return nil
@@ -2051,6 +2054,8 @@ func (b *BlockWise[C]) appendReceivedBlock(w *responsewriter.ResponseWriter[C], 
 	cachedReceivedMessage.Remove(block.blockType)
 	cachedReceivedMessage.Remove(block.sizeType)
 	cachedReceivedMessage.SetType(r.Type())
+	cachedReceivedMessage.SetContext(r.Context())
+	cachedReceivedMessage.SetControlMessage(r.ControlMessage())
 	if !bytes.Equal(cachedReceivedMessage.Token(), block.token) {
 		b.sendingMessagesCache.Delete(receivedMessageSendingKey(block.exchangeKey, block.sendingKey))
 	}
