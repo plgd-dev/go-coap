@@ -142,6 +142,29 @@ func (h *Handler[C]) debugf(format string, args ...any) {
 	}
 }
 
+func addFetchObservationRequestTag(req *pool.Message) (bool, error) {
+	if req.Code() != codes.FETCH || req.HasOption(message.RequestTag) {
+		return false, nil
+	}
+	requestTag, err := message.GetToken()
+	if err != nil {
+		return false, fmt.Errorf("cannot generate Request-Tag for FETCH observation: %w", err)
+	}
+	if setErr := req.SetRequestTag(requestTag); setErr != nil {
+		return false, fmt.Errorf("cannot set Request-Tag for FETCH observation: %w", setErr)
+	}
+	return true, nil
+}
+
+func removeGeneratedFetchObservationRequestTag(req *pool.Message, generated bool) {
+	if generated {
+		req.Remove(message.RequestTag)
+	}
+}
+
+// NewObservation registers an observation. FETCH requests without a
+// Request-Tag receive a unique tag so blockwise continuations stay scoped to
+// the original selector.
 func (h *Handler[C]) NewObservation(req *pool.Message, observeFunc func(req *pool.Message)) (*Observation[C], error) {
 	observe, err := req.Observe()
 	if err != nil {
@@ -154,6 +177,11 @@ func (h *Handler[C]) NewObservation(req *pool.Message, observeFunc func(req *poo
 	if len(token) == 0 {
 		return nil, errors.New("empty token")
 	}
+	addRequestTag, err := addFetchObservationRequestTag(req)
+	if err != nil {
+		return nil, err
+	}
+	defer removeGeneratedFetchObservationRequestTag(req, addRequestTag)
 	options, err := req.Options().Clone()
 	if err != nil {
 		return nil, fmt.Errorf("cannot clone options: %w", err)
