@@ -58,6 +58,68 @@ func waitForNoPendingMessages(t *testing.T, cc *Conn) {
 	require.Eventually(t, func() bool { return pendingMessageCount(cc) == 0 }, time.Second, time.Millisecond)
 }
 
+func TestMessageCacheEvictsOldestAtCapacity(t *testing.T) {
+	messageCache := newMessageCacheWithLimit(2)
+	store := func(key string, code codes.Code) {
+		msg := pool.NewMessage(context.Background())
+		msg.SetType(message.Confirmable)
+		msg.SetMessageID(42)
+		msg.SetCode(code)
+		require.NoError(t, messageCache.Store(key, msg))
+	}
+	load := func(key string) (*pool.Message, bool) {
+		msg := pool.NewMessage(context.Background())
+		hit, err := messageCache.Load(key, msg)
+		require.NoError(t, err)
+		return msg, hit
+	}
+
+	store("oldest", codes.Content)
+	store("newer", codes.Content)
+	base := time.Now().Add(time.Hour)
+	messageCache.c.Load("oldest").ValidUntil.Store(base)
+	messageCache.c.Load("newer").ValidUntil.Store(base.Add(time.Second))
+	store("newer", codes.NotFound)
+	_, hit := load("oldest")
+	require.True(t, hit)
+	newer, hit := load("newer")
+	require.True(t, hit)
+	require.Equal(t, codes.Content, newer.Code())
+
+	store("newest", codes.NotFound)
+
+	_, hit = load("oldest")
+	require.False(t, hit)
+	_, hit = load("newer")
+	require.True(t, hit)
+	newest, hit := load("newest")
+	require.True(t, hit)
+	require.Equal(t, codes.NotFound, newest.Code())
+	require.Equal(t, 2, messageCache.c.Length())
+}
+
+func TestMessageCacheLimitFromConfig(t *testing.T) {
+	for _, test := range []struct {
+		name       string
+		configured uint32
+		expected   uint32
+	}{
+		{name: "default", configured: 0, expected: DefaultResponseMessageCacheMaxEntries},
+		{name: "custom", configured: 7, expected: 7},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			session := newRecordingSession()
+			defer func() { require.NoError(t, session.Close()) }()
+			cfg := DefaultConfig
+			cfg.ResponseMessageCacheMaxEntries = test.configured
+			cc := NewConnWithOpts(session, &cfg)
+			messageCache, ok := cc.responseMsgCache.(*messageCache)
+			require.True(t, ok)
+			require.Equal(t, test.expected, messageCache.maxEntries)
+		})
+	}
+}
+
 func TestPeerMessageIDMatchesOutgoingID(t *testing.T) {
 	session := newRecordingSession()
 	defer func() { require.NoError(t, session.Close()) }()
