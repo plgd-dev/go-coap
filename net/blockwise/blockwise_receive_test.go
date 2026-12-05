@@ -758,6 +758,19 @@ func TestBlockWiseReceiveOversizedFirstBlockDoesNotSweepCache(t *testing.T) {
 	require.Equal(t, 1, r.bw.receivingMessagesCache.Length())
 }
 
+func TestBlockWiseReceiveNonFullFirstBlockDoesNotSweepCache(t *testing.T) {
+	r := newBlock1Receiver(t, time.Minute)
+	const expiredKey = uint64(0xdead)
+	r.bw.SetReceivingMessagesCacheMaxEntries(1)
+	r.bw.receivingMessagesCache.Store(expiredKey, cache.NewElement[*messageGuard](nil, time.Now().Add(-time.Second), nil))
+
+	resp := r.sendPayload(0, true, make([]byte, testBlock1Size/2))
+	require.Equal(t, codes.RequestEntityIncomplete, resp.code)
+	_, expiredEntryStillPresent := r.bw.receivingMessagesCache.Map.Load(expiredKey)
+	require.True(t, expiredEntryStillPresent, "rejecting the first block must not sweep the full cache")
+	require.Equal(t, 1, r.bw.receivingMessagesCache.Length())
+}
+
 func TestBlockWiseReceiveMaxBodySizeSingleBlock(t *testing.T) {
 	const limit = testBlock1Size / 2
 	tests := []struct {

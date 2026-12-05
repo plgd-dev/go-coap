@@ -1874,6 +1874,12 @@ func (b *BlockWise[C]) handleUncachedReceivedBlock(
 		if tooLarge, err := b.rejectTooLarge(w, r, block.blockType, block.token, 0); tooLarge || err != nil {
 			return true, err
 		}
+		// Refuse a malformed first block before it can allocate a cache entry.
+		if block.more {
+			if err := checkFullBlock(r, block.reqSzx); err != nil {
+				return true, err
+			}
+		}
 	}
 	forward, err := forwardUncachedBlock(sentRequest, block)
 	if err != nil {
