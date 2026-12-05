@@ -1837,7 +1837,9 @@ func (b *BlockWise[C]) processReceivedBlock(w *responsewriter.ResponseWriter[C],
 		}
 		return false, errNoPairedRequest
 	}
-	if isObserveResponse(r) && (sentRequest == nil || sentRequest.Code() != codes.FETCH) {
+	// RFC 7959 §2.6: a notification carries only the first block; later blocks
+	// answer continuation requests even when the server repeats Observe in them.
+	if isObserveResponse(r) && block.num == 0 {
 		token, deadline, err := b.handleObserveResponse(sentRequest, block.remoteAddr)
 		if err != nil {
 			return matchedRequest, fmt.Errorf("cannot process message: %w", err)

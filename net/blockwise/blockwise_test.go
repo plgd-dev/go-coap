@@ -367,13 +367,15 @@ func TestBlockWiseFetchObserveDoKeepsObservationToken(t *testing.T) {
 				return response, nil
 			}
 			req = clientResponse.Message()
+			// RFC 7252 §5.3.1: the observation token stays in use, so continuations need their own.
+			require.NotEqual(t, token, req.Token(), "Block2 continuation must not reuse the observation token")
 		}
 	}
 
 	got, err := sender.Do(req, SZX128, 1024, remote, do)
 	require.NoError(t, err)
 	defer sender.cc.ReleaseMessage(got)
-	require.Equal(t, token, got.Token(), "FETCH Observe response must preserve the observation token")
+	require.Equal(t, token, got.Token(), "reassembled FETCH Observe notification must carry the observation token")
 	require.Equal(t, codes.Content, got.Code())
 	body, err := got.ReadBody()
 	require.NoError(t, err)
