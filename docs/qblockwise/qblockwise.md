@@ -173,9 +173,14 @@ replayed by a continuation.
 
 Experimental limits are 16 MiB and 65,536 blocks per body, with separate
 per-peer and process-wide body, transfer, and token budgets. A connection has
-a combined 32 MiB retained-body budget and 128 transfer/observation slots across
+a combined 32 MiB retained-body budget and 128 transfer slots across
 both directions; process-wide limits are 256 MiB and 8,192 slots. Failed
-reservations roll back both counters. Q transfer state
+reservations roll back both counters. Observe registrations are counted apart
+from transfers, 128 per connection and 8,192 per process, so idle subscriptions
+cannot take the slots other peers need for bodies. A registration ends when it
+is cancelled, reset, replaced, ended by a terminal notification, or when a
+Confirmable notification times out after its last retransmission (RFC 7641
+section 4.5). Q transfer state
 uses its own recovery/retention lifetime, not the legacy `WithBlockwise`
 timeout. Congestion and recovery defaults can be customized as described above.
 Proxy and tokenless Q operations are unsupported. Reliable-transport Q is

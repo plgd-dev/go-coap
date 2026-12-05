@@ -33,21 +33,38 @@ func qObservationKey(token message.Token, remote net.Addr) string {
 func (b *Engine[C]) CancelQBlockObservation(token message.Token, remote net.Addr) {
 	b.q2SendMu.Lock()
 	key := qObservationKey(token, remote)
-	observation := b.qObservations[key]
-	if observation != nil {
-		delete(b.qObservations, key)
-		b.rememberQCancellationLocked(key)
-		qReleaseObservation()
-		if transfer := b.q2Senders[observation.key]; transfer != nil {
-			delete(b.q2Senders, observation.key)
-			b.q2SendBytes -= transfer.size
-			b.qReleaseBytes(transfer.size)
-			b.qReleaseTransfer()
-			b.cc.ReleaseMessage(transfer.message)
-		}
-		if transport, ok := any(b.cc).(Transport); ok {
-			transport.CancelQBlock("q2:" + observation.key)
-		}
+	if observation := b.qObservations[key]; observation != nil {
+		b.cancelQObservationLocked(key, observation)
+	}
+	b.q2SendMu.Unlock()
+}
+
+func (b *Engine[C]) cancelQObservationLocked(key string, observation *qObservation) {
+	delete(b.qObservations, key)
+	b.rememberQCancellationLocked(key)
+	qReleaseObservation()
+	if transfer := b.q2Senders[observation.key]; transfer != nil {
+		delete(b.q2Senders, observation.key)
+		b.q2SendBytes -= transfer.size
+		b.qReleaseBytes(transfer.size)
+		b.qReleaseTransfer()
+		b.cc.ReleaseMessage(transfer.message)
+	}
+	if transport, ok := any(b.cc).(Transport); ok {
+		transport.CancelQBlock("q2:" + observation.key)
+	}
+}
+
+// retireUnacknowledgedQObservation removes a registration whose Confirmable
+// notification timed out after its last retransmission (RFC 7641 section 4.5).
+// A failure caused by the application's own context leaves it registered.
+func (b *Engine[C]) retireUnacknowledgedQObservation(ctx context.Context, generation *qObservation, mode message.Type, err error) {
+	if mode != message.Confirmable || ctx.Err() != nil || !errors.Is(err, context.DeadlineExceeded) {
+		return
+	}
+	b.q2SendMu.Lock()
+	if b.qObservations[generation.registrationKey] == generation {
+		b.cancelQObservationLocked(generation.registrationKey, generation)
 	}
 	b.q2SendMu.Unlock()
 }
@@ -135,8 +152,12 @@ func (b *Engine[C]) WriteNotification(response *pool.Message, remote net.Addr) (
 	first.SetType(mode)
 	err = transport.SendQBlock(first)
 	b.cc.ReleaseMessage(first)
-	if err != nil || count == 1 {
+	if err != nil {
+		b.retireUnacknowledgedQObservation(response.Context(), generation, mode, err)
 		return true, err
+	}
+	if count == 1 {
+		return true, nil
 	}
 	nums, deadline := b.firstNotificationSet(key, mode, count)
 	return true, b.scheduleQ2Set(response.Context(), &q2SetJob[C]{
