@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"sync"
 	"testing"
 	"time"
@@ -941,4 +942,40 @@ func TestDialConnectRefused(t *testing.T) {
 		piondtls.WithCipherSuites(piondtls.TLS_PSK_WITH_AES_128_CCM_8),
 	))
 	require.Error(t, err)
+}
+
+func TestClientGetHonorsContextDuringSilentHandshake(t *testing.T) {
+	silentPeer, err := net.ListenPacket("udp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer silentPeer.Close()
+
+	cc, err := dtls.Dial(silentPeer.LocalAddr().String(), dtls.NewDTLSClientOptions(
+		piondtls.WithPSK(func([]byte) ([]byte, error) { return []byte{0x01}, nil }),
+		piondtls.WithPSKIdentityHint([]byte("test")),
+		piondtls.WithCipherSuites(piondtls.TLS_PSK_WITH_AES_128_CCM_8),
+	))
+	require.NoError(t, err)
+	defer cc.Close()
+
+	require.NoError(t, silentPeer.SetReadDeadline(time.Now().Add(time.Second)))
+	packet := make([]byte, 2048)
+	_, _, err = silentPeer.ReadFrom(packet)
+	require.NoError(t, err, "client did not start its DTLS handshake")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	result := make(chan error, 1)
+	go func() {
+		_, getErr := cc.Get(ctx, "/")
+		result <- getErr
+	}()
+
+	select {
+	case err = <-result:
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+	case <-time.After(time.Second):
+		_ = cc.Close()
+		<-result
+		t.Fatal("Get did not honor its context while the DTLS handshake was pending")
+	}
 }

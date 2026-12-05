@@ -7,21 +7,27 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"sync"
 	"time"
 
 	"github.com/pion/dtls/v3"
+	"github.com/plgd-dev/go-coap/v3/internal/handshake"
 	"github.com/plgd-dev/go-coap/v3/internal/requestnotsent"
 	"github.com/plgd-dev/go-coap/v3/internal/writecontext"
 	"github.com/plgd-dev/go-coap/v3/pkg/sync/atomic"
 )
 
-// Conn is a network connection that provides Read/Write with context.
+// Conn is a network connection that provides Read/Write with context. Lazy TLS
+// and DTLS handshakes run once with the default handshake timeout.
 //
 // Multiple goroutines may invoke methods on a Conn simultaneously.
 type Conn struct {
 	connection       net.Conn
 	closed           atomic.Bool
 	handshakeContext func(ctx context.Context) error
+	handshakeMu      sync.Mutex
+	handshakeDone    chan struct{}
+	handshakeErr     error
 	onError          func(error)
 	writeGate        chan struct{}
 	dtlsDatagram     bool
@@ -102,18 +108,39 @@ func (c *Conn) Close() error {
 }
 
 func (c *Conn) handshake(ctx context.Context) error {
-	if c.handshakeContext != nil {
-		err := c.handshakeContext(ctx)
-		if err == nil {
-			return nil
-		}
-		errC := c.Close()
-		if errC == nil {
-			return err
-		}
-		return fmt.Errorf("%v", []error{err, errC})
+	if c.handshakeContext == nil {
+		return nil
 	}
-	return nil
+
+	c.handshakeMu.Lock()
+	if done := c.handshakeDone; done != nil {
+		c.handshakeMu.Unlock()
+		select {
+		case <-done:
+			return c.handshakeErr
+		case <-ctx.Done():
+			return writecontext.Error(ctx)
+		}
+	}
+	done := make(chan struct{})
+	c.handshakeDone = done
+	c.handshakeMu.Unlock()
+
+	handshakeCtx, cancel := context.WithTimeout(ctx, handshake.DefaultTimeout)
+	err := c.handshakeContext(handshakeCtx)
+	cancel()
+	if err != nil {
+		errC := c.Close()
+		if errC != nil {
+			err = fmt.Errorf("%v", []error{err, errC})
+		}
+	}
+
+	c.handshakeMu.Lock()
+	c.handshakeErr = err
+	close(done)
+	c.handshakeMu.Unlock()
+	return err
 }
 
 // WriteWithContext writes data with context. A failure after any bytes have
