@@ -717,7 +717,8 @@ func (b *Engine[C]) cacheQBlock2NotificationWithExistingBody(ctx context.Context
 		return nil, ErrQBlockTooLarge
 	}
 
-	// Keep the old transfer stable while its quota is credited to the replacement.
+	// Reserve only the growth over the old body; its quota is credited to the
+	// replacement once the copy is committed.
 	b.q2SendMu.Lock()
 	if closedErr := qClosedError(b.q2Closed); closedErr != nil {
 		b.q2SendMu.Unlock()
@@ -737,16 +738,25 @@ func (b *Engine[C]) cacheQBlock2NotificationWithExistingBody(ctx context.Context
 		b.q2SendMu.Unlock()
 		return nil, ErrQBlockTooLarge
 	}
+	b.q2SendMu.Unlock()
+
+	// Read the application body without holding q2SendMu.
 	stored, err := b.snapshotQ2Body(ctx, response, size)
 	if err != nil {
 		b.qReleaseBytes(reservedBytes)
-		b.q2SendMu.Unlock()
 		return nil, err
 	}
 	etag, _ := stored.GetOptionBytes(message.ETag)
 	response.SetOptionBytes(message.ETag, etag)
 	stored.SetType(mode)
 
+	b.q2SendMu.Lock()
+	if err = b.validateQNotificationReplacementLocked(key, generation, old); err != nil {
+		b.q2SendMu.Unlock()
+		b.qReleaseBytes(reservedBytes)
+		b.cc.ReleaseMessage(stored)
+		return nil, err
+	}
 	old.replaced = true
 	b.cancelQ2JobLocked(key)
 	delete(b.q2Senders, key)
@@ -765,6 +775,22 @@ func (b *Engine[C]) cacheQBlock2NotificationWithExistingBody(ctx context.Context
 	b.finishQNotificationLocked(generation, transfer, response.HasOption(message.Observe))
 	b.q2SendMu.Unlock()
 	return transfer, nil
+}
+
+// validateQNotificationReplacementLocked reports whether old can still lend its
+// quota to a replacement copied while q2SendMu was released.
+func (b *Engine[C]) validateQNotificationReplacementLocked(key string, generation *qObservation, old *q2SendTransfer) error {
+	if err := qClosedError(b.q2Closed); err != nil {
+		return err
+	}
+	if err := b.validateQNotificationLocked(generation); err != nil {
+		return err
+	}
+	if b.q2Senders[key] != old {
+		// The old body was released or replaced meanwhile, so its quota is gone.
+		return ErrQBlockTooLarge
+	}
+	return nil
 }
 
 func (b *Engine[C]) newQ2SendTransfer(response, stored *pool.Message, size int64, identity string, mode message.Type,

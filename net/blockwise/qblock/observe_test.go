@@ -303,8 +303,9 @@ func TestQBlockAssemblyRetainedPayloadBudget(t *testing.T) {
 	}
 }
 
-func qTestRegisteredObservation(t *testing.T, engine *Engine[*qTestTransport], token string) *qObservation {
+func qTestRegisteredObservation(t *testing.T, engine *Engine[*qTestTransport]) *qObservation {
 	t.Helper()
+	const token = "observe"
 	request := pool.NewMessage(context.Background())
 	request.SetCode(codes.GET)
 	request.SetType(message.Confirmable)
@@ -335,7 +336,7 @@ func TestQBlockNotificationSlotLifecycle(t *testing.T) {
 	engine := New(transport, nil)
 	defer engine.CloseQBlockTransfers()
 
-	generation := qTestRegisteredObservation(t, engine, "observe")
+	generation := qTestRegisteredObservation(t, engine)
 	firstSequence := uint32(1)
 	handled, err := engine.WriteNotification(qTestNotification(&firstSequence, 10), nil)
 	require.NoError(t, err)
@@ -374,7 +375,7 @@ func TestQBlockNotificationSlotLifecycle(t *testing.T) {
 	require.Equal(t, bytesBefore, qRetainedBytes.Load())
 	require.Equal(t, transfersBefore, qRetainedTransfers.Load())
 
-	generation = qTestRegisteredObservation(t, engine, "observe")
+	generation = qTestRegisteredObservation(t, engine)
 	handled, err = engine.WriteNotification(qTestNotification(&firstSequence, 10), nil)
 	require.NoError(t, err)
 	require.True(t, handled)
@@ -399,7 +400,7 @@ func TestQBlockNotificationReplacementSurvivesFullBudgets(t *testing.T) {
 	transport := &qTestTransport{testClient: newTestClient(), jobs: make(map[string]qBlockTestJob)}
 	engine := New(transport, nil)
 	defer engine.CloseQBlockTransfers()
-	generation := qTestRegisteredObservation(t, engine, "observe")
+	generation := qTestRegisteredObservation(t, engine)
 	sequence := uint32(1)
 	handled, err := engine.WriteNotification(qTestNotification(&sequence, 10), nil)
 	require.NoError(t, err)
@@ -446,6 +447,65 @@ func TestQBlockNotificationReplacementSurvivesFullBudgets(t *testing.T) {
 	require.Equal(t, bytesBefore+5, qRetainedBytes.Load())
 	require.Equal(t, transfersBefore+1, qRetainedTransfers.Load())
 	engine.CloseQBlockTransfers()
+	require.Equal(t, bytesBefore, qRetainedBytes.Load())
+	require.Equal(t, transfersBefore, qRetainedTransfers.Load())
+}
+
+type qCancelingReader struct {
+	*bytes.Reader
+	onRead func()
+}
+
+func (r *qCancelingReader) Read(p []byte) (int, error) {
+	if r.onRead != nil {
+		onRead := r.onRead
+		r.onRead = nil
+		onRead()
+	}
+	return r.Reader.Read(p)
+}
+
+func TestQBlockNotificationReplacementReadsBodyWithoutLock(t *testing.T) {
+	bytesBefore, transfersBefore := qRetainedBytes.Load(), qRetainedTransfers.Load()
+	transport := &qTestTransport{testClient: newTestClient(), jobs: make(map[string]qBlockTestJob)}
+	engine := New(transport, nil)
+	defer engine.CloseQBlockTransfers()
+	qTestRegisteredObservation(t, engine)
+	sequence := uint32(1)
+	handled, err := engine.WriteNotification(qTestNotification(&sequence, 10), nil)
+	require.NoError(t, err)
+	require.True(t, handled)
+
+	processBytes := int64(qProcessMaxBytes) - qRetainedBytes.Load()
+	engineBytes := int64(qEngineMaxBytes) - engine.qRetainedBytes.Load()
+	qRetainedBytes.Add(processBytes)
+	engine.qRetainedBytes.Add(engineBytes)
+	func() {
+		defer qRetainedBytes.Add(-processBytes)
+		defer engine.qRetainedBytes.Add(-engineBytes)
+
+		nextSequence := uint32(2)
+		response := qTestNotification(&nextSequence, 10)
+		response.SetBody(&qCancelingReader{
+			Reader: bytes.NewReader(bytes.Repeat([]byte{2}, 10)),
+			onRead: func() { engine.CancelQBlockObservation([]byte("observe"), nil) },
+		})
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			handled, err = engine.WriteNotification(response, nil)
+		}()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			require.FailNow(t, "the body reader must not run under the Q-Block2 sender lock")
+		}
+		require.True(t, handled)
+		require.ErrorIs(t, err, context.Canceled)
+		require.Empty(t, engine.q2Senders)
+		require.Zero(t, engine.q2SendBytes)
+	}()
+
 	require.Equal(t, bytesBefore, qRetainedBytes.Load())
 	require.Equal(t, transfersBefore, qRetainedTransfers.Load())
 }
