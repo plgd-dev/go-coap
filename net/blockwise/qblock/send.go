@@ -286,6 +286,13 @@ func (b *Engine[C]) loadQ2Response(w *responsewriter.ResponseWriter[C], request 
 	if w.Message().Body() == nil {
 		w.Message().SetBody(bytes.NewReader(nil))
 	}
+	response, single, err := b.singleQBlock2Response(request, w.Message(), ctx.szx)
+	if err != nil {
+		return nil, err
+	}
+	if single {
+		return response, nil
+	}
 	if cacheErr := b.cacheQBlock2ResponseForRequest(request.Context(), ctx.key, ctx.identity,
 		w.Message(), request.Type(), request.MessageID()); cacheErr != nil {
 		return nil, cacheErr
@@ -296,6 +303,49 @@ func (b *Engine[C]) loadQ2Response(w *responsewriter.ResponseWriter[C], request 
 		}
 	}
 	return b.buildQBlock2Response(request.Context(), ctx.key, request.Token(), ctx.szx, ctx.num)
+}
+
+func (b *Engine[C]) singleQBlock2Response(request, response *pool.Message, szx SZX) (*pool.Message, bool, error) {
+	size, err := response.BodySize()
+	if err != nil {
+		return nil, false, err
+	}
+	if size > szx.Size() || response.HasOption(message.Observe) {
+		return nil, false, nil
+	}
+	single := b.cc.AcquireMessage(request.Context())
+	if err := response.Clone(single); err != nil {
+		b.cc.ReleaseMessage(single)
+		return nil, false, err
+	}
+	if err := b.buildSingleQBlock2Response(request, single, szx, size); err != nil {
+		b.cc.ReleaseMessage(single)
+		return nil, false, err
+	}
+	return single, true, nil
+}
+
+func (b *Engine[C]) buildSingleQBlock2Response(request, response *pool.Message, szx SZX, size int64) error {
+	sender, err := NewSender(response.Body(), szx, size)
+	if err != nil {
+		return err
+	}
+	payload, more, err := sender.Block(0)
+	if err != nil {
+		return err
+	}
+	option, err := EncodeQBlockOption(szx, 0, more)
+	if err != nil {
+		return err
+	}
+	response.SetToken(request.Token())
+	response.SetType(request.Type())
+	response.Remove(message.QBlock2)
+	response.Remove(message.Size2)
+	response.SetOptionUint32(message.QBlock2, option)
+	response.SetOptionUint32(message.Size2, uint32(size)) // #nosec G115 -- size is at most one block.
+	response.SetBody(bytes.NewReader(payload))
+	return nil
 }
 
 func (b *Engine[C]) prepareQ2NonSend(r *pool.Message, key string, szx SZX, nums []int64, count int64, wholeBody bool) (bool, error) {
