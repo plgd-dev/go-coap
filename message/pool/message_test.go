@@ -840,6 +840,11 @@ func TestUnmarshalMessageWithTooManyOptions(t *testing.T) {
 	_, err = msg.UnmarshalWithDecoder(coder.DefaultCoder, frame(maxOptions))
 	require.NoError(t, err)
 	require.Len(t, msg.Options(), maxOptions)
+
+	// The limit applies even when the options buffer already exceeds it.
+	msg.SetMessage(message.Message{Options: make(message.Options, 2*maxOptions)})
+	_, err = msg.UnmarshalWithDecoder(udpCoder.DefaultCoder, append([]byte{0x40, byte(codes.GET), 0, 1, 0xb0}, make([]byte, maxOptions)...))
+	require.ErrorIs(t, err, message.ErrTooManyOptions)
 }
 
 func TestSetMessagePreservesAliasedOptions(t *testing.T) {
