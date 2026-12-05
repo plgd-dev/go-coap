@@ -44,7 +44,7 @@ func TestProcessReceivedMessageFuncRunsOnTCPServer(t *testing.T) {
 		}),
 		options.WithHandlerFunc(func(w *responsewriter.ResponseWriter[*client.Conn], _ *pool.Message) {
 			handlerCalls <- struct{}{}
-			require.NoError(t, w.SetResponse(codes.Content, message.TextPlain, nil))
+			assert.NoError(t, w.SetResponse(codes.Content, message.TextPlain, nil))
 		}),
 	)
 	var serverWg sync.WaitGroup
@@ -55,7 +55,7 @@ func TestProcessReceivedMessageFuncRunsOnTCPServer(t *testing.T) {
 	serverWg.Add(1)
 	go func() {
 		defer serverWg.Done()
-		require.NoError(t, server.Serve(listener))
+		assert.NoError(t, server.Serve(listener))
 	}()
 
 	cc, err := tcp.Dial(listener.Addr().String())
