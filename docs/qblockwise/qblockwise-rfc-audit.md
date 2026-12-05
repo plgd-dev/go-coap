@@ -112,6 +112,11 @@ must still match the exact registration generation. An absent Observe option on
 the registration token in an unblocked response or Q-Block2 NUM=0 terminates
 reception; later payloads can omit Observe even on that token. Omission on a recovery token
 does not itself terminate a notification or turn 4.02 into a terminal response.
+A 4.00, 4.08, 4.13 or 5.03 on a recovery token only refuses that request for
+further blocks (for example after a newer notification replaced the body): an
+Observe receiver drops it and keeps receiving, so the observation stays
+registered; any other request fails with `ErrQBlockIncomplete` instead of
+reporting the refusal as the response to the original request.
 
 Additional [receiver regressions](../../net/blockwise/qblock/review_regression_test.go)
 cover request monitors consuming upload bodies, effective default/custom Size1
