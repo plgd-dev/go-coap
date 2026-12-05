@@ -78,30 +78,35 @@ func TestEncodeMessageTooLong(t *testing.T) {
 	_, _, err = getHeader(-1)
 	require.ErrorIs(t, err, ErrMessageTooLong)
 
-	msg := message.Message{Code: codes.Content}
+	// Build options and payload whose encoded length lands exactly on the
+	// limit. All options share one value buffer, so no 2 GiB allocation is
+	// needed: Size and Encode with a short buffer only compute the length.
 	value := make([]byte, math.MaxUint16)
-	options := make(message.Options, messageMaxLen/(len(value)+4))
+	options := make(message.Options, 32765)
 	for i := range options {
 		options[i] = message.Option{ID: message.URIQuery, Value: value}
 	}
-	msg.Options = options
 	optionsLen, err := options.Marshal(nil)
 	require.ErrorIs(t, err, message.ErrTooSmall)
-	require.Less(t, optionsLen, messageMaxLen)
+	// payload plus the 0xff marker fills the message up to messageMaxLen-1
+	payloadLen := messageMaxLen - 1 - optionsLen - 1
+	require.Positive(t, payloadLen)
+	payload := make([]byte, payloadLen+1)
 
+	// Largest encodable length: Size reports the full frame, Encode needs a bigger buffer.
+	msg := message.Message{Code: codes.Content, Options: options, Payload: payload[:payloadLen]}
+	size, err := DefaultCoder.Size(msg)
+	require.NoError(t, err)
+	require.Equal(t, 1+4+1+messageMaxLen-1, size)
+	_, err = DefaultCoder.Encode(msg, make([]byte, 16))
+	require.ErrorIs(t, err, message.ErrTooSmall)
+
+	// One byte more must be rejected rather than encoded with a wrong length.
+	msg.Payload = payload
 	_, err = DefaultCoder.Size(msg)
-	if optionsLen < messageMaxLen {
-		require.NoError(t, err)
-	} else {
-		require.ErrorIs(t, err, ErrMessageTooLong)
-	}
-	buf := make([]byte, 16)
-	_, err = DefaultCoder.Encode(msg, buf)
-	if optionsLen < messageMaxLen {
-		require.ErrorIs(t, err, message.ErrTooSmall)
-	} else {
-		require.ErrorIs(t, err, ErrMessageTooLong)
-	}
+	require.ErrorIs(t, err, ErrMessageTooLong)
+	_, err = DefaultCoder.Encode(msg, make([]byte, 16))
+	require.ErrorIs(t, err, ErrMessageTooLong)
 }
 
 func TestDecodeHeaderMessageLength(t *testing.T) {
