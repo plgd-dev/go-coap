@@ -19,3 +19,9 @@ func IsConnectionBrokenError(err error) bool {
 func IsMessageSizeError(err error) bool {
 	return errors.Is(err, windows.WSAEMSGSIZE)
 }
+
+func IsPeerUnreachableError(err error) bool {
+	return errors.Is(err, syscall.WSAECONNRESET) ||
+		errors.Is(err, syscall.WSAENOPROTOOPT) ||
+		errors.Is(err, syscall.WSAEACCES)
+}

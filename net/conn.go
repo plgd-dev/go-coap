@@ -210,6 +210,9 @@ func (c *Conn) writeDatagramWithContext(ctx context.Context, data []byte, should
 	var transportErr error
 	err := c.withWriteContext(ctx, func() error {
 		written, started, transportErr = c.writeAll(ctx, data)
+		if written == 0 && IsPeerUnreachableError(transportErr) && ctx.Err() == nil {
+			written, started, transportErr = c.writeAll(ctx, data)
+		}
 		return transportErr
 	})
 	if err != nil && !started && ctx.Err() != nil {

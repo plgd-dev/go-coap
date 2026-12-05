@@ -38,6 +38,7 @@ type Session struct {
 
 	closeSocket  bool
 	writeTimeout time.Duration
+	errors       client.ErrorFunc
 }
 
 func NewSession(
@@ -46,8 +47,9 @@ func NewSession(
 	maxMessageSize uint32,
 	mtu uint16,
 	closeSocket bool,
+	errorHandlers ...client.ErrorFunc,
 ) *Session {
-	return newSession(ctx, connection, maxMessageSize, mtu, closeSocket, 0)
+	return newSession(ctx, connection, maxMessageSize, mtu, closeSocket, 0, errorHandlers...)
 }
 
 func newSession(
@@ -57,6 +59,7 @@ func newSession(
 	mtu uint16,
 	closeSocket bool,
 	writeTimeout time.Duration,
+	errorHandlers ...client.ErrorFunc,
 ) *Session {
 	ctx, cancel := context.WithCancel(ctx)
 	s := &Session{
@@ -67,6 +70,16 @@ func newSession(
 		mtu:            mtu,
 		done:           make(chan struct{}),
 		writeTimeout:   writeTimeout,
+		errors:         client.DefaultConfig.Errors,
+	}
+	if len(errorHandlers) > 0 {
+		s.errors = func(err error) {
+			for _, handler := range errorHandlers {
+				if handler != nil {
+					handler(err)
+				}
+			}
+		}
 	}
 	s.ctx.Store(&ctx)
 	return s
@@ -172,6 +185,10 @@ func (s *Session) Run(cc *client.Conn) (err error) {
 		readBuf := m
 		readLen, err := s.connection.ReadWithContext(s.Context(), readBuf)
 		if err != nil {
+			if coapNet.IsMessageSizeError(err) || coapNet.IsPeerUnreachableError(err) {
+				s.errors(fmt.Errorf("ignoring recoverable datagram read error: %w", err))
+				continue
+			}
 			return fmt.Errorf("cannot read from connection: %w", err)
 		}
 		readBuf = readBuf[:readLen]

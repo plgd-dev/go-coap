@@ -178,6 +178,7 @@ func Client(conn *dtls.Conn, opts ...udp.Option) *udpClient.Conn {
 		cfg.MaxMessageSize,
 		cfg.MTU,
 		cfg.CloseSocket,
+		cfg.Errors,
 	)
 	cc := udpClient.NewConnWithOpts(session,
 		&cfg,

@@ -13,3 +13,7 @@ func IsConnectionBrokenError(err error) bool {
 func IsMessageSizeError(err error) bool {
 	return false
 }
+
+func IsPeerUnreachableError(error) bool {
+	return false
+}
