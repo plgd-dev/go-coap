@@ -346,6 +346,8 @@ func (b *BlockWise[C]) Do(r *pool.Message, maxSzx SZX, maxMessageSize uint32, re
 		sending.mutex.Lock()
 		defer sending.mutex.Unlock()
 		b.sendingMessagesCache.Delete(exchangeKey)
+		// A partial response is no longer useful after the request returns.
+		b.receivingMessagesCache.Delete(exchangeKey)
 		// A continuation may have loaded this entry before it was removed.
 		sending.Message = nil
 	}()
@@ -1121,6 +1123,10 @@ func (b *BlockWise[C]) handleIncomingMessage(
 }
 
 func (b *BlockWise[C]) handleReceiveError(w *responsewriter.ResponseWriter[C], r receivedMessageSnapshot, err error) {
+	if codes.IsResponseClassCode(r.code) {
+		b.errors(fmt.Errorf("handleReceivedMessage(code=%v, mid=%d, token=%x): %w", r.code, r.messageID, r.token, err))
+		return
+	}
 	switch {
 	case errors.Is(err, errReceivingMessagesCacheFull):
 		b.sendServiceUnavailable(w, r.token)
@@ -1490,7 +1496,10 @@ func (b *BlockWise[C]) handleObserveResponse(sentRequest *pool.Message, remoteAd
 	return token, validUntil, nil
 }
 
-func (b *BlockWise[C]) getValidUntil(sentRequest *pool.Message) time.Time {
+func (b *BlockWise[C]) getValidUntil(block receivedBlock, sentRequest *pool.Message) time.Time {
+	if block.blockType == message.Block2 && b.isWaitingWithoutDeadline(block.exchangeKey) {
+		return time.Time{}
+	}
 	validUntil := time.Now().Add(b.expiration)
 	if sentRequest != nil {
 		if deadline, ok := sentRequest.Context().Deadline(); ok {
@@ -1498,6 +1507,11 @@ func (b *BlockWise[C]) getValidUntil(sentRequest *pool.Message) time.Time {
 		}
 	}
 	return validUntil
+}
+
+func (b *BlockWise[C]) isWaitingWithoutDeadline(exchangeKey uint64) bool {
+	value := b.sendingMessagesCache.Load(exchangeKey)
+	return value != nil && value.ValidUntil.Load().IsZero()
 }
 
 func getSzx(szx, maxSzx SZX) SZX {
@@ -1686,6 +1700,11 @@ func (b *BlockWise[C]) getCachedReceivedMessage(mg *messageGuard, r *pool.Messag
 			return nil, nil, err
 		}
 	}
+	if block.blockType == message.Block2 && validUntil.IsZero() && !b.isWaitingWithoutDeadline(block.exchangeKey) {
+		b.receivingMessagesCache.Delete(block.exchangeKey)
+		mg.Release(1)
+		return nil, nil, errNoPairedRequest
+	}
 	return mg, func() { mg.Release(1) }, nil
 }
 
@@ -1830,7 +1849,7 @@ func (b *BlockWise[C]) processReceivedBlock(w *responsewriter.ResponseWriter[C],
 	if b.debug != nil {
 		b.debugf("blockwise: process block=%v block_type=%v num=%d more=%t matched_request=%t code=%v token=%x", r.MessageID(), block.blockType, block.num, block.more, matchedRequest, r.Code(), r.Token())
 	}
-	validUntil := b.getValidUntil(sentRequest)
+	validUntil := b.getValidUntil(block, sentRequest)
 	if block.blockType == message.Block2 && sentRequest == nil {
 		if endpointMismatch {
 			return false, errBlock2PeerEndpointMismatch
