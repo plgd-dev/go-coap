@@ -127,3 +127,49 @@ func TestQBlockContinueDoesNotSkipOrUseNeverSentSet(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, handled, "the next set in the sent prefix may be requested")
 }
+
+func TestQBlockNotificationContinueAcceptedAfterFirstSet(t *testing.T) {
+	cc := &qTestTransport{testClient: newTestClient(), jobs: make(map[string]qBlockTestJob)}
+	b := New(cc, nil)
+	defer b.CloseQBlockTransfers()
+
+	request := pool.NewMessage(context.Background())
+	request.SetCode(codes.GET)
+	request.SetType(message.NonConfirmable)
+	request.SetToken([]byte("notification-continue"))
+	request.SetObserve(0)
+	require.NoError(t, b.registerQObservation(request, nil, SZX16))
+
+	notification := pool.NewMessage(context.Background())
+	notification.SetCode(codes.Content)
+	notification.SetType(message.NonConfirmable)
+	notification.SetToken(request.Token())
+	notification.SetObserve(10)
+	notification.SetBody(bytes.NewReader(bytes.Repeat([]byte{3}, 16*int(b.config.MaxPayloads)*2)))
+	handled, err := b.WriteNotification(notification, nil)
+	require.True(t, handled)
+	require.NoError(t, err)
+	require.Len(t, cc.jobs, 1)
+	for key, job := range cc.jobs {
+		delete(cc.jobs, key)
+		require.NoError(t, job.run())
+	}
+	require.Len(t, cc.sent, int(b.config.MaxPayloads), "the first set is sent before a Continue")
+
+	var key string
+	b.q2SendMu.Lock()
+	for k := range b.q2Senders {
+		key = k
+	}
+	b.q2SendMu.Unlock()
+	count := 2 * b.config.MaxPayloads
+	next := b.config.MaxPayloads
+
+	handled, err = b.prepareQ2NonSend(request, key, SZX16, []int64{next + 1}, count, true)
+	require.NoError(t, err)
+	require.True(t, handled, "a Continue beyond the sent prefix must be ignored")
+
+	handled, err = b.prepareQ2NonSend(request, key, SZX16, []int64{next}, count, true)
+	require.NoError(t, err)
+	require.False(t, handled, "a Continue for the set after the notification's first set must be served")
+}
