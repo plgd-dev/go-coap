@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net"
 	"sync"
 	"testing"
 	"time"
@@ -325,6 +326,61 @@ func TestBlockWiseDo(t *testing.T) {
 			assert.Equal(t, tt.want, fromPoolMessage(got))
 		})
 	}
+}
+
+func TestBlockWiseFetchObserveDoKeepsObservationToken(t *testing.T) {
+	sender := New(newTestClient(), time.Hour, func(err error) { t.Error(err) }, nil)
+	receiver := New(newTestClient(), time.Hour, func(err error) { t.Error(err) }, nil)
+	token := message.Token{0x42}
+	responseBody := bytes.Repeat([]byte("fetch-observe"), 32)
+	handlerCalls := 0
+	req := pool.NewMessage(context.Background())
+	req.SetCode(codes.FETCH)
+	req.SetToken(token)
+	require.NoError(t, req.SetPath("/resource"))
+	req.SetContentFormat(message.AppJSON)
+	req.SetObserve(0)
+	req.SetBody(bytes.NewReader([]byte("query")))
+
+	remote := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5683}
+	do := func(req *pool.Message) (*pool.Message, error) {
+		for {
+			receiverResponse := responsewriter.New(receiver.cc.AcquireMessage(req.Context()), receiver.cc)
+			receiver.Handle(receiverResponse, req, SZX128, 1024, remote,
+				func(w *responsewriter.ResponseWriter[*testClient], r *pool.Message) {
+					handlerCalls++
+					require.Equal(t, codes.FETCH, r.Code())
+					body, readErr := r.ReadBody()
+					require.NoError(t, readErr)
+					require.Equal(t, []byte("query"), body)
+					require.NoError(t, w.SetResponse(codes.Content, message.AppOctets, bytes.NewReader(responseBody)))
+					w.Message().SetToken(r.Token())
+					w.Message().SetObserve(1)
+				})
+			clientResponse := responsewriter.New(sender.cc.AcquireMessage(req.Context()), sender.cc)
+			var response *pool.Message
+			sender.Handle(clientResponse, receiverResponse.Message(), SZX128, 1024, remote,
+				func(_ *responsewriter.ResponseWriter[*testClient], r *pool.Message) {
+					response = r
+				})
+			if response != nil {
+				return response, nil
+			}
+			req = clientResponse.Message()
+			// RFC 7252 §5.3.1: the observation token stays in use, so continuations need their own.
+			require.NotEqual(t, token, req.Token(), "Block2 continuation must not reuse the observation token")
+		}
+	}
+
+	got, err := sender.Do(req, SZX128, 1024, remote, do)
+	require.NoError(t, err)
+	defer sender.cc.ReleaseMessage(got)
+	require.Equal(t, token, got.Token(), "reassembled FETCH Observe notification must carry the observation token")
+	require.Equal(t, codes.Content, got.Code())
+	body, err := got.ReadBody()
+	require.NoError(t, err)
+	require.Equal(t, responseBody, body)
+	require.Equal(t, 1, handlerCalls, "Block2 continuations must use the cached FETCH response")
 }
 
 // Regression test for the nil-body continuation panic reported by Copperfault LLC.
