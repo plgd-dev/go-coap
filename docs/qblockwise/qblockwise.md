@@ -173,9 +173,10 @@ replayed by a continuation.
 
 Experimental limits are 16 MiB and 65,536 blocks per body, with separate
 per-peer and process-wide body, transfer, and token budgets. A connection has
-a combined 32 MiB retained-body budget and 128 transfer/observation slots across
-both directions; process-wide limits are 256 MiB and 8,192 slots. Failed
-reservations roll back both counters. Q transfer state
+a combined 40 MiB retained-body budget and 128 transfer/observation slots across
+both directions; process-wide limits are 256 MiB and 8,192 slots. Partial
+assemblies charge each retained block's payload plus 96 bytes for bookkeeping.
+Failed reservations roll back both counters. Q transfer state
 uses its own recovery/retention lifetime, not the legacy `WithBlockwise`
 timeout. Congestion and recovery defaults can be customized as described above.
 Proxy and tokenless Q operations are unsupported. Reliable-transport Q is
