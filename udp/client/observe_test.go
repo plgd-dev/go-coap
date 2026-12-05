@@ -246,6 +246,70 @@ func TestConnObserve(t *testing.T) {
 	}
 }
 
+func TestConnBlockwiseNotificationsDuringConfirmableRequest(t *testing.T) {
+	l, err := coapNet.NewListenUDP("udp", "")
+	require.NoError(t, err)
+	defer func() {
+		require.NoError(t, l.Close())
+	}()
+	var wg sync.WaitGroup
+	defer wg.Wait()
+
+	payload := make([]byte, 2048)
+	var observerToken message.Token
+	s := udp.NewServer(options.WithHandlerFunc(func(w *responsewriter.ResponseWriter[*client.Conn], r *pool.Message) {
+		notify := func(seq uint32) {
+			cc := w.Conn()
+			n := cc.AcquireMessage(cc.Context())
+			defer cc.ReleaseMessage(n)
+			n.SetType(message.NonConfirmable)
+			n.SetCode(codes.Content)
+			n.SetToken(observerToken)
+			n.SetContentFormat(message.TextPlain)
+			n.SetBody(bytes.NewReader(payload))
+			n.SetObserve(seq)
+			assert.NoError(t, cc.WriteMessage(n))
+		}
+		path, errP := r.Path()
+		assert.NoError(t, errP)
+		switch {
+		case path == "/slow":
+			for seq := uint32(2); seq < 32; seq++ {
+				notify(seq)
+			}
+			time.Sleep(200 * time.Millisecond)
+			assert.NoError(t, w.SetResponse(codes.Content, message.TextPlain, bytes.NewReader([]byte("slow"))))
+		case r.HasOption(message.Observe):
+			observerToken = r.Token()
+			notify(1)
+		default:
+			assert.NoError(t, w.SetResponse(codes.Content, message.TextPlain, bytes.NewReader(payload)))
+		}
+	}))
+	defer s.Stop()
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		assert.NoError(t, s.Serve(l))
+	}()
+
+	cc, err := udp.Dial(l.LocalAddr().String())
+	require.NoError(t, err)
+	defer func() {
+		require.NoError(t, cc.Close())
+		<-cc.Done()
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	_, err = cc.Observe(ctx, testObservePath, func(*pool.Message) {})
+	require.NoError(t, err)
+	resp, err := cc.Get(ctx, "/slow")
+	require.NoError(t, err)
+	require.Equal(t, codes.Content, resp.Code())
+	cc.ReleaseMessage(resp)
+}
+
 func TestConnObserveNotSupported(t *testing.T) {
 	type args struct {
 		path    string

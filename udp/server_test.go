@@ -433,6 +433,79 @@ func TestServerCleanUpConns(t *testing.T) {
 	require.NoError(t, err)
 }
 
+func TestServerHandlersWaitingForRequestLimitDoNotBlockOtherPeers(t *testing.T) {
+	l, err := coapNet.NewListenUDP("udp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer func() {
+		require.NoError(t, l.Close())
+	}()
+
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	triggerStarted := make(chan struct{}, 32)
+	s := udp.NewServer(options.WithHandlerFunc(func(w *responsewriter.ResponseWriter[*client.Conn], req *pool.Message) {
+		path, errP := req.Path()
+		require.NoError(t, errP)
+		if path == "/status" {
+			require.NoError(t, w.SetResponse(codes.Content, message.TextPlain, bytes.NewReader([]byte("ok"))))
+			return
+		}
+		if path != "/trigger" {
+			return
+		}
+		triggerStarted <- struct{}{}
+		ctx, cancel := context.WithTimeout(w.Conn().Context(), 5*time.Second)
+		defer cancel()
+		resp, errG := w.Conn().Get(ctx, "/status")
+		if errG == nil {
+			w.Conn().ReleaseMessage(resp)
+		}
+	}))
+	defer s.Stop()
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		assert.NoError(t, s.Serve(l))
+	}()
+
+	silentPeer, err := net.Dial("udp", l.LocalAddr().String())
+	require.NoError(t, err)
+	defer func() {
+		require.NoError(t, silentPeer.Close())
+	}()
+	for i := int32(1); i <= 32; i++ {
+		req := pool.NewMessage(context.Background())
+		req.SetType(message.Confirmable)
+		req.SetCode(codes.GET)
+		req.SetMessageID(i)
+		req.SetToken([]byte{byte(i)})
+		require.NoError(t, req.SetPath("/trigger"))
+		data, errM := req.MarshalWithEncoder(coder.DefaultCoder)
+		require.NoError(t, errM)
+		_, err = silentPeer.Write(data)
+		require.NoError(t, err)
+	}
+	select {
+	case <-triggerStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("server did not start processing trigger requests")
+	}
+	time.Sleep(50 * time.Millisecond)
+
+	cc, err := udp.Dial(l.LocalAddr().String())
+	require.NoError(t, err)
+	defer func() {
+		require.NoError(t, cc.Close())
+		<-cc.Done()
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	resp, err := cc.Get(ctx, "/status")
+	require.NoError(t, err)
+	require.Equal(t, codes.Content, resp.Code())
+	cc.ReleaseMessage(resp)
+}
+
 func TestServerInactiveMonitor(t *testing.T) {
 	var inactivityDetected atomic.Bool
 
