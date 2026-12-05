@@ -20,10 +20,13 @@ import (
 
 type q2SendTransfer struct {
 	message                *pool.Message
+	asyncSendContext       context.Context
+	cancelAsyncSend        context.CancelFunc
 	expires                time.Time
 	size                   int64
 	sentThrough            int64
 	delay                  time.Duration
+	asyncSendPending       bool
 	identity               string
 	mode                   message.Type
 	hasRequestMessageID    bool
@@ -34,6 +37,12 @@ type q2SendTransfer struct {
 	// unretained single-block response. Only a request with the token of the
 	// transfer still reaches it; the go-coap client recovers with new tokens.
 	superseded bool
+}
+
+func (t *q2SendTransfer) cancelPendingSends() {
+	if t.cancelAsyncSend != nil {
+		t.cancelAsyncSend()
+	}
 }
 
 type q2ResponseLoadContext struct {
@@ -148,6 +157,7 @@ func (b *Engine[C]) invalidateTerminalQ2Observation(r *pool.Message, remoteAddr 
 		return
 	}
 	delete(b.q2Senders, key)
+	transfer.cancelPendingSends()
 	b.q2SendBytes -= transfer.size
 	b.qReleaseBytes(transfer.size)
 	b.qReleaseTransfer()
@@ -264,6 +274,7 @@ func (b *Engine[C]) removeQ2SenderLocked(key string) {
 		transport.CancelQBlock("q2:" + key)
 	}
 	delete(b.q2Senders, key)
+	transfer.cancelPendingSends()
 	b.q2SendBytes -= transfer.size
 	b.qReleaseBytes(transfer.size)
 	b.qReleaseTransfer()
@@ -626,6 +637,11 @@ func (b *Engine[C]) cacheQBlock2Notification(ctx context.Context, key, identity 
 		requestMessageID: requestMID,
 		sentThrough:      -1, delay: b.config.nonDelay(),
 	}
+	sendParent := ctx
+	if sendParent == nil {
+		sendParent = context.Background()
+	}
+	transfer.asyncSendContext, transfer.cancelAsyncSend = context.WithCancel(sendParent)
 	b.q2Senders[key] = transfer
 	observePresent := response.HasOption(message.Observe)
 	if generation != nil && !observePresent {
