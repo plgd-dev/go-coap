@@ -845,6 +845,46 @@ func TestReceivingMessagesCacheReusesExistingAndExpiredEntries(t *testing.T) {
 	require.Equal(t, 1, bw.receivingMessagesCache.Length())
 }
 
+func TestStaleReceivedMessageGuardIsRejectedAfterTransferCompletion(t *testing.T) {
+	bw := New(newTestClient(), time.Hour, func(error) {}, nil)
+	req := bw.cc.AcquireMessage(context.Background())
+	defer bw.cc.ReleaseMessage(req)
+	req.SetToken(message.Token{1})
+	block := receivedBlock{exchangeKey: req.Token().Hash(), blockType: message.Block2, num: 2}
+	mg, releaseFinal, err := bw.getCachedReceivedMessage(nil, req, block, time.Now().Add(time.Hour))
+	require.NoError(t, err)
+
+	waiterStarted := make(chan struct{})
+	waiterDone := make(chan error, 1)
+	go func() {
+		close(waiterStarted)
+		_, release, err := bw.getCachedReceivedMessage(mg, req, block, time.Now().Add(time.Hour))
+		if release != nil {
+			release()
+		}
+		waiterDone <- err
+	}()
+	<-waiterStarted
+	select {
+	case err = <-waiterDone:
+		releaseFinal()
+		require.FailNow(t, "continuation passed a guard still held by the final block: %v", err)
+	case <-time.After(10 * time.Millisecond):
+	}
+
+	finalMessage := mg.Message
+	bw.receivingMessagesCache.Delete(block.exchangeKey)
+	bw.cc.ReleaseMessage(finalMessage)
+	releaseFinal()
+
+	select {
+	case err = <-waiterDone:
+		require.ErrorIs(t, err, ErrRequestEntityIncomplete)
+	case <-time.After(time.Second):
+		t.Fatal("late continuation did not finish after the final block released its guard")
+	}
+}
+
 func TestBlock1MissingBlocksAndRetransmission(t *testing.T) {
 	tests := []struct {
 		name  string
