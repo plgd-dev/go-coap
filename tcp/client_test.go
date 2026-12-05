@@ -922,7 +922,7 @@ func TestConnRequestMonitorSeesUnknownCriticalOptions(t *testing.T) {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		require.NoError(t, s.Serve(l))
+		assert.NoError(t, s.Serve(l))
 	}()
 
 	cc, err := Dial(l.Addr().String())

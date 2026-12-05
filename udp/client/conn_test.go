@@ -1206,7 +1206,7 @@ func TestConnRequestMonitorSeesUnknownCriticalOptions(t *testing.T) {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		require.NoError(t, s.Serve(l))
+		assert.NoError(t, s.Serve(l))
 	}()
 
 	conn, err := net.Dial("udp", l.LocalAddr().String())
