@@ -75,6 +75,37 @@ func TestMessageResetDropsLargeOptionsTable(t *testing.T) {
 	require.LessOrEqual(t, cap(msg.Options()), 64)
 }
 
+func TestUnmarshalDataRemainsValidAfterReset(t *testing.T) {
+	marshalRequest := func(query, payload string) []byte {
+		request := pool.NewMessage(context.Background())
+		request.SetCode(codes.POST)
+		request.AddQuery(query)
+		request.SetBody(bytes.NewReader([]byte(payload)))
+		wire, err := request.MarshalWithEncoder(coder.DefaultCoder)
+		require.NoError(t, err)
+		return append([]byte(nil), wire...)
+	}
+
+	msg := pool.NewMessage(context.Background())
+	_, err := msg.UnmarshalWithDecoder(coder.DefaultCoder, marshalRequest("first query", "first body"))
+	require.NoError(t, err)
+	body := msg.Body()
+	query, err := msg.GetOptionBytes(message.URIQuery)
+	require.NoError(t, err)
+
+	msg.Reset()
+	_, err = msg.UnmarshalWithDecoder(coder.DefaultCoder, marshalRequest("other query", "other body"))
+	require.NoError(t, err)
+
+	gotBody, err := io.ReadAll(body)
+	require.NoError(t, err)
+	require.Equal(t, "first body", string(gotBody))
+	require.Equal(t, "first query", string(query))
+
+	// Detaching the decoded buffer must not cost an allocation per Reset.
+	require.Zero(t, testing.AllocsPerRun(10, msg.Reset))
+}
+
 func TestSetupRFC8132Requests(t *testing.T) {
 	tests := []struct {
 		name  string
