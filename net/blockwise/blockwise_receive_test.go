@@ -791,7 +791,6 @@ func TestBlockWiseReceiveTokenless(t *testing.T) {
 	const limit = testBlock1Size / 2
 	r := newBlock1Receiver(t, time.Minute)
 	r.token = nil
-	r.requestTag = []byte("upload1")
 	r.bw.SetMaxReceiveBodySize(testBlock1Size * 2)
 
 	require.Equal(t, codes.Continue, r.send(0, true).code)
@@ -861,14 +860,6 @@ func TestBlockWiseReceiveBlock1DoesNotSpliceAbandonedTransfer(t *testing.T) {
 	require.Len(t, r.delivered[0], 2*testBlock1Size)
 	require.Equal(t, byte(0), r.delivered[0][0])
 	require.Equal(t, byte(1), r.delivered[0][testBlock1Size])
-}
-
-func TestBlockWiseReceiveTokenlessMultiBlockRequiresRequestTag(t *testing.T) {
-	r := newBlock1Receiver(t, time.Minute)
-	r.token = nil
-	resp := r.send(0, true)
-	require.Equal(t, codes.RequestEntityIncomplete, resp.code)
-	require.Empty(t, r.delivered)
 }
 
 func TestBlockWiseReceiveBlock1DifferentPath(t *testing.T) {

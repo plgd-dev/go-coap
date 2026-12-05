@@ -222,7 +222,6 @@ var (
 	errReceivingMessagesCacheFull = errors.New("receiving messages cache is full")
 	errNoPairedRequest            = errors.New("cannot request body without paired request")
 	errBlock2PeerEndpointMismatch = errors.New("block2 response peer endpoint does not match request")
-	errRequestTagRequired         = errors.New("tokenless multi-block request requires Request-Tag")
 )
 
 type blockProtectionIdentity struct {
@@ -1010,18 +1009,6 @@ func isUnpairedConfirmableResponseSnapshot(r receivedMessageSnapshot, err error)
 		codes.IsResponseClassCode(r.code)
 }
 
-func requiresRequestTagForTokenlessBlock1(r *pool.Message) bool {
-	if len(r.Token()) != 0 || !isRequestCode(r.Code()) || !isBodyMethod(r.Code()) {
-		return false
-	}
-	block, err := r.GetOptionUint32(message.Block1)
-	if err != nil {
-		return false
-	}
-	_, num, more, err := DecodeBlockOption(block)
-	return err == nil && (num != 0 || more)
-}
-
 // Handle middleware which constructs COAP request from blockwise transfer and send COAP response via blockwise.
 // For a reassembled Block1 request, the handler receives the completing block's
 // options. Applications must authorize the reassembled request in the handler.
@@ -1060,11 +1047,6 @@ func (b *BlockWise[C]) HandleWithResultAndUnpairedResponse(
 		return false
 	}
 	token := received.token
-	if requiresRequestTagForTokenlessBlock1(r) && !r.HasOption(message.RequestTag) {
-		b.sendEntityIncomplete(w, token)
-		b.errors(fmt.Errorf("cannot process Block1 request: %w", errRequestTagRequired))
-		return false
-	}
 
 	exchangeKey, err := getMessageExchangeKey(r, remoteAddr)
 	if err != nil {
