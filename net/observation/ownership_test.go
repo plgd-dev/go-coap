@@ -77,6 +77,27 @@ func TestForgetObservationRemovesLocalRegistration(t *testing.T) {
 	require.False(t, handler.ForgetObservation(token))
 }
 
+// cleanUp commits by clearing the active flag before it removes the
+// registration. A concurrent caller that loses that race (for example
+// NewObservation handling a response without Observe, RFC 7641 §3.2) returns
+// before the removal, so Canceled must already report the committed cleanup.
+func TestCanceledReportsCommittedCleanupBeforeRemoval(t *testing.T) {
+	cc := new(ownershipClient)
+	handler := NewHandler(cc, nil, nil)
+	token := message.Token("observe")
+	observation := newObservation(message.Message{Code: codes.GET, Token: token}, handler,
+		func(*pool.Message) {}, make(chan respObservationMessage, 1))
+	_, loaded := handler.observations.LoadOrStore(token.Hash(), observation)
+	require.False(t, loaded)
+	require.False(t, observation.Canceled())
+
+	require.True(t, observation.active.CompareAndSwap(true, false))
+	_, registered := handler.GetObservation(token.Hash())
+	require.True(t, registered)
+	require.True(t, observation.Canceled())
+	require.False(t, observation.cleanUp(), "the losing cleanup must not report removal")
+}
+
 func TestHandleNotificationOrNextForwardsUnmatchedMessages(t *testing.T) {
 	cc := new(ownershipClient)
 	nextCalled := false

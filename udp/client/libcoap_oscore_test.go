@@ -59,16 +59,7 @@ func TestLibCoAPServerOSCORE(t *testing.T) {
 		}
 	}()
 
-	select {
-	case serverErr := <-serverDone:
-		serverExited = true
-		cancel()
-		if strings.Contains(serverOutput.String(), "OSCORE support not enabled") {
-			requireLibCoAPOSCORE(t, "installed libcoap was built without OSCORE support")
-		}
-		require.FailNow(t, "libcoap server exited before the test", "error: %v, output: %s", serverErr, serverOutput.String())
-	case <-time.After(100 * time.Millisecond):
-	}
+	waitForLibCoAPOSCOREServer(t, serverDone, &serverExited, cancel, port, &serverOutput)
 
 	processor := newLibCoAPOSCOREProcessor(t, "client", "server")
 	dialOptions := []udp.Option{
@@ -347,16 +338,7 @@ func TestLibCoAPServerRejectsWrongOSCOREContext(t *testing.T) {
 		}
 	}()
 
-	select {
-	case serverErr := <-serverDone:
-		serverExited = true
-		cancel()
-		if strings.Contains(serverOutput.String(), "OSCORE support not enabled") {
-			requireLibCoAPOSCORE(t, "installed libcoap was built without OSCORE support")
-		}
-		require.FailNow(t, "libcoap server exited before the test", "error: %v, output: %s", serverErr, serverOutput.String())
-	case <-time.After(100 * time.Millisecond):
-	}
+	waitForLibCoAPOSCOREServer(t, serverDone, &serverExited, cancel, port, &serverOutput)
 
 	wrongContext, err := oscore.NewContext(oscore.ContextConfig{
 		UnsafeVolatileSenderSequence: true,
@@ -1220,6 +1202,26 @@ func newLibCoAPOSCOREProcessor(t *testing.T, senderID, recipientID string) *osco
 	})
 	require.NoError(t, err)
 	return processor
+}
+
+// waitForLibCoAPOSCOREServer waits until the libcoap server answers a request
+// or exits. A libcoap built without OSCORE exits after printing that, which can
+// take longer than any fixed delay on a loaded runner; the test then skips (or
+// fails when OSCORE interoperability is required) instead of racing the exit.
+func waitForLibCoAPOSCOREServer(t *testing.T, serverDone <-chan error, serverExited *bool, cancel context.CancelFunc, port int, serverOutput *lockedBuffer) {
+	t.Helper()
+	readyErr := waitForLibCoAPServer(serverDone, serverExited, net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
+	if readyErr == nil {
+		return
+	}
+	if *serverExited {
+		cancel()
+		if strings.Contains(serverOutput.String(), "OSCORE support not enabled") {
+			requireLibCoAPOSCORE(t, "installed libcoap was built without OSCORE support")
+		}
+		require.FailNow(t, "libcoap server exited before the test", "%v, output: %s", readyErr, serverOutput.String())
+	}
+	require.FailNow(t, "libcoap server did not become ready", "%v; output: %s", readyErr, serverOutput.String())
 }
 
 func requireLibCoAPOSCORE(t *testing.T, reason string) {

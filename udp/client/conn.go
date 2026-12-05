@@ -1718,8 +1718,18 @@ func (cc *Conn) getResponseFromCache(mid int32, resp *pool.Message) (bool, error
 }
 
 // addResponseToCache adds a message to the response message cache under the request's message ID.
+//
+// Once the response is cached, a duplicate of the request no longer needs
+// in-flight suppression: it is answered from the cache (RFC 7252 §4.5), so the
+// pending entry is released before the response is written. Otherwise a
+// duplicate that arrives after the peer received the response, but before
+// processing of the original request returned, would be silently dropped.
 func (cc *Conn) addResponseToCache(reqMessageID int32, resp *pool.Message) error {
-	return cc.responseMsgCache.Store(strconv.Itoa(int(reqMessageID)), resp)
+	if err := cc.responseMsgCache.Store(strconv.Itoa(int(reqMessageID)), resp); err != nil {
+		return err
+	}
+	cc.releasePendingMessage(reqMessageID)
+	return nil
 }
 
 func (cc *Conn) checkResponseCache(req *pool.Message, w *responsewriter.ResponseWriter[*Conn]) (bool, error) {
@@ -2789,6 +2799,14 @@ func (cc *Conn) expirePendingMessages(now time.Time) {
 			delete(cc.pendingMessages, mid)
 		}
 	}
+}
+
+// releasePendingMessage removes the in-flight entry of mid regardless of its
+// sequence; it is used once a cached response can answer duplicates of mid.
+func (cc *Conn) releasePendingMessage(mid int32) {
+	cc.pendingMessagesMutex.Lock()
+	defer cc.pendingMessagesMutex.Unlock()
+	delete(cc.pendingMessages, mid)
 }
 
 func (cc *Conn) deletePendingMessage(mid int32, sequence uint64) {

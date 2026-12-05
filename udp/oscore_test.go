@@ -1501,8 +1501,14 @@ func TestOSCOREOuterBlockwiseRejectsAuthenticationFailureDuringTransfer(t *testi
 			default:
 			}
 		}),
-		options.WithHandlerFunc(func(*responsewriter.ResponseWriter[*client.Conn], *pool.Message) {
-			handled.Add(1)
+		options.WithHandlerFunc(func(_ *responsewriter.ResponseWriter[*client.Conn], r *pool.Message) {
+			// The blocks are written directly to the session, so the client has
+			// no exchange for the server's 2.31 (Continue) responses and may
+			// reject them with Reset (RFC 7252 §4.3). Those Resets are passed to
+			// the handler as well; only a request reaching it is a failure.
+			if codes.IsRequestClassCode(r.Code()) {
+				handled.Add(1)
+			}
 		}),
 	)
 	serverDone := make(chan error, 1)
