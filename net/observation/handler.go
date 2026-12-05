@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/plgd-dev/go-coap/v3/internal/requestnotsent"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
@@ -181,16 +182,8 @@ func (h *Handler[C]) NewObservation(req *pool.Message, observeFunc func(req *poo
 		return nil, err
 	}
 
-	err = h.cc.WriteMessage(req)
+	resp, err := h.sendRegistration(req, o, respObservationChan)
 	if err != nil {
-		o.deregister()
-		return nil, err
-	}
-	resp, err := waitForInitialResponse(req.Context(), h.cc.Context(), respObservationChan)
-	if err != nil {
-		if req.Context().Err() != nil || h.cc.Context().Err() == nil {
-			o.deregister()
-		}
 		return nil, err
 	}
 	if resp.code != codes.Content && resp.code != codes.Valid {
@@ -201,6 +194,24 @@ func (h *Handler[C]) NewObservation(req *pool.Message, observeFunc func(req *poo
 		o.cleanUp()
 	}
 	return o, nil
+}
+
+// sendRegistration writes the Observe registration and waits for its first
+// response. When it gives up after the request may have reached the server, the
+// registration is ended there too (RFC 7641 section 3.6, RFC 8323 section 7.4).
+func (h *Handler[C]) sendRegistration(req *pool.Message, o *Observation[C], respObservationChan <-chan respObservationMessage) (respObservationMessage, error) {
+	if err := h.cc.WriteMessage(req); err != nil {
+		var notSent *requestnotsent.Error
+		if !errors.As(err, &notSent) {
+			o.deregister()
+		}
+		return respObservationMessage{}, err
+	}
+	resp, err := waitForInitialResponse(req.Context(), h.cc.Context(), respObservationChan)
+	if err != nil {
+		o.deregister()
+	}
+	return resp, err
 }
 
 func waitForInitialResponse(requestContext, connectionContext context.Context, respObservationChan <-chan respObservationMessage) (respObservationMessage, error) {
@@ -376,6 +387,7 @@ func (o *Observation[C]) etag() []byte {
 }
 
 // deregister ends a registration that NewObservation gave up on at the server.
+// Nothing is sent once the connection is closed.
 func (o *Observation[C]) deregister() {
 	o.cleanUp()
 	cc := o.client()
