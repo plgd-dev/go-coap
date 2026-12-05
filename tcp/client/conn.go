@@ -94,7 +94,10 @@ type (
 	tcpOSCOREResponseRequirementKey struct{}
 )
 
-const tcpOSCOREObserveCancelBackstop = 247 * time.Second
+const (
+	tcpKeepAlivePingWriteTimeout   = 5 * time.Second
+	tcpOSCOREObserveCancelBackstop = 247 * time.Second
+)
 
 type tcpOSCORERequestContext struct {
 	context  *oscore.Context
@@ -795,10 +798,14 @@ func (cc *Conn) AsyncPing(receivedPong func()) (func(), error) {
 	if err != nil {
 		return nil, fmt.Errorf("cannot get token: %w", err)
 	}
-	req := cc.session.messagePool.AcquireMessage(cc.Context())
+	ctx, cancel := context.WithTimeout(cc.Context(), tcpKeepAlivePingWriteTimeout)
+	req := cc.session.messagePool.AcquireMessage(ctx)
 	req.SetToken(token)
 	req.SetCode(codes.Ping)
-	defer cc.ReleaseMessage(req)
+	defer func() {
+		cancel()
+		cc.ReleaseMessage(req)
+	}()
 
 	if _, loaded := cc.tokenHandlerContainer.LoadOrStore(token.Hash(), func(_ *responsewriter.ResponseWriter[*Conn], r *pool.Message) {
 		if r.Code() == codes.Pong {
