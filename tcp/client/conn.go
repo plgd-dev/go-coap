@@ -825,6 +825,12 @@ func (cc *Conn) AddOnClose(f EventFunc) {
 	cc.session.AddOnClose(f)
 }
 
+// HasObservation reports whether token belongs to an active observation.
+func (cc *Conn) HasObservation(token message.Token) bool {
+	_, ok := cc.observationHandler.GetObservation(token.Hash())
+	return ok
+}
+
 // RemoteAddr gets remote address.
 func (cc *Conn) RemoteAddr() net.Addr {
 	return cc.session.RemoteAddr()
