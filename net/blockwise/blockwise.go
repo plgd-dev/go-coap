@@ -317,11 +317,39 @@ func isBodyMethod(code codes.Code) bool {
 	}
 }
 
+// addBlock1RequestTagIfRequired gives client-created multi-block uploads a stable
+// identity for continuations that use different CoAP tokens.
+func addBlock1RequestTagIfRequired(r *pool.Message, maxSZX SZX) (func(), error) {
+	if r.HasOption(message.RequestTag) || !isRequestCode(r.Code()) || !isBodyMethod(r.Code()) {
+		return func() {}, nil
+	}
+	payloadSize, err := r.BodySize()
+	if err != nil {
+		return nil, payloadSizeError(err)
+	}
+	if payloadSize <= maxSZX.Size() {
+		return func() {}, nil
+	}
+	tag, err := message.GetToken()
+	if err != nil {
+		return nil, fmt.Errorf("cannot generate Request-Tag: %w", err)
+	}
+	if err := r.SetRequestTag(tag); err != nil {
+		return nil, fmt.Errorf("cannot set Request-Tag: %w", err)
+	}
+	return func() { r.Remove(message.RequestTag) }, nil
+}
+
 // Do sends an coap message and returns an coap response via blockwise transfer.
 func (b *BlockWise[C]) Do(r *pool.Message, maxSzx SZX, maxMessageSize uint32, remoteAddr net.Addr, do func(req *pool.Message) (*pool.Message, error)) (*pool.Message, error) {
 	if maxSzx > SZXBERT {
 		return nil, errors.New("invalid szx")
 	}
+	cleanupRequestTag, err := addBlock1RequestTagIfRequired(r, maxSzx)
+	if err != nil {
+		return nil, err
+	}
+	defer cleanupRequestTag()
 	exchangeKey, err := getExchangeKey(r.Token(), remoteAddr)
 	if err != nil {
 		return nil, err
@@ -516,12 +544,14 @@ func (b *BlockWise[C]) resolveBlock1ExchangeKey(r *pool.Message, remoteAddr net.
 	}
 	expectedOffset := num * szx.Size()
 	requestKey := getRequestMatchingKey(r, remoteAddr)
-	matchingKey, matches := b.findMatchingBlock1Transfer(requestKey, expectedOffset, blockProtectionIdentityFor(r))
-	if matches > 1 {
-		return 0, errors.New("cannot identify Block1 continuation: multiple transfers match")
-	}
-	if matches == 1 {
-		return matchingKey, nil
+	if r.HasOption(message.RequestTag) {
+		matchingKey, matches := b.findMatchingBlock1Transfer(requestKey, expectedOffset, blockProtectionIdentityFor(r))
+		if matches > 1 {
+			return 0, errors.New("cannot identify Block1 continuation: multiple transfers match")
+		}
+		if matches == 1 {
+			return matchingKey, nil
+		}
 	}
 	foreignKey, foreignMatches := b.findForeignBlock1Transfer(requestKey, expectedOffset, blockProtectionIdentityFor(r))
 	if foreignMatches > 1 {
@@ -773,6 +803,11 @@ func (b *BlockWise[C]) WriteMessage(request *pool.Message, maxSZX SZX, maxMessag
 	if err != nil {
 		return fmt.Errorf("cannot encode start sending message block option(%v,%v,%v): %w", maxSZX, 0, true, err)
 	}
+	cleanupRequestTag, err := addBlock1RequestTagIfRequired(request, maxSZX)
+	if err != nil {
+		return err
+	}
+	defer cleanupRequestTag()
 	exchangeKey, err := getExchangeKey(request.Token(), remoteAddr)
 	if err != nil {
 		return fmt.Errorf("cannot get exchange key from request(%v): %w", request, err)

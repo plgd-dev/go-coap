@@ -40,8 +40,8 @@ func ClassifyOption(id message.OptionID) OptionClass {
 	// Hop-Limit needs to be available to proxies to decrement it (RFC 8768).
 	case message.URIHost, message.URIPort, message.OSCORE, message.ProxyURI, message.ProxyScheme, message.HopLimit:
 		return ClassU
-	// Echo may be Inner or Outer, with independent values (RFC 9175).
-	case message.Echo, message.Observe, message.MaxAge, message.Block1, message.Block2, message.Size1, message.Size2,
+	// Echo and Request-Tag may be Inner or Outer, with independent values (RFC 9175 §2.2.1, §3.2.1).
+	case message.Echo, message.RequestTag, message.Observe, message.MaxAge, message.Block1, message.Block2, message.Size1, message.Size2,
 		message.NoResponse:
 		return ClassBoth
 	default:
