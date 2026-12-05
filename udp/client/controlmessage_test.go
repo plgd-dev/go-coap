@@ -237,6 +237,33 @@ func TestSetMessageWritesWithClientConnectionContext(t *testing.T) {
 	require.NoError(t, cc.Context().Err(), "a canceled source context must not close this connection")
 }
 
+func TestBlock2ContinuationWritesWithClientConnectionContext(t *testing.T) {
+	cc, session := newTestConnWithSession(t)
+	defer func() { require.NoError(t, cc.Close()) }()
+
+	// A received Block2 response carries the context of the request that
+	// started the transfer; that request may already be canceled.
+	transferCtx, cancelTransfer := context.WithCancel(context.Background())
+	cancelTransfer()
+	resp := cc.AcquireMessage(transferCtx)
+	resp.SetType(message.Acknowledgement)
+	resp.SetCode(codes.Content)
+	resp.SetToken(message.Token{1})
+	cc.ProcessReceivedMessageWithHandler(resp, func(w *responsewriter.ResponseWriter[*Conn], r *pool.Message) {
+		continuation := pool.NewMessage(r.Context())
+		continuation.SetCode(codes.GET)
+		continuation.SetToken(message.Token{2})
+		continuation.SetOptionUint32(message.Block2, 0x16)
+		w.SetMessage(continuation)
+	})
+
+	require.Eventually(t, func() bool {
+		return session.writtenCount() == 1
+	}, time.Second, 5*time.Millisecond)
+	require.Equal(t, codes.GET, session.writtenAt(0).Code())
+	require.NoError(t, cc.Context().Err(), "a canceled transfer context must not close this connection")
+}
+
 func TestProcessReceivedMessageRepliesFromOriginalDestinationIP(t *testing.T) {
 	// Regression for Fly.io / multi-homed UDP: when a request arrives with
 	// ControlMessage.Dst set to the public (or otherwise selected) destination IP,
