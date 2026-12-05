@@ -188,10 +188,10 @@ func TestBlockwiseDoWithoutDeadlineOutlastsTransferTimeout(t *testing.T) {
 		options.WithHandlerFunc(func(w *responsewriter.ResponseWriter[*client.Conn], req *pool.Message) {
 			handlerCalls.Add(1)
 			if req.Code() == codes.GET {
-				require.NoError(t, w.SetResponse(codes.Content, message.TextPlain, bytes.NewReader(body)))
+				assert.NoError(t, w.SetResponse(codes.Content, message.TextPlain, bytes.NewReader(body)))
 				return
 			}
-			require.NoError(t, w.SetResponse(codes.Changed, message.TextPlain, nil))
+			assert.NoError(t, w.SetResponse(codes.Changed, message.TextPlain, nil))
 		}),
 		options.WithRequestMonitor(func(*client.Conn, *pool.Message) (bool, error) {
 			time.Sleep(150 * time.Millisecond)
@@ -202,7 +202,7 @@ func TestBlockwiseDoWithoutDeadlineOutlastsTransferTimeout(t *testing.T) {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		require.NoError(t, server.Serve(listener))
+		assert.NoError(t, server.Serve(listener))
 	}()
 	defer func() {
 		server.Stop()
