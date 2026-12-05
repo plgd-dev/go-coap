@@ -53,6 +53,12 @@ The server's `GetMID` callback runs under the connection lock and must not
 block or re-enter the server. A random offset is added to its value, so it
 cannot deterministically select the initial MID.
 
+## Unknown critical options
+
+The 4.02 Bad Option diagnostic for a Confirmable UDP/DTLS request is limited so
+the reply is no larger than the triggering datagram. The diagnostic option list
+may therefore be truncated.
+
 ## Write deadlines and session closure
 
 Server writes use a five-second timeout by default, configurable with

@@ -2305,7 +2305,7 @@ func newMalformedMessageError(err error, datagram []byte, req *pool.Message) *Ma
 	return malformedErr
 }
 
-func (cc *Conn) processUnknownCriticalOptions(req *pool.Message) (bool, error) {
+func (cc *Conn) processUnknownCriticalOptions(req *pool.Message, requestSize int) (bool, error) {
 	if (req.Type() != message.Confirmable && req.Type() != message.NonConfirmable) || req.Code() < codes.GET || req.Code() >= 32 {
 		return false, nil
 	}
@@ -2327,7 +2327,7 @@ func (cc *Conn) processUnknownCriticalOptions(req *pool.Message) (bool, error) {
 	if req.Type() == message.Confirmable {
 		// RFC 7252 section 5.4.1: a NON message with an unrecognized critical
 		// option must be rejected (section 4.3), so it is dropped without a reply.
-		err = cc.respondUnknownCriticalOptions(req, unknownCriticalOpts)
+		err = cc.respondUnknownCriticalOptions(req, unknownCriticalOpts, requestSize)
 	}
 	cc.ReleaseMessage(req)
 	return true, err
@@ -2378,7 +2378,7 @@ func (cc *Conn) Process(cm *coapNet.ControlMessage, datagram []byte) error {
 	if cc.processIncomingOSCOREMessage(req, datagram) {
 		return nil
 	}
-	if handled, processErr := cc.processUnknownCriticalOptions(req); handled {
+	if handled, processErr := cc.processUnknownCriticalOptions(req, len(datagram)); handled {
 		return processErr
 	}
 	drop, monitorErr := cc.requestMonitor(cc, req)
@@ -2611,7 +2611,43 @@ func isQRequestInAckOrReset(req *pool.Message) bool {
 		req.Type() != message.Confirmable && req.Type() != message.NonConfirmable
 }
 
-func (cc *Conn) respondUnknownCriticalOptions(req *pool.Message, unknownCriticalOpts []message.OptionID) error {
+func formatUnknownCriticalOptionsDiagnostic(unknownCriticalOpts []message.OptionID, maxSize int) []byte {
+	const prefix = "unknown critical option(s): "
+	diagnostic := client.FormatUnknownCriticalOptionsDiagnostic(unknownCriticalOpts)
+	if len(diagnostic) <= maxSize {
+		return []byte(diagnostic)
+	}
+	if maxSize <= 0 {
+		return nil
+	}
+
+	optionIDs := strings.Split(strings.TrimPrefix(diagnostic, prefix), ",")
+	var bounded strings.Builder
+	includePrefix := len(prefix)+len(optionIDs[0]) <= maxSize
+	if includePrefix {
+		bounded.WriteString(prefix)
+	}
+	written := 0
+	for _, optionID := range optionIDs {
+		separator := ""
+		if written > 0 {
+			separator = ","
+		}
+		if bounded.Len()+len(separator)+len(optionID) > maxSize {
+			if written > 0 && bounded.Len()+len(separator)+3 <= maxSize {
+				bounded.WriteString(separator)
+				bounded.WriteString("...")
+			}
+			break
+		}
+		bounded.WriteString(separator)
+		bounded.WriteString(optionID)
+		written++
+	}
+	return []byte(bounded.String())
+}
+
+func (cc *Conn) respondUnknownCriticalOptions(req *pool.Message, unknownCriticalOpts []message.OptionID, requestSize int) error {
 	resp := cc.AcquireMessage(req.Context())
 	defer cc.ReleaseMessage(resp)
 
@@ -2619,8 +2655,14 @@ func (cc *Conn) respondUnknownCriticalOptions(req *pool.Message, unknownCritical
 	resp.SetToken(req.Token())
 	resp.SetType(message.Acknowledgement)
 	resp.SetMessageID(req.MessageID())
-	resp.SetContentFormat(message.TextPlain)
-	resp.SetBody(bytes.NewReader([]byte(client.FormatUnknownCriticalOptionsDiagnostic(unknownCriticalOpts))))
+	// Keep the diagnostic within the triggering datagram to avoid an oversized
+	// reply that can exceed the peer's accepted MTU.
+	maxDiagnosticSize := requestSize - (4 + len(req.Token()) + 1 + 1)
+	diagnostic := formatUnknownCriticalOptionsDiagnostic(unknownCriticalOpts, maxDiagnosticSize)
+	if len(diagnostic) > 0 {
+		resp.SetContentFormat(message.TextPlain)
+		resp.SetBody(bytes.NewReader(diagnostic))
+	}
 
 	cc.setControlInformation(req.ControlMessage())
 	cc.upsertControlInformation(resp)
