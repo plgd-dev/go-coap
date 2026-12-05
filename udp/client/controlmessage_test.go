@@ -35,7 +35,7 @@ func TestSetControlInformationUnicastCopiesAddress(t *testing.T) {
 
 	cc.setControlInformation(cm)
 
-	require.Equal(t, int64(9), cc.interfaceIndex.Load())
+	require.Zero(t, cc.interfaceIndex.Load())
 	stored := cc.localAddr.Load()
 	require.NotNil(t, stored)
 	expected := append(net.IP(nil), dst...)
@@ -46,7 +46,8 @@ func TestSetControlInformationUnicastCopiesAddress(t *testing.T) {
 }
 
 func TestSetControlInformationMulticastClearsAddress(t *testing.T) {
-	var cc Conn
+	cc, session := newTestConnWithSession(t)
+	session.raddr = &net.UDPAddr{IP: net.ParseIP("fe80::50"), Port: 5683, Zone: "eth0"}
 	addr := net.ParseIP("192.0.2.1").To4()
 	cc.localAddr.Store(&addr)
 
@@ -54,6 +55,39 @@ func TestSetControlInformationMulticastClearsAddress(t *testing.T) {
 
 	require.Equal(t, int64(11), cc.interfaceIndex.Load())
 	require.Nil(t, cc.localAddr.Load())
+}
+
+func TestSetControlInformationMulticastDoesNotPinGlobalPeerInterface(t *testing.T) {
+	cc, session := newTestConnWithSession(t)
+
+	publicIP := net.ParseIP("203.0.113.10").To4()
+	cc.setControlInformation(&coapNet.ControlMessage{Dst: publicIP, IfIndex: 2})
+	// A multicast datagram from the same peer address arriving on another interface
+	// must not redirect later traffic for the peer to that interface.
+	cc.setControlInformation(&coapNet.ControlMessage{Dst: net.ParseIP("224.0.1.187").To4(), IfIndex: 3})
+	require.Zero(t, cc.interfaceIndex.Load())
+
+	req := cc.AcquireMessage(context.Background())
+	req.SetType(message.NonConfirmable)
+	req.SetCode(codes.Content)
+	token, err := message.GetToken()
+	require.NoError(t, err)
+	req.SetToken(token)
+	req.SetMessageID(7)
+	require.NoError(t, cc.WriteMessage(req))
+
+	written := session.lastWritten()
+	require.NotNil(t, written)
+	require.Zero(t, written.ControlMessage().GetIfIndex())
+}
+
+func TestSetControlInformationLinkLocalKeepsInterfaceIndex(t *testing.T) {
+	var cc Conn
+	dst := net.ParseIP("169.254.1.1").To4()
+
+	cc.setControlInformation(&coapNet.ControlMessage{Dst: dst, IfIndex: 9})
+
+	require.Equal(t, int64(9), cc.interfaceIndex.Load())
 }
 
 func TestUpsertControlInformationUsesOriginalDestinationAsSrc(t *testing.T) {
@@ -69,7 +103,7 @@ func TestUpsertControlInformationUsesOriginalDestinationAsSrc(t *testing.T) {
 
 	cm := msg.ControlMessage()
 	require.NotNil(t, cm)
-	require.Equal(t, 3, cm.IfIndex)
+	require.Zero(t, cm.IfIndex)
 	require.True(t, cm.Src.Equal(publicIP))
 }
 
@@ -251,15 +285,16 @@ func TestProcessReceivedMessageRepliesFromOriginalDestinationIP(t *testing.T) {
 	cm := written.ControlMessage()
 	require.NotNil(t, cm, "response must carry a control message with Src set")
 	require.True(t, cm.Src.Equal(publicIP), "Src=%v want %v", cm.Src, publicIP)
-	require.Equal(t, 5, cm.IfIndex)
+	require.Zero(t, cm.IfIndex)
 }
 
 func TestWriteMessageUsesStoredOriginalDestinationIP(t *testing.T) {
 	cc, session := newTestConnWithSession(t)
 
 	publicIP := net.ParseIP("203.0.113.10").To4()
-	// Simulate a previously received request that taught the conn its public local IP.
+	// A later datagram from another interface must not redirect this connection.
 	cc.setControlInformation(&coapNet.ControlMessage{Dst: publicIP, IfIndex: 2})
+	cc.setControlInformation(&coapNet.ControlMessage{Dst: publicIP, IfIndex: 3})
 
 	req := cc.AcquireMessage(context.Background())
 	req.SetType(message.NonConfirmable)
@@ -276,7 +311,7 @@ func TestWriteMessageUsesStoredOriginalDestinationIP(t *testing.T) {
 	cm := written.ControlMessage()
 	require.NotNil(t, cm)
 	require.True(t, cm.Src.Equal(publicIP), "Src=%v want %v", cm.Src, publicIP)
-	require.Equal(t, 2, cm.IfIndex)
+	require.Zero(t, cm.IfIndex)
 }
 
 func TestAsyncPingUsesStoredOriginalDestinationIP(t *testing.T) {
@@ -294,7 +329,7 @@ func TestAsyncPingUsesStoredOriginalDestinationIP(t *testing.T) {
 	cm := written.ControlMessage()
 	require.NotNil(t, cm, "keepalive ping must carry control message with Src set")
 	require.True(t, cm.Src.Equal(publicIP), "Src=%v want %v", cm.Src, publicIP)
-	require.Equal(t, 4, cm.IfIndex)
+	require.Zero(t, cm.IfIndex)
 	require.Equal(t, codes.Empty, written.Code())
 	require.Equal(t, message.Confirmable, written.Type())
 }

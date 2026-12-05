@@ -53,6 +53,17 @@ The server's `GetMID` callback runs under the connection lock and must not
 block or re-enter the server. A random offset is added to its value, so it
 cannot deterministically select the initial MID.
 
+## Interface selection
+
+For global unicast destinations, UDP server replies preserve the destination
+address as their source but leave interface selection to the operating
+system's routing table. An incoming datagram cannot pin later traffic for
+that peer to its arrival interface. The same applies to multicast requests
+from a peer with a routable address: the response is unicast to the peer
+(RFC 7252, Section 8.2). Interface indices are retained for link-local
+destinations and for multicast requests from link-local peers, where they may
+be required.
+
 ## Write deadlines and session closure
 
 Server writes use a five-second timeout by default, configurable with
