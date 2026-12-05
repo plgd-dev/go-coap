@@ -65,7 +65,7 @@ func TestGetConnOnlyChecksInactivity(t *testing.T) {
 	remote := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 12345}
 	local := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5683}
 	session := NewSession(context.Background(), context.Background(), nil, remote, 1024, 1024, false)
-	defer session.shutdown()
+	defer session.shutdown(nil)
 	defer session.Close()
 	cache := &expirationRecordingCache{}
 	monitor := &expirationRecordingMonitor{}

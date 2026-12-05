@@ -1,7 +1,9 @@
 package client
 
 import (
+	"context"
 	"sync"
+	stdatomic "sync/atomic"
 
 	"github.com/plgd-dev/go-coap/v3/message/pool"
 	"github.com/plgd-dev/go-coap/v3/pkg/sync/atomic"
@@ -10,6 +12,7 @@ import (
 type ReceivedMessageReaderClient interface {
 	Done() <-chan struct{}
 	ProcessReceivedMessage(req *pool.Message)
+	ReleaseMessage(req *pool.Message)
 }
 
 type ReceivedMessageReader[C ReceivedMessageReaderClient] struct {
@@ -20,6 +23,12 @@ type ReceivedMessageReader[C ReceivedMessageReaderClient] struct {
 		mutex           sync.Mutex
 		loopDone        chan struct{}
 		readingMessages *atomic.Bool
+		stopping        chan struct{}
+		stopped         bool
+		drained         chan struct{}
+		activeHandlers  stdatomic.Int32
+		loops           sync.WaitGroup
+		pushers         sync.WaitGroup
 	}
 }
 
@@ -32,12 +41,21 @@ func NewReceivedMessageReader[C ReceivedMessageReaderClient](cc C, queueSize int
 			mutex           sync.Mutex
 			loopDone        chan struct{}
 			readingMessages *atomic.Bool
+			stopping        chan struct{}
+			stopped         bool
+			drained         chan struct{}
+			activeHandlers  stdatomic.Int32
+			loops           sync.WaitGroup
+			pushers         sync.WaitGroup
 		}{
 			loopDone:        make(chan struct{}),
 			readingMessages: atomic.NewBool(true),
+			stopping:        make(chan struct{}),
+			drained:         make(chan struct{}),
 		},
 	}
 
+	r.private.loops.Add(1)
 	go r.loop(r.private.loopDone, r.private.readingMessages)
 	return &r
 }
@@ -47,6 +65,30 @@ func (r *ReceivedMessageReader[C]) C() chan<- *pool.Message {
 	return r.queue
 }
 
+// Push queues a received message unless shutdown has started or ctx is done.
+// It returns false when the message was not queued; the caller keeps ownership of it then.
+func (r *ReceivedMessageReader[C]) Push(ctx context.Context, req *pool.Message) bool {
+	r.private.mutex.Lock()
+	if r.private.stopped {
+		r.private.mutex.Unlock()
+		return false
+	}
+	r.private.pushers.Add(1)
+	r.private.mutex.Unlock()
+	defer r.private.pushers.Done()
+
+	select {
+	case r.queue <- req:
+		return true
+	case <-r.private.stopping:
+		return false
+	case <-ctx.Done():
+		return false
+	case <-r.cc.Done():
+		return false
+	}
+}
+
 // The loop function continuously listens to messages. IT can be replaced with a new one by calling the TryToReplaceLoop function,
 // ensuring that only one loop is reading from the queue at a time.
 // The loopDone channel is used to signal when the loop should be closed.
@@ -54,16 +96,35 @@ func (r *ReceivedMessageReader[C]) C() chan<- *pool.Message {
 // When the loop is not reading from the queue, it sets readingMessages to false, and when it starts reading again, it sets it to true.
 // If the client is closed, the loop also closes.
 func (r *ReceivedMessageReader[C]) loop(loopDone chan struct{}, readingMessages *atomic.Bool) {
+	defer r.private.loops.Done()
 	for {
+		select {
+		case <-r.private.stopping:
+			return
+		default:
+		}
 		select {
 		// if the loop is replaced, the old loop will be closed
 		case <-loopDone:
 			return
+		case <-r.private.stopping:
+			return
 		// process received message until the queue is empty
 		case req := <-r.queue:
+			// Count the handler before checking stopping, so stop observes either
+			// the active handler or a loop that will not start one.
+			r.private.activeHandlers.Add(1)
+			select {
+			case <-r.private.stopping:
+				r.private.activeHandlers.Add(-1)
+				r.cc.ReleaseMessage(req)
+				return
+			default:
+			}
 			// This signalizes that the loop is not reading messages.
 			readingMessages.Store(false)
 			r.cc.ProcessReceivedMessage(req)
+			r.private.activeHandlers.Add(-1)
 			// This signalizes that the loop is reading messages. We call mutex because we want to ensure that TryToReplaceLoop has ended and
 			// loopDone is closed if it was replaced.
 			r.private.mutex.Lock()
@@ -82,7 +143,7 @@ func (r *ReceivedMessageReader[C]) loop(loopDone chan struct{}, readingMessages 
 // and new loopDone and readingMessages channels and variables are created.
 func (r *ReceivedMessageReader[C]) TryToReplaceLoop() {
 	r.private.mutex.Lock()
-	if r.private.readingMessages.Load() {
+	if r.private.stopped || r.private.readingMessages.Load() {
 		r.private.mutex.Unlock()
 		return
 	}
@@ -92,5 +153,59 @@ func (r *ReceivedMessageReader[C]) TryToReplaceLoop() {
 	readingMessages := atomic.NewBool(true)
 	r.private.loopDone = loopDone
 	r.private.readingMessages = readingMessages
+	r.private.loops.Add(1)
 	go r.loop(loopDone, readingMessages)
+}
+
+// stop stops message dispatch. It returns a channel that is closed once every
+// active handler has returned and queued messages have been released, and
+// reports whether a handler was active when dispatch stopped.
+func (r *ReceivedMessageReader[C]) stop() (<-chan struct{}, bool) {
+	r.private.mutex.Lock()
+	defer r.private.mutex.Unlock()
+	if !r.private.stopped {
+		r.private.stopped = true
+		close(r.private.stopping)
+		go r.drain()
+	}
+	return r.private.drained, r.private.activeHandlers.Load() > 0
+}
+
+func (r *ReceivedMessageReader[C]) drain() {
+	defer close(r.private.drained)
+	r.private.pushers.Wait()
+	r.private.loops.Wait()
+	for {
+		select {
+		case req := <-r.queue:
+			r.cc.ReleaseMessage(req)
+		default:
+			return
+		}
+	}
+}
+
+// StopAndWait stops message dispatch, waits for active handlers to return,
+// and releases messages that were queued but not yet processed.
+// It must not be called from a handler.
+func (r *ReceivedMessageReader[C]) StopAndWait() {
+	drained, _ := r.stop()
+	<-drained
+}
+
+// StopAndThen stops message dispatch and calls f once active handlers have
+// returned and queued messages have been released. When no handler is active,
+// f is called before StopAndThen returns; otherwise it is called from a new
+// goroutine, so StopAndThen may be called from a handler.
+func (r *ReceivedMessageReader[C]) StopAndThen(f func()) {
+	drained, active := r.stop()
+	if !active {
+		<-drained
+		f()
+		return
+	}
+	go func() {
+		<-drained
+		f()
+	}()
 }

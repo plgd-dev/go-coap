@@ -1,0 +1,148 @@
+package udp_test
+
+import (
+	"context"
+	"net"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/plgd-dev/go-coap/v3/message"
+	"github.com/plgd-dev/go-coap/v3/message/codes"
+	"github.com/plgd-dev/go-coap/v3/message/pool"
+	coapNet "github.com/plgd-dev/go-coap/v3/net"
+	"github.com/plgd-dev/go-coap/v3/net/responsewriter"
+	"github.com/plgd-dev/go-coap/v3/options"
+	"github.com/plgd-dev/go-coap/v3/udp"
+	"github.com/plgd-dev/go-coap/v3/udp/client"
+	"github.com/plgd-dev/go-coap/v3/udp/coder"
+	udpServer "github.com/plgd-dev/go-coap/v3/udp/server"
+	"github.com/stretchr/testify/require"
+)
+
+func marshalNonGET(t *testing.T, mid int32) []byte {
+	req := pool.NewMessage(context.Background())
+	req.SetCode(codes.GET)
+	req.SetType(message.NonConfirmable)
+	req.SetMessageID(mid)
+	require.NoError(t, req.SetPath("/resource"))
+	data, err := req.MarshalWithEncoder(coder.DefaultCoder)
+	require.NoError(t, err)
+	return data
+}
+
+// A closed connection whose handler is still running must not stall the server
+// read loop for other peers.
+func TestServerReadLoopNotBlockedByActiveHandlerOfClosedConn(t *testing.T) {
+	listener, err := coapNet.NewListenUDP("udp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer func() { _ = listener.Close() }()
+	blocked := make(chan struct{})
+	releaseHandler := make(chan struct{})
+	otherHandled := make(chan struct{})
+	var otherOnce sync.Once
+	var first atomic.Bool
+	server := udp.NewServer(options.WithHandlerFunc(func(w *responsewriter.ResponseWriter[*client.Conn], _ *pool.Message) {
+		if first.CompareAndSwap(false, true) {
+			require.NoError(t, w.Conn().Close())
+			close(blocked)
+			<-releaseHandler
+			return
+		}
+		otherOnce.Do(func() { close(otherHandled) })
+	}))
+	serverDone := make(chan error, 1)
+	go func() { serverDone <- server.Serve(listener) }()
+	defer func() {
+		server.Stop()
+		require.NoError(t, <-serverDone)
+	}()
+	defer close(releaseHandler)
+
+	firstPeer, err := net.Dial("udp4", listener.LocalAddr().String())
+	require.NoError(t, err)
+	defer firstPeer.Close()
+	_, err = firstPeer.Write(marshalNonGET(t, 1))
+	require.NoError(t, err)
+	select {
+	case <-blocked:
+	case <-time.After(5 * time.Second):
+		t.Fatal("first handler did not start")
+	}
+	// The read loop finds the closed connection and closes it while its handler is active.
+	_, err = firstPeer.Write(marshalNonGET(t, 2))
+	require.NoError(t, err)
+
+	second, err := net.Dial("udp4", listener.LocalAddr().String())
+	require.NoError(t, err)
+	defer second.Close()
+	deadline := time.After(5 * time.Second)
+	for mid := int32(1); ; mid++ {
+		_, err = second.Write(marshalNonGET(t, mid))
+		require.NoError(t, err)
+		select {
+		case <-otherHandled:
+			return
+		case <-time.After(100 * time.Millisecond):
+		case <-deadline:
+			t.Fatal("server read loop is blocked by an active handler of a closed connection")
+		}
+	}
+}
+
+func TestServerStopFromHandlerRunsOnCloseAfterHandler(t *testing.T) {
+	listener, err := coapNet.NewListenUDP("udp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer func() { _ = listener.Close() }()
+	var server *udpServer.Server
+	stopped := make(chan struct{})
+	releaseHandler := make(chan struct{})
+	handlerDone := make(chan struct{})
+	onClose := make(chan struct{})
+	server = udp.NewServer(options.WithHandlerFunc(func(w *responsewriter.ResponseWriter[*client.Conn], _ *pool.Message) {
+		defer close(handlerDone)
+		w.Conn().AddOnClose(func() {
+			select {
+			case <-handlerDone:
+			default:
+				t.Error("OnClose ran before the active handler finished")
+			}
+			close(onClose)
+		})
+		server.Stop()
+		close(stopped)
+		<-releaseHandler
+	}))
+	serverDone := make(chan error, 1)
+	go func() { serverDone <- server.Serve(listener) }()
+
+	conn, err := net.Dial("udp4", listener.LocalAddr().String())
+	require.NoError(t, err)
+	defer conn.Close()
+	_, err = conn.Write(marshalNonGET(t, 1))
+	require.NoError(t, err)
+
+	select {
+	case <-stopped:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Stop called from a handler did not return")
+	}
+	select {
+	case <-onClose:
+		t.Fatal("OnClose ran before the active handler finished")
+	default:
+	}
+	close(releaseHandler)
+	select {
+	case <-onClose:
+	case <-time.After(5 * time.Second):
+		t.Fatal("OnClose was not called after the handler finished")
+	}
+	select {
+	case err := <-serverDone:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("Serve did not return")
+	}
+}

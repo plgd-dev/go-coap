@@ -819,8 +819,8 @@ func (cc *Conn) SetTCPSignalReceivedHandler(handler TCPSignalReceivedHandler) {
 	cc.tcpSignalReceivedHandler = handler
 }
 
-// AddOnClose calls f when connection processing ends. If shutdown has already
-// started, f is called immediately.
+// AddOnClose calls f when connection processing ends. If close callbacks have
+// already run, f is called immediately.
 func (cc *Conn) AddOnClose(f EventFunc) {
 	cc.session.AddOnClose(f)
 }
@@ -1176,8 +1176,7 @@ func (cc *Conn) pushToReceivedMessageQueue(r *pool.Message) {
 	if cc.handleSignals(r) {
 		return
 	}
-	select {
-	case cc.receivedMessageReader.C() <- r:
-	case <-cc.Context().Done():
+	if !cc.receivedMessageReader.Push(cc.Context(), r) {
+		cc.ReleaseMessage(r)
 	}
 }

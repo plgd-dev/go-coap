@@ -105,7 +105,7 @@ func (s *Session) SetContextValue(key interface{}, val interface{}) {
 	s.ctx.Store(&ctx)
 }
 
-// Done signalizes that connection is not more processed.
+// Done signals that connection shutdown has started.
 func (s *Session) Done() <-chan struct{} {
 	return s.doneCtx.Done()
 }
@@ -114,9 +114,20 @@ func (s *Session) AddOnClose(f EventFunc) {
 	s.onClose.Add(f)
 }
 
-func (s *Session) shutdown() {
-	defer s.doneCancel()
+func (s *Session) shutdown(stopReceivedMessages func()) {
+	s.doneCancel()
+	if stopReceivedMessages != nil {
+		stopReceivedMessages()
+	}
 	s.onClose.Close()
+}
+
+// shutdownAndThen is like shutdown, but when a handler is still active the
+// close callbacks run after it returns instead of blocking the caller, which
+// may be the server read loop or the handler itself.
+func (s *Session) shutdownAndThen(stopReceivedMessagesAndThen func(func())) {
+	s.doneCancel()
+	stopReceivedMessagesAndThen(s.onClose.Close)
 }
 
 // Close cancels the session and blocks until in-flight writes have drained.
@@ -230,7 +241,7 @@ func (s *Session) Run(cc *client.Conn) (err error) {
 		if err == nil {
 			err = err1
 		}
-		s.shutdown()
+		s.shutdown(cc.StopReceivedMessageProcessing)
 	}()
 	// One extra byte so that a datagram larger than the MTU is detected
 	// instead of being silently truncated and processed.

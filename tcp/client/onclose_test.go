@@ -10,7 +10,7 @@ func TestSessionAddOnCloseAfterShutdown(t *testing.T) {
 	s := &Session{done: make(chan struct{})}
 	var calls int
 	s.AddOnClose(func() { calls++ })
-	s.shutdown()
+	s.shutdown(nil)
 	require.Equal(t, 1, calls)
 	select {
 	case <-s.Done():
