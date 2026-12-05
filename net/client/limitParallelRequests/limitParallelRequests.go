@@ -32,6 +32,7 @@ type LimitParallelRequests struct {
 	limit         *semaphore.Weighted
 	do            DoFunc
 	doObserve     DoObserveFunc
+	beforeWait    func()
 	// only one request can be processed by one endpoint
 	endpointQueues *coapSync.Map[uint64, *endpointQueue]
 }
@@ -51,6 +52,12 @@ func New(limit, endpointLimit int64, do DoFunc, doObserve DoObserveFunc) *LimitP
 		doObserve:      doObserve,
 		endpointQueues: coapSync.NewMap[uint64, *endpointQueue](),
 	}
+}
+
+// SetBeforeWait sets a callback that is called before processing each request.
+// It must be called before the first request.
+func (c *LimitParallelRequests) SetBeforeWait(beforeWait func()) {
+	c.beforeWait = beforeWait
 }
 
 func hash(opts message.Options) uint64 {
@@ -114,6 +121,9 @@ func (c *LimitParallelRequests) releaseEndpoint(endpointLimitKey uint64) {
 // further tokenless requests are blocked to prevent late-response miscorrelation. Recreate the connection
 // to unblock tokenless requests; token-based requests remain usable.
 func (c *LimitParallelRequests) Do(req *pool.Message) (*pool.Message, error) {
+	if c.beforeWait != nil {
+		c.beforeWait()
+	}
 	endpointLimitKey := hash(req.Options())
 	if err := c.acquireEndpoint(req.Context(), endpointLimitKey); err != nil {
 		return nil, fmt.Errorf("cannot process request %v for client endpoint limit: %w", req, err)
@@ -127,6 +137,9 @@ func (c *LimitParallelRequests) Do(req *pool.Message) (*pool.Message, error) {
 }
 
 func (c *LimitParallelRequests) DoObserve(req *pool.Message, observeFunc func(req *pool.Message)) (Observation, error) {
+	if c.beforeWait != nil {
+		c.beforeWait()
+	}
 	endpointLimitKey := hash(req.Options())
 	if err := c.acquireEndpoint(req.Context(), endpointLimitKey); err != nil {
 		return nil, fmt.Errorf("cannot process observe request %v for client endpoint limit: %w", req, err)

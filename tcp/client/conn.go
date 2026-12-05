@@ -203,6 +203,9 @@ func NewConnWithOpts(connection *coapNet.Conn, cfg *Config, opts ...Option) *Con
 		oscoreObservations:              make(map[string]tcpOSCORERequestContext),
 	}
 	limitParallelRequests := limitparallelrequests.New(cfg.LimitClientParallelRequests, cfg.LimitClientEndpointParallelRequests, cc.do, cc.doObserve)
+	limitParallelRequests.SetBeforeWait(func() {
+		cc.receivedMessageReader.TryToReplaceLoop()
+	})
 	cc.observationHandler = observation.NewHandler(&cc, cfg.Handler, limitParallelRequests.Do)
 	cc.Client = client.New(&cc, cc.observationHandler, cfg.GetToken, limitParallelRequests)
 	cc.blockWise = cfgOpts.CreateBlockWise(&cc)
@@ -270,8 +273,6 @@ func (cc *Conn) doInternal(req *pool.Message) (_ *pool.Message, err error) {
 		return nil, fmt.Errorf("cannot write request: %w", err)
 	}
 	cc.retainTCPOSCOREResponseRequirement(req)
-
-	cc.receivedMessageReader.TryToReplaceLoop()
 
 	select {
 	case <-req.Context().Done():
