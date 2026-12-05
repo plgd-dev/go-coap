@@ -26,6 +26,7 @@ type q2SendTransfer struct {
 	delay                  time.Duration
 	identity               string
 	mode                   message.Type
+	observationSlot        bool
 	hasRequestMessageID    bool
 	requestMessageID       int32
 	terminalObservationKey string
@@ -141,8 +142,7 @@ func (b *Engine[C]) invalidateTerminalQ2Observation(r *pool.Message, remoteAddr 
 	}
 	delete(b.q2Senders, key)
 	b.q2SendBytes -= transfer.size
-	b.qReleaseBytes(transfer.size)
-	b.qReleaseTransfer()
+	b.qReleaseResponse(transfer)
 	b.cc.ReleaseMessage(transfer.message)
 	if transport, ok := any(b.cc).(Transport); ok {
 		transport.CancelQBlock("q2:" + key)
@@ -257,8 +257,7 @@ func (b *Engine[C]) removeQ2SenderLocked(key string) {
 	}
 	delete(b.q2Senders, key)
 	b.q2SendBytes -= transfer.size
-	b.qReleaseBytes(transfer.size)
-	b.qReleaseTransfer()
+	b.qReleaseResponse(transfer)
 	b.cc.ReleaseMessage(transfer.message)
 }
 
@@ -496,15 +495,21 @@ func (b *Engine[C]) cacheQBlock2ResponseForRequest(ctx context.Context, key, ide
 func (b *Engine[C]) cacheQBlock2Notification(ctx context.Context, key, identity string, response *pool.Message,
 	mode message.Type, generation *qObservation, requestMessageID *int32,
 ) (*q2SendTransfer, error) {
-	stored, size, err := b.snapshotQ2NotificationBody(ctx, response)
+	stored, size, err := b.snapshotQ2NotificationBody(ctx, response, generation == nil)
 	if err != nil {
+		if generation != nil && errors.Is(err, ErrQBlockTooLarge) {
+			return b.cacheQBlock2NotificationWithExistingBody(ctx, key, identity, response, mode, generation,
+				requestMessageID)
+		}
 		return nil, err
 	}
 	retained := false
 	defer func() {
 		if !retained {
 			b.qReleaseBytes(size)
-			b.qReleaseTransfer()
+			if generation == nil {
+				b.qReleaseTransfer()
+			}
 		}
 	}()
 	etag, _ := stored.GetOptionBytes(message.ETag)
@@ -529,7 +534,81 @@ func (b *Engine[C]) cacheQBlock2Notification(ctx context.Context, key, identity 
 		return nil, ErrQBlockTooLarge
 	}
 	b.q2SendBytes += size
+	transfer := b.newQ2SendTransfer(response, stored, size, identity, mode, generation, requestMessageID)
+	b.q2Senders[key] = transfer
 	retained = true
+	b.finishQNotificationLocked(generation, transfer, response.HasOption(message.Observe))
+	b.q2SendMu.Unlock()
+	return transfer, nil
+}
+
+func (b *Engine[C]) cacheQBlock2NotificationWithExistingBody(ctx context.Context, key, identity string,
+	response *pool.Message, mode message.Type, generation *qObservation, requestMessageID *int32,
+) (*q2SendTransfer, error) {
+	size, err := response.BodySize()
+	if err != nil {
+		return nil, err
+	}
+	if size < 0 {
+		return nil, ErrQBlockInvalidSize
+	}
+	if size > q1DefaultMaxBodySize {
+		return nil, ErrQBlockTooLarge
+	}
+
+	// Keep the old transfer stable while its quota is credited to the replacement.
+	b.q2SendMu.Lock()
+	if closedErr := qClosedError(b.q2Closed); closedErr != nil {
+		b.q2SendMu.Unlock()
+		return nil, closedErr
+	}
+	if validateErr := b.validateQNotificationLocked(generation); validateErr != nil {
+		b.q2SendMu.Unlock()
+		return nil, validateErr
+	}
+	old := b.q2Senders[key]
+	if old == nil {
+		b.q2SendMu.Unlock()
+		return nil, ErrQBlockTooLarge
+	}
+	reservedBytes := max(int64(0), size-old.size)
+	if !b.qReserveBytes(reservedBytes) {
+		b.q2SendMu.Unlock()
+		return nil, ErrQBlockTooLarge
+	}
+	stored, err := b.snapshotQ2Body(ctx, response, size)
+	if err != nil {
+		b.qReleaseBytes(reservedBytes)
+		b.q2SendMu.Unlock()
+		return nil, err
+	}
+	etag, _ := stored.GetOptionBytes(message.ETag)
+	response.SetOptionBytes(message.ETag, etag)
+	stored.SetType(mode)
+
+	if transport, ok := any(b.cc).(Transport); ok {
+		transport.CancelQBlock("q2:" + key)
+	}
+	delete(b.q2Senders, key)
+	b.q2SendBytes -= old.size
+	if old.size > size {
+		b.qReleaseBytes(old.size - size)
+	}
+	if !old.observationSlot {
+		b.qReleaseTransfer()
+	}
+	b.cc.ReleaseMessage(old.message)
+	b.q2SendBytes += size
+	transfer := b.newQ2SendTransfer(response, stored, size, identity, mode, generation, requestMessageID)
+	b.q2Senders[key] = transfer
+	b.finishQNotificationLocked(generation, transfer, response.HasOption(message.Observe))
+	b.q2SendMu.Unlock()
+	return transfer, nil
+}
+
+func (b *Engine[C]) newQ2SendTransfer(response, stored *pool.Message, size int64, identity string, mode message.Type,
+	generation *qObservation, requestMessageID *int32,
+) *q2SendTransfer {
 	maxAge, maxAgeErr := response.GetOptionUint32(message.MaxAge)
 	if maxAgeErr != nil {
 		maxAge = 60
@@ -543,20 +622,17 @@ func (b *Engine[C]) cacheQBlock2Notification(ctx context.Context, key, identity 
 	transfer := &q2SendTransfer{
 		message: stored, expires: time.Now().Add(lifetime),
 		size: size, identity: identity, mode: mode, hasRequestMessageID: hasRequestMessageID,
-		requestMessageID: requestMID,
-		sentThrough:      -1, delay: b.config.nonDelay(),
+		observationSlot: generation != nil, requestMessageID: requestMID,
+		sentThrough: -1, delay: b.config.nonDelay(),
 	}
-	b.q2Senders[key] = transfer
 	observePresent := response.HasOption(message.Observe)
 	if generation != nil && !observePresent {
 		transfer.terminalObservationKey = generation.registrationKey
 	}
-	b.finishQNotificationLocked(generation, observePresent)
-	b.q2SendMu.Unlock()
-	return transfer, nil
+	return transfer
 }
 
-func (b *Engine[C]) snapshotQ2NotificationBody(ctx context.Context, response *pool.Message) (*pool.Message, int64, error) {
+func (b *Engine[C]) snapshotQ2NotificationBody(ctx context.Context, response *pool.Message, reserveTransfer bool) (*pool.Message, int64, error) {
 	size, err := response.BodySize()
 	if err != nil {
 		return nil, 0, err
@@ -570,14 +646,16 @@ func (b *Engine[C]) snapshotQ2NotificationBody(ctx context.Context, response *po
 	if !b.qReserveBytes(size) {
 		return nil, 0, ErrQBlockTooLarge
 	}
-	if !b.qReserveTransfer() {
+	if reserveTransfer && !b.qReserveTransfer() {
 		b.qReleaseBytes(size)
 		return nil, 0, ErrQBlockTooLarge
 	}
 	stored, err := b.snapshotQ2Body(ctx, response, size)
 	if err != nil {
 		b.qReleaseBytes(size)
-		b.qReleaseTransfer()
+		if reserveTransfer {
+			b.qReleaseTransfer()
+		}
 		return nil, 0, err
 	}
 	return stored, size, nil

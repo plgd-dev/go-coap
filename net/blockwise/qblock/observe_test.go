@@ -6,6 +6,7 @@ import (
 	"io"
 	"strconv"
 	"testing"
+	"time"
 
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
@@ -300,4 +301,151 @@ func TestQBlockAssemblyRetainedPayloadBudget(t *testing.T) {
 			require.EqualValues(t, bodySize, read)
 		})
 	}
+}
+
+func qTestRegisteredObservation(t *testing.T, engine *Engine[*qTestTransport], token string) *qObservation {
+	t.Helper()
+	request := pool.NewMessage(context.Background())
+	request.SetCode(codes.GET)
+	request.SetType(message.Confirmable)
+	request.SetToken([]byte(token))
+	require.NoError(t, request.SetPath("/sensor"))
+	request.SetObserve(0)
+	require.NoError(t, engine.registerQObservation(request, nil, SZX16))
+	generation := engine.qObservations[qObservationKey([]byte(token), nil)]
+	require.NotNil(t, generation)
+	return generation
+}
+
+func qTestNotification(sequence *uint32, size int) *pool.Message {
+	response := pool.NewMessage(context.Background())
+	response.SetCode(codes.Content)
+	response.SetType(message.Confirmable)
+	response.SetToken([]byte("observe"))
+	if sequence != nil {
+		response.SetObserve(*sequence)
+	}
+	response.SetBody(bytes.NewReader(bytes.Repeat([]byte{1}, size)))
+	return response
+}
+
+func TestQBlockNotificationSlotLifecycle(t *testing.T) {
+	bytesBefore, transfersBefore := qRetainedBytes.Load(), qRetainedTransfers.Load()
+	transport := &qTestTransport{testClient: newTestClient(), jobs: make(map[string]qBlockTestJob)}
+	engine := New(transport, nil)
+	defer engine.CloseQBlockTransfers()
+
+	generation := qTestRegisteredObservation(t, engine, "observe")
+	firstSequence := uint32(1)
+	handled, err := engine.WriteNotification(qTestNotification(&firstSequence, 10), nil)
+	require.NoError(t, err)
+	require.True(t, handled)
+	require.Equal(t, transfersBefore+1, qRetainedTransfers.Load(),
+		"the retained body shares the registered observation's transfer slot")
+	require.True(t, engine.q2Senders[generation.key].observationSlot)
+
+	secondSequence := uint32(2)
+	handled, err = engine.WriteNotification(qTestNotification(&secondSequence, 10), nil)
+	require.NoError(t, err)
+	require.True(t, handled)
+	require.Equal(t, transfersBefore+1, qRetainedTransfers.Load(),
+		"replacing a body must not consume another transfer slot")
+	require.Equal(t, int64(10), engine.q2SendBytes)
+
+	engine.CheckExpirations(time.Now().Add(time.Hour))
+	require.Equal(t, bytesBefore, qRetainedBytes.Load())
+	require.Equal(t, transfersBefore+1, qRetainedTransfers.Load(),
+		"expiring the body must not release the active observation's slot")
+	processTransfers := int64(qProcessMaxTransfers) - qRetainedTransfers.Load()
+	engineTransfers := int64(qEngineMaxTransfers) - engine.qRetainedTransfers.Load()
+	qRetainedTransfers.Add(processTransfers)
+	engine.qRetainedTransfers.Add(engineTransfers)
+	func() {
+		defer qRetainedTransfers.Add(-processTransfers)
+		defer engine.qRetainedTransfers.Add(-engineTransfers)
+		thirdSequence := uint32(3)
+		handled, err = engine.WriteNotification(qTestNotification(&thirdSequence, 10), nil)
+		require.NoError(t, err)
+		require.True(t, handled, "a notification must reuse the observer slot after its body expires")
+	}()
+	require.Equal(t, transfersBefore+1, qRetainedTransfers.Load())
+
+	engine.CancelQBlockObservation([]byte("observe"), nil)
+	require.Equal(t, bytesBefore, qRetainedBytes.Load())
+	require.Equal(t, transfersBefore, qRetainedTransfers.Load())
+
+	generation = qTestRegisteredObservation(t, engine, "observe")
+	handled, err = engine.WriteNotification(qTestNotification(&firstSequence, 10), nil)
+	require.NoError(t, err)
+	require.True(t, handled)
+	handled, err = engine.WriteNotification(qTestNotification(nil, 10), nil)
+	require.NoError(t, err)
+	require.True(t, handled)
+	require.Empty(t, engine.qObservations)
+	require.False(t, engine.q2Senders[generation.key].observationSlot,
+		"the terminal body inherits the slot after its observation ends")
+	require.Equal(t, transfersBefore+1, qRetainedTransfers.Load())
+
+	engine.CheckExpirations(time.Now().Add(time.Hour))
+	require.Equal(t, bytesBefore, qRetainedBytes.Load())
+	require.Equal(t, transfersBefore, qRetainedTransfers.Load())
+	engine.CloseQBlockTransfers()
+	require.Equal(t, bytesBefore, qRetainedBytes.Load())
+	require.Equal(t, transfersBefore, qRetainedTransfers.Load())
+}
+
+func TestQBlockNotificationReplacementSurvivesFullBudgets(t *testing.T) {
+	bytesBefore, transfersBefore := qRetainedBytes.Load(), qRetainedTransfers.Load()
+	transport := &qTestTransport{testClient: newTestClient(), jobs: make(map[string]qBlockTestJob)}
+	engine := New(transport, nil)
+	defer engine.CloseQBlockTransfers()
+	generation := qTestRegisteredObservation(t, engine, "observe")
+	sequence := uint32(1)
+	handled, err := engine.WriteNotification(qTestNotification(&sequence, 10), nil)
+	require.NoError(t, err)
+	require.True(t, handled)
+	old := engine.q2Senders[generation.key]
+
+	processBytes := int64(qProcessMaxBytes) - qRetainedBytes.Load()
+	engineBytes := int64(qEngineMaxBytes) - engine.qRetainedBytes.Load()
+	processTransfers := int64(qProcessMaxTransfers) - qRetainedTransfers.Load()
+	engineTransfers := int64(qEngineMaxTransfers) - engine.qRetainedTransfers.Load()
+	qRetainedBytes.Add(processBytes)
+	engine.qRetainedBytes.Add(engineBytes)
+	qRetainedTransfers.Add(processTransfers)
+	engine.qRetainedTransfers.Add(engineTransfers)
+	func() {
+		defer qRetainedBytes.Add(-processBytes)
+		defer engine.qRetainedBytes.Add(-engineBytes)
+		defer qRetainedTransfers.Add(-processTransfers)
+		defer engine.qRetainedTransfers.Add(-engineTransfers)
+
+		largerSequence := uint32(2)
+		handled, err = engine.WriteNotification(qTestNotification(&largerSequence, 11), nil)
+		require.True(t, handled)
+		require.ErrorIs(t, err, ErrQBlockTooLarge,
+			"replacements may grow only when the additional retained bytes fit the budgets")
+		require.Same(t, old, engine.q2Senders[generation.key],
+			"an over-budget replacement must leave the previous body available")
+
+		handled, err = engine.WriteNotification(qTestNotification(&largerSequence, 10), nil)
+		require.NoError(t, err)
+		require.True(t, handled,
+			"same-sized notification replacements should reuse the old body's byte budget")
+		require.NotSame(t, old, engine.q2Senders[generation.key])
+		require.True(t, engine.q2Senders[generation.key].observationSlot)
+		require.Equal(t, int64(10), engine.q2SendBytes)
+
+		thirdSequence := uint32(3)
+		handled, err = engine.WriteNotification(qTestNotification(&thirdSequence, 5), nil)
+		require.NoError(t, err)
+		require.True(t, handled)
+		require.Equal(t, int64(5), engine.q2SendBytes)
+	}()
+
+	require.Equal(t, bytesBefore+5, qRetainedBytes.Load())
+	require.Equal(t, transfersBefore+1, qRetainedTransfers.Load())
+	engine.CloseQBlockTransfers()
+	require.Equal(t, bytesBefore, qRetainedBytes.Load())
+	require.Equal(t, transfersBefore, qRetainedTransfers.Load())
 }
