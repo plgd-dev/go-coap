@@ -9,10 +9,46 @@ import (
 	"time"
 
 	"github.com/plgd-dev/go-coap/v3/message"
+	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
 	"github.com/plgd-dev/go-coap/v3/net/oscore"
 	"github.com/stretchr/testify/require"
 )
+
+func TestQBlockObservationsLeaveTransferSlotsToOtherPeers(t *testing.T) {
+	transfersBefore := qRetainedTransfers.Load()
+	observationsBefore := qRetainedObservations.Load()
+	request := pool.NewMessage(context.Background())
+	request.SetCode(codes.GET)
+	request.SetObserve(0)
+
+	engines := make([]*Engine[*testClient], 0, qProcessMaxObservations/qEngineMaxObservations)
+	for peer := range qProcessMaxObservations / qEngineMaxObservations {
+		b := New(newTestClient(), nil)
+		engines = append(engines, b)
+		for i := range qEngineMaxObservations {
+			request.SetToken([]byte{byte(peer), byte(i)})
+			require.NoError(t, b.registerQObservation(request, nil, SZX16))
+		}
+		request.SetToken([]byte("one too many"))
+		require.ErrorIs(t, b.registerQObservation(request, nil, SZX16), ErrQBlockTooLarge)
+	}
+	require.Equal(t, int64(qProcessMaxObservations), qRetainedObservations.Load())
+	require.Equal(t, transfersBefore, qRetainedTransfers.Load())
+
+	other := New(newTestClient(), nil)
+	request.SetToken([]byte("other"))
+	require.True(t, other.qReserveTransfer())
+	require.Equal(t, transfersBefore+1, qRetainedTransfers.Load())
+	other.qReleaseTransfer()
+
+	for _, b := range engines {
+		b.CloseQBlockTransfers()
+	}
+	other.CloseQBlockTransfers()
+	require.Equal(t, observationsBefore, qRetainedObservations.Load())
+	require.Equal(t, transfersBefore, qRetainedTransfers.Load())
+}
 
 func TestQBlockEngineBudgetIsolation(t *testing.T) {
 	bytesBefore, transfersBefore := qRetainedBytes.Load(), qRetainedTransfers.Load()

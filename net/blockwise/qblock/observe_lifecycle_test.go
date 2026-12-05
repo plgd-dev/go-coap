@@ -3,6 +3,7 @@ package qblock
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
@@ -95,4 +96,57 @@ func TestQBlockObserveNotificationContinuesAfterSinglePayloadSet(t *testing.T) {
 	_, num, _, err := DecodeQBlockOption(value)
 	require.NoError(t, err)
 	require.EqualValues(t, 1, num)
+}
+
+func TestQBlockObserveUnacknowledgedConfirmableNotificationRetiresRegistration(t *testing.T) {
+	observationsBefore, transfersBefore := qRetainedObservations.Load(), qRetainedTransfers.Load()
+	cc := &qTestTransport{testClient: newTestClient(), jobs: make(map[string]qBlockTestJob)}
+	b := New(cc, nil)
+	defer b.CloseQBlockTransfers()
+	timedOut := fmt.Errorf("cannot write request: %w", context.DeadlineExceeded)
+	expired, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	for _, tc := range []struct {
+		name    string
+		ctx     context.Context
+		mode    message.Type
+		err     error
+		retired bool
+	}{
+		{name: "retransmissions exhausted", ctx: context.Background(), mode: message.Confirmable, err: timedOut, retired: true},
+		{name: "application context ended", ctx: expired, mode: message.Confirmable, err: timedOut},
+		{name: "non-confirmable", ctx: context.Background(), mode: message.NonConfirmable, err: timedOut},
+		{name: "other send error", ctx: context.Background(), mode: message.Confirmable, err: ErrQBlockTooLarge},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			request := pool.NewMessage(context.Background())
+			request.SetCode(codes.GET)
+			request.SetToken([]byte(tc.name))
+			request.SetObserve(0)
+			require.NoError(t, b.registerQObservation(request, nil, SZX16))
+
+			cc.sendErr = tc.err
+			notification := pool.NewMessage(tc.ctx)
+			notification.SetCode(codes.Content)
+			notification.SetType(tc.mode)
+			notification.SetToken(request.Token())
+			notification.SetObserve(10)
+			notification.SetBody(bytes.NewReader([]byte{1}))
+			handled, err := b.WriteNotification(notification, nil)
+			require.True(t, handled)
+			require.ErrorIs(t, err, tc.err)
+
+			_, registered := b.qObservations[qObservationKey(request.Token(), nil)]
+			require.Equal(t, !tc.retired, registered)
+			if tc.retired {
+				cc.sendErr = nil
+				_, err = b.WriteNotification(notification, nil)
+				require.ErrorIs(t, err, context.Canceled, "later notifications report the removed observer")
+			}
+		})
+	}
+	b.CloseQBlockTransfers()
+	require.Equal(t, observationsBefore, qRetainedObservations.Load())
+	require.Equal(t, transfersBefore, qRetainedTransfers.Load())
 }
