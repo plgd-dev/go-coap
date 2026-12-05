@@ -696,6 +696,38 @@ func TestMessageResetReleasesOptions(t *testing.T) {
 	}
 }
 
+func TestUnmarshalMessageWithTooManyOptions(t *testing.T) {
+	const maxOptions = 1024
+	frame := func(numOptions int) []byte {
+		body := append([]byte{0xd0, 0x2f}, make([]byte, numOptions-1)...)
+		extLen := len(body) - coder.MessageLength14Base
+		return append([]byte{0xe0, byte(extLen >> 8), byte(extLen), byte(codes.GET)}, body...)
+	}
+
+	msg := pool.NewMessage(context.Background())
+	data := frame(maxOptions)
+	n, err := msg.UnmarshalWithDecoder(coder.DefaultCoder, data)
+	require.NoError(t, err)
+	require.Len(t, data, n)
+	require.Len(t, msg.Options(), maxOptions)
+
+	msg.Reset()
+	require.Empty(t, msg.Options())
+	require.LessOrEqual(t, cap(msg.Options()), 64)
+
+	for _, numOptions := range []int{maxOptions + 1, 32769} {
+		_, err = msg.UnmarshalWithDecoder(coder.DefaultCoder, frame(numOptions))
+		require.ErrorIs(t, err, message.ErrTooManyOptions)
+		require.LessOrEqual(t, cap(msg.Options()), maxOptions)
+		msg.Reset()
+	}
+
+	msg.SetMessage(message.Message{})
+	_, err = msg.UnmarshalWithDecoder(coder.DefaultCoder, frame(maxOptions))
+	require.NoError(t, err)
+	require.Len(t, msg.Options(), maxOptions)
+}
+
 func TestSetMessagePreservesAliasedOptions(t *testing.T) {
 	msg := pool.NewMessage(context.Background())
 	msg.AddOptionString(message.URIPath, "resource")
