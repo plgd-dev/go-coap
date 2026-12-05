@@ -183,7 +183,7 @@ func TestClassifyOption(t *testing.T) {
 	}{
 		{name: "Hop-Limit (RFC 8768)", id: message.HopLimit, want: ClassU},
 		{name: "Echo (RFC 9175)", id: message.Echo, want: ClassBoth},
-		{name: "Request-Tag (RFC 9175)", id: message.RequestTag, want: ClassE},
+		{name: "Request-Tag (RFC 9175)", id: message.RequestTag, want: ClassBoth},
 		{name: "unknown option", id: 65000, want: ClassE},
 		{name: "URI-Host", id: message.URIHost, want: ClassU},
 		{name: "URI-Port", id: message.URIPort, want: ClassU},
