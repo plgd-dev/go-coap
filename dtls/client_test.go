@@ -22,6 +22,7 @@ import (
 	"github.com/plgd-dev/go-coap/v3/options"
 	"github.com/plgd-dev/go-coap/v3/pkg/runner/periodic"
 	"github.com/plgd-dev/go-coap/v3/pkg/sync/atomic"
+	"github.com/plgd-dev/go-coap/v3/udp"
 	"github.com/plgd-dev/go-coap/v3/udp/client"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -35,6 +36,45 @@ const (
 	testNameOKB      = "ok-b"
 	testNameNotFound = "notfound"
 )
+
+func TestDialDoesNotModifyOptionSlice(t *testing.T) {
+	dtlsCfg := &piondtls.Config{
+		PSK: func([]byte) ([]byte, error) {
+			return []byte{0xAB, 0xC1, 0x23}, nil
+		},
+		PSKIdentityHint: []byte("Pion DTLS Server"),
+		CipherSuites:    []piondtls.CipherSuiteID{piondtls.TLS_PSK_WITH_AES_128_CCM_8},
+	}
+	l, err := coapNet.NewDTLSListener("udp", "127.0.0.1:0", dtlsCfg)
+	require.NoError(t, err)
+	defer func() {
+		errC := l.Close()
+		require.NoError(t, errC)
+	}()
+	var wg sync.WaitGroup
+	defer wg.Wait()
+
+	s := dtls.NewServer()
+	defer s.Stop()
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		errS := s.Serve(l)
+		assert.NoError(t, errS)
+	}()
+
+	backing := []udp.Option{options.WithMTU(1024)}
+	opts := backing[:0]
+	cc, err := dtls.Dial(l.Addr().String(), dtlsCfg, opts...)
+	require.NoError(t, err)
+	defer func() {
+		errC := cc.Close()
+		require.NoError(t, errC)
+		<-cc.Done()
+	}()
+
+	require.IsType(t, options.MTUOpt{}, backing[0], "Dial must not overwrite the caller's option backing array")
+}
 
 func TestConnGet(t *testing.T) {
 	type args struct {
