@@ -2,7 +2,9 @@ package server
 
 import (
 	"net"
+	"runtime"
 	"testing"
+	"time"
 
 	coapNet "github.com/plgd-dev/go-coap/v3/net"
 	"github.com/plgd-dev/go-coap/v3/udp/client"
@@ -114,4 +116,122 @@ func TestNormalizedEndpointSharesSequenceAcrossConnections(t *testing.T) {
 	require.True(t, created)
 	require.Equal(t, (last+2)&0xffff, reconnected.GetMessageID())
 	getClose(reconnected)()
+}
+
+func TestGetConnSkipsExpiredPeerConnsForWildcardLocalAddress(t *testing.T) {
+	l, err := coapNet.NewListenUDP("udp4", "0.0.0.0:0")
+	require.NoError(t, err)
+	defer l.Close()
+	s := New()
+	defer s.Stop()
+	monitor := &expirationRecordingMonitor{}
+	s.cfg.CreateInactivityMonitor = func() client.InactivityMonitor { return monitor }
+	remote := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 56830}
+	wildcard := &net.UDPAddr{Port: 5683}
+
+	first, created, err := s.getConn(l, remote, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 2), Port: 5683}, true)
+	require.NoError(t, err)
+	require.True(t, created)
+	second, created, err := s.getConn(l, remote, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 3), Port: 5683}, true)
+	require.NoError(t, err)
+	require.True(t, created)
+
+	// both conns of the peer have expired, the datagram must still get a usable conn
+	monitor.close.Store(true)
+	cc, created, err := s.getConn(l, remote, wildcard, true)
+	require.NoError(t, err)
+	require.True(t, created)
+	require.NoError(t, cc.Context().Err())
+	require.Error(t, first.Context().Err())
+	require.Error(t, second.Context().Err())
+}
+
+// The peer sends the datagrams that continue an exchange to the source address of the response. For a conn
+// keyed by a concrete local address, the response to a multicast request must leave from that address.
+func TestConnWithConcreteLocalAddressRespondsFromItToMulticastRequest(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("needs a second loopback address")
+	}
+	l, err := coapNet.NewListenUDP("udp4", "0.0.0.0:0")
+	require.NoError(t, err)
+	defer l.Close()
+	lAddr, ok := l.LocalAddr().(*net.UDPAddr)
+	require.True(t, ok)
+	s := New()
+	defer s.Stop()
+	peer, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	require.NoError(t, err)
+	defer peer.Close()
+	peerAddr, ok := peer.LocalAddr().(*net.UDPAddr)
+	require.True(t, ok)
+	// not the address the kernel chooses for a datagram to the peer
+	concrete := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 2), Port: lAddr.Port}
+	mcast := &net.UDPAddr{IP: net.IPv4(224, 0, 1, 187), Port: lAddr.Port}
+
+	cc, created, err := s.getConn(l, peerAddr, concrete, true)
+	require.NoError(t, err)
+	require.True(t, created)
+	got, created, err := s.getConn(l, peerAddr, mcast, true)
+	require.NoError(t, err)
+	require.False(t, created)
+	require.Same(t, cc, got)
+
+	// NON GET, token 0xaa
+	err = cc.Process(&coapNet.ControlMessage{Dst: mcast.IP}, []byte{0x51, 0x01, 0x12, 0x34, 0xaa})
+	require.NoError(t, err)
+	err = peer.SetReadDeadline(time.Now().Add(time.Second))
+	require.NoError(t, err)
+	resp := make([]byte, 64)
+	_, from, err := peer.ReadFromUDP(resp)
+	require.NoError(t, err)
+	require.Equal(t, concrete.String(), from.String())
+}
+
+func TestBroadcastAddrs(t *testing.T) {
+	b := newBroadcastAddrs()
+	b.interfaceAddrs = func() ([]net.Addr, error) {
+		return []net.Addr{
+			&net.IPNet{IP: net.IPv4(192, 168, 1, 10).To4(), Mask: net.CIDRMask(25, 32)},
+			&net.IPNet{IP: net.IPv4(10, 0, 3, 4).To4(), Mask: net.CIDRMask(16, 32)},
+			&net.IPNet{IP: net.IPv4(198, 51, 100, 0).To4(), Mask: net.CIDRMask(31, 32)},
+			&net.IPNet{IP: net.ParseIP("2001:db8::1"), Mask: net.CIDRMask(64, 128)},
+		}, nil
+	}
+	for _, ip := range []net.IP{
+		net.IPv4bcast,
+		net.IPv4(192, 168, 1, 127),
+		net.IPv4(192, 168, 1, 127).To4(),
+		net.IPv4(10, 0, 255, 255),
+	} {
+		require.True(t, b.isBroadcast(ip), ip)
+	}
+	for _, ip := range []net.IP{
+		net.IPv4(192, 168, 1, 10),
+		net.IPv4(192, 168, 1, 255),
+		net.IPv4(10, 0, 1, 255),
+		net.IPv4(198, 51, 100, 1),
+		net.ParseIP("2001:db8::ffff:ffff:ffff:ffff"),
+	} {
+		require.False(t, b.isBroadcast(ip), ip)
+	}
+}
+
+func TestResolvePacketLocalAddrKeepsWildcardForBroadcast(t *testing.T) {
+	l, err := coapNet.NewListenUDP("udp4", "0.0.0.0:0")
+	require.NoError(t, err)
+	defer l.Close()
+	s := New()
+	defer s.Stop()
+	s.broadcastAddrs.interfaceAddrs = func() ([]net.Addr, error) {
+		return []net.Addr{&net.IPNet{IP: net.IPv4(127, 0, 0, 1).To4(), Mask: net.CIDRMask(8, 32)}}, nil
+	}
+
+	for _, dst := range []net.IP{net.IPv4(127, 255, 255, 255).To4(), net.IPv4(127, 255, 255, 255), net.IPv4bcast} {
+		laddr, errR := s.resolvePacketLocalAddr(l, &coapNet.ControlMessage{Dst: dst})
+		require.NoError(t, errR)
+		require.True(t, laddr.IP.IsUnspecified(), dst)
+	}
+	laddr, err := s.resolvePacketLocalAddr(l, &coapNet.ControlMessage{Dst: net.IPv4(127, 0, 0, 2).To4()})
+	require.NoError(t, err)
+	require.True(t, laddr.IP.Equal(net.IPv4(127, 0, 0, 2)))
 }
