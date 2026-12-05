@@ -858,17 +858,17 @@ func TestStaleReceivedMessageGuardIsRejectedAfterTransferCompletion(t *testing.T
 	waiterDone := make(chan error, 1)
 	go func() {
 		close(waiterStarted)
-		_, release, err := bw.getCachedReceivedMessage(mg, req, block, time.Now().Add(time.Hour))
+		_, release, waitErr := bw.getCachedReceivedMessage(mg, req, block, time.Now().Add(time.Hour))
 		if release != nil {
 			release()
 		}
-		waiterDone <- err
+		waiterDone <- waitErr
 	}()
 	<-waiterStarted
 	select {
 	case err = <-waiterDone:
 		releaseFinal()
-		require.FailNow(t, "continuation passed a guard still held by the final block: %v", err)
+		require.FailNow(t, "continuation passed a guard still held by the final block", "got: %v", err)
 	case <-time.After(10 * time.Millisecond):
 	}
 
