@@ -1689,6 +1689,10 @@ func (b *BlockWise[C]) getCachedReceivedMessage(mg *messageGuard, r *pool.Messag
 			return nil, nil, err
 		}
 	}
+	if cachedReceivedMessageGuardByToken(b, block.exchangeKey) != mg {
+		mg.Release(1)
+		return nil, nil, fmt.Errorf("%w: block %v arrived after transfer completion", ErrRequestEntityIncomplete, block.num)
+	}
 	return mg, func() { mg.Release(1) }, nil
 }
 
