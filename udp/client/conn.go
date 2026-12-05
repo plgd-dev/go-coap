@@ -362,6 +362,7 @@ type Conn struct {
 	qRoutesMu             sync.Mutex
 	qRoutes               map[string]*qBlockRoute
 	qNotificationMIDs     map[int32]qNotificationMID
+	qNotificationSweep    time.Time
 	qActiveRoutes         int
 	qJobsMu               sync.Mutex
 	qJobs                 map[string]qBlockJob
@@ -2721,6 +2722,9 @@ func (cc *Conn) CheckExpirations(now time.Time) {
 	cc.expireOSCORERequests(now)
 	cc.inactivityMonitor.CheckInactivity(now, cc)
 	cc.responseMsgCache.CheckExpirations(now)
+	cc.qRoutesMu.Lock()
+	cc.sweepQNotificationMIDs(now)
+	cc.qRoutesMu.Unlock()
 	if cc.blockWise != nil {
 		cc.blockWise.CheckExpirations(now)
 	}

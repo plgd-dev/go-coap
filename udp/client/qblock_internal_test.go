@@ -291,7 +291,8 @@ func TestQBlockObservationRetainsTokenAcrossBodies(t *testing.T) {
 }
 
 func TestQBlockNotificationMIDBudget(t *testing.T) {
-	before := qBlockRetainedTokens.Load()
+	before := qBlockRetainedNotificationMIDs.Load()
+	tokensBefore := qBlockRetainedTokens.Load()
 	cc := &Conn{
 		session: qContextSession{ctx: context.Background()}, messagePool: pool.New(0, 0),
 		qBlockwiseMode: blockwise.QBlockwiseOnly,
@@ -307,13 +308,75 @@ func TestQBlockNotificationMIDBudget(t *testing.T) {
 	msg.SetOptionUint32(message.QBlock2, 0)
 	require.NoError(t, cc.rememberQNotification(msg))
 	require.NoError(t, cc.rememberQNotification(msg))
-	require.Equal(t, before+1, qBlockRetainedTokens.Load(), "MID replacement cannot double-charge metadata")
+	require.Equal(t, before+1, qBlockRetainedNotificationMIDs.Load(), "MID replacement cannot double-charge metadata")
+	require.Equal(t, tokensBefore, qBlockRetainedTokens.Load(), "notification MIDs cannot consume exchange tokens")
 	cc.forgetQNotificationToken(msg.Token())
-	require.Equal(t, before, qBlockRetainedTokens.Load())
+	require.Equal(t, before, qBlockRetainedNotificationMIDs.Load())
 	require.NoError(t, cc.rememberQNotification(msg))
 	cc.closeQBlocks()
 	cc.closeQBlocks()
-	require.Equal(t, before, qBlockRetainedTokens.Load())
+	require.Equal(t, before, qBlockRetainedNotificationMIDs.Load())
+}
+
+func newQNotificationConn(t *testing.T) (*Conn, *recordingSession, *pool.Message) {
+	t.Helper()
+	session := newRecordingSession()
+	cfg := DefaultConfig
+	cfg.QBlockwiseMode = blockwise.QBlockwiseOnly
+	cc := NewConnWithOpts(session, &cfg, WithBlockWise(func(cc *Conn) *blockwise.BlockWise[*Conn] {
+		return blockwise.New(cc, time.Second, func(error) {}, nil)
+	}))
+	t.Cleanup(func() {
+		require.NoError(t, session.Close())
+		cc.closeQBlocks()
+	})
+	msg := cc.AcquireMessage(cc.Context())
+	msg.SetCode(codes.Content)
+	msg.SetType(message.NonConfirmable)
+	msg.SetToken([]byte("observe"))
+	msg.SetObserve(10)
+	msg.SetOptionUint32(message.QBlock2, 0)
+	return cc, session, msg
+}
+
+func TestQBlockNotificationSentWithoutMIDBudget(t *testing.T) {
+	t.Run("process", func(t *testing.T) {
+		qBlockRetainedNotificationMIDs.Add(qBlockMetadataLimit)
+		defer qBlockRetainedNotificationMIDs.Add(-qBlockMetadataLimit)
+
+		cc, session, msg := newQNotificationConn(t)
+		defer cc.ReleaseMessage(msg)
+		require.NoError(t, cc.WriteMessage(msg))
+		require.Equal(t, 1, session.writtenCount())
+		require.Empty(t, cc.qNotificationMIDs)
+
+		exchange, err := cc.OpenQBlockExchange(context.Background(), []byte("request"))
+		require.NoError(t, err)
+		exchange.Close()
+	})
+
+	t.Run("connection", func(t *testing.T) {
+		cc, _, msg := newQNotificationConn(t)
+		defer cc.ReleaseMessage(msg)
+
+		for i := range 4097 {
+			msg.SetMessageID(int32(i))
+			require.NoError(t, cc.rememberQNotification(msg))
+		}
+		require.Len(t, cc.qNotificationMIDs, 4096)
+	})
+}
+
+func TestQBlockNotificationMIDsExpire(t *testing.T) {
+	before := qBlockRetainedNotificationMIDs.Load()
+	cc, _, msg := newQNotificationConn(t)
+	defer cc.ReleaseMessage(msg)
+	require.NoError(t, cc.rememberQNotification(msg))
+	require.Equal(t, before+1, qBlockRetainedNotificationMIDs.Load())
+
+	cc.CheckExpirations(time.Now().Add(ExchangeLifetime + time.Second))
+	require.Empty(t, cc.qNotificationMIDs)
+	require.Equal(t, before, qBlockRetainedNotificationMIDs.Load())
 }
 
 func TestQBlockMulticastRequestsAreIgnored(t *testing.T) {
