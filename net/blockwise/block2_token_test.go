@@ -34,7 +34,7 @@ func TestBlock2CompletionPreservesInitialToken(t *testing.T) {
 	w := responsewriter.New(r.cc.AcquireMessage(t.Context()), r.cc)
 	defer func() { r.cc.ReleaseMessage(w.Message()) }()
 	calls := 0
-	err = r.bw.appendReceivedBlock(w, request, newRequestGuard(cached, 0, 0, blockProtectionIdentity{}),
+	err = r.bw.appendReceivedBlock(w, request, newRequestGuard(cached, blockwiseKey{}, blockwiseKey{}, blockProtectionIdentity{}),
 		func(_ *responsewriter.ResponseWriter[*testClient], msg *pool.Message) {
 			calls++
 			require.Equal(t, initialToken, msg.Token())
@@ -50,7 +50,7 @@ func TestBlock2CompletionPreservesInitialToken(t *testing.T) {
 
 func TestBlock2CompletionUsesExchangeKeyWhenSendingKeyIsUnset(t *testing.T) {
 	r := newBlock1Receiver(t, time.Minute)
-	const exchangeKey = uint64(0x1234)
+	exchangeKey := blockwiseKey{0x12, 0x34}
 	initialToken := message.Token{1}
 	finalToken := message.Token{2}
 	cached := r.cc.AcquireMessage(t.Context())
@@ -77,7 +77,7 @@ func TestBlock2CompletionUsesExchangeKeyWhenSendingKeyIsUnset(t *testing.T) {
 	request.SetBody(bytes.NewReader([]byte("last")))
 	w := responsewriter.New(r.cc.AcquireMessage(t.Context()), r.cc)
 	defer func() { r.cc.ReleaseMessage(w.Message()) }()
-	err = r.bw.appendReceivedBlock(w, request, newRequestGuard(cached, 0, 0, blockProtectionIdentity{}),
+	err = r.bw.appendReceivedBlock(w, request, newRequestGuard(cached, blockwiseKey{}, blockwiseKey{}, blockProtectionIdentity{}),
 		func(*responsewriter.ResponseWriter[*testClient], *pool.Message) {},
 		receivedBlock{
 			exchangeKey: exchangeKey, token: finalToken,

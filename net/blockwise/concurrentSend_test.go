@@ -41,7 +41,7 @@ func testContinueSendingMessageConcurrent(t *testing.T, code codes.Code) {
 	sending.SetCode(code)
 	sending.SetToken(token)
 	sending.SetBody(bytes.NewReader(payload))
-	b.sendingMessagesCache.LoadOrStore(token.Hash(), cache.NewElement(newSendingMessage(sending), time.Now().Add(time.Hour), nil))
+	b.sendingMessagesCache.LoadOrStore(tokenExchangeKey(token), cache.NewElement(newSendingMessage(sending), time.Now().Add(time.Hour), nil))
 
 	errs := make(chan error, 4)
 	var wg sync.WaitGroup
@@ -108,7 +108,7 @@ func continueSendingBlock(b *BlockWise[*testClient], token message.Token, code c
 	}
 	r.SetOptionUint32(blockType, block)
 	w := responsewriter.New(b.cc.AcquireMessage(context.Background()), b.cc)
-	more, _, err := b.continueSendingMessage(w, r, SZX16, 1152, code, token.Hash(), blockProtectionIdentityFor(r))
+	more, _, err := b.continueSendingMessage(w, r, SZX16, 1152, code, tokenExchangeKey(token), blockProtectionIdentityFor(r))
 	if err != nil {
 		b.cc.ReleaseMessage(w.Message())
 		return nil, false, err
@@ -157,7 +157,7 @@ func TestBlockWiseContinueSendingMessageIndependentTokens(t *testing.T) {
 	sending.SetCode(codes.Content)
 	sending.SetToken(tokenA)
 	sending.SetBody(body)
-	b.sendingMessagesCache.LoadOrStore(tokenA.Hash(), cache.NewElement(newSendingMessage(sending), time.Now().Add(time.Hour), nil))
+	b.sendingMessagesCache.LoadOrStore(tokenExchangeKey(tokenA), cache.NewElement(newSendingMessage(sending), time.Now().Add(time.Hour), nil))
 
 	doneA := make(chan error, 1)
 	wg.Add(1)
@@ -185,7 +185,7 @@ func TestBlockWiseContinueSendingMessageIndependentTokens(t *testing.T) {
 		other.SetToken(tokenB)
 		other.SetBody(bytes.NewReader(bytes.Repeat([]byte{42}, 64)))
 		// Inserting a token must also remain possible while another body blocks.
-		b.sendingMessagesCache.LoadOrStore(tokenB.Hash(), cache.NewElement(newSendingMessage(other), time.Now().Add(time.Hour), nil))
+		b.sendingMessagesCache.LoadOrStore(tokenExchangeKey(tokenB), cache.NewElement(newSendingMessage(other), time.Now().Add(time.Hour), nil))
 		resp, _, err := continueSendingBlock(b, tokenB, codes.Content, 1)
 		if err != nil {
 			doneB <- err
@@ -250,7 +250,8 @@ func TestBlockWiseDoWaitsForSendingMessage(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("Do did not finish preparing the request")
 	}
-	entry := b.sendingMessagesCache.Load(token.Hash())
+	key := tokenExchangeKey(token)
+	entry := b.sendingMessagesCache.Load(key)
 	require.NotNil(t, entry)
 
 	continueDone := make(chan error, 1)
@@ -277,14 +278,14 @@ func TestBlockWiseDoWaitsForSendingMessage(t *testing.T) {
 	unblock()
 	require.NoError(t, <-continueDone)
 	require.NoError(t, <-doDone)
-	require.Nil(t, b.sendingMessagesCache.Load(token.Hash()))
+	require.Nil(t, b.sendingMessagesCache.Load(key))
 
 	// Simulate a continuation that loaded the entry before Do removed it.
-	b.sendingMessagesCache.LoadOrStore(token.Hash(), entry)
+	b.sendingMessagesCache.LoadOrStore(key, entry)
 	resp, _, err := continueSendingBlock(b, token, codes.PUT, 0)
 	require.ErrorContains(t, err, "cannot find sending message")
 	require.Nil(t, resp)
-	require.Nil(t, b.getSentRequest(token.Hash(), token, nil))
-	_, exists := b.getSendingMessageCode(token.Hash(), blockProtectionIdentity{})
+	require.Nil(t, b.getSentRequest(key, token, nil))
+	_, exists := b.getSendingMessageCode(key, blockProtectionIdentity{})
 	require.False(t, exists)
 }

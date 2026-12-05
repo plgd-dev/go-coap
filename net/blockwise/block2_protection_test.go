@@ -259,7 +259,7 @@ func TestWriteMessageBlock2ContinuationUsesRequestInfoIdentity(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, bytes.Repeat([]byte("A"), testBlock1Size), secondBlock)
 
-	r.bw.sendingMessagesCache.Range(func(key uint64, element *cache.Element[*sendingMessage]) bool {
+	r.bw.sendingMessagesCache.Range(func(key blockwiseKey, element *cache.Element[*sendingMessage]) bool {
 		r.bw.sendingMessagesCache.Delete(key)
 		r.cc.ReleaseMessage(element.Data().Message)
 		return true
@@ -307,7 +307,7 @@ func TestWriteMessageBlock2ContinuationRegeneratesForDifferentRequestInfoIdentit
 		"the original identity's cached representation must remain available")
 	require.Equal(t, 1, handlerCalls)
 
-	r.bw.sendingMessagesCache.Range(func(key uint64, element *cache.Element[*sendingMessage]) bool {
+	r.bw.sendingMessagesCache.Range(func(key blockwiseKey, element *cache.Element[*sendingMessage]) bool {
 		r.bw.sendingMessagesCache.Delete(key)
 		r.cc.ReleaseMessage(element.Data().Message)
 		return true
@@ -356,7 +356,7 @@ func TestGetSendingMessageCodeRejectsMismatchedIdentity(t *testing.T) {
 	defer cc.ReleaseMessage(requestA)
 	requestB := requestWithInfo(t, cc, message.Token{0x74}, &clientB)
 	defer cc.ReleaseMessage(requestB)
-	key := uint64(0x1234)
+	key := blockwiseKey{0x12, 0x34}
 	stored := cc.AcquireMessage(t.Context())
 	defer cc.ReleaseMessage(stored)
 	stored.SetCode(codes.Content)
@@ -793,7 +793,7 @@ func TestBlock2ContinuationRechecksIdentityAfterReload(t *testing.T) {
 			identityRequest := requestWithInfo(t, cli, token, &clientA)
 			sending.identity = blockProtectionIdentityFor(identityRequest)
 			defer cli.ReleaseMessage(identityRequest)
-			b.sendingMessagesCache.LoadOrStore(token.Hash(), cache.NewElement(sending, time.Now().Add(time.Hour), nil))
+			b.sendingMessagesCache.LoadOrStore(tokenExchangeKey(token), cache.NewElement(sending, time.Now().Add(time.Hour), nil))
 
 			block, err := EncodeBlockOption(SZX1024, 1, false)
 			require.NoError(t, err)
@@ -804,7 +804,7 @@ func TestBlock2ContinuationRechecksIdentityAfterReload(t *testing.T) {
 			w := responsewriter.New(cli.AcquireMessage(t.Context()), cli)
 			defer func() { cli.ReleaseMessage(w.Message()) }()
 			_, _, err = b.continueSendingMessage(w, r, SZX1024, 64*1024, codes.Content,
-				token.Hash(), blockProtectionIdentityFor(r))
+				tokenExchangeKey(token), blockProtectionIdentityFor(r))
 			require.ErrorIs(t, err, ErrBlock2TransferIdentityMismatch)
 			require.Nil(t, w.Message().Body(), "continuation read the body of another identity")
 		})
@@ -845,7 +845,7 @@ func TestBlock2StartSendingMessageRejectsUnregenerableIdentityCollision(t *testi
 			existingResponse.SetBody(bytes.NewReader(bytes.Repeat([]byte("A"), 2*testBlock1Size)))
 			existingSending := newSendingMessage(existingResponse)
 			existingSending.identity = identityA
-			exchangeKey := uint64(test.code)
+			exchangeKey := blockwiseKey{byte(test.code)}
 			entry := cache.NewElement(existingSending, time.Now().Add(time.Hour), nil)
 			_, loaded := bw.sendingMessagesCache.LoadOrStore(exchangeKey, entry)
 			require.False(t, loaded)
@@ -910,7 +910,7 @@ func TestBlock2BodyMethodContinuationRejectsForeignIdentity(t *testing.T) {
 			existingResponse.SetBody(bytes.NewReader(bytes.Repeat([]byte("A"), 2*testBlock1Size)))
 			existingSending := newSendingMessage(existingResponse)
 			existingSending.identity = identityA
-			exchangeKey := uint64(test.code)
+			exchangeKey := blockwiseKey{byte(test.code)}
 			entry := cache.NewElement(existingSending, time.Now().Add(time.Hour), nil)
 			_, loaded := bw.sendingMessagesCache.LoadOrStore(exchangeKey, entry)
 			require.False(t, loaded)
@@ -1127,10 +1127,10 @@ func TestReceivedGuardEvictionDeletesSendingEntryForMessageType(t *testing.T) {
 			probe.SetContext(oscore.ContextWithRequestInfo(probe.Context(), identityInfo))
 			identity := blockProtectionIdentityFor(probe)
 
-			exchangeKey := uint64(0x1234)
+			exchangeKey := blockwiseKey{0x12, 0x34}
 			for _, keyCase := range []struct {
 				name       string
-				sendingKey uint64
+				sendingKey blockwiseKey
 			}{
 				{name: "explicit sending key", sendingKey: exchangeKeyForIdentity(test.code, exchangeKey, identity)},
 				{name: "legacy exchange key fallback"},
@@ -1152,7 +1152,7 @@ func TestReceivedGuardEvictionDeletesSendingEntryForMessageType(t *testing.T) {
 					incoming.SetCode(test.code)
 					incoming.SetContext(oscore.ContextWithRequestInfo(incoming.Context(), identityInfo))
 					guard, locked, err := bw.getOrCreateReceivedMessageGuard(
-						incoming, exchangeKey, 0, keyCase.sendingKey, time.Now().Add(-time.Second))
+						incoming, exchangeKey, blockwiseKey{}, keyCase.sendingKey, time.Now().Add(-time.Second))
 					require.NoError(t, err)
 					require.True(t, locked)
 					guard.Release(1)
