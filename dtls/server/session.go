@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -19,6 +20,8 @@ import (
 	"github.com/plgd-dev/go-coap/v3/udp/client"
 	"github.com/plgd-dev/go-coap/v3/udp/coder"
 )
+
+const maxQueuedDatagrams = 64
 
 type EventFunc = func()
 
@@ -161,6 +164,23 @@ func (s *Session) rejectMalformedConfirmable(malformedErr *client.MalformedMessa
 	_ = s.connection.WriteWithContext(ctx, rst)
 }
 
+func (s *Session) readDatagrams(queue chan<- []byte, readErr chan<- error) {
+	defer close(queue)
+	m := make([]byte, s.mtu)
+	for {
+		readLen, err := s.connection.ReadWithContext(s.Context(), m)
+		if err != nil {
+			readErr <- err
+			return
+		}
+		datagram := bytes.Clone(m[:readLen])
+		select {
+		case queue <- datagram:
+		default:
+		}
+	}
+}
+
 // Run reads and processes requests from a connection, until the connection is closed.
 func (s *Session) Run(cc *client.Conn) (err error) {
 	defer func() {
@@ -170,15 +190,11 @@ func (s *Session) Run(cc *client.Conn) (err error) {
 		}
 		s.shutdown(cc.StopReceivedMessageProcessing)
 	}()
-	m := make([]byte, s.mtu)
-	for {
-		readBuf := m
-		readLen, err := s.connection.ReadWithContext(s.Context(), readBuf)
-		if err != nil {
-			return fmt.Errorf("cannot read from connection: %w", err)
-		}
-		readBuf = readBuf[:readLen]
-		err = cc.Process(nil, readBuf)
+	queue := make(chan []byte, maxQueuedDatagrams)
+	readErr := make(chan error, 1)
+	go s.readDatagrams(queue, readErr)
+	for datagram := range queue {
+		err = cc.Process(nil, datagram)
 		if err != nil {
 			var malformedErr *client.MalformedMessageError
 			if !errors.As(err, &malformedErr) {
@@ -188,6 +204,7 @@ func (s *Session) Run(cc *client.Conn) (err error) {
 			s.rejectMalformedConfirmable(malformedErr)
 		}
 	}
+	return fmt.Errorf("cannot read from connection: %w", <-readErr)
 }
 
 // NetConn returns the underlying connection that is wrapped by s. The Conn returned is shared by all invocations of NetConn, so do not modify it.
