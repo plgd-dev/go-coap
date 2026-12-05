@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	piondtls "github.com/pion/dtls/v3"
 	"github.com/plgd-dev/go-coap/v3/internal/onclose"
 	"github.com/plgd-dev/go-coap/v3/internal/writecontext"
 	"github.com/plgd-dev/go-coap/v3/message"
@@ -38,6 +39,7 @@ type Session struct {
 
 	closeSocket  bool
 	writeTimeout time.Duration
+	errors       client.ErrorFunc
 }
 
 func NewSession(
@@ -46,8 +48,9 @@ func NewSession(
 	maxMessageSize uint32,
 	mtu uint16,
 	closeSocket bool,
+	errorHandlers ...client.ErrorFunc,
 ) *Session {
-	return newSession(ctx, connection, maxMessageSize, mtu, closeSocket, 0)
+	return newSession(ctx, connection, maxMessageSize, mtu, closeSocket, 0, errorHandlers...)
 }
 
 func newSession(
@@ -57,6 +60,7 @@ func newSession(
 	mtu uint16,
 	closeSocket bool,
 	writeTimeout time.Duration,
+	errorHandlers ...client.ErrorFunc,
 ) *Session {
 	ctx, cancel := context.WithCancel(ctx)
 	s := &Session{
@@ -67,6 +71,16 @@ func newSession(
 		mtu:            mtu,
 		done:           make(chan struct{}),
 		writeTimeout:   writeTimeout,
+		errors:         client.DefaultConfig.Errors,
+	}
+	if len(errorHandlers) > 0 {
+		s.errors = func(err error) {
+			for _, handler := range errorHandlers {
+				if handler != nil {
+					handler(err)
+				}
+			}
+		}
 	}
 	s.ctx.Store(&ctx)
 	return s
@@ -172,7 +186,16 @@ func (s *Session) Run(cc *client.Conn) (err error) {
 		readBuf := m
 		readLen, err := s.connection.ReadWithContext(s.Context(), readBuf)
 		if err != nil {
+			var temporaryErr *piondtls.TemporaryError
+			if coapNet.IsMessageSizeError(err) || coapNet.IsPeerUnreachableError(err) || errors.As(err, &temporaryErr) {
+				s.errors(fmt.Errorf("cannot read from connection: %w", err))
+				continue
+			}
 			return fmt.Errorf("cannot read from connection: %w", err)
+		}
+		if int64(readLen) > int64(s.maxMessageSize) {
+			s.errors(fmt.Errorf("max message size(%v) was exceeded %v", s.maxMessageSize, readLen))
+			continue
 		}
 		readBuf = readBuf[:readLen]
 		err = cc.Process(nil, readBuf)

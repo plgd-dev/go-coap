@@ -248,6 +248,7 @@ func (s *Server) createConn(connection *coapNet.Conn, inactivityMonitor udpClien
 		s.cfg.MTU,
 		true,
 		s.cfg.WriteTimeout,
+		s.cfg.Errors,
 	)
 	cfg := udpClient.DefaultConfig
 	cfg.TransmissionNStart = s.cfg.TransmissionNStart
