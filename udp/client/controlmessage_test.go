@@ -35,7 +35,7 @@ func TestSetControlInformationUnicastCopiesAddress(t *testing.T) {
 
 	cc.setControlInformation(cm)
 
-	require.Equal(t, int64(9), cc.interfaceIndex.Load())
+	require.Zero(t, cc.interfaceIndex.Load())
 	stored := cc.localAddr.Load()
 	require.NotNil(t, stored)
 	expected := append(net.IP(nil), dst...)
@@ -56,6 +56,15 @@ func TestSetControlInformationMulticastClearsAddress(t *testing.T) {
 	require.Nil(t, cc.localAddr.Load())
 }
 
+func TestSetControlInformationLinkLocalKeepsInterfaceIndex(t *testing.T) {
+	var cc Conn
+	dst := net.ParseIP("169.254.1.1").To4()
+
+	cc.setControlInformation(&coapNet.ControlMessage{Dst: dst, IfIndex: 9})
+
+	require.Equal(t, int64(9), cc.interfaceIndex.Load())
+}
+
 func TestUpsertControlInformationUsesOriginalDestinationAsSrc(t *testing.T) {
 	// Fly.io-style path: client sends to a public IP while the socket is bound to a
 	// private address. The received ControlMessage.Dst is the public IP and must be
@@ -69,7 +78,7 @@ func TestUpsertControlInformationUsesOriginalDestinationAsSrc(t *testing.T) {
 
 	cm := msg.ControlMessage()
 	require.NotNil(t, cm)
-	require.Equal(t, 3, cm.IfIndex)
+	require.Zero(t, cm.IfIndex)
 	require.True(t, cm.Src.Equal(publicIP))
 }
 
@@ -251,15 +260,16 @@ func TestProcessReceivedMessageRepliesFromOriginalDestinationIP(t *testing.T) {
 	cm := written.ControlMessage()
 	require.NotNil(t, cm, "response must carry a control message with Src set")
 	require.True(t, cm.Src.Equal(publicIP), "Src=%v want %v", cm.Src, publicIP)
-	require.Equal(t, 5, cm.IfIndex)
+	require.Zero(t, cm.IfIndex)
 }
 
 func TestWriteMessageUsesStoredOriginalDestinationIP(t *testing.T) {
 	cc, session := newTestConnWithSession(t)
 
 	publicIP := net.ParseIP("203.0.113.10").To4()
-	// Simulate a previously received request that taught the conn its public local IP.
+	// A later datagram from another interface must not redirect this connection.
 	cc.setControlInformation(&coapNet.ControlMessage{Dst: publicIP, IfIndex: 2})
+	cc.setControlInformation(&coapNet.ControlMessage{Dst: publicIP, IfIndex: 3})
 
 	req := cc.AcquireMessage(context.Background())
 	req.SetType(message.NonConfirmable)
@@ -276,7 +286,7 @@ func TestWriteMessageUsesStoredOriginalDestinationIP(t *testing.T) {
 	cm := written.ControlMessage()
 	require.NotNil(t, cm)
 	require.True(t, cm.Src.Equal(publicIP), "Src=%v want %v", cm.Src, publicIP)
-	require.Equal(t, 2, cm.IfIndex)
+	require.Zero(t, cm.IfIndex)
 }
 
 func TestAsyncPingUsesStoredOriginalDestinationIP(t *testing.T) {
@@ -294,7 +304,7 @@ func TestAsyncPingUsesStoredOriginalDestinationIP(t *testing.T) {
 	cm := written.ControlMessage()
 	require.NotNil(t, cm, "keepalive ping must carry control message with Src set")
 	require.True(t, cm.Src.Equal(publicIP), "Src=%v want %v", cm.Src, publicIP)
-	require.Equal(t, 4, cm.IfIndex)
+	require.Zero(t, cm.IfIndex)
 	require.Equal(t, codes.Empty, written.Code())
 	require.Equal(t, message.Confirmable, written.Type())
 }

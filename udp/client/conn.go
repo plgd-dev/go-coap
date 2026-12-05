@@ -2226,7 +2226,12 @@ func (cc *Conn) setControlInformation(cm *coapNet.ControlMessage) {
 		return
 	}
 
-	cc.interfaceIndex.Store(int64(cm.GetIfIndex()))
+	// Global unicast replies must follow routing instead of an untrusted ingress interface.
+	ifIndex := 0
+	if len(cm.Dst) == 0 || cm.Dst.IsMulticast() || cm.Dst.IsLinkLocalUnicast() {
+		ifIndex = cm.GetIfIndex()
+	}
+	cc.interfaceIndex.Store(int64(ifIndex))
 	if len(cm.Dst) == 0 || cm.Dst.IsMulticast() {
 		cc.localAddr.Store(nil)
 		return
