@@ -191,6 +191,51 @@ func TestQBlockObservePartialReplacement(t *testing.T) {
 	require.Equal(t, transfersBefore, qRetainedTransfers.Load())
 }
 
+type qAliasExchange struct {
+	qObserveExchange
+	aliases int
+	kept    []message.Token
+}
+
+func (e *qAliasExchange) NewToken() (message.Token, error) {
+	e.aliases++
+	return []byte("recovery"), nil
+}
+
+func (e *qAliasExchange) RetireAliases(token message.Token) {
+	e.aliases = 0
+	e.kept = append(e.kept, token)
+}
+
+func TestQBlockObserveReplacementRetiresRecoveryTokens(t *testing.T) {
+	cc := &qTestTransport{testClient: newTestClient(), jobs: make(map[string]qBlockTestJob)}
+	b := New(cc, nil)
+	defer b.CloseQBlockTransfers()
+	req := pool.NewMessage(context.Background())
+	req.SetCode(codes.GET)
+	req.SetToken([]byte("observe"))
+	req.SetType(message.NonConfirmable)
+	req.SetObserve(0)
+	const replacements = 20
+	size := int(b.config.MaxPayloads+2) * 16
+	sequence := uint32(10)
+	initial := qObservePayload(t, SZX16, b.config.MaxPayloads, size, 1, &sequence)
+	exchange := new(qAliasExchange)
+	for i := range replacements {
+		sequence++
+		exchange.messages = append(exchange.messages,
+			qObservePayload(t, SZX16, b.config.MaxPayloads, size, byte(2+i), &sequence))
+	}
+	_, err := b.ReceiveQBlock2(req, SZX16, exchange, initial)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Len(t, exchange.sent, replacements+1)
+	require.Len(t, exchange.kept, replacements)
+	for _, token := range exchange.kept {
+		require.Equal(t, message.Token("observe"), token)
+	}
+	require.Equal(t, 1, exchange.aliases)
+}
+
 func TestQBlockObserveTerminalNotificationDuringPartialBody(t *testing.T) {
 	bytesBefore, transfersBefore := qRetainedBytes.Load(), qRetainedTransfers.Load()
 	cc := &qTestTransport{testClient: newTestClient(), jobs: make(map[string]qBlockTestJob)}
