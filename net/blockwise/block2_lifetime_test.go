@@ -196,6 +196,102 @@ func TestFetchObserveDeclinedDoesNotResumeOtherFetch(t *testing.T) {
 	require.Equal(t, 2, handlerCalls, "the continuation must use Bob's cached FETCH response")
 }
 
+func TestFetchReusedTokenInitialRequestDoesNotResumeOtherBody(t *testing.T) {
+	for _, observe := range []bool{false, true} {
+		t.Run(fmt.Sprintf("observe=%t", observe), func(t *testing.T) {
+			r := newBlock1Receiver(t, time.Minute)
+			const responseSize = 2*testBlock1Size + 100
+			bodies := map[string][]byte{
+				"alice": bytes.Repeat([]byte{1}, responseSize),
+				"bob":   bytes.Repeat([]byte{2}, responseSize),
+			}
+			handlerCalls := 0
+			handler := func(w *responsewriter.ResponseWriter[*testClient], request *pool.Message) {
+				handlerCalls++
+				query, err := request.ReadBody()
+				require.NoError(t, err)
+				require.NoError(t, w.SetResponse(codes.Content, message.TextPlain, bytes.NewReader(bodies[string(query)])))
+			}
+			send := func(query []byte, observe bool, blockNum int64) []byte {
+				req := r.cc.AcquireMessage(t.Context())
+				defer r.cc.ReleaseMessage(req)
+				req.SetCode(codes.FETCH)
+				req.SetToken(message.Token{0x42})
+				require.NoError(t, req.SetPath("/log"))
+				if observe {
+					req.SetObserve(0)
+				}
+				block, err := EncodeBlockOption(SZX1024, blockNum, false)
+				require.NoError(t, err)
+				req.SetOptionUint32(message.Block2, block)
+				if query != nil {
+					req.SetBody(bytes.NewReader(query))
+				}
+				respMsg := r.cc.AcquireMessage(t.Context())
+				respMsg.SetToken(req.Token())
+				w := responsewriter.New(respMsg, r.cc)
+				defer func() { r.cc.ReleaseMessage(w.Message()) }()
+				r.bw.Handle(w, req, SZX1024, 64*1024, r.remote, handler)
+				require.Equal(t, codes.Content, w.Message().Code())
+				body, err := w.Message().ReadBody()
+				require.NoError(t, err)
+				return body
+			}
+
+			require.Equal(t, bodies["alice"][:testBlock1Size], send([]byte("alice"), false, 0))
+			require.Equal(t, bodies["bob"][:testBlock1Size], send([]byte("bob"), observe, 0))
+			require.Equal(t, 2, handlerCalls, "an initial FETCH must reach the handler")
+			require.Equal(t, bodies["bob"][testBlock1Size:2*testBlock1Size], send(nil, false, 1))
+			require.Equal(t, 2, handlerCalls)
+		})
+	}
+}
+
+func TestWriteMessageBlock2ContinuationWithToken(t *testing.T) {
+	for _, method := range []codes.Code{codes.GET, codes.DELETE} {
+		t.Run(method.String(), func(t *testing.T) {
+			r := newBlock1Receiver(t, time.Minute)
+			token := message.Token{0x43}
+			const responseSize = 2*testBlock1Size + 100
+			body := bytes.Repeat([]byte{3}, responseSize)
+			response := r.cc.AcquireMessage(t.Context())
+			defer r.cc.ReleaseMessage(response)
+			response.SetCode(codes.Deleted)
+			if method == codes.GET {
+				response.SetCode(codes.Content)
+			}
+			response.SetToken(token)
+			response.SetBody(bytes.NewReader(body))
+			require.NoError(t, r.bw.WriteMessage(response, SZX1024, 64*1024, r.remote, func(msg *pool.Message) error {
+				r.cc.ReleaseMessage(msg)
+				return nil
+			}))
+
+			req := r.cc.AcquireMessage(t.Context())
+			defer r.cc.ReleaseMessage(req)
+			req.SetCode(method)
+			req.SetToken(token)
+			require.NoError(t, req.SetPath("/resource"))
+			block, err := EncodeBlockOption(SZX1024, 1, false)
+			require.NoError(t, err)
+			req.SetOptionUint32(message.Block2, block)
+			respMsg := r.cc.AcquireMessage(t.Context())
+			respMsg.SetToken(token)
+			w := responsewriter.New(respMsg, r.cc)
+			defer func() { r.cc.ReleaseMessage(w.Message()) }()
+			handlerCalls := 0
+			r.bw.Handle(w, req, SZX1024, 64*1024, r.remote, func(w *responsewriter.ResponseWriter[*testClient], _ *pool.Message) {
+				handlerCalls++
+				require.NoError(t, w.SetResponse(codes.NotFound, message.TextPlain, nil))
+			})
+			require.Zero(t, handlerCalls, "the continuation must use the stored response")
+			got, err := w.Message().ReadBody()
+			require.NoError(t, err)
+			require.Equal(t, body[testBlock1Size:2*testBlock1Size], got)
+		})
+	}
+}
+
 func TestBlock2CompletedTransferAllowsNewRequestWithOriginalToken(t *testing.T) {
 	for _, method := range []codes.Code{codes.GET, codes.POST, codes.PUT, codes.FETCH, codes.PATCH, codes.IPATCH} {
 		for _, useBlock2 := range []bool{false, true} {

@@ -620,6 +620,11 @@ func isInitialBlockRequest(r *pool.Message) bool {
 	return true
 }
 
+// removeCompletedResponseForInitialRequest drops the stored response an initial
+// request would otherwise resume. Methods with a request body also drop
+// incomplete responses: the request body (e.g. the FETCH selector, RFC 8132 §2)
+// is not part of the exchange key, so a new request reusing the token must
+// reach the handler instead of resuming another body's response.
 func (b *BlockWise[C]) removeCompletedResponseForInitialRequest(r *pool.Message, exchangeKey uint64) {
 	if !isInitialBlockRequest(r) {
 		return
@@ -631,7 +636,9 @@ func (b *BlockWise[C]) removeCompletedResponseForInitialRequest(r *pool.Message,
 	sending := element.Data()
 	sending.mutex.Lock()
 	defer sending.mutex.Unlock()
-	if !sending.completed {
+	replacedByBody := isBodyMethod(r.Code()) && sending.Message != nil &&
+		!isRequestCode(sending.Code()) && sending.identity == blockProtectionIdentityFor(r)
+	if !sending.completed && !replacedByBody {
 		return
 	}
 	b.sendingMessagesCache.ReplaceWithFunc(exchangeKey, func(current *cache.Element[*sendingMessage], loaded bool) (*cache.Element[*sendingMessage], bool) {
@@ -669,7 +676,7 @@ func (b *BlockWise[C]) writeMessageBlock2ExchangeKey(
 	exchangeKey uint64,
 	identity blockProtectionIdentity,
 ) (uint64, bool, error) {
-	if r.Code() != codes.GET || len(r.Token()) == 0 {
+	if (r.Code() != codes.GET && r.Code() != codes.DELETE) || len(r.Token()) == 0 {
 		return 0, false, nil
 	}
 	tokenExchangeKey, err := getExchangeKey(r.Token(), remoteAddr)
@@ -700,7 +707,10 @@ func (b *BlockWise[C]) writeMessageBlock2ExchangeKey(
 // changed token. GET continuations can regenerate the representation when they cannot
 // be resolved unambiguously (RFC 7959 §2.4); methods with bodies cannot.
 func (b *BlockWise[C]) resolveBlock2ExchangeKey(r *pool.Message, remoteAddr net.Addr, exchangeKey uint64) (uint64, error) {
-	if !mayResumeBlock2(r) || remoteAddr == nil {
+	mayResume := mayResumeBlock2(r)
+	// DELETE continuations only resume with their original token.
+	isDeleteContinuation := r.Code() == codes.DELETE && isBlock2Continuation(r)
+	if (!mayResume && !isDeleteContinuation) || remoteAddr == nil {
 		return exchangeKey, nil
 	}
 	identity := blockProtectionIdentityFor(r)
@@ -711,6 +721,9 @@ func (b *BlockWise[C]) resolveBlock2ExchangeKey(r *pool.Message, remoteAddr net.
 		return 0, err
 	} else if found {
 		return tokenKey, nil
+	}
+	if !mayResume {
+		return exchangeKey, nil
 	}
 	isGet := r.Code() == codes.GET
 	requestKey := getRequestMatchingKey(r, remoteAddr)
