@@ -62,6 +62,9 @@ cc, err := udp.Dial(addr,
 | `MaxLatency` | 100 s | Positive, at most 24 hours; used in derived lifetimes. |
 
 These bounds are local resource/overflow policies, not RFC-specified maxima.
+Q-Block2 recovery is also bounded to 256 selected block numbers per request,
+including blocks implied by M-bit ranges; request remaining missing blocks in
+subsequent recovery requests.
 The entire zero `qblock.Config{}` selects defaults. Other configurations are
 complete values, not partial overrides: start from `qblock.DefaultConfig()`.
 Validation runs even when Q is disabled. `Dial` and server `Serve` return errors

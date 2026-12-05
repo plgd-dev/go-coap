@@ -117,6 +117,31 @@ func TestConfiguredSetBoundariesAndMissingReports(t *testing.T) {
 	}
 }
 
+func TestQBlock2RequestedBlocksAreBounded(t *testing.T) {
+	engine := New(newTestClient(), nil)
+	config := DefaultConfig()
+	config.MaxPayloads = maxQBlockPayloads
+	require.NoError(t, engine.SetConfig(config))
+
+	options := make([]struct {
+		num  int64
+		more bool
+	}, maxQBlockPayloads)
+	for i := range options {
+		options[i].num = int64(i)*config.MaxPayloads + 1
+		options[i].more = true
+	}
+	request := qTestRequest(t, "a", options...)
+
+	_, num, _, err := engine.parseQBlock2(request)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), num)
+	numbers, _, err := engine.q2RequestedBlocks(request, SZX16, qBlockMaxNUM+1)
+	require.NoError(t, err)
+	require.Len(t, numbers, q2MaxRequestedBlocks)
+	require.Equal(t, config.MaxPayloads+1, numbers[len(numbers)-1])
+}
+
 type deadlineExchange struct {
 	deadline time.Time
 }
