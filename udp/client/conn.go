@@ -2371,6 +2371,12 @@ func (cc *Conn) Process(cm *coapNet.ControlMessage, datagram []byte) error {
 		cc.ReleaseMessage(req)
 		return nil
 	}
+	// ACK-embedded Block2 continuations are a supported legacy request path.
+	if req.Type() == message.Acknowledgement && codes.IsRequestClassCode(req.Code()) &&
+		!req.HasOption(message.Block2) {
+		cc.ReleaseMessage(req)
+		return nil
+	}
 	if isQRequestInAckOrReset(req) {
 		cc.ReleaseMessage(req)
 		return nil
