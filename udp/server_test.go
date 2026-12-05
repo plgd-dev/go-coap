@@ -339,6 +339,78 @@ func TestServerRejectsMalformedConfirmableWithoutTearingDownConnection(t *testin
 	require.Equal(t, int32(1), newConnCount.Load(), "malformed datagram must not recreate per-peer connection")
 }
 
+func TestServerBoundsUnknownCriticalOptionDiagnostic(t *testing.T) {
+	ld, err := coapNet.NewListenUDP("udp4", "")
+	require.NoError(t, err)
+	defer func() {
+		errC := ld.Close()
+		require.NoError(t, errC)
+	}()
+
+	var newConnCount atomic.Int32
+	s := udp.NewServer(options.WithOnNewConn(func(*client.Conn) {
+		newConnCount.Add(1)
+	}))
+	t.Cleanup(func() {
+		s.Stop()
+	})
+
+	var wg sync.WaitGroup
+	t.Cleanup(func() {
+		wg.Wait()
+	})
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		assert.NoError(t, s.Serve(ld))
+	}()
+
+	serverAddr, ok := ld.LocalAddr().(*net.UDPAddr)
+	require.True(t, ok)
+	cli, err := net.DialUDP("udp4", nil, serverAddr)
+	require.NoError(t, err)
+	defer func() {
+		errC := cli.Close()
+		require.NoError(t, errC)
+	}()
+
+	req := pool.NewMessage(context.Background())
+	req.SetType(message.Confirmable)
+	req.SetCode(codes.GET)
+	req.SetMessageID(0x4444)
+	req.SetToken([]byte{1})
+	for optionID := message.OptionID(1001); optionID < 2000; optionID += 2 {
+		req.AddOptionBytes(optionID, nil)
+	}
+	request, err := req.MarshalWithEncoder(coder.DefaultCoder)
+	require.NoError(t, err)
+	require.Less(t, len(request), int(server.DefaultConfig.MaxMessageSize))
+
+	response := sendAndReadUDPDatagram(t, cli, request)
+	require.LessOrEqual(t, len(response), len(request), "Bad Option reply must not amplify its request")
+	responseMessage := pool.NewMessage(context.Background())
+	_, err = responseMessage.UnmarshalWithDecoder(coder.DefaultCoder, response)
+	require.NoError(t, err)
+	require.Equal(t, codes.BadOption, responseMessage.Code())
+	require.Eventually(t, func() bool {
+		return newConnCount.Load() == 1
+	}, time.Second, 10*time.Millisecond)
+
+	validRequest := pool.NewMessage(context.Background())
+	validRequest.SetType(message.Confirmable)
+	validRequest.SetCode(codes.GET)
+	validRequest.SetMessageID(0x4445)
+	validRequest.SetToken([]byte{2})
+	request, err = validRequest.MarshalWithEncoder(coder.DefaultCoder)
+	require.NoError(t, err)
+	response = sendAndReadUDPDatagram(t, cli, request)
+	responseMessage = pool.NewMessage(context.Background())
+	_, err = responseMessage.UnmarshalWithDecoder(coder.DefaultCoder, response)
+	require.NoError(t, err)
+	require.Equal(t, codes.NotFound, responseMessage.Code())
+	require.Equal(t, int32(1), newConnCount.Load(), "rejected option must not tear down the peer connection")
+}
+
 func TestServerDoesNotRetainConnectionForMalformedFirstPacket(t *testing.T) {
 	ld, err := coapNet.NewListenUDP("udp4", "")
 	require.NoError(t, err)
