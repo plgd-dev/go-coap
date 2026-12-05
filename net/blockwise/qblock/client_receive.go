@@ -374,6 +374,9 @@ func (s *q2BodyReceiver[C]) recover(receiveErr error) error {
 	}
 	s.retries++
 	if s.assembly == nil {
+		if !s.repeatable() {
+			return nil
+		}
 		return s.send([]int64{0}, true, true)
 	}
 	nums := qMissingSet(s.assembly.missingSet(s.b.config.MaxPayloads), s.b.config.MaxPayloads)
@@ -382,6 +385,15 @@ func (s *q2BodyReceiver[C]) recover(receiveErr error) error {
 	}
 	s.requestedSet = nums[0] / s.b.config.MaxPayloads
 	return s.send(nums, false, true)
+}
+
+// repeatable reports whether no-response recovery may resend the whole request.
+// Confirmable requests await their acknowledgment; Non-confirmable POST/PATCH
+// requests are not safe to execute again while the first result is unknown.
+func (s *q2BodyReceiver[C]) repeatable() bool {
+	return s.req.Type() == message.NonConfirmable &&
+		s.req.Code() != codes.POST &&
+		s.req.Code() != codes.PATCH
 }
 
 func (s *q2BodyReceiver[C]) newRepresentation(response *pool.Message, szx SZX, size uint32, etag []byte) error {
