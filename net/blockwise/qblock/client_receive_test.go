@@ -168,8 +168,21 @@ func TestQBlock2RepeatsOnlyUnacknowledgedIdempotentRequest(t *testing.T) {
 			defer client.ReleaseMessage(request)
 			request.SetType(tt.t)
 			request.SetCode(tt.code)
-			receiver := q2BodyReceiver[*testClient]{b: engine, req: request}
+			request.SetToken(message.Token("original"))
+			exchange := &qObserveExchange{}
+			receiver := q2BodyReceiver[*testClient]{
+				b: engine, req: request, exchange: exchange, szx: SZX16, maxSZX: SZX16, requestedSet: -1,
+			}
 			require.Equal(t, tt.want, receiver.repeatable())
+
+			require.NoError(t, receiver.send([]int64{0}, true, false))
+			require.NoError(t, receiver.recover(context.DeadlineExceeded))
+			wantSent := 1
+			if tt.want {
+				wantSent = 2
+			}
+			require.Len(t, exchange.sent, wantSent, "only an unacknowledged idempotent request is sent again")
+			require.Equal(t, 1, receiver.retries, "waiting for the response still backs off")
 		})
 	}
 }
