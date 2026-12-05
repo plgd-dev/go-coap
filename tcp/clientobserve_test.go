@@ -403,6 +403,69 @@ func TestConnObserveCancel(t *testing.T) {
 	}
 }
 
+func TestConnObserveDeregistersAfterContextCancel(t *testing.T) {
+	l, err := coapNet.NewTCPListener("tcp", "")
+	require.NoError(t, err)
+	defer func() {
+		errC := l.Close()
+		require.NoError(t, errC)
+	}()
+	var wg sync.WaitGroup
+	defer wg.Wait()
+
+	registered := make(chan message.Token, 1)
+	deregistered := make(chan message.Token, 1)
+	release := make(chan struct{})
+	s := NewServer(options.WithHandlerFunc(func(w *responsewriter.ResponseWriter[*client.Conn], r *pool.Message) {
+		obs, errO := r.Observe()
+		token := append(message.Token(nil), r.Token()...)
+		switch {
+		case errO == nil && obs == 0:
+			registered <- token
+			<-release
+			w.Message().SetObserve(2)
+		case errO == nil && obs == 1:
+			deregistered <- token
+		}
+		errS := w.SetResponse(codes.Content, message.TextPlain, bytes.NewReader([]byte("state")))
+		require.NoError(t, errS)
+	}))
+	defer s.Stop()
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		errS := s.Serve(l)
+		assert.NoError(t, errS)
+	}()
+
+	cc, err := Dial(l.Addr().String())
+	require.NoError(t, err)
+	defer func() {
+		errC := cc.Close()
+		require.NoError(t, errC)
+	}()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	registeredToken := make(chan message.Token, 1)
+	go func() {
+		token := <-registered
+		registeredToken <- token
+		cancel()
+		close(release)
+	}()
+	_, err = cc.Observe(ctx, testObservePath, func(*pool.Message) {
+		// no-op
+	})
+	require.ErrorIs(t, err, context.Canceled)
+
+	select {
+	case token := <-deregistered:
+		require.Equal(t, <-registeredToken, token)
+	case <-time.After(time.Second * 10):
+		require.Fail(t, "observation was not deregistered at the server")
+	}
+}
+
 /*
 func TestConnObserveIotivityLite(t *testing.T) {
 	cc, err := Dial("10.112.112.10:60956")
