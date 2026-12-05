@@ -134,8 +134,7 @@ func (b *Engine[C]) CheckExpirations(now time.Time) {
 			b.cancelQ2PendingSendsLocked(transfer)
 			b.cancelQ2JobLocked(key)
 			b.q2SendBytes -= transfer.size
-			b.qReleaseBytes(transfer.size)
-			b.qReleaseTransfer()
+			b.qReleaseResponse(transfer)
 			b.cc.ReleaseMessage(transfer.message)
 		}
 	}
