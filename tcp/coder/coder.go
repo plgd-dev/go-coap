@@ -35,28 +35,29 @@ func (c *Coder) Size(m message.Message) (int, error) {
 	return size, err
 }
 
-func getHeader(messageLength int) (uint8, []byte) {
+func getHeader(messageLength int) (uint8, []byte, error) {
 	if messageLength < MessageLength13Base {
-		return math.CastTo[uint8](messageLength), nil
+		return math.CastTo[uint8](messageLength), nil, nil
 	}
 	if messageLength < MessageLength14Base {
 		extLen := messageLength - MessageLength13Base
 		extLenBytes := []byte{math.CastTo[uint8](extLen)}
-		return 13, extLenBytes
+		return 13, extLenBytes, nil
 	}
 	if messageLength < MessageLength15Base {
 		extLen := messageLength - MessageLength14Base
 		extLenBytes := make([]byte, 2)
 		binary.BigEndian.PutUint16(extLenBytes, math.CastTo[uint16](extLen))
-		return 14, extLenBytes
+		return 14, extLenBytes, nil
 	}
 	if messageLength < messageMaxLen {
 		extLen := messageLength - MessageLength15Base
 		extLenBytes := make([]byte, 4)
 		binary.BigEndian.PutUint32(extLenBytes, math.CastTo[uint32](extLen))
-		return 15, extLenBytes
+		return 15, extLenBytes, nil
 	}
-	return 0, nil
+	// A zero length nibble would make the peer parse the body as further messages.
+	return 0, nil, ErrMessageTooLong
 }
 
 func (c *Coder) Encode(m message.Message, buf []byte) (int, error) {
@@ -100,7 +101,10 @@ func (c *Coder) Encode(m message.Message, buf []byte) (int, error) {
 		return -1, err
 	}
 	bufLen := payloadLen + optionsLen
-	lenNib, extLenBytes := getHeader(bufLen)
+	lenNib, extLenBytes, err := getHeader(bufLen)
+	if err != nil {
+		return -1, err
+	}
 
 	var hdr [1 + 4 + message.MaxTokenSize + 1]byte
 	hdrLen := 1 + len(extLenBytes) + len(m.Token) + 1
