@@ -40,6 +40,7 @@ func (b *Engine[C]) CancelQBlockObservation(token message.Token, remote net.Addr
 		b.qReleaseTransfer()
 		if transfer := b.q2Senders[observation.key]; transfer != nil {
 			delete(b.q2Senders, observation.key)
+			transfer.cancelPendingSends()
 			b.q2SendBytes -= transfer.size
 			b.qReleaseBytes(transfer.size)
 			b.qReleaseTransfer()
@@ -85,6 +86,7 @@ func (b *Engine[C]) registerQObservation(r *pool.Message, remote net.Addr, szx S
 		}
 		if transfer := b.q2Senders[previous.key]; transfer != nil {
 			delete(b.q2Senders, previous.key)
+			transfer.cancelPendingSends()
 			b.q2SendBytes -= transfer.size
 			b.qReleaseBytes(transfer.size)
 			b.qReleaseTransfer()

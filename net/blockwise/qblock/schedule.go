@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"sync"
 	"time"
 
 	"github.com/plgd-dev/go-coap/v3/message"
@@ -108,16 +109,95 @@ func (s *q2SetJob[C]) send(ctx context.Context, num int64) error {
 	return s.transport.SendQBlock(response)
 }
 
+// q2MaxAsyncRecoveryWaiters bounds the recovery jobs parked per transfer
+// behind an unacknowledged CON payload, so a peer that withholds ACKs cannot
+// occupy the connection scheduler with them.
+const q2MaxAsyncRecoveryWaiters = 8
+
+// claimAsyncSend reserves the single CON payload a transfer may have awaiting
+// an ACK. A job that finds one pending is parked in the bounded connection
+// scheduler, not dropped, and releaseAsyncSend wakes it.
+func (s *q2SetJob[C]) claimAsyncSend(ctx context.Context) (bool, error) {
+	s.b.q2SendMu.Lock()
+	defer s.b.q2SendMu.Unlock()
+	if s.b.q2Senders[s.key] != s.generation {
+		return false, nil
+	}
+	if !s.generation.asyncSendPending {
+		s.generation.asyncSendPending = true
+		return true, nil
+	}
+	jobKey := q2JobKey(s.key, s.token, s.nums, s.recovery)
+	if _, parked := s.generation.asyncWaiters[jobKey]; !parked && s.recovery &&
+		len(s.generation.asyncWaiters) >= q2MaxAsyncRecoveryWaiters {
+		// RFC 9177 Section 7.1 leaves further recovery to the client.
+		return false, nil
+	}
+	run := func() error { return s.run(ctx) }
+	if err := s.transport.ScheduleQBlock(jobKey, s.generation.expires, run); err != nil {
+		return false, err
+	}
+	if s.generation.asyncWaiters == nil {
+		s.generation.asyncWaiters = make(map[string]q2AsyncWaiter)
+	}
+	s.generation.asyncWaiters[jobKey] = q2AsyncWaiter{transport: s.transport, run: run}
+	return false, nil
+}
+
+func (s *q2SetJob[C]) releaseAsyncSend() {
+	var err error
+	s.b.q2SendMu.Lock()
+	if s.b.q2Senders[s.key] == s.generation {
+		s.generation.asyncSendPending = false
+		now := time.Now()
+		for key, waiter := range s.generation.asyncWaiters {
+			err = errors.Join(err, waiter.transport.ScheduleQBlock(key, now, waiter.run))
+		}
+		s.generation.asyncWaiters = nil
+	}
+	s.b.q2SendMu.Unlock()
+	if err != nil {
+		s.b.errors(err)
+	}
+}
+
 func (s *q2SetJob[C]) sendAsync(ctx context.Context, transport AsyncSender) error {
+	claimed, err := s.claimAsyncSend(ctx)
+	if !claimed {
+		return err
+	}
+	var releaseOnce sync.Once
+	release := func() {
+		releaseOnce.Do(s.releaseAsyncSend)
+	}
 	response, err := s.response(ctx, s.nums[0])
 	if err != nil {
+		release()
 		if errors.Is(err, errQBlock2ResponseNotFound) {
 			return nil
 		}
 		return err
 	}
 	defer s.b.cc.ReleaseMessage(response)
-	return transport.SendQBlockAsync(response, func(sendErr error) {
+	// Keep the job's context values (e.g. the OSCORE exchange of the request
+	// being answered); only add cancellation when the transfer is retired.
+	sendParent := response.Context()
+	if sendParent == nil {
+		sendParent = context.Background()
+	}
+	sendCtx, cancelSend := context.WithCancel(sendParent)
+	stopSend := func() bool { return false }
+	if s.generation.asyncSendContext != nil {
+		stopSend = context.AfterFunc(s.generation.asyncSendContext, cancelSend)
+	}
+	finish := func() {
+		stopSend()
+		cancelSend()
+		release()
+	}
+	response.SetContext(sendCtx)
+	err = transport.SendQBlockAsync(response, func(sendErr error) {
+		finish()
 		if !s.current() || ctx.Err() != nil {
 			return
 		}
@@ -128,6 +208,10 @@ func (s *q2SetJob[C]) sendAsync(ctx context.Context, transport AsyncSender) erro
 			s.b.errors(sendErr)
 		}
 	})
+	if err != nil {
+		finish()
+	}
+	return err
 }
 
 func (s *q2SetJob[C]) pauseNormalUntil(deadline time.Time) {
