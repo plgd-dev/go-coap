@@ -1,0 +1,135 @@
+package client
+
+import (
+	"bytes"
+	"context"
+	"io"
+	"os"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/plgd-dev/go-coap/v3/message"
+	"github.com/plgd-dev/go-coap/v3/message/codes"
+	"github.com/plgd-dev/go-coap/v3/message/pool"
+	"github.com/plgd-dev/go-coap/v3/net/blockwise"
+	"github.com/plgd-dev/go-coap/v3/net/responsewriter"
+	"github.com/plgd-dev/go-coap/v3/options/config"
+	"github.com/plgd-dev/go-coap/v3/udp/coder"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// TestBlock1TransferSurvivesTransientResponseWriteError checks that a
+// transient local send error (ENOBUFS) while writing the 2.31 Continue of a
+// Block1 transfer is treated as a lost datagram (RFC 7252 §4.2): the
+// connection, its deduplication cache and the Block1 transfer state are kept,
+// so the retransmitted CON is answered from the cache (RFC 7252 §4.5) and the
+// transfer completes with 2.04 (RFC 7959 §2.5).
+func TestBlock1TransferSurvivesTransientResponseWriteError(t *testing.T) {
+	session := newRecordingSession()
+	defer func() { require.NoError(t, session.Close()) }()
+
+	payload := bytes.Repeat([]byte("0123456789abcdef"), 3)
+	var errsMu sync.Mutex
+	var errs []error
+	completed := make(chan struct{}, 8)
+	received := make(chan []byte, 1)
+
+	cfg := DefaultConfig
+	cfg.BlockwiseEnable = true
+	cfg.BlockwiseSZX = blockwise.SZX16
+	cfg.Errors = func(err error) {
+		errsMu.Lock()
+		errs = append(errs, err)
+		errsMu.Unlock()
+	}
+	cfg.Handler = func(w *responsewriter.ResponseWriter[*Conn], req *pool.Message) {
+		if req.Code() != codes.POST {
+			return
+		}
+		var body []byte
+		if req.Body() != nil {
+			var err error
+			body, err = io.ReadAll(req.Body())
+			if err != nil {
+				// Reported through cfg.Errors; the error count is asserted below.
+				cfg.Errors(err)
+				return
+			}
+		}
+		received <- body
+		assert.NoError(t, w.SetResponse(codes.Changed, message.TextPlain, nil))
+	}
+	cfg.ProcessReceivedMessage = func(req *pool.Message, cc *Conn, handler config.HandlerFunc[*Conn]) {
+		cc.ProcessReceivedMessageWithHandler(req, handler)
+		completed <- struct{}{}
+	}
+	cc := NewConnWithOpts(session, &cfg, WithBlockWise(func(cc *Conn) *blockwise.BlockWise[*Conn] {
+		return blockwise.New(cc, time.Minute, cfg.Errors, nil)
+	}))
+
+	send := func(mid int32, num int64, more bool) {
+		t.Helper()
+		req := cc.AcquireMessage(context.Background())
+		defer cc.ReleaseMessage(req)
+		req.SetType(message.Confirmable)
+		req.SetCode(codes.POST)
+		req.SetMessageID(mid)
+		req.SetToken([]byte("block1"))
+		require.NoError(t, req.SetPath("/upload"))
+		req.SetContentFormat(message.TextPlain)
+		block, err := blockwise.EncodeBlockOption(blockwise.SZX16, num, more)
+		require.NoError(t, err)
+		req.SetOptionUint32(message.Block1, block)
+		req.SetBody(bytes.NewReader(payload[num*16 : (num+1)*16]))
+		datagram, err := req.MarshalWithEncoder(coder.DefaultCoder)
+		require.NoError(t, err)
+		require.NoError(t, cc.Process(nil, datagram))
+		select {
+		case <-completed:
+		case <-time.After(time.Second):
+			require.FailNow(t, "request was not processed")
+		}
+		waitForNoPendingMessages(t, cc)
+	}
+	requireLastResponse := func(mid int32, code codes.Code) {
+		t.Helper()
+		resp := session.lastWritten()
+		require.NotNil(t, resp)
+		require.Equal(t, message.Acknowledgement, resp.Type())
+		require.Equal(t, mid, resp.MessageID())
+		require.Equal(t, code, resp.Code())
+	}
+
+	// The 2.31 Continue for block 0 is dropped by the local stack.
+	session.mu.Lock()
+	session.writeErr = os.NewSyscallError("sendmsg", syscall.ENOBUFS)
+	session.writeErrorHook = func() { session.setWriteError(nil) }
+	session.mu.Unlock()
+	send(100, 0, true)
+	require.Equal(t, 0, session.writtenCount())
+	require.NoError(t, session.Context().Err(), "transient send error must not close the connection")
+
+	// The peer retransmits block 0 with the same MID and gets the cached reply.
+	send(100, 0, true)
+	requireLastResponse(100, codes.Continue)
+
+	send(101, 1, true)
+	requireLastResponse(101, codes.Continue)
+	send(102, 2, false)
+	requireLastResponse(102, codes.Changed)
+
+	select {
+	case body := <-received:
+		require.Equal(t, payload, body)
+	case <-time.After(time.Second):
+		require.FailNow(t, "handler did not receive the assembled body")
+	}
+
+	errsMu.Lock()
+	defer errsMu.Unlock()
+	require.Len(t, errs, 1)
+	require.ErrorIs(t, errs[0], syscall.ENOBUFS)
+}

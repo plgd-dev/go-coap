@@ -2147,9 +2147,22 @@ func (cc *Conn) handleRequest(w *responsewriter.ResponseWriter[*Conn], req *pool
 		cacheResponse:   cacheResponse,
 	}, w)
 	if err != nil {
-		cc.closeConnection()
-		cc.errors(fmt.Errorf(errFmtWriteResponse, err))
+		cc.handleResponseWriteError(err)
 	}
+}
+
+// handleResponseWriteError reports a failed response write and closes the
+// connection unless the failure is a transient local send error (e.g. ENOBUFS).
+// Over UDP such a failure is equivalent to a lost datagram (RFC 7252 §4.2):
+// the response is already in the deduplication cache (RFC 7252 §4.5), so a
+// retransmitted CON is answered from it. Closing the connection would instead
+// discard the deduplication cache and any Block1/Block2 transfer state
+// (RFC 7959 §2.5), turning a recoverable loss into a failed transfer.
+func (cc *Conn) handleResponseWriteError(err error) {
+	if !coapNet.IsTransientSendError(err) {
+		cc.closeConnection()
+	}
+	cc.errors(fmt.Errorf(errFmtWriteResponse, err))
 }
 
 func (cc *Conn) closeConnection() {
@@ -2283,8 +2296,7 @@ func (cc *Conn) processHandlerResponse(
 	}
 	cc.upsertControlInformation(w.Message())
 	if errW := cc.writeHandlerResponseForCode(req.code, w.Message(), afterWrite); errW != nil {
-		cc.closeConnection()
-		cc.errors(fmt.Errorf(errFmtWriteResponse, errW))
+		cc.handleResponseWriteError(errW)
 	}
 }
 

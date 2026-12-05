@@ -19,3 +19,15 @@ func IsConnectionBrokenError(err error) bool {
 func IsMessageSizeError(err error) bool {
 	return errors.Is(err, syscall.EMSGSIZE)
 }
+
+// IsTransientSendError reports whether a datagram write failed because of a
+// transient local resource shortage (for example ENOBUFS returned by macOS
+// when the interface queue is full). The datagram was not sent, which for UDP
+// is equivalent to a lost datagram (RFC 7252 §4.2): the connection stays
+// usable and CoAP retransmission recovers the exchange.
+func IsTransientSendError(err error) bool {
+	return errors.Is(err, syscall.ENOBUFS) ||
+		errors.Is(err, syscall.EAGAIN) ||
+		errors.Is(err, syscall.EWOULDBLOCK) ||
+		errors.Is(err, syscall.ENOMEM)
+}
