@@ -175,9 +175,13 @@ Experimental limits are 16 MiB and 65,536 blocks per body, with separate
 per-peer and process-wide body, transfer, and token budgets. A connection has
 a combined 32 MiB retained-body budget and 128 transfer/observation slots across
 both directions; process-wide limits are 256 MiB and 8,192 slots. Failed
-reservations roll back both counters. Q transfer state
-uses its own recovery/retention lifetime, not the legacy `WithBlockwise`
-timeout. Congestion and recovery defaults can be customized as described above.
+reservations roll back both counters. An active observation and its latest
+Q-Block2 notification share one transfer slot. If a replacement cannot reserve
+its full body alongside the old one, it reuses the old body's byte quota and
+requires budget only for growth. A terminal notification keeps the slot until
+its retained body expires. Q transfer state uses its own recovery/retention
+lifetime, not the legacy `WithBlockwise` timeout. Congestion and recovery
+defaults can be customized as described above.
 Proxy and tokenless Q operations are unsupported. Reliable-transport Q is
 outside this implementation. UDP Q-Block1 uploads and Q-Block2 downloads can
 be protected end to end with OSCORE; Q-Block options remain encrypted as

@@ -129,8 +129,7 @@ func (b *Engine[C]) CheckExpirations(now time.Time) {
 		if !transfer.expires.After(now) {
 			delete(b.q2Senders, key)
 			b.q2SendBytes -= transfer.size
-			b.qReleaseBytes(transfer.size)
-			b.qReleaseTransfer()
+			b.qReleaseResponse(transfer)
 			b.cc.ReleaseMessage(transfer.message)
 		}
 	}

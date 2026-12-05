@@ -69,6 +69,13 @@ func (b *Engine[C]) qReleaseTransfer() {
 	qRetainedTransfers.Add(-1)
 }
 
+func (b *Engine[C]) qReleaseResponse(transfer *q2SendTransfer) {
+	b.qReleaseBytes(transfer.size)
+	if !transfer.observationSlot {
+		b.qReleaseTransfer()
+	}
+}
+
 // CloseQBlockTransfers releases datagram body state when its owning connection
 // closes. It is idempotent and prevents new Q state from being retained.
 func (b *Engine[C]) CloseQBlockTransfers() {
@@ -93,8 +100,7 @@ func (b *Engine[C]) CloseQBlockTransfers() {
 	}
 	for key, transfer := range b.q2Senders {
 		delete(b.q2Senders, key)
-		b.qReleaseBytes(transfer.size)
-		b.qReleaseTransfer()
+		b.qReleaseResponse(transfer)
 		b.cc.ReleaseMessage(transfer.message)
 	}
 	b.q2SendBytes = 0
