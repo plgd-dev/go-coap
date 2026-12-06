@@ -22,15 +22,11 @@ type Conn struct {
 	connection       net.Conn
 	closed           atomic.Bool
 	handshakeContext func(ctx context.Context) error
-	// handshakeGate admits one handshake attempt at a time. Waiting for it
-	// honors the caller's context, unlike the transport's own handshake lock.
-	handshakeGate chan struct{}
-	handshakeDone atomic.Bool
-	onError       func(error)
-	writeGate     chan struct{}
-	dtlsDatagram  bool
-	dtlsClient    bool
-	dtlsServer    bool
+	onError          func(error)
+	writeGate        chan struct{}
+	dtlsDatagram     bool
+	dtlsClient       bool
+	dtlsServer       bool
 }
 
 // NewConn creates a connection over net.Conn. Pion DTLS connections retain
@@ -61,7 +57,6 @@ func NewConnWithErrors(c net.Conn, onError func(error)) *Conn {
 		HandshakeContext(ctx context.Context) error
 	}); ok {
 		connection.handshakeContext = v.HandshakeContext
-		connection.handshakeGate = make(chan struct{}, 1)
 	}
 
 	return &connection
@@ -106,48 +101,19 @@ func (c *Conn) Close() error {
 	return c.connection.Close()
 }
 
-// handshakeWaitError reports that the caller's context ended while another
-// operation was performing the handshake. The connection stays open, and the
-// handshake in progress is not affected.
-type handshakeWaitError struct {
-	err error
-}
-
-func (e *handshakeWaitError) Error() string { return e.err.Error() }
-func (e *handshakeWaitError) Unwrap() error { return e.err }
-
-// handshake completes the transport handshake once. The first caller runs it
-// under its own context; a failure closes the connection. A concurrent caller
-// waits for that attempt only as long as its own context allows: transports
-// such as pion/dtls serialize HandshakeContext on a lock that ignores the
-// context of a waiting caller, so a write could otherwise block for as long as
-// the session reader's unbounded handshake runs, past the write's deadline.
 func (c *Conn) handshake(ctx context.Context) error {
-	if c.handshakeContext == nil || c.handshakeDone.Load() {
-		return nil
+	if c.handshakeContext != nil {
+		err := c.handshakeContext(ctx)
+		if err == nil {
+			return nil
+		}
+		errC := c.Close()
+		if errC == nil {
+			return err
+		}
+		return fmt.Errorf("%v", []error{err, errC})
 	}
-	select {
-	case c.handshakeGate <- struct{}{}:
-		defer func() { <-c.handshakeGate }()
-	case <-ctx.Done():
-		return &handshakeWaitError{err: ctx.Err()}
-	}
-	if c.handshakeDone.Load() {
-		return nil
-	}
-	if c.closed.Load() {
-		return ErrConnectionIsClosed
-	}
-	err := c.handshakeContext(ctx)
-	if err == nil {
-		c.handshakeDone.Store(true)
-		return nil
-	}
-	errC := c.Close()
-	if errC == nil {
-		return err
-	}
-	return fmt.Errorf("%v", []error{err, errC})
+	return nil
 }
 
 // WriteWithContext writes data with context. A failure after any bytes have
@@ -167,10 +133,6 @@ func (c *Conn) WriteWithContext(ctx context.Context, data []byte) error {
 		}
 	}
 	if err := c.handshake(ctx); err != nil {
-		var waitErr *handshakeWaitError
-		if errors.As(err, &waitErr) {
-			return &requestnotsent.Error{Err: writecontext.Error(ctx)}
-		}
 		return err
 	}
 	select {
