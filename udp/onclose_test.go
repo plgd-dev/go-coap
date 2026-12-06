@@ -146,3 +146,59 @@ func TestServerStopFromHandlerRunsOnCloseAfterHandler(t *testing.T) {
 		t.Fatal("Serve did not return")
 	}
 }
+
+// A connection closed by its own handler must be replaced for later messages
+// from the same endpoint while that handler is still running.
+func TestServerReplacesClosedConnWhileHandlerActive(t *testing.T) {
+	listener, err := coapNet.NewListenUDP("udp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer func() { _ = listener.Close() }()
+	blocked := make(chan struct{})
+	releaseHandler := make(chan struct{})
+	replacementHandled := make(chan struct{})
+	var replacementOnce sync.Once
+	var first atomic.Bool
+	var firstConn atomic.Pointer[client.Conn]
+	server := udp.NewServer(options.WithHandlerFunc(func(w *responsewriter.ResponseWriter[*client.Conn], _ *pool.Message) {
+		if first.CompareAndSwap(false, true) {
+			firstConn.Store(w.Conn())
+			require.NoError(t, w.Conn().Close())
+			close(blocked)
+			<-releaseHandler
+			return
+		}
+		if w.Conn() != firstConn.Load() {
+			replacementOnce.Do(func() { close(replacementHandled) })
+		}
+	}))
+	serverDone := make(chan error, 1)
+	go func() { serverDone <- server.Serve(listener) }()
+	defer func() {
+		server.Stop()
+		require.NoError(t, <-serverDone)
+	}()
+	defer close(releaseHandler)
+
+	peer, err := net.Dial("udp4", listener.LocalAddr().String())
+	require.NoError(t, err)
+	defer peer.Close()
+	_, err = peer.Write(marshalNonGET(t, 1))
+	require.NoError(t, err)
+	select {
+	case <-blocked:
+	case <-time.After(5 * time.Second):
+		t.Fatal("first handler did not start")
+	}
+	deadline := time.After(5 * time.Second)
+	for mid := int32(2); ; mid++ {
+		_, err = peer.Write(marshalNonGET(t, mid))
+		require.NoError(t, err)
+		select {
+		case <-replacementHandled:
+			return
+		case <-time.After(100 * time.Millisecond):
+		case <-deadline:
+			t.Fatal("closed connection was not replaced while its handler was active")
+		}
+	}
+}

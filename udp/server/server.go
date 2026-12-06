@@ -629,11 +629,22 @@ func (s *Server) getOrCreateConn(udpConn *coapNet.UDPConn, raddr, laddr *net.UDP
 		client.WithBlockWise(createBlockWise),
 		client.WithMessageIDCounter(counter),
 	)
+	var closeOnce sync.Once
 	cc.SetContextValue(closeKey, func() {
-		if err := session.Close(); err != nil {
-			s.cfg.Errors(fmt.Errorf("cannot close session: %w", err))
-		}
-		session.shutdownAndThen(cc.StopReceivedMessageProcessingAndThen)
+		closeOnce.Do(func() {
+			if err := session.Close(); err != nil {
+				s.cfg.Errors(fmt.Errorf("cannot close session: %w", err))
+			}
+			// Detach the closed connection from lookup now, so that a new
+			// message from the peer gets a replacement connection while an
+			// active handler delays OnClose and the endpoint MID release.
+			s.connsMutex.Lock()
+			if cc == s.conns[key] {
+				delete(s.conns, key)
+			}
+			s.connsMutex.Unlock()
+			session.shutdownAndThen(cc.StopReceivedMessageProcessingAndThen)
+		})
 	})
 	cc.AddOnClose(func() {
 		s.connsMutex.Lock()
