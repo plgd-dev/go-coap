@@ -26,6 +26,21 @@ func TestIsMessageSizeError(t *testing.T) {
 	require.True(t, IsMessageSizeError(fmt.Errorf("cannot read from udp connection: %w", err)))
 }
 
+func TestIsTransientSendError(t *testing.T) {
+	require.False(t, IsTransientSendError(nil))
+	require.False(t, IsTransientSendError(syscall.WSAECONNRESET))
+	require.False(t, IsTransientSendError(windows.WSAEMSGSIZE))
+	require.False(t, IsTransientSendError(net.ErrClosed))
+	for _, errno := range []syscall.Errno{windows.WSAENOBUFS, windows.WSAEWOULDBLOCK} {
+		err := &net.OpError{
+			Op:  "write",
+			Net: udpNetwork,
+			Err: os.NewSyscallError("wsasendto", errno),
+		}
+		require.True(t, IsTransientSendError(fmt.Errorf("cannot write request: %w", err)), errno.Error())
+	}
+}
+
 func TestDTLSClientMessageSizeErrorKeepsConnection(t *testing.T) {
 	raw, peer := net.Pipe()
 	defer peer.Close()

@@ -6,7 +6,6 @@ import (
 	"io"
 	"os"
 	"sync"
-	"syscall"
 	"testing"
 	"time"
 
@@ -22,12 +21,15 @@ import (
 )
 
 // TestBlock1TransferSurvivesTransientResponseWriteError checks that a
-// transient local send error (ENOBUFS) while writing the 2.31 Continue of a
+// transient local send error (ENOBUFS / WSAENOBUFS) while writing the 2.31 Continue of a
 // Block1 transfer is treated as a lost datagram (RFC 7252 §4.2): the
 // connection, its deduplication cache and the Block1 transfer state are kept,
 // so the retransmitted CON is answered from the cache (RFC 7252 §4.5) and the
 // transfer completes with 2.04 (RFC 7959 §2.5).
 func TestBlock1TransferSurvivesTransientResponseWriteError(t *testing.T) {
+	if !errTransientSendIsTransient {
+		t.Skip("platform has no transient send errno")
+	}
 	session := newRecordingSession()
 	defer func() { require.NoError(t, session.Close()) }()
 
@@ -105,7 +107,7 @@ func TestBlock1TransferSurvivesTransientResponseWriteError(t *testing.T) {
 
 	// The 2.31 Continue for block 0 is dropped by the local stack.
 	session.mu.Lock()
-	session.writeErr = os.NewSyscallError("sendmsg", syscall.ENOBUFS)
+	session.writeErr = os.NewSyscallError("sendmsg", errTransientSend)
 	session.writeErrorHook = func() { session.setWriteError(nil) }
 	session.mu.Unlock()
 	send(100, 0, true)
@@ -131,5 +133,5 @@ func TestBlock1TransferSurvivesTransientResponseWriteError(t *testing.T) {
 	errsMu.Lock()
 	defer errsMu.Unlock()
 	require.Len(t, errs, 1)
-	require.ErrorIs(t, errs[0], syscall.ENOBUFS)
+	require.ErrorIs(t, errs[0], errTransientSend)
 }
