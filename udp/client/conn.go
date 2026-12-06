@@ -2176,7 +2176,7 @@ func (cc *Conn) checkResponseCache(req *pool.Message, w *responsewriter.Response
 	if req.Type() != message.Confirmable && req.Type() != message.NonConfirmable {
 		return false, nil
 	}
-	if req.Type() == message.NonConfirmable && !isRequestCode(req.Code()) {
+	if req.Type() == message.NonConfirmable && !isRequestClassCode(req.Code()) {
 		// A NON response reusing a request MID is not a duplicate request.
 		return false, nil
 	}

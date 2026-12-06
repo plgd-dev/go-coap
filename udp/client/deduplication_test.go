@@ -1026,3 +1026,27 @@ func TestNonConfirmableDuplicateOfEmptyAcknowledgementSendsNothing(t *testing.T)
 	require.Zero(t, session.writtenCount(), "a NON duplicate of an empty ACK must not be answered")
 	require.Zero(t, handlerCalls.Load(), "the duplicate must not reach the handler")
 }
+
+func TestResponseCacheNonConfirmableLookupOnlyForRequests(t *testing.T) {
+	cacheErr := errors.New("cache read failed")
+	cc := &Conn{responseMsgCache: failingResponseCache{MessageCache: newMessageCache(), err: cacheErr}}
+	resp := pool.NewMessage(context.Background())
+	w := responsewriter.New(resp, cc)
+	for _, code := range []codes.Code{codes.GET, codes.IPATCH, codes.Code(8), codes.Code(31), codes.Empty, codes.Content, codes.NotFound} {
+		t.Run(code.String(), func(t *testing.T) {
+			req := pool.NewMessage(context.Background())
+			req.SetType(message.NonConfirmable)
+			req.SetMessageID(42)
+			req.SetCode(code)
+			hit, err := cc.checkResponseCache(req, w)
+			require.False(t, hit)
+			// RFC 7252 §4.5: only duplicate requests are answered from the
+			// cache; a NON response or Empty message must not get a reply.
+			if codes.IsRequestClassCode(code) {
+				require.ErrorIs(t, err, cacheErr)
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+}
