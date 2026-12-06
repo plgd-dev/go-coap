@@ -263,6 +263,71 @@ func TestLimitParallelRequestsEndpointsAreIndependent(t *testing.T) {
 	}
 }
 
+func TestLimitParallelRequestsEquivalentURIPortEncodingsShareEndpointLimit(t *testing.T) {
+	newRequest := func(port []byte, messageID int32) *pool.Message {
+		req := pool.NewMessage(context.Background())
+		req.SetCode(codes.GET)
+		require.NoError(t, req.SetPath("/x"))
+		req.SetOptionBytes(message.URIPort, port)
+		req.SetMessageID(messageID)
+		return req
+	}
+
+	first := newRequest([]byte{0x50}, 1)
+	second := newRequest([]byte{0x00, 0x50}, 2)
+	require.Equal(t, endpointKey(first.Options()), endpointKey(second.Options()))
+
+	releaseFirst := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseFirst) }) }
+	started := make(chan int32, 2)
+	do := func(req *pool.Message) (*pool.Message, error) {
+		started <- req.MessageID()
+		if req.MessageID() == 1 {
+			<-releaseFirst
+		}
+		return nil, errors.New("request completed")
+	}
+	c := New(2, 1, do, (&mockClient{}).doObserve)
+	var wg sync.WaitGroup
+	run := func(req *pool.Message) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, _ = c.Do(req)
+		}()
+	}
+	defer func() {
+		release()
+		wg.Wait()
+	}()
+
+	run(first)
+	select {
+	case messageID := <-started:
+		require.Equal(t, int32(1), messageID)
+	case <-time.After(time.Second):
+		t.Fatal("first request did not start")
+	}
+
+	run(second)
+	select {
+	case messageID := <-started:
+		t.Fatalf("equivalent port encoding bypassed endpoint limit: request %d started", messageID)
+	case <-time.After(25 * time.Millisecond):
+	}
+
+	release()
+	select {
+	case messageID := <-started:
+		require.Equal(t, int32(2), messageID)
+	case <-time.After(time.Second):
+		t.Fatal("queued request did not start after the first request completed")
+	}
+	wg.Wait()
+	require.Zero(t, c.endpointQueues.Length())
+}
+
 func TestLimitParallelRequestsDoObserve(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second*8)
 	defer cancel()
