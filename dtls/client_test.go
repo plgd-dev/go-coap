@@ -944,6 +944,10 @@ func TestDialConnectRefused(t *testing.T) {
 	require.Error(t, err)
 }
 
+// TestClientGetHonorsContextDuringSilentHandshake dials a peer that never
+// answers the DTLS handshake. The client session reader starts the handshake
+// under the connection context; a request issued meanwhile must still return
+// when its own context ends instead of waiting for that handshake.
 func TestClientGetHonorsContextDuringSilentHandshake(t *testing.T) {
 	silentPeer, err := net.ListenPacket("udp", "127.0.0.1:0")
 	require.NoError(t, err)

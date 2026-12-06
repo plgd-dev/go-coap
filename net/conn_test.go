@@ -527,6 +527,83 @@ func TestDTLSClientHandshakeTransportTimeoutClosesConnection(t *testing.T) {
 	require.ErrorIs(t, conn.WriteWithContext(context.Background(), []byte("next")), ErrConnectionIsClosed)
 }
 
+// lockedHandshakeDTLSConn models pion/dtls: HandshakeContext serializes callers
+// on a mutex that does not observe the waiting caller's context, and the
+// handshake itself runs until it is released or its owner's context ends.
+type lockedHandshakeDTLSConn struct {
+	partialDatagramDTLSConn
+	mu       sync.Mutex
+	done     bool
+	started  chan struct{}
+	release  chan struct{}
+	attempts int
+}
+
+func (c *lockedHandshakeDTLSConn) HandshakeContext(ctx context.Context) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.done {
+		return nil
+	}
+	c.attempts++
+	close(c.started)
+	select {
+	case <-c.release:
+		c.done = true
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// TestDTLSClientWriteHonorsContextWhileReaderHandshakes covers a DTLS client
+// whose session reader started the handshake under the connection context. A
+// write must stop waiting for that handshake when its own context ends,
+// report that the request was not sent, and leave the connection and the
+// handshake in progress intact.
+func TestDTLSClientWriteHonorsContextWhileReaderHandshakes(t *testing.T) {
+	raw, peer := net.Pipe()
+	defer peer.Close()
+	underlying := &lockedHandshakeDTLSConn{
+		partialDatagramDTLSConn: partialDatagramDTLSConn{Conn: raw, written: 5, datagrams: make(chan []byte, 1)},
+		started:                 make(chan struct{}),
+		release:                 make(chan struct{}),
+	}
+	conn := NewDTLSClientConn(underlying, nil)
+	defer conn.Close()
+
+	readerCtx, cancelReader := context.WithCancel(context.Background())
+	defer cancelReader()
+	readerHandshake := make(chan error, 1)
+	go func() { readerHandshake <- conn.handshake(readerCtx) }()
+	select {
+	case <-underlying.started:
+	case <-time.After(time.Second):
+		t.Fatal("reader handshake did not start")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	result := make(chan error, 1)
+	go func() { result <- conn.WriteWithContext(ctx, []byte("frame")) }()
+	select {
+	case err := <-result:
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		var notSent *requestnotsent.Error
+		require.ErrorAs(t, err, &notSent)
+	case <-time.After(2 * time.Second):
+		close(underlying.release)
+		t.Fatal("write did not honor its context while another goroutine performed the handshake")
+	}
+	require.Zero(t, underlying.writes)
+
+	close(underlying.release)
+	require.NoError(t, <-readerHandshake)
+	require.NoError(t, conn.WriteWithContext(context.Background(), []byte("frame")))
+	require.Equal(t, []byte("f"), <-underlying.datagrams)
+	require.Equal(t, 1, underlying.attempts)
+}
+
 func TestDTLSCanceledBeforeWriteDoesNotCloseConnection(t *testing.T) {
 	raw, peer := net.Pipe()
 	defer peer.Close()
