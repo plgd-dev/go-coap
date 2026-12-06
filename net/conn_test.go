@@ -465,9 +465,16 @@ func TestHandshakeWaitRespectsCallerContext(t *testing.T) {
 	err := conn.handshake(waitCtx)
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	require.Less(t, time.Since(start), time.Second)
+
+	writeCtx, cancelWrite := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancelWrite()
+	err = conn.WriteWithContext(writeCtx, []byte("request"))
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	var notSent *requestnotsent.Error
+	require.ErrorAs(t, err, &notSent, "a write waiting for the handshake sends no data")
 	select {
-	case <-handshakeDone:
-		t.Fatal("the shared handshake ended before its context was canceled")
+	case err = <-handshakeDone:
+		t.Fatalf("the shared handshake ended before its context was canceled: %v", err)
 	default:
 	}
 

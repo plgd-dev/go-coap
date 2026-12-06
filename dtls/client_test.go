@@ -975,7 +975,7 @@ func TestClientGetHonorsContextDuringSilentHandshake(t *testing.T) {
 		require.ErrorIs(t, err, context.DeadlineExceeded)
 	case <-time.After(time.Second):
 		_ = cc.Close()
-		<-result
-		t.Fatal("Get did not honor its context while the DTLS handshake was pending")
+		err = <-result
+		t.Fatalf("Get did not honor its context while the DTLS handshake was pending: %v", err)
 	}
 }

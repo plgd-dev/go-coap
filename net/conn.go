@@ -160,7 +160,8 @@ func (c *Conn) WriteWithContext(ctx context.Context, data []byte) error {
 		}
 	}
 	if err := c.handshake(ctx); err != nil {
-		return err
+		// No data is written before the handshake completes.
+		return &requestnotsent.Error{Err: err}
 	}
 	select {
 	case c.writeGate <- struct{}{}:
