@@ -35,6 +35,7 @@ type Server struct {
 	connsMutex             sync.Mutex
 	conns                  map[string]*client.Conn
 	closingConns           map[string]int
+	pendingCloses          map[<-chan struct{}]struct{}
 	messageIDs             *endpointMessageIDs
 	nextMIDOverflowWarning time.Time
 
@@ -100,6 +101,7 @@ func New(opt ...Option) *Server {
 		doneCancel:        doneCancel,
 		conns:             make(map[string]*client.Conn),
 		closingConns:      make(map[string]int),
+		pendingCloses:     make(map[<-chan struct{}]struct{}),
 		messageIDs:        newEndpointMessageIDs(cfg.EndpointMessageIDCache.MaxEntries, cfg.EndpointMessageIDCache.Unlimited),
 
 		cfg: &cfg,
@@ -263,6 +265,7 @@ func (s *Server) Serve(l *coapNet.UDPConn) error {
 
 	defer func() {
 		s.closeSessions()
+		s.waitForPendingCloses()
 		s.doneCancel()
 		s.listenMutex.Lock()
 		defer s.listenMutex.Unlock()
@@ -378,7 +381,10 @@ func (s *Server) getListenerLocalAddr(l *coapNet.UDPConn) (*net.UDPAddr, error) 
 	return &laddrVal, nil
 }
 
-// Stop stops server without wait of ends Serve function.
+// Stop stops server without wait of ends Serve function. It waits for the
+// OnClose callbacks of connections that were open when it was called; Serve
+// returns only after every OnClose callback that has started has finished.
+// Stop may be called from an OnClose callback.
 func (s *Server) Stop() {
 	s.cancel()
 	l := s.getListener()
@@ -400,6 +406,24 @@ func (s *Server) closeSessions() {
 		if closeFn := getClose(cc); closeFn != nil {
 			<-closeFn()
 		}
+	}
+}
+
+// waitForPendingCloses waits until all started OnClose callbacks have finished,
+// including callbacks started while waiting. It must not be called from an
+// OnClose callback, so it is only used by Serve.
+func (s *Server) waitForPendingCloses() {
+	for {
+		s.connsMutex.Lock()
+		var done <-chan struct{}
+		for done = range s.pendingCloses {
+			break
+		}
+		s.connsMutex.Unlock()
+		if done == nil {
+			return
+		}
+		<-done
 	}
 }
 
@@ -650,6 +674,7 @@ func (s *Server) getOrCreateConn(udpConn *coapNet.UDPConn, raddr, laddr *net.UDP
 		closeOnce.Do(func() {
 			s.connsMutex.Lock()
 			s.closingConns[key]++
+			s.pendingCloses[closeDone] = struct{}{}
 			// Unpublish the connection so the peer can be served by a replacement
 			// while OnClose callbacks run outside the read and periodic loops.
 			if s.conns[key] == cc {
@@ -665,6 +690,7 @@ func (s *Server) getOrCreateConn(udpConn *coapNet.UDPConn, raddr, laddr *net.UDP
 				if s.closingConns[key]--; s.closingConns[key] <= 0 {
 					delete(s.closingConns, key)
 				}
+				delete(s.pendingCloses, closeDone)
 				s.connsMutex.Unlock()
 				close(closeDone)
 			}()

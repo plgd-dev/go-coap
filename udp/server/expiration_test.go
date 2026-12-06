@@ -160,6 +160,84 @@ func TestServerStopWaitsForOnCloseCallbacks(t *testing.T) {
 	}
 }
 
+func serveForTest(t *testing.T, server *Server) <-chan error {
+	t.Helper()
+	listener, err := coapNet.NewListenUDP("udp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = listener.Close() })
+	served := make(chan error, 1)
+	go func() { served <- server.Serve(listener) }()
+	<-server.serverStartedChan
+	return served
+}
+
+func TestServerServeWaitsForOnCloseStartedBeforeStop(t *testing.T) {
+	server := New()
+	served := serveForTest(t, server)
+	cc, err := server.NewConn(&net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 12345})
+	require.NoError(t, err)
+
+	onCloseStarted := make(chan struct{})
+	releaseOnClose := make(chan struct{})
+	var releaseOnce sync.Once
+	defer func() { releaseOnce.Do(func() { close(releaseOnClose) }) }()
+	cc.AddOnClose(func() {
+		close(onCloseStarted)
+		<-releaseOnClose
+	})
+	// The close starts before Stop, so the connection is no longer in the
+	// snapshot Stop takes.
+	require.NoError(t, cc.Close())
+	getClose(cc)()
+	<-onCloseStarted
+
+	server.Stop()
+	select {
+	case err = <-served:
+		t.Fatalf("Serve returned (%v) before OnClose callbacks completed", err)
+	case <-time.After(25 * time.Millisecond):
+	}
+
+	releaseOnce.Do(func() { close(releaseOnClose) })
+	select {
+	case err = <-served:
+		require.NoError(t, err)
+	case <-time.After(time.Second):
+		t.Fatal("Serve did not return after OnClose callbacks completed")
+	}
+}
+
+func TestServerStopFromOnCloseDoesNotDeadlock(t *testing.T) {
+	server := New()
+	served := serveForTest(t, server)
+	conns := make([]*client.Conn, 0, 2)
+	for _, port := range []int{12345, 12346} {
+		cc, err := server.NewConn(&net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: port})
+		require.NoError(t, err)
+		conns = append(conns, cc)
+	}
+	stopped := make(chan struct{})
+	conns[0].AddOnClose(func() {
+		server.Stop()
+		close(stopped)
+	})
+
+	require.NoError(t, conns[0].Close())
+	getClose(conns[0])()
+	select {
+	case <-stopped:
+	case <-time.After(time.Second):
+		t.Fatal("Stop called from OnClose did not return")
+	}
+	select {
+	case err := <-served:
+		require.NoError(t, err)
+	case <-time.After(time.Second):
+		t.Fatal("Serve did not return")
+	}
+	require.ErrorIs(t, conns[1].Context().Err(), context.Canceled)
+}
+
 func TestGetConnOnlyChecksInactivity(t *testing.T) {
 	server := New()
 	defer server.Stop()
