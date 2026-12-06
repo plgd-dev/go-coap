@@ -138,11 +138,13 @@ detected before transmission, `Conn.WriteWithContext` can return a
 to check for `context.Canceled` or `context.DeadlineExceeded` rather than
 comparing errors directly.
 
-ICMP errors associated with earlier datagrams are reported through the
-configured error callback and do not by themselves close DTLS client sessions.
-Peer-unreachable errors encountered during a datagram write are retried once.
-Request retransmissions, request contexts and inactivity monitoring determine
-whether a peer is actually unavailable.
+ICMP errors associated with earlier datagrams that are received while reading
+are reported through the configured error callback and do not by themselves
+close DTLS client sessions. A peer-unreachable error encountered during a
+datagram write is retried once: if the retry succeeds, the first error is not
+reported; if it fails, the error is returned to the writer. Request
+retransmissions, request contexts and inactivity monitoring determine whether a
+peer is actually unavailable.
 
 DTLS sessions also report and discard DTLS records larger than the read
 buffer (`MTU`) and CoAP messages that exceed the configured `MaxMessageSize`;

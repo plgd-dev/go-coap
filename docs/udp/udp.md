@@ -207,11 +207,13 @@ comparing errors directly.
 
 ## ICMP errors on connected clients
 
-ICMP errors associated with earlier datagrams are reported through the
-configured error callback and do not by themselves close UDP or DTLS client
-sessions. A peer-unreachable error encountered during a datagram write is
-retried once. Request retransmissions, request contexts and inactivity
-monitoring determine whether a peer is actually unavailable.
+ICMP errors associated with earlier datagrams that are received while reading
+are reported through the configured error callback and do not by themselves
+close UDP or DTLS client sessions. A peer-unreachable error encountered during
+a datagram write is retried once: if the retry succeeds, the first error is not
+reported; if it fails, the error is returned to the writer. Request
+retransmissions, request contexts and inactivity monitoring determine whether a
+peer is actually unavailable.
 
 Closing a UDP session cancels its pending writes and drains them before the
 endpoint's retention period starts. Do not close a UDP session while holding a
