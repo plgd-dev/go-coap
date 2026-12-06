@@ -58,7 +58,15 @@ func endpointKey(opts message.Options) string {
 	var header [10]byte
 	for _, opt := range opts {
 		switch opt.ID {
-		case message.URIHost, message.URIPort, message.URIPath, message.ProxyURI, message.ProxyScheme:
+		case message.URIPort:
+			port, _, _ := message.DecodeUint32(opt.Value)
+			binary.BigEndian.PutUint16(header[:2], uint16(opt.ID))
+			binary.BigEndian.PutUint64(header[2:], 4)
+			key = append(key, header[:]...)
+			var canonicalPort [4]byte
+			binary.BigEndian.PutUint32(canonicalPort[:], port)
+			key = append(key, canonicalPort[:]...)
+		case message.URIHost, message.URIPath, message.ProxyURI, message.ProxyScheme:
 			binary.BigEndian.PutUint16(header[:2], uint16(opt.ID))
 			binary.BigEndian.PutUint64(header[2:], uint64(len(opt.Value)))
 			key = append(key, header[:]...)
