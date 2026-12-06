@@ -367,7 +367,11 @@ func TestHandleResponseDoesNotMatchRequestCodeToPendingToken(t *testing.T) {
 	cc, _ := newTestConnWithSession(t)
 	ctx := context.Background()
 	token := message.Token("pending")
-	called := false
+	called, unmatchedCalled := false, false
+	cc.unmatchedResponseHandler = func(*responsewriter.ResponseWriter[*Conn], *pool.Message) bool {
+		unmatchedCalled = true
+		return true
+	}
 	cc.tokenHandlerContainer.Store(token.Hash(), func(*responsewriter.ResponseWriter[*Conn], *pool.Message) {
 		called = true
 	})
@@ -380,6 +384,7 @@ func TestHandleResponseDoesNotMatchRequestCodeToPendingToken(t *testing.T) {
 	request.SetToken(token)
 	cc.handleResponse(writer, request)
 	require.False(t, called)
+	require.False(t, unmatchedCalled, "a request code must not reach the multicast response handler")
 	_, exists := cc.tokenHandlerContainer.Load(token.Hash())
 	require.True(t, exists, "a request code must not consume the pending response handler")
 
@@ -474,6 +479,26 @@ func TestQBlockRequestsInAckOrResetAreIgnored(t *testing.T) {
 		require.NoError(t, cc.Process(nil, wire))
 		require.True(t, processed, "legacy Block2 continuation must remain processable")
 	})
+}
+
+func TestRequestCodeInAcknowledgementIsIgnored(t *testing.T) {
+	cc, session := newTestConnWithSession(t)
+	processed := false
+	cc.requestMonitor = func(*Conn, *pool.Message) (bool, error) {
+		processed = true
+		return true, nil
+	}
+	req := pool.NewMessage(context.Background())
+	req.SetType(message.Acknowledgement)
+	req.SetCode(codes.POST)
+	req.SetMessageID(1)
+	req.SetToken([]byte("pending"))
+	wire, err := req.MarshalWithEncoder(coder.DefaultCoder)
+	require.NoError(t, err)
+
+	require.NoError(t, cc.Process(nil, wire))
+	require.False(t, processed, "an ACK with a request code must be dropped")
+	require.Zero(t, session.writtenCount(), "an invalid ACK must not receive a response")
 }
 
 func qControlSessionMessage(typ message.Type, code codes.Code, option message.OptionID) *pool.Message {
