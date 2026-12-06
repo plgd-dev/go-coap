@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"sync"
 	"testing"
 	"time"
@@ -941,4 +942,39 @@ func TestDialConnectRefused(t *testing.T) {
 		piondtls.WithCipherSuites(piondtls.TLS_PSK_WITH_AES_128_CCM_8),
 	))
 	require.Error(t, err)
+}
+
+// TestConnRequestHonorsContextDuringPendingHandshake dials a peer that never
+// answers the DTLS handshake. The client session reader starts the handshake
+// under the connection context; a request issued meanwhile must still return
+// when its own context ends instead of waiting for that handshake.
+func TestConnRequestHonorsContextDuringPendingHandshake(t *testing.T) {
+	peer, err := net.ListenPacket("udp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer func() { require.NoError(t, peer.Close()) }()
+
+	cc, err := dtls.Dial(peer.LocalAddr().String(), testOSCOREDTLSClientOptions(), options.WithErrors(func(error) {}))
+	require.NoError(t, err)
+	defer func() { require.NoError(t, cc.Close()) }()
+
+	// No request was issued yet, so this ClientHello comes from the handshake
+	// started by the session reader.
+	require.NoError(t, peer.SetReadDeadline(time.Now().Add(5*time.Second)))
+	_, _, err = peer.ReadFrom(make([]byte, 2048))
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	result := make(chan error, 1)
+	go func() {
+		_, getErr := cc.Get(ctx, "/a")
+		result <- getErr
+	}()
+	select {
+	case err = <-result:
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+	case <-time.After(3 * time.Second):
+		require.NoError(t, cc.Close())
+		require.Fail(t, "request did not honor its context while the DTLS handshake was pending")
+	}
 }
