@@ -671,7 +671,13 @@ func processReceivedMessage(req *pool.Message, cc *Conn, handler config.HandlerF
 func (cc *Conn) ProcessReceivedMessage(req *pool.Message) {
 	mid, sequence := req.MessageID(), req.Sequence()
 	defer cc.deletePendingMessage(mid, sequence)
-	cc.processReceivedMessage(req, cc, cc.handleReq)
+	handler := cc.handleReq
+	if takeCachedDuplicateMark(req) {
+		// Decided, and the mark removed, before the processor runs: it may
+		// replace the context of req or derive other contexts from it.
+		handler = cc.handleCachedDuplicate
+	}
+	cc.processReceivedMessage(req, cc, handler)
 }
 
 // StopReceivedMessageProcessing stops dispatching received messages and waits
@@ -1796,6 +1802,26 @@ func (cc *Conn) hasCachedResponse(mid int32) bool {
 	return ok && err == nil
 }
 
+// cachedDuplicateContext marks a duplicate that was admitted only to be
+// answered from the response cache, by wrapping the context of the request.
+// ProcessReceivedMessage unwraps it before the processor runs, so no context
+// that a processor sees or derives carries the mark.
+type cachedDuplicateContext struct{ context.Context }
+
+func markCachedDuplicate(req *pool.Message) {
+	req.SetContext(cachedDuplicateContext{req.Context()})
+}
+
+// takeCachedDuplicateMark reports whether req was marked by
+// markCachedDuplicate and gives it back the context it had before.
+func takeCachedDuplicateMark(req *pool.Message) bool {
+	marked, ok := req.Context().(cachedDuplicateContext)
+	if ok {
+		req.SetContext(marked.Context)
+	}
+	return ok
+}
+
 func (cc *Conn) checkResponseCache(req *pool.Message, w *responsewriter.ResponseWriter[*Conn]) (bool, error) {
 	if req.Type() == message.Confirmable || req.Type() == message.NonConfirmable {
 		if ok, err := cc.getResponseFromCache(req.MessageID(), w.Message()); ok {
@@ -2060,6 +2086,17 @@ func isQNonResponse(reqType message.Type, qResponse bool, response *pool.Message
 }
 
 func (cc *Conn) handleReq(w *responsewriter.ResponseWriter[*Conn], req *pool.Message) {
+	cc.handleRequest(w, req, false)
+}
+
+// handleCachedDuplicate answers a duplicate that was admitted for its cached
+// response (see enqueueIncomingRequest) from the response cache only; it never
+// calls the request handler.
+func (cc *Conn) handleCachedDuplicate(w *responsewriter.ResponseWriter[*Conn], req *pool.Message) {
+	cc.handleRequest(w, req, true)
+}
+
+func (cc *Conn) handleRequest(w *responsewriter.ResponseWriter[*Conn], req *pool.Message, cachedDuplicate bool) {
 	defer cc.inactivityMonitor.Notify()
 	reqMid := req.MessageID()
 	matchedMessageID := req.MatchedByMessageID()
@@ -2079,6 +2116,11 @@ func (cc *Conn) handleReq(w *responsewriter.ResponseWriter[*Conn], req *pool.Mes
 	}
 
 	w.Message().SetModified(false)
+	if cachedDuplicate {
+		// The cache no longer holds the response this duplicate was admitted
+		// for. The original was processed, so ignore this copy (RFC 7252 §4.5).
+		return
+	}
 	reqCode := req.Code()
 	reqType := req.Type()
 	reqIsRequest := isRequestClassCode(reqCode)
@@ -2558,10 +2600,14 @@ func (cc *Conn) enqueueIncomingRequest(req *pool.Message) error {
 		// A duplicate of a message still being processed is ignored, unless its
 		// response is already cached: then it is answered from the cache, as a
 		// peer that got the response may repeat the request before processing
-		// of the original returned (RFC 7252 §4.5).
-		if duplicate && !cc.hasCachedResponse(req.MessageID()) {
-			cc.ReleaseMessage(req)
-			return nil
+		// of the original returned (RFC 7252 §4.5). It is never processed
+		// again, also when the cache drops the response before it is dispatched.
+		if duplicate {
+			if !cc.hasCachedResponse(req.MessageID()) {
+				cc.ReleaseMessage(req)
+				return nil
+			}
+			markCachedDuplicate(req)
 		}
 	}
 	reqMessageID, sequence := req.MessageID(), req.Sequence()
