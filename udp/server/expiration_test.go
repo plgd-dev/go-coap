@@ -74,8 +74,8 @@ func TestGetConnBoundsReplacementsWhileOnCloseRuns(t *testing.T) {
 	releaseOnClose := make(chan struct{})
 	var releaseOnce sync.Once
 	defer func() { releaseOnce.Do(func() { close(releaseOnClose) }) }()
-	closing := make([]*client.Conn, 0, maxClosingConnsPerKey)
-	for range maxClosingConnsPerKey {
+	closing := make([]*client.Conn, 0, maxClosingConnsPerPeer)
+	for range maxClosingConnsPerPeer {
 		cc, created, getErr := server.getConn(listener, remote, local, true)
 		require.NoError(t, getErr)
 		require.True(t, created)
@@ -769,9 +769,73 @@ func TestServerClosingConnsSharesWildcardPeerBudget(t *testing.T) {
 	require.Eventually(t, func() bool {
 		server.connsMutex.Lock()
 		defer server.connsMutex.Unlock()
-		return server.peerClosingCount(remote) == 1
+		return server.closingPeers[getEndpointKey(remote)] == 1
 	}, time.Second, time.Millisecond)
 	_, created, err = server.getConn(listener, remote, concrete2, true)
 	require.NoError(t, err)
 	require.True(t, created)
+}
+
+// At the server-wide limit a peer whose previous connection is still closing
+// and that has no other open connection gets one replacement, whatever local
+// address it arrives on, so admissions at the limit never take its closing and
+// open connections together beyond maxClosingConnsPerPeer.
+func TestServerClosingConnsLimitAdmitsOneReplacementPerPeer(t *testing.T) {
+	server := New()
+	defer server.Stop()
+	server.maxClosingConns = 1
+	listener, err := coapNet.NewListenUDP("udp4", "0.0.0.0:0")
+	require.NoError(t, err)
+	defer listener.Close()
+	port := listener.LocalAddr().(*net.UDPAddr).Port
+	local := func(last byte) *net.UDPAddr {
+		return &net.UDPAddr{IP: net.IPv4(127, 0, 0, last), Port: port}
+	}
+	remote := testPeer(12345)
+
+	first, created, err := server.getConn(listener, remote, local(1), true)
+	require.NoError(t, err)
+	require.True(t, created)
+	firstStarted, releaseFirst := blockingOnClose(t, first)
+	server.closeConnection(first)
+	waitStarted(t, firstStarted)
+	_, _, err = server.getConn(listener, testPeer(12346), local(1), true)
+	require.ErrorIs(t, err, ErrClosingConnectionsLimit)
+
+	replacement, created, err := server.getConn(listener, remote, local(2), true)
+	require.NoError(t, err)
+	require.True(t, created)
+	got, created, err := server.getConn(listener, remote, local(2), true)
+	require.NoError(t, err)
+	require.False(t, created)
+	require.Same(t, replacement, got)
+	// No second replacement on another local address or on the wildcard key:
+	// it could later close together with the first one.
+	for _, laddr := range []*net.UDPAddr{local(3), nil} {
+		_, created, err = server.getConn(listener, remote, laddr, true)
+		require.ErrorIs(t, err, ErrClosingConnectionsLimit)
+		require.False(t, created)
+	}
+
+	replacementStarted, releaseReplacement := blockingOnClose(t, replacement)
+	server.closeConnection(replacement)
+	waitStarted(t, replacementStarted)
+	_, _, err = server.getConn(listener, remote, local(3), true)
+	require.ErrorIs(t, err, errConnectionClosing)
+
+	// Once one of its closes finishes, the peer may get a replacement again.
+	releaseFirst()
+	require.Eventually(t, func() bool { return closingTotal(server) == 1 }, time.Second, time.Millisecond)
+	again, created, err := server.getConn(listener, remote, local(3), true)
+	require.NoError(t, err)
+	require.True(t, created)
+
+	// The per-peer counts are dropped once the peer's connections are closed.
+	releaseReplacement()
+	server.closeConnection(again)
+	require.Eventually(t, func() bool {
+		server.connsMutex.Lock()
+		defer server.connsMutex.Unlock()
+		return server.closingTotal == 0 && len(server.closingPeers) == 0 && len(server.openPeers) == 0
+	}, time.Second, time.Millisecond)
 }

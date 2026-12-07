@@ -101,8 +101,14 @@ func TestEndpointMessageIDRetentionStartsAfterCloseDrains(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("session was not cancelled")
 	}
-	session.writeMu.RUnlock()
-	locked = false
+	// Once the server-side close has started, the entry must stay acquired
+	// while the write is in flight.
+	require.Eventually(t, func() bool { return closingTotal(s) == 1 }, 2*time.Second, time.Millisecond)
+	require.Never(t, func() bool {
+		s.connsMutex.Lock()
+		defer s.connsMutex.Unlock()
+		return s.messageIDs.entries[remote.String()].users == 0
+	}, 50*time.Millisecond, time.Millisecond)
 	s.connsMutex.Lock()
 	entry := s.messageIDs.entries[remote.String()]
 	users, expires := entry.users, entry.expires
@@ -114,6 +120,11 @@ func TestEndpointMessageIDRetentionStartsAfterCloseDrains(t *testing.T) {
 		t.Fatal("session closed before its write drained")
 	default:
 	}
+	// The entry can be released only once the write drains, so its retention
+	// must start after this point, whichever Close call finishes first.
+	drainStarted := time.Now()
+	session.writeMu.RUnlock()
+	locked = false
 	select {
 	case <-closed:
 	case <-time.After(2 * time.Second):
@@ -123,7 +134,7 @@ func TestEndpointMessageIDRetentionStartsAfterCloseDrains(t *testing.T) {
 	users, expires = entry.users, entry.expires
 	s.connsMutex.Unlock()
 	require.Zero(t, users)
-	require.False(t, expires.IsZero())
+	require.False(t, expires.Before(drainStarted.Add(client.ExchangeLifetime)))
 }
 
 func TestEndpointMessageIDsReleaseRequiresActiveEntry(t *testing.T) {
