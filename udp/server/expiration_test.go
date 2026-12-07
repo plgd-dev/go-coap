@@ -11,6 +11,7 @@ import (
 
 	"github.com/plgd-dev/go-coap/v3/message/pool"
 	coapNet "github.com/plgd-dev/go-coap/v3/net"
+	"github.com/plgd-dev/go-coap/v3/net/responsewriter"
 	"github.com/plgd-dev/go-coap/v3/udp/client"
 	"github.com/stretchr/testify/require"
 )
@@ -159,6 +160,108 @@ func TestServerStopWaitsForOnCloseCallbacks(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("Stop did not return after OnClose callbacks completed")
 	}
+}
+
+// newIdleConns creates n connections of server for distinct peers.
+func newIdleConns(t *testing.T, server *Server, listener *coapNet.UDPConn, n int) []*client.Conn {
+	t.Helper()
+	local := listener.LocalAddr().(*net.UDPAddr)
+	conns := make([]*client.Conn, 0, n)
+	for i := range n {
+		cc, created, err := server.getConn(listener, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 12345 + i}, local, true)
+		require.NoError(t, err)
+		require.True(t, created)
+		conns = append(conns, cc)
+	}
+	return conns
+}
+
+// When its listener fails, Serve closes every connection without cancelling
+// the server context, so no context.AfterFunc starts the closes for it (Stop
+// cancels that context, which starts all of them at once). Serve must start
+// every close before it waits for any OnClose callback, so that the callbacks
+// of connections that wait for each other finish.
+func TestServerServeTeardownStartsEveryCloseBeforeWaiting(t *testing.T) {
+	server := New()
+	defer server.Stop()
+	served := serveForTest(t, server)
+	listener := server.getListener()
+	conns := newIdleConns(t, server, listener, 2)
+	started := []chan struct{}{make(chan struct{}), make(chan struct{})}
+	finished := []chan bool{make(chan bool, 1), make(chan bool, 1)} // whether the other callback had started
+	for i, cc := range conns {
+		cc.AddOnClose(func() {
+			close(started[i])
+			select {
+			case <-started[1-i]:
+				finished[i] <- true
+			case <-time.After(10 * time.Second):
+				finished[i] <- false
+			}
+		})
+	}
+	require.NoError(t, listener.Close())
+	select {
+	case err := <-served:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		serveErr := <-served
+		t.Fatalf("Serve waited for an OnClose callback before starting the other close (Serve returned %v)", serveErr)
+	}
+	require.NoError(t, server.ctx.Err(), "the server context was cancelled, so Serve did not start the closes itself")
+	for i := range conns {
+		select {
+		case ok := <-finished[i]:
+			require.True(t, ok, "an OnClose callback did not see the other one start")
+		default:
+			t.Fatal("Serve returned before the OnClose callbacks finished")
+		}
+	}
+}
+
+// While the close of a connection waits for a running handler, Stop waits for
+// no OnClose callbacks, also when it is called outside a handler: the callbacks
+// of other connections may wait for the ones deferred behind the handler.
+func TestServerStopDoesNotWaitWhileACloseWaitsForHandler(t *testing.T) {
+	server := New()
+	listener, err := coapNet.NewListenUDP("udp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer listener.Close()
+	conns := newIdleConns(t, server, listener, 2)
+	busy, idle := conns[0], conns[1]
+
+	entered := make(chan struct{})
+	handlerRelease := make(chan struct{})
+	releaseHandler := sync.OnceFunc(func() { close(handlerRelease) })
+	defer releaseHandler()
+	go busy.ProcessReceivedMessageWithHandler(busy.AcquireMessage(context.Background()), func(*responsewriter.ResponseWriter[*client.Conn], *pool.Message) {
+		close(entered)
+		<-handlerRelease
+	})
+	<-entered
+	onCloseRelease := make(chan struct{})
+	releaseOnClose := sync.OnceFunc(func() { close(onCloseRelease) })
+	defer releaseOnClose()
+	idle.AddOnClose(func() { <-onCloseRelease })
+
+	stopped := make(chan struct{})
+	go func() {
+		server.Stop()
+		close(stopped)
+	}()
+	select {
+	case <-stopped:
+	case <-time.After(5 * time.Second):
+		releaseOnClose()
+		releaseHandler()
+		<-stopped
+		t.Fatal("Stop waited for an OnClose callback while a close waits for a running handler")
+	}
+	releaseOnClose()
+	releaseHandler()
+	<-getClose(idle)()
+	<-getClose(busy)()
+	require.False(t, server.closeWaitsForHandler(), "a close still counts as waiting for a handler that has returned")
 }
 
 func serveForTest(t *testing.T, server *Server) <-chan error {

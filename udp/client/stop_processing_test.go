@@ -42,9 +42,13 @@ func marshalForProcess(t *testing.T, typ message.Type, code codes.Code, mid int3
 	return data
 }
 
-// Work the library itself does on the read path, which UDP server connections
-// share, is not an active handler, so it cannot hold up stopping received
-// message processing (and Server.Stop): only user callbacks count.
+// The CoAP ping reply and the library's message ID handlers run on the read
+// path, which UDP server connections share, but are not active handlers, so
+// stopping received message processing does not wait for them. Counted as
+// active handlers, they would make Server.Stop wait for no OnClose callbacks
+// (see Server.Stop). Callbacks they run through runReceivedMessageHandler,
+// such as those passed to AsyncPing (keepalive's and Client.Ping's included),
+// still count.
 func TestReadPathLibraryWorkIsNotAnActiveHandler(t *testing.T) {
 	newConn := func(t *testing.T) (*Conn, *heldWriteSession, func()) {
 		session := &heldWriteSession{
@@ -114,10 +118,10 @@ func TestReadPathLibraryWorkIsNotAnActiveHandler(t *testing.T) {
 	})
 
 	t.Run("no-request-monitor", func(t *testing.T) {
-		// Without a request monitor nothing on the read path counts as an active
-		// handler, so a ping received after processing has stopped is still
-		// answered: a handler that would count is refused by then, and the
-		// message is dropped.
+		// Without a request monitor nothing the read path runs for a received
+		// ping counts as an active handler, so a ping received after processing
+		// has stopped is still answered: a handler that would count is refused
+		// by then, and the message is dropped.
 		cc, session, resume := newConn(t)
 		resume()
 		cc.StopReceivedMessageProcessing()

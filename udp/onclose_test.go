@@ -176,6 +176,111 @@ func TestServerStopFromHandlerRunsOnCloseAfterHandler(t *testing.T) {
 	}
 }
 
+// Stop called from a handler waits for no OnClose callbacks. Those of the
+// handler's connection run only after the handler returns, and an OnClose
+// callback of another connection may wait for them. The handler's connection
+// may still be open or already closing when the handler calls Stop.
+func TestServerStopFromHandlerDoesNotWaitForDependentOnClose(t *testing.T) {
+	for name, closeFirst := range map[string]bool{"open": false, "closed-first": true} {
+		t.Run(name, func(t *testing.T) {
+			testServerStopFromHandlerDoesNotWaitForDependentOnClose(t, closeFirst)
+		})
+	}
+}
+
+func testServerStopFromHandlerDoesNotWaitForDependentOnClose(t *testing.T, closeFirst bool) {
+	listener, err := coapNet.NewListenUDP("udp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer func() { _ = listener.Close() }()
+	stopped := make(chan struct{})
+	handlerRelease := make(chan struct{})
+	releaseHandler := sync.OnceFunc(func() { close(handlerRelease) })
+	stoppingClosed := make(chan struct{})
+	idleOnClose := make(chan bool, 1) // whether it saw the other OnClose callback finish
+	var server *udpServer.Server
+	server = udp.NewServer(options.WithHandlerFunc(func(w *responsewriter.ResponseWriter[*client.Conn], _ *pool.Message) {
+		w.Conn().AddOnClose(func() { close(stoppingClosed) })
+		if closeFirst {
+			if errC := w.Conn().Close(); errC != nil {
+				t.Errorf("cannot close the connection: %v", errC)
+			}
+			// Done is closed once the server has started to close the
+			// connection, so Stop no longer finds it among its connections.
+			<-w.Conn().Done()
+		}
+		server.Stop()
+		close(stopped)
+		<-handlerRelease
+	}))
+	serverDone := make(chan error, 1)
+	go func() { serverDone <- server.Serve(listener) }()
+	serveReturned := false
+	defer func() {
+		releaseHandler()
+		if serveReturned {
+			return
+		}
+		select {
+		case serveErr := <-serverDone:
+			if serveErr != nil {
+				t.Errorf("Serve failed: %v", serveErr)
+			}
+		case <-time.After(15 * time.Second):
+			t.Error("Serve did not return")
+		}
+	}()
+
+	// The idle connection runs no handler, so its close never waits for one.
+	// Its OnClose callback waits for the one of the connection whose handler
+	// calls Stop.
+	idlePeer, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	require.NoError(t, err)
+	defer idlePeer.Close()
+	idlePeerAddr, ok := idlePeer.LocalAddr().(*net.UDPAddr)
+	require.True(t, ok)
+	var idle *client.Conn
+	require.Eventually(t, func() bool { // NewConn fails until Serve has set the listener
+		cc, errN := server.NewConn(idlePeerAddr)
+		if errN != nil {
+			return false
+		}
+		idle = cc
+		return true
+	}, 5*time.Second, time.Millisecond)
+	idle.AddOnClose(func() {
+		select {
+		case <-stoppingClosed:
+			idleOnClose <- true
+		case <-time.After(10 * time.Second):
+			idleOnClose <- false
+		}
+	})
+	stoppingPeer, err := net.Dial("udp4", listener.LocalAddr().String())
+	require.NoError(t, err)
+	defer stoppingPeer.Close()
+	_, err = stoppingPeer.Write(marshalNonGET(t, 1))
+	require.NoError(t, err)
+	select {
+	case <-stopped:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Stop called from a handler waited for an OnClose callback that waits for the handler's connection")
+	}
+	releaseHandler()
+	select {
+	case err := <-serverDone:
+		serveReturned = true
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("Serve did not return after the handler returned")
+	}
+	select {
+	case ok := <-idleOnClose:
+		require.True(t, ok, "the OnClose callback of the idle connection did not see the other one finish")
+	default:
+		t.Fatal("Serve returned before the OnClose callback of the idle connection finished")
+	}
+}
+
 // A connection closed by its own handler must be replaced for later messages
 // from the same endpoint while that handler is still running.
 func TestServerReplacesClosedConnWhileHandlerActive(t *testing.T) {

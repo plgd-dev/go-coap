@@ -2324,8 +2324,10 @@ func (cc *Conn) handleSpecialMessages(r *pool.Message) bool {
 	// ping request
 	if r.IsPing(false) {
 		// The reply is library work on the read path, which UDP server
-		// connections share; it is not an active handler, so it cannot hold up
-		// Server.Stop.
+		// connections share, so it does not run as an active handler. Counted
+		// as one, a reply in progress when the connection closes would defer
+		// the connection's OnClose callbacks, and Server.Stop would then wait
+		// for no OnClose callbacks (see Server.Stop).
 		cc.processReceivedMessageWithHandler(r, cc.handlePong)
 		return true
 	}
@@ -2500,8 +2502,8 @@ func (cc *Conn) enqueueIncomingRequest(req *pool.Message) error {
 	if req.MatchedByMessageID() && req.IsSeparateMessage() {
 		// Its message ID handler has handled the empty ACK and the reader loop
 		// would only drop it. Queuing it would count that library work as an
-		// active handler, which lets Server.Stop return before the OnClose
-		// callbacks of a connection with no handler running.
+		// active handler: if the connection closed meanwhile, Server.Stop would
+		// wait for no OnClose callbacks, although no handler of the user runs.
 		cc.ReleaseMessage(req)
 		return nil
 	}

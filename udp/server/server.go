@@ -46,6 +46,12 @@ type Server struct {
 	closingTotal    int
 	maxClosingConns int
 	pendingCloses   map[<-chan struct{}]struct{}
+	// closesDeciding holds, for each started close that has not yet found
+	// whether its OnClose callbacks wait for a running handler, a channel that
+	// decideClose removes and closes once it has; closesDeferred counts the
+	// closes that still wait for one (see Stop).
+	closesDeciding map[<-chan struct{}]struct{}
+	closesDeferred int
 	// serving is the listener of the current (or last) Serve and shuttingDown
 	// is set when Stop or Serve's teardown detaches the connections, until the
 	// next Serve starts.
@@ -128,6 +134,7 @@ func New(opt ...Option) *Server {
 		closingPeers:      make(map[string]int),
 		maxClosingConns:   maxClosingConns,
 		pendingCloses:     make(map[<-chan struct{}]struct{}),
+		closesDeciding:    make(map[<-chan struct{}]struct{}),
 		messageIDs:        newEndpointMessageIDs(cfg.EndpointMessageIDCache.MaxEntries, cfg.EndpointMessageIDCache.Unlimited),
 
 		cfg: &cfg,
@@ -152,7 +159,10 @@ func (s *Server) checkAndSetListener(l *coapNet.UDPConn) error {
 	return nil
 }
 
-func (s *Server) closeConnection(cc *client.Conn) {
+// closeConnection closes cc and starts its server-side close. It returns a
+// channel closed once the OnClose callbacks of cc have finished, or nil if cc
+// was not created by the server.
+func (s *Server) closeConnection(cc *client.Conn) <-chan struct{} {
 	if err := cc.Close(); err != nil {
 		s.cfg.Errors(fmt.Errorf("cannot close connection: %w", err))
 	}
@@ -160,8 +170,9 @@ func (s *Server) closeConnection(cc *client.Conn) {
 	// the connection counts against maxClosingConns before the next datagram
 	// is admitted.
 	if closeFn := getClose(cc); closeFn != nil {
-		closeFn()
+		return closeFn()
 	}
+	return nil
 }
 
 func (s *Server) shouldPropagateError(err error) bool {
@@ -436,14 +447,18 @@ func (s *Server) getListenerLocalAddr(l *coapNet.UDPConn) (*net.UDPAddr, error) 
 // Stop stops the server without waiting for Serve to return. It stops
 // admitting new connections, closes the listener and the connections
 // registered with the server when it is called, and waits for their OnClose
-// callbacks, with one exception: a connection's OnClose callbacks run only after
-// its active handlers (see client.Conn.StopReceivedMessageProcessing) return,
-// and Stop does not wait for the callbacks of a connection whose handler is
-// still running when Stop closes it. So:
-//   - Called outside a handler, Stop returns once the OnClose callbacks of the
-//     closed connections without a running handler have finished.
+// callbacks, with one exception. A connection's OnClose callbacks run only
+// after its active handlers (see client.Conn.StopReceivedMessageProcessing)
+// return, and while the close of any connection of the server waits for a
+// handler that way, Stop waits for no OnClose callbacks: that handler may be
+// the one that called Stop, and the callbacks of other connections may wait
+// for the ones deferred behind it. So:
 //   - Called from a handler, Stop returns while that handler still runs; the
 //     OnClose callbacks of its connection run after the handler returns.
+//   - Called outside a handler, Stop returns once the OnClose callbacks of the
+//     closed connections have finished, unless a closing connection of the
+//     server still runs a handler; then it returns once the closes have
+//     started.
 //
 // Connections that were already removed from the server (whose close had
 // already started, for example after expiring, or that a concurrent Stop or
@@ -452,9 +467,10 @@ func (s *Server) getListenerLocalAddr(l *coapNet.UDPConn) (*net.UDPAddr, error) 
 // have finished, including those that wait for a running handler: wait for
 // Serve to return before releasing resources that OnClose callbacks use. A
 // callback added after a connection's OnClose callbacks have started runs at
-// once in the goroutine that adds it (see Conn.AddOnClose), so Serve does not
-// wait for it when that goroutine is, for example, OnNewConn of a NewConn call
-// racing with Stop or a handler of another connection.
+// once in the goroutine that adds it (see Conn.AddOnClose). Serve waits for it
+// when that goroutine is a handler of a connection of the server, whose close
+// waits for the handler, but not when it is, for example, OnNewConn of a
+// NewConn call racing with Stop or a goroutine that a handler started.
 // Stop may be called from a handler or from an OnClose callback.
 func (s *Server) Stop() {
 	// Take the snapshot before waking Serve: otherwise Serve's teardown could
@@ -508,14 +524,44 @@ func (s *Server) detachSessions(stop bool) (map[string]*client.Conn, func()) {
 	}
 }
 
+// closeDetachedSessions closes conns and waits for their OnClose callbacks,
+// unless the close of a connection waits for a running handler (see Stop).
 func (s *Server) closeDetachedSessions(conns map[string]*client.Conn, finish func()) {
 	defer finish()
+	// Start every close before waiting for any OnClose callback, which may wait
+	// for the callbacks of another connection.
+	closes := make([]<-chan struct{}, 0, len(conns))
 	for _, cc := range conns {
-		s.closeConnection(cc)
-		if stopWait := getStopWait(cc); stopWait != nil {
-			<-stopWait
+		if closeDone := s.closeConnection(cc); closeDone != nil {
+			closes = append(closes, closeDone)
 		}
 	}
+	if s.closeWaitsForHandler() {
+		// The handler may be the one that called Stop. Serve still waits for
+		// all OnClose callbacks through pendingCloses.
+		return
+	}
+	for _, closeDone := range closes {
+		<-closeDone
+	}
+}
+
+// closeWaitsForHandler waits until every close that has started has found
+// whether its OnClose callbacks wait for a running handler, which takes no
+// handler to return, and reports whether one of them still waits.
+func (s *Server) closeWaitsForHandler() bool {
+	s.connsMutex.Lock()
+	deciding := make([]<-chan struct{}, 0, len(s.closesDeciding))
+	for decided := range s.closesDeciding {
+		deciding = append(deciding, decided)
+	}
+	s.connsMutex.Unlock()
+	for _, decided := range deciding {
+		<-decided
+	}
+	s.connsMutex.Lock()
+	defer s.connsMutex.Unlock()
+	return s.closesDeferred > 0
 }
 
 // waitForPendingCloses waits until all started OnClose callbacks have finished,
@@ -550,9 +596,6 @@ func (s *Server) conn() *coapNet.UDPConn {
 }
 
 const closeKey = "gocoapCloseConnection"
-
-// stopWaitKey is the context key of the channel returned by getStopWait.
-type stopWaitKey struct{}
 
 var (
 	errConnectionClosing  = errors.New("connection is closing")
@@ -610,14 +653,6 @@ func (s *Server) handleInactivityMonitors(now time.Time) {
 			cc.CheckExpirations(now)
 		}
 	}
-}
-
-// getStopWait returns the channel that Stop waits on for cc once it has closed
-// it: it is closed when the OnClose callbacks of cc have finished, or as soon as
-// they are deferred behind a handler that is still running.
-func getStopWait(cc *client.Conn) <-chan struct{} {
-	stopWait, _ := cc.Context().Value(stopWaitKey{}).(<-chan struct{})
-	return stopWait
 }
 
 func getClose(cc *client.Conn) func() <-chan struct{} {
@@ -822,9 +857,8 @@ func (s *Server) getOrCreateConn(udpConn *coapNet.UDPConn, raddr, laddr *net.UDP
 		client.WithBlockWise(createBlockWise),
 		client.WithMessageIDCounter(counter),
 	)
-	closer, stopWait := s.newConnCloser(key, endpoint, cc, session)
+	closer := s.newConnCloser(key, endpoint, cc, session)
 	cc.SetContextValue(closeKey, closer)
-	cc.SetContextValue(stopWaitKey{}, stopWait)
 	// Connections closed elsewhere (inactivity, Conn.Close, a canceled server)
 	// start their server-side close as soon as they are canceled instead of at
 	// the next periodic run, so they are counted against maxClosingConns.
@@ -856,9 +890,9 @@ func (s *Server) closingAdmissionErr(endpoint string) error {
 // newConnCloser returns the close function stored under closeKey. The first
 // call unpublishes the connection, closes the session and returns a channel
 // that is closed once the session shutdown (including OnClose callbacks) is done.
-func (s *Server) newConnCloser(key, endpoint string, cc *client.Conn, session *Session) (func() <-chan struct{}, <-chan struct{}) {
+func (s *Server) newConnCloser(key, endpoint string, cc *client.Conn, session *Session) func() <-chan struct{} {
 	closeDone := make(chan struct{})
-	stopWait := make(chan struct{})
+	decided := make(chan struct{})
 	var closeOnce sync.Once
 	return func() <-chan struct{} {
 		closeOnce.Do(func() {
@@ -867,6 +901,7 @@ func (s *Server) newConnCloser(key, endpoint string, cc *client.Conn, session *S
 			s.closingPeers[endpoint]++
 			s.closingTotal++
 			s.pendingCloses[closeDone] = struct{}{}
+			s.closesDeciding[decided] = struct{}{}
 			// Unpublish the connection so the peer can be served by a replacement
 			// while OnClose callbacks run outside the read and periodic loops.
 			if s.conns[key] == cc {
@@ -876,28 +911,29 @@ func (s *Server) newConnCloser(key, endpoint string, cc *client.Conn, session *S
 			if err := session.Close(); err != nil {
 				s.cfg.Errors(fmt.Errorf("cannot close session: %w", err))
 			}
-			go s.finishConnClose(endpoint, cc, session, closeDone, stopWait)
+			go s.finishConnClose(endpoint, cc, session, closeDone, decided)
 		})
 		return closeDone
-	}, stopWait
+	}
 }
 
 // finishConnClose runs the OnClose callbacks once active handlers of the
 // connection have returned, outside the read and periodic loops.
-func (s *Server) finishConnClose(endpoint string, cc *client.Conn, session *Session, closeDone, stopWait chan struct{}) {
-	var stopWaitOnce sync.Once
-	releaseStop := func() { stopWaitOnce.Do(func() { close(stopWait) }) }
+func (s *Server) finishConnClose(endpoint string, cc *client.Conn, session *Session, closeDone, decided chan struct{}) {
 	session.shutdown(func() {
 		handlersDone := make(chan struct{})
 		cc.StopReceivedMessageProcessingAndThen(func() { close(handlersDone) })
 		select {
 		case <-handlersDone:
+			s.decideClose(decided, false)
 		default:
 			// The handler still running may be the one that called Stop, so Stop
-			// must not wait for the callbacks deferred behind it; Serve still
-			// waits for them through pendingCloses.
-			releaseStop()
+			// must not wait for OnClose callbacks meanwhile (see Stop).
+			s.decideClose(decided, true)
 			<-handlersDone
+			s.connsMutex.Lock()
+			s.closesDeferred--
+			s.connsMutex.Unlock()
 		}
 	})
 	s.connsMutex.Lock()
@@ -906,7 +942,18 @@ func (s *Server) finishConnClose(endpoint string, cc *client.Conn, session *Sess
 	delete(s.pendingCloses, closeDone)
 	s.connsMutex.Unlock()
 	close(closeDone)
-	releaseStop()
+}
+
+// decideClose records whether a close waits for a running handler before its
+// OnClose callbacks run.
+func (s *Server) decideClose(decided chan struct{}, deferred bool) {
+	s.connsMutex.Lock()
+	delete(s.closesDeciding, decided)
+	if deferred {
+		s.closesDeferred++
+	}
+	s.connsMutex.Unlock()
+	close(decided)
 }
 
 // decrementPeer decrements the count of endpoint and drops it at zero, so the
