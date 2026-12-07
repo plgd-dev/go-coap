@@ -477,6 +477,134 @@ func TestServerStopCompletesWhenProcessorWaitsForHandler(t *testing.T) {
 	}
 }
 
+// A handler of an asynchronous processor that runs as the connection closes
+// may wait for the handler of a message handed to a busy worker before the
+// close, as a long poll answered by the next request does. The reader loop is
+// idle and returns at once, so that handler must still run: otherwise neither
+// OnClose nor Serve ever finishes.
+func TestServerStopCompletesWhenHandlerWaitsForHandedOffHandler(t *testing.T) {
+	listener, err := coapNet.NewListenUDP("udp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer func() { _ = listener.Close() }()
+	workerSlot := make(chan struct{})
+	openWorkerSlot := sync.OnceFunc(func() { close(workerSlot) })
+	defer openWorkerSlot()
+	answered := make(chan struct{})
+	answer := sync.OnceFunc(func() { close(answered) })
+	defer answer()
+	firstRunning := make(chan struct{})
+	handedOff := make(chan struct{}, 2)
+	var messages atomic.Int32
+	var secondRan atomic.Bool
+	onClose := make(chan bool, 1) // whether the second handler had run
+	server := udp.NewServer(
+		options.WithProcessReceivedMessageFunc(func(req *pool.Message, cc *client.Conn, _ config.HandlerFunc[*client.Conn]) {
+			if messages.Add(1) == 1 {
+				cc.AddOnClose(func() { onClose <- secondRan.Load() })
+				go cc.ProcessReceivedMessageWithHandler(req, func(*responsewriter.ResponseWriter[*client.Conn], *pool.Message) {
+					close(firstRunning)
+					<-answered
+				})
+			} else {
+				go func() {
+					<-workerSlot // a busy worker pool
+					cc.ProcessReceivedMessageWithHandler(req, func(*responsewriter.ResponseWriter[*client.Conn], *pool.Message) {
+						secondRan.Store(true)
+						answer()
+					})
+				}()
+			}
+			handedOff <- struct{}{}
+		}),
+	)
+	serverDone := make(chan error, 1)
+	go func() { serverDone <- server.Serve(listener) }()
+
+	conn, err := net.Dial("udp4", listener.LocalAddr().String())
+	require.NoError(t, err)
+	defer conn.Close()
+	for mid := int32(1); mid <= 2; mid++ {
+		_, err = conn.Write(marshalNonGET(t, mid))
+		require.NoError(t, err)
+		select {
+		case <-handedOff:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("processor did not receive message %d", mid)
+		}
+	}
+	<-firstRunning
+	// The first handler is active, so Stop returns without waiting for OnClose.
+	stopped := make(chan struct{})
+	go func() {
+		server.Stop()
+		close(stopped)
+	}()
+	select {
+	case <-stopped:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Stop did not return")
+	}
+	time.Sleep(50 * time.Millisecond) // let the idle reader loop return first
+	openWorkerSlot()
+	select {
+	case err := <-serverDone:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		answer() // let Serve return
+		t.Fatalf("Serve did not return: the handler the running handler waits for was refused (then returned %v)", <-serverDone)
+	}
+	select {
+	case ran := <-onClose:
+		require.True(t, ran, "OnClose ran before the awaited handler")
+	default:
+		t.Fatal("OnClose did not run before Serve returned")
+	}
+}
+
+// The default request monitor is not run, but it is still a function: a
+// monitor that adds a check and then delegates to it keeps working.
+func TestServerRequestMonitorDelegatingToDefault(t *testing.T) {
+	listener, err := coapNet.NewListenUDP("udp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer func() { _ = listener.Close() }()
+	monitored := make(chan struct{}, 1)
+	handled := make(chan struct{}, 1)
+	server := udp.NewServer(
+		options.WithRequestMonitor(func(cc *client.Conn, req *pool.Message) (bool, error) {
+			select {
+			case monitored <- struct{}{}:
+			default:
+			}
+			return udpServer.DefaultConfig.RequestMonitor(cc, req)
+		}),
+		options.WithHandlerFunc(func(*responsewriter.ResponseWriter[*client.Conn], *pool.Message) {
+			select {
+			case handled <- struct{}{}:
+			default:
+			}
+		}),
+	)
+	serverDone := make(chan error, 1)
+	go func() { serverDone <- server.Serve(listener) }()
+	defer func() {
+		server.Stop()
+		require.NoError(t, <-serverDone)
+	}()
+
+	peer, err := net.Dial("udp4", listener.LocalAddr().String())
+	require.NoError(t, err)
+	defer peer.Close()
+	_, err = peer.Write(marshalNonGET(t, 1))
+	require.NoError(t, err)
+	for name, done := range map[string]chan struct{}{"monitored": monitored, "handled": handled} {
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("the request was not %s", name)
+		}
+	}
+}
+
 // The server read loop runs the request monitor and AsyncPing callbacks for
 // received messages. They must return before the OnClose callbacks of their
 // connection run, also when the connection is closed from another goroutine.

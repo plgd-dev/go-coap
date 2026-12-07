@@ -10,6 +10,7 @@ import (
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
 	"github.com/plgd-dev/go-coap/v3/net/responsewriter"
+	"github.com/plgd-dev/go-coap/v3/options/config"
 	"github.com/plgd-dev/go-coap/v3/udp/coder"
 	"github.com/stretchr/testify/require"
 )
@@ -30,11 +31,11 @@ func (s *heldWriteSession) WriteMessage(req *pool.Message) error {
 	return s.recordingSession.WriteMessage(req)
 }
 
-func marshalForProcess(t *testing.T, typ message.Type, mid int32) []byte {
+func marshalForProcess(t *testing.T, typ message.Type, code codes.Code, mid int32) []byte {
 	t.Helper()
 	m := pool.NewMessage(context.Background())
 	m.SetType(typ)
-	m.SetCode(codes.Empty)
+	m.SetCode(code)
 	m.SetMessageID(mid)
 	data, err := m.MarshalWithEncoder(coder.DefaultCoder)
 	require.NoError(t, err)
@@ -68,7 +69,7 @@ func TestReadPathLibraryWorkIsNotAnActiveHandler(t *testing.T) {
 	t.Run("ping-reply", func(t *testing.T) {
 		cc, session, resume := newConn(t)
 		processed := make(chan error, 1)
-		datagram := marshalForProcess(t, message.Confirmable, 7)
+		datagram := marshalForProcess(t, message.Confirmable, codes.Empty, 7)
 		go func() { processed <- cc.Process(nil, datagram) }()
 		select {
 		case <-session.started: // the Reset answering the ping is being written
@@ -100,7 +101,7 @@ func TestReadPathLibraryWorkIsNotAnActiveHandler(t *testing.T) {
 		_, loaded := cc.midHandlerContainer.LoadOrStore(9, element)
 		require.False(t, loaded)
 		processed := make(chan error, 1)
-		datagram := marshalForProcess(t, message.Acknowledgement, 9)
+		datagram := marshalForProcess(t, message.Acknowledgement, codes.Empty, 9)
 		go func() { processed <- cc.Process(nil, datagram) }()
 		select {
 		case <-entered:
@@ -111,4 +112,85 @@ func TestReadPathLibraryWorkIsNotAnActiveHandler(t *testing.T) {
 		releaseHandler()
 		require.NoError(t, <-processed)
 	})
+
+	t.Run("no-request-monitor", func(t *testing.T) {
+		// Without a request monitor nothing on the read path counts as an active
+		// handler, so a ping received after processing has stopped is still
+		// answered: a handler that would count is refused by then, and the
+		// message is dropped.
+		cc, session, resume := newConn(t)
+		resume()
+		cc.StopReceivedMessageProcessing()
+		require.NoError(t, cc.Process(nil, marshalForProcess(t, message.Confirmable, codes.Empty, 11)))
+		session.mu.Lock()
+		written := len(session.written)
+		session.mu.Unlock()
+		require.Equal(t, 1, written, "the ping was not answered: something on the read path counted as an active handler")
+	})
+}
+
+// A connection runs no request monitor unless one is set; nil, which the UDP
+// server passes by default, means none as well.
+func TestRequestMonitorIsOptional(t *testing.T) {
+	for name, opts := range map[string][]Option{"unset": nil, "nil": {WithRequestMonitor(nil)}} {
+		t.Run(name, func(t *testing.T) {
+			handled := make(chan struct{}, 1)
+			cfg := DefaultConfig
+			cfg.Errors = func(error) {}
+			cfg.Handler = func(*responsewriter.ResponseWriter[*Conn], *pool.Message) { handled <- struct{}{} }
+			session := newRecordingSession()
+			t.Cleanup(func() { _ = session.Close() })
+			cc := NewConnWithOpts(session, &cfg, opts...)
+			require.Nil(t, cc.requestMonitor)
+			require.NoError(t, cc.Process(nil, marshalForProcess(t, message.NonConfirmable, codes.GET, 12)))
+			select {
+			case <-handled:
+			case <-time.After(time.Second):
+				require.FailNow(t, "the request was not handled")
+			}
+		})
+	}
+}
+
+// The empty ACK that its message ID handler has handled is not queued for the
+// reader loop, which would only drop it: dispatching it would count library
+// work as an active handler, so Server.Stop could return before the OnClose
+// callbacks of a connection with no handler running.
+func TestMatchedEmptyAckIsNotDispatched(t *testing.T) {
+	type dispatch struct {
+		typ message.Type
+		mid int32
+	}
+	dispatched := make(chan dispatch, 2)
+	cfg := DefaultConfig
+	cfg.Errors = func(error) {}
+	cfg.ProcessReceivedMessage = func(req *pool.Message, cc *Conn, handler config.HandlerFunc[*Conn]) {
+		dispatched <- dispatch{typ: req.Type(), mid: req.MessageID()}
+		cc.ProcessReceivedMessageWithHandler(req, handler)
+	}
+	session := newRecordingSession()
+	t.Cleanup(func() { _ = session.Close() })
+	cc := NewConnWithOpts(session, &cfg)
+	var acknowledged bool
+	element := &midElement{
+		handler: func(*responsewriter.ResponseWriter[*Conn], *pool.Message) {
+			acknowledged = true
+		},
+		start:              time.Now(),
+		acknowledgeTimeout: time.Hour,
+	}
+	element.private.msg = cc.AcquireMessage(context.Background())
+	_, loaded := cc.midHandlerContainer.LoadOrStore(9, element)
+	require.False(t, loaded)
+	require.NoError(t, cc.Process(nil, marshalForProcess(t, message.Acknowledgement, codes.Empty, 9)))
+	require.True(t, acknowledged, "the ACK did not reach its message ID handler")
+	// The reader loop dispatches in order, so the next message shows whether
+	// the ACK was queued.
+	require.NoError(t, cc.Process(nil, marshalForProcess(t, message.NonConfirmable, codes.GET, 10)))
+	select {
+	case d := <-dispatched:
+		require.Equal(t, dispatch{typ: message.NonConfirmable, mid: 10}, d, "the matched empty ACK was dispatched")
+	case <-time.After(time.Second):
+		require.FailNow(t, "the request was not dispatched")
+	}
 }

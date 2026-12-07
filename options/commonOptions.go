@@ -473,10 +473,11 @@ func (o ProcessReceivedMessageOpt[C]) UDPClientApply(cfg *udpClient.Config) {
 // shutdown waits for handlers run that way before running OnClose callbacks.
 // Shutdown stops received message processing after Done is closed; from then on
 // ProcessReceivedMessageWithHandler releases the message without calling the
-// handler, unless a call of this function or a handler that was running at that
-// moment may be waiting for it. So a handler may still run after Done is
-// closed, but none starts once OnClose callbacks have started. Shutdown does not
-// wait for other work that the function starts.
+// handler, unless a call of this function or another handler is still running,
+// as it may be waiting for it. So a handler may still run after Done is closed,
+// but none starts once OnClose callbacks have started. Messages not passed to
+// this function yet when processing stops are released without calling it.
+// Shutdown does not wait for other work that the function starts.
 func WithProcessReceivedMessageFunc[C responsewriter.Client](processReceivedMessageFunc config.ProcessReceivedMessageFunc[C]) ProcessReceivedMessageOpt[C] {
 	return ProcessReceivedMessageOpt[C]{ProcessReceivedMessageFunc: processReceivedMessageFunc}
 }

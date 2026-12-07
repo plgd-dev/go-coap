@@ -27,6 +27,7 @@ type ReceivedMessageReader[C ReceivedMessageReaderClient] struct {
 		stopped         bool
 		activeAtStop    bool
 		loopsExited     bool
+		running         int // handlers RunHandler is running; guarded by mutex
 		drained         chan struct{}
 		activeHandlers  stdatomic.Int32
 		loops           sync.WaitGroup
@@ -48,6 +49,7 @@ func NewReceivedMessageReader[C ReceivedMessageReaderClient](cc C, queueSize int
 			stopped         bool
 			activeAtStop    bool
 			loopsExited     bool
+			running         int
 			drained         chan struct{}
 			activeHandlers  stdatomic.Int32
 			loops           sync.WaitGroup
@@ -179,22 +181,29 @@ func (r *ReceivedMessageReader[C]) TryToReplaceLoop() {
 // an active handler, so StopAndWait and StopAndThen wait for it to return, and
 // StopAndThen may be called from f.
 //
-// Once dispatch has stopped, RunHandler returns false without calling f. If a
-// handler was active when dispatch stopped, it still calls f until the reader
-// loops have returned, because that handler may be waiting for f, as a
-// ProcessReceivedMessage that waits for a handler it handed to another
-// goroutine does.
+// Once dispatch has stopped, RunHandler returns false without calling f if no
+// handler was active at that moment. Otherwise it still calls f while a reader
+// loop has not returned or another f is running, because that handler may be
+// waiting for f, as a ProcessReceivedMessage or a handler that waits for a
+// handler it handed to another goroutine does. Once neither is left, no handler
+// can start again, so RunHandler refuses for good.
 func (r *ReceivedMessageReader[C]) RunHandler(f func()) bool {
 	r.private.mutex.Lock()
-	if r.private.stopped && (!r.private.activeAtStop || r.private.loopsExited) {
+	if r.private.stopped && (!r.private.activeAtStop || (r.private.loopsExited && r.private.running == 0)) {
 		r.private.mutex.Unlock()
 		return false
 	}
 	r.private.activeHandlers.Add(1)
+	r.private.running++
 	r.private.handlers.Add(1)
 	r.private.mutex.Unlock()
 	defer func() {
 		r.private.activeHandlers.Add(-1)
+		// running drops before handlers.Done, so a RunHandler that sees it above
+		// zero adds to a handlers counter that is above zero too.
+		r.private.mutex.Lock()
+		r.private.running--
+		r.private.mutex.Unlock()
 		r.private.handlers.Done()
 	}()
 	f()
@@ -226,8 +235,9 @@ func (r *ReceivedMessageReader[C]) drain() {
 	defer close(r.private.drained)
 	r.private.pushers.Wait()
 	r.private.loops.Wait()
-	// No loop is left to wait for a handler. Refusing new ones under the mutex
-	// also orders every handlers.Add before the Wait below.
+	// No loop is left to wait for a handler. Setting loopsExited under the mutex
+	// orders every handlers.Add made so far before the Wait below; from now on
+	// RunHandler adds only while another f runs, so never to a zero counter.
 	r.private.mutex.Lock()
 	r.private.loopsExited = true
 	r.private.mutex.Unlock()

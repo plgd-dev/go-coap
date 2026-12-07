@@ -468,6 +468,8 @@ func WithInactivityMonitor(inactivityMonitor InactivityMonitor) Option {
 // It is called for each CoAP message received from the peer before it is processed.
 // If it returns an error, the connection is closed.
 // If it returns true, the message is dropped.
+// It runs as an active handler (see Conn.StopReceivedMessageProcessing). A nil
+// function, the default, means no monitor.
 func WithRequestMonitor(requestMonitor RequestMonitorFunc) Option {
 	return func(opts *ConnOptions) {
 		opts.requestMonitor = requestMonitor
@@ -546,9 +548,6 @@ func resolveConnOptions(opts []Option) ConnOptions {
 			return nil
 		},
 		inactivityMonitor: inactivity.NewNilMonitor[*Conn](),
-		requestMonitor: func(*Conn, *pool.Message) (bool, error) {
-			return false, nil
-		},
 	}
 	for _, o := range opts {
 		o(&cfgOpts)
@@ -676,13 +675,18 @@ func (cc *Conn) ProcessReceivedMessage(req *pool.Message) {
 }
 
 // StopReceivedMessageProcessing stops dispatching received messages and waits
-// for any active handler to return. Active handlers include handlers run by
-// ProcessReceivedMessageWithHandler from another goroutine, Observe
-// notification callbacks, callbacks registered with responsewriter.AfterWrite,
-// the request monitor and AsyncPing callbacks. Once processing has stopped,
-// they are skipped, unless a handler that was active at that moment may still
-// be waiting for them; none of them runs after StopReceivedMessageProcessing
-// returns.
+// for any active handler to return. Active handlers are the reader loop's
+// dispatch of a received message (the processor and the handlers it runs),
+// handlers run by ProcessReceivedMessageWithHandler from another goroutine,
+// Observe notification callbacks, callbacks registered with
+// responsewriter.AfterWrite, a request monitor set with WithRequestMonitor and
+// AsyncPing callbacks. Once processing has stopped, the reader loop passes no
+// further message to the processor, even if an active handler waits for one:
+// messages received but not dispatched yet are released without processing
+// once the active handlers have returned. The other active handlers are
+// skipped if none was active when processing stopped; otherwise they still run
+// while another one runs, because it may be waiting for them. None of them
+// runs after StopReceivedMessageProcessing returns.
 func (cc *Conn) StopReceivedMessageProcessing() {
 	if cc.receivedMessageReader != nil {
 		cc.receivedMessageReader.StopAndWait()
@@ -2121,8 +2125,9 @@ func (cc *Conn) protectRequestResponseOrFallback(requestContext context.Context,
 // ProcessReceivedMessageWithHandler calls handler for req and writes the
 // response. StopReceivedMessageProcessing waits for it to return, also when it
 // runs in another goroutine than the reader loop. Once received message
-// processing has stopped, it releases req without calling handler, unless a
-// handler that was active at that moment may still be waiting for this call.
+// processing has stopped, it releases req without calling handler, unless
+// another handler is still running, as it may be waiting for this call (see
+// StopReceivedMessageProcessing).
 func (cc *Conn) ProcessReceivedMessageWithHandler(req *pool.Message, handler config.HandlerFunc[*Conn]) {
 	if !cc.runReceivedMessageHandler(func() { cc.processReceivedMessageWithHandler(req, handler) }) {
 		cc.ReleaseMessage(req)
@@ -2452,21 +2457,36 @@ func (cc *Conn) Process(cm *coapNet.ControlMessage, datagram []byte) error {
 	if handled, processErr := cc.processUnknownCriticalOptions(req); handled {
 		return processErr
 	}
+	if accepted, err := cc.monitorRequest(req); !accepted {
+		return err
+	}
+	return cc.enqueueIncomingRequest(req)
+}
+
+// monitorRequest runs the request monitor, if one is set, and reports whether
+// req is to be processed; if not, it has released req.
+func (cc *Conn) monitorRequest(req *pool.Message) (bool, error) {
+	if cc.requestMonitor == nil {
+		// Nothing runs here, so the read path, which UDP server connections
+		// share, does not count as an active handler.
+		return true, nil
+	}
+	// A monitor is application code, so it runs as an active handler.
 	var drop bool
 	var monitorErr error
 	if !cc.runReceivedMessageHandler(func() { drop, monitorErr = cc.requestMonitor(cc, req) }) {
 		cc.ReleaseMessage(req)
-		return nil
+		return false, nil
 	}
 	if monitorErr != nil {
 		cc.ReleaseMessage(req)
-		return fmt.Errorf("request monitor: %w", monitorErr)
+		return false, fmt.Errorf("request monitor: %w", monitorErr)
 	}
 	if drop {
 		cc.ReleaseMessage(req)
-		return nil
+		return false, nil
 	}
-	return cc.enqueueIncomingRequest(req)
+	return true, nil
 }
 
 func (cc *Conn) enqueueIncomingRequest(req *pool.Message) error {
@@ -2475,6 +2495,14 @@ func (cc *Conn) enqueueIncomingRequest(req *pool.Message) error {
 	}
 	cc.inactivityMonitor.Notify()
 	if cc.handleSpecialMessages(req) {
+		return nil
+	}
+	if req.MatchedByMessageID() && req.IsSeparateMessage() {
+		// Its message ID handler has handled the empty ACK and the reader loop
+		// would only drop it. Queuing it would count that library work as an
+		// active handler, which lets Server.Stop return before the OnClose
+		// callbacks of a connection with no handler running.
+		cc.ReleaseMessage(req)
 		return nil
 	}
 	if req.Type() == message.Confirmable || req.Type() == message.NonConfirmable {

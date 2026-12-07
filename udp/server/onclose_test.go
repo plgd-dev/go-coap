@@ -86,3 +86,92 @@ func TestCloseConnSchedulesShutdownOnce(t *testing.T) {
 	s.connsMutex.Unlock()
 	require.False(t, tracked, "closed connection is still used for lookup")
 }
+
+type configOption func(*Config)
+
+func (o configOption) UDPServerApply(cfg *Config) { o(cfg) }
+
+// All connections of a server share the Serve goroutine as their read path. A
+// request monitor runs there as an active handler of its connection, so the
+// default one is not run: otherwise Stop could return before the OnClose
+// callbacks of a connection that only had a datagram processed as it closed.
+// It is still a function, so an option that wraps it can call it.
+func TestDefaultRequestMonitorIsNotRun(t *testing.T) {
+	drop, err := DefaultConfig.RequestMonitor(nil, nil)
+	require.NoError(t, err)
+	require.False(t, drop)
+	require.Nil(t, New().cfg.RequestMonitor)
+	require.Nil(t, New(configOption(func(cfg *Config) { cfg.RequestMonitor = DefaultConfig.RequestMonitor })).cfg.RequestMonitor)
+
+	var called bool
+	s := New(configOption(func(cfg *Config) {
+		previous := cfg.RequestMonitor
+		cfg.RequestMonitor = func(cc *client.Conn, req *pool.Message) (bool, error) {
+			called = true
+			return previous(cc, req)
+		}
+	}))
+	require.NotNil(t, s.cfg.RequestMonitor)
+	drop, err = s.cfg.RequestMonitor(nil, nil)
+	require.NoError(t, err)
+	require.False(t, drop)
+	require.True(t, called)
+}
+
+// End to end: a server connection runs no request monitor by default, so a
+// ping that reaches it after its received message processing has stopped is
+// still answered. A monitor runs as an active handler, which is refused once
+// processing has stopped, so the ping would be dropped.
+func TestServerConnRunsNoDefaultRequestMonitor(t *testing.T) {
+	listener, err := coapNet.NewListenUDP("udp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer func() { _ = listener.Close() }()
+	conns := make(chan *client.Conn, 1)
+	s := New(configOption(func(cfg *Config) {
+		cfg.OnNewConn = func(cc *client.Conn) { conns <- cc }
+	}))
+	serverDone := make(chan error, 1)
+	go func() { serverDone <- s.Serve(listener) }()
+	defer func() {
+		s.Stop()
+		require.NoError(t, <-serverDone)
+	}()
+	peer, err := net.Dial("udp4", listener.LocalAddr().String())
+	require.NoError(t, err)
+	defer peer.Close()
+	ping := func(mid int32) {
+		m := pool.NewMessage(context.Background())
+		m.SetType(message.Confirmable)
+		m.SetCode(codes.Empty)
+		m.SetMessageID(mid)
+		data, err := m.MarshalWithEncoder(coder.DefaultCoder)
+		require.NoError(t, err)
+		_, err = peer.Write(data)
+		require.NoError(t, err)
+	}
+	answered := func(mid int32) bool {
+		require.NoError(t, peer.SetReadDeadline(time.Now().Add(2*time.Second)))
+		buf := make([]byte, 1500)
+		for {
+			n, err := peer.Read(buf)
+			if err != nil {
+				return false
+			}
+			m := pool.NewMessage(context.Background())
+			if _, err := m.UnmarshalWithDecoder(coder.DefaultCoder, buf[:n]); err == nil && m.Type() == message.Reset && m.MessageID() == mid {
+				return true
+			}
+		}
+	}
+	ping(1)
+	var cc *client.Conn
+	select {
+	case cc = <-conns:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the server did not create a connection")
+	}
+	require.True(t, answered(1), "the ping was not answered")
+	cc.StopReceivedMessageProcessing()
+	ping(2)
+	require.True(t, answered(2), "the ping was dropped: the server connection ran a request monitor")
+}

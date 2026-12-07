@@ -2,6 +2,7 @@ package server
 
 import (
 	"fmt"
+	"reflect"
 	"time"
 
 	"github.com/plgd-dev/go-coap/v3/message"
@@ -76,9 +77,7 @@ var DefaultConfig = func() Config {
 		OnNewConn: func(*udpClient.Conn) {
 			// do nothing by default
 		},
-		RequestMonitor: func(*udpClient.Conn, *pool.Message) (bool, error) {
-			return false, nil
-		},
+		RequestMonitor:                      noRequestMonitor,
 		TransmissionNStart:                  1,
 		TransmissionAcknowledgeTimeout:      time.Second * 2,
 		TransmissionAcknowledgeRandomFactor: 1.5,
@@ -101,6 +100,20 @@ var DefaultConfig = func() Config {
 	return opts
 }()
 
+// noRequestMonitor is the default request monitor: it drops no message. A
+// monitor runs as an active handler of its connection (see
+// client.WithRequestMonitor), so New replaces this one with nil, which runs
+// nothing. Options that wrap the previous monitor can still call it.
+func noRequestMonitor(*udpClient.Conn, *pool.Message) (bool, error) {
+	return false, nil
+}
+
+// isNoRequestMonitor reports whether f is noRequestMonitor itself, not a
+// function that wraps it.
+func isNoRequestMonitor(f udpClient.RequestMonitorFunc) bool {
+	return f != nil && reflect.ValueOf(f).Pointer() == reflect.ValueOf(noRequestMonitor).Pointer()
+}
+
 type Config struct {
 	config.Common[*udpClient.Conn]
 	CreateInactivityMonitor udpClient.CreateInactivityMonitorFunc
@@ -112,7 +125,7 @@ type Config struct {
 	GetMID                              GetMIDFunc
 	Handler                             HandlerFunc
 	OnNewConn                           OnNewConnFunc
-	RequestMonitor                      udpClient.RequestMonitorFunc
+	RequestMonitor                      udpClient.RequestMonitorFunc // the default drops nothing and, like nil, is not run
 	TransmissionNStart                  uint32
 	TransmissionAcknowledgeTimeout      time.Duration
 	TransmissionAcknowledgeRandomFactor float64

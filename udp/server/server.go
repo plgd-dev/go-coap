@@ -74,6 +74,11 @@ func New(opt ...Option) *Server {
 	for _, o := range opt {
 		o.UDPServerApply(&cfg)
 	}
+	if isNoRequestMonitor(cfg.RequestMonitor) {
+		// Running the default monitor would only count as an active handler on
+		// the read path that all connections share (see Stop).
+		cfg.RequestMonitor = nil
+	}
 
 	if cfg.Errors == nil {
 		cfg.Errors = func(error) {
