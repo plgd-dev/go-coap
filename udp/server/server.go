@@ -400,7 +400,22 @@ func (s *Server) closeSessions() {
 	s.connsMutex.Lock()
 	conns := s.conns
 	s.conns = make(map[string]*client.Conn)
+	if len(conns) == 0 {
+		s.connsMutex.Unlock()
+		return
+	}
+	// Register the detached connections as pending in the same critical section
+	// that unpublishes them, so a concurrent waitForPendingCloses (Serve) cannot
+	// observe neither the connections nor their closes and return early.
+	detached := make(chan struct{})
+	s.pendingCloses[detached] = struct{}{}
 	s.connsMutex.Unlock()
+	defer func() {
+		s.connsMutex.Lock()
+		delete(s.pendingCloses, detached)
+		s.connsMutex.Unlock()
+		close(detached)
+	}()
 	for _, cc := range conns {
 		s.closeConnection(cc)
 		if closeFn := getClose(cc); closeFn != nil {

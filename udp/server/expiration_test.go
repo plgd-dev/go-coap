@@ -268,3 +268,54 @@ func TestGetConnOnlyChecksInactivity(t *testing.T) {
 	require.Equal(t, int32(101), monitor.checks.Load())
 	require.Equal(t, int32(1), cache.sweeps.Load())
 }
+
+// Serve must not return while a close detached by a concurrent Stop is still
+// running its OnClose callback, even if that close has not started yet when
+// Serve begins waiting.
+func TestServerServeWaitsForClosesDetachedByStop(t *testing.T) {
+	server := New()
+	served := serveForTest(t, server)
+	const n = 3
+	started := make(chan int, n)
+	release := make([]chan struct{}, n)
+	releaseOnce := make([]sync.Once, n)
+	releaseConn := func(i int) { releaseOnce[i].Do(func() { close(release[i]) }) }
+	for i := range n {
+		release[i] = make(chan struct{})
+		cc, err := server.NewConn(&net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 12345 + i})
+		require.NoError(t, err)
+		cc.AddOnClose(func() {
+			started <- i
+			<-release[i]
+		})
+	}
+	defer func() {
+		for i := range n {
+			releaseConn(i)
+		}
+	}()
+
+	go server.Stop()
+	// Stop closes the detached connections one by one; release each callback
+	// as it starts and check that Serve keeps waiting for the remaining ones.
+	for range n {
+		var i int
+		select {
+		case i = <-started:
+		case <-time.After(time.Second):
+			t.Fatal("OnClose callback did not start")
+		}
+		select {
+		case err := <-served:
+			t.Fatalf("Serve returned (%v) before all OnClose callbacks completed", err)
+		case <-time.After(10 * time.Millisecond):
+		}
+		releaseConn(i)
+	}
+	select {
+	case err := <-served:
+		require.NoError(t, err)
+	case <-time.After(time.Second):
+		t.Fatal("Serve did not return after OnClose callbacks completed")
+	}
+}
