@@ -900,6 +900,46 @@ func TestConnRequestMonitorDropRequest(t *testing.T) {
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 }
 
+func TestConnRequestMonitorSeesUnknownCriticalOptions(t *testing.T) {
+	l, err := coapNet.NewTCPListener("tcp", "")
+	require.NoError(t, err)
+	defer l.Close()
+	var wg sync.WaitGroup
+	defer wg.Wait()
+
+	seen := make(chan struct{}, 1)
+	s := NewServer(options.WithRequestMonitor(func(_ *client.Conn, req *pool.Message) (bool, error) {
+		if req.HasOption(99) {
+			select {
+			case seen <- struct{}{}:
+			default:
+			}
+			return true, nil
+		}
+		return false, nil
+	}))
+	defer s.Stop()
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		assert.NoError(t, s.Serve(l))
+	}()
+
+	cc, err := Dial(l.Addr().String())
+	require.NoError(t, err)
+	defer cc.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	_, err = cc.Get(ctx, "/test", message.Option{ID: 99, Value: []byte{0x01}})
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	select {
+	case <-seen:
+	default:
+		t.Fatal("request monitor was not called")
+	}
+}
+
 func TestConnRejectUnknownCriticalOptions(t *testing.T) {
 	l, err := coapNet.NewTCPListener("tcp", "")
 	require.NoError(t, err)
