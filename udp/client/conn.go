@@ -1069,6 +1069,13 @@ func (cc *Conn) waitForAcknowledge(req *pool.Message, waitForResponseChan chan e
 	case err := <-waitForResponseChan:
 		return err
 	case <-req.Context().Done():
+		// select chooses randomly among ready cases: an ACK delivered before
+		// this goroutine reached the select must win over a later cancellation.
+		select {
+		case err := <-waitForResponseChan:
+			return err
+		default:
+		}
 		return req.Context().Err()
 	case <-cc.Context().Done():
 		return fmt.Errorf("connection was closed: %w", cc.Context().Err())
@@ -2291,8 +2298,29 @@ func (cc *Conn) writeHandlerResponseForCode(reqCode codes.Code, response *pool.M
 	err := cc.writeMessage(response)
 	if err == nil {
 		afterWrite()
+		return nil
+	}
+	if continuationAbandoned(response, err) {
+		return nil
 	}
 	return err
+}
+
+// continuationAbandoned reports whether a request continuation written from the
+// receive path (the next Block1 block) failed only because the context of the
+// exchange it continues has ended.
+func continuationAbandoned(continuation *pool.Message, err error) bool {
+	ctx := continuation.Context()
+	if ctx == nil {
+		return false
+	}
+	if ctx.Err() != nil {
+		return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+	}
+	// CheckExpirations and the write path report an expired deadline before the
+	// context's own timer has canceled it.
+	deadline, ok := ctx.Deadline()
+	return ok && !time.Now().Before(deadline) && errors.Is(err, context.DeadlineExceeded)
 }
 
 func (cc *Conn) handlePong(w *responsewriter.ResponseWriter[*Conn], r *pool.Message) {
