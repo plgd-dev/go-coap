@@ -471,3 +471,44 @@ func TestReceivedMessageReaderStopAdmitsHandlerAwaitedByLateHandler(t *testing.T
 	require.True(t, <-lateRan)
 	require.False(t, reader.RunHandler(func() { t.Error("RunHandler called f after StopAndWait returned") }))
 }
+
+// A repeated StopAndThen must not wait inline while RunHandler may still admit
+// a handler, also when none is active at that moment: an admitted handler
+// could be waiting for its caller.
+func TestReceivedMessageReaderRepeatedStopAndThenWhileHandlersMayBeAdmitted(t *testing.T) {
+	cc := newReceivedMessageReaderTestClient()
+	reader := NewReceivedMessageReader(cc, 1)
+	reader.private.loops.Add(1) // a reader loop that has not returned yet
+	loopReturned := sync.OnceFunc(reader.private.loops.Done)
+	t.Cleanup(loopReturned)
+	release := make(chan struct{})
+	entered := make(chan struct{})
+	ran := make(chan bool, 1)
+	go func() {
+		ran <- reader.RunHandler(func() {
+			close(entered)
+			<-release
+		})
+	}()
+	<-entered
+	reader.StopAndThen(func() {}) // a handler is active, so f is deferred
+	close(release)
+	require.True(t, <-ran)
+	returned := make(chan struct{})
+	called := make(chan struct{})
+	go func() {
+		reader.StopAndThen(func() { close(called) })
+		close(returned)
+	}()
+	select {
+	case <-returned:
+	case <-time.After(time.Second):
+		t.Fatal("a repeated StopAndThen waited inline although RunHandler may still admit a handler")
+	}
+	loopReturned()
+	select {
+	case <-called:
+	case <-time.After(time.Second):
+		t.Fatal("f was not called once dispatch drained")
+	}
+}

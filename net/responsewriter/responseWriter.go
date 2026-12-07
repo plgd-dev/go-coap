@@ -40,7 +40,10 @@ func WithPostWriteCallbacks(ctx context.Context) (context.Context, func()) {
 }
 
 // AfterWrite registers callback to run after the response is written. It
-// returns false when ctx was not created by WithPostWriteCallbacks.
+// returns false when ctx was not created by WithPostWriteCallbacks. If the
+// response has already been written, it calls callback at once, in the calling
+// goroutine: connection shutdown waits for callbacks registered while the
+// handler runs, but not for work in goroutines the handler started.
 func AfterWrite(ctx context.Context, callback func()) bool {
 	if ctx == nil {
 		return false
