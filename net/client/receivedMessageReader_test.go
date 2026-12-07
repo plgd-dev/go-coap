@@ -328,3 +328,51 @@ func TestReceivedMessageReaderRunHandlerRacingStop(t *testing.T) {
 		wg.Wait()
 	}
 }
+
+// A ProcessReceivedMessage that hands its message to another goroutine and
+// waits for the handler it runs there through RunHandler must not stall
+// shutdown when dispatch stops in between: RunHandler still calls that handler
+// while the loop that waits for it has not returned.
+func TestReceivedMessageReaderStopAdmitsHandlerAwaitedByActiveLoop(t *testing.T) {
+	cc := newReceivedMessageReaderTestClient()
+	reader := NewReceivedMessageReader(cc, 1)
+	resume := sync.OnceFunc(func() { close(cc.resume) })
+	t.Cleanup(resume)
+	require.True(t, reader.Push(context.Background(), new(pool.Message)))
+	<-cc.started // the loop is in ProcessReceivedMessage, which waits for resume
+	stopped := make(chan struct{})
+	go func() {
+		reader.StopAndWait()
+		close(stopped)
+	}()
+	<-reader.private.stopping
+	ran := make(chan bool, 1)
+	go func() { ran <- reader.RunHandler(resume) }() // the handler the processor waits for
+	select {
+	case <-stopped:
+	case <-time.After(time.Second):
+		t.Fatal("StopAndWait did not return: the handler the active loop waits for was refused")
+	}
+	require.True(t, <-ran)
+	require.False(t, reader.RunHandler(func() { t.Error("RunHandler called f after the reader loops returned") }))
+}
+
+// When no handler is active as dispatch stops, nothing can wait for a late
+// handler, so RunHandler refuses it at once, also before the reader loops have
+// returned. StopAndThen then calls f before it returns, and a late handler
+// must not hold it up: the handler could wait for StopAndThen's caller, as
+// Server.Stop called from a handler does.
+func TestReceivedMessageReaderRunHandlerRefusedAfterIdleStop(t *testing.T) {
+	cc := newReceivedMessageReaderTestClient()
+	reader := NewReceivedMessageReader(cc, 1)
+	reader.private.loops.Add(1) // a reader loop that has not returned yet
+	drained, active := reader.stop()
+	require.False(t, active)
+	require.False(t, reader.RunHandler(func() { t.Error("RunHandler called f after dispatch stopped with no handler active") }))
+	reader.private.loops.Done()
+	select {
+	case <-drained:
+	case <-time.After(time.Second):
+		t.Fatal("dispatch did not drain")
+	}
+}

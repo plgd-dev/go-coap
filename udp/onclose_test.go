@@ -406,6 +406,77 @@ func TestServerAsyncProcessorDoesNotRunHandlerAfterOnClose(t *testing.T) {
 	}
 }
 
+// A custom processor that waits for the handler it runs from another goroutine
+// must not stall shutdown when the connection is closed before that goroutine
+// calls ProcessReceivedMessageWithHandler: the handler still runs, the OnClose
+// callbacks run after it, and Serve returns.
+func TestServerStopCompletesWhenProcessorWaitsForHandler(t *testing.T) {
+	listener, err := coapNet.NewListenUDP("udp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer func() { _ = listener.Close() }()
+	workerSlot := make(chan struct{})
+	openWorkerSlot := sync.OnceFunc(func() { close(workerSlot) })
+	defer openWorkerSlot()
+	processing := make(chan struct{}, 1)
+	var handlerRan atomic.Bool
+	onClose := make(chan bool, 1) // whether the handler had run
+	server := udp.NewServer(
+		options.WithProcessReceivedMessageFunc(func(req *pool.Message, cc *client.Conn, handler config.HandlerFunc[*client.Conn]) {
+			cc.AddOnClose(func() { onClose <- handlerRan.Load() })
+			done := make(chan struct{})
+			go func() {
+				<-workerSlot // a busy worker pool
+				cc.ProcessReceivedMessageWithHandler(req, func(w *responsewriter.ResponseWriter[*client.Conn], r *pool.Message) {
+					defer close(done)
+					handler(w, r)
+				})
+			}()
+			processing <- struct{}{}
+			<-done
+		}),
+		options.WithHandlerFunc(func(*responsewriter.ResponseWriter[*client.Conn], *pool.Message) {
+			handlerRan.Store(true)
+		}),
+	)
+	serverDone := make(chan error, 1)
+	go func() { serverDone <- server.Serve(listener) }()
+
+	conn, err := net.Dial("udp4", listener.LocalAddr().String())
+	require.NoError(t, err)
+	defer conn.Close()
+	_, err = conn.Write(marshalNonGET(t, 1))
+	require.NoError(t, err)
+	select {
+	case <-processing:
+	case <-time.After(5 * time.Second):
+		t.Fatal("processor did not receive the message")
+	}
+	// The processor is active, so Stop returns without waiting for OnClose.
+	stopped := make(chan struct{})
+	go func() {
+		server.Stop()
+		close(stopped)
+	}()
+	select {
+	case <-stopped:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Stop did not return")
+	}
+	openWorkerSlot()
+	select {
+	case err := <-serverDone:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("Serve did not return: the handler the processor waits for was not run")
+	}
+	select {
+	case ran := <-onClose:
+		require.True(t, ran, "OnClose ran before the handler")
+	default:
+		t.Fatal("OnClose did not run before Serve returned")
+	}
+}
+
 // The server read loop runs the request monitor and AsyncPing callbacks for
 // received messages. They must return before the OnClose callbacks of their
 // connection run, also when the connection is closed from another goroutine.

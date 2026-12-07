@@ -680,7 +680,9 @@ func (cc *Conn) ProcessReceivedMessage(req *pool.Message) {
 // ProcessReceivedMessageWithHandler from another goroutine, Observe
 // notification callbacks, callbacks registered with responsewriter.AfterWrite,
 // the request monitor and AsyncPing callbacks. Once processing has stopped,
-// none of them is called for a received message.
+// they are skipped, unless a handler that was active at that moment may still
+// be waiting for them; none of them runs after StopReceivedMessageProcessing
+// returns.
 func (cc *Conn) StopReceivedMessageProcessing() {
 	if cc.receivedMessageReader != nil {
 		cc.receivedMessageReader.StopAndWait()
@@ -699,9 +701,10 @@ func (cc *Conn) StopReceivedMessageProcessingAndThen(f func()) {
 	cc.receivedMessageReader.StopAndThen(f)
 }
 
-// runReceivedMessageHandler calls f, unless received message processing has
-// stopped, and reports whether it called f. Received message processing
-// stops before OnClose callbacks run and waits for f, so f does not run
+// runReceivedMessageHandler calls f as an active handler, unless received
+// message processing has stopped (see client.ReceivedMessageReader.RunHandler),
+// and reports whether it called f. Stopping received message processing waits
+// for f, and OnClose callbacks run only after that, so f does not run
 // concurrently with them.
 func (cc *Conn) runReceivedMessageHandler(f func()) bool {
 	if cc.receivedMessageReader == nil {
@@ -1367,7 +1370,8 @@ func (cc *Conn) AsyncPing(receivedPong func()) (func(), error) {
 	element := &midElement{
 		handler: func(_ *responsewriter.ResponseWriter[*Conn], r *pool.Message) {
 			if r.Type() == message.Reset || r.Type() == message.Acknowledgement {
-				receivedPong()
+				// The callback runs on the read path; shutdown waits for it.
+				cc.runReceivedMessageHandler(receivedPong)
 			}
 		},
 		start:              time.Now(),
@@ -2115,9 +2119,10 @@ func (cc *Conn) protectRequestResponseOrFallback(requestContext context.Context,
 }
 
 // ProcessReceivedMessageWithHandler calls handler for req and writes the
-// response. Once received message processing has stopped, it releases req
-// without calling handler; otherwise StopReceivedMessageProcessing waits for it
-// to return, also when it runs in another goroutine than the reader loop.
+// response. StopReceivedMessageProcessing waits for it to return, also when it
+// runs in another goroutine than the reader loop. Once received message
+// processing has stopped, it releases req without calling handler, unless a
+// handler that was active at that moment may still be waiting for this call.
 func (cc *Conn) ProcessReceivedMessageWithHandler(req *pool.Message, handler config.HandlerFunc[*Conn]) {
 	if !cc.runReceivedMessageHandler(func() { cc.processReceivedMessageWithHandler(req, handler) }) {
 		cc.ReleaseMessage(req)
@@ -2313,7 +2318,10 @@ func (cc *Conn) handleSpecialMessages(r *pool.Message) bool {
 	cc.handleQNotificationAcknowledgement(r)
 	// ping request
 	if r.IsPing(false) {
-		cc.ProcessReceivedMessageWithHandler(r, cc.handlePong)
+		// The reply is library work on the read path, which UDP server
+		// connections share; it is not an active handler, so it cannot hold up
+		// Server.Stop.
+		cc.processReceivedMessageWithHandler(r, cc.handlePong)
 		return true
 	}
 
@@ -2331,8 +2339,7 @@ func (cc *Conn) handleSpecialMessages(r *pool.Message) bool {
 		defer func() {
 			cc.ReleaseMessage(w.Message())
 		}()
-		// The handler may be an AsyncPing callback, which runs on the read path.
-		cc.runReceivedMessageHandler(func() { elem.handler(w, r) })
+		elem.handler(w, r)
 		// we just confirmed that message was processed for cc.writeMessage
 		// the body of the message is need to be processed by the loopOverReceivedMessageQueue goroutine
 		return false

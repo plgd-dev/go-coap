@@ -951,11 +951,12 @@ func (cc *Conn) CancelObservation(token message.Token) {
 }
 
 // ProcessReceivedMessageWithHandler calls handler for req and writes the
-// response. Once received message processing has stopped, it releases req
-// without calling handler; otherwise connection shutdown waits for it to return
-// before running OnClose callbacks, also when it runs in another goroutine than
-// the reader loop. A processor set by WithProcessReceivedMessageFunc that hands
-// messages to other goroutines must run their handlers through it.
+// response. Connection shutdown waits for it to return before running OnClose
+// callbacks, also when it runs in another goroutine than the reader loop. Once
+// received message processing has stopped, it releases req without calling
+// handler, unless a handler that was active at that moment may still be
+// waiting for this call. A processor set by WithProcessReceivedMessageFunc that
+// hands messages to other goroutines must run their handlers through it.
 func (cc *Conn) ProcessReceivedMessageWithHandler(req *pool.Message, handler HandlerFunc) {
 	if cc.receivedMessageReader == nil {
 		cc.processReceivedMessageWithHandler(req, handler)
