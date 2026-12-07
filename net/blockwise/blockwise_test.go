@@ -845,6 +845,37 @@ func TestReceivingMessagesCacheReusesExistingAndExpiredEntries(t *testing.T) {
 	require.Equal(t, 1, bw.receivingMessagesCache.Length())
 }
 
+func TestDoKeepsPartialBlock2UntilReturn(t *testing.T) {
+	cc := newTestClient()
+	bw := New(cc, time.Millisecond, func(error) {}, nil)
+	req := cc.AcquireMessage(context.Background())
+	defer cc.ReleaseMessage(req)
+	req.SetCode(codes.GET)
+	req.SetToken(message.Token{1})
+	require.NoError(t, req.SetPath("/resource"))
+	block := receivedBlock{exchangeKey: req.Token().Hash(), blockType: message.Block2}
+
+	_, err := bw.Do(req, SZX16, uint32(SZX16.Size()), nil, func(r *pool.Message) (*pool.Message, error) {
+		validUntil := bw.getValidUntil(block, r)
+		require.True(t, validUntil.IsZero())
+		_, closeFn, err := bw.getCachedReceivedMessage(nil, r, block, validUntil)
+		require.NoError(t, err)
+		closeFn()
+
+		bw.CheckExpirations(time.Now().Add(time.Hour))
+		require.NotNil(t, bw.sendingMessagesCache.Load(block.exchangeKey))
+		require.NotNil(t, bw.receivingMessagesCache.Load(block.exchangeKey))
+		return nil, context.Canceled
+	})
+	require.ErrorIs(t, err, context.Canceled)
+	require.Zero(t, bw.sendingMessagesCache.Length())
+	require.Zero(t, bw.receivingMessagesCache.Length())
+
+	_, _, err = bw.getCachedReceivedMessage(nil, req, block, time.Time{})
+	require.ErrorIs(t, err, errNoPairedRequest)
+	require.Zero(t, bw.receivingMessagesCache.Length())
+}
+
 func TestBlock1MissingBlocksAndRetransmission(t *testing.T) {
 	tests := []struct {
 		name  string

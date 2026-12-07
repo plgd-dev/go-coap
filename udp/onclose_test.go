@@ -202,3 +202,98 @@ func TestServerReplacesClosedConnWhileHandlerActive(t *testing.T) {
 		}
 	}
 }
+
+// Stop waits for OnClose callbacks of the connections it closes, but those run
+// after active handlers return: a handler calling Stop must not wait for itself.
+func TestServerStopFromHandlerDoesNotDeadlock(t *testing.T) {
+	listener, err := coapNet.NewListenUDP("udp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer func() { _ = listener.Close() }()
+	stopped := make(chan struct{})
+	onClose := make(chan struct{})
+	var server *udpServer.Server
+	server = udp.NewServer(
+		options.WithOnNewConn(func(cc *client.Conn) {
+			cc.AddOnClose(func() { close(onClose) })
+		}),
+		options.WithHandlerFunc(func(*responsewriter.ResponseWriter[*client.Conn], *pool.Message) {
+			server.Stop()
+			close(stopped)
+		}),
+	)
+	serverDone := make(chan error, 1)
+	go func() { serverDone <- server.Serve(listener) }()
+	peer, err := net.Dial("udp4", listener.LocalAddr().String())
+	require.NoError(t, err)
+	defer peer.Close()
+	_, err = peer.Write(marshalNonGET(t, 1))
+	require.NoError(t, err)
+	select {
+	case <-stopped:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Stop called from a handler did not return")
+	}
+	select {
+	case err = <-serverDone:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("Serve did not return")
+	}
+	select {
+	case <-onClose:
+	default:
+		t.Fatal("Serve returned before OnClose callbacks ran")
+	}
+}
+
+// OnClose callbacks deferred behind an active handler are still waited for by
+// Serve, even though Stop does not wait for them.
+func TestServerServeWaitsForOnCloseDeferredByHandler(t *testing.T) {
+	listener, err := coapNet.NewListenUDP("udp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer func() { _ = listener.Close() }()
+	handlerStarted := make(chan struct{})
+	releaseHandler := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseHandler) }) }
+	defer release()
+	var onCloseRan atomic.Bool
+	server := udp.NewServer(
+		options.WithOnNewConn(func(cc *client.Conn) {
+			cc.AddOnClose(func() { onCloseRan.Store(true) })
+		}),
+		options.WithHandlerFunc(func(*responsewriter.ResponseWriter[*client.Conn], *pool.Message) {
+			close(handlerStarted)
+			<-releaseHandler
+		}),
+	)
+	serverDone := make(chan error, 1)
+	go func() { serverDone <- server.Serve(listener) }()
+	peer, err := net.Dial("udp4", listener.LocalAddr().String())
+	require.NoError(t, err)
+	defer peer.Close()
+	_, err = peer.Write(marshalNonGET(t, 1))
+	require.NoError(t, err)
+	select {
+	case <-handlerStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("handler did not start")
+	}
+
+	server.Stop()
+	select {
+	case err = <-serverDone:
+		t.Fatalf("Serve returned (%v) while OnClose callbacks waited for a handler", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	require.False(t, onCloseRan.Load())
+
+	release()
+	select {
+	case err = <-serverDone:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("Serve did not return after the handler returned")
+	}
+	require.True(t, onCloseRan.Load())
+}

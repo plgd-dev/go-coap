@@ -2,8 +2,8 @@ package limitparallelrequests
 
 import (
 	"context"
+	"encoding/binary"
 	"fmt"
-	"hash/crc64"
 	"math"
 
 	"github.com/plgd-dev/go-coap/v3/message"
@@ -33,7 +33,7 @@ type LimitParallelRequests struct {
 	do            DoFunc
 	doObserve     DoObserveFunc
 	// only one request can be processed by one endpoint
-	endpointQueues *coapSync.Map[uint64, *endpointQueue]
+	endpointQueues *coapSync.Map[string, *endpointQueue]
 }
 
 // New creates new LimitParallelRequests. When limit, endpointLimit == 0, then limit is not used.
@@ -49,21 +49,34 @@ func New(limit, endpointLimit int64, do DoFunc, doObserve DoObserveFunc) *LimitP
 		endpointLimit:  endpointLimit,
 		do:             do,
 		doObserve:      doObserve,
-		endpointQueues: coapSync.NewMap[uint64, *endpointQueue](),
+		endpointQueues: coapSync.NewMap[string, *endpointQueue](),
 	}
 }
 
-func hash(opts message.Options) uint64 {
-	h := crc64.New(crc64.MakeTable(crc64.ISO))
+func endpointKey(opts message.Options) string {
+	var key []byte
+	var header [10]byte
 	for _, opt := range opts {
-		if opt.ID == message.URIPath {
-			_, _ = h.Write(opt.Value) // hash never returns an error
+		switch opt.ID {
+		case message.URIPort:
+			port, _, _ := message.DecodeUint32(opt.Value)
+			binary.BigEndian.PutUint16(header[:2], uint16(opt.ID))
+			binary.BigEndian.PutUint64(header[2:], 4)
+			key = append(key, header[:]...)
+			var canonicalPort [4]byte
+			binary.BigEndian.PutUint32(canonicalPort[:], port)
+			key = append(key, canonicalPort[:]...)
+		case message.URIHost, message.URIPath, message.ProxyURI, message.ProxyScheme:
+			binary.BigEndian.PutUint16(header[:2], uint16(opt.ID))
+			binary.BigEndian.PutUint64(header[2:], uint64(len(opt.Value)))
+			key = append(key, header[:]...)
+			key = append(key, opt.Value...)
 		}
 	}
-	return h.Sum64()
+	return string(key)
 }
 
-func (c *LimitParallelRequests) acquireEndpoint(ctx context.Context, endpointLimitKey uint64) error {
+func (c *LimitParallelRequests) acquireEndpoint(ctx context.Context, endpointLimitKey string) error {
 	reqChan := make(chan struct{}) // channel is closed when request can be processed by releaseEndpoint
 	_, _ = c.endpointQueues.LoadOrStoreWithFunc(endpointLimitKey, func(value *endpointQueue) *endpointQueue {
 		if value.processedCounter < c.endpointLimit {
@@ -88,7 +101,7 @@ func (c *LimitParallelRequests) acquireEndpoint(ctx context.Context, endpointLim
 	}
 }
 
-func (c *LimitParallelRequests) releaseEndpoint(endpointLimitKey uint64) {
+func (c *LimitParallelRequests) releaseEndpoint(endpointLimitKey string) {
 	_, _ = c.endpointQueues.ReplaceWithFunc(endpointLimitKey, func(oldValue *endpointQueue, oldLoaded bool) (newValue *endpointQueue, doDelete bool) {
 		if oldLoaded {
 			if len(oldValue.orderedRequest) > 0 {
@@ -114,7 +127,7 @@ func (c *LimitParallelRequests) releaseEndpoint(endpointLimitKey uint64) {
 // further tokenless requests are blocked to prevent late-response miscorrelation. Recreate the connection
 // to unblock tokenless requests; token-based requests remain usable.
 func (c *LimitParallelRequests) Do(req *pool.Message) (*pool.Message, error) {
-	endpointLimitKey := hash(req.Options())
+	endpointLimitKey := endpointKey(req.Options())
 	if err := c.acquireEndpoint(req.Context(), endpointLimitKey); err != nil {
 		return nil, fmt.Errorf("cannot process request %v for client endpoint limit: %w", req, err)
 	}
@@ -127,7 +140,7 @@ func (c *LimitParallelRequests) Do(req *pool.Message) (*pool.Message, error) {
 }
 
 func (c *LimitParallelRequests) DoObserve(req *pool.Message, observeFunc func(req *pool.Message)) (Observation, error) {
-	endpointLimitKey := hash(req.Options())
+	endpointLimitKey := endpointKey(req.Options())
 	if err := c.acquireEndpoint(req.Context(), endpointLimitKey); err != nil {
 		return nil, fmt.Errorf("cannot process observe request %v for client endpoint limit: %w", req, err)
 	}

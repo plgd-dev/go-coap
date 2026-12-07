@@ -122,14 +122,6 @@ func (s *Session) shutdown(stopReceivedMessages func()) {
 	s.onClose.Close()
 }
 
-// shutdownAndThen is like shutdown, but when a handler is still active the
-// close callbacks run after it returns instead of blocking the caller, which
-// may be the server read loop or the handler itself.
-func (s *Session) shutdownAndThen(stopReceivedMessagesAndThen func(func())) {
-	s.doneCancel()
-	stopReceivedMessagesAndThen(s.onClose.Close)
-}
-
 // Close cancels the session and blocks until in-flight writes have drained.
 // It must not be called while holding the session write lock.
 func (s *Session) Close() error {

@@ -303,6 +303,9 @@ func newObservation[C Client](req message.Message, observationHandler *Handler[C
 }
 
 func (o *Observation[C]) handleNotification(r *pool.Message) bool {
+	if !codes.IsResponseClassCode(r.Code()) {
+		return false
+	}
 	if !o.active.Load() {
 		return false
 	}

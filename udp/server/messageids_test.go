@@ -87,15 +87,13 @@ func TestEndpointMessageIDRetentionStartsAfterCloseDrains(t *testing.T) {
 			session.writeMu.RUnlock()
 		}
 	}()
-	closeReturned := make(chan time.Time, 1)
 	closed := make(chan struct{})
 	go func() {
 		closeErr := session.Close()
 		if closeErr != nil {
 			t.Errorf("cannot close session: %v", closeErr)
 		}
-		closeReturned <- time.Now()
-		getClose(cc)()
+		<-getClose(cc)()
 		close(closed)
 	}()
 	select {
@@ -103,6 +101,14 @@ func TestEndpointMessageIDRetentionStartsAfterCloseDrains(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("session was not cancelled")
 	}
+	// Once the server-side close has started, the entry must stay acquired
+	// while the write is in flight.
+	require.Eventually(t, func() bool { return closingTotal(s) == 1 }, 2*time.Second, time.Millisecond)
+	require.Never(t, func() bool {
+		s.connsMutex.Lock()
+		defer s.connsMutex.Unlock()
+		return s.messageIDs.entries[remote.String()].users == 0
+	}, 50*time.Millisecond, time.Millisecond)
 	s.connsMutex.Lock()
 	entry := s.messageIDs.entries[remote.String()]
 	users, expires := entry.users, entry.expires
@@ -114,14 +120,11 @@ func TestEndpointMessageIDRetentionStartsAfterCloseDrains(t *testing.T) {
 		t.Fatal("session closed before its write drained")
 	default:
 	}
+	// The entry can be released only once the write drains, so its retention
+	// must start after this point, whichever Close call finishes first.
+	drainStarted := time.Now()
 	session.writeMu.RUnlock()
 	locked = false
-	var closedAt time.Time
-	select {
-	case closedAt = <-closeReturned:
-	case <-time.After(2 * time.Second):
-		t.Fatal("session close did not return")
-	}
 	select {
 	case <-closed:
 	case <-time.After(2 * time.Second):
@@ -131,7 +134,7 @@ func TestEndpointMessageIDRetentionStartsAfterCloseDrains(t *testing.T) {
 	users, expires = entry.users, entry.expires
 	s.connsMutex.Unlock()
 	require.Zero(t, users)
-	require.False(t, expires.Before(closedAt.Add(client.ExchangeLifetime)))
+	require.False(t, expires.Before(drainStarted.Add(client.ExchangeLifetime)))
 }
 
 func TestEndpointMessageIDsReleaseRequiresActiveEntry(t *testing.T) {
@@ -229,17 +232,17 @@ func TestActiveEndpointMessageIDsSurviveCapacityPressure(t *testing.T) {
 		}
 		require.NoError(t, getErr)
 		require.True(t, otherCreated)
-		getClose(cc)()
+		<-getClose(cc)()
 	}
 	second, created, err := s.getOrCreateConn(listener, remote, local2)
 	require.NoError(t, err)
 	require.True(t, created)
 	require.Equal(t, (last+1)&0xffff, second.GetMessageID())
-	getClose(first)()
+	<-getClose(first)()
 	_, _, err = s.getConn(listener, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 3), Port: 12345}, local1, true)
 	require.ErrorIs(t, err, ErrEndpointMessageIDsFull)
 	require.Equal(t, (last+2)&0xffff, second.GetMessageID())
-	getClose(second)()
+	<-getClose(second)()
 }
 
 func TestServerEndpointCapacityReleasedAfterLifetime(t *testing.T) {
@@ -255,21 +258,21 @@ func TestServerEndpointCapacityReleasedAfterLifetime(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, created)
 	last := cc.GetMessageID()
-	getClose(cc)()
+	<-getClose(cc)()
 	_, _, err = s.getConn(listener, second, local, true)
 	require.ErrorIs(t, err, ErrEndpointMessageIDsFull)
 	reconnected, created, err := s.getConn(listener, first, local, true)
 	require.NoError(t, err)
 	require.True(t, created)
 	require.Equal(t, (last+1)&0xffff, reconnected.GetMessageID())
-	getClose(reconnected)()
+	<-getClose(reconnected)()
 	s.connsMutex.Lock()
 	s.messageIDs.entries[first.String()].expires = time.Now().Add(-time.Second)
 	s.connsMutex.Unlock()
 	cc, created, err = s.getConn(listener, second, local, true)
 	require.NoError(t, err)
 	require.True(t, created)
-	getClose(cc)()
+	<-getClose(cc)()
 }
 
 func TestServerReportsEndpointCapacity(t *testing.T) {
@@ -335,7 +338,7 @@ func TestServerFailOpenPreservesAvailability(t *testing.T) {
 	require.True(t, created)
 	require.Len(t, warnings, 1)
 	require.Equal(t, (last+1)&0xffff, cached.GetMessageID())
-	getClose(cached)()
+	<-getClose(cached)()
 	s.connsMutex.Lock()
 	s.messageIDs.entries[first.String()].expires = time.Now().Add(-time.Second)
 	s.connsMutex.Unlock()
@@ -348,10 +351,10 @@ func TestServerFailOpenPreservesAvailability(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, created)
 	require.Equal(t, 1, s.messageIDs.entries[second.String()].users)
-	getClose(overflow)()
-	getClose(overflow2)()
+	<-getClose(overflow)()
+	<-getClose(overflow2)()
 	require.Equal(t, 1, s.messageIDs.entries[second.String()].users)
-	getClose(tracked)()
+	<-getClose(tracked)()
 	require.Zero(t, s.messageIDs.entries[second.String()].users)
 	require.Len(t, warnings, 1)
 }
@@ -376,13 +379,13 @@ func TestServerZeroEndpointMessageIDCache(t *testing.T) {
 	require.True(t, created)
 	require.Empty(t, s.messageIDs.entries)
 	require.Empty(t, warnings)
-	getClose(first)()
-	getClose(second)()
+	<-getClose(first)()
+	<-getClose(second)()
 	reconnected, created, err := s.getOrCreateConn(listener, remote, local1)
 	require.NoError(t, err)
 	require.True(t, created)
 	require.Empty(t, s.messageIDs.entries)
-	getClose(reconnected)()
+	<-getClose(reconnected)()
 	require.Empty(t, warnings)
 }
 
@@ -490,7 +493,7 @@ func TestServerMessageIDsSurviveReconnectAndOtherPeers(t *testing.T) {
 		last = first.GetMessageID()
 		previous[last] = true
 	}
-	getClose(first)()
+	<-getClose(first)()
 
 	other, created, err := s.getOrCreateConn(listener, attacker, local)
 	require.NoError(t, err)
@@ -508,8 +511,8 @@ func TestServerMessageIDsSurviveReconnectAndOtherPeers(t *testing.T) {
 		require.Equal(t, (last+i)&0xffff, id)
 		require.False(t, previous[id], "reconnected peer must not reuse a previous message ID")
 	}
-	getClose(reconnected)()
-	getClose(other)()
+	<-getClose(reconnected)()
+	<-getClose(other)()
 }
 
 func TestServerMessageIDsSharedAcrossLocalAddresses(t *testing.T) {
@@ -547,8 +550,8 @@ func TestServerMessageIDsSharedAcrossLocalAddresses(t *testing.T) {
 		require.False(t, seen[id])
 		seen[id] = true
 	}
-	getClose(first)()
-	getClose(second)()
+	<-getClose(first)()
+	<-getClose(second)()
 }
 
 func TestPeerMIDCollisionAcrossReconnect(t *testing.T) {
@@ -627,7 +630,7 @@ func TestPeerMIDCollisionAcrossReconnect(t *testing.T) {
 		}
 		cc.ReleaseMessage(req)
 		cancel()
-		getClose(cc)()
+		<-getClose(cc)()
 	}
 	require.Equal(t, 2, calls)
 }
@@ -701,13 +704,13 @@ func TestIncomingMessageIDsDoNotAdvanceSharedSequence(t *testing.T) {
 				}
 				require.Equal(t, (last+1)&0xffff, first.GetMessageID())
 				require.Equal(t, (last+2)&0xffff, second.GetMessageID())
-				getClose(first)()
+				<-getClose(first)()
 				reconnected, created, err := s.getOrCreateConn(listener, remote, local1)
 				require.NoError(t, err)
 				require.True(t, created)
 				require.Equal(t, (last+3)&0xffff, reconnected.GetMessageID())
-				getClose(reconnected)()
-				getClose(second)()
+				<-getClose(reconnected)()
+				<-getClose(second)()
 			})
 		}
 	}

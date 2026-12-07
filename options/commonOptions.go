@@ -731,7 +731,9 @@ func (o BlockwiseOpt) TCPClientApply(cfg *tcpClient.Config) {
 	cfg.BlockwiseTransferTimeout = o.transferTimeout
 }
 
-// WithBlockwise configure's blockwise transfer.
+// WithBlockwise configures blockwise transfer behavior. The transferTimeout applies
+// to cached transfer state; client-side partial Block2 responses for requests
+// without a context deadline are retained until the request call returns.
 func WithBlockwise(enable bool, szx blockwise.SZX, transferTimeout time.Duration) BlockwiseOpt {
 	return BlockwiseOpt{
 		enable:          enable,
@@ -1043,7 +1045,9 @@ func (o LimitClientEndpointParallelRequestOpt) UDPClientApply(cfg *udpClient.Con
 	cfg.LimitClientEndpointParallelRequests = o.limitClientEndpointParallelRequests
 }
 
-// WithLimitClientEndpointParallelRequest limits number of parallel requests to endpoint from client. (default: 1)
+// WithLimitClientEndpointParallelRequest limits parallel requests to the same CoAP target
+// (Uri-Host, Uri-Port, Uri-Path, Proxy-Uri, and Proxy-Scheme; Uri-Query is excluded).
+// The default limit is 1.
 func WithLimitClientEndpointParallelRequest(limitClientEndpointParallelRequests int64) LimitClientEndpointParallelRequestOpt {
 	return LimitClientEndpointParallelRequestOpt{limitClientEndpointParallelRequests: limitClientEndpointParallelRequests}
 }

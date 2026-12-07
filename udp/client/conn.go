@@ -1376,7 +1376,10 @@ func (cc *Conn) Run() error {
 }
 
 // AddOnClose calls f when connection processing ends. If close callbacks have
-// already run, f is called immediately.
+// already run, f is called immediately. For UDP server connections, callbacks
+// registered before shutdown run asynchronously, after active handlers have
+// returned, so they cannot block the server's shared read and periodic loops; a
+// new connection for the same peer may be created before they finish.
 func (cc *Conn) AddOnClose(f EventFunc) {
 	cc.session.AddOnClose(f)
 }
@@ -2387,6 +2390,12 @@ func (cc *Conn) Process(cm *coapNet.ControlMessage, datagram []byte) error {
 			cc.ReleaseMessage(req)
 			return oscore.ErrUnsupportedOption
 		}
+		cc.ReleaseMessage(req)
+		return nil
+	}
+	// ACK-embedded Block2 continuations are a supported legacy request path.
+	if req.Type() == message.Acknowledgement && codes.IsRequestClassCode(req.Code()) &&
+		!req.HasOption(message.Block2) {
 		cc.ReleaseMessage(req)
 		return nil
 	}
