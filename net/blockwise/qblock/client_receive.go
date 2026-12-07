@@ -619,26 +619,43 @@ func (b *Engine[C]) ReceiveQBlock2(req *pool.Message, szx SZX, exchange Exchange
 			}
 			continue
 		}
-		if !response.HasOption(message.QBlock2) {
-			if s.blockRequestRefused(response) {
-				b.cc.ReleaseMessage(response)
-				if !s.observes() {
-					return nil, ErrQBlockIncomplete
-				}
-				continue
-			}
-			return s.unblocked(response)
+		if done, result, err := s.handleResponse(response); done {
+			return result, err
 		}
-		complete, err := s.accept(response)
-		if err != nil {
-			b.cc.ReleaseMessage(response)
-			return nil, err
-		}
-		if complete {
-			return s.finish(response)
-		}
-		b.cc.ReleaseMessage(response)
 	}
+}
+
+// handleResponse consumes one received response, taking ownership of it. It
+// reports done when the transfer ended with the returned message or error.
+func (s *q2BodyReceiver[C]) handleResponse(response *pool.Message) (bool, *pool.Message, error) {
+	if !response.HasOption(message.QBlock2) {
+		return s.handleUnblockedResponse(response)
+	}
+	complete, err := s.accept(response)
+	if err != nil {
+		s.b.cc.ReleaseMessage(response)
+		return true, nil, err
+	}
+	if complete {
+		result, err := s.finish(response)
+		return true, result, err
+	}
+	s.b.cc.ReleaseMessage(response)
+	return false, nil, nil
+}
+
+// handleUnblockedResponse consumes a response without a Q-Block2 option. A
+// refused request for further blocks ends only a non-Observe transfer.
+func (s *q2BodyReceiver[C]) handleUnblockedResponse(response *pool.Message) (bool, *pool.Message, error) {
+	if !s.blockRequestRefused(response) {
+		result, err := s.unblocked(response)
+		return true, result, err
+	}
+	s.b.cc.ReleaseMessage(response)
+	if !s.observes() {
+		return true, nil, ErrQBlockIncomplete
+	}
+	return false, nil, nil
 }
 
 // blockRequestRefused reports whether an unblocked response only refuses a
