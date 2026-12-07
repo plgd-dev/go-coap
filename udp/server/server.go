@@ -428,23 +428,28 @@ func (s *Server) getListenerLocalAddr(l *coapNet.UDPConn) (*net.UDPAddr, error) 
 	return &laddrVal, nil
 }
 
-// Stop stops the server without waiting for Serve to return. It closes the
-// connections registered with the server when it is called and waits for their
-// OnClose callbacks. A connection's OnClose callbacks run after its active
-// handlers return; when a handler is still running as the connection is closed,
-// Stop does not wait for its callbacks, so Stop may be called from a handler.
+// Stop stops the server without waiting for Serve to return. It stops
+// admitting new connections, closes the listener and the connections
+// registered with the server when it is called, and waits for their OnClose
+// callbacks, with one exception: a connection's OnClose callbacks run only after
+// its active handlers return, and Stop does not wait for the callbacks of a
+// connection whose handler is still running when Stop closes it. So:
+//   - Called outside a handler, Stop returns once the OnClose callbacks of the
+//     closed connections without a running handler have finished.
+//   - Called from a handler, Stop returns while that handler still runs; the
+//     OnClose callbacks of its connection run after the handler returns.
+//
 // Connections that were already removed from the server (whose close had
 // already started, for example after expiring, or that a concurrent Stop or
-// Serve shutdown detached first) are not waited for either, so Stop may return
-// while their OnClose callbacks still run. Serve returns only after the OnClose
-// callbacks that the server runs when closing its connections have finished:
-// wait for Serve to return before releasing resources that OnClose callbacks
-// use. A callback added after a connection's OnClose callbacks have started
-// runs at once in the goroutine that adds it (see Conn.AddOnClose), so Serve
-// does not wait for it when that goroutine is, for example, OnNewConn of a
-// NewConn call racing with Stop or a handler of another connection.
-// Once Stop is called no new connection is admitted.
-// Stop may be called from an OnClose callback.
+// Serve shutdown detached first) are not waited for either. Serve returns only
+// after all OnClose callbacks that the server runs when closing its connections
+// have finished, including those that wait for a running handler: wait for
+// Serve to return before releasing resources that OnClose callbacks use. A
+// callback added after a connection's OnClose callbacks have started runs at
+// once in the goroutine that adds it (see Conn.AddOnClose), so Serve does not
+// wait for it when that goroutine is, for example, OnNewConn of a NewConn call
+// racing with Stop or a handler of another connection.
+// Stop may be called from a handler or from an OnClose callback.
 func (s *Server) Stop() {
 	// Take the snapshot before waking Serve: otherwise Serve's teardown could
 	// detach the connections first and Stop would not wait for them.
