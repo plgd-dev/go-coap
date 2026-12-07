@@ -183,7 +183,7 @@ func (s *q2SetJob[C]) sendAsync(ctx context.Context, transport AsyncSender) erro
 	// being answered); only add cancellation when the transfer is retired.
 	sendParent := response.Context()
 	if sendParent == nil {
-		sendParent = context.Background()
+		sendParent = ctx
 	}
 	sendCtx, cancelSend := context.WithCancel(sendParent)
 	stopSend := func() bool { return false }
