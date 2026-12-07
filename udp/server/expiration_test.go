@@ -732,3 +732,46 @@ func TestServerClosingConnsLimitAllowsReconnectFromWildcardConn(t *testing.T) {
 	_, _, err = server.getConn(listener, testPeer(12346), concrete, true)
 	require.ErrorIs(t, err, ErrClosingConnectionsLimit)
 }
+
+func TestServerClosingConnsSharesWildcardPeerBudget(t *testing.T) {
+	server := New()
+	defer server.Stop()
+	server.maxClosingConns = 10
+	listener, err := coapNet.NewListenUDP("udp4", "0.0.0.0:0")
+	require.NoError(t, err)
+	defer listener.Close()
+	port := listener.LocalAddr().(*net.UDPAddr).Port
+
+	remote := testPeer(12345)
+	wildcardConn, created, err := server.getConn(listener, remote, nil, true)
+	require.NoError(t, err)
+	require.True(t, created)
+	wildcardStarted, releaseWildcard := blockingOnClose(t, wildcardConn)
+	defer releaseWildcard()
+	server.closeConnection(wildcardConn)
+	waitStarted(t, wildcardStarted)
+
+	concrete1 := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: port}
+	concreteConn, created, err := server.getConn(listener, remote, concrete1, true)
+	require.NoError(t, err)
+	require.True(t, created)
+	concreteStarted, releaseConcrete := blockingOnClose(t, concreteConn)
+	defer releaseConcrete()
+	server.closeConnection(concreteConn)
+	waitStarted(t, concreteStarted)
+
+	concrete2 := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 2), Port: port}
+	_, created, err = server.getConn(listener, remote, concrete2, true)
+	require.ErrorIs(t, err, errConnectionClosing)
+	require.False(t, created)
+
+	releaseConcrete()
+	require.Eventually(t, func() bool {
+		server.connsMutex.Lock()
+		defer server.connsMutex.Unlock()
+		return server.peerClosingCount(remote) == 1
+	}, time.Second, time.Millisecond)
+	_, created, err = server.getConn(listener, remote, concrete2, true)
+	require.NoError(t, err)
+	require.True(t, created)
+}

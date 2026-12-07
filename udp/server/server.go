@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"strings"
 	"sync"
 	"time"
 
@@ -421,12 +422,11 @@ func (s *Server) getListenerLocalAddr(l *coapNet.UDPConn) (*net.UDPAddr, error) 
 	return &laddrVal, nil
 }
 
-// Stop stops server without wait of ends Serve function. It closes the
+// Stop stops the server. It closes the
 // connections registered with the server when it is called and waits for their
-// OnClose callbacks. Connections that were already removed from the server
-// (whose close had already started, for example after expiring, or that a
-// concurrent Stop or Serve shutdown detached first) are not waited for; Serve
-// returns only after every OnClose callback that has started has finished.
+// OnClose callbacks, including connections already removed from the server
+// whose close is still in progress. Serve returns only after every OnClose
+// callback that has started has finished.
 // Once Stop is called no new connection is admitted.
 // Stop may be called from an OnClose callback.
 func (s *Server) Stop() {
@@ -643,14 +643,18 @@ func (s *Server) findConn(key string, raddr, laddr *net.UDPAddr) *client.Conn {
 	return nil
 }
 
-// peerIsClosing reports whether a previous connection of the peer is still
-// running OnClose callbacks, looked up like findConn (including a connection
-// created by NewConn on a wildcard listener). Caller holds connsMutex.
-func (s *Server) peerIsClosing(key string, raddr, laddr *net.UDPAddr) bool {
-	if s.closingConns[key] > 0 {
-		return true
+// peerClosingCount reports the connections of raddr whose OnClose callbacks
+// are still running, across wildcard and concrete local address keys.
+// Caller holds connsMutex.
+func (s *Server) peerClosingCount(raddr *net.UDPAddr) int {
+	prefix := getEndpointKey(raddr) + "-"
+	count := 0
+	for key, closing := range s.closingConns {
+		if strings.HasPrefix(key, prefix) {
+			count += closing
+		}
 	}
-	return localAddrCanFallbackToWildcard(laddr) && s.closingConns[getConnKey(raddr, toWildcardLocalAddr(laddr))] > 0
+	return count
 }
 
 func (s *Server) blockWiseFactory() func(*client.Conn) *blockwise.BlockWise[*client.Conn] {
@@ -726,14 +730,15 @@ func (s *Server) getOrCreateConn(udpConn *coapNet.UDPConn, raddr, laddr *net.UDP
 	if s.shuttingDown || s.ctx.Err() != nil || (s.serving != nil && udpConn != s.serving) {
 		return nil, false, errServerShuttingDown
 	}
-	if s.closingConns[key] >= maxClosingConnsPerKey {
+	peerClosing := s.peerClosingCount(raddr)
+	if peerClosing >= maxClosingConnsPerKey {
 		return nil, false, errConnectionClosing
 	}
 	// A peer whose previous connection is still closing may reconnect (bounded
-	// by maxClosingConnsPerKey above); only peers without closing state are
+	// by maxClosingConnsPerKey across all local-address keys above); only peers without closing state are
 	// refused at the server-wide limit. Checked before the message-ID sequence
 	// is acquired, so a refused peer leaves no state behind.
-	if !s.peerIsClosing(key, raddr, laddr) && s.closingTotal >= s.maxClosingConns {
+	if peerClosing == 0 && s.closingTotal >= s.maxClosingConns {
 		return nil, false, ErrClosingConnectionsLimit
 	}
 

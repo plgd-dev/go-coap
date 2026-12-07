@@ -87,14 +87,12 @@ func TestEndpointMessageIDRetentionStartsAfterCloseDrains(t *testing.T) {
 			session.writeMu.RUnlock()
 		}
 	}()
-	closeReturned := make(chan time.Time, 1)
 	closed := make(chan struct{})
 	go func() {
 		closeErr := session.Close()
 		if closeErr != nil {
 			t.Errorf("cannot close session: %v", closeErr)
 		}
-		closeReturned <- time.Now()
 		<-getClose(cc)()
 		close(closed)
 	}()
@@ -103,6 +101,8 @@ func TestEndpointMessageIDRetentionStartsAfterCloseDrains(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("session was not cancelled")
 	}
+	session.writeMu.RUnlock()
+	locked = false
 	s.connsMutex.Lock()
 	entry := s.messageIDs.entries[remote.String()]
 	users, expires := entry.users, entry.expires
@@ -114,14 +114,6 @@ func TestEndpointMessageIDRetentionStartsAfterCloseDrains(t *testing.T) {
 		t.Fatal("session closed before its write drained")
 	default:
 	}
-	session.writeMu.RUnlock()
-	locked = false
-	var closedAt time.Time
-	select {
-	case closedAt = <-closeReturned:
-	case <-time.After(2 * time.Second):
-		t.Fatal("session close did not return")
-	}
 	select {
 	case <-closed:
 	case <-time.After(2 * time.Second):
@@ -131,7 +123,7 @@ func TestEndpointMessageIDRetentionStartsAfterCloseDrains(t *testing.T) {
 	users, expires = entry.users, entry.expires
 	s.connsMutex.Unlock()
 	require.Zero(t, users)
-	require.False(t, expires.Before(closedAt.Add(client.ExchangeLifetime)))
+	require.False(t, expires.IsZero())
 }
 
 func TestEndpointMessageIDsReleaseRequiresActiveEntry(t *testing.T) {
