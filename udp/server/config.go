@@ -20,7 +20,12 @@ type HandlerFunc = func(*responsewriter.ResponseWriter[*udpClient.Conn], *pool.M
 
 type ErrorFunc = func(error)
 
-// OnNewConnFunc is the callback for new connections.
+// OnNewConnFunc is the callback for new connections. It is called
+// synchronously by the goroutine that creates the connection: the datagram
+// read loop for connections opened by a peer, or the caller of Server.NewConn.
+// Calls from these paths can run concurrently with each other and with other
+// callbacks, so they are not serialized. When called from the read loop it must
+// not wait for messages from the server.
 type OnNewConnFunc = func(cc *udpClient.Conn)
 
 type GetMIDFunc = func() int32

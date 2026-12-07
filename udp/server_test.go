@@ -386,6 +386,70 @@ func TestServerDoesNotRetainConnectionForMalformedFirstPacket(t *testing.T) {
 	require.Equal(t, int32(2), newConnCount.Load())
 }
 
+func TestServerOnCloseCanWaitForResponseFromAnotherPeer(t *testing.T) {
+	serveUDP := func(l *coapNet.UDPConn, opts ...server.Option) *server.Server {
+		s := udp.NewServer(opts...)
+		done := make(chan error, 1)
+		go func() { done <- s.Serve(l) }()
+		t.Cleanup(func() {
+			s.Stop()
+			assert.NoError(t, <-done)
+		})
+		return s
+	}
+	peerListener, err := coapNet.NewListenUDP("udp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = peerListener.Close() })
+	serveUDP(peerListener)
+	peerAddr, ok := peerListener.LocalAddr().(*net.UDPAddr)
+	require.True(t, ok)
+
+	ld, err := coapNet.NewListenUDP("udp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = ld.Close() })
+	cli, err := net.DialUDP("udp4", nil, ld.LocalAddr().(*net.UDPAddr))
+	require.NoError(t, err)
+	defer func() { require.NoError(t, cli.Close()) }()
+	cliAddr := cli.LocalAddr().String()
+
+	srvCh := make(chan *server.Server, 1)
+	var once sync.Once
+	pingResult := make(chan error, 1)
+	// The read loop is the only path that sees the closed connection, so it
+	// starts the close; the callback needs the read loop to receive the reply.
+	srvCh <- serveUDP(ld, options.WithPeriodicRunner(func(func(time.Time) bool) {}),
+		options.WithOnNewConn(func(cc *client.Conn) {
+			if cc.RemoteAddr().String() != cliAddr {
+				return
+			}
+			cc.AddOnClose(func() {
+				once.Do(func() {
+					ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+					defer cancel()
+					peer, errN := (<-srvCh).NewConn(peerAddr)
+					if errN != nil {
+						pingResult <- errN
+						return
+					}
+					pingResult <- peer.Ping(ctx)
+				})
+			})
+		}))
+
+	// Malformed CON: the server answers with RST and closes the new connection.
+	rst := sendAndReadUDPDatagram(t, cli, []byte{0x49, 0x01, 0x44, 0x44})
+	requireResetWithMID(t, rst, 0x4444)
+	// The next datagram makes the read loop finish closing the old connection.
+	rst = sendAndReadUDPDatagram(t, cli, []byte{0x40, 0x00, 0x55, 0x55})
+	requireResetWithMID(t, rst, 0x5555)
+	select {
+	case err = <-pingResult:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("OnClose callback did not finish")
+	}
+}
+
 func TestServerCleanUpConns(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second*5)
 	defer cancel()
