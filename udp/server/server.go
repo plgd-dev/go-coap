@@ -668,9 +668,19 @@ func (s *Server) getOrCreateConn(udpConn *coapNet.UDPConn, raddr, laddr *net.UDP
 		client.WithBlockWise(createBlockWise),
 		client.WithMessageIDCounter(counter),
 	)
+	cc.SetContextValue(closeKey, s.newConnCloser(key, cc, session))
+	cc.AddOnClose(func() { s.onConnClose(key, endpoint, tracked, cc) })
+	s.conns[key] = cc
+	return cc, true, nil
+}
+
+// newConnCloser returns the close function stored under closeKey. The first
+// call unpublishes the connection, closes the session and returns a channel
+// that is closed once the session shutdown (including OnClose callbacks) is done.
+func (s *Server) newConnCloser(key string, cc *client.Conn, session *Session) func() <-chan struct{} {
 	closeDone := make(chan struct{})
 	var closeOnce sync.Once
-	cc.SetContextValue(closeKey, func() <-chan struct{} {
+	return func() <-chan struct{} {
 		closeOnce.Do(func() {
 			s.connsMutex.Lock()
 			s.closingConns[key]++
@@ -684,35 +694,36 @@ func (s *Server) getOrCreateConn(udpConn *coapNet.UDPConn, raddr, laddr *net.UDP
 			if err := session.Close(); err != nil {
 				s.cfg.Errors(fmt.Errorf("cannot close session: %w", err))
 			}
-			go func() {
-				session.shutdown()
-				s.connsMutex.Lock()
-				if s.closingConns[key]--; s.closingConns[key] <= 0 {
-					delete(s.closingConns, key)
-				}
-				delete(s.pendingCloses, closeDone)
-				s.connsMutex.Unlock()
-				close(closeDone)
-			}()
+			go s.finishConnClose(key, session, closeDone)
 		})
 		return closeDone
-	})
-	cc.AddOnClose(func() {
-		s.connsMutex.Lock()
-		var releaseErr error
-		if tracked {
-			releaseErr = s.messageIDs.release(endpoint, time.Now())
-		}
-		if cc == s.conns[key] {
-			delete(s.conns, key)
-		}
-		s.connsMutex.Unlock()
-		if releaseErr != nil {
-			s.cfg.Errors(releaseErr)
-		}
-	})
-	s.conns[key] = cc
-	return cc, true, nil
+	}
+}
+
+func (s *Server) finishConnClose(key string, session *Session, closeDone chan struct{}) {
+	session.shutdown()
+	s.connsMutex.Lock()
+	if s.closingConns[key]--; s.closingConns[key] <= 0 {
+		delete(s.closingConns, key)
+	}
+	delete(s.pendingCloses, closeDone)
+	s.connsMutex.Unlock()
+	close(closeDone)
+}
+
+func (s *Server) onConnClose(key, endpoint string, tracked bool, cc *client.Conn) {
+	s.connsMutex.Lock()
+	var releaseErr error
+	if tracked {
+		releaseErr = s.messageIDs.release(endpoint, time.Now())
+	}
+	if cc == s.conns[key] {
+		delete(s.conns, key)
+	}
+	s.connsMutex.Unlock()
+	if releaseErr != nil {
+		s.cfg.Errors(releaseErr)
+	}
 }
 
 func (s *Server) getConn(l *coapNet.UDPConn, raddr *net.UDPAddr, laddr *net.UDPAddr, firstTime bool) (*client.Conn, bool, error) {
