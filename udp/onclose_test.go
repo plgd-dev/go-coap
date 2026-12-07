@@ -40,8 +40,9 @@ func TestServerReadLoopNotBlockedByActiveHandlerOfClosedConn(t *testing.T) {
 	defer func() { _ = listener.Close() }()
 	blocked := make(chan struct{})
 	releaseHandler := make(chan struct{})
-	otherHandled := make(chan struct{})
-	var otherOnce sync.Once
+	// Remote addresses of the later handled messages: the first peer's
+	// replacement connection is handled too, so only the second peer counts.
+	handled := make(chan *net.UDPAddr, 64)
 	var first atomic.Bool
 	server := udp.NewServer(options.WithHandlerFunc(func(w *responsewriter.ResponseWriter[*client.Conn], _ *pool.Message) {
 		if first.CompareAndSwap(false, true) {
@@ -50,7 +51,12 @@ func TestServerReadLoopNotBlockedByActiveHandlerOfClosedConn(t *testing.T) {
 			<-releaseHandler
 			return
 		}
-		otherOnce.Do(func() { close(otherHandled) })
+		if raddr, ok := w.Conn().RemoteAddr().(*net.UDPAddr); ok {
+			select {
+			case handled <- raddr:
+			default:
+			}
+		}
 	}))
 	serverDone := make(chan error, 1)
 	go func() { serverDone <- server.Serve(listener) }()
@@ -77,16 +83,34 @@ func TestServerReadLoopNotBlockedByActiveHandlerOfClosedConn(t *testing.T) {
 	second, err := net.Dial("udp4", listener.LocalAddr().String())
 	require.NoError(t, err)
 	defer second.Close()
+	secondAddr, ok := second.LocalAddr().(*net.UDPAddr)
+	require.True(t, ok)
 	deadline := time.After(5 * time.Second)
 	for mid := int32(1); ; mid++ {
 		_, err = second.Write(marshalNonGET(t, mid))
 		require.NoError(t, err)
-		select {
-		case <-otherHandled:
+		if waitHandledFrom(t, handled, secondAddr, 100*time.Millisecond, deadline) {
 			return
-		case <-time.After(100 * time.Millisecond):
+		}
+	}
+}
+
+// waitHandledFrom reports whether a message from addr was handled within retry.
+// It fails the test once deadline passes.
+func waitHandledFrom(t *testing.T, handled <-chan *net.UDPAddr, addr *net.UDPAddr, retry time.Duration, deadline <-chan time.Time) bool {
+	t.Helper()
+	retryAfter := time.After(retry)
+	for {
+		select {
+		case got := <-handled:
+			if got.IP.Equal(addr.IP) && got.Port == addr.Port {
+				return true
+			}
+		case <-retryAfter:
+			return false
 		case <-deadline:
 			t.Fatal("server read loop is blocked by an active handler of a closed connection")
+			return false
 		}
 	}
 }
