@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -516,4 +517,218 @@ func TestServerStopWithServeWaitsForOnCloseCallbacks(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("Serve did not return")
 	}
+}
+
+func waitStarted(t *testing.T, started <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("OnClose callback did not start")
+	}
+}
+
+func closingTotal(s *Server) int {
+	s.connsMutex.Lock()
+	defer s.connsMutex.Unlock()
+	return s.closingTotal
+}
+
+// Connections of distinct peers whose OnClose callbacks are blocked must not
+// accumulate without a bound: new peers are refused while existing
+// connections keep being served, and admission resumes once callbacks return.
+func TestServerBoundsClosingConnsAcrossPeers(t *testing.T) {
+	server := New()
+	defer server.Stop()
+	var reported atomic.Int32
+	server.cfg.Errors = func(err error) {
+		if errors.Is(err, ErrClosingConnectionsLimit) {
+			reported.Add(1)
+		}
+	}
+	server.maxClosingConns = 2
+	listener, err := coapNet.NewListenUDP("udp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer listener.Close()
+	local := listener.LocalAddr().(*net.UDPAddr)
+
+	releases := make([]func(), 0, 2)
+	for i := range 2 {
+		cc, created, connErr := server.getConn(listener, testPeer(12345+i), local, true)
+		require.NoError(t, connErr)
+		require.True(t, created)
+		started, release := blockingOnClose(t, cc)
+		releases = append(releases, release)
+		server.closeConnection(cc)
+		waitStarted(t, started)
+		// Repeated close calls (read loop retries, periodic runner) count once.
+		getClose(cc)()
+		require.Equal(t, i+1, closingTotal(server))
+	}
+	_, created, err := server.getConn(listener, testPeer(12400), local, true)
+	require.ErrorIs(t, err, ErrClosingConnectionsLimit)
+	require.False(t, created)
+	// A refused peer leaves no state behind, in particular no pinned
+	// message-ID sequence.
+	server.connsMutex.Lock()
+	_, tracked := server.messageIDs.entries[getEndpointKey(testPeer(12400))]
+	server.connsMutex.Unlock()
+	require.False(t, tracked)
+
+	// A peer whose previous connection is still closing may reconnect.
+	reconnected, reconnectCreated, reconnectErr := server.getConn(listener, testPeer(12345), local, true)
+	require.NoError(t, reconnectErr)
+	require.True(t, reconnectCreated)
+	require.NotNil(t, reconnected)
+
+	// Refusals are reported at most once per minute, independently of
+	// message-ID cache overflow warnings.
+	require.True(t, server.shouldReportMIDOverflow(time.Now()))
+	server.reportGetConnError(testPeer(12400), err)
+	server.reportGetConnError(testPeer(12401), err)
+	require.Equal(t, int32(1), reported.Load())
+
+	releases[0]()
+	require.Eventually(t, func() bool { return closingTotal(server) == 1 }, time.Second, time.Millisecond)
+	_, created, err = server.getConn(listener, testPeer(12400), local, true)
+	require.NoError(t, err)
+	require.True(t, created)
+	releases[1]()
+	require.Eventually(t, func() bool { return closingTotal(server) == 0 }, time.Second, time.Millisecond)
+}
+
+// Existing connections keep being served while the closing limit is reached.
+func TestServerClosingConnsLimitKeepsExistingConns(t *testing.T) {
+	server := New()
+	defer server.Stop()
+	server.maxClosingConns = 1
+	listener, err := coapNet.NewListenUDP("udp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer listener.Close()
+	local := listener.LocalAddr().(*net.UDPAddr)
+
+	kept, created, err := server.getConn(listener, testPeer(12345), local, true)
+	require.NoError(t, err)
+	require.True(t, created)
+	closed, _, err := server.getConn(listener, testPeer(12346), local, true)
+	require.NoError(t, err)
+	started, release := blockingOnClose(t, closed)
+	defer release()
+	// A close started outside the server (Conn.Close) is counted without
+	// waiting for the periodic runner.
+	require.NoError(t, closed.Close())
+	waitStarted(t, started)
+	require.Equal(t, 1, closingTotal(server))
+
+	got, created, err := server.getConn(listener, testPeer(12345), local, true)
+	require.NoError(t, err)
+	require.False(t, created)
+	require.Same(t, kept, got)
+	_, _, err = server.getConn(listener, testPeer(12347), local, true)
+	require.ErrorIs(t, err, ErrClosingConnectionsLimit)
+}
+
+// A flood of malformed datagrams from distinct sources creates connections
+// that are closed at once; with blocked OnClose callbacks it must stop at the
+// limit, without help from the periodic runner.
+func TestServerMalformedFloodRespectsClosingConnsLimit(t *testing.T) {
+	const limit = 4
+	server := New()
+	server.cfg.PeriodicRunner = func(func(time.Time) bool) {}
+	var created atomic.Int32
+	var releasesMu sync.Mutex
+	var releases []func()
+	server.cfg.OnNewConn = func(cc *client.Conn) {
+		created.Add(1)
+		_, release := blockingOnClose(t, cc)
+		releasesMu.Lock()
+		releases = append(releases, release)
+		releasesMu.Unlock()
+	}
+	server.cfg.Errors = func(error) {}
+	server.maxClosingConns = limit
+	served := serveForTest(t, server)
+	defer func() {
+		// Serve waits for every started OnClose callback before it returns.
+		releasesMu.Lock()
+		for _, release := range releases {
+			release()
+		}
+		releasesMu.Unlock()
+		server.Stop()
+		select {
+		case err := <-served:
+			require.NoError(t, err)
+		case <-time.After(time.Second):
+			t.Error("Serve did not return")
+		}
+	}()
+	addr := server.getListener().LocalAddr().String()
+
+	for i := range 3 * limit {
+		// Keep every socket open so each datagram has its own source port; a
+		// reused port would be a reconnect of a closing peer, which may bypass
+		// the limit.
+		c, err := net.Dial("udp4", addr)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = c.Close() })
+		// CON GET with the reserved option delta 15: malformed.
+		_, err = c.Write([]byte{0x40, 0x01, 0x00, byte(i), 0xf0})
+		require.NoError(t, err)
+	}
+	require.Eventually(t, func() bool { return closingTotal(server) == limit }, time.Second, time.Millisecond)
+	require.Never(t, func() bool { return created.Load() > limit || closingTotal(server) > limit }, 200*time.Millisecond, 5*time.Millisecond)
+	require.Equal(t, int32(limit), created.Load())
+}
+
+// The read loop closes a connection through closeConnection; it must start the
+// server-side close synchronously, so the connection is counted against
+// maxClosingConns before the next datagram can be admitted.
+func TestCloseConnectionStartsServerCloseSynchronously(t *testing.T) {
+	server := New()
+	defer server.Stop()
+	remote := testPeer(12345)
+	session := NewSession(context.Background(), context.Background(), nil, remote, 1024, 1024, false)
+	defer session.shutdown()
+	cfg := client.DefaultConfig
+	cfg.BlockwiseEnable = false
+	cc := client.NewConnWithOpts(session, &cfg)
+	var calls atomic.Int32
+	done := make(chan struct{})
+	close(done)
+	cc.SetContextValue(closeKey, func() <-chan struct{} {
+		calls.Add(1)
+		return done
+	})
+	server.closeConnection(cc)
+	require.Equal(t, int32(1), calls.Load())
+}
+
+// A connection created by NewConn on a wildcard listener is keyed by the
+// wildcard local address while the peer's datagrams carry the concrete one;
+// the peer must still count as reconnecting while that connection closes.
+func TestServerClosingConnsLimitAllowsReconnectFromWildcardConn(t *testing.T) {
+	server := New()
+	defer server.Stop()
+	server.maxClosingConns = 1
+	listener, err := coapNet.NewListenUDP("udp4", "0.0.0.0:0")
+	require.NoError(t, err)
+	defer listener.Close()
+	port := listener.LocalAddr().(*net.UDPAddr).Port
+
+	cc, created, err := server.getConn(listener, testPeer(12345), nil, true)
+	require.NoError(t, err)
+	require.True(t, created)
+	started, release := blockingOnClose(t, cc)
+	defer release()
+	server.closeConnection(cc)
+	waitStarted(t, started)
+	require.Equal(t, 1, closingTotal(server))
+
+	concrete := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: port}
+	_, created, err = server.getConn(listener, testPeer(12345), concrete, true)
+	require.NoError(t, err)
+	require.True(t, created)
+	_, _, err = server.getConn(listener, testPeer(12346), concrete, true)
+	require.ErrorIs(t, err, ErrClosingConnectionsLimit)
 }

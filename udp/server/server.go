@@ -32,10 +32,14 @@ type Server struct {
 	doneCancel        context.CancelFunc
 	cancel            context.CancelFunc
 
-	connsMutex    sync.Mutex
-	conns         map[string]*client.Conn
-	closingConns  map[string]int
-	pendingCloses map[<-chan struct{}]struct{}
+	connsMutex   sync.Mutex
+	conns        map[string]*client.Conn
+	closingConns map[string]int
+	// closingTotal counts connections whose close (OnClose callbacks) is still
+	// running; admission of new connections stops at maxClosingConns.
+	closingTotal    int
+	maxClosingConns int
+	pendingCloses   map[<-chan struct{}]struct{}
 	// serving is the listener of the current (or last) Serve and shuttingDown
 	// is set when Stop or Serve's teardown detaches the connections, until the
 	// next Serve starts.
@@ -45,6 +49,8 @@ type Server struct {
 	shuttingDown           bool
 	messageIDs             *endpointMessageIDs
 	nextMIDOverflowWarning time.Time
+	// nextClosingLimitWarning rate-limits ErrClosingConnectionsLimit reports.
+	nextClosingLimitWarning time.Time
 
 	listenMutex sync.Mutex
 	listen      *coapNet.UDPConn
@@ -108,6 +114,7 @@ func New(opt ...Option) *Server {
 		doneCancel:        doneCancel,
 		conns:             make(map[string]*client.Conn),
 		closingConns:      make(map[string]int),
+		maxClosingConns:   maxClosingConns,
 		pendingCloses:     make(map[<-chan struct{}]struct{}),
 		messageIDs:        newEndpointMessageIDs(cfg.EndpointMessageIDCache.MaxEntries, cfg.EndpointMessageIDCache.Unlimited),
 
@@ -136,6 +143,12 @@ func (s *Server) checkAndSetListener(l *coapNet.UDPConn) error {
 func (s *Server) closeConnection(cc *client.Conn) {
 	if err := cc.Close(); err != nil {
 		s.cfg.Errors(fmt.Errorf("cannot close connection: %w", err))
+	}
+	// Start the server-side close right away (it does not wait for OnClose), so
+	// the connection counts against maxClosingConns before the next datagram
+	// is admitted.
+	if closeFn := getClose(cc); closeFn != nil {
+		closeFn()
 	}
 }
 
@@ -351,7 +364,14 @@ func (s *Server) reportGetConnError(addr *net.UDPAddr, err error) {
 	if errors.Is(err, errConnectionClosing) || errors.Is(err, errServerShuttingDown) {
 		return
 	}
-	if !errors.Is(err, ErrEndpointMessageIDsFull) || s.shouldReportMIDOverflow(time.Now()) {
+	report := true
+	switch {
+	case errors.Is(err, ErrEndpointMessageIDsFull):
+		report = s.shouldReportMIDOverflow(time.Now())
+	case errors.Is(err, ErrClosingConnectionsLimit):
+		report = s.shouldReport(&s.nextClosingLimitWarning, time.Now())
+	}
+	if report {
 		s.cfg.Errors(fmt.Errorf("%v: cannot get client connection: %w", addr, err))
 	}
 }
@@ -371,12 +391,18 @@ func (s *Server) validateEndpointMessageIDCache() error {
 }
 
 func (s *Server) shouldReportMIDOverflow(now time.Time) bool {
+	return s.shouldReport(&s.nextMIDOverflowWarning, now)
+}
+
+// shouldReport rate-limits an admission warning to once per minute; next is
+// guarded by connsMutex.
+func (s *Server) shouldReport(next *time.Time, now time.Time) bool {
 	s.connsMutex.Lock()
 	defer s.connsMutex.Unlock()
-	if now.Before(s.nextMIDOverflowWarning) {
+	if now.Before(*next) {
 		return false
 	}
-	s.nextMIDOverflowWarning = now.Add(time.Minute)
+	*next = now.Add(time.Minute)
 	return true
 }
 
@@ -505,8 +531,26 @@ var (
 
 // maxClosingConnsPerKey bounds how many replaced connections of one peer may
 // still be running OnClose callbacks. A replacement is created while fewer are
-// pending, so a closed peer stays reachable without waiting for its callbacks.
+// pending (and the server-wide maxClosingConns is not reached), so a closed
+// peer stays reachable without waiting for its callbacks.
 const maxClosingConnsPerKey = 2
+
+// maxClosingConns limits admission while closed connections are still running
+// OnClose callbacks: each holds a goroutine and its session until the
+// callbacks return. At this limit no connection is created for a new peer
+// (ErrClosingConnectionsLimit), so with slow callbacks a stream of new peers
+// cannot keep adding closing state; existing connections keep being served
+// and peers whose previous connection is still closing may reconnect (at most
+// maxClosingConnsPerKey per peer). A peer whose close has already finished
+// counts as new again, so while many callbacks are still running after a mass
+// expiry such peers are refused until enough callbacks return. Connections
+// that were already open may still close together beyond this limit; how many
+// can be open at once is a separate limit.
+const maxClosingConns = 4096
+
+// ErrClosingConnectionsLimit means that no new connection is created because
+// too many closed connections are still running their OnClose callbacks.
+var ErrClosingConnectionsLimit = errors.New("too many connections are still running OnClose callbacks")
 
 func (s *Server) getConns() []*client.Conn {
 	s.connsMutex.Lock()
@@ -599,6 +643,16 @@ func (s *Server) findConn(key string, raddr, laddr *net.UDPAddr) *client.Conn {
 	return nil
 }
 
+// peerIsClosing reports whether a previous connection of the peer is still
+// running OnClose callbacks, looked up like findConn (including a connection
+// created by NewConn on a wildcard listener). Caller holds connsMutex.
+func (s *Server) peerIsClosing(key string, raddr, laddr *net.UDPAddr) bool {
+	if s.closingConns[key] > 0 {
+		return true
+	}
+	return localAddrCanFallbackToWildcard(laddr) && s.closingConns[getConnKey(raddr, toWildcardLocalAddr(laddr))] > 0
+}
+
 func (s *Server) blockWiseFactory() func(*client.Conn) *blockwise.BlockWise[*client.Conn] {
 	if !s.cfg.BlockwiseEnable {
 		return func(*client.Conn) *blockwise.BlockWise[*client.Conn] { return nil }
@@ -675,6 +729,13 @@ func (s *Server) getOrCreateConn(udpConn *coapNet.UDPConn, raddr, laddr *net.UDP
 	if s.closingConns[key] >= maxClosingConnsPerKey {
 		return nil, false, errConnectionClosing
 	}
+	// A peer whose previous connection is still closing may reconnect (bounded
+	// by maxClosingConnsPerKey above); only peers without closing state are
+	// refused at the server-wide limit. Checked before the message-ID sequence
+	// is acquired, so a refused peer leaves no state behind.
+	if !s.peerIsClosing(key, raddr, laddr) && s.closingTotal >= s.maxClosingConns {
+		return nil, false, ErrClosingConnectionsLimit
+	}
 
 	endpoint := getEndpointKey(raddr)
 	counter, tracked, warn, err := s.acquireEndpointMessageID(endpoint)
@@ -732,7 +793,12 @@ func (s *Server) getOrCreateConn(udpConn *coapNet.UDPConn, raddr, laddr *net.UDP
 		client.WithBlockWise(createBlockWise),
 		client.WithMessageIDCounter(counter),
 	)
-	cc.SetContextValue(closeKey, s.newConnCloser(key, cc, session))
+	closer := s.newConnCloser(key, cc, session)
+	cc.SetContextValue(closeKey, closer)
+	// Connections closed elsewhere (inactivity, Conn.Close, a canceled server)
+	// start their server-side close as soon as they are canceled instead of at
+	// the next periodic run, so they are counted against maxClosingConns.
+	context.AfterFunc(cc.Context(), func() { closer() })
 	cc.AddOnClose(func() { s.onConnClose(key, endpoint, tracked, cc) })
 	s.conns[key] = cc
 	return cc, true, nil
@@ -748,6 +814,7 @@ func (s *Server) newConnCloser(key string, cc *client.Conn, session *Session) fu
 		closeOnce.Do(func() {
 			s.connsMutex.Lock()
 			s.closingConns[key]++
+			s.closingTotal++
 			s.pendingCloses[closeDone] = struct{}{}
 			// Unpublish the connection so the peer can be served by a replacement
 			// while OnClose callbacks run outside the read and periodic loops.
@@ -770,6 +837,7 @@ func (s *Server) finishConnClose(key string, session *Session, closeDone chan st
 	if s.closingConns[key]--; s.closingConns[key] <= 0 {
 		delete(s.closingConns, key)
 	}
+	s.closingTotal--
 	delete(s.pendingCloses, closeDone)
 	s.connsMutex.Unlock()
 	close(closeDone)
