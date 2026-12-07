@@ -862,6 +862,20 @@ func TestBlockWiseReceiveBlock1DoesNotSpliceAbandonedTransfer(t *testing.T) {
 	require.Equal(t, byte(1), r.delivered[0][testBlock1Size])
 }
 
+func TestBlockWiseReceiveBlock1AmbiguousRequestTagContinuationIsRejected(t *testing.T) {
+	r := newBlock1Receiver(t, time.Minute)
+	r.requestTag = []byte("upload1")
+	r.token = message.Token{0x01}
+	require.Equal(t, codes.Continue, r.send(0, true).code)
+	r.token = message.Token{0x02}
+	require.Equal(t, codes.Continue, r.send(0, true).code)
+
+	r.token = message.Token{0x03}
+	require.Equal(t, codes.RequestEntityIncomplete, r.send(1, false).code,
+		"a continuation matching two transfers with the same Request-Tag must not be delivered")
+	require.Empty(t, r.delivered)
+}
+
 func TestBlockWiseReceiveBlock1DifferentPath(t *testing.T) {
 	r := newBlock1Receiver(t, time.Minute)
 	require.Equal(t, codes.Continue, r.sendPayloadWithPath(0, true, bytes.Repeat([]byte{0}, testBlock1Size), "/first").code)

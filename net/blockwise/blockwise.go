@@ -322,14 +322,18 @@ func isBodyMethod(code codes.Code) bool {
 // identity for continuations that use different CoAP tokens.
 func addBlock1RequestTagIfRequired(r *pool.Message, maxSZX SZX) (func(), error) {
 	if r.HasOption(message.RequestTag) || !isRequestCode(r.Code()) || !isBodyMethod(r.Code()) {
-		return func() {}, nil
+		return func() {
+			// Nothing to clean up: no Request-Tag was added by this function.
+		}, nil
 	}
 	payloadSize, err := r.BodySize()
 	if err != nil {
 		return nil, payloadSizeError(err)
 	}
 	if payloadSize <= maxSZX.Size() {
-		return func() {}, nil
+		return func() {
+			// Nothing to clean up: single-block requests do not get a Request-Tag.
+		}, nil
 	}
 	tag, err := message.GetToken()
 	if err != nil {
