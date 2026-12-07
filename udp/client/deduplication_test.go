@@ -440,33 +440,89 @@ func TestConnPendingMessagesPruneOnlyAtCapacity(t *testing.T) {
 	require.True(t, admittedPresent)
 }
 
-// A duplicate that arrives after the response was cached (and possibly already
-// delivered) but before processing of the original request returned must be
-// answered from the response cache, not dropped as in flight (RFC 7252 §4.5).
-func TestConnCachedResponseReleasesPendingMessage(t *testing.T) {
-	session := newRecordingSession()
-	defer func() { require.NoError(t, session.Close()) }()
-	cfg := DefaultConfig
-	cc := NewConnWithOpts(session, &cfg)
-	defer func() { require.NoError(t, cc.Close()) }()
+// discardingResponseCache keeps no response, as a cache that chooses which
+// responses to store may do (see WithResponseMessageCache).
+type discardingResponseCache struct{}
 
-	duplicate, err := cc.addPendingMessage(42, 1, time.Now())
+func (discardingResponseCache) Load(string, *pool.Message) (bool, error) { return false, nil }
+
+func (discardingResponseCache) Store(string, *pool.Message) error { return nil }
+
+func (discardingResponseCache) CheckExpirations(time.Time) {}
+
+func marshalNonGET(t *testing.T, mid int32) []byte {
+	t.Helper()
+	m := pool.NewMessage(context.Background())
+	m.SetType(message.NonConfirmable)
+	m.SetCode(codes.GET)
+	m.SetMessageID(mid)
+	data, err := m.MarshalWithEncoder(coder.DefaultCoder)
 	require.NoError(t, err)
-	require.False(t, duplicate)
+	return data
+}
 
-	resp := cc.AcquireMessage(context.Background())
-	defer cc.ReleaseMessage(resp)
-	resp.SetCode(codes.Content)
-	resp.SetType(message.Confirmable)
-	resp.SetMessageID(7)
-	require.NoError(t, cc.addResponseToCache(42, resp))
-	require.Zero(t, pendingMessageCount(cc), "a cached response must end in-flight suppression")
+// A duplicate that arrives while the original request is still being processed
+// is answered from the response cache once the response is cached, as a peer
+// that got the response may repeat the request at once. While no response is
+// cached, for example because the cache did not keep it, the duplicate is
+// ignored, so the request is processed only once (RFC 7252 §4.5).
+func TestConnInFlightDuplicateAnsweredOnlyFromCache(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		opts     []Option
+		answered bool
+	}{
+		{name: "response-cached", answered: true},
+		{name: "response-not-kept", opts: []Option{WithResponseMessageCache(discardingResponseCache{})}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dispatched := make(chan int32, 4)
+			cfg := DefaultConfig
+			cfg.Errors = func(error) {}
+			cfg.ProcessReceivedMessage = func(req *pool.Message, cc *Conn, handler config.HandlerFunc[*Conn]) {
+				dispatched <- req.MessageID()
+				cc.ProcessReceivedMessageWithHandler(req, handler)
+			}
+			session := newRecordingSession()
+			defer func() { require.NoError(t, session.Close()) }()
+			cc := NewConnWithOpts(session, &cfg, tc.opts...)
+			defer func() { require.NoError(t, cc.Close()) }()
 
-	duplicate, err = cc.addPendingMessage(42, 2, time.Now())
-	require.NoError(t, err)
-	require.False(t, duplicate, "the duplicate must reach the response cache")
-	cc.deletePendingMessage(42, 1)
-	require.Equal(t, 1, pendingMessageCount(cc), "the original's cleanup must keep the duplicate's entry")
+			// The original of message 42 is still being processed; its response
+			// has been handed to the cache.
+			duplicate, err := cc.addPendingMessage(42, 1, time.Now())
+			require.NoError(t, err)
+			require.False(t, duplicate)
+			resp := cc.AcquireMessage(context.Background())
+			defer cc.ReleaseMessage(resp)
+			resp.SetCode(codes.Content)
+			resp.SetType(message.Confirmable)
+			resp.SetMessageID(7)
+			require.NoError(t, cc.addResponseToCache(42, resp))
+
+			require.NoError(t, cc.Process(nil, marshalNonGET(t, 42)))
+			require.NoError(t, cc.Process(nil, marshalNonGET(t, 43))) // dispatched after the duplicate, if that is
+			var first int32
+			select {
+			case first = <-dispatched:
+			case <-time.After(time.Second):
+				require.FailNow(t, "nothing was dispatched")
+			}
+			if !tc.answered {
+				require.Equal(t, int32(43), first, "a duplicate with no cached response was processed again")
+				return
+			}
+			require.Equal(t, int32(42), first, "the duplicate was not answered")
+			require.Eventually(t, func() bool { return session.writtenCount() > 0 }, time.Second, time.Millisecond)
+			answer := session.writtenAt(0)
+			require.Equal(t, int32(42), answer.MessageID())
+			require.Equal(t, codes.Content, answer.Code(), "the duplicate was not answered from the cache")
+			// The duplicate added no entry of its own: once the original's is
+			// removed and message 43 has been processed, none is left.
+			cc.deletePendingMessage(42, 1)
+			require.Eventually(t, func() bool { return pendingMessageCount(cc) == 0 }, time.Second, time.Millisecond)
+		})
+	}
 }
 
 func TestConnPendingMessagesDisabled(t *testing.T) {

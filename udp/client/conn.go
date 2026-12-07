@@ -1782,18 +1782,18 @@ func (cc *Conn) getResponseFromCache(mid int32, resp *pool.Message) (bool, error
 }
 
 // addResponseToCache adds a message to the response message cache under the request's message ID.
-//
-// Once the response is cached, a duplicate of the request no longer needs
-// in-flight suppression: it is answered from the cache (RFC 7252 §4.5), so the
-// pending entry is released before the response is written. Otherwise a
-// duplicate that arrives after the peer received the response, but before
-// processing of the original request returned, would be silently dropped.
 func (cc *Conn) addResponseToCache(reqMessageID int32, resp *pool.Message) error {
-	if err := cc.responseMsgCache.Store(strconv.Itoa(int(reqMessageID)), resp); err != nil {
-		return err
-	}
-	cc.releasePendingMessage(reqMessageID)
-	return nil
+	return cc.responseMsgCache.Store(strconv.Itoa(int(reqMessageID)), resp)
+}
+
+// hasCachedResponse reports whether the response cache holds a response to the
+// peer's message mid. A cache may choose not to keep a response it was given
+// (see WithResponseMessageCache), so only a lookup can tell.
+func (cc *Conn) hasCachedResponse(mid int32) bool {
+	resp := cc.AcquireMessage(cc.Context())
+	defer cc.ReleaseMessage(resp)
+	ok, err := cc.getResponseFromCache(mid, resp)
+	return ok && err == nil
 }
 
 func (cc *Conn) checkResponseCache(req *pool.Message, w *responsewriter.ResponseWriter[*Conn]) (bool, error) {
@@ -2549,14 +2549,17 @@ func (cc *Conn) enqueueIncomingRequest(req *pool.Message) error {
 		return nil
 	}
 	if req.Type() == message.Confirmable || req.Type() == message.NonConfirmable {
-		// Retransmissions received before the response is sent need no queued reply.
 		duplicate, err := cc.addPendingMessage(req.MessageID(), req.Sequence(), time.Now())
 		if err != nil {
 			cc.ReleaseMessage(req)
 			cc.errors(err)
 			return nil
 		}
-		if duplicate {
+		// A duplicate of a message still being processed is ignored, unless its
+		// response is already cached: then it is answered from the cache, as a
+		// peer that got the response may repeat the request before processing
+		// of the original returned (RFC 7252 §4.5).
+		if duplicate && !cc.hasCachedResponse(req.MessageID()) {
 			cc.ReleaseMessage(req)
 			return nil
 		}
@@ -2934,14 +2937,6 @@ func (cc *Conn) expirePendingMessages(now time.Time) {
 			delete(cc.pendingMessages, mid)
 		}
 	}
-}
-
-// releasePendingMessage removes the in-flight entry of mid regardless of its
-// sequence; it is used once a cached response can answer duplicates of mid.
-func (cc *Conn) releasePendingMessage(mid int32) {
-	cc.pendingMessagesMutex.Lock()
-	defer cc.pendingMessagesMutex.Unlock()
-	delete(cc.pendingMessages, mid)
 }
 
 func (cc *Conn) deletePendingMessage(mid int32, sequence uint64) {
