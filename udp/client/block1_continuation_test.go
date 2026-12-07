@@ -13,6 +13,7 @@ import (
 	coapNet "github.com/plgd-dev/go-coap/v3/net"
 	"github.com/plgd-dev/go-coap/v3/net/blockwise"
 	"github.com/plgd-dev/go-coap/v3/options/config"
+	"github.com/plgd-dev/go-coap/v3/pkg/sync/atomic"
 	"github.com/plgd-dev/go-coap/v3/udp/coder"
 	"github.com/stretchr/testify/require"
 )
@@ -234,13 +235,15 @@ func lateCancelAfterCompletedExchange(t *testing.T) (bool, []error) {
 
 // deadlineOnlyContext has a deadline but is never canceled: it stands for a
 // request context whose deadline has passed while its timer has not fired yet.
+// Its copies share the deadline, so a test can move it into the past once the
+// exchange has reached the state under test.
 type deadlineOnlyContext struct {
 	context.Context
-	deadline time.Time
+	deadline *atomic.Time
 }
 
 func (c deadlineOnlyContext) Deadline() (time.Time, bool) {
-	return c.deadline, true
+	return c.deadline.Load(), true
 }
 
 // When the deadline of a block-wise PUT passes while its Block1 continuation
@@ -249,8 +252,10 @@ func (c deadlineOnlyContext) Deadline() (time.Time, bool) {
 // Only that exchange ends; the connection stays open.
 func TestExpiredBlock1TransferKeepsConnection(t *testing.T) {
 	h := newExchangeHarness(t)
-	deadline := time.Now().Add(200 * time.Millisecond)
-	ctx := deadlineOnlyContext{Context: context.Background(), deadline: deadline}
+	// blockwise.Do keeps the transfer only until this deadline, so it must not
+	// pass before block 1 has been written.
+	deadline := time.Now().Add(time.Hour)
+	ctx := deadlineOnlyContext{Context: context.Background(), deadline: atomic.NewTime(deadline)}
 	go func() {
 		// Without cancellation, Put returns when the harness closes the session.
 		resp, err := h.cc.Put(ctx, "/a", message.TextPlain, bytes.NewReader(make([]byte, 48)))
@@ -263,9 +268,10 @@ func TestExpiredBlock1TransferKeepsConnection(t *testing.T) {
 	block1 := receiveWrite(t, h) // written by the receive path; it now waits for its ACK
 	require.True(t, block1.HasOption(message.Block1))
 
-	time.Sleep(time.Until(deadline) + 10*time.Millisecond)
+	ctx.deadline.Store(time.Now()) // the deadline passes; the context is not canceled
 	require.NoError(t, ctx.Err())
-	h.cc.CheckExpirations(time.Now()) // expires the continuation's MID handler
+	// The MID handler of block 1 expires at the deadline it was written with.
+	h.cc.CheckExpirations(deadline.Add(time.Second))
 	waitProcessed(t, h)
 
 	for _, err := range h.errors() {
