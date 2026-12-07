@@ -70,28 +70,8 @@ func (i *transferIndex[P, T]) findWithCurrentPosition(position P, currentPositio
 	var matchingKey uint64
 	matches := 0
 	for exchangeKey := range i.positions[position] {
-		entry, ok := i.entries[exchangeKey]
-		if !ok {
-			keys := i.positions[position]
-			delete(keys, exchangeKey)
-			if len(keys) == 0 {
-				delete(i.positions, position)
-			}
+		if !i.refreshIndexed(exchangeKey, position, currentPosition) {
 			continue
-		}
-		if !i.isCached(exchangeKey, entry.transfer) {
-			i.unlink(exchangeKey)
-			continue
-		}
-		if currentPosition != nil {
-			current := currentPosition(entry.transfer)
-			if current != entry.position {
-				i.unlink(exchangeKey)
-				i.link(exchangeKey, entry.transfer, current)
-				if current != position {
-					continue
-				}
-			}
 		}
 		matchingKey = exchangeKey
 		matches++
@@ -100,6 +80,35 @@ func (i *transferIndex[P, T]) findWithCurrentPosition(position P, currentPositio
 		}
 	}
 	return matchingKey, matches
+}
+
+// refreshIndexed reports whether exchangeKey, indexed under position, still matches it.
+// Stale entries are dropped and moved transfers are relinked under their current
+// position. The caller must hold i.mutex.
+func (i *transferIndex[P, T]) refreshIndexed(exchangeKey uint64, position P, currentPosition func(T) P) bool {
+	entry, ok := i.entries[exchangeKey]
+	if !ok {
+		keys := i.positions[position]
+		delete(keys, exchangeKey)
+		if len(keys) == 0 {
+			delete(i.positions, position)
+		}
+		return false
+	}
+	if !i.isCached(exchangeKey, entry.transfer) {
+		i.unlink(exchangeKey)
+		return false
+	}
+	if currentPosition == nil {
+		return true
+	}
+	current := currentPosition(entry.transfer)
+	if current == entry.position {
+		return true
+	}
+	i.unlink(exchangeKey)
+	i.link(exchangeKey, entry.transfer, current)
+	return current == position
 }
 
 func (i *transferIndex[P, T]) length() int {

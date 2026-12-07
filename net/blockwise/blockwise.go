@@ -774,6 +774,23 @@ func (b *BlockWise[C]) resolveBlock2ExchangeKey(r *pool.Message, remoteAddr net.
 		fetchObserveKey = getRequestMatchingKeyWithObserve(r, remoteAddr, false)
 	}
 	identity := blockProtectionIdentityFor(r)
+	matchingKey, matches := b.findBlock2Continuation(requestKey, fetchObserveKey, identity)
+	if matches > 1 {
+		if isGet {
+			return exchangeKey, nil
+		}
+		return 0, errors.New("cannot identify Block2 continuation: multiple transfers match")
+	}
+	if matches == 1 && b.confirmBlock2Continuation(matchingKey, requestKey, fetchObserveKey, r.Code() == codes.FETCH, identity) {
+		return matchingKey, nil
+	}
+	return exchangeKey, nil
+}
+
+// findBlock2Continuation looks up stored responses matching the request key and,
+// for FETCH, stored notifications matching the Observe-less key, counting at most
+// two matches.
+func (b *BlockWise[C]) findBlock2Continuation(requestKey, fetchObserveKey uint64, identity blockProtectionIdentity) (uint64, int) {
 	matchingKey, matches := b.findBlock2Transfer(requestKey, identity, false)
 	if matches < 2 && fetchObserveKey != 0 && fetchObserveKey != requestKey {
 		fetchKey, fetchMatches := b.findBlock2Transfer(fetchObserveKey, identity, true)
@@ -782,22 +799,21 @@ func (b *BlockWise[C]) resolveBlock2ExchangeKey(r *pool.Message, remoteAddr net.
 		}
 		matches = min(matches+fetchMatches, 2)
 	}
-	if matches > 1 {
-		if isGet {
-			return exchangeKey, nil
-		}
-		return 0, errors.New("cannot identify Block2 continuation: multiple transfers match")
+	return matchingKey, matches
+}
+
+// confirmBlock2Continuation reports whether the cached transfer under matchingKey
+// still matches the request; a stale index entry is removed.
+func (b *BlockWise[C]) confirmBlock2Continuation(matchingKey, requestKey, fetchObserveKey uint64, isFetch bool, identity blockProtectionIdentity) bool {
+	element := b.sendingMessagesCache.Load(matchingKey)
+	if element == nil {
+		return false
 	}
-	if matches == 1 {
-		element := b.sendingMessagesCache.Load(matchingKey)
-		if element != nil && matchesBlock2Request(element.Data(), requestKey, fetchObserveKey, r.Code() == codes.FETCH, identity) {
-			return matchingKey, nil
-		}
-		if element != nil {
-			b.block2Transfers.remove(matchingKey, element.Data())
-		}
+	if matchesBlock2Request(element.Data(), requestKey, fetchObserveKey, isFetch, identity) {
+		return true
 	}
-	return exchangeKey, nil
+	b.block2Transfers.remove(matchingKey, element.Data())
+	return false
 }
 
 func writeExchangeKeyPart(h io.Writer, value []byte) {
