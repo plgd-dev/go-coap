@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"net"
+	"sync"
 	"testing"
 	"time"
 
@@ -45,7 +46,10 @@ func TestOnCloseWaitsForHandlerOutsideReaderLoop(t *testing.T) {
 	go func() { runDone <- cc.Run() }()
 
 	entered := make(chan struct{})
-	release := make(chan struct{})
+	releaseHandler := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseHandler) }) }
+	defer release()
 	handlerDone := make(chan struct{})
 	onClose := make(chan struct{})
 	cc.AddOnClose(func() {
@@ -62,7 +66,7 @@ func TestOnCloseWaitsForHandlerOutsideReaderLoop(t *testing.T) {
 	go cc.ProcessReceivedMessageWithHandler(req, func(*responsewriter.ResponseWriter[*Conn], *pool.Message) {
 		defer close(handlerDone)
 		close(entered)
-		<-release
+		<-releaseHandler
 	})
 	select {
 	case <-entered:
@@ -75,7 +79,7 @@ func TestOnCloseWaitsForHandlerOutsideReaderLoop(t *testing.T) {
 		t.Fatal("OnClose ran before the handler returned")
 	case <-time.After(50 * time.Millisecond):
 	}
-	close(release)
+	release()
 	select {
 	case <-onClose:
 	case <-time.After(5 * time.Second):

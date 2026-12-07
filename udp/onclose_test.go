@@ -301,6 +301,8 @@ func TestServerOnCloseWaitsForAsyncProcessedHandler(t *testing.T) {
 	defer func() { _ = listener.Close() }()
 	handlerStarted := make(chan *client.Conn, 1)
 	releaseHandler := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseHandler) }) }
 	handlerDone := make(chan struct{})
 	onClose := make(chan struct{})
 	server := udp.NewServer(
@@ -327,6 +329,8 @@ func TestServerOnCloseWaitsForAsyncProcessedHandler(t *testing.T) {
 		server.Stop()
 		require.NoError(t, <-serverDone)
 	}()
+	// Serve waits for OnClose, which waits for the handler: release it first.
+	defer release()
 
 	conn, err := net.Dial("udp4", listener.LocalAddr().String())
 	require.NoError(t, err)
@@ -345,7 +349,7 @@ func TestServerOnCloseWaitsForAsyncProcessedHandler(t *testing.T) {
 		t.Fatal("OnClose ran before the asynchronously dispatched handler finished")
 	case <-time.After(50 * time.Millisecond):
 	}
-	close(releaseHandler)
+	release()
 	select {
 	case <-onClose:
 	case <-time.After(5 * time.Second):
@@ -399,5 +403,123 @@ func TestServerAsyncProcessorDoesNotRunHandlerAfterOnClose(t *testing.T) {
 	case <-dispatched:
 	case <-time.After(5 * time.Second):
 		t.Fatal("held message was not dispatched after OnClose")
+	}
+}
+
+// The server read loop runs the request monitor and AsyncPing callbacks for
+// received messages. They must return before the OnClose callbacks of their
+// connection run, also when the connection is closed from another goroutine.
+func TestServerOnCloseWaitsForReadPathCallback(t *testing.T) {
+	t.Run("request-monitor", func(t *testing.T) {
+		testServerOnCloseWaitsForReadPathCallback(t, false)
+	})
+	t.Run("async-ping", func(t *testing.T) {
+		testServerOnCloseWaitsForReadPathCallback(t, true)
+	})
+}
+
+func testServerOnCloseWaitsForReadPathCallback(t *testing.T, asyncPing bool) {
+	listener, err := coapNet.NewListenUDP("udp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer func() { _ = listener.Close() }()
+	conns := make(chan *client.Conn, 1)
+	started := make(chan struct{})
+	releaseCallback := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseCallback) }) }
+	callbackDone := make(chan struct{})
+	callback := func() {
+		defer close(callbackDone)
+		close(started)
+		<-releaseCallback
+	}
+	onClose := make(chan struct{})
+	var monitored atomic.Bool
+	server := udp.NewServer(
+		options.WithOnNewConn(func(cc *client.Conn) {
+			cc.AddOnClose(func() {
+				select {
+				case <-callbackDone:
+				default:
+					t.Error("OnClose ran before the read path callback returned")
+				}
+				close(onClose)
+			})
+			conns <- cc
+		}),
+		options.WithRequestMonitor(func(*client.Conn, *pool.Message) (bool, error) {
+			if !asyncPing && monitored.CompareAndSwap(false, true) {
+				callback()
+			}
+			return false, nil
+		}),
+	)
+	serverDone := make(chan error, 1)
+	go func() { serverDone <- server.Serve(listener) }()
+	defer func() {
+		server.Stop()
+		require.NoError(t, <-serverDone)
+	}()
+	// Serve waits for OnClose, which waits for the callback: release it first.
+	defer release()
+
+	peer, err := net.Dial("udp4", listener.LocalAddr().String())
+	require.NoError(t, err)
+	defer peer.Close()
+	_, err = peer.Write(marshalNonGET(t, 1))
+	require.NoError(t, err)
+	var cc *client.Conn
+	select {
+	case cc = <-conns:
+	case <-time.After(5 * time.Second):
+		t.Fatal("server did not create a connection")
+	}
+	if asyncPing {
+		_, err = cc.AsyncPing(callback)
+		require.NoError(t, err)
+		answerPingWithReset(t, peer)
+	}
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("read path callback did not start")
+	}
+	require.NoError(t, cc.Close())
+	select {
+	case <-onClose:
+		t.Fatal("OnClose ran before the read path callback returned")
+	case <-time.After(50 * time.Millisecond):
+	}
+	release()
+	select {
+	case <-onClose:
+	case <-time.After(5 * time.Second):
+		t.Fatal("OnClose was not called after the read path callback returned")
+	}
+}
+
+// answerPingWithReset reads datagrams from peer until the server's CoAP ping (an
+// empty Confirmable message) arrives, and answers it with a Reset.
+func answerPingWithReset(t *testing.T, peer net.Conn) {
+	t.Helper()
+	require.NoError(t, peer.SetReadDeadline(time.Now().Add(5*time.Second)))
+	buf := make([]byte, 1500)
+	for {
+		n, err := peer.Read(buf)
+		require.NoError(t, err)
+		msg := pool.NewMessage(context.Background())
+		if _, err = msg.UnmarshalWithDecoder(coder.DefaultCoder, buf[:n]); err != nil ||
+			msg.Type() != message.Confirmable || msg.Code() != codes.Empty {
+			continue
+		}
+		rst := pool.NewMessage(context.Background())
+		rst.SetType(message.Reset)
+		rst.SetCode(codes.Empty)
+		rst.SetMessageID(msg.MessageID())
+		data, err := rst.MarshalWithEncoder(coder.DefaultCoder)
+		require.NoError(t, err)
+		_, err = peer.Write(data)
+		require.NoError(t, err)
+		return
 	}
 }

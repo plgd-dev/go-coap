@@ -573,7 +573,10 @@ func testQBlockObserveCallbackReturnsBeforeOnClose(t *testing.T, blockedSequence
 	req.SetContentFormat(message.AppOctets)
 	req.SetBody(bytes.NewReader(requestBody))
 	blocked := make(chan struct{})
-	release := make(chan struct{})
+	releaseCallback := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseCallback) }) }
+	defer release()
 	initial := make(chan struct{})
 	observed := make(chan error, 1)
 	go func() {
@@ -583,7 +586,7 @@ func testQBlockObserveCallbackReturnsBeforeOnClose(t *testing.T, blockedSequence
 			switch sequence {
 			case blockedSequence:
 				close(blocked)
-				<-release
+				<-releaseCallback
 				close(callbackDone)
 			case 10:
 				close(initial)
@@ -616,7 +619,7 @@ func testQBlockObserveCallbackReturnsBeforeOnClose(t *testing.T, blockedSequence
 		t.Fatal("OnClose ran before the Observe callback returned")
 	case <-time.After(50 * time.Millisecond):
 	}
-	close(release)
+	release()
 	select {
 	case <-onClose:
 	case <-ctx.Done():

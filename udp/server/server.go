@@ -432,8 +432,9 @@ func (s *Server) getListenerLocalAddr(l *coapNet.UDPConn) (*net.UDPAddr, error) 
 // admitting new connections, closes the listener and the connections
 // registered with the server when it is called, and waits for their OnClose
 // callbacks, with one exception: a connection's OnClose callbacks run only after
-// its active handlers return, and Stop does not wait for the callbacks of a
-// connection whose handler is still running when Stop closes it. So:
+// its active handlers (see client.Conn.StopReceivedMessageProcessing) return,
+// and Stop does not wait for the callbacks of a connection whose handler is
+// still running when Stop closes it. So:
 //   - Called outside a handler, Stop returns once the OnClose callbacks of the
 //     closed connections without a running handler have finished.
 //   - Called from a handler, Stop returns while that handler still runs; the

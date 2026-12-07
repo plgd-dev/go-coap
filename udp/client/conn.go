@@ -678,7 +678,9 @@ func (cc *Conn) ProcessReceivedMessage(req *pool.Message) {
 // StopReceivedMessageProcessing stops dispatching received messages and waits
 // for any active handler to return. Active handlers include handlers run by
 // ProcessReceivedMessageWithHandler from another goroutine, Observe
-// notification callbacks and callbacks registered with responsewriter.AfterWrite.
+// notification callbacks, callbacks registered with responsewriter.AfterWrite,
+// the request monitor and AsyncPing callbacks. Once processing has stopped,
+// none of them is called for a received message.
 func (cc *Conn) StopReceivedMessageProcessing() {
 	if cc.receivedMessageReader != nil {
 		cc.receivedMessageReader.StopAndWait()
@@ -2329,7 +2331,8 @@ func (cc *Conn) handleSpecialMessages(r *pool.Message) bool {
 		defer func() {
 			cc.ReleaseMessage(w.Message())
 		}()
-		elem.handler(w, r)
+		// The handler may be an AsyncPing callback, which runs on the read path.
+		cc.runReceivedMessageHandler(func() { elem.handler(w, r) })
 		// we just confirmed that message was processed for cc.writeMessage
 		// the body of the message is need to be processed by the loopOverReceivedMessageQueue goroutine
 		return false
@@ -2442,7 +2445,12 @@ func (cc *Conn) Process(cm *coapNet.ControlMessage, datagram []byte) error {
 	if handled, processErr := cc.processUnknownCriticalOptions(req); handled {
 		return processErr
 	}
-	drop, monitorErr := cc.requestMonitor(cc, req)
+	var drop bool
+	var monitorErr error
+	if !cc.runReceivedMessageHandler(func() { drop, monitorErr = cc.requestMonitor(cc, req) }) {
+		cc.ReleaseMessage(req)
+		return nil
+	}
 	if monitorErr != nil {
 		cc.ReleaseMessage(req)
 		return fmt.Errorf("request monitor: %w", monitorErr)
