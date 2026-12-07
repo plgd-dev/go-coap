@@ -319,3 +319,125 @@ func TestServerServeWaitsForClosesDetachedByStop(t *testing.T) {
 		t.Fatal("Serve did not return after OnClose callbacks completed")
 	}
 }
+
+func blockingOnClose(t *testing.T, cc *client.Conn) (started <-chan struct{}, release func()) {
+	t.Helper()
+	onCloseStarted := make(chan struct{})
+	releaseOnClose := make(chan struct{})
+	var releaseOnce sync.Once
+	release = func() { releaseOnce.Do(func() { close(releaseOnClose) }) }
+	t.Cleanup(release)
+	cc.AddOnClose(func() {
+		close(onCloseStarted)
+		<-releaseOnClose
+	})
+	return onCloseStarted, release
+}
+
+func testPeer(port int) *net.UDPAddr {
+	return &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: port}
+}
+
+// Once Stop is called, no connection may be created: Stop already took its
+// snapshot of the connections and would not wait for the new one.
+func TestServerStopRejectsNewConn(t *testing.T) {
+	server := New()
+	listener, err := coapNet.NewListenUDP("udp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer listener.Close()
+	local := listener.LocalAddr().(*net.UDPAddr)
+	cc, created, err := server.getConn(listener, testPeer(12345), local, true)
+	require.NoError(t, err)
+	require.True(t, created)
+	started, release := blockingOnClose(t, cc)
+
+	stopped := make(chan struct{})
+	go func() {
+		server.Stop()
+		close(stopped)
+	}()
+	<-started
+	// Stop is blocked on the OnClose callback; Serve is not running.
+	_, _, err = server.getConn(listener, testPeer(12346), local, true)
+	require.ErrorIs(t, err, errServerShuttingDown)
+
+	release()
+	select {
+	case <-stopped:
+	case <-time.After(time.Second):
+		t.Fatal("Stop did not return")
+	}
+	require.Empty(t, server.conns)
+}
+
+// When Serve ends without Stop (the listener is closed) its teardown must not
+// admit connections either, neither while it waits for OnClose callbacks nor
+// after it returned.
+func TestServerServeTeardownRejectsNewConn(t *testing.T) {
+	server := New()
+	defer server.Stop()
+	var created atomic.Int32
+	server.cfg.OnNewConn = func(*client.Conn) { created.Add(1) }
+	served := serveForTest(t, server)
+	l := server.getListener()
+	cc, err := server.NewConn(testPeer(12345))
+	require.NoError(t, err)
+	require.Equal(t, int32(1), created.Load())
+	started, release := blockingOnClose(t, cc)
+
+	require.NoError(t, l.Close())
+	<-started
+	require.NoError(t, server.ctx.Err(), "Serve must end without Stop")
+	_, _, err = server.getConn(l, testPeer(12346), nil, true)
+	require.ErrorIs(t, err, errServerShuttingDown)
+
+	release()
+	select {
+	case err = <-served:
+		require.NoError(t, err)
+	case <-time.After(time.Second):
+		t.Fatal("Serve did not return")
+	}
+	// A caller that obtained the listener before the teardown.
+	_, _, err = server.getConn(l, testPeer(12347), testPeer(5683), true)
+	require.ErrorIs(t, err, errServerShuttingDown)
+	require.Equal(t, int32(1), created.Load())
+	require.Empty(t, server.conns)
+}
+
+// After Serve is restarted on another listener, a caller still holding the
+// previous listener must not create a connection bound to it.
+func TestServerRestartRejectsConnOnPreviousListener(t *testing.T) {
+	server := New()
+	defer server.Stop()
+	served := serveForTest(t, server)
+	previous := server.getListener()
+	require.NoError(t, previous.Close())
+	select {
+	case err := <-served:
+		require.NoError(t, err)
+	case <-time.After(time.Second):
+		t.Fatal("Serve did not return")
+	}
+
+	served = serveForTest(t, server)
+	current := server.getListener()
+	// The restarted server must admit connections as soon as its listener is
+	// visible.
+	_, err := server.NewConn(testPeer(12340))
+	require.NoError(t, err)
+	_, _, err = server.getConn(previous, testPeer(12345), testPeer(5683), true)
+	require.ErrorIs(t, err, errServerShuttingDown)
+	cc, created, err := server.getConn(current, testPeer(12345), current.LocalAddr().(*net.UDPAddr), true)
+	require.NoError(t, err)
+	require.True(t, created)
+	require.NotNil(t, cc)
+
+	server.Stop()
+	select {
+	case err = <-served:
+		require.NoError(t, err)
+	case <-time.After(time.Second):
+		t.Fatal("restarted Serve did not return")
+	}
+}

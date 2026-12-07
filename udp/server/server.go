@@ -32,10 +32,16 @@ type Server struct {
 	doneCancel        context.CancelFunc
 	cancel            context.CancelFunc
 
-	connsMutex             sync.Mutex
-	conns                  map[string]*client.Conn
-	closingConns           map[string]int
-	pendingCloses          map[<-chan struct{}]struct{}
+	connsMutex    sync.Mutex
+	conns         map[string]*client.Conn
+	closingConns  map[string]int
+	pendingCloses map[<-chan struct{}]struct{}
+	// serving is the listener of the current (or last) Serve and shuttingDown
+	// is set from the start of Serve's teardown until the next Serve starts.
+	// Together with a canceled server context they stop getOrCreateConn from
+	// admitting connections that no shutdown would wait for.
+	serving                *coapNet.UDPConn
+	shuttingDown           bool
 	messageIDs             *endpointMessageIDs
 	nextMIDOverflowWarning time.Time
 
@@ -115,6 +121,13 @@ func (s *Server) checkAndSetListener(l *coapNet.UDPConn) error {
 		return fmt.Errorf("server already serve: %v", s.listen.LocalAddr().String())
 	}
 	s.listen = l
+	// Reset the shutdown guard before the listener becomes visible (NewConn,
+	// serverStartedChan), so connections for the new Serve are admitted at once.
+	// Lock order: listenMutex, then connsMutex.
+	s.connsMutex.Lock()
+	s.serving = l
+	s.shuttingDown = false
+	s.connsMutex.Unlock()
 	close(s.serverStartedChan)
 	return nil
 }
@@ -264,6 +277,11 @@ func (s *Server) Serve(l *coapNet.UDPConn) error {
 	}
 
 	defer func() {
+		s.connsMutex.Lock()
+		// Stays set after Serve returns, so a NewConn that obtained this
+		// listener before the teardown cannot create a connection afterwards.
+		s.shuttingDown = true
+		s.connsMutex.Unlock()
 		s.closeSessions()
 		s.waitForPendingCloses()
 		s.doneCancel()
@@ -334,7 +352,7 @@ func (s *Server) validateConfig() error {
 }
 
 func (s *Server) reportGetConnError(addr *net.UDPAddr, err error) {
-	if errors.Is(err, errConnectionClosing) {
+	if errors.Is(err, errConnectionClosing) || errors.Is(err, errServerShuttingDown) {
 		return
 	}
 	if !errors.Is(err, ErrEndpointMessageIDsFull) || s.shouldReportMIDOverflow(time.Now()) {
@@ -381,9 +399,13 @@ func (s *Server) getListenerLocalAddr(l *coapNet.UDPConn) (*net.UDPAddr, error) 
 	return &laddrVal, nil
 }
 
-// Stop stops server without wait of ends Serve function. It waits for the
-// OnClose callbacks of connections that were open when it was called; Serve
+// Stop stops server without wait of ends Serve function. It closes the
+// connections still registered with the server and waits for their OnClose
+// callbacks. Connections that were already removed from the server when Stop
+// takes its snapshot (for example detached first by a concurrent Serve
+// shutdown, or already being closed after expiring) are not waited for; Serve
 // returns only after every OnClose callback that has started has finished.
+// Once Stop is called no new connection is admitted.
 // Stop may be called from an OnClose callback.
 func (s *Server) Stop() {
 	s.cancel()
@@ -457,7 +479,10 @@ func (s *Server) conn() *coapNet.UDPConn {
 
 const closeKey = "gocoapCloseConnection"
 
-var errConnectionClosing = errors.New("connection is closing")
+var (
+	errConnectionClosing  = errors.New("connection is closing")
+	errServerShuttingDown = errors.New("server is shutting down")
+)
 
 // maxClosingConnsPerKey bounds how many replaced connections of one peer may
 // still be running OnClose callbacks. A replacement is created while fewer are
@@ -622,6 +647,11 @@ func (s *Server) getOrCreateConn(udpConn *coapNet.UDPConn, raddr, laddr *net.UDP
 
 	if cc != nil {
 		return cc, false, nil
+	}
+	// Checked under connsMutex, which closeSessions holds while it detaches the
+	// connections: a connection is either in that snapshot or never created.
+	if s.shuttingDown || s.ctx.Err() != nil || (s.serving != nil && udpConn != s.serving) {
+		return nil, false, errServerShuttingDown
 	}
 	if s.closingConns[key] >= maxClosingConnsPerKey {
 		return nil, false, errConnectionClosing
