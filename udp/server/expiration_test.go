@@ -441,3 +441,79 @@ func TestServerRestartRejectsConnOnPreviousListener(t *testing.T) {
 		t.Fatal("restarted Serve did not return")
 	}
 }
+
+// With Serve running, Stop wakes Serve, whose teardown also detaches the
+// connections. Stop must still wait for the OnClose callbacks of the
+// connections that were open when it was called.
+func TestServerStopWithServeWaitsForOnCloseCallbacks(t *testing.T) {
+	server := New()
+	served := serveForTest(t, server)
+	l := server.getListener()
+	const n = 3
+	started := make(chan int, n)
+	releases := make([]chan struct{}, n)
+	releaseOnce := make([]sync.Once, n)
+	release := func(i int) { releaseOnce[i].Do(func() { close(releases[i]) }) }
+	for i := range n {
+		releases[i] = make(chan struct{})
+		cc, err := server.NewConn(testPeer(12345 + i))
+		require.NoError(t, err)
+		cc.AddOnClose(func() {
+			started <- i
+			<-releases[i]
+		})
+	}
+	defer func() {
+		for i := range n {
+			release(i)
+		}
+	}()
+
+	// Hold listenMutex so that Stop cannot close the listener, then let Serve
+	// tear down (by closing its listener) after Stop has canceled the server
+	// and before Stop can go on. Serve's teardown and the periodic runner
+	// remove every connection they still find; a Stop that has not taken its
+	// own snapshot by then finds none and returns without waiting.
+	server.listenMutex.Lock()
+	stopped := make(chan struct{})
+	go func() {
+		server.Stop()
+		close(stopped)
+	}()
+	require.Eventually(t, func() bool { return server.ctx.Err() != nil }, time.Second, time.Millisecond)
+	require.NoError(t, l.Close())
+	require.Eventually(t, func() bool {
+		server.connsMutex.Lock()
+		defer server.connsMutex.Unlock()
+		return len(server.conns) == 0
+	}, time.Second, time.Millisecond)
+	server.listenMutex.Unlock()
+
+	// The connections are closed one by one; release each callback as it
+	// starts and check that Stop is still waiting.
+	for range n {
+		var i int
+		select {
+		case i = <-started:
+		case <-time.After(time.Second):
+			t.Fatal("OnClose callback did not start")
+		}
+		select {
+		case <-stopped:
+			t.Fatal("Stop returned before OnClose callbacks completed")
+		case <-time.After(10 * time.Millisecond):
+		}
+		release(i)
+	}
+	select {
+	case <-stopped:
+	case <-time.After(time.Second):
+		t.Fatal("Stop did not return after OnClose callbacks completed")
+	}
+	select {
+	case err := <-served:
+		require.NoError(t, err)
+	case <-time.After(time.Second):
+		t.Fatal("Serve did not return")
+	}
+}

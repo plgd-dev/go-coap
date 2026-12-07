@@ -37,7 +37,8 @@ type Server struct {
 	closingConns  map[string]int
 	pendingCloses map[<-chan struct{}]struct{}
 	// serving is the listener of the current (or last) Serve and shuttingDown
-	// is set from the start of Serve's teardown until the next Serve starts.
+	// is set when Stop or Serve's teardown detaches the connections, until the
+	// next Serve starts.
 	// Together with a canceled server context they stop getOrCreateConn from
 	// admitting connections that no shutdown would wait for.
 	serving                *coapNet.UDPConn
@@ -277,11 +278,6 @@ func (s *Server) Serve(l *coapNet.UDPConn) error {
 	}
 
 	defer func() {
-		s.connsMutex.Lock()
-		// Stays set after Serve returns, so a NewConn that obtained this
-		// listener before the teardown cannot create a connection afterwards.
-		s.shuttingDown = true
-		s.connsMutex.Unlock()
 		s.closeSessions()
 		s.waitForPendingCloses()
 		s.doneCancel()
@@ -400,44 +396,67 @@ func (s *Server) getListenerLocalAddr(l *coapNet.UDPConn) (*net.UDPAddr, error) 
 }
 
 // Stop stops server without wait of ends Serve function. It closes the
-// connections still registered with the server and waits for their OnClose
-// callbacks. Connections that were already removed from the server when Stop
-// takes its snapshot (for example detached first by a concurrent Serve
-// shutdown, or already being closed after expiring) are not waited for; Serve
+// connections registered with the server when it is called and waits for their
+// OnClose callbacks. Connections that were already removed from the server
+// (whose close had already started, for example after expiring, or that a
+// concurrent Stop or Serve shutdown detached first) are not waited for; Serve
 // returns only after every OnClose callback that has started has finished.
 // Once Stop is called no new connection is admitted.
 // Stop may be called from an OnClose callback.
 func (s *Server) Stop() {
-	s.cancel()
+	// Take the snapshot before waking Serve: otherwise Serve's teardown could
+	// detach the connections first and Stop would not wait for them.
+	conns, finish := s.detachSessions(true)
 	l := s.getListener()
 	if l != nil {
 		if errC := l.Close(); errC != nil {
 			s.cfg.Errors(fmt.Errorf("cannot close listener: %w", errC))
 		}
 	}
-	s.closeSessions()
+	s.closeDetachedSessions(conns, finish)
 }
 
 func (s *Server) closeSessions() {
+	s.closeDetachedSessions(s.detachSessions(false))
+}
+
+// detachSessions unpublishes all connections and stops admitting new ones
+// (until the next Serve starts; this also covers a NewConn that obtained the
+// listener before Serve's teardown). The detached connections are registered
+// as pending in the same critical section, so a concurrent
+// waitForPendingCloses (Serve) cannot observe neither the connections nor
+// their closes and return early. The returned finish must be called once the
+// connections are closed. With stop set it also cancels the server context in
+// the same critical section, so a Serve starting concurrently (which resets
+// shuttingDown) still cannot admit a connection after Stop was called.
+func (s *Server) detachSessions(stop bool) (map[string]*client.Conn, func()) {
 	s.connsMutex.Lock()
+	defer s.connsMutex.Unlock()
+	if stop {
+		// cancel only closes channels; AfterFunc callbacks run in their own
+		// goroutines, so this is safe under connsMutex.
+		s.cancel()
+	}
+	s.shuttingDown = true
 	conns := s.conns
 	s.conns = make(map[string]*client.Conn)
 	if len(conns) == 0 {
-		s.connsMutex.Unlock()
-		return
+		return nil, func() {
+			// nothing was registered as pending
+		}
 	}
-	// Register the detached connections as pending in the same critical section
-	// that unpublishes them, so a concurrent waitForPendingCloses (Serve) cannot
-	// observe neither the connections nor their closes and return early.
 	detached := make(chan struct{})
 	s.pendingCloses[detached] = struct{}{}
-	s.connsMutex.Unlock()
-	defer func() {
+	return conns, func() {
 		s.connsMutex.Lock()
 		delete(s.pendingCloses, detached)
 		s.connsMutex.Unlock()
 		close(detached)
-	}()
+	}
+}
+
+func (s *Server) closeDetachedSessions(conns map[string]*client.Conn, finish func()) {
+	defer finish()
 	for _, cc := range conns {
 		s.closeConnection(cc)
 		if closeFn := getClose(cc); closeFn != nil {
@@ -648,7 +667,7 @@ func (s *Server) getOrCreateConn(udpConn *coapNet.UDPConn, raddr, laddr *net.UDP
 	if cc != nil {
 		return cc, false, nil
 	}
-	// Checked under connsMutex, which closeSessions holds while it detaches the
+	// Checked under connsMutex, which detachSessions holds while it detaches the
 	// connections: a connection is either in that snapshot or never created.
 	if s.shuttingDown || s.ctx.Err() != nil || (s.serving != nil && udpConn != s.serving) {
 		return nil, false, errServerShuttingDown
