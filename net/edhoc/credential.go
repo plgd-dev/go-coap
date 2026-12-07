@@ -187,6 +187,36 @@ func (id IDCred) single(label int64) (*cbor.Decoder, bool) {
 	return d, true
 }
 
+// appendCompact appends the ID_CRED field as it appears in PLAINTEXT_2 and
+// PLAINTEXT_3: just the kid when the map holds a single kid (RFC 9528,
+// Section 3.5.3.2), otherwise the map.
+func (id IDCred) appendCompact(b []byte) []byte {
+	if kid, ok := id.KeyID(); ok {
+		return cbor.AppendID(b, kid)
+	}
+	return append(b, id.raw...)
+}
+
+// readIDCred reads an ID_CRED field from a plaintext.
+func readIDCred(d *cbor.Decoder) (IDCred, error) {
+	if m, _ := d.Major(); m == 5 {
+		raw, err := d.RawHeaderMap()
+		if err != nil {
+			return IDCred{}, err
+		}
+		id := IDCred{raw: string(raw)}
+		if _, ok := id.KeyID(); ok {
+			return IDCred{}, cbor.ErrNotDeterministic
+		}
+		return id, nil
+	}
+	kid, err := d.ID()
+	if err != nil {
+		return IDCred{}, err
+	}
+	return KeyID(kid), nil
+}
+
 // A Credential is an authentication credential, CRED_I or CRED_R (RFC 9528,
 // Section 3.5.2).
 type Credential struct {

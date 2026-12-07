@@ -97,11 +97,11 @@ func TestNewX509MatchesTrace1(t *testing.T) {
 func TestNewCCSMatchesTrace2(t *testing.T) {
 	tr := trace2(t)
 	for _, side := range []struct {
-		sk, cred, subject string
-		kid               byte
+		sk, cred, idCred, subject string
+		kid                       byte
 	}{
-		{"SK_R (Raw Value)", "CRED_R (CBOR Data Item)", "example.edu", 0x32},
-		{"SK_I (Raw Value)", "CRED_I (CBOR Data Item)", "42-50-31-FF-EF-37-32-39", 0x2b},
+		{"SK_R (Raw Value)", "CRED_R (CBOR Data Item)", "ID_CRED_R (CBOR Data Item)", "example.edu", 0x32},
+		{"SK_I (Raw Value)", "CRED_I (CBOR Data Item)", "ID_CRED_I (CBOR Data Item)", "42-50-31-FF-EF-37-32-39", 0x2b},
 	} {
 		k, err := ecdh.P256().NewPrivateKey(tr(side.sk))
 		if err != nil {
@@ -109,6 +109,7 @@ func TestNewCCSMatchesTrace2(t *testing.T) {
 		}
 		c, err := NewCCS(side.subject, []byte{side.kid}, k.PublicKey())
 		check(t, side.cred, c.Raw, err, tr(side.cred))
+		check(t, side.idCred, c.ID.Bytes(), nil, tr(side.idCred))
 		parsed, err := ParseCCS(c.Raw)
 		if err != nil {
 			t.Fatal(err)
@@ -235,7 +236,7 @@ func TestIDCredByValue(t *testing.T) {
 	} {
 		id, err := ParseIDCred(unhex(t, raw))
 		if err != nil {
-			continue
+			t.Fatalf("ParseIDCred(%s): %v", raw, err)
 		}
 		if _, ok := id.X5Chain(); ok {
 			t.Errorf("X5Chain accepted %s", raw)
@@ -244,6 +245,48 @@ func TestIDCredByValue(t *testing.T) {
 			t.Errorf("KCCS accepted %s", raw)
 		}
 	}
+}
+
+func TestReadIDCred(t *testing.T) {
+	for _, tc := range []struct {
+		raw     string
+		want    IDCred
+		wantErr error
+	}{
+		{"32", KeyID([]byte{0x32}), nil},
+		{"4118", KeyID([]byte{0x18}), nil},
+		{"a118214230 01", X5Chain([]byte{0x30, 0x01}), nil},
+		// A map holding only a kid must be sent as the bare kid (RFC 9528,
+		// Section 3.5.3.2).
+		{"a1044132", IDCred{}, cbor.ErrNotDeterministic},
+		// A one-byte kid that is a CBOR integer must be sent as that integer
+		// (RFC 9528, Section 3.3.2).
+		{"4132", IDCred{}, cbor.ErrNotDeterministic},
+	} {
+		got, err := readIDCred(cbor.NewDecoder(unhex(t, tc.raw)))
+		if !errors.Is(err, tc.wantErr) {
+			t.Fatalf("readIDCred(%s) error = %v, want %v", tc.raw, err, tc.wantErr)
+		}
+		if err == nil && !got.Equal(tc.want) {
+			t.Fatalf("readIDCred(%s) = %x, want %x", tc.raw, got.Bytes(), tc.want.Bytes())
+		}
+	}
+}
+
+func FuzzReadIDCred(f *testing.F) {
+	f.Add([]byte{0x32})
+	f.Add([]byte{0x41, 0x18})
+	f.Add([]byte{0xa1, 0x22, 0x82, 0x2e, 0x48, 1, 2, 3, 4, 5, 6, 7, 8})
+	f.Fuzz(func(t *testing.T, data []byte) {
+		id, err := readIDCred(cbor.NewDecoder(data))
+		if err != nil {
+			return
+		}
+		again, err := readIDCred(cbor.NewDecoder(id.appendCompact(nil)))
+		if err != nil || !again.Equal(id) {
+			t.Fatalf("ID_CRED %x did not survive a round trip: %v", id.raw, err)
+		}
+	})
 }
 
 func FuzzParseCCS(f *testing.F) {
