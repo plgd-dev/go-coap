@@ -467,6 +467,13 @@ func (o ProcessReceivedMessageOpt[C]) UDPClientApply(cfg *udpClient.Config) {
 	}
 }
 
+// WithProcessReceivedMessageFunc sets the function that dispatches received
+// messages to the handler. A function that hands a message to another goroutine
+// must call the connection's ProcessReceivedMessageWithHandler there: connection
+// shutdown waits for handlers run that way before running OnClose callbacks, and
+// once shutdown has started, ProcessReceivedMessageWithHandler releases the
+// message without calling the handler. Shutdown does not wait for other work
+// that the function starts.
 func WithProcessReceivedMessageFunc[C responsewriter.Client](processReceivedMessageFunc config.ProcessReceivedMessageFunc[C]) ProcessReceivedMessageOpt[C] {
 	return ProcessReceivedMessageOpt[C]{ProcessReceivedMessageFunc: processReceivedMessageFunc}
 }

@@ -2,6 +2,9 @@ package client
 
 import (
 	"context"
+	"runtime"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -189,4 +192,139 @@ func TestReceivedMessageReaderStopAndThenFromHandler(t *testing.T) {
 	var calledSync bool
 	reader.StopAndThen(func() { calledSync = true })
 	require.True(t, calledSync)
+}
+
+// select picks among ready cases at random, so Push must check an already-done
+// context or client before it offers the message to a queue with free capacity.
+func TestReceivedMessageReaderPushRejectsDoneWithFreeQueue(t *testing.T) {
+	cc := newReceivedMessageReaderTestClient()
+	reader := NewReceivedMessageReader(cc, 1)
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	for range 64 {
+		require.False(t, reader.Push(canceled, new(pool.Message)), "Push queued a message with a canceled context")
+	}
+	close(cc.done)
+	for range 64 {
+		require.False(t, reader.Push(context.Background(), new(pool.Message)), "Push queued a message for a closed client")
+	}
+	reader.StopAndWait()
+	select {
+	case req := <-cc.started:
+		t.Fatalf("message %p was dispatched", req)
+	case req := <-cc.released:
+		t.Fatalf("message %p was queued", req)
+	default:
+	}
+}
+
+// StopAndWait waits for a handler run by RunHandler outside the reader loop,
+// and RunHandler does not call f once dispatch has stopped.
+func TestReceivedMessageReaderStopAndWaitWaitsForRunHandler(t *testing.T) {
+	cc := newReceivedMessageReaderTestClient()
+	reader := NewReceivedMessageReader(cc, 1)
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	ran := make(chan bool, 1)
+	go func() {
+		ran <- reader.RunHandler(func() {
+			close(entered)
+			<-release
+		})
+	}()
+	<-entered
+	stopped := make(chan struct{})
+	go func() {
+		reader.StopAndWait()
+		close(stopped)
+	}()
+	<-reader.private.stopping
+	select {
+	case <-stopped:
+		t.Fatal("StopAndWait returned while a handler run by RunHandler was active")
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(release)
+	select {
+	case <-stopped:
+	case <-time.After(time.Second):
+		t.Fatal("StopAndWait did not return after the handler finished")
+	}
+	require.True(t, <-ran)
+	require.False(t, reader.RunHandler(func() { t.Error("RunHandler called f after dispatch stopped") }))
+}
+
+// StopAndThen called from a handler run by RunHandler must not block, and its
+// callback must run only after that handler returns.
+func TestReceivedMessageReaderStopAndThenFromRunHandler(t *testing.T) {
+	cc := newReceivedMessageReaderTestClient()
+	reader := NewReceivedMessageReader(cc, 1)
+	called := make(chan struct{})
+	stopReturned := make(chan struct{})
+	release := make(chan struct{})
+	ran := make(chan bool, 1)
+	go func() {
+		ran <- reader.RunHandler(func() {
+			reader.StopAndThen(func() { close(called) })
+			close(stopReturned)
+			<-release
+		})
+	}()
+	select {
+	case <-stopReturned:
+	case <-time.After(time.Second):
+		t.Fatal("StopAndThen blocked in a handler run by RunHandler")
+	}
+	select {
+	case <-called:
+		t.Fatal("StopAndThen callback ran before the handler returned")
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(release)
+	select {
+	case <-called:
+	case <-time.After(time.Second):
+		t.Fatal("StopAndThen callback was not called after the handler returned")
+	}
+	require.True(t, <-ran)
+}
+
+// A handler run by RunHandler concurrently with StopAndWait either returns
+// before StopAndWait returns or is not called at all.
+func TestReceivedMessageReaderRunHandlerRacingStop(t *testing.T) {
+	for range 50 {
+		cc := newReceivedMessageReaderTestClient()
+		reader := NewReceivedMessageReader(cc, 1)
+		var stopped atomic.Bool
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+		for range 4 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				handler := func() {
+					if stopped.Load() {
+						t.Error("handler started after StopAndWait returned")
+					}
+					runtime.Gosched()
+					if stopped.Load() {
+						t.Error("handler still ran after StopAndWait returned")
+					}
+				}
+				// Bound the calls made after StopAndWait returned, so a RunHandler
+				// that ignores stop fails the test instead of spinning.
+				for late := 0; late < 10 && reader.RunHandler(handler); {
+					if stopped.Load() {
+						late++
+					}
+				}
+			}()
+		}
+		close(start)
+		runtime.Gosched()
+		reader.StopAndWait()
+		stopped.Store(true)
+		wg.Wait()
+	}
 }

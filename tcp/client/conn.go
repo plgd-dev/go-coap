@@ -950,7 +950,23 @@ func (cc *Conn) CancelObservation(token message.Token) {
 	cc.oscoreMu.Unlock()
 }
 
+// ProcessReceivedMessageWithHandler calls handler for req and writes the
+// response. Once received message processing has stopped, it releases req
+// without calling handler; otherwise connection shutdown waits for it to return
+// before running OnClose callbacks, also when it runs in another goroutine than
+// the reader loop. A processor set by WithProcessReceivedMessageFunc that hands
+// messages to other goroutines must run their handlers through it.
 func (cc *Conn) ProcessReceivedMessageWithHandler(req *pool.Message, handler HandlerFunc) {
+	if cc.receivedMessageReader == nil {
+		cc.processReceivedMessageWithHandler(req, handler)
+		return
+	}
+	if !cc.receivedMessageReader.RunHandler(func() { cc.processReceivedMessageWithHandler(req, handler) }) {
+		cc.session.messagePool.ReleaseMessage(req)
+	}
+}
+
+func (cc *Conn) processReceivedMessageWithHandler(req *pool.Message, handler HandlerFunc) {
 	generation := req.Generation()
 	reqIsRequest := codes.IsRequestClassCode(req.Code())
 	requestObserve, requestObserveErr := req.Observe()

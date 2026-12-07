@@ -500,3 +500,133 @@ func (s *qObserveLifecycleMonitor) response(_ *client.Conn, response *pool.Messa
 	}
 	return false, nil
 }
+
+// Q-Block Observe callbacks run outside the reader loop: the first response of
+// a Q-Block FETCH Observe in the DoObserve caller and later notifications in
+// the observation goroutine. OnClose callbacks must run only after such a
+// callback returns.
+func TestQBlockObserveCallbackReturnsBeforeOnClose(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		sequence uint32
+	}{
+		{name: "initial-response", sequence: 10},
+		{name: "notification", sequence: 11},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testQBlockObserveCallbackReturnsBeforeOnClose(t, tc.sequence)
+		})
+	}
+}
+
+func testQBlockObserveCallbackReturnsBeforeOnClose(t *testing.T, blockedSequence uint32) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	requestBody := bytes.Repeat([]byte{1, 2, 3}, 901)
+	updatedBody := bytes.Repeat([]byte{7, 8, 9}, 801)
+	notifications := make(chan func() error, 1)
+	router := mux.NewRouter()
+	require.NoError(t, router.Handle("/fetch-observe", mux.HandlerFunc(func(w mux.ResponseWriter, r *mux.Message) {
+		if observe, err := r.Observe(); err != nil || r.Code() != codes.FETCH || observe != 0 {
+			return
+		}
+		if err := w.SetResponse(codes.Content, message.AppOctets, bytes.NewReader([]byte("initial"))); err != nil {
+			t.Errorf("cannot set response: %v", err)
+			return
+		}
+		w.Message().SetObserve(10)
+		token := bytes.Clone(r.Token())
+		serverConn := w.Conn()
+		notifications <- func() error {
+			response := serverConn.AcquireMessage(ctx)
+			defer serverConn.ReleaseMessage(response)
+			response.SetCode(codes.Content)
+			response.SetToken(token)
+			response.SetObserve(11)
+			response.SetContentFormat(message.AppOctets)
+			response.SetBody(bytes.NewReader(updatedBody))
+			return serverConn.WriteMessage(response)
+		}
+	})))
+	uri := startQObserveEndpoint(t, false, router, func(*client.Conn, *pool.Message) (bool, error) {
+		return false, nil
+	})
+	cc := qDialWithOptions(t, strings.TrimPrefix(uri, "coap://"), false, options.WithQBlockwise(options.QBlockwiseOnly),
+		options.WithBlockwise(true, blockwise.SZX128, time.Second))
+	callbackDone := make(chan struct{})
+	onClose := make(chan struct{})
+	cc.AddOnClose(func() {
+		select {
+		case <-callbackDone:
+		default:
+			t.Error("OnClose ran before the Observe callback returned")
+		}
+		close(onClose)
+	})
+
+	req := cc.AcquireMessage(ctx)
+	req.SetCode(codes.FETCH)
+	req.SetType(message.Confirmable)
+	req.SetToken([]byte("fetchobs"))
+	require.NoError(t, req.SetPath("/fetch-observe"))
+	req.SetObserve(0)
+	req.SetContentFormat(message.AppOctets)
+	req.SetBody(bytes.NewReader(requestBody))
+	blocked := make(chan struct{})
+	release := make(chan struct{})
+	initial := make(chan struct{})
+	observed := make(chan error, 1)
+	go func() {
+		defer cc.ReleaseMessage(req)
+		_, err := cc.DoObserve(req, func(response *pool.Message) {
+			sequence, _ := response.Observe()
+			switch sequence {
+			case blockedSequence:
+				close(blocked)
+				<-release
+				close(callbackDone)
+			case 10:
+				close(initial)
+			}
+		})
+		observed <- err
+	}()
+	if blockedSequence != 10 {
+		select {
+		case <-initial:
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+		require.NoError(t, <-observed)
+		select {
+		case notify := <-notifications:
+			require.NoError(t, notify())
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+	}
+	select {
+	case <-blocked:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	require.NoError(t, cc.Close())
+	select {
+	case <-onClose:
+		t.Fatal("OnClose ran before the Observe callback returned")
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(release)
+	select {
+	case <-onClose:
+	case <-ctx.Done():
+		t.Fatal("OnClose was not called after the Observe callback returned")
+	}
+	if blockedSequence == 10 {
+		// The connection closed while DoObserve was delivering the response,
+		// so it may report either outcome.
+		if err := <-observed; err != nil {
+			t.Logf("DoObserve: %v", err)
+		}
+	}
+}

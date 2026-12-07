@@ -666,6 +666,9 @@ func processReceivedMessage(req *pool.Message, cc *Conn, handler config.HandlerF
 // ProcessReceivedMessage tracks in-flight duplicates until the configured
 // processor returns. Processors dispatching asynchronous work must either wait
 // for completion before returning or manage subsequent deduplication themselves.
+// They must also run the handler through ProcessReceivedMessageWithHandler, so
+// that connection shutdown waits for it before running OnClose callbacks;
+// shutdown does not wait for other work that a processor starts.
 func (cc *Conn) ProcessReceivedMessage(req *pool.Message) {
 	mid, sequence := req.MessageID(), req.Sequence()
 	defer cc.deletePendingMessage(mid, sequence)
@@ -673,7 +676,9 @@ func (cc *Conn) ProcessReceivedMessage(req *pool.Message) {
 }
 
 // StopReceivedMessageProcessing stops dispatching received messages and waits
-// for any active handler to return.
+// for any active handler to return. Active handlers include handlers run by
+// ProcessReceivedMessageWithHandler from another goroutine, Observe
+// notification callbacks and callbacks registered with responsewriter.AfterWrite.
 func (cc *Conn) StopReceivedMessageProcessing() {
 	if cc.receivedMessageReader != nil {
 		cc.receivedMessageReader.StopAndWait()
@@ -681,14 +686,27 @@ func (cc *Conn) StopReceivedMessageProcessing() {
 }
 
 // StopReceivedMessageProcessingAndThen stops dispatching received messages and
-// calls f once active handlers have returned. It does not block while a handler
-// is active, so it may be called from a handler.
+// calls f once active handlers (see StopReceivedMessageProcessing) have
+// returned. It does not block while a handler is active, so it may be called
+// from a handler.
 func (cc *Conn) StopReceivedMessageProcessingAndThen(f func()) {
 	if cc.receivedMessageReader == nil {
 		f()
 		return
 	}
 	cc.receivedMessageReader.StopAndThen(f)
+}
+
+// runReceivedMessageHandler calls f, unless received message processing has
+// stopped, and reports whether it called f. Received message processing
+// stops before OnClose callbacks run and waits for f, so f does not run
+// concurrently with them.
+func (cc *Conn) runReceivedMessageHandler(f func()) bool {
+	if cc.receivedMessageReader == nil {
+		f()
+		return true
+	}
+	return cc.receivedMessageReader.RunHandler(f)
 }
 
 func (cc *Conn) Session() Session {
@@ -1311,7 +1329,11 @@ func (cc *Conn) writeQBlockFetchObserve(req *pool.Message) (bool, error) {
 		return true, err
 	}
 	defer cc.ReleaseMessage(response)
-	if !cc.observationHandler.HandleNotification(response) {
+	var active bool
+	if !cc.runReceivedMessageHandler(func() { active = cc.observationHandler.HandleNotification(response) }) {
+		return true, fmt.Errorf("cannot handle Q-Block FETCH Observe response: %w", net.ErrClosed)
+	}
+	if !active {
 		return true, errors.New("Q-Block FETCH Observe response has no active observation")
 	}
 	return true, nil
@@ -2090,7 +2112,17 @@ func (cc *Conn) protectRequestResponseOrFallback(requestContext context.Context,
 	return true
 }
 
+// ProcessReceivedMessageWithHandler calls handler for req and writes the
+// response. Once received message processing has stopped, it releases req
+// without calling handler; otherwise StopReceivedMessageProcessing waits for it
+// to return, also when it runs in another goroutine than the reader loop.
 func (cc *Conn) ProcessReceivedMessageWithHandler(req *pool.Message, handler config.HandlerFunc[*Conn]) {
+	if !cc.runReceivedMessageHandler(func() { cc.processReceivedMessageWithHandler(req, handler) }) {
+		cc.ReleaseMessage(req)
+	}
+}
+
+func (cc *Conn) processReceivedMessageWithHandler(req *pool.Message, handler config.HandlerFunc[*Conn]) {
 	generation := req.Generation()
 	reqCode := req.Code()
 	reqType, reqMessageID := req.Type(), req.MessageID()
@@ -2219,7 +2251,8 @@ func (cc *Conn) writeHandlerResponseForCode(reqCode codes.Code, response *pool.M
 				cc.errors(fmt.Errorf("cannot write Block2 continuation request: %w", err))
 				return
 			}
-			afterWrite()
+			// The handler has returned, so track the post-write callbacks on their own.
+			cc.runReceivedMessageHandler(afterWrite)
 		}()
 		return nil
 	}

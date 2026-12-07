@@ -29,6 +29,7 @@ type ReceivedMessageReader[C ReceivedMessageReaderClient] struct {
 		activeHandlers  stdatomic.Int32
 		loops           sync.WaitGroup
 		pushers         sync.WaitGroup
+		handlers        sync.WaitGroup
 	}
 }
 
@@ -47,6 +48,7 @@ func NewReceivedMessageReader[C ReceivedMessageReaderClient](cc C, queueSize int
 			activeHandlers  stdatomic.Int32
 			loops           sync.WaitGroup
 			pushers         sync.WaitGroup
+			handlers        sync.WaitGroup
 		}{
 			loopDone:        make(chan struct{}),
 			readingMessages: atomic.NewBool(true),
@@ -65,9 +67,20 @@ func (r *ReceivedMessageReader[C]) C() chan<- *pool.Message {
 	return r.queue
 }
 
-// Push queues a received message unless shutdown has started or ctx is done.
-// It returns false when the message was not queued; the caller keeps ownership of it then.
+// Push queues a received message unless shutdown has started, ctx is done or
+// the client is closed. It returns false when the message was not queued; the
+// caller keeps ownership of it then.
 func (r *ReceivedMessageReader[C]) Push(ctx context.Context, req *pool.Message) bool {
+	// select chooses among ready cases at random, so a free queue slot must not
+	// win over a context or client that is already done.
+	if ctx.Err() != nil {
+		return false
+	}
+	select {
+	case <-r.cc.Done():
+		return false
+	default:
+	}
 	r.private.mutex.Lock()
 	if r.private.stopped {
 		r.private.mutex.Unlock()
@@ -157,9 +170,31 @@ func (r *ReceivedMessageReader[C]) TryToReplaceLoop() {
 	go r.loop(loopDone, readingMessages)
 }
 
+// RunHandler calls f, unless message dispatch has stopped, and reports whether
+// it called f. Use it for handlers and callbacks that run for received messages
+// outside the reader loop: f counts as an active handler, so StopAndWait and
+// StopAndThen wait for it to return, and StopAndThen may be called from f.
+func (r *ReceivedMessageReader[C]) RunHandler(f func()) bool {
+	r.private.mutex.Lock()
+	if r.private.stopped {
+		r.private.mutex.Unlock()
+		return false
+	}
+	r.private.activeHandlers.Add(1)
+	r.private.handlers.Add(1)
+	r.private.mutex.Unlock()
+	defer func() {
+		r.private.activeHandlers.Add(-1)
+		r.private.handlers.Done()
+	}()
+	f()
+	return true
+}
+
 // stop stops message dispatch. It returns a channel that is closed once every
-// active handler has returned and queued messages have been released, and
-// reports whether a handler was active when dispatch stopped.
+// active handler, including those run by RunHandler, has returned and queued
+// messages have been released, and reports whether a handler was active when
+// dispatch stopped.
 func (r *ReceivedMessageReader[C]) stop() (<-chan struct{}, bool) {
 	r.private.mutex.Lock()
 	defer r.private.mutex.Unlock()
@@ -175,6 +210,7 @@ func (r *ReceivedMessageReader[C]) drain() {
 	defer close(r.private.drained)
 	r.private.pushers.Wait()
 	r.private.loops.Wait()
+	r.private.handlers.Wait()
 	for {
 		select {
 		case req := <-r.queue:
@@ -185,18 +221,19 @@ func (r *ReceivedMessageReader[C]) drain() {
 	}
 }
 
-// StopAndWait stops message dispatch, waits for active handlers to return,
-// and releases messages that were queued but not yet processed.
-// It must not be called from a handler.
+// StopAndWait stops message dispatch, waits for active handlers, including
+// those run by RunHandler, to return, and releases messages that were queued
+// but not yet processed. It must not be called from a handler.
 func (r *ReceivedMessageReader[C]) StopAndWait() {
 	drained, _ := r.stop()
 	<-drained
 }
 
-// StopAndThen stops message dispatch and calls f once active handlers have
-// returned and queued messages have been released. When no handler is active,
-// f is called before StopAndThen returns; otherwise it is called from a new
-// goroutine, so StopAndThen may be called from a handler.
+// StopAndThen stops message dispatch and calls f once active handlers,
+// including those run by RunHandler, have returned and queued messages have
+// been released. When no handler is active, f is called before StopAndThen
+// returns; otherwise it is called from a new goroutine, so StopAndThen may be
+// called from a handler.
 func (r *ReceivedMessageReader[C]) StopAndThen(f func()) {
 	drained, active := r.stop()
 	if !active {

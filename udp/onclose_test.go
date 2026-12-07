@@ -14,6 +14,7 @@ import (
 	coapNet "github.com/plgd-dev/go-coap/v3/net"
 	"github.com/plgd-dev/go-coap/v3/net/responsewriter"
 	"github.com/plgd-dev/go-coap/v3/options"
+	"github.com/plgd-dev/go-coap/v3/options/config"
 	"github.com/plgd-dev/go-coap/v3/udp"
 	"github.com/plgd-dev/go-coap/v3/udp/client"
 	"github.com/plgd-dev/go-coap/v3/udp/coder"
@@ -290,4 +291,113 @@ func TestServerServeWaitsForOnCloseDeferredByHandler(t *testing.T) {
 		t.Fatal("Serve did not return after the handler returned")
 	}
 	require.True(t, onCloseRan.Load())
+}
+
+// A handler that a custom processor runs from another goroutine through
+// ProcessReceivedMessageWithHandler must return before OnClose callbacks run.
+func TestServerOnCloseWaitsForAsyncProcessedHandler(t *testing.T) {
+	listener, err := coapNet.NewListenUDP("udp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer func() { _ = listener.Close() }()
+	handlerStarted := make(chan *client.Conn, 1)
+	releaseHandler := make(chan struct{})
+	handlerDone := make(chan struct{})
+	onClose := make(chan struct{})
+	server := udp.NewServer(
+		options.WithProcessReceivedMessageFunc(func(req *pool.Message, cc *client.Conn, handler config.HandlerFunc[*client.Conn]) {
+			go cc.ProcessReceivedMessageWithHandler(req, handler)
+		}),
+		options.WithHandlerFunc(func(w *responsewriter.ResponseWriter[*client.Conn], _ *pool.Message) {
+			defer close(handlerDone)
+			w.Conn().AddOnClose(func() {
+				select {
+				case <-handlerDone:
+				default:
+					t.Error("OnClose ran before the asynchronously dispatched handler finished")
+				}
+				close(onClose)
+			})
+			handlerStarted <- w.Conn()
+			<-releaseHandler
+		}),
+	)
+	serverDone := make(chan error, 1)
+	go func() { serverDone <- server.Serve(listener) }()
+	defer func() {
+		server.Stop()
+		require.NoError(t, <-serverDone)
+	}()
+
+	conn, err := net.Dial("udp4", listener.LocalAddr().String())
+	require.NoError(t, err)
+	defer conn.Close()
+	_, err = conn.Write(marshalNonGET(t, 1))
+	require.NoError(t, err)
+	var cc *client.Conn
+	select {
+	case cc = <-handlerStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("handler did not start")
+	}
+	require.NoError(t, cc.Close())
+	select {
+	case <-onClose:
+		t.Fatal("OnClose ran before the asynchronously dispatched handler finished")
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(releaseHandler)
+	select {
+	case <-onClose:
+	case <-time.After(5 * time.Second):
+		t.Fatal("OnClose was not called after the handler finished")
+	}
+}
+
+// Once OnClose callbacks have run, a custom processor that dispatches a held
+// message through ProcessReceivedMessageWithHandler must not reach the handler.
+func TestServerAsyncProcessorDoesNotRunHandlerAfterOnClose(t *testing.T) {
+	listener, err := coapNet.NewListenUDP("udp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer func() { _ = listener.Close() }()
+	held := make(chan *client.Conn, 1)
+	dispatched := make(chan struct{})
+	server := udp.NewServer(
+		options.WithProcessReceivedMessageFunc(func(req *pool.Message, cc *client.Conn, handler config.HandlerFunc[*client.Conn]) {
+			onClose := make(chan struct{})
+			cc.AddOnClose(func() { close(onClose) })
+			go func() {
+				<-onClose
+				cc.ProcessReceivedMessageWithHandler(req, handler)
+				close(dispatched)
+			}()
+			held <- cc
+		}),
+		options.WithHandlerFunc(func(*responsewriter.ResponseWriter[*client.Conn], *pool.Message) {
+			t.Error("handler ran after the OnClose callbacks of its connection")
+		}),
+	)
+	serverDone := make(chan error, 1)
+	go func() { serverDone <- server.Serve(listener) }()
+	defer func() {
+		server.Stop()
+		require.NoError(t, <-serverDone)
+	}()
+
+	conn, err := net.Dial("udp4", listener.LocalAddr().String())
+	require.NoError(t, err)
+	defer conn.Close()
+	_, err = conn.Write(marshalNonGET(t, 1))
+	require.NoError(t, err)
+	var cc *client.Conn
+	select {
+	case cc = <-held:
+	case <-time.After(5 * time.Second):
+		t.Fatal("processor did not receive the message")
+	}
+	require.NoError(t, cc.Close())
+	select {
+	case <-dispatched:
+	case <-time.After(5 * time.Second):
+		t.Fatal("held message was not dispatched after OnClose")
+	}
 }
