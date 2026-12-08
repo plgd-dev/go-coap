@@ -59,6 +59,14 @@ func connInvariantsErr(s *Server, limit int) error {
 	return nil
 }
 
+// openPeerCount returns the open connections of the peer at raddr, read under
+// connsMutex, which it releases before the caller asserts on the count.
+func openPeerCount(s *Server, raddr *net.UDPAddr) int {
+	s.connsMutex.Lock()
+	defer s.connsMutex.Unlock()
+	return s.openPeers[getEndpointKey(raddr)]
+}
+
 func testPeerAddr(i int) *net.UDPAddr {
 	return &net.UDPAddr{IP: net.IPv4(127, 0, byte(i>>8), byte(i)), Port: 10000 + i}
 }
@@ -327,9 +335,7 @@ func TestServerMaxConnectionsCountsConnectionsPerLocalAddress(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, created)
 	require.NotSame(t, first, second)
-	s.connsMutex.Lock()
-	require.Equal(t, 2, s.openPeers[getEndpointKey(remote)])
-	s.connsMutex.Unlock()
+	require.Equal(t, 2, openPeerCount(s, remote))
 
 	// Both slots are taken by the one peer.
 	_, _, err = s.getConn(listener, remote, local(3), true)
@@ -339,9 +345,7 @@ func TestServerMaxConnectionsCountsConnectionsPerLocalAddress(t *testing.T) {
 
 	// Closing one frees one slot and moves one count to closing.
 	<-getClose(first)()
-	s.connsMutex.Lock()
-	require.Equal(t, 1, s.openPeers[getEndpointKey(remote)])
-	s.connsMutex.Unlock()
+	require.Equal(t, 1, openPeerCount(s, remote))
 	_, created, err = s.getConn(listener, testPeerAddr(10), local(1), true)
 	require.NoError(t, err)
 	require.True(t, created)
