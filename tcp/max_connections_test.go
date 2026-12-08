@@ -136,3 +136,27 @@ func TestTLSServerMaxConnectionsCountsHandshakedConnections(t *testing.T) {
 		t.Fatal("the waiting TLS client was not served once a slot was freed")
 	}
 }
+
+// Closing the listener ends Serve also while the server is full and calls no
+// Accept.
+func TestServerMaxConnectionsListenerClosedWhileFull(t *testing.T) {
+	listener, err := coapNet.NewTCPListener("tcp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	s := tcp.NewServer(options.WithMaxConnections(1))
+	defer s.Stop()
+	served := make(chan error, 1)
+	go func() { served <- s.Serve(listener) }()
+
+	cc, err := tcp.Dial(listener.Addr().String())
+	require.NoError(t, err)
+	defer cc.Close()
+	require.NoError(t, ping(t, cc, 5*time.Second))
+
+	require.NoError(t, listener.Close())
+	select {
+	case err := <-served:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("Serve did not return after the listener of a full server was closed")
+	}
+}

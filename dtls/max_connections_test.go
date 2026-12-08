@@ -78,3 +78,29 @@ func TestServerMaxConnections(t *testing.T) {
 		t.Fatal("the waiting client was not served once a slot was freed")
 	}
 }
+
+// Closing the listener ends Serve also while the server is full and calls no
+// Accept.
+func TestServerMaxConnectionsListenerClosedWhileFull(t *testing.T) {
+	serverCfg, clientCfg, _, err := createDTLSConfig()
+	require.NoError(t, err)
+	listener, err := coapNet.NewDTLSListener("udp4", "127.0.0.1:0", serverCfg)
+	require.NoError(t, err)
+	s := dtls.NewServer(options.WithMaxConnections(1))
+	defer s.Stop()
+	served := make(chan error, 1)
+	go func() { served <- s.Serve(listener) }()
+
+	cc, err := dtls.Dial(listener.Addr().String(), clientCfg)
+	require.NoError(t, err)
+	defer cc.Close()
+	require.NoError(t, pingWithin(cc, 5*time.Second))
+
+	require.NoError(t, listener.Close())
+	select {
+	case err := <-served:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("Serve did not return after the listener of a full server was closed")
+	}
+}

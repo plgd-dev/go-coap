@@ -17,6 +17,31 @@ type Listener interface {
 	AcceptWithContext(ctx context.Context) (net.Conn, error)
 }
 
+// closeNotifier is a Listener that reports when it has been closed, as the
+// coapNet listeners do. Run, which does not call Accept while the server is
+// full, learns from it that the listener was closed in the meantime.
+type closeNotifier interface {
+	Done() <-chan struct{}
+}
+
+// untilClosed returns a context that also ends when l is closed, if l reports
+// it, and a function that releases it.
+func untilClosed(ctx context.Context, l Listener) (context.Context, context.CancelFunc) {
+	n, ok := l.(closeNotifier)
+	if !ok {
+		return ctx, func() {}
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	go func() {
+		select {
+		case <-n.Done():
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	return ctx, cancel
+}
+
 // Limits bounds the connections Run handles.
 type Limits struct {
 	// MaxPendingHandshakes and HandshakeTimeout bound the handshakes of
@@ -49,15 +74,27 @@ type Config struct {
 // handshake takes a slot only once the handshake has completed, so handshakes,
 // which MaxPendingHandshakes bounds, cannot use up the slots; it is closed if
 // no slot is free by then. Each connection is handled in its own goroutine,
-// which wg counts.
+// which wg counts. If l has a Done method, as the coapNet listeners do, Run also
+// returns when l is closed while it waits for a free slot; otherwise it notices
+// the closure only once a slot is freed and Accept fails.
 func Run(ctx context.Context, l Listener, wg *sync.WaitGroup, cfg Config) {
-	pending := handshake.NewPending(cfg.MaxPendingHandshakes)
-	limit := connlimit.New(cfg.MaxConnections, cfg.Errors)
+	// Waiting for a free slot ends when the listener is closed too, since no
+	// Accept is pending to report it.
+	waitCtx, stopWaiting := untilClosed(ctx, l)
+	defer stopWaiting()
+	state := &loop{
+		ctx:     ctx,
+		waitCtx: waitCtx,
+		wg:      wg,
+		cfg:     cfg,
+		pending: handshake.NewPending(cfg.MaxPendingHandshakes),
+		limit:   connlimit.New(cfg.MaxConnections, cfg.Errors),
+	}
 	for {
 		// While the server is full, accept nothing: new connections wait in
 		// the listener's backlog, which bounds them, instead of being
 		// accepted, handshaken and closed.
-		if !limit.WaitFree(ctx) {
+		if !state.limit.WaitFree(waitCtx) {
 			return
 		}
 		rw, err := l.AcceptWithContext(ctx)
@@ -67,39 +104,56 @@ func Run(ctx context.Context, l Listener, wg *sync.WaitGroup, cfg Config) {
 		if err != nil || rw == nil {
 			continue
 		}
-		// The free slot seen before Accept may have been taken while Accept
-		// was blocked: hold this one connection, not yet handshaken, until a
-		// slot frees up.
-		if !limit.WaitFree(ctx) {
-			_ = rw.Close()
+		if !state.start(rw) {
 			return
 		}
-		h, ok := rw.(handshake.Conn)
-		if !ok {
-			// No handshake: take the slot here, so that the next WaitFree
-			// sees it.
-			if !limit.Acquire(rw) {
-				continue
-			}
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				defer limit.Release()
-				cfg.Serve(rw)
-			}()
-			continue
-		}
-		attempt := pending.Admit(ctx, h)
-		if attempt == nil {
-			_ = rw.Close()
-			return
-		}
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			serve(rw, attempt, limit, cfg)
-		}()
 	}
+}
+
+// loop is the state of Run.
+type loop struct {
+	ctx     context.Context
+	waitCtx context.Context
+	wg      *sync.WaitGroup
+	cfg     Config
+	pending *handshake.Pending
+	limit   *connlimit.Limiter
+}
+
+// start starts handling an accepted connection and reports whether to keep
+// accepting.
+func (l *loop) start(rw net.Conn) bool {
+	// The free slot seen before Accept may have been taken while Accept was
+	// blocked: hold this one connection, not yet handshaken, until a slot
+	// frees up.
+	if !l.limit.WaitFree(l.waitCtx) {
+		_ = rw.Close()
+		return false
+	}
+	h, ok := rw.(handshake.Conn)
+	if !ok {
+		// No handshake: take the slot here, so that the next WaitFree sees it.
+		if l.limit.Acquire(rw) {
+			l.wg.Add(1)
+			go func() {
+				defer l.wg.Done()
+				defer l.limit.Release()
+				l.cfg.Serve(rw)
+			}()
+		}
+		return true
+	}
+	attempt := l.pending.Admit(l.ctx, h)
+	if attempt == nil {
+		_ = rw.Close()
+		return false
+	}
+	l.wg.Add(1)
+	go func() {
+		defer l.wg.Done()
+		serve(rw, attempt, l.limit, l.cfg)
+	}()
+	return true
 }
 
 func serve(rw net.Conn, attempt *handshake.Attempt, limit *connlimit.Limiter, cfg Config) {

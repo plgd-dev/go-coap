@@ -14,6 +14,7 @@ import (
 type DTLSListener struct {
 	listener net.Listener
 	closed   atomic.Bool
+	done     closeSignal
 }
 
 // DTLSAcceptError identifies an accept error returned while the DTLS listener
@@ -109,7 +110,15 @@ func (l *DTLSListener) Close() error {
 	if !l.closed.CompareAndSwap(false, true) {
 		return nil
 	}
+	l.done.fire()
 	return l.listener.Close()
+}
+
+// Done returns a channel that is closed when the listener is closed. A server
+// that stops accepting while it is full watches it, so that it notices that
+// the listener was closed.
+func (l *DTLSListener) Done() <-chan struct{} {
+	return l.done.done()
 }
 
 // Addr represents a network end point address.

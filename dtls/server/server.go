@@ -19,6 +19,13 @@ import (
 )
 
 // Listener defined used by coap
+//
+// While the server is full (MaxConnections), Serve does not call
+// AcceptWithContext. A listener that also has a method
+// Done() <-chan struct{}, closed when the listener is closed, as the coapNet
+// listeners do, lets Serve return when the listener is closed then; with any
+// other listener Serve returns only once a connection frees a slot or Stop is
+// called.
 type Listener interface {
 	Close() error
 	AcceptWithContext(ctx context.Context) (net.Conn, error)
