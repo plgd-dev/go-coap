@@ -1009,3 +1009,50 @@ func TestServerServeClosesAcceptedListenerOnReadError(t *testing.T) {
 	_, err = net.ListenUDP("udp4", refused.LocalAddr().(*net.UDPAddr))
 	require.Error(t, err, "a refused Serve closed its listener")
 }
+
+// A connection's session can shut down from two goroutines: the Run of a
+// connection that owns its socket returning, and the server-side close. The
+// later one must not finish before the OnClose callbacks that the earlier one
+// runs have returned, so the server does not count the close as done while a
+// callback still runs.
+func TestSessionShutdownWaitsForConcurrentCall(t *testing.T) {
+	for range 20 {
+		server := New()
+		listener, err := coapNet.NewListenUDP("udp4", "127.0.0.1:0")
+		require.NoError(t, err)
+		cc, created, err := server.getConn(listener, testPeer(12345), listener.LocalAddr().(*net.UDPAddr), true)
+		require.NoError(t, err)
+		require.True(t, created)
+		session, ok := cc.Session().(*Session)
+		require.True(t, ok)
+		started, release := blockingOnClose(t, cc)
+		// What Run does when it returns. Run itself would block on the shared
+		// listener, which ignores the session context while it reads.
+		ranShutdown := make(chan struct{})
+		go func() {
+			defer close(ranShutdown)
+			session.shutdown(cc.StopReceivedMessageProcessing)
+		}()
+		waitStarted(t, started)
+
+		require.NoError(t, cc.Close())
+		closeDone := getClose(cc)()
+		select {
+		case <-closeDone:
+			t.Fatal("the server-side close finished while an OnClose callback still ran")
+		case <-time.After(10 * time.Millisecond):
+		}
+		require.Equal(t, 1, closingTotal(server))
+		release()
+		for _, done := range []<-chan struct{}{closeDone, ranShutdown} {
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				t.Fatal("a shutdown did not finish")
+			}
+		}
+		require.Zero(t, closingTotal(server))
+		server.Stop()
+		require.NoError(t, listener.Close())
+	}
+}

@@ -22,7 +22,8 @@ import (
 type EventFunc = func()
 
 type Session struct {
-	onClose onclose.Callbacks
+	onClose      onclose.Callbacks
+	shutdownOnce sync.Once
 
 	ctx atomic.Pointer[context.Context]
 
@@ -114,12 +115,18 @@ func (s *Session) AddOnClose(f EventFunc) {
 	s.onClose.Add(f)
 }
 
+// shutdown runs once. Run and the server's close of the connection both call
+// it; the later call waits until the first has finished, so neither returns
+// while OnClose callbacks still run. Callers must not reach it from an OnClose
+// callback or from stopReceivedMessages, which would deadlock.
 func (s *Session) shutdown(stopReceivedMessages func()) {
-	s.doneCancel()
-	if stopReceivedMessages != nil {
-		stopReceivedMessages()
-	}
-	s.onClose.Close()
+	s.shutdownOnce.Do(func() {
+		s.doneCancel()
+		if stopReceivedMessages != nil {
+			stopReceivedMessages()
+		}
+		s.onClose.Close()
+	})
 }
 
 // Close cancels the session and blocks until in-flight writes have drained.
