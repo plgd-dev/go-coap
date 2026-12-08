@@ -60,9 +60,17 @@ completing; large fleets may need a higher limit for simultaneous reconnects.
 ## Server connection limit
 
 DTLS servers serve at most 4,096 connections at once by default.
-`options.WithMaxConnections` changes the limit; zero disables it. A connection
-over the limit is closed as soon as it is accepted, while existing connections
-remain served. A connection takes a slot only once its handshake has completed, so pending handshakes, which `options.WithMaxPendingHandshakes` bounds, cannot use up the slots. Refusals are reported through the error callback with
+`options.WithMaxConnections` changes the limit; zero disables it. Existing
+connections remain served at the limit.
+
+A connection takes a slot only once its handshake has completed, so pending
+handshakes, which `options.WithMaxPendingHandshakes` bounds, cannot use up the
+slots. A connection accepted while the server is full is closed before its
+handshake. Several connections may start their handshakes while a slot is
+free; one that completes its handshake after the slots have been taken is
+closed then.
+
+Refusals are reported through the error callback with
 `ErrMaxConnectionsReached`, at most once per minute.
 
 Deployments that serve more than 4,096 clients at once must raise the limit.

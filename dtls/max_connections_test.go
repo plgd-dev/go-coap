@@ -14,6 +14,26 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// dialAndPingWithin dials addr and pings it. The timeout bounds the handshake
+// as well, which the context of Ping does not: the connection is closed when
+// it expires, and the attempt has ended when dialAndPingWithin returns.
+func dialAndPingWithin[T dtls.DTLSClientConfig](addr string, cfg T, timeout time.Duration) error {
+	cc, err := dtls.Dial(addr, cfg)
+	if err != nil {
+		return err
+	}
+	defer cc.Close()
+	pinged := make(chan error, 1)
+	go func() { pinged <- pingWithin(cc, timeout) }()
+	select {
+	case err = <-pinged:
+		return err
+	case <-time.After(timeout):
+		_ = cc.Close()
+		return <-pinged
+	}
+}
+
 func pingWithin(cc *client.Conn, timeout time.Duration) error {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
@@ -73,11 +93,6 @@ func TestServerMaxConnections(t *testing.T) {
 	// A closed connection frees its slot.
 	require.NoError(t, first.Close())
 	require.Eventually(t, func() bool {
-		cc, dialErr := dtls.Dial(addr, clientCfg)
-		if dialErr != nil {
-			return false
-		}
-		defer cc.Close()
-		return pingWithin(cc, time.Second) == nil
+		return dialAndPingWithin(addr, clientCfg, time.Second) == nil
 	}, 15*time.Second, 10*time.Millisecond)
 }

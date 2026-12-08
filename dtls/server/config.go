@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/plgd-dev/go-coap/v3/internal/acceptloop"
 	"github.com/plgd-dev/go-coap/v3/internal/handshake"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
@@ -97,4 +98,8 @@ type Config struct {
 	// QBlockwiseMode is Disabled by default.
 	QBlockwiseMode   blockwise.QBlockwiseMode
 	QBlockwiseConfig blockwise.QBlockwiseConfig
+}
+
+func (cfg *Config) acceptLimits() acceptloop.Limits {
+	return acceptloop.Limits{MaxPendingHandshakes: cfg.MaxPendingHandshakes, HandshakeTimeout: cfg.HandshakeTimeout, MaxConnections: cfg.MaxConnections}
 }
