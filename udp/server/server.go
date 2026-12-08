@@ -631,6 +631,10 @@ const maxClosingConns = 4096
 // handlers to return or running their OnClose callbacks.
 var ErrClosingConnectionsLimit = errors.New("too many closed connections are still waiting for handlers or running OnClose callbacks")
 
+// ErrMaxConnectionsReached means that no new connection is created because the
+// server holds MaxConnections connections already.
+var ErrMaxConnectionsReached = errors.New("maximum UDP connections reached")
+
 func (s *Server) getConns() []*client.Conn {
 	s.connsMutex.Lock()
 	defer s.connsMutex.Unlock()
@@ -999,7 +1003,9 @@ func (s *Server) getConn(l *coapNet.UDPConn, raddr *net.UDPAddr, laddr *net.UDPA
 	return cc, created, nil
 }
 
-// NewConn creates or gets a connection for the provided remote address.
+// NewConn creates or gets a connection for the provided remote address. A new
+// connection counts against MaxConnections: at the limit NewConn returns
+// ErrMaxConnectionsReached.
 //
 // Optional laddr may be used to pin a concrete local address when the listener is bound to a wildcard address.
 // If laddr is omitted or nil, listener's local address is used.

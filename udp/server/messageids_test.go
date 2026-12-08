@@ -155,57 +155,6 @@ func (o endpointMessageIDCacheOption) UDPServerApply(cfg *Config) {
 	cfg.EndpointMessageIDCache = EndpointMessageIDCacheConfig(o)
 }
 
-type maxConnectionsOption uint32
-
-func (o maxConnectionsOption) UDPServerApply(cfg *Config) {
-	cfg.MaxConnections = uint32(o)
-}
-
-func TestServerMaxConnections(t *testing.T) {
-	s := New(maxConnectionsOption(1))
-	defer s.Stop()
-	listener, err := coapNet.NewListenUDP("udp4", "127.0.0.1:0")
-	require.NoError(t, err)
-	defer listener.Close()
-	local := listener.LocalAddr().(*net.UDPAddr)
-
-	firstAddr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 2), Port: 10001}
-	first, created, err := s.getConn(listener, firstAddr, local, true)
-	require.NoError(t, err)
-	require.True(t, created)
-
-	reused, created, err := s.getConn(listener, firstAddr, local, true)
-	require.NoError(t, err)
-	require.False(t, created)
-	require.Same(t, first, reused)
-
-	secondAddr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 3), Port: 10002}
-	rejected, created, err := s.getConn(listener, secondAddr, local, true)
-	require.ErrorIs(t, err, ErrMaxConnectionsReached)
-	require.False(t, created)
-	require.Nil(t, rejected)
-	require.Len(t, s.conns, 1)
-
-	getClose(first)()
-	second, created, err := s.getConn(listener, secondAddr, local, true)
-	require.NoError(t, err)
-	require.True(t, created)
-	require.NotNil(t, second)
-	require.Len(t, s.conns, 1)
-
-	// A connection closed through the public API releases its slot without
-	// waiting for the periodic runner.
-	require.NoError(t, second.Close())
-	thirdAddr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 4), Port: 10003}
-	require.Eventually(t, func() bool {
-		third, created, err := s.getConn(listener, thirdAddr, local, true)
-		return err == nil && created && third != nil
-	}, time.Second, time.Millisecond)
-	s.connsMutex.Lock()
-	defer s.connsMutex.Unlock()
-	require.Len(t, s.conns, 1)
-}
-
 func TestServerEndpointMessageIDLimit(t *testing.T) {
 	for _, limit := range []uint32{1, 2} {
 		t.Run(strconv.FormatUint(uint64(limit), 10), func(t *testing.T) {

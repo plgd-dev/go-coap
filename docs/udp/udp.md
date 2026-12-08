@@ -5,20 +5,35 @@ See the [simple server](../../examples/simple/server/main.go),
 [multicast examples](../../examples/mcast/). For secure datagrams, see the
 [DTLS guide](../dtls/dtls.md).
 
-## Active peer connections
+## Connection limit
 
-The UDP server limits active peer connections to 4096 by default.
-`options.WithMaxConnections` changes the limit; zero disables it. Once the
-limit is reached, new peers are rejected while existing peers remain served.
-Incoming datagrams from rejected peers are reported through the error handler
-at most once per minute.
+The UDP server holds at most 4096 connections by default.
+`options.WithMaxConnections` changes the limit; zero disables it. At the limit,
+datagrams from peers without a connection are dropped, `Server.NewConn` returns
+`ErrMaxConnectionsReached`, and existing connections remain served. Refusals
+are reported through the error handler with `ErrMaxConnectionsReached`, at most
+once per minute.
 
 ```go
 server := udp.NewServer(options.WithMaxConnections(8192))
 ```
 
-Plain UDP does not authenticate source addresses, so spoofed addresses can
-consume all active peer slots. Keep the limit enabled on exposed servers.
+The limit counts connections, one per remote and local address pair, so a peer
+that reaches a wildcard listener through several local addresses holds several.
+A closed connection frees its slot as soon as its close starts.
+
+Deployments that serve more than 4096 peers at once must raise the limit: from
+this version on, a server at the limit drops new peers instead of growing.
+
+Plain UDP does not authenticate source addresses. The limit bounds the memory
+that spoofed addresses can take, but they can still occupy every slot: each
+slot stays taken until its connection is closed by the inactivity monitor
+(16 seconds by default), so about `limit / 16` datagrams per second from
+spoofed addresses keep a default server full and new peers out. A server
+exposed to such traffic should size the limit to the peers it expects, close
+idle connections sooner with `options.WithInactivityMonitor`, and make sure the
+inactivity callback of a custom monitor or keepalive closes the connection: a
+callback that only logs leaves the connection, and its slot, in place.
 
 ## Server message IDs
 

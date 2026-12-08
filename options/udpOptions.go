@@ -107,9 +107,11 @@ func (o MaxConnectionsOpt) UDPServerApply(cfg *udpServer.Config) {
 	cfg.MaxConnections = o.maxConnections
 }
 
-// WithMaxConnections limits active UDP peer connections (default: 4096).
-// Zero disables the limit. New peers are rejected when the limit is reached;
-// existing peers continue to be served.
+// WithMaxConnections limits the connections a UDP server holds (default: 4096).
+// Zero disables the limit. At the limit, datagrams from peers without a
+// connection are dropped and NewConn returns ErrMaxConnectionsReached; existing
+// connections continue to be served. See udpServer.Config.MaxConnections for
+// what counts.
 func WithMaxConnections(maxConnections uint32) MaxConnectionsOpt {
 	return MaxConnectionsOpt{maxConnections: maxConnections}
 }
