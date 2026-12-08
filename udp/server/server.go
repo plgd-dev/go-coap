@@ -308,9 +308,11 @@ func (s *Server) Serve(l *coapNet.UDPConn) error {
 	}
 
 	defer func() {
-		// However Serve ends, the server is done: shut it down as Stop does, and
-		// return only once every OnClose callback the server runs has finished.
-		s.shutdown()
+		// However Serve ends, even on a read error that leaves the socket open,
+		// the server is done: stop it, which also closes the listener it
+		// accepted, and return only once every OnClose callback the server runs
+		// has finished.
+		s.Stop()
 		s.waitForPendingCloses()
 		s.doneCancel()
 		s.listenMutex.Lock()

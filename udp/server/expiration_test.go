@@ -456,7 +456,18 @@ func TestServerStopRejectsNewConn(t *testing.T) {
 	require.True(t, created)
 	started, release := blockingOnClose(t, cc)
 
-	server.Stop()
+	stopped := make(chan struct{})
+	go func() {
+		server.Stop()
+		close(stopped)
+	}()
+	select {
+	case <-stopped:
+	case <-time.After(5 * time.Second):
+		release()
+		<-stopped
+		t.Fatal("Stop waited for an OnClose callback")
+	}
 	waitStarted(t, started)
 	_, _, err = server.getConn(listener, testPeer(12346), local, true)
 	require.ErrorIs(t, err, errServerShuttingDown)
@@ -966,4 +977,35 @@ func TestServerConcurrentStopReturnsAfterListenerClosed(t *testing.T) {
 		}
 		require.NoError(t, <-served)
 	}
+}
+
+// However Serve ends, including on a read error that leaves the socket open,
+// it closes the listener it accepted; a refused Serve leaves its listener alone.
+func TestServerServeClosesAcceptedListenerOnReadError(t *testing.T) {
+	server := New()
+	defer server.Stop()
+	raw, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	require.NoError(t, err)
+	addr := raw.LocalAddr().(*net.UDPAddr)
+	listener := coapNet.NewUDPConn("udp4", raw)
+	defer listener.Close()
+	require.NoError(t, raw.SetReadDeadline(time.Now().Add(-time.Second)))
+	served := make(chan error, 1)
+	go func() { served <- server.Serve(listener) }()
+	select {
+	case err = <-served:
+		require.Error(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("Serve did not return on the read error")
+	}
+	rebound, err := net.ListenUDP("udp4", addr)
+	require.NoError(t, err, "Serve left the listener open")
+	require.NoError(t, rebound.Close())
+
+	refused, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	require.NoError(t, err)
+	defer refused.Close()
+	require.ErrorIs(t, server.Serve(coapNet.NewUDPConn("udp4", refused)), ErrServerClosed)
+	_, err = net.ListenUDP("udp4", refused.LocalAddr().(*net.UDPAddr))
+	require.Error(t, err, "a refused Serve closed its listener")
 }

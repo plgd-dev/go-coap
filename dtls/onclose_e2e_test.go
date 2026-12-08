@@ -55,7 +55,11 @@ func TestOnCloseWaitsForActiveHandlerAfterPeerDisconnect(t *testing.T) {
 	}
 	cancel()
 	require.NoError(t, cc.Close())
-	<-cc.Done()
+	select {
+	case <-cc.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("the client connection did not signal its shutdown")
+	}
 	select {
 	case <-done:
 	case <-time.After(5 * time.Second):
