@@ -219,6 +219,60 @@ func TestServerServeTeardownStartsEveryCloseBeforeWaiting(t *testing.T) {
 	}
 }
 
+// Stop may be called from an OnClose callback. While a connection closed before
+// Stop was called still runs its OnClose callbacks, Stop waits for none: the
+// caller may be one of them, and the callbacks of the connections that Stop
+// closes may wait for it. Serve still waits for all of them.
+func TestServerStopFromOnCloseDoesNotWaitForDependentOnClose(t *testing.T) {
+	server := New()
+	served := serveForTest(t, server)
+	conns := newIdleConns(t, server, server.getListener(), 2)
+	first, other := conns[0], conns[1]
+
+	firstDone := make(chan struct{})
+	stopReturned := make(chan bool, 1)
+	first.AddOnClose(func() {
+		defer close(firstDone)
+		returned := make(chan struct{})
+		go func() {
+			server.Stop()
+			close(returned)
+		}()
+		select {
+		case <-returned:
+			stopReturned <- true
+		case <-time.After(5 * time.Second):
+			// Returning lets the other callback, and so Stop, finish.
+			stopReturned <- false
+		}
+	})
+	otherSawFirstDone := make(chan bool, 1)
+	other.AddOnClose(func() {
+		select {
+		case <-firstDone:
+			otherSawFirstDone <- true
+		case <-time.After(10 * time.Second):
+			otherSawFirstDone <- false
+		}
+	})
+
+	// The first connection closes before Stop, for example after expiring.
+	require.NoError(t, first.Close())
+	require.True(t, <-stopReturned, "Stop called from an OnClose callback waited for a callback that waits for the caller")
+	select {
+	case err := <-served:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("Serve did not return after Stop")
+	}
+	select {
+	case ok := <-otherSawFirstDone:
+		require.True(t, ok, "the other OnClose callback did not see the first one finish")
+	default:
+		t.Fatal("Serve returned before the OnClose callbacks finished")
+	}
+}
+
 // While the close of a connection waits for a running handler, Stop waits for
 // no OnClose callbacks, also when it is called outside a handler: the callbacks
 // of other connections may wait for the ones deferred behind the handler.
