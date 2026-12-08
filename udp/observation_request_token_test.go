@@ -10,13 +10,26 @@ import (
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
+	"github.com/plgd-dev/go-coap/v3/options"
 	"github.com/plgd-dev/go-coap/v3/udp/coder"
 	"github.com/stretchr/testify/require"
 )
 
 // A request carrying an active observation token is not a notification: it
-// must neither reach the observe callback nor end the observation.
+// must neither reach the observe callback nor end the observation. By default
+// the ACK-carried request is dropped (RFC 7252 §4.2); with legacy ACK Block2
+// continuations enabled it is processed as a request, which must not affect the
+// observation either.
 func TestClientObservationSurvivesAckCarriedBlock2RequestWithSameToken(t *testing.T) {
+	t.Run("default", func(t *testing.T) {
+		testClientObservationSurvivesAckCarriedBlock2RequestWithSameToken(t)
+	})
+	t.Run("legacy ACK Block2 continuation", func(t *testing.T) {
+		testClientObservationSurvivesAckCarriedBlock2RequestWithSameToken(t, options.WithLegacyACKBlock2Continuation())
+	})
+}
+
+func testClientObservationSurvivesAckCarriedBlock2RequestWithSameToken(t *testing.T, opts ...Option) {
 	peer, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	require.NoError(t, err)
 	defer func() {
@@ -24,7 +37,7 @@ func TestClientObservationSurvivesAckCarriedBlock2RequestWithSameToken(t *testin
 		require.NoError(t, errC)
 	}()
 
-	cc, err := Dial(peer.LocalAddr().String())
+	cc, err := Dial(peer.LocalAddr().String(), opts...)
 	require.NoError(t, err)
 	defer func() {
 		errC := cc.Close()
