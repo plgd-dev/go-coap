@@ -928,3 +928,42 @@ func TestServerRepeatedStopFromOnCloseClosesListenerOnce(t *testing.T) {
 	defer errsMu.Unlock()
 	require.Empty(t, errs)
 }
+
+// Whichever of concurrent Stop calls returns, the listener is closed by then.
+func TestServerConcurrentStopReturnsAfterListenerClosed(t *testing.T) {
+	var rebindMu sync.Mutex
+	for range 50 {
+		server := New()
+		served := serveForTest(t, server)
+		listener := server.getListener()
+		addr := listener.LocalAddr().(*net.UDPAddr)
+		const callers = 4
+		start := make(chan struct{})
+		open := make(chan error, callers)
+		var wg sync.WaitGroup
+		for range callers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				server.Stop()
+				// The port can be bound again only once the listener is closed.
+				rebindMu.Lock()
+				defer rebindMu.Unlock()
+				rebound, err := net.ListenUDP("udp4", addr)
+				if err != nil {
+					open <- err
+					return
+				}
+				_ = rebound.Close()
+			}()
+		}
+		close(start)
+		wg.Wait()
+		close(open)
+		for err := range open {
+			require.NoError(t, err, "a Stop returned while the listener was still open")
+		}
+		require.NoError(t, <-served)
+	}
+}
