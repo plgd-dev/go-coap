@@ -297,6 +297,11 @@ func (s *Server) handleProcessError(l *coapNet.UDPConn, cc *client.Conn, cm *coa
 	s.cfg.Errors(fmt.Errorf("%v: cannot process packet: %w", cc.RemoteAddr(), err))
 }
 
+// Serve reads datagrams from l and serves its peers until Stop is called or a
+// read fails. A server serves once: a later Serve returns ErrServerClosed.
+// However Serve ends, it stops the server, which closes l, and it returns only
+// once the OnClose callbacks that the server runs have finished (see Stop). The
+// TCP and DTLS servers likewise close their listener when Serve returns.
 func (s *Server) Serve(l *coapNet.UDPConn) error {
 	if err := s.validateConfig(); err != nil {
 		return err
@@ -447,8 +452,9 @@ func (s *Server) getListenerLocalAddr(l *coapNet.UDPConn) (*net.UDPAddr, error) 
 // stopped server cannot serve again, see ErrServerClosed), and starts the
 // close of every connection of the server. Stop may be called repeatedly and
 // concurrently: only the first call closes the listener, and every call
-// returns only once it is closed. A
-// connection's OnClose callbacks run once its active handlers (see
+// returns only once it is closed. Each call also closes the connections that
+// are still open, and closing a connection waits for the writes in flight on
+// it, so Stop can wait for them. A connection's OnClose callbacks run once its active handlers (see
 // client.Conn.StopReceivedMessageProcessing) have returned. Serve returns only
 // after all OnClose callbacks that the server runs when closing its
 // connections have finished: wait for Serve to return before releasing

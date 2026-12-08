@@ -698,7 +698,8 @@ func (cc *Conn) StopReceivedMessageProcessing() {
 // StopReceivedMessageProcessingAndThen stops dispatching received messages and
 // calls f once active handlers (see StopReceivedMessageProcessing) have
 // returned. It does not block while a handler is active, so it may be called
-// from a handler.
+// from a handler. f may run before it returns, in the calling goroutine, so f
+// must not wait for anything the caller holds.
 func (cc *Conn) StopReceivedMessageProcessingAndThen(f func()) {
 	if cc.receivedMessageReader == nil {
 		f()

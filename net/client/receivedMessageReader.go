@@ -275,7 +275,8 @@ func (r *ReceivedMessageReader[C]) StopAndWait() {
 // including those run by RunHandler, have returned and queued messages have
 // been released. When no handler is active and RunHandler admits none any
 // more, f is called before StopAndThen returns; otherwise it is called from a
-// new goroutine, so StopAndThen may be called from a handler.
+// new goroutine, so StopAndThen may be called from a handler. Because f may
+// run in the calling goroutine, it must not wait for anything the caller holds.
 func (r *ReceivedMessageReader[C]) StopAndThen(f func()) {
 	drained, active := r.stop()
 	if !active {

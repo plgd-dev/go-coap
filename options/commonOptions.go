@@ -403,7 +403,10 @@ func (o ErrorsOpt) UDPClientApply(cfg *udpClient.Config) {
 	cfg.Errors = o.errors
 }
 
-// WithErrors set function for logging error.
+// WithErrors set function for logging error. Servers and connections call it
+// from their own goroutines, including those that Serve and connection
+// shutdown wait for, so it must not block on Serve returning, on Stop or on
+// OnClose callbacks.
 func WithErrors(errors ErrorFunc) ErrorsOpt {
 	return ErrorsOpt{errors: errors}
 }

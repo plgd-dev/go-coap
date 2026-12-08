@@ -165,6 +165,10 @@ func (s *Server) serveConnection(connections *connections.Connections, rw net.Co
 	}
 }
 
+// Serve accepts connections from l and serves them until Stop is called or
+// accepting fails. A server serves once: a later Serve returns
+// ErrServerClosed. However Serve ends, it stops the server, which closes l, and
+// it returns once the connections it accepted have finished.
 func (s *Server) Serve(l Listener) error {
 	if _, err := s.cfg.QBlockwiseConfig.Resolve(); err != nil {
 		return err
@@ -218,7 +222,11 @@ func (s *Server) Serve(l Listener) error {
 	}
 }
 
-// Stop stops server without wait of ends Serve function.
+// Stop stops the server without waiting for Serve to return: it cancels the
+// server context, which refuses a later Serve (ErrServerClosed), and closes the
+// listener. Stop may be called repeatedly and concurrently. Only the first call
+// closes the listener, and unlike the UDP server's Stop, the other calls do not
+// wait for that close to finish.
 func (s *Server) Stop() {
 	s.cancel()
 	l := s.popListener()
