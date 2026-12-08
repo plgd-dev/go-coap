@@ -19,6 +19,8 @@ import (
 	"github.com/plgd-dev/go-coap/v3/pkg/sync/atomic"
 	"github.com/plgd-dev/go-coap/v3/udp"
 	"github.com/plgd-dev/go-coap/v3/udp/client"
+	"github.com/plgd-dev/go-coap/v3/udp/coder"
+	"github.com/plgd-dev/go-coap/v3/udp/server"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -318,6 +320,104 @@ func TestServerBlockwiseMissingPreviousBlockReturnsRequestEntityIncomplete(t *te
 			require.Equal(t, byte(codes.Continue), sendBlock(0, true)[1])
 			require.Equal(t, byte(codes.Changed), sendBlock(1, false)[1])
 			require.Equal(t, before+1, handlerCalls.Load())
+		})
+	}
+}
+
+// An ACK that carries the next Block2 request, as go-coap v3.9.1 and older
+// send it, is silently ignored by default (RFC 7252 §4.2) and served only when
+// WithLegacyACKBlock2Continuation is enabled.
+func TestServerLegacyACKBlock2Continuation(t *testing.T) {
+	payload := bytes.Repeat([]byte{'x'}, 3000)
+	for _, legacy := range []bool{false, true} {
+		name := "default"
+		if legacy {
+			name = "legacy"
+		}
+		t.Run(name, func(t *testing.T) {
+			ld, err := coapNet.NewListenUDP("udp4", "127.0.0.1:0")
+			require.NoError(t, err)
+			defer func() {
+				errC := ld.Close()
+				require.NoError(t, errC)
+			}()
+			opts := []server.Option{
+				options.WithBlockwise(true, blockwise.SZX1024, time.Second*5),
+				options.WithHandlerFunc(func(w *responsewriter.ResponseWriter[*client.Conn], _ *pool.Message) {
+					errH := w.SetResponse(codes.Content, message.TextPlain, bytes.NewReader(payload))
+					assert.NoError(t, errH)
+				}),
+			}
+			if legacy {
+				opts = append(opts, options.WithLegacyACKBlock2Continuation())
+			}
+			sd := udp.NewServer(opts...)
+			var wg sync.WaitGroup
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				assert.NoError(t, sd.Serve(ld))
+			}()
+			defer func() {
+				sd.Stop()
+				wg.Wait()
+			}()
+
+			serverAddr, ok := ld.LocalAddr().(*net.UDPAddr)
+			require.True(t, ok)
+			peer, err := net.DialUDP("udp4", nil, serverAddr)
+			require.NoError(t, err)
+			defer func() {
+				errC := peer.Close()
+				require.NoError(t, errC)
+			}()
+			token := []byte{0xa1, 0xb2}
+			uriPath := rawOption{id: uint16(message.URIPath), val: []byte("a")}
+			read := func(timeout time.Duration) (*pool.Message, error) {
+				buf := make([]byte, 1500)
+				if errD := peer.SetReadDeadline(time.Now().Add(timeout)); errD != nil {
+					return nil, errD
+				}
+				n, errR := peer.Read(buf)
+				if errR != nil {
+					return nil, errR
+				}
+				m := pool.NewMessage(context.Background())
+				_, errU := m.UnmarshalWithDecoder(coder.DefaultCoder, buf[:n])
+				return m, errU
+			}
+
+			_, err = peer.Write(rawMessage(uint8(message.Confirmable), uint8(codes.GET), 0x100, token, []rawOption{uriPath}, nil))
+			require.NoError(t, err)
+			first, err := read(2 * time.Second)
+			require.NoError(t, err)
+			require.Equal(t, codes.Content, first.Code())
+			block, err := first.GetOptionUint32(message.Block2)
+			require.NoError(t, err)
+			_, num, more, err := blockwise.DecodeBlockOption(block)
+			require.NoError(t, err)
+			require.Zero(t, num)
+			require.True(t, more)
+
+			_, err = peer.Write(rawMessage(uint8(message.Acknowledgement), uint8(codes.GET), 0x101, token,
+				[]rawOption{uriPath, {id: uint16(message.Block2), val: rawBlockOption(1, false, uint8(blockwise.SZX1024))}}, nil))
+			require.NoError(t, err)
+			if !legacy {
+				_, err = read(300 * time.Millisecond)
+				var netErr net.Error
+				require.ErrorAs(t, err, &netErr, "an ACK carrying a request must be ignored")
+				require.True(t, netErr.Timeout())
+				return
+			}
+			second, err := read(2 * time.Second)
+			require.NoError(t, err)
+			require.Equal(t, codes.Content, second.Code())
+			require.Equal(t, message.Token(token), second.Token())
+			block, err = second.GetOptionUint32(message.Block2)
+			require.NoError(t, err)
+			_, num, _, err = blockwise.DecodeBlockOption(block)
+			require.NoError(t, err)
+			require.Equal(t, int64(1), num)
 		})
 	}
 }

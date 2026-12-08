@@ -1039,19 +1039,91 @@ func TestQBlockRequestsInAckOrResetAreIgnored(t *testing.T) {
 	}
 
 	t.Run("ACK Block2 continuation", func(t *testing.T) {
-		cc, _ := newTestConnWithSession(t)
+		cc, session := newTestConnWithSession(t)
 		processed := false
 		cc.requestMonitor = func(*Conn, *pool.Message) (bool, error) {
 			processed = true
 			return true, nil
 		}
 		req := qControlSessionMessage(message.Acknowledgement, codes.GET, message.Block2)
+		req.SetOptionUint32(message.Block2, 0x16) // NUM=1, SZX=6
 		wire, err := req.MarshalWithEncoder(coder.DefaultCoder)
 		require.NoError(t, err)
 
 		require.NoError(t, cc.Process(nil, wire))
-		require.True(t, processed, "legacy Block2 continuation must remain processable")
+		require.False(t, processed, "an ACK carrying a Block2 request must be ignored by default")
+		require.Zero(t, session.writtenCount(), "an ignored ACK must not receive a response")
 	})
+}
+
+func newLegacyACKBlock2TestConn(t *testing.T, legacy bool) (*Conn, *recordingSession) {
+	t.Helper()
+	session := newRecordingSession()
+	cfg := DefaultConfig
+	cfg.Errors = func(error) {}
+	cfg.BlockwiseEnable = false
+	cfg.LegacyACKBlock2Continuation = legacy
+	cc := NewConnWithOpts(session, &cfg)
+	t.Cleanup(func() {
+		_ = session.Close()
+	})
+	return cc, session
+}
+
+// An ACK that carries a request is silently ignored (RFC 7252 §4.2). Only with
+// LegacyACKBlock2Continuation enabled is the shape of the next-block request
+// that go-coap v3.9.1 and older send in an ACK processed: a Block2 option
+// asking for a later block, no payload and no unknown critical option.
+func TestRequestInAcknowledgementProcessedOnlyAsLegacyBlock2Continuation(t *testing.T) {
+	const block1SZX6 = 0x16 // NUM=1, SZX=6
+	tests := []struct {
+		name            string
+		code            codes.Code
+		setup           func(*pool.Message)
+		processedLegacy bool
+	}{
+		{name: "GET next block", code: codes.GET, setup: func(m *pool.Message) { m.SetOptionUint32(message.Block2, block1SZX6) }, processedLegacy: true},
+		{name: "FETCH next block", code: codes.FETCH, setup: func(m *pool.Message) { m.SetOptionUint32(message.Block2, block1SZX6) }, processedLegacy: true},
+		{name: "POST next block", code: codes.POST, setup: func(m *pool.Message) { m.SetOptionUint32(message.Block2, block1SZX6) }, processedLegacy: true},
+		{name: "first block", code: codes.GET, setup: func(m *pool.Message) { m.SetOptionUint32(message.Block2, 0x06) }},
+		{name: "with payload", code: codes.POST, setup: func(m *pool.Message) {
+			m.SetOptionUint32(message.Block2, block1SZX6)
+			m.SetBody(bytes.NewReader([]byte("payload")))
+		}},
+		{name: "unknown critical option", code: codes.GET, setup: func(m *pool.Message) {
+			m.SetOptionUint32(message.Block2, block1SZX6)
+			m.SetOptionBytes(message.OptionID(65001), []byte{1})
+		}},
+		{name: "invalid Block2", code: codes.GET, setup: func(m *pool.Message) { m.SetOptionUint32(message.Block2, 0x0f) }},
+		{name: "no Block2", code: codes.GET, setup: func(*pool.Message) {}},
+	}
+	for _, legacy := range []bool{false, true} {
+		for _, tt := range tests {
+			t.Run(fmt.Sprintf("legacy=%v/%s", legacy, tt.name), func(t *testing.T) {
+				cc, session := newLegacyACKBlock2TestConn(t, legacy)
+				processed := false
+				cc.requestMonitor = func(*Conn, *pool.Message) (bool, error) {
+					processed = true
+					return true, nil
+				}
+				req := pool.NewMessage(context.Background())
+				req.SetType(message.Acknowledgement)
+				req.SetCode(tt.code)
+				req.SetMessageID(1)
+				req.SetToken([]byte("transfer"))
+				tt.setup(req)
+				wire, err := req.MarshalWithEncoder(coder.DefaultCoder)
+				require.NoError(t, err)
+
+				require.NoError(t, cc.Process(nil, wire))
+				want := legacy && tt.processedLegacy
+				require.Equal(t, want, processed)
+				if !want {
+					require.Zero(t, session.writtenCount(), "an ignored ACK must not receive a response")
+				}
+			})
+		}
+	}
 }
 
 func TestRequestCodeInAcknowledgementIsIgnored(t *testing.T) {

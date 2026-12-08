@@ -475,6 +475,10 @@ type Conn struct {
 
 	localAddr atomic.Pointer[net.IP]
 
+	// legacyACKBlock2Continuation enables processing of next-block requests
+	// carried by an ACK; see Config.LegacyACKBlock2Continuation.
+	legacyACKBlock2Continuation bool
+
 	/*
 		An outstanding interaction is either a CON for which an ACK has not
 		yet been received but is still expected (message layer) or a request
@@ -727,6 +731,7 @@ func newConn(session Session, cfg *Config, cfgOpts ConnOptions) *Conn {
 		numOutstandingInteraction:                     semaphore.NewWeighted(math.MaxInt64),
 	}
 	cc.deregistrations = deregistration.NewTracker()
+	cc.legacyACKBlock2Continuation = cfg.LegacyACKBlock2Continuation
 	cc.msgID = cfgOpts.messageIDCounter
 	if cc.msgID == nil {
 		cc.msgID = atomic.NewUint32(pkgMath.CastTo[uint32](cfg.GetMID() - 0xffff/2))
@@ -3015,9 +3020,11 @@ func (cc *Conn) process(cm *coapNet.ControlMessage, datagram []byte, nonBlocking
 		cc.ReleaseMessage(req)
 		return nil
 	}
-	// ACK-embedded Block2 continuations are a supported legacy request path.
+	// RFC 7252 §4.2: an ACK that carries a request is silently ignored. Only
+	// when LegacyACKBlock2Continuation is enabled is the next-block request
+	// that go-coap v3.9.1 and older send in an ACK processed as a request.
 	if req.Type() == message.Acknowledgement && codes.IsRequestClassCode(req.Code()) &&
-		!req.HasOption(message.Block2) {
+		(!cc.legacyACKBlock2Continuation || !isLegacyACKBlock2Continuation(req)) {
 		cc.ReleaseMessage(req)
 		return nil
 	}
@@ -3397,6 +3404,26 @@ func (cc *Conn) acknowledgeIncomingOSCOREMessage(mid int32) {
 // IPv4 broadcast too.
 func isQMulticastRequest(req *pool.Message, cm *coapNet.ControlMessage) bool {
 	return req.Code() >= codes.GET && req.Code() < 32 && req.HasOption(message.QBlock2) && cm.IsGroup()
+}
+
+// isLegacyACKBlock2Continuation reports whether req, an Acknowledgement that
+// carries a request, has the shape of the next-block request that go-coap
+// v3.9.1 and older send in the ACK of a Confirmable Block2 response or
+// notification: a Block2 option that asks for a later block (NUM > 0), no
+// payload and no unknown critical option. It is consulted only when
+// Config.LegacyACKBlock2Continuation is enabled.
+func isLegacyACKBlock2Continuation(req *pool.Message) bool {
+	block, err := req.GetOptionUint32(message.Block2)
+	if err != nil {
+		return false
+	}
+	if _, num, _, err := blockwise.DecodeBlockOption(block); err != nil || num == 0 {
+		return false
+	}
+	if size, err := req.BodySize(); err != nil || size > 0 {
+		return false
+	}
+	return len(client.GetUnknownCriticalOptions(req.Options())) == 0
 }
 
 // isQRequestInAckOrReset reports a Q-Block request that is neither CON nor NON.

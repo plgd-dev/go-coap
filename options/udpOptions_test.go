@@ -58,6 +58,22 @@ func TestResponseMessageCacheMaxEntriesDefaultsAndConfigure(t *testing.T) {
 	require.Zero(t, clientCfg.ResponseMessageCacheMaxEntries)
 }
 
+func TestLegacyACKBlock2ContinuationOption(t *testing.T) {
+	clientCfg := client.DefaultConfig
+	udpCfg := udpServer.DefaultConfig
+	dtlsCfg := dtlsServer.DefaultConfig
+	require.False(t, clientCfg.LegacyACKBlock2Continuation)
+	require.False(t, udpCfg.LegacyACKBlock2Continuation)
+	require.False(t, dtlsCfg.LegacyACKBlock2Continuation)
+	opt := options.WithLegacyACKBlock2Continuation()
+	opt.UDPClientApply(&clientCfg)
+	opt.UDPServerApply(&udpCfg)
+	opt.DTLSServerApply(&dtlsCfg)
+	require.True(t, clientCfg.LegacyACKBlock2Continuation)
+	require.True(t, udpCfg.LegacyACKBlock2Continuation)
+	require.True(t, dtlsCfg.LegacyACKBlock2Continuation)
+}
+
 func TestEndpointMessageIDCacheOption(t *testing.T) {
 	cfg := udpServer.DefaultConfig
 	defaults := options.DefaultEndpointMessageIDCacheConfig()
