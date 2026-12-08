@@ -45,8 +45,8 @@ func marshalForProcess(t *testing.T, typ message.Type, code codes.Code, mid int3
 // The CoAP ping reply and the library's message ID handlers run on the read
 // path, which UDP server connections share, but are not active handlers, so
 // stopping received message processing does not wait for them. Counted as
-// active handlers, they would make Server.Stop wait for no OnClose callbacks
-// (see Server.Stop). Callbacks they run through runReceivedMessageHandler,
+// active handlers, they would defer the OnClose callbacks of a closing
+// connection although no handler of the user runs. Callbacks they run through runReceivedMessageHandler,
 // such as those passed to AsyncPing (keepalive's and Client.Ping's included),
 // still count.
 func TestReadPathLibraryWorkIsNotAnActiveHandler(t *testing.T) {
@@ -158,8 +158,8 @@ func TestRequestMonitorIsOptional(t *testing.T) {
 
 // The empty ACK that its message ID handler has handled is not queued for the
 // reader loop, which would only drop it: dispatching it would count library
-// work as an active handler, so Server.Stop could return before the OnClose
-// callbacks of a connection with no handler running.
+// work as an active handler, which would defer the OnClose callbacks of a
+// connection with no handler running.
 func TestMatchedEmptyAckIsNotDispatched(t *testing.T) {
 	type dispatch struct {
 		typ message.Type

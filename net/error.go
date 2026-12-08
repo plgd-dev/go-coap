@@ -15,6 +15,9 @@ var (
 	ErrWriteInterrupted   = errors.New("only part data was written to socket")
 	// ErrWriteTimeout identifies expiration of the configured server write timeout.
 	ErrWriteTimeout = writecontext.ErrWriteTimeout
+	// ErrServerClosed is returned by Serve of a UDP, TCP or DTLS server that has
+	// already served or was stopped: a server serves only once.
+	ErrServerClosed = errors.New("coap: server closed")
 )
 
 func IsCancelOrCloseError(err error) bool {

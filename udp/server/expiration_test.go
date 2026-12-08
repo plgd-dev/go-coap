@@ -11,7 +11,6 @@ import (
 
 	"github.com/plgd-dev/go-coap/v3/message/pool"
 	coapNet "github.com/plgd-dev/go-coap/v3/net"
-	"github.com/plgd-dev/go-coap/v3/net/responsewriter"
 	"github.com/plgd-dev/go-coap/v3/udp/client"
 	"github.com/stretchr/testify/require"
 )
@@ -122,43 +121,38 @@ func TestGetConnBoundsReplacementsWhileOnCloseRuns(t *testing.T) {
 	<-getClose(got)()
 }
 
-func TestServerStopWaitsForOnCloseCallbacks(t *testing.T) {
+// Stop starts the close of every connection and returns without waiting for
+// OnClose callbacks; Serve waits for them.
+func TestServerStopDoesNotWaitForOnCloseCallbacks(t *testing.T) {
 	server := New()
-	listener, err := coapNet.NewListenUDP("udp4", "127.0.0.1:0")
+	served := serveForTest(t, server)
+	cc, err := server.NewConn(testPeer(12345))
 	require.NoError(t, err)
-	defer listener.Close()
-	remote := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 12345}
-	local := listener.LocalAddr().(*net.UDPAddr)
-	cc, created, err := server.getConn(listener, remote, local, true)
-	require.NoError(t, err)
-	require.True(t, created)
-
-	onCloseStarted := make(chan struct{})
-	releaseOnClose := make(chan struct{})
-	var releaseOnce sync.Once
-	defer func() { releaseOnce.Do(func() { close(releaseOnClose) }) }()
-	cc.AddOnClose(func() {
-		close(onCloseStarted)
-		<-releaseOnClose
-	})
+	started, release := blockingOnClose(t, cc)
 
 	stopped := make(chan struct{})
 	go func() {
 		server.Stop()
 		close(stopped)
 	}()
-	<-onCloseStarted
 	select {
 	case <-stopped:
-		t.Fatal("Stop returned before OnClose callbacks completed")
+	case <-time.After(5 * time.Second):
+		release()
+		t.Fatal("Stop waited for an OnClose callback")
+	}
+	waitStarted(t, started)
+	select {
+	case err = <-served:
+		t.Fatalf("Serve returned (%v) before the OnClose callbacks finished", err)
 	case <-time.After(25 * time.Millisecond):
 	}
-
-	releaseOnce.Do(func() { close(releaseOnClose) })
+	release()
 	select {
-	case <-stopped:
+	case err = <-served:
+		require.NoError(t, err)
 	case <-time.After(time.Second):
-		t.Fatal("Stop did not return after OnClose callbacks completed")
+		t.Fatal("Serve did not return after the OnClose callbacks finished")
 	}
 }
 
@@ -176,11 +170,9 @@ func newIdleConns(t *testing.T, server *Server, listener *coapNet.UDPConn, n int
 	return conns
 }
 
-// When its listener fails, Serve closes every connection without cancelling
-// the server context, so no context.AfterFunc starts the closes for it (Stop
-// cancels that context, which starts all of them at once). Serve must start
-// every close before it waits for any OnClose callback, so that the callbacks
-// of connections that wait for each other finish.
+// When its listener fails, Serve stops the server as Stop does: it starts every
+// close before it waits for any OnClose callback, so that the callbacks of
+// connections that wait for each other finish.
 func TestServerServeTeardownStartsEveryCloseBeforeWaiting(t *testing.T) {
 	server := New()
 	defer server.Stop()
@@ -208,7 +200,7 @@ func TestServerServeTeardownStartsEveryCloseBeforeWaiting(t *testing.T) {
 		serveErr := <-served
 		t.Fatalf("Serve waited for an OnClose callback before starting the other close (Serve returned %v)", serveErr)
 	}
-	require.NoError(t, server.ctx.Err(), "the server context was cancelled, so Serve did not start the closes itself")
+	require.Error(t, server.ctx.Err(), "Serve's teardown must stop the server")
 	for i := range conns {
 		select {
 		case ok := <-finished[i]:
@@ -271,51 +263,6 @@ func TestServerStopFromOnCloseDoesNotWaitForDependentOnClose(t *testing.T) {
 	default:
 		t.Fatal("Serve returned before the OnClose callbacks finished")
 	}
-}
-
-// While the close of a connection waits for a running handler, Stop waits for
-// no OnClose callbacks, also when it is called outside a handler: the callbacks
-// of other connections may wait for the ones deferred behind the handler.
-func TestServerStopDoesNotWaitWhileACloseWaitsForHandler(t *testing.T) {
-	server := New()
-	listener, err := coapNet.NewListenUDP("udp4", "127.0.0.1:0")
-	require.NoError(t, err)
-	defer listener.Close()
-	conns := newIdleConns(t, server, listener, 2)
-	busy, idle := conns[0], conns[1]
-
-	entered := make(chan struct{})
-	handlerRelease := make(chan struct{})
-	releaseHandler := sync.OnceFunc(func() { close(handlerRelease) })
-	defer releaseHandler()
-	go busy.ProcessReceivedMessageWithHandler(busy.AcquireMessage(context.Background()), func(*responsewriter.ResponseWriter[*client.Conn], *pool.Message) {
-		close(entered)
-		<-handlerRelease
-	})
-	<-entered
-	onCloseRelease := make(chan struct{})
-	releaseOnClose := sync.OnceFunc(func() { close(onCloseRelease) })
-	defer releaseOnClose()
-	idle.AddOnClose(func() { <-onCloseRelease })
-
-	stopped := make(chan struct{})
-	go func() {
-		server.Stop()
-		close(stopped)
-	}()
-	select {
-	case <-stopped:
-	case <-time.After(5 * time.Second):
-		releaseOnClose()
-		releaseHandler()
-		<-stopped
-		t.Fatal("Stop waited for an OnClose callback while a close waits for a running handler")
-	}
-	releaseOnClose()
-	releaseHandler()
-	<-getClose(idle)()
-	<-getClose(busy)()
-	require.False(t, server.closeWaitsForHandler(), "a close still counts as waiting for a handler that has returned")
 }
 
 func serveForTest(t *testing.T, server *Server) <-chan error {
@@ -497,7 +444,7 @@ func testPeer(port int) *net.UDPAddr {
 }
 
 // Once Stop is called, no connection may be created: Stop already took its
-// snapshot of the connections and would not wait for the new one.
+// snapshot of the connections, and the server cannot serve again.
 func TestServerStopRejectsNewConn(t *testing.T) {
 	server := New()
 	listener, err := coapNet.NewListenUDP("udp4", "127.0.0.1:0")
@@ -509,28 +456,20 @@ func TestServerStopRejectsNewConn(t *testing.T) {
 	require.True(t, created)
 	started, release := blockingOnClose(t, cc)
 
-	stopped := make(chan struct{})
-	go func() {
-		server.Stop()
-		close(stopped)
-	}()
-	<-started
-	// Stop is blocked on the OnClose callback; Serve is not running.
+	server.Stop()
+	waitStarted(t, started)
 	_, _, err = server.getConn(listener, testPeer(12346), local, true)
 	require.ErrorIs(t, err, errServerShuttingDown)
-
 	release()
-	select {
-	case <-stopped:
-	case <-time.After(time.Second):
-		t.Fatal("Stop did not return")
-	}
+	<-getClose(cc)()
+	_, _, err = server.getConn(listener, testPeer(12347), local, true)
+	require.ErrorIs(t, err, errServerShuttingDown)
 	require.Empty(t, server.conns)
 }
 
-// When Serve ends without Stop (the listener is closed) its teardown must not
-// admit connections either, neither while it waits for OnClose callbacks nor
-// after it returned.
+// When Serve ends without Stop (the listener is closed) its teardown stops the
+// server, which admits no connection, neither while Serve waits for OnClose
+// callbacks nor after it returned.
 func TestServerServeTeardownRejectsNewConn(t *testing.T) {
 	server := New()
 	defer server.Stop()
@@ -545,7 +484,7 @@ func TestServerServeTeardownRejectsNewConn(t *testing.T) {
 
 	require.NoError(t, l.Close())
 	<-started
-	require.NoError(t, server.ctx.Err(), "Serve must end without Stop")
+	require.Error(t, server.ctx.Err(), "Serve's teardown must stop the server")
 	_, _, err = server.getConn(l, testPeer(12346), nil, true)
 	require.ErrorIs(t, err, errServerShuttingDown)
 
@@ -563,117 +502,37 @@ func TestServerServeTeardownRejectsNewConn(t *testing.T) {
 	require.Empty(t, server.conns)
 }
 
-// After Serve is restarted on another listener, a caller still holding the
-// previous listener must not create a connection bound to it.
-func TestServerRestartRejectsConnOnPreviousListener(t *testing.T) {
-	server := New()
-	defer server.Stop()
-	served := serveForTest(t, server)
-	previous := server.getListener()
-	require.NoError(t, previous.Close())
-	select {
-	case err := <-served:
+// A server serves once: a second Serve, whether the first one still runs or
+// has returned, and a Serve after Stop return ErrServerClosed.
+func TestServerServesOnce(t *testing.T) {
+	newListener := func(t *testing.T) *coapNet.UDPConn {
+		t.Helper()
+		l, err := coapNet.NewListenUDP("udp4", "127.0.0.1:0")
 		require.NoError(t, err)
-	case <-time.After(time.Second):
-		t.Fatal("Serve did not return")
+		t.Cleanup(func() { _ = l.Close() })
+		return l
 	}
-
-	served = serveForTest(t, server)
-	current := server.getListener()
-	// The restarted server must admit connections as soon as its listener is
-	// visible.
-	_, err := server.NewConn(testPeer(12340))
-	require.NoError(t, err)
-	_, _, err = server.getConn(previous, testPeer(12345), testPeer(5683), true)
-	require.ErrorIs(t, err, errServerShuttingDown)
-	cc, created, err := server.getConn(current, testPeer(12345), current.LocalAddr().(*net.UDPAddr), true)
-	require.NoError(t, err)
-	require.True(t, created)
-	require.NotNil(t, cc)
-
-	server.Stop()
-	select {
-	case err = <-served:
-		require.NoError(t, err)
-	case <-time.After(time.Second):
-		t.Fatal("restarted Serve did not return")
-	}
-}
-
-// With Serve running, Stop wakes Serve, whose teardown also detaches the
-// connections. Stop must still wait for the OnClose callbacks of the
-// connections that were open when it was called.
-func TestServerStopWithServeWaitsForOnCloseCallbacks(t *testing.T) {
-	server := New()
-	served := serveForTest(t, server)
-	l := server.getListener()
-	const n = 3
-	started := make(chan int, n)
-	releases := make([]chan struct{}, n)
-	releaseOnce := make([]sync.Once, n)
-	release := func(i int) { releaseOnce[i].Do(func() { close(releases[i]) }) }
-	for i := range n {
-		releases[i] = make(chan struct{})
-		cc, err := server.NewConn(testPeer(12345 + i))
-		require.NoError(t, err)
-		cc.AddOnClose(func() {
-			started <- i
-			<-releases[i]
-		})
-	}
-	defer func() {
-		for i := range n {
-			release(i)
-		}
-	}()
-
-	// Hold listenMutex so that Stop cannot close the listener, then let Serve
-	// tear down (by closing its listener) after Stop has canceled the server
-	// and before Stop can go on. Serve's teardown and the periodic runner
-	// remove every connection they still find; a Stop that has not taken its
-	// own snapshot by then finds none and returns without waiting.
-	server.listenMutex.Lock()
-	stopped := make(chan struct{})
-	go func() {
+	t.Run("second Serve while serving", func(t *testing.T) {
+		server := New()
+		served := serveForTest(t, server)
+		require.ErrorIs(t, server.Serve(newListener(t)), ErrServerClosed)
 		server.Stop()
-		close(stopped)
-	}()
-	require.Eventually(t, func() bool { return server.ctx.Err() != nil }, time.Second, time.Millisecond)
-	require.NoError(t, l.Close())
-	require.Eventually(t, func() bool {
-		server.connsMutex.Lock()
-		defer server.connsMutex.Unlock()
-		return len(server.conns) == 0
-	}, time.Second, time.Millisecond)
-	server.listenMutex.Unlock()
-
-	// The connections are closed one by one; release each callback as it
-	// starts and check that Stop is still waiting.
-	for range n {
-		var i int
-		select {
-		case i = <-started:
-		case <-time.After(time.Second):
-			t.Fatal("OnClose callback did not start")
-		}
-		select {
-		case <-stopped:
-			t.Fatal("Stop returned before OnClose callbacks completed")
-		case <-time.After(10 * time.Millisecond):
-		}
-		release(i)
-	}
-	select {
-	case <-stopped:
-	case <-time.After(time.Second):
-		t.Fatal("Stop did not return after OnClose callbacks completed")
-	}
-	select {
-	case err := <-served:
-		require.NoError(t, err)
-	case <-time.After(time.Second):
-		t.Fatal("Serve did not return")
-	}
+		require.NoError(t, <-served)
+	})
+	t.Run("Serve after Serve returned", func(t *testing.T) {
+		server := New()
+		served := serveForTest(t, server)
+		require.NoError(t, server.getListener().Close())
+		require.NoError(t, <-served)
+		require.ErrorIs(t, server.Serve(newListener(t)), ErrServerClosed)
+		_, err := server.NewConn(testPeer(12345))
+		require.Error(t, err)
+	})
+	t.Run("Serve after Stop", func(t *testing.T) {
+		server := New()
+		server.Stop()
+		require.ErrorIs(t, server.Serve(newListener(t)), ErrServerClosed)
+	})
 }
 
 func waitStarted(t *testing.T, started <-chan struct{}) {

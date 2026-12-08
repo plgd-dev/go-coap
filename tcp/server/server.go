@@ -24,12 +24,18 @@ type Listener interface {
 	AcceptWithContext(ctx context.Context) (net.Conn, error)
 }
 
+// ErrServerClosed is returned by Serve once the server has served or was
+// stopped: a server serves only once.
+var ErrServerClosed = coapNet.ErrServerClosed
+
 type Server struct {
 	listenMutex sync.Mutex
 	listen      Listener
-	ctx         context.Context
-	cancel      context.CancelFunc
-	cfg         *Config
+	// served is set by the first Serve: a server serves once (ErrServerClosed).
+	served bool
+	ctx    context.Context
+	cancel context.CancelFunc
+	cfg    *Config
 }
 
 // A Option sets options such as credentials, codec and keepalive parameters, etc.
@@ -82,9 +88,11 @@ func New(opt ...Option) *Server {
 func (s *Server) checkAndSetListener(l Listener) error {
 	s.listenMutex.Lock()
 	defer s.listenMutex.Unlock()
-	if s.listen != nil {
-		return errors.New("server already serves listener")
+	// A server serves once: the end of Serve stops it for good.
+	if s.served || s.ctx.Err() != nil {
+		return ErrServerClosed
 	}
+	s.served = true
 	s.listen = l
 	return nil
 }
