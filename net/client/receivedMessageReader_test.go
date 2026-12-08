@@ -290,12 +290,15 @@ func TestReceivedMessageReaderStopAndThenFromRunHandler(t *testing.T) {
 }
 
 // A handler run by RunHandler concurrently with StopAndWait either returns
-// before StopAndWait returns or is not called at all.
+// before StopAndWait returns or is not called at all. While handlers overlap,
+// RunHandler keeps admitting them after the stop (one may wait for the next),
+// so the callers stop calling it a bounded number of calls after StopAndWait
+// is called, as callers that run handlers for received messages do.
 func TestReceivedMessageReaderRunHandlerRacingStop(t *testing.T) {
-	for range 50 {
+	for i := range 50 {
 		cc := newReceivedMessageReaderTestClient()
 		reader := NewReceivedMessageReader(cc, 1)
-		var stopped atomic.Bool
+		var stopping, stopped atomic.Bool
 		var wg sync.WaitGroup
 		start := make(chan struct{})
 		for range 4 {
@@ -307,14 +310,24 @@ func TestReceivedMessageReaderRunHandlerRacingStop(t *testing.T) {
 					if stopped.Load() {
 						t.Error("handler started after StopAndWait returned")
 					}
-					runtime.Gosched()
+					if i%2 == 0 {
+						runtime.Gosched()
+					} else {
+						// Make the handlers overlap, so RunHandler admits them after
+						// the stop until the callers stop calling it.
+						time.Sleep(time.Millisecond)
+					}
 					if stopped.Load() {
 						t.Error("handler still ran after StopAndWait returned")
 					}
 				}
-				// Bound the calls made after StopAndWait returned, so a RunHandler
-				// that ignores stop fails the test instead of spinning.
-				for late := 0; late < 10 && reader.RunHandler(handler); {
+				// Bound the calls made after StopAndWait was called, so that
+				// StopAndWait can return, and those made after it returned, so a
+				// RunHandler that ignores stop fails the test instead of spinning.
+				for afterStopping, late := 0, 0; afterStopping < 100 && late < 10 && reader.RunHandler(handler); {
+					if stopping.Load() {
+						afterStopping++
+					}
 					if stopped.Load() {
 						late++
 					}
@@ -323,6 +336,7 @@ func TestReceivedMessageReaderRunHandlerRacingStop(t *testing.T) {
 		}
 		close(start)
 		runtime.Gosched()
+		stopping.Store(true)
 		reader.StopAndWait()
 		stopped.Store(true)
 		wg.Wait()

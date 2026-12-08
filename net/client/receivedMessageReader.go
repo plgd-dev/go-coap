@@ -186,7 +186,9 @@ func (r *ReceivedMessageReader[C]) TryToReplaceLoop() {
 // loop has not returned or another f is running, because that handler may be
 // waiting for f, as a ProcessReceivedMessage or a handler that waits for a
 // handler it handed to another goroutine does. Once neither is left, no handler
-// can start again, so RunHandler refuses for good.
+// can start again, so RunHandler refuses for good. So while handlers run by
+// RunHandler keep overlapping, shutdown waits for them: run it for work that
+// a received message started, not in a loop that keeps calling it.
 func (r *ReceivedMessageReader[C]) RunHandler(f func()) bool {
 	r.private.mutex.Lock()
 	if r.private.stopped && !r.admitsLateHandlers() {
