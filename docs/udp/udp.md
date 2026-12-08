@@ -25,15 +25,28 @@ A closed connection frees its slot as soon as its close starts.
 Deployments that serve more than 4096 peers at once must raise the limit: from
 this version on, a server at the limit drops new peers instead of growing.
 
-Plain UDP does not authenticate source addresses. The limit bounds the memory
-that spoofed addresses can take, but they can still occupy every slot: each
-slot stays taken until its connection is closed by the inactivity monitor
-(16 seconds by default), so about `limit / 16` datagrams per second from
-spoofed addresses keep a default server full and new peers out. A server
-exposed to such traffic should size the limit to the peers it expects, close
-idle connections sooner with `options.WithInactivityMonitor`, and make sure the
-inactivity callback of a custom monitor or keepalive closes the connection: a
-callback that only logs leaves the connection, and its slot, in place.
+At the limit, the server makes room for a new peer by evicting an idle
+connection: the one that has received a datagram least recently, provided it
+has neither received nor sent one for 5 seconds and has no work in flight (no
+active handler, no received message waiting for one and no confirmable message
+waiting for its acknowledgement). An evicted connection is closed like any
+other, so its OnClose callbacks run. `options.WithEvictIdleConnectionsAfter`
+changes the idle time; zero disables eviction, so a full server refuses new
+peers.
+
+Plain UDP does not authenticate source addresses, so spoofed addresses can
+fill the connection table. With eviction, a connection from a spoofed address,
+which never sends again, is the first to go, so new peers are still admitted.
+The cost falls on idle peers instead: at the limit, a peer silent for longer
+than the idle time loses its connection, including its duplicate detection,
+and is served by a new connection when it sends again. A server whose peers
+stay silent for long, for example observers waiting for notifications, should
+size the limit to the peers it expects or raise the idle time. A peer that
+retransmits a confirmable request after its connection was evicted may have the
+request handled twice.
+
+An inactivity monitor or keepalive whose callback does not close the
+connection keeps it, and its slot, in place until it is evicted.
 
 ## Server message IDs
 

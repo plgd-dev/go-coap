@@ -65,6 +65,16 @@ func DeferInactivityWhileConfirmableMessagesPending(monitor InactivityMonitor) I
 	return pendingConfirmableInactivityMonitor{InactivityMonitor: monitor}
 }
 
+// Idle reports whether the connection has no active handler, no received
+// message waiting to be dispatched and no confirmable message waiting for its
+// acknowledgement. The answer may be stale as soon as it is returned.
+func (cc *Conn) Idle() bool {
+	if cc.midHandlerContainer.Length() > 0 {
+		return false
+	}
+	return cc.receivedMessageReader == nil || cc.receivedMessageReader.Idle()
+}
+
 func (m pendingConfirmableInactivityMonitor) CheckInactivity(now time.Time, cc *Conn) {
 	if cc.midHandlerContainer.Length() > 0 {
 		return

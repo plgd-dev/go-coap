@@ -38,6 +38,15 @@ func TestUDPServerMaxConnectionsOption(t *testing.T) {
 	require.Zero(t, cfg.MaxConnections)
 }
 
+func TestUDPServerEvictIdleConnectionsOption(t *testing.T) {
+	cfg := udpServer.DefaultConfig
+	require.Equal(t, udpServer.DefaultEvictIdleConnectionsAfter, cfg.EvictIdleConnectionsAfter)
+	options.WithEvictIdleConnectionsAfter(time.Second).UDPServerApply(&cfg)
+	require.Equal(t, time.Second, cfg.EvictIdleConnectionsAfter)
+	options.WithEvictIdleConnectionsAfter(0).UDPServerApply(&cfg)
+	require.Zero(t, cfg.EvictIdleConnectionsAfter)
+}
+
 func TestEndpointMessageIDCacheOption(t *testing.T) {
 	cfg := udpServer.DefaultConfig
 	defaults := options.DefaultEndpointMessageIDCacheConfig()

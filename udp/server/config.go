@@ -34,6 +34,10 @@ type GetMIDFunc = func() int32
 // DefaultMaxEndpointMessageIDs is the default number of retained peer sequences.
 const DefaultMaxEndpointMessageIDs uint32 = 4096
 
+// DefaultEvictIdleConnectionsAfter is the default idle time after which a
+// connection may be evicted to make room for a new one at MaxConnections.
+const DefaultEvictIdleConnectionsAfter = 5 * time.Second
+
 // DefaultMaxConnections is the default number of connections a UDP server holds.
 const DefaultMaxConnections uint32 = 4096
 
@@ -89,6 +93,7 @@ var DefaultConfig = func() Config {
 		MTU:                                 udpClient.DefaultMTU,
 		MaxPendingMessages:                  udpClient.DefaultMaxPendingMessages,
 		MaxConnections:                      DefaultMaxConnections,
+		EvictIdleConnectionsAfter:           DefaultEvictIdleConnectionsAfter,
 		EndpointMessageIDCache:              DefaultEndpointMessageIDCacheConfig(),
 		WriteTimeout:                        5 * time.Second,
 	}
@@ -147,6 +152,15 @@ type Config struct {
 	// inactivity monitor or keepalive whose callback does not close the
 	// connection keeps it counted.
 	MaxConnections uint32
+	// EvictIdleConnectionsAfter lets a server at MaxConnections admit a new peer
+	// by evicting a connection that has neither received nor sent a datagram for
+	// this long and has no work in flight: no active handler, no received
+	// message waiting for one and no confirmable message waiting for its
+	// acknowledgement. The connection that has received a datagram least
+	// recently goes first. An evicted connection is closed like any other, so
+	// its OnClose callbacks run. Nonpositive values disable eviction, so a full
+	// server refuses new peers.
+	EvictIdleConnectionsAfter time.Duration
 	// WriteTimeout bounds a UDP write, including time waiting for the shared
 	// socket. Nonpositive values disable the timeout; the default is five seconds.
 	WriteTimeout time.Duration

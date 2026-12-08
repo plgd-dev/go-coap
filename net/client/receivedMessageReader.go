@@ -68,6 +68,12 @@ func NewReceivedMessageReader[C ReceivedMessageReaderClient](cc C, queueSize int
 	return &r
 }
 
+// Idle reports whether no handler is active and no received message waits to
+// be dispatched. The answer may be stale as soon as it is returned.
+func (r *ReceivedMessageReader[C]) Idle() bool {
+	return r.private.activeHandlers.Load() == 0 && len(r.queue) == 0
+}
+
 // C returns the channel to push received messages to.
 func (r *ReceivedMessageReader[C]) C() chan<- *pool.Message {
 	return r.queue

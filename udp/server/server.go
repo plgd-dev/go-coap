@@ -1,6 +1,7 @@
 package server
 
 import (
+	"container/list"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -48,9 +49,14 @@ type Server struct {
 	// then OnClose callbacks) is still running; at maxClosingConns only
 	// replacements for peers whose previous connection is still closing are
 	// admitted (closingAdmissionErr).
-	closingTotal           int
-	maxClosingConns        int
-	pendingCloses          map[<-chan struct{}]struct{}
+	closingTotal    int
+	maxClosingConns int
+	pendingCloses   map[<-chan struct{}]struct{}
+	// evictionOrder lists the open connections' closers, the one that has
+	// received a datagram least recently at the back; evictionElems maps each
+	// connection to its element. Both are guarded by connsMutex.
+	evictionOrder          list.List
+	evictionElems          map[*client.Conn]*list.Element
 	messageIDs             *endpointMessageIDs
 	nextMIDOverflowWarning time.Time
 	// nextClosingLimitWarning rate-limits ErrClosingConnectionsLimit reports.
@@ -137,6 +143,7 @@ func New(opt ...Option) *Server {
 		closingPeers:      make(map[string]int),
 		maxClosingConns:   maxClosingConns,
 		pendingCloses:     make(map[<-chan struct{}]struct{}),
+		evictionElems:     make(map[*client.Conn]*list.Element),
 		messageIDs:        newEndpointMessageIDs(cfg.EndpointMessageIDCache.MaxEntries, cfg.EndpointMessageIDCache.Unlimited),
 
 		cfg: &cfg,
@@ -782,8 +789,13 @@ func (s *Server) acquireEndpointMessageID(endpoint string) (*atomic.Uint32, bool
 func (s *Server) getOrCreateConn(udpConn *coapNet.UDPConn, raddr, laddr *net.UDPAddr) (cc *client.Conn, created bool, err error) {
 	s.connsMutex.Lock()
 	warnOverflow := false
+	var evicted *connCloser
 	defer func() {
 		s.connsMutex.Unlock()
+		if evicted != nil {
+			// Closing the session waits for its writes, so not under connsMutex.
+			evicted.complete()
+		}
 		if warnOverflow {
 			s.cfg.Errors(fmt.Errorf("%w: admitting peers with untracked message ID sequences", ErrEndpointMessageIDsFull))
 		}
@@ -791,7 +803,9 @@ func (s *Server) getOrCreateConn(udpConn *coapNet.UDPConn, raddr, laddr *net.UDP
 	key := getConnKey(raddr, laddr)
 	cc = s.findConn(key, raddr, laddr)
 
+	now := time.Now()
 	if cc != nil {
+		s.touchConnLocked(cc, now)
 		return cc, false, nil
 	}
 	// Checked under connsMutex, which detachSessions holds while it detaches the
@@ -799,16 +813,19 @@ func (s *Server) getOrCreateConn(udpConn *coapNet.UDPConn, raddr, laddr *net.UDP
 	if s.ctx.Err() != nil {
 		return nil, false, errServerShuttingDown
 	}
-	// Closed connections leave s.conns as soon as their close starts; those
-	// still closing are bounded by the closing-connection limits instead.
-	if s.cfg.MaxConnections != 0 && uint64(len(s.conns)) >= uint64(s.cfg.MaxConnections) {
-		return nil, false, ErrMaxConnectionsReached
-	}
 	endpoint := getEndpointKey(raddr)
 	// Checked before the message-ID sequence is acquired, so a refused peer
 	// leaves no state behind.
 	if admitErr := s.closingAdmissionErr(endpoint); admitErr != nil {
 		return nil, false, admitErr
+	}
+	// Closed connections leave s.conns as soon as their close starts; those
+	// still closing are bounded by the closing-connection limits instead.
+	if s.cfg.MaxConnections != 0 && uint64(len(s.conns)) >= uint64(s.cfg.MaxConnections) {
+		evicted = s.evictIdleConnLocked(now)
+		if evicted == nil {
+			return nil, false, ErrMaxConnectionsReached
+		}
 	}
 
 	counter, tracked, warn, err := s.acquireEndpointMessageID(endpoint)
@@ -866,15 +883,16 @@ func (s *Server) getOrCreateConn(udpConn *coapNet.UDPConn, raddr, laddr *net.UDP
 		client.WithBlockWise(createBlockWise),
 		client.WithMessageIDCounter(counter),
 	)
-	closer := s.newConnCloser(key, endpoint, cc, session)
-	cc.SetContextValue(closeKey, closer)
+	closer := &connCloser{s: s, key: key, endpoint: endpoint, cc: cc, session: session, closeDone: make(chan struct{}), lastReceived: now}
+	cc.SetContextValue(closeKey, closer.close)
 	// Connections closed elsewhere (inactivity, Conn.Close, a canceled server)
 	// start their server-side close as soon as they are canceled instead of at
 	// the next periodic run, so they are counted against maxClosingConns.
-	context.AfterFunc(cc.Context(), func() { closer() })
+	context.AfterFunc(cc.Context(), func() { closer.close() })
 	cc.AddOnClose(func() { s.onConnClose(key, endpoint, tracked, cc) })
 	s.conns[key] = cc
 	s.openPeers[endpoint]++
+	s.evictionElems[cc] = s.evictionOrder.PushFront(closer)
 	return cc, true, nil
 }
 
@@ -896,32 +914,116 @@ func (s *Server) closingAdmissionErr(endpoint string) error {
 	return nil
 }
 
-// newConnCloser returns the close function stored under closeKey. The first
-// call unpublishes the connection, closes the session and returns a channel
-// that is closed once the session shutdown (including OnClose callbacks) is done.
-func (s *Server) newConnCloser(key, endpoint string, cc *client.Conn, session *Session) func() <-chan struct{} {
-	closeDone := make(chan struct{})
-	var closeOnce sync.Once
-	return func() <-chan struct{} {
-		closeOnce.Do(func() {
-			s.connsMutex.Lock()
-			decrementPeer(s.openPeers, endpoint)
-			s.closingPeers[endpoint]++
-			s.closingTotal++
-			s.pendingCloses[closeDone] = struct{}{}
-			// Unpublish the connection so the peer can be served by a replacement
-			// while OnClose callbacks run outside the read and periodic loops.
-			if s.conns[key] == cc {
-				delete(s.conns, key)
-			}
-			s.connsMutex.Unlock()
-			if err := session.Close(); err != nil {
-				s.cfg.Errors(fmt.Errorf("cannot close session: %w", err))
-			}
-			go s.finishConnClose(endpoint, cc, session, closeDone)
-		})
-		return closeDone
+// connCloser closes a connection on the server side. Its close is stored under
+// closeKey: the first call unpublishes the connection, closes the session and
+// returns a channel that is closed once the session shutdown (including
+// OnClose callbacks) is done; later calls return the same channel.
+type connCloser struct {
+	s             *Server
+	key, endpoint string
+	cc            *client.Conn
+	session       *Session
+	closeDone     chan struct{}
+	// started and lastReceived are guarded by the server's connsMutex.
+	started      bool
+	lastReceived time.Time
+}
+
+func (c *connCloser) close() <-chan struct{} {
+	c.s.connsMutex.Lock()
+	started := c.startLocked()
+	c.s.connsMutex.Unlock()
+	if started {
+		c.complete()
 	}
+	return c.closeDone
+}
+
+// startLocked unpublishes the connection and counts it as closing, and reports
+// whether this call did so. Caller holds connsMutex and, if it returns true,
+// calls complete once it has released connsMutex.
+func (c *connCloser) startLocked() bool {
+	if c.started {
+		return false
+	}
+	c.started = true
+	s := c.s
+	decrementPeer(s.openPeers, c.endpoint)
+	s.closingPeers[c.endpoint]++
+	s.closingTotal++
+	s.pendingCloses[c.closeDone] = struct{}{}
+	// Unpublish the connection so the peer can be served by a replacement
+	// while OnClose callbacks run outside the read and periodic loops.
+	if s.conns[c.key] == c.cc {
+		delete(s.conns, c.key)
+	}
+	if e, ok := s.evictionElems[c.cc]; ok {
+		s.evictionOrder.Remove(e)
+		delete(s.evictionElems, c.cc)
+	}
+	return true
+}
+
+// complete closes the session and starts the server-side close. It runs
+// without connsMutex, once, after startLocked returned true.
+func (c *connCloser) complete() {
+	if err := c.session.Close(); err != nil {
+		c.s.cfg.Errors(fmt.Errorf("cannot close session: %w", err))
+	}
+	go c.s.finishConnClose(c.endpoint, c.cc, c.session, c.closeDone)
+}
+
+// maxEvictionCandidates bounds the connections one admission inspects for
+// eviction, so a server at the limit spends constant time per new peer.
+const maxEvictionCandidates = 8
+
+// touchConnLocked records that cc received a datagram. Caller holds
+// connsMutex.
+func (s *Server) touchConnLocked(cc *client.Conn, now time.Time) {
+	e, ok := s.evictionElems[cc]
+	if !ok {
+		return
+	}
+	if c, ok := e.Value.(*connCloser); ok {
+		c.lastReceived = now
+	}
+	s.evictionOrder.MoveToFront(e)
+}
+
+// evictIdleConnLocked starts closing the connection that has received a
+// datagram least recently, if it has neither received nor sent anything for
+// EvictIdleConnectionsAfter and has no work in flight (see client.Conn.Idle),
+// to make room for a new one. It inspects at most maxEvictionCandidates
+// connections and returns the evicted connection's closer, whose complete the
+// caller runs once it has released connsMutex, or nil. Caller holds connsMutex.
+func (s *Server) evictIdleConnLocked(now time.Time) *connCloser {
+	minIdle := s.cfg.EvictIdleConnectionsAfter
+	if minIdle <= 0 {
+		return nil
+	}
+	for range maxEvictionCandidates {
+		e := s.evictionOrder.Back()
+		if e == nil {
+			return nil
+		}
+		c, ok := e.Value.(*connCloser)
+		if !ok {
+			return nil
+		}
+		if now.Sub(c.lastReceived) < minIdle {
+			// The connections not moved to the front for being busy have all
+			// received a datagram more recently.
+			return nil
+		}
+		if now.Sub(c.session.lastWriteTime()) < minIdle || !c.cc.Idle() {
+			// Busy: look at it again only after the others.
+			s.evictionOrder.MoveToFront(e)
+			continue
+		}
+		c.startLocked()
+		return c
+	}
+	return nil
 }
 
 // finishConnClose runs the OnClose callbacks once active handlers of the
