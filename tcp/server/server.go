@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/plgd-dev/go-coap/v3/internal/connlimit"
 	"github.com/plgd-dev/go-coap/v3/internal/handshake"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
@@ -27,6 +28,10 @@ type Listener interface {
 // ErrServerClosed is returned by Serve once the server has served or was
 // stopped: a server serves only once.
 var ErrServerClosed = coapNet.ErrServerClosed
+
+// ErrMaxConnectionsReached is reported when the server refuses a connection
+// because it serves MaxConnections connections already.
+var ErrMaxConnectionsReached = coapNet.ErrMaxConnectionsReached
 
 type Server struct {
 	listenMutex sync.Mutex
@@ -126,13 +131,19 @@ func (s *Server) checkAcceptError(err error) bool {
 	}
 }
 
-func (s *Server) serveConnection(connections *connections.Connections, rw net.Conn, attempt *handshake.Attempt) {
+func (s *Server) serveConnection(connections *connections.Connections, limit *connlimit.Limiter, rw net.Conn, attempt *handshake.Attempt) {
 	if attempt != nil {
 		if err := attempt.Run(s.cfg.HandshakeTimeout); err != nil {
 			s.cfg.Errors(fmt.Errorf("%v: handshake failed: %w", rw.RemoteAddr(), err))
 			return
 		}
 	}
+	// Only connections that completed their handshake take a slot, so
+	// handshakes, which MaxPendingHandshakes bounds, cannot use up the slots.
+	if !limit.Acquire(rw) {
+		return
+	}
+	defer limit.Release()
 	inactivityMonitor := s.cfg.CreateInactivityMonitor()
 	requestMonitor := s.cfg.RequestMonitor
 	cc := s.createConn(coapNet.NewConn(rw), inactivityMonitor, requestMonitor)
@@ -168,6 +179,7 @@ func (s *Server) Serve(l Listener) error {
 
 	connections := connections.New()
 	pending := handshake.NewPending(s.cfg.MaxPendingHandshakes)
+	limit := connlimit.New(s.cfg.MaxConnections, s.cfg.Errors)
 	s.cfg.PeriodicRunner(func(now time.Time) bool {
 		connections.CheckExpirations(now)
 		return s.ctx.Err() == nil
@@ -182,6 +194,10 @@ func (s *Server) Serve(l Listener) error {
 		if err != nil || rw == nil {
 			continue
 		}
+		// Refuse before the handshake when the server is full anyway.
+		if !limit.Admit(rw) {
+			continue
+		}
 		var attempt *handshake.Attempt
 		if h, ok := rw.(handshake.Conn); ok {
 			attempt = pending.Admit(s.ctx, h)
@@ -193,7 +209,7 @@ func (s *Server) Serve(l Listener) error {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			s.serveConnection(connections, rw, attempt)
+			s.serveConnection(connections, limit, rw, attempt)
 		}()
 	}
 }

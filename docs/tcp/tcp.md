@@ -28,6 +28,18 @@ TCP-TLS completes the handshake before creating the CoAP session and calling
 handshakes from completing; large fleets may need a higher limit for
 simultaneous reconnects.
 
+## Server connection limit
+
+TCP and TCP-TLS servers serve at most 4,096 connections at once by default.
+`options.WithMaxConnections` changes the limit; zero disables it. A connection
+over the limit is closed as soon as it is accepted, while existing connections
+remain served. With TLS, a connection takes a slot only once its handshake has completed, so pending handshakes, which `options.WithMaxPendingHandshakes` bounds, cannot use up the slots. Refusals are reported through the error callback with
+`ErrMaxConnectionsReached`, at most once per minute.
+
+Deployments that serve more than 4,096 clients at once must raise the limit.
+A connection keeps its slot until it closes, so an inactivity monitor or
+keepalive whose callback does not close the connection keeps it counted.
+
 ## Write deadlines
 
 Server writes use a five-second timeout by default, configurable with

@@ -26,6 +26,9 @@ type OnNewConnFunc = func(*udpClient.Conn)
 
 type GetMIDFunc = func() int32
 
+// DefaultMaxConnections is the default number of connections served at once.
+const DefaultMaxConnections uint32 = 4096
+
 var DefaultConfig = func() Config {
 	opts := Config{
 		Common: config.NewCommon[*udpClient.Conn](),
@@ -51,6 +54,7 @@ var DefaultConfig = func() Config {
 		GetMID:                              message.GetMID,
 		MTU:                                 udpClient.DefaultMTU,
 		MaxPendingMessages:                  udpClient.DefaultMaxPendingMessages,
+		MaxConnections:                      DefaultMaxConnections,
 		WriteTimeout:                        5 * time.Second,
 	}
 	opts.Handler = func(w *responsewriter.ResponseWriter[*udpClient.Conn], r *pool.Message) {
@@ -81,6 +85,10 @@ type Config struct {
 	// MaxPendingHandshakes limits concurrent server-side handshakes.
 	// Zero disables the limit.
 	MaxPendingHandshakes uint32
+	// MaxConnections limits the connections served at once; zero disables the
+	// limit. A connection over it is closed once accepted, and one counts only
+	// after its handshake.
+	MaxConnections uint32
 	// MaxPendingMessages limits in-flight duplicate suppression per connection.
 	// Zero disables in-flight tracking.
 	MaxPendingMessages uint32

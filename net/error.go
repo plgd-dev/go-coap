@@ -18,6 +18,10 @@ var (
 	// ErrServerClosed is returned by Serve of a UDP, TCP or DTLS server that has
 	// already served or was stopped: a server serves only once.
 	ErrServerClosed = errors.New("coap: server closed")
+	// ErrMaxConnectionsReached is reported by a UDP, TCP or DTLS server that
+	// refuses a new connection because it serves as many as its MaxConnections
+	// allows.
+	ErrMaxConnectionsReached = errors.New("coap: maximum connections reached")
 )
 
 func IsCancelOrCloseError(err error) bool {

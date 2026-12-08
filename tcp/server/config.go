@@ -25,6 +25,9 @@ type GoPoolFunc = func(func()) error
 // OnNewConnFunc is the callback for new connections.
 type OnNewConnFunc = func(*client.Conn)
 
+// DefaultMaxConnections is the default number of connections served at once.
+const DefaultMaxConnections uint32 = 4096
+
 var DefaultConfig = func() Config {
 	opts := Config{
 		Common: config.NewCommon[*client.Conn](),
@@ -48,6 +51,7 @@ var DefaultConfig = func() Config {
 		ConnectionCacheSize:  2 * 1024,
 		HandshakeTimeout:     handshake.DefaultTimeout,
 		MaxPendingHandshakes: handshake.DefaultLimit,
+		MaxConnections:       DefaultMaxConnections,
 		WriteTimeout:         5 * time.Second,
 	}
 	opts.Handler = func(w *responsewriter.ResponseWriter[*client.Conn], _ *pool.Message) {
@@ -71,6 +75,10 @@ type Config struct {
 	HandshakeTimeout time.Duration
 	// MaxPendingHandshakes limits concurrent TLS handshakes; zero disables the limit.
 	MaxPendingHandshakes uint32
+	// MaxConnections limits the connections served at once; zero disables the
+	// limit. A connection over it is closed once accepted, and with TLS one
+	// counts only after its handshake.
+	MaxConnections uint32
 	// WriteTimeout bounds network writes. Nonpositive values disable the timeout.
 	WriteTimeout time.Duration
 }
