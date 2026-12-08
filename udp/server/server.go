@@ -55,6 +55,8 @@ type Server struct {
 	nextMIDOverflowWarning time.Time
 	// nextClosingLimitWarning rate-limits ErrClosingConnectionsLimit reports.
 	nextClosingLimitWarning time.Time
+	// nextMaxConnectionsWarning rate-limits ErrMaxConnectionsReached reports.
+	nextMaxConnectionsWarning time.Time
 
 	listenMutex sync.Mutex
 	listen      *coapNet.UDPConn
@@ -395,6 +397,8 @@ func (s *Server) reportGetConnError(addr *net.UDPAddr, err error) {
 		report = s.shouldReportMIDOverflow(time.Now())
 	case errors.Is(err, ErrClosingConnectionsLimit):
 		report = s.shouldReport(&s.nextClosingLimitWarning, time.Now())
+	case errors.Is(err, ErrMaxConnectionsReached):
+		report = s.shouldReport(&s.nextMaxConnectionsWarning, time.Now())
 	}
 	if report {
 		s.cfg.Errors(fmt.Errorf("%v: cannot get client connection: %w", addr, err))
@@ -627,6 +631,10 @@ const maxClosingConns = 4096
 // handlers to return or running their OnClose callbacks.
 var ErrClosingConnectionsLimit = errors.New("too many closed connections are still waiting for handlers or running OnClose callbacks")
 
+// ErrMaxConnectionsReached means that no new connection is created because the
+// server holds MaxConnections connections already.
+var ErrMaxConnectionsReached = errors.New("maximum UDP connections reached")
+
 func (s *Server) getConns() []*client.Conn {
 	s.connsMutex.Lock()
 	defer s.connsMutex.Unlock()
@@ -790,6 +798,11 @@ func (s *Server) getOrCreateConn(udpConn *coapNet.UDPConn, raddr, laddr *net.UDP
 	// connections: a connection is either in that snapshot or never created.
 	if s.ctx.Err() != nil {
 		return nil, false, errServerShuttingDown
+	}
+	// Closed connections leave s.conns as soon as their close starts; those
+	// still closing are bounded by the closing-connection limits instead.
+	if s.cfg.MaxConnections != 0 && uint64(len(s.conns)) >= uint64(s.cfg.MaxConnections) {
+		return nil, false, ErrMaxConnectionsReached
 	}
 	endpoint := getEndpointKey(raddr)
 	// Checked before the message-ID sequence is acquired, so a refused peer
@@ -990,7 +1003,9 @@ func (s *Server) getConn(l *coapNet.UDPConn, raddr *net.UDPAddr, laddr *net.UDPA
 	return cc, created, nil
 }
 
-// NewConn creates or gets a connection for the provided remote address.
+// NewConn creates or gets a connection for the provided remote address. A new
+// connection counts against MaxConnections: at the limit NewConn returns
+// ErrMaxConnectionsReached.
 //
 // Optional laddr may be used to pin a concrete local address when the listener is bound to a wildcard address.
 // If laddr is omitted or nil, listener's local address is used.

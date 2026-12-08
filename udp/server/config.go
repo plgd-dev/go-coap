@@ -34,6 +34,9 @@ type GetMIDFunc = func() int32
 // DefaultMaxEndpointMessageIDs is the default number of retained peer sequences.
 const DefaultMaxEndpointMessageIDs uint32 = 4096
 
+// DefaultMaxConnections is the default number of connections a UDP server holds.
+const DefaultMaxConnections uint32 = 4096
+
 // EndpointMessageIDOverflowMode controls admission when the MID cache is full.
 type EndpointMessageIDOverflowMode uint8
 
@@ -85,6 +88,7 @@ var DefaultConfig = func() Config {
 		GetMID:                              message.GetMID,
 		MTU:                                 udpClient.DefaultMTU,
 		MaxPendingMessages:                  udpClient.DefaultMaxPendingMessages,
+		MaxConnections:                      DefaultMaxConnections,
 		EndpointMessageIDCache:              DefaultEndpointMessageIDCacheConfig(),
 		WriteTimeout:                        5 * time.Second,
 	}
@@ -134,6 +138,15 @@ type Config struct {
 	// MaxPendingMessages limits in-flight duplicate suppression per connection.
 	// Zero disables in-flight tracking.
 	MaxPendingMessages uint32
+	// MaxConnections limits the connections the server holds; zero disables the
+	// limit. It counts connections, one per remote and local address pair, so a
+	// peer reaching a wildcard listener through several local addresses holds
+	// several. Connections created by NewConn count as well. A closed connection
+	// frees its slot once its close starts; connections still closing are
+	// bounded separately. A connection keeps its slot until it is closed, so an
+	// inactivity monitor or keepalive whose callback does not close the
+	// connection keeps it counted.
+	MaxConnections uint32
 	// WriteTimeout bounds a UDP write, including time waiting for the shared
 	// socket. Nonpositive values disable the timeout; the default is five seconds.
 	WriteTimeout time.Duration

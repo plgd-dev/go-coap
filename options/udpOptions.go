@@ -98,6 +98,24 @@ func WithMaxPendingMessages(maxPendingMessages uint32) MaxPendingMessagesOpt {
 	return MaxPendingMessagesOpt{maxPendingMessages: maxPendingMessages}
 }
 
+// MaxConnectionsOpt configures the UDP server's active peer connection limit.
+type MaxConnectionsOpt struct {
+	maxConnections uint32
+}
+
+func (o MaxConnectionsOpt) UDPServerApply(cfg *udpServer.Config) {
+	cfg.MaxConnections = o.maxConnections
+}
+
+// WithMaxConnections limits the connections a UDP server holds (default: 4096).
+// Zero disables the limit. At the limit, datagrams from peers without a
+// connection are dropped and NewConn returns ErrMaxConnectionsReached; existing
+// connections continue to be served. See udpServer.Config.MaxConnections for
+// what counts.
+func WithMaxConnections(maxConnections uint32) MaxConnectionsOpt {
+	return MaxConnectionsOpt{maxConnections: maxConnections}
+}
+
 // EndpointMessageIDOverflowMode selects the UDP server MID cache overflow policy.
 type EndpointMessageIDOverflowMode = udpServer.EndpointMessageIDOverflowMode
 
@@ -130,7 +148,8 @@ func (o EndpointMessageIDCacheOpt) UDPServerApply(cfg *udpServer.Config) {
 // Active peers and peers whose last connection closed less than
 // client.ExchangeLifetime ago are retained. Fail-open admits new peers with
 // untracked sequences, potentially reusing MIDs; fail-closed rejects them.
-// Spoofed UDP addresses can trigger the overflow policy or exhaust memory.
+// Spoofed UDP addresses can trigger the overflow policy and consume active peer
+// slots; use WithMaxConnections to bound those slots.
 // MID wraparound, caller-assigned IDs and process restarts are not tracked.
 func WithEndpointMessageIDCache(config EndpointMessageIDCacheConfig) EndpointMessageIDCacheOpt {
 	return EndpointMessageIDCacheOpt{config: config}
