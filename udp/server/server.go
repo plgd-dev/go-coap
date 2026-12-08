@@ -36,12 +36,13 @@ type Server struct {
 	conns      map[string]*client.Conn
 	// openPeers and closingPeers count, per remote endpoint (getEndpointKey),
 	// the connections whose close has not started yet and those whose close
-	// (including OnClose callbacks) is still running, whatever local address
+	// (waiting for active handlers, then OnClose callbacks) is still running,
+	// whatever local address
 	// (wildcard or concrete) they were keyed by.
 	openPeers    map[string]int
 	closingPeers map[string]int
-	// closingTotal counts connections whose close (including OnClose callbacks)
-	// is still running; at maxClosingConns only replacements for peers whose
+	// closingTotal counts connections whose close (waiting for active handlers,
+	// then OnClose callbacks) is still running; at maxClosingConns only replacements for peers whose
 	// previous connection is still closing are admitted (closingAdmissionErr).
 	closingTotal    int
 	maxClosingConns int
@@ -614,9 +615,9 @@ var (
 )
 
 // maxClosingConnsPerPeer limits admission for a peer (remote endpoint, whatever
-// local address its connections were keyed by) whose connections are still
-// running OnClose callbacks: no connection is created for it while that many
-// are pending. Below the server-wide maxClosingConns a replacement is created
+// local address its connections were keyed by) whose closed connections are
+// still waiting for their active handlers to return or running their OnClose
+// callbacks: no connection is created for it while that many are pending. Below the server-wide maxClosingConns a replacement is created
 // while fewer are pending, so a closed peer stays reachable without waiting
 // for its callbacks; at that limit the peer's closing and open connections
 // together must stay below this value (see maxClosingConns). Connections of
@@ -624,23 +625,26 @@ var (
 // wildcard listener) may still close together beyond it.
 const maxClosingConnsPerPeer = 2
 
-// maxClosingConns limits admission while closed connections are still running
-// OnClose callbacks: each holds a goroutine and its session until the
-// callbacks return. At this limit no connection is created for a new peer
-// (ErrClosingConnectionsLimit), so with slow callbacks a stream of new peers
-// cannot keep adding closing state; existing connections keep being served
-// and a peer whose previous connection is still closing gets a replacement
-// while its closing and open connections together stay below
-// maxClosingConnsPerPeer. A peer whose close has already finished
-// counts as new again, so while many callbacks are still running after a mass
-// expiry such peers are refused until enough callbacks return. Connections
-// that were already open may still close together beyond this limit, which
-// does not bound how many connections can be open at once.
+// maxClosingConns limits admission while closed connections are still closing:
+// waiting for their active handlers (see
+// client.Conn.StopReceivedMessageProcessing) to return, then running their
+// OnClose callbacks. Each holds a goroutine and its session until then. At
+// this limit no connection is created for a new peer
+// (ErrClosingConnectionsLimit), so with slow handlers or callbacks a stream of
+// new peers cannot keep adding closing state; existing connections keep being
+// served and a peer whose previous connection is still closing gets a
+// replacement while its closing and open connections together stay below
+// maxClosingConnsPerPeer. A peer whose close has already finished counts as
+// new again, so while many closes are still running after a mass expiry such
+// peers are refused until enough of them finish. Connections that were
+// already open may still close together beyond this limit, which does not
+// bound how many connections can be open at once.
 const maxClosingConns = 4096
 
 // ErrClosingConnectionsLimit means that no new connection is created because
-// too many closed connections are still running their OnClose callbacks.
-var ErrClosingConnectionsLimit = errors.New("too many connections are still running OnClose callbacks")
+// too many closed connections are still closing: waiting for their active
+// handlers to return or running their OnClose callbacks.
+var ErrClosingConnectionsLimit = errors.New("too many closed connections are still waiting for handlers or running OnClose callbacks")
 
 func (s *Server) getConns() []*client.Conn {
 	s.connsMutex.Lock()
