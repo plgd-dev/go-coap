@@ -160,3 +160,36 @@ func TestServerMaxConnectionsListenerClosedWhileFull(t *testing.T) {
 		t.Fatal("Serve did not return after the listener of a full server was closed")
 	}
 }
+
+// Closing the listener of a full server stops it before it waits for its
+// connections, so a pending handshake does not hold Serve until the handshake
+// times out.
+func TestTLSServerMaxConnectionsListenerClosedWhileHandshaking(t *testing.T) {
+	serverCfg, clientCfg, _, err := createTLSConfig()
+	require.NoError(t, err)
+	listener, err := coapNet.NewTLSListener("tcp4", "127.0.0.1:0", serverCfg)
+	require.NoError(t, err)
+	s := tcp.NewServer(options.WithMaxConnections(1), options.WithHandshakeTimeout(time.Minute))
+	defer s.Stop()
+	served := make(chan error, 1)
+	go func() { served <- s.Serve(listener) }()
+	addr := listener.Addr().String()
+
+	// Accepted first; never starts its handshake.
+	idle, err := net.Dial("tcp4", addr)
+	require.NoError(t, err)
+	defer idle.Close()
+
+	cc, err := tcp.Dial(addr, options.WithTLS(clientCfg))
+	require.NoError(t, err)
+	defer cc.Close()
+	require.NoError(t, ping(t, cc, 5*time.Second))
+
+	require.NoError(t, listener.Close())
+	select {
+	case err := <-served:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("a pending handshake kept Serve from returning")
+	}
+}

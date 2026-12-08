@@ -10,6 +10,7 @@ import (
 
 	"github.com/plgd-dev/go-coap/v3/internal/connlimit"
 	"github.com/plgd-dev/go-coap/v3/internal/handshake"
+	coapNet "github.com/plgd-dev/go-coap/v3/net"
 )
 
 // Listener accepts connections.
@@ -29,7 +30,9 @@ type closeNotifier interface {
 func untilClosed(ctx context.Context, l Listener) (context.Context, context.CancelFunc) {
 	n, ok := l.(closeNotifier)
 	if !ok {
-		return ctx, func() {}
+		return ctx, func() {
+			// Nothing to release: ctx is returned as it is.
+		}
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	go func() {
@@ -83,8 +86,6 @@ func Run(ctx context.Context, l Listener, wg *sync.WaitGroup, cfg Config) {
 	waitCtx, stopWaiting := untilClosed(ctx, l)
 	defer stopWaiting()
 	state := &loop{
-		ctx:     ctx,
-		waitCtx: waitCtx,
 		wg:      wg,
 		cfg:     cfg,
 		pending: handshake.NewPending(cfg.MaxPendingHandshakes),
@@ -95,6 +96,7 @@ func Run(ctx context.Context, l Listener, wg *sync.WaitGroup, cfg Config) {
 		// the listener's backlog, which bounds them, instead of being
 		// accepted, handshaken and closed.
 		if !state.limit.WaitFree(waitCtx) {
+			state.waitEnded(ctx)
 			return
 		}
 		rw, err := l.AcceptWithContext(ctx)
@@ -104,7 +106,7 @@ func Run(ctx context.Context, l Listener, wg *sync.WaitGroup, cfg Config) {
 		if err != nil || rw == nil {
 			continue
 		}
-		if !state.start(rw) {
+		if !state.start(ctx, waitCtx, rw) {
 			return
 		}
 	}
@@ -112,22 +114,32 @@ func Run(ctx context.Context, l Listener, wg *sync.WaitGroup, cfg Config) {
 
 // loop is the state of Run.
 type loop struct {
-	ctx     context.Context
-	waitCtx context.Context
 	wg      *sync.WaitGroup
 	cfg     Config
 	pending *handshake.Pending
 	limit   *connlimit.Limiter
 }
 
+// waitEnded handles the end of a wait for a free slot. If ctx has not ended,
+// the listener was closed during the wait, which no Accept reported: it is
+// reported to CheckAcceptError as Accept would have, so that the server stops
+// and cancels the pending handshakes before it waits for them.
+func (l *loop) waitEnded(ctx context.Context) {
+	if ctx.Err() == nil {
+		l.cfg.CheckAcceptError(coapNet.ErrListenerIsClosed)
+	}
+}
+
 // start starts handling an accepted connection and reports whether to keep
-// accepting.
-func (l *loop) start(rw net.Conn) bool {
+// accepting. Its handshake, if any, is bound to ctx; waitCtx bounds the wait
+// for a free slot.
+func (l *loop) start(ctx, waitCtx context.Context, rw net.Conn) bool {
 	// The free slot seen before Accept may have been taken while Accept was
 	// blocked: hold this one connection, not yet handshaken, until a slot
 	// frees up.
-	if !l.limit.WaitFree(l.waitCtx) {
+	if !l.limit.WaitFree(waitCtx) {
 		_ = rw.Close()
+		l.waitEnded(ctx)
 		return false
 	}
 	h, ok := rw.(handshake.Conn)
@@ -143,7 +155,7 @@ func (l *loop) start(rw net.Conn) bool {
 		}
 		return true
 	}
-	attempt := l.pending.Admit(l.ctx, h)
+	attempt := l.pending.Admit(ctx, h)
 	if attempt == nil {
 		_ = rw.Close()
 		return false
