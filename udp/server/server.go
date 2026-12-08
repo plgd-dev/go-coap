@@ -633,7 +633,7 @@ var ErrClosingConnectionsLimit = errors.New("too many closed connections are sti
 
 // ErrMaxConnectionsReached means that no new connection is created because the
 // server holds MaxConnections connections already.
-var ErrMaxConnectionsReached = errors.New("maximum UDP connections reached")
+var ErrMaxConnectionsReached = coapNet.ErrMaxConnectionsReached
 
 func (s *Server) getConns() []*client.Conn {
 	s.connsMutex.Lock()

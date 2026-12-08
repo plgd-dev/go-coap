@@ -57,6 +57,32 @@ errors are reported through the configured error callback with
 `handshake failed`. A sustained flood can still prevent slow handshakes from
 completing; large fleets may need a higher limit for simultaneous reconnects.
 
+## Server connection limit
+
+DTLS servers serve at most 4,096 connections at once by default.
+`options.WithMaxConnections` changes the limit; zero disables it. Existing
+connections remain served at the limit.
+
+While the server is full, it stops accepting connections and starts no
+handshake. Datagrams from new peers wait in the listener's accept queue, which
+pion/dtls bounds to 128 peers and beyond which it drops them; clients
+retransmit their handshake and are accepted once a connection closes and frees
+a slot. A client that needs to fail fast must bound its handshake or first
+request with a timeout.
+
+A connection takes a slot only once its handshake has completed, so pending
+handshakes, which `options.WithMaxPendingHandshakes` bounds, cannot use up the
+slots. Several connections may start their handshakes while a slot is free;
+one that completes its handshake after the slots have been taken is closed
+then.
+
+That the server is full is reported through the error callback with
+`ErrMaxConnectionsReached`, at most once per minute.
+
+Deployments that serve more than 4,096 clients at once must raise the limit.
+A connection keeps its slot until it closes, so an inactivity monitor or
+keepalive whose callback does not close the connection keeps it counted.
+
 ## Write deadlines
 
 Server writes use a five-second timeout by default, configurable with

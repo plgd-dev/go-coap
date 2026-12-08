@@ -8,7 +8,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/plgd-dev/go-coap/v3/internal/handshake"
+	"github.com/plgd-dev/go-coap/v3/internal/acceptloop"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
 	coapNet "github.com/plgd-dev/go-coap/v3/net"
@@ -19,6 +19,13 @@ import (
 )
 
 // Listener defined used by coap
+//
+// While the server is full (MaxConnections), Serve does not call
+// AcceptWithContext. A listener that also has a method
+// Done() <-chan struct{}, closed when the listener is closed, as the coapNet
+// listeners do, lets Serve return when the listener is closed then; with any
+// other listener Serve returns only once a connection frees a slot or Stop is
+// called.
 type Listener interface {
 	Close() error
 	AcceptWithContext(ctx context.Context) (net.Conn, error)
@@ -27,6 +34,10 @@ type Listener interface {
 // ErrServerClosed is returned by Serve once the server has served or was
 // stopped: a server serves only once.
 var ErrServerClosed = coapNet.ErrServerClosed
+
+// ErrMaxConnectionsReached is reported when the server refuses a connection
+// because it serves MaxConnections connections already.
+var ErrMaxConnectionsReached = coapNet.ErrMaxConnectionsReached
 
 type Server struct {
 	ctx    context.Context
@@ -140,14 +151,7 @@ func (s *Server) checkAcceptError(err error) bool {
 	}
 }
 
-func (s *Server) serveConnection(connections *connections.Connections, rw net.Conn, attempt *handshake.Attempt) {
-	if attempt != nil {
-		if err := attempt.Run(s.cfg.HandshakeTimeout); err != nil {
-			s.cfg.Errors(fmt.Errorf("%v: handshake failed: %w", rw.RemoteAddr(), err))
-			return
-		}
-	}
-
+func (s *Server) serveConnection(connections *connections.Connections, rw net.Conn) {
 	inactivityMonitor := s.cfg.CreateInactivityMonitor()
 	requestMonitor := s.cfg.RequestMonitor
 	dtlsConn := coapNet.NewDTLSServerConn(rw, func(err error) {
@@ -191,35 +195,15 @@ func (s *Server) Serve(l Listener) error {
 	defer wg.Wait()
 
 	connections := connections.New()
-	pending := handshake.NewPending(s.cfg.MaxPendingHandshakes)
 	s.cfg.PeriodicRunner(func(now time.Time) bool {
 		connections.CheckExpirations(now)
 		return s.ctx.Err() == nil
 	})
 	defer connections.Close()
 
-	for {
-		rw, err := l.AcceptWithContext(s.ctx)
-		if ok := s.checkAcceptError(err); !ok {
-			return nil
-		}
-		if err != nil || rw == nil {
-			continue
-		}
-		var attempt *handshake.Attempt
-		if h, ok := rw.(handshake.Conn); ok {
-			attempt = pending.Admit(s.ctx, h)
-			if attempt == nil {
-				_ = rw.Close()
-				return nil
-			}
-		}
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			s.serveConnection(connections, rw, attempt)
-		}()
-	}
+	serve := func(rw net.Conn) { s.serveConnection(connections, rw) }
+	acceptloop.Run(s.ctx, l, &wg, acceptloop.Config{Limits: s.cfg.acceptLimits(), CheckAcceptError: s.checkAcceptError, Errors: s.cfg.Errors, Serve: serve})
+	return nil
 }
 
 // Stop stops the server without waiting for Serve to return: it cancels the

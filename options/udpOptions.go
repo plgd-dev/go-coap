@@ -98,24 +98,6 @@ func WithMaxPendingMessages(maxPendingMessages uint32) MaxPendingMessagesOpt {
 	return MaxPendingMessagesOpt{maxPendingMessages: maxPendingMessages}
 }
 
-// MaxConnectionsOpt configures the UDP server's active peer connection limit.
-type MaxConnectionsOpt struct {
-	maxConnections uint32
-}
-
-func (o MaxConnectionsOpt) UDPServerApply(cfg *udpServer.Config) {
-	cfg.MaxConnections = o.maxConnections
-}
-
-// WithMaxConnections limits the connections a UDP server holds (default: 4096).
-// Zero disables the limit. At the limit, datagrams from peers without a
-// connection are dropped and NewConn returns ErrMaxConnectionsReached; existing
-// connections continue to be served. See udpServer.Config.MaxConnections for
-// what counts.
-func WithMaxConnections(maxConnections uint32) MaxConnectionsOpt {
-	return MaxConnectionsOpt{maxConnections: maxConnections}
-}
-
 // EndpointMessageIDOverflowMode selects the UDP server MID cache overflow policy.
 type EndpointMessageIDOverflowMode = udpServer.EndpointMessageIDOverflowMode
 

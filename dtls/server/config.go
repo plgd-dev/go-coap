@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/plgd-dev/go-coap/v3/internal/acceptloop"
 	"github.com/plgd-dev/go-coap/v3/internal/handshake"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
@@ -25,6 +26,9 @@ type ErrorFunc = func(error)
 type OnNewConnFunc = func(*udpClient.Conn)
 
 type GetMIDFunc = func() int32
+
+// DefaultMaxConnections is the default number of connections served at once.
+const DefaultMaxConnections uint32 = 4096
 
 var DefaultConfig = func() Config {
 	opts := Config{
@@ -51,6 +55,7 @@ var DefaultConfig = func() Config {
 		GetMID:                              message.GetMID,
 		MTU:                                 udpClient.DefaultMTU,
 		MaxPendingMessages:                  udpClient.DefaultMaxPendingMessages,
+		MaxConnections:                      DefaultMaxConnections,
 		WriteTimeout:                        5 * time.Second,
 	}
 	opts.Handler = func(w *responsewriter.ResponseWriter[*udpClient.Conn], r *pool.Message) {
@@ -81,6 +86,10 @@ type Config struct {
 	// MaxPendingHandshakes limits concurrent server-side handshakes.
 	// Zero disables the limit.
 	MaxPendingHandshakes uint32
+	// MaxConnections limits the connections served at once; zero disables the
+	// limit. At the limit the server accepts no connection until one closes,
+	// and a connection counts only after its handshake.
+	MaxConnections uint32
 	// MaxPendingMessages limits in-flight duplicate suppression per connection.
 	// Zero disables in-flight tracking.
 	MaxPendingMessages uint32
@@ -89,4 +98,8 @@ type Config struct {
 	// QBlockwiseMode is Disabled by default.
 	QBlockwiseMode   blockwise.QBlockwiseMode
 	QBlockwiseConfig blockwise.QBlockwiseConfig
+}
+
+func (cfg *Config) acceptLimits() acceptloop.Limits {
+	return acceptloop.Limits{MaxPendingHandshakes: cfg.MaxPendingHandshakes, HandshakeTimeout: cfg.HandshakeTimeout, MaxConnections: cfg.MaxConnections}
 }
