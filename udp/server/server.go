@@ -12,6 +12,7 @@ import (
 
 	"github.com/plgd-dev/go-coap/v3/internal/writecontext"
 	"github.com/plgd-dev/go-coap/v3/message"
+	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
 	coapNet "github.com/plgd-dev/go-coap/v3/net"
 	"github.com/plgd-dev/go-coap/v3/net/blockwise"
@@ -231,9 +232,15 @@ func (s *Server) maybeRejectMalformedConfirmable(l *coapNet.UDPConn, cc *client.
 		return
 	}
 
-	resetDatagram, err := makeResetDatagram(malformedErr.MessageID)
+	s.sendReset(l, raddr, cm, malformedErr.MessageID, "malformed confirmable packet")
+}
+
+// sendReset sends a Reset for the message with the given ID to raddr through
+// l; what names the rejected message in error reports.
+func (s *Server) sendReset(l *coapNet.UDPConn, raddr *net.UDPAddr, cm *coapNet.ControlMessage, mid int32, what string) {
+	resetDatagram, err := makeResetDatagram(mid)
 	if err != nil {
-		s.cfg.Errors(fmt.Errorf("%v: cannot build reset for malformed confirmable packet: %w", cc.RemoteAddr(), err))
+		s.cfg.Errors(fmt.Errorf("%v: cannot build reset for %s: %w", raddr, what, err))
 		return
 	}
 	ctx, cancel := writecontext.New(context.Background(), s.ctx, s.cfg.WriteTimeout)
@@ -246,8 +253,60 @@ func (s *Server) maybeRejectMalformedConfirmable(l *coapNet.UDPConn, cc *client.
 		}))
 	}
 	if err := l.WriteWithOptions(resetDatagram, writeOpts...); err != nil {
-		s.cfg.Errors(fmt.Errorf("%v: cannot send reset for malformed confirmable packet: %w", cc.RemoteAddr(), err))
+		s.cfg.Errors(fmt.Errorf("%v: cannot send reset for %s: %w", raddr, what, err))
 	}
+}
+
+// coapVersion is the only CoAP version (RFC 7252 §3).
+const coapVersion = 1
+
+// handledWithoutConn handles a datagram from a peer that has no connection
+// and reports whether it did. Such a connection would have no exchange in
+// flight, so only a request can start anything on it: any other message is
+// handled here, and no connection, which would hold a MaxConnections slot, is
+// created for it. A message of an unknown CoAP version is ignored (RFC 7252
+// §3); a Confirmable message that is not a request (a CoAP ping or a response
+// nothing waits for) is rejected with a Reset, and other non-requests are
+// ignored (RFC 7252 §4.2, §4.3). A response that may answer a multicast
+// request of the server is left to the connection, which passes it to the
+// multicast handler. Datagrams too short for a header are left to the
+// connection, which reports them as malformed.
+func (s *Server) handledWithoutConn(l *coapNet.UDPConn, raddr, laddr *net.UDPAddr, cm *coapNet.ControlMessage, datagram []byte) bool {
+	const headerLen = 4
+	if len(datagram) < headerLen {
+		return false
+	}
+	if datagram[0]>>6 != coapVersion {
+		return true
+	}
+	code := codes.Code(datagram[1])
+	if code != codes.Empty && code < 32 {
+		// A request (class 0 with a nonzero detail).
+		return false
+	}
+	if s.hasConn(raddr, laddr) {
+		return false
+	}
+	if code >= 64 {
+		tkl := int(datagram[0] & 0x0f)
+		if tkl <= message.MaxTokenSize && len(datagram) >= headerLen+tkl {
+			if _, ok := s.multicastHandler.Load(message.Token(datagram[headerLen : headerLen+tkl]).Hash()); ok {
+				return false
+			}
+		}
+	}
+	if message.Type((datagram[0]>>4)&0x03) == message.Confirmable {
+		s.sendReset(l, raddr, cm, int32(binary.BigEndian.Uint16(datagram[2:4])), "confirmable non-request from a peer without a connection")
+	}
+	return true
+}
+
+// hasConn reports whether the peer at raddr, reached through laddr, has a
+// connection.
+func (s *Server) hasConn(raddr, laddr *net.UDPAddr) bool {
+	s.connsMutex.Lock()
+	defer s.connsMutex.Unlock()
+	return s.findConn(getConnKey(raddr, laddr), raddr, laddr) != nil
 }
 
 func isUnknownVersionError(err error) bool {
@@ -365,6 +424,9 @@ func (s *Server) Serve(l *coapNet.UDPConn) error {
 			return err
 		}
 
+		if s.handledWithoutConn(l, packet.raddr, laddr, packet.cm, packet.buf) {
+			continue
+		}
 		cc, created, err := s.getConn(l, packet.raddr, laddr, true)
 		if err != nil {
 			s.reportGetConnError(packet.raddr, err)

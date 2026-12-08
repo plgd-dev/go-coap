@@ -322,9 +322,10 @@ func TestServerRejectsMalformedConfirmableWithoutTearingDownConnection(t *testin
 		require.NoError(t, errC)
 	}()
 
-	// Create the per-peer connection with a valid ping and verify RST response.
-	pong := sendAndReadUDPDatagram(t, cli, []byte{0x40, 0x00, 0x11, 0x11})
-	requireResetWithMID(t, pong, 0x1111)
+	// Create the per-peer connection with a request (a ping from a peer without
+	// a connection is answered without creating one).
+	resp := sendAndReadUDPDatagram(t, cli, []byte{0x50, 0x01, 0x11, 0x11})
+	require.Equal(t, byte(codes.NotFound), resp[1])
 	require.Eventually(t, func() bool {
 		return newConnCount.Load() == 1
 	}, time.Second, 10*time.Millisecond)
@@ -334,7 +335,7 @@ func TestServerRejectsMalformedConfirmableWithoutTearingDownConnection(t *testin
 	requireResetWithMID(t, rst, 0x2222)
 
 	// Verify the same per-peer connection remains alive and is reused.
-	pong = sendAndReadUDPDatagram(t, cli, []byte{0x40, 0x00, 0x33, 0x33})
+	pong := sendAndReadUDPDatagram(t, cli, []byte{0x40, 0x00, 0x33, 0x33})
 	requireResetWithMID(t, pong, 0x3333)
 	require.Equal(t, int32(1), newConnCount.Load(), "malformed datagram must not recreate per-peer connection")
 }
@@ -380,9 +381,14 @@ func TestServerDoesNotRetainConnectionForMalformedFirstPacket(t *testing.T) {
 	requireResetWithMID(t, rst, 0x4444)
 	require.Equal(t, int32(1), newConnCount.Load())
 
-	// A valid packet from the same peer must create a new connection.
+	// A ping from the same peer is answered without creating a connection.
 	rst = sendAndReadUDPDatagram(t, cli, []byte{0x40, 0x00, 0x55, 0x55})
 	requireResetWithMID(t, rst, 0x5555)
+	require.Equal(t, int32(1), newConnCount.Load())
+
+	// A valid request from the same peer must create a new connection.
+	resp := sendAndReadUDPDatagram(t, cli, []byte{0x50, 0x01, 0x66, 0x66})
+	require.Equal(t, byte(codes.NotFound), resp[1])
 	require.Equal(t, int32(2), newConnCount.Load())
 }
 
@@ -493,7 +499,8 @@ func TestServerCleanUpConns(t *testing.T) {
 		require.NoError(t, errC)
 		<-cc.Done()
 	}()
-	err = cc.Ping(ctx)
+	// A request creates the server-side connection; a ping would not.
+	_, err = cc.Get(ctx, "/")
 	require.NoError(t, err)
 }
 
@@ -552,10 +559,10 @@ func TestServerInactiveMonitor(t *testing.T) {
 		checkClose.Release(1)
 	})
 
-	// send ping to create serverside connection
+	// A request creates the server-side connection; a ping would not.
 	ctxPing, cancel := context.WithTimeout(ctx, time.Second)
 	defer cancel()
-	err = cc.Ping(ctxPing)
+	_, err = cc.Get(ctxPing, "/")
 	require.NoError(t, err)
 
 	err = cc.Ping(ctxPing)
@@ -630,10 +637,10 @@ func TestServerKeepAliveMonitor(t *testing.T) {
 		checkClose.Release(1)
 	})
 
-	// send ping to create serverside connection
+	// A request creates the server-side connection; a ping would not.
 	ctx, cancel = context.WithTimeout(ctx, time.Second)
 	defer cancel()
-	err = cc.Ping(ctx)
+	_, err = cc.Get(ctx, "/")
 	require.NoError(t, err)
 
 	err = checkClose.Acquire(ctx, 2)
