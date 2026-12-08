@@ -1802,22 +1802,24 @@ func (cc *Conn) hasCachedResponse(mid int32) bool {
 	return ok && err == nil
 }
 
-// cachedDuplicateContext marks a duplicate that was admitted only to be
-// answered from the response cache, by wrapping the context of the request.
-// ProcessReceivedMessage unwraps it before the processor runs, so no context
-// that a processor sees or derives carries the mark.
-type cachedDuplicateContext struct{ context.Context }
+// cachedDuplicateKey marks a duplicate that was admitted only to be answered
+// from the response cache: the context of the request carries, under this
+// key, the context it had before. ProcessReceivedMessage takes the mark off
+// before the processor runs, so no context that a processor sees or derives
+// carries it.
+type cachedDuplicateKey struct{}
 
 func markCachedDuplicate(req *pool.Message) {
-	req.SetContext(cachedDuplicateContext{req.Context()})
+	ctx := req.Context()
+	req.SetContext(context.WithValue(ctx, cachedDuplicateKey{}, ctx))
 }
 
 // takeCachedDuplicateMark reports whether req was marked by
 // markCachedDuplicate and gives it back the context it had before.
 func takeCachedDuplicateMark(req *pool.Message) bool {
-	marked, ok := req.Context().(cachedDuplicateContext)
+	unmarked, ok := req.Context().Value(cachedDuplicateKey{}).(context.Context)
 	if ok {
-		req.SetContext(marked.Context)
+		req.SetContext(unmarked)
 	}
 	return ok
 }
