@@ -262,7 +262,8 @@ const coapVersion = 1
 
 // handledWithoutConn handles a datagram from a peer that has no connection
 // and reports whether it did. Such a connection would have no exchange in
-// flight, so only a request can start anything on it: any other message is
+// flight, so only a Confirmable or Non-confirmable request can start anything
+// on it: any other message, an ACK or RST carrying a request code included, is
 // handled here, and no connection, which would hold a MaxConnections slot, is
 // created for it. A message of an unknown CoAP version is ignored (RFC 7252
 // §3); a Confirmable message that is not a request (a CoAP ping or a response
@@ -280,8 +281,10 @@ func (s *Server) handledWithoutConn(l *coapNet.UDPConn, raddr, laddr *net.UDPAdd
 		return true
 	}
 	code := codes.Code(datagram[1])
-	if code != codes.Empty && code < 32 {
-		// A request (class 0 with a nonzero detail).
+	typ := message.Type((datagram[0] >> 4) & 0x03)
+	if code != codes.Empty && code < 32 && (typ == message.Confirmable || typ == message.NonConfirmable) {
+		// A request (class 0 with a nonzero detail). One carried by an ACK or
+		// RST can start nothing on a new connection.
 		return false
 	}
 	if s.hasConn(raddr, laddr) {
@@ -295,7 +298,7 @@ func (s *Server) handledWithoutConn(l *coapNet.UDPConn, raddr, laddr *net.UDPAdd
 			}
 		}
 	}
-	if message.Type((datagram[0]>>4)&0x03) == message.Confirmable {
+	if typ == message.Confirmable {
 		s.sendReset(l, raddr, cm, int32(binary.BigEndian.Uint16(datagram[2:4])), "confirmable non-request from a peer without a connection")
 	}
 	return true

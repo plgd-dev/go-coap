@@ -2456,6 +2456,13 @@ func (cc *Conn) Process(cm *coapNet.ControlMessage, datagram []byte) error {
 		cc.ReleaseMessage(req)
 		return nil
 	}
+	// A Reset must be Empty (RFC 7252 section 4.2): any other is a format
+	// error and is silently ignored, so that it neither reaches a handler as a
+	// request nor cancels a transmission.
+	if req.Type() == message.Reset && req.Code() != codes.Empty {
+		cc.ReleaseMessage(req)
+		return nil
+	}
 	// ACK-embedded Block2 continuations are a supported legacy request path.
 	if req.Type() == message.Acknowledgement && codes.IsRequestClassCode(req.Code()) &&
 		!req.HasOption(message.Block2) {

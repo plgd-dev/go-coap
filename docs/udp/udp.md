@@ -34,12 +34,16 @@ other, so its OnClose callbacks run. `options.WithEvictIdleConnectionsAfter`
 changes the idle time; zero disables eviction, so a full server refuses new
 peers.
 
-Only a request creates a connection. A datagram from a peer without one that
-cannot start anything on it, such as a CoAP ping, an empty ACK, a Reset or a
-response nothing waits for, creates none and takes no slot: a Confirmable one
+Only a Confirmable or Non-confirmable request creates a connection. A datagram
+from a peer without one that cannot start anything on it, such as a CoAP ping,
+an ACK or a Reset, even one carrying a request code, or a response nothing
+waits for, creates none and takes no slot: a Confirmable one
 is answered with a Reset, the others are ignored. A response to a multicast
 request of the server is the exception and still reaches a connection.
 `OnNewConn` is therefore not called for such datagrams.
+
+A Reset that is not Empty is a format error (RFC 7252 section 4.2): UDP and
+DTLS connections ignore it, so it does not reach the handler.
 
 Plain UDP does not authenticate source addresses, so spoofed requests can
 fill the connection table. With eviction, a connection from a spoofed address,

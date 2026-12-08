@@ -52,6 +52,8 @@ func TestServerCreatesNoConnectionForNonRequests(t *testing.T) {
 		{name: "non-confirmable response", datagram: []byte{0x51, 0x45, 0x12, 0x39, 0xaa}},
 		{name: "piggybacked response", datagram: []byte{0x61, 0x45, 0x12, 0x3a, 0xaa}},
 		{name: "unknown version", datagram: []byte{0x80, 0x01, 0x12, 0x3b}},
+		{name: "ack carrying a request", datagram: []byte{0x60, 0x01, 0x12, 0x3c}},
+		{name: "reset carrying a request", datagram: []byte{0x71, 0x01, 0x12, 0x3d, 0xaa}},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -114,5 +116,51 @@ func TestServerPassesMulticastResponsesToConnection(t *testing.T) {
 	case <-handled:
 	case <-time.After(5 * time.Second):
 		t.Fatal("the multicast response did not reach the multicast handler")
+	}
+}
+
+// A Reset that is not Empty is a format error (RFC 7252 section 4.2): a
+// connection ignores it, so a Reset carrying a request code does not reach
+// the handler as a request.
+func TestConnIgnoresNonEmptyReset(t *testing.T) {
+	listener, _ := newEvictionListener(t)
+	handled := make(chan uint16, 16)
+	s := New(configOption(func(cfg *Config) {
+		cfg.Handler = func(_ *responsewriter.ResponseWriter[*client.Conn], r *pool.Message) {
+			handled <- uint16(r.MessageID())
+		}
+	}))
+	served := make(chan error, 1)
+	go func() { served <- s.Serve(listener) }()
+	t.Cleanup(func() {
+		s.Stop()
+		require.NoError(t, <-served)
+	})
+	peer, err := net.DialUDP("udp4", nil, listener.LocalAddr().(*net.UDPAddr))
+	require.NoError(t, err)
+	defer peer.Close()
+
+	for _, datagram := range [][]byte{
+		{0x50, 0x01, 0x12, 0x40},       // NON GET: creates the connection
+		{0x70, 0x01, 0x12, 0x41},       // RST GET
+		{0x71, 0x02, 0x12, 0x42, 0xaa}, // RST POST with a token
+		{0x70, 0x45, 0x12, 0x43},       // RST 2.05
+		{0x50, 0x01, 0x12, 0x44},       // NON GET
+	} {
+		_, err = peer.Write(datagram)
+		require.NoError(t, err)
+	}
+	for _, want := range []uint16{0x1240, 0x1244} {
+		select {
+		case got := <-handled:
+			require.Equal(t, want, got)
+		case <-time.After(5 * time.Second):
+			t.Fatalf("the request %#x was not handled", want)
+		}
+	}
+	select {
+	case got := <-handled:
+		t.Fatalf("the handler got %#x", got)
+	case <-time.After(100 * time.Millisecond):
 	}
 }
