@@ -1,6 +1,7 @@
 package server
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"sync"
@@ -9,6 +10,7 @@ import (
 	"time"
 
 	coapNet "github.com/plgd-dev/go-coap/v3/net"
+	"github.com/plgd-dev/go-coap/v3/udp/client"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -226,5 +228,155 @@ func TestServerMaxConnectionsCloseAdmissionRace(t *testing.T) {
 		defer s.connsMutex.Unlock()
 		return len(s.conns) == 0 && s.closingTotal == 0
 	}, 5*time.Second, time.Millisecond)
+	require.NoError(t, connInvariantsErr(s, limit))
+}
+
+// MaxConnections bounds open connections and maxClosingConns bounds admission
+// while closed ones still run OnClose callbacks; the two are separate. Closing
+// connections do not take MaxConnections slots, so a server can track up to
+// MaxConnections open connections plus the closing ones, and admits no new
+// peer once maxClosingConns closes are pending.
+func TestServerMaxConnectionsAndClosingLimitAreSeparate(t *testing.T) {
+	const limit, maxClosing = 2, 2
+	s, listener := newMaxConnectionsServer(t, limit)
+	s.maxClosingConns = maxClosing
+	local := listener.LocalAddr().(*net.UDPAddr)
+	peer := 0
+	create := func() (*client.Conn, error) {
+		peer++
+		cc, _, err := s.getConn(listener, testPeerAddr(peer), local, true)
+		return cc, err
+	}
+
+	// Fill the open slots, then close both with OnClose callbacks that block.
+	for range limit {
+		cc, err := create()
+		require.NoError(t, err)
+		started, _ := blockingOnClose(t, cc)
+		getClose(cc)()
+		waitStarted(t, started)
+	}
+	require.Zero(t, connCount(s))
+	require.Equal(t, maxClosing, closingTotal(s))
+
+	// The closing connections take no open slots, but they have reached the
+	// closing limit, so no new peer is admitted.
+	_, err := create()
+	require.ErrorIs(t, err, ErrClosingConnectionsLimit)
+	require.NoError(t, connInvariantsErr(s, limit))
+}
+
+// Raising the closing limit shows the open limit on its own: with closes
+// pending, the open slots still fill up to MaxConnections and no further.
+func TestServerMaxConnectionsWithPendingCloses(t *testing.T) {
+	const limit = 2
+	s, listener := newMaxConnectionsServer(t, limit)
+	local := listener.LocalAddr().(*net.UDPAddr)
+	for i := range limit {
+		cc, _, err := s.getConn(listener, testPeerAddr(i+1), local, true)
+		require.NoError(t, err)
+		started, _ := blockingOnClose(t, cc)
+		getClose(cc)()
+		waitStarted(t, started)
+	}
+	for i := range limit {
+		_, created, err := s.getConn(listener, testPeerAddr(limit+i+1), local, true)
+		require.NoError(t, err)
+		require.True(t, created)
+	}
+	_, _, err := s.getConn(listener, testPeerAddr(2*limit+1), local, true)
+	require.ErrorIs(t, err, ErrMaxConnectionsReached)
+	require.Equal(t, limit, connCount(s))
+	require.Equal(t, limit, closingTotal(s))
+	require.NoError(t, connInvariantsErr(s, limit))
+}
+
+// On a wildcard listener a connection is keyed by the remote and the local
+// address, so one peer reaching the server through two local addresses holds
+// two connections, and two slots, while the per-peer counters, keyed by the
+// remote endpoint alone, count both.
+func TestServerMaxConnectionsCountsConnectionsPerLocalAddress(t *testing.T) {
+	s := New(maxConnectionsOption(2))
+	t.Cleanup(s.Stop)
+	listener, err := coapNet.NewListenUDP("udp4", "0.0.0.0:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = listener.Close() })
+	port := listener.LocalAddr().(*net.UDPAddr).Port
+	local := func(ip byte) *net.UDPAddr { return &net.UDPAddr{IP: net.IPv4(127, 0, 0, ip), Port: port} }
+	remote := testPeerAddr(9)
+
+	first, created, err := s.getConn(listener, remote, local(1), true)
+	require.NoError(t, err)
+	require.True(t, created)
+	second, created, err := s.getConn(listener, remote, local(2), true)
+	require.NoError(t, err)
+	require.True(t, created)
+	require.NotSame(t, first, second)
+	s.connsMutex.Lock()
+	require.Equal(t, 2, s.openPeers[getEndpointKey(remote)])
+	s.connsMutex.Unlock()
+
+	// Both slots are taken by the one peer.
+	_, _, err = s.getConn(listener, remote, local(3), true)
+	require.ErrorIs(t, err, ErrMaxConnectionsReached)
+	_, _, err = s.getConn(listener, testPeerAddr(10), local(1), true)
+	require.ErrorIs(t, err, ErrMaxConnectionsReached)
+
+	// Closing one frees one slot and moves one count to closing.
+	<-getClose(first)()
+	s.connsMutex.Lock()
+	require.Equal(t, 1, s.openPeers[getEndpointKey(remote)])
+	s.connsMutex.Unlock()
+	_, created, err = s.getConn(listener, testPeerAddr(10), local(1), true)
+	require.NoError(t, err)
+	require.True(t, created)
+	require.NoError(t, connInvariantsErr(s, 2))
+}
+
+// Connections closed through Conn.Close from many goroutines while others
+// create connections with NewConn and OnClose callbacks are slow: the limits
+// hold and, once every close has finished, the counters return to zero.
+func TestServerConcurrentCloseAndNewConnWithSlowOnClose(t *testing.T) {
+	const limit, workers, rounds, peers = 4, 16, 50, 6
+	s, listener := newMaxConnectionsServer(t, limit)
+	// What Serve sets; NewConn needs a listener.
+	s.listenMutex.Lock()
+	s.listen = listener
+	s.listenMutex.Unlock()
+
+	var wg sync.WaitGroup
+	var admitted atomic.Int32
+	for w := range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for r := range rounds {
+				cc, err := s.NewConn(testPeerAddr((w+r)%peers + 1))
+				if err != nil {
+					// Refused by a limit, or the connection it found and the one
+					// it created in its place were both closed by other workers.
+					if !errors.Is(err, ErrMaxConnectionsReached) && !errors.Is(err, ErrClosingConnectionsLimit) &&
+						!errors.Is(err, errConnectionClosing) && err.Error() != "connection is closed" {
+						assert.NoError(t, err)
+						return
+					}
+					continue
+				}
+				admitted.Add(1)
+				cc.AddOnClose(func() { time.Sleep(time.Millisecond) })
+				// Several workers may close the same connection.
+				_ = cc.Close()
+				_ = cc.Close()
+				assert.NoError(t, connInvariantsErr(s, limit))
+			}
+		}()
+	}
+	wg.Wait()
+	require.Positive(t, admitted.Load())
+	require.Eventually(t, func() bool {
+		s.connsMutex.Lock()
+		defer s.connsMutex.Unlock()
+		return len(s.conns) == 0 && s.closingTotal == 0 && len(s.openPeers) == 0 && len(s.closingPeers) == 0
+	}, 10*time.Second, time.Millisecond)
 	require.NoError(t, connInvariantsErr(s, limit))
 }
