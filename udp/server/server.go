@@ -446,11 +446,29 @@ func (s *Server) getListenerLocalAddr(l *coapNet.UDPConn) (*net.UDPAddr, error) 
 // (see Conn.AddOnClose). Serve waits for it when that goroutine is a handler of
 // a connection of the server, whose close waits for the handler, but not when
 // it is, for example, OnNewConn of a NewConn call racing with Stop or a
-// goroutine that a handler started. Stop may be called from a handler or from
-// an OnClose callback.
+// goroutine that a handler started. Serve's read loop has ended while it waits
+// for OnClose callbacks, so a callback that waits for a response to a request
+// sent through this server gets it only when the request times out, and holds
+// up Serve until then. Connections created without a running Serve (for
+// example before Stop of a server that never served) have nobody waiting for
+// their OnClose callbacks. Stop may be called from a handler or from an
+// OnClose callback.
 func (s *Server) Stop() {
+	// Take the listener and cancel the server in one critical section: a Serve
+	// starting concurrently either has set its listener (Stop closes it) or
+	// finds the server canceled (ErrServerClosed), and the teardown of a running
+	// Serve, which forgets the listener, cannot forget it first.
+	s.listenMutex.Lock()
+	l := s.listen
+	served := s.served
+	s.cancel()
+	s.listenMutex.Unlock()
+	if !served {
+		// No Serve will run, so none ends the connections' done context.
+		s.doneCancel()
+	}
 	s.shutdown()
-	if l := s.getListener(); l != nil {
+	if l != nil {
 		if errC := l.Close(); errC != nil {
 			s.cfg.Errors(fmt.Errorf("cannot close listener: %w", errC))
 		}
@@ -854,11 +872,8 @@ func (s *Server) newConnCloser(key, endpoint string, cc *client.Conn, session *S
 // finishConnClose runs the OnClose callbacks once active handlers of the
 // connection have returned, outside the read and periodic loops.
 func (s *Server) finishConnClose(endpoint string, cc *client.Conn, session *Session, closeDone chan struct{}) {
-	session.shutdown(func() {
-		handlersDone := make(chan struct{})
-		cc.StopReceivedMessageProcessingAndThen(func() { close(handlersDone) })
-		<-handlersDone
-	})
+	// This runs in its own goroutine, never in a handler, so it may wait.
+	session.shutdown(cc.StopReceivedMessageProcessing)
 	s.connsMutex.Lock()
 	decrementPeer(s.closingPeers, endpoint)
 	s.closingTotal--

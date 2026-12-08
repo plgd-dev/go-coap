@@ -686,7 +686,9 @@ func (cc *Conn) ProcessReceivedMessage(req *pool.Message) {
 // once the active handlers have returned. The other active handlers are
 // skipped if none was active when processing stopped; otherwise they still run
 // while another one runs, because it may be waiting for them. None of them
-// runs after StopReceivedMessageProcessing returns.
+// runs after StopReceivedMessageProcessing returns. It waits for the active
+// handlers, so it must not be called from one (it would wait for itself): use
+// StopReceivedMessageProcessingAndThen there.
 func (cc *Conn) StopReceivedMessageProcessing() {
 	if cc.receivedMessageReader != nil {
 		cc.receivedMessageReader.StopAndWait()

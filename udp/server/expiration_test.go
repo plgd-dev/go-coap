@@ -516,6 +516,16 @@ func TestServerServesOnce(t *testing.T) {
 		server := New()
 		served := serveForTest(t, server)
 		require.ErrorIs(t, server.Serve(newListener(t)), ErrServerClosed)
+		// The refused Serve must leave the running one untouched.
+		require.NoError(t, server.ctx.Err())
+		require.NotNil(t, server.getListener())
+		_, err := server.NewConn(testPeer(12345))
+		require.NoError(t, err)
+		select {
+		case err = <-served:
+			t.Fatalf("the running Serve returned %v", err)
+		default:
+		}
 		server.Stop()
 		require.NoError(t, <-served)
 	})
@@ -854,4 +864,24 @@ func TestServerClosingConnsLimitAdmitsOneReplacementPerPeer(t *testing.T) {
 		defer server.connsMutex.Unlock()
 		return server.closingTotal == 0 && len(server.closingPeers) == 0 && len(server.openPeers) == 0
 	}, time.Second, time.Millisecond)
+}
+
+// Stop closes the listener even when Serve, woken by Stop, finishes its
+// teardown (which forgets the listener) before Stop gets to the listener.
+func TestServerStopClosesListenerWhenServeEndsFirst(t *testing.T) {
+	for range 200 {
+		server := New()
+		listener, err := coapNet.NewListenUDP("udp4", "127.0.0.1:0")
+		require.NoError(t, err)
+		served := make(chan error, 1)
+		go func() { served <- server.Serve(listener) }()
+		<-server.serverStartedChan
+		server.Stop()
+		require.NoError(t, <-served)
+		// The port can be bound again only once the listener is closed.
+		rebound, err := net.ListenUDP("udp4", listener.LocalAddr().(*net.UDPAddr))
+		_ = listener.Close()
+		require.NoError(t, err, "Stop left the listener open")
+		require.NoError(t, rebound.Close())
+	}
 }

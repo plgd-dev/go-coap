@@ -53,6 +53,16 @@ func TestServerServesOnce(t *testing.T) {
 		s := New()
 		served := serve(t, s, newBlockingListener())
 		require.ErrorIs(t, s.Serve(newBlockingListener()), ErrServerClosed)
+		// The refused Serve must leave the running one untouched.
+		require.NoError(t, s.ctx.Err())
+		s.listenMutex.Lock()
+		require.NotNil(t, s.listen)
+		s.listenMutex.Unlock()
+		select {
+		case err := <-served:
+			t.Fatalf("the running Serve returned %v", err)
+		default:
+		}
 		s.Stop()
 		require.NoError(t, <-served)
 	})
