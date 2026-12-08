@@ -1846,6 +1846,7 @@ func TestOSCOREUDPUnprotectedResponseWithCollidingTokenIsRejected(t *testing.T) 
 	forgedToken := message.Token{0x42, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0xf7}
 
 	peerDone := make(chan error, 1)
+	require.NoError(t, peer.SetReadDeadline(time.Now().Add(5*time.Second)))
 	go func() {
 		peerDone <- func() error {
 			buffer := make([]byte, 1500)
