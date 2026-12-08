@@ -14,26 +14,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// dialAndPingWithin dials addr and pings it. The timeout bounds the handshake
-// as well, which the context of Ping does not: the connection is closed when
-// it expires, and the attempt has ended when dialAndPingWithin returns.
-func dialAndPingWithin[T dtls.DTLSClientConfig](addr string, cfg T, timeout time.Duration) error {
-	cc, err := dtls.Dial(addr, cfg)
-	if err != nil {
-		return err
-	}
-	defer cc.Close()
-	pinged := make(chan error, 1)
-	go func() { pinged <- pingWithin(cc, timeout) }()
-	select {
-	case err = <-pinged:
-		return err
-	case <-time.After(timeout):
-		_ = cc.Close()
-		return <-pinged
-	}
-}
-
 func pingWithin(cc *client.Conn, timeout time.Duration) error {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
@@ -70,29 +50,31 @@ func TestServerMaxConnections(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, pingWithin(first, 5*time.Second))
 
-	// The server closes the second connection before its handshake, which the
-	// client does not notice until its own handshake times out: stop waiting
-	// for it once the refusal is reported.
+	// The server is full, so it does not accept the second connection: the
+	// client retransmits its handshake until a slot is freed.
 	second, err := dtls.Dial(addr, clientCfg)
 	require.NoError(t, err)
+	defer second.Close()
 	pinged := make(chan error, 1)
-	go func() { pinged <- pingWithin(second, 5*time.Second) }()
+	go func() { pinged <- pingWithin(second, 15*time.Second) }()
 	select {
 	case err := <-refused:
 		require.ErrorIs(t, err, server.ErrMaxConnectionsReached)
 	case <-time.After(5 * time.Second):
-		t.Fatal("the refusal was not reported")
+		t.Fatal("that the server is full was not reported")
 	}
-	_ = second.Close()
 	select {
 	case err := <-pinged:
-		require.Error(t, err)
-	case <-time.After(5 * time.Second):
-		t.Fatal("the refused client still waits for its handshake")
+		t.Fatalf("a full server served a connection: %v", err)
+	case <-time.After(300 * time.Millisecond):
 	}
-	// A closed connection frees its slot.
+
+	// A closed connection frees its slot, and the waiting client is served.
 	require.NoError(t, first.Close())
-	require.Eventually(t, func() bool {
-		return dialAndPingWithin(addr, clientCfg, time.Second) == nil
-	}, 15*time.Second, 10*time.Millisecond)
+	select {
+	case err := <-pinged:
+		require.NoError(t, err)
+	case <-time.After(20 * time.Second):
+		t.Fatal("the waiting client was not served once a slot was freed")
+	}
 }

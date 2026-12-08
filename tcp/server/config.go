@@ -77,8 +77,8 @@ type Config struct {
 	// MaxPendingHandshakes limits concurrent TLS handshakes; zero disables the limit.
 	MaxPendingHandshakes uint32
 	// MaxConnections limits the connections served at once; zero disables the
-	// limit. A connection over it is closed once accepted, and with TLS one
-	// counts only after its handshake.
+	// limit. At the limit the server accepts no connection until one closes,
+	// and with TLS a connection counts only after its handshake.
 	MaxConnections uint32
 	// WriteTimeout bounds network writes. Nonpositive values disable the timeout.
 	WriteTimeout time.Duration

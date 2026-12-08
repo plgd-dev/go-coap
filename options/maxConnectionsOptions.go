@@ -25,14 +25,15 @@ func (o MaxConnectionsOpt) DTLSServerApply(cfg *dtlsServer.Config) {
 }
 
 // WithMaxConnections limits the connections a UDP, TCP or DTLS server serves at
-// once (default: 4096). Zero disables the limit. New connections are refused
-// at the limit; existing ones continue to be served.
+// once (default: 4096). Zero disables the limit. Existing connections continue
+// to be served at the limit.
 //
 // A UDP server drops datagrams from peers without a connection, and its
 // NewConn returns ErrMaxConnectionsReached; see udpServer.Config.MaxConnections
-// for what counts. TCP and DTLS servers close a connection over the limit once
-// accepted; with TLS or DTLS a connection counts only after its handshake,
-// which WithMaxPendingHandshakes bounds separately.
+// for what counts. TCP and DTLS servers stop accepting connections at the
+// limit, so new ones wait in the listener's backlog until a slot is freed;
+// with TLS or DTLS a connection counts only after its handshake, which
+// WithMaxPendingHandshakes bounds separately.
 func WithMaxConnections(maxConnections uint32) MaxConnectionsOpt {
 	return MaxConnectionsOpt{maxConnections: maxConnections}
 }

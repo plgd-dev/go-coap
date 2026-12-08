@@ -87,8 +87,8 @@ type Config struct {
 	// Zero disables the limit.
 	MaxPendingHandshakes uint32
 	// MaxConnections limits the connections served at once; zero disables the
-	// limit. A connection over it is closed once accepted, and one counts only
-	// after its handshake.
+	// limit. At the limit the server accepts no connection until one closes,
+	// and a connection counts only after its handshake.
 	MaxConnections uint32
 	// MaxPendingMessages limits in-flight duplicate suppression per connection.
 	// Zero disables in-flight tracking.

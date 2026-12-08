@@ -10,6 +10,7 @@ import (
 	coapNet "github.com/plgd-dev/go-coap/v3/net"
 	"github.com/plgd-dev/go-coap/v3/options"
 	"github.com/plgd-dev/go-coap/v3/tcp"
+	"github.com/plgd-dev/go-coap/v3/tcp/client"
 	"github.com/plgd-dev/go-coap/v3/tcp/server"
 	"github.com/stretchr/testify/require"
 )
@@ -47,6 +48,18 @@ func ping(t *testing.T, cc interface {
 	return cc.Ping(ctx)
 }
 
+func requireReported(t *testing.T, refused <-chan error) {
+	t.Helper()
+	select {
+	case err := <-refused:
+		require.ErrorIs(t, err, server.ErrMaxConnectionsReached)
+	case <-time.After(5 * time.Second):
+		t.Fatal("that the server is full was not reported")
+	}
+}
+
+// A full server accepts no connection: a new one waits in the listener's
+// backlog and is served once a slot is freed.
 func TestServerMaxConnections(t *testing.T) {
 	listener, err := coapNet.NewTCPListener("tcp4", "127.0.0.1:0")
 	require.NoError(t, err)
@@ -57,36 +70,24 @@ func TestServerMaxConnections(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, ping(t, first, 5*time.Second))
 
-	// The server closes a connection over the limit as soon as it accepts it.
-	second, err := net.Dial("tcp4", addr)
+	// The kernel completes the TCP handshake, but the server does not accept
+	// the connection, so it is not served.
+	second, err := tcp.Dial(addr)
 	require.NoError(t, err)
 	defer second.Close()
-	require.NoError(t, second.SetReadDeadline(time.Now().Add(5*time.Second)))
-	_, err = second.Read(make([]byte, 1))
-	require.Error(t, err)
-	var netErr net.Error
-	require.False(t, errors.As(err, &netErr) && netErr.Timeout(), "the refused connection was not closed")
-	select {
-	case err := <-refused:
-		require.ErrorContains(t, err, second.LocalAddr().String())
-	case <-time.After(5 * time.Second):
-		t.Fatal("the refusal was not reported")
-	}
+	require.Error(t, ping(t, second, 300*time.Millisecond))
+	requireReported(t, refused)
 
-	// A closed connection frees its slot.
+	// A closed connection frees its slot, and the waiting one is accepted.
 	require.NoError(t, first.Close())
 	require.Eventually(t, func() bool {
-		cc, dialErr := tcp.Dial(addr)
-		if dialErr != nil {
-			return false
-		}
-		defer cc.Close()
-		return ping(t, cc, time.Second) == nil
+		return ping(t, second, time.Second) == nil
 	}, 10*time.Second, 10*time.Millisecond)
 }
 
-// A TLS connection takes a slot only once its handshake has completed, so
-// handshakes in progress do not keep clients from being served.
+// A TLS connection takes a slot only once its handshake has completed, so a
+// handshake in progress does not keep a client from being served; and a full
+// server starts no further handshake until a slot is freed.
 func TestTLSServerMaxConnectionsCountsHandshakedConnections(t *testing.T) {
 	serverCfg, clientCfg, _, err := createTLSConfig()
 	require.NoError(t, err)
@@ -105,15 +106,33 @@ func TestTLSServerMaxConnectionsCountsHandshakedConnections(t *testing.T) {
 	defer first.Close()
 	require.NoError(t, ping(t, first, 5*time.Second))
 
-	second, err := tcp.Dial(addr, options.WithTLS(clientCfg.Clone()))
-	if err == nil {
-		defer second.Close()
-		require.Error(t, ping(t, second, time.Second))
+	// The server is full, so the second client's handshake does not start.
+	type dialed struct {
+		cc  *client.Conn
+		err error
 	}
+	secondDialed := make(chan dialed, 1)
+	go func() {
+		cc, dialErr := tcp.Dial(addr, options.WithTLS(clientCfg.Clone()))
+		secondDialed <- dialed{cc, dialErr}
+	}()
+	requireReported(t, refused)
 	select {
-	case err := <-refused:
-		require.ErrorIs(t, err, server.ErrMaxConnectionsReached)
-	case <-time.After(5 * time.Second):
-		t.Fatal("the refusal was not reported")
+	case d := <-secondDialed:
+		if d.cc != nil {
+			_ = d.cc.Close()
+		}
+		t.Fatal("a full server completed a TLS handshake")
+	case <-time.After(300 * time.Millisecond):
+	}
+
+	require.NoError(t, first.Close())
+	select {
+	case d := <-secondDialed:
+		require.NoError(t, d.err)
+		defer d.cc.Close()
+		require.NoError(t, ping(t, d.cc, 5*time.Second))
+	case <-time.After(10 * time.Second):
+		t.Fatal("the waiting TLS client was not served once a slot was freed")
 	}
 }

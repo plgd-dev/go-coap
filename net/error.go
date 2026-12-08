@@ -19,8 +19,8 @@ var (
 	// already served or was stopped: a server serves only once.
 	ErrServerClosed = errors.New("coap: server closed")
 	// ErrMaxConnectionsReached is reported by a UDP, TCP or DTLS server that
-	// refuses a new connection because it serves as many as its MaxConnections
-	// allows.
+	// serves as many connections as its MaxConnections allows, when it refuses
+	// a new connection or stops accepting them.
 	ErrMaxConnectionsReached = errors.New("coap: maximum connections reached")
 )
 
