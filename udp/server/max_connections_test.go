@@ -162,12 +162,24 @@ func TestServerMaxConnectionsConcurrentAdmission(t *testing.T) {
 			}
 		}
 	}()
-	var wg sync.WaitGroup
+	// A held connection takes the only slot, so every worker's first attempt
+	// is refused whatever the schedule; the race starts once it is released.
+	holder, created, err := s.getConn(listener, testPeerAddr(0xffff), local, true)
+	require.NoError(t, err)
+	require.True(t, created)
+	release := make(chan struct{})
+	var firstRefused, wg sync.WaitGroup
+	firstRefused.Add(workers)
 	for w := range workers {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for r := range rounds {
+			_, _, firstErr := s.getConn(listener, testPeerAddr(w*rounds+1), local, true)
+			assert.ErrorIs(t, firstErr, ErrMaxConnectionsReached)
+			refused.Add(1)
+			firstRefused.Done()
+			<-release
+			for r := 1; r < rounds; r++ {
 				cc, created, err := s.getConn(listener, testPeerAddr(w*rounds+r+1), local, true)
 				if err != nil {
 					refused.Add(1)
@@ -180,6 +192,9 @@ func TestServerMaxConnectionsConcurrentAdmission(t *testing.T) {
 			}
 		}()
 	}
+	firstRefused.Wait()
+	<-getClose(holder)()
+	close(release)
 	wg.Wait()
 	close(stop)
 	<-checked
