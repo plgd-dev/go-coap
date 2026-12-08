@@ -1,6 +1,7 @@
 package limitparallelrequests
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"fmt"
@@ -53,24 +54,100 @@ func New(limit, endpointLimit int64, do DoFunc, doObserve DoObserveFunc) *LimitP
 	}
 }
 
+const (
+	// defaultCoAPPort is the default port of the coap scheme (RFC 7252 §6.1).
+	defaultCoAPPort = 5683
+	// maxURIPortLen is the maximal length of the Uri-Port option value (RFC 7252 §5.10).
+	maxURIPortLen = 2
+
+	uriPortValid   byte = 0
+	uriPortInvalid byte = 1
+)
+
+func appendEndpointKeyPart(key []byte, id message.OptionID, value ...[]byte) []byte {
+	var header [10]byte
+	var length int
+	for _, v := range value {
+		length += len(v)
+	}
+	binary.BigEndian.PutUint16(header[:2], uint16(id))
+	binary.BigEndian.PutUint64(header[2:], uint64(length))
+	key = append(key, header[:]...)
+	for _, v := range value {
+		key = append(key, v...)
+	}
+	return key
+}
+
+// asciiToLower returns a copy of value with ASCII upper-case letters mapped to
+// lower case. Other bytes, including non-ASCII UTF-8 sequences, are kept as is.
+func asciiToLower(value []byte) []byte {
+	lower := make([]byte, len(value))
+	for i, c := range value {
+		if 'A' <= c && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		lower[i] = c
+	}
+	return lower
+}
+
+// canonicalProxyURI returns the Proxy-Uri without its query and fragment,
+// i.e. everything from the first '?' or '#' on is dropped (RFC 3986 §3.4,
+// §3.5): the query and fragment do not identify the endpoint.
+func canonicalProxyURI(value []byte) []byte {
+	if i := bytes.IndexAny(value, "?#"); i >= 0 {
+		return value[:i]
+	}
+	return value
+}
+
+// endpointKey returns the key under which the per-endpoint parallel request
+// limit is counted. It is built from the Uri-Host, Uri-Port, Uri-Path,
+// Proxy-Uri and Proxy-Scheme options in the order they occur in opts (other
+// options, including Uri-Query, are ignored). Each option is encoded as
+// [2-byte option id][8-byte length][value], so distinct option sequences can
+// never produce the same key.
+//
+// The values are canonicalized so that requests to the same endpoint share
+// one key:
+//   - Uri-Host is lowercased (ASCII only), because the host is
+//     case-insensitive (RFC 3986 §3.2.2, RFC 7252 §6.4). IP literals are
+//     unaffected.
+//   - A valid Uri-Port (at most 2 bytes, RFC 7252 §5.10) is encoded as
+//     a tag byte followed by the 2-byte big-endian port, so different
+//     encodings of the same number (e.g. leading zeros) are equal. A Uri-Port
+//     equal to the default coap port 5683 is treated as absent, because an
+//     omitted Uri-Port means the default port (RFC 7252 §5.10.1, §6.4). The
+//     coaps default port 5684 is not treated specially, because the scheme
+//     is not known here.
+//   - An invalid Uri-Port (longer than 2 bytes) is encoded as its raw bytes
+//     behind a different tag byte, so it never collides with a valid port nor
+//     with another invalid value.
+//   - The query and fragment of Proxy-Uri are dropped, so requests that
+//     differ only in the query share the endpoint key.
 func endpointKey(opts message.Options) string {
 	var key []byte
-	var header [10]byte
 	for _, opt := range opts {
 		switch opt.ID {
 		case message.URIPort:
-			port, _, _ := message.DecodeUint32(opt.Value)
-			binary.BigEndian.PutUint16(header[:2], uint16(opt.ID))
-			binary.BigEndian.PutUint64(header[2:], 4)
-			key = append(key, header[:]...)
-			var canonicalPort [4]byte
-			binary.BigEndian.PutUint32(canonicalPort[:], port)
-			key = append(key, canonicalPort[:]...)
-		case message.URIHost, message.URIPath, message.ProxyURI, message.ProxyScheme:
-			binary.BigEndian.PutUint16(header[:2], uint16(opt.ID))
-			binary.BigEndian.PutUint64(header[2:], uint64(len(opt.Value)))
-			key = append(key, header[:]...)
-			key = append(key, opt.Value...)
+			port, _, err := message.DecodeUint32(opt.Value)
+			if err != nil || len(opt.Value) > maxURIPortLen || port > math.MaxUint16 {
+				key = appendEndpointKeyPart(key, opt.ID, []byte{uriPortInvalid}, opt.Value)
+				continue
+			}
+			if port == defaultCoAPPort {
+				continue
+			}
+			var canonicalPort [2]byte
+			binary.BigEndian.PutUint16(canonicalPort[:], uint16(port))
+			key = appendEndpointKeyPart(key, opt.ID, []byte{uriPortValid}, canonicalPort[:])
+		case message.URIHost:
+			key = appendEndpointKeyPart(key, opt.ID, asciiToLower(opt.Value))
+		case message.ProxyURI:
+			key = appendEndpointKeyPart(key, opt.ID, canonicalProxyURI(opt.Value))
+		case message.URIPath, message.ProxyScheme:
+			key = appendEndpointKeyPart(key, opt.ID, opt.Value)
 		}
 	}
 	return string(key)

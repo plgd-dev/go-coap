@@ -3,6 +3,7 @@ package limitparallelrequests
 import (
 	"context"
 	"errors"
+	"math"
 	"sync"
 	"testing"
 	"time"
@@ -263,18 +264,143 @@ func TestLimitParallelRequestsEndpointsAreIndependent(t *testing.T) {
 	}
 }
 
-func TestLimitParallelRequestsEquivalentURIPortEncodingsShareEndpointLimit(t *testing.T) {
-	newRequest := func(port []byte, messageID int32) *pool.Message {
+func TestEndpointKeyCanonicalization(t *testing.T) {
+	opt := func(id message.OptionID, value string) message.Option {
+		return message.Option{ID: id, Value: []byte(value)}
+	}
+	port := func(value ...byte) message.Option {
+		return message.Option{ID: message.URIPort, Value: value}
+	}
+	path := opt(message.URIPath, "x")
+	tests := []struct {
+		name   string
+		first  message.Options
+		second message.Options
+		equal  bool
+	}{
+		{name: "absent port equals default port 5683", first: message.Options{path}, second: message.Options{port(0x16, 0x33), path}, equal: true},
+		{name: "3-byte default port differs from absent port", first: message.Options{path}, second: message.Options{port(0x00, 0x16, 0x33), path}},
+		{name: "port with leading zero", first: message.Options{port(0x50), path}, second: message.Options{port(0x00, 0x50), path}, equal: true},
+		{name: "port 5683 differs from 5684", first: message.Options{port(0x16, 0x33), path}, second: message.Options{port(0x16, 0x34), path}},
+		{name: "absent port differs from 5684", first: message.Options{path}, second: message.Options{port(0x16, 0x34), path}},
+		{name: "absent port differs from port 0", first: message.Options{path}, second: message.Options{port(), path}},
+		{name: "empty port equals port 0", first: message.Options{port(), path}, second: message.Options{port(0x00), path}, equal: true},
+		{name: "3-byte port differs from its truncated value", first: message.Options{port(0x01, 0x16, 0x33), path}, second: message.Options{port(0x16, 0x33), path}},
+		{name: "3-byte port differs from valid port", first: message.Options{port(0x00, 0x00, 0x50), path}, second: message.Options{port(0x50), path}},
+		{name: "3-byte zero port differs from port 0", first: message.Options{port(0x00, 0x00, 0x00), path}, second: message.Options{port(), path}},
+		{name: "3-byte zero port differs from absent port", first: message.Options{port(0x00, 0x00, 0x00), path}, second: message.Options{path}},
+		{name: "5-byte port differs from its truncated value", first: message.Options{port(0x00, 0x00, 0x00, 0x16, 0x34), path}, second: message.Options{port(0x16, 0x34), path}},
+		{name: "invalid port raw value tag differs from valid port", first: message.Options{port(0x01, 0x16, 0x34)}, second: message.Options{port(0x16, 0x34)}},
+		{name: "different invalid ports differ", first: message.Options{port(0x00, 0x00, 0x50), path}, second: message.Options{port(0x00, 0x00, 0x00, 0x50), path}},
+		{name: "different invalid ports of equal length differ", first: message.Options{port(0x00, 0x00, 0x50), path}, second: message.Options{port(0x00, 0x00, 0x51), path}},
+		{name: "same invalid port", first: message.Options{port(0x00, 0x00, 0x50), path}, second: message.Options{port(0x00, 0x00, 0x50), path}, equal: true},
+		{name: "host case-insensitive", first: message.Options{opt(message.URIHost, "Example.COM"), path}, second: message.Options{opt(message.URIHost, "example.com"), path}, equal: true},
+		{name: "host IP literal", first: message.Options{opt(message.URIHost, "[FE80::1]")}, second: message.Options{opt(message.URIHost, "[fe80::1]")}, equal: true},
+		{name: "different hosts", first: message.Options{opt(message.URIHost, "example.com")}, second: message.Options{opt(message.URIHost, "example.org")}},
+		{name: "host non-ASCII bytes kept", first: message.Options{opt(message.URIHost, "\u00c4.example")}, second: message.Options{opt(message.URIHost, "\u00e4.example")}},
+		{name: "path case-sensitive", first: message.Options{opt(message.URIPath, "X")}, second: message.Options{opt(message.URIPath, "x")}},
+		{name: "Uri-Query ignored", first: message.Options{path, opt(message.URIQuery, "a=1")}, second: message.Options{path, opt(message.URIQuery, "b=2")}, equal: true},
+		{name: "Proxy-Uri query ignored", first: message.Options{opt(message.ProxyURI, "coap://h/p?a=1")}, second: message.Options{opt(message.ProxyURI, "coap://h/p?b=2")}, equal: true},
+		{name: "Proxy-Uri query and no query", first: message.Options{opt(message.ProxyURI, "coap://h/p?a=1")}, second: message.Options{opt(message.ProxyURI, "coap://h/p")}, equal: true},
+		{name: "Proxy-Uri different path", first: message.Options{opt(message.ProxyURI, "coap://h/p?a=1")}, second: message.Options{opt(message.ProxyURI, "coap://h/q")}},
+		{name: "Proxy-Uri fragment ignored", first: message.Options{opt(message.ProxyURI, "coap://h/p#f")}, second: message.Options{opt(message.ProxyURI, "coap://h/p")}, equal: true},
+		{name: "Proxy-Uri query and fragment ignored", first: message.Options{opt(message.ProxyURI, "coap://h/p?a=1#f?g")}, second: message.Options{opt(message.ProxyURI, "coap://h/p#x")}, equal: true},
+		{name: "Proxy-Uri differs from Uri-Path", first: message.Options{opt(message.ProxyURI, "p")}, second: message.Options{opt(message.URIPath, "p")}},
+		{name: "option order matters", first: message.Options{opt(message.URIPath, "a"), opt(message.URIPath, "b")}, second: message.Options{opt(message.URIPath, "b"), opt(message.URIPath, "a")}},
+		{name: "duplicate options are counted", first: message.Options{opt(message.URIHost, "h")}, second: message.Options{opt(message.URIHost, "h"), opt(message.URIHost, "h")}},
+		{name: "duplicate valid ports are counted", first: message.Options{port(0x50)}, second: message.Options{port(0x50), port(0x50)}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			first := endpointKey(tt.first)
+			second := endpointKey(tt.second)
+			if tt.equal {
+				require.Equal(t, first, second)
+				return
+			}
+			require.NotEqual(t, first, second)
+		})
+	}
+}
+
+func TestEndpointKeyInvalidPortNeverCollidesWithValidPort(t *testing.T) {
+	path := message.Option{ID: message.URIPath, Value: []byte("x")}
+	validKeys := map[string]uint32{endpointKey(message.Options{path}): defaultCoAPPort}
+	for p := uint32(0); p <= math.MaxUint16; p++ {
+		buf := make([]byte, 4)
+		n, err := message.EncodeUint32(buf, p)
+		require.NoError(t, err)
+		key := endpointKey(message.Options{{ID: message.URIPort, Value: buf[:n]}, path})
+		if prev, ok := validKeys[key]; ok {
+			require.Equal(t, uint32(defaultCoAPPort), p, "ports %d and %d share key", prev, p)
+			continue
+		}
+		validKeys[key] = p
+	}
+	invalidPorts := [][]byte{
+		{0x00, 0x00, 0x00},
+		{0x00, 0x00, 0x50},
+		{0x00, 0x16, 0x33},
+		{0x01, 0x16, 0x33},
+		{0x00, 0x00, 0x00, 0x00},
+		{0x00, 0x00, 0x16, 0x33},
+		{0xff, 0xff, 0xff, 0xff},
+		{0x00, 0x00, 0x00, 0x00, 0x50},
+		{0x01, 0x00, 0x00, 0x00, 0x50},
+	}
+	invalidKeys := make(map[string]struct{}, len(invalidPorts))
+	for _, raw := range invalidPorts {
+		key := endpointKey(message.Options{{ID: message.URIPort, Value: raw}, path})
+		_, ok := validKeys[key]
+		require.False(t, ok, "invalid port %x collides with a valid port", raw)
+		_, ok = invalidKeys[key]
+		require.False(t, ok, "invalid port %x collides with another invalid port", raw)
+		invalidKeys[key] = struct{}{}
+	}
+}
+
+func TestLimitParallelRequestsEquivalentEndpointsShareEndpointLimit(t *testing.T) {
+	tests := []struct {
+		name   string
+		first  []message.Option
+		second []message.Option
+	}{
+		{
+			name:   "URI port leading zero",
+			first:  []message.Option{{ID: message.URIPort, Value: []byte{0x50}}},
+			second: []message.Option{{ID: message.URIPort, Value: []byte{0x00, 0x50}}},
+		},
+		{
+			name:   "absent URI port and default port",
+			second: []message.Option{{ID: message.URIPort, Value: []byte{0x16, 0x33}}},
+		},
+		{
+			name:   "URI host case",
+			first:  []message.Option{{ID: message.URIHost, Value: []byte("Example.COM")}},
+			second: []message.Option{{ID: message.URIHost, Value: []byte("example.com")}},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			testEquivalentEndpointsShareEndpointLimit(t, tt.first, tt.second)
+		})
+	}
+}
+
+func testEquivalentEndpointsShareEndpointLimit(t *testing.T, firstOpts, secondOpts []message.Option) {
+	newRequest := func(opts []message.Option, messageID int32) *pool.Message {
 		req := pool.NewMessage(context.Background())
 		req.SetCode(codes.GET)
 		require.NoError(t, req.SetPath("/x"))
-		req.SetOptionBytes(message.URIPort, port)
+		for _, o := range opts {
+			req.SetOptionBytes(o.ID, o.Value)
+		}
 		req.SetMessageID(messageID)
 		return req
 	}
 
-	first := newRequest([]byte{0x50}, 1)
-	second := newRequest([]byte{0x00, 0x50}, 2)
+	first := newRequest(firstOpts, 1)
+	second := newRequest(secondOpts, 2)
 	require.Equal(t, endpointKey(first.Options()), endpointKey(second.Options()))
 
 	releaseFirst := make(chan struct{})
@@ -313,7 +439,7 @@ func TestLimitParallelRequestsEquivalentURIPortEncodingsShareEndpointLimit(t *te
 	run(second)
 	select {
 	case messageID := <-started:
-		t.Fatalf("equivalent port encoding bypassed endpoint limit: request %d started", messageID)
+		t.Fatalf("equivalent endpoint bypassed endpoint limit: request %d started", messageID)
 	case <-time.After(25 * time.Millisecond):
 	}
 
