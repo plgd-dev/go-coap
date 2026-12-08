@@ -28,6 +28,11 @@ type endpointQueue struct {
 	orderedRequest   []chan struct{}
 }
 
+// LimitParallelRequests limits how many requests a connection runs at once, in
+// total and per endpoint (see endpointKey). It is a limit chosen by the
+// application, not the congestion control of RFC 7252 §4.7: it counts
+// requests by the resource endpoint they address, not by the peer, and does
+// not implement NSTART.
 type LimitParallelRequests struct {
 	endpointLimit int64
 	limit         *semaphore.Weighted
