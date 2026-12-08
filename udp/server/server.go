@@ -463,7 +463,9 @@ func (s *Server) getListenerLocalAddr(l *coapNet.UDPConn) (*net.UDPAddr, error) 
 // up Serve until then. Connections created without a running Serve (for
 // example before Stop of a server that never served) have nobody waiting for
 // their OnClose callbacks. Stop may be called from a handler or from an
-// OnClose callback.
+// OnClose callback, but neither may wait for Serve to return, nor for anything
+// that waits for it: Serve waits for every OnClose callback, and those wait for
+// the handlers of their connection.
 func (s *Server) Stop() {
 	// Every Stop waits here until the first one has closed the listener, so the
 	// port is free once any of them returns. Nothing in it calls back into
