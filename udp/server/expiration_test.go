@@ -74,8 +74,8 @@ func TestGetConnBoundsReplacementsWhileOnCloseRuns(t *testing.T) {
 	releaseOnClose := make(chan struct{})
 	var releaseOnce sync.Once
 	defer func() { releaseOnce.Do(func() { close(releaseOnClose) }) }()
-	closing := make([]*client.Conn, 0, maxClosingConnsPerPeer)
-	for range maxClosingConnsPerPeer {
+	closing := make([]*client.Conn, 0, DefaultMaxClosingConnsPerPeer)
+	for range DefaultMaxClosingConnsPerPeer {
 		cc, created, getErr := server.getConn(listener, remote, local)
 		require.NoError(t, getErr)
 		require.True(t, created)
@@ -575,7 +575,7 @@ func closingTotal(s *Server) int {
 // accumulate without a bound: new peers are refused while existing
 // connections keep being served, and admission resumes once callbacks return.
 func TestServerBoundsClosingConnsAcrossPeers(t *testing.T) {
-	server := New()
+	server := New(closingConnectionsLimitOption{MaxTotal: 2})
 	defer server.Stop()
 	var reported atomic.Int32
 	server.cfg.Errors = func(err error) {
@@ -583,7 +583,6 @@ func TestServerBoundsClosingConnsAcrossPeers(t *testing.T) {
 			reported.Add(1)
 		}
 	}
-	server.maxClosingConns = 2
 	listener, err := coapNet.NewListenUDP("udp4", "127.0.0.1:0")
 	require.NoError(t, err)
 	defer listener.Close()
@@ -636,9 +635,8 @@ func TestServerBoundsClosingConnsAcrossPeers(t *testing.T) {
 
 // Existing connections keep being served while the closing limit is reached.
 func TestServerClosingConnsLimitKeepsExistingConns(t *testing.T) {
-	server := New()
+	server := New(closingConnectionsLimitOption{MaxTotal: 1})
 	defer server.Stop()
-	server.maxClosingConns = 1
 	listener, err := coapNet.NewListenUDP("udp4", "127.0.0.1:0")
 	require.NoError(t, err)
 	defer listener.Close()
@@ -670,7 +668,7 @@ func TestServerClosingConnsLimitKeepsExistingConns(t *testing.T) {
 // limit, without help from the periodic runner.
 func TestServerMalformedFloodRespectsClosingConnsLimit(t *testing.T) {
 	const limit = 4
-	server := New()
+	server := New(closingConnectionsLimitOption{MaxTotal: limit})
 	server.cfg.PeriodicRunner = func(func(time.Time) bool) {}
 	var created atomic.Int32
 	var releasesMu sync.Mutex
@@ -683,7 +681,6 @@ func TestServerMalformedFloodRespectsClosingConnsLimit(t *testing.T) {
 		releasesMu.Unlock()
 	}
 	server.cfg.Errors = func(error) {}
-	server.maxClosingConns = limit
 	served := serveForTest(t, server)
 	defer func() {
 		// Serve waits for every started OnClose callback before it returns.
@@ -745,9 +742,8 @@ func TestCloseConnectionStartsServerCloseSynchronously(t *testing.T) {
 // wildcard local address while the peer's datagrams carry the concrete one;
 // the peer must still count as reconnecting while that connection closes.
 func TestServerClosingConnsLimitAllowsReconnectFromWildcardConn(t *testing.T) {
-	server := New()
+	server := New(closingConnectionsLimitOption{MaxTotal: 1})
 	defer server.Stop()
-	server.maxClosingConns = 1
 	listener, err := coapNet.NewListenUDP("udp4", "0.0.0.0:0")
 	require.NoError(t, err)
 	defer listener.Close()
@@ -771,9 +767,8 @@ func TestServerClosingConnsLimitAllowsReconnectFromWildcardConn(t *testing.T) {
 }
 
 func TestServerClosingConnsSharesWildcardPeerBudget(t *testing.T) {
-	server := New()
+	server := New(closingConnectionsLimitOption{MaxTotal: 10})
 	defer server.Stop()
-	server.maxClosingConns = 10
 	listener, err := coapNet.NewListenUDP("udp4", "0.0.0.0:0")
 	require.NoError(t, err)
 	defer listener.Close()
@@ -818,9 +813,8 @@ func TestServerClosingConnsSharesWildcardPeerBudget(t *testing.T) {
 // address it arrives on, so admissions at the limit never take its closing and
 // open connections together beyond maxClosingConnsPerPeer.
 func TestServerClosingConnsLimitAdmitsOneReplacementPerPeer(t *testing.T) {
-	server := New()
+	server := New(closingConnectionsLimitOption{MaxTotal: 1})
 	defer server.Stop()
-	server.maxClosingConns = 1
 	listener, err := coapNet.NewListenUDP("udp4", "0.0.0.0:0")
 	require.NoError(t, err)
 	defer listener.Close()

@@ -35,6 +35,45 @@ idle connections sooner with `options.WithInactivityMonitor`, and make sure the
 inactivity callback of a custom monitor or keepalive closes the connection: a
 callback that only logs leaves the connection, and its slot, in place.
 
+## Closing connections
+
+A UDP server connection counts as closing from the start of its close until
+its active handlers have returned and its `OnClose` callbacks have finished.
+Meanwhile it holds a goroutine and its session. A closing connection no longer
+counts against `WithMaxConnections`, so
+`options.WithClosingConnectionsLimit` bounds that state when handlers or
+`OnClose` callbacks are slow and peers keep creating connections, for example
+with spoofed source addresses and a malformed first datagram that makes the
+server close each new connection at once:
+
+- `MaxTotal` (4096 by default) limits closing connections server-wide. At the
+  limit no connection is created for a new peer
+  (`ErrClosingConnectionsLimit`); existing connections are still served, and a
+  peer whose previous connection is still closing can get a replacement while
+  its closing and open connections together stay below `MaxPerPeer`.
+- `MaxPerPeer` (2 by default) limits closing connections of one remote
+  endpoint: no connection is created for it while that many are closing.
+
+Neither limit bounds how many connections can be open at once, and
+connections that are already open may still close together beyond them.
+Zero selects the default; negative values make `Serve` fail.
+
+```go
+server := udp.NewServer(options.WithClosingConnectionsLimit(
+    options.ClosingConnectionsLimitConfig{MaxTotal: 8192, MaxPerPeer: 2},
+))
+```
+
+The server-wide limit is a trade-off: too low, and such a flood locks out new
+legitimate peers until handlers and callbacks return; too high, and it pins
+more memory. Refused datagrams are dropped without a reply. Peers retransmit
+Confirmable requests with exponential backoff (RFC 7252 Section 4.2), so short
+refusals recover. The server does not answer with 5.03 or RST because that
+would add reflection traffic toward spoofed addresses (RFC 7252 Section 11.3).
+Refusals by either limit are reported to the server error handler at most once
+per minute per limit; refusals while the server shuts down are not reported.
+Keep handlers and `OnClose` callbacks short.
+
 ## Incoming option limit
 
 go-coap stores at most 1,024 options (`message.MaxDecodedOptions`) when it

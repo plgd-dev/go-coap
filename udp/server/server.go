@@ -64,8 +64,11 @@ type Server struct {
 	// then OnClose callbacks) is still running; at maxClosingConns only
 	// replacements for peers whose previous connection is still closing are
 	// admitted (closingAdmissionErr).
-	closingTotal           int
+	closingTotal int
+	// maxClosingConns and maxClosingConnsPerPeer are the resolved
+	// cfg.ClosingConnectionsLimit.
 	maxClosingConns        int
+	maxClosingConnsPerPeer int
 	pendingCloses          map[<-chan struct{}]struct{}
 	messageIDs             *endpointMessageIDs
 	nextMIDOverflowWarning time.Time
@@ -73,6 +76,8 @@ type Server struct {
 	nextClosingLimitWarning time.Time
 	// nextMaxConnectionsWarning rate-limits ErrMaxConnectionsReached reports.
 	nextMaxConnectionsWarning time.Time
+	// nextPeerClosingWarning rate-limits errConnectionClosing reports.
+	nextPeerClosingWarning time.Time
 
 	listenMutex sync.Mutex
 	listen      *coapNet.UDPConn
@@ -128,6 +133,8 @@ func New(opt ...Option) *Server {
 		cfg.MessagePool = pool.New(0, 0)
 	}
 
+	closingLimit := cfg.ClosingConnectionsLimit.resolve()
+
 	ctx, cancel := context.WithCancel(cfg.Ctx)
 	serverStartedChan := make(chan struct{})
 
@@ -141,22 +148,23 @@ func New(opt ...Option) *Server {
 		errorsFunc(fmt.Errorf("udp: %w", err))
 	}
 	return &Server{
-		ctx:               ctx,
-		cancel:            cancel,
-		multicastHandler:  coapSync.NewMap[uint64, *multicastResponseHandler](),
-		multicastRequests: coapSync.NewMap[uint64, *pool.Message](),
-		serverStartedChan: serverStartedChan,
-		doneCtx:           doneCtx,
-		doneCancel:        doneCancel,
-		conns:             make(map[string]*client.Conn),
-		peerConns:         make(map[string][]peerConn),
-		wildcardLocalKeys: make(map[*client.Conn]string),
-		broadcastAddrs:    newBroadcastAddrs(),
-		openPeers:         make(map[string]int),
-		closingPeers:      make(map[string]int),
-		maxClosingConns:   maxClosingConns,
-		pendingCloses:     make(map[<-chan struct{}]struct{}),
-		messageIDs:        newEndpointMessageIDs(cfg.EndpointMessageIDCache.MaxEntries, cfg.EndpointMessageIDCache.Unlimited),
+		ctx:                    ctx,
+		cancel:                 cancel,
+		multicastHandler:       coapSync.NewMap[uint64, *multicastResponseHandler](),
+		multicastRequests:      coapSync.NewMap[uint64, *pool.Message](),
+		serverStartedChan:      serverStartedChan,
+		doneCtx:                doneCtx,
+		doneCancel:             doneCancel,
+		conns:                  make(map[string]*client.Conn),
+		peerConns:              make(map[string][]peerConn),
+		wildcardLocalKeys:      make(map[*client.Conn]string),
+		broadcastAddrs:         newBroadcastAddrs(),
+		openPeers:              make(map[string]int),
+		closingPeers:           make(map[string]int),
+		maxClosingConns:        closingLimit.MaxTotal,
+		maxClosingConnsPerPeer: closingLimit.MaxPerPeer,
+		pendingCloses:          make(map[<-chan struct{}]struct{}),
+		messageIDs:             newEndpointMessageIDs(cfg.EndpointMessageIDCache.MaxEntries, cfg.EndpointMessageIDCache.Unlimited),
 
 		cfg: &cfg,
 	}
@@ -447,6 +455,9 @@ func (s *Server) validateConfig() error {
 	if err := s.validateEndpointMessageIDCache(); err != nil {
 		return err
 	}
+	if err := validateClosingConnectionsLimit(s.cfg.ClosingConnectionsLimit); err != nil {
+		return err
+	}
 	if s.cfg.BlockwiseSZX > blockwise.SZX1024 {
 		return errors.New("invalid blockwiseSZX")
 	}
@@ -457,11 +468,13 @@ func (s *Server) validateConfig() error {
 }
 
 func (s *Server) reportGetConnError(addr *net.UDPAddr, err error) {
-	if errors.Is(err, errConnectionClosing) || errors.Is(err, errServerShuttingDown) {
+	if errors.Is(err, errServerShuttingDown) {
 		return
 	}
 	report := true
 	switch {
+	case errors.Is(err, errConnectionClosing):
+		report = s.shouldReport(&s.nextPeerClosingWarning, time.Now())
 	case errors.Is(err, ErrEndpointMessageIDsFull):
 		report = s.shouldReportMIDOverflow(time.Now())
 	case errors.Is(err, ErrClosingConnectionsLimit):
@@ -484,6 +497,16 @@ func (s *Server) validateEndpointMessageIDCache() error {
 	}
 	if !cfg.Unlimited && cfg.MaxEntries == 0 && cfg.OverflowMode == EndpointMessageIDFailClosed {
 		return errors.New("zero endpoint message ID cache capacity requires fail-open overflow mode")
+	}
+	return nil
+}
+
+func validateClosingConnectionsLimit(cfg ClosingConnectionsLimitConfig) error {
+	if cfg.MaxTotal < 0 {
+		return fmt.Errorf("invalid closing connections limit MaxTotal: %d", cfg.MaxTotal)
+	}
+	if cfg.MaxPerPeer < 0 {
+		return fmt.Errorf("invalid closing connections limit MaxPerPeer: %d", cfg.MaxPerPeer)
 	}
 	return nil
 }
@@ -653,36 +676,12 @@ func (s *Server) waitForPendingCloses() {
 const closeKey = "gocoapCloseConnection"
 
 var (
-	errConnectionClosing  = errors.New("connection is closing")
+	// errConnectionClosing means that no new connection is created for a peer
+	// because too many of its connections are still closing
+	// (ClosingConnectionsLimitConfig.MaxPerPeer).
+	errConnectionClosing  = errors.New("too many connections of the peer are still closing")
 	errServerShuttingDown = errors.New("server is shutting down")
 )
-
-// maxClosingConnsPerPeer limits admission for a peer (remote endpoint, whatever
-// local address its connections were keyed by) whose closed connections are
-// still waiting for their active handlers to return or running their OnClose
-// callbacks: no connection is created for it while that many are pending. Below the server-wide maxClosingConns a replacement is created
-// while fewer are pending, so a closed peer stays reachable without waiting
-// for its callbacks; at that limit the peer's closing and open connections
-// together must stay below this value (see maxClosingConns). Connections of
-// the peer that are already open (for example on several local addresses of a
-// wildcard listener) may still close together beyond it.
-const maxClosingConnsPerPeer = 2
-
-// maxClosingConns limits admission while closed connections are still closing:
-// waiting for their active handlers (see
-// client.Conn.StopReceivedMessageProcessing) to return, then running their
-// OnClose callbacks. Each holds a goroutine and its session until then. At
-// this limit no connection is created for a new peer
-// (ErrClosingConnectionsLimit), so with slow handlers or callbacks a stream of
-// new peers cannot keep adding closing state; existing connections keep being
-// served and a peer whose previous connection is still closing gets a
-// replacement while its closing and open connections together stay below
-// maxClosingConnsPerPeer. A peer whose close has already finished counts as
-// new again, so while many closes are still running after a mass expiry such
-// peers are refused until enough of them finish. Connections that were
-// already open may still close together beyond this limit, which does not
-// bound how many connections can be open at once.
-const maxClosingConns = 4096
 
 // ErrClosingConnectionsLimit means that no new connection is created because
 // too many closed connections are still closing: waiting for their active
@@ -1155,14 +1154,14 @@ func (s *Server) newConnConfig() client.Config {
 // Caller holds connsMutex.
 func (s *Server) closingAdmissionErr(endpoint string) error {
 	closing := s.closingPeers[endpoint]
-	if closing >= maxClosingConnsPerPeer {
+	if closing >= s.maxClosingConnsPerPeer {
 		return errConnectionClosing
 	}
 	// At the server-wide limit only a peer whose previous connection is still
 	// closing gets a replacement, and only while its closing and open
 	// connections together stay below maxClosingConnsPerPeer, whatever local
 	// address the replacement is keyed by.
-	if s.closingTotal >= s.maxClosingConns && (closing == 0 || closing+s.openPeers[endpoint] >= maxClosingConnsPerPeer) {
+	if s.closingTotal >= s.maxClosingConns && (closing == 0 || closing+s.openPeers[endpoint] >= s.maxClosingConnsPerPeer) {
 		return ErrClosingConnectionsLimit
 	}
 	return nil

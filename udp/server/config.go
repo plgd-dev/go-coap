@@ -67,6 +67,59 @@ func DefaultEndpointMessageIDCacheConfig() EndpointMessageIDCacheConfig {
 	}
 }
 
+// DefaultMaxClosingConns is the default server-wide limit of closing
+// connections, see ClosingConnectionsLimitConfig.MaxTotal.
+const DefaultMaxClosingConns = 4096
+
+// DefaultMaxClosingConnsPerPeer is the default per-peer limit of closing
+// connections, see ClosingConnectionsLimitConfig.MaxPerPeer.
+const DefaultMaxClosingConnsPerPeer = 2
+
+// ClosingConnectionsLimitConfig bounds admission of new connections while
+// closed connections are still closing. A connection counts as closing from
+// the start of its close until its active handlers have returned and its
+// OnClose callbacks have finished; meanwhile it holds a goroutine and its
+// session, but no longer counts against MaxConnections. The limits bound that
+// state when handlers or OnClose callbacks are slow and peers (possibly with
+// spoofed source addresses) keep creating connections. Refused datagrams are
+// dropped without a reply. The limits do not bound how many connections can be open
+// at once, and connections that are already open may still close together
+// beyond them.
+type ClosingConnectionsLimitConfig struct {
+	// MaxTotal limits closing connections server-wide. At this limit no
+	// connection is created for a new peer (ErrClosingConnectionsLimit);
+	// existing connections keep being served, and a peer whose previous
+	// connection is still closing gets a replacement only while its closing
+	// and open connections together stay below MaxPerPeer. A peer whose close
+	// has already finished counts as new again. Zero means
+	// DefaultMaxClosingConns; negative values make Serve fail.
+	MaxTotal int
+	// MaxPerPeer limits closing connections of one peer (remote endpoint,
+	// whatever local address its connections were keyed by): no connection is
+	// created for it while that many are closing. Zero means
+	// DefaultMaxClosingConnsPerPeer; negative values make Serve fail.
+	MaxPerPeer int
+}
+
+// DefaultClosingConnectionsLimitConfig returns the default closing-connection limits.
+func DefaultClosingConnectionsLimitConfig() ClosingConnectionsLimitConfig {
+	return ClosingConnectionsLimitConfig{
+		MaxTotal:   DefaultMaxClosingConns,
+		MaxPerPeer: DefaultMaxClosingConnsPerPeer,
+	}
+}
+
+// resolve replaces zero limits with their defaults.
+func (c ClosingConnectionsLimitConfig) resolve() ClosingConnectionsLimitConfig {
+	if c.MaxTotal == 0 {
+		c.MaxTotal = DefaultMaxClosingConns
+	}
+	if c.MaxPerPeer == 0 {
+		c.MaxPerPeer = DefaultMaxClosingConnsPerPeer
+	}
+	return c
+}
+
 var DefaultConfig = func() Config {
 	opts := Config{
 		Common: config.NewCommon[*udpClient.Conn](),
@@ -91,6 +144,7 @@ var DefaultConfig = func() Config {
 		MaxConnections:                      DefaultMaxConnections,
 		ResponseMessageCacheMaxEntries:      udpClient.DefaultResponseMessageCacheMaxEntries,
 		EndpointMessageIDCache:              DefaultEndpointMessageIDCacheConfig(),
+		ClosingConnectionsLimit:             DefaultClosingConnectionsLimitConfig(),
 		WriteTimeout:                        5 * time.Second,
 	}
 	opts.Handler = func(w *responsewriter.ResponseWriter[*udpClient.Conn], r *pool.Message) {
@@ -165,6 +219,9 @@ type Config struct {
 	// client.ExchangeLifetime ago cannot be evicted.
 	// MID wraparound, caller-assigned IDs and process restarts are not tracked.
 	EndpointMessageIDCache EndpointMessageIDCacheConfig
+	// ClosingConnectionsLimit bounds admission of new connections while closed
+	// connections are still closing (see ClosingConnectionsLimitConfig).
+	ClosingConnectionsLimit ClosingConnectionsLimitConfig
 	// QBlockwiseMode is Disabled by default and supports plain UDP.
 	QBlockwiseMode   blockwise.QBlockwiseMode
 	QBlockwiseConfig blockwise.QBlockwiseConfig
