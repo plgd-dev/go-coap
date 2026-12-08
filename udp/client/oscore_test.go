@@ -2555,7 +2555,7 @@ func TestOSCOREEmptyControlMessagesWithTokenlessExchange(t *testing.T) {
 			require.False(t, handled,
 				"Empty ACK must be matched by Message ID in the transport layer")
 			require.True(t, ack.MatchedByMessageID(),
-				"the matched state must travel with the ACK message into the receive queue")
+				"the matched state must be recorded on the ACK message")
 			cc.ReleaseMessage(ack)
 			require.EqualValues(t, 1, ackHandlerCalled.Load())
 			require.True(t, cc.requiresOSCOREResponse(token),

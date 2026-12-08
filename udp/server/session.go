@@ -22,7 +22,8 @@ import (
 type EventFunc = func()
 
 type Session struct {
-	onClose onclose.Callbacks
+	onClose      onclose.Callbacks
+	shutdownOnce sync.Once
 
 	ctx atomic.Pointer[context.Context]
 
@@ -105,7 +106,7 @@ func (s *Session) SetContextValue(key interface{}, val interface{}) {
 	s.ctx.Store(&ctx)
 }
 
-// Done signalizes that connection is not more processed.
+// Done signals that connection shutdown has started.
 func (s *Session) Done() <-chan struct{} {
 	return s.doneCtx.Done()
 }
@@ -114,9 +115,18 @@ func (s *Session) AddOnClose(f EventFunc) {
 	s.onClose.Add(f)
 }
 
-func (s *Session) shutdown() {
-	defer s.doneCancel()
-	s.onClose.Close()
+// shutdown runs once. Run and the server's close of the connection both call
+// it; the later call waits until the first has finished, so neither returns
+// while OnClose callbacks still run. Callers must not reach it from an OnClose
+// callback or from stopReceivedMessages, which would deadlock.
+func (s *Session) shutdown(stopReceivedMessages func()) {
+	s.shutdownOnce.Do(func() {
+		s.doneCancel()
+		if stopReceivedMessages != nil {
+			stopReceivedMessages()
+		}
+		s.onClose.Close()
+	})
 }
 
 // Close cancels the session and blocks until in-flight writes have drained.
@@ -230,7 +240,7 @@ func (s *Session) Run(cc *client.Conn) (err error) {
 		if err == nil {
 			err = err1
 		}
-		s.shutdown()
+		s.shutdown(cc.StopReceivedMessageProcessing)
 	}()
 	// One extra byte so that a datagram larger than the MTU is detected
 	// instead of being silently truncated and processed.

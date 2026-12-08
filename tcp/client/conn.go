@@ -819,8 +819,8 @@ func (cc *Conn) SetTCPSignalReceivedHandler(handler TCPSignalReceivedHandler) {
 	cc.tcpSignalReceivedHandler = handler
 }
 
-// AddOnClose calls f when connection processing ends. If shutdown has already
-// started, f is called immediately.
+// AddOnClose calls f when connection processing ends. If close callbacks have
+// already run, f is called immediately.
 func (cc *Conn) AddOnClose(f EventFunc) {
 	cc.session.AddOnClose(f)
 }
@@ -950,7 +950,24 @@ func (cc *Conn) CancelObservation(token message.Token) {
 	cc.oscoreMu.Unlock()
 }
 
+// ProcessReceivedMessageWithHandler calls handler for req and writes the
+// response. Connection shutdown waits for it to return before running OnClose
+// callbacks, also when it runs in another goroutine than the reader loop. Once
+// received message processing has stopped, it releases req without calling
+// handler, unless another handler is still running, as it may be waiting for
+// this call. A processor set by WithProcessReceivedMessageFunc that hands
+// messages to other goroutines must run their handlers through it.
 func (cc *Conn) ProcessReceivedMessageWithHandler(req *pool.Message, handler HandlerFunc) {
+	if cc.receivedMessageReader == nil {
+		cc.processReceivedMessageWithHandler(req, handler)
+		return
+	}
+	if !cc.receivedMessageReader.RunHandler(func() { cc.processReceivedMessageWithHandler(req, handler) }) {
+		cc.session.messagePool.ReleaseMessage(req)
+	}
+}
+
+func (cc *Conn) processReceivedMessageWithHandler(req *pool.Message, handler HandlerFunc) {
 	generation := req.Generation()
 	reqIsRequest := codes.IsRequestClassCode(req.Code())
 	requestObserve, requestObserveErr := req.Observe()
@@ -1180,8 +1197,7 @@ func (cc *Conn) pushToReceivedMessageQueue(r *pool.Message) {
 	if cc.handleSignals(r) {
 		return
 	}
-	select {
-	case cc.receivedMessageReader.C() <- r:
-	case <-cc.Context().Done():
+	if !cc.receivedMessageReader.Push(cc.Context(), r) {
+		cc.ReleaseMessage(r)
 	}
 }

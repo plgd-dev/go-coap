@@ -40,7 +40,15 @@ func WithPostWriteCallbacks(ctx context.Context) (context.Context, func()) {
 }
 
 // AfterWrite registers callback to run after the response is written. It
-// returns false when ctx was not created by WithPostWriteCallbacks.
+// returns false when ctx was not created by WithPostWriteCallbacks. Once the
+// response is written, the connection runs the callbacks registered so far as
+// an active handler (see the StopReceivedMessageProcessing method of the UDP
+// client Conn): shutdown waits for them while they run, and once received
+// message processing has stopped, they may be skipped if they have not started
+// yet. A callback registered after they have run is called at once, in the
+// calling goroutine; shutdown does not wait for one that AfterWrite calls so
+// from a goroutine the handler started, as for other work in such goroutines.
+// A callback registered after they were skipped never runs.
 func AfterWrite(ctx context.Context, callback func()) bool {
 	if ctx == nil {
 		return false

@@ -468,6 +468,8 @@ func WithInactivityMonitor(inactivityMonitor InactivityMonitor) Option {
 // It is called for each CoAP message received from the peer before it is processed.
 // If it returns an error, the connection is closed.
 // If it returns true, the message is dropped.
+// It runs as an active handler (see Conn.StopReceivedMessageProcessing). A nil
+// function, the default, means no monitor.
 func WithRequestMonitor(requestMonitor RequestMonitorFunc) Option {
 	return func(opts *ConnOptions) {
 		opts.requestMonitor = requestMonitor
@@ -546,9 +548,6 @@ func resolveConnOptions(opts []Option) ConnOptions {
 			return nil
 		},
 		inactivityMonitor: inactivity.NewNilMonitor[*Conn](),
-		requestMonitor: func(*Conn, *pool.Message) (bool, error) {
-			return false, nil
-		},
 	}
 	for _, o := range opts {
 		o(&cfgOpts)
@@ -666,10 +665,60 @@ func processReceivedMessage(req *pool.Message, cc *Conn, handler config.HandlerF
 // ProcessReceivedMessage tracks in-flight duplicates until the configured
 // processor returns. Processors dispatching asynchronous work must either wait
 // for completion before returning or manage subsequent deduplication themselves.
+// They must also run the handler through ProcessReceivedMessageWithHandler, so
+// that connection shutdown waits for it before running OnClose callbacks;
+// shutdown does not wait for other work that a processor starts.
 func (cc *Conn) ProcessReceivedMessage(req *pool.Message) {
 	mid, sequence := req.MessageID(), req.Sequence()
 	defer cc.deletePendingMessage(mid, sequence)
 	cc.processReceivedMessage(req, cc, cc.handleReq)
+}
+
+// StopReceivedMessageProcessing stops dispatching received messages and waits
+// for any active handler to return. Active handlers are the reader loop's
+// dispatch of a received message (the processor and the handlers it runs),
+// handlers run by ProcessReceivedMessageWithHandler from another goroutine,
+// Observe notification callbacks, callbacks registered with
+// responsewriter.AfterWrite, a request monitor set with WithRequestMonitor and
+// AsyncPing callbacks. Once processing has stopped, the reader loop passes no
+// further message to the processor, even if an active handler waits for one:
+// messages received but not dispatched yet are released without processing
+// once the active handlers have returned. The other active handlers are
+// skipped if none was active when processing stopped; otherwise they still run
+// while another one runs, because it may be waiting for them. None of them
+// runs after StopReceivedMessageProcessing returns. It waits for the active
+// handlers, so it must not be called from one (it would wait for itself): use
+// StopReceivedMessageProcessingAndThen there.
+func (cc *Conn) StopReceivedMessageProcessing() {
+	if cc.receivedMessageReader != nil {
+		cc.receivedMessageReader.StopAndWait()
+	}
+}
+
+// StopReceivedMessageProcessingAndThen stops dispatching received messages and
+// calls f once active handlers (see StopReceivedMessageProcessing) have
+// returned. It does not block while a handler is active, so it may be called
+// from a handler. f may run before it returns, in the calling goroutine, so f
+// must not wait for anything the caller holds.
+func (cc *Conn) StopReceivedMessageProcessingAndThen(f func()) {
+	if cc.receivedMessageReader == nil {
+		f()
+		return
+	}
+	cc.receivedMessageReader.StopAndThen(f)
+}
+
+// runReceivedMessageHandler calls f as an active handler, unless received
+// message processing has stopped (see client.ReceivedMessageReader.RunHandler),
+// and reports whether it called f. Stopping received message processing waits
+// for f, and OnClose callbacks run only after that, so f does not run
+// concurrently with them.
+func (cc *Conn) runReceivedMessageHandler(f func()) bool {
+	if cc.receivedMessageReader == nil {
+		f()
+		return true
+	}
+	return cc.receivedMessageReader.RunHandler(f)
 }
 
 func (cc *Conn) Session() Session {
@@ -1292,7 +1341,11 @@ func (cc *Conn) writeQBlockFetchObserve(req *pool.Message) (bool, error) {
 		return true, err
 	}
 	defer cc.ReleaseMessage(response)
-	if !cc.observationHandler.HandleNotification(response) {
+	var active bool
+	if !cc.runReceivedMessageHandler(func() { active = cc.observationHandler.HandleNotification(response) }) {
+		return true, fmt.Errorf("cannot handle Q-Block FETCH Observe response: %w", net.ErrClosed)
+	}
+	if !active {
 		return true, errors.New("Q-Block FETCH Observe response has no active observation")
 	}
 	return true, nil
@@ -1324,7 +1377,8 @@ func (cc *Conn) AsyncPing(receivedPong func()) (func(), error) {
 	element := &midElement{
 		handler: func(_ *responsewriter.ResponseWriter[*Conn], r *pool.Message) {
 			if r.Type() == message.Reset || r.Type() == message.Acknowledgement {
-				receivedPong()
+				// The callback runs on the read path; shutdown waits for it.
+				cc.runReceivedMessageHandler(receivedPong)
 			}
 		},
 		start:              time.Now(),
@@ -1356,11 +1410,11 @@ func (cc *Conn) Run() error {
 	return cc.session.Run(cc)
 }
 
-// AddOnClose calls f when connection processing ends. If shutdown has already
-// started, f is called immediately. For UDP server connections, callbacks
-// registered before shutdown run asynchronously so they cannot block the
-// server's shared read and periodic loops; a new connection for the same peer
-// may be created before they finish.
+// AddOnClose calls f when connection processing ends. If close callbacks have
+// already run, f is called immediately. For UDP server connections, callbacks
+// registered before shutdown run asynchronously, after active handlers have
+// returned, so they cannot block the server's shared read and periodic loops; a
+// new connection for the same peer may be created before they finish.
 func (cc *Conn) AddOnClose(f EventFunc) {
 	cc.session.AddOnClose(f)
 }
@@ -2071,7 +2125,19 @@ func (cc *Conn) protectRequestResponseOrFallback(requestContext context.Context,
 	return true
 }
 
+// ProcessReceivedMessageWithHandler calls handler for req and writes the
+// response. StopReceivedMessageProcessing waits for it to return, also when it
+// runs in another goroutine than the reader loop. Once received message
+// processing has stopped, it releases req without calling handler, unless
+// another handler is still running, as it may be waiting for this call (see
+// StopReceivedMessageProcessing).
 func (cc *Conn) ProcessReceivedMessageWithHandler(req *pool.Message, handler config.HandlerFunc[*Conn]) {
+	if !cc.runReceivedMessageHandler(func() { cc.processReceivedMessageWithHandler(req, handler) }) {
+		cc.ReleaseMessage(req)
+	}
+}
+
+func (cc *Conn) processReceivedMessageWithHandler(req *pool.Message, handler config.HandlerFunc[*Conn]) {
 	generation := req.Generation()
 	reqCode := req.Code()
 	reqType, reqMessageID := req.Type(), req.MessageID()
@@ -2200,7 +2266,8 @@ func (cc *Conn) writeHandlerResponseForCode(reqCode codes.Code, response *pool.M
 				cc.errors(fmt.Errorf("cannot write Block2 continuation request: %w", err))
 				return
 			}
-			afterWrite()
+			// The handler has returned, so track the post-write callbacks on their own.
+			cc.runReceivedMessageHandler(afterWrite)
 		}()
 		return nil
 	}
@@ -2259,7 +2326,12 @@ func (cc *Conn) handleSpecialMessages(r *pool.Message) bool {
 	cc.handleQNotificationAcknowledgement(r)
 	// ping request
 	if r.IsPing(false) {
-		cc.ProcessReceivedMessageWithHandler(r, cc.handlePong)
+		// The reply is library work on the read path, which UDP server
+		// connections share, so it does not run as an active handler: counted
+		// as one, a reply in progress when the connection closes would defer
+		// the connection's OnClose callbacks although no handler of the user
+		// runs.
+		cc.processReceivedMessageWithHandler(r, cc.handlePong)
 		return true
 	}
 
@@ -2390,16 +2462,36 @@ func (cc *Conn) Process(cm *coapNet.ControlMessage, datagram []byte) error {
 	if handled, processErr := cc.processUnknownCriticalOptions(req); handled {
 		return processErr
 	}
-	drop, monitorErr := cc.requestMonitor(cc, req)
+	if accepted, err := cc.monitorRequest(req); !accepted {
+		return err
+	}
+	return cc.enqueueIncomingRequest(req)
+}
+
+// monitorRequest runs the request monitor, if one is set, and reports whether
+// req is to be processed; if not, it has released req.
+func (cc *Conn) monitorRequest(req *pool.Message) (bool, error) {
+	if cc.requestMonitor == nil {
+		// Nothing runs here, so the read path, which UDP server connections
+		// share, does not count as an active handler.
+		return true, nil
+	}
+	// A monitor is application code, so it runs as an active handler.
+	var drop bool
+	var monitorErr error
+	if !cc.runReceivedMessageHandler(func() { drop, monitorErr = cc.requestMonitor(cc, req) }) {
+		cc.ReleaseMessage(req)
+		return false, nil
+	}
 	if monitorErr != nil {
 		cc.ReleaseMessage(req)
-		return fmt.Errorf("request monitor: %w", monitorErr)
+		return false, fmt.Errorf("request monitor: %w", monitorErr)
 	}
 	if drop {
 		cc.ReleaseMessage(req)
-		return nil
+		return false, nil
 	}
-	return cc.enqueueIncomingRequest(req)
+	return true, nil
 }
 
 func (cc *Conn) enqueueIncomingRequest(req *pool.Message) error {
@@ -2408,6 +2500,14 @@ func (cc *Conn) enqueueIncomingRequest(req *pool.Message) error {
 	}
 	cc.inactivityMonitor.Notify()
 	if cc.handleSpecialMessages(req) {
+		return nil
+	}
+	if req.MatchedByMessageID() && req.IsSeparateMessage() {
+		// Its message ID handler has handled the empty ACK and the reader loop
+		// would only drop it. Queuing it would count that library work as an
+		// active handler: if the connection closed meanwhile, its OnClose
+		// callbacks would wait for it, although no handler of the user runs.
+		cc.ReleaseMessage(req)
 		return nil
 	}
 	if req.Type() == message.Confirmable || req.Type() == message.NonConfirmable {
@@ -2424,9 +2524,7 @@ func (cc *Conn) enqueueIncomingRequest(req *pool.Message) error {
 		}
 	}
 	reqMessageID, sequence := req.MessageID(), req.Sequence()
-	select {
-	case cc.receivedMessageReader.C() <- req:
-	case <-cc.Context().Done():
+	if !cc.receivedMessageReader.Push(cc.Context(), req) {
 		cc.deletePendingMessage(reqMessageID, sequence)
 		cc.ReleaseMessage(req)
 	}

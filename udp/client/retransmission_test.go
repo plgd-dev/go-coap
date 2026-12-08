@@ -572,3 +572,49 @@ func TestTransmissionNextAcknowledgeTimeoutDurationLimit(t *testing.T) {
 
 	require.Equal(t, time.Duration(math.MaxInt64), transmission.nextAcknowledgeTimeout())
 }
+
+// Post-write callbacks of a Block2 continuation run after the handler has
+// returned, in the goroutine that writes the continuation, so stopping received
+// message processing must wait for them.
+func TestStopReceivedMessageProcessingWaitsForBlock2ContinuationAfterWrite(t *testing.T) {
+	cc, _ := newTestConnWithSession(t)
+	t.Cleanup(func() {
+		require.NoError(t, cc.Close())
+	})
+	req := cc.AcquireMessage(context.Background())
+	defer cc.ReleaseMessage(req)
+	req.SetCode(codes.Content)
+	req.SetType(message.Acknowledgement)
+	response := cc.AcquireMessage(context.Background())
+	defer cc.ReleaseMessage(response)
+	response.SetCode(codes.GET)
+	response.SetOptionUint32(message.Block2, 1)
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	require.NoError(t, cc.writeHandlerResponse(req, response, func() {
+		close(entered)
+		<-release
+	}))
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		require.FailNow(t, "Block2 continuation did not run its afterWrite callback")
+	}
+	stopped := make(chan struct{})
+	go func() {
+		cc.StopReceivedMessageProcessing()
+		close(stopped)
+	}()
+	select {
+	case <-stopped:
+		require.FailNow(t, "StopReceivedMessageProcessing returned while a post-write callback was running")
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(release)
+	select {
+	case <-stopped:
+	case <-time.After(time.Second):
+		require.FailNow(t, "StopReceivedMessageProcessing did not return after the post-write callback")
+	}
+}

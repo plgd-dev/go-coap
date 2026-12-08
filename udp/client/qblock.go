@@ -545,7 +545,13 @@ func (cc *Conn) advanceQBlockObservation(req *pool.Message, szx blockwise.SZX, e
 			sequence.authenticated, sequence.hasAuthenticated = observation.AuthenticatedSequenceNumber(response.Context())
 		}
 		generation := response.Generation()
-		active := cc.observationHandler.HandleNotification(response)
+		// Notifications are delivered outside the reader loop, so track them
+		// like handlers; once processing has stopped the observation ends.
+		// After the stop a notification still runs while another handler runs
+		// (see client.ReceivedMessageReader.RunHandler), so only a long-running
+		// handler, not the stream of notifications, can hold up shutdown.
+		var active bool
+		cc.runReceivedMessageHandler(func() { active = cc.observationHandler.HandleNotification(response) })
 		cc.messagePool.ReleaseMessageIfNotHijacked(response, generation)
 		if !active {
 			return nil, sequence, false

@@ -24,12 +24,18 @@ type Listener interface {
 	AcceptWithContext(ctx context.Context) (net.Conn, error)
 }
 
+// ErrServerClosed is returned by Serve once the server has served or was
+// stopped: a server serves only once.
+var ErrServerClosed = coapNet.ErrServerClosed
+
 type Server struct {
 	listenMutex sync.Mutex
 	listen      Listener
-	ctx         context.Context
-	cancel      context.CancelFunc
-	cfg         *Config
+	// served is set by the first Serve: a server serves once (ErrServerClosed).
+	served bool
+	ctx    context.Context
+	cancel context.CancelFunc
+	cfg    *Config
 }
 
 // A Option sets options such as credentials, codec and keepalive parameters, etc.
@@ -82,9 +88,11 @@ func New(opt ...Option) *Server {
 func (s *Server) checkAndSetListener(l Listener) error {
 	s.listenMutex.Lock()
 	defer s.listenMutex.Unlock()
-	if s.listen != nil {
-		return errors.New("server already serves listener")
+	// A server serves once: the end of Serve stops it for good.
+	if s.served || s.ctx.Err() != nil {
+		return ErrServerClosed
 	}
+	s.served = true
 	s.listen = l
 	return nil
 }
@@ -139,6 +147,10 @@ func (s *Server) serveConnection(connections *connections.Connections, rw net.Co
 	}
 }
 
+// Serve accepts connections from l and serves them until Stop is called or
+// accepting fails. A server serves once: a later Serve returns
+// ErrServerClosed. However Serve ends, it stops the server, which closes l, and
+// it returns once the connections it accepted have finished.
 func (s *Server) Serve(l Listener) error {
 	if s.cfg.BlockwiseSZX > blockwise.SZXBERT {
 		return errors.New("invalid blockwiseSZX")
@@ -186,7 +198,11 @@ func (s *Server) Serve(l Listener) error {
 	}
 }
 
-// Stop stops server without wait of ends Serve function.
+// Stop stops the server without waiting for Serve to return: it cancels the
+// server context, which refuses a later Serve (ErrServerClosed), and closes the
+// listener. Stop may be called repeatedly and concurrently. Only the first call
+// closes the listener, and unlike the UDP server's Stop, the other calls do not
+// wait for that close to finish.
 func (s *Server) Stop() {
 	s.cancel()
 	l := s.popListener()

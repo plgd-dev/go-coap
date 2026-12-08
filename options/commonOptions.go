@@ -403,7 +403,10 @@ func (o ErrorsOpt) UDPClientApply(cfg *udpClient.Config) {
 	cfg.Errors = o.errors
 }
 
-// WithErrors set function for logging error.
+// WithErrors set function for logging error. Servers and connections call it
+// from their own goroutines, including those that Serve and connection
+// shutdown wait for, so it must not block on Serve returning, on Stop or on
+// OnClose callbacks.
 func WithErrors(errors ErrorFunc) ErrorsOpt {
 	return ErrorsOpt{errors: errors}
 }
@@ -467,6 +470,17 @@ func (o ProcessReceivedMessageOpt[C]) UDPClientApply(cfg *udpClient.Config) {
 	}
 }
 
+// WithProcessReceivedMessageFunc sets the function that dispatches received
+// messages to the handler. A function that hands a message to another goroutine
+// must call the connection's ProcessReceivedMessageWithHandler there: connection
+// shutdown waits for handlers run that way before running OnClose callbacks.
+// Shutdown stops received message processing after Done is closed; from then on
+// ProcessReceivedMessageWithHandler releases the message without calling the
+// handler, unless a call of this function or another handler is still running,
+// as it may be waiting for it. So a handler may still run after Done is closed,
+// but none starts once OnClose callbacks have started. Messages not passed to
+// this function yet when processing stops are released without calling it.
+// Shutdown does not wait for other work that the function starts.
 func WithProcessReceivedMessageFunc[C responsewriter.Client](processReceivedMessageFunc config.ProcessReceivedMessageFunc[C]) ProcessReceivedMessageOpt[C] {
 	return ProcessReceivedMessageOpt[C]{ProcessReceivedMessageFunc: processReceivedMessageFunc}
 }
