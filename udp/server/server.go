@@ -58,8 +58,10 @@ type Server struct {
 
 	listenMutex sync.Mutex
 	listen      *coapNet.UDPConn
-	// served is set by the first Serve: a server serves once (ErrServerClosed).
-	served bool
+	// served is set by the first Serve and stopped by Stop: a server serves
+	// once (ErrServerClosed).
+	served  bool
+	stopped bool
 
 	cfg *Config
 }
@@ -140,7 +142,7 @@ func (s *Server) checkAndSetListener(l *coapNet.UDPConn) error {
 	defer s.listenMutex.Unlock()
 	// A server serves once: Stop and the end of Serve cancel its context for
 	// good, which also refuses every new connection.
-	if s.served || s.ctx.Err() != nil {
+	if s.served || s.stopped || s.ctx.Err() != nil {
 		return ErrServerClosed
 	}
 	s.served = true
@@ -434,9 +436,11 @@ func (s *Server) getListenerLocalAddr(l *coapNet.UDPConn) (*net.UDPAddr, error) 
 }
 
 // Stop stops the server without waiting for Serve to return or for OnClose
-// callbacks. It cancels the server context, which refuses new connections for
-// good (a stopped server cannot serve again, see ErrServerClosed), closes the
-// listener and starts the close of every connection of the server. A
+// callbacks. It closes the listener, so its port is free once Stop returns,
+// cancels the server context, which refuses new connections for good (a
+// stopped server cannot serve again, see ErrServerClosed), and starts the
+// close of every connection of the server. Stop may be called repeatedly;
+// only the first call closes the listener. A
 // connection's OnClose callbacks run once its active handlers (see
 // client.Conn.StopReceivedMessageProcessing) have returned. Serve returns only
 // after all OnClose callbacks that the server runs when closing its
@@ -454,25 +458,30 @@ func (s *Server) getListenerLocalAddr(l *coapNet.UDPConn) (*net.UDPAddr, error) 
 // their OnClose callbacks. Stop may be called from a handler or from an
 // OnClose callback.
 func (s *Server) Stop() {
-	// Take the listener and cancel the server in one critical section: a Serve
+	// Take the listener before anything wakes Serve, whose teardown forgets it,
+	// and mark the server stopped in the same critical section, so a Serve
 	// starting concurrently either has set its listener (Stop closes it) or
-	// finds the server canceled (ErrServerClosed), and the teardown of a running
-	// Serve, which forgets the listener, cannot forget it first.
+	// returns ErrServerClosed. Only the first Stop gets the listener, so a
+	// repeated or concurrent Stop (for example from an OnClose callback) does
+	// not close it again.
 	s.listenMutex.Lock()
 	l := s.listen
+	s.listen = nil
 	served := s.served
-	s.cancel()
+	s.stopped = true
 	s.listenMutex.Unlock()
 	if !served {
 		// No Serve will run, so none ends the connections' done context.
 		s.doneCancel()
 	}
-	s.shutdown()
+	// Close the listener before the connections: a Serve woken by the
+	// cancellation may return at once, and its caller may bind the port again.
 	if l != nil {
 		if errC := l.Close(); errC != nil {
 			s.cfg.Errors(fmt.Errorf("cannot close listener: %w", errC))
 		}
 	}
+	s.shutdown()
 }
 
 // shutdown cancels the server context and starts the close of every
