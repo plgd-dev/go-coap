@@ -56,3 +56,21 @@ func TestDTLSClientMessageSizeErrorKeepsConnection(t *testing.T) {
 	require.Equal(t, 2, underlying.writes)
 	require.Empty(t, underlying.datagrams)
 }
+
+// A transient local send error drops one DTLS record, which DTLS tolerates
+// as a lost record, so it must not close the DTLS client connection.
+func TestDTLSClientTransientSendErrorKeepsConnection(t *testing.T) {
+	raw, peer := net.Pipe()
+	defer peer.Close()
+	writeErr := os.NewSyscallError("wsasendto", windows.WSAENOBUFS)
+	underlying := &partialDatagramDTLSConn{
+		Conn: raw, writeErr: writeErr, noDatagram: true, datagrams: make(chan []byte, 2),
+	}
+	conn := NewDTLSClientConn(underlying, nil)
+	defer conn.Close()
+
+	require.ErrorIs(t, conn.WriteWithContext(context.Background(), []byte("frame")), windows.WSAENOBUFS)
+	require.ErrorIs(t, conn.WriteWithContext(context.Background(), []byte("next")), windows.WSAENOBUFS)
+	require.Equal(t, 2, underlying.writes)
+	require.False(t, conn.closed.Load())
+}
