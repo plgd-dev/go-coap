@@ -1209,7 +1209,9 @@ func (cc *Conn) writeMessageAsyncWithPendingResponseAndCleanup(req *pool.Message
 // retransmission. A transient local send error is the same as a lost datagram
 // (RFC 7252 §4.2), so the message counts as sent: it is sent again after
 // ACK_TIMEOUT, and the exchange fails only after MAX_RETRANSMIT, as for a
-// loss. The error is reported to Errors.
+// loss. A retransmission that fails the same way also counts as sent (see
+// retransmitMidHandler), so the back-off is that of a loss throughout. The
+// error is reported to Errors.
 func (cc *Conn) leaveToRetransmission(err error) bool {
 	if !coapNet.IsTransientSendError(err) {
 		return false
@@ -2178,9 +2180,11 @@ func (cc *Conn) handleRequest(w *responsewriter.ResponseWriter[*Conn], req *pool
 // sends stays in its retransmission queue (see leaveToRetransmission). Closing
 // the connection would instead discard the deduplication cache and any
 // Block1/Block2 transfer state (RFC 7959 §2.5), turning a recoverable loss
-// into a failed transfer. A response to a non-confirmable request is not
-// retransmitted by either side (RFC 7252 §4.3), so it is lost, as it would be
-// if the datagram were lost on the way.
+// into a failed transfer. A response to a non-confirmable request is sent as
+// a confirmable message that leaves the retransmission queue once written, so
+// unlike RFC 7252 §4.2 asks, it is not retransmitted and a transient error
+// loses it; the peer does not retransmit a non-confirmable request either
+// (RFC 7252 §4.3).
 func (cc *Conn) handleResponseWriteError(err error) {
 	if !coapNet.IsTransientSendError(err) {
 		cc.closeConnection()
@@ -2904,6 +2908,15 @@ func (cc *Conn) retransmitMidHandler(key int32, maxRetransmit uint32, value *mid
 	err = cc.session.WriteMessage(msg)
 	if err == nil {
 		value.MarkRetransmitted(time.Now())
+		return
+	}
+	if coapNet.IsTransientSendError(err) {
+		// The datagram is lost as if it had been sent: back off as after a
+		// transmission (RFC 7252 §4.2), so the exchange ends after
+		// MAX_RETRANSMIT with exponential back-off instead of a retry on
+		// every check.
+		value.MarkRetransmitted(time.Now())
+		cc.errors(fmt.Errorf(errFmtWriteRequest, err))
 		return
 	}
 	if value.MarkRetransmissionFailed(maxRetransmit) {

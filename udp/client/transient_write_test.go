@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -371,5 +372,82 @@ func TestRequestAfterTransientAckErrorIsNormalized(t *testing.T) {
 	case <-processed:
 	case <-time.After(time.Second):
 		require.FailNow(t, "processing did not end once the connection closed")
+	}
+}
+
+// TestTransientRetransmissionErrorBacksOff checks that retransmissions that
+// fail with a transient local send error count as transmissions: each next one
+// waits for the doubled timeout (RFC 7252 §4.2) instead of being tried at the
+// next check, the failures do not end the exchange, and the message is sent
+// once the error clears.
+func TestTransientRetransmissionErrorBacksOff(t *testing.T) {
+	if !errTransientSendIsTransient {
+		t.Skip("platform has no transient send errno")
+	}
+	session := newRecordingSession()
+	defer func() { require.NoError(t, session.Close()) }()
+	var errsMu sync.Mutex
+	var errs []error
+	cfg := DefaultConfig
+	cfg.Errors = func(err error) {
+		errsMu.Lock()
+		errs = append(errs, err)
+		errsMu.Unlock()
+	}
+	cc := NewConnWithOpts(session, &cfg)
+	writeErr := os.NewSyscallError("sendmsg", errTransientSend)
+	const failedAttempts = 3
+	var attempts atomic.Int32
+	session.mu.Lock()
+	session.writeErr = writeErr
+	session.writeErrorHook = func() {
+		if attempts.Add(1) == failedAttempts {
+			session.setWriteError(nil)
+		}
+	}
+	session.mu.Unlock()
+
+	const mid = int32(0x1236)
+	req := cc.AcquireMessage(context.Background())
+	defer cc.ReleaseMessage(req)
+	req.SetType(message.Confirmable)
+	req.SetCode(codes.GET)
+	req.SetMessageID(mid)
+	req.SetToken([]byte("token"))
+	require.NoError(t, req.SetPath("/a"))
+	start := time.Now()
+	require.NoError(t, cc.writeMessageAsyncWithPendingResponse(req, true))
+	require.Equal(t, int32(1), attempts.Load())
+
+	// ACK_TIMEOUT is between 2 s and 3 s, and each transmission restarts the
+	// timeout, doubled. The checks run in less than a second, so the
+	// retransmissions are due within [2 s, 3 s], [4 s, 6 s] and [8 s, 12 s]
+	// of start.
+	for _, step := range []struct {
+		after    time.Duration
+		attempts int32
+		written  int
+	}{
+		{after: 1900 * time.Millisecond, attempts: 1},
+		{after: 3500 * time.Millisecond, attempts: 2},
+		{after: 3500 * time.Millisecond, attempts: 2},
+		{after: 3900 * time.Millisecond, attempts: 2},
+		{after: 6500 * time.Millisecond, attempts: 3},
+		{after: 7900 * time.Millisecond, attempts: 3},
+		{after: 12500 * time.Millisecond, attempts: 3, written: 1},
+	} {
+		cc.CheckExpirations(start.Add(step.after))
+		require.Equal(t, step.attempts, attempts.Load(), "failed attempts at %v", step.after)
+		require.Equal(t, step.written, session.writtenCount(), "transmissions at %v", step.after)
+		_, ok := cc.midHandlerContainer.Load(mid)
+		require.True(t, ok, "the exchange must stay at %v", step.after)
+	}
+	require.Equal(t, mid, session.lastWritten().MessageID())
+	require.Less(t, time.Since(start), time.Second, "the timing assumptions need the checks to run in under a second")
+	errsMu.Lock()
+	defer errsMu.Unlock()
+	require.Len(t, errs, failedAttempts)
+	for _, err := range errs {
+		require.ErrorIs(t, err, writeErr)
 	}
 }
