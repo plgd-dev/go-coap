@@ -304,7 +304,7 @@ func TestBlock2ContinuationContextLivesUntilMIDCleanup(t *testing.T) {
 	default:
 	}
 
-	cc.retransmitMidHandler(time.Now(), firstSend.MessageID(), cc.transmission.maxRetransmit.Load(), element)
+	cc.retransmitMidHandler(newExpirationClock(time.Now()), firstSend.MessageID(), cc.transmission.maxRetransmit.Load(), element)
 	require.Equal(t, 2, session.writtenCount(), "the retained continuation must be retransmittable")
 	select {
 	case <-continuationContext.Done():
