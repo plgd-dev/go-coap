@@ -211,6 +211,16 @@ func (m *midElement) MarkRetransmitted(now time.Time) {
 	m.retransmitMu.Unlock()
 }
 
+// firstTransmissionWritten starts the first ACK timeout at now, when the
+// write of the first transmission has ended, and lets expiration checks
+// retransmit the message from then on. It does not count a retransmission.
+func (m *midElement) firstTransmissionWritten(now time.Time) {
+	m.retransmitMu.Lock()
+	m.start = now
+	m.retransmitting = false
+	m.retransmitMu.Unlock()
+}
+
 func (m *midElement) MarkRetransmissionFailed(maxRetransmit uint32) bool {
 	m.retransmitMu.Lock()
 	m.retransmitFailures++
@@ -1088,7 +1098,12 @@ func (cc *Conn) waitForAcknowledge(req *pool.Message, waitForResponseChan chan e
 	}
 }
 
-func (cc *Conn) prepareWriteMessage(req *pool.Message, handler HandlerFunc, waitForAcknowledge chan error, midCleanup func()) (func(), error) {
+// prepareWriteMessage registers req for its acknowledgement and returns the
+// function that removes it again and the function to call once the write of
+// its first transmission has ended, with or without a transient error. Until
+// then, expiration checks do not retransmit it; the first ACK timeout counts
+// from then (RFC 7252 §4.2), so a write that blocks does not shorten it.
+func (cc *Conn) prepareWriteMessage(req *pool.Message, handler HandlerFunc, waitForAcknowledge chan error, midCleanup func()) (func(), func(), error) {
 	var closeFns fn.FuncList
 	var element *midElement
 
@@ -1099,12 +1114,12 @@ func (cc *Conn) prepareWriteMessage(req *pool.Message, handler HandlerFunc, wait
 		msg := cc.AcquireMessage(req.Context())
 		if err := req.Clone(msg); err != nil {
 			cc.ReleaseMessage(msg)
-			return nil, fmt.Errorf("cannot clone message: %w", err)
+			return nil, nil, fmt.Errorf("cannot clone message: %w", err)
 		}
 		if req.Code() >= codes.GET && req.Code() < 32 || req.HasOption(message.QBlock1) || req.HasOption(message.QBlock2) {
 			if err := cc.acquireOutstandingInteraction(req.Context()); err != nil {
 				cc.ReleaseMessage(msg)
-				return nil, err
+				return nil, nil, err
 			}
 			closeFns = append(closeFns, func() {
 				cc.releaseOutstandingInteraction()
@@ -1117,6 +1132,8 @@ func (cc *Conn) prepareWriteMessage(req *pool.Message, handler HandlerFunc, wait
 			deadline:           deadline,
 			acknowledgeTimeout: cc.transmission.nextAcknowledgeTimeout(),
 			waitForAcknowledge: waitForAcknowledge,
+			// The first transmission is in progress.
+			retransmitting: true,
 			private: struct {
 				sync.Mutex
 				msg *pool.Message
@@ -1124,7 +1141,7 @@ func (cc *Conn) prepareWriteMessage(req *pool.Message, handler HandlerFunc, wait
 		}
 		if _, loaded := cc.midHandlerContainer.LoadOrStore(messageID, element); loaded {
 			closeFns.Execute()
-			return nil, fmt.Errorf("cannot insert mid(%v) handler: %w", messageID, coapErrors.ErrKeyAlreadyExists)
+			return nil, nil, fmt.Errorf("cannot insert mid(%v) handler: %w", messageID, coapErrors.ErrKeyAlreadyExists)
 		}
 		if midCleanup != nil {
 			closeFns = append(closeFns, midCleanup)
@@ -1143,10 +1160,12 @@ func (cc *Conn) prepareWriteMessage(req *pool.Message, handler HandlerFunc, wait
 	closeFn := func() {
 		closeOnce.Do(executeCloseFns)
 	}
+	firstWriteEnded := func() {}
 	if element != nil {
 		element.setCleanup(closeFn)
+		firstWriteEnded = func() { element.firstTransmissionWritten(time.Now()) }
 	}
-	return closeFn, nil
+	return closeFn, firstWriteEnded, nil
 }
 
 // writeMessageAsync writes req without waiting for its acknowledgement. A
@@ -1176,7 +1195,7 @@ func (cc *Conn) writeMessageAsyncWithCleanup(req *pool.Message, midCleanup func(
 	if releaseWireReq != nil {
 		defer func() { releaseWireReq(sent) }()
 	}
-	closeFn, err := cc.prepareWriteMessage(wireReq, func(*responsewriter.ResponseWriter[*Conn], *pool.Message) {
+	closeFn, firstWriteEnded, err := cc.prepareWriteMessage(wireReq, func(*responsewriter.ResponseWriter[*Conn], *pool.Message) {
 		// do nothing
 	}, nil, midCleanup)
 	if err != nil {
@@ -1193,6 +1212,7 @@ func (cc *Conn) writeMessageAsyncWithCleanup(req *pool.Message, midCleanup func(
 			return fmt.Errorf(errFmtWriteRequest, err)
 		}
 	}
+	firstWriteEnded()
 	sent = true
 	return nil
 }
@@ -1241,7 +1261,7 @@ func (cc *Conn) writeMessage(req *pool.Message) error {
 	if releaseWireReq != nil {
 		defer func() { releaseWireReq(sent) }()
 	}
-	closeFn, err := cc.prepareWriteMessage(wireReq, func(_ *responsewriter.ResponseWriter[*Conn], response *pool.Message) {
+	closeFn, firstWriteEnded, err := cc.prepareWriteMessage(wireReq, func(_ *responsewriter.ResponseWriter[*Conn], response *pool.Message) {
 		var responseErr error
 		if response.Type() == message.Reset {
 			// RFC 7252 section 4.2: a Reset cancels the transmission and the application
@@ -1258,6 +1278,7 @@ func (cc *Conn) writeMessage(req *pool.Message) error {
 	if err := cc.session.WriteMessage(wireReq); err != nil && !cc.leaveToRetransmission(wireReq, err) {
 		return fmt.Errorf(errFmtWriteRequest, err)
 	}
+	firstWriteEnded()
 	sent = true
 	if err := cc.waitForAcknowledge(req, respChan); err != nil {
 		return fmt.Errorf(errFmtWriteRequest, err)

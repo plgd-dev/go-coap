@@ -603,3 +603,84 @@ func TestRetransmissionBackOffIncludesEarlierBlockedWrites(t *testing.T) {
 	cc.CheckExpirations(start.Add(8200 * time.Millisecond))
 	require.Equal(t, int32(6), attempts.Load())
 }
+
+// TestFirstAckTimeoutCountsFromFirstWriteEnd checks that a message whose
+// first write blocks is not retransmitted while that write is in progress,
+// and that its first ACK timeout counts from the end of the write (RFC 7252
+// §4.2), for a write that waits for the ACK and for one that does not.
+func TestFirstAckTimeoutCountsFromFirstWriteEnd(t *testing.T) {
+	if !errTransientSendIsTransient {
+		t.Skip("platform has no transient send errno")
+	}
+	for _, tc := range []struct {
+		name  string
+		write func(cc *Conn, req *pool.Message) error
+	}{
+		{name: "awaiting-ack", write: (*Conn).writeMessage},
+		{name: "async", write: (*Conn).writeMessageAsync},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const blocked = 500 * time.Millisecond
+			session := newRecordingSession()
+			defer func() { require.NoError(t, session.Close()) }()
+			cfg := DefaultConfig
+			cfg.Errors = func(error) {}
+			// ACK_TIMEOUT is exactly 2 s.
+			cfg.TransmissionAcknowledgeRandomFactor = 1
+			cc := NewConnWithOpts(session, &cfg)
+			var attempts atomic.Int32
+			firstWriteStarted := make(chan struct{})
+			session.mu.Lock()
+			session.writeErr = os.NewSyscallError("sendmsg", errTransientSend)
+			session.writeErrorHook = func() {
+				if attempts.Add(1) == 1 {
+					close(firstWriteStarted)
+					time.Sleep(blocked)
+				}
+			}
+			session.mu.Unlock()
+
+			const mid = int32(0x123a)
+			req := cc.AcquireMessage(context.Background())
+			defer cc.ReleaseMessage(req)
+			req.SetType(message.Confirmable)
+			req.SetCode(codes.GET)
+			req.SetMessageID(mid)
+			req.SetToken([]byte("token"))
+			require.NoError(t, req.SetPath("/a"))
+			start := time.Now()
+			written := make(chan struct{})
+			go func() {
+				defer close(written)
+				_ = tc.write(cc, req)
+			}()
+			// The write must end before req is released.
+			defer func() {
+				require.NoError(t, cc.Close())
+				<-written
+			}()
+
+			<-firstWriteStarted
+			// The first write is in progress, so a check, even one long past
+			// the ACK timeout, must not retransmit the message.
+			cc.CheckExpirations(start.Add(10 * time.Second))
+			require.Equal(t, int32(1), attempts.Load(), "a message must not be retransmitted while its first write is in progress")
+			require.Eventually(t, func() bool {
+				elem, ok := cc.midHandlerContainer.Load(mid)
+				if !ok {
+					return false
+				}
+				elem.retransmitMu.Lock()
+				defer elem.retransmitMu.Unlock()
+				return !elem.retransmitting
+			}, 2*time.Second, time.Millisecond)
+
+			// The first write ended at about 0.5 s, so the first
+			// retransmission is due at about 2.5 s, not at 2 s.
+			cc.CheckExpirations(start.Add(2300 * time.Millisecond))
+			require.Equal(t, int32(1), attempts.Load(), "the first ACK timeout must count from the end of the first write")
+			cc.CheckExpirations(start.Add(2700 * time.Millisecond))
+			require.Equal(t, int32(2), attempts.Load())
+		})
+	}
+}

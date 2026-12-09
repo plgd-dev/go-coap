@@ -117,7 +117,7 @@ func TestMIDHandlerACKRacesWithConnectionClose(t *testing.T) {
 		waitForAcknowledge := make(chan error, 2)
 		var cleanupCalls stdatomic.Int32
 		closeResult := make(chan error, 1)
-		closeFn, err := cc.prepareWriteMessage(req, func(_ *responsewriter.ResponseWriter[*Conn], _ *pool.Message) {
+		closeFn, _, err := cc.prepareWriteMessage(req, func(_ *responsewriter.ResponseWriter[*Conn], _ *pool.Message) {
 			notifyWaitForAcknowledge(waitForAcknowledge, nil)
 		}, waitForAcknowledge, func() { cleanupCalls.Add(1) })
 		require.NoError(t, err)
@@ -173,7 +173,7 @@ func TestMIDHandlerTimeoutRacesWithACK(t *testing.T) {
 		req.SetMessageID(124)
 		waitForAcknowledge := make(chan error, 2)
 		var cleanupCalls stdatomic.Int32
-		closeFn, err := cc.prepareWriteMessage(req, func(_ *responsewriter.ResponseWriter[*Conn], _ *pool.Message) {
+		closeFn, _, err := cc.prepareWriteMessage(req, func(_ *responsewriter.ResponseWriter[*Conn], _ *pool.Message) {
 			notifyWaitForAcknowledge(waitForAcknowledge, nil)
 		}, waitForAcknowledge, func() { cleanupCalls.Add(1) })
 		require.NoError(t, err)
