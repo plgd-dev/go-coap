@@ -700,3 +700,65 @@ func TestConnObserveCancelRepeatsRegistration(t *testing.T) {
 		})
 	}
 }
+
+// TestConnDeregistrationSkipsLateNotification checks that a notification
+// the server sends on the token of a deregistration before its response is
+// not taken for the response, which carries no Observe option (RFC 7641
+// section 3.6).
+func TestConnDeregistrationSkipsLateNotification(t *testing.T) {
+	l, err := coapNet.NewListenUDP("udp", "")
+	require.NoError(t, err)
+	defer func() {
+		errC := l.Close()
+		require.NoError(t, errC)
+	}()
+	var wg sync.WaitGroup
+	defer wg.Wait()
+
+	errs := make(chan error, 1)
+	s := udp.NewServer(options.WithHandlerFunc(func(w *responsewriter.ResponseWriter[*client.Conn], r *pool.Message) {
+		notification := w.Conn().AcquireMessage(r.Context())
+		defer w.Conn().ReleaseMessage(notification)
+		notification.SetCode(codes.Content)
+		notification.SetType(message.NonConfirmable)
+		notification.SetToken(r.Token())
+		notification.SetObserve(3)
+		notification.SetContentFormat(message.TextPlain)
+		notification.SetBody(bytes.NewReader([]byte("late")))
+		errW := w.Conn().WriteMessage(notification)
+		if errW == nil {
+			errW = w.SetResponse(codes.Content, message.TextPlain, bytes.NewReader([]byte("deregistered")))
+		}
+		errs <- errW
+	}))
+	defer s.Stop()
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		errS := s.Serve(l)
+		assert.NoError(t, errS)
+	}()
+
+	cc, err := udp.Dial(l.LocalAddr().String())
+	require.NoError(t, err)
+	defer func() {
+		errC := cc.Close()
+		require.NoError(t, errC)
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second*10)
+	defer cancel()
+	req, err := cc.NewGetRequest(ctx, testObservePath)
+	require.NoError(t, err)
+	defer cc.ReleaseMessage(req)
+	req.SetObserve(1)
+	resp, err := cc.Do(req)
+	require.NoError(t, err)
+	defer cc.ReleaseMessage(resp)
+	require.NoError(t, <-errs)
+	require.False(t, resp.HasOption(message.Observe))
+	body, err := resp.ReadBody()
+	require.NoError(t, err)
+	require.Equal(t, []byte("deregistered"), body)
+}

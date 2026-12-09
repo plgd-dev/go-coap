@@ -46,6 +46,9 @@ type Notifier interface {
 
 // Conn represents a virtual connection to a conceptual endpoint, to perform COAPs commands.
 type Conn struct {
+	// deregistrations holds the tokens of deregistrations in flight.
+	deregistrations *coapSync.Map[uint64, struct{}]
+
 	*client.Client[*Conn]
 	session                         *Session
 	observationHandler              *observation.Handler[*Conn]
@@ -193,6 +196,7 @@ func NewConnWithOpts(connection *coapNet.Conn, cfg *Config, opts ...Option) *Con
 	}
 	cc := Conn{
 		tokenHandlerContainer:           coapSync.NewMap[uint64, HandlerFunc](),
+		deregistrations:                 coapSync.NewMap[uint64, struct{}](),
 		blockwiseSZX:                    cfg.BlockwiseSZX,
 		disablePeerTCPSignalMessageCSMs: cfg.DisablePeerTCPSignalMessageCSMs,
 		oscoreProcessor:                 cfg.OSCORE,
@@ -265,6 +269,10 @@ func (cc *Conn) doInternal(req *pool.Message) (_ *pool.Message, err error) {
 			cc.releaseTCPOSCOREResponseRequirement(req)
 		}
 	}()
+	if isDeregistration(req) {
+		cc.deregistrations.Store(req.Token().Hash(), struct{}{})
+		defer cc.deregistrations.Delete(req.Token().Hash())
+	}
 
 	if err = cc.writeMessage(req); err != nil {
 		return nil, fmt.Errorf("cannot write request: %w", err)
@@ -1092,6 +1100,24 @@ func (cc *Conn) protectTCPResponseForRequest(
 	return nil
 }
 
+// isDeregistration reports whether req deregisters an observation: it
+// repeats the registration with Observe 1 (RFC 7641 section 3.6).
+func isDeregistration(req *pool.Message) bool {
+	observe, err := req.Observe()
+	return err == nil && observe == 1 && len(req.Token()) > 0
+}
+
+// isLateNotification reports whether response, on the token of a
+// deregistration in flight, is a late notification: the response to a
+// deregistration carries no Observe option (RFC 7641 section 3.6).
+func isLateNotification(deregistrations *coapSync.Map[uint64, struct{}], response *pool.Message) bool {
+	if !response.HasOption(message.Observe) {
+		return false
+	}
+	_, ok := deregistrations.Load(response.Token().Hash())
+	return ok
+}
+
 func (cc *Conn) blockwiseHandle(w *responsewriter.ResponseWriter[*Conn], r *pool.Message) {
 	cc.handleResponse(w, r, false)
 }
@@ -1106,16 +1132,22 @@ func (cc *Conn) handleResponse(w *responsewriter.ResponseWriter[*Conn], r *pool.
 			h(w, r)
 			return
 		}
-	} else if removeHandler {
-		if h, ok := cc.tokenHandlerContainer.LoadAndDelete(r.Token().Hash()); ok {
+	} else if !isLateNotification(cc.deregistrations, r) {
+		// A late notification on the token of a deregistration is not its
+		// response: it is handled as unmatched.
+		if h, ok := cc.tokenHandler(r.Token(), removeHandler); ok {
 			h(w, r)
 			return
 		}
-	} else if h, ok := cc.tokenHandlerContainer.Load(r.Token().Hash()); ok {
-		h(w, r)
-		return
 	}
 	cc.observationHandler.Handle(w, r)
+}
+
+func (cc *Conn) tokenHandler(token message.Token, remove bool) (HandlerFunc, bool) {
+	if remove {
+		return cc.tokenHandlerContainer.LoadAndDelete(token.Hash())
+	}
+	return cc.tokenHandlerContainer.Load(token.Hash())
 }
 
 func (cc *Conn) handle(w *responsewriter.ResponseWriter[*Conn], r *pool.Message) {

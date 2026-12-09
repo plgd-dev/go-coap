@@ -341,6 +341,9 @@ type Conn struct {
 	responseMsgCache         MessageCache
 	msgIDMutex               *MutexMap
 
+	// deregistrations holds the tokens of deregistrations in flight.
+	deregistrations *coapSync.Map[uint64, struct{}]
+
 	tokenHandlerContainer *coapSync.Map[uint64, HandlerFunc]
 	midHandlerContainer   *coapSync.Map[int32, *midElement]
 	pendingMessagesMutex  sync.Mutex
@@ -605,6 +608,7 @@ func newConn(session Session, cfg *Config, cfgOpts ConnOptions) *Conn {
 		maxPendingMessages:                            cfg.MaxPendingMessages,
 		numOutstandingInteraction:                     semaphore.NewWeighted(math.MaxInt64),
 	}
+	cc.deregistrations = coapSync.NewMap[uint64, struct{}]()
 	cc.msgID = cfgOpts.messageIDCounter
 	if cc.msgID == nil {
 		cc.msgID = atomic.NewUint32(pkgMath.CastTo[uint32](cfg.GetMID() - 0xffff/2))
@@ -783,6 +787,10 @@ func (cc *Conn) doInternal(req *pool.Message) (_ *pool.Message, err error) {
 	defer func() {
 		err = removeHandler(err)
 	}()
+	if isDeregistration(req) {
+		cc.deregistrations.Store(req.Token().Hash(), struct{}{})
+		defer cc.deregistrations.Delete(req.Token().Hash())
+	}
 
 	err = cc.writeMessage(req)
 	if err != nil {
@@ -797,6 +805,24 @@ func (cc *Conn) doInternal(req *pool.Message) (_ *pool.Message, err error) {
 	case resp := <-respChan:
 		return resp, nil
 	}
+}
+
+// isDeregistration reports whether req deregisters an observation: it
+// repeats the registration with Observe 1 (RFC 7641 section 3.6).
+func isDeregistration(req *pool.Message) bool {
+	observe, err := req.Observe()
+	return err == nil && observe == 1 && len(req.Token()) > 0
+}
+
+// isLateNotification reports whether response, on the token of a
+// deregistration in flight, is a late notification: the response to a
+// deregistration carries no Observe option (RFC 7641 section 3.6).
+func isLateNotification(deregistrations *coapSync.Map[uint64, struct{}], response *pool.Message) bool {
+	if !response.HasOption(message.Observe) {
+		return false
+	}
+	_, ok := deregistrations.Load(response.Token().Hash())
+	return ok
 }
 
 func requestMayHaveBeenSent(err error) bool {
@@ -1608,6 +1634,10 @@ func (cc *Conn) handleTokenlessResponse(rw *responsewriter.ResponseWriter[*Conn]
 }
 
 func (cc *Conn) handleTokenResponse(rw *responsewriter.ResponseWriter[*Conn], rm *pool.Message) bool {
+	if isLateNotification(cc.deregistrations, rm) {
+		// Not the response to the deregistration: handle it as unmatched.
+		return false
+	}
 	h, ok := cc.tokenHandlerContainer.LoadAndDelete(rm.Token().Hash())
 	if !ok {
 		return false
