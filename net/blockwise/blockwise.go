@@ -1840,8 +1840,24 @@ func rawOSCOREOptions(options message.Options) string {
 	return string(raw)
 }
 
+// isLateNotification reports whether response, received for a
+// deregistration request (Observe 1), is a late notification: the response
+// to a deregistration carries no Observe option (RFC 7641 section 3.6).
+func isLateNotification(request, response *pool.Message) bool {
+	if !response.HasOption(message.Observe) {
+		return false
+	}
+	observe, err := request.Observe()
+	return err == nil && observe == 1
+}
+
 func (b *BlockWise[C]) processReceivedBlock(w *responsewriter.ResponseWriter[C], r *pool.Message, next func(w *responsewriter.ResponseWriter[C], r *pool.Message), block receivedBlock) (bool, error) {
 	sentRequest, endpointMismatch := b.getSentRequestWithEndpointStatus(block.exchangeKey, block.token, block.remoteAddr)
+	if sentRequest != nil && isLateNotification(sentRequest, r) {
+		// Not a block of the response to the deregistration.
+		b.cc.ReleaseMessage(sentRequest)
+		sentRequest = nil
+	}
 	if sentRequest != nil {
 		defer b.cc.ReleaseMessage(sentRequest)
 	}

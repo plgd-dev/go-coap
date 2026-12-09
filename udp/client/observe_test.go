@@ -5,6 +5,7 @@ import (
 	"context"
 	"io"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -12,6 +13,7 @@ import (
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
 	coapNet "github.com/plgd-dev/go-coap/v3/net"
+	"github.com/plgd-dev/go-coap/v3/net/blockwise"
 	"github.com/plgd-dev/go-coap/v3/net/responsewriter"
 	"github.com/plgd-dev/go-coap/v3/options"
 	"github.com/plgd-dev/go-coap/v3/udp"
@@ -706,6 +708,21 @@ func TestConnObserveCancelRepeatsRegistration(t *testing.T) {
 // not taken for the response, which carries no Observe option (RFC 7641
 // section 3.6).
 func TestConnDeregistrationSkipsLateNotification(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		body []byte
+	}{
+		{name: "single", body: []byte("late")},
+		// Sent block-wise: the first block carries Observe.
+		{name: "blockwise", body: bytes.Repeat([]byte("late"), 64)},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			testConnDeregistrationSkipsLateNotification(t, tt.body)
+		})
+	}
+}
+
+func testConnDeregistrationSkipsLateNotification(t *testing.T, notificationBody []byte) {
 	l, err := coapNet.NewListenUDP("udp", "")
 	require.NoError(t, err)
 	defer func() {
@@ -715,7 +732,18 @@ func TestConnDeregistrationSkipsLateNotification(t *testing.T) {
 	var wg sync.WaitGroup
 	defer wg.Wait()
 
-	errs := make(chan error, 1)
+	// The handler runs once per request: requests for further blocks of the
+	// notification must not reach it either.
+	errs := make(chan error, 4)
+	// The server monitor counts requests for further blocks of the
+	// notification: the client must not ask for them.
+	var continuations atomic.Int32
+	monitor := options.WithRequestMonitor(func(_ *client.Conn, req *pool.Message) (bool, error) {
+		if req.HasOption(message.Block2) {
+			continuations.Add(1)
+		}
+		return false, nil
+	})
 	s := udp.NewServer(options.WithHandlerFunc(func(w *responsewriter.ResponseWriter[*client.Conn], r *pool.Message) {
 		notification := w.Conn().AcquireMessage(r.Context())
 		defer w.Conn().ReleaseMessage(notification)
@@ -724,13 +752,16 @@ func TestConnDeregistrationSkipsLateNotification(t *testing.T) {
 		notification.SetToken(r.Token())
 		notification.SetObserve(3)
 		notification.SetContentFormat(message.TextPlain)
-		notification.SetBody(bytes.NewReader([]byte("late")))
+		notification.SetBody(bytes.NewReader(notificationBody))
 		errW := w.Conn().WriteMessage(notification)
 		if errW == nil {
 			errW = w.SetResponse(codes.Content, message.TextPlain, bytes.NewReader([]byte("deregistered")))
 		}
-		errs <- errW
-	}))
+		select {
+		case errs <- errW:
+		default:
+		}
+	}), options.WithBlockwise(true, blockwise.SZX16, time.Second*10), monitor)
 	defer s.Stop()
 
 	wg.Add(1)
@@ -740,7 +771,7 @@ func TestConnDeregistrationSkipsLateNotification(t *testing.T) {
 		assert.NoError(t, errS)
 	}()
 
-	cc, err := udp.Dial(l.LocalAddr().String())
+	cc, err := udp.Dial(l.LocalAddr().String(), options.WithBlockwise(true, blockwise.SZX16, time.Second*10))
 	require.NoError(t, err)
 	defer func() {
 		errC := cc.Close()
@@ -761,4 +792,8 @@ func TestConnDeregistrationSkipsLateNotification(t *testing.T) {
 	body, err := resp.ReadBody()
 	require.NoError(t, err)
 	require.Equal(t, []byte("deregistered"), body)
+	// A request for further blocks would follow the first block at once.
+	time.Sleep(100 * time.Millisecond)
+	require.Zero(t, continuations.Load())
+	require.Empty(t, errs)
 }
