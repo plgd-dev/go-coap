@@ -131,19 +131,22 @@ also stop waiting for the server to start serving when the context ends.
 Once the request has been written, the end of the context ends the discovery
 normally and they return `nil`. A server shutdown instead returns an error
 that wraps `server.ErrServerClosed`; test for it with `errors.Is` to tell a
-shutdown from the end of the context. For compatibility the error also wraps
-`context.Canceled`. If both the context has ended and the server has shut
-down by the time the discovery stops listening, they return `nil`. Before the
-request has been written, while they wait for the server to start serving or
-write the request, the end of the context or a shutdown is returned as an
-error. The request counts as written once the write returns without an error.
-For a multicast address with a `net.WithMulticastInterfaceError` callback,
-which is not set by default, a failure on an interface is reported to the
-callback instead of being returned, so the discovery can go on even if no
-datagram was sent; with `net.WithAnyMulticastInterface` a write failure is
-always returned. A write that fails once the server has started to stop is
-reported as a shutdown, even if it failed for another reason: the error then
-wraps both the write error and `server.ErrServerClosed`.
+shutdown from the end of the context. The error always wraps
+`context.Canceled`; if the server's context ended with the deadline of its
+parent context, it wraps `context.DeadlineExceeded` as well. If both the
+context has ended and the server has shut down by the time the discovery stops
+listening, they return `nil`. Before the request has been written, while they
+wait for the server to start serving or write the request, the end of the
+context or a shutdown is returned as an error. The request counts as written
+once the write returns without an error, even if no datagram was sent: for a
+multicast address, when no interface is usable for the address (none is up and
+multicast capable, or none has an address of the address's family), or when a
+failure on an interface is reported to a `net.WithMulticastInterfaceError`
+callback, which is not set by default, instead of being returned. With
+`net.WithAnyMulticastInterface` a write failure is always returned. A write
+that fails once the server has started to stop is reported as a shutdown, even
+if it failed for another reason: the error then wraps both the write error and
+`server.ErrServerClosed`.
 
 ```go
 ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
