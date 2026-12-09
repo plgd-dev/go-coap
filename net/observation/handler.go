@@ -146,11 +146,10 @@ func (h *Handler[C]) debugf(format string, args ...any) {
 	}
 }
 
-// Registration returns the registration request req as Cancel repeats it to
-// deregister (RFC 7641 section 3.6): its code, token, options and payload,
-// copied so that later changes of req do not affect it. Take it before the
-// transport adds options of its own to req.
-func Registration(req *pool.Message) (message.Message, error) {
+// registration returns req as Cancel repeats it to deregister (RFC 7641
+// section 3.6): its code, token, options and payload, copied so that later
+// changes of req do not affect it.
+func registration(req *pool.Message) (message.Message, error) {
 	options, err := req.Options().Clone()
 	if err != nil {
 		return message.Message{}, fmt.Errorf("cannot clone options: %w", err)
@@ -160,7 +159,7 @@ func Registration(req *pool.Message) (message.Message, error) {
 		return message.Message{}, fmt.Errorf("cannot read payload: %w", err)
 	}
 	return message.Message{
-		Token:   bytes.Clone(req.Token()),
+		Token:   req.Token(),
 		Code:    req.Code(),
 		Options: options,
 		// ReadBody may return a slice of a larger buffer.
@@ -171,27 +170,38 @@ func Registration(req *pool.Message) (message.Message, error) {
 // NewObservation registers an observation with req, which Cancel repeats to
 // deregister.
 func (h *Handler[C]) NewObservation(req *pool.Message, observeFunc func(req *pool.Message)) (*Observation[C], error) {
-	registration, err := Registration(req)
+	return h.NewObservationWithPrepare(req, nil, observeFunc)
+}
+
+// NewObservationWithPrepare registers an observation with req, for a
+// transport that adds options of its own to the registration, such as
+// Q-Block2 or a generated Request-Tag. prepare, if not nil, adds them to req
+// after the registration is copied: Cancel repeats the registration without
+// them, while notifications continue with req as sent. prepare must not
+// change the code, token or payload of req.
+func (h *Handler[C]) NewObservationWithPrepare(req *pool.Message, prepare func(req *pool.Message) error, observeFunc func(req *pool.Message)) (*Observation[C], error) {
+	reg, err := registration(req)
 	if err != nil {
 		return nil, err
 	}
-	return h.newObservation(req, registration, registration, observeFunc)
-}
-
-// NewObservationWithRegistration registers an observation with req, and
-// Cancel repeats registration to deregister. registration is req as the
-// caller made it (see Registration), before the transport added options of
-// its own, such as Q-Block2 or a generated Request-Tag.
-func (h *Handler[C]) NewObservationWithRegistration(req *pool.Message, registration message.Message, observeFunc func(req *pool.Message)) (*Observation[C], error) {
-	sent, err := Registration(req)
-	if err != nil {
+	if prepare == nil {
+		return h.newObservation(req, reg, reg, observeFunc)
+	}
+	if err = prepare(req); err != nil {
 		return nil, err
 	}
-	return h.newObservation(req, sent, registration, observeFunc)
+	options, err := req.Options().Clone()
+	if err != nil {
+		return nil, fmt.Errorf("cannot clone options: %w", err)
+	}
+	// prepare keeps the payload: both copies share it.
+	sent := reg
+	sent.Options = options
+	return h.newObservation(req, sent, reg, observeFunc)
 }
 
-// newObservation registers an observation with req; sent is req as sent (see
-// Registration), and Cancel repeats registration.
+// newObservation registers an observation with req; sent is req as sent, and
+// Cancel repeats registration.
 func (h *Handler[C]) newObservation(req *pool.Message, sent, registration message.Message, observeFunc func(req *pool.Message)) (_ *Observation[C], err error) {
 	observe, err := req.Observe()
 	if err != nil {
@@ -445,8 +455,7 @@ func (o *Observation[C]) etag() []byte {
 // every option of the registration with the same ID, and several options of
 // opts with the same ID are all sent; an ETag in opts replaces the ETag of
 // the last notification. Options of the registration that opts does not name
-// are kept; they cannot be removed. Before, opts replaced all options but the
-// path. For recreate observation use Observe.
+// are kept; they cannot be removed. For recreate observation use Observe.
 func (o *Observation[C]) Cancel(ctx context.Context, opts ...message.Option) error {
 	if !o.cleanUp() {
 		// observation was already cleanup

@@ -459,6 +459,7 @@ func TestConnObserveCancelRepeatsRegistration(t *testing.T) {
 		token   []byte
 		observe uint32
 		options message.Options
+		payload []byte
 		err     error
 	}
 	l, err := coapNet.NewTCPListener("tcp", "")
@@ -484,6 +485,12 @@ func TestConnObserveCancelRepeatsRegistration(t *testing.T) {
 		if got.err != nil {
 			return
 		}
+		var payload []byte
+		payload, got.err = r.ReadBody()
+		if got.err != nil {
+			return
+		}
+		got.payload = bytes.Clone(payload)
 		got.err = w.SetResponse(codes.Content, message.TextPlain, bytes.NewReader([]byte("ok")))
 		if got.err != nil || got.observe != 0 {
 			return
@@ -519,8 +526,14 @@ func TestConnObserveCancelRepeatsRegistration(t *testing.T) {
 			return observedRequest{}
 		}
 	}
+	// The callback runs after the client stored the ETag of the
+	// notification, which Observe may return before.
+	notified := make(chan struct{}, 1)
 	obs, err := cc.Observe(ctx, testObservePath, func(*pool.Message) {
-		// no-op
+		select {
+		case notified <- struct{}{}:
+		default:
+		}
 	},
 		message.Option{ID: message.URIQuery, Value: []byte("rt=sensor")},
 		message.Option{ID: message.Accept, Value: []byte{byte(message.AppCBOR)}},
@@ -529,6 +542,11 @@ func TestConnObserveCancelRepeatsRegistration(t *testing.T) {
 	registration := receive()
 	require.Equal(t, uint32(0), registration.observe)
 
+	select {
+	case <-notified:
+	case <-ctx.Done():
+		require.NoError(t, ctx.Err())
+	}
 	err = obs.Cancel(ctx,
 		message.Option{ID: message.URIQuery, Value: []byte("a=1")},
 		message.Option{ID: message.URIQuery, Value: []byte("b=2")},
@@ -538,6 +556,7 @@ func TestConnObserveCancelRepeatsRegistration(t *testing.T) {
 	require.Equal(t, codes.GET, got.code)
 	require.Equal(t, registration.token, got.token)
 	require.Equal(t, uint32(1), got.observe)
+	require.Empty(t, got.payload)
 	path, err := got.options.Path()
 	require.NoError(t, err)
 	require.Equal(t, testObservePath, path)

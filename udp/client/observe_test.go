@@ -642,8 +642,14 @@ func TestConnObserveCancelRepeatsRegistration(t *testing.T) {
 			req.AddQuery("rt=sensor")
 			req.AddQuery("if=a")
 			req.SetAccept(message.AppCBOR)
+			// The callback runs after the client stored the ETag of the
+			// notification, which DoObserve may return before.
+			notified := make(chan struct{}, 1)
 			obs, err := cc.DoObserve(req, func(*pool.Message) {
-				// no-op
+				select {
+				case notified <- struct{}{}:
+				default:
+				}
 			})
 			require.NoError(t, err)
 
@@ -662,6 +668,11 @@ func TestConnObserveCancelRepeatsRegistration(t *testing.T) {
 			require.Equal(t, uint32(0), registration.observe)
 			require.Equal(t, registrationPayload, registration.payload)
 
+			select {
+			case <-notified:
+			case <-ctx.Done():
+				require.NoError(t, ctx.Err())
+			}
 			err = obs.Cancel(ctx, tt.opts...)
 			require.NoError(t, err)
 			got := receive()

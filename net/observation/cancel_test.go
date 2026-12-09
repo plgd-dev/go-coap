@@ -1,6 +1,7 @@
 package observation
 
 import (
+	"bytes"
 	"testing"
 
 	"github.com/plgd-dev/go-coap/v3/message"
@@ -9,59 +10,89 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestCancelRepeatsRegistrationNotSentRequest checks that Cancel repeats the
-// registration as the caller made it, without the options the transport
-// added to the request it sent, while notifications keep the request as sent.
-func TestCancelRepeatsRegistrationNotSentRequest(t *testing.T) {
-	token := message.Token("token")
-	registration := message.Message{
-		Token: token,
-		Code:  codes.GET,
-		Options: message.Options{
-			{ID: message.Observe, Value: []byte{}},
-			{ID: message.URIPath, Value: []byte("observe")},
-		},
+// registeringClient answers a registration with a notification.
+type registeringClient struct {
+	ownershipClient
+	handler *Handler[*registeringClient]
+	sent    chan message.Options
+}
+
+func (c *registeringClient) WriteMessage(req *pool.Message) error {
+	opts, err := req.Options().Clone()
+	if err != nil {
+		return err
 	}
-	sent := message.Message{
-		Token: token,
-		Code:  codes.GET,
-		Options: message.Options{
-			{ID: message.Observe, Value: []byte{}},
-			{ID: message.URIPath, Value: []byte("observe")},
-			{ID: message.QBlock2, Value: []byte{0x0e}},
-			{ID: message.RequestTag, Value: []byte("generated")},
-		},
+	c.sent <- opts
+	token := req.Token()
+	go func() {
+		resp := pool.NewMessage(c.Context())
+		resp.SetCode(codes.Content)
+		resp.SetToken(token)
+		resp.SetObserve(2)
+		c.handler.HandleNotification(resp)
+	}()
+	return nil
+}
+
+// TestCancelRepeatsRegistrationWithoutPreparedOptions checks that Cancel
+// repeats the registration as the caller made it, without the options that
+// prepare added to the request as sent, while notifications keep the request
+// as sent.
+func TestCancelRepeatsRegistrationWithoutPreparedOptions(t *testing.T) {
+	payload := []byte(`{"filter":"temperature"}`)
+	type deregistration struct {
+		code    codes.Code
+		options message.Options
+		payload []byte
 	}
-	var deregistration message.Options
-	cc := new(ownershipClient)
-	handler := NewHandler(cc, nil, func(req *pool.Message) (*pool.Message, error) {
-		var err error
-		deregistration, err = req.Options().Clone()
+	deregistered := make(chan deregistration, 1)
+	cc := &registeringClient{sent: make(chan message.Options, 1)}
+	cc.handler = NewHandler(cc, nil, func(req *pool.Message) (*pool.Message, error) {
+		opts, err := req.Options().Clone()
 		if err != nil {
 			return nil, err
 		}
+		body, err := req.ReadBody()
+		if err != nil {
+			return nil, err
+		}
+		deregistered <- deregistration{code: req.Code(), options: opts, payload: bytes.Clone(body)}
 		resp := pool.NewMessage(req.Context())
 		resp.SetCode(codes.Content)
 		return resp, nil
 	})
-	observation := newObservation(sent, handler, func(*pool.Message) {}, make(chan respObservationMessage, 1))
-	observation.registration = registration
-	_, loaded := handler.observations.LoadOrStore(token.Hash(), observation)
-	require.False(t, loaded)
 
-	req, ok := handler.GetObservationRequest(token)
+	req := pool.NewMessage(t.Context())
+	req.SetCode(codes.FETCH)
+	req.SetToken([]byte("token"))
+	require.NoError(t, req.SetPath("/observe"))
+	req.SetObserve(0)
+	req.SetBody(bytes.NewReader(payload))
+	observation, err := cc.handler.NewObservationWithPrepare(req, func(req *pool.Message) error {
+		req.SetOptionUint32(message.QBlock2, 0x0e)
+		return req.SetRequestTag([]byte("gen-tag"))
+	}, func(*pool.Message) {})
+	require.NoError(t, err)
+	sent := <-cc.sent
+	require.True(t, sent.HasOption(message.QBlock2))
+	require.True(t, sent.HasOption(message.RequestTag))
+
+	continued, ok := cc.handler.GetObservationRequest(req.Token())
 	require.True(t, ok)
-	require.True(t, req.HasOption(message.QBlock2))
-	require.True(t, req.HasOption(message.RequestTag))
-	cc.ReleaseMessage(req)
+	require.True(t, continued.HasOption(message.QBlock2))
+	require.True(t, continued.HasOption(message.RequestTag))
+	cc.ReleaseMessage(continued)
 
 	require.NoError(t, observation.Cancel(t.Context()))
-	observe, err := deregistration.Observe()
+	got := <-deregistered
+	require.Equal(t, codes.FETCH, got.code)
+	require.Equal(t, payload, got.payload)
+	observe, err := got.options.Observe()
 	require.NoError(t, err)
 	require.Equal(t, uint32(1), observe)
-	path, err := deregistration.Path()
+	path, err := got.options.Path()
 	require.NoError(t, err)
 	require.Equal(t, "/observe", path)
-	require.False(t, deregistration.HasOption(message.QBlock2))
-	require.False(t, deregistration.HasOption(message.RequestTag))
+	require.False(t, got.options.HasOption(message.QBlock2))
+	require.False(t, got.options.HasOption(message.RequestTag))
 }

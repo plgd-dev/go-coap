@@ -1043,24 +1043,16 @@ func (cc *Conn) doObserve(req *pool.Message, observeFunc func(req *pool.Message)
 	if err != nil {
 		return nil, err
 	}
-	if useQ {
-		// Reject a body Q-Block1 would not send before Registration reads it.
-		if sizeErr := checkQBlockRequestBodySize(req); sizeErr != nil {
-			return nil, sizeErr
-		}
+	if !useQ {
+		return cc.observationHandler.NewObservation(req, observeFunc)
+	}
+	// Reject a body Q-Block1 would not send before the observation copies it.
+	if err = checkQBlockRequestBodySize(req); err != nil {
+		return nil, err
 	}
 	// Cancel repeats the registration as the caller made it, without the
 	// Q-Block2 option and the Request-Tag that Q-Block adds.
-	registration, err := observation.Registration(req)
-	if err != nil {
-		return nil, err
-	}
-	if useQ {
-		if prepareErr := cc.prepareQObservation(req); prepareErr != nil {
-			return nil, prepareErr
-		}
-	}
-	return cc.observationHandler.NewObservationWithRegistration(req, registration, observeFunc)
+	return cc.observationHandler.NewObservationWithPrepare(req, cc.prepareQObservation, observeFunc)
 }
 
 func (cc *Conn) releaseOutstandingInteraction() {

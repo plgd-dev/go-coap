@@ -3,6 +3,7 @@ package udp_test
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os/exec"
@@ -177,6 +178,16 @@ func testQLibcoapObserveGoServer(t *testing.T, binary string, secure bool, typ m
 	require.Zero(t, counts.legacy.Load())
 }
 
+// requireServed checks the result of Serve. A test that ends quickly may stop
+// the server before Serve starts, and Serve then reports the server closed.
+func requireServed(t *testing.T, err error) {
+	t.Helper()
+	if errors.Is(err, coapNet.ErrServerClosed) {
+		return
+	}
+	require.NoError(t, err)
+}
+
 func startQObserveEndpoint(t *testing.T, secure bool, router *mux.Router, monitor func(*client.Conn, *pool.Message) (bool, error)) string {
 	t.Helper()
 	done := make(chan error, 1)
@@ -188,7 +199,7 @@ func startQObserveEndpoint(t *testing.T, secure bool, router *mux.Router, monito
 		server := dtls.NewServer(options.WithMux(router), options.WithQBlockwise(options.QBlockwiseAuto),
 			options.WithBlockwise(true, blockwise.SZX128, time.Second), options.WithRequestMonitor(monitor))
 		go func() { done <- server.Serve(listener) }()
-		t.Cleanup(func() { server.Stop(); require.NoError(t, listener.Close()); require.NoError(t, <-done) })
+		t.Cleanup(func() { server.Stop(); require.NoError(t, listener.Close()); requireServed(t, <-done) })
 		return "coaps://" + listener.Addr().String()
 	}
 	listener, err := coapNet.NewListenUDP("udp4", "127.0.0.1:0")
@@ -197,7 +208,7 @@ func startQObserveEndpoint(t *testing.T, secure bool, router *mux.Router, monito
 		options.WithBlockwise(true, blockwise.SZX128, time.Second),
 		options.WithRequestMonitor(monitor))
 	go func() { done <- server.Serve(listener) }()
-	t.Cleanup(func() { server.Stop(); require.NoError(t, listener.Close()); require.NoError(t, <-done) })
+	t.Cleanup(func() { server.Stop(); require.NoError(t, listener.Close()); requireServed(t, <-done) })
 	return "coap://" + listener.LocalAddr().String()
 }
 
