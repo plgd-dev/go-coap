@@ -534,82 +534,158 @@ func newTestDebugLogger(t *testing.T) func(format string, args ...any) {
 	}
 }
 
-func TestConnObserveCancelRepeatsRegistration(t *testing.T) {
-	l, err := coapNet.NewListenUDP("udp", "")
-	require.NoError(t, err)
-	defer func() {
-		errC := l.Close()
-		require.NoError(t, errC)
-	}()
-	var wg sync.WaitGroup
-	defer wg.Wait()
+// observedRequest is what the server saw of a request.
+type observedRequest struct {
+	code    codes.Code
+	token   []byte
+	observe uint32
+	options message.Options
+	payload []byte
+	err     error
+}
 
-	type deregistration struct {
-		code    codes.Code
-		path    string
-		queries []string
-		payload []byte
+func newObservedRequest(r *pool.Message) observedRequest {
+	got := observedRequest{code: r.Code(), token: bytes.Clone(r.Token())}
+	got.observe, got.err = r.Observe()
+	if got.err != nil {
+		return got
 	}
-	deregistered := make(chan deregistration, 1)
+	got.options, got.err = r.Options().Clone()
+	if got.err != nil {
+		return got
+	}
+	var payload []byte
+	payload, got.err = r.ReadBody()
+	got.payload = bytes.Clone(payload)
+	return got
+}
+
+func TestConnObserveCancelRepeatsRegistration(t *testing.T) {
 	registrationPayload := []byte(`{"filter":"temperature"}`)
-	s := udp.NewServer(options.WithHandlerFunc(func(w *responsewriter.ResponseWriter[*client.Conn], r *pool.Message) {
-		obs, errO := r.Observe()
-		require.NoError(t, errO)
-		switch obs {
-		case 0:
-			errS := w.SetResponse(codes.Content, message.TextPlain, bytes.NewReader([]byte("registered")))
-			require.NoError(t, errS)
-			w.Message().SetObserve(2)
-		case 1:
-			path, errP := r.Path()
-			require.NoError(t, errP)
-			queries, errQ := r.Queries()
-			require.NoError(t, errQ)
-			payload, errB := r.ReadBody()
-			require.NoError(t, errB)
-			deregistered <- deregistration{code: r.Code(), path: path, queries: queries, payload: payload}
-			errS := w.SetResponse(codes.Content, message.TextPlain, bytes.NewReader([]byte("deregistered")))
-			require.NoError(t, errS)
-		}
-	}))
-	defer s.Stop()
+	notificationETag := []byte("etag-1")
+	tests := []struct {
+		name        string
+		opts        message.Options
+		wantQueries []string
+		wantETag    []byte
+	}{
+		{
+			name:        "registration",
+			wantQueries: []string{"rt=sensor", "if=a"},
+			wantETag:    notificationETag,
+		},
+		{
+			name: "opts replace the registration's options with the same ID",
+			opts: message.Options{
+				{ID: message.URIQuery, Value: []byte("a=1")},
+				{ID: message.URIQuery, Value: []byte("b=2")},
+			},
+			wantQueries: []string{"a=1", "b=2"},
+			wantETag:    notificationETag,
+		},
+		{
+			name:        "ETag of opts wins",
+			opts:        message.Options{{ID: message.ETag, Value: []byte("etag-2")}},
+			wantQueries: []string{"rt=sensor", "if=a"},
+			wantETag:    []byte("etag-2"),
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			l, err := coapNet.NewListenUDP("udp", "")
+			require.NoError(t, err)
+			defer func() {
+				errC := l.Close()
+				require.NoError(t, errC)
+			}()
+			var wg sync.WaitGroup
+			defer wg.Wait()
 
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		errS := s.Serve(l)
-		assert.NoError(t, errS)
-	}()
+			// The handler runs outside the test goroutine: it reports what it
+			// saw over the channel and the test checks it.
+			requests := make(chan observedRequest, 2)
+			s := udp.NewServer(options.WithHandlerFunc(func(w *responsewriter.ResponseWriter[*client.Conn], r *pool.Message) {
+				got := newObservedRequest(r)
+				defer func() { requests <- got }()
+				if got.err != nil {
+					return
+				}
+				got.err = w.SetResponse(codes.Content, message.TextPlain, bytes.NewReader([]byte("ok")))
+				if got.err != nil || got.observe != 0 {
+					return
+				}
+				w.Message().SetObserve(2)
+				got.err = w.Message().SetETag(notificationETag)
+			}))
+			defer s.Stop()
 
-	cc, err := udp.Dial(l.LocalAddr().String())
-	require.NoError(t, err)
-	defer func() {
-		errC := cc.Close()
-		require.NoError(t, errC)
-	}()
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				errS := s.Serve(l)
+				assert.NoError(t, errS)
+			}()
 
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second*10)
-	defer cancel()
-	req, err := cc.NewFetchRequest(ctx, testObservePath, message.AppJSON, bytes.NewReader(registrationPayload))
-	require.NoError(t, err)
-	defer cc.ReleaseMessage(req)
-	req.SetObserve(0)
-	req.AddQuery("rt=sensor")
-	req.AddQuery("if=a")
-	obs, err := cc.DoObserve(req, func(*pool.Message) {
-		// no-op
-	})
-	require.NoError(t, err)
+			cc, err := udp.Dial(l.LocalAddr().String())
+			require.NoError(t, err)
+			defer func() {
+				errC := cc.Close()
+				require.NoError(t, errC)
+			}()
 
-	err = obs.Cancel(ctx)
-	require.NoError(t, err)
-	select {
-	case got := <-deregistered:
-		require.Equal(t, codes.FETCH, got.code)
-		require.Equal(t, testObservePath, got.path)
-		require.Equal(t, []string{"rt=sensor", "if=a"}, got.queries)
-		require.Equal(t, registrationPayload, got.payload)
-	case <-ctx.Done():
-		require.NoError(t, ctx.Err())
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second*10)
+			defer cancel()
+			req, err := cc.NewFetchRequest(ctx, testObservePath, message.AppJSON, bytes.NewReader(registrationPayload))
+			require.NoError(t, err)
+			defer cc.ReleaseMessage(req)
+			req.SetObserve(0)
+			req.AddQuery("rt=sensor")
+			req.AddQuery("if=a")
+			req.SetAccept(message.AppCBOR)
+			obs, err := cc.DoObserve(req, func(*pool.Message) {
+				// no-op
+			})
+			require.NoError(t, err)
+
+			receive := func() observedRequest {
+				select {
+				case got := <-requests:
+					require.NoError(t, got.err)
+					return got
+				case <-ctx.Done():
+					require.NoError(t, ctx.Err())
+					return observedRequest{}
+				}
+			}
+			registration := receive()
+			require.Equal(t, codes.FETCH, registration.code)
+			require.Equal(t, uint32(0), registration.observe)
+			require.Equal(t, registrationPayload, registration.payload)
+
+			err = obs.Cancel(ctx, tt.opts...)
+			require.NoError(t, err)
+			got := receive()
+			require.Equal(t, codes.FETCH, got.code)
+			require.Equal(t, registration.token, got.token)
+			require.Equal(t, uint32(1), got.observe)
+			require.Equal(t, registrationPayload, got.payload)
+			path, err := got.options.Path()
+			require.NoError(t, err)
+			require.Equal(t, testObservePath, path)
+			queries, err := got.options.Queries()
+			require.NoError(t, err)
+			require.Equal(t, tt.wantQueries, queries)
+			contentFormat, err := got.options.ContentFormat()
+			require.NoError(t, err)
+			require.Equal(t, message.AppJSON, contentFormat)
+			accept, err := got.options.Accept()
+			require.NoError(t, err)
+			require.Equal(t, message.AppCBOR, accept)
+			etag, err := got.options.GetBytes(message.ETag)
+			require.NoError(t, err)
+			require.Equal(t, tt.wantETag, etag)
+			require.False(t, got.options.HasOption(message.QBlock2))
+			require.False(t, got.options.HasOption(message.RequestTag))
+		})
 	}
 }

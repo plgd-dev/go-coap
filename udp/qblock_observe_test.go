@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"os/exec"
 	"strings"
 	"sync"
@@ -632,4 +633,151 @@ func testQBlockObserveCallbackReturnsBeforeOnClose(t *testing.T, blockedSequence
 			t.Logf("DoObserve: %v", err)
 		}
 	}
+}
+
+// TestQBlockObserveCancelRepeatsCallerRequestTag checks that Cancel repeats the
+// registration as the caller made it: with the caller's Request-Tag, and
+// without the Request-Tag the transport generated for the registration.
+// The deregistration is a request of its own: in QBlockwiseOnly mode Do asks
+// for a Q-Block2 response to it, as to any GET, with a Request-Tag of its own
+// unless the request has one.
+func TestQBlockObserveCancelRepeatsCallerRequestTag(t *testing.T) {
+	for _, requestTag := range [][]byte{nil, []byte("user-tag")} {
+		t.Run(fmt.Sprintf("request-tag=%q", requestTag), func(t *testing.T) {
+			testQBlockObserveCancelRepeatsCallerRequestTag(t, requestTag)
+		})
+	}
+}
+
+func testQBlockObserveCancelRepeatsCallerRequestTag(t *testing.T, requestTag []byte) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	router := mux.NewRouter()
+	require.NoError(t, router.Handle("/observe", mux.HandlerFunc(func(w mux.ResponseWriter, r *mux.Message) {
+		observe, err := r.Observe()
+		if err != nil {
+			t.Errorf("cannot read Observe: %v", err)
+			return
+		}
+		if err = w.SetResponse(codes.Content, message.TextPlain, bytes.NewReader([]byte("ok"))); err != nil {
+			t.Errorf("cannot set response: %v", err)
+			return
+		}
+		if observe == 0 {
+			w.Message().SetObserve(2)
+		}
+	})))
+	// The monitor sees each request as it came in, before the server handles
+	// the Q-Block options.
+	requests := make(chan message.Options, 2)
+	uri := startQObserveEndpoint(t, false, router, func(_ *client.Conn, req *pool.Message) (bool, error) {
+		if !req.HasOption(message.Observe) {
+			return false, nil
+		}
+		opts, err := req.Options().Clone()
+		if err != nil {
+			return false, err
+		}
+		select {
+		case requests <- opts:
+		default:
+			t.Errorf("unexpected request: %v", opts)
+		}
+		return false, nil
+	})
+	addr := strings.TrimPrefix(uri, "coap://")
+	cc := qDialWithOptions(t, addr, false, options.WithQBlockwise(options.QBlockwiseOnly),
+		options.WithBlockwise(true, blockwise.SZX128, time.Second))
+	defer func() { require.NoError(t, cc.Close()) }()
+
+	req, err := cc.NewObserveRequest(ctx, "/observe")
+	require.NoError(t, err)
+	defer cc.ReleaseMessage(req)
+	if requestTag != nil {
+		require.NoError(t, req.SetRequestTag(requestTag))
+	}
+	observation, err := cc.DoObserve(req, func(*pool.Message) {
+		// no-op
+	})
+	require.NoError(t, err)
+	receive := func() message.Options {
+		t.Helper()
+		select {
+		case got := <-requests:
+			return got
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+			return nil
+		}
+	}
+	registration := receive()
+	require.True(t, registration.HasOption(message.QBlock2))
+	registrationTag, err := registration.GetBytes(message.RequestTag)
+	require.NoError(t, err)
+	if requestTag != nil {
+		require.Equal(t, requestTag, registrationTag)
+	}
+
+	require.NoError(t, observation.Cancel(ctx))
+	deregistration := receive()
+	observe, err := deregistration.Observe()
+	require.NoError(t, err)
+	require.Equal(t, uint32(1), observe)
+	deregistrationTag, err := deregistration.GetBytes(message.RequestTag)
+	require.NoError(t, err)
+	if requestTag == nil {
+		require.NotEqual(t, registrationTag, deregistrationTag)
+		return
+	}
+	require.Equal(t, requestTag, deregistrationTag)
+}
+
+// unreadableBody has a size but fails the test when read.
+type unreadableBody struct {
+	t      *testing.T
+	size   int64
+	offset int64
+}
+
+func (b *unreadableBody) Read([]byte) (int, error) {
+	b.t.Error("the body was read")
+	return 0, io.EOF
+}
+
+func (b *unreadableBody) Seek(offset int64, whence int) (int64, error) {
+	switch whence {
+	case io.SeekStart:
+		b.offset = offset
+	case io.SeekCurrent:
+		b.offset += offset
+	case io.SeekEnd:
+		b.offset = b.size + offset
+	}
+	return b.offset, nil
+}
+
+// TestQBlockFETCHObserveRejectsOversizedBodyWithoutReadingIt checks that a
+// FETCH Observe body Q-Block1 would not send is rejected before Cancel's copy
+// of the registration reads it.
+func TestQBlockFETCHObserveRejectsOversizedBodyWithoutReadingIt(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	uri := startQObserveEndpoint(t, false, mux.NewRouter(), func(*client.Conn, *pool.Message) (bool, error) {
+		return false, nil
+	})
+	addr := strings.TrimPrefix(uri, "coap://")
+	cc := qDialWithOptions(t, addr, false, options.WithQBlockwise(options.QBlockwiseOnly),
+		options.WithBlockwise(true, blockwise.SZX128, time.Second))
+	defer func() { require.NoError(t, cc.Close()) }()
+
+	req, err := cc.NewObserveRequest(ctx, "/fetch-observe")
+	require.NoError(t, err)
+	defer cc.ReleaseMessage(req)
+	req.SetCode(codes.FETCH)
+	req.SetContentFormat(message.AppOctets)
+	req.SetBody(&unreadableBody{t: t, size: 16<<20 + 1})
+	_, err = cc.DoObserve(req, func(*pool.Message) {
+		// no-op
+	})
+	require.ErrorIs(t, err, blockwise.ErrQBlockTooLarge)
 }

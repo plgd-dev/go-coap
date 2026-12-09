@@ -79,6 +79,11 @@ func (c *Client[C]) Get(ctx context.Context, path string, opts ...message.Option
 }
 
 type Observation = interface {
+	// Cancel deregisters the observation (RFC 7641 section 3.6) by repeating
+	// the registration request with Observe set to 1. An option of opts
+	// replaces every option of the registration with the same ID, and the
+	// other options of the registration are kept. The request carries the
+	// ETag of the last notification unless opts sets one.
 	Cancel(ctx context.Context, opts ...message.Option) error
 	Canceled() bool
 }

@@ -66,6 +66,25 @@ func (cc *Conn) selectQBlock(req *pool.Message) (bool, error) {
 	return supported, err
 }
 
+// qBlockMaxRequestBodySize limits a request body that Q-Block1 sends.
+const qBlockMaxRequestBodySize = 16 << 20
+
+// checkQBlockRequestBodySize rejects a request body that Q-Block1 would not
+// send, without reading it.
+func checkQBlockRequestBodySize(req *pool.Message) error {
+	if req.Body() == nil {
+		return nil
+	}
+	size, err := req.BodySize()
+	if err != nil {
+		return fmt.Errorf("cannot get size of payload: %w", err)
+	}
+	if size < 0 || size > qBlockMaxRequestBodySize {
+		return blockwise.ErrQBlockTooLarge
+	}
+	return nil
+}
+
 func (cc *Conn) doQBlock(req *pool.Message) (*pool.Message, error) {
 	req.UpsertType(message.Confirmable)
 	if req.Body() != nil {
@@ -73,7 +92,7 @@ func (cc *Conn) doQBlock(req *pool.Message) (*pool.Message, error) {
 		if err != nil {
 			return nil, err
 		}
-		return cc.blockWise.DoQBlock1(req, szx, 16<<20, cc.doInternal)
+		return cc.blockWise.DoQBlock1(req, szx, qBlockMaxRequestBodySize, cc.doInternal)
 	}
 	szx, err := cc.qBlockResponseSZX()
 	if err != nil {

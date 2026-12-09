@@ -452,3 +452,102 @@ func (o *observer) observe(req *pool.Message) {
 		}
 	}
 }
+
+func TestConnObserveCancelRepeatsRegistration(t *testing.T) {
+	type observedRequest struct {
+		code    codes.Code
+		token   []byte
+		observe uint32
+		options message.Options
+		err     error
+	}
+	l, err := coapNet.NewTCPListener("tcp", "")
+	require.NoError(t, err)
+	defer func() {
+		errC := l.Close()
+		require.NoError(t, errC)
+	}()
+	var wg sync.WaitGroup
+	defer wg.Wait()
+
+	// The handler runs outside the test goroutine: it reports what it saw
+	// over the channel and the test checks it.
+	requests := make(chan observedRequest, 2)
+	s := NewServer(options.WithHandlerFunc(func(w *responsewriter.ResponseWriter[*client.Conn], r *pool.Message) {
+		got := observedRequest{code: r.Code(), token: bytes.Clone(r.Token())}
+		defer func() { requests <- got }()
+		got.observe, got.err = r.Observe()
+		if got.err != nil {
+			return
+		}
+		got.options, got.err = r.Options().Clone()
+		if got.err != nil {
+			return
+		}
+		got.err = w.SetResponse(codes.Content, message.TextPlain, bytes.NewReader([]byte("ok")))
+		if got.err != nil || got.observe != 0 {
+			return
+		}
+		w.Message().SetObserve(2)
+		got.err = w.Message().SetETag([]byte("etag-1"))
+	}))
+	defer s.Stop()
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		errS := s.Serve(l)
+		assert.NoError(t, errS)
+	}()
+
+	cc, err := Dial(l.Addr().String())
+	require.NoError(t, err)
+	defer func() {
+		errC := cc.Close()
+		require.NoError(t, errC)
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second*10)
+	defer cancel()
+	receive := func() observedRequest {
+		select {
+		case got := <-requests:
+			require.NoError(t, got.err)
+			return got
+		case <-ctx.Done():
+			require.NoError(t, ctx.Err())
+			return observedRequest{}
+		}
+	}
+	obs, err := cc.Observe(ctx, testObservePath, func(*pool.Message) {
+		// no-op
+	},
+		message.Option{ID: message.URIQuery, Value: []byte("rt=sensor")},
+		message.Option{ID: message.Accept, Value: []byte{byte(message.AppCBOR)}},
+	)
+	require.NoError(t, err)
+	registration := receive()
+	require.Equal(t, uint32(0), registration.observe)
+
+	err = obs.Cancel(ctx,
+		message.Option{ID: message.URIQuery, Value: []byte("a=1")},
+		message.Option{ID: message.URIQuery, Value: []byte("b=2")},
+	)
+	require.NoError(t, err)
+	got := receive()
+	require.Equal(t, codes.GET, got.code)
+	require.Equal(t, registration.token, got.token)
+	require.Equal(t, uint32(1), got.observe)
+	path, err := got.options.Path()
+	require.NoError(t, err)
+	require.Equal(t, testObservePath, path)
+	queries, err := got.options.Queries()
+	require.NoError(t, err)
+	require.Equal(t, []string{"a=1", "b=2"}, queries)
+	accept, err := got.options.Accept()
+	require.NoError(t, err)
+	require.Equal(t, message.AppCBOR, accept)
+	etag, err := got.options.GetBytes(message.ETag)
+	require.NoError(t, err)
+	require.Equal(t, []byte("etag-1"), etag)
+}
