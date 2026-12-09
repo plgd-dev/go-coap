@@ -126,12 +126,17 @@ admitted, so `receiverFunc` is never called after they return. Their return
 may therefore come later than the context's deadline: `receiverFunc` must
 return promptly,
 must not wait for the caller and must not take locks the caller holds. They
-also stop waiting for the server to start serving when the context ends. When
-the server shuts down before the context ends, the error they return wraps
-`server.ErrServerClosed`; test for it with `errors.Is` to tell a shutdown from
-the end of the context. For compatibility the error also wraps the server
-context's `context.Canceled`. A discovery whose context has ended has ended
-normally and returns `nil`, even if the server shut down at the same time.
+also stop waiting for the server to start serving when the context ends.
+
+Once the request has been sent, the end of the context ends the discovery
+normally and they return `nil`. A server shutdown instead returns an error
+that wraps `server.ErrServerClosed`; test for it with `errors.Is` to tell a
+shutdown from the end of the context. For compatibility the error also wraps
+`context.Canceled`. If both the context has ended and the server has shut
+down by the time the discovery stops listening, they return `nil`. Before the
+request has been sent, while they wait for the server to start serving or
+write the request, the end of the context or a shutdown is returned as an
+error.
 
 ```go
 ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)

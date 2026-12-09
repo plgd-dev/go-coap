@@ -30,11 +30,14 @@ import (
 // after Discover returns. Its return may therefore come after ctx ends: receiverFunc must
 // return promptly, must not wait for the caller of Discover and must not take
 // locks the caller holds.
-// When the server shuts down before ctx ends, the returned error wraps
-// ErrServerClosed; test for it to tell a shutdown from the end of ctx. For
-// compatibility the error also wraps the server context's context.Canceled.
-// A discovery whose ctx has ended has ended normally and returns nil, even if
-// the server shut down at the same time.
+// Once the request has been sent, the end of ctx ends the discovery normally
+// and Discover returns nil. A server shutdown instead returns an error that
+// wraps ErrServerClosed; test for it to tell a shutdown from the end of ctx.
+// For compatibility the error also wraps context.Canceled. If both ctx has
+// ended and the server has shut down by the time the discovery stops
+// listening, it returns nil. Before the request has been sent, while Discover
+// waits for the server to start serving or writes the request, the end of ctx
+// or a shutdown is returned as an error.
 func (s *Server) Discover(ctx context.Context, address, path string, receiverFunc func(cc *client.Conn, resp *pool.Message), opts ...coapNet.MulticastOption) error {
 	token, err := s.cfg.GetToken()
 	if err != nil {
@@ -68,12 +71,15 @@ var ErrNilReceiverFunc = errors.New("receiverFunc must not be nil")
 // receiverFunc is never called after DiscoveryRequest returns. Its return may therefore come after
 // the request's context ends: receiverFunc must return promptly, must not wait
 // for the caller of DiscoveryRequest and must not take locks the caller holds.
-// When the server shuts down before the request's context ends, the returned
-// error wraps ErrServerClosed; test for it to tell a shutdown from the end of
-// the request's context. For compatibility the error also wraps the server
-// context's context.Canceled. A discovery whose request context has ended has
-// ended normally and returns nil, even if the server shut down at the same
-// time.
+// Once the request has been sent, the end of the request's context ends the
+// discovery normally and DiscoveryRequest returns nil. A server shutdown
+// instead returns an error that wraps ErrServerClosed; test for it to tell a
+// shutdown from the end of the request's context. For compatibility the error
+// also wraps context.Canceled. If both the request's context has ended and the
+// server has shut down by the time the discovery stops listening, it returns
+// nil. Before the request has been sent, while DiscoveryRequest waits for the
+// server to start serving or writes the request, the end of the request's
+// context or a shutdown is returned as an error.
 func (s *Server) DiscoveryRequest(req *pool.Message, address string, receiverFunc func(cc *client.Conn, resp *pool.Message), opts ...coapNet.MulticastOption) error {
 	if receiverFunc == nil {
 		return ErrNilReceiverFunc
@@ -123,7 +129,8 @@ func (s *Server) DiscoveryRequest(req *pool.Message, address string, receiverFun
 		return nil
 	case <-s.ctx.Done():
 		if listen.Err() != nil {
-			// Both ended; the discovery ended by its own context.
+			// Both have ended. Which ended first cannot be told, so the end
+			// of the discovery's own context takes precedence, as documented.
 			return nil
 		}
 		return s.closedError()

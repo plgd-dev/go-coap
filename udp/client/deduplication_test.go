@@ -791,6 +791,17 @@ func TestConnStaleReceiveCleanupDoesNotResetMessage(t *testing.T) {
 	require.Equal(t, 1, session.writtenCount())
 }
 
+// msgIDLockWaiters returns how many callers hold or wait for the lock of
+// message ID mid.
+func msgIDLockWaiters(cc *Conn, mid int32) int {
+	cc.msgIDMutex.ml.Lock()
+	defer cc.msgIDMutex.ml.Unlock()
+	if e, ok := cc.msgIDMutex.ma[mid]; ok {
+		return e.cnt
+	}
+	return 0
+}
+
 // A duplicate admitted for its cached response while the original still holds
 // the lock of its message ID, between caching its response and returning, waits
 // for that lock and is then answered from the cache; the handler does not run
@@ -838,8 +849,11 @@ func TestConnCachedDuplicateWaitsForOriginalLock(t *testing.T) {
 	case <-time.After(time.Second):
 		require.FailNow(t, "the duplicate was not dispatched")
 	}
-	require.Never(t, func() bool { return session.writtenCount() > 0 }, 100*time.Millisecond, time.Millisecond,
-		"the duplicate was answered while the original held its lock")
+	// MutexMap.Lock counts a caller before it waits, so a count of two shows
+	// that the duplicate is waiting for the lock the original holds.
+	require.Eventually(t, func() bool { return msgIDLockWaiters(cc, 42) == 2 }, time.Second, time.Millisecond,
+		"the duplicate did not wait for the lock of the original")
+	require.Zero(t, session.writtenCount(), "the duplicate was answered while the original held its lock")
 
 	originalLock.Unlock()
 	unlocked = true
