@@ -7,6 +7,7 @@ import (
 	"runtime"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
@@ -96,6 +97,34 @@ func TestCanceledReportsCommittedCleanupBeforeRemoval(t *testing.T) {
 	require.True(t, registered)
 	require.True(t, observation.Canceled())
 	require.False(t, observation.cleanUp(), "the losing cleanup must not report removal")
+}
+
+// A cleanup committed while Canceled looks the observation up is reported:
+// Canceled checks the active flag again after the lookup.
+func TestCanceledReportsCleanupCommittedDuringLookup(t *testing.T) {
+	cc := new(ownershipClient)
+	handler := NewHandler(cc, nil, nil)
+	token := message.Token("observe")
+	observation := newObservation(message.Message{Code: codes.GET, Token: token}, handler,
+		func(*pool.Message) {}, make(chan respObservationMessage, 1))
+	_, loaded := handler.observations.LoadOrStore(token.Hash(), observation)
+	require.False(t, loaded)
+
+	canceled := make(chan bool, 1)
+	// ReplaceWithFunc holds the map's write lock while its callback runs, so
+	// the lookup of Canceled waits until the cleanup below has been committed.
+	handler.observations.ReplaceWithFunc(token.Hash(), func(old *Observation[*ownershipClient], _ bool) (*Observation[*ownershipClient], bool) {
+		go func() { canceled <- observation.Canceled() }()
+		time.Sleep(50 * time.Millisecond) // let Canceled pass its first check
+		require.True(t, observation.active.CompareAndSwap(true, false))
+		return old, false
+	})
+	select {
+	case got := <-canceled:
+		require.True(t, got, "a cleanup committed during the lookup was reported as active")
+	case <-time.After(5 * time.Second):
+		t.Fatal("Canceled did not return")
+	}
 }
 
 func TestHandleNotificationOrNextForwardsUnmatchedMessages(t *testing.T) {

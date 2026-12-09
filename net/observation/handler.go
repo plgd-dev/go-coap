@@ -289,14 +289,14 @@ func (o *Observation[C]) matchesPeerEndpoint(remoteAddr net.Addr) bool {
 // or a response without an Observe option told the client that it is not on
 // the server's list of observers (RFC 7641 §3.2). Cleanup is committed by the
 // active flag before the observation is removed from the handler, so the flag
-// is checked first; otherwise a concurrent cleanup could be observed as an
-// active observation.
+// is checked again after the lookup; otherwise a cleanup committed during the
+// lookup could be observed as an active observation.
 func (o *Observation[C]) Canceled() bool {
 	if !o.active.Load() {
 		return true
 	}
 	current, ok := o.observationHandler.GetObservation(o.req.Token.Hash())
-	return !ok || current != o
+	return !ok || current != o || !o.active.Load()
 }
 
 func newObservation[C Client](req message.Message, observationHandler *Handler[C], observeFunc func(req *pool.Message), respObservationChan chan respObservationMessage) *Observation[C] {
