@@ -238,7 +238,7 @@ func TestConfirmableTransientSendErrorIsRetransmitted(t *testing.T) {
 	}{
 		{name: "awaiting-ack", write: (*Conn).writeMessage},
 		{name: "pending-response", write: func(cc *Conn, req *pool.Message) error {
-			return cc.writeMessageAsyncWithPendingResponse(req, true)
+			return cc.writeMessageAsync(req)
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -302,27 +302,92 @@ func TestConfirmableTransientSendErrorIsRetransmitted(t *testing.T) {
 	}
 }
 
-// TestConfirmableTransientSendErrorWithoutRetransmissionIsReturned checks that
-// a confirmable message that leaves the retransmission queue once written,
-// such as a separate response, still returns a transient send error, as no
-// retransmission would recover it.
-func TestConfirmableTransientSendErrorWithoutRetransmissionIsReturned(t *testing.T) {
-	session := newRecordingSession()
-	defer func() { require.NoError(t, session.Close()) }()
-	cfg := DefaultConfig
-	cc := NewConnWithOpts(session, &cfg)
-	writeErr := os.NewSyscallError("sendmsg", errTransientSend)
-	failNextWrite(session, writeErr)
+// TestSeparateResponseIsRetransmittedUntilAcknowledged checks that the
+// separate response to a non-confirmable request, sent as a confirmable
+// message, is retransmitted until it is acknowledged (RFC 7252 §4.2), also
+// when its first transmission fails with a transient send error.
+func TestSeparateResponseIsRetransmittedUntilAcknowledged(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		writeErr  error
+		firstSent int
+	}{
+		{name: "sent", firstSent: 1},
+		{name: "transient-error", writeErr: os.NewSyscallError("sendmsg", errTransientSend)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.writeErr != nil && !errTransientSendIsTransient {
+				t.Skip("platform has no transient send errno")
+			}
+			session := newRecordingSession()
+			defer func() { require.NoError(t, session.Close()) }()
+			completed := make(chan struct{}, 2)
+			cfg := DefaultConfig
+			cfg.Errors = func(error) {}
+			cfg.Handler = func(w *responsewriter.ResponseWriter[*Conn], _ *pool.Message) {
+				assert.NoError(t, w.SetResponse(codes.Content, message.TextPlain, bytes.NewReader([]byte("payload"))))
+			}
+			cfg.ProcessReceivedMessage = func(req *pool.Message, cc *Conn, handler config.HandlerFunc[*Conn]) {
+				cc.ProcessReceivedMessageWithHandler(req, handler)
+				completed <- struct{}{}
+			}
+			cc := NewConnWithOpts(session, &cfg)
+			if tc.writeErr != nil {
+				failNextWrite(session, tc.writeErr)
+			}
+			process := func(msg *pool.Message) {
+				t.Helper()
+				datagram, err := msg.MarshalWithEncoder(coder.DefaultCoder)
+				require.NoError(t, err)
+				require.NoError(t, cc.Process(nil, datagram))
+			}
 
-	resp := cc.AcquireMessage(context.Background())
-	defer cc.ReleaseMessage(resp)
-	resp.SetType(message.Confirmable)
-	resp.SetCode(codes.Content)
-	resp.SetMessageID(0x1235)
-	resp.SetToken([]byte("token"))
-	require.ErrorIs(t, cc.writeMessageAsync(resp), writeErr)
-	_, ok := cc.midHandlerContainer.Load(0x1235)
-	require.False(t, ok)
+			start := time.Now()
+			req := cc.AcquireMessage(context.Background())
+			defer cc.ReleaseMessage(req)
+			req.SetType(message.NonConfirmable)
+			req.SetCode(codes.GET)
+			req.SetMessageID(0x2000)
+			req.SetToken([]byte("token"))
+			require.NoError(t, req.SetPath("/a"))
+			process(req)
+			select {
+			case <-completed:
+			case <-time.After(time.Second):
+				require.FailNow(t, "request was not processed")
+			}
+			require.Equal(t, tc.firstSent, session.writtenCount())
+			require.NoError(t, session.Context().Err())
+			firstMID := int32(-1)
+			if tc.firstSent > 0 {
+				firstMID = session.lastWritten().MessageID()
+			}
+
+			// ACK_TIMEOUT is at most 3 s, so a retransmission is due 3.5 s
+			// after the start.
+			cc.CheckExpirations(start.Add(3500 * time.Millisecond))
+			require.Equal(t, tc.firstSent+1, session.writtenCount(), "the separate response must be retransmitted")
+			resp := session.lastWritten()
+			require.Equal(t, message.Confirmable, resp.Type())
+			require.Equal(t, codes.Content, resp.Code())
+			if firstMID >= 0 {
+				require.Equal(t, firstMID, resp.MessageID())
+			}
+
+			ack := cc.AcquireMessage(context.Background())
+			defer cc.ReleaseMessage(ack)
+			ack.SetType(message.Acknowledgement)
+			ack.SetCode(codes.Empty)
+			ack.SetMessageID(resp.MessageID())
+			process(ack)
+			require.Eventually(t, func() bool {
+				_, ok := cc.midHandlerContainer.Load(resp.MessageID())
+				return !ok
+			}, time.Second, time.Millisecond, "the ACK must end the retransmission")
+			cc.CheckExpirations(start.Add(time.Minute))
+			require.Equal(t, tc.firstSent+1, session.writtenCount(), "an acknowledged response must not be retransmitted")
+		})
+	}
 }
 
 // TestRequestAfterTransientAckErrorIsNormalized checks that when the empty ACK
@@ -416,7 +481,7 @@ func TestTransientRetransmissionErrorBacksOff(t *testing.T) {
 	req.SetToken([]byte("token"))
 	require.NoError(t, req.SetPath("/a"))
 	start := time.Now()
-	require.NoError(t, cc.writeMessageAsyncWithPendingResponse(req, true))
+	require.NoError(t, cc.writeMessageAsync(req))
 	require.Equal(t, int32(1), attempts.Load())
 
 	// ACK_TIMEOUT is between 2 s and 3 s, and each transmission restarts the

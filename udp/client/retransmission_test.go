@@ -241,7 +241,7 @@ func TestMIDWriteFailureRacesWithConnectionClose(t *testing.T) {
 		var cleanupCalls stdatomic.Int32
 		writeDone := make(chan error, 1)
 		go func() {
-			writeDone <- cc.writeMessageAsyncWithPendingResponseAndCleanup(req, true, func() {
+			writeDone <- cc.writeMessageAsyncWithCleanup(req, func() {
 				cleanupCalls.Add(1)
 			})
 		}()

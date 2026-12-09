@@ -1149,15 +1149,15 @@ func (cc *Conn) prepareWriteMessage(req *pool.Message, handler HandlerFunc, wait
 	return closeFn, nil
 }
 
+// writeMessageAsync writes req without waiting for its acknowledgement. A
+// confirmable message stays in the retransmission queue until it is
+// acknowledged or reset, or its retransmission ends (RFC 7252 §4.2); this
+// includes a separate response, sent as a confirmable message.
 func (cc *Conn) writeMessageAsync(req *pool.Message) error {
-	return cc.writeMessageAsyncWithPendingResponse(req, false)
+	return cc.writeMessageAsyncWithCleanup(req, nil)
 }
 
-func (cc *Conn) writeMessageAsyncWithPendingResponse(req *pool.Message, keepHandler bool) error {
-	return cc.writeMessageAsyncWithPendingResponseAndCleanup(req, keepHandler, nil)
-}
-
-func (cc *Conn) writeMessageAsyncWithPendingResponseAndCleanup(req *pool.Message, keepHandler bool, midCleanup func()) error {
+func (cc *Conn) writeMessageAsyncWithCleanup(req *pool.Message, midCleanup func()) error {
 	cleanupTransferred := false
 	defer func() {
 		if midCleanup != nil && !cleanupTransferred {
@@ -1184,19 +1184,13 @@ func (cc *Conn) writeMessageAsyncWithPendingResponseAndCleanup(req *pool.Message
 		return &client.RequestNotSentError{Err: err}
 	}
 	cleanupTransferred = midCleanup != nil
-	if keepHandler {
-		defer func() {
-			if !sent {
-				closeFn()
-			}
-		}()
-	} else {
-		defer closeFn()
-	}
+	defer func() {
+		if !sent {
+			closeFn()
+		}
+	}()
 	if err := cc.session.WriteMessage(wireReq); err != nil {
-		// Without keepHandler the message leaves the retransmission queue
-		// when this returns, so no retransmission would recover the loss.
-		if !keepHandler || wireReq.Type() != message.Confirmable || !cc.leaveToRetransmission(err) {
+		if wireReq.Type() != message.Confirmable || !cc.leaveToRetransmission(err) {
 			return fmt.Errorf(errFmtWriteRequest, err)
 		}
 	}
@@ -1205,8 +1199,7 @@ func (cc *Conn) writeMessageAsyncWithPendingResponseAndCleanup(req *pool.Message
 }
 
 // leaveToRetransmission reports whether the failed first transmission of a
-// confirmable message that stays in the retransmission queue is left to
-// retransmission. A transient local send error is the same as a lost datagram
+// confirmable message is left to retransmission. A transient local send error is the same as a lost datagram
 // (RFC 7252 §4.2), so the message counts as sent: it is sent again after
 // ACK_TIMEOUT, and the exchange fails only after MAX_RETRANSMIT, as for a
 // loss. A retransmission that fails the same way also counts as sent (see
@@ -2176,15 +2169,12 @@ func (cc *Conn) handleRequest(w *responsewriter.ResponseWriter[*Conn], req *pool
 // Over UDP such a failure is equivalent to a lost datagram (RFC 7252 §4.2),
 // and the loss is recovered as one: a response to a confirmable request is
 // already in the deduplication cache (RFC 7252 §4.5), so the peer's
-// retransmission is answered from it, and a confirmable request this side
-// sends stays in its retransmission queue (see leaveToRetransmission). Closing
-// the connection would instead discard the deduplication cache and any
+// retransmission is answered from it, and a confirmable message this side
+// sends, a request or the separate response to a non-confirmable request,
+// stays in its retransmission queue (see leaveToRetransmission). Closing the
+// connection would instead discard the deduplication cache and any
 // Block1/Block2 transfer state (RFC 7959 §2.5), turning a recoverable loss
-// into a failed transfer. A response to a non-confirmable request is sent as
-// a confirmable message that leaves the retransmission queue once written, so
-// unlike RFC 7252 §4.2 asks, it is not retransmitted and a transient error
-// loses it; the peer does not retransmit a non-confirmable request either
-// (RFC 7252 §4.3).
+// into a failed transfer.
 func (cc *Conn) handleResponseWriteError(err error) {
 	if !coapNet.IsTransientSendError(err) {
 		cc.closeConnection()
@@ -2364,7 +2354,7 @@ func (cc *Conn) writeHandlerResponseForCode(reqCode codes.Code, response *pool.M
 		// callback state; req and response are not accessed after this point.
 		go func() {
 			defer cc.ReleaseMessage(continuation)
-			if err := cc.writeMessageAsyncWithPendingResponseAndCleanup(continuation, true, cleanupContinuation); err != nil {
+			if err := cc.writeMessageAsyncWithCleanup(continuation, cleanupContinuation); err != nil {
 				cc.closeConnection()
 				cc.errors(fmt.Errorf("cannot write Block2 continuation request: %w", err))
 				return
@@ -2375,7 +2365,7 @@ func (cc *Conn) writeHandlerResponseForCode(reqCode codes.Code, response *pool.M
 		return nil
 	}
 	if response.HasOption(message.Block2) {
-		err := cc.writeMessageAsyncWithPendingResponse(response, true)
+		err := cc.writeMessageAsync(response)
 		if err == nil {
 			afterWrite()
 		}
