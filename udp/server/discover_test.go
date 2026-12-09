@@ -28,7 +28,6 @@ func TestMulticastResponseHandlerWaitsForCallbacksOnClose(t *testing.T) {
 	var callbackDone sync.WaitGroup
 	var calls atomic.Int32
 	handler := &multicastResponseHandler{
-		active: true,
 		receiverFunc: func(*client.Conn, *pool.Message) {
 			calls.Add(1)
 			close(started)
@@ -51,13 +50,14 @@ func TestMulticastResponseHandlerWaitsForCallbacksOnClose(t *testing.T) {
 
 	closed := make(chan struct{})
 	go func() {
-		handler.closeAndWait()
+		handler.close()
+		handler.wait()
 		close(closed)
 	}()
 	require.Eventually(t, func() bool {
 		handler.mutex.Lock()
 		defer handler.mutex.Unlock()
-		return !handler.active
+		return handler.closed
 	}, time.Second, time.Millisecond)
 
 	select {
@@ -93,7 +93,7 @@ func TestDiscoveryRequestTokenCollisionKeepsOwnerRequest(t *testing.T) {
 	token := message.Token("collide")
 	owner := pool.NewMessage(context.Background())
 	owner.SetToken(token)
-	ownerHandler := &multicastResponseHandler{active: true}
+	ownerHandler := &multicastResponseHandler{}
 	s.multicastHandler.Store(token.Hash(), ownerHandler)
 	s.multicastRequests.Store(token.Hash(), owner)
 
