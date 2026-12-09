@@ -128,15 +128,18 @@ return promptly,
 must not wait for the caller and must not take locks the caller holds. They
 also stop waiting for the server to start serving when the context ends.
 
-Once the request has been sent, the end of the context ends the discovery
+Once the request has been written, the end of the context ends the discovery
 normally and they return `nil`. A server shutdown instead returns an error
 that wraps `server.ErrServerClosed`; test for it with `errors.Is` to tell a
 shutdown from the end of the context. For compatibility the error also wraps
 `context.Canceled`. If both the context has ended and the server has shut
 down by the time the discovery stops listening, they return `nil`. Before the
-request has been sent, while they wait for the server to start serving or
+request has been written, while they wait for the server to start serving or
 write the request, the end of the context or a shutdown is returned as an
-error.
+error. The request counts as written once the write returns without an error:
+for a multicast address, a failure on an interface is reported to the
+`net.WithMulticastInterfaceError` callback instead, so the discovery can go on
+even if no datagram was sent.
 
 ```go
 ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
