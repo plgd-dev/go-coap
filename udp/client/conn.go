@@ -1194,10 +1194,28 @@ func (cc *Conn) writeMessageAsyncWithPendingResponseAndCleanup(req *pool.Message
 		defer closeFn()
 	}
 	if err := cc.session.WriteMessage(wireReq); err != nil {
-		return fmt.Errorf(errFmtWriteRequest, err)
+		// Without keepHandler the message leaves the retransmission queue
+		// when this returns, so no retransmission would recover the loss.
+		if !keepHandler || wireReq.Type() != message.Confirmable || !cc.leaveToRetransmission(err) {
+			return fmt.Errorf(errFmtWriteRequest, err)
+		}
 	}
 	sent = true
 	return nil
+}
+
+// leaveToRetransmission reports whether the failed first transmission of a
+// confirmable message that stays in the retransmission queue is left to
+// retransmission. A transient local send error is the same as a lost datagram
+// (RFC 7252 §4.2), so the message counts as sent: it is sent again after
+// ACK_TIMEOUT, and the exchange fails only after MAX_RETRANSMIT, as for a
+// loss. The error is reported to Errors.
+func (cc *Conn) leaveToRetransmission(err error) bool {
+	if !coapNet.IsTransientSendError(err) {
+		return false
+	}
+	cc.errors(fmt.Errorf(errFmtWriteRequest, err))
+	return true
 }
 
 func (cc *Conn) writeMessage(req *pool.Message) error {
@@ -1234,7 +1252,7 @@ func (cc *Conn) writeMessage(req *pool.Message) error {
 		return &client.RequestNotSentError{Err: err}
 	}
 	defer closeFn()
-	if err := cc.session.WriteMessage(wireReq); err != nil {
+	if err := cc.session.WriteMessage(wireReq); err != nil && !cc.leaveToRetransmission(err) {
 		return fmt.Errorf(errFmtWriteRequest, err)
 	}
 	sent = true
@@ -2153,11 +2171,16 @@ func (cc *Conn) handleRequest(w *responsewriter.ResponseWriter[*Conn], req *pool
 
 // handleResponseWriteError reports a failed response write and closes the
 // connection unless the failure is a transient local send error (e.g. ENOBUFS).
-// Over UDP such a failure is equivalent to a lost datagram (RFC 7252 §4.2):
-// the response is already in the deduplication cache (RFC 7252 §4.5), so a
-// retransmitted CON is answered from it. Closing the connection would instead
-// discard the deduplication cache and any Block1/Block2 transfer state
-// (RFC 7959 §2.5), turning a recoverable loss into a failed transfer.
+// Over UDP such a failure is equivalent to a lost datagram (RFC 7252 §4.2),
+// and the loss is recovered as one: a response to a confirmable request is
+// already in the deduplication cache (RFC 7252 §4.5), so the peer's
+// retransmission is answered from it, and a confirmable request this side
+// sends stays in its retransmission queue (see leaveToRetransmission). Closing
+// the connection would instead discard the deduplication cache and any
+// Block1/Block2 transfer state (RFC 7959 §2.5), turning a recoverable loss
+// into a failed transfer. A response to a non-confirmable request is not
+// retransmitted by either side (RFC 7252 §4.3), so it is lost, as it would be
+// if the datagram were lost on the way.
 func (cc *Conn) handleResponseWriteError(err error) {
 	if !coapNet.IsTransientSendError(err) {
 		cc.closeConnection()

@@ -212,3 +212,114 @@ func TestResponseWriteErrorClosesConnectionOnlyIfNotTransient(t *testing.T) {
 		}
 	}
 }
+
+// failNextWrite makes the next write of session fail with err and lets later
+// writes through.
+func failNextWrite(session *recordingSession, err error) {
+	session.mu.Lock()
+	session.writeErr = err
+	session.writeErrorHook = func() { session.setWriteError(nil) }
+	session.mu.Unlock()
+}
+
+// TestConfirmableTransientSendErrorIsRetransmitted checks that a confirmable
+// message whose first transmission fails with a transient local send error
+// stays in the retransmission queue: it is sent again after ACK_TIMEOUT with
+// the same message ID, and the exchange completes on its ACK (RFC 7252 §4.2),
+// instead of being abandoned while the connection stays open.
+func TestConfirmableTransientSendErrorIsRetransmitted(t *testing.T) {
+	if !errTransientSendIsTransient {
+		t.Skip("platform has no transient send errno")
+	}
+	for _, tc := range []struct {
+		name  string
+		write func(cc *Conn, req *pool.Message) error
+	}{
+		{name: "awaiting-ack", write: (*Conn).writeMessage},
+		{name: "pending-response", write: func(cc *Conn, req *pool.Message) error {
+			return cc.writeMessageAsyncWithPendingResponse(req, true)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			session := newRecordingSession()
+			defer func() { require.NoError(t, session.Close()) }()
+			var errsMu sync.Mutex
+			var errs []error
+			cfg := DefaultConfig
+			cfg.Errors = func(err error) {
+				errsMu.Lock()
+				errs = append(errs, err)
+				errsMu.Unlock()
+			}
+			cc := NewConnWithOpts(session, &cfg)
+			writeErr := os.NewSyscallError("sendmsg", errTransientSend)
+			failNextWrite(session, writeErr)
+
+			const mid = int32(0x1234)
+			req := cc.AcquireMessage(context.Background())
+			defer cc.ReleaseMessage(req)
+			req.SetType(message.Confirmable)
+			req.SetCode(codes.GET)
+			req.SetMessageID(mid)
+			req.SetToken([]byte("token"))
+			require.NoError(t, req.SetPath("/a"))
+			written := make(chan error, 1)
+			go func() { written <- tc.write(cc, req) }()
+
+			require.Eventually(t, func() bool {
+				errsMu.Lock()
+				defer errsMu.Unlock()
+				return len(errs) == 1
+			}, time.Second, time.Millisecond)
+			require.Zero(t, session.writtenCount())
+			require.NoError(t, session.Context().Err())
+
+			cc.CheckExpirations(time.Now().Add(time.Minute))
+			require.Equal(t, 1, session.writtenCount(), "the message must be retransmitted")
+			require.Equal(t, mid, session.lastWritten().MessageID())
+			require.Equal(t, message.Confirmable, session.lastWritten().Type())
+
+			ack := cc.AcquireMessage(context.Background())
+			defer cc.ReleaseMessage(ack)
+			ack.SetType(message.Acknowledgement)
+			ack.SetCode(codes.Empty)
+			ack.SetMessageID(mid)
+			datagram, err := ack.MarshalWithEncoder(coder.DefaultCoder)
+			require.NoError(t, err)
+			require.NoError(t, cc.Process(nil, datagram))
+			select {
+			case err := <-written:
+				require.NoError(t, err)
+			case <-time.After(time.Second):
+				require.FailNow(t, "the write did not complete on the ACK")
+			}
+			errsMu.Lock()
+			defer errsMu.Unlock()
+			require.Len(t, errs, 1)
+			require.ErrorIs(t, errs[0], writeErr)
+		})
+	}
+}
+
+// TestConfirmableTransientSendErrorWithoutRetransmissionIsReturned checks that
+// a confirmable message that leaves the retransmission queue once written,
+// such as a separate response, still returns a transient send error, as no
+// retransmission would recover it.
+func TestConfirmableTransientSendErrorWithoutRetransmissionIsReturned(t *testing.T) {
+	session := newRecordingSession()
+	defer func() { require.NoError(t, session.Close()) }()
+	cfg := DefaultConfig
+	cc := NewConnWithOpts(session, &cfg)
+	writeErr := os.NewSyscallError("sendmsg", errTransientSend)
+	failNextWrite(session, writeErr)
+
+	resp := cc.AcquireMessage(context.Background())
+	defer cc.ReleaseMessage(resp)
+	resp.SetType(message.Confirmable)
+	resp.SetCode(codes.Content)
+	resp.SetMessageID(0x1235)
+	resp.SetToken([]byte("token"))
+	require.ErrorIs(t, cc.writeMessageAsync(resp), writeErr)
+	_, ok := cc.midHandlerContainer.Load(0x1235)
+	require.False(t, ok)
+}
