@@ -1198,12 +1198,12 @@ func (cc *Conn) writeMessageAsyncWithCleanup(req *pool.Message, midCleanup func(
 }
 
 // leaveToRetransmission reports whether the failed first transmission of a
-// confirmable message is left to retransmission. A transient local send error is the same as a lost datagram
-// (RFC 7252 §4.2), so the message counts as sent: it is sent again after
-// ACK_TIMEOUT, and the exchange fails only after MAX_RETRANSMIT, as for a
-// loss. A retransmission that fails the same way also counts as sent (see
-// retransmitMidHandler), so the back-off is that of a loss throughout. The
-// error is reported to Errors.
+// confirmable message is left to retransmission. A transient local send
+// error is the same as a lost datagram (RFC 7252 §4.2), so the message counts
+// as sent: it is sent again after ACK_TIMEOUT, and the exchange fails only
+// after MAX_RETRANSMIT, as for a loss. A retransmission that fails the same
+// way also counts as sent (see retransmitMidHandler), so the back-off is that
+// of a loss throughout. The error is reported to Errors.
 func (cc *Conn) leaveToRetransmission(msg *pool.Message, err error) bool {
 	if !coapNet.IsTransientSendError(err) {
 		return false
@@ -1849,20 +1849,38 @@ func takeCachedDuplicateMark(req *pool.Message) bool {
 }
 
 func (cc *Conn) checkResponseCache(req *pool.Message, w *responsewriter.ResponseWriter[*Conn]) (bool, error) {
-	if req.Type() == message.Confirmable || req.Type() == message.NonConfirmable {
-		if ok, err := cc.getResponseFromCache(req.MessageID(), w.Message()); ok {
-			w.Message().SetMessageID(req.MessageID())
-			w.Message().SetType(message.NonConfirmable)
-			if req.Type() == message.Confirmable {
-				// req could be changed from NonConfirmation to confirmation message.
-				w.Message().SetType(message.Acknowledgement)
-			}
-			return true, nil
-		} else if err != nil {
-			return false, fmt.Errorf("cannot unmarshal response from cache: %w", err)
-		}
+	if req.Type() != message.Confirmable && req.Type() != message.NonConfirmable {
+		return false, nil
 	}
-	return false, nil
+	ok, err := cc.getResponseFromCache(req.MessageID(), w.Message())
+	if err != nil {
+		return false, fmt.Errorf("cannot unmarshal response from cache: %w", err)
+	}
+	if !ok {
+		return false, nil
+	}
+	cc.repeatCachedResponse(req, w.Message())
+	return true, nil
+}
+
+// repeatCachedResponse prepares resp, the cached response to req, to be sent
+// again for the duplicate req.
+func (cc *Conn) repeatCachedResponse(req, resp *pool.Message) {
+	if req.Type() == message.Confirmable {
+		// req could be changed from NonConfirmation to confirmation message.
+		// An ACK carries the message ID of the request it acknowledges.
+		resp.SetType(message.Acknowledgement)
+		resp.SetMessageID(req.MessageID())
+		return
+	}
+	// A NON response carries a message ID of this endpoint (RFC 7252 §4.4):
+	// repeat the one it was first sent with, so the peer can detect the
+	// repetition as a duplicate (RFC 7252 §4.5). A cached ACK carries the
+	// peer's message ID, so it gets a new one.
+	if resp.Type() == message.Acknowledgement {
+		resp.SetMessageID(cc.GetMessageID())
+	}
+	resp.SetType(message.NonConfirmable)
 }
 
 func isPongOrResetResponse(w *responsewriter.ResponseWriter[*Conn]) bool {

@@ -1,6 +1,7 @@
 package client
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"reflect"
@@ -541,7 +542,9 @@ func testConnInFlightDuplicateAnsweredOnlyFromCache(t *testing.T, typ message.Ty
 	resp := cc.AcquireMessage(context.Background())
 	defer cc.ReleaseMessage(resp)
 	resp.SetCode(codes.Content)
-	resp.SetType(message.Confirmable)
+	// The original NON was answered with a NON response of this endpoint's
+	// message ID.
+	resp.SetType(message.NonConfirmable)
 	resp.SetMessageID(7)
 	if typ == message.Confirmable {
 		// The original was answered with a piggybacked response.
@@ -569,11 +572,14 @@ func testConnInFlightDuplicateAnsweredOnlyFromCache(t *testing.T, typ message.Ty
 	}
 	require.Equal(t, 1, session.writtenCount())
 	answer := session.writtenAt(0)
-	require.Equal(t, int32(42), answer.MessageID())
 	require.Equal(t, codes.Content, answer.Code(), "the duplicate was not answered from the cache")
 	if typ == message.Confirmable {
+		require.Equal(t, int32(42), answer.MessageID(), "an ACK carries the request's message ID")
 		require.Equal(t, message.Acknowledgement, answer.Type(), "the duplicate did not get the cached Acknowledgement")
+		return
 	}
+	require.Equal(t, int32(7), answer.MessageID(), "a NON response repeats its own message ID")
+	require.Equal(t, message.NonConfirmable, answer.Type())
 }
 
 // evictingResponseCache gives out each response once: a lookup also drops it,
@@ -871,4 +877,105 @@ func TestConnCachedDuplicateWaitsForOriginalLock(t *testing.T) {
 	require.Eventually(t, func() bool {
 		return reflect.DeepEqual(map[int32]uint64{42: originalSequence}, pendingSequences(cc))
 	}, time.Second, time.Millisecond, "pending messages: %v", pendingSequences(cc))
+}
+
+// TestDuplicateNonConfirmableRequestRepeatsResponseMessageID checks that the
+// cached response to a duplicate NON request is repeated with the message ID
+// this endpoint first sent it with (RFC 7252 §4.4), not the peer's, so the
+// peer can detect it as a duplicate (RFC 7252 §4.5).
+func TestDuplicateNonConfirmableRequestRepeatsResponseMessageID(t *testing.T) {
+	session := newRecordingSession()
+	defer func() { require.NoError(t, session.Close()) }()
+	completed := make(chan struct{}, 2)
+	var handlerCalls atomic.Int32
+	cfg := DefaultConfig
+	cfg.Handler = func(w *responsewriter.ResponseWriter[*Conn], _ *pool.Message) {
+		handlerCalls.Add(1)
+		assert.NoError(t, w.SetResponse(codes.Content, message.TextPlain, bytes.NewReader([]byte("payload"))))
+	}
+	cfg.ProcessReceivedMessage = func(req *pool.Message, cc *Conn, handler config.HandlerFunc[*Conn]) {
+		cc.ProcessReceivedMessageWithHandler(req, handler)
+		completed <- struct{}{}
+	}
+	cc := NewConnWithOpts(session, &cfg)
+
+	const peerMID = int32(0x3000)
+	send := func() *pool.Message {
+		t.Helper()
+		req := cc.AcquireMessage(context.Background())
+		defer cc.ReleaseMessage(req)
+		req.SetType(message.NonConfirmable)
+		req.SetCode(codes.GET)
+		req.SetMessageID(peerMID)
+		req.SetToken([]byte("token"))
+		require.NoError(t, req.SetPath("/a"))
+		datagram, err := req.MarshalWithEncoder(coder.DefaultCoder)
+		require.NoError(t, err)
+		require.NoError(t, cc.Process(nil, datagram))
+		select {
+		case <-completed:
+		case <-time.After(time.Second):
+			require.FailNow(t, "request was not processed")
+		}
+		waitForNoPendingMessages(t, cc)
+		return session.lastWritten()
+	}
+
+	first := send()
+	require.Equal(t, message.NonConfirmable, first.Type())
+	require.NotEqual(t, peerMID, first.MessageID())
+	repeated := send()
+	require.Equal(t, 2, session.writtenCount())
+	require.Equal(t, int32(1), handlerCalls.Load(), "the duplicate must be answered from the cache")
+	require.Equal(t, message.NonConfirmable, repeated.Type())
+	require.Equal(t, first.MessageID(), repeated.MessageID())
+}
+
+// TestNonConfirmableDuplicateOfConfirmableRequestGetsOwnMessageID checks that
+// when the cached response is the ACK to a CON request and the duplicate
+// arrives as NON, the NON response gets a message ID of this endpoint instead
+// of the peer's message ID the ACK carried (RFC 7252 §4.4).
+func TestNonConfirmableDuplicateOfConfirmableRequestGetsOwnMessageID(t *testing.T) {
+	session := newRecordingSession()
+	defer func() { require.NoError(t, session.Close()) }()
+	completed := make(chan struct{}, 2)
+	cfg := DefaultConfig
+	cfg.Handler = func(w *responsewriter.ResponseWriter[*Conn], _ *pool.Message) {
+		assert.NoError(t, w.SetResponse(codes.Content, message.TextPlain, bytes.NewReader([]byte("payload"))))
+	}
+	cfg.ProcessReceivedMessage = func(req *pool.Message, cc *Conn, handler config.HandlerFunc[*Conn]) {
+		cc.ProcessReceivedMessageWithHandler(req, handler)
+		completed <- struct{}{}
+	}
+	cc := NewConnWithOpts(session, &cfg)
+
+	const peerMID = int32(0x3001)
+	send := func(typ message.Type) *pool.Message {
+		t.Helper()
+		req := cc.AcquireMessage(context.Background())
+		defer cc.ReleaseMessage(req)
+		req.SetType(typ)
+		req.SetCode(codes.GET)
+		req.SetMessageID(peerMID)
+		req.SetToken([]byte("token"))
+		require.NoError(t, req.SetPath("/a"))
+		datagram, err := req.MarshalWithEncoder(coder.DefaultCoder)
+		require.NoError(t, err)
+		require.NoError(t, cc.Process(nil, datagram))
+		select {
+		case <-completed:
+		case <-time.After(time.Second):
+			require.FailNow(t, "request was not processed")
+		}
+		waitForNoPendingMessages(t, cc)
+		return session.lastWritten()
+	}
+
+	ack := send(message.Confirmable)
+	require.Equal(t, message.Acknowledgement, ack.Type())
+	require.Equal(t, peerMID, ack.MessageID())
+	repeated := send(message.NonConfirmable)
+	require.Equal(t, 2, session.writtenCount())
+	require.Equal(t, message.NonConfirmable, repeated.Type())
+	require.NotEqual(t, peerMID, repeated.MessageID())
 }
