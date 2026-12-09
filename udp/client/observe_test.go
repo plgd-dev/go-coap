@@ -121,7 +121,10 @@ func TestConnObserve(t *testing.T) {
 								etag = tt.args.etag
 							} else {
 								etag, errE = message.GetETag(p)
-								require.NoError(t, errE)
+								if errE != nil {
+									t.Errorf("cannot get ETag: %v", errE)
+									return
+								}
 							}
 							req := cc.AcquireMessage(cc.Context())
 							defer cc.ReleaseMessage(req)
@@ -130,10 +133,16 @@ func TestConnObserve(t *testing.T) {
 							req.SetObserve(i + 2)
 							req.SetBody(p)
 							errE = req.SetETag(etag)
-							require.NoError(t, errE)
+							if errE != nil {
+								t.Errorf("cannot set ETag: %v", errE)
+								return
+							}
 							req.SetToken(token)
 							errW := cc.WriteMessage(req)
-							require.NoError(t, errW)
+							if errW != nil {
+								t.Errorf("cannot write Observe notification: %v", errW)
+								return
+							}
 							select {
 							case <-notificationReceived:
 							case <-cc.Context().Done():
@@ -181,9 +190,7 @@ func TestConnObserve(t *testing.T) {
 				assert.NoError(t, errS)
 			}()
 
-			cc, err := udp.Dial(l.LocalAddr().String(), options.WithDebug(func(format string, args ...any) {
-				t.Logf(format, args...)
-			}))
+			cc, err := udp.Dial(l.LocalAddr().String(), options.WithDebug(newTestDebugLogger(t)))
 			require.NoError(t, err)
 			defer func() {
 				errC := cc.Close()
@@ -208,7 +215,11 @@ func TestConnObserve(t *testing.T) {
 			require.NoError(t, err)
 			_, err = cc.Get(ctx, tt.args.path)
 			require.NoError(t, err)
-			<-obs.done
+			select {
+			case <-obs.done:
+			case <-ctx.Done():
+				require.FailNow(t, "timed out waiting for Observe notifications", "%v", ctx.Err())
+			}
 			obs.Lock()
 			observedMessages := append([]*pool.Message(nil), obs.msgs...)
 			obs.Unlock()
@@ -354,7 +365,12 @@ func TestConnObserveNotSupported(t *testing.T) {
 				return
 			}
 			require.NoError(t, err)
-			<-obs.done
+			select {
+			case <-obs.done:
+			case <-ctx.Done():
+				require.FailNow(t, "timed out waiting for the response without Observe", "%v", ctx.Err())
+			}
+			// RFC 7641 §3.2: a response without Observe ends the observation.
 			require.True(t, got.Canceled())
 			err = got.Cancel(ctx)
 			require.NoError(t, err)
@@ -485,11 +501,35 @@ func (o *observer) observe(req *pool.Message) {
 		return
 	}
 	obs, err := req.Observe()
-	require.NoError(o.t, err)
+	if !assert.NoError(o.t, err) {
+		return
+	}
 	if obs > o.numEvents {
 		select {
 		case o.done <- true:
 		default:
 		}
+	}
+}
+
+// newTestDebugLogger forwards connection diagnostics to t.Logf until the test
+// completes. Receive goroutines of the connection can outlive the test
+// function, and calling t.Logf after the test completed is a data race.
+func newTestDebugLogger(t *testing.T) func(format string, args ...any) {
+	t.Helper()
+	var mu sync.Mutex
+	completed := false
+	t.Cleanup(func() {
+		mu.Lock()
+		defer mu.Unlock()
+		completed = true
+	})
+	return func(format string, args ...any) {
+		mu.Lock()
+		defer mu.Unlock()
+		if completed {
+			return
+		}
+		t.Logf(format, args...)
 	}
 }

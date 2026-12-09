@@ -766,7 +766,10 @@ func TestClientKeepAliveMonitor(t *testing.T) {
 		for {
 			_, _, errR := ld.ReadWithContext(ctx, make([]byte, 1024))
 			if errR != nil {
-				if errors.Is(errR, net.ErrClosed) {
+				// Close racing with the read surfaces either as net.ErrClosed
+				// (read interrupted in the socket) or as ErrConnectionIsClosed
+				// (listener already marked closed).
+				if errors.Is(errR, net.ErrClosed) || errors.Is(errR, coapNet.ErrConnectionIsClosed) {
 					return
 				}
 			}

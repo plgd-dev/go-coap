@@ -77,6 +77,48 @@ func TestForgetObservationRemovesLocalRegistration(t *testing.T) {
 	require.False(t, handler.ForgetObservation(token))
 }
 
+// cleanUp commits by clearing the active flag before it removes the
+// registration. A concurrent caller that loses that race (for example
+// NewObservation handling a response without Observe, RFC 7641 §3.2) returns
+// before the removal, so Canceled must already report the committed cleanup.
+func TestCanceledReportsCommittedCleanupBeforeRemoval(t *testing.T) {
+	cc := new(ownershipClient)
+	handler := NewHandler(cc, nil, nil)
+	token := message.Token("observe")
+	observation := newObservation(message.Message{Code: codes.GET, Token: token}, handler,
+		func(*pool.Message) {}, make(chan respObservationMessage, 1))
+	_, loaded := handler.observations.LoadOrStore(token.Hash(), observation)
+	require.False(t, loaded)
+	require.False(t, observation.Canceled())
+
+	require.True(t, observation.active.CompareAndSwap(true, false))
+	_, registered := handler.GetObservation(token.Hash())
+	require.True(t, registered)
+	require.True(t, observation.Canceled())
+	require.False(t, observation.cleanUp(), "the losing cleanup must not report removal")
+}
+
+// A cleanup committed while Canceled looks the observation up is reported:
+// Canceled checks the active flag again after the lookup.
+func TestCanceledReportsCleanupCommittedDuringLookup(t *testing.T) {
+	cc := new(ownershipClient)
+	handler := NewHandler(cc, nil, nil)
+	token := message.Token("observe")
+	observation := newObservation(message.Message{Code: codes.GET, Token: token}, handler,
+		func(*pool.Message) {}, make(chan respObservationMessage, 1))
+	_, loaded := handler.observations.LoadOrStore(token.Hash(), observation)
+	require.False(t, loaded)
+
+	// Commit a cleanup after Canceled has seen the observation active and
+	// before it looks the observation up, which still finds it registered.
+	handler.beforeCanceledLookup = func() {
+		require.True(t, observation.active.CompareAndSwap(true, false))
+	}
+	require.True(t, observation.Canceled(), "a cleanup committed during the lookup was reported as active")
+	_, registered := handler.GetObservation(token.Hash())
+	require.True(t, registered)
+}
+
 func TestHandleNotificationOrNextForwardsUnmatchedMessages(t *testing.T) {
 	cc := new(ownershipClient)
 	nextCalled := false

@@ -37,6 +37,9 @@ type Handler[C Client] struct {
 	next         HandlerFunc[C]
 	do           DoFunc
 	debug        func(format string, args ...any)
+	// beforeCanceledLookup, when set by a test, runs in Canceled between
+	// its first check of the active flag and its lookup.
+	beforeCanceledLookup func()
 }
 
 type authenticatedSequenceNumberKey struct{}
@@ -285,9 +288,21 @@ func (o *Observation[C]) matchesPeerEndpoint(remoteAddr net.Addr) bool {
 	return o.peerEndpoint != "" && remoteAddr != nil && o.peerEndpoint == remoteAddr.String()
 }
 
+// Canceled reports whether the observation has ended locally: it was canceled,
+// or a response without an Observe option told the client that it is not on
+// the server's list of observers (RFC 7641 §3.2). Cleanup is committed by the
+// active flag before the observation is removed from the handler, so the flag
+// is checked again after the lookup; otherwise a cleanup committed during the
+// lookup could be observed as an active observation.
 func (o *Observation[C]) Canceled() bool {
-	_, ok := o.observationHandler.GetObservation(o.req.Token.Hash())
-	return !ok
+	if !o.active.Load() {
+		return true
+	}
+	if hook := o.observationHandler.beforeCanceledLookup; hook != nil {
+		hook()
+	}
+	current, ok := o.observationHandler.GetObservation(o.req.Token.Hash())
+	return !ok || current != o || !o.active.Load()
 }
 
 func newObservation[C Client](req message.Message, observationHandler *Handler[C], observeFunc func(req *pool.Message), respObservationChan chan respObservationMessage) *Observation[C] {

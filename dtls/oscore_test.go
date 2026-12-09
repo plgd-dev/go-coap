@@ -731,6 +731,7 @@ func TestOSCOREDTLSObserveNotificationsAndCancellation(t *testing.T) {
 	)
 	require.NoError(t, err)
 	defer func() { require.NoError(t, cc.Close()) }()
+	waitForDTLSHandshake(t, cc)
 
 	received := make(chan string, 3)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -866,6 +867,28 @@ func TestOSCOREDTLSQBlock(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, responseBody, got)
 	cc.ReleaseMessage(getResponse)
+}
+
+// waitForDTLSHandshake establishes the DTLS session before a test starts the
+// time budget of its CoAP exchanges. dtls.Dial does not handshake; the client
+// session reader starts it lazily. On a loaded runner a lost loopback datagram
+// delays the handshake by the RFC 6347 section 4.2.4.1 retransmission timer
+// (1 s, doubled for each further loss), which must not be charged to the CoAP
+// exchanges under test. The budget tolerates three consecutive lost flights.
+func waitForDTLSHandshake(t *testing.T, cc *client.Conn) {
+	t.Helper()
+	dtlsConn, ok := cc.NetConn().(*piondtls.Conn)
+	require.True(t, ok, "unexpected DTLS client connection %T", cc.NetConn())
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	handshake := make(chan error, 1)
+	go func() { handshake <- dtlsConn.HandshakeContext(ctx) }()
+	select {
+	case err := <-handshake:
+		require.NoError(t, err)
+	case <-ctx.Done():
+		require.Fail(t, "DTLS handshake did not complete", "%v", ctx.Err())
+	}
 }
 
 func testOSCOREDTLSServerOptions() coapNet.DTLSServerOptions {

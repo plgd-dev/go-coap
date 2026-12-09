@@ -3,6 +3,8 @@ package client
 import (
 	"context"
 	"errors"
+	"reflect"
+	"sync"
 	"testing"
 	"time"
 
@@ -52,6 +54,22 @@ func pendingMessageCount(cc *Conn) int {
 	defer cc.pendingMessagesMutex.Unlock()
 	return len(cc.pendingMessages)
 }
+
+// pendingSequences returns the sequence of each pending message by message ID.
+func pendingSequences(cc *Conn) map[int32]uint64 {
+	cc.pendingMessagesMutex.Lock()
+	defer cc.pendingMessagesMutex.Unlock()
+	sequences := make(map[int32]uint64, len(cc.pendingMessages))
+	for mid, pending := range cc.pendingMessages {
+		sequences[mid] = pending.sequence
+	}
+	return sequences
+}
+
+// originalSequence is the sequence of the original of an in-flight duplicate
+// in these tests. The messages the tests pass to Process get sequences counted
+// from 1, so it differs from theirs.
+const originalSequence = 1000
 
 func waitForNoPendingMessages(t *testing.T, cc *Conn) {
 	t.Helper()
@@ -438,6 +456,302 @@ func TestConnPendingMessagesPruneOnlyAtCapacity(t *testing.T) {
 	require.False(t, expiredPresent)
 	require.True(t, activePresent)
 	require.True(t, admittedPresent)
+}
+
+// discardingResponseCache keeps no response, as a cache that chooses which
+// responses to store may do (see WithResponseMessageCache).
+type discardingResponseCache struct{}
+
+func (discardingResponseCache) Load(string, *pool.Message) (bool, error) { return false, nil }
+
+func (discardingResponseCache) Store(string, *pool.Message) error { return nil }
+
+func (discardingResponseCache) CheckExpirations(time.Time) {}
+
+func marshalNonGET(t *testing.T, mid int32) []byte {
+	t.Helper()
+	return marshalGET(t, message.NonConfirmable, mid)
+}
+
+func marshalGET(t *testing.T, typ message.Type, mid int32) []byte {
+	t.Helper()
+	m := pool.NewMessage(context.Background())
+	m.SetType(typ)
+	m.SetCode(codes.GET)
+	m.SetMessageID(mid)
+	data, err := m.MarshalWithEncoder(coder.DefaultCoder)
+	require.NoError(t, err)
+	return data
+}
+
+// A duplicate that arrives while the original request is still being processed
+// is answered from the response cache once the response is cached, as a peer
+// that got the response may repeat the request at once; a Confirmable one gets
+// the same Acknowledgement. While no response is cached, for example because
+// the cache did not keep it, the duplicate is ignored, so the request is
+// processed only once (RFC 7252 §4.5).
+func TestConnInFlightDuplicateAnsweredOnlyFromCache(t *testing.T) {
+	for _, typ := range []message.Type{message.NonConfirmable, message.Confirmable} {
+		for _, tc := range []struct {
+			name     string
+			opts     []Option
+			answered bool
+		}{
+			{name: "response-cached", answered: true},
+			{name: "response-not-kept", opts: []Option{WithResponseMessageCache(discardingResponseCache{})}},
+		} {
+			t.Run(typ.String()+"/"+tc.name, func(t *testing.T) {
+				testConnInFlightDuplicateAnsweredOnlyFromCache(t, typ, tc.opts, tc.answered)
+			})
+		}
+	}
+}
+
+func testConnInFlightDuplicateAnsweredOnlyFromCache(t *testing.T, typ message.Type, opts []Option, answered bool) {
+	dispatched := make(chan int32, 4)
+	handled := make(chan int32, 4)
+	cfg := DefaultConfig
+	cfg.Errors = func(error) {}
+	cfg.Handler = func(_ *responsewriter.ResponseWriter[*Conn], r *pool.Message) {
+		handled <- r.MessageID()
+	}
+	cfg.ProcessReceivedMessage = func(req *pool.Message, cc *Conn, handler config.HandlerFunc[*Conn]) {
+		dispatched <- req.MessageID()
+		cc.ProcessReceivedMessageWithHandler(req, handler)
+	}
+	session := newRecordingSession()
+	defer func() { require.NoError(t, session.Close()) }()
+	cc := NewConnWithOpts(session, &cfg, opts...)
+	defer func() { require.NoError(t, cc.Close()) }()
+	receive := func(c <-chan int32, what string) int32 {
+		select {
+		case mid := <-c:
+			return mid
+		case <-time.After(time.Second):
+			require.FailNow(t, "no message was "+what)
+			return 0
+		}
+	}
+
+	// The original of message 42 is still being processed; its response has
+	// been handed to the cache.
+	duplicate, err := cc.addPendingMessage(42, originalSequence, time.Now())
+	require.NoError(t, err)
+	require.False(t, duplicate)
+	resp := cc.AcquireMessage(context.Background())
+	defer cc.ReleaseMessage(resp)
+	resp.SetCode(codes.Content)
+	resp.SetType(message.Confirmable)
+	resp.SetMessageID(7)
+	if typ == message.Confirmable {
+		// The original was answered with a piggybacked response.
+		resp.SetType(message.Acknowledgement)
+		resp.SetMessageID(42)
+	}
+	require.NoError(t, cc.addResponseToCache(42, resp))
+
+	require.NoError(t, cc.Process(nil, marshalGET(t, typ, 42)))
+	require.NoError(t, cc.Process(nil, marshalNonGET(t, 43))) // dispatched after the duplicate, if that is
+	if answered {
+		require.Equal(t, int32(42), receive(dispatched, "dispatched"), "the duplicate was not answered")
+	}
+	// The reader loop dispatches message 43 once processing of the duplicate,
+	// with its cleanup, has finished.
+	require.Equal(t, int32(43), receive(dispatched, "dispatched"), "a duplicate with no cached response was processed again")
+	require.Equal(t, int32(43), receive(handled, "handled"), "the duplicate reached the handler")
+	// The duplicate neither removed the entry of the original nor added one.
+	require.Eventually(t, func() bool {
+		return reflect.DeepEqual(map[int32]uint64{42: originalSequence}, pendingSequences(cc))
+	}, time.Second, time.Millisecond, "pending messages: %v", pendingSequences(cc))
+	if !answered {
+		require.Zero(t, session.writtenCount(), "a duplicate with no cached response was answered")
+		return
+	}
+	require.Equal(t, 1, session.writtenCount())
+	answer := session.writtenAt(0)
+	require.Equal(t, int32(42), answer.MessageID())
+	require.Equal(t, codes.Content, answer.Code(), "the duplicate was not answered from the cache")
+	if typ == message.Confirmable {
+		require.Equal(t, message.Acknowledgement, answer.Type(), "the duplicate did not get the cached Acknowledgement")
+	}
+}
+
+// evictingResponseCache gives out each response once: a lookup also drops it,
+// as a cache that evicts it right after the lookup does.
+type evictingResponseCache struct {
+	mu        sync.Mutex
+	responses map[string][]byte
+}
+
+func (c *evictingResponseCache) Load(key string, msg *pool.Message) (bool, error) {
+	c.mu.Lock()
+	data, ok := c.responses[key]
+	delete(c.responses, key)
+	c.mu.Unlock()
+	if !ok {
+		return false, nil
+	}
+	_, err := msg.UnmarshalWithDecoder(coder.DefaultCoder, data)
+	return err == nil, err
+}
+
+func (c *evictingResponseCache) Store(key string, msg *pool.Message) error {
+	data, err := msg.MarshalWithEncoder(coder.DefaultCoder)
+	if err != nil {
+		return err
+	}
+	c.mu.Lock()
+	c.responses[key] = append([]byte(nil), data...)
+	c.mu.Unlock()
+	return nil
+}
+
+func (c *evictingResponseCache) len() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.responses)
+}
+
+func (c *evictingResponseCache) CheckExpirations(time.Time) {}
+
+// cachedDuplicateProcessors are processors set with WithProcessReceivedMessageFunc
+// that keep, derive or replace the context of the request.
+var cachedDuplicateProcessors = map[string]config.ProcessReceivedMessageFunc[*Conn]{
+	"default-processor": nil,
+	"derived-context": func(req *pool.Message, cc *Conn, handler config.HandlerFunc[*Conn]) {
+		ctx, cancel := context.WithCancel(req.Context())
+		defer cancel()
+		req.SetContext(ctx)
+		cc.ProcessReceivedMessageWithHandler(req, handler)
+	},
+	"replaced-context": func(req *pool.Message, cc *Conn, handler config.HandlerFunc[*Conn]) {
+		ctx, cancel := context.WithTimeout(cc.Context(), time.Minute)
+		defer cancel()
+		req.SetContext(ctx)
+		cc.ProcessReceivedMessageWithHandler(req, handler)
+	},
+}
+
+// A duplicate admitted because a response to it was cached is only answered
+// from the cache: if the cache has dropped the response by the time the
+// duplicate is dispatched, the duplicate is ignored, with no reply, and the
+// request is not processed again (RFC 7252 §4.5), also when the processor
+// replaces the context of the request.
+func TestConnCachedDuplicateNotProcessedAfterEviction(t *testing.T) {
+	for _, typ := range []message.Type{message.NonConfirmable, message.Confirmable} {
+		for name, processor := range cachedDuplicateProcessors {
+			t.Run(typ.String()+"/"+name, func(t *testing.T) {
+				testConnCachedDuplicateNotProcessedAfterEviction(t, typ, processor)
+			})
+		}
+	}
+}
+
+func testConnCachedDuplicateNotProcessedAfterEviction(t *testing.T, typ message.Type, processor config.ProcessReceivedMessageFunc[*Conn]) {
+	handled := make(chan int32, 4)
+	cfg := DefaultConfig
+	cfg.Errors = func(error) {}
+	cfg.Handler = func(_ *responsewriter.ResponseWriter[*Conn], r *pool.Message) {
+		handled <- r.MessageID()
+	}
+	if processor != nil {
+		cfg.ProcessReceivedMessage = processor
+	}
+	session := newRecordingSession()
+	defer func() { require.NoError(t, session.Close()) }()
+	cache := &evictingResponseCache{responses: make(map[string][]byte)}
+	cc := NewConnWithOpts(session, &cfg, WithResponseMessageCache(cache))
+	defer func() { require.NoError(t, cc.Close()) }()
+
+	// The original of message 42 is still being processed; its response has
+	// been cached.
+	duplicate, err := cc.addPendingMessage(42, originalSequence, time.Now())
+	require.NoError(t, err)
+	require.False(t, duplicate)
+	resp := cc.AcquireMessage(context.Background())
+	defer cc.ReleaseMessage(resp)
+	resp.SetCode(codes.Content)
+	resp.SetType(message.NonConfirmable)
+	resp.SetMessageID(7)
+	if typ == message.Confirmable {
+		// The original was answered with a piggybacked response.
+		resp.SetType(message.Acknowledgement)
+		resp.SetMessageID(42)
+	}
+	require.NoError(t, cc.addResponseToCache(42, resp))
+
+	// The lookup that admits the duplicate drops the response from the cache.
+	require.NoError(t, cc.Process(nil, marshalGET(t, typ, 42)))
+	require.Zero(t, cache.len(), "the duplicate was not admitted for its cached response")
+	require.NoError(t, cc.Process(nil, marshalNonGET(t, 43))) // dispatched after the duplicate
+	select {
+	case mid := <-handled:
+		require.Equal(t, int32(43), mid, "the duplicate was processed again after its response left the cache")
+	case <-time.After(time.Second):
+		require.FailNow(t, "message 43 was not handled")
+	}
+	require.Zero(t, session.writtenCount(), "the ignored duplicate was answered")
+}
+
+// The mark of a duplicate admitted for its cached response does not reach the
+// processor, so no context derived from the request's context carries it: a
+// connection built on such a context still handles its own messages.
+func TestConnCachedDuplicateMarkNotInherited(t *testing.T) {
+	contexts := make(chan context.Context, 1)
+	cfg := DefaultConfig
+	cfg.Errors = func(error) {}
+	cfg.ProcessReceivedMessage = func(req *pool.Message, cc *Conn, handler config.HandlerFunc[*Conn]) {
+		contexts <- req.Context()
+		cc.ProcessReceivedMessageWithHandler(req, handler)
+	}
+	session := newRecordingSession()
+	defer func() { require.NoError(t, session.Close()) }()
+	cc := NewConnWithOpts(session, &cfg)
+	defer func() { require.NoError(t, cc.Close()) }()
+
+	// An in-flight duplicate of message 42 whose response is cached.
+	duplicate, err := cc.addPendingMessage(42, originalSequence, time.Now())
+	require.NoError(t, err)
+	require.False(t, duplicate)
+	resp := cc.AcquireMessage(context.Background())
+	defer cc.ReleaseMessage(resp)
+	resp.SetCode(codes.Content)
+	resp.SetType(message.NonConfirmable)
+	resp.SetMessageID(7)
+	require.NoError(t, cc.addResponseToCache(42, resp))
+	require.NoError(t, cc.Process(nil, marshalNonGET(t, 42)))
+	var processorContext context.Context
+	select {
+	case processorContext = <-contexts:
+	case <-time.After(time.Second):
+		require.FailNow(t, "the duplicate was not dispatched")
+	}
+	require.Equal(t, cc.Context(), processorContext, "the processor got a marked context")
+	require.Eventually(t, func() bool { return session.writtenCount() == 1 }, time.Second, time.Millisecond)
+	require.Equal(t, codes.Content, session.writtenAt(0).Code(), "the duplicate was not answered from the cache")
+
+	// A connection built on that context, as udp.Dial with
+	// options.WithContext(req.Context()) builds one.
+	derivedCtx, cancel := context.WithCancel(processorContext)
+	defer cancel()
+	derivedSession := newRecordingSession()
+	derivedSession.ctx = derivedCtx
+	defer func() { require.NoError(t, derivedSession.Close()) }()
+	handled := make(chan int32, 1)
+	derivedCfg := DefaultConfig
+	derivedCfg.Errors = func(error) {}
+	derivedCfg.Handler = func(_ *responsewriter.ResponseWriter[*Conn], r *pool.Message) {
+		handled <- r.MessageID()
+	}
+	derived := NewConnWithOpts(derivedSession, &derivedCfg)
+	defer func() { require.NoError(t, derived.Close()) }()
+	require.NoError(t, derived.Process(nil, marshalNonGET(t, 100)))
+	select {
+	case mid := <-handled:
+		require.Equal(t, int32(100), mid)
+	case <-time.After(time.Second):
+		require.FailNow(t, "a connection built on the context of a cached duplicate ignores its own requests")
+	}
 }
 
 func TestConnPendingMessagesDisabled(t *testing.T) {
