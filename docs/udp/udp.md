@@ -141,7 +141,9 @@ For a multicast address with a `net.WithMulticastInterfaceError` callback,
 which is not set by default, a failure on an interface is reported to the
 callback instead of being returned, so the discovery can go on even if no
 datagram was sent; with `net.WithAnyMulticastInterface` a write failure is
-always returned.
+always returned. A write that fails once the server has started to stop is
+reported as a shutdown, even if it failed for another reason: the error then
+wraps both the write error and `server.ErrServerClosed`.
 
 ```go
 ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)

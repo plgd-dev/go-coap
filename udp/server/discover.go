@@ -42,7 +42,10 @@ import (
 // with a WithMulticastInterfaceError callback, which is not set by default,
 // a failure on an interface is reported to the callback instead of being
 // returned, so the discovery can go on even if no datagram was sent; with
-// WithAnyMulticastInterface a write failure is always returned.
+// WithAnyMulticastInterface a write failure is always returned. A write that
+// fails once the server has started to stop is reported as a shutdown, even if
+// it failed for another reason: the error then wraps both the write error and
+// ErrServerClosed.
 func (s *Server) Discover(ctx context.Context, address, path string, receiverFunc func(cc *client.Conn, resp *pool.Message), opts ...coapNet.MulticastOption) error {
 	token, err := s.cfg.GetToken()
 	if err != nil {
@@ -89,7 +92,10 @@ var ErrNilReceiverFunc = errors.New("receiverFunc must not be nil")
 // WithMulticastInterfaceError callback, which is not set by default, a failure
 // on an interface is reported to the callback instead of being returned, so
 // the discovery can go on even if no datagram was sent; with
-// WithAnyMulticastInterface a write failure is always returned.
+// WithAnyMulticastInterface a write failure is always returned. A write that
+// fails once the server has started to stop is reported as a shutdown, even if
+// it failed for another reason: the error then wraps both the write error and
+// ErrServerClosed.
 func (s *Server) DiscoveryRequest(req *pool.Message, address string, receiverFunc func(cc *client.Conn, resp *pool.Message), opts ...coapNet.MulticastOption) error {
 	if receiverFunc == nil {
 		return ErrNilReceiverFunc
@@ -201,7 +207,10 @@ func (s *Server) closedError() error {
 
 // serverClosedError returns err, also wrapping ErrServerClosed once the server
 // has stopped or is stopping. Stop closes the socket before it cancels the
-// server's context, so the stopped flag is checked as well.
+// server's context, so the stopped flag is checked as well. A failure that
+// races with Stop is reported as a shutdown whatever its cause: the type of
+// err cannot tell, since a multicast write to several interfaces does not
+// keep the errors it joins, and err stays wrapped either way.
 func (s *Server) serverClosedError(err error) error {
 	s.listenMutex.Lock()
 	stopped := s.stopped
