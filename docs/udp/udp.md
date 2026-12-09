@@ -118,32 +118,28 @@ discovery and is checked before transmission.
 
 `Server.Discover` and `Server.DiscoveryRequest` send a request to a multicast or
 unicast address and pass each response to `receiverFunc` until the context
-ends or the server stops; they return as soon as that happens. No
-`receiverFunc` call starts for a response that arrives later, but a call
-already in progress may still run after they return, so `receiverFunc` must
-not use anything the caller releases afterwards, such as a channel it closes,
-without synchronizing with it.
-
-`Server.DiscoverFor` and `Server.DiscoveryRequestFor` take the length of the
-discovery as a duration and, before they return, wait for `receiverFunc` calls
-in progress, so `receiverFunc` is never called after they return. Their return
-may therefore come later than the duration or the context: `receiverFunc` must
-return promptly, must not wait for the caller and must not take locks the
-caller holds. All four methods also stop waiting for the server to start
-serving when the context ends or the duration elapses.
+ends or the server stops; the context's deadline sets how long the discovery
+listens. No `receiverFunc` call starts for a response that arrives later, and
+before they return they wait for `receiverFunc` calls in progress, so
+`receiverFunc` is never called after they return. Their return may therefore
+come later than the context's deadline: `receiverFunc` must return promptly,
+must not wait for the caller and must not take locks the caller holds. They
+also stop waiting for the server to start serving when the context ends.
 
 ```go
+ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+defer cancel()
 results := make(chan codes.Code)
 go func() {
 	for code := range results {
 		fmt.Println(code)
 	}
 }()
-err := server.DiscoverFor(ctx, 2*time.Second, "224.0.1.187:5683", "/oic/res",
+err := server.Discover(ctx, "224.0.1.187:5683", "/oic/res",
 	func(cc *client.Conn, resp *pool.Message) {
 		results <- resp.Code() // the reader keeps up, so the send returns
 	})
-close(results) // no receiverFunc call runs after DiscoverFor returns
+close(results) // no receiverFunc call runs after Discover returns
 ```
 
 ## Protocol diagnostics

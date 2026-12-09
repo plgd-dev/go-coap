@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"net"
 	"sync"
-	"time"
 
 	"github.com/plgd-dev/go-coap/v3/internal/writecontext"
 	"github.com/plgd-dev/go-coap/v3/message"
@@ -24,30 +23,13 @@ import (
 // By default it is sent over all network interfaces and all compatible source IP addresses with hop limit 1.
 // Via opts you can specify the network interface, source IP address, and hop limit.
 //
-// Discover returns as soon as ctx ends or the server shuts down. receiverFunc is
-// not called for a response that arrives after that, but a call already in
-// progress may still be running when Discover returns, so receiverFunc must not
-// use anything the caller releases after Discover returns without
-// synchronizing with it. DiscoverFor waits for such calls instead.
+// receiverFunc is called for no response that arrives after ctx ends or the
+// server shuts down. Before Discover returns, it waits for receiverFunc calls
+// in progress to return, so receiverFunc is never called after Discover
+// returns. Its return may therefore come after ctx ends: receiverFunc must
+// return promptly, must not wait for the caller of Discover and must not take
+// locks the caller holds.
 func (s *Server) Discover(ctx context.Context, address, path string, receiverFunc func(cc *client.Conn, resp *pool.Message), opts ...coapNet.MulticastOption) error {
-	return s.discover(ctx, address, path, receiverFunc, discoveryWait{}, opts...)
-}
-
-// DiscoverFor sends GET to a multicast or unicast address, as Discover does,
-// and calls receiverFunc for the responses that arrive within duration, unless
-// ctx ends or the server shuts down first. Before it returns, it waits for
-// receiverFunc calls in progress to return, so receiverFunc is never called
-// after DiscoverFor returns. Its return may therefore come after duration and
-// after ctx ends: receiverFunc must return promptly, must not wait for the
-// caller of DiscoverFor and must not take locks the caller holds.
-func (s *Server) DiscoverFor(ctx context.Context, duration time.Duration, address, path string, receiverFunc func(cc *client.Conn, resp *pool.Message), opts ...coapNet.MulticastOption) error {
-	if duration <= 0 {
-		return errInvalidDiscoveryDuration
-	}
-	return s.discover(ctx, address, path, receiverFunc, discoveryWait{duration: duration}, opts...)
-}
-
-func (s *Server) discover(ctx context.Context, address, path string, receiverFunc func(cc *client.Conn, resp *pool.Message), wait discoveryWait, opts ...coapNet.MulticastOption) error {
 	token, err := s.cfg.GetToken()
 	if err != nil {
 		return fmt.Errorf("cannot get token: %w", err)
@@ -60,8 +42,10 @@ func (s *Server) discover(ctx context.Context, address, path string, receiverFun
 	}
 	req.SetMessageID(s.cfg.GetMID())
 	req.SetType(message.NonConfirmable)
-	return s.discoveryRequest(req, address, receiverFunc, wait, opts...)
+	return s.DiscoveryRequest(req, address, receiverFunc, opts...)
 }
+
+var errNilReceiverFunc = errors.New("receiverFunc must not be nil")
 
 // DiscoveryRequest sends request to multicast/unicast address and wait for responses until request timeouts or server shutdown.
 // For unicast there is a difference against the Dial. The Dial is connection-oriented and it means that, if you send a request to an address, the peer must send the response from the same
@@ -69,52 +53,21 @@ func (s *Server) discover(ctx context.Context, address, path string, receiverFun
 // By default it is sent over all network interfaces and all compatible source IP addresses with hop limit 1.
 // Via opts you can specify the network interface, source IP address, and hop limit.
 //
-// DiscoveryRequest returns as soon as the request's context ends or the server
-// shuts down. receiverFunc is not called for a response that arrives after
-// that, but a call already in progress may still be running when
-// DiscoveryRequest returns, so receiverFunc must not use anything the caller
-// releases after DiscoveryRequest returns without synchronizing with it.
-// DiscoveryRequestFor waits for such calls instead.
+// receiverFunc is called for no response that arrives after the request's
+// context ends or the server shuts down. Before DiscoveryRequest returns, it
+// waits for receiverFunc calls in progress to return, so receiverFunc is never
+// called after DiscoveryRequest returns. Its return may therefore come after
+// the request's context ends: receiverFunc must return promptly, must not wait
+// for the caller of DiscoveryRequest and must not take locks the caller holds.
 func (s *Server) DiscoveryRequest(req *pool.Message, address string, receiverFunc func(cc *client.Conn, resp *pool.Message), opts ...coapNet.MulticastOption) error {
-	return s.discoveryRequest(req, address, receiverFunc, discoveryWait{}, opts...)
-}
-
-// DiscoveryRequestFor sends req to a multicast or unicast address, as
-// DiscoveryRequest does, and calls receiverFunc for the responses that arrive
-// within duration, unless the request's context ends or the server shuts down
-// first. Before it returns, it waits for receiverFunc calls in progress to
-// return, so receiverFunc is never called after DiscoveryRequestFor returns.
-// Its return may therefore come after duration and after the request's
-// context ends: receiverFunc must return promptly, must not wait for the
-// caller of DiscoveryRequestFor and must not take locks the caller holds.
-func (s *Server) DiscoveryRequestFor(req *pool.Message, duration time.Duration, address string, receiverFunc func(cc *client.Conn, resp *pool.Message), opts ...coapNet.MulticastOption) error {
-	if duration <= 0 {
-		return errInvalidDiscoveryDuration
+	if receiverFunc == nil {
+		return errNilReceiverFunc
 	}
-	return s.discoveryRequest(req, address, receiverFunc, discoveryWait{duration: duration}, opts...)
-}
-
-var errInvalidDiscoveryDuration = errors.New("discovery duration must be positive")
-
-// discoveryWait selects how a discovery ends: with a zero duration, when the
-// request's context ends, without waiting for receiverFunc calls in progress;
-// with a positive one, also once duration has elapsed, after those calls have
-// returned.
-type discoveryWait struct {
-	duration time.Duration
-}
-
-func (s *Server) discoveryRequest(req *pool.Message, address string, receiverFunc func(cc *client.Conn, resp *pool.Message), wait discoveryWait, opts ...coapNet.MulticastOption) error {
 	token := req.Token()
 	if len(token) == 0 {
 		return errors.New("invalid token")
 	}
 	listen := req.Context()
-	if wait.duration > 0 {
-		var cancel context.CancelFunc
-		listen, cancel = context.WithTimeout(listen, wait.duration)
-		defer cancel()
-	}
 	c, err := s.connWithin(listen)
 	if err != nil {
 		return err
@@ -140,9 +93,7 @@ func (s *Server) discoveryRequest(req *pool.Message, address string, receiverFun
 		// transfer still in progress may send follow-up requests until req is
 		// removed below; its result is dropped.
 		handler.close()
-		if wait.duration > 0 {
-			handler.wait()
-		}
+		handler.wait()
 		s.multicastRequests.Delete(token.Hash())
 		_, _ = s.multicastHandler.LoadAndDelete(token.Hash())
 	}()
@@ -166,8 +117,8 @@ func (s *Server) discoveryRequest(req *pool.Message, address string, receiverFun
 	}
 }
 
-// connWithin waits for the server to start serving, as conn does, but returns
-// an error once ctx ends first.
+// connWithin waits for the server to start serving and returns its connection,
+// or an error once ctx ends or the server shuts down first.
 func (s *Server) connWithin(ctx context.Context) (*coapNet.UDPConn, error) {
 	s.listenMutex.Lock()
 	serverStartedChan := s.serverStartedChan
@@ -175,18 +126,22 @@ func (s *Server) connWithin(ctx context.Context) (*coapNet.UDPConn, error) {
 	select {
 	case <-serverStartedChan:
 	case <-s.ctx.Done():
+		return nil, fmt.Errorf("server doesn't serve connection: %w", s.ctx.Err())
 	case <-ctx.Done():
 		return nil, fmt.Errorf("server doesn't serve connection: %w", ctx.Err())
 	}
-	if c := s.conn(); c != nil {
-		return c, nil
+	s.listenMutex.Lock()
+	defer s.listenMutex.Unlock()
+	if s.listen == nil {
+		return nil, errors.New("server doesn't serve connection")
 	}
-	return nil, errors.New("server doesn't serve connection")
+	return s.listen, nil
 }
 
 // multicastResponseHandler dispatches the responses to one discovery to its
 // receiverFunc until it is closed or the listen or server context ends. Its
-// zero value, with a receiverFunc set, is open; a nil context never ends.
+// zero value, with a receiverFunc set, is open; a nil context never ends. Its
+// receiverFunc must not be nil.
 type multicastResponseHandler struct {
 	mutex        sync.Mutex
 	closed       bool
@@ -220,10 +175,15 @@ func (h *multicastResponseHandler) handle(w *responsewriter.ResponseWriter[*clie
 	h.mutex.Unlock()
 
 	defer h.callbacks.Done()
-	if h.receiverFunc != nil {
-		h.receiverFunc(w.Conn(), r)
-	}
+	h.receiverFunc(w.Conn(), r)
 	return true
+}
+
+// isClosed reports whether close has been called.
+func (h *multicastResponseHandler) isClosed() bool {
+	h.mutex.Lock()
+	defer h.mutex.Unlock()
+	return h.closed
 }
 
 // close stops the handler from starting receiverFunc calls.

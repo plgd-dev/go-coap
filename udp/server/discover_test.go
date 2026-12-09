@@ -55,9 +55,7 @@ func TestMulticastResponseHandlerWaitsForCallbacksOnClose(t *testing.T) {
 		close(closed)
 	}()
 	require.Eventually(t, func() bool {
-		handler.mutex.Lock()
-		defer handler.mutex.Unlock()
-		return handler.closed
+		return handler.isClosed()
 	}, time.Second, time.Millisecond)
 
 	select {

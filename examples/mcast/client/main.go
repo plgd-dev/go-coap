@@ -110,6 +110,8 @@ func main() {
 		req.SetType(message.NonConfirmable)
 		defer messagePool.ReleaseMessage(req)
 
+		// DiscoveryRequest returns only after the callbacks in progress have
+		// returned, so numDevices and numDuplicit can be read once it returns.
 		err = s.DiscoveryRequest(req, "224.0.1.187:5683", func(cc *client.Conn, _ *pool.Message) {
 			_, loaded := duplicit.LoadOrStore(cc.RemoteAddr().String(), true)
 			if loaded {

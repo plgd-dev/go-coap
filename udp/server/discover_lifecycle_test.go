@@ -87,6 +87,15 @@ func newDiscoveryRequest(ctx context.Context, t *testing.T, token message.Token)
 	return req
 }
 
+// newEndingDiscoveryRequest returns a discovery request whose context ends
+// after 100ms.
+func newEndingDiscoveryRequest(t *testing.T, token message.Token) *pool.Message {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	t.Cleanup(cancel)
+	return newDiscoveryRequest(ctx, t, token)
+}
+
 // blockingReceiver counts its calls and blocks each until release is called.
 type blockingReceiver struct {
 	calls       atomic.Int32
@@ -118,11 +127,11 @@ func requireStarted(t *testing.T, r *blockingReceiver) {
 	}
 }
 
-func requirePending(t *testing.T, done <-chan error, what string) {
+func requirePending(t *testing.T, done <-chan error) {
 	t.Helper()
 	select {
 	case err := <-done:
-		t.Fatalf("%s returned (%v) while receiverFunc was running", what, err)
+		t.Fatalf("the discovery returned (%v) while receiverFunc was running", err)
 	case <-time.After(300 * time.Millisecond):
 	}
 }
@@ -138,95 +147,80 @@ func requireReturned(t *testing.T, done <-chan error) error {
 	}
 }
 
-// DiscoveryRequest returns when the request's context ends, even while
-// receiverFunc is still running.
-func TestDiscoveryRequestReturnsWhenContextEnds(t *testing.T) {
-	s := serveForDiscovery(t)
-	peer := newDiscoveryPeer(t)
-	receiver := newBlockingReceiver(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
-	defer cancel()
-
-	done := make(chan error, 1)
-	req := newDiscoveryRequest(ctx, t, message.Token("ctx"))
-	go func() {
-		done <- s.DiscoveryRequest(req, peer.addr(), receiver.receive)
-	}()
-	peer.respond(0x100)
-	requireStarted(t, receiver)
-	require.NoError(t, requireReturned(t, done))
-}
-
-// DiscoveryRequestFor returns only once receiverFunc calls in progress have
+// DiscoveryRequest returns only once receiverFunc calls in progress have
 // returned, and calls receiverFunc for no response that arrives later: a
 // confirmable one is rejected with a Reset.
-func TestDiscoveryRequestForWaitsForCallbacks(t *testing.T) {
+func TestDiscoveryRequestWaitsForCallbacks(t *testing.T) {
 	s := serveForDiscovery(t)
 	peer := newDiscoveryPeer(t)
 	receiver := newBlockingReceiver(t)
 	token := message.Token("wait")
 
 	done := make(chan error, 1)
-	req := newDiscoveryRequest(context.Background(), t, token)
+	req := newEndingDiscoveryRequest(t, token)
 	go func() {
-		done <- s.DiscoveryRequestFor(req, 100*time.Millisecond, peer.addr(), receiver.receive)
+		done <- s.DiscoveryRequest(req, peer.addr(), receiver.receive)
 	}()
 	server := peer.respond(0x200)
 	requireStarted(t, receiver)
-	requirePending(t, done, "DiscoveryRequestFor")
+	requirePending(t, done)
 
 	// The discovery has ended: its handler is closed while it waits for
-	// receiverFunc, so a response arriving then is not passed to receiverFunc.
+	// receiverFunc.
 	h, ok := s.multicastHandler.Load(token.Hash())
 	require.True(t, ok)
-	require.Eventually(t, func() bool {
-		h.mutex.Lock()
-		defer h.mutex.Unlock()
-		return h.closed
-	}, time.Second, time.Millisecond)
-	peer.send(server, message.NonConfirmable, 0x202, token)
-	time.Sleep(100 * time.Millisecond)
+	require.Eventually(t, h.isClosed, time.Second, time.Millisecond)
+
+	// A late response from another endpoint is handled by another connection,
+	// so it is processed while the first receiverFunc call still blocks: it is
+	// not passed to receiverFunc, and a confirmable one is rejected with a
+	// Reset. The Reset also shows that the earlier Non-confirmable response
+	// from the same endpoint has been processed.
+	late := newDiscoveryPeer(t)
+	late.send(server, message.NonConfirmable, 0x202, token)
+	late.send(server, message.Confirmable, 0x201, token)
+	reply, _ := late.read()
+	require.Equal(t, []byte{0x70, 0x00, 0x02, 0x01}, reply)
+	require.Equal(t, int32(1), receiver.calls.Load())
+	requirePending(t, done)
+
 	receiver.release()
 	require.NoError(t, requireReturned(t, done))
-	time.Sleep(100 * time.Millisecond)
-	require.Equal(t, int32(1), receiver.calls.Load())
-
-	peer.send(server, message.Confirmable, 0x201, token)
-	reply, _ := peer.read()
-	require.Equal(t, []byte{0x70, 0x00, 0x02, 0x01}, reply)
 	require.Equal(t, int32(1), receiver.calls.Load())
 }
 
 // A discovery that has ended but still waits for receiverFunc keeps its token,
 // so another discovery with the same token is refused until the first has
 // returned.
-func TestDiscoveryRequestForKeepsTokenUntilCallbacksReturn(t *testing.T) {
+func TestDiscoveryRequestKeepsTokenUntilCallbacksReturn(t *testing.T) {
 	s := serveForDiscovery(t)
 	peer := newDiscoveryPeer(t)
 	receiver := newBlockingReceiver(t)
 	token := message.Token("reuse")
 
 	first := make(chan error, 1)
-	req := newDiscoveryRequest(context.Background(), t, token)
+	req := newEndingDiscoveryRequest(t, token)
 	go func() {
-		first <- s.DiscoveryRequestFor(req, 100*time.Millisecond, peer.addr(), receiver.receive)
+		first <- s.DiscoveryRequest(req, peer.addr(), receiver.receive)
 	}()
 	peer.respond(0x300)
 	requireStarted(t, receiver)
-	time.Sleep(200 * time.Millisecond) // the first discovery has ended
-	requirePending(t, first, "DiscoveryRequestFor")
+	h, ok := s.multicastHandler.Load(token.Hash())
+	require.True(t, ok)
+	require.Eventually(t, h.isClosed, time.Second, time.Millisecond) // the first discovery has ended
+	requirePending(t, first)
 
-	err := s.DiscoveryRequestFor(newDiscoveryRequest(context.Background(), t, token), 100*time.Millisecond, peer.addr(), func(*client.Conn, *pool.Message) {})
+	err := s.DiscoveryRequest(newEndingDiscoveryRequest(t, token), peer.addr(), func(*client.Conn, *pool.Message) {})
 	require.ErrorIs(t, err, pkgErrors.ErrKeyAlreadyExists)
 
 	receiver.release()
 	require.NoError(t, requireReturned(t, first))
-	require.NoError(t, s.DiscoveryRequestFor(newDiscoveryRequest(context.Background(), t, token), 100*time.Millisecond, peer.addr(), func(*client.Conn, *pool.Message) {}))
+	require.NoError(t, s.DiscoveryRequest(newEndingDiscoveryRequest(t, token), peer.addr(), func(*client.Conn, *pool.Message) {}))
 }
 
-// When the server stops while receiverFunc runs, DiscoveryRequestFor still
+// When the server stops while receiverFunc runs, DiscoveryRequest still
 // returns only after receiverFunc has returned.
-func TestDiscoveryRequestForWaitsForCallbacksOnServerStop(t *testing.T) {
+func TestDiscoveryRequestWaitsForCallbacksOnServerStop(t *testing.T) {
 	s := serveForDiscovery(t)
 	peer := newDiscoveryPeer(t)
 	receiver := newBlockingReceiver(t)
@@ -234,34 +228,29 @@ func TestDiscoveryRequestForWaitsForCallbacksOnServerStop(t *testing.T) {
 	done := make(chan error, 1)
 	req := newDiscoveryRequest(context.Background(), t, message.Token("stop"))
 	go func() {
-		done <- s.DiscoveryRequestFor(req, time.Minute, peer.addr(), receiver.receive)
+		done <- s.DiscoveryRequest(req, peer.addr(), receiver.receive)
 	}()
 	peer.respond(0x400)
 	requireStarted(t, receiver)
 	go s.Stop()
-	requirePending(t, done, "DiscoveryRequestFor")
+	requirePending(t, done)
 
 	receiver.release()
 	require.Error(t, requireReturned(t, done))
 	require.Equal(t, int32(1), receiver.calls.Load())
 }
 
-func TestDiscoveryForRejectsNonpositiveDuration(t *testing.T) {
-	s := New()
-	require.ErrorIs(t, s.DiscoverFor(context.Background(), 0, "127.0.0.1:5683", "/oic/res", func(*client.Conn, *pool.Message) {}), errInvalidDiscoveryDuration)
-	require.ErrorIs(t, s.DiscoveryRequestFor(newDiscoveryRequest(context.Background(), t, message.Token("d")), -time.Second, "127.0.0.1:5683", func(*client.Conn, *pool.Message) {}), errInvalidDiscoveryDuration)
-}
-
-// DiscoverFor calls receiverFunc for the responses and returns once duration
-// has elapsed.
-func TestDiscoverFor(t *testing.T) {
+// Discover calls receiverFunc for the responses and returns once ctx ends.
+func TestDiscover(t *testing.T) {
 	s := serveForDiscovery(t)
 	peer := newDiscoveryPeer(t)
 	var calls atomic.Int32
 	done := make(chan error, 1)
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
 	start := time.Now()
 	go func() {
-		done <- s.DiscoverFor(context.Background(), 300*time.Millisecond, peer.addr(), "/oic/res", func(*client.Conn, *pool.Message) {
+		done <- s.Discover(ctx, peer.addr(), "/oic/res", func(*client.Conn, *pool.Message) {
 			calls.Add(1)
 		})
 	}()
@@ -271,21 +260,16 @@ func TestDiscoverFor(t *testing.T) {
 	require.Equal(t, int32(1), calls.Load())
 }
 
-// A discovery started before Serve returns when its duration or context ends,
-// rather than waiting for the server to start serving.
-func TestDiscoveryBeforeServeIsBoundedByDurationAndContext(t *testing.T) {
+// A discovery started before Serve returns when its context ends, rather than
+// waiting for the server to start serving.
+func TestDiscoveryBeforeServeIsBoundedByContext(t *testing.T) {
 	s := New()
 	t.Cleanup(s.Stop)
 	receiver := func(*client.Conn, *pool.Message) { t.Error("receiverFunc must not be called") }
 
-	start := time.Now()
-	err := s.DiscoverFor(context.Background(), 50*time.Millisecond, "127.0.0.1:5683", "/oic/res", receiver)
-	require.ErrorIs(t, err, context.DeadlineExceeded)
-	require.Less(t, time.Since(start), 5*time.Second)
-
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
-	err = s.Discover(ctx, "127.0.0.1:5683", "/oic/res", receiver)
+	err := s.Discover(ctx, "127.0.0.1:5683", "/oic/res", receiver)
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 }
 
@@ -309,4 +293,11 @@ func TestMulticastResponseHandlerRejectsAfterListenEnds(t *testing.T) {
 	cancelServer()
 	require.False(t, h.handle(writer, response))
 	require.Equal(t, int32(1), calls.Load())
+}
+
+func TestDiscoveryRejectsNilReceiverFunc(t *testing.T) {
+	s := New()
+	t.Cleanup(s.Stop)
+	require.ErrorIs(t, s.Discover(context.Background(), "127.0.0.1:5683", "/oic/res", nil), errNilReceiverFunc)
+	require.ErrorIs(t, s.DiscoveryRequest(newDiscoveryRequest(context.Background(), t, message.Token("n")), "127.0.0.1:5683", nil), errNilReceiverFunc)
 }

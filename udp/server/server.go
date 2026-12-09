@@ -580,16 +580,8 @@ func (s *Server) waitForPendingCloses() {
 }
 
 func (s *Server) conn() *coapNet.UDPConn {
-	s.listenMutex.Lock()
-	serverStartedChan := s.serverStartedChan
-	s.listenMutex.Unlock()
-	select {
-	case <-serverStartedChan:
-	case <-s.ctx.Done():
-	}
-	s.listenMutex.Lock()
-	defer s.listenMutex.Unlock()
-	return s.listen
+	c, _ := s.connWithin(context.Background())
+	return c
 }
 
 const closeKey = "gocoapCloseConnection"
