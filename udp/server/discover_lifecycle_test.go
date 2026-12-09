@@ -12,6 +12,7 @@ import (
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
 	coapNet "github.com/plgd-dev/go-coap/v3/net"
+	"github.com/plgd-dev/go-coap/v3/net/responsewriter"
 	pkgErrors "github.com/plgd-dev/go-coap/v3/pkg/errors"
 	"github.com/plgd-dev/go-coap/v3/udp/client"
 	"github.com/stretchr/testify/require"
@@ -267,5 +268,45 @@ func TestDiscoverFor(t *testing.T) {
 	peer.respond(0x500)
 	require.NoError(t, requireReturned(t, done))
 	require.GreaterOrEqual(t, time.Since(start), 300*time.Millisecond)
+	require.Equal(t, int32(1), calls.Load())
+}
+
+// A discovery started before Serve returns when its duration or context ends,
+// rather than waiting for the server to start serving.
+func TestDiscoveryBeforeServeIsBoundedByDurationAndContext(t *testing.T) {
+	s := New()
+	t.Cleanup(s.Stop)
+	receiver := func(*client.Conn, *pool.Message) { t.Error("receiverFunc must not be called") }
+
+	start := time.Now()
+	err := s.DiscoverFor(context.Background(), 50*time.Millisecond, "127.0.0.1:5683", "/oic/res", receiver)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.Less(t, time.Since(start), 5*time.Second)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	err = s.Discover(ctx, "127.0.0.1:5683", "/oic/res", receiver)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+}
+
+// A response that arrives after the listen context has ended, but before the
+// deferred cleanup closes the handler, is not passed to receiverFunc.
+func TestMulticastResponseHandlerRejectsAfterListenEnds(t *testing.T) {
+	writer := responsewriter.New[*client.Conn](pool.NewMessage(context.Background()), nil)
+	response := pool.NewMessage(context.Background())
+	var calls atomic.Int32
+	receive := func(*client.Conn, *pool.Message) { calls.Add(1) }
+
+	listen, cancelListen := context.WithCancel(context.Background())
+	server, cancelServer := context.WithCancel(context.Background())
+	defer cancelServer()
+	h := &multicastResponseHandler{receiverFunc: receive, listen: listen, server: server}
+	require.True(t, h.handle(writer, response))
+	cancelListen()
+	require.False(t, h.handle(writer, response))
+
+	h = &multicastResponseHandler{receiverFunc: receive, listen: context.Background(), server: server}
+	cancelServer()
+	require.False(t, h.handle(writer, response))
 	require.Equal(t, int32(1), calls.Load())
 }

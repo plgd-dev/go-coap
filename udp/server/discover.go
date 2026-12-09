@@ -109,9 +109,15 @@ func (s *Server) discoveryRequest(req *pool.Message, address string, receiverFun
 	if len(token) == 0 {
 		return errors.New("invalid token")
 	}
-	c := s.conn()
-	if c == nil {
-		return errors.New("server doesn't serve connection")
+	listen := req.Context()
+	if wait.duration > 0 {
+		var cancel context.CancelFunc
+		listen, cancel = context.WithTimeout(listen, wait.duration)
+		defer cancel()
+	}
+	c, err := s.connWithin(listen)
+	if err != nil {
+		return err
 	}
 	addr, err := net.ResolveUDPAddr(c.Network(), address)
 	if err != nil {
@@ -122,7 +128,7 @@ func (s *Server) discoveryRequest(req *pool.Message, address string, receiverFun
 	if err != nil {
 		return fmt.Errorf("cannot marshal req: %w", err)
 	}
-	handler := &multicastResponseHandler{receiverFunc: receiverFunc}
+	handler := &multicastResponseHandler{receiverFunc: receiverFunc, listen: listen, server: s.ctx}
 	// Claim the token before publishing req, so a colliding discovery cannot
 	// replace or remove the request of the discovery that owns the token.
 	if _, loaded := s.multicastHandler.LoadOrStore(token.Hash(), handler); loaded {
@@ -141,12 +147,6 @@ func (s *Server) discoveryRequest(req *pool.Message, address string, receiverFun
 		_, _ = s.multicastHandler.LoadAndDelete(token.Hash())
 	}()
 
-	listen := req.Context()
-	if wait.duration > 0 {
-		var cancel context.CancelFunc
-		listen, cancel = context.WithTimeout(listen, wait.duration)
-		defer cancel()
-	}
 	writeCtx, cancelWrite := writecontext.New(listen, s.ctx, s.cfg.WriteTimeout)
 	if addr.IP.IsMulticast() {
 		err = c.WriteMulticast(writeCtx, addr, data, opts...)
@@ -166,21 +166,53 @@ func (s *Server) discoveryRequest(req *pool.Message, address string, receiverFun
 	}
 }
 
+// connWithin waits for the server to start serving, as conn does, but returns
+// an error once ctx ends first.
+func (s *Server) connWithin(ctx context.Context) (*coapNet.UDPConn, error) {
+	s.listenMutex.Lock()
+	serverStartedChan := s.serverStartedChan
+	s.listenMutex.Unlock()
+	select {
+	case <-serverStartedChan:
+	case <-s.ctx.Done():
+	case <-ctx.Done():
+		return nil, fmt.Errorf("server doesn't serve connection: %w", ctx.Err())
+	}
+	if c := s.conn(); c != nil {
+		return c, nil
+	}
+	return nil, errors.New("server doesn't serve connection")
+}
+
 // multicastResponseHandler dispatches the responses to one discovery to its
-// receiverFunc until it is closed. Its zero value, with a receiverFunc set, is
-// open.
+// receiverFunc until it is closed or the listen or server context ends. Its
+// zero value, with a receiverFunc set, is open; a nil context never ends.
 type multicastResponseHandler struct {
 	mutex        sync.Mutex
 	closed       bool
 	callbacks    sync.WaitGroup
 	receiverFunc func(cc *client.Conn, resp *pool.Message)
+	listen       context.Context
+	server       context.Context
+}
+
+func (h *multicastResponseHandler) admits() bool {
+	if h.closed {
+		return false
+	}
+	for _, ctx := range []context.Context{h.listen, h.server} {
+		if ctx != nil && ctx.Err() != nil {
+			return false
+		}
+	}
+	return true
 }
 
 // handle calls receiverFunc for r and reports whether the handler took r: a
-// closed handler does not.
+// closed handler, or one whose listen or server context has ended, does not.
 func (h *multicastResponseHandler) handle(w *responsewriter.ResponseWriter[*client.Conn], r *pool.Message) bool {
 	h.mutex.Lock()
-	if h.closed {
+	if !h.admits() {
 		h.mutex.Unlock()
 		return false
 	}

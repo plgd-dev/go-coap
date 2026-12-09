@@ -129,13 +129,21 @@ discovery as a duration and, before they return, wait for `receiverFunc` calls
 in progress, so `receiverFunc` is never called after they return. Their return
 may therefore come later than the duration or the context: `receiverFunc` must
 return promptly, must not wait for the caller and must not take locks the
-caller holds.
+caller holds. All four methods also stop waiting for the server to start
+serving when the context ends or the duration elapses.
 
 ```go
+results := make(chan codes.Code)
+go func() {
+	for code := range results {
+		fmt.Println(code)
+	}
+}()
 err := server.DiscoverFor(ctx, 2*time.Second, "224.0.1.187:5683", "/oic/res",
 	func(cc *client.Conn, resp *pool.Message) {
-		results <- resp.Code() // results is closed after DiscoverFor returns
+		results <- resp.Code() // the reader keeps up, so the send returns
 	})
+close(results) // no receiverFunc call runs after DiscoverFor returns
 ```
 
 ## Protocol diagnostics
