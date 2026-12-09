@@ -2912,6 +2912,11 @@ func (cc *Conn) Done() <-chan struct{} {
 }
 
 func (cc *Conn) checkMidHandlerContainer(now time.Time, maxRetransmit uint32, key int32, value *midElement) {
+	cc.checkMidHandlerInPass(newExpirationClock(now), maxRetransmit, key, value)
+}
+
+func (cc *Conn) checkMidHandlerInPass(clock expirationClock, maxRetransmit uint32, key int32, value *midElement) {
+	now := clock.now
 	if value.IsExpired(now, maxRetransmit) {
 		cc.expireMidHandler(key, value)
 		return
@@ -2919,28 +2924,28 @@ func (cc *Conn) checkMidHandlerContainer(now time.Time, maxRetransmit uint32, ke
 	if !value.Retransmit(now) {
 		return
 	}
-	cc.retransmitMidHandler(now, key, maxRetransmit, value)
+	cc.retransmitMidHandler(clock, key, maxRetransmit, value)
 }
 
-// retransmitMidHandler retransmits value's message at now, the time of the
-// check that found it due. The next timeout counts from the end of the write,
-// on the same clock as the checks: now plus the time the write took, so a
-// write that blocks, such as one waiting for a DTLS write, does not shorten
-// the back-off.
-func (cc *Conn) retransmitMidHandler(now time.Time, key int32, maxRetransmit uint32, value *midElement) {
+// retransmitMidHandler retransmits value's message in the expiration pass of
+// clock. The next timeout counts from the end of the write, on the clock of
+// the pass: the time given to the pass plus the time spent in it up to the
+// end of the write, so a write that blocks, such as one waiting for a DTLS
+// write, does not shorten the back-off of this or a later message of the
+// pass.
+func (cc *Conn) retransmitMidHandler(clock expirationClock, key int32, maxRetransmit uint32, value *midElement) {
 	msg, ok, err := value.GetMessage(cc)
 	if err != nil {
 		cc.reportMidHandlerMessageError(key, value, err)
 		return
 	}
 	if !ok {
-		value.MarkRetransmitted(now)
+		value.MarkRetransmitted(clock.current())
 		return
 	}
 	defer cc.ReleaseMessage(msg)
-	writeStart := time.Now()
 	err = cc.session.WriteMessage(msg)
-	sentAt := now.Add(time.Since(writeStart))
+	sentAt := clock.current()
 	if err == nil {
 		value.MarkRetransmitted(sentAt)
 		return
@@ -3011,19 +3016,28 @@ func (cc *Conn) CheckExpirations(now time.Time) {
 		cc.blockWise.CheckExpirations(now)
 	}
 	maxRetransmit := cc.transmission.maxRetransmit.Load()
-	x := struct {
-		now           time.Time
-		maxRetransmit uint32
-		cc            *Conn
-	}{
-		now:           now,
-		maxRetransmit: maxRetransmit,
-		cc:            cc,
-	}
+	clock := newExpirationClock(now)
 	cc.midHandlerContainer.Range(func(key int32, value *midElement) bool {
-		x.cc.checkMidHandlerContainer(x.now, x.maxRetransmit, key, value)
+		cc.checkMidHandlerInPass(clock, maxRetransmit, key, value)
 		return true
 	})
+}
+
+// expirationClock is the clock of one expiration pass: the time the pass was
+// given, advanced by the wall-clock time spent in the pass, so a write that
+// blocks also delays what the pass does after it.
+type expirationClock struct {
+	now   time.Time
+	start time.Time
+}
+
+func newExpirationClock(now time.Time) expirationClock {
+	return expirationClock{now: now, start: time.Now()}
+}
+
+// current returns the time given to the pass plus the time spent in it.
+func (c expirationClock) current() time.Time {
+	return c.now.Add(time.Since(c.start))
 }
 
 func (cc *Conn) AcquireMessage(ctx context.Context) *pool.Message {

@@ -551,3 +551,55 @@ func TestRetransmissionBackOffCountsFromWriteEnd(t *testing.T) {
 	cc.CheckExpirations(start.Add(8200 * time.Millisecond))
 	require.Equal(t, int32(3), attempts.Load())
 }
+
+// TestRetransmissionBackOffIncludesEarlierBlockedWrites checks that when one
+// expiration pass retransmits two messages and the first write blocks, the
+// back-off of the second one also counts from the end of its own write,
+// which came after the blocked one.
+func TestRetransmissionBackOffIncludesEarlierBlockedWrites(t *testing.T) {
+	if !errTransientSendIsTransient {
+		t.Skip("platform has no transient send errno")
+	}
+	const blocked = 500 * time.Millisecond
+	session := newRecordingSession()
+	defer func() { require.NoError(t, session.Close()) }()
+	cfg := DefaultConfig
+	cfg.Errors = func(error) {}
+	// ACK_TIMEOUT is exactly 2 s, and both messages can be outstanding.
+	cfg.TransmissionAcknowledgeRandomFactor = 1
+	cfg.TransmissionNStart = 2
+	cc := NewConnWithOpts(session, &cfg)
+	var attempts atomic.Int32
+	session.mu.Lock()
+	session.writeErr = os.NewSyscallError("sendmsg", errTransientSend)
+	session.writeErrorHook = func() {
+		// Attempts 1 and 2 are the first transmissions; attempt 3 is the first
+		// write of the expiration pass, whichever message it is.
+		if attempts.Add(1) == 3 {
+			time.Sleep(blocked)
+		}
+	}
+	session.mu.Unlock()
+
+	start := time.Now()
+	for i, mid := range []int32{0x1238, 0x1239} {
+		req := cc.AcquireMessage(context.Background())
+		req.SetType(message.Confirmable)
+		req.SetCode(codes.GET)
+		req.SetMessageID(mid)
+		req.SetToken([]byte{byte('a' + i)})
+		require.NoError(t, req.SetPath("/a"))
+		require.NoError(t, cc.writeMessageAsync(req))
+		cc.ReleaseMessage(req)
+	}
+	require.Equal(t, int32(2), attempts.Load())
+
+	// Both retransmissions are due at 3.5 s. The first write blocks until
+	// 4 s, so both end at about 4 s and the next ones are due at 8 s.
+	cc.CheckExpirations(start.Add(3500 * time.Millisecond))
+	require.Equal(t, int32(4), attempts.Load())
+	cc.CheckExpirations(start.Add(7800 * time.Millisecond))
+	require.Equal(t, int32(4), attempts.Load(), "the back-off must include the earlier blocked write of the pass")
+	cc.CheckExpirations(start.Add(8200 * time.Millisecond))
+	require.Equal(t, int32(6), attempts.Load())
+}
