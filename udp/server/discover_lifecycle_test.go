@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"net"
@@ -10,11 +11,13 @@ import (
 	"time"
 
 	"github.com/plgd-dev/go-coap/v3/message"
+	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
 	coapNet "github.com/plgd-dev/go-coap/v3/net"
 	"github.com/plgd-dev/go-coap/v3/net/responsewriter"
 	pkgErrors "github.com/plgd-dev/go-coap/v3/pkg/errors"
 	"github.com/plgd-dev/go-coap/v3/udp/client"
+	"github.com/plgd-dev/go-coap/v3/udp/coder"
 	"github.com/stretchr/testify/require"
 )
 
@@ -316,4 +319,110 @@ func TestDiscoveryWithEndedContextFails(t *testing.T) {
 		err := s.Discover(ctx, peer.addr(), "/oic/res", func(*client.Conn, *pool.Message) {})
 		require.ErrorIs(t, err, context.Canceled)
 	}
+}
+
+// While an ended discovery waits for receiverFunc, a late response that starts
+// a Block2 transfer does not pair with the discovery's request: the server
+// rejects it with a Reset rather than acknowledging it and requesting the next
+// block.
+func TestEndedDiscoveryStartsNoBlock2Transfer(t *testing.T) {
+	s := serveForDiscovery(t)
+	peer := newDiscoveryPeer(t)
+	receiver := newBlockingReceiver(t)
+	token := message.Token("block2")
+
+	done := make(chan error, 1)
+	req := newEndingDiscoveryRequest(t, token)
+	go func() {
+		done <- s.DiscoveryRequest(req, peer.addr(), receiver.receive)
+	}()
+	server := peer.respond(0x600)
+	requireStarted(t, receiver)
+	h, ok := s.multicastHandler.Load(token.Hash())
+	require.True(t, ok)
+	require.Eventually(t, h.isClosed, time.Second, time.Millisecond)
+
+	// CON 2.05 with Block2 NUM=0, M=1, SZX=2 (64 bytes) and a 64-byte payload.
+	late := newDiscoveryPeer(t)
+	resp := make([]byte, 0, 4+len(token)+4+64)
+	resp = append(resp, 0x40|byte(message.Confirmable)<<4|byte(len(token)), 0x45, 0x06, 0x01)
+	resp = append(resp, token...)
+	resp = append(resp, 0xd1, 23-13, 0x0a, 0xff)
+	resp = append(resp, make([]byte, 64)...)
+	_, err := late.conn.WriteToUDP(resp, server)
+	require.NoError(t, err)
+	reply, _ := late.read()
+	require.Equal(t, []byte{0x70, 0x00, 0x06, 0x01}, reply)
+
+	receiver.release()
+	require.NoError(t, requireReturned(t, done))
+	require.Equal(t, int32(1), receiver.calls.Load())
+}
+
+// block2Response returns a CON 2.05 response carrying block num of a body
+// made of 64-byte blocks, with Block2 SZX=2.
+func block2Response(mid uint16, token message.Token, num byte, more bool, payload []byte) []byte {
+	value := num<<4 | 0x02
+	if more {
+		value |= 0x08
+	}
+	resp := make([]byte, 0, 4+len(token)+4+len(payload))
+	resp = append(resp, 0x40|byte(message.Confirmable)<<4|byte(len(token)), 0x45, byte(mid>>8), byte(mid))
+	resp = append(resp, token...)
+	resp = append(resp, 0xd1, 23-13, value, 0xff)
+	return append(resp, payload...)
+}
+
+// A response that needs a Block2 transfer during a discovery is transferred
+// block by block, and receiverFunc gets the whole body.
+func TestDiscoveryTransfersBlock2Response(t *testing.T) {
+	s := serveForDiscovery(t)
+	peer := newDiscoveryPeer(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	body := make(chan []byte, 1)
+
+	done := make(chan error, 1)
+	req := newDiscoveryRequest(ctx, t, message.Token("bw"))
+	go func() {
+		done <- s.DiscoveryRequest(req, peer.addr(), func(_ *client.Conn, resp *pool.Message) {
+			data, err := resp.ReadBody()
+			if err != nil {
+				data = []byte(err.Error())
+			}
+			body <- data
+			cancel()
+		})
+	}()
+	request, server := peer.read()
+	token := message.Token(request[4 : 4+int(request[0]&0x0f)])
+	first := bytes.Repeat([]byte{'a'}, 64)
+	second := bytes.Repeat([]byte{'b'}, 10)
+	_, err := peer.conn.WriteToUDP(block2Response(0x700, token, 0, true, first), server)
+	require.NoError(t, err)
+
+	// The server acknowledges the first block and requests the next one.
+	var next message.Message
+	for {
+		data, _ := peer.read()
+		next = message.Message{Options: make(message.Options, 0, 16)}
+		_, err = coder.DefaultCoder.Decode(data, &next)
+		require.NoError(t, err)
+		if next.Code == codes.GET {
+			break
+		}
+	}
+	block, err := next.Options.GetUint32(message.Block2)
+	require.NoError(t, err)
+	require.Equal(t, uint32(1), block>>4)
+	_, err = peer.conn.WriteToUDP(block2Response(0x701, next.Token, 1, false, second), server)
+	require.NoError(t, err)
+
+	select {
+	case data := <-body:
+		require.Equal(t, append(first, second...), data)
+	case <-time.After(5 * time.Second):
+		t.Fatal("receiverFunc did not get the response")
+	}
+	require.NoError(t, requireReturned(t, done))
 }

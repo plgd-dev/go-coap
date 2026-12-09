@@ -91,12 +91,13 @@ func (s *Server) DiscoveryRequest(req *pool.Message, address string, receiverFun
 	}
 	s.multicastRequests.Store(token.Hash(), req)
 	defer func() {
-		// No receiverFunc call starts once the handler is closed. A Block2
-		// transfer still in progress may send follow-up requests until req is
-		// removed below; its result is dropped.
+		// No receiverFunc call starts once the handler is closed, and no
+		// Block2 transfer pairs with req once it is removed; a transfer
+		// already in progress is dropped. The handler stays registered until
+		// the calls in progress return, so the token remains claimed.
 		handler.close()
-		handler.wait()
 		s.multicastRequests.Delete(token.Hash())
+		handler.wait()
 		_, _ = s.multicastHandler.LoadAndDelete(token.Hash())
 	}()
 
