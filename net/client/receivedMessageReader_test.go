@@ -526,3 +526,34 @@ func TestReceivedMessageReaderRepeatedStopAndThenWhileHandlersMayBeAdmitted(t *t
 		t.Fatal("f was not called once dispatch drained")
 	}
 }
+
+// A message a loop has taken from the queue but not yet counted as an active
+// handler still keeps the reader from being idle.
+func TestReceivedMessageReaderIdleWhileDequeuing(t *testing.T) {
+	cc := newReceivedMessageReaderTestClient()
+	reader := NewReceivedMessageReader(cc, 1)
+	dequeued := make(chan struct{})
+	proceed := make(chan struct{})
+	reader.afterDequeue = func() {
+		close(dequeued)
+		<-proceed
+	}
+	defer func() {
+		close(cc.resume)
+		reader.StopAndWait()
+	}()
+	require.True(t, reader.Idle())
+
+	require.True(t, reader.Push(context.Background(), new(pool.Message)))
+	<-dequeued
+	// The queue is empty and no handler is counted yet.
+	require.Empty(t, reader.queue)
+	require.Zero(t, reader.private.activeHandlers.Load())
+	require.False(t, reader.Idle())
+
+	close(proceed)
+	<-cc.started
+	require.False(t, reader.Idle())
+	cc.resume <- struct{}{}
+	require.Eventually(t, reader.Idle, time.Second, time.Millisecond)
+}

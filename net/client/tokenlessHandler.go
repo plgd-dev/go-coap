@@ -45,6 +45,14 @@ func (h *TokenlessHandler[H]) Register(handler H) (func(bool), error) {
 	}, nil
 }
 
+// Pending reports whether a tokenless request is registered and waits for its
+// response or cleanup.
+func (h *TokenlessHandler[H]) Pending() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.handler != nil
+}
+
 // Load returns the current handler, optionally consuming it. The registration
 // remains reserved until cleanup determines whether the request completed.
 func (h *TokenlessHandler[H]) Load(remove bool) (H, bool) {

@@ -18,6 +18,9 @@ type ReceivedMessageReaderClient interface {
 type ReceivedMessageReader[C ReceivedMessageReaderClient] struct {
 	queue chan *pool.Message
 	cc    C
+	// afterDequeue, if set, is called by a loop right after it has taken a
+	// message from the queue; tests use it to pause the loop there.
+	afterDequeue func()
 
 	private struct {
 		mutex           sync.Mutex
@@ -30,9 +33,12 @@ type ReceivedMessageReader[C ReceivedMessageReaderClient] struct {
 		running         int // handlers RunHandler is running; guarded by mutex
 		drained         chan struct{}
 		activeHandlers  stdatomic.Int32
-		loops           sync.WaitGroup
-		pushers         sync.WaitGroup
-		handlers        sync.WaitGroup
+		// queued counts messages Push is queuing or has queued that no loop
+		// has yet counted as active handlers or released.
+		queued   stdatomic.Int32
+		loops    sync.WaitGroup
+		pushers  sync.WaitGroup
+		handlers sync.WaitGroup
 	}
 }
 
@@ -52,6 +58,7 @@ func NewReceivedMessageReader[C ReceivedMessageReaderClient](cc C, queueSize int
 			running         int
 			drained         chan struct{}
 			activeHandlers  stdatomic.Int32
+			queued          stdatomic.Int32
 			loops           sync.WaitGroup
 			pushers         sync.WaitGroup
 			handlers        sync.WaitGroup
@@ -69,12 +76,30 @@ func NewReceivedMessageReader[C ReceivedMessageReaderClient](cc C, queueSize int
 }
 
 // Idle reports whether no handler is active and no received message waits to
-// be dispatched. The answer may be stale as soon as it is returned.
+// be dispatched. A message pushed by Push counts from the moment Push is
+// called until its handler has returned or it has been released; one sent on
+// C directly counts only while it is in the queue. The answer may be stale as
+// soon as it is returned.
 func (r *ReceivedMessageReader[C]) Idle() bool {
-	return r.private.activeHandlers.Load() == 0 && len(r.queue) == 0
+	// A loop counts a message as an active handler before it stops counting it
+	// as queued, so a message in between is never missed; check the counters
+	// in the opposite order.
+	return r.private.queued.Load() <= 0 && r.private.activeHandlers.Load() == 0 && len(r.queue) == 0
 }
 
-// C returns the channel to push received messages to.
+// dequeued stops counting a message taken from the queue as queued, unless
+// none is counted, as happens for messages sent on C directly.
+func (r *ReceivedMessageReader[C]) dequeued() {
+	for {
+		n := r.private.queued.Load()
+		if n <= 0 || r.private.queued.CompareAndSwap(n, n-1) {
+			return
+		}
+	}
+}
+
+// C returns the channel to push received messages to. Prefer Push: Idle sees a
+// message sent here only while it is in the queue.
 func (r *ReceivedMessageReader[C]) C() chan<- *pool.Message {
 	return r.queue
 }
@@ -99,6 +124,7 @@ func (r *ReceivedMessageReader[C]) Push(ctx context.Context, req *pool.Message) 
 		return false
 	}
 	r.private.pushers.Add(1)
+	r.private.queued.Add(1)
 	r.private.mutex.Unlock()
 	defer r.private.pushers.Done()
 
@@ -106,12 +132,11 @@ func (r *ReceivedMessageReader[C]) Push(ctx context.Context, req *pool.Message) 
 	case r.queue <- req:
 		return true
 	case <-r.private.stopping:
-		return false
 	case <-ctx.Done():
-		return false
 	case <-r.cc.Done():
-		return false
 	}
+	r.private.queued.Add(-1)
+	return false
 }
 
 // The loop function continuously listens to messages. IT can be replaced with a new one by calling the TryToReplaceLoop function,
@@ -136,9 +161,13 @@ func (r *ReceivedMessageReader[C]) loop(loopDone chan struct{}, readingMessages 
 			return
 		// process received message until the queue is empty
 		case req := <-r.queue:
+			if r.afterDequeue != nil {
+				r.afterDequeue()
+			}
 			// Count the handler before checking stopping, so stop observes either
 			// the active handler or a loop that will not start one.
 			r.private.activeHandlers.Add(1)
+			r.dequeued()
 			select {
 			case <-r.private.stopping:
 				r.private.activeHandlers.Add(-1)
@@ -262,6 +291,7 @@ func (r *ReceivedMessageReader[C]) drain() {
 	for {
 		select {
 		case req := <-r.queue:
+			r.dequeued()
 			r.cc.ReleaseMessage(req)
 		default:
 			return

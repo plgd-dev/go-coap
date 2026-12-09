@@ -260,56 +260,51 @@ func (s *Server) sendReset(l *coapNet.UDPConn, raddr *net.UDPAddr, cm *coapNet.C
 // coapVersion is the only CoAP version (RFC 7252 §3).
 const coapVersion = 1
 
-// handledWithoutConn handles a datagram from a peer that has no connection
-// and reports whether it did. Such a connection would have no exchange in
-// flight, so only a Confirmable or Non-confirmable request can start anything
-// on it: any other message, an ACK or RST carrying a request code included, is
-// handled here, and no connection, which would hold a MaxConnections slot, is
-// created for it. A message of an unknown CoAP version is ignored (RFC 7252
-// §3); a Confirmable message that is not a request (a CoAP ping or a response
-// nothing waits for) is rejected with a Reset, and other non-requests are
-// ignored (RFC 7252 §4.2, §4.3). A response that may answer a multicast
-// request of the server is left to the connection, which passes it to the
-// multicast handler. Datagrams too short for a header are left to the
-// connection, which reports them as malformed.
-func (s *Server) handledWithoutConn(l *coapNet.UDPConn, raddr, laddr *net.UDPAddr, cm *coapNet.ControlMessage, datagram []byte) bool {
+// datagramAdmission reports whether a datagram may create a connection for a
+// peer that has none, and whether it is to be ignored whatever connection the
+// peer has. A new connection has no exchange in flight, so only a Confirmable
+// or Non-confirmable request can start anything on it; an ACK or RST, even one
+// carrying a request code, and a response nothing waits for cannot. A response
+// that may answer a multicast request of the server is the exception: it goes
+// to a connection, which passes it to the multicast handler. A message of an
+// unknown CoAP version is ignored (RFC 7252 §3). A datagram too short for a
+// header creates no connection; an existing connection reports it as
+// malformed.
+func (s *Server) datagramAdmission(datagram []byte) (create, ignore bool) {
 	const headerLen = 4
 	if len(datagram) < headerLen {
-		return false
+		return false, false
 	}
 	if datagram[0]>>6 != coapVersion {
-		return true
+		return false, true
 	}
 	code := codes.Code(datagram[1])
 	typ := message.Type((datagram[0] >> 4) & 0x03)
 	if code != codes.Empty && code < 32 && (typ == message.Confirmable || typ == message.NonConfirmable) {
-		// A request (class 0 with a nonzero detail). One carried by an ACK or
-		// RST can start nothing on a new connection.
-		return false
-	}
-	if s.hasConn(raddr, laddr) {
-		return false
+		// A request: class 0 with a nonzero detail.
+		return true, false
 	}
 	if code >= 64 {
 		tkl := int(datagram[0] & 0x0f)
 		if tkl <= message.MaxTokenSize && len(datagram) >= headerLen+tkl {
 			if _, ok := s.multicastHandler.Load(message.Token(datagram[headerLen : headerLen+tkl]).Hash()); ok {
-				return false
+				return true, false
 			}
 		}
 	}
-	if typ == message.Confirmable {
-		s.sendReset(l, raddr, cm, int32(binary.BigEndian.Uint16(datagram[2:4])), "confirmable non-request from a peer without a connection")
-	}
-	return true
+	return false, false
 }
 
-// hasConn reports whether the peer at raddr, reached through laddr, has a
-// connection.
-func (s *Server) hasConn(raddr, laddr *net.UDPAddr) bool {
-	s.connsMutex.Lock()
-	defer s.connsMutex.Unlock()
-	return s.findConn(getConnKey(raddr, laddr), raddr, laddr) != nil
+// handleWithoutConn handles a datagram that created no connection for a peer
+// without one, so takes no MaxConnections slot: a Confirmable message (a CoAP
+// ping or a response nothing waits for) is rejected with a Reset, others are
+// ignored (RFC 7252 §4.2, §4.3), as is a datagram too short for a header.
+func (s *Server) handleWithoutConn(l *coapNet.UDPConn, raddr *net.UDPAddr, cm *coapNet.ControlMessage, datagram []byte) {
+	const headerLen = 4
+	if len(datagram) < headerLen || message.Type((datagram[0]>>4)&0x03) != message.Confirmable {
+		return
+	}
+	s.sendReset(l, raddr, cm, int32(binary.BigEndian.Uint16(datagram[2:4])), "confirmable non-request from a peer without a connection")
 }
 
 func isUnknownVersionError(err error) bool {
@@ -427,12 +422,17 @@ func (s *Server) Serve(l *coapNet.UDPConn) error {
 			return err
 		}
 
-		if s.handledWithoutConn(l, packet.raddr, laddr, packet.cm, packet.buf) {
+		create, ignore := s.datagramAdmission(packet.buf)
+		if ignore {
 			continue
 		}
-		cc, created, err := s.getConn(l, packet.raddr, laddr, true)
+		cc, created, err := s.lookupConn(l, packet.raddr, laddr, connLookup{create: create, received: true}, true)
 		if err != nil {
 			s.reportGetConnError(packet.raddr, err)
+			continue
+		}
+		if cc == nil {
+			s.handleWithoutConn(l, packet.raddr, packet.cm, packet.buf)
 			continue
 		}
 		err = cc.Process(packet.cm, packet.buf)
@@ -827,6 +827,19 @@ func (s *Server) blockWiseFactory() func(*client.Conn) *blockwise.BlockWise[*cli
 	}
 }
 
+// endpointMessageIDAdmissionErr returns the error acquireEndpointMessageID
+// would return for endpoint, without acquiring anything. Caller holds
+// connsMutex.
+func (s *Server) endpointMessageIDAdmissionErr(endpoint string, now time.Time) error {
+	if err := s.validateEndpointMessageIDCache(); err != nil {
+		return err
+	}
+	if s.cfg.EndpointMessageIDCache.OverflowMode == EndpointMessageIDFailClosed && !s.messageIDs.admits(endpoint, now) {
+		return fmt.Errorf("cannot track endpoint %s: %w", endpoint, ErrEndpointMessageIDsFull)
+	}
+	return nil
+}
+
 // Caller holds connsMutex.
 func (s *Server) acquireEndpointMessageID(endpoint string) (*atomic.Uint32, bool, bool, error) {
 	if err := s.validateEndpointMessageIDCache(); err != nil {
@@ -852,6 +865,10 @@ func (s *Server) acquireEndpointMessageID(endpoint string) (*atomic.Uint32, bool
 }
 
 func (s *Server) getOrCreateConn(udpConn *coapNet.UDPConn, raddr, laddr *net.UDPAddr) (cc *client.Conn, created bool, err error) {
+	return s.lookupOrCreateConn(udpConn, raddr, laddr, connLookup{create: true, received: true})
+}
+
+func (s *Server) lookupOrCreateConn(udpConn *coapNet.UDPConn, raddr, laddr *net.UDPAddr, lookup connLookup) (cc *client.Conn, created bool, err error) {
 	s.connsMutex.Lock()
 	warnOverflow := false
 	var evicted *connCloser
@@ -870,8 +887,13 @@ func (s *Server) getOrCreateConn(udpConn *coapNet.UDPConn, raddr, laddr *net.UDP
 
 	now := time.Now()
 	if cc != nil {
-		s.touchConnLocked(cc, now)
+		if lookup.received {
+			s.touchConnLocked(cc, now)
+		}
 		return cc, false, nil
+	}
+	if !lookup.create {
+		return nil, false, nil
 	}
 	// Checked under connsMutex, which detachSessions holds while it detaches the
 	// connections: a connection is either in that snapshot or never created.
@@ -887,6 +909,11 @@ func (s *Server) getOrCreateConn(udpConn *coapNet.UDPConn, raddr, laddr *net.UDP
 	// Closed connections leave s.conns as soon as their close starts; those
 	// still closing are bounded by the closing-connection limits instead.
 	if s.cfg.MaxConnections != 0 && uint64(len(s.conns)) >= uint64(s.cfg.MaxConnections) {
+		// Evict only once nothing else can refuse the new connection, so a
+		// refused peer does not cost an idle one its connection.
+		if midErr := s.endpointMessageIDAdmissionErr(endpoint, now); midErr != nil {
+			return nil, false, midErr
+		}
 		evicted = s.evictIdleConnLocked(now)
 		if evicted == nil {
 			return nil, false, ErrMaxConnectionsReached
@@ -1055,15 +1082,20 @@ func (s *Server) touchConnLocked(cc *client.Conn, now time.Time) {
 	s.evictionOrder.MoveToFront(e)
 }
 
-// evictIdleConnLocked starts closing the connection that has received a
-// datagram least recently, if it has neither received nor sent anything for
-// EvictIdleConnectionsAfter and has no work in flight (see client.Conn.Idle),
-// to make room for a new one. It inspects at most maxEvictionCandidates
-// connections and returns the evicted connection's closer, whose complete the
-// caller runs once it has released connsMutex, or nil. Caller holds connsMutex.
+// evictIdleConnLocked starts closing a connection that has neither received
+// nor sent a datagram for EvictIdleConnectionsAfter and has no work in flight
+// (see client.Conn.Idle), to make room for a new one, and returns its closer,
+// whose complete the caller runs once it has released connsMutex, or nil. It
+// inspects at most maxEvictionCandidates connections from the back of
+// evictionOrder, where a connection moves to the front when it receives a
+// datagram; one that cannot be evicted moves to the front as well, so the next
+// admission inspects others, and the order is only roughly that of the last
+// received datagram. It evicts nothing while the closing connections are at
+// their server-wide limit, which the evicted one would exceed. Caller holds
+// connsMutex.
 func (s *Server) evictIdleConnLocked(now time.Time) *connCloser {
 	minIdle := s.cfg.EvictIdleConnectionsAfter
-	if minIdle <= 0 {
+	if minIdle <= 0 || s.closingTotal >= s.maxClosingConns {
 		return nil
 	}
 	for range maxEvictionCandidates {
@@ -1075,13 +1107,7 @@ func (s *Server) evictIdleConnLocked(now time.Time) *connCloser {
 		if !ok {
 			return nil
 		}
-		if now.Sub(c.lastReceived) < minIdle {
-			// The connections not moved to the front for being busy have all
-			// received a datagram more recently.
-			return nil
-		}
-		if now.Sub(c.session.lastWriteTime()) < minIdle || !c.cc.Idle() {
-			// Busy: look at it again only after the others.
+		if now.Sub(c.lastReceived) < minIdle || now.Sub(c.session.lastWriteTime()) < minIdle || !c.cc.Idle() {
 			s.evictionOrder.MoveToFront(e)
 			continue
 		}
@@ -1127,7 +1153,25 @@ func (s *Server) onConnClose(key, endpoint string, tracked bool, cc *client.Conn
 	}
 }
 
-func (s *Server) getConn(l *coapNet.UDPConn, raddr *net.UDPAddr, laddr *net.UDPAddr, firstTime bool) (*client.Conn, bool, error) {
+// connLookup says what a connection lookup may do.
+type connLookup struct {
+	// create allows creating a connection for a peer that has none; without it
+	// the lookup returns no connection then.
+	create bool
+	// received records the lookup as a datagram received from the peer, which
+	// keeps its connection from being evicted.
+	received bool
+}
+
+// getConn gets or creates the connection of a peer that sent a datagram.
+func (s *Server) getConn(l *coapNet.UDPConn, raddr *net.UDPAddr, laddr *net.UDPAddr) (*client.Conn, bool, error) {
+	return s.lookupConn(l, raddr, laddr, connLookup{create: true, received: true}, true)
+}
+
+// lookupConn gets the connection of the peer at raddr, reached through laddr,
+// or creates one if lookup allows it; if it does not, it returns no connection
+// and no error for a peer without one.
+func (s *Server) lookupConn(l *coapNet.UDPConn, raddr *net.UDPAddr, laddr *net.UDPAddr, lookup connLookup, firstTime bool) (*client.Conn, bool, error) {
 	if raddr == nil {
 		return nil, false, errors.New("invalid remote address")
 	}
@@ -1139,8 +1183,8 @@ func (s *Server) getConn(l *coapNet.UDPConn, raddr *net.UDPAddr, laddr *net.UDPA
 		}
 	}
 
-	cc, created, err := s.getOrCreateConn(l, raddr, laddr)
-	if err != nil {
+	cc, created, err := s.lookupOrCreateConn(l, raddr, laddr, lookup)
+	if err != nil || cc == nil {
 		return nil, false, err
 	}
 	if created {
@@ -1163,7 +1207,7 @@ func (s *Server) getConn(l *coapNet.UDPConn, raddr *net.UDPAddr, laddr *net.UDPA
 			closeFn()
 		}
 		if firstTime {
-			return s.getConn(l, raddr, laddr, false)
+			return s.lookupConn(l, raddr, laddr, lookup, false)
 		}
 		return nil, false, errors.New("connection is closed")
 	}
@@ -1191,6 +1235,8 @@ func (s *Server) NewConn(addr *net.UDPAddr, laddr ...*net.UDPAddr) (*client.Conn
 		// server is not started/stopped
 		return nil, errors.New("server is not running")
 	}
-	cc, _, err := s.getConn(l, addr, localAddr, true)
+	// NewConn receives nothing from the peer, so it does not keep an existing
+	// connection from being evicted.
+	cc, _, err := s.lookupConn(l, addr, localAddr, connLookup{create: true}, true)
 	return cc, err
 }

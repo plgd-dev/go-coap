@@ -76,7 +76,7 @@ func TestEndpointMessageIDRetentionStartsAfterCloseDrains(t *testing.T) {
 	require.NoError(t, err)
 	defer listener.Close()
 	remote := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 12345}
-	cc, created, err := s.getConn(listener, remote, listener.LocalAddr().(*net.UDPAddr), true)
+	cc, created, err := s.getConn(listener, remote, listener.LocalAddr().(*net.UDPAddr))
 	require.NoError(t, err)
 	require.True(t, created)
 	session := cc.Session().(*Session)
@@ -223,7 +223,7 @@ func TestActiveEndpointMessageIDsSurviveCapacityPressure(t *testing.T) {
 	last := first.GetMessageID()
 	for i := 0; i < int(DefaultMaxEndpointMessageIDs)+1; i++ {
 		other := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 2), Port: 10000 + i}
-		cc, otherCreated, getErr := s.getConn(listener, other, local1, true)
+		cc, otherCreated, getErr := s.getConn(listener, other, local1)
 		if i >= int(DefaultMaxEndpointMessageIDs)-1 {
 			require.ErrorIs(t, getErr, ErrEndpointMessageIDsFull)
 			require.Nil(t, cc)
@@ -239,7 +239,7 @@ func TestActiveEndpointMessageIDsSurviveCapacityPressure(t *testing.T) {
 	require.True(t, created)
 	require.Equal(t, (last+1)&0xffff, second.GetMessageID())
 	<-getClose(first)()
-	_, _, err = s.getConn(listener, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 3), Port: 12345}, local1, true)
+	_, _, err = s.getConn(listener, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 3), Port: 12345}, local1)
 	require.ErrorIs(t, err, ErrEndpointMessageIDsFull)
 	require.Equal(t, (last+2)&0xffff, second.GetMessageID())
 	<-getClose(second)()
@@ -254,14 +254,14 @@ func TestServerEndpointCapacityReleasedAfterLifetime(t *testing.T) {
 	local := listener.LocalAddr().(*net.UDPAddr)
 	first := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 12345}
 	second := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 12346}
-	cc, created, err := s.getConn(listener, first, local, true)
+	cc, created, err := s.getConn(listener, first, local)
 	require.NoError(t, err)
 	require.True(t, created)
 	last := cc.GetMessageID()
 	<-getClose(cc)()
-	_, _, err = s.getConn(listener, second, local, true)
+	_, _, err = s.getConn(listener, second, local)
 	require.ErrorIs(t, err, ErrEndpointMessageIDsFull)
-	reconnected, created, err := s.getConn(listener, first, local, true)
+	reconnected, created, err := s.getConn(listener, first, local)
 	require.NoError(t, err)
 	require.True(t, created)
 	require.Equal(t, (last+1)&0xffff, reconnected.GetMessageID())
@@ -269,7 +269,7 @@ func TestServerEndpointCapacityReleasedAfterLifetime(t *testing.T) {
 	s.connsMutex.Lock()
 	s.messageIDs.entries[first.String()].expires = time.Now().Add(-time.Second)
 	s.connsMutex.Unlock()
-	cc, created, err = s.getConn(listener, second, local, true)
+	cc, created, err = s.getConn(listener, second, local)
 	require.NoError(t, err)
 	require.True(t, created)
 	<-getClose(cc)()
@@ -323,18 +323,18 @@ func TestServerFailOpenPreservesAvailability(t *testing.T) {
 	local := listener.LocalAddr().(*net.UDPAddr)
 	first := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 12345}
 	second := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 12346}
-	cached, created, err := s.getConn(listener, first, local, true)
+	cached, created, err := s.getConn(listener, first, local)
 	require.NoError(t, err)
 	require.True(t, created)
 	last := cached.GetMessageID()
-	overflow, created, err := s.getConn(listener, second, local, true)
+	overflow, created, err := s.getConn(listener, second, local)
 	require.NoError(t, err)
 	require.True(t, created)
 	require.Len(t, warnings, 1)
 	require.ErrorIs(t, warnings[0], ErrEndpointMessageIDsFull)
 	require.Len(t, s.messageIDs.entries, 1)
 	otherLocal := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 2), Port: local.Port}
-	overflow2, created, err := s.getConn(listener, second, otherLocal, true)
+	overflow2, created, err := s.getConn(listener, second, otherLocal)
 	require.NoError(t, err)
 	require.True(t, created)
 	require.Len(t, warnings, 1)
@@ -343,12 +343,12 @@ func TestServerFailOpenPreservesAvailability(t *testing.T) {
 	s.connsMutex.Lock()
 	s.messageIDs.entries[first.String()].expires = time.Now().Add(-time.Second)
 	s.connsMutex.Unlock()
-	tracked, created, err := s.getConn(listener, second, local, true)
+	tracked, created, err := s.getConn(listener, second, local)
 	require.NoError(t, err)
 	require.False(t, created)
 	require.Same(t, overflow, tracked)
 	thirdLocal := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 3), Port: local.Port}
-	tracked, created, err = s.getConn(listener, second, thirdLocal, true)
+	tracked, created, err = s.getConn(listener, second, thirdLocal)
 	require.NoError(t, err)
 	require.True(t, created)
 	require.Equal(t, 1, s.messageIDs.entries[second.String()].users)
@@ -444,7 +444,7 @@ func TestInvalidEndpointMessageIDOverflowMode(t *testing.T) {
 	require.NoError(t, err)
 	defer listener.Close()
 	require.ErrorContains(t, s.Serve(listener), "invalid endpoint message ID overflow mode")
-	_, _, err = s.getConn(listener, listener.LocalAddr().(*net.UDPAddr), listener.LocalAddr().(*net.UDPAddr), true)
+	_, _, err = s.getConn(listener, listener.LocalAddr().(*net.UDPAddr), listener.LocalAddr().(*net.UDPAddr))
 	require.ErrorContains(t, err, "invalid endpoint message ID overflow mode")
 }
 
@@ -465,7 +465,7 @@ func TestInvalidEndpointMessageIDCacheConfig(t *testing.T) {
 			defer listener.Close()
 			require.ErrorContains(t, s.Serve(listener), tc.err)
 			addr := listener.LocalAddr().(*net.UDPAddr)
-			_, _, err = s.getConn(listener, addr, addr, true)
+			_, _, err = s.getConn(listener, addr, addr)
 			require.ErrorContains(t, err, tc.err)
 		})
 	}

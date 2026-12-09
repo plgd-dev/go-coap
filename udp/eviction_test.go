@@ -77,3 +77,64 @@ func TestServeDoesNotEvictConnectionWithActiveHandler(t *testing.T) {
 		return get(second, "/a", 300*time.Millisecond) == nil
 	}, 5*time.Second, 10*time.Millisecond)
 }
+
+// A connection waiting for the response to a Non-confirmable request, or
+// observing a resource, has work in flight, so it is not idle.
+func TestConnIdleSeesRequestsAndObservations(t *testing.T) {
+	l, err := coapNet.NewListenUDP("udp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer l.Close()
+	releaseSlow := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseSlow) }) }
+	defer release()
+	s := udp.NewServer(options.WithHandlerFunc(func(w *responsewriter.ResponseWriter[*client.Conn], r *pool.Message) {
+		path, _ := r.Path()
+		switch path {
+		case "/slow":
+			<-releaseSlow
+			_ = w.SetResponse(codes.Content, message.TextPlain, nil)
+		case "/obs":
+			if obs, obsErr := r.Observe(); obsErr == nil && obs == 0 {
+				_ = w.SetResponse(codes.Content, message.TextPlain, nil, message.Option{ID: message.Observe, Value: []byte{2}})
+				return
+			}
+			_ = w.SetResponse(codes.Content, message.TextPlain, nil)
+		}
+	}))
+	served := make(chan error, 1)
+	go func() { served <- s.Serve(l) }()
+	defer func() {
+		s.Stop()
+		require.NoError(t, <-served)
+	}()
+	cc, err := udp.Dial(l.LocalAddr().String())
+	require.NoError(t, err)
+	defer cc.Close()
+	require.True(t, cc.Idle())
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	req, err := cc.NewGetRequest(ctx, "/slow")
+	require.NoError(t, err)
+	req.SetType(message.NonConfirmable)
+	done := make(chan error, 1)
+	go func() {
+		resp, doErr := cc.Do(req)
+		if resp != nil {
+			cc.ReleaseMessage(resp)
+		}
+		done <- doErr
+	}()
+	require.Eventually(t, func() bool { return !cc.Idle() }, time.Second, time.Millisecond)
+	release()
+	require.NoError(t, <-done)
+	require.Eventually(t, cc.Idle, time.Second, time.Millisecond)
+
+	obs, err := cc.Observe(ctx, "/obs", func(*pool.Message) {})
+	require.NoError(t, err)
+	require.Eventually(t, func() bool { return !cc.Idle() }, time.Second, time.Millisecond)
+	require.Never(t, cc.Idle, 100*time.Millisecond, 10*time.Millisecond)
+	require.NoError(t, obs.Cancel(ctx))
+	require.Eventually(t, cc.Idle, time.Second, time.Millisecond)
+}

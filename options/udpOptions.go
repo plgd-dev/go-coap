@@ -111,7 +111,7 @@ func (o EvictIdleConnectionsOpt) UDPServerApply(cfg *udpServer.Config) {
 // WithEvictIdleConnectionsAfter lets a UDP server at its connection limit (see
 // WithMaxConnections) admit a new peer by evicting the connection that has
 // received a datagram least recently, if it has neither received nor sent one
-// for the given time (default: 5s) and has no work in flight. Nonpositive
+// for the given time (default: 45s) and has no work in flight. Nonpositive
 // values disable eviction, so a full server refuses new peers. See
 // udpServer.Config.EvictIdleConnectionsAfter.
 func WithEvictIdleConnectionsAfter(after time.Duration) EvictIdleConnectionsOpt {

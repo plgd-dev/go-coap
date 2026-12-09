@@ -86,24 +86,24 @@ func TestServerMaxConnections(t *testing.T) {
 	local := listener.LocalAddr().(*net.UDPAddr)
 
 	firstAddr := testPeerAddr(2)
-	first, created, err := s.getConn(listener, firstAddr, local, true)
+	first, created, err := s.getConn(listener, firstAddr, local)
 	require.NoError(t, err)
 	require.True(t, created)
 
-	reused, created, err := s.getConn(listener, firstAddr, local, true)
+	reused, created, err := s.getConn(listener, firstAddr, local)
 	require.NoError(t, err)
 	require.False(t, created)
 	require.Same(t, first, reused)
 
 	secondAddr := testPeerAddr(3)
-	rejected, created, err := s.getConn(listener, secondAddr, local, true)
+	rejected, created, err := s.getConn(listener, secondAddr, local)
 	require.ErrorIs(t, err, ErrMaxConnectionsReached)
 	require.False(t, created)
 	require.Nil(t, rejected)
 	require.Equal(t, 1, connCount(s))
 
 	getClose(first)()
-	second, created, err := s.getConn(listener, secondAddr, local, true)
+	second, created, err := s.getConn(listener, secondAddr, local)
 	require.NoError(t, err)
 	require.True(t, created)
 	require.NotNil(t, second)
@@ -114,7 +114,7 @@ func TestServerMaxConnections(t *testing.T) {
 	require.NoError(t, second.Close())
 	thirdAddr := testPeerAddr(4)
 	require.Eventually(t, func() bool {
-		third, created, err := s.getConn(listener, thirdAddr, local, true)
+		third, created, err := s.getConn(listener, thirdAddr, local)
 		return err == nil && created && third != nil
 	}, time.Second, time.Millisecond)
 	require.Equal(t, 1, connCount(s))
@@ -139,7 +139,7 @@ func TestServerZeroMaxConnectionsDisablesLimit(t *testing.T) {
 	local := listener.LocalAddr().(*net.UDPAddr)
 	const peers = int(DefaultMaxConnections) + 1
 	for i := range peers {
-		_, created, err := s.getConn(listener, testPeerAddr(i), local, true)
+		_, created, err := s.getConn(listener, testPeerAddr(i), local)
 		require.NoError(t, err)
 		require.True(t, created)
 	}
@@ -172,7 +172,7 @@ func TestServerMaxConnectionsConcurrentAdmission(t *testing.T) {
 	}()
 	// A held connection takes the only slot, so every worker's first attempt
 	// is refused whatever the schedule; the race starts once it is released.
-	holder, created, err := s.getConn(listener, testPeerAddr(0xffff), local, true)
+	holder, created, err := s.getConn(listener, testPeerAddr(0xffff), local)
 	require.NoError(t, err)
 	require.True(t, created)
 	release := make(chan struct{})
@@ -182,13 +182,13 @@ func TestServerMaxConnectionsConcurrentAdmission(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			_, _, firstErr := s.getConn(listener, testPeerAddr(w*rounds+1), local, true)
+			_, _, firstErr := s.getConn(listener, testPeerAddr(w*rounds+1), local)
 			assert.ErrorIs(t, firstErr, ErrMaxConnectionsReached)
 			refused.Add(1)
 			firstRefused.Done()
 			<-release
 			for r := 1; r < rounds; r++ {
-				cc, created, err := s.getConn(listener, testPeerAddr(w*rounds+r+1), local, true)
+				cc, created, err := s.getConn(listener, testPeerAddr(w*rounds+r+1), local)
 				if err != nil {
 					refused.Add(1)
 					continue
@@ -232,7 +232,7 @@ func TestServerMaxConnectionsCloseAdmissionRace(t *testing.T) {
 			for r := range rounds {
 				// Two workers share each peer, so a peer is closed by one while
 				// the other one looks it up or replaces it.
-				cc, _, err := s.getConn(listener, testPeerAddr(w/2*rounds+r+1), local, true)
+				cc, _, err := s.getConn(listener, testPeerAddr(w/2*rounds+r+1), local)
 				if err != nil {
 					continue
 				}
@@ -267,7 +267,7 @@ func TestServerMaxConnectionsAndClosingLimitAreSeparate(t *testing.T) {
 	peer := 0
 	create := func() (*client.Conn, error) {
 		peer++
-		cc, _, err := s.getConn(listener, testPeerAddr(peer), local, true)
+		cc, _, err := s.getConn(listener, testPeerAddr(peer), local)
 		return cc, err
 	}
 
@@ -296,18 +296,18 @@ func TestServerMaxConnectionsWithPendingCloses(t *testing.T) {
 	s, listener := newMaxConnectionsServer(t, limit)
 	local := listener.LocalAddr().(*net.UDPAddr)
 	for i := range limit {
-		cc, _, err := s.getConn(listener, testPeerAddr(i+1), local, true)
+		cc, _, err := s.getConn(listener, testPeerAddr(i+1), local)
 		require.NoError(t, err)
 		started, _ := blockingOnClose(t, cc)
 		getClose(cc)()
 		waitStarted(t, started)
 	}
 	for i := range limit {
-		_, created, err := s.getConn(listener, testPeerAddr(limit+i+1), local, true)
+		_, created, err := s.getConn(listener, testPeerAddr(limit+i+1), local)
 		require.NoError(t, err)
 		require.True(t, created)
 	}
-	_, _, err := s.getConn(listener, testPeerAddr(2*limit+1), local, true)
+	_, _, err := s.getConn(listener, testPeerAddr(2*limit+1), local)
 	require.ErrorIs(t, err, ErrMaxConnectionsReached)
 	require.Equal(t, limit, connCount(s))
 	require.Equal(t, limit, closingTotal(s))
@@ -328,25 +328,25 @@ func TestServerMaxConnectionsCountsConnectionsPerLocalAddress(t *testing.T) {
 	local := func(ip byte) *net.UDPAddr { return &net.UDPAddr{IP: net.IPv4(127, 0, 0, ip), Port: port} }
 	remote := testPeerAddr(9)
 
-	first, created, err := s.getConn(listener, remote, local(1), true)
+	first, created, err := s.getConn(listener, remote, local(1))
 	require.NoError(t, err)
 	require.True(t, created)
-	second, created, err := s.getConn(listener, remote, local(2), true)
+	second, created, err := s.getConn(listener, remote, local(2))
 	require.NoError(t, err)
 	require.True(t, created)
 	require.NotSame(t, first, second)
 	require.Equal(t, 2, openPeerCount(s, remote))
 
 	// Both slots are taken by the one peer.
-	_, _, err = s.getConn(listener, remote, local(3), true)
+	_, _, err = s.getConn(listener, remote, local(3))
 	require.ErrorIs(t, err, ErrMaxConnectionsReached)
-	_, _, err = s.getConn(listener, testPeerAddr(10), local(1), true)
+	_, _, err = s.getConn(listener, testPeerAddr(10), local(1))
 	require.ErrorIs(t, err, ErrMaxConnectionsReached)
 
 	// Closing one frees one slot and moves one count to closing.
 	<-getClose(first)()
 	require.Equal(t, 1, openPeerCount(s, remote))
-	_, created, err = s.getConn(listener, testPeerAddr(10), local(1), true)
+	_, created, err = s.getConn(listener, testPeerAddr(10), local(1))
 	require.NoError(t, err)
 	require.True(t, created)
 	require.NoError(t, connInvariantsErr(s, 2))

@@ -65,11 +65,14 @@ func DeferInactivityWhileConfirmableMessagesPending(monitor InactivityMonitor) I
 	return pendingConfirmableInactivityMonitor{InactivityMonitor: monitor}
 }
 
-// Idle reports whether the connection has no active handler, no received
-// message waiting to be dispatched and no confirmable message waiting for its
-// acknowledgement. The answer may be stale as soon as it is returned.
+// Idle reports whether the connection has no work in flight: no active
+// handler, no received message waiting to be dispatched, no confirmable
+// message waiting for its acknowledgement, no request waiting for its
+// response and no observation. A blockwise transfer between its blocks is not
+// counted. The answer may be stale as soon as it is returned.
 func (cc *Conn) Idle() bool {
-	if cc.midHandlerContainer.Length() > 0 {
+	if cc.midHandlerContainer.Length() > 0 || cc.tokenHandlerContainer.Length() > 0 ||
+		cc.tokenlessHandler.Pending() || cc.observationHandler.Observing() {
 		return false
 	}
 	return cc.receivedMessageReader == nil || cc.receivedMessageReader.Idle()

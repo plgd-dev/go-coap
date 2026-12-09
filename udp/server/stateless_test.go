@@ -54,6 +54,10 @@ func TestServerCreatesNoConnectionForNonRequests(t *testing.T) {
 		{name: "unknown version", datagram: []byte{0x80, 0x01, 0x12, 0x3b}},
 		{name: "ack carrying a request", datagram: []byte{0x60, 0x01, 0x12, 0x3c}},
 		{name: "reset carrying a request", datagram: []byte{0x71, 0x01, 0x12, 0x3d, 0xaa}},
+		{name: "empty datagram", datagram: []byte{}},
+		{name: "one byte", datagram: []byte{0x40}},
+		{name: "two bytes", datagram: []byte{0x40, 0x01}},
+		{name: "three bytes", datagram: []byte{0x50, 0x01, 0x12}},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
