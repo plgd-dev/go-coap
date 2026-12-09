@@ -33,11 +33,18 @@ func IsMessageSizeError(err error) bool {
 //     Linux can report under memory pressure;
 //   - EAGAIN and EWOULDBLOCK: the send buffer is full. The Go runtime waits
 //     for a non-blocking socket to become writable, so these reach the caller
-//     only from a socket used outside the runtime poller.
+//     only from a socket used outside the runtime poller; they are accepted
+//     only as a safeguard.
 //
 // If the shortage persists, every write fails the same way, and the exchange
 // ends by its retransmission limit (RFC 7252 §4.2) as for any lost datagram;
 // closing the connection would not free the resource either.
+//
+// Errors that report the path to the peer as gone, such as ENETUNREACH,
+// EHOSTUNREACH, ENETDOWN or EADDRNOTAVAIL after an interface went down or an
+// address changed, are deliberately not included: they are not a local
+// resource shortage, and whether the path returns is not known, so such a
+// write error still closes the connection.
 func IsTransientSendError(err error) bool {
 	return errors.Is(err, syscall.ENOBUFS) ||
 		errors.Is(err, syscall.EAGAIN) ||

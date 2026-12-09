@@ -27,8 +27,9 @@ func IsMessageSizeError(err error) bool {
 //
 // WSAENOBUFS means that no buffer space was available for the datagram, and
 // WSAEWOULDBLOCK that the send buffer of a non-blocking socket is full; neither
-// changes the state of the socket. See the Unix variant for a shortage that
-// persists.
+// changes the state of the socket. The Go runtime handles WSAEWOULDBLOCK
+// itself, so it is accepted only as a safeguard. See the Unix variant for a
+// shortage that persists and for the errors deliberately not included.
 func IsTransientSendError(err error) bool {
 	return errors.Is(err, windows.WSAENOBUFS) ||
 		errors.Is(err, windows.WSAEWOULDBLOCK)
