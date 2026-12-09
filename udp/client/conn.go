@@ -1994,12 +1994,12 @@ func (cc *Conn) processRequestClassResponse(ctx responseContext, w *responsewrit
 }
 
 func (cc *Conn) sendEmptyAcknowledgement(reqMessageID int32, w *responsewriter.ResponseWriter[*Conn], cacheResponse bool) error {
-	if err := cc.writeEmptyAcknowledgement(reqMessageID, cacheResponse); err != nil {
-		return err
-	}
+	// The request the handler made is sent as a new confirmable message even
+	// if the ACK cannot be written: a transient send error keeps the
+	// connection, and the cached ACK answers the peer's retransmission.
 	w.Message().SetType(message.Confirmable)
 	w.Message().SetMessageID(cc.GetMessageID())
-	return nil
+	return cc.writeEmptyAcknowledgement(reqMessageID, cacheResponse)
 }
 
 func (cc *Conn) writeEmptyAcknowledgement(reqMessageID int32, cacheResponse bool) error {

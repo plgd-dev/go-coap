@@ -323,3 +323,53 @@ func TestConfirmableTransientSendErrorWithoutRetransmissionIsReturned(t *testing
 	_, ok := cc.midHandlerContainer.Load(0x1235)
 	require.False(t, ok)
 }
+
+// TestRequestAfterTransientAckErrorIsNormalized checks that when the empty ACK
+// for a confirmable response fails with a transient send error, the request
+// the response's handler made is still sent as a new confirmable message with
+// a message ID of this connection (RFC 7252 §4.4), not with the type and
+// message ID it was left with.
+func TestRequestAfterTransientAckErrorIsNormalized(t *testing.T) {
+	if !errTransientSendIsTransient {
+		t.Skip("platform has no transient send errno")
+	}
+	session := newRecordingSession()
+	cfg := DefaultConfig
+	cc := NewConnWithOpts(session, &cfg)
+	defer func() { require.NoError(t, cc.Close()) }()
+
+	const responseMID = int32(0x4570)
+	token := message.Token{0xa2}
+	cc.tokenHandlerContainer.Store(token.Hash(), func(w *responsewriter.ResponseWriter[*Conn], _ *pool.Message) {
+		w.Message().SetCode(codes.GET)
+		w.Message().SetType(message.NonConfirmable)
+		w.Message().SetMessageID(responseMID)
+	})
+	writeErr := os.NewSyscallError("sendmsg", errTransientSend)
+	failNextWrite(session, writeErr)
+
+	response := cc.AcquireMessage(context.Background())
+	response.SetType(message.Confirmable)
+	response.SetCode(codes.Content)
+	response.SetMessageID(responseMID)
+	response.SetToken(token)
+	processed := make(chan struct{})
+	go func() {
+		defer close(processed)
+		cc.ProcessReceivedMessageWithHandler(response, cc.handleReq)
+	}()
+
+	require.Eventually(t, func() bool { return session.writtenCount() == 1 }, time.Second, time.Millisecond)
+	req := session.lastWritten()
+	require.Equal(t, codes.GET, req.Code())
+	require.Equal(t, message.Confirmable, req.Type())
+	require.NotEqual(t, responseMID, req.MessageID())
+	require.NoError(t, session.Context().Err())
+
+	require.NoError(t, cc.Close())
+	select {
+	case <-processed:
+	case <-time.After(time.Second):
+		require.FailNow(t, "processing did not end once the connection closed")
+	}
+}
