@@ -504,3 +504,50 @@ func TestTransientRetransmissionErrorBacksOff(t *testing.T) {
 		require.ErrorIs(t, err, writeErr)
 	}
 }
+
+// TestRetransmissionBackOffCountsFromWriteEnd checks that the next
+// retransmission timeout counts from the end of a write that blocked, not
+// from the check that started it, so a slow write does not shorten the
+// back-off.
+func TestRetransmissionBackOffCountsFromWriteEnd(t *testing.T) {
+	if !errTransientSendIsTransient {
+		t.Skip("platform has no transient send errno")
+	}
+	const blocked = 500 * time.Millisecond
+	session := newRecordingSession()
+	defer func() { require.NoError(t, session.Close()) }()
+	cfg := DefaultConfig
+	cfg.Errors = func(error) {}
+	// ACK_TIMEOUT is exactly 2 s.
+	cfg.TransmissionAcknowledgeRandomFactor = 1
+	cc := NewConnWithOpts(session, &cfg)
+	var attempts atomic.Int32
+	session.mu.Lock()
+	session.writeErr = os.NewSyscallError("sendmsg", errTransientSend)
+	session.writeErrorHook = func() {
+		if attempts.Add(1) == 2 {
+			time.Sleep(blocked)
+		}
+	}
+	session.mu.Unlock()
+
+	const mid = int32(0x1237)
+	req := cc.AcquireMessage(context.Background())
+	defer cc.ReleaseMessage(req)
+	req.SetType(message.Confirmable)
+	req.SetCode(codes.GET)
+	req.SetMessageID(mid)
+	req.SetToken([]byte("token"))
+	require.NoError(t, req.SetPath("/a"))
+	start := time.Now()
+	require.NoError(t, cc.writeMessageAsync(req))
+
+	// The retransmission at 3.5 s blocks for 0.5 s, so it ends at 4 s and the
+	// next one is due 4 s later, at 8 s, not at 7.5 s.
+	cc.CheckExpirations(start.Add(3500 * time.Millisecond))
+	require.Equal(t, int32(2), attempts.Load())
+	cc.CheckExpirations(start.Add(7800 * time.Millisecond))
+	require.Equal(t, int32(2), attempts.Load(), "the back-off must count from the end of the blocked write")
+	cc.CheckExpirations(start.Add(8200 * time.Millisecond))
+	require.Equal(t, int32(3), attempts.Load())
+}

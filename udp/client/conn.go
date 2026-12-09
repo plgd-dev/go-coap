@@ -2916,8 +2916,10 @@ func (cc *Conn) checkMidHandlerContainer(now time.Time, maxRetransmit uint32, ke
 }
 
 // retransmitMidHandler retransmits value's message at now, the time of the
-// check that found it due, so the next timeout counts from the same clock as
-// the checks.
+// check that found it due. The next timeout counts from the end of the write,
+// on the same clock as the checks: now plus the time the write took, so a
+// write that blocks, such as one waiting for a DTLS write, does not shorten
+// the back-off.
 func (cc *Conn) retransmitMidHandler(now time.Time, key int32, maxRetransmit uint32, value *midElement) {
 	msg, ok, err := value.GetMessage(cc)
 	if err != nil {
@@ -2929,9 +2931,11 @@ func (cc *Conn) retransmitMidHandler(now time.Time, key int32, maxRetransmit uin
 		return
 	}
 	defer cc.ReleaseMessage(msg)
+	writeStart := time.Now()
 	err = cc.session.WriteMessage(msg)
+	sentAt := now.Add(time.Since(writeStart))
 	if err == nil {
-		value.MarkRetransmitted(now)
+		value.MarkRetransmitted(sentAt)
 		return
 	}
 	if coapNet.IsTransientSendError(err) {
@@ -2939,7 +2943,7 @@ func (cc *Conn) retransmitMidHandler(now time.Time, key int32, maxRetransmit uin
 		// transmission (RFC 7252 §4.2), so the exchange ends after
 		// MAX_RETRANSMIT with exponential back-off instead of a retry on
 		// every check.
-		value.MarkRetransmitted(now)
+		value.MarkRetransmitted(sentAt)
 		cc.errors(fmt.Errorf(errFmtWrite(msg), err))
 		return
 	}
