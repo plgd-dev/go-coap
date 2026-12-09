@@ -341,6 +341,10 @@ func TestEndedDiscoveryStartsNoBlock2Transfer(t *testing.T) {
 	h, ok := s.multicastHandler.Load(token.Hash())
 	require.True(t, ok)
 	require.Eventually(t, h.isClosed, time.Second, time.Millisecond)
+	require.Eventually(t, func() bool {
+		_, ok := s.multicastRequests.Load(token.Hash())
+		return !ok
+	}, time.Second, time.Millisecond)
 
 	// CON 2.05 with Block2 NUM=0, M=1, SZX=2 (64 bytes) and a 64-byte payload.
 	late := newDiscoveryPeer(t)
