@@ -3,6 +3,8 @@ package client
 import (
 	"bytes"
 	"context"
+	"errors"
+	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -297,4 +299,17 @@ func TestWaitForAcknowledgePrefersDeliveredAck(t *testing.T) {
 		}
 	}
 	require.Zero(t, failures, "delivered ACK lost to a later cancellation in %d/64 calls", failures)
+}
+
+// A continuation whose exchange has ended still closes the connection when its
+// write failed on the server write timeout, which also wraps
+// context.DeadlineExceeded but means the socket could not be written.
+func TestContinuationAbandonedIgnoresWriteTimeout(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	continuation := pool.NewMessage(ctx)
+	require.True(t, continuationAbandoned(continuation, context.Canceled))
+	require.True(t, continuationAbandoned(continuation, fmt.Errorf("cannot write request: %w", context.DeadlineExceeded)))
+	require.False(t, continuationAbandoned(continuation, fmt.Errorf("cannot write request: %w", coapNet.ErrWriteTimeout)))
+	require.False(t, continuationAbandoned(continuation, errors.New("write failed")))
 }

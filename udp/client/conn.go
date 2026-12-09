@@ -1794,7 +1794,10 @@ func (cc *Conn) addResponseToCache(reqMessageID int32, resp *pool.Message) error
 
 // hasCachedResponse reports whether the response cache holds a response to the
 // peer's message mid. A cache may choose not to keep a response it was given
-// (see WithResponseMessageCache), so only a lookup can tell.
+// (see WithResponseMessageCache), so only a lookup can tell. The lookup
+// unmarshals the cached response only to discard it: MessageCache has no
+// cheaper membership check, and adding one would change a public interface.
+// It runs only for a duplicate of a message still being processed.
 func (cc *Conn) hasCachedResponse(mid int32) bool {
 	resp := cc.AcquireMessage(cc.Context())
 	defer cc.ReleaseMessage(resp)
@@ -2352,10 +2355,12 @@ func (cc *Conn) writeHandlerResponseForCode(reqCode codes.Code, response *pool.M
 
 // continuationAbandoned reports whether a request continuation written from the
 // receive path (the next Block1 block) failed only because the context of the
-// exchange it continues has ended.
+// exchange it continues has ended. A server write timeout also wraps
+// context.DeadlineExceeded but means the socket could not be written, so it
+// never counts as abandonment.
 func continuationAbandoned(continuation *pool.Message, err error) bool {
 	ctx := continuation.Context()
-	if ctx == nil {
+	if ctx == nil || errors.Is(err, coapNet.ErrWriteTimeout) {
 		return false
 	}
 	if ctx.Err() != nil {
