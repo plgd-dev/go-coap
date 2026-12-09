@@ -271,7 +271,10 @@ func (h *Handler[C]) ForgetObservation(token message.Token) bool {
 	return ok && o.cleanUp()
 }
 
-// GetObservationRequest returns observation request for token
+// GetObservationRequest returns the observation request for token as sent,
+// with its payload: requests for further blocks of a FETCH notification
+// repeat the FETCH payload, which selects the representation (RFC 8132
+// section 2).
 func (h *Handler[C]) GetObservationRequest(token message.Token) (*pool.Message, bool) {
 	obs, ok := h.GetObservation(token.Hash())
 	if !ok {
@@ -282,6 +285,9 @@ func (h *Handler[C]) GetObservationRequest(token message.Token) (*pool.Message, 
 	msg.ResetOptionsTo(req.Options)
 	msg.SetCode(req.Code)
 	msg.SetToken(req.Token)
+	if len(req.Payload) > 0 {
+		msg.SetBody(bytes.NewReader(req.Payload))
+	}
 	return msg, true
 }
 
@@ -472,7 +478,12 @@ func (o *Observation[C]) Cancel(ctx context.Context, opts ...message.Option) err
 	// Remove every ID opts set before adding any value, so that opts can
 	// carry several values of a repeatable option, and an ETag in opts
 	// replaces the one of the last notification.
+	removed := make(map[message.OptionID]struct{}, len(opts))
 	for _, opt := range opts {
+		if _, ok := removed[opt.ID]; ok {
+			continue
+		}
+		removed[opt.ID] = struct{}{}
 		req.Remove(opt.ID)
 	}
 	for _, opt := range opts {

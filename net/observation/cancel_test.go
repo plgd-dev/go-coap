@@ -37,7 +37,7 @@ func (c *registeringClient) WriteMessage(req *pool.Message) error {
 // TestCancelRepeatsRegistrationWithoutPreparedOptions checks that Cancel
 // repeats the registration as the caller made it, without the options that
 // prepare added to the request as sent, while notifications keep the request
-// as sent.
+// as sent, with its payload.
 func TestCancelRepeatsRegistrationWithoutPreparedOptions(t *testing.T) {
 	payload := []byte(`{"filter":"temperature"}`)
 	type deregistration struct {
@@ -81,6 +81,9 @@ func TestCancelRepeatsRegistrationWithoutPreparedOptions(t *testing.T) {
 	require.True(t, ok)
 	require.True(t, continued.HasOption(message.QBlock2))
 	require.True(t, continued.HasOption(message.RequestTag))
+	continuedPayload, err := continued.ReadBody()
+	require.NoError(t, err)
+	require.Equal(t, payload, continuedPayload)
 	cc.ReleaseMessage(continued)
 
 	require.NoError(t, observation.Cancel(t.Context()))

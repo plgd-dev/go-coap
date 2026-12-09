@@ -792,3 +792,131 @@ func TestQBlockFETCHObserveRejectsOversizedBodyWithoutReadingIt(t *testing.T) {
 	})
 	require.ErrorIs(t, err, blockwise.ErrQBlockTooLarge)
 }
+
+// TestQBlockFETCHObserveRecoveryRepeatsPayload checks that a request for
+// further blocks of a FETCH notification carries the FETCH payload: the
+// payload selects the representation (RFC 8132 section 2).
+func TestQBlockFETCHObserveRecoveryRepeatsPayload(t *testing.T) {
+	// Recovery waits for the Q-Block timers: about 12 seconds.
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	requestBody := []byte(`{"filter":"temperature"}`)
+	updatedBody := bytes.Repeat([]byte{7, 8, 9}, 801)
+	notifications := make(chan func() error, 1)
+	router := mux.NewRouter()
+	require.NoError(t, router.Handle("/fetch-observe", mux.HandlerFunc(func(w mux.ResponseWriter, r *mux.Message) {
+		observe, err := r.Observe()
+		if err != nil || observe != 0 {
+			if err = w.SetResponse(codes.Content, message.AppOctets, bytes.NewReader(nil)); err != nil {
+				t.Errorf("cannot set response: %v", err)
+			}
+			return
+		}
+		if err = w.SetResponse(codes.Content, message.AppOctets, bytes.NewReader([]byte{4})); err != nil {
+			t.Errorf("cannot set response: %v", err)
+			return
+		}
+		w.Message().SetObserve(10)
+		token := bytes.Clone(r.Token())
+		serverConn := w.Conn()
+		notifications <- func() error {
+			response := serverConn.AcquireMessage(ctx)
+			defer serverConn.ReleaseMessage(response)
+			response.SetCode(codes.Content)
+			response.SetToken(token)
+			response.SetObserve(11)
+			response.SetContentFormat(message.AppOctets)
+			response.SetBody(bytes.NewReader(updatedBody))
+			return serverConn.WriteMessage(response)
+		}
+	})))
+	// The server monitor reports the payload of each request for further
+	// blocks of the notification: for missing blocks, and for the next set of
+	// blocks of a body longer than one burst.
+	recoveries := make(chan []byte, 8)
+	var requested atomic.Bool
+	uri := startQObserveEndpoint(t, false, router, func(_ *client.Conn, req *pool.Message) (bool, error) {
+		if req.Code() != codes.FETCH || !req.HasOption(message.QBlock2) || req.HasOption(message.Observe) {
+			return false, nil
+		}
+		requested.Store(true)
+		body, err := req.ReadBody()
+		if err != nil {
+			return false, err
+		}
+		select {
+		case recoveries <- bytes.Clone(body):
+		default:
+		}
+		return false, nil
+	})
+	// The client drops every copy of one block of the notification until it
+	// asks the server for further blocks, so it cannot complete the body
+	// without such a request.
+	var dropped atomic.Bool
+	addr := strings.TrimPrefix(uri, "coap://")
+	cc := qDialWithOptions(t, addr, false, options.WithQBlockwise(options.QBlockwiseOnly),
+		options.WithBlockwise(true, blockwise.SZX128, time.Second),
+		options.WithRequestMonitor(func(_ *client.Conn, response *pool.Message) (bool, error) {
+			seq, _ := response.Observe()
+			if !response.HasOption(message.Observe) || seq != 11 || !response.HasOption(message.QBlock2) {
+				return false, nil
+			}
+			value, err := response.GetOptionUint32(message.QBlock2)
+			if err != nil {
+				return false, err
+			}
+			_, num, _, err := blockwise.DecodeQBlockOption(value)
+			if err != nil || num != 3 || requested.Load() {
+				return false, err
+			}
+			dropped.Store(true)
+			return true, nil
+		}))
+	defer func() { require.NoError(t, cc.Close()) }()
+
+	req, err := cc.NewObserveRequest(ctx, "/fetch-observe")
+	require.NoError(t, err)
+	defer cc.ReleaseMessage(req)
+	req.SetCode(codes.FETCH)
+	req.SetType(message.Confirmable)
+	req.SetContentFormat(message.AppJSON)
+	req.SetBody(bytes.NewReader(requestBody))
+	bodies := make(chan []byte, 4)
+	// Closing the connection ends the observation: Cancel would race the
+	// remaining blocks of the notification on the same token.
+	_, err = cc.DoObserve(req, func(response *pool.Message) {
+		body, readErr := response.ReadBody()
+		if readErr != nil {
+			t.Errorf("cannot read Observe body: %v", readErr)
+			return
+		}
+		bodies <- bytes.Clone(body)
+	})
+	require.NoError(t, err)
+	receive := func() []byte {
+		t.Helper()
+		select {
+		case body := <-bodies:
+			return body
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+			return nil
+		}
+	}
+	require.Equal(t, []byte{4}, receive())
+	select {
+	case notify := <-notifications:
+		require.NoError(t, notify())
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	require.Equal(t, updatedBody, receive())
+	require.True(t, dropped.Load())
+	select {
+	case body := <-recoveries:
+		require.Equal(t, requestBody, body)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+}
