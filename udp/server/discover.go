@@ -23,10 +23,11 @@ import (
 // By default it is sent over all network interfaces and all compatible source IP addresses with hop limit 1.
 // Via opts you can specify the network interface, source IP address, and hop limit.
 //
-// receiverFunc is called for no response that arrives after ctx ends or the
-// server shuts down. Before Discover returns, it waits for receiverFunc calls
-// in progress to return, so receiverFunc is never called after Discover
-// returns. Its return may therefore come after ctx ends: receiverFunc must
+// A response is passed to receiverFunc only if it is admitted before ctx ends
+// or the server shuts down; the call for a response admitted just before may
+// still start shortly after. Before Discover returns, it waits for every
+// receiverFunc call it admitted to return, so receiverFunc is never called
+// after Discover returns. Its return may therefore come after ctx ends: receiverFunc must
 // return promptly, must not wait for the caller of Discover and must not take
 // locks the caller holds.
 // When the server shuts down, the returned error wraps ErrServerClosed.
@@ -56,10 +57,11 @@ var ErrNilReceiverFunc = errors.New("receiverFunc must not be nil")
 // By default it is sent over all network interfaces and all compatible source IP addresses with hop limit 1.
 // Via opts you can specify the network interface, source IP address, and hop limit.
 //
-// receiverFunc is called for no response that arrives after the request's
-// context ends or the server shuts down. Before DiscoveryRequest returns, it
-// waits for receiverFunc calls in progress to return, so receiverFunc is never
-// called after DiscoveryRequest returns. Its return may therefore come after
+// A response is passed to receiverFunc only if it is admitted before the
+// request's context ends or the server shuts down; the call for a response
+// admitted just before may still start shortly after. Before DiscoveryRequest
+// returns, it waits for every receiverFunc call it admitted to return, so
+// receiverFunc is never called after DiscoveryRequest returns. Its return may therefore come after
 // the request's context ends: receiverFunc must return promptly, must not wait
 // for the caller of DiscoveryRequest and must not take locks the caller holds.
 // When the server shuts down, the returned error wraps ErrServerClosed.

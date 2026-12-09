@@ -119,9 +119,10 @@ discovery and is checked before transmission.
 `Server.Discover` and `Server.DiscoveryRequest` send a request to a multicast or
 unicast address and pass each response to `receiverFunc` until the context
 ends or the server stops; the context's deadline sets how long the discovery
-listens. No `receiverFunc` call starts for a response that arrives later, and
-before they return they wait for `receiverFunc` calls in progress, so
-`receiverFunc` is never called after they return. Their return may therefore
+listens. A response is passed to `receiverFunc` only if it is admitted before
+then; the call for a response admitted just before may still start shortly
+after. Before they return, they wait for every `receiverFunc` call they
+admitted, so `receiverFunc` is never called after they return. Their return may therefore
 come later than the context's deadline: `receiverFunc` must return promptly,
 must not wait for the caller and must not take locks the caller holds. They
 also stop waiting for the server to start serving when the context ends.
