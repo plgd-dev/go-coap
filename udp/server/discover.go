@@ -100,14 +100,7 @@ func (s *Server) DiscoveryRequest(req *pool.Message, address string, receiverFun
 		_, _ = s.multicastHandler.LoadAndDelete(token.Hash())
 	}()
 
-	writeCtx, cancelWrite := writecontext.New(listen, s.ctx, s.cfg.WriteTimeout)
-	if addr.IP.IsMulticast() {
-		err = c.WriteMulticast(writeCtx, addr, data, opts...)
-	} else {
-		err = c.WriteWithContext(writeCtx, addr, data)
-	}
-	cancelWrite()
-	if err != nil {
+	if err = s.sendDiscovery(listen, c, addr, data, opts...); err != nil {
 		return err
 	}
 
@@ -117,6 +110,18 @@ func (s *Server) DiscoveryRequest(req *pool.Message, address string, receiverFun
 	case <-s.ctx.Done():
 		return fmt.Errorf("server was closed: %w", s.ctx.Err())
 	}
+}
+
+// sendDiscovery writes data to addr within the server's write timeout. The
+// write context is released when the write returns, not when the discovery
+// ends.
+func (s *Server) sendDiscovery(ctx context.Context, c *coapNet.UDPConn, addr *net.UDPAddr, data []byte, opts ...coapNet.MulticastOption) error {
+	writeCtx, cancelWrite := writecontext.New(ctx, s.ctx, s.cfg.WriteTimeout)
+	defer cancelWrite()
+	if addr.IP.IsMulticast() {
+		return c.WriteMulticast(writeCtx, addr, data, opts...)
+	}
+	return c.WriteWithContext(writeCtx, addr, data)
 }
 
 // connWithin waits for the server to start serving and returns its connection,
