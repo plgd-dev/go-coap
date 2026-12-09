@@ -790,3 +790,71 @@ func TestConnStaleReceiveCleanupDoesNotResetMessage(t *testing.T) {
 	require.Equal(t, codes.GET, req.Code())
 	require.Equal(t, 1, session.writtenCount())
 }
+
+// A duplicate admitted for its cached response while the original still holds
+// the lock of its message ID, between caching its response and returning, waits
+// for that lock and is then answered from the cache; the handler does not run
+// for it.
+func TestConnCachedDuplicateWaitsForOriginalLock(t *testing.T) {
+	dispatched := make(chan int32, 4)
+	handled := make(chan int32, 4)
+	cfg := DefaultConfig
+	cfg.Errors = func(error) {}
+	cfg.Handler = func(_ *responsewriter.ResponseWriter[*Conn], r *pool.Message) {
+		handled <- r.MessageID()
+	}
+	cfg.ProcessReceivedMessage = func(req *pool.Message, cc *Conn, handler config.HandlerFunc[*Conn]) {
+		dispatched <- req.MessageID()
+		cc.ProcessReceivedMessageWithHandler(req, handler)
+	}
+	session := newRecordingSession()
+	defer func() { require.NoError(t, session.Close()) }()
+	cc := NewConnWithOpts(session, &cfg)
+	defer func() { require.NoError(t, cc.Close()) }()
+
+	// The original of message 42 has cached its piggybacked response and still
+	// holds the lock of its message ID.
+	duplicate, err := cc.addPendingMessage(42, originalSequence, time.Now())
+	require.NoError(t, err)
+	require.False(t, duplicate)
+	resp := cc.AcquireMessage(context.Background())
+	defer cc.ReleaseMessage(resp)
+	resp.SetCode(codes.Content)
+	resp.SetType(message.Acknowledgement)
+	resp.SetMessageID(42)
+	require.NoError(t, cc.addResponseToCache(42, resp))
+	originalLock := cc.msgIDMutex.Lock(int32(42))
+	unlocked := false
+	defer func() {
+		if !unlocked {
+			originalLock.Unlock()
+		}
+	}()
+
+	require.NoError(t, cc.Process(nil, marshalGET(t, message.Confirmable, 42)))
+	select {
+	case mid := <-dispatched:
+		require.Equal(t, int32(42), mid)
+	case <-time.After(time.Second):
+		require.FailNow(t, "the duplicate was not dispatched")
+	}
+	require.Never(t, func() bool { return session.writtenCount() > 0 }, 100*time.Millisecond, time.Millisecond,
+		"the duplicate was answered while the original held its lock")
+
+	originalLock.Unlock()
+	unlocked = true
+	require.Eventually(t, func() bool { return session.writtenCount() == 1 }, time.Second, time.Millisecond)
+	answer := session.lastWritten()
+	require.Equal(t, message.Acknowledgement, answer.Type())
+	require.Equal(t, int32(42), answer.MessageID())
+	require.Equal(t, codes.Content, answer.Code(), "the duplicate was not answered from the cache")
+	select {
+	case mid := <-handled:
+		require.FailNow(t, "the handler ran for the duplicate", "message %d", mid)
+	default:
+	}
+	// The duplicate neither removed the entry of the original nor added one.
+	require.Eventually(t, func() bool {
+		return reflect.DeepEqual(map[int32]uint64{42: originalSequence}, pendingSequences(cc))
+	}, time.Second, time.Millisecond, "pending messages: %v", pendingSequences(cc))
+}

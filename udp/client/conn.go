@@ -2357,7 +2357,9 @@ func (cc *Conn) writeHandlerResponseForCode(reqCode codes.Code, response *pool.M
 // receive path (the next Block1 block) failed only because the context of the
 // exchange it continues has ended. A server write timeout also wraps
 // context.DeadlineExceeded but means the socket could not be written, so it
-// never counts as abandonment.
+// never counts as abandonment. It applies only to the request-class write at the
+// end of writeHandlerResponseForCode; Block2 continuations take their own
+// branches there, and a failed write of one still closes the connection.
 func continuationAbandoned(continuation *pool.Message, err error) bool {
 	ctx := continuation.Context()
 	if ctx == nil || errors.Is(err, coapNet.ErrWriteTimeout) {
