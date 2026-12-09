@@ -23,12 +23,31 @@ import (
 // By default it is sent over all network interfaces and all compatible source IP addresses with hop limit 1.
 // Via opts you can specify the network interface, source IP address, and hop limit.
 //
-// receiverFunc is called for no response that arrives after ctx ends or the
-// server shuts down. Before Discover returns, it waits for receiverFunc calls
-// in progress to return, so receiverFunc is never called after Discover
-// returns. Its return may therefore come after ctx ends: receiverFunc must
+// A response is passed to receiverFunc only if it is admitted before ctx ends
+// or the server shuts down; the call for a response admitted just before may
+// still start shortly after. Before Discover returns, it waits for every
+// receiverFunc call it admitted to return, so receiverFunc is never called
+// after Discover returns. Its return may therefore come after ctx ends: receiverFunc must
 // return promptly, must not wait for the caller of Discover and must not take
 // locks the caller holds.
+// Once the request has been written, the end of ctx ends the discovery normally
+// and Discover returns nil. A server shutdown instead returns an error that
+// wraps ErrServerClosed; test for it to tell a shutdown from the end of ctx.
+// The error always wraps context.Canceled; if the server's context ended with
+// the deadline of its parent context, it wraps context.DeadlineExceeded as
+// well. If both ctx has ended and the server has shut down by the time the
+// discovery stops listening, it returns nil. Before the request has been
+// written, while Discover waits for the server to start serving or writes the
+// request, the end of ctx or a shutdown is returned as an error. The request
+// counts as written once the write returns without an error, even if no
+// datagram was sent: for a multicast address, when no interface is usable for
+// the address (none is up and multicast capable, or none has an address of the
+// address's family), or when a failure on an interface is reported to a
+// WithMulticastInterfaceError callback, which is not set by default, instead of
+// being returned. With WithAnyMulticastInterface a write failure is always
+// returned. A write that fails once the server has started to stop is reported
+// as a shutdown, even if it failed for another reason: the error then wraps
+// both the write error and ErrServerClosed.
 func (s *Server) Discover(ctx context.Context, address, path string, receiverFunc func(cc *client.Conn, resp *pool.Message), opts ...coapNet.MulticastOption) error {
 	token, err := s.cfg.GetToken()
 	if err != nil {
@@ -55,12 +74,32 @@ var ErrNilReceiverFunc = errors.New("receiverFunc must not be nil")
 // By default it is sent over all network interfaces and all compatible source IP addresses with hop limit 1.
 // Via opts you can specify the network interface, source IP address, and hop limit.
 //
-// receiverFunc is called for no response that arrives after the request's
-// context ends or the server shuts down. Before DiscoveryRequest returns, it
-// waits for receiverFunc calls in progress to return, so receiverFunc is never
-// called after DiscoveryRequest returns. Its return may therefore come after
+// A response is passed to receiverFunc only if it is admitted before the
+// request's context ends or the server shuts down; the call for a response
+// admitted just before may still start shortly after. Before DiscoveryRequest
+// returns, it waits for every receiverFunc call it admitted to return, so
+// receiverFunc is never called after DiscoveryRequest returns. Its return may therefore come after
 // the request's context ends: receiverFunc must return promptly, must not wait
 // for the caller of DiscoveryRequest and must not take locks the caller holds.
+// Once the request has been written, the end of the request's context ends the
+// discovery normally and DiscoveryRequest returns nil. A server shutdown
+// instead returns an error that wraps ErrServerClosed; test for it to tell a
+// shutdown from the end of the request's context. The error always wraps
+// context.Canceled; if the server's context ended with the deadline of its
+// parent context, it wraps context.DeadlineExceeded as well. If both the
+// request's context has ended and the server has shut down by the time the
+// discovery stops listening, it returns nil. Before the request has been
+// written, while DiscoveryRequest waits for the server to start serving or
+// writes the request, the end of the request's context or a shutdown is
+// returned as an error. The request counts as written once the write returns
+// without an error, even if no datagram was sent: for a multicast address, when
+// no interface is usable for the address (none is up and multicast capable, or
+// none has an address of the address's family), or when a failure on an
+// interface is reported to a WithMulticastInterfaceError callback, which is not
+// set by default, instead of being returned. With WithAnyMulticastInterface a
+// write failure is always returned. A write that fails once the server has
+// started to stop is reported as a shutdown, even if it failed for another
+// reason: the error then wraps both the write error and ErrServerClosed.
 func (s *Server) DiscoveryRequest(req *pool.Message, address string, receiverFunc func(cc *client.Conn, resp *pool.Message), opts ...coapNet.MulticastOption) error {
 	if receiverFunc == nil {
 		return ErrNilReceiverFunc
@@ -102,14 +141,19 @@ func (s *Server) DiscoveryRequest(req *pool.Message, address string, receiverFun
 	}()
 
 	if err = s.sendDiscovery(listen, c, addr, data, opts...); err != nil {
-		return err
+		return s.serverClosedError(err)
 	}
 
 	select {
 	case <-listen.Done():
 		return nil
 	case <-s.ctx.Done():
-		return fmt.Errorf("server was closed: %w", s.ctx.Err())
+		if listen.Err() != nil {
+			// Both have ended. Which ended first cannot be told, so the end
+			// of the discovery's own context takes precedence, as documented.
+			return nil
+		}
+		return s.closedError()
 	}
 }
 
@@ -137,16 +181,49 @@ func (s *Server) connWithin(ctx context.Context) (*coapNet.UDPConn, error) {
 	select {
 	case <-serverStartedChan:
 	case <-s.ctx.Done():
-		return nil, fmt.Errorf("server doesn't serve connection: %w", s.ctx.Err())
+		return nil, s.closedError()
 	case <-ctx.Done():
 		return nil, fmt.Errorf("server doesn't serve connection: %w", ctx.Err())
 	}
 	s.listenMutex.Lock()
 	defer s.listenMutex.Unlock()
 	if s.listen == nil {
-		return nil, errors.New("server doesn't serve connection")
+		// The server started serving and has stopped since; a server serves
+		// once, so it will not serve again.
+		return nil, s.closedError()
 	}
 	return s.listen, nil
+}
+
+// closedError returns an error that wraps ErrServerClosed and always
+// context.Canceled: for compatibility, as the error wrapped context.Canceled
+// before ErrServerClosed, and also when the server's context has not been
+// canceled yet, since Stop marks the server stopped before it cancels the
+// context. If the context ended with the deadline of the server's parent
+// context, context.DeadlineExceeded is wrapped as well, so the error matches
+// both context.Canceled and context.DeadlineExceeded.
+func (s *Server) closedError() error {
+	err := fmt.Errorf("discovery: %w: %w", ErrServerClosed, context.Canceled)
+	if ctxErr := s.ctx.Err(); ctxErr != nil && !errors.Is(ctxErr, context.Canceled) {
+		return fmt.Errorf("%w: %w", err, ctxErr)
+	}
+	return err
+}
+
+// serverClosedError returns err, also wrapping ErrServerClosed once the server
+// has stopped or is stopping. Stop closes the socket before it cancels the
+// server's context, so the stopped flag is checked as well. A failure that
+// races with Stop is reported as a shutdown whatever its cause: the type of
+// err cannot tell, since a multicast write to several interfaces does not
+// keep the errors it joins, and err stays wrapped either way.
+func (s *Server) serverClosedError(err error) error {
+	s.listenMutex.Lock()
+	stopped := s.stopped
+	s.listenMutex.Unlock()
+	if !stopped && s.ctx.Err() == nil {
+		return err
+	}
+	return fmt.Errorf("%w: %w", err, s.closedError())
 }
 
 // multicastResponseHandler dispatches the responses to one discovery to its

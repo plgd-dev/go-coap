@@ -119,12 +119,34 @@ discovery and is checked before transmission.
 `Server.Discover` and `Server.DiscoveryRequest` send a request to a multicast or
 unicast address and pass each response to `receiverFunc` until the context
 ends or the server stops; the context's deadline sets how long the discovery
-listens. No `receiverFunc` call starts for a response that arrives later, and
-before they return they wait for `receiverFunc` calls in progress, so
-`receiverFunc` is never called after they return. Their return may therefore
-come later than the context's deadline: `receiverFunc` must return promptly,
+listens. A response is passed to `receiverFunc` only if it is admitted before
+then; the call for a response admitted just before may still start shortly
+after. Before they return, they wait for every `receiverFunc` call they
+admitted, so `receiverFunc` is never called after they return. Their return
+may therefore come later than the context's deadline: `receiverFunc` must
+return promptly,
 must not wait for the caller and must not take locks the caller holds. They
 also stop waiting for the server to start serving when the context ends.
+
+Once the request has been written, the end of the context ends the discovery
+normally and they return `nil`. A server shutdown instead returns an error
+that wraps `server.ErrServerClosed`; test for it with `errors.Is` to tell a
+shutdown from the end of the context. The error always wraps
+`context.Canceled`; if the server's context ended with the deadline of its
+parent context, it wraps `context.DeadlineExceeded` as well. If both the
+context has ended and the server has shut down by the time the discovery stops
+listening, they return `nil`. Before the request has been written, while they
+wait for the server to start serving or write the request, the end of the
+context or a shutdown is returned as an error. The request counts as written
+once the write returns without an error, even if no datagram was sent: for a
+multicast address, when no interface is usable for the address (none is up and
+multicast capable, or none has an address of the address's family), or when a
+failure on an interface is reported to a `net.WithMulticastInterfaceError`
+callback, which is not set by default, instead of being returned. With
+`net.WithAnyMulticastInterface` a write failure is always returned. A write
+that fails once the server has started to stop is reported as a shutdown, even
+if it failed for another reason: the error then wraps both the write error and
+`server.ErrServerClosed`.
 
 ```go
 ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -135,11 +157,17 @@ go func() {
 		fmt.Println(code)
 	}
 }()
-err := server.Discover(ctx, "224.0.1.187:5683", "/oic/res",
+// srv is a *server.Server that is serving.
+err := srv.Discover(ctx, "224.0.1.187:5683", "/oic/res",
 	func(cc *client.Conn, resp *pool.Message) {
 		results <- resp.Code() // the reader keeps up, so the send returns
 	})
 close(results) // no receiverFunc call runs after Discover returns
+if errors.Is(err, server.ErrServerClosed) {
+	log.Println("the server shut down during the discovery")
+} else if err != nil {
+	log.Println(err)
+}
 ```
 
 ## Protocol diagnostics
