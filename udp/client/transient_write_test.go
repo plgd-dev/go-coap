@@ -3,6 +3,7 @@ package client
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"os"
 	"sync"
@@ -134,4 +135,80 @@ func TestBlock1TransferSurvivesTransientResponseWriteError(t *testing.T) {
 	defer errsMu.Unlock()
 	require.Len(t, errs, 1)
 	require.ErrorIs(t, errs[0], errTransientSend)
+}
+
+// TestResponseWriteErrorClosesConnectionOnlyIfNotTransient checks both
+// outcomes of a failed response write, for a response set by the handler and
+// for the empty ACK the connection writes when the handler leaves a
+// request-class code: a transient local send error keeps the connection, any
+// other error closes it, and either is reported to Errors.
+func TestResponseWriteErrorClosesConnectionOnlyIfNotTransient(t *testing.T) {
+	writeFailed := errors.New("write failed")
+	for _, tc := range []struct {
+		name      string
+		writeErr  error
+		keepsConn bool
+	}{
+		{name: "transient", writeErr: os.NewSyscallError("sendmsg", errTransientSend), keepsConn: errTransientSendIsTransient},
+		{name: "permanent", writeErr: writeFailed, keepsConn: false},
+	} {
+		for _, respond := range []bool{true, false} {
+			name := tc.name + "/empty-ack"
+			if respond {
+				name = tc.name + "/handler-response"
+			}
+			t.Run(name, func(t *testing.T) {
+				session := newRecordingSession()
+				defer func() { require.NoError(t, session.Close()) }()
+				var errsMu sync.Mutex
+				var errs []error
+				completed := make(chan struct{}, 1)
+				cfg := DefaultConfig
+				cfg.Errors = func(err error) {
+					errsMu.Lock()
+					errs = append(errs, err)
+					errsMu.Unlock()
+				}
+				cfg.Handler = func(w *responsewriter.ResponseWriter[*Conn], _ *pool.Message) {
+					if respond {
+						assert.NoError(t, w.SetResponse(codes.Content, message.TextPlain, nil))
+						return
+					}
+					w.Message().SetCode(codes.GET)
+				}
+				cfg.ProcessReceivedMessage = func(req *pool.Message, cc *Conn, handler config.HandlerFunc[*Conn]) {
+					cc.ProcessReceivedMessageWithHandler(req, handler)
+					completed <- struct{}{}
+				}
+				cc := NewConnWithOpts(session, &cfg)
+				session.setWriteError(tc.writeErr)
+
+				req := cc.AcquireMessage(context.Background())
+				defer cc.ReleaseMessage(req)
+				req.SetType(message.Confirmable)
+				req.SetCode(codes.GET)
+				req.SetMessageID(200)
+				req.SetToken([]byte("token"))
+				require.NoError(t, req.SetPath("/a"))
+				datagram, err := req.MarshalWithEncoder(coder.DefaultCoder)
+				require.NoError(t, err)
+				require.NoError(t, cc.Process(nil, datagram))
+				select {
+				case <-completed:
+				case <-time.After(time.Second):
+					require.FailNow(t, "request was not processed")
+				}
+
+				if tc.keepsConn {
+					require.NoError(t, session.Context().Err(), "a transient send error must not close the connection")
+				} else {
+					require.Error(t, session.Context().Err(), "a permanent write error must close the connection")
+				}
+				errsMu.Lock()
+				defer errsMu.Unlock()
+				require.NotEmpty(t, errs)
+				require.ErrorIs(t, errs[len(errs)-1], tc.writeErr)
+			})
+		}
+	}
 }
