@@ -30,7 +30,9 @@ import (
 // after Discover returns. Its return may therefore come after ctx ends: receiverFunc must
 // return promptly, must not wait for the caller of Discover and must not take
 // locks the caller holds.
-// When the server shuts down, the returned error wraps ErrServerClosed.
+// When the server shuts down, the returned error wraps ErrServerClosed; test
+// for it to tell a shutdown from the end of ctx. For compatibility the error
+// also wraps the server context's context.Canceled.
 func (s *Server) Discover(ctx context.Context, address, path string, receiverFunc func(cc *client.Conn, resp *pool.Message), opts ...coapNet.MulticastOption) error {
 	token, err := s.cfg.GetToken()
 	if err != nil {
@@ -64,7 +66,9 @@ var ErrNilReceiverFunc = errors.New("receiverFunc must not be nil")
 // receiverFunc is never called after DiscoveryRequest returns. Its return may therefore come after
 // the request's context ends: receiverFunc must return promptly, must not wait
 // for the caller of DiscoveryRequest and must not take locks the caller holds.
-// When the server shuts down, the returned error wraps ErrServerClosed.
+// When the server shuts down, the returned error wraps ErrServerClosed; test
+// for it to tell a shutdown from the end of the request's context. For
+// compatibility the error also wraps the server context's context.Canceled.
 func (s *Server) DiscoveryRequest(req *pool.Message, address string, receiverFunc func(cc *client.Conn, resp *pool.Message), opts ...coapNet.MulticastOption) error {
 	if receiverFunc == nil {
 		return ErrNilReceiverFunc
@@ -113,7 +117,11 @@ func (s *Server) DiscoveryRequest(req *pool.Message, address string, receiverFun
 	case <-listen.Done():
 		return nil
 	case <-s.ctx.Done():
-		return s.serverClosedError(errors.New("server was closed"))
+		if listen.Err() != nil {
+			// Both ended; the discovery ended by its own context.
+			return nil
+		}
+		return s.closedError()
 	}
 }
 
@@ -141,7 +149,7 @@ func (s *Server) connWithin(ctx context.Context) (*coapNet.UDPConn, error) {
 	select {
 	case <-serverStartedChan:
 	case <-s.ctx.Done():
-		return nil, s.serverClosedError(errors.New("server doesn't serve connection"))
+		return nil, s.closedError()
 	case <-ctx.Done():
 		return nil, fmt.Errorf("server doesn't serve connection: %w", ctx.Err())
 	}
@@ -150,19 +158,32 @@ func (s *Server) connWithin(ctx context.Context) (*coapNet.UDPConn, error) {
 	if s.listen == nil {
 		// The server started serving and has stopped since; a server serves
 		// once, so it will not serve again.
-		return nil, fmt.Errorf("server doesn't serve connection: %w", ErrServerClosed)
+		return nil, s.closedError()
 	}
 	return s.listen, nil
 }
 
-// serverClosedError returns err, wrapping also ErrServerClosed and the server
-// context's error when the server has shut down, so the caller can tell a
-// shutdown from the end of its own context.
-func (s *Server) serverClosedError(err error) error {
+// closedError returns an error that wraps ErrServerClosed and, once the
+// server's context has ended, its error too, as it did before ErrServerClosed
+// was wrapped.
+func (s *Server) closedError() error {
 	if ctxErr := s.ctx.Err(); ctxErr != nil {
-		return fmt.Errorf("%w: %w: %w", err, ErrServerClosed, ctxErr)
+		return fmt.Errorf("discovery: %w: %w", ErrServerClosed, ctxErr)
 	}
-	return err
+	return fmt.Errorf("discovery: %w", ErrServerClosed)
+}
+
+// serverClosedError returns err, also wrapping ErrServerClosed once the server
+// has stopped or is stopping. Stop closes the socket before it cancels the
+// server's context, so the stopped flag is checked as well.
+func (s *Server) serverClosedError(err error) error {
+	s.listenMutex.Lock()
+	stopped := s.stopped
+	s.listenMutex.Unlock()
+	if !stopped && s.ctx.Err() == nil {
+		return err
+	}
+	return fmt.Errorf("%w: %w", err, s.closedError())
 }
 
 // multicastResponseHandler dispatches the responses to one discovery to its

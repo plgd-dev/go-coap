@@ -235,7 +235,15 @@ func TestDiscoveryRequestKeepsTokenUntilCallbacksReturn(t *testing.T) {
 
 	receiver.release()
 	require.NoError(t, requireReturned(t, first))
-	require.NoError(t, s.DiscoveryRequest(newDiscoveryRequestWithin(t, token, 100*time.Millisecond), peer.addr(), func(*client.Conn, *pool.Message) {}))
+	// The token is free again. This discovery ends once a response shows that
+	// its request was sent, so a stalled runner cannot end it earlier.
+	again, endAgain := newEndableDiscoveryRequest(t, token)
+	second := make(chan error, 1)
+	go func() {
+		second <- s.DiscoveryRequest(again, peer.addr(), func(*client.Conn, *pool.Message) { endAgain() })
+	}()
+	peer.respond(0x301)
+	require.NoError(t, requireReturned(t, second))
 }
 
 // When the server stops while receiverFunc runs, DiscoveryRequest still
@@ -506,8 +514,19 @@ func TestServerClosedErrorKeepsTheWriteError(t *testing.T) {
 	writeErr := fmt.Errorf("cannot write: %w", context.Canceled)
 	require.Same(t, writeErr, s.serverClosedError(writeErr))
 
-	s.Stop()
+	// Stop marks the server stopped and closes its socket before it cancels
+	// the server's context, so a write can fail in between.
+	s.listenMutex.Lock()
+	s.stopped = true
+	s.listenMutex.Unlock()
+	require.NoError(t, s.ctx.Err())
 	err := s.serverClosedError(writeErr)
 	require.ErrorIs(t, err, ErrServerClosed)
 	require.ErrorIs(t, err, writeErr)
+
+	s.Stop()
+	err = s.serverClosedError(writeErr)
+	require.ErrorIs(t, err, ErrServerClosed)
+	require.ErrorIs(t, err, writeErr)
+	require.ErrorIs(t, err, context.Canceled)
 }

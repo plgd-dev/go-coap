@@ -122,10 +122,15 @@ ends or the server stops; the context's deadline sets how long the discovery
 listens. A response is passed to `receiverFunc` only if it is admitted before
 then; the call for a response admitted just before may still start shortly
 after. Before they return, they wait for every `receiverFunc` call they
-admitted, so `receiverFunc` is never called after they return. Their return may therefore
-come later than the context's deadline: `receiverFunc` must return promptly,
+admitted, so `receiverFunc` is never called after they return. Their return
+may therefore come later than the context's deadline: `receiverFunc` must
+return promptly,
 must not wait for the caller and must not take locks the caller holds. They
-also stop waiting for the server to start serving when the context ends.
+also stop waiting for the server to start serving when the context ends. When
+the server shuts down, the error they return wraps `server.ErrServerClosed`;
+test for it with `errors.Is` to tell a shutdown from the end of the context.
+For compatibility the error also wraps the server context's
+`context.Canceled`.
 
 ```go
 ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
