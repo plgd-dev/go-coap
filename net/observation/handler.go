@@ -37,6 +37,9 @@ type Handler[C Client] struct {
 	next         HandlerFunc[C]
 	do           DoFunc
 	debug        func(format string, args ...any)
+	// beforeCanceledLookup, when set by a test, runs in Canceled between
+	// its first check of the active flag and its lookup.
+	beforeCanceledLookup func()
 }
 
 type authenticatedSequenceNumberKey struct{}
@@ -294,6 +297,9 @@ func (o *Observation[C]) matchesPeerEndpoint(remoteAddr net.Addr) bool {
 func (o *Observation[C]) Canceled() bool {
 	if !o.active.Load() {
 		return true
+	}
+	if hook := o.observationHandler.beforeCanceledLookup; hook != nil {
+		hook()
 	}
 	current, ok := o.observationHandler.GetObservation(o.req.Token.Hash())
 	return !ok || current != o || !o.active.Load()
