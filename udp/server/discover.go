@@ -29,6 +29,7 @@ import (
 // returns. Its return may therefore come after ctx ends: receiverFunc must
 // return promptly, must not wait for the caller of Discover and must not take
 // locks the caller holds.
+// When the server shuts down, the returned error wraps ErrServerClosed.
 func (s *Server) Discover(ctx context.Context, address, path string, receiverFunc func(cc *client.Conn, resp *pool.Message), opts ...coapNet.MulticastOption) error {
 	token, err := s.cfg.GetToken()
 	if err != nil {
@@ -61,6 +62,7 @@ var ErrNilReceiverFunc = errors.New("receiverFunc must not be nil")
 // called after DiscoveryRequest returns. Its return may therefore come after
 // the request's context ends: receiverFunc must return promptly, must not wait
 // for the caller of DiscoveryRequest and must not take locks the caller holds.
+// When the server shuts down, the returned error wraps ErrServerClosed.
 func (s *Server) DiscoveryRequest(req *pool.Message, address string, receiverFunc func(cc *client.Conn, resp *pool.Message), opts ...coapNet.MulticastOption) error {
 	if receiverFunc == nil {
 		return ErrNilReceiverFunc
@@ -109,7 +111,7 @@ func (s *Server) DiscoveryRequest(req *pool.Message, address string, receiverFun
 	case <-listen.Done():
 		return nil
 	case <-s.ctx.Done():
-		return fmt.Errorf("server was closed: %w", s.ctx.Err())
+		return fmt.Errorf("server was closed: %w: %w", ErrServerClosed, s.ctx.Err())
 	}
 }
 
@@ -137,7 +139,7 @@ func (s *Server) connWithin(ctx context.Context) (*coapNet.UDPConn, error) {
 	select {
 	case <-serverStartedChan:
 	case <-s.ctx.Done():
-		return nil, fmt.Errorf("server doesn't serve connection: %w", s.ctx.Err())
+		return nil, fmt.Errorf("server doesn't serve connection: %w: %w", ErrServerClosed, s.ctx.Err())
 	case <-ctx.Done():
 		return nil, fmt.Errorf("server doesn't serve connection: %w", ctx.Err())
 	}

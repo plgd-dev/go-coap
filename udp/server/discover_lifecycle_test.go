@@ -93,11 +93,22 @@ func newDiscoveryRequest(ctx context.Context, t *testing.T, token message.Token)
 	return req
 }
 
-// newEndingDiscoveryRequest returns a discovery request whose context ends
-// after 100ms.
-func newEndingDiscoveryRequest(t *testing.T, token message.Token) *pool.Message {
+// newEndableDiscoveryRequest returns a discovery request and a function that
+// ends the discovery by canceling the request's context. The test ends the
+// discovery once it has seen what it needs, so a slow runner cannot end it
+// before a response has been handled.
+func newEndableDiscoveryRequest(t *testing.T, token message.Token) (*pool.Message, context.CancelFunc) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	return newDiscoveryRequest(ctx, t, token), cancel
+}
+
+// newDiscoveryRequestWithin returns a discovery request whose context ends
+// after d.
+func newDiscoveryRequestWithin(t *testing.T, token message.Token, d time.Duration) *pool.Message {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), d)
 	t.Cleanup(cancel)
 	return newDiscoveryRequest(ctx, t, token)
 }
@@ -163,12 +174,13 @@ func TestDiscoveryRequestWaitsForCallbacks(t *testing.T) {
 	token := message.Token("wait")
 
 	done := make(chan error, 1)
-	req := newEndingDiscoveryRequest(t, token)
+	req, end := newEndableDiscoveryRequest(t, token)
 	go func() {
 		done <- s.DiscoveryRequest(req, peer.addr(), receiver.receive)
 	}()
 	server := peer.respond(0x200)
 	requireStarted(t, receiver)
+	end()
 	requirePending(t, done)
 
 	// The discovery has ended: its handler is closed while it waits for
@@ -205,23 +217,24 @@ func TestDiscoveryRequestKeepsTokenUntilCallbacksReturn(t *testing.T) {
 	token := message.Token("reuse")
 
 	first := make(chan error, 1)
-	req := newEndingDiscoveryRequest(t, token)
+	req, end := newEndableDiscoveryRequest(t, token)
 	go func() {
 		first <- s.DiscoveryRequest(req, peer.addr(), receiver.receive)
 	}()
 	peer.respond(0x300)
 	requireStarted(t, receiver)
+	end()
 	h, ok := s.multicastHandler.Load(token.Hash())
 	require.True(t, ok)
 	require.Eventually(t, h.isClosed, time.Second, time.Millisecond) // the first discovery has ended
 	requirePending(t, first)
 
-	err := s.DiscoveryRequest(newEndingDiscoveryRequest(t, token), peer.addr(), func(*client.Conn, *pool.Message) {})
+	err := s.DiscoveryRequest(newDiscoveryRequestWithin(t, token, 5*time.Second), peer.addr(), func(*client.Conn, *pool.Message) {})
 	require.ErrorIs(t, err, pkgErrors.ErrKeyAlreadyExists)
 
 	receiver.release()
 	require.NoError(t, requireReturned(t, first))
-	require.NoError(t, s.DiscoveryRequest(newEndingDiscoveryRequest(t, token), peer.addr(), func(*client.Conn, *pool.Message) {}))
+	require.NoError(t, s.DiscoveryRequest(newDiscoveryRequestWithin(t, token, 100*time.Millisecond), peer.addr(), func(*client.Conn, *pool.Message) {}))
 }
 
 // When the server stops while receiverFunc runs, DiscoveryRequest still
@@ -242,7 +255,7 @@ func TestDiscoveryRequestWaitsForCallbacksOnServerStop(t *testing.T) {
 	requirePending(t, done)
 
 	receiver.release()
-	require.Error(t, requireReturned(t, done))
+	require.ErrorIs(t, requireReturned(t, done), ErrServerClosed)
 	require.Equal(t, int32(1), receiver.calls.Load())
 }
 
@@ -252,9 +265,9 @@ func TestDiscover(t *testing.T) {
 	peer := newDiscoveryPeer(t)
 	var calls atomic.Int32
 	done := make(chan error, 1)
+	start := time.Now()
 	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
 	defer cancel()
-	start := time.Now()
 	go func() {
 		done <- s.Discover(ctx, peer.addr(), "/oic/res", func(*client.Conn, *pool.Message) {
 			calls.Add(1)
@@ -332,12 +345,13 @@ func TestEndedDiscoveryStartsNoBlock2Transfer(t *testing.T) {
 	token := message.Token("block2")
 
 	done := make(chan error, 1)
-	req := newEndingDiscoveryRequest(t, token)
+	req, end := newEndableDiscoveryRequest(t, token)
 	go func() {
 		done <- s.DiscoveryRequest(req, peer.addr(), receiver.receive)
 	}()
 	server := peer.respond(0x600)
 	requireStarted(t, receiver)
+	end()
 	h, ok := s.multicastHandler.Load(token.Hash())
 	require.True(t, ok)
 	require.Eventually(t, h.isClosed, time.Second, time.Millisecond)
@@ -429,4 +443,16 @@ func TestDiscoveryTransfersBlock2Response(t *testing.T) {
 		t.Fatal("receiverFunc did not get the response")
 	}
 	require.NoError(t, requireReturned(t, done))
+}
+
+// A discovery on a stopped server fails with an error that wraps
+// ErrServerClosed, so the caller can tell it from the end of its own context.
+func TestDiscoveryOnStoppedServerReportsServerClosed(t *testing.T) {
+	s := New()
+	s.Stop()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	err := s.Discover(ctx, "127.0.0.1:5683", "/oic/res", func(*client.Conn, *pool.Message) {})
+	require.ErrorIs(t, err, ErrServerClosed)
+	require.NoError(t, ctx.Err())
 }

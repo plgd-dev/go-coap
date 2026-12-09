@@ -95,7 +95,10 @@ func TestDiscoveryRequestTokenCollisionKeepsOwnerRequest(t *testing.T) {
 	s.multicastHandler.Store(token.Hash(), ownerHandler)
 	s.multicastRequests.Store(token.Hash(), owner)
 
-	req := pool.NewMessage(context.Background())
+	// A broken collision guard would run the discovery until its context ends.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	req := pool.NewMessage(ctx)
 	require.NoError(t, req.SetupGet("/oic/res", token))
 	req.SetMessageID(1)
 	req.SetType(message.NonConfirmable)
