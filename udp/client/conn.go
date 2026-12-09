@@ -1864,13 +1864,20 @@ func (cc *Conn) checkResponseCache(req *pool.Message, w *responsewriter.Response
 }
 
 // repeatCachedResponse prepares resp, the cached response to req, to be sent
-// again for the duplicate req.
+// again for the duplicate req, or marks it unmodified if nothing is to be
+// sent.
 func (cc *Conn) repeatCachedResponse(req, resp *pool.Message) {
 	if req.Type() == message.Confirmable {
 		// req could be changed from NonConfirmation to confirmation message.
 		// An ACK carries the message ID of the request it acknowledges.
 		resp.SetType(message.Acknowledgement)
 		resp.SetMessageID(req.MessageID())
+		return
+	}
+	if resp.Type() == message.Acknowledgement && resp.Code() == codes.Empty {
+		// The original CON got an empty ACK. A NON message must not be
+		// Empty (RFC 7252 §4.3), so there is nothing to repeat.
+		resp.SetModified(false)
 		return
 	}
 	// A NON response carries a message ID of this endpoint (RFC 7252 §4.4):

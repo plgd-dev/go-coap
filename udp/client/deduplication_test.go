@@ -979,3 +979,41 @@ func TestNonConfirmableDuplicateOfConfirmableRequestGetsOwnMessageID(t *testing.
 	require.Equal(t, message.NonConfirmable, repeated.Type())
 	require.NotEqual(t, peerMID, repeated.MessageID())
 }
+
+// TestNonConfirmableDuplicateOfEmptyAcknowledgementSendsNothing checks that
+// when the cached response is the empty ACK to a CON request and the
+// duplicate arrives as NON, nothing is sent: a NON message must not be Empty
+// (RFC 7252 §4.3).
+func TestNonConfirmableDuplicateOfEmptyAcknowledgementSendsNothing(t *testing.T) {
+	session := newRecordingSession()
+	defer func() { require.NoError(t, session.Close()) }()
+	completed := make(chan struct{}, 1)
+	var handlerCalls atomic.Int32
+	cfg := DefaultConfig
+	cfg.Handler = func(*responsewriter.ResponseWriter[*Conn], *pool.Message) {
+		handlerCalls.Add(1)
+	}
+	cfg.ProcessReceivedMessage = func(req *pool.Message, cc *Conn, handler config.HandlerFunc[*Conn]) {
+		cc.ProcessReceivedMessageWithHandler(req, handler)
+		completed <- struct{}{}
+	}
+	cc := NewConnWithOpts(session, &cfg)
+
+	const peerMID = int32(0x3002)
+	ack := cc.AcquireMessage(context.Background())
+	defer cc.ReleaseMessage(ack)
+	ack.SetType(message.Acknowledgement)
+	ack.SetCode(codes.Empty)
+	ack.SetMessageID(peerMID)
+	require.NoError(t, cc.addResponseToCache(peerMID, ack))
+
+	require.NoError(t, cc.Process(nil, marshalGET(t, message.NonConfirmable, peerMID)))
+	select {
+	case <-completed:
+	case <-time.After(time.Second):
+		require.FailNow(t, "request was not processed")
+	}
+	waitForNoPendingMessages(t, cc)
+	require.Zero(t, session.writtenCount(), "a NON duplicate of an empty ACK must not be answered")
+	require.Zero(t, handlerCalls.Load(), "the duplicate must not reach the handler")
+}
