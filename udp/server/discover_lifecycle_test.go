@@ -533,3 +533,24 @@ func TestServerClosedErrorKeepsTheWriteError(t *testing.T) {
 	require.ErrorIs(t, err, writeErr)
 	require.ErrorIs(t, err, context.Canceled)
 }
+
+type serverContextOption struct{ ctx context.Context }
+
+func (o serverContextOption) UDPServerApply(cfg *Config) { cfg.Ctx = o.ctx }
+
+// A discovery on a server whose context ended with the deadline of its parent
+// fails with an error that wraps ErrServerClosed and context.Canceled, and
+// still reports the deadline.
+func TestDiscoveryOnServerPastParentDeadlineReportsServerClosed(t *testing.T) {
+	parent, cancelParent := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancelParent()
+	s := New(serverContextOption{ctx: parent})
+	defer s.Stop()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	err := s.Discover(ctx, "127.0.0.1:5683", "/oic/res", func(*client.Conn, *pool.Message) {})
+	require.ErrorIs(t, err, ErrServerClosed)
+	require.ErrorIs(t, err, context.Canceled)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.NoError(t, ctx.Err())
+}
