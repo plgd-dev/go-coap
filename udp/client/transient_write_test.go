@@ -302,17 +302,18 @@ func TestConfirmableTransientSendErrorIsRetransmitted(t *testing.T) {
 	}
 }
 
-// TestSeparateResponseIsRetransmittedUntilAcknowledged checks that the
-// separate response to a non-confirmable request, sent as a confirmable
-// message, is retransmitted until it is acknowledged (RFC 7252 §4.2), also
-// when its first transmission fails with a transient send error.
-func TestSeparateResponseIsRetransmittedUntilAcknowledged(t *testing.T) {
+// TestResponseToNonConfirmableRequestIsNotRetransmitted checks that the
+// response to a non-confirmable request is sent as a non-confirmable message
+// (RFC 7252 §5.2.3) that holds no retransmission state, so a request from a
+// spoofed address yields one datagram (RFC 7252 §11.3). A transient send
+// error loses it, as a lost datagram would, and keeps the connection.
+func TestResponseToNonConfirmableRequestIsNotRetransmitted(t *testing.T) {
 	for _, tc := range []struct {
-		name      string
-		writeErr  error
-		firstSent int
+		name     string
+		writeErr error
+		written  int
 	}{
-		{name: "sent", firstSent: 1},
+		{name: "sent", written: 1},
 		{name: "transient-error", writeErr: os.NewSyscallError("sendmsg", errTransientSend)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -321,7 +322,7 @@ func TestSeparateResponseIsRetransmittedUntilAcknowledged(t *testing.T) {
 			}
 			session := newRecordingSession()
 			defer func() { require.NoError(t, session.Close()) }()
-			completed := make(chan struct{}, 2)
+			completed := make(chan struct{}, 1)
 			cfg := DefaultConfig
 			cfg.Errors = func(error) {}
 			cfg.Handler = func(w *responsewriter.ResponseWriter[*Conn], _ *pool.Message) {
@@ -335,12 +336,6 @@ func TestSeparateResponseIsRetransmittedUntilAcknowledged(t *testing.T) {
 			if tc.writeErr != nil {
 				failNextWrite(session, tc.writeErr)
 			}
-			process := func(msg *pool.Message) {
-				t.Helper()
-				datagram, err := msg.MarshalWithEncoder(coder.DefaultCoder)
-				require.NoError(t, err)
-				require.NoError(t, cc.Process(nil, datagram))
-			}
 
 			start := time.Now()
 			req := cc.AcquireMessage(context.Background())
@@ -350,44 +345,36 @@ func TestSeparateResponseIsRetransmittedUntilAcknowledged(t *testing.T) {
 			req.SetMessageID(0x2000)
 			req.SetToken([]byte("token"))
 			require.NoError(t, req.SetPath("/a"))
-			process(req)
+			datagram, err := req.MarshalWithEncoder(coder.DefaultCoder)
+			require.NoError(t, err)
+			require.NoError(t, cc.Process(nil, datagram))
 			select {
 			case <-completed:
 			case <-time.After(time.Second):
 				require.FailNow(t, "request was not processed")
 			}
-			require.Equal(t, tc.firstSent, session.writtenCount())
+			require.Equal(t, tc.written, session.writtenCount())
 			require.NoError(t, session.Context().Err())
-			firstMID := int32(-1)
-			if tc.firstSent > 0 {
-				firstMID = session.lastWritten().MessageID()
+			if tc.written > 0 {
+				resp := session.lastWritten()
+				require.Equal(t, message.NonConfirmable, resp.Type())
+				require.Equal(t, codes.Content, resp.Code())
 			}
+			require.Zero(t, midHandlerCount(cc), "a NON response must hold no retransmission state")
 
-			// ACK_TIMEOUT is at most 3 s, so a retransmission is due 3.5 s
-			// after the start.
-			cc.CheckExpirations(start.Add(3500 * time.Millisecond))
-			require.Equal(t, tc.firstSent+1, session.writtenCount(), "the separate response must be retransmitted")
-			resp := session.lastWritten()
-			require.Equal(t, message.Confirmable, resp.Type())
-			require.Equal(t, codes.Content, resp.Code())
-			if firstMID >= 0 {
-				require.Equal(t, firstMID, resp.MessageID())
-			}
-
-			ack := cc.AcquireMessage(context.Background())
-			defer cc.ReleaseMessage(ack)
-			ack.SetType(message.Acknowledgement)
-			ack.SetCode(codes.Empty)
-			ack.SetMessageID(resp.MessageID())
-			process(ack)
-			require.Eventually(t, func() bool {
-				_, ok := cc.midHandlerContainer.Load(resp.MessageID())
-				return !ok
-			}, time.Second, time.Millisecond, "the ACK must end the retransmission")
 			cc.CheckExpirations(start.Add(time.Minute))
-			require.Equal(t, tc.firstSent+1, session.writtenCount(), "an acknowledged response must not be retransmitted")
+			require.Equal(t, tc.written, session.writtenCount(), "a NON response must not be retransmitted")
 		})
 	}
+}
+
+func midHandlerCount(cc *Conn) int {
+	n := 0
+	cc.midHandlerContainer.Range(func(int32, *midElement) bool {
+		n++
+		return true
+	})
+	return n
 }
 
 // TestRequestAfterTransientAckErrorIsNormalized checks that when the empty ACK
@@ -485,9 +472,11 @@ func TestTransientRetransmissionErrorBacksOff(t *testing.T) {
 	require.Equal(t, int32(1), attempts.Load())
 
 	// ACK_TIMEOUT is between 2 s and 3 s, and each transmission restarts the
-	// timeout, doubled. The checks run in less than a second, so the
-	// retransmissions are due within [2 s, 3 s], [4 s, 6 s] and [8 s, 12 s]
-	// of start.
+	// doubled timeout at the time of the check that sent it. The first
+	// retransmission is due within [2 s, 3 s] of start and is sent by the
+	// check at 3.5 s; the second is due within [4 s, 6 s] of that check,
+	// [7.5 s, 9.5 s] of start, and is sent by the check at 9.6 s; the third is
+	// due within [8 s, 12 s] of that check, [17.6 s, 21.6 s] of start.
 	for _, step := range []struct {
 		after    time.Duration
 		attempts int32
@@ -496,10 +485,10 @@ func TestTransientRetransmissionErrorBacksOff(t *testing.T) {
 		{after: 1900 * time.Millisecond, attempts: 1},
 		{after: 3500 * time.Millisecond, attempts: 2},
 		{after: 3500 * time.Millisecond, attempts: 2},
-		{after: 3900 * time.Millisecond, attempts: 2},
-		{after: 6500 * time.Millisecond, attempts: 3},
-		{after: 7900 * time.Millisecond, attempts: 3},
-		{after: 12500 * time.Millisecond, attempts: 3, written: 1},
+		{after: 7400 * time.Millisecond, attempts: 2},
+		{after: 9600 * time.Millisecond, attempts: 3},
+		{after: 17500 * time.Millisecond, attempts: 3},
+		{after: 21700 * time.Millisecond, attempts: 3, written: 1},
 	} {
 		cc.CheckExpirations(start.Add(step.after))
 		require.Equal(t, step.attempts, attempts.Load(), "failed attempts at %v", step.after)
@@ -508,7 +497,6 @@ func TestTransientRetransmissionErrorBacksOff(t *testing.T) {
 		require.True(t, ok, "the exchange must stay at %v", step.after)
 	}
 	require.Equal(t, mid, session.lastWritten().MessageID())
-	require.Less(t, time.Since(start), time.Second, "the timing assumptions need the checks to run in under a second")
 	errsMu.Lock()
 	defer errsMu.Unlock()
 	require.Len(t, errs, failedAttempts)

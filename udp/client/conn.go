@@ -1151,8 +1151,7 @@ func (cc *Conn) prepareWriteMessage(req *pool.Message, handler HandlerFunc, wait
 
 // writeMessageAsync writes req without waiting for its acknowledgement. A
 // confirmable message stays in the retransmission queue until it is
-// acknowledged or reset, or its retransmission ends (RFC 7252 §4.2); this
-// includes a separate response, sent as a confirmable message.
+// acknowledged or reset, or its retransmission ends (RFC 7252 §4.2).
 func (cc *Conn) writeMessageAsync(req *pool.Message) error {
 	return cc.writeMessageAsyncWithCleanup(req, nil)
 }
@@ -1190,7 +1189,7 @@ func (cc *Conn) writeMessageAsyncWithCleanup(req *pool.Message, midCleanup func(
 		}
 	}()
 	if err := cc.session.WriteMessage(wireReq); err != nil {
-		if wireReq.Type() != message.Confirmable || !cc.leaveToRetransmission(err) {
+		if wireReq.Type() != message.Confirmable || !cc.leaveToRetransmission(wireReq, err) {
 			return fmt.Errorf(errFmtWriteRequest, err)
 		}
 	}
@@ -1205,12 +1204,21 @@ func (cc *Conn) writeMessageAsyncWithCleanup(req *pool.Message, midCleanup func(
 // loss. A retransmission that fails the same way also counts as sent (see
 // retransmitMidHandler), so the back-off is that of a loss throughout. The
 // error is reported to Errors.
-func (cc *Conn) leaveToRetransmission(err error) bool {
+func (cc *Conn) leaveToRetransmission(msg *pool.Message, err error) bool {
 	if !coapNet.IsTransientSendError(err) {
 		return false
 	}
-	cc.errors(fmt.Errorf(errFmtWriteRequest, err))
+	cc.errors(fmt.Errorf(errFmtWrite(msg), err))
 	return true
+}
+
+// errFmtWrite returns the format of a write error of msg: a request, or a
+// response such as a confirmable notification.
+func errFmtWrite(msg *pool.Message) string {
+	if isRequestClassCode(msg.Code()) {
+		return errFmtWriteRequest
+	}
+	return errFmtWriteResponse
 }
 
 func (cc *Conn) writeMessage(req *pool.Message) error {
@@ -1247,7 +1255,7 @@ func (cc *Conn) writeMessage(req *pool.Message) error {
 		return &client.RequestNotSentError{Err: err}
 	}
 	defer closeFn()
-	if err := cc.session.WriteMessage(wireReq); err != nil && !cc.leaveToRetransmission(err) {
+	if err := cc.session.WriteMessage(wireReq); err != nil && !cc.leaveToRetransmission(wireReq, err) {
 		return fmt.Errorf(errFmtWriteRequest, err)
 	}
 	sent = true
@@ -2053,8 +2061,13 @@ func (cc *Conn) sendRegularResponse(reqType message.Type, reqMessageID int32, ca
 		w.Message().SetType(message.Acknowledgement)
 		w.Message().SetMessageID(reqMessageID)
 	} else {
-		// A response to NON is sent as a separate CON message with a fresh MID.
-		w.Message().SetType(message.Confirmable)
+		// A response to NON is sent as NON with a fresh MID (RFC 7252
+		// §5.2.3). As NON it is not retransmitted: a lost response is
+		// recovered only if the client repeats its request (RFC 7252 §4.3),
+		// and a request from a spoofed address costs one datagram and no
+		// state, instead of up to 1 + MAX_RETRANSMIT datagrams over
+		// MAX_TRANSMIT_SPAN (RFC 7252 §11.3).
+		w.Message().SetType(message.NonConfirmable)
 		w.Message().SetMessageID(cc.GetMessageID())
 	}
 	if reqType == message.Confirmable || reqType == message.NonConfirmable {
@@ -2170,11 +2183,11 @@ func (cc *Conn) handleRequest(w *responsewriter.ResponseWriter[*Conn], req *pool
 // and the loss is recovered as one: a response to a confirmable request is
 // already in the deduplication cache (RFC 7252 §4.5), so the peer's
 // retransmission is answered from it, and a confirmable message this side
-// sends, a request or the separate response to a non-confirmable request,
-// stays in its retransmission queue (see leaveToRetransmission). Closing the
-// connection would instead discard the deduplication cache and any
-// Block1/Block2 transfer state (RFC 7959 §2.5), turning a recoverable loss
-// into a failed transfer.
+// sends stays in its retransmission queue (see leaveToRetransmission). The
+// response to a non-confirmable request is non-confirmable and is lost, as
+// a lost datagram would be (RFC 7252 §4.3). Closing the connection would
+// instead discard the deduplication cache and any Block1/Block2 transfer
+// state (RFC 7959 §2.5), turning a recoverable loss into a failed transfer.
 func (cc *Conn) handleResponseWriteError(err error) {
 	if !coapNet.IsTransientSendError(err) {
 		cc.closeConnection()
@@ -2881,23 +2894,26 @@ func (cc *Conn) checkMidHandlerContainer(now time.Time, maxRetransmit uint32, ke
 	if !value.Retransmit(now) {
 		return
 	}
-	cc.retransmitMidHandler(key, maxRetransmit, value)
+	cc.retransmitMidHandler(now, key, maxRetransmit, value)
 }
 
-func (cc *Conn) retransmitMidHandler(key int32, maxRetransmit uint32, value *midElement) {
+// retransmitMidHandler retransmits value's message at now, the time of the
+// check that found it due, so the next timeout counts from the same clock as
+// the checks.
+func (cc *Conn) retransmitMidHandler(now time.Time, key int32, maxRetransmit uint32, value *midElement) {
 	msg, ok, err := value.GetMessage(cc)
 	if err != nil {
 		cc.reportMidHandlerMessageError(key, value, err)
 		return
 	}
 	if !ok {
-		value.MarkRetransmitted(time.Now())
+		value.MarkRetransmitted(now)
 		return
 	}
 	defer cc.ReleaseMessage(msg)
 	err = cc.session.WriteMessage(msg)
 	if err == nil {
-		value.MarkRetransmitted(time.Now())
+		value.MarkRetransmitted(now)
 		return
 	}
 	if coapNet.IsTransientSendError(err) {
@@ -2905,14 +2921,14 @@ func (cc *Conn) retransmitMidHandler(key int32, maxRetransmit uint32, value *mid
 		// transmission (RFC 7252 §4.2), so the exchange ends after
 		// MAX_RETRANSMIT with exponential back-off instead of a retry on
 		// every check.
-		value.MarkRetransmitted(time.Now())
-		cc.errors(fmt.Errorf(errFmtWriteRequest, err))
+		value.MarkRetransmitted(now)
+		cc.errors(fmt.Errorf(errFmtWrite(msg), err))
 		return
 	}
 	if value.MarkRetransmissionFailed(maxRetransmit) {
 		cc.removeFailedMidHandler(key, value, err)
 	}
-	cc.errors(fmt.Errorf(errFmtWriteRequest, err))
+	cc.errors(fmt.Errorf(errFmtWrite(msg), err))
 }
 
 func (cc *Conn) expireMidHandler(key int32, value *midElement) {
