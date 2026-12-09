@@ -30,9 +30,11 @@ import (
 // after Discover returns. Its return may therefore come after ctx ends: receiverFunc must
 // return promptly, must not wait for the caller of Discover and must not take
 // locks the caller holds.
-// When the server shuts down, the returned error wraps ErrServerClosed; test
-// for it to tell a shutdown from the end of ctx. For compatibility the error
-// also wraps the server context's context.Canceled.
+// When the server shuts down before ctx ends, the returned error wraps
+// ErrServerClosed; test for it to tell a shutdown from the end of ctx. For
+// compatibility the error also wraps the server context's context.Canceled.
+// A discovery whose ctx has ended has ended normally and returns nil, even if
+// the server shut down at the same time.
 func (s *Server) Discover(ctx context.Context, address, path string, receiverFunc func(cc *client.Conn, resp *pool.Message), opts ...coapNet.MulticastOption) error {
 	token, err := s.cfg.GetToken()
 	if err != nil {
@@ -66,9 +68,12 @@ var ErrNilReceiverFunc = errors.New("receiverFunc must not be nil")
 // receiverFunc is never called after DiscoveryRequest returns. Its return may therefore come after
 // the request's context ends: receiverFunc must return promptly, must not wait
 // for the caller of DiscoveryRequest and must not take locks the caller holds.
-// When the server shuts down, the returned error wraps ErrServerClosed; test
-// for it to tell a shutdown from the end of the request's context. For
-// compatibility the error also wraps the server context's context.Canceled.
+// When the server shuts down before the request's context ends, the returned
+// error wraps ErrServerClosed; test for it to tell a shutdown from the end of
+// the request's context. For compatibility the error also wraps the server
+// context's context.Canceled. A discovery whose request context has ended has
+// ended normally and returns nil, even if the server shut down at the same
+// time.
 func (s *Server) DiscoveryRequest(req *pool.Message, address string, receiverFunc func(cc *client.Conn, resp *pool.Message), opts ...coapNet.MulticastOption) error {
 	if receiverFunc == nil {
 		return ErrNilReceiverFunc

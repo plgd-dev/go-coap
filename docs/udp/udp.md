@@ -127,10 +127,11 @@ may therefore come later than the context's deadline: `receiverFunc` must
 return promptly,
 must not wait for the caller and must not take locks the caller holds. They
 also stop waiting for the server to start serving when the context ends. When
-the server shuts down, the error they return wraps `server.ErrServerClosed`;
-test for it with `errors.Is` to tell a shutdown from the end of the context.
-For compatibility the error also wraps the server context's
-`context.Canceled`.
+the server shuts down before the context ends, the error they return wraps
+`server.ErrServerClosed`; test for it with `errors.Is` to tell a shutdown from
+the end of the context. For compatibility the error also wraps the server
+context's `context.Canceled`. A discovery whose context has ended has ended
+normally and returns `nil`, even if the server shut down at the same time.
 
 ```go
 ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
