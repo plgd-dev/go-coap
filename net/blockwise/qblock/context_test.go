@@ -87,3 +87,46 @@ func TestQBlockScheduledSetsPreserveContext(t *testing.T) {
 	require.Empty(t, cc.jobs)
 	require.Equal(t, 3, sent)
 }
+
+func TestQBlockDeregistrationReceiveStopsAtDeadlineWhileLateNotificationsQueue(t *testing.T) {
+	request := pool.NewMessage(context.Background())
+	request.SetObserve(1)
+	receives := 0
+	released := 0
+	deadline := time.Now().Add(50 * time.Millisecond)
+	exchange := &contextExchange{receive: func(context.Context) *pool.Message {
+		// Like a Q-Block route, return a queued response without checking
+		// the receive context.
+		receives++
+		if receives == 1 {
+			time.Sleep(time.Until(deadline))
+		}
+		notification := pool.NewMessage(context.Background())
+		notification.SetObserve(uint32(receives + 1))
+		return notification
+	}}
+	response, err := receiveQBlockResponseTo(request, exchange, deadline, func(*pool.Message) { released++ })
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.Nil(t, response)
+	require.Equal(t, 1, receives)
+	require.Equal(t, 1, released)
+}
+
+func TestQBlockDeregistrationReceiveStopsWhenRequestIsCanceled(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	request := pool.NewMessage(ctx)
+	request.SetObserve(1)
+	receives := 0
+	exchange := &contextExchange{receive: func(context.Context) *pool.Message {
+		receives++
+		cancel()
+		notification := pool.NewMessage(context.Background())
+		notification.SetObserve(2)
+		return notification
+	}}
+	response, err := receiveQBlockResponseTo(request, exchange, time.Now().Add(time.Minute), func(*pool.Message) {})
+	require.ErrorIs(t, err, context.Canceled)
+	require.Nil(t, response)
+	require.Equal(t, 1, receives)
+}

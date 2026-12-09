@@ -54,7 +54,9 @@ func receiveQBlockResponse(ctx context.Context, exchange Exchange, deadline time
 // receiveQBlockResponseTo receives a response to request. The response to a
 // deregistration (Observe 1) carries no Observe option (RFC 7641 section
 // 3.6): a response with one, on the same token, is a late block of a
-// notification. It is released and not taken for the response.
+// notification. It is released and not taken for the response. The deadline
+// and the request context are checked after each released response, because
+// an exchange returns queued responses without checking its context.
 func receiveQBlockResponseTo(request *pool.Message, exchange Exchange, deadline time.Time,
 	release func(*pool.Message),
 ) (*pool.Message, error) {
@@ -64,6 +66,12 @@ func receiveQBlockResponseTo(request *pool.Message, exchange Exchange, deadline 
 			return response, err
 		}
 		release(response)
+		if err = request.Context().Err(); err != nil {
+			return nil, err
+		}
+		if !time.Now().Before(deadline) {
+			return nil, context.DeadlineExceeded
+		}
 	}
 }
 
