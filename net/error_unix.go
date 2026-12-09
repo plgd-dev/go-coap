@@ -21,10 +21,23 @@ func IsMessageSizeError(err error) bool {
 }
 
 // IsTransientSendError reports whether a datagram write failed because of a
-// transient local resource shortage (for example ENOBUFS returned by macOS
-// when the interface queue is full). The datagram was not sent, which for UDP
+// transient local resource shortage. The datagram was not sent, which for UDP
 // is equivalent to a lost datagram (RFC 7252 §4.2): the connection stays
 // usable and CoAP retransmission recovers the exchange.
+//
+// Each errno it accepts means that the kernel did not queue this datagram,
+// and none of them changes the state of the socket:
+//   - ENOBUFS: the interface queue or the socket send buffer is full, as macOS
+//     and the BSDs report when a burst outpaces the interface;
+//   - ENOMEM: the kernel could not allocate the buffer for the datagram, as
+//     Linux can report under memory pressure;
+//   - EAGAIN and EWOULDBLOCK: the send buffer is full. The Go runtime waits
+//     for a non-blocking socket to become writable, so these reach the caller
+//     only from a socket used outside the runtime poller.
+//
+// If the shortage persists, every write fails the same way, and the exchange
+// ends by its retransmission limit (RFC 7252 §4.2) as for any lost datagram;
+// closing the connection would not free the resource either.
 func IsTransientSendError(err error) bool {
 	return errors.Is(err, syscall.ENOBUFS) ||
 		errors.Is(err, syscall.EAGAIN) ||
