@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"fmt"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -455,4 +456,58 @@ func TestDiscoveryOnStoppedServerReportsServerClosed(t *testing.T) {
 	err := s.Discover(ctx, "127.0.0.1:5683", "/oic/res", func(*client.Conn, *pool.Message) {})
 	require.ErrorIs(t, err, ErrServerClosed)
 	require.NoError(t, ctx.Err())
+}
+
+// A discovery after the server has served and stopped fails with an error
+// that wraps ErrServerClosed, whichever way the server stopped serving.
+func TestDiscoveryAfterServeReportsServerClosed(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		stop func(*Server, *coapNet.UDPConn)
+	}{
+		{name: "stopped", stop: func(s *Server, _ *coapNet.UDPConn) { s.Stop() }},
+		{name: "listener-closed", stop: func(_ *Server, l *coapNet.UDPConn) { _ = l.Close() }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := New()
+			t.Cleanup(s.Stop)
+			listener, err := coapNet.NewListenUDP("udp4", "127.0.0.1:0")
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = listener.Close() })
+			served := make(chan error, 1)
+			go func() { served <- s.Serve(listener) }()
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_, err = s.connWithin(ctx)
+			require.NoError(t, err)
+
+			tc.stop(s, listener)
+			select {
+			case serveErr := <-served:
+				t.Logf("Serve returned: %v", serveErr) // the error depends on how the server stopped
+			case <-time.After(5 * time.Second):
+				t.Fatal("Serve did not return")
+			}
+			// connWithin picks at random between a started and a shut down
+			// server when both apply, so try it several times.
+			for range 20 {
+				err = s.Discover(ctx, "127.0.0.1:5683", "/oic/res", func(*client.Conn, *pool.Message) {})
+				require.ErrorIs(t, err, ErrServerClosed)
+			}
+			require.NoError(t, ctx.Err())
+		})
+	}
+}
+
+// A failed write is attributed to the server only once the server has shut
+// down; the end of the caller's own context is not.
+func TestServerClosedErrorKeepsTheWriteError(t *testing.T) {
+	s := New()
+	writeErr := fmt.Errorf("cannot write: %w", context.Canceled)
+	require.Same(t, writeErr, s.serverClosedError(writeErr))
+
+	s.Stop()
+	err := s.serverClosedError(writeErr)
+	require.ErrorIs(t, err, ErrServerClosed)
+	require.ErrorIs(t, err, writeErr)
 }

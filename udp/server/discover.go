@@ -104,14 +104,14 @@ func (s *Server) DiscoveryRequest(req *pool.Message, address string, receiverFun
 	}()
 
 	if err = s.sendDiscovery(listen, c, addr, data, opts...); err != nil {
-		return err
+		return s.serverClosedError(err)
 	}
 
 	select {
 	case <-listen.Done():
 		return nil
 	case <-s.ctx.Done():
-		return fmt.Errorf("server was closed: %w: %w", ErrServerClosed, s.ctx.Err())
+		return s.serverClosedError(errors.New("server was closed"))
 	}
 }
 
@@ -139,16 +139,28 @@ func (s *Server) connWithin(ctx context.Context) (*coapNet.UDPConn, error) {
 	select {
 	case <-serverStartedChan:
 	case <-s.ctx.Done():
-		return nil, fmt.Errorf("server doesn't serve connection: %w: %w", ErrServerClosed, s.ctx.Err())
+		return nil, s.serverClosedError(errors.New("server doesn't serve connection"))
 	case <-ctx.Done():
 		return nil, fmt.Errorf("server doesn't serve connection: %w", ctx.Err())
 	}
 	s.listenMutex.Lock()
 	defer s.listenMutex.Unlock()
 	if s.listen == nil {
-		return nil, errors.New("server doesn't serve connection")
+		// The server started serving and has stopped since; a server serves
+		// once, so it will not serve again.
+		return nil, fmt.Errorf("server doesn't serve connection: %w", ErrServerClosed)
 	}
 	return s.listen, nil
+}
+
+// serverClosedError returns err, wrapping also ErrServerClosed and the server
+// context's error when the server has shut down, so the caller can tell a
+// shutdown from the end of its own context.
+func (s *Server) serverClosedError(err error) error {
+	if ctxErr := s.ctx.Err(); ctxErr != nil {
+		return fmt.Errorf("%w: %w: %w", err, ErrServerClosed, ctxErr)
+	}
+	return err
 }
 
 // multicastResponseHandler dispatches the responses to one discovery to its
