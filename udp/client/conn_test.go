@@ -439,11 +439,16 @@ func testParallelConnGet(t *testing.T, numParallel int) {
 					if !assert.NoError(t, err) {
 						return
 					}
-					assert.Equal(t, tt.wantCode, got.Code())
+					if !assert.Equal(t, tt.wantCode, got.Code()) {
+						return
+					}
 					if tt.wantContentFormat != nil {
 						ct, err := got.ContentFormat()
 						assert.NoError(t, err)
 						assert.Equal(t, *tt.wantContentFormat, ct)
+						if !assert.NotNil(t, got.Body()) {
+							return
+						}
 						buf := bytes.NewBuffer(nil)
 						_, err = buf.ReadFrom(got.Body())
 						assert.NoError(t, err)
@@ -706,12 +711,19 @@ func testConnPost(t *testing.T, numParallel int) {
 						assert.Error(t, err)
 						return
 					}
-					assert.NoError(t, err)
-					assert.Equal(t, tt.wantCode, got.Code())
+					if !assert.NoError(t, err) {
+						return
+					}
+					if !assert.Equal(t, tt.wantCode, got.Code()) {
+						return
+					}
 					if tt.wantContentFormat != nil {
 						ct, err := got.ContentFormat()
 						assert.NoError(t, err)
 						assert.Equal(t, *tt.wantContentFormat, ct)
+						if !assert.NotNil(t, got.Body()) {
+							return
+						}
 						buf := bytes.NewBuffer(nil)
 						_, err = buf.ReadFrom(got.Body())
 						assert.NoError(t, err)
@@ -848,12 +860,19 @@ func testConnPut(t *testing.T, numParallel int) {
 						assert.Error(t, err)
 						return
 					}
-					assert.NoError(t, err)
-					assert.Equal(t, tt.wantCode, got.Code())
+					if !assert.NoError(t, err) {
+						return
+					}
+					if !assert.Equal(t, tt.wantCode, got.Code()) {
+						return
+					}
 					if tt.wantContentFormat != nil {
 						ct, err := got.ContentFormat()
 						assert.NoError(t, err)
 						assert.Equal(t, *tt.wantContentFormat, ct)
+						if !assert.NotNil(t, got.Body()) {
+							return
+						}
 						buf := bytes.NewBuffer(nil)
 						_, err = buf.ReadFrom(got.Body())
 						assert.NoError(t, err)
@@ -970,12 +989,19 @@ func testConnDelete(t *testing.T, numParallel int) {
 						assert.Error(t, err)
 						return
 					}
-					assert.NoError(t, err)
-					assert.Equal(t, tt.wantCode, got.Code())
+					if !assert.NoError(t, err) {
+						return
+					}
+					if !assert.Equal(t, tt.wantCode, got.Code()) {
+						return
+					}
 					if tt.wantContentFormat != nil {
 						ct, err := got.ContentFormat()
 						assert.NoError(t, err)
 						assert.Equal(t, *tt.wantContentFormat, ct)
+						if !assert.NotNil(t, got.Body()) {
+							return
+						}
 						buf := bytes.NewBuffer(nil)
 						_, err = buf.ReadFrom(got.Body())
 						assert.NoError(t, err)

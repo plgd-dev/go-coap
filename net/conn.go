@@ -193,7 +193,9 @@ func shouldCloseDTLSWrite(err error, _ int, started bool) bool {
 }
 
 func shouldCloseDTLSClientWrite(err error, _ int, started bool) bool {
-	if err == nil || !started || errors.Is(err, context.Canceled) || isWriteTimeout(err) || IsMessageSizeError(err) {
+	// A transient local send error drops the record, which DTLS tolerates as a
+	// lost record (RFC 6347 §4.1.2), so it does not end the association.
+	if err == nil || !started || errors.Is(err, context.Canceled) || isWriteTimeout(err) || IsMessageSizeError(err) || IsTransientSendError(err) {
 		return false
 	}
 	var temporaryErr interface{ Temporary() bool }

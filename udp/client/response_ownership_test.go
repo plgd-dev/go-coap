@@ -42,8 +42,8 @@ func TestReceivedMessageMetadataCapturedBeforeDelivery(t *testing.T) {
 	require.NotNil(t, written)
 	require.Equal(t, codes.Content, written.Code(),
 		"reused input options must not enable Q datagram validation")
-	require.Equal(t, message.Confirmable, written.Type(),
-		"reused input options must not change the original response mode")
+	require.Equal(t, message.NonConfirmable, written.Type(),
+		"a response to a NON request is NON (RFC 7252 §5.2.3)")
 }
 
 func TestHijackedResponseCanBeReleasedImmediately(t *testing.T) {

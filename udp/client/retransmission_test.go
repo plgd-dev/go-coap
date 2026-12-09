@@ -117,7 +117,7 @@ func TestMIDHandlerACKRacesWithConnectionClose(t *testing.T) {
 		waitForAcknowledge := make(chan error, 2)
 		var cleanupCalls stdatomic.Int32
 		closeResult := make(chan error, 1)
-		closeFn, err := cc.prepareWriteMessage(req, func(_ *responsewriter.ResponseWriter[*Conn], _ *pool.Message) {
+		closeFn, _, err := cc.prepareWriteMessage(req, func(_ *responsewriter.ResponseWriter[*Conn], _ *pool.Message) {
 			notifyWaitForAcknowledge(waitForAcknowledge, nil)
 		}, waitForAcknowledge, func() { cleanupCalls.Add(1) })
 		require.NoError(t, err)
@@ -173,7 +173,7 @@ func TestMIDHandlerTimeoutRacesWithACK(t *testing.T) {
 		req.SetMessageID(124)
 		waitForAcknowledge := make(chan error, 2)
 		var cleanupCalls stdatomic.Int32
-		closeFn, err := cc.prepareWriteMessage(req, func(_ *responsewriter.ResponseWriter[*Conn], _ *pool.Message) {
+		closeFn, _, err := cc.prepareWriteMessage(req, func(_ *responsewriter.ResponseWriter[*Conn], _ *pool.Message) {
 			notifyWaitForAcknowledge(waitForAcknowledge, nil)
 		}, waitForAcknowledge, func() { cleanupCalls.Add(1) })
 		require.NoError(t, err)
@@ -241,7 +241,7 @@ func TestMIDWriteFailureRacesWithConnectionClose(t *testing.T) {
 		var cleanupCalls stdatomic.Int32
 		writeDone := make(chan error, 1)
 		go func() {
-			writeDone <- cc.writeMessageAsyncWithPendingResponseAndCleanup(req, true, func() {
+			writeDone <- cc.writeMessageAsyncWithCleanup(req, func() {
 				cleanupCalls.Add(1)
 			})
 		}()
@@ -304,7 +304,7 @@ func TestBlock2ContinuationContextLivesUntilMIDCleanup(t *testing.T) {
 	default:
 	}
 
-	cc.retransmitMidHandler(firstSend.MessageID(), cc.transmission.maxRetransmit.Load(), element)
+	cc.retransmitMidHandler(newExpirationClock(time.Now()), firstSend.MessageID(), cc.transmission.maxRetransmit.Load(), element)
 	require.Equal(t, 2, session.writtenCount(), "the retained continuation must be retransmittable")
 	select {
 	case <-continuationContext.Done():
