@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"net"
 	"sync"
@@ -520,9 +521,11 @@ func TestServerClosedErrorKeepsTheWriteError(t *testing.T) {
 	s.stopped = true
 	s.listenMutex.Unlock()
 	require.NoError(t, s.ctx.Err())
-	err := s.serverClosedError(writeErr)
+	otherErr := errors.New("write failed")
+	err := s.serverClosedError(otherErr)
 	require.ErrorIs(t, err, ErrServerClosed)
-	require.ErrorIs(t, err, writeErr)
+	require.ErrorIs(t, err, otherErr)
+	require.ErrorIs(t, err, context.Canceled, "the error must wrap context.Canceled before the context is canceled")
 
 	s.Stop()
 	err = s.serverClosedError(writeErr)

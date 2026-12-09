@@ -142,11 +142,17 @@ go func() {
 		fmt.Println(code)
 	}
 }()
-err := server.Discover(ctx, "224.0.1.187:5683", "/oic/res",
+// srv is a *server.Server that is serving.
+err := srv.Discover(ctx, "224.0.1.187:5683", "/oic/res",
 	func(cc *client.Conn, resp *pool.Message) {
 		results <- resp.Code() // the reader keeps up, so the send returns
 	})
 close(results) // no receiverFunc call runs after Discover returns
+if errors.Is(err, server.ErrServerClosed) {
+	log.Println("the server shut down during the discovery")
+} else if err != nil {
+	log.Println(err)
+}
 ```
 
 ## Protocol diagnostics

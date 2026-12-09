@@ -168,14 +168,17 @@ func (s *Server) connWithin(ctx context.Context) (*coapNet.UDPConn, error) {
 	return s.listen, nil
 }
 
-// closedError returns an error that wraps ErrServerClosed and, once the
-// server's context has ended, its error too, as it did before ErrServerClosed
-// was wrapped.
+// closedError returns an error that wraps ErrServerClosed and, for
+// compatibility, context.Canceled, which the error wrapped before
+// ErrServerClosed. Stop marks the server stopped before it cancels the
+// server's context, so context.Canceled is wrapped even if the context has not
+// been canceled yet.
 func (s *Server) closedError() error {
-	if ctxErr := s.ctx.Err(); ctxErr != nil {
-		return fmt.Errorf("discovery: %w: %w", ErrServerClosed, ctxErr)
+	ctxErr := s.ctx.Err()
+	if ctxErr == nil {
+		ctxErr = context.Canceled
 	}
-	return fmt.Errorf("discovery: %w", ErrServerClosed)
+	return fmt.Errorf("discovery: %w: %w", ErrServerClosed, ctxErr)
 }
 
 // serverClosedError returns err, also wrapping ErrServerClosed once the server
