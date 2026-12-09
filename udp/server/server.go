@@ -579,11 +579,6 @@ func (s *Server) waitForPendingCloses() {
 	}
 }
 
-func (s *Server) conn() *coapNet.UDPConn {
-	c, _ := s.connWithin(context.Background())
-	return c
-}
-
 const closeKey = "gocoapCloseConnection"
 
 var (

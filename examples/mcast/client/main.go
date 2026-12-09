@@ -112,6 +112,8 @@ func main() {
 
 		// DiscoveryRequest returns only after the callbacks in progress have
 		// returned, so numDevices and numDuplicit can be read once it returns.
+		// The callback must therefore return promptly and must not wait for
+		// the caller of DiscoveryRequest (see docs/udp/udp.md).
 		err = s.DiscoveryRequest(req, "224.0.1.187:5683", func(cc *client.Conn, _ *pool.Message) {
 			_, loaded := duplicit.LoadOrStore(cc.RemoteAddr().String(), true)
 			if loaded {

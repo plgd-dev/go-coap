@@ -74,7 +74,10 @@ func serveForDiscovery(t *testing.T) *Server {
 		require.NoError(t, <-served)
 		_ = listener.Close()
 	})
-	require.Eventually(t, func() bool { return s.conn() != nil }, time.Second, time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, err = s.connWithin(ctx)
+	require.NoError(t, err)
 	return s
 }
 
@@ -298,6 +301,19 @@ func TestMulticastResponseHandlerRejectsAfterListenEnds(t *testing.T) {
 func TestDiscoveryRejectsNilReceiverFunc(t *testing.T) {
 	s := New()
 	t.Cleanup(s.Stop)
-	require.ErrorIs(t, s.Discover(context.Background(), "127.0.0.1:5683", "/oic/res", nil), errNilReceiverFunc)
-	require.ErrorIs(t, s.DiscoveryRequest(newDiscoveryRequest(context.Background(), t, message.Token("n")), "127.0.0.1:5683", nil), errNilReceiverFunc)
+	require.ErrorIs(t, s.Discover(context.Background(), "127.0.0.1:5683", "/oic/res", nil), ErrNilReceiverFunc)
+	require.ErrorIs(t, s.DiscoveryRequest(newDiscoveryRequest(context.Background(), t, message.Token("n")), "127.0.0.1:5683", nil), ErrNilReceiverFunc)
+}
+
+// A discovery whose context has already ended fails without sending, even
+// on a serving server.
+func TestDiscoveryWithEndedContextFails(t *testing.T) {
+	s := serveForDiscovery(t)
+	peer := newDiscoveryPeer(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	for range 20 {
+		err := s.Discover(ctx, peer.addr(), "/oic/res", func(*client.Conn, *pool.Message) {})
+		require.ErrorIs(t, err, context.Canceled)
+	}
 }

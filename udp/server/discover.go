@@ -45,7 +45,9 @@ func (s *Server) Discover(ctx context.Context, address, path string, receiverFun
 	return s.DiscoveryRequest(req, address, receiverFunc, opts...)
 }
 
-var errNilReceiverFunc = errors.New("receiverFunc must not be nil")
+// ErrNilReceiverFunc is returned by Discover and DiscoveryRequest for a nil
+// receiverFunc.
+var ErrNilReceiverFunc = errors.New("receiverFunc must not be nil")
 
 // DiscoveryRequest sends request to multicast/unicast address and wait for responses until request timeouts or server shutdown.
 // For unicast there is a difference against the Dial. The Dial is connection-oriented and it means that, if you send a request to an address, the peer must send the response from the same
@@ -61,7 +63,7 @@ var errNilReceiverFunc = errors.New("receiverFunc must not be nil")
 // for the caller of DiscoveryRequest and must not take locks the caller holds.
 func (s *Server) DiscoveryRequest(req *pool.Message, address string, receiverFunc func(cc *client.Conn, resp *pool.Message), opts ...coapNet.MulticastOption) error {
 	if receiverFunc == nil {
-		return errNilReceiverFunc
+		return ErrNilReceiverFunc
 	}
 	token := req.Token()
 	if len(token) == 0 {
@@ -120,6 +122,9 @@ func (s *Server) DiscoveryRequest(req *pool.Message, address string, receiverFun
 // connWithin waits for the server to start serving and returns its connection,
 // or an error once ctx ends or the server shuts down first.
 func (s *Server) connWithin(ctx context.Context) (*coapNet.UDPConn, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("server doesn't serve connection: %w", err)
+	}
 	s.listenMutex.Lock()
 	serverStartedChan := s.serverStartedChan
 	s.listenMutex.Unlock()
