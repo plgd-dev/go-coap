@@ -883,9 +883,7 @@ func TestQBlockFETCHObserveRecoveryRepeatsPayload(t *testing.T) {
 	req.SetContentFormat(message.AppJSON)
 	req.SetBody(bytes.NewReader(requestBody))
 	bodies := make(chan []byte, 4)
-	// Closing the connection ends the observation: Cancel would race the
-	// remaining blocks of the notification on the same token.
-	_, err = cc.DoObserve(req, func(response *pool.Message) {
+	observation, err := cc.DoObserve(req, func(response *pool.Message) {
 		body, readErr := response.ReadBody()
 		if readErr != nil {
 			t.Errorf("cannot read Observe body: %v", readErr)
@@ -919,4 +917,7 @@ func TestQBlockFETCHObserveRecoveryRepeatsPayload(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
 	}
+	// The server may still send blocks of the notification on the token of
+	// the observation: they are not the response to the deregistration.
+	require.NoError(t, observation.Cancel(ctx))
 }

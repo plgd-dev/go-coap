@@ -353,7 +353,7 @@ func (s *q2BodyReceiver[C]) receive() (*pool.Message, error) {
 	if !s.partialExpires.IsZero() && s.partialExpires.Before(deadline) {
 		deadline = s.partialExpires
 	}
-	return receiveQBlockResponse(s.req.Context(), s.exchange, deadline)
+	return receiveQBlockResponseTo(s.req, s.exchange, deadline, s.b.cc.ReleaseMessage)
 }
 
 func (s *q2BodyReceiver[C]) recover(receiveErr error) error {

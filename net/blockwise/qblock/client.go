@@ -226,7 +226,7 @@ func (s *q1BodySender[C]) final(response *pool.Message) (*pool.Message, error) {
 }
 
 func (s *q1BodySender[C]) receive() (*pool.Message, error) {
-	return receiveQBlockResponse(s.request.Context(), s.exchange, s.deadline)
+	return receiveQBlockResponseTo(s.request, s.exchange, s.deadline, s.b.cc.ReleaseMessage)
 }
 
 func (s *q1BodySender[C]) run() (*pool.Message, error) {
