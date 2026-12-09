@@ -897,9 +897,13 @@ func TestDuplicateNonConfirmableRequestRepeatsResponseMessageID(t *testing.T) {
 		cc.ProcessReceivedMessageWithHandler(req, handler)
 		completed <- struct{}{}
 	}
-	cc := NewConnWithOpts(session, &cfg)
+	// A known counter, so the response's message ID is known.
+	counter := &atomic.Uint32{}
+	counter.Store(0x0fff)
+	cc := NewConnWithOpts(session, &cfg, WithMessageIDCounter(counter))
 
 	const peerMID = int32(0x3000)
+	const responseMID = int32(0x1000)
 	send := func() *pool.Message {
 		t.Helper()
 		req := cc.AcquireMessage(context.Background())
@@ -923,12 +927,12 @@ func TestDuplicateNonConfirmableRequestRepeatsResponseMessageID(t *testing.T) {
 
 	first := send()
 	require.Equal(t, message.NonConfirmable, first.Type())
-	require.NotEqual(t, peerMID, first.MessageID())
+	require.Equal(t, responseMID, first.MessageID())
 	repeated := send()
 	require.Equal(t, 2, session.writtenCount())
 	require.Equal(t, int32(1), handlerCalls.Load(), "the duplicate must be answered from the cache")
 	require.Equal(t, message.NonConfirmable, repeated.Type())
-	require.Equal(t, first.MessageID(), repeated.MessageID())
+	require.Equal(t, responseMID, repeated.MessageID())
 }
 
 // TestNonConfirmableDuplicateOfConfirmableRequestGetsOwnMessageID checks that
@@ -947,9 +951,13 @@ func TestNonConfirmableDuplicateOfConfirmableRequestGetsOwnMessageID(t *testing.
 		cc.ProcessReceivedMessageWithHandler(req, handler)
 		completed <- struct{}{}
 	}
-	cc := NewConnWithOpts(session, &cfg)
+	// A known counter, so the message ID the NON response gets is known.
+	counter := &atomic.Uint32{}
+	counter.Store(0x0fff)
+	cc := NewConnWithOpts(session, &cfg, WithMessageIDCounter(counter))
 
 	const peerMID = int32(0x3001)
+	const responseMID = int32(0x1000)
 	send := func(typ message.Type) *pool.Message {
 		t.Helper()
 		req := cc.AcquireMessage(context.Background())
@@ -977,7 +985,7 @@ func TestNonConfirmableDuplicateOfConfirmableRequestGetsOwnMessageID(t *testing.
 	repeated := send(message.NonConfirmable)
 	require.Equal(t, 2, session.writtenCount())
 	require.Equal(t, message.NonConfirmable, repeated.Type())
-	require.NotEqual(t, peerMID, repeated.MessageID())
+	require.Equal(t, responseMID, repeated.MessageID())
 }
 
 // TestNonConfirmableDuplicateOfEmptyAcknowledgementSendsNothing checks that
