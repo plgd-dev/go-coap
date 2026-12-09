@@ -38,9 +38,11 @@ import (
 // listening, it returns nil. Before the request has been written, while
 // Discover waits for the server to start serving or writes the request, the
 // end of ctx or a shutdown is returned as an error. The request counts as
-// written once the write returns without an error: for a multicast address,
-// a failure on an interface is reported to the WithMulticastInterfaceError
-// callback instead, so the discovery can go on even if no datagram was sent.
+// written once the write returns without an error. For a multicast address
+// with a WithMulticastInterfaceError callback, which is not set by default,
+// a failure on an interface is reported to the callback instead of being
+// returned, so the discovery can go on even if no datagram was sent; with
+// WithAnyMulticastInterface a write failure is always returned.
 func (s *Server) Discover(ctx context.Context, address, path string, receiverFunc func(cc *client.Conn, resp *pool.Message), opts ...coapNet.MulticastOption) error {
 	token, err := s.cfg.GetToken()
 	if err != nil {
@@ -83,9 +85,11 @@ var ErrNilReceiverFunc = errors.New("receiverFunc must not be nil")
 // nil. Before the request has been written, while DiscoveryRequest waits for
 // the server to start serving or writes the request, the end of the request's
 // context or a shutdown is returned as an error. The request counts as written
-// once the write returns without an error: for a multicast address, a failure
-// on an interface is reported to the WithMulticastInterfaceError callback
-// instead, so the discovery can go on even if no datagram was sent.
+// once the write returns without an error. For a multicast address with a
+// WithMulticastInterfaceError callback, which is not set by default, a failure
+// on an interface is reported to the callback instead of being returned, so
+// the discovery can go on even if no datagram was sent; with
+// WithAnyMulticastInterface a write failure is always returned.
 func (s *Server) DiscoveryRequest(req *pool.Message, address string, receiverFunc func(cc *client.Conn, resp *pool.Message), opts ...coapNet.MulticastOption) error {
 	if receiverFunc == nil {
 		return ErrNilReceiverFunc
@@ -185,13 +189,14 @@ func (s *Server) connWithin(ctx context.Context) (*coapNet.UDPConn, error) {
 // compatibility, context.Canceled, which the error wrapped before
 // ErrServerClosed. Stop marks the server stopped before it cancels the
 // server's context, so context.Canceled is wrapped even if the context has not
-// been canceled yet.
+// been canceled yet, and also if the context ended with the deadline of the
+// server's parent context, whose error is then wrapped as well.
 func (s *Server) closedError() error {
-	ctxErr := s.ctx.Err()
-	if ctxErr == nil {
-		ctxErr = context.Canceled
+	err := fmt.Errorf("discovery: %w: %w", ErrServerClosed, context.Canceled)
+	if ctxErr := s.ctx.Err(); ctxErr != nil && !errors.Is(ctxErr, context.Canceled) {
+		return fmt.Errorf("%w: %w", err, ctxErr)
 	}
-	return fmt.Errorf("discovery: %w: %w", ErrServerClosed, ctxErr)
+	return err
 }
 
 // serverClosedError returns err, also wrapping ErrServerClosed once the server

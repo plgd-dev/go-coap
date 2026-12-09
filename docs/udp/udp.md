@@ -136,10 +136,12 @@ shutdown from the end of the context. For compatibility the error also wraps
 down by the time the discovery stops listening, they return `nil`. Before the
 request has been written, while they wait for the server to start serving or
 write the request, the end of the context or a shutdown is returned as an
-error. The request counts as written once the write returns without an error:
-for a multicast address, a failure on an interface is reported to the
-`net.WithMulticastInterfaceError` callback instead, so the discovery can go on
-even if no datagram was sent.
+error. The request counts as written once the write returns without an error.
+For a multicast address with a `net.WithMulticastInterfaceError` callback,
+which is not set by default, a failure on an interface is reported to the
+callback instead of being returned, so the discovery can go on even if no
+datagram was sent; with `net.WithAnyMulticastInterface` a write failure is
+always returned.
 
 ```go
 ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
