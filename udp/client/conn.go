@@ -656,7 +656,8 @@ func (cc *Conn) initializeBlockwise() {
 }
 
 func (cc *Conn) initializeQBlockwise(cfg *Config) {
-	limitParallelRequests := limitparallelrequests.New(cfg.LimitClientParallelRequests, cfg.LimitClientEndpointParallelRequests, cc.do, cc.doObserve)
+	limitParallelRequests := limitparallelrequests.New(cfg.LimitClientParallelRequests, cfg.LimitClientEndpointParallelRequests, cc.do, cc.doObserve,
+		limitparallelrequests.WithDestination(cc.RemoteAddr))
 	cc.observationHandler = observation.NewHandler(cc, cfg.Handler, limitParallelRequests.Do)
 	cc.observationHandler.SetDebug(cc.debug)
 	cc.Client = client.New(cc, cc.observationHandler, cfg.GetToken, limitParallelRequests)
