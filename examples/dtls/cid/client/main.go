@@ -25,7 +25,7 @@ func main() {
 	// Create DTLS client on UDP listener.
 	client, err := piondtls.ClientWithOptions(udpconn, raddr,
 		piondtls.WithPSK(func(hint []byte) ([]byte, error) {
-			fmt.Printf("Server's hint: %s \n", hint)
+			fmt.Printf("Server's hint: %q\n", hint)
 			return []byte{0xAB, 0xC1, 0x23}, nil
 		}),
 		piondtls.WithPSKIdentityHint([]byte("Pion DTLS Client")),
@@ -62,7 +62,7 @@ func main() {
 	// Resume connection on new address with previous state.
 	client, err = piondtls.ResumeWithOptions(&state, udpconn, raddr,
 		piondtls.WithPSK(func(hint []byte) ([]byte, error) {
-			fmt.Printf("Server's hint: %s \n", hint)
+			fmt.Printf("Server's hint: %q\n", hint)
 			return []byte{0xAB, 0xC1, 0x23}, nil
 		}),
 		piondtls.WithPSKIdentityHint([]byte("Pion DTLS Client")),

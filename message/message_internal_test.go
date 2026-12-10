@@ -85,4 +85,17 @@ func TestMessageStringEscapesURIOptions(t *testing.T) {
 	}
 
 	require.Equal(t, `Code: GET, Token: , Path: "/safe\r\n\x1b", Queries: ["filter=x\r\n\x1b" "invalid=\xff"]`, msg.String())
+
+	// Unicode line and paragraph separators, NEL and bidi controls are escaped too.
+	msg.Options = Options{
+		{ID: URIPath, Value: []byte("a\u2028b\u0085c\u202ed")},
+	}
+	require.Equal(t, `Code: GET, Token: , Path: "/a\u2028b\u0085c\u202ed"`, msg.String())
+
+	// An invalid path is logged by its segments instead of being omitted.
+	msg.Options = Options{
+		{ID: URIPath, Value: []byte("a/b")},
+		{ID: URIPath, Value: append([]byte("c\n"), 0xff)},
+	}
+	require.Equal(t, `Code: GET, Token: , PathSegments(invalid): ["a/b" "c\n\xff"]`, msg.String())
 }

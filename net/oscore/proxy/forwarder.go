@@ -211,11 +211,11 @@ func (f *Forwarder) forwardFrom(
 		return message.Message{}, err
 	}
 	if f.RateLimit != nil && !f.RateLimit(ctx, peer, target) {
-		return message.Message{}, fmt.Errorf("%w: %s", ErrRateLimited, target.AuthorityURI())
+		return message.Message{}, fmt.Errorf("%w: %q", ErrRateLimited, target.AuthorityURI())
 	}
 	response, err := f.RoundTripper.RoundTrip(ctx, target, forwarded)
 	if err != nil {
-		return message.Message{}, fmt.Errorf("forward OSCORE request to %s: %w", target.AuthorityURI(), err)
+		return message.Message{}, fmt.Errorf("forward OSCORE request to %q: %w", target.AuthorityURI(), err)
 	}
 	if !oscore.IsResponseCode(response.Code) || !bytes.Equal(response.Token, request.Token) {
 		return message.Message{}, fmt.Errorf("%w: origin returned an invalid response code or token", ErrBadGateway)
@@ -267,7 +267,7 @@ func (f *Forwarder) validate(ctx context.Context, request message.Message) (osco
 		return oscore.ProxyTarget{}, fmt.Errorf("%w: Proxy-Uri must contain only an authority", ErrInvalidRequest)
 	}
 	if !f.AllowTarget(ctx, target) {
-		return oscore.ProxyTarget{}, fmt.Errorf("%w: %s", ErrTargetNotAllowed, target.AuthorityURI())
+		return oscore.ProxyTarget{}, fmt.Errorf("%w: %q", ErrTargetNotAllowed, target.AuthorityURI())
 	}
 	return target, nil
 }

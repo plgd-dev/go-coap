@@ -69,7 +69,7 @@ func main() {
 	if err != nil {
 		log.Fatalf("read OSCORE response: %v", err)
 	}
-	log.Printf("OSCORE response (%v): %s", response.Code(), body)
+	log.Printf("OSCORE response (%v): %q", response.Code(), body)
 }
 
 func loadMasterSecret() ([]byte, error) {

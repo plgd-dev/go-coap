@@ -72,7 +72,7 @@ func main() {
 	m.Handle("/b", mux.HandlerFunc(handleB))
 	l, err := coapNet.NewDTLSListener("udp", "127.0.0.1:5688", coapNet.NewDTLSServerOptions(
 		piondtls.WithPSK(func(hint []byte) ([]byte, error) {
-			fmt.Printf("Client's hint: %s \n", hint)
+			fmt.Printf("Client's hint: %q\n", hint)
 			return []byte{0xAB, 0xC1, 0x23}, nil
 		}),
 		piondtls.WithPSKIdentityHint([]byte("Pion DTLS Server")),
