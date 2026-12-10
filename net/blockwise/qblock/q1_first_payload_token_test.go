@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"net"
 	"testing"
 
 	"github.com/plgd-dev/go-coap/v3/message"
@@ -77,6 +78,44 @@ func TestQBlock1RetransmittedFirstPayloadKeepsObservationToken(t *testing.T) {
 			require.Equal(t, []message.Token{message.Token("observe"), tt.firstToken}, exchange.tokens[0])
 			require.Equal(t, []message.Token{message.Token("new")}, exchange.tokens[1])
 			require.Equal(t, []message.Token{message.Token("new")}, exchange.tokens[2])
+		})
+	}
+}
+
+// TestQBlock1EndsOnClosedExchange checks that only an expired receive
+// deadline makes the Q-Block1 sender send payloads again: an error such as a
+// closed exchange ends the transfer without another send.
+func TestQBlock1EndsOnClosedExchange(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		err   error
+		sends int
+	}{
+		{name: "closed exchange", err: net.ErrClosed},
+		{name: "receive deadline", err: context.DeadlineExceeded, sends: 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cc := &qTestTransport{testClient: newTestClient(), jobs: make(map[string]qBlockTestJob)}
+			b := New(cc, nil)
+			defer b.CloseQBlockTransfers()
+			request := pool.NewMessage(context.Background())
+			request.SetCode(codes.POST)
+			request.SetToken([]byte("request"))
+			body := bytes.Repeat([]byte{3}, 3*int(SZX16.Size()))
+			payloadSender, err := NewSender(bytes.NewReader(body), SZX16, int64(len(body)))
+			require.NoError(t, err)
+			exchange := &q1TokenTestExchange{tokens: make(map[int64][]message.Token)}
+			sender := &q1BodySender[*qTestTransport]{
+				b: b, request: request, sender: payloadSender, exchange: exchange, tag: []byte{1},
+				size: uint32(len(body)), szx: SZX16, blockCount: 3, next: 3, attempts: make(map[int64]int),
+			}
+			err = sender.timeout(tt.err)
+			if tt.sends == 0 {
+				require.ErrorIs(t, err, tt.err)
+			} else {
+				require.NoError(t, err)
+			}
+			require.Len(t, exchange.tokens[2], tt.sends)
 		})
 	}
 }

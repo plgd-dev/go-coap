@@ -2,6 +2,7 @@ package qblock
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -132,9 +133,15 @@ func (s *q1BodySender[C]) sendSet() error {
 	return s.send(nums)
 }
 
+// timeout recovers after receiveErr: only an expired receive deadline sends
+// payloads again; any other error, such as a closed
+// exchange, ends the transfer, as for Q-Block2.
 func (s *q1BodySender[C]) timeout(receiveErr error) error {
 	if s.request.Context().Err() != nil {
 		return s.request.Context().Err()
+	}
+	if !errors.Is(receiveErr, context.DeadlineExceeded) {
+		return receiveErr
 	}
 	switch {
 	case len(s.pendingRecovery) > 0:
