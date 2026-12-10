@@ -386,6 +386,7 @@ type Conn struct {
 	qLastBody             time.Time
 	qBodyNotBefore        time.Time
 	qBodyTag              string
+	qBodyCharged          bool
 	qRoutesMu             sync.Mutex
 	qRoutes               map[string]*qBlockRoute
 	qNotificationMIDs     map[int32]qNotificationMID

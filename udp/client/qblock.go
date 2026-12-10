@@ -834,11 +834,25 @@ func (cc *Conn) qBlockProbeRate(msg *pool.Message) error {
 	}
 }
 
+// isQBlockRecoveryControl reports a 4.08 or a GET or FETCH for Q-Block2 blocks
+// that carries no Q-Block1 body payload (RFC 9177 Section 10.3.3, Figure 15).
+// A FETCH payload carries Q-Block1 and Q-Block2 and is charged as its body.
+func isQBlockRecoveryControl(msg *pool.Message) bool {
+	if msg.Code() == codes.RequestEntityIncomplete {
+		return true
+	}
+	if (msg.Code() != codes.GET && msg.Code() != codes.FETCH) || !msg.HasOption(message.QBlock2) {
+		return false
+	}
+	if !msg.HasOption(message.QBlock1) {
+		return true
+	}
+	size, err := msg.BodySize()
+	return err != nil || size == 0
+}
+
 func qBlockRateIdentity(msg *pool.Message) (bool, string, int64, bool, error) {
-	control := msg.Code() == codes.RequestEntityIncomplete ||
-		(msg.Code() == codes.GET || msg.Code() == codes.FETCH) &&
-			msg.HasOption(message.QBlock2) && !msg.HasOption(message.QBlock1)
-	if control {
+	if isQBlockRecoveryControl(msg) {
 		wire, err := msg.MarshalWithEncoder(coder.DefaultCoder)
 		if err != nil {
 			return true, "", 0, false, err
@@ -869,7 +883,7 @@ func (cc *Conn) qBlockRateDeadline(control bool, bodyTag string, size int64) (ti
 	}
 	last, deadline := cc.qLastControl, cc.qControlNotBefore
 	if !control {
-		if bodyTag == cc.qBodyTag {
+		if cc.qBodyCharged && bodyTag == cc.qBodyTag {
 			return time.Time{}, nil
 		}
 		last, deadline = cc.qLastBody, cc.qBodyNotBefore
@@ -880,6 +894,7 @@ func (cc *Conn) qBlockRateDeadline(control bool, bodyTag string, size int64) (ti
 			cc.qLastControl, cc.qControlNotBefore = now, now.Add(cc.qBlockProbingDelay(size))
 		} else {
 			cc.qLastBody, cc.qBodyNotBefore, cc.qBodyTag = now, now.Add(cc.qBlockProbingDelay(size)), bodyTag
+			cc.qBodyCharged = true
 		}
 		return time.Time{}, nil
 	}

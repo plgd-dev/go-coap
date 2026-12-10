@@ -81,8 +81,24 @@ func TestQBlockFetchBodyPayloadIsNotChargedAsControl(t *testing.T) {
 	require.True(t, control)
 	require.True(t, charge)
 
-	msg.SetOptionUint32(message.QBlock1, 8)
+	// RFC 9177 Figure 15: a request for missing blocks has a Request-Tag and
+	// several Q-Block2 options, but no Q-Block1.
 	require.NoError(t, msg.SetRequestTag([]byte("fetch")))
+	msg.AddOptionUint32(message.QBlock2, 16)
+	control, _, _, charge, err = qBlockRateIdentity(msg)
+	require.NoError(t, err)
+	require.True(t, control)
+	require.True(t, charge)
+	msg.Remove(message.QBlock2)
+	msg.SetOptionUint32(message.QBlock2, 0)
+
+	msg.SetOptionUint32(message.QBlock1, 8)
+	control, _, _, charge, err = qBlockRateIdentity(msg)
+	require.NoError(t, err)
+	require.True(t, control, "Q-Block1 without a payload is not a body payload")
+	require.True(t, charge)
+
+	msg.SetBody(bytes.NewReader([]byte("fetch body")))
 	control, _, _, charge, err = qBlockRateIdentity(msg)
 	require.NoError(t, err)
 	require.False(t, control)
@@ -608,4 +624,17 @@ func TestQBlockNotificationsForgottenOnFirstDeregistrationPayload(t *testing.T) 
 	defer cc.ReleaseMessage(first)
 	cc.checkQObservationCancellation(first)
 	require.Empty(t, cc.qNotificationMIDs)
+}
+
+func TestQBlockBodyWithAnEmptyRequestTagIsCharged(t *testing.T) {
+	cc := &Conn{session: qContextSession{ctx: context.Background()}}
+	msg := pool.NewMessage(context.Background())
+	msg.SetCode(codes.PUT)
+	msg.SetType(message.NonConfirmable)
+	msg.SetOptionUint32(message.QBlock1, 8)
+	msg.SetOptionUint32(message.Size1, 1024)
+	require.NoError(t, msg.SetRequestTag([]byte{}))
+	require.NoError(t, cc.qBlockProbeRate(msg))
+	require.Greater(t, time.Until(cc.qBodyNotBefore), time.Second,
+		"RFC 9175 allows an empty Request-Tag: its first body is charged")
 }
