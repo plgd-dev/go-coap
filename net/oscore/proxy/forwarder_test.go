@@ -246,7 +246,7 @@ func TestParseAuthorityProxyURI(t *testing.T) {
 			t.Fatalf("parseAuthorityProxyURI(%q) = %v", proxyURI, err)
 		}
 	}
-	for _, proxyURI := range []string{"coap://origin.example/a", "coap://origin.example/a/..", "coap://origin.example/%2E", "coap://origin.example?q"} {
+	for _, proxyURI := range []string{"coap://origin.example/a", "coap://origin.example/a/..", "coap://origin.example/%2E", "coap://origin.example?q", "coap://origin.example?", "coap://origin.example/?"} {
 		if _, err := parseAuthorityProxyURI(proxyURI); !errors.Is(err, ErrInvalidRequest) {
 			t.Fatalf("parseAuthorityProxyURI(%q) = %v", proxyURI, err)
 		}
