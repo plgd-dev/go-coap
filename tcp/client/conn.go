@@ -95,6 +95,9 @@ type (
 )
 
 const (
+	// tcpKeepAlivePingWriteTimeout bounds the write of a Ping, which the
+	// keepalive sends from the periodic expiration check: a peer that stops
+	// reading must not stall that check, even when WriteTimeout is disabled.
 	tcpKeepAlivePingWriteTimeout   = 5 * time.Second
 	tcpOSCOREObserveCancelBackstop = 247 * time.Second
 )
@@ -793,6 +796,7 @@ func (cc *Conn) Context() context.Context {
 }
 
 // AsyncPing sends ping and receivedPong will be called when pong arrives. It returns cancellation of ping operation.
+// Writing the Ping takes at most 5 seconds, or WriteTimeout when that is shorter.
 func (cc *Conn) AsyncPing(receivedPong func()) (func(), error) {
 	token, err := message.GetToken()
 	if err != nil {
