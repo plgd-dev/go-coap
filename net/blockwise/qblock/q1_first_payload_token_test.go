@@ -265,9 +265,14 @@ func TestQBlock1TimeoutAtPayloadLimitWrapsDeadline(t *testing.T) {
 			num = 1
 			sender.pendingRecovery = []int64{num}
 		}
+		step := "Q-Block1 final response"
+		if pending {
+			step = "Q-Block1 missing payload"
+		}
 		sender.attempts[num] = sender.b.config.NonMaxRetransmit + 1
 		err := sender.timeout(context.DeadlineExceeded)
 		require.ErrorIs(t, err, ErrQBlockRecoveryExhausted)
 		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.ErrorContains(t, err, step)
 	}
 }
