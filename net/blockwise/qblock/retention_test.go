@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -309,4 +310,62 @@ func TestQBlock2SingleBlockResponseSupersedesRetainedTransfer(t *testing.T) {
 	got, err = own.response.ReadBody()
 	require.NoError(t, err)
 	require.Equal(t, bytes.Repeat([]byte("o"), 16), got)
+}
+
+// shortSizeBody reports a smaller size than it reads.
+type shortSizeBody struct {
+	*bytes.Reader
+	size int64
+}
+
+func (b shortSizeBody) Seek(offset int64, whence int) (int64, error) {
+	if whence == io.SeekEnd {
+		return b.size, nil
+	}
+	return b.Reader.Seek(offset, whence)
+}
+
+type failingSeekBody struct{ io.Reader }
+
+func (failingSeekBody) Seek(int64, int) (int64, error) { return 0, errors.New("seek failed") }
+
+func TestQBlock2SingleBlockResponseRejectsAnInvalidResponse(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		prepare func(*pool.Message)
+		err     error
+	}{
+		{name: "body size fails", prepare: func(m *pool.Message) {
+			m.SetBody(failingSeekBody{Reader: bytes.NewReader([]byte("tiny"))})
+		}},
+		{name: "body longer than its size", err: ErrQBlockInvalidSize, prepare: func(m *pool.Message) {
+			m.SetBody(shortSizeBody{Reader: bytes.NewReader([]byte("longer than four")), size: 4})
+		}},
+		{name: "invalid handler ETag", err: ErrQBlockInvalidSize, prepare: func(m *pool.Message) {
+			m.SetBody(bytes.NewReader([]byte("tiny")))
+			m.SetOptionBytes(message.ETag, bytes.Repeat([]byte{1}, 9))
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			cc := newTrackedQTestTransport()
+			defer cc.requireBalancedMessages(t)
+			engine := New(cc, func(error) {})
+			defer engine.CloseQBlockTransfers()
+			request := cc.AcquireMessage(t.Context())
+			defer cc.ReleaseMessage(request)
+			request.SetToken([]byte("token"))
+			response := cc.AcquireMessage(t.Context())
+			defer cc.ReleaseMessage(response)
+			response.SetCode(codes.Content)
+			test.prepare(response)
+
+			single, ok, err := engine.singleQBlock2Response(request, response, SZX16)
+			require.Error(t, err)
+			if test.err != nil {
+				require.ErrorIs(t, err, test.err)
+			}
+			require.False(t, ok)
+			require.Nil(t, single)
+		})
+	}
 }
