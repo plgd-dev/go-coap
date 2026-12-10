@@ -370,6 +370,16 @@ func testQBlockFETCHObserveLifecycle(t *testing.T, initialSize int) {
 			}
 		case observe == 1:
 			cancellations.Add(1)
+			// The deregistration is sent with Q-Block1 in several payloads,
+			// each with a token of its own: the handler must see the token
+			// of the observation.
+			if !bytes.Equal(r.Token(), []byte("fetchobs")) {
+				t.Errorf("deregistration token: got %q, want %q", r.Token(), "fetchobs")
+			}
+			body, readErr := r.ReadBody()
+			if readErr != nil || !bytes.Equal(body, requestBody) {
+				t.Errorf("deregistration body: got %d bytes (%v), want %d", len(body), readErr, len(requestBody))
+			}
 			require.NoError(t, w.SetResponse(codes.Content, message.AppOctets, bytes.NewReader(nil)))
 		default:
 			t.Errorf("unexpected request method/Observe: %v/%v", r.Code(), observe)
@@ -793,10 +803,10 @@ func TestQBlockFETCHObserveRejectsOversizedBodyWithoutReadingIt(t *testing.T) {
 	require.ErrorIs(t, err, blockwise.ErrQBlockTooLarge)
 }
 
-// TestQBlockFETCHObserveRecoveryRepeatsPayload checks that a request for
-// further blocks of a FETCH notification carries the FETCH payload: the
-// payload selects the representation (RFC 8132 section 2).
-func TestQBlockFETCHObserveRecoveryRepeatsPayload(t *testing.T) {
+// TestQBlockFETCHObserveRecoveryOmitsPayload checks that a request for
+// further blocks of a FETCH notification carries no payload (RFC 9177 section
+// 10.3.3), and that the notification is still completed.
+func TestQBlockFETCHObserveRecoveryOmitsPayload(t *testing.T) {
 	// Recovery waits for the Q-Block timers: about 12 seconds.
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
@@ -913,7 +923,7 @@ func TestQBlockFETCHObserveRecoveryRepeatsPayload(t *testing.T) {
 	require.True(t, dropped.Load())
 	select {
 	case body := <-recoveries:
-		require.Equal(t, requestBody, body)
+		require.Empty(t, body)
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
 	}

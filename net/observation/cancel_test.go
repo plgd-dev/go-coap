@@ -81,9 +81,7 @@ func TestCancelRepeatsRegistrationWithoutPreparedOptions(t *testing.T) {
 	require.True(t, ok)
 	require.True(t, continued.HasOption(message.QBlock2))
 	require.True(t, continued.HasOption(message.RequestTag))
-	continuedPayload, err := continued.ReadBody()
-	require.NoError(t, err)
-	require.Equal(t, payload, continuedPayload)
+	require.Nil(t, continued.Body(), "a request for further blocks carries no payload")
 	cc.ReleaseMessage(continued)
 
 	require.NoError(t, observation.Cancel(t.Context()))

@@ -272,9 +272,8 @@ func (h *Handler[C]) ForgetObservation(token message.Token) bool {
 }
 
 // GetObservationRequest returns the observation request for token as sent,
-// with its payload: requests for further blocks of a FETCH notification
-// repeat the FETCH payload, which selects the representation (RFC 8132
-// section 2).
+// without its payload: a request for further blocks of a notification carries
+// no payload, also for FETCH (RFC 7959 section 2.7, RFC 9177 section 10.3.3).
 func (h *Handler[C]) GetObservationRequest(token message.Token) (*pool.Message, bool) {
 	obs, ok := h.GetObservation(token.Hash())
 	if !ok {
@@ -285,9 +284,6 @@ func (h *Handler[C]) GetObservationRequest(token message.Token) (*pool.Message, 
 	msg.ResetOptionsTo(req.Options)
 	msg.SetCode(req.Code)
 	msg.SetToken(req.Token)
-	if len(req.Payload) > 0 {
-		msg.SetBody(bytes.NewReader(req.Payload))
-	}
 	return msg, true
 }
 
