@@ -68,7 +68,7 @@ func testConnDeregistrationSkipsUnmatchedACKWithObserve(t *testing.T, block bool
 			stale := pool.NewMessage(context.Background())
 			stale.SetCode(codes.Content)
 			stale.SetType(message.Acknowledgement)
-			stale.SetMessageID(req.MessageID() + 1000)
+			stale.SetMessageID(int32(uint16(req.MessageID() + 1000)))
 			stale.SetToken(req.Token())
 			stale.SetObserve(3)
 			stale.SetContentFormat(message.TextPlain)

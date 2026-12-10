@@ -83,7 +83,9 @@ type Observation = interface {
 	// the registration request with Observe set to 1. An option of opts
 	// replaces every option of the registration with the same ID, and the
 	// other options of the registration are kept. The request carries the
-	// ETag of the last notification unless opts sets one. Until a response
+	// ETag of the last notification unless opts sets one. RFC 7641 section
+	// 3.6 lets the request differ from the registration in ETag only, so an
+	// option of opts with another ID makes it nonconforming. Until a response
 	// without Observe arrives, a response with Observe on the token is taken
 	// for a late notification, except a piggybacked one over UDP and DTLS. A
 	// separate response with Observe, or one over TCP, is not accepted: pass a

@@ -513,9 +513,10 @@ func (r *Message) SetMatchedByMessageID(matched bool) {
 }
 
 // MatchedByMessageID reports whether the transport matched this message by MID
-// to a request of its own: an acknowledgement or reset with the message ID of
-// that request, and with its token or none. The transport sets it on receipt;
-// it stays set while handlers run, and Reset clears it.
+// to a request of its own: an empty acknowledgement or reset with the message
+// ID of that request, or a piggybacked response with that message ID and the
+// token of the request. The transport sets it on receipt; it stays set while
+// handlers run, and Reset clears it.
 func (r *Message) MatchedByMessageID() bool {
 	return r.matchedByMessageID
 }

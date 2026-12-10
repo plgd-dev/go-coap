@@ -1028,7 +1028,7 @@ func testQBlockFETCHObserveLostFirstPayload(t *testing.T, dropObserve uint32) {
 
 // TestQBlockFETCHObserveCancelAcceptsPiggybackedResponseWithObserve covers a
 // server that keeps the Observe option in its piggybacked Q-Block2 response
-// to a deregistration, against RFC 7641 section 3.6: the response answers
+// to a deregistration, against RFC 7641 section 4.1: the response answers
 // the deregistration, so Cancel succeeds.
 func TestQBlockFETCHObserveCancelAcceptsPiggybackedResponseWithObserve(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

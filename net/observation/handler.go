@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"sync"
 	"time"
@@ -154,7 +155,7 @@ func registration(req *pool.Message) (message.Message, error) {
 	if err != nil {
 		return message.Message{}, fmt.Errorf("cannot clone options: %w", err)
 	}
-	payload, err := req.ReadBody()
+	payload, err := readBodyKeepingOffset(req)
 	if err != nil {
 		return message.Message{}, fmt.Errorf("cannot read payload: %w", err)
 	}
@@ -165,6 +166,27 @@ func registration(req *pool.Message) (message.Message, error) {
 		// ReadBody may return a slice of a larger buffer.
 		Payload: bytes.Clone(payload),
 	}, nil
+}
+
+// readBodyKeepingOffset reads the payload of req and leaves its body at the
+// offset where it was.
+func readBodyKeepingOffset(req *pool.Message) ([]byte, error) {
+	body := req.Body()
+	if body == nil {
+		return nil, nil
+	}
+	offset, err := body.Seek(0, io.SeekCurrent)
+	if err != nil {
+		return nil, err
+	}
+	payload, err := req.ReadBody()
+	if err != nil {
+		return nil, err
+	}
+	if _, err = body.Seek(offset, io.SeekStart); err != nil {
+		return nil, err
+	}
+	return payload, nil
 }
 
 // NewObservation registers an observation with req, which Cancel repeats to
@@ -457,10 +479,13 @@ func (o *Observation[C]) etag() []byte {
 // every option of the registration with the same ID, and several options of
 // opts with the same ID are all sent; an ETag in opts replaces the ETag of
 // the last notification. Options of the registration that opts does not name
-// are kept; they cannot be removed. For recreate observation use Observe.
+// are kept; they cannot be removed. RFC 7641 section 3.6 lets a
+// deregistration differ from the registration in ETag only: an option of opts
+// with another ID makes it differ, and a server may then not match it to the
+// observation. For recreate observation use Observe.
 //
 // The response to the deregistration carries no Observe option (RFC 7641
-// section 3.6): until it arrives, a response with Observe on the token is
+// section 4.1): until it arrives, a response with Observe on the token is
 // taken for a late notification. Over UDP and DTLS, a piggybacked response,
 // an acknowledgement of the deregistration, is accepted even with Observe.
 // A separate response with Observe, sent after an empty acknowledgement, and

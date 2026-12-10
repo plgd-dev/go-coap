@@ -707,7 +707,7 @@ func TestConnObserveCancelRepeatsRegistration(t *testing.T) {
 // TestConnDeregistrationSkipsLateNotification checks that a notification
 // the server sends on the token of a deregistration before its response is
 // not taken for the response, which carries no Observe option (RFC 7641
-// section 3.6).
+// section 4.1).
 func TestConnDeregistrationSkipsLateNotification(t *testing.T) {
 	for _, tt := range []struct {
 		name string
@@ -801,7 +801,7 @@ func testConnDeregistrationSkipsLateNotification(t *testing.T, notificationBody 
 
 // TestConnDeregistrationAcceptsPiggybackedResponseWithObserve covers a server
 // that keeps the Observe option in its response to a deregistration, against
-// RFC 7641 section 3.6. A piggybacked response is matched to the
+// RFC 7641 section 4.1. A piggybacked response is matched to the
 // deregistration by message ID, so it is not taken for a late notification.
 func TestConnDeregistrationAcceptsPiggybackedResponseWithObserve(t *testing.T) {
 	for _, tt := range []struct {

@@ -171,16 +171,16 @@ func (m *midElement) runCleanup() {
 }
 
 // carriesTokenOf reports whether r, matched to the request of m by message
-// ID, carries the token of that request, or no token as an empty
-// acknowledgement does. A piggybacked response with another token does not
-// answer the request (RFC 7252 section 5.3.2).
+// ID, is an empty acknowledgement or carries the token of that request. A
+// piggybacked response with another token, or with none where the request had
+// one, does not answer the request (RFC 7252 section 5.3.2).
 func (m *midElement) carriesTokenOf(r *pool.Message) bool {
-	if len(r.Token()) == 0 {
+	if r.Code() == codes.Empty {
 		return true
 	}
 	m.private.Lock()
 	defer m.private.Unlock()
-	return m.private.msg == nil || bytes.Equal(m.private.msg.Token(), r.Token())
+	return m.private.msg != nil && bytes.Equal(m.private.msg.Token(), r.Token())
 }
 
 func (m *midElement) ReleaseMessage(cc *Conn) {

@@ -2,7 +2,7 @@
 // deregistration from a late notification on the same token.
 //
 // A deregistration repeats the registration with Observe 1, and its response
-// carries no Observe option (RFC 7641 section 3.6). A response with Observe on
+// carries no Observe option (RFC 7641 section 4.1). A response with Observe on
 // the token of a deregistration in flight is therefore a late notification,
 // sent before the server processed the deregistration, unless it is a
 // piggybacked response: a notification is a Confirmable or Non-confirmable

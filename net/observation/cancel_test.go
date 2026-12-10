@@ -2,6 +2,7 @@ package observation
 
 import (
 	"bytes"
+	"io"
 	"testing"
 
 	"github.com/plgd-dev/go-coap/v3/message"
@@ -96,4 +97,18 @@ func TestCancelRepeatsRegistrationWithoutPreparedOptions(t *testing.T) {
 	require.Equal(t, "/observe", path)
 	require.False(t, got.options.HasOption(message.QBlock2))
 	require.False(t, got.options.HasOption(message.RequestTag))
+}
+
+// TestRegistrationKeepsBodyOffset checks that copying the registration for
+// Cancel leaves the body of the request where it was.
+func TestRegistrationKeepsBodyOffset(t *testing.T) {
+	req := pool.NewMessage(t.Context())
+	req.SetCode(codes.FETCH)
+	req.SetBody(bytes.NewReader([]byte("query")))
+	reg, err := registration(req)
+	require.NoError(t, err)
+	require.Equal(t, []byte("query"), reg.Payload)
+	offset, err := req.Body().Seek(0, io.SeekCurrent)
+	require.NoError(t, err)
+	require.Zero(t, offset)
 }

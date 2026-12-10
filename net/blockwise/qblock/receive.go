@@ -544,10 +544,12 @@ func (b *Engine[C]) prepareQ1ResponseRequest(w *responsewriter.ResponseWriter[C]
 	request := b.cloneMessage(r)
 	request.Remove(message.QBlock1)
 	request.Remove(message.Size1)
-	// A registration or deregistration (RFC 7641 section 3.6) identifies the
-	// observation by the token of its first payload; later payloads use new
-	// tokens. A deregistration repeats the registration as the client made
-	// it, which may have had no Q-Block2 option.
+	// RFC 9177 does not say which token of a Q-Block1 body names the
+	// observation of a registration or deregistration (RFC 7641 section 3.6).
+	// This library takes the token of the first payload, which its client keeps
+	// for that payload; later payloads use new tokens. A deregistration
+	// repeats the registration as the client made it, which may have had no
+	// Q-Block2 option.
 	if restoresInitialToken(r) {
 		request.SetToken(transfer.initialToken)
 	}

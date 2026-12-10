@@ -2866,3 +2866,25 @@ func assertNoCallbackErrors(t *testing.T, callbackErrors <-chan error) {
 		}
 	}
 }
+
+// TestUnprotectedResponseKeepsMatchedByMessageID checks that replacing an
+// OSCORE response by its plaintext keeps what the transport recorded on
+// receipt, so that a piggybacked response stays matched to its request.
+func TestUnprotectedResponseKeepsMatchedByMessageID(t *testing.T) {
+	resp := pool.NewMessage(context.Background())
+	resp.SetType(message.Acknowledgement)
+	resp.SetCode(codes.Changed)
+	resp.SetMatchedByMessageID(true)
+	cm := &coapNet.ControlMessage{IfIndex: 3}
+	resp.SetControlMessage(cm)
+
+	setMessagePreservingControlMessage(resp, message.Message{
+		Code:      codes.Content,
+		Type:      message.Acknowledgement,
+		MessageID: resp.MessageID(),
+	})
+
+	require.Equal(t, codes.Content, resp.Code())
+	require.True(t, resp.MatchedByMessageID())
+	require.Same(t, cm, resp.ControlMessage())
+}

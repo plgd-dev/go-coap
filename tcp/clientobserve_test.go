@@ -576,7 +576,7 @@ func TestConnObserveCancelRepeatsRegistration(t *testing.T) {
 // TestConnDeregistrationSkipsLateNotification checks that a notification
 // the server sends on the token of a deregistration before its response is
 // not taken for the response, which carries no Observe option (RFC 7641
-// section 3.6).
+// section 4.1).
 func TestConnDeregistrationSkipsLateNotification(t *testing.T) {
 	for _, tt := range []struct {
 		name string
@@ -692,7 +692,7 @@ func writeBlockwiseCSM(cc *client.Conn) error {
 
 // TestConnDeregistrationWaitsForResponseWithoutObserve covers a server that
 // keeps the Observe option in its response to a deregistration, against RFC
-// 7641 section 3.6. Over TCP nothing tells that response from a late
+// 7641 section 4.1. Over TCP nothing tells that response from a late
 // notification, so the deregistration ends with the deadline of its context.
 func TestConnDeregistrationWaitsForResponseWithoutObserve(t *testing.T) {
 	l, err := coapNet.NewTCPListener("tcp", "")
