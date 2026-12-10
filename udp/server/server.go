@@ -311,6 +311,17 @@ func isUnprotectableGroupRequest(cm *coapNet.ControlMessage, err error) bool {
 	return cm.IsGroup() && errors.Is(err, oscore.ErrUnsupportedOption)
 }
 
+// handlePacketError handles an error of processing a datagram on cc, which
+// the datagram created when created is set.
+func (s *Server) handlePacketError(l *coapNet.UDPConn, cc *client.Conn, created bool, cm *coapNet.ControlMessage, err error) {
+	s.handleProcessError(l, cc, cm, err)
+	if created && (isMalformedMessageError(err) || isUnprotectableGroupRequest(cm, err)) {
+		// handleProcessError keeps the conn open, which is not kept for a
+		// datagram that only created it.
+		s.closeConnection(cc)
+	}
+}
+
 func (s *Server) handleProcessError(l *coapNet.UDPConn, cc *client.Conn, cm *coapNet.ControlMessage, err error) {
 	if isMalformedMessageError(err) {
 		s.maybeRejectMalformedConfirmable(l, cc, cm, err)
@@ -398,12 +409,7 @@ func (s *Server) Serve(l *coapNet.UDPConn) error {
 		}
 		err = cc.Process(packet.cm, packet.buf)
 		if err != nil {
-			s.handleProcessError(l, cc, packet.cm, err)
-			if created && (isMalformedMessageError(err) || isUnprotectableGroupRequest(packet.cm, err)) {
-				// handleProcessError keeps the conn open, which is not kept
-				// for a datagram that only created it.
-				s.closeConnection(cc)
-			}
+			s.handlePacketError(l, cc, created, packet.cm, err)
 			continue
 		}
 	}

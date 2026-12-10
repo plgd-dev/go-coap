@@ -424,15 +424,19 @@ func TestGroupPacketErrorKeepsTheReusedPeerConnOpen(t *testing.T) {
 	}
 
 	// A group request that OSCORE cannot protect is unauthenticated: it
-	// keeps the conn open.
+	// keeps the conn that existed open, and closes one it created.
+	unprotectable := fmt.Errorf("wrapped: %w", oscore.ErrUnsupportedOption)
 	cc := newConn(56833)
 	for _, cm := range []*coapNet.ControlMessage{
 		{Dst: net.IPv4(224, 0, 1, 187)},
 		{Dst: net.IPv4(127, 255, 255, 255), Group: true},
 	} {
-		s.handleProcessError(l, cc, cm, fmt.Errorf("wrapped: %w", oscore.ErrUnsupportedOption))
+		s.handlePacketError(l, cc, false, cm, unprotectable)
 	}
 	requireClosed(cc, false, "an unprotectable group request closed the conn")
+	created := newConn(56840)
+	s.handlePacketError(l, created, true, &coapNet.ControlMessage{Dst: net.IPv4(224, 0, 1, 187)}, unprotectable)
+	requireClosed(created, true, "a conn created for an unprotectable group request was kept")
 
 	// Other errors close the conn, also for group datagrams, e.g. one of a
 	// request monitor, whose error closes the conn as documented.
@@ -441,7 +445,7 @@ func TestGroupPacketErrorKeepsTheReusedPeerConnOpen(t *testing.T) {
 		{Dst: net.IPv4(127, 0, 0, 2)},
 	} {
 		cc = newConn(56834 + int(cm.Dst[len(cm.Dst)-1]))
-		s.handleProcessError(l, cc, cm, errors.New("request monitor: refused"))
+		s.handlePacketError(l, cc, false, cm, errors.New("request monitor: refused"))
 		requireClosed(cc, true, "the error left the conn open")
 	}
 }
