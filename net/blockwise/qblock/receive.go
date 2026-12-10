@@ -544,7 +544,10 @@ func (b *Engine[C]) prepareQ1ResponseRequest(w *responsewriter.ResponseWriter[C]
 	request := b.cloneMessage(r)
 	request.Remove(message.QBlock1)
 	request.Remove(message.Size1)
-	if observe, observeErr := r.Observe(); observeErr == nil && observe == 0 && r.HasOption(message.QBlock2) {
+	// A registration or deregistration (RFC 7641 section 3.6) identifies the
+	// observation by the token of its first payload; later payloads use new
+	// tokens.
+	if observe, observeErr := r.Observe(); observeErr == nil && observe <= 1 && r.HasOption(message.QBlock2) {
 		request.SetToken(transfer.initialToken)
 	}
 	request.SetBody(body)
