@@ -55,6 +55,10 @@ func TestQBlockProbingRateAndPeerProgress(t *testing.T) {
 
 	msg.SetCode(codes.PUT)
 	msg.Remove(message.QBlock2)
+	msg.SetToken([]byte("body-a"))
+	bodyA, err := cc.OpenQBlockExchange(context.Background(), msg.Token())
+	require.NoError(t, err)
+	defer bodyA.Close()
 	msg.SetOptionUint32(message.QBlock1, 8)
 	msg.SetOptionUint32(message.Size1, 1024)
 	require.NoError(t, msg.SetRequestTag([]byte("body-a")))
@@ -66,6 +70,7 @@ func TestQBlockProbingRateAndPeerProgress(t *testing.T) {
 	require.NoError(t, cc.qBlockProbeRate(msg), "individual blocks are not charged as new bodies")
 	msg.SetOptionUint32(message.QBlock1, 8)
 	require.NoError(t, msg.SetRequestTag([]byte("body-b")))
+	msg.SetToken([]byte("body-b"))
 	msg.SetContext(canceled)
 	require.ErrorIs(t, cc.qBlockProbeRate(msg), context.Canceled)
 }
@@ -637,6 +642,23 @@ func TestQBlockBodyWithAnEmptyRequestTagIsCharged(t *testing.T) {
 	require.NoError(t, cc.qBlockProbeRate(msg))
 	require.Greater(t, time.Until(cc.qBodyNotBefore), time.Second,
 		"RFC 9175 allows an empty Request-Tag: its first body is charged")
+}
+
+func TestQBlockBodyOutsideAnExchangeIsChargedEachTime(t *testing.T) {
+	cc := &Conn{session: qContextSession{ctx: context.Background()}}
+	msg := pool.NewMessage(context.Background())
+	msg.SetCode(codes.PUT)
+	msg.SetType(message.NonConfirmable)
+	msg.SetToken([]byte("untracked"))
+	msg.SetOptionUint32(message.QBlock1, 8)
+	msg.SetOptionUint32(message.Size1, 1024)
+	require.NoError(t, msg.SetRequestTag([]byte("tag")))
+	require.NoError(t, cc.qBlockProbeRate(msg))
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	msg.SetContext(canceled)
+	require.ErrorIs(t, cc.qBlockProbeRate(msg), context.Canceled,
+		"a first payload sent outside an exchange cannot be told apart from a new body")
 }
 
 func TestQBlockBodyReusingARequestTagIsChargedAgain(t *testing.T) {

@@ -818,7 +818,7 @@ func (cc *Conn) qBlockProbeRate(msg *pool.Message) error {
 		return err
 	}
 	if !control {
-		bodyTag = cc.qBlockBodyIdentity(msg.Token(), bodyTag)
+		bodyTag = cc.qBlockBodyIdentity(msg.Token())
 	}
 	for {
 		deadline, wake := cc.qBlockRateDeadline(control, bodyTag, size)
@@ -861,14 +861,16 @@ func isQBlockRecoveryControl(msg *pool.Message) bool {
 // Every body is sent over its own exchange, whose route holds the tokens of
 // all its payloads, so a retransmitted first payload is not charged again but
 // a later body is, even when it reuses the Request-Tag (RFC 9175 Section 3.4).
-func (cc *Conn) qBlockBodyIdentity(token message.Token, tag string) string {
+// A payload sent outside an exchange cannot be told apart from a new body, so
+// it gets an identity of its own and is charged.
+func (cc *Conn) qBlockBodyIdentity(token message.Token) string {
 	cc.qRoutesMu.Lock()
-	route := cc.qRoutes[string(token)]
-	cc.qRoutesMu.Unlock()
-	if route == nil {
-		return "tag:" + tag
+	defer cc.qRoutesMu.Unlock()
+	if route := cc.qRoutes[string(token)]; route != nil {
+		return "route:" + strconv.FormatUint(route.id, 10)
 	}
-	return "route:" + strconv.FormatUint(route.id, 10)
+	cc.qRouteSeq++
+	return "untracked:" + strconv.FormatUint(cc.qRouteSeq, 10)
 }
 
 func qBlockRateIdentity(msg *pool.Message) (bool, string, int64, bool, error) {
@@ -903,7 +905,7 @@ func (cc *Conn) qBlockRateDeadline(control bool, bodyTag string, size int64) (ti
 	}
 	last, deadline := cc.qLastControl, cc.qControlNotBefore
 	if !control {
-		if cc.qBodyCharged && bodyTag == cc.qBodyTag {
+		if bodyTag == cc.qBodyTag {
 			return time.Time{}, nil
 		}
 		last, deadline = cc.qLastBody, cc.qBodyNotBefore
@@ -914,7 +916,6 @@ func (cc *Conn) qBlockRateDeadline(control bool, bodyTag string, size int64) (ti
 			cc.qLastControl, cc.qControlNotBefore = now, now.Add(cc.qBlockProbingDelay(size))
 		} else {
 			cc.qLastBody, cc.qBodyNotBefore, cc.qBodyTag = now, now.Add(cc.qBlockProbingDelay(size)), bodyTag
-			cc.qBodyCharged = true
 		}
 		return time.Time{}, nil
 	}
