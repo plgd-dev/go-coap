@@ -30,6 +30,9 @@ type q2SendTransfer struct {
 	requestMessageID       int32
 	terminalObservationKey string
 	recoveryUntil          time.Time
+	// superseded marks a transfer whose resource was answered again by an
+	// unretained single-block response: it is reachable only by its own key.
+	superseded bool
 }
 
 type q2ResponseLoadContext struct {
@@ -236,7 +239,7 @@ func shouldFindQ2Response(r *pool.Message, num int64, more, newRequest, hasSende
 func (b *Engine[C]) findQ2ResponseLocked(identity string) (string, error) {
 	found := ""
 	for key, transfer := range b.q2Senders {
-		if transfer.identity != identity || !transfer.expires.After(time.Now()) {
+		if transfer.identity != identity || transfer.superseded || !transfer.expires.After(time.Now()) {
 			continue
 		}
 		if found != "" {
@@ -291,6 +294,7 @@ func (b *Engine[C]) loadQ2Response(w *responsewriter.ResponseWriter[C], request 
 		return nil, err
 	}
 	if single {
+		b.supersedeQ2Responses(ctx.identity)
 		return response, nil
 	}
 	if cacheErr := b.cacheQBlock2ResponseForRequest(request.Context(), ctx.key, ctx.identity,
@@ -305,6 +309,21 @@ func (b *Engine[C]) loadQ2Response(w *responsewriter.ResponseWriter[C], request 
 	return b.buildQBlock2Response(request.Context(), ctx.key, request.Token(), ctx.szx, ctx.num)
 }
 
+// supersedeQ2Responses keeps the retained transfers of identity from answering
+// a request without their token, since a newer representation was sent.
+func (b *Engine[C]) supersedeQ2Responses(identity string) {
+	b.q2SendMu.Lock()
+	defer b.q2SendMu.Unlock()
+	for _, transfer := range b.q2Senders {
+		if transfer.identity == identity {
+			transfer.superseded = true
+		}
+	}
+}
+
+// singleQBlock2Response answers a non-Observe response that fits into one
+// block without retaining it. A retransmitted request runs the handler again
+// unless the transport deduplicates it, as the UDP response cache does.
 func (b *Engine[C]) singleQBlock2Response(request, response *pool.Message, szx SZX) (*pool.Message, bool, error) {
 	size, err := response.BodySize()
 	if err != nil {
@@ -317,6 +336,10 @@ func (b *Engine[C]) singleQBlock2Response(request, response *pool.Message, szx S
 	if err := response.Clone(single); err != nil {
 		b.cc.ReleaseMessage(single)
 		return nil, false, err
+	}
+	if clonedSize, sizeErr := single.BodySize(); sizeErr != nil || clonedSize != size {
+		b.cc.ReleaseMessage(single)
+		return nil, false, ErrQBlockInvalidSize
 	}
 	if err := b.buildSingleQBlock2Response(request, single, szx, size); err != nil {
 		b.cc.ReleaseMessage(single)

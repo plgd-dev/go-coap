@@ -152,7 +152,7 @@ func TestQBlock2SingleBlockResponsesDoNotRetainTransfer(t *testing.T) {
 				require.NoError(t, err)
 				require.Equal(t, uint32(len(test.body)), size)
 				etag, err := response.GetOptionBytes(message.ETag)
-				require.NoError(t, err, "RFC 9177 Section 4.4: Q-Block2 responses carry an ETag")
+				require.NoError(t, err, "unretained responses carry an ETag as retained ones do")
 				require.NotEmpty(t, etag)
 				body, err := response.ReadBody()
 				require.NoError(t, err)
@@ -165,4 +165,138 @@ func TestQBlock2SingleBlockResponsesDoNotRetainTransfer(t *testing.T) {
 			}
 		})
 	}
+}
+
+type singleBlockExchange struct {
+	request  *pool.Message
+	response *pool.Message
+	calls    int
+}
+
+func runSingleBlockExchange(t *testing.T, cc *qTestTransport, engine *Engine[*qTestTransport], request *pool.Message,
+	respond func(*responsewriter.ResponseWriter[*qTestTransport]),
+) singleBlockExchange {
+	t.Helper()
+	exchange := singleBlockExchange{request: request}
+	writer := responsewriter.New(cc.AcquireMessage(request.Context()), cc)
+	err := engine.handleQBlock2(writer, request, SZX16, nil,
+		func(w *responsewriter.ResponseWriter[*qTestTransport], _ *pool.Message) {
+			exchange.calls++
+			respond(w)
+		})
+	require.NoError(t, err)
+	exchange.response = writer.Message()
+	return exchange
+}
+
+func (e singleBlockExchange) release(cc *qTestTransport) {
+	cc.ReleaseMessage(e.response)
+	cc.ReleaseMessage(e.request)
+}
+
+func TestQBlock2SingleBlockResponseBoundary(t *testing.T) {
+	type control = struct {
+		num  int64
+		more bool
+	}
+	for _, test := range []struct {
+		size     int
+		retained int
+	}{
+		{size: int(SZX16.Size()), retained: 0},
+		{size: int(SZX16.Size()) + 1, retained: 1},
+	} {
+		t.Run(fmt.Sprintf("%d bytes", test.size), func(t *testing.T) {
+			cc := &qTestTransport{testClient: newTestClient(), jobs: make(map[string]qBlockTestJob)}
+			engine := New(cc, func(error) {})
+			defer engine.CloseQBlockTransfers()
+			body := bytes.Repeat([]byte("b"), test.size)
+			exchange := runSingleBlockExchange(t, cc, engine, qTestRequest(t, "token", control{num: 0, more: true}),
+				func(w *responsewriter.ResponseWriter[*qTestTransport]) {
+					require.NoError(t, w.SetResponse(codes.Content, message.AppOctets, bytes.NewReader(body)))
+				})
+			defer exchange.release(cc)
+			require.Len(t, engine.q2Senders, test.retained)
+			size, err := exchange.response.GetOptionUint32(message.Size2)
+			require.NoError(t, err)
+			require.Equal(t, uint32(test.size), size)
+		})
+	}
+}
+
+func TestQBlock2SingleBlockResponseKeepsTheExchange(t *testing.T) {
+	type control = struct {
+		num  int64
+		more bool
+	}
+	for _, mode := range []message.Type{message.Confirmable, message.NonConfirmable} {
+		t.Run(mode.String(), func(t *testing.T) {
+			cc := &qTestTransport{testClient: newTestClient(), jobs: make(map[string]qBlockTestJob)}
+			engine := New(cc, func(error) {})
+			defer engine.CloseQBlockTransfers()
+			request := qTestRequest(t, "token", control{num: 0, more: true})
+			request.SetType(mode)
+			request.SetMessageID(0x1234)
+			exchange := runSingleBlockExchange(t, cc, engine, request,
+				func(w *responsewriter.ResponseWriter[*qTestTransport]) {
+					require.NoError(t, w.SetResponse(codes.Content, message.AppOctets, bytes.NewReader([]byte("tiny"))))
+					w.Message().SetOptionBytes(message.ETag, []byte("handler"))
+				})
+			defer exchange.release(cc)
+			require.Equal(t, mode, exchange.response.Type())
+			require.Equal(t, message.Token("token"), exchange.response.Token())
+			etag, err := exchange.response.GetOptionBytes(message.ETag)
+			require.NoError(t, err)
+			require.Equal(t, []byte("handler"), etag, "the ETag of the handler must be kept")
+			require.Empty(t, engine.q2Senders)
+		})
+	}
+}
+
+func TestQBlock2SmallObserveResponseIsRetained(t *testing.T) {
+	type control = struct {
+		num  int64
+		more bool
+	}
+	cc := &qTestTransport{testClient: newTestClient(), jobs: make(map[string]qBlockTestJob)}
+	engine := New(cc, func(error) {})
+	defer engine.CloseQBlockTransfers()
+	exchange := runSingleBlockExchange(t, cc, engine, qTestRequest(t, "token", control{num: 0, more: true}),
+		func(w *responsewriter.ResponseWriter[*qTestTransport]) {
+			require.NoError(t, w.SetResponse(codes.Content, message.AppOctets, bytes.NewReader([]byte("tiny"))))
+			w.Message().SetObserve(7)
+		})
+	defer exchange.release(cc)
+	require.Len(t, engine.q2Senders, 1, "an Observe response keeps the retained path")
+}
+
+func TestQBlock2SingleBlockResponseSupersedesRetainedTransfer(t *testing.T) {
+	type control = struct {
+		num  int64
+		more bool
+	}
+	cc := &qTestTransport{testClient: newTestClient(), jobs: make(map[string]qBlockTestJob)}
+	engine := New(cc, func(error) {})
+	defer engine.CloseQBlockTransfers()
+	body := bytes.Repeat([]byte("o"), 40)
+	respond := func(w *responsewriter.ResponseWriter[*qTestTransport]) {
+		require.NoError(t, w.SetResponse(codes.Content, message.AppOctets, bytes.NewReader(body)))
+	}
+
+	large := runSingleBlockExchange(t, cc, engine, qTestRequest(t, "token-a", control{num: 0, more: true}), respond)
+	defer large.release(cc)
+	require.Len(t, engine.q2Senders, 1)
+
+	body = []byte("new")
+	small := runSingleBlockExchange(t, cc, engine, qTestRequest(t, "token-b", control{num: 0, more: true}), respond)
+	defer small.release(cc)
+
+	// A request without a token of its own transfer looks one up by the
+	// resource: it must not get the older, larger representation.
+	later := runSingleBlockExchange(t, cc, engine, qTestRequest(t, "token-c", control{num: 0, more: false}), respond)
+	defer later.release(cc)
+	require.Equal(t, 1, later.calls, "the handler must answer instead of the superseded transfer")
+	got, err := later.response.ReadBody()
+	require.NoError(t, err)
+	require.Equal(t, []byte("new"), got)
 }
