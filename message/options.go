@@ -266,15 +266,28 @@ func (options Options) Queries() ([]string, error) {
 	return q[:n], nil
 }
 
+// verifyStringOptLen reports whether a value of valueLen bytes fits the length
+// range of the option when it is a known string option (RFC 7252 section 5.10,
+// Table 4). The value of any other option is not checked.
+func verifyStringOptLen(id OptionID, valueLen int) bool {
+	def, ok := CoapOptionDefs[id]
+	if !ok || def.ValueFormat != ValueString {
+		return true
+	}
+	return valueLen >= int(def.MinLen) && valueLen <= int(def.MaxLen)
+}
+
 // SetBytes replaces/stores bytes of a option to options.
 //
 // Returns modified options, number of used buf bytes and error if occurs.
+// A known string option whose value length is outside its range is rejected
+// with ErrInvalidValueLength.
 func (options Options) SetBytes(buf []byte, id OptionID, data []byte) (Options, int, error) {
+	if !verifyStringOptLen(id, len(data)) {
+		return options, -1, ErrInvalidValueLength
+	}
 	if len(buf) < len(data) {
 		return options, len(data), ErrTooSmall
-	}
-	if id == URIPath && len(data) > maxPathValue {
-		return options, -1, ErrInvalidValueLength
 	}
 	copy(buf, data)
 	return options.Set(Option{ID: id, Value: buf[:len(data)]}), len(data), nil
@@ -283,12 +296,14 @@ func (options Options) SetBytes(buf []byte, id OptionID, data []byte) (Options, 
 // AddBytes appends bytes of a option to options.
 //
 // Returns modified options, number of used buf bytes and error if occurs.
+// A known string option whose value length is outside its range is rejected
+// with ErrInvalidValueLength.
 func (options Options) AddBytes(buf []byte, id OptionID, data []byte) (Options, int, error) {
+	if !verifyStringOptLen(id, len(data)) {
+		return options, -1, ErrInvalidValueLength
+	}
 	if len(buf) < len(data) {
 		return options, len(data), ErrTooSmall
-	}
-	if id == URIPath && len(data) > maxPathValue {
-		return options, -1, ErrInvalidValueLength
 	}
 	copy(buf, data)
 	return options.Add(Option{ID: id, Value: buf[:len(data)]}), len(data), nil

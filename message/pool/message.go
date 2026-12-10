@@ -339,6 +339,9 @@ func (r *Message) RequestTags(b [][]byte) (int, error) {
 	return r.GetOptionAllBytes(message.RequestTag, b)
 }
 
+// AddQuery appends query as a URI-Query option. It returns an error, and leaves
+// the message unchanged, when query is longer than the option allows
+// (RFC 7252 section 5.10).
 func (r *Message) AddQuery(query string) error {
 	return r.AddOptionString(message.URIQuery, query)
 }
@@ -347,6 +350,9 @@ func (r *Message) GetOptionUint32(id message.OptionID) (uint32, error) {
 	return r.msg.Options.GetUint32(id)
 }
 
+// SetOptionString replaces the options opt with value. It returns an error, and
+// leaves the message unchanged, when opt is a string option of RFC 7252
+// section 5.10 and the length of value is outside its range.
 func (r *Message) SetOptionString(opt message.OptionID, value string) error {
 	opts, used, err := r.msg.Options.SetString(r.valueBuffer, opt, value)
 	if errors.Is(err, message.ErrTooSmall) {
@@ -362,6 +368,9 @@ func (r *Message) SetOptionString(opt message.OptionID, value string) error {
 	return nil
 }
 
+// AddOptionString appends value as an option opt. It returns an error, and
+// leaves the message unchanged, when opt is a string option of RFC 7252
+// section 5.10 and the length of value is outside its range.
 func (r *Message) AddOptionString(opt message.OptionID, value string) error {
 	opts, used, err := r.msg.Options.AddString(r.valueBuffer, opt, value)
 	if errors.Is(err, message.ErrTooSmall) {

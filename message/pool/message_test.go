@@ -304,6 +304,60 @@ func TestMessageStringOptionsRejectOverlongURIPath(t *testing.T) {
 	require.Equal(t, originalOptions, msg.Options())
 }
 
+func TestMessageStringOptionsLength(t *testing.T) {
+	const unknownOption = message.OptionID(65000)
+	tests := []struct {
+		name    string
+		id      message.OptionID
+		value   string
+		wantErr bool
+	}{
+		{name: "URI-Path of 255 bytes", id: message.URIPath, value: strings.Repeat("x", 255)},
+		{name: "URI-Path of 256 bytes in 128 runes", id: message.URIPath, value: strings.Repeat("é", 128), wantErr: true},
+		{name: "URI-Query of 255 bytes", id: message.URIQuery, value: strings.Repeat("q", 255)},
+		{name: "URI-Query of 256 bytes", id: message.URIQuery, value: strings.Repeat("q", 256), wantErr: true},
+		{name: "empty URI-Query", id: message.URIQuery},
+		{name: "empty URI-Host", id: message.URIHost, wantErr: true},
+		{name: "Location-Query of 256 bytes", id: message.LocationQuery, value: strings.Repeat("q", 256), wantErr: true},
+		{name: "Proxy-Uri of 1034 bytes", id: message.ProxyURI, value: strings.Repeat("u", 1034)},
+		{name: "Proxy-Uri of 1035 bytes", id: message.ProxyURI, value: strings.Repeat("u", 1035), wantErr: true},
+		{name: "empty Proxy-Scheme", id: message.ProxyScheme, wantErr: true},
+		{name: "unknown option of 2000 bytes", id: unknownOption, value: strings.Repeat("v", 2000)},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			for _, add := range []bool{false, true} {
+				msg := pool.NewMessage(context.Background())
+				var err error
+				if add {
+					err = msg.AddOptionString(tt.id, tt.value)
+				} else {
+					err = msg.SetOptionString(tt.id, tt.value)
+				}
+				if tt.wantErr {
+					require.ErrorIs(t, err, message.ErrInvalidValueLength)
+					require.Empty(t, msg.Options())
+					continue
+				}
+				require.NoError(t, err)
+				value, err := msg.Options().GetString(tt.id)
+				require.NoError(t, err)
+				require.Equal(t, tt.value, value)
+			}
+		})
+	}
+}
+
+func TestMessageAddQueryRejectsOverlongQuery(t *testing.T) {
+	msg := pool.NewMessage(context.Background())
+	require.NoError(t, msg.AddQuery("a=b"))
+	err := msg.AddQuery(strings.Repeat("q", 256))
+	require.ErrorIs(t, err, message.ErrInvalidValueLength)
+	queries, err := msg.Queries()
+	require.NoError(t, err)
+	require.Equal(t, []string{"a=b"}, queries)
+}
+
 func TestMessageMustSetPath(t *testing.T) {
 	type args struct {
 		p string
@@ -366,9 +420,9 @@ func TestMessageAddQuery(t *testing.T) {
 			},
 		},
 		{
-			name: "Long query",
+			name: "Longest query",
 			args: args{
-				queries: []string{strings.Repeat("q", 4096)},
+				queries: []string{strings.Repeat("q", 255)},
 			},
 		},
 	}

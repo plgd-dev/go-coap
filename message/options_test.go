@@ -597,3 +597,20 @@ func FuzzUnmarshalData(f *testing.F) {
 		_, _ = uoptions.Unmarshal(input_data, CoapOptionDefs)
 	})
 }
+
+func TestStringOptionLengthIsCheckedBeforeBufferSize(t *testing.T) {
+	overlong := []byte(strings.Repeat("q", 256))
+	for name, store := range map[string]func(Options, []byte, OptionID, []byte) (Options, int, error){
+		"SetBytes": Options.SetBytes,
+		"AddBytes": Options.AddBytes,
+	} {
+		t.Run(name, func(t *testing.T) {
+			// An empty buffer would ask for len(overlong) bytes first; the
+			// value must be rejected before the caller grows the buffer.
+			opts, used, err := store(Options{}, nil, URIQuery, overlong)
+			require.ErrorIs(t, err, ErrInvalidValueLength)
+			require.Equal(t, -1, used)
+			require.Empty(t, opts)
+		})
+	}
+}
