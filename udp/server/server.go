@@ -1063,12 +1063,12 @@ func (s *Server) onConnClose(key, endpoint string, tracked bool, cc *client.Conn
 	}
 }
 
-func (s *Server) getConn(l *coapNet.UDPConn, raddr *net.UDPAddr, laddr *net.UDPAddr) (*client.Conn, bool, error) {
+func (s *Server) getConn(l *coapNet.UDPConn, raddr, laddr *net.UDPAddr) (*client.Conn, bool, error) {
 	return s.getConnOn(l, raddr, laddr, 0, true)
 }
 
 // getConnOn is getConn for a datagram that arrived on the interface ifIndex (0 when unknown).
-func (s *Server) getConnOn(l *coapNet.UDPConn, raddr *net.UDPAddr, laddr *net.UDPAddr, ifIndex int, firstTime bool) (*client.Conn, bool, error) {
+func (s *Server) getConnOn(l *coapNet.UDPConn, raddr, laddr *net.UDPAddr, ifIndex int, firstTime bool) (*client.Conn, bool, error) {
 	if raddr == nil {
 		return nil, false, errors.New("invalid remote address")
 	}
@@ -1084,21 +1084,7 @@ func (s *Server) getConnOn(l *coapNet.UDPConn, raddr *net.UDPAddr, laddr *net.UD
 	if err != nil {
 		return nil, false, err
 	}
-	if created {
-		if s.cfg.OnNewConn != nil {
-			s.cfg.OnNewConn(cc)
-		}
-	} else {
-		// Check inactivity before refreshing it; cache and retransmission expiry
-		// are handled by the periodic runner instead of the packet read loop.
-		// The 10ms slack treats a conn about to expire as expired, so it is
-		// replaced now instead of being refreshed for one more datagram.
-		cc.InactivityMonitor().CheckInactivity(time.Now().Add(10*time.Millisecond), cc)
-		if cc.Context().Err() == nil {
-			// if client is not closed, extend expiration time
-			cc.InactivityMonitor().Notify()
-		}
-	}
+	s.onConnLookedUp(cc, created)
 
 	if cc.Context().Err() != nil {
 		// connection is closed so we need to create new one
@@ -1117,6 +1103,26 @@ func (s *Server) getConnOn(l *coapNet.UDPConn, raddr *net.UDPAddr, laddr *net.UD
 		return nil, false, errors.New("connection is closed")
 	}
 	return cc, created, nil
+}
+
+// onConnLookedUp reports a created conn to OnNewConn and refreshes the
+// inactivity of a reused one.
+func (s *Server) onConnLookedUp(cc *client.Conn, created bool) {
+	if created {
+		if s.cfg.OnNewConn != nil {
+			s.cfg.OnNewConn(cc)
+		}
+		return
+	}
+	// Check inactivity before refreshing it; cache and retransmission expiry
+	// are handled by the periodic runner instead of the packet read loop.
+	// The 10ms slack treats a conn about to expire as expired, so it is
+	// replaced now instead of being refreshed for one more datagram.
+	cc.InactivityMonitor().CheckInactivity(time.Now().Add(10*time.Millisecond), cc)
+	if cc.Context().Err() == nil {
+		// if client is not closed, extend expiration time
+		cc.InactivityMonitor().Notify()
+	}
 }
 
 // closeInactivePeerConns closes the conns of the peer at endpoint whose
