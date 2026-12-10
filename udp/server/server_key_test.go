@@ -2,12 +2,14 @@ package server
 
 import (
 	"errors"
+	"fmt"
 	"net"
 	"runtime"
 	"testing"
 	"time"
 
 	coapNet "github.com/plgd-dev/go-coap/v3/net"
+	"github.com/plgd-dev/go-coap/v3/net/oscore"
 	"github.com/plgd-dev/go-coap/v3/udp/client"
 	"github.com/stretchr/testify/require"
 )
@@ -404,29 +406,42 @@ func TestGroupPacketErrorKeepsTheReusedPeerConnOpen(t *testing.T) {
 	defer l.Close()
 	s := New()
 	defer s.Stop()
-	remote := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 56833}
-	cc, created, err := s.getConnOn(l, remote, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 2), Port: 5683}, 0, true)
-	require.NoError(t, err)
-	require.True(t, created)
-	processErr := errors.New("cannot process")
+	newConn := func(port int) *client.Conn {
+		remote := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: port}
+		cc, created, errG := s.getConnOn(l, remote, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 2), Port: 5683}, 0, true)
+		require.NoError(t, errG)
+		require.True(t, created)
+		return cc
+	}
+	requireClosed := func(cc *client.Conn, closed bool, msg string) {
+		// The conn closes asynchronously: give a wrongful close time to land.
+		select {
+		case <-cc.Done():
+			require.True(t, closed, msg)
+		case <-time.After(100 * time.Millisecond):
+			require.False(t, closed, msg)
+		}
+	}
 
+	// A group request that OSCORE cannot protect is unauthenticated: it
+	// keeps the conn open.
+	cc := newConn(56833)
 	for _, cm := range []*coapNet.ControlMessage{
 		{Dst: net.IPv4(224, 0, 1, 187)},
 		{Dst: net.IPv4(127, 255, 255, 255), Group: true},
 	} {
-		s.handleProcessError(l, cc, cm, processErr)
+		s.handleProcessError(l, cc, cm, fmt.Errorf("wrapped: %w", oscore.ErrUnsupportedOption))
 	}
-	// The conn closes asynchronously: give a wrongful close time to land.
-	select {
-	case <-cc.Done():
-		require.FailNow(t, "a group packet closed the conn")
-	case <-time.After(100 * time.Millisecond):
-	}
+	requireClosed(cc, false, "an unprotectable group request closed the conn")
 
-	s.handleProcessError(l, cc, &coapNet.ControlMessage{Dst: net.IPv4(127, 0, 0, 2)}, processErr)
-	select {
-	case <-cc.Done():
-	case <-time.After(time.Second):
-		require.FailNow(t, "a unicast packet left the conn open")
+	// Other errors close the conn, also for group datagrams, e.g. one of a
+	// request monitor, whose error closes the conn as documented.
+	for _, cm := range []*coapNet.ControlMessage{
+		{Dst: net.IPv4(224, 0, 1, 187)},
+		{Dst: net.IPv4(127, 0, 0, 2)},
+	} {
+		cc = newConn(56834 + int(cm.Dst[len(cm.Dst)-1]))
+		s.handleProcessError(l, cc, cm, errors.New("request monitor: refused"))
+		requireClosed(cc, true, "the error left the conn open")
 	}
 }

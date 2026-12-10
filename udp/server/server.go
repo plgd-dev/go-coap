@@ -16,6 +16,7 @@ import (
 	coapNet "github.com/plgd-dev/go-coap/v3/net"
 	"github.com/plgd-dev/go-coap/v3/net/blockwise"
 	"github.com/plgd-dev/go-coap/v3/net/monitor/inactivity"
+	"github.com/plgd-dev/go-coap/v3/net/oscore"
 	"github.com/plgd-dev/go-coap/v3/net/responsewriter"
 	pkgMath "github.com/plgd-dev/go-coap/v3/pkg/math"
 	coapSync "github.com/plgd-dev/go-coap/v3/pkg/sync"
@@ -302,6 +303,14 @@ func (s *Server) resolvePacketLocalAddr(l *coapNet.UDPConn, cm *coapNet.ControlM
 	return laddr, nil
 }
 
+// isUnprotectableGroupRequest reports whether err rejected a group request
+// that OSCORE cannot protect, such as a Q-Block2 request sent to a multicast or
+// broadcast address (RFC 9177 section 4.8). Such a request is dropped before
+// any authentication, so anyone can send it with the source address of a peer.
+func isUnprotectableGroupRequest(cm *coapNet.ControlMessage, err error) bool {
+	return cm.IsGroup() && errors.Is(err, oscore.ErrUnsupportedOption)
+}
+
 func (s *Server) handleProcessError(l *coapNet.UDPConn, cc *client.Conn, cm *coapNet.ControlMessage, err error) {
 	if isMalformedMessageError(err) {
 		s.maybeRejectMalformedConfirmable(l, cc, cm, err)
@@ -312,10 +321,10 @@ func (s *Server) handleProcessError(l *coapNet.UDPConn, cc *client.Conn, cm *coa
 		s.cfg.Errors(fmt.Errorf("%v: dropping malformed packet: %w", cc.RemoteAddr(), err))
 		return
 	}
-	if cm.IsGroup() {
-		// A group datagram is not answered and may reach a conn that
-		// findPeerConn shares with unicast exchanges of the peer: failing to
-		// process it must not close that conn.
+	if isUnprotectableGroupRequest(cm, err) {
+		// It may reach a conn that findPeerConn shares with unicast exchanges
+		// of the peer, so it does not close that conn; Serve closes one it
+		// created for it.
 		s.cfg.Errors(fmt.Errorf("%v: dropping group packet: %w", cc.RemoteAddr(), err))
 		return
 	}
@@ -390,7 +399,9 @@ func (s *Server) Serve(l *coapNet.UDPConn) error {
 		err = cc.Process(packet.cm, packet.buf)
 		if err != nil {
 			s.handleProcessError(l, cc, packet.cm, err)
-			if created && isMalformedMessageError(err) {
+			if created && (isMalformedMessageError(err) || isUnprotectableGroupRequest(packet.cm, err)) {
+				// handleProcessError keeps the conn open, which is not kept
+				// for a datagram that only created it.
 				s.closeConnection(cc)
 			}
 			continue
