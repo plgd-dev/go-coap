@@ -642,8 +642,8 @@ func TestConnObserveCancelRepeatsRegistration(t *testing.T) {
 			require.NoError(t, err)
 			defer cc.ReleaseMessage(req)
 			req.SetObserve(0)
-			req.AddQuery("rt=sensor")
-			req.AddQuery("if=a")
+			require.NoError(t, req.AddQuery("rt=sensor"))
+			require.NoError(t, req.AddQuery("if=a"))
 			req.SetAccept(message.AppCBOR)
 			// The callback runs after the client stored the ETag of the
 			// notification, which DoObserve may return before.
