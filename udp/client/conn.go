@@ -385,12 +385,10 @@ type Conn struct {
 	qControlNotBefore     time.Time
 	qLastBody             time.Time
 	qBodyNotBefore        time.Time
-	qBodyTag              string
 	qRoutesMu             sync.Mutex
 	qRoutes               map[string]*qBlockRoute
 	qNotificationMIDs     map[int32]qNotificationMID
 	qActiveRoutes         int
-	qRouteSeq             uint64
 	qJobsMu               sync.Mutex
 	qJobs                 map[string]qBlockJob
 	qJobsWake             chan struct{}
