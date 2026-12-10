@@ -339,42 +339,56 @@ func (r *Message) RequestTags(b [][]byte) (int, error) {
 	return r.GetOptionAllBytes(message.RequestTag, b)
 }
 
-func (r *Message) AddQuery(query string) {
-	r.AddOptionString(message.URIQuery, query)
+// AddQuery appends query as a URI-Query option. It returns an error, and leaves
+// the message unchanged, when query is longer than the option allows
+// (RFC 7252 section 5.10).
+func (r *Message) AddQuery(query string) error {
+	return r.AddOptionString(message.URIQuery, query)
 }
 
 func (r *Message) GetOptionUint32(id message.OptionID) (uint32, error) {
 	return r.msg.Options.GetUint32(id)
 }
 
-func (r *Message) SetOptionString(opt message.OptionID, value string) {
+// SetOptionString replaces every option opt with value. It returns an error, and
+// leaves the message unchanged, when opt is a string option of RFC 7252
+// section 5.10 and the length of value is outside its range.
+func (r *Message) SetOptionString(opt message.OptionID, value string) error {
 	opts, used, err := r.msg.Options.SetString(r.valueBuffer, opt, value)
 	if errors.Is(err, message.ErrTooSmall) {
 		r.valueBuffer = append(r.valueBuffer, make([]byte, used)...)
 		opts, used, err = r.msg.Options.SetString(r.valueBuffer, opt, value)
 	}
 	if err != nil {
-		panic(fmt.Errorf("cannot set string option: %w", err))
+		return fmt.Errorf("cannot set string option: %w", err)
 	}
 	r.msg.Options = opts
 	r.valueBuffer = r.valueBuffer[used:]
 	r.isModified = true
+	return nil
 }
 
-func (r *Message) AddOptionString(opt message.OptionID, value string) {
+// AddOptionString appends value as an option opt. It returns an error, and
+// leaves the message unchanged, when opt is a string option of RFC 7252
+// section 5.10 and the length of value is outside its range.
+func (r *Message) AddOptionString(opt message.OptionID, value string) error {
 	opts, used, err := r.msg.Options.AddString(r.valueBuffer, opt, value)
 	if errors.Is(err, message.ErrTooSmall) {
 		r.valueBuffer = append(r.valueBuffer, make([]byte, used)...)
 		opts, used, err = r.msg.Options.AddString(r.valueBuffer, opt, value)
 	}
 	if err != nil {
-		panic(fmt.Errorf("cannot add string option: %w", err))
+		return fmt.Errorf("cannot add string option: %w", err)
 	}
 	r.msg.Options = opts
 	r.valueBuffer = r.valueBuffer[used:]
 	r.isModified = true
+	return nil
 }
 
+// AddOptionBytes appends value as an option opt. It does not check the length of value:
+// use AddOptionString for a string option of RFC 7252 section 5.10, and AddETag for
+// ETag and AddRequestTag for Request-Tag.
 func (r *Message) AddOptionBytes(opt message.OptionID, value []byte) {
 	if len(r.valueBuffer) < len(value) {
 		r.valueBuffer = append(r.valueBuffer, make([]byte, len(value)-len(r.valueBuffer))...)
@@ -386,6 +400,9 @@ func (r *Message) AddOptionBytes(opt message.OptionID, value []byte) {
 	r.isModified = true
 }
 
+// SetOptionBytes replaces every option opt with value. It does not check the length of value:
+// use SetOptionString for a string option of RFC 7252 section 5.10, and SetETag for
+// ETag, SetEcho for Echo and SetRequestTag for Request-Tag.
 func (r *Message) SetOptionBytes(opt message.OptionID, value []byte) {
 	if len(r.valueBuffer) < len(value) {
 		r.valueBuffer = append(r.valueBuffer, make([]byte, len(value)-len(r.valueBuffer))...)

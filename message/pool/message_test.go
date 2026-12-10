@@ -289,6 +289,100 @@ func TestMessageSetPathValidLength(t *testing.T) {
 	}
 }
 
+func TestMessageStringOptionsRejectOverlongURIPath(t *testing.T) {
+	msg := pool.NewMessage(context.Background())
+	require.NoError(t, msg.SetOptionString(message.URIPath, "original"))
+	originalOptions := append(message.Options(nil), msg.Options()...)
+	overlongPath := strings.Repeat("x", maxURIPathLen+1)
+
+	err := msg.SetOptionString(message.URIPath, overlongPath)
+	require.ErrorIs(t, err, message.ErrInvalidValueLength)
+	require.Equal(t, originalOptions, msg.Options())
+
+	err = msg.AddOptionString(message.URIPath, overlongPath)
+	require.ErrorIs(t, err, message.ErrInvalidValueLength)
+	require.Equal(t, originalOptions, msg.Options())
+}
+
+func TestMessageStringOptionsLength(t *testing.T) {
+	const unknownOption = message.OptionID(65000)
+	tests := []struct {
+		name    string
+		id      message.OptionID
+		value   string
+		wantErr bool
+	}{
+		{name: "URI-Path of 255 bytes", id: message.URIPath, value: strings.Repeat("x", 255)},
+		{name: "URI-Path of 256 bytes in 128 runes", id: message.URIPath, value: strings.Repeat("é", 128), wantErr: true},
+		{name: "URI-Query of 255 bytes", id: message.URIQuery, value: strings.Repeat("q", 255)},
+		{name: "URI-Query of 256 bytes", id: message.URIQuery, value: strings.Repeat("q", 256), wantErr: true},
+		{name: "empty URI-Query", id: message.URIQuery},
+		{name: "empty URI-Host", id: message.URIHost, wantErr: true},
+		{name: "URI-Host of 1 byte", id: message.URIHost, value: "h"},
+		{name: "URI-Host of 255 bytes", id: message.URIHost, value: strings.Repeat("h", 255)},
+		{name: "URI-Host of 256 bytes", id: message.URIHost, value: strings.Repeat("h", 256), wantErr: true},
+		{name: "Location-Path of 255 bytes", id: message.LocationPath, value: strings.Repeat("l", 255)},
+		{name: "Location-Path of 256 bytes", id: message.LocationPath, value: strings.Repeat("l", 256), wantErr: true},
+		{name: "Location-Query of 256 bytes", id: message.LocationQuery, value: strings.Repeat("q", 256), wantErr: true},
+		{name: "Proxy-Uri of 1034 bytes", id: message.ProxyURI, value: strings.Repeat("u", 1034)},
+		{name: "Proxy-Uri of 1035 bytes", id: message.ProxyURI, value: strings.Repeat("u", 1035), wantErr: true},
+		{name: "empty Proxy-Scheme", id: message.ProxyScheme, wantErr: true},
+		{name: "Proxy-Scheme of 1 byte", id: message.ProxyScheme, value: "c"},
+		{name: "unknown option of 2000 bytes", id: unknownOption, value: strings.Repeat("v", 2000)},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			for _, add := range []bool{false, true} {
+				msg := pool.NewMessage(context.Background())
+				var err error
+				if add {
+					err = msg.AddOptionString(tt.id, tt.value)
+				} else {
+					err = msg.SetOptionString(tt.id, tt.value)
+				}
+				if tt.wantErr {
+					require.ErrorIs(t, err, message.ErrInvalidValueLength)
+					require.Empty(t, msg.Options())
+					continue
+				}
+				require.NoError(t, err)
+				value, err := msg.Options().GetString(tt.id)
+				require.NoError(t, err)
+				require.Equal(t, tt.value, value)
+			}
+		})
+	}
+}
+
+func TestMessageStringOptionsLimitEachValue(t *testing.T) {
+	// The limit is per option value: a path of several Uri-Path segments may
+	// be longer than 255 bytes (RFC 7252 section 5.10.1).
+	msg := pool.NewMessage(context.Background())
+	segment := strings.Repeat("s", 255)
+	for range 3 {
+		require.NoError(t, msg.AddOptionString(message.URIPath, segment))
+	}
+	path, err := msg.Path()
+	require.NoError(t, err)
+	require.Equal(t, "/"+segment+"/"+segment+"/"+segment, path)
+
+	// A rejected value leaves the options stored before it.
+	originalOptions := append(message.Options(nil), msg.Options()...)
+	require.ErrorIs(t, msg.AddOptionString(message.URIQuery, strings.Repeat("q", 256)), message.ErrInvalidValueLength)
+	require.ErrorIs(t, msg.SetOptionString(message.URIHost, ""), message.ErrInvalidValueLength)
+	require.Equal(t, originalOptions, msg.Options())
+}
+
+func TestMessageAddQueryRejectsOverlongQuery(t *testing.T) {
+	msg := pool.NewMessage(context.Background())
+	require.NoError(t, msg.AddQuery("a=b"))
+	err := msg.AddQuery(strings.Repeat("q", 256))
+	require.ErrorIs(t, err, message.ErrInvalidValueLength)
+	queries, err := msg.Queries()
+	require.NoError(t, err)
+	require.Equal(t, []string{"a=b"}, queries)
+}
+
 func TestMessageMustSetPath(t *testing.T) {
 	type args struct {
 		p string
@@ -351,9 +445,9 @@ func TestMessageAddQuery(t *testing.T) {
 			},
 		},
 		{
-			name: "Long query",
+			name: "Longest query",
 			args: args{
-				queries: []string{strings.Repeat("q", 4096)},
+				queries: []string{strings.Repeat("q", 255)},
 			},
 		},
 	}
@@ -361,7 +455,7 @@ func TestMessageAddQuery(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			msg := pool.NewMessage(context.Background())
 			for _, q := range tt.args.queries {
-				msg.AddQuery(q)
+				require.NoError(t, msg.AddQuery(q))
 			}
 			queries, err := msg.Queries()
 			if tt.wantErr {
@@ -591,8 +685,8 @@ func TestMessageClone(t *testing.T) {
 	original.SetType(message.Confirmable)
 	err := original.SetPath("/test")
 	require.NoError(t, err)
-	original.AddQuery("q1")
-	original.AddQuery("q2")
+	require.NoError(t, original.AddQuery("q1"))
+	require.NoError(t, original.AddQuery("q2"))
 	original.SetBody(bytes.NewReader([]byte("test body")))
 
 	cloned := pool.NewMessage(original.Context())
@@ -659,7 +753,7 @@ func TestUnmarshalMessageWithMultipleOptions(t *testing.T) {
 
 func TestUnmarshalMessageWithZeroOptionCapacity(t *testing.T) {
 	req := pool.NewMessage(context.Background())
-	req.AddOptionString(message.URIPath, "resource")
+	require.NoError(t, req.AddOptionString(message.URIPath, "resource"))
 	data, err := req.MarshalWithEncoder(coder.DefaultCoder)
 	require.NoError(t, err)
 
@@ -698,8 +792,8 @@ func TestMessageResetReleasesOptions(t *testing.T) {
 
 func TestSetMessagePreservesAliasedOptions(t *testing.T) {
 	msg := pool.NewMessage(context.Background())
-	msg.AddOptionString(message.URIPath, "resource")
-	msg.AddOptionString(message.URIQuery, "key=value")
+	require.NoError(t, msg.AddOptionString(message.URIPath, "resource"))
+	require.NoError(t, msg.AddOptionString(message.URIQuery, "key=value"))
 	options := msg.Options()
 	want := append(message.Options(nil), options...)
 
