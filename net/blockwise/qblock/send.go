@@ -92,10 +92,6 @@ func (b *Engine[C]) handleQBlock2(
 		b.cc.ReleaseMessage(response)
 		return ErrInvalidOptionBlock2
 	}
-	if single {
-		// Only a newer representation that is sent supersedes retained ones.
-		b.supersedeQ2Responses(identity)
-	}
 	if request.Type() == message.NonConfirmable {
 		handled, prepareErr := b.prepareQ2NonSend(request, key, szx, nums, count, wholeBody)
 		if handled || prepareErr != nil {
@@ -105,6 +101,10 @@ func (b *Engine[C]) handleQBlock2(
 	}
 	if !wholeBody {
 		response.Remove(message.Observe)
+	}
+	if single {
+		// Only a newer representation that is sent supersedes retained ones.
+		b.supersedeQ2Responses(identity)
 	}
 	w.SetMessage(response)
 	return b.continueQ2Response(request, key, szx, nums, count, wholeBody)
