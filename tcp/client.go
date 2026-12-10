@@ -1,6 +1,7 @@
 package tcp
 
 import (
+	"context"
 	"crypto/tls"
 	"fmt"
 	"net"
@@ -96,9 +97,8 @@ func tlsClientConfig(cfg *tls.Config, target string) *tls.Config {
 	return c
 }
 
-// Dial creates a client connection to the given target. With TLS, the
-// handshake runs with the first message, the CSM, and HandshakeTimeout bounds
-// it.
+// Dial creates a client connection to the given target. With TLS, it runs
+// the handshake before it returns, bounded by HandshakeTimeout.
 func Dial(target string, opts ...Option) (*client.Conn, error) {
 	cfg := client.DefaultConfig
 	for _, o := range opts {
@@ -110,12 +110,29 @@ func Dial(target string, opts ...Option) (*client.Conn, error) {
 		return nil, err
 	}
 	if cfg.TLSCfg != nil {
-		// The connection runs the TLS handshake with its first read or write,
-		// bounded by HandshakeTimeout rather than by the timeout of the dialer.
-		conn = tls.Client(conn, tlsClientConfig(cfg.TLSCfg, target))
+		tlsConn := tls.Client(conn, tlsClientConfig(cfg.TLSCfg, target))
+		if err = dialTLSHandshake(&cfg, tlsConn); err != nil {
+			_ = conn.Close()
+			return nil, err
+		}
+		conn = tlsConn
 	}
 	opts = append(opts, options.WithCloseSocket())
 	return Client(conn, opts...)
+}
+
+// dialTLSHandshake runs the TLS handshake of Dial, so Dial reports its
+// failure. HandshakeTimeout bounds it, not the timeout of the dialer.
+func dialTLSHandshake(cfg *client.Config, conn *tls.Conn) error {
+	var ctx context.Context
+	var cancel context.CancelFunc
+	if cfg.HandshakeTimeout > 0 {
+		ctx, cancel = context.WithTimeout(cfg.Ctx, cfg.HandshakeTimeout)
+	} else {
+		ctx, cancel = context.WithCancel(cfg.Ctx)
+	}
+	defer cancel()
+	return conn.HandshakeContext(ctx)
 }
 
 // Client creates client over tcp/tcp-tls connection.

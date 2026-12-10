@@ -3,6 +3,7 @@ package tcp_test
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"io"
 	"net"
@@ -354,4 +355,26 @@ func TestDialTLSHandshake(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	require.NoError(t, cc.Ping(ctx))
+}
+
+func TestDialTLSHandshakeFailure(t *testing.T) {
+	serverCfg, clientCfg, _, err := createTLSConfig()
+	require.NoError(t, err)
+	l, err := coapNet.NewTLSListener("tcp4", "127.0.0.1:0", serverCfg)
+	require.NoError(t, err)
+	s := tcp.NewServer()
+	defer s.Stop()
+	go func() { _ = s.Serve(l) }()
+
+	// Dial reports a failed handshake, here a certificate of an unknown CA.
+	untrusted := clientCfg.Clone()
+	untrusted.InsecureSkipVerify = false
+	untrusted.RootCAs = x509.NewCertPool()
+	cc, err := tcp.Dial(l.Addr().String(), options.WithTLS(untrusted))
+	if cc != nil {
+		_ = cc.Close()
+	}
+	require.Nil(t, cc)
+	var verifyErr *tls.CertificateVerificationError
+	require.ErrorAs(t, err, &verifyErr)
 }
