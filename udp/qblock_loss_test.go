@@ -1016,6 +1016,7 @@ func TestQBlock2RecoveryExhaustionReturnsError(t *testing.T) {
 	_, err = cc.Do(request)
 	cc.ReleaseMessage(request)
 	require.ErrorIs(t, err, blockwise.ErrQBlockRecoveryExhausted)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
 	require.EqualValues(t, 1, calls.Load())
 	relay.mu.Lock()
 	defer relay.mu.Unlock()

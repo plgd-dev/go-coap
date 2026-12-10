@@ -49,7 +49,14 @@ var (
 	ErrQBlockInvalidNUM = errors.New("invalid Q-Block number")
 	ErrQBlockIncomplete = errors.New("Q-Block body is incomplete")
 	// ErrQBlockRecoveryExhausted is returned when a Q-Block transfer stops
-	// after NON_MAX_RETRANSMIT tries to recover (RFC 9177 section 7.2).
+	// recovering missing payloads. For Q-Block2 the limit is
+	// NON_MAX_RETRANSMIT requests for missing blocks (RFC 9177 section 7.2);
+	// for Q-Block1 it is a library limit with the same value, applied to
+	// the tries for one NUM and to waiting for the missing payloads or the
+	// final response. When the limit is reached by a timeout, the error
+	// also wraps context.DeadlineExceeded. A Q-Block2 body can also be
+	// abandoned with ErrQBlockIncomplete, after NON_PARTIAL_TIMEOUT or
+	// when no missing block can be requested: check for both.
 	ErrQBlockRecoveryExhausted = errors.New("Q-Block recovery exhausted")
 	ErrQBlockConflict          = errors.New("conflicting duplicate Q-Block")
 	ErrQBlockTooLarge          = errors.New("Q-Block body exceeds configured limit")
