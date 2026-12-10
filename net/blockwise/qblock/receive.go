@@ -546,8 +546,9 @@ func (b *Engine[C]) prepareQ1ResponseRequest(w *responsewriter.ResponseWriter[C]
 	request.Remove(message.Size1)
 	// A registration or deregistration (RFC 7641 section 3.6) identifies the
 	// observation by the token of its first payload; later payloads use new
-	// tokens.
-	if observe, observeErr := r.Observe(); observeErr == nil && observe <= 1 && r.HasOption(message.QBlock2) {
+	// tokens. A deregistration repeats the registration as the client made
+	// it, which may have had no Q-Block2 option.
+	if restoresInitialToken(r) {
 		request.SetToken(transfer.initialToken)
 	}
 	request.SetBody(body)
@@ -557,6 +558,14 @@ func (b *Engine[C]) prepareQ1ResponseRequest(w *responsewriter.ResponseWriter[C]
 	next(w, request)
 	b.releaseUnlessHijacked(request, generation)
 	return q2Request, nil
+}
+
+func restoresInitialToken(r *pool.Message) bool {
+	observe, err := r.Observe()
+	if err != nil {
+		return false
+	}
+	return observe == 1 || observe == 0 && r.HasOption(message.QBlock2)
 }
 
 func (b *Engine[C]) completeQ1Response(w *responsewriter.ResponseWriter[C], r *pool.Message,
