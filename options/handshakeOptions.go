@@ -4,10 +4,13 @@ import (
 	"time"
 
 	dtlsServer "github.com/plgd-dev/go-coap/v3/dtls/server"
+	tcpClient "github.com/plgd-dev/go-coap/v3/tcp/client"
 	tcpServer "github.com/plgd-dev/go-coap/v3/tcp/server"
+	udpClient "github.com/plgd-dev/go-coap/v3/udp/client"
 )
 
-// HandshakeTimeoutOpt configures the server-side TLS or DTLS handshake timeout.
+// HandshakeTimeoutOpt configures the TLS or DTLS handshake timeout of a server
+// or a client.
 type HandshakeTimeoutOpt struct {
 	timeout time.Duration
 }
@@ -20,10 +23,22 @@ func (o HandshakeTimeoutOpt) TCPServerApply(cfg *tcpServer.Config) {
 	cfg.HandshakeTimeout = o.timeout
 }
 
-// WithHandshakeTimeout sets the TLS/DTLS server handshake timeout before OnNewConn.
-// The default is 30 seconds; nonpositive values disable the timeout. Handshake
-// failures other than cancellation or closed-connection errors are reported to
-// the error callback with "handshake failed".
+func (o HandshakeTimeoutOpt) UDPClientApply(cfg *udpClient.Config) {
+	cfg.HandshakeTimeout = o.timeout
+}
+
+func (o HandshakeTimeoutOpt) TCPClientApply(cfg *tcpClient.Config) {
+	cfg.HandshakeTimeout = o.timeout
+}
+
+// WithHandshakeTimeout sets the TLS/DTLS handshake timeout. On a server it
+// bounds the handshake before OnNewConn; handshake failures other than
+// cancellation or closed-connection errors are reported to the error callback
+// with "handshake failed". On a client it bounds the handshake run on the
+// first read or write; when it fails, the connection is closed. The default is
+// 30 seconds; nonpositive values disable the timeout. Constrained networks may
+// need more: the DTLS IoT profile starts with a 9 second retransmission timer
+// (RFC 7925, Section 11).
 func WithHandshakeTimeout(timeout time.Duration) HandshakeTimeoutOpt {
 	return HandshakeTimeoutOpt{timeout: timeout}
 }

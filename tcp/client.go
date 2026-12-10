@@ -136,6 +136,7 @@ func Client(conn net.Conn, opts ...Option) (*client.Conn, error) {
 	createBlockWise := createBlockWiseFactory(&cfg)
 
 	l := coapNet.NewConn(conn)
+	l.SetHandshakeTimeout(cfg.HandshakeTimeout)
 	monitor := cfg.CreateInactivityMonitor()
 	cc := client.NewConnWithOpts(l,
 		&cfg,

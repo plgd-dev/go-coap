@@ -6,6 +6,7 @@ import (
 	"net"
 	"time"
 
+	"github.com/plgd-dev/go-coap/v3/internal/handshake"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
@@ -26,6 +27,7 @@ var DefaultConfig = func() Config {
 		Dialer:              &net.Dialer{Timeout: time.Second * 3},
 		Net:                 "tcp",
 		ConnectionCacheSize: 2048,
+		HandshakeTimeout:    handshake.DefaultTimeout,
 	}
 	opts.Handler = func(w *responsewriter.ResponseWriter[*Conn], r *pool.Message) {
 		switch r.Code() {
@@ -54,4 +56,7 @@ type Config struct {
 	OSCOREExchangeTimeout           time.Duration
 	// WriteTimeout bounds network writes. Nonpositive values disable the timeout.
 	WriteTimeout time.Duration
+	// HandshakeTimeout bounds the lazy TLS handshake of a client connection;
+	// nonpositive values disable it.
+	HandshakeTimeout time.Duration
 }

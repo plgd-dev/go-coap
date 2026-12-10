@@ -442,10 +442,8 @@ type deadlineHandshakeConn struct {
 }
 
 func (c *deadlineHandshakeConn) HandshakeContext(ctx context.Context) error {
-	deadline, ok := ctx.Deadline()
-	if !ok {
-		return errors.New("handshake context has no deadline")
-	}
+	// The zero time stands for a handshake without a deadline.
+	deadline, _ := ctx.Deadline()
 	c.deadline <- deadline
 	return nil
 }
@@ -461,6 +459,29 @@ func TestHandshakeUsesDefaultTimeout(t *testing.T) {
 	require.NoError(t, conn.handshake(context.Background()))
 	deadline := <-underlying.deadline
 	require.WithinDuration(t, start.Add(handshake.DefaultTimeout), deadline, time.Second)
+}
+
+func TestHandshakeUsesConfiguredTimeout(t *testing.T) {
+	for _, timeout := range []time.Duration{time.Minute, 0} {
+		raw, peer := net.Pipe()
+		underlying := &deadlineHandshakeConn{Conn: raw, deadline: make(chan time.Time, 1)}
+		conn := NewConn(underlying)
+		conn.SetHandshakeTimeout(timeout)
+
+		start := time.Now()
+		require.NoError(t, conn.handshake(context.Background()))
+		deadline := <-underlying.deadline
+		if timeout > 0 {
+			require.WithinDuration(t, start.Add(timeout), deadline, time.Second)
+		} else {
+			require.True(t, deadline.IsZero(), "a nonpositive timeout must not bound the handshake")
+		}
+		// After a successful handshake, no other one is started.
+		require.NoError(t, conn.handshake(context.Background()))
+		require.Empty(t, underlying.deadline)
+		_ = conn.Close()
+		_ = peer.Close()
+	}
 }
 
 // TestHandshakeWaitRespectsCallerContext checks that every caller, the one

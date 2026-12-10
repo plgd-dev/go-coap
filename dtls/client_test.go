@@ -983,3 +983,32 @@ func TestClientGetHonorsContextDuringSilentHandshake(t *testing.T) {
 		t.Fatalf("Get did not honor its context while the DTLS handshake was pending: %v", err)
 	}
 }
+
+// TestClientHandshakeTimeoutClosesConnection checks that the lazy DTLS
+// handshake of a client stops after the configured timeout when the peer
+// stays silent, and closes the connection.
+func TestClientHandshakeTimeoutClosesConnection(t *testing.T) {
+	silentPeer, err := net.ListenPacket("udp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer silentPeer.Close()
+
+	cc, err := dtls.Dial(silentPeer.LocalAddr().String(), dtls.NewDTLSClientOptions(
+		piondtls.WithPSK(func([]byte) ([]byte, error) { return []byte{0x01}, nil }),
+		piondtls.WithPSKIdentityHint([]byte("test")),
+		piondtls.WithCipherSuites(piondtls.TLS_PSK_WITH_AES_128_CCM_8),
+	), options.WithHandshakeTimeout(100*time.Millisecond))
+	require.NoError(t, err)
+	defer cc.Close()
+
+	start := time.Now()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, err = cc.Get(ctx, "/")
+	require.Error(t, err)
+	select {
+	case <-cc.Done():
+	case <-time.After(3 * time.Second):
+		t.Fatal("the handshake timeout did not close the connection")
+	}
+	require.Less(t, time.Since(start), 3*time.Second)
+}

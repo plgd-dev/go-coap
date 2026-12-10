@@ -230,3 +230,36 @@ func TestTCPServerUnlimitedHandshakesAndStop(t *testing.T) {
 	}
 	require.Len(t, canceled, count)
 }
+
+// TestTLSClientHandshakeTimeout checks that the lazy TLS handshake of a client
+// connection stops after the configured timeout when the server stays silent,
+// and that it closes the connection.
+func TestTLSClientHandshakeTimeout(t *testing.T) {
+	_, clientCfg, _, err := createTLSConfig()
+	require.NoError(t, err)
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer listener.Close()
+	accepted := make(chan net.Conn, 1)
+	go func() {
+		conn, errA := listener.Accept()
+		if errA == nil {
+			accepted <- conn
+		}
+	}()
+
+	raw, err := net.Dial("tcp4", listener.Addr().String())
+	require.NoError(t, err)
+	defer raw.Close()
+	silent := <-accepted
+	defer silent.Close()
+
+	// The client starts the handshake with its first write, the CSM, and
+	// waits for the CSM exchange, so it fails when the handshake times out.
+	start := time.Now()
+	cc, err := tcp.Client(tls.Client(raw, clientCfg), options.WithHandshakeTimeout(100*time.Millisecond))
+	if err == nil {
+		<-cc.Done()
+	}
+	require.Less(t, time.Since(start), 3*time.Second, "the handshake timeout did not end the handshake")
+}
