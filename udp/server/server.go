@@ -312,6 +312,13 @@ func (s *Server) handleProcessError(l *coapNet.UDPConn, cc *client.Conn, cm *coa
 		s.cfg.Errors(fmt.Errorf("%v: dropping malformed packet: %w", cc.RemoteAddr(), err))
 		return
 	}
+	if cm.IsGroup() {
+		// A group datagram is not answered and may reach a conn that
+		// findPeerConn shares with unicast exchanges of the peer: failing to
+		// process it must not close that conn.
+		s.cfg.Errors(fmt.Errorf("%v: dropping group packet: %w", cc.RemoteAddr(), err))
+		return
+	}
 	s.closeConnection(cc)
 	s.cfg.Errors(fmt.Errorf("%v: cannot process packet: %w", cc.RemoteAddr(), err))
 }

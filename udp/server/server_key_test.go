@@ -397,3 +397,36 @@ func TestResetControlMessageLeavesFromTheConnAddress(t *testing.T) {
 	rst = (&Session{}).withLocalIP(resetControlMessage(group))
 	require.Nil(t, rst.Src, "the system chooses the source of an RST to a group datagram")
 }
+
+func TestGroupPacketErrorKeepsTheReusedPeerConnOpen(t *testing.T) {
+	l, err := coapNet.NewListenUDP("udp4", "0.0.0.0:0")
+	require.NoError(t, err)
+	defer l.Close()
+	s := New()
+	defer s.Stop()
+	remote := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 56833}
+	cc, created, err := s.getConnOn(l, remote, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 2), Port: 5683}, 0, true)
+	require.NoError(t, err)
+	require.True(t, created)
+	processErr := errors.New("cannot process")
+
+	for _, cm := range []*coapNet.ControlMessage{
+		{Dst: net.IPv4(224, 0, 1, 187)},
+		{Dst: net.IPv4(127, 255, 255, 255), Group: true},
+	} {
+		s.handleProcessError(l, cc, cm, processErr)
+	}
+	// The conn closes asynchronously: give a wrongful close time to land.
+	select {
+	case <-cc.Done():
+		require.FailNow(t, "a group packet closed the conn")
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	s.handleProcessError(l, cc, &coapNet.ControlMessage{Dst: net.IPv4(127, 0, 0, 2)}, processErr)
+	select {
+	case <-cc.Done():
+	case <-time.After(time.Second):
+		require.FailNow(t, "a unicast packet left the conn open")
+	}
+}
