@@ -3,6 +3,7 @@ package tcp_test
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"io"
 	"net"
 	"strings"
@@ -256,24 +257,52 @@ func TestTLSClientHandshakeTimeout(t *testing.T) {
 
 	// The read loop or the write of the CSM starts the handshake, and its
 	// timeout closes the connection. Client returns when the CSM is written.
+	withErrors, errs := handshakeErrors()
 	start := time.Now()
-	cc, err := tcp.Client(tls.Client(raw, clientCfg), options.WithHandshakeTimeout(100*time.Millisecond))
+	cc, err := tcp.Client(tls.Client(raw, clientCfg), options.WithHandshakeTimeout(100*time.Millisecond), withErrors)
 	require.Less(t, time.Since(start), 3*time.Second, "the handshake timeout did not end the handshake")
-	requireClosedByHandshakeTimeout(t, cc, err)
+	requireClosedByHandshakeTimeout(t, cc, err, errs)
 }
 
-// requireClosedByHandshakeTimeout checks that a client with a silent peer
-// fails or is closed soon after the handshake timeout.
-func requireClosedByHandshakeTimeout(t *testing.T, cc *client.Conn, err error) {
+// handshakeErrors returns an option that reports the errors of a client to
+// the returned channel.
+func handshakeErrors() (options.ErrorsOpt, <-chan error) {
+	errs := make(chan error, 16)
+	return options.WithErrors(func(err error) {
+		select {
+		case errs <- err:
+		default:
+		}
+	}), errs
+}
+
+// requireClosedByHandshakeTimeout checks that a client with a silent peer is
+// closed soon after the handshake timeout, and that the timeout, not another
+// failure, ended the handshake.
+func requireClosedByHandshakeTimeout(t *testing.T, cc *client.Conn, err error, errs <-chan error) {
 	t.Helper()
-	if err != nil {
+	timeout := time.After(3 * time.Second)
+	if err == nil {
+		select {
+		case <-cc.Done():
+		case <-timeout:
+			_ = cc.Close()
+			require.Fail(t, "the handshake timeout did not close the connection")
+		}
+	} else {
+		require.ErrorIs(t, err, context.DeadlineExceeded)
 		return
 	}
-	select {
-	case <-cc.Done():
-	case <-time.After(3 * time.Second):
-		_ = cc.Close()
-		require.Fail(t, "the handshake timeout did not close the connection")
+	// The connection reports its error after Done is closed.
+	for {
+		select {
+		case errE := <-errs:
+			if errors.Is(errE, context.DeadlineExceeded) {
+				return
+			}
+		case <-timeout:
+			require.Fail(t, "the handshake did not end with its timeout")
+		}
 	}
 }
 
@@ -300,13 +329,14 @@ func TestDialTLSHandshakeTimeout(t *testing.T) {
 
 	// The server accepts the connection but never answers the handshake. The
 	// timeout of the dialer bounds only the TCP connection.
+	withErrors, errs := handshakeErrors()
 	start := time.Now()
 	cc, err := tcp.Dial(listener.Addr().String(),
 		options.WithTLS(clientCfg),
 		options.WithDialer(&net.Dialer{Timeout: time.Minute}),
-		options.WithHandshakeTimeout(100*time.Millisecond))
+		options.WithHandshakeTimeout(100*time.Millisecond), withErrors)
 	require.Less(t, time.Since(start), 3*time.Second, "the handshake ran in Dial, bounded by the dialer")
-	requireClosedByHandshakeTimeout(t, cc, err)
+	requireClosedByHandshakeTimeout(t, cc, err, errs)
 }
 
 func TestDialTLSHandshake(t *testing.T) {

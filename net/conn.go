@@ -165,7 +165,10 @@ func (c *Conn) runHandshake(ctx context.Context, done chan struct{}) {
 	err := c.handshakeContext(handshakeCtx)
 	cancel()
 	if err != nil {
-		if errC := c.Close(); errC != nil {
+		// A failed TLS handshake may have closed the transport already; that
+		// close error would hide the cause, so that callers dropping close
+		// errors would drop the handshake failure too.
+		if errC := c.Close(); errC != nil && !errors.Is(errC, net.ErrClosed) {
 			err = errors.Join(err, errC)
 		}
 	}
