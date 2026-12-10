@@ -250,3 +250,24 @@ func TestQBlock1SendBlockTellsInvalidFromExhaustedNUM(t *testing.T) {
 	require.ErrorIs(t, err, ErrQBlockRecoveryExhausted)
 	require.NotErrorIs(t, err, ErrQBlockInvalidNUM)
 }
+
+// TestQBlock1TimeoutAtPayloadLimitWrapsDeadline checks that a timeout which
+// stops on the limit for one NUM also wraps the expired deadline.
+func TestQBlock1TimeoutAtPayloadLimitWrapsDeadline(t *testing.T) {
+	for _, pending := range []bool{true, false} {
+		request := pool.NewMessage(context.Background())
+		request.SetCode(codes.POST)
+		request.SetToken([]byte("request"))
+		sender := newQ1TestSender(t, request, &q1TokenTestExchange{tokens: make(map[int64][]message.Token)})
+		num := sender.blockCount - 1
+		sender.next = sender.blockCount
+		if pending {
+			num = 1
+			sender.pendingRecovery = []int64{num}
+		}
+		sender.attempts[num] = sender.b.config.NonMaxRetransmit + 1
+		err := sender.timeout(context.DeadlineExceeded)
+		require.ErrorIs(t, err, ErrQBlockRecoveryExhausted)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+	}
+}

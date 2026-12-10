@@ -153,15 +153,25 @@ func (s *q1BodySender[C]) timeout(receiveErr error) error {
 			return fmt.Errorf("Q-Block1 missing payload: %w: %w", ErrQBlockRecoveryExhausted, receiveErr)
 		}
 		s.retries++
-		return s.send(s.pendingRecovery)
+		return timeoutSendError("Q-Block1 missing payload", s.send(s.pendingRecovery), receiveErr)
 	case s.next < s.blockCount:
 		return s.sendSet()
 	case s.retries >= s.b.config.NonMaxRetransmit:
 		return fmt.Errorf("Q-Block1 final response: %w: %w", ErrQBlockRecoveryExhausted, receiveErr)
 	default:
 		s.retries++
-		return s.send([]int64{s.blockCount - 1})
+		return timeoutSendError("Q-Block1 final response", s.send([]int64{s.blockCount - 1}), receiveErr)
 	}
+}
+
+// timeoutSendError keeps receiveErr in the error of a send after a timeout
+// that stops on the payload limit, so that the error wraps the deadline as
+// the other limits reached by a timeout do.
+func timeoutSendError(step string, err, receiveErr error) error {
+	if errors.Is(err, ErrQBlockRecoveryExhausted) {
+		return fmt.Errorf("%s: %w: %w", step, err, receiveErr)
+	}
+	return err
 }
 
 func (s *q1BodySender[C]) continuation(response *pool.Message) (bool, error) {
