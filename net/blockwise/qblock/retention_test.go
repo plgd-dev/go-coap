@@ -236,7 +236,6 @@ func TestQBlock2SingleBlockResponseKeepsTheExchange(t *testing.T) {
 			defer engine.CloseQBlockTransfers()
 			request := qTestRequest(t, "token", control{num: 0, more: true})
 			request.SetType(mode)
-			request.SetMessageID(0x1234)
 			exchange := runSingleBlockExchange(t, cc, engine, request,
 				func(w *responsewriter.ResponseWriter[*qTestTransport]) {
 					require.NoError(t, w.SetResponse(codes.Content, message.AppOctets, bytes.NewReader([]byte("tiny"))))
@@ -261,13 +260,16 @@ func TestQBlock2SmallObserveResponseIsRetained(t *testing.T) {
 	cc := &qTestTransport{testClient: newTestClient(), jobs: make(map[string]qBlockTestJob)}
 	engine := New(cc, func(error) {})
 	defer engine.CloseQBlockTransfers()
-	exchange := runSingleBlockExchange(t, cc, engine, qTestRequest(t, "token", control{num: 0, more: true}),
+	request := qTestRequest(t, "token", control{num: 0, more: true})
+	request.SetObserve(0)
+	exchange := runSingleBlockExchange(t, cc, engine, request,
 		func(w *responsewriter.ResponseWriter[*qTestTransport]) {
 			require.NoError(t, w.SetResponse(codes.Content, message.AppOctets, bytes.NewReader([]byte("tiny"))))
 			w.Message().SetObserve(7)
 		})
 	defer exchange.release(cc)
 	require.Len(t, engine.q2Senders, 1, "an Observe response keeps the retained path")
+	require.Len(t, engine.qObservations, 1, "the observation is registered")
 }
 
 func TestQBlock2SingleBlockResponseSupersedesRetainedTransfer(t *testing.T) {
@@ -299,4 +301,12 @@ func TestQBlock2SingleBlockResponseSupersedesRetainedTransfer(t *testing.T) {
 	got, err := later.response.ReadBody()
 	require.NoError(t, err)
 	require.Equal(t, []byte("new"), got)
+
+	// The superseded transfer is still served to a request with its own token.
+	own := runSingleBlockExchange(t, cc, engine, qTestRequest(t, "token-a", control{num: 1, more: false}), respond)
+	defer own.release(cc)
+	require.Zero(t, own.calls)
+	got, err = own.response.ReadBody()
+	require.NoError(t, err)
+	require.Equal(t, bytes.Repeat([]byte("o"), 16), got)
 }

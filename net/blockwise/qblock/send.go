@@ -31,7 +31,8 @@ type q2SendTransfer struct {
 	terminalObservationKey string
 	recoveryUntil          time.Time
 	// superseded marks a transfer whose resource was answered again by an
-	// unretained single-block response: it is reachable only by its own key.
+	// unretained single-block response. Only a request with the token of the
+	// transfer still reaches it; the go-coap client recovers with new tokens.
 	superseded bool
 }
 
