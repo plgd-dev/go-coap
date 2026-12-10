@@ -318,10 +318,16 @@ func TestMessageStringOptionsLength(t *testing.T) {
 		{name: "URI-Query of 256 bytes", id: message.URIQuery, value: strings.Repeat("q", 256), wantErr: true},
 		{name: "empty URI-Query", id: message.URIQuery},
 		{name: "empty URI-Host", id: message.URIHost, wantErr: true},
+		{name: "URI-Host of 1 byte", id: message.URIHost, value: "h"},
+		{name: "URI-Host of 255 bytes", id: message.URIHost, value: strings.Repeat("h", 255)},
+		{name: "URI-Host of 256 bytes", id: message.URIHost, value: strings.Repeat("h", 256), wantErr: true},
+		{name: "Location-Path of 255 bytes", id: message.LocationPath, value: strings.Repeat("l", 255)},
+		{name: "Location-Path of 256 bytes", id: message.LocationPath, value: strings.Repeat("l", 256), wantErr: true},
 		{name: "Location-Query of 256 bytes", id: message.LocationQuery, value: strings.Repeat("q", 256), wantErr: true},
 		{name: "Proxy-Uri of 1034 bytes", id: message.ProxyURI, value: strings.Repeat("u", 1034)},
 		{name: "Proxy-Uri of 1035 bytes", id: message.ProxyURI, value: strings.Repeat("u", 1035), wantErr: true},
 		{name: "empty Proxy-Scheme", id: message.ProxyScheme, wantErr: true},
+		{name: "Proxy-Scheme of 1 byte", id: message.ProxyScheme, value: "c"},
 		{name: "unknown option of 2000 bytes", id: unknownOption, value: strings.Repeat("v", 2000)},
 	}
 	for _, tt := range tests {
@@ -346,6 +352,25 @@ func TestMessageStringOptionsLength(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestMessageStringOptionsLimitEachValue(t *testing.T) {
+	// The limit is per option value: a path of several Uri-Path segments may
+	// be longer than 255 bytes (RFC 7252 section 5.10.1).
+	msg := pool.NewMessage(context.Background())
+	segment := strings.Repeat("s", 255)
+	for range 3 {
+		require.NoError(t, msg.AddOptionString(message.URIPath, segment))
+	}
+	path, err := msg.Path()
+	require.NoError(t, err)
+	require.Equal(t, "/"+segment+"/"+segment+"/"+segment, path)
+
+	// A rejected value leaves the options stored before it.
+	originalOptions := append(message.Options(nil), msg.Options()...)
+	require.ErrorIs(t, msg.AddOptionString(message.URIQuery, strings.Repeat("q", 256)), message.ErrInvalidValueLength)
+	require.ErrorIs(t, msg.SetOptionString(message.URIHost, ""), message.ErrInvalidValueLength)
+	require.Equal(t, originalOptions, msg.Options())
 }
 
 func TestMessageAddQueryRejectsOverlongQuery(t *testing.T) {
