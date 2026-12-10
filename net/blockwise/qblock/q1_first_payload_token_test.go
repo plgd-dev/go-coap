@@ -139,7 +139,8 @@ func TestQBlock1EndsOnClosedExchange(t *testing.T) {
 			if tt.wantErr {
 				require.ErrorIs(t, err, tt.err)
 				if tt.exhausted {
-					require.ErrorContains(t, err, "missing payload recovery exhausted")
+					require.ErrorIs(t, err, ErrQBlockRecoveryExhausted)
+					require.ErrorContains(t, err, "missing payload")
 				}
 			} else {
 				require.NoError(t, err)
@@ -228,6 +229,24 @@ func TestQBlock1RepeatedReportsKeepThePayloadLimit(t *testing.T) {
 		require.NoError(t, missing())
 	}
 	require.Len(t, exchange.tokens[1], sender.b.config.NonMaxRetransmit+1)
-	require.ErrorContains(t, missing(), "exhausted")
+	require.ErrorIs(t, missing(), ErrQBlockRecoveryExhausted)
 	require.Len(t, exchange.tokens[1], sender.b.config.NonMaxRetransmit+1)
+}
+
+// TestQBlock1SendBlockTellsInvalidFromExhaustedNUM checks that a NUM outside
+// the body is reported as invalid and not as an exhausted recovery.
+func TestQBlock1SendBlockTellsInvalidFromExhaustedNUM(t *testing.T) {
+	request := pool.NewMessage(context.Background())
+	request.SetCode(codes.POST)
+	request.SetToken([]byte("request"))
+	sender := newQ1TestSender(t, request, &q1TokenTestExchange{tokens: make(map[int64][]message.Token)})
+	for _, num := range []int64{-1, sender.blockCount} {
+		err := sender.sendBlock(num)
+		require.ErrorIs(t, err, ErrQBlockInvalidNUM)
+		require.NotErrorIs(t, err, ErrQBlockRecoveryExhausted)
+	}
+	sender.attempts[1] = sender.b.config.NonMaxRetransmit + 1
+	err := sender.sendBlock(1)
+	require.ErrorIs(t, err, ErrQBlockRecoveryExhausted)
+	require.NotErrorIs(t, err, ErrQBlockInvalidNUM)
 }

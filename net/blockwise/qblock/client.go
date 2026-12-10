@@ -78,8 +78,11 @@ func (b *Engine[C]) DoQBlock1(r *pool.Message, szx SZX, maxBodySize int64,
 }
 
 func (s *q1BodySender[C]) sendBlock(num int64) error {
-	if num < 0 || num >= s.blockCount || s.attempts[num] > s.b.config.NonMaxRetransmit {
-		return fmt.Errorf("Q-Block1 invalid or exhausted recovery NUM %d", num)
+	if num < 0 || num >= s.blockCount {
+		return fmt.Errorf("Q-Block1 recovery NUM %d: %w", num, ErrQBlockInvalidNUM)
+	}
+	if s.attempts[num] > s.b.config.NonMaxRetransmit {
+		return fmt.Errorf("Q-Block1 NUM %d: %w", num, ErrQBlockRecoveryExhausted)
 	}
 	s.attempts[num]++
 	payload, more, err := s.sender.Block(num)
@@ -147,14 +150,14 @@ func (s *q1BodySender[C]) timeout(receiveErr error) error {
 	switch {
 	case len(s.pendingRecovery) > 0:
 		if s.retries >= s.b.config.NonMaxRetransmit {
-			return fmt.Errorf("Q-Block1 missing payload recovery exhausted: %w", receiveErr)
+			return fmt.Errorf("Q-Block1 missing payload: %w: %w", ErrQBlockRecoveryExhausted, receiveErr)
 		}
 		s.retries++
 		return s.send(s.pendingRecovery)
 	case s.next < s.blockCount:
 		return s.sendSet()
 	case s.retries >= s.b.config.NonMaxRetransmit:
-		return fmt.Errorf("Q-Block1 final response recovery exhausted: %w", receiveErr)
+		return fmt.Errorf("Q-Block1 final response: %w: %w", ErrQBlockRecoveryExhausted, receiveErr)
 	default:
 		s.retries++
 		return s.send([]int64{s.blockCount - 1})

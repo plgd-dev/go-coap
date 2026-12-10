@@ -46,15 +46,18 @@ var (
 	ErrQBlockInvalidSize = errors.New("invalid Q-Block body size")
 	// ErrQBlockInvalidNUM is also returned when a nonzero Q-Block2 NUM cannot
 	// be recovered for the requesting OSCORE identity.
-	ErrQBlockInvalidNUM     = errors.New("invalid Q-Block number")
-	ErrQBlockIncomplete     = errors.New("Q-Block body is incomplete")
-	ErrQBlockConflict       = errors.New("conflicting duplicate Q-Block")
-	ErrQBlockTooLarge       = errors.New("Q-Block body exceeds configured limit")
-	ErrQBlockScheduleFull   = errors.New("Q-Block deadline scheduler is full")
-	ErrQBlockInvalidMode    = errors.New("invalid Q-Block mode")
-	ErrQBlockNeedsBlockwise = errors.New("Q-Block requires blockwise to be enabled")
-	ErrQBlockDisabled       = errors.New("Q-Block is disabled by policy")
-	ErrQBlockUnsupported    = errors.New("peer does not support Q-Block")
+	ErrQBlockInvalidNUM = errors.New("invalid Q-Block number")
+	ErrQBlockIncomplete = errors.New("Q-Block body is incomplete")
+	// ErrQBlockRecoveryExhausted is returned when a Q-Block transfer stops
+	// after NON_MAX_RETRANSMIT tries to recover (RFC 9177 section 7.2).
+	ErrQBlockRecoveryExhausted = errors.New("Q-Block recovery exhausted")
+	ErrQBlockConflict          = errors.New("conflicting duplicate Q-Block")
+	ErrQBlockTooLarge          = errors.New("Q-Block body exceeds configured limit")
+	ErrQBlockScheduleFull      = errors.New("Q-Block deadline scheduler is full")
+	ErrQBlockInvalidMode       = errors.New("invalid Q-Block mode")
+	ErrQBlockNeedsBlockwise    = errors.New("Q-Block requires blockwise to be enabled")
+	ErrQBlockDisabled          = errors.New("Q-Block is disabled by policy")
+	ErrQBlockUnsupported       = errors.New("peer does not support Q-Block")
 )
 
 // Assembly stores out-of-order datagram blocks without allocating the

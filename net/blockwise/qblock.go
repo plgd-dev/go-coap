@@ -43,17 +43,18 @@ type QBlockTransport = qblock.Transport
 
 // Q-Block errors are shared with the dedicated qblock package.
 var (
-	ErrInvalidMissingBlocks = qblock.ErrInvalidMissingBlocks
-	ErrQBlockInvalidSize    = qblock.ErrQBlockInvalidSize
-	ErrQBlockInvalidNUM     = qblock.ErrQBlockInvalidNUM
-	ErrQBlockIncomplete     = qblock.ErrQBlockIncomplete
-	ErrQBlockConflict       = qblock.ErrQBlockConflict
-	ErrQBlockTooLarge       = qblock.ErrQBlockTooLarge
-	ErrQBlockScheduleFull   = qblock.ErrQBlockScheduleFull
-	ErrQBlockInvalidMode    = qblock.ErrQBlockInvalidMode
-	ErrQBlockNeedsBlockwise = qblock.ErrQBlockNeedsBlockwise
-	ErrQBlockDisabled       = qblock.ErrQBlockDisabled
-	ErrQBlockUnsupported    = qblock.ErrQBlockUnsupported
+	ErrInvalidMissingBlocks    = qblock.ErrInvalidMissingBlocks
+	ErrQBlockInvalidSize       = qblock.ErrQBlockInvalidSize
+	ErrQBlockInvalidNUM        = qblock.ErrQBlockInvalidNUM
+	ErrQBlockIncomplete        = qblock.ErrQBlockIncomplete
+	ErrQBlockRecoveryExhausted = qblock.ErrQBlockRecoveryExhausted
+	ErrQBlockConflict          = qblock.ErrQBlockConflict
+	ErrQBlockTooLarge          = qblock.ErrQBlockTooLarge
+	ErrQBlockScheduleFull      = qblock.ErrQBlockScheduleFull
+	ErrQBlockInvalidMode       = qblock.ErrQBlockInvalidMode
+	ErrQBlockNeedsBlockwise    = qblock.ErrQBlockNeedsBlockwise
+	ErrQBlockDisabled          = qblock.ErrQBlockDisabled
+	ErrQBlockUnsupported       = qblock.ErrQBlockUnsupported
 )
 
 // ValidateQBlockwiseConfig checks Q mode and blockwise support.
