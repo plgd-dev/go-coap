@@ -386,6 +386,8 @@ func (r *Message) AddOptionString(opt message.OptionID, value string) error {
 	return nil
 }
 
+// AddOptionBytes appends value as an option opt. It does not check the length of value:
+// use AddOptionString for a string option of RFC 7252 section 5.10.
 func (r *Message) AddOptionBytes(opt message.OptionID, value []byte) {
 	if len(r.valueBuffer) < len(value) {
 		r.valueBuffer = append(r.valueBuffer, make([]byte, len(value)-len(r.valueBuffer))...)
@@ -397,6 +399,8 @@ func (r *Message) AddOptionBytes(opt message.OptionID, value []byte) {
 	r.isModified = true
 }
 
+// SetOptionBytes replaces the options opt with value. It does not check the length of value:
+// use SetOptionString for a string option of RFC 7252 section 5.10.
 func (r *Message) SetOptionBytes(opt message.OptionID, value []byte) {
 	if len(r.valueBuffer) < len(value) {
 		r.valueBuffer = append(r.valueBuffer, make([]byte, len(value)-len(r.valueBuffer))...)
