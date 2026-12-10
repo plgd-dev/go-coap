@@ -240,10 +240,12 @@ func TestQBlock2RecoveryEndsOnClosedExchange(t *testing.T) {
 	defer client.ReleaseMessage(request)
 	request.SetCode(codes.GET)
 	request.SetToken(message.Token("request"))
+	exchange := &qObserveExchange{}
 	receiver := q2BodyReceiver[*testClient]{
-		b: engine, req: request, exchange: &qObserveExchange{}, szx: SZX16, maxSZX: SZX16,
+		b: engine, req: request, exchange: exchange, szx: SZX16, maxSZX: SZX16,
 	}
 	_, err := receiveQBlockResponse(request.Context(),
 		&contextExchange{receive: func(context.Context) *pool.Message { return nil }}, time.Now().Add(time.Minute))
 	require.ErrorIs(t, receiver.recover(err), net.ErrClosed)
+	require.Empty(t, exchange.sent)
 }

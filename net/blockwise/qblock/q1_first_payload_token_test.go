@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net"
 	"testing"
+	"time"
 
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
@@ -132,5 +133,42 @@ func TestQBlock1EndsOnClosedExchange(t *testing.T) {
 			}
 			require.Len(t, exchange.tokens[2], tt.sends)
 		})
+	}
+}
+
+// q1ClosedTestExchange records the payloads sent and is closed: Receive
+// returns no response and no error.
+type q1ClosedTestExchange struct {
+	q1TokenTestExchange
+}
+
+func (*q1ClosedTestExchange) Receive(context.Context) (*pool.Message, error) {
+	return nil, nil //nolint:nilnil // an exchange closed without an error
+}
+
+// TestQBlock1RunEndsOnClosedExchange checks a whole Q-Block1 transfer on an
+// exchange that returns no response: it ends with net.ErrClosed after the
+// first set, without sending again.
+func TestQBlock1RunEndsOnClosedExchange(t *testing.T) {
+	cc := &qTestTransport{testClient: newTestClient(), jobs: make(map[string]qBlockTestJob)}
+	b := New(cc, nil)
+	defer b.CloseQBlockTransfers()
+	request := pool.NewMessage(context.Background())
+	request.SetCode(codes.POST)
+	request.SetType(message.NonConfirmable)
+	request.SetToken([]byte("request"))
+	body := bytes.Repeat([]byte{3}, 3*int(SZX16.Size()))
+	payloadSender, err := NewSender(bytes.NewReader(body), SZX16, int64(len(body)))
+	require.NoError(t, err)
+	exchange := &q1ClosedTestExchange{q1TokenTestExchange{tokens: make(map[int64][]message.Token)}}
+	sender := &q1BodySender[*qTestTransport]{
+		b: b, request: request, sender: payloadSender, exchange: exchange, tag: []byte{1},
+		size: uint32(len(body)), szx: SZX16, blockCount: 3, attempts: make(map[int64]int),
+		delay: time.Minute,
+	}
+	_, err = sender.run()
+	require.ErrorIs(t, err, net.ErrClosed)
+	for num := range int64(3) {
+		require.LessOrEqual(t, len(exchange.tokens[num]), 1, "payload %d sent again", num)
 	}
 }

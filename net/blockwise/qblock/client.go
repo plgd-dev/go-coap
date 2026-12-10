@@ -202,7 +202,10 @@ func (s *q1BodySender[C]) missing(response *pool.Message) error {
 	if err != nil {
 		return err
 	}
+	// A new report is progress: the recovery of its payloads has its own
+	// NON_MAX_RETRANSMIT tries.
 	s.pendingRecovery = missing
+	s.retries = 0
 	return s.send(s.pendingRecovery)
 }
 
