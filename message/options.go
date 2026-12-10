@@ -110,8 +110,9 @@ func isDotSegment(segment string) bool {
 }
 
 // removeDotSegments resolves "." and ".." segments of an absolute path as
-// described in RFC 3986, Section 5.2.4. Empty segments are kept. A path
-// without dot segments is returned unchanged.
+// described in RFC 3986, Section 5.2.4. A relative path is resolved as if it
+// started with "/", so ".." never climbs above the root. Empty segments are
+// kept. A path without dot segments is returned unchanged.
 func removeDotSegments(path string) string {
 	segments := strings.Split(strings.TrimPrefix(path, "/"), "/")
 	if !slices.ContainsFunc(segments, isDotSegment) {

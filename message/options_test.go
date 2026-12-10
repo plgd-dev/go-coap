@@ -319,6 +319,12 @@ func TestSetPathResolvesDotSegments(t *testing.T) {
 		{path: "/a/..", segments: nil},
 		{path: "..", segments: nil},
 		{path: "/a/.../b", segments: []string{"a", "...", "b"}},
+		{path: "/a/b/..", segments: []string{"a"}},
+		{path: "/a/.", segments: []string{"a"}},
+		{path: "/a//b/../c", segments: []string{"a", "c"}},
+		{path: "//a/../b", segments: []string{"b"}},
+		{path: "./a", segments: []string{"a"}},
+		{path: "/a/..b/.c", segments: []string{"a", "..b", ".c"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.path, func(t *testing.T) {

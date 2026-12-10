@@ -94,6 +94,8 @@ func parseProxyPath(uri *url.URL) ([]string, []string, error) {
 // 5.2.4), including percent-encoded ones, because a Uri-Path option must not
 // be "." or ".." (RFC 7252, Sections 5.10.1 and 6.4).
 func removeDotSegments(segments []string) []string {
+	// resolved reuses the backing array of segments: it never grows past the
+	// segment being read, so no unread segment is overwritten.
 	resolved := segments[:0]
 	for i, segment := range segments {
 		switch segment {
