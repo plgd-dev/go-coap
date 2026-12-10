@@ -962,8 +962,11 @@ func (cc *Conn) forgetQNotificationToken(token message.Token) {
 	}
 }
 
+// checkQObservationCancellation forgets the Q-Block notifications sent on
+// the token of a deregistration. A deregistration repeats the registration
+// (RFC 7641 section 3.6), so it is a GET or a FETCH (RFC 8132 section 2.4).
 func (cc *Conn) checkQObservationCancellation(msg *pool.Message) {
-	if msg.Code() != codes.GET {
+	if msg.Code() != codes.GET && msg.Code() != codes.FETCH {
 		return
 	}
 	if observe, err := msg.Observe(); err == nil && observe == 1 {
