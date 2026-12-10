@@ -298,6 +298,14 @@ func TestEndpointKeyCanonicalization(t *testing.T) {
 		{name: "Proxy-Uri coaps default port", first: message.Options{opt(message.ProxyURI, "coaps://h:5684/p")}, second: message.Options{opt(message.ProxyURI, "coaps://h/p")}, equal: true},
 		{name: "Proxy-Uri coaps with port 5683", first: message.Options{opt(message.ProxyURI, "coaps://h:5683/p")}, second: message.Options{opt(message.ProxyURI, "coaps://h/p")}},
 		{name: "Proxy-Uri empty path", first: message.Options{opt(message.ProxyURI, "coap://h")}, second: message.Options{opt(message.ProxyURI, "coap://h/")}, equal: true},
+		{name: "Proxy-Uri percent-encoding case-insensitive", first: message.Options{opt(message.ProxyURI, "coap://h/a%2fb%c3%a4")}, second: message.Options{opt(message.ProxyURI, "coap://h/a%2Fb%C3%A4")}, equal: true},
+		{name: "Proxy-Uri percent-encoded slash differs from slash", first: message.Options{opt(message.ProxyURI, "coap://h/a%2Fb")}, second: message.Options{opt(message.ProxyURI, "coap://h/a/b")}},
+		{name: "Proxy-Uri IPv6 with zone", first: message.Options{opt(message.ProxyURI, "coap://[fe80::1%25eth0]:5683/p")}, second: message.Options{opt(message.ProxyURI, "coap://[FE80:0::1%25eth0]/p")}, equal: true},
+		{name: "Proxy-Uri IPv6 zones differ", first: message.Options{opt(message.ProxyURI, "coap://[fe80::1%25eth0]/p")}, second: message.Options{opt(message.ProxyURI, "coap://[fe80::1%25eth1]/p")}},
+		{name: "Proxy-Uri IPv6 with zone differs from host and port", first: message.Options{opt(message.ProxyURI, "coap://[fe80::1%25eth0]/p")}, second: message.Options{opt(message.ProxyURI, "coap://fe80::1%eth0/p")}},
+		{name: "Proxy-Uri port with leading zero", first: message.Options{opt(message.ProxyURI, "coap://h:05683/p")}, second: message.Options{opt(message.ProxyURI, "coap://h/p")}, equal: true},
+		{name: "Proxy-Uri IPv4-mapped IPv6", first: message.Options{opt(message.ProxyURI, "coap://[::ffff:192.0.2.1]/p")}, second: message.Options{opt(message.ProxyURI, "coap://192.0.2.1/p")}, equal: true},
+		{name: "Proxy-Scheme case-insensitive", first: message.Options{opt(message.ProxyScheme, "COAP"), path}, second: message.Options{opt(message.ProxyScheme, "coap"), path}, equal: true},
 		{name: "Proxy-Uri path case-sensitive", first: message.Options{opt(message.ProxyURI, "coap://h/P")}, second: message.Options{opt(message.ProxyURI, "coap://h/p")}},
 		{name: "Proxy-Uri IP-literal port", first: message.Options{opt(message.ProxyURI, "coap://[fe80::1]:5684/p")}, second: message.Options{opt(message.ProxyURI, "coap://[fe80::1:5684]/p")}},
 		{name: "Proxy-Uri IP-literal", first: message.Options{opt(message.ProxyURI, "coap://[FE80:0::1]:5683/p")}, second: message.Options{opt(message.ProxyURI, "coap://[fe80::1]/p")}, equal: true},
@@ -611,4 +619,36 @@ func TestLimitParallelRequestsDoObserve(t *testing.T) {
 			require.Equal(t, 0, c.endpointQueues.Length())
 		})
 	}
+}
+
+type testAddr string
+
+func (a testAddr) Network() string { return "test" }
+func (a testAddr) String() string  { return string(a) }
+
+func TestDestinationAddrPort(t *testing.T) {
+	tests := []struct {
+		name string
+		addr net.Addr
+		want netip.AddrPort
+		ok   bool
+	}{
+		{name: "UDP", addr: &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 5684}, want: netip.MustParseAddrPort("192.0.2.1:5684"), ok: true},
+		{name: "TCP", addr: &net.TCPAddr{IP: net.ParseIP("2001:db8::1"), Port: 5683}, want: netip.MustParseAddrPort("[2001:db8::1]:5683"), ok: true},
+		{name: "IPv4-mapped IPv6", addr: &net.UDPAddr{IP: net.ParseIP("::ffff:192.0.2.1"), Port: 5683}, want: netip.MustParseAddrPort("192.0.2.1:5683"), ok: true},
+		{name: "zone dropped", addr: &net.UDPAddr{IP: net.ParseIP("fe80::1"), Port: 5683, Zone: "eth0"}, want: netip.MustParseAddrPort("[fe80::1]:5683"), ok: true},
+		{name: "other address type", addr: testAddr("192.0.2.1:5683"), want: netip.MustParseAddrPort("192.0.2.1:5683"), ok: true},
+		{name: "unparsable address", addr: testAddr("host:5683")},
+		{name: "nil address"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := New(0, 0, nil, nil, WithDestination(func() net.Addr { return tt.addr }))
+			got, ok := c.destinationAddrPort()
+			require.Equal(t, tt.ok, ok)
+			require.Equal(t, tt.want, got)
+		})
+	}
+	_, ok := New(0, 0, nil, nil).destinationAddrPort()
+	require.False(t, ok, "no destination is set")
 }

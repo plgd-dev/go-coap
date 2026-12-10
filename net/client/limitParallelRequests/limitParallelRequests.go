@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/netip"
 	"net/url"
+	"strconv"
 	"strings"
 
 	"github.com/plgd-dev/go-coap/v3/message"
@@ -155,11 +156,19 @@ var defaultSchemePorts = map[string]string{
 }
 
 // canonicalProxyURI returns the Proxy-Uri normalized as RFC 7252 §6.3 says:
-// the scheme and host in lower case, without the default port of the scheme
-// and with "/" for an empty path. The query is dropped, as Uri-Query is, so the
-// limit counts requests by the resource path; a fragment is dropped as well,
-// because an absolute-URI has none (RFC 7252 §5.10.2). A value that is not an
-// absolute URI is only stripped of its query and fragment.
+// the scheme and host in lower case, an IP host in the form of RFC 5952,
+// the port without leading zeros and omitted when it is the default port of
+// the scheme, the percent-encodings of the path in upper case and "/" for an
+// empty path. The query is dropped, as Uri-Query is, so the limit counts
+// requests by the resource path; a fragment is dropped as well, because an
+// absolute-URI has none (RFC 7252 §5.10.2). A value that is not an absolute
+// URI is only stripped of its query and fragment.
+//
+// The normalization is not complete, so a request can still get another key
+// than an equivalent one: percent-encoded unreserved characters and dot
+// segments of the path are kept (RFC 3986 §6.2.2.2, §6.2.2.3), and a Proxy-Uri
+// is not decomposed into the Proxy-Scheme and Uri-* options of the same
+// target (RFC 7252 §6.4).
 func canonicalProxyURI(value []byte) []byte {
 	if i := bytes.IndexAny(value, "?#"); i >= 0 {
 		value = value[:i]
@@ -170,24 +179,48 @@ func canonicalProxyURI(value []byte) []byte {
 	}
 	scheme := u.Scheme // url.Parse returns the scheme in lower case
 	port := u.Port()
+	if n, err := strconv.ParseUint(port, 10, 16); err == nil {
+		port = strconv.FormatUint(n, 10)
+	}
 	if port == defaultSchemePorts[scheme] {
 		port = ""
 	}
-	host := strings.ToLower(u.Hostname())
-	if addr, err := netip.ParseAddr(host); err == nil && addr.Zone() == "" {
+	host := u.Hostname()
+	if addr, err := netip.ParseAddr(host); err == nil {
 		host = addr.Unmap().String()
-		if addr.Is6() && !addr.Is4In6() {
-			host = "[" + host + "]"
-		}
+	} else {
+		host = strings.ToLower(host)
+	}
+	if strings.Contains(host, ":") {
+		// An IPv6 address, with its zone if any (RFC 6874).
+		host = "[" + strings.ReplaceAll(host, "%", "%25") + "]"
 	}
 	if port != "" {
 		host += ":" + port
 	}
-	path := u.EscapedPath()
+	path := upperPercentEncoding(u.EscapedPath())
 	if path == "" {
 		path = "/"
 	}
 	return []byte(scheme + "://" + host + path)
+}
+
+// upperPercentEncoding returns path with the hexadecimal digits of its
+// percent-encodings in upper case (RFC 3986 §6.2.2.1).
+func upperPercentEncoding(path string) string {
+	b := []byte(path)
+	for i := 0; i+2 < len(b); i++ {
+		if b[i] != '%' {
+			continue
+		}
+		for j := i + 1; j <= i+2; j++ {
+			if 'a' <= b[j] && b[j] <= 'f' {
+				b[j] -= 'a' - 'A'
+			}
+		}
+		i += 2
+	}
+	return string(b)
 }
 
 // destinationAddrPort returns the IP address and port of the request
@@ -242,6 +275,7 @@ func (c *LimitParallelRequests) endpointKey(opts message.Options) string {
 //   - An invalid Uri-Port (longer than 2 bytes) is encoded as its raw bytes
 //     behind a different tag byte, so it never collides with a valid port nor
 //     with another invalid value.
+//   - Proxy-Scheme is lowercased (ASCII only).
 //   - Proxy-Uri is normalized by canonicalProxyURI.
 //
 // A zero destination is not known, so no Uri-Host or Uri-Port is treated as
@@ -251,33 +285,43 @@ func endpointKey(opts message.Options, destination netip.AddrPort) string {
 	for _, opt := range opts {
 		switch opt.ID {
 		case message.URIPort:
-			value, _, err := message.DecodeUint32(opt.Value)
-			var port uint16
-			if err == nil && len(opt.Value) <= maxURIPortLen {
-				port, err = coapMath.SafeCastTo[uint16](value)
-			}
-			if err != nil || len(opt.Value) > maxURIPortLen {
-				key = appendEndpointKeyPart(key, opt.ID, []byte{uriPortInvalid}, opt.Value)
-				continue
-			}
-			if destination.IsValid() && port == destination.Port() {
-				continue
-			}
-			var canonicalPort [2]byte
-			binary.BigEndian.PutUint16(canonicalPort[:], port)
-			key = appendEndpointKeyPart(key, opt.ID, []byte{uriPortValid}, canonicalPort[:])
+			key = appendURIPortKey(key, opt, destination)
 		case message.URIHost:
-			if addr, ok := parseIPHost(string(opt.Value)); ok && destination.IsValid() && addr == destination.Addr() {
-				continue
-			}
-			key = appendEndpointKeyPart(key, opt.ID, canonicalHost(opt.Value))
+			key = appendURIHostKey(key, opt, destination)
 		case message.ProxyURI:
 			key = appendEndpointKeyPart(key, opt.ID, canonicalProxyURI(opt.Value))
-		case message.URIPath, message.ProxyScheme:
+		case message.ProxyScheme:
+			// The scheme is case-insensitive (RFC 3986 §3.1).
+			key = appendEndpointKeyPart(key, opt.ID, asciiToLower(opt.Value))
+		case message.URIPath:
 			key = appendEndpointKeyPart(key, opt.ID, opt.Value)
 		}
 	}
 	return string(key)
+}
+
+func appendURIPortKey(key []byte, opt message.Option, destination netip.AddrPort) []byte {
+	value, _, err := message.DecodeUint32(opt.Value)
+	var port uint16
+	if err == nil && len(opt.Value) <= maxURIPortLen {
+		port, err = coapMath.SafeCastTo[uint16](value)
+	}
+	if err != nil || len(opt.Value) > maxURIPortLen {
+		return appendEndpointKeyPart(key, opt.ID, []byte{uriPortInvalid}, opt.Value)
+	}
+	if destination.IsValid() && port == destination.Port() {
+		return key
+	}
+	var canonicalPort [2]byte
+	binary.BigEndian.PutUint16(canonicalPort[:], port)
+	return appendEndpointKeyPart(key, opt.ID, []byte{uriPortValid}, canonicalPort[:])
+}
+
+func appendURIHostKey(key []byte, opt message.Option, destination netip.AddrPort) []byte {
+	if addr, ok := parseIPHost(string(opt.Value)); ok && destination.IsValid() && addr == destination.Addr() {
+		return key
+	}
+	return appendEndpointKeyPart(key, opt.ID, canonicalHost(opt.Value))
 }
 
 func (c *LimitParallelRequests) acquireEndpoint(ctx context.Context, endpointLimitKey string) error {
