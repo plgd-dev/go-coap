@@ -92,6 +92,7 @@ func TestQBlock1EndsOnClosedExchange(t *testing.T) {
 		name      string
 		err       error
 		recovery  bool
+		lastTry   bool
 		exhausted bool
 		sends     int
 		wantErr   bool
@@ -99,6 +100,7 @@ func TestQBlock1EndsOnClosedExchange(t *testing.T) {
 		{name: "closed exchange", err: net.ErrClosed, wantErr: true},
 		{name: "receive deadline", err: context.DeadlineExceeded, sends: 1},
 		{name: "missing payload recovery", err: context.DeadlineExceeded, recovery: true, sends: 1},
+		{name: "missing payload recovery at the last try", err: context.DeadlineExceeded, recovery: true, lastTry: true, sends: 1},
 		{name: "missing payload recovery exhausted", err: context.DeadlineExceeded, recovery: true, exhausted: true, wantErr: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -118,8 +120,11 @@ func TestQBlock1EndsOnClosedExchange(t *testing.T) {
 			}
 			if tt.recovery {
 				sender.pendingRecovery = []int64{2}
-				if tt.exhausted {
+				switch {
+				case tt.exhausted:
 					sender.retries = b.config.NonMaxRetransmit
+				case tt.lastTry:
+					sender.retries = b.config.NonMaxRetransmit - 1
 				}
 			}
 			err = sender.timeout(tt.err)
@@ -169,6 +174,41 @@ func TestQBlock1RunEndsOnClosedExchange(t *testing.T) {
 	_, err = sender.run()
 	require.ErrorIs(t, err, net.ErrClosed)
 	for num := range int64(3) {
-		require.LessOrEqual(t, len(exchange.tokens[num]), 1, "payload %d sent again", num)
+		require.Len(t, exchange.tokens[num], 1, "payload %d", num)
 	}
+}
+
+// TestQBlock1MissingReportRestartsRecoveryRetries checks that a new report of
+// missing payloads gets its own NON_MAX_RETRANSMIT tries (RFC 9177 section 7.2)
+// after the recovery of an earlier report was exhausted.
+func TestQBlock1MissingReportRestartsRecoveryRetries(t *testing.T) {
+	cc := &qTestTransport{testClient: newTestClient(), jobs: make(map[string]qBlockTestJob)}
+	b := New(cc, nil)
+	defer b.CloseQBlockTransfers()
+	request := pool.NewMessage(context.Background())
+	request.SetCode(codes.POST)
+	request.SetToken([]byte("request"))
+	body := bytes.Repeat([]byte{3}, 3*int(SZX16.Size()))
+	payloadSender, err := NewSender(bytes.NewReader(body), SZX16, int64(len(body)))
+	require.NoError(t, err)
+	exchange := &q1TokenTestExchange{tokens: make(map[int64][]message.Token)}
+	sender := &q1BodySender[*qTestTransport]{
+		b: b, request: request, sender: payloadSender, exchange: exchange, tag: []byte{1},
+		size: uint32(len(body)), szx: SZX16, blockCount: 3, next: 3, attempts: make(map[int64]int),
+		pendingRecovery: []int64{2}, retries: b.config.NonMaxRetransmit,
+	}
+
+	report, err := EncodeMissingBlocks(nil, []uint32{1})
+	require.NoError(t, err)
+	response := cc.AcquireMessage(context.Background())
+	response.SetCode(codes.RequestEntityIncomplete)
+	response.SetContentFormat(message.AppMissingBlocksCBORSeq)
+	response.SetBody(bytes.NewReader(report))
+	require.NoError(t, sender.missing(response))
+	require.Zero(t, sender.retries)
+	require.Equal(t, []int64{1}, sender.pendingRecovery)
+	require.Len(t, exchange.tokens[1], 1)
+
+	require.NoError(t, sender.timeout(context.DeadlineExceeded))
+	require.Len(t, exchange.tokens[1], 2, "the reported payload is sent again on the receive deadline")
 }

@@ -249,3 +249,37 @@ func TestQBlock2RecoveryEndsOnClosedExchange(t *testing.T) {
 	require.ErrorIs(t, receiver.recover(err), net.ErrClosed)
 	require.Empty(t, exchange.sent)
 }
+
+// qClosedObserveExchange returns its messages and then no response and no
+// error, as a closed exchange.
+type qClosedObserveExchange struct {
+	qObserveExchange
+}
+
+func (e *qClosedObserveExchange) Receive(ctx context.Context) (*pool.Message, error) {
+	if len(e.messages) == 0 {
+		return nil, nil //nolint:nilnil // an exchange closed without an error
+	}
+	return e.qObserveExchange.Receive(ctx)
+}
+
+// TestQBlock2ReceiveEndsOnClosedExchange checks a whole Q-Block2 transfer on an
+// exchange that returns no response after the first payload: it ends with
+// net.ErrClosed without asking for the missing payloads and releases the
+// transfer.
+func TestQBlock2ReceiveEndsOnClosedExchange(t *testing.T) {
+	cc := &qTestTransport{testClient: newTestClient(), jobs: make(map[string]qBlockTestJob)}
+	b := New(cc, nil)
+	defer b.CloseQBlockTransfers()
+	request := pool.NewMessage(context.Background())
+	request.SetCode(codes.GET)
+	request.SetType(message.NonConfirmable)
+	request.SetToken([]byte("request"))
+	exchange := &qClosedObserveExchange{}
+
+	response, err := b.ReceiveQBlock2(request, SZX16, exchange, qObservePayload(t, SZX16, 0, 48, 1, nil))
+	require.ErrorIs(t, err, net.ErrClosed)
+	require.Nil(t, response)
+	require.Empty(t, exchange.sent)
+	require.Zero(t, b.qRetainedTransfers.Load())
+}
