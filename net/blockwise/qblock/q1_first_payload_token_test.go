@@ -202,3 +202,32 @@ func TestQBlock1MissingReportRestartsRecoveryRetries(t *testing.T) {
 	require.NoError(t, sender.timeout(context.DeadlineExceeded))
 	require.Len(t, exchange.tokens[1], 2, "the reported payload is sent again on the receive deadline")
 }
+
+// TestQBlock1RepeatedReportsKeepThePayloadLimit checks that reports of the
+// same missing payload restart the recovery tries, but never send that payload
+// more than NON_MAX_RETRANSMIT times again.
+func TestQBlock1RepeatedReportsKeepThePayloadLimit(t *testing.T) {
+	request := pool.NewMessage(context.Background())
+	request.SetCode(codes.POST)
+	request.SetToken([]byte("request"))
+	exchange := &q1TokenTestExchange{tokens: make(map[int64][]message.Token)}
+	sender := newQ1TestSender(t, request, exchange)
+	require.NoError(t, sender.send([]int64{0, 1, 2}))
+	sender.next = 3
+
+	report, err := EncodeMissingBlocks(nil, []uint32{1})
+	require.NoError(t, err)
+	missing := func() error {
+		response := sender.b.cc.AcquireMessage(context.Background())
+		response.SetCode(codes.RequestEntityIncomplete)
+		response.SetContentFormat(message.AppMissingBlocksCBORSeq)
+		response.SetBody(bytes.NewReader(report))
+		return sender.missing(response)
+	}
+	for range sender.b.config.NonMaxRetransmit {
+		require.NoError(t, missing())
+	}
+	require.Len(t, exchange.tokens[1], sender.b.config.NonMaxRetransmit+1)
+	require.ErrorContains(t, missing(), "exhausted")
+	require.Len(t, exchange.tokens[1], sender.b.config.NonMaxRetransmit+1)
+}
