@@ -1,0 +1,82 @@
+package qblock
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"testing"
+
+	"github.com/plgd-dev/go-coap/v3/message"
+	"github.com/plgd-dev/go-coap/v3/message/codes"
+	"github.com/plgd-dev/go-coap/v3/message/pool"
+	"github.com/stretchr/testify/require"
+)
+
+type q1TokenTestExchange struct {
+	tokens map[int64][]message.Token
+}
+
+func (*q1TokenTestExchange) NewToken() (message.Token, error) {
+	return message.Token("new"), nil
+}
+
+func (e *q1TokenTestExchange) Send(msg *pool.Message) error {
+	value, err := msg.GetOptionUint32(message.QBlock1)
+	if err != nil {
+		return err
+	}
+	_, num, _, err := DecodeQBlockOption(value)
+	if err != nil {
+		return err
+	}
+	e.tokens[num] = append(e.tokens[num], bytes.Clone(msg.Token()))
+	return nil
+}
+
+func (*q1TokenTestExchange) Receive(context.Context) (*pool.Message, error) {
+	return nil, errors.New("not used")
+}
+
+func (*q1TokenTestExchange) Close() {}
+
+// TestQBlock1RetransmittedFirstPayloadKeepsObservationToken checks the token
+// of a retransmitted first payload: the server takes it for the token of an
+// Observe registration or deregistration, so it stays the token of the
+// request; other requests and other payloads use new tokens.
+func TestQBlock1RetransmittedFirstPayloadKeepsObservationToken(t *testing.T) {
+	for _, tt := range []struct {
+		name       string
+		observe    int
+		firstToken message.Token
+	}{
+		{name: "registration", observe: 0, firstToken: message.Token("observe")},
+		{name: "deregistration", observe: 1, firstToken: message.Token("observe")},
+		{name: "without Observe", observe: -1, firstToken: message.Token("new")},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cc := &qTestTransport{testClient: newTestClient(), jobs: make(map[string]qBlockTestJob)}
+			b := New(cc, nil)
+			defer b.CloseQBlockTransfers()
+			request := pool.NewMessage(context.Background())
+			request.SetCode(codes.FETCH)
+			request.SetToken([]byte("observe"))
+			if tt.observe >= 0 {
+				request.SetObserve(uint32(tt.observe))
+			}
+			body := bytes.Repeat([]byte{3}, 3*int(SZX16.Size()))
+			request.SetBody(bytes.NewReader(body))
+			payloadSender, err := NewSender(bytes.NewReader(body), SZX16, int64(len(body)))
+			require.NoError(t, err)
+			exchange := &q1TokenTestExchange{tokens: make(map[int64][]message.Token)}
+			sender := &q1BodySender[*qTestTransport]{
+				b: b, request: request, sender: payloadSender, exchange: exchange, tag: []byte{1},
+				size: uint32(len(body)), szx: SZX16, blockCount: 3, attempts: make(map[int64]int),
+			}
+			// The set, then the server reports the first payload missing.
+			require.NoError(t, sender.send([]int64{0, 1, 2, 0}))
+			require.Equal(t, []message.Token{message.Token("observe"), tt.firstToken}, exchange.tokens[0])
+			require.Equal(t, []message.Token{message.Token("new")}, exchange.tokens[1])
+			require.Equal(t, []message.Token{message.Token("new")}, exchange.tokens[2])
+		})
+	}
+}

@@ -88,7 +88,10 @@ func (s *q1BodySender[C]) sendBlock(num int64) error {
 	value, _ := EncodeQBlockOption(s.szx, num, more)
 	part := s.b.cloneMessage(s.request)
 	defer s.b.cc.ReleaseMessage(part)
-	if s.sentRequests > 0 {
+	// The server takes the token of the payload with NUM 0 for an Observe
+	// registration or deregistration, the token of the observation: a
+	// retransmitted first payload keeps it.
+	if s.sentRequests > 0 && (num != 0 || !s.request.HasOption(message.Observe)) {
 		token, tokenErr := s.exchange.NewToken()
 		if tokenErr != nil {
 			return tokenErr

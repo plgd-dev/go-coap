@@ -931,3 +931,97 @@ func TestQBlockFETCHObserveRecoveryOmitsPayload(t *testing.T) {
 	// the observation: they are not the response to the deregistration.
 	require.NoError(t, observation.Cancel(ctx))
 }
+
+// TestQBlockFETCHObserveLostFirstPayloadKeepsObservationToken checks that a
+// registration or deregistration sent in several CON Q-Block1 payloads
+// reaches the handler with the token of the observation, and that Cancel
+// succeeds, when the first payload is lost: the server takes the token of the
+// payload with NUM 0. TestQBlock1RetransmittedFirstPayloadKeepsObservationToken
+// covers a first payload the client sends again on a report of missing
+// payloads.
+func TestQBlockFETCHObserveLostFirstPayloadKeepsObservationToken(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		observe uint32
+	}{
+		{name: "registration", observe: 0},
+		{name: "deregistration", observe: 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			testQBlockFETCHObserveLostFirstPayload(t, tt.observe)
+		})
+	}
+}
+
+func testQBlockFETCHObserveLostFirstPayload(t *testing.T, dropObserve uint32) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	requestBody := bytes.Repeat([]byte{1, 2, 3}, 901)
+	tokens := make(chan []byte, 4)
+	router := mux.NewRouter()
+	require.NoError(t, router.Handle("/fetch-observe", mux.HandlerFunc(func(w mux.ResponseWriter, r *mux.Message) {
+		observe, err := r.Observe()
+		if err != nil {
+			t.Errorf("cannot read Observe: %v", err)
+			return
+		}
+		select {
+		case tokens <- bytes.Clone(r.Token()):
+		default:
+		}
+		if err = w.SetResponse(codes.Content, message.AppOctets, bytes.NewReader([]byte{4})); err != nil {
+			t.Errorf("cannot set response: %v", err)
+			return
+		}
+		if observe == 0 {
+			w.Message().SetObserve(10)
+		}
+	})))
+	// The server drops the first copy of the payload with NUM 0.
+	var dropped atomic.Bool
+	uri := startQObserveEndpoint(t, false, router, func(_ *client.Conn, req *pool.Message) (bool, error) {
+		if !req.HasOption(message.Observe) || !req.HasOption(message.QBlock1) {
+			return false, nil
+		}
+		if observe, _ := req.Observe(); observe != dropObserve {
+			return false, nil
+		}
+		value, err := req.GetOptionUint32(message.QBlock1)
+		if err != nil {
+			return false, err
+		}
+		_, num, _, err := blockwise.DecodeQBlockOption(value)
+		if err != nil || num != 0 {
+			return false, err
+		}
+		return dropped.CompareAndSwap(false, true), nil
+	})
+	addr := strings.TrimPrefix(uri, "coap://")
+	cc := qDialWithOptions(t, addr, false, options.WithQBlockwise(options.QBlockwiseOnly),
+		options.WithBlockwise(true, blockwise.SZX128, time.Second))
+	defer func() { require.NoError(t, cc.Close()) }()
+
+	req := cc.AcquireMessage(ctx)
+	defer cc.ReleaseMessage(req)
+	req.SetCode(codes.FETCH)
+	req.SetType(message.Confirmable)
+	req.SetToken([]byte("fetchobs"))
+	require.NoError(t, req.SetPath("/fetch-observe"))
+	req.SetObserve(0)
+	req.SetContentFormat(message.AppOctets)
+	req.SetBody(bytes.NewReader(requestBody))
+	observation, err := cc.DoObserve(req, func(*pool.Message) {
+		// no-op
+	})
+	require.NoError(t, err)
+	require.NoError(t, observation.Cancel(ctx))
+	require.True(t, dropped.Load())
+	for _, want := range []string{"registration", "deregistration"} {
+		select {
+		case token := <-tokens:
+			require.Equal(t, []byte("fetchobs"), token, want)
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+	}
+}
