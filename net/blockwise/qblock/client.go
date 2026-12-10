@@ -2,6 +2,7 @@ package qblock
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -132,12 +133,22 @@ func (s *q1BodySender[C]) sendSet() error {
 	return s.send(nums)
 }
 
+// timeout recovers after receiveErr: only an expired receive deadline sends
+// payloads again, at most NON_MAX_RETRANSMIT times (RFC 9177 section 7.2);
+// any other error, such as a closed exchange, ends the transfer, as for
+// Q-Block2.
 func (s *q1BodySender[C]) timeout(receiveErr error) error {
 	if s.request.Context().Err() != nil {
 		return s.request.Context().Err()
 	}
+	if !errors.Is(receiveErr, context.DeadlineExceeded) {
+		return receiveErr
+	}
 	switch {
 	case len(s.pendingRecovery) > 0:
+		if s.retries >= s.b.config.NonMaxRetransmit {
+			return fmt.Errorf("Q-Block1 missing payload recovery exhausted: %w", receiveErr)
+		}
 		s.retries++
 		return s.send(s.pendingRecovery)
 	case s.next < s.blockCount:
@@ -191,7 +202,10 @@ func (s *q1BodySender[C]) missing(response *pool.Message) error {
 	if err != nil {
 		return err
 	}
+	// A new report is progress: the recovery of its payloads has its own
+	// NON_MAX_RETRANSMIT tries.
 	s.pendingRecovery = missing
+	s.retries = 0
 	return s.send(s.pendingRecovery)
 }
 

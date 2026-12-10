@@ -2,6 +2,8 @@ package qblock
 
 import (
 	"context"
+	"fmt"
+	"net"
 	"time"
 
 	"github.com/plgd-dev/go-coap/v3/internal/deregistration"
@@ -16,6 +18,9 @@ import (
 type Exchange interface {
 	NewToken() (message.Token, error)
 	Send(*pool.Message) error
+	// Receive returns the next response or an error: exactly one of them is
+	// not nil. A response of nil without an error is taken for a closed
+	// exchange (net.ErrClosed).
 	Receive(context.Context) (*pool.Message, error)
 	Close()
 }
@@ -44,6 +49,11 @@ func receiveQBlockResponse(ctx context.Context, exchange Exchange, deadline time
 	receiveCtx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
 	response, err := exchange.Receive(receiveCtx)
+	if response == nil && err == nil {
+		// The callers read the response; report the exchange as closed
+		// instead of returning none.
+		return nil, fmt.Errorf("Q-Block exchange closed: %w", net.ErrClosed)
+	}
 	if response != nil {
 		responseContext := response.Context()
 		response.SetContext(ctx)
@@ -62,8 +72,7 @@ func receiveQBlockResponseTo(request *pool.Message, exchange Exchange, deadline 
 ) (*pool.Message, error) {
 	for {
 		response, err := receiveQBlockResponse(request.Context(), exchange, deadline)
-		// An exchange closed without an error returns no response.
-		if err != nil || response == nil || !isLate(response) {
+		if err != nil || !isLate(response) {
 			return response, err
 		}
 		release(response)
