@@ -26,7 +26,7 @@ type Conn struct {
 	connection       net.Conn
 	closed           atomic.Bool
 	handshakeContext func(ctx context.Context) error
-	handshakeTimeout time.Duration
+	handshakeTimeout atomic.Duration
 	// handshakeOK lets reads and writes skip handshakeMu once the handshake
 	// has succeeded.
 	handshakeOK   atomic.Bool
@@ -56,11 +56,11 @@ func NewConnWithErrors(c net.Conn, onError func(error)) *Conn {
 		}
 	}
 	connection := Conn{
-		connection:       c,
-		handshakeTimeout: handshake.DefaultTimeout,
-		onError:          onError,
-		writeGate:        make(chan struct{}, 1),
+		connection: c,
+		onError:    onError,
+		writeGate:  make(chan struct{}, 1),
 	}
+	connection.handshakeTimeout.Store(handshake.DefaultTimeout)
 	_, connection.dtlsDatagram = c.(interface {
 		ConnectionState() (dtls.State, bool)
 	})
@@ -92,9 +92,9 @@ func NewDTLSServerConn(c net.Conn, onError func(error)) *Conn {
 
 // SetHandshakeTimeout bounds the lazy TLS/DTLS handshake of the connection;
 // a nonpositive timeout disables the bound, so only Close ends a handshake
-// with a silent peer. It must be called before the first read or write.
+// with a silent peer. A handshake already started keeps its timeout.
 func (c *Conn) SetHandshakeTimeout(timeout time.Duration) {
-	c.handshakeTimeout = timeout
+	c.handshakeTimeout.Store(timeout)
 }
 
 // LocalAddr returns the local network address. The Addr returned is shared by all invocations of LocalAddr, so do not modify it.
@@ -157,8 +157,8 @@ func (c *Conn) handshake(ctx context.Context) error {
 func (c *Conn) runHandshake(ctx context.Context, done chan struct{}) {
 	var handshakeCtx context.Context
 	var cancel context.CancelFunc
-	if c.handshakeTimeout > 0 {
-		handshakeCtx, cancel = context.WithTimeout(ctx, c.handshakeTimeout)
+	if timeout := c.handshakeTimeout.Load(); timeout > 0 {
+		handshakeCtx, cancel = context.WithTimeout(ctx, timeout)
 	} else {
 		handshakeCtx, cancel = context.WithCancel(ctx)
 	}

@@ -4,6 +4,7 @@ import (
 	"crypto/tls"
 	"fmt"
 	"net"
+	"strings"
 	"time"
 
 	"github.com/plgd-dev/go-coap/v3/message"
@@ -80,26 +81,38 @@ func waitForCSMExchange(cfg *client.Config, cc *client.Conn, csmExchangeDone cha
 	}
 }
 
-// Dial creates a client connection to the given target.
+// tlsClientConfig returns cfg with the host of target as its ServerName when
+// it has none, as tls.Dialer does.
+func tlsClientConfig(cfg *tls.Config, target string) *tls.Config {
+	if cfg.ServerName != "" {
+		return cfg
+	}
+	colonPos := strings.LastIndex(target, ":")
+	if colonPos == -1 {
+		colonPos = len(target)
+	}
+	c := cfg.Clone()
+	c.ServerName = target[:colonPos]
+	return c
+}
+
+// Dial creates a client connection to the given target. With TLS, the
+// handshake runs with the first message, the CSM, and HandshakeTimeout bounds
+// it.
 func Dial(target string, opts ...Option) (*client.Conn, error) {
 	cfg := client.DefaultConfig
 	for _, o := range opts {
 		o.TCPClientApply(&cfg)
 	}
 
-	var conn net.Conn
-	var err error
-	if cfg.TLSCfg != nil {
-		d := &tls.Dialer{
-			NetDialer: cfg.Dialer,
-			Config:    cfg.TLSCfg,
-		}
-		conn, err = d.DialContext(cfg.Ctx, cfg.Net, target)
-	} else {
-		conn, err = cfg.Dialer.DialContext(cfg.Ctx, cfg.Net, target)
-	}
+	conn, err := cfg.Dialer.DialContext(cfg.Ctx, cfg.Net, target)
 	if err != nil {
 		return nil, err
+	}
+	if cfg.TLSCfg != nil {
+		// The connection runs the TLS handshake with its first read or write,
+		// bounded by HandshakeTimeout rather than by the timeout of the dialer.
+		conn = tls.Client(conn, tlsClientConfig(cfg.TLSCfg, target))
 	}
 	opts = append(opts, options.WithCloseSocket())
 	return Client(conn, opts...)

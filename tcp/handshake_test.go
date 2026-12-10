@@ -254,12 +254,74 @@ func TestTLSClientHandshakeTimeout(t *testing.T) {
 	silent := <-accepted
 	defer silent.Close()
 
-	// The client starts the handshake with its first write, the CSM, and
-	// waits for the CSM exchange, so it fails when the handshake times out.
+	// The read loop or the write of the CSM starts the handshake, and its
+	// timeout closes the connection. Client returns when the CSM is written.
 	start := time.Now()
 	cc, err := tcp.Client(tls.Client(raw, clientCfg), options.WithHandshakeTimeout(100*time.Millisecond))
-	if err == nil {
-		<-cc.Done()
-	}
 	require.Less(t, time.Since(start), 3*time.Second, "the handshake timeout did not end the handshake")
+	requireClosedByHandshakeTimeout(t, cc, err)
+}
+
+// requireClosedByHandshakeTimeout checks that a client with a silent peer
+// fails or is closed soon after the handshake timeout.
+func requireClosedByHandshakeTimeout(t *testing.T, cc *client.Conn, err error) {
+	t.Helper()
+	if err != nil {
+		return
+	}
+	select {
+	case <-cc.Done():
+	case <-time.After(3 * time.Second):
+		_ = cc.Close()
+		require.Fail(t, "the handshake timeout did not close the connection")
+	}
+}
+
+func TestDialTLSHandshakeTimeout(t *testing.T) {
+	_, clientCfg, _, err := createTLSConfig()
+	require.NoError(t, err)
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer listener.Close()
+	accepted := make(chan net.Conn, 1)
+	go func() {
+		conn, errA := listener.Accept()
+		if errA == nil {
+			accepted <- conn
+		}
+	}()
+	defer func() {
+		select {
+		case conn := <-accepted:
+			_ = conn.Close()
+		default:
+		}
+	}()
+
+	// The server accepts the connection but never answers the handshake. The
+	// timeout of the dialer bounds only the TCP connection.
+	start := time.Now()
+	cc, err := tcp.Dial(listener.Addr().String(),
+		options.WithTLS(clientCfg),
+		options.WithDialer(&net.Dialer{Timeout: time.Minute}),
+		options.WithHandshakeTimeout(100*time.Millisecond))
+	require.Less(t, time.Since(start), 3*time.Second, "the handshake ran in Dial, bounded by the dialer")
+	requireClosedByHandshakeTimeout(t, cc, err)
+}
+
+func TestDialTLSHandshake(t *testing.T) {
+	serverCfg, clientCfg, _, err := createTLSConfig()
+	require.NoError(t, err)
+	l, err := coapNet.NewTLSListener("tcp4", "127.0.0.1:0", serverCfg)
+	require.NoError(t, err)
+	s := tcp.NewServer()
+	defer s.Stop()
+	go func() { _ = s.Serve(l) }()
+
+	cc, err := tcp.Dial(l.Addr().String(), options.WithTLS(clientCfg), options.WithHandshakeTimeout(time.Second*5))
+	require.NoError(t, err)
+	defer func() { _ = cc.Close() }()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	require.NoError(t, cc.Ping(ctx))
 }
