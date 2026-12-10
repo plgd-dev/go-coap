@@ -91,6 +91,9 @@ func setPath(options Options, optionID OptionID, buf []byte, path string) (Optio
 // absolute (https://www.rfc-editor.org/rfc/rfc7252.txt)
 // Dot segments are resolved (RFC 7252, Section 6.4, step 2), so "." and ".."
 // are never encoded as option values (RFC 7252, Section 5.10.1).
+// The path is not percent-decoded: each segment is stored as it is, so
+// "%2E%2E" is the option value "%2E%2E", not "..". Decode a URI path
+// before passing it, as RFC 7252, Section 6.4, step 8 does.
 func (options Options) SetPath(buf []byte, path string) (Options, int, error) {
 	return setPath(options, URIPath, buf, removeDotSegments(path))
 }

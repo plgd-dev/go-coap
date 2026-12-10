@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"strings"
 	"testing"
 
 	"github.com/plgd-dev/go-coap/v3/message"
@@ -229,13 +230,26 @@ func TestForwarderRejectsProxyURIPathResolvedAway(t *testing.T) {
 				AllowTarget:  func(context.Context, oscore.ProxyTarget) bool { return true },
 			}
 			_, err = forwarder.Forward(context.Background(), request)
-			if !errors.Is(err, ErrInvalidRequest) {
+			if !errors.Is(err, ErrInvalidRequest) || !strings.Contains(err.Error(), "only an authority") {
 				t.Fatalf("Forward error = %v", err)
 			}
 			if origin.called {
 				t.Fatal("round trip attempted for a Proxy-Uri with a path")
 			}
 		})
+	}
+}
+
+func TestParseAuthorityProxyURI(t *testing.T) {
+	for _, proxyURI := range []string{"coap://origin.example", "coap://origin.example/"} {
+		if _, err := parseAuthorityProxyURI(proxyURI); err != nil {
+			t.Fatalf("parseAuthorityProxyURI(%q) = %v", proxyURI, err)
+		}
+	}
+	for _, proxyURI := range []string{"coap://origin.example/a", "coap://origin.example/a/..", "coap://origin.example/%2E", "coap://origin.example?q"} {
+		if _, err := parseAuthorityProxyURI(proxyURI); !errors.Is(err, ErrInvalidRequest) {
+			t.Fatalf("parseAuthorityProxyURI(%q) = %v", proxyURI, err)
+		}
 	}
 }
 
