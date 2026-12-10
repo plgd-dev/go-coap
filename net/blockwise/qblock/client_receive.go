@@ -543,7 +543,9 @@ func validQ2Response(response *pool.Message) bool {
 // received for a deregistration (see package deregistration). A payload of the
 // representation whose first payload was the piggybacked response to the
 // deregistration is not: every payload of a body carries the same Observe
-// option (RFC 9177 section 4.5), and only the first one is piggybacked.
+// option (RFC 9177 section 4.5), and only the first one is piggybacked. A
+// payload with another Observe value belongs to another notification, even
+// of an unchanged representation.
 func (s *q2BodyReceiver[C]) isLateNotification(response *pool.Message) bool {
 	if !deregistration.IsLateNotification(s.req, response) {
 		return false
@@ -552,7 +554,11 @@ func (s *q2BodyReceiver[C]) isLateNotification(response *pool.Message) bool {
 		return true
 	}
 	size, etag, err := q2RepresentationIdentity(response)
-	return err != nil || s.representationChanged(response.Code(), size, etag)
+	if err != nil || s.representationChanged(response.Code(), size, etag) {
+		return true
+	}
+	sequence, err := response.Observe()
+	return err != nil || !s.observePresent || sequence != s.observeSequence
 }
 
 func (s *q2BodyReceiver[C]) accept(response *pool.Message) (bool, error) {

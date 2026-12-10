@@ -65,4 +65,8 @@ func TestQBlock2DeregistrationAcceptsPayloadsOfPiggybackedRepresentation(t *test
 	other := newQ2DeregistrationPayload(t, client, 1, "other", false)
 	defer client.ReleaseMessage(other)
 	require.True(t, receiver.isLateNotification(other), "a payload of another representation")
+	newer := newQ2DeregistrationPayload(t, client, 1, "etag", false)
+	defer client.ReleaseMessage(newer)
+	newer.SetObserve(11)
+	require.True(t, receiver.isLateNotification(newer), "a payload of another notification of the same representation")
 }
