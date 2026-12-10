@@ -2,6 +2,7 @@ package qblock
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"time"
 
@@ -17,8 +18,9 @@ import (
 type Exchange interface {
 	NewToken() (message.Token, error)
 	Send(*pool.Message) error
-	// Receive returns the next response, or an error. A response of nil
-	// without an error is taken for a closed exchange (net.ErrClosed).
+	// Receive returns the next response or an error: exactly one of them is
+	// not nil. A response of nil without an error is taken for a closed
+	// exchange (net.ErrClosed).
 	Receive(context.Context) (*pool.Message, error)
 	Close()
 }
@@ -50,7 +52,7 @@ func receiveQBlockResponse(ctx context.Context, exchange Exchange, deadline time
 	if response == nil && err == nil {
 		// The callers read the response; report the exchange as closed
 		// instead of returning none.
-		return nil, net.ErrClosed
+		return nil, fmt.Errorf("Q-Block exchange closed: %w", net.ErrClosed)
 	}
 	if response != nil {
 		responseContext := response.Context()

@@ -5,7 +5,9 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net"
 	"testing"
+	"time"
 
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
@@ -227,4 +229,21 @@ func encodedOptionsSize(options message.Options) (int, error) {
 		return 0, err
 	}
 	return size, nil
+}
+
+// TestQBlock2RecoveryEndsOnClosedExchange checks that the Q-Block2 receiver
+// ends the transfer when its exchange is closed, without asking again.
+func TestQBlock2RecoveryEndsOnClosedExchange(t *testing.T) {
+	client := newTestClient()
+	engine := New(client, nil)
+	request := client.AcquireMessage(context.Background())
+	defer client.ReleaseMessage(request)
+	request.SetCode(codes.GET)
+	request.SetToken(message.Token("request"))
+	receiver := q2BodyReceiver[*testClient]{
+		b: engine, req: request, exchange: &qObserveExchange{}, szx: SZX16, maxSZX: SZX16,
+	}
+	_, err := receiveQBlockResponse(request.Context(),
+		&contextExchange{receive: func(context.Context) *pool.Message { return nil }}, time.Now().Add(time.Minute))
+	require.ErrorIs(t, receiver.recover(err), net.ErrClosed)
 }

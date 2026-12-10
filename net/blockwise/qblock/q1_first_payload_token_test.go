@@ -83,16 +83,22 @@ func TestQBlock1RetransmittedFirstPayloadKeepsObservationToken(t *testing.T) {
 }
 
 // TestQBlock1EndsOnClosedExchange checks that only an expired receive
-// deadline makes the Q-Block1 sender send payloads again: an error such as a
-// closed exchange ends the transfer without another send.
+// deadline makes the Q-Block1 sender send payloads again, and a missing
+// payload at most NON_MAX_RETRANSMIT times: an error such as a closed
+// exchange ends the transfer without another send.
 func TestQBlock1EndsOnClosedExchange(t *testing.T) {
 	for _, tt := range []struct {
-		name  string
-		err   error
-		sends int
+		name     string
+		err      error
+		recovery bool
+		retries  int
+		sends    int
+		wantErr  bool
 	}{
-		{name: "closed exchange", err: net.ErrClosed},
+		{name: "closed exchange", err: net.ErrClosed, wantErr: true},
 		{name: "receive deadline", err: context.DeadlineExceeded, sends: 1},
+		{name: "missing payload recovery", err: context.DeadlineExceeded, recovery: true, sends: 1},
+		{name: "missing payload recovery exhausted", err: context.DeadlineExceeded, recovery: true, retries: 1 << 10, wantErr: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			cc := &qTestTransport{testClient: newTestClient(), jobs: make(map[string]qBlockTestJob)}
@@ -109,8 +115,12 @@ func TestQBlock1EndsOnClosedExchange(t *testing.T) {
 				b: b, request: request, sender: payloadSender, exchange: exchange, tag: []byte{1},
 				size: uint32(len(body)), szx: SZX16, blockCount: 3, next: 3, attempts: make(map[int64]int),
 			}
+			if tt.recovery {
+				sender.pendingRecovery = []int64{2}
+				sender.retries = min(tt.retries, b.config.NonMaxRetransmit)
+			}
 			err = sender.timeout(tt.err)
-			if tt.sends == 0 {
+			if tt.wantErr {
 				require.ErrorIs(t, err, tt.err)
 			} else {
 				require.NoError(t, err)
