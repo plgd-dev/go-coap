@@ -62,7 +62,8 @@ func receiveQBlockResponseTo(request *pool.Message, exchange Exchange, deadline 
 ) (*pool.Message, error) {
 	for {
 		response, err := receiveQBlockResponse(request.Context(), exchange, deadline)
-		if err != nil || !isLate(response) {
+		// An exchange closed without an error returns no response.
+		if err != nil || response == nil || !isLate(response) {
 			return response, err
 		}
 		release(response)
