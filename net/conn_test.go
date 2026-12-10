@@ -398,19 +398,30 @@ func (e temporaryWriteError) Unwrap() error { return e.err }
 func (temporaryWriteError) Temporary() bool { return true }
 func (temporaryWriteError) Timeout() bool   { return false }
 
-type canceledHandshakeDTLSConn struct {
+// pendingHandshakeDTLSConn models a handshake with a silent peer: it runs
+// until it is released, its context ends or it fails with err.
+type pendingHandshakeDTLSConn struct {
 	net.Conn
 	started chan struct{}
+	release chan struct{}
 	err     error
 }
 
-func (c *canceledHandshakeDTLSConn) HandshakeContext(ctx context.Context) error {
+func newPendingHandshakeDTLSConn(raw net.Conn, err error) *pendingHandshakeDTLSConn {
+	return &pendingHandshakeDTLSConn{Conn: raw, started: make(chan struct{}), release: make(chan struct{}), err: err}
+}
+
+func (c *pendingHandshakeDTLSConn) HandshakeContext(ctx context.Context) error {
 	close(c.started)
 	if c.err != nil {
 		return c.err
 	}
-	<-ctx.Done()
-	return ctx.Err()
+	select {
+	case <-c.release:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 type deadlineHandshakeConn struct {
@@ -440,18 +451,21 @@ func TestHandshakeUsesDefaultTimeout(t *testing.T) {
 	require.WithinDuration(t, start.Add(handshake.DefaultTimeout), deadline, time.Second)
 }
 
+// TestHandshakeWaitRespectsCallerContext checks that every caller, the one
+// that started the handshake included, stops waiting when its own context
+// ends, while the handshake of the connection goes on for the others.
 func TestHandshakeWaitRespectsCallerContext(t *testing.T) {
 	raw, peer := net.Pipe()
 	defer peer.Close()
-	underlying := &canceledHandshakeDTLSConn{Conn: raw, started: make(chan struct{})}
+	underlying := newPendingHandshakeDTLSConn(raw, nil)
 	conn := NewDTLSClientConn(underlying, nil)
 	defer conn.Close()
 
-	handshakeCtx, cancelHandshake := context.WithCancel(context.Background())
-	defer cancelHandshake()
-	handshakeDone := make(chan error, 1)
+	ownerCtx, cancelOwner := context.WithCancel(context.Background())
+	defer cancelOwner()
+	ownerDone := make(chan error, 1)
 	go func() {
-		handshakeDone <- conn.handshake(handshakeCtx)
+		ownerDone <- conn.handshake(ownerCtx)
 	}()
 	select {
 	case <-underlying.started:
@@ -472,25 +486,24 @@ func TestHandshakeWaitRespectsCallerContext(t *testing.T) {
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	var notSent *requestnotsent.Error
 	require.ErrorAs(t, err, &notSent, "a write waiting for the handshake sends no data")
-	select {
-	case err = <-handshakeDone:
-		t.Fatalf("the shared handshake ended before its context was canceled: %v", err)
-	default:
-	}
 
-	cancelHandshake()
+	cancelOwner()
 	select {
-	case err = <-handshakeDone:
+	case err = <-ownerDone:
 		require.ErrorIs(t, err, context.Canceled)
 	case <-time.After(time.Second):
-		t.Fatal("handshake did not return after cancellation")
+		t.Fatal("the caller that started the handshake did not stop waiting")
 	}
+	require.False(t, conn.closed.Load(), "a canceled caller does not end the handshake of the connection")
+
+	close(underlying.release)
+	require.NoError(t, conn.handshake(context.Background()))
 }
 
-func TestDTLSClientCanceledHandshakeClosesConnection(t *testing.T) {
+func TestDTLSClientCanceledWriteKeepsHandshake(t *testing.T) {
 	raw, peer := net.Pipe()
 	defer peer.Close()
-	underlying := &canceledHandshakeDTLSConn{Conn: raw, started: make(chan struct{})}
+	underlying := newPendingHandshakeDTLSConn(raw, nil)
 	conn := NewDTLSClientConn(underlying, nil)
 	defer conn.Close()
 	ctx, cancel := context.WithCancel(context.Background())
@@ -506,20 +519,20 @@ func TestDTLSClientCanceledHandshakeClosesConnection(t *testing.T) {
 	select {
 	case err := <-result:
 		require.ErrorIs(t, err, context.Canceled)
+		var notSent *requestnotsent.Error
+		require.ErrorAs(t, err, &notSent)
 	case <-time.After(time.Second):
-		t.Fatal("handshake did not return after cancellation")
+		t.Fatal("write did not return after cancellation")
 	}
-	require.ErrorIs(t, conn.WriteWithContext(context.Background(), []byte("next")), ErrConnectionIsClosed)
+	require.False(t, conn.closed.Load())
+	close(underlying.release)
+	require.NoError(t, conn.handshake(context.Background()))
 }
 
 func TestDTLSClientHandshakeTransportTimeoutClosesConnection(t *testing.T) {
 	raw, peer := net.Pipe()
 	defer peer.Close()
-	underlying := &canceledHandshakeDTLSConn{
-		Conn:    raw,
-		started: make(chan struct{}),
-		err:     os.ErrDeadlineExceeded,
-	}
+	underlying := newPendingHandshakeDTLSConn(raw, os.ErrDeadlineExceeded)
 	conn := NewDTLSClientConn(underlying, nil)
 	defer conn.Close()
 

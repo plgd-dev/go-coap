@@ -107,32 +107,47 @@ func (c *Conn) Close() error {
 	return c.connection.Close()
 }
 
+// handshake waits for the lazy TLS/DTLS handshake of the connection, which the
+// first caller starts. The handshake belongs to the connection, not to that
+// caller: it runs without the caller's cancellation, bounded by the default
+// handshake timeout and by Close, so a caller whose context ends only stops
+// waiting and leaves the handshake to the others.
 func (c *Conn) handshake(ctx context.Context) error {
 	if c.handshakeContext == nil {
 		return nil
 	}
 
 	c.handshakeMu.Lock()
-	if done := c.handshakeDone; done != nil {
-		c.handshakeMu.Unlock()
-		select {
-		case <-done:
-			return c.handshakeErr
-		case <-ctx.Done():
-			return writecontext.Error(ctx)
-		}
+	done := c.handshakeDone
+	if done == nil {
+		done = make(chan struct{})
+		c.handshakeDone = done
+		go c.runHandshake(context.WithoutCancel(ctx), done)
 	}
-	done := make(chan struct{})
-	c.handshakeDone = done
 	c.handshakeMu.Unlock()
 
+	select {
+	case <-done:
+		return c.handshakeErr
+	default:
+	}
+	select {
+	case <-done:
+		return c.handshakeErr
+	case <-ctx.Done():
+		return writecontext.Error(ctx)
+	}
+}
+
+// runHandshake performs the handshake and closes the connection when it fails.
+// handshakeErr is set before done is closed.
+func (c *Conn) runHandshake(ctx context.Context, done chan struct{}) {
 	handshakeCtx, cancel := context.WithTimeout(ctx, handshake.DefaultTimeout)
 	err := c.handshakeContext(handshakeCtx)
 	cancel()
 	if err != nil {
-		errC := c.Close()
-		if errC != nil {
-			err = fmt.Errorf("%v", []error{err, errC})
+		if errC := c.Close(); errC != nil {
+			err = errors.Join(err, errC)
 		}
 	}
 
@@ -140,7 +155,6 @@ func (c *Conn) handshake(ctx context.Context) error {
 	c.handshakeErr = err
 	close(done)
 	c.handshakeMu.Unlock()
-	return err
 }
 
 // WriteWithContext writes data with context. A failure after any bytes have
