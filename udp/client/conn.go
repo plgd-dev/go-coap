@@ -2663,6 +2663,10 @@ func (cc *Conn) Process(cm *coapNet.ControlMessage, datagram []byte) error {
 		cc.ReleaseMessage(req)
 		return nil
 	}
+	if isInvalidAcknowledgementOrReset(req) {
+		cc.ReleaseMessage(req)
+		return nil
+	}
 	if cc.processIncomingOSCOREMessage(req, datagram) {
 		return nil
 	}
@@ -2930,6 +2934,24 @@ func isQMulticastRequest(req *pool.Message, cm *coapNet.ControlMessage) bool {
 func isQRequestInAckOrReset(req *pool.Message) bool {
 	return req.Code() >= codes.GET && req.Code() < 32 && hasQBlock(req) &&
 		req.Type() != message.Confirmable && req.Type() != message.NonConfirmable
+}
+
+// isInvalidAcknowledgementOrReset reports whether req is an Acknowledgement
+// carrying a code with a reserved class or a Reset that is not Empty.
+// RFC 7252 §4.2 requires such messages to be rejected by silently ignoring
+// them: they must not complete a pending Confirmable message, reach any
+// handler, or provoke an Acknowledgement or Reset. Acknowledgements carrying
+// request-class codes are handled separately in Process.
+func isInvalidAcknowledgementOrReset(req *pool.Message) bool {
+	switch req.Type() {
+	case message.Acknowledgement:
+		code := req.Code()
+		return code != codes.Empty && !codes.IsRequestClassCode(code) && !codes.IsResponseClassCode(code)
+	case message.Reset:
+		return req.Code() != codes.Empty
+	default:
+		return false
+	}
 }
 
 func (cc *Conn) respondUnknownCriticalOptions(req *pool.Message, unknownCriticalOpts []message.OptionID) error {
