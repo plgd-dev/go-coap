@@ -4,6 +4,7 @@ import (
 	"context"
 	"time"
 
+	"github.com/plgd-dev/go-coap/v3/internal/deregistration"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
@@ -51,18 +52,17 @@ func receiveQBlockResponse(ctx context.Context, exchange Exchange, deadline time
 	return response, err
 }
 
-// receiveQBlockResponseTo receives a response to request. The response to a
-// deregistration (Observe 1) carries no Observe option (RFC 7641 section
-// 3.6): a response with one, on the same token, is a late block of a
-// notification. It is released and not taken for the response. The deadline
-// and the request context are checked after each released response, because
-// an exchange returns queued responses without checking its context.
+// receiveQBlockResponseTo receives a response to request. A late block of a
+// notification received for a deregistration (see package deregistration)
+// is released and not taken for the response. The deadline and the request
+// context are checked after each released response, because an exchange
+// returns queued responses without checking its context.
 func receiveQBlockResponseTo(request *pool.Message, exchange Exchange, deadline time.Time,
 	release func(*pool.Message),
 ) (*pool.Message, error) {
 	for {
 		response, err := receiveQBlockResponse(request.Context(), exchange, deadline)
-		if err != nil || !isLateNotification(request, response) {
+		if err != nil || !deregistration.IsLateNotification(request, response) {
 			return response, err
 		}
 		release(response)
@@ -73,11 +73,6 @@ func receiveQBlockResponseTo(request *pool.Message, exchange Exchange, deadline 
 			return nil, context.DeadlineExceeded
 		}
 	}
-}
-
-func isLateNotification(request, response *pool.Message) bool {
-	observe, err := request.Observe()
-	return err == nil && observe == 1 && response.HasOption(message.Observe)
 }
 
 func qBodyMethod(code codes.Code) bool {

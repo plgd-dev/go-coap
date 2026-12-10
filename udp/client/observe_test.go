@@ -797,3 +797,73 @@ func testConnDeregistrationSkipsLateNotification(t *testing.T, notificationBody 
 	require.Zero(t, continuations.Load())
 	require.Empty(t, errs)
 }
+
+// TestConnDeregistrationAcceptsPiggybackedResponseWithObserve covers a server
+// that keeps the Observe option in its response to a deregistration, against
+// RFC 7641 section 3.6. A piggybacked response is matched to the
+// deregistration by message ID, so it is not taken for a late notification.
+func TestConnDeregistrationAcceptsPiggybackedResponseWithObserve(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		body []byte
+	}{
+		{name: "single", body: []byte("deregistered")},
+		// Sent block-wise: the piggybacked first block carries Observe.
+		{name: "blockwise", body: bytes.Repeat([]byte("deregistered"), 16)},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			testConnDeregistrationAcceptsPiggybackedResponseWithObserve(t, tt.body)
+		})
+	}
+}
+
+func testConnDeregistrationAcceptsPiggybackedResponseWithObserve(t *testing.T, responseBody []byte) {
+	l, err := coapNet.NewListenUDP("udp", "")
+	require.NoError(t, err)
+	defer func() {
+		errC := l.Close()
+		require.NoError(t, errC)
+	}()
+	var wg sync.WaitGroup
+	defer wg.Wait()
+
+	s := udp.NewServer(options.WithHandlerFunc(func(w *responsewriter.ResponseWriter[*client.Conn], r *pool.Message) {
+		if errW := w.SetResponse(codes.Content, message.TextPlain, bytes.NewReader(responseBody)); errW != nil {
+			return
+		}
+		// Only the first block: Observe in a later one makes the server
+		// start its block-wise response again.
+		if !r.HasOption(message.Block2) {
+			w.Message().SetObserve(5)
+		}
+	}), options.WithBlockwise(true, blockwise.SZX16, time.Second*10))
+	defer s.Stop()
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		errS := s.Serve(l)
+		assert.NoError(t, errS)
+	}()
+
+	cc, err := udp.Dial(l.LocalAddr().String(), options.WithBlockwise(true, blockwise.SZX16, time.Second*10))
+	require.NoError(t, err)
+	defer func() {
+		errC := cc.Close()
+		require.NoError(t, errC)
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second*5)
+	defer cancel()
+	req, err := cc.NewGetRequest(ctx, testObservePath)
+	require.NoError(t, err)
+	defer cc.ReleaseMessage(req)
+	req.SetType(message.Confirmable)
+	req.SetObserve(1)
+	resp, err := cc.Do(req)
+	require.NoError(t, err)
+	defer cc.ReleaseMessage(resp)
+	body, err := resp.ReadBody()
+	require.NoError(t, err)
+	require.Equal(t, responseBody, body)
+}

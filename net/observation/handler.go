@@ -462,6 +462,12 @@ func (o *Observation[C]) etag() []byte {
 // opts with the same ID are all sent; an ETag in opts replaces the ETag of
 // the last notification. Options of the registration that opts does not name
 // are kept; they cannot be removed. For recreate observation use Observe.
+//
+// The response to the deregistration carries no Observe option (RFC 7641
+// section 3.6): until it arrives, a response with Observe on the token is
+// taken for a late notification. Over UDP and DTLS, a piggybacked response is
+// accepted even with Observe. Over TCP, against a server that keeps Observe in
+// its response, Cancel waits until ctx is done, so pass a ctx with a deadline.
 func (o *Observation[C]) Cancel(ctx context.Context, opts ...message.Option) error {
 	if !o.cleanUp() {
 		// observation was already cleanup

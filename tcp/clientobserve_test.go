@@ -689,3 +689,49 @@ func writeBlockwiseCSM(cc *client.Conn) error {
 	csm.SetOptionBytes(message.TCPBlockWiseTransfer, nil)
 	return cc.WriteMessage(csm)
 }
+
+// TestConnDeregistrationWaitsForResponseWithoutObserve covers a server that
+// keeps the Observe option in its response to a deregistration, against RFC
+// 7641 section 3.6. Over TCP nothing tells that response from a late
+// notification, so the deregistration ends with the deadline of its context.
+func TestConnDeregistrationWaitsForResponseWithoutObserve(t *testing.T) {
+	l, err := coapNet.NewTCPListener("tcp", "")
+	require.NoError(t, err)
+	defer func() {
+		errC := l.Close()
+		require.NoError(t, errC)
+	}()
+	var wg sync.WaitGroup
+	defer wg.Wait()
+
+	s := NewServer(options.WithHandlerFunc(func(w *responsewriter.ResponseWriter[*client.Conn], _ *pool.Message) {
+		if errW := w.SetResponse(codes.Content, message.TextPlain, bytes.NewReader([]byte("deregistered"))); errW != nil {
+			return
+		}
+		w.Message().SetObserve(5)
+	}))
+	defer s.Stop()
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		errS := s.Serve(l)
+		assert.NoError(t, errS)
+	}()
+
+	cc, err := Dial(l.Addr().String())
+	require.NoError(t, err)
+	defer func() {
+		errC := cc.Close()
+		require.NoError(t, errC)
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	req, err := cc.NewGetRequest(ctx, "/obs")
+	require.NoError(t, err)
+	defer cc.ReleaseMessage(req)
+	req.SetObserve(1)
+	_, err = cc.Do(req)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+}
