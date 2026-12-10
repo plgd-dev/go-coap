@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"sync"
 	"time"
 
@@ -38,6 +39,11 @@ type Server struct {
 
 	connsMutex sync.Mutex
 	conns      map[string]*client.Conn
+	// peerConns lists, per remote endpoint (getEndpointKey), the open
+	// connections in conns, oldest first, so a datagram sent to a wildcard
+	// local address (multicast or broadcast) continues on the peer's connection.
+	peerConns      map[string][]*client.Conn
+	broadcastAddrs *broadcastAddrs
 	// openPeers and closingPeers count, per remote endpoint (getEndpointKey),
 	// the connections whose close has not started yet and those whose close
 	// (waiting for active handlers, then OnClose callbacks) is still running,
@@ -133,6 +139,8 @@ func New(opt ...Option) *Server {
 		doneCtx:           doneCtx,
 		doneCancel:        doneCancel,
 		conns:             make(map[string]*client.Conn),
+		peerConns:         make(map[string][]*client.Conn),
+		broadcastAddrs:    newBroadcastAddrs(),
 		openPeers:         make(map[string]int),
 		closingPeers:      make(map[string]int),
 		maxClosingConns:   maxClosingConns,
@@ -279,7 +287,9 @@ func (s *Server) resolvePacketLocalAddr(l *coapNet.UDPConn, cm *coapNet.ControlM
 	if err != nil {
 		return nil, err
 	}
-	if cm != nil && len(cm.Dst) > 0 && !cm.Dst.IsMulticast() {
+	// Like a multicast destination, a broadcast destination does not identify a local address:
+	// keep the wildcard address so that it never becomes a conn key or a source address.
+	if cm != nil && len(cm.Dst) > 0 && !cm.Dst.IsMulticast() && !s.broadcastAddrs.isBroadcast(cm.Dst) {
 		laddr.IP = cm.Dst
 	}
 	return laddr, nil
@@ -546,6 +556,7 @@ func (s *Server) detachSessions() (map[string]*client.Conn, func()) {
 	s.cancel()
 	conns := s.conns
 	s.conns = make(map[string]*client.Conn)
+	s.peerConns = make(map[string][]*client.Conn)
 	if len(conns) == 0 {
 		return nil, func() {
 			// nothing was registered as pending
@@ -713,6 +724,35 @@ func (s *Server) findConn(key string, raddr, laddr *net.UDPAddr) *client.Conn {
 	return nil
 }
 
+// findPeerConn returns the oldest open conn of the remote endpoint when the local address is a wildcard
+// (a datagram sent to a multicast group or broadcast address, NewConn without a local address).
+// The datagrams that continue the exchange, e.g. the requests for the next blocks of the response to
+// a multicast request, carry the concrete destination address and are matched to the conn the peer
+// already has, so the exchange must start on that conn instead of on a second one.
+//
+// Caller holds connsMutex.
+func (s *Server) findPeerConn(endpoint string, laddr *net.UDPAddr) *client.Conn {
+	if laddr == nil || (len(laddr.IP) > 0 && !laddr.IP.IsUnspecified() && !laddr.IP.IsMulticast()) {
+		return nil
+	}
+	for _, cc := range s.peerConns[endpoint] {
+		if cc.Context().Err() == nil {
+			return cc
+		}
+	}
+	return nil
+}
+
+// removePeerConn forgets cc in peerConns. Caller holds connsMutex.
+func (s *Server) removePeerConn(endpoint string, cc *client.Conn) {
+	peerConns := slices.DeleteFunc(s.peerConns[endpoint], func(c *client.Conn) bool { return c == cc })
+	if len(peerConns) == 0 {
+		delete(s.peerConns, endpoint)
+	} else {
+		s.peerConns[endpoint] = peerConns
+	}
+}
+
 func (s *Server) blockWiseFactory() func(*client.Conn) *blockwise.BlockWise[*client.Conn] {
 	if !s.cfg.BlockwiseEnable {
 		return func(*client.Conn) *blockwise.BlockWise[*client.Conn] { return nil }
@@ -776,9 +816,11 @@ func (s *Server) getOrCreateConn(udpConn *coapNet.UDPConn, raddr, laddr *net.UDP
 		}
 	}()
 	key := getConnKey(raddr, laddr)
-	cc = s.findConn(key, raddr, laddr)
-
-	if cc != nil {
+	endpoint := getEndpointKey(raddr)
+	if cc = s.findConn(key, raddr, laddr); cc != nil {
+		return cc, false, nil
+	}
+	if cc = s.findPeerConn(endpoint, laddr); cc != nil {
 		return cc, false, nil
 	}
 	// Checked under connsMutex, which detachSessions holds while it detaches the
@@ -791,7 +833,6 @@ func (s *Server) getOrCreateConn(udpConn *coapNet.UDPConn, raddr, laddr *net.UDP
 	if s.cfg.MaxConnections != 0 && uint64(len(s.conns)) >= uint64(s.cfg.MaxConnections) {
 		return nil, false, ErrMaxConnectionsReached
 	}
-	endpoint := getEndpointKey(raddr)
 	// Checked before the message-ID sequence is acquired, so a refused peer
 	// leaves no state behind.
 	if admitErr := s.closingAdmissionErr(endpoint); admitErr != nil {
@@ -810,7 +851,38 @@ func (s *Server) getOrCreateConn(udpConn *coapNet.UDPConn, raddr, laddr *net.UDP
 		maxMessageSize: s.cfg.MaxMessageSize, mtu: s.cfg.MTU,
 		writeTimeout: s.cfg.WriteTimeout, errorHandlers: []client.ErrorFunc{s.cfg.Errors},
 	})
+	if localAddrCanFallbackToWildcard(laddr) {
+		// The peer's datagrams are matched to this conn by the local address they are sent to, and the peer
+		// sends them to the address our messages come from. So a message without a source address, e.g. the
+		// response to a multicast request, must leave from the address this conn is keyed by.
+		session.localIP = slices.Clone(laddr.IP)
+	}
 	monitor := s.cfg.CreateInactivityMonitor()
+	cfg := s.newConnConfig()
+
+	requestMonitor := s.cfg.RequestMonitor
+	cc = client.NewConnWithOpts(
+		session,
+		&cfg,
+		client.WithInactivityMonitor(monitor),
+		client.WithRequestMonitor(requestMonitor),
+		client.WithBlockWise(createBlockWise),
+		client.WithMessageIDCounter(counter),
+	)
+	closer := s.newConnCloser(key, endpoint, cc, session)
+	cc.SetContextValue(closeKey, closer)
+	// Connections closed elsewhere (inactivity, Conn.Close, a canceled server)
+	// start their server-side close as soon as they are canceled instead of at
+	// the next periodic run, so they are counted against maxClosingConns.
+	context.AfterFunc(cc.Context(), func() { closer() })
+	cc.AddOnClose(func() { s.onConnClose(key, endpoint, tracked, cc) })
+	s.conns[key] = cc
+	s.peerConns[endpoint] = append(s.peerConns[endpoint], cc)
+	s.openPeers[endpoint]++
+	return cc, true, nil
+}
+
+func (s *Server) newConnConfig() client.Config {
 	cfg := client.DefaultConfig
 	cfg.TransmissionNStart = s.cfg.TransmissionNStart
 	cfg.TransmissionAcknowledgeTimeout = s.cfg.TransmissionAcknowledgeTimeout
@@ -842,26 +914,7 @@ func (s *Server) getOrCreateConn(udpConn *coapNet.UDPConn, raddr, laddr *net.UDP
 	cfg.OSCOREOuterBlockwiseMaxReassembledPayloadSize = s.cfg.OSCOREOuterBlockwiseMaxReassembledPayloadSize
 	cfg.ProcessReceivedMessage = s.cfg.ProcessReceivedMessage
 	cfg.ReceivedMessageQueueSize = s.cfg.ReceivedMessageQueueSize
-
-	requestMonitor := s.cfg.RequestMonitor
-	cc = client.NewConnWithOpts(
-		session,
-		&cfg,
-		client.WithInactivityMonitor(monitor),
-		client.WithRequestMonitor(requestMonitor),
-		client.WithBlockWise(createBlockWise),
-		client.WithMessageIDCounter(counter),
-	)
-	closer := s.newConnCloser(key, endpoint, cc, session)
-	cc.SetContextValue(closeKey, closer)
-	// Connections closed elsewhere (inactivity, Conn.Close, a canceled server)
-	// start their server-side close as soon as they are canceled instead of at
-	// the next periodic run, so they are counted against maxClosingConns.
-	context.AfterFunc(cc.Context(), func() { closer() })
-	cc.AddOnClose(func() { s.onConnClose(key, endpoint, tracked, cc) })
-	s.conns[key] = cc
-	s.openPeers[endpoint]++
-	return cc, true, nil
+	return cfg
 }
 
 // closingAdmissionErr reports whether the closing connections of the peer at
@@ -900,6 +953,7 @@ func (s *Server) newConnCloser(key, endpoint string, cc *client.Conn, session *S
 			if s.conns[key] == cc {
 				delete(s.conns, key)
 			}
+			s.removePeerConn(endpoint, cc)
 			s.connsMutex.Unlock()
 			if err := session.Close(); err != nil {
 				s.cfg.Errors(fmt.Errorf("cannot close session: %w", err))
@@ -940,6 +994,7 @@ func (s *Server) onConnClose(key, endpoint string, tracked bool, cc *client.Conn
 	if cc == s.conns[key] {
 		delete(s.conns, key)
 	}
+	s.removePeerConn(endpoint, cc)
 	s.connsMutex.Unlock()
 	if releaseErr != nil {
 		s.cfg.Errors(releaseErr)
@@ -982,11 +1037,32 @@ func (s *Server) getConn(l *coapNet.UDPConn, raddr *net.UDPAddr, laddr *net.UDPA
 			closeFn()
 		}
 		if firstTime {
+			// A wildcard local address is matched to any open conn of the peer, and more of them
+			// can have expired: close them all so that the retry doesn't pick another expired one.
+			s.closeInactivePeerConns(getEndpointKey(raddr))
 			return s.getConn(l, raddr, laddr, false)
 		}
 		return nil, false, errors.New("connection is closed")
 	}
 	return cc, created, nil
+}
+
+// closeInactivePeerConns closes the conns of the peer at endpoint whose
+// inactivity monitor has expired.
+func (s *Server) closeInactivePeerConns(endpoint string) {
+	s.connsMutex.Lock()
+	conns := slices.Clone(s.peerConns[endpoint])
+	s.connsMutex.Unlock()
+	now := time.Now().Add(10 * time.Millisecond)
+	for _, cc := range conns {
+		cc.InactivityMonitor().CheckInactivity(now, cc)
+		if cc.Context().Err() == nil {
+			continue
+		}
+		if closeFn := getClose(cc); closeFn != nil {
+			closeFn()
+		}
+	}
 }
 
 // NewConn creates or gets a connection for the provided remote address. A new

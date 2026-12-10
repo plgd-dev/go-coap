@@ -846,13 +846,16 @@ func TestServerClosingConnsLimitAdmitsOneReplacementPerPeer(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, created)
 	require.Same(t, replacement, got)
-	// No second replacement on another local address or on the wildcard key:
-	// it could later close together with the first one.
-	for _, laddr := range []*net.UDPAddr{local(3), nil} {
-		_, created, err = server.getConn(listener, remote, laddr, true)
-		require.ErrorIs(t, err, ErrClosingConnectionsLimit)
-		require.False(t, created)
-	}
+	// No second replacement on another local address: it could later close
+	// together with the first one.
+	_, created, err = server.getConn(listener, remote, local(3), true)
+	require.ErrorIs(t, err, ErrClosingConnectionsLimit)
+	require.False(t, created)
+	// A datagram to the wildcard address continues on the replacement.
+	got, created, err = server.getConn(listener, remote, nil, true)
+	require.NoError(t, err)
+	require.False(t, created)
+	require.Same(t, replacement, got)
 
 	replacementStarted, releaseReplacement := blockingOnClose(t, replacement)
 	server.closeConnection(replacement)
