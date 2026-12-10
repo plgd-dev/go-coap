@@ -350,7 +350,7 @@ func (r *Message) GetOptionUint32(id message.OptionID) (uint32, error) {
 	return r.msg.Options.GetUint32(id)
 }
 
-// SetOptionString replaces the options opt with value. It returns an error, and
+// SetOptionString replaces every option opt with value. It returns an error, and
 // leaves the message unchanged, when opt is a string option of RFC 7252
 // section 5.10 and the length of value is outside its range.
 func (r *Message) SetOptionString(opt message.OptionID, value string) error {
@@ -387,8 +387,8 @@ func (r *Message) AddOptionString(opt message.OptionID, value string) error {
 }
 
 // AddOptionBytes appends value as an option opt. It does not check the length of value:
-// use AddOptionString for a string option of RFC 7252 section 5.10, and AddETag or
-// AddRequestTag for those options.
+// use AddOptionString for a string option of RFC 7252 section 5.10, and AddETag for
+// ETag and AddRequestTag for Request-Tag.
 func (r *Message) AddOptionBytes(opt message.OptionID, value []byte) {
 	if len(r.valueBuffer) < len(value) {
 		r.valueBuffer = append(r.valueBuffer, make([]byte, len(value)-len(r.valueBuffer))...)
@@ -401,8 +401,8 @@ func (r *Message) AddOptionBytes(opt message.OptionID, value []byte) {
 }
 
 // SetOptionBytes replaces every option opt with value. It does not check the length of value:
-// use SetOptionString for a string option of RFC 7252 section 5.10, and SetETag, SetEcho or
-// SetRequestTag for those options.
+// use SetOptionString for a string option of RFC 7252 section 5.10, and SetETag for
+// ETag, SetEcho for Echo and SetRequestTag for Request-Tag.
 func (r *Message) SetOptionBytes(opt message.OptionID, value []byte) {
 	if len(r.valueBuffer) < len(value) {
 		r.valueBuffer = append(r.valueBuffer, make([]byte, len(value)-len(r.valueBuffer))...)
