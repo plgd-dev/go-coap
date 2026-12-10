@@ -1065,3 +1065,76 @@ func TestQBlockFETCHObserveCancelAcceptsPiggybackedResponseWithObserve(t *testin
 	require.NoError(t, err)
 	require.NoError(t, observation.Cancel(ctx))
 }
+
+// TestQBlockNONFetchBodyCompletes checks that a NON FETCH whose body is sent
+// in several Q-Block1 payloads completes, with and without Observe. Each
+// payload carries Q-Block2, so a payload counted as a request for Q-Block2
+// blocks waited for the probing rate, and the server reported the next
+// payloads missing before the client sent them.
+func TestQBlockNONFetchBodyCompletes(t *testing.T) {
+	for _, observe := range []bool{false, true} {
+		t.Run(fmt.Sprintf("observe=%v", observe), func(t *testing.T) {
+			testQBlockNONFetchBodyCompletes(t, observe)
+		})
+	}
+}
+
+func testQBlockNONFetchBodyCompletes(t *testing.T, observe bool) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	requestBody := bytes.Repeat([]byte{1, 2, 3}, 901)
+	bodies := make(chan []byte, 1)
+	router := mux.NewRouter()
+	require.NoError(t, router.Handle("/fetch", mux.HandlerFunc(func(w mux.ResponseWriter, r *mux.Message) {
+		body, err := r.ReadBody()
+		if err != nil {
+			t.Errorf("cannot read FETCH body: %v", err)
+			return
+		}
+		select {
+		case bodies <- body:
+		default:
+		}
+		if err = w.SetResponse(codes.Content, message.AppOctets, bytes.NewReader([]byte{4})); err != nil {
+			t.Errorf("cannot set response: %v", err)
+			return
+		}
+		if observe {
+			w.Message().SetObserve(10)
+		}
+	})))
+	uri := startQObserveEndpoint(t, false, router, func(*client.Conn, *pool.Message) (bool, error) {
+		return false, nil
+	})
+	cc := qDialWithOptions(t, strings.TrimPrefix(uri, "coap://"), false, options.WithQBlockwise(options.QBlockwiseOnly),
+		options.WithBlockwise(true, blockwise.SZX128, time.Second))
+	defer func() { require.NoError(t, cc.Close()) }()
+
+	req := cc.AcquireMessage(ctx)
+	defer cc.ReleaseMessage(req)
+	req.SetCode(codes.FETCH)
+	req.SetType(message.NonConfirmable)
+	req.SetToken([]byte("fetchnon"))
+	require.NoError(t, req.SetPath("/fetch"))
+	req.SetContentFormat(message.AppOctets)
+	req.SetBody(bytes.NewReader(requestBody))
+	if observe {
+		req.SetObserve(0)
+		observation, err := cc.DoObserve(req, func(*pool.Message) {
+			// no-op
+		})
+		require.NoError(t, err)
+		defer func() { _ = observation.Cancel(ctx) }()
+	} else {
+		resp, err := cc.Do(req)
+		require.NoError(t, err)
+		defer cc.ReleaseMessage(resp)
+		require.Equal(t, codes.Content, resp.Code())
+	}
+	select {
+	case body := <-bodies:
+		require.Equal(t, requestBody, body)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+}
