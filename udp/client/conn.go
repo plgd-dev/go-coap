@@ -781,6 +781,12 @@ func (cc *Conn) Close() error {
 }
 
 func (cc *Conn) doInternal(req *pool.Message) (_ *pool.Message, err error) {
+	// A deregistration is recorded with the type and message ID writeMessage
+	// would set, before its response handler is registered and until that
+	// handler is removed (see deregistration.LoadResponseHandler).
+	req.UpsertType(message.Confirmable)
+	cc.upsertMessageID(req)
+	defer cc.deregistrations.Start(req)()
 	respChan, removeHandler, err := client.RegisterRequestHandler(req.Token(), cc.tokenHandlerContainer, &cc.tokenlessHandler)
 	if err != nil {
 		return nil, err
@@ -788,7 +794,6 @@ func (cc *Conn) doInternal(req *pool.Message) (_ *pool.Message, err error) {
 	defer func() {
 		err = removeHandler(err)
 	}()
-	defer cc.deregistrations.Start(req)()
 
 	err = cc.writeMessage(req)
 	if err != nil {
@@ -1614,11 +1619,9 @@ func (cc *Conn) handleTokenlessResponse(rw *responsewriter.ResponseWriter[*Conn]
 }
 
 func (cc *Conn) handleTokenResponse(rw *responsewriter.ResponseWriter[*Conn], rm *pool.Message) bool {
-	if cc.deregistrations.IsLateNotification(rm) {
-		// Not the response to the deregistration: handle it as unmatched.
-		return false
-	}
-	h, ok := cc.tokenHandlerContainer.LoadAndDelete(rm.Token().Hash())
+	// A late notification on the token of a deregistration is not its
+	// response: it is handled as unmatched.
+	h, ok := deregistration.LoadResponseHandler(cc.deregistrations, cc.tokenHandlerContainer, rm, true)
 	if !ok {
 		return false
 	}
