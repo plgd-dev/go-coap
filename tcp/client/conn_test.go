@@ -161,18 +161,50 @@ func TestPingSignalSendsPong(t *testing.T) {
 }
 
 func TestAsyncPingBoundsWrite(t *testing.T) {
-	transport := &tcpClientWriteDeadlineFailure{}
+	for _, tc := range []struct {
+		name         string
+		writeTimeout time.Duration
+		maxDeadline  time.Duration
+		minDeadline  time.Duration
+	}{
+		{name: "disabled WriteTimeout", maxDeadline: pingWriteTimeout},
+		{name: "shorter WriteTimeout", writeTimeout: time.Second, maxDeadline: time.Second},
+		{name: "longer WriteTimeout is kept", writeTimeout: 30 * time.Second, minDeadline: 20 * time.Second, maxDeadline: 30 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			transport := &tcpClientWriteDeadlineFailure{}
+			cfg := DefaultConfig
+			cfg.DisableTCPSignalMessageCSM = true
+			cfg.WriteTimeout = tc.writeTimeout
+			cc := NewConnWithOpts(coapNet.NewConn(transport), &cfg)
+			defer func() { require.NoError(t, cc.Close()) }()
+
+			_, err := cc.AsyncPing(func() {})
+			require.Error(t, err)
+			require.False(t, transport.writeDeadline.IsZero(), "a Ping write needs a deadline")
+			require.LessOrEqual(t, time.Until(transport.writeDeadline), tc.maxDeadline)
+			require.Greater(t, time.Until(transport.writeDeadline), tc.minDeadline)
+		})
+	}
+}
+
+func TestAsyncPingReturnsWhenThePeerStopsReading(t *testing.T) {
+	timeout := pingWriteTimeout
+	pingWriteTimeout = 100 * time.Millisecond
+	defer func() { pingWriteTimeout = timeout }()
+	local, peer := net.Pipe()
+	defer peer.Close()
 	cfg := DefaultConfig
 	cfg.DisableTCPSignalMessageCSM = true
 	cfg.WriteTimeout = 0
-	cc := NewConnWithOpts(coapNet.NewConn(transport), &cfg)
-	defer func() { require.NoError(t, cc.Close()) }()
+	cc := NewConnWithOpts(coapNet.NewConn(local), &cfg)
+	defer func() { _ = cc.Close() }()
 
+	// The peer never reads, so the write blocks until its deadline.
+	start := time.Now()
 	_, err := cc.AsyncPing(func() {})
 	require.Error(t, err)
-	require.False(t, transport.writeDeadline.IsZero(), "keepalive Ping writes need a deadline even when WriteTimeout is disabled")
-	require.True(t, transport.writeDeadline.After(time.Now()), "deadline should remain in the future after the immediate write failure")
-	require.LessOrEqual(t, time.Until(transport.writeDeadline), tcpKeepAlivePingWriteTimeout)
+	require.Less(t, time.Since(start), 5*time.Second)
 }
 
 func TestPingHandlerCanSendPongSignal(t *testing.T) {
