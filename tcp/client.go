@@ -1,9 +1,11 @@
 package tcp
 
 import (
+	"context"
 	"crypto/tls"
 	"fmt"
 	"net"
+	"strings"
 	"time"
 
 	"github.com/plgd-dev/go-coap/v3/message"
@@ -80,29 +82,57 @@ func waitForCSMExchange(cfg *client.Config, cc *client.Conn, csmExchangeDone cha
 	}
 }
 
-// Dial creates a client connection to the given target.
+// tlsClientConfig returns cfg with the host of target as its ServerName when
+// it has none, as tls.Dialer does.
+func tlsClientConfig(cfg *tls.Config, target string) *tls.Config {
+	if cfg.ServerName != "" {
+		return cfg
+	}
+	colonPos := strings.LastIndex(target, ":")
+	if colonPos == -1 {
+		colonPos = len(target)
+	}
+	c := cfg.Clone()
+	c.ServerName = target[:colonPos]
+	return c
+}
+
+// Dial creates a client connection to the given target. With TLS, it runs
+// the handshake before it returns, bounded by HandshakeTimeout.
 func Dial(target string, opts ...Option) (*client.Conn, error) {
 	cfg := client.DefaultConfig
 	for _, o := range opts {
 		o.TCPClientApply(&cfg)
 	}
 
-	var conn net.Conn
-	var err error
-	if cfg.TLSCfg != nil {
-		d := &tls.Dialer{
-			NetDialer: cfg.Dialer,
-			Config:    cfg.TLSCfg,
-		}
-		conn, err = d.DialContext(cfg.Ctx, cfg.Net, target)
-	} else {
-		conn, err = cfg.Dialer.DialContext(cfg.Ctx, cfg.Net, target)
-	}
+	conn, err := cfg.Dialer.DialContext(cfg.Ctx, cfg.Net, target)
 	if err != nil {
 		return nil, err
 	}
+	if cfg.TLSCfg != nil {
+		tlsConn := tls.Client(conn, tlsClientConfig(cfg.TLSCfg, target))
+		if err = dialTLSHandshake(&cfg, tlsConn); err != nil {
+			_ = conn.Close()
+			return nil, err
+		}
+		conn = tlsConn
+	}
 	opts = append(opts, options.WithCloseSocket())
 	return Client(conn, opts...)
+}
+
+// dialTLSHandshake runs the TLS handshake of Dial, so Dial reports its
+// failure. HandshakeTimeout bounds it, not the timeout of the dialer.
+func dialTLSHandshake(cfg *client.Config, conn *tls.Conn) error {
+	var ctx context.Context
+	var cancel context.CancelFunc
+	if cfg.HandshakeTimeout > 0 {
+		ctx, cancel = context.WithTimeout(cfg.Ctx, cfg.HandshakeTimeout)
+	} else {
+		ctx, cancel = context.WithCancel(cfg.Ctx)
+	}
+	defer cancel()
+	return conn.HandshakeContext(ctx)
 }
 
 // Client creates client over tcp/tcp-tls connection.
@@ -136,6 +166,7 @@ func Client(conn net.Conn, opts ...Option) (*client.Conn, error) {
 	createBlockWise := createBlockWiseFactory(&cfg)
 
 	l := coapNet.NewConn(conn)
+	l.SetHandshakeTimeout(cfg.HandshakeTimeout)
 	monitor := cfg.CreateInactivityMonitor()
 	cc := client.NewConnWithOpts(l,
 		&cfg,

@@ -173,6 +173,7 @@ func Client(conn *dtls.Conn, opts ...udp.Option) *udpClient.Conn {
 	l := coapNet.NewDTLSClientConn(conn, func(err error) {
 		errorsFunc(fmt.Errorf("dtls: %v: %w", conn.RemoteAddr(), err))
 	})
+	l.SetHandshakeTimeout(cfg.HandshakeTimeout)
 	session := server.NewSession(cfg.Ctx,
 		l,
 		cfg.MaxMessageSize,

@@ -5,6 +5,7 @@ import (
 	"net"
 	"time"
 
+	"github.com/plgd-dev/go-coap/v3/internal/handshake"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
@@ -36,6 +37,7 @@ var DefaultConfig = func() Config {
 		GetMID:                              message.GetMID,
 		MTU:                                 DefaultMTU,
 		MaxPendingMessages:                  DefaultMaxPendingMessages,
+		HandshakeTimeout:                    handshake.DefaultTimeout,
 	}
 	opts.Handler = func(w *responsewriter.ResponseWriter[*Conn], r *pool.Message) {
 		if r.Type() == message.Confirmable && codes.IsResponseClassCode(r.Code()) {
@@ -80,4 +82,7 @@ type Config struct {
 	QBlockwiseMode   blockwise.QBlockwiseMode
 	QBlockwiseConfig blockwise.QBlockwiseConfig
 	QBlockwiseSecure bool
+	// HandshakeTimeout bounds the lazy DTLS handshake of a client connection;
+	// nonpositive values disable it. A plain UDP connection ignores it.
+	HandshakeTimeout time.Duration
 }

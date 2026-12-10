@@ -7,26 +7,37 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"sync"
 	"time"
 
 	"github.com/pion/dtls/v3"
+	"github.com/plgd-dev/go-coap/v3/internal/handshake"
 	"github.com/plgd-dev/go-coap/v3/internal/requestnotsent"
 	"github.com/plgd-dev/go-coap/v3/internal/writecontext"
 	"github.com/plgd-dev/go-coap/v3/pkg/sync/atomic"
 )
 
-// Conn is a network connection that provides Read/Write with context.
+// Conn is a network connection that provides Read/Write with context. Lazy TLS
+// and DTLS handshakes run once, bounded by the handshake timeout (by default
+// handshake.DefaultTimeout).
 //
 // Multiple goroutines may invoke methods on a Conn simultaneously.
 type Conn struct {
 	connection       net.Conn
 	closed           atomic.Bool
 	handshakeContext func(ctx context.Context) error
-	onError          func(error)
-	writeGate        chan struct{}
-	dtlsDatagram     bool
-	dtlsClient       bool
-	dtlsServer       bool
+	handshakeTimeout atomic.Duration
+	// handshakeOK lets reads and writes skip handshakeMu once the handshake
+	// has succeeded.
+	handshakeOK   atomic.Bool
+	handshakeMu   sync.Mutex
+	handshakeDone chan struct{}
+	handshakeErr  error
+	onError       func(error)
+	writeGate     chan struct{}
+	dtlsDatagram  bool
+	dtlsClient    bool
+	dtlsServer    bool
 }
 
 // NewConn creates a connection over net.Conn. Pion DTLS connections retain
@@ -49,6 +60,7 @@ func NewConnWithErrors(c net.Conn, onError func(error)) *Conn {
 		onError:    onError,
 		writeGate:  make(chan struct{}, 1),
 	}
+	connection.handshakeTimeout.Store(handshake.DefaultTimeout)
 	_, connection.dtlsDatagram = c.(interface {
 		ConnectionState() (dtls.State, bool)
 	})
@@ -78,6 +90,13 @@ func NewDTLSServerConn(c net.Conn, onError func(error)) *Conn {
 	return conn
 }
 
+// SetHandshakeTimeout bounds the lazy TLS/DTLS handshake of the connection;
+// a nonpositive timeout disables the bound, so only Close ends a handshake
+// with a silent peer. A handshake already started keeps its timeout.
+func (c *Conn) SetHandshakeTimeout(timeout time.Duration) {
+	c.handshakeTimeout.Store(timeout)
+}
+
 // LocalAddr returns the local network address. The Addr returned is shared by all invocations of LocalAddr, so do not modify it.
 func (c *Conn) LocalAddr() net.Addr {
 	return c.connection.LocalAddr()
@@ -101,19 +120,64 @@ func (c *Conn) Close() error {
 	return c.connection.Close()
 }
 
+// handshake waits for the lazy TLS/DTLS handshake of the connection, which the
+// first caller starts. The handshake belongs to the connection, not to that
+// caller: it runs without the caller's cancellation, bounded by the handshake
+// timeout and by Close, so a caller whose context ends only stops
+// waiting and leaves the handshake to the others.
 func (c *Conn) handshake(ctx context.Context) error {
-	if c.handshakeContext != nil {
-		err := c.handshakeContext(ctx)
-		if err == nil {
-			return nil
-		}
-		errC := c.Close()
-		if errC == nil {
-			return err
-		}
-		return fmt.Errorf("%v", []error{err, errC})
+	if c.handshakeContext == nil || c.handshakeOK.Load() {
+		return nil
 	}
-	return nil
+
+	c.handshakeMu.Lock()
+	done := c.handshakeDone
+	if done == nil {
+		done = make(chan struct{})
+		c.handshakeDone = done
+		go c.runHandshake(context.WithoutCancel(ctx), done)
+	}
+	c.handshakeMu.Unlock()
+
+	select {
+	case <-done:
+		return c.handshakeErr
+	default:
+	}
+	select {
+	case <-done:
+		return c.handshakeErr
+	case <-ctx.Done():
+		return writecontext.Error(ctx)
+	}
+}
+
+// runHandshake performs the handshake and closes the connection when it fails.
+// handshakeErr is set before done is closed.
+func (c *Conn) runHandshake(ctx context.Context, done chan struct{}) {
+	var handshakeCtx context.Context
+	var cancel context.CancelFunc
+	if timeout := c.handshakeTimeout.Load(); timeout > 0 {
+		handshakeCtx, cancel = context.WithTimeout(ctx, timeout)
+	} else {
+		handshakeCtx, cancel = context.WithCancel(ctx)
+	}
+	err := c.handshakeContext(handshakeCtx)
+	cancel()
+	if err != nil {
+		// A failed TLS handshake may have closed the transport already; that
+		// close error would hide the cause, so that callers dropping close
+		// errors would drop the handshake failure too.
+		if errC := c.Close(); errC != nil && !errors.Is(errC, net.ErrClosed) {
+			err = errors.Join(err, errC)
+		}
+	}
+
+	c.handshakeMu.Lock()
+	c.handshakeErr = err
+	c.handshakeOK.Store(err == nil)
+	close(done)
+	c.handshakeMu.Unlock()
 }
 
 // WriteWithContext writes data with context. A failure after any bytes have
@@ -133,7 +197,8 @@ func (c *Conn) WriteWithContext(ctx context.Context, data []byte) error {
 		}
 	}
 	if err := c.handshake(ctx); err != nil {
-		return err
+		// No data is written before the handshake completes.
+		return &requestnotsent.Error{Err: err}
 	}
 	select {
 	case c.writeGate <- struct{}{}:
