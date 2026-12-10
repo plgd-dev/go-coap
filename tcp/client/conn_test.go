@@ -202,9 +202,18 @@ func TestAsyncPingReturnsWhenThePeerStopsReading(t *testing.T) {
 
 	// The peer never reads, so the write blocks until its deadline.
 	start := time.Now()
-	_, err := cc.AsyncPing(func() {})
-	require.Error(t, err)
-	require.Less(t, time.Since(start), 5*time.Second)
+	done := make(chan error, 1)
+	go func() {
+		_, err := cc.AsyncPing(func() {})
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.GreaterOrEqual(t, time.Since(start), pingWriteTimeout*8/10)
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "a Ping write to a peer that stops reading did not return")
+	}
 }
 
 func TestPingHandlerCanSendPongSignal(t *testing.T) {
