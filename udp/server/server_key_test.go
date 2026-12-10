@@ -139,12 +139,17 @@ func TestGetConnSkipsExpiredPeerConnsForWildcardLocalAddress(t *testing.T) {
 	// Both conns of the peer have expired: they are closed together, not one
 	// per retry, so the datagram is refused only while they are closing
 	// (maxClosingConnsPerPeer), never given an expired conn.
+	// OnClose callbacks that wait keep both conns closing until released.
+	_, releaseFirst := blockingOnClose(t, first)
+	_, releaseSecond := blockingOnClose(t, second)
 	monitor.close.Store(true)
 	_, _, err = s.getConn(l, remote, wildcard, true)
 	require.ErrorIs(t, err, errConnectionClosing)
 	require.Error(t, first.Context().Err())
 	require.Error(t, second.Context().Err())
 
+	releaseFirst()
+	releaseSecond()
 	<-getClose(first)()
 	<-getClose(second)()
 	monitor.close.Store(false)
