@@ -2,7 +2,7 @@ package server
 
 import (
 	"net"
-	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -10,11 +10,18 @@ import (
 // from the interfaces, so classifying the destination of a datagram stays cheap.
 const broadcastAddrsRefreshInterval = time.Second
 
-// broadcastAddrs caches the directed broadcast addresses of the local IPv4 networks.
-type broadcastAddrs struct {
-	mutex     sync.Mutex
+// broadcastAddrsSnapshot is the set of directed broadcast addresses read at refreshed.
+type broadcastAddrsSnapshot struct {
 	addrs     map[[net.IPv4len]byte]struct{}
 	refreshed time.Time
+}
+
+// broadcastAddrs caches the directed broadcast addresses of the local IPv4 networks. Readers load
+// the current snapshot without locking; one of them at a time re-reads the interfaces when it is
+// stale, while the others keep using the stale snapshot.
+type broadcastAddrs struct {
+	snapshot   atomic.Pointer[broadcastAddrsSnapshot]
+	refreshing atomic.Bool
 	// interfaceAddrs is net.InterfaceAddrs; replaceable in tests.
 	interfaceAddrs func() ([]net.Addr, error)
 }
@@ -26,6 +33,7 @@ func newBroadcastAddrs() *broadcastAddrs {
 // isBroadcast reports whether ip is the limited broadcast address or the directed broadcast
 // address of a local IPv4 network. Such a destination does not identify a local address
 // of the server, so it must not be used as a connection key or as a source address.
+// When the local networks overlap, an address that is the broadcast address of any of them counts.
 func (b *broadcastAddrs) isBroadcast(ip net.IP) bool {
 	ip4 := ip.To4()
 	if ip4 == nil {
@@ -34,24 +42,38 @@ func (b *broadcastAddrs) isBroadcast(ip net.IP) bool {
 	if ip4.Equal(net.IPv4bcast) {
 		return true
 	}
-	b.mutex.Lock()
-	defer b.mutex.Unlock()
-	if now := time.Now(); b.addrs == nil || now.Sub(b.refreshed) >= broadcastAddrsRefreshInterval {
-		b.refresh(now)
-	}
-	_, ok := b.addrs[[net.IPv4len]byte(ip4)]
+	_, ok := b.current()[[net.IPv4len]byte(ip4)]
 	return ok
 }
 
-// Caller holds mutex.
-func (b *broadcastAddrs) refresh(now time.Time) {
-	b.refreshed = now
+// current returns the cached broadcast addresses, re-reading them when they are stale.
+func (b *broadcastAddrs) current() map[[net.IPv4len]byte]struct{} {
+	now := time.Now()
+	snap := b.snapshot.Load()
+	if snap != nil {
+		if now.Sub(snap.refreshed) < broadcastAddrsRefreshInterval || !b.refreshing.CompareAndSwap(false, true) {
+			return snap.addrs
+		}
+		defer b.refreshing.Store(false)
+	}
+	// Without a snapshot every caller reads the interfaces, so the first datagrams are never
+	// classified against an empty set; that happens once.
+	addrs, err := b.read()
+	if err != nil {
+		if snap != nil {
+			addrs = snap.addrs
+		} else {
+			addrs = map[[net.IPv4len]byte]struct{}{}
+		}
+	}
+	b.snapshot.Store(&broadcastAddrsSnapshot{addrs: addrs, refreshed: now})
+	return addrs
+}
+
+func (b *broadcastAddrs) read() (map[[net.IPv4len]byte]struct{}, error) {
 	ifaceAddrs, err := b.interfaceAddrs()
 	if err != nil {
-		if b.addrs == nil {
-			b.addrs = make(map[[net.IPv4len]byte]struct{})
-		}
-		return
+		return nil, err
 	}
 	addrs := make(map[[net.IPv4len]byte]struct{}, len(ifaceAddrs))
 	for _, a := range ifaceAddrs {
@@ -75,5 +97,5 @@ func (b *broadcastAddrs) refresh(now time.Time) {
 		}
 		addrs[bcast] = struct{}{}
 	}
-	b.addrs = addrs
+	return addrs, nil
 }

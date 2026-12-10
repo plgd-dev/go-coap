@@ -237,7 +237,7 @@ func (s *Session) rejectMalformedConfirmable(cm *coapNet.ControlMessage, malform
 	if cm != nil {
 		writeOpts = append(writeOpts, coapNet.WithControlMessage(&coapNet.ControlMessage{
 			IfIndex: cm.GetIfIndex(),
-			Src:     cm.Dst,
+			Src:     cm.ReplySource(),
 		}))
 	}
 	if err := s.connection.WriteWithOptions(rst, writeOpts...); err != nil {

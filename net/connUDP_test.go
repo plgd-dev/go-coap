@@ -7,6 +7,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/require"
 )
 
 func BenchmarkUDPConnParallelWrites(b *testing.B) {
@@ -85,4 +87,19 @@ func BenchmarkUDPConnParallelWrites(b *testing.B) {
 			})
 		}
 	}
+}
+
+func TestControlMessageReplySource(t *testing.T) {
+	var nilCM *ControlMessage
+	require.False(t, nilCM.IsGroup())
+	require.Nil(t, nilCM.ReplySource())
+	unicast := &ControlMessage{Dst: stdnet.IPv4(192, 0, 2, 1).To4()}
+	require.False(t, unicast.IsGroup())
+	src := unicast.ReplySource()
+	require.True(t, src.Equal(unicast.Dst))
+	src[0] = 0
+	require.Equal(t, byte(192), unicast.Dst[0], "the reply source is a copy")
+	require.Nil(t, (&ControlMessage{Dst: stdnet.ParseIP("ff02::1")}).ReplySource())
+	require.Nil(t, (&ControlMessage{Dst: stdnet.IPv4(192, 0, 2, 255).To4(), Group: true}).ReplySource())
+	require.Nil(t, (&ControlMessage{}).ReplySource())
 }

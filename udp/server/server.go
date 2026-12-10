@@ -42,7 +42,7 @@ type Server struct {
 	// peerConns lists, per remote endpoint (getEndpointKey), the open
 	// connections in conns, oldest first, so a datagram sent to a wildcard
 	// local address (multicast or broadcast) continues on the peer's connection.
-	peerConns      map[string][]*client.Conn
+	peerConns      map[string][]peerConn
 	broadcastAddrs *broadcastAddrs
 	// openPeers and closingPeers count, per remote endpoint (getEndpointKey),
 	// the connections whose close has not started yet and those whose close
@@ -139,7 +139,7 @@ func New(opt ...Option) *Server {
 		doneCtx:           doneCtx,
 		doneCancel:        doneCancel,
 		conns:             make(map[string]*client.Conn),
-		peerConns:         make(map[string][]*client.Conn),
+		peerConns:         make(map[string][]peerConn),
 		broadcastAddrs:    newBroadcastAddrs(),
 		openPeers:         make(map[string]int),
 		closingPeers:      make(map[string]int),
@@ -243,7 +243,7 @@ func (s *Server) maybeRejectMalformedConfirmable(l *coapNet.UDPConn, cc *client.
 	if cm != nil {
 		writeOpts = append(writeOpts, coapNet.WithControlMessage(&coapNet.ControlMessage{
 			IfIndex: cm.GetIfIndex(),
-			Src:     cm.Dst,
+			Src:     cm.ReplySource(),
 		}))
 	}
 	if err := l.WriteWithOptions(resetDatagram, writeOpts...); err != nil {
@@ -287,9 +287,15 @@ func (s *Server) resolvePacketLocalAddr(l *coapNet.UDPConn, cm *coapNet.ControlM
 	if err != nil {
 		return nil, err
 	}
-	// Like a multicast destination, a broadcast destination does not identify a local address:
-	// keep the wildcard address so that it never becomes a conn key or a source address.
-	if cm != nil && len(cm.Dst) > 0 && !cm.Dst.IsMulticast() && !s.broadcastAddrs.isBroadcast(cm.Dst) {
+	// Like a multicast destination, a broadcast one addresses a group (RFC
+	// 7252 section 8): it is marked, so the conn neither replies from it nor
+	// remembers it as its local address.
+	if cm != nil && s.broadcastAddrs.isBroadcast(cm.Dst) {
+		cm.Group = true
+	}
+	// A group destination does not identify a local address: keep the wildcard
+	// address so that it never becomes a conn key.
+	if cm != nil && len(cm.Dst) > 0 && !cm.IsGroup() {
 		laddr.IP = cm.Dst
 	}
 	return laddr, nil
@@ -368,7 +374,7 @@ func (s *Server) Serve(l *coapNet.UDPConn) error {
 			return err
 		}
 
-		cc, created, err := s.getConn(l, packet.raddr, laddr, true)
+		cc, created, err := s.getConnOn(l, packet.raddr, laddr, packet.cm.GetIfIndex(), true)
 		if err != nil {
 			s.reportGetConnError(packet.raddr, err)
 			continue
@@ -556,7 +562,7 @@ func (s *Server) detachSessions() (map[string]*client.Conn, func()) {
 	s.cancel()
 	conns := s.conns
 	s.conns = make(map[string]*client.Conn)
-	s.peerConns = make(map[string][]*client.Conn)
+	s.peerConns = make(map[string][]peerConn)
 	if len(conns) == 0 {
 		return nil, func() {
 			// nothing was registered as pending
@@ -724,28 +730,54 @@ func (s *Server) findConn(key string, raddr, laddr *net.UDPAddr) *client.Conn {
 	return nil
 }
 
-// findPeerConn returns the oldest open conn of the remote endpoint when the local address is a wildcard
+// peerConn is a conn of a remote endpoint with the index of the interface its first datagram arrived on
+// (0 when unknown, e.g. a conn created by NewConn).
+type peerConn struct {
+	cc      *client.Conn
+	ifIndex int
+}
+
+// isWildcardLocalAddr reports whether laddr names no concrete local address: an unspecified address
+// (NewConn without a local address on a wildcard listener) or a multicast group or broadcast address
+// (resolvePacketLocalAddr maps both to the listener's address). getConn always passes a non-nil laddr.
+func isWildcardLocalAddr(laddr *net.UDPAddr) bool {
+	return laddr != nil && (len(laddr.IP) == 0 || laddr.IP.IsUnspecified() || laddr.IP.IsMulticast())
+}
+
+// findPeerConn returns an open conn of the remote endpoint when the local address is a wildcard
 // (a datagram sent to a multicast group or broadcast address, NewConn without a local address).
 // The datagrams that continue the exchange, e.g. the requests for the next blocks of the response to
 // a multicast request, carry the concrete destination address and are matched to the conn the peer
 // already has, so the exchange must start on that conn instead of on a second one.
 //
+// A conn whose datagrams arrived on the interface ifIndex is preferred, since its local address is the
+// one the peer reaches on that interface; otherwise the oldest open conn is returned. Overlapping
+// subnets, where the same peer endpoint is reachable on two interfaces, are the only case where
+// the preference matters.
+//
 // Caller holds connsMutex.
-func (s *Server) findPeerConn(endpoint string, laddr *net.UDPAddr) *client.Conn {
-	if laddr == nil || (len(laddr.IP) > 0 && !laddr.IP.IsUnspecified() && !laddr.IP.IsMulticast()) {
+func (s *Server) findPeerConn(endpoint string, laddr *net.UDPAddr, ifIndex int) *client.Conn {
+	if !isWildcardLocalAddr(laddr) {
 		return nil
 	}
-	for _, cc := range s.peerConns[endpoint] {
-		if cc.Context().Err() == nil {
-			return cc
+	var oldest *client.Conn
+	for _, pc := range s.peerConns[endpoint] {
+		if pc.cc.Context().Err() != nil {
+			continue
+		}
+		if ifIndex == 0 || pc.ifIndex == ifIndex {
+			return pc.cc
+		}
+		if oldest == nil {
+			oldest = pc.cc
 		}
 	}
-	return nil
+	return oldest
 }
 
 // removePeerConn forgets cc in peerConns. Caller holds connsMutex.
 func (s *Server) removePeerConn(endpoint string, cc *client.Conn) {
-	peerConns := slices.DeleteFunc(s.peerConns[endpoint], func(c *client.Conn) bool { return c == cc })
+	peerConns := slices.DeleteFunc(s.peerConns[endpoint], func(pc peerConn) bool { return pc.cc == cc })
 	if len(peerConns) == 0 {
 		delete(s.peerConns, endpoint)
 	} else {
@@ -807,6 +839,11 @@ func (s *Server) acquireEndpointMessageID(endpoint string) (*atomic.Uint32, bool
 }
 
 func (s *Server) getOrCreateConn(udpConn *coapNet.UDPConn, raddr, laddr *net.UDPAddr) (cc *client.Conn, created bool, err error) {
+	return s.getOrCreateConnOn(udpConn, raddr, laddr, 0)
+}
+
+// getOrCreateConnOn is getOrCreateConn for a datagram that arrived on the interface ifIndex (0 when unknown).
+func (s *Server) getOrCreateConnOn(udpConn *coapNet.UDPConn, raddr, laddr *net.UDPAddr, ifIndex int) (cc *client.Conn, created bool, err error) {
 	s.connsMutex.Lock()
 	warnOverflow := false
 	defer func() {
@@ -820,7 +857,7 @@ func (s *Server) getOrCreateConn(udpConn *coapNet.UDPConn, raddr, laddr *net.UDP
 	if cc = s.findConn(key, raddr, laddr); cc != nil {
 		return cc, false, nil
 	}
-	if cc = s.findPeerConn(endpoint, laddr); cc != nil {
+	if cc = s.findPeerConn(endpoint, laddr, ifIndex); cc != nil {
 		return cc, false, nil
 	}
 	// Checked under connsMutex, which detachSessions holds while it detaches the
@@ -877,7 +914,7 @@ func (s *Server) getOrCreateConn(udpConn *coapNet.UDPConn, raddr, laddr *net.UDP
 	context.AfterFunc(cc.Context(), func() { closer() })
 	cc.AddOnClose(func() { s.onConnClose(key, endpoint, tracked, cc) })
 	s.conns[key] = cc
-	s.peerConns[endpoint] = append(s.peerConns[endpoint], cc)
+	s.peerConns[endpoint] = append(s.peerConns[endpoint], peerConn{cc: cc, ifIndex: ifIndex})
 	s.openPeers[endpoint]++
 	return cc, true, nil
 }
@@ -1001,7 +1038,12 @@ func (s *Server) onConnClose(key, endpoint string, tracked bool, cc *client.Conn
 	}
 }
 
-func (s *Server) getConn(l *coapNet.UDPConn, raddr *net.UDPAddr, laddr *net.UDPAddr, firstTime bool) (*client.Conn, bool, error) {
+func (s *Server) getConn(l *coapNet.UDPConn, raddr *net.UDPAddr, laddr *net.UDPAddr) (*client.Conn, bool, error) {
+	return s.getConnOn(l, raddr, laddr, 0, true)
+}
+
+// getConnOn is getConn for a datagram that arrived on the interface ifIndex (0 when unknown).
+func (s *Server) getConnOn(l *coapNet.UDPConn, raddr *net.UDPAddr, laddr *net.UDPAddr, ifIndex int, firstTime bool) (*client.Conn, bool, error) {
 	if raddr == nil {
 		return nil, false, errors.New("invalid remote address")
 	}
@@ -1013,7 +1055,7 @@ func (s *Server) getConn(l *coapNet.UDPConn, raddr *net.UDPAddr, laddr *net.UDPA
 		}
 	}
 
-	cc, created, err := s.getOrCreateConn(l, raddr, laddr)
+	cc, created, err := s.getOrCreateConnOn(l, raddr, laddr, ifIndex)
 	if err != nil {
 		return nil, false, err
 	}
@@ -1024,6 +1066,8 @@ func (s *Server) getConn(l *coapNet.UDPConn, raddr *net.UDPAddr, laddr *net.UDPA
 	} else {
 		// Check inactivity before refreshing it; cache and retransmission expiry
 		// are handled by the periodic runner instead of the packet read loop.
+		// The 10ms slack treats a conn about to expire as expired, so it is
+		// replaced now instead of being refreshed for one more datagram.
 		cc.InactivityMonitor().CheckInactivity(time.Now().Add(10*time.Millisecond), cc)
 		if cc.Context().Err() == nil {
 			// if client is not closed, extend expiration time
@@ -1037,10 +1081,13 @@ func (s *Server) getConn(l *coapNet.UDPConn, raddr *net.UDPAddr, laddr *net.UDPA
 			closeFn()
 		}
 		if firstTime {
-			// A wildcard local address is matched to any open conn of the peer, and more of them
-			// can have expired: close them all so that the retry doesn't pick another expired one.
-			s.closeInactivePeerConns(getEndpointKey(raddr))
-			return s.getConn(l, raddr, laddr, false)
+			if isWildcardLocalAddr(laddr) {
+				// A wildcard local address is matched to any open conn of the peer, and more of them
+				// can have expired: close them all so that the retry doesn't pick another expired one.
+				// A concrete local address is matched only to its own conn, which is closed above.
+				s.closeInactivePeerConns(getEndpointKey(raddr))
+			}
+			return s.getConnOn(l, raddr, laddr, ifIndex, false)
 		}
 		return nil, false, errors.New("connection is closed")
 	}
@@ -1054,7 +1101,8 @@ func (s *Server) closeInactivePeerConns(endpoint string) {
 	conns := slices.Clone(s.peerConns[endpoint])
 	s.connsMutex.Unlock()
 	now := time.Now().Add(10 * time.Millisecond)
-	for _, cc := range conns {
+	for _, pc := range conns {
+		cc := pc.cc
 		cc.InactivityMonitor().CheckInactivity(now, cc)
 		if cc.Context().Err() == nil {
 			continue
@@ -1072,6 +1120,8 @@ func (s *Server) closeInactivePeerConns(endpoint string) {
 // Optional laddr may be used to pin a concrete local address when the listener is bound to a wildcard address.
 // If laddr is omitted or nil, listener's local address is used.
 // For wildcard listeners, incoming packets addressed to concrete local IPs are matched to this conn.
+// When that address is a wildcard and the peer already has an open conn, e.g. one created by a datagram
+// it sent to a concrete address, NewConn returns that conn instead of creating a second one.
 func (s *Server) NewConn(addr *net.UDPAddr, laddr ...*net.UDPAddr) (*client.Conn, error) {
 	if len(laddr) > 1 {
 		return nil, fmt.Errorf("invalid number of local addresses: %d", len(laddr))
@@ -1086,6 +1136,6 @@ func (s *Server) NewConn(addr *net.UDPAddr, laddr ...*net.UDPAddr) (*client.Conn
 		// server is not started/stopped
 		return nil, errors.New("server is not running")
 	}
-	cc, _, err := s.getConn(l, addr, localAddr, true)
+	cc, _, err := s.getConn(l, addr, localAddr)
 	return cc, err
 }

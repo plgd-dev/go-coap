@@ -1,6 +1,7 @@
 package server
 
 import (
+	"errors"
 	"net"
 	"runtime"
 	"testing"
@@ -129,10 +130,10 @@ func TestGetConnSkipsExpiredPeerConnsForWildcardLocalAddress(t *testing.T) {
 	remote := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 56830}
 	wildcard := &net.UDPAddr{Port: 5683}
 
-	first, created, err := s.getConn(l, remote, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 2), Port: 5683}, true)
+	first, created, err := s.getConn(l, remote, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 2), Port: 5683})
 	require.NoError(t, err)
 	require.True(t, created)
-	second, created, err := s.getConn(l, remote, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 3), Port: 5683}, true)
+	second, created, err := s.getConn(l, remote, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 3), Port: 5683})
 	require.NoError(t, err)
 	require.True(t, created)
 
@@ -143,7 +144,7 @@ func TestGetConnSkipsExpiredPeerConnsForWildcardLocalAddress(t *testing.T) {
 	_, releaseFirst := blockingOnClose(t, first)
 	_, releaseSecond := blockingOnClose(t, second)
 	monitor.close.Store(true)
-	_, _, err = s.getConn(l, remote, wildcard, true)
+	_, _, err = s.getConn(l, remote, wildcard)
 	require.ErrorIs(t, err, errConnectionClosing)
 	require.Error(t, first.Context().Err())
 	require.Error(t, second.Context().Err())
@@ -153,7 +154,7 @@ func TestGetConnSkipsExpiredPeerConnsForWildcardLocalAddress(t *testing.T) {
 	<-getClose(first)()
 	<-getClose(second)()
 	monitor.close.Store(false)
-	cc, created, err := s.getConn(l, remote, wildcard, true)
+	cc, created, err := s.getConn(l, remote, wildcard)
 	require.NoError(t, err)
 	require.True(t, created)
 	require.NoError(t, cc.Context().Err())
@@ -181,10 +182,10 @@ func TestConnWithConcreteLocalAddressRespondsFromItToMulticastRequest(t *testing
 	concrete := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 2), Port: lAddr.Port}
 	mcast := &net.UDPAddr{IP: net.IPv4(224, 0, 1, 187), Port: lAddr.Port}
 
-	cc, created, err := s.getConn(l, peerAddr, concrete, true)
+	cc, created, err := s.getConn(l, peerAddr, concrete)
 	require.NoError(t, err)
 	require.True(t, created)
-	got, created, err := s.getConn(l, peerAddr, mcast, true)
+	got, created, err := s.getConn(l, peerAddr, mcast)
 	require.NoError(t, err)
 	require.False(t, created)
 	require.Same(t, cc, got)
@@ -207,6 +208,7 @@ func TestBroadcastAddrs(t *testing.T) {
 			&net.IPNet{IP: net.IPv4(192, 168, 1, 10).To4(), Mask: net.CIDRMask(25, 32)},
 			&net.IPNet{IP: net.IPv4(10, 0, 3, 4).To4(), Mask: net.CIDRMask(16, 32)},
 			&net.IPNet{IP: net.IPv4(198, 51, 100, 0).To4(), Mask: net.CIDRMask(31, 32)},
+			&net.IPNet{IP: net.IPv4(203, 0, 113, 7).To4(), Mask: net.CIDRMask(32, 32)},
 			&net.IPNet{IP: net.ParseIP("2001:db8::1"), Mask: net.CIDRMask(64, 128)},
 		}, nil
 	}
@@ -223,10 +225,123 @@ func TestBroadcastAddrs(t *testing.T) {
 		net.IPv4(192, 168, 1, 255),
 		net.IPv4(10, 0, 1, 255),
 		net.IPv4(198, 51, 100, 1),
+		net.IPv4(203, 0, 113, 7),
 		net.ParseIP("2001:db8::ffff:ffff:ffff:ffff"),
 	} {
 		require.False(t, b.isBroadcast(ip), ip)
 	}
+}
+
+func TestBroadcastAddrsRefresh(t *testing.T) {
+	b := newBroadcastAddrs()
+	var reads int
+	var readErr error
+	b.interfaceAddrs = func() ([]net.Addr, error) {
+		reads++
+		if readErr != nil {
+			return nil, readErr
+		}
+		return []net.Addr{&net.IPNet{IP: net.IPv4(192, 168, 1, 10).To4(), Mask: net.CIDRMask(24, 32)}}, nil
+	}
+	bcast := net.IPv4(192, 168, 1, 255)
+	require.True(t, b.isBroadcast(bcast))
+	require.True(t, b.isBroadcast(bcast))
+	require.Equal(t, 1, reads, "a fresh snapshot is not re-read")
+
+	stale := func() {
+		snap := *b.snapshot.Load()
+		snap.refreshed = snap.refreshed.Add(-broadcastAddrsRefreshInterval)
+		b.snapshot.Store(&snap)
+	}
+	// While another reader refreshes the stale snapshot, it is used as it is.
+	stale()
+	b.refreshing.Store(true)
+	require.True(t, b.isBroadcast(bcast))
+	require.Equal(t, 1, reads)
+	b.refreshing.Store(false)
+
+	// A failed read keeps the addresses read before.
+	readErr = errors.New("interfaces unavailable")
+	require.True(t, b.isBroadcast(bcast))
+	require.Equal(t, 2, reads)
+	require.False(t, b.refreshing.Load())
+	require.True(t, b.isBroadcast(bcast))
+	require.Equal(t, 2, reads, "a failed read is not retried before the interval")
+
+	// Without any snapshot, a failed read classifies nothing but the limited broadcast address.
+	b = newBroadcastAddrs()
+	b.interfaceAddrs = func() ([]net.Addr, error) { return nil, readErr }
+	require.False(t, b.isBroadcast(bcast))
+	require.True(t, b.isBroadcast(net.IPv4bcast))
+}
+
+func TestGetConnClosesOnlyItsOwnExpiredConnForConcreteLocalAddress(t *testing.T) {
+	l, err := coapNet.NewListenUDP("udp4", "0.0.0.0:0")
+	require.NoError(t, err)
+	defer l.Close()
+	s := New()
+	defer s.Stop()
+	monitor := &expirationRecordingMonitor{}
+	s.cfg.CreateInactivityMonitor = func() client.InactivityMonitor { return monitor }
+	remote := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 56831}
+	localA := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 2), Port: 5683}
+	localB := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 3), Port: 5683}
+
+	first, created, err := s.getConn(l, remote, localA)
+	require.NoError(t, err)
+	require.True(t, created)
+	second, created, err := s.getConn(l, remote, localB)
+	require.NoError(t, err)
+	require.True(t, created)
+
+	// Both conns would be found expired, but a datagram to the concrete address A
+	// only checks the conn keyed by A: the conn on B keeps serving its exchanges.
+	monitor.close.Store(true)
+	cc, created, err := s.getConn(l, remote, localA)
+	require.NoError(t, err)
+	require.True(t, created)
+	require.NotSame(t, first, cc)
+	require.Error(t, first.Context().Err())
+	require.NoError(t, second.Context().Err())
+}
+
+func TestFindPeerConnPrefersConnOfTheSameInterface(t *testing.T) {
+	l, err := coapNet.NewListenUDP("udp4", "0.0.0.0:0")
+	require.NoError(t, err)
+	defer l.Close()
+	s := New()
+	defer s.Stop()
+	remote := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 56832}
+	wildcard := &net.UDPAddr{Port: 5683}
+
+	first, created, err := s.getConnOn(l, remote, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 2), Port: 5683}, 1, true)
+	require.NoError(t, err)
+	require.True(t, created)
+	second, created, err := s.getConnOn(l, remote, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 3), Port: 5683}, 2, true)
+	require.NoError(t, err)
+	require.True(t, created)
+
+	for _, tc := range []struct {
+		ifIndex int
+		want    *client.Conn
+	}{
+		{ifIndex: 2, want: second},
+		{ifIndex: 1, want: first},
+		{ifIndex: 0, want: first},
+		{ifIndex: 3, want: first},
+	} {
+		cc, isNew, errG := s.getConnOn(l, remote, wildcard, tc.ifIndex, true)
+		require.NoError(t, errG)
+		require.False(t, isNew)
+		require.Same(t, tc.want, cc, "ifIndex %d", tc.ifIndex)
+	}
+
+	// An expired conn of the interface is skipped for an open one of another interface.
+	require.NoError(t, second.Close())
+	cc, created, err := s.getConnOn(l, remote, wildcard, 2, true)
+	require.NoError(t, err)
+	require.False(t, created)
+	require.Same(t, first, cc)
 }
 
 func TestResolvePacketLocalAddrKeepsWildcardForBroadcast(t *testing.T) {
@@ -240,11 +355,16 @@ func TestResolvePacketLocalAddrKeepsWildcardForBroadcast(t *testing.T) {
 	}
 
 	for _, dst := range []net.IP{net.IPv4(127, 255, 255, 255).To4(), net.IPv4(127, 255, 255, 255), net.IPv4bcast} {
-		laddr, errR := s.resolvePacketLocalAddr(l, &coapNet.ControlMessage{Dst: dst})
+		cm := &coapNet.ControlMessage{Dst: dst}
+		laddr, errR := s.resolvePacketLocalAddr(l, cm)
 		require.NoError(t, errR)
 		require.True(t, laddr.IP.IsUnspecified(), dst)
+		require.True(t, cm.IsGroup(), dst)
+		require.Nil(t, cm.ReplySource(), "a reply never comes from %v", dst)
 	}
-	laddr, err := s.resolvePacketLocalAddr(l, &coapNet.ControlMessage{Dst: net.IPv4(127, 0, 0, 2).To4()})
+	cm := &coapNet.ControlMessage{Dst: net.IPv4(127, 0, 0, 2).To4()}
+	laddr, err := s.resolvePacketLocalAddr(l, cm)
 	require.NoError(t, err)
 	require.True(t, laddr.IP.Equal(net.IPv4(127, 0, 0, 2)))
+	require.False(t, cm.IsGroup())
 }

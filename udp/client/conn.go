@@ -2504,14 +2504,12 @@ func (cc *Conn) setControlInformation(cm *coapNet.ControlMessage) {
 	}
 
 	cc.interfaceIndex.Store(int64(cm.GetIfIndex()))
-	if len(cm.Dst) == 0 || cm.Dst.IsMulticast() {
+	src := cm.ReplySource()
+	if src == nil {
 		cc.localAddr.Store(nil)
 		return
 	}
-
-	dst := make(net.IP, len(cm.Dst))
-	copy(dst, cm.Dst)
-	cc.localAddr.Store(&dst)
+	cc.localAddr.Store(&src)
 }
 
 func (cc *Conn) upsertControlInformation(msg *pool.Message) {
@@ -2900,11 +2898,7 @@ func responseControlMessage(request *coapNet.ControlMessage) *coapNet.ControlMes
 	if request == nil {
 		return nil
 	}
-	response := &coapNet.ControlMessage{IfIndex: request.GetIfIndex()}
-	if len(request.Dst) > 0 && !request.Dst.IsMulticast() {
-		response.Src = append(net.IP(nil), request.Dst...)
-	}
-	return response
+	return &coapNet.ControlMessage{IfIndex: request.GetIfIndex(), Src: request.ReplySource()}
 }
 
 func (cc *Conn) recordIncomingOSCOREResponse(mid int32, datagram []byte) {
@@ -2920,7 +2914,7 @@ func (cc *Conn) recordIncomingOSCOREResponse(mid int32, datagram []byte) {
 }
 
 func isQMulticastRequest(req *pool.Message, cm *coapNet.ControlMessage) bool {
-	return req.Code() >= codes.GET && req.Code() < 32 && req.HasOption(message.QBlock2) && cm != nil && cm.Dst.IsMulticast()
+	return req.Code() >= codes.GET && req.Code() < 32 && req.HasOption(message.QBlock2) && cm.IsGroup()
 }
 
 // isQRequestInAckOrReset reports a Q-Block request that is neither CON nor NON.

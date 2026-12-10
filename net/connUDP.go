@@ -37,6 +37,25 @@ type ControlMessage struct {
 	Dst     net.IP // destination address of the packet
 	Src     net.IP // source address of the packet
 	IfIndex int    // interface index, 0 means any interface
+	// Group is set by the receiver when Dst is a broadcast address, which,
+	// like a multicast one, addresses a group of endpoints (RFC 7252 section 8).
+	Group bool
+}
+
+// IsGroup reports whether the packet was sent to a group: to a multicast
+// address, or to a broadcast address that the receiver marked with Group.
+func (c *ControlMessage) IsGroup() bool {
+	return c != nil && (c.Group || c.Dst.IsMulticast())
+}
+
+// ReplySource returns the address a reply to the packet is sent from: its
+// destination, unless that addresses a group, which identifies no endpoint
+// and must not be a source address (RFC 1122 section 3.2.1.3).
+func (c *ControlMessage) ReplySource() net.IP {
+	if c == nil || len(c.Dst) == 0 || c.IsGroup() {
+		return nil
+	}
+	return append(net.IP(nil), c.Dst...)
 }
 
 func (c *ControlMessage) String() string {
@@ -52,6 +71,9 @@ func (c *ControlMessage) String() string {
 	}
 	if c.IfIndex >= 1 {
 		fmt.Fprintf(&sb, "IfIndex: %d, ", c.IfIndex)
+	}
+	if c.Group {
+		sb.WriteString("Group, ")
 	}
 	return sb.String()
 }
