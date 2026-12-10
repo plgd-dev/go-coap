@@ -391,6 +391,7 @@ type Conn struct {
 	qRoutes               map[string]*qBlockRoute
 	qNotificationMIDs     map[int32]qNotificationMID
 	qActiveRoutes         int
+	qRouteSeq             uint64
 	qJobsMu               sync.Mutex
 	qJobs                 map[string]qBlockJob
 	qJobsWake             chan struct{}

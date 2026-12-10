@@ -638,3 +638,32 @@ func TestQBlockBodyWithAnEmptyRequestTagIsCharged(t *testing.T) {
 	require.Greater(t, time.Until(cc.qBodyNotBefore), time.Second,
 		"RFC 9175 allows an empty Request-Tag: its first body is charged")
 }
+
+func TestQBlockBodyReusingARequestTagIsChargedAgain(t *testing.T) {
+	cc := &Conn{session: qContextSession{ctx: context.Background()}}
+	body := func(token string) *pool.Message {
+		msg := pool.NewMessage(context.Background())
+		msg.SetCode(codes.PUT)
+		msg.SetType(message.NonConfirmable)
+		msg.SetToken([]byte(token))
+		msg.SetOptionUint32(message.QBlock1, 8)
+		msg.SetOptionUint32(message.Size1, 1024)
+		require.NoError(t, msg.SetRequestTag([]byte{}))
+		return msg
+	}
+	first, err := cc.OpenQBlockExchange(context.Background(), []byte("first"))
+	require.NoError(t, err)
+	require.NoError(t, cc.qBlockProbeRate(body("first")))
+	require.NoError(t, cc.qBlockProbeRate(body("first")), "a retransmitted NUM0 is not a new body")
+	first.Close()
+
+	second, err := cc.OpenQBlockExchange(context.Background(), []byte("second"))
+	require.NoError(t, err)
+	defer second.Close()
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	msg := body("second")
+	msg.SetContext(canceled)
+	require.ErrorIs(t, cc.qBlockProbeRate(msg), context.Canceled,
+		"a later body that reuses the Request-Tag waits for the probing rate")
+}

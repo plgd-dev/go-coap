@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"net"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -186,6 +187,7 @@ func (cc *Conn) validateQBlockObserveContext(req *pool.Message, securityContext 
 
 type qBlockRoute struct {
 	cc          *Conn
+	id          uint64
 	tokens      map[string]struct{}
 	mu          sync.Mutex
 	closed      bool
@@ -374,8 +376,9 @@ func (cc *Conn) OpenQBlockExchange(ctx context.Context, token message.Token) (bl
 	if !reserveQBlockToken() {
 		return nil, errors.New("Q-Block token capacity exhausted")
 	}
+	cc.qRouteSeq++
 	route := &qBlockRoute{
-		cc: cc, contextDone: ctx.Done(), tokens: map[string]struct{}{key: {}},
+		cc: cc, id: cc.qRouteSeq, contextDone: ctx.Done(), tokens: map[string]struct{}{key: {}},
 		messages: make(chan *pool.Message, max(32, 2*cc.qParameters.MaxPayloads)), done: make(chan struct{}),
 	}
 	route.stopContext = context.AfterFunc(ctx, func() { route.closeWithError(ctx.Err()) })
@@ -814,6 +817,9 @@ func (cc *Conn) qBlockProbeRate(msg *pool.Message) error {
 	if err != nil || !charge {
 		return err
 	}
+	if !control {
+		bodyTag = cc.qBlockBodyIdentity(msg.Token(), bodyTag)
+	}
 	for {
 		deadline, wake := cc.qBlockRateDeadline(control, bodyTag, size)
 		if deadline.IsZero() {
@@ -849,6 +855,20 @@ func isQBlockRecoveryControl(msg *pool.Message) bool {
 	}
 	size, err := msg.BodySize()
 	return err != nil || size == 0
+}
+
+// qBlockBodyIdentity identifies the body that a Q-Block1 payload belongs to.
+// Every body is sent over its own exchange, whose route holds the tokens of
+// all its payloads, so a retransmitted first payload is not charged again but
+// a later body is, even when it reuses the Request-Tag (RFC 9175 Section 3.4).
+func (cc *Conn) qBlockBodyIdentity(token message.Token, tag string) string {
+	cc.qRoutesMu.Lock()
+	route := cc.qRoutes[string(token)]
+	cc.qRoutesMu.Unlock()
+	if route == nil {
+		return "tag:" + tag
+	}
+	return "route:" + strconv.FormatUint(route.id, 10)
 }
 
 func qBlockRateIdentity(msg *pool.Message) (bool, string, int64, bool, error) {
