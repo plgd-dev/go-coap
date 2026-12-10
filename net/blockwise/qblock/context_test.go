@@ -3,6 +3,7 @@ package qblock
 import (
 	"bytes"
 	"context"
+	"net"
 	"testing"
 	"time"
 
@@ -135,16 +136,19 @@ func TestQBlockDeregistrationReceiveStopsWhenRequestIsCanceled(t *testing.T) {
 	require.Equal(t, 1, receives)
 }
 
-// TestQBlockResponseToReturnsNoResponseOfClosedExchange checks that an
-// exchange closed without an error, which returns no response, ends the
-// receive without testing that response for a late notification.
-func TestQBlockResponseToReturnsNoResponseOfClosedExchange(t *testing.T) {
+// TestQBlockResponseOfClosedExchangeIsAnError checks that an exchange
+// returning no response and no error, as a closed one may, ends the receive
+// with net.ErrClosed instead of a nil response its callers would read.
+func TestQBlockResponseOfClosedExchangeIsAnError(t *testing.T) {
 	request := pool.NewMessage(context.Background())
 	request.SetToken(message.Token("observe"))
 	request.SetObserve(1)
 	exchange := &contextExchange{receive: func(context.Context) *pool.Message { return nil }}
-	response, err := receiveQBlockResponseTo(request, exchange, time.Now().Add(time.Minute),
+	response, err := receiveQBlockResponse(request.Context(), exchange, time.Now().Add(time.Minute))
+	require.ErrorIs(t, err, net.ErrClosed)
+	require.Nil(t, response)
+	response, err = receiveQBlockResponseTo(request, exchange, time.Now().Add(time.Minute),
 		func(*pool.Message) {}, isLateNotificationTo(request))
-	require.NoError(t, err)
+	require.ErrorIs(t, err, net.ErrClosed)
 	require.Nil(t, response)
 }
