@@ -268,6 +268,19 @@ func TestBroadcastAddrsRefresh(t *testing.T) {
 	require.True(t, b.isBroadcast(bcast))
 	require.Equal(t, 2, reads, "a failed read is not retried before the interval")
 
+	// A failed first read does not replace the snapshot of a concurrent one that succeeded.
+	b = newBroadcastAddrs()
+	b.interfaceAddrs = func() ([]net.Addr, error) {
+		// The concurrent first read succeeds while this one is failing.
+		b.snapshot.Store(&broadcastAddrsSnapshot{
+			addrs:     map[[net.IPv4len]byte]struct{}{[net.IPv4len]byte(bcast.To4()): {}},
+			refreshed: time.Now(),
+		})
+		return nil, readErr
+	}
+	require.True(t, b.isBroadcast(bcast))
+	require.True(t, b.isBroadcast(bcast))
+
 	// Without any snapshot, a failed read classifies nothing but the limited broadcast address.
 	b = newBroadcastAddrs()
 	b.interfaceAddrs = func() ([]net.Addr, error) { return nil, readErr }
@@ -367,4 +380,20 @@ func TestResolvePacketLocalAddrKeepsWildcardForBroadcast(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, laddr.IP.Equal(net.IPv4(127, 0, 0, 2)))
 	require.False(t, cm.IsGroup())
+}
+
+func TestResetControlMessageLeavesFromTheConnAddress(t *testing.T) {
+	session := &Session{localIP: net.IPv4(127, 0, 0, 2).To4()}
+	group := &coapNet.ControlMessage{Dst: net.IPv4(127, 255, 255, 255).To4(), IfIndex: 4, Group: true}
+	rst := session.withLocalIP(resetControlMessage(group))
+	require.True(t, rst.Src.Equal(net.IPv4(127, 0, 0, 2)), "an RST to a group datagram leaves from the conn address")
+	require.Equal(t, 4, rst.IfIndex)
+
+	unicast := &coapNet.ControlMessage{Dst: net.IPv4(127, 0, 0, 3).To4(), IfIndex: 4}
+	rst = session.withLocalIP(resetControlMessage(unicast))
+	require.True(t, rst.Src.Equal(net.IPv4(127, 0, 0, 3)))
+
+	require.Nil(t, (&Session{}).withLocalIP(resetControlMessage(nil)))
+	rst = (&Session{}).withLocalIP(resetControlMessage(group))
+	require.Nil(t, rst.Src, "the system chooses the source of an RST to a group datagram")
 }

@@ -59,15 +59,22 @@ func (b *broadcastAddrs) current() map[[net.IPv4len]byte]struct{} {
 	// Without a snapshot every caller reads the interfaces, so the first datagrams are never
 	// classified against an empty set; that happens once.
 	addrs, err := b.read()
-	if err != nil {
-		if snap != nil {
-			addrs = snap.addrs
-		} else {
-			addrs = map[[net.IPv4len]byte]struct{}{}
+	next := &broadcastAddrsSnapshot{addrs: addrs, refreshed: now}
+	switch {
+	case err == nil:
+		b.snapshot.Store(next)
+	case snap != nil:
+		next.addrs = snap.addrs
+		b.snapshot.Store(next)
+	default:
+		// A failed first read never replaces the snapshot of a concurrent
+		// first read that succeeded.
+		next.addrs = map[[net.IPv4len]byte]struct{}{}
+		if !b.snapshot.CompareAndSwap(nil, next) {
+			return b.snapshot.Load().addrs
 		}
 	}
-	b.snapshot.Store(&broadcastAddrsSnapshot{addrs: addrs, refreshed: now})
-	return addrs
+	return next.addrs
 }
 
 func (b *broadcastAddrs) read() (map[[net.IPv4len]byte]struct{}, error) {

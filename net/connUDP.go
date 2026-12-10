@@ -39,6 +39,8 @@ type ControlMessage struct {
 	IfIndex int    // interface index, 0 means any interface
 	// Group is set by the receiver when Dst is a broadcast address, which,
 	// like a multicast one, addresses a group of endpoints (RFC 7252 section 8).
+	// The udp/server package sets it; UDPConn.ReadWithOptions does not, as it
+	// does not know the broadcast addresses of the local networks.
 	Group bool
 }
 

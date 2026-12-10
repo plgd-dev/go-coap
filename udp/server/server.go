@@ -240,11 +240,12 @@ func (s *Server) maybeRejectMalformedConfirmable(l *coapNet.UDPConn, cc *client.
 	ctx, cancel := writecontext.New(context.Background(), s.ctx, s.cfg.WriteTimeout)
 	defer cancel()
 	writeOpts := []coapNet.UDPWriteOption{coapNet.WithContext(ctx), coapNet.WithRemoteAddr(raddr)}
-	if cm != nil {
-		writeOpts = append(writeOpts, coapNet.WithControlMessage(&coapNet.ControlMessage{
-			IfIndex: cm.GetIfIndex(),
-			Src:     cm.ReplySource(),
-		}))
+	rstCM := resetControlMessage(cm)
+	if session, ok := cc.Session().(*Session); ok {
+		rstCM = session.withLocalIP(rstCM)
+	}
+	if rstCM != nil {
+		writeOpts = append(writeOpts, coapNet.WithControlMessage(rstCM))
 	}
 	if err := l.WriteWithOptions(resetDatagram, writeOpts...); err != nil {
 		s.cfg.Errors(fmt.Errorf("%v: cannot send reset for malformed confirmable packet: %w", cc.RemoteAddr(), err))

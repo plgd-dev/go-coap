@@ -2913,6 +2913,11 @@ func (cc *Conn) recordIncomingOSCOREResponse(mid int32, datagram []byte) {
 	cc.oscoreMu.Unlock()
 }
 
+// isQMulticastRequest reports a request with Q-Block2 sent to a group, which
+// RFC 9177 section 4.8 requires to ignore for a multicast group. A request
+// sent to a broadcast address is treated the same: it reaches a group of
+// servers as well, and RFC 7252 section 8 carries multicast requests over
+// IPv4 broadcast too.
 func isQMulticastRequest(req *pool.Message, cm *coapNet.ControlMessage) bool {
 	return req.Code() >= codes.GET && req.Code() < 32 && req.HasOption(message.QBlock2) && cm.IsGroup()
 }

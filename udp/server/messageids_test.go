@@ -667,8 +667,10 @@ func TestIncomingMessageIDsDoNotAdvanceSharedSequence(t *testing.T) {
 				require.NoError(t, err)
 				defer listener.Close()
 				remote := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 12345}
+				// The second conn answers from its local address, so it must be
+				// one the host has: macOS assigns only 127.0.0.1 to loopback.
 				local1 := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5683}
-				local2 := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 2), Port: 5683}
+				local2 := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5684}
 				_, err = s.messageIDs.acquire(remote.String(), func() uint32 { return seed }, time.Now())
 				require.NoError(t, err)
 				require.NoError(t, s.messageIDs.release(remote.String(), time.Now()))
