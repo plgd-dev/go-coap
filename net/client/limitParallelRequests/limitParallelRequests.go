@@ -121,7 +121,8 @@ func asciiToLower(value []byte) []byte {
 }
 
 // parseIPHost returns the IP address of a host that is an IPv4 address or an
-// IP-literal in brackets (RFC 3986 §3.2.2).
+// IP-literal in brackets (RFC 3986 §3.2.2). The zone of an IPv6 address
+// (RFC 6874) is kept as it is: it names an interface, and its case matters.
 func parseIPHost(host string) (netip.Addr, bool) {
 	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
 		host = host[1 : len(host)-1]
@@ -129,8 +130,11 @@ func parseIPHost(host string) (netip.Addr, bool) {
 		return netip.Addr{}, false
 	}
 	addr, err := netip.ParseAddr(host)
-	if err != nil || addr.Zone() != "" {
+	if err != nil {
 		return netip.Addr{}, false
+	}
+	if addr.Zone() != "" {
+		return addr, true
 	}
 	return addr.Unmap(), true
 }
@@ -159,10 +163,13 @@ var defaultSchemePorts = map[string]string{
 // the scheme and host in lower case, an IP host in the form of RFC 5952,
 // the port without leading zeros and omitted when it is the default port of
 // the scheme, the percent-encodings of the path in upper case and "/" for an
-// empty path. The query is dropped, as Uri-Query is, so the limit counts
+// empty path. A path with characters that a URI does not allow, such as
+// non-ASCII ones, gets the key of its percent-encoded form. The query is
+// dropped, as Uri-Query is, so the limit counts
 // requests by the resource path; a fragment is dropped as well, because an
 // absolute-URI has none (RFC 7252 §5.10.2). A value that is not an absolute
-// URI is only stripped of its query and fragment.
+// URI, or one with an IPvFuture host that url.Parse rejects, is only stripped
+// of its query and fragment.
 //
 // The normalization is not complete, so a request can still get another key
 // than an equivalent one: percent-encoded unreserved characters and dot
@@ -187,13 +194,17 @@ func canonicalProxyURI(value []byte) []byte {
 	}
 	host := u.Hostname()
 	if addr, err := netip.ParseAddr(host); err == nil {
-		host = addr.Unmap().String()
+		if addr.Zone() == "" {
+			// An IPv4-mapped address with a zone stays an IPv6 address.
+			addr = addr.Unmap()
+		}
+		host = addr.String()
+		if addr.Is6() {
+			// An IPv6 address, with its zone if any (RFC 6874).
+			host = "[" + strings.ReplaceAll(host, "%", "%25") + "]"
+		}
 	} else {
 		host = strings.ToLower(host)
-	}
-	if strings.Contains(host, ":") {
-		// An IPv6 address, with its zone if any (RFC 6874).
-		host = "[" + strings.ReplaceAll(host, "%", "%25") + "]"
 	}
 	if port != "" {
 		host += ":" + port
