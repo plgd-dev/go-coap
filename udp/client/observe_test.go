@@ -16,6 +16,7 @@ import (
 	"github.com/plgd-dev/go-coap/v3/net/blockwise"
 	"github.com/plgd-dev/go-coap/v3/net/responsewriter"
 	"github.com/plgd-dev/go-coap/v3/options"
+	coapErrors "github.com/plgd-dev/go-coap/v3/pkg/errors"
 	"github.com/plgd-dev/go-coap/v3/udp"
 	"github.com/plgd-dev/go-coap/v3/udp/client"
 	"github.com/stretchr/testify/assert"
@@ -866,4 +867,109 @@ func testConnDeregistrationAcceptsPiggybackedResponseWithObserve(t *testing.T, r
 	body, err := resp.ReadBody()
 	require.NoError(t, err)
 	require.Equal(t, responseBody, body)
+}
+
+// TestConnDeregistrationWithTakenTokenKeepsTheOneInFlight checks that a
+// deregistration that fails because its token is taken does not end the
+// tracking of the deregistration in flight with that token.
+func TestConnDeregistrationWithTakenTokenKeepsTheOneInFlight(t *testing.T) {
+	l, err := coapNet.NewListenUDP("udp", "")
+	require.NoError(t, err)
+	defer func() {
+		errC := l.Close()
+		require.NoError(t, errC)
+	}()
+	var wg sync.WaitGroup
+	defer wg.Wait()
+
+	received := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseServer := func() { releaseOnce.Do(func() { close(release) }) }
+	errs := make(chan error, 1)
+	s := udp.NewServer(options.WithHandlerFunc(func(w *responsewriter.ResponseWriter[*client.Conn], r *pool.Message) {
+		close(received)
+		<-release
+		notification := w.Conn().AcquireMessage(r.Context())
+		defer w.Conn().ReleaseMessage(notification)
+		notification.SetCode(codes.Content)
+		notification.SetType(message.NonConfirmable)
+		notification.SetToken(r.Token())
+		notification.SetObserve(3)
+		notification.SetContentFormat(message.TextPlain)
+		notification.SetBody(bytes.NewReader([]byte("late")))
+		errW := w.Conn().WriteMessage(notification)
+		if errW == nil {
+			errW = w.SetResponse(codes.Content, message.TextPlain, bytes.NewReader([]byte("deregistered")))
+		}
+		errs <- errW
+	}))
+	defer s.Stop()
+	defer releaseServer()
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		errS := s.Serve(l)
+		assert.NoError(t, errS)
+	}()
+
+	// Without block-wise transfer, the second request reaches the token
+	// handler map of the connection.
+	// The parallel request limits would make the second request wait for
+	// the first.
+	cc, err := udp.Dial(l.LocalAddr().String(), options.WithBlockwise(false, blockwise.SZX1024, time.Second),
+		options.WithLimitClientParallelRequest(2), options.WithLimitClientEndpointParallelRequest(2))
+	require.NoError(t, err)
+	defer func() {
+		errC := cc.Close()
+		require.NoError(t, errC)
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second*10)
+	defer cancel()
+	newDeregistration := func() *pool.Message {
+		req, errR := cc.NewGetRequest(ctx, testObservePath)
+		require.NoError(t, errR)
+		req.SetToken([]byte("observe"))
+		req.SetObserve(1)
+		return req
+	}
+	first := newDeregistration()
+	type result struct {
+		body []byte
+		err  error
+	}
+	results := make(chan result, 1)
+	go func() {
+		defer cc.ReleaseMessage(first)
+		resp, errD := cc.Do(first)
+		if errD != nil {
+			results <- result{err: errD}
+			return
+		}
+		defer cc.ReleaseMessage(resp)
+		body, errD := resp.ReadBody()
+		results <- result{body: body, err: errD}
+	}()
+	select {
+	case <-received:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+
+	second := newDeregistration()
+	defer cc.ReleaseMessage(second)
+	_, err = cc.Do(second)
+	require.ErrorIs(t, err, coapErrors.ErrKeyAlreadyExists)
+
+	releaseServer()
+	require.NoError(t, <-errs)
+	select {
+	case got := <-results:
+		require.NoError(t, got.err)
+		require.Equal(t, []byte("deregistered"), got.body)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
 }

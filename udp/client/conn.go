@@ -784,9 +784,11 @@ func (cc *Conn) doInternal(req *pool.Message) (_ *pool.Message, err error) {
 	// A deregistration is recorded with the type and message ID writeMessage
 	// would set, before its response handler is registered and until that
 	// handler is removed (see deregistration.LoadResponseHandler).
-	req.UpsertType(message.Confirmable)
-	cc.upsertMessageID(req)
-	defer cc.deregistrations.Start(req)()
+	if deregistration.IsRequest(req) {
+		req.UpsertType(message.Confirmable)
+		cc.upsertMessageID(req)
+		defer cc.deregistrations.Start(req)()
+	}
 	respChan, removeHandler, err := client.RegisterRequestHandler(req.Token(), cc.tokenHandlerContainer, &cc.tokenlessHandler)
 	if err != nil {
 		return nil, err
