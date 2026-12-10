@@ -369,3 +369,37 @@ func TestQBlock2SingleBlockResponseRejectsAnInvalidResponse(t *testing.T) {
 		})
 	}
 }
+
+func TestQBlock2RejectedSingleBlockResponseKeepsRetainedTransfer(t *testing.T) {
+	type control = struct {
+		num  int64
+		more bool
+	}
+	cc := &qTestTransport{testClient: newTestClient(), jobs: make(map[string]qBlockTestJob)}
+	engine := New(cc, func(error) {})
+	defer engine.CloseQBlockTransfers()
+	body := bytes.Repeat([]byte("o"), 40)
+	respond := func(w *responsewriter.ResponseWriter[*qTestTransport]) {
+		require.NoError(t, w.SetResponse(codes.Content, message.AppOctets, bytes.NewReader(body)))
+	}
+	large := runSingleBlockExchange(t, cc, engine, qTestRequest(t, "token-a", control{num: 0, more: true}), respond)
+	defer large.release(cc)
+
+	// The request asks for block 1 too, which a one-block body does not have:
+	// the newer representation is not sent, so it supersedes nothing.
+	body = []byte("new")
+	request := qTestRequest(t, "token-b", control{num: 0, more: true}, control{num: 1, more: false})
+	defer cc.ReleaseMessage(request)
+	writer := responsewriter.New(cc.AcquireMessage(request.Context()), cc)
+	defer cc.ReleaseMessage(writer.Message())
+	err := engine.handleQBlock2(writer, request, SZX16, nil,
+		func(w *responsewriter.ResponseWriter[*qTestTransport], _ *pool.Message) { respond(w) })
+	require.ErrorIs(t, err, ErrInvalidOptionBlock2)
+
+	recovery := runSingleBlockExchange(t, cc, engine, qTestRequest(t, "token-c", control{num: 1, more: false}), respond)
+	defer recovery.release(cc)
+	require.Zero(t, recovery.calls)
+	got, err := recovery.response.ReadBody()
+	require.NoError(t, err)
+	require.Equal(t, bytes.Repeat([]byte("o"), 16), got)
+}

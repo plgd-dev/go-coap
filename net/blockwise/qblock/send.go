@@ -76,7 +76,7 @@ func (b *Engine[C]) handleQBlock2(
 	if err != nil {
 		return err
 	}
-	response, err := b.loadQ2Response(w, request, q2ResponseLoadContext{
+	response, single, err := b.loadQ2Response(w, request, q2ResponseLoadContext{
 		remote: remoteAddr, key: key, identity: identity, szx: szx, num: num,
 	}, next)
 	if err != nil {
@@ -91,6 +91,10 @@ func (b *Engine[C]) handleQBlock2(
 	if err != nil || !validQ2First(nums, num) {
 		b.cc.ReleaseMessage(response)
 		return ErrInvalidOptionBlock2
+	}
+	if single {
+		// Only a newer representation that is sent supersedes retained ones.
+		b.supersedeQ2Responses(identity)
 	}
 	if request.Type() == message.NonConfirmable {
 		handled, prepareErr := b.prepareQ2NonSend(request, key, szx, nums, count, wholeBody)
@@ -268,46 +272,43 @@ func (b *Engine[C]) removeQ2SenderLocked(key string) {
 
 func (b *Engine[C]) loadQ2Response(w *responsewriter.ResponseWriter[C], request *pool.Message,
 	ctx q2ResponseLoadContext, next func(*responsewriter.ResponseWriter[C], *pool.Message),
-) (*pool.Message, error) {
+) (*pool.Message, bool, error) {
 	response, err := b.buildQBlock2Response(request.Context(), ctx.key, request.Token(), ctx.szx, ctx.num)
 	if !errors.Is(err, errQBlock2ResponseNotFound) {
-		return response, err
+		return response, false, err
 	}
 	if ctx.num != 0 {
-		return nil, ErrQBlockInvalidNUM
+		return nil, false, ErrQBlockInvalidNUM
 	}
 	handlerRequest := b.cloneMessage(request)
 	defer b.releaseUnlessHijacked(handlerRequest, handlerRequest.Generation())
 	if request.Body() != nil {
 		if copyErr := copyRequestBody(request, handlerRequest); copyErr != nil {
-			return nil, copyErr
+			return nil, false, copyErr
 		}
 	}
 	next(w, handlerRequest)
 	if w.Message().Code() < codes.Created {
-		return w.Message(), nil
+		return w.Message(), false, nil
 	}
 	if w.Message().Body() == nil {
 		w.Message().SetBody(bytes.NewReader(nil))
 	}
 	response, single, err := b.singleQBlock2Response(request, w.Message(), ctx.szx)
-	if err != nil {
-		return nil, err
-	}
-	if single {
-		b.supersedeQ2Responses(ctx.identity)
-		return response, nil
+	if err != nil || single {
+		return response, single, err
 	}
 	if cacheErr := b.cacheQBlock2ResponseForRequest(request.Context(), ctx.key, ctx.identity,
 		w.Message(), request.Type(), request.MessageID()); cacheErr != nil {
-		return nil, cacheErr
+		return nil, false, cacheErr
 	}
 	if observe, observeErr := request.Observe(); observeErr == nil && observe == 0 && w.Message().HasOption(message.Observe) {
 		if registerErr := b.registerQObservation(request, ctx.remote, ctx.szx); registerErr != nil {
-			return nil, registerErr
+			return nil, false, registerErr
 		}
 	}
-	return b.buildQBlock2Response(request.Context(), ctx.key, request.Token(), ctx.szx, ctx.num)
+	response, err = b.buildQBlock2Response(request.Context(), ctx.key, request.Token(), ctx.szx, ctx.num)
+	return response, false, err
 }
 
 // supersedeQ2Responses keeps the retained transfers of identity from answering
