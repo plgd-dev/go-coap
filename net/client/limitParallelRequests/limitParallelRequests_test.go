@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"math"
+	"net"
+	"net/netip"
 	"sync"
 	"testing"
 	"time"
@@ -272,13 +274,33 @@ func TestEndpointKeyCanonicalization(t *testing.T) {
 		return message.Option{ID: message.URIPort, Value: value}
 	}
 	path := opt(message.URIPath, "x")
+	coaps := netip.MustParseAddrPort("192.0.2.1:5684")
+	ipv6 := netip.MustParseAddrPort("[2001:db8::1]:5683")
 	tests := []struct {
-		name   string
-		first  message.Options
-		second message.Options
-		equal  bool
+		name       string
+		first      message.Options
+		second     message.Options
+		dst        netip.AddrPort
+		unknownDst bool
+		equal      bool
 	}{
-		{name: "absent port equals default port 5683", first: message.Options{path}, second: message.Options{port(0x16, 0x33), path}, equal: true},
+		{name: "absent port equals destination port 5683", first: message.Options{path}, second: message.Options{port(0x16, 0x33), path}, equal: true},
+		{name: "absent port equals destination port 5684", first: message.Options{path}, second: message.Options{port(0x16, 0x34), path}, dst: coaps, equal: true},
+		{name: "absent port differs from 5683 on destination port 5684", first: message.Options{path}, second: message.Options{port(0x16, 0x33), path}, dst: coaps},
+		{name: "absent port differs from 5683 on unknown destination", first: message.Options{path}, second: message.Options{port(0x16, 0x33), path}, unknownDst: true},
+		{name: "absent host equals destination IPv4 address", first: message.Options{path}, second: message.Options{opt(message.URIHost, "192.0.2.1"), path}, equal: true},
+		{name: "absent host equals destination IP-literal", first: message.Options{path}, second: message.Options{opt(message.URIHost, "[2001:DB8:0::1]"), path}, dst: ipv6, equal: true},
+		{name: "absent host differs from another IP address", first: message.Options{path}, second: message.Options{opt(message.URIHost, "192.0.2.2"), path}},
+		{name: "absent host differs from destination on unknown destination", first: message.Options{path}, second: message.Options{opt(message.URIHost, "192.0.2.1"), path}, unknownDst: true},
+		{name: "IP-literal in RFC 5952 form", first: message.Options{opt(message.URIHost, "[fe80:0::1]")}, second: message.Options{opt(message.URIHost, "[FE80::1]")}, equal: true},
+		{name: "Proxy-Uri scheme and host case-insensitive", first: message.Options{opt(message.ProxyURI, "COAP://Example.COM/p")}, second: message.Options{opt(message.ProxyURI, "coap://example.com/p")}, equal: true},
+		{name: "Proxy-Uri coap default port", first: message.Options{opt(message.ProxyURI, "coap://h:5683/p")}, second: message.Options{opt(message.ProxyURI, "coap://h/p")}, equal: true},
+		{name: "Proxy-Uri coaps default port", first: message.Options{opt(message.ProxyURI, "coaps://h:5684/p")}, second: message.Options{opt(message.ProxyURI, "coaps://h/p")}, equal: true},
+		{name: "Proxy-Uri coaps with port 5683", first: message.Options{opt(message.ProxyURI, "coaps://h:5683/p")}, second: message.Options{opt(message.ProxyURI, "coaps://h/p")}},
+		{name: "Proxy-Uri empty path", first: message.Options{opt(message.ProxyURI, "coap://h")}, second: message.Options{opt(message.ProxyURI, "coap://h/")}, equal: true},
+		{name: "Proxy-Uri path case-sensitive", first: message.Options{opt(message.ProxyURI, "coap://h/P")}, second: message.Options{opt(message.ProxyURI, "coap://h/p")}},
+		{name: "Proxy-Uri IP-literal port", first: message.Options{opt(message.ProxyURI, "coap://[fe80::1]:5684/p")}, second: message.Options{opt(message.ProxyURI, "coap://[fe80::1:5684]/p")}},
+		{name: "Proxy-Uri IP-literal", first: message.Options{opt(message.ProxyURI, "coap://[FE80:0::1]:5683/p")}, second: message.Options{opt(message.ProxyURI, "coap://[fe80::1]/p")}, equal: true},
 		{name: "3-byte default port differs from absent port", first: message.Options{path}, second: message.Options{port(0x00, 0x16, 0x33), path}},
 		{name: "port with leading zero", first: message.Options{port(0x50), path}, second: message.Options{port(0x00, 0x50), path}, equal: true},
 		{name: "port 5683 differs from 5684", first: message.Options{port(0x16, 0x33), path}, second: message.Options{port(0x16, 0x34), path}},
@@ -297,7 +319,7 @@ func TestEndpointKeyCanonicalization(t *testing.T) {
 		{name: "host case-insensitive", first: message.Options{opt(message.URIHost, "Example.COM"), path}, second: message.Options{opt(message.URIHost, "example.com"), path}, equal: true},
 		{name: "host IP literal", first: message.Options{opt(message.URIHost, "[FE80::1]")}, second: message.Options{opt(message.URIHost, "[fe80::1]")}, equal: true},
 		{name: "different hosts", first: message.Options{opt(message.URIHost, "example.com")}, second: message.Options{opt(message.URIHost, "example.org")}},
-		{name: "host non-ASCII bytes kept", first: message.Options{opt(message.URIHost, "\u00c4.example")}, second: message.Options{opt(message.URIHost, "\u00e4.example")}},
+		{name: "host non-ASCII letters are not case-folded", first: message.Options{opt(message.URIHost, "\u00c4.example")}, second: message.Options{opt(message.URIHost, "\u00e4.example")}},
 		{name: "path case-sensitive", first: message.Options{opt(message.URIPath, "X")}, second: message.Options{opt(message.URIPath, "x")}},
 		{name: "Uri-Query ignored", first: message.Options{path, opt(message.URIQuery, "a=1")}, second: message.Options{path, opt(message.URIQuery, "b=2")}, equal: true},
 		{name: "Proxy-Uri query ignored", first: message.Options{opt(message.ProxyURI, "coap://h/p?a=1")}, second: message.Options{opt(message.ProxyURI, "coap://h/p?b=2")}, equal: true},
@@ -312,8 +334,15 @@ func TestEndpointKeyCanonicalization(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			first := endpointKey(tt.first)
-			second := endpointKey(tt.second)
+			dst := netip.MustParseAddrPort("192.0.2.1:5683")
+			if tt.dst.IsValid() {
+				dst = tt.dst
+			}
+			if tt.unknownDst {
+				dst = netip.AddrPort{}
+			}
+			first := endpointKey(tt.first, dst)
+			second := endpointKey(tt.second, dst)
 			if tt.equal {
 				require.Equal(t, first, second)
 				return
@@ -325,14 +354,16 @@ func TestEndpointKeyCanonicalization(t *testing.T) {
 
 func TestEndpointKeyInvalidPortNeverCollidesWithValidPort(t *testing.T) {
 	path := message.Option{ID: message.URIPath, Value: []byte("x")}
-	validKeys := map[string]uint32{endpointKey(message.Options{path}): defaultCoAPPort}
+	const dstPort = 5683
+	dst := netip.AddrPortFrom(netip.MustParseAddr("192.0.2.1"), dstPort)
+	validKeys := map[string]uint32{endpointKey(message.Options{path}, dst): dstPort}
 	for p := uint32(0); p <= math.MaxUint16; p++ {
 		buf := make([]byte, 4)
 		n, err := message.EncodeUint32(buf, p)
 		require.NoError(t, err)
-		key := endpointKey(message.Options{{ID: message.URIPort, Value: buf[:n]}, path})
+		key := endpointKey(message.Options{{ID: message.URIPort, Value: buf[:n]}, path}, dst)
 		if prev, ok := validKeys[key]; ok {
-			require.Equal(t, uint32(defaultCoAPPort), p, "ports %d and %d share key", prev, p)
+			require.Equal(t, uint32(dstPort), p, "ports %d and %d share key", prev, p)
 			continue
 		}
 		validKeys[key] = p
@@ -350,7 +381,7 @@ func TestEndpointKeyInvalidPortNeverCollidesWithValidPort(t *testing.T) {
 	}
 	invalidKeys := make(map[string]struct{}, len(invalidPorts))
 	for _, raw := range invalidPorts {
-		key := endpointKey(message.Options{{ID: message.URIPort, Value: raw}, path})
+		key := endpointKey(message.Options{{ID: message.URIPort, Value: raw}, path}, dst)
 		_, ok := validKeys[key]
 		require.False(t, ok, "invalid port %x collides with a valid port", raw)
 		_, ok = invalidKeys[key]
@@ -371,8 +402,12 @@ func TestLimitParallelRequestsEquivalentEndpointsShareEndpointLimit(t *testing.T
 			second: []message.Option{{ID: message.URIPort, Value: []byte{0x00, 0x50}}},
 		},
 		{
-			name:   "absent URI port and default port",
+			name:   "absent URI port and destination port",
 			second: []message.Option{{ID: message.URIPort, Value: []byte{0x16, 0x33}}},
+		},
+		{
+			name:   "absent URI host and destination IP address",
+			second: []message.Option{{ID: message.URIHost, Value: []byte("192.0.2.1")}},
 		},
 		{
 			name:   "URI host case",
@@ -401,8 +436,6 @@ func testEquivalentEndpointsShareEndpointLimit(t *testing.T, firstOpts, secondOp
 
 	first := newRequest(firstOpts, 1)
 	second := newRequest(secondOpts, 2)
-	require.Equal(t, endpointKey(first.Options()), endpointKey(second.Options()))
-
 	releaseFirst := make(chan struct{})
 	var releaseOnce sync.Once
 	release := func() { releaseOnce.Do(func() { close(releaseFirst) }) }
@@ -414,7 +447,10 @@ func testEquivalentEndpointsShareEndpointLimit(t *testing.T, firstOpts, secondOp
 		}
 		return nil, errors.New("request completed")
 	}
-	c := New(2, 1, do, (&mockClient{}).doObserve)
+	c := New(2, 1, do, (&mockClient{}).doObserve, WithDestination(func() net.Addr {
+		return &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 5683}
+	}))
+	require.Equal(t, c.endpointKey(first.Options()), c.endpointKey(second.Options()))
 	var wg sync.WaitGroup
 	run := func(req *pool.Message) {
 		wg.Add(1)
