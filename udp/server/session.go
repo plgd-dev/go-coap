@@ -217,8 +217,6 @@ func (s *Session) WriteMulticastMessage(req *pool.Message, address *net.UDPAddr,
 	return writeErr
 }
 
-// rejectMalformedConfirmable replies with RST to a malformed confirmable message
-// whose header could be parsed (RFC 7252 section 4.2). Unknown versions are silently ignored (section 3).
 // resetControlMessage returns the control message of an RST answering a
 // datagram received with cm: it leaves on the interface the datagram arrived
 // on and, for a datagram sent to a group, not from the group address. withLocalIP
@@ -230,6 +228,8 @@ func resetControlMessage(cm *coapNet.ControlMessage) *coapNet.ControlMessage {
 	return &coapNet.ControlMessage{IfIndex: cm.GetIfIndex(), Src: cm.ReplySource()}
 }
 
+// rejectMalformedConfirmable replies with RST to a malformed confirmable message
+// whose header could be parsed (RFC 7252 section 4.2). Unknown versions are silently ignored (section 3).
 func (s *Session) rejectMalformedConfirmable(cm *coapNet.ControlMessage, malformedErr *client.MalformedMessageError) {
 	if malformedErr.InvalidVersion {
 		return
