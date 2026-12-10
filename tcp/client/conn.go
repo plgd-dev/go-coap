@@ -804,7 +804,9 @@ func (cc *Conn) AsyncPing(receivedPong func()) (func(), error) {
 	if err != nil {
 		return nil, fmt.Errorf("cannot get token: %w", err)
 	}
-	ctx, cancel := cc.Context(), context.CancelFunc(func() {})
+	ctx, cancel := cc.Context(), context.CancelFunc(func() {
+		// Nothing to cancel: WriteTimeout already bounds the write.
+	})
 	if cc.session.writeTimeout <= 0 {
 		ctx, cancel = context.WithTimeout(ctx, pingWriteTimeout)
 	}
