@@ -85,9 +85,10 @@ type Observation = interface {
 	// other options of the registration are kept. The request carries the
 	// ETag of the last notification unless opts sets one. Until a response
 	// without Observe arrives, a response with Observe on the token is taken
-	// for a late notification, except a piggybacked one over UDP and DTLS: so
-	// pass a ctx with a deadline, or Cancel can wait for a server that keeps
-	// Observe in its response.
+	// for a late notification, except a piggybacked one over UDP and DTLS. A
+	// separate response with Observe, or one over TCP, is not accepted: pass a
+	// ctx with a deadline, or Cancel can wait for a server that keeps Observe
+	// in its response.
 	Cancel(ctx context.Context, opts ...message.Option) error
 	Canceled() bool
 }

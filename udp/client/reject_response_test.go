@@ -563,3 +563,39 @@ func TestMatchedMIDResponseCarriesMatchResultToRequestHandler(t *testing.T) {
 	response.Reset()
 	require.False(t, response.MatchedByMessageID(), "reused messages must not retain MID match state")
 }
+
+func TestMatchedMIDResponseMustCarryTokenOfRequest(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		token   []byte
+		matched bool
+	}{
+		{name: "token of the request", token: []byte("observe"), matched: true},
+		{name: "empty acknowledgement", matched: true},
+		{name: "another token", token: []byte("other")},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			session := newRecordingSession()
+			cfg := DefaultConfig
+			cc := NewConnWithOpts(session, &cfg)
+			defer func() { require.NoError(t, cc.Close()) }()
+
+			const mid = int32(0x789a)
+			request := cc.AcquireMessage(context.Background())
+			request.SetToken([]byte("observe"))
+			element := &midElement{handler: func(*responsewriter.ResponseWriter[*Conn], *pool.Message) {}}
+			element.private.msg = request
+			cc.midHandlerContainer.Store(mid, element)
+			response := cc.AcquireMessage(context.Background())
+			defer cc.ReleaseMessage(response)
+			response.SetType(message.Acknowledgement)
+			response.SetMessageID(mid)
+			response.SetToken(tt.token)
+			if len(tt.token) > 0 {
+				response.SetCode(codes.Content)
+			}
+			cc.handleSpecialMessages(response)
+			require.Equal(t, tt.matched, response.MatchedByMessageID())
+		})
+	}
+}

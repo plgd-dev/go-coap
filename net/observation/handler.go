@@ -461,9 +461,12 @@ func (o *Observation[C]) etag() []byte {
 //
 // The response to the deregistration carries no Observe option (RFC 7641
 // section 3.6): until it arrives, a response with Observe on the token is
-// taken for a late notification. Over UDP and DTLS, a piggybacked response is
-// accepted even with Observe. Over TCP, against a server that keeps Observe in
-// its response, Cancel waits until ctx is done, so pass a ctx with a deadline.
+// taken for a late notification. Over UDP and DTLS, a piggybacked response,
+// an acknowledgement of the deregistration, is accepted even with Observe.
+// A separate response with Observe, sent after an empty acknowledgement, and
+// any response with Observe over TCP cannot be told from a late
+// notification: against a server that sends one, Cancel waits until ctx is
+// done, so pass a ctx with a deadline.
 func (o *Observation[C]) Cancel(ctx context.Context, opts ...message.Option) error {
 	if !o.cleanUp() {
 		// observation was already cleanup

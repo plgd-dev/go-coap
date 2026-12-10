@@ -10,8 +10,9 @@
 // acknowledgement the connection matched by message ID to a request of its
 // own (pool.Message.MatchedByMessageID) answers that request, even from a
 // server that keeps the Observe option in it. A response reassembled by
-// block-wise transfer is matched if its first block is. Over TCP, nothing
-// tells such a response from a late notification.
+// block-wise transfer is matched if its first block is. A separate response,
+// sent after an empty acknowledgement, and any response over TCP cannot be
+// told from a late notification.
 package deregistration
 
 import (

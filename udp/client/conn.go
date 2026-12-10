@@ -170,6 +170,19 @@ func (m *midElement) runCleanup() {
 	}
 }
 
+// carriesTokenOf reports whether r, matched to the request of m by message
+// ID, carries the token of that request, or no token as an empty
+// acknowledgement does. A piggybacked response with another token does not
+// answer the request (RFC 7252 section 5.3.2).
+func (m *midElement) carriesTokenOf(r *pool.Message) bool {
+	if len(r.Token()) == 0 {
+		return true
+	}
+	m.private.Lock()
+	defer m.private.Unlock()
+	return m.private.msg == nil || bytes.Equal(m.private.msg.Token(), r.Token())
+}
+
 func (m *midElement) ReleaseMessage(cc *Conn) {
 	m.private.Lock()
 	defer m.private.Unlock()
@@ -2533,7 +2546,7 @@ func (cc *Conn) handleSpecialMessages(r *pool.Message) bool {
 		return false
 	}
 	if elem, ok := cc.midHandlerContainer.LoadAndDelete(r.MessageID()); ok {
-		r.SetMatchedByMessageID(true)
+		r.SetMatchedByMessageID(elem.carriesTokenOf(r))
 		elem.runCleanup()
 		elem.ReleaseMessage(cc)
 		resp := cc.AcquireMessage(cc.Context())
