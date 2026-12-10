@@ -2,6 +2,7 @@ package observation
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"testing"
 
@@ -105,10 +106,42 @@ func TestRegistrationKeepsBodyOffset(t *testing.T) {
 	req := pool.NewMessage(t.Context())
 	req.SetCode(codes.FETCH)
 	req.SetBody(bytes.NewReader([]byte("query")))
+	_, err := req.Body().Seek(2, io.SeekStart)
+	require.NoError(t, err)
 	reg, err := registration(req)
 	require.NoError(t, err)
 	require.Equal(t, []byte("query"), reg.Payload)
 	offset, err := req.Body().Seek(0, io.SeekCurrent)
 	require.NoError(t, err)
-	require.Zero(t, offset)
+	require.Equal(t, int64(2), offset)
+}
+
+// failingReadSeeker fails each read after the first one.
+type failingReadSeeker struct {
+	*bytes.Reader
+	reads int
+}
+
+func (f *failingReadSeeker) Read(p []byte) (int, error) {
+	f.reads++
+	if f.reads > 1 {
+		return 0, errors.New("read failed")
+	}
+	return f.Reader.Read(p[:1])
+}
+
+// TestRegistrationKeepsBodyOffsetOnReadError checks that a registration whose
+// payload cannot be read leaves the body of the request where it was.
+func TestRegistrationKeepsBodyOffsetOnReadError(t *testing.T) {
+	body := &failingReadSeeker{Reader: bytes.NewReader([]byte("query"))}
+	req := pool.NewMessage(t.Context())
+	req.SetCode(codes.FETCH)
+	req.SetBody(body)
+	_, err := body.Seek(2, io.SeekStart)
+	require.NoError(t, err)
+	_, err = registration(req)
+	require.Error(t, err)
+	offset, err := body.Seek(0, io.SeekCurrent)
+	require.NoError(t, err)
+	require.Equal(t, int64(2), offset)
 }

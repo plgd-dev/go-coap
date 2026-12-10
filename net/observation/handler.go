@@ -169,8 +169,8 @@ func registration(req *pool.Message) (message.Message, error) {
 }
 
 // readBodyKeepingOffset reads the payload of req and leaves its body at the
-// offset where it was.
-func readBodyKeepingOffset(req *pool.Message) ([]byte, error) {
+// offset where it was, also when reading fails.
+func readBodyKeepingOffset(req *pool.Message) (payload []byte, err error) {
 	body := req.Body()
 	if body == nil {
 		return nil, nil
@@ -179,14 +179,13 @@ func readBodyKeepingOffset(req *pool.Message) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	payload, err := req.ReadBody()
-	if err != nil {
-		return nil, err
-	}
-	if _, err = body.Seek(offset, io.SeekStart); err != nil {
-		return nil, err
-	}
-	return payload, nil
+	defer func() {
+		if _, errS := body.Seek(offset, io.SeekStart); errS != nil {
+			payload = nil
+			err = errors.Join(err, errS)
+		}
+	}()
+	return req.ReadBody()
 }
 
 // NewObservation registers an observation with req, which Cancel repeats to
