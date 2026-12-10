@@ -281,5 +281,6 @@ func TestQBlock2ReceiveEndsOnClosedExchange(t *testing.T) {
 	require.ErrorIs(t, err, net.ErrClosed)
 	require.Nil(t, response)
 	require.Empty(t, exchange.sent)
+	require.Zero(t, b.qRetainedBytes.Load())
 	require.Zero(t, b.qRetainedTransfers.Load())
 }

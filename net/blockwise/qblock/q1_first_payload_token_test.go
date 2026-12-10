@@ -83,6 +83,22 @@ func TestQBlock1RetransmittedFirstPayloadKeepsObservationToken(t *testing.T) {
 	}
 }
 
+// newQ1TestSender returns a Q-Block1 sender of a three-payload body of the
+// request on the exchange, with nothing sent yet.
+func newQ1TestSender(t *testing.T, request *pool.Message, exchange Exchange) *q1BodySender[*qTestTransport] {
+	t.Helper()
+	cc := &qTestTransport{testClient: newTestClient(), jobs: make(map[string]qBlockTestJob)}
+	b := New(cc, nil)
+	t.Cleanup(b.CloseQBlockTransfers)
+	body := bytes.Repeat([]byte{3}, 3*int(SZX16.Size()))
+	payloadSender, err := NewSender(bytes.NewReader(body), SZX16, int64(len(body)))
+	require.NoError(t, err)
+	return &q1BodySender[*qTestTransport]{
+		b: b, request: request, sender: payloadSender, exchange: exchange, tag: []byte{1},
+		size: uint32(len(body)), szx: SZX16, blockCount: 3, attempts: make(map[int64]int),
+	}
+}
+
 // TestQBlock1EndsOnClosedExchange checks that only an expired receive
 // deadline makes the Q-Block1 sender send payloads again, and a missing
 // payload at most NON_MAX_RETRANSMIT times: an error such as a closed
@@ -104,30 +120,22 @@ func TestQBlock1EndsOnClosedExchange(t *testing.T) {
 		{name: "missing payload recovery exhausted", err: context.DeadlineExceeded, recovery: true, exhausted: true, wantErr: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			cc := &qTestTransport{testClient: newTestClient(), jobs: make(map[string]qBlockTestJob)}
-			b := New(cc, nil)
-			defer b.CloseQBlockTransfers()
 			request := pool.NewMessage(context.Background())
 			request.SetCode(codes.POST)
 			request.SetToken([]byte("request"))
-			body := bytes.Repeat([]byte{3}, 3*int(SZX16.Size()))
-			payloadSender, err := NewSender(bytes.NewReader(body), SZX16, int64(len(body)))
-			require.NoError(t, err)
 			exchange := &q1TokenTestExchange{tokens: make(map[int64][]message.Token)}
-			sender := &q1BodySender[*qTestTransport]{
-				b: b, request: request, sender: payloadSender, exchange: exchange, tag: []byte{1},
-				size: uint32(len(body)), szx: SZX16, blockCount: 3, next: 3, attempts: make(map[int64]int),
-			}
+			sender := newQ1TestSender(t, request, exchange)
+			sender.next = 3
 			if tt.recovery {
 				sender.pendingRecovery = []int64{2}
 				switch {
 				case tt.exhausted:
-					sender.retries = b.config.NonMaxRetransmit
+					sender.retries = sender.b.config.NonMaxRetransmit
 				case tt.lastTry:
-					sender.retries = b.config.NonMaxRetransmit - 1
+					sender.retries = sender.b.config.NonMaxRetransmit - 1
 				}
 			}
-			err = sender.timeout(tt.err)
+			err := sender.timeout(tt.err)
 			if tt.wantErr {
 				require.ErrorIs(t, err, tt.err)
 				if tt.exhausted {
@@ -155,23 +163,14 @@ func (*q1ClosedTestExchange) Receive(context.Context) (*pool.Message, error) {
 // exchange that returns no response: it ends with net.ErrClosed after the
 // first set, without sending again.
 func TestQBlock1RunEndsOnClosedExchange(t *testing.T) {
-	cc := &qTestTransport{testClient: newTestClient(), jobs: make(map[string]qBlockTestJob)}
-	b := New(cc, nil)
-	defer b.CloseQBlockTransfers()
 	request := pool.NewMessage(context.Background())
 	request.SetCode(codes.POST)
 	request.SetType(message.NonConfirmable)
 	request.SetToken([]byte("request"))
-	body := bytes.Repeat([]byte{3}, 3*int(SZX16.Size()))
-	payloadSender, err := NewSender(bytes.NewReader(body), SZX16, int64(len(body)))
-	require.NoError(t, err)
 	exchange := &q1ClosedTestExchange{q1TokenTestExchange{tokens: make(map[int64][]message.Token)}}
-	sender := &q1BodySender[*qTestTransport]{
-		b: b, request: request, sender: payloadSender, exchange: exchange, tag: []byte{1},
-		size: uint32(len(body)), szx: SZX16, blockCount: 3, attempts: make(map[int64]int),
-		delay: time.Minute,
-	}
-	_, err = sender.run()
+	sender := newQ1TestSender(t, request, exchange)
+	sender.delay = time.Minute
+	_, err := sender.run()
 	require.ErrorIs(t, err, net.ErrClosed)
 	for num := range int64(3) {
 		require.Len(t, exchange.tokens[num], 1, "payload %d", num)
@@ -182,25 +181,16 @@ func TestQBlock1RunEndsOnClosedExchange(t *testing.T) {
 // missing payloads gets its own NON_MAX_RETRANSMIT tries (RFC 9177 section 7.2)
 // after the recovery of an earlier report was exhausted.
 func TestQBlock1MissingReportRestartsRecoveryRetries(t *testing.T) {
-	cc := &qTestTransport{testClient: newTestClient(), jobs: make(map[string]qBlockTestJob)}
-	b := New(cc, nil)
-	defer b.CloseQBlockTransfers()
 	request := pool.NewMessage(context.Background())
 	request.SetCode(codes.POST)
 	request.SetToken([]byte("request"))
-	body := bytes.Repeat([]byte{3}, 3*int(SZX16.Size()))
-	payloadSender, err := NewSender(bytes.NewReader(body), SZX16, int64(len(body)))
-	require.NoError(t, err)
 	exchange := &q1TokenTestExchange{tokens: make(map[int64][]message.Token)}
-	sender := &q1BodySender[*qTestTransport]{
-		b: b, request: request, sender: payloadSender, exchange: exchange, tag: []byte{1},
-		size: uint32(len(body)), szx: SZX16, blockCount: 3, next: 3, attempts: make(map[int64]int),
-		pendingRecovery: []int64{2}, retries: b.config.NonMaxRetransmit,
-	}
+	sender := newQ1TestSender(t, request, exchange)
+	sender.next, sender.pendingRecovery, sender.retries = 3, []int64{2}, sender.b.config.NonMaxRetransmit
 
 	report, err := EncodeMissingBlocks(nil, []uint32{1})
 	require.NoError(t, err)
-	response := cc.AcquireMessage(context.Background())
+	response := sender.b.cc.AcquireMessage(context.Background())
 	response.SetCode(codes.RequestEntityIncomplete)
 	response.SetContentFormat(message.AppMissingBlocksCBORSeq)
 	response.SetBody(bytes.NewReader(report))
