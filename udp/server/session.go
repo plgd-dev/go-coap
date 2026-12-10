@@ -37,6 +37,10 @@ type Session struct {
 	maxMessageSize uint32
 	mtu            uint16
 
+	// lastWrite is when a message was last written to the peer, in Unix
+	// nanoseconds.
+	lastWrite atomic.Int64
+
 	closeSocket  bool
 	errors       client.ErrorFunc
 	writeMu      sync.RWMutex
@@ -159,10 +163,24 @@ func (s *Session) WriteMessage(req *pool.Message) error {
 	defer cancel()
 	s.writeMu.RLock()
 	defer s.writeMu.RUnlock()
-	if err := s.Context().Err(); err != nil {
-		return &netClient.RequestNotSentError{Err: errors.Join(err, net.ErrClosed)}
+	if ctxErr := s.Context().Err(); ctxErr != nil {
+		return &netClient.RequestNotSentError{Err: errors.Join(ctxErr, net.ErrClosed)}
 	}
-	return s.connection.WriteWithOptions(data, coapNet.WithContext(ctx), coapNet.WithRemoteAddr(s.raddr), coapNet.WithControlMessage(req.ControlMessage()))
+	err = s.connection.WriteWithOptions(data, coapNet.WithContext(ctx), coapNet.WithRemoteAddr(s.raddr), coapNet.WithControlMessage(req.ControlMessage()))
+	if err == nil {
+		s.lastWrite.Store(time.Now().UnixNano())
+	}
+	return err
+}
+
+// lastWriteTime returns when a message was last written to the peer, or the
+// zero time if none was.
+func (s *Session) lastWriteTime() time.Time {
+	n := s.lastWrite.Load()
+	if n == 0 {
+		return time.Time{}
+	}
+	return time.Unix(0, n)
 }
 
 // WriteMulticastMessage sends multicast to the remote multicast address.

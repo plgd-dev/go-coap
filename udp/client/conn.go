@@ -66,6 +66,19 @@ func DeferInactivityWhileConfirmableMessagesPending(monitor InactivityMonitor) I
 	return pendingConfirmableInactivityMonitor{InactivityMonitor: monitor}
 }
 
+// Idle reports whether the connection has no work in flight: no active
+// handler, no received message waiting to be dispatched, no confirmable
+// message waiting for its acknowledgement, no request waiting for its
+// response and no observation. A blockwise transfer between its blocks is not
+// counted. The answer may be stale as soon as it is returned.
+func (cc *Conn) Idle() bool {
+	if cc.midHandlerContainer.Length() > 0 || cc.tokenHandlerContainer.Length() > 0 ||
+		cc.tokenlessHandler.Pending() || cc.observationHandler.Observing() {
+		return false
+	}
+	return cc.receivedMessageReader == nil || cc.receivedMessageReader.Idle()
+}
+
 func (m pendingConfirmableInactivityMonitor) CheckInactivity(now time.Time, cc *Conn) {
 	if cc.midHandlerContainer.Length() > 0 {
 		return
@@ -2650,6 +2663,13 @@ func (cc *Conn) Process(cm *coapNet.ControlMessage, datagram []byte) error {
 			cc.ReleaseMessage(req)
 			return oscore.ErrUnsupportedOption
 		}
+		cc.ReleaseMessage(req)
+		return nil
+	}
+	// A Reset must be Empty (RFC 7252 section 4.2): any other is a format
+	// error and is silently ignored, so that it neither reaches a handler as a
+	// request nor cancels a transmission.
+	if req.Type() == message.Reset && req.Code() != codes.Empty {
 		cc.ReleaseMessage(req)
 		return nil
 	}

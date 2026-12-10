@@ -37,6 +37,15 @@ func newEndpointMessageIDs(limit uint32, unlimited bool) *endpointMessageIDs {
 	}
 }
 
+// admits reports whether acquire would succeed for endpoint at now.
+func (m *endpointMessageIDs) admits(endpoint string, now time.Time) bool {
+	if m.entries[endpoint] != nil || m.unlimited || uint64(len(m.entries)) < uint64(m.limit) {
+		return true
+	}
+	oldest := m.order.Front()
+	return oldest != nil && !now.Before(m.byOrder[oldest].expires)
+}
+
 func (m *endpointMessageIDs) acquire(endpoint string, initial func() uint32, now time.Time) (*atomic.Uint32, error) {
 	if entry := m.entries[endpoint]; entry != nil {
 		if entry.element != nil {

@@ -25,15 +25,56 @@ A closed connection frees its slot as soon as its close starts.
 Deployments that serve more than 4096 peers at once must raise the limit: from
 this version on, a server at the limit drops new peers instead of growing.
 
-Plain UDP does not authenticate source addresses. The limit bounds the memory
-that spoofed addresses can take, but they can still occupy every slot: each
-slot stays taken until its connection is closed by the inactivity monitor
-(16 seconds by default), so about `limit / 16` datagrams per second from
-spoofed addresses keep a default server full and new peers out. A server
-exposed to such traffic should size the limit to the peers it expects, close
-idle connections sooner with `options.WithInactivityMonitor`, and make sure the
-inactivity callback of a custom monitor or keepalive closes the connection: a
-callback that only logs leaves the connection, and its slot, in place.
+At the limit, the server makes room for a new peer by evicting an idle
+connection, one of those that have received a datagram least recently,
+provided it has neither received nor sent one for 45 seconds and has no work
+in flight: no active handler, no received message waiting for one, no
+confirmable message waiting for its acknowledgement, no request waiting for
+its response and no observation. An evicted connection is closed like any
+other, so its OnClose callbacks run; a Block2 or Q-Block transfer in progress
+on it is lost, and the peer has to start it again.
+`options.WithEvictIdleConnectionsAfter` changes the idle time; zero disables
+eviction, so a full server refuses new peers. Eviction never starts for a peer
+that is refused anyway, for example by a full fail-closed message ID cache,
+and not while the closing connections are at their limit.
+
+The default idle time is MAX_TRANSMIT_SPAN (RFC 7252 section 4.8.2): a peer
+retransmits a Confirmable request for at most that long, so a retransmission
+still reaches the connection that detects it as a duplicate (RFC 7252 section
+4.5). A shorter idle time admits new peers sooner, but a request retransmitted
+after its connection was evicted is handled twice. Note that the default
+inactivity monitor closes a connection after 16 seconds without a datagram
+from its peer, before it can be evicted; eviction then matters for servers
+with a longer inactivity timeout or a keepalive.
+
+Only a Confirmable or Non-confirmable request creates a connection. A datagram
+from a peer without one that cannot start anything on it, such as a CoAP ping,
+an ACK or a Reset, even one carrying a request code, or a response nothing
+waits for, creates none and takes no slot: a Confirmable one
+is answered with a Reset, the others are ignored. A response to a multicast
+request of the server is the exception and still reaches a connection.
+`OnNewConn` is therefore not called for such datagrams.
+
+A Reset that is not Empty is a format error (RFC 7252 section 4.2): UDP and
+DTLS connections ignore it, so it does not reach the handler.
+
+Plain UDP does not authenticate source addresses, so spoofed requests can
+fill the connection table. With eviction, a connection from a spoofed address,
+which never sends again, is among the first to go, so new peers are still
+admitted once it has been idle long enough. An attacker that sends spoofed
+requests from new addresses at MaxConnections divided by the idle time per
+second, about 91 per second with the defaults, still keeps the server full;
+a shorter idle time raises that rate at the cost of duplicate detection, as
+described above. The cost also falls on idle peers: at the limit, a peer
+silent for longer than the idle time loses its connection, including its
+duplicate detection, and is served by a new connection when it sends again. A server whose peers
+stay silent for long, for example observers waiting for notifications, should
+size the limit to the peers it expects or raise the idle time. A peer that
+retransmits a confirmable request after its connection was evicted may have the
+request handled twice.
+
+An inactivity monitor or keepalive whose callback does not close the
+connection keeps it, and its slot, in place until it is evicted.
 
 ## Server message IDs
 

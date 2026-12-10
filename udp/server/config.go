@@ -34,6 +34,13 @@ type GetMIDFunc = func() int32
 // DefaultMaxEndpointMessageIDs is the default number of retained peer sequences.
 const DefaultMaxEndpointMessageIDs uint32 = 4096
 
+// DefaultEvictIdleConnectionsAfter is the default idle time after which a
+// connection may be evicted to make room for a new one at MaxConnections:
+// MAX_TRANSMIT_SPAN (RFC 7252 section 4.8.2), the longest a peer retransmits a
+// Confirmable message, so a retransmitted request still finds the connection
+// that detects it as a duplicate (RFC 7252 section 4.5).
+const DefaultEvictIdleConnectionsAfter = 45 * time.Second
+
 // DefaultMaxConnections is the default number of connections a UDP server holds.
 const DefaultMaxConnections uint32 = 4096
 
@@ -89,6 +96,7 @@ var DefaultConfig = func() Config {
 		MTU:                                 udpClient.DefaultMTU,
 		MaxPendingMessages:                  udpClient.DefaultMaxPendingMessages,
 		MaxConnections:                      DefaultMaxConnections,
+		EvictIdleConnectionsAfter:           DefaultEvictIdleConnectionsAfter,
 		EndpointMessageIDCache:              DefaultEndpointMessageIDCacheConfig(),
 		WriteTimeout:                        5 * time.Second,
 	}
@@ -147,6 +155,19 @@ type Config struct {
 	// inactivity monitor or keepalive whose callback does not close the
 	// connection keeps it counted.
 	MaxConnections uint32
+	// EvictIdleConnectionsAfter lets a server at MaxConnections admit a new peer
+	// by evicting a connection that has neither received nor sent a datagram for
+	// this long and has no work in flight: no active handler, no received
+	// message waiting for one and no confirmable message waiting for its
+	// acknowledgement, no request waiting for its response and no observation
+	// (see client.Conn.Idle). Connections that have received a datagram least
+	// recently go first. An evicted connection is closed like any other, so its
+	// OnClose callbacks run; a blockwise transfer in progress on it is lost.
+	// Nonpositive values disable eviction, so a full server refuses new peers.
+	// The default, DefaultEvictIdleConnectionsAfter, keeps duplicate detection
+	// for retransmitted requests; a shorter time admits new peers sooner at the
+	// cost of handling a retransmitted request twice.
+	EvictIdleConnectionsAfter time.Duration
 	// WriteTimeout bounds a UDP write, including time waiting for the shared
 	// socket. Nonpositive values disable the timeout; the default is five seconds.
 	WriteTimeout time.Duration

@@ -282,6 +282,11 @@ func waitForInitialResponse(requestContext, connectionContext context.Context, r
 	}
 }
 
+// Observing reports whether the client observes any resource.
+func (h *Handler[C]) Observing() bool {
+	return h.observations.Length() > 0
+}
+
 func (h *Handler[C]) GetObservation(key uint64) (*Observation[C], bool) {
 	return h.observations.Load(key)
 }
