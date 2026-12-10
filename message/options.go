@@ -18,9 +18,11 @@ type Options []Option
 const maxPathValue = 255
 
 // GetPathBufferSize gets the size of the buffer required to store path in URI-Path options.
+// Dot segments are resolved first, as SetPath does.
 //
 // If the path cannot be stored an error is returned.
 func GetPathBufferSize(path string) (int, error) {
+	path = removeDotSegments(path)
 	size := 0
 	for start := 0; start < len(path); {
 		subPath := path[start:]
@@ -109,10 +111,21 @@ func isDotSegment(segment string) bool {
 	return segment == "." || segment == ".."
 }
 
+// verifyStringOptValue reports whether data may be the value of option id:
+// a Uri-Path or Location-Path value must not be "." or ".." (RFC 7252,
+// Sections 5.10.1 and 5.10.7).
+func verifyStringOptValue(id OptionID, data []byte) bool {
+	if id != URIPath && id != LocationPath {
+		return true
+	}
+	return string(data) != "." && string(data) != ".."
+}
+
 // removeDotSegments resolves "." and ".." segments of an absolute path as
 // described in RFC 3986, Section 5.2.4. A relative path is resolved as if it
 // started with "/", so ".." never climbs above the root. Empty segments are
-// kept. A path without dot segments is returned unchanged.
+// kept here, but setPath drops them. A path without dot segments is returned
+// unchanged.
 func removeDotSegments(path string) string {
 	segments := strings.Split(strings.TrimPrefix(path, "/"), "/")
 	if !slices.ContainsFunc(segments, isDotSegment) {
@@ -320,9 +333,14 @@ func verifyStringOptLen(id OptionID, valueLen int) bool {
 // Returns modified options, number of used buf bytes and error if occurs.
 // A known string option whose value length is outside its range is rejected
 // with ErrInvalidValueLength.
+// A Uri-Path or Location-Path value of "." or ".." is rejected with
+// ErrInvalidEncoding.
 func (options Options) SetBytes(buf []byte, id OptionID, data []byte) (Options, int, error) {
 	if !verifyStringOptLen(id, len(data)) {
 		return options, -1, ErrInvalidValueLength
+	}
+	if !verifyStringOptValue(id, data) {
+		return options, -1, ErrInvalidEncoding
 	}
 	if len(buf) < len(data) {
 		return options, len(data), ErrTooSmall
@@ -336,9 +354,14 @@ func (options Options) SetBytes(buf []byte, id OptionID, data []byte) (Options, 
 // Returns modified options, number of used buf bytes and error if occurs.
 // A known string option whose value length is outside its range is rejected
 // with ErrInvalidValueLength.
+// A Uri-Path or Location-Path value of "." or ".." is rejected with
+// ErrInvalidEncoding.
 func (options Options) AddBytes(buf []byte, id OptionID, data []byte) (Options, int, error) {
 	if !verifyStringOptLen(id, len(data)) {
 		return options, -1, ErrInvalidValueLength
+	}
+	if !verifyStringOptValue(id, data) {
+		return options, -1, ErrInvalidEncoding
 	}
 	if len(buf) < len(data) {
 		return options, len(data), ErrTooSmall

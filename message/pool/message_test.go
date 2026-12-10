@@ -289,6 +289,26 @@ func TestMessageSetPathValidLength(t *testing.T) {
 	}
 }
 
+func TestMessageSetPathResolvesDotSegmentsWhenGrowing(t *testing.T) {
+	msg := pool.NewMessage(context.Background())
+	// The segment of 300 bytes is resolved away, so the path is valid. The
+	// rest does not fit the initial buffer, so SetPath grows it.
+	resolved := strings.Repeat("/"+strings.Repeat("y", 200), 10)
+	require.NoError(t, msg.SetPath("/"+strings.Repeat("x", 300)+"/.."+resolved))
+	path, err := msg.Path()
+	require.NoError(t, err)
+	require.Equal(t, resolved, path)
+}
+
+func TestMessageStringOptionsRejectDotSegments(t *testing.T) {
+	msg := pool.NewMessage(context.Background())
+	require.NoError(t, msg.SetOptionString(message.URIPath, "original"))
+	originalOptions := append(message.Options(nil), msg.Options()...)
+	require.ErrorIs(t, msg.SetOptionString(message.URIPath, ".."), message.ErrInvalidEncoding)
+	require.ErrorIs(t, msg.AddOptionString(message.LocationPath, "."), message.ErrInvalidEncoding)
+	require.Equal(t, originalOptions, msg.Options())
+}
+
 func TestMessageStringOptionsRejectOverlongURIPath(t *testing.T) {
 	msg := pool.NewMessage(context.Background())
 	require.NoError(t, msg.SetOptionString(message.URIPath, "original"))

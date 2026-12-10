@@ -59,8 +59,8 @@ func TestRouterDoesNotMatchDotPathSegments(t *testing.T) {
 	for _, segment := range []string{".", ".."} {
 		t.Run(segment, func(t *testing.T) {
 			r := mux.NewRouter()
-			var matched bool
-			r.DefaultHandleFunc(func(mux.ResponseWriter, *mux.Message) {})
+			var matched, defaulted bool
+			r.DefaultHandleFunc(func(mux.ResponseWriter, *mux.Message) { defaulted = true })
 			r.HandleFunc("/fw/{model}/{file}", func(mux.ResponseWriter, *mux.Message) {
 				matched = true
 			})
@@ -71,6 +71,7 @@ func TestRouterDoesNotMatchDotPathSegments(t *testing.T) {
 			msg.AddOptionBytes(message.URIPath, []byte("psk"))
 			r.ServeCOAP(nil, &mux.Message{Message: msg, RouteParams: new(mux.RouteParams)})
 			require.False(t, matched)
+			require.True(t, defaulted)
 		})
 	}
 }

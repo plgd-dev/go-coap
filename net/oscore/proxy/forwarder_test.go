@@ -198,6 +198,47 @@ func TestForwarderRejectsDisallowedTargetBeforeDial(t *testing.T) {
 	}
 }
 
+func TestForwarderRejectsProxyURIPathResolvedAway(t *testing.T) {
+	for _, proxyURI := range []string{"coap://origin.example/a/..", "coap://origin.example/.", "coap://origin.example/%2E%2E"} {
+		t.Run(proxyURI, func(t *testing.T) {
+			clientContext, err := oscore.NewContext(oscore.ContextConfig{
+				UnsafeVolatileSenderSequence: true,
+				AcceptReplayStateLoss:        true,
+				MasterSecret:                 []byte("0123456789abcdef"),
+				SenderID:                     []byte{0},
+				RecipientID:                  []byte{1},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			request, _, err := clientContext.ProtectRequest(message.Message{
+				Code:    codes.GET,
+				Options: message.Options{{ID: message.ProxyURI, Value: []byte("coap://origin.example")}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			// A correct client sends only the authority; put the path back outside.
+			request.Options, _, err = request.Options.SetString(make([]byte, len(proxyURI)), message.ProxyURI, proxyURI)
+			if err != nil {
+				t.Fatal(err)
+			}
+			origin := &testOrigin{}
+			forwarder := Forwarder{
+				RoundTripper: origin,
+				AllowTarget:  func(context.Context, oscore.ProxyTarget) bool { return true },
+			}
+			_, err = forwarder.Forward(context.Background(), request)
+			if !errors.Is(err, ErrInvalidRequest) {
+				t.Fatalf("Forward error = %v", err)
+			}
+			if origin.called {
+				t.Fatal("round trip attempted for a Proxy-Uri with a path")
+			}
+		})
+	}
+}
+
 func TestForwarderMapsInvalidOriginResponseToBadGateway(t *testing.T) {
 	tests := []struct {
 		name     string
