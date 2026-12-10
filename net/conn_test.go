@@ -402,13 +402,17 @@ func (temporaryWriteError) Timeout() bool   { return false }
 // until it is released, its context ends or it fails with err.
 type pendingHandshakeDTLSConn struct {
 	net.Conn
-	started chan struct{}
-	release chan struct{}
-	err     error
+	started   chan struct{}
+	release   chan struct{}
+	closed    chan struct{}
+	closeOnce sync.Once
+	err       error
 }
 
 func newPendingHandshakeDTLSConn(raw net.Conn, err error) *pendingHandshakeDTLSConn {
-	return &pendingHandshakeDTLSConn{Conn: raw, started: make(chan struct{}), release: make(chan struct{}), err: err}
+	return &pendingHandshakeDTLSConn{
+		Conn: raw, started: make(chan struct{}), release: make(chan struct{}), closed: make(chan struct{}), err: err,
+	}
 }
 
 func (c *pendingHandshakeDTLSConn) HandshakeContext(ctx context.Context) error {
@@ -419,9 +423,17 @@ func (c *pendingHandshakeDTLSConn) HandshakeContext(ctx context.Context) error {
 	select {
 	case <-c.release:
 		return nil
+	case <-c.closed:
+		return net.ErrClosed
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+}
+
+// Close ends a pending handshake, as closing its transport does.
+func (c *pendingHandshakeDTLSConn) Close() error {
+	c.closeOnce.Do(func() { close(c.closed) })
+	return c.Conn.Close()
 }
 
 type deadlineHandshakeConn struct {
@@ -527,6 +539,35 @@ func TestDTLSClientCanceledWriteKeepsHandshake(t *testing.T) {
 	require.False(t, conn.closed.Load())
 	close(underlying.release)
 	require.NoError(t, conn.handshake(context.Background()))
+}
+
+// TestHandshakeEndsForEveryWaiterOnClose checks that closing the connection
+// during the handshake ends it for the caller that started it and for every
+// caller waiting for it, and that nothing is written.
+func TestHandshakeEndsForEveryWaiterOnClose(t *testing.T) {
+	raw, peer := net.Pipe()
+	defer peer.Close()
+	underlying := newPendingHandshakeDTLSConn(raw, nil)
+	conn := NewDTLSClientConn(underlying, nil)
+
+	const waiters = 3
+	results := make(chan error, waiters)
+	go func() { results <- conn.handshake(context.Background()) }()
+	<-underlying.started
+	for range waiters - 1 {
+		go func() { results <- conn.WriteWithContext(context.Background(), []byte("frame")) }()
+	}
+	require.NoError(t, conn.Close())
+	for range waiters {
+		select {
+		case err := <-results:
+			require.Error(t, err)
+		case <-time.After(time.Second):
+			t.Fatal("a caller kept waiting for the handshake after Close")
+		}
+	}
+	require.ErrorIs(t, conn.handshake(context.Background()), net.ErrClosed)
+	require.ErrorIs(t, conn.WriteWithContext(context.Background(), []byte("next")), ErrConnectionIsClosed)
 }
 
 func TestDTLSClientHandshakeTransportTimeoutClosesConnection(t *testing.T) {
