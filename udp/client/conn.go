@@ -781,14 +781,10 @@ func (cc *Conn) Close() error {
 }
 
 func (cc *Conn) doInternal(req *pool.Message) (_ *pool.Message, err error) {
-	// A deregistration is recorded with the type and message ID writeMessage
-	// would set, before its response handler is registered and until that
-	// handler is removed (see deregistration.LoadResponseHandler).
-	if deregistration.IsRequest(req) {
-		req.UpsertType(message.Confirmable)
-		cc.upsertMessageID(req)
-		defer cc.deregistrations.Start(req)()
-	}
+	// A deregistration is recorded before its response handler is registered
+	// and until that handler is removed (see
+	// deregistration.LoadResponseHandler).
+	defer cc.deregistrations.Start(req)()
 	respChan, removeHandler, err := client.RegisterRequestHandler(req.Token(), cc.tokenHandlerContainer, &cc.tokenlessHandler)
 	if err != nil {
 		return nil, err
@@ -2195,8 +2191,9 @@ func (cc *Conn) handleCachedDuplicate(w *responsewriter.ResponseWriter[*Conn], r
 func (cc *Conn) handleRequest(w *responsewriter.ResponseWriter[*Conn], req *pool.Message, cachedDuplicate bool) {
 	defer cc.inactivityMonitor.Notify()
 	reqMid := req.MessageID()
+	// The flag stays set: deregistration.IsLateNotification reads it while
+	// the message is handled. Reset clears it when the message is reused.
 	matchedMessageID := req.MatchedByMessageID()
-	req.SetMatchedByMessageID(false)
 
 	// The same message ID can not be handled concurrently
 	// for deduplication to work

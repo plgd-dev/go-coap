@@ -10,60 +10,59 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func newMessage(token string, observe int, typ message.Type, messageID int32) *pool.Message {
+func newMessage(token string, observe int, typ message.Type, matched bool) *pool.Message {
 	msg := pool.NewMessage(context.Background())
 	msg.SetToken([]byte(token))
 	if observe >= 0 {
 		msg.SetObserve(uint32(observe))
 	}
 	msg.SetType(typ)
-	msg.SetMessageID(messageID)
+	msg.SetMatchedByMessageID(matched)
 	return msg
 }
 
 func TestIsRequest(t *testing.T) {
-	require.True(t, IsRequest(newMessage("t", 1, message.Confirmable, 1)))
-	require.False(t, IsRequest(newMessage("t", 0, message.Confirmable, 1)))
-	require.False(t, IsRequest(newMessage("t", -1, message.Confirmable, 1)))
-	require.False(t, IsRequest(newMessage("", 1, message.Confirmable, 1)))
+	require.True(t, IsRequest(newMessage("t", 1, message.Confirmable, false)))
+	require.False(t, IsRequest(newMessage("t", 0, message.Confirmable, false)))
+	require.False(t, IsRequest(newMessage("t", -1, message.Confirmable, false)))
+	require.False(t, IsRequest(newMessage("", 1, message.Confirmable, false)))
+}
+
+var responseCases = []struct {
+	name     string
+	response *pool.Message
+	late     bool
+}{
+	{name: "without Observe", response: newMessage("t", -1, message.NonConfirmable, false)},
+	{name: "piggybacked with Observe", response: newMessage("t", 5, message.Acknowledgement, true)},
+	// Reassembled by block-wise transfer: matched by its first block, with
+	// the type of its last block.
+	{name: "reassembled from a piggybacked first block", response: newMessage("t", 5, message.Confirmable, true)},
+	{name: "unmatched ACK with Observe", response: newMessage("t", 5, message.Acknowledgement, false), late: true},
+	{name: "CON with Observe", response: newMessage("t", 5, message.Confirmable, false), late: true},
+	{name: "NON with Observe", response: newMessage("t", 5, message.NonConfirmable, false), late: true},
+	// TCP messages have no type and are never matched by message ID.
+	{name: "TCP with Observe", response: newMessage("t", 5, message.Unset, false), late: true},
 }
 
 func TestIsLateNotification(t *testing.T) {
-	deregistration := newMessage("t", 1, message.Confirmable, 7)
-	require.False(t, IsLateNotification(deregistration, newMessage("t", -1, message.Confirmable, 9)))
-	require.False(t, IsLateNotification(deregistration, newMessage("t", 5, message.Acknowledgement, 9)),
-		"an acknowledgement of a request for a further block answers the deregistration")
-	require.True(t, IsLateNotification(deregistration, newMessage("t", 5, message.Confirmable, 9)))
-	require.True(t, IsLateNotification(deregistration, newMessage("t", 5, message.NonConfirmable, 9)))
-	require.True(t, IsLateNotification(newMessage("t", 1, message.Unset, 0), newMessage("t", 5, message.Unset, 0)))
-	require.False(t, IsLateNotification(newMessage("t", 0, message.Confirmable, 7), newMessage("t", 5, message.Confirmable, 9)),
-		"not a deregistration")
+	for _, tt := range responseCases {
+		t.Run(tt.name, func(t *testing.T) {
+			require.Equal(t, tt.late, IsLateNotification(newMessage("t", 1, message.Confirmable, false), tt.response))
+			require.False(t, IsLateNotification(newMessage("t", 0, message.Confirmable, false), tt.response), "not a deregistration")
+		})
+	}
 }
 
 func TestTrackerIsLateNotification(t *testing.T) {
-	for _, tt := range []struct {
-		name     string
-		request  *pool.Message
-		response *pool.Message
-		late     bool
-	}{
-		{name: "without Observe", request: newMessage("t", 1, message.Confirmable, 7), response: newMessage("t", -1, message.Acknowledgement, 7)},
-		{name: "piggybacked with Observe", request: newMessage("t", 1, message.Confirmable, 7), response: newMessage("t", 5, message.Acknowledgement, 7)},
-		{name: "reassembled by block-wise transfer", request: newMessage("t", 1, message.Confirmable, 7), response: newMessage("t", 5, message.Acknowledgement, -1)},
-		{name: "ACK with another message ID", request: newMessage("t", 1, message.Confirmable, 7), response: newMessage("t", 5, message.Acknowledgement, 8), late: true},
-		{name: "ACK to a NON request", request: newMessage("t", 1, message.NonConfirmable, 7), response: newMessage("t", 5, message.Acknowledgement, 7), late: true},
-		{name: "CON with Observe", request: newMessage("t", 1, message.Confirmable, 7), response: newMessage("t", 5, message.Confirmable, 7), late: true},
-		{name: "NON with Observe", request: newMessage("t", 1, message.Confirmable, 7), response: newMessage("t", 5, message.NonConfirmable, 9), late: true},
-		// TCP messages have no type.
-		{name: "TCP with Observe", request: newMessage("t", 1, message.Unset, 0), response: newMessage("t", 5, message.Unset, 0), late: true},
-	} {
+	for _, tt := range responseCases {
 		t.Run(tt.name, func(t *testing.T) {
 			tracker := NewTracker()
 			require.False(t, tracker.IsLateNotification(tt.response))
-			done := tracker.Start(tt.request)
+			done := tracker.Start(newMessage("t", 1, message.Confirmable, false))
 			require.Equal(t, tt.late, tracker.IsLateNotification(tt.response))
-			require.False(t, tracker.IsLateNotification(newMessage("other", 5, message.NonConfirmable, 9)))
-			require.False(t, tracker.IsLateNotification(newMessage("", 5, message.NonConfirmable, 9)))
+			require.False(t, tracker.IsLateNotification(newMessage("other", 5, message.NonConfirmable, false)))
+			require.False(t, tracker.IsLateNotification(newMessage("", 5, message.NonConfirmable, false)))
 			done()
 			require.False(t, tracker.IsLateNotification(tt.response))
 		})
@@ -72,23 +71,18 @@ func TestTrackerIsLateNotification(t *testing.T) {
 
 func TestTrackerIgnoresOtherRequests(t *testing.T) {
 	tracker := NewTracker()
-	done := tracker.Start(newMessage("t", 0, message.Confirmable, 7))
+	done := tracker.Start(newMessage("t", 0, message.Confirmable, false))
 	defer done()
-	require.False(t, tracker.IsLateNotification(newMessage("t", 5, message.NonConfirmable, 9)))
+	require.False(t, tracker.IsLateNotification(newMessage("t", 5, message.NonConfirmable, false)))
 }
 
 func TestTrackerKeepsEachDeregistrationOfAToken(t *testing.T) {
 	tracker := NewTracker()
-	notification := newMessage("t", 5, message.NonConfirmable, 9)
-	doneFirst := tracker.Start(newMessage("t", 1, message.Confirmable, 7))
-	doneSecond := tracker.Start(newMessage("t", 1, message.Confirmable, 8))
-	require.False(t, tracker.IsLateNotification(newMessage("t", 5, message.Acknowledgement, 7)))
-	require.False(t, tracker.IsLateNotification(newMessage("t", 5, message.Acknowledgement, 8)))
-
+	notification := newMessage("t", 5, message.NonConfirmable, false)
+	doneFirst := tracker.Start(newMessage("t", 1, message.Confirmable, false))
+	doneSecond := tracker.Start(newMessage("t", 1, message.Confirmable, false))
 	doneFirst()
 	require.True(t, tracker.IsLateNotification(notification), "the second deregistration is still in flight")
-	require.True(t, tracker.IsLateNotification(newMessage("t", 5, message.Acknowledgement, 7)))
-	require.False(t, tracker.IsLateNotification(newMessage("t", 5, message.Acknowledgement, 8)))
 	doneSecond()
 	require.False(t, tracker.IsLateNotification(notification))
 }
@@ -96,9 +90,9 @@ func TestTrackerKeepsEachDeregistrationOfAToken(t *testing.T) {
 func TestLoadResponseHandler(t *testing.T) {
 	tracker := NewTracker()
 	handlers := coapSync.NewMap[uint64, string]()
-	deregistration := newMessage("t", 1, message.Confirmable, 7)
-	notification := newMessage("t", 5, message.NonConfirmable, 9)
-	response := newMessage("t", -1, message.Acknowledgement, 7)
+	deregistration := newMessage("t", 1, message.Confirmable, false)
+	notification := newMessage("t", 5, message.NonConfirmable, false)
+	response := newMessage("t", -1, message.Acknowledgement, true)
 
 	_, ok := LoadResponseHandler(tracker, handlers, response, true)
 	require.False(t, ok, "no handler")

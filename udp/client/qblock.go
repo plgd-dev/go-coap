@@ -407,6 +407,9 @@ func (cc *Conn) routeQBlockResponse(msg *pool.Message) bool {
 		return true
 	}
 	observation.CopyAuthenticatedSequenceNumber(msg.Context(), copyMsg)
+	// A piggybacked response to a deregistration is told by it (see
+	// deregistration.IsLateNotification).
+	copyMsg.SetMatchedByMessageID(msg.MatchedByMessageID())
 	select {
 	case route.messages <- copyMsg:
 	default:

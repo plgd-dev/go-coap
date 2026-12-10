@@ -106,7 +106,8 @@ func TestQBlockDeregistrationReceiveStopsAtDeadlineWhileLateNotificationsQueue(t
 		notification.SetObserve(uint32(receives + 1))
 		return notification
 	}}
-	response, err := receiveQBlockResponseTo(request, exchange, deadline, func(*pool.Message) { released++ })
+	response, err := receiveQBlockResponseTo(request, exchange, deadline, func(*pool.Message) { released++ },
+		isLateNotificationTo(request))
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	require.Nil(t, response)
 	require.Equal(t, 1, receives)
@@ -127,7 +128,8 @@ func TestQBlockDeregistrationReceiveStopsWhenRequestIsCanceled(t *testing.T) {
 		notification.SetObserve(2)
 		return notification
 	}}
-	response, err := receiveQBlockResponseTo(request, exchange, time.Now().Add(time.Minute), func(*pool.Message) {})
+	response, err := receiveQBlockResponseTo(request, exchange, time.Now().Add(time.Minute), func(*pool.Message) {},
+		isLateNotificationTo(request))
 	require.ErrorIs(t, err, context.Canceled)
 	require.Nil(t, response)
 	require.Equal(t, 1, receives)

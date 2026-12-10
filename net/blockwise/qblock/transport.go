@@ -53,16 +53,16 @@ func receiveQBlockResponse(ctx context.Context, exchange Exchange, deadline time
 }
 
 // receiveQBlockResponseTo receives a response to request. A late block of a
-// notification received for a deregistration (see package deregistration)
-// is released and not taken for the response. The deadline and the request
+// notification received for a deregistration, as isLate tells it, is
+// released and not taken for the response. The deadline and the request
 // context are checked after each released response, because an exchange
 // returns queued responses without checking its context.
 func receiveQBlockResponseTo(request *pool.Message, exchange Exchange, deadline time.Time,
-	release func(*pool.Message),
+	release func(*pool.Message), isLate func(*pool.Message) bool,
 ) (*pool.Message, error) {
 	for {
 		response, err := receiveQBlockResponse(request.Context(), exchange, deadline)
-		if err != nil || !deregistration.IsLateNotification(request, response) {
+		if err != nil || !isLate(response) {
 			return response, err
 		}
 		release(response)
@@ -72,6 +72,14 @@ func receiveQBlockResponseTo(request *pool.Message, exchange Exchange, deadline 
 		if !time.Now().Before(deadline) {
 			return nil, context.DeadlineExceeded
 		}
+	}
+}
+
+// isLateNotificationTo returns the late notification test for request (see
+// package deregistration).
+func isLateNotificationTo(request *pool.Message) func(*pool.Message) bool {
+	return func(response *pool.Message) bool {
+		return deregistration.IsLateNotification(request, response)
 	}
 }
 

@@ -1025,3 +1025,43 @@ func testQBlockFETCHObserveLostFirstPayload(t *testing.T, dropObserve uint32) {
 		}
 	}
 }
+
+// TestQBlockFETCHObserveCancelAcceptsPiggybackedResponseWithObserve covers a
+// server that keeps the Observe option in its piggybacked Q-Block2 response
+// to a deregistration, against RFC 7641 section 3.6: the response answers
+// the deregistration, so Cancel succeeds.
+func TestQBlockFETCHObserveCancelAcceptsPiggybackedResponseWithObserve(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	router := mux.NewRouter()
+	require.NoError(t, router.Handle("/fetch-observe", mux.HandlerFunc(func(w mux.ResponseWriter, _ *mux.Message) {
+		// Sent in several Q-Block2 payloads.
+		if err := w.SetResponse(codes.Content, message.AppOctets, bytes.NewReader(bytes.Repeat([]byte{4}, 3000))); err != nil {
+			t.Errorf("cannot set response: %v", err)
+			return
+		}
+		// Also in the response to the deregistration.
+		w.Message().SetObserve(10)
+	})))
+	uri := startQObserveEndpoint(t, false, router, func(*client.Conn, *pool.Message) (bool, error) {
+		return false, nil
+	})
+	cc := qDialWithOptions(t, strings.TrimPrefix(uri, "coap://"), false, options.WithQBlockwise(options.QBlockwiseOnly),
+		options.WithBlockwise(true, blockwise.SZX128, time.Second))
+	defer func() { require.NoError(t, cc.Close()) }()
+
+	req := cc.AcquireMessage(ctx)
+	defer cc.ReleaseMessage(req)
+	req.SetCode(codes.FETCH)
+	req.SetType(message.Confirmable)
+	req.SetToken([]byte("fetchobs"))
+	require.NoError(t, req.SetPath("/fetch-observe"))
+	req.SetObserve(0)
+	req.SetContentFormat(message.AppJSON)
+	req.SetBody(bytes.NewReader([]byte(`{"filter":"temperature"}`)))
+	observation, err := cc.DoObserve(req, func(*pool.Message) {
+		// no-op
+	})
+	require.NoError(t, err)
+	require.NoError(t, observation.Cancel(ctx))
+}
