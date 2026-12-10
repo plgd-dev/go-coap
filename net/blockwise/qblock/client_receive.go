@@ -8,6 +8,7 @@ import (
 	"io"
 	"time"
 
+	"github.com/plgd-dev/go-coap/v3/internal/deregistration"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
@@ -71,6 +72,9 @@ type q2BodyReceiver[C Client] struct {
 	bodyTypeSet              bool
 	terminal                 bool
 	representationCode       codes.Code
+	// piggybacked is set when a payload of the representation was a
+	// piggybacked response with Observe (see isLateNotification).
+	piggybacked bool
 }
 
 type qBlock2RepresentationCompleter interface {
@@ -353,7 +357,7 @@ func (s *q2BodyReceiver[C]) receive() (*pool.Message, error) {
 	if !s.partialExpires.IsZero() && s.partialExpires.Before(deadline) {
 		deadline = s.partialExpires
 	}
-	return receiveQBlockResponse(s.req.Context(), s.exchange, deadline)
+	return receiveQBlockResponseTo(s.req, s.exchange, deadline, s.b.cc.ReleaseMessage, s.isLateNotification)
 }
 
 func (s *q2BodyReceiver[C]) recover(receiveErr error) error {
@@ -535,8 +539,30 @@ func validQ2Response(response *pool.Message) bool {
 		optionCount(response, message.Size2) == 1 && optionCount(response, message.ETag) == 1
 }
 
+// isLateNotification reports whether response is a late notification
+// received for a deregistration (see package deregistration). A payload of the
+// representation whose first payload was the piggybacked response to the
+// deregistration is not: every payload of a body carries the same Observe
+// option (RFC 9177 section 4.5), and only the first one is piggybacked. A
+// payload with another Observe value belongs to another notification, even
+// of an unchanged representation.
+func (s *q2BodyReceiver[C]) isLateNotification(response *pool.Message) bool {
+	if !deregistration.IsLateNotification(s.req, response) {
+		return false
+	}
+	if !s.piggybacked || s.assembly == nil {
+		return true
+	}
+	size, etag, err := q2RepresentationIdentity(response)
+	if err != nil || s.representationChanged(response.Code(), size, etag) {
+		return true
+	}
+	sequence, err := response.Observe()
+	return err != nil || !s.observePresent || sequence != s.observeSequence
+}
+
 func (s *q2BodyReceiver[C]) accept(response *pool.Message) (bool, error) {
-	if observe, err := s.req.Observe(); err == nil && observe == 1 && response.HasOption(message.Observe) {
+	if s.isLateNotification(response) {
 		return false, nil
 	}
 	if !validQ2Response(response) {
@@ -550,6 +576,9 @@ func (s *q2BodyReceiver[C]) accept(response *pool.Message) (bool, error) {
 	skip, err := s.representation(response, szx)
 	if err != nil || skip {
 		return false, err
+	}
+	if response.MatchedByMessageID() && response.HasOption(message.Observe) {
+		s.piggybacked = true
 	}
 	if err = s.acceptBodyType(response); err != nil {
 		return false, err

@@ -546,20 +546,63 @@ func TestMatchedMIDResponseCarriesMatchResultToRequestHandler(t *testing.T) {
 
 	const mid = int32(0x789a)
 	handlerCalled := false
-	cc.midHandlerContainer.Store(mid, &midElement{
+	element := &midElement{
 		handler: func(*responsewriter.ResponseWriter[*Conn], *pool.Message) {
 			handlerCalled = true
 		},
-	})
+	}
+	request := cc.AcquireMessage(context.Background())
+	request.SetToken([]byte("request"))
+	element.private.msg = request
+	cc.midHandlerContainer.Store(mid, element)
 	response := cc.AcquireMessage(context.Background())
 	defer cc.ReleaseMessage(response)
 	response.SetType(message.Acknowledgement)
 	response.SetCode(codes.Content)
 	response.SetMessageID(mid)
+	response.SetToken([]byte("request"))
 	handled := cc.handleSpecialMessages(response)
 	require.False(t, handled)
 	require.True(t, handlerCalled)
 	require.True(t, response.MatchedByMessageID())
 	response.Reset()
 	require.False(t, response.MatchedByMessageID(), "reused messages must not retain MID match state")
+}
+
+func TestMatchedMIDResponseMustCarryTokenOfRequest(t *testing.T) {
+	for _, tt := range []struct {
+		name         string
+		requestToken []byte
+		token        []byte
+		code         codes.Code
+		matched      bool
+	}{
+		{name: "token of the request", requestToken: []byte("observe"), token: []byte("observe"), code: codes.Content, matched: true},
+		{name: "empty acknowledgement", requestToken: []byte("observe"), code: codes.Empty, matched: true},
+		{name: "another token", requestToken: []byte("observe"), token: []byte("other"), code: codes.Content},
+		{name: "response without the token of the request", requestToken: []byte("observe"), code: codes.Content},
+		{name: "request and response without token", code: codes.Content, matched: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			session := newRecordingSession()
+			cfg := DefaultConfig
+			cc := NewConnWithOpts(session, &cfg)
+			defer func() { require.NoError(t, cc.Close()) }()
+
+			const mid = int32(0x789a)
+			request := cc.AcquireMessage(context.Background())
+			request.SetToken(tt.requestToken)
+			element := &midElement{handler: func(*responsewriter.ResponseWriter[*Conn], *pool.Message) {}}
+			element.private.msg = request
+			cc.midHandlerContainer.Store(mid, element)
+			response := cc.AcquireMessage(context.Background())
+			defer cc.ReleaseMessage(response)
+			response.SetType(message.Acknowledgement)
+			response.SetMessageID(mid)
+			response.SetToken(tt.token)
+			response.SetCode(tt.code)
+			cc.handleSpecialMessages(response)
+			require.Equal(t, tt.matched, response.MatchedByMessageID())
+		})
+	}
 }

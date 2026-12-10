@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/dsnet/golib/memfile"
+	"github.com/plgd-dev/go-coap/v3/internal/deregistration"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
@@ -1657,6 +1658,10 @@ func (b *BlockWise[C]) getOrCreateReceivedMessageGuard(
 	msg.SetSequence(r.Sequence())
 	msg.SetBody(memfile.New(make([]byte, 0, 1024)))
 	msg.SetCode(r.Code())
+	// The reassembled response is a piggybacked response if its first block
+	// is (see deregistration.IsLateNotification); it takes the type of its
+	// last block.
+	msg.SetMatchedByMessageID(r.MatchedByMessageID())
 	identity := blockProtectionIdentityFor(r)
 	mg := newRequestGuard(msg, matchingKey, receivedMessageSendingKey(exchangeKey, sendingKey), identity)
 	// Lock before publishing so later blocks cannot overtake the first block.
@@ -1842,6 +1847,11 @@ func rawOSCOREOptions(options message.Options) string {
 
 func (b *BlockWise[C]) processReceivedBlock(w *responsewriter.ResponseWriter[C], r *pool.Message, next func(w *responsewriter.ResponseWriter[C], r *pool.Message), block receivedBlock) (bool, error) {
 	sentRequest, endpointMismatch := b.getSentRequestWithEndpointStatus(block.exchangeKey, block.token, block.remoteAddr)
+	if sentRequest != nil && deregistration.IsLateNotification(sentRequest, r) {
+		// Not a block of the response to the deregistration.
+		b.cc.ReleaseMessage(sentRequest)
+		sentRequest = nil
+	}
 	if sentRequest != nil {
 		defer b.cc.ReleaseMessage(sentRequest)
 	}

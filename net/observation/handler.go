@@ -1,9 +1,11 @@
 package observation
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"sync"
 	"time"
@@ -145,7 +147,83 @@ func (h *Handler[C]) debugf(format string, args ...any) {
 	}
 }
 
+// registration returns req as Cancel repeats it to deregister (RFC 7641
+// section 3.6): its code, token, options and payload, copied so that later
+// changes of req do not affect it.
+func registration(req *pool.Message) (message.Message, error) {
+	options, err := req.Options().Clone()
+	if err != nil {
+		return message.Message{}, fmt.Errorf("cannot clone options: %w", err)
+	}
+	payload, err := readBodyKeepingOffset(req)
+	if err != nil {
+		return message.Message{}, fmt.Errorf("cannot read payload: %w", err)
+	}
+	return message.Message{
+		Token:   req.Token(),
+		Code:    req.Code(),
+		Options: options,
+		// ReadBody may return a slice of a larger buffer.
+		Payload: bytes.Clone(payload),
+	}, nil
+}
+
+// readBodyKeepingOffset reads the payload of req and leaves its body at the
+// offset where it was, also when reading fails.
+func readBodyKeepingOffset(req *pool.Message) (payload []byte, err error) {
+	body := req.Body()
+	if body == nil {
+		return nil, nil
+	}
+	offset, err := body.Seek(0, io.SeekCurrent)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if _, errS := body.Seek(offset, io.SeekStart); errS != nil {
+			payload = nil
+			err = errors.Join(err, errS)
+		}
+	}()
+	return req.ReadBody()
+}
+
+// NewObservation registers an observation with req, which Cancel repeats to
+// deregister.
 func (h *Handler[C]) NewObservation(req *pool.Message, observeFunc func(req *pool.Message)) (*Observation[C], error) {
+	return h.NewObservationWithPrepare(req, nil, observeFunc)
+}
+
+// NewObservationWithPrepare registers an observation with req, for a
+// transport that adds options of its own to the registration, such as
+// Q-Block2 or a generated Request-Tag. prepare, if not nil, adds them to req
+// after the registration is copied: Cancel repeats the registration without
+// them, while notifications continue with req as sent. prepare must not
+// change the code, token or payload of req.
+func (h *Handler[C]) NewObservationWithPrepare(req *pool.Message, prepare func(req *pool.Message) error, observeFunc func(req *pool.Message)) (*Observation[C], error) {
+	reg, err := registration(req)
+	if err != nil {
+		return nil, err
+	}
+	if prepare == nil {
+		return h.newObservation(req, reg, reg, observeFunc)
+	}
+	if err = prepare(req); err != nil {
+		return nil, err
+	}
+	options, err := req.Options().Clone()
+	if err != nil {
+		return nil, fmt.Errorf("cannot clone options: %w", err)
+	}
+	// prepare keeps the payload: both copies share it.
+	sent := reg
+	sent.Options = options
+	return h.newObservation(req, sent, reg, observeFunc)
+}
+
+// newObservation registers an observation with req; sent is req as sent, and
+// Cancel repeats registration.
+func (h *Handler[C]) newObservation(req *pool.Message, sent, registration message.Message, observeFunc func(req *pool.Message)) (_ *Observation[C], err error) {
 	observe, err := req.Observe()
 	if err != nil {
 		return nil, fmt.Errorf("cannot get observe option: %w", err)
@@ -157,16 +235,9 @@ func (h *Handler[C]) NewObservation(req *pool.Message, observeFunc func(req *poo
 	if len(token) == 0 {
 		return nil, errors.New("empty token")
 	}
-	options, err := req.Options().Clone()
-	if err != nil {
-		return nil, fmt.Errorf("cannot clone options: %w", err)
-	}
 	respObservationChan := make(chan respObservationMessage, 1)
-	o := newObservation(message.Message{
-		Token:   req.Token(),
-		Code:    req.Code(),
-		Options: options,
-	}, h, observeFunc, respObservationChan)
+	o := newObservation(sent, h, observeFunc, respObservationChan)
+	o.registration = registration
 	if peerClient, ok := any(h.cc).(interface{ RemoteAddr() net.Addr }); ok {
 		if remoteAddr := peerClient.RemoteAddr(); remoteAddr != nil {
 			o.peerEndpoint = remoteAddr.String()
@@ -221,7 +292,9 @@ func (h *Handler[C]) ForgetObservation(token message.Token) bool {
 	return ok && o.cleanUp()
 }
 
-// GetObservationRequest returns observation request for token
+// GetObservationRequest returns the observation request for token as sent,
+// without its payload: a request for further blocks of a notification carries
+// no payload, also for FETCH (RFC 7959 section 2.7, RFC 9177 section 10.3.3).
 func (h *Handler[C]) GetObservationRequest(token message.Token) (*pool.Message, bool) {
 	obs, ok := h.GetObservation(token.Hash())
 	if !ok {
@@ -263,7 +336,13 @@ type respObservationMessage struct {
 
 // Observation represents subscription to resource on the server
 type Observation[C Client] struct {
+	// req is the registration request as sent, with the options the
+	// transport added: block-wise and Q-Block transfers of notifications
+	// continue with it.
 	req message.Message
+	// registration is the registration request as the caller made it: Cancel
+	// repeats it to deregister.
+	registration message.Message
 	// peerEndpoint is the remote address captured when the Observe request was
 	// sent. Notifications from a different source are not accepted on endpoint-
 	// validated dispatch paths, even when their token matches.
@@ -308,6 +387,7 @@ func (o *Observation[C]) Canceled() bool {
 func newObservation[C Client](req message.Message, observationHandler *Handler[C], observeFunc func(req *pool.Message), respObservationChan chan respObservationMessage) *Observation[C] {
 	o := &Observation[C]{
 		req:                 req,
+		registration:        req,
 		waitForResponse:     *atomic.NewBool(true),
 		respObservationChan: respObservationChan,
 		observeFunc:         observeFunc,
@@ -377,6 +457,9 @@ func (o *Observation[C]) client() C {
 	return o.observationHandler.client()
 }
 
+// Request returns the registration request as sent, with the options the
+// transport added. Its Options and Payload are shared with the observation:
+// the caller must not modify them.
 func (o *Observation[C]) Request() message.Message {
 	return o.req
 }
@@ -387,7 +470,27 @@ func (o *Observation[C]) etag() []byte {
 	return o.private.etag
 }
 
-// Cancel remove observation from server. For recreate observation use Observe.
+// Cancel removes the observation from the server (RFC 7641 section 3.6) by
+// repeating the registration request with Observe set to 1: the same code,
+// options and payload, as the caller made it, without the options the
+// transport added. Only ETag differs: it is the ETag of the last
+// notification, if any. opts change that request: an option of opts replaces
+// every option of the registration with the same ID, and several options of
+// opts with the same ID are all sent; an ETag in opts replaces the ETag of
+// the last notification. Options of the registration that opts does not name
+// are kept; they cannot be removed. RFC 7641 section 3.6 lets a
+// deregistration differ from the registration in ETag only: an option of opts
+// with another ID makes it differ, and a server may then not match it to the
+// observation. For recreate observation use Observe.
+//
+// The response to the deregistration carries no Observe option (RFC 7641
+// section 4.1): until it arrives, a response with Observe on the token is
+// taken for a late notification. Over UDP and DTLS, a piggybacked response,
+// an acknowledgement of the deregistration, is accepted even with Observe.
+// A separate response with Observe, sent after an empty acknowledgement, and
+// any response with Observe over TCP cannot be told from a late
+// notification: against a server that sends one, Cancel waits until ctx is
+// done, so pass a ctx with a deadline.
 func (o *Observation[C]) Cancel(ctx context.Context, opts ...message.Option) error {
 	if !o.cleanUp() {
 		// observation was already cleanup
@@ -396,19 +499,31 @@ func (o *Observation[C]) Cancel(ctx context.Context, opts ...message.Option) err
 
 	req := o.client().AcquireMessage(ctx)
 	defer o.client().ReleaseMessage(req)
-	req.ResetOptionsTo(opts)
-	req.SetCode(codes.GET)
-	req.SetObserve(1)
-	if path, err := o.req.Options.Path(); err == nil {
-		if err := req.SetPath(path); err != nil {
-			return fmt.Errorf("cannot set path(%v): %w", path, err)
-		}
-	}
-	req.SetToken(o.req.Token)
-	etag := o.etag()
-	if len(etag) > 0 {
+	req.ResetOptionsTo(o.registration.Options)
+	req.Remove(message.ETag)
+	if etag := o.etag(); len(etag) > 0 {
 		_ = req.SetETag(etag) // ignore invalid etag
 	}
+	// Remove every ID opts set before adding any value, so that opts can
+	// carry several values of a repeatable option, and an ETag in opts
+	// replaces the one of the last notification.
+	removed := make(map[message.OptionID]struct{}, len(opts))
+	for _, opt := range opts {
+		if _, ok := removed[opt.ID]; ok {
+			continue
+		}
+		removed[opt.ID] = struct{}{}
+		req.Remove(opt.ID)
+	}
+	for _, opt := range opts {
+		req.AddOptionBytes(opt.ID, opt.Value)
+	}
+	req.SetCode(o.registration.Code)
+	req.SetObserve(1)
+	if len(o.registration.Payload) > 0 {
+		req.SetBody(bytes.NewReader(o.registration.Payload))
+	}
+	req.SetToken(o.registration.Token)
 	resp, err := o.observationHandler.do(req)
 	if err != nil {
 		return err

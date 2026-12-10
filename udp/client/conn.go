@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/plgd-dev/go-coap/v3/internal/deregistration"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
@@ -167,6 +168,19 @@ func (m *midElement) runCleanup() {
 	if runCleanup {
 		cleanup()
 	}
+}
+
+// carriesTokenOf reports whether r, matched to the request of m by message
+// ID, is an empty acknowledgement or carries the token of that request. A
+// piggybacked response with another token, or with none where the request had
+// one, does not answer the request (RFC 7252 section 5.3.2).
+func (m *midElement) carriesTokenOf(r *pool.Message) bool {
+	if r.Code() == codes.Empty {
+		return true
+	}
+	m.private.Lock()
+	defer m.private.Unlock()
+	return m.private.msg != nil && bytes.Equal(m.private.msg.Token(), r.Token())
 }
 
 func (m *midElement) ReleaseMessage(cc *Conn) {
@@ -340,6 +354,9 @@ type Conn struct {
 	debug                    config.DebugFunc
 	responseMsgCache         MessageCache
 	msgIDMutex               *MutexMap
+
+	// deregistrations holds the tokens of deregistrations in flight.
+	deregistrations *deregistration.Tracker
 
 	tokenHandlerContainer *coapSync.Map[uint64, HandlerFunc]
 	midHandlerContainer   *coapSync.Map[int32, *midElement]
@@ -605,6 +622,7 @@ func newConn(session Session, cfg *Config, cfgOpts ConnOptions) *Conn {
 		maxPendingMessages:                            cfg.MaxPendingMessages,
 		numOutstandingInteraction:                     semaphore.NewWeighted(math.MaxInt64),
 	}
+	cc.deregistrations = deregistration.NewTracker()
 	cc.msgID = cfgOpts.messageIDCounter
 	if cc.msgID == nil {
 		cc.msgID = atomic.NewUint32(pkgMath.CastTo[uint32](cfg.GetMID() - 0xffff/2))
@@ -776,6 +794,10 @@ func (cc *Conn) Close() error {
 }
 
 func (cc *Conn) doInternal(req *pool.Message) (_ *pool.Message, err error) {
+	// A deregistration is recorded before its response handler is registered
+	// and until that handler is removed (see
+	// deregistration.LoadResponseHandler).
+	defer cc.deregistrations.Start(req)()
 	respChan, removeHandler, err := client.RegisterRequestHandler(req.Token(), cc.tokenHandlerContainer, &cc.tokenlessHandler)
 	if err != nil {
 		return nil, err
@@ -1043,12 +1065,16 @@ func (cc *Conn) doObserve(req *pool.Message, observeFunc func(req *pool.Message)
 	if err != nil {
 		return nil, err
 	}
-	if useQ {
-		if prepareErr := cc.prepareQObservation(req); prepareErr != nil {
-			return nil, prepareErr
-		}
+	if !useQ {
+		return cc.observationHandler.NewObservation(req, observeFunc)
 	}
-	return cc.observationHandler.NewObservation(req, observeFunc)
+	// Reject a body Q-Block1 would not send before the observation copies it.
+	if err = checkQBlockRequestBodySize(req); err != nil {
+		return nil, err
+	}
+	// Cancel repeats the registration as the caller made it, without the
+	// Q-Block2 option and the Request-Tag that Q-Block adds.
+	return cc.observationHandler.NewObservationWithPrepare(req, cc.prepareQObservation, observeFunc)
 }
 
 func (cc *Conn) releaseOutstandingInteraction() {
@@ -1391,7 +1417,7 @@ func (cc *Conn) writeQBlockFetchObserve(req *pool.Message) (bool, error) {
 	if err != nil {
 		return true, err
 	}
-	response, err := cc.blockWise.DoQBlock1(req, szx, 16<<20, cc.doInternal)
+	response, err := cc.blockWise.DoQBlock1(req, szx, qBlockMaxRequestBodySize, cc.doInternal)
 	if err != nil {
 		return true, err
 	}
@@ -1604,7 +1630,9 @@ func (cc *Conn) handleTokenlessResponse(rw *responsewriter.ResponseWriter[*Conn]
 }
 
 func (cc *Conn) handleTokenResponse(rw *responsewriter.ResponseWriter[*Conn], rm *pool.Message) bool {
-	h, ok := cc.tokenHandlerContainer.LoadAndDelete(rm.Token().Hash())
+	// A late notification on the token of a deregistration is not its
+	// response: it is handled as unmatched.
+	h, ok := deregistration.LoadResponseHandler(cc.deregistrations, cc.tokenHandlerContainer, rm, true)
 	if !ok {
 		return false
 	}
@@ -2176,8 +2204,9 @@ func (cc *Conn) handleCachedDuplicate(w *responsewriter.ResponseWriter[*Conn], r
 func (cc *Conn) handleRequest(w *responsewriter.ResponseWriter[*Conn], req *pool.Message, cachedDuplicate bool) {
 	defer cc.inactivityMonitor.Notify()
 	reqMid := req.MessageID()
+	// The flag stays set: deregistration.IsLateNotification reads it while
+	// the message is handled. Reset clears it when the message is reused.
 	matchedMessageID := req.MatchedByMessageID()
-	req.SetMatchedByMessageID(false)
 
 	// The same message ID can not be handled concurrently
 	// for deduplication to work
@@ -2517,7 +2546,7 @@ func (cc *Conn) handleSpecialMessages(r *pool.Message) bool {
 		return false
 	}
 	if elem, ok := cc.midHandlerContainer.LoadAndDelete(r.MessageID()); ok {
-		r.SetMatchedByMessageID(true)
+		r.SetMatchedByMessageID(elem.carriesTokenOf(r))
 		elem.runCleanup()
 		elem.ReleaseMessage(cc)
 		resp := cc.AcquireMessage(cc.Context())

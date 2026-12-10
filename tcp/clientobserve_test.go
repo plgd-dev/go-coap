@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -12,6 +13,7 @@ import (
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
 	coapNet "github.com/plgd-dev/go-coap/v3/net"
+	"github.com/plgd-dev/go-coap/v3/net/blockwise"
 	"github.com/plgd-dev/go-coap/v3/net/responsewriter"
 	"github.com/plgd-dev/go-coap/v3/options"
 	"github.com/plgd-dev/go-coap/v3/tcp/client"
@@ -451,4 +453,285 @@ func (o *observer) observe(req *pool.Message) {
 		default:
 		}
 	}
+}
+
+func TestConnObserveCancelRepeatsRegistration(t *testing.T) {
+	type observedRequest struct {
+		code    codes.Code
+		token   []byte
+		observe uint32
+		options message.Options
+		payload []byte
+		err     error
+	}
+	l, err := coapNet.NewTCPListener("tcp", "")
+	require.NoError(t, err)
+	defer func() {
+		errC := l.Close()
+		require.NoError(t, errC)
+	}()
+	var wg sync.WaitGroup
+	defer wg.Wait()
+
+	// The handler runs outside the test goroutine: it reports what it saw
+	// over the channel and the test checks it.
+	requests := make(chan observedRequest, 2)
+	s := NewServer(options.WithHandlerFunc(func(w *responsewriter.ResponseWriter[*client.Conn], r *pool.Message) {
+		got := observedRequest{code: r.Code(), token: bytes.Clone(r.Token())}
+		defer func() { requests <- got }()
+		got.observe, got.err = r.Observe()
+		if got.err != nil {
+			return
+		}
+		got.options, got.err = r.Options().Clone()
+		if got.err != nil {
+			return
+		}
+		var payload []byte
+		payload, got.err = r.ReadBody()
+		if got.err != nil {
+			return
+		}
+		got.payload = bytes.Clone(payload)
+		got.err = w.SetResponse(codes.Content, message.TextPlain, bytes.NewReader([]byte("ok")))
+		if got.err != nil || got.observe != 0 {
+			return
+		}
+		w.Message().SetObserve(2)
+		got.err = w.Message().SetETag([]byte("etag-1"))
+	}))
+	defer s.Stop()
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		errS := s.Serve(l)
+		assert.NoError(t, errS)
+	}()
+
+	cc, err := Dial(l.Addr().String())
+	require.NoError(t, err)
+	defer func() {
+		errC := cc.Close()
+		require.NoError(t, errC)
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second*10)
+	defer cancel()
+	receive := func() observedRequest {
+		select {
+		case got := <-requests:
+			require.NoError(t, got.err)
+			return got
+		case <-ctx.Done():
+			require.NoError(t, ctx.Err())
+			return observedRequest{}
+		}
+	}
+	// The callback runs after the client stored the ETag of the
+	// notification, which Observe may return before.
+	notified := make(chan struct{}, 1)
+	obs, err := cc.Observe(ctx, testObservePath, func(*pool.Message) {
+		select {
+		case notified <- struct{}{}:
+		default:
+		}
+	},
+		message.Option{ID: message.URIQuery, Value: []byte("rt=sensor")},
+		message.Option{ID: message.Accept, Value: []byte{byte(message.AppCBOR)}},
+	)
+	require.NoError(t, err)
+	registration := receive()
+	require.Equal(t, uint32(0), registration.observe)
+
+	select {
+	case <-notified:
+	case <-ctx.Done():
+		require.NoError(t, ctx.Err())
+	}
+	err = obs.Cancel(ctx,
+		message.Option{ID: message.URIQuery, Value: []byte("a=1")},
+		message.Option{ID: message.URIQuery, Value: []byte("b=2")},
+	)
+	require.NoError(t, err)
+	got := receive()
+	require.Equal(t, codes.GET, got.code)
+	require.Equal(t, registration.token, got.token)
+	require.Equal(t, uint32(1), got.observe)
+	require.Empty(t, got.payload)
+	path, err := got.options.Path()
+	require.NoError(t, err)
+	require.Equal(t, testObservePath, path)
+	queries, err := got.options.Queries()
+	require.NoError(t, err)
+	require.Equal(t, []string{"a=1", "b=2"}, queries)
+	accept, err := got.options.Accept()
+	require.NoError(t, err)
+	require.Equal(t, message.AppCBOR, accept)
+	etag, err := got.options.GetBytes(message.ETag)
+	require.NoError(t, err)
+	require.Equal(t, []byte("etag-1"), etag)
+}
+
+// TestConnDeregistrationSkipsLateNotification checks that a notification
+// the server sends on the token of a deregistration before its response is
+// not taken for the response, which carries no Observe option (RFC 7641
+// section 4.1).
+func TestConnDeregistrationSkipsLateNotification(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		body []byte
+	}{
+		{name: "single", body: []byte("late")},
+		// Sent block-wise: the first block carries Observe.
+		{name: "blockwise", body: bytes.Repeat([]byte("late"), 64)},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			testConnDeregistrationSkipsLateNotification(t, tt.body)
+		})
+	}
+}
+
+func testConnDeregistrationSkipsLateNotification(t *testing.T, notificationBody []byte) {
+	l, err := coapNet.NewTCPListener("tcp", "")
+	require.NoError(t, err)
+	defer func() {
+		errC := l.Close()
+		require.NoError(t, errC)
+	}()
+	var wg sync.WaitGroup
+	defer wg.Wait()
+
+	// The handler runs once per request: requests for further blocks of the
+	// notification must not reach it either.
+	errs := make(chan error, 4)
+	// The server monitor counts requests for further blocks of the
+	// notification: the client must not ask for them.
+	var continuations atomic.Int32
+	monitor := options.WithRequestMonitor(func(_ *client.Conn, req *pool.Message) (bool, error) {
+		if req.HasOption(message.Block2) {
+			continuations.Add(1)
+		}
+		return false, nil
+	})
+	s := NewServer(options.WithHandlerFunc(func(w *responsewriter.ResponseWriter[*client.Conn], r *pool.Message) {
+		if observe, errO := r.Observe(); errO != nil || observe != 1 {
+			// TCP sends block-wise only to a peer that announced it in CSM
+			// (RFC 8323 section 5.3.2).
+			if errW := writeBlockwiseCSM(w.Conn()); errW != nil {
+				t.Errorf("cannot write CSM: %v", errW)
+			}
+			if errW := w.SetResponse(codes.Content, message.TextPlain, nil); errW != nil {
+				t.Errorf("cannot set response: %v", errW)
+			}
+			return
+		}
+		notification := w.Conn().AcquireMessage(r.Context())
+		defer w.Conn().ReleaseMessage(notification)
+		notification.SetCode(codes.Content)
+		notification.SetToken(r.Token())
+		notification.SetObserve(3)
+		notification.SetContentFormat(message.TextPlain)
+		notification.SetBody(bytes.NewReader(notificationBody))
+		errW := w.Conn().WriteMessage(notification)
+		if errW == nil {
+			errW = w.SetResponse(codes.Content, message.TextPlain, bytes.NewReader([]byte("deregistered")))
+		}
+		select {
+		case errs <- errW:
+		default:
+		}
+	}), options.WithBlockwise(true, blockwise.SZX16, time.Second*10), monitor)
+	defer s.Stop()
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		errS := s.Serve(l)
+		assert.NoError(t, errS)
+	}()
+
+	cc, err := Dial(l.Addr().String(), options.WithBlockwise(true, blockwise.SZX16, time.Second*10))
+	require.NoError(t, err)
+	defer func() {
+		errC := cc.Close()
+		require.NoError(t, errC)
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second*10)
+	defer cancel()
+	require.NoError(t, writeBlockwiseCSM(cc))
+	negotiated, err := cc.Get(ctx, testObservePath)
+	require.NoError(t, err)
+	cc.ReleaseMessage(negotiated)
+	req, err := cc.NewGetRequest(ctx, testObservePath)
+	require.NoError(t, err)
+	defer cc.ReleaseMessage(req)
+	req.SetObserve(1)
+	resp, err := cc.Do(req)
+	require.NoError(t, err)
+	defer cc.ReleaseMessage(resp)
+	require.NoError(t, <-errs)
+	require.False(t, resp.HasOption(message.Observe))
+	body, err := resp.ReadBody()
+	require.NoError(t, err)
+	require.Equal(t, []byte("deregistered"), body)
+	// A request for further blocks would follow the first block at once.
+	time.Sleep(100 * time.Millisecond)
+	require.Zero(t, continuations.Load())
+	require.Empty(t, errs)
+}
+
+func writeBlockwiseCSM(cc *client.Conn) error {
+	csm := cc.AcquireMessage(cc.Context())
+	defer cc.ReleaseMessage(csm)
+	csm.SetCode(codes.CSM)
+	csm.SetOptionBytes(message.TCPBlockWiseTransfer, nil)
+	return cc.WriteMessage(csm)
+}
+
+// TestConnDeregistrationWaitsForResponseWithoutObserve covers a server that
+// keeps the Observe option in its response to a deregistration, against RFC
+// 7641 section 4.1. Over TCP nothing tells that response from a late
+// notification, so the deregistration ends with the deadline of its context.
+func TestConnDeregistrationWaitsForResponseWithoutObserve(t *testing.T) {
+	l, err := coapNet.NewTCPListener("tcp", "")
+	require.NoError(t, err)
+	defer func() {
+		errC := l.Close()
+		require.NoError(t, errC)
+	}()
+	var wg sync.WaitGroup
+	defer wg.Wait()
+
+	s := NewServer(options.WithHandlerFunc(func(w *responsewriter.ResponseWriter[*client.Conn], _ *pool.Message) {
+		if errW := w.SetResponse(codes.Content, message.TextPlain, bytes.NewReader([]byte("deregistered"))); errW != nil {
+			return
+		}
+		w.Message().SetObserve(5)
+	}))
+	defer s.Stop()
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		errS := s.Serve(l)
+		assert.NoError(t, errS)
+	}()
+
+	cc, err := Dial(l.Addr().String())
+	require.NoError(t, err)
+	defer func() {
+		errC := cc.Close()
+		require.NoError(t, errC)
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	req, err := cc.NewGetRequest(ctx, "/obs")
+	require.NoError(t, err)
+	defer cc.ReleaseMessage(req)
+	req.SetObserve(1)
+	_, err = cc.Do(req)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
 }

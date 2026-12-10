@@ -544,7 +544,13 @@ func (b *Engine[C]) prepareQ1ResponseRequest(w *responsewriter.ResponseWriter[C]
 	request := b.cloneMessage(r)
 	request.Remove(message.QBlock1)
 	request.Remove(message.Size1)
-	if observe, observeErr := r.Observe(); observeErr == nil && observe == 0 && r.HasOption(message.QBlock2) {
+	// RFC 9177 does not say which token of a Q-Block1 body names the
+	// observation of a registration or deregistration (RFC 7641 section 3.6).
+	// This library takes the token of the first payload, which its client keeps
+	// for that payload; later payloads use new tokens. A deregistration
+	// repeats the registration as the client made it, which may have had no
+	// Q-Block2 option.
+	if restoresInitialToken(r) {
 		request.SetToken(transfer.initialToken)
 	}
 	request.SetBody(body)
@@ -554,6 +560,14 @@ func (b *Engine[C]) prepareQ1ResponseRequest(w *responsewriter.ResponseWriter[C]
 	next(w, request)
 	b.releaseUnlessHijacked(request, generation)
 	return q2Request, nil
+}
+
+func restoresInitialToken(r *pool.Message) bool {
+	observe, err := r.Observe()
+	if err != nil {
+		return false
+	}
+	return observe == 1 || observe == 0 && r.HasOption(message.QBlock2)
 }
 
 func (b *Engine[C]) completeQ1Response(w *responsewriter.ResponseWriter[C], r *pool.Message,

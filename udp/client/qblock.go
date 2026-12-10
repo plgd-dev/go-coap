@@ -66,6 +66,25 @@ func (cc *Conn) selectQBlock(req *pool.Message) (bool, error) {
 	return supported, err
 }
 
+// qBlockMaxRequestBodySize limits a request body that Q-Block1 sends.
+const qBlockMaxRequestBodySize = 16 << 20
+
+// checkQBlockRequestBodySize rejects a request body that Q-Block1 would not
+// send, without reading it.
+func checkQBlockRequestBodySize(req *pool.Message) error {
+	if req.Body() == nil {
+		return nil
+	}
+	size, err := req.BodySize()
+	if err != nil {
+		return fmt.Errorf("cannot get size of payload: %w", err)
+	}
+	if size < 0 || size > qBlockMaxRequestBodySize {
+		return blockwise.ErrQBlockTooLarge
+	}
+	return nil
+}
+
 func (cc *Conn) doQBlock(req *pool.Message) (*pool.Message, error) {
 	req.UpsertType(message.Confirmable)
 	if req.Body() != nil {
@@ -73,7 +92,7 @@ func (cc *Conn) doQBlock(req *pool.Message) (*pool.Message, error) {
 		if err != nil {
 			return nil, err
 		}
-		return cc.blockWise.DoQBlock1(req, szx, 16<<20, cc.doInternal)
+		return cc.blockWise.DoQBlock1(req, szx, qBlockMaxRequestBodySize, cc.doInternal)
 	}
 	szx, err := cc.qBlockResponseSZX()
 	if err != nil {
@@ -388,6 +407,9 @@ func (cc *Conn) routeQBlockResponse(msg *pool.Message) bool {
 		return true
 	}
 	observation.CopyAuthenticatedSequenceNumber(msg.Context(), copyMsg)
+	// A piggybacked response to a deregistration is told by it (see
+	// deregistration.IsLateNotification).
+	copyMsg.SetMatchedByMessageID(msg.MatchedByMessageID())
 	select {
 	case route.messages <- copyMsg:
 	default:
@@ -943,13 +965,25 @@ func (cc *Conn) forgetQNotificationToken(token message.Token) {
 	}
 }
 
+// checkQObservationCancellation forgets the Q-Block notifications sent on
+// the token of a deregistration. A deregistration repeats the registration
+// (RFC 7641 section 3.6), so it is a GET or a FETCH (RFC 8132 section 2.4).
+// Of a deregistration sent in several Q-Block1 payloads, only the first one
+// carries the token of the observation, so the later ones are skipped
+// rather than searched for.
 func (cc *Conn) checkQObservationCancellation(msg *pool.Message) {
-	if msg.Code() != codes.GET {
+	if msg.Code() != codes.GET && msg.Code() != codes.FETCH {
 		return
 	}
-	if observe, err := msg.Observe(); err == nil && observe == 1 {
-		cc.forgetQNotificationToken(msg.Token())
+	if observe, err := msg.Observe(); err != nil || observe != 1 {
+		return
 	}
+	if value, err := msg.GetOptionUint32(message.QBlock1); err == nil {
+		if _, num, _, errD := blockwise.DecodeQBlockOption(value); errD == nil && num != 0 {
+			return
+		}
+	}
+	cc.forgetQNotificationToken(msg.Token())
 }
 
 func (cc *Conn) handleQNotificationAcknowledgement(msg *pool.Message) {

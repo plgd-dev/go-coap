@@ -5,6 +5,7 @@ import (
 	"context"
 	"io"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -12,8 +13,10 @@ import (
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
 	coapNet "github.com/plgd-dev/go-coap/v3/net"
+	"github.com/plgd-dev/go-coap/v3/net/blockwise"
 	"github.com/plgd-dev/go-coap/v3/net/responsewriter"
 	"github.com/plgd-dev/go-coap/v3/options"
+	coapErrors "github.com/plgd-dev/go-coap/v3/pkg/errors"
 	"github.com/plgd-dev/go-coap/v3/udp"
 	"github.com/plgd-dev/go-coap/v3/udp/client"
 	"github.com/stretchr/testify/assert"
@@ -531,5 +534,442 @@ func newTestDebugLogger(t *testing.T) func(format string, args ...any) {
 			return
 		}
 		t.Logf(format, args...)
+	}
+}
+
+// observedRequest is what the server saw of a request.
+type observedRequest struct {
+	code    codes.Code
+	token   []byte
+	observe uint32
+	options message.Options
+	payload []byte
+	err     error
+}
+
+func newObservedRequest(r *pool.Message) observedRequest {
+	got := observedRequest{code: r.Code(), token: bytes.Clone(r.Token())}
+	got.observe, got.err = r.Observe()
+	if got.err != nil {
+		return got
+	}
+	got.options, got.err = r.Options().Clone()
+	if got.err != nil {
+		return got
+	}
+	var payload []byte
+	payload, got.err = r.ReadBody()
+	got.payload = bytes.Clone(payload)
+	return got
+}
+
+func TestConnObserveCancelRepeatsRegistration(t *testing.T) {
+	registrationPayload := []byte(`{"filter":"temperature"}`)
+	notificationETag := []byte("etag-1")
+	tests := []struct {
+		name        string
+		opts        message.Options
+		wantQueries []string
+		wantETag    []byte
+	}{
+		{
+			name:        "registration",
+			wantQueries: []string{"rt=sensor", "if=a"},
+			wantETag:    notificationETag,
+		},
+		{
+			name: "opts replace the registration's options with the same ID",
+			opts: message.Options{
+				{ID: message.URIQuery, Value: []byte("a=1")},
+				{ID: message.URIQuery, Value: []byte("b=2")},
+			},
+			wantQueries: []string{"a=1", "b=2"},
+			wantETag:    notificationETag,
+		},
+		{
+			name:        "ETag of opts wins",
+			opts:        message.Options{{ID: message.ETag, Value: []byte("etag-2")}},
+			wantQueries: []string{"rt=sensor", "if=a"},
+			wantETag:    []byte("etag-2"),
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			l, err := coapNet.NewListenUDP("udp", "")
+			require.NoError(t, err)
+			defer func() {
+				errC := l.Close()
+				require.NoError(t, errC)
+			}()
+			var wg sync.WaitGroup
+			defer wg.Wait()
+
+			// The handler runs outside the test goroutine: it reports what it
+			// saw over the channel and the test checks it.
+			requests := make(chan observedRequest, 2)
+			s := udp.NewServer(options.WithHandlerFunc(func(w *responsewriter.ResponseWriter[*client.Conn], r *pool.Message) {
+				got := newObservedRequest(r)
+				defer func() { requests <- got }()
+				if got.err != nil {
+					return
+				}
+				got.err = w.SetResponse(codes.Content, message.TextPlain, bytes.NewReader([]byte("ok")))
+				if got.err != nil || got.observe != 0 {
+					return
+				}
+				w.Message().SetObserve(2)
+				got.err = w.Message().SetETag(notificationETag)
+			}))
+			defer s.Stop()
+
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				errS := s.Serve(l)
+				assert.NoError(t, errS)
+			}()
+
+			cc, err := udp.Dial(l.LocalAddr().String())
+			require.NoError(t, err)
+			defer func() {
+				errC := cc.Close()
+				require.NoError(t, errC)
+			}()
+
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second*10)
+			defer cancel()
+			req, err := cc.NewFetchRequest(ctx, testObservePath, message.AppJSON, bytes.NewReader(registrationPayload))
+			require.NoError(t, err)
+			defer cc.ReleaseMessage(req)
+			req.SetObserve(0)
+			req.AddQuery("rt=sensor")
+			req.AddQuery("if=a")
+			req.SetAccept(message.AppCBOR)
+			// The callback runs after the client stored the ETag of the
+			// notification, which DoObserve may return before.
+			notified := make(chan struct{}, 1)
+			obs, err := cc.DoObserve(req, func(*pool.Message) {
+				select {
+				case notified <- struct{}{}:
+				default:
+				}
+			})
+			require.NoError(t, err)
+
+			receive := func() observedRequest {
+				select {
+				case got := <-requests:
+					require.NoError(t, got.err)
+					return got
+				case <-ctx.Done():
+					require.NoError(t, ctx.Err())
+					return observedRequest{}
+				}
+			}
+			registration := receive()
+			require.Equal(t, codes.FETCH, registration.code)
+			require.Equal(t, uint32(0), registration.observe)
+			require.Equal(t, registrationPayload, registration.payload)
+
+			select {
+			case <-notified:
+			case <-ctx.Done():
+				require.NoError(t, ctx.Err())
+			}
+			err = obs.Cancel(ctx, tt.opts...)
+			require.NoError(t, err)
+			got := receive()
+			require.Equal(t, codes.FETCH, got.code)
+			require.Equal(t, registration.token, got.token)
+			require.Equal(t, uint32(1), got.observe)
+			require.Equal(t, registrationPayload, got.payload)
+			path, err := got.options.Path()
+			require.NoError(t, err)
+			require.Equal(t, testObservePath, path)
+			queries, err := got.options.Queries()
+			require.NoError(t, err)
+			require.Equal(t, tt.wantQueries, queries)
+			contentFormat, err := got.options.ContentFormat()
+			require.NoError(t, err)
+			require.Equal(t, message.AppJSON, contentFormat)
+			accept, err := got.options.Accept()
+			require.NoError(t, err)
+			require.Equal(t, message.AppCBOR, accept)
+			etag, err := got.options.GetBytes(message.ETag)
+			require.NoError(t, err)
+			require.Equal(t, tt.wantETag, etag)
+			require.False(t, got.options.HasOption(message.QBlock2))
+			require.False(t, got.options.HasOption(message.RequestTag))
+		})
+	}
+}
+
+// TestConnDeregistrationSkipsLateNotification checks that a notification
+// the server sends on the token of a deregistration before its response is
+// not taken for the response, which carries no Observe option (RFC 7641
+// section 4.1).
+func TestConnDeregistrationSkipsLateNotification(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		body []byte
+	}{
+		{name: "single", body: []byte("late")},
+		// Sent block-wise: the first block carries Observe.
+		{name: "blockwise", body: bytes.Repeat([]byte("late"), 64)},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			testConnDeregistrationSkipsLateNotification(t, tt.body)
+		})
+	}
+}
+
+func testConnDeregistrationSkipsLateNotification(t *testing.T, notificationBody []byte) {
+	l, err := coapNet.NewListenUDP("udp", "")
+	require.NoError(t, err)
+	defer func() {
+		errC := l.Close()
+		require.NoError(t, errC)
+	}()
+	var wg sync.WaitGroup
+	defer wg.Wait()
+
+	// The handler runs once per request: requests for further blocks of the
+	// notification must not reach it either.
+	errs := make(chan error, 4)
+	// The server monitor counts requests for further blocks of the
+	// notification: the client must not ask for them.
+	var continuations atomic.Int32
+	monitor := options.WithRequestMonitor(func(_ *client.Conn, req *pool.Message) (bool, error) {
+		if req.HasOption(message.Block2) {
+			continuations.Add(1)
+		}
+		return false, nil
+	})
+	s := udp.NewServer(options.WithHandlerFunc(func(w *responsewriter.ResponseWriter[*client.Conn], r *pool.Message) {
+		notification := w.Conn().AcquireMessage(r.Context())
+		defer w.Conn().ReleaseMessage(notification)
+		notification.SetCode(codes.Content)
+		notification.SetType(message.NonConfirmable)
+		notification.SetToken(r.Token())
+		notification.SetObserve(3)
+		notification.SetContentFormat(message.TextPlain)
+		notification.SetBody(bytes.NewReader(notificationBody))
+		errW := w.Conn().WriteMessage(notification)
+		if errW == nil {
+			errW = w.SetResponse(codes.Content, message.TextPlain, bytes.NewReader([]byte("deregistered")))
+		}
+		select {
+		case errs <- errW:
+		default:
+		}
+	}), options.WithBlockwise(true, blockwise.SZX16, time.Second*10), monitor)
+	defer s.Stop()
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		errS := s.Serve(l)
+		assert.NoError(t, errS)
+	}()
+
+	cc, err := udp.Dial(l.LocalAddr().String(), options.WithBlockwise(true, blockwise.SZX16, time.Second*10))
+	require.NoError(t, err)
+	defer func() {
+		errC := cc.Close()
+		require.NoError(t, errC)
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second*10)
+	defer cancel()
+	req, err := cc.NewGetRequest(ctx, testObservePath)
+	require.NoError(t, err)
+	defer cc.ReleaseMessage(req)
+	req.SetObserve(1)
+	resp, err := cc.Do(req)
+	require.NoError(t, err)
+	defer cc.ReleaseMessage(resp)
+	require.NoError(t, <-errs)
+	require.False(t, resp.HasOption(message.Observe))
+	body, err := resp.ReadBody()
+	require.NoError(t, err)
+	require.Equal(t, []byte("deregistered"), body)
+	// A request for further blocks would follow the first block at once.
+	time.Sleep(100 * time.Millisecond)
+	require.Zero(t, continuations.Load())
+	require.Empty(t, errs)
+}
+
+// TestConnDeregistrationAcceptsPiggybackedResponseWithObserve covers a server
+// that keeps the Observe option in its response to a deregistration, against
+// RFC 7641 section 4.1. A piggybacked response is matched to the
+// deregistration by message ID, so it is not taken for a late notification.
+func TestConnDeregistrationAcceptsPiggybackedResponseWithObserve(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		body []byte
+	}{
+		{name: "single", body: []byte("deregistered")},
+		// Sent block-wise: the piggybacked first block carries Observe.
+		{name: "blockwise", body: bytes.Repeat([]byte("deregistered"), 16)},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			testConnDeregistrationAcceptsPiggybackedResponseWithObserve(t, tt.body)
+		})
+	}
+}
+
+func testConnDeregistrationAcceptsPiggybackedResponseWithObserve(t *testing.T, responseBody []byte) {
+	l, err := coapNet.NewListenUDP("udp", "")
+	require.NoError(t, err)
+	defer func() {
+		errC := l.Close()
+		require.NoError(t, errC)
+	}()
+	var wg sync.WaitGroup
+	defer wg.Wait()
+
+	s := udp.NewServer(options.WithHandlerFunc(func(w *responsewriter.ResponseWriter[*client.Conn], r *pool.Message) {
+		if errW := w.SetResponse(codes.Content, message.TextPlain, bytes.NewReader(responseBody)); errW != nil {
+			return
+		}
+		// Only the first block: Observe in a later one makes the server
+		// start its block-wise response again.
+		if !r.HasOption(message.Block2) {
+			w.Message().SetObserve(5)
+		}
+	}), options.WithBlockwise(true, blockwise.SZX16, time.Second*10))
+	defer s.Stop()
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		errS := s.Serve(l)
+		assert.NoError(t, errS)
+	}()
+
+	cc, err := udp.Dial(l.LocalAddr().String(), options.WithBlockwise(true, blockwise.SZX16, time.Second*10))
+	require.NoError(t, err)
+	defer func() {
+		errC := cc.Close()
+		require.NoError(t, errC)
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second*5)
+	defer cancel()
+	req, err := cc.NewGetRequest(ctx, testObservePath)
+	require.NoError(t, err)
+	defer cc.ReleaseMessage(req)
+	req.SetType(message.Confirmable)
+	req.SetObserve(1)
+	resp, err := cc.Do(req)
+	require.NoError(t, err)
+	defer cc.ReleaseMessage(resp)
+	body, err := resp.ReadBody()
+	require.NoError(t, err)
+	require.Equal(t, responseBody, body)
+}
+
+// TestConnDeregistrationWithTakenTokenKeepsTheOneInFlight checks that a
+// deregistration that fails because its token is taken does not end the
+// tracking of the deregistration in flight with that token.
+func TestConnDeregistrationWithTakenTokenKeepsTheOneInFlight(t *testing.T) {
+	l, err := coapNet.NewListenUDP("udp", "")
+	require.NoError(t, err)
+	defer func() {
+		errC := l.Close()
+		require.NoError(t, errC)
+	}()
+	var wg sync.WaitGroup
+	defer wg.Wait()
+
+	received := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseServer := func() { releaseOnce.Do(func() { close(release) }) }
+	errs := make(chan error, 1)
+	s := udp.NewServer(options.WithHandlerFunc(func(w *responsewriter.ResponseWriter[*client.Conn], r *pool.Message) {
+		close(received)
+		<-release
+		notification := w.Conn().AcquireMessage(r.Context())
+		defer w.Conn().ReleaseMessage(notification)
+		notification.SetCode(codes.Content)
+		notification.SetType(message.NonConfirmable)
+		notification.SetToken(r.Token())
+		notification.SetObserve(3)
+		notification.SetContentFormat(message.TextPlain)
+		notification.SetBody(bytes.NewReader([]byte("late")))
+		errW := w.Conn().WriteMessage(notification)
+		if errW == nil {
+			errW = w.SetResponse(codes.Content, message.TextPlain, bytes.NewReader([]byte("deregistered")))
+		}
+		errs <- errW
+	}))
+	defer s.Stop()
+	defer releaseServer()
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		errS := s.Serve(l)
+		assert.NoError(t, errS)
+	}()
+
+	// Without block-wise transfer, the second request reaches the token
+	// handler map of the connection.
+	// The parallel request limits would make the second request wait for
+	// the first.
+	cc, err := udp.Dial(l.LocalAddr().String(), options.WithBlockwise(false, blockwise.SZX1024, time.Second),
+		options.WithLimitClientParallelRequest(2), options.WithLimitClientEndpointParallelRequest(2))
+	require.NoError(t, err)
+	defer func() {
+		errC := cc.Close()
+		require.NoError(t, errC)
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second*10)
+	defer cancel()
+	newDeregistration := func() *pool.Message {
+		req, errR := cc.NewGetRequest(ctx, testObservePath)
+		require.NoError(t, errR)
+		req.SetToken([]byte("observe"))
+		req.SetObserve(1)
+		return req
+	}
+	first := newDeregistration()
+	type result struct {
+		body []byte
+		err  error
+	}
+	results := make(chan result, 1)
+	go func() {
+		defer cc.ReleaseMessage(first)
+		resp, errD := cc.Do(first)
+		if errD != nil {
+			results <- result{err: errD}
+			return
+		}
+		defer cc.ReleaseMessage(resp)
+		body, errD := resp.ReadBody()
+		results <- result{body: body, err: errD}
+	}()
+	select {
+	case <-received:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+
+	second := newDeregistration()
+	defer cc.ReleaseMessage(second)
+	_, err = cc.Do(second)
+	require.ErrorIs(t, err, coapErrors.ErrKeyAlreadyExists)
+
+	releaseServer()
+	require.NoError(t, <-errs)
+	select {
+	case got := <-results:
+		require.NoError(t, got.err)
+		require.Equal(t, []byte("deregistered"), got.body)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
 	}
 }

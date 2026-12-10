@@ -88,7 +88,11 @@ func (s *q1BodySender[C]) sendBlock(num int64) error {
 	value, _ := EncodeQBlockOption(s.szx, num, more)
 	part := s.b.cloneMessage(s.request)
 	defer s.b.cc.ReleaseMessage(part)
-	if s.sentRequests > 0 {
+	// For an Observe registration or deregistration, a server of this library
+	// takes the token of the payload with NUM 0 for the token of the
+	// observation, a convention RFC 9177 does not set: a retransmitted first
+	// payload keeps it.
+	if s.sentRequests > 0 && (num != 0 || !s.request.HasOption(message.Observe)) {
 		token, tokenErr := s.exchange.NewToken()
 		if tokenErr != nil {
 			return tokenErr
@@ -226,7 +230,8 @@ func (s *q1BodySender[C]) final(response *pool.Message) (*pool.Message, error) {
 }
 
 func (s *q1BodySender[C]) receive() (*pool.Message, error) {
-	return receiveQBlockResponse(s.request.Context(), s.exchange, s.deadline)
+	return receiveQBlockResponseTo(s.request, s.exchange, s.deadline, s.b.cc.ReleaseMessage,
+		isLateNotificationTo(s.request))
 }
 
 func (s *q1BodySender[C]) run() (*pool.Message, error) {

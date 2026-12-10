@@ -79,10 +79,15 @@ func udpPoolMessageToOSCOREMessage(msg *pool.Message) (message.Message, error) {
 	}, nil
 }
 
+// setMessagePreservingControlMessage replaces the message of msg and keeps
+// what the transport recorded on receipt: the control message, and whether
+// the message was matched to a request by message ID.
 func setMessagePreservingControlMessage(msg *pool.Message, replacement message.Message) {
 	controlMessage := msg.ControlMessage()
+	matched := msg.MatchedByMessageID()
 	msg.SetMessage(replacement)
 	msg.SetControlMessage(controlMessage)
+	msg.SetMatchedByMessageID(matched)
 }
 
 type oscoreOuterBlockwiseContextKey struct{}
