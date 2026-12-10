@@ -35,7 +35,7 @@ import (
 func TestServerCleanUpConns(t *testing.T) {
 	dtlsCfg := &piondtls.Config{
 		PSK: func(hint []byte) ([]byte, error) {
-			fmt.Printf("Hint: %s \n", hint)
+			fmt.Printf("Hint: %q\n", hint)
 			return []byte{0xAB, 0xC1, 0x23}, nil
 		},
 		PSKIdentityHint: []byte("Pion DTLS Server"),
@@ -608,7 +608,7 @@ func TestServerHandshakeTimeout(t *testing.T) {
 func TestServerCleanUpConnsWithOptions(t *testing.T) {
 	serverOpts := coapNet.NewDTLSServerOptions(
 		piondtls.WithPSK(func(hint []byte) ([]byte, error) {
-			fmt.Printf("Hint: %s \n", hint)
+			fmt.Printf("Hint: %q\n", hint)
 			return []byte{0xAB, 0xC1, 0x23}, nil
 		}),
 		piondtls.WithPSKIdentityHint([]byte("Pion DTLS Server")),
@@ -616,7 +616,7 @@ func TestServerCleanUpConnsWithOptions(t *testing.T) {
 	)
 	clientOpts := dtls.NewDTLSClientOptions(
 		piondtls.WithPSK(func(hint []byte) ([]byte, error) {
-			fmt.Printf("Hint: %s \n", hint)
+			fmt.Printf("Hint: %q\n", hint)
 			return []byte{0xAB, 0xC1, 0x23}, nil
 		}),
 		piondtls.WithPSKIdentityHint([]byte("Pion DTLS Server")),

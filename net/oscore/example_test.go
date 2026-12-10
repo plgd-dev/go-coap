@@ -76,7 +76,7 @@ func ExampleContext_directAPI() {
 	if err != nil {
 		panic(err)
 	}
-	fmt.Printf("authenticated payload: %s\n", response.Payload)
+	fmt.Printf("authenticated payload: %q\n", response.Payload)
 	fmt.Printf("duplicate protection rejected: %t\n", errors.Is(duplicateErr, oscore.ErrReplay))
 
 	observeRequestOptions, _, err := (message.Options{}).SetObserve(nil, 0)
@@ -117,7 +117,7 @@ func ExampleContext_directAPI() {
 	}
 	fmt.Printf("Observe notifications accepted: %t\n", notificationsAccepted)
 	// Output:
-	// authenticated payload: not found
+	// authenticated payload: "not found"
 	// duplicate protection rejected: true
 	// Observe notifications accepted: true
 }
