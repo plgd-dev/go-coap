@@ -8,8 +8,9 @@ import (
 
 // GetETag calculates an ETag from the whole payload of r: the first 8 bytes
 // (the maximum ETag length, RFC 7252 section 5.10.6) of its SHA-256 digest. A
-// nil r is treated as an empty payload. The position of r is restored, also
-// when reading fails.
+// nil r is treated as an empty payload. GetETag returns r to its position,
+// also when reading fails; only when r cannot report or restore its position
+// is it left elsewhere, and the error says so.
 //
 // An 8-byte ETag identifies a representation; it does not protect its
 // integrity: whoever controls two representations can make their ETags
