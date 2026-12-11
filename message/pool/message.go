@@ -49,7 +49,6 @@ const (
 	valueBufferSize = 256
 
 	defaultOptionsCapacity = 16
-	maxDecodedOptions      = 1024
 )
 
 func NewMessage(ctx context.Context) *Message {
@@ -630,16 +629,17 @@ func (r *Message) decode(decoder Decoder) (int, error) {
 	for {
 		n, err = decoder.Decode(r.bufferUnmarshal, &r.msg)
 		if errors.Is(err, message.ErrOptionsTooSmall) {
-			size := len(r.msg.Options)
-			if size >= maxDecodedOptions {
+			// The decoder needs room for more options than the buffer can hold.
+			size := cap(r.msg.Options)
+			if size >= message.MaxDecodedOptions {
 				return -1, message.ErrTooManyOptions
 			}
 			// increase buffer size and try again
-			size = min(max(size*2, defaultOptionsCapacity), maxDecodedOptions)
+			size = min(max(size*2, defaultOptionsCapacity), message.MaxDecodedOptions)
 			r.msg.Options = make(message.Options, 0, size)
 			continue
 		}
-		if err == nil && len(r.msg.Options) > maxDecodedOptions {
+		if err == nil && len(r.msg.Options) > message.MaxDecodedOptions {
 			// the options buffer may already be larger than the limit (e.g. set by SetMessage)
 			return -1, message.ErrTooManyOptions
 		}

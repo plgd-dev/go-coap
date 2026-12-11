@@ -307,3 +307,35 @@ func TestBuildAADRejectsNonIntegrityProtectedOptions(t *testing.T) {
 		t.Fatal("expected non-canonical Partial IV to be rejected")
 	}
 }
+
+func TestDecodeInnerLimitsOptions(t *testing.T) {
+	// innerETags encodes stored one-byte ETag options followed by skipped empty
+	// ETag options (an elective option with an invalid length is not stored).
+	innerETags := func(stored, skipped int) []byte {
+		data := []byte{byte(codes.GET)}
+		for i := range stored {
+			if i == 0 {
+				data = append(data, byte(message.ETag)<<4|1, 0)
+				continue
+			}
+			data = append(data, 0x01, 0)
+		}
+		for range skipped {
+			data = append(data, 0x00)
+		}
+		return data
+	}
+
+	decoded, err := DecodeInner(innerETags(message.MaxDecodedOptions, 1))
+	if err != nil {
+		t.Fatalf("DecodeInner(max options + skipped) error = %v", err)
+	}
+	if len(decoded.Options) != message.MaxDecodedOptions {
+		t.Fatalf("DecodeInner(max options + skipped) stored %d options, want %d", len(decoded.Options), message.MaxDecodedOptions)
+	}
+
+	_, err = DecodeInner(innerETags(message.MaxDecodedOptions+1, 0))
+	if !errors.Is(err, ErrInvalidInnerMessage) || !errors.Is(err, message.ErrTooManyOptions) {
+		t.Fatalf("DecodeInner(max+1 options) error = %v, want ErrInvalidInnerMessage wrapping ErrTooManyOptions", err)
+	}
+}

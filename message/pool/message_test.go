@@ -847,6 +847,48 @@ func TestUnmarshalMessageWithTooManyOptions(t *testing.T) {
 	require.ErrorIs(t, err, message.ErrTooManyOptions)
 }
 
+// etagOptions encodes stored one-byte ETag options followed by skipped empty
+// ETag options (an elective option with an invalid length is not stored).
+func etagOptions(stored, skipped int) []byte {
+	data := make([]byte, 0, 2*stored+skipped)
+	for i := range stored {
+		if i == 0 {
+			data = append(data, byte(message.ETag)<<4|1, 0)
+			continue
+		}
+		data = append(data, 0x01, 0)
+	}
+	for range skipped {
+		data = append(data, 0x00)
+	}
+	return data
+}
+
+func udpFrame(stored, skipped int) []byte {
+	return append([]byte{0x40, byte(codes.GET), 0, 1}, etagOptions(stored, skipped)...)
+}
+
+func TestUnmarshalOptionLimitCountsStoredOptions(t *testing.T) {
+	msg := pool.NewMessage(context.Background())
+	data := udpFrame(message.MaxDecodedOptions, 1)
+	n, err := msg.UnmarshalWithDecoder(udpCoder.DefaultCoder, data)
+	require.NoError(t, err)
+	require.Len(t, data, n)
+	require.Len(t, msg.Options(), message.MaxDecodedOptions)
+}
+
+func TestUnmarshalUDPMessageWithTooManyOptions(t *testing.T) {
+	msg := pool.NewMessage(context.Background())
+	_, err := msg.UnmarshalWithDecoder(udpCoder.DefaultCoder, udpFrame(message.MaxDecodedOptions+1, 0))
+	require.ErrorIs(t, err, message.ErrTooManyOptions)
+	require.LessOrEqual(t, cap(msg.Options()), message.MaxDecodedOptions)
+
+	// A large options capacity with no length must not raise the limit.
+	msg.SetMessage(message.Message{Options: make(message.Options, 0, 2*message.MaxDecodedOptions)})
+	_, err = msg.UnmarshalWithDecoder(udpCoder.DefaultCoder, udpFrame(message.MaxDecodedOptions+1, 0))
+	require.ErrorIs(t, err, message.ErrTooManyOptions)
+}
+
 func TestSetMessagePreservesAliasedOptions(t *testing.T) {
 	msg := pool.NewMessage(context.Background())
 	require.NoError(t, msg.AddOptionString(message.URIPath, "resource"))

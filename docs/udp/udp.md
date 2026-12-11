@@ -35,6 +35,22 @@ idle connections sooner with `options.WithInactivityMonitor`, and make sure the
 inactivity callback of a custom monitor or keepalive closes the connection: a
 callback that only logs leaves the connection, and its slot, in place.
 
+## Incoming option limit
+
+go-coap stores at most 1,024 options (`message.MaxDecodedOptions`) when it
+decodes an incoming message. Only stored options count: unrecognized options
+and elective options with an invalid value length are skipped and do not
+count. This is a resource limit of this library, not an RFC 7252 or RFC 8323
+maximum, so a message with more options is valid CoAP but is not accepted. The
+limit is enforced by `pool.Message` decoding, which the connections use; the
+`udp/coder` and `tcp/coder` packages decode into the buffer you give them and do
+not enforce it.
+
+On UDP and DTLS a datagram over the limit is treated as malformed
+(`message.ErrTooManyOptions`): a confirmable message gets a Reset and a
+non-confirmable message is dropped. The connection stays open. The limit also
+applies to TCP and TLS, which close the connection.
+
 ## Server message IDs
 
 UDP servers retain outgoing message ID sequences per remote endpoint across

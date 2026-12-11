@@ -572,6 +572,10 @@ timeouts, and response-size limits.
   AES-CCM-16-128-128, and AES-CCM-16-128-256. The default remains
   AES-CCM-16-64-128.
 - UDP, DTLS, TCP, and TLS transports.
+- Decrypted inner messages store at most 1,024 options
+  (`message.MaxDecodedOptions`), the same library limit as for outer messages.
+  An inner message over the limit fails with `ErrInvalidInnerMessage` wrapping
+  `message.ErrTooManyOptions`.
 - TCP non-Observe OSCORE exchanges are removed when their request consumer
   (`Do`) returns, is canceled, or times out. Standalone protected writes expire
   after 247 seconds by default; configure `options.WithOSCOREExchangeTimeout`

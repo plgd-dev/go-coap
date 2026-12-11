@@ -177,8 +177,12 @@ func DecodeInner(plaintext []byte) (message.Message, error) {
 		Type:      message.Unset,
 	}
 	optionsData := plaintext[1:]
-	decoded.Options = make(message.Options, 0, innerOptionCount(optionsData))
+	decoded.Options = make(message.Options, 0, min(innerOptionCount(optionsData), message.MaxDecodedOptions))
 	processed, err := decoded.Options.Unmarshal(optionsData, message.CoapOptionDefs)
+	if errors.Is(err, message.ErrOptionsTooSmall) {
+		// The buffer holds every option header unless the limit capped it.
+		err = message.ErrTooManyOptions
+	}
 	if err != nil {
 		return message.Message{}, fmt.Errorf("%w: decode options: %w", ErrInvalidInnerMessage, err)
 	}

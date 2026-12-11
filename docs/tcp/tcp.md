@@ -8,10 +8,20 @@ See the [simple server](../../examples/simple/server/main.go) and
 TCP and TLS clients and servers accept `options.WithDebug` for API consistency,
 but currently ignore it and do not emit protocol diagnostics.
 
-## Incoming option limits
+## Incoming option limit
 
-The shared message decoder accepts at most 1,024 options per message on TCP,
-TLS, UDP, and DTLS. Messages exceeding this limit are rejected as malformed.
+go-coap stores at most 1,024 options (`message.MaxDecodedOptions`) when it
+decodes an incoming message. Only stored options count: unrecognized options
+and elective options with an invalid value length are skipped and do not
+count. This is a resource limit of this library, not an RFC 7252 or RFC 8323
+maximum, so a message with more options is valid CoAP but is not accepted. The
+limit is enforced by `pool.Message` decoding, which the connections use; the
+`udp/coder` and `tcp/coder` packages decode into the buffer you give them and do
+not enforce it.
+
+On TCP and TLS a message over the limit fails with `message.ErrTooManyOptions`
+and the connection is closed. The limit also applies to UDP and DTLS; see the
+[UDP guide](../udp/udp.md#incoming-option-limit).
 
 ## Server handshake limits
 
