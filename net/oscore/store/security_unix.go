@@ -116,8 +116,10 @@ func validateTrustedStoreDirectory(path string) error {
 	if stat.Uid != uint32(os.Geteuid()) && stat.Uid != 0 {
 		return fmt.Errorf("directory %q is not owned by the current user or root", path)
 	}
-	if info.Mode().Perm()&0o022 != 0 &&
-		(info.Mode()&os.ModeSticky == 0 || filepath.Clean(path) != "/tmp") {
+	// A sticky directory such as /tmp, /var/tmp or /dev/shm stops other users
+	// from renaming or removing entries they do not own, so it cannot be used to
+	// swap the resolved target.
+	if info.Mode().Perm()&0o022 != 0 && info.Mode()&os.ModeSticky == 0 {
 		return fmt.Errorf("directory %q is group- or world-writable", path)
 	}
 	return nil
