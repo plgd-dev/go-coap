@@ -84,10 +84,40 @@ func parseProxyPath(uri *url.URL) ([]string, []string, error) {
 		if err != nil {
 			return nil, nil, err
 		}
-		return path, query, nil
+		return removeDotSegments(path), query, nil
 	}
 	query, err := parseProxyQuery(uri)
 	return nil, query, err
+}
+
+// removeDotSegments resolves "." and ".." path segments (RFC 3986, Section
+// 5.2.4), including percent-encoded ones, because a Uri-Path option must not
+// be "." or ".." (RFC 7252, Sections 5.10.1 and 6.4).
+func removeDotSegments(segments []string) []string {
+	// resolved reuses the backing array of segments: it never grows past the
+	// segment being read, so no unread segment is overwritten.
+	resolved := segments[:0]
+	for i, segment := range segments {
+		switch segment {
+		case ".":
+		case "..":
+			if len(resolved) > 0 {
+				resolved = resolved[:len(resolved)-1]
+			}
+		default:
+			resolved = append(resolved, segment)
+			continue
+		}
+		// a trailing dot segment leaves a trailing slash: "/a/b/.." -> "/a/"
+		if i == len(segments)-1 {
+			resolved = append(resolved, "")
+		}
+	}
+	if len(resolved) == 1 && resolved[0] == "" {
+		// "/" is the root path, which is encoded without Uri-Path options
+		return nil
+	}
+	return resolved
 }
 
 func parseProxyQuery(uri *url.URL) ([]string, error) {

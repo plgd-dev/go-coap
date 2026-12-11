@@ -352,7 +352,8 @@ func (r *Message) GetOptionUint32(id message.OptionID) (uint32, error) {
 
 // SetOptionString replaces every option opt with value. It returns an error, and
 // leaves the message unchanged, when opt is a string option of RFC 7252
-// section 5.10 and the length of value is outside its range.
+// section 5.10 and the length of value is outside its range, or when
+// value is "." or ".." for Uri-Path or Location-Path.
 func (r *Message) SetOptionString(opt message.OptionID, value string) error {
 	opts, used, err := r.msg.Options.SetString(r.valueBuffer, opt, value)
 	if errors.Is(err, message.ErrTooSmall) {
@@ -370,7 +371,8 @@ func (r *Message) SetOptionString(opt message.OptionID, value string) error {
 
 // AddOptionString appends value as an option opt. It returns an error, and
 // leaves the message unchanged, when opt is a string option of RFC 7252
-// section 5.10 and the length of value is outside its range.
+// section 5.10 and the length of value is outside its range, or when
+// value is "." or ".." for Uri-Path or Location-Path.
 func (r *Message) AddOptionString(opt message.OptionID, value string) error {
 	opts, used, err := r.msg.Options.AddString(r.valueBuffer, opt, value)
 	if errors.Is(err, message.ErrTooSmall) {

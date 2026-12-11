@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"unicode/utf8"
@@ -17,9 +18,11 @@ type Options []Option
 const maxPathValue = 255
 
 // GetPathBufferSize gets the size of the buffer required to store path in URI-Path options.
+// Dot segments are resolved first, as SetPath does.
 //
 // If the path cannot be stored an error is returned.
 func GetPathBufferSize(path string) (int, error) {
+	path = removeDotSegments(path)
 	size := 0
 	for start := 0; start < len(path); {
 		subPath := path[start:]
@@ -86,8 +89,13 @@ func setPath(options Options, optionID OptionID, buf []byte, path string) (Optio
 //
 // @note the url encoded into URIHost, URIPort, URIPath is expected to be
 // absolute (https://www.rfc-editor.org/rfc/rfc7252.txt)
+// Dot segments are resolved (RFC 7252, Section 6.4, step 2), so "." and ".."
+// are never encoded as option values (RFC 7252, Section 5.10.1).
+// The path is not percent-decoded: each segment is stored as it is, so
+// "%2E%2E" is the option value "%2E%2E", not "..". Decode a URI path
+// before passing it, as RFC 7252, Section 6.4, step 8 does.
 func (options Options) SetPath(buf []byte, path string) (Options, int, error) {
-	return setPath(options, URIPath, buf, path)
+	return setPath(options, URIPath, buf, removeDotSegments(path))
 }
 
 // SetLocationPath splits path by '/' to LocationPath options and copies it to buffer.
@@ -97,8 +105,53 @@ func (options Options) SetPath(buf []byte, path string) (Options, int, error) {
 //
 // @note the url encoded into LocationPath is expected to be
 // absolute (https://www.rfc-editor.org/rfc/rfc7252.txt)
+// Dot segments are resolved as in SetPath (RFC 7252, Section 5.10.7).
 func (options Options) SetLocationPath(buf []byte, path string) (Options, int, error) {
-	return setPath(options, LocationPath, buf, path)
+	return setPath(options, LocationPath, buf, removeDotSegments(path))
+}
+
+func isDotSegment(segment string) bool {
+	return segment == "." || segment == ".."
+}
+
+// verifyStringOptValue reports whether data may be the value of option id:
+// a Uri-Path or Location-Path value must not be "." or ".." (RFC 7252,
+// Sections 5.10.1 and 5.10.7).
+func verifyStringOptValue(id OptionID, data []byte) bool {
+	if id != URIPath && id != LocationPath {
+		return true
+	}
+	return string(data) != "." && string(data) != ".."
+}
+
+// removeDotSegments resolves "." and ".." segments of an absolute path as
+// described in RFC 3986, Section 5.2.4. A relative path is resolved as if it
+// started with "/", so ".." never climbs above the root. Empty segments are
+// kept here, but setPath drops them. A path without dot segments is returned
+// unchanged.
+func removeDotSegments(path string) string {
+	segments := strings.Split(strings.TrimPrefix(path, "/"), "/")
+	if !slices.ContainsFunc(segments, isDotSegment) {
+		return path
+	}
+	resolved := make([]string, 0, len(segments))
+	for i, segment := range segments {
+		switch segment {
+		case ".":
+		case "..":
+			if len(resolved) > 0 {
+				resolved = resolved[:len(resolved)-1]
+			}
+		default:
+			resolved = append(resolved, segment)
+			continue
+		}
+		// a trailing dot segment leaves a trailing slash: "/a/b/.." -> "/a/"
+		if i == len(segments)-1 {
+			resolved = append(resolved, "")
+		}
+	}
+	return "/" + strings.Join(resolved, "/")
 }
 
 func (options Options) path(buf []byte, id OptionID) (int, error) {
@@ -109,10 +162,13 @@ func (options Options) path(buf []byte, id OptionID) (int, error) {
 	var needed int
 	for i := firstIdx; i < lastIdx; i++ {
 		// A '/' inside a segment would be indistinguishable from a segment separator once joined.
-		if bytes.IndexByte(options[i].Value, '/') >= 0 {
+		value := options[i].Value
+		if bytes.IndexByte(value, '/') >= 0 ||
+			len(value) == 1 && value[0] == '.' ||
+			len(value) == 2 && value[0] == '.' && value[1] == '.' {
 			return -1, ErrInvalidEncoding
 		}
-		needed += len(options[i].Value)
+		needed += len(value)
 		needed++
 	}
 
@@ -129,9 +185,8 @@ func (options Options) path(buf []byte, id OptionID) (int, error) {
 	return needed, nil
 }
 
-// Path joins URIPath options by '/' to the buf.
-//
-// Returns number of used buf bytes or error when occurs.
+// Path returns URIPath options joined by '/'. Invalid UTF-8, slash-containing
+// segments, and dot segments return ErrInvalidEncoding.
 func (options Options) Path() (string, error) {
 	buf := make([]byte, 32)
 	m, err := options.path(buf, URIPath)
@@ -149,9 +204,8 @@ func (options Options) Path() (string, error) {
 	return string(buf), nil
 }
 
-// LocationPath joins Location-Path options by '/' to the buf.
-//
-// Returns number of used buf bytes or error when occurs.
+// LocationPath returns Location-Path options joined by '/'. Slash-containing
+// segments and dot segments return ErrInvalidEncoding.
 func (options Options) LocationPath() (string, error) {
 	buf := make([]byte, 32)
 	m, err := options.path(buf, LocationPath)
@@ -282,9 +336,14 @@ func verifyStringOptLen(id OptionID, valueLen int) bool {
 // Returns modified options, number of used buf bytes and error if occurs.
 // A known string option whose value length is outside its range is rejected
 // with ErrInvalidValueLength.
+// A Uri-Path or Location-Path value of "." or ".." is rejected with
+// ErrInvalidEncoding.
 func (options Options) SetBytes(buf []byte, id OptionID, data []byte) (Options, int, error) {
 	if !verifyStringOptLen(id, len(data)) {
 		return options, -1, ErrInvalidValueLength
+	}
+	if !verifyStringOptValue(id, data) {
+		return options, -1, ErrInvalidEncoding
 	}
 	if len(buf) < len(data) {
 		return options, len(data), ErrTooSmall
@@ -298,9 +357,14 @@ func (options Options) SetBytes(buf []byte, id OptionID, data []byte) (Options, 
 // Returns modified options, number of used buf bytes and error if occurs.
 // A known string option whose value length is outside its range is rejected
 // with ErrInvalidValueLength.
+// A Uri-Path or Location-Path value of "." or ".." is rejected with
+// ErrInvalidEncoding.
 func (options Options) AddBytes(buf []byte, id OptionID, data []byte) (Options, int, error) {
 	if !verifyStringOptLen(id, len(data)) {
 		return options, -1, ErrInvalidValueLength
+	}
+	if !verifyStringOptValue(id, data) {
+		return options, -1, ErrInvalidEncoding
 	}
 	if len(buf) < len(data) {
 		return options, len(data), ErrTooSmall

@@ -293,6 +293,89 @@ func TestPathRejectsSlashInSegment(t *testing.T) {
 	require.ErrorIs(t, err, ErrInvalidEncoding)
 }
 
+func TestPathRejectsDotSegments(t *testing.T) {
+	for _, segment := range []string{".", ".."} {
+		t.Run(segment, func(t *testing.T) {
+			options := Options{{ID: URIPath, Value: []byte(segment)}}
+			_, err := options.Path()
+			require.ErrorIs(t, err, ErrInvalidEncoding)
+
+			options = Options{{ID: LocationPath, Value: []byte(segment)}}
+			_, err = options.LocationPath()
+			require.ErrorIs(t, err, ErrInvalidEncoding)
+		})
+	}
+}
+
+func TestStringSettersRejectDotSegments(t *testing.T) {
+	for _, id := range []OptionID{URIPath, LocationPath} {
+		for _, segment := range []string{".", ".."} {
+			options := Options{{ID: id, Value: []byte("old")}}
+			got, _, err := options.SetString(make([]byte, 8), id, segment)
+			require.ErrorIs(t, err, ErrInvalidEncoding)
+			require.Equal(t, options, got)
+			got, _, err = options.AddString(make([]byte, 8), id, segment)
+			require.ErrorIs(t, err, ErrInvalidEncoding)
+			require.Equal(t, options, got)
+		}
+	}
+	// other options may carry the value
+	_, _, err := Options{}.AddString(make([]byte, 8), URIQuery, "..")
+	require.NoError(t, err)
+}
+
+func TestGetPathBufferSizeResolvesDotSegments(t *testing.T) {
+	size, err := GetPathBufferSize("/" + strings.Repeat("x", 300) + "/../a")
+	require.NoError(t, err)
+	require.Equal(t, 1, size)
+	size, err = GetPathBufferSize("/a/./b/..")
+	require.NoError(t, err)
+	require.Equal(t, 1, size)
+}
+
+func TestSetPathResolvesDotSegments(t *testing.T) {
+	tests := []struct {
+		path     string
+		segments []string
+	}{
+		{path: "/a/b/c/./../../g", segments: []string{"a", "g"}},
+		{path: "/fw/../key", segments: []string{"key"}},
+		{path: "fw/./cfg", segments: []string{"fw", "cfg"}},
+		{path: "/../../psk", segments: []string{"psk"}},
+		{path: "/a/..", segments: nil},
+		{path: "..", segments: nil},
+		{path: "/a/.../b", segments: []string{"a", "...", "b"}},
+		{path: "/a/b/..", segments: []string{"a"}},
+		{path: "/a/.", segments: []string{"a"}},
+		{path: "/a//b/../c", segments: []string{"a", "c"}},
+		{path: "//a/../b", segments: []string{"b"}},
+		{path: "./a", segments: []string{"a"}},
+		{path: "/a/..b/.c", segments: []string{"a", "..b", ".c"}},
+		// SetPath does not decode percent-encoding
+		{path: "/a/%2E%2E/b", segments: []string{"a", "%2E%2E", "b"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.path, func(t *testing.T) {
+			for _, id := range []OptionID{URIPath, LocationPath} {
+				options := Options{{ID: id, Value: []byte("old")}}
+				var err error
+				if id == LocationPath {
+					options, _, err = options.SetLocationPath(make([]byte, 32), tt.path)
+				} else {
+					options, _, err = options.SetPath(make([]byte, 32), tt.path)
+				}
+				require.NoError(t, err)
+				var segments []string
+				for _, o := range options {
+					require.Equal(t, id, o.ID)
+					segments = append(segments, string(o.Value))
+				}
+				require.Equal(t, tt.segments, segments)
+			}
+		})
+	}
+}
+
 func TestSetLocationPath(t *testing.T) {
 	options := make(Options, 0, 10)
 	options, _, err := options.SetLocationPath(make([]byte, 32), "/light/2")

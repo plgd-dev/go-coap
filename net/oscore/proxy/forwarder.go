@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -259,15 +260,28 @@ func (f *Forwarder) validate(ctx context.Context, request message.Message) (osco
 			return oscore.ProxyTarget{}, fmt.Errorf("%w: exposed Class E option %d", ErrInvalidRequest, option.ID)
 		}
 	}
-	target, err := oscore.ParseProxyURI(string(proxyURI.Value))
+	target, err := parseAuthorityProxyURI(string(proxyURI.Value))
 	if err != nil {
-		return oscore.ProxyTarget{}, fmt.Errorf("%w: invalid Proxy-Uri: %w", ErrInvalidRequest, err)
-	}
-	if len(target.Path) != 0 || len(target.Query) != 0 {
-		return oscore.ProxyTarget{}, fmt.Errorf("%w: Proxy-Uri must contain only an authority", ErrInvalidRequest)
+		return oscore.ProxyTarget{}, err
 	}
 	if !f.AllowTarget(ctx, target) {
 		return oscore.ProxyTarget{}, fmt.Errorf("%w: %q", ErrTargetNotAllowed, target.AuthorityURI())
+	}
+	return target, nil
+}
+
+// parseAuthorityProxyURI parses the outer Proxy-Uri, which must contain only
+// an authority. The path is checked before its dot segments are resolved:
+// "coap://host/a/.." resolves to no path, but an OSCORE client that sends
+// only the authority never builds it.
+func parseAuthorityProxyURI(value string) (oscore.ProxyTarget, error) {
+	target, err := oscore.ParseProxyURI(value)
+	if err != nil {
+		return oscore.ProxyTarget{}, fmt.Errorf("%w: invalid Proxy-Uri: %w", ErrInvalidRequest, err)
+	}
+	uri, err := url.Parse(value)
+	if err != nil || (uri.Path != "" && uri.Path != "/") || len(target.Path) != 0 || len(target.Query) != 0 {
+		return oscore.ProxyTarget{}, fmt.Errorf("%w: Proxy-Uri must contain only an authority", ErrInvalidRequest)
 	}
 	return target, nil
 }

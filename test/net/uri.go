@@ -63,7 +63,28 @@ func RandomValidURLString(n, maxSegmentLen int) string {
 		}
 		b[index] = '/'
 	}
+	replaceDotSegments(b)
 	return string(b)
+}
+
+// replaceDotSegments rewrites "." and ".." path segments in b. They are resolved
+// by SetPath and rejected by Path (RFC 7252, Section 5.10.1), so they must not
+// be generated.
+func replaceDotSegments(b []byte) {
+	for i := range b {
+		if isDotSegmentStart(b, i) {
+			b[i] = 'a'
+		}
+	}
+}
+
+// isDotSegmentStart reports whether a "." or ".." segment starts at b[i].
+func isDotSegmentStart(b []byte, i int) bool {
+	n := len(b)
+	if b[i] != '.' || i > 0 && b[i-1] != '/' {
+		return false
+	}
+	return i+1 == n || b[i+1] == '/' || b[i+1] == '.' && (i+2 == n || b[i+2] == '/')
 }
 
 // NormalizeURLPath replace repeated '/' characters with a single '/' character

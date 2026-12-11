@@ -55,6 +55,27 @@ func TestRouterDispatchMiddlewareForInvalidPaths(t *testing.T) {
 	}
 }
 
+func TestRouterDoesNotMatchDotPathSegments(t *testing.T) {
+	for _, segment := range []string{".", ".."} {
+		t.Run(segment, func(t *testing.T) {
+			r := mux.NewRouter()
+			var matched, defaulted bool
+			r.DefaultHandleFunc(func(mux.ResponseWriter, *mux.Message) { defaulted = true })
+			r.HandleFunc("/fw/{model}/{file}", func(mux.ResponseWriter, *mux.Message) {
+				matched = true
+			})
+
+			msg := pool.NewMessage(context.Background())
+			msg.AddOptionBytes(message.URIPath, []byte("fw"))
+			msg.AddOptionBytes(message.URIPath, []byte(segment))
+			msg.AddOptionBytes(message.URIPath, []byte("psk"))
+			r.ServeCOAP(nil, &mux.Message{Message: msg, RouteParams: new(mux.RouteParams)})
+			require.False(t, matched)
+			require.True(t, defaulted)
+		})
+	}
+}
+
 func TestRouterInvalidPathMiddlewareCanReject(t *testing.T) {
 	r := mux.NewRouter()
 	r.DefaultHandleFunc(func(mux.ResponseWriter, *mux.Message) { t.Error("default handler should not run") })
