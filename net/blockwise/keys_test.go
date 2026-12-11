@@ -99,7 +99,8 @@ func TestExchangeKeyDomainSeparation(t *testing.T) {
 	require.NotEqual(t, endpointKey, tokenlessKey)
 	require.NotEqual(t, tokenKey, tokenlessKey)
 	// invalidateObservationTransfers drops a tokenless transfer by comparing its
-	// exchange key with its matching key, so the two must be equal.
+	// exchange key with its matching key scoped to the OSCORE identity, so the
+	// two must be equal.
 	require.Equal(t, getRequestMatchingKey(req, remote), tokenlessKey)
 
 	// The OSCORE-scoped key differs from the key it scopes.
