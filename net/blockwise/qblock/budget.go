@@ -69,8 +69,13 @@ func (b *Engine[C]) qReleaseTransfer() {
 	qRetainedTransfers.Add(-1)
 }
 
+// qReleaseResponse releases the budget of a retired Q-Block2 transfer: its
+// bytes, unless a replacement borrows them (quotaLent), and its transfer slot,
+// unless the slot belongs to its observation.
 func (b *Engine[C]) qReleaseResponse(transfer *q2SendTransfer) {
-	b.qReleaseBytes(transfer.size)
+	if !transfer.quotaLent {
+		b.qReleaseBytes(transfer.size)
+	}
 	if !transfer.observationSlot {
 		b.qReleaseTransfer()
 	}

@@ -79,7 +79,8 @@ func (b *Engine[C]) registerQObservation(r *pool.Message, remote net.Addr, szx S
 	}
 	key := qObservationKey(r.Token(), remote)
 	delete(b.qCanceledObservations, key)
-	if previous := b.qObservations[key]; previous != nil {
+	previous := b.qObservations[key]
+	if previous != nil {
 		if transport, ok := any(b.cc).(Transport); ok {
 			transport.CancelQBlock("q2:" + previous.key)
 		}
@@ -90,11 +91,28 @@ func (b *Engine[C]) registerQObservation(r *pool.Message, remote net.Addr, szx S
 			b.qReleaseResponse(transfer)
 			b.cc.ReleaseMessage(transfer.message)
 		}
-	} else if len(b.qObservations) >= 128 || !b.qReserveTransfer() {
-		return ErrQBlockTooLarge
+	}
+	transferKey := q2TransferKey(r, remote)
+	// The registration response retained under the observation's key is
+	// replaced by its first notification anyway, so it adopts the
+	// observation's slot now instead of holding a second one meanwhile.
+	response := b.q2Senders[transferKey]
+	if response != nil && response.observationSlot {
+		response = nil
+	}
+	if previous == nil {
+		if len(b.qObservations) >= 128 || response == nil && !b.qReserveTransfer() {
+			return ErrQBlockTooLarge
+		}
+	} else if response != nil {
+		b.qReleaseTransfer()
+	}
+	if response != nil {
+		response.observationSlot = true
+		response.terminalObservationKey = ""
 	}
 	b.qObservations[key] = &qObservation{
-		identity: qTransferKey(r, remote, nil, true), key: q2TransferKey(r, remote),
+		identity: qTransferKey(r, remote, nil, true), key: transferKey,
 		szx: szx, registrationKey: key,
 	}
 	return nil
@@ -103,7 +121,9 @@ func (b *Engine[C]) registerQObservation(r *pool.Message, remote net.Addr, szx S
 // WriteNotification sends a registered Q notification and reports whether it
 // handled the message. A false result leaves non-Q notifications to the caller.
 // When a newer notification replaces this one before its first CON payload is
-// acknowledged, it returns ErrQBlockNotificationSuperseded.
+// acknowledged, it returns ErrQBlockNotificationSuperseded. When the body
+// cannot be retained within the budgets, it returns ErrQBlockTooLarge and the
+// observation stays registered.
 func (b *Engine[C]) WriteNotification(response *pool.Message, remote net.Addr) (bool, error) {
 	generation, handled, err := b.registeredQNotification(response, remote)
 	if !handled {

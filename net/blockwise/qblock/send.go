@@ -44,6 +44,10 @@ type q2SendTransfer struct {
 	// for the same key, as opposed to one that expired or whose observation
 	// was canceled.
 	replaced bool
+	// quotaLent marks a transfer whose byte quota a replacement notification
+	// borrows while it copies its body outside q2SendMu. Retiring the transfer
+	// then leaves its bytes charged until that replacement settles.
+	quotaLent bool
 }
 
 // q2AsyncWaiter is a CON payload job parked on its transfer while another
@@ -703,22 +707,20 @@ func (b *Engine[C]) cacheQBlock2Notification(ctx context.Context, key, identity 
 	return transfer, nil
 }
 
+// cacheQBlock2NotificationWithExistingBody retains a notification that could
+// not reserve its whole body alongside the body it replaces. It borrows the
+// old body's byte quota (quotaLent) and reserves only the growth, so at most
+// one such replacement per retained body copies a body at a time. The body is
+// read without q2SendMu; the borrowed quota stays charged until the copy
+// settles, even when the old body is retired meanwhile.
 func (b *Engine[C]) cacheQBlock2NotificationWithExistingBody(ctx context.Context, key, identity string,
 	response *pool.Message, mode message.Type, generation *qObservation, requestMessageID *int32,
 ) (*q2SendTransfer, error) {
-	size, err := response.BodySize()
+	size, err := q2NotificationBodySize(response)
 	if err != nil {
 		return nil, err
 	}
-	if size < 0 {
-		return nil, ErrQBlockInvalidSize
-	}
-	if size > q1DefaultMaxBodySize {
-		return nil, ErrQBlockTooLarge
-	}
 
-	// Reserve only the growth over the old body; its quota is credited to the
-	// replacement once the copy is committed.
 	b.q2SendMu.Lock()
 	if closedErr := qClosedError(b.q2Closed); closedErr != nil {
 		b.q2SendMu.Unlock()
@@ -729,56 +731,65 @@ func (b *Engine[C]) cacheQBlock2NotificationWithExistingBody(ctx context.Context
 		return nil, validateErr
 	}
 	old := b.q2Senders[key]
-	if old == nil {
+	if old == nil || old.quotaLent {
 		b.q2SendMu.Unlock()
 		return nil, ErrQBlockTooLarge
 	}
-	reservedBytes := max(int64(0), size-old.size)
-	if !b.qReserveBytes(reservedBytes) {
+	growth := max(int64(0), size-old.size)
+	if !b.qReserveBytes(growth) {
 		b.q2SendMu.Unlock()
 		return nil, ErrQBlockTooLarge
 	}
+	old.quotaLent = true
 	b.q2SendMu.Unlock()
 
 	// Read the application body without holding q2SendMu.
 	stored, err := b.snapshotQ2Body(ctx, response, size)
-	if err != nil {
-		b.qReleaseBytes(reservedBytes)
-		return nil, err
+	if err == nil {
+		etag, _ := stored.GetOptionBytes(message.ETag)
+		response.SetOptionBytes(message.ETag, etag)
+		stored.SetType(mode)
 	}
-	etag, _ := stored.GetOptionBytes(message.ETag)
-	response.SetOptionBytes(message.ETag, etag)
-	stored.SetType(mode)
 
 	b.q2SendMu.Lock()
-	if err = b.validateQNotificationReplacementLocked(key, generation, old); err != nil {
-		b.q2SendMu.Unlock()
-		b.qReleaseBytes(reservedBytes)
-		b.cc.ReleaseMessage(stored)
+	defer b.q2SendMu.Unlock()
+	attached := b.q2Senders[key] == old
+	// charged covers the copy: the borrowed quota of old plus the growth.
+	charged := old.size + growth
+	if err == nil {
+		err = b.validateQNotificationReplacementLocked(key, generation, old)
+	}
+	if err != nil {
+		if attached {
+			// old keeps its quota.
+			old.quotaLent = false
+			charged = growth
+		}
+		b.qReleaseBytes(charged)
+		if stored != nil {
+			b.cc.ReleaseMessage(stored)
+		}
 		return nil, err
 	}
-	old.replaced = true
-	b.cancelQ2JobLocked(key)
-	delete(b.q2Senders, key)
-	b.cancelQ2PendingSendsLocked(old)
-	b.q2SendBytes -= old.size
-	if old.size > size {
-		b.qReleaseBytes(old.size - size)
+	if attached {
+		// old's bytes now belong to the replacement; removing it releases only
+		// a transfer slot of its own.
+		old.replaced = true
+		b.removeQ2SenderLocked(key)
 	}
-	if !old.observationSlot {
-		b.qReleaseTransfer()
-	}
-	b.cc.ReleaseMessage(old.message)
+	b.qReleaseBytes(charged - size)
 	b.q2SendBytes += size
 	transfer := b.newQ2SendTransfer(response, stored, size, identity, mode, generation, requestMessageID)
 	b.q2Senders[key] = transfer
 	b.finishQNotificationLocked(generation, transfer, response.HasOption(message.Observe))
-	b.q2SendMu.Unlock()
 	return transfer, nil
 }
 
-// validateQNotificationReplacementLocked reports whether old can still lend its
-// quota to a replacement copied while q2SendMu was released.
+// validateQNotificationReplacementLocked reports whether a replacement copied
+// while q2SendMu was released may still be committed. old, whose quota the
+// replacement borrows, may have been retired meanwhile: after it expired, the
+// replacement takes its place; after another notification replaced it, the
+// replacement is stale.
 func (b *Engine[C]) validateQNotificationReplacementLocked(key string, generation *qObservation, old *q2SendTransfer) error {
 	if err := qClosedError(b.q2Closed); err != nil {
 		return err
@@ -786,8 +797,12 @@ func (b *Engine[C]) validateQNotificationReplacementLocked(key string, generatio
 	if err := b.validateQNotificationLocked(generation); err != nil {
 		return err
 	}
-	if b.q2Senders[key] != old {
-		// The old body was released or replaced meanwhile, so its quota is gone.
+	switch current := b.q2Senders[key]; {
+	case current == old:
+		return nil
+	case current != nil:
+		return ErrQBlockNotificationSuperseded
+	case len(b.q2Senders) >= 4096:
 		return ErrQBlockTooLarge
 	}
 	return nil
@@ -822,16 +837,24 @@ func (b *Engine[C]) newQ2SendTransfer(response, stored *pool.Message, size int64
 	return transfer
 }
 
-func (b *Engine[C]) snapshotQ2NotificationBody(ctx context.Context, response *pool.Message, reserveTransfer bool) (*pool.Message, int64, error) {
+func q2NotificationBodySize(response *pool.Message) (int64, error) {
 	size, err := response.BodySize()
 	if err != nil {
-		return nil, 0, err
+		return 0, err
 	}
 	if size < 0 {
-		return nil, 0, ErrQBlockInvalidSize
+		return 0, ErrQBlockInvalidSize
 	}
 	if size > q1DefaultMaxBodySize {
-		return nil, 0, ErrQBlockTooLarge
+		return 0, ErrQBlockTooLarge
+	}
+	return size, nil
+}
+
+func (b *Engine[C]) snapshotQ2NotificationBody(ctx context.Context, response *pool.Message, reserveTransfer bool) (*pool.Message, int64, error) {
+	size, err := q2NotificationBodySize(response)
+	if err != nil {
+		return nil, 0, err
 	}
 	if !b.qReserveBytes(size) {
 		return nil, 0, ErrQBlockTooLarge
