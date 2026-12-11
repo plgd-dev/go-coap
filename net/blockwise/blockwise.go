@@ -3220,11 +3220,31 @@ func (b *BlockWise[C]) HandleWithResultAndUnpairedResponse(
 	if !continued {
 		return matched
 	}
-	// Keep request transfers until their paired response completes; clean up completed responses.
-	if !more && !isRequestCode(sendingMessageCode) {
-		b.finishBlock2Transfer(requestExchangeKey, sendingExchangeKey, token, element)
+	if !more {
+		b.finishSentTransfer(sendingMessageCode, requestExchangeKey, sendingExchangeKey, token, element)
 	}
 	return codes.IsResponseClassCode(received.code)
+}
+
+// finishSentTransfer drops a transfer whose last block was just sent.
+// Request transfers sent with Do stay until their paired response completes;
+// Do removes them. A request written with WriteMessage, e.g. an Observe
+// registration, has nothing more to send after its last Block1 block, so its
+// transfer goes now: otherwise it keeps its token from a later request, such
+// as the deregistration. A response is finished by finishBlock2Transfer.
+func (b *BlockWise[C]) finishSentTransfer(
+	sendingMessageCode codes.Code,
+	requestExchangeKey, sendingExchangeKey uint64,
+	token message.Token,
+	element *cache.Element[*sendingMessage],
+) {
+	if isRequestCode(sendingMessageCode) {
+		if !element.Data().trackedRequest {
+			b.deleteSendingMessageIfCurrent(sendingExchangeKey, element)
+		}
+		return
+	}
+	b.finishBlock2Transfer(requestExchangeKey, sendingExchangeKey, token, element)
 }
 
 // finishBlock2Transfer releases a Block2 response after its last block was sent.
@@ -3804,20 +3824,44 @@ func storedTransferCollision(existing *sendingMessage, match sendingMatch, origi
 // repeating the request.
 var errBlock2TransferKeyHeldByRequest = errors.New("Block2 transfer key holds a request sent by this endpoint")
 
+// createFirstSendingMessage returns the first block of msg, and whether more
+// blocks follow, or nil when msg fits in one block and is sent as it is. For a
+// response, block is the Block2 option of the request. A request with a body
+// starts with its Block1 block 0 (RFC 7959 section 2.3): createSendingMessage
+// gives the block after the one a 2.31 Continue acknowledged, so it is used
+// only for the later blocks.
+func (b *BlockWise[C]) createFirstSendingMessage(msg *pool.Message, maxSZX SZX, maxMessageSize, block uint32) (*pool.Message, bool, error) {
+	payloadSize, err := msg.BodySize()
+	if err != nil {
+		return nil, false, payloadSizeError(err)
+	}
+	if payloadSize < maxSZX.Size() {
+		return nil, false, nil
+	}
+	if !isRequestCode(msg.Code()) || !isBodyMethod(msg.Code()) {
+		first, more, errC := b.createSendingMessage(msg, maxSZX, maxMessageSize, block)
+		if errC != nil {
+			return nil, false, fmt.Errorf("handleSendingMessage: cannot create sending message: %w", errC)
+		}
+		return first, more, nil
+	}
+	first, err := b.prepareSendingRequest(msg, maxSZX, maxMessageSize)
+	if err != nil {
+		return nil, false, fmt.Errorf("handleSendingMessage: cannot create sending message: %w", err)
+	}
+	if first == msg {
+		return nil, false, nil
+	}
+	// Block 0 of a request in more than one block announces more blocks.
+	return first, true, nil
+}
+
 // startSendingTransfer is startSendingMessage. It reports whether it tried to
 // store the response as a transfer of a FETCH observation.
 func (b *BlockWise[C]) startSendingTransfer(w *responsewriter.ResponseWriter[C], maxSZX SZX, maxMessageSize, block uint32, exchangeKey uint64, match sendingMatch) (bool, error) {
-	payloadSize, err := w.Message().BodySize()
-	if err != nil {
-		return false, payloadSizeError(err)
-	}
-
-	if payloadSize < maxSZX.Size() {
-		return false, nil
-	}
-	sendingMessage, more, err := b.createSendingMessage(w.Message(), maxSZX, maxMessageSize, block)
-	if err != nil {
-		return false, fmt.Errorf("handleSendingMessage: cannot create sending message: %w", err)
+	sendingMessage, more, err := b.createFirstSendingMessage(w.Message(), maxSZX, maxMessageSize, block)
+	if err != nil || sendingMessage == nil {
+		return false, err
 	}
 	// The first block answers the same request as the response, so it keeps a
 	// control message the handler set; later blocks answer other requests.
