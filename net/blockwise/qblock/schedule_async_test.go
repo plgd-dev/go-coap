@@ -5,6 +5,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -20,6 +22,17 @@ type asyncTestTransport struct {
 	*qTestTransport
 	done        func(error)
 	sendContext context.Context
+	// scheduleHook, when set, runs first and may fail ScheduleQBlock.
+	scheduleHook func() error
+}
+
+func (c *asyncTestTransport) ScheduleQBlock(key string, deadline time.Time, run func() error) error {
+	if c.scheduleHook != nil {
+		if err := c.scheduleHook(); err != nil {
+			return err
+		}
+	}
+	return c.qTestTransport.ScheduleQBlock(key, deadline, run)
 }
 
 func (c *asyncTestTransport) SendQBlockAsync(msg *pool.Message, done func(error)) error {
@@ -418,32 +431,50 @@ func TestQBlockConfirmableFailedSendEndsTransfer(t *testing.T) {
 	}
 }
 
-// notificationSendHookTransport runs hook while the first payload of a
-// notification is being sent.
+// notificationSendHookTransport passes the next payload sent to hook, which
+// may fail it or wait for its context, instead of sending it.
 type notificationSendHookTransport struct {
 	*asyncTestTransport
-	hook func()
+	hook func(*pool.Message) error
 }
 
 func (c *notificationSendHookTransport) SendQBlock(msg *pool.Message) error {
 	if hook := c.hook; hook != nil {
 		c.hook = nil
-		hook()
+		return hook(msg)
 	}
 	return c.asyncTestTransport.SendQBlock(msg)
 }
 
-func TestQBlockConfirmableNotificationFirstPayloadHoldsSend(t *testing.T) {
+func newNotificationTestEngine(t *testing.T, reportError func(error)) (*notificationSendHookTransport,
+	*Engine[*notificationSendHookTransport], *pool.Message,
+) {
+	t.Helper()
 	cc := &notificationSendHookTransport{asyncTestTransport: &asyncTestTransport{qTestTransport: &qTestTransport{
 		testClient: newTestClient(), jobs: make(map[string]qBlockTestJob),
 	}}}
-	engine := New(cc, func(err error) { t.Error(err) })
-	defer engine.CloseQBlockTransfers()
+	engine := New(cc, reportError)
+	t.Cleanup(engine.CloseQBlockTransfers)
 	request := pool.NewMessage(context.Background())
 	request.SetCode(codes.GET)
 	request.SetToken([]byte("observe"))
 	request.SetObserve(0)
 	require.NoError(t, engine.registerQObservation(request, nil, SZX16))
+	return cc, engine, request
+}
+
+func newTestNotification(request *pool.Message, observe uint32) *pool.Message {
+	notification := pool.NewMessage(context.Background())
+	notification.SetCode(codes.Content)
+	notification.SetType(message.Confirmable)
+	notification.SetToken(request.Token())
+	notification.SetObserve(observe)
+	notification.SetBody(bytes.NewReader(bytes.Repeat([]byte{byte(observe)}, 64)))
+	return notification
+}
+
+func TestQBlockConfirmableNotificationFirstPayloadHoldsSend(t *testing.T) {
+	cc, engine, request := newNotificationTestEngine(t, func(err error) { t.Error(err) })
 	key := q2TransferKey(request, nil)
 
 	token := message.Token("recovery")
@@ -452,67 +483,171 @@ func TestQBlockConfirmableNotificationFirstPayloadHoldsSend(t *testing.T) {
 		mode: message.Confirmable, nums: []int64{2}, recovery: true,
 	}
 	recoveryJob := q2JobKey(key, token, recovery.nums, true)
-	cc.hook = func() {
+	cc.hook = func(msg *pool.Message) error {
 		require.NoError(t, engine.scheduleQ2Set(context.Background(), recovery, time.Now()))
 		job := cc.jobs[recoveryJob]
 		delete(cc.jobs, recoveryJob)
 		require.NoError(t, job.run())
 		require.Empty(t, cc.sent, "recovery waits for the first payload of the notification")
+		return cc.asyncTestTransport.SendQBlock(msg)
 	}
 
-	notification := pool.NewMessage(context.Background())
-	notification.SetCode(codes.Content)
-	notification.SetType(message.Confirmable)
-	notification.SetToken(request.Token())
-	notification.SetObserve(1)
-	notification.SetBody(bytes.NewReader(make([]byte, 64)))
-	handled, err := engine.WriteNotification(notification, nil)
+	handled, err := engine.WriteNotification(newTestNotification(request, 1), nil)
 	require.True(t, handled)
 	require.NoError(t, err)
 	require.Len(t, cc.sent, 1)
 	require.Contains(t, cc.jobs, recoveryJob, "the recovery is woken after the first payload")
 }
 
+func TestQBlockConfirmableNotificationFirstPayloadFailureEndsTransfer(t *testing.T) {
+	cc, engine, request := newNotificationTestEngine(t, func(err error) { t.Error(err) })
+	sendErr := errors.New("ACK timeout")
+	cc.hook = func(*pool.Message) error { return sendErr }
+	handled, err := engine.WriteNotification(newTestNotification(request, 1), nil)
+	require.True(t, handled)
+	require.ErrorIs(t, err, sendErr)
+	require.NotContains(t, engine.q2Senders, q2TransferKey(request, nil), "a failed first payload ends the transfer")
+	require.Empty(t, cc.jobs, "no body is scheduled after a failed first payload")
+}
+
+func TestQBlockConfirmableNotificationReplacementCancelsFirstPayload(t *testing.T) {
+	cc, engine, request := newNotificationTestEngine(t, func(err error) { t.Error(err) })
+	started := make(chan context.Context, 1)
+	cc.hook = func(msg *pool.Message) error {
+		started <- msg.Context()
+		select {
+		case <-msg.Context().Done():
+			return fmt.Errorf("write request: %w", msg.Context().Err())
+		case <-time.After(5 * time.Second):
+			return errors.New("the first payload was not canceled")
+		}
+	}
+	firstDone := make(chan error, 1)
+	go func() {
+		_, err := engine.WriteNotification(newTestNotification(request, 1), nil)
+		firstDone <- err
+	}()
+	firstContext := <-started
+	cc.hook = func(msg *pool.Message) error {
+		require.ErrorIs(t, firstContext.Err(), context.Canceled,
+			"the replaced first payload must not stay in flight with the new one")
+		return cc.asyncTestTransport.SendQBlock(msg)
+	}
+
+	handled, err := engine.WriteNotification(newTestNotification(request, 2), nil)
+	require.True(t, handled)
+	require.NoError(t, err)
+	require.ErrorIs(t, <-firstDone, context.Canceled)
+	require.Len(t, cc.sent, 1)
+	require.Contains(t, engine.q2Senders, q2TransferKey(request, nil))
+}
+
+func TestQBlockConfirmableWakeSchedulesUnderLockAndSkipsFailures(t *testing.T) {
+	cc := &asyncTestTransport{qTestTransport: &qTestTransport{
+		testClient: newTestClient(), jobs: make(map[string]qBlockTestJob),
+	}}
+	var reported []error
+	engine := New(cc, func(err error) { reported = append(reported, err) })
+	defer engine.CloseQBlockTransfers()
+	key, transfer, _ := startAsyncTestTransfer(t, cc, engine, "body")
+	parked := make([]string, 0, 3)
+	for i := range 3 {
+		parked = append(parked, runAsyncTestRecovery(t, cc, engine, key, message.Token{byte(i)}))
+	}
+
+	scheduleErr := errors.New("schedule full")
+	failures := 2
+	cc.scheduleHook = func() error {
+		if engine.q2SendMu.TryLock() {
+			engine.q2SendMu.Unlock()
+			t.Error("a woken job must be scheduled with q2SendMu held")
+		}
+		if failures > 0 {
+			failures--
+			return scheduleErr
+		}
+		return nil
+	}
+	engine.endQ2AsyncSend(key, transfer, nil)
+	cc.scheduleHook = nil
+	require.Len(t, cc.jobs, 1, "the job after the failed ones is woken")
+	for jobKey := range cc.jobs {
+		require.Contains(t, parked, jobKey)
+	}
+	requireAsyncWaiters(t, engine, transfer)
+	require.Len(t, reported, 1, "the scheduling errors are reported once")
+	require.ErrorIs(t, reported[0], scheduleErr)
+}
+
+func TestQBlockConfirmableCanceledSendIsNotReported(t *testing.T) {
+	t.Run("closed", func(t *testing.T) {
+		cc, engine := newAsyncTestEngine(t)
+		key, _, bodyDone := startAsyncTestTransfer(t, cc, engine, "body")
+		bodyDone(fmt.Errorf("write request: %w", net.ErrClosed))
+		require.Contains(t, engine.q2Senders, key, "a closed connection is not a failed send")
+	})
+	t.Run("retired", func(t *testing.T) {
+		cc, engine := newAsyncTestEngine(t)
+		_, _, bodyDone := startAsyncTestTransfer(t, cc, engine, "body")
+		engine.CloseQBlockTransfers()
+		bodyDone(errors.New("ACK timeout"))
+	})
+}
+
+type raceTestTransferKey struct{}
+
 // lockedAsyncTransport is safe for concurrent use. It keeps the completion of
-// each send for the test to call.
+// each send for the test to call, and counts the sends of each transfer that
+// await their completion.
 type lockedAsyncTransport struct {
 	*testClient
-	mu        sync.Mutex
-	scheduled int
-	pending   []func(error)
+	mu          sync.Mutex
+	pending     []func(error)
+	inFlight    map[string]int
+	maxInFlight int
 }
 
 func (c *lockedAsyncTransport) OpenQBlockExchange(context.Context, message.Token) (Exchange, error) {
 	return nil, errors.New("not used")
 }
 
-func (c *lockedAsyncTransport) ScheduleQBlock(string, time.Time, func() error) error {
+func (c *lockedAsyncTransport) ScheduleQBlock(string, time.Time, func() error) error { return nil }
+func (c *lockedAsyncTransport) CancelQBlock(string)                                  {}
+func (c *lockedAsyncTransport) DelayQBlock(string, time.Time)                        {}
+func (c *lockedAsyncTransport) SendQBlock(*pool.Message) error                       { return nil }
+
+func (c *lockedAsyncTransport) SendQBlockAsync(msg *pool.Message, done func(error)) error {
+	key, _ := msg.Context().Value(raceTestTransferKey{}).(string)
 	c.mu.Lock()
-	c.scheduled++
-	c.mu.Unlock()
-	return nil
-}
-func (c *lockedAsyncTransport) CancelQBlock(string)           {}
-func (c *lockedAsyncTransport) DelayQBlock(string, time.Time) {}
-func (c *lockedAsyncTransport) SendQBlock(*pool.Message) error {
+	defer c.mu.Unlock()
+	c.inFlight[key]++
+	c.maxInFlight = max(c.maxInFlight, c.inFlight[key])
+	c.pending = append(c.pending, func(err error) {
+		c.mu.Lock()
+		c.inFlight[key]--
+		c.mu.Unlock()
+		done(err)
+	})
 	return nil
 }
 
-func (c *lockedAsyncTransport) SendQBlockAsync(_ *pool.Message, done func(error)) error {
+func (c *lockedAsyncTransport) takePending() []func(error) {
 	c.mu.Lock()
-	c.pending = append(c.pending, done)
-	c.mu.Unlock()
-	return nil
+	defer c.mu.Unlock()
+	pending := c.pending
+	c.pending = nil
+	return pending
 }
 
 func TestQBlockConfirmableReleaseRacesRetirement(t *testing.T) {
 	for _, retire := range []string{"expire", "close", "remove"} {
 		t.Run(retire, func(t *testing.T) {
-			cc := &lockedAsyncTransport{testClient: newTestClient()}
+			cc := &lockedAsyncTransport{testClient: newTestClient(), inFlight: make(map[string]int)}
 			engine := New(cc, func(error) {})
 			defer engine.CloseQBlockTransfers()
 			const transfers = 8
 			keys := make([]string, transfers)
+			generations := make([]*q2SendTransfer, transfers)
 			for i := range keys {
 				keys[i] = fmt.Sprintf("transfer-%d", i)
 				response := pool.NewMessage(context.Background())
@@ -520,55 +655,51 @@ func TestQBlockConfirmableReleaseRacesRetirement(t *testing.T) {
 				response.SetBody(bytes.NewReader(make([]byte, 64)))
 				require.NoError(t, engine.cacheQBlock2Response(context.Background(), keys[i], keys[i], response,
 					message.Confirmable))
+				generations[i] = engine.q2Senders[keys[i]]
 			}
-			engine.q2SendMu.Lock()
-			generations := make([]*q2SendTransfer, transfers)
-			for i, key := range keys {
-				generations[i] = engine.q2Senders[key]
-			}
-			engine.q2SendMu.Unlock()
-
-			job := func(i, j int) *q2SetJob[*lockedAsyncTransport] {
-				return &q2SetJob[*lockedAsyncTransport]{
+			run := func(i, j int) {
+				job := &q2SetJob[*lockedAsyncTransport]{
 					b: engine, transport: cc, key: keys[i], token: message.Token{byte(j)}, szx: SZX16,
 					mode: message.Confirmable, nums: []int64{int64(j % 4)}, count: 4,
 					recovery: j > 0, wholeBody: j == 0, generation: generations[i],
 				}
+				_ = job.run(context.WithValue(context.Background(), raceTestTransferKey{}, keys[i]))
 			}
 			// Each transfer starts with a send awaiting its ACK and parked jobs.
 			for i := range keys {
 				for j := range 3 {
-					require.NoError(t, job(i, j).run(context.Background()))
+					run(i, j)
 				}
 			}
-			takePending := func() []func(error) {
-				cc.mu.Lock()
-				defer cc.mu.Unlock()
-				pending := cc.pending
-				cc.pending = nil
-				return pending
-			}
-			acked := takePending()
-			require.Len(t, acked, transfers)
+			cc.mu.Lock()
+			require.Len(t, cc.pending, transfers, "one pending send per transfer")
+			cc.mu.Unlock()
 
-			var wg sync.WaitGroup
-			for _, done := range acked {
-				wg.Go(func() { done(nil) })
-			}
-			for i, key := range keys {
+			var jobs, wg sync.WaitGroup
+			for i := range keys {
 				for j := range 4 {
-					wg.Go(func() {
+					jobs.Go(func() {
 						for range 20 {
-							_ = job(i, j).run(context.Background())
+							run(i, j)
 						}
 					})
 				}
-				wg.Go(func() {
-					for range 20 {
-						engine.endQ2AsyncSend(key, generations[i], nil)
-					}
-				})
 			}
+			stop := make(chan struct{})
+			wg.Go(func() {
+				// ACK the pending sends as they appear.
+				for {
+					for _, done := range cc.takePending() {
+						done(nil)
+					}
+					select {
+					case <-stop:
+						return
+					default:
+						runtime.Gosched()
+					}
+				}
+			})
 			wg.Go(func() {
 				switch retire {
 				case "expire":
@@ -583,11 +714,16 @@ func TestQBlockConfirmableReleaseRacesRetirement(t *testing.T) {
 					engine.q2SendMu.Unlock()
 				}
 			})
+			jobs.Wait()
+			close(stop)
 			wg.Wait()
-			for _, done := range takePending() {
+			for _, done := range cc.takePending() {
 				done(nil)
 			}
 			engine.CloseQBlockTransfers()
+			cc.mu.Lock()
+			require.Equal(t, 1, cc.maxInFlight, "at most one CON payload of a transfer awaits its ACK")
+			cc.mu.Unlock()
 			engine.q2SendMu.Lock()
 			defer engine.q2SendMu.Unlock()
 			require.Empty(t, engine.q2Senders)

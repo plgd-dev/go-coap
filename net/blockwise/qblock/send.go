@@ -20,8 +20,7 @@ import (
 
 type q2SendTransfer struct {
 	message                *pool.Message
-	asyncSendContext       context.Context
-	cancelAsyncSend        context.CancelFunc
+	cancelPendingSend      context.CancelFunc
 	expires                time.Time
 	size                   int64
 	sentThrough            int64
@@ -52,8 +51,9 @@ type q2AsyncWaiter struct {
 // cancelQ2PendingSendsLocked cancels the CON payload awaiting an ACK and drops
 // the jobs parked behind it. q2SendMu must be held.
 func (b *Engine[C]) cancelQ2PendingSendsLocked(transfer *q2SendTransfer) {
-	if transfer.cancelAsyncSend != nil {
-		transfer.cancelAsyncSend()
+	if transfer.cancelPendingSend != nil {
+		transfer.cancelPendingSend()
+		transfer.cancelPendingSend = nil
 	}
 	b.q2AsyncRecoveryWaiters -= transfer.asyncRecoveryWaiters
 	transfer.asyncRecoveryWaiters = 0
@@ -655,8 +655,6 @@ func (b *Engine[C]) cacheQBlock2Notification(ctx context.Context, key, identity 
 		// itself and ends this claim when it completes.
 		asyncSendPending: generation != nil && mode == message.Confirmable,
 	}
-	// Only cancellation is used: each send keeps its own request context values.
-	transfer.asyncSendContext, transfer.cancelAsyncSend = context.WithCancel(context.Background())
 	b.q2Senders[key] = transfer
 	observePresent := response.HasOption(message.Observe)
 	if generation != nil && !observePresent {

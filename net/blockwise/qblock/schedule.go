@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"net"
 	"sync"
 	"time"
 
@@ -152,7 +153,9 @@ func (s *q2SetJob[C]) claimAsyncSend(ctx context.Context) bool {
 }
 
 // takeQ2AsyncWaiterLocked removes the next parked job of transfer. Recovery
-// goes before the body, as it answers a client that is already waiting.
+// goes before the body, as it answers a client that is already waiting. A
+// client that keeps asking for blocks can so delay the rest of its own body,
+// but no other transfer.
 func (b *Engine[C]) takeQ2AsyncWaiterLocked(transfer *q2SendTransfer) (string, q2AsyncWaiter, bool) {
 	next, found := "", false
 	for key, waiter := range transfer.asyncWaiters {
@@ -173,41 +176,61 @@ func (b *Engine[C]) takeQ2AsyncWaiterLocked(transfer *q2SendTransfer) (string, q
 }
 
 // isQ2SendFailure reports a CON payload that was not acknowledged, as opposed
-// to one canceled because its transfer was retired.
+// to one canceled because its transfer was retired or its connection closed.
 func isQ2SendFailure(err error) bool {
-	return err != nil && !errors.Is(err, context.Canceled)
+	return err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, net.ErrClosed)
 }
 
-// endQ2AsyncSend ends the pending CON payload of transfer. A payload that timed
-// out or was rejected with a Reset ends the transfer: the server stops sending
-// the body (RFC 9177 Section 4.4) and cancels the exchange (RFC 7252 Section
-// 4.2). Otherwise the next parked job is woken. The connection scheduler is
-// called without q2SendMu held.
-func (b *Engine[C]) endQ2AsyncSend(key string, transfer *q2SendTransfer, sendErr error) {
-	for {
-		b.q2SendMu.Lock()
-		if b.q2Senders[key] != transfer {
-			b.q2SendMu.Unlock()
-			return
-		}
-		if isQ2SendFailure(sendErr) {
-			b.removeQ2SenderLocked(key)
-			b.q2SendMu.Unlock()
-			return
-		}
+// endQ2AsyncSend ends the pending CON payload of transfer and reports whether
+// a failure ended the transfer. A payload that timed out or was rejected with
+// a Reset ends it: the server stops sending the body (RFC 9177 Section 4.4) and
+// cancels the exchange (RFC 7252 Section 4.2). Otherwise the next parked job is
+// woken. It is scheduled with q2SendMu held, so that removeQ2SenderLocked
+// cannot run between the check that the transfer is current and the insert.
+func (b *Engine[C]) endQ2AsyncSend(key string, transfer *q2SendTransfer, sendErr error) bool {
+	var scheduleErr error
+	ended := false
+	b.q2SendMu.Lock()
+	switch {
+	case b.q2Senders[key] != transfer:
+	case isQ2SendFailure(sendErr):
+		b.removeQ2SenderLocked(key)
+		ended = true
+	default:
 		transfer.asyncSendPending = false
-		jobKey, waiter, ok := b.takeQ2AsyncWaiterLocked(transfer)
-		b.q2SendMu.Unlock()
-		if !ok {
-			return
+		transfer.cancelPendingSend = nil
+		for {
+			jobKey, waiter, ok := b.takeQ2AsyncWaiterLocked(transfer)
+			if !ok {
+				break
+			}
+			err := waiter.transport.ScheduleQBlock(jobKey, time.Now(), waiter.run)
+			if err == nil {
+				break
+			}
+			// The job is dropped; wake the next one rather than leave it parked.
+			scheduleErr = errors.Join(scheduleErr, err)
 		}
-		err := waiter.transport.ScheduleQBlock(jobKey, time.Now(), waiter.run)
-		if err == nil {
-			return
-		}
-		// The job is dropped; wake the next one rather than leave it parked.
-		b.errors(err)
 	}
+	b.q2SendMu.Unlock()
+	if scheduleErr != nil {
+		b.errors(scheduleErr)
+	}
+	return ended
+}
+
+// bindQ2PendingSend lets retirement of transfer cancel its pending CON payload
+// at once. It cancels the payload and reports false when the transfer is
+// already retired.
+func (b *Engine[C]) bindQ2PendingSend(key string, transfer *q2SendTransfer, cancel context.CancelFunc) bool {
+	b.q2SendMu.Lock()
+	defer b.q2SendMu.Unlock()
+	if b.q2Senders[key] != transfer {
+		cancel()
+		return false
+	}
+	transfer.cancelPendingSend = cancel
+	return true
 }
 
 func (s *q2SetJob[C]) sendAsync(ctx context.Context, transport AsyncSender) error {
@@ -215,8 +238,9 @@ func (s *q2SetJob[C]) sendAsync(ctx context.Context, transport AsyncSender) erro
 		return nil
 	}
 	var releaseOnce sync.Once
-	release := func(sendErr error) {
-		releaseOnce.Do(func() { s.b.endQ2AsyncSend(s.key, s.generation, sendErr) })
+	release := func(sendErr error) (ended bool) {
+		releaseOnce.Do(func() { ended = s.b.endQ2AsyncSend(s.key, s.generation, sendErr) })
+		return ended
 	}
 	response, err := s.response(ctx, s.nums[0])
 	if err != nil {
@@ -234,16 +258,14 @@ func (s *q2SetJob[C]) sendAsync(ctx context.Context, transport AsyncSender) erro
 		sendParent = ctx
 	}
 	sendCtx, cancelSend := context.WithCancel(sendParent)
-	stopSend := func() bool { return false }
-	if s.generation.asyncSendContext != nil {
-		stopSend = context.AfterFunc(s.generation.asyncSendContext, cancelSend)
+	if !s.b.bindQ2PendingSend(s.key, s.generation, cancelSend) {
+		release(nil)
+		return nil
 	}
 	response.SetContext(sendCtx)
 	err = transport.SendQBlockAsync(response, func(sendErr error) {
-		stopSend()
 		cancelSend()
-		release(sendErr)
-		if isQ2SendFailure(sendErr) {
+		if release(sendErr) {
 			s.b.errors(sendErr)
 			return
 		}
@@ -255,8 +277,9 @@ func (s *q2SetJob[C]) sendAsync(ctx context.Context, transport AsyncSender) erro
 		}
 	})
 	if err != nil {
-		// Nothing was sent, so the transfer goes on.
-		stopSend()
+		// Nothing was sent, so the transfer goes on. The job is dropped and the
+		// worker reports err; a body then waits until the client asks for the
+		// blocks still missing (RFC 9177 Section 4.4).
 		cancelSend()
 		release(nil)
 	}

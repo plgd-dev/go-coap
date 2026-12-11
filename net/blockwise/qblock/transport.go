@@ -35,6 +35,8 @@ type Transport interface {
 	ScheduleQBlock(string, time.Time, func() error) error
 	DelayQBlock(string, time.Time)
 	CancelQBlock(string)
+	// SendQBlock returns after the ACK of a CON message, or when its context
+	// is canceled.
 	SendQBlock(*pool.Message) error
 }
 

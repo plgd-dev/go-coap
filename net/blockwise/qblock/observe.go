@@ -136,7 +136,7 @@ func (b *Engine[C]) WriteNotification(response *pool.Message, remote net.Addr) (
 		return true, err
 	}
 	first.SetType(mode)
-	err = transport.SendQBlock(first)
+	err = b.sendQ2FirstNotificationPayload(transport, key, transfer, first)
 	b.cc.ReleaseMessage(first)
 	b.endQ2FirstNotificationSend(key, transfer, mode, err)
 	if err != nil || count == 1 {
@@ -149,8 +149,33 @@ func (b *Engine[C]) WriteNotification(response *pool.Message, remote net.Addr) (
 	}, deadline)
 }
 
+// sendQ2FirstNotificationPayload sends the first payload of a notification.
+// A CON payload returns once acknowledged; a newer notification that replaces
+// the transfer, or a canceled observation, cancels it, so that it stops
+// retransmitting (RFC 7641 Section 4.5.2).
+func (b *Engine[C]) sendQ2FirstNotificationPayload(transport Transport, key string, transfer *q2SendTransfer,
+	first *pool.Message,
+) error {
+	if first.Type() != message.Confirmable {
+		return transport.SendQBlock(first)
+	}
+	parent := first.Context()
+	if parent == nil {
+		parent = context.Background()
+	}
+	sendCtx, cancelSend := context.WithCancel(parent)
+	defer cancelSend()
+	if !b.bindQ2PendingSend(key, transfer, cancelSend) {
+		return context.Canceled
+	}
+	first.SetContext(sendCtx)
+	return transport.SendQBlock(first)
+}
+
 // endQ2FirstNotificationSend ends the claim on the single pending CON payload
 // that cacheQBlock2Notification took for the first payload of a notification.
+// Transport.SendQBlock of a CON payload returns after its ACK, so the claim is
+// held until then.
 func (b *Engine[C]) endQ2FirstNotificationSend(key string, transfer *q2SendTransfer, mode message.Type, sendErr error) {
 	if mode == message.Confirmable {
 		b.endQ2AsyncSend(key, transfer, sendErr)
