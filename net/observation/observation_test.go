@@ -5,7 +5,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
+	"github.com/plgd-dev/go-coap/v3/net/oscore"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -163,4 +165,25 @@ func TestNewerAuthenticatedSequence(t *testing.T) {
 			require.Equal(t, tt.wantOrdered, ordered)
 		})
 	}
+}
+
+func TestUnprotectedErrorDoesNotChangeObservationState(t *testing.T) {
+	o := &Observation[*ownershipClient]{}
+	first := pool.NewMessage(context.Background())
+	first.SetObserve(10)
+	require.NoError(t, first.SetETag([]byte("valid")))
+	require.True(t, o.wantBeNotified(first))
+
+	// An unprotected OSCORE error is delivered, but its Observe and ETag
+	// options do not count.
+	unprotected := pool.NewMessage(oscore.ContextWithUnprotectedProcessingError(context.Background()))
+	unprotected.SetCode(codes.Unauthorized)
+	unprotected.SetObserve(1000)
+	require.NoError(t, unprotected.SetETag([]byte("forged")))
+	require.True(t, o.wantBeNotified(unprotected))
+	require.Equal(t, []byte("valid"), o.etag())
+
+	next := pool.NewMessage(context.Background())
+	next.SetObserve(11)
+	require.True(t, o.wantBeNotified(next), "a later notification is still fresh")
 }

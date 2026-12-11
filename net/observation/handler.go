@@ -911,6 +911,12 @@ func (o *Observation[C]) wantBeNotified(r *pool.Message) bool {
 	if err != nil {
 		return true
 	}
+	if oscore.IsUnprotectedProcessingError(r.Context()) {
+		// Anyone on the path can send an unprotected OSCORE error (RFC 8613
+		// section 8.4), so its Observe and ETag options are not trusted: they
+		// neither order later notifications nor go into the deregistration.
+		return true
+	}
 	now := time.Now()
 
 	o.private.mutex.Lock()
