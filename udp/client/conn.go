@@ -774,6 +774,8 @@ func (cc *Conn) runReceivedMessageHandler(f func()) bool {
 // callback is not delayed by the callbacks that follow it.
 func (cc *Conn) GoReceivedMessageHandler(f func()) bool {
 	if cc.receivedMessageReader == nil {
+		// Only a zero Conn has no reader (NewConn always sets one): nothing
+		// stops its dispatch, so there is nothing to wait for f.
 		go f()
 		return true
 	}
