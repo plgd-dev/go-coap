@@ -331,6 +331,9 @@ func (b *BlockWise[C]) CheckExpirations(now time.Time) {
 	b.qblock.CheckExpirations(now)
 }
 
+// storeSendingMessage stores a transfer that onExpire unindexes. The cache has
+// no limit; LoadOrStoreWithLimit is used because, unlike LoadOrStore, it calls
+// onExpire for an expired entry that it replaces.
 func (b *BlockWise[C]) storeSendingMessage(exchangeKey uint64, sending *sendingMessage, expire time.Time) (*cache.Element[*sendingMessage], bool, error) {
 	return b.sendingMessagesCache.LoadOrStoreWithLimit(exchangeKey, cache.NewElement(sending, expire, func(d *sendingMessage) {
 		b.block2Transfers.remove(exchangeKey, d)
@@ -352,6 +355,25 @@ func (b *BlockWise[C]) deleteSendingMessageIfCurrent(exchangeKey uint64, expecte
 	if removed {
 		b.block2Transfers.remove(exchangeKey, expected.Data())
 	}
+}
+
+// setReceived publishes the received offset of a transfer and moves its index
+// entries to it. Change the offset only here: a lookup for the new offset does
+// not find an entry still indexed under the old one.
+func (b *BlockWise[C]) setReceived(exchangeKey uint64, mg *messageGuard, received int64) {
+	mg.received.Store(received)
+	if mg.matchingKey == 0 {
+		return
+	}
+	b.block1Transfers.move(exchangeKey, mg, block1Position{
+		matchingKey: mg.matchingKey,
+		received:    received,
+		identity:    mg.identity,
+	})
+	b.block1Positions.move(exchangeKey, mg, block1PositionWithoutIdentity{
+		matchingKey: mg.matchingKey,
+		received:    received,
+	})
 }
 
 func (b *BlockWise[C]) deleteReceivedMessage(exchangeKey uint64) {
@@ -660,6 +682,8 @@ func (b *BlockWise[C]) findForeignBlock1Transfer(
 	requestKey uint64,
 	expectedOffset int64,
 ) (uint64, int) {
+	// The caller has found no transfer of the request's own identity at this
+	// position, so every match here belongs to another identity.
 	// Only route a foreign fragment to an existing guard when it targets the
 	// guard's next expected offset. Other offsets are ordinary missing-block
 	// requests and must not be used to select (or disturb) another transfer.
@@ -2231,18 +2255,7 @@ func (b *BlockWise[C]) appendReceivedBlock(w *responsewriter.ResponseWriter[C], 
 	if err != nil {
 		return fmt.Errorf("cannot copy data to payload: %w", err)
 	}
-	mg.received.Store(payloadSize)
-	if mg.matchingKey != 0 {
-		b.block1Transfers.move(block.exchangeKey, mg, block1Position{
-			matchingKey: mg.matchingKey,
-			received:    payloadSize,
-			identity:    mg.identity,
-		})
-		b.block1Positions.move(block.exchangeKey, mg, block1PositionWithoutIdentity{
-			matchingKey: mg.matchingKey,
-			received:    payloadSize,
-		})
-	}
+	b.setReceived(block.exchangeKey, mg, payloadSize)
 	cachedReceivedMessage := mg.Message
 	b.refreshReceiveExpiration(block, payloadSize > off)
 	if block.more {

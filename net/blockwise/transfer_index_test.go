@@ -73,33 +73,31 @@ func TestBlock1TransferIndexTracksOffsetDuringUpdate(t *testing.T) {
 	require.NotNil(t, element)
 	guard := element.Data()
 
-	oldPosition := block1Position{
-		matchingKey: guard.matchingKey,
-		received:    0,
-		identity:    guard.identity,
+	position := func(received int64) block1Position {
+		return block1Position{matchingKey: guard.matchingKey, received: received, identity: guard.identity}
 	}
-	guard.received.Store(testBlock1Size)
+	positionWithoutIdentity := func(received int64) block1PositionWithoutIdentity {
+		return block1PositionWithoutIdentity{matchingKey: guard.matchingKey, received: received}
+	}
+	requireIndexedAt := func(received int64) {
+		t.Helper()
+		// Look up the new offset first: an entry left under the old one
+		// would not be found there.
+		key, matches := r.bw.block1Transfers.find(position(received))
+		require.Equal(t, 1, matches)
+		require.Equal(t, exchangeKey, key)
+		key, matches = r.bw.block1Positions.find(positionWithoutIdentity(received))
+		require.Equal(t, 1, matches)
+		require.Equal(t, exchangeKey, key)
+		_, matches = r.bw.block1Transfers.find(position(received - testBlock1Size))
+		require.Zero(t, matches)
+		_, matches = r.bw.block1Positions.find(positionWithoutIdentity(received - testBlock1Size))
+		require.Zero(t, matches)
+	}
 
-	_, matches := r.bw.block1Transfers.find(oldPosition)
-	require.Zero(t, matches)
-	key, matches := r.bw.block1Transfers.find(block1Position{
-		matchingKey: guard.matchingKey,
-		received:    testBlock1Size,
-		identity:    guard.identity,
-	})
-	require.Equal(t, 1, matches)
-	require.Equal(t, exchangeKey, key)
-	_, matches = r.bw.block1Positions.find(block1PositionWithoutIdentity{
-		matchingKey: guard.matchingKey,
-		received:    0,
-	})
-	require.Zero(t, matches)
-	key, matches = r.bw.block1Positions.find(block1PositionWithoutIdentity{
-		matchingKey: guard.matchingKey,
-		received:    testBlock1Size,
-	})
-	require.Equal(t, 1, matches)
-	require.Equal(t, exchangeKey, key)
+	requireIndexedAt(testBlock1Size)
+	r.bw.setReceived(exchangeKey, guard, 2*testBlock1Size)
+	requireIndexedAt(2 * testBlock1Size)
 }
 
 func TestBlock2TransferIndexTracksContinuationAndExpiration(t *testing.T) {
