@@ -22,7 +22,7 @@ func TestMalformedResetWithDisabledWriteTimeout(t *testing.T) {
 	peer, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	require.NoError(t, err)
 	defer peer.Close()
-	cc, created, err := s.getConn(listener, peer.LocalAddr().(*net.UDPAddr), listener.LocalAddr().(*net.UDPAddr), true)
+	cc, created, err := s.getConn(listener, peer.LocalAddr().(*net.UDPAddr), listener.LocalAddr().(*net.UDPAddr))
 	require.NoError(t, err)
 	require.True(t, created)
 	defer func() { <-getClose(cc)() }()

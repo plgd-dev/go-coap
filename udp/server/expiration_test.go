@@ -47,11 +47,11 @@ func TestGetConnReplacesInactiveConnection(t *testing.T) {
 	local := listener.LocalAddr().(*net.UDPAddr)
 	monitor := &expirationRecordingMonitor{}
 	server.cfg.CreateInactivityMonitor = func() client.InactivityMonitor { return monitor }
-	first, created, err := server.getConn(listener, remote, local, true)
+	first, created, err := server.getConn(listener, remote, local)
 	require.NoError(t, err)
 	require.True(t, created)
 	monitor.close.Store(true)
-	next, created, err := server.getConn(listener, remote, local, true)
+	next, created, err := server.getConn(listener, remote, local)
 	require.NoError(t, err)
 	require.True(t, created)
 	require.NotSame(t, first, next)
@@ -76,7 +76,7 @@ func TestGetConnBoundsReplacementsWhileOnCloseRuns(t *testing.T) {
 	defer func() { releaseOnce.Do(func() { close(releaseOnClose) }) }()
 	closing := make([]*client.Conn, 0, maxClosingConnsPerPeer)
 	for range maxClosingConnsPerPeer {
-		cc, created, getErr := server.getConn(listener, remote, local, true)
+		cc, created, getErr := server.getConn(listener, remote, local)
 		require.NoError(t, getErr)
 		require.True(t, created)
 		onCloseStarted := make(chan struct{})
@@ -97,13 +97,13 @@ func TestGetConnBoundsReplacementsWhileOnCloseRuns(t *testing.T) {
 		closing = append(closing, cc)
 	}
 
-	got, created, err := server.getConn(listener, remote, local, true)
+	got, created, err := server.getConn(listener, remote, local)
 	require.ErrorIs(t, err, errConnectionClosing)
 	require.Nil(t, got)
 	require.False(t, created)
 
 	otherRemote := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 12346}
-	otherConn, created, err := server.getConn(listener, otherRemote, local, true)
+	otherConn, created, err := server.getConn(listener, otherRemote, local)
 	require.NoError(t, err)
 	require.True(t, created)
 	<-getClose(otherConn)()
@@ -112,7 +112,7 @@ func TestGetConnBoundsReplacementsWhileOnCloseRuns(t *testing.T) {
 	for _, cc := range closing {
 		<-getClose(cc)()
 	}
-	got, created, err = server.getConn(listener, remote, local, true)
+	got, created, err = server.getConn(listener, remote, local)
 	require.NoError(t, err)
 	require.True(t, created)
 	for _, cc := range closing {
@@ -162,7 +162,7 @@ func newIdleConns(t *testing.T, server *Server, listener *coapNet.UDPConn, n int
 	local := listener.LocalAddr().(*net.UDPAddr)
 	conns := make([]*client.Conn, 0, n)
 	for i := range n {
-		cc, created, err := server.getConn(listener, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 12345 + i}, local, true)
+		cc, created, err := server.getConn(listener, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 12345 + i}, local)
 		require.NoError(t, err)
 		require.True(t, created)
 		conns = append(conns, cc)
@@ -360,7 +360,7 @@ func TestGetConnOnlyChecksInactivity(t *testing.T) {
 	server.conns[getConnKey(remote, local)] = cc
 
 	for range 100 {
-		got, created, err := server.getConn(nil, remote, local, true)
+		got, created, err := server.getConn(nil, remote, local)
 		require.NoError(t, err)
 		require.Same(t, cc, got)
 		require.False(t, created)
@@ -451,7 +451,7 @@ func TestServerStopRejectsNewConn(t *testing.T) {
 	require.NoError(t, err)
 	defer listener.Close()
 	local := listener.LocalAddr().(*net.UDPAddr)
-	cc, created, err := server.getConn(listener, testPeer(12345), local, true)
+	cc, created, err := server.getConn(listener, testPeer(12345), local)
 	require.NoError(t, err)
 	require.True(t, created)
 	started, release := blockingOnClose(t, cc)
@@ -469,11 +469,11 @@ func TestServerStopRejectsNewConn(t *testing.T) {
 		t.Fatal("Stop waited for an OnClose callback")
 	}
 	waitStarted(t, started)
-	_, _, err = server.getConn(listener, testPeer(12346), local, true)
+	_, _, err = server.getConn(listener, testPeer(12346), local)
 	require.ErrorIs(t, err, errServerShuttingDown)
 	release()
 	<-getClose(cc)()
-	_, _, err = server.getConn(listener, testPeer(12347), local, true)
+	_, _, err = server.getConn(listener, testPeer(12347), local)
 	require.ErrorIs(t, err, errServerShuttingDown)
 	require.Empty(t, server.conns)
 }
@@ -496,7 +496,7 @@ func TestServerServeTeardownRejectsNewConn(t *testing.T) {
 	require.NoError(t, l.Close())
 	<-started
 	require.Error(t, server.ctx.Err(), "Serve's teardown must stop the server")
-	_, _, err = server.getConn(l, testPeer(12346), nil, true)
+	_, _, err = server.getConn(l, testPeer(12346), nil)
 	require.ErrorIs(t, err, errServerShuttingDown)
 
 	release()
@@ -507,7 +507,7 @@ func TestServerServeTeardownRejectsNewConn(t *testing.T) {
 		t.Fatal("Serve did not return")
 	}
 	// A caller that obtained the listener before the teardown.
-	_, _, err = server.getConn(l, testPeer(12347), testPeer(5683), true)
+	_, _, err = server.getConn(l, testPeer(12347), testPeer(5683))
 	require.ErrorIs(t, err, errServerShuttingDown)
 	require.Equal(t, int32(1), created.Load())
 	require.Empty(t, server.conns)
@@ -591,7 +591,7 @@ func TestServerBoundsClosingConnsAcrossPeers(t *testing.T) {
 
 	releases := make([]func(), 0, 2)
 	for i := range 2 {
-		cc, created, connErr := server.getConn(listener, testPeer(12345+i), local, true)
+		cc, created, connErr := server.getConn(listener, testPeer(12345+i), local)
 		require.NoError(t, connErr)
 		require.True(t, created)
 		started, release := blockingOnClose(t, cc)
@@ -602,7 +602,7 @@ func TestServerBoundsClosingConnsAcrossPeers(t *testing.T) {
 		getClose(cc)()
 		require.Equal(t, i+1, closingTotal(server))
 	}
-	_, created, err := server.getConn(listener, testPeer(12400), local, true)
+	_, created, err := server.getConn(listener, testPeer(12400), local)
 	require.ErrorIs(t, err, ErrClosingConnectionsLimit)
 	require.False(t, created)
 	// A refused peer leaves no state behind, in particular no pinned
@@ -613,7 +613,7 @@ func TestServerBoundsClosingConnsAcrossPeers(t *testing.T) {
 	require.False(t, tracked)
 
 	// A peer whose previous connection is still closing may reconnect.
-	reconnected, reconnectCreated, reconnectErr := server.getConn(listener, testPeer(12345), local, true)
+	reconnected, reconnectCreated, reconnectErr := server.getConn(listener, testPeer(12345), local)
 	require.NoError(t, reconnectErr)
 	require.True(t, reconnectCreated)
 	require.NotNil(t, reconnected)
@@ -627,7 +627,7 @@ func TestServerBoundsClosingConnsAcrossPeers(t *testing.T) {
 
 	releases[0]()
 	require.Eventually(t, func() bool { return closingTotal(server) == 1 }, time.Second, time.Millisecond)
-	_, created, err = server.getConn(listener, testPeer(12400), local, true)
+	_, created, err = server.getConn(listener, testPeer(12400), local)
 	require.NoError(t, err)
 	require.True(t, created)
 	releases[1]()
@@ -644,10 +644,10 @@ func TestServerClosingConnsLimitKeepsExistingConns(t *testing.T) {
 	defer listener.Close()
 	local := listener.LocalAddr().(*net.UDPAddr)
 
-	kept, created, err := server.getConn(listener, testPeer(12345), local, true)
+	kept, created, err := server.getConn(listener, testPeer(12345), local)
 	require.NoError(t, err)
 	require.True(t, created)
-	closed, _, err := server.getConn(listener, testPeer(12346), local, true)
+	closed, _, err := server.getConn(listener, testPeer(12346), local)
 	require.NoError(t, err)
 	started, release := blockingOnClose(t, closed)
 	defer release()
@@ -657,11 +657,11 @@ func TestServerClosingConnsLimitKeepsExistingConns(t *testing.T) {
 	waitStarted(t, started)
 	require.Equal(t, 1, closingTotal(server))
 
-	got, created, err := server.getConn(listener, testPeer(12345), local, true)
+	got, created, err := server.getConn(listener, testPeer(12345), local)
 	require.NoError(t, err)
 	require.False(t, created)
 	require.Same(t, kept, got)
-	_, _, err = server.getConn(listener, testPeer(12347), local, true)
+	_, _, err = server.getConn(listener, testPeer(12347), local)
 	require.ErrorIs(t, err, ErrClosingConnectionsLimit)
 }
 
@@ -753,7 +753,7 @@ func TestServerClosingConnsLimitAllowsReconnectFromWildcardConn(t *testing.T) {
 	defer listener.Close()
 	port := listener.LocalAddr().(*net.UDPAddr).Port
 
-	cc, created, err := server.getConn(listener, testPeer(12345), nil, true)
+	cc, created, err := server.getConn(listener, testPeer(12345), nil)
 	require.NoError(t, err)
 	require.True(t, created)
 	started, release := blockingOnClose(t, cc)
@@ -763,10 +763,10 @@ func TestServerClosingConnsLimitAllowsReconnectFromWildcardConn(t *testing.T) {
 	require.Equal(t, 1, closingTotal(server))
 
 	concrete := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: port}
-	_, created, err = server.getConn(listener, testPeer(12345), concrete, true)
+	_, created, err = server.getConn(listener, testPeer(12345), concrete)
 	require.NoError(t, err)
 	require.True(t, created)
-	_, _, err = server.getConn(listener, testPeer(12346), concrete, true)
+	_, _, err = server.getConn(listener, testPeer(12346), concrete)
 	require.ErrorIs(t, err, ErrClosingConnectionsLimit)
 }
 
@@ -780,7 +780,7 @@ func TestServerClosingConnsSharesWildcardPeerBudget(t *testing.T) {
 	port := listener.LocalAddr().(*net.UDPAddr).Port
 
 	remote := testPeer(12345)
-	wildcardConn, created, err := server.getConn(listener, remote, nil, true)
+	wildcardConn, created, err := server.getConn(listener, remote, nil)
 	require.NoError(t, err)
 	require.True(t, created)
 	wildcardStarted, releaseWildcard := blockingOnClose(t, wildcardConn)
@@ -789,7 +789,7 @@ func TestServerClosingConnsSharesWildcardPeerBudget(t *testing.T) {
 	waitStarted(t, wildcardStarted)
 
 	concrete1 := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: port}
-	concreteConn, created, err := server.getConn(listener, remote, concrete1, true)
+	concreteConn, created, err := server.getConn(listener, remote, concrete1)
 	require.NoError(t, err)
 	require.True(t, created)
 	concreteStarted, releaseConcrete := blockingOnClose(t, concreteConn)
@@ -798,7 +798,7 @@ func TestServerClosingConnsSharesWildcardPeerBudget(t *testing.T) {
 	waitStarted(t, concreteStarted)
 
 	concrete2 := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 2), Port: port}
-	_, created, err = server.getConn(listener, remote, concrete2, true)
+	_, created, err = server.getConn(listener, remote, concrete2)
 	require.ErrorIs(t, err, errConnectionClosing)
 	require.False(t, created)
 
@@ -808,7 +808,7 @@ func TestServerClosingConnsSharesWildcardPeerBudget(t *testing.T) {
 		defer server.connsMutex.Unlock()
 		return server.closingPeers[getEndpointKey(remote)] == 1
 	}, time.Second, time.Millisecond)
-	_, created, err = server.getConn(listener, remote, concrete2, true)
+	_, created, err = server.getConn(listener, remote, concrete2)
 	require.NoError(t, err)
 	require.True(t, created)
 }
@@ -830,40 +830,43 @@ func TestServerClosingConnsLimitAdmitsOneReplacementPerPeer(t *testing.T) {
 	}
 	remote := testPeer(12345)
 
-	first, created, err := server.getConn(listener, remote, local(1), true)
+	first, created, err := server.getConn(listener, remote, local(1))
 	require.NoError(t, err)
 	require.True(t, created)
 	firstStarted, releaseFirst := blockingOnClose(t, first)
 	server.closeConnection(first)
 	waitStarted(t, firstStarted)
-	_, _, err = server.getConn(listener, testPeer(12346), local(1), true)
+	_, _, err = server.getConn(listener, testPeer(12346), local(1))
 	require.ErrorIs(t, err, ErrClosingConnectionsLimit)
 
-	replacement, created, err := server.getConn(listener, remote, local(2), true)
+	replacement, created, err := server.getConn(listener, remote, local(2))
 	require.NoError(t, err)
 	require.True(t, created)
-	got, created, err := server.getConn(listener, remote, local(2), true)
+	got, created, err := server.getConn(listener, remote, local(2))
 	require.NoError(t, err)
 	require.False(t, created)
 	require.Same(t, replacement, got)
-	// No second replacement on another local address or on the wildcard key:
-	// it could later close together with the first one.
-	for _, laddr := range []*net.UDPAddr{local(3), nil} {
-		_, created, err = server.getConn(listener, remote, laddr, true)
-		require.ErrorIs(t, err, ErrClosingConnectionsLimit)
-		require.False(t, created)
-	}
+	// No second replacement on another local address: it could later close
+	// together with the first one.
+	_, created, err = server.getConn(listener, remote, local(3))
+	require.ErrorIs(t, err, ErrClosingConnectionsLimit)
+	require.False(t, created)
+	// A datagram to the wildcard address continues on the replacement.
+	got, created, err = server.getConn(listener, remote, nil)
+	require.NoError(t, err)
+	require.False(t, created)
+	require.Same(t, replacement, got)
 
 	replacementStarted, releaseReplacement := blockingOnClose(t, replacement)
 	server.closeConnection(replacement)
 	waitStarted(t, replacementStarted)
-	_, _, err = server.getConn(listener, remote, local(3), true)
+	_, _, err = server.getConn(listener, remote, local(3))
 	require.ErrorIs(t, err, errConnectionClosing)
 
 	// Once one of its closes finishes, the peer may get a replacement again.
 	releaseFirst()
 	require.Eventually(t, func() bool { return closingTotal(server) == 1 }, time.Second, time.Millisecond)
-	again, created, err := server.getConn(listener, remote, local(3), true)
+	again, created, err := server.getConn(listener, remote, local(3))
 	require.NoError(t, err)
 	require.True(t, created)
 
@@ -1020,7 +1023,7 @@ func TestSessionShutdownWaitsForConcurrentCall(t *testing.T) {
 		server := New()
 		listener, err := coapNet.NewListenUDP("udp4", "127.0.0.1:0")
 		require.NoError(t, err)
-		cc, created, err := server.getConn(listener, testPeer(12345), listener.LocalAddr().(*net.UDPAddr), true)
+		cc, created, err := server.getConn(listener, testPeer(12345), listener.LocalAddr().(*net.UDPAddr))
 		require.NoError(t, err)
 		require.True(t, created)
 		session, ok := cc.Session().(*Session)

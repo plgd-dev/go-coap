@@ -33,6 +33,8 @@ type Session struct {
 
 	cancel context.CancelFunc
 	raddr  *net.UDPAddr
+	// localIP is the source address of the messages that don't carry one.
+	localIP net.IP
 
 	maxMessageSize uint32
 	mtu            uint16
@@ -162,7 +164,16 @@ func (s *Session) WriteMessage(req *pool.Message) error {
 	if err := s.Context().Err(); err != nil {
 		return &netClient.RequestNotSentError{Err: errors.Join(err, net.ErrClosed)}
 	}
-	return s.connection.WriteWithOptions(data, coapNet.WithContext(ctx), coapNet.WithRemoteAddr(s.raddr), coapNet.WithControlMessage(req.ControlMessage()))
+	return s.connection.WriteWithOptions(data, coapNet.WithContext(ctx), coapNet.WithRemoteAddr(s.raddr), coapNet.WithControlMessage(s.withLocalIP(req.ControlMessage())))
+}
+
+// withLocalIP returns the control message with the local address of the session as the source address
+// when the control message doesn't carry one, e.g. for the response to a multicast request.
+func (s *Session) withLocalIP(cm *coapNet.ControlMessage) *coapNet.ControlMessage {
+	if len(s.localIP) == 0 || (cm != nil && len(cm.Src) > 0) {
+		return cm
+	}
+	return &coapNet.ControlMessage{IfIndex: cm.GetIfIndex(), Src: s.localIP}
 }
 
 // WriteMulticastMessage sends multicast to the remote multicast address.
@@ -206,6 +217,17 @@ func (s *Session) WriteMulticastMessage(req *pool.Message, address *net.UDPAddr,
 	return writeErr
 }
 
+// resetControlMessage returns the control message of an RST answering a
+// datagram received with cm: it leaves on the interface the datagram arrived
+// on and, for a datagram sent to a group, not from the group address. withLocalIP
+// then sends it from the address of the conn, as its other messages.
+func resetControlMessage(cm *coapNet.ControlMessage) *coapNet.ControlMessage {
+	if cm == nil {
+		return nil
+	}
+	return &coapNet.ControlMessage{IfIndex: cm.GetIfIndex(), Src: cm.ReplySource()}
+}
+
 // rejectMalformedConfirmable replies with RST to a malformed confirmable message
 // whose header could be parsed (RFC 7252 section 4.2). Unknown versions are silently ignored (section 3).
 func (s *Session) rejectMalformedConfirmable(cm *coapNet.ControlMessage, malformedErr *client.MalformedMessageError) {
@@ -223,11 +245,8 @@ func (s *Session) rejectMalformedConfirmable(cm *coapNet.ControlMessage, malform
 	ctx, cancel := writecontext.New(context.Background(), s.Context(), s.writeTimeout)
 	defer cancel()
 	writeOpts := []coapNet.UDPWriteOption{coapNet.WithContext(ctx), coapNet.WithRemoteAddr(s.raddr)}
-	if cm != nil {
-		writeOpts = append(writeOpts, coapNet.WithControlMessage(&coapNet.ControlMessage{
-			IfIndex: cm.GetIfIndex(),
-			Src:     cm.Dst,
-		}))
+	if rstCM := s.withLocalIP(resetControlMessage(cm)); rstCM != nil {
+		writeOpts = append(writeOpts, coapNet.WithControlMessage(rstCM))
 	}
 	if err := s.connection.WriteWithOptions(rst, writeOpts...); err != nil {
 		s.errors(fmt.Errorf("%v: cannot send reset for malformed confirmable packet: %w", s.raddr, err))

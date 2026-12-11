@@ -56,6 +56,21 @@ func TestSetControlInformationMulticastClearsAddress(t *testing.T) {
 	require.Nil(t, cc.localAddr.Load())
 }
 
+func TestSetControlInformationBroadcastClearsAddress(t *testing.T) {
+	var cc Conn
+	addr := net.ParseIP("192.0.2.1").To4()
+	cc.localAddr.Store(&addr)
+
+	// The server marks a broadcast destination as a group one.
+	cm := &coapNet.ControlMessage{Dst: net.IPv4(192, 0, 2, 255).To4(), IfIndex: 7, Group: true}
+	cc.setControlInformation(cm)
+
+	require.Equal(t, int64(7), cc.interfaceIndex.Load())
+	require.Nil(t, cc.localAddr.Load())
+	require.Nil(t, responseControlMessage(cm).Src, "a reply never comes from a broadcast address")
+	require.Equal(t, 7, responseControlMessage(cm).IfIndex)
+}
+
 func TestUpsertControlInformationUsesOriginalDestinationAsSrc(t *testing.T) {
 	// Fly.io-style path: client sends to a public IP while the socket is bound to a
 	// private address. The received ControlMessage.Dst is the public IP and must be
@@ -340,4 +355,14 @@ func TestProcessNonDecodeErrorsAreNotMalformedMessageError(t *testing.T) {
 	require.Error(t, err)
 	var malformedErr *MalformedMessageError
 	require.NotErrorAs(t, err, &malformedErr)
+}
+
+func TestIsQMulticastRequestCoversBroadcast(t *testing.T) {
+	req := pool.NewMessage(context.Background())
+	req.SetCode(codes.GET)
+	req.SetOptionUint32(message.QBlock2, 0)
+	require.True(t, isQMulticastRequest(req, &coapNet.ControlMessage{Dst: net.ParseIP("ff02::fd")}))
+	require.True(t, isQMulticastRequest(req, &coapNet.ControlMessage{Dst: net.IPv4(192, 0, 2, 255).To4(), Group: true}))
+	require.False(t, isQMulticastRequest(req, &coapNet.ControlMessage{Dst: net.IPv4(192, 0, 2, 1).To4()}))
+	require.False(t, isQMulticastRequest(req, nil))
 }
