@@ -224,28 +224,23 @@ func failUnprotected(handler *Handler[*deregisterClient]) {
 }
 
 func TestNewObservationDoesNotDeregisterRefusalRacingCancellation(t *testing.T) {
-	// The refusal is delivered, and its callback ends the request context
-	// before the refused observation is cleaned up: both are ready when
-	// NewObservation picks, and the observation is still active.
+	// The refusal arrives and the request context ends while the registration
+	// is written: both are ready when NewObservation picks. The refusal gets
+	// no callback.
 	sents := make([]<-chan deregisterRequest, 0, 32)
 	for range cap(sents) {
 		cc := &deregisterClient{ctx: context.Background()}
 		handler, sent := newDeregisterHandler(cc)
 		sents = append(sents, sent)
 		ctx, cancel := context.WithCancel(context.Background())
-		canceled := make(chan struct{})
-		returned := make(chan struct{})
 		cc.onWrite = func() {
-			go refuseRegistration(handler)
-			<-canceled
+			refuseRegistration(handler)
+			cancel()
 		}
 
 		o, err := handler.NewObservation(newObserveRequest(ctx, t), func(*pool.Message) {
-			cancel()
-			close(canceled)
-			<-returned
+			require.Fail(t, "a refused registration has no callback")
 		})
-		close(returned)
 		require.Error(t, err)
 		require.Nil(t, o)
 		cancel()
@@ -262,24 +257,17 @@ func TestNewObservationDoesNotDeregisterRefusalRacingCancellation(t *testing.T) 
 }
 
 func TestNewObservationDoesNotDeregisterRefusalBeforeWriteError(t *testing.T) {
-	// The refusal is delivered while the write still reports an error that
-	// leaves open whether the request was sent; its callback has not returned,
-	// so the observation is still active.
+	// The refusal arrives while the write still reports an error that leaves
+	// open whether the request was sent: the refusal decides the
+	// registration, without a callback.
 	cc := &deregisterClient{ctx: context.Background(), writeErr: context.Canceled}
 	handler, sent := newDeregisterHandler(cc)
-	delivered := make(chan struct{})
-	returned := make(chan struct{})
-	cc.onWrite = func() {
-		go refuseRegistration(handler)
-		<-delivered
-	}
+	cc.onWrite = func() { refuseRegistration(handler) }
 
 	o, err := handler.NewObservation(newObserveRequest(context.Background(), t), func(*pool.Message) {
-		close(delivered)
-		<-returned
+		require.Fail(t, "a refused registration has no callback")
 	})
-	close(returned)
-	require.ErrorIs(t, err, context.Canceled)
+	require.ErrorContains(t, err, "unexpected return code")
 	require.Nil(t, o)
 	requireNotDeregistered(t, sent)
 }
@@ -289,19 +277,12 @@ func TestNewObservationDeregistersAfterUnprotectedOSCOREError(t *testing.T) {
 	// that leaves open whether the request was sent.
 	cc := &deregisterClient{ctx: context.Background(), writeErr: context.Canceled}
 	handler, sent := newDeregisterHandler(cc)
-	delivered := make(chan struct{})
-	returned := make(chan struct{})
-	cc.onWrite = func() {
-		go failUnprotected(handler)
-		<-delivered
-	}
+	cc.onWrite = func() { failUnprotected(handler) }
 
 	o, err := handler.NewObservation(newObserveRequest(context.Background(), t), func(*pool.Message) {
-		close(delivered)
-		<-returned
+		require.Fail(t, "a failed registration has no callback")
 	})
-	close(returned)
-	require.ErrorIs(t, err, context.Canceled)
+	require.ErrorContains(t, err, "unexpected return code")
 	require.Nil(t, o)
 	requireDeregistered(t, sent)
 }
