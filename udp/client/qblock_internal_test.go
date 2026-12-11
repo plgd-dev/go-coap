@@ -121,6 +121,8 @@ const (
 	overflowNewest   = "observe=2"
 	overflowNotFound = "4.04"
 	overflowPayload  = "payload=1"
+	overflowObserve5 = "observe=5"
+	overflowBody0    = "observe=7/payload=0"
 )
 
 func newOverflowRoute(capacity int) (*qBlockRoute, *int) {
@@ -149,6 +151,9 @@ func overflowNotification(observe uint32) *pool.Message {
 
 func overflowLabel(msg *pool.Message) string {
 	if observe, err := msg.Observe(); err == nil {
+		if value, err := msg.GetOptionUint32(message.QBlock2); err == nil {
+			return fmt.Sprintf("observe=%d/payload=%d", observe, value>>4)
+		}
 		return fmt.Sprintf("observe=%d", observe)
 	}
 	if value, err := msg.GetOptionUint32(message.QBlock2); err == nil {
@@ -200,9 +205,37 @@ func TestQBlockRouteOverflowGivesUpTheLeastNeededResponse(t *testing.T) {
 		msg.SetMatchedByMessageID(true)
 		return msg
 	}
+	// protected marks msg as an OSCORE message, as enqueueCopy does.
+	protected := func(msg *pool.Message) *pool.Message {
+		msg.SetContext(context.WithValue(msg.Context(), oscoreResponseAlreadyProcessedContextKey{}, true))
+		return msg
+	}
 	authenticated := func(observe uint32, sequence uint64) *pool.Message {
-		msg := overflowNotification(observe)
+		msg := protected(overflowNotification(observe))
 		observation.SetAuthenticatedSequenceNumber(msg, sequence)
+		return msg
+	}
+	// bodyPayload is payload num of a Q-Block2 notification body; every
+	// payload of a body carries the same Observe value (RFC 9177 §4.5).
+	bodyPayload := func(etag string, num uint32) *pool.Message {
+		msg := overflowNotification(7)
+		msg.SetOptionUint32(message.QBlock2, num<<4|1<<3|6)
+		msg.SetOptionUint32(message.Size2, 4096)
+		msg.SetOptionBytes(message.ETag, []byte(etag))
+		return msg
+	}
+	// oscoreBodyPayload is that payload as an OSCORE message, with its own
+	// Partial IV, or with none when sequence is zero.
+	oscoreBodyPayload := func(etag string, num uint32, sequence uint64) *pool.Message {
+		msg := protected(bodyPayload(etag, num))
+		if sequence != 0 {
+			observation.SetAuthenticatedSequenceNumber(msg, sequence)
+		}
+		return msg
+	}
+	freshestBody := []string{overflowBody0, "observe=7/payload=1", "observe=7/payload=2"}
+	withObserve := func(msg *pool.Message, observe uint32) *pool.Message {
+		msg.SetObserve(observe)
 		return msg
 	}
 	tests := []struct {
@@ -210,11 +243,67 @@ func TestQBlockRouteOverflowGivesUpTheLeastNeededResponse(t *testing.T) {
 		capacity int
 		queued   []*pool.Message
 		incoming *pool.Message
-		want     []string
+		// gap is how much later than the queued responses the incoming one
+		// is received.
+		gap  time.Duration
+		want []string
 	}{
+		{
+			name: "recovery payload gives way to the payloads of the freshest body", capacity: 3,
+			queued:   []*pool.Message{bodyPayload("a", 0), bodyPayload("a", 1), bodyPayload("a", 2)},
+			incoming: payload(5),
+			want:     freshestBody,
+		},
+		{
+			name: "recovery payload gives way to the OSCORE payloads of the freshest body", capacity: 3,
+			queued:   []*pool.Message{oscoreBodyPayload("a", 0, 10), oscoreBodyPayload("a", 1, 11), oscoreBodyPayload("a", 2, 12)},
+			incoming: payload(5),
+			want:     freshestBody,
+		},
+		{
+			name: "recovery payload gives way to OSCORE payloads of a body whose first has no Partial IV", capacity: 3,
+			queued:   []*pool.Message{oscoreBodyPayload("a", 0, 0), oscoreBodyPayload("a", 1, 11), oscoreBodyPayload("a", 2, 12)},
+			incoming: payload(5),
+			want:     freshestBody,
+		},
+		{
+			name: "recovery payload gives way to OSCORE payloads of the freshest body with their own Observe values", capacity: 3,
+			queued: []*pool.Message{
+				withObserve(oscoreBodyPayload("a", 0, 10), 10), withObserve(oscoreBodyPayload("a", 1, 11), 11),
+				withObserve(oscoreBodyPayload("a", 2, 12), 12),
+			},
+			incoming: payload(5),
+			want:     []string{"observe=10/payload=0", "observe=11/payload=1", "observe=12/payload=2"},
+		},
+		{
+			name: "OSCORE payload of a superseded body gives way first", capacity: 2,
+			queued:   []*pool.Message{oscoreBodyPayload("a", 1, 10), oscoreBodyPayload("b", 0, 11)},
+			incoming: payload(5),
+			want:     []string{overflowBody0, "payload=5"},
+		},
+		{
+			name: "OSCORE notification without Partial IV is older than an authenticated one", capacity: 1,
+			queued: []*pool.Message{authenticated(5, 9)}, incoming: protected(overflowNotification(6)),
+			want: []string{overflowObserve5},
+		},
+		{
+			name: "authenticated OSCORE notification supersedes one without Partial IV", capacity: 1,
+			queued: []*pool.Message{protected(overflowNotification(6))}, incoming: authenticated(5, 9),
+			want: []string{overflowObserve5},
+		},
+		{
+			name: "OSCORE notification without Partial IV is older even after the Observe timeout", capacity: 1,
+			queued: []*pool.Message{authenticated(5, 9)}, incoming: protected(overflowNotification(6)),
+			gap: observation.ObservationSequenceTimeout + time.Second, want: []string{overflowObserve5},
+		},
+		{
+			name: "authenticated OSCORE notification supersedes one without Partial IV after the Observe timeout", capacity: 1,
+			queued: []*pool.Message{protected(overflowNotification(6))}, incoming: authenticated(5, 9),
+			gap: observation.ObservationSequenceTimeout + time.Second, want: []string{overflowObserve5},
+		},
 		{name: "newer notification", capacity: 1, queued: []*pool.Message{overflowNotification(1)}, incoming: overflowNotification(2), want: []string{overflowNewest}},
 		{name: "reordered older notification", capacity: 1, queued: []*pool.Message{overflowNotification(102)}, incoming: overflowNotification(101), want: []string{"observe=102"}},
-		{name: "stalest of several notifications", capacity: 2, queued: []*pool.Message{overflowNotification(5), overflowNotification(3)}, incoming: overflowNotification(4), want: []string{"observe=5", "observe=4"}},
+		{name: "stalest of several notifications", capacity: 2, queued: []*pool.Message{overflowNotification(5), overflowNotification(3)}, incoming: overflowNotification(4), want: []string{overflowObserve5, "observe=4"}},
 		{name: "notification after a wrap", capacity: 1, queued: []*pool.Message{overflowNotification(1<<24 - 1)}, incoming: overflowNotification(2), want: []string{overflowNewest}},
 		{name: "authenticated sequence decides", capacity: 1, queued: []*pool.Message{authenticated(1, 9)}, incoming: authenticated(2, 8), want: []string{"observe=1"}},
 		{name: "missing-blocks report outlives a notification", capacity: 2, queued: []*pool.Message{control(codes.RequestEntityIncomplete), overflowNotification(1)}, incoming: overflowNotification(2), want: []string{overflowReport, overflowNewest}},
@@ -235,11 +324,12 @@ func TestQBlockRouteOverflowGivesUpTheLeastNeededResponse(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			route, reported := newOverflowRoute(tt.capacity)
+			received := time.Now()
 			for _, msg := range tt.queued {
-				reportOverflow(route, route.enqueueLocked(msg))
+				reportOverflow(route, route.enqueueReceivedLocked(msg, received))
 			}
 			require.Zero(t, *reported)
-			reportOverflow(route, route.enqueueLocked(tt.incoming))
+			reportOverflow(route, route.enqueueReceivedLocked(tt.incoming, received.Add(tt.gap)))
 			require.Equal(t, 1, *reported)
 			var got []string
 			for msg := route.nextMessage(); msg != nil; msg = route.nextMessage() {
@@ -249,6 +339,28 @@ func TestQBlockRouteOverflowGivesUpTheLeastNeededResponse(t *testing.T) {
 			require.Equal(t, tt.want, got)
 		})
 	}
+}
+
+func TestQBlockRouteOverflowKeepsTheOSCOREMarkOfACopy(t *testing.T) {
+	// The route queues copies; an OSCORE notification without a Partial IV
+	// must still be told from a plain one (RFC 8613 §4.1.3.5.2).
+	route, reported := newOverflowRoute(1)
+	oscoreNotification := func(observe uint32) *pool.Message {
+		msg := overflowNotification(observe)
+		msg.SetContext(context.WithValue(msg.Context(), oscoreResponseAlreadyProcessedContextKey{}, true))
+		return msg
+	}
+	authenticated := oscoreNotification(5)
+	observation.SetAuthenticatedSequenceNumber(authenticated, 9)
+	reportOverflow(route, route.enqueueCopy(authenticated))
+	reportOverflow(route, route.enqueueCopy(oscoreNotification(6)))
+	require.Equal(t, 1, *reported)
+	var got []string
+	for msg := route.nextMessage(); msg != nil; msg = route.nextMessage() {
+		got = append(got, overflowLabel(msg))
+		route.cc.ReleaseMessage(msg)
+	}
+	require.Equal(t, []string{overflowObserve5}, got)
 }
 
 func TestQBlockRouteOverflowReportsWithoutHoldingTheRoute(t *testing.T) {
