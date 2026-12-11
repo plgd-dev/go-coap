@@ -8,6 +8,7 @@ import (
 	"net"
 	"time"
 
+	"github.com/plgd-dev/go-coap/v3/internal/connctx"
 	"github.com/plgd-dev/go-coap/v3/internal/onclose"
 	"github.com/plgd-dev/go-coap/v3/internal/writecontext"
 	"github.com/plgd-dev/go-coap/v3/message"
@@ -34,6 +35,7 @@ type Session struct {
 	connection                 *coapNet.Conn
 	messagePool                *pool.Pool
 	ctx                        atomic.Pointer[context.Context]
+	ctxValues                  connctx.Values
 	maxMessageSize             uint32
 	onClose                    onclose.Callbacks
 	connectionCacheSize        uint16
@@ -118,9 +120,9 @@ func newSession(cfg sessionConfig) *Session {
 }
 
 // SetContextValue stores the value associated with key to context of connection.
+// Setting a key again replaces its value.
 func (s *Session) SetContextValue(key interface{}, val interface{}) {
-	ctx := context.WithValue(s.Context(), key, val)
-	s.ctx.Store(&ctx)
+	s.ctxValues.Set(&s.ctx, key, val)
 }
 
 // Done signals that connection shutdown has started.

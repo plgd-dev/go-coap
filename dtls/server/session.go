@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/plgd-dev/go-coap/v3/internal/connctx"
 	"github.com/plgd-dev/go-coap/v3/internal/onclose"
 	"github.com/plgd-dev/go-coap/v3/internal/writecontext"
 	"github.com/plgd-dev/go-coap/v3/message"
@@ -25,7 +26,8 @@ type EventFunc = func()
 type Session struct {
 	onClose onclose.Callbacks
 
-	ctx atomic.Pointer[context.Context]
+	ctx       atomic.Pointer[context.Context]
+	ctxValues connctx.Values
 
 	cancel     context.CancelFunc
 	connection *coapNet.Conn
@@ -102,9 +104,9 @@ func (s *Session) Context() context.Context {
 }
 
 // SetContextValue stores the value associated with key to context of connection.
+// Setting a key again replaces its value.
 func (s *Session) SetContextValue(key interface{}, val interface{}) {
-	ctx := context.WithValue(s.Context(), key, val)
-	s.ctx.Store(&ctx)
+	s.ctxValues.Set(&s.ctx, key, val)
 }
 
 func (s *Session) WriteMessage(req *pool.Message) error {
