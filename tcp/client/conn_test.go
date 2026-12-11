@@ -140,6 +140,54 @@ func TestRequestWithPendingTokenIsNotResponse(t *testing.T) {
 	require.Equal(t, 1, requestHandlerCalls)
 }
 
+func TestPongWithPendingTokenIsNotResponse(t *testing.T) {
+	transport := &tcpClientWriteRecorder{}
+	cfg := DefaultConfig
+	cc := NewConnWithOpts(coapNet.NewConn(transport), &cfg)
+	defer func() { require.NoError(t, cc.Close()) }()
+	transport.writes = nil
+
+	token := message.Token{0x42}
+	responseHandlerCalls := 0
+	cc.tokenHandlerContainer.Store(token.Hash(), func(_ *responsewriter.ResponseWriter[*Conn], _ *pool.Message) {
+		responseHandlerCalls++
+	})
+
+	pong := cc.AcquireMessage(context.Background())
+	pong.SetCode(codes.Pong)
+	pong.SetToken(token)
+	require.True(t, cc.handleSignals(pong))
+
+	require.Zero(t, responseHandlerCalls, "a peer Pong must not consume the pending response handler")
+	_, pending := cc.tokenHandlerContainer.Load(token.Hash())
+	require.True(t, pending, "the response handler of the request must stay registered")
+}
+
+func TestPongCompletesPendingPing(t *testing.T) {
+	transport := &tcpClientWriteRecorder{}
+	cfg := DefaultConfig
+	cc := NewConnWithOpts(coapNet.NewConn(transport), &cfg)
+	defer func() { require.NoError(t, cc.Close()) }()
+	transport.writes = nil
+
+	receivedPongs := 0
+	cancelPing, err := cc.AsyncPing(func() { receivedPongs++ })
+	require.NoError(t, err)
+	defer cancelPing()
+
+	require.Len(t, transport.writes, 1)
+	ping := pool.NewMessage(context.Background())
+	_, err = ping.UnmarshalWithDecoder(coder.DefaultCoder, transport.writes[0])
+	require.NoError(t, err)
+	require.Equal(t, codes.Ping, ping.Code())
+
+	pong := cc.AcquireMessage(context.Background())
+	pong.SetCode(codes.Pong)
+	pong.SetToken(ping.Token())
+	require.True(t, cc.handleSignals(pong))
+	require.Equal(t, 1, receivedPongs)
+}
+
 func TestPingSignalSendsPong(t *testing.T) {
 	transport := &tcpClientWriteRecorder{}
 	cfg := DefaultConfig
