@@ -362,3 +362,27 @@ func TestQBlockNotificationReaderPanicReleasesBudget(t *testing.T) {
 		})
 	}
 }
+
+func TestQBlockTerminalNotificationDuringCopySupersedesIt(t *testing.T) {
+	bytesBefore, transfersBefore := qRetainedBytes.Load(), qRetainedTransfers.Load()
+	engine, generation, _ := qTestNotificationEngine(t)
+	unfill := qTestFillBytes(engine, 0)
+	var terminal *q2SendTransfer
+	handled, err := engine.WriteNotification(qTestNotificationReading(10, func() {
+		// A zero-byte terminal notification fits the exhausted budgets.
+		concurrentHandled, concurrentErr := engine.WriteNotification(qTestNotification(nil, 0), nil)
+		require.NoError(t, concurrentErr)
+		require.True(t, concurrentHandled)
+		require.Empty(t, engine.qObservations)
+		terminal = engine.q2Senders[generation.key]
+	}), nil)
+	unfill()
+	require.True(t, handled)
+	require.ErrorIs(t, err, ErrQBlockNotificationSuperseded,
+		"a copy overtaken by a terminal notification is superseded, not canceled")
+	require.Same(t, terminal, engine.q2Senders[generation.key])
+	require.Empty(t, engine.q2Loans)
+	require.Equal(t, bytesBefore, qRetainedBytes.Load())
+	require.Equal(t, transfersBefore+1, qRetainedTransfers.Load(), "the terminal body keeps the slot")
+	qTestRequireBudgets(t, engine, bytesBefore, transfersBefore)
+}

@@ -852,13 +852,16 @@ func (b *Engine[C]) validateQNotificationReplacementLocked(key string, generatio
 	if err := qClosedError(b.q2Closed); err != nil {
 		return err
 	}
+	if old.loanSuperseded || old.replaced {
+		// A newer notification arrived meanwhile, even if its body has
+		// already expired or, being terminal, ended the observation.
+		return ErrQBlockNotificationSuperseded
+	}
 	if err := b.validateQNotificationLocked(generation); err != nil {
 		return err
 	}
 	switch current := b.q2Senders[key]; {
-	case old.loanSuperseded || old.replaced || current != nil && current != old:
-		// A newer notification arrived meanwhile, even if its body has
-		// already expired.
+	case current != nil && current != old:
 		return ErrQBlockNotificationSuperseded
 	case current == nil && len(b.q2Senders) >= q2MaxSenders:
 		return ErrQBlockTooLarge
