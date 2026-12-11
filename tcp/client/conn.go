@@ -774,8 +774,14 @@ func findTCPOSCOREOption(options message.Options) []byte {
 	return options[start].Value
 }
 
-// WriteMessage sends an coap message.
+// WriteMessage sends an coap message. A tokenless request cannot register an
+// observation (limitparallelrequests.ErrTokenlessObserve).
 func (cc *Conn) WriteMessage(req *pool.Message) error {
+	if codes.IsRequestClassCode(req.Code()) {
+		if err := limitparallelrequests.ValidateTokenlessObserve(req); err != nil {
+			return err
+		}
+	}
 	if !cc.peerBlockWiseTranferEnabled.Load() || cc.blockWise == nil {
 		return cc.writeMessage(req)
 	}

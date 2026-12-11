@@ -685,3 +685,67 @@ func TestDestinationAddrPort(t *testing.T) {
 	_, ok := New(0, 0, nil, nil).destinationAddrPort()
 	require.False(t, ok, "no destination is set")
 }
+
+func TestValidateTokenlessObserve(t *testing.T) {
+	tests := []struct {
+		name    string
+		prepare func(req *pool.Message)
+		wantErr bool
+	}{
+		{name: "no Observe", prepare: func(*pool.Message) {
+			// A tokenless request without Observe is allowed.
+		}},
+		{name: "Observe 1", prepare: func(req *pool.Message) { req.SetObserve(1) }},
+		{name: "FETCH Observe 1", prepare: func(req *pool.Message) {
+			req.SetCode(codes.FETCH)
+			req.SetObserve(1)
+		}},
+		{name: "Observe 0 with token", prepare: func(req *pool.Message) {
+			req.SetToken([]byte{1})
+			req.SetObserve(0)
+		}},
+		{name: "Observe 0", prepare: func(req *pool.Message) { req.SetObserve(0) }, wantErr: true},
+		{name: "FETCH Observe 0", prepare: func(req *pool.Message) {
+			req.SetCode(codes.FETCH)
+			req.SetObserve(0)
+		}, wantErr: true},
+		{name: "empty Observe", prepare: func(req *pool.Message) {
+			req.SetOptionBytes(message.Observe, nil)
+		}, wantErr: true},
+		{name: "Observe 2", prepare: func(req *pool.Message) { req.SetObserve(2) }, wantErr: true},
+		{name: "Observe longer than 3 bytes", prepare: func(req *pool.Message) {
+			req.SetOptionBytes(message.Observe, []byte{0, 0, 0, 1})
+		}, wantErr: true},
+		{name: "two Observe options", prepare: func(req *pool.Message) {
+			req.SetObserve(1)
+			req.AddOptionBytes(message.Observe, []byte{1})
+		}, wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			req := newReq(context.Background(), t)
+			tt.prepare(req)
+			err := ValidateTokenlessObserve(req)
+			if tt.wantErr {
+				require.ErrorIs(t, err, ErrTokenlessObserve)
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
+}
+
+func TestLimitParallelRequestsDoObserveRejectsTokenlessRequest(t *testing.T) {
+	req := newReq(context.Background(), t)
+	req.SetObserve(0)
+
+	var mockedClient mockClient
+	c := New(0, 0, mockedClient.do, mockedClient.doObserve)
+	_, err := c.DoObserve(req, func(*pool.Message) {
+		// No notification is expected.
+	})
+
+	require.ErrorIs(t, err, ErrTokenlessObserve)
+	require.Zero(t, mockedClient.num.Load())
+	require.Zero(t, c.endpointQueues.Length())
+}

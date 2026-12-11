@@ -203,3 +203,10 @@ For UDP peer matching behind proxies and Kubernetes Services, see the
 
 See the [Q-Blockwise](../qblockwise/qblockwise.md) and
 [OSCORE](../oscore/oscore.md) guides for configuration and limitations.
+
+A request without a token cannot register an observation: `Do`, `DoObserve`
+and `WriteMessage` return `limitparallelrequests.ErrTokenlessObserve` for a
+tokenless request that carries an Observe option other than a single
+deregistration (`Observe: 1`). Its response could not be told apart from a
+later notification. Set a token, or use `Observe`, which generates one. The
+same rule applies over TCP.

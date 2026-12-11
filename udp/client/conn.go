@@ -1313,8 +1313,14 @@ func (cc *Conn) writeMessage(req *pool.Message) error {
 	return nil
 }
 
-// WriteMessage sends an coap message.
+// WriteMessage sends an coap message. A tokenless request cannot register an
+// observation (limitparallelrequests.ErrTokenlessObserve).
 func (cc *Conn) WriteMessage(req *pool.Message) error {
+	if codes.IsRequestClassCode(req.Code()) {
+		if err := limitparallelrequests.ValidateTokenlessObserve(req); err != nil {
+			return err
+		}
+	}
 	if cc.oscoreOuterBlockwiseErr != nil {
 		return cc.oscoreOuterBlockwiseErr
 	}
