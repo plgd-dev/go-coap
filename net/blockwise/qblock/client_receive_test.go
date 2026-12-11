@@ -289,6 +289,11 @@ func TestQBlock2ReceiveEndsOnClosedExchange(t *testing.T) {
 
 func newUnprotectedQ2Error(t *testing.T, qBlock2 bool) *pool.Message {
 	t.Helper()
+	return newUnprotectedQ2ErrorWithCode(t, qBlock2, codes.Unauthorized)
+}
+
+func newUnprotectedQ2ErrorWithCode(t *testing.T, qBlock2 bool, code codes.Code) *pool.Message {
+	t.Helper()
 	var forged *pool.Message
 	if qBlock2 {
 		forged = qObservePayload(t, SZX16, 1, 48, 3, nil)
@@ -298,7 +303,7 @@ func newUnprotectedQ2Error(t *testing.T, qBlock2 bool) *pool.Message {
 		forged.SetToken([]byte("observe"))
 		forged.SetType(message.NonConfirmable)
 	}
-	forged.SetCode(codes.Unauthorized)
+	forged.SetCode(code)
 	forged.SetContext(oscore.ContextWithUnprotectedProcessingError(context.Background()))
 	return forged
 }
@@ -337,22 +342,33 @@ func TestQBlock2UnprotectedErrorDoesNotDisturbBody(t *testing.T) {
 }
 
 // Before any payload of the body, an unprotected OSCORE error answers the
-// request: the transfer returns it, still marked, for the caller to handle.
+// request, whatever its code: the transfer returns it, still marked, for the
+// caller to handle.
 func TestQBlock2ReceiveReturnsUnprotectedErrorMarked(t *testing.T) {
-	cc := &qTestTransport{testClient: newTestClient(), jobs: make(map[string]qBlockTestJob)}
-	b := New(cc, nil)
-	defer b.CloseQBlockTransfers()
-	request := pool.NewMessage(context.Background())
-	request.SetCode(codes.GET)
-	request.SetType(message.NonConfirmable)
-	request.SetToken([]byte("observe"))
-	request.SetObserve(0)
-	exchange := &qObserveExchange{messages: []*pool.Message{newUnprotectedQ2Error(t, true)}}
+	for _, code := range []codes.Code{codes.BadRequest, codes.Unauthorized, codes.BadOption} {
+		for _, variant := range []struct{ observe, qBlock2 bool }{{false, false}, {false, true}, {true, false}, {true, true}} {
+			qBlock2 := variant.qBlock2
+			t.Run(fmt.Sprintf("%v/observe=%t/qblock2=%t", code, variant.observe, qBlock2), func(t *testing.T) {
+				cc := &qTestTransport{testClient: newTestClient(), jobs: make(map[string]qBlockTestJob)}
+				b := New(cc, nil)
+				defer b.CloseQBlockTransfers()
+				request := pool.NewMessage(context.Background())
+				request.SetCode(codes.GET)
+				request.SetType(message.NonConfirmable)
+				request.SetToken([]byte("observe"))
+				if variant.observe {
+					request.SetObserve(0)
+				}
+				exchange := &qObserveExchange{messages: []*pool.Message{newUnprotectedQ2ErrorWithCode(t, qBlock2, code)}}
 
-	response, err := b.ReceiveQBlock2(request, SZX16, exchange, nil)
-	require.NoError(t, err)
-	defer cc.ReleaseMessage(response)
-	require.Equal(t, codes.Unauthorized, response.Code())
-	require.True(t, oscore.IsUnprotectedProcessingError(response.Context()),
-		"the unprotected-error mark must survive the transfer")
+				response, err := b.ReceiveQBlock2(request, SZX16, exchange, nil)
+				require.NoError(t, err)
+				defer cc.ReleaseMessage(response)
+				require.Equal(t, code, response.Code())
+				require.Equal(t, message.Token("observe"), response.Token())
+				require.True(t, oscore.IsUnprotectedProcessingError(response.Context()),
+					"the unprotected-error mark must survive the transfer")
+			})
+		}
+	}
 }

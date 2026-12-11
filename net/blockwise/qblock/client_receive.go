@@ -665,7 +665,10 @@ func (b *Engine[C]) ReceiveQBlock2(req *pool.Message, szx SZX, exchange Exchange
 				b.cc.ReleaseMessage(response)
 				continue
 			}
-			return s.unblocked(response)
+			// Before any payload it answers the request, whatever its
+			// code, 4.02 (Bad Option) included.
+			response.SetToken(s.req.Token())
+			return response, nil
 		}
 		if !response.HasOption(message.QBlock2) {
 			return s.unblocked(response)

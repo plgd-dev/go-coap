@@ -484,7 +484,10 @@ func (r *qBlockRoute) enqueueReceivedLocked(msg *pool.Message, received time.Tim
 	r.messages = append(r.messages, qBlockQueuedResponse{msg: msg, received: received})
 	var err error
 	if int64(len(r.messages)) > r.messageLimit {
-		victim := qBlockRouteVictim(r.messages)
+		victim := qBlockRouteUnprotectedError(r.messages)
+		if victim < 0 {
+			victim = qBlockRouteVictim(r.messages)
+		}
 		given := r.messages[victim].msg
 		r.messages = slices.Delete(r.messages, victim, victim+1)
 		r.cc.ReleaseMessage(given)
@@ -494,6 +497,20 @@ func (r *qBlockRoute) enqueueReceivedLocked(msg *pool.Message, received time.Tim
 		r.signalMessageLocked()
 	}
 	return err
+}
+
+// qBlockRouteUnprotectedError returns the index of the newest unprotected
+// OSCORE error, or -1. Anyone on the path could have sent it (RFC 8613
+// Appendix D.5.3), so it is given up before any other response: its Observe,
+// which may make it the freshest notification, does not count, and a flood
+// of them does not push out payloads or notifications.
+func qBlockRouteUnprotectedError(queued []qBlockQueuedResponse) int {
+	for i := len(queued) - 1; i >= 0; i-- {
+		if oscore.IsUnprotectedError(queued[i].msg.Context()) {
+			return i
+		}
+	}
+	return -1
 }
 
 // isQBlockRouteNotification tells a notification from a response to the

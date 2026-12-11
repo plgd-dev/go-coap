@@ -1794,14 +1794,19 @@ func TestOSCOREQBlock2ObserveReordersRecoversAndRejectsDuplicate(t *testing.T) {
 // which anyone on the path could have sent: it is not delivered, does not end
 // the observation and does not change the order of later notifications.
 func TestOSCOREQBlock2ObserveIgnoresUnprotectedError(t *testing.T) {
-	for _, withObserve := range []bool{false, true} {
-		t.Run(fmt.Sprintf("observe=%t", withObserve), func(t *testing.T) {
-			testOSCOREQBlock2ObserveIgnoresUnprotectedError(t, withObserve)
-		})
+	for _, during := range []bool{false, true} {
+		for _, withObserve := range []bool{false, true} {
+			t.Run(fmt.Sprintf("during=%t/observe=%t", during, withObserve), func(t *testing.T) {
+				testOSCOREQBlock2ObserveIgnoresUnprotectedError(t, withObserve, during)
+			})
+		}
 	}
 }
 
-func testOSCOREQBlock2ObserveIgnoresUnprotectedError(t *testing.T, withObserve bool) {
+// testOSCOREQBlock2ObserveIgnoresUnprotectedError sends the unprotected error
+// between notifications or, when during is set, right after the first payload
+// of a notification of several payloads, with a Q-Block2 option of a later one.
+func testOSCOREQBlock2ObserveIgnoresUnprotectedError(t *testing.T, withObserve, during bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
@@ -1918,19 +1923,43 @@ func testOSCOREQBlock2ObserveIgnoresUnprotectedError(t *testing.T, withObserve b
 		// Newer than any Observe value of the server for the next 128 s.
 		spoofed.SetObserve(1<<23 - 1)
 	}
+	if during {
+		option, encodeErr := blockwise.EncodeQBlockOption(blockwise.SZX128, 1, true)
+		require.NoError(t, encodeErr)
+		spoofed.SetOptionUint32(message.QBlock2, option)
+	}
 	datagram, err := spoofed.MarshalWithEncoder(coder.DefaultCoder)
 	require.NoError(t, err)
 	relay.mu.Lock()
 	peer := relay.peer
+	if during {
+		relay.injectOSCOREObserve = datagram
+	}
 	relay.mu.Unlock()
 	require.NotNil(t, peer)
-	_, err = relay.local.WriteToUDP(datagram, peer)
-	require.NoError(t, err)
+	if !during {
+		_, err = relay.local.WriteToUDP(datagram, peer)
+		require.NoError(t, err)
+	}
 
+	relay.mu.Lock()
+	requests := relay.requests
+	relay.mu.Unlock()
 	body := bytes.Repeat([]byte("next-notification-"), 30)
 	write := <-notify
 	require.NoError(t, write(body))
 	next := waitFor(body)
+	if during {
+		relay.mu.Lock()
+		injected := relay.injectOSCOREObserve == nil
+		relay.mu.Unlock()
+		require.True(t, injected, "the relay must inject the error during the notification")
+	}
+	relay.mu.Lock()
+	requestsAfter := relay.requests
+	relay.mu.Unlock()
+	require.Equal(t, requests, requestsAfter,
+		"the notification must be received without recovering a payload the error disturbed")
 	// Each payload of a Q-Block2 body takes a Partial IV of its own.
 	require.Greater(t, next.seq, first.seq, "the next protected notification is delivered")
 	require.False(t, obs.Canceled(), "an unprotected error must not end the observation")

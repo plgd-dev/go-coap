@@ -187,6 +187,52 @@ func TestQBlockRouteOverflowOrdersNotificationsAfterObserveTimeout(t *testing.T)
 	require.Equal(t, []string{"observe=3", overflowPayload}, got)
 }
 
+func overflowUnprotectedError(observe bool) *pool.Message {
+	msg := pool.NewMessage(oscore.ContextWithUnprotectedProcessingError(context.Background()))
+	msg.SetCode(codes.Unauthorized)
+	if observe {
+		msg.SetObserve(5 + 1<<22)
+	}
+	return msg
+}
+
+// An unprotected OSCORE error is given up before any other response: its
+// forged Observe does not make it the freshest notification, and a flood of
+// them does not push out payloads or notifications.
+func TestQBlockRouteOverflowGivesUpUnprotectedErrorsFirst(t *testing.T) {
+	t.Run("forged Observe", func(t *testing.T) {
+		route, reported := newOverflowRoute(2)
+		reportOverflow(route, route.enqueueLocked(overflowNotification(5)))
+		reportOverflow(route, route.enqueueLocked(overflowUnprotectedError(true)))
+		reportOverflow(route, route.enqueueLocked(overflowNotification(6)))
+		require.Equal(t, 1, *reported)
+		var got []string
+		for msg := route.nextMessage(); msg != nil; msg = route.nextMessage() {
+			got = append(got, overflowLabel(msg))
+			route.cc.ReleaseMessage(msg)
+		}
+		require.Equal(t, []string{overflowObserve5, "observe=6"}, got)
+	})
+	t.Run("flood without Observe", func(t *testing.T) {
+		route, reported := newOverflowRoute(2)
+		payload := pool.NewMessage(context.Background())
+		payload.SetCode(codes.Content)
+		payload.SetOptionUint32(message.QBlock2, 1<<4|1<<3|6)
+		reportOverflow(route, route.enqueueLocked(overflowNotification(5)))
+		reportOverflow(route, route.enqueueLocked(payload))
+		for range 8 {
+			reportOverflow(route, route.enqueueLocked(overflowUnprotectedError(false)))
+		}
+		require.Equal(t, 8, *reported)
+		var got []string
+		for msg := route.nextMessage(); msg != nil; msg = route.nextMessage() {
+			got = append(got, overflowLabel(msg))
+			route.cc.ReleaseMessage(msg)
+		}
+		require.Equal(t, []string{overflowObserve5, overflowPayload}, got)
+	})
+}
+
 func TestQBlockRouteOverflowGivesUpTheLeastNeededResponse(t *testing.T) {
 	payload := func(num uint32) *pool.Message {
 		msg := pool.NewMessage(context.Background())
