@@ -109,13 +109,22 @@ func (c *Client[C]) NewObserveRequest(ctx context.Context, path string, opts ...
 
 // Observe subscribes for every change of resource on path. observeFunc is
 // called for one notification at a time, in the order the notifications were
-// accepted, and it may send requests on the same connection and wait for their
-// responses. A notification that arrives while observeFunc runs is delivered
-// once it returns; when several arrive, only the newest is delivered, as it
-// supersedes the others (RFC 7641, Section 3.4). A response that ends the
-// observation is delivered last. Once the observation is canceled, no
-// notification kept or accepted afterwards is delivered; a callback for a
-// notification already being dispatched may still run.
+// accepted, and it may send requests, such as a GET, on the same connection
+// and wait for their responses. Registering another observation from
+// observeFunc needs a confirmable request over UDP and DTLS, and is not
+// supported over TCP. A notification that arrives while observeFunc runs is
+// delivered once it returns; when several arrive, only the newest is
+// delivered, as it supersedes the others (RFC 7641, Section 3.4). A response
+// that ends the observation is delivered last. Once the observation is
+// canceled, no notification or response accepted afterwards is delivered; a
+// callback for a notification accepted before may still run.
+//
+// The message passed to observeFunc must not be used after observeFunc
+// returns, unless observeFunc hijacks it. A notification delivered after
+// another callback returned is a copy of the received message that carries
+// its context: the exchange of that message has already finished, so a
+// callback that responsewriter.AfterWrite registers with that context runs at
+// once if a response to the message was written, and otherwise never runs.
 func (c *Client[C]) Observe(ctx context.Context, path string, observeFunc func(req *pool.Message), opts ...message.Option) (Observation, error) {
 	req, err := c.NewObserveRequest(ctx, path, opts...)
 	if err != nil {

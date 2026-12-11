@@ -90,9 +90,15 @@ wait for their responses. A notification that arrives meanwhile is delivered
 after the callback returns; if several arrive, only the newest is delivered,
 because it supersedes the others (RFC 7641, Section 3.4). A response that ends
 the observation is delivered last. Once the observation is canceled, no
-notification that is kept or accepted afterwards is delivered; a callback for
-a notification already being dispatched may still run. The message passed to the callback is released when
-it returns, unless the callback hijacks it.
+notification or response accepted afterwards is delivered; a callback for a
+notification accepted before may still run.
+
+The message passed to the callback must not be used after the callback
+returns, unless the callback hijacks it. A notification delivered after
+another callback returned is a copy of the received message that carries its
+context. The exchange of that message has already finished: a callback that
+`responsewriter.AfterWrite` registers with that context runs at once if a
+response to the message was written, and otherwise never runs.
 
 Registering another observation from a callback is not supported yet: the
 callback waits until the request context ends or the connection closes.

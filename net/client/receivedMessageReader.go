@@ -27,7 +27,7 @@ type ReceivedMessageReader[C ReceivedMessageReaderClient] struct {
 		stopped         bool
 		activeAtStop    bool
 		loopsExited     bool
-		running         int // handlers RunHandler is running; guarded by mutex
+		running         int // handlers RunHandler or GoHandler is running; guarded by mutex
 		drained         chan struct{}
 		activeHandlers  stdatomic.Int32
 		loops           sync.WaitGroup
@@ -220,26 +220,53 @@ func (r *ReceivedMessageReader[C]) TryToReplaceLoop() {
 // RunHandler keep overlapping, shutdown waits for them: run it for work that
 // a received message started, not in a loop that keeps calling it.
 func (r *ReceivedMessageReader[C]) RunHandler(f func()) bool {
+	if !r.admitHandler() {
+		return false
+	}
+	defer r.handlerDone()
+	f()
+	return true
+}
+
+// GoHandler starts f in a new goroutine as a handler run by RunHandler, and
+// reports whether it started f. f is counted before GoHandler returns, so a
+// handler can hand the rest of its work over to f and return: StopAndWait and
+// StopAndThen wait for f as they wait for the handler. Once dispatch has
+// stopped, GoHandler refuses as RunHandler does.
+func (r *ReceivedMessageReader[C]) GoHandler(f func()) bool {
+	if !r.admitHandler() {
+		return false
+	}
+	go func() {
+		defer r.handlerDone()
+		f()
+	}()
+	return true
+}
+
+// admitHandler counts a handler run by RunHandler or GoHandler, unless dispatch
+// has stopped and no handler that may wait for it is left. It reports whether
+// it counted the handler; the caller then calls handlerDone once it returns.
+func (r *ReceivedMessageReader[C]) admitHandler() bool {
 	r.private.mutex.Lock()
+	defer r.private.mutex.Unlock()
 	if r.private.stopped && !r.admitsLateHandlers() {
-		r.private.mutex.Unlock()
 		return false
 	}
 	r.private.activeHandlers.Add(1)
 	r.private.running++
 	r.private.handlers.Add(1)
-	r.private.mutex.Unlock()
-	defer func() {
-		r.private.activeHandlers.Add(-1)
-		// running drops before handlers.Done, so a RunHandler that sees it above
-		// zero adds to a handlers counter that is above zero too.
-		r.private.mutex.Lock()
-		r.private.running--
-		r.private.mutex.Unlock()
-		r.private.handlers.Done()
-	}()
-	f()
 	return true
+}
+
+func (r *ReceivedMessageReader[C]) handlerDone() {
+	r.private.activeHandlers.Add(-1)
+	// running drops before handlers.Done, so a RunHandler that sees it above
+	// zero adds to a handlers counter that is above zero too.
+	r.private.mutex.Lock()
+	r.private.running--
+	r.private.mutex.Unlock()
+	r.private.handlers.Done()
 }
 
 // admitsLateHandlers reports whether RunHandler still calls f although dispatch
