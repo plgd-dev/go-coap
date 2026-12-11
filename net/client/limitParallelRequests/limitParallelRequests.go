@@ -41,7 +41,8 @@ type endpointQueue struct {
 }
 
 // endpointWaiter is a request waiting for an endpoint slot. Its fields are
-// guarded by the endpointQueues entry of its endpoint.
+// guarded by the endpointQueues lock: they are accessed only inside its
+// callbacks.
 type endpointWaiter struct {
 	ready   chan struct{}
 	element *list.Element
@@ -406,13 +407,13 @@ func (c *LimitParallelRequests) releaseEndpoint(endpointLimitKey string) {
 			return nil, true
 		}
 		if front := oldValue.waiters.Front(); front != nil {
-			// The slot passes to the first waiter; processedCounter stays.
 			oldValue.waiters.Remove(front)
 			if waiter, ok := front.Value.(*endpointWaiter); ok {
+				// The slot passes to the first waiter; processedCounter stays.
 				waiter.element = nil
 				waiter.grant()
+				return oldValue, false
 			}
-			return oldValue, false
 		}
 		oldValue.processedCounter--
 		if oldValue.processedCounter == 0 {
