@@ -2237,8 +2237,7 @@ func (b *BlockWise[C]) continueSendingMessageOrRegenerate(
 	r *pool.Message,
 	received receivedMessageSnapshot,
 	ctx incomingMessageContext[C],
-	sendingMessageCode codes.Code,
-	continuedMethod codes.Code,
+	sendingMessageCode, continuedMethod codes.Code,
 ) (bool, *cache.Element[*sendingMessage], bool, bool) {
 	more, element, err := b.continueSelectedSendingMessage(w, r, ctx.maxSZX, ctx.maxMessageSize,
 		sendingMessageCode, selectedTransfer{exchangeKey: ctx.sendingExchangeKey, identity: ctx.identity, lookup: ctx.lookup, method: continuedMethod})
@@ -2734,7 +2733,7 @@ var errBlock2TransferKeyHeldByRequest = errors.New("Block2 transfer key holds a 
 
 // startSendingTransfer is startSendingMessage. It reports whether it tried to
 // store the response as a transfer of a FETCH observation.
-func (b *BlockWise[C]) startSendingTransfer(w *responsewriter.ResponseWriter[C], maxSZX SZX, maxMessageSize uint32, block uint32, exchangeKey uint64, match sendingMatch) (bool, error) {
+func (b *BlockWise[C]) startSendingTransfer(w *responsewriter.ResponseWriter[C], maxSZX SZX, maxMessageSize, block uint32, exchangeKey uint64, match sendingMatch) (bool, error) {
 	payloadSize, err := w.Message().BodySize()
 	if err != nil {
 		return false, payloadSizeError(err)
