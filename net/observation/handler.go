@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/plgd-dev/go-coap/v3/internal/requestnotsent"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
@@ -19,6 +20,12 @@ import (
 	coapSync "github.com/plgd-dev/go-coap/v3/pkg/sync"
 	"github.com/plgd-dev/go-coap/v3/pkg/sync/atomic"
 )
+
+// deregisterTimeout bounds a deregistration that NewObservation sends after it
+// gave up on a registration. It is shorter than MAX_TRANSMIT_WAIT (RFC 7252
+// section 4.8.2): such a deregistration is best effort, and it holds a request
+// slot of the connection while it waits.
+const deregisterTimeout = 30 * time.Second
 
 type DoFunc = func(req *pool.Message) (*pool.Message, error)
 
@@ -253,15 +260,16 @@ func (h *Handler[C]) newObservation(req *pool.Message, sent, registration messag
 		return nil, err
 	}
 
-	err = h.cc.WriteMessage(req)
-	if err != nil {
-		return nil, err
-	}
-	resp, err := waitForInitialResponse(req.Context(), h.cc.Context(), respObservationChan)
+	resp, err := h.sendRegistration(req, o, respObservationChan)
 	if err != nil {
 		return nil, err
 	}
 	if resp.code != codes.Content && resp.code != codes.Valid {
+		if resp.unprotected {
+			// Anyone on the path could have sent it: the server may have
+			// registered the observation.
+			o.deregister()
+		}
 		err = fmt.Errorf("unexpected return code(%v)", resp.code)
 		return nil, err
 	}
@@ -269,6 +277,40 @@ func (h *Handler[C]) newObservation(req *pool.Message, sent, registration messag
 		o.cleanUp()
 	}
 	return o, nil
+}
+
+// sendRegistration writes the Observe registration and waits for its first
+// response. When it gives up after the request may have reached the server, the
+// registration is ended there too (RFC 7641 section 3.6, RFC 8323 section 7.4).
+func (h *Handler[C]) sendRegistration(req *pool.Message, o *Observation[C], respObservationChan <-chan respObservationMessage) (respObservationMessage, error) {
+	if err := h.cc.WriteMessage(req); err != nil {
+		var notSent *requestnotsent.Error
+		if !errors.As(err, &notSent) && !refusalArrived(respObservationChan) {
+			o.deregister()
+		}
+		return respObservationMessage{}, err
+	}
+	resp, err := waitForInitialResponse(req.Context(), h.cc.Context(), respObservationChan)
+	if err != nil && !refusalArrived(respObservationChan) {
+		o.deregister()
+	}
+	return resp, err
+}
+
+// refusalArrived reports whether the server already refused the registration
+// when the wait for its first response ended: then there is nothing to end. An
+// unprotected OSCORE processing error is no proof that the server did not
+// register the observation, so it is not taken as a refusal.
+func refusalArrived(respObservationChan <-chan respObservationMessage) bool {
+	select {
+	case resp := <-respObservationChan:
+		if resp.unprotected {
+			return false
+		}
+		return resp.notSupported || (resp.code != codes.Content && resp.code != codes.Valid)
+	default:
+		return false
+	}
 }
 
 func waitForInitialResponse(requestContext, connectionContext context.Context, respObservationChan <-chan respObservationMessage) (respObservationMessage, error) {
@@ -282,8 +324,15 @@ func waitForInitialResponse(requestContext, connectionContext context.Context, r
 	}
 }
 
+// GetObservation returns the active observation with key. An observation that
+// has ended is not returned, also while its token stays reserved for its
+// deregistration.
 func (h *Handler[C]) GetObservation(key uint64) (*Observation[C], bool) {
-	return h.observations.Load(key)
+	o, ok := h.observations.Load(key)
+	if !ok || !o.active.Load() {
+		return nil, false
+	}
+	return o, true
 }
 
 // ForgetObservation removes a local observation without sending a cancellation request.
@@ -332,6 +381,9 @@ func NewHandler[C Client](cc C, next HandlerFunc[C], do DoFunc) *Handler[C] {
 type respObservationMessage struct {
 	code         codes.Code
 	notSupported bool
+	// unprotected marks an OSCORE processing error the server did not
+	// protect: anyone on the path could have sent it (RFC 8613 section 7.4).
+	unprotected bool
 }
 
 // Observation represents subscription to resource on the server
@@ -420,6 +472,7 @@ func (o *Observation[C]) handle(r *pool.Message) bool {
 		case o.respObservationChan <- respObservationMessage{
 			code:         r.Code(),
 			notSupported: !hasObserve,
+			unprotected:  unprotectedProcessingError,
 		}:
 		default:
 		}
@@ -470,6 +523,38 @@ func (o *Observation[C]) etag() []byte {
 	return o.private.etag
 }
 
+// deregister ends a registration that NewObservation gave up on at the
+// server, with the request Cancel sends. Nothing is sent once the connection
+// is closed or the observation has already ended, for example because the
+// server refused it. The token stays reserved until the deregistration ends,
+// so a new registration with the same token can neither take its response nor
+// be ended by it.
+func (o *Observation[C]) deregister() {
+	if !o.active.CompareAndSwap(true, false) {
+		return
+	}
+	cc := o.client()
+	if client, supports := any(cc).(interface{ CancelObservation(message.Token) }); supports {
+		client.CancelObservation(o.req.Token)
+	}
+	key := o.req.Token.Hash()
+	if cc.Context().Err() != nil {
+		o.observationHandler.removeObservation(key, o)
+		return
+	}
+	go func() {
+		defer o.observationHandler.removeObservation(key, o)
+		ctx, cancel := context.WithTimeout(cc.Context(), deregisterTimeout)
+		defer cancel()
+		req := cc.AcquireMessage(ctx)
+		defer cc.ReleaseMessage(req)
+		o.setDeregistration(req)
+		if resp, err := o.observationHandler.do(req); err == nil {
+			cc.ReleaseMessage(resp)
+		}
+	}()
+}
+
 // Cancel removes the observation from the server (RFC 7641 section 3.6) by
 // repeating the registration request with Observe set to 1: the same code,
 // options and payload, as the caller made it, without the options the
@@ -499,6 +584,22 @@ func (o *Observation[C]) Cancel(ctx context.Context, opts ...message.Option) err
 
 	req := o.client().AcquireMessage(ctx)
 	defer o.client().ReleaseMessage(req)
+	o.setDeregistration(req, opts...)
+	resp, err := o.observationHandler.do(req)
+	if err != nil {
+		return err
+	}
+	defer o.client().ReleaseMessage(resp)
+	if resp.Code() != codes.Content && resp.Code() != codes.Valid {
+		return fmt.Errorf("unexpected return code(%v)", resp.Code())
+	}
+	return nil
+}
+
+// setDeregistration makes req the registration repeated with Observe set to
+// 1 (RFC 7641 section 3.6), with the ETag of the last notification and opts
+// as Cancel describes.
+func (o *Observation[C]) setDeregistration(req *pool.Message, opts ...message.Option) {
 	req.ResetOptionsTo(o.registration.Options)
 	req.Remove(message.ETag)
 	if etag := o.etag(); len(etag) > 0 {
@@ -524,15 +625,6 @@ func (o *Observation[C]) Cancel(ctx context.Context, opts ...message.Option) err
 		req.SetBody(bytes.NewReader(o.registration.Payload))
 	}
 	req.SetToken(o.registration.Token)
-	resp, err := o.observationHandler.do(req)
-	if err != nil {
-		return err
-	}
-	defer o.client().ReleaseMessage(resp)
-	if resp.Code() != codes.Content && resp.Code() != codes.Valid {
-		return fmt.Errorf("unexpected return code(%v)", resp.Code())
-	}
-	return nil
 }
 
 func (o *Observation[C]) wantBeNotified(r *pool.Message) bool {

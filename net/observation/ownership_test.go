@@ -92,7 +92,7 @@ func TestCanceledReportsCommittedCleanupBeforeRemoval(t *testing.T) {
 	require.False(t, observation.Canceled())
 
 	require.True(t, observation.active.CompareAndSwap(true, false))
-	_, registered := handler.GetObservation(token.Hash())
+	_, registered := handler.observations.Load(token.Hash())
 	require.True(t, registered)
 	require.True(t, observation.Canceled())
 	require.False(t, observation.cleanUp(), "the losing cleanup must not report removal")
@@ -115,7 +115,7 @@ func TestCanceledReportsCleanupCommittedDuringLookup(t *testing.T) {
 		require.True(t, observation.active.CompareAndSwap(true, false))
 	}
 	require.True(t, observation.Canceled(), "a cleanup committed during the lookup was reported as active")
-	_, registered := handler.GetObservation(token.Hash())
+	_, registered := handler.observations.Load(token.Hash())
 	require.True(t, registered)
 }
 
