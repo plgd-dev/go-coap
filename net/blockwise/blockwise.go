@@ -223,6 +223,8 @@ func (b *BlockWise[C]) SetMaxOSCOREReassembledPayloadSize(size int64) {
 
 type sendingMessage struct {
 	*pool.Message
+	// originalToken remains stable when a continuation changes Message's token.
+	originalToken message.Token
 	// mutex protects Message's lifetime and the body's seek position.
 	mutex sync.Mutex
 	// matchingKey allows a Block2 continuation with a changed token to resume the
@@ -365,7 +367,10 @@ type sendingMatch struct {
 }
 
 func newSendingMessage(msg *pool.Message) *sendingMessage {
-	return &sendingMessage{Message: msg}
+	return &sendingMessage{
+		Message:       msg,
+		originalToken: append(message.Token(nil), msg.Token()...),
+	}
 }
 
 type messageGuard struct {
@@ -712,10 +717,18 @@ func getMessageExchangeKey(r *pool.Message, remoteAddr net.Addr) (uint64, error)
 		// requests for different resources from one endpoint do not share state.
 		return getRequestMatchingKey(r, remoteAddr), nil
 	}
-	if !isBodyMethod(r.Code()) {
-		return getExchangeKey(r.Token(), remoteAddr)
+	// Token reuse must not alias cached responses for different requests.
+	// Block2 continuations omit Observe (RFC 7959 §2.4), so it is not part of
+	// the key of a GET or DELETE with a token; an initial request never
+	// resumes a stored response (see dropStoredResponseForInitialRequest). The
+	// tokenless key above keeps Observe: a tokenless response cannot be told
+	// apart from a notification, so this package's clients do not register
+	// observations without a token, and a continuation that omits Observe is
+	// still found through the Block2 index.
+	requestKey := getRequestMatchingKeyWithObserve(r, remoteAddr, false)
+	if isBodyMethod(r.Code()) {
+		requestKey = getRequestExchangeMatchingKey(r, remoteAddr)
 	}
-	requestKey := getRequestExchangeMatchingKey(r, remoteAddr)
 	h := fnv.New64a()
 	var key [8]byte
 	binary.BigEndian.PutUint64(key[:], requestKey)
@@ -740,10 +753,15 @@ func getRequestMatchingKeyForOptions(code codes.Code, options message.Options, r
 }
 
 func getRequestExchangeMatchingKey(r *pool.Message, remoteAddr net.Addr) uint64 {
+	// Block2 continuations omit Observe, so it is not part of the key. The key
+	// also identifies Block1 state, which therefore does not distinguish
+	// requests that differ only in Observe; such requests from one endpoint
+	// with one token are concurrent requests with the same token (RFC 7252
+	// §5.3.1), and Request-Tag still separates their bodies (RFC 9175 §3).
 	// Block1 exchange state is scoped by the authenticated OSCORE identity.
 	// Partial IV belongs to an individual message and is not part of that
 	// identity, while Sender/Recipient ID and ID Context remain transfer keys.
-	base := getRequestKeyForOptions(r.Code(), r.Options(), remoteAddr, true, false)
+	base := getRequestKeyForOptions(r.Code(), r.Options(), remoteAddr, false, false)
 	return scopeExchangeKeyToIdentity(base, blockProtectionIdentityFor(r))
 }
 
@@ -831,10 +849,10 @@ func getSendingMatchForOptions(code codes.Code, options message.Options, respons
 	if remoteAddr == nil || (requestCode != codes.GET && !isBodyMethod(requestCode)) {
 		return sendingMatch{identity: identity}
 	}
-	matchKey := getRequestMatchingKeyForOptions(code, options, remoteAddr, true)
+	// Block2 continuation requests omit Observe (RFC 7959 §2.4), also after a
+	// declined registration, so key the response without it.
+	matchKey := getRequestMatchingKeyForOptions(code, options, remoteAddr, false)
 	if requestCode == codes.FETCH && isObserveResponse(response) {
-		// Block2 continuation requests omit Observe; key FETCH notifications
-		// the same way so a changed-token continuation finds its response.
 		matchKey = getFetchObservationMatchingKey(code, options, remoteAddr)
 	}
 	return sendingMatch{key: matchKey, code: requestCode, endpoint: remoteAddr.String(), identity: identity}
@@ -955,19 +973,31 @@ func isInitialBlockRequest(r *pool.Message) bool {
 	return true
 }
 
-// removeCompletedResponseForInitialRequest drops the completed response
-// transfer under exchangeKey for a request that starts a new transfer. It
-// reports whether the request must not read the transfer stored there: an
+// dropStoredResponseForInitialRequest drops the stored response under
+// exchangeKey for a request that starts a new transfer. An initial request
+// starts a new exchange: the client has ended the previous one with this
+// token (RFC 7252 §5.3.1), possibly after fetching only some blocks, so a
+// stored response of the same OSCORE identity is abandoned and the request
+// reaches the handler for a fresh representation (RFC 7959 §2.4). A completed
+// response is dropped for any identity. A transfer of a FETCH observation is
+// not dropped here: handling the request replaces or ends the observation
+// (RFC 7641 §4.1), which drops it in one step with the registration and the
+// other notifications of the observation.
+//
+// It reports whether the request must not read a transfer stored there: an
 // Observe registration or deregistration is handled by the handler (RFC 7641
-// sections 3.6 and 4.1), and a FETCH with another payload asks for another
-// representation (RFC 8132 section 2). Such a transfer is dropped too, unless
-// it belongs to a FETCH observation, which the registration handling drops in
-// one step with the notifications of the observation. payload is
-// fetchPayloadOf(r).
-func (b *BlockWise[C]) removeCompletedResponseForInitialRequest(r *pool.Message, exchangeKey uint64, payload fetchPayload) bool {
+// sections 3.6 and 4.1), a FETCH with another payload asks for another
+// representation (RFC 8132 section 2), and a request without Observe must not
+// get a notification of a FETCH observation. payload is fetchPayloadOf(r).
+//
+// A response sent by WriteMessage with the request's token is dropped too: it
+// carries no request, so a later request reusing the token must not resume it.
+func (b *BlockWise[C]) dropStoredResponseForInitialRequest(r *pool.Message, remoteAddr net.Addr, exchangeKey uint64, payload fetchPayload) bool {
 	if !isInitialBlockRequest(r) {
 		return false
 	}
+	identity := blockProtectionIdentityFor(r)
+	b.removeWriteMessageTransfer(r.Token(), remoteAddr, exchangeKey, identity)
 	element := b.sendingMessagesCache.Load(exchangeKey)
 	if element == nil {
 		return false
@@ -976,13 +1006,76 @@ func (b *BlockWise[C]) removeCompletedResponseForInitialRequest(r *pool.Message,
 	if sending.trackedRequest {
 		return false
 	}
-	answersAnother := r.HasOption(message.Observe) || sending.hasOtherPayload(payload)
+	// A request without Observe that reuses the token of a FETCH observation
+	// is a new request (RFC 7252 §5.3.1); it must not get a notification
+	// (RFC 7641 §2), so it does not read the observation's transfer. The
+	// transfer is left here: handling the request ends the observation
+	// (RFC 7641 §4.1), which drops it with the registration in one step.
+	answersAnother := r.HasOption(message.Observe) || sending.hasOtherPayload(payload) || sending.observation
 	sending.mutex.Lock()
 	defer sending.mutex.Unlock()
-	if sending.completed || (answersAnother && !sending.observation) {
+	abandoned := sending.Message != nil && !isRequestCode(sending.Code()) && sending.identity == identity
+	if sending.completed || ((abandoned || answersAnother) && !sending.observation) {
 		b.deleteSendingMessageIfCurrent(exchangeKey, element)
 	}
 	return answersAnother
+}
+
+// writeMessageTransferKey returns the key under which WriteMessage stores a
+// response with token for identity, unless it is exchangeKey.
+func writeMessageTransferKey(token message.Token, remoteAddr net.Addr, exchangeKey uint64, identity blockProtectionIdentity) (uint64, bool) {
+	if len(token) == 0 {
+		return 0, false
+	}
+	key, err := getExchangeKey(token, remoteAddr)
+	if err != nil {
+		return 0, false
+	}
+	key = scopeExchangeKeyToIdentity(key, identity)
+	return key, key != exchangeKey
+}
+
+// isWriteMessageResponse reports whether sending is a response stored by
+// WriteMessage for identity outside an observation. It has no request, so it
+// is never indexed, and it is never this endpoint's own outgoing request.
+// sending.mutex must be held.
+func isWriteMessageResponse(sending *sendingMessage, identity blockProtectionIdentity) bool {
+	return sending.Message != nil && !sending.trackedRequest && !isRequestCode(sending.Code()) &&
+		sending.requestCode == codes.Empty && sending.matchingKey.Load() == 0 &&
+		!sending.observation && sending.identity == identity
+}
+
+// findWriteMessageTransfer loads the response WriteMessage stored with token
+// for identity, unless it is stored under exchangeKey.
+func (b *BlockWise[C]) findWriteMessageTransfer(token message.Token, remoteAddr net.Addr, exchangeKey uint64, identity blockProtectionIdentity) (uint64, *cache.Element[*sendingMessage], bool) {
+	key, ok := writeMessageTransferKey(token, remoteAddr, exchangeKey, identity)
+	if !ok {
+		return 0, nil, false
+	}
+	element := b.sendingMessagesCache.Load(key)
+	if element == nil || element.IsExpired(time.Now()) {
+		return 0, nil, false
+	}
+	sending := element.Data()
+	sending.mutex.Lock()
+	defer sending.mutex.Unlock()
+	return key, element, isWriteMessageResponse(sending, identity)
+}
+
+func (b *BlockWise[C]) removeWriteMessageTransfer(token message.Token, remoteAddr net.Addr, exchangeKey uint64, identity blockProtectionIdentity) {
+	if key, element, ok := b.findWriteMessageTransfer(token, remoteAddr, exchangeKey, identity); ok {
+		b.deleteSendingMessageIfCurrent(key, element)
+	}
+}
+
+// writeMessageBlock2ExchangeKey finds a response stored by WriteMessage that a
+// GET or DELETE continuation with the response's token resumes.
+func (b *BlockWise[C]) writeMessageBlock2ExchangeKey(r *pool.Message, remoteAddr net.Addr, exchangeKey uint64) (uint64, bool) {
+	if (r.Code() != codes.GET && r.Code() != codes.DELETE) || remoteAddr == nil {
+		return 0, false
+	}
+	key, _, ok := b.findWriteMessageTransfer(r.Token(), remoteAddr, exchangeKey, blockProtectionIdentityFor(r))
+	return key, ok
 }
 
 // mayResumeBlock2 reports whether r can continue a stored Block2 response.
@@ -1076,16 +1169,42 @@ func (b *BlockWise[C]) resolveBlock2ExchangeKey(r *pool.Message, remoteAddr net.
 
 // resolveBlock2ExchangeKeyWithPayload is resolveBlock2ExchangeKey for a
 // request whose fetchPayloadOf is payload, which it does not compute again.
+//
+// A response stored by WriteMessage is resumed by a GET or DELETE continuation
+// with its token only when no transfer of the request matches: it carries no
+// request to match against.
 func (b *BlockWise[C]) resolveBlock2ExchangeKeyWithPayload(r *pool.Message, remoteAddr net.Addr, exchangeKey uint64, payload fetchPayload) (uint64, *block2Lookup, error) {
-	if !mayResumeBlock2(r) {
+	key, lookup, resolved, err := b.resolveIndexedBlock2ExchangeKey(r, remoteAddr, exchangeKey, payload)
+	if resolved || err != nil {
+		return key, lookup, err
+	}
+	// DELETE continuations resume only a WriteMessage response, with its token.
+	isDeleteContinuation := r.Code() == codes.DELETE && isBlock2Continuation(r)
+	if !mayResumeBlock2(r) && !isDeleteContinuation {
 		return exchangeKey, nil, nil
+	}
+	if b.sendingMessagesCache.Load(exchangeKey) != nil {
+		return exchangeKey, nil, nil
+	}
+	if key, ok := b.writeMessageBlock2ExchangeKey(r, remoteAddr, exchangeKey); ok {
+		return key, nil, nil
+	}
+	return exchangeKey, nil, nil
+}
+
+// resolveIndexedBlock2ExchangeKey is resolveBlock2ExchangeKeyWithPayload
+// without the WriteMessage fallback. It reports whether it resolved the key,
+// also to the request's own for a GET that matches several transfers.
+func (b *BlockWise[C]) resolveIndexedBlock2ExchangeKey(r *pool.Message, remoteAddr net.Addr, exchangeKey uint64, payload fetchPayload) (uint64, *block2Lookup, bool, error) {
+	if !mayResumeBlock2(r) {
+		return exchangeKey, nil, false, nil
 	}
 	payload = continuationPayloadOf(payload)
 	if found, lookup, err := b.hasDirectBlock2TransferWithPayload(r, exchangeKey, payload); found || err != nil {
-		return exchangeKey, lookup, err
+		return exchangeKey, lookup, true, err
 	}
 	if remoteAddr == nil {
-		return exchangeKey, nil, nil
+		return exchangeKey, nil, true, nil
 	}
 	lookup := newBlock2Lookup(r, remoteAddr, payload)
 	// Storing a FETCH notification and dropping the older transfer of its
@@ -1095,19 +1214,19 @@ func (b *BlockWise[C]) resolveBlock2ExchangeKeyWithPayload(r *pool.Message, remo
 	matchingKey, matching, matches := b.findBlock2Continuation(lookup)
 	if matches > 1 {
 		if r.Code() == codes.GET {
-			return exchangeKey, nil, nil
+			return exchangeKey, nil, true, nil
 		}
 		if key, ok := b.findBlock2TransferByPayload(lookup); ok {
-			return key, lookup, nil
+			return key, lookup, true, nil
 		}
-		return 0, nil, errors.New("cannot identify Block2 continuation: multiple transfers match")
+		return 0, nil, true, errors.New("cannot identify Block2 continuation: multiple transfers match")
 	}
 	if matches == 1 && b.confirmBlock2Continuation(matchingKey, matching, lookup) {
 		// The selected transfer is replaced only by one answering its payload.
 		lookup.selected = matching.payload
-		return matchingKey, lookup, nil
+		return matchingKey, lookup, true, nil
 	}
-	return exchangeKey, nil, nil
+	return exchangeKey, nil, false, nil
 }
 
 // hasDirectBlock2Transfer reports whether the transfer under the key of the
@@ -1298,6 +1417,11 @@ func newWriteRequestResponse[C Client](cc C, request *pool.Message) *responsewri
 // observation was transferring, so a client resuming the transfer gets blocks
 // of the newer representation. To let the client detect the change, a
 // notification sent in blocks should carry an ETag (RFC 7959 section 2.6).
+//
+// For a response, the OSCORE identity of the request it answers comes only
+// from the oscore.RequestInfo in request's context. Without it the response is
+// treated as unprotected, so it neither replaces nor drops a transfer of a
+// protected exchange.
 func (b *BlockWise[C]) WriteMessage(request *pool.Message, maxSZX SZX, maxMessageSize uint32, remoteAddr net.Addr, writeMessage func(r *pool.Message) error) error {
 	if handled, err := b.qblock.WriteNotification(request, remoteAddr); handled {
 		return err
@@ -2176,7 +2300,7 @@ func (b *BlockWise[C]) HandleWithResultAndUnpairedResponse(
 	}
 	// Capture identity before the handler or a waiting request can take ownership
 	// of r. Client-side response pairing keeps its original token-only key.
-	initialSkipsStored := b.removeCompletedResponseForInitialRequest(r, sendingExchangeKey, received.payload)
+	initialSkipsStored := b.dropStoredResponseForInitialRequest(r, remoteAddr, sendingExchangeKey, received.payload)
 	ownSendingExchangeKey := sendingExchangeKey
 	sendingExchangeKey, lookup, err := b.resolveBlock2ExchangeKeyWithPayload(r, remoteAddr, sendingExchangeKey, received.payload)
 	if err != nil {
@@ -2216,20 +2340,35 @@ func (b *BlockWise[C]) HandleWithResultAndUnpairedResponse(
 	}
 	// Keep request transfers until their paired response completes; clean up completed responses.
 	if !more && !isRequestCode(sendingMessageCode) {
-		if requestExchangeKey != sendingExchangeKey {
-			sending := element.Data()
-			sending.mutex.Lock()
+		b.finishBlock2Transfer(requestExchangeKey, sendingExchangeKey, token, element)
+	}
+	return codes.IsResponseClassCode(received.code)
+}
+
+// finishBlock2Transfer releases a Block2 response after its last block was sent.
+// A transfer resumed through a changed token is kept, completed, so a repeated
+// last-block request still finds it; it is removed when the request carried the
+// token the transfer was stored with.
+func (b *BlockWise[C]) finishBlock2Transfer(
+	requestExchangeKey, sendingExchangeKey uint64,
+	token message.Token,
+	element *cache.Element[*sendingMessage],
+) {
+	if requestExchangeKey != sendingExchangeKey {
+		sending := element.Data()
+		sending.mutex.Lock()
+		if sending.Message == nil || !bytes.Equal(sending.originalToken, token) {
 			sending.matchingKey.Store(0)
 			sending.completed = true
 			// Unindex before unlocking so that no lookup counts the transfer
 			// once it cannot be continued.
 			b.unindexBlock2Transfer(sendingExchangeKey, sending)
 			sending.mutex.Unlock()
-		} else {
-			b.deleteSendingMessageIfCurrent(sendingExchangeKey, element)
+			return
 		}
+		sending.mutex.Unlock()
 	}
-	return codes.IsResponseClassCode(received.code)
+	b.deleteSendingMessageIfCurrent(sendingExchangeKey, element)
 }
 
 func (b *BlockWise[C]) continueSendingMessageOrRegenerate(
