@@ -39,9 +39,10 @@ func qTestNotificationEngine(t *testing.T) (*Engine[*qTestTransport], *qObservat
 	return engine, generation, engine.q2Senders[generation.key]
 }
 
-// qTestNotificationReading returns a notification of size bytes that calls
+// qTestNotificationReading returns notification 2 of size bytes that calls
 // onRead when its body is first read.
-func qTestNotificationReading(sequence uint32, size int, onRead func()) *pool.Message {
+func qTestNotificationReading(size int, onRead func()) *pool.Message {
+	sequence := uint32(2)
 	response := qTestNotification(&sequence, size)
 	response.SetBody(&qCancelingReader{Reader: bytes.NewReader(bytes.Repeat([]byte{2}, size)), onRead: onRead})
 	return response
@@ -158,7 +159,7 @@ func TestQBlockNotificationReplacementAfterOldBodyExpires(t *testing.T) {
 	bytesBefore, transfersBefore := qRetainedBytes.Load(), qRetainedTransfers.Load()
 	engine, generation, old := qTestNotificationEngine(t)
 	unfill := qTestFillBytes(engine, 2)
-	handled, err := engine.WriteNotification(qTestNotificationReading(2, 12, func() {
+	handled, err := engine.WriteNotification(qTestNotificationReading(12, func() {
 		engine.CheckExpirations(time.Now().Add(time.Hour))
 		require.Empty(t, engine.q2Senders)
 		require.Equal(t, int64(qEngineMaxBytes), engine.qRetainedBytes.Load(),
@@ -182,16 +183,11 @@ func TestQBlockNotificationReplacementSupersededDuringCopy(t *testing.T) {
 	engine, generation, old := qTestNotificationEngine(t)
 	unfill := qTestFillBytes(engine, 0)
 	var newer *q2SendTransfer
-	handled, err := engine.WriteNotification(qTestNotificationReading(2, 10, func() {
-		concurrentHandled, concurrentErr := engine.WriteNotification(qTestNotification(new(uint32), 10), nil)
-		require.True(t, concurrentHandled)
-		require.ErrorIs(t, concurrentErr, ErrQBlockTooLarge,
-			"only one replacement at a time borrows a retained body's quota")
+	handled, err := engine.WriteNotification(qTestNotificationReading(10, func() {
 		require.Same(t, old, engine.q2Senders[generation.key])
-
 		unfill()
 		sequence := uint32(3)
-		concurrentHandled, concurrentErr = engine.WriteNotification(qTestNotification(&sequence, 6), nil)
+		concurrentHandled, concurrentErr := engine.WriteNotification(qTestNotification(&sequence, 6), nil)
 		require.NoError(t, concurrentErr)
 		require.True(t, concurrentHandled)
 		newer = engine.q2Senders[generation.key]
@@ -211,7 +207,7 @@ func TestQBlockNotificationReplacementConnectionClosedDuringCopy(t *testing.T) {
 	bytesBefore, transfersBefore := qRetainedBytes.Load(), qRetainedTransfers.Load()
 	engine, _, _ := qTestNotificationEngine(t)
 	unfill := qTestFillBytes(engine, 2)
-	handled, err := engine.WriteNotification(qTestNotificationReading(2, 12, engine.CloseQBlockTransfers), nil)
+	handled, err := engine.WriteNotification(qTestNotificationReading(12, engine.CloseQBlockTransfers), nil)
 	unfill()
 	require.True(t, handled)
 	require.ErrorIs(t, err, context.Canceled)
@@ -219,4 +215,90 @@ func TestQBlockNotificationReplacementConnectionClosedDuringCopy(t *testing.T) {
 	require.Zero(t, engine.qRetainedBytes.Load())
 	require.Equal(t, bytesBefore, qRetainedBytes.Load())
 	require.Equal(t, transfersBefore, qRetainedTransfers.Load())
+}
+
+func TestQBlockNotificationDuringCopySupersedesIt(t *testing.T) {
+	bytesBefore, transfersBefore := qRetainedBytes.Load(), qRetainedTransfers.Load()
+	engine, generation, old := qTestNotificationEngine(t)
+	unfill := qTestFillBytes(engine, 0)
+	handled, err := engine.WriteNotification(qTestNotificationReading(10, func() {
+		sequence := uint32(3)
+		concurrentHandled, concurrentErr := engine.WriteNotification(qTestNotification(&sequence, 10), nil)
+		require.True(t, concurrentHandled)
+		require.ErrorIs(t, concurrentErr, ErrQBlockTooLarge,
+			"only one replacement at a time borrows a retained body's quota")
+		require.Same(t, old, engine.q2Senders[generation.key])
+	}), nil)
+	require.True(t, handled)
+	require.ErrorIs(t, err, ErrQBlockNotificationSuperseded,
+		"an older copy must not be retained after a newer notification was refused")
+	require.Same(t, old, engine.q2Senders[generation.key])
+	require.False(t, old.quotaLent)
+	require.False(t, old.loanSuperseded)
+
+	// The application retries the current state, which now borrows the quota.
+	sequence := uint32(3)
+	handled, err = engine.WriteNotification(qTestNotification(&sequence, 10), nil)
+	unfill()
+	require.NoError(t, err)
+	require.True(t, handled)
+	require.NotSame(t, old, engine.q2Senders[generation.key])
+	require.Equal(t, bytesBefore+10, qRetainedBytes.Load())
+	require.Equal(t, transfersBefore+1, qRetainedTransfers.Load())
+	qTestRequireBudgets(t, engine, bytesBefore, transfersBefore)
+}
+
+func TestQBlockNotificationCopyAfterNewerBodyExpired(t *testing.T) {
+	bytesBefore, transfersBefore := qRetainedBytes.Load(), qRetainedTransfers.Load()
+	engine, generation, _ := qTestNotificationEngine(t)
+	unfill := qTestFillBytes(engine, 0)
+	handled, err := engine.WriteNotification(qTestNotificationReading(10, func() {
+		unfill()
+		sequence := uint32(3)
+		concurrentHandled, concurrentErr := engine.WriteNotification(qTestNotification(&sequence, 6), nil)
+		require.NoError(t, concurrentErr)
+		require.True(t, concurrentHandled)
+		engine.CheckExpirations(time.Now().Add(time.Hour))
+		require.Empty(t, engine.q2Senders)
+		unfill = qTestFillBytes(engine, 0)
+	}), nil)
+	unfill()
+	require.True(t, handled)
+	require.ErrorIs(t, err, ErrQBlockNotificationSuperseded,
+		"an older copy must not take the place of a newer body that expired")
+	require.Nil(t, engine.q2Senders[generation.key])
+	require.Equal(t, bytesBefore, qRetainedBytes.Load())
+	require.Equal(t, transfersBefore+1, qRetainedTransfers.Load())
+	qTestRequireBudgets(t, engine, bytesBefore, transfersBefore)
+}
+
+func TestQBlockReregistrationAdoptsResponseSlotOnce(t *testing.T) {
+	bytesBefore, transfersBefore := qRetainedBytes.Load(), qRetainedTransfers.Load()
+	engine, generation, _ := qTestNotificationEngine(t)
+	require.Equal(t, transfersBefore+1, qRetainedTransfers.Load())
+
+	// A response for another resource retained under the same token holds a
+	// slot of its own; re-registering the token for that resource adopts it.
+	request := pool.NewMessage(context.Background())
+	request.SetCode(codes.GET)
+	request.SetType(message.Confirmable)
+	request.SetToken([]byte("observe"))
+	require.NoError(t, request.SetPath("/other"))
+	request.SetObserve(0)
+	key := q2TransferKey(request, nil)
+	require.NotEqual(t, generation.key, key)
+	require.NoError(t, engine.cacheQBlock2ResponseForRequest(context.Background(), key,
+		qTransferKey(request, nil, nil, true), qTestNotification(new(uint32), 10), message.Confirmable, 7))
+	require.Equal(t, transfersBefore+2, qRetainedTransfers.Load())
+
+	require.NoError(t, engine.registerQObservation(request, nil, SZX16))
+	require.Nil(t, engine.q2Senders[generation.key])
+	require.True(t, engine.q2Senders[key].observationSlot)
+	require.Equal(t, transfersBefore+1, qRetainedTransfers.Load(),
+		"the previous observation's slot passes to the new one, and the response's own slot is released once")
+
+	engine.CancelQBlockObservation([]byte("observe"), nil)
+	require.Equal(t, bytesBefore, qRetainedBytes.Load())
+	require.Equal(t, transfersBefore, qRetainedTransfers.Load())
+	qTestRequireBudgets(t, engine, bytesBefore, transfersBefore)
 }

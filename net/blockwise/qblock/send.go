@@ -44,6 +44,9 @@ type q2SendTransfer struct {
 	// for the same key, as opposed to one that expired or whose observation
 	// was canceled.
 	replaced bool
+	// loanSuperseded marks a lent quota whose replacement must not be
+	// committed, because a newer notification arrived while it was copied.
+	loanSuperseded bool
 	// quotaLent marks a transfer whose byte quota a replacement notification
 	// borrows while it copies its body outside q2SendMu. Retiring the transfer
 	// then leaves its bytes charged until that replacement settles.
@@ -693,7 +696,7 @@ func (b *Engine[C]) cacheQBlock2Notification(ctx context.Context, key, identity 
 	if previous := b.q2Senders[key]; previous != nil {
 		previous.replaced = true
 		b.removeQ2SenderLocked(key)
-	} else if len(b.q2Senders) >= 4096 {
+	} else if len(b.q2Senders) >= q2MaxSenders {
 		b.q2SendMu.Unlock()
 		b.cc.ReleaseMessage(stored)
 		return nil, ErrQBlockTooLarge
@@ -731,7 +734,15 @@ func (b *Engine[C]) cacheQBlock2NotificationWithExistingBody(ctx context.Context
 		return nil, validateErr
 	}
 	old := b.q2Senders[key]
-	if old == nil || old.quotaLent {
+	if old == nil {
+		b.q2SendMu.Unlock()
+		return nil, ErrQBlockTooLarge
+	}
+	if old.quotaLent {
+		// The notification being copied is older than this one: keep it from
+		// being committed, so the application's retry of this state is not
+		// overtaken by stale state.
+		old.loanSuperseded = true
 		b.q2SendMu.Unlock()
 		return nil, ErrQBlockTooLarge
 	}
@@ -763,6 +774,7 @@ func (b *Engine[C]) cacheQBlock2NotificationWithExistingBody(ctx context.Context
 		if attached {
 			// old keeps its quota.
 			old.quotaLent = false
+			old.loanSuperseded = false
 			charged = growth
 		}
 		b.qReleaseBytes(charged)
@@ -785,11 +797,14 @@ func (b *Engine[C]) cacheQBlock2NotificationWithExistingBody(ctx context.Context
 	return transfer, nil
 }
 
+// q2MaxSenders bounds the retained Q-Block2 response transfers of a connection.
+const q2MaxSenders = 4096
+
 // validateQNotificationReplacementLocked reports whether a replacement copied
 // while q2SendMu was released may still be committed. old, whose quota the
 // replacement borrows, may have been retired meanwhile: after it expired, the
-// replacement takes its place; after another notification replaced it, the
-// replacement is stale.
+// replacement takes its place; after a newer notification replaced it or
+// tried to, the replacement is stale.
 func (b *Engine[C]) validateQNotificationReplacementLocked(key string, generation *qObservation, old *q2SendTransfer) error {
 	if err := qClosedError(b.q2Closed); err != nil {
 		return err
@@ -798,11 +813,11 @@ func (b *Engine[C]) validateQNotificationReplacementLocked(key string, generatio
 		return err
 	}
 	switch current := b.q2Senders[key]; {
-	case current == old:
-		return nil
-	case current != nil:
+	case old.loanSuperseded || old.replaced || current != nil && current != old:
+		// A newer notification arrived meanwhile, even if its body has
+		// already expired.
 		return ErrQBlockNotificationSuperseded
-	case len(b.q2Senders) >= 4096:
+	case current == nil && len(b.q2Senders) >= q2MaxSenders:
 		return ErrQBlockTooLarge
 	}
 	return nil

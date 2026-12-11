@@ -209,7 +209,10 @@ reservations roll back both counters. An active observation, its retained
 registration response, and its latest Q-Block2 notification share one transfer
 slot. If a replacement notification cannot reserve its full body alongside the
 old one, it borrows the old body's byte quota and requires budget only for
-growth; one replacement at a time can borrow a given body's quota. While such a
+growth; one replacement at a time can borrow a given body's quota. A newer
+notification that arrives while a replacement is copied returns
+`qblock.ErrQBlockTooLarge` and keeps that older replacement from being
+retained, so the newest state is never overtaken by a stale one. While such a
 replacement copies its body, the old and the new body are both in memory but
 only the larger is charged, so transiently a connection's notification bodies
 can use up to about twice the retained-body budget. The bodies are supplied by
@@ -218,9 +221,10 @@ notifies at once. A terminal notification (one without Observe) keeps the slot
 until its retained body expires, is replaced, is dropped by a new registration
 with its token, or the connection closes. When a notification still cannot be
 retained, `WriteMessage` returns `qblock.ErrQBlockTooLarge` and the observation
-stays registered: the application may retry later, for example with the next
-state change, or end the observation with a non-2.xx notification, which
-carries no Observe option (RFC 7641 section 3.2). A notification overtaken by a
+stays registered, but the client may not have its current state (RFC 7641
+section 1.3 aims at eventual consistency). The application should soon send
+a notification with the current state again, or end the observation with a
+non-2.xx notification, which carries no Observe option (RFC 7641 section 3.2). A notification overtaken by a
 newer one returns `qblock.ErrQBlockNotificationSuperseded`. Q transfer state
 uses its own recovery/retention lifetime, not the legacy `WithBlockwise`
 timeout.
