@@ -13,7 +13,6 @@ import (
 	"github.com/plgd-dev/go-coap/v3/net/oscore"
 	"github.com/plgd-dev/go-coap/v3/net/responsewriter"
 	"github.com/plgd-dev/go-coap/v3/pkg/cache"
-	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -41,19 +40,49 @@ func TestFetchReregistrationWithBlock2NumZeroReachesTheHandler(t *testing.T) {
 
 // A FETCH that asks for block 0 with another payload than the stored transfer
 // of its token answered selects another representation (RFC 8132 section 2):
-// the handler gets it.
+// the handler gets it. Neither request carries Observe, which would reach the
+// handler anyway, and both have the same token and options: only the payload
+// differs.
 func TestFetchWithBlock2NumZeroAndAnotherPayloadReachesTheHandler(t *testing.T) {
-	clientA := oscore.RequestInfo{Protected: true, RecipientID: []byte(testClientARecipientID)}
 	token := message.Token{0x01}
 	block0, err := EncodeBlockOption(SZX1024, 0, false)
 	require.NoError(t, err)
 	s := newFetchObserveScope(t)
-	require.Equal(t, codes.Content, s.fetch(token, nil, clientA).code)
+	first := s.fetchWithoutObserve(token, &block0, "query")
+	require.Equal(t, codes.Content, first.code)
+	require.Equal(t, fetchObserveRepresentation('A')[:testBlock1Size], first.payload)
 
-	other := s.fetchQuery(token, &block0, clientA, "other")
+	other := s.fetchWithoutObserve(token, &block0, "other")
 	require.Equal(t, codes.Content, other.code)
 	require.Equal(t, 2, s.handlerCalls)
 	require.Equal(t, fetchObserveRepresentation('B')[:testBlock1Size], other.payload)
+}
+
+// fetchWithoutObserve sends a FETCH without Observe with the payload query.
+// The n-th request the handler gets is answered with the n-th representation.
+func (s *fetchObserveScope) fetchWithoutObserve(token message.Token, block2 *uint32, query string) block1Block2Exchange {
+	t := s.t
+	req := s.cc.AcquireMessage(t.Context())
+	defer s.cc.ReleaseMessage(req)
+	req.SetCode(codes.FETCH)
+	req.SetType(message.Confirmable)
+	req.SetToken(token)
+	require.NoError(t, req.SetPath("/fetch"))
+	req.SetContentFormat(message.AppJSON)
+	req.SetBody(bytes.NewReader([]byte(query)))
+	req.SetOptionUint32(message.Block2, *block2)
+	resp := s.cc.AcquireMessage(t.Context())
+	resp.SetToken(token)
+	w := responsewriter.New(resp, s.cc)
+	defer func() { s.cc.ReleaseMessage(w.Message()) }()
+	s.bw.Handle(w, req, SZX1024, 64*1024, s.remote, func(w *responsewriter.ResponseWriter[*testClient], _ *pool.Message) {
+		s.handlerCalls++
+		require.NoError(t, w.SetResponse(codes.Content, message.TextPlain,
+			bytes.NewReader(fetchObserveRepresentation(byte('A'+s.handlerCalls-1)))))
+	})
+	body, err := w.Message().ReadBody()
+	require.NoError(t, err)
+	return block1Block2Exchange{code: w.Message().Code(), payload: body}
 }
 
 // storeTrackedRequest stores a request sent with Do to remote under its token,
@@ -290,23 +319,34 @@ func TestBlock2LookupDoesNotWaitForABodyBeingRead(t *testing.T) {
 	const key = uint64(42)
 	storeIndexedSendingMessage(bw, key, cache.NewElement(sending, time.Now().Add(time.Minute), nil))
 
+	// The simulated reader holds the lock of the transfer. On every exit,
+	// also when the test fails, the lock is released and the lookup joined
+	// before the deferred releases return continuation and msg to the pool.
 	sending.mutex.Lock()
 	var unlockOnce sync.Once
 	unlock := func() { unlockOnce.Do(sending.mutex.Unlock) }
-	t.Cleanup(unlock)
-	resolved := make(chan uint64, 1)
+	type lookup struct {
+		key uint64
+		err error
+	}
+	resolved := make(chan lookup, 1)
+	done := make(chan struct{})
 	go func() {
+		defer close(done)
 		k, _, errR := bw.resolveBlock2ExchangeKey(continuation, remote, 7)
-		assert.NoError(t, errR)
-		resolved <- k
+		resolved <- lookup{key: k, err: errR}
+	}()
+	defer func() {
+		unlock()
+		<-done
 	}()
 	select {
-	case k := <-resolved:
-		require.Equal(t, key, k)
+	case got := <-resolved:
+		require.NoError(t, got.err)
+		require.Equal(t, key, got.key)
 	case <-time.After(5 * time.Second):
 		require.FailNow(t, "the lookup waited for the body being read")
 	}
-	unlock()
 }
 
 // Ending the observation of a token that has none, as every handled GET and
