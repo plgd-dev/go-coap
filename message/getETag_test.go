@@ -2,6 +2,7 @@ package message
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"errors"
 	"io"
 	"testing"
@@ -40,12 +41,19 @@ func TestGetETagNilEqualsEmptyPayload(t *testing.T) {
 
 // dataErrReadSeeker returns the last data together with io.EOF, as an
 // io.Reader may. It has no WriteTo, so io.Copy calls Read.
+// Reading starts only after GetETag seeked to the start.
 type dataErrReadSeeker struct {
-	r *bytes.Reader
+	r       *bytes.Reader
+	dataErr io.Reader
+}
+
+func newDataErrReadSeeker(payload []byte) dataErrReadSeeker {
+	r := bytes.NewReader(payload)
+	return dataErrReadSeeker{r: r, dataErr: iotest.DataErrReader(r)}
 }
 
 func (r dataErrReadSeeker) Read(p []byte) (int, error) {
-	return iotest.DataErrReader(r.r).Read(p)
+	return r.dataErr.Read(p)
 }
 
 func (r dataErrReadSeeker) Seek(offset int64, whence int) (int64, error) {
@@ -56,17 +64,19 @@ func TestGetETagHashesDataReturnedWithEOF(t *testing.T) {
 	payload := []byte("hello world")
 	want, err := GetETag(bytes.NewReader(payload))
 	require.NoError(t, err)
-	got, err := GetETag(dataErrReadSeeker{r: bytes.NewReader(payload)})
+	got, err := GetETag(newDataErrReadSeeker(payload))
 	require.NoError(t, err)
 	require.Equal(t, want, got)
 }
 
-// failingReadSeeker fails reading after the first byte, or seeking back to a
-// nonzero position. It has no WriteTo, so io.Copy calls Read.
+// failingReadSeeker fails reading after the first byte, seeking back to a
+// nonzero position, or seeking to the start after moving there. It has no
+// WriteTo, so io.Copy calls Read.
 type failingReadSeeker struct {
-	r        *bytes.Reader
-	failRead bool
-	failSeek bool
+	r             *bytes.Reader
+	failRead      bool
+	failSeek      bool
+	failSeekStart bool
 }
 
 var errTest = errors.New("test error")
@@ -83,6 +93,10 @@ func (r *failingReadSeeker) Read(p []byte) (int, error) {
 
 func (r *failingReadSeeker) Seek(offset int64, whence int) (int64, error) {
 	if r.failSeek && whence == io.SeekStart && offset > 0 {
+		return 0, errTest
+	}
+	if r.failSeekStart && whence == io.SeekStart && offset == 0 {
+		_, _ = r.r.Seek(0, io.SeekStart)
 		return 0, errTest
 	}
 	return r.r.Seek(offset, whence)
@@ -108,4 +122,25 @@ func TestGetETagReportsFailedRestore(t *testing.T) {
 
 	_, err = GetETag(r)
 	require.ErrorIs(t, err, errTest)
+}
+
+func TestGetETagRestoresPositionWhenSeekToStartFails(t *testing.T) {
+	r := &failingReadSeeker{r: bytes.NewReader([]byte("hello world"))}
+	_, err := r.Seek(6, io.SeekStart)
+	require.NoError(t, err)
+	r.failSeekStart = true
+
+	_, err = GetETag(r)
+	require.ErrorIs(t, err, errTest)
+	position, err := r.r.Seek(0, io.SeekCurrent)
+	require.NoError(t, err)
+	require.Equal(t, int64(6), position)
+}
+
+func TestGetETagHashesLargePayload(t *testing.T) {
+	payload := bytes.Repeat([]byte("0123456789abcdef"), 1<<16)
+	got, err := GetETag(newDataErrReadSeeker(payload))
+	require.NoError(t, err)
+	want := sha256.Sum256(payload)
+	require.Equal(t, want[:8], got)
 }

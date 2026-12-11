@@ -22,7 +22,9 @@ func GetETag(r io.ReadSeeker) ([]byte, error) {
 			return nil, err
 		}
 		if _, err := r.Seek(0, io.SeekStart); err != nil {
-			return nil, err
+			// A failed Seek may still have moved the reader.
+			_, restoreErr := r.Seek(orig, io.SeekStart)
+			return nil, errors.Join(err, restoreErr)
 		}
 		_, readErr := io.Copy(hash, r)
 		_, restoreErr := r.Seek(orig, io.SeekStart)
