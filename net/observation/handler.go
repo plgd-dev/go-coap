@@ -80,6 +80,22 @@ func AuthenticatedSequenceNumber(ctx context.Context) (uint64, bool) {
 	return sequence, ok
 }
 
+// NewerAuthenticatedSequence orders notification next after previous by
+// their authenticated sequence numbers. When only one of them has one, it is
+// the newer: an OSCORE notification without a Partial IV is older than one
+// with a Partial IV (RFC 8613 §4.1.3.5.2). ordered is false when neither has
+// one; the Observe value then decides (RFC 7641 §3.4).
+func NewerAuthenticatedSequence(next uint64, hasNext bool, previous uint64, hasPrevious bool) (newer, ordered bool) {
+	switch {
+	case hasNext && hasPrevious:
+		return next > previous, true
+	case hasNext != hasPrevious:
+		return hasNext, true
+	default:
+		return false, false
+	}
+}
+
 func (h *Handler[C]) Handle(w *responsewriter.ResponseWriter[C], r *pool.Message) {
 	h.HandleNotificationOrNext(w, r)
 }

@@ -418,7 +418,7 @@ func (s *q2BodyReceiver[C]) newRepresentation(response *pool.Message, szx SZX, s
 // representation checks identity before retaining bytes; older representations
 // can still arrive on retained recovery tokens after a newer notification starts.
 func (s *q2BodyReceiver[C]) representation(response *pool.Message, szx SZX) (bool, error) {
-	size, etag, err := q2RepresentationIdentity(response)
+	size, etag, err := Q2RepresentationIdentity(response)
 	if err != nil {
 		return false, err
 	}
@@ -456,7 +456,10 @@ func (s *q2BodyReceiver[C]) representation(response *pool.Message, szx SZX) (boo
 	return false, nil
 }
 
-func q2RepresentationIdentity(response *pool.Message) (uint32, []byte, error) {
+// Q2RepresentationIdentity returns the Size2 and the ETag that identify the
+// representation a Q-Block2 payload belongs to, or ErrInvalidOptionBlock2
+// when either is missing or the ETag is longer than 8 bytes.
+func Q2RepresentationIdentity(response *pool.Message) (uint32, []byte, error) {
 	size, sizeErr := response.GetOptionUint32(message.Size2)
 	etag, etagErr := response.GetOptionBytes(message.ETag)
 	if sizeErr != nil || etagErr != nil || len(etag) == 0 || len(etag) > 8 {
@@ -475,8 +478,10 @@ func (s *q2BodyReceiver[C]) skipAfterTerminal(response *pool.Message, changed bo
 }
 
 func (s *q2BodyReceiver[C]) isNewerSequence(response *pool.Message, sequence uint32, err error) bool {
-	if authenticatedSequence, ok := observation.AuthenticatedSequenceNumber(response.Context()); ok {
-		return !s.hasAuthenticatedSequence || authenticatedSequence > s.authenticatedSequence
+	authenticatedSequence, authenticated := observation.AuthenticatedSequenceNumber(response.Context())
+	if newer, ordered := observation.NewerAuthenticatedSequence(authenticatedSequence, authenticated,
+		s.authenticatedSequence, s.hasAuthenticatedSequence); ordered {
+		return newer
 	}
 	return s.observePresent && err == nil && sequence != s.observeSequence &&
 		observation.ValidSequenceNumber(s.observeSequence, sequence, s.observeTime, time.Now())
@@ -553,7 +558,7 @@ func (s *q2BodyReceiver[C]) isLateNotification(response *pool.Message) bool {
 	if !s.piggybacked || s.assembly == nil {
 		return true
 	}
-	size, etag, err := q2RepresentationIdentity(response)
+	size, etag, err := Q2RepresentationIdentity(response)
 	if err != nil || s.representationChanged(response.Code(), size, etag) {
 		return true
 	}

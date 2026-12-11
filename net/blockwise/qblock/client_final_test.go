@@ -99,6 +99,30 @@ func TestQBlockObserveUsesAuthenticatedFullSequence(t *testing.T) {
 	require.False(t, receiver.isNewerSequence(response, sequence, err))
 }
 
+func TestQBlockObserveOrdersANotificationWithoutPartialIVOldest(t *testing.T) {
+	// RFC 8613 §4.1.3.5.2: an OSCORE notification without a Partial IV is
+	// older than any with one, whatever their Observe values.
+	receiver := q2BodyReceiver[Client]{
+		observePresent:           true,
+		observeSequence:          5,
+		observeTime:              time.Now(),
+		authenticatedSequence:    5,
+		hasAuthenticatedSequence: true,
+	}
+	response := pool.NewMessage(context.Background())
+	response.SetObserve(6)
+	sequence, err := response.Observe()
+	require.NoError(t, err)
+	require.False(t, receiver.isNewerSequence(response, sequence, err))
+
+	receiver.hasAuthenticatedSequence, receiver.observeSequence = false, 0
+	response.SetObserve(0x900000)
+	observation.SetAuthenticatedSequenceNumber(response, 0x900000)
+	sequence, err = response.Observe()
+	require.NoError(t, err)
+	require.True(t, receiver.isNewerSequence(response, sequence, err))
+}
+
 func TestReceiveQBlockResponsePreservesAuthenticatedSequence(t *testing.T) {
 	response := pool.NewMessage(context.Background())
 	observation.SetAuthenticatedSequenceNumber(response, 0x1000000)

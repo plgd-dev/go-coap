@@ -1,7 +1,6 @@
 package client
 
 import (
-	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -495,9 +494,12 @@ func (r *qBlockRoute) enqueueReceivedLocked(msg *pool.Message, received time.Tim
 }
 
 // isQBlockRouteNotification tells a notification from a response to the
-// deregistration, which may carry Observe too (see deregistration.IsLateNotification).
+// deregistration, which may carry Observe too (see
+// deregistration.IsLateNotification), and from an error response: only a
+// 2.xx response is a notification (RFC 7641 §4.2).
 func isQBlockRouteNotification(msg *pool.Message) bool {
-	return msg.HasOption(message.Observe) && !msg.MatchedByMessageID()
+	return msg.HasOption(message.Observe) && !msg.MatchedByMessageID() &&
+		msg.Code() >= codes.Created && msg.Code() < codes.BadRequest
 }
 
 // qBlockRouteVictim returns the index of the response to give up: the stalest
@@ -509,13 +511,14 @@ func qBlockRouteVictim(queued []qBlockQueuedResponse) int {
 			freshest = i
 		}
 	}
-	keep := func(q qBlockQueuedResponse) int {
-		return qBlockRouteKeep(queued, freshest, q)
+	duplicates := qBlockRouteDuplicates(queued)
+	keep := func(i int) int {
+		return qBlockRouteKeep(queued, freshest, duplicates[i], queued[i])
 	}
 	victim := len(queued) - 1
-	victimKeep := keep(queued[victim])
+	victimKeep := keep(victim)
 	for i := len(queued) - 2; i >= 0; i-- {
-		switch k := keep(queued[i]); {
+		switch k := keep(i); {
 		case k < victimKeep:
 			victim, victimKeep = i, k
 		case k == 0 && victimKeep == 0 && !qBlockNotificationFresher(queued[i], queued[victim]):
@@ -527,12 +530,13 @@ func qBlockRouteVictim(queued []qBlockQueuedResponse) int {
 
 // qBlockRouteKeep tells how much the transfer needs the queued response q,
 // from 0, a notification superseded by queued[freshest], the freshest queued
-// notification, to 3, a response given up only for lack of anything else.
-func qBlockRouteKeep(queued []qBlockQueuedResponse, freshest int, q qBlockQueuedResponse) int {
+// notification, or by a newer copy of the same payload, to 3, a response given
+// up only for lack of anything else.
+func qBlockRouteKeep(queued []qBlockQueuedResponse, freshest int, duplicate bool, q qBlockQueuedResponse) int {
 	msg := q.msg
 	switch {
-	case isQBlockRouteNotification(msg) && !qBlockSameNotificationBody(queued[freshest].msg, msg) &&
-		qBlockNotificationFresher(queued[freshest], q):
+	case isQBlockRouteNotification(msg) && (duplicate || !qBlockSameNotificationBody(queued[freshest].msg, msg) &&
+		qBlockNotificationFresher(queued[freshest], q)):
 		return 0
 	case isQBlockRouteNotification(msg):
 		return 2
@@ -548,52 +552,113 @@ func qBlockRouteKeep(queued []qBlockQueuedResponse, freshest int, q qBlockQueued
 	}
 }
 
+// qBlockRouteDuplicates marks each queued notification payload of which a
+// newer copy, the same payload of the same body, is queued too.
+func qBlockRouteDuplicates(queued []qBlockQueuedResponse) []bool {
+	duplicates := make([]bool, len(queued))
+	newest := make(map[string]int)
+	for i, q := range queued {
+		if !isQBlockRouteNotification(q.msg) {
+			continue
+		}
+		body, ok := qBlockNotificationBody(q.msg)
+		if !ok {
+			continue
+		}
+		value, err := q.msg.GetOptionUint32(message.QBlock2)
+		if err != nil {
+			continue
+		}
+		szx, num, _, err := blockwise.DecodeQBlockOption(value)
+		if err != nil {
+			continue
+		}
+		key := fmt.Sprintf("%d/%d/", szx, num) + body
+		j, ok := newest[key]
+		switch {
+		case !ok:
+			newest[key] = i
+		case qBlockNewerCopy(q, queued[j]):
+			duplicates[j], newest[key] = true, i
+		default:
+			duplicates[i] = true
+		}
+	}
+	return duplicates
+}
+
+// qBlockNewerCopy reports whether copy a of a payload is newer than copy b,
+// queued before it: by the authenticated sequence, else as received.
+func qBlockNewerCopy(a, b qBlockQueuedResponse) bool {
+	sa, aok := observation.AuthenticatedSequenceNumber(a.msg.Context())
+	sb, bok := observation.AuthenticatedSequenceNumber(b.msg.Context())
+	if newer, ordered := observation.NewerAuthenticatedSequence(sa, aok, sb, bok); ordered {
+		return newer
+	}
+	return !a.received.Before(b.received)
+}
+
 // qBlockSameNotificationBody reports whether notifications a and b are
-// payloads of one Q-Block2 body, identified as the receiver identifies it (see
-// q2RepresentationIdentity in package qblock): by its code, ETag and Size2,
-// and, as all payloads of a body carry the same Observe value (RFC 9177
-// §4.5), by Observe too unless both are OSCORE messages. Each payload of an
-// OSCORE body is a message of its own, with its own Partial IV and possibly
-// Observe value (RFC 8613 §4.1.3.5), so neither tells its body.
+// payloads of one Q-Block2 body (see qBlockNotificationBody).
 func qBlockSameNotificationBody(a, b *pool.Message) bool {
-	if !a.HasOption(message.QBlock2) || !b.HasOption(message.QBlock2) || a.Code() != b.Code() {
-		return false
+	bodyA, okA := qBlockNotificationBody(a)
+	bodyB, okB := qBlockNotificationBody(b)
+	return okA && okB && bodyA == bodyB
+}
+
+// qBlockNotificationBody identifies the Q-Block2 body a notification payload
+// belongs to by its code and by the Size2 and ETag the receiver identifies a
+// representation by (see qblock.Q2RepresentationIdentity). It is stricter than
+// the receiver, which takes a payload of another Observe value as one of the
+// same representation and rejects one of another block size: as all payloads
+// of a body carry the same Observe value (RFC 9177 §4.5), the Observe value
+// identifies the body too, unless the payload is an OSCORE message. Each
+// payload of an OSCORE body is a message of its own, with its own Partial IV
+// and possibly Observe value (RFC 8613 §4.1.3.5), so neither tells its body.
+// An OSCORE payload and a plain one are never of one body.
+func qBlockNotificationBody(msg *pool.Message) (string, bool) {
+	if !msg.HasOption(message.QBlock2) {
+		return "", false
 	}
-	sizeA, sizeErrA := a.GetOptionUint32(message.Size2)
-	sizeB, sizeErrB := b.GetOptionUint32(message.Size2)
-	etagA, etagErrA := a.GetOptionBytes(message.ETag)
-	etagB, etagErrB := b.GetOptionBytes(message.ETag)
-	if sizeErrA != nil || sizeErrB != nil || etagErrA != nil || etagErrB != nil ||
-		len(etagA) == 0 || sizeA != sizeB || !bytes.Equal(etagA, etagB) {
-		return false
+	size, etag, err := qblock.Q2RepresentationIdentity(msg)
+	if err != nil {
+		return "", false
 	}
-	if isOSCOREResponseAlreadyProcessed(a) && isOSCOREResponseAlreadyProcessed(b) {
-		return true
+	// The ETag comes last, after fields of a fixed length.
+	body := binary.BigEndian.AppendUint32(binary.BigEndian.AppendUint16(nil, uint16(msg.Code())), size)
+	if isOSCOREResponseAlreadyProcessed(msg) {
+		body = append(body, 1)
+	} else {
+		observe, err := msg.Observe()
+		if err != nil {
+			return "", false
+		}
+		body = binary.BigEndian.AppendUint32(append(body, 0), observe)
 	}
-	observeA, errA := a.Observe()
-	observeB, errB := b.Observe()
-	return errA == nil && errB == nil && observeA == observeB
+	return string(append(body, etag...)), true
 }
 
 // qBlockNotificationFresher reports whether notification a is fresher than b:
-// by the authenticated sequence when both carry one; of two OSCORE
-// notifications, one without a Partial IV is the older (RFC 8613
-// §4.1.3.5.2); otherwise as RFC 7641 §3.4 orders them: a notification
-// received more than 128 seconds after the other is fresher, else the Observe
-// value decides in serial arithmetic. The receiver orders notifications by
-// the time it receives them from the route, not by the time they were
-// queued, so this order only approximates which one it accepts. Nor is it
-// transitive: with the 128-second rule and serial arithmetic, a may be fresher
-// than b and b fresher than c while c is fresher than a; the victim is then a
-// notification the chosen freshest one supersedes, if not the stalest.
+// an OSCORE notification is fresher than a plain one; of two OSCORE
+// notifications, the authenticated sequence decides, and one without a
+// Partial IV is the older (RFC 8613 §4.1.3.5.2), as the receiver orders them
+// (see observation.NewerAuthenticatedSequence); otherwise as RFC 7641 §3.4
+// orders them: a notification received more than 128 seconds after the other
+// is fresher, else the Observe value decides in serial arithmetic. The
+// receiver orders notifications by the time it receives them from the route,
+// not by the time they were queued, so this order only approximates which one
+// it accepts. Nor is it transitive: with the 128-second rule and serial
+// arithmetic, a may be fresher than b and b fresher than c while c is fresher
+// than a; the victim is then a notification the chosen freshest one
+// supersedes, if not the stalest.
 func qBlockNotificationFresher(a, b qBlockQueuedResponse) bool {
+	if protectedA := isOSCOREResponseAlreadyProcessed(a.msg); protectedA != isOSCOREResponseAlreadyProcessed(b.msg) {
+		return protectedA
+	}
 	sa, aok := observation.AuthenticatedSequenceNumber(a.msg.Context())
 	sb, bok := observation.AuthenticatedSequenceNumber(b.msg.Context())
-	if aok && bok {
-		return sa > sb
-	}
-	if aok != bok && isOSCOREResponseAlreadyProcessed(a.msg) && isOSCOREResponseAlreadyProcessed(b.msg) {
-		return aok
+	if newer, ordered := observation.NewerAuthenticatedSequence(sa, aok, sb, bok); ordered {
+		return newer
 	}
 	switch {
 	case a.received.Sub(b.received) > observation.ObservationSequenceTimeout:
@@ -723,8 +788,9 @@ func (s qBlockNotificationSequence) validNotification(response *pool.Message, no
 		return false
 	}
 	nextAuthenticated, hasNextAuthenticated := observation.AuthenticatedSequenceNumber(response.Context())
-	if s.hasAuthenticated && hasNextAuthenticated {
-		return nextAuthenticated > s.authenticated
+	if newer, ordered := observation.NewerAuthenticatedSequence(nextAuthenticated, hasNextAuthenticated,
+		s.authenticated, s.hasAuthenticated); ordered {
+		return newer
 	}
 	return observation.ValidSequenceNumber(s.observe, next, s.lastEvent, now)
 }
