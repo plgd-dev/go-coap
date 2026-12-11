@@ -980,8 +980,9 @@ func isInitialBlockRequest(r *pool.Message) bool {
 // stored response of the same OSCORE identity is abandoned and the request
 // reaches the handler for a fresh representation (RFC 7959 §2.4). A completed
 // response is dropped for any identity. A transfer of a FETCH observation is
-// kept: the registration handling drops it in one step with the notifications
-// of the observation.
+// not dropped here: handling the request replaces or ends the observation
+// (RFC 7641 §4.1), which drops it in one step with the registration and the
+// other notifications of the observation.
 //
 // It reports whether the request must not read a transfer stored there: an
 // Observe registration or deregistration is handled by the handler (RFC 7641
@@ -1007,8 +1008,9 @@ func (b *BlockWise[C]) dropStoredResponseForInitialRequest(r *pool.Message, remo
 	}
 	// A request without Observe that reuses the token of a FETCH observation
 	// is a new request (RFC 7252 §5.3.1); it must not get a notification
-	// (RFC 7641 §2), so it does not read the observation's transfer, which
-	// the registration handling keeps for the observation's continuations.
+	// (RFC 7641 §2), so it does not read the observation's transfer. The
+	// transfer is left here: handling the request ends the observation
+	// (RFC 7641 §4.1), which drops it with the registration in one step.
 	answersAnother := r.HasOption(message.Observe) || sending.hasOtherPayload(payload) || sending.observation
 	sending.mutex.Lock()
 	defer sending.mutex.Unlock()

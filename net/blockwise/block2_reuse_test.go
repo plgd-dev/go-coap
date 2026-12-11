@@ -10,6 +10,7 @@ import (
 	"github.com/plgd-dev/go-coap/v3/message/pool"
 	"github.com/plgd-dev/go-coap/v3/net/oscore"
 	"github.com/plgd-dev/go-coap/v3/net/responsewriter"
+	"github.com/plgd-dev/go-coap/v3/pkg/cache"
 	"github.com/stretchr/testify/require"
 )
 
@@ -403,6 +404,18 @@ func TestBlock2PlainFetchWithTokenOfObservationReachesHandler(t *testing.T) {
 			require.Equal(t, codes.Content, resp.code)
 			require.False(t, resp.observe)
 			require.True(t, bytes.Equal(fresh[:testBlock1Size], resp.body), "unexpected block")
+			require.Equal(t, 2, calls)
+
+			// Reusing the token ends the observation (RFC 7641 §4.1): its
+			// transfer is gone, and a continuation gets the new response.
+			r.bw.sendingMessagesCache.Range(func(_ uint64, element *cache.Element[*sendingMessage]) bool {
+				require.False(t, element.Data().observation, "the observation transfer must be dropped")
+				return true
+			})
+			resp = r.handleBlock2(block2ReuseRequest{code: codes.FETCH, token: token, path: reusePath, block: blockNum(1)}, largeHandler(t, &calls, fresh, nil))
+			require.Equal(t, codes.Content, resp.code)
+			require.False(t, resp.observe)
+			require.True(t, bytes.Equal(fresh[testBlock1Size:2*testBlock1Size], resp.body), "unexpected block")
 			require.Equal(t, 2, calls)
 		})
 	}
