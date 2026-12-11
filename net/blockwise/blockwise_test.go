@@ -1060,3 +1060,29 @@ func TestBlockWiseRequestTagBodySizeError(t *testing.T) {
 	})
 	require.ErrorIs(t, err, errFailingSeek)
 }
+
+func TestBlockWiseDoTagsMultiBlockBody(t *testing.T) {
+	sender := New(newTestClient(), time.Hour, func(err error) { t.Log(err) }, nil)
+	receiver := New(newTestClient(), time.Hour, func(err error) { t.Log(err) }, nil)
+	inner := makeDo(t, sender, receiver, SZX16, uint32(SZX16.Size()), SZX16, uint32(SZX16.Size()),
+		func(w *responsewriter.ResponseWriter[*testClient], r *pool.Message) {
+			w.SetMessage(toPoolMessage(&testmessage{ctx: context.Background(), token: r.Token(), code: codes.Changed}))
+		})
+	var tag []byte
+	do := func(req *pool.Message) (*pool.Message, error) {
+		tag, _ = req.RequestTag()
+		tag = append([]byte(nil), tag...)
+		return inner(req)
+	}
+
+	req := pool.NewMessage(context.Background())
+	req.SetCode(codes.PUT)
+	req.SetToken(message.Token{0x01})
+	req.MustSetPath("/resource")
+	req.SetBody(bytes.NewReader(make([]byte, 3*SZX16.Size())))
+	resp, err := sender.Do(req, SZX16, uint32(SZX16.Size()), nil, do)
+	require.NoError(t, err)
+	require.Equal(t, codes.Changed, resp.Code())
+	require.NotEmpty(t, tag, "a multi-block body must carry a Request-Tag (RFC 9175 section 3.5.1)")
+	require.False(t, req.HasOption(message.RequestTag), "the generated tag must be removed from the caller's message")
+}

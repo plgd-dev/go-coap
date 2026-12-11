@@ -851,6 +851,30 @@ func TestBlockWiseReceiveBlock1DeliversRequestWithoutRequestTag(t *testing.T) {
 	require.Equal(t, []bool{false}, r.deliveredTagged)
 }
 
+func TestBlockWiseReceiveBlock1OtherRequestTagDoesNotJoinTransfer(t *testing.T) {
+	for _, otherToken := range []message.Token{{0x01}, {0x02}} {
+		r := newBlock1Receiver(t, time.Minute)
+		r.requestTag = []byte("upload1")
+		r.token = message.Token{0x01}
+		require.Equal(t, codes.Continue, r.send(0, true).code)
+
+		r.token = otherToken
+		r.requestTag = []byte("upload2")
+		require.Equal(t, codes.RequestEntityIncomplete, r.send(1, false).code,
+			"token %v: a block of another Request-Tag must not join the transfer", otherToken)
+		r.requestTag = nil
+		require.Equal(t, codes.RequestEntityIncomplete, r.send(1, false).code,
+			"token %v: an untagged block must not join a tagged transfer", otherToken)
+		require.Empty(t, r.delivered)
+
+		r.token = message.Token{0x01}
+		r.requestTag = []byte("upload1")
+		require.Equal(t, codes.Changed, r.send(1, false).code)
+		require.Len(t, r.delivered, 1)
+		require.Len(t, r.delivered[0], 2*testBlock1Size)
+	}
+}
+
 func TestBlockWiseReceiveBlock1DoesNotSpliceAbandonedTransfer(t *testing.T) {
 	r := newBlock1Receiver(t, time.Minute)
 	r.token = message.Token{0x01}
