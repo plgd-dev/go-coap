@@ -238,6 +238,10 @@ type sendingMessage struct {
 	endpoint string
 	// trackedRequest distinguishes request entries from cached responses.
 	trackedRequest bool
+	// writtenRequest marks a request sent by WriteMessage whose body does not
+	// fit one block: each 2.31 (Continue) gets its next Block1 block, and the
+	// first other response to it ends the transfer.
+	writtenRequest bool
 	// peerEndpoint records the destination of a request tracked by Do. A reply
 	// arriving from another address (for example, through an asymmetric proxy)
 	// is not paired by token alone.
@@ -1454,11 +1458,65 @@ func (b *BlockWise[C]) WriteMessage(request *pool.Message, maxSZX SZX, maxMessag
 		match = b.trackWrittenResponse(request, remoteAddr.String(), identity)
 	}
 	w := newWriteRequestResponse(b.cc, request)
+	if isRequestCode(request.Code()) && isBodyMethod(request.Code()) {
+		if err = b.startSendingRequest(w, maxSZX, maxMessageSize, exchangeKey); err != nil {
+			return fmt.Errorf("cannot start writing request: %w", err)
+		}
+		return writeMessage(w.Message())
+	}
 	err = b.startSendingMessage(w, maxSZX, maxMessageSize, startSendingMessageBlock, exchangeKey, match)
 	if err != nil {
 		return fmt.Errorf("cannot start writing request: %w", err)
 	}
 	return writeMessage(w.Message())
+}
+
+// startSendingRequest replaces the request in w, when its body does not fit
+// one block, with the first block of the body, and stores the request so that
+// each 2.31 (Continue) gets the next block (RFC 7959 section 2.5). An Observe
+// registration with a body, such as a FETCH whose query does not fit one block,
+// is sent so too (RFC 8132 sections 2.4 and 2.5): the server handles it once
+// the whole body is received.
+func (b *BlockWise[C]) startSendingRequest(w *responsewriter.ResponseWriter[C], maxSZX SZX, maxMessageSize uint32, exchangeKey uint64) error {
+	first, err := b.prepareSendingRequest(w.Message(), maxSZX, maxMessageSize)
+	if err != nil {
+		return err
+	}
+	if first == w.Message() {
+		return nil
+	}
+	request := w.Swap(first)
+	expire, ok := request.Context().Deadline()
+	if !ok {
+		expire = time.Now().Add(b.expiration)
+	}
+	sending := newSendingMessage(request)
+	sending.writtenRequest = true
+	_, loaded, err := b.storeSendingMessage(exchangeKey, sending, expire)
+	if err != nil {
+		b.cc.ReleaseMessage(request)
+		return fmt.Errorf("cannot store sending request: %w", err)
+	}
+	if loaded {
+		b.cc.ReleaseMessage(request)
+		return fmt.Errorf("cannot store sending request: message with token(%v) already exist", first.Token())
+	}
+	return nil
+}
+
+// endWrittenRequest drops the request sent by WriteMessage under exchangeKey
+// once r, a response to it other than 2.31 (Continue), ends its Block1
+// transfer (RFC 7959 section 2.5), so that the token can be used again, e.g.
+// by the deregistration of an observation (RFC 7641 section 3.6).
+func (b *BlockWise[C]) endWrittenRequest(r *pool.Message, exchangeKey uint64) {
+	if !codes.IsResponseClassCode(r.Code()) || r.Code() == codes.Continue {
+		return
+	}
+	element := b.sendingMessagesCache.Load(exchangeKey)
+	if element == nil || !element.Data().writtenRequest {
+		return
+	}
+	b.deleteSendingMessageIfCurrent(exchangeKey, element)
 }
 
 // trackWrittenResponse invalidates the transfers that a response written
@@ -2285,6 +2343,7 @@ func (b *BlockWise[C]) HandleWithResultAndUnpairedResponse(
 		b.errors(fmt.Errorf("cannot get exchange key from request(%v): %w", r, err))
 		return false
 	}
+	b.endWrittenRequest(r, exchangeKey)
 	exchangeKey, err = b.resolveBlock1ExchangeKey(r, remoteAddr, exchangeKey)
 	if err != nil {
 		b.sendEntityIncomplete(w, token)
