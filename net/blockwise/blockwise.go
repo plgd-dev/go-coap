@@ -2118,6 +2118,11 @@ func (b *BlockWise[C]) appendReceivedBlock(w *responsewriter.ResponseWriter[C], 
 	}
 	cachedReceivedMessage.Remove(block.blockType)
 	cachedReceivedMessage.Remove(block.sizeType)
+	if block.blockType == message.Block1 {
+		// Request-Tag only ties the blocks of the body together (RFC 9175
+		// section 3.2); the reassembled request does not carry it.
+		cachedReceivedMessage.Remove(message.RequestTag)
+	}
 	cachedReceivedMessage.SetType(r.Type())
 	if !bytes.Equal(cachedReceivedMessage.Token(), block.token) {
 		b.sendingMessagesCache.Delete(receivedMessageSendingKey(block.exchangeKey, block.sendingKey))

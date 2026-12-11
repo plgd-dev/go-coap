@@ -26,8 +26,10 @@ type block1Receiver struct {
 	requestTag []byte
 	remote     net.Addr
 	delivered  [][]byte
-	protected  []bool
-	identities []oscore.RequestInfo
+	// deliveredTagged records whether a delivered request had a Request-Tag.
+	deliveredTagged []bool
+	protected       []bool
+	identities      []oscore.RequestInfo
 }
 
 func newBlock1Receiver(t *testing.T, expiration time.Duration) *block1Receiver {
@@ -105,6 +107,7 @@ func (b *block1Receiver) sendPayloadWithPathAndOSCORE(num int64, more bool, payl
 		body, errR := r.ReadBody()
 		require.NoError(b.t, errR)
 		b.delivered = append(b.delivered, body)
+		b.deliveredTagged = append(b.deliveredTagged, r.HasOption(message.RequestTag))
 		require.NoError(b.t, w.SetResponse(codes.Changed, message.TextPlain, nil))
 	})
 	respSize1, _ := w.Message().GetOptionUint32(message.Size1)
@@ -838,6 +841,14 @@ func TestBlockWiseReceiveBlock1ContinuationWithoutPath(t *testing.T) {
 	require.Equal(t, wantBlock1, *resp.block1)
 	require.Len(t, r.delivered, 1)
 	require.Len(t, r.delivered[0], 2*testBlock1Size)
+}
+
+func TestBlockWiseReceiveBlock1DeliversRequestWithoutRequestTag(t *testing.T) {
+	r := newBlock1Receiver(t, time.Minute)
+	r.requestTag = []byte("upload1")
+	require.Equal(t, codes.Continue, r.send(0, true).code)
+	require.Equal(t, codes.Changed, r.send(1, false).code)
+	require.Equal(t, []bool{false}, r.deliveredTagged)
 }
 
 func TestBlockWiseReceiveBlock1DoesNotSpliceAbandonedTransfer(t *testing.T) {
