@@ -750,6 +750,11 @@ func TestLimitParallelRequestsDoObserveRejectsTokenlessRequest(t *testing.T) {
 }
 
 func TestLimitParallelRequestsCanceledWaitingRequestKeepsEndpointLimit(t *testing.T) {
+	t.Run("Do", func(t *testing.T) { testCanceledWaitingRequestKeepsEndpointLimit(t, false) })
+	t.Run("DoObserve", func(t *testing.T) { testCanceledWaitingRequestKeepsEndpointLimit(t, true) })
+}
+
+func testCanceledWaitingRequestKeepsEndpointLimit(t *testing.T, observe bool) {
 	release := make(chan struct{})
 	var releaseOnce sync.Once
 	releaseAll := func() {
@@ -775,9 +780,20 @@ func TestLimitParallelRequestsCanceledWaitingRequestKeepsEndpointLimit(t *testin
 		activeMu.Unlock()
 		return nil, errors.New("request completed")
 	}
-	c := New(100, 1, do, func(*pool.Message, func(*pool.Message)) (Observation, error) {
-		return nil, errors.New("not implemented")
-	})
+	doObserve := func(req *pool.Message, _ func(*pool.Message)) (Observation, error) {
+		_, err := do(req)
+		return nil, err
+	}
+	c := New(100, 1, do, doObserve)
+	call := func(req *pool.Message) {
+		if observe {
+			_, _ = c.DoObserve(req, func(*pool.Message) {
+				// No notification is expected.
+			})
+			return
+		}
+		_, _ = c.Do(req)
+	}
 	first := newReq(context.Background(), t)
 	key := c.endpointKey(first.Options())
 	var wg sync.WaitGroup
@@ -793,13 +809,13 @@ func TestLimitParallelRequestsCanceledWaitingRequestKeepsEndpointLimit(t *testin
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			_, _ = c.Do(req)
+			call(req)
 		}()
 	}
 	queueLength := func() int {
 		length := 0
 		c.endpointQueues.LoadWithFunc(key, func(value *endpointQueue) *endpointQueue {
-			length = len(value.orderedRequest)
+			length = value.waiters.Len()
 			return value
 		})
 		return length
@@ -827,7 +843,7 @@ func TestLimitParallelRequestsCanceledWaitingRequestKeepsEndpointLimit(t *testin
 		go func() {
 			defer wg.Done()
 			defer close(done)
-			_, _ = c.Do(req)
+			call(req)
 		}()
 		wantQueueLength := len(cancelWaiters) + 1
 		require.Eventually(t, func() bool { return queueLength() == wantQueueLength }, time.Second, time.Millisecond)
@@ -860,5 +876,54 @@ func TestLimitParallelRequestsCanceledWaitingRequestKeepsEndpointLimit(t *testin
 	activeMu.Lock()
 	require.Equal(t, 1, maxActive)
 	activeMu.Unlock()
+	require.Zero(t, c.endpointQueues.Length())
+}
+
+func TestLimitParallelRequestsCanceledRequestReleasesGrantedSlot(t *testing.T) {
+	c := New(0, 1, (&mockClient{}).do, (&mockClient{}).doObserve)
+	key := c.endpointKey(newReq(context.Background(), t).Options())
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	for range 100 {
+		// The slot is free, so it is granted at once; the canceled context may
+		// still win the select, and then the slot must be released.
+		if err := c.acquireEndpoint(ctx, key); err == nil {
+			c.releaseEndpoint(key)
+		} else {
+			require.ErrorIs(t, err, context.Canceled)
+		}
+		require.Zero(t, c.endpointQueues.Length())
+	}
+}
+
+func TestLimitParallelRequestsCanceledWaitersStress(t *testing.T) {
+	const endpointLimit = 2
+	var active, maxActive atomic.Int32
+	do := func(*pool.Message) (*pool.Message, error) {
+		n := active.Add(1)
+		for {
+			m := maxActive.Load()
+			if n <= m || maxActive.CompareAndSwap(m, n) {
+				break
+			}
+		}
+		time.Sleep(100 * time.Microsecond)
+		active.Add(-1)
+		return nil, errors.New("request completed")
+	}
+	c := New(0, endpointLimit, do, (&mockClient{}).doObserve)
+	var wg sync.WaitGroup
+	for i := range 500 {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Duration(i%7)*100*time.Microsecond)
+		req := newReq(ctx, t)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer cancel()
+			_, _ = c.Do(req)
+		}()
+	}
+	wg.Wait()
+	require.LessOrEqual(t, maxActive.Load(), int32(endpointLimit))
 	require.Zero(t, c.endpointQueues.Length())
 }
