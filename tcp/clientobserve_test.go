@@ -430,7 +430,7 @@ func TestConnObserveDeregistersAfterContextCancel(t *testing.T) {
 			deregistered <- token
 		}
 		errS := w.SetResponse(codes.Content, message.TextPlain, bytes.NewReader([]byte("state")))
-		require.NoError(t, errS)
+		assert.NoError(t, errS)
 	}))
 	defer s.Stop()
 	wg.Add(1)

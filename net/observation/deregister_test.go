@@ -1,6 +1,7 @@
 package observation
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"testing"
@@ -10,6 +11,7 @@ import (
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
+	pkgErrors "github.com/plgd-dev/go-coap/v3/pkg/errors"
 	"github.com/stretchr/testify/require"
 )
 
@@ -18,6 +20,7 @@ type deregisterClient struct {
 	ctx      context.Context
 	writeErr error
 	written  chan struct{}
+	onWrite  func()
 }
 
 func (c *deregisterClient) Context() context.Context { return c.ctx }
@@ -25,6 +28,9 @@ func (c *deregisterClient) Context() context.Context { return c.ctx }
 func (c *deregisterClient) WriteMessage(*pool.Message) error {
 	if c.written != nil {
 		close(c.written)
+	}
+	if c.onWrite != nil {
+		c.onWrite()
 	}
 	return c.writeErr
 }
@@ -92,8 +98,73 @@ func TestNewObservationDeregistersWhenRequestContextEnds(t *testing.T) {
 	require.ErrorIs(t, err, context.Canceled)
 	require.Nil(t, o)
 	requireDeregistered(t, sent)
-	_, ok := handler.GetObservation(message.Token("observe").Hash())
-	require.False(t, ok)
+	require.Eventually(t, func() bool {
+		_, ok := handler.GetObservation(message.Token("observe").Hash())
+		return !ok
+	}, time.Second*5, time.Millisecond*10)
+}
+
+func TestNewObservationKeepsTheTokenUntilDeregistered(t *testing.T) {
+	cc := &deregisterClient{ctx: context.Background(), writeErr: context.DeadlineExceeded}
+	started := make(chan struct{})
+	release := make(chan struct{})
+	handler := NewHandler(cc, nil, func(req *pool.Message) (*pool.Message, error) {
+		close(started)
+		<-release
+		resp := pool.NewMessage(req.Context())
+		resp.SetCode(codes.Content)
+		resp.SetToken(req.Token())
+		return resp, nil
+	})
+
+	_, err := handler.NewObservation(newObserveRequest(context.Background(), t), func(*pool.Message) {})
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	<-started
+	// While the deregistration is pending, a registration with its token would
+	// take its response, or be ended by it at the server.
+	_, err = handler.NewObservation(newObserveRequest(context.Background(), t), func(*pool.Message) {})
+	require.ErrorIs(t, err, pkgErrors.ErrKeyAlreadyExists)
+	close(release)
+	require.Eventually(t, func() bool {
+		_, ok := handler.GetObservation(message.Token("observe").Hash())
+		return !ok
+	}, time.Second*5, time.Millisecond*10)
+}
+
+func TestNewObservationDeregistersWithTheRegistrationAsMade(t *testing.T) {
+	cc := &deregisterClient{ctx: context.Background(), writeErr: context.DeadlineExceeded}
+	type deregistration struct {
+		code    codes.Code
+		observe uint32
+		hasSize bool
+		payload string
+	}
+	sent := make(chan deregistration, 1)
+	handler := NewHandler(cc, nil, func(req *pool.Message) (*pool.Message, error) {
+		observe, _ := req.Observe()
+		payload, _ := req.ReadBody()
+		sent <- deregistration{code: req.Code(), observe: observe, hasSize: req.HasOption(message.Size2), payload: string(payload)}
+		resp := pool.NewMessage(req.Context())
+		resp.SetCode(codes.Content)
+		resp.SetToken(req.Token())
+		return resp, nil
+	})
+	req := newObserveRequest(context.Background(), t)
+	req.SetCode(codes.FETCH)
+	req.SetContentFormat(message.AppJSON)
+	req.SetBody(bytes.NewReader([]byte(`{"q":1}`)))
+
+	_, err := handler.NewObservationWithPrepare(req, func(req *pool.Message) error {
+		req.SetOptionUint32(message.Size2, 0)
+		return nil
+	}, func(*pool.Message) {})
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	select {
+	case got := <-sent:
+		require.Equal(t, deregistration{code: codes.FETCH, observe: 1, payload: `{"q":1}`}, got)
+	case <-time.After(time.Second * 5):
+		require.Fail(t, "deregistration was not sent")
+	}
 }
 
 func TestNewObservationDeregistersAfterWriteMayHaveBeenSent(t *testing.T) {
@@ -130,15 +201,49 @@ func TestNewObservationDoesNotDeregisterOnClosedConnection(t *testing.T) {
 	requireNotDeregistered(t, sent)
 }
 
+func refuseRegistration(handler *Handler[*deregisterClient]) {
+	resp := pool.NewMessage(context.Background())
+	resp.SetCode(codes.NotFound)
+	resp.SetToken(message.Token("observe"))
+	handler.HandleNotification(resp)
+}
+
+func TestNewObservationDoesNotDeregisterRefusalRacingCancellation(t *testing.T) {
+	// The refusal and the end of the request context are both ready when the
+	// wait for the first response starts, so either can end it.
+	sents := make([]<-chan deregisterRequest, 0, 32)
+	for range cap(sents) {
+		cc := &deregisterClient{ctx: context.Background()}
+		handler, sent := newDeregisterHandler(cc)
+		sents = append(sents, sent)
+		ctx, cancel := context.WithCancel(context.Background())
+		cc.onWrite = func() {
+			refuseRegistration(handler)
+			cancel()
+		}
+
+		o, err := handler.NewObservation(newObserveRequest(ctx, t), func(*pool.Message) {})
+		require.Error(t, err)
+		require.Nil(t, o)
+		cancel()
+	}
+	// A deregistration is sent from its own goroutine.
+	time.Sleep(time.Millisecond * 100)
+	for _, sent := range sents {
+		select {
+		case req := <-sent:
+			require.Failf(t, "unexpected deregistration", "%+v", req)
+		default:
+		}
+	}
+}
+
 func TestNewObservationDoesNotDeregisterRefusedRegistration(t *testing.T) {
 	cc := &deregisterClient{ctx: context.Background(), written: make(chan struct{})}
 	handler, sent := newDeregisterHandler(cc)
 	go func() {
 		<-cc.written
-		resp := pool.NewMessage(context.Background())
-		resp.SetCode(codes.NotFound)
-		resp.SetToken(message.Token("observe"))
-		handler.HandleNotification(resp)
+		refuseRegistration(handler)
 	}()
 
 	o, err := handler.NewObservation(newObserveRequest(context.Background(), t), func(*pool.Message) {})

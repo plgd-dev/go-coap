@@ -21,6 +21,10 @@ import (
 	"github.com/plgd-dev/go-coap/v3/pkg/sync/atomic"
 )
 
+// deregisterTimeout bounds a deregistration that NewObservation sends after it
+// gave up on a registration. It is shorter than MAX_TRANSMIT_WAIT (RFC 7252
+// section 4.8.2): such a deregistration is best effort, and it holds a request
+// slot of the connection while it waits.
 const deregisterTimeout = 30 * time.Second
 
 type DoFunc = func(req *pool.Message) (*pool.Message, error)
@@ -282,10 +286,21 @@ func (h *Handler[C]) sendRegistration(req *pool.Message, o *Observation[C], resp
 		return respObservationMessage{}, err
 	}
 	resp, err := waitForInitialResponse(req.Context(), h.cc.Context(), respObservationChan)
-	if err != nil {
+	if err != nil && !refusalArrived(respObservationChan) {
 		o.deregister()
 	}
 	return resp, err
+}
+
+// refusalArrived reports whether the server already refused the registration
+// when the wait for its first response ended: then there is nothing to end.
+func refusalArrived(respObservationChan <-chan respObservationMessage) bool {
+	select {
+	case resp := <-respObservationChan:
+		return resp.notSupported || (resp.code != codes.Content && resp.code != codes.Valid)
+	default:
+		return false
+	}
 }
 
 func waitForInitialResponse(requestContext, connectionContext context.Context, respObservationChan <-chan respObservationMessage) (respObservationMessage, error) {
@@ -489,14 +504,25 @@ func (o *Observation[C]) etag() []byte {
 
 // deregister ends a registration that NewObservation gave up on at the
 // server, with the request Cancel sends. Nothing is sent once the connection
-// is closed.
+// is closed or the observation has already ended, for example because the
+// server refused it. The token stays reserved until the deregistration ends,
+// so a new registration with the same token can neither take its response nor
+// be ended by it.
 func (o *Observation[C]) deregister() {
-	o.cleanUp()
+	if !o.active.CompareAndSwap(true, false) {
+		return
+	}
 	cc := o.client()
+	if client, supports := any(cc).(interface{ CancelObservation(message.Token) }); supports {
+		client.CancelObservation(o.req.Token)
+	}
+	key := o.req.Token.Hash()
 	if cc.Context().Err() != nil {
+		o.observationHandler.removeObservation(key, o)
 		return
 	}
 	go func() {
+		defer o.observationHandler.removeObservation(key, o)
 		ctx, cancel := context.WithTimeout(cc.Context(), deregisterTimeout)
 		defer cancel()
 		req := cc.AcquireMessage(ctx)
