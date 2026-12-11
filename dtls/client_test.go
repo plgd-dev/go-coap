@@ -79,7 +79,7 @@ func TestConnGet(t *testing.T) {
 
 	dtlsCfg := &piondtls.Config{
 		PSK: func(hint []byte) ([]byte, error) {
-			fmt.Printf("Hint: %s \n", hint)
+			fmt.Printf("Hint: %q\n", hint)
 			return []byte{0xAB, 0xC1, 0x23}, nil
 		},
 		PSKIdentityHint: []byte("Pion DTLS Server"),
@@ -154,7 +154,7 @@ func TestConnGet(t *testing.T) {
 func TestConnGetSeparateMessage(t *testing.T) {
 	dtlsCfg := &piondtls.Config{
 		PSK: func(hint []byte) ([]byte, error) {
-			fmt.Printf("Hint: %s \n", hint)
+			fmt.Printf("Hint: %q\n", hint)
 			return []byte{0xAB, 0xC1, 0x23}, nil
 		},
 		PSKIdentityHint: []byte("Pion DTLS Server"),
@@ -286,7 +286,7 @@ func TestConnPost(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			dtlsCfg := &piondtls.Config{
 				PSK: func(hint []byte) ([]byte, error) {
-					fmt.Printf("Hint: %s \n", hint)
+					fmt.Printf("Hint: %q\n", hint)
 					return []byte{0xAB, 0xC1, 0x23}, nil
 				},
 				PSKIdentityHint: []byte("Pion DTLS Server"),
@@ -420,7 +420,7 @@ func TestConnPut(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			dtlsCfg := &piondtls.Config{
 				PSK: func(hint []byte) ([]byte, error) {
-					fmt.Printf("Hint: %s \n", hint)
+					fmt.Printf("Hint: %q\n", hint)
 					return []byte{0xAB, 0xC1, 0x23}, nil
 				},
 				PSKIdentityHint: []byte("Pion DTLS Server"),
@@ -545,7 +545,7 @@ func TestConnDelete(t *testing.T) {
 
 	dtlsCfg := &piondtls.Config{
 		PSK: func(hint []byte) ([]byte, error) {
-			fmt.Printf("Hint: %s \n", hint)
+			fmt.Printf("Hint: %q\n", hint)
 			return []byte{0xAB, 0xC1, 0x23}, nil
 		},
 		PSKIdentityHint: []byte("Pion DTLS Server"),
@@ -621,7 +621,7 @@ func TestConnDelete(t *testing.T) {
 func TestConnPing(t *testing.T) {
 	dtlsCfg := &piondtls.Config{
 		PSK: func(hint []byte) ([]byte, error) {
-			fmt.Printf("Hint: %s \n", hint)
+			fmt.Printf("Hint: %q\n", hint)
 			return []byte{0xAB, 0xC1, 0x23}, nil
 		},
 		PSKIdentityHint: []byte("Pion DTLS Server"),
@@ -842,7 +842,7 @@ func TestConnGetWithOptions(t *testing.T) {
 	}
 
 	pskCallback := func(hint []byte) ([]byte, error) {
-		fmt.Printf("Hint: %s \n", hint)
+		fmt.Printf("Hint: %q\n", hint)
 		return []byte{0xAB, 0xC1, 0x23}, nil
 	}
 	serverOpts := coapNet.NewDTLSServerOptions(

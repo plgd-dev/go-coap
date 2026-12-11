@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"strings"
 	"testing"
 
 	"github.com/plgd-dev/go-coap/v3/message"
@@ -163,6 +164,28 @@ func TestForwarderRejectsInvalidDiagnosticConfiguration(t *testing.T) {
 }
 
 func TestForwarderRejectsDisallowedTargetBeforeDial(t *testing.T) {
+	err := forwardToDisallowedTarget(t, "coap://blocked.example/resource")
+	if !errors.Is(err, ErrTargetNotAllowed) {
+		t.Fatalf("Forward error = %v", err)
+	}
+}
+
+func TestForwarderErrorEscapesTheTargetHost(t *testing.T) {
+	// url.Parse accepts percent-encoded bytes above 0x7f in the host, such as
+	// a line separator; errors quote it, as they are reported to OnError.
+	err := forwardToDisallowedTarget(t, "coap://a%E2%80%A8b")
+	if !errors.Is(err, ErrTargetNotAllowed) {
+		t.Fatalf("Forward error = %v", err)
+	}
+	if !strings.Contains(err.Error(), `\u2028`) || strings.ContainsRune(err.Error(), '\u2028') {
+		t.Fatalf("Forward error = %q, want the host escaped", err.Error())
+	}
+}
+
+// forwardToDisallowedTarget forwards an OSCORE request to proxyURI, which the
+// forwarder does not allow, and checks that the origin is not dialed.
+func forwardToDisallowedTarget(t *testing.T, proxyURI string) error {
+	t.Helper()
 	secret := []byte("0123456789abcdef")
 	clientContext, err := oscore.NewContext(oscore.ContextConfig{
 		UnsafeVolatileSenderSequence: true,
@@ -178,7 +201,7 @@ func TestForwarderRejectsDisallowedTargetBeforeDial(t *testing.T) {
 		Code: codes.GET,
 		Options: message.Options{{
 			ID:    message.ProxyURI,
-			Value: []byte("coap://blocked.example/resource"),
+			Value: []byte(proxyURI),
 		}},
 	})
 	if err != nil {
@@ -190,12 +213,10 @@ func TestForwarderRejectsDisallowedTargetBeforeDial(t *testing.T) {
 		AllowTarget:  func(context.Context, oscore.ProxyTarget) bool { return false },
 	}
 	_, err = forwarder.Forward(context.Background(), request)
-	if !errors.Is(err, ErrTargetNotAllowed) {
-		t.Fatalf("Forward error = %v", err)
-	}
 	if origin.called {
 		t.Fatal("round trip attempted for a denied target")
 	}
+	return err
 }
 
 func TestForwarderMapsInvalidOriginResponseToBadGateway(t *testing.T) {

@@ -54,7 +54,7 @@ func handleOnNewConn(cc *udpClient.Conn) {
 	cc.SetContextValue("clientId", clientID)
 	cc.AddOnClose(func() {
 		clientID := state.IdentityHint
-		log.Printf("closed connection clientId: %s", clientID)
+		log.Printf("closed connection clientId: %q", clientID)
 	})
 }
 
@@ -89,7 +89,7 @@ func main() {
 		// serve a udp dtls server on :5688
 		log.Fatal(coap.ListenAndServeDTLSWithOptions("udp", ":5688", coapNet.NewDTLSServerOptions(
 			piondtls.WithPSK(func(hint []byte) ([]byte, error) {
-				fmt.Printf("Client's hint: %s \n", hint)
+				fmt.Printf("Client's hint: %q\n", hint)
 				return []byte{0xAB, 0xC1, 0x23}, nil
 			}),
 			piondtls.WithPSKIdentityHint([]byte("Pion DTLS Client")),
