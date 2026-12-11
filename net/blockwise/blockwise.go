@@ -840,9 +840,13 @@ func exchangeKeyForIdentity(code codes.Code, exchangeKey uint64, identity blockP
 // which a client may add only to a query sent in blocks (RFC 9175 section
 // 3.4) and not repeat in the continuations, sent without a body. Accepting
 // such an untagged continuation of a registration with a Request-Tag is a
-// deliberate exception to RFC 9175 section 3.4, kept for those clients. A
-// continuation that does carry a Request-Tag selects only the transfers of
-// the registration with the same Request-Tag: see block2Lookup.requestTag.
+// known, deliberate deviation from RFC 9175 section 3.4, kept for those
+// clients: it is taken only when no transfer of a registration without a
+// Request-Tag matches, and only when one transfer of a tagged registration
+// does, so an untagged continuation whose own transfer is gone may still be
+// served the only tagged one. A continuation that does carry a Request-Tag
+// selects only the transfers of the registration with the same Request-Tag:
+// see requestTagScope.
 func getFetchObservationMatchingKey(code codes.Code, options message.Options, remoteAddr net.Addr) uint64 {
 	if options.HasOption(message.RequestTag) {
 		filtered := make(message.Options, 0, len(options))
@@ -1131,16 +1135,29 @@ type block2Lookup struct {
 	// continuation, so only its payload is checked again.
 	direct bool
 	// requestTag is the Request-Tag of a FETCH continuation, as requestTagOf
-	// returns it. When tagScoped is set, the continuation selects only the
-	// responses of a FETCH observation registered with that Request-Tag: a
-	// continuation without a payload, which repeats the Request-Tag of its
-	// registration, is told apart from those of the other FETCH observations
-	// of the resource, and never selects one registered with another
-	// Request-Tag or without one, which is another request (RFC 9175 section
-	// 3.3).
+	// returns it, and tagScope which responses of FETCH observations the
+	// continuation may select by it (see requestTagScope).
 	requestTag string
-	tagScoped  bool
+	tagScope   requestTagScope
 }
+
+// requestTagScope selects the responses of FETCH observations that a FETCH
+// continuation may continue by the Request-Tag of their registration. A
+// continuation without a payload, which repeats the Request-Tag of its
+// registration, is so told apart from those of the other FETCH observations
+// of the resource (RFC 9175 section 3.3).
+type requestTagScope uint8
+
+const (
+	// anyRequestTag selects them whatever their Request-Tag.
+	anyRequestTag requestTagScope = iota
+	// sameRequestTag selects only those registered with the Request-Tag of
+	// the continuation: never one registered with another Request-Tag or
+	// without one, which is another request.
+	sameRequestTag
+	// noRequestTag selects only those registered without a Request-Tag.
+	noRequestTag
+)
 
 func newBlock2Lookup(r *pool.Message, remoteAddr net.Addr, payload fetchPayload) *block2Lookup {
 	l := &block2Lookup{
@@ -1188,10 +1205,17 @@ func (l *block2Lookup) accepts(sending *sendingMessage) bool {
 // tag-scoped continuation. It reads only fields that do not change once the
 // transfer is stored.
 func (l *block2Lookup) acceptsRequestTag(sending *sendingMessage) bool {
-	if !l.tagScoped || !isFetchObservationResponse(sending) {
+	if !isFetchObservationResponse(sending) {
 		return true
 	}
-	return sending.requestTag == l.requestTag
+	switch l.tagScope {
+	case sameRequestTag:
+		return sending.requestTag == l.requestTag
+	case noRequestTag:
+		return sending.requestTag == ""
+	default:
+		return true
+	}
 }
 
 // matchesLocked reports whether the continuation selects sending, whose mutex
@@ -1278,9 +1302,23 @@ func (b *BlockWise[C]) resolveIndexedBlock2ExchangeKey(r *pool.Message, remoteAd
 	b.fetchNotificationsMutex.RLock()
 	defer b.fetchNotificationsMutex.RUnlock()
 	// A FETCH continuation with a Request-Tag selects only the responses of
-	// the observation registered with it.
-	lookup.tagScoped = lookup.isFetch && lookup.requestTag != ""
+	// the observation registered with it. One without a Request-Tag selects
+	// those of an observation registered without one and, only when there
+	// is none, those of one registered with a Request-Tag, as a client that
+	// added it only to the blocks of its query continues them. Two such
+	// candidates leave the continuation ambiguous.
+	switch {
+	case !lookup.isFetch:
+	case lookup.requestTag != "":
+		lookup.tagScope = sameRequestTag
+	default:
+		lookup.tagScope = noRequestTag
+	}
 	matchingKey, matching, matches := b.findBlock2Continuation(lookup)
+	if matches == 0 && lookup.tagScope == noRequestTag {
+		lookup.tagScope = anyRequestTag
+		matchingKey, matching, matches = b.findBlock2Continuation(lookup)
+	}
 	if matches > 1 {
 		if r.Code() == codes.GET {
 			return exchangeKey, nil, true, nil

@@ -21,7 +21,10 @@ import (
 // list of Request-Tag options is compared whole, and a continuation with a
 // Request-Tag never continues an observation registered with another list or
 // without one, which is another request: it gets 4.08 and leaves the
-// transfers as they were.
+// transfers as they were. A continuation without a Request-Tag continues an
+// observation registered without one first; it continues one registered with
+// a Request-Tag, as a client that added it only to the blocks of its query
+// does, only when no other observation of the resource matches it.
 func TestFetchNotificationContinuationSelectsItsObservationByRequestTag(t *testing.T) {
 	type registration struct {
 		token message.Token
@@ -75,6 +78,21 @@ func TestFetchNotificationContinuationSelectsItsObservationByRequestTag(t *testi
 			name:          "unknown tag beside an untagged and a tagged observation",
 			registrations: []registration{{message.Token{0x01}, "a", nil}, {message.Token{0x02}, "b", tags("t2")}},
 			continuation:  tags("t3"),
+			want:          -1,
+		},
+		{
+			name:          "untagged continuation beside a tagged observation",
+			registrations: []registration{{message.Token{0x01}, "a", tags("t1")}, {message.Token{0x02}, "b", nil}},
+			want:          1,
+		},
+		{
+			name:          "untagged continuation of the only tagged observation",
+			registrations: []registration{{message.Token{0x01}, "a", tags("t1")}},
+			want:          0,
+		},
+		{
+			name:          "untagged continuation of two tagged observations",
+			registrations: []registration{{message.Token{0x01}, "a", tags("t1")}, {message.Token{0x02}, "b", tags("t2")}},
 			want:          -1,
 		},
 		{

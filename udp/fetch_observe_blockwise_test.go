@@ -3,6 +3,7 @@ package udp_test
 import (
 	"bytes"
 	"context"
+	"net"
 	"sync"
 	"testing"
 	"time"
@@ -16,6 +17,7 @@ import (
 	"github.com/plgd-dev/go-coap/v3/options"
 	"github.com/plgd-dev/go-coap/v3/udp"
 	"github.com/plgd-dev/go-coap/v3/udp/client"
+	"github.com/plgd-dev/go-coap/v3/udp/coder"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -157,7 +159,7 @@ func TestFetchObserveNotificationsOfTwoQueriesReachTheirObservers(t *testing.T) 
 			}
 			cc := w.Conn()
 			token := append(message.Token(nil), r.Token()...)
-			notification := bytes.Repeat(query[:1], 40)
+			notification := bytes.Repeat(query, 40)
 			notifiers <- notifier{query: string(query), notify: func() {
 				msg := cc.AcquireMessage(cc.Context())
 				defer cc.ReleaseMessage(msg)
@@ -184,7 +186,8 @@ func TestFetchObserveNotificationsOfTwoQueriesReachTheirObservers(t *testing.T) 
 		wg.Wait()
 	}()
 
-	cc, err := udp.Dial(ld.LocalAddr().String(), options.WithBlockwise(true, blockwise.SZX16, 5*time.Second))
+	relay := newContinuationRelay(t, ld.LocalAddr().String())
+	cc, err := udp.Dial(relay.addr(), options.WithBlockwise(true, blockwise.SZX16, 5*time.Second))
 	require.NoError(t, err)
 	defer func() {
 		errC := cc.Close()
@@ -227,10 +230,14 @@ func TestFetchObserveNotificationsOfTwoQueriesReachTheirObservers(t *testing.T) 
 	for range 2 {
 		pending = append(pending, <-notifiers)
 	}
-	// Both notifications are in the server's cache before either is continued.
+	// Both notifications are in the server's cache before either is
+	// continued: the relay holds the continuations until both are written,
+	// and WriteMessage stores a notification before it sends its first block.
+	relay.hold()
 	for _, n := range pending {
 		n.notify()
 	}
+	relay.release()
 	for _, n := range pending {
 		select {
 		case body := <-bodies[n.query]:
@@ -239,4 +246,106 @@ func TestFetchObserveNotificationsOfTwoQueriesReachTheirObservers(t *testing.T) 
 			require.FailNowf(t, "no notification", "query %q", n.query)
 		}
 	}
+}
+
+// continuationRelay forwards datagrams between a client and a server. While
+// it holds, it keeps the Block2 continuations the client sends, requests for
+// a block other than the first, until release forwards them.
+type continuationRelay struct {
+	conn     net.PacketConn
+	upstream *net.UDPConn
+	mutex    sync.Mutex
+	client   net.Addr
+	holding  bool
+	held     [][]byte
+}
+
+func newContinuationRelay(t *testing.T, server string) *continuationRelay {
+	conn, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	serverAddr, err := net.ResolveUDPAddr("udp4", server)
+	require.NoError(t, err)
+	upstream, err := net.DialUDP("udp4", nil, serverAddr)
+	require.NoError(t, err)
+	r := &continuationRelay{conn: conn, upstream: upstream}
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		buf := make([]byte, 2048)
+		for {
+			n, from, errR := conn.ReadFrom(buf)
+			if errR != nil {
+				return
+			}
+			r.fromClient(from, bytes.Clone(buf[:n]))
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		buf := make([]byte, 2048)
+		for {
+			n, errR := upstream.Read(buf)
+			if errR != nil {
+				return
+			}
+			r.mutex.Lock()
+			client := r.client
+			r.mutex.Unlock()
+			if client != nil {
+				_, _ = conn.WriteTo(buf[:n], client)
+			}
+		}
+	}()
+	t.Cleanup(func() {
+		_ = conn.Close()
+		_ = upstream.Close()
+		wg.Wait()
+	})
+	return r
+}
+
+func (r *continuationRelay) addr() string {
+	return r.conn.LocalAddr().String()
+}
+
+func (r *continuationRelay) fromClient(from net.Addr, datagram []byte) {
+	r.mutex.Lock()
+	defer r.mutex.Unlock()
+	r.client = from
+	if r.holding && isBlock2ContinuationDatagram(datagram) {
+		r.held = append(r.held, datagram)
+		return
+	}
+	_, _ = r.upstream.Write(datagram)
+}
+
+func (r *continuationRelay) hold() {
+	r.mutex.Lock()
+	defer r.mutex.Unlock()
+	r.holding = true
+}
+
+// release forwards the held continuations and stops holding.
+func (r *continuationRelay) release() {
+	r.mutex.Lock()
+	defer r.mutex.Unlock()
+	r.holding = false
+	for _, datagram := range r.held {
+		_, _ = r.upstream.Write(datagram)
+	}
+	r.held = nil
+}
+
+func isBlock2ContinuationDatagram(datagram []byte) bool {
+	var msg message.Message
+	if _, err := coder.DefaultCoder.Decode(datagram, &msg); err != nil || msg.Code != codes.FETCH {
+		return false
+	}
+	block, err := msg.Options.GetUint32(message.Block2)
+	if err != nil {
+		return false
+	}
+	_, num, _, err := blockwise.DecodeBlockOption(block)
+	return err == nil && num > 0
 }
