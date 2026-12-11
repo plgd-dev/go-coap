@@ -659,31 +659,39 @@ func (b *Engine[C]) ReceiveQBlock2(req *pool.Message, szx SZX, exchange Exchange
 		if response == nil {
 			response, receiveErr = s.receive()
 		}
-		if receiveErr != nil {
-			if err := s.recover(receiveErr); err != nil {
-				return nil, err
-			}
-			continue
+		if result, done, err := s.handleReceived(response, receiveErr); done {
+			return result, err
 		}
-		if oscore.IsUnprotectedError(response.Context()) {
-			if result, done, err := s.unprotectedError(response); done {
-				return result, err
-			}
-			continue
-		}
-		if !response.HasOption(message.QBlock2) {
-			return s.unblocked(response)
-		}
-		complete, err := s.accept(response)
-		if err != nil {
-			b.cc.ReleaseMessage(response)
-			return nil, err
-		}
-		if complete {
-			return s.finish(response)
-		}
-		b.cc.ReleaseMessage(response)
 	}
+}
+
+// handleReceived handles the result of a wait for a response and reports
+// whether the transfer ends with the returned response or error.
+func (s *q2BodyReceiver[C]) handleReceived(response *pool.Message, receiveErr error) (*pool.Message, bool, error) {
+	if receiveErr != nil {
+		if err := s.recover(receiveErr); err != nil {
+			return nil, true, err
+		}
+		return nil, false, nil
+	}
+	if oscore.IsUnprotectedError(response.Context()) {
+		return s.unprotectedError(response)
+	}
+	if !response.HasOption(message.QBlock2) {
+		result, err := s.unblocked(response)
+		return result, true, err
+	}
+	complete, err := s.accept(response)
+	if err != nil {
+		s.b.cc.ReleaseMessage(response)
+		return nil, true, err
+	}
+	if complete {
+		result, err := s.finish(response)
+		return result, true, err
+	}
+	s.b.cc.ReleaseMessage(response)
+	return nil, false, nil
 }
 
 // unprotectedError handles an unprotected OSCORE error, which carries no
