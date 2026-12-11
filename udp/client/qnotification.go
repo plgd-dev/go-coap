@@ -14,10 +14,17 @@ const (
 	// notifications of a connection.
 	qNotificationNonLimit = 4096
 	// qNotificationConLimit bounds the records of confirmable notifications
-	// of a connection. A record of a confirmable notification lives only as
-	// long as its exchange, so the records are bounded by the confirmable
-	// notifications in flight (NSTART, RFC 7252 section 4.7) and this limit
-	// is reached only if something else is wrong.
+	// of a connection. These records sit outside the process budget
+	// (qBlockMetadataLimit): a record lives only as long as its exchange, and
+	// every live exchange already holds far more state than its record, a
+	// goroutine sending it or waiting for an NSTART slot (RFC 7252 section
+	// 4.7) and, once sent, a retransmission entry with a copy of the
+	// message. The exchanges are bounded per connection by its Q-Block2
+	// transfer slots, its asynchronous sends and the application's own
+	// writers, so the records are too. Charging them to the process budget
+	// would let a peer with many connections starve the confirmable
+	// notifications, and so the Reset-based cancellation, of every other
+	// connection. This limit is reached only if something else is wrong.
 	qNotificationConLimit = 4096
 	// qNotificationSweepInterval is how often the records are scanned for
 	// expired ones while there is room for more.
@@ -147,8 +154,12 @@ func (r *qNotificationRecords) sweep(now time.Time, full bool) {
 }
 
 // observeNewer reports whether the Observe value a is newer than b, by the
-// serial number arithmetic of RFC 7641 section 3.4 over 24-bit values.
+// serial number arithmetic of RFC 7641 section 3.4 over 24-bit values; the
+// Observe option holds at most 3 bytes (RFC 7641 section 2), so higher bits
+// are ignored.
 func observeNewer(a, b uint32) bool {
+	const mask = 1<<24 - 1
+	a, b = a&mask, b&mask
 	return (a > b && a-b < 1<<23) || (a < b && b-a > 1<<23)
 }
 
@@ -184,8 +195,8 @@ func (r *qNotificationRecords) reserve(confirmable bool, now time.Time) (bool, e
 		if r.conCount >= qNotificationConLimit {
 			return false, blockwise.ErrQBlockTooLarge
 		}
-		// A record of a confirmable notification is short-lived and bounded
-		// per connection, so it is kept even beyond the process budget.
+		// Counted in the process total but not limited by it; see
+		// qNotificationConLimit.
 		qBlockRetainedNotificationMIDs.Add(1)
 		r.conCount++
 		return true, nil

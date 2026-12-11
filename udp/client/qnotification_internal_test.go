@@ -320,6 +320,7 @@ func TestQBlockNotificationLateOlderBody(t *testing.T) {
 	}{
 		{name: "plain", older: 10, newer: 11},
 		{name: "wrapped", older: 1<<24 - 1, newer: 0},
+		{name: "bits above 24 ignored", older: 10, newer: 1<<24 | 11},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cc, _, msg := newQNotificationConn(t)

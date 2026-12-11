@@ -161,17 +161,22 @@ The record of a confirmable payload is always kept and lives as long as its
 exchange, however long the configured retransmissions take, rather than expiring
 by time: a Reset to a confirmable notification MUST remove the observer, so a
 confirmable notification that cannot be recorded (more than 4,096 in flight on a
-connection) is not sent. The records of non-confirmable payloads expire after
-EXCHANGE_LIFETIME and are bounded to 4,096 per connection and 262,144 per
-process, apart from the Q-Block exchange tokens; when a body with a new Observe
-value is sent, the records of the earlier bodies on that token are dropped
-(Observe values compare by the serial arithmetic of RFC 7641 section 3.4, so a
-late payload of an older body drops nothing). When no record can be kept for a
-non-confirmable payload, it is still sent, and a Reset to it does not cancel the
-Q-Block observation: RFC 7641 section 4.5 lets a server treat such a Reset as
-lost. The client can still deregister with Observe 1. Applications that want
-cancellation to be prompt should send some notifications as confirmable, at
-least one every 24 hours (RFC 7641 section 4.5).
+connection) is not sent. These records are not charged to the process budget of
+the non-confirmable ones: each belongs to a live exchange, which already holds
+far more state (the sending goroutine and the retransmission entry with a copy
+of the message), so they are bounded by the exchanges a connection can have, and
+a peer with many connections cannot starve the confirmable notifications of
+others. The records of non-confirmable payloads expire after EXCHANGE_LIFETIME
+and are bounded to 4,096 per connection and 262,144 per process, apart from the
+Q-Block exchange tokens; when a body with a new Observe value is sent, the
+records of the earlier bodies on that token are dropped (Observe values compare
+by the serial arithmetic of RFC 7641 section 3.4, so a late payload of an older
+body drops nothing). When no record can be kept for a non-confirmable payload,
+it is still sent, and a Reset to it does not cancel the Q-Block observation: RFC
+7641 section 4.5 lets a server treat such a Reset as lost. The client can still
+deregister with Observe 1. Applications that want cancellation to be prompt
+should send some notifications as confirmable, at least one every 24 hours (RFC
+7641 section 4.5).
 
 Block2 response transfers are scoped by the authenticated OSCORE identity, so
 requests from different identities can safely share an endpoint and token.
