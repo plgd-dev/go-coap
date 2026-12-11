@@ -1007,7 +1007,9 @@ func TestConnObserveRefusedReturnsNilObservation(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second*10)
 	defer cancel()
 	got, err := cc.Observe(ctx, testObservePath, func(*pool.Message) {})
-	require.Error(t, err)
+	// The refusal ends the registration, not the deadline.
+	require.ErrorContains(t, err, "unexpected return code")
+	require.NoError(t, ctx.Err())
 	// require.Nil also accepts a typed nil; compare the interface directly.
 	if got != nil {
 		t.Fatalf("expected nil Observation interface, got %#v", got)
