@@ -27,12 +27,17 @@ type asyncTestTransport struct {
 }
 
 func (c *asyncTestTransport) ScheduleQBlock(key string, deadline time.Time, run func() error) error {
+	_, err := c.ScheduleQBlockKept(key, deadline, run)
+	return err
+}
+
+func (c *asyncTestTransport) ScheduleQBlockKept(key string, deadline time.Time, run func() error) (bool, error) {
 	if c.scheduleHook != nil {
 		if err := c.scheduleHook(); err != nil {
-			return err
+			return false, err
 		}
 	}
-	return c.qTestTransport.ScheduleQBlock(key, deadline, run)
+	return c.qTestTransport.ScheduleQBlockKept(key, deadline, run)
 }
 
 func (c *asyncTestTransport) SendQBlockAsync(msg *pool.Message, done func(error)) error {
@@ -970,4 +975,25 @@ func TestQBlock2RecoveryJobForgetsOnlyItself(t *testing.T) {
 
 	engine.CheckExpirations(time.Now().Add(time.Hour))
 	require.NotContains(t, cc.jobs, jobKey, "retirement cancels the successor")
+}
+
+func TestQBlock2RecoveryJobKeptBySchedulerLeavesNoEntry(t *testing.T) {
+	cc, engine := newAsyncTestEngine(t)
+	key, transfer, _ := startAsyncTestTransfer(t, cc, engine, "body")
+	token := message.Token("recovery")
+	schedule := func(deadline time.Time) {
+		require.NoError(t, engine.scheduleQ2Set(context.Background(), &q2SetJob[*asyncTestTransport]{
+			transport: cc, key: key, token: token, szx: SZX16,
+			mode: message.Confirmable, nums: []int64{2}, recovery: true,
+		}, deadline))
+	}
+	jobKey := q2JobKey(key, token, []int64{2}, true)
+	schedule(time.Now().Add(time.Minute))
+	// The scheduler keeps the queued job; the later callback never runs.
+	schedule(time.Now().Add(2 * time.Minute))
+	runAsyncTestJob(t, cc, jobKey)
+
+	engine.q2SendMu.Lock()
+	defer engine.q2SendMu.Unlock()
+	require.Empty(t, transfer.recoveryJobs, "no entry is left for a job the scheduler did not keep")
 }
