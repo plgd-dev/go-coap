@@ -506,3 +506,29 @@ func TestObservationRegistrationResultMatchesCallbackDelivery(t *testing.T) {
 		require.Equal(t, int32(1), callbacks.Load())
 	}
 }
+
+// The registration response and the end of the request context are both
+// ready when register waits: whichever wins, the result matches the callback.
+// When the response decided the registration first, NewObservation reports it,
+// also if its wait ended with the context.
+func TestObservationRegistrationReportsAResponseThatWonTheRace(t *testing.T) {
+	for range 32 {
+		token := message.Token("racing")
+		cc := &registrationClient{}
+		handler := NewHandler[*registrationClient](cc, nil, nil)
+		ctx, cancel := context.WithCancel(context.Background())
+		cc.write = func(*pool.Message) error {
+			handler.HandleNotification(newRegistrationResponse(token, codes.Content, true))
+			cancel()
+			return nil
+		}
+		var callbacks atomic.Int32
+		o, err := handler.NewObservation(newRegistrationRequest(ctx, token), func(*pool.Message) {
+			callbacks.Add(1)
+		})
+		require.NoError(t, err)
+		require.NotNil(t, o)
+		require.Equal(t, int32(1), callbacks.Load())
+		cancel()
+	}
+}

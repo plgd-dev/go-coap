@@ -101,7 +101,9 @@ func (h *Handler[C]) HandleNotificationOrNext(w *responsewriter.ResponseWriter[C
 	return false
 }
 
-// HandleNotification delivers a complete notification only while its observation exists.
+// HandleNotification delivers a complete notification only while its
+// observation exists. A response to a registration that failed is matched to
+// its observation, and so not passed on, but it is not delivered.
 func (h *Handler[C]) HandleNotification(r *pool.Message) bool {
 	return h.handleNotification(r, nil, false)
 }
@@ -264,7 +266,7 @@ func (h *Handler[C]) newObservation(req *pool.Message, sent, registration messag
 	if err != nil {
 		return nil, err
 	}
-	if resp.code != codes.Content && resp.code != codes.Valid {
+	if !registrationAccepted(resp.code) {
 		if resp.unprotected {
 			// Anyone on the path could have sent it: the server may have
 			// registered the observation.
@@ -295,8 +297,9 @@ func (h *Handler[C]) sendRegistration(req *pool.Message, o *Observation[C], resp
 		}
 	}
 	if !o.registrationState.CompareAndSwap(registrationPending, registrationFailed) {
-		// The response arrived first: handle sends it right after it
-		// changes the state, and the channel has room for it.
+		// The response won: handle sends it right after it changes the
+		// state, and its callback may already have run, so the
+		// registration is reported as its response decided.
 		return <-respObservationChan, nil
 	}
 	var notSent *requestnotsent.Error
@@ -383,6 +386,10 @@ type respObservationMessage struct {
 	unprotected bool
 }
 
+// The state of an Observe registration. It leaves registrationPending once,
+// to the state decided by whichever comes first: the first response to the
+// registration (handle), or the end of the wait for it (sendRegistration). The
+// callback of the observation runs only in registrationSucceeded.
 const (
 	registrationPending int32 = iota
 	registrationSucceeded
