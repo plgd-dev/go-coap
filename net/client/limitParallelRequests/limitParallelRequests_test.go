@@ -797,6 +797,8 @@ func testCanceledWaitingRequestKeepsEndpointLimit(t *testing.T, observe bool) {
 	c := New(100, 1, client.do, client.doObserve)
 	call := func(req *pool.Message) {
 		if observe {
+			// An Observe registration needs a token.
+			req.SetToken(message.Token("observe"))
 			_, _ = c.DoObserve(req, func(*pool.Message) {
 				// No notification is expected.
 			})
