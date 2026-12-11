@@ -924,8 +924,10 @@ func TestLimitParallelRequestsDequeueKeepsGrantedWaiter(t *testing.T) {
 
 func TestLimitParallelRequestsCanceledWaitersStress(t *testing.T) {
 	const endpointLimit = 2
-	var active, maxActive atomic.Int32
+	var active, maxActive, completed atomic.Int32
+	errCompleted := errors.New("request completed")
 	do := func(*pool.Message) (*pool.Message, error) {
+		completed.Add(1)
 		n := active.Add(1)
 		for {
 			m := maxActive.Load()
@@ -935,10 +937,10 @@ func TestLimitParallelRequestsCanceledWaitersStress(t *testing.T) {
 		}
 		time.Sleep(100 * time.Microsecond)
 		active.Add(-1)
-		return nil, errors.New("request completed")
+		return nil, errCompleted
 	}
 	c := New(0, endpointLimit, do, (&mockClient{}).doObserve)
-	var canceled, completed atomic.Int32
+	var canceled, unexpected atomic.Int32
 	var wg sync.WaitGroup
 	for i := range 500 {
 		req := newReq(context.Background(), t)
@@ -950,10 +952,12 @@ func TestLimitParallelRequestsCanceledWaitersStress(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), time.Duration(i%7+1)*100*time.Microsecond)
 			defer cancel()
 			req.SetContext(ctx)
-			if _, err := c.Do(req); errors.Is(err, context.DeadlineExceeded) {
+			_, err := c.Do(req)
+			switch {
+			case errors.Is(err, context.DeadlineExceeded):
 				canceled.Add(1)
-			} else {
-				completed.Add(1)
+			case !errors.Is(err, errCompleted):
+				unexpected.Add(1)
 			}
 		}()
 	}
@@ -961,6 +965,7 @@ func TestLimitParallelRequestsCanceledWaitersStress(t *testing.T) {
 	// The test is only meaningful if some waiters were canceled.
 	require.Positive(t, canceled.Load())
 	require.Positive(t, completed.Load())
+	require.Zero(t, unexpected.Load())
 	require.LessOrEqual(t, maxActive.Load(), int32(endpointLimit))
 	require.Zero(t, c.endpointQueues.Length())
 }
