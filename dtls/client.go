@@ -165,6 +165,7 @@ func Client(conn *dtls.Conn, opts ...udp.Option) *udpClient.Conn {
 				},
 			)
 			bw.SetReceivingMessagesCacheMaxEntries(cfg.BlockwiseReceivingMessagesCacheMaxEntries)
+			bw.SetMaxReceiveBodySize(cfg.BlockwiseMaxReceiveBodySize)
 			return bw
 		}
 	}

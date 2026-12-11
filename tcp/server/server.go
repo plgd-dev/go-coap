@@ -214,6 +214,7 @@ func (s *Server) createConn(connection *coapNet.Conn, inactivityMonitor client.I
 				},
 			)
 			bw.SetReceivingMessagesCacheMaxEntries(s.cfg.BlockwiseReceivingMessagesCacheMaxEntries)
+			bw.SetMaxReceiveBodySize(s.cfg.BlockwiseMaxReceiveBodySize)
 			return bw
 		}
 	}

@@ -24,7 +24,7 @@ const (
 	MaxTrackedBlocks = 1 << 16
 	// DefaultMaxBodySize is the default maximum assembled Q-Block body size.
 	DefaultMaxBodySize   = 16 << 20
-	q1DefaultMaxBodySize = 16 << 20
+	q1DefaultMaxBodySize = DefaultMaxBodySize
 	q1MaxTrackedBlocks   = MaxTrackedBlocks
 )
 
