@@ -1,7 +1,6 @@
 package server
 
 import (
-	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -21,8 +20,6 @@ import (
 	"github.com/plgd-dev/go-coap/v3/udp/coder"
 )
 
-const maxQueuedDatagrams = 64
-
 type EventFunc = func()
 
 type Session struct {
@@ -41,6 +38,16 @@ type Session struct {
 
 	closeSocket  bool
 	writeTimeout time.Duration
+
+	// dropWhenQueueFull is set for server sessions: a datagram for a full
+	// received message queue is dropped, so that the connection is read, and
+	// DTLS records such as alerts are processed, while handlers are busy.
+	dropWhenQueueFull bool
+	// errors reports dropped datagrams, at most once a second (see
+	// reportQueueFull). Only Run uses it and the fields below.
+	errors            func(error)
+	queueFullDrops    int
+	queueFullReported time.Time
 }
 
 func NewSession(
@@ -70,6 +77,7 @@ func newSession(
 		mtu:            mtu,
 		done:           make(chan struct{}),
 		writeTimeout:   writeTimeout,
+		errors:         func(error) {},
 	}
 	s.ctx.Store(&ctx)
 	return s
@@ -164,21 +172,51 @@ func (s *Session) rejectMalformedConfirmable(malformedErr *client.MalformedMessa
 	_ = s.connection.WriteWithContext(ctx, rst)
 }
 
-func (s *Session) readDatagrams(queue chan<- []byte, readErr chan<- error) {
-	defer close(queue)
-	m := make([]byte, s.mtu)
-	for {
-		readLen, err := s.connection.ReadWithContext(s.Context(), m)
-		if err != nil {
-			readErr <- err
-			return
-		}
-		datagram := bytes.Clone(m[:readLen])
-		select {
-		case queue <- datagram:
-		default:
-		}
+// newServerSession creates the session of a connection accepted by a server: it
+// drops a datagram for a full received message queue, as the UDP server does,
+// and reports the drops to errorsFunc.
+func newServerSession(
+	ctx context.Context,
+	connection *coapNet.Conn,
+	maxMessageSize uint32,
+	mtu uint16,
+	writeTimeout time.Duration,
+	errorsFunc func(error),
+) *Session {
+	s := newSession(ctx, connection, maxMessageSize, mtu, true, writeTimeout)
+	s.dropWhenQueueFull = true
+	if errorsFunc != nil {
+		s.errors = errorsFunc
 	}
+	return s
+}
+
+// reportQueueFull reports datagrams dropped for a full received message queue
+// at most once a second, with how many were dropped, so that a flood of
+// dropped datagrams does not flood the error log.
+func (s *Session) reportQueueFull(err error) {
+	s.queueFullDrops++
+	now := time.Now()
+	if !s.queueFullReported.IsZero() && now.Sub(s.queueFullReported) < time.Second {
+		return
+	}
+	s.errors(fmt.Errorf("%v: dropping incoming messages (%d dropped since the last report): %w", s.RemoteAddr(), s.queueFullDrops, err))
+	s.queueFullDrops = 0
+	s.queueFullReported = now
+}
+
+func (s *Session) process(cc *client.Conn, datagram []byte) error {
+	if !s.dropWhenQueueFull {
+		return cc.Process(nil, datagram)
+	}
+	err := cc.ProcessNonBlocking(nil, datagram)
+	if errors.Is(err, client.ErrReceivedMessageQueueFull) {
+		// Like a datagram lost in the network (RFC 7252 section 4.2 and 4.3):
+		// the peer retransmits a confirmable message.
+		s.reportQueueFull(err)
+		return nil
+	}
+	return err
 }
 
 // Run reads and processes requests from a connection, until the connection is closed.
@@ -190,11 +228,15 @@ func (s *Session) Run(cc *client.Conn) (err error) {
 		}
 		s.shutdown(cc.StopReceivedMessageProcessing)
 	}()
-	queue := make(chan []byte, maxQueuedDatagrams)
-	readErr := make(chan error, 1)
-	go s.readDatagrams(queue, readErr)
-	for datagram := range queue {
-		err = cc.Process(nil, datagram)
+	m := make([]byte, s.mtu)
+	for {
+		readBuf := m
+		readLen, err := s.connection.ReadWithContext(s.Context(), readBuf)
+		if err != nil {
+			return fmt.Errorf("cannot read from connection: %w", err)
+		}
+		readBuf = readBuf[:readLen]
+		err = s.process(cc, readBuf)
 		if err != nil {
 			var malformedErr *client.MalformedMessageError
 			if !errors.As(err, &malformedErr) {
@@ -204,7 +246,6 @@ func (s *Session) Run(cc *client.Conn) (err error) {
 			s.rejectMalformedConfirmable(malformedErr)
 		}
 	}
-	return fmt.Errorf("cannot read from connection: %w", <-readErr)
 }
 
 // NetConn returns the underlying connection that is wrapped by s. The Conn returned is shared by all invocations of NetConn, so do not modify it.

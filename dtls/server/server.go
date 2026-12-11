@@ -222,6 +222,23 @@ func (s *Server) Stop() {
 	}
 }
 
+// receivedMessageQueueSize is the size of the received message queue of a
+// connection. A message for a full queue is dropped, so with Q-Block enabled
+// the queue keeps room for twice MAX_PAYLOADS messages, as on the UDP server:
+// a burst of payloads (RFC 9177 section 7.2) then fits while the previous one
+// is processed.
+func (s *Server) receivedMessageQueueSize() int {
+	size := s.cfg.ReceivedMessageQueueSize
+	if s.cfg.QBlockwiseMode == blockwise.QBlockwiseDisabled {
+		return size
+	}
+	qConfig, err := s.cfg.QBlockwiseConfig.Resolve()
+	if err != nil {
+		return size
+	}
+	return max(size, int(2*qConfig.MaxPayloads))
+}
+
 func (s *Server) createConn(connection *coapNet.Conn, inactivityMonitor udpClient.InactivityMonitor, requestMonitor udpClient.RequestMonitorFunc) *udpClient.Conn {
 	createBlockWise := func(*udpClient.Conn) *blockwise.BlockWise[*udpClient.Conn] {
 		return nil
@@ -242,13 +259,13 @@ func (s *Server) createConn(connection *coapNet.Conn, inactivityMonitor udpClien
 			return bw
 		}
 	}
-	session := newSession(
+	session := newServerSession(
 		s.ctx,
 		connection,
 		s.cfg.MaxMessageSize,
 		s.cfg.MTU,
-		true,
 		s.cfg.WriteTimeout,
+		s.cfg.Errors,
 	)
 	cfg := udpClient.DefaultConfig
 	cfg.TransmissionNStart = s.cfg.TransmissionNStart
@@ -272,7 +289,7 @@ func (s *Server) createConn(connection *coapNet.Conn, inactivityMonitor udpClien
 	cfg.OSCOREErrorResponses = s.cfg.OSCOREErrorResponses
 	cfg.OSCOREOuterBlockwise = s.cfg.OSCOREOuterBlockwise
 	cfg.OSCOREOuterBlockwiseMaxReassembledPayloadSize = s.cfg.OSCOREOuterBlockwiseMaxReassembledPayloadSize
-	cfg.ReceivedMessageQueueSize = s.cfg.ReceivedMessageQueueSize
+	cfg.ReceivedMessageQueueSize = s.receivedMessageQueueSize()
 	cfg.ProcessReceivedMessage = s.cfg.ProcessReceivedMessage
 
 	cc := udpClient.NewConnWithOpts(

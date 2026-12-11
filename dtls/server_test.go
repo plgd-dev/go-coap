@@ -5,16 +5,19 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"fmt"
 	"io"
 	"math/big"
 	"net"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	piondtls "github.com/pion/dtls/v3"
 	"github.com/plgd-dev/go-coap/v3/dtls"
+	dtlsServer "github.com/plgd-dev/go-coap/v3/dtls/server"
 	"github.com/plgd-dev/go-coap/v3/examples/dtls/pki"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
@@ -603,46 +606,59 @@ func TestServerHandshakeTimeout(t *testing.T) {
 	}
 }
 
-// TestServerReadsConnectionWhileHandlerIsBusy verifies that a session keeps
-// reading its connection while the handler is slower than the peer, and drops
-// datagrams beyond its bounded queue.
-func TestServerReadsConnectionWhileHandlerIsBusy(t *testing.T) {
-	clientSide, serverSide := net.Pipe()
-	defer func() {
-		_ = clientSide.Close()
-	}()
+// blockedHandlerServer serves one net.Pipe connection with a handler that
+// blocks on every non-confirmable request until release is called.
+type blockedHandlerServer struct {
+	sd         *dtlsServer.Server
+	clientSide net.Conn
+	conn       chan *client.Conn
+	nonHandled atomic.Int32
+	conHandled chan struct{}
+	release    func()
+	serveDone  chan struct{}
+	readerDone chan struct{}
 
-	const requests = 1000
-	var handled atomic.Int32
-	release := make(chan struct{})
-	releaseHandler := sync.OnceFunc(func() { close(release) })
-	conHandled := make(chan struct{}, 1)
-	sd := dtls.NewServer(options.WithHandlerFunc(func(_ *responsewriter.ResponseWriter[*client.Conn], r *pool.Message) {
-		handled.Add(1)
-		<-release
-		if r.Type() == message.Confirmable {
-			select {
-			case conHandled <- struct{}{}:
-			default:
+	errorsMutex sync.Mutex
+	errors      []error
+}
+
+func newBlockedHandlerServer(t *testing.T, opts ...dtlsServer.Option) *blockedHandlerServer {
+	clientSide, serverSide := net.Pipe()
+	releaseCh := make(chan struct{})
+	b := &blockedHandlerServer{
+		clientSide: clientSide,
+		conn:       make(chan *client.Conn, 1),
+		conHandled: make(chan struct{}, 1),
+		release:    sync.OnceFunc(func() { close(releaseCh) }),
+		serveDone:  make(chan struct{}),
+		readerDone: make(chan struct{}),
+	}
+	opts = append([]dtlsServer.Option{
+		options.WithHandlerFunc(func(_ *responsewriter.ResponseWriter[*client.Conn], r *pool.Message) {
+			if r.Type() == message.Confirmable {
+				select {
+				case b.conHandled <- struct{}{}:
+				default:
+				}
+				return
 			}
-		}
-	}))
-	var serverWg sync.WaitGroup
-	responseReaderDone := make(chan struct{})
-	defer func() {
-		releaseHandler()
-		sd.Stop()
-		serverWg.Wait()
-		<-responseReaderDone
-	}()
-	serverWg.Add(1)
+			b.nonHandled.Add(1)
+			<-releaseCh
+		}),
+		options.WithErrors(func(err error) {
+			b.errorsMutex.Lock()
+			defer b.errorsMutex.Unlock()
+			b.errors = append(b.errors, err)
+		}),
+		options.WithOnNewConn(func(cc *client.Conn) { b.conn <- cc }),
+	}, opts...)
+	b.sd = dtls.NewServer(opts...)
 	go func() {
-		defer serverWg.Done()
-		errS := sd.Serve(newSingleConnListener(serverSide))
-		assert.NoError(t, errS)
+		defer close(b.serveDone)
+		assert.NoError(t, b.sd.Serve(newSingleConnListener(serverSide)))
 	}()
 	go func() {
-		defer close(responseReaderDone)
+		defer close(b.readerDone)
 		buf := make([]byte, 1500)
 		for {
 			if _, err := clientSide.Read(buf); err != nil {
@@ -650,27 +666,126 @@ func TestServerReadsConnectionWhileHandlerIsBusy(t *testing.T) {
 			}
 		}
 	}()
+	t.Cleanup(func() {
+		b.release()
+		b.sd.Stop()
+		_ = clientSide.Close()
+		<-b.serveDone
+		<-b.readerDone
+	})
+	return b
+}
 
-	require.NoError(t, clientSide.SetWriteDeadline(time.Now().Add(Timeout)))
-	for mid := range requests {
-		_, err := clientSide.Write([]byte{0x50, 0x01, byte(mid >> 8), byte(mid)})
+// writeNonConfirmable writes count non-confirmable requests and fails if the
+// server stops reading them.
+func (b *blockedHandlerServer) writeNonConfirmable(t *testing.T, count int) {
+	require.NoError(t, b.clientSide.SetWriteDeadline(time.Now().Add(Timeout)))
+	for mid := range count {
+		_, err := b.clientSide.Write([]byte{0x50, 0x01, byte(mid >> 8), byte(mid)})
 		require.NoError(t, err, "request %v was not read", mid)
 	}
-	require.NoError(t, clientSide.SetWriteDeadline(time.Time{}))
-	releaseHandler()
+	require.NoError(t, b.clientSide.SetWriteDeadline(time.Time{}))
+}
+
+func (b *blockedHandlerServer) hasError(target error) bool {
+	b.errorsMutex.Lock()
+	defer b.errorsMutex.Unlock()
+	for _, err := range b.errors {
+		if errors.Is(err, target) {
+			return true
+		}
+	}
+	return false
+}
+
+// TestServerReadsConnectionWhileHandlerIsBusy verifies that a session keeps
+// reading its connection while the handler is slower than the peer, drops
+// datagrams beyond its received message queue and reports the drops.
+func TestServerReadsConnectionWhileHandlerIsBusy(t *testing.T) {
+	const queueSize = 4
+	b := newBlockedHandlerServer(t, options.WithReceivedMessageQueueSize(queueSize))
+	b.writeNonConfirmable(t, 1000)
+	require.True(t, b.hasError(client.ErrReceivedMessageQueueFull), "dropped datagrams are reported")
+	b.release()
 
 	require.Eventually(t, func() bool {
-		if _, err := clientSide.Write([]byte{0x40, 0x01, 0xff, 0xff}); err != nil {
+		if _, err := b.clientSide.Write([]byte{0x40, 0x01, 0xff, 0xff}); err != nil {
 			return false
 		}
 		select {
-		case <-conHandled:
+		case <-b.conHandled:
 			return true
 		case <-time.After(50 * time.Millisecond):
 			return false
 		}
 	}, Timeout, time.Millisecond)
-	require.Less(t, handled.Load(), int32(requests/2))
+	// The request being handled when the queue filled up, and the queued ones.
+	handled := b.nonHandled.Load()
+	require.GreaterOrEqual(t, handled, int32(queueSize))
+	require.LessOrEqual(t, handled, int32(queueSize+1))
+}
+
+// TestServerStopWhileHandlerIsBlocked verifies that once the server is stopped
+// while a handler is blocked, the session dispatches none of the queued
+// requests, closes the connection and lets Serve return once the handler does.
+func TestServerStopWhileHandlerIsBlocked(t *testing.T) {
+	const queueSize = 4
+	b := newBlockedHandlerServer(t, options.WithReceivedMessageQueueSize(queueSize))
+	b.writeNonConfirmable(t, 100)
+	require.Eventually(t, func() bool { return b.nonHandled.Load() == 1 }, Timeout, time.Millisecond)
+	cc := <-b.conn
+
+	b.sd.Stop()
+	select {
+	case <-cc.Done():
+	case <-time.After(Timeout):
+		t.Fatal("connection shutdown did not start")
+	}
+	select {
+	case <-b.readerDone:
+	case <-time.After(Timeout):
+		t.Fatal("connection was not closed")
+	}
+	// Give the shutdown time to stop dispatching before the handler returns.
+	time.Sleep(50 * time.Millisecond)
+	b.release()
+	select {
+	case <-b.serveDone:
+	case <-time.After(Timeout):
+		t.Fatal("Serve did not return")
+	}
+	require.Equal(t, int32(1), b.nonHandled.Load(), "queued requests are not dispatched after stop")
+}
+
+// TestServerClosesConnectionOnProcessError verifies that an error other than
+// a malformed message ends the session and closes its connection.
+func TestServerClosesConnectionOnProcessError(t *testing.T) {
+	b := newBlockedHandlerServer(t, options.WithMaxMessageSize(16))
+	cc := <-b.conn
+	require.NoError(t, b.clientSide.SetWriteDeadline(time.Now().Add(Timeout)))
+	_, err := b.clientSide.Write(append([]byte{0x50, 0x01, 0x00, 0x01, 0xff}, make([]byte, 32)...))
+	require.NoError(t, err)
+	select {
+	case <-cc.Done():
+	case <-time.After(Timeout):
+		t.Fatal("session did not end")
+	}
+	select {
+	case <-b.readerDone:
+	case <-time.After(Timeout):
+		t.Fatal("connection was not closed")
+	}
+	require.Eventually(t, func() bool {
+		b.errorsMutex.Lock()
+		defer b.errorsMutex.Unlock()
+		for _, err := range b.errors {
+			if strings.Contains(err.Error(), "max message size") {
+				return true
+			}
+		}
+		return false
+	}, Timeout, time.Millisecond)
+	require.Zero(t, b.nonHandled.Load())
 }
 
 // TestServerCleanUpConnsWithOptions mirrors TestServerCleanUpConns but uses
