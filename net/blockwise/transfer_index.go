@@ -9,10 +9,10 @@ import (
 
 // transferIndex locates cached transfers by their continuation matching position.
 type transferIndex[P comparable, T comparable] struct {
-	cache     *cache.Cache[uint64, T]
+	cache     *cache.Cache[blockwiseKey, T]
 	mutex     sync.Mutex
-	entries   map[uint64]transferIndexEntry[P, T]
-	positions map[P]map[uint64]struct{}
+	entries   map[blockwiseKey]transferIndexEntry[P, T]
+	positions map[P]map[blockwiseKey]struct{}
 }
 
 type transferIndexEntry[P comparable, T comparable] struct {
@@ -20,15 +20,15 @@ type transferIndexEntry[P comparable, T comparable] struct {
 	transfer T
 }
 
-func newTransferIndex[P comparable, T comparable](c *cache.Cache[uint64, T]) *transferIndex[P, T] {
+func newTransferIndex[P comparable, T comparable](c *cache.Cache[blockwiseKey, T]) *transferIndex[P, T] {
 	return &transferIndex[P, T]{
 		cache:     c,
-		entries:   make(map[uint64]transferIndexEntry[P, T]),
-		positions: make(map[P]map[uint64]struct{}),
+		entries:   make(map[blockwiseKey]transferIndexEntry[P, T]),
+		positions: make(map[P]map[blockwiseKey]struct{}),
 	}
 }
 
-func (i *transferIndex[P, T]) insert(exchangeKey uint64, transfer T, position P) {
+func (i *transferIndex[P, T]) insert(exchangeKey blockwiseKey, transfer T, position P) {
 	i.mutex.Lock()
 	defer i.mutex.Unlock()
 	if stored, _ := i.lookup(exchangeKey, transfer); !stored {
@@ -38,7 +38,7 @@ func (i *transferIndex[P, T]) insert(exchangeKey uint64, transfer T, position P)
 	i.link(exchangeKey, transfer, position)
 }
 
-func (i *transferIndex[P, T]) move(exchangeKey uint64, transfer T, position P) {
+func (i *transferIndex[P, T]) move(exchangeKey blockwiseKey, transfer T, position P) {
 	i.mutex.Lock()
 	defer i.mutex.Unlock()
 	entry, ok := i.entries[exchangeKey]
@@ -53,7 +53,7 @@ func (i *transferIndex[P, T]) move(exchangeKey uint64, transfer T, position P) {
 	i.link(exchangeKey, transfer, position)
 }
 
-func (i *transferIndex[P, T]) remove(exchangeKey uint64, transfer T) {
+func (i *transferIndex[P, T]) remove(exchangeKey blockwiseKey, transfer T) {
 	i.mutex.Lock()
 	defer i.mutex.Unlock()
 	if entry, ok := i.entries[exchangeKey]; ok && entry.transfer == transfer {
@@ -64,19 +64,19 @@ func (i *transferIndex[P, T]) remove(exchangeKey uint64, transfer T) {
 // find looks up transfers indexed under any of positions, counting at most
 // two matches. Each transfer is indexed under one position, so none is
 // counted twice.
-func (i *transferIndex[P, T]) find(positions ...P) (uint64, int) {
-	matchingKey, _, matches := i.findAccepted(nil, positions...)
-	return matchingKey, matches
+func (i *transferIndex[P, T]) find(positions ...P) (blockwiseKey, int) {
+	foundKey, _, matches := i.findAccepted(nil, positions...)
+	return foundKey, matches
 }
 
 // findAccepted is find counting only the transfers that accept, if not nil,
 // reports true for, and also returns the transfer found under the returned
 // key. accept runs under the index mutex, so it must not take locks that are
 // held while the index is updated.
-func (i *transferIndex[P, T]) findAccepted(accept func(T) bool, positions ...P) (uint64, T, int) {
+func (i *transferIndex[P, T]) findAccepted(accept func(T) bool, positions ...P) (blockwiseKey, T, int) {
 	i.mutex.Lock()
 	defer i.mutex.Unlock()
-	var matchingKey uint64
+	var foundKey blockwiseKey
 	var matching T
 	matches := 0
 	for _, position := range positions {
@@ -85,7 +85,7 @@ func (i *transferIndex[P, T]) findAccepted(accept func(T) bool, positions ...P) 
 			continue
 		}
 		if matches == 0 {
-			matchingKey = key
+			foundKey = key
 			matching = i.entries[key].transfer
 		}
 		matches = min(matches+n, 2)
@@ -93,16 +93,16 @@ func (i *transferIndex[P, T]) findAccepted(accept func(T) bool, positions ...P) 
 			break
 		}
 	}
-	return matchingKey, matching, matches
+	return foundKey, matching, matches
 }
 
-func (i *transferIndex[P, T]) findWithCurrentPosition(position P, currentPosition func(T) P) (uint64, int) {
+func (i *transferIndex[P, T]) findWithCurrentPosition(position P, currentPosition func(T) P) (blockwiseKey, int) {
 	return i.findAcceptedWithCurrentPosition(position, currentPosition, nil)
 }
 
 // findAcceptedWithCurrentPosition is findWithCurrentPosition counting only
 // the transfers that accept, if not nil, reports true for.
-func (i *transferIndex[P, T]) findAcceptedWithCurrentPosition(position P, currentPosition func(T) P, accept func(T) bool) (uint64, int) {
+func (i *transferIndex[P, T]) findAcceptedWithCurrentPosition(position P, currentPosition func(T) P, accept func(T) bool) (blockwiseKey, int) {
 	i.mutex.Lock()
 	defer i.mutex.Unlock()
 	return i.findLocked(position, currentPosition, accept)
@@ -110,8 +110,8 @@ func (i *transferIndex[P, T]) findAcceptedWithCurrentPosition(position P, curren
 
 // findLocked is find for one position, counting only the transfers that
 // accept, if not nil, reports true for. The caller must hold i.mutex.
-func (i *transferIndex[P, T]) findLocked(position P, currentPosition func(T) P, accept func(T) bool) (uint64, int) {
-	var matchingKey uint64
+func (i *transferIndex[P, T]) findLocked(position P, currentPosition func(T) P, accept func(T) bool) (blockwiseKey, int) {
+	var foundKey blockwiseKey
 	matches := 0
 	for exchangeKey := range i.positions[position] {
 		if !i.refreshIndexed(exchangeKey, position, currentPosition) {
@@ -120,19 +120,19 @@ func (i *transferIndex[P, T]) findLocked(position P, currentPosition func(T) P, 
 		if accept != nil && !accept(i.entries[exchangeKey].transfer) {
 			continue
 		}
-		matchingKey = exchangeKey
+		foundKey = exchangeKey
 		matches++
 		if matches == 2 {
 			break
 		}
 	}
-	return matchingKey, matches
+	return foundKey, matches
 }
 
 // refreshIndexed reports whether exchangeKey, indexed under position, still matches it.
 // Stale entries are dropped and moved transfers are relinked under their current
 // position. The caller must hold i.mutex.
-func (i *transferIndex[P, T]) refreshIndexed(exchangeKey uint64, position P, currentPosition func(T) P) bool {
+func (i *transferIndex[P, T]) refreshIndexed(exchangeKey blockwiseKey, position P, currentPosition func(T) P) bool {
 	entry, ok := i.entries[exchangeKey]
 	if !ok {
 		keys := i.positions[position]
@@ -172,7 +172,7 @@ func (i *transferIndex[P, T]) length() int {
 
 // lookup reports whether the cache holds transfer under exchangeKey and, if
 // so, whether it has expired, from one read of the cache.
-func (i *transferIndex[P, T]) lookup(exchangeKey uint64, transfer T) (stored, expired bool) {
+func (i *transferIndex[P, T]) lookup(exchangeKey blockwiseKey, transfer T) (stored, expired bool) {
 	element, ok := i.cache.Map.Load(exchangeKey)
 	if !ok || element.Data() != transfer {
 		return false, false
@@ -180,17 +180,17 @@ func (i *transferIndex[P, T]) lookup(exchangeKey uint64, transfer T) (stored, ex
 	return true, element.IsExpired(time.Now())
 }
 
-func (i *transferIndex[P, T]) link(exchangeKey uint64, transfer T, position P) {
+func (i *transferIndex[P, T]) link(exchangeKey blockwiseKey, transfer T, position P) {
 	i.entries[exchangeKey] = transferIndexEntry[P, T]{position: position, transfer: transfer}
 	keys := i.positions[position]
 	if keys == nil {
-		keys = make(map[uint64]struct{})
+		keys = make(map[blockwiseKey]struct{})
 		i.positions[position] = keys
 	}
 	keys[exchangeKey] = struct{}{}
 }
 
-func (i *transferIndex[P, T]) unlink(exchangeKey uint64) {
+func (i *transferIndex[P, T]) unlink(exchangeKey blockwiseKey) {
 	entry, ok := i.entries[exchangeKey]
 	if !ok {
 		return

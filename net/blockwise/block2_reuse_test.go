@@ -408,7 +408,7 @@ func TestBlock2PlainFetchWithTokenOfObservationReachesHandler(t *testing.T) {
 
 			// Reusing the token ends the observation (RFC 7641 §4.1): its
 			// transfer is gone, and a continuation gets the new response.
-			r.bw.sendingMessagesCache.Range(func(_ uint64, element *cache.Element[*sendingMessage]) bool {
+			r.bw.sendingMessagesCache.Range(func(_ blockwiseKey, element *cache.Element[*sendingMessage]) bool {
 				require.False(t, element.Data().observation, "the observation transfer must be dropped")
 				return true
 			})

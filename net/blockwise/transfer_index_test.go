@@ -29,8 +29,8 @@ func TestBlock1TransferIndexTracksIdentityOffsetAndExpiration(t *testing.T) {
 	unprotectedKey := r.exchangeKey()
 	r.token = message.Token{2}
 	require.Equal(t, codes.Continue, r.sendPayloadWithPathAndOSCORE(0, true, make([]byte, testBlock1Size), "", true).code)
-	var protectedKey uint64
-	r.bw.receivingMessagesCache.Range(func(key uint64, element *cache.Element[*messageGuard]) bool {
+	var protectedKey blockwiseKey
+	r.bw.receivingMessagesCache.Range(func(key blockwiseKey, element *cache.Element[*messageGuard]) bool {
 		if element.Data().identity.protected {
 			protectedKey = key
 			return false
@@ -233,7 +233,7 @@ func TestBlock2ContinuationConfirmationKeepsOtherTransferIndexed(t *testing.T) {
 	// replaced by this one, must not unindex it.
 	found := r.bw.sendingMessagesCache.Load(key)
 	require.NotNil(t, found)
-	require.False(t, r.bw.confirmBlock2Continuation(key, found.Data(), &block2Lookup{requestKey: matchingKey + 1}))
+	require.False(t, r.bw.confirmBlock2Continuation(key, found.Data(), &block2Lookup{requestKey: testOtherKey(matchingKey)}))
 	_, matches = r.bw.block2Transfers.find(block2Position{matchingKey: matchingKey})
 	require.Equal(t, 1, matches)
 }
@@ -241,13 +241,13 @@ func TestBlock2ContinuationConfirmationKeepsOtherTransferIndexed(t *testing.T) {
 // An expired transfer that is still cached is skipped, not dropped from the
 // index: rolling expiration may extend it again.
 func TestTransferIndexKeepsExpiredTransferUntilRemoved(t *testing.T) {
-	c := cache.NewCache[uint64, *int]()
+	c := cache.NewCache[blockwiseKey, *int]()
 	index := newTransferIndex[int](c)
 	transfer := new(int)
 	element := cache.NewElement(transfer, time.Now().Add(time.Minute), nil)
-	_, loaded := c.LoadOrStore(1, element)
+	_, loaded := c.LoadOrStore(testKey(1), element)
 	require.False(t, loaded)
-	index.insert(1, transfer, 7)
+	index.insert(testKey(1), transfer, 7)
 
 	element.ValidUntil.Store(time.Now().Add(-time.Second))
 	_, matches := index.find(7)
@@ -257,19 +257,19 @@ func TestTransferIndexKeepsExpiredTransferUntilRemoved(t *testing.T) {
 	element.ValidUntil.Store(time.Now().Add(time.Minute))
 	key, matches := index.find(7)
 	require.Equal(t, 1, matches)
-	require.Equal(t, uint64(1), key)
+	require.Equal(t, testKey(1), key)
 
 	// A move while expired relinks the transfer under its new position.
 	element.ValidUntil.Store(time.Now().Add(-time.Second))
-	index.move(1, transfer, 8)
+	index.move(testKey(1), transfer, 8)
 	element.ValidUntil.Store(time.Now().Add(time.Minute))
 	_, matches = index.find(7)
 	require.Zero(t, matches)
 	key, matches = index.find(8)
 	require.Equal(t, 1, matches)
-	require.Equal(t, uint64(1), key)
+	require.Equal(t, testKey(1), key)
 
-	c.Delete(1)
+	c.Delete(testKey(1))
 	_, matches = index.find(8)
 	require.Zero(t, matches)
 	require.Zero(t, index.length())
@@ -277,9 +277,10 @@ func TestTransferIndexKeepsExpiredTransferUntilRemoved(t *testing.T) {
 
 // find counts the transfers of all positions it is given in one snapshot.
 func TestTransferIndexFindCountsAllPositions(t *testing.T) {
-	c := cache.NewCache[uint64, *int]()
+	c := cache.NewCache[blockwiseKey, *int]()
 	index := newTransferIndex[int](c)
-	for key, position := range map[uint64]int{1: 7, 2: 8, 3: 8} {
+	for n, position := range map[uint64]int{1: 7, 2: 8, 3: 8} {
+		key := testKey(n)
 		transfer := new(int)
 		_, loaded := c.LoadOrStore(key, cache.NewElement(transfer, time.Now().Add(time.Minute), nil))
 		require.False(t, loaded)
@@ -287,7 +288,7 @@ func TestTransferIndexFindCountsAllPositions(t *testing.T) {
 	}
 	key, matches := index.find(9, 7)
 	require.Equal(t, 1, matches)
-	require.Equal(t, uint64(1), key)
+	require.Equal(t, testKey(1), key)
 	_, matches = index.find(7, 9, 8)
 	require.Equal(t, 2, matches)
 	_, matches = index.find(9)
@@ -297,12 +298,13 @@ func TestTransferIndexFindCountsAllPositions(t *testing.T) {
 // findAccepted counts only the transfers that accept reports true for and
 // returns the transfer found under the returned key.
 func TestTransferIndexFindAcceptedFiltersCandidates(t *testing.T) {
-	c := cache.NewCache[uint64, *int]()
+	c := cache.NewCache[blockwiseKey, *int]()
 	index := newTransferIndex[int](c)
-	transfers := make(map[uint64]*int)
-	for key, position := range map[uint64]int{1: 7, 2: 7, 3: 8} {
+	transfers := make(map[blockwiseKey]*int)
+	for n, position := range map[uint64]int{1: 7, 2: 7, 3: 8} {
+		key := testKey(n)
 		transfer := new(int)
-		*transfer = int(key)
+		*transfer = int(n)
 		transfers[key] = transfer
 		_, loaded := c.LoadOrStore(key, cache.NewElement(transfer, time.Now().Add(time.Minute), nil))
 		require.False(t, loaded)
@@ -312,8 +314,8 @@ func TestTransferIndexFindAcceptedFiltersCandidates(t *testing.T) {
 
 	key, transfer, matches := index.findAccepted(rejectTwo, 7)
 	require.Equal(t, 1, matches)
-	require.Equal(t, uint64(1), key)
-	require.Same(t, transfers[1], transfer)
+	require.Equal(t, testKey(1), key)
+	require.Same(t, transfers[testKey(1)], transfer)
 
 	_, _, matches = index.findAccepted(rejectTwo, 7, 8)
 	require.Equal(t, 2, matches)
@@ -322,8 +324,8 @@ func TestTransferIndexFindAcceptedFiltersCandidates(t *testing.T) {
 
 	key, transfer, matches = index.findAccepted(rejectTwo, 9, 8)
 	require.Equal(t, 1, matches)
-	require.Equal(t, uint64(3), key)
-	require.Same(t, transfers[3], transfer)
+	require.Equal(t, testKey(3), key)
+	require.Same(t, transfers[testKey(3)], transfer)
 
 	_, transfer, matches = index.findAccepted(func(*int) bool { return false }, 7, 8)
 	require.Zero(t, matches)
@@ -365,14 +367,14 @@ func TestBlock2PayloadIndexSelectsTheTransferOfThePayload(t *testing.T) {
 		sending.matchingKey.Store(matchingKey)
 		sending.payload = fetchPayloadOf(fetch(message.Token{0x01}, "query"+string(rune('a'+i))))
 		require.True(t, sending.payload.valid)
-		storeIndexedSendingMessage(bw, uint64(100+i), cache.NewElement(sending, time.Now().Add(time.Minute), nil))
+		storeIndexedSendingMessage(bw, testKey(uint64(100+i)), cache.NewElement(sending, time.Now().Add(time.Minute), nil))
 	}
 	require.Equal(t, transfers, bw.block2PayloadTransfers.length())
 
-	const own = uint64(7)
+	own := testKey(7)
 	resolved, lookup, err := bw.resolveBlock2ExchangeKey(fetch(message.Token{0x02}, "queryc"), remote, own)
 	require.NoError(t, err)
-	require.Equal(t, uint64(102), resolved)
+	require.Equal(t, testKey(102), resolved)
 	require.NotNil(t, lookup)
 
 	// Without its payload the continuation is ambiguous (RFC 7959 section 2.4).
@@ -393,7 +395,7 @@ func TestStoreFetchNotificationKeepsBlock2IndexesConsistent(t *testing.T) {
 	bw := New(cc, time.Minute, func(error) {}, nil)
 	remote := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5683}
 	token := message.Token{0x01}
-	const exchangeKey, matchingKey = uint64(42), uint64(7)
+	exchangeKey, matchingKey := testKey(42), testKey(7)
 	notification := func() *sendingMessage {
 		msg := cc.AcquireMessage(t.Context())
 		t.Cleanup(func() { cc.ReleaseMessage(msg) })
