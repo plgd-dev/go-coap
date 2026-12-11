@@ -2753,9 +2753,10 @@ func (cc *Conn) monitorRequest(req *pool.Message) (bool, error) {
 // OSCORE replay and response state, message ID handlers or pending message
 // records are updated, so that a retransmission of the dropped message is
 // processed as new once the queue drains. An empty message (a ping, an ACK or
-// a Reset) is handled without the queue, so it is never dropped: otherwise a
-// peer would get no answer to its ping and its ACKs of our confirmable
-// messages would be lost.
+// a Reset) is handled on the read path, by handleSpecialMessages or its
+// message ID handler, so it is never dropped here: otherwise a peer would get
+// no answer to its ping and its ACKs of our confirmable messages would be
+// lost.
 func (cc *Conn) dropForFullQueue(req *pool.Message, nonBlocking bool) bool {
 	if !nonBlocking || req.Code() == codes.Empty || !cc.receivedMessageQueueFull() {
 		return false
@@ -2827,9 +2828,12 @@ func (cc *Conn) pushReceivedMessage(req *pool.Message, nonBlocking bool) error {
 	} else if cc.receivedMessageReader.Push(cc.Context(), req) {
 		return nil
 	}
+	// An empty message, such as a Reset its message ID handler has already
+	// handled, only notifies the handlers: losing it is not a dropped message.
+	empty := req.Code() == codes.Empty
 	cc.deletePendingMessage(reqMessageID, sequence)
 	cc.ReleaseMessage(req)
-	if full {
+	if full && !empty {
 		return ErrReceivedMessageQueueFull
 	}
 	return nil

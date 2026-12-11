@@ -41,10 +41,10 @@ func TestReportQueueFullIsRateLimited(t *testing.T) {
 	}
 	require.Len(t, reports, 1)
 	require.ErrorIs(t, reports[0], client.ErrReceivedMessageQueueFull)
-	require.Contains(t, reports[0].Error(), "(1 dropped since the last report)")
+	require.Contains(t, reports[0].Error(), "(1 dropped since the last report")
 
 	s.queueFullReported = s.queueFullReported.Add(-time.Second)
 	s.reportQueueFull(nil, client.ErrReceivedMessageQueueFull)
 	require.Len(t, reports, 2)
-	require.Contains(t, reports[1].Error(), "(3 dropped since the last report)")
+	require.Contains(t, reports[1].Error(), "(3 dropped since the last report")
 }

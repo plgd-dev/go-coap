@@ -352,7 +352,7 @@ func (s *Server) reportQueueFull(remoteAddr net.Addr, err error) {
 	if !s.queueFullReported.IsZero() && now.Sub(s.queueFullReported) < time.Second {
 		return
 	}
-	s.cfg.Errors(fmt.Errorf("%v: dropping incoming message (%d dropped since the last report): %w", remoteAddr, s.queueFullDrops, err))
+	s.cfg.Errors(fmt.Errorf("dropping incoming messages (%d dropped since the last report, the last from %v): %w", s.queueFullDrops, remoteAddr, err))
 	s.queueFullDrops = 0
 	s.queueFullReported = now
 }
