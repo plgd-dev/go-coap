@@ -915,3 +915,35 @@ func TestQBlock2RecoveryJobIsForgottenWhenItRuns(t *testing.T) {
 	defer engine.q2SendMu.Unlock()
 	require.Empty(t, transfer.recoveryJobs, "a recovery job that ran is no longer tracked")
 }
+
+func TestQBlock2RecoveryJobIsForgottenWhenSchedulingFails(t *testing.T) {
+	cc := &asyncTestTransport{qTestTransport: &qTestTransport{
+		testClient: newTestClient(), jobs: make(map[string]qBlockTestJob),
+	}}
+	scheduleErr := errors.New("schedule full")
+	var reported []error
+	engine := New(cc, func(err error) { reported = append(reported, err) })
+	defer engine.CloseQBlockTransfers()
+	key, transfer, _ := startAsyncTestTransfer(t, cc, engine, "body")
+	for i := range 3 {
+		runAsyncTestRecovery(t, cc, engine, key, message.Token{'w', byte(i)})
+	}
+	cc.scheduleHook = func() error { return scheduleErr }
+
+	// Recovery requests while the scheduler is full.
+	for i := range 4 {
+		recovery := &q2SetJob[*asyncTestTransport]{
+			transport: cc, key: key, token: message.Token{'r', byte(i)}, szx: SZX16,
+			mode: message.Confirmable, nums: []int64{int64(i % 4)}, recovery: true,
+		}
+		require.ErrorIs(t, engine.scheduleQ2Set(context.Background(), recovery, time.Now()), scheduleErr)
+	}
+	// Parked recovery jobs woken while the scheduler is full.
+	engine.endQ2AsyncSend(key, transfer, nil)
+	require.Len(t, reported, 1)
+	requireAsyncWaiters(t, engine, transfer)
+
+	engine.q2SendMu.Lock()
+	defer engine.q2SendMu.Unlock()
+	require.Empty(t, transfer.recoveryJobs, "a job that could not be scheduled is not tracked")
+}
