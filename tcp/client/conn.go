@@ -87,6 +87,12 @@ type tcpOSCOREExchange struct {
 	cancelExpires  time.Time
 }
 
+// activeObservation reports whether e belongs to an observation that has
+// received a protected notification and has not been canceled.
+func (e tcpOSCOREExchange) activeObservation() bool {
+	return e.observe && e.expires.IsZero()
+}
+
 type (
 	tcpOSCORERequestContextKey      struct{}
 	tcpOSCORERequestConsumerKey     struct{}
@@ -549,10 +555,16 @@ func (cc *Conn) unprotectTCPResponseWithExchange(
 	return plaintext, usedCancelExchange, nil
 }
 
+// removeTCPOSCOREExchangeForProcessingError ends the exchange that an
+// unprotected OSCORE processing error answered. The exchange of an active
+// observation is kept: anyone on the path could have sent the error (RFC 8613
+// Appendix D.5.3), which does not end the observation, so the protected
+// notifications that follow must still be verified with it.
 func (cc *Conn) removeTCPOSCOREExchangeForProcessingError(key string, exchange oscore.Exchange) {
 	cc.oscoreMu.Lock()
 	defer cc.oscoreMu.Unlock()
-	if current, exists := cc.oscoreExchanges[key]; exists && current.exchange == exchange {
+	if current, exists := cc.oscoreExchanges[key]; exists && current.exchange == exchange &&
+		!current.activeObservation() {
 		delete(cc.oscoreExchanges, key)
 		cc.clearTCPOSCOREResponseRequirementLocked(key, current.exchange)
 		cc.clearTCPOSCOREResponseRequirementLocked(key, current.cancelExchange)
