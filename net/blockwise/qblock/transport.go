@@ -85,7 +85,7 @@ func receiveQBlockResponse(ctx context.Context, exchange Exchange, deadline time
 	if response != nil {
 		responseContext := response.Context()
 		response.SetContext(ctx)
-		observation.CopyAuthenticatedSequenceNumber(responseContext, response)
+		observation.CopyOSCOREResponseMarks(responseContext, response)
 	}
 	return response, err
 }

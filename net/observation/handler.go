@@ -77,6 +77,22 @@ func CopyAuthenticatedSequenceNumber(ctx context.Context, r *pool.Message) {
 	}
 }
 
+// CopyOSCOREResponseMarks copies what the transport learned about the OSCORE
+// protection of a received response, its authenticated sequence number and
+// its unprotected-error marks, from ctx onto r without replacing the rest of
+// r's context.
+func CopyOSCOREResponseMarks(ctx context.Context, r *pool.Message) {
+	CopyAuthenticatedSequenceNumber(ctx, r)
+	if !oscore.IsUnprotectedError(ctx) {
+		return
+	}
+	dst := r.Context()
+	if dst == nil {
+		dst = context.Background()
+	}
+	r.SetContext(oscore.CopyUnprotectedErrorMarks(dst, ctx))
+}
+
 // AuthenticatedSequenceNumber returns the authenticated sequence number attached to a message.
 func AuthenticatedSequenceNumber(ctx context.Context) (uint64, bool) {
 	if ctx == nil {
@@ -777,7 +793,7 @@ func (o *Observation[C]) cancel() bool {
 // error of a proxy for a proxied OSCORE request. It is not authenticated, so
 // a client must not act on it (RFC 8613 Appendix D.5.3).
 func isUnprotectedError(r *pool.Message) bool {
-	return oscore.IsUnprotectedProcessingError(r.Context()) || oscore.IsUnprotectedProxyError(r.Context())
+	return oscore.IsUnprotectedError(r.Context())
 }
 
 func (o *Observation[C]) cleanUp() bool {

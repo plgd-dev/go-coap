@@ -1229,3 +1229,101 @@ func TestQBlockChargedBodyIsNotChargedAgainAfterAnotherBody(t *testing.T) {
 	require.NoError(t, cc.qBlockProbeRate(body("first", canceled)),
 		"a retransmitted NUM0 of a charged body does not wait behind a later body")
 }
+
+func newUnprotectedQBlockError(cc *Conn, token message.Token, observe bool) *pool.Message {
+	msg := cc.AcquireMessage(oscore.ContextWithUnprotectedProcessingError(context.Background()))
+	msg.SetCode(codes.Unauthorized)
+	msg.SetToken(token)
+	if observe {
+		msg.SetObserve(1<<23 - 1)
+	}
+	return msg
+}
+
+func TestQBlockNextNotificationSkipsUnprotectedError(t *testing.T) {
+	for _, observe := range []bool{false, true} {
+		t.Run(fmt.Sprintf("observe=%t", observe), func(t *testing.T) {
+			cc, _ := newTestConnWithSession(t)
+			token := message.Token("observe")
+			exchange, err := cc.OpenQBlockExchange(context.Background(), token)
+			require.NoError(t, err)
+			defer exchange.Close()
+			route, ok := exchange.(*qBlockRoute)
+			require.True(t, ok)
+
+			unprotected := newUnprotectedQBlockError(cc, token, observe)
+			defer cc.ReleaseMessage(unprotected)
+			require.NoError(t, route.enqueueCopy(unprotected))
+			notification := cc.AcquireMessage(context.Background())
+			defer cc.ReleaseMessage(notification)
+			notification.SetCode(codes.Content)
+			notification.SetToken(token)
+			notification.SetObserve(11)
+			require.NoError(t, route.enqueueCopy(notification))
+
+			next, err := cc.nextQBlockNotification(token, exchange, qBlockNotificationSequence{observe: 10, lastEvent: time.Now()})
+			require.NoError(t, err)
+			defer cc.ReleaseMessage(next)
+			require.Equal(t, codes.Content, next.Code(), "an unprotected error must not be taken for the next notification")
+		})
+	}
+}
+
+func TestQBlockObservationUnprotectedErrorKeepsSequence(t *testing.T) {
+	cc, _ := newTestConnWithSession(t)
+	token := message.Token("observe")
+	req := cc.AcquireMessage(context.Background())
+	defer cc.ReleaseMessage(req)
+	req.SetCode(codes.GET)
+	req.SetToken(token)
+	exchange, err := cc.OpenQBlockExchange(context.Background(), token)
+	require.NoError(t, err)
+	exchange.Close()
+	sequence := qBlockNotificationSequence{observe: 10, authenticated: 5, hasAuthenticated: true, lastEvent: time.Now()}
+
+	_, got, keepRunning := cc.advanceQBlockObservation(req, blockwise.SZX1024, exchange, newUnprotectedQBlockError(cc, token, true), sequence)
+	require.False(t, keepRunning)
+	require.Equal(t, sequence, got, "an unprotected error must not change the order of notifications")
+}
+
+func TestQBlockUnprotectedErrorStartsNoNotificationTransfer(t *testing.T) {
+	cc, _ := newTestConnWithSession(t)
+	cc.qBlockwiseMode = blockwise.QBlockwiseOnly
+	cc.blockWise = blockwise.New(cc, time.Second, func(error) {}, nil)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	req, err := cc.NewObserveRequest(ctx, "/q")
+	require.NoError(t, err)
+	defer cc.ReleaseMessage(req)
+	option, err := blockwise.EncodeQBlockOption(blockwise.SZX1024, 0, false)
+	require.NoError(t, err)
+	req.SetOptionUint32(message.QBlock2, option)
+	req.SetType(message.NonConfirmable)
+	var callbacks atomic.Int32
+	registered := make(chan error, 1)
+	go func() {
+		_, observeErr := cc.observationHandler.NewObservation(req, func(*pool.Message) { callbacks.Add(1) })
+		registered <- observeErr
+	}()
+	require.Eventually(t, func() bool {
+		registration, ok := cc.observationHandler.GetObservationRequest(req.Token())
+		if ok {
+			cc.ReleaseMessage(registration)
+		}
+		return ok
+	}, 5*time.Second, time.Millisecond)
+	accepted := cc.AcquireMessage(ctx)
+	defer cc.ReleaseMessage(accepted)
+	accepted.SetCode(codes.Content)
+	accepted.SetToken(req.Token())
+	accepted.SetObserve(2)
+	require.True(t, cc.observationHandler.HandleNotification(accepted))
+	require.NoError(t, <-registered)
+	require.Equal(t, int32(1), callbacks.Load())
+
+	forged := newUnprotectedQBlockError(cc, req.Token(), true)
+	defer cc.ReleaseMessage(forged)
+	forged.SetOptionUint32(message.QBlock2, option)
+	require.False(t, cc.startQBlockNotification(forged),
+		"an unprotected OSCORE error must not start a Q-Block2 notification transfer")
+}

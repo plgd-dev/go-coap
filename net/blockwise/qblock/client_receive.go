@@ -13,6 +13,7 @@ import (
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
 	"github.com/plgd-dev/go-coap/v3/net/observation"
+	"github.com/plgd-dev/go-coap/v3/net/oscore"
 	pkgMath "github.com/plgd-dev/go-coap/v3/pkg/math"
 )
 
@@ -656,7 +657,8 @@ func (b *Engine[C]) ReceiveQBlock2(req *pool.Message, szx SZX, exchange Exchange
 			}
 			continue
 		}
-		if !response.HasOption(message.QBlock2) {
+		if !response.HasOption(message.QBlock2) || oscore.IsUnprotectedError(response.Context()) {
+			// An unprotected OSCORE error carries no payload of the body.
 			return s.unblocked(response)
 		}
 		complete, err := s.accept(response)
