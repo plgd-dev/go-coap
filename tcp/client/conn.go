@@ -818,6 +818,16 @@ func (cc *Conn) AsyncPing(receivedPong func()) (func(), error) {
 	return removeTokenHandler, nil
 }
 
+// Ping sends a PING and waits for PONG. Called from a handler, it first hands
+// the received message queue to a new loop, so messages that the peer sends
+// while it waits cannot fill the queue and stop the reader, which also reads
+// the pong. Called elsewhere while a handler runs, it does the same, so later
+// messages of the connection are handled alongside that handler.
+func (cc *Conn) Ping(ctx context.Context) error {
+	cc.receivedMessageReader.TryToReplaceLoop()
+	return cc.Client.Ping(ctx)
+}
+
 // Run reads and process requests from a connection, until the connection is not closed.
 func (cc *Conn) Run() (err error) {
 	return cc.session.Run(cc)

@@ -1487,9 +1487,11 @@ func (cc *Conn) AsyncPing(receivedPong func()) (func(), error) {
 	return removeMidHandler, nil
 }
 
-// Ping sends a PING and waits for PONG. It replaces the connection's received
-// message reader loop before waiting so a handler that calls Ping can still
-// receive the pong on a shared UDP server.
+// Ping sends a PING and waits for PONG. Called from a handler, it first hands
+// the received message queue to a new loop, so messages that the peer sends
+// while it waits cannot fill the queue and stall the shared UDP reader, which
+// also reads the pong. Called elsewhere while a handler runs, it does the same,
+// so later messages of the connection are handled alongside that handler.
 func (cc *Conn) Ping(ctx context.Context) error {
 	cc.receivedMessageReader.TryToReplaceLoop()
 	return cc.Client.Ping(ctx)
