@@ -221,10 +221,11 @@ func (b *Engine[C]) q2NotificationSupersededError(transfer *q2SendTransfer, err 
 // endQ2FirstNotificationSend ends the claim on the single pending CON payload
 // that cacheQBlock2Notification took for the first payload of a notification.
 // Transport.SendQBlock of a CON payload returns after its ACK, so the claim is
-// held until then.
+// held until then. A payload that was not acknowledged also removes the
+// observer (RFC 7641 Section 4.5).
 func (b *Engine[C]) endQ2FirstNotificationSend(key string, transfer *q2SendTransfer, mode message.Type, sendErr error) {
-	if mode == message.Confirmable {
-		b.endQ2AsyncSend(key, transfer, sendErr)
+	if mode == message.Confirmable && b.endQ2AsyncSend(key, transfer, sendErr) {
+		b.cancelQNotificationObservation(transfer)
 	}
 }
 

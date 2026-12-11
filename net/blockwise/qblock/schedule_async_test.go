@@ -513,6 +513,13 @@ func TestQBlockConfirmableNotificationFirstPayloadFailureEndsTransfer(t *testing
 	require.ErrorIs(t, err, sendErr)
 	require.NotContains(t, engine.q2Senders, q2TransferKey(request, nil), "a failed first payload ends the transfer")
 	require.Empty(t, cc.jobs, "no body is scheduled after a failed first payload")
+	require.NotContains(t, engine.qObservations, qObservationKey(request.Token(), nil),
+		"a notification that is not acknowledged removes the observer (RFC 7641 Section 4.5)")
+
+	handled, err = engine.WriteNotification(newTestNotification(request, 2), nil)
+	require.True(t, handled)
+	require.ErrorIs(t, err, context.Canceled, "the next notification for the removed observer fails")
+	require.Empty(t, cc.sent)
 }
 
 func TestQBlockConfirmableNotificationReplacementCancelsFirstPayload(t *testing.T) {
