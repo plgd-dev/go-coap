@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/plgd-dev/go-coap/v3/internal/onclose"
+	"github.com/plgd-dev/go-coap/v3/internal/queuefull"
 	"github.com/plgd-dev/go-coap/v3/internal/writecontext"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
@@ -43,11 +44,10 @@ type Session struct {
 	// received message queue is dropped, so that the connection is read, and
 	// DTLS records such as alerts are processed, while handlers are busy.
 	dropWhenQueueFull bool
-	// errors reports dropped datagrams, at most once a second (see
-	// reportQueueFull). Only Run uses it and the fields below.
-	errors            func(error)
-	queueFullDrops    int
-	queueFullReported time.Time
+	// errors reports dropped datagrams; only Run uses it and queueFull, which
+	// rate-limits the reports of datagrams dropped for a full queue.
+	errors    func(error)
+	queueFull queuefull.Reporter
 }
 
 func NewSession(
@@ -174,7 +174,8 @@ func (s *Session) rejectMalformedConfirmable(malformedErr *client.MalformedMessa
 
 // newServerSession creates the session of a connection accepted by a server: it
 // drops a datagram for a full received message queue, as the UDP server does,
-// and reports the drops to errorsFunc.
+// and reports the drops to errorsFunc, as it reports datagrams over the max
+// message size.
 func newServerSession(
 	ctx context.Context,
 	connection *coapNet.Conn,
@@ -191,20 +192,6 @@ func newServerSession(
 	return s
 }
 
-// reportQueueFull reports datagrams dropped for a full received message queue
-// at most once a second, with how many were dropped, so that a flood of
-// dropped datagrams does not flood the error log.
-func (s *Session) reportQueueFull(err error) {
-	s.queueFullDrops++
-	now := time.Now()
-	if !s.queueFullReported.IsZero() && now.Sub(s.queueFullReported) < time.Second {
-		return
-	}
-	s.errors(fmt.Errorf("%v: dropping incoming messages (%d dropped since the last report): %w", s.RemoteAddr(), s.queueFullDrops, err))
-	s.queueFullDrops = 0
-	s.queueFullReported = now
-}
-
 func (s *Session) process(cc *client.Conn, datagram []byte) error {
 	if !s.dropWhenQueueFull {
 		return cc.Process(nil, datagram)
@@ -213,7 +200,7 @@ func (s *Session) process(cc *client.Conn, datagram []byte) error {
 	if errors.Is(err, client.ErrReceivedMessageQueueFull) {
 		// Like a datagram lost in the network (RFC 7252 section 4.2 and 4.3):
 		// the peer retransmits a confirmable message.
-		s.reportQueueFull(err)
+		s.queueFull.Report(s.errors, s.RemoteAddr(), err)
 		return nil
 	}
 	return err
@@ -222,6 +209,7 @@ func (s *Session) process(cc *client.Conn, datagram []byte) error {
 // Run reads and processes requests from a connection, until the connection is closed.
 func (s *Session) Run(cc *client.Conn) (err error) {
 	defer func() {
+		s.queueFull.Flush(s.errors)
 		err1 := s.Close()
 		if err == nil {
 			err = err1
@@ -236,6 +224,12 @@ func (s *Session) Run(cc *client.Conn) (err error) {
 			return fmt.Errorf("cannot read from connection: %w", err)
 		}
 		readBuf = readBuf[:readLen]
+		if pkgMath.CastTo[uint32](readLen) > s.maxMessageSize {
+			// Like the UDP session and server, drop it: a single datagram must
+			// not tear down the DTLS session.
+			s.errors(fmt.Errorf("%v: max message size(%v) was exceeded %v", s.RemoteAddr(), s.maxMessageSize, readLen))
+			continue
+		}
 		err = s.process(cc, readBuf)
 		if err != nil {
 			var malformedErr *client.MalformedMessageError

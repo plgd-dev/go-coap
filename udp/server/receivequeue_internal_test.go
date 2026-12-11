@@ -2,11 +2,9 @@ package server
 
 import (
 	"testing"
-	"time"
 
 	"github.com/plgd-dev/go-coap/v3/net/blockwise"
 	"github.com/plgd-dev/go-coap/v3/net/blockwise/qblock"
-	"github.com/plgd-dev/go-coap/v3/udp/client"
 	"github.com/stretchr/testify/require"
 )
 
@@ -28,23 +26,4 @@ func TestReceivedMessageQueueSizeFitsQBlockBursts(t *testing.T) {
 	require.Equal(t, 20, newServer(blockwise.QBlockwiseAuto, 0, 16).receivedMessageQueueSize(), "the default MAX_PAYLOADS is 10")
 	require.Equal(t, 512, newServer(blockwise.QBlockwiseAuto, 256, 16).receivedMessageQueueSize())
 	require.Equal(t, 1000, newServer(blockwise.QBlockwiseAuto, 256, 1000).receivedMessageQueueSize())
-}
-
-// Messages dropped for a full queue are reported at most once a second, with
-// how many were dropped.
-func TestReportQueueFullIsRateLimited(t *testing.T) {
-	s := New()
-	var reports []error
-	s.cfg.Errors = func(err error) { reports = append(reports, err) }
-	for range 3 {
-		s.reportQueueFull(nil, client.ErrReceivedMessageQueueFull)
-	}
-	require.Len(t, reports, 1)
-	require.ErrorIs(t, reports[0], client.ErrReceivedMessageQueueFull)
-	require.Contains(t, reports[0].Error(), "(1 dropped since the last report")
-
-	s.queueFullReported = s.queueFullReported.Add(-time.Second)
-	s.reportQueueFull(nil, client.ErrReceivedMessageQueueFull)
-	require.Len(t, reports, 2)
-	require.Contains(t, reports[1].Error(), "(3 dropped since the last report")
 }

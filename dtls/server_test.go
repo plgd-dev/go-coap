@@ -705,20 +705,10 @@ func TestServerReadsConnectionWhileHandlerIsBusy(t *testing.T) {
 	const queueSize = 4
 	b := newBlockedHandlerServer(t, options.WithReceivedMessageQueueSize(queueSize))
 	b.writeNonConfirmable(t, 1000)
+	// The drops are reported at least once; how often depends on timing.
 	require.True(t, b.hasError(client.ErrReceivedMessageQueueFull), "dropped datagrams are reported")
 	b.release()
-
-	require.Eventually(t, func() bool {
-		if _, err := b.clientSide.Write([]byte{0x40, 0x01, 0xff, 0xff}); err != nil {
-			return false
-		}
-		select {
-		case <-b.conHandled:
-			return true
-		case <-time.After(50 * time.Millisecond):
-			return false
-		}
-	}, Timeout, time.Millisecond)
+	b.waitForConfirmableHandled(t)
 	// The request being handled when the queue filled up, and the queued ones.
 	handled := b.nonHandled.Load()
 	require.GreaterOrEqual(t, handled, int32(queueSize))
@@ -757,13 +747,64 @@ func TestServerStopWhileHandlerIsBlocked(t *testing.T) {
 	require.Equal(t, int32(1), b.nonHandled.Load(), "queued requests are not dispatched after stop")
 }
 
-// TestServerClosesConnectionOnProcessError verifies that an error other than
-// a malformed message ends the session and closes its connection.
-func TestServerClosesConnectionOnProcessError(t *testing.T) {
+func (b *blockedHandlerServer) hasErrorContaining(text string) bool {
+	b.errorsMutex.Lock()
+	defer b.errorsMutex.Unlock()
+	for _, err := range b.errors {
+		if strings.Contains(err.Error(), text) {
+			return true
+		}
+	}
+	return false
+}
+
+// waitForConfirmableHandled writes a confirmable request until the handler
+// gets one.
+func (b *blockedHandlerServer) waitForConfirmableHandled(t *testing.T) {
+	require.Eventually(t, func() bool {
+		if _, err := b.clientSide.Write([]byte{0x40, 0x01, 0xff, 0xff}); err != nil {
+			return false
+		}
+		select {
+		case <-b.conHandled:
+			return true
+		case <-time.After(50 * time.Millisecond):
+			return false
+		}
+	}, Timeout, time.Millisecond)
+}
+
+// TestServerDropsOversizedDatagram verifies that, as on the UDP server, a
+// datagram over the max message size is reported and dropped, and the DTLS
+// session goes on.
+func TestServerDropsOversizedDatagram(t *testing.T) {
 	b := newBlockedHandlerServer(t, options.WithMaxMessageSize(16))
 	cc := <-b.conn
 	require.NoError(t, b.clientSide.SetWriteDeadline(time.Now().Add(Timeout)))
 	_, err := b.clientSide.Write(append([]byte{0x50, 0x01, 0x00, 0x01, 0xff}, make([]byte, 32)...))
+	require.NoError(t, err)
+	require.NoError(t, b.clientSide.SetWriteDeadline(time.Time{}))
+	b.waitForConfirmableHandled(t)
+	require.True(t, b.hasErrorContaining("max message size(16) was exceeded 37"))
+	require.Zero(t, b.nonHandled.Load())
+	select {
+	case <-cc.Done():
+		t.Fatal("session ended")
+	default:
+	}
+}
+
+// TestServerClosesConnectionOnProcessError verifies that an error other than
+// a malformed message, here one of the request monitor, which closes the
+// connection by contract, ends the session and closes its connection.
+func TestServerClosesConnectionOnProcessError(t *testing.T) {
+	errMonitor := errors.New("request refused by monitor")
+	b := newBlockedHandlerServer(t, options.WithRequestMonitor(func(*client.Conn, *pool.Message) (bool, error) {
+		return false, errMonitor
+	}))
+	cc := <-b.conn
+	require.NoError(t, b.clientSide.SetWriteDeadline(time.Now().Add(Timeout)))
+	_, err := b.clientSide.Write([]byte{0x50, 0x01, 0x00, 0x01})
 	require.NoError(t, err)
 	select {
 	case <-cc.Done():
@@ -775,16 +816,7 @@ func TestServerClosesConnectionOnProcessError(t *testing.T) {
 	case <-time.After(Timeout):
 		t.Fatal("connection was not closed")
 	}
-	require.Eventually(t, func() bool {
-		b.errorsMutex.Lock()
-		defer b.errorsMutex.Unlock()
-		for _, err := range b.errors {
-			if strings.Contains(err.Error(), "max message size") {
-				return true
-			}
-		}
-		return false
-	}, Timeout, time.Millisecond)
+	require.Eventually(t, func() bool { return b.hasError(errMonitor) }, Timeout, time.Millisecond)
 	require.Zero(t, b.nonHandled.Load())
 }
 

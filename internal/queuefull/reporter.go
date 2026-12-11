@@ -1,0 +1,51 @@
+// Package queuefull reports messages that a server drops because the received
+// message queue of a connection is full.
+package queuefull
+
+import (
+	"fmt"
+	"net"
+	"time"
+)
+
+// reportInterval is the shortest time between two reports.
+const reportInterval = time.Second
+
+// Reporter reports dropped messages at most once a second, with how many were
+// dropped, so that a flood of dropped datagrams does not flood the error log.
+// It is not safe for concurrent use: a server calls it from its read loop only.
+type Reporter struct {
+	drops        int
+	lastFrom     net.Addr
+	lastErr      error
+	lastReported time.Time
+}
+
+// Report counts a message from remoteAddr dropped with err and reports the
+// count to errors, unless it reported less than a second ago.
+func (r *Reporter) Report(errors func(error), remoteAddr net.Addr, err error) {
+	r.drops++
+	r.lastFrom = remoteAddr
+	r.lastErr = err
+	now := time.Now()
+	if !r.lastReported.IsZero() && now.Sub(r.lastReported) < reportInterval {
+		return
+	}
+	r.report(errors)
+	r.lastReported = now
+}
+
+// Flush reports the messages dropped since the last report, if any, for
+// example when the connection ends.
+func (r *Reporter) Flush(errors func(error)) {
+	if r.drops > 0 {
+		r.report(errors)
+	}
+}
+
+func (r *Reporter) report(errors func(error)) {
+	errors(fmt.Errorf("dropping incoming messages (%d dropped since the last report, the last from %v): %w", r.drops, r.lastFrom, r.lastErr))
+	r.drops = 0
+	r.lastFrom = nil
+	r.lastErr = nil
+}
