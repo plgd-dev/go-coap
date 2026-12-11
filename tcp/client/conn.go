@@ -942,11 +942,13 @@ func (cc *Conn) doObserve(req *pool.Message, observeFunc func(req *pool.Message)
 		requestContext = context.Background()
 	}
 	req.SetContext(context.WithValue(requestContext, tcpOSCORERequestConsumerKey{}, true))
-	observation, err := cc.observationHandler.NewObservation(req, observeFunc)
+	obs, err := cc.observationHandler.NewObservation(req, observeFunc)
 	if err != nil {
 		cc.releaseTCPOSCOREResponseRequirement(req)
+		// A nil interface, not a typed nil.
+		return nil, err
 	}
-	return observation, err
+	return obs, nil
 }
 
 func (cc *Conn) CancelObservation(token message.Token) {

@@ -735,3 +735,45 @@ func TestConnDeregistrationWaitsForResponseWithoutObserve(t *testing.T) {
 	_, err = cc.Do(req)
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 }
+
+func TestConnObserveRefusedReturnsNilObservation(t *testing.T) {
+	l, err := coapNet.NewTCPListener("tcp", "")
+	require.NoError(t, err)
+	defer func() {
+		errC := l.Close()
+		require.NoError(t, errC)
+	}()
+	var wg sync.WaitGroup
+	defer wg.Wait()
+
+	s := NewServer(options.WithHandlerFunc(func(w *responsewriter.ResponseWriter[*client.Conn], _ *pool.Message) {
+		errS := w.SetResponse(codes.NotFound, message.TextPlain, nil)
+		require.NoError(t, errS)
+	}))
+	defer s.Stop()
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		errS := s.Serve(l)
+		assert.NoError(t, errS)
+	}()
+
+	cc, err := Dial(l.Addr().String())
+	require.NoError(t, err)
+	defer func() {
+		errC := cc.Close()
+		require.NoError(t, errC)
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second*10)
+	defer cancel()
+	got, err := cc.Observe(ctx, testObservePath, func(*pool.Message) {})
+	// The refusal ends the registration, not the deadline.
+	require.ErrorContains(t, err, "unexpected return code")
+	require.NoError(t, ctx.Err())
+	// require.Nil also accepts a typed nil; compare the interface directly.
+	if got != nil {
+		t.Fatalf("expected nil Observation interface, got %#v", got)
+	}
+}

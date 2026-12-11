@@ -1066,7 +1066,7 @@ func (cc *Conn) doObserve(req *pool.Message, observeFunc func(req *pool.Message)
 		return nil, err
 	}
 	if !useQ {
-		return cc.observationHandler.NewObservation(req, observeFunc)
+		return observationOrNil(cc.observationHandler.NewObservation(req, observeFunc))
 	}
 	// Reject a body Q-Block1 would not send before the observation copies it.
 	if err = checkQBlockRequestBodySize(req); err != nil {
@@ -1074,7 +1074,16 @@ func (cc *Conn) doObserve(req *pool.Message, observeFunc func(req *pool.Message)
 	}
 	// Cancel repeats the registration as the caller made it, without the
 	// Q-Block2 option and the Request-Tag that Q-Block adds.
-	return cc.observationHandler.NewObservationWithPrepare(req, cc.prepareQObservation, observeFunc)
+	return observationOrNil(cc.observationHandler.NewObservationWithPrepare(req, cc.prepareQObservation, observeFunc))
+}
+
+// observationOrNil returns a nil interface, not a typed nil, when the
+// observation was not created.
+func observationOrNil(obs *observation.Observation[*Conn], err error) (client.Observation, error) {
+	if err != nil {
+		return nil, err
+	}
+	return obs, nil
 }
 
 func (cc *Conn) releaseOutstandingInteraction() {
