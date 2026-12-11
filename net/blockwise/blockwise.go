@@ -803,17 +803,14 @@ func (b *BlockWise[C]) findBlock2Continuation(requestKey, fetchObserveKey uint64
 }
 
 // confirmBlock2Continuation reports whether the cached transfer under matchingKey
-// still matches the request; a stale index entry is removed.
+// still matches the request. It does not touch the index: the entry may already
+// belong to a transfer that replaced the one the lookup found.
 func (b *BlockWise[C]) confirmBlock2Continuation(matchingKey, requestKey, fetchObserveKey uint64, isFetch bool, identity blockProtectionIdentity) bool {
 	element := b.sendingMessagesCache.Load(matchingKey)
 	if element == nil {
 		return false
 	}
-	if matchesBlock2Request(element.Data(), requestKey, fetchObserveKey, isFetch, identity) {
-		return true
-	}
-	b.block2Transfers.remove(matchingKey, element.Data())
-	return false
+	return matchesBlock2Request(element.Data(), requestKey, fetchObserveKey, isFetch, identity)
 }
 
 func writeExchangeKeyPart(h io.Writer, value []byte) {
@@ -938,11 +935,11 @@ func (b *BlockWise[C]) invalidateObservationTransfers(endpoint string, matchingK
 				drop = append(drop, key)
 			}
 			sending.matchingKey = 0
-		}
-		sending.mutex.Unlock()
-		if invalidate {
+			// Unindex before unlocking so that no lookup counts the transfer
+			// once it cannot be continued.
 			b.block2Transfers.remove(key, sending)
 		}
+		sending.mutex.Unlock()
 		return true
 	})
 	for _, key := range drop {
@@ -1201,8 +1198,10 @@ func (b *BlockWise[C]) HandleWithResultAndUnpairedResponse(
 			sending.mutex.Lock()
 			sending.matchingKey = 0
 			sending.completed = true
-			sending.mutex.Unlock()
+			// Unindex before unlocking so that no lookup counts the transfer
+			// once it cannot be continued.
 			b.block2Transfers.remove(sendingExchangeKey, sending)
+			sending.mutex.Unlock()
 		} else {
 			b.deleteSendingMessageIfCurrent(sendingExchangeKey, element)
 		}

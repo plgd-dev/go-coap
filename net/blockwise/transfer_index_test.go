@@ -207,3 +207,28 @@ func TestBlock2TransferIndexFetchObserveKeyOnlyMatchesNotifications(t *testing.T
 	require.NoError(t, err)
 	require.Equal(t, storedKey, resolved)
 }
+
+func TestBlock2ContinuationConfirmationKeepsOtherTransferIndexed(t *testing.T) {
+	r := newBlock1Receiver(t, time.Minute)
+	token := message.Token{1}
+	body := bytes.Repeat([]byte{0x42}, 2*testBlock1Size+100)
+	handler := func(w *responsewriter.ResponseWriter[*testClient], _ *pool.Message) {
+		require.NoError(t, w.SetResponse(codes.Content, message.TextPlain, bytes.NewReader(body)))
+	}
+	request := r.cc.AcquireMessage(t.Context())
+	request.SetCode(codes.GET)
+	request.SetToken(token)
+	require.NoError(t, request.SetPath("/big"))
+	matchingKey := requestMatchingKey(request, r.remote)
+	r.cc.ReleaseMessage(request)
+
+	require.Equal(t, codes.Content, r.get(token, nil, handler).code)
+	key, matches := r.bw.block2Transfers.find(block2Position{matchingKey: matchingKey})
+	require.Equal(t, 1, matches)
+
+	// A lookup that found another transfer under this key, which was then
+	// replaced by this one, must not unindex it.
+	require.False(t, r.bw.confirmBlock2Continuation(key, matchingKey+1, 0, false, blockProtectionIdentity{}))
+	_, matches = r.bw.block2Transfers.find(block2Position{matchingKey: matchingKey})
+	require.Equal(t, 1, matches)
+}
