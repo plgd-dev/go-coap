@@ -47,26 +47,70 @@ func (c *endpointOwnershipClient) RemoteAddr() net.Addr {
 	return c.remoteAddr
 }
 
+// requestTags returns the values of the Request-Tag options in options.
+func requestTags(options message.Options) [][]byte {
+	var tags [][]byte
+	for _, option := range options {
+		if option.ID == message.RequestTag {
+			tags = append(tags, bytes.Clone(option.Value))
+		}
+	}
+	return tags
+}
+
+// A FETCH observation is registered with one Request-Tag, its own or a
+// generated one, which the request kept for continuations carries too. A
+// generated tag is not left in the caller's request, and Cancel repeats it,
+// as the registration's other options but ETag (RFC 7641 section 3.6); the
+// options a transport's prepare adds, a Request-Tag included, stay in the
+// caller's request and are not repeated.
 func TestFetchObservationAddsAndRetainsRequestTag(t *testing.T) {
 	for _, test := range []struct {
-		name        string
-		requestTag  []byte
-		wantTag     []byte
-		wantRequest bool
+		name    string
+		callers []byte
+		prepare func(req *pool.Message) error
+		// prepared is the Request-Tag that prepare sets, if any.
+		prepared []byte
 	}{
-		{name: "generated tag", wantRequest: false},
-		{name: "preserves supplied tag", requestTag: []byte("caller"), wantTag: []byte("caller"), wantRequest: true},
+		{name: "generated tag"},
+		{name: "caller's tag", callers: []byte("caller")},
+		{
+			name: "generated tag with prepared options",
+			prepare: func(req *pool.Message) error {
+				req.SetOptionUint32(message.QBlock2, 0x0e)
+				return nil
+			},
+		},
+		{
+			name: "tag set by prepare",
+			prepare: func(req *pool.Message) error {
+				req.SetOptionUint32(message.QBlock2, 0x0e)
+				return req.SetRequestTag([]byte("qblock"))
+			},
+			prepared: []byte("qblock"),
+		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			cc := new(observationWriteClient)
-			handler := NewHandler[*observationWriteClient](cc, nil, nil)
-			var sentTag []byte
+			deregistrations := make(chan message.Options, 1)
+			handler := NewHandler(cc, nil, func(req *pool.Message) (*pool.Message, error) {
+				options, err := req.Options().Clone()
+				if err != nil {
+					return nil, err
+				}
+				deregistrations <- options
+				resp := pool.NewMessage(req.Context())
+				resp.SetCode(codes.Content)
+				resp.SetToken(req.Token())
+				return resp, nil
+			})
+			var sent message.Options
 			cc.write = func(request *pool.Message) error {
-				tag, err := request.RequestTag()
+				var err error
+				sent, err = request.Options().Clone()
 				if err != nil {
 					return err
 				}
-				sentTag = bytes.Clone(tag)
 				response := pool.NewMessage(context.Background())
 				response.SetCode(codes.Content)
 				response.SetToken(request.Token())
@@ -81,34 +125,43 @@ func TestFetchObservationAddsAndRetainsRequestTag(t *testing.T) {
 			req.SetObserve(0)
 			require.NoError(t, req.SetPath("/records"))
 			req.SetBody(bytes.NewReader([]byte("selector")))
-			if len(test.requestTag) > 0 {
-				require.NoError(t, req.SetRequestTag(test.requestTag))
+			if test.callers != nil {
+				require.NoError(t, req.SetRequestTag(test.callers))
 			}
 
-			obs, err := handler.NewObservation(req, func(response *pool.Message) {
+			obs, err := handler.NewObservationWithPrepare(req, test.prepare, func(response *pool.Message) {
 				cc.ReleaseMessage(response)
 			})
 			require.NoError(t, err)
-			defer handler.ForgetObservation(req.Token())
 
-			if len(test.requestTag) == 0 {
+			sentTags := requestTags(sent)
+			require.Len(t, sentTags, 1, "the registration is sent with one Request-Tag")
+			sentTag := sentTags[0]
+			switch {
+			case test.prepared != nil:
+				require.Equal(t, test.prepared, sentTag, "no tag is generated beside the one prepare set")
+				require.Equal(t, [][]byte{test.prepared}, requestTags(req.Options()), "prepared options stay in the request")
+			case test.callers != nil:
+				require.Equal(t, test.callers, sentTag)
+				require.Equal(t, [][]byte{test.callers}, requestTags(req.Options()))
+			default:
 				require.Len(t, sentTag, message.MaxTokenSize)
-				require.False(t, req.HasOption(message.RequestTag), "automatically added tag must not mutate the caller's request")
-			} else {
-				require.Equal(t, test.requestTag, sentTag)
-				start, _, err := req.Options().Find(message.RequestTag)
-				require.NoError(t, err)
-				require.Equal(t, test.requestTag, req.Options()[start].Value)
+				require.Empty(t, requestTags(req.Options()), "a generated tag is not left in the caller's request")
 			}
-			var retainedTag []byte
-			for _, option := range obs.Request().Options {
-				if option.ID == message.RequestTag {
-					retainedTag = option.Value
-					break
-				}
+			require.Equal(t, test.prepare != nil, req.HasOption(message.QBlock2), "prepared options stay in the request")
+			require.Equal(t, [][]byte{sentTag}, requestTags(obs.Request().Options), "continuations carry the tag of the registration")
+
+			require.NoError(t, obs.Cancel(t.Context()))
+			deregistration := <-deregistrations
+			observe, err := deregistration.Observe()
+			require.NoError(t, err)
+			require.Equal(t, uint32(1), observe)
+			require.False(t, deregistration.HasOption(message.QBlock2), "Cancel does not repeat prepared options")
+			if test.prepared != nil {
+				require.Empty(t, requestTags(deregistration), "Cancel does not repeat a tag that prepare set")
+				return
 			}
-			require.Equal(t, sentTag, retainedTag, "continuations must retain the tag sent with the registration")
-			require.Equal(t, test.wantRequest, obs.registration.Options.HasOption(message.RequestTag), "Cancel repeats the registration as the caller made it")
+			require.Equal(t, [][]byte{sentTag}, requestTags(deregistration), "Cancel repeats the Request-Tag of the registration")
 		})
 	}
 }

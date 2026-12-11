@@ -699,7 +699,15 @@ func TestConnObserveCancelRepeatsRegistration(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, tt.wantETag, etag)
 			require.False(t, got.options.HasOption(message.QBlock2))
-			require.False(t, got.options.HasOption(message.RequestTag))
+			// The Request-Tag generated for the FETCH registration is one of
+			// its options, which the deregistration repeats (RFC 7641
+			// section 3.6).
+			registrationTag, err := registration.options.GetBytes(message.RequestTag)
+			require.NoError(t, err)
+			require.Len(t, registrationTag, message.MaxTokenSize)
+			tag, err := got.options.GetBytes(message.RequestTag)
+			require.NoError(t, err)
+			require.Equal(t, registrationTag, tag)
 		})
 	}
 }
