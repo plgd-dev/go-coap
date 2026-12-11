@@ -104,6 +104,8 @@ func (b *Engine[C]) registerQObservation(r *pool.Message, remote net.Addr, szx S
 
 // WriteNotification sends a registered Q notification and reports whether it
 // handled the message. A false result leaves non-Q notifications to the caller.
+// When a newer notification replaces this one before its first CON payload is
+// acknowledged, it returns ErrQBlockNotificationSuperseded.
 func (b *Engine[C]) WriteNotification(response *pool.Message, remote net.Addr) (bool, error) {
 	generation, handled, err := b.registeredQNotification(response, remote)
 	if !handled {
@@ -139,6 +141,9 @@ func (b *Engine[C]) WriteNotification(response *pool.Message, remote net.Addr) (
 	err = b.sendQ2FirstNotificationPayload(transport, key, transfer, first)
 	b.cc.ReleaseMessage(first)
 	b.endQ2FirstNotificationSend(key, transfer, mode, err)
+	if errors.Is(err, context.Canceled) && b.q2NotificationSuperseded(key, transfer) {
+		err = ErrQBlockNotificationSuperseded
+	}
 	if err != nil || count == 1 {
 		return true, err
 	}
@@ -170,6 +175,15 @@ func (b *Engine[C]) sendQ2FirstNotificationPayload(transport Transport, key stri
 	}
 	first.SetContext(sendCtx)
 	return transport.SendQBlock(first)
+}
+
+// q2NotificationSuperseded reports whether a newer notification replaced
+// transfer.
+func (b *Engine[C]) q2NotificationSuperseded(key string, transfer *q2SendTransfer) bool {
+	b.q2SendMu.Lock()
+	defer b.q2SendMu.Unlock()
+	current := b.q2Senders[key]
+	return current != nil && current != transfer
 }
 
 // endQ2FirstNotificationSend ends the claim on the single pending CON payload

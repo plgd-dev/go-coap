@@ -537,7 +537,9 @@ func TestQBlockConfirmableNotificationReplacementCancelsFirstPayload(t *testing.
 	handled, err := engine.WriteNotification(newTestNotification(request, 2), nil)
 	require.True(t, handled)
 	require.NoError(t, err)
-	require.ErrorIs(t, <-firstDone, context.Canceled)
+	firstErr := <-firstDone
+	require.ErrorIs(t, firstErr, ErrQBlockNotificationSuperseded)
+	require.ErrorIs(t, firstErr, context.Canceled)
 	require.Len(t, cc.sent, 1)
 	require.Contains(t, engine.q2Senders, q2TransferKey(request, nil))
 }
@@ -755,4 +757,73 @@ func TestQBlockConfirmableReleaseWakesRecoveryFirst(t *testing.T) {
 	engine.endQ2AsyncSend(key, transfer, nil)
 	require.Contains(t, cc.jobs, bodyJob)
 	requireAsyncWaiters(t, engine, transfer)
+}
+
+func TestQBlockConfirmableNotificationRecoveryWaitsForFirstPayloadACK(t *testing.T) {
+	cc, engine, request := newNotificationTestEngine(t, func(err error) { t.Error(err) })
+	key := q2TransferKey(request, nil)
+	started, ack := make(chan struct{}), make(chan struct{})
+	cc.hook = func(msg *pool.Message) error {
+		close(started)
+		select {
+		case <-ack:
+		case <-msg.Context().Done():
+			return msg.Context().Err()
+		}
+		return cc.asyncTestTransport.SendQBlock(msg)
+	}
+	firstDone := make(chan error, 1)
+	go func() {
+		_, err := engine.WriteNotification(newTestNotification(request, 1), nil)
+		firstDone <- err
+	}()
+	<-started
+
+	token := message.Token("recovery")
+	recovery := &q2SetJob[*notificationSendHookTransport]{
+		transport: cc, key: key, token: token, szx: SZX16,
+		mode: message.Confirmable, nums: []int64{2}, recovery: true,
+	}
+	recoveryJob := q2JobKey(key, token, recovery.nums, true)
+	require.NoError(t, engine.scheduleQ2Set(context.Background(), recovery, time.Now()))
+	job := cc.jobs[recoveryJob]
+	delete(cc.jobs, recoveryJob)
+	require.NoError(t, job.run())
+	require.Empty(t, cc.sent, "recovery sends nothing before the first payload is acknowledged")
+	require.Nil(t, cc.done)
+
+	close(ack)
+	require.NoError(t, <-firstDone)
+	require.Len(t, cc.sent, 1)
+	require.Contains(t, cc.jobs, recoveryJob, "the ACK wakes the recovery")
+	job = cc.jobs[recoveryJob]
+	delete(cc.jobs, recoveryJob)
+	require.NoError(t, job.run())
+	require.Len(t, cc.sent, 2)
+	require.Equal(t, token, cc.sent[1].Token())
+}
+
+func TestQBlock2RetirementCancelsScheduledBodyJob(t *testing.T) {
+	for name, retire := range map[string]func(*Engine[*qTestTransport]){
+		"expired": func(engine *Engine[*qTestTransport]) { engine.CheckExpirations(time.Now().Add(time.Hour)) },
+		"closed":  func(engine *Engine[*qTestTransport]) { engine.CloseQBlockTransfers() },
+	} {
+		t.Run(name, func(t *testing.T) {
+			cc := &qTestTransport{testClient: newTestClient(), jobs: make(map[string]qBlockTestJob)}
+			engine := New(cc, func(err error) { t.Error(err) })
+			defer engine.CloseQBlockTransfers()
+			response := pool.NewMessage(context.Background())
+			response.SetCode(codes.Content)
+			response.SetBody(bytes.NewReader(make([]byte, 64)))
+			require.NoError(t, engine.cacheQBlock2Response(context.Background(), "body", "body", response,
+				message.NonConfirmable))
+			require.NoError(t, engine.scheduleQ2Set(context.Background(), &q2SetJob[*qTestTransport]{
+				transport: cc, key: "body", token: message.Token("body"), szx: SZX16,
+				mode: message.NonConfirmable, nums: []int64{1}, count: 4, wholeBody: true,
+			}, time.Now().Add(time.Minute)))
+			require.Contains(t, cc.jobs, q2JobKey("body", nil, nil, false))
+			retire(engine)
+			require.Empty(t, cc.jobs, "a retired transfer must not keep its body job in the scheduler")
+		})
+	}
 }

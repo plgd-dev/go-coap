@@ -48,6 +48,16 @@ type q2AsyncWaiter struct {
 	recovery  bool
 }
 
+// cancelQ2JobLocked removes the scheduled body job of a retired transfer, so
+// that it cannot keep the scheduler slot, and its earlier deadline, of the
+// next transfer with the same key. q2SendMu must be held; the connection
+// scheduler lock is taken after it.
+func (b *Engine[C]) cancelQ2JobLocked(key string) {
+	if transport, ok := any(b.cc).(Transport); ok {
+		transport.CancelQBlock("q2:" + key)
+	}
+}
+
 // cancelQ2PendingSendsLocked cancels the CON payload awaiting an ACK and drops
 // the jobs parked behind it. q2SendMu must be held.
 func (b *Engine[C]) cancelQ2PendingSendsLocked(transfer *q2SendTransfer) {
@@ -285,9 +295,7 @@ func (b *Engine[C]) removeQ2SenderLocked(key string) {
 	if transfer == nil {
 		return
 	}
-	if transport, ok := any(b.cc).(Transport); ok {
-		transport.CancelQBlock("q2:" + key)
-	}
+	b.cancelQ2JobLocked(key)
 	delete(b.q2Senders, key)
 	b.cancelQ2PendingSendsLocked(transfer)
 	b.q2SendBytes -= transfer.size
