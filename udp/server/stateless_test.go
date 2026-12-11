@@ -104,7 +104,7 @@ func TestServerPassesMulticastResponsesToConnection(t *testing.T) {
 	handled := make(chan struct{}, 1)
 	s := New()
 	token := message.Token{0xaa}
-	s.multicastHandler.Store(token.Hash(), &multicastResponseHandler{receiverFunc: func(*client.Conn, *pool.Message) {
+	s.multicastHandler.Store(string(token), &multicastResponseHandler{receiverFunc: func(*client.Conn, *pool.Message) {
 		handled <- struct{}{}
 	}})
 	served := make(chan error, 1)
@@ -250,7 +250,7 @@ func TestDatagramAdmissionIgnoresClosedMulticastHandler(t *testing.T) {
 	token := message.Token{0xaa}
 	response := []byte{0x51, 0x45, 0x12, 0x35, 0xaa}
 	h := &multicastResponseHandler{receiverFunc: func(*client.Conn, *pool.Message) {}}
-	s.multicastHandler.Store(token.Hash(), h)
+	s.multicastHandler.Store(string(token), h)
 	create, ignore := s.datagramAdmission(response)
 	require.True(t, create)
 	require.False(t, ignore)
@@ -262,7 +262,7 @@ func TestDatagramAdmissionIgnoresClosedMulticastHandler(t *testing.T) {
 
 	// Nor once the discovery's context has ended, before its handler closes.
 	listen, cancel := context.WithCancel(context.Background())
-	s.multicastHandler.Store(token.Hash(), &multicastResponseHandler{receiverFunc: func(*client.Conn, *pool.Message) {}, listen: listen})
+	s.multicastHandler.Store(string(token), &multicastResponseHandler{receiverFunc: func(*client.Conn, *pool.Message) {}, listen: listen})
 	create, _ = s.datagramAdmission(response)
 	require.True(t, create)
 	cancel()
@@ -277,7 +277,7 @@ func TestDatagramAdmission(t *testing.T) {
 	s := New()
 	t.Cleanup(s.Stop)
 	token := message.Token{0xaa}
-	s.multicastHandler.Store(token.Hash(), &multicastResponseHandler{receiverFunc: func(*client.Conn, *pool.Message) {}})
+	s.multicastHandler.Store(string(token), &multicastResponseHandler{receiverFunc: func(*client.Conn, *pool.Message) {}})
 	tests := []struct {
 		name     string
 		datagram []byte

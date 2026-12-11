@@ -177,7 +177,7 @@ func TestMatchedResponseDoesNotGenerateAnotherResponse(t *testing.T) {
 
 			token := message.Token{0xa1}
 			handlerCalled := false
-			cc.tokenHandlerContainer.Store(token.Hash(), func(w *responsewriter.ResponseWriter[*Conn], _ *pool.Message) {
+			cc.tokenHandlerContainer.Store(string(token), func(w *responsewriter.ResponseWriter[*Conn], _ *pool.Message) {
 				handlerCalled = true
 				if test.handlerCode != codes.Empty {
 					require.NoError(t, w.SetResponse(test.handlerCode, message.TextPlain, bytes.NewReader([]byte("handler payload"))))
@@ -236,7 +236,7 @@ func TestConfirmableObserveNotificationAfterForgetIsReset(t *testing.T) {
 
 	deadline := time.Now().Add(time.Second)
 	for {
-		if _, ok := cc.observationHandler.GetObservation(token.Hash()); ok {
+		if _, ok := cc.observationHandler.GetObservationByToken(token); ok {
 			break
 		}
 		if time.Now().After(deadline) {
@@ -389,7 +389,7 @@ func TestMatchedBlockwiseContinuationIsWritten(t *testing.T) {
 			})
 
 			token := message.Token{0xaa}
-			cc.tokenHandlerContainer.Store(token.Hash(), func(w *responsewriter.ResponseWriter[*Conn], _ *pool.Message) {
+			cc.tokenHandlerContainer.Store(string(token), func(w *responsewriter.ResponseWriter[*Conn], _ *pool.Message) {
 				w.Message().SetCode(codes.GET)
 				w.Message().SetOptionUint32(message.Block2, 1)
 			})
@@ -446,7 +446,7 @@ func TestClaimedConfirmableResponseStillAcknowledged(t *testing.T) {
 	defer func() { require.NoError(t, cc.Close()) }()
 	token := message.Token{0xaa}
 	called := false
-	cc.tokenHandlerContainer.Store(token.Hash(), func(w *responsewriter.ResponseWriter[*Conn], _ *pool.Message) {
+	cc.tokenHandlerContainer.Store(string(token), func(w *responsewriter.ResponseWriter[*Conn], _ *pool.Message) {
 		called = true
 		require.NoError(t, w.SetResponse(codes.NotFound, message.TextPlain, bytes.NewReader([]byte("handler payload"))))
 		w.Message().SetObserve(7)

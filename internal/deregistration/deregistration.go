@@ -40,13 +40,14 @@ func isNotification(response *pool.Message) bool {
 
 // Tracker records the deregistrations in flight on a connection.
 type Tracker struct {
-	// requests counts the deregistrations in flight by token.
-	requests *coapSync.Map[uint64, int]
+	// requests counts the deregistrations in flight by token bytes: distinct
+	// tokens can share a Token.Hash.
+	requests *coapSync.Map[string, int]
 }
 
 // NewTracker returns an empty Tracker.
 func NewTracker() *Tracker {
-	return &Tracker{requests: coapSync.NewMap[uint64, int]()}
+	return &Tracker{requests: coapSync.NewMap[string, int]()}
 }
 
 func doNothing() {
@@ -61,7 +62,7 @@ func (t *Tracker) Start(req *pool.Message) func() {
 	if !IsRequest(req) {
 		return doNothing
 	}
-	key := req.Token().Hash()
+	key := string(req.Token())
 	t.requests.ReplaceWithFunc(key, func(count int, _ bool) (int, bool) {
 		return count + 1, false
 	})
@@ -78,19 +79,19 @@ func (t *Tracker) IsLateNotification(response *pool.Message) bool {
 	if len(response.Token()) == 0 || !isNotification(response) {
 		return false
 	}
-	_, ok := t.requests.Load(response.Token().Hash())
+	_, ok := t.requests.Load(string(response.Token()))
 	return ok
 }
 
-// LoadResponseHandler returns the handler registered in handlers for the
-// token of response, and removes it when remove is set, unless response is a
-// late notification. The check and the lookup are one operation under the
+// LoadResponseHandler returns the handler registered in handlers, keyed by
+// token bytes, for the token of response, and removes it when remove is set,
+// unless response is a late notification. The check and the lookup are one operation under the
 // lock of handlers, so a handler registered after Start is never taken by a
 // late notification checked before Start.
-func LoadResponseHandler[V any](t *Tracker, handlers *coapSync.Map[uint64, V], response *pool.Message, remove bool) (V, bool) {
+func LoadResponseHandler[V any](t *Tracker, handlers *coapSync.Map[string, V], response *pool.Message, remove bool) (V, bool) {
 	var handler V
 	var found bool
-	handlers.ReplaceWithFunc(response.Token().Hash(), func(value V, loaded bool) (V, bool) {
+	handlers.ReplaceWithFunc(string(response.Token()), func(value V, loaded bool) (V, bool) {
 		if !loaded {
 			return value, true
 		}

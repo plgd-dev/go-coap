@@ -13,19 +13,19 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestRegisterRequestHandler(t *testing.T) {
+func TestRegisterResponseHandler(t *testing.T) {
 	for _, token := range []message.Token{nil, {1, 2, 3}} {
 		t.Run(token.String(), func(t *testing.T) {
 			type handlerFunc = func(*responsewriter.ResponseWriter[responsewriter.Client], *pool.Message)
-			handlers := coapSync.NewMap[uint64, handlerFunc]()
+			handlers := coapSync.NewMap[string, handlerFunc]()
 			var tokenless TokenlessHandler[handlerFunc]
-			responses, remove, err := RegisterRequestHandler(token, handlers, &tokenless)
+			responses, remove, err := RegisterResponseHandler(token, handlers, &tokenless)
 			require.NoError(t, err)
 			defer func() {
 				require.NoError(t, remove(nil))
 			}()
 
-			_, _, err = RegisterRequestHandler(token, handlers, &tokenless)
+			_, _, err = RegisterResponseHandler(token, handlers, &tokenless)
 			require.ErrorIs(t, err, coapErrors.ErrKeyAlreadyExists)
 
 			var handler handlerFunc
@@ -33,7 +33,7 @@ func TestRegisterRequestHandler(t *testing.T) {
 			if len(token) == 0 {
 				handler, loaded = tokenless.Load(false)
 			} else {
-				handler, loaded = handlers.Load(token.Hash())
+				handler, loaded = handlers.Load(string(token))
 			}
 			require.True(t, loaded)
 			response := pool.NewMessage(context.Background())
@@ -49,9 +49,9 @@ func TestRegisterRequestHandler(t *testing.T) {
 			require.NoError(t, remove(nil))
 			_, loaded = tokenless.Load(false)
 			require.False(t, loaded)
-			_, loaded = handlers.Load(token.Hash())
+			_, loaded = handlers.Load(string(token))
 			require.False(t, loaded)
-			_, removeNext, err := RegisterRequestHandler(token, handlers, &tokenless)
+			_, removeNext, err := RegisterResponseHandler(token, handlers, &tokenless)
 			require.NoError(t, err)
 			require.NoError(t, removeNext(nil))
 		})
@@ -70,17 +70,17 @@ func (c *requestHandlerClient) ReleaseMessage(msg *pool.Message) {
 	c.pool.ReleaseMessage(msg)
 }
 
-func TestRegisterRequestHandlerTransfersHijackedResponse(t *testing.T) {
+func TestRegisterResponseHandlerTransfersHijackedResponse(t *testing.T) {
 	type handlerFunc = func(*responsewriter.ResponseWriter[*requestHandlerClient], *pool.Message)
-	handlers := coapSync.NewMap[uint64, handlerFunc]()
-	responses, remove, err := RegisterRequestHandler(
+	handlers := coapSync.NewMap[string, handlerFunc]()
+	responses, remove, err := RegisterResponseHandler(
 		message.Token{1},
 		handlers,
 		&TokenlessHandler[handlerFunc]{},
 	)
 	require.NoError(t, err)
 
-	handler, loaded := handlers.Load(message.Token{1}.Hash())
+	handler, loaded := handlers.Load(string(message.Token{1}))
 	require.True(t, loaded)
 	cc := &requestHandlerClient{pool: pool.New(16, 2048)}
 	original := cc.AcquireMessage(context.Background())
@@ -97,11 +97,11 @@ func TestRegisterRequestHandlerTransfersHijackedResponse(t *testing.T) {
 	cc.ReleaseMessage(transferred)
 }
 
-func TestRegisterRequestHandlerLateResponse(t *testing.T) {
+func TestRegisterResponseHandlerLateResponse(t *testing.T) {
 	type handlerFunc = func(*responsewriter.ResponseWriter[responsewriter.Client], *pool.Message)
-	handlers := coapSync.NewMap[uint64, handlerFunc]()
+	handlers := coapSync.NewMap[string, handlerFunc]()
 	var tokenless TokenlessHandler[handlerFunc]
-	_, finish, err := RegisterRequestHandler(nil, handlers, &tokenless)
+	_, finish, err := RegisterResponseHandler(nil, handlers, &tokenless)
 	require.NoError(t, err)
 	failure := finish(context.DeadlineExceeded)
 	require.ErrorIs(t, failure, context.DeadlineExceeded)
@@ -111,14 +111,14 @@ func TestRegisterRequestHandlerLateResponse(t *testing.T) {
 	for _, consume := range []bool{false, true} {
 		_, loaded := tokenless.Load(consume)
 		require.False(t, loaded, "late responses must not find a handler")
-		_, _, err = RegisterRequestHandler(nil, handlers, &tokenless)
+		_, _, err = RegisterResponseHandler(nil, handlers, &tokenless)
 		require.ErrorIs(t, err, ErrTokenlessRequestsBlocked)
 	}
 
 	token := message.Token{1}
-	responses, finishToken, err := RegisterRequestHandler(token, handlers, &tokenless)
+	responses, finishToken, err := RegisterResponseHandler(token, handlers, &tokenless)
 	require.NoError(t, err)
-	handler, loaded := handlers.Load(token.Hash())
+	handler, loaded := handlers.Load(string(token))
 	require.True(t, loaded)
 	response := pool.NewMessage(context.Background())
 	handler(nil, response)
@@ -126,7 +126,7 @@ func TestRegisterRequestHandlerLateResponse(t *testing.T) {
 	require.NoError(t, finishToken(nil))
 
 	var reconnected TokenlessHandler[handlerFunc]
-	_, finishNew, err := RegisterRequestHandler(nil, handlers, &reconnected)
+	_, finishNew, err := RegisterResponseHandler(nil, handlers, &reconnected)
 	require.NoError(t, err)
 	require.NoError(t, finishNew(nil))
 }

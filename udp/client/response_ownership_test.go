@@ -59,7 +59,7 @@ func TestHijackedResponseCanBeReleasedImmediately(t *testing.T) {
 
 	for i := 0; i < 100; i++ {
 		token := message.Token{byte(i + 1)}
-		responses, removeHandler, err := coapClient.RegisterRequestHandler(
+		responses, removeHandler, err := coapClient.RegisterResponseHandler(
 			token, cc.tokenHandlerContainer, &cc.tokenlessHandler,
 		)
 		require.NoError(t, err)
@@ -102,10 +102,10 @@ func TestBlock2ResponseFromWrongEndpointCannotMatchTokenHandler(t *testing.T) {
 	request.SetToken(token)
 
 	tokenHandlerCalled := false
-	cc.tokenHandlerContainer.Store(token.Hash(), func(*responsewriter.ResponseWriter[*Conn], *pool.Message) {
+	cc.tokenHandlerContainer.Store(string(token), func(*responsewriter.ResponseWriter[*Conn], *pool.Message) {
 		tokenHandlerCalled = true
 	})
-	defer cc.tokenHandlerContainer.Delete(token.Hash())
+	defer cc.tokenHandlerContainer.Delete(string(token))
 
 	response, err := cc.blockWise.Do(request, blockwise.SZX1024, session.MaxMessageSize(), peerA,
 		func(*pool.Message) (*pool.Message, error) {
@@ -260,12 +260,12 @@ func TestWriteMessageBlock2ResponseWithoutBlockwisePairCannotMatchTokenHandler(t
 
 	token := message.Token("custom-token-handler")
 	handlerCalled := false
-	cc.tokenHandlerContainer.Store(token.Hash(), func(_ *responsewriter.ResponseWriter[*Conn], response *pool.Message) {
+	cc.tokenHandlerContainer.Store(string(token), func(_ *responsewriter.ResponseWriter[*Conn], response *pool.Message) {
 		handlerCalled = true
 		require.Equal(t, token, response.Token())
 		require.True(t, response.HasOption(message.Block2))
 	})
-	defer cc.tokenHandlerContainer.Delete(token.Hash())
+	defer cc.tokenHandlerContainer.Delete(string(token))
 	request := cc.AcquireMessage(context.Background())
 	defer cc.ReleaseMessage(request)
 	request.SetCode(codes.GET)
@@ -368,7 +368,7 @@ func TestBlock2ResponseFromWrongEndpointCannotMatchObservation(t *testing.T) {
 		observationReady <- err
 	}()
 	require.Eventually(t, func() bool {
-		_, ok := cc.observationHandler.GetObservation(token.Hash())
+		_, ok := cc.observationHandler.GetObservationByToken(token)
 		return ok
 	}, time.Second, time.Millisecond)
 
@@ -413,7 +413,7 @@ func TestBlock2ResponseFromWrongEndpointCannotMatchObservation(t *testing.T) {
 	wire, err := session.lastWritten().MarshalWithEncoder(coder.DefaultCoder)
 	require.NoError(t, err)
 	require.Equal(t, []byte{0x70, 0x00, 0x56, 0x78}, wire, "wrong-endpoint CON Block2 response must receive an Empty RST")
-	observation, ok := cc.observationHandler.GetObservation(token.Hash())
+	observation, ok := cc.observationHandler.GetObservationByToken(token)
 	require.True(t, ok)
 	require.False(t, observation.Canceled(),
 		"an endpoint-rejected notification must not cancel the observation")

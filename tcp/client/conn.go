@@ -56,7 +56,7 @@ type Conn struct {
 	session                         *Session
 	observationHandler              *observation.Handler[*Conn]
 	processReceivedMessage          func(req *pool.Message, cc *Conn, handler HandlerFunc)
-	tokenHandlerContainer           *coapSync.Map[uint64, HandlerFunc]
+	tokenHandlerContainer           *coapSync.Map[string, HandlerFunc]
 	tokenlessHandler                client.TokenlessHandler[HandlerFunc]
 	blockWise                       *blockwise.BlockWise[*Conn]
 	blockwiseSZX                    blockwise.SZX
@@ -209,7 +209,7 @@ func NewConnWithOpts(connection *coapNet.Conn, cfg *Config, opts ...Option) *Con
 		o(&cfgOpts)
 	}
 	cc := Conn{
-		tokenHandlerContainer:           coapSync.NewMap[uint64, HandlerFunc](),
+		tokenHandlerContainer:           coapSync.NewMap[string, HandlerFunc](),
 		deregistrations:                 deregistration.NewTracker(),
 		blockwiseSZX:                    cfg.BlockwiseSZX,
 		disablePeerTCPSignalMessageCSMs: cfg.DisablePeerTCPSignalMessageCSMs,
@@ -274,7 +274,7 @@ func (cc *Conn) doInternal(req *pool.Message) (_ *pool.Message, err error) {
 	// and until that handler is removed (see
 	// deregistration.LoadResponseHandler).
 	defer cc.deregistrations.Start(req)()
-	respChan, removeHandler, err := client.RegisterRequestHandler(req.Token(), cc.tokenHandlerContainer, &cc.tokenlessHandler)
+	respChan, removeHandler, err := client.RegisterResponseHandler(req.Token(), cc.tokenHandlerContainer, &cc.tokenlessHandler)
 	if err != nil {
 		return nil, err
 	}
@@ -855,7 +855,7 @@ func (cc *Conn) AsyncPing(receivedPong func()) (func(), error) {
 	req.SetCode(codes.Ping)
 	defer cc.ReleaseMessage(req)
 
-	if _, loaded := cc.tokenHandlerContainer.LoadOrStore(token.Hash(), func(_ *responsewriter.ResponseWriter[*Conn], r *pool.Message) {
+	if _, loaded := cc.tokenHandlerContainer.LoadOrStore(string(token), func(_ *responsewriter.ResponseWriter[*Conn], r *pool.Message) {
 		if r.Code() == codes.Pong {
 			receivedPong()
 		}
@@ -863,7 +863,7 @@ func (cc *Conn) AsyncPing(receivedPong func()) (func(), error) {
 		return nil, fmt.Errorf("cannot add token handler: %w", coapErrors.ErrKeyAlreadyExists)
 	}
 	removeTokenHandler := func() {
-		_, _ = cc.tokenHandlerContainer.LoadAndDelete(token.Hash())
+		_, _ = cc.tokenHandlerContainer.LoadAndDelete(string(token))
 	}
 	err = cc.session.writeMessage(req, writeTimeout)
 	if err != nil {
@@ -1333,7 +1333,7 @@ func (cc *Conn) handleSignals(r *pool.Message) bool {
 		cc.handleTCPSignalReceived(codes.Ping)
 		return true
 	case codes.Pong:
-		if h, ok := cc.tokenHandlerContainer.LoadAndDelete(r.Token().Hash()); ok {
+		if h, ok := cc.tokenHandlerContainer.LoadAndDelete(string(r.Token())); ok {
 			cc.processReceivedMessage(r, cc, h)
 		}
 

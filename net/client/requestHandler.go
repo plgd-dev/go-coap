@@ -11,13 +11,39 @@ import (
 	coapSync "github.com/plgd-dev/go-coap/v3/pkg/sync"
 )
 
-// RegisterRequestHandler registers a response handler and returns its response
-// channel and cleanup function. Cleanup takes the request error and returns it
-// with recovery instructions if tokenless requests become blocked.
-// Errors marked RequestNotSentError leave tokenless requests usable.
+// RegisterRequestHandler registers a response handler keyed by
+// Token.Hash.
+//
+// Deprecated: distinct tokens can share a Token.Hash, so a response could
+// reach the handler of another token. Use RegisterResponseHandler, which keys
+// handlers by the token bytes.
 func RegisterRequestHandler[C responsewriter.Client](
 	token message.Token,
 	tokenHandlers *coapSync.Map[uint64, func(*responsewriter.ResponseWriter[C], *pool.Message)],
+	tokenlessHandler *TokenlessHandler[func(*responsewriter.ResponseWriter[C], *pool.Message)],
+) (<-chan *pool.Message, func(error) error, error) {
+	return registerRequestHandler(token, token.Hash(), tokenHandlers, tokenlessHandler)
+}
+
+// RegisterResponseHandler registers a response handler and returns its
+// response channel and cleanup function. tokenHandlers is keyed by the token
+// bytes (string(token)), so a response reaches the handler only when its
+// token equals the request token (RFC 7252 section 5.3.2). Cleanup takes the
+// request error and returns it with recovery instructions if tokenless
+// requests become blocked. Errors marked RequestNotSentError leave tokenless
+// requests usable.
+func RegisterResponseHandler[C responsewriter.Client](
+	token message.Token,
+	tokenHandlers *coapSync.Map[string, func(*responsewriter.ResponseWriter[C], *pool.Message)],
+	tokenlessHandler *TokenlessHandler[func(*responsewriter.ResponseWriter[C], *pool.Message)],
+) (<-chan *pool.Message, func(error) error, error) {
+	return registerRequestHandler(token, string(token), tokenHandlers, tokenlessHandler)
+}
+
+func registerRequestHandler[C responsewriter.Client, K comparable](
+	token message.Token,
+	key K,
+	tokenHandlers *coapSync.Map[K, func(*responsewriter.ResponseWriter[C], *pool.Message)],
 	tokenlessHandler *TokenlessHandler[func(*responsewriter.ResponseWriter[C], *pool.Message)],
 ) (<-chan *pool.Message, func(error) error, error) {
 	responses := make(chan *pool.Message, 1)
@@ -46,11 +72,11 @@ func RegisterRequestHandler[C responsewriter.Client](
 			return requestErr
 		}, nil
 	}
-	if _, loaded := tokenHandlers.LoadOrStore(token.Hash(), handler); loaded {
+	if _, loaded := tokenHandlers.LoadOrStore(key, handler); loaded {
 		return nil, nil, fmt.Errorf("cannot add token(%v) handler: %w", token, coapErrors.ErrKeyAlreadyExists)
 	}
 	return responses, func(requestErr error) error {
-		_, _ = tokenHandlers.LoadAndDelete(token.Hash())
+		_, _ = tokenHandlers.LoadAndDelete(key)
 		return requestErr
 	}, nil
 }
