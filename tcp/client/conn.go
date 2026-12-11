@@ -58,6 +58,7 @@ type Conn struct {
 	observationHandler              *observation.Handler[*Conn]
 	processReceivedMessage          func(req *pool.Message, cc *Conn, handler HandlerFunc)
 	tokenHandlerContainer           *coapSync.Map[string, HandlerFunc]
+	pongHandlerContainer            *coapSync.Map[string, HandlerFunc]
 	tokenlessHandler                client.TokenlessHandler[HandlerFunc]
 	blockWise                       *blockwise.BlockWise[*Conn]
 	blockwiseSZX                    blockwise.SZX
@@ -242,6 +243,7 @@ func NewConnWithOpts(connection *coapNet.Conn, cfg *Config, opts ...Option) *Con
 	}
 	cc := Conn{
 		tokenHandlerContainer:           coapSync.NewMap[string, HandlerFunc](),
+		pongHandlerContainer:            coapSync.NewMap[string, HandlerFunc](),
 		deregistrations:                 deregistration.NewTracker(),
 		blockwiseSZX:                    cfg.BlockwiseSZX,
 		disablePeerTCPSignalMessageCSMs: cfg.DisablePeerTCPSignalMessageCSMs,
@@ -904,7 +906,7 @@ func (cc *Conn) AsyncPing(receivedPong func()) (func(), error) {
 	req.SetCode(codes.Ping)
 	defer cc.ReleaseMessage(req)
 
-	if _, loaded := cc.tokenHandlerContainer.LoadOrStore(string(token), func(_ *responsewriter.ResponseWriter[*Conn], r *pool.Message) {
+	if _, loaded := cc.pongHandlerContainer.LoadOrStore(string(token), func(_ *responsewriter.ResponseWriter[*Conn], r *pool.Message) {
 		if r.Code() == codes.Pong {
 			receivedPong()
 		}
@@ -912,7 +914,7 @@ func (cc *Conn) AsyncPing(receivedPong func()) (func(), error) {
 		return nil, fmt.Errorf("cannot add token handler: %w", coapErrors.ErrKeyAlreadyExists)
 	}
 	removeTokenHandler := func() {
-		_, _ = cc.tokenHandlerContainer.LoadAndDelete(string(token))
+		_, _ = cc.pongHandlerContainer.LoadAndDelete(string(token))
 	}
 	err = cc.session.writeMessage(req, writeTimeout)
 	if err != nil {
@@ -1601,14 +1603,16 @@ func (cc *Conn) handleSignals(r *pool.Message) bool {
 		return true
 	case codes.Pong:
 		// A Pong is a signal of the transport (RFC 8323 section 5.4) that
-		// answers a Ping of this endpoint. Like the other signals, and like
-		// the reply to a CoAP ping on UDP, it bypasses the processor set by
+		// answers a Ping of this endpoint, so only a Ping that is still
+		// waiting may consume it; an outstanding request keeps its response
+		// handler. Like the other signals, and like the reply to a CoAP ping
+		// on UDP, it bypasses the processor set by
 		// WithProcessReceivedMessageFunc, which is for messages of the
 		// application, so the processor cannot drop or delay a Pong it would
 		// otherwise see. This does not prevent back-pressure: a processor
 		// that blocks stalls the queue of received messages, and once the
 		// queue is full the socket is not read, signals included.
-		if h, ok := cc.tokenHandlerContainer.LoadAndDelete(string(r.Token())); ok {
+		if h, ok := cc.pongHandlerContainer.LoadAndDelete(string(r.Token())); ok {
 			cc.ProcessReceivedMessageWithHandler(r, h)
 		}
 
