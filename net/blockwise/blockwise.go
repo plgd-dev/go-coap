@@ -1421,8 +1421,20 @@ func (b *BlockWise[C]) invalidateObservationTransfers(endpoint string, matchingK
 // representations (RFC 7959 §2.4, §2.6). Unrelated FETCH transfers are kept,
 // and their locks are not taken. It reports whether it dropped a transfer.
 func (b *BlockWise[C]) invalidateFetchObservationTransfers(endpoint string, token message.Token, identity blockProtectionIdentity) bool {
+	return b.invalidateFetchObservationTransfersUpTo(newFetchObservation(endpoint, token, identity), 0)
+}
+
+// invalidateFetchObservationTransfersUpTo is invalidateFetchObservationTransfers
+// keeping the transfers of a registration newer than generation; 0 drops all.
+// A response of registration generation that is sent without a transfer drops
+// only what it supersedes, not the transfer of a newer registration.
+func (b *BlockWise[C]) invalidateFetchObservationTransfersUpTo(observation fetchObservation, generation uint64) bool {
+	// Most notifications and responses belong to no FETCH observation.
+	if !b.hasFetchObservationState(observation) {
+		return false
+	}
 	b.fetchNotificationsMutex.Lock()
-	dropped := b.unlinkFetchObservationTransfers(newFetchObservation(endpoint, token, identity))
+	dropped := b.unlinkFetchObservationTransfersUpTo(observation, generation)
 	b.fetchNotificationsMutex.Unlock()
 	disableFetchObservationTransfers(dropped)
 	return len(dropped) > 0
@@ -1435,11 +1447,29 @@ func (b *BlockWise[C]) invalidateFetchObservationTransfers(endpoint string, toke
 // and returns the removed transfers for disableFetchObservationTransfers,
 // which is called after that lock is released.
 func (b *BlockWise[C]) unlinkFetchObservationTransfers(observation fetchObservation) map[uint64]*cache.Element[*sendingMessage] {
+	return b.unlinkFetchObservationTransfersUpTo(observation, 0)
+}
+
+// unlinkFetchObservationTransfersUpTo is unlinkFetchObservationTransfers
+// keeping the transfers of a registration newer than generation; 0 removes
+// all. A transfer without a generation is removed.
+func (b *BlockWise[C]) unlinkFetchObservationTransfersUpTo(observation fetchObservation, generation uint64) map[uint64]*cache.Element[*sendingMessage] {
+	var drop map[uint64]*cache.Element[*sendingMessage]
 	b.fetchObservationsMutex.Lock()
-	stored := b.fetchObservationTransfers[observation]
-	delete(b.fetchObservationTransfers, observation)
+	for key, element := range b.fetchObservationTransfers[observation] {
+		if generation != 0 && element.Data().generation > generation {
+			continue
+		}
+		if drop == nil {
+			drop = make(map[uint64]*cache.Element[*sendingMessage])
+		}
+		drop[key] = element
+		delete(b.fetchObservationTransfers[observation], key)
+	}
+	if len(b.fetchObservationTransfers[observation]) == 0 {
+		delete(b.fetchObservationTransfers, observation)
+	}
 	b.fetchObservationsMutex.Unlock()
-	drop := stored
 	for key, element := range drop {
 		element.Data().superseded.Store(true)
 		b.deleteSendingMessageIfCurrent(key, element)
@@ -1464,6 +1494,20 @@ func (b *BlockWise[C]) trackFetchObservationTransfer(key uint64, element *cache.
 		b.fetchObservationTransfers[observation] = keys
 	}
 	keys[key] = element
+}
+
+// trackStoredFetchObservationTransfer tracks element, which was stored under
+// key, and reports whether the cache still holds it. The cache may drop it,
+// e.g. as expired, before it is tracked: its removal then did not untrack it,
+// so it is untracked here, or the entry would keep its body alive. The caller
+// holds fetchNotificationsMutex.
+func (b *BlockWise[C]) trackStoredFetchObservationTransfer(key uint64, element *cache.Element[*sendingMessage]) bool {
+	b.trackFetchObservationTransfer(key, element)
+	if current, ok := b.sendingMessagesCache.Map.Load(key); !ok || current != element {
+		b.untrackFetchObservationTransfer(key, element.Data())
+		return false
+	}
+	return true
 }
 
 // untrackFetchObservationTransfer forgets sending, a transfer removed from
@@ -1602,6 +1646,10 @@ func (b *BlockWise[C]) rememberFetchObservation(observation fetchObservation, ma
 // forgetFetchObservation drops a FETCH Observe registration; see
 // forgetFetchObservationLocked.
 func (b *BlockWise[C]) forgetFetchObservation(observation fetchObservation) (sendingMatch, bool) {
+	// Most responses written outside a handler end no FETCH observation.
+	if !b.hasFetchObservationState(observation) {
+		return sendingMatch{}, false
+	}
 	b.fetchNotificationsMutex.Lock()
 	defer b.fetchNotificationsMutex.Unlock()
 	return b.forgetFetchObservationLocked(observation)
@@ -1745,7 +1793,9 @@ func (b *BlockWise[C]) storeFetchNotificationLocked(exchangeKey uint64, element 
 		// Lookups hold fetchNotificationsMutex for reading, so they see the
 		// index without the replaced transfers and with this one at once.
 		b.dropFetchNotificationLocked(keys[1-i], sending)
-		b.trackFetchObservationTransfer(key, element)
+		if !b.trackStoredFetchObservationTransfer(key, element) {
+			return true, dropped
+		}
 		if position.matchingKey != 0 {
 			b.indexBlock2Transfer(key, sending, position)
 		}
@@ -2201,6 +2251,12 @@ func (b *BlockWise[C]) handleReceivedMessage(
 		handled = true
 		startSendingMessageBlock = handleBlock2Request(w, r, ctx.next, startSendingMessageBlock)
 	case codes.POST, codes.PUT, codes.FETCH, codes.PATCH, codes.IPATCH:
+		// A FETCH is safe and idempotent (RFC 8132 section 2), so a
+		// continuation that carries its payload could regenerate the
+		// representation as a GET does (RFC 7959 section 2.4), e.g. after a
+		// newer notification replaced its transfer. It gets 4.08 instead, as
+		// the other methods with a body do: one without the payload cannot
+		// regenerate it, and the handler would see a FETCH with Block2 NUM > 0.
 		if isBlock2Continuation(r) && !r.HasOption(message.Block1) {
 			return false, fmt.Errorf("cannot resume Block2 response: %w", ErrRequestEntityIncomplete)
 		}
@@ -2278,7 +2334,10 @@ func (b *BlockWise[C]) trackObservationRegistration(received receivedMessageSnap
 		// A GET with the token of a FETCH observation replaces it (RFC 7641
 		// section 4.1), so its notifications are not stored as FETCH ones.
 		// The transfer of its last notification is dropped too, also when
-		// the registration was evicted earlier.
+		// the registration was evicted earlier. This also holds for a GET
+		// without Observe, which RFC 7641 section 4.1 does not cover: only
+		// the Block2 state of the observation ends here, and the
+		// application keeps its observer until it ends the observation.
 		b.endFetchObservation(observation)
 		if observe {
 			matchingKey := getRequestMatchingKeyForOptions(received.code, received.options, ctx.remoteAddr, false)
@@ -2538,8 +2597,10 @@ func (b *BlockWise[C]) startSendingMessage(w *responsewriter.ResponseWriter[C], 
 	attempted, err := b.startSendingTransfer(w, maxSZX, maxMessageSize, block, exchangeKey, match)
 	if !attempted {
 		// The response is sent without a transfer, e.g. in one message, so
-		// the older transfers of the observation go now.
-		b.invalidateFetchObservationTransfers(match.endpoint, token, match.identity)
+		// the transfers it supersedes go now: those of its registration and
+		// older ones, not those of a registration made meanwhile, as when
+		// it is stored.
+		b.invalidateFetchObservationTransfersUpTo(newFetchObservation(match.endpoint, token, match.identity), match.generation)
 	}
 	return err
 }
@@ -2547,17 +2608,27 @@ func (b *BlockWise[C]) startSendingMessage(w *responsewriter.ResponseWriter[C], 
 // storedTransferCollision returns the error of a response whose transfer
 // cannot be stored because the key holds existing.
 func storedTransferCollision(existing *sendingMessage, match sendingMatch, original, first *pool.Message) error {
+	if existing.trackedRequest {
+		// The key holds a request this endpoint sent with the same token,
+		// which must neither be replaced nor resumed. The response already in
+		// w is a freshly generated representation (RFC 7959 section 2.4):
+		// a safe method sends it without storing the transfer, and its
+		// continuations regenerate it (RFC 8132 section 2 for FETCH).
+		if isBodyMethod(match.code) && match.code != codes.FETCH {
+			return errBlock2TransferKeyHeldByRequest
+		}
+		return nil
+	}
 	existing.mutex.Lock()
 	defer existing.mutex.Unlock()
-	if existing.identity != match.identity || existing.trackedRequest {
+	if existing.identity != match.identity {
 		// Identity comparison is the security boundary; the scoped exchange
 		// key is only a lookup optimization, so a hash collision cannot resume
 		// or overwrite another identity's transfer.
 		// The transfer stored under this key answers a request of another
-		// OSCORE identity, or is a request this endpoint sent with the same
-		// token, so it must neither be replaced nor resumed. The response
-		// already in w is a freshly generated representation (RFC 7959
-		// section 2.4); send it without storing the transfer.
+		// OSCORE identity, so it must neither be replaced nor resumed. The
+		// response already in w is a freshly generated representation (RFC
+		// 7959 section 2.4); send it without storing the transfer.
 		if isBodyMethod(match.code) {
 			// Continuation of a method with a request body cannot regenerate
 			// its representation safely: replaying a later block would repeat
@@ -2569,6 +2640,12 @@ func storedTransferCollision(existing *sendingMessage, match sendingMatch, origi
 	}
 	return fmt.Errorf("cannot add message (%v) to sending message cache: message(%v) with token(%v) already exist", original, existing.Message, first.Token())
 }
+
+// errBlock2TransferKeyHeldByRequest reports that the response of an unsafe
+// method cannot be stored for its Block2 continuations because its key holds
+// a request this endpoint sent: its later blocks could be served only by
+// repeating the request.
+var errBlock2TransferKeyHeldByRequest = errors.New("Block2 transfer key holds a request sent by this endpoint")
 
 // startSendingTransfer is startSendingMessage. It reports whether it tried to
 // store the response as a transfer of a FETCH observation.
