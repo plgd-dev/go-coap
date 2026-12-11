@@ -35,6 +35,19 @@ func (c *mockClient) do(*pool.Message) (*pool.Message, error) {
 	return nil, errors.New("not implemented")
 }
 
+// processClient runs process for each request.
+type processClient struct {
+	process func() error
+}
+
+func (c processClient) do(*pool.Message) (*pool.Message, error) {
+	return nil, c.process()
+}
+
+func (c processClient) doObserve(*pool.Message, func(req *pool.Message)) (Observation, error) {
+	return nil, c.process()
+}
+
 func (c *mockClient) doObserve(*pool.Message, func(req *pool.Message)) (Observation, error) {
 	c.num.Add(1)
 	return nil, errors.New("not implemented")
@@ -747,5 +760,214 @@ func TestLimitParallelRequestsDoObserveRejectsTokenlessRequest(t *testing.T) {
 
 	require.ErrorIs(t, err, ErrTokenlessObserve)
 	require.Zero(t, mockedClient.num.Load())
+}
+
+func TestLimitParallelRequestsCanceledWaitingRequestKeepsEndpointLimit(t *testing.T) {
+	t.Run("Do", func(t *testing.T) { testCanceledWaitingRequestKeepsEndpointLimit(t, false) })
+	t.Run("DoObserve", func(t *testing.T) { testCanceledWaitingRequestKeepsEndpointLimit(t, true) })
+}
+
+func testCanceledWaitingRequestKeepsEndpointLimit(t *testing.T, observe bool) {
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseAll := func() {
+		releaseOnce.Do(func() { close(release) })
+	}
+
+	var activeMu sync.Mutex
+	active, maxActive := 0, 0
+	started := make(chan struct{}, 2)
+	process := func() error {
+		activeMu.Lock()
+		active++
+		if active > maxActive {
+			maxActive = active
+		}
+		activeMu.Unlock()
+
+		started <- struct{}{}
+		<-release
+
+		activeMu.Lock()
+		active--
+		activeMu.Unlock()
+		return errors.New("request completed")
+	}
+	client := processClient{process: process}
+	c := New(100, 1, client.do, client.doObserve)
+	call := func(req *pool.Message) {
+		if observe {
+			// An Observe registration needs a token.
+			req.SetToken(message.Token("observe"))
+			_, _ = c.DoObserve(req, func(*pool.Message) {
+				// No notification is expected.
+			})
+			return
+		}
+		_, _ = c.Do(req)
+	}
+	first := newReq(context.Background(), t)
+	key := c.endpointKey(first.Options())
+	var wg sync.WaitGroup
+	cancelWaiters := make([]context.CancelFunc, 0, 4)
+	defer func() {
+		for _, cancel := range cancelWaiters {
+			cancel()
+		}
+		releaseAll()
+		wg.Wait()
+	}()
+	run := func(req *pool.Message) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			call(req)
+		}()
+	}
+	queueLength := func() int {
+		length := 0
+		c.endpointQueues.LoadWithFunc(key, func(value *endpointQueue) *endpointQueue {
+			length = value.waiters.Len()
+			return value
+		})
+		return length
+	}
+
+	run(first)
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("first request did not start")
+	}
+
+	liveWaiter := newReq(context.Background(), t)
+	run(liveWaiter)
+	require.Eventually(t, func() bool { return queueLength() == 1 }, time.Second, time.Millisecond)
+
+	canceledWaiters := make([]chan struct{}, 0, 4)
+	for range 4 {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancelWaiters = append(cancelWaiters, cancel)
+		req := newReq(ctx, t)
+		done := make(chan struct{})
+		canceledWaiters = append(canceledWaiters, done)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer close(done)
+			call(req)
+		}()
+		wantQueueLength := len(cancelWaiters) + 1
+		require.Eventually(t, func() bool { return queueLength() == wantQueueLength }, time.Second, time.Millisecond)
+	}
+	for _, cancel := range cancelWaiters {
+		cancel()
+	}
+	for _, done := range canceledWaiters {
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Fatal("canceled waiter did not return")
+		}
+	}
+
+	select {
+	case <-started:
+		t.Fatal("a canceled waiter released the live request before the first request completed")
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	releaseAll()
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("live waiter did not start after the first request completed")
+	}
+	wg.Wait()
+
+	activeMu.Lock()
+	require.Equal(t, 1, maxActive)
+	activeMu.Unlock()
+	require.Zero(t, c.endpointQueues.Length())
+}
+
+func TestLimitParallelRequestsCanceledRequestReleasesGrantedSlot(t *testing.T) {
+	c := New(0, 1, (&mockClient{}).do, (&mockClient{}).doObserve)
+	key := c.endpointKey(newReq(context.Background(), t).Options())
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	canceled := 0
+	for range 100 {
+		// The slot is free, so it is granted at once; the canceled context may
+		// still win the select, and then the slot must be released.
+		if err := c.acquireEndpoint(ctx, key); err == nil {
+			c.releaseEndpoint(key)
+		} else {
+			require.ErrorIs(t, err, context.Canceled)
+			canceled++
+		}
+		require.Zero(t, c.endpointQueues.Length())
+	}
+	require.Positive(t, canceled)
+}
+
+func TestLimitParallelRequestsDequeueKeepsGrantedWaiter(t *testing.T) {
+	c := New(0, 1, (&mockClient{}).do, (&mockClient{}).doObserve)
+	key := c.endpointKey(newReq(context.Background(), t).Options())
+	require.NoError(t, c.acquireEndpoint(context.Background(), key))
+
+	granted := &endpointWaiter{ready: make(chan struct{})}
+	granted.grant()
+	require.False(t, c.dequeueEndpoint(key, granted), "a granted waiter holds a slot that its caller must release")
+	require.Equal(t, 1, c.endpointQueues.Length())
+	c.releaseEndpoint(key)
+	require.Zero(t, c.endpointQueues.Length())
+}
+
+func TestLimitParallelRequestsCanceledWaitersStress(t *testing.T) {
+	const endpointLimit = 2
+	var active, maxActive, completed atomic.Int32
+	errCompleted := errors.New("request completed")
+	do := func(*pool.Message) (*pool.Message, error) {
+		completed.Add(1)
+		n := active.Add(1)
+		for {
+			m := maxActive.Load()
+			if n <= m || maxActive.CompareAndSwap(m, n) {
+				break
+			}
+		}
+		time.Sleep(100 * time.Microsecond)
+		active.Add(-1)
+		return nil, errCompleted
+	}
+	c := New(0, endpointLimit, do, (&mockClient{}).doObserve)
+	var canceled, unexpected atomic.Int32
+	var wg sync.WaitGroup
+	for i := range 500 {
+		req := newReq(context.Background(), t)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			// The timeout starts with the request, so a slow scheduler does not
+			// expire every request before it is queued.
+			ctx, cancel := context.WithTimeout(context.Background(), time.Duration(i%7+1)*100*time.Microsecond)
+			defer cancel()
+			req.SetContext(ctx)
+			_, err := c.Do(req)
+			switch {
+			case errors.Is(err, context.DeadlineExceeded):
+				canceled.Add(1)
+			case !errors.Is(err, errCompleted):
+				unexpected.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+	// The test is only meaningful if some waiters were canceled.
+	require.Positive(t, canceled.Load())
+	require.Positive(t, completed.Load())
+	require.Zero(t, unexpected.Load())
+	require.LessOrEqual(t, maxActive.Load(), int32(endpointLimit))
 	require.Zero(t, c.endpointQueues.Length())
 }

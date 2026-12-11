@@ -2,6 +2,7 @@ package limitparallelrequests
 
 import (
 	"bytes"
+	"container/list"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -35,7 +36,22 @@ type Observation = interface {
 
 type endpointQueue struct {
 	processedCounter int64
-	orderedRequest   []chan struct{}
+	// waiters holds the *endpointWaiter of requests waiting for a slot, in order.
+	waiters list.List
+}
+
+// endpointWaiter is a request waiting for an endpoint slot. Its fields are
+// guarded by the endpointQueues lock: they are accessed only inside its
+// callbacks.
+type endpointWaiter struct {
+	ready   chan struct{}
+	element *list.Element
+	granted bool
+}
+
+func (w *endpointWaiter) grant() {
+	w.granted = true
+	close(w.ready)
 }
 
 // LimitParallelRequests limits how many requests a connection runs at once, in
@@ -340,46 +356,70 @@ func appendURIHostKey(key []byte, opt message.Option, destination netip.AddrPort
 }
 
 func (c *LimitParallelRequests) acquireEndpoint(ctx context.Context, endpointLimitKey string) error {
-	reqChan := make(chan struct{}) // channel is closed when request can be processed by releaseEndpoint
+	waiter := &endpointWaiter{ready: make(chan struct{})} // ready is closed when the request gets a slot
 	_, _ = c.endpointQueues.LoadOrStoreWithFunc(endpointLimitKey, func(value *endpointQueue) *endpointQueue {
 		if value.processedCounter < c.endpointLimit {
-			close(reqChan)
 			value.processedCounter++
+			waiter.grant()
 			return value
 		}
-		value.orderedRequest = append(value.orderedRequest, reqChan)
+		waiter.element = value.waiters.PushBack(waiter)
 		return value
 	}, func() *endpointQueue {
-		close(reqChan)
+		waiter.grant()
 		return &endpointQueue{
 			processedCounter: 1,
 		}
 	})
 	select {
 	case <-ctx.Done():
-		c.releaseEndpoint(endpointLimitKey)
+		if !c.dequeueEndpoint(endpointLimitKey, waiter) {
+			c.releaseEndpoint(endpointLimitKey)
+		}
 		return ctx.Err()
-	case <-reqChan:
+	case <-waiter.ready:
 		return nil
 	}
 }
 
+// dequeueEndpoint removes a waiter that has not got a slot yet and reports
+// whether it did. It returns false when the waiter already holds a slot,
+// granted at once or by releaseEndpoint; the caller must then release it.
+func (c *LimitParallelRequests) dequeueEndpoint(endpointLimitKey string, waiter *endpointWaiter) bool {
+	dequeued := false
+	_, _ = c.endpointQueues.ReplaceWithFunc(endpointLimitKey, func(oldValue *endpointQueue, oldLoaded bool) (newValue *endpointQueue, doDelete bool) {
+		if !oldLoaded {
+			return nil, true
+		}
+		if !waiter.granted {
+			oldValue.waiters.Remove(waiter.element)
+			waiter.element = nil
+			dequeued = true
+		}
+		return oldValue, false
+	})
+	return dequeued
+}
+
 func (c *LimitParallelRequests) releaseEndpoint(endpointLimitKey string) {
 	_, _ = c.endpointQueues.ReplaceWithFunc(endpointLimitKey, func(oldValue *endpointQueue, oldLoaded bool) (newValue *endpointQueue, doDelete bool) {
-		if oldLoaded {
-			if len(oldValue.orderedRequest) > 0 {
-				reqChan := oldValue.orderedRequest[0]
-				oldValue.orderedRequest = oldValue.orderedRequest[1:]
-				close(reqChan)
-			} else {
-				oldValue.processedCounter--
-				if oldValue.processedCounter == 0 {
-					return nil, true
-				}
-			}
-			return oldValue, false
+		if !oldLoaded {
+			return nil, true
 		}
-		return nil, true
+		for front := oldValue.waiters.Front(); front != nil; front = oldValue.waiters.Front() {
+			oldValue.waiters.Remove(front)
+			if waiter, ok := front.Value.(*endpointWaiter); ok {
+				// The slot passes to the first waiter; processedCounter stays.
+				waiter.element = nil
+				waiter.grant()
+				return oldValue, false
+			}
+		}
+		oldValue.processedCounter--
+		if oldValue.processedCounter == 0 {
+			return nil, true
+		}
+		return oldValue, false
 	})
 }
 
