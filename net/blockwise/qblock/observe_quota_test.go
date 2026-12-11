@@ -325,3 +325,40 @@ func TestQBlockNotificationAfterOldBodyExpiredSupersedesCopy(t *testing.T) {
 	require.Equal(t, transfersBefore+1, qRetainedTransfers.Load())
 	qTestRequireBudgets(t, engine, bytesBefore, transfersBefore)
 }
+
+type qPanickingReader struct {
+	*bytes.Reader
+}
+
+func (r *qPanickingReader) Read([]byte) (int, error) {
+	panic("body reader panic")
+}
+
+func TestQBlockNotificationReaderPanicReleasesBudget(t *testing.T) {
+	for _, fullBudget := range []bool{false, true} {
+		t.Run(map[bool]string{false: "reserved", true: "borrowed"}[fullBudget], func(t *testing.T) {
+			bytesBefore, transfersBefore := qRetainedBytes.Load(), qRetainedTransfers.Load()
+			engine, generation, old := qTestNotificationEngine(t)
+			unfill := func() {}
+			if fullBudget {
+				unfill = qTestFillBytes(engine, 2)
+			}
+			retained := engine.qRetainedBytes.Load()
+			sequence := uint32(2)
+			response := qTestNotification(&sequence, 12)
+			response.SetBody(&qPanickingReader{Reader: bytes.NewReader(make([]byte, 12))})
+			require.Panics(t, func() { _, _ = engine.WriteNotification(response, nil) })
+			require.Equal(t, retained, engine.qRetainedBytes.Load(), "a panicking reader must not leak budget")
+			require.Same(t, old, engine.q2Senders[generation.key])
+			require.False(t, old.quotaLent)
+			require.Empty(t, engine.q2Loans)
+
+			sequence = 3
+			handled, err := engine.WriteNotification(qTestNotification(&sequence, 12), nil)
+			require.NoError(t, err, "a later replacement can borrow the quota again")
+			require.True(t, handled)
+			unfill()
+			qTestRequireBudgets(t, engine, bytesBefore, transfersBefore)
+		})
+	}
+}

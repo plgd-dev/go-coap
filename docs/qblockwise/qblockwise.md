@@ -210,9 +210,10 @@ registration response, and its latest Q-Block2 notification share one transfer
 slot. If a replacement notification cannot reserve its full body alongside the
 old one, it borrows the old body's byte quota and requires budget only for
 growth; one replacement at a time can borrow a given body's quota. A newer
-notification that arrives while a replacement is copied returns
-`qblock.ErrQBlockTooLarge` and keeps that older replacement from being
-retained, so the newest state is never overtaken by a stale one. While such a
+notification that arrives while a replacement is copied keeps that older
+replacement from being retained, so the newest state is never overtaken by a
+stale one; the newer one is retained if it can reserve its full body, and
+otherwise returns `qblock.ErrQBlockTooLarge`. While such a
 replacement copies its body, the old and the new body are both in memory but
 only the larger is charged, so transiently a connection's notification bodies
 can use up to about twice the retained-body budget. The bodies are supplied by

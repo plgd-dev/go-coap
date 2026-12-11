@@ -758,8 +758,18 @@ func (b *Engine[C]) cacheQBlock2NotificationWithExistingBody(ctx context.Context
 	b.q2Loans[key] = old
 	b.q2SendMu.Unlock()
 
-	// Read the application body without holding q2SendMu.
+	// Read the application body without holding q2SendMu. If the reader
+	// panics, the loan still ends and its bytes are released.
+	copied := false
+	defer func() {
+		if !copied {
+			b.q2SendMu.Lock()
+			b.abandonQ2LoanLocked(key, old, growth)
+			b.q2SendMu.Unlock()
+		}
+	}()
 	stored, err := b.snapshotQ2Body(ctx, response, size)
+	copied = true
 	if err == nil {
 		etag, _ := stored.GetOptionBytes(message.ETag)
 		response.SetOptionBytes(message.ETag, etag)
@@ -775,12 +785,7 @@ func (b *Engine[C]) cacheQBlock2NotificationWithExistingBody(ctx context.Context
 		err = b.validateQNotificationReplacementLocked(key, generation, old)
 	}
 	if err != nil {
-		if attached {
-			// old keeps its quota.
-			charged = growth
-		}
-		b.endQ2LoanLocked(key, old)
-		b.qReleaseBytes(charged)
+		b.abandonQ2LoanLocked(key, old, growth)
 		if stored != nil {
 			b.cc.ReleaseMessage(stored)
 		}
@@ -821,6 +826,18 @@ func (b *Engine[C]) endQ2LoanLocked(key string, old *q2SendTransfer) {
 	}
 	old.quotaLent = false
 	old.loanSuperseded = false
+}
+
+// abandonQ2LoanLocked ends a loan whose replacement is not retained and
+// releases the bytes charged for its copy: the growth, and the borrowed quota
+// too unless old is still retained and keeps it.
+func (b *Engine[C]) abandonQ2LoanLocked(key string, old *q2SendTransfer, growth int64) {
+	charged := growth
+	if b.q2Senders[key] != old {
+		charged += old.size
+	}
+	b.endQ2LoanLocked(key, old)
+	b.qReleaseBytes(charged)
 }
 
 // q2MaxSenders bounds the retained Q-Block2 response transfers of a connection.
@@ -904,14 +921,21 @@ func (b *Engine[C]) snapshotQ2NotificationBody(ctx context.Context, response *po
 		b.qReleaseBytes(size)
 		return nil, 0, ErrQBlockTooLarge
 	}
+	copied := false
+	defer func() {
+		// Also release the reservation if the body reader panics.
+		if !copied {
+			b.qReleaseBytes(size)
+			if reserveTransfer {
+				b.qReleaseTransfer()
+			}
+		}
+	}()
 	stored, err := b.snapshotQ2Body(ctx, response, size)
 	if err != nil {
-		b.qReleaseBytes(size)
-		if reserveTransfer {
-			b.qReleaseTransfer()
-		}
 		return nil, 0, err
 	}
+	copied = true
 	return stored, size, nil
 }
 
