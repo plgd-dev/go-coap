@@ -537,7 +537,8 @@ func TestReceivedMessageReaderTryPush(t *testing.T) {
 	require.True(t, queued)
 	require.False(t, full)
 	require.Same(t, active, <-cc.started)
-	queued, full = reader.TryPush(context.Background(), new(pool.Message))
+	waiting := new(pool.Message)
+	queued, full = reader.TryPush(context.Background(), waiting)
 	require.True(t, queued)
 	require.False(t, full)
 
@@ -551,9 +552,21 @@ func TestReceivedMessageReaderTryPush(t *testing.T) {
 	require.False(t, queued)
 	require.False(t, full)
 
+	// Stop before the handler resumes, so the waiting message is released by
+	// the shutdown and not handled.
+	stopped := make(chan struct{})
+	go func() {
+		reader.StopAndWait()
+		close(stopped)
+	}()
+	<-reader.private.stopping
 	close(cc.resume)
-	reader.StopAndWait()
-	<-cc.released
+	select {
+	case <-stopped:
+	case <-time.After(time.Second):
+		t.Fatal("StopAndWait did not finish")
+	}
+	require.Same(t, waiting, <-cc.released)
 	queued, full = reader.TryPush(context.Background(), new(pool.Message))
 	require.False(t, queued)
 	require.False(t, full)
