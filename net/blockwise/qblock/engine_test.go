@@ -231,6 +231,59 @@ func TestQBlock2BurstPacingRecoveryAndChangedToken(t *testing.T) {
 	require.Equal(t, 1, calls, "recovery must reuse the immutable response")
 }
 
+func TestQBlock2RecoveryServesExplicitBlocksAfterBound(t *testing.T) {
+	cc := &qTestTransport{testClient: newTestClient(), jobs: make(map[string]qBlockTestJob)}
+	b := New(cc, func(error) {})
+	defer b.CloseQBlockTransfers()
+	config := DefaultConfig()
+	config.MaxPayloads = maxQBlockPayloads
+	require.NoError(t, b.SetConfig(config))
+	body := bytes.Repeat([]byte{7}, 700*16)
+	handler := func(w *responsewriter.ResponseWriter[*qTestTransport], _ *pool.Message) {
+		require.NoError(t, w.SetResponse(codes.Content, message.AppOctets, bytes.NewReader(body)))
+	}
+	invoke := func(req *pool.Message) int64 {
+		w := responsewriter.New(cc.AcquireMessage(req.Context()), cc)
+		require.NoError(t, b.handleQBlock2(w, req, SZX16, nil, handler))
+		value, err := w.Message().GetOptionUint32(message.QBlock2)
+		require.NoError(t, err)
+		_, num, _, err := DecodeQBlockOption(value)
+		require.NoError(t, err)
+		return num
+	}
+	invoke(qTestRequest(t, "first", q2Control{0, true}))
+	cc.jobs = make(map[string]qBlockTestJob)
+	cc.sent = nil
+
+	// 1/M implies 2..255 and 257/M implies 258..259, which uses up the bound
+	// of implied blocks; the explicitly requested block 600 is still sent.
+	first := invoke(qTestRequest(t, "recover", q2Control{1, true}, q2Control{257, true}, q2Control{600, false}))
+	for range 10 {
+		for key, job := range cc.jobs {
+			delete(cc.jobs, key)
+			require.NoError(t, job.run())
+		}
+	}
+	require.Empty(t, cc.jobs)
+	got := make([]int64, 0, 1+len(cc.sent))
+	got = append(got, first)
+	for _, msg := range cc.sent {
+		value, err := msg.GetOptionUint32(message.QBlock2)
+		require.NoError(t, err)
+		_, num, _, err := DecodeQBlockOption(value)
+		require.NoError(t, err)
+		got = append(got, num)
+	}
+	require.Equal(t, append(q2Range(1, 255), 257, 258, 259, 600), got)
+
+	// An option past the bound is still validated: a block number that does
+	// not increase is answered with 4.00 (RFC 9177 Section 4.4).
+	w := responsewriter.New(cc.AcquireMessage(context.Background()), cc)
+	b.dispatchQBlock2(w, qTestRequest(t, "invalid",
+		q2Control{1, true}, q2Control{257, true}, q2Control{600, false}, q2Control{600, false}), SZX16, nil, handler)
+	require.Equal(t, codes.BadRequest, w.Message().Code())
+}
+
 func TestQBlockTransferLifecycleBudget(t *testing.T) {
 	bytesBefore, transfersBefore := qRetainedBytes.Load(), qRetainedTransfers.Load()
 	cc := newTestClient()

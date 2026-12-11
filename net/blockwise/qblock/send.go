@@ -508,43 +508,79 @@ func (b *Engine[C]) scheduleQ2Continuation(r *pool.Message, key string, szx SZX,
 	return schedule()
 }
 
+// q2RequestedBlocks returns the block numbers a Q-Block2 request asks for, in
+// increasing order, and whether it asks for the whole body. Every option is
+// validated. The NUM of each option is always included; there are at most
+// MaxPayloads of them (validQ2Family). Only the blocks implied by an M bit, the
+// rest of the MAX_PAYLOADS_SET after NUM (RFC 9177 Section 4.4), are bounded by
+// q2MaxImpliedBlocks, so a request yields at most MaxPayloads+256 numbers. The
+// client asks again for the implied blocks left out (RFC 9177 Section 7.2).
 func (b *Engine[C]) q2RequestedBlocks(r *pool.Message, szx SZX, count int64) ([]int64, bool, error) {
 	var nums []int64
 	previous := int64(-1)
 	wholeBody := false
+	implied := 0
 	for _, option := range r.Options() {
 		if option.ID != message.QBlock2 {
 			continue
 		}
-		value, _, err := message.DecodeUint32(option.Value)
+		num, more, err := decodeQ2RequestedOption(option, szx, previous, count)
 		if err != nil {
 			return nil, false, err
 		}
-		optionSZX, num, more, err := DecodeQBlockOption(value)
-		if err != nil || optionSZX != szx || num <= previous || num >= count {
-			return nil, false, ErrInvalidOptionBlock2
-		}
 		previous = num
-		last := num
-		if more {
-			last = b.config.setLast(num, count)
-			if num%b.config.MaxPayloads == 0 && optionCount(r, message.QBlock2) == 1 {
-				wholeBody = true
-			}
+		nums = appendQ2Num(nums, num)
+		if !more {
+			continue
 		}
-		nums = appendQ2Range(nums, num, last)
+		if num%b.config.MaxPayloads == 0 && optionCount(r, message.QBlock2) == 1 {
+			wholeBody = true
+		}
+		if implied < q2MaxImpliedBlocks {
+			nums, implied = appendQ2Implied(nums, b.config.setLast(num, count), implied)
+		}
 	}
 	return nums, wholeBody, nil
 }
 
-func appendQ2Range(nums []int64, first, last int64) []int64 {
-	if len(nums) > 0 {
-		first = max(first, nums[len(nums)-1]+1)
+// decodeQ2RequestedOption decodes one Q-Block2 option of a request and checks
+// that it uses szx and that its NUM is below count and above previous, so the
+// NUMs increase with no duplicates (RFC 9177 Section 4.4).
+func decodeQ2RequestedOption(option message.Option, szx SZX, previous, count int64) (int64, bool, error) {
+	value, _, err := message.DecodeUint32(option.Value)
+	if err != nil {
+		return 0, false, err
 	}
-	for num := first; num <= last; num++ {
-		nums = append(nums, num)
+	optionSZX, num, more, err := DecodeQBlockOption(value)
+	if err != nil || optionSZX != szx || num <= previous || num >= count {
+		return 0, false, ErrInvalidOptionBlock2
+	}
+	return num, more, nil
+}
+
+// q2MaxImpliedBlocks bounds the blocks one request implies by M bits to a
+// single maximum-sized MAX_PAYLOADS_SET. A whole-body or Continue request
+// implies at most one set, so the bound applies only to recovery requests with
+// several M-bit options and MaxPayloads of 17 or more.
+const q2MaxImpliedBlocks = maxQBlockPayloads
+
+// appendQ2Num appends num unless an earlier option already implied it, so a
+// block requested twice is sent once (RFC 9177 Section 4.4).
+func appendQ2Num(nums []int64, num int64) []int64 {
+	if len(nums) == 0 || num > nums[len(nums)-1] {
+		return append(nums, num)
 	}
 	return nums
+}
+
+// appendQ2Implied appends the blocks after the last number in nums up to last,
+// while fewer than q2MaxImpliedBlocks were implied, and returns the new count.
+func appendQ2Implied(nums []int64, last int64, implied int) ([]int64, int) {
+	for num := nums[len(nums)-1] + 1; num <= last && implied < q2MaxImpliedBlocks; num++ {
+		nums = append(nums, num)
+		implied++
+	}
+	return nums, implied
 }
 
 func (b *Engine[C]) q2SetDelay(key string) time.Duration {
