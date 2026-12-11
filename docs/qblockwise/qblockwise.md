@@ -155,6 +155,12 @@ Observe is also supported: the registration body is uploaded with Q-Block1, and
 the initial response and subsequent notifications use Q-Block2. The registration
 token is preserved across the FETCH upload. Original notification payloads carry
 Observe; recovery traffic does not re-register.
+To let a Reset to a Q-Block2 notification cancel the observation (RFC 7641
+section 4.5), the server records the message ID of each notification payload
+for EXCHANGE_LIFETIME. These records are bounded to 4,096 per connection and
+262,144 per process, apart from the Q-Block exchange tokens. When no record can
+be kept, the notification is still sent, and a Reset to it does not cancel the
+Q-Block observation; the client can still deregister with Observe 1.
 
 Block2 response transfers are scoped by the authenticated OSCORE identity, so
 requests from different identities can safely share an endpoint and token.

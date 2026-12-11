@@ -1292,6 +1292,16 @@ type qNotificationMID struct {
 	expires time.Time
 }
 
+// rememberQNotification records the message ID of an outgoing Q-Block2
+// notification, so that a Reset to it cancels the Q-Block observation
+// (RFC 7641 section 4.5, RFC 9177 section 4.4). The record is best effort: a
+// connection keeps at most 4096 of them and the process at most
+// qBlockMetadataLimit, separately from the Q-Block exchange tokens, and each
+// expires after EXCHANGE_LIFETIME (RFC 7252 section 4.8.2). When no record can
+// be kept the notification is still sent, rather than failing the
+// notification of every observer once one peer has used the budget; a Reset to
+// such a notification then does not cancel the Q-Block observation, but the
+// client can still deregister with Observe 1 (RFC 7641 section 3.6).
 func (cc *Conn) rememberQNotification(msg *pool.Message) error {
 	if !cc.qBlockAllowed() {
 		return nil
@@ -1322,7 +1332,9 @@ func (cc *Conn) rememberQNotification(msg *pool.Message) error {
 	return nil
 }
 
-// sweepQNotificationMIDs requires qRoutesMu to be held.
+// sweepQNotificationMIDs drops expired notification records. It scans the
+// records at most once a minute, so a busy connection does not scan them for
+// every notification. It requires qRoutesMu to be held.
 func (cc *Conn) sweepQNotificationMIDs(now time.Time) {
 	if now.Before(cc.qNotificationSweep) {
 		return

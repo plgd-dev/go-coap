@@ -1176,7 +1176,7 @@ func qControlSessionMessage(typ message.Type, code codes.Code, option message.Op
 func TestQBlockNotificationsForgottenOnDeregistration(t *testing.T) {
 	for _, code := range []codes.Code{codes.GET, codes.FETCH} {
 		t.Run(code.String(), func(t *testing.T) {
-			before := qBlockRetainedTokens.Load()
+			before := qBlockRetainedNotificationMIDs.Load()
 			cc := &Conn{
 				session: qContextSession{ctx: context.Background()}, messagePool: pool.New(0, 0),
 				qBlockwiseMode: blockwise.QBlockwiseOnly,
@@ -1192,7 +1192,7 @@ func TestQBlockNotificationsForgottenOnDeregistration(t *testing.T) {
 			notification.SetObserve(10)
 			notification.SetOptionUint32(message.QBlock2, 0)
 			require.NoError(t, cc.rememberQNotification(notification))
-			require.Equal(t, before+1, qBlockRetainedTokens.Load())
+			require.Equal(t, before+1, qBlockRetainedNotificationMIDs.Load())
 
 			deregistration := cc.AcquireMessage(context.Background())
 			defer cc.ReleaseMessage(deregistration)
@@ -1200,7 +1200,7 @@ func TestQBlockNotificationsForgottenOnDeregistration(t *testing.T) {
 			deregistration.SetToken([]byte("observe"))
 			deregistration.SetObserve(1)
 			cc.checkQObservationCancellation(deregistration)
-			require.Equal(t, before, qBlockRetainedTokens.Load())
+			require.Equal(t, before, qBlockRetainedNotificationMIDs.Load())
 			require.Empty(t, cc.qNotificationMIDs)
 		})
 	}
