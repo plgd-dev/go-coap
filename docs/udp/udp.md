@@ -238,6 +238,10 @@ any method that carries an Observe option other than a single deregistration
 (`Observe: 1`). Set a token, or use `Observe`, which generates one. Over TCP,
 `Do`, `DoObserve` and `WriteMessage` follow the same rule.
 
+Over OSCORE, an unprotected error response received while an observation is
+active is not delivered to the callback and does not end the observation; see
+the [OSCORE guide](../oscore/oscore.md).
+
 For UDP peer matching behind proxies and Kubernetes Services, see the
 [Kubernetes networking guide](../kubernetes/kubernetes.md).
 

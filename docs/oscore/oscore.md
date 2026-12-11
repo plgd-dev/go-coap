@@ -305,6 +305,13 @@ They are not authenticated origin responses and may be spoofed by an on-path
 attacker. Direct OSCORE exchanges continue to reject unprotected application
 errors.
 
+An observation treats both kinds of unprotected error alike. An unprotected
+error answering the registration makes `Observe` fail and sends a
+deregistration, because the server may have registered the observation. Once
+the observation is active, an unprotected error is not delivered to the
+callback, does not end the observation and does not change the Observe
+sequence or the ETag sent in the deregistration (RFC 8613 Appendix D.5.3).
+
 Server endpoints can opt into sending ordinary OSCORE processing-error
 responses with `options.WithOSCOREErrorResponses()`. It is disabled by default;
 when enabled, UDP/DTLS replies only to Confirmable requests, while TCP responds

@@ -411,8 +411,9 @@ func NewHandler[C Client](cc C, next HandlerFunc[C], do DoFunc) *Handler[C] {
 type respObservationMessage struct {
 	code         codes.Code
 	notSupported bool
-	// unprotected marks an OSCORE processing error the server did not
-	// protect: anyone on the path could have sent it (RFC 8613 section 7.4).
+	// unprotected marks an OSCORE error response without OSCORE protection:
+	// anyone on the path could have sent it (RFC 8613 section 8.3 and
+	// Appendix D.5.3).
 	unprotected bool
 }
 
@@ -527,12 +528,12 @@ func (o *Observation[C]) handleNotification(r *pool.Message) bool {
 // not delivered.
 func (o *Observation[C]) handle(r *pool.Message) bool {
 	hasObserve := r.HasOption(message.Observe)
-	unprotectedProcessingError := oscore.IsUnprotectedProcessingError(r.Context())
-	if !o.settleRegistration(r, hasObserve, unprotectedProcessingError) {
+	unprotected := isUnprotectedError(r)
+	if !o.settleRegistration(r, hasObserve, unprotected) {
 		// Matched, so not passed on, but not delivered.
 		return true
 	}
-	shouldCleanUp := !hasObserve && !unprotectedProcessingError
+	shouldCleanUp := !hasObserve && !unprotected
 	o.callbacks.mutex.Lock()
 	if matched, admitted := o.admit(shouldCleanUp); !admitted {
 		o.callbacks.mutex.Unlock()
@@ -548,7 +549,7 @@ func (o *Observation[C]) handle(r *pool.Message) bool {
 	var run bool
 	var copyErr error
 	if notify {
-		run, copyErr = o.enqueue(r, unprotectedProcessingError, shouldCleanUp)
+		run, copyErr = o.enqueue(r, unprotected, shouldCleanUp)
 	}
 	o.callbacks.mutex.Unlock()
 	if logged != nil {
@@ -771,6 +772,14 @@ func (o *Observation[C]) cancel() bool {
 	return o.cleanUp()
 }
 
+// isUnprotectedError reports whether r is an OSCORE error response without
+// OSCORE protection: an OSCORE processing error (RFC 8613 section 8.3) or an
+// error of a proxy for a proxied OSCORE request. It is not authenticated, so
+// a client must not act on it (RFC 8613 Appendix D.5.3).
+func isUnprotectedError(r *pool.Message) bool {
+	return oscore.IsUnprotectedProcessingError(r.Context()) || oscore.IsUnprotectedProxyError(r.Context())
+}
+
 func (o *Observation[C]) cleanUp() bool {
 	if !o.active.CompareAndSwap(true, false) {
 		return false
@@ -907,14 +916,19 @@ func (o *Observation[C]) setDeregistration(req *pool.Message, opts ...message.Op
 }
 
 func (o *Observation[C]) wantBeNotified(r *pool.Message) bool {
+	if isUnprotectedError(r) {
+		// Once the observation is registered, an unprotected OSCORE error
+		// is not delivered: anyone on the path could have sent it, so it
+		// neither ends the observation nor reaches the callback (RFC 8613
+		// Appendix D.5.3), and its Observe (RFC 8613 section 4.1.3.5.2) and
+		// ETag (class E, RFC 8613 Figure 5) do not change its state.
+		if o.observationHandler.debug != nil {
+			o.observationHandler.debugf("observation: unprotected OSCORE error ignored code=%v mid=%d token=%x", r.Code(), r.MessageID(), r.Token())
+		}
+		return false
+	}
 	obsSequence, err := r.Observe()
 	if err != nil {
-		return true
-	}
-	if oscore.IsUnprotectedProcessingError(r.Context()) {
-		// Anyone on the path can send an unprotected OSCORE error (RFC 8613
-		// section 8.4), so its Observe and ETag options are not trusted: they
-		// neither order later notifications nor go into the deregistration.
 		return true
 	}
 	now := time.Now()

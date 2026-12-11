@@ -301,6 +301,23 @@ func TestNewObservationDeregistersWhenAnsweredByUnprotectedOSCOREError(t *testin
 	requireDeregistered(t, sent)
 }
 
+func TestNewObservationDeregistersWhenAnsweredByUnprotectedProxyError(t *testing.T) {
+	cc := &deregisterClient{ctx: context.Background(), written: make(chan struct{})}
+	handler, sent := newDeregisterHandler(cc)
+	go func() {
+		<-cc.written
+		resp := pool.NewMessage(oscore.ContextWithUnprotectedProxyError(context.Background()))
+		resp.SetCode(codes.BadGateway)
+		resp.SetToken(message.Token("observe"))
+		handler.HandleNotification(resp)
+	}()
+
+	o, err := handler.NewObservation(newObserveRequest(context.Background(), t), func(*pool.Message) {})
+	require.Error(t, err)
+	require.Nil(t, o)
+	requireDeregistered(t, sent)
+}
+
 func TestNewObservationDoesNotDeregisterRefusedRegistration(t *testing.T) {
 	cc := &deregisterClient{ctx: context.Background(), written: make(chan struct{})}
 	handler, sent := newDeregisterHandler(cc)

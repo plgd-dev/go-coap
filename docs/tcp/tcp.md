@@ -82,6 +82,10 @@ always requires a token. `Do` and `WriteMessage` return
 method that carries an Observe option other than a single deregistration
 (`Observe: 1`). Set a token, or use `Observe`, which generates one.
 
+Over OSCORE, an unprotected error response received while an observation is
+active is not delivered to the callback and does not end the observation; see
+the [OSCORE guide](../oscore/oscore.md).
+
 ## Observe callbacks
 
 An Observe callback runs for one notification at a time, in the order the
