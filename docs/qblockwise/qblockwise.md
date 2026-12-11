@@ -62,10 +62,13 @@ cc, err := udp.Dial(addr,
 | `MaxLatency` | 100 s | Positive, at most 24 hours; used in derived lifetimes. |
 
 These bounds are local resource/overflow policies, not RFC-specified maxima.
-A Q-Block2 request is also bounded: every block number named in a Q-Block2
-option is served, but the blocks implied by M bits (the rest of each
-`MAX_PAYLOADS_SET`) are limited to 256 per request, so one request selects at
-most `MaxPayloads + 256` blocks. A whole-body or Continue request implies at
+A Q-Block2 request is also bounded: the block numbers named in its first
+`MaxPayloads` Q-Block2 options are served, and the blocks implied by M bits
+(the rest of each `MAX_PAYLOADS_SET`) are limited to 256 per request, so one
+request selects at most `MaxPayloads + 256` blocks. RFC 9177 does not limit the
+Q-Block2 options of a request, so more options are not an error; every option
+is still validated. Requested blocks beyond the body are left out rather than
+discarding the response the handler produced. A whole-body or Continue request implies at
 most one set, so the bound matters only for recovery requests with several
 M-bit options and `MaxPayloads` of 17 or more. Implied blocks past the bound are
 left out silently; the client asks for them in a later recovery request.

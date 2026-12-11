@@ -222,7 +222,7 @@ func (b *Engine[C]) parseQBlock2(r *pool.Message) (SZX, int64, bool, error) {
 	if err != nil || szx > qBlockMaxSZX {
 		return 0, 0, false, errQBlockBadOption
 	}
-	if _, _, requestedErr := b.q2RequestedBlocks(r, szx, qBlockMaxNUM+1); requestedErr != nil {
+	if requestedErr := validQ2RequestedOptions(r, szx); requestedErr != nil {
 		return 0, 0, false, requestedErr
 	}
 	if r.HasOption(message.Observe) {
@@ -234,9 +234,30 @@ func (b *Engine[C]) parseQBlock2(r *pool.Message) (SZX, int64, bool, error) {
 	return szx, num, more, nil
 }
 
+// validQ2Family reports whether the Q-Block2 options of r may be combined
+// with its other block options. RFC 9177 does not limit how many Q-Block2
+// options a request has, so their number is not checked here:
+// q2RequestedBlocks answers at most MAX_PAYLOADS of them.
 func (b *Engine[C]) validQ2Family(r *pool.Message) bool {
-	return optionCount(r, message.QBlock2) <= int(b.config.MaxPayloads) && !r.HasOption(message.Block1) &&
-		!r.HasOption(message.Block2) && !r.HasOption(message.QBlock1)
+	return !r.HasOption(message.Block1) && !r.HasOption(message.Block2) && !r.HasOption(message.QBlock1)
+}
+
+// validQ2RequestedOptions checks that every Q-Block2 option of r uses szx and
+// that their NUMs increase with no duplicates (RFC 9177 Section 4.4), without
+// building the list of the blocks they ask for.
+func validQ2RequestedOptions(r *pool.Message, szx SZX) error {
+	previous := int64(-1)
+	for _, option := range r.Options() {
+		if option.ID != message.QBlock2 {
+			continue
+		}
+		num, _, err := decodeQ2RequestedOption(option, szx, previous)
+		if err != nil {
+			return err
+		}
+		previous = num
+	}
+	return nil
 }
 
 func (b *Engine[C]) q2ResponseKey(r *pool.Message, remoteAddr net.Addr, num int64, more bool, identity string) (string, error) {
@@ -508,32 +529,43 @@ func (b *Engine[C]) scheduleQ2Continuation(r *pool.Message, key string, szx SZX,
 	return schedule()
 }
 
-// q2RequestedBlocks returns the block numbers a Q-Block2 request asks for, in
-// increasing order, and whether it asks for the whole body. Every option is
-// validated. The NUM of each option is always included; there are at most
-// MaxPayloads of them (validQ2Family). Only the blocks implied by an M bit, the
-// rest of the MAX_PAYLOADS_SET after NUM (RFC 9177 Section 4.4), are bounded by
-// q2MaxImpliedBlocks, so a request yields at most MaxPayloads+256 numbers. The
-// client asks again for the implied blocks left out (RFC 9177 Section 7.2).
+// q2RequestedBlocks returns the block numbers below count a Q-Block2 request
+// asks for, in increasing order, and whether it asks for the whole body.
+// Every option is validated. The blocks of the first MaxPayloads options are
+// included; RFC 9177 does not limit the options of a request, but at most
+// MAX_PAYLOADS payloads are sent at a time (RFC 9177 Section 7.2). Blocks
+// beyond the body are left out: the body is known only once the handler has
+// produced it, and its response is still sent. Only the blocks implied by an
+// M bit, the rest of the MAX_PAYLOADS_SET after NUM (RFC 9177 Section 4.4),
+// are bounded by q2MaxImpliedBlocks, so a request yields at most
+// MaxPayloads+256 numbers. The client asks again for the blocks left out
+// (RFC 9177 Section 7.2). A request whose first block is beyond the body
+// yields no number for it, which the caller rejects.
 func (b *Engine[C]) q2RequestedBlocks(r *pool.Message, szx SZX, count int64) ([]int64, bool, error) {
 	var nums []int64
 	previous := int64(-1)
 	wholeBody := false
+	single := optionCount(r, message.QBlock2) == 1
 	implied := 0
+	explicit := int64(0)
 	for _, option := range r.Options() {
 		if option.ID != message.QBlock2 {
 			continue
 		}
-		num, more, err := decodeQ2RequestedOption(option, szx, previous, count)
+		num, more, err := decodeQ2RequestedOption(option, szx, previous)
 		if err != nil {
 			return nil, false, err
 		}
 		previous = num
+		if num >= count || explicit >= b.config.MaxPayloads {
+			continue
+		}
+		explicit++
 		nums = appendQ2Num(nums, num)
 		if !more {
 			continue
 		}
-		if num%b.config.MaxPayloads == 0 && optionCount(r, message.QBlock2) == 1 {
+		if num%b.config.MaxPayloads == 0 && single {
 			wholeBody = true
 		}
 		if implied < q2MaxImpliedBlocks {
@@ -544,15 +576,15 @@ func (b *Engine[C]) q2RequestedBlocks(r *pool.Message, szx SZX, count int64) ([]
 }
 
 // decodeQ2RequestedOption decodes one Q-Block2 option of a request and checks
-// that it uses szx and that its NUM is below count and above previous, so the
-// NUMs increase with no duplicates (RFC 9177 Section 4.4).
-func decodeQ2RequestedOption(option message.Option, szx SZX, previous, count int64) (int64, bool, error) {
+// that it uses szx and that its NUM is above previous, so the NUMs increase
+// with no duplicates (RFC 9177 Section 4.4).
+func decodeQ2RequestedOption(option message.Option, szx SZX, previous int64) (int64, bool, error) {
 	value, _, err := message.DecodeUint32(option.Value)
 	if err != nil {
 		return 0, false, err
 	}
 	optionSZX, num, more, err := DecodeQBlockOption(value)
-	if err != nil || optionSZX != szx || num <= previous || num >= count {
+	if err != nil || optionSZX != szx || num <= previous {
 		return 0, false, ErrInvalidOptionBlock2
 	}
 	return num, more, nil
