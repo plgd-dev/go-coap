@@ -166,10 +166,6 @@ type BlockWise[C Client] struct {
 	// and dropping the older transfer of its observation under the other one
 	// a single step for the lookup of Block2 continuations.
 	fetchNotificationsMutex sync.RWMutex
-	// afterFetchObservationMiss, when set by a test, runs after a lookup of a
-	// notification written outside a handler found no FETCH registration,
-	// before the registration is checked again under fetchNotificationsMutex.
-	afterFetchObservationMiss func()
 }
 
 // fetchObservationEntry is the match of a FETCH Observe registration and when
@@ -1723,8 +1719,8 @@ func (b *BlockWise[C]) fetchObservationMatchOrDrop(observation fetchObservation)
 	if match, ok := b.fetchObservationMatch(observation); ok {
 		return match, true, false
 	}
-	if b.afterFetchObservationMiss != nil {
-		b.afterFetchObservationMiss()
+	if afterFetchObservationMiss != nil {
+		afterFetchObservationMiss()
 	}
 	if !b.hasFetchObservationState(observation) {
 		return sendingMatch{}, false, false
@@ -1740,6 +1736,11 @@ func (b *BlockWise[C]) fetchObservationMatchOrDrop(observation fetchObservation)
 	return match, ok, len(dropped) > 0
 }
 
+// afterFetchObservationMiss, set only by tests, runs after a lookup of a
+// notification written outside a handler found no FETCH registration, before
+// the registration is checked again under fetchNotificationsMutex.
+var afterFetchObservationMiss func()
+
 // forgetFetchObservationOrDrop forgets the FETCH Observe registration of
 // observation and returns its match, for a final response that ends it (RFC
 // 7641 section 3.2); its transfers are dropped when the response is stored.
@@ -1748,6 +1749,12 @@ func (b *BlockWise[C]) fetchObservationMatchOrDrop(observation fetchObservation)
 // meanwhile is neither forgotten nor loses its transfers.
 func (b *BlockWise[C]) forgetFetchObservationOrDrop(observation fetchObservation) (sendingMatch, bool) {
 	// Most responses written outside a handler end no FETCH observation.
+	// A registration remembered right after this check does not need the
+	// lock: the response is then stored as a plain transfer under the key of
+	// its token, without a matching key, so it is not indexed. A FETCH
+	// continuation is looked up under a key derived from its request (see
+	// getMessageExchangeKey) or through the index, so it never selects that
+	// response, and the transfers of the registration stay reachable.
 	if !b.hasFetchObservationState(observation) {
 		return sendingMatch{}, false
 	}

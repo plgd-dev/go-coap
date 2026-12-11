@@ -9,6 +9,8 @@ import (
 
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
+	"github.com/plgd-dev/go-coap/v3/message/pool"
+	"github.com/plgd-dev/go-coap/v3/net/oscore"
 	"github.com/plgd-dev/go-coap/v3/net/responsewriter"
 	"github.com/plgd-dev/go-coap/v3/pkg/cache"
 	"github.com/stretchr/testify/require"
@@ -162,8 +164,9 @@ func TestNotificationWithoutARegistrationKeepsTheTransferOfANewRegistration(t *t
 	evicted := storeFetchObserveTransfer(t, bw, cc, remote, token, 41)
 	var generation uint64
 	var newTransfer *sendingMessage
-	bw.afterFetchObservationMiss = func() {
-		bw.afterFetchObservationMiss = nil
+	t.Cleanup(func() { afterFetchObservationMiss = nil })
+	afterFetchObservationMiss = func() {
+		afterFetchObservationMiss = nil
 		generation = bw.replaceFetchObservation(observation, sendingMatch{code: codes.FETCH, endpoint: remote.String()})
 		newTransfer = storeFetchObserveTransferOf(t, bw, cc, remote, token, 42, generation)
 	}
@@ -195,11 +198,12 @@ func TestFinalResponseWithoutARegistrationKeepsALaterRegistration(t *testing.T) 
 	observation := newFetchObservation(remote.String(), token, blockProtectionIdentity{})
 	evicted := storeFetchObserveTransfer(t, bw, cc, remote, token, 41)
 	register := func() {
-		bw.afterFetchObservationMiss = nil
+		afterFetchObservationMiss = nil
 		generation := bw.replaceFetchObservation(observation, sendingMatch{code: codes.FETCH, endpoint: remote.String()})
 		storeFetchObserveTransferOf(t, bw, cc, remote, token, 42, generation)
 	}
-	bw.afterFetchObservationMiss = register
+	t.Cleanup(func() { afterFetchObservationMiss = nil })
+	afterFetchObservationMiss = register
 
 	final := cc.AcquireMessage(t.Context())
 	defer cc.ReleaseMessage(final)
@@ -208,7 +212,7 @@ func TestFinalResponseWithoutARegistrationKeepsALaterRegistration(t *testing.T) 
 	match := bw.trackWrittenResponse(final, remote.String(), blockProtectionIdentity{})
 	require.False(t, match.endsObservation)
 	require.True(t, evicted.superseded.Load(), "the transfer of the evicted registration is dropped")
-	if bw.afterFetchObservationMiss != nil {
+	if afterFetchObservationMiss != nil {
 		// The final response checked and dropped in one step; the
 		// registration comes after it.
 		register()
@@ -217,4 +221,68 @@ func TestFinalResponseWithoutARegistrationKeepsALaterRegistration(t *testing.T) 
 	_, ok := bw.fetchObservationMatch(observation)
 	require.True(t, ok, "the later registration is remembered")
 	require.NotNil(t, bw.sendingMessagesCache.Load(42), "the transfer of the later registration is kept")
+}
+
+// A final response written outside a handler while the token has no FETCH
+// registration, such as one ending an observation whose registration was
+// evicted, may be written while a new registration with the token is
+// handled, after the registration was looked up and before it is remembered.
+// It is stored under the key of its token without a matching key, so it is
+// not indexed; a Block2 continuation of the registration, looked up under the
+// key of its request or through the index, gets the blocks of the latest
+// notification of the registration, not of the final response (RFC 7959
+// section 2.6).
+func TestFinalResponseWrittenWhileARegistrationIsHandledIsNotContinued(t *testing.T) {
+	clientA := oscore.RequestInfo{Protected: true, RecipientID: []byte(testClientARecipientID)}
+	token := message.Token{0x01}
+	s := newFetchObserveScope(t)
+
+	req := s.cc.AcquireMessage(t.Context())
+	defer s.cc.ReleaseMessage(req)
+	req.SetCode(codes.FETCH)
+	req.SetType(message.Confirmable)
+	req.SetToken(token)
+	require.NoError(t, req.SetPath("/fetch"))
+	req.SetContentFormat(message.AppJSON)
+	req.SetContext(oscore.ContextWithRequestInfo(req.Context(), clientA))
+	req.SetObserve(0)
+	req.SetBody(bytes.NewReader([]byte("query")))
+	resp := s.cc.AcquireMessage(t.Context())
+	resp.SetToken(token)
+	w := responsewriter.New(resp, s.cc)
+	defer func() { s.cc.ReleaseMessage(w.Message()) }()
+	s.bw.Handle(w, req, SZX1024, 64*1024, s.remote, func(w *responsewriter.ResponseWriter[*testClient], _ *pool.Message) {
+		// The application ends an earlier observation with this token, whose
+		// registration is no longer remembered, while it answers the new one.
+		final := s.cc.AcquireMessage(oscore.ContextWithRequestInfo(t.Context(), clientA))
+		defer s.cc.ReleaseMessage(final)
+		final.SetCode(codes.Content)
+		final.SetToken(token)
+		final.SetBody(bytes.NewReader(fetchObserveRepresentation('F')))
+		require.NoError(t, s.bw.WriteMessage(final, SZX1024, 64*1024, s.remote, func(m *pool.Message) error {
+			s.cc.ReleaseMessage(m)
+			return nil
+		}))
+		require.NoError(t, w.SetResponse(codes.Content, message.TextPlain, bytes.NewReader(fetchObserveRepresentation('A'))))
+		w.Message().SetObserve(1)
+	})
+	require.Equal(t, codes.Content, w.Message().Code())
+	finalKey, err := getExchangeKey(token, s.remote)
+	require.NoError(t, err)
+	finalKey = scopeExchangeKeyToIdentity(finalKey, blockProtectionIdentityFromRequestInfo(clientA))
+	final := s.bw.sendingMessagesCache.Load(finalKey)
+	require.NotNil(t, final, "the final response is stored under the key of its token")
+	require.Zero(t, final.Data().matchingKey.Load(), "and is not indexed")
+
+	// A notification of the new registration, written outside a handler as
+	// the final response was, has the key of the final response, so it is
+	// stored under notificationExchangeKey.
+	s.notify(token, clientA, 'X')
+
+	block1, err := EncodeBlockOption(SZX1024, 1, false)
+	require.NoError(t, err)
+	resumed := s.fetch(token, &block1, clientA)
+	require.Equal(t, codes.Content, resumed.code)
+	require.Equal(t, 0, s.handlerCalls, "the continuation is served from the stored transfer")
+	require.Equal(t, fetchObserveRepresentation('X')[testBlock1Size:2*testBlock1Size], resumed.payload)
 }
