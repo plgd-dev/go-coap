@@ -851,6 +851,13 @@ func TestBlockWiseReceiveBlock1DeliversRequestWithoutRequestTag(t *testing.T) {
 	require.Equal(t, []bool{false}, r.deliveredTagged)
 }
 
+func TestBlockWiseReceiveSingleBlock1DeliversRequestWithoutRequestTag(t *testing.T) {
+	r := newBlock1Receiver(t, time.Minute)
+	r.requestTag = []byte("upload1")
+	require.Equal(t, codes.Changed, r.send(0, false).code)
+	require.Equal(t, []bool{false}, r.deliveredTagged)
+}
+
 func TestBlockWiseReceiveBlock1OtherRequestTagDoesNotJoinTransfer(t *testing.T) {
 	for _, otherToken := range []message.Token{{0x01}, {0x02}} {
 		r := newBlock1Receiver(t, time.Minute)

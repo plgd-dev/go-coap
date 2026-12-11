@@ -1946,6 +1946,11 @@ func (b *BlockWise[C]) handleUncachedReceivedBlock(
 		if tooLarge, errS := b.rejectTooLarge(w, r, block.blockType, block.token, 0); tooLarge || errS != nil {
 			return true, errS
 		}
+		if block.blockType == message.Block1 {
+			// A body sent in one block has no other blocks to tie together
+			// (RFC 9175 section 3.2): the handler does not see Request-Tag.
+			r.Remove(message.RequestTag)
+		}
 		next(w, r)
 		return true, nil
 	}

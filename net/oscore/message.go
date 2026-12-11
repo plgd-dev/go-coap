@@ -108,7 +108,7 @@ func SplitOptions(options message.Options) (OptionSplit, error) {
 // MatchesObserveRegistration reports whether options describe the same
 // Observe registration, ignoring Observe and ETag as required for cancellation,
 // and Request-Tag, which a block-wise transfer of the request body chooses
-// anew for each request (RFC 9175 section 3.5).
+// anew for each request (RFC 9175 section 3.3).
 func MatchesObserveRegistration(registration, cancellation message.Options) bool {
 	filter := func(options message.Options) message.Options {
 		result := make(message.Options, 0, len(options))
