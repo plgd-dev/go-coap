@@ -28,6 +28,7 @@ type q2SendTransfer struct {
 	delay                  time.Duration
 	asyncSendPending       bool
 	asyncWaiters           map[string]q2AsyncWaiter
+	asyncRecoveryWaiters   int
 	identity               string
 	mode                   message.Type
 	hasRequestMessageID    bool
@@ -40,22 +41,23 @@ type q2SendTransfer struct {
 	superseded bool
 }
 
-// q2AsyncWaiter is a CON payload job parked in the bounded connection
-// scheduler while another payload of the same transfer awaits its ACK.
+// q2AsyncWaiter is a CON payload job parked on its transfer while another
+// payload of the transfer awaits its ACK.
 type q2AsyncWaiter struct {
 	transport Transport
 	run       func() error
+	recovery  bool
 }
 
-// cancelPendingSends must be called with q2SendMu held.
-func (t *q2SendTransfer) cancelPendingSends() {
-	if t.cancelAsyncSend != nil {
-		t.cancelAsyncSend()
+// cancelQ2PendingSendsLocked cancels the CON payload awaiting an ACK and drops
+// the jobs parked behind it. q2SendMu must be held.
+func (b *Engine[C]) cancelQ2PendingSendsLocked(transfer *q2SendTransfer) {
+	if transfer.cancelAsyncSend != nil {
+		transfer.cancelAsyncSend()
 	}
-	for key, waiter := range t.asyncWaiters {
-		waiter.transport.CancelQBlock(key)
-	}
-	t.asyncWaiters = nil
+	b.q2AsyncRecoveryWaiters -= transfer.asyncRecoveryWaiters
+	transfer.asyncRecoveryWaiters = 0
+	transfer.asyncWaiters = nil
 }
 
 type q2ResponseLoadContext struct {
@@ -170,7 +172,7 @@ func (b *Engine[C]) invalidateTerminalQ2Observation(r *pool.Message, remoteAddr 
 		return
 	}
 	delete(b.q2Senders, key)
-	transfer.cancelPendingSends()
+	b.cancelQ2PendingSendsLocked(transfer)
 	b.q2SendBytes -= transfer.size
 	b.qReleaseBytes(transfer.size)
 	b.qReleaseTransfer()
@@ -287,7 +289,7 @@ func (b *Engine[C]) removeQ2SenderLocked(key string) {
 		transport.CancelQBlock("q2:" + key)
 	}
 	delete(b.q2Senders, key)
-	transfer.cancelPendingSends()
+	b.cancelQ2PendingSendsLocked(transfer)
 	b.q2SendBytes -= transfer.size
 	b.qReleaseBytes(transfer.size)
 	b.qReleaseTransfer()
@@ -649,6 +651,9 @@ func (b *Engine[C]) cacheQBlock2Notification(ctx context.Context, key, identity 
 		size: size, identity: identity, mode: mode, hasRequestMessageID: hasRequestMessageID,
 		requestMessageID: requestMID,
 		sentThrough:      -1, delay: b.config.nonDelay(),
+		// WriteNotification sends the first CON payload of a notification
+		// itself and ends this claim when it completes.
+		asyncSendPending: generation != nil && mode == message.Confirmable,
 	}
 	// Only cancellation is used: each send keeps its own request context values.
 	transfer.asyncSendContext, transfer.cancelAsyncSend = context.WithCancel(context.Background())

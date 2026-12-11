@@ -93,7 +93,7 @@ func (b *Engine[C]) CloseQBlockTransfers() {
 	}
 	for key, transfer := range b.q2Senders {
 		delete(b.q2Senders, key)
-		transfer.cancelPendingSends()
+		b.cancelQ2PendingSendsLocked(transfer)
 		b.qReleaseBytes(transfer.size)
 		b.qReleaseTransfer()
 		b.cc.ReleaseMessage(transfer.message)

@@ -40,7 +40,7 @@ func (b *Engine[C]) CancelQBlockObservation(token message.Token, remote net.Addr
 		b.qReleaseTransfer()
 		if transfer := b.q2Senders[observation.key]; transfer != nil {
 			delete(b.q2Senders, observation.key)
-			transfer.cancelPendingSends()
+			b.cancelQ2PendingSendsLocked(transfer)
 			b.q2SendBytes -= transfer.size
 			b.qReleaseBytes(transfer.size)
 			b.qReleaseTransfer()
@@ -86,7 +86,7 @@ func (b *Engine[C]) registerQObservation(r *pool.Message, remote net.Addr, szx S
 		}
 		if transfer := b.q2Senders[previous.key]; transfer != nil {
 			delete(b.q2Senders, previous.key)
-			transfer.cancelPendingSends()
+			b.cancelQ2PendingSendsLocked(transfer)
 			b.q2SendBytes -= transfer.size
 			b.qReleaseBytes(transfer.size)
 			b.qReleaseTransfer()
@@ -128,15 +128,17 @@ func (b *Engine[C]) WriteNotification(response *pool.Message, remote net.Addr) (
 	}
 	count := max(int64(1), (transfer.size+szx.Size()-1)/szx.Size())
 	first, err := b.buildQBlock2ResponseFrom(response.Context(), key, response.Token(), szx, 0, transfer)
-	if errors.Is(err, errQBlock2ResponseNotFound) {
-		return true, nil
-	}
 	if err != nil {
+		b.endQ2FirstNotificationSend(key, transfer, mode, nil)
+		if errors.Is(err, errQBlock2ResponseNotFound) {
+			return true, nil
+		}
 		return true, err
 	}
 	first.SetType(mode)
 	err = transport.SendQBlock(first)
 	b.cc.ReleaseMessage(first)
+	b.endQ2FirstNotificationSend(key, transfer, mode, err)
 	if err != nil || count == 1 {
 		return true, err
 	}
@@ -145,6 +147,14 @@ func (b *Engine[C]) WriteNotification(response *pool.Message, remote net.Addr) (
 		transport: transport, key: key, token: response.Token(), szx: szx, mode: mode,
 		nums: nums, count: count, wholeBody: true, generation: transfer,
 	}, deadline)
+}
+
+// endQ2FirstNotificationSend ends the claim on the single pending CON payload
+// that cacheQBlock2Notification took for the first payload of a notification.
+func (b *Engine[C]) endQ2FirstNotificationSend(key string, transfer *q2SendTransfer, mode message.Type, sendErr error) {
+	if mode == message.Confirmable {
+		b.endQ2AsyncSend(key, transfer, sendErr)
+	}
 }
 
 func (b *Engine[C]) registeredQNotification(response *pool.Message, remote net.Addr) (*qObservation, bool, error) {

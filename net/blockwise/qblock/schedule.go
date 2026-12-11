@@ -110,69 +110,117 @@ func (s *q2SetJob[C]) send(ctx context.Context, num int64) error {
 }
 
 // q2MaxAsyncRecoveryWaiters bounds the recovery jobs parked per transfer
-// behind an unacknowledged CON payload, so a peer that withholds ACKs cannot
-// occupy the connection scheduler with them.
-const q2MaxAsyncRecoveryWaiters = 8
+// behind an unacknowledged CON payload; q2MaxEngineAsyncRecoveryWaiters bounds
+// them per engine. Further recovery is left to the client, which asks again for
+// the blocks still missing (RFC 9177 Section 4.4).
+const (
+	q2MaxAsyncRecoveryWaiters       = 8
+	q2MaxEngineAsyncRecoveryWaiters = 128
+)
 
 // claimAsyncSend reserves the single CON payload a transfer may have awaiting
-// an ACK. A job that finds one pending is parked in the bounded connection
-// scheduler, not dropped, and releaseAsyncSend wakes it.
-func (s *q2SetJob[C]) claimAsyncSend(ctx context.Context) (bool, error) {
+// an ACK. A job that finds one pending is parked on the transfer, outside the
+// connection scheduler, and endQ2AsyncSend wakes it. Nothing is sent or parked
+// for a transfer past its lifetime.
+func (s *q2SetJob[C]) claimAsyncSend(ctx context.Context) bool {
 	s.b.q2SendMu.Lock()
 	defer s.b.q2SendMu.Unlock()
-	if s.b.q2Senders[s.key] != s.generation {
-		return false, nil
+	transfer := s.generation
+	if s.b.q2Senders[s.key] != transfer || !transfer.expires.After(time.Now()) {
+		return false
 	}
-	if !s.generation.asyncSendPending {
-		s.generation.asyncSendPending = true
-		return true, nil
+	if !transfer.asyncSendPending {
+		transfer.asyncSendPending = true
+		return true
 	}
 	jobKey := q2JobKey(s.key, s.token, s.nums, s.recovery)
-	if _, parked := s.generation.asyncWaiters[jobKey]; !parked && s.recovery &&
-		len(s.generation.asyncWaiters) >= q2MaxAsyncRecoveryWaiters {
-		// RFC 9177 Section 7.1 leaves further recovery to the client.
-		return false, nil
+	if _, parked := transfer.asyncWaiters[jobKey]; !parked && s.recovery {
+		if transfer.asyncRecoveryWaiters >= q2MaxAsyncRecoveryWaiters ||
+			s.b.q2AsyncRecoveryWaiters >= q2MaxEngineAsyncRecoveryWaiters {
+			return false
+		}
+		transfer.asyncRecoveryWaiters++
+		s.b.q2AsyncRecoveryWaiters++
 	}
-	run := func() error { return s.run(ctx) }
-	if err := s.transport.ScheduleQBlock(jobKey, s.generation.expires, run); err != nil {
-		return false, err
+	if transfer.asyncWaiters == nil {
+		transfer.asyncWaiters = make(map[string]q2AsyncWaiter)
 	}
-	if s.generation.asyncWaiters == nil {
-		s.generation.asyncWaiters = make(map[string]q2AsyncWaiter)
+	transfer.asyncWaiters[jobKey] = q2AsyncWaiter{
+		transport: s.transport, run: func() error { return s.run(ctx) }, recovery: s.recovery,
 	}
-	s.generation.asyncWaiters[jobKey] = q2AsyncWaiter{transport: s.transport, run: run}
-	return false, nil
+	return false
 }
 
-func (s *q2SetJob[C]) releaseAsyncSend() {
-	var err error
-	s.b.q2SendMu.Lock()
-	if s.b.q2Senders[s.key] == s.generation {
-		s.generation.asyncSendPending = false
-		now := time.Now()
-		for key, waiter := range s.generation.asyncWaiters {
-			err = errors.Join(err, waiter.transport.ScheduleQBlock(key, now, waiter.run))
+// takeQ2AsyncWaiterLocked removes the next parked job of transfer. Recovery
+// goes before the body, as it answers a client that is already waiting.
+func (b *Engine[C]) takeQ2AsyncWaiterLocked(transfer *q2SendTransfer) (string, q2AsyncWaiter, bool) {
+	next, found := "", false
+	for key, waiter := range transfer.asyncWaiters {
+		if !found || waiter.recovery && !transfer.asyncWaiters[next].recovery {
+			next, found = key, true
 		}
-		s.generation.asyncWaiters = nil
 	}
-	s.b.q2SendMu.Unlock()
-	if err != nil {
-		s.b.errors(err)
+	if !found {
+		return "", q2AsyncWaiter{}, false
+	}
+	waiter := transfer.asyncWaiters[next]
+	delete(transfer.asyncWaiters, next)
+	if waiter.recovery {
+		transfer.asyncRecoveryWaiters--
+		b.q2AsyncRecoveryWaiters--
+	}
+	return next, waiter, true
+}
+
+// isQ2SendFailure reports a CON payload that was not acknowledged, as opposed
+// to one canceled because its transfer was retired.
+func isQ2SendFailure(err error) bool {
+	return err != nil && !errors.Is(err, context.Canceled)
+}
+
+// endQ2AsyncSend ends the pending CON payload of transfer. A payload that timed
+// out or was rejected with a Reset ends the transfer: the server stops sending
+// the body (RFC 9177 Section 4.4) and cancels the exchange (RFC 7252 Section
+// 4.2). Otherwise the next parked job is woken. The connection scheduler is
+// called without q2SendMu held.
+func (b *Engine[C]) endQ2AsyncSend(key string, transfer *q2SendTransfer, sendErr error) {
+	for {
+		b.q2SendMu.Lock()
+		if b.q2Senders[key] != transfer {
+			b.q2SendMu.Unlock()
+			return
+		}
+		if isQ2SendFailure(sendErr) {
+			b.removeQ2SenderLocked(key)
+			b.q2SendMu.Unlock()
+			return
+		}
+		transfer.asyncSendPending = false
+		jobKey, waiter, ok := b.takeQ2AsyncWaiterLocked(transfer)
+		b.q2SendMu.Unlock()
+		if !ok {
+			return
+		}
+		err := waiter.transport.ScheduleQBlock(jobKey, time.Now(), waiter.run)
+		if err == nil {
+			return
+		}
+		// The job is dropped; wake the next one rather than leave it parked.
+		b.errors(err)
 	}
 }
 
 func (s *q2SetJob[C]) sendAsync(ctx context.Context, transport AsyncSender) error {
-	claimed, err := s.claimAsyncSend(ctx)
-	if !claimed {
-		return err
+	if !s.claimAsyncSend(ctx) {
+		return nil
 	}
 	var releaseOnce sync.Once
-	release := func() {
-		releaseOnce.Do(s.releaseAsyncSend)
+	release := func(sendErr error) {
+		releaseOnce.Do(func() { s.b.endQ2AsyncSend(s.key, s.generation, sendErr) })
 	}
 	response, err := s.response(ctx, s.nums[0])
 	if err != nil {
-		release()
+		release(nil)
 		if errors.Is(err, errQBlock2ResponseNotFound) {
 			return nil
 		}
@@ -190,26 +238,27 @@ func (s *q2SetJob[C]) sendAsync(ctx context.Context, transport AsyncSender) erro
 	if s.generation.asyncSendContext != nil {
 		stopSend = context.AfterFunc(s.generation.asyncSendContext, cancelSend)
 	}
-	finish := func() {
-		stopSend()
-		cancelSend()
-		release()
-	}
 	response.SetContext(sendCtx)
 	err = transport.SendQBlockAsync(response, func(sendErr error) {
-		finish()
-		if !s.current() || ctx.Err() != nil {
+		stopSend()
+		cancelSend()
+		release(sendErr)
+		if isQ2SendFailure(sendErr) {
+			s.b.errors(sendErr)
 			return
 		}
-		if sendErr == nil {
-			sendErr = s.following(ctx, 1)
+		if sendErr != nil || !s.current() || ctx.Err() != nil {
+			return
 		}
-		if sendErr != nil {
-			s.b.errors(sendErr)
+		if followErr := s.following(ctx, 1); followErr != nil {
+			s.b.errors(followErr)
 		}
 	})
 	if err != nil {
-		finish()
+		// Nothing was sent, so the transfer goes on.
+		stopSend()
+		cancelSend()
+		release(nil)
 	}
 	return err
 }
