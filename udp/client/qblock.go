@@ -1289,16 +1289,19 @@ func (cc *Conn) closeQBlocks() {
 }
 
 // checkQObservationCancellation forgets the Q-Block notifications sent on
-// the token of a deregistration. A deregistration repeats the registration
-// (RFC 7641 section 3.6), so it is a GET or a FETCH (RFC 8132 section 2.4).
-// Of a deregistration sent in several Q-Block1 payloads, only the first one
-// carries the token of the observation, so the later ones are skipped
-// rather than searched for.
+// the token of a registration or a deregistration. A deregistration repeats
+// the registration (RFC 7641 section 3.6), so both are a GET or a FETCH
+// (RFC 8132 section 2.4). A registration with the token of an existing one
+// replaces it (RFC 7641 section 4.1), so a late Reset to a notification sent
+// before it answers that notification, not the new registration, and must
+// not end the new one. Of a request sent in several Q-Block1 payloads, only
+// the first one carries the token of the observation, so the later ones are
+// skipped rather than searched for.
 func (cc *Conn) checkQObservationCancellation(msg *pool.Message) {
 	if msg.Code() != codes.GET && msg.Code() != codes.FETCH {
 		return
 	}
-	if observe, err := msg.Observe(); err != nil || observe != 1 {
+	if observe, err := msg.Observe(); err != nil || observe > 1 {
 		return
 	}
 	if value, err := msg.GetOptionUint32(message.QBlock1); err == nil {

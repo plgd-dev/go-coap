@@ -1275,7 +1275,10 @@ func (cc *Conn) writeMessageAsyncWithCleanup(req *pool.Message, midCleanup func(
 	if err != nil {
 		return &client.RequestNotSentError{Err: err}
 	}
-	cleanupTransferred = midCleanup != nil
+	// Only the exchange of a confirmable message takes over midCleanup; a
+	// non-confirmable message has none (RFC 7252 section 4.3), so its cleanup
+	// runs when this returns.
+	cleanupTransferred = midCleanup != nil && wireReq.Type() == message.Confirmable
 	defer func() {
 		if !sent {
 			closeFn()
