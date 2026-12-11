@@ -30,11 +30,9 @@ func TestResponseSentInOneMessageKeepsTheTransferOfANewerRegistration(t *testing
 		return registered.generation
 	}
 	older := register()
-	olderTransfer := storeFetchObserveTransfer(t, bw, cc, remote, token, 41)
-	olderTransfer.generation = older
+	storeFetchObserveTransferOf(t, bw, cc, remote, token, 41, older)
 	newer := register()
-	newerTransfer := storeFetchObserveTransfer(t, bw, cc, remote, token, 42)
-	newerTransfer.generation = newer
+	newerTransfer := storeFetchObserveTransferOf(t, bw, cc, remote, token, 42, newer)
 
 	for _, endsObservation := range []bool{false, true} {
 		msg := cc.AcquireMessage(t.Context())
@@ -119,9 +117,10 @@ func TestResponsesWithoutAFetchObservationTakeNoLock(t *testing.T) {
 }
 
 // When the key of a response holds a request this endpoint sent with the same
-// token, a safe method sends the response without storing it, as for another
-// OSCORE identity; an unsafe one is refused, as its later blocks could be
-// served only by repeating the request.
+// token, a GET sends the response without storing it, as its continuations
+// regenerate it. A method with a body, FETCH included, is refused: its
+// continuations get 4.08 rather than regenerating the representation, so
+// announcing more blocks would leave a response that cannot be completed.
 func TestStoredTransferCollisionWithATrackedRequest(t *testing.T) {
 	cc := newTestClient()
 	msg := cc.AcquireMessage(t.Context())
@@ -130,16 +129,92 @@ func TestStoredTransferCollisionWithATrackedRequest(t *testing.T) {
 	tracked.trackedRequest = true
 	for code, want := range map[codes.Code]error{
 		codes.GET:   nil,
-		codes.FETCH: nil,
+		codes.FETCH: errBlock2TransferKeyHeldByRequest,
 		codes.POST:  errBlock2TransferKeyHeldByRequest,
 		codes.PUT:   errBlock2TransferKeyHeldByRequest,
 	} {
-		require.ErrorIs(t, storedTransferCollision(tracked, sendingMatch{code: code}, msg, msg), want, code)
+		err := storedTransferCollision(tracked, sendingMatch{code: code}, msg, msg)
 		if want == nil {
-			require.NoError(t, storedTransferCollision(tracked, sendingMatch{code: code}, msg, msg), code)
+			require.NoError(t, err, code)
+			continue
 		}
+		require.ErrorIs(t, err, want, code)
 	}
 	other := newSendingMessage(msg)
 	other.identity = blockProtectionIdentity{protected: true}
 	require.ErrorIs(t, storedTransferCollision(other, sendingMatch{code: codes.FETCH}, msg, msg), ErrBlock2TransferIdentityMismatch)
+}
+
+// A notification written outside a handler that finds no FETCH registration
+// drops the transfers of the observation, which belong to no remembered
+// registration, in the same step as it checks the registration again: a
+// registration made in between, with the same endpoint, token and OSCORE
+// identity, keeps the transfer of its response (RFC 7641 section 4.1), and the
+// notification is stored under it.
+func TestNotificationWithoutARegistrationKeepsTheTransferOfANewRegistration(t *testing.T) {
+	cc := newTestClient()
+	bw := New(cc, time.Minute, func(error) {}, nil)
+	remote := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5683}
+	token := message.Token{0x01}
+	observation := newFetchObservation(remote.String(), token, blockProtectionIdentity{})
+	// The transfer of a registration that was evicted, so the observation has
+	// state but no registration.
+	evicted := storeFetchObserveTransfer(t, bw, cc, remote, token, 41)
+	var generation uint64
+	var newTransfer *sendingMessage
+	bw.afterFetchObservationMiss = func() {
+		bw.afterFetchObservationMiss = nil
+		generation = bw.replaceFetchObservation(observation, sendingMatch{code: codes.FETCH, endpoint: remote.String()})
+		newTransfer = storeFetchObserveTransferOf(t, bw, cc, remote, token, 42, generation)
+	}
+
+	notification := cc.AcquireMessage(t.Context())
+	defer cc.ReleaseMessage(notification)
+	notification.SetCode(codes.Content)
+	notification.SetToken(token)
+	notification.SetObserve(3)
+	match := bw.trackWrittenResponse(notification, remote.String(), blockProtectionIdentity{})
+
+	require.NotNil(t, newTransfer, "the registration was made between the lookups")
+	require.True(t, evicted.superseded.Load(), "the transfer of the evicted registration is dropped")
+	require.NotNil(t, bw.sendingMessagesCache.Load(42), "the transfer of the new registration is kept")
+	require.False(t, newTransfer.superseded.Load())
+	require.Equal(t, generation, match.generation, "the notification is stored under the new registration")
+	require.True(t, match.supersedesObservation)
+}
+
+// A final response written outside a handler that finds no FETCH
+// registration drops the transfers of the observation in the same step, so a
+// registration made just after it is neither forgotten nor loses its
+// transfer.
+func TestFinalResponseWithoutARegistrationKeepsALaterRegistration(t *testing.T) {
+	cc := newTestClient()
+	bw := New(cc, time.Minute, func(error) {}, nil)
+	remote := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5683}
+	token := message.Token{0x01}
+	observation := newFetchObservation(remote.String(), token, blockProtectionIdentity{})
+	evicted := storeFetchObserveTransfer(t, bw, cc, remote, token, 41)
+	register := func() {
+		bw.afterFetchObservationMiss = nil
+		generation := bw.replaceFetchObservation(observation, sendingMatch{code: codes.FETCH, endpoint: remote.String()})
+		storeFetchObserveTransferOf(t, bw, cc, remote, token, 42, generation)
+	}
+	bw.afterFetchObservationMiss = register
+
+	final := cc.AcquireMessage(t.Context())
+	defer cc.ReleaseMessage(final)
+	final.SetCode(codes.Content)
+	final.SetToken(token)
+	match := bw.trackWrittenResponse(final, remote.String(), blockProtectionIdentity{})
+	require.False(t, match.endsObservation)
+	require.True(t, evicted.superseded.Load(), "the transfer of the evicted registration is dropped")
+	if bw.afterFetchObservationMiss != nil {
+		// The final response checked and dropped in one step; the
+		// registration comes after it.
+		register()
+	}
+
+	_, ok := bw.fetchObservationMatch(observation)
+	require.True(t, ok, "the later registration is remembered")
+	require.NotNil(t, bw.sendingMessagesCache.Load(42), "the transfer of the later registration is kept")
 }

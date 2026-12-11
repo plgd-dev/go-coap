@@ -166,6 +166,10 @@ type BlockWise[C Client] struct {
 	// and dropping the older transfer of its observation under the other one
 	// a single step for the lookup of Block2 continuations.
 	fetchNotificationsMutex sync.RWMutex
+	// afterFetchObservationMiss, when set by a test, runs after a lookup of a
+	// notification written outside a handler found no FETCH registration,
+	// before the registration is checked again under fetchNotificationsMutex.
+	afterFetchObservationMiss func()
 }
 
 // fetchObservationEntry is the match of a FETCH Observe registration and when
@@ -1350,12 +1354,11 @@ func (b *BlockWise[C]) trackWrittenResponse(response *pool.Message, endpoint str
 		// The transfers of the observation are dropped when the response is
 		// stored, in the same step, so a continuation finds either them or
 		// the response.
-		if registered, ok := b.forgetFetchObservation(observation); ok {
+		if registered, ok := b.forgetFetchObservationOrDrop(observation); ok {
 			registered.endsObservation = true
 			registered.supersedesObservation = true
 			return registered
 		}
-		b.endFetchObservation(observation)
 		return sendingMatch{identity: identity}
 	}
 	// The client retrieves the rest of the notification with Block2
@@ -1365,11 +1368,12 @@ func (b *BlockWise[C]) trackWrittenResponse(response *pool.Message, endpoint str
 	// from taking the notification. The older transfers of the observation
 	// are dropped when the notification is stored, in the same step, so a
 	// continuation finds either them or the notification.
-	if registered, ok := b.fetchObservationMatch(observation); ok {
+	registered, ok, dropped := b.fetchObservationMatchOrDrop(observation)
+	if ok {
 		registered.supersedesObservation = true
 		return registered
 	}
-	if b.invalidateFetchObservationTransfers(endpoint, response.Token(), identity) {
+	if dropped {
 		// The transfer of an earlier notification shows that the token names
 		// a FETCH observation whose registration was evicted: its
 		// notifications are sent without being resumable.
@@ -1703,6 +1707,59 @@ func (b *BlockWise[C]) fetchObservationMatch(observation fetchObservation) (send
 	entry.used = b.fetchObservationsClock
 	b.fetchObservations[observation] = entry
 	return entry.match, true
+}
+
+// fetchObservationMatchOrDrop returns the match of the FETCH Observe
+// registration of observation, as fetchObservationMatch. Without one, the
+// transfers of the observation belong to no remembered registration, so it
+// drops them and reports whether it dropped one. The check and the drop are
+// one step under fetchNotificationsMutex, under which a registration is
+// remembered and its transfers are stored: a registration made after the
+// first lookup is found, so a notification of an older registration does not
+// drop the transfer of the newer one (RFC 7641 section 4.1).
+func (b *BlockWise[C]) fetchObservationMatchOrDrop(observation fetchObservation) (sendingMatch, bool, bool) {
+	// Most notifications belong to a remembered registration or to none, and
+	// are matched without fetchNotificationsMutex.
+	if match, ok := b.fetchObservationMatch(observation); ok {
+		return match, true, false
+	}
+	if b.afterFetchObservationMiss != nil {
+		b.afterFetchObservationMiss()
+	}
+	if !b.hasFetchObservationState(observation) {
+		return sendingMatch{}, false, false
+	}
+	b.fetchNotificationsMutex.Lock()
+	match, ok := b.fetchObservationMatch(observation)
+	var dropped map[uint64]*cache.Element[*sendingMessage]
+	if !ok {
+		dropped = b.unlinkFetchObservationTransfers(observation)
+	}
+	b.fetchNotificationsMutex.Unlock()
+	disableFetchObservationTransfers(dropped)
+	return match, ok, len(dropped) > 0
+}
+
+// forgetFetchObservationOrDrop forgets the FETCH Observe registration of
+// observation and returns its match, for a final response that ends it (RFC
+// 7641 section 3.2); its transfers are dropped when the response is stored.
+// Without a registration it drops the transfers of the observation. Both
+// happen in one step under fetchNotificationsMutex, so a registration made
+// meanwhile is neither forgotten nor loses its transfers.
+func (b *BlockWise[C]) forgetFetchObservationOrDrop(observation fetchObservation) (sendingMatch, bool) {
+	// Most responses written outside a handler end no FETCH observation.
+	if !b.hasFetchObservationState(observation) {
+		return sendingMatch{}, false
+	}
+	b.fetchNotificationsMutex.Lock()
+	match, ok := b.forgetFetchObservationLocked(observation)
+	var dropped map[uint64]*cache.Element[*sendingMessage]
+	if !ok {
+		dropped = b.unlinkFetchObservationTransfers(observation)
+	}
+	b.fetchNotificationsMutex.Unlock()
+	disableFetchObservationTransfers(dropped)
+	return match, ok
 }
 
 // notificationExchangeKey returns the key under which a FETCH notification is
@@ -2612,9 +2669,12 @@ func storedTransferCollision(existing *sendingMessage, match sendingMatch, origi
 		// The key holds a request this endpoint sent with the same token,
 		// which must neither be replaced nor resumed. The response already in
 		// w is a freshly generated representation (RFC 7959 section 2.4):
-		// a safe method sends it without storing the transfer, and its
-		// continuations regenerate it (RFC 8132 section 2 for FETCH).
-		if isBodyMethod(match.code) && match.code != codes.FETCH {
+		// a GET or DELETE sends it without storing the transfer, as its
+		// continuations regenerate it. A continuation of a method with a
+		// body, FETCH included, gets 4.08 instead of regenerating, so its
+		// response is refused rather than announcing blocks that cannot be
+		// served.
+		if isBodyMethod(match.code) {
 			return errBlock2TransferKeyHeldByRequest
 		}
 		return nil
@@ -2641,8 +2701,8 @@ func storedTransferCollision(existing *sendingMessage, match sendingMatch, origi
 	return fmt.Errorf("cannot add message (%v) to sending message cache: message(%v) with token(%v) already exist", original, existing.Message, first.Token())
 }
 
-// errBlock2TransferKeyHeldByRequest reports that the response of an unsafe
-// method cannot be stored for its Block2 continuations because its key holds
+// errBlock2TransferKeyHeldByRequest reports that the response of a method
+// with a body cannot be stored for its Block2 continuations because its key holds
 // a request this endpoint sent: its later blocks could be served only by
 // repeating the request.
 var errBlock2TransferKeyHeldByRequest = errors.New("Block2 transfer key holds a request sent by this endpoint")

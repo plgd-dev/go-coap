@@ -2412,6 +2412,13 @@ func TestBlock2ContinuationSkipsTheTransferOfAnotherMethodWithItsToken(t *testin
 // storeFetchObserveTransfer stores a transfer of a FETCH notification with
 // token for remote under key.
 func storeFetchObserveTransfer(t *testing.T, bw *BlockWise[*testClient], cc *testClient, remote net.Addr, token message.Token, key uint64) *sendingMessage {
+	return storeFetchObserveTransferOf(t, bw, cc, remote, token, key, 0)
+}
+
+// storeFetchObserveTransferOf is storeFetchObserveTransfer for a notification
+// of registration generation, which is set before the transfer is stored, as
+// in storeFetchNotification.
+func storeFetchObserveTransferOf(t *testing.T, bw *BlockWise[*testClient], cc *testClient, remote net.Addr, token message.Token, key, generation uint64) *sendingMessage {
 	msg := cc.AcquireMessage(t.Context())
 	msg.SetCode(codes.Content)
 	msg.SetToken(token)
@@ -2422,6 +2429,7 @@ func storeFetchObserveTransfer(t *testing.T, bw *BlockWise[*testClient], cc *tes
 	sending.endpoint = remote.String()
 	sending.observation = true
 	sending.observationToken = string(token)
+	sending.generation = generation
 	storeIndexedSendingMessage(bw, key, cache.NewElement(sending, time.Now().Add(time.Minute), nil))
 	return sending
 }
