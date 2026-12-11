@@ -883,8 +883,13 @@ func TestUnmarshalUDPMessageWithTooManyOptions(t *testing.T) {
 	require.ErrorIs(t, err, message.ErrTooManyOptions)
 	require.LessOrEqual(t, cap(msg.Options()), message.MaxDecodedOptions)
 
-	// A large options capacity with no length must not raise the limit.
-	msg.SetMessage(message.Message{Options: make(message.Options, 0, 2*message.MaxDecodedOptions)})
+	// Options left from earlier use give the buffer a capacity above the
+	// limit; decoding clears their length but must not raise the limit.
+	msg.Reset()
+	for range 2 * message.MaxDecodedOptions {
+		msg.AddOptionBytes(message.ETag, []byte{0})
+	}
+	require.Greater(t, cap(msg.Options()), message.MaxDecodedOptions)
 	_, err = msg.UnmarshalWithDecoder(udpCoder.DefaultCoder, udpFrame(message.MaxDecodedOptions+1, 0))
 	require.ErrorIs(t, err, message.ErrTooManyOptions)
 }
