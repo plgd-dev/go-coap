@@ -453,11 +453,13 @@ func TestConnObserveDeregistersAfterContextCancel(t *testing.T) {
 		token := <-registered
 		registeredToken <- token
 		cancel()
-		close(release)
 	}()
 	_, err = cc.Observe(ctx, testObservePath, func(*pool.Message) {
 		// no-op
 	})
+	// The server answers the registration only now, so its late response
+	// races the deregistration instead of the end of the wait for it.
+	close(release)
 	require.ErrorIs(t, err, context.Canceled)
 
 	select {
