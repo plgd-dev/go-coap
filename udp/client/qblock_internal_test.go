@@ -120,6 +120,7 @@ const (
 	overflowReport   = "4.08"
 	overflowNewest   = "observe=2"
 	overflowNotFound = "4.04"
+	overflowPayload  = "payload=1"
 )
 
 func newOverflowRoute(capacity int) (*qBlockRoute, *int) {
@@ -129,7 +130,7 @@ func newOverflowRoute(capacity int) (*qBlockRoute, *int) {
 		errors:      func(error) { reported++ },
 		messagePool: pool.New(0, 0),
 	}
-	return &qBlockRoute{cc: cc, messages: make(chan *pool.Message, capacity)}, &reported
+	return &qBlockRoute{cc: cc, messageLimit: int64(capacity), messageReady: make(chan struct{}, 1)}, &reported
 }
 
 func overflowNotification(observe uint32) *pool.Message {
@@ -161,6 +162,11 @@ func TestQBlockRouteOverflowGivesUpTheLeastNeededResponse(t *testing.T) {
 		msg.SetCode(code)
 		return msg
 	}
+	deregistered := func(observe uint32) *pool.Message {
+		msg := overflowNotification(observe)
+		msg.SetMatchedByMessageID(true)
+		return msg
+	}
 	authenticated := func(observe uint32, sequence uint64) *pool.Message {
 		msg := overflowNotification(observe)
 		observation.SetAuthenticatedSequenceNumber(msg, sequence)
@@ -180,9 +186,15 @@ func TestQBlockRouteOverflowGivesUpTheLeastNeededResponse(t *testing.T) {
 		{name: "authenticated sequence decides", capacity: 1, queued: []*pool.Message{authenticated(1, 9)}, incoming: authenticated(2, 8), want: []string{"observe=1"}},
 		{name: "missing-blocks report outlives a notification", capacity: 2, queued: []*pool.Message{control(codes.RequestEntityIncomplete), overflowNotification(1)}, incoming: overflowNotification(2), want: []string{overflowReport, overflowNewest}},
 		{name: "notification gives way to a final response", capacity: 1, queued: []*pool.Message{overflowNotification(1)}, incoming: control(codes.NotFound), want: []string{overflowNotFound}},
-		{name: "notification is dropped when only reports are queued", capacity: 1, queued: []*pool.Message{control(codes.RequestEntityIncomplete)}, incoming: overflowNotification(1), want: []string{overflowReport}},
-		{name: "payload gives way to a report", capacity: 2, queued: []*pool.Message{payload(1), payload(2)}, incoming: control(codes.RequestEntityIncomplete), want: []string{"payload=1", overflowReport}},
-		{name: "newest payload is dropped", capacity: 2, queued: []*pool.Message{payload(1), payload(2)}, incoming: payload(3), want: []string{"payload=1", "payload=2"}},
+		{name: "newest notification is dropped when only reports are queued", capacity: 1, queued: []*pool.Message{control(codes.RequestEntityIncomplete)}, incoming: overflowNotification(1), want: []string{overflowReport}},
+		{name: "freshest notification outlives payloads", capacity: 2, queued: []*pool.Message{overflowNotification(7), payload(1)}, incoming: payload(2), want: []string{"observe=7", overflowPayload}},
+		{name: "payload gives way to the freshest notification", capacity: 2, queued: []*pool.Message{payload(1), payload(2)}, incoming: overflowNotification(7), want: []string{overflowPayload, "observe=7"}},
+		{name: "freshest notification gives way to a report", capacity: 1, queued: []*pool.Message{overflowNotification(1)}, incoming: control(codes.RequestEntityIncomplete), want: []string{overflowReport}},
+		{name: "deregistration response is no notification", capacity: 1, queued: []*pool.Message{deregistered(1)}, incoming: overflowNotification(2), want: []string{"observe=1"}},
+		{name: "payload gives way to a report", capacity: 2, queued: []*pool.Message{payload(1), payload(2)}, incoming: control(codes.RequestEntityIncomplete), want: []string{overflowPayload, overflowReport}},
+		{name: "newest payload is dropped", capacity: 2, queued: []*pool.Message{payload(1), payload(2)}, incoming: payload(3), want: []string{overflowPayload, "payload=2"}},
+		{name: "continue gives way to a final response", capacity: 1, queued: []*pool.Message{control(codes.Continue)}, incoming: control(codes.Changed), want: []string{"2.04"}},
+		{name: "newest continue is dropped", capacity: 1, queued: []*pool.Message{control(codes.Changed)}, incoming: control(codes.Continue), want: []string{"2.04"}},
 		{name: "newest report is dropped", capacity: 1, queued: []*pool.Message{control(codes.RequestEntityIncomplete)}, incoming: control(codes.Content), want: []string{overflowReport}},
 		{name: "no capacity", capacity: 0, incoming: overflowNotification(1), want: nil},
 	}
@@ -196,8 +208,7 @@ func TestQBlockRouteOverflowGivesUpTheLeastNeededResponse(t *testing.T) {
 			route.enqueueLocked(tt.incoming)
 			require.Equal(t, 1, *reported)
 			var got []string
-			for len(route.messages) > 0 {
-				msg := <-route.messages
+			for msg := route.nextMessage(); msg != nil; msg = route.nextMessage() {
 				got = append(got, overflowLabel(msg))
 				route.cc.ReleaseMessage(msg)
 			}
@@ -225,8 +236,9 @@ func TestQBlockRouteOverflowWithAConcurrentReceiver(t *testing.T) {
 				return
 			}
 			got = append(got, overflowLabel(msg))
+			final := msg.Code() == codes.NotFound
 			cc.ReleaseMessage(msg)
-			if msg.Code() == codes.NotFound {
+			if final {
 				received <- got
 				return
 			}
@@ -257,7 +269,7 @@ func TestQBlockRouteOverflowWithAConcurrentReceiver(t *testing.T) {
 	for _, label := range got {
 		var observe int
 		if _, err := fmt.Sscanf(label, "observe=%d", &observe); err == nil {
-			require.Greater(t, observe, last)
+			require.Greater(t, observe, last, "%v", got)
 			last = observe
 		}
 	}
@@ -278,7 +290,7 @@ func TestQBlockConfiguredProbingCapAndRouteCapacity(t *testing.T) {
 	defer exchange.Close()
 	route, ok := exchange.(*qBlockRoute)
 	require.True(t, ok)
-	require.Equal(t, 128, cap(route.messages))
+	require.Equal(t, int64(128), route.messageLimit)
 }
 
 func TestQBlockAuthenticatedNotificationOrdering(t *testing.T) {
@@ -469,12 +481,14 @@ func TestQBlockObservationRetainsTokenAcrossBodies(t *testing.T) {
 		require.NoError(t, err)
 		nextNotification := cc.AcquireMessage(context.Background())
 		nextNotification.SetToken(token)
-		route.messages <- nextNotification
+		route.mu.Lock()
+		route.enqueueLocked(nextNotification)
+		route.mu.Unlock()
 		route.retireAliases(token)
 		require.Len(t, cc.qRoutes, 1)
 		require.Same(t, route, cc.qRoutes[string(token)])
 		require.Equal(t, before+1, qBlockRetainedTokens.Load())
-		require.Same(t, nextNotification, <-route.messages, "a queued newer notification must survive completion of its predecessor")
+		require.Same(t, nextNotification, route.nextMessage(), "a queued newer notification must survive completion of its predecessor")
 		cc.ReleaseMessage(nextNotification)
 	}
 	cc.CancelObservation(token)

@@ -196,8 +196,13 @@ type qBlockRoute struct {
 	closeErr    error
 	contextDone <-chan struct{}
 	stopContext func() bool
-	messages    chan *pool.Message
-	done        chan struct{}
+	// messages holds the responses not yet received, oldest first, at most
+	// messageLimit of them; both are guarded by mu. messageReady wakes a
+	// receiver.
+	messages     []*pool.Message
+	messageLimit int64
+	messageReady chan struct{}
+	done         chan struct{}
 }
 
 func hasQBlock(msg *pool.Message) bool {
@@ -273,25 +278,44 @@ func (r *qBlockRoute) Receive(ctx context.Context) (*pool.Message, error) {
 		msg.SetContext(ctx)
 		observation.CopyAuthenticatedSequenceNumber(responseContext, msg)
 	}
-	select {
-	case msg := <-r.messages:
-		setReceiveContext(msg)
-		return msg, nil
-	default:
+	for {
+		if msg := r.nextMessage(); msg != nil {
+			setReceiveContext(msg)
+			return msg, nil
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-r.cc.Context().Done():
+			return nil, r.cc.Context().Err()
+		case <-r.done:
+			r.mu.Lock()
+			err := r.closeErr
+			r.mu.Unlock()
+			return nil, err
+		case <-r.messageReady:
+		}
 	}
+}
+
+func (r *qBlockRoute) nextMessage() *pool.Message {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.messages) == 0 {
+		return nil
+	}
+	msg := r.messages[0]
+	r.messages = slices.Delete(r.messages, 0, 1)
+	if len(r.messages) > 0 {
+		r.signalMessageLocked()
+	}
+	return msg
+}
+
+func (r *qBlockRoute) signalMessageLocked() {
 	select {
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case <-r.cc.Context().Done():
-		return nil, r.cc.Context().Err()
-	case <-r.done:
-		r.mu.Lock()
-		err := r.closeErr
-		r.mu.Unlock()
-		return nil, err
-	case msg := <-r.messages:
-		setReceiveContext(msg)
-		return msg, nil
+	case r.messageReady <- struct{}{}:
+	default:
 	}
 }
 
@@ -322,14 +346,10 @@ func (r *qBlockRoute) closeWithError(err error) {
 	clear(r.tokens)
 	r.cc.qActiveRoutes--
 	r.cc.qRoutesMu.Unlock()
-	for {
-		select {
-		case msg := <-r.messages:
-			r.cc.ReleaseMessage(msg)
-		default:
-			return
-		}
+	for _, msg := range r.messages {
+		r.cc.ReleaseMessage(msg)
 	}
+	r.messages = nil
 }
 
 func (cc *Conn) failQBlockRoute(token message.Token, err error) {
@@ -380,7 +400,7 @@ func (cc *Conn) OpenQBlockExchange(ctx context.Context, token message.Token) (bl
 	}
 	route := &qBlockRoute{
 		cc: cc, contextDone: ctx.Done(), tokens: map[string]struct{}{key: {}},
-		messages: make(chan *pool.Message, max(32, 2*cc.qParameters.MaxPayloads)), done: make(chan struct{}),
+		messageLimit: max(32, 2*cc.qParameters.MaxPayloads), messageReady: make(chan struct{}, 1), done: make(chan struct{}),
 	}
 	route.stopContext = context.AfterFunc(ctx, func() { route.closeWithError(ctx.Err()) })
 	cc.qRoutes[key] = route
@@ -420,62 +440,59 @@ func (cc *Conn) routeQBlockResponse(msg *pool.Message) bool {
 
 // enqueueLocked queues a response of the transfer. When the queue is full it
 // gives up the response the transfer needs least: first a notification that a
-// fresher one supersedes (RFC 7641 §3.4), then a Q-Block2 payload, whose loss
-// the transfer recovers from like a lost datagram (RFC 9177 §4.4). A response
-// without Observe, such as a missing-blocks report (RFC 9177 §5) or the final
-// response, is given up only for lack of anything else.
-//
-// Only a sender holding r.mu adds to the queue, so what it drains fits back.
+// fresher queued one supersedes (RFC 7641 §3.4), then a Q-Block2 payload or a
+// 2.31 (Continue), whose loss the transfer recovers from like a lost datagram
+// (RFC 9177 §4.4 and §7.2), then the freshest notification. A response that
+// is no notification, such as a missing-blocks report (RFC 9177 §5), the final
+// response or the response to a deregistration, is given up only for lack of
+// anything else. The responses kept stay in the order they came.
 func (r *qBlockRoute) enqueueLocked(msg *pool.Message) {
-	select {
-	case r.messages <- msg:
-		return
-	default:
+	r.messages = append(r.messages, msg)
+	if int64(len(r.messages)) > r.messageLimit {
+		victim := qBlockRouteVictim(r.messages)
+		r.cc.ReleaseMessage(r.messages[victim])
+		r.cc.errors(errors.New("Q-Block response route capacity exhausted"))
+		r.messages = slices.Delete(r.messages, victim, victim+1)
 	}
-	queued := make([]*pool.Message, 0, cap(r.messages)+1)
-drain:
-	for {
-		select {
-		case m := <-r.messages:
-			queued = append(queued, m)
-		default:
-			break drain
+	if len(r.messages) > 0 {
+		r.signalMessageLocked()
+	}
+}
+
+// isQBlockRouteNotification tells a notification from a response to the
+// deregistration, which may carry Observe too (see deregistration.IsLateNotification).
+func isQBlockRouteNotification(msg *pool.Message) bool {
+	return msg.HasOption(message.Observe) && !msg.MatchedByMessageID()
+}
+
+// qBlockRouteVictim returns the index of the response to give up: the stalest
+// superseded notification, or else the newest of the least needed responses.
+func qBlockRouteVictim(queued []*pool.Message) int {
+	var freshest *pool.Message
+	for _, msg := range queued {
+		if isQBlockRouteNotification(msg) && (freshest == nil || qBlockNotificationFresher(msg, freshest)) {
+			freshest = msg
 		}
 	}
-	queued = append(queued, msg)
-	if len(queued) > cap(r.messages) {
-		victim := qBlockRouteVictim(queued)
-		r.cc.ReleaseMessage(queued[victim])
-		r.cc.errors(errors.New("Q-Block response route capacity exhausted"))
-		queued = slices.Delete(queued, victim, victim+1)
+	keep := func(msg *pool.Message) int {
+		switch {
+		case isQBlockRouteNotification(msg) && qBlockNotificationFresher(freshest, msg):
+			return 0
+		case isQBlockRouteNotification(msg):
+			return 2
+		case msg.HasOption(message.QBlock2), msg.Code() == codes.Continue:
+			return 1
+		default:
+			return 3
+		}
 	}
-	for _, m := range queued {
-		r.messages <- m
-	}
-}
-
-// qBlockRouteKeep ranks how much a transfer needs a queued response.
-func qBlockRouteKeep(msg *pool.Message) int {
-	switch {
-	case msg.HasOption(message.Observe):
-		return 0
-	case msg.HasOption(message.QBlock2):
-		return 1
-	default:
-		return 2
-	}
-}
-
-// qBlockRouteVictim returns the index of the response to give up: of the
-// least needed, the stalest notification, or else the newest response.
-func qBlockRouteVictim(queued []*pool.Message) int {
 	victim := len(queued) - 1
-	keep := qBlockRouteKeep(queued[victim])
+	victimKeep := keep(queued[victim])
 	for i := len(queued) - 2; i >= 0; i-- {
-		switch k := qBlockRouteKeep(queued[i]); {
-		case k < keep:
-			victim, keep = i, k
-		case k == 0 && keep == 0 && !qBlockNotificationFresher(queued[i], queued[victim]):
+		switch k := keep(queued[i]); {
+		case k < victimKeep:
+			victim, victimKeep = i, k
+		case k == 0 && victimKeep == 0 && !qBlockNotificationFresher(queued[i], queued[victim]):
 			victim = i
 		}
 	}
