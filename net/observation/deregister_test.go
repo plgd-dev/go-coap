@@ -251,6 +251,29 @@ func TestNewObservationDoesNotDeregisterRefusalRacingCancellation(t *testing.T) 
 	}
 }
 
+func TestNewObservationDoesNotDeregisterRefusalBeforeWriteError(t *testing.T) {
+	// The refusal is delivered while the write still reports an error that
+	// leaves open whether the request was sent; its callback has not returned,
+	// so the observation is still active.
+	cc := &deregisterClient{ctx: context.Background(), writeErr: context.Canceled}
+	handler, sent := newDeregisterHandler(cc)
+	delivered := make(chan struct{})
+	returned := make(chan struct{})
+	cc.onWrite = func() {
+		go refuseRegistration(handler)
+		<-delivered
+	}
+
+	o, err := handler.NewObservation(newObserveRequest(context.Background(), t), func(*pool.Message) {
+		close(delivered)
+		<-returned
+	})
+	close(returned)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Nil(t, o)
+	requireNotDeregistered(t, sent)
+}
+
 func TestNewObservationDoesNotDeregisterRefusedRegistration(t *testing.T) {
 	cc := &deregisterClient{ctx: context.Background(), written: make(chan struct{})}
 	handler, sent := newDeregisterHandler(cc)

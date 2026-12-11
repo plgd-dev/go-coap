@@ -280,7 +280,7 @@ func (h *Handler[C]) newObservation(req *pool.Message, sent, registration messag
 func (h *Handler[C]) sendRegistration(req *pool.Message, o *Observation[C], respObservationChan <-chan respObservationMessage) (respObservationMessage, error) {
 	if err := h.cc.WriteMessage(req); err != nil {
 		var notSent *requestnotsent.Error
-		if !errors.As(err, &notSent) {
+		if !errors.As(err, &notSent) && !refusalArrived(respObservationChan) {
 			o.deregister()
 		}
 		return respObservationMessage{}, err

@@ -433,6 +433,13 @@ func TestConnObserveDeregistersAfterContextCancel(t *testing.T) {
 		assert.NoError(t, errS)
 	}))
 	defer s.Stop()
+	// Release the handler also when the test ends early, or when Observe
+	// does not return after its context ended: its response then ends the
+	// wait, and the assertions below fail instead of the test hanging.
+	releaseHandler := sync.OnceFunc(func() { close(release) })
+	defer releaseHandler()
+	releaseTimer := time.AfterFunc(time.Second*10, releaseHandler)
+	defer releaseTimer.Stop()
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
@@ -459,7 +466,7 @@ func TestConnObserveDeregistersAfterContextCancel(t *testing.T) {
 	})
 	// The server answers the registration only now, so its late response
 	// races the deregistration instead of the end of the wait for it.
-	close(release)
+	releaseHandler()
 	require.ErrorIs(t, err, context.Canceled)
 
 	select {
