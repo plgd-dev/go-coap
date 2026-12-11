@@ -291,6 +291,8 @@ type qDropRelay struct {
 	dropOSCOREObserve       int
 	duplicateOSCOREObserve  bool
 	duplicatedOSCOREObserve bool
+	injectOSCOREObserve     []byte
+	requests                int
 	delayedACK              chan struct{}
 	delayedACKStarted       time.Time
 	emptyACKDelay           time.Duration
@@ -514,6 +516,22 @@ func (r *qDropRelay) reorderResponse(data []byte, duplicate bool) (
 	return data, nil, duplicate, false
 }
 
+// takeOSCOREObserveInjection returns injectOSCOREObserve, once, after data, a
+// protected notification payload, is forwarded to the client. The requests
+// field counts the requests the client sent, whatever their options.
+func (r *qDropRelay) takeOSCOREObserveInjection(data []byte) []byte {
+	msg := message.Message{Options: make(message.Options, 0, 32)}
+	if _, err := coder.DefaultCoder.Decode(data, &msg); err != nil ||
+		!msg.Options.HasOption(message.OSCORE) || !msg.Options.HasOption(message.Observe) {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	inject := r.injectOSCOREObserve
+	r.injectOSCOREObserve = nil
+	return inject
+}
+
 func (r *qDropRelay) applyOSCOREObserveFault(data []byte) (drop, duplicate bool) {
 	msg := message.Message{Options: make(message.Options, 0, 32)}
 	if _, err := coder.DefaultCoder.Decode(data, &msg); err != nil ||
@@ -581,6 +599,9 @@ func (r *qDropRelay) forwardRequests(t *testing.T, local, upstream *net.UDPConn)
 		r.mu.Lock()
 		r.peer = peer
 		if decodeErr == nil {
+			if msg.Code != codes.Empty && msg.Code < codes.Created {
+				r.requests++
+			}
 			r.peersByMID[msg.MessageID] = peer
 			if len(msg.Token) > 0 {
 				r.peersByToken[string(msg.Token)] = peer
@@ -758,6 +779,12 @@ func (r *qDropRelay) forwardResponses(t *testing.T, local, upstream *net.UDPConn
 		if _, err := local.WriteToUDP(forward, peer); err != nil {
 			qRelayError(t, "forward relay response", err)
 			return
+		}
+		if inject := r.takeOSCOREObserveInjection(forward); inject != nil {
+			if _, err := local.WriteToUDP(inject, peer); err != nil {
+				qRelayError(t, "inject relay response", err)
+				return
+			}
 		}
 		if stale := r.replayStaleQ1AfterCompletion(buf[:n]); stale != nil {
 			if _, err := upstream.Write(stale); err != nil {

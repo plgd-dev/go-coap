@@ -2,10 +2,14 @@ package observation
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
+	"github.com/plgd-dev/go-coap/v3/message"
+	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
+	"github.com/plgd-dev/go-coap/v3/net/oscore"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -162,5 +166,104 @@ func TestNewerAuthenticatedSequence(t *testing.T) {
 			require.Equal(t, tt.wantNewer, newer)
 			require.Equal(t, tt.wantOrdered, ordered)
 		})
+	}
+}
+
+type observationState struct {
+	obsSequence              uint32
+	lastEvent                time.Time
+	authenticatedSequence    uint64
+	hasAuthenticatedSequence bool
+	etag                     []byte
+}
+
+func (o *Observation[C]) state() observationState {
+	o.private.mutex.Lock()
+	defer o.private.mutex.Unlock()
+	return observationState{
+		obsSequence:              o.private.obsSequence,
+		lastEvent:                o.private.lastEvent,
+		authenticatedSequence:    o.private.authenticatedSequence,
+		hasAuthenticatedSequence: o.private.hasAuthenticatedSequence,
+		etag:                     append([]byte(nil), o.private.etag...),
+	}
+}
+
+// newNotification returns a notification for the observation of
+// newObserveRequest. A non-zero authenticatedSequence marks it as protected by
+// OSCORE with that Partial IV.
+func newNotification(observe uint32, etag string, authenticatedSequence uint64) *pool.Message {
+	r := pool.NewMessage(context.Background())
+	r.SetCode(codes.Content)
+	r.SetToken(message.Token("observe"))
+	r.SetObserve(observe)
+	if etag != "" {
+		_ = r.SetETag([]byte(etag))
+	}
+	if authenticatedSequence != 0 {
+		SetAuthenticatedSequenceNumber(r, authenticatedSequence)
+	}
+	return r
+}
+
+func TestUnprotectedErrorIsNotDeliveredToActiveObservation(t *testing.T) {
+	unprotectedErrors := []struct {
+		name string
+		ctx  func(context.Context) context.Context
+		code codes.Code
+	}{
+		{name: "processing error", ctx: oscore.ContextWithUnprotectedProcessingError, code: codes.Unauthorized},
+		{name: "proxy error", ctx: oscore.ContextWithUnprotectedProxyError, code: codes.BadGateway},
+	}
+	for _, authenticated := range []bool{false, true} {
+		for _, unprotectedError := range unprotectedErrors {
+			for _, withObserve := range []bool{false, true} {
+				name := fmt.Sprintf("%s/authenticated=%t/observe=%t", unprotectedError.name, authenticated, withObserve)
+				t.Run(name, func(t *testing.T) {
+					sequence := func(s uint64) uint64 {
+						if authenticated {
+							return s
+						}
+						return 0
+					}
+					cc := &deregisterClient{ctx: context.Background()}
+					handler, sent := newDeregisterHandler(cc)
+					cc.onWrite = func() {
+						require.True(t, handler.HandleNotification(newNotification(10, "valid", sequence(100))))
+					}
+					var delivered []uint32
+					o, err := handler.NewObservation(newObserveRequest(context.Background(), t), func(r *pool.Message) {
+						observe, err := r.Observe()
+						require.NoError(t, err)
+						delivered = append(delivered, observe)
+					})
+					require.NoError(t, err)
+					require.NotNil(t, o)
+					require.Equal(t, []uint32{10}, delivered)
+					before := o.state()
+
+					// Anyone on the path could have sent it: it is matched, so
+					// not passed on, but neither delivered nor acted on.
+					unprotected := pool.NewMessage(unprotectedError.ctx(context.Background()))
+					unprotected.SetCode(unprotectedError.code)
+					unprotected.SetToken(message.Token("observe"))
+					if withObserve {
+						unprotected.SetObserve(1000)
+						require.NoError(t, unprotected.SetETag([]byte("forged")))
+					}
+					require.True(t, handler.HandleNotification(unprotected))
+					require.Equal(t, []uint32{10}, delivered, "an unprotected error must not reach the callback")
+					require.False(t, o.Canceled(), "an unprotected error must not end the observation")
+					require.Equal(t, before, o.state(), "an unprotected error must not change the observation state")
+					require.Equal(t, []byte("valid"), o.etag())
+					requireNotDeregistered(t, sent)
+
+					require.True(t, handler.HandleNotification(newNotification(11, "next", sequence(101))))
+					require.Equal(t, []uint32{10, 11}, delivered, "the next notification is still fresh")
+					require.Equal(t, []byte("next"), o.etag())
+					require.False(t, o.Canceled())
+				})
+			}
+		}
 	}
 }

@@ -284,7 +284,7 @@ func (r *qBlockRoute) Receive(ctx context.Context) (*pool.Message, error) {
 	setReceiveContext := func(msg *pool.Message) {
 		responseContext := msg.Context()
 		msg.SetContext(ctx)
-		observation.CopyAuthenticatedSequenceNumber(responseContext, msg)
+		observation.CopyOSCOREResponseMarks(responseContext, msg)
 	}
 	for {
 		if msg := r.nextMessage(); msg != nil {
@@ -427,12 +427,27 @@ func (cc *Conn) routeQBlockResponse(msg *pool.Message) bool {
 		return false
 	}
 	cc.qBlockPeerProgress()
-	// The error callback may receive from the route: it is called without
-	// route.mu.
-	if err := route.enqueueCopy(msg); err != nil {
+	// The error and debug callbacks may receive from the route or close it:
+	// they are called without route.mu.
+	cc.reportQBlockRouteError(route.enqueueCopy(msg))
+	return true
+}
+
+// errQBlockRouteUnprotectedErrorGivenUp tells that a full route gave up an
+// unprotected OSCORE error. It is only logged for debugging: reporting it
+// would let anyone on the path fill the error log.
+var errQBlockRouteUnprotectedErrorGivenUp = errors.New("Q-Block route full: unprotected OSCORE error given up")
+
+// reportQBlockRouteError reports an error of enqueueing a response on a
+// route. The caller must not hold the route's mutex.
+func (cc *Conn) reportQBlockRouteError(err error) {
+	switch {
+	case err == nil:
+	case errors.Is(err, errQBlockRouteUnprotectedErrorGivenUp):
+		cc.debugf("udp: %v", err)
+	default:
 		cc.errors(err)
 	}
-	return true
 }
 
 // enqueueCopy queues a copy of msg unless the route is closed. It returns the
@@ -448,7 +463,7 @@ func (r *qBlockRoute) enqueueCopy(msg *pool.Message) error {
 		r.cc.ReleaseMessage(copyMsg)
 		return fmt.Errorf("clone Q-Block response: %w", err)
 	}
-	observation.CopyAuthenticatedSequenceNumber(msg.Context(), copyMsg)
+	observation.CopyOSCOREResponseMarks(msg.Context(), copyMsg)
 	if isOSCOREResponseAlreadyProcessed(msg) {
 		// Tells an OSCORE notification without a Partial IV from a plain one
 		// (see qBlockNotificationFresher).
@@ -461,7 +476,9 @@ func (r *qBlockRoute) enqueueCopy(msg *pool.Message) error {
 }
 
 // enqueueLocked queues a response of the transfer. When the queue is full it
-// gives up the response the transfer needs least: first a notification that a
+// gives up the response the transfer needs least: first an unprotected OSCORE
+// error, which anyone on the path could have sent (RFC 8613 Appendix D.5.3)
+// and which is only logged for debugging, then a notification that a
 // fresher queued notification of another body supersedes (RFC 7641 §3.4), or
 // an older copy of a payload of which a newer copy is queued too, then a
 // Q-Block2 payload or a 2.31 (Continue), whose loss the transfer recovers from
@@ -475,7 +492,8 @@ func (r *qBlockRoute) enqueueCopy(msg *pool.Message) error {
 // payload of such a response counts as a Q-Block2 payload. The responses kept
 // stay in the order they came.
 // It returns an error when it gave up a response, for the caller to report
-// once it has released r.mu.
+// with reportQBlockRouteError once it has released r.mu;
+// errQBlockRouteUnprotectedErrorGivenUp for an unprotected OSCORE error.
 func (r *qBlockRoute) enqueueLocked(msg *pool.Message) error {
 	return r.enqueueReceivedLocked(msg, time.Now())
 }
@@ -484,16 +502,38 @@ func (r *qBlockRoute) enqueueReceivedLocked(msg *pool.Message, received time.Tim
 	r.messages = append(r.messages, qBlockQueuedResponse{msg: msg, received: received})
 	var err error
 	if int64(len(r.messages)) > r.messageLimit {
-		victim := qBlockRouteVictim(r.messages)
+		victim := qBlockRouteUnprotectedError(r.messages)
+		unprotected := victim >= 0
+		if !unprotected {
+			victim = qBlockRouteVictim(r.messages)
+		}
 		given := r.messages[victim].msg
 		r.messages = slices.Delete(r.messages, victim, victim+1)
 		r.cc.ReleaseMessage(given)
-		err = errors.New("Q-Block response route capacity exhausted")
+		if unprotected {
+			err = errQBlockRouteUnprotectedErrorGivenUp
+		} else {
+			err = errors.New("Q-Block response route capacity exhausted")
+		}
 	}
 	if len(r.messages) > 0 {
 		r.signalMessageLocked()
 	}
 	return err
+}
+
+// qBlockRouteUnprotectedError returns the index of the newest unprotected
+// OSCORE error, or -1. Anyone on the path could have sent it (RFC 8613
+// Appendix D.5.3), so it is given up before any other response: its Observe,
+// which may make it the freshest notification, does not count, and a flood
+// of them does not push out payloads or notifications.
+func qBlockRouteUnprotectedError(queued []qBlockQueuedResponse) int {
+	for i := len(queued) - 1; i >= 0; i-- {
+		if oscore.IsUnprotectedError(queued[i].msg.Context()) {
+			return i
+		}
+	}
+	return -1
 }
 
 // isQBlockRouteNotification tells a notification from a response to the
@@ -718,7 +758,10 @@ func (cc *Conn) CancelObservation(token message.Token) {
 }
 
 func (cc *Conn) startQBlockNotification(msg *pool.Message) bool {
-	if !cc.qBlockAllowed() || msg.Code() < codes.Created || !msg.HasOption(message.QBlock2) {
+	if !cc.qBlockAllowed() || msg.Code() < codes.Created || !msg.HasOption(message.QBlock2) ||
+		oscore.IsUnprotectedError(msg.Context()) {
+		// An unprotected OSCORE error starts no transfer: the observation
+		// ignores it.
 		return false
 	}
 	req, szx, consume := cc.qBlockNotificationRequest(msg)
@@ -783,7 +826,7 @@ func (cc *Conn) prepareQBlockNotification(req, msg *pool.Message) (blockwise.QBl
 		cc.errors(err)
 		return nil, nil
 	}
-	observation.CopyAuthenticatedSequenceNumber(msg.Context(), initial)
+	observation.CopyOSCOREResponseMarks(msg.Context(), initial)
 	return exchange, initial
 }
 
@@ -846,7 +889,9 @@ func (cc *Conn) advanceQBlockObservation(req *pool.Message, szx blockwise.SZX, e
 			return nil, sequence, false
 		}
 	} else {
-		if nextSequence, observeErr := response.Observe(); observeErr == nil {
+		// An unprotected OSCORE error does not order notifications: the
+		// observation handler matches it and ignores it.
+		if nextSequence, observeErr := response.Observe(); observeErr == nil && !oscore.IsUnprotectedError(response.Context()) {
 			sequence.observe = nextSequence
 			sequence.lastEvent = time.Now()
 			sequence.authenticated, sequence.hasAuthenticated = observation.AuthenticatedSequenceNumber(response.Context())
@@ -894,7 +939,10 @@ func (cc *Conn) nextQBlockNotification(token message.Token, exchange blockwise.Q
 		if err != nil {
 			return nil, err
 		}
-		if string(response.Token()) != string(token) {
+		if string(response.Token()) != string(token) || oscore.IsUnprotectedError(response.Context()) {
+			// Anyone on the path could have sent an unprotected OSCORE
+			// error, which does not end or change the observation (RFC 8613
+			// Appendix D.5.3).
 			cc.ReleaseMessage(response)
 			continue
 		}

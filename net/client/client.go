@@ -128,6 +128,16 @@ func (c *Client[C]) NewObserveRequest(ctx context.Context, path string, opts ...
 // it runs once a response to the message is written, at once if it already
 // was, and never if none is written. TCP attaches none, so AfterWrite
 // returns false.
+//
+// Over OSCORE, an unprotected error response (an OSCORE processing error, or
+// an error of a proxy) received while the observation is active is not
+// delivered to observeFunc and does not end the observation: anyone on the
+// path could have sent it (RFC 8613 Appendix D.5.3). An unprotected error
+// answering the registration makes Observe fail. Ignoring an unprotected
+// proxy error, too, extends that principle of RFC 8613: the client is then
+// not told when the proxy loses the origin server. To notice it, watch the
+// Max-Age of the notifications and register again when it passes without a
+// new one (RFC 7641 section 3.3.1).
 func (c *Client[C]) Observe(ctx context.Context, path string, observeFunc func(req *pool.Message), opts ...message.Option) (Observation, error) {
 	req, err := c.NewObserveRequest(ctx, path, opts...)
 	if err != nil {

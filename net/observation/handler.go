@@ -77,6 +77,27 @@ func CopyAuthenticatedSequenceNumber(ctx context.Context, r *pool.Message) {
 	}
 }
 
+// CopyOSCOREResponseMarks copies what the transport learned about the OSCORE
+// protection of a received response, its authenticated sequence number and
+// its unprotected-error marks, from ctx onto r without replacing the rest of
+// r's context.
+func CopyOSCOREResponseMarks(ctx context.Context, r *pool.Message) {
+	CopyAuthenticatedSequenceNumber(ctx, r)
+	if !oscore.IsUnprotectedError(ctx) {
+		return
+	}
+	r.SetContext(oscore.CopyUnprotectedErrorMarks(messageContext(r), ctx))
+}
+
+// messageContext returns the context of r, or the background context when r
+// has none.
+func messageContext(r *pool.Message) context.Context {
+	if ctx := r.Context(); ctx != nil {
+		return ctx
+	}
+	return context.Background()
+}
+
 // AuthenticatedSequenceNumber returns the authenticated sequence number attached to a message.
 func AuthenticatedSequenceNumber(ctx context.Context) (uint64, bool) {
 	if ctx == nil {
@@ -411,8 +432,9 @@ func NewHandler[C Client](cc C, next HandlerFunc[C], do DoFunc) *Handler[C] {
 type respObservationMessage struct {
 	code         codes.Code
 	notSupported bool
-	// unprotected marks an OSCORE processing error the server did not
-	// protect: anyone on the path could have sent it (RFC 8613 section 7.4).
+	// unprotected marks an OSCORE error response without OSCORE protection:
+	// anyone on the path could have sent it (RFC 8613 section 8.3 and
+	// Appendix D.5.3).
 	unprotected bool
 }
 
@@ -527,12 +549,12 @@ func (o *Observation[C]) handleNotification(r *pool.Message) bool {
 // not delivered.
 func (o *Observation[C]) handle(r *pool.Message) bool {
 	hasObserve := r.HasOption(message.Observe)
-	unprotectedProcessingError := oscore.IsUnprotectedProcessingError(r.Context())
-	if !o.settleRegistration(r, hasObserve, unprotectedProcessingError) {
+	unprotected := isUnprotectedError(r)
+	if !o.settleRegistration(r, hasObserve, unprotected) {
 		// Matched, so not passed on, but not delivered.
 		return true
 	}
-	shouldCleanUp := !hasObserve && !unprotectedProcessingError
+	shouldCleanUp := !hasObserve && !unprotected
 	o.callbacks.mutex.Lock()
 	if matched, admitted := o.admit(shouldCleanUp); !admitted {
 		o.callbacks.mutex.Unlock()
@@ -544,11 +566,11 @@ func (o *Observation[C]) handle(r *pool.Message) bool {
 	if shouldCleanUp {
 		o.callbacks.ended = true
 	}
-	logged := o.acceptedLogger(r, notify, shouldCleanUp)
+	logged := o.acceptedLogger(r, notify, unprotected, shouldCleanUp)
 	var run bool
 	var copyErr error
 	if notify {
-		run, copyErr = o.enqueue(r, unprotectedProcessingError, shouldCleanUp)
+		run, copyErr = o.enqueue(r, shouldCleanUp)
 	}
 	o.callbacks.mutex.Unlock()
 	if logged != nil {
@@ -608,7 +630,7 @@ func (o *Observation[C]) admit(final bool) (matched, admitted bool) {
 // error copying it, if any, or nil when debugging is off. It reads r at once,
 // before another goroutine may get it; the caller holds callbacks.mutex and
 // calls the function after it releases the mutex.
-func (o *Observation[C]) acceptedLogger(r *pool.Message, notify, final bool) func(copyErr error) {
+func (o *Observation[C]) acceptedLogger(r *pool.Message, notify, unprotected, final bool) func(copyErr error) {
 	if o.observationHandler.debug == nil {
 		return nil
 	}
@@ -618,7 +640,7 @@ func (o *Observation[C]) acceptedLogger(r *pool.Message, notify, final bool) fun
 	}
 	code, messageID, token := r.Code(), r.MessageID(), append(message.Token(nil), r.Token()...)
 	return func(copyErr error) {
-		o.observationHandler.debugf("observation: callback accepted=%t code=%v mid=%d token=%x observe=%v", notify, code, messageID, token, observeValue)
+		o.observationHandler.debugf("observation: callback accepted=%t unprotected=%t code=%v mid=%d token=%x observe=%v", notify, unprotected, code, messageID, token, observeValue)
 		if copyErr != nil {
 			o.observationHandler.debugf("observation: cannot copy notification mid=%d token=%x final=%t: %v", messageID, token, final, copyErr)
 		}
@@ -635,8 +657,8 @@ func (o *Observation[C]) acceptedLogger(r *pool.Message, notify, final bool) fun
 // callback returns, observeFunc is called with the copy. Only the newest such
 // notification is kept: it supersedes the ones before it (RFC 7641, Section
 // 3.4), and a response that ends the observation is the last one accepted. An
-// error response that failed OSCORE verification does not replace a kept
-// notification (RFC 8613, Section 8.4). The transport keeps ownership of r;
+// unprotected OSCORE error is not delivered at all (see wantBeNotified), so it
+// never replaces a kept notification. The transport keeps ownership of r;
 // the copy is released after its callback unless observeFunc hijacks it. The
 // copy, body included, is made under callbacks.mutex, which delays other
 // dispatches for this observation only.
@@ -645,13 +667,10 @@ func (o *Observation[C]) acceptedLogger(r *pool.Message, notify, final bool) fun
 // to log: a notification is dropped and the one kept before stays, while a
 // response that ends the observation is kept without its body, so that the end
 // of the observation still reaches observeFunc.
-func (o *Observation[C]) enqueue(r *pool.Message, unprotected, final bool) (bool, error) {
+func (o *Observation[C]) enqueue(r *pool.Message, final bool) (bool, error) {
 	if !o.callbacks.running {
 		o.callbacks.running = true
 		return true, nil
-	}
-	if unprotected && o.callbacks.pending != nil && o.callbacks.pending.HasOption(message.Observe) {
-		return false, nil
 	}
 	kept := o.client().AcquireMessage(r.Context())
 	// Clone copies the code, token and options before the body.
@@ -769,6 +788,14 @@ func (o *Observation[C]) cancel() bool {
 		return false
 	}
 	return o.cleanUp()
+}
+
+// isUnprotectedError reports whether r is an OSCORE error response without
+// OSCORE protection: an OSCORE processing error (RFC 8613 section 8.3) or an
+// error of a proxy for a proxied OSCORE request. It is not authenticated, so
+// a client must not act on it (RFC 8613 Appendix D.5.3).
+func isUnprotectedError(r *pool.Message) bool {
+	return oscore.IsUnprotectedError(r.Context())
 }
 
 func (o *Observation[C]) cleanUp() bool {
@@ -907,6 +934,15 @@ func (o *Observation[C]) setDeregistration(req *pool.Message, opts ...message.Op
 }
 
 func (o *Observation[C]) wantBeNotified(r *pool.Message) bool {
+	if isUnprotectedError(r) {
+		// Once the observation is registered, an unprotected OSCORE error
+		// is not delivered: anyone on the path could have sent it, so it
+		// neither ends the observation nor reaches the callback (RFC 8613
+		// Appendix D.5.3), and its Observe (RFC 8613 section 4.1.3.5.2) and
+		// ETag (class E, RFC 8613 Figure 5) do not change its state. The
+		// caller holds callbacks.mutex: acceptedLogger logs it after.
+		return false
+	}
 	obsSequence, err := r.Observe()
 	if err != nil {
 		return true

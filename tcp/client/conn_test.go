@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"testing"
@@ -1251,6 +1252,85 @@ func TestTCPOSCOREAcceptsDeregistrationResponseBeforeBackstop(t *testing.T) {
 	require.Equal(t, []byte("deregistered"), payload)
 	require.NotContains(t, cc.oscoreExchanges, key)
 	require.NotContains(t, cc.oscoreRequiredResponses, key)
+}
+
+func TestTCPOSCOREUnprotectedErrorKeepsActiveObservationExchange(t *testing.T) {
+	for _, established := range []bool{false, true} {
+		t.Run(fmt.Sprintf("established=%t", established), func(t *testing.T) {
+			const masterSecret = "TCP OSCORE unprotected error during observation"
+			clientContext, err := oscore.NewContext(oscore.ContextConfig{
+				UnsafeVolatileSenderSequence: true,
+				AcceptReplayStateLoss:        true,
+				MasterSecret:                 []byte(masterSecret),
+				SenderID:                     []byte("client"),
+				RecipientID:                  []byte("server"),
+			})
+			require.NoError(t, err)
+			serverContext, err := oscore.NewContext(oscore.ContextConfig{
+				UnsafeVolatileSenderSequence: true,
+				AcceptReplayStateLoss:        true,
+				MasterSecret:                 []byte(masterSecret),
+				SenderID:                     []byte("server"),
+				RecipientID:                  []byte("client"),
+			})
+			require.NoError(t, err)
+			processor, err := oscore.NewProcessor(oscore.ProcessorConfig{Contexts: []*oscore.Context{clientContext}})
+			require.NoError(t, err)
+
+			token := message.Token("tcp-observe")
+			options, _, err := (message.Options{}).SetObserve(nil, 0)
+			require.NoError(t, err)
+			request, clientExchange, err := clientContext.ProtectRequest(message.Message{
+				Code: codes.GET, Token: token, Options: options,
+			})
+			require.NoError(t, err)
+			_, serverExchange, err := serverContext.UnprotectRequest(request)
+			require.NoError(t, err)
+			cc := &Conn{
+				oscoreProcessor:         processor,
+				oscoreExchanges:         make(oscore.ExchangeTracker[tcpOSCOREExchange]),
+				oscoreRequiredResponses: oscore.NewResponseRequirements(),
+			}
+			key := oscore.ExchangeTrackerKey(token)
+			cc.oscoreExchanges[key] = tcpOSCOREExchange{
+				context:  clientContext,
+				exchange: clientExchange,
+				observe:  true,
+				expires:  time.Now().Add(time.Minute),
+			}
+			notify := func(observe uint32) error {
+				notificationOptions, _, err := (message.Options{}).SetObserve(make([]byte, 4), observe)
+				require.NoError(t, err)
+				notification, err := serverContext.ProtectResponse(message.Message{
+					Code: codes.Content, Token: token, Options: notificationOptions,
+				}, serverExchange)
+				require.NoError(t, err)
+				r := pool.NewMessage(context.Background())
+				r.SetMessage(notification)
+				return cc.unprotectResponse(r)
+			}
+			if established {
+				require.NoError(t, notify(1))
+			}
+
+			unprotected := pool.NewMessage(context.Background())
+			unprotected.SetMessage(message.Message{Code: codes.Unauthorized, Token: token})
+			require.NoError(t, cc.unprotectResponse(unprotected))
+			require.True(t, oscore.IsUnprotectedProcessingError(unprotected.Context()))
+
+			if !established {
+				// The error answered the registration, which failed.
+				require.NotContains(t, cc.oscoreExchanges, key)
+				return
+			}
+			require.Contains(t, cc.oscoreExchanges, key,
+				"an unprotected error must not end the exchange of an active observation")
+			require.NoError(t, notify(2), "a later protected notification must still be verified")
+			current, exists := cc.oscoreExchanges[key]
+			require.True(t, exists, "the exchange must outlive the next notification")
+			require.True(t, current.activeObservation())
+		})
+	}
 }
 
 func TestTCPOSCOREExchangeExpiryRetainsActiveCancellationRequirement(t *testing.T) {

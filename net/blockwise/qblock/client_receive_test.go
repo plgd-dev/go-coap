@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"testing"
@@ -12,6 +13,7 @@ import (
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
+	"github.com/plgd-dev/go-coap/v3/net/oscore"
 	"github.com/stretchr/testify/require"
 )
 
@@ -283,4 +285,195 @@ func TestQBlock2ReceiveEndsOnClosedExchange(t *testing.T) {
 	require.Empty(t, exchange.sent)
 	require.Zero(t, b.qRetainedBytes.Load())
 	require.Zero(t, b.qRetainedTransfers.Load())
+}
+
+func newUnprotectedQ2Error(t *testing.T, qBlock2 bool) *pool.Message {
+	t.Helper()
+	return newUnprotectedQ2ErrorWithCode(t, qBlock2, codes.Unauthorized)
+}
+
+func newUnprotectedQ2ErrorWithCode(t *testing.T, qBlock2 bool, code codes.Code) *pool.Message {
+	t.Helper()
+	var forged *pool.Message
+	if qBlock2 {
+		forged = qObservePayload(t, SZX16, 1, 48, 3, nil)
+		forged.SetToken([]byte("observe"))
+	} else {
+		forged = pool.NewMessage(context.Background())
+		forged.SetToken([]byte("observe"))
+		forged.SetType(message.NonConfirmable)
+	}
+	forged.SetCode(code)
+	forged.SetContext(oscore.ContextWithUnprotectedProcessingError(context.Background()))
+	return forged
+}
+
+// An unprotected OSCORE error that arrives between the payloads of a body,
+// with or without a Q-Block2 option, is neither a payload nor the end of the
+// body: the body is completed from the authentic payloads.
+func TestQBlock2UnprotectedErrorDoesNotDisturbBody(t *testing.T) {
+	for _, qBlock2 := range []bool{false, true} {
+		t.Run(fmt.Sprintf("qblock2=%t", qBlock2), func(t *testing.T) {
+			cc := &qTestTransport{testClient: newTestClient(), jobs: make(map[string]qBlockTestJob)}
+			b := New(cc, nil)
+			defer b.CloseQBlockTransfers()
+			request := pool.NewMessage(context.Background())
+			request.SetCode(codes.GET)
+			request.SetType(message.NonConfirmable)
+			request.SetToken([]byte("observe"))
+			request.SetObserve(0)
+			sequence := uint32(10)
+			exchange := &qObserveExchange{messages: []*pool.Message{
+				newUnprotectedQ2Error(t, qBlock2),
+				qObservePayload(t, SZX16, 1, 48, 1, &sequence),
+				qObservePayload(t, SZX16, 2, 48, 1, &sequence),
+			}}
+
+			response, err := b.ReceiveQBlock2(request, SZX16, exchange, qObservePayload(t, SZX16, 0, 48, 1, &sequence))
+			require.NoError(t, err)
+			defer cc.ReleaseMessage(response)
+			require.Equal(t, codes.Content, response.Code())
+			require.False(t, oscore.IsUnprotectedError(response.Context()))
+			body, err := response.ReadBody()
+			require.NoError(t, err)
+			require.Equal(t, bytes.Repeat([]byte{1}, 48), body)
+		})
+	}
+}
+
+// Before any payload of the body, an unprotected OSCORE error answers the
+// request, whatever its code: the transfer returns it, still marked, for the
+// caller to handle.
+func TestQBlock2ReceiveReturnsUnprotectedErrorMarked(t *testing.T) {
+	for _, code := range []codes.Code{codes.BadRequest, codes.Unauthorized, codes.BadOption} {
+		for _, variant := range []struct{ observe, qBlock2 bool }{{false, false}, {false, true}, {true, false}, {true, true}} {
+			qBlock2 := variant.qBlock2
+			t.Run(fmt.Sprintf("%v/observe=%t/qblock2=%t", code, variant.observe, qBlock2), func(t *testing.T) {
+				cc := &qTestTransport{testClient: newTestClient(), jobs: make(map[string]qBlockTestJob)}
+				b := New(cc, nil)
+				defer b.CloseQBlockTransfers()
+				request := pool.NewMessage(context.Background())
+				request.SetCode(codes.GET)
+				request.SetType(message.NonConfirmable)
+				request.SetToken([]byte("observe"))
+				if variant.observe {
+					request.SetObserve(0)
+				}
+				exchange := &qObserveExchange{messages: []*pool.Message{newUnprotectedQ2ErrorWithCode(t, qBlock2, code)}}
+
+				response, err := b.ReceiveQBlock2(request, SZX16, exchange, nil)
+				require.NoError(t, err)
+				defer cc.ReleaseMessage(response)
+				require.Equal(t, code, response.Code())
+				require.Equal(t, message.Token("observe"), response.Token())
+				require.True(t, oscore.IsUnprotectedProcessingError(response.Context()),
+					"the unprotected-error mark must survive the transfer")
+			})
+		}
+	}
+}
+
+// q2DeadlineExchange returns its messages and then context.Canceled, and
+// records the deadline of each wait.
+type q2DeadlineExchange struct {
+	qObserveExchange
+	deadlines []time.Time
+}
+
+func (e *q2DeadlineExchange) Receive(ctx context.Context) (*pool.Message, error) {
+	deadline, _ := ctx.Deadline()
+	e.deadlines = append(e.deadlines, deadline)
+	if len(e.messages) == 0 {
+		return nil, context.Canceled
+	}
+	return e.qObserveExchange.Receive(ctx)
+}
+
+// An ignored unprotected OSCORE error does not restart the wait for the
+// missing payloads: the next wait keeps its deadline, so their recovery is
+// not put off.
+func TestQBlock2UnprotectedErrorKeepsReceiveDeadline(t *testing.T) {
+	cc := &qTestTransport{testClient: newTestClient(), jobs: make(map[string]qBlockTestJob)}
+	b := New(cc, nil)
+	defer b.CloseQBlockTransfers()
+	request := pool.NewMessage(context.Background())
+	request.SetCode(codes.GET)
+	request.SetType(message.NonConfirmable)
+	request.SetToken([]byte("observe"))
+	request.SetObserve(0)
+	sequence := uint32(10)
+	// NUM1 is lost: NUM2, then the error.
+	exchange := &q2DeadlineExchange{qObserveExchange: qObserveExchange{messages: []*pool.Message{
+		qObservePayload(t, SZX16, 2, 48, 1, &sequence),
+		newUnprotectedQ2Error(t, true),
+	}}}
+
+	_, err := b.ReceiveQBlock2(request, SZX16, exchange, qObservePayload(t, SZX16, 0, 48, 1, &sequence))
+	require.ErrorIs(t, err, context.Canceled)
+	require.Len(t, exchange.deadlines, 3)
+	require.False(t, exchange.deadlines[1].IsZero())
+	require.Equal(t, exchange.deadlines[1], exchange.deadlines[2],
+		"the wait after an ignored error must keep the deadline of the wait that received it")
+}
+
+// q2QueuedErrorsExchange returns its messages as a queue does, also after the
+// deadline of the wait: it waits for the deadline before it returns the
+// first unprotected error. It records how many messages were still queued
+// when a request was sent, and returns context.Canceled once it is empty.
+type q2QueuedErrorsExchange struct {
+	qObserveExchange
+	waited          bool
+	queuedAtRequest []int
+}
+
+func (e *q2QueuedErrorsExchange) Send(request *pool.Message) error {
+	e.queuedAtRequest = append(e.queuedAtRequest, len(e.messages))
+	return e.qObserveExchange.Send(request)
+}
+
+func (e *q2QueuedErrorsExchange) Receive(ctx context.Context) (*pool.Message, error) {
+	if len(e.messages) == 0 {
+		return nil, context.Canceled
+	}
+	if !e.waited && oscore.IsUnprotectedError(e.messages[0].Context()) {
+		e.waited = true
+		<-ctx.Done()
+	}
+	response := e.messages[0]
+	e.messages = e.messages[1:]
+	return response, nil
+}
+
+// Once the wait for the missing payloads has expired, an ignored unprotected
+// error does not put off their recovery, also when more of them are queued.
+func TestQBlock2QueuedUnprotectedErrorsDoNotPutOffRecovery(t *testing.T) {
+	cc := &qTestTransport{testClient: newTestClient(), jobs: make(map[string]qBlockTestJob)}
+	b := New(cc, nil)
+	defer b.CloseQBlockTransfers()
+	config := DefaultConfig()
+	config.NonTimeout = time.Millisecond
+	config.NonReceiveTimeout = config.NonTimeout + config.NonTimeout/2 + time.Second
+	require.NoError(t, b.SetConfig(config))
+	request := pool.NewMessage(context.Background())
+	request.SetCode(codes.GET)
+	request.SetType(message.NonConfirmable)
+	request.SetToken([]byte("observe"))
+	request.SetObserve(0)
+	sequence := uint32(10)
+	// NUM1 is lost: NUM2, then errors that stay queued past the deadline.
+	messages := make([]*pool.Message, 0, 5)
+	messages = append(messages, qObservePayload(t, SZX16, 2, 48, 1, &sequence))
+	for range 4 {
+		messages = append(messages, newUnprotectedQ2Error(t, true))
+	}
+	exchange := &q2QueuedErrorsExchange{qObserveExchange: qObserveExchange{messages: messages}}
+
+	_, err := b.ReceiveQBlock2(request, SZX16, exchange, qObservePayload(t, SZX16, 0, 48, 1, &sequence))
+	require.ErrorIs(t, err, context.Canceled)
+	require.NotEmpty(t, exchange.queuedAtRequest, "the missing payload must be requested")
+	require.Equal(t, 3, exchange.queuedAtRequest[0],
+		"recovery must start once the deadline expired, not once the queue is empty")
+	option, err := EncodeQBlockOption(SZX16, 1, false)
+	require.NoError(t, err)
+	require.Contains(t, exchange.sent, option, "the request must ask for the missing payload")
 }

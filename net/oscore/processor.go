@@ -150,6 +150,26 @@ func ContextWithUnprotectedProxyError(ctx context.Context) context.Context {
 	return context.WithValue(ctx, unprotectedProxyErrorKey{}, true)
 }
 
+// IsUnprotectedError reports whether the response context was marked as an
+// unprotected OSCORE processing error or an unprotected proxy error. Such a
+// response is not authenticated (RFC 8613 Appendix D.5.3).
+func IsUnprotectedError(ctx context.Context) bool {
+	return IsUnprotectedProcessingError(ctx) || IsUnprotectedProxyError(ctx)
+}
+
+// CopyUnprotectedErrorMarks returns dst with the unprotected-error marks of
+// src, for a received response that is copied or given another context. The
+// caller must pass a non-nil dst.
+func CopyUnprotectedErrorMarks(dst, src context.Context) context.Context {
+	if IsUnprotectedProcessingError(src) {
+		dst = ContextWithUnprotectedProcessingError(dst)
+	}
+	if IsUnprotectedProxyError(src) {
+		dst = ContextWithUnprotectedProxyError(dst)
+	}
+	return dst
+}
+
 // IsUnprotectedProxyErrorCode reports whether code is an error response code
 // other than one reserved for OSCORE processing errors.
 func IsUnprotectedProxyErrorCode(code codes.Code) bool {

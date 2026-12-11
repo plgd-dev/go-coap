@@ -13,6 +13,7 @@ import (
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
 	"github.com/plgd-dev/go-coap/v3/net/observation"
+	"github.com/plgd-dev/go-coap/v3/net/oscore"
 	pkgMath "github.com/plgd-dev/go-coap/v3/pkg/math"
 )
 
@@ -59,6 +60,8 @@ type q2BodyReceiver[C Client] struct {
 	etag                     []byte
 	continued                int64
 	partialExpires           time.Time
+	receiveDeadline          time.Time
+	keepReceiveDeadline      bool
 	retries                  int
 	requestedSet             int64
 	retainedBytes            int64
@@ -352,12 +355,18 @@ func addQBlockOptions(part *pool.Message, szx SZX, nums []int64, more bool) erro
 	return nil
 }
 
+// receive waits for the next response until a new deadline, or, after an
+// ignored response, until the deadline of the wait that received it: an
+// ignored response must not put off the recovery of missing payloads.
 func (s *q2BodyReceiver[C]) receive() (*pool.Message, error) {
-	deadline := time.Now().Add(s.b.config.NonReceiveTimeout << s.retries)
-	if !s.partialExpires.IsZero() && s.partialExpires.Before(deadline) {
-		deadline = s.partialExpires
+	if !s.keepReceiveDeadline || s.receiveDeadline.IsZero() {
+		s.receiveDeadline = time.Now().Add(s.b.config.NonReceiveTimeout << s.retries)
+		if !s.partialExpires.IsZero() && s.partialExpires.Before(s.receiveDeadline) {
+			s.receiveDeadline = s.partialExpires
+		}
 	}
-	return receiveQBlockResponseTo(s.req, s.exchange, deadline, s.b.cc.ReleaseMessage, s.isLateNotification)
+	s.keepReceiveDeadline = false
+	return receiveQBlockResponseTo(s.req, s.exchange, s.receiveDeadline, s.b.cc.ReleaseMessage, s.isLateNotification)
 }
 
 func (s *q2BodyReceiver[C]) recover(receiveErr error) error {
@@ -650,25 +659,64 @@ func (b *Engine[C]) ReceiveQBlock2(req *pool.Message, szx SZX, exchange Exchange
 		if response == nil {
 			response, receiveErr = s.receive()
 		}
-		if receiveErr != nil {
-			if err := s.recover(receiveErr); err != nil {
-				return nil, err
-			}
-			continue
+		if result, done, err := s.handleReceived(response, receiveErr); done {
+			return result, err
 		}
-		if !response.HasOption(message.QBlock2) {
-			return s.unblocked(response)
-		}
-		complete, err := s.accept(response)
-		if err != nil {
-			b.cc.ReleaseMessage(response)
-			return nil, err
-		}
-		if complete {
-			return s.finish(response)
-		}
-		b.cc.ReleaseMessage(response)
 	}
+}
+
+// handleReceived handles the result of a wait for a response and reports
+// whether the transfer ends with the returned response or error.
+func (s *q2BodyReceiver[C]) handleReceived(response *pool.Message, receiveErr error) (*pool.Message, bool, error) {
+	if receiveErr != nil {
+		if err := s.recover(receiveErr); err != nil {
+			return nil, true, err
+		}
+		return nil, false, nil
+	}
+	if oscore.IsUnprotectedError(response.Context()) {
+		return s.unprotectedError(response)
+	}
+	if !response.HasOption(message.QBlock2) {
+		result, err := s.unblocked(response)
+		return result, true, err
+	}
+	complete, err := s.accept(response)
+	if err != nil {
+		s.b.cc.ReleaseMessage(response)
+		return nil, true, err
+	}
+	if complete {
+		result, err := s.finish(response)
+		return result, true, err
+	}
+	s.b.cc.ReleaseMessage(response)
+	return nil, false, nil
+}
+
+// unprotectedError handles an unprotected OSCORE error, which carries no
+// payload of the body, and reports whether the transfer ends with the
+// returned response or error. Anyone on the path could have sent it (RFC 8613
+// Appendix D.5.3), so once a payload of the body has been received it is
+// ignored and the transfer goes on. Before any payload it answers the
+// request, whatever its code, 4.02 (Bad Option) included.
+func (s *q2BodyReceiver[C]) unprotectedError(response *pool.Message) (*pool.Message, bool, error) {
+	if s.assembly == nil {
+		response.SetToken(s.req.Token())
+		return response, true, nil
+	}
+	s.b.cc.ReleaseMessage(response)
+	if !time.Now().Before(s.receiveDeadline) {
+		// The exchange returns queued responses without checking its
+		// deadline: a stream of ignored errors must not keep the missing
+		// payloads from being recovered.
+		if err := s.recover(context.DeadlineExceeded); err != nil {
+			return nil, true, err
+		}
+		return nil, false, nil
+	}
+	s.keepReceiveDeadline = true
+	return nil, false, nil
 }
 
 func (s *q2BodyReceiver[C]) unblocked(response *pool.Message) (*pool.Message, error) {
