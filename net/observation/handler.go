@@ -265,6 +265,11 @@ func (h *Handler[C]) newObservation(req *pool.Message, sent, registration messag
 		return nil, err
 	}
 	if resp.code != codes.Content && resp.code != codes.Valid {
+		if resp.unprotected {
+			// Anyone on the path could have sent it: the server may have
+			// registered the observation.
+			o.deregister()
+		}
 		err = fmt.Errorf("unexpected return code(%v)", resp.code)
 		return nil, err
 	}

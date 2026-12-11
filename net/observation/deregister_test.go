@@ -306,6 +306,20 @@ func TestNewObservationDeregistersAfterUnprotectedOSCOREError(t *testing.T) {
 	requireDeregistered(t, sent)
 }
 
+func TestNewObservationDeregistersWhenAnsweredByUnprotectedOSCOREError(t *testing.T) {
+	cc := &deregisterClient{ctx: context.Background(), written: make(chan struct{})}
+	handler, sent := newDeregisterHandler(cc)
+	go func() {
+		<-cc.written
+		failUnprotected(handler)
+	}()
+
+	o, err := handler.NewObservation(newObserveRequest(context.Background(), t), func(*pool.Message) {})
+	require.Error(t, err)
+	require.Nil(t, o)
+	requireDeregistered(t, sent)
+}
+
 func TestNewObservationDoesNotDeregisterRefusedRegistration(t *testing.T) {
 	cc := &deregisterClient{ctx: context.Background(), written: make(chan struct{})}
 	handler, sent := newDeregisterHandler(cc)
