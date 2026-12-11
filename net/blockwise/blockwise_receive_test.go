@@ -23,10 +23,13 @@ type block1Receiver struct {
 	cc         *testClient
 	bw         *BlockWise[*testClient]
 	token      message.Token
+	requestTag []byte
 	remote     net.Addr
 	delivered  [][]byte
-	protected  []bool
-	identities []oscore.RequestInfo
+	// deliveredTagged records whether a delivered request had a Request-Tag.
+	deliveredTagged []bool
+	protected       []bool
+	identities      []oscore.RequestInfo
 }
 
 func newBlock1Receiver(t *testing.T, expiration time.Duration) *block1Receiver {
@@ -49,6 +52,7 @@ func (b *block1Receiver) exchangeKeyWithPath(path string) uint64 {
 	defer b.cc.ReleaseMessage(req)
 	req.SetCode(codes.PUT)
 	req.SetToken(b.token)
+	b.setRequestTag(req)
 	if path != "" {
 		require.NoError(b.t, req.SetPath(path))
 	}
@@ -81,6 +85,7 @@ func (b *block1Receiver) sendPayloadWithPathAndOSCORE(num int64, more bool, payl
 	defer b.cc.ReleaseMessage(req)
 	req.SetCode(codes.PUT)
 	req.SetToken(b.token)
+	b.setRequestTag(req)
 	req.SetType(message.Confirmable)
 	if protected {
 		req.SetOptionBytes(message.OSCORE, []byte{0})
@@ -102,6 +107,7 @@ func (b *block1Receiver) sendPayloadWithPathAndOSCORE(num int64, more bool, payl
 		body, errR := r.ReadBody()
 		require.NoError(b.t, errR)
 		b.delivered = append(b.delivered, body)
+		b.deliveredTagged = append(b.deliveredTagged, r.HasOption(message.RequestTag))
 		require.NoError(b.t, w.SetResponse(codes.Changed, message.TextPlain, nil))
 	})
 	respSize1, _ := w.Message().GetOptionUint32(message.Size1)
@@ -369,6 +375,7 @@ func TestBlockWiseReceiveOuterOSCOREFragmentsIgnorePartialIV(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			r := newBlock1Receiver(t, time.Minute)
+			r.requestTag = []byte("oscore1")
 			require.Equal(t, codes.Continue,
 				r.sendPostBlockWithOSCOREOption(0, true, test.firstToken, test.firstOption, 0xa0).code)
 			if test.wantDelivered {
@@ -417,6 +424,7 @@ func TestBlockWiseReceiveOversizedForeignBlockPreservesTransfer(t *testing.T) {
 
 func TestBlockWiseReceiveBlock1ChangedTokenMatchesSameOSCOREIdentity(t *testing.T) {
 	r := newBlock1Receiver(t, time.Minute)
+	r.requestTag = []byte("upload1")
 	info := oscore.RequestInfo{
 		Protected: true, RecipientID: []byte("client"), IDContext: []byte("context"), IDContextSet: true,
 	}
@@ -430,6 +438,7 @@ func TestBlockWiseReceiveBlock1ChangedTokenMatchesSameOSCOREIdentity(t *testing.
 
 func TestBlockWiseReceiveBlock1ChangedTokenDoesNotMatchDifferentOSCOREIdentity(t *testing.T) {
 	r := newBlock1Receiver(t, time.Minute)
+	r.requestTag = []byte("upload1")
 	firstIdentity := oscore.RequestInfo{Protected: true, RecipientID: []byte("client-a")}
 	otherIdentity := oscore.RequestInfo{Protected: true, RecipientID: []byte("client-b")}
 	require.Equal(t, codes.Continue, r.sendPostBlockWithIdentity(0, true, message.Token{0x41}, firstIdentity).code)
@@ -443,6 +452,7 @@ func TestBlockWiseReceiveBlock1ChangedTokenDoesNotMatchDifferentOSCOREIdentity(t
 
 func TestBlockWiseReceiveForeignBlockWithDifferentOffsetPreservesTransfer(t *testing.T) {
 	r := newBlock1Receiver(t, time.Minute)
+	r.requestTag = []byte("upload1")
 	tokenA := message.Token{0x49}
 	tokenB := message.Token{0x4a}
 	clientA := oscore.RequestInfo{Protected: true, RecipientID: []byte("client-a")}
@@ -465,6 +475,12 @@ func (b *block1Receiver) sendPostUnprotectedBlock(num int64, more, protected boo
 	return b.sendPostBlockWithIdentity(num, more, b.token, oscore.RequestInfo{Protected: protected})
 }
 
+func (b *block1Receiver) setRequestTag(req *pool.Message) {
+	if b.requestTag != nil {
+		require.NoError(b.t, req.SetRequestTag(b.requestTag))
+	}
+}
+
 func (b *block1Receiver) sendPostBlockWithIdentity(
 	num int64,
 	more bool,
@@ -476,6 +492,7 @@ func (b *block1Receiver) sendPostBlockWithIdentity(
 	defer b.cc.ReleaseMessage(req)
 	req.SetCode(codes.PUT)
 	req.SetToken(token)
+	b.setRequestTag(req)
 	req.SetType(message.Confirmable)
 	req.SetContext(oscore.ContextWithRequestInfo(req.Context(), info))
 	block, err := EncodeBlockOption(SZX1024, num, more)
@@ -511,6 +528,7 @@ func (b *block1Receiver) sendPostBlockWithOSCOREOption(
 	defer b.cc.ReleaseMessage(req)
 	req.SetCode(codes.PUT)
 	req.SetToken(token)
+	b.setRequestTag(req)
 	req.SetType(message.Confirmable)
 	req.SetOptionBytes(message.OSCORE, oscoreOption)
 	block, err := EncodeBlockOption(SZX1024, num, more)
@@ -856,6 +874,7 @@ func TestBlockWiseReceiveTokenless(t *testing.T) {
 
 func TestBlockWiseReceiveBlock1ContinuationWithoutPath(t *testing.T) {
 	r := newBlock1Receiver(t, time.Minute)
+	r.requestTag = []byte("upload1")
 	r.token = message.Token{0x01}
 	require.Equal(t, codes.Continue, r.send(0, true).code)
 
@@ -868,6 +887,81 @@ func TestBlockWiseReceiveBlock1ContinuationWithoutPath(t *testing.T) {
 	require.Equal(t, wantBlock1, *resp.block1)
 	require.Len(t, r.delivered, 1)
 	require.Len(t, r.delivered[0], 2*testBlock1Size)
+}
+
+func TestBlockWiseReceiveBlock1DeliversRequestWithoutRequestTag(t *testing.T) {
+	r := newBlock1Receiver(t, time.Minute)
+	r.requestTag = []byte("upload1")
+	require.Equal(t, codes.Continue, r.send(0, true).code)
+	require.Equal(t, codes.Changed, r.send(1, false).code)
+	require.Equal(t, []bool{false}, r.deliveredTagged)
+}
+
+func TestBlockWiseReceiveSingleBlock1DeliversRequestWithoutRequestTag(t *testing.T) {
+	r := newBlock1Receiver(t, time.Minute)
+	r.requestTag = []byte("upload1")
+	require.Equal(t, codes.Changed, r.send(0, false).code)
+	require.Equal(t, []bool{false}, r.deliveredTagged)
+}
+
+func TestBlockWiseReceiveBlock1OtherRequestTagDoesNotJoinTransfer(t *testing.T) {
+	for _, otherToken := range []message.Token{{0x01}, {0x02}} {
+		r := newBlock1Receiver(t, time.Minute)
+		r.requestTag = []byte("upload1")
+		r.token = message.Token{0x01}
+		require.Equal(t, codes.Continue, r.send(0, true).code)
+
+		r.token = otherToken
+		r.requestTag = []byte("upload2")
+		require.Equal(t, codes.RequestEntityIncomplete, r.send(1, false).code,
+			"token %v: a block of another Request-Tag must not join the transfer", otherToken)
+		r.requestTag = nil
+		require.Equal(t, codes.RequestEntityIncomplete, r.send(1, false).code,
+			"token %v: an untagged block must not join a tagged transfer", otherToken)
+		require.Empty(t, r.delivered)
+
+		r.token = message.Token{0x01}
+		r.requestTag = []byte("upload1")
+		require.Equal(t, codes.Changed, r.send(1, false).code)
+		require.Len(t, r.delivered, 1)
+		require.Len(t, r.delivered[0], 2*testBlock1Size)
+	}
+}
+
+func TestBlockWiseReceiveBlock1DoesNotSpliceAbandonedTransfer(t *testing.T) {
+	r := newBlock1Receiver(t, time.Minute)
+	r.token = message.Token{0x01}
+	require.Equal(t, codes.Continue, r.send(0, true).code)
+	r.bw.receivingMessagesCache.Delete(r.exchangeKey())
+
+	r.token = message.Token{0x02}
+	require.Equal(t, codes.Continue, r.send(0, true).code)
+
+	r.token = message.Token{0x01}
+	require.Equal(t, codes.RequestEntityIncomplete, r.send(1, false).code,
+		"an untagged continuation for the abandoned token must not join another upload")
+	require.Empty(t, r.delivered)
+
+	r.token = message.Token{0x02}
+	require.Equal(t, codes.Changed, r.send(1, false).code)
+	require.Len(t, r.delivered, 1)
+	require.Len(t, r.delivered[0], 2*testBlock1Size)
+	require.Equal(t, byte(0), r.delivered[0][0])
+	require.Equal(t, byte(1), r.delivered[0][testBlock1Size])
+}
+
+func TestBlockWiseReceiveBlock1AmbiguousRequestTagContinuationIsRejected(t *testing.T) {
+	r := newBlock1Receiver(t, time.Minute)
+	r.requestTag = []byte("upload1")
+	r.token = message.Token{0x01}
+	require.Equal(t, codes.Continue, r.send(0, true).code)
+	r.token = message.Token{0x02}
+	require.Equal(t, codes.Continue, r.send(0, true).code)
+
+	r.token = message.Token{0x03}
+	require.Equal(t, codes.RequestEntityIncomplete, r.send(1, false).code,
+		"a continuation matching two transfers with the same Request-Tag must not be delivered")
+	require.Empty(t, r.delivered)
 }
 
 func TestBlockWiseReceiveBlock1DifferentPath(t *testing.T) {
@@ -967,6 +1061,7 @@ func (b *block1Receiver) post(token message.Token, block1, block2 *uint32, paylo
 	defer b.cc.ReleaseMessage(req)
 	req.SetCode(codes.POST)
 	req.SetToken(token)
+	b.setRequestTag(req)
 	req.SetType(message.Confirmable)
 	require.NoError(b.t, req.SetPath("/big"))
 	if block1 != nil {
@@ -1045,6 +1140,7 @@ func TestBlockWiseReceivePostBlock1ThenBlock2(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			r := newBlock1Receiver(t, time.Minute)
+			r.requestTag = []byte("upload1")
 			handlerCalls := 0
 			h := func(w *responsewriter.ResponseWriter[*testClient], req *pool.Message) {
 				handlerCalls++
@@ -1508,6 +1604,7 @@ func TestBlockWiseReceivePostBlock2ZeroIsNewRequest(t *testing.T) {
 // cannot stall message processing, while a busy matching transfer is still found.
 func TestBlockWiseReceiveBlock1ContinuationDoesNotWaitForBusyTransfer(t *testing.T) {
 	r := newBlock1Receiver(t, time.Minute)
+	r.requestTag = []byte("upload1")
 	r.token = message.Token{0x01}
 	require.Equal(t, codes.Continue, r.sendPayloadWithPath(0, true, bytes.Repeat([]byte{0}, testBlock1Size), "/busy").code)
 	busyKey := r.exchangeKeyWithPath("/busy")
@@ -1526,6 +1623,7 @@ func TestBlockWiseReceiveBlock1ContinuationDoesNotWaitForBusyTransfer(t *testing
 		defer r.cc.ReleaseMessage(req)
 		req.SetCode(codes.PUT)
 		req.SetToken(message.Token{0x03})
+		r.setRequestTag(req)
 		require.NoError(t, req.SetPath(path))
 		block, err := EncodeBlockOption(SZX1024, 1, false)
 		require.NoError(t, err)

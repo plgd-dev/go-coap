@@ -40,8 +40,8 @@ func ClassifyOption(id message.OptionID) OptionClass {
 	// Hop-Limit needs to be available to proxies to decrement it (RFC 8768).
 	case message.URIHost, message.URIPort, message.OSCORE, message.ProxyURI, message.ProxyScheme, message.HopLimit:
 		return ClassU
-	// Echo may be Inner or Outer, with independent values (RFC 9175).
-	case message.Echo, message.Observe, message.MaxAge, message.Block1, message.Block2, message.Size1, message.Size2,
+	// Echo and Request-Tag may be Inner or Outer, with independent values (RFC 9175 §2.2.1, §3.2.1).
+	case message.Echo, message.RequestTag, message.Observe, message.MaxAge, message.Block1, message.Block2, message.Size1, message.Size2,
 		message.NoResponse:
 		return ClassBoth
 	default:
@@ -106,12 +106,14 @@ func SplitOptions(options message.Options) (OptionSplit, error) {
 }
 
 // MatchesObserveRegistration reports whether options describe the same
-// Observe registration, ignoring Observe and ETag as required for cancellation.
+// Observe registration, ignoring Observe and ETag as required for cancellation,
+// and Request-Tag, which a block-wise transfer of the request body chooses
+// anew for each request (RFC 9175 section 3.3).
 func MatchesObserveRegistration(registration, cancellation message.Options) bool {
 	filter := func(options message.Options) message.Options {
 		result := make(message.Options, 0, len(options))
 		for _, option := range options {
-			if option.ID != message.Observe && option.ID != message.ETag {
+			if option.ID != message.Observe && option.ID != message.ETag && option.ID != message.RequestTag {
 				result = append(result, option)
 			}
 		}

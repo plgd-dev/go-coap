@@ -43,18 +43,20 @@ func TestRFC8613ExternalAAD(t *testing.T) {
 	}
 }
 
-func TestMatchesObserveRegistrationIgnoresOnlyObserveAndETag(t *testing.T) {
+func TestMatchesObserveRegistrationIgnoresOnlyObserveETagAndRequestTag(t *testing.T) {
 	registration := message.Options{
 		{ID: message.Observe, Value: []byte{0}},
 		{ID: message.ETag, Value: []byte("first")},
 		{ID: message.URIPath, Value: []byte("resource")},
 		{ID: message.URIQuery, Value: []byte("limit=10")},
+		{ID: message.RequestTag, Value: []byte("tag1")},
 	}
 	cancellation := message.Options{
 		{ID: message.Observe, Value: []byte{1}},
 		{ID: message.ETag, Value: []byte("second")},
 		{ID: message.URIPath, Value: []byte("resource")},
 		{ID: message.URIQuery, Value: []byte("limit=10")},
+		{ID: message.RequestTag, Value: []byte("tag2")},
 	}
 	if !MatchesObserveRegistration(registration, cancellation) {
 		t.Fatal("cancellation with matching options did not match registration")
@@ -183,7 +185,7 @@ func TestClassifyOption(t *testing.T) {
 	}{
 		{name: "Hop-Limit (RFC 8768)", id: message.HopLimit, want: ClassU},
 		{name: "Echo (RFC 9175)", id: message.Echo, want: ClassBoth},
-		{name: "Request-Tag (RFC 9175)", id: message.RequestTag, want: ClassE},
+		{name: "Request-Tag (RFC 9175)", id: message.RequestTag, want: ClassBoth},
 		{name: "unknown option", id: 65000, want: ClassE},
 		{name: "URI-Host", id: message.URIHost, want: ClassU},
 		{name: "URI-Port", id: message.URIPort, want: ClassU},
