@@ -158,6 +158,10 @@ type BlockWise[C Client] struct {
 	fetchObservationsMutex          sync.Mutex
 	fetchObservations               map[fetchObservation]fetchObservationEntry
 	fetchObservationsClock          uint64
+	// fetchObservationTransfers holds the keys of the stored transfers of each
+	// FETCH observation, so dropping them takes no scan of the cache. It is
+	// guarded by fetchObservationsMutex.
+	fetchObservationTransfers map[fetchObservation]map[uint64]*cache.Element[*sendingMessage]
 	// fetchNotificationsMutex makes storing a FETCH notification under one key
 	// and dropping the older transfer of its observation under the other one
 	// a single step for the lookup of Block2 continuations.
@@ -177,6 +181,16 @@ type fetchObservation struct {
 	endpoint string
 	token    string
 	identity blockProtectionIdentity
+}
+
+func newFetchObservation(endpoint string, token message.Token, identity blockProtectionIdentity) fetchObservation {
+	return fetchObservation{endpoint: endpoint, token: string(token), identity: identity}
+}
+
+// fetchObservationOf returns the observation whose response sending stores.
+// The fields it reads are set before sending is stored and never change.
+func fetchObservationOf(sending *sendingMessage) fetchObservation {
+	return fetchObservation{endpoint: sending.endpoint, token: sending.observationToken, identity: sending.identity}
 }
 
 // SetRollingExpiration resets the Block1 transfer expiration on each new block.
@@ -212,8 +226,9 @@ type sendingMessage struct {
 	// mutex protects Message's lifetime and the body's seek position.
 	mutex sync.Mutex
 	// matchingKey allows a Block2 continuation with a changed token to resume the
-	// transfer (RFC 9175 §3.3), 0 disables it.
-	matchingKey uint64
+	// transfer (RFC 9175 §3.3), 0 disables it. It changes only under mutex and
+	// is read without it by lookups, which must not wait for a body read.
+	matchingKey atomic.Uint64
 	completed   bool
 	requestCode codes.Code
 	// endpoint identifies the endpoint that owns an outgoing Block2 response,
@@ -301,11 +316,28 @@ func fetchBodyPayload(r *pool.Message) fetchPayload {
 // continuationPayload returns the payload a Block2 continuation selects its
 // transfer by: none when it carries no payload, as it need not.
 func continuationPayload(r *pool.Message) fetchPayload {
-	payload := fetchPayloadOf(r)
+	return continuationPayloadOf(fetchPayloadOf(r))
+}
+
+// continuationPayloadOf is continuationPayload for payload, the
+// fetchPayloadOf of the continuation.
+func continuationPayloadOf(payload fetchPayload) fetchPayload {
 	if payload.empty {
 		return fetchPayload{}
 	}
 	return payload
+}
+
+// answersAnotherRequest reports whether a request of method must not read s:
+// s is a request this endpoint sent, or it answers a request of another
+// method with the same token, e.g. a FETCH notification for a GET (RFC 8132
+// section 2). method is codes.Empty for responses, which read any transfer.
+// The fields it reads are set before s is stored and never change.
+func (s *sendingMessage) answersAnotherRequest(method codes.Code) bool {
+	if method == codes.Empty {
+		return false
+	}
+	return s.trackedRequest || (s.requestCode != codes.Empty && s.requestCode != method)
 }
 
 // hasOtherPayload reports whether s answers a request with a payload other
@@ -323,6 +355,10 @@ type sendingMatch struct {
 	payload  fetchPayload
 	// endsObservation marks the final response of a FETCH observation.
 	endsObservation bool
+	// supersedesObservation marks a response written for a remembered FETCH
+	// observation: storing it drops the older transfers of the observation in
+	// the same step, and they are dropped also when it is not stored.
+	supersedesObservation bool
 	// generation identifies the registration a notification is sent for; a
 	// notification is stored only while that registration is remembered.
 	generation uint64
@@ -375,7 +411,7 @@ type block2PayloadPosition struct {
 // sending.mutex or has not stored sending yet.
 func block2PositionOf(sending *sendingMessage) block2Position {
 	return block2Position{
-		matchingKey: sending.matchingKey,
+		matchingKey: sending.matchingKey.Load(),
 		identity:    sending.identity,
 		observe:     isFetchObservationResponse(sending),
 	}
@@ -481,7 +517,7 @@ func (b *BlockWise[C]) CheckExpirations(now time.Time) {
 // onExpire for an expired entry that it replaces.
 func (b *BlockWise[C]) storeSendingMessage(exchangeKey uint64, sending *sendingMessage, expire time.Time) (*cache.Element[*sendingMessage], bool, error) {
 	return b.sendingMessagesCache.LoadOrStoreWithLimit(exchangeKey, cache.NewElement(sending, expire, func(d *sendingMessage) {
-		b.unindexBlock2Transfer(exchangeKey, d)
+		b.forgetSendingMessage(exchangeKey, d)
 	}), 0)
 }
 
@@ -499,9 +535,16 @@ func (b *BlockWise[C]) unindexBlock2Transfer(exchangeKey uint64, sending *sendin
 	b.block2PayloadTransfers.remove(exchangeKey, sending)
 }
 
+// forgetSendingMessage drops the state kept about sending, which was removed
+// from the cache under exchangeKey.
+func (b *BlockWise[C]) forgetSendingMessage(exchangeKey uint64, sending *sendingMessage) {
+	b.unindexBlock2Transfer(exchangeKey, sending)
+	b.untrackFetchObservationTransfer(exchangeKey, sending)
+}
+
 func (b *BlockWise[C]) deleteSendingMessage(exchangeKey uint64) {
 	if element, loaded := b.sendingMessagesCache.LoadAndDelete(exchangeKey); loaded {
-		b.unindexBlock2Transfer(exchangeKey, element.Data())
+		b.forgetSendingMessage(exchangeKey, element.Data())
 	}
 }
 
@@ -515,7 +558,7 @@ func (b *BlockWise[C]) deleteSendingMessageIfCurrent(exchangeKey uint64, expecte
 		return current, !loaded || removed
 	})
 	if removed {
-		b.unindexBlock2Transfer(exchangeKey, expected.Data())
+		b.forgetSendingMessage(exchangeKey, expected.Data())
 	}
 }
 
@@ -766,6 +809,24 @@ func exchangeKeyForIdentity(code codes.Code, exchangeKey uint64, identity blockP
 	return scopeExchangeKeyToIdentity(exchangeKey, identity)
 }
 
+// getFetchObservationMatchingKey returns the key that the responses of a
+// FETCH observation are matched by: without Observe, which the continuations
+// of a notification omit (RFC 7959 section 2.6), and without Request-Tag,
+// which the transport adds to a query sent in blocks (RFC 9175 section 3.4)
+// and which the continuations, sent without a body, do not repeat.
+func getFetchObservationMatchingKey(code codes.Code, options message.Options, remoteAddr net.Addr) uint64 {
+	if options.HasOption(message.RequestTag) {
+		filtered := make(message.Options, 0, len(options))
+		for _, option := range options {
+			if option.ID != message.RequestTag {
+				filtered = append(filtered, option)
+			}
+		}
+		options = filtered
+	}
+	return getRequestMatchingKeyForOptions(code, options, remoteAddr, false)
+}
+
 func getSendingMatchForOptions(code codes.Code, options message.Options, response *pool.Message, requestCode codes.Code, remoteAddr net.Addr, identity blockProtectionIdentity) sendingMatch {
 	if remoteAddr == nil || (requestCode != codes.GET && !isBodyMethod(requestCode)) {
 		return sendingMatch{identity: identity}
@@ -774,7 +835,7 @@ func getSendingMatchForOptions(code codes.Code, options message.Options, respons
 	if requestCode == codes.FETCH && isObserveResponse(response) {
 		// Block2 continuation requests omit Observe; key FETCH notifications
 		// the same way so a changed-token continuation finds its response.
-		matchKey = getRequestMatchingKeyForOptions(code, options, remoteAddr, false)
+		matchKey = getFetchObservationMatchingKey(code, options, remoteAddr)
 	}
 	return sendingMatch{key: matchKey, code: requestCode, endpoint: remoteAddr.String(), identity: identity}
 }
@@ -894,21 +955,34 @@ func isInitialBlockRequest(r *pool.Message) bool {
 	return true
 }
 
-func (b *BlockWise[C]) removeCompletedResponseForInitialRequest(r *pool.Message, exchangeKey uint64) {
+// removeCompletedResponseForInitialRequest drops the completed response
+// transfer under exchangeKey for a request that starts a new transfer. It
+// reports whether the request must not read the transfer stored there: an
+// Observe registration or deregistration is handled by the handler (RFC 7641
+// sections 3.6 and 4.1), and a FETCH with another payload asks for another
+// representation (RFC 8132 section 2). Such a transfer is dropped too, unless
+// it belongs to a FETCH observation, which the registration handling drops in
+// one step with the notifications of the observation. payload is
+// fetchPayloadOf(r).
+func (b *BlockWise[C]) removeCompletedResponseForInitialRequest(r *pool.Message, exchangeKey uint64, payload fetchPayload) bool {
 	if !isInitialBlockRequest(r) {
-		return
+		return false
 	}
 	element := b.sendingMessagesCache.Load(exchangeKey)
 	if element == nil {
-		return
+		return false
 	}
 	sending := element.Data()
+	if sending.trackedRequest {
+		return false
+	}
+	answersAnother := r.HasOption(message.Observe) || sending.hasOtherPayload(payload)
 	sending.mutex.Lock()
 	defer sending.mutex.Unlock()
-	if !sending.completed {
-		return
+	if sending.completed || (answersAnother && !sending.observation) {
+		b.deleteSendingMessageIfCurrent(exchangeKey, element)
 	}
-	b.deleteSendingMessageIfCurrent(exchangeKey, element)
+	return answersAnother
 }
 
 // mayResumeBlock2 reports whether r can continue a stored Block2 response.
@@ -949,25 +1023,33 @@ type block2Lookup struct {
 	direct bool
 }
 
-func newBlock2Lookup(r *pool.Message, remoteAddr net.Addr) *block2Lookup {
+func newBlock2Lookup(r *pool.Message, remoteAddr net.Addr, payload fetchPayload) *block2Lookup {
 	l := &block2Lookup{
 		requestKey: getRequestMatchingKey(r, remoteAddr),
 		isFetch:    r.Code() == codes.FETCH,
 		identity:   blockProtectionIdentityFor(r),
 		// A continuation that carries the payload of its FETCH does not
 		// resume a transfer of another payload.
-		payload: continuationPayload(r),
+		payload: payload,
 	}
 	if l.isFetch {
-		l.fetchObserveKey = getRequestMatchingKeyWithObserve(r, remoteAddr, false)
+		l.fetchObserveKey = getFetchObservationMatchingKey(r.Code(), r.Options(), remoteAddr)
 	}
 	return l
 }
 
 // matchesLocked reports whether the continuation selects sending, whose mutex
-// the caller holds.
+// the caller holds, so its message is still there.
 func (l *block2Lookup) matchesLocked(sending *sendingMessage) bool {
-	if sending.Message == nil || sending.superseded.Load() || sending.identity != l.identity || sending.hasOtherPayload(l.payload) {
+	return sending.Message != nil && l.matches(sending)
+}
+
+// matches reports whether the continuation selects sending, apart from its
+// message, which continueSelectedSendingMessage checks under the mutex of the
+// transfer. It takes no lock: a lookup does not wait for a continuation that
+// reads the body of the transfer.
+func (l *block2Lookup) matches(sending *sendingMessage) bool {
+	if sending.superseded.Load() || sending.identity != l.identity || sending.hasOtherPayload(l.payload) {
 		return false
 	}
 	if l.selected.valid && sending.payload != l.selected {
@@ -978,14 +1060,9 @@ func (l *block2Lookup) matchesLocked(sending *sendingMessage) bool {
 	}
 	// A response of a FETCH observation, its notifications and its final
 	// response, is matched with or without Observe in the continuation.
-	return sending.matchingKey == l.requestKey ||
-		(l.isFetch && isFetchObservationResponse(sending) && sending.matchingKey == l.fetchObserveKey)
-}
-
-func (l *block2Lookup) matches(sending *sendingMessage) bool {
-	sending.mutex.Lock()
-	defer sending.mutex.Unlock()
-	return l.matchesLocked(sending)
+	matchingKey := sending.matchingKey.Load()
+	return matchingKey == l.requestKey ||
+		(l.isFetch && isFetchObservationResponse(sending) && matchingKey == l.fetchObserveKey)
 }
 
 // resolveBlock2ExchangeKey finds the Block2 transfer continued by a request with a
@@ -994,16 +1071,23 @@ func (l *block2Lookup) matches(sending *sendingMessage) bool {
 // selects a transfer, it returns the lookup that selected it, so that the
 // continuation checks that the transfer it reads is still that one.
 func (b *BlockWise[C]) resolveBlock2ExchangeKey(r *pool.Message, remoteAddr net.Addr, exchangeKey uint64) (uint64, *block2Lookup, error) {
+	return b.resolveBlock2ExchangeKeyWithPayload(r, remoteAddr, exchangeKey, fetchPayloadOf(r))
+}
+
+// resolveBlock2ExchangeKeyWithPayload is resolveBlock2ExchangeKey for a
+// request whose fetchPayloadOf is payload, which it does not compute again.
+func (b *BlockWise[C]) resolveBlock2ExchangeKeyWithPayload(r *pool.Message, remoteAddr net.Addr, exchangeKey uint64, payload fetchPayload) (uint64, *block2Lookup, error) {
 	if !mayResumeBlock2(r) {
 		return exchangeKey, nil, nil
 	}
-	if found, lookup, err := b.hasDirectBlock2Transfer(r, exchangeKey); found || err != nil {
+	payload = continuationPayloadOf(payload)
+	if found, lookup, err := b.hasDirectBlock2TransferWithPayload(r, exchangeKey, payload); found || err != nil {
 		return exchangeKey, lookup, err
 	}
 	if remoteAddr == nil {
 		return exchangeKey, nil, nil
 	}
-	lookup := newBlock2Lookup(r, remoteAddr)
+	lookup := newBlock2Lookup(r, remoteAddr, payload)
 	// Storing a FETCH notification and dropping the older transfer of its
 	// observation is one step for this lookup.
 	b.fetchNotificationsMutex.RLock()
@@ -1032,21 +1116,26 @@ func (b *BlockWise[C]) resolveBlock2ExchangeKey(r *pool.Message, remoteAddr net.
 // transfer of its token, and one that does continue it reads it only while it
 // answers the same payload, which the returned lookup checks again.
 func (b *BlockWise[C]) hasDirectBlock2Transfer(r *pool.Message, exchangeKey uint64) (bool, *block2Lookup, error) {
+	return b.hasDirectBlock2TransferWithPayload(r, exchangeKey, continuationPayload(r))
+}
+
+// hasDirectBlock2TransferWithPayload is hasDirectBlock2Transfer for a
+// continuation whose continuationPayload is payload.
+func (b *BlockWise[C]) hasDirectBlock2TransferWithPayload(r *pool.Message, exchangeKey uint64, payload fetchPayload) (bool, *block2Lookup, error) {
 	direct := b.sendingMessagesCache.Load(exchangeKey)
 	if direct == nil {
 		return false, nil, nil
 	}
 	sending := direct.Data()
-	if sending.requestCode != codes.Empty && sending.requestCode != r.Code() {
-		// The transfer answers a request of another method with the same
-		// token, e.g. a FETCH notification for a GET continuation: it is
-		// not the one continued, which is looked up by its own request.
+	if sending.answersAnotherRequest(r.Code()) {
+		// The transfer is not the one continued, which is looked up by its
+		// own request.
 		return false, nil, nil
 	}
 	if r.Code() != codes.FETCH {
 		return true, nil, nil
 	}
-	if sending.hasOtherPayload(continuationPayload(r)) {
+	if sending.hasOtherPayload(payload) {
 		return true, nil, errors.New("cannot identify Block2 continuation: the transfer answers another payload")
 	}
 	if !sending.payload.valid {
@@ -1252,28 +1341,35 @@ func (b *BlockWise[C]) WriteMessage(request *pool.Message, maxSZX SZX, maxMessag
 // outside a request handler supersedes, and returns the match to store its
 // transfer under.
 func (b *BlockWise[C]) trackWrittenResponse(response *pool.Message, endpoint string, identity blockProtectionIdentity) sendingMatch {
-	observation := fetchObservation{endpoint: endpoint, token: string(response.Token()), identity: identity}
+	observation := newFetchObservation(endpoint, response.Token(), identity)
 	if !isObserveResponse(response) {
 		// A notification without Observe ends the observation (RFC 7641
 		// section 3.2), with the transfer of its last notification, which
 		// the response would otherwise collide with. The client retrieves
 		// the rest of the response as of a notification.
-		registered, ok := b.endFetchObservation(observation)
-		if ok {
+		// The transfers of the observation are dropped when the response is
+		// stored, in the same step, so a continuation finds either them or
+		// the response.
+		if registered, ok := b.forgetFetchObservation(observation); ok {
 			registered.endsObservation = true
+			registered.supersedesObservation = true
 			return registered
 		}
+		b.endFetchObservation(observation)
 		return sendingMatch{identity: identity}
 	}
-	dropped := b.invalidateFetchObservationTransfers(endpoint, response.Token(), identity)
 	// The client retrieves the rest of the notification with Block2
 	// continuations of its FETCH (RFC 7959 section 2.6), which carry no
 	// payload, so the notification is stored under the match of the
-	// registration.
+	// registration, read once: its generation keeps a newer registration
+	// from taking the notification. The older transfers of the observation
+	// are dropped when the notification is stored, in the same step, so a
+	// continuation finds either them or the notification.
 	if registered, ok := b.fetchObservationMatch(observation); ok {
+		registered.supersedesObservation = true
 		return registered
 	}
-	if dropped {
+	if b.invalidateFetchObservationTransfers(endpoint, response.Token(), identity) {
 		// The transfer of an earlier notification shows that the token names
 		// a FETCH observation whose registration was evicted: its
 		// notifications are sent without being resumable.
@@ -1298,15 +1394,15 @@ func (b *BlockWise[C]) invalidateObservationTransfers(endpoint string, matchingK
 			return true
 		}
 		sending.mutex.Lock()
-		if sending.matchingKey != 0 &&
-			(matchingKey == nil || sending.matchingKey == *matchingKey) {
-			if key == sending.matchingKey {
+		if sending.matchingKey.Load() != 0 &&
+			(matchingKey == nil || sending.matchingKey.Load() == *matchingKey) {
+			if key == sending.matchingKey.Load() {
 				if drop == nil {
 					drop = make(map[uint64]*cache.Element[*sendingMessage])
 				}
 				drop[key] = element
 			}
-			sending.matchingKey = 0
+			sending.matchingKey.Store(0)
 			// Unindex before unlocking so that no lookup counts the transfer
 			// once it cannot be continued.
 			b.unindexBlock2Transfer(key, sending)
@@ -1325,7 +1421,9 @@ func (b *BlockWise[C]) invalidateObservationTransfers(endpoint string, matchingK
 // representations (RFC 7959 §2.4, §2.6). Unrelated FETCH transfers are kept,
 // and their locks are not taken. It reports whether it dropped a transfer.
 func (b *BlockWise[C]) invalidateFetchObservationTransfers(endpoint string, token message.Token, identity blockProtectionIdentity) bool {
-	dropped := b.unlinkFetchObservationTransfers(endpoint, token, identity)
+	b.fetchNotificationsMutex.Lock()
+	dropped := b.unlinkFetchObservationTransfers(newFetchObservation(endpoint, token, identity))
+	b.fetchNotificationsMutex.Unlock()
 	disableFetchObservationTransfers(dropped)
 	return len(dropped) > 0
 }
@@ -1333,27 +1431,15 @@ func (b *BlockWise[C]) invalidateFetchObservationTransfers(endpoint string, toke
 // unlinkFetchObservationTransfers removes the transfers of the FETCH
 // observation from the cache and marks them superseded, without taking their
 // locks: a continuation holds the lock of its transfer while it reads the
-// body, which the application provides. It runs under fetchNotificationsMutex
-// when the registration changes, and returns the removed transfers for
-// disableFetchObservationTransfers, which is called after that lock is
-// released.
-func (b *BlockWise[C]) unlinkFetchObservationTransfers(endpoint string, token message.Token, identity blockProtectionIdentity) map[uint64]*cache.Element[*sendingMessage] {
-	var drop map[uint64]*cache.Element[*sendingMessage]
-	b.sendingMessagesCache.Range(func(key uint64, element *cache.Element[*sendingMessage]) bool {
-		sending := element.Data()
-		// These fields are set before the transfer is stored and never change,
-		// so they are read without the lock of the transfer.
-		if sending.trackedRequest || !sending.observation || sending.requestCode != codes.FETCH ||
-			sending.endpoint != endpoint || sending.identity != identity ||
-			sending.observationToken != string(token) {
-			return true
-		}
-		if drop == nil {
-			drop = make(map[uint64]*cache.Element[*sendingMessage])
-		}
-		drop[key] = element
-		return true
-	})
+// body, which the application provides. It runs under fetchNotificationsMutex,
+// and returns the removed transfers for disableFetchObservationTransfers,
+// which is called after that lock is released.
+func (b *BlockWise[C]) unlinkFetchObservationTransfers(observation fetchObservation) map[uint64]*cache.Element[*sendingMessage] {
+	b.fetchObservationsMutex.Lock()
+	stored := b.fetchObservationTransfers[observation]
+	delete(b.fetchObservationTransfers, observation)
+	b.fetchObservationsMutex.Unlock()
+	drop := stored
 	for key, element := range drop {
 		element.Data().superseded.Store(true)
 		b.deleteSendingMessageIfCurrent(key, element)
@@ -1363,6 +1449,65 @@ func (b *BlockWise[C]) unlinkFetchObservationTransfers(endpoint string, token me
 	return drop
 }
 
+// trackFetchObservationTransfer records that sending, a transfer of a FETCH
+// observation, is stored under key. The caller holds fetchNotificationsMutex.
+func (b *BlockWise[C]) trackFetchObservationTransfer(key uint64, element *cache.Element[*sendingMessage]) {
+	observation := fetchObservationOf(element.Data())
+	b.fetchObservationsMutex.Lock()
+	defer b.fetchObservationsMutex.Unlock()
+	if b.fetchObservationTransfers == nil {
+		b.fetchObservationTransfers = make(map[fetchObservation]map[uint64]*cache.Element[*sendingMessage])
+	}
+	keys := b.fetchObservationTransfers[observation]
+	if keys == nil {
+		keys = make(map[uint64]*cache.Element[*sendingMessage])
+		b.fetchObservationTransfers[observation] = keys
+	}
+	keys[key] = element
+}
+
+// untrackFetchObservationTransfer forgets sending, a transfer removed from
+// the cache under key, if it belongs to a FETCH observation.
+func (b *BlockWise[C]) untrackFetchObservationTransfer(key uint64, sending *sendingMessage) {
+	if !sending.observation {
+		return
+	}
+	observation := fetchObservationOf(sending)
+	b.fetchObservationsMutex.Lock()
+	defer b.fetchObservationsMutex.Unlock()
+	keys := b.fetchObservationTransfers[observation]
+	if element, ok := keys[key]; !ok || element.Data() != sending {
+		return
+	}
+	delete(keys, key)
+	if len(keys) == 0 {
+		delete(b.fetchObservationTransfers, observation)
+	}
+}
+
+// fetchObservationTransfersLocked returns the stored transfers of the
+// observation. The caller holds fetchNotificationsMutex, which every change of
+// the stored transfers of an observation takes, apart from their removal.
+func (b *BlockWise[C]) fetchObservationTransfersLocked(observation fetchObservation) []*cache.Element[*sendingMessage] {
+	b.fetchObservationsMutex.Lock()
+	defer b.fetchObservationsMutex.Unlock()
+	transfers := make([]*cache.Element[*sendingMessage], 0, len(b.fetchObservationTransfers[observation]))
+	for _, element := range b.fetchObservationTransfers[observation] {
+		transfers = append(transfers, element)
+	}
+	return transfers
+}
+
+// hasFetchObservationState reports whether the observation is remembered or
+// has stored transfers. Ending one without either changes nothing, so most
+// requests and responses skip the exclusive fetchNotificationsMutex.
+func (b *BlockWise[C]) hasFetchObservationState(observation fetchObservation) bool {
+	b.fetchObservationsMutex.Lock()
+	defer b.fetchObservationsMutex.Unlock()
+	_, registered := b.fetchObservations[observation]
+	return registered || len(b.fetchObservationTransfers[observation]) > 0
+}
+
 // disableFetchObservationTransfers clears the matching key of transfers that
 // unlinkFetchObservationTransfers removed. It waits for continuations reading
 // them, so it is called without fetchNotificationsMutex.
@@ -1370,7 +1515,7 @@ func disableFetchObservationTransfers(dropped map[uint64]*cache.Element[*sending
 	for _, element := range dropped {
 		sending := element.Data()
 		sending.mutex.Lock()
-		sending.matchingKey = 0
+		sending.matchingKey.Store(0)
 		sending.mutex.Unlock()
 	}
 }
@@ -1407,7 +1552,7 @@ func (b *BlockWise[C]) isCurrentFetchObservationTransfer(sending *sendingMessage
 	if sending.generation == 0 {
 		return true
 	}
-	observation := fetchObservation{endpoint: sending.endpoint, token: sending.observationToken, identity: sending.identity}
+	observation := fetchObservationOf(sending)
 	b.fetchObservationsMutex.Lock()
 	defer b.fetchObservationsMutex.Unlock()
 	entry, ok := b.fetchObservations[observation]
@@ -1418,7 +1563,9 @@ func (b *BlockWise[C]) isCurrentFetchObservationTransfer(sending *sendingMessage
 }
 
 // evictLeastRecentlyUsedFetchObservation drops the registration used least
-// recently. The caller holds fetchObservationsMutex.
+// recently. The caller holds fetchObservationsMutex, and fetchNotificationsMutex
+// too: it scans all registrations, at most maxFetchObservations, which happens
+// only when a new registration finds the limit reached.
 func (b *BlockWise[C]) evictLeastRecentlyUsedFetchObservation() {
 	var oldest fetchObservation
 	oldestUsed := uint64(0)
@@ -1454,11 +1601,10 @@ func (b *BlockWise[C]) rememberFetchObservation(observation fetchObservation, ma
 
 // forgetFetchObservation drops a FETCH Observe registration; see
 // forgetFetchObservationLocked.
-func (b *BlockWise[C]) forgetFetchObservation(observation fetchObservation) bool {
+func (b *BlockWise[C]) forgetFetchObservation(observation fetchObservation) (sendingMatch, bool) {
 	b.fetchNotificationsMutex.Lock()
 	defer b.fetchNotificationsMutex.Unlock()
-	_, ok := b.forgetFetchObservationLocked(observation)
-	return ok
+	return b.forgetFetchObservationLocked(observation)
 }
 
 // replaceFetchObservation records a FETCH Observe registration and drops the
@@ -1473,7 +1619,7 @@ func (b *BlockWise[C]) forgetFetchObservation(observation fetchObservation) bool
 func (b *BlockWise[C]) replaceFetchObservation(observation fetchObservation, match sendingMatch) uint64 {
 	b.fetchNotificationsMutex.Lock()
 	generation := b.rememberFetchObservationLocked(observation, match)
-	dropped := b.unlinkFetchObservationTransfers(observation.endpoint, message.Token(observation.token), observation.identity)
+	dropped := b.unlinkFetchObservationTransfers(observation)
 	b.fetchNotificationsMutex.Unlock()
 	disableFetchObservationTransfers(dropped)
 	return generation
@@ -1483,9 +1629,14 @@ func (b *BlockWise[C]) replaceFetchObservation(observation fetchObservation, mat
 // transfers in one step, as replaceFetchObservation does, and returns the
 // match of the registration, if it was remembered.
 func (b *BlockWise[C]) endFetchObservation(observation fetchObservation) (sendingMatch, bool) {
+	// Every handled GET and FETCH without Observe ends the observation of its
+	// token; usually there is none.
+	if !b.hasFetchObservationState(observation) {
+		return sendingMatch{}, false
+	}
 	b.fetchNotificationsMutex.Lock()
 	match, ok := b.forgetFetchObservationLocked(observation)
-	dropped := b.unlinkFetchObservationTransfers(observation.endpoint, message.Token(observation.token), observation.identity)
+	dropped := b.unlinkFetchObservationTransfers(observation)
 	b.fetchNotificationsMutex.Unlock()
 	disableFetchObservationTransfers(dropped)
 	return match, ok
@@ -1548,23 +1699,44 @@ func sameFetchObservation(a, b *sendingMessage) bool {
 // step under fetchNotificationsMutex, as the check and the store are here. It
 // reports whether the transfer was stored.
 func (b *BlockWise[C]) storeFetchNotification(exchangeKey uint64, element *cache.Element[*sendingMessage], endsObservation bool) bool {
+	return b.storeFetchNotificationFor(exchangeKey, element, sendingMatch{endsObservation: endsObservation})
+}
+
+// storeFetchNotificationFor is storeFetchNotification for a response written
+// with match. When match supersedes the observation, the older transfers of
+// the observation are dropped in the same step.
+func (b *BlockWise[C]) storeFetchNotificationFor(exchangeKey uint64, element *cache.Element[*sendingMessage], match sendingMatch) bool {
+	b.fetchNotificationsMutex.Lock()
+	stored, dropped := b.storeFetchNotificationLocked(exchangeKey, element, match)
+	b.fetchNotificationsMutex.Unlock()
+	disableFetchObservationTransfers(dropped)
+	return stored
+}
+
+// storeFetchNotificationLocked is storeFetchNotification under
+// fetchNotificationsMutex. It returns the transfers it dropped for
+// disableFetchObservationTransfers.
+func (b *BlockWise[C]) storeFetchNotificationLocked(exchangeKey uint64, element *cache.Element[*sendingMessage], match sendingMatch) (bool, map[uint64]*cache.Element[*sendingMessage]) {
 	keys := [2]uint64{exchangeKey, notificationExchangeKey(exchangeKey)}
 	now := time.Now()
-	b.fetchNotificationsMutex.Lock()
-	defer b.fetchNotificationsMutex.Unlock()
-	if !b.isCurrentFetchObservationTransfer(element.Data(), endsObservation) {
-		return false
+	sending := element.Data()
+	if !b.isCurrentFetchObservationTransfer(sending, match.endsObservation) {
+		return false, nil
 	}
-	for _, key := range keys {
-		// A transfer of a newer registration is current, see above.
-		if current := b.sendingMessagesCache.Load(key); current != nil && !current.IsExpired(now) &&
-			sameFetchObservation(current.Data(), element.Data()) && current.Data().generation > element.Data().generation {
-			return false
+	observation := fetchObservationOf(sending)
+	for _, current := range b.fetchObservationTransfersLocked(observation) {
+		// A transfer of a newer registration is current, see above. An
+		// expired one is free, as for LoadOrStore.
+		if sending.generation != 0 && !current.IsExpired(now) && current.Data().generation > sending.generation {
+			return false, nil
 		}
+	}
+	var dropped map[uint64]*cache.Element[*sendingMessage]
+	if match.supersedesObservation {
+		dropped = b.unlinkFetchObservationTransfers(observation)
 	}
 	// The transfer is not published yet, so its position is read without its
 	// lock.
-	sending := element.Data()
 	position := block2PositionOf(sending)
 	for i, key := range keys {
 		if !b.replaceFetchNotificationLocked(key, element, now) {
@@ -1573,12 +1745,13 @@ func (b *BlockWise[C]) storeFetchNotification(exchangeKey uint64, element *cache
 		// Lookups hold fetchNotificationsMutex for reading, so they see the
 		// index without the replaced transfers and with this one at once.
 		b.dropFetchNotificationLocked(keys[1-i], sending)
+		b.trackFetchObservationTransfer(key, element)
 		if position.matchingKey != 0 {
 			b.indexBlock2Transfer(key, sending, position)
 		}
-		return true
+		return true, dropped
 	}
-	return false
+	return false, dropped
 }
 
 // replaceFetchNotificationLocked stores element under key when the key is
@@ -1599,7 +1772,7 @@ func (b *BlockWise[C]) replaceFetchNotificationLocked(key uint64, element *cache
 		return element, false
 	})
 	if replaced != nil {
-		b.unindexBlock2Transfer(key, replaced.Data())
+		b.forgetSendingMessage(key, replaced.Data())
 	}
 	return stored
 }
@@ -1617,7 +1790,7 @@ func (b *BlockWise[C]) dropFetchNotificationLocked(key uint64, sending *sendingM
 		return current, !loaded
 	})
 	if deleted != nil {
-		b.unindexBlock2Transfer(key, deleted.Data())
+		b.forgetSendingMessage(key, deleted.Data())
 	}
 }
 
@@ -1627,8 +1800,8 @@ func (b *BlockWise[C]) dropFetchNotificationLocked(key uint64, sending *sendingM
 func (b *BlockWise[C]) newFetchNotificationElement(exchangeKey uint64, sending *sendingMessage, expire time.Time) *cache.Element[*sendingMessage] {
 	notificationKey := notificationExchangeKey(exchangeKey)
 	return cache.NewElement(sending, expire, func(d *sendingMessage) {
-		b.unindexBlock2Transfer(exchangeKey, d)
-		b.unindexBlock2Transfer(notificationKey, d)
+		b.forgetSendingMessage(exchangeKey, d)
+		b.forgetSendingMessage(notificationKey, d)
 	})
 }
 
@@ -1710,7 +1883,7 @@ func (b *BlockWise[C]) getSendingMessageCode(token uint64, identity blockProtect
 		return codes.Empty, false
 	}
 	sending := v.Data()
-	if method != codes.Empty && sending.requestCode != codes.Empty && sending.requestCode != method {
+	if sending.answersAnotherRequest(method) {
 		return codes.Empty, false
 	}
 	sending.mutex.Lock()
@@ -1871,9 +2044,9 @@ func (b *BlockWise[C]) HandleWithResultAndUnpairedResponse(
 	}
 	// Capture identity before the handler or a waiting request can take ownership
 	// of r. Client-side response pairing keeps its original token-only key.
-	b.removeCompletedResponseForInitialRequest(r, sendingExchangeKey)
+	initialSkipsStored := b.removeCompletedResponseForInitialRequest(r, sendingExchangeKey, received.payload)
 	ownSendingExchangeKey := sendingExchangeKey
-	sendingExchangeKey, lookup, err := b.resolveBlock2ExchangeKey(r, remoteAddr, sendingExchangeKey)
+	sendingExchangeKey, lookup, err := b.resolveBlock2ExchangeKeyWithPayload(r, remoteAddr, sendingExchangeKey, received.payload)
 	if err != nil {
 		b.sendEntityIncomplete(w, token)
 		b.errors(fmt.Errorf("cannot resolve Block2 exchange key for request(%v): %w", r, err))
@@ -1889,6 +2062,9 @@ func (b *BlockWise[C]) HandleWithResultAndUnpairedResponse(
 		continuedMethod = r.Code()
 	}
 	sendingMessageCode, sendingMessageExist := b.getSendingMessageCode(sendingExchangeKey, identity, continuedMethod)
+	if initialSkipsStored {
+		sendingMessageExist = false
+	}
 	if !sendingMessageExist || wantsToBeReceived(r) {
 		return b.handleIncomingMessage(w, r, received, newIncomingMessageContext(
 			maxSZX, maxMessageSize, remoteAddr,
@@ -1911,7 +2087,7 @@ func (b *BlockWise[C]) HandleWithResultAndUnpairedResponse(
 		if requestExchangeKey != sendingExchangeKey {
 			sending := element.Data()
 			sending.mutex.Lock()
-			sending.matchingKey = 0
+			sending.matchingKey.Store(0)
 			sending.completed = true
 			// Unindex before unlocking so that no lookup counts the transfer
 			// once it cannot be continued.
@@ -2096,7 +2272,7 @@ func (b *BlockWise[C]) trackObservationRegistration(received receivedMessageSnap
 		return 0
 	}
 	observe := isObserveResponse(response)
-	observation := fetchObservation{endpoint: match.endpoint, token: string(received.token), identity: ctx.identity}
+	observation := newFetchObservation(match.endpoint, received.token, ctx.identity)
 	switch received.code {
 	case codes.GET:
 		// A GET with the token of a FETCH observation replaces it (RFC 7641
@@ -2115,7 +2291,7 @@ func (b *BlockWise[C]) trackObservationRegistration(received receivedMessageSnap
 		case observe || separate:
 			// Notifications are keyed without Observe, as their continuations
 			// carry none.
-			match.key = getRequestMatchingKeyForOptions(received.code, received.options, ctx.remoteAddr, false)
+			match.key = getFetchObservationMatchingKey(received.code, received.options, ctx.remoteAddr)
 			generation := b.replaceFetchObservation(observation, match)
 			if !bytes.Equal(response.Token(), received.token) {
 				return 0
@@ -2156,10 +2332,26 @@ func echoFinalBlock1(resp *pool.Message, block uint32, valid bool, receivedCode 
 	resp.SetOptionUint32(message.Block1, block)
 }
 
+// newBlockMessage returns a message with the header and options of
+// sendingMessage, to carry its block num.
+func (b *BlockWise[C]) newBlockMessage(sendingMessage *pool.Message, blockType message.OptionID, num int64) *pool.Message {
+	sendMessage := b.cc.AcquireMessage(sendingMessage.Context())
+	sendMessage.SetCode(sendingMessage.Code())
+	sendMessage.ResetOptionsTo(sendingMessage.Options())
+	if blockType == message.Block2 && num != 0 {
+		// Only the first block of a notification is a notification: the
+		// observer fetches the rest with Block2 continuations, whose responses
+		// carry no Observe (RFC 7959 section 2.6, RFC 7641 section 3.2).
+		sendMessage.Remove(message.Observe)
+	}
+	sendMessage.SetToken(sendingMessage.Token())
+	sendMessage.SetType(sendingMessage.Type())
+	return sendMessage
+}
+
 func (b *BlockWise[C]) createSendingMessage(sendingMessage *pool.Message, maxSZX SZX, maxMessageSize uint32, block uint32) (sendMessage *pool.Message, more bool, err error) {
 	blockType := message.Block2
 	sizeType := message.Size2
-	token := sendingMessage.Token()
 	if isBodyMethod(sendingMessage.Code()) {
 		blockType = message.Block1
 		sizeType = message.Size1
@@ -2170,11 +2362,7 @@ func (b *BlockWise[C]) createSendingMessage(sendingMessage *pool.Message, maxSZX
 		return nil, false, fmt.Errorf("cannot decode %v option: %w", blockType, err)
 	}
 
-	sendMessage = b.cc.AcquireMessage(sendingMessage.Context())
-	sendMessage.SetCode(sendingMessage.Code())
-	sendMessage.ResetOptionsTo(sendingMessage.Options())
-	sendMessage.SetToken(token)
-	sendMessage.SetType(sendingMessage.Type())
+	sendMessage = b.newBlockMessage(sendingMessage, blockType, num)
 	payloadSize, body, err := getSendingMessageBody(sendingMessage)
 	if err != nil {
 		b.cc.ReleaseMessage(sendMessage)
@@ -2309,9 +2497,9 @@ func (b *BlockWise[C]) continueSelectedSendingMessage(w *responsewriter.Response
 		return false, nil, fmt.Errorf("handleSendingMessage: cannot continue sending message for token(%v): %w", r.Token(), errBlock2TransferReplaced)
 	}
 	// The transfer checked before may have been replaced by one answering
-	// another method with the same token, e.g. a FETCH notification: the
-	// continuation is then handled as a new request.
-	if selected.method != codes.Empty && sending.requestCode != codes.Empty && sending.requestCode != selected.method {
+	// another method with the same token, e.g. a FETCH notification, or by a
+	// request sent with Do: the continuation is then handled as a new request.
+	if sending.answersAnotherRequest(selected.method) {
 		return false, nil, fmt.Errorf("handleSendingMessage: cannot continue sending message for token(%v): %w", r.Token(), errBlock2TransferReplaced)
 	}
 	sendMessage, more, err := b.createSendingMessage(sending.Message, maxSZX, maxMessageSize, block)
@@ -2327,9 +2515,10 @@ func (b *BlockWise[C]) continueSelectedSendingMessage(w *responsewriter.Response
 }
 
 // isFetchObservationResponse reports whether sending is a response of a FETCH
-// observation: a notification or the final response that ended it.
+// observation: a notification or the final response that ended it. Only those
+// are stored with Observe; the field is set before the transfer is stored.
 func isFetchObservationResponse(sending *sendingMessage) bool {
-	return isObserveResponse(sending.Message) || sending.observation
+	return sending.observation
 }
 
 func isObserveResponse(msg *pool.Message) bool {
@@ -2341,31 +2530,74 @@ func isObserveResponse(msg *pool.Message) bool {
 }
 
 func (b *BlockWise[C]) startSendingMessage(w *responsewriter.ResponseWriter[C], maxSZX SZX, maxMessageSize uint32, block uint32, exchangeKey uint64, match sendingMatch) error {
+	if !match.supersedesObservation {
+		_, err := b.startSendingTransfer(w, maxSZX, maxMessageSize, block, exchangeKey, match)
+		return err
+	}
+	token := append(message.Token(nil), w.Message().Token()...)
+	attempted, err := b.startSendingTransfer(w, maxSZX, maxMessageSize, block, exchangeKey, match)
+	if !attempted {
+		// The response is sent without a transfer, e.g. in one message, so
+		// the older transfers of the observation go now.
+		b.invalidateFetchObservationTransfers(match.endpoint, token, match.identity)
+	}
+	return err
+}
+
+// storedTransferCollision returns the error of a response whose transfer
+// cannot be stored because the key holds existing.
+func storedTransferCollision(existing *sendingMessage, match sendingMatch, original, first *pool.Message) error {
+	existing.mutex.Lock()
+	defer existing.mutex.Unlock()
+	if existing.identity != match.identity || existing.trackedRequest {
+		// Identity comparison is the security boundary; the scoped exchange
+		// key is only a lookup optimization, so a hash collision cannot resume
+		// or overwrite another identity's transfer.
+		// The transfer stored under this key answers a request of another
+		// OSCORE identity, or is a request this endpoint sent with the same
+		// token, so it must neither be replaced nor resumed. The response
+		// already in w is a freshly generated representation (RFC 7959
+		// section 2.4); send it without storing the transfer.
+		if isBodyMethod(match.code) {
+			// Continuation of a method with a request body cannot regenerate
+			// its representation safely: replaying a later block would repeat
+			// the application operation. Reject instead of announcing a partial
+			// response that cannot be completed.
+			return ErrBlock2TransferIdentityMismatch
+		}
+		return nil
+	}
+	return fmt.Errorf("cannot add message (%v) to sending message cache: message(%v) with token(%v) already exist", original, existing.Message, first.Token())
+}
+
+// startSendingTransfer is startSendingMessage. It reports whether it tried to
+// store the response as a transfer of a FETCH observation.
+func (b *BlockWise[C]) startSendingTransfer(w *responsewriter.ResponseWriter[C], maxSZX SZX, maxMessageSize uint32, block uint32, exchangeKey uint64, match sendingMatch) (bool, error) {
 	payloadSize, err := w.Message().BodySize()
 	if err != nil {
-		return payloadSizeError(err)
+		return false, payloadSizeError(err)
 	}
 
 	if payloadSize < maxSZX.Size() {
-		return nil
+		return false, nil
 	}
 	sendingMessage, _, err := b.createSendingMessage(w.Message(), maxSZX, maxMessageSize, block)
 	if err != nil {
-		return fmt.Errorf("handleSendingMessage: cannot create sending message: %w", err)
+		return false, fmt.Errorf("handleSendingMessage: cannot create sending message: %w", err)
 	}
 	originalSendingMessage := w.Swap(sendingMessage)
 	if isObserveResponse(w.Message()) && match.code != codes.FETCH {
 		b.cc.ReleaseMessage(originalSendingMessage)
 		// GET Observe clients can retrieve a notification representation with a new GET.
 		// FETCH continuations need the response body because they do not repeat the FETCH payload.
-		return nil
+		return false, nil
 	}
 	expire, ok := sendingMessage.Context().Deadline()
 	if !ok {
 		expire = time.Now().Add(b.expiration)
 	}
 	sending := newSendingMessage(originalSendingMessage)
-	sending.matchingKey = match.key
+	sending.matchingKey.Store(match.key)
 	sending.payload = match.payload
 	sending.requestCode = match.code
 	sending.endpoint = match.endpoint
@@ -2376,49 +2608,29 @@ func (b *BlockWise[C]) startSendingMessage(w *responsewriter.ResponseWriter[C], 
 		sending.observation = true
 		sending.observationToken = string(w.Message().Token())
 		sending.generation = match.generation
-		if !b.storeFetchNotification(exchangeKey, b.newFetchNotificationElement(exchangeKey, sending, expire), match.endsObservation) {
+		if !b.storeFetchNotificationFor(exchangeKey, b.newFetchNotificationElement(exchangeKey, sending, expire), match) {
 			// Both keys hold requests or transfers of other observations with
 			// the same token: the notification is sent without being
 			// resumable, as a GET notification is.
 			b.cc.ReleaseMessage(originalSendingMessage)
 		}
-		return nil
+		return true, nil
 	}
 	el, loaded, err := b.storeSendingMessage(exchangeKey, sending, expire)
 	if err != nil {
 		b.cc.ReleaseMessage(originalSendingMessage)
-		return fmt.Errorf("cannot store sending message: %w", err)
+		return false, fmt.Errorf("cannot store sending message: %w", err)
 	}
 	if loaded {
 		defer b.cc.ReleaseMessage(originalSendingMessage)
-		existing := el.Data()
-		existing.mutex.Lock()
-		defer existing.mutex.Unlock()
-		if existing.identity != match.identity {
-			// Identity comparison is the security boundary; the scoped exchange
-			// key is only a lookup optimization, so a hash collision cannot resume
-			// or overwrite another identity's transfer.
-			// The transfer stored under this key answers a request of another
-			// OSCORE identity, so it must neither be replaced nor resumed. The
-			// response already in w is a freshly generated representation
-			// (RFC 7959 section 2.4); send it without storing the transfer.
-			if isBodyMethod(match.code) {
-				// Continuation of a method with a request body cannot regenerate
-				// its representation safely: replaying a later block would repeat
-				// the application operation. Reject instead of announcing a partial
-				// response that cannot be completed.
-				return ErrBlock2TransferIdentityMismatch
-			}
-			return nil
-		}
-		return fmt.Errorf("cannot add message (%v) to sending message cache: message(%v) with token(%v) already exist", originalSendingMessage, existing.Message, sendingMessage.Token())
+		return false, storedTransferCollision(el.Data(), match, originalSendingMessage, sendingMessage)
 	}
 	sending.mutex.Lock()
-	if sending.matchingKey != 0 {
+	if sending.matchingKey.Load() != 0 {
 		b.indexBlock2Transfer(exchangeKey, sending, block2PositionOf(sending))
 	}
 	sending.mutex.Unlock()
-	return nil
+	return false, nil
 }
 
 func (b *BlockWise[C]) getSentRequest(exchangeKey uint64, token message.Token, remoteAddr net.Addr) *pool.Message {

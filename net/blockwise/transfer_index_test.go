@@ -360,7 +360,7 @@ func TestBlock2PayloadIndexSelectsTheTransferOfThePayload(t *testing.T) {
 		sending := newSendingMessage(msg)
 		sending.requestCode = codes.FETCH
 		sending.endpoint = remote.String()
-		sending.matchingKey = matchingKey
+		sending.matchingKey.Store(matchingKey)
 		sending.payload = fetchPayloadOf(fetch(message.Token{0x01}, "query"+string(rune('a'+i))))
 		require.True(t, sending.payload.valid)
 		storeIndexedSendingMessage(bw, uint64(100+i), cache.NewElement(sending, time.Now().Add(time.Minute), nil))
@@ -402,7 +402,7 @@ func TestStoreFetchNotificationKeepsBlock2IndexesConsistent(t *testing.T) {
 		sending := newSendingMessage(msg)
 		sending.requestCode = codes.FETCH
 		sending.endpoint = remote.String()
-		sending.matchingKey = matchingKey
+		sending.matchingKey.Store(matchingKey)
 		sending.observation = true
 		sending.observationToken = string(token)
 		return sending

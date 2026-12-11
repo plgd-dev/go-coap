@@ -1004,7 +1004,7 @@ func TestStoreFetchNotificationSwapIsAtomicForContinuations(t *testing.T) {
 		sending.endpoint = remote.String()
 		sending.observation = true
 		sending.observationToken = string(message.Token{0x01})
-		sending.matchingKey = matchingKey
+		sending.matchingKey.Store(matchingKey)
 		return cache.NewElement(sending, time.Now().Add(time.Minute), nil)
 	}
 	const key = uint64(42)
@@ -1077,7 +1077,7 @@ func TestBlock2ContinuationRechecksTheSelectedTransfer(t *testing.T) {
 		sending.endpoint = remote.String()
 		sending.observation = true
 		sending.observationToken = string(message.Token{0x01})
-		sending.matchingKey = matchingKey
+		sending.matchingKey.Store(matchingKey)
 		sending.payload = fetchPayloadOf(fetch(query))
 		return cache.NewElement(sending, time.Now().Add(time.Minute), nil)
 	}
@@ -2147,7 +2147,7 @@ func TestBlock2ContinuationIsRegeneratedUnderItsOwnKey(t *testing.T) {
 		sending := newSendingMessage(msg)
 		sending.requestCode = codes.GET
 		sending.endpoint = remote.String()
-		sending.matchingKey = matchingKey
+		sending.matchingKey.Store(matchingKey)
 		return cache.NewElement(sending, time.Now().Add(time.Minute), nil)
 	}
 	const selectedKey, ownKey = uint64(42), uint64(7)
@@ -2298,7 +2298,7 @@ func TestRequestWithTheTokenOfAFetchObservationDropsItsTransfer(t *testing.T) {
 			sending.endpoint = remote.String()
 			sending.observation = true
 			sending.observationToken = string(token)
-			sending.matchingKey = 7
+			sending.matchingKey.Store(7)
 			const key = uint64(42)
 			storeIndexedSendingMessage(bw, key, cache.NewElement(sending, time.Now().Add(time.Minute), nil))
 
@@ -2439,7 +2439,7 @@ func TestNotificationOfAnEvictedFetchObservationKeepsGETTransfers(t *testing.T) 
 	getSending := newSendingMessage(get)
 	getSending.requestCode = codes.GET
 	getSending.endpoint = remote.String()
-	getSending.matchingKey = 7
+	getSending.matchingKey.Store(7)
 	storeIndexedSendingMessage(bw, 7, cache.NewElement(getSending, time.Now().Add(time.Minute), nil))
 
 	// The registration of the FETCH observation was evicted; its next
@@ -2471,7 +2471,8 @@ func TestInvalidateFetchObservationTransfersSkipsUnrelatedTransfersWithoutLockin
 	defer busy.mutex.Unlock()
 	get.mutex.Lock()
 	defer get.mutex.Unlock()
-	done := make(chan bool)
+	// Buffered, so the worker exits also when the test fails before reading it.
+	done := make(chan bool, 1)
 	go func() {
 		done <- bw.invalidateFetchObservationTransfers(remote.String(), message.Token{0x01}, blockProtectionIdentity{})
 	}()
@@ -2557,6 +2558,7 @@ func TestFetchObservationChangesWaitForANotificationBeingStored(t *testing.T) {
 		// storeFetchNotification checks the generation and stores the
 		// notification under fetchNotificationsMutex: a registration ends or
 		// is replaced only before or after that step, never inside it.
+		bw.rememberFetchObservation(observation, sendingMatch{code: codes.FETCH})
 		bw.fetchNotificationsMutex.Lock()
 		done := make(chan struct{})
 		go func() {
@@ -2634,10 +2636,15 @@ func TestFetchRegistrationResponseIsStoredForItsRegistration(t *testing.T) {
 }
 
 // storeIndexedSendingMessage stores a transfer and indexes it for Block2
-// continuations with a changed token, as startSendingMessage does.
+// continuations with a changed token and by its FETCH observation, as
+// startSendingMessage does.
 func storeIndexedSendingMessage(bw *BlockWise[*testClient], key uint64, element *cache.Element[*sendingMessage]) {
 	bw.sendingMessagesCache.Store(key, element)
-	if sending := element.Data(); sending.matchingKey != 0 {
+	sending := element.Data()
+	if sending.matchingKey.Load() != 0 {
 		bw.indexBlock2Transfer(key, sending, block2PositionOf(sending))
+	}
+	if sending.observation {
+		bw.trackFetchObservationTransfer(key, element)
 	}
 }

@@ -3,6 +3,7 @@ package blockwise
 import (
 	"bytes"
 	"net"
+	"sync"
 	"testing"
 	"time"
 
@@ -23,10 +24,14 @@ func TestEndingAFetchObservationDoesNotHoldUpOtherLookups(t *testing.T) {
 	observation := fetchObservation{endpoint: remote.String(), token: string(token)}
 	bw.rememberFetchObservation(observation, sendingMatch{code: codes.FETCH, endpoint: remote.String()})
 	reading := storeFetchObserveTransfer(t, bw, cc, remote, token, 42)
-	reading.matchingKey = 7
+	reading.matchingKey.Store(7)
 
 	// A continuation holds the lock of the transfer while it reads the body.
 	reading.mutex.Lock()
+	var unlockOnce sync.Once
+	unlock := func() { unlockOnce.Do(reading.mutex.Unlock) }
+	// Released also when an assertion fails, so the worker below can finish.
+	t.Cleanup(unlock)
 	ended := make(chan struct{})
 	go func() {
 		bw.endFetchObservation(observation)
@@ -63,14 +68,13 @@ func TestEndingAFetchObservationDoesNotHoldUpOtherLookups(t *testing.T) {
 	case code := <-handled:
 		require.Equal(t, codes.Content, code)
 	case <-time.After(5 * time.Second):
-		reading.mutex.Unlock()
 		require.FailNow(t, "the lookup waited for a continuation of the ended observation")
 	}
-	reading.mutex.Unlock()
+	unlock()
 	<-ended
 	require.Nil(t, bw.sendingMessagesCache.Load(42))
 	require.True(t, reading.superseded.Load())
-	require.Zero(t, reading.matchingKey)
+	require.Zero(t, reading.matchingKey.Load())
 }
 
 func TestGETWithBlock2NumZeroIsNotServedFromAFetchNotification(t *testing.T) {
