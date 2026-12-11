@@ -391,7 +391,7 @@ type Conn struct {
 	qBodyNotBefore        time.Time
 	qRoutesMu             sync.Mutex
 	qRoutes               map[string]*qBlockRoute
-	qNotificationMIDs     map[int32]qNotificationMID
+	qNotifications        qNotificationRecords
 	qActiveRoutes         int
 	qJobsMu               sync.Mutex
 	qJobs                 map[string]qBlockJob
@@ -1246,14 +1246,26 @@ func (cc *Conn) writeMessageAsyncWithCleanup(req *pool.Message, midCleanup func(
 	}()
 	req.UpsertType(message.Confirmable)
 	cc.upsertMessageID(req)
-	if err := cc.rememberQNotification(req); err != nil {
+	forgetQNotification, err := cc.rememberQNotification(req)
+	if err != nil {
 		return err
+	}
+	sent := false
+	if req.Type() == message.Confirmable {
+		// The record of a confirmable notification lives as long as its
+		// exchange; midCleanup runs when the exchange ends or is not started.
+		midCleanup = joinCleanup(midCleanup, forgetQNotification)
+	} else {
+		defer func() {
+			if !sent {
+				forgetQNotification()
+			}
+		}()
 	}
 	wireReq, releaseWireReq, err := cc.protectOutgoingRequest(req)
 	if err != nil {
 		return &client.RequestNotSentError{Err: err}
 	}
-	sent := false
 	if releaseWireReq != nil {
 		defer func() { releaseWireReq(sent) }()
 	}
@@ -1277,6 +1289,17 @@ func (cc *Conn) writeMessageAsyncWithCleanup(req *pool.Message, midCleanup func(
 	firstWriteEnded()
 	sent = true
 	return nil
+}
+
+// joinCleanup returns a function that calls first, if any, and then second.
+func joinCleanup(first, second func()) func() {
+	if first == nil {
+		return second
+	}
+	return func() {
+		first()
+		second()
+	}
 }
 
 // leaveToRetransmission reports whether the failed first transmission of a
@@ -1312,9 +1335,13 @@ func (cc *Conn) writeMessage(req *pool.Message) error {
 		return cc.writeMessageAsync(req)
 	}
 	respChan := make(chan error, 1)
-	if err := cc.rememberQNotification(req); err != nil {
+	forgetQNotification, err := cc.rememberQNotification(req)
+	if err != nil {
 		return err
 	}
+	// The exchange ends when this returns, unless the notification is not
+	// sent at all; either way its record is no longer needed.
+	defer forgetQNotification()
 	wireReq, releaseWireReq, err := cc.protectOutgoingRequest(req)
 	if err != nil {
 		return &client.RequestNotSentError{Err: err}
@@ -3179,6 +3206,7 @@ func (cc *Conn) CheckExpirations(now time.Time) {
 	cc.expireOSCORERequests(now)
 	cc.inactivityMonitor.CheckInactivity(now, cc)
 	cc.responseMsgCache.CheckExpirations(now)
+	cc.sweepQNotifications(now)
 	if cc.blockWise != nil {
 		cc.blockWise.CheckExpirations(now)
 	}

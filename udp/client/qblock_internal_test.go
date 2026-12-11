@@ -889,32 +889,6 @@ func TestQBlockObservationRetainsTokenAcrossBodies(t *testing.T) {
 	require.Equal(t, before, qBlockRetainedTokens.Load())
 }
 
-func TestQBlockNotificationMIDBudget(t *testing.T) {
-	before := qBlockRetainedTokens.Load()
-	cc := &Conn{
-		session: qContextSession{ctx: context.Background()}, messagePool: pool.New(0, 0),
-		qBlockwiseMode: blockwise.QBlockwiseOnly,
-	}
-	cc.blockWise = blockwise.New(cc, time.Second, func(error) {}, nil)
-	msg := cc.AcquireMessage(context.Background())
-	defer cc.ReleaseMessage(msg)
-	msg.SetCode(codes.Content)
-	msg.SetType(message.NonConfirmable)
-	msg.SetMessageID(100)
-	msg.SetToken([]byte("observe"))
-	msg.SetObserve(10)
-	msg.SetOptionUint32(message.QBlock2, 0)
-	require.NoError(t, cc.rememberQNotification(msg))
-	require.NoError(t, cc.rememberQNotification(msg))
-	require.Equal(t, before+1, qBlockRetainedTokens.Load(), "MID replacement cannot double-charge metadata")
-	cc.forgetQNotificationToken(msg.Token())
-	require.Equal(t, before, qBlockRetainedTokens.Load())
-	require.NoError(t, cc.rememberQNotification(msg))
-	cc.closeQBlocks()
-	cc.closeQBlocks()
-	require.Equal(t, before, qBlockRetainedTokens.Load())
-}
-
 func TestQBlockMulticastRequestsAreIgnored(t *testing.T) {
 	cc := &Conn{session: qContextSession{ctx: context.Background()}, messagePool: pool.New(0, 0)}
 	msg := qControlMessage()
@@ -1113,7 +1087,7 @@ func qControlSessionMessage(typ message.Type, code codes.Code, option message.Op
 func TestQBlockNotificationsForgottenOnDeregistration(t *testing.T) {
 	for _, code := range []codes.Code{codes.GET, codes.FETCH} {
 		t.Run(code.String(), func(t *testing.T) {
-			before := qBlockRetainedTokens.Load()
+			before := qBlockRetainedNotificationMIDs.Load()
 			cc := &Conn{
 				session: qContextSession{ctx: context.Background()}, messagePool: pool.New(0, 0),
 				qBlockwiseMode: blockwise.QBlockwiseOnly,
@@ -1128,8 +1102,8 @@ func TestQBlockNotificationsForgottenOnDeregistration(t *testing.T) {
 			notification.SetToken([]byte("observe"))
 			notification.SetObserve(10)
 			notification.SetOptionUint32(message.QBlock2, 0)
-			require.NoError(t, cc.rememberQNotification(notification))
-			require.Equal(t, before+1, qBlockRetainedTokens.Load())
+			rememberQNotification(t, cc, notification)
+			require.Equal(t, before+1, qBlockRetainedNotificationMIDs.Load())
 
 			deregistration := cc.AcquireMessage(context.Background())
 			defer cc.ReleaseMessage(deregistration)
@@ -1137,8 +1111,8 @@ func TestQBlockNotificationsForgottenOnDeregistration(t *testing.T) {
 			deregistration.SetToken([]byte("observe"))
 			deregistration.SetObserve(1)
 			cc.checkQObservationCancellation(deregistration)
-			require.Equal(t, before, qBlockRetainedTokens.Load())
-			require.Empty(t, cc.qNotificationMIDs)
+			require.Equal(t, before, qBlockRetainedNotificationMIDs.Load())
+			require.Empty(t, cc.qNotifications.byMID)
 		})
 	}
 }
@@ -1162,7 +1136,7 @@ func TestQBlockNotificationsForgottenOnFirstDeregistrationPayload(t *testing.T) 
 	notification.SetToken([]byte("observe"))
 	notification.SetObserve(10)
 	notification.SetOptionUint32(message.QBlock2, 0)
-	require.NoError(t, cc.rememberQNotification(notification))
+	rememberQNotification(t, cc, notification)
 
 	payload := func(num int64) *pool.Message {
 		value, err := blockwise.EncodeQBlockOption(blockwise.SZX16, num, true)
@@ -1177,12 +1151,12 @@ func TestQBlockNotificationsForgottenOnFirstDeregistrationPayload(t *testing.T) 
 	later := payload(1)
 	defer cc.ReleaseMessage(later)
 	cc.checkQObservationCancellation(later)
-	require.Len(t, cc.qNotificationMIDs, 1)
+	require.Len(t, cc.qNotifications.byMID, 1)
 
 	first := payload(0)
 	defer cc.ReleaseMessage(first)
 	cc.checkQObservationCancellation(first)
-	require.Empty(t, cc.qNotificationMIDs)
+	require.Empty(t, cc.qNotifications.byMID)
 }
 
 func TestQBlockBodyWithAnEmptyRequestTagIsCharged(t *testing.T) {

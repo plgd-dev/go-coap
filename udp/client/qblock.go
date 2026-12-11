@@ -223,15 +223,26 @@ type qCapabilityResult struct {
 	err       error
 }
 
-var qBlockRetainedTokens atomic.Int64
+const qBlockMetadataLimit int64 = 262144
+
+var (
+	qBlockRetainedTokens atomic.Int64
+	// qBlockRetainedNotificationMIDs counts the records of non-confirmable
+	// Q-Block2 notifications of the process; see qNotificationRecords.
+	qBlockRetainedNotificationMIDs atomic.Int64
+)
 
 func reserveQBlockToken() bool {
+	return reserveQBlockMetadata(&qBlockRetainedTokens)
+}
+
+func reserveQBlockMetadata(counter *atomic.Int64) bool {
 	for {
-		current := qBlockRetainedTokens.Load()
-		if current >= 262144 {
+		current := counter.Load()
+		if current >= qBlockMetadataLimit {
 			return false
 		}
-		if qBlockRetainedTokens.CompareAndSwap(current, current+1) {
+		if counter.CompareAndSwap(current, current+1) {
 			return true
 		}
 	}
@@ -1260,8 +1271,7 @@ type qBlockJob struct {
 
 func (cc *Conn) closeQBlocks() {
 	cc.qRoutesMu.Lock()
-	qBlockRetainedTokens.Add(-int64(len(cc.qNotificationMIDs)))
-	cc.qNotificationMIDs = nil
+	cc.qNotifications.clear()
 	routes := make(map[*qBlockRoute]struct{}, cc.qActiveRoutes)
 	for _, route := range cc.qRoutes {
 		routes[route] = struct{}{}
@@ -1275,61 +1285,6 @@ func (cc *Conn) closeQBlocks() {
 	cc.qJobsMu.Unlock()
 	if cc.blockWise != nil {
 		cc.blockWise.CloseQBlockTransfers()
-	}
-}
-
-type qNotificationMID struct {
-	token   message.Token
-	expires time.Time
-}
-
-func (cc *Conn) rememberQNotification(msg *pool.Message) error {
-	if !cc.qBlockAllowed() {
-		return nil
-	}
-	cc.qRoutesMu.Lock()
-	defer cc.qRoutesMu.Unlock()
-	if err := cc.Context().Err(); err != nil {
-		return err
-	}
-	mid := msg.MessageID()
-	if _, exists := cc.qNotificationMIDs[mid]; exists {
-		delete(cc.qNotificationMIDs, mid)
-		qBlockRetainedTokens.Add(-1)
-	}
-	if !msg.HasOption(message.Observe) || !msg.HasOption(message.QBlock2) ||
-		msg.Code() < codes.Created || msg.Type() == message.Acknowledgement {
-		return nil
-	}
-	if len(cc.qNotificationMIDs) >= 4096 {
-		for oldest, entry := range cc.qNotificationMIDs {
-			if !entry.expires.After(time.Now()) {
-				delete(cc.qNotificationMIDs, oldest)
-				qBlockRetainedTokens.Add(-1)
-			}
-		}
-	}
-	if len(cc.qNotificationMIDs) >= 4096 || !reserveQBlockToken() {
-		return blockwise.ErrQBlockTooLarge
-	}
-	if cc.qNotificationMIDs == nil {
-		cc.qNotificationMIDs = make(map[int32]qNotificationMID)
-	}
-	cc.qNotificationMIDs[mid] = qNotificationMID{token: append(message.Token(nil), msg.Token()...), expires: time.Now().Add(ExchangeLifetime)}
-	return nil
-}
-
-func (cc *Conn) forgetQNotificationToken(token message.Token) {
-	cc.qRoutesMu.Lock()
-	defer cc.qRoutesMu.Unlock()
-	for mid, entry := range cc.qNotificationMIDs {
-		if string(entry.token) == string(token) {
-			delete(cc.qNotificationMIDs, mid)
-			qBlockRetainedTokens.Add(-1)
-		}
-	}
-	if len(cc.qNotificationMIDs) == 0 {
-		cc.qNotificationMIDs = nil
 	}
 }
 
@@ -1352,23 +1307,6 @@ func (cc *Conn) checkQObservationCancellation(msg *pool.Message) {
 		}
 	}
 	cc.forgetQNotificationToken(msg.Token())
-}
-
-func (cc *Conn) handleQNotificationAcknowledgement(msg *pool.Message) {
-	if msg.Type() != message.Reset && msg.Type() != message.Acknowledgement {
-		return
-	}
-	cc.qRoutesMu.Lock()
-	entry, exists := cc.qNotificationMIDs[msg.MessageID()]
-	if exists {
-		delete(cc.qNotificationMIDs, msg.MessageID())
-		qBlockRetainedTokens.Add(-1)
-	}
-	cc.qRoutesMu.Unlock()
-	if exists && entry.expires.After(time.Now()) && msg.Type() == message.Reset && cc.blockWise != nil {
-		cc.blockWise.CancelQBlockObservation(entry.token, cc.RemoteAddr())
-		cc.forgetQNotificationToken(entry.token)
-	}
 }
 
 // ScheduleQBlock adds or replaces a bounded per-body deadline. One worker and
