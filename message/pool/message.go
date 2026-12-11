@@ -626,6 +626,10 @@ func (r *Message) MarshalWithEncoder(encoder Encoder) ([]byte, error) {
 func (r *Message) decode(decoder Decoder) (int, error) {
 	var n int
 	var err error
+	// Decoders may append to the options (the TCP coder does), so options
+	// from an earlier decode must not carry into this message. Keep the
+	// capacity for reuse.
+	r.msg.Options = r.msg.Options[:0]
 	for {
 		n, err = decoder.Decode(r.bufferUnmarshal, &r.msg)
 		if errors.Is(err, message.ErrOptionsTooSmall) {

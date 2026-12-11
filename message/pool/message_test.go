@@ -889,6 +889,44 @@ func TestUnmarshalUDPMessageWithTooManyOptions(t *testing.T) {
 	require.ErrorIs(t, err, message.ErrTooManyOptions)
 }
 
+func TestUnmarshalReplacesOptionsFromEarlierDecode(t *testing.T) {
+	// tcpFrame encodes a TCP GET frame with stored one-byte ETag options.
+	tcpFrame := func(stored int) []byte {
+		body := etagOptions(stored, 0)
+		frame := make([]byte, 0, 4+len(body))
+		switch {
+		case len(body) < coder.MessageLength13Base:
+			frame = append(frame, byte(len(body))<<4)
+		case len(body) < coder.MessageLength14Base:
+			frame = append(frame, 0xd0, byte(len(body)-coder.MessageLength13Base))
+		default:
+			extLen := len(body) - coder.MessageLength14Base
+			frame = append(frame, 0xe0, byte(extLen>>8), byte(extLen))
+		}
+		frame = append(frame, byte(codes.GET))
+		return append(frame, body...)
+	}
+	decoders := map[string]struct {
+		decoder pool.Decoder
+		frame   func(stored int) []byte
+	}{
+		"tcp": {decoder: coder.DefaultCoder, frame: tcpFrame},
+		"udp": {decoder: udpCoder.DefaultCoder, frame: func(stored int) []byte { return udpFrame(stored, 0) }},
+	}
+	for name, d := range decoders {
+		t.Run(name, func(t *testing.T) {
+			msg := pool.NewMessage(context.Background())
+			_, err := msg.UnmarshalWithDecoder(d.decoder, d.frame(message.MaxDecodedOptions))
+			require.NoError(t, err)
+			require.Len(t, msg.Options(), message.MaxDecodedOptions)
+
+			_, err = msg.UnmarshalWithDecoder(d.decoder, d.frame(1))
+			require.NoError(t, err)
+			require.Equal(t, message.Options{{ID: message.ETag, Value: []byte{0}}}, msg.Options())
+		})
+	}
+}
+
 func TestSetMessagePreservesAliasedOptions(t *testing.T) {
 	msg := pool.NewMessage(context.Background())
 	require.NoError(t, msg.AddOptionString(message.URIPath, "resource"))

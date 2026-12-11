@@ -20,9 +20,10 @@ const maxPathValue = 255
 // MaxDecodedOptions is the maximum number of options that go-coap stores when
 // it decodes an incoming message (pool.Message decoding, used by the UDP, DTLS,
 // TCP and TLS connections, and OSCORE inner messages). Only stored options are
-// counted: unrecognized options and elective options with an invalid value
-// length are skipped and do not count. A message that would store more options
-// is rejected with ErrTooManyOptions.
+// counted: elective options with an invalid value length (RFC 7252 section
+// 5.4.3) and option number 0 are skipped. Unrecognized option numbers are
+// stored, so they count toward the limit. A message that would store more
+// options is rejected with ErrTooManyOptions.
 //
 // This is a resource limit of this library, not a protocol maximum: RFC 7252
 // and RFC 8323 do not limit the number of options, so such a message is not
@@ -631,9 +632,10 @@ func (options Options) Marshal(buf []byte) (int, error) {
 }
 
 // Unmarshal unmarshals data bytes to options and returns the number of consumed bytes.
-// Options that are skipped (unrecognized options with ValueUnknown format and
-// elective options with an invalid value length) are not stored. It returns
-// ErrOptionsTooSmall when the capacity of options is too small for the
+// Skipped options are not stored: options whose definition has the
+// ValueUnknown format, elective options with an invalid value length and
+// option number 0. Option numbers missing from optionDefs are stored. It
+// returns ErrOptionsTooSmall when the capacity of options is too small for the
 // stored options.
 func (options *Options) Unmarshal(data []byte, optionDefs map[OptionID]OptionDef) (int, error) {
 	prev := 0
@@ -686,8 +688,8 @@ func (options *Options) Unmarshal(data []byte, optionDefs map[OptionID]OptionDef
 			return -1, err
 		}
 
-		// Options skipped by Option.Unmarshal (ID 0) are not stored, so they
-		// do not need room in the buffer.
+		// Options skipped by Option.Unmarshal (left with ID 0) are not
+		// stored, so they do not need room in the buffer.
 		if option.ID != 0 {
 			if cap(*options) == len(*options) {
 				return -1, ErrOptionsTooSmall

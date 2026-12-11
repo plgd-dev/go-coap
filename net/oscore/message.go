@@ -180,7 +180,9 @@ func DecodeInner(plaintext []byte) (message.Message, error) {
 	decoded.Options = make(message.Options, 0, min(innerOptionCount(optionsData), message.MaxDecodedOptions))
 	processed, err := decoded.Options.Unmarshal(optionsData, message.CoapOptionDefs)
 	if errors.Is(err, message.ErrOptionsTooSmall) {
-		// The buffer holds every option header unless the limit capped it.
+		// The buffer has room for every option header unless it was capped at
+		// MaxDecodedOptions, so running out of room means the stored-options
+		// limit was exceeded.
 		err = message.ErrTooManyOptions
 	}
 	if err != nil {

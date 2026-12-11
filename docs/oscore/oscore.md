@@ -574,8 +574,12 @@ timeouts, and response-size limits.
 - UDP, DTLS, TCP, and TLS transports.
 - Decrypted inner messages store at most 1,024 options
   (`message.MaxDecodedOptions`), the same library limit as for outer messages.
-  An inner message over the limit fails with `ErrInvalidInnerMessage` wrapping
-  `message.ErrTooManyOptions`.
+  The limit applies per decode: after unprotecting, the outer Class U options
+  are merged with the inner options, so the handler can see up to twice that
+  many options. An inner message over the limit fails with
+  `ErrInvalidInnerMessage` wrapping `message.ErrTooManyOptions`; like other
+  OSCORE processing failures of a request it maps to 4.00, sent unprotected
+  only when `options.WithOSCOREErrorResponses()` is enabled.
 - TCP non-Observe OSCORE exchanges are removed when their request consumer
   (`Do`) returns, is canceled, or times out. Standalone protected writes expire
   after 247 seconds by default; configure `options.WithOSCOREExchangeTimeout`
