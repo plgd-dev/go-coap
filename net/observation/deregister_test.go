@@ -11,6 +11,7 @@ import (
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
+	"github.com/plgd-dev/go-coap/v3/net/oscore"
 	pkgErrors "github.com/plgd-dev/go-coap/v3/pkg/errors"
 	"github.com/stretchr/testify/require"
 )
@@ -213,6 +214,15 @@ func refuseRegistration(handler *Handler[*deregisterClient]) {
 	handler.HandleNotification(resp)
 }
 
+// failUnprotected delivers an unprotected OSCORE processing error, which
+// anyone on the path could have sent.
+func failUnprotected(handler *Handler[*deregisterClient]) {
+	resp := pool.NewMessage(oscore.ContextWithUnprotectedProcessingError(context.Background()))
+	resp.SetCode(codes.Unauthorized)
+	resp.SetToken(message.Token("observe"))
+	handler.HandleNotification(resp)
+}
+
 func TestNewObservationDoesNotDeregisterRefusalRacingCancellation(t *testing.T) {
 	// The refusal is delivered, and its callback ends the request context
 	// before the refused observation is cleaned up: both are ready when
@@ -272,6 +282,28 @@ func TestNewObservationDoesNotDeregisterRefusalBeforeWriteError(t *testing.T) {
 	require.ErrorIs(t, err, context.Canceled)
 	require.Nil(t, o)
 	requireNotDeregistered(t, sent)
+}
+
+func TestNewObservationDeregistersAfterUnprotectedOSCOREError(t *testing.T) {
+	// The unprotected error arrives while the write still reports an error
+	// that leaves open whether the request was sent.
+	cc := &deregisterClient{ctx: context.Background(), writeErr: context.Canceled}
+	handler, sent := newDeregisterHandler(cc)
+	delivered := make(chan struct{})
+	returned := make(chan struct{})
+	cc.onWrite = func() {
+		go failUnprotected(handler)
+		<-delivered
+	}
+
+	o, err := handler.NewObservation(newObserveRequest(context.Background(), t), func(*pool.Message) {
+		close(delivered)
+		<-returned
+	})
+	close(returned)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Nil(t, o)
+	requireDeregistered(t, sent)
 }
 
 func TestNewObservationDoesNotDeregisterRefusedRegistration(t *testing.T) {

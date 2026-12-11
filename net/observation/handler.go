@@ -293,10 +293,15 @@ func (h *Handler[C]) sendRegistration(req *pool.Message, o *Observation[C], resp
 }
 
 // refusalArrived reports whether the server already refused the registration
-// when the wait for its first response ended: then there is nothing to end.
+// when the wait for its first response ended: then there is nothing to end. An
+// unprotected OSCORE processing error is no proof that the server did not
+// register the observation, so it is not taken as a refusal.
 func refusalArrived(respObservationChan <-chan respObservationMessage) bool {
 	select {
 	case resp := <-respObservationChan:
+		if resp.unprotected {
+			return false
+		}
 		return resp.notSupported || (resp.code != codes.Content && resp.code != codes.Valid)
 	default:
 		return false
@@ -371,6 +376,9 @@ func NewHandler[C Client](cc C, next HandlerFunc[C], do DoFunc) *Handler[C] {
 type respObservationMessage struct {
 	code         codes.Code
 	notSupported bool
+	// unprotected marks an OSCORE processing error the server did not
+	// protect: anyone on the path could have sent it (RFC 8613 section 7.4).
+	unprotected bool
 }
 
 // Observation represents subscription to resource on the server
@@ -459,6 +467,7 @@ func (o *Observation[C]) handle(r *pool.Message) bool {
 		case o.respObservationChan <- respObservationMessage{
 			code:         r.Code(),
 			notSupported: !hasObserve,
+			unprotected:  unprotectedProcessingError,
 		}:
 		default:
 		}
