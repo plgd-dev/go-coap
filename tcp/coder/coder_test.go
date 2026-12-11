@@ -220,3 +220,15 @@ func FuzzDecode(f *testing.F) {
 		_, _ = DefaultCoder.Decode(input_data, &msg)
 	})
 }
+
+func TestDecodeClearsPayloadOfReusedMessage(t *testing.T) {
+	msg := message.Message{Options: make(message.Options, 0, 16)}
+	_, err := DefaultCoder.Decode([]byte{0x20, byte(codes.GET), 0xff, 0x01}, &msg)
+	require.NoError(t, err)
+	require.Equal(t, []byte{0x01}, msg.Payload)
+
+	// RFC 8323 section 3.2: a frame without a payload marker has no payload.
+	_, err = DefaultCoder.Decode([]byte{0x00, byte(codes.GET)}, &msg)
+	require.NoError(t, err)
+	require.Empty(t, msg.Payload)
+}
