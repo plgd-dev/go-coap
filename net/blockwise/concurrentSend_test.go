@@ -285,6 +285,6 @@ func TestBlockWiseDoWaitsForSendingMessage(t *testing.T) {
 	require.ErrorContains(t, err, "cannot find sending message")
 	require.Nil(t, resp)
 	require.Nil(t, b.getSentRequest(token.Hash(), token, nil))
-	_, exists := b.getSendingMessageCode(token.Hash(), blockProtectionIdentity{})
+	_, exists := b.getSendingMessageCode(token.Hash(), blockProtectionIdentity{}, codes.Empty)
 	require.False(t, exists)
 }

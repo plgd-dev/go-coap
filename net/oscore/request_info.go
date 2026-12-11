@@ -40,3 +40,11 @@ func RequestInfoFromContext(ctx context.Context) (RequestInfo, bool) {
 	}
 	return info, true
 }
+
+// RequestInfo returns the metadata of a request that c verified: the request
+// sender is the recipient of c.
+func (c *Context) RequestInfo() RequestInfo {
+	info := RequestInfo{RecipientID: c.RecipientID(), Protected: true}
+	info.IDContext, info.IDContextSet = c.IDContext()
+	return info
+}

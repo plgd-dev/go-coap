@@ -65,24 +65,35 @@ func (i *transferIndex[P, T]) remove(exchangeKey uint64, transfer T) {
 // two matches. Each transfer is indexed under one position, so none is
 // counted twice.
 func (i *transferIndex[P, T]) find(positions ...P) (uint64, int) {
+	matchingKey, _, matches := i.findAccepted(nil, positions...)
+	return matchingKey, matches
+}
+
+// findAccepted is find counting only the transfers that accept, if not nil,
+// reports true for, and also returns the transfer found under the returned
+// key. accept runs under the index mutex, so it must not take locks that are
+// held while the index is updated.
+func (i *transferIndex[P, T]) findAccepted(accept func(T) bool, positions ...P) (uint64, T, int) {
 	i.mutex.Lock()
 	defer i.mutex.Unlock()
 	var matchingKey uint64
+	var matching T
 	matches := 0
 	for _, position := range positions {
-		key, n := i.findLocked(position, nil, nil)
+		key, n := i.findLocked(position, nil, accept)
 		if n == 0 {
 			continue
 		}
 		if matches == 0 {
 			matchingKey = key
+			matching = i.entries[key].transfer
 		}
 		matches = min(matches+n, 2)
 		if matches == 2 {
 			break
 		}
 	}
-	return matchingKey, matches
+	return matchingKey, matching, matches
 }
 
 func (i *transferIndex[P, T]) findWithCurrentPosition(position P, currentPosition func(T) P) (uint64, int) {

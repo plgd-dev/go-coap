@@ -195,7 +195,7 @@ func TestBlock2TransferIndexFetchObserveKeyOnlyMatchesNotifications(t *testing.T
 	defer cc.ReleaseMessage(observeContinuation)
 	exchangeKey, err := getMessageExchangeKey(observeContinuation, remote)
 	require.NoError(t, err)
-	resolved, err := bw.resolveBlock2ExchangeKey(observeContinuation, remote, exchangeKey)
+	resolved, _, err := bw.resolveBlock2ExchangeKey(observeContinuation, remote, exchangeKey)
 	require.NoError(t, err)
 	require.Equal(t, exchangeKey, resolved)
 	require.Equal(t, 1, bw.block2Transfers.length(), "the plain FETCH transfer must stay indexed")
@@ -204,7 +204,7 @@ func TestBlock2TransferIndexFetchObserveKeyOnlyMatchesNotifications(t *testing.T
 	defer cc.ReleaseMessage(plainContinuation)
 	exchangeKey, err = getMessageExchangeKey(plainContinuation, remote)
 	require.NoError(t, err)
-	resolved, err = bw.resolveBlock2ExchangeKey(plainContinuation, remote, exchangeKey)
+	resolved, _, err = bw.resolveBlock2ExchangeKey(plainContinuation, remote, exchangeKey)
 	require.NoError(t, err)
 	require.Equal(t, storedKey, resolved)
 }
@@ -229,7 +229,9 @@ func TestBlock2ContinuationConfirmationKeepsOtherTransferIndexed(t *testing.T) {
 
 	// A lookup that found another transfer under this key, which was then
 	// replaced by this one, must not unindex it.
-	require.False(t, r.bw.confirmBlock2Continuation(key, matchingKey+1, 0, false, blockProtectionIdentity{}))
+	found := r.bw.sendingMessagesCache.Load(key)
+	require.NotNil(t, found)
+	require.False(t, r.bw.confirmBlock2Continuation(key, found.Data(), &block2Lookup{requestKey: matchingKey + 1}))
 	_, matches = r.bw.block2Transfers.find(block2Position{matchingKey: matchingKey})
 	require.Equal(t, 1, matches)
 }
@@ -288,4 +290,158 @@ func TestTransferIndexFindCountsAllPositions(t *testing.T) {
 	require.Equal(t, 2, matches)
 	_, matches = index.find(9)
 	require.Zero(t, matches)
+}
+
+// findAccepted counts only the transfers that accept reports true for and
+// returns the transfer found under the returned key.
+func TestTransferIndexFindAcceptedFiltersCandidates(t *testing.T) {
+	c := cache.NewCache[uint64, *int]()
+	index := newTransferIndex[int](c)
+	transfers := make(map[uint64]*int)
+	for key, position := range map[uint64]int{1: 7, 2: 7, 3: 8} {
+		transfer := new(int)
+		*transfer = int(key)
+		transfers[key] = transfer
+		_, loaded := c.LoadOrStore(key, cache.NewElement(transfer, time.Now().Add(time.Minute), nil))
+		require.False(t, loaded)
+		index.insert(key, transfer, position)
+	}
+	rejectTwo := func(transfer *int) bool { return *transfer != 2 }
+
+	key, transfer, matches := index.findAccepted(rejectTwo, 7)
+	require.Equal(t, 1, matches)
+	require.Equal(t, uint64(1), key)
+	require.Same(t, transfers[1], transfer)
+
+	_, _, matches = index.findAccepted(rejectTwo, 7, 8)
+	require.Equal(t, 2, matches)
+	_, _, matches = index.findAccepted(nil, 7)
+	require.Equal(t, 2, matches)
+
+	key, transfer, matches = index.findAccepted(rejectTwo, 9, 8)
+	require.Equal(t, 1, matches)
+	require.Equal(t, uint64(3), key)
+	require.Same(t, transfers[3], transfer)
+
+	_, transfer, matches = index.findAccepted(func(*int) bool { return false }, 7, 8)
+	require.Zero(t, matches)
+	require.Nil(t, transfer)
+	require.Equal(t, 3, index.length(), "a rejected transfer stays indexed")
+}
+
+// A FETCH continuation that carries its payload (RFC 8132 section 2) selects
+// the transfer of that payload from the payload index, among any number of
+// transfers of other payloads under the same matching key.
+func TestBlock2PayloadIndexSelectsTheTransferOfThePayload(t *testing.T) {
+	cc := newTestClient()
+	bw := New(cc, time.Minute, func(error) {}, nil)
+	remote := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5683}
+	block1, err := EncodeBlockOption(SZX1024, 1, false)
+	require.NoError(t, err)
+	fetch := func(token message.Token, query string) *pool.Message {
+		r := cc.AcquireMessage(t.Context())
+		t.Cleanup(func() { cc.ReleaseMessage(r) })
+		r.SetCode(codes.FETCH)
+		r.SetToken(token)
+		require.NoError(t, r.SetPath("/fetch"))
+		if query != "" {
+			r.SetBody(bytes.NewReader([]byte(query)))
+		}
+		r.SetOptionUint32(message.Block2, block1)
+		return r
+	}
+	matchingKey := getRequestMatchingKey(fetch(message.Token{0x01}, ""), remote)
+	const transfers = 64
+	for i := range transfers {
+		msg := cc.AcquireMessage(t.Context())
+		t.Cleanup(func() { cc.ReleaseMessage(msg) })
+		msg.SetCode(codes.Content)
+		msg.SetBody(bytes.NewReader(fetchObserveRepresentation('A')))
+		sending := newSendingMessage(msg)
+		sending.requestCode = codes.FETCH
+		sending.endpoint = remote.String()
+		sending.matchingKey = matchingKey
+		sending.payload = fetchPayloadOf(fetch(message.Token{0x01}, "query"+string(rune('a'+i))))
+		require.True(t, sending.payload.valid)
+		storeIndexedSendingMessage(bw, uint64(100+i), cache.NewElement(sending, time.Now().Add(time.Minute), nil))
+	}
+	require.Equal(t, transfers, bw.block2PayloadTransfers.length())
+
+	const own = uint64(7)
+	resolved, lookup, err := bw.resolveBlock2ExchangeKey(fetch(message.Token{0x02}, "queryc"), remote, own)
+	require.NoError(t, err)
+	require.Equal(t, uint64(102), resolved)
+	require.NotNil(t, lookup)
+
+	// Without its payload the continuation is ambiguous (RFC 7959 section 2.4).
+	_, _, err = bw.resolveBlock2ExchangeKey(fetch(message.Token{0x03}, ""), remote, own)
+	require.Error(t, err)
+
+	// A continuation with a payload no transfer answers is a new request.
+	resolved, lookup, err = bw.resolveBlock2ExchangeKey(fetch(message.Token{0x04}, "other"), remote, own)
+	require.NoError(t, err)
+	require.Equal(t, own, resolved)
+	require.Nil(t, lookup)
+}
+
+// Storing a FETCH notification replaces the transfer of the earlier
+// notification of its observation in the indexes as well.
+func TestStoreFetchNotificationKeepsBlock2IndexesConsistent(t *testing.T) {
+	cc := newTestClient()
+	bw := New(cc, time.Minute, func(error) {}, nil)
+	remote := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5683}
+	token := message.Token{0x01}
+	const exchangeKey, matchingKey = uint64(42), uint64(7)
+	notification := func() *sendingMessage {
+		msg := cc.AcquireMessage(t.Context())
+		t.Cleanup(func() { cc.ReleaseMessage(msg) })
+		msg.SetCode(codes.Content)
+		msg.SetToken(token)
+		msg.SetObserve(2)
+		msg.SetBody(bytes.NewReader(fetchObserveRepresentation('N')))
+		sending := newSendingMessage(msg)
+		sending.requestCode = codes.FETCH
+		sending.endpoint = remote.String()
+		sending.matchingKey = matchingKey
+		sending.observation = true
+		sending.observationToken = string(token)
+		return sending
+	}
+	position := block2Position{matchingKey: matchingKey, observe: true}
+
+	first := notification()
+	require.True(t, bw.storeFetchNotification(exchangeKey, bw.newFetchNotificationElement(exchangeKey, first, time.Now().Add(time.Minute)), false))
+	key, found, matches := bw.block2Transfers.findAccepted(nil, position)
+	require.Equal(t, 1, matches)
+	require.Equal(t, exchangeKey, key)
+	require.Same(t, first, found)
+
+	second := notification()
+	require.True(t, bw.storeFetchNotification(exchangeKey, bw.newFetchNotificationElement(exchangeKey, second, time.Now().Add(time.Minute)), false))
+	_, found, matches = bw.block2Transfers.findAccepted(nil, position)
+	require.Equal(t, 1, matches)
+	require.Same(t, second, found)
+	require.Equal(t, 1, bw.block2Transfers.length())
+	require.Equal(t, 1, bw.block2PayloadTransfers.length())
+
+	// The notification goes under its second key while its own one holds a
+	// request with the same token.
+	bw.deleteSendingMessage(exchangeKey)
+	other := newSendingMessage(cc.AcquireMessage(t.Context()))
+	t.Cleanup(func() { cc.ReleaseMessage(other.Message) })
+	other.trackedRequest = true
+	_, loaded, err := bw.storeSendingMessage(exchangeKey, other, time.Now().Add(time.Minute))
+	require.NoError(t, err)
+	require.False(t, loaded)
+	third := notification()
+	require.True(t, bw.storeFetchNotification(exchangeKey, bw.newFetchNotificationElement(exchangeKey, third, time.Now().Add(time.Minute)), false))
+	key, found, matches = bw.block2Transfers.findAccepted(nil, position)
+	require.Equal(t, 1, matches)
+	require.Equal(t, notificationExchangeKey(exchangeKey), key)
+	require.Same(t, third, found)
+
+	// Expiration unindexes the transfer under whichever key it is stored.
+	bw.CheckExpirations(time.Now().Add(2 * time.Minute))
+	require.Zero(t, bw.block2Transfers.length())
+	require.Zero(t, bw.block2PayloadTransfers.length())
 }

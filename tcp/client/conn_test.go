@@ -1382,3 +1382,49 @@ func TestReleaseMessageIfNotHijackedForwarding(t *testing.T) {
 	require.True(t, sessionMessage.IsHijacked())
 	session.ReleaseMessage(sessionMessage)
 }
+
+func TestOSCOREObservationNotificationCarriesObserverIdentity(t *testing.T) {
+	securityContext, err := oscore.NewContext(oscore.ContextConfig{
+		UnsafeVolatileSenderSequence: true,
+		AcceptReplayStateLoss:        true,
+		MasterSecret:                 []byte("observation notification identity"),
+		SenderID:                     []byte("server"),
+		RecipientID:                  []byte("client"),
+	})
+	require.NoError(t, err)
+	processor, err := oscore.NewProcessor(oscore.ProcessorConfig{Contexts: []*oscore.Context{securityContext}})
+	require.NoError(t, err)
+	cfg := DefaultConfig
+	cfg.OSCORE = processor
+	cc := NewConnWithOpts(coapNet.NewConn(&tcpClientWriteRecorder{}), &cfg)
+	defer func() { require.NoError(t, cc.Close()) }()
+	const token = "\x7a"
+	cc.oscoreObservations[token] = tcpOSCORERequestContext{context: securityContext}
+
+	msg := cc.AcquireMessage(context.Background())
+	defer cc.ReleaseMessage(msg)
+	msg.SetCode(codes.Content)
+	msg.SetToken(message.Token(token))
+	msg.SetObserve(2)
+	ctx := msg.Context()
+	restore := cc.withObservationRequestInfo(msg)
+	info, ok := oscore.RequestInfoFromContext(msg.Context())
+	require.True(t, ok)
+	require.True(t, info.Protected)
+	require.Equal(t, []byte("client"), info.RecipientID)
+	restore()
+	require.Equal(t, ctx, msg.Context())
+
+	msg.Remove(message.Observe)
+	msg.SetCode(codes.NotFound)
+	restore = cc.withObservationRequestInfo(msg)
+	info, ok = oscore.RequestInfoFromContext(msg.Context())
+	require.True(t, ok, "a response that ends the observation gets the identity of the observer")
+	require.Equal(t, []byte("client"), info.RecipientID)
+	restore()
+
+	msg.SetToken(message.Token("\x7b"))
+	cc.withObservationRequestInfo(msg)()
+	_, ok = oscore.RequestInfoFromContext(msg.Context())
+	require.False(t, ok, "a notification without an OSCORE observation is not given an identity")
+}

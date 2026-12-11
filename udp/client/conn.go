@@ -1418,6 +1418,7 @@ func (cc *Conn) writeOuterBlockwise(req *pool.Message) error {
 }
 
 func (cc *Conn) writeBlockwise(req *pool.Message) error {
+	defer cc.withObservationRequestInfo(req)()
 	return cc.blockWise.WriteMessage(req, cc.blockwiseSZX, cc.session.MaxMessageSize(), cc.RemoteAddr(), func(bwReq *pool.Message) error {
 		if bwReq.Options().HasOption(message.Block1) || bwReq.Options().HasOption(message.Block2) {
 			bwReq.SetMessageID(cc.GetMessageID())
