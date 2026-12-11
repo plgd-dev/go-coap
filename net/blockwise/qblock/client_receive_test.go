@@ -146,6 +146,39 @@ func TestQBlock2FetchRecoveryPreservesSelectorBody(t *testing.T) {
 	require.Equal(t, []byte("selector"), body)
 }
 
+func TestBlockRequestRefusedKeepsLiveObservation(t *testing.T) {
+	client := newTestClient()
+	engine := New(client, nil)
+	defer engine.CloseQBlockTransfers()
+	request := client.AcquireMessage(context.Background())
+	defer client.ReleaseMessage(request)
+	request.SetCode(codes.GET)
+	request.SetToken([]byte("observe"))
+	request.SetObserve(0)
+	assembly, err := NewAssembly(SZX16, 32, q1DefaultMaxBodySize, q1MaxTrackedBlocks)
+	require.NoError(t, err)
+	receiver := q2BodyReceiver[*testClient]{b: engine, req: request, assembly: assembly}
+
+	for _, code := range []codes.Code{
+		codes.BadRequest,
+		codes.RequestEntityIncomplete,
+		codes.RequestEntityTooLarge,
+		codes.ServiceUnavailable,
+	} {
+		response := pool.NewMessage(context.Background())
+		response.SetCode(code)
+		response.SetToken([]byte("continue"))
+		require.True(t, receiver.blockRequestRefused(response))
+		client.ReleaseMessage(response)
+	}
+
+	response := pool.NewMessage(context.Background())
+	response.SetCode(codes.BadRequest)
+	response.SetToken(request.Token())
+	require.False(t, receiver.blockRequestRefused(response))
+	client.ReleaseMessage(response)
+}
+
 func TestCopyRequestBodyErrorsAndEmptyBody(t *testing.T) {
 	seekErr := errors.New("seek failed")
 	readErr := errors.New("read failed")

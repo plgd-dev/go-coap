@@ -648,19 +648,68 @@ func (b *Engine[C]) ReceiveQBlock2(req *pool.Message, szx SZX, exchange Exchange
 			}
 			continue
 		}
-		if !response.HasOption(message.QBlock2) {
-			return s.unblocked(response)
+		if done, result, err := s.handleResponse(response); done {
+			return result, err
 		}
-		complete, err := s.accept(response)
-		if err != nil {
-			b.cc.ReleaseMessage(response)
-			return nil, err
-		}
-		if complete {
-			return s.finish(response)
-		}
-		b.cc.ReleaseMessage(response)
 	}
+}
+
+// handleResponse consumes one received response, taking ownership of it. It
+// reports done when the transfer ended with the returned message or error.
+func (s *q2BodyReceiver[C]) handleResponse(response *pool.Message) (bool, *pool.Message, error) {
+	if !response.HasOption(message.QBlock2) {
+		return s.handleUnblockedResponse(response)
+	}
+	complete, err := s.accept(response)
+	if err != nil {
+		s.b.cc.ReleaseMessage(response)
+		return true, nil, err
+	}
+	if complete {
+		result, err := s.finish(response)
+		return true, result, err
+	}
+	s.b.cc.ReleaseMessage(response)
+	return false, nil, nil
+}
+
+// handleUnblockedResponse consumes a response without a Q-Block2 option. A
+// refused request for further blocks ends only a non-Observe transfer.
+func (s *q2BodyReceiver[C]) handleUnblockedResponse(response *pool.Message) (bool, *pool.Message, error) {
+	if !s.blockRequestRefused(response) {
+		result, err := s.unblocked(response)
+		return true, result, err
+	}
+	s.b.cc.ReleaseMessage(response)
+	if !s.observes() {
+		return true, nil, ErrQBlockIncomplete
+	}
+	return false, nil, nil
+}
+
+// blockRequestRefused reports whether an unblocked response only refuses a
+// request for further blocks of a body in progress (RFC 9177, Section 4.4):
+// the server replaced, released or cannot serve that body now. It is not the
+// response to the original request. An Observe receiver keeps receiving newer
+// notifications; any other request fails as incomplete, because the original
+// request may already have been executed.
+func (s *q2BodyReceiver[C]) blockRequestRefused(response *pool.Message) bool {
+	if s.assembly == nil || s.terminal || bytes.Equal(response.Token(), s.req.Token()) {
+		return false
+	}
+	switch response.Code() {
+	case codes.BadRequest,
+		codes.RequestEntityIncomplete,
+		codes.RequestEntityTooLarge,
+		codes.ServiceUnavailable:
+		return true
+	}
+	return false
+}
+
+func (s *q2BodyReceiver[C]) observes() bool {
+	observe, err := s.req.Observe()
+	return err == nil && observe == 0
 }
 
 func (s *q2BodyReceiver[C]) unblocked(response *pool.Message) (*pool.Message, error) {

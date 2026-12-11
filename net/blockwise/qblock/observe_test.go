@@ -218,6 +218,114 @@ func TestQBlockObserveTerminalNotificationDuringPartialBody(t *testing.T) {
 	require.Equal(t, transfersBefore, qRetainedTransfers.Load())
 }
 
+func TestQBlockObserveRefusedBlockRequestKeepsObservation(t *testing.T) {
+	for _, code := range []codes.Code{
+		codes.BadRequest, codes.RequestEntityIncomplete, codes.RequestEntityTooLarge, codes.ServiceUnavailable,
+	} {
+		t.Run(code.String(), func(t *testing.T) {
+			bytesBefore, transfersBefore := qRetainedBytes.Load(), qRetainedTransfers.Load()
+			cc := &qTestTransport{testClient: newTestClient(), jobs: make(map[string]qBlockTestJob)}
+			b := New(cc, nil)
+			defer b.CloseQBlockTransfers()
+			req := pool.NewMessage(context.Background())
+			req.SetCode(codes.GET)
+			req.SetToken([]byte("observe"))
+			req.SetType(message.NonConfirmable)
+			req.SetObserve(0)
+			// The server refuses a request for blocks of the old body after a
+			// shorter notification has replaced it.
+			refused := pool.NewMessage(context.Background())
+			refused.SetCode(code)
+			refused.SetToken([]byte("recovery"))
+			refused.SetType(message.NonConfirmable)
+			oldSequence, newSequence := uint32(10), uint32(11)
+			exchange := &qObserveExchange{messages: []*pool.Message{
+				qObservePayload(t, SZX16, 0, 32, 2, &newSequence),
+				refused,
+				qObservePayload(t, SZX16, 1, 32, 2, &newSequence),
+			}}
+
+			response, err := b.ReceiveQBlock2(req, SZX16, exchange,
+				qObservePayload(t, SZX16, 0, 48, 1, &oldSequence))
+			require.NoError(t, err)
+			defer cc.ReleaseMessage(response)
+			require.Equal(t, codes.Content, response.Code(), "a refused block request is not a notification")
+			body, err := response.ReadBody()
+			require.NoError(t, err)
+			require.Equal(t, bytes.Repeat([]byte{2}, 32), body)
+			sequence, err := response.Observe()
+			require.NoError(t, err)
+			require.Equal(t, newSequence, sequence)
+			require.Equal(t, bytesBefore, qRetainedBytes.Load())
+			require.Equal(t, transfersBefore, qRetainedTransfers.Load())
+		})
+	}
+}
+
+func TestQBlockRefusedBlockRequestEndsNonObserveTransfer(t *testing.T) {
+	bytesBefore, transfersBefore := qRetainedBytes.Load(), qRetainedTransfers.Load()
+	cc := &qTestTransport{testClient: newTestClient(), jobs: make(map[string]qBlockTestJob)}
+	b := New(cc, nil)
+	defer b.CloseQBlockTransfers()
+	req := pool.NewMessage(context.Background())
+	req.SetCode(codes.POST)
+	req.SetToken([]byte("observe"))
+	req.SetType(message.NonConfirmable)
+	refused := pool.NewMessage(context.Background())
+	refused.SetCode(codes.BadRequest)
+	refused.SetToken([]byte("recovery"))
+	refused.SetType(message.NonConfirmable)
+	initial := qObservePayload(t, SZX16, 0, 48, 1, nil)
+	initial.SetToken(req.Token())
+
+	response, err := b.ReceiveQBlock2(req, SZX16, &qObserveExchange{messages: []*pool.Message{refused}}, initial)
+	require.ErrorIs(t, err, ErrQBlockIncomplete,
+		"a refused block request must not be reported as the response to a request that was executed")
+	require.Nil(t, response)
+	require.Equal(t, bytesBefore, qRetainedBytes.Load())
+	require.Equal(t, transfersBefore, qRetainedTransfers.Load())
+}
+
+func TestQBlockRefusedBlockRequestStillEndsObservation(t *testing.T) {
+	sequence := uint32(10)
+	tests := []struct {
+		name     string
+		token    string
+		sequence *uint32
+	}{
+		{name: "registration token", token: "observe", sequence: &sequence},
+		{name: "terminal body", token: "recovery"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			bytesBefore, transfersBefore := qRetainedBytes.Load(), qRetainedTransfers.Load()
+			cc := &qTestTransport{testClient: newTestClient(), jobs: make(map[string]qBlockTestJob)}
+			b := New(cc, nil)
+			defer b.CloseQBlockTransfers()
+			req := pool.NewMessage(context.Background())
+			req.SetCode(codes.GET)
+			req.SetToken([]byte("observe"))
+			req.SetType(message.NonConfirmable)
+			req.SetObserve(0)
+			refused := pool.NewMessage(context.Background())
+			refused.SetCode(codes.BadRequest)
+			refused.SetToken([]byte(test.token))
+			refused.SetType(message.NonConfirmable)
+			initial := qObservePayload(t, SZX16, 0, 48, 1, test.sequence)
+			initial.SetToken(req.Token())
+
+			response, err := b.ReceiveQBlock2(req, SZX16, &qObserveExchange{messages: []*pool.Message{refused}}, initial)
+			require.NoError(t, err)
+			defer cc.ReleaseMessage(response)
+			require.Equal(t, codes.BadRequest, response.Code())
+			require.Equal(t, message.Token("observe"), response.Token())
+			require.False(t, response.HasOption(message.Observe))
+			require.Equal(t, bytesBefore, qRetainedBytes.Load())
+			require.Equal(t, transfersBefore, qRetainedTransfers.Load())
+		})
+	}
+}
+
 func TestQBlockObserveZeroMaxAgeAllowsMultiblockBody(t *testing.T) {
 	bytesBefore, transfersBefore := qRetainedBytes.Load(), qRetainedTransfers.Load()
 	cc := &qTestTransport{testClient: newTestClient(), jobs: make(map[string]qBlockTestJob)}
