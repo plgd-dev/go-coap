@@ -61,7 +61,7 @@ func TestDeliveredResponseCanBeReusedBeforeHandlerReturns(t *testing.T) {
 		maxSZX:         SZX1024,
 		maxMessageSize: 65535,
 		remoteAddr:     &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5683},
-		exchangeKey:    1,
+		exchangeKey:    blockwiseKey{1},
 		identity:       blockProtectionIdentityFor(response),
 		next: func(_ *responsewriter.ResponseWriter[*testClient], delivered *pool.Message) {
 			// A receiving application may immediately release and reuse its response.
@@ -122,18 +122,19 @@ func TestGetSentRequestReturnsOwnedCopies(t *testing.T) {
 	sending.trackedRequest = true
 	sending.peerEndpoint = remote.String()
 	entry := cache.NewElement(sending, time.Now().Add(time.Minute), nil)
-	_, loaded := bw.sendingMessagesCache.LoadOrStore(token.Hash(), entry)
+	key := tokenExchangeKey(token)
+	_, loaded := bw.sendingMessagesCache.LoadOrStore(key, entry)
 	require.False(t, loaded)
 	defer func() {
-		bw.sendingMessagesCache.Delete(token.Hash())
+		bw.sendingMessagesCache.Delete(key)
 		cc.ReleaseMessage(request)
 	}()
 
-	firstCopy := bw.getSentRequest(token.Hash(), token, remote)
+	firstCopy := bw.getSentRequest(key, token, remote)
 	require.NotNil(t, firstCopy)
 	require.NotSame(t, request, firstCopy)
 	cc.ReleaseMessage(firstCopy)
-	secondCopy := bw.getSentRequest(token.Hash(), token, remote)
+	secondCopy := bw.getSentRequest(key, token, remote)
 	require.NotNil(t, secondCopy)
 	require.NotSame(t, request, secondCopy)
 	cc.ReleaseMessage(secondCopy)
@@ -189,7 +190,7 @@ func TestDoRemovesSendingCacheEntryOnEveryReturnPath(t *testing.T) {
 				require.NotNil(t, response)
 				cc.ReleaseMessage(response)
 			}
-			require.Nil(t, bw.sendingMessagesCache.Load(token.Hash()),
+			require.Nil(t, bw.sendingMessagesCache.Load(tokenExchangeKey(token)),
 				"Do must remove its tracked request after returning")
 		})
 	}
@@ -204,7 +205,8 @@ func TestHandleWithResultDoesNotMatchRemovedTransfer(t *testing.T) {
 	request.SetToken(token)
 	request.SetBody(bytes.NewReader([]byte("retained request")))
 	entry := cache.NewElement(newSendingMessage(request), time.Now().Add(time.Minute), nil)
-	_, loaded := bw.sendingMessagesCache.LoadOrStore(token.Hash(), entry)
+	key := tokenExchangeKey(token)
+	_, loaded := bw.sendingMessagesCache.LoadOrStore(key, entry)
 	require.False(t, loaded)
 	defer cc.ReleaseMessage(request)
 
@@ -217,7 +219,7 @@ func TestHandleWithResultDoesNotMatchRemovedTransfer(t *testing.T) {
 	block, err := EncodeBlockOption(SZX16, 0, false)
 	require.NoError(t, err)
 	response.SetOptionUint32(message.Block2, block)
-	bw.sendingMessagesCache.Delete(token.Hash())
+	bw.sendingMessagesCache.Delete(key)
 	writer := responsewriter.New(cc.AcquireMessage(context.Background()), cc)
 	defer cc.ReleaseMessage(writer.Message())
 	nextCalled := false

@@ -26,7 +26,7 @@ func newLimitedSendingBlockWise(t *testing.T, maxEntries int) *BlockWise[*testCl
 }
 
 // fillSendingMessagesCache stores a transfer under each of keys.
-func fillSendingMessagesCache(t *testing.T, bw *BlockWise[*testClient], keys ...uint64) {
+func fillSendingMessagesCache(t *testing.T, bw *BlockWise[*testClient], keys ...blockwiseKey) {
 	t.Helper()
 	for _, key := range keys {
 		msg := bw.cc.AcquireMessage(t.Context())
@@ -39,7 +39,7 @@ func fillSendingMessagesCache(t *testing.T, bw *BlockWise[*testClient], keys ...
 
 func TestSendingReservationsBoundStores(t *testing.T) {
 	bw := newLimitedSendingBlockWise(t, 3)
-	fillSendingMessagesCache(t, bw, 1)
+	fillSendingMessagesCache(t, bw, testKey(1))
 
 	releaseFirst, ok := bw.reserveSendingTransfer()
 	require.True(t, ok)
@@ -51,11 +51,11 @@ func TestSendingReservationsBoundStores(t *testing.T) {
 	// A store without a reservation does not take a reserved entry.
 	msg := bw.cc.AcquireMessage(t.Context())
 	defer bw.cc.ReleaseMessage(msg)
-	_, _, err := bw.storeSendingMessage(2, newSendingMessage(msg), time.Now().Add(time.Minute))
+	_, _, err := bw.storeSendingMessage(testKey(2), newSendingMessage(msg), time.Now().Add(time.Minute))
 	require.ErrorIs(t, err, ErrSendingMessagesCacheFull)
 
 	releaseFirst()
-	fillSendingMessagesCache(t, bw, 2)
+	fillSendingMessagesCache(t, bw, testKey(2))
 	releaseSecond()
 	require.Equal(t, 2, bw.sendingMessagesCache.Length())
 	releaseThird, ok := bw.reserveSendingTransfer()
@@ -68,28 +68,28 @@ func TestSendingReservationsBoundStores(t *testing.T) {
 func TestSendingMessagesCacheReclaimsExpiredEntries(t *testing.T) {
 	bw := newLimitedSendingBlockWise(t, 1)
 	msg := bw.cc.AcquireMessage(t.Context())
-	_, _, err := bw.storeSendingMessage(1, newSendingMessage(msg), time.Now().Add(-time.Second))
+	_, _, err := bw.storeSendingMessage(testKey(1), newSendingMessage(msg), time.Now().Add(-time.Second))
 	require.NoError(t, err)
 
 	// The expired transfer is reclaimed by the store that finds the cache full.
-	fillSendingMessagesCache(t, bw, 2)
-	require.Nil(t, bw.sendingMessagesCache.Load(1))
+	fillSendingMessagesCache(t, bw, testKey(2))
+	require.Nil(t, bw.sendingMessagesCache.Load(testKey(1)))
 
 	// A later full store does not scan the cache again right away.
 	bw.sendingReclaimedAt.Store(time.Now().Add(time.Hour).UnixNano())
-	expired := bw.sendingMessagesCache.Load(2)
+	expired := bw.sendingMessagesCache.Load(testKey(2))
 	expired.ValidUntil.Store(time.Now().Add(-time.Second))
 	msg = bw.cc.AcquireMessage(t.Context())
 	defer bw.cc.ReleaseMessage(msg)
-	_, _, err = bw.storeSendingMessage(3, newSendingMessage(msg), time.Now().Add(time.Minute))
+	_, _, err = bw.storeSendingMessage(testKey(3), newSendingMessage(msg), time.Now().Add(time.Minute))
 	require.ErrorIs(t, err, ErrSendingMessagesCacheFull)
 	bw.sendingReclaimedAt.Store(time.Now().Add(-time.Hour).UnixNano())
-	fillSendingMessagesCache(t, bw, 3)
+	fillSendingMessagesCache(t, bw, testKey(3))
 }
 
 func TestDoIsNotLimitedBySendingMessagesCache(t *testing.T) {
 	bw := newLimitedSendingBlockWise(t, 1)
-	fillSendingMessagesCache(t, bw, 1)
+	fillSendingMessagesCache(t, bw, testKey(1))
 
 	req := bw.cc.AcquireMessage(t.Context())
 	defer bw.cc.ReleaseMessage(req)
@@ -107,7 +107,7 @@ func TestDoIsNotLimitedBySendingMessagesCache(t *testing.T) {
 
 func TestNotificationRetrievalIsLimitedBySendingMessagesCache(t *testing.T) {
 	bw := newLimitedSendingBlockWise(t, 1)
-	fillSendingMessagesCache(t, bw, 1)
+	fillSendingMessagesCache(t, bw, testKey(1))
 
 	sent := bw.cc.AcquireMessage(t.Context())
 	defer bw.cc.ReleaseMessage(sent)
@@ -120,7 +120,7 @@ func TestNotificationRetrievalIsLimitedBySendingMessagesCache(t *testing.T) {
 
 func TestWriteMessageFailsWhenSendingMessagesCacheIsFull(t *testing.T) {
 	bw := newLimitedSendingBlockWise(t, 1)
-	fillSendingMessagesCache(t, bw, 1)
+	fillSendingMessagesCache(t, bw, testKey(1))
 
 	msg := bw.cc.AcquireMessage(t.Context())
 	defer bw.cc.ReleaseMessage(msg)
@@ -146,7 +146,7 @@ func TestWriteMessageFailsWhenSendingMessagesCacheIsFull(t *testing.T) {
 
 func TestFetchNotificationReplacesItsTransferWhenSendingMessagesCacheIsFull(t *testing.T) {
 	bw := newLimitedSendingBlockWise(t, 1)
-	const key = uint64(42)
+	key := testKey(42)
 	newElement := func(token string) *cache.Element[*sendingMessage] {
 		msg := bw.cc.AcquireMessage(t.Context())
 		t.Cleanup(func() { bw.cc.ReleaseMessage(msg) })
@@ -187,15 +187,15 @@ func TestFullSendingMessagesCacheReplacesExpiredEntryUnderKey(t *testing.T) {
 	defer release()
 	// A reserved store takes the entry; then it expires.
 	msg := bw.cc.AcquireMessage(t.Context())
-	_, _, err := bw.storeSendingMessageLimited(1, newSendingMessage(msg), time.Now().Add(-time.Second), false)
+	_, _, err := bw.storeSendingMessageLimited(testKey(1), newSendingMessage(msg), time.Now().Add(-time.Second), false)
 	require.NoError(t, err)
 	bw.sendingReclaimedAt.Store(time.Now().Add(time.Hour).UnixNano())
 
 	// Every entry is reserved, but the expired one under the key is replaced.
-	fillSendingMessagesCache(t, bw, 1)
+	fillSendingMessagesCache(t, bw, testKey(1))
 	msg = bw.cc.AcquireMessage(t.Context())
 	defer bw.cc.ReleaseMessage(msg)
-	_, _, err = bw.storeSendingMessage(2, newSendingMessage(msg), time.Now().Add(time.Minute))
+	_, _, err = bw.storeSendingMessage(testKey(2), newSendingMessage(msg), time.Now().Add(time.Minute))
 	require.ErrorIs(t, err, ErrSendingMessagesCacheFull)
 }
 
@@ -211,7 +211,7 @@ func TestDoRequestsDoNotCountAgainstSendingMessagesCacheLimit(t *testing.T) {
 		release, ok := bw.reserveSendingTransfer()
 		require.True(t, ok)
 		release()
-		fillSendingMessagesCache(t, bw, 2)
+		fillSendingMessagesCache(t, bw, testKey(2))
 		resp := bw.cc.AcquireMessage(t.Context())
 		resp.SetCode(codes.Content)
 		resp.SetToken(message.Token{0x01})
@@ -223,7 +223,7 @@ func TestDoRequestsDoNotCountAgainstSendingMessagesCacheLimit(t *testing.T) {
 
 func TestFetchNotificationWithoutTransferFailsWhenSendingMessagesCacheIsFull(t *testing.T) {
 	bw := newLimitedSendingBlockWise(t, 1)
-	fillSendingMessagesCache(t, bw, 1)
+	fillSendingMessagesCache(t, bw, testKey(1))
 	token := message.Token{0x09}
 	send := func(size int64) error {
 		msg := bw.cc.AcquireMessage(t.Context())
@@ -235,7 +235,7 @@ func TestFetchNotificationWithoutTransferFailsWhenSendingMessagesCacheIsFull(t *
 		defer bw.cc.ReleaseMessage(w.Message())
 		block, err := EncodeBlockOption(SZX16, 0, true)
 		require.NoError(t, err)
-		_, err = bw.startSendingTransfer(w, SZX16, 1024, block, token.Hash(), sendingMatch{code: codes.FETCH, endpoint: testSendingEndpoint})
+		_, err = bw.startSendingTransfer(w, SZX16, 1024, block, tokenExchangeKey(token), sendingMatch{code: codes.FETCH, endpoint: testSendingEndpoint})
 		return err
 	}
 	// The observation has no transfer to replace, and its blocks could not
@@ -248,7 +248,7 @@ func TestFetchNotificationWithoutTransferFailsWhenSendingMessagesCacheIsFull(t *
 
 func TestFetchNotificationKeepsObservationTransfersWhenSendingMessagesCacheIsFull(t *testing.T) {
 	bw := newLimitedSendingBlockWise(t, 1)
-	newElement := func(key uint64) *cache.Element[*sendingMessage] {
+	newElement := func(key blockwiseKey) *cache.Element[*sendingMessage] {
 		msg := bw.cc.AcquireMessage(t.Context())
 		t.Cleanup(func() { bw.cc.ReleaseMessage(msg) })
 		sending := newSendingMessage(msg)
@@ -263,7 +263,7 @@ func TestFetchNotificationKeepsObservationTransfersWhenSendingMessagesCacheIsFul
 	release, ok := bw.reserveSendingTransfer()
 	require.True(t, ok)
 	defer release()
-	const oldKey, key = uint64(7), uint64(42)
+	oldKey, key := testKey(7), testKey(42)
 	old := newElement(oldKey)
 	stored, err := bw.storeFetchNotificationFor(oldKey, old, sendingMatch{reserved: true})
 	require.NoError(t, err)
@@ -280,7 +280,7 @@ func TestFetchNotificationKeepsObservationTransfersWhenSendingMessagesCacheIsFul
 
 func TestRefusedLastBlock1BlockKeepsTransferOnce(t *testing.T) {
 	bw := newLimitedSendingBlockWise(t, 1)
-	fillSendingMessagesCache(t, bw, 1)
+	fillSendingMessagesCache(t, bw, testKey(1))
 	token := message.Token("upload")
 	send := func(num int64, more bool, body []byte) codes.Code {
 		req := bw.cc.AcquireMessage(t.Context())
@@ -299,7 +299,7 @@ func TestRefusedLastBlock1BlockKeepsTransferOnce(t *testing.T) {
 		return w.Message().Code()
 	}
 	require.Equal(t, codes.Continue, send(0, true, make([]byte, SZX16.Size())))
-	element := bw.receivingMessagesCache.Load(token.Hash())
+	element := bw.receivingMessagesCache.Load(tokenExchangeKey(token))
 	require.NotNil(t, element)
 
 	// The transfer would expire soon; the refusal of its last block keeps it
@@ -308,7 +308,7 @@ func TestRefusedLastBlock1BlockKeepsTransferOnce(t *testing.T) {
 	element.ValidUntil.Store(soon)
 	require.Equal(t, codes.ServiceUnavailable, send(1, false, []byte("q")))
 	require.True(t, element.ValidUntil.Load().After(time.Now().Add(30*time.Second)))
-	require.Same(t, element, bw.receivingMessagesCache.Load(token.Hash()))
+	require.Same(t, element, bw.receivingMessagesCache.Load(tokenExchangeKey(token)))
 
 	// It does so only once.
 	element.ValidUntil.Store(soon)
@@ -318,7 +318,7 @@ func TestRefusedLastBlock1BlockKeepsTransferOnce(t *testing.T) {
 
 func TestWriteMessageRequestsAreNotLimitedBySendingMessagesCache(t *testing.T) {
 	bw := newLimitedSendingBlockWise(t, 1)
-	fillSendingMessagesCache(t, bw, 1)
+	fillSendingMessagesCache(t, bw, testKey(1))
 
 	req := bw.cc.AcquireMessage(t.Context())
 	defer bw.cc.ReleaseMessage(req)
@@ -335,7 +335,7 @@ func TestWriteMessageRequestsAreNotLimitedBySendingMessagesCache(t *testing.T) {
 	require.False(t, ok, "the request does not free an entry for the peer either")
 
 	// It is no longer counted once it is removed.
-	bw.deleteSendingMessage(message.Token{0x02}.Hash())
+	bw.deleteSendingMessage(tokenExchangeKey(message.Token{0x02}))
 	require.Zero(t, bw.sendingTracked.Load())
 }
 
@@ -347,7 +347,7 @@ func TestDoRequestIsUncountedWhenItExpires(t *testing.T) {
 	req.SetToken(message.Token{0x01})
 	resp, err := bw.Do(req, SZX16, 1024, nil, func(*pool.Message) (*pool.Message, error) {
 		require.Equal(t, int64(1), bw.sendingTracked.Load())
-		bw.sendingMessagesCache.Load(message.Token{0x01}.Hash()).ValidUntil.Store(time.Now().Add(-time.Second))
+		bw.sendingMessagesCache.Load(tokenExchangeKey(message.Token{0x01})).ValidUntil.Store(time.Now().Add(-time.Second))
 		bw.CheckExpirations(time.Now())
 		require.Zero(t, bw.sendingTracked.Load())
 		resp := bw.cc.AcquireMessage(t.Context())
@@ -362,7 +362,7 @@ func TestDoRequestIsUncountedWhenItExpires(t *testing.T) {
 func TestLocalRequestIsUncountedWhenItsKeyIsTaken(t *testing.T) {
 	bw := newLimitedSendingBlockWise(t, 2)
 	token := message.Token{0x03}
-	fillSendingMessagesCache(t, bw, token.Hash())
+	fillSendingMessagesCache(t, bw, tokenExchangeKey(token))
 
 	req := bw.cc.AcquireMessage(t.Context())
 	defer bw.cc.ReleaseMessage(req)
@@ -391,7 +391,7 @@ func TestFetchNotificationTakesNoEntryAnotherStoreCountsOn(t *testing.T) {
 		sending.endpoint = testSendingEndpoint
 		sending.observation = true
 		sending.observationToken = "a"
-		const notificationKey, transferKey = uint64(42), uint64(7)
+		notificationKey, transferKey := testKey(42), testKey(7)
 		element := bw.newFetchNotificationElement(notificationKey, sending, time.Now().Add(time.Minute))
 		other := bw.cc.AcquireMessage(t.Context())
 		other.SetCode(codes.Content)
@@ -421,7 +421,7 @@ func TestFetchNotificationTakesNoEntryAnotherStoreCountsOn(t *testing.T) {
 
 func TestFinalFetchResponseKeepsObservationWhenSendingMessagesCacheIsFull(t *testing.T) {
 	bw := newLimitedSendingBlockWise(t, 1)
-	fillSendingMessagesCache(t, bw, 1)
+	fillSendingMessagesCache(t, bw, testKey(1))
 	remote := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 3), Port: 5683}
 	token := message.Token{0x05}
 	observation := newFetchObservation(remote.String(), token, blockProtectionIdentity{})
@@ -454,7 +454,7 @@ func TestFinalFetchResponseKeepsObservationWhenSendingMessagesCacheIsFull(t *tes
 
 	// With a free entry, the final response is stored against a reservation
 	// taken before the registration is forgotten.
-	bw.deleteSendingMessage(1)
+	bw.deleteSendingMessage(testKey(1))
 	msg.SetBody(bytes.NewReader(make([]byte, 2*SZX16.Size())))
 	written := false
 	require.NoError(t, bw.WriteMessage(msg, SZX16, 1024, remote, func(m *pool.Message) error {
@@ -471,7 +471,7 @@ func TestFinalFetchResponseKeepsObservationWhenSendingMessagesCacheIsFull(t *tes
 
 func TestFetchNotificationDoesNotInheritReservationOfItsRegistration(t *testing.T) {
 	bw := newLimitedSendingBlockWise(t, 1)
-	fillSendingMessagesCache(t, bw, 1)
+	fillSendingMessagesCache(t, bw, testKey(1))
 	remote := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 4), Port: 5683}
 	token := message.Token{0x06}
 	observation := newFetchObservation(remote.String(), token, blockProtectionIdentity{})
@@ -528,10 +528,10 @@ func TestFinalFetchResponseReplacesTransferOfItsObservationWhenSendingMessagesCa
 }
 
 func TestFetchNotificationSkipsKeyOfAnotherTransferWhenSendingMessagesCacheIsFull(t *testing.T) {
-	const key = uint64(42)
+	key := testKey(42)
 	for _, tc := range []struct {
 		name     string
-		occupied uint64
+		occupied blockwiseKey
 	}{
 		{name: "first key holds another transfer", occupied: key},
 		{name: "second key holds another transfer", occupied: notificationExchangeKey(key)},
@@ -558,7 +558,7 @@ func TestFetchNotificationSkipsKeyOfAnotherTransferWhenSendingMessagesCacheIsFul
 }
 
 func TestFetchNotificationTakesKeysInStoreOrderWhenSendingMessagesCacheIsFull(t *testing.T) {
-	const key = uint64(42)
+	key := testKey(42)
 	newElement := func(bw *BlockWise[*testClient], token string) *cache.Element[*sendingMessage] {
 		msg := bw.cc.AcquireMessage(t.Context())
 		t.Cleanup(func() { bw.cc.ReleaseMessage(msg) })
@@ -572,7 +572,7 @@ func TestFetchNotificationTakesKeysInStoreOrderWhenSendingMessagesCacheIsFull(t 
 	for _, tc := range []struct {
 		name string
 		// occupied is the key that holds the only entry.
-		occupied uint64
+		occupied blockwiseKey
 		// sameObservation makes it a transfer of the observation of the
 		// notification; otherwise it is an expired transfer of another one.
 		sameObservation bool
@@ -652,8 +652,8 @@ func TestSeparateResponseOfHandlerIsStoredAgainstItsReservation(t *testing.T) {
 		// The reservation covers one transfer only: once that one is gone
 		// and another transfer holds the only entry, a second separate
 		// response is refused.
-		bw.deleteSendingMessage(token.Hash())
-		fillSendingMessagesCache(t, bw, 1)
+		bw.deleteSendingMessage(tokenExchangeKey(token))
+		fillSendingMessagesCache(t, bw, testKey(1))
 		secondErr = writeSeparate(token)
 		// A response with another token is not covered.
 		otherErr = writeSeparate(message.Token{0x09})
@@ -674,7 +674,7 @@ func TestSeparateResponseOfHandlerIsStoredAgainstItsReservation(t *testing.T) {
 
 func TestFetchNotificationReservesWhenTheTransferItReplacesIsRemoved(t *testing.T) {
 	bw := newLimitedSendingBlockWise(t, 1)
-	const key = uint64(42)
+	key := testKey(42)
 	newElement := func() *cache.Element[*sendingMessage] {
 		msg := bw.cc.AcquireMessage(t.Context())
 		t.Cleanup(func() { bw.cc.ReleaseMessage(msg) })
@@ -694,7 +694,7 @@ func TestFetchNotificationReservesWhenTheTransferItReplacesIsRemoved(t *testing.
 	// another transfer takes the entry it held.
 	afterFetchNotificationReservation = func() {
 		bw.deleteSendingMessage(key)
-		fillSendingMessagesCache(t, bw, 7)
+		fillSendingMessagesCache(t, bw, testKey(7))
 	}
 	t.Cleanup(func() { afterFetchNotificationReservation = nil })
 	stored, err = bw.storeFetchNotificationFor(key, newElement(), sendingMatch{supersedesObservation: true})
@@ -737,13 +737,13 @@ func TestSeparateResponseKeepsTheReservationItTookUntilItIsStored(t *testing.T) 
 
 func TestSendingStoreLimitIsRecomputedAfterReclaim(t *testing.T) {
 	bw := newLimitedSendingBlockWise(t, 1)
-	fillSendingMessagesCache(t, bw, 1)
+	fillSendingMessagesCache(t, bw, testKey(1))
 	// An expired local request, which the limit excludes.
 	msg := bw.cc.AcquireMessage(t.Context())
 	defer bw.cc.ReleaseMessage(msg)
 	local := newSendingMessage(msg)
 	local.local = true
-	_, _, err := bw.storeSendingMessageLimited(2, local, time.Now().Add(-time.Second), false)
+	_, _, err := bw.storeSendingMessageLimited(testKey(2), local, time.Now().Add(-time.Second), false)
 	require.NoError(t, err)
 	require.Equal(t, int64(1), bw.sendingTracked.Load())
 	bw.sendingReclaimedAt.Store(time.Now().Add(-time.Hour).UnixNano())
@@ -751,7 +751,7 @@ func TestSendingStoreLimitIsRecomputedAfterReclaim(t *testing.T) {
 	// The scan removes the local request, so no entry is free.
 	other := bw.cc.AcquireMessage(t.Context())
 	defer bw.cc.ReleaseMessage(other)
-	_, _, err = bw.storeSendingMessage(3, newSendingMessage(other), time.Now().Add(time.Minute))
+	_, _, err = bw.storeSendingMessage(testKey(3), newSendingMessage(other), time.Now().Add(time.Minute))
 	require.ErrorIs(t, err, ErrSendingMessagesCacheFull)
 	require.Equal(t, 1, bw.sendingMessagesCache.Length())
 	require.Zero(t, bw.sendingTracked.Load())
@@ -773,7 +773,7 @@ func TestRefusedNotificationInOneBlockSupersedesTransfersOfItsObservation(t *tes
 	}
 	// The response to the registration takes the only entry under a key of
 	// its request.
-	const requestKey = uint64(77)
+	requestKey := testKey(77)
 	old := bw.newFetchNotificationElement(requestKey, newSending(), time.Now().Add(time.Minute))
 	stored, err := bw.storeFetchNotificationFor(requestKey, old, sendingMatch{reserved: true})
 	require.NoError(t, err)
@@ -781,7 +781,7 @@ func TestRefusedNotificationInOneBlockSupersedesTransfersOfItsObservation(t *tes
 
 	// A notification in one block needs a new entry under its keys and gets
 	// none, but it is sent whole: it supersedes the older transfer.
-	require.NoError(t, bw.storeNotificationTransfer(token.Hash(), newSending(), time.Now().Add(time.Minute), sendingMatch{supersedesObservation: true}, false))
+	require.NoError(t, bw.storeNotificationTransfer(tokenExchangeKey(token), newSending(), time.Now().Add(time.Minute), sendingMatch{supersedesObservation: true}, false))
 	require.True(t, old.Data().superseded.Load())
 	require.Nil(t, bw.sendingMessagesCache.Load(requestKey))
 }
@@ -814,8 +814,8 @@ func TestFinalFetchResponseReservesWhenTheTransferItReplacesIsRemoved(t *testing
 	// Before it is stored, that transfer completes and another transfer takes
 	// the entry it held: the final response is not stored without one.
 	afterFetchNotificationReservation = func() {
-		bw.deleteSendingMessage(token.Hash())
-		fillSendingMessagesCache(t, bw, 7)
+		bw.deleteSendingMessage(tokenExchangeKey(token))
+		fillSendingMessagesCache(t, bw, testKey(7))
 	}
 	t.Cleanup(func() { afterFetchNotificationReservation = nil })
 	require.ErrorIs(t, write(false), ErrSendingMessagesCacheFull)
@@ -898,7 +898,7 @@ func TestFetchNotificationReplacedUnderItsSecondKeyIsContinuedWithItsToken(t *te
 	// The key of the token is free again, but no entry is: the next
 	// notification replaces the first under the second key.
 	bw.deleteSendingMessage(tokenKey)
-	fillSendingMessagesCache(t, bw, 99)
+	fillSendingMessagesCache(t, bw, testKey(99))
 	notification := bytes.Repeat([]byte{'M'}, 40)
 	notify(notification)
 	require.Nil(t, bw.sendingMessagesCache.Load(tokenKey))

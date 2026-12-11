@@ -109,7 +109,7 @@ func TestWriteMessageSendsRequestBodyInBlocks(t *testing.T) {
 			}
 			require.Equal(t, []int64{0, 1, 2, 3}, nums)
 			require.Equal(t, []handledRequest{{body: body, observe: tt.observe}}, handled)
-			require.Nil(t, sender.sendingMessagesCache.Load(token.Hash()), "the transfer must be gone once the final response came")
+			require.Nil(t, sender.sendingMessagesCache.Load(tokenExchangeKey(token)), "the transfer must be gone once the final response came")
 		})
 	}
 }
@@ -148,7 +148,7 @@ func startWrittenUpload(ctx context.Context, t *testing.T, szx SZX, size int) wr
 		return nil
 	})
 	require.NoError(t, err)
-	require.NotNil(t, sender.sendingMessagesCache.Load(token.Hash()))
+	require.NotNil(t, sender.sendingMessagesCache.Load(tokenExchangeKey(token)))
 	return writtenUpload{sender: sender, token: token, first: first}
 }
 
@@ -178,7 +178,7 @@ func (u writtenUpload) respond(t *testing.T, code codes.Code, opts ...message.Op
 }
 
 func (u writtenUpload) stored() bool {
-	return u.sender.sendingMessagesCache.Load(u.token.Hash()) != nil
+	return u.sender.sendingMessagesCache.Load(tokenExchangeKey(u.token)) != nil
 }
 
 func block1Option(t *testing.T, szx SZX, num int64, more bool) message.Option {
@@ -440,7 +440,7 @@ func TestWriteMessageSendsWholeBodyInOneBERTBlock(t *testing.T) {
 			// Nothing more is sent, so no transfer keeps the token, whatever
 			// the response, e.g. one with Observe: a request with the same
 			// token, such as the deregistration of an observation, is sent.
-			require.Nil(t, sender.sendingMessagesCache.Load(first.Token().Hash()))
+			require.Nil(t, sender.sendingMessagesCache.Load(tokenExchangeKey(first.Token())))
 			_, err = sender.Do(req, SZXBERT, maxMessageSize, receiverAddr, func(*pool.Message) (*pool.Message, error) {
 				return nil, context.Canceled
 			})
@@ -563,12 +563,12 @@ func TestWriteMessageBindsNoContextToRemovedTransfer(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	u := startWrittenUpload(ctx, t, SZX16, 60)
-	el := u.sender.sendingMessagesCache.Load(u.token.Hash())
+	el := u.sender.sendingMessagesCache.Load(tokenExchangeKey(u.token))
 	require.NotNil(t, el)
 	require.NotNil(t, el.Data().stopContext.Load())
-	u.sender.deleteSendingMessage(u.token.Hash())
+	u.sender.deleteSendingMessage(tokenExchangeKey(u.token))
 	require.Same(t, stopContextRemoved, el.Data().stopContext.Load())
-	u.sender.bindWrittenRequest(u.token.Hash(), el)
+	u.sender.bindWrittenRequest(tokenExchangeKey(u.token), el)
 	require.Same(t, stopContextRemoved, el.Data().stopContext.Load())
 }
 
@@ -751,7 +751,7 @@ func TestUploadEndsOnFinalResponseByProtection(t *testing.T) {
 func TestDoSingleBlockIsNotUploadedInBlocks(t *testing.T) {
 	doUpload(t, SZX64, 60, uint32(SZX1024.Size()), func(u writtenUpload) {
 		require.False(t, u.first.HasOption(message.Block1))
-		el := u.sender.sendingMessagesCache.Load(u.token.Hash())
+		el := u.sender.sendingMessagesCache.Load(tokenExchangeKey(u.token))
 		require.NotNil(t, el)
 		el.Data().mutex.Lock()
 		defer el.Data().mutex.Unlock()
@@ -1009,7 +1009,7 @@ func TestWriteMessageRefusesBodyInBlocksForMethodWithoutBody(t *testing.T) {
 				require.False(t, written.HasOption(message.Block1))
 				require.False(t, written.HasOption(message.Block2))
 			}
-			require.Nil(t, sender.sendingMessagesCache.Load(message.Token{3, 3}.Hash()))
+			require.Nil(t, sender.sendingMessagesCache.Load(tokenExchangeKey(message.Token{3, 3})))
 		})
 	}
 }
