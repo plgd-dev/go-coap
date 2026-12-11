@@ -123,13 +123,15 @@ func TestBlock2TransferIndexTracksContinuationAndExpiration(t *testing.T) {
 			request.SetToken(token)
 			require.NoError(t, request.SetPath("/big"))
 			matchingKey := requestMatchingKey(request, r.remote)
+			exchangeKey, err := getMessageExchangeKey(request, r.remote)
+			require.NoError(t, err)
 			r.cc.ReleaseMessage(request)
 
 			first := r.get(token, nil, handler)
 			require.Equal(t, codes.Content, first.code)
 			key, matches := r.bw.block2Transfers.find(block2Position{matchingKey: matchingKey})
 			require.Equal(t, 1, matches)
-			require.Equal(t, token.Hash(), key)
+			require.Equal(t, exchangeKey, key)
 
 			if expire {
 				r.bw.CheckExpirations(time.Now().Add(2 * time.Minute))
