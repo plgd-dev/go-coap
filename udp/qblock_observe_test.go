@@ -440,6 +440,53 @@ func testQBlockFETCHObserveLifecycle(t *testing.T, initialSize int) {
 	require.Equal(t, int32(1), cancellations.Load())
 }
 
+// The first response of a Q-Block FETCH Observe is delivered to the callback
+// in the DoObserve caller; a callback that hijacks it keeps it.
+func TestQBlockFETCHObserveCallbackHijacksInitialResponse(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	requestBody := bytes.Repeat([]byte{1, 2, 3}, 901)
+	router := mux.NewRouter()
+	require.NoError(t, router.Handle("/fetch-observe", mux.HandlerFunc(func(w mux.ResponseWriter, r *mux.Message) {
+		if observe, err := r.Observe(); err != nil || r.Code() != codes.FETCH || observe != 0 {
+			return
+		}
+		if err := w.SetResponse(codes.Content, message.AppOctets, bytes.NewReader([]byte("initial"))); err != nil {
+			t.Errorf("cannot set response: %v", err)
+			return
+		}
+		w.Message().SetObserve(10)
+	})))
+	uri := startQObserveEndpoint(t, false, router, func(*client.Conn, *pool.Message) (bool, error) {
+		return false, nil
+	})
+	cc := qDialWithOptions(t, strings.TrimPrefix(uri, "coap://"), false, options.WithQBlockwise(options.QBlockwiseOnly),
+		options.WithBlockwise(true, blockwise.SZX128, time.Second))
+	defer func() { require.NoError(t, cc.Close()) }()
+
+	req := cc.AcquireMessage(ctx)
+	defer cc.ReleaseMessage(req)
+	req.SetCode(codes.FETCH)
+	req.SetType(message.Confirmable)
+	req.SetToken([]byte("fetchobs"))
+	require.NoError(t, req.SetPath("/fetch-observe"))
+	req.SetObserve(0)
+	req.SetContentFormat(message.AppOctets)
+	req.SetBody(bytes.NewReader(requestBody))
+	var hijacked *pool.Message
+	_, err := cc.DoObserve(req, func(response *pool.Message) {
+		response.Hijack()
+		hijacked = response
+	})
+	require.NoError(t, err)
+	require.NotNil(t, hijacked)
+	require.Equal(t, codes.Content, hijacked.Code(), "a hijacked response must not be released")
+	body, err := hijacked.ReadBody()
+	require.NoError(t, err)
+	require.Equal(t, []byte("initial"), body)
+	cc.ReleaseMessage(hijacked)
+}
+
 type qObserveLifecycleMonitor struct {
 	recoveries, qPayloads, invalidObserve atomic.Int32
 	recoveryResponses                     atomic.Int32

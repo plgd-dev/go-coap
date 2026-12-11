@@ -1461,7 +1461,9 @@ func (cc *Conn) writeQBlockFetchObserve(req *pool.Message) (bool, error) {
 	if err != nil {
 		return true, err
 	}
-	defer cc.ReleaseMessage(response)
+	// The callback may take the response over with Hijack.
+	generation := response.Generation()
+	defer cc.messagePool.ReleaseMessageIfNotHijacked(response, generation)
 	var active bool
 	if !cc.runReceivedMessageHandler(func() { active = cc.observationHandler.HandleNotification(response) }) {
 		return true, fmt.Errorf("cannot handle Q-Block FETCH Observe response: %w", net.ErrClosed)
