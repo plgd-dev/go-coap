@@ -1270,3 +1270,150 @@ func TestConnGetResponseLargerThanMTU(t *testing.T) {
 		require.Equal(t, payload, body)
 	}
 }
+
+func TestServerHandlerPingDoesNotStallOtherPeers(t *testing.T) {
+	ld, err := coapNet.NewListenUDP("udp4", "")
+	require.NoError(t, err)
+	defer func() {
+		errC := ld.Close()
+		require.NoError(t, errC)
+	}()
+
+	pingStarted := make(chan struct{}, 1)
+	s := udp.NewServer(
+		options.WithReceivedMessageQueueSize(1),
+		options.WithHandlerFunc(func(w *responsewriter.ResponseWriter[*client.Conn], r *pool.Message) {
+			if path, errP := r.Path(); errP == nil && path == "/ping" {
+				ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+				defer cancel()
+				pingStarted <- struct{}{}
+				// The peer never answers the ping, so this blocks until ctx expires.
+				_ = w.Conn().Ping(ctx)
+			}
+			errS := w.SetResponse(codes.Content, message.TextPlain, bytes.NewReader([]byte("ok")))
+			assert.NoError(t, errS)
+		}),
+	)
+	var wg sync.WaitGroup
+	t.Cleanup(func() {
+		s.Stop()
+		wg.Wait()
+	})
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		errS := s.Serve(ld)
+		assert.NoError(t, errS)
+	}()
+
+	serverAddr, ok := ld.LocalAddr().(*net.UDPAddr)
+	require.True(t, ok)
+	peer, err := net.DialUDP("udp4", nil, serverAddr)
+	require.NoError(t, err)
+	defer func() {
+		errC := peer.Close()
+		require.NoError(t, errC)
+	}()
+
+	// CON GET /ping, MID=0x0100, token=0x01: makes the handler call Ping back to a peer that never answers.
+	_, err = peer.Write([]byte{0x41, 0x01, 0x01, 0x00, 0x01, 0xb4, 'p', 'i', 'n', 'g'})
+	require.NoError(t, err)
+	select {
+	case <-pingStarted:
+	case <-time.After(time.Second):
+		require.FailNow(t, "handler did not start ping")
+	}
+	// Fill the peer's received message queue while its handler waits for the pong.
+	for i := range 8 {
+		_, err = peer.Write([]byte{0x51, 0x01, 0x02, byte(i), byte(i + 2), 0xb5, 'o', 't', 'h', 'e', 'r'})
+		require.NoError(t, err)
+	}
+
+	// Another peer must still be served by the shared UDP reader.
+	cc, err := udp.Dial(serverAddr.String())
+	require.NoError(t, err)
+	defer func() {
+		errC := cc.Close()
+		require.NoError(t, errC)
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	resp, err := cc.Get(ctx, "/other")
+	require.NoError(t, err)
+	require.Equal(t, codes.Content, resp.Code())
+}
+
+func TestServerHandlerPingReceivesPongWhileQueueIsFull(t *testing.T) {
+	ld, err := coapNet.NewListenUDP("udp4", "")
+	require.NoError(t, err)
+	defer func() {
+		errC := ld.Close()
+		require.NoError(t, errC)
+	}()
+
+	pingStarted := make(chan struct{}, 1)
+	pingResult := make(chan error, 1)
+	s := udp.NewServer(
+		options.WithReceivedMessageQueueSize(1),
+		options.WithHandlerFunc(func(w *responsewriter.ResponseWriter[*client.Conn], r *pool.Message) {
+			if path, errP := r.Path(); errP == nil && path == "/ping" {
+				ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+				defer cancel()
+				pingStarted <- struct{}{}
+				pingResult <- w.Conn().Ping(ctx)
+			}
+		}),
+	)
+	var wg sync.WaitGroup
+	t.Cleanup(func() {
+		s.Stop()
+		wg.Wait()
+	})
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		errS := s.Serve(ld)
+		assert.NoError(t, errS)
+	}()
+
+	serverAddr, ok := ld.LocalAddr().(*net.UDPAddr)
+	require.True(t, ok)
+	peer, err := net.DialUDP("udp4", nil, serverAddr)
+	require.NoError(t, err)
+	defer func() {
+		errC := peer.Close()
+		require.NoError(t, errC)
+	}()
+
+	// CON GET /ping, MID=0x0100, token=0x01.
+	_, err = peer.Write([]byte{0x41, 0x01, 0x01, 0x00, 0x01, 0xb4, 'p', 'i', 'n', 'g'})
+	require.NoError(t, err)
+	select {
+	case <-pingStarted:
+	case <-time.After(time.Second):
+		require.FailNow(t, "handler did not start ping")
+	}
+	// Fill the received message queue before answering the ping.
+	for i := range 8 {
+		_, err = peer.Write([]byte{0x51, 0x01, 0x02, byte(i), byte(i + 2), 0xb5, 'o', 't', 'h', 'e', 'r'})
+		require.NoError(t, err)
+	}
+	buf := make([]byte, 1500)
+	for {
+		require.NoError(t, peer.SetReadDeadline(time.Now().Add(2*time.Second)))
+		n, errR := peer.Read(buf)
+		require.NoError(t, errR, "the server did not send a ping")
+		// An empty CON is a ping (RFC 7252 section 4.3): answer it with a RST.
+		if n == 4 && buf[0] == 0x40 && buf[1] == 0 {
+			_, err = peer.Write([]byte{0x70, 0x00, buf[2], buf[3]})
+			require.NoError(t, err)
+			break
+		}
+	}
+	select {
+	case err = <-pingResult:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "ping did not return")
+	}
+}

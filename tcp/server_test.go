@@ -6,6 +6,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/binary"
+	"io"
 	"math/big"
 	"net"
 	"sync"
@@ -439,5 +440,107 @@ func TestCheckForLossOrder(t *testing.T) {
 	require.Len(t, arrivedMessages, numMessages)
 	for idx, v := range arrivedMessages {
 		require.Equal(t, uint64(idx), v)
+	}
+}
+
+// readTCPFrame reads one RFC 8323 frame and returns its code and token.
+func readTCPFrame(t *testing.T, conn net.Conn) (codes.Code, []byte) {
+	t.Helper()
+	header := make([]byte, 1)
+	_, err := io.ReadFull(conn, header)
+	require.NoError(t, err)
+	length := int(header[0] >> 4)
+	tkl := int(header[0] & 0x0f)
+	require.LessOrEqual(t, tkl, 8, "TKL 9-15 is reserved (RFC 8323 section 3.2)")
+	switch length {
+	case 13:
+		ext := make([]byte, 1)
+		_, err = io.ReadFull(conn, ext)
+		require.NoError(t, err)
+		length = int(ext[0]) + 13
+	case 14:
+		ext := make([]byte, 2)
+		_, err = io.ReadFull(conn, ext)
+		require.NoError(t, err)
+		length = int(binary.BigEndian.Uint16(ext)) + 269
+	case 15:
+		require.FailNow(t, "unexpected frame length")
+	}
+	rest := make([]byte, 1+tkl+length)
+	_, err = io.ReadFull(conn, rest)
+	require.NoError(t, err)
+	return codes.Code(rest[0]), rest[1 : 1+tkl]
+}
+
+func TestServerHandlerPingReceivesPongWhileQueueIsFull(t *testing.T) {
+	listener, err := coapNet.NewTCPListener("tcp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer func() {
+		errC := listener.Close()
+		require.NoError(t, errC)
+	}()
+
+	pingStarted := make(chan struct{}, 1)
+	pingResult := make(chan error, 1)
+	s := tcp.NewServer(
+		options.WithDisableTCPSignalMessageCSM(),
+		options.WithDisablePeerTCPSignalMessageCSMs(),
+		options.WithReceivedMessageQueueSize(1),
+		options.WithHandlerFunc(func(w *responsewriter.ResponseWriter[*client.Conn], r *pool.Message) {
+			if path, errP := r.Path(); errP == nil && path == "/ping" {
+				ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+				defer cancel()
+				pingStarted <- struct{}{}
+				pingResult <- w.Conn().Ping(ctx)
+			}
+		}),
+	)
+	var wg sync.WaitGroup
+	defer func() {
+		s.Stop()
+		wg.Wait()
+	}()
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		errS := s.Serve(listener)
+		assert.NoError(t, errS)
+	}()
+
+	peer, err := net.Dial("tcp4", listener.Addr().String())
+	require.NoError(t, err)
+	defer func() {
+		errC := peer.Close()
+		require.NoError(t, errC)
+	}()
+
+	// GET /ping, token=0x01 (RFC 8323 section 3.2 framing).
+	_, err = peer.Write([]byte{0x51, 0x01, 0x01, 0xb4, 'p', 'i', 'n', 'g'})
+	require.NoError(t, err)
+	select {
+	case <-pingStarted:
+	case <-time.After(time.Second):
+		require.FailNow(t, "handler did not start ping")
+	}
+	// Fill the received message queue before answering the ping.
+	for i := range 8 {
+		_, err = peer.Write([]byte{0x61, 0x01, byte(i + 2), 0xb5, 'o', 't', 'h', 'e', 'r'})
+		require.NoError(t, err)
+	}
+	require.NoError(t, peer.SetReadDeadline(time.Now().Add(2*time.Second)))
+	for {
+		code, token := readTCPFrame(t, peer)
+		if code == codes.Ping {
+			pong := append([]byte{byte(len(token)), byte(codes.Pong)}, token...)
+			_, err = peer.Write(pong)
+			require.NoError(t, err)
+			break
+		}
+	}
+	select {
+	case err = <-pingResult:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "ping did not return")
 	}
 }
