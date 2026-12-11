@@ -30,6 +30,10 @@ type q2SendTransfer struct {
 	requestMessageID       int32
 	terminalObservationKey string
 	recoveryUntil          time.Time
+	// superseded marks a transfer whose resource was answered again by an
+	// unretained single-block response. Only a request with the token of the
+	// transfer still reaches it; the go-coap client recovers with new tokens.
+	superseded bool
 }
 
 type q2ResponseLoadContext struct {
@@ -72,7 +76,7 @@ func (b *Engine[C]) handleQBlock2(
 	if err != nil {
 		return err
 	}
-	response, err := b.loadQ2Response(w, request, q2ResponseLoadContext{
+	response, single, err := b.loadQ2Response(w, request, q2ResponseLoadContext{
 		remote: remoteAddr, key: key, identity: identity, szx: szx, num: num,
 	}, next)
 	if err != nil {
@@ -97,6 +101,10 @@ func (b *Engine[C]) handleQBlock2(
 	}
 	if !wholeBody {
 		response.Remove(message.Observe)
+	}
+	if single {
+		// Only a newer representation that is sent supersedes retained ones.
+		b.supersedeQ2Responses(identity)
 	}
 	w.SetMessage(response)
 	return b.continueQ2Response(request, key, szx, nums, count, wholeBody)
@@ -236,7 +244,7 @@ func shouldFindQ2Response(r *pool.Message, num int64, more, newRequest, hasSende
 func (b *Engine[C]) findQ2ResponseLocked(identity string) (string, error) {
 	found := ""
 	for key, transfer := range b.q2Senders {
-		if transfer.identity != identity || !transfer.expires.After(time.Now()) {
+		if transfer.identity != identity || transfer.superseded || !transfer.expires.After(time.Now()) {
 			continue
 		}
 		if found != "" {
@@ -264,38 +272,110 @@ func (b *Engine[C]) removeQ2SenderLocked(key string) {
 
 func (b *Engine[C]) loadQ2Response(w *responsewriter.ResponseWriter[C], request *pool.Message,
 	ctx q2ResponseLoadContext, next func(*responsewriter.ResponseWriter[C], *pool.Message),
-) (*pool.Message, error) {
+) (*pool.Message, bool, error) {
 	response, err := b.buildQBlock2Response(request.Context(), ctx.key, request.Token(), ctx.szx, ctx.num)
 	if !errors.Is(err, errQBlock2ResponseNotFound) {
-		return response, err
+		return response, false, err
 	}
 	if ctx.num != 0 {
-		return nil, ErrQBlockInvalidNUM
+		return nil, false, ErrQBlockInvalidNUM
 	}
 	handlerRequest := b.cloneMessage(request)
 	defer b.releaseUnlessHijacked(handlerRequest, handlerRequest.Generation())
 	if request.Body() != nil {
 		if copyErr := copyRequestBody(request, handlerRequest); copyErr != nil {
-			return nil, copyErr
+			return nil, false, copyErr
 		}
 	}
 	next(w, handlerRequest)
 	if w.Message().Code() < codes.Created {
-		return w.Message(), nil
+		return w.Message(), false, nil
 	}
 	if w.Message().Body() == nil {
 		w.Message().SetBody(bytes.NewReader(nil))
 	}
+	response, single, err := b.singleQBlock2Response(request, w.Message(), ctx.szx)
+	if err != nil || single {
+		return response, single, err
+	}
 	if cacheErr := b.cacheQBlock2ResponseForRequest(request.Context(), ctx.key, ctx.identity,
 		w.Message(), request.Type(), request.MessageID()); cacheErr != nil {
-		return nil, cacheErr
+		return nil, false, cacheErr
 	}
 	if observe, observeErr := request.Observe(); observeErr == nil && observe == 0 && w.Message().HasOption(message.Observe) {
 		if registerErr := b.registerQObservation(request, ctx.remote, ctx.szx); registerErr != nil {
-			return nil, registerErr
+			return nil, false, registerErr
 		}
 	}
-	return b.buildQBlock2Response(request.Context(), ctx.key, request.Token(), ctx.szx, ctx.num)
+	response, err = b.buildQBlock2Response(request.Context(), ctx.key, request.Token(), ctx.szx, ctx.num)
+	return response, false, err
+}
+
+// supersedeQ2Responses keeps the retained transfers of identity from answering
+// a request without their token, since a newer representation was sent.
+func (b *Engine[C]) supersedeQ2Responses(identity string) {
+	b.q2SendMu.Lock()
+	defer b.q2SendMu.Unlock()
+	for _, transfer := range b.q2Senders {
+		if transfer.identity == identity {
+			transfer.superseded = true
+		}
+	}
+}
+
+// singleQBlock2Response answers a non-Observe response that fits into one
+// block without retaining it. A retransmitted request runs the handler again
+// unless the transport deduplicates it, as the UDP response cache does.
+func (b *Engine[C]) singleQBlock2Response(request, response *pool.Message, szx SZX) (*pool.Message, bool, error) {
+	size, err := response.BodySize()
+	if err != nil {
+		return nil, false, err
+	}
+	if size > szx.Size() || response.HasOption(message.Observe) {
+		return nil, false, nil
+	}
+	single := b.cc.AcquireMessage(request.Context())
+	if err := response.Clone(single); err != nil {
+		b.cc.ReleaseMessage(single)
+		return nil, false, err
+	}
+	if clonedSize, sizeErr := single.BodySize(); sizeErr != nil || clonedSize != size {
+		b.cc.ReleaseMessage(single)
+		return nil, false, ErrQBlockInvalidSize
+	}
+	if err := b.buildSingleQBlock2Response(request, single, szx, size); err != nil {
+		b.cc.ReleaseMessage(single)
+		return nil, false, err
+	}
+	return single, true, nil
+}
+
+func (b *Engine[C]) buildSingleQBlock2Response(request, response *pool.Message, szx SZX, size int64) error {
+	// RFC 9177 Section 4.4: Q-Block2 payloads carry the ETag of their body,
+	// even when the body fits into one block and is not retained.
+	if err := ensureQ2ETag(response); err != nil {
+		return err
+	}
+	sender, err := NewSender(response.Body(), szx, size)
+	if err != nil {
+		return err
+	}
+	payload, more, err := sender.Block(0)
+	if err != nil {
+		return err
+	}
+	option, err := EncodeQBlockOption(szx, 0, more)
+	if err != nil {
+		return err
+	}
+	response.SetToken(request.Token())
+	response.SetType(request.Type())
+	response.Remove(message.QBlock2)
+	response.Remove(message.Size2)
+	response.SetOptionUint32(message.QBlock2, option)
+	response.SetOptionUint32(message.Size2, uint32(size)) // #nosec G115 -- size is at most one block.
+	response.SetBody(bytes.NewReader(payload))
+	return nil
 }
 
 func (b *Engine[C]) prepareQ2NonSend(r *pool.Message, key string, szx SZX, nums []int64, count int64, wholeBody bool) (bool, error) {
