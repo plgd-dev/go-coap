@@ -320,6 +320,15 @@ application that needs to notice it watches the Max-Age of the notifications
 and registers again when it passes without a fresh notification (RFC 7641
 section 3.3.1).
 
+The same holds for a Q-Block2 response body (RFC 9177), also for a plain
+request: once its first payload has arrived, an unprotected error received
+before the body is complete is ignored, even a genuine one, such as a 4.01
+(Unauthorized) of a server that lost its security context. The caller gets
+no 4.01: the transfer ends only when the recovery of the missing payloads
+gives up. Ignoring it is consistent with RFC 8613 Appendix D.5.3, which does
+not let a client act on an unprotected error. Before the first payload, an
+unprotected error answers the request as usual.
+
 Server endpoints can opt into sending ordinary OSCORE processing-error
 responses with `options.WithOSCOREErrorResponses()`. It is disabled by default;
 when enabled, UDP/DTLS replies only to Confirmable requests, while TCP responds

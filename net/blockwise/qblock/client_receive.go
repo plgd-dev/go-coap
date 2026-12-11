@@ -60,6 +60,8 @@ type q2BodyReceiver[C Client] struct {
 	etag                     []byte
 	continued                int64
 	partialExpires           time.Time
+	receiveDeadline          time.Time
+	keepReceiveDeadline      bool
 	retries                  int
 	requestedSet             int64
 	retainedBytes            int64
@@ -353,12 +355,18 @@ func addQBlockOptions(part *pool.Message, szx SZX, nums []int64, more bool) erro
 	return nil
 }
 
+// receive waits for the next response until a new deadline, or, after an
+// ignored response, until the deadline of the wait that received it: an
+// ignored response must not put off the recovery of missing payloads.
 func (s *q2BodyReceiver[C]) receive() (*pool.Message, error) {
-	deadline := time.Now().Add(s.b.config.NonReceiveTimeout << s.retries)
-	if !s.partialExpires.IsZero() && s.partialExpires.Before(deadline) {
-		deadline = s.partialExpires
+	if !s.keepReceiveDeadline || s.receiveDeadline.IsZero() {
+		s.receiveDeadline = time.Now().Add(s.b.config.NonReceiveTimeout << s.retries)
+		if !s.partialExpires.IsZero() && s.partialExpires.Before(s.receiveDeadline) {
+			s.receiveDeadline = s.partialExpires
+		}
 	}
-	return receiveQBlockResponseTo(s.req, s.exchange, deadline, s.b.cc.ReleaseMessage, s.isLateNotification)
+	s.keepReceiveDeadline = false
+	return receiveQBlockResponseTo(s.req, s.exchange, s.receiveDeadline, s.b.cc.ReleaseMessage, s.isLateNotification)
 }
 
 func (s *q2BodyReceiver[C]) recover(receiveErr error) error {
@@ -663,6 +671,7 @@ func (b *Engine[C]) ReceiveQBlock2(req *pool.Message, szx SZX, exchange Exchange
 			// D.5.3): it does not end a body being received.
 			if s.assembly != nil {
 				b.cc.ReleaseMessage(response)
+				s.keepReceiveDeadline = true
 				continue
 			}
 			// Before any payload it answers the request, whatever its

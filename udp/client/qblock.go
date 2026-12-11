@@ -461,7 +461,9 @@ func (r *qBlockRoute) enqueueCopy(msg *pool.Message) error {
 }
 
 // enqueueLocked queues a response of the transfer. When the queue is full it
-// gives up the response the transfer needs least: first a notification that a
+// gives up the response the transfer needs least: first an unprotected OSCORE
+// error, which anyone on the path could have sent (RFC 8613 Appendix D.5.3)
+// and which is given up without an error, then a notification that a
 // fresher queued notification of another body supersedes (RFC 7641 §3.4), or
 // an older copy of a payload of which a newer copy is queued too, then a
 // Q-Block2 payload or a 2.31 (Continue), whose loss the transfer recovers from
@@ -474,8 +476,8 @@ func (r *qBlockRoute) enqueueCopy(msg *pool.Message) error {
 // deregistration, is given up only for lack of anything else; a separate
 // payload of such a response counts as a Q-Block2 payload. The responses kept
 // stay in the order they came.
-// It returns an error when it gave up a response, for the caller to report
-// once it has released r.mu.
+// It returns an error when it gave up any other response, for the caller to
+// report once it has released r.mu.
 func (r *qBlockRoute) enqueueLocked(msg *pool.Message) error {
 	return r.enqueueReceivedLocked(msg, time.Now())
 }
@@ -485,13 +487,19 @@ func (r *qBlockRoute) enqueueReceivedLocked(msg *pool.Message, received time.Tim
 	var err error
 	if int64(len(r.messages)) > r.messageLimit {
 		victim := qBlockRouteUnprotectedError(r.messages)
-		if victim < 0 {
+		unprotected := victim >= 0
+		if !unprotected {
 			victim = qBlockRouteVictim(r.messages)
 		}
 		given := r.messages[victim].msg
 		r.messages = slices.Delete(r.messages, victim, victim+1)
 		r.cc.ReleaseMessage(given)
-		err = errors.New("Q-Block response route capacity exhausted")
+		if unprotected {
+			// Reporting it would let anyone on the path fill the error log.
+			r.cc.debugf("udp: Q-Block route full: unprotected OSCORE error given up")
+		} else {
+			err = errors.New("Q-Block response route capacity exhausted")
+		}
 	}
 	if len(r.messages) > 0 {
 		r.signalMessageLocked()

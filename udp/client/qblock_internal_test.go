@@ -205,7 +205,7 @@ func TestQBlockRouteOverflowGivesUpUnprotectedErrorsFirst(t *testing.T) {
 		reportOverflow(route, route.enqueueLocked(overflowNotification(5)))
 		reportOverflow(route, route.enqueueLocked(overflowUnprotectedError(true)))
 		reportOverflow(route, route.enqueueLocked(overflowNotification(6)))
-		require.Equal(t, 1, *reported)
+		require.Zero(t, *reported, "giving up an unprotected error is not reported")
 		var got []string
 		for msg := route.nextMessage(); msg != nil; msg = route.nextMessage() {
 			got = append(got, overflowLabel(msg))
@@ -223,7 +223,7 @@ func TestQBlockRouteOverflowGivesUpUnprotectedErrorsFirst(t *testing.T) {
 		for range 8 {
 			reportOverflow(route, route.enqueueLocked(overflowUnprotectedError(false)))
 		}
-		require.Equal(t, 8, *reported)
+		require.Zero(t, *reported, "giving up an unprotected error is not reported")
 		var got []string
 		for msg := route.nextMessage(); msg != nil; msg = route.nextMessage() {
 			got = append(got, overflowLabel(msg))

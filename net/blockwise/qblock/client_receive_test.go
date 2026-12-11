@@ -372,3 +372,46 @@ func TestQBlock2ReceiveReturnsUnprotectedErrorMarked(t *testing.T) {
 		}
 	}
 }
+
+// q2DeadlineExchange returns its messages and then context.Canceled, and
+// records the deadline of each wait.
+type q2DeadlineExchange struct {
+	qObserveExchange
+	deadlines []time.Time
+}
+
+func (e *q2DeadlineExchange) Receive(ctx context.Context) (*pool.Message, error) {
+	deadline, _ := ctx.Deadline()
+	e.deadlines = append(e.deadlines, deadline)
+	if len(e.messages) == 0 {
+		return nil, context.Canceled
+	}
+	return e.qObserveExchange.Receive(ctx)
+}
+
+// An ignored unprotected OSCORE error does not restart the wait for the
+// missing payloads: the next wait keeps its deadline, so their recovery is
+// not put off.
+func TestQBlock2UnprotectedErrorKeepsReceiveDeadline(t *testing.T) {
+	cc := &qTestTransport{testClient: newTestClient(), jobs: make(map[string]qBlockTestJob)}
+	b := New(cc, nil)
+	defer b.CloseQBlockTransfers()
+	request := pool.NewMessage(context.Background())
+	request.SetCode(codes.GET)
+	request.SetType(message.NonConfirmable)
+	request.SetToken([]byte("observe"))
+	request.SetObserve(0)
+	sequence := uint32(10)
+	// NUM1 is lost: NUM2, then the error.
+	exchange := &q2DeadlineExchange{qObserveExchange: qObserveExchange{messages: []*pool.Message{
+		qObservePayload(t, SZX16, 2, 48, 1, &sequence),
+		newUnprotectedQ2Error(t, true),
+	}}}
+
+	_, err := b.ReceiveQBlock2(request, SZX16, exchange, qObservePayload(t, SZX16, 0, 48, 1, &sequence))
+	require.ErrorIs(t, err, context.Canceled)
+	require.Len(t, exchange.deadlines, 3)
+	require.False(t, exchange.deadlines[1].IsZero())
+	require.Equal(t, exchange.deadlines[1], exchange.deadlines[2],
+		"the wait after an ignored error must keep the deadline of the wait that received it")
+}
