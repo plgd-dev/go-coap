@@ -81,16 +81,7 @@ func (b *Engine[C]) registerQObservation(r *pool.Message, remote net.Addr, szx S
 	delete(b.qCanceledObservations, key)
 	previous := b.qObservations[key]
 	if previous != nil {
-		if transport, ok := any(b.cc).(Transport); ok {
-			transport.CancelQBlock("q2:" + previous.key)
-		}
-		if transfer := b.q2Senders[previous.key]; transfer != nil {
-			delete(b.q2Senders, previous.key)
-			b.cancelQ2PendingSendsLocked(transfer)
-			b.q2SendBytes -= transfer.size
-			b.qReleaseResponse(transfer)
-			b.cc.ReleaseMessage(transfer.message)
-		}
+		b.dropQObservationBodyLocked(previous)
 	}
 	transferKey := q2TransferKey(r, remote)
 	// The registration response retained under the observation's key is
@@ -116,6 +107,22 @@ func (b *Engine[C]) registerQObservation(r *pool.Message, remote net.Addr, szx S
 		szx: szx, registrationKey: key,
 	}
 	return nil
+}
+
+// dropQObservationBodyLocked cancels the body transfer of an observation that
+// is registered again and releases its retained body. The observation's own
+// transfer slot passes to the new registration.
+func (b *Engine[C]) dropQObservationBodyLocked(previous *qObservation) {
+	if transport, ok := any(b.cc).(Transport); ok {
+		transport.CancelQBlock("q2:" + previous.key)
+	}
+	if transfer := b.q2Senders[previous.key]; transfer != nil {
+		delete(b.q2Senders, previous.key)
+		b.cancelQ2PendingSendsLocked(transfer)
+		b.q2SendBytes -= transfer.size
+		b.qReleaseResponse(transfer)
+		b.cc.ReleaseMessage(transfer.message)
+	}
 }
 
 // WriteNotification sends a registered Q notification and reports whether it
