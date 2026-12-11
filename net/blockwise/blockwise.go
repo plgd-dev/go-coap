@@ -1364,15 +1364,16 @@ func (b *BlockWise[C]) trackWrittenResponse(response *pool.Message, endpoint str
 	// from taking the notification. The older transfers of the observation
 	// are dropped when the notification is stored, in the same step, so a
 	// continuation finds either them or the notification.
-	registered, ok, dropped := b.fetchObservationMatchOrDrop(observation)
+	registered, ok, fetchToken := b.fetchObservationMatchOrDrop(observation)
 	if ok {
 		registered.supersedesObservation = true
 		return registered
 	}
-	if dropped {
+	if fetchToken {
 		// The transfer of an earlier notification shows that the token names
-		// a FETCH observation whose registration was evicted: its
-		// notifications are sent without being resumable.
+		// a FETCH observation whose registration was evicted, or a newer
+		// registration took the token meanwhile: the notification is sent
+		// without being resumable.
 		return sendingMatch{identity: identity}
 	}
 	// The token names no FETCH observation (RFC 7641 section 4.1), so this may
@@ -1708,11 +1709,14 @@ func (b *BlockWise[C]) fetchObservationMatch(observation fetchObservation) (send
 // fetchObservationMatchOrDrop returns the match of the FETCH Observe
 // registration of observation, as fetchObservationMatch. Without one, the
 // transfers of the observation belong to no remembered registration, so it
-// drops them and reports whether it dropped one. The check and the drop are
-// one step under fetchNotificationsMutex, under which a registration is
-// remembered and its transfers are stored: a registration made after the
-// first lookup is found, so a notification of an older registration does not
-// drop the transfer of the newer one (RFC 7641 section 4.1).
+// drops them. It reports whether the token names a FETCH observation without
+// returning its match: it dropped a transfer, or a registration was made
+// after the first lookup. The second check and the drop are one step under
+// fetchNotificationsMutex, under which a registration is remembered and its
+// transfers are stored, so a notification of an older registration does not
+// drop the transfer of the newer one (RFC 7641 section 4.1). Nor is it stored
+// as a notification of the newer registration, which may have another
+// payload: it answers the registration that the first lookup missed.
 func (b *BlockWise[C]) fetchObservationMatchOrDrop(observation fetchObservation) (sendingMatch, bool, bool) {
 	// Most notifications belong to a remembered registration or to none, and
 	// are matched without fetchNotificationsMutex.
@@ -1726,14 +1730,17 @@ func (b *BlockWise[C]) fetchObservationMatchOrDrop(observation fetchObservation)
 		return sendingMatch{}, false, false
 	}
 	b.fetchNotificationsMutex.Lock()
-	match, ok := b.fetchObservationMatch(observation)
+	// Not marked as used: the notification does not belong to it.
+	b.fetchObservationsMutex.Lock()
+	_, newer := b.fetchObservations[observation]
+	b.fetchObservationsMutex.Unlock()
 	var dropped map[uint64]*cache.Element[*sendingMessage]
-	if !ok {
+	if !newer {
 		dropped = b.unlinkFetchObservationTransfers(observation)
 	}
 	b.fetchNotificationsMutex.Unlock()
 	disableFetchObservationTransfers(dropped)
-	return match, ok, len(dropped) > 0
+	return sendingMatch{}, false, newer || len(dropped) > 0
 }
 
 // afterFetchObservationMiss, set only by tests, runs after a lookup of a
@@ -1847,6 +1854,11 @@ func (b *BlockWise[C]) storeFetchNotificationLocked(exchangeKey uint64, element 
 	if match.supersedesObservation {
 		dropped = b.unlinkFetchObservationTransfers(observation)
 	}
+	if element.IsExpired(now) {
+		// A notification whose transfer expired before it is stored, e.g. as
+		// its context deadline passed, is not stored: the caller releases it.
+		return false, dropped
+	}
 	// The transfer is not published yet, so its position is read without its
 	// lock.
 	position := block2PositionOf(sending)
@@ -1858,6 +1870,9 @@ func (b *BlockWise[C]) storeFetchNotificationLocked(exchangeKey uint64, element 
 		// index without the replaced transfers and with this one at once.
 		b.dropFetchNotificationLocked(keys[1-i], sending)
 		if !b.trackStoredFetchObservationTransfer(key, element) {
+			// It expired just after it was stored and was removed. It was
+			// published, so a continuation may have loaded it before it
+			// expired and still read its message, which is not released.
 			return true, dropped
 		}
 		if position.matchingKey != 0 {

@@ -2,6 +2,7 @@ package blockwise
 
 import (
 	"bytes"
+	"fmt"
 	"net"
 	"sync"
 	"testing"
@@ -20,41 +21,45 @@ import (
 // transfers it supersedes, those of its registration and older ones, but not
 // the transfer of a registration made meanwhile (RFC 7641 section 4.1).
 func TestResponseSentInOneMessageKeepsTheTransferOfANewerRegistration(t *testing.T) {
-	cc := newTestClient()
-	bw := New(cc, time.Minute, func(error) {}, nil)
-	remote := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5683}
-	token := message.Token{0x01}
-	observation := newFetchObservation(remote.String(), token, blockProtectionIdentity{})
-	register := func() uint64 {
-		bw.rememberFetchObservation(observation, sendingMatch{code: codes.FETCH, endpoint: remote.String()})
-		registered, ok := bw.fetchObservationMatch(observation)
-		require.True(t, ok)
-		return registered.generation
-	}
-	older := register()
-	storeFetchObserveTransferOf(t, bw, cc, remote, token, 41, older)
-	newer := register()
-	newerTransfer := storeFetchObserveTransferOf(t, bw, cc, remote, token, 42, newer)
-
 	for _, endsObservation := range []bool{false, true} {
-		msg := cc.AcquireMessage(t.Context())
-		msg.SetCode(codes.Content)
-		msg.SetToken(token)
-		if !endsObservation {
-			msg.SetObserve(3)
-		}
-		msg.SetBody(bytes.NewReader([]byte("small")))
-		w := responsewriter.New(msg, cc)
-		block, err := EncodeBlockOption(SZX1024, 0, true)
-		require.NoError(t, err)
-		require.NoError(t, bw.startSendingMessage(w, SZX1024, 64*1024, block, 43, sendingMatch{
-			code: codes.FETCH, endpoint: remote.String(), generation: older,
-			endsObservation: endsObservation, supersedesObservation: true,
-		}))
-		cc.ReleaseMessage(w.Message())
-		require.Nil(t, bw.sendingMessagesCache.Load(41), "the transfer of its own registration is dropped")
-		require.NotNil(t, bw.sendingMessagesCache.Load(42), "the transfer of the newer registration is kept")
-		require.False(t, newerTransfer.superseded.Load())
+		t.Run(fmt.Sprintf("endsObservation=%v", endsObservation), func(t *testing.T) {
+			cc := newTestClient()
+			bw := New(cc, time.Minute, func(error) {}, nil)
+			remote := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5683}
+			token := message.Token{0x01}
+			observation := newFetchObservation(remote.String(), token, blockProtectionIdentity{})
+			register := func() uint64 {
+				bw.rememberFetchObservation(observation, sendingMatch{code: codes.FETCH, endpoint: remote.String()})
+				registered, ok := bw.fetchObservationMatch(observation)
+				require.True(t, ok)
+				return registered.generation
+			}
+			older := register()
+			olderTransfer := storeFetchObserveTransferOf(t, bw, cc, remote, token, 41, older)
+			newer := register()
+			newerTransfer := storeFetchObserveTransferOf(t, bw, cc, remote, token, 42, newer)
+			require.NotNil(t, bw.sendingMessagesCache.Load(41), "the transfer of the older registration is stored")
+
+			msg := cc.AcquireMessage(t.Context())
+			msg.SetCode(codes.Content)
+			msg.SetToken(token)
+			if !endsObservation {
+				msg.SetObserve(3)
+			}
+			msg.SetBody(bytes.NewReader([]byte("small")))
+			w := responsewriter.New(msg, cc)
+			block, err := EncodeBlockOption(SZX1024, 0, true)
+			require.NoError(t, err)
+			require.NoError(t, bw.startSendingMessage(w, SZX1024, 64*1024, block, 43, sendingMatch{
+				code: codes.FETCH, endpoint: remote.String(), generation: older,
+				endsObservation: endsObservation, supersedesObservation: true,
+			}))
+			cc.ReleaseMessage(w.Message())
+			require.Nil(t, bw.sendingMessagesCache.Load(41), "the transfer of its own registration is dropped")
+			require.True(t, olderTransfer.superseded.Load())
+			require.NotNil(t, bw.sendingMessagesCache.Load(42), "the transfer of the newer registration is kept")
+			require.False(t, newerTransfer.superseded.Load())
+		})
 	}
 }
 
@@ -149,41 +154,72 @@ func TestStoredTransferCollisionWithATrackedRequest(t *testing.T) {
 
 // A notification written outside a handler that finds no FETCH registration
 // drops the transfers of the observation, which belong to no remembered
-// registration, in the same step as it checks the registration again: a
-// registration made in between, with the same endpoint, token and OSCORE
-// identity, keeps the transfer of its response (RFC 7641 section 4.1), and the
-// notification is stored under it.
+// registration, in the same step as it checks the registration again. A
+// registration with another query made in between, with the same endpoint,
+// token and OSCORE identity, keeps the transfer of its response (RFC 7641
+// section 4.1). The notification answers the registration that was missed,
+// so it is not stored as one of the new registration, whose payload it does
+// not answer (RFC 8132 section 2): a Block2 continuation gets the blocks of
+// the response to the new registration.
 func TestNotificationWithoutARegistrationKeepsTheTransferOfANewRegistration(t *testing.T) {
+	clientA := oscore.RequestInfo{Protected: true, RecipientID: []byte(testClientARecipientID)}
+	identity := blockProtectionIdentityFromRequestInfo(clientA)
+	token := message.Token{0x01}
+	s := newFetchObserveScope(t)
+	observation := newFetchObservation(s.remote.String(), token, identity)
+	// Registration A, whose registration is evicted: its transfer remains.
+	require.Equal(t, codes.Content, s.fetchQuery(token, nil, clientA, "a").code)
+	evicted := observationTransfers(s.bw, observation)
+	require.Len(t, evicted, 1)
+	s.bw.forgetFetchObservation(observation)
+
+	t.Cleanup(func() { afterFetchObservationMiss = nil })
+	registered := false
+	afterFetchObservationMiss = func() {
+		afterFetchObservationMiss = nil
+		// Registration B, with another query, is made after the notification
+		// of A missed its registration.
+		require.Equal(t, codes.Content, s.fetchQuery(token, nil, clientA, "b").code)
+		registered = true
+	}
+	s.notify(token, clientA, 'X')
+	require.True(t, registered, "the registration was made between the lookups")
+	for _, sending := range evicted {
+		require.True(t, sending.superseded.Load(), "the transfer of the evicted registration is dropped")
+	}
+
+	block1, err := EncodeBlockOption(SZX1024, 1, false)
+	require.NoError(t, err)
+	resumed := s.fetch(token, &block1, clientA)
+	require.Equal(t, codes.Content, resumed.code)
+	require.Equal(t, 2, s.handlerCalls, "the continuation is served from the stored transfer")
+	require.Equal(t, fetchObserveRepresentation('B')[testBlock1Size:2*testBlock1Size], resumed.payload,
+		"the continuation gets the response to registration B, not the notification of A")
+}
+
+// A FETCH notification whose transfer expired before it is stored, e.g. as
+// its context deadline passed, is not stored, so the caller releases it.
+func TestExpiredFetchNotificationIsNotStored(t *testing.T) {
 	cc := newTestClient()
 	bw := New(cc, time.Minute, func(error) {}, nil)
 	remote := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5683}
 	token := message.Token{0x01}
-	observation := newFetchObservation(remote.String(), token, blockProtectionIdentity{})
-	// The transfer of a registration that was evicted, so the observation has
-	// state but no registration.
-	evicted := storeFetchObserveTransfer(t, bw, cc, remote, token, 41)
-	var generation uint64
-	var newTransfer *sendingMessage
-	t.Cleanup(func() { afterFetchObservationMiss = nil })
-	afterFetchObservationMiss = func() {
-		afterFetchObservationMiss = nil
-		generation = bw.replaceFetchObservation(observation, sendingMatch{code: codes.FETCH, endpoint: remote.String()})
-		newTransfer = storeFetchObserveTransferOf(t, bw, cc, remote, token, 42, generation)
-	}
+	msg := cc.AcquireMessage(t.Context())
+	defer cc.ReleaseMessage(msg)
+	msg.SetToken(token)
+	sending := newSendingMessage(msg)
+	sending.requestCode = codes.FETCH
+	sending.endpoint = remote.String()
+	sending.observation = true
+	sending.observationToken = string(token)
+	element := bw.newFetchNotificationElement(42, sending, time.Now().Add(-time.Second))
 
-	notification := cc.AcquireMessage(t.Context())
-	defer cc.ReleaseMessage(notification)
-	notification.SetCode(codes.Content)
-	notification.SetToken(token)
-	notification.SetObserve(3)
-	match := bw.trackWrittenResponse(notification, remote.String(), blockProtectionIdentity{})
-
-	require.NotNil(t, newTransfer, "the registration was made between the lookups")
-	require.True(t, evicted.superseded.Load(), "the transfer of the evicted registration is dropped")
-	require.NotNil(t, bw.sendingMessagesCache.Load(42), "the transfer of the new registration is kept")
-	require.False(t, newTransfer.superseded.Load())
-	require.Equal(t, generation, match.generation, "the notification is stored under the new registration")
-	require.True(t, match.supersedesObservation)
+	require.False(t, bw.storeFetchNotification(42, element, false))
+	_, ok := bw.sendingMessagesCache.Map.Load(42)
+	require.False(t, ok)
+	_, ok = bw.sendingMessagesCache.Map.Load(notificationExchangeKey(42))
+	require.False(t, ok)
+	require.False(t, bw.hasFetchObservationState(fetchObservationOf(sending)))
 }
 
 // A final response written outside a handler that finds no FETCH
