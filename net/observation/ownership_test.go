@@ -1,6 +1,7 @@
 package observation
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -30,8 +31,86 @@ type endpointOwnershipClient struct {
 	remoteAddr net.Addr
 }
 
+type observationWriteClient struct {
+	ownershipClient
+	write func(*pool.Message) error
+}
+
+func (c *observationWriteClient) WriteMessage(msg *pool.Message) error {
+	if c.write != nil {
+		return c.write(msg)
+	}
+	return nil
+}
+
 func (c *endpointOwnershipClient) RemoteAddr() net.Addr {
 	return c.remoteAddr
+}
+
+func TestFetchObservationAddsAndRetainsRequestTag(t *testing.T) {
+	for _, test := range []struct {
+		name        string
+		requestTag  []byte
+		wantTag     []byte
+		wantRequest bool
+	}{
+		{name: "generated tag", wantRequest: false},
+		{name: "preserves supplied tag", requestTag: []byte("caller"), wantTag: []byte("caller"), wantRequest: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			cc := new(observationWriteClient)
+			handler := NewHandler[*observationWriteClient](cc, nil, nil)
+			var sentTag []byte
+			cc.write = func(request *pool.Message) error {
+				tag, err := request.RequestTag()
+				if err != nil {
+					return err
+				}
+				sentTag = bytes.Clone(tag)
+				response := pool.NewMessage(context.Background())
+				response.SetCode(codes.Content)
+				response.SetToken(request.Token())
+				response.SetObserve(0)
+				require.True(t, handler.HandleNotification(response))
+				return nil
+			}
+
+			req := pool.NewMessage(context.Background())
+			req.SetCode(codes.FETCH)
+			req.SetToken(message.Token("fetch"))
+			req.SetObserve(0)
+			require.NoError(t, req.SetPath("/records"))
+			req.SetBody(bytes.NewReader([]byte("selector")))
+			if len(test.requestTag) > 0 {
+				require.NoError(t, req.SetRequestTag(test.requestTag))
+			}
+
+			obs, err := handler.NewObservation(req, func(response *pool.Message) {
+				cc.ReleaseMessage(response)
+			})
+			require.NoError(t, err)
+			defer handler.ForgetObservation(req.Token())
+
+			if len(test.requestTag) == 0 {
+				require.Len(t, sentTag, message.MaxTokenSize)
+				require.False(t, req.HasOption(message.RequestTag), "automatically added tag must not mutate the caller's request")
+			} else {
+				require.Equal(t, test.requestTag, sentTag)
+				start, _, err := req.Options().Find(message.RequestTag)
+				require.NoError(t, err)
+				require.Equal(t, test.requestTag, req.Options()[start].Value)
+			}
+			var retainedTag []byte
+			for _, option := range obs.Request().Options {
+				if option.ID == message.RequestTag {
+					retainedTag = option.Value
+					break
+				}
+			}
+			require.Equal(t, sentTag, retainedTag, "continuations must retain the tag sent with the registration")
+			require.Equal(t, test.wantRequest, obs.registration.Options.HasOption(message.RequestTag), "Cancel repeats the registration as the caller made it")
+		})
+	}
 }
 
 func TestNotificationCleanupUsesMetadataBeforeCallback(t *testing.T) {

@@ -248,8 +248,28 @@ func readBodyKeepingOffset(req *pool.Message) (payload []byte, err error) {
 	return req.ReadBody()
 }
 
+// addFetchObservationRequestTag gives a FETCH registration without a
+// Request-Tag a unique one, so that the blockwise continuations of its
+// notifications stay scoped to its selector. It reports whether it added the
+// tag.
+func addFetchObservationRequestTag(req *pool.Message) (bool, error) {
+	if req.Code() != codes.FETCH || req.HasOption(message.RequestTag) {
+		return false, nil
+	}
+	requestTag, err := message.GetToken()
+	if err != nil {
+		return false, fmt.Errorf("cannot generate Request-Tag for FETCH observation: %w", err)
+	}
+	if err = req.SetRequestTag(requestTag); err != nil {
+		return false, fmt.Errorf("cannot set Request-Tag for FETCH observation: %w", err)
+	}
+	return true, nil
+}
+
 // NewObservation registers an observation with req, which Cancel repeats to
-// deregister.
+// deregister. A FETCH request without a Request-Tag is sent with a unique one,
+// kept for the blockwise continuations of its notifications; req itself is left
+// without it.
 func (h *Handler[C]) NewObservation(req *pool.Message, observeFunc func(req *pool.Message)) (*Observation[C], error) {
 	return h.NewObservationWithPrepare(req, nil, observeFunc)
 }
@@ -259,17 +279,30 @@ func (h *Handler[C]) NewObservation(req *pool.Message, observeFunc func(req *poo
 // Q-Block2 or a generated Request-Tag. prepare, if not nil, adds them to req
 // after the registration is copied: Cancel repeats the registration without
 // them, while notifications continue with req as sent. prepare must not
-// change the code, token or payload of req.
+// change the code, token or payload of req. A FETCH request still without a
+// Request-Tag after prepare is sent with a generated one, as by
+// NewObservation.
 func (h *Handler[C]) NewObservationWithPrepare(req *pool.Message, prepare func(req *pool.Message) error, observeFunc func(req *pool.Message)) (*Observation[C], error) {
 	reg, err := registration(req)
 	if err != nil {
 		return nil, err
 	}
-	if prepare == nil {
-		return h.newObservation(req, reg, reg, observeFunc)
+	if prepare != nil {
+		if err = prepare(req); err != nil {
+			return nil, err
+		}
 	}
-	if err = prepare(req); err != nil {
+	addedRequestTag, err := addFetchObservationRequestTag(req)
+	if err != nil {
 		return nil, err
+	}
+	if addedRequestTag {
+		// The tag is sent and kept for continuations, but not left in the
+		// caller's request.
+		defer req.Remove(message.RequestTag)
+	}
+	if prepare == nil && !addedRequestTag {
+		return h.newObservation(req, reg, reg, observeFunc)
 	}
 	options, err := req.Options().Clone()
 	if err != nil {
