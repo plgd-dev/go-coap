@@ -241,6 +241,10 @@ func TestQBlockRouteOverflowGivesUpTheLeastNeededResponse(t *testing.T) {
 		msg.SetOptionUint32(id, value)
 		return msg
 	}
+	withSequence := func(msg *pool.Message, sequence uint64) *pool.Message {
+		observation.SetAuthenticatedSequenceNumber(msg, sequence)
+		return msg
+	}
 	withCode := func(msg *pool.Message, code codes.Code) *pool.Message {
 		msg.SetCode(code)
 		return msg
@@ -359,7 +363,24 @@ func TestQBlockRouteOverflowGivesUpTheLeastNeededResponse(t *testing.T) {
 			name: "error response with Observe is no notification", capacity: 2,
 			queued:   []*pool.Message{withCode(overflowNotification(2), codes.NotFound), payload(1)},
 			incoming: overflowNotification(1),
-			want:     []string{"observe=2", overflowObserve1},
+			want:     []string{overflowNewest, overflowObserve1},
+		},
+		{
+			name: "redirection response with Observe is no notification", capacity: 2,
+			queued:   []*pool.Message{withCode(overflowNotification(2), codes.Code(3<<5)), payload(1)},
+			incoming: overflowNotification(1),
+			want:     []string{overflowNewest, overflowObserve1},
+		},
+		{
+			name: "continue with Observe is no notification", capacity: 2,
+			queued:   []*pool.Message{withCode(overflowNotification(2), codes.Continue), payload(1)},
+			incoming: overflowNotification(1),
+			want:     []string{overflowNewest, overflowObserve1},
+		},
+		{
+			name: "plain notifications are not ordered by an authenticated sequence", capacity: 1,
+			queued: []*pool.Message{withSequence(overflowNotification(5), 9)}, incoming: overflowNotification(6),
+			want: []string{"observe=6"},
 		},
 		{
 			name: "OSCORE notification with Partial IV 0 is fresher than one without a Partial IV", capacity: 1,
@@ -588,8 +609,9 @@ func TestQBlockAuthenticatedNotificationOrdering(t *testing.T) {
 		"authenticated ordering accepts the next full-width sequence across the Observe wrap")
 
 	response.SetContext(context.Background())
+	response.SetObserve(0x800001)
 	require.False(t, sequence.validNotification(response, now),
-		"a notification without a Partial IV is older than an authenticated one")
+		"a notification without a Partial IV is older than an authenticated one, whatever its Observe value")
 }
 
 func TestQBlockNotificationWithoutPartialIVIsTheOldest(t *testing.T) {
