@@ -195,7 +195,7 @@ func TestQBlockRouteOverflowGivesUpTheLeastNeededResponse(t *testing.T) {
 		{name: "freshest notification outlives payloads", capacity: 2, queued: []*pool.Message{overflowNotification(7), payload(1)}, incoming: payload(2), want: []string{"observe=7", overflowPayload}},
 		{name: "payload gives way to the freshest notification", capacity: 2, queued: []*pool.Message{payload(1), payload(2)}, incoming: overflowNotification(7), want: []string{overflowPayload, "observe=7"}},
 		{name: "freshest notification gives way to a report", capacity: 1, queued: []*pool.Message{overflowNotification(1)}, incoming: control(codes.RequestEntityIncomplete), want: []string{overflowReport}},
-		{name: "piggybacked deregistration payload outlives payloads", capacity: 1, queued: []*pool.Message{deregisteredPayload(0)}, incoming: payload(2), want: []string{"payload=0"}},
+		{name: "piggybacked deregistration payload outlives a late notification", capacity: 1, queued: []*pool.Message{deregisteredPayload(0)}, incoming: overflowNotification(5), want: []string{"payload=0"}},
 		{name: "deregistration response is no notification", capacity: 1, queued: []*pool.Message{deregistered(1)}, incoming: overflowNotification(2), want: []string{"observe=1"}},
 		{name: "payload gives way to a report", capacity: 2, queued: []*pool.Message{payload(1), payload(2)}, incoming: control(codes.RequestEntityIncomplete), want: []string{overflowPayload, overflowReport}},
 		{name: "newest payload is dropped", capacity: 2, queued: []*pool.Message{payload(1), payload(2)}, incoming: payload(3), want: []string{overflowPayload, "payload=2"}},
