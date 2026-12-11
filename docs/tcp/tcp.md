@@ -72,3 +72,12 @@ detected before transmission, `Conn.WriteWithContext` can return a
 `*net/client.RequestNotSentError` wrapping the context error. Use `errors.Is`
 to check for `context.Canceled` or `context.DeadlineExceeded` rather than
 comparing errors directly.
+
+## Observe
+
+A request without a token cannot register an observation, because its
+response could not be told apart from a later notification. `DoObserve`
+always requires a token. `Do` and `WriteMessage` return
+`limitparallelrequests.ErrTokenlessObserve` for a tokenless request of any
+method that carries an Observe option other than a single deregistration
+(`Observe: 1`). Set a token, or use `Observe`, which generates one.

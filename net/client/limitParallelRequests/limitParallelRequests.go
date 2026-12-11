@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"math"
 	"net"
@@ -18,6 +19,9 @@ import (
 	coapSync "github.com/plgd-dev/go-coap/v3/pkg/sync"
 	"golang.org/x/sync/semaphore"
 )
+
+// ErrTokenlessObserve indicates that a tokenless request cannot register an observation.
+var ErrTokenlessObserve = errors.New("tokenless requests cannot register an observation")
 
 type (
 	DoFunc        = func(req *pool.Message) (*pool.Message, error)
@@ -385,7 +389,12 @@ func (c *LimitParallelRequests) releaseEndpoint(endpointLimitKey string) {
 // If a tokenless request may have been sent but fails without a response,
 // further tokenless requests are blocked to prevent late-response miscorrelation. Recreate the connection
 // to unblock tokenless requests; token-based requests remain usable.
+// A tokenless request cannot register an observation (ErrTokenlessObserve):
+// set a token, or use DoObserve, which requires one.
 func (c *LimitParallelRequests) Do(req *pool.Message) (*pool.Message, error) {
+	if err := ValidateTokenlessObserve(req); err != nil {
+		return nil, err
+	}
 	endpointLimitKey := c.endpointKey(req.Options())
 	if err := c.acquireEndpoint(req.Context(), endpointLimitKey); err != nil {
 		return nil, fmt.Errorf("cannot process request %v for client endpoint limit: %w", req, err)
@@ -398,7 +407,42 @@ func (c *LimitParallelRequests) Do(req *pool.Message) (*pool.Message, error) {
 	return c.do(req)
 }
 
+// ValidateTokenlessObserve returns ErrTokenlessObserve when req has no token
+// and an Observe option other than a single deregistration (Observe 1, RFC 7641
+// section 3.6). The response to such a request could not be told apart from a
+// notification of the observation it registers.
+func ValidateTokenlessObserve(req *pool.Message) error {
+	if len(req.Token()) != 0 {
+		return nil
+	}
+	options := req.Options()
+	first, last, err := options.Find(message.Observe)
+	if errors.Is(err, message.ErrOptionNotFound) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrTokenlessObserve, err)
+	}
+	if last-first != 1 {
+		return fmt.Errorf("%w: more than one Observe option", ErrTokenlessObserve)
+	}
+	if len(options[first].Value) > 3 {
+		return fmt.Errorf("%w: invalid Observe option", ErrTokenlessObserve)
+	}
+	observe, _, err := message.DecodeUint32(options[first].Value)
+	if err != nil {
+		return fmt.Errorf("%w: invalid Observe option: %w", ErrTokenlessObserve, err)
+	}
+	if observe != 1 {
+		return fmt.Errorf("%w: Observe %v", ErrTokenlessObserve, observe)
+	}
+	return nil
+}
+
 func (c *LimitParallelRequests) DoObserve(req *pool.Message, observeFunc func(req *pool.Message)) (Observation, error) {
+	if len(req.Token()) == 0 {
+		return nil, ErrTokenlessObserve
+	}
 	endpointLimitKey := c.endpointKey(req.Options())
 	if err := c.acquireEndpoint(req.Context(), endpointLimitKey); err != nil {
 		return nil, fmt.Errorf("cannot process observe request %v for client endpoint limit: %w", req, err)
