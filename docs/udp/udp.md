@@ -194,6 +194,19 @@ Confirmable response receives an Empty RST. Observe peer validation fails
 closed: if the observation has no recorded peer endpoint, a notification from
 an unpaired Block2 response is not accepted.
 
+An Observe callback runs for one notification at a time, in the order the
+notifications were accepted. It may send requests on the same connection and
+wait for their responses. A notification that arrives meanwhile is delivered
+after the callback returns; if several arrive, only the newest is delivered,
+because it supersedes the others (RFC 7641, Section 3.4). A response that ends
+the observation is delivered last. Once the observation is canceled, no
+notification that is kept or accepted afterwards is delivered; a callback for
+a notification already being dispatched may still run. The message passed to the callback is released when
+it returns, unless the callback hijacks it.
+
+Registering another observation from a callback needs a confirmable
+registration request.
+
 The default handlers reject unclaimed Confirmable responses, including
 notifications for unknown tokens, with an empty Reset. Custom handlers can
 handle unsolicited responses themselves.

@@ -415,6 +415,21 @@ type Observation[C Client] struct {
 	registrationState   atomic.Int32
 	observationHandler  *Handler[C]
 
+	// callbacks orders observeFunc calls; see enqueue.
+	callbacks struct {
+		mutex   sync.Mutex
+		running bool
+		// ended is set once a response that ends the observation is accepted.
+		ended bool
+		// pending is a copy of the newest notification that arrived while a
+		// callback ran; pendingGeneration is its generation when kept.
+		pending           *pool.Message
+		pendingGeneration uint64
+		// pendingOwned is false for a hijacked original kept because copying
+		// a final response failed; nothing releases it.
+		pendingOwned bool
+	}
+
 	private struct { // members guarded by mutex
 		mutex                    sync.Mutex
 		obsSequence              uint32
@@ -465,14 +480,11 @@ func (o *Observation[C]) handleNotification(r *pool.Message) bool {
 	if !o.active.Load() {
 		return false
 	}
-	// A notification admitted before cleanup may finish after cancellation.
-	shouldCleanUp := o.handle(r)
-	if shouldCleanUp {
-		o.cleanUp()
-	}
-	return true
+	return o.handle(r)
 }
 
+// handle delivers r to observeFunc unless a response that ended the
+// observation was accepted before it, which it reports by returning false.
 func (o *Observation[C]) handle(r *pool.Message) bool {
 	hasObserve := r.HasOption(message.Observe)
 	unprotectedProcessingError := oscore.IsUnprotectedProcessingError(r.Context())
@@ -489,20 +501,143 @@ func (o *Observation[C]) handle(r *pool.Message) bool {
 		o.respObservationChan = nil
 	}
 	if o.registrationState.Load() == registrationFailed {
+		// Matched, so not passed on, but not delivered.
+		return true
+	}
+	shouldCleanUp := !hasObserve && !unprotectedProcessingError
+	o.callbacks.mutex.Lock()
+	if o.callbacks.ended || (!shouldCleanUp && !o.active.Load()) {
+		// A response that ended the observation was accepted before r, or the
+		// observation was canceled since r was admitted.
+		o.callbacks.mutex.Unlock()
 		return false
 	}
+	// The sequence check and the hand-off share the lock, so callbacks run in
+	// the order the check accepted the notifications.
 	notify := o.wantBeNotified(r)
+	if shouldCleanUp {
+		o.callbacks.ended = true
+	}
+	var logged func()
 	if o.observationHandler.debug != nil {
+		// Read r before another goroutine may get it.
 		observeValue, observeErr := r.Observe()
 		if observeErr != nil {
 			observeValue = 0
 		}
-		o.observationHandler.debugf("observation: callback accepted=%t code=%v mid=%d token=%x observe=%v", notify, r.Code(), r.MessageID(), r.Token(), observeValue)
+		code, messageID, token := r.Code(), r.MessageID(), append(message.Token(nil), r.Token()...)
+		logged = func() {
+			o.observationHandler.debugf("observation: callback accepted=%t code=%v mid=%d token=%x observe=%v", notify, code, messageID, token, observeValue)
+		}
 	}
-	if notify {
-		o.observeFunc(r)
+	run := notify && o.enqueue(r, unprotectedProcessingError, shouldCleanUp)
+	o.callbacks.mutex.Unlock()
+	if logged != nil {
+		logged()
 	}
-	return !hasObserve && !unprotectedProcessingError
+	if shouldCleanUp {
+		// End the observation before its last callback runs, which may block.
+		o.cleanUp()
+	}
+	if run {
+		o.runCallbacks(r)
+	}
+	return true
+}
+
+// enqueue hands r over for observeFunc and reports whether the caller must run
+// the callbacks. The caller holds callbacks.mutex.
+//
+// A callback may wait for a response, for example to a request it sends; the
+// transport then dispatches further messages from another goroutine. A
+// notification that arrives while a callback runs does not wait for it, which
+// could deadlock with that response: a copy of it is kept, and the goroutine
+// running the callback calls observeFunc with the copy once the callback
+// returns. Only the newest such notification is kept: it supersedes the ones
+// before it (RFC 7641, Section 3.4), and a response that ends the observation
+// is the last one accepted. An error response that failed OSCORE verification
+// does not replace a kept notification (RFC 8613, Section 8.4). The transport
+// keeps ownership of r; the copy is released after its callback unless
+// observeFunc hijacks it. The copy, body included, is made under
+// callbacks.mutex, which delays other dispatches for this observation only.
+func (o *Observation[C]) enqueue(r *pool.Message, unprotected, final bool) bool {
+	if !o.callbacks.running {
+		o.callbacks.running = true
+		return true
+	}
+	if unprotected && o.callbacks.pending != nil && o.callbacks.pending.HasOption(message.Observe) {
+		return false
+	}
+	o.releasePending()
+	kept := o.client().AcquireMessage(r.Context())
+	if err := r.Clone(kept); err != nil {
+		o.client().ReleaseMessage(kept)
+		if o.observationHandler.debug != nil {
+			o.observationHandler.debugf("observation: cannot copy notification mid=%d token=%x: %v", r.MessageID(), r.Token(), err)
+		}
+		if !final {
+			return false
+		}
+		// The end of the observation must reach observeFunc: keep r itself.
+		// The transport does not release a hijacked message, and neither does
+		// runCallbacks.
+		r.Hijack()
+		o.callbacks.pending = r
+		o.callbacks.pendingOwned = false
+		return false
+	}
+	kept.SetMatchedByMessageID(r.MatchedByMessageID())
+	o.callbacks.pending = kept
+	o.callbacks.pendingGeneration = kept.Generation()
+	o.callbacks.pendingOwned = true
+	return false
+}
+
+// releasePending releases the kept notification, if any. The caller holds
+// callbacks.mutex.
+func (o *Observation[C]) releasePending() {
+	if o.callbacks.pending != nil && o.callbacks.pendingOwned {
+		o.client().ReleaseMessage(o.callbacks.pending)
+	}
+	o.callbacks.pending = nil
+}
+
+// runCallbacks calls observeFunc with r and then with each kept notification,
+// until none is left. A kept notification is dropped once the observation was
+// canceled, unless it ended the observation, or once the connection closed.
+func (o *Observation[C]) runCallbacks(r *pool.Message) {
+	o.observeFunc(r)
+	for {
+		o.callbacks.mutex.Lock()
+		if o.callbacks.pending != nil && (o.client().Context().Err() != nil || (!o.active.Load() && !o.callbacks.ended)) {
+			o.releasePending()
+		}
+		kept, generation, owned := o.callbacks.pending, o.callbacks.pendingGeneration, o.callbacks.pendingOwned
+		o.callbacks.pending = nil
+		o.callbacks.running = kept != nil
+		o.callbacks.mutex.Unlock()
+		if kept == nil {
+			return
+		}
+		o.observeFunc(kept)
+		if owned {
+			o.releaseKept(kept, generation)
+		}
+	}
+}
+
+// releaseKept releases a kept notification after its callback, unless the
+// callback took it over with Hijack.
+func (o *Observation[C]) releaseKept(kept *pool.Message, generation uint64) {
+	if releaser, ok := any(o.client()).(interface {
+		ReleaseMessageIfNotHijacked(*pool.Message, uint64)
+	}); ok {
+		releaser.ReleaseMessageIfNotHijacked(kept, generation)
+		return
+	}
+	if !kept.IsHijacked() && kept.Generation() == generation {
+		o.client().ReleaseMessage(kept)
+	}
 }
 
 func (o *Observation[C]) cleanUp() bool {
