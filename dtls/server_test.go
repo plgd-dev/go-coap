@@ -617,6 +617,8 @@ type blockedHandlerServer struct {
 	release    func()
 	serveDone  chan struct{}
 	readerDone chan struct{}
+	// received gets the datagrams the server sends, while it has room.
+	received chan []byte
 
 	errorsMutex sync.Mutex
 	errors      []error
@@ -632,6 +634,7 @@ func newBlockedHandlerServer(t *testing.T, opts ...dtlsServer.Option) *blockedHa
 		release:    sync.OnceFunc(func() { close(releaseCh) }),
 		serveDone:  make(chan struct{}),
 		readerDone: make(chan struct{}),
+		received:   make(chan []byte, 16),
 	}
 	opts = append([]dtlsServer.Option{
 		options.WithHandlerFunc(func(_ *responsewriter.ResponseWriter[*client.Conn], r *pool.Message) {
@@ -661,8 +664,13 @@ func newBlockedHandlerServer(t *testing.T, opts ...dtlsServer.Option) *blockedHa
 		defer close(b.readerDone)
 		buf := make([]byte, 1500)
 		for {
-			if _, err := clientSide.Read(buf); err != nil {
+			n, err := clientSide.Read(buf)
+			if err != nil {
 				return
+			}
+			select {
+			case b.received <- bytes.Clone(buf[:n]):
+			default:
 			}
 		}
 	}()
@@ -774,22 +782,140 @@ func (b *blockedHandlerServer) waitForConfirmableHandled(t *testing.T) {
 	}, Timeout, time.Millisecond)
 }
 
-// TestServerDropsOversizedDatagram verifies that, as on the UDP server, a
-// datagram over the max message size is reported and dropped, and the DTLS
-// session goes on.
+// TestServerDropsOversizedDatagram verifies that a datagram over the max
+// message size is reported and dropped, a confirmable one rejected with a
+// Reset (RFC 7252 section 4.2), and that the DTLS session goes on.
 func TestServerDropsOversizedDatagram(t *testing.T) {
 	b := newBlockedHandlerServer(t, options.WithMaxMessageSize(16))
 	cc := <-b.conn
 	require.NoError(t, b.clientSide.SetWriteDeadline(time.Now().Add(Timeout)))
-	_, err := b.clientSide.Write(append([]byte{0x50, 0x01, 0x00, 0x01, 0xff}, make([]byte, 32)...))
+	_, err := b.clientSide.Write(append([]byte{0x40, 0x01, 0x12, 0x34, 0xff}, make([]byte, 32)...))
 	require.NoError(t, err)
 	require.NoError(t, b.clientSide.SetWriteDeadline(time.Time{}))
+	select {
+	case rst := <-b.received:
+		require.Equal(t, []byte{0x70, 0x00, 0x12, 0x34}, rst)
+	case <-time.After(Timeout):
+		t.Fatal("no reset for the oversized confirmable message")
+	}
 	b.waitForConfirmableHandled(t)
 	require.True(t, b.hasErrorContaining("max message size(16) was exceeded 37"))
 	require.Zero(t, b.nonHandled.Load())
 	select {
 	case <-cc.Done():
 		t.Fatal("session ended")
+	default:
+	}
+}
+
+// newPSKConfig returns a DTLS configuration with a pre-shared key, for both
+// the server and the client.
+func newPSKConfig() *piondtls.Config {
+	return &piondtls.Config{
+		PSK: func([]byte) ([]byte, error) {
+			return []byte{0xAB, 0xC1, 0x23}, nil
+		},
+		PSKIdentityHint: []byte("Pion DTLS Server"),
+		CipherSuites:    []piondtls.CipherSuiteID{piondtls.TLS_PSK_WITH_AES_128_CCM_8},
+	}
+}
+
+// errorRecorder collects reported errors.
+type errorRecorder struct {
+	mutex  sync.Mutex
+	errors []error
+}
+
+func (r *errorRecorder) record(err error) {
+	r.mutex.Lock()
+	defer r.mutex.Unlock()
+	r.errors = append(r.errors, err)
+}
+
+func (r *errorRecorder) contains(text string) bool {
+	r.mutex.Lock()
+	defer r.mutex.Unlock()
+	for _, err := range r.errors {
+		if strings.Contains(err.Error(), text) {
+			return true
+		}
+	}
+	return false
+}
+
+// serveDTLS serves a DTLS listener with opts until the test ends and returns
+// its address.
+func serveDTLS(t *testing.T, opts ...dtlsServer.Option) string {
+	l, err := coapNet.NewDTLSListener("udp", "127.0.0.1:0", newPSKConfig())
+	require.NoError(t, err)
+	sd := dtls.NewServer(opts...)
+	serveDone := make(chan struct{})
+	go func() {
+		defer close(serveDone)
+		assert.NoError(t, sd.Serve(l))
+	}()
+	t.Cleanup(func() {
+		sd.Stop()
+		<-serveDone
+		_ = l.Close()
+	})
+	return l.Addr().String()
+}
+
+// TestServerDropsRecordLargerThanMTU verifies that a DTLS record larger than
+// the read buffer (MTU) of the server is reported and dropped, and that the
+// session goes on.
+func TestServerDropsRecordLargerThanMTU(t *testing.T) {
+	var serverErrors errorRecorder
+	addr := serveDTLS(t,
+		options.WithMTU(256),
+		options.WithErrors(serverErrors.record),
+		options.WithHandlerFunc(func(w *responsewriter.ResponseWriter[*client.Conn], _ *pool.Message) {
+			assert.NoError(t, w.SetResponse(codes.Changed, message.TextPlain, nil))
+		}),
+	)
+	cc, err := dtls.Dial(addr, newPSKConfig())
+	require.NoError(t, err)
+	defer func() {
+		_ = cc.Close()
+		<-cc.Done()
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	_, err = cc.Post(ctx, "/a", message.TextPlain, bytes.NewReader(make([]byte, 512)))
+	require.Error(t, err)
+	require.True(t, serverErrors.contains("dropping DTLS record (read buffer MTU(256))"))
+
+	ctx, cancel = context.WithTimeout(context.Background(), Timeout)
+	defer cancel()
+	resp, err := cc.Post(ctx, "/a", message.TextPlain, bytes.NewReader(make([]byte, 16)))
+	require.NoError(t, err)
+	require.Equal(t, codes.Changed, resp.Code())
+}
+
+// TestClientReportsOversizedDatagram verifies that a DTLS client reports a
+// datagram over its max message size, which it drops.
+func TestClientReportsOversizedDatagram(t *testing.T) {
+	addr := serveDTLS(t, options.WithHandlerFunc(func(w *responsewriter.ResponseWriter[*client.Conn], _ *pool.Message) {
+		assert.NoError(t, w.SetResponse(codes.Content, message.TextPlain, bytes.NewReader(make([]byte, 256))))
+	}))
+	var clientErrors errorRecorder
+	cc, err := dtls.Dial(addr, newPSKConfig(), options.WithMaxMessageSize(64), options.WithErrors(clientErrors.record))
+	require.NoError(t, err)
+	defer func() {
+		_ = cc.Close()
+		<-cc.Done()
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	_, err = cc.Get(ctx, "/a")
+	require.Error(t, err)
+	require.True(t, clientErrors.contains("max message size(64) was exceeded"))
+	select {
+	case <-cc.Done():
+		t.Fatal("client connection ended")
 	default:
 	}
 }

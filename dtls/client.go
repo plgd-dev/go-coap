@@ -181,6 +181,8 @@ func Client(conn *dtls.Conn, opts ...udp.Option) *udpClient.Conn {
 		cfg.MTU,
 		cfg.CloseSocket,
 	)
+	// Report datagrams the session drops, such as those over the max message size.
+	session.SetErrors(errorsFunc)
 	cc := udpClient.NewConnWithOpts(session,
 		&cfg,
 		udpClient.WithBlockWise(createBlockWise),

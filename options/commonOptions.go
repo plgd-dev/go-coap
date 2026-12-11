@@ -374,6 +374,12 @@ func (o MaxMessageSizeOpt) UDPClientApply(cfg *udpClient.Config) {
 }
 
 // WithMaxMessageSize limit size of processed message.
+//
+// A DTLS connection, like a UDP client connection, reads at most MTU bytes of a
+// datagram (see WithMTU) and drops and reports a larger one, so a limit above
+// the MTU does not apply to the datagrams it receives. A received datagram
+// over the limit is dropped and reported to the errors callback; a DTLS
+// connection rejects a confirmable one with a Reset and goes on.
 func WithMaxMessageSize(maxMessageSize uint32) MaxMessageSizeOpt {
 	return MaxMessageSizeOpt{maxMessageSize: maxMessageSize}
 }

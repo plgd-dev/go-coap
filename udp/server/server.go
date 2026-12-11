@@ -328,9 +328,9 @@ func (s *Server) handlePacketError(l *coapNet.UDPConn, cc *client.Conn, created 
 }
 
 // receivedMessageQueueSize is the size of the received message queue of a
-// connection (see blockwise.ReceivedMessageQueueSize).
+// connection (see queuefull.ReceivedMessageQueueSize).
 func (s *Server) receivedMessageQueueSize() int {
-	return blockwise.ReceivedMessageQueueSize(s.cfg.ReceivedMessageQueueSize, s.cfg.QBlockwiseMode, s.cfg.QBlockwiseConfig)
+	return queuefull.ReceivedMessageQueueSize(s.cfg.ReceivedMessageQueueSize, s.cfg.QBlockwiseMode, s.cfg.QBlockwiseConfig)
 }
 
 // reportQueueFull reports messages dropped for a full received message queue
@@ -400,6 +400,8 @@ func (s *Server) Serve(l *coapNet.UDPConn) error {
 		s.handleInactivityMonitors(now)
 		return s.ctx.Err() == nil
 	})
+	// Report the drops that the rate limit has not reported yet.
+	defer s.queueFull.Flush(s.cfg.Errors)
 
 	for {
 		packet, err := s.readIncomingDatagram(l, m)

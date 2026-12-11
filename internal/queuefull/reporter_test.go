@@ -37,4 +37,10 @@ func TestReporterIsRateLimited(t *testing.T) {
 	require.Contains(t, reports[2].Error(), "(1 dropped since the last report")
 	r.Flush(report)
 	require.Len(t, reports, 3, "nothing is left to flush")
+
+	// Without an errors function, nothing is reported.
+	var quiet Reporter
+	quiet.Report(nil, from, errQueueFull)
+	quiet.Flush(nil)
+	require.Zero(t, quiet.drops)
 }

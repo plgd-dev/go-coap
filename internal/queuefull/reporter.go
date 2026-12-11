@@ -1,5 +1,5 @@
-// Package queuefull reports messages that a server drops because the received
-// message queue of a connection is full.
+// Package queuefull sizes the received message queue of a server connection
+// and reports messages that a server drops because that queue is full.
 package queuefull
 
 import (
@@ -44,7 +44,9 @@ func (r *Reporter) Flush(errors func(error)) {
 }
 
 func (r *Reporter) report(errors func(error)) {
-	errors(fmt.Errorf("dropping incoming messages (%d dropped since the last report, the last from %v): %w", r.drops, r.lastFrom, r.lastErr))
+	if errors != nil {
+		errors(fmt.Errorf("dropping incoming messages (%d dropped since the last report, the last from %v): %w", r.drops, r.lastFrom, r.lastErr))
+	}
 	r.drops = 0
 	r.lastFrom = nil
 	r.lastErr = nil

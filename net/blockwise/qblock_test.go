@@ -143,21 +143,3 @@ func TestQBlockCompatibilityLimitsAndExpiration(t *testing.T) {
 	b.CheckExpirations(time.Now().Add(248 * time.Second))
 	require.Equal(t, codes.Empty, send(4), "expiration must reach the extracted engine")
 }
-
-func TestReceivedMessageQueueSize(t *testing.T) {
-	maxPayloads := func(n int64) blockwise.QBlockwiseConfig {
-		config := qblock.DefaultConfig()
-		config.MaxPayloads = n
-		return config
-	}
-	require.Equal(t, 16, blockwise.ReceivedMessageQueueSize(16, blockwise.QBlockwiseDisabled, maxPayloads(256)))
-	require.Equal(t, 20, blockwise.ReceivedMessageQueueSize(16, blockwise.QBlockwiseAuto, qblock.Config{}), "the default MAX_PAYLOADS is 10")
-	require.Equal(t, 512, blockwise.ReceivedMessageQueueSize(16, blockwise.QBlockwiseAuto, maxPayloads(256)))
-	require.Equal(t, 1000, blockwise.ReceivedMessageQueueSize(1000, blockwise.QBlockwiseAuto, maxPayloads(256)))
-	// An invalid configuration, which Serve refuses, does not widen the queue.
-	require.Equal(t, 16, blockwise.ReceivedMessageQueueSize(16, blockwise.QBlockwiseAuto, maxPayloads(1<<62)))
-	// A size below 1 is left to the connection, which keeps room for one message.
-	require.Equal(t, 0, blockwise.ReceivedMessageQueueSize(0, blockwise.QBlockwiseDisabled, qblock.Config{}))
-	require.Equal(t, -1, blockwise.ReceivedMessageQueueSize(-1, blockwise.QBlockwiseDisabled, qblock.Config{}))
-	require.Equal(t, 20, blockwise.ReceivedMessageQueueSize(-1, blockwise.QBlockwiseAuto, qblock.Config{}))
-}
