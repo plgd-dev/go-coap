@@ -169,9 +169,15 @@ func testConnObserveCallbackWaitingForResponseKeepsOrder(t *testing.T, wait func
 	require.False(t, overlapped.Load(), "Observe callbacks overlapped")
 	mutex.Lock()
 	defer mutex.Unlock()
-	// Notification 2 arrived while the first callback ran and was superseded
-	// by notification 3 before that callback returned.
-	require.Equal(t, []uint32{1, 3}, seen)
+	// Notification 2 is superseded by notification 3 when both arrive before
+	// the first callback returns; the response can be processed before
+	// notification 3 is, and then notification 2 is delivered first. Either
+	// way the callbacks run in order.
+	if len(seen) == 3 {
+		require.Equal(t, []uint32{1, 2, 3}, seen)
+	} else {
+		require.Equal(t, []uint32{1, 3}, seen)
+	}
 	require.Empty(t, serverErrs)
 }
 
