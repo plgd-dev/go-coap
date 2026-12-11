@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"log"
 	"net"
 	"runtime"
@@ -30,6 +31,76 @@ import (
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sync/semaphore"
 )
+
+func TestServerReceiveLoopDoesNotBlockOnFullPeerQueue(t *testing.T) {
+	listener, err := coapNet.NewListenUDP("udp4", "")
+	require.NoError(t, err)
+	serverAddr, ok := listener.LocalAddr().(*net.UDPAddr)
+	require.True(t, ok)
+	slowPeer, err := net.DialUDP("udp4", nil, serverAddr)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, slowPeer.Close()) }()
+	slowPeerAddr := slowPeer.LocalAddr().String()
+	fastPeer, err := net.DialUDP("udp4", nil, serverAddr)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, fastPeer.Close()) }()
+
+	slowStarted := make(chan struct{}, 1)
+	releaseSlowHandler := make(chan struct{})
+	queueFull := make(chan error, 1)
+	server := udp.NewServer(
+		options.WithReceivedMessageQueueSize(1),
+		options.WithErrors(func(err error) {
+			if errors.Is(err, client.ErrReceivedMessageQueueFull) {
+				queueFull <- err
+			}
+		}),
+		options.WithHandlerFunc(func(w *responsewriter.ResponseWriter[*client.Conn], _ *pool.Message) {
+			if w.Conn().RemoteAddr().String() == slowPeerAddr {
+				select {
+				case slowStarted <- struct{}{}:
+				default:
+				}
+				<-releaseSlowHandler
+			}
+			assert.NoError(t, w.SetResponse(codes.Content, message.TextPlain, nil))
+		}),
+	)
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		assert.NoError(t, server.Serve(listener))
+	}()
+	defer func() {
+		close(releaseSlowHandler)
+		server.Stop()
+		wg.Wait()
+	}()
+
+	writeRequest := func(peer *net.UDPConn, mid uint16) {
+		_, writeErr := peer.Write([]byte{0x40, byte(codes.GET), byte(mid >> 8), byte(mid)})
+		require.NoError(t, writeErr)
+	}
+	writeRequest(slowPeer, 0x1001)
+	select {
+	case <-slowStarted:
+	case <-time.After(time.Second):
+		t.Fatal("slow peer handler did not start")
+	}
+	writeRequest(slowPeer, 0x1002)
+	writeRequest(slowPeer, 0x1003)
+	select {
+	case err := <-queueFull:
+		require.ErrorIs(t, err, client.ErrReceivedMessageQueueFull)
+	case <-time.After(time.Second):
+		t.Fatal("full peer queue was not reported")
+	}
+
+	response := sendAndReadUDPDatagram(t, fastPeer, []byte{0x40, byte(codes.GET), 0x20, 0x01})
+	require.GreaterOrEqual(t, len(response), 2)
+	require.Equal(t, byte(codes.Content), response[1], "unrelated peer must be served while the slow peer queue is full")
+}
 
 func sendAndReadUDPDatagram(t *testing.T, c *net.UDPConn, req []byte) []byte {
 	t.Helper()

@@ -77,6 +77,10 @@ func (m pendingConfirmableInactivityMonitor) CheckInactivity(now time.Time, cc *
 // message with a Reset message (RFC 7252 section 4.2).
 var ErrMessageReset = errors.New("message rejected by peer with Reset")
 
+// ErrReceivedMessageQueueFull is returned when a non-blocking receive queue
+// enqueue cannot accept a message.
+var ErrReceivedMessageQueueFull = errors.New("received message queue is full")
+
 // MalformedMessageError contains best-effort CoAP header metadata extracted
 // during decode failure. HasHeader indicates whether Type and MessageID are
 // valid and can be used by callers for protocol-level decisions.
@@ -563,8 +567,13 @@ func normalizeConnConfig(cfg *Config) {
 	if cfg.GetToken == nil {
 		cfg.GetToken = message.GetToken
 	}
-	if cfg.ReceivedMessageQueueSize < 0 {
-		cfg.ReceivedMessageQueueSize = 0
+	if cfg.ReceivedMessageQueueSize < 1 {
+		// ProcessNonBlocking checks for free queue capacity before it commits
+		// receive state (OSCORE records, message ID handlers); an unbuffered
+		// queue cannot report that, so keep room for at least one message.
+		// This applies to every UDP and DTLS connection, also to one that
+		// uses only the blocking Process.
+		cfg.ReceivedMessageQueueSize = 1
 	}
 }
 
@@ -2652,6 +2661,19 @@ func qBlockCanUseUnknownCriticalOption(req *pool.Message) bool {
 }
 
 func (cc *Conn) Process(cm *coapNet.ControlMessage, datagram []byte) error {
+	return cc.process(cm, datagram, false)
+}
+
+// ProcessNonBlocking processes a datagram without blocking when the received
+// message queue is full. In that case the message is dropped and
+// ErrReceivedMessageQueueFull is returned. It must not be called concurrently
+// with itself or with Process on the same connection: it checks the queue
+// before it commits receive state, which relies on being its only producer.
+func (cc *Conn) ProcessNonBlocking(cm *coapNet.ControlMessage, datagram []byte) error {
+	return cc.process(cm, datagram, true)
+}
+
+func (cc *Conn) process(cm *coapNet.ControlMessage, datagram []byte, nonBlocking bool) error {
 	if cc.oscoreOuterBlockwiseErr != nil {
 		return cc.oscoreOuterBlockwiseErr
 	}
@@ -2685,6 +2707,9 @@ func (cc *Conn) Process(cm *coapNet.ControlMessage, datagram []byte) error {
 		cc.ReleaseMessage(req)
 		return nil
 	}
+	if cc.dropForFullQueue(req, nonBlocking) {
+		return ErrReceivedMessageQueueFull
+	}
 	if cc.processIncomingOSCOREMessage(req, datagram) {
 		return nil
 	}
@@ -2694,7 +2719,7 @@ func (cc *Conn) Process(cm *coapNet.ControlMessage, datagram []byte) error {
 	if accepted, err := cc.monitorRequest(req); !accepted {
 		return err
 	}
-	return cc.enqueueIncomingRequest(req)
+	return cc.enqueueIncomingRequest(req, nonBlocking)
 }
 
 // monitorRequest runs the request monitor, if one is set, and reports whether
@@ -2723,7 +2748,33 @@ func (cc *Conn) monitorRequest(req *pool.Message) (bool, error) {
 	return true, nil
 }
 
-func (cc *Conn) enqueueIncomingRequest(req *pool.Message) error {
+// dropForFullQueue drops req, if it is processed without blocking and the
+// received message queue is full, and reports whether it did. It drops before
+// OSCORE replay and response state, message ID handlers or pending message
+// records are updated, so that a retransmission of the dropped message is
+// processed as new once the queue drains. An empty message (a ping, an ACK or
+// a Reset) is handled on the read path, by handleSpecialMessages or its
+// message ID handler, so it is never dropped here: otherwise a peer would get
+// no answer to its ping and its ACKs of our confirmable messages would be
+// lost.
+func (cc *Conn) dropForFullQueue(req *pool.Message, nonBlocking bool) bool {
+	if !nonBlocking || req.Code() == codes.Empty || !cc.receivedMessageQueueFull() {
+		return false
+	}
+	cc.ReleaseMessage(req)
+	return true
+}
+
+// receivedMessageQueueFull reports whether a non-blocking enqueue would fail.
+// The connection's receive path is the only producer of the queue, so a queue
+// with free capacity cannot become full before the message is enqueued. The
+// queue always has a buffer (see ReceivedMessageQueueSize defaults).
+func (cc *Conn) receivedMessageQueueFull() bool {
+	queue := cc.receivedMessageReader.C()
+	return len(queue) >= cap(queue)
+}
+
+func (cc *Conn) enqueueIncomingRequest(req *pool.Message, nonBlocking bool) error {
 	if hasQBlock(req) {
 		cc.qBlockPeerProgress()
 	}
@@ -2759,10 +2810,31 @@ func (cc *Conn) enqueueIncomingRequest(req *pool.Message) error {
 			markCachedDuplicate(req)
 		}
 	}
+	return cc.pushReceivedMessage(req, nonBlocking)
+}
+
+// pushReceivedMessage queues req for the handlers. Without blocking, it
+// returns ErrReceivedMessageQueueFull when the queue is full. A message that
+// is not queued is released and its pending record removed, so that its
+// retransmission is processed as new.
+func (cc *Conn) pushReceivedMessage(req *pool.Message, nonBlocking bool) error {
 	reqMessageID, sequence := req.MessageID(), req.Sequence()
-	if !cc.receivedMessageReader.Push(cc.Context(), req) {
-		cc.deletePendingMessage(reqMessageID, sequence)
-		cc.ReleaseMessage(req)
+	var full bool
+	if nonBlocking {
+		var queued bool
+		if queued, full = cc.receivedMessageReader.TryPush(cc.Context(), req); queued {
+			return nil
+		}
+	} else if cc.receivedMessageReader.Push(cc.Context(), req) {
+		return nil
+	}
+	// An empty message, such as a Reset its message ID handler has already
+	// handled, only notifies the handlers: losing it is not a dropped message.
+	empty := req.Code() == codes.Empty
+	cc.deletePendingMessage(reqMessageID, sequence)
+	cc.ReleaseMessage(req)
+	if full && !empty {
+		return ErrReceivedMessageQueueFull
 	}
 	return nil
 }

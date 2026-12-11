@@ -38,6 +38,11 @@ type Server struct {
 	doneCancel        context.CancelFunc
 	cancel            context.CancelFunc
 
+	// queueFullDrops and queueFullReported rate-limit reports of messages
+	// dropped for a full received message queue (see reportQueueFull).
+	queueFullDrops    int
+	queueFullReported time.Time
+
 	connsMutex sync.Mutex
 	conns      map[string]*client.Conn
 	// peerConns lists, per remote endpoint (getEndpointKey), the open
@@ -322,7 +327,41 @@ func (s *Server) handlePacketError(l *coapNet.UDPConn, cc *client.Conn, created 
 	}
 }
 
+// receivedMessageQueueSize is the size of the received message queue of a
+// connection. A message for a full queue is dropped, so with Q-Block enabled
+// the queue keeps room for twice MAX_PAYLOADS messages: a burst of payloads
+// (RFC 9177 section 7.2) then fits while the previous one is processed.
+func (s *Server) receivedMessageQueueSize() int {
+	size := s.cfg.ReceivedMessageQueueSize
+	if s.cfg.QBlockwiseMode == blockwise.QBlockwiseDisabled {
+		return size
+	}
+	qConfig, err := s.cfg.QBlockwiseConfig.Resolve()
+	if err != nil {
+		return size
+	}
+	return max(size, int(2*qConfig.MaxPayloads))
+}
+
+// reportQueueFull reports messages dropped for a full received message queue
+// at most once a second, with how many were dropped, so that a flood of
+// dropped datagrams does not flood the error log. Only Serve calls it.
+func (s *Server) reportQueueFull(remoteAddr net.Addr, err error) {
+	s.queueFullDrops++
+	now := time.Now()
+	if !s.queueFullReported.IsZero() && now.Sub(s.queueFullReported) < time.Second {
+		return
+	}
+	s.cfg.Errors(fmt.Errorf("dropping incoming messages (%d dropped since the last report, the last from %v): %w", s.queueFullDrops, remoteAddr, err))
+	s.queueFullDrops = 0
+	s.queueFullReported = now
+}
+
 func (s *Server) handleProcessError(l *coapNet.UDPConn, cc *client.Conn, cm *coapNet.ControlMessage, err error) {
+	if errors.Is(err, client.ErrReceivedMessageQueueFull) {
+		s.reportQueueFull(cc.RemoteAddr(), err)
+		return
+	}
 	if isMalformedMessageError(err) {
 		s.maybeRejectMalformedConfirmable(l, cc, cm, err)
 		if isUnknownVersionError(err) {
@@ -407,7 +446,7 @@ func (s *Server) Serve(l *coapNet.UDPConn) error {
 			s.reportGetConnError(packet.raddr, err)
 			continue
 		}
-		err = cc.Process(packet.cm, packet.buf)
+		err = cc.ProcessNonBlocking(packet.cm, packet.buf)
 		if err != nil {
 			s.handlePacketError(l, cc, created, packet.cm, err)
 			continue
@@ -976,7 +1015,7 @@ func (s *Server) newConnConfig() client.Config {
 	cfg.OSCOREOuterBlockwise = s.cfg.OSCOREOuterBlockwise
 	cfg.OSCOREOuterBlockwiseMaxReassembledPayloadSize = s.cfg.OSCOREOuterBlockwiseMaxReassembledPayloadSize
 	cfg.ProcessReceivedMessage = s.cfg.ProcessReceivedMessage
-	cfg.ReceivedMessageQueueSize = s.cfg.ReceivedMessageQueueSize
+	cfg.ReceivedMessageQueueSize = s.receivedMessageQueueSize()
 	return cfg
 }
 

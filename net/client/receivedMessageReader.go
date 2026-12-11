@@ -108,6 +108,36 @@ func (r *ReceivedMessageReader[C]) Push(ctx context.Context, req *pool.Message) 
 	}
 }
 
+// TryPush queues a received message like Push, but without waiting for a
+// free queue slot. It reports whether the message was queued and, if it was
+// not, whether that was because the queue was full; the caller keeps
+// ownership of a message that was not queued.
+func (r *ReceivedMessageReader[C]) TryPush(ctx context.Context, req *pool.Message) (queued, full bool) {
+	if ctx.Err() != nil {
+		return false, false
+	}
+	select {
+	case <-r.cc.Done():
+		return false, false
+	default:
+	}
+	r.private.mutex.Lock()
+	if r.private.stopped {
+		r.private.mutex.Unlock()
+		return false, false
+	}
+	r.private.pushers.Add(1)
+	r.private.mutex.Unlock()
+	defer r.private.pushers.Done()
+
+	select {
+	case r.queue <- req:
+		return true, false
+	default:
+		return false, true
+	}
+}
+
 // The loop function continuously listens to messages. IT can be replaced with a new one by calling the TryToReplaceLoop function,
 // ensuring that only one loop is reading from the queue at a time.
 // The loopDone channel is used to signal when the loop should be closed.
