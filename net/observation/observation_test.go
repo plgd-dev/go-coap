@@ -139,3 +139,28 @@ func TestAuthenticatedSequenceNumberUsesFullValue(t *testing.T) {
 	require.False(t, ok)
 	require.Zero(t, got)
 }
+
+func TestNewerAuthenticatedSequence(t *testing.T) {
+	tests := []struct {
+		name                   string
+		next                   uint64
+		hasNext                bool
+		previous               uint64
+		hasPrevious            bool
+		wantNewer, wantOrdered bool
+	}{
+		{name: "both, newer", next: 2, hasNext: true, previous: 1, hasPrevious: true, wantNewer: true, wantOrdered: true},
+		{name: "both, older", next: 1, hasNext: true, previous: 2, hasPrevious: true, wantOrdered: true},
+		{name: "both, equal", next: 1, hasNext: true, previous: 1, hasPrevious: true, wantOrdered: true},
+		{name: "Partial IV 0 after none", next: 0, hasNext: true, wantNewer: true, wantOrdered: true},
+		{name: "none after Partial IV 0", hasPrevious: true, wantOrdered: true},
+		{name: "neither"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			newer, ordered := NewerAuthenticatedSequence(tt.next, tt.hasNext, tt.previous, tt.hasPrevious)
+			require.Equal(t, tt.wantNewer, newer)
+			require.Equal(t, tt.wantOrdered, ordered)
+		})
+	}
+}
