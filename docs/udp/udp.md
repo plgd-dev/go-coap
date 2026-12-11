@@ -218,8 +218,10 @@ observation accepts while a callback runs is acknowledged at once, without
 waiting for its own callback, also when a newer notification supersedes it and
 it is never delivered. A notification that arrives after `ForgetObservation`
 removed the observation is not matched to it. When no other handler matches it
-either, the default handler answers a confirmable one with a Reset; a request
-started later with the same token receives it like any other response.
+either, the default handler answers a confirmable one with a Reset. A request
+started later with the same token receives it like any other response, except a
+deregistration (Observe 1): a notification never answers a deregistration, so
+it is left to the other handlers.
 
 Registering another observation from a callback needs a confirmable
 registration request.
