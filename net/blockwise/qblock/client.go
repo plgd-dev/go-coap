@@ -243,6 +243,10 @@ func (s *q1BodySender[C]) final(response *pool.Message) (*pool.Message, error) {
 		return nil, ErrQBlockUnsupported
 	}
 	if !response.HasOption(message.QBlock2) {
+		if partialBlock2(response) {
+			s.b.cc.ReleaseMessage(response)
+			return nil, ErrInvalidOptionBlock2
+		}
 		response.SetToken(s.request.Token())
 		return response, nil
 	}

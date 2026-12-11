@@ -151,6 +151,43 @@ func (c *q1IncompleteTestTransport) OpenQBlockExchange(context.Context, message.
 	return c.exchange, nil
 }
 
+func TestQBlockFinalRejectsPartialBlock2(t *testing.T) {
+	tests := []struct {
+		name     string
+		block2   uint32
+		complete bool
+	}{
+		{name: "first of many", block2: 0x0e},
+		{name: "last of many", block2: 0x16},
+		{name: "invalid", block2: 0x07},
+		{name: "only block", block2: 0x06, complete: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cc := &qTestTransport{testClient: newTestClient(), jobs: make(map[string]qBlockTestJob)}
+			b := New(cc, nil)
+			defer b.CloseQBlockTransfers()
+			request := pool.NewMessage(context.Background())
+			request.SetCode(codes.FETCH)
+			request.SetToken([]byte("upload"))
+			sender := &q1BodySender[*qTestTransport]{b: b, request: request}
+			response := cc.AcquireMessage(context.Background())
+			response.SetCode(codes.Content)
+			response.SetToken(request.Token())
+			response.SetOptionUint32(message.Block2, tt.block2)
+			response.SetBody(bytes.NewReader(make([]byte, 1024)))
+			got, err := sender.final(response)
+			if tt.complete {
+				require.NoError(t, err)
+				cc.ReleaseMessage(got)
+			} else {
+				require.Nil(t, got)
+				require.ErrorIs(t, err, ErrInvalidOptionBlock2)
+			}
+		})
+	}
+}
+
 func TestQBlock1MissingReportRecoversEveryReportedSet(t *testing.T) {
 	cc := &qTestTransport{testClient: newTestClient(), jobs: make(map[string]qBlockTestJob)}
 	b := New(cc, nil)

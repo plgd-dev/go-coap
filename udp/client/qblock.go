@@ -391,6 +391,11 @@ func (cc *Conn) routeQBlockResponse(msg *pool.Message) bool {
 	if msg.Code() < codes.Created {
 		return false
 	}
+	if msg.HasOption(message.Block2) && !msg.HasOption(message.QBlock2) {
+		if _, observed := cc.observationHandler.GetObservation(msg.Token().Hash()); observed {
+			return false
+		}
+	}
 	cc.qRoutesMu.Lock()
 	route := cc.qRoutes[string(msg.Token())]
 	cc.qRoutesMu.Unlock()
