@@ -226,7 +226,9 @@ type qCapabilityResult struct {
 const qBlockMetadataLimit int64 = 262144
 
 var (
-	qBlockRetainedTokens           atomic.Int64
+	qBlockRetainedTokens atomic.Int64
+	// qBlockRetainedNotificationMIDs counts the records of non-confirmable
+	// Q-Block2 notifications of the process; see qNotificationRecords.
 	qBlockRetainedNotificationMIDs atomic.Int64
 )
 

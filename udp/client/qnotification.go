@@ -13,18 +13,21 @@ const (
 	// qNotificationNonLimit bounds the records of non-confirmable
 	// notifications of a connection.
 	qNotificationNonLimit = 4096
-	// qNotificationConLimit bounds the records of confirmable notifications
-	// of a connection. These records sit outside the process budget
-	// (qBlockMetadataLimit): a record lives only as long as its exchange, and
-	// every live exchange already holds far more state than its record, a
-	// goroutine sending it or waiting for an NSTART slot (RFC 7252 section
-	// 4.7) and, once sent, a retransmission entry with a copy of the
-	// message. The exchanges are bounded per connection by its Q-Block2
-	// transfer slots, its asynchronous sends and the application's own
-	// writers, so the records are too. Charging them to the process budget
-	// would let a peer with many connections starve the confirmable
-	// notifications, and so the Reset-based cancellation, of every other
-	// connection. This limit is reached only if something else is wrong.
+	// qNotificationConLimit bounds the records of confirmable notifications of
+	// a connection. These records are neither counted in nor limited by the
+	// process budget of the non-confirmable ones
+	// (qBlockRetainedNotificationMIDs, qBlockMetadataLimit): a record lives
+	// only as long as its exchange, and every live exchange already holds far
+	// more state than its record, a goroutine sending it or waiting for an
+	// NSTART slot (RFC 7252 section 4.7) and, once sent, a retransmission
+	// entry with a copy of the message. The exchanges are bounded per
+	// connection by its Q-Block2 transfer slots, its asynchronous sends and
+	// the application's own writers, so the records are too. Charging them to
+	// the process budget would let a peer with many connections starve the
+	// confirmable notifications, and so the Reset-based cancellation, of every
+	// other connection, or use up the room for the records of their
+	// non-confirmable ones. This limit is reached only if something else is
+	// wrong.
 	qNotificationConLimit = 4096
 	// qNotificationSweepInterval is how often the records are scanned for
 	// expired ones while there is room for more.
@@ -81,8 +84,8 @@ func (r *qNotificationRecords) remove(mid int32) (qNotificationRecord, bool) {
 		r.conCount--
 	} else {
 		r.nonCount--
+		qBlockRetainedNotificationMIDs.Add(-1)
 	}
-	qBlockRetainedNotificationMIDs.Add(-1)
 	key := string(record.token)
 	state := r.byToken[key]
 	state.count--
@@ -117,7 +120,7 @@ func (r *qNotificationRecords) removeToken(token message.Token) {
 }
 
 func (r *qNotificationRecords) clear() {
-	qBlockRetainedNotificationMIDs.Add(-int64(len(r.byMID)))
+	qBlockRetainedNotificationMIDs.Add(-int64(r.nonCount))
 	// seq is kept, so that a forget function of a cleared record cannot
 	// remove a later one.
 	*r = qNotificationRecords{seq: r.seq}
@@ -195,9 +198,7 @@ func (r *qNotificationRecords) reserve(confirmable bool, now time.Time) (bool, e
 		if r.conCount >= qNotificationConLimit {
 			return false, blockwise.ErrQBlockTooLarge
 		}
-		// Counted in the process total but not limited by it; see
-		// qNotificationConLimit.
-		qBlockRetainedNotificationMIDs.Add(1)
+		// Not charged to the process budget; see qNotificationConLimit.
 		r.conCount++
 		return true, nil
 	}

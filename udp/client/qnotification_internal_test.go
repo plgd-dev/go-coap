@@ -359,3 +359,32 @@ func TestQBlockNotificationForgetAfterMIDReuse(t *testing.T) {
 	require.Equal(t, 1, cc.qNotifications.len())
 	require.Equal(t, message.Token("later"), cc.qNotifications.byMID[5].token)
 }
+
+// TestQBlockConfirmableNotificationsOutsideProcessBudget checks that the
+// records of confirmable notifications are not charged to the process budget
+// of non-confirmable ones: many live confirmable exchanges on one connection
+// leave room for a non-confirmable notification on another.
+func TestQBlockConfirmableNotificationsOutsideProcessBudget(t *testing.T) {
+	before := qBlockRetainedNotificationMIDs.Load()
+	free := qBlockMetadataLimit - before - 1
+	qBlockRetainedNotificationMIDs.Add(free)
+	t.Cleanup(func() { qBlockRetainedNotificationMIDs.Add(-free) })
+
+	busy, _, con := newQNotificationConn(t)
+	con.SetType(message.Confirmable)
+	for i := range qNotificationConLimit {
+		con.SetMessageID(int32(i))
+		rememberQNotification(t, busy, con)
+	}
+	require.Equal(t, qNotificationConLimit, busy.qNotifications.len())
+	require.Equal(t, before+free, qBlockRetainedNotificationMIDs.Load())
+
+	other, _, non := newQNotificationConn(t)
+	non.SetMessageID(1)
+	rememberQNotification(t, other, non)
+	require.Equal(t, 1, other.qNotifications.len())
+
+	busy.closeQBlocks()
+	other.closeQBlocks()
+	require.Equal(t, before+free, qBlockRetainedNotificationMIDs.Load())
+}
