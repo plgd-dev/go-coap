@@ -388,3 +388,22 @@ func TestQBlockConfirmableNotificationsOutsideProcessBudget(t *testing.T) {
 	other.closeQBlocks()
 	require.Equal(t, before+free, qBlockRetainedNotificationMIDs.Load())
 }
+
+// TestWriteMessageAsyncCleanupNonConfirmable checks that the cleanup of a
+// non-confirmable message runs once it is sent: there is no exchange that
+// would run it later (RFC 7252 section 4.3).
+func TestWriteMessageAsyncCleanupNonConfirmable(t *testing.T) {
+	cc, session, msg := newQNotificationConn(t)
+	msg.SetCode(codes.GET)
+	msg.Remove(message.Observe)
+	msg.Remove(message.QBlock2)
+	cleaned := 0
+	require.NoError(t, cc.writeMessageAsyncWithCleanup(msg, func() { cleaned++ }))
+	require.Equal(t, 1, session.writtenCount())
+	require.Equal(t, 1, cleaned)
+
+	msg.SetType(message.Confirmable)
+	msg.SetMessageID(7)
+	require.NoError(t, cc.writeMessageAsyncWithCleanup(msg, func() { cleaned++ }))
+	require.Equal(t, 1, cleaned, "the cleanup of a confirmable message runs when its exchange ends")
+}
