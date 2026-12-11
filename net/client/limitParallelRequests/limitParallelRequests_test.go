@@ -35,6 +35,19 @@ func (c *mockClient) do(*pool.Message) (*pool.Message, error) {
 	return nil, errors.New("not implemented")
 }
 
+// processClient runs process for each request.
+type processClient struct {
+	process func() error
+}
+
+func (c processClient) do(*pool.Message) (*pool.Message, error) {
+	return nil, c.process()
+}
+
+func (c processClient) doObserve(*pool.Message, func(req *pool.Message)) (Observation, error) {
+	return nil, c.process()
+}
+
 func (c *mockClient) doObserve(*pool.Message, func(req *pool.Message)) (Observation, error) {
 	c.num.Add(1)
 	return nil, errors.New("not implemented")
@@ -764,7 +777,7 @@ func testCanceledWaitingRequestKeepsEndpointLimit(t *testing.T, observe bool) {
 	var activeMu sync.Mutex
 	active, maxActive := 0, 0
 	started := make(chan struct{}, 2)
-	do := func(*pool.Message) (*pool.Message, error) {
+	process := func() error {
 		activeMu.Lock()
 		active++
 		if active > maxActive {
@@ -778,13 +791,10 @@ func testCanceledWaitingRequestKeepsEndpointLimit(t *testing.T, observe bool) {
 		activeMu.Lock()
 		active--
 		activeMu.Unlock()
-		return nil, errors.New("request completed")
+		return errors.New("request completed")
 	}
-	doObserve := func(req *pool.Message, _ func(*pool.Message)) (Observation, error) {
-		_, err := do(req)
-		return nil, err
-	}
-	c := New(100, 1, do, doObserve)
+	client := processClient{process: process}
+	c := New(100, 1, client.do, client.doObserve)
 	call := func(req *pool.Message) {
 		if observe {
 			_, _ = c.DoObserve(req, func(*pool.Message) {
