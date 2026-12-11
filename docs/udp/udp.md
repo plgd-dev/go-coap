@@ -198,15 +198,16 @@ The default handlers reject unclaimed Confirmable responses, including
 notifications for unknown tokens, with an empty Reset. Custom handlers can
 handle unsolicited responses themselves.
 
+A request without a token cannot register an observation, because its
+response could not be told apart from a later notification. `DoObserve`
+always requires a token. `Do`, `WriteMessage` and `WriteMulticastMessage`
+return `limitparallelrequests.ErrTokenlessObserve` for a tokenless request of
+any method that carries an Observe option other than a single deregistration
+(`Observe: 1`). Set a token, or use `Observe`, which generates one. Over TCP,
+`Do`, `DoObserve` and `WriteMessage` follow the same rule.
+
 For UDP peer matching behind proxies and Kubernetes Services, see the
 [Kubernetes networking guide](../kubernetes/kubernetes.md).
 
 See the [Q-Blockwise](../qblockwise/qblockwise.md) and
 [OSCORE](../oscore/oscore.md) guides for configuration and limitations.
-
-A request without a token cannot register an observation: `Do`, `DoObserve`
-and `WriteMessage` return `limitparallelrequests.ErrTokenlessObserve` for a
-tokenless request that carries an Observe option other than a single
-deregistration (`Observe: 1`). Its response could not be told apart from a
-later notification. Set a token, or use `Observe`, which generates one. The
-same rule applies over TCP.

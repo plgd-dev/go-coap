@@ -3157,6 +3157,8 @@ func (cc *Conn) deletePendingMessage(mid int32, sequence uint64) {
 }
 
 // WriteMulticastMessage sends multicast to the remote multicast address.
+// A tokenless request cannot register an observation
+// (limitparallelrequests.ErrTokenlessObserve).
 // By default it is sent over all network interfaces and all compatible source IP addresses with hop limit 1.
 // Via opts you can specify the network interface, source IP address, and hop limit.
 func (cc *Conn) WriteMulticastMessage(req *pool.Message, address *net.UDPAddr, options ...coapNet.MulticastOption) error {
@@ -3165,6 +3167,11 @@ func (cc *Conn) WriteMulticastMessage(req *pool.Message, address *net.UDPAddr, o
 	}
 	if req.Type() == message.Confirmable {
 		return errors.New("multicast messages cannot be confirmable")
+	}
+	if codes.IsRequestClassCode(req.Code()) {
+		if err := limitparallelrequests.ValidateTokenlessObserve(req); err != nil {
+			return err
+		}
 	}
 	cc.upsertMessageID(req)
 
