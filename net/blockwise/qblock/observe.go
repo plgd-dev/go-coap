@@ -128,27 +128,35 @@ func (b *Engine[C]) WriteNotification(response *pool.Message, remote net.Addr) (
 	if err != nil {
 		return true, err
 	}
+	return true, b.sendQ2Notification(response, transport, key, szx, mode, transfer)
+}
+
+// sendQ2Notification sends the first payload of the cached notification
+// transfer and schedules the rest of its body.
+func (b *Engine[C]) sendQ2Notification(response *pool.Message, transport Transport, key string, szx SZX,
+	mode message.Type, transfer *q2SendTransfer,
+) error {
 	count := max(int64(1), (transfer.size+szx.Size()-1)/szx.Size())
 	first, err := b.buildQBlock2ResponseFrom(response.Context(), key, response.Token(), szx, 0, transfer)
 	if err != nil {
 		b.endQ2FirstNotificationSend(key, transfer, mode, nil)
 		if errors.Is(err, errQBlock2ResponseNotFound) {
-			return true, nil
+			return b.q2NotificationSupersededError(transfer, nil)
 		}
-		return true, err
+		return err
 	}
 	first.SetType(mode)
 	err = b.sendQ2FirstNotificationPayload(transport, key, transfer, first)
 	b.cc.ReleaseMessage(first)
 	b.endQ2FirstNotificationSend(key, transfer, mode, err)
-	if errors.Is(err, context.Canceled) && b.q2NotificationSuperseded(key, transfer) {
-		err = ErrQBlockNotificationSuperseded
+	if errors.Is(err, context.Canceled) {
+		err = b.q2NotificationSupersededError(transfer, err)
 	}
 	if err != nil || count == 1 {
-		return true, err
+		return err
 	}
 	nums, deadline := b.firstNotificationSet(key, mode, count)
-	return true, b.scheduleQ2Set(response.Context(), &q2SetJob[C]{
+	return b.scheduleQ2Set(response.Context(), &q2SetJob[C]{
 		transport: transport, key: key, token: response.Token(), szx: szx, mode: mode,
 		nums: nums, count: count, wholeBody: true, generation: transfer,
 	}, deadline)
@@ -177,13 +185,15 @@ func (b *Engine[C]) sendQ2FirstNotificationPayload(transport Transport, key stri
 	return transport.SendQBlock(first)
 }
 
-// q2NotificationSuperseded reports whether a newer notification replaced
-// transfer.
-func (b *Engine[C]) q2NotificationSuperseded(key string, transfer *q2SendTransfer) bool {
+// q2NotificationSupersededError returns ErrQBlockNotificationSuperseded when a
+// newer notification replaced transfer, and err otherwise.
+func (b *Engine[C]) q2NotificationSupersededError(transfer *q2SendTransfer, err error) error {
 	b.q2SendMu.Lock()
 	defer b.q2SendMu.Unlock()
-	current := b.q2Senders[key]
-	return current != nil && current != transfer
+	if transfer.replaced {
+		return ErrQBlockNotificationSuperseded
+	}
+	return err
 }
 
 // endQ2FirstNotificationSend ends the claim on the single pending CON payload

@@ -38,6 +38,10 @@ type q2SendTransfer struct {
 	// unretained single-block response. Only a request with the token of the
 	// transfer still reaches it; the go-coap client recovers with new tokens.
 	superseded bool
+	// replaced marks a transfer replaced by a newer response or notification
+	// for the same key, as opposed to one that expired or whose observation
+	// was canceled.
+	replaced bool
 }
 
 // q2AsyncWaiter is a CON payload job parked on its transfer while another
@@ -635,7 +639,8 @@ func (b *Engine[C]) cacheQBlock2Notification(ctx context.Context, key, identity 
 		b.cc.ReleaseMessage(stored)
 		return nil, err
 	}
-	if b.q2Senders[key] != nil {
+	if previous := b.q2Senders[key]; previous != nil {
+		previous.replaced = true
 		b.removeQ2SenderLocked(key)
 	} else if len(b.q2Senders) >= 4096 {
 		b.q2SendMu.Unlock()

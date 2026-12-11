@@ -827,3 +827,48 @@ func TestQBlock2RetirementCancelsScheduledBodyJob(t *testing.T) {
 		})
 	}
 }
+
+func TestQBlockConfirmableNotificationReplacedBeforeFirstPayloadIsBuilt(t *testing.T) {
+	cc, engine, request := newNotificationTestEngine(t, func(err error) { t.Error(err) })
+	key := q2TransferKey(request, nil)
+	observation := engine.qObservations[qObservationKey(request.Token(), nil)]
+	require.NotNil(t, observation)
+	replaced := newTestNotification(request, 1)
+	transfer, err := engine.cacheQBlock2Notification(replaced.Context(), key, observation.identity, replaced,
+		message.Confirmable, observation, nil)
+	require.NoError(t, err)
+	handled, err := engine.WriteNotification(newTestNotification(request, 2), nil)
+	require.True(t, handled)
+	require.NoError(t, err)
+	sent := len(cc.sent)
+
+	err = engine.sendQ2Notification(replaced, cc, key, observation.szx, message.Confirmable, transfer)
+	require.ErrorIs(t, err, ErrQBlockNotificationSuperseded)
+	require.Len(t, cc.sent, sent, "nothing of the replaced notification is sent")
+}
+
+func TestQBlockConfirmableNotificationStaysSupersededAfterReplacementFails(t *testing.T) {
+	cc, engine, request := newNotificationTestEngine(t, func(err error) { t.Error(err) })
+	started, replacementFailed := make(chan struct{}), make(chan struct{})
+	cc.hook = func(msg *pool.Message) error {
+		close(started)
+		<-msg.Context().Done()
+		// Resume only after the replacement has failed and was removed.
+		<-replacementFailed
+		return fmt.Errorf("write request: %w", msg.Context().Err())
+	}
+	firstDone := make(chan error, 1)
+	go func() {
+		_, err := engine.WriteNotification(newTestNotification(request, 1), nil)
+		firstDone <- err
+	}()
+	<-started
+	sendErr := errors.New("ACK timeout")
+	cc.hook = func(*pool.Message) error { return sendErr }
+	handled, err := engine.WriteNotification(newTestNotification(request, 2), nil)
+	require.True(t, handled)
+	require.ErrorIs(t, err, sendErr)
+	require.NotContains(t, engine.q2Senders, q2TransferKey(request, nil))
+	close(replacementFailed)
+	require.ErrorIs(t, <-firstDone, ErrQBlockNotificationSuperseded)
+}
