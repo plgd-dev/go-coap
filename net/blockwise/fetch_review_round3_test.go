@@ -2,6 +2,7 @@ package blockwise
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"net"
 	"sync"
@@ -321,4 +322,42 @@ func TestFinalResponseWrittenWhileARegistrationIsHandledIsNotContinued(t *testin
 	require.Equal(t, codes.Content, resumed.code)
 	require.Equal(t, 0, s.handlerCalls, "the continuation is served from the stored transfer")
 	require.Equal(t, fetchObserveRepresentation('X')[testBlock1Size:2*testBlock1Size], resumed.payload)
+}
+
+// A FETCH notification that supersedes the transfer of its observation does
+// so also when its own transfer expired before it was stored: its first
+// block is still sent, so a Block2 continuation must not get a later block of
+// the superseded representation, which would combine two representations
+// (RFC 7959 section 2.6).
+func TestExpiredFetchNotificationStillSupersedesItsObservation(t *testing.T) {
+	clientA := oscore.RequestInfo{Protected: true, RecipientID: []byte(testClientARecipientID)}
+	token := message.Token{0x01}
+	s := newFetchObserveScope(t)
+	require.Equal(t, codes.Content, s.fetch(token, nil, clientA).code)
+
+	ctx, cancel := context.WithDeadline(oscore.ContextWithRequestInfo(t.Context(), clientA), time.Now().Add(-time.Second))
+	defer cancel()
+	notification := s.cc.AcquireMessage(ctx)
+	defer s.cc.ReleaseMessage(notification)
+	notification.SetCode(codes.Content)
+	notification.SetToken(token)
+	notification.SetObserve(2)
+	notification.SetBody(bytes.NewReader(fetchObserveRepresentation('X')))
+	var sent []byte
+	require.NoError(t, s.bw.WriteMessage(notification, SZX1024, 64*1024, s.remote, func(m *pool.Message) error {
+		defer s.cc.ReleaseMessage(m)
+		body, err := m.ReadBody()
+		require.NoError(t, err)
+		sent = body
+		return nil
+	}))
+	require.Equal(t, fetchObserveRepresentation('X')[:testBlock1Size], sent, "the first block of the notification is sent")
+
+	block1, err := EncodeBlockOption(SZX1024, 1, false)
+	require.NoError(t, err)
+	resumed := s.fetch(token, &block1, clientA)
+	require.NotEqual(t, fetchObserveRepresentation('A')[testBlock1Size:2*testBlock1Size], resumed.payload,
+		"the continuation does not get a block of the superseded representation")
+	require.Equal(t, codes.RequestEntityIncomplete, resumed.code, "the client registers again")
+	require.Equal(t, 1, s.handlerCalls)
 }

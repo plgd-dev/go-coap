@@ -1857,6 +1857,9 @@ func (b *BlockWise[C]) storeFetchNotificationLocked(exchangeKey uint64, element 
 	if element.IsExpired(now) {
 		// A notification whose transfer expired before it is stored, e.g. as
 		// its context deadline passed, is not stored: the caller releases it.
+		// It still supersedes the older transfers, dropped above: its first
+		// block is sent, so a continuation must not get a later block of the
+		// representation it replaces (RFC 7959 section 2.6).
 		return false, dropped
 	}
 	// The transfer is not published yet, so its position is read without its
