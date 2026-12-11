@@ -217,8 +217,9 @@ notifications that arrived meanwhile. A confirmable notification that the
 observation accepts while a callback runs is acknowledged at once, without
 waiting for its own callback, also when a newer notification supersedes it and
 it is never delivered. A notification that arrives after `ForgetObservation`
-removed the observation is not matched to it; the default handler answers a
-confirmable one with a Reset.
+removed the observation is not matched to it. When no other handler matches it
+either, the default handler answers a confirmable one with a Reset; a request
+started later with the same token receives it like any other response.
 
 Registering another observation from a callback needs a confirmable
 registration request.
