@@ -6,7 +6,14 @@ import (
 	"io"
 )
 
-// GetETag calculates an ETag from the payload using the first 8 bytes of SHA-256.
+// GetETag calculates an ETag from the whole payload of r: the first 8 bytes
+// (the maximum ETag length, RFC 7252 section 5.10.6) of its SHA-256 digest. A
+// nil r is treated as an empty payload. The position of r is restored, also
+// when reading fails.
+//
+// An 8-byte ETag identifies a representation; it does not protect its
+// integrity: whoever controls two representations can make their ETags
+// collide with about 2^32 work. Use OSCORE or (D)TLS for integrity.
 func GetETag(r io.ReadSeeker) ([]byte, error) {
 	hash := sha256.New()
 	if r != nil {
@@ -23,5 +30,5 @@ func GetETag(r io.ReadSeeker) ([]byte, error) {
 			return nil, err
 		}
 	}
-	return hash.Sum(nil)[:8], nil
+	return hash.Sum(nil)[:8:8], nil
 }
