@@ -44,7 +44,7 @@ func (i *transferIndex[P, T]) move(exchangeKey uint64, transfer T, position P) {
 	if !ok || entry.transfer != transfer {
 		return
 	}
-	if !i.isCached(exchangeKey, transfer) {
+	if !i.isStored(exchangeKey, transfer) {
 		i.unlink(exchangeKey)
 		return
 	}
@@ -60,13 +60,38 @@ func (i *transferIndex[P, T]) remove(exchangeKey uint64, transfer T) {
 	}
 }
 
-func (i *transferIndex[P, T]) find(position P) (uint64, int) {
-	return i.findWithCurrentPosition(position, nil)
+// find looks up transfers indexed under any of positions, counting at most
+// two matches. Each transfer is indexed under one position, so none is
+// counted twice.
+func (i *transferIndex[P, T]) find(positions ...P) (uint64, int) {
+	i.mutex.Lock()
+	defer i.mutex.Unlock()
+	var matchingKey uint64
+	matches := 0
+	for _, position := range positions {
+		key, n := i.findLocked(position, nil)
+		if n == 0 {
+			continue
+		}
+		if matches == 0 {
+			matchingKey = key
+		}
+		matches = min(matches+n, 2)
+		if matches == 2 {
+			break
+		}
+	}
+	return matchingKey, matches
 }
 
 func (i *transferIndex[P, T]) findWithCurrentPosition(position P, currentPosition func(T) P) (uint64, int) {
 	i.mutex.Lock()
 	defer i.mutex.Unlock()
+	return i.findLocked(position, currentPosition)
+}
+
+// findLocked is find for one position. The caller must hold i.mutex.
+func (i *transferIndex[P, T]) findLocked(position P, currentPosition func(T) P) (uint64, int) {
 	var matchingKey uint64
 	matches := 0
 	for exchangeKey := range i.positions[position] {
@@ -95,8 +120,13 @@ func (i *transferIndex[P, T]) refreshIndexed(exchangeKey uint64, position P, cur
 		}
 		return false
 	}
-	if !i.isCached(exchangeKey, entry.transfer) {
+	if !i.isStored(exchangeKey, entry.transfer) {
 		i.unlink(exchangeKey)
+		return false
+	}
+	if !i.isCached(exchangeKey, entry.transfer) {
+		// Expired but still stored: rolling expiration may extend it again,
+		// and the cache's onExpire removes it from the index otherwise.
 		return false
 	}
 	if currentPosition == nil {
@@ -117,6 +147,15 @@ func (i *transferIndex[P, T]) length() int {
 	return len(i.entries)
 }
 
+// isStored reports whether the cache holds transfer under exchangeKey, expired
+// or not.
+func (i *transferIndex[P, T]) isStored(exchangeKey uint64, transfer T) bool {
+	element, ok := i.cache.Map.Load(exchangeKey)
+	return ok && element.Data() == transfer
+}
+
+// isCached reports whether the cache holds transfer under exchangeKey and it
+// has not expired.
 func (i *transferIndex[P, T]) isCached(exchangeKey uint64, transfer T) bool {
 	element := i.cache.Load(exchangeKey)
 	return element != nil && element.Data() == transfer

@@ -230,3 +230,49 @@ func TestBlock2ContinuationConfirmationKeepsOtherTransferIndexed(t *testing.T) {
 	_, matches = r.bw.block2Transfers.find(block2Position{matchingKey: matchingKey})
 	require.Equal(t, 1, matches)
 }
+
+// An expired transfer that is still cached is skipped, not dropped from the
+// index: rolling expiration may extend it again.
+func TestTransferIndexKeepsExpiredTransferUntilRemoved(t *testing.T) {
+	c := cache.NewCache[uint64, *int]()
+	index := newTransferIndex[int](c)
+	transfer := new(int)
+	element := cache.NewElement(transfer, time.Now().Add(time.Minute), nil)
+	_, loaded := c.LoadOrStore(1, element)
+	require.False(t, loaded)
+	index.insert(1, transfer, 7)
+
+	element.ValidUntil.Store(time.Now().Add(-time.Second))
+	_, matches := index.find(7)
+	require.Zero(t, matches)
+	require.Equal(t, 1, index.length())
+
+	element.ValidUntil.Store(time.Now().Add(time.Minute))
+	key, matches := index.find(7)
+	require.Equal(t, 1, matches)
+	require.Equal(t, uint64(1), key)
+
+	c.Delete(1)
+	_, matches = index.find(7)
+	require.Zero(t, matches)
+	require.Zero(t, index.length())
+}
+
+// find counts the transfers of all positions it is given in one snapshot.
+func TestTransferIndexFindCountsAllPositions(t *testing.T) {
+	c := cache.NewCache[uint64, *int]()
+	index := newTransferIndex[int](c)
+	for key, position := range map[uint64]int{1: 7, 2: 8, 3: 8} {
+		transfer := new(int)
+		_, loaded := c.LoadOrStore(key, cache.NewElement(transfer, time.Now().Add(time.Minute), nil))
+		require.False(t, loaded)
+		index.insert(key, transfer, position)
+	}
+	key, matches := index.find(9, 7)
+	require.Equal(t, 1, matches)
+	require.Equal(t, uint64(1), key)
+	_, matches = index.find(7, 9, 8)
+	require.Equal(t, 2, matches)
+	_, matches = index.find(9)
+	require.Zero(t, matches)
+}
