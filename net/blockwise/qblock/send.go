@@ -23,6 +23,7 @@ type q2SendTransfer struct {
 	expires                time.Time
 	size                   int64
 	sentThrough            int64
+	sentPrefix             int64
 	delay                  time.Duration
 	identity               string
 	mode                   message.Type
@@ -34,6 +35,14 @@ type q2SendTransfer struct {
 	// unretained single-block response. Only a request with the token of the
 	// transfer still reaches it; the go-coap client recovers with new tokens.
 	superseded bool
+}
+
+// markSent records NUM payloads in consecutive send order.
+// The caller holds q2SendMu.
+func (t *q2SendTransfer) markSent(num int64) {
+	if num == t.sentPrefix+1 {
+		t.sentPrefix = num
+	}
 }
 
 type q2ResponseLoadContext struct {
@@ -383,8 +392,9 @@ func (b *Engine[C]) prepareQ2NonSend(r *pool.Message, key string, szx SZX, nums 
 	if wholeBody {
 		b.q2SendMu.Lock()
 		if transfer := b.q2Senders[key]; transfer != nil {
-			// A delayed Continue must not retransmit a set already sent.
-			if num != 0 && num <= transfer.sentThrough {
+			// A delayed Continue must not retransmit a set already sent or jump
+			// to a set that was never sent for this notification.
+			if num != 0 && (num <= transfer.sentThrough || num > transfer.sentPrefix+1) {
 				b.q2SendMu.Unlock()
 				return true, nil
 			}
@@ -398,6 +408,9 @@ func (b *Engine[C]) prepareQ2NonSend(r *pool.Message, key string, szx SZX, nums 
 	}
 	b.q2SendMu.Lock()
 	transfer := b.q2Senders[key]
+	if transfer != nil {
+		transfer.markSent(num)
+	}
 	if transfer != nil && !wholeBody {
 		deadline := time.Now().Add(transfer.delay)
 		if deadline.After(transfer.recoveryUntil) {
@@ -624,7 +637,7 @@ func (b *Engine[C]) cacheQBlock2Notification(ctx context.Context, key, identity 
 		message: stored, expires: time.Now().Add(lifetime),
 		size: size, identity: identity, mode: mode, hasRequestMessageID: hasRequestMessageID,
 		requestMessageID: requestMID,
-		sentThrough:      -1, delay: b.config.nonDelay(),
+		sentThrough:      -1, sentPrefix: -1, delay: b.config.nonDelay(),
 	}
 	b.q2Senders[key] = transfer
 	observePresent := response.HasOption(message.Observe)

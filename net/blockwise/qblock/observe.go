@@ -133,6 +133,14 @@ func (b *Engine[C]) WriteNotification(response *pool.Message, remote net.Addr) (
 		return true, err
 	}
 	first.SetType(mode)
+	// NUM 0 is sent here rather than by a set job; record it so the sent
+	// prefix can advance and a Continue for the next set is accepted.
+	b.q2SendMu.Lock()
+	if b.q2Senders[key] == transfer {
+		transfer.markSent(0)
+		transfer.sentThrough = max(transfer.sentThrough, 0)
+	}
+	b.q2SendMu.Unlock()
 	err = transport.SendQBlock(first)
 	b.cc.ReleaseMessage(first)
 	if err != nil || count == 1 {
