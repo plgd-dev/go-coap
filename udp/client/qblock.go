@@ -444,9 +444,9 @@ func (cc *Conn) routeQBlockResponse(msg *pool.Message) bool {
 // 2.31 (Continue), whose loss the transfer recovers from like a lost datagram
 // (RFC 9177 §4.4 and §7.2), then the freshest notification. A response that
 // is no notification, such as a missing-blocks report (RFC 9177 §5), the final
-// response or a piggybacked response to a deregistration, is given up only for
-// lack of anything else; a separate payload of such a response counts as a
-// Q-Block2 payload. The responses kept stay in the order they came.
+// response or any response piggybacked on an ACK, such as the one to a
+// deregistration, is given up only for lack of anything else; a separate
+// payload of such a response counts as a Q-Block2 payload. The responses kept stay in the order they came.
 func (r *qBlockRoute) enqueueLocked(msg *pool.Message) {
 	r.messages = append(r.messages, msg)
 	if int64(len(r.messages)) > r.messageLimit {
@@ -482,8 +482,9 @@ func qBlockRouteVictim(queued []*pool.Message) int {
 		case isQBlockRouteNotification(msg):
 			return 2
 		case msg.MatchedByMessageID():
-			// A piggybacked response, such as the first payload of the
-			// response to a deregistration.
+			// A response piggybacked on the ACK of a request of this
+			// exchange, such as the first payload of the response to a
+			// deregistration. At most NSTART of them are queued.
 			return 3
 		case msg.HasOption(message.QBlock2), msg.Code() == codes.Continue:
 			return 1
