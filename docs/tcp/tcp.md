@@ -96,10 +96,9 @@ notification accepted before may still run.
 The message passed to the callback must not be used after the callback
 returns, unless the callback hijacks it. A notification delivered after
 another callback returned is a copy of the received message that carries its
-context. The dispatch of that message may have finished or may still be
-finishing: a callback that `responsewriter.AfterWrite` registers with that
-context runs once a response to the message is written, at once if it already
-was, and never if none is written.
+context. TCP does not attach post-write callbacks to a notification's
+context, so `responsewriter.AfterWrite` returns false for it and registers
+nothing.
 
 Registering another observation from a callback is not supported yet: the
 callback waits until the request context ends or the connection closes.

@@ -122,10 +122,12 @@ func (c *Client[C]) NewObserveRequest(ctx context.Context, path string, opts ...
 // The message passed to observeFunc must not be used after observeFunc
 // returns, unless observeFunc hijacks it. A notification delivered after
 // another callback returned is a copy of the received message that carries
-// its context. The dispatch of that message may have finished or may still be
-// finishing, so a callback that responsewriter.AfterWrite registers with that
-// context runs once a response to the message is written, at once if it
-// already was, and never if none is written.
+// its context. Where the transport attaches post-write callbacks to that
+// context (UDP), the dispatch of that message may have finished or may still
+// be finishing, so a callback that responsewriter.AfterWrite registers with
+// it runs once a response to the message is written, at once if it already
+// was, and never if none is written. TCP attaches none, so AfterWrite
+// returns false.
 func (c *Client[C]) Observe(ctx context.Context, path string, observeFunc func(req *pool.Message), opts ...message.Option) (Observation, error) {
 	req, err := c.NewObserveRequest(ctx, path, opts...)
 	if err != nil {

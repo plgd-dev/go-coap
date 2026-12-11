@@ -213,10 +213,12 @@ was, and never if none is written.
 
 A confirmable notification whose callback runs while it is dispatched is
 acknowledged once that callback returns, without waiting for the callbacks of
-notifications that arrived meanwhile. A confirmable notification that arrives
-while a callback runs is acknowledged at once, without waiting for its own
-callback, also when a newer notification supersedes it and it is never
-delivered.
+notifications that arrived meanwhile. A confirmable notification that the
+observation accepts while a callback runs is acknowledged at once, without
+waiting for its own callback, also when a newer notification supersedes it and
+it is never delivered. A notification that arrives after `ForgetObservation`
+removed the observation is not matched to it; the default handler answers a
+confirmable one with a Reset.
 
 Registering another observation from a callback needs a confirmable
 registration request.
