@@ -941,12 +941,15 @@ func TestLimitParallelRequestsCanceledWaitersStress(t *testing.T) {
 	var canceled, completed atomic.Int32
 	var wg sync.WaitGroup
 	for i := range 500 {
-		ctx, cancel := context.WithTimeout(context.Background(), time.Duration(i%7)*100*time.Microsecond)
-		req := newReq(ctx, t)
+		req := newReq(context.Background(), t)
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			// The timeout starts with the request, so a slow scheduler does not
+			// expire every request before it is queued.
+			ctx, cancel := context.WithTimeout(context.Background(), time.Duration(i%7+1)*100*time.Microsecond)
 			defer cancel()
+			req.SetContext(ctx)
 			if _, err := c.Do(req); errors.Is(err, context.DeadlineExceeded) {
 				canceled.Add(1)
 			} else {

@@ -406,7 +406,7 @@ func (c *LimitParallelRequests) releaseEndpoint(endpointLimitKey string) {
 		if !oldLoaded {
 			return nil, true
 		}
-		if front := oldValue.waiters.Front(); front != nil {
+		for front := oldValue.waiters.Front(); front != nil; front = oldValue.waiters.Front() {
 			oldValue.waiters.Remove(front)
 			if waiter, ok := front.Value.(*endpointWaiter); ok {
 				// The slot passes to the first waiter; processedCounter stays.
