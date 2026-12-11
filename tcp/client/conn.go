@@ -96,6 +96,11 @@ type (
 
 const tcpOSCOREObserveCancelBackstop = 247 * time.Second
 
+// pingWriteTimeout bounds the write of a Ping when WriteTimeout is disabled.
+// The keepalive sends Pings from the periodic expiration check, which a peer
+// that stops reading must not stall. A variable, so tests can shorten it.
+var pingWriteTimeout = 5 * time.Second
+
 type tcpOSCORERequestContext struct {
 	context  *oscore.Context
 	exchange oscore.Exchange
@@ -796,15 +801,28 @@ func (cc *Conn) Context() context.Context {
 }
 
 // AsyncPing sends ping and receivedPong will be called when pong arrives. It returns cancellation of ping operation.
+// Writing the Ping, including waiting for other writes and for the TLS
+// handshake, is bounded by WriteTimeout, or by 5 seconds when WriteTimeout is
+// disabled. A write that times out closes the connection if part of the Ping
+// was written, and a TLS connection whenever the write had started.
 func (cc *Conn) AsyncPing(receivedPong func()) (func(), error) {
 	token, err := message.GetToken()
 	if err != nil {
 		return nil, fmt.Errorf("cannot get token: %w", err)
 	}
-	req := cc.session.messagePool.AcquireMessage(cc.Context())
+	ctx, cancel := cc.Context(), context.CancelFunc(func() {
+		// Nothing to cancel: WriteTimeout already bounds the write.
+	})
+	if cc.session.writeTimeout <= 0 {
+		ctx, cancel = context.WithTimeout(ctx, pingWriteTimeout)
+	}
+	req := cc.session.messagePool.AcquireMessage(ctx)
 	req.SetToken(token)
 	req.SetCode(codes.Ping)
-	defer cc.ReleaseMessage(req)
+	defer func() {
+		cancel()
+		cc.ReleaseMessage(req)
+	}()
 
 	if _, loaded := cc.tokenHandlerContainer.LoadOrStore(token.Hash(), func(_ *responsewriter.ResponseWriter[*Conn], r *pool.Message) {
 		if r.Code() == codes.Pong {

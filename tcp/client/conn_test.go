@@ -25,6 +25,22 @@ type tcpClientWriteRecorder struct {
 	writes [][]byte
 }
 
+type tcpClientWriteDeadlineFailure struct {
+	net.Conn
+	writeDeadline time.Time
+}
+
+func (c *tcpClientWriteDeadlineFailure) Write([]byte) (int, error) {
+	return 0, errors.New("write failed")
+}
+
+func (c *tcpClientWriteDeadlineFailure) SetWriteDeadline(deadline time.Time) error {
+	if !deadline.IsZero() {
+		c.writeDeadline = deadline
+	}
+	return nil
+}
+
 func (c *tcpClientWriteRecorder) Write(p []byte) (int, error) {
 	c.writes = append(c.writes, append([]byte(nil), p...))
 	return len(p), nil
@@ -142,6 +158,62 @@ func TestPingSignalSendsPong(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, codes.Pong, pong.Code)
 	require.Equal(t, message.Token{0x42}, pong.Token)
+}
+
+func TestAsyncPingBoundsWrite(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		writeTimeout time.Duration
+		maxDeadline  time.Duration
+		minDeadline  time.Duration
+	}{
+		{name: "disabled WriteTimeout", maxDeadline: pingWriteTimeout},
+		{name: "shorter WriteTimeout", writeTimeout: time.Second, maxDeadline: time.Second},
+		{name: "longer WriteTimeout is kept", writeTimeout: 30 * time.Second, minDeadline: 20 * time.Second, maxDeadline: 30 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			transport := &tcpClientWriteDeadlineFailure{}
+			cfg := DefaultConfig
+			cfg.DisableTCPSignalMessageCSM = true
+			cfg.WriteTimeout = tc.writeTimeout
+			cc := NewConnWithOpts(coapNet.NewConn(transport), &cfg)
+			defer func() { require.NoError(t, cc.Close()) }()
+
+			_, err := cc.AsyncPing(func() {})
+			require.Error(t, err)
+			require.False(t, transport.writeDeadline.IsZero(), "a Ping write needs a deadline")
+			require.LessOrEqual(t, time.Until(transport.writeDeadline), tc.maxDeadline)
+			require.Greater(t, time.Until(transport.writeDeadline), tc.minDeadline)
+		})
+	}
+}
+
+func TestAsyncPingReturnsWhenThePeerStopsReading(t *testing.T) {
+	timeout := pingWriteTimeout
+	pingWriteTimeout = 100 * time.Millisecond
+	defer func() { pingWriteTimeout = timeout }()
+	local, peer := net.Pipe()
+	defer peer.Close()
+	cfg := DefaultConfig
+	cfg.DisableTCPSignalMessageCSM = true
+	cfg.WriteTimeout = 0
+	cc := NewConnWithOpts(coapNet.NewConn(local), &cfg)
+	defer func() { _ = cc.Close() }()
+
+	// The peer never reads, so the write blocks until its deadline.
+	start := time.Now()
+	done := make(chan error, 1)
+	go func() {
+		_, err := cc.AsyncPing(func() {})
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.GreaterOrEqual(t, time.Since(start), pingWriteTimeout*8/10)
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "a Ping write to a peer that stops reading did not return")
+	}
 }
 
 func TestPingHandlerCanSendPongSignal(t *testing.T) {
