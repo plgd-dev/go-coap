@@ -451,6 +451,7 @@ func readTCPFrame(t *testing.T, conn net.Conn) (codes.Code, []byte) {
 	require.NoError(t, err)
 	length := int(header[0] >> 4)
 	tkl := int(header[0] & 0x0f)
+	require.LessOrEqual(t, tkl, 8, "TKL 9-15 is reserved (RFC 8323 section 3.2)")
 	switch length {
 	case 13:
 		ext := make([]byte, 1)
