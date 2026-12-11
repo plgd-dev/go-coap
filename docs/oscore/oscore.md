@@ -312,6 +312,14 @@ the observation is active, an unprotected error is not delivered to the
 callback, does not end the observation and does not change the Observe
 sequence or the ETag sent in the deregistration (RFC 8613 Appendix D.5.3).
 
+RFC 8613 Appendix D.5.3 says this of unprotected OSCORE processing errors;
+ignoring an unprotected proxy error during an observation as well is a
+deliberate extension of that principle. Its cost is that the client is not
+told when the proxy loses the origin server or its upstream connection. An
+application that needs to notice it watches the Max-Age of the notifications
+and registers again when it passes without a fresh notification (RFC 7641
+section 3.3.1).
+
 Server endpoints can opt into sending ordinary OSCORE processing-error
 responses with `options.WithOSCOREErrorResponses()`. It is disabled by default;
 when enabled, UDP/DTLS replies only to Confirmable requests, while TCP responds

@@ -1326,6 +1326,9 @@ func TestTCPOSCOREUnprotectedErrorKeepsActiveObservationExchange(t *testing.T) {
 			require.Contains(t, cc.oscoreExchanges, key,
 				"an unprotected error must not end the exchange of an active observation")
 			require.NoError(t, notify(2), "a later protected notification must still be verified")
+			current, exists := cc.oscoreExchanges[key]
+			require.True(t, exists, "the exchange must outlive the next notification")
+			require.True(t, current.activeObservation())
 		})
 	}
 }

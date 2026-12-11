@@ -868,11 +868,12 @@ func TestOSCOREPendingObservationRetainsExchangeAfterExchangeLifetime(t *testing
 		"an unprotected processing error must preserve the active Observe exchange")
 	require.True(t, cc.oscoreRequiredResponses.HasToken(token),
 		"an unprotected processing error must preserve the active Observe response requirement")
+	// handleResponse runs the callback of the observation before it returns.
 	cc.handleResponse(writer, processingError)
 	select {
 	case got := <-callback:
 		t.Fatalf("unprotected processing error was delivered to the active observation: %v", got.code)
-	case <-time.After(time.Millisecond * 100):
+	default:
 	}
 	_, observationStillActive := cc.observationHandler.GetObservation(message.Token(token).Hash())
 	require.True(t, observationStillActive, "an unprotected processing error must not cancel the observation")
