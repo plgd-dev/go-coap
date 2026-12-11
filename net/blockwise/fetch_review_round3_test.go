@@ -36,10 +36,10 @@ func TestResponseSentInOneMessageKeepsTheTransferOfANewerRegistration(t *testing
 				return registered.generation
 			}
 			older := register()
-			olderTransfer := storeFetchObserveTransferOf(t, bw, cc, remote, token, 41, older)
+			olderTransfer := storeFetchObserveTransferOf(t, bw, cc, remote, token, testKey(41), older)
 			newer := register()
-			newerTransfer := storeFetchObserveTransferOf(t, bw, cc, remote, token, 42, newer)
-			require.NotNil(t, bw.sendingMessagesCache.Load(41), "the transfer of the older registration is stored")
+			newerTransfer := storeFetchObserveTransferOf(t, bw, cc, remote, token, testKey(42), newer)
+			require.NotNil(t, bw.sendingMessagesCache.Load(testKey(41)), "the transfer of the older registration is stored")
 
 			msg := cc.AcquireMessage(t.Context())
 			msg.SetCode(codes.Content)
@@ -51,14 +51,14 @@ func TestResponseSentInOneMessageKeepsTheTransferOfANewerRegistration(t *testing
 			w := responsewriter.New(msg, cc)
 			block, err := EncodeBlockOption(SZX1024, 0, true)
 			require.NoError(t, err)
-			require.NoError(t, bw.startSendingMessage(w, SZX1024, 64*1024, block, 43, sendingMatch{
+			require.NoError(t, bw.startSendingMessage(w, SZX1024, 64*1024, block, testKey(43), sendingMatch{
 				code: codes.FETCH, endpoint: remote.String(), generation: older,
 				endsObservation: endsObservation, supersedesObservation: true,
 			}))
 			cc.ReleaseMessage(w.Message())
-			require.Nil(t, bw.sendingMessagesCache.Load(41), "the transfer of its own registration is dropped")
+			require.Nil(t, bw.sendingMessagesCache.Load(testKey(41)), "the transfer of its own registration is dropped")
 			require.True(t, olderTransfer.superseded.Load())
-			require.NotNil(t, bw.sendingMessagesCache.Load(42), "the transfer of the newer registration is kept")
+			require.NotNil(t, bw.sendingMessagesCache.Load(testKey(42)), "the transfer of the newer registration is kept")
 			require.False(t, newerTransfer.superseded.Load())
 		})
 	}
@@ -82,12 +82,12 @@ func TestFetchObservationTransferDroppedBeforeTrackingIsNotTracked(t *testing.T)
 	sending.observationToken = string(token)
 	element := cache.NewElement(sending, time.Now().Add(-time.Second), nil)
 
-	require.False(t, bw.trackStoredFetchObservationTransfer(42, element))
+	require.False(t, bw.trackStoredFetchObservationTransfer(testKey(42), element))
 	require.Empty(t, observationTransfers(bw, fetchObservationOf(sending)))
 	require.False(t, bw.hasFetchObservationState(fetchObservationOf(sending)))
 
-	bw.sendingMessagesCache.Store(42, element)
-	require.True(t, bw.trackStoredFetchObservationTransfer(42, element))
+	bw.sendingMessagesCache.Store(testKey(42), element)
+	require.True(t, bw.trackStoredFetchObservationTransfer(testKey(42), element))
 	require.Len(t, observationTransfers(bw, fetchObservationOf(sending)), 1)
 }
 
@@ -213,12 +213,12 @@ func TestExpiredFetchNotificationIsNotStored(t *testing.T) {
 	sending.endpoint = remote.String()
 	sending.observation = true
 	sending.observationToken = string(token)
-	element := bw.newFetchNotificationElement(42, sending, time.Now().Add(-time.Second))
+	element := bw.newFetchNotificationElement(testKey(42), sending, time.Now().Add(-time.Second))
 
-	require.False(t, bw.storeFetchNotification(42, element, false))
-	_, ok := bw.sendingMessagesCache.Map.Load(42)
+	require.False(t, bw.storeFetchNotification(testKey(42), element, false))
+	_, ok := bw.sendingMessagesCache.Map.Load(testKey(42))
 	require.False(t, ok)
-	_, ok = bw.sendingMessagesCache.Map.Load(notificationExchangeKey(42))
+	_, ok = bw.sendingMessagesCache.Map.Load(notificationExchangeKey(testKey(42)))
 	require.False(t, ok)
 	require.False(t, bw.hasFetchObservationState(fetchObservationOf(sending)))
 }
@@ -233,11 +233,11 @@ func TestFinalResponseWithoutARegistrationKeepsALaterRegistration(t *testing.T) 
 	remote := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5683}
 	token := message.Token{0x01}
 	observation := newFetchObservation(remote.String(), token, blockProtectionIdentity{})
-	evicted := storeFetchObserveTransfer(t, bw, cc, remote, token, 41)
+	evicted := storeFetchObserveTransfer(t, bw, cc, remote, token, testKey(41))
 	register := func() {
 		afterFetchObservationMiss = nil
 		generation := bw.replaceFetchObservation(observation, sendingMatch{code: codes.FETCH, endpoint: remote.String()})
-		storeFetchObserveTransferOf(t, bw, cc, remote, token, 42, generation)
+		storeFetchObserveTransferOf(t, bw, cc, remote, token, testKey(42), generation)
 	}
 	t.Cleanup(func() { afterFetchObservationMiss = nil })
 	afterFetchObservationMiss = register
@@ -257,7 +257,7 @@ func TestFinalResponseWithoutARegistrationKeepsALaterRegistration(t *testing.T) 
 
 	_, ok := bw.fetchObservationMatch(observation)
 	require.True(t, ok, "the later registration is remembered")
-	require.NotNil(t, bw.sendingMessagesCache.Load(42), "the transfer of the later registration is kept")
+	require.NotNil(t, bw.sendingMessagesCache.Load(testKey(42)), "the transfer of the later registration is kept")
 }
 
 // A final response written outside a handler while the token has no FETCH

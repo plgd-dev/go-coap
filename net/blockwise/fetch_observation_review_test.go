@@ -23,8 +23,8 @@ func TestEndingAFetchObservationDoesNotHoldUpOtherLookups(t *testing.T) {
 	token := message.Token{0x01}
 	observation := fetchObservation{endpoint: remote.String(), token: string(token)}
 	bw.rememberFetchObservation(observation, sendingMatch{code: codes.FETCH, endpoint: remote.String()})
-	reading := storeFetchObserveTransfer(t, bw, cc, remote, token, 42)
-	reading.matchingKey.Store(7)
+	reading := storeFetchObserveTransfer(t, bw, cc, remote, token, testKey(42))
+	reading.matchingKey.Store(testKey(7))
 
 	// A continuation holds the lock of the transfer while it reads the body.
 	reading.mutex.Lock()
@@ -72,7 +72,7 @@ func TestEndingAFetchObservationDoesNotHoldUpOtherLookups(t *testing.T) {
 	}
 	unlock()
 	<-ended
-	require.Nil(t, bw.sendingMessagesCache.Load(42))
+	require.Nil(t, bw.sendingMessagesCache.Load(testKey(42)))
 	require.True(t, reading.superseded.Load())
 	require.Zero(t, reading.matchingKey.Load())
 }
@@ -119,7 +119,7 @@ func TestGETContinuationRechecksTheMethodOfItsTransfer(t *testing.T) {
 	bw := New(cc, time.Minute, func(error) {}, nil)
 	remote := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5683}
 	token := message.Token{0x01}
-	const key = uint64(42)
+	key := testKey(42)
 
 	get := cc.AcquireMessage(t.Context())
 	get.SetCode(codes.Content)
@@ -174,7 +174,7 @@ func TestInterimBlock1AcknowledgmentKeepsTheFetchObservation(t *testing.T) {
 	s := newFetchObserveScope(t)
 	require.Equal(t, codes.Content, s.fetch(token, nil, clientA).code)
 	var stored *sendingMessage
-	s.bw.sendingMessagesCache.Range(func(_ uint64, element *cache.Element[*sendingMessage]) bool {
+	s.bw.sendingMessagesCache.Range(func(_ blockwiseKey, element *cache.Element[*sendingMessage]) bool {
 		if sending := element.Data(); sending.observation && sending.observationToken == string(token) {
 			stored = sending
 		}
@@ -211,7 +211,7 @@ func TestInterimBlock1AcknowledgmentKeepsTheFetchObservation(t *testing.T) {
 	_, ok := s.bw.fetchObservationMatch(observation)
 	require.True(t, ok)
 	found := false
-	s.bw.sendingMessagesCache.Range(func(_ uint64, element *cache.Element[*sendingMessage]) bool {
+	s.bw.sendingMessagesCache.Range(func(_ blockwiseKey, element *cache.Element[*sendingMessage]) bool {
 		found = found || element.Data() == stored
 		return true
 	})

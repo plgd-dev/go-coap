@@ -99,7 +99,7 @@ func storeTrackedRequest(t *testing.T, s *fetchObserveScope, token message.Token
 	sending := newSendingMessage(req)
 	sending.trackedRequest = true
 	sending.peerEndpoint = s.remote.String()
-	_, loaded, err := s.bw.storeSendingMessage(token.Hash(), sending, time.Now().Add(time.Minute))
+	_, loaded, err := s.bw.storeSendingMessage(tokenExchangeKey(token), sending, time.Now().Add(time.Minute))
 	require.NoError(t, err)
 	require.False(t, loaded)
 }
@@ -145,7 +145,7 @@ func TestIncomingRequestIsNotServedFromATrackedRequest(t *testing.T) {
 			body, err := w.Message().ReadBody()
 			require.NoError(t, err)
 			require.True(t, bytes.Equal(fetchObserveRepresentation('G')[testBlock1Size:2*testBlock1Size], body), "code %v body %d bytes", w.Message().Code(), len(body))
-			require.NotNil(t, s.bw.sendingMessagesCache.Load(token.Hash()), "the tracked request is kept")
+			require.NotNil(t, s.bw.sendingMessagesCache.Load(tokenExchangeKey(token)), "the tracked request is kept")
 		})
 	}
 }
@@ -224,10 +224,10 @@ func TestFetchNotificationOfARegistrationSentInBlocksIsContinuedWithoutItsReques
 }
 
 // observationTransfers returns the stored transfers of the observation.
-func observationTransfers(bw *BlockWise[*testClient], observation fetchObservation) map[uint64]*sendingMessage {
+func observationTransfers(bw *BlockWise[*testClient], observation fetchObservation) map[blockwiseKey]*sendingMessage {
 	bw.fetchObservationsMutex.Lock()
 	defer bw.fetchObservationsMutex.Unlock()
-	transfers := make(map[uint64]*sendingMessage)
+	transfers := make(map[blockwiseKey]*sendingMessage)
 	for key, element := range bw.fetchObservationTransfers[observation] {
 		transfers[key] = element.Data()
 	}
@@ -316,7 +316,7 @@ func TestBlock2LookupDoesNotWaitForABodyBeingRead(t *testing.T) {
 	sending.requestCode = codes.GET
 	sending.endpoint = remote.String()
 	sending.matchingKey.Store(getRequestMatchingKey(continuation, remote))
-	const key = uint64(42)
+	key := testKey(42)
 	storeIndexedSendingMessage(bw, key, cache.NewElement(sending, time.Now().Add(time.Minute), nil))
 
 	// The simulated reader holds the lock of the transfer. On every exit,
@@ -326,14 +326,14 @@ func TestBlock2LookupDoesNotWaitForABodyBeingRead(t *testing.T) {
 	var unlockOnce sync.Once
 	unlock := func() { unlockOnce.Do(sending.mutex.Unlock) }
 	type lookup struct {
-		key uint64
+		key blockwiseKey
 		err error
 	}
 	resolved := make(chan lookup, 1)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		k, _, errR := bw.resolveBlock2ExchangeKey(continuation, remote, 7)
+		k, _, errR := bw.resolveBlock2ExchangeKey(continuation, remote, testKey(7))
 		resolved <- lookup{key: k, err: errR}
 	}()
 	defer func() {
