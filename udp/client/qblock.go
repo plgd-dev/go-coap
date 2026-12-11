@@ -427,12 +427,27 @@ func (cc *Conn) routeQBlockResponse(msg *pool.Message) bool {
 		return false
 	}
 	cc.qBlockPeerProgress()
-	// The error callback may receive from the route: it is called without
-	// route.mu.
-	if err := route.enqueueCopy(msg); err != nil {
+	// The error and debug callbacks may receive from the route or close it:
+	// they are called without route.mu.
+	cc.reportQBlockRouteError(route.enqueueCopy(msg))
+	return true
+}
+
+// errQBlockRouteUnprotectedErrorGivenUp tells that a full route gave up an
+// unprotected OSCORE error. It is only logged for debugging: reporting it
+// would let anyone on the path fill the error log.
+var errQBlockRouteUnprotectedErrorGivenUp = errors.New("Q-Block route full: unprotected OSCORE error given up")
+
+// reportQBlockRouteError reports an error of enqueueing a response on a
+// route. The caller must not hold the route's mutex.
+func (cc *Conn) reportQBlockRouteError(err error) {
+	switch {
+	case err == nil:
+	case errors.Is(err, errQBlockRouteUnprotectedErrorGivenUp):
+		cc.debugf("udp: %v", err)
+	default:
 		cc.errors(err)
 	}
-	return true
 }
 
 // enqueueCopy queues a copy of msg unless the route is closed. It returns the
@@ -463,7 +478,7 @@ func (r *qBlockRoute) enqueueCopy(msg *pool.Message) error {
 // enqueueLocked queues a response of the transfer. When the queue is full it
 // gives up the response the transfer needs least: first an unprotected OSCORE
 // error, which anyone on the path could have sent (RFC 8613 Appendix D.5.3)
-// and which is given up without an error, then a notification that a
+// and which is only logged for debugging, then a notification that a
 // fresher queued notification of another body supersedes (RFC 7641 §3.4), or
 // an older copy of a payload of which a newer copy is queued too, then a
 // Q-Block2 payload or a 2.31 (Continue), whose loss the transfer recovers from
@@ -476,8 +491,9 @@ func (r *qBlockRoute) enqueueCopy(msg *pool.Message) error {
 // deregistration, is given up only for lack of anything else; a separate
 // payload of such a response counts as a Q-Block2 payload. The responses kept
 // stay in the order they came.
-// It returns an error when it gave up any other response, for the caller to
-// report once it has released r.mu.
+// It returns an error when it gave up a response, for the caller to report
+// with reportQBlockRouteError once it has released r.mu;
+// errQBlockRouteUnprotectedErrorGivenUp for an unprotected OSCORE error.
 func (r *qBlockRoute) enqueueLocked(msg *pool.Message) error {
 	return r.enqueueReceivedLocked(msg, time.Now())
 }
@@ -495,8 +511,7 @@ func (r *qBlockRoute) enqueueReceivedLocked(msg *pool.Message, received time.Tim
 		r.messages = slices.Delete(r.messages, victim, victim+1)
 		r.cc.ReleaseMessage(given)
 		if unprotected {
-			// Reporting it would let anyone on the path fill the error log.
-			r.cc.debugf("udp: Q-Block route full: unprotected OSCORE error given up")
+			err = errQBlockRouteUnprotectedErrorGivenUp
 		} else {
 			err = errors.New("Q-Block response route capacity exhausted")
 		}

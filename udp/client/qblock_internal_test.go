@@ -141,9 +141,7 @@ func newOverflowRoute(capacity int) (*qBlockRoute, *int) {
 
 // reportOverflow reports err as routeQBlockResponse does.
 func reportOverflow(route *qBlockRoute, err error) {
-	if err != nil {
-		route.cc.errors(err)
-	}
+	route.cc.reportQBlockRouteError(err)
 }
 
 func overflowNotification(observe uint32) *pool.Message {
@@ -1372,4 +1370,45 @@ func TestQBlockUnprotectedErrorStartsNoNotificationTransfer(t *testing.T) {
 	forged.SetOptionUint32(message.QBlock2, option)
 	require.False(t, cc.startQBlockNotification(forged),
 		"an unprotected OSCORE error must not start a Q-Block2 notification transfer")
+}
+
+// The debug log of an unprotected OSCORE error that a full route gave up is
+// written without the route's mutex: a debug callback may close the route.
+func TestQBlockRouteFullOfUnprotectedErrorsDebugsWithoutTheRouteLock(t *testing.T) {
+	cc, _ := newTestConnWithSession(t)
+	token := message.Token("observe")
+	exchange, err := cc.OpenQBlockExchange(context.Background(), token)
+	require.NoError(t, err)
+	route, ok := exchange.(*qBlockRoute)
+	require.True(t, ok)
+	var debugged atomic.Int32
+	cc.debug = func(string, ...any) {
+		debugged.Add(1)
+		cc.CancelObservation(token)
+	}
+	var reported atomic.Int32
+	cc.errors = func(error) { reported.Add(1) }
+
+	done := make(chan struct{})
+	var routed atomic.Int64
+	go func() {
+		defer close(done)
+		for range route.messageLimit + 1 {
+			unprotected := newUnprotectedQBlockError(cc, token, false)
+			if cc.routeQBlockResponse(unprotected) {
+				routed.Add(1)
+			}
+			cc.ReleaseMessage(unprotected)
+		}
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		// The route stays locked: it is not closed.
+		require.FailNow(t, "the debug callback deadlocked with the route")
+	}
+	exchange.Close()
+	require.Equal(t, route.messageLimit+1, routed.Load())
+	require.Positive(t, debugged.Load(), "the given-up error must be logged for debugging")
+	require.Zero(t, reported.Load(), "the given-up error must not be reported")
 }
