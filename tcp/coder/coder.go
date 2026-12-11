@@ -254,6 +254,8 @@ func (c *Coder) DecodeWithHeader(data []byte, header MessageHeader, m *message.M
 	data = data[proc:]
 	processed += math.CastTo[uint32](proc)
 
+	// RFC 8323 section 3.2: without a payload marker the frame has no payload.
+	m.Payload = nil
 	if len(data) > 0 {
 		m.Payload = data
 	}

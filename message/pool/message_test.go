@@ -824,3 +824,40 @@ func TestSetMessagePreservesAliasedOptions(t *testing.T) {
 	require.Equal(t, want, msg.Options())
 	require.Equal(t, want, msg.Options())
 }
+
+func TestUnmarshalClearsPayloadOfReusedMessage(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		decoder pool.Decoder
+		encoder pool.Encoder
+	}{
+		{name: "tcp", decoder: coder.DefaultCoder, encoder: coder.DefaultCoder},
+		{name: "udp", decoder: udpCoder.DefaultCoder, encoder: udpCoder.DefaultCoder},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			withPayload := pool.NewMessage(context.Background())
+			withPayload.SetCode(codes.Content)
+			withPayload.SetMessageID(1)
+			withPayload.SetType(message.Confirmable)
+			withPayload.SetBody(bytes.NewReader([]byte("payload")))
+			data, err := withPayload.MarshalWithEncoder(tt.encoder)
+			require.NoError(t, err)
+
+			withoutPayload := pool.NewMessage(context.Background())
+			withoutPayload.SetCode(codes.Content)
+			withoutPayload.SetMessageID(2)
+			withoutPayload.SetType(message.Confirmable)
+			emptyData, err := withoutPayload.MarshalWithEncoder(tt.encoder)
+			require.NoError(t, err)
+
+			msg := pool.NewMessage(context.Background())
+			_, err = msg.UnmarshalWithDecoder(tt.decoder, data)
+			require.NoError(t, err)
+			require.NotNil(t, msg.Body())
+
+			_, err = msg.UnmarshalWithDecoder(tt.decoder, emptyData)
+			require.NoError(t, err)
+			require.Nil(t, msg.Body())
+		})
+	}
+}
