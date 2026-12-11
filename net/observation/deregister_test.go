@@ -353,7 +353,7 @@ func TestUnprotectedErrorDebugLogMayCancelObservation(t *testing.T) {
 	var canceled atomic.Bool
 	var cancelErr error
 	handler.SetDebug(func(format string, args ...any) {
-		if strings.Contains(fmt.Sprintf(format, args...), "unprotected") && canceled.CompareAndSwap(false, true) {
+		if strings.Contains(fmt.Sprintf(format, args...), "unprotected=true") && canceled.CompareAndSwap(false, true) {
 			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 			defer cancel()
 			cancelErr = o.Cancel(ctx)
