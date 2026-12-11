@@ -657,8 +657,17 @@ func (b *Engine[C]) ReceiveQBlock2(req *pool.Message, szx SZX, exchange Exchange
 			}
 			continue
 		}
-		if !response.HasOption(message.QBlock2) || oscore.IsUnprotectedError(response.Context()) {
-			// An unprotected OSCORE error carries no payload of the body.
+		if oscore.IsUnprotectedError(response.Context()) {
+			// An unprotected OSCORE error carries no payload of the body,
+			// and anyone on the path could have sent it (RFC 8613 Appendix
+			// D.5.3): it does not end a body being received.
+			if s.assembly != nil {
+				b.cc.ReleaseMessage(response)
+				continue
+			}
+			return s.unblocked(response)
+		}
+		if !response.HasOption(message.QBlock2) {
 			return s.unblocked(response)
 		}
 		complete, err := s.accept(response)
