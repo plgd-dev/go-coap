@@ -666,18 +666,10 @@ func (b *Engine[C]) ReceiveQBlock2(req *pool.Message, szx SZX, exchange Exchange
 			continue
 		}
 		if oscore.IsUnprotectedError(response.Context()) {
-			// An unprotected OSCORE error carries no payload of the body,
-			// and anyone on the path could have sent it (RFC 8613 Appendix
-			// D.5.3): it does not end a body being received.
-			if s.assembly != nil {
-				b.cc.ReleaseMessage(response)
-				s.keepReceiveDeadline = true
-				continue
+			if result, done, err := s.unprotectedError(response); done {
+				return result, err
 			}
-			// Before any payload it answers the request, whatever its
-			// code, 4.02 (Bad Option) included.
-			response.SetToken(s.req.Token())
-			return response, nil
+			continue
 		}
 		if !response.HasOption(message.QBlock2) {
 			return s.unblocked(response)
@@ -692,6 +684,31 @@ func (b *Engine[C]) ReceiveQBlock2(req *pool.Message, szx SZX, exchange Exchange
 		}
 		b.cc.ReleaseMessage(response)
 	}
+}
+
+// unprotectedError handles an unprotected OSCORE error, which carries no
+// payload of the body, and reports whether the transfer ends with the
+// returned response or error. Anyone on the path could have sent it (RFC 8613
+// Appendix D.5.3), so once a payload of the body has been received it is
+// ignored and the transfer goes on. Before any payload it answers the
+// request, whatever its code, 4.02 (Bad Option) included.
+func (s *q2BodyReceiver[C]) unprotectedError(response *pool.Message) (*pool.Message, bool, error) {
+	if s.assembly == nil {
+		response.SetToken(s.req.Token())
+		return response, true, nil
+	}
+	s.b.cc.ReleaseMessage(response)
+	if !time.Now().Before(s.receiveDeadline) {
+		// The exchange returns queued responses without checking its
+		// deadline: a stream of ignored errors must not keep the missing
+		// payloads from being recovered.
+		if err := s.recover(context.DeadlineExceeded); err != nil {
+			return nil, true, err
+		}
+		return nil, false, nil
+	}
+	s.keepReceiveDeadline = true
+	return nil, false, nil
 }
 
 func (s *q2BodyReceiver[C]) unblocked(response *pool.Message) (*pool.Message, error) {
