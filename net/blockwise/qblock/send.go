@@ -28,6 +28,7 @@ type q2SendTransfer struct {
 	asyncSendPending       bool
 	asyncWaiters           map[string]q2AsyncWaiter
 	asyncRecoveryWaiters   int
+	recoveryJobs           map[string]Transport
 	identity               string
 	mode                   message.Type
 	hasRequestMessageID    bool
@@ -62,8 +63,9 @@ func (b *Engine[C]) cancelQ2JobLocked(key string) {
 	}
 }
 
-// cancelQ2PendingSendsLocked cancels the CON payload awaiting an ACK and drops
-// the jobs parked behind it. q2SendMu must be held.
+// cancelQ2PendingSendsLocked cancels the CON payload awaiting an ACK, drops
+// the jobs parked behind it and removes its scheduled recovery jobs. q2SendMu
+// must be held.
 func (b *Engine[C]) cancelQ2PendingSendsLocked(transfer *q2SendTransfer) {
 	if transfer.cancelPendingSend != nil {
 		transfer.cancelPendingSend()
@@ -72,6 +74,10 @@ func (b *Engine[C]) cancelQ2PendingSendsLocked(transfer *q2SendTransfer) {
 	b.q2AsyncRecoveryWaiters -= transfer.asyncRecoveryWaiters
 	transfer.asyncRecoveryWaiters = 0
 	transfer.asyncWaiters = nil
+	for jobKey, transport := range transfer.recoveryJobs {
+		transport.CancelQBlock(jobKey)
+	}
+	transfer.recoveryJobs = nil
 }
 
 type q2ResponseLoadContext struct {

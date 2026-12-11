@@ -54,8 +54,31 @@ func (b *Engine[C]) scheduleQ2Set(ctx context.Context, job *q2SetJob[C], deadlin
 	}
 	job.b, job.generation = b, generation
 	job.token = bytes.Clone(job.token)
-	return job.transport.ScheduleQBlock(q2JobKey(job.key, job.token, job.nums, job.recovery), deadline,
-		func() error { return job.run(ctx) })
+	jobKey := q2JobKey(job.key, job.token, job.nums, job.recovery)
+	run := func() error { return job.run(ctx) }
+	if job.recovery {
+		run = b.trackQ2RecoveryJobLocked(generation, job.transport, jobKey, run)
+	}
+	return job.transport.ScheduleQBlock(jobKey, deadline, run)
+}
+
+// trackQ2RecoveryJobLocked records a recovery job of transfer that is about to
+// be scheduled, so that retiring the transfer removes it from the connection
+// scheduler, and returns run wrapped to forget the job when it runs. q2SendMu
+// must be held.
+func (b *Engine[C]) trackQ2RecoveryJobLocked(transfer *q2SendTransfer, transport Transport, jobKey string,
+	run func() error,
+) func() error {
+	if transfer.recoveryJobs == nil {
+		transfer.recoveryJobs = make(map[string]Transport)
+	}
+	transfer.recoveryJobs[jobKey] = transport
+	return func() error {
+		b.q2SendMu.Lock()
+		delete(transfer.recoveryJobs, jobKey)
+		b.q2SendMu.Unlock()
+		return run()
+	}
 }
 
 func (s *q2SetJob[C]) current() bool {
@@ -204,7 +227,11 @@ func (b *Engine[C]) endQ2AsyncSend(key string, transfer *q2SendTransfer, sendErr
 			if !ok {
 				break
 			}
-			err := waiter.transport.ScheduleQBlock(jobKey, time.Now(), waiter.run)
+			run := waiter.run
+			if waiter.recovery {
+				run = b.trackQ2RecoveryJobLocked(transfer, waiter.transport, jobKey, run)
+			}
+			err := waiter.transport.ScheduleQBlock(jobKey, time.Now(), run)
 			if err == nil {
 				break
 			}

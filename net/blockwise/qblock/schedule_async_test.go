@@ -872,3 +872,46 @@ func TestQBlockConfirmableNotificationStaysSupersededAfterReplacementFails(t *te
 	close(replacementFailed)
 	require.ErrorIs(t, <-firstDone, ErrQBlockNotificationSuperseded)
 }
+
+func TestQBlock2RetirementCancelsScheduledRecoveryJobs(t *testing.T) {
+	for name, retire := range map[string]func(*Engine[*asyncTestTransport], string){
+		"expired": func(engine *Engine[*asyncTestTransport], _ string) {
+			engine.CheckExpirations(time.Now().Add(time.Hour))
+		},
+		"closed": func(engine *Engine[*asyncTestTransport], _ string) { engine.CloseQBlockTransfers() },
+		"removed": func(engine *Engine[*asyncTestTransport], key string) {
+			engine.q2SendMu.Lock()
+			engine.removeQ2SenderLocked(key)
+			engine.q2SendMu.Unlock()
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cc, engine := newAsyncTestEngine(t)
+			key, transfer, _ := startAsyncTestTransfer(t, cc, engine, "body")
+			// A woken waiter and a recovery job scheduled for later.
+			woken := runAsyncTestRecovery(t, cc, engine, key, message.Token("woken"))
+			engine.endQ2AsyncSend(key, transfer, nil)
+			require.Contains(t, cc.jobs, woken)
+			later := &q2SetJob[*asyncTestTransport]{
+				transport: cc, key: key, token: message.Token("later"), szx: SZX16,
+				mode: message.Confirmable, nums: []int64{3}, recovery: true,
+			}
+			require.NoError(t, engine.scheduleQ2Set(context.Background(), later, time.Now().Add(time.Minute)))
+			require.Len(t, cc.jobs, 2)
+
+			retire(engine, key)
+			require.Empty(t, cc.jobs, "a retired transfer must not keep recovery jobs in the scheduler")
+		})
+	}
+}
+
+func TestQBlock2RecoveryJobIsForgottenWhenItRuns(t *testing.T) {
+	cc, engine := newAsyncTestEngine(t)
+	key, transfer, bodyDone := startAsyncTestTransfer(t, cc, engine, "body")
+	bodyDone(nil)
+	clear(cc.jobs)
+	runAsyncTestRecovery(t, cc, engine, key, message.Token("recovery"))
+	engine.q2SendMu.Lock()
+	defer engine.q2SendMu.Unlock()
+	require.Empty(t, transfer.recoveryJobs, "a recovery job that ran is no longer tracked")
+}
