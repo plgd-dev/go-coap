@@ -513,6 +513,13 @@ func TestQBlockConfirmableNotificationFirstPayloadFailureEndsTransfer(t *testing
 	require.ErrorIs(t, err, sendErr)
 	require.NotContains(t, engine.q2Senders, q2TransferKey(request, nil), "a failed first payload ends the transfer")
 	require.Empty(t, cc.jobs, "no body is scheduled after a failed first payload")
+	require.NotContains(t, engine.qObservations, qObservationKey(request.Token(), nil),
+		"a notification that is not acknowledged removes the observer (RFC 7641 Section 4.5)")
+
+	handled, err = engine.WriteNotification(newTestNotification(request, 2), nil)
+	require.True(t, handled)
+	require.ErrorIs(t, err, context.Canceled, "the next notification for the removed observer fails")
+	require.Empty(t, cc.sent)
 }
 
 func TestQBlockConfirmableNotificationReplacementCancelsFirstPayload(t *testing.T) {
@@ -996,4 +1003,37 @@ func TestQBlock2RecoveryJobKeptBySchedulerLeavesNoEntry(t *testing.T) {
 	engine.q2SendMu.Lock()
 	defer engine.q2SendMu.Unlock()
 	require.Empty(t, transfer.recoveryJobs, "no entry is left for a job the scheduler did not keep")
+}
+
+// A CON payload of a notification body that is not acknowledged after its
+// last retransmission removes the client from the observers (RFC 7641 Section
+// 4.5), as a failed first payload does by failing WriteNotification: the next
+// notification for the observation then fails.
+func TestQBlockConfirmableNotificationBodyFailureCancelsObservation(t *testing.T) {
+	sendErr := errors.New("ACK timeout")
+	var reported []error
+	cc, engine, request := newNotificationTestEngine(t, func(err error) { reported = append(reported, err) })
+	key := q2TransferKey(request, nil)
+
+	handled, err := engine.WriteNotification(newTestNotification(request, 1), nil)
+	require.True(t, handled)
+	require.NoError(t, err)
+	require.Len(t, cc.sent, 1)
+	for jobKey := range cc.jobs {
+		runAsyncTestJob(t, cc.asyncTestTransport, jobKey)
+	}
+	require.Len(t, cc.sent, 2, "the body goes on with a CON payload")
+	require.NotNil(t, cc.done)
+
+	cc.done(sendErr)
+	require.Len(t, reported, 1)
+	require.ErrorIs(t, reported[0], sendErr)
+	require.NotContains(t, engine.q2Senders, key, "a failed CON payload ends the transfer")
+	require.NotContains(t, engine.qObservations, qObservationKey(request.Token(), nil),
+		"a notification that is not acknowledged removes the observer")
+
+	handled, err = engine.WriteNotification(newTestNotification(request, 2), nil)
+	require.True(t, handled)
+	require.ErrorIs(t, err, context.Canceled, "the next notification for the removed observer fails")
+	require.Len(t, cc.sent, 2)
 }

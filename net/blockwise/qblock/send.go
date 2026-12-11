@@ -34,7 +34,10 @@ type q2SendTransfer struct {
 	hasRequestMessageID    bool
 	requestMessageID       int32
 	terminalObservationKey string
-	recoveryUntil          time.Time
+	// observation is the registration whose notification, with an Observe
+	// option, the transfer carries, or nil.
+	observation   *qObservation
+	recoveryUntil time.Time
 	// superseded marks a transfer whose resource was answered again by an
 	// unretained single-block response. Only a request with the token of the
 	// transfer still reaches it; the go-coap client recovers with new tokens.
@@ -714,6 +717,9 @@ func (b *Engine[C]) cacheQBlock2Notification(ctx context.Context, key, identity 
 	observePresent := response.HasOption(message.Observe)
 	if generation != nil && !observePresent {
 		transfer.terminalObservationKey = generation.registrationKey
+	}
+	if observePresent {
+		transfer.observation = generation
 	}
 	b.finishQNotificationLocked(generation, observePresent)
 	b.q2SendMu.Unlock()
