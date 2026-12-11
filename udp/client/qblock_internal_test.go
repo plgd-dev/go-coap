@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -115,27 +116,151 @@ func TestQBlockFetchBodyPayloadIsNotChargedAsControl(t *testing.T) {
 	require.False(t, charge, "later FETCH payload blocks are not charged")
 }
 
-func TestQBlockRouteOverflowKeepsNewestResponse(t *testing.T) {
+const (
+	overflowReport   = "4.08"
+	overflowNewest   = "observe=2"
+	overflowNotFound = "4.04"
+)
+
+func newOverflowRoute(capacity int) (*qBlockRoute, *int) {
 	var reported int
 	cc := &Conn{
 		session:     qContextSession{ctx: context.Background()},
 		errors:      func(error) { reported++ },
 		messagePool: pool.New(0, 0),
 	}
-	route := &qBlockRoute{cc: cc, messages: make(chan *pool.Message, 1)}
-	oldest := pool.NewMessage(context.Background())
-	oldest.SetObserve(1)
-	newest := pool.NewMessage(context.Background())
-	newest.SetObserve(2)
-	route.enqueueLocked(oldest)
-	route.enqueueLocked(newest)
+	return &qBlockRoute{cc: cc, messages: make(chan *pool.Message, capacity)}, &reported
+}
 
-	got := <-route.messages
-	observe, err := got.Observe()
+func overflowNotification(observe uint32) *pool.Message {
+	msg := pool.NewMessage(context.Background())
+	msg.SetCode(codes.Content)
+	msg.SetObserve(observe)
+	return msg
+}
+
+func overflowLabel(msg *pool.Message) string {
+	if observe, err := msg.Observe(); err == nil {
+		return fmt.Sprintf("observe=%d", observe)
+	}
+	if value, err := msg.GetOptionUint32(message.QBlock2); err == nil {
+		return fmt.Sprintf("payload=%d", value>>4)
+	}
+	return fmt.Sprintf("%d.%02d", msg.Code()>>5, msg.Code()&0x1f)
+}
+
+func TestQBlockRouteOverflowGivesUpTheLeastNeededResponse(t *testing.T) {
+	payload := func(num uint32) *pool.Message {
+		msg := pool.NewMessage(context.Background())
+		msg.SetCode(codes.Content)
+		msg.SetOptionUint32(message.QBlock2, num<<4|1<<3|6)
+		return msg
+	}
+	control := func(code codes.Code) *pool.Message {
+		msg := pool.NewMessage(context.Background())
+		msg.SetCode(code)
+		return msg
+	}
+	authenticated := func(observe uint32, sequence uint64) *pool.Message {
+		msg := overflowNotification(observe)
+		observation.SetAuthenticatedSequenceNumber(msg, sequence)
+		return msg
+	}
+	tests := []struct {
+		name     string
+		capacity int
+		queued   []*pool.Message
+		incoming *pool.Message
+		want     []string
+	}{
+		{name: "newer notification", capacity: 1, queued: []*pool.Message{overflowNotification(1)}, incoming: overflowNotification(2), want: []string{overflowNewest}},
+		{name: "reordered older notification", capacity: 1, queued: []*pool.Message{overflowNotification(102)}, incoming: overflowNotification(101), want: []string{"observe=102"}},
+		{name: "stalest of several notifications", capacity: 2, queued: []*pool.Message{overflowNotification(5), overflowNotification(3)}, incoming: overflowNotification(4), want: []string{"observe=5", "observe=4"}},
+		{name: "notification after a wrap", capacity: 1, queued: []*pool.Message{overflowNotification(1<<24 - 1)}, incoming: overflowNotification(2), want: []string{overflowNewest}},
+		{name: "authenticated sequence decides", capacity: 1, queued: []*pool.Message{authenticated(1, 9)}, incoming: authenticated(2, 8), want: []string{"observe=1"}},
+		{name: "missing-blocks report outlives a notification", capacity: 2, queued: []*pool.Message{control(codes.RequestEntityIncomplete), overflowNotification(1)}, incoming: overflowNotification(2), want: []string{overflowReport, overflowNewest}},
+		{name: "notification gives way to a final response", capacity: 1, queued: []*pool.Message{overflowNotification(1)}, incoming: control(codes.NotFound), want: []string{overflowNotFound}},
+		{name: "notification is dropped when only reports are queued", capacity: 1, queued: []*pool.Message{control(codes.RequestEntityIncomplete)}, incoming: overflowNotification(1), want: []string{overflowReport}},
+		{name: "payload gives way to a report", capacity: 2, queued: []*pool.Message{payload(1), payload(2)}, incoming: control(codes.RequestEntityIncomplete), want: []string{"payload=1", overflowReport}},
+		{name: "newest payload is dropped", capacity: 2, queued: []*pool.Message{payload(1), payload(2)}, incoming: payload(3), want: []string{"payload=1", "payload=2"}},
+		{name: "newest report is dropped", capacity: 1, queued: []*pool.Message{control(codes.RequestEntityIncomplete)}, incoming: control(codes.Content), want: []string{overflowReport}},
+		{name: "no capacity", capacity: 0, incoming: overflowNotification(1), want: nil},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			route, reported := newOverflowRoute(tt.capacity)
+			for _, msg := range tt.queued {
+				route.enqueueLocked(msg)
+			}
+			require.Zero(t, *reported)
+			route.enqueueLocked(tt.incoming)
+			require.Equal(t, 1, *reported)
+			var got []string
+			for len(route.messages) > 0 {
+				msg := <-route.messages
+				got = append(got, overflowLabel(msg))
+				route.cc.ReleaseMessage(msg)
+			}
+			require.Equal(t, tt.want, got)
+		})
+	}
+}
+
+func TestQBlockRouteOverflowWithAConcurrentReceiver(t *testing.T) {
+	cc := newQRouteContextConn(t)
+	var dropped atomic.Int64
+	cc.errors = func(error) { dropped.Add(1) }
+	exchange, err := cc.OpenQBlockExchange(context.Background(), []byte("overflow"))
 	require.NoError(t, err)
-	require.Equal(t, uint32(2), observe)
-	require.Equal(t, 1, reported)
-	cc.ReleaseMessage(got)
+	defer exchange.Close()
+
+	const notifications = 2000
+	received := make(chan []string, 1)
+	go func() {
+		var got []string
+		for {
+			msg, err := exchange.Receive(context.Background())
+			if err != nil {
+				received <- got
+				return
+			}
+			got = append(got, overflowLabel(msg))
+			cc.ReleaseMessage(msg)
+			if msg.Code() == codes.NotFound {
+				received <- got
+				return
+			}
+		}
+	}()
+	send := func(msg *pool.Message) {
+		msg.SetToken([]byte("overflow"))
+		require.True(t, cc.routeQBlockResponse(msg))
+	}
+	for i := range notifications {
+		if i == notifications/2 {
+			report := pool.NewMessage(context.Background())
+			report.SetCode(codes.RequestEntityIncomplete)
+			send(report)
+		}
+		send(overflowNotification(uint32(i)))
+	}
+	final := pool.NewMessage(context.Background())
+	final.SetCode(codes.NotFound)
+	send(final)
+
+	got := <-received
+	require.Contains(t, got, overflowReport)
+	require.Equal(t, overflowNotFound, got[len(got)-1])
+	require.Equal(t, "observe=1999", got[len(got)-2], "the newest notification is never given up")
+	require.Equal(t, notifications+2, len(got)+int(dropped.Load()))
+	last := -1
+	for _, label := range got {
+		var observe int
+		if _, err := fmt.Sscanf(label, "observe=%d", &observe); err == nil {
+			require.Greater(t, observe, last)
+			last = observe
+		}
+	}
 }
 
 func TestQBlockConfiguredProbingCapAndRouteCapacity(t *testing.T) {

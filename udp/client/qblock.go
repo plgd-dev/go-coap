@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"net"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -417,20 +418,85 @@ func (cc *Conn) routeQBlockResponse(msg *pool.Message) bool {
 	return true
 }
 
+// enqueueLocked queues a response of the transfer. When the queue is full it
+// gives up the response the transfer needs least: first a notification that a
+// fresher one supersedes (RFC 7641 §3.4), then a Q-Block2 payload, whose loss
+// the transfer recovers from like a lost datagram (RFC 9177 §4.4). A response
+// without Observe, such as a missing-blocks report (RFC 9177 §5) or the final
+// response, is given up only for lack of anything else.
+//
+// Only a sender holding r.mu adds to the queue, so what it drains fits back.
 func (r *qBlockRoute) enqueueLocked(msg *pool.Message) {
+	select {
+	case r.messages <- msg:
+		return
+	default:
+	}
+	queued := make([]*pool.Message, 0, cap(r.messages)+1)
+drain:
 	for {
 		select {
-		case r.messages <- msg:
-			return
+		case m := <-r.messages:
+			queued = append(queued, m)
 		default:
-		}
-		select {
-		case oldest := <-r.messages:
-			r.cc.ReleaseMessage(oldest)
-			r.cc.errors(errors.New("Q-Block response route capacity exhausted"))
-		default:
+			break drain
 		}
 	}
+	queued = append(queued, msg)
+	if len(queued) > cap(r.messages) {
+		victim := qBlockRouteVictim(queued)
+		r.cc.ReleaseMessage(queued[victim])
+		r.cc.errors(errors.New("Q-Block response route capacity exhausted"))
+		queued = slices.Delete(queued, victim, victim+1)
+	}
+	for _, m := range queued {
+		r.messages <- m
+	}
+}
+
+// qBlockRouteKeep ranks how much a transfer needs a queued response.
+func qBlockRouteKeep(msg *pool.Message) int {
+	switch {
+	case msg.HasOption(message.Observe):
+		return 0
+	case msg.HasOption(message.QBlock2):
+		return 1
+	default:
+		return 2
+	}
+}
+
+// qBlockRouteVictim returns the index of the response to give up: of the
+// least needed, the stalest notification, or else the newest response.
+func qBlockRouteVictim(queued []*pool.Message) int {
+	victim := len(queued) - 1
+	keep := qBlockRouteKeep(queued[victim])
+	for i := len(queued) - 2; i >= 0; i-- {
+		switch k := qBlockRouteKeep(queued[i]); {
+		case k < keep:
+			victim, keep = i, k
+		case k == 0 && keep == 0 && !qBlockNotificationFresher(queued[i], queued[victim]):
+			victim = i
+		}
+	}
+	return victim
+}
+
+// qBlockNotificationFresher reports whether notification a is fresher than b:
+// by the authenticated sequence when both carry one, otherwise by the Observe
+// value in serial arithmetic (RFC 7641 §3.4).
+func qBlockNotificationFresher(a, b *pool.Message) bool {
+	sa, aok := observation.AuthenticatedSequenceNumber(a.Context())
+	sb, bok := observation.AuthenticatedSequenceNumber(b.Context())
+	if aok && bok {
+		return sa > sb
+	}
+	va, errA := a.Observe()
+	vb, errB := b.Observe()
+	if errA != nil || errB != nil {
+		return false
+	}
+	return (va > vb && va-vb < 1<<23) || (va < vb && vb-va > 1<<23)
 }
 
 // CancelObservation releases any partial notification and its recovery aliases.
