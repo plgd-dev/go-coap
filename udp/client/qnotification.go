@@ -30,12 +30,17 @@ type qNotificationRecord struct {
 	token       message.Token
 	observe     uint32
 	confirmable bool
-	expires     time.Time
-	seq         uint64
+	// expires is when the record of a non-confirmable notification expires.
+	// The record of a confirmable one does not expire by time: it lives as
+	// long as its exchange, however long the configured retransmissions
+	// take, because a Reset to it MUST remove the observer (RFC 7641
+	// section 4.5).
+	expires time.Time
+	seq     uint64
 }
 
 type qNotificationTokenState struct {
-	// observe is the Observe value of the latest notification recorded.
+	// observe is the newest Observe value of the notifications recorded.
 	observe uint32
 	count   int
 }
@@ -49,7 +54,9 @@ type qNotificationRecords struct {
 	conCount  int
 	seq       uint64
 	nextSweep time.Time
-	// earliest is a time before which no record expires.
+	// earliest is a time before which no record expires. remove does not
+	// update it, so it may be earlier than needed, which at worst costs a
+	// forced sweep that finds nothing; the sweep then recomputes it.
 	earliest time.Time
 }
 
@@ -109,12 +116,14 @@ func (r *qNotificationRecords) clear() {
 	*r = qNotificationRecords{seq: r.seq}
 }
 
-// sweep removes the expired records. It scans them at most once per
-// qNotificationSweepInterval, so that a busy connection does not scan them for
-// every notification, unless full is set, when there is no room for a record:
-// then it scans them as soon as one may have expired.
+// sweep removes the expired records of non-confirmable notifications. It
+// scans them at most once per qNotificationSweepInterval, so that a busy
+// connection does not scan them for every notification; a record may thus
+// outlive its expiry by up to that interval, which only delays the reuse of
+// its room. When full is set, there is no room for a record, and the records
+// are scanned as soon as one may have expired.
 func (r *qNotificationRecords) sweep(now time.Time, full bool) {
-	if len(r.byMID) == 0 {
+	if r.nonCount == 0 {
 		return
 	}
 	if now.Before(r.nextSweep) && (!full || now.Before(r.earliest)) {
@@ -123,6 +132,9 @@ func (r *qNotificationRecords) sweep(now time.Time, full bool) {
 	r.nextSweep = now.Add(qNotificationSweepInterval)
 	var earliest time.Time
 	for mid, record := range r.byMID {
+		if record.confirmable {
+			continue
+		}
 		if !record.expires.After(now) {
 			r.remove(mid)
 			continue
@@ -134,21 +146,27 @@ func (r *qNotificationRecords) sweep(now time.Time, full bool) {
 	r.earliest = earliest
 }
 
+// observeNewer reports whether the Observe value a is newer than b, by the
+// serial number arithmetic of RFC 7641 section 3.4 over 24-bit values.
+func observeNewer(a, b uint32) bool {
+	return (a > b && a-b < 1<<23) || (a < b && b-a > 1<<23)
+}
+
 // dropSupersededBodies removes the records of the non-confirmable payloads
-// of the earlier bodies of token once a body with another Observe value is
+// of the earlier bodies of token once a body with a newer Observe value is
 // sent: all the payloads of a body carry the same Observe value (RFC 9177
-// section 4.5), so a new value starts a new body. A Reset to a
+// section 4.5), so a newer value starts a newer body. A Reset to a
 // non-confirmable notification may be treated as lost (RFC 7641 section 4.5),
 // and the records of a superseded body would only take the room of the
-// latest one. The records of confirmable payloads are kept until their
-// exchanges end.
+// latest one. A payload of an older body sent late removes nothing. The
+// records of confirmable payloads are kept until their exchanges end.
 func (r *qNotificationRecords) dropSupersededBodies(token message.Token, observe uint32) {
 	state, ok := r.byToken[string(token)]
-	if !ok || state.observe == observe {
+	if !ok || !observeNewer(observe, state.observe) {
 		return
 	}
 	for mid, record := range r.byMID {
-		if !record.confirmable && record.observe != observe && string(record.token) == string(token) {
+		if !record.confirmable && string(record.token) == string(token) && observeNewer(observe, record.observe) {
 			r.remove(mid)
 		}
 	}
@@ -163,9 +181,6 @@ func (r *qNotificationRecords) dropSupersededBodies(token message.Token, observe
 // without room is an error, so that it is not sent.
 func (r *qNotificationRecords) reserve(confirmable bool, now time.Time) (bool, error) {
 	if confirmable {
-		if r.conCount >= qNotificationConLimit {
-			r.sweep(now, true)
-		}
 		if r.conCount >= qNotificationConLimit {
 			return false, blockwise.ErrQBlockTooLarge
 		}
@@ -194,7 +209,7 @@ func (r *qNotificationRecords) add(msg *pool.Message, now time.Time) (uint64, bo
 	confirmable := msg.Type() == message.Confirmable
 	r.dropSupersededBodies(token, observe)
 	r.sweep(now, false)
-	if ok, err := r.reserve(confirmable, now); !ok {
+	if reserved, err := r.reserve(confirmable, now); !reserved {
 		return 0, false, err
 	}
 	if r.byMID == nil {
@@ -202,21 +217,25 @@ func (r *qNotificationRecords) add(msg *pool.Message, now time.Time) (uint64, bo
 		r.byToken = make(map[string]qNotificationTokenState)
 	}
 	r.seq++
-	expires := now.Add(ExchangeLifetime)
-	r.byMID[msg.MessageID()] = qNotificationRecord{
+	record := qNotificationRecord{
 		token:       append(message.Token(nil), token...),
 		observe:     observe,
 		confirmable: confirmable,
-		expires:     expires,
 		seq:         r.seq,
 	}
-	state := r.byToken[string(token)]
-	state.observe = observe
+	if !confirmable {
+		record.expires = now.Add(ExchangeLifetime)
+		if r.earliest.IsZero() || record.expires.Before(r.earliest) {
+			r.earliest = record.expires
+		}
+	}
+	r.byMID[msg.MessageID()] = record
+	state, ok := r.byToken[string(token)]
+	if !ok || observeNewer(observe, state.observe) {
+		state.observe = observe
+	}
 	state.count++
 	r.byToken[string(token)] = state
-	if r.earliest.IsZero() || expires.Before(r.earliest) {
-		r.earliest = expires
-	}
 	return r.seq, true, nil
 }
 
@@ -239,7 +258,7 @@ func noQNotificationRecord() {
 //
 // A connection keeps at most qNotificationNonLimit records of
 // non-confirmable notifications, and the process at most qBlockMetadataLimit,
-// apart from the Q-Block exchange tokens. A record expires after
+// apart from the Q-Block exchange tokens. Such a record expires after
 // EXCHANGE_LIFETIME (RFC 7252 section 4.8.2), which covers the MAX_RTT within
 // which a Reset can arrive; the library uses the default transmission
 // parameters for it, as for its other message ID records. A non-confirmable
@@ -251,7 +270,8 @@ func noQNotificationRecord() {
 // notifications as confirmable, at least one every 24 hours (RFC 7641 section
 // 4.5). A confirmable notification is always recorded, because a Reset to it
 // MUST remove the observer (RFC 7641 section 4.5); if it cannot be, it is not
-// sent.
+// sent. Its record does not expire by time but lives as long as its
+// exchange, however long the configured retransmissions take.
 func (cc *Conn) rememberQNotification(msg *pool.Message) (func(), error) {
 	if !cc.qBlockAllowed() {
 		return noQNotificationRecord, nil
@@ -296,7 +316,7 @@ func (cc *Conn) handleQNotificationAcknowledgement(msg *pool.Message) {
 	cc.qRoutesMu.Lock()
 	record, exists := cc.qNotifications.remove(msg.MessageID())
 	cc.qRoutesMu.Unlock()
-	if exists && record.expires.After(time.Now()) && msg.Type() == message.Reset && cc.blockWise != nil {
+	if exists && (record.confirmable || record.expires.After(time.Now())) && msg.Type() == message.Reset && cc.blockWise != nil {
 		cc.blockWise.CancelQBlockObservation(record.token, cc.RemoteAddr())
 		cc.forgetQNotificationToken(record.token)
 	}

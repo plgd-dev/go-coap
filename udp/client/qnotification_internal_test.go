@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"testing"
 	"time"
 
@@ -275,4 +277,84 @@ func TestQBlockConfirmableNotificationForgottenAfterExchange(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, cc.Process(nil, wire))
 	require.Zero(t, cc.qNotifications.len())
+}
+
+// TestQBlockConfirmableNotificationRecordDoesNotExpire checks that the record
+// of a confirmable notification outlives EXCHANGE_LIFETIME, as its
+// retransmissions may when they are configured longer, and that a Reset to it
+// then still removes the observer (RFC 7641 section 4.5).
+func TestQBlockConfirmableNotificationRecordDoesNotExpire(t *testing.T) {
+	cc, _, msg := newQNotificationConn(t)
+	msg.SetMessageID(1)
+	rememberQNotification(t, cc, msg)
+	msg.SetType(message.Confirmable)
+	msg.SetMessageID(2)
+	rememberQNotification(t, cc, msg)
+
+	cc.qRoutesMu.Lock()
+	cc.qNotifications.sweep(time.Now().Add(10*ExchangeLifetime), true)
+	cc.qRoutesMu.Unlock()
+	require.Equal(t, 1, cc.qNotifications.len())
+	require.Contains(t, cc.qNotifications.byMID, int32(2))
+
+	msg.SetType(message.NonConfirmable)
+	msg.SetMessageID(3)
+	rememberQNotification(t, cc, msg)
+	reset := cc.AcquireMessage(context.Background())
+	defer cc.ReleaseMessage(reset)
+	reset.SetType(message.Reset)
+	reset.SetCode(codes.Empty)
+	reset.SetMessageID(2)
+	cc.handleQNotificationAcknowledgement(reset)
+	require.Zero(t, cc.qNotifications.len(), "the Reset cancels the observation and forgets its token")
+}
+
+// TestQBlockNotificationLateOlderBody checks that a payload of an older body
+// sent after a newer body, with Observe values compared as in RFC 7641
+// section 3.4, neither drops the records of the newer body nor makes it look
+// superseded.
+func TestQBlockNotificationLateOlderBody(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		older, newer uint32
+	}{
+		{name: "plain", older: 10, newer: 11},
+		{name: "wrapped", older: 1<<24 - 1, newer: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cc, _, msg := newQNotificationConn(t)
+			msg.SetObserve(tc.older)
+			msg.SetMessageID(1)
+			rememberQNotification(t, cc, msg)
+			msg.SetObserve(tc.newer)
+			msg.SetMessageID(2)
+			rememberQNotification(t, cc, msg)
+			require.Equal(t, []int32{2}, slices.Collect(maps.Keys(cc.qNotifications.byMID)))
+
+			msg.SetObserve(tc.older)
+			msg.SetMessageID(3)
+			rememberQNotification(t, cc, msg)
+			require.Contains(t, cc.qNotifications.byMID, int32(2), "a late older payload does not drop the newer body")
+			require.Contains(t, cc.qNotifications.byMID, int32(3))
+
+			msg.SetObserve(tc.newer)
+			msg.SetMessageID(4)
+			rememberQNotification(t, cc, msg)
+			require.Len(t, cc.qNotifications.byMID, 3, "the newer body is still the latest one")
+		})
+	}
+}
+
+// TestQBlockNotificationForgetAfterMIDReuse checks that forgetting the record
+// of a notification whose message ID has since been reused keeps the record
+// of the later notification.
+func TestQBlockNotificationForgetAfterMIDReuse(t *testing.T) {
+	cc, _, msg := newQNotificationConn(t)
+	msg.SetMessageID(5)
+	forgetFirst := rememberQNotification(t, cc, msg)
+	msg.SetToken([]byte("later"))
+	rememberQNotification(t, cc, msg)
+	forgetFirst()
+	require.Equal(t, 1, cc.qNotifications.len())
+	require.Equal(t, message.Token("later"), cc.qNotifications.byMID[5].token)
 }
