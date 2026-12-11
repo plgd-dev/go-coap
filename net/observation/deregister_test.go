@@ -4,6 +4,9 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -330,4 +333,47 @@ func TestNewObservationDoesNotDeregisterRefusedRegistration(t *testing.T) {
 	require.Error(t, err)
 	require.Nil(t, o)
 	requireNotDeregistered(t, sent)
+}
+
+// The debug log of an ignored unprotected OSCORE error is written without
+// the callbacks mutex: a debug callback may cancel the observation.
+func TestUnprotectedErrorDebugLogMayCancelObservation(t *testing.T) {
+	cc := &deregisterClient{ctx: context.Background()}
+	handler, sent := newDeregisterHandler(cc)
+	cc.onWrite = func() {
+		resp := pool.NewMessage(context.Background())
+		resp.SetCode(codes.Content)
+		resp.SetToken(message.Token("observe"))
+		resp.SetObserve(2)
+		handler.HandleNotification(resp)
+	}
+	o, err := handler.NewObservation(newObserveRequest(context.Background(), t), func(*pool.Message) {})
+	require.NoError(t, err)
+
+	var canceled atomic.Bool
+	var cancelErr error
+	handler.SetDebug(func(format string, args ...any) {
+		if strings.Contains(fmt.Sprintf(format, args...), "unprotected") && canceled.CompareAndSwap(false, true) {
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			cancelErr = o.Cancel(ctx)
+		}
+	})
+	done := make(chan bool, 1)
+	go func() {
+		resp := pool.NewMessage(oscore.ContextWithUnprotectedProcessingError(context.Background()))
+		resp.SetCode(codes.Unauthorized)
+		resp.SetToken(message.Token("observe"))
+		done <- handler.HandleNotification(resp)
+	}()
+	select {
+	case matched := <-done:
+		require.True(t, matched)
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "the debug callback deadlocked with the observation")
+	}
+	require.True(t, canceled.Load(), "the ignored error must be logged for debugging")
+	require.NoError(t, cancelErr)
+	require.True(t, o.Canceled())
+	requireDeregistered(t, sent)
 }
