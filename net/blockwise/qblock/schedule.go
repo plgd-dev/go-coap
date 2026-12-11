@@ -310,6 +310,10 @@ func (s *q2SetJob[C]) sendAsync(ctx context.Context, transport AsyncSender) erro
 	err = transport.SendQBlockAsync(response, func(sendErr error) {
 		cancelSend()
 		if release(sendErr) {
+			if !s.recovery {
+				// The payload was a notification (RFC 7641 Section 4.5).
+				s.b.cancelQNotificationObservation(s.generation)
+			}
 			s.b.errors(sendErr)
 			return
 		}
