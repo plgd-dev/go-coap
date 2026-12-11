@@ -2,6 +2,7 @@ package observation
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"runtime"
@@ -457,7 +458,7 @@ func TestRefusedObservationRegistrationDoesNotInvokeCallback(t *testing.T) {
 		t.Run(fmt.Sprintf("observe=%t", observe), func(t *testing.T) {
 			token := message.Token("refused")
 			cc := &registrationClient{}
-			handler := NewHandler[*registrationClient](cc, nil, nil)
+			handler := newRegistrationHandler(cc)
 			cc.write = func(*pool.Message) error {
 				require.True(t, handler.HandleNotification(newRegistrationResponse(token, codes.NotFound, observe)))
 				return nil
@@ -481,7 +482,7 @@ func TestObservationRegistrationResultMatchesCallbackDelivery(t *testing.T) {
 	for range 200 {
 		token := message.Token("racing")
 		cc := &registrationClient{}
-		handler := NewHandler[*registrationClient](cc, nil, nil)
+		handler := newRegistrationHandler(cc)
 		delivered := make(chan struct{})
 		cc.write = func(*pool.Message) error {
 			go func() {
@@ -515,7 +516,7 @@ func TestObservationRegistrationReportsAResponseThatWonTheRace(t *testing.T) {
 	for range 32 {
 		token := message.Token("racing")
 		cc := &registrationClient{}
-		handler := NewHandler[*registrationClient](cc, nil, nil)
+		handler := newRegistrationHandler(cc)
 		ctx, cancel := context.WithCancel(context.Background())
 		cc.write = func(*pool.Message) error {
 			handler.HandleNotification(newRegistrationResponse(token, codes.Content, true))
@@ -531,4 +532,12 @@ func TestObservationRegistrationReportsAResponseThatWonTheRace(t *testing.T) {
 		require.Equal(t, int32(1), callbacks.Load())
 		cancel()
 	}
+}
+
+// newRegistrationHandler returns a handler whose deregistration of a given-up
+// registration gets no response.
+func newRegistrationHandler(cc *registrationClient) *Handler[*registrationClient] {
+	return NewHandler(cc, nil, func(*pool.Message) (*pool.Message, error) {
+		return nil, errors.New("no response")
+	})
 }
