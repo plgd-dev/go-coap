@@ -176,6 +176,29 @@ func seekBufferToNextMessage(buffer *bytes.Buffer, msgSize int) *bytes.Buffer {
 	return buffer
 }
 
+// abortWriteTimeout bounds the best-effort write of an Abort sent before the
+// connection is closed on a malformed message. A variable, so tests can shorten it.
+var abortWriteTimeout = time.Second
+
+// malformedMessageError reports a received message that cannot be decoded.
+// RFC 8323 section 5.6 requires such messages to be rejected with an Abort.
+type malformedMessageError struct {
+	err error
+	// code of the malformed message when its header was decoded.
+	code    codes.Code
+	hasCode bool
+	// diagnostic is sent as the payload of the Abort.
+	diagnostic string
+}
+
+func (e *malformedMessageError) Error() string {
+	return e.err.Error()
+}
+
+func (e *malformedMessageError) Unwrap() error {
+	return e.err
+}
+
 func (s *Session) decodeMessageFromBuffer(buffer *bytes.Buffer) (*pool.Message, bool, error) {
 	var header coder.MessageHeader
 	_, err := coder.DefaultCoder.DecodeHeader(buffer.Bytes(), &header)
@@ -183,10 +206,22 @@ func (s *Session) decodeMessageFromBuffer(buffer *bytes.Buffer) (*pool.Message, 
 		return nil, false, nil
 	}
 	if err != nil {
-		return nil, false, fmt.Errorf("cannot decode header: %w", err)
+		diagnostic := "message format error"
+		if errors.Is(err, coder.ErrMessageTooLong) {
+			diagnostic = "message too large"
+		}
+		return nil, false, &malformedMessageError{
+			err:        fmt.Errorf("cannot decode header: %w", err),
+			diagnostic: diagnostic,
+		}
 	}
 	if header.MessageLength > s.maxMessageSize {
-		return nil, false, fmt.Errorf("max message size(%v) was exceeded %v", s.maxMessageSize, header.MessageLength)
+		return nil, false, &malformedMessageError{
+			err:        fmt.Errorf("max message size(%v) was exceeded %v", s.maxMessageSize, header.MessageLength),
+			code:       header.Code,
+			hasCode:    true,
+			diagnostic: "message too large",
+		}
 	}
 	if math.CastTo[uint32](buffer.Len()) < header.MessageLength {
 		return nil, false, nil
@@ -196,12 +231,54 @@ func (s *Session) decodeMessageFromBuffer(buffer *bytes.Buffer) (*pool.Message, 
 	read, err := req.UnmarshalWithDecoder(coder.DefaultCoder, buffer.Bytes()[:header.MessageLength])
 	if err != nil {
 		s.messagePool.ReleaseMessage(req)
-		return nil, false, fmt.Errorf("cannot unmarshal with header: %w", err)
+		return nil, false, &malformedMessageError{
+			err:        fmt.Errorf("cannot unmarshal with header: %w", err),
+			code:       header.Code,
+			hasCode:    true,
+			diagnostic: "message format error",
+		}
 	}
 
 	seekBufferToNextMessage(buffer, read)
 	req.SetSequence(s.Sequence())
 	return req, true, nil
+}
+
+// sendAbort writes an Abort (7.05) with a diagnostic payload on a best-effort
+// basis. The write is bounded, so a peer that stops reading cannot stall the
+// close, and it is skipped when the session is already closing.
+func (s *Session) sendAbort(diagnostic string) error {
+	timeout := abortWriteTimeout
+	if s.writeTimeout > 0 && s.writeTimeout < timeout {
+		timeout = s.writeTimeout
+	}
+	ctx, cancel := context.WithTimeout(s.Context(), timeout)
+	defer cancel()
+	req := s.messagePool.AcquireMessage(ctx)
+	defer s.messagePool.ReleaseMessage(req)
+	req.SetCode(codes.Abort)
+	if diagnostic != "" {
+		req.SetBody(bytes.NewReader([]byte(diagnostic)))
+	}
+	return s.WriteMessage(req)
+}
+
+// abortMalformedMessage rejects a malformed message with an Abort before the
+// connection is closed (RFC 8323 section 5.6). No Abort answers an Abort.
+func (s *Session) abortMalformedMessage(err error) {
+	var malformed *malformedMessageError
+	if !errors.As(err, &malformed) {
+		return
+	}
+	if malformed.hasCode && malformed.code == codes.Abort {
+		return
+	}
+	if s.Context().Err() != nil {
+		return
+	}
+	if abortErr := s.sendAbort(malformed.diagnostic); abortErr != nil {
+		s.errors(fmt.Errorf("cannot send abort: %w", abortErr))
+	}
 }
 
 func (s *Session) shouldDropRequest(req *pool.Message) (bool, error) {
@@ -253,6 +330,7 @@ func (s *Session) processBuffer(buffer *bytes.Buffer, cc *Conn) error {
 	for buffer.Len() > 0 {
 		req, ready, err := s.decodeMessageFromBuffer(buffer)
 		if err != nil {
+			s.abortMalformedMessage(err)
 			return err
 		}
 		if !ready {

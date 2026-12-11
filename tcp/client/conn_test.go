@@ -1508,3 +1508,30 @@ func TestOSCOREObservationNotificationCarriesObserverIdentity(t *testing.T) {
 	_, ok = oscore.RequestInfoFromContext(msg.Context())
 	require.False(t, ok, "a notification without an OSCORE observation is not given an identity")
 }
+
+func TestAbortOnMalformedMessageReturnsWhenThePeerStopsReading(t *testing.T) {
+	timeout := abortWriteTimeout
+	abortWriteTimeout = 100 * time.Millisecond
+	defer func() { abortWriteTimeout = timeout }()
+	local, peer := net.Pipe()
+	defer peer.Close()
+	cfg := DefaultConfig
+	cfg.DisableTCPSignalMessageCSM = true
+	cfg.WriteTimeout = 0
+	cc := NewConnWithOpts(coapNet.NewConn(local), &cfg)
+
+	done := make(chan error, 1)
+	go func() {
+		done <- cc.Run()
+	}()
+	// A truncated option; the peer then never reads, so the Abort write blocks
+	// until its deadline.
+	_, err := peer.Write([]byte{0x10, byte(codes.GET), 0xd0})
+	require.NoError(t, err)
+	select {
+	case err := <-done:
+		require.ErrorContains(t, err, "option truncated")
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "closing on a malformed message stalled on a peer that stops reading")
+	}
+}
