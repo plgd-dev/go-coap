@@ -33,24 +33,46 @@ func qObservationKey(token message.Token, remote net.Addr) string {
 func (b *Engine[C]) CancelQBlockObservation(token message.Token, remote net.Addr) {
 	b.q2SendMu.Lock()
 	key := qObservationKey(token, remote)
-	observation := b.qObservations[key]
-	if observation != nil {
-		delete(b.qObservations, key)
-		b.rememberQCancellationLocked(key)
-		b.qReleaseTransfer()
-		if transfer := b.q2Senders[observation.key]; transfer != nil {
-			delete(b.q2Senders, observation.key)
-			b.cancelQ2PendingSendsLocked(transfer)
-			b.q2SendBytes -= transfer.size
-			b.qReleaseBytes(transfer.size)
-			b.qReleaseTransfer()
-			b.cc.ReleaseMessage(transfer.message)
-		}
-		if transport, ok := any(b.cc).(Transport); ok {
-			transport.CancelQBlock("q2:" + observation.key)
-		}
+	if observation := b.qObservations[key]; observation != nil {
+		b.cancelQObservationLocked(observation)
 	}
 	b.q2SendMu.Unlock()
+}
+
+// cancelQNotificationObservation removes the observation whose notification a
+// CON payload of transfer carried after that payload was not acknowledged:
+// the server removes the client from the observers (RFC 7641 Section 4.5), so
+// the next notification for it fails. A newer registration with the same
+// token is left alone.
+func (b *Engine[C]) cancelQNotificationObservation(transfer *q2SendTransfer) {
+	observation := transfer.observation
+	if observation == nil {
+		return
+	}
+	b.q2SendMu.Lock()
+	if b.qObservations[observation.registrationKey] == observation {
+		b.cancelQObservationLocked(observation)
+	}
+	b.q2SendMu.Unlock()
+}
+
+// cancelQObservationLocked drops the registered observation and its partial
+// outgoing body. q2SendMu must be held.
+func (b *Engine[C]) cancelQObservationLocked(observation *qObservation) {
+	delete(b.qObservations, observation.registrationKey)
+	b.rememberQCancellationLocked(observation.registrationKey)
+	b.qReleaseTransfer()
+	if transfer := b.q2Senders[observation.key]; transfer != nil {
+		delete(b.q2Senders, observation.key)
+		b.cancelQ2PendingSendsLocked(transfer)
+		b.q2SendBytes -= transfer.size
+		b.qReleaseBytes(transfer.size)
+		b.qReleaseTransfer()
+		b.cc.ReleaseMessage(transfer.message)
+	}
+	if transport, ok := any(b.cc).(Transport); ok {
+		transport.CancelQBlock("q2:" + observation.key)
+	}
 }
 
 func (b *Engine[C]) rememberQCancellationLocked(key string) {
