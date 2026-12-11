@@ -894,6 +894,7 @@ func TestLimitParallelRequestsCanceledRequestReleasesGrantedSlot(t *testing.T) {
 	key := c.endpointKey(newReq(context.Background(), t).Options())
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
+	canceled := 0
 	for range 100 {
 		// The slot is free, so it is granted at once; the canceled context may
 		// still win the select, and then the slot must be released.
@@ -901,9 +902,24 @@ func TestLimitParallelRequestsCanceledRequestReleasesGrantedSlot(t *testing.T) {
 			c.releaseEndpoint(key)
 		} else {
 			require.ErrorIs(t, err, context.Canceled)
+			canceled++
 		}
 		require.Zero(t, c.endpointQueues.Length())
 	}
+	require.Positive(t, canceled)
+}
+
+func TestLimitParallelRequestsDequeueKeepsGrantedWaiter(t *testing.T) {
+	c := New(0, 1, (&mockClient{}).do, (&mockClient{}).doObserve)
+	key := c.endpointKey(newReq(context.Background(), t).Options())
+	require.NoError(t, c.acquireEndpoint(context.Background(), key))
+
+	granted := &endpointWaiter{ready: make(chan struct{})}
+	granted.grant()
+	require.False(t, c.dequeueEndpoint(key, granted), "a granted waiter holds a slot that its caller must release")
+	require.Equal(t, 1, c.endpointQueues.Length())
+	c.releaseEndpoint(key)
+	require.Zero(t, c.endpointQueues.Length())
 }
 
 func TestLimitParallelRequestsCanceledWaitersStress(t *testing.T) {
