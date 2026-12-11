@@ -54,7 +54,7 @@ func TestServerRejectsBlock1BodyAboveConfiguredLimit(t *testing.T) {
 
 	require.NoError(t, writeBlockwiseCSM(cc))
 	// The blocks of one transfer, as the peer sends them (RFC 7959 section 2.5).
-	sendBlock := func(num int64, more bool) codes.Code {
+	sendBlock := func(num int64, more bool) (codes.Code, uint32) {
 		blockValue, errE := blockwise.EncodeBlockOption(blockwise.SZX16, num, more)
 		require.NoError(t, errE)
 		req, errR := cc.NewPostRequest(ctx, "/upload", message.AppOctets, bytes.NewReader(bytes.Repeat([]byte{1}, 16)))
@@ -65,10 +65,15 @@ func TestServerRejectsBlock1BodyAboveConfiguredLimit(t *testing.T) {
 		resp, errD := cc.Do(req)
 		require.NoError(t, errD)
 		defer cc.ReleaseMessage(resp)
-		return resp.Code()
+		size1, _ := resp.GetOptionUint32(message.Size1)
+		return resp.Code(), size1
 	}
-	require.Equal(t, codes.Continue, sendBlock(0, true))
-	require.Equal(t, codes.Continue, sendBlock(1, true))
-	require.Equal(t, codes.RequestEntityTooLarge, sendBlock(2, false))
+	code, _ := sendBlock(0, true)
+	require.Equal(t, codes.Continue, code)
+	code, _ = sendBlock(1, true)
+	require.Equal(t, codes.Continue, code)
+	code, size1 := sendBlock(2, false)
+	require.Equal(t, codes.RequestEntityTooLarge, code)
+	require.Equal(t, uint32(32), size1, "4.13 must carry the limit in Size1 (RFC 7959 section 2.9.3)")
 	require.Zero(t, handlerCalls.Load(), "oversized Block1 body must not reach the application")
 }

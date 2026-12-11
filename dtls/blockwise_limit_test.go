@@ -55,5 +55,8 @@ func TestServerRejectsBlock1BodyAboveConfiguredLimit(t *testing.T) {
 	require.NoError(t, err)
 	defer cc.ReleaseMessage(resp)
 	require.Equal(t, codes.RequestEntityTooLarge, resp.Code())
+	size1, err := resp.GetOptionUint32(message.Size1)
+	require.NoError(t, err)
+	require.Equal(t, uint32(32), size1, "4.13 must carry the limit in Size1 (RFC 7959 section 2.9.3)")
 	require.Zero(t, handlerCalls.Load(), "oversized Block1 body must not reach the application")
 }

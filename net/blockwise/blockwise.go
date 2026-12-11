@@ -151,8 +151,9 @@ func (b *BlockWise[C]) SetRollingExpiration(enabled bool) {
 	b.rollingExpiration = enabled
 }
 
-// SetMaxReceiveBodySize limits incoming Block1 body size. Zero disables the
-// classic Block1 limit; Q-Block1 retains its built-in default limit.
+// SetMaxReceiveBodySize limits incoming Block1 body size. A nonpositive size
+// disables the classic Block1 limit; Q-Block1 then retains its built-in default
+// limit. The limit applies to Block1 requests only, not to Block2 responses.
 func (b *BlockWise[C]) SetMaxReceiveBodySize(size int64) {
 	b.maxReceiveBodySize = max(size, 0)
 	b.qblock.SetMaxReceiveBodySize(size)
@@ -855,11 +856,18 @@ func (b *BlockWise[C]) sendServiceUnavailable(w *responsewriter.ResponseWriter[C
 	blocks.SendServiceUnavailable(b.cc, w, token)
 }
 
-// sendEntityTooLarge responds with 4.13 and the size limit in Size1 (RFC 7959 §4).
-func (b *BlockWise[C]) sendEntityTooLarge(w *responsewriter.ResponseWriter[C], token message.Token) {
+// sendEntityTooLarge responds with 4.13 and the size limit in Size1 (RFC 7959
+// §4): the smaller of the limits the request is subject to. The reassembled
+// payload limit applies to a request without OSCORE only if it is not limited
+// to OSCORE.
+func (b *BlockWise[C]) sendEntityTooLarge(w *responsewriter.ResponseWriter[C], token message.Token, hasOSCORE bool) {
 	limit := b.maxReceiveBodySize
-	if limit <= 0 || (b.maxReassembledPayloadSize > 0 && b.maxReassembledPayloadSize < limit) {
-		limit = b.maxReassembledPayloadSize
+	reassembledLimit := b.maxReassembledPayloadSize
+	if b.maxReassembledPayloadSizeOSCORE && !hasOSCORE {
+		reassembledLimit = 0
+	}
+	if limit <= 0 || (reassembledLimit > 0 && reassembledLimit < limit) {
+		limit = reassembledLimit
 	}
 	blocks.SendEntityTooLarge(b.cc, w, token, limit)
 }
@@ -1133,7 +1141,7 @@ func (b *BlockWise[C]) handleReceiveError(w *responsewriter.ResponseWriter[C], r
 	case errors.Is(err, errReceivingMessagesCacheFull):
 		b.sendServiceUnavailable(w, r.token)
 	case errors.Is(err, ErrRequestEntityTooLarge) && r.hasBlock1:
-		b.sendEntityTooLarge(w, r.token)
+		b.sendEntityTooLarge(w, r.token, r.options.HasOption(message.OSCORE))
 	default:
 		b.sendEntityIncomplete(w, r.token)
 	}
@@ -1583,7 +1591,7 @@ func (b *BlockWise[C]) rejectTooLarge(w *responsewriter.ResponseWriter[C], r *po
 	if size <= b.maxReceiveBodySize {
 		return false, nil
 	}
-	b.sendEntityTooLarge(w, token)
+	b.sendEntityTooLarge(w, token, r.HasOption(message.OSCORE))
 	b.errors(fmt.Errorf("handleReceivedMessage(%v): %w: %v bytes", r, ErrRequestEntityTooLarge, size))
 	return true, nil
 }

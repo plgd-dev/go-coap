@@ -782,8 +782,12 @@ func (o BlockwiseMaxReceiveBodySizeOpt) TCPClientApply(cfg *tcpClient.Config) {
 }
 
 // WithBlockwiseMaxReceiveBodySize configures the maximum total body size of an
-// incoming Block1 transfer. The default is 16 MiB. A nonpositive value disables
-// the classic Block1 limit; Q-Block1 retains its existing default limit.
+// incoming Block1 transfer. The default configuration (DefaultConfig) uses
+// 16 MiB. A nonpositive value disables the classic Block1 limit; Q-Block1
+// retains its existing default limit. Q-Block1 bodies are also bounded by the
+// per-connection Q-Block retained-body budget (32 MiB), so a larger limit does
+// not admit a larger Q-Block1 body. The limit applies to Block1 requests only;
+// Block2 responses are not limited by it.
 func WithBlockwiseMaxReceiveBodySize(size int64) BlockwiseMaxReceiveBodySizeOpt {
 	return BlockwiseMaxReceiveBodySizeOpt{size: size}
 }

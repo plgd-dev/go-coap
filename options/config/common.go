@@ -8,6 +8,7 @@ import (
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
 	"github.com/plgd-dev/go-coap/v3/net/blockwise"
+	"github.com/plgd-dev/go-coap/v3/net/blockwise/qblock"
 	"github.com/plgd-dev/go-coap/v3/net/client"
 	"github.com/plgd-dev/go-coap/v3/net/oscore"
 	"github.com/plgd-dev/go-coap/v3/net/responsewriter"
@@ -36,7 +37,8 @@ type Common[C responsewriter.Client] struct {
 	BlockwiseTransferTimeout                  time.Duration
 	BlockwiseReceivingMessagesCacheMaxEntries int
 	// BlockwiseMaxReceiveBodySize limits the total incoming Block1 body size.
-	// Zero disables the classic Block1 limit; Q-Block1 retains its own default.
+	// A nonpositive value disables the classic Block1 limit; Q-Block1 retains
+	// its own default.
 	BlockwiseMaxReceiveBodySize                   int64
 	BlockwiseSZX                                  blockwise.SZX
 	BlockwiseEnable                               bool
@@ -49,8 +51,9 @@ type Common[C responsewriter.Client] struct {
 	OSCOREOuterBlockwiseMaxReassembledPayloadSize uint32
 }
 
-// DefaultBlockwiseMaxReceiveBodySize is the default maximum incoming Block1 body size.
-const DefaultBlockwiseMaxReceiveBodySize int64 = 16 << 20
+// DefaultBlockwiseMaxReceiveBodySize is the default maximum incoming Block1
+// body size, the same as the Q-Block default.
+const DefaultBlockwiseMaxReceiveBodySize int64 = qblock.DefaultMaxBodySize
 
 func NewCommon[C responsewriter.Client]() Common[C] {
 	return Common[C]{

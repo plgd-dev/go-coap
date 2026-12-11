@@ -674,6 +674,39 @@ func TestBlockWiseReceiveOSCOREPayloadLimitDoesNotAffectPlaintext(t *testing.T) 
 	require.Empty(t, protected.delivered)
 }
 
+func TestBlockWiseReceiveOSCOREPayloadLimitDoesNotLowerPlaintextSize1(t *testing.T) {
+	const oscoreLimit = testBlock1Size
+	const bodyLimit = 4 * testBlock1Size
+	newReceiver := func(t *testing.T) *block1Receiver {
+		r := newBlock1Receiver(t, time.Minute)
+		r.bw.SetMaxOSCOREReassembledPayloadSize(oscoreLimit)
+		r.bw.SetMaxReceiveBodySize(bodyLimit)
+		return r
+	}
+
+	t.Run("size1 exceeds limit", func(t *testing.T) {
+		r := newReceiver(t)
+		resp := r.send(0, true, bodyLimit+1)
+		require.Equal(t, codes.RequestEntityTooLarge, resp.code)
+		require.Equal(t, uint32(bodyLimit), resp.size1)
+	})
+	t.Run("payload exceeds limit", func(t *testing.T) {
+		r := newReceiver(t)
+		r.sendBlocks(bodyLimit / testBlock1Size)
+		resp := r.send(bodyLimit/testBlock1Size, true)
+		require.Equal(t, codes.RequestEntityTooLarge, resp.code)
+		require.Equal(t, uint32(bodyLimit), resp.size1)
+	})
+	t.Run("OSCORE request", func(t *testing.T) {
+		r := newReceiver(t)
+		resp := r.sendPayloadWithPathAndOSCORE(0, true, bytes.Repeat([]byte{0xff}, testBlock1Size), "", true)
+		require.Equal(t, codes.Continue, resp.code)
+		resp = r.sendPayloadWithPathAndOSCORE(1, true, bytes.Repeat([]byte{0xff}, testBlock1Size), "", true)
+		require.Equal(t, codes.RequestEntityTooLarge, resp.code)
+		require.Equal(t, uint32(oscoreLimit), resp.size1)
+	})
+}
+
 func TestBlockWiseReceiveMaxReassembledPayloadSizeClearsTransfer(t *testing.T) {
 	const limit = 2 * testBlock1Size
 	r := newBlock1Receiver(t, time.Minute)
@@ -741,6 +774,19 @@ func TestBlockWiseReceiveMaxBodySize(t *testing.T) {
 		require.Equal(t, codes.Changed, r.send(1, false).code)
 		require.Len(t, r.delivered, 1)
 	})
+}
+
+func TestBlockWiseReceiveNonpositiveMaxBodySizeDisablesLimit(t *testing.T) {
+	for _, size := range []int64{0, -1} {
+		r := newBlock1Receiver(t, time.Minute)
+		r.bw.SetMaxReceiveBodySize(testBlock1Size)
+		r.bw.SetMaxReceiveBodySize(size)
+		require.Equal(t, codes.Continue, r.send(0, true, 4*testBlock1Size).code, "size %d", size)
+		require.Equal(t, codes.Continue, r.send(1, true).code, "size %d", size)
+		require.Equal(t, codes.Continue, r.send(2, true).code, "size %d", size)
+		require.Equal(t, codes.Changed, r.send(3, false).code, "size %d", size)
+		require.Len(t, r.delivered, 1, "size %d", size)
+	}
 }
 
 func TestBlockWiseReceiveMaxBodySizeSingleBlock(t *testing.T) {

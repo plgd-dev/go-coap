@@ -177,7 +177,10 @@ a combined 32 MiB retained-body budget and 128 transfer/observation slots across
 both directions; process-wide limits are 256 MiB and 8,192 slots. Failed
 reservations roll back both counters. Q transfer state
 uses its own recovery/retention lifetime, not the legacy `WithBlockwise`
-timeout. Congestion and recovery defaults can be customized as described above.
+timeout. `options.WithBlockwiseMaxReceiveBodySize` lowers the Q-Block1 body
+limit as well as the classic Block1 limit; a nonpositive value keeps the
+16 MiB Q-Block1 default, and a value above the 32 MiB retained-body budget
+cannot admit a larger body. Congestion and recovery defaults can be customized as described above.
 Proxy and tokenless Q operations are unsupported. Reliable-transport Q is
 outside this implementation. UDP Q-Block1 uploads and Q-Block2 downloads can
 be protected end to end with OSCORE; Q-Block options remain encrypted as
