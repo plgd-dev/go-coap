@@ -1049,7 +1049,8 @@ func (cc *Conn) ScheduleQBlock(key string, deadline time.Time, run func() error)
 }
 
 // ScheduleQBlockKept is ScheduleQBlock that also reports whether an earlier
-// job with the same key was kept, in which case run is never called.
+// job with the same key was kept, in which case run is never called. It is
+// meant for the Q-Block engine (see qblock.Transport), not as a general API.
 func (cc *Conn) ScheduleQBlockKept(key string, deadline time.Time, run func() error) (bool, error) {
 	cc.qJobsMu.Lock()
 	defer cc.qJobsMu.Unlock()

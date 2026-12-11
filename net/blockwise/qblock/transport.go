@@ -32,6 +32,13 @@ type Exchange interface {
 // one bounded deadline worker, shared by all of its Q-Block bodies.
 type Transport interface {
 	OpenQBlockExchange(context.Context, message.Token) (Exchange, error)
+	// ScheduleQBlock schedules a job to run at a deadline under a key, and
+	// should replace any job already scheduled under the same key. An
+	// implementation that may keep an earlier job with the key instead, and
+	// never call the new one, must also implement
+	// ScheduleQBlockKept(string, time.Time, func() error) (bool, error) and
+	// report true then; otherwise the engine tracks a job that never runs
+	// until its transfer ends.
 	ScheduleQBlock(string, time.Time, func() error) error
 	DelayQBlock(string, time.Time)
 	CancelQBlock(string)
@@ -42,7 +49,7 @@ type Transport interface {
 
 // scheduleKeeper is implemented by a Transport whose ScheduleQBlock can keep an
 // earlier job with the same key. ScheduleQBlockKept then reports true, and run
-// is never called.
+// is never called. See Transport.ScheduleQBlock.
 type scheduleKeeper interface {
 	ScheduleQBlockKept(string, time.Time, func() error) (bool, error)
 }
