@@ -3,7 +3,9 @@ package blockwise
 import (
 	"bytes"
 	"context"
+	"io"
 	"net"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -347,6 +349,857 @@ func TestWriteMessageObserveNotificationIsNotRetainedAsBlock2Transfer(t *testing
 		"WriteMessage Observe notifications must not be retained as Block2 transfers")
 }
 
+func TestWriteMessageObserveNotificationKeepsUnrelatedFetchBlock2Transfer(t *testing.T) {
+	r := newBlock1Receiver(t, time.Minute)
+	const responseSize = 2*testBlock1Size + 100
+	responseBody := bytes.Repeat([]byte("A"), responseSize)
+	handlerCalls := 0
+	fetch := func(block *uint32) []byte {
+		req := r.cc.AcquireMessage(t.Context())
+		defer r.cc.ReleaseMessage(req)
+		req.SetCode(codes.FETCH)
+		require.NoError(t, req.SetPath("/records"))
+		if block == nil {
+			req.SetBody(bytes.NewReader([]byte("bob")))
+		} else {
+			req.SetOptionUint32(message.Block2, *block)
+		}
+
+		w := responsewriter.New(r.cc.AcquireMessage(t.Context()), r.cc)
+		defer func() { r.cc.ReleaseMessage(w.Message()) }()
+		r.bw.Handle(w, req, SZX1024, 64*1024, r.remote, func(w *responsewriter.ResponseWriter[*testClient], request *pool.Message) {
+			handlerCalls++
+			body, err := request.ReadBody()
+			require.NoError(t, err)
+			require.Equal(t, []byte("bob"), body)
+			require.NoError(t, w.SetResponse(codes.Content, message.TextPlain, bytes.NewReader(responseBody)))
+		})
+		require.Equal(t, codes.Content, w.Message().Code())
+		body, err := w.Message().ReadBody()
+		require.NoError(t, err)
+		return body
+	}
+
+	require.Equal(t, responseBody[:testBlock1Size], fetch(nil))
+
+	notification := r.cc.AcquireMessage(t.Context())
+	defer r.cc.ReleaseMessage(notification)
+	notification.SetCode(codes.Content)
+	notification.SetToken(message.Token{0x74})
+	notification.SetObserve(1)
+	notification.SetBody(bytes.NewReader([]byte("update")))
+	require.NoError(t, r.bw.WriteMessage(notification, SZX1024, 64*1024, r.remote,
+		func(msg *pool.Message) error {
+			r.cc.ReleaseMessage(msg)
+			return nil
+		}))
+
+	block, err := EncodeBlockOption(SZX1024, 1, false)
+	require.NoError(t, err)
+	require.Equal(t, responseBody[testBlock1Size:2*testBlock1Size], fetch(&block))
+	require.Equal(t, 1, handlerCalls, "the notification must not rerun the unrelated FETCH handler")
+}
+
+func TestWriteMessageObserveNotificationSupersedesFetchObserveBlock2Transfer(t *testing.T) {
+	r := newBlock1Receiver(t, time.Minute)
+	observationToken := message.Token{0x01}
+	const responseSize = 3 * testBlock1Size
+	handlerCalls := 0
+	handler := func(w *responsewriter.ResponseWriter[*testClient], _ *pool.Message) {
+		handlerCalls++
+		require.NoError(t, w.SetResponse(codes.Content, message.TextPlain,
+			bytes.NewReader(bytes.Repeat([]byte("A"), responseSize))))
+		w.Message().SetObserve(1)
+	}
+	fetch := func(token message.Token, block2 *uint32) block1Block2Exchange {
+		req := r.cc.AcquireMessage(t.Context())
+		defer r.cc.ReleaseMessage(req)
+		req.SetCode(codes.FETCH)
+		req.SetToken(token)
+		require.NoError(t, req.SetPath("/fetch"))
+		req.SetContentFormat(message.AppJSON)
+		req.SetObserve(0)
+		if block2 == nil {
+			req.SetBody(bytes.NewReader([]byte("query")))
+		} else {
+			req.SetOptionUint32(message.Block2, *block2)
+		}
+		resp := r.cc.AcquireMessage(t.Context())
+		resp.SetToken(token)
+		w := responsewriter.New(resp, r.cc)
+		defer func() { r.cc.ReleaseMessage(w.Message()) }()
+		r.bw.Handle(w, req, SZX1024, 64*1024, r.remote, handler)
+		var body []byte
+		if w.Message().Body() != nil {
+			var err error
+			body, err = w.Message().ReadBody()
+			require.NoError(t, err)
+		}
+		return block1Block2Exchange{code: w.Message().Code(), payload: body}
+	}
+
+	first := fetch(observationToken, nil)
+	require.Equal(t, codes.Content, first.code)
+	require.Equal(t, bytes.Repeat([]byte("A"), testBlock1Size), first.payload)
+
+	notification := r.cc.AcquireMessage(t.Context())
+	defer r.cc.ReleaseMessage(notification)
+	notification.SetCode(codes.Content)
+	notification.SetToken(observationToken)
+	notification.SetObserve(2)
+	notification.SetBody(bytes.NewReader(bytes.Repeat([]byte("B"), responseSize)))
+	require.NoError(t, r.bw.WriteMessage(notification, SZX1024, 64*1024, r.remote,
+		func(msg *pool.Message) error {
+			r.cc.ReleaseMessage(msg)
+			return nil
+		}))
+
+	block, err := EncodeBlockOption(SZX1024, 1, false)
+	require.NoError(t, err)
+	for _, token := range []message.Token{observationToken, {0x02}} {
+		// The continuation gets the next block of the newer representation,
+		// never one of the superseded representation (RFC 7959 section 2.6).
+		resumed := fetch(token, &block)
+		require.Equal(t, codes.Content, resumed.code)
+		require.Equal(t, bytes.Repeat([]byte("B"), testBlock1Size), resumed.payload)
+	}
+	require.Equal(t, 1, handlerCalls)
+}
+
+// fetchObserveScope runs FETCH Observe exchanges of identity clientA on one
+// endpoint. The n-th registration answers with a representation made of the
+// n-th letter, starting with "A".
+type fetchObserveScope struct {
+	t            *testing.T
+	cc           *testClient
+	bw           *BlockWise[*testClient]
+	remote       net.Addr
+	handlerCalls int
+}
+
+func newFetchObserveScope(t *testing.T) *fetchObserveScope {
+	cc := newTestClient()
+	return &fetchObserveScope{
+		t:      t,
+		cc:     cc,
+		bw:     New(cc, time.Minute, func(error) {}, nil),
+		remote: &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5683},
+	}
+}
+
+func fetchObserveRepresentation(letter byte) []byte {
+	return bytes.Repeat([]byte{letter}, 3*testBlock1Size)
+}
+
+func (s *fetchObserveScope) fetch(token message.Token, block2 *uint32, info oscore.RequestInfo) block1Block2Exchange {
+	query := "query"
+	if block2 != nil {
+		query = ""
+	}
+	return s.fetchQuery(token, block2, info, query)
+}
+
+// fetchQuery sends a FETCH with the payload query, none when it is empty.
+func (s *fetchObserveScope) fetchQuery(token message.Token, block2 *uint32, info oscore.RequestInfo, query string) block1Block2Exchange {
+	t := s.t
+	req := s.cc.AcquireMessage(t.Context())
+	defer s.cc.ReleaseMessage(req)
+	req.SetCode(codes.FETCH)
+	req.SetType(message.Confirmable)
+	req.SetToken(token)
+	require.NoError(t, req.SetPath("/fetch"))
+	req.SetContentFormat(message.AppJSON)
+	req.SetContext(oscore.ContextWithRequestInfo(req.Context(), info))
+	req.SetObserve(0)
+	if query != "" {
+		req.SetBody(bytes.NewReader([]byte(query)))
+	}
+	if block2 != nil {
+		req.SetOptionUint32(message.Block2, *block2)
+	}
+	resp := s.cc.AcquireMessage(t.Context())
+	resp.SetToken(token)
+	w := responsewriter.New(resp, s.cc)
+	defer func() { s.cc.ReleaseMessage(w.Message()) }()
+	s.bw.Handle(w, req, SZX1024, 64*1024, s.remote, func(w *responsewriter.ResponseWriter[*testClient], _ *pool.Message) {
+		s.handlerCalls++
+		require.NoError(t, w.SetResponse(codes.Content, message.TextPlain,
+			bytes.NewReader(fetchObserveRepresentation(byte('A'+s.handlerCalls-1)))))
+		w.Message().SetObserve(1)
+	})
+	var body []byte
+	if w.Message().Body() != nil {
+		var err error
+		body, err = w.Message().ReadBody()
+		require.NoError(t, err)
+	}
+	return block1Block2Exchange{code: w.Message().Code(), payload: body}
+}
+
+func (s *fetchObserveScope) notify(token message.Token, info oscore.RequestInfo, letter byte) {
+	t := s.t
+	notification := s.cc.AcquireMessage(oscore.ContextWithRequestInfo(t.Context(), info))
+	defer s.cc.ReleaseMessage(notification)
+	notification.SetCode(codes.Content)
+	notification.SetToken(token)
+	notification.SetObserve(2)
+	notification.SetBody(bytes.NewReader(fetchObserveRepresentation(letter)))
+	require.NoError(t, s.bw.WriteMessage(notification, SZX1024, 64*1024, s.remote,
+		func(msg *pool.Message) error {
+			s.cc.ReleaseMessage(msg)
+			return nil
+		}))
+}
+
+func TestFetchObserveTransferIsSupersededOnlyByItsObservation(t *testing.T) {
+	clientA := oscore.RequestInfo{Protected: true, RecipientID: []byte(testClientARecipientID)}
+	clientB := oscore.RequestInfo{Protected: true, RecipientID: []byte("client-b")}
+	observation := message.Token{0x01}
+	block1, err := EncodeBlockOption(SZX1024, 1, false)
+	require.NoError(t, err)
+	tests := []struct {
+		name  string
+		token message.Token
+		info  oscore.RequestInfo
+	}{
+		{name: "notification of another observation", token: message.Token{0x09}, info: clientA},
+		{name: "notification of another OSCORE identity", token: observation, info: clientB},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := newFetchObserveScope(t)
+			first := s.fetch(observation, nil, clientA)
+			require.Equal(t, codes.Content, first.code)
+			s.notify(tt.token, tt.info, 'X')
+
+			resumed := s.fetch(observation, &block1, clientA)
+			require.Equal(t, codes.Content, resumed.code)
+			require.Equal(t, fetchObserveRepresentation('A')[:testBlock1Size], resumed.payload)
+			require.Equal(t, 1, s.handlerCalls)
+		})
+	}
+}
+
+func TestFetchObserveRegistrationReplacesIncompleteTransfer(t *testing.T) {
+	clientA := oscore.RequestInfo{Protected: true, RecipientID: []byte(testClientARecipientID)}
+	observation := message.Token{0x01}
+	block1, err := EncodeBlockOption(SZX1024, 1, false)
+	require.NoError(t, err)
+	s := newFetchObserveScope(t)
+
+	first := s.fetch(observation, nil, clientA)
+	require.Equal(t, codes.Content, first.code)
+	require.Equal(t, fetchObserveRepresentation('A')[:testBlock1Size], first.payload)
+
+	// RFC 7641 section 4.1: a registration with the same token replaces the
+	// observation, also while the transfer of the earlier response is incomplete.
+	again := s.fetch(observation, nil, clientA)
+	require.Equal(t, codes.Content, again.code)
+	require.Equal(t, fetchObserveRepresentation('B')[:testBlock1Size], again.payload)
+
+	resumed := s.fetch(observation, &block1, clientA)
+	require.Equal(t, codes.Content, resumed.code)
+	require.Equal(t, fetchObserveRepresentation('B')[testBlock1Size:2*testBlock1Size], resumed.payload)
+	require.Equal(t, 2, s.handlerCalls)
+}
+
+func (s *fetchObserveScope) notifyEnd(token message.Token, info oscore.RequestInfo) {
+	t := s.t
+	notification := s.cc.AcquireMessage(oscore.ContextWithRequestInfo(t.Context(), info))
+	defer s.cc.ReleaseMessage(notification)
+	notification.SetCode(codes.NotFound)
+	notification.SetToken(token)
+	require.NoError(t, s.bw.WriteMessage(notification, SZX1024, 64*1024, s.remote,
+		func(msg *pool.Message) error {
+			s.cc.ReleaseMessage(msg)
+			return nil
+		}))
+}
+
+func TestFetchObserveNotificationsResumeAfterCompletedTransfers(t *testing.T) {
+	clientA := oscore.RequestInfo{Protected: true, RecipientID: []byte(testClientARecipientID)}
+	observation := message.Token{0x01}
+	blocks := make([]uint32, 3)
+	for num := range blocks {
+		block, err := EncodeBlockOption(SZX1024, int64(num), false)
+		require.NoError(t, err)
+		blocks[num] = block
+	}
+	for _, tt := range []struct {
+		name  string
+		token func(n int) message.Token
+	}{
+		{name: "continuations with new tokens", token: func(n int) message.Token { return message.Token{0x10, byte(n)} }},
+		{name: "continuations with the observation token", token: func(int) message.Token { return observation }},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			s := newFetchObserveScope(t)
+			n := 0
+			download := func(letter byte) {
+				for num := 1; num < len(blocks); num++ {
+					n++
+					resumed := s.fetch(tt.token(n), &blocks[num], clientA)
+					require.Equal(t, codes.Content, resumed.code, "block %d of %c", num, letter)
+					require.Equal(t, fetchObserveRepresentation(letter)[num*testBlock1Size:(num+1)*testBlock1Size], resumed.payload)
+				}
+			}
+			first := s.fetch(observation, nil, clientA)
+			require.Equal(t, codes.Content, first.code)
+			download('A')
+			// Each notification is resumed after the transfer of the previous
+			// representation completed (RFC 7959 section 2.6).
+			for _, letter := range []byte("XY") {
+				s.notify(observation, clientA, letter)
+				download(letter)
+			}
+			require.Equal(t, 1, s.handlerCalls)
+		})
+	}
+}
+
+// final sends a response without Observe, which ends the observation (RFC
+// 7641 section 3.2), with the representation made of letter.
+func (s *fetchObserveScope) final(token message.Token, info oscore.RequestInfo, letter byte) {
+	t := s.t
+	final := s.cc.AcquireMessage(oscore.ContextWithRequestInfo(t.Context(), info))
+	defer s.cc.ReleaseMessage(final)
+	final.SetCode(codes.Content)
+	final.SetToken(token)
+	final.SetBody(bytes.NewReader(fetchObserveRepresentation(letter)))
+	require.NoError(t, s.bw.WriteMessage(final, SZX1024, 64*1024, s.remote,
+		func(msg *pool.Message) error {
+			s.cc.ReleaseMessage(msg)
+			return nil
+		}))
+}
+
+func TestFetchObserveTerminalResponseReplacesItsNotification(t *testing.T) {
+	clientA := oscore.RequestInfo{Protected: true, RecipientID: []byte(testClientARecipientID)}
+	observation := message.Token{0x01}
+	block1, err := EncodeBlockOption(SZX1024, 1, false)
+	require.NoError(t, err)
+	s := newFetchObserveScope(t)
+	first := s.fetch(observation, nil, clientA)
+	require.Equal(t, codes.Content, first.code)
+	s.notify(observation, clientA, 'X')
+
+	// A final response without Observe larger than one block (RFC 7641
+	// section 3.2) takes the key of the last notification.
+	s.final(observation, clientA, 'Z')
+	resumed := s.fetch(observation, &block1, clientA)
+	require.Equal(t, codes.Content, resumed.code)
+	require.Equal(t, fetchObserveRepresentation('Z')[testBlock1Size:2*testBlock1Size], resumed.payload)
+	require.Equal(t, 1, s.handlerCalls)
+}
+
+func TestFetchObserveNotificationIsNotResumedAfterObservationEnds(t *testing.T) {
+	clientA := oscore.RequestInfo{Protected: true, RecipientID: []byte(testClientARecipientID)}
+	observation := message.Token{0x01}
+	block1, err := EncodeBlockOption(SZX1024, 1, false)
+	require.NoError(t, err)
+	s := newFetchObserveScope(t)
+	first := s.fetch(observation, nil, clientA)
+	require.Equal(t, codes.Content, first.code)
+
+	s.notifyEnd(observation, clientA)
+	_, ok := s.bw.fetchObservationMatch(fetchObservation{
+		endpoint: s.remote.String(), token: string(observation), identity: blockProtectionIdentityFromRequestInfo(clientA),
+	})
+	require.False(t, ok, "a notification without Observe ends the observation")
+	s.notify(observation, clientA, 'X')
+	resumed := s.fetch(message.Token{0x02}, &block1, clientA)
+	require.Equal(t, codes.RequestEntityIncomplete, resumed.code)
+}
+
+// deregister sends a FETCH deregistration (Observe 1), answered without
+// Observe (RFC 7641 section 3.6).
+func (s *fetchObserveScope) deregister(token message.Token, info oscore.RequestInfo) {
+	t := s.t
+	req := s.cc.AcquireMessage(t.Context())
+	defer s.cc.ReleaseMessage(req)
+	req.SetCode(codes.FETCH)
+	req.SetType(message.Confirmable)
+	req.SetToken(token)
+	require.NoError(t, req.SetPath("/fetch"))
+	req.SetContentFormat(message.AppJSON)
+	req.SetContext(oscore.ContextWithRequestInfo(req.Context(), info))
+	req.SetObserve(1)
+	req.SetBody(bytes.NewReader([]byte("query")))
+	resp := s.cc.AcquireMessage(t.Context())
+	resp.SetToken(token)
+	w := responsewriter.New(resp, s.cc)
+	defer func() { s.cc.ReleaseMessage(w.Message()) }()
+	s.bw.Handle(w, req, SZX1024, 64*1024, s.remote, func(w *responsewriter.ResponseWriter[*testClient], _ *pool.Message) {
+		require.NoError(t, w.SetResponse(codes.Content, message.TextPlain, bytes.NewReader([]byte("bye"))))
+	})
+	require.Equal(t, codes.Content, w.Message().Code())
+}
+
+func TestFetchObserveNotificationIsNotResumedAfterDeregistration(t *testing.T) {
+	clientA := oscore.RequestInfo{Protected: true, RecipientID: []byte(testClientARecipientID)}
+	observation := message.Token{0x01}
+	block1, err := EncodeBlockOption(SZX1024, 1, false)
+	require.NoError(t, err)
+	s := newFetchObserveScope(t)
+	first := s.fetch(observation, nil, clientA)
+	require.Equal(t, codes.Content, first.code)
+
+	s.deregister(observation, clientA)
+	// A late notification of the ended observation is not resumable.
+	s.notify(observation, clientA, 'X')
+	resumed := s.fetch(message.Token{0x02}, &block1, clientA)
+	require.Equal(t, codes.RequestEntityIncomplete, resumed.code)
+}
+
+func TestFetchObserveNotificationIsNotResumedAfterGetTakesItsToken(t *testing.T) {
+	clientA := oscore.RequestInfo{Protected: true, RecipientID: []byte(testClientARecipientID)}
+	observation := message.Token{0x01}
+	block1, err := EncodeBlockOption(SZX1024, 1, false)
+	require.NoError(t, err)
+	s := newFetchObserveScope(t)
+	require.Equal(t, codes.Content, s.fetch(observation, nil, clientA).code)
+
+	// A GET with the token replaces the FETCH observation (RFC 7641 section
+	// 4.1), so a notification with that token is not stored as a FETCH one.
+	require.Equal(t, codes.Content, s.get(observation, nil, clientA, 'G').code)
+	// The transfer of the FETCH observation ends with it.
+	resumed := s.fetch(message.Token{0x02}, &block1, clientA)
+	require.Equal(t, codes.RequestEntityIncomplete, resumed.code)
+	s.notify(observation, clientA, 'X')
+	resumed = s.fetch(message.Token{0x03}, &block1, clientA)
+	require.Equal(t, codes.RequestEntityIncomplete, resumed.code)
+}
+
+func TestFetchObserveNotificationIsSentWhenItsKeyHoldsARequest(t *testing.T) {
+	clientA := oscore.RequestInfo{Protected: true, RecipientID: []byte(testClientARecipientID)}
+	observation := message.Token{0x01}
+	s := newFetchObserveScope(t)
+	first := s.fetch(observation, nil, clientA)
+	require.Equal(t, codes.Content, first.code)
+	// The client downloads the rest with the observation token, which ends the
+	// transfer and frees its key.
+	for num := 1; num < 3; num++ {
+		block, err := EncodeBlockOption(SZX1024, int64(num), false)
+		require.NoError(t, err)
+		require.Equal(t, codes.Content, s.fetch(observation, &block, clientA).code)
+	}
+
+	// A local request with the same token holds the key of the notification.
+	exchangeKey, err := getExchangeKey(observation, s.remote)
+	require.NoError(t, err)
+	key := scopeExchangeKeyToIdentity(exchangeKey, blockProtectionIdentityFromRequestInfo(clientA))
+	request := s.cc.AcquireMessage(t.Context())
+	defer s.cc.ReleaseMessage(request)
+	tracked := newSendingMessage(request)
+	tracked.trackedRequest = true
+	tracked.identity = blockProtectionIdentityFromRequestInfo(clientA)
+	element := cache.NewElement(tracked, time.Now().Add(time.Minute), nil)
+	_, loaded := s.bw.sendingMessagesCache.LoadOrStore(key, element)
+	require.False(t, loaded)
+
+	s.notify(observation, clientA, 'X')
+	require.Same(t, element, s.bw.sendingMessagesCache.Load(key), "the request keeps its key")
+	block1, err := EncodeBlockOption(SZX1024, 1, false)
+	require.NoError(t, err)
+	resumed := s.fetch(message.Token{0x02}, &block1, clientA)
+	require.Equal(t, codes.Content, resumed.code, "the notification is resumable with a new token")
+	require.Equal(t, fetchObserveRepresentation('X')[testBlock1Size:2*testBlock1Size], resumed.payload)
+
+	// So is the final response of the observation.
+	s.final(observation, clientA, 'Z')
+	require.Same(t, element, s.bw.sendingMessagesCache.Load(key), "the request keeps its key")
+	resumed = s.fetch(message.Token{0x03}, &block1, clientA)
+	require.Equal(t, codes.Content, resumed.code, "the final response is resumable with a new token")
+	require.Equal(t, fetchObserveRepresentation('Z')[testBlock1Size:2*testBlock1Size], resumed.payload)
+}
+
+// registerSeparately sends a FETCH Observe registration that the handler does
+// not answer yet: the response follows separately (RFC 7252 section 5.2.2).
+func (s *fetchObserveScope) registerSeparately(token message.Token, info oscore.RequestInfo) {
+	t := s.t
+	req := s.cc.AcquireMessage(t.Context())
+	defer s.cc.ReleaseMessage(req)
+	req.SetCode(codes.FETCH)
+	req.SetType(message.Confirmable)
+	req.SetToken(token)
+	require.NoError(t, req.SetPath("/fetch"))
+	req.SetContentFormat(message.AppJSON)
+	req.SetContext(oscore.ContextWithRequestInfo(req.Context(), info))
+	req.SetObserve(0)
+	req.SetBody(bytes.NewReader([]byte("query")))
+	resp := s.cc.AcquireMessage(t.Context())
+	resp.SetToken(token)
+	w := responsewriter.New(resp, s.cc)
+	defer func() { s.cc.ReleaseMessage(w.Message()) }()
+	s.bw.Handle(w, req, SZX1024, 64*1024, s.remote, func(*responsewriter.ResponseWriter[*testClient], *pool.Message) {})
+	require.Equal(t, codes.Empty, w.Message().Code())
+}
+
+func TestFetchObserveSeparateResponseIsResumed(t *testing.T) {
+	clientA := oscore.RequestInfo{Protected: true, RecipientID: []byte(testClientARecipientID)}
+	observation := message.Token{0x01}
+	block1, err := EncodeBlockOption(SZX1024, 1, false)
+	require.NoError(t, err)
+	s := newFetchObserveScope(t)
+	s.registerSeparately(observation, clientA)
+	// The separate response and a later notification are both resumable.
+	for _, letter := range []byte("XY") {
+		s.notify(observation, clientA, letter)
+		resumed := s.fetch(message.Token{0x10, letter}, &block1, clientA)
+		require.Equal(t, codes.Content, resumed.code)
+		require.Equal(t, fetchObserveRepresentation(letter)[testBlock1Size:2*testBlock1Size], resumed.payload)
+	}
+}
+
+// get runs a GET of /get for identity info, answered by a representation
+// made of letter.
+func (s *fetchObserveScope) get(token message.Token, block2 *uint32, info oscore.RequestInfo, letter byte) block1Block2Exchange {
+	t := s.t
+	req := s.cc.AcquireMessage(t.Context())
+	defer s.cc.ReleaseMessage(req)
+	req.SetCode(codes.GET)
+	req.SetType(message.Confirmable)
+	req.SetToken(token)
+	require.NoError(t, req.SetPath("/get"))
+	req.SetContext(oscore.ContextWithRequestInfo(req.Context(), info))
+	if block2 != nil {
+		req.SetOptionUint32(message.Block2, *block2)
+	}
+	resp := s.cc.AcquireMessage(t.Context())
+	resp.SetToken(token)
+	w := responsewriter.New(resp, s.cc)
+	defer func() { s.cc.ReleaseMessage(w.Message()) }()
+	s.bw.Handle(w, req, SZX1024, 64*1024, s.remote, func(w *responsewriter.ResponseWriter[*testClient], _ *pool.Message) {
+		s.handlerCalls++
+		require.NoError(t, w.SetResponse(codes.Content, message.TextPlain,
+			bytes.NewReader(fetchObserveRepresentation(letter))))
+	})
+	body, err := w.Message().ReadBody()
+	require.NoError(t, err)
+	return block1Block2Exchange{code: w.Message().Code(), payload: body}
+}
+
+func TestFetchObserveNotificationKeepsGetTransfers(t *testing.T) {
+	clientA := oscore.RequestInfo{Protected: true, RecipientID: []byte(testClientARecipientID)}
+	observation := message.Token{0x01}
+	block1, err := EncodeBlockOption(SZX1024, 1, false)
+	require.NoError(t, err)
+	for _, tt := range []struct {
+		name         string
+		token        message.Token
+		handlerCalls int
+		letter       byte
+	}{
+		// A notification of a FETCH observation leaves a GET transfer cached.
+		{name: "FETCH notification", token: observation, handlerCalls: 2, letter: 'G'},
+		// Any other notification may be one of a GET observation, so the GET
+		// transfer is regenerated.
+		{name: "other notification", token: message.Token{0x02}, handlerCalls: 3, letter: 'H'},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			s := newFetchObserveScope(t)
+			require.Equal(t, codes.Content, s.fetch(observation, nil, clientA).code)
+			require.Equal(t, fetchObserveRepresentation('G')[:testBlock1Size],
+				s.get(message.Token{0x20}, nil, clientA, 'G').payload)
+			s.notify(tt.token, clientA, 'X')
+			resumed := s.get(message.Token{0x21}, &block1, clientA, 'H')
+			require.Equal(t, codes.Content, resumed.code)
+			require.Equal(t, fetchObserveRepresentation(tt.letter)[testBlock1Size:2*testBlock1Size], resumed.payload)
+			require.Equal(t, tt.handlerCalls, s.handlerCalls)
+		})
+	}
+}
+
+func TestStoreFetchNotificationReplacesItsObservation(t *testing.T) {
+	cc := newTestClient()
+	bw := New(cc, time.Minute, func(error) {}, nil)
+	const key = uint64(42)
+	newElementValidUntil := func(token string, tracked bool, validUntil time.Time) *cache.Element[*sendingMessage] {
+		msg := cc.AcquireMessage(t.Context())
+		t.Cleanup(func() { cc.ReleaseMessage(msg) })
+		sending := newSendingMessage(msg)
+		sending.requestCode = codes.FETCH
+		sending.endpoint = "192.0.2.1:5683"
+		sending.trackedRequest = tracked
+		if !tracked {
+			sending.observation = true
+			sending.observationToken = token
+		}
+		return cache.NewElement(sending, validUntil, nil)
+	}
+	newElement := func(token string, tracked bool) *cache.Element[*sendingMessage] {
+		return newElementValidUntil(token, tracked, time.Now().Add(time.Minute))
+	}
+	first := newElement("a", false)
+	require.True(t, bw.storeFetchNotification(key, first, false))
+	require.Same(t, first, bw.sendingMessagesCache.Load(key))
+
+	// A concurrent notification of the same observation replaces the first.
+	second := newElement("a", false)
+	require.True(t, bw.storeFetchNotification(key, second, false))
+	require.Same(t, second, bw.sendingMessagesCache.Load(key))
+
+	// A notification of another observation keeps it and takes the other key.
+	other := newElement("b", false)
+	require.True(t, bw.storeFetchNotification(key, other, false))
+	require.Same(t, second, bw.sendingMessagesCache.Load(key))
+	require.Same(t, other, bw.sendingMessagesCache.Load(notificationExchangeKey(key)))
+
+	// With both keys taken by others, the notification is not stored.
+	require.False(t, bw.storeFetchNotification(key, newElement("c", false), false))
+	require.Same(t, second, bw.sendingMessagesCache.Load(key))
+	require.Same(t, other, bw.sendingMessagesCache.Load(notificationExchangeKey(key)))
+
+	// When the first key is free again, a newer notification of the
+	// observation stored under the other key takes it and removes the older
+	// one, so only one transfer of the observation is left.
+	bw.sendingMessagesCache.Delete(key)
+	newer := newElement("b", false)
+	require.True(t, bw.storeFetchNotification(key, newer, false))
+	require.Same(t, newer, bw.sendingMessagesCache.Load(key))
+	require.Nil(t, bw.sendingMessagesCache.Load(notificationExchangeKey(key)))
+
+	// An expired transfer of another observation does not hold its key.
+	bw.sendingMessagesCache.Delete(key)
+	bw.sendingMessagesCache.Delete(notificationExchangeKey(key))
+	expired := newElementValidUntil("d", false, time.Now().Add(-time.Second))
+	storeIndexedSendingMessage(bw, key, expired)
+	fresh := newElement("e", false)
+	require.True(t, bw.storeFetchNotification(key, fresh, false))
+	require.Same(t, fresh, bw.sendingMessagesCache.Load(key))
+	require.Nil(t, bw.sendingMessagesCache.Load(notificationExchangeKey(key)))
+
+	// A token may be empty (RFC 7252 section 5.3.1): a notification of an
+	// observation with the empty token replaces the previous one too.
+	bw.sendingMessagesCache.Delete(key)
+	empty := newElement("", false)
+	require.True(t, bw.storeFetchNotification(key, empty, false))
+	emptyNewer := newElement("", false)
+	require.True(t, bw.storeFetchNotification(key, emptyNewer, false))
+	require.Same(t, emptyNewer, bw.sendingMessagesCache.Load(key))
+	require.Nil(t, bw.sendingMessagesCache.Load(notificationExchangeKey(key)))
+	require.True(t, isFetchObservationResponse(emptyNewer.Data()), "a response of an observation with the empty token")
+}
+
+func TestStoreFetchNotificationSwapIsAtomicForContinuations(t *testing.T) {
+	cc := newTestClient()
+	bw := New(cc, time.Minute, func(error) {}, nil)
+	remote := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5683}
+	block1, err := EncodeBlockOption(SZX1024, 1, false)
+	require.NoError(t, err)
+	continuation := cc.AcquireMessage(t.Context())
+	defer cc.ReleaseMessage(continuation)
+	continuation.SetCode(codes.FETCH)
+	continuation.SetToken(message.Token{0x02})
+	require.NoError(t, continuation.SetPath("/fetch"))
+	continuation.SetOptionUint32(message.Block2, block1)
+	matchingKey := getRequestMatchingKeyWithObserve(continuation, remote, false)
+	newElement := func() *cache.Element[*sendingMessage] {
+		msg := cc.AcquireMessage(t.Context())
+		msg.SetCode(codes.Content)
+		msg.SetToken(message.Token{0x01})
+		msg.SetObserve(2)
+		sending := newSendingMessage(msg)
+		sending.requestCode = codes.FETCH
+		sending.endpoint = remote.String()
+		sending.observation = true
+		sending.observationToken = string(message.Token{0x01})
+		sending.matchingKey.Store(matchingKey)
+		return cache.NewElement(sending, time.Now().Add(time.Minute), nil)
+	}
+	const key = uint64(42)
+
+	// A newer notification taking the first key back from the transfer of its
+	// observation under the other key is never seen as a second transfer.
+	var done atomic.Bool
+	var ambiguous atomic.Int64
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for !done.Load() {
+			if _, _, errR := bw.resolveBlock2ExchangeKey(continuation, remote, 0); errR != nil {
+				ambiguous.Add(1)
+			}
+		}
+	}()
+	stop := func() {
+		done.Store(true)
+		wg.Wait()
+	}
+	defer stop()
+	for range 20000 {
+		// The setup moves the transfer to the other key in one step too.
+		bw.fetchNotificationsMutex.Lock()
+		bw.sendingMessagesCache.Delete(key)
+		storeIndexedSendingMessage(bw, notificationExchangeKey(key), newElement())
+		bw.fetchNotificationsMutex.Unlock()
+		require.True(t, bw.storeFetchNotification(key, newElement(), false))
+	}
+	stop()
+	require.Zero(t, ambiguous.Load())
+}
+
+func TestBlock2ContinuationRechecksTheSelectedTransfer(t *testing.T) {
+	cc := newTestClient()
+	bw := New(cc, time.Minute, func(error) {}, nil)
+	remote := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5683}
+	block1, err := EncodeBlockOption(SZX1024, 1, false)
+	require.NoError(t, err)
+	fetch := func(query string) *pool.Message {
+		r := cc.AcquireMessage(t.Context())
+		t.Cleanup(func() { cc.ReleaseMessage(r) })
+		r.SetCode(codes.FETCH)
+		r.SetToken(message.Token{0x02})
+		require.NoError(t, r.SetPath("/fetch"))
+		r.SetBody(bytes.NewReader([]byte(query)))
+		return r
+	}
+	continuation := fetch("first")
+	continuation.SetOptionUint32(message.Block2, block1)
+	// A continuation of a notification carries no payload (RFC 7959 section 3.3).
+	payloadless := cc.AcquireMessage(t.Context())
+	defer cc.ReleaseMessage(payloadless)
+	payloadless.SetCode(codes.FETCH)
+	payloadless.SetToken(message.Token{0x02})
+	require.NoError(t, payloadless.SetPath("/fetch"))
+	payloadless.SetOptionUint32(message.Block2, block1)
+	matchingKey := getRequestMatchingKeyWithObserve(continuation, remote, false)
+	require.Equal(t, matchingKey, getRequestMatchingKeyWithObserve(payloadless, remote, false))
+	transfer := func(query string, letter byte) *cache.Element[*sendingMessage] {
+		msg := cc.AcquireMessage(t.Context())
+		msg.SetCode(codes.Content)
+		msg.SetToken(message.Token{0x01})
+		msg.SetObserve(2)
+		msg.SetBody(bytes.NewReader(fetchObserveRepresentation(letter)))
+		sending := newSendingMessage(msg)
+		sending.requestCode = codes.FETCH
+		sending.endpoint = remote.String()
+		sending.observation = true
+		sending.observationToken = string(message.Token{0x01})
+		sending.matchingKey.Store(matchingKey)
+		sending.payload = fetchPayloadOf(fetch(query))
+		return cache.NewElement(sending, time.Now().Add(time.Minute), nil)
+	}
+	const key = uint64(42)
+	continueRequestWith := func(continuation *pool.Message, replacement *cache.Element[*sendingMessage]) ([]byte, error) {
+		storeIndexedSendingMessage(bw, key, transfer("first", 'A'))
+		resolved, lookup, errR := bw.resolveBlock2ExchangeKey(continuation, remote, 0)
+		require.NoError(t, errR)
+		require.Equal(t, key, resolved)
+		require.NotNil(t, lookup)
+		// A request run concurrently stores another transfer under the key,
+		// or removes the transfer.
+		if replacement == nil {
+			bw.sendingMessagesCache.Delete(key)
+		} else {
+			storeIndexedSendingMessage(bw, key, replacement)
+		}
+		w := responsewriter.New(cc.AcquireMessage(t.Context()), cc)
+		defer func() { cc.ReleaseMessage(w.Message()) }()
+		_, _, errC := bw.continueSelectedSendingMessage(w, continuation, SZX1024, 64*1024, codes.Content,
+			selectedTransfer{exchangeKey: resolved, identity: blockProtectionIdentityFor(continuation), lookup: lookup})
+		if errC != nil {
+			return nil, errC
+		}
+		return w.Message().ReadBody()
+	}
+	continueWith := func(replacement *cache.Element[*sendingMessage]) ([]byte, error) {
+		return continueRequestWith(continuation, replacement)
+	}
+
+	// A continuation without a payload is not continued with the transfer of
+	// another payload either, though it would not select one by its payload.
+	_, err = continueRequestWith(payloadless, transfer("second", 'B'))
+	require.ErrorIs(t, err, errBlock2TransferReplaced)
+	body, err := continueRequestWith(payloadless, transfer("first", 'W'))
+	require.NoError(t, err)
+	require.Equal(t, fetchObserveRepresentation('W')[testBlock1Size:2*testBlock1Size], body)
+
+	_, err = continueWith(transfer("second", 'B'))
+	require.ErrorIs(t, err, errBlock2TransferReplaced)
+	_, err = continueWith(nil)
+	require.ErrorIs(t, err, errBlock2TransferReplaced)
+
+	// A newer notification of the same observation is still continued.
+	body, err = continueWith(transfer("first", 'X'))
+	require.NoError(t, err)
+	require.Equal(t, fetchObserveRepresentation('X')[testBlock1Size:2*testBlock1Size], body)
+
+	// A transfer selected by its payload is not replaced by one whose payload
+	// is unknown, as that of a FETCH sent with Block1 is.
+	unknownPayload := func() *cache.Element[*sendingMessage] {
+		e := transfer("first", 'U')
+		e.Data().payload = fetchPayload{}
+		return e
+	}
+	_, err = continueWith(unknownPayload())
+	require.ErrorIs(t, err, errBlock2TransferReplaced)
+
+	// The same holds when the payload chose among several transfers: one of
+	// an unknown payload matches the continuation as well.
+	storeIndexedSendingMessage(bw, key+1, unknownPayload())
+	_, err = continueWith(unknownPayload())
+	require.ErrorIs(t, err, errBlock2TransferReplaced)
+	body, err = continueWith(transfer("first", 'Y'))
+	require.NoError(t, err)
+	require.Equal(t, fetchObserveRepresentation('Y')[testBlock1Size:2*testBlock1Size], body)
+}
+
+func TestFetchObservationsAreBounded(t *testing.T) {
+	bw := New(newTestClient(), time.Minute, func(error) {}, nil)
+	observation := func(n int) fetchObservation {
+		return fetchObservation{endpoint: "192.0.2.1:5683", token: strconv.Itoa(n)}
+	}
+	for n := range maxFetchObservations {
+		bw.rememberFetchObservation(observation(n), sendingMatch{key: uint64(n) + 1})
+	}
+	// A notification of registration 0 makes registration 1 the least recently
+	// used, so a new registration evicts it.
+	_, ok := bw.fetchObservationMatch(observation(0))
+	require.True(t, ok)
+	bw.rememberFetchObservation(observation(maxFetchObservations), sendingMatch{key: 1})
+	require.Len(t, bw.fetchObservations, maxFetchObservations)
+	for _, n := range []int{0, 2, maxFetchObservations} {
+		_, ok = bw.fetchObservationMatch(observation(n))
+		require.True(t, ok, "registration %d", n)
+	}
+	_, ok = bw.fetchObservationMatch(observation(1))
+	require.False(t, ok)
+
+	bw.rememberFetchObservation(observation(0), sendingMatch{key: 42})
+	match, ok := bw.fetchObservationMatch(observation(0))
+	require.True(t, ok)
+	require.Equal(t, uint64(42), match.key, "a remembered registration is updated")
+	require.Len(t, bw.fetchObservations, maxFetchObservations)
+
+	bw.forgetFetchObservation(observation(0))
+	_, ok = bw.fetchObservationMatch(observation(0))
+	require.False(t, ok)
+}
+
+func TestDeleteSendingMessageIfCurrentKeepsNewerEntry(t *testing.T) {
+	cc := newTestClient()
+	bw := New(cc, time.Minute, func(error) {}, nil)
+	const key = uint64(42)
+	newElement := func() *cache.Element[*sendingMessage] {
+		msg := cc.AcquireMessage(t.Context())
+		t.Cleanup(func() { cc.ReleaseMessage(msg) })
+		return cache.NewElement(newSendingMessage(msg), time.Now().Add(time.Minute), nil)
+	}
+	stale := newElement()
+	current := newElement()
+	_, loaded := bw.sendingMessagesCache.LoadOrStore(key, current)
+	require.False(t, loaded)
+
+	// The element selected for invalidation was replaced in the meantime.
+	bw.deleteSendingMessageIfCurrent(key, stale)
+	require.Same(t, current, bw.sendingMessagesCache.Load(key))
+
+	bw.deleteSendingMessageIfCurrent(key, current)
+	require.Nil(t, bw.sendingMessagesCache.Load(key))
+}
+
 func TestGetSendingMessageCodeRejectsMismatchedIdentity(t *testing.T) {
 	cc := newTestClient()
 	bw := New(cc, time.Minute, func(error) {}, nil)
@@ -366,9 +1219,9 @@ func TestGetSendingMessageCodeRejectsMismatchedIdentity(t *testing.T) {
 	require.False(t, loaded)
 	defer bw.sendingMessagesCache.Delete(key)
 
-	_, exists := bw.getSendingMessageCode(key, blockProtectionIdentityFor(requestB))
+	_, exists := bw.getSendingMessageCode(key, blockProtectionIdentityFor(requestB), codes.Empty)
 	require.False(t, exists, "a different identity must not match the cached sending transfer")
-	_, exists = bw.getSendingMessageCode(key, blockProtectionIdentityFor(requestA))
+	_, exists = bw.getSendingMessageCode(key, blockProtectionIdentityFor(requestA), codes.Empty)
 	require.True(t, exists, "the owner identity can still match its cached sending transfer")
 }
 
@@ -1047,7 +1900,7 @@ func TestBlock2TOCTOUIdentityMismatchRegeneratesResponse(t *testing.T) {
 	entryA := cache.NewElement(sendingA, time.Now().Add(time.Hour), nil)
 	_, loaded := b.sendingMessagesCache.LoadOrStore(exchangeKey, entryA)
 	require.False(t, loaded)
-	_, exists := b.getSendingMessageCode(exchangeKey, identityA)
+	_, exists := b.getSendingMessageCode(exchangeKey, identityA, codes.Empty)
 	require.True(t, exists, "Handle's identity precheck should see A's entry")
 
 	// Replace A after the precheck but before continueSendingMessage's cache
@@ -1090,7 +1943,7 @@ func TestBlock2TOCTOUIdentityMismatchRegeneratesResponse(t *testing.T) {
 		identity: identityA, next: handler,
 	}
 	more, element, continued, matched := b.continueSendingMessageOrRegenerate(
-		writer, request, snapshotReceivedMessage(request), ctx, codes.Content,
+		writer, request, snapshotReceivedMessage(request), ctx, codes.Content, codes.Empty,
 	)
 	require.False(t, continued, "identity mismatch should regenerate rather than continue cached response")
 	require.False(t, more)
@@ -1176,4 +2029,630 @@ func requestWithInfo[C Client](t *testing.T, cli C, token message.Token, info *o
 		r.SetContext(oscore.ContextWithRequestInfo(r.Context(), *info))
 	}
 	return r
+}
+
+// TestFetchObserveContinuationIsTakenByItsPayload checks that a continuation
+// with a changed token resumes the observation whose FETCH had the same
+// payload (RFC 8132 section 2), when two observations differ only in it.
+func TestFetchObserveContinuationIsTakenByItsPayload(t *testing.T) {
+	clientA := oscore.RequestInfo{Protected: true, RecipientID: []byte(testClientARecipientID)}
+	block1, err := EncodeBlockOption(SZX1024, 1, false)
+	require.NoError(t, err)
+	s := newFetchObserveScope(t)
+	require.Equal(t, codes.Content, s.fetchQuery(message.Token{0x01}, nil, clientA, "first").code)
+	require.Equal(t, codes.Content, s.fetchQuery(message.Token{0x02}, nil, clientA, "second").code)
+
+	// Without a payload, the continuation matches both transfers.
+	resumed := s.fetch(message.Token{0x03}, &block1, clientA)
+	require.Equal(t, codes.RequestEntityIncomplete, resumed.code)
+
+	resumed = s.fetchQuery(message.Token{0x04}, &block1, clientA, "second")
+	require.Equal(t, codes.Content, resumed.code)
+	require.Equal(t, fetchObserveRepresentation('B')[testBlock1Size:2*testBlock1Size], resumed.payload)
+
+	// The notifications keep the payload of their registration.
+	s.notify(message.Token{0x01}, clientA, 'X')
+	s.notify(message.Token{0x02}, clientA, 'Y')
+	resumed = s.fetchQuery(message.Token{0x05}, &block1, clientA, "first")
+	require.Equal(t, codes.Content, resumed.code)
+	require.Equal(t, fetchObserveRepresentation('X')[testBlock1Size:2*testBlock1Size], resumed.payload)
+
+	resumed = s.fetchQuery(message.Token{0x06}, &block1, clientA, "other")
+	require.Equal(t, codes.RequestEntityIncomplete, resumed.code)
+	require.Equal(t, 2, s.handlerCalls)
+}
+
+func TestFetchObserveContinuationIsNotTakenByAnotherPayload(t *testing.T) {
+	clientA := oscore.RequestInfo{Protected: true, RecipientID: []byte(testClientARecipientID)}
+	block1, err := EncodeBlockOption(SZX1024, 1, false)
+	require.NoError(t, err)
+	s := newFetchObserveScope(t)
+	require.Equal(t, codes.Content, s.fetchQuery(message.Token{0x01}, nil, clientA, "first").code)
+
+	// The only transfer answers another payload (RFC 8132 section 2).
+	resumed := s.fetchQuery(message.Token{0x02}, &block1, clientA, "second")
+	require.Equal(t, codes.RequestEntityIncomplete, resumed.code)
+
+	resumed = s.fetchQuery(message.Token{0x03}, &block1, clientA, "first")
+	require.Equal(t, codes.Content, resumed.code)
+	require.Equal(t, fetchObserveRepresentation('A')[testBlock1Size:2*testBlock1Size], resumed.payload)
+
+	// A continuation without a payload still resumes it.
+	resumed = s.fetch(message.Token{0x04}, &block1, clientA)
+	require.Equal(t, codes.Content, resumed.code)
+	require.Equal(t, 1, s.handlerCalls)
+
+	// A registration without a payload is not resumed by a continuation
+	// with one.
+	require.Equal(t, codes.Content, s.fetchQuery(message.Token{0x05}, nil, clientA, "").code)
+	resumed = s.fetchQuery(message.Token{0x06}, &block1, clientA, "second")
+	require.Equal(t, codes.RequestEntityIncomplete, resumed.code)
+	require.Equal(t, 2, s.handlerCalls)
+}
+
+func TestFetchPayloadOfKeepsTheBodyPosition(t *testing.T) {
+	cc := newTestClient()
+	newFetch := func(code codes.Code, payload string) *pool.Message {
+		req := cc.AcquireMessage(t.Context())
+		req.SetCode(code)
+		if payload != "" {
+			req.SetBody(bytes.NewReader([]byte(payload)))
+		}
+		return req
+	}
+	req := newFetch(codes.FETCH, "query")
+	_, err := req.Body().Seek(2, io.SeekStart)
+	require.NoError(t, err)
+	payload := fetchPayloadOf(req)
+	require.True(t, payload.valid)
+	position, err := req.Body().Seek(0, io.SeekCurrent)
+	require.NoError(t, err)
+	require.EqualValues(t, 2, position)
+	require.Equal(t, payload, fetchPayloadOf(newFetch(codes.FETCH, "query")))
+	require.NotEqual(t, payload, fetchPayloadOf(newFetch(codes.FETCH, "other")))
+
+	empty := fetchPayloadOf(newFetch(codes.FETCH, ""))
+	require.True(t, empty.valid && empty.empty, "a FETCH without a payload has a known, empty payload")
+	require.NotEqual(t, payload, empty)
+	require.Equal(t, fetchPayload{}, continuationPayload(newFetch(codes.FETCH, "")),
+		"a continuation without a payload selects by none")
+	emptyReader := newFetch(codes.FETCH, "")
+	emptyReader.SetBody(bytes.NewReader(nil))
+	require.Equal(t, empty, fetchPayloadOf(emptyReader), "an empty body is no payload")
+	require.False(t, fetchPayloadOf(newFetch(codes.POST, "query")).valid)
+	block := newFetch(codes.FETCH, "query")
+	block.SetOptionUint32(message.Block1, 0)
+	require.False(t, fetchPayloadOf(block).valid)
+}
+
+func TestBlock2ContinuationIsRegeneratedUnderItsOwnKey(t *testing.T) {
+	cc := newTestClient()
+	var errs []error
+	bw := New(cc, time.Minute, func(err error) { errs = append(errs, err) }, nil)
+	remote := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5683}
+	block1, err := EncodeBlockOption(SZX1024, 1, false)
+	require.NoError(t, err)
+	continuation := cc.AcquireMessage(t.Context())
+	defer cc.ReleaseMessage(continuation)
+	continuation.SetCode(codes.GET)
+	continuation.SetToken(message.Token{0x02})
+	require.NoError(t, continuation.SetPath("/get"))
+	continuation.SetOptionUint32(message.Block2, block1)
+
+	transfer := func(matchingKey uint64, letter byte) *cache.Element[*sendingMessage] {
+		msg := cc.AcquireMessage(t.Context())
+		msg.SetCode(codes.Content)
+		msg.SetToken(message.Token{0x01})
+		msg.SetBody(bytes.NewReader(fetchObserveRepresentation(letter)))
+		sending := newSendingMessage(msg)
+		sending.requestCode = codes.GET
+		sending.endpoint = remote.String()
+		sending.matchingKey.Store(matchingKey)
+		return cache.NewElement(sending, time.Now().Add(time.Minute), nil)
+	}
+	const selectedKey, ownKey = uint64(42), uint64(7)
+	storeIndexedSendingMessage(bw, selectedKey, transfer(getRequestMatchingKey(continuation, remote), 'A'))
+	resolved, lookup, err := bw.resolveBlock2ExchangeKey(continuation, remote, ownKey)
+	require.NoError(t, err)
+	require.Equal(t, selectedKey, resolved)
+	// A request run concurrently stores the transfer of another resource
+	// under the key.
+	replacement := transfer(getRequestMatchingKey(continuation, remote)+1, 'B')
+	storeIndexedSendingMessage(bw, selectedKey, replacement)
+
+	w := responsewriter.New(cc.AcquireMessage(t.Context()), cc)
+	defer func() { cc.ReleaseMessage(w.Message()) }()
+	next := func(w *responsewriter.ResponseWriter[*testClient], _ *pool.Message) {
+		require.NoError(t, w.SetResponse(codes.Content, message.TextPlain, bytes.NewReader(fetchObserveRepresentation('C'))))
+	}
+	ctx := newIncomingMessageContext(SZX1024, 64*1024, remote,
+		incomingExchangeKeys{exchange: ownKey, sendingExchange: resolved, lookup: lookup, ownSendingExchange: ownKey},
+		blockProtectionIdentityFor(continuation), next, nil)
+	more, element, continued, _ := bw.continueSendingMessageOrRegenerate(w, continuation, snapshotReceivedMessage(continuation), ctx, codes.Content, codes.Empty)
+	require.False(t, continued)
+	require.False(t, more)
+	require.Nil(t, element)
+	require.Empty(t, errs)
+
+	// The regenerated representation is sent and stored under the key of the
+	// continuation; the transfer that replaced the selected one is kept.
+	body, err := w.Message().ReadBody()
+	require.NoError(t, err)
+	require.Equal(t, fetchObserveRepresentation('C')[testBlock1Size:2*testBlock1Size], body)
+	require.NotNil(t, bw.sendingMessagesCache.Load(ownKey))
+	require.Same(t, replacement, bw.sendingMessagesCache.Load(selectedKey))
+}
+
+func TestFetchContinuationOfItsTokenRechecksThePayload(t *testing.T) {
+	cc := newTestClient()
+	bw := New(cc, time.Minute, func(error) {}, nil)
+	remote := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5683}
+	block1, err := EncodeBlockOption(SZX1024, 1, false)
+	require.NoError(t, err)
+	fetch := func(query string) *pool.Message {
+		r := cc.AcquireMessage(t.Context())
+		t.Cleanup(func() { cc.ReleaseMessage(r) })
+		r.SetCode(codes.FETCH)
+		r.SetToken(message.Token{0x01})
+		require.NoError(t, r.SetPath("/fetch"))
+		if query != "" {
+			r.SetBody(bytes.NewReader([]byte(query)))
+		}
+		return r
+	}
+	transfer := func(query string, letter byte) *cache.Element[*sendingMessage] {
+		msg := cc.AcquireMessage(t.Context())
+		t.Cleanup(func() { cc.ReleaseMessage(msg) })
+		msg.SetCode(codes.Content)
+		msg.SetToken(message.Token{0x01})
+		msg.SetBody(bytes.NewReader(fetchObserveRepresentation(letter)))
+		sending := newSendingMessage(msg)
+		sending.requestCode = codes.FETCH
+		sending.endpoint = remote.String()
+		sending.payload = fetchPayloadOf(fetch(query))
+		return cache.NewElement(sending, time.Now().Add(time.Minute), nil)
+	}
+	const key = uint64(42)
+	storeIndexedSendingMessage(bw, key, transfer("first", 'A'))
+
+	for _, tt := range []struct {
+		query string
+		ok    bool
+	}{
+		{query: "first", ok: true},
+		{query: "", ok: true},
+		{query: "second"},
+	} {
+		continuation := fetch(tt.query)
+		continuation.SetOptionUint32(message.Block2, block1)
+		resolved, lookup, errR := bw.resolveBlock2ExchangeKey(continuation, remote, key)
+		if !tt.ok {
+			require.Error(t, errR, "a continuation with payload %q", tt.query)
+			require.Nil(t, lookup)
+			continue
+		}
+		require.NoError(t, errR)
+		require.Equal(t, key, resolved)
+		require.NotNil(t, lookup)
+	}
+
+	// The continuation reads the transfer only while it answers the payload
+	// it was found with, as a request run concurrently may replace it.
+	continuation := fetch("first")
+	continuation.SetOptionUint32(message.Block2, block1)
+	continueWith := func(replacement *cache.Element[*sendingMessage]) error {
+		storeIndexedSendingMessage(bw, key, transfer("first", 'A'))
+		_, lookup, errR := bw.resolveBlock2ExchangeKey(continuation, remote, key)
+		require.NoError(t, errR)
+		storeIndexedSendingMessage(bw, key, replacement)
+		w := responsewriter.New(cc.AcquireMessage(t.Context()), cc)
+		defer func() { cc.ReleaseMessage(w.Message()) }()
+		_, _, errC := bw.continueSelectedSendingMessage(w, continuation, SZX1024, 64*1024, codes.Content,
+			selectedTransfer{exchangeKey: key, identity: blockProtectionIdentityFor(continuation), lookup: lookup})
+		return errC
+	}
+	require.ErrorIs(t, continueWith(transfer("second", 'B')), errBlock2TransferReplaced)
+	require.NoError(t, continueWith(transfer("first", 'C')))
+}
+
+func TestNewRequestSendingKey(t *testing.T) {
+	const resolved, own = uint64(1), uint64(2)
+	lookup := &block2Lookup{}
+	require.Equal(t, own, newRequestSendingKey(resolved, own, lookup, false),
+		"the transfer a lookup selected is gone")
+	require.Equal(t, resolved, newRequestSendingKey(resolved, own, lookup, true))
+	require.Equal(t, resolved, newRequestSendingKey(resolved, own, nil, false))
+}
+
+func TestMayResumeBlock2SkipsRequestsWithBlock1(t *testing.T) {
+	cc := newTestClient()
+	block2, err := EncodeBlockOption(SZX16, 1, false)
+	require.NoError(t, err)
+	block1, err := EncodeBlockOption(SZX16, 0, true)
+	require.NoError(t, err)
+	for _, code := range []codes.Code{codes.FETCH, codes.POST, codes.PUT, codes.PATCH, codes.IPATCH} {
+		r := cc.AcquireMessage(t.Context())
+		r.SetCode(code)
+		r.SetOptionUint32(message.Block2, block2)
+		require.True(t, mayResumeBlock2(r), code)
+		r.SetOptionUint32(message.Block1, block1)
+		require.False(t, mayResumeBlock2(r), "%v carrying Block1 transfers its own body", code)
+		cc.ReleaseMessage(r)
+	}
+}
+
+func TestRequestWithTheTokenOfAFetchObservationDropsItsTransfer(t *testing.T) {
+	for _, code := range []codes.Code{codes.GET, codes.FETCH} {
+		t.Run(code.String(), func(t *testing.T) {
+			cc := newTestClient()
+			bw := New(cc, time.Minute, func(error) {}, nil)
+			remote := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5683}
+			token := message.Token{0x01}
+			msg := cc.AcquireMessage(t.Context())
+			msg.SetCode(codes.Content)
+			msg.SetToken(token)
+			msg.SetObserve(2)
+			msg.SetBody(bytes.NewReader(fetchObserveRepresentation('A')))
+			sending := newSendingMessage(msg)
+			sending.requestCode = codes.FETCH
+			sending.endpoint = remote.String()
+			sending.observation = true
+			sending.observationToken = string(token)
+			sending.matchingKey.Store(7)
+			const key = uint64(42)
+			storeIndexedSendingMessage(bw, key, cache.NewElement(sending, time.Now().Add(time.Minute), nil))
+
+			// The registration of the observation was evicted earlier, and a
+			// request with its token replaces it (RFC 7641 section 4.1).
+			request := cc.AcquireMessage(t.Context())
+			defer cc.ReleaseMessage(request)
+			request.SetCode(code)
+			request.SetToken(token)
+			require.NoError(t, request.SetPath("/other"))
+			response := cc.AcquireMessage(t.Context())
+			defer cc.ReleaseMessage(response)
+			response.SetCode(codes.Content)
+			response.SetToken(token)
+			identity := blockProtectionIdentityFor(request)
+			ctx := incomingMessageContext[*testClient]{remoteAddr: remote, identity: identity}
+			bw.trackObservationRegistration(snapshotReceivedMessage(request), response,
+				sendingMatch{endpoint: remote.String(), identity: identity}, ctx)
+			require.Nil(t, bw.sendingMessagesCache.Load(key))
+		})
+	}
+}
+
+// fetchInBlock1 sends query as a FETCH Observe registration in Block1 blocks
+// of 16 bytes and returns the response to the last one.
+func (s *fetchObserveScope) fetchInBlock1(token message.Token, info oscore.RequestInfo, query string) block1Block2Exchange {
+	t := s.t
+	var last block1Block2Exchange
+	for num := 0; num*16 < len(query); num++ {
+		end := min((num+1)*16, len(query))
+		more := end < len(query)
+		block1, err := EncodeBlockOption(SZX16, int64(num), more)
+		require.NoError(t, err)
+		req := s.cc.AcquireMessage(t.Context())
+		req.SetCode(codes.FETCH)
+		req.SetType(message.Confirmable)
+		req.SetToken(token)
+		require.NoError(t, req.SetPath("/fetch"))
+		req.SetContentFormat(message.AppJSON)
+		req.SetContext(oscore.ContextWithRequestInfo(req.Context(), info))
+		req.SetObserve(0)
+		req.SetOptionUint32(message.Block1, block1)
+		req.SetBody(bytes.NewReader([]byte(query[num*16 : end])))
+		resp := s.cc.AcquireMessage(t.Context())
+		resp.SetToken(token)
+		w := responsewriter.New(resp, s.cc)
+		s.bw.Handle(w, req, SZX1024, 64*1024, s.remote, func(w *responsewriter.ResponseWriter[*testClient], _ *pool.Message) {
+			s.handlerCalls++
+			require.NoError(t, w.SetResponse(codes.Content, message.TextPlain,
+				bytes.NewReader(fetchObserveRepresentation(byte('A'+s.handlerCalls-1)))))
+			w.Message().SetObserve(1)
+		})
+		last = block1Block2Exchange{code: w.Message().Code()}
+		s.cc.ReleaseMessage(w.Message())
+		s.cc.ReleaseMessage(req)
+	}
+	return last
+}
+
+func TestFetchRegisteredInBlock1RecordsTheAssembledPayload(t *testing.T) {
+	clientA := oscore.RequestInfo{Protected: true, RecipientID: []byte(testClientARecipientID)}
+	query := "a query longer than one block"
+	block2, err := EncodeBlockOption(SZX16, 1, false)
+	require.NoError(t, err)
+
+	s := newFetchObserveScope(t)
+	require.Equal(t, codes.Content, s.fetchInBlock1(message.Token{0x01}, clientA, query).code)
+	require.Equal(t, 1, s.handlerCalls)
+
+	// A continuation with a new token and another query does not continue the
+	// transfer of the reassembled query (RFC 8132 section 2).
+	other := s.fetchQuery(message.Token{0x02}, &block2, clientA, "another query")
+	require.Equal(t, codes.RequestEntityIncomplete, other.code)
+
+	resumed := s.fetchQuery(message.Token{0x03}, &block2, clientA, query)
+	require.Equal(t, codes.Content, resumed.code)
+	require.Equal(t, fetchObserveRepresentation('A')[16:32], resumed.payload)
+	require.Equal(t, 1, s.handlerCalls)
+}
+
+func TestBlock2ContinuationSkipsTheTransferOfAnotherMethodWithItsToken(t *testing.T) {
+	cc := newTestClient()
+	bw := New(cc, time.Minute, func(error) {}, nil)
+	token := message.Token{0x01}
+	msg := cc.AcquireMessage(t.Context())
+	msg.SetCode(codes.Content)
+	msg.SetToken(token)
+	msg.SetObserve(2)
+	msg.SetBody(bytes.NewReader(fetchObserveRepresentation('A')))
+	sending := newSendingMessage(msg)
+	sending.requestCode = codes.FETCH
+	sending.observation = true
+	sending.observationToken = string(token)
+	const key = uint64(42)
+	storeIndexedSendingMessage(bw, key, cache.NewElement(sending, time.Now().Add(time.Minute), nil))
+
+	block2, err := EncodeBlockOption(SZX16, 1, false)
+	require.NoError(t, err)
+	for code, want := range map[codes.Code]bool{codes.GET: false, codes.FETCH: true} {
+		r := cc.AcquireMessage(t.Context())
+		r.SetCode(code)
+		r.SetToken(token)
+		r.SetOptionUint32(message.Block2, block2)
+		found, _, err := bw.hasDirectBlock2Transfer(r, key)
+		require.NoError(t, err)
+		require.Equal(t, want, found, code)
+		cc.ReleaseMessage(r)
+	}
+}
+
+// storeFetchObserveTransfer stores a transfer of a FETCH notification with
+// token for remote under key.
+func storeFetchObserveTransfer(t *testing.T, bw *BlockWise[*testClient], cc *testClient, remote net.Addr, token message.Token, key uint64) *sendingMessage {
+	return storeFetchObserveTransferOf(t, bw, cc, remote, token, key, 0)
+}
+
+// storeFetchObserveTransferOf is storeFetchObserveTransfer for a notification
+// of registration generation, which is set before the transfer is stored, as
+// in storeFetchNotification.
+func storeFetchObserveTransferOf(t *testing.T, bw *BlockWise[*testClient], cc *testClient, remote net.Addr, token message.Token, key, generation uint64) *sendingMessage {
+	msg := cc.AcquireMessage(t.Context())
+	msg.SetCode(codes.Content)
+	msg.SetToken(token)
+	msg.SetObserve(2)
+	msg.SetBody(bytes.NewReader(fetchObserveRepresentation('A')))
+	sending := newSendingMessage(msg)
+	sending.requestCode = codes.FETCH
+	sending.endpoint = remote.String()
+	sending.observation = true
+	sending.observationToken = string(token)
+	sending.generation = generation
+	storeIndexedSendingMessage(bw, key, cache.NewElement(sending, time.Now().Add(time.Minute), nil))
+	return sending
+}
+
+func TestNotificationOfAnEvictedFetchObservationKeepsGETTransfers(t *testing.T) {
+	cc := newTestClient()
+	bw := New(cc, time.Minute, func(error) {}, nil)
+	remote := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5683}
+	token := message.Token{0x01}
+	storeFetchObserveTransfer(t, bw, cc, remote, token, 42)
+
+	get := cc.AcquireMessage(t.Context())
+	get.SetCode(codes.Content)
+	get.SetBody(bytes.NewReader(fetchObserveRepresentation('G')))
+	getSending := newSendingMessage(get)
+	getSending.requestCode = codes.GET
+	getSending.endpoint = remote.String()
+	getSending.matchingKey.Store(7)
+	storeIndexedSendingMessage(bw, 7, cache.NewElement(getSending, time.Now().Add(time.Minute), nil))
+
+	// The registration of the FETCH observation was evicted; its next
+	// notification replaces the transfer of the earlier one, not GET transfers.
+	notification := cc.AcquireMessage(t.Context())
+	defer cc.ReleaseMessage(notification)
+	notification.SetCode(codes.Content)
+	notification.SetToken(token)
+	notification.SetObserve(3)
+	match := bw.trackWrittenResponse(notification, remote.String(), blockProtectionIdentity{})
+	require.Equal(t, codes.Empty, match.code)
+	require.Nil(t, bw.sendingMessagesCache.Load(42))
+	require.NotNil(t, bw.sendingMessagesCache.Load(7))
+}
+
+func TestInvalidateFetchObservationTransfersSkipsUnrelatedTransfersWithoutLocking(t *testing.T) {
+	cc := newTestClient()
+	bw := New(cc, time.Minute, func(error) {}, nil)
+	remote := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5683}
+	storeFetchObserveTransfer(t, bw, cc, remote, message.Token{0x01}, 42)
+	busy := storeFetchObserveTransfer(t, bw, cc, remote, message.Token{0x02}, 43)
+	get := newSendingMessage(cc.AcquireMessage(t.Context()))
+	get.requestCode = codes.GET
+	get.endpoint = remote.String()
+	storeIndexedSendingMessage(bw, 44, cache.NewElement(get, time.Now().Add(time.Minute), nil))
+
+	// Transfers being read by continuations hold their locks.
+	busy.mutex.Lock()
+	defer busy.mutex.Unlock()
+	get.mutex.Lock()
+	defer get.mutex.Unlock()
+	// Buffered, so the worker exits also when the test fails before reading it.
+	done := make(chan bool, 1)
+	go func() {
+		done <- bw.invalidateFetchObservationTransfers(remote.String(), message.Token{0x01}, blockProtectionIdentity{})
+	}()
+	select {
+	case dropped := <-done:
+		require.True(t, dropped)
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "an unrelated transfer blocked the invalidation")
+	}
+	require.Nil(t, bw.sendingMessagesCache.Load(42))
+	require.NotNil(t, bw.sendingMessagesCache.Load(43))
+}
+
+func TestFetchNotificationIsStoredOnlyForItsRegistration(t *testing.T) {
+	cc := newTestClient()
+	bw := New(cc, time.Minute, func(error) {}, nil)
+	remote := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5683}
+	token := message.Token{0x01}
+	observation := fetchObservation{endpoint: remote.String(), token: string(token)}
+	newElement := func(generation uint64) *cache.Element[*sendingMessage] {
+		msg := cc.AcquireMessage(t.Context())
+		msg.SetToken(token)
+		sending := newSendingMessage(msg)
+		sending.requestCode = codes.FETCH
+		sending.endpoint = remote.String()
+		sending.observation = true
+		sending.observationToken = string(token)
+		sending.generation = generation
+		return cache.NewElement(sending, time.Now().Add(time.Minute), nil)
+	}
+	register := func() uint64 {
+		bw.rememberFetchObservation(observation, sendingMatch{code: codes.FETCH, endpoint: remote.String()})
+		registered, ok := bw.fetchObservationMatch(observation)
+		require.True(t, ok)
+		require.NotZero(t, registered.generation)
+		return registered.generation
+	}
+	first := register()
+	require.True(t, bw.storeFetchNotification(1, newElement(first), false))
+
+	// A notification prepared for a registration that a new registration
+	// replaced, or that a final response ended, is not stored.
+	second := register()
+	require.False(t, bw.storeFetchNotification(2, newElement(first), false))
+	bw.forgetFetchObservation(observation)
+	require.False(t, bw.storeFetchNotification(3, newElement(second), false))
+	require.True(t, bw.storeFetchNotification(4, newElement(0), false), "a transfer without a generation is not checked")
+
+	// The final response that ended a registration is stored, unless a newer
+	// registration of the observation is remembered or has a transfer.
+	require.True(t, bw.storeFetchNotification(5, newElement(second), true))
+	third := register()
+	require.True(t, bw.storeFetchNotification(6, newElement(third), false))
+	require.False(t, bw.storeFetchNotification(7, newElement(second), true), "a newer registration is remembered")
+	bw.forgetFetchObservation(observation)
+	require.False(t, bw.storeFetchNotification(6, newElement(second), true), "the newer registration has a transfer")
+	require.Equal(t, third, bw.sendingMessagesCache.Load(6).Data().generation)
+
+	// The same holds when the key holds a request, so the transfer of the newer
+	// registration was stored under notificationExchangeKey.
+	fourth := register()
+	request := newElement(0)
+	request.Data().observation = false
+	_, loaded := bw.sendingMessagesCache.LoadOrStore(8, request)
+	require.False(t, loaded)
+	require.True(t, bw.storeFetchNotification(8, newElement(fourth), false))
+	require.Equal(t, fourth, bw.sendingMessagesCache.Load(notificationExchangeKey(8)).Data().generation)
+	bw.forgetFetchObservation(observation)
+	require.False(t, bw.storeFetchNotification(8, newElement(third), true))
+	require.Equal(t, fourth, bw.sendingMessagesCache.Load(notificationExchangeKey(8)).Data().generation)
+}
+
+func TestFetchObservationChangesWaitForANotificationBeingStored(t *testing.T) {
+	cc := newTestClient()
+	bw := New(cc, time.Minute, func(error) {}, nil)
+	observation := fetchObservation{endpoint: "peer", token: "t"}
+	for name, change := range map[string]func(){
+		"forget":   func() { bw.forgetFetchObservation(observation) },
+		"remember": func() { bw.rememberFetchObservation(observation, sendingMatch{code: codes.FETCH}) },
+		"replace":  func() { bw.replaceFetchObservation(observation, sendingMatch{code: codes.FETCH}) },
+		"end":      func() { bw.endFetchObservation(observation) },
+	} {
+		// storeFetchNotification checks the generation and stores the
+		// notification under fetchNotificationsMutex: a registration ends or
+		// is replaced only before or after that step, never inside it.
+		bw.rememberFetchObservation(observation, sendingMatch{code: codes.FETCH})
+		bw.fetchNotificationsMutex.Lock()
+		done := make(chan struct{})
+		go func() {
+			change()
+			close(done)
+		}()
+		select {
+		case <-done:
+			bw.fetchNotificationsMutex.Unlock()
+			require.FailNow(t, name+" did not wait for the notification being stored")
+		case <-time.After(50 * time.Millisecond):
+		}
+		bw.fetchNotificationsMutex.Unlock()
+		<-done
+	}
+}
+
+func TestGETContinuationWithTheTokenOfAFetchObservationIsHandledAsNew(t *testing.T) {
+	clientA := oscore.RequestInfo{Protected: true, RecipientID: []byte(testClientARecipientID)}
+	token := message.Token{0x01}
+	s := newFetchObserveScope(t)
+	require.Equal(t, codes.Content, s.fetch(token, nil, clientA).code)
+	s.notify(token, clientA, 'X')
+
+	// A GET continuation reusing the token of the FETCH observation (against
+	// RFC 7252 section 5.3.1) gets a block of its own representation, not one of
+	// the notification stored under the token.
+	block2, err := EncodeBlockOption(SZX1024, 1, false)
+	require.NoError(t, err)
+	req := s.cc.AcquireMessage(t.Context())
+	defer s.cc.ReleaseMessage(req)
+	req.SetCode(codes.GET)
+	req.SetType(message.Confirmable)
+	req.SetToken(token)
+	require.NoError(t, req.SetPath("/fetch"))
+	req.SetContext(oscore.ContextWithRequestInfo(req.Context(), clientA))
+	req.SetOptionUint32(message.Block2, block2)
+	resp := s.cc.AcquireMessage(t.Context())
+	resp.SetToken(token)
+	w := responsewriter.New(resp, s.cc)
+	defer func() { s.cc.ReleaseMessage(w.Message()) }()
+	getCalls := 0
+	s.bw.Handle(w, req, SZX1024, 64*1024, s.remote, func(w *responsewriter.ResponseWriter[*testClient], _ *pool.Message) {
+		getCalls++
+		require.NoError(t, w.SetResponse(codes.Content, message.TextPlain, bytes.NewReader(fetchObserveRepresentation('G'))))
+	})
+	require.Equal(t, 1, getCalls)
+	require.Equal(t, codes.Content, w.Message().Code())
+	body, err := w.Message().ReadBody()
+	require.NoError(t, err)
+	require.Equal(t, fetchObserveRepresentation('G')[testBlock1Size:2*testBlock1Size], body)
+}
+
+func TestFetchRegistrationResponseIsStoredForItsRegistration(t *testing.T) {
+	clientA := oscore.RequestInfo{Protected: true, RecipientID: []byte(testClientARecipientID)}
+	token := message.Token{0x01}
+	s := newFetchObserveScope(t)
+	require.Equal(t, codes.Content, s.fetch(token, nil, clientA).code)
+
+	var stored *sendingMessage
+	s.bw.sendingMessagesCache.Range(func(_ uint64, element *cache.Element[*sendingMessage]) bool {
+		if sending := element.Data(); sending.observation && sending.observationToken == string(token) {
+			stored = sending
+		}
+		return true
+	})
+	require.NotNil(t, stored)
+	registered, ok := s.bw.fetchObservationMatch(fetchObservation{endpoint: stored.endpoint, token: string(token), identity: stored.identity})
+	require.True(t, ok)
+	// The response is checked as a notification of its registration, so it is
+	// not stored once a concurrent registration with the token replaced it.
+	require.Equal(t, registered.generation, stored.generation)
+	s.bw.rememberFetchObservation(fetchObservation{endpoint: stored.endpoint, token: string(token), identity: stored.identity}, sendingMatch{code: codes.FETCH})
+	require.False(t, s.bw.isCurrentFetchObservationTransfer(stored, false))
+}
+
+// storeIndexedSendingMessage stores a transfer and indexes it for Block2
+// continuations with a changed token and by its FETCH observation, as
+// startSendingMessage does.
+func storeIndexedSendingMessage(bw *BlockWise[*testClient], key uint64, element *cache.Element[*sendingMessage]) {
+	bw.sendingMessagesCache.Store(key, element)
+	sending := element.Data()
+	if sending.matchingKey.Load() != 0 {
+		bw.indexBlock2Transfer(key, sending, block2PositionOf(sending))
+	}
+	if sending.observation {
+		bw.trackFetchObservationTransfer(key, element)
+	}
 }

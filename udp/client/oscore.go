@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/plgd-dev/go-coap/v3/internal/observationidentity"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
@@ -511,11 +512,7 @@ func (cc *Conn) processIncomingOSCORERequest(req *pool.Message, datagram []byte)
 	requestInfo := oscore.RequestInfo{}
 	if securityContext != nil {
 		processed = protected
-		requestInfo = oscore.RequestInfo{
-			RecipientID: securityContext.RecipientID(),
-			Protected:   true,
-		}
-		requestInfo.IDContext, requestInfo.IDContextSet = securityContext.IDContext()
+		requestInfo = securityContext.RequestInfo()
 		req.SetContext(context.WithValue(req.Context(), udpOSCORERequestContextKey{}, udpOSCORERequestContext{
 			context:  securityContext,
 			exchange: exchange,
@@ -793,6 +790,22 @@ func (cc *Conn) updateOSCOREObservationForResponseData(
 		delete(cc.oscoreObservations, key)
 	}
 	return nil
+}
+
+// withObservationRequestInfo gives an Observe notification the OSCORE request
+// metadata of its registration (see observationidentity.WithRequestInfo). It
+// returns a function that restores the context of resp.
+func (cc *Conn) withObservationRequestInfo(resp *pool.Message) func() {
+	return observationidentity.WithRequestInfo(resp, func(token message.Token) (*oscore.Context, bool) {
+		if cc.oscoreProcessor == nil {
+			// Without OSCORE there is no metadata to set.
+			return nil, false
+		}
+		cc.oscoreMu.Lock()
+		defer cc.oscoreMu.Unlock()
+		binding, ok := cc.oscoreObservations[oscore.ExchangeTrackerKey(token)]
+		return binding.context, ok
+	})
 }
 
 func (cc *Conn) protectObservationResponse(resp *pool.Message) error {

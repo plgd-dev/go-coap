@@ -2888,3 +2888,64 @@ func TestUnprotectedResponseKeepsMatchedByMessageID(t *testing.T) {
 	require.True(t, resp.MatchedByMessageID())
 	require.Same(t, cm, resp.ControlMessage())
 }
+
+func TestOSCOREObservationNotificationCarriesObserverIdentity(t *testing.T) {
+	securityContext, err := oscore.NewContext(oscore.ContextConfig{
+		UnsafeVolatileSenderSequence: true,
+		AcceptReplayStateLoss:        true,
+		MasterSecret:                 []byte("observation notification identity"),
+		SenderID:                     []byte("server"),
+		RecipientID:                  []byte("client"),
+	})
+	require.NoError(t, err)
+	processor, err := oscore.NewProcessor(oscore.ProcessorConfig{Contexts: []*oscore.Context{securityContext}})
+	require.NoError(t, err)
+	cfg := DefaultConfig
+	cfg.OSCORE = processor
+	cc := NewConnWithOpts(newRecordingSession(), &cfg)
+	defer cc.Close()
+	const token = "\x7a"
+	cc.oscoreObservations[token] = udpOSCORERequestContext{context: securityContext}
+
+	notification := func(tok string, code codes.Code, observe bool) *pool.Message {
+		msg := cc.AcquireMessage(context.Background())
+		t.Cleanup(func() { cc.ReleaseMessage(msg) })
+		msg.SetCode(code)
+		msg.SetToken(message.Token(tok))
+		if observe {
+			msg.SetObserve(2)
+		}
+		return msg
+	}
+
+	// A notification, and a response without Observe that ends the
+	// observation, get the identity of the observer.
+	for _, msg := range []*pool.Message{notification(token, codes.Content, true), notification(token, codes.NotFound, false)} {
+		ctx := msg.Context()
+		restore := cc.withObservationRequestInfo(msg)
+		info, ok := oscore.RequestInfoFromContext(msg.Context())
+		require.True(t, ok)
+		require.True(t, info.Protected)
+		require.Equal(t, []byte("client"), info.RecipientID)
+		restore()
+		require.Equal(t, ctx, msg.Context())
+	}
+
+	for name, msg := range map[string]*pool.Message{
+		"no observation": notification("\x7b", codes.Content, true),
+		"request":        notification(token, codes.FETCH, true),
+		"request info set": func() *pool.Message {
+			m := notification(token, codes.Content, true)
+			m.SetContext(oscore.ContextWithRequestInfo(m.Context(), oscore.RequestInfo{}))
+			return m
+		}(),
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := msg.Context()
+			cc.withObservationRequestInfo(msg)()
+			require.Equal(t, ctx, msg.Context())
+			info, _ := oscore.RequestInfoFromContext(msg.Context())
+			require.False(t, info.Protected)
+		})
+	}
+}
