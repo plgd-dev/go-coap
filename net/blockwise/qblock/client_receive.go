@@ -479,6 +479,9 @@ func (s *q2BodyReceiver[C]) skipAfterTerminal(response *pool.Message, changed bo
 
 func (s *q2BodyReceiver[C]) isNewerSequence(response *pool.Message, sequence uint32, err error) bool {
 	authenticatedSequence, authenticated := observation.AuthenticatedSequenceNumber(response.Context())
+	// Once the observation has an authenticated sequence, a notification
+	// without one, such as an unprotected one, is older, whatever its Observe
+	// value (see observation.NewerAuthenticatedSequence).
 	if newer, ordered := observation.NewerAuthenticatedSequence(authenticatedSequence, authenticated,
 		s.authenticatedSequence, s.hasAuthenticatedSequence); ordered {
 		return newer

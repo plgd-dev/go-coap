@@ -814,6 +814,9 @@ func (s qBlockNotificationSequence) validNotification(response *pool.Message, no
 		return false
 	}
 	nextAuthenticated, hasNextAuthenticated := observation.AuthenticatedSequenceNumber(response.Context())
+	// Once the observation has an authenticated sequence, a notification
+	// without one, such as an unprotected one, is older, whatever its Observe
+	// value (see observation.NewerAuthenticatedSequence).
 	if newer, ordered := observation.NewerAuthenticatedSequence(nextAuthenticated, hasNextAuthenticated,
 		s.authenticated, s.hasAuthenticated); ordered {
 		return newer

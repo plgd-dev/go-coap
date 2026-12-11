@@ -123,6 +123,26 @@ func TestQBlockObserveOrdersANotificationWithoutPartialIVOldest(t *testing.T) {
 	require.True(t, receiver.isNewerSequence(response, sequence, err))
 }
 
+func TestQBlockObserveRejectsAPlainNotificationAfterAnAuthenticatedOne(t *testing.T) {
+	// A plain notification is not authenticated (RFC 8613 §8.4): after an
+	// OSCORE notification with Partial IV 9 it is not newer, although its
+	// Observe value is newer in serial arithmetic (RFC 7641 §3.4).
+	now := time.Now()
+	receiver := q2BodyReceiver[Client]{
+		observePresent:           true,
+		observeSequence:          9,
+		observeTime:              now,
+		authenticatedSequence:    9,
+		hasAuthenticatedSequence: true,
+	}
+	response := pool.NewMessage(context.Background())
+	response.SetObserve(0x800001)
+	sequence, err := response.Observe()
+	require.NoError(t, err)
+	require.True(t, observation.ValidSequenceNumber(9, sequence, now, now))
+	require.False(t, receiver.isNewerSequence(response, sequence, err))
+}
+
 func TestReceiveQBlockResponsePreservesAuthenticatedSequence(t *testing.T) {
 	response := pool.NewMessage(context.Background())
 	observation.SetAuthenticatedSequenceNumber(response, 0x1000000)

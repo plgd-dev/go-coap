@@ -632,6 +632,19 @@ func TestQBlockNotificationWithoutPartialIVIsTheOldest(t *testing.T) {
 		"a notification without a Partial IV does not follow an authenticated one")
 }
 
+func TestQBlockPlainNotificationDoesNotFollowAnAuthenticatedOne(t *testing.T) {
+	// A plain notification is not authenticated (RFC 8613 §8.4): after an
+	// OSCORE notification with Partial IV 9 it is rejected, although its
+	// Observe value is newer in serial arithmetic (RFC 7641 §3.4).
+	now := time.Now()
+	sequence := qBlockNotificationSequence{observe: 9, authenticated: 9, hasAuthenticated: true, lastEvent: now}
+	response := pool.NewMessage(context.Background())
+	response.SetCode(codes.Content)
+	response.SetObserve(0x800001)
+	require.True(t, observation.ValidSequenceNumber(9, 0x800001, now, now))
+	require.False(t, sequence.validNotification(response, now))
+}
+
 func TestQBlockObserveRejectsUndersizedOSCOREReplayWindow(t *testing.T) {
 	securityContext, err := oscore.NewContext(oscore.ContextConfig{
 		UnsafeVolatileSenderSequence: true,
