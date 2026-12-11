@@ -323,6 +323,10 @@ func (s *Server) handlePacketError(l *coapNet.UDPConn, cc *client.Conn, created 
 }
 
 func (s *Server) handleProcessError(l *coapNet.UDPConn, cc *client.Conn, cm *coapNet.ControlMessage, err error) {
+	if errors.Is(err, client.ErrReceivedMessageQueueFull) {
+		s.cfg.Errors(fmt.Errorf("%v: dropping incoming message: %w", cc.RemoteAddr(), err))
+		return
+	}
 	if isMalformedMessageError(err) {
 		s.maybeRejectMalformedConfirmable(l, cc, cm, err)
 		if isUnknownVersionError(err) {
@@ -407,7 +411,7 @@ func (s *Server) Serve(l *coapNet.UDPConn) error {
 			s.reportGetConnError(packet.raddr, err)
 			continue
 		}
-		err = cc.Process(packet.cm, packet.buf)
+		err = cc.ProcessNonBlocking(packet.cm, packet.buf)
 		if err != nil {
 			s.handlePacketError(l, cc, created, packet.cm, err)
 			continue

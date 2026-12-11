@@ -77,6 +77,10 @@ func (m pendingConfirmableInactivityMonitor) CheckInactivity(now time.Time, cc *
 // message with a Reset message (RFC 7252 section 4.2).
 var ErrMessageReset = errors.New("message rejected by peer with Reset")
 
+// ErrReceivedMessageQueueFull is returned when a non-blocking receive queue
+// enqueue cannot accept a message.
+var ErrReceivedMessageQueueFull = errors.New("received message queue is full")
+
 // MalformedMessageError contains best-effort CoAP header metadata extracted
 // during decode failure. HasHeader indicates whether Type and MessageID are
 // valid and can be used by callers for protocol-level decisions.
@@ -563,8 +567,11 @@ func normalizeConnConfig(cfg *Config) {
 	if cfg.GetToken == nil {
 		cfg.GetToken = message.GetToken
 	}
-	if cfg.ReceivedMessageQueueSize < 0 {
-		cfg.ReceivedMessageQueueSize = 0
+	if cfg.ReceivedMessageQueueSize < 1 {
+		// ProcessNonBlocking checks for free queue capacity before it commits
+		// receive state (OSCORE records, message ID handlers); an unbuffered
+		// queue cannot report that, so keep room for at least one message.
+		cfg.ReceivedMessageQueueSize = 1
 	}
 }
 
@@ -2652,6 +2659,17 @@ func qBlockCanUseUnknownCriticalOption(req *pool.Message) bool {
 }
 
 func (cc *Conn) Process(cm *coapNet.ControlMessage, datagram []byte) error {
+	return cc.process(cm, datagram, false)
+}
+
+// ProcessNonBlocking processes a datagram without blocking when the received
+// message queue is full. In that case the message is dropped and
+// ErrReceivedMessageQueueFull is returned.
+func (cc *Conn) ProcessNonBlocking(cm *coapNet.ControlMessage, datagram []byte) error {
+	return cc.process(cm, datagram, true)
+}
+
+func (cc *Conn) process(cm *coapNet.ControlMessage, datagram []byte, nonBlocking bool) error {
 	if cc.oscoreOuterBlockwiseErr != nil {
 		return cc.oscoreOuterBlockwiseErr
 	}
@@ -2685,6 +2703,13 @@ func (cc *Conn) Process(cm *coapNet.ControlMessage, datagram []byte) error {
 		cc.ReleaseMessage(req)
 		return nil
 	}
+	if nonBlocking && cc.receivedMessageQueueFull() {
+		// Drop before OSCORE replay and response state, message ID handlers or
+		// pending message records are updated, so that a retransmission of the
+		// dropped message is processed as new once the queue drains.
+		cc.ReleaseMessage(req)
+		return ErrReceivedMessageQueueFull
+	}
 	if cc.processIncomingOSCOREMessage(req, datagram) {
 		return nil
 	}
@@ -2694,7 +2719,7 @@ func (cc *Conn) Process(cm *coapNet.ControlMessage, datagram []byte) error {
 	if accepted, err := cc.monitorRequest(req); !accepted {
 		return err
 	}
-	return cc.enqueueIncomingRequest(req)
+	return cc.enqueueIncomingRequest(req, nonBlocking)
 }
 
 // monitorRequest runs the request monitor, if one is set, and reports whether
@@ -2723,7 +2748,16 @@ func (cc *Conn) monitorRequest(req *pool.Message) (bool, error) {
 	return true, nil
 }
 
-func (cc *Conn) enqueueIncomingRequest(req *pool.Message) error {
+// receivedMessageQueueFull reports whether a non-blocking enqueue would fail.
+// The connection's receive path is the only producer of the queue, so a queue
+// with free capacity cannot become full before the message is enqueued. The
+// queue always has a buffer (see ReceivedMessageQueueSize defaults).
+func (cc *Conn) receivedMessageQueueFull() bool {
+	queue := cc.receivedMessageReader.C()
+	return len(queue) >= cap(queue)
+}
+
+func (cc *Conn) enqueueIncomingRequest(req *pool.Message, nonBlocking bool) error {
 	if hasQBlock(req) {
 		cc.qBlockPeerProgress()
 	}
@@ -2760,6 +2794,18 @@ func (cc *Conn) enqueueIncomingRequest(req *pool.Message) error {
 		}
 	}
 	reqMessageID, sequence := req.MessageID(), req.Sequence()
+	if nonBlocking {
+		queued, full := cc.receivedMessageReader.TryPush(cc.Context(), req)
+		if queued {
+			return nil
+		}
+		cc.deletePendingMessage(reqMessageID, sequence)
+		cc.ReleaseMessage(req)
+		if full {
+			return ErrReceivedMessageQueueFull
+		}
+		return nil
+	}
 	if !cc.receivedMessageReader.Push(cc.Context(), req) {
 		cc.deletePendingMessage(reqMessageID, sequence)
 		cc.ReleaseMessage(req)

@@ -526,3 +526,35 @@ func TestReceivedMessageReaderRepeatedStopAndThenWhileHandlersMayBeAdmitted(t *t
 		t.Fatal("f was not called once dispatch drained")
 	}
 }
+
+// TryPush never waits: it reports a full queue, and like Push it queues
+// nothing for a done context, a closed client or a stopped reader.
+func TestReceivedMessageReaderTryPush(t *testing.T) {
+	cc := newReceivedMessageReaderTestClient()
+	reader := NewReceivedMessageReader(cc, 1)
+	active := new(pool.Message)
+	queued, full := reader.TryPush(context.Background(), active)
+	require.True(t, queued)
+	require.False(t, full)
+	require.Same(t, active, <-cc.started)
+	queued, full = reader.TryPush(context.Background(), new(pool.Message))
+	require.True(t, queued)
+	require.False(t, full)
+
+	queued, full = reader.TryPush(context.Background(), new(pool.Message))
+	require.False(t, queued)
+	require.True(t, full, "a full queue must be reported")
+
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	queued, full = reader.TryPush(canceled, new(pool.Message))
+	require.False(t, queued)
+	require.False(t, full)
+
+	close(cc.resume)
+	reader.StopAndWait()
+	<-cc.released
+	queued, full = reader.TryPush(context.Background(), new(pool.Message))
+	require.False(t, queued)
+	require.False(t, full)
+}
