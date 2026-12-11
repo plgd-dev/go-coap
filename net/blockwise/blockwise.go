@@ -838,10 +838,11 @@ func exchangeKeyForIdentity(code codes.Code, exchangeKey uint64, identity blockP
 // FETCH observation are matched by: without Observe, which the continuations
 // of a notification omit (RFC 7959 section 2.6), and without Request-Tag,
 // which a client may add only to a query sent in blocks (RFC 9175 section
-// 3.4) and not repeat in the continuations, sent without a body. A client
-// that does repeat the Request-Tag of the registration in the continuations
-// selects the transfers of that registration first: see
-// block2Lookup.requestTag.
+// 3.4) and not repeat in the continuations, sent without a body. Accepting
+// such an untagged continuation of a registration with a Request-Tag is a
+// deliberate exception to RFC 9175 section 3.4, kept for those clients. A
+// continuation that does carry a Request-Tag selects only the transfers of
+// the registration with the same Request-Tag: see block2Lookup.requestTag.
 func getFetchObservationMatchingKey(code codes.Code, options message.Options, remoteAddr net.Addr) uint64 {
 	if options.HasOption(message.RequestTag) {
 		filtered := make(message.Options, 0, len(options))
@@ -862,10 +863,15 @@ func getSendingMatchForOptions(code codes.Code, options message.Options, respons
 	// Block2 continuation requests omit Observe (RFC 7959 §2.4), also after a
 	// declined registration, so key the response without it.
 	matchKey := getRequestMatchingKeyForOptions(code, options, remoteAddr, false)
+	var requestTag string
 	if requestCode == codes.FETCH && isObserveResponse(response) {
+		// The response to a FETCH registration is continued as its
+		// notifications are: by the key without Observe and Request-Tag, and
+		// by the Request-Tag of the registration.
 		matchKey = getFetchObservationMatchingKey(code, options, remoteAddr)
+		requestTag = requestTagOf(options)
 	}
-	return sendingMatch{key: matchKey, code: requestCode, endpoint: remoteAddr.String(), identity: identity}
+	return sendingMatch{key: matchKey, code: requestCode, endpoint: remoteAddr.String(), identity: identity, requestTag: requestTag}
 }
 
 func (b *BlockWise[C]) resolveBlock1ExchangeKey(r *pool.Message, remoteAddr net.Addr, exchangeKey uint64) (uint64, error) {
@@ -1126,15 +1132,14 @@ type block2Lookup struct {
 	direct bool
 	// requestTag is the Request-Tag of a FETCH continuation, as requestTagOf
 	// returns it. When tagScoped is set, the continuation selects only the
-	// responses of a FETCH observation registered with that Request-Tag, or,
-	// with untaggedOnly, only those of one registered without any: a
+	// responses of a FETCH observation registered with that Request-Tag: a
 	// continuation without a payload, which repeats the Request-Tag of its
 	// registration, is told apart from those of the other FETCH observations
 	// of the resource, and never selects one registered with another
-	// Request-Tag, which is another request (RFC 9175 section 3.3).
-	requestTag   string
-	tagScoped    bool
-	untaggedOnly bool
+	// Request-Tag or without one, which is another request (RFC 9175 section
+	// 3.3).
+	requestTag string
+	tagScoped  bool
 }
 
 func newBlock2Lookup(r *pool.Message, remoteAddr net.Addr, payload fetchPayload) *block2Lookup {
@@ -1153,15 +1158,24 @@ func newBlock2Lookup(r *pool.Message, remoteAddr net.Addr, payload fetchPayload)
 	return l
 }
 
-// requestTagOf returns the Request-Tag in options, or "" when there is none.
-// An empty Request-Tag differs from none (RFC 9175 section 3.2), so a
-// present one is returned with a prefix.
+// requestTagOf returns the list of Request-Tag options in options, in
+// order, or "" when there is none. Request-Tag is repeatable, and two requests
+// are matchable only with the same list (RFC 9175 sections 3.2 and 3.3), so
+// every value is encoded with its length. An empty list differs from none, so
+// a present one is returned with a prefix.
 func requestTagOf(options message.Options) string {
-	start, _, err := options.Find(message.RequestTag)
-	if err != nil {
+	if !options.HasOption(message.RequestTag) {
 		return ""
 	}
-	return "\x01" + string(options[start].Value)
+	tag := []byte{1}
+	for _, option := range options {
+		if option.ID != message.RequestTag {
+			continue
+		}
+		tag = binary.BigEndian.AppendUint64(tag, uint64(len(option.Value)))
+		tag = append(tag, option.Value...)
+	}
+	return string(tag)
 }
 
 // accepts reports, without taking the transfer's lock, whether the
@@ -1176,9 +1190,6 @@ func (l *block2Lookup) accepts(sending *sendingMessage) bool {
 func (l *block2Lookup) acceptsRequestTag(sending *sendingMessage) bool {
 	if !l.tagScoped || !isFetchObservationResponse(sending) {
 		return true
-	}
-	if l.untaggedOnly {
-		return sending.requestTag == ""
 	}
 	return sending.requestTag == l.requestTag
 }
@@ -1266,16 +1277,10 @@ func (b *BlockWise[C]) resolveIndexedBlock2ExchangeKey(r *pool.Message, remoteAd
 	// observation is one step for this lookup.
 	b.fetchNotificationsMutex.RLock()
 	defer b.fetchNotificationsMutex.RUnlock()
-	// A FETCH continuation with a Request-Tag selects the responses of the
-	// observation registered with it first and, when there are none, those of
-	// an observation registered without a Request-Tag, as before clients
-	// repeated it.
+	// A FETCH continuation with a Request-Tag selects only the responses of
+	// the observation registered with it.
 	lookup.tagScoped = lookup.isFetch && lookup.requestTag != ""
 	matchingKey, matching, matches := b.findBlock2Continuation(lookup)
-	if matches == 0 && lookup.tagScoped {
-		lookup.untaggedOnly = true
-		matchingKey, matching, matches = b.findBlock2Continuation(lookup)
-	}
 	if matches > 1 {
 		if r.Code() == codes.GET {
 			return exchangeKey, nil, true, nil

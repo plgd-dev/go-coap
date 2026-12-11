@@ -129,7 +129,8 @@ func isBlock2Continuation(r *pool.Message) bool {
 // client, each get the whole body of their own notifications. The client
 // fetches the rest of a notification with Block2 continuations that carry a
 // new token and no payload (RFC 7959 section 2.6), but the Request-Tag of the
-// registration, which tells the server which observation they continue.
+// registration, which tells the server which observation they continue. The
+// responses to the registrations are sent in blocks too.
 func TestFetchObserveNotificationsOfTwoQueriesReachTheirObservers(t *testing.T) {
 	ld, err := coapNet.NewListenUDP("udp4", "127.0.0.1:0")
 	require.NoError(t, err)
@@ -167,7 +168,7 @@ func TestFetchObserveNotificationsOfTwoQueriesReachTheirObservers(t *testing.T) 
 				msg.SetBody(bytes.NewReader(notification))
 				assert.NoError(t, cc.WriteMessage(msg))
 			}}
-			assert.NoError(t, w.SetResponse(codes.Content, message.TextPlain, bytes.NewReader(bytes.Repeat(query[:1], 1)),
+			assert.NoError(t, w.SetResponse(codes.Content, message.TextPlain, bytes.NewReader(bytes.Repeat(query, 32)),
 				message.Option{ID: message.Observe, Value: []byte{2}}))
 		}),
 	)
@@ -216,7 +217,7 @@ func TestFetchObserveNotificationsOfTwoQueriesReachTheirObservers(t *testing.T) 
 		}()
 		select {
 		case body := <-received:
-			require.Equal(t, []byte(query), body)
+			require.Equal(t, bytes.Repeat([]byte(query), 32), body)
 		case <-ctx.Done():
 			require.FailNow(t, "no registration response")
 		}
