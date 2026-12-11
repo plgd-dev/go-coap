@@ -222,3 +222,54 @@ func TestProcessNonBlockingUnbufferedQueueKeepsMIDHandler(t *testing.T) {
 	_, pending := cc.midHandlerContainer.Load(ackMID)
 	require.True(t, pending, "a dropped ACK must keep the request retransmitting so the peer repeats the response")
 }
+
+// An empty ACK is handled by its message ID handler without the queue, so a
+// full queue must not drop it: the confirmable message it acknowledges would
+// be retransmitted until the peer gives up (RFC 7252 section 4.2).
+func TestProcessNonBlockingHandlesEmptyACKWhenQueueIsFull(t *testing.T) {
+	const ackMID = 124
+	session := newRecordingSession()
+	defer session.Close()
+	handlerStarted := make(chan struct{}, 1)
+	release := make(chan struct{})
+	defer close(release)
+	var handlerCalls atomic.Int32
+	cfg := DefaultConfig
+	cfg.Errors = func(error) {}
+	cfg.BlockwiseEnable = false
+	cfg.ReceivedMessageQueueSize = 1
+	cfg.Handler = func(*responsewriter.ResponseWriter[*Conn], *pool.Message) {
+		if handlerCalls.Add(1) == 1 {
+			handlerStarted <- struct{}{}
+			<-release
+		}
+	}
+	cc := NewConnWithOpts(session, &cfg)
+	defer cc.Close()
+
+	req := cc.AcquireMessage(context.Background())
+	defer cc.ReleaseMessage(req)
+	req.SetType(message.Confirmable)
+	req.SetCode(codes.GET)
+	req.SetToken(message.Token{0x02})
+	req.SetMessageID(ackMID)
+	waitForAcknowledge := make(chan error, 1)
+	closeFn, _, err := cc.prepareWriteMessage(req, func(*responsewriter.ResponseWriter[*Conn], *pool.Message) {
+		notifyWaitForAcknowledge(waitForAcknowledge, nil)
+	}, waitForAcknowledge, nil)
+	require.NoError(t, err)
+	defer closeFn()
+
+	saturateReceivedMessageQueue(t, cc, handlerStarted,
+		marshalTestDatagram(t, message.Message{Code: codes.GET, Type: message.NonConfirmable, MessageID: 1, Token: message.Token{0x10}}),
+		marshalTestDatagram(t, message.Message{Code: codes.GET, Type: message.NonConfirmable, MessageID: 2, Token: message.Token{0x11}}))
+
+	emptyACK := marshalTestDatagram(t, message.Message{Code: codes.Empty, Type: message.Acknowledgement, MessageID: ackMID})
+	require.NoError(t, cc.ProcessNonBlocking(nil, emptyACK))
+	select {
+	case ackErr := <-waitForAcknowledge:
+		require.NoError(t, ackErr)
+	case <-time.After(time.Second):
+		require.FailNow(t, "empty ACK was not handled while the queue was full")
+	}
+}

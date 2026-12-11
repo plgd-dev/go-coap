@@ -571,6 +571,8 @@ func normalizeConnConfig(cfg *Config) {
 		// ProcessNonBlocking checks for free queue capacity before it commits
 		// receive state (OSCORE records, message ID handlers); an unbuffered
 		// queue cannot report that, so keep room for at least one message.
+		// This applies to every UDP and DTLS connection, also to one that
+		// uses only the blocking Process.
 		cfg.ReceivedMessageQueueSize = 1
 	}
 }
@@ -2664,7 +2666,9 @@ func (cc *Conn) Process(cm *coapNet.ControlMessage, datagram []byte) error {
 
 // ProcessNonBlocking processes a datagram without blocking when the received
 // message queue is full. In that case the message is dropped and
-// ErrReceivedMessageQueueFull is returned.
+// ErrReceivedMessageQueueFull is returned. It must not be called concurrently
+// with itself or with Process on the same connection: it checks the queue
+// before it commits receive state, which relies on being its only producer.
 func (cc *Conn) ProcessNonBlocking(cm *coapNet.ControlMessage, datagram []byte) error {
 	return cc.process(cm, datagram, true)
 }
@@ -2703,11 +2707,7 @@ func (cc *Conn) process(cm *coapNet.ControlMessage, datagram []byte, nonBlocking
 		cc.ReleaseMessage(req)
 		return nil
 	}
-	if nonBlocking && cc.receivedMessageQueueFull() {
-		// Drop before OSCORE replay and response state, message ID handlers or
-		// pending message records are updated, so that a retransmission of the
-		// dropped message is processed as new once the queue drains.
-		cc.ReleaseMessage(req)
+	if cc.dropForFullQueue(req, nonBlocking) {
 		return ErrReceivedMessageQueueFull
 	}
 	if cc.processIncomingOSCOREMessage(req, datagram) {
@@ -2746,6 +2746,22 @@ func (cc *Conn) monitorRequest(req *pool.Message) (bool, error) {
 		return false, nil
 	}
 	return true, nil
+}
+
+// dropForFullQueue drops req, if it is processed without blocking and the
+// received message queue is full, and reports whether it did. It drops before
+// OSCORE replay and response state, message ID handlers or pending message
+// records are updated, so that a retransmission of the dropped message is
+// processed as new once the queue drains. An empty message (a ping, an ACK or
+// a Reset) is handled without the queue, so it is never dropped: otherwise a
+// peer would get no answer to its ping and its ACKs of our confirmable
+// messages would be lost.
+func (cc *Conn) dropForFullQueue(req *pool.Message, nonBlocking bool) bool {
+	if !nonBlocking || req.Code() == codes.Empty || !cc.receivedMessageQueueFull() {
+		return false
+	}
+	cc.ReleaseMessage(req)
+	return true
 }
 
 // receivedMessageQueueFull reports whether a non-blocking enqueue would fail.
@@ -2793,22 +2809,28 @@ func (cc *Conn) enqueueIncomingRequest(req *pool.Message, nonBlocking bool) erro
 			markCachedDuplicate(req)
 		}
 	}
+	return cc.pushReceivedMessage(req, nonBlocking)
+}
+
+// pushReceivedMessage queues req for the handlers. Without blocking, it
+// returns ErrReceivedMessageQueueFull when the queue is full. A message that
+// is not queued is released and its pending record removed, so that its
+// retransmission is processed as new.
+func (cc *Conn) pushReceivedMessage(req *pool.Message, nonBlocking bool) error {
 	reqMessageID, sequence := req.MessageID(), req.Sequence()
+	var full bool
 	if nonBlocking {
-		queued, full := cc.receivedMessageReader.TryPush(cc.Context(), req)
-		if queued {
+		var queued bool
+		if queued, full = cc.receivedMessageReader.TryPush(cc.Context(), req); queued {
 			return nil
 		}
-		cc.deletePendingMessage(reqMessageID, sequence)
-		cc.ReleaseMessage(req)
-		if full {
-			return ErrReceivedMessageQueueFull
-		}
+	} else if cc.receivedMessageReader.Push(cc.Context(), req) {
 		return nil
 	}
-	if !cc.receivedMessageReader.Push(cc.Context(), req) {
-		cc.deletePendingMessage(reqMessageID, sequence)
-		cc.ReleaseMessage(req)
+	cc.deletePendingMessage(reqMessageID, sequence)
+	cc.ReleaseMessage(req)
+	if full {
+		return ErrReceivedMessageQueueFull
 	}
 	return nil
 }

@@ -43,10 +43,7 @@ func TestQBlockMissingReportFitsConfiguredMTU(t *testing.T) {
 	}
 	qConfig := qblock.DefaultConfig()
 	qConfig.MaxPayloads = 256
-	config := qGoServerOptions{
-		mtu: mtu, blockwise: qConfig, path: "/mtu/recovery/long-path",
-		receivedMessageQueueSize: 512,
-	}
+	config := qGoServerOptions{mtu: mtu, blockwise: qConfig, path: "/mtu/recovery/long-path"}
 	uri := startQGoServerWithMTU(t, false, blockwise.SZX16, payload,
 		new(qWireCounts), new(atomic.Int32), config)
 	addr := strings.TrimPrefix(uri, "coap://")

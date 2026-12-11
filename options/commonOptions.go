@@ -1128,6 +1128,12 @@ func (o ReceivedMessageQueueSizeOpt) UDPClientApply(cfg *udpClient.Config) {
 }
 
 // WithReceivedMessageQueueSize limit's message queue size for received messages. (default: 16)
+//
+// A UDP or DTLS connection keeps room for at least one message. A UDP server
+// drops a message for a peer whose queue is full instead of waiting, so that
+// it keeps serving the other peers; with Q-Block enabled, it keeps room for
+// twice MAX_PAYLOADS messages (RFC 9177 section 7.2), so a burst of payloads
+// fits.
 func WithReceivedMessageQueueSize(receivedMessageQueueSize int) ReceivedMessageQueueSizeOpt {
 	return ReceivedMessageQueueSizeOpt{receivedMessageQueueSize: receivedMessageQueueSize}
 }

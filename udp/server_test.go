@@ -63,7 +63,7 @@ func TestServerReceiveLoopDoesNotBlockOnFullPeerQueue(t *testing.T) {
 				}
 				<-releaseSlowHandler
 			}
-			require.NoError(t, w.SetResponse(codes.Content, message.TextPlain, nil))
+			assert.NoError(t, w.SetResponse(codes.Content, message.TextPlain, nil))
 		}),
 	)
 	var wg sync.WaitGroup
