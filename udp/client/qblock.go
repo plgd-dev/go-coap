@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"net"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -195,8 +196,21 @@ type qBlockRoute struct {
 	closeErr    error
 	contextDone <-chan struct{}
 	stopContext func() bool
-	messages    chan *pool.Message
-	done        chan struct{}
+	// messages holds the responses not yet received, oldest first, at most
+	// messageLimit of them; both are guarded by mu. messageReady wakes a
+	// receiver.
+	messages     []qBlockQueuedResponse
+	messageLimit int64
+	messageReady chan struct{}
+	done         chan struct{}
+}
+
+// qBlockQueuedResponse is a response queued in a qBlockRoute, with the time it
+// was received, which tells whether its Observe value is still comparable
+// (RFC 7641 §3.4).
+type qBlockQueuedResponse struct {
+	msg      *pool.Message
+	received time.Time
 }
 
 func hasQBlock(msg *pool.Message) bool {
@@ -272,25 +286,44 @@ func (r *qBlockRoute) Receive(ctx context.Context) (*pool.Message, error) {
 		msg.SetContext(ctx)
 		observation.CopyAuthenticatedSequenceNumber(responseContext, msg)
 	}
-	select {
-	case msg := <-r.messages:
-		setReceiveContext(msg)
-		return msg, nil
-	default:
+	for {
+		if msg := r.nextMessage(); msg != nil {
+			setReceiveContext(msg)
+			return msg, nil
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-r.cc.Context().Done():
+			return nil, r.cc.Context().Err()
+		case <-r.done:
+			r.mu.Lock()
+			err := r.closeErr
+			r.mu.Unlock()
+			return nil, err
+		case <-r.messageReady:
+		}
 	}
+}
+
+func (r *qBlockRoute) nextMessage() *pool.Message {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.messages) == 0 {
+		return nil
+	}
+	msg := r.messages[0].msg
+	r.messages = slices.Delete(r.messages, 0, 1)
+	if len(r.messages) > 0 {
+		r.signalMessageLocked()
+	}
+	return msg
+}
+
+func (r *qBlockRoute) signalMessageLocked() {
 	select {
-	case <-ctx.Done():
-		return nil, ctx.Err()
-	case <-r.cc.Context().Done():
-		return nil, r.cc.Context().Err()
-	case <-r.done:
-		r.mu.Lock()
-		err := r.closeErr
-		r.mu.Unlock()
-		return nil, err
-	case msg := <-r.messages:
-		setReceiveContext(msg)
-		return msg, nil
+	case r.messageReady <- struct{}{}:
+	default:
 	}
 }
 
@@ -321,14 +354,10 @@ func (r *qBlockRoute) closeWithError(err error) {
 	clear(r.tokens)
 	r.cc.qActiveRoutes--
 	r.cc.qRoutesMu.Unlock()
-	for {
-		select {
-		case msg := <-r.messages:
-			r.cc.ReleaseMessage(msg)
-		default:
-			return
-		}
+	for _, queued := range r.messages {
+		r.cc.ReleaseMessage(queued.msg)
 	}
+	r.messages = nil
 }
 
 func (cc *Conn) failQBlockRoute(token message.Token, err error) {
@@ -379,7 +408,7 @@ func (cc *Conn) OpenQBlockExchange(ctx context.Context, token message.Token) (bl
 	}
 	route := &qBlockRoute{
 		cc: cc, contextDone: ctx.Done(), tokens: map[string]struct{}{key: {}},
-		messages: make(chan *pool.Message, max(32, 2*cc.qParameters.MaxPayloads)), done: make(chan struct{}),
+		messageLimit: max(32, 2*cc.qParameters.MaxPayloads), messageReady: make(chan struct{}, 1), done: make(chan struct{}),
 	}
 	route.stopContext = context.AfterFunc(ctx, func() { route.closeWithError(ctx.Err()) })
 	cc.qRoutes[key] = route
@@ -398,28 +427,133 @@ func (cc *Conn) routeQBlockResponse(msg *pool.Message) bool {
 		return false
 	}
 	cc.qBlockPeerProgress()
-	route.mu.Lock()
-	defer route.mu.Unlock()
-	if route.closed {
-		return true
+	// The error callback may receive from the route: it is called without
+	// route.mu.
+	if err := route.enqueueCopy(msg); err != nil {
+		cc.errors(err)
 	}
-	copyMsg := cc.AcquireMessage(cc.Context())
+	return true
+}
+
+// enqueueCopy queues a copy of msg unless the route is closed. It returns the
+// error to report, if any, for the caller to report without holding r.mu.
+func (r *qBlockRoute) enqueueCopy(msg *pool.Message) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed {
+		return nil
+	}
+	copyMsg := r.cc.AcquireMessage(r.cc.Context())
 	if err := msg.Clone(copyMsg); err != nil {
-		cc.ReleaseMessage(copyMsg)
-		cc.errors(fmt.Errorf("clone Q-Block response: %w", err))
-		return true
+		r.cc.ReleaseMessage(copyMsg)
+		return fmt.Errorf("clone Q-Block response: %w", err)
 	}
 	observation.CopyAuthenticatedSequenceNumber(msg.Context(), copyMsg)
 	// A piggybacked response to a deregistration is told by it (see
 	// deregistration.IsLateNotification).
 	copyMsg.SetMatchedByMessageID(msg.MatchedByMessageID())
-	select {
-	case route.messages <- copyMsg:
-	default:
-		cc.ReleaseMessage(copyMsg)
-		cc.errors(errors.New("Q-Block response route capacity exhausted"))
+	return r.enqueueLocked(copyMsg)
+}
+
+// enqueueLocked queues a response of the transfer. When the queue is full it
+// gives up the response the transfer needs least: first a notification that a
+// fresher queued one supersedes (RFC 7641 §3.4), then a Q-Block2 payload or a
+// 2.31 (Continue), whose loss the transfer recovers from like a lost datagram
+// (RFC 9177 §4.4 and §7.2), then the freshest notification. A response that
+// is no notification, such as a missing-blocks report (RFC 9177 §5), the final
+// response or any response piggybacked on an ACK, such as the one to a
+// deregistration, is given up only for lack of anything else; a separate
+// payload of such a response counts as a Q-Block2 payload. The responses kept stay in the order they came.
+// It returns an error when it gave up a response, for the caller to report
+// once it has released r.mu.
+func (r *qBlockRoute) enqueueLocked(msg *pool.Message) error {
+	return r.enqueueReceivedLocked(msg, time.Now())
+}
+
+func (r *qBlockRoute) enqueueReceivedLocked(msg *pool.Message, received time.Time) error {
+	r.messages = append(r.messages, qBlockQueuedResponse{msg: msg, received: received})
+	var err error
+	if int64(len(r.messages)) > r.messageLimit {
+		victim := qBlockRouteVictim(r.messages)
+		given := r.messages[victim].msg
+		r.messages = slices.Delete(r.messages, victim, victim+1)
+		r.cc.ReleaseMessage(given)
+		err = errors.New("Q-Block response route capacity exhausted")
 	}
-	return true
+	if len(r.messages) > 0 {
+		r.signalMessageLocked()
+	}
+	return err
+}
+
+// isQBlockRouteNotification tells a notification from a response to the
+// deregistration, which may carry Observe too (see deregistration.IsLateNotification).
+func isQBlockRouteNotification(msg *pool.Message) bool {
+	return msg.HasOption(message.Observe) && !msg.MatchedByMessageID()
+}
+
+// qBlockRouteVictim returns the index of the response to give up: the stalest
+// superseded notification, or else the newest of the least needed responses.
+func qBlockRouteVictim(queued []qBlockQueuedResponse) int {
+	freshest := -1
+	for i, q := range queued {
+		if isQBlockRouteNotification(q.msg) && (freshest < 0 || qBlockNotificationFresher(q, queued[freshest])) {
+			freshest = i
+		}
+	}
+	keep := func(q qBlockQueuedResponse) int {
+		msg := q.msg
+		switch {
+		case isQBlockRouteNotification(msg) && qBlockNotificationFresher(queued[freshest], q):
+			return 0
+		case isQBlockRouteNotification(msg):
+			return 2
+		case msg.MatchedByMessageID():
+			// A response piggybacked on the ACK of a request of this
+			// exchange, such as the first payload of the response to a
+			// deregistration. At most NSTART of them are queued.
+			return 3
+		case msg.HasOption(message.QBlock2), msg.Code() == codes.Continue:
+			return 1
+		default:
+			return 3
+		}
+	}
+	victim := len(queued) - 1
+	victimKeep := keep(queued[victim])
+	for i := len(queued) - 2; i >= 0; i-- {
+		switch k := keep(queued[i]); {
+		case k < victimKeep:
+			victim, victimKeep = i, k
+		case k == 0 && victimKeep == 0 && !qBlockNotificationFresher(queued[i], queued[victim]):
+			victim = i
+		}
+	}
+	return victim
+}
+
+// qBlockNotificationFresher reports whether notification a is fresher than b:
+// by the authenticated sequence when both carry one, otherwise as RFC 7641
+// §3.4 orders them: a notification received more than 128 seconds after the
+// other is fresher, else the Observe value decides in serial arithmetic.
+func qBlockNotificationFresher(a, b qBlockQueuedResponse) bool {
+	sa, aok := observation.AuthenticatedSequenceNumber(a.msg.Context())
+	sb, bok := observation.AuthenticatedSequenceNumber(b.msg.Context())
+	if aok && bok {
+		return sa > sb
+	}
+	switch {
+	case a.received.Sub(b.received) > observation.ObservationSequenceTimeout:
+		return true
+	case b.received.Sub(a.received) > observation.ObservationSequenceTimeout:
+		return false
+	}
+	va, errA := a.msg.Observe()
+	vb, errB := b.msg.Observe()
+	if errA != nil || errB != nil {
+		return false
+	}
+	return (va > vb && va-vb < 1<<23) || (va < vb && vb-va > 1<<23)
 }
 
 // CancelObservation releases any partial notification and its recovery aliases.
