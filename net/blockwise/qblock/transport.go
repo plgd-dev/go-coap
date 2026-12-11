@@ -20,7 +20,10 @@ type Exchange interface {
 	Send(*pool.Message) error
 	// Receive returns the next response or an error: exactly one of them is
 	// not nil. A response of nil without an error is taken for a closed
-	// exchange (net.ErrClosed).
+	// exchange (net.ErrClosed). After the exchange is closed, Receive
+	// returns an error. Close of an open exchange of a UDP connection makes
+	// it context.Canceled; an exchange already closed by its context or by
+	// a failure keeps that error.
 	Receive(context.Context) (*pool.Message, error)
 	Close()
 }

@@ -374,7 +374,7 @@ func (s *q2BodyReceiver[C]) recover(receiveErr error) error {
 		return ErrQBlockIncomplete
 	}
 	if s.retries >= s.b.config.NonMaxRetransmit {
-		return fmt.Errorf("Q-Block2 recovery exhausted: %w", receiveErr)
+		return fmt.Errorf("Q-Block2 recovery: %w: %w", ErrQBlockRecoveryExhausted, receiveErr)
 	}
 	s.retries++
 	if s.assembly == nil {
