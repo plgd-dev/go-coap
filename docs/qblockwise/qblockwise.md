@@ -156,11 +156,20 @@ the initial response and subsequent notifications use Q-Block2. The registration
 token is preserved across the FETCH upload. Original notification payloads carry
 Observe; recovery traffic does not re-register.
 To let a Reset to a Q-Block2 notification cancel the observation (RFC 7641
-section 4.5), the server records the message ID of each notification payload
-for EXCHANGE_LIFETIME. These records are bounded to 4,096 per connection and
-262,144 per process, apart from the Q-Block exchange tokens. When no record can
-be kept, the notification is still sent, and a Reset to it does not cancel the
-Q-Block observation; the client can still deregister with Observe 1.
+section 4.5), the server records the message ID of each notification payload.
+The record of a confirmable payload lives as long as its exchange and is always
+kept: a Reset to a confirmable notification MUST remove the observer, so a
+confirmable notification that cannot be recorded (more than 4,096 in flight on
+a connection) is not sent. The records of non-confirmable payloads expire after
+EXCHANGE_LIFETIME and are bounded to 4,096 per connection and 262,144 per
+process, apart from the Q-Block exchange tokens; when a body with a new Observe
+value is sent, the records of the earlier bodies on that token are dropped.
+When no record can be kept for a non-confirmable payload, it is still sent, and
+a Reset to it does not cancel the Q-Block observation: RFC 7641 section 4.5
+lets a server treat such a Reset as lost. The client can still deregister with
+Observe 1. Applications that want cancellation to be prompt should send some
+notifications as confirmable, at least one every 24 hours (RFC 7641 section
+4.5).
 
 Block2 response transfers are scoped by the authenticated OSCORE identity, so
 requests from different identities can safely share an endpoint and token.

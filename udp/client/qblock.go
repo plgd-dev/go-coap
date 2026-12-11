@@ -1269,8 +1269,7 @@ type qBlockJob struct {
 
 func (cc *Conn) closeQBlocks() {
 	cc.qRoutesMu.Lock()
-	qBlockRetainedNotificationMIDs.Add(-int64(len(cc.qNotificationMIDs)))
-	cc.qNotificationMIDs = nil
+	cc.qNotifications.clear()
 	routes := make(map[*qBlockRoute]struct{}, cc.qActiveRoutes)
 	for _, route := range cc.qRoutes {
 		routes[route] = struct{}{}
@@ -1284,84 +1283,6 @@ func (cc *Conn) closeQBlocks() {
 	cc.qJobsMu.Unlock()
 	if cc.blockWise != nil {
 		cc.blockWise.CloseQBlockTransfers()
-	}
-}
-
-type qNotificationMID struct {
-	token   message.Token
-	expires time.Time
-}
-
-// rememberQNotification records the message ID of an outgoing Q-Block2
-// notification, so that a Reset to it cancels the Q-Block observation
-// (RFC 7641 section 4.5, RFC 9177 section 4.4). The record is best effort: a
-// connection keeps at most 4096 of them and the process at most
-// qBlockMetadataLimit, separately from the Q-Block exchange tokens, and each
-// expires after EXCHANGE_LIFETIME (RFC 7252 section 4.8.2). When no record can
-// be kept the notification is still sent, rather than failing the
-// notification of every observer once one peer has used the budget; a Reset to
-// such a notification then does not cancel the Q-Block observation, but the
-// client can still deregister with Observe 1 (RFC 7641 section 3.6).
-func (cc *Conn) rememberQNotification(msg *pool.Message) error {
-	if !cc.qBlockAllowed() {
-		return nil
-	}
-	cc.qRoutesMu.Lock()
-	defer cc.qRoutesMu.Unlock()
-	if err := cc.Context().Err(); err != nil {
-		return err
-	}
-	mid := msg.MessageID()
-	if _, exists := cc.qNotificationMIDs[mid]; exists {
-		delete(cc.qNotificationMIDs, mid)
-		qBlockRetainedNotificationMIDs.Add(-1)
-	}
-	if !msg.HasOption(message.Observe) || !msg.HasOption(message.QBlock2) ||
-		msg.Code() < codes.Created || msg.Type() == message.Acknowledgement {
-		return nil
-	}
-	now := time.Now()
-	cc.sweepQNotificationMIDs(now)
-	if len(cc.qNotificationMIDs) >= 4096 || !reserveQBlockMetadata(&qBlockRetainedNotificationMIDs) {
-		return nil
-	}
-	if cc.qNotificationMIDs == nil {
-		cc.qNotificationMIDs = make(map[int32]qNotificationMID)
-	}
-	cc.qNotificationMIDs[mid] = qNotificationMID{token: append(message.Token(nil), msg.Token()...), expires: now.Add(ExchangeLifetime)}
-	return nil
-}
-
-// sweepQNotificationMIDs drops expired notification records. It scans the
-// records at most once a minute, so a busy connection does not scan them for
-// every notification. It requires qRoutesMu to be held.
-func (cc *Conn) sweepQNotificationMIDs(now time.Time) {
-	if now.Before(cc.qNotificationSweep) {
-		return
-	}
-	cc.qNotificationSweep = now.Add(time.Minute)
-	for mid, entry := range cc.qNotificationMIDs {
-		if !entry.expires.After(now) {
-			delete(cc.qNotificationMIDs, mid)
-			qBlockRetainedNotificationMIDs.Add(-1)
-		}
-	}
-	if len(cc.qNotificationMIDs) == 0 {
-		cc.qNotificationMIDs = nil
-	}
-}
-
-func (cc *Conn) forgetQNotificationToken(token message.Token) {
-	cc.qRoutesMu.Lock()
-	defer cc.qRoutesMu.Unlock()
-	for mid, entry := range cc.qNotificationMIDs {
-		if string(entry.token) == string(token) {
-			delete(cc.qNotificationMIDs, mid)
-			qBlockRetainedNotificationMIDs.Add(-1)
-		}
-	}
-	if len(cc.qNotificationMIDs) == 0 {
-		cc.qNotificationMIDs = nil
 	}
 }
 
@@ -1384,23 +1305,6 @@ func (cc *Conn) checkQObservationCancellation(msg *pool.Message) {
 		}
 	}
 	cc.forgetQNotificationToken(msg.Token())
-}
-
-func (cc *Conn) handleQNotificationAcknowledgement(msg *pool.Message) {
-	if msg.Type() != message.Reset && msg.Type() != message.Acknowledgement {
-		return
-	}
-	cc.qRoutesMu.Lock()
-	entry, exists := cc.qNotificationMIDs[msg.MessageID()]
-	if exists {
-		delete(cc.qNotificationMIDs, msg.MessageID())
-		qBlockRetainedNotificationMIDs.Add(-1)
-	}
-	cc.qRoutesMu.Unlock()
-	if exists && entry.expires.After(time.Now()) && msg.Type() == message.Reset && cc.blockWise != nil {
-		cc.blockWise.CancelQBlockObservation(entry.token, cc.RemoteAddr())
-		cc.forgetQNotificationToken(entry.token)
-	}
 }
 
 // ScheduleQBlock adds or replaces a bounded per-body deadline. One worker and
