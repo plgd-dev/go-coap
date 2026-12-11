@@ -224,10 +224,10 @@ retained, `WriteMessage` returns `qblock.ErrQBlockTooLarge` and the observation
 stays registered, but the client may not have its current state (RFC 7641
 section 1.3 aims at eventual consistency). The application should soon send
 a notification with the current state again, or end the observation with a
-non-2.xx notification, which carries no Observe option (RFC 7641 section 3.2). A notification overtaken by a
-newer one returns `qblock.ErrQBlockNotificationSuperseded`. Q transfer state
-uses its own recovery/retention lifetime, not the legacy `WithBlockwise`
-timeout.
+non-2.xx notification, which carries no Observe option (RFC 7641 section
+3.2). A notification overtaken by a newer one returns
+`qblock.ErrQBlockNotificationSuperseded`. Q transfer state uses its own
+recovery/retention lifetime, not the legacy `WithBlockwise` timeout.
 `options.WithBlockwiseMaxReceiveBodySize` lowers the Q-Block1 body limit as
 well as the classic Block1 limit; a nonpositive value keeps the 16 MiB Q-Block1
 default, and a value above the 32 MiB retained-body budget cannot admit a

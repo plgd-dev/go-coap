@@ -302,3 +302,26 @@ func TestQBlockReregistrationAdoptsResponseSlotOnce(t *testing.T) {
 	require.Equal(t, transfersBefore, qRetainedTransfers.Load())
 	qTestRequireBudgets(t, engine, bytesBefore, transfersBefore)
 }
+
+func TestQBlockNotificationAfterOldBodyExpiredSupersedesCopy(t *testing.T) {
+	bytesBefore, transfersBefore := qRetainedBytes.Load(), qRetainedTransfers.Load()
+	engine, generation, _ := qTestNotificationEngine(t)
+	unfill := qTestFillBytes(engine, 0)
+	handled, err := engine.WriteNotification(qTestNotificationReading(10, func() {
+		engine.CheckExpirations(time.Now().Add(time.Hour))
+		require.Empty(t, engine.q2Senders)
+		sequence := uint32(3)
+		concurrentHandled, concurrentErr := engine.WriteNotification(qTestNotification(&sequence, 10), nil)
+		require.True(t, concurrentHandled)
+		require.ErrorIs(t, concurrentErr, ErrQBlockTooLarge)
+	}), nil)
+	unfill()
+	require.True(t, handled)
+	require.ErrorIs(t, err, ErrQBlockNotificationSuperseded,
+		"an older copy must not take the place of an expired body after a newer notification was refused")
+	require.Nil(t, engine.q2Senders[generation.key])
+	require.Empty(t, engine.q2Loans)
+	require.Equal(t, bytesBefore, qRetainedBytes.Load())
+	require.Equal(t, transfersBefore+1, qRetainedTransfers.Load())
+	qTestRequireBudgets(t, engine, bytesBefore, transfersBefore)
+}

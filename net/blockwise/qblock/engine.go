@@ -74,6 +74,10 @@ type Engine[C Client] struct {
 	// CON payload in all transfers.
 	q2AsyncRecoveryWaiters int
 	q2Closed               bool
+	// q2Loans holds, by key, the retained body whose byte quota a replacement
+	// notification borrows while it copies its body, even after that body
+	// was retired. It has an entry only while such a copy runs.
+	q2Loans map[string]*q2SendTransfer
 }
 
 // New creates an engine. reportError must be non-nil when using server request
