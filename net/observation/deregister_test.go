@@ -99,7 +99,7 @@ func TestNewObservationDeregistersWhenRequestContextEnds(t *testing.T) {
 	require.Nil(t, o)
 	requireDeregistered(t, sent)
 	require.Eventually(t, func() bool {
-		_, ok := handler.GetObservation(message.Token("observe").Hash())
+		_, ok := handler.observations.Load(message.Token("observe").Hash())
 		return !ok
 	}, time.Second*5, time.Millisecond*10)
 }
@@ -124,9 +124,14 @@ func TestNewObservationKeepsTheTokenUntilDeregistered(t *testing.T) {
 	// take its response, or be ended by it at the server.
 	_, err = handler.NewObservation(newObserveRequest(context.Background(), t), func(*pool.Message) {})
 	require.ErrorIs(t, err, pkgErrors.ErrKeyAlreadyExists)
+	// The reserved token belongs to no active observation.
+	_, ok := handler.GetObservation(message.Token("observe").Hash())
+	require.False(t, ok)
+	_, ok = handler.GetObservationRequest(message.Token("observe"))
+	require.False(t, ok)
 	close(release)
 	require.Eventually(t, func() bool {
-		_, ok := handler.GetObservation(message.Token("observe").Hash())
+		_, ok := handler.observations.Load(message.Token("observe").Hash())
 		return !ok
 	}, time.Second*5, time.Millisecond*10)
 }
@@ -209,20 +214,28 @@ func refuseRegistration(handler *Handler[*deregisterClient]) {
 }
 
 func TestNewObservationDoesNotDeregisterRefusalRacingCancellation(t *testing.T) {
-	// The refusal and the end of the request context are both ready when the
-	// wait for the first response starts, so either can end it.
+	// The refusal is delivered, and its callback ends the request context
+	// before the refused observation is cleaned up: both are ready when
+	// NewObservation picks, and the observation is still active.
 	sents := make([]<-chan deregisterRequest, 0, 32)
 	for range cap(sents) {
 		cc := &deregisterClient{ctx: context.Background()}
 		handler, sent := newDeregisterHandler(cc)
 		sents = append(sents, sent)
 		ctx, cancel := context.WithCancel(context.Background())
+		canceled := make(chan struct{})
+		returned := make(chan struct{})
 		cc.onWrite = func() {
-			refuseRegistration(handler)
-			cancel()
+			go refuseRegistration(handler)
+			<-canceled
 		}
 
-		o, err := handler.NewObservation(newObserveRequest(ctx, t), func(*pool.Message) {})
+		o, err := handler.NewObservation(newObserveRequest(ctx, t), func(*pool.Message) {
+			cancel()
+			close(canceled)
+			<-returned
+		})
+		close(returned)
 		require.Error(t, err)
 		require.Nil(t, o)
 		cancel()

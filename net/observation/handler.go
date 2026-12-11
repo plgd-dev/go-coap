@@ -314,8 +314,15 @@ func waitForInitialResponse(requestContext, connectionContext context.Context, r
 	}
 }
 
+// GetObservation returns the active observation with key. An observation that
+// has ended is not returned, also while its token stays reserved for its
+// deregistration.
 func (h *Handler[C]) GetObservation(key uint64) (*Observation[C], bool) {
-	return h.observations.Load(key)
+	o, ok := h.observations.Load(key)
+	if !ok || !o.active.Load() {
+		return nil, false
+	}
+	return o, true
 }
 
 // ForgetObservation removes a local observation without sending a cancellation request.
