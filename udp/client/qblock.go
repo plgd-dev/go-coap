@@ -427,23 +427,32 @@ func (cc *Conn) routeQBlockResponse(msg *pool.Message) bool {
 		return false
 	}
 	cc.qBlockPeerProgress()
-	route.mu.Lock()
-	defer route.mu.Unlock()
-	if route.closed {
-		return true
+	// The error callback may receive from the route: it is called without
+	// route.mu.
+	if err := route.enqueueCopy(msg); err != nil {
+		cc.errors(err)
 	}
-	copyMsg := cc.AcquireMessage(cc.Context())
+	return true
+}
+
+// enqueueCopy queues a copy of msg unless the route is closed. It returns the
+// error to report, if any, for the caller to report without holding r.mu.
+func (r *qBlockRoute) enqueueCopy(msg *pool.Message) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed {
+		return nil
+	}
+	copyMsg := r.cc.AcquireMessage(r.cc.Context())
 	if err := msg.Clone(copyMsg); err != nil {
-		cc.ReleaseMessage(copyMsg)
-		cc.errors(fmt.Errorf("clone Q-Block response: %w", err))
-		return true
+		r.cc.ReleaseMessage(copyMsg)
+		return fmt.Errorf("clone Q-Block response: %w", err)
 	}
 	observation.CopyAuthenticatedSequenceNumber(msg.Context(), copyMsg)
 	// A piggybacked response to a deregistration is told by it (see
 	// deregistration.IsLateNotification).
 	copyMsg.SetMatchedByMessageID(msg.MatchedByMessageID())
-	route.enqueueLocked(copyMsg)
-	return true
+	return r.enqueueLocked(copyMsg)
 }
 
 // enqueueLocked queues a response of the transfer. When the queue is full it
@@ -455,21 +464,26 @@ func (cc *Conn) routeQBlockResponse(msg *pool.Message) bool {
 // response or any response piggybacked on an ACK, such as the one to a
 // deregistration, is given up only for lack of anything else; a separate
 // payload of such a response counts as a Q-Block2 payload. The responses kept stay in the order they came.
-func (r *qBlockRoute) enqueueLocked(msg *pool.Message) {
-	r.enqueueReceivedLocked(msg, time.Now())
+// It returns an error when it gave up a response, for the caller to report
+// once it has released r.mu.
+func (r *qBlockRoute) enqueueLocked(msg *pool.Message) error {
+	return r.enqueueReceivedLocked(msg, time.Now())
 }
 
-func (r *qBlockRoute) enqueueReceivedLocked(msg *pool.Message, received time.Time) {
+func (r *qBlockRoute) enqueueReceivedLocked(msg *pool.Message, received time.Time) error {
 	r.messages = append(r.messages, qBlockQueuedResponse{msg: msg, received: received})
+	var err error
 	if int64(len(r.messages)) > r.messageLimit {
 		victim := qBlockRouteVictim(r.messages)
-		r.cc.ReleaseMessage(r.messages[victim].msg)
-		r.cc.errors(errors.New("Q-Block response route capacity exhausted"))
+		given := r.messages[victim].msg
 		r.messages = slices.Delete(r.messages, victim, victim+1)
+		r.cc.ReleaseMessage(given)
+		err = errors.New("Q-Block response route capacity exhausted")
 	}
 	if len(r.messages) > 0 {
 		r.signalMessageLocked()
 	}
+	return err
 }
 
 // isQBlockRouteNotification tells a notification from a response to the

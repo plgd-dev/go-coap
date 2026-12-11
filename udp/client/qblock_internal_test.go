@@ -133,6 +133,13 @@ func newOverflowRoute(capacity int) (*qBlockRoute, *int) {
 	return &qBlockRoute{cc: cc, messageLimit: int64(capacity), messageReady: make(chan struct{}, 1)}, &reported
 }
 
+// reportOverflow reports err as routeQBlockResponse does.
+func reportOverflow(route *qBlockRoute, err error) {
+	if err != nil {
+		route.cc.errors(err)
+	}
+}
+
 func overflowNotification(observe uint32) *pool.Message {
 	msg := pool.NewMessage(context.Background())
 	msg.SetCode(codes.Content)
@@ -155,13 +162,13 @@ func TestQBlockRouteOverflowOrdersNotificationsAfterObserveTimeout(t *testing.T)
 	// another is fresher, whatever its Observe value.
 	route, reported := newOverflowRoute(2)
 	received := time.Now()
-	route.enqueueReceivedLocked(overflowNotification(5), received)
+	reportOverflow(route, route.enqueueReceivedLocked(overflowNotification(5), received))
 	received = received.Add(observation.ObservationSequenceTimeout + time.Second)
-	route.enqueueReceivedLocked(overflowNotification(3), received)
+	reportOverflow(route, route.enqueueReceivedLocked(overflowNotification(3), received))
 	payload := pool.NewMessage(context.Background())
 	payload.SetCode(codes.Content)
 	payload.SetOptionUint32(message.QBlock2, 1<<4|1<<3|6)
-	route.enqueueReceivedLocked(payload, received.Add(time.Second))
+	reportOverflow(route, route.enqueueReceivedLocked(payload, received.Add(time.Second)))
 	require.Equal(t, 1, *reported)
 	var got []string
 	for msg := route.nextMessage(); msg != nil; msg = route.nextMessage() {
@@ -229,10 +236,10 @@ func TestQBlockRouteOverflowGivesUpTheLeastNeededResponse(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			route, reported := newOverflowRoute(tt.capacity)
 			for _, msg := range tt.queued {
-				route.enqueueLocked(msg)
+				reportOverflow(route, route.enqueueLocked(msg))
 			}
 			require.Zero(t, *reported)
-			route.enqueueLocked(tt.incoming)
+			reportOverflow(route, route.enqueueLocked(tt.incoming))
 			require.Equal(t, 1, *reported)
 			var got []string
 			for msg := route.nextMessage(); msg != nil; msg = route.nextMessage() {
@@ -242,6 +249,48 @@ func TestQBlockRouteOverflowGivesUpTheLeastNeededResponse(t *testing.T) {
 			require.Equal(t, tt.want, got)
 		})
 	}
+}
+
+func TestQBlockRouteOverflowReportsWithoutHoldingTheRoute(t *testing.T) {
+	cc := newQRouteContextConn(t)
+	exchange, err := cc.OpenQBlockExchange(context.Background(), []byte("overflow"))
+	require.NoError(t, err)
+	defer exchange.Close()
+	route, ok := exchange.(*qBlockRoute)
+	require.True(t, ok)
+	route.messageLimit = 1
+	// The error callback receives from the route it is reported for.
+	var drained []string
+	var receiveErr error
+	cc.errors = func(error) {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		msg, err := exchange.Receive(ctx)
+		if err != nil {
+			receiveErr = err
+			return
+		}
+		drained = append(drained, overflowLabel(msg))
+		cc.ReleaseMessage(msg)
+	}
+	routed := make(chan bool, 2)
+	go func() {
+		for i := range 2 {
+			msg := overflowNotification(uint32(i + 1))
+			msg.SetToken([]byte("overflow"))
+			routed <- cc.routeQBlockResponse(msg)
+		}
+	}()
+	for range 2 {
+		select {
+		case ok := <-routed:
+			require.True(t, ok)
+		case <-time.After(5 * time.Second):
+			t.Fatal("the overflow report deadlocked on the route")
+		}
+	}
+	require.NoError(t, receiveErr)
+	require.Equal(t, []string{"observe=2"}, drained)
 }
 
 func TestQBlockRouteOverflowWithAConcurrentReceiver(t *testing.T) {
@@ -509,7 +558,7 @@ func TestQBlockObservationRetainsTokenAcrossBodies(t *testing.T) {
 		nextNotification := cc.AcquireMessage(context.Background())
 		nextNotification.SetToken(token)
 		route.mu.Lock()
-		route.enqueueLocked(nextNotification)
+		require.NoError(t, route.enqueueLocked(nextNotification))
 		route.mu.Unlock()
 		route.retireAliases(token)
 		require.Len(t, cc.qRoutes, 1)
