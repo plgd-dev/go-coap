@@ -70,7 +70,10 @@ type Engine[C Client] struct {
 	qObservations         map[string]*qObservation
 	qCanceledObservations map[string]time.Time
 	q2SendBytes           int64
-	q2Closed              bool
+	// q2AsyncRecoveryWaiters counts the recovery jobs parked behind a pending
+	// CON payload in all transfers.
+	q2AsyncRecoveryWaiters int
+	q2Closed               bool
 }
 
 // New creates an engine. reportError must be non-nil when using server request
@@ -128,6 +131,8 @@ func (b *Engine[C]) CheckExpirations(now time.Time) {
 	for key, transfer := range b.q2Senders {
 		if !transfer.expires.After(now) {
 			delete(b.q2Senders, key)
+			b.cancelQ2PendingSendsLocked(transfer)
+			b.cancelQ2JobLocked(key)
 			b.q2SendBytes -= transfer.size
 			b.qReleaseBytes(transfer.size)
 			b.qReleaseTransfer()

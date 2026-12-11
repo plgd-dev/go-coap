@@ -56,11 +56,16 @@ func (c *qTestTransport) OpenQBlockExchange(context.Context, message.Token) (Exc
 }
 
 func (c *qTestTransport) ScheduleQBlock(key string, deadline time.Time, run func() error) error {
+	_, err := c.ScheduleQBlockKept(key, deadline, run)
+	return err
+}
+
+func (c *qTestTransport) ScheduleQBlockKept(key string, deadline time.Time, run func() error) (bool, error) {
 	if old, ok := c.jobs[key]; ok && old.deadline.Before(deadline) {
-		return nil
+		return true, nil
 	}
 	c.jobs[key] = qBlockTestJob{deadline, run}
-	return nil
+	return false, nil
 }
 func (c *qTestTransport) CancelQBlock(key string) { delete(c.jobs, key) }
 func (c *qTestTransport) DelayQBlock(key string, deadline time.Time) {

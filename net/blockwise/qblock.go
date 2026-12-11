@@ -55,6 +55,8 @@ var (
 	ErrQBlockNeedsBlockwise    = qblock.ErrQBlockNeedsBlockwise
 	ErrQBlockDisabled          = qblock.ErrQBlockDisabled
 	ErrQBlockUnsupported       = qblock.ErrQBlockUnsupported
+	// ErrQBlockNotificationSuperseded wraps context.Canceled.
+	ErrQBlockNotificationSuperseded = qblock.ErrQBlockNotificationSuperseded
 )
 
 // ValidateQBlockwiseConfig checks Q mode and blockwise support.

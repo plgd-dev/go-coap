@@ -2,6 +2,7 @@ package qblock
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -65,6 +66,11 @@ var (
 	ErrQBlockNeedsBlockwise    = errors.New("Q-Block requires blockwise to be enabled")
 	ErrQBlockDisabled          = errors.New("Q-Block is disabled by policy")
 	ErrQBlockUnsupported       = errors.New("peer does not support Q-Block")
+	// ErrQBlockNotificationSuperseded is returned when a newer notification of
+	// the same observation replaced a notification before its first CON
+	// payload was acknowledged (RFC 7641 Section 4.5.2). It wraps
+	// context.Canceled.
+	ErrQBlockNotificationSuperseded = fmt.Errorf("Q-Block notification superseded by a newer one: %w", context.Canceled)
 )
 
 // Assembly stores out-of-order datagram blocks without allocating the

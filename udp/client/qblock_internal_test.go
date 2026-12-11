@@ -761,6 +761,22 @@ func TestQBlockRequestBudgetIncludesOSCOREIDContext(t *testing.T) {
 	require.Equal(t, shortResponseSZX, longResponseSZX, "response sizing must not include request ID Context")
 }
 
+func TestQBlockScheduleReportsKeptJob(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	cc := &Conn{session: qContextSession{ctx: ctx}}
+	noop := func() error { return nil }
+	kept, err := cc.ScheduleQBlockKept("job", time.Now().Add(time.Hour), noop)
+	require.NoError(t, err)
+	require.False(t, kept)
+	kept, err = cc.ScheduleQBlockKept("job", time.Now().Add(2*time.Hour), noop)
+	require.NoError(t, err)
+	require.True(t, kept, "an earlier job with the same key is kept")
+	kept, err = cc.ScheduleQBlockKept("job", time.Now().Add(time.Minute), noop)
+	require.NoError(t, err)
+	require.False(t, kept, "a later job is replaced by an earlier deadline")
+}
+
 func TestQBlockConnectionDeadlineCapacityAndClose(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

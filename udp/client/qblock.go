@@ -1326,10 +1326,18 @@ func (cc *Conn) handleQNotificationAcknowledgement(msg *pool.Message) {
 // ScheduleQBlock adds or replaces a bounded per-body deadline. One worker and
 // one timer serve the connection, irrespective of the number of blocks.
 func (cc *Conn) ScheduleQBlock(key string, deadline time.Time, run func() error) error {
+	_, err := cc.ScheduleQBlockKept(key, deadline, run)
+	return err
+}
+
+// ScheduleQBlockKept is ScheduleQBlock that also reports whether an earlier
+// job with the same key was kept, in which case run is never called. It is
+// meant for the Q-Block engine (see qblock.Transport), not as a general API.
+func (cc *Conn) ScheduleQBlockKept(key string, deadline time.Time, run func() error) (bool, error) {
 	cc.qJobsMu.Lock()
 	defer cc.qJobsMu.Unlock()
 	if cc.Context().Err() != nil {
-		return cc.Context().Err()
+		return false, cc.Context().Err()
 	}
 	if cc.qJobs == nil {
 		cc.qJobs = make(map[string]qBlockJob)
@@ -1337,17 +1345,17 @@ func (cc *Conn) ScheduleQBlock(key string, deadline time.Time, run func() error)
 		go cc.runQBlockJobs()
 	}
 	if _, exists := cc.qJobs[key]; !exists && len(cc.qJobs) >= 128 {
-		return blockwise.ErrQBlockScheduleFull
+		return false, blockwise.ErrQBlockScheduleFull
 	}
 	if previous, exists := cc.qJobs[key]; exists && previous.deadline.Before(deadline) {
-		return nil
+		return true, nil
 	}
 	cc.qJobs[key] = qBlockJob{deadline: deadline, run: run}
 	select {
 	case cc.qJobsWake <- struct{}{}:
 	default:
 	}
-	return nil
+	return false, nil
 }
 
 // CancelQBlock removes a pending body deadline.

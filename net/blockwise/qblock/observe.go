@@ -40,6 +40,7 @@ func (b *Engine[C]) CancelQBlockObservation(token message.Token, remote net.Addr
 		b.qReleaseTransfer()
 		if transfer := b.q2Senders[observation.key]; transfer != nil {
 			delete(b.q2Senders, observation.key)
+			b.cancelQ2PendingSendsLocked(transfer)
 			b.q2SendBytes -= transfer.size
 			b.qReleaseBytes(transfer.size)
 			b.qReleaseTransfer()
@@ -85,6 +86,7 @@ func (b *Engine[C]) registerQObservation(r *pool.Message, remote net.Addr, szx S
 		}
 		if transfer := b.q2Senders[previous.key]; transfer != nil {
 			delete(b.q2Senders, previous.key)
+			b.cancelQ2PendingSendsLocked(transfer)
 			b.q2SendBytes -= transfer.size
 			b.qReleaseBytes(transfer.size)
 			b.qReleaseTransfer()
@@ -102,6 +104,8 @@ func (b *Engine[C]) registerQObservation(r *pool.Message, remote net.Addr, szx S
 
 // WriteNotification sends a registered Q notification and reports whether it
 // handled the message. A false result leaves non-Q notifications to the caller.
+// When a newer notification replaces this one before its first CON payload is
+// acknowledged, it returns ErrQBlockNotificationSuperseded.
 func (b *Engine[C]) WriteNotification(response *pool.Message, remote net.Addr) (bool, error) {
 	generation, handled, err := b.registeredQNotification(response, remote)
 	if !handled {
@@ -124,25 +128,82 @@ func (b *Engine[C]) WriteNotification(response *pool.Message, remote net.Addr) (
 	if err != nil {
 		return true, err
 	}
+	return true, b.sendQ2Notification(response, transport, key, szx, mode, transfer)
+}
+
+// sendQ2Notification sends the first payload of the cached notification
+// transfer and schedules the rest of its body.
+func (b *Engine[C]) sendQ2Notification(response *pool.Message, transport Transport, key string, szx SZX,
+	mode message.Type, transfer *q2SendTransfer,
+) error {
 	count := max(int64(1), (transfer.size+szx.Size()-1)/szx.Size())
 	first, err := b.buildQBlock2ResponseFrom(response.Context(), key, response.Token(), szx, 0, transfer)
-	if errors.Is(err, errQBlock2ResponseNotFound) {
-		return true, nil
-	}
 	if err != nil {
-		return true, err
+		b.endQ2FirstNotificationSend(key, transfer, mode, nil)
+		if errors.Is(err, errQBlock2ResponseNotFound) {
+			return b.q2NotificationSupersededError(transfer, nil)
+		}
+		return err
 	}
 	first.SetType(mode)
-	err = transport.SendQBlock(first)
+	err = b.sendQ2FirstNotificationPayload(transport, key, transfer, first)
 	b.cc.ReleaseMessage(first)
+	b.endQ2FirstNotificationSend(key, transfer, mode, err)
+	if errors.Is(err, context.Canceled) {
+		err = b.q2NotificationSupersededError(transfer, err)
+	}
 	if err != nil || count == 1 {
-		return true, err
+		return err
 	}
 	nums, deadline := b.firstNotificationSet(key, mode, count)
-	return true, b.scheduleQ2Set(response.Context(), &q2SetJob[C]{
+	return b.scheduleQ2Set(response.Context(), &q2SetJob[C]{
 		transport: transport, key: key, token: response.Token(), szx: szx, mode: mode,
 		nums: nums, count: count, wholeBody: true, generation: transfer,
 	}, deadline)
+}
+
+// sendQ2FirstNotificationPayload sends the first payload of a notification.
+// A CON payload returns once acknowledged; a newer notification that replaces
+// the transfer, or a canceled observation, cancels it, so that it stops
+// retransmitting (RFC 7641 Section 4.5.2).
+func (b *Engine[C]) sendQ2FirstNotificationPayload(transport Transport, key string, transfer *q2SendTransfer,
+	first *pool.Message,
+) error {
+	if first.Type() != message.Confirmable {
+		return transport.SendQBlock(first)
+	}
+	parent := first.Context()
+	if parent == nil {
+		parent = context.Background()
+	}
+	sendCtx, cancelSend := context.WithCancel(parent)
+	defer cancelSend()
+	if !b.bindQ2PendingSend(key, transfer, cancelSend) {
+		return context.Canceled
+	}
+	first.SetContext(sendCtx)
+	return transport.SendQBlock(first)
+}
+
+// q2NotificationSupersededError returns ErrQBlockNotificationSuperseded when a
+// newer notification replaced transfer, and err otherwise.
+func (b *Engine[C]) q2NotificationSupersededError(transfer *q2SendTransfer, err error) error {
+	b.q2SendMu.Lock()
+	defer b.q2SendMu.Unlock()
+	if transfer.replaced {
+		return ErrQBlockNotificationSuperseded
+	}
+	return err
+}
+
+// endQ2FirstNotificationSend ends the claim on the single pending CON payload
+// that cacheQBlock2Notification took for the first payload of a notification.
+// Transport.SendQBlock of a CON payload returns after its ACK, so the claim is
+// held until then.
+func (b *Engine[C]) endQ2FirstNotificationSend(key string, transfer *q2SendTransfer, mode message.Type, sendErr error) {
+	if mode == message.Confirmable {
+		b.endQ2AsyncSend(key, transfer, sendErr)
+	}
 }
 
 func (b *Engine[C]) registeredQNotification(response *pool.Message, remote net.Addr) (*qObservation, bool, error) {

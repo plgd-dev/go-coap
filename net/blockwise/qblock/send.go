@@ -20,10 +20,15 @@ import (
 
 type q2SendTransfer struct {
 	message                *pool.Message
+	cancelPendingSend      context.CancelFunc
 	expires                time.Time
 	size                   int64
 	sentThrough            int64
 	delay                  time.Duration
+	asyncSendPending       bool
+	asyncWaiters           map[string]q2AsyncWaiter
+	asyncRecoveryWaiters   int
+	recoveryJobs           map[string]*q2RecoveryJob
 	identity               string
 	mode                   message.Type
 	hasRequestMessageID    bool
@@ -34,6 +39,45 @@ type q2SendTransfer struct {
 	// unretained single-block response. Only a request with the token of the
 	// transfer still reaches it; the go-coap client recovers with new tokens.
 	superseded bool
+	// replaced marks a transfer replaced by a newer response or notification
+	// for the same key, as opposed to one that expired or whose observation
+	// was canceled.
+	replaced bool
+}
+
+// q2AsyncWaiter is a CON payload job parked on its transfer while another
+// payload of the transfer awaits its ACK.
+type q2AsyncWaiter struct {
+	transport Transport
+	run       func() error
+	recovery  bool
+}
+
+// cancelQ2JobLocked removes the scheduled body job of a retired transfer, so
+// that it cannot keep the scheduler slot, and its earlier deadline, of the
+// next transfer with the same key. q2SendMu must be held; the connection
+// scheduler lock is taken after it.
+func (b *Engine[C]) cancelQ2JobLocked(key string) {
+	if transport, ok := any(b.cc).(Transport); ok {
+		transport.CancelQBlock("q2:" + key)
+	}
+}
+
+// cancelQ2PendingSendsLocked cancels the CON payload awaiting an ACK, drops
+// the jobs parked behind it and removes its scheduled recovery jobs. q2SendMu
+// must be held.
+func (b *Engine[C]) cancelQ2PendingSendsLocked(transfer *q2SendTransfer) {
+	if transfer.cancelPendingSend != nil {
+		transfer.cancelPendingSend()
+		transfer.cancelPendingSend = nil
+	}
+	b.q2AsyncRecoveryWaiters -= transfer.asyncRecoveryWaiters
+	transfer.asyncRecoveryWaiters = 0
+	transfer.asyncWaiters = nil
+	for jobKey, tracked := range transfer.recoveryJobs {
+		tracked.transport.CancelQBlock(jobKey)
+	}
+	transfer.recoveryJobs = nil
 }
 
 type q2ResponseLoadContext struct {
@@ -148,6 +192,7 @@ func (b *Engine[C]) invalidateTerminalQ2Observation(r *pool.Message, remoteAddr 
 		return
 	}
 	delete(b.q2Senders, key)
+	b.cancelQ2PendingSendsLocked(transfer)
 	b.q2SendBytes -= transfer.size
 	b.qReleaseBytes(transfer.size)
 	b.qReleaseTransfer()
@@ -260,10 +305,9 @@ func (b *Engine[C]) removeQ2SenderLocked(key string) {
 	if transfer == nil {
 		return
 	}
-	if transport, ok := any(b.cc).(Transport); ok {
-		transport.CancelQBlock("q2:" + key)
-	}
+	b.cancelQ2JobLocked(key)
 	delete(b.q2Senders, key)
+	b.cancelQ2PendingSendsLocked(transfer)
 	b.q2SendBytes -= transfer.size
 	b.qReleaseBytes(transfer.size)
 	b.qReleaseTransfer()
@@ -601,7 +645,8 @@ func (b *Engine[C]) cacheQBlock2Notification(ctx context.Context, key, identity 
 		b.cc.ReleaseMessage(stored)
 		return nil, err
 	}
-	if b.q2Senders[key] != nil {
+	if previous := b.q2Senders[key]; previous != nil {
+		previous.replaced = true
 		b.removeQ2SenderLocked(key)
 	} else if len(b.q2Senders) >= 4096 {
 		b.q2SendMu.Unlock()
@@ -625,6 +670,9 @@ func (b *Engine[C]) cacheQBlock2Notification(ctx context.Context, key, identity 
 		size: size, identity: identity, mode: mode, hasRequestMessageID: hasRequestMessageID,
 		requestMessageID: requestMID,
 		sentThrough:      -1, delay: b.config.nonDelay(),
+		// WriteNotification sends the first CON payload of a notification
+		// itself and ends this claim when it completes.
+		asyncSendPending: generation != nil && mode == message.Confirmable,
 	}
 	b.q2Senders[key] = transfer
 	observePresent := response.HasOption(message.Observe)
