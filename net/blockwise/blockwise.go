@@ -1646,7 +1646,10 @@ func (b *BlockWise[C]) invalidateObservationTransfers(endpoint string, matchingK
 		sendingMatchingKey := sending.matchingKey.Load()
 		if sendingMatchingKey != (blockwiseKey{}) &&
 			(matchingKey == nil || sendingMatchingKey == *matchingKey) {
-			if key == sendingMatchingKey {
+			// A tokenless transfer is stored under its matching key, scoped
+			// to the OSCORE identity of its request like any request
+			// exchange key; a transfer with a token is only unindexed.
+			if key == scopeExchangeKeyToIdentity(sendingMatchingKey, identity) {
 				if drop == nil {
 					drop = make(map[blockwiseKey]*cache.Element[*sendingMessage])
 				}
