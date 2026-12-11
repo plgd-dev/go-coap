@@ -985,8 +985,9 @@ func isInitialBlockRequest(r *pool.Message) bool {
 //
 // It reports whether the request must not read a transfer stored there: an
 // Observe registration or deregistration is handled by the handler (RFC 7641
-// sections 3.6 and 4.1), and a FETCH with another payload asks for another
-// representation (RFC 8132 section 2). payload is fetchPayloadOf(r).
+// sections 3.6 and 4.1), a FETCH with another payload asks for another
+// representation (RFC 8132 section 2), and a request without Observe must not
+// get a notification of a FETCH observation. payload is fetchPayloadOf(r).
 //
 // A response sent by WriteMessage with the request's token is dropped too: it
 // carries no request, so a later request reusing the token must not resume it.
@@ -1004,7 +1005,11 @@ func (b *BlockWise[C]) dropStoredResponseForInitialRequest(r *pool.Message, remo
 	if sending.trackedRequest {
 		return false
 	}
-	answersAnother := r.HasOption(message.Observe) || sending.hasOtherPayload(payload)
+	// A request without Observe that reuses the token of a FETCH observation
+	// is a new request (RFC 7252 §5.3.1); it must not get a notification
+	// (RFC 7641 §2), so it does not read the observation's transfer, which
+	// the registration handling keeps for the observation's continuations.
+	answersAnother := r.HasOption(message.Observe) || sending.hasOtherPayload(payload) || sending.observation
 	sending.mutex.Lock()
 	defer sending.mutex.Unlock()
 	abandoned := sending.Message != nil && !isRequestCode(sending.Code()) && sending.identity == identity

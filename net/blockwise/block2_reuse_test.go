@@ -371,3 +371,63 @@ func TestBlock2LastBlockWithOriginalTokenRemovesTransfer(t *testing.T) {
 	require.Zero(t, calls)
 	require.Zero(t, r.bw.sendingMessagesCache.Length())
 }
+
+// A plain FETCH that reuses the token of a FETCH observation is a new
+// request (RFC 7252 §5.3.1): it reaches the handler and is answered without
+// Observe, whether the observation ended with a large final response whose
+// rest the client did not fetch, or is still registered.
+func TestBlock2PlainFetchWithTokenOfObservationReachesHandler(t *testing.T) {
+	for _, test := range []struct {
+		name  string
+		ended bool
+		block *int64
+	}{
+		{name: "ended", ended: true},
+		{name: "ended with Block2 num 0", ended: true, block: blockNum(0)},
+		{name: "registered"},
+		{name: "registered with Block2 num 0", block: blockNum(0)},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			r := newBlock1Receiver(t, time.Minute)
+			token := message.Token{0x5c}
+			first := bytes.Repeat([]byte{1}, reuseResponseSize)
+			fresh := bytes.Repeat([]byte{3}, reuseResponseSize)
+			calls := 0
+			resp := r.handleBlock2(block2ReuseRequest{code: codes.FETCH, token: token, path: reusePath, observe: observeValue(0), body: []byte("q")}, largeHandler(t, &calls, first, observeValue(1)))
+			require.True(t, resp.observe)
+			if test.ended {
+				r.writeLargeMessage(codes.Content, token, nil, bytes.Repeat([]byte{2}, reuseResponseSize))
+			}
+
+			resp = r.handleBlock2(block2ReuseRequest{code: codes.FETCH, token: token, path: reusePath, block: test.block, body: []byte("q")}, largeHandler(t, &calls, fresh, nil))
+			require.Equal(t, codes.Content, resp.code)
+			require.False(t, resp.observe)
+			require.True(t, bytes.Equal(fresh[:testBlock1Size], resp.body), "unexpected block")
+			require.Equal(t, 2, calls)
+		})
+	}
+}
+
+// Transfers of two OSCORE identities with the same token stay apart: a
+// continuation of identity B resumes the response written for B, never the
+// transfer stored for identity A, and A's transfer stays resumable.
+func TestBlock2WriteMessageContinuationKeepsIdentitiesApart(t *testing.T) {
+	r := newBlock1Receiver(t, time.Minute)
+	clientA := &oscore.RequestInfo{Protected: true, RecipientID: []byte(testClientARecipientID)}
+	clientB := &oscore.RequestInfo{Protected: true, RecipientID: []byte("client-b")}
+	token := message.Token{0x5d}
+	bodyA := bytes.Repeat([]byte{1}, reuseResponseSize)
+	bodyB := bytes.Repeat([]byte{2}, reuseResponseSize)
+	calls := 0
+	handler := largeHandler(t, &calls, bodyA, nil)
+	resp := r.handleBlock2(block2ReuseRequest{code: codes.GET, token: token, path: reusePath, info: clientA}, handler)
+	require.True(t, bytes.Equal(bodyA[:testBlock1Size], resp.body), "unexpected block")
+
+	r.writeLargeMessageWithRequestInfo(codes.Content, token, nil, bodyB, clientB)
+
+	resp = r.handleBlock2(block2ReuseRequest{code: codes.GET, token: token, path: reusePath, block: blockNum(1), info: clientB}, handler)
+	require.True(t, bytes.Equal(bodyB[testBlock1Size:2*testBlock1Size], resp.body), "identity B must get its own response")
+	resp = r.handleBlock2(block2ReuseRequest{code: codes.GET, token: token, path: reusePath, block: blockNum(1), info: clientA}, handler)
+	require.True(t, bytes.Equal(bodyA[testBlock1Size:2*testBlock1Size], resp.body), "identity A must keep its transfer")
+	require.Equal(t, 1, calls)
+}
