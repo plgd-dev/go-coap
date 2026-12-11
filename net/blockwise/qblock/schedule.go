@@ -56,33 +56,53 @@ func (b *Engine[C]) scheduleQ2Set(ctx context.Context, job *q2SetJob[C], deadlin
 	job.token = bytes.Clone(job.token)
 	jobKey := q2JobKey(job.key, job.token, job.nums, job.recovery)
 	run := func() error { return job.run(ctx) }
+	var tracked *q2RecoveryJob
 	if job.recovery {
-		run = b.trackQ2RecoveryJobLocked(generation, job.transport, jobKey, run)
+		tracked, run = b.trackQ2RecoveryJobLocked(generation, job.transport, jobKey, run)
 	}
 	err := job.transport.ScheduleQBlock(jobKey, deadline, run)
-	if err != nil && job.recovery {
-		delete(generation.recoveryJobs, jobKey)
+	if err != nil && tracked != nil {
+		generation.forgetQ2RecoveryJobLocked(jobKey, tracked)
 	}
 	return err
 }
 
+// q2RecoveryJob is a scheduled recovery job of a transfer. Each schedule has
+// its own entry, so that a job that already left the scheduler forgets only
+// itself and not a successor with the same key.
+type q2RecoveryJob struct {
+	transport Transport
+}
+
 // trackQ2RecoveryJobLocked records a recovery job of transfer that is about to
 // be scheduled, so that retiring the transfer removes it from the connection
-// scheduler, and returns run wrapped to forget the job when it runs. The
-// caller forgets the job when scheduling fails, as the connection scheduler
-// only fails for a new key or a closed connection. q2SendMu must be held.
+// scheduler, and returns the entry and run wrapped to forget the entry when
+// the job runs. The caller forgets the entry when scheduling fails, as the
+// connection scheduler fails only for a new key or a closed connection.
+// When the scheduler keeps an earlier job with the same key instead, the
+// entry stays until that key is scheduled again or the transfer is retired.
+// q2SendMu must be held.
 func (b *Engine[C]) trackQ2RecoveryJobLocked(transfer *q2SendTransfer, transport Transport, jobKey string,
 	run func() error,
-) func() error {
+) (*q2RecoveryJob, func() error) {
 	if transfer.recoveryJobs == nil {
-		transfer.recoveryJobs = make(map[string]Transport)
+		transfer.recoveryJobs = make(map[string]*q2RecoveryJob)
 	}
-	transfer.recoveryJobs[jobKey] = transport
-	return func() error {
+	tracked := &q2RecoveryJob{transport: transport}
+	transfer.recoveryJobs[jobKey] = tracked
+	return tracked, func() error {
 		b.q2SendMu.Lock()
-		delete(transfer.recoveryJobs, jobKey)
+		transfer.forgetQ2RecoveryJobLocked(jobKey, tracked)
 		b.q2SendMu.Unlock()
 		return run()
+	}
+}
+
+// forgetQ2RecoveryJobLocked removes the entry of jobKey if it is still
+// tracked. q2SendMu must be held.
+func (t *q2SendTransfer) forgetQ2RecoveryJobLocked(jobKey string, tracked *q2RecoveryJob) {
+	if t.recoveryJobs[jobKey] == tracked {
+		delete(t.recoveryJobs, jobKey)
 	}
 }
 
@@ -233,15 +253,16 @@ func (b *Engine[C]) endQ2AsyncSend(key string, transfer *q2SendTransfer, sendErr
 				break
 			}
 			run := waiter.run
+			var tracked *q2RecoveryJob
 			if waiter.recovery {
-				run = b.trackQ2RecoveryJobLocked(transfer, waiter.transport, jobKey, run)
+				tracked, run = b.trackQ2RecoveryJobLocked(transfer, waiter.transport, jobKey, run)
 			}
 			err := waiter.transport.ScheduleQBlock(jobKey, time.Now(), run)
 			if err == nil {
 				break
 			}
-			if waiter.recovery {
-				delete(transfer.recoveryJobs, jobKey)
+			if tracked != nil {
+				transfer.forgetQ2RecoveryJobLocked(jobKey, tracked)
 			}
 			// The job is dropped; wake the next one rather than leave it parked.
 			scheduleErr = errors.Join(scheduleErr, err)

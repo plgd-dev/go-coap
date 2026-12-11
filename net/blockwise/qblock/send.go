@@ -28,7 +28,7 @@ type q2SendTransfer struct {
 	asyncSendPending       bool
 	asyncWaiters           map[string]q2AsyncWaiter
 	asyncRecoveryWaiters   int
-	recoveryJobs           map[string]Transport
+	recoveryJobs           map[string]*q2RecoveryJob
 	identity               string
 	mode                   message.Type
 	hasRequestMessageID    bool
@@ -74,8 +74,8 @@ func (b *Engine[C]) cancelQ2PendingSendsLocked(transfer *q2SendTransfer) {
 	b.q2AsyncRecoveryWaiters -= transfer.asyncRecoveryWaiters
 	transfer.asyncRecoveryWaiters = 0
 	transfer.asyncWaiters = nil
-	for jobKey, transport := range transfer.recoveryJobs {
-		transport.CancelQBlock(jobKey)
+	for jobKey, tracked := range transfer.recoveryJobs {
+		tracked.transport.CancelQBlock(jobKey)
 	}
 	transfer.recoveryJobs = nil
 }

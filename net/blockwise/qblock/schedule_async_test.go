@@ -947,3 +947,27 @@ func TestQBlock2RecoveryJobIsForgottenWhenSchedulingFails(t *testing.T) {
 	defer engine.q2SendMu.Unlock()
 	require.Empty(t, transfer.recoveryJobs, "a job that could not be scheduled is not tracked")
 }
+
+func TestQBlock2RecoveryJobForgetsOnlyItself(t *testing.T) {
+	cc, engine := newAsyncTestEngine(t)
+	key, _, _ := startAsyncTestTransfer(t, cc, engine, "body")
+	token := message.Token("recovery")
+	schedule := func() {
+		require.NoError(t, engine.scheduleQ2Set(context.Background(), &q2SetJob[*asyncTestTransport]{
+			transport: cc, key: key, token: token, szx: SZX16,
+			mode: message.Confirmable, nums: []int64{2}, recovery: true,
+		}, time.Now().Add(time.Minute)))
+	}
+	jobKey := q2JobKey(key, token, []int64{2}, true)
+	schedule()
+	// The worker takes the job off the scheduler; before it runs, a request
+	// schedules a successor with the same key.
+	first := cc.jobs[jobKey]
+	delete(cc.jobs, jobKey)
+	schedule()
+	require.Contains(t, cc.jobs, jobKey)
+	require.NoError(t, first.run())
+
+	engine.CheckExpirations(time.Now().Add(time.Hour))
+	require.NotContains(t, cc.jobs, jobKey, "retirement cancels the successor")
+}
