@@ -206,12 +206,17 @@ notification accepted before may still run.
 The message passed to the callback must not be used after the callback
 returns, unless the callback hijacks it. A notification delivered after
 another callback returned is a copy of the received message that carries its
-context. The exchange of that message has already finished: a callback that
-`responsewriter.AfterWrite` registers with that context runs at once if a
-response to the message was written, and otherwise never runs.
+context. The dispatch of that message may have finished or may still be
+finishing: a callback that `responsewriter.AfterWrite` registers with that
+context runs once a response to the message is written, at once if it already
+was, and never if none is written.
 
-A confirmable notification is acknowledged once its own callback returns,
-without waiting for the callbacks of notifications that arrived meanwhile.
+A confirmable notification whose callback runs while it is dispatched is
+acknowledged once that callback returns, without waiting for the callbacks of
+notifications that arrived meanwhile. A confirmable notification that arrives
+while a callback runs is acknowledged at once, without waiting for its own
+callback, also when a newer notification supersedes it and it is never
+delivered.
 
 Registering another observation from a callback needs a confirmable
 registration request.

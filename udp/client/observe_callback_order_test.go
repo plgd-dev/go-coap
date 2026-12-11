@@ -282,7 +282,11 @@ func TestConnObserveAcknowledgesNotificationBeforeKeptCallbacks(t *testing.T) {
 
 	const firstMID, secondMID = 1000, 1001
 	notify(token, firstMID, 2)
-	<-waiting
+	select {
+	case <-waiting:
+	case <-ctx.Done():
+		require.FailNow(t, "notification 2 was not delivered")
+	}
 	get := read()
 	require.Equal(t, codes.GET, get.Code())
 	// Notification 3 arrives while the callback of notification 2 runs: it
