@@ -2,6 +2,7 @@ package blockwise
 
 import (
 	"sync"
+	"time"
 
 	"github.com/plgd-dev/go-coap/v3/pkg/cache"
 )
@@ -30,7 +31,7 @@ func newTransferIndex[P comparable, T comparable](c *cache.Cache[uint64, T]) *tr
 func (i *transferIndex[P, T]) insert(exchangeKey uint64, transfer T, position P) {
 	i.mutex.Lock()
 	defer i.mutex.Unlock()
-	if !i.isCached(exchangeKey, transfer) {
+	if stored, _ := i.lookup(exchangeKey, transfer); !stored {
 		return
 	}
 	i.unlink(exchangeKey)
@@ -44,7 +45,7 @@ func (i *transferIndex[P, T]) move(exchangeKey uint64, transfer T, position P) {
 	if !ok || entry.transfer != transfer {
 		return
 	}
-	if !i.isStored(exchangeKey, transfer) {
+	if stored, _ := i.lookup(exchangeKey, transfer); !stored {
 		i.unlink(exchangeKey)
 		return
 	}
@@ -120,13 +121,14 @@ func (i *transferIndex[P, T]) refreshIndexed(exchangeKey uint64, position P, cur
 		}
 		return false
 	}
-	if !i.isStored(exchangeKey, entry.transfer) {
+	stored, expired := i.lookup(exchangeKey, entry.transfer)
+	if !stored {
 		i.unlink(exchangeKey)
 		return false
 	}
-	if !i.isCached(exchangeKey, entry.transfer) {
-		// Expired but still stored: rolling expiration may extend it again,
-		// and the cache's onExpire removes it from the index otherwise.
+	if expired {
+		// Rolling expiration may extend it again, and the cache's onExpire
+		// removes it from the index otherwise.
 		return false
 	}
 	if currentPosition == nil {
@@ -147,18 +149,14 @@ func (i *transferIndex[P, T]) length() int {
 	return len(i.entries)
 }
 
-// isStored reports whether the cache holds transfer under exchangeKey, expired
-// or not.
-func (i *transferIndex[P, T]) isStored(exchangeKey uint64, transfer T) bool {
+// lookup reports whether the cache holds transfer under exchangeKey and, if
+// so, whether it has expired, from one read of the cache.
+func (i *transferIndex[P, T]) lookup(exchangeKey uint64, transfer T) (stored, expired bool) {
 	element, ok := i.cache.Map.Load(exchangeKey)
-	return ok && element.Data() == transfer
-}
-
-// isCached reports whether the cache holds transfer under exchangeKey and it
-// has not expired.
-func (i *transferIndex[P, T]) isCached(exchangeKey uint64, transfer T) bool {
-	element := i.cache.Load(exchangeKey)
-	return element != nil && element.Data() == transfer
+	if !ok || element.Data() != transfer {
+		return false, false
+	}
+	return true, element.IsExpired(time.Now())
 }
 
 func (i *transferIndex[P, T]) link(exchangeKey uint64, transfer T, position P) {

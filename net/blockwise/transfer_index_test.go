@@ -252,8 +252,18 @@ func TestTransferIndexKeepsExpiredTransferUntilRemoved(t *testing.T) {
 	require.Equal(t, 1, matches)
 	require.Equal(t, uint64(1), key)
 
-	c.Delete(1)
+	// A move while expired relinks the transfer under its new position.
+	element.ValidUntil.Store(time.Now().Add(-time.Second))
+	index.move(1, transfer, 8)
+	element.ValidUntil.Store(time.Now().Add(time.Minute))
 	_, matches = index.find(7)
+	require.Zero(t, matches)
+	key, matches = index.find(8)
+	require.Equal(t, 1, matches)
+	require.Equal(t, uint64(1), key)
+
+	c.Delete(1)
+	_, matches = index.find(8)
 	require.Zero(t, matches)
 	require.Zero(t, index.length())
 }
