@@ -119,6 +119,10 @@ type Session interface {
 	Done() <-chan struct{}
 }
 
+// RequestsMap maps a Token.Hash to a request.
+//
+// Deprecated: distinct tokens can share a Token.Hash; key requests by the
+// token bytes instead.
 type RequestsMap = coapSync.Map[uint64, *pool.Message]
 
 const (
@@ -362,7 +366,7 @@ type Conn struct {
 	// deregistrations holds the tokens of deregistrations in flight.
 	deregistrations *deregistration.Tracker
 
-	tokenHandlerContainer *coapSync.Map[uint64, HandlerFunc]
+	tokenHandlerContainer *coapSync.Map[string, HandlerFunc]
 	midHandlerContainer   *coapSync.Map[int32, *midElement]
 	pendingMessagesMutex  sync.Mutex
 	pendingMessages       map[int32]pendingMessage
@@ -606,7 +610,7 @@ func newConn(session Session, cfg *Config, cfgOpts ConnOptions) *Conn {
 		blockwiseSZX:   cfg.BlockwiseSZX,
 		qBlockwiseMode: cfg.QBlockwiseMode,
 
-		tokenHandlerContainer:                         coapSync.NewMap[uint64, HandlerFunc](),
+		tokenHandlerContainer:                         coapSync.NewMap[string, HandlerFunc](),
 		midHandlerContainer:                           coapSync.NewMap[int32, *midElement](),
 		processReceivedMessage:                        cfg.ProcessReceivedMessage,
 		unmatchedResponseHandler:                      cfg.UnmatchedResponseHandler,
@@ -825,7 +829,7 @@ func (cc *Conn) doInternal(req *pool.Message) (_ *pool.Message, err error) {
 	// and until that handler is removed (see
 	// deregistration.LoadResponseHandler).
 	defer cc.deregistrations.Start(req)()
-	respChan, removeHandler, err := client.RegisterRequestHandler(req.Token(), cc.tokenHandlerContainer, &cc.tokenlessHandler)
+	respChan, removeHandler, err := client.RegisterResponseHandler(req.Token(), cc.tokenHandlerContainer, &cc.tokenlessHandler)
 	if err != nil {
 		return nil, err
 	}

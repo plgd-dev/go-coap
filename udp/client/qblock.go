@@ -824,7 +824,7 @@ func (cc *Conn) prepareQBlockNotification(req, msg *pool.Message) (blockwise.QBl
 		cc.errors(err)
 		return nil, nil
 	}
-	if _, active := cc.observationHandler.GetObservation(req.Token().Hash()); !active {
+	if _, active := cc.observationHandler.GetObservationByToken(req.Token()); !active {
 		exchange.Close()
 		cc.ReleaseMessage(req)
 		return nil, nil

@@ -393,7 +393,7 @@ func TestRequestAfterTransientAckErrorIsNormalized(t *testing.T) {
 
 	const responseMID = int32(0x4570)
 	token := message.Token{0xa2}
-	cc.tokenHandlerContainer.Store(token.Hash(), func(w *responsewriter.ResponseWriter[*Conn], _ *pool.Message) {
+	cc.tokenHandlerContainer.Store(string(token), func(w *responsewriter.ResponseWriter[*Conn], _ *pool.Message) {
 		w.Message().SetCode(codes.GET)
 		w.Message().SetType(message.NonConfirmable)
 		w.Message().SetMessageID(responseMID)

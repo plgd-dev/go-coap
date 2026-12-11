@@ -612,7 +612,7 @@ func TestOSCOREOuterBlockwiseResponseRequiresProtection(t *testing.T) {
 
 			delivered := false
 			processingError := false
-			cc.tokenHandlerContainer.Store(request.Token().Hash(), func(_ *responsewriter.ResponseWriter[*Conn], response *pool.Message) {
+			cc.tokenHandlerContainer.Store(string(request.Token()), func(_ *responsewriter.ResponseWriter[*Conn], response *pool.Message) {
 				delivered = true
 				processingError = oscore.IsUnprotectedProcessingError(response.Context())
 			})
@@ -660,7 +660,7 @@ func TestOSCOREOuterBlockwiseRequiresProtectionAfterExchangeExpiry(t *testing.T)
 	}
 	cc.oscoreRequiredResponses.Add(token, oscore.Exchange{}, time.Time{})
 	delivered := false
-	cc.tokenHandlerContainer.Store(message.Token(token).Hash(), func(*responsewriter.ResponseWriter[*Conn], *pool.Message) {
+	cc.tokenHandlerContainer.Store(string(message.Token(token)), func(*responsewriter.ResponseWriter[*Conn], *pool.Message) {
 		delivered = true
 	})
 	var reported error
@@ -783,7 +783,7 @@ func TestOSCOREPendingObservationRetainsExchangeAfterExchangeLifetime(t *testing
 		observationResult <- observeErr
 	}()
 	require.Eventually(t, func() bool {
-		_, exists := cc.observationHandler.GetObservation(message.Token(token).Hash())
+		_, exists := cc.observationHandler.GetObservationByToken(message.Token(token))
 		cc.oscoreMu.Lock()
 		_, hasExchange := cc.oscoreExchanges[token]
 		cc.oscoreMu.Unlock()
@@ -855,7 +855,7 @@ func TestOSCOREPendingObservationRetainsExchangeAfterExchangeLifetime(t *testing
 		t.Fatal("authenticated delayed initial response was not delivered")
 	}
 
-	activeObservation, exists := cc.observationHandler.GetObservation(message.Token(token).Hash())
+	activeObservation, exists := cc.observationHandler.GetObservationByToken(message.Token(token))
 	require.True(t, exists, "successful initial Observe response should keep the registration active")
 
 	processingError := cc.AcquireMessage(context.Background())
@@ -875,7 +875,7 @@ func TestOSCOREPendingObservationRetainsExchangeAfterExchangeLifetime(t *testing
 		t.Fatalf("unprotected processing error was delivered to the active observation: %v", got.code)
 	default:
 	}
-	_, observationStillActive := cc.observationHandler.GetObservation(message.Token(token).Hash())
+	_, observationStillActive := cc.observationHandler.GetObservationByToken(message.Token(token))
 	require.True(t, observationStillActive, "an unprotected processing error must not cancel the observation")
 
 	nextNotification, err := serverContext.ProtectResponseWithPartialIV(message.Message{
@@ -1110,7 +1110,7 @@ func TestOSCOREOuterBlockwiseObserveResponseIsUnprotectedOnce(t *testing.T) {
 	require.True(t, isOSCOREResponseAlreadyProcessed(response))
 
 	delivered := false
-	cc.tokenHandlerContainer.Store(request.Token().Hash(), func(_ *responsewriter.ResponseWriter[*Conn], got *pool.Message) {
+	cc.tokenHandlerContainer.Store(string(request.Token()), func(_ *responsewriter.ResponseWriter[*Conn], got *pool.Message) {
 		delivered = true
 		observe, observeErr := got.Observe()
 		require.NoError(t, observeErr)
@@ -1244,7 +1244,7 @@ func TestOSCOREOuterBlockwiseProxyResponseDoesNotUnprotectWithoutProcessor(t *te
 		response.SetCode(codes.Content)
 		response.SetToken(req.Token())
 		response.SetOptionBytes(message.OSCORE, nil)
-		handler, ok := cc.tokenHandlerContainer.Load(req.Token().Hash())
+		handler, ok := cc.tokenHandlerContainer.Load(string(req.Token()))
 		if !ok {
 			return fmt.Errorf("response handler is not registered")
 		}
@@ -2591,7 +2591,7 @@ func TestOSCOREEmptyControlMessagesWithTokenlessExchange(t *testing.T) {
 				cleanup, err = cc.tokenlessHandler.Register(handler)
 				require.NoError(t, err)
 			} else {
-				cc.tokenHandlerContainer.Store(token.Hash(), handler)
+				cc.tokenHandlerContainer.Store(string(token), handler)
 			}
 			responseWriterMessage := cc.AcquireMessage(context.Background())
 			cc.handleResponse(responsewriter.New(responseWriterMessage, cc), response)

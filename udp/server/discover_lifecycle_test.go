@@ -187,7 +187,7 @@ func TestDiscoveryRequestWaitsForCallbacks(t *testing.T) {
 
 	// The discovery has ended: its handler is closed while it waits for
 	// receiverFunc.
-	h, ok := s.multicastHandler.Load(token.Hash())
+	h, ok := s.multicastHandler.Load(string(token))
 	require.True(t, ok)
 	require.Eventually(t, h.isClosed, time.Second, time.Millisecond)
 
@@ -226,7 +226,7 @@ func TestDiscoveryRequestKeepsTokenUntilCallbacksReturn(t *testing.T) {
 	peer.respond(0x300)
 	requireStarted(t, receiver)
 	end()
-	h, ok := s.multicastHandler.Load(token.Hash())
+	h, ok := s.multicastHandler.Load(string(token))
 	require.True(t, ok)
 	require.Eventually(t, h.isClosed, time.Second, time.Millisecond) // the first discovery has ended
 	requirePending(t, first)
@@ -362,11 +362,11 @@ func TestEndedDiscoveryStartsNoBlock2Transfer(t *testing.T) {
 	server := peer.respond(0x600)
 	requireStarted(t, receiver)
 	end()
-	h, ok := s.multicastHandler.Load(token.Hash())
+	h, ok := s.multicastHandler.Load(string(token))
 	require.True(t, ok)
 	require.Eventually(t, h.isClosed, time.Second, time.Millisecond)
 	require.Eventually(t, func() bool {
-		_, ok := s.multicastRequests.Load(token.Hash())
+		_, ok := s.multicastRequests.Load(string(token))
 		return !ok
 	}, time.Second, time.Millisecond)
 

@@ -107,7 +107,7 @@ func TestRequestWithPendingTokenIsNotResponse(t *testing.T) {
 
 	token := message.Token{0x42}
 	responseHandlerCalls := 0
-	cc.tokenHandlerContainer.Store(token.Hash(), func(_ *responsewriter.ResponseWriter[*Conn], _ *pool.Message) {
+	cc.tokenHandlerContainer.Store(string(token), func(_ *responsewriter.ResponseWriter[*Conn], _ *pool.Message) {
 		responseHandlerCalls++
 	})
 	writerMessage := pool.NewMessage(context.Background())
@@ -120,7 +120,7 @@ func TestRequestWithPendingTokenIsNotResponse(t *testing.T) {
 	cc.handleResponse(writer, request, true)
 	require.Equal(t, 1, requestHandlerCalls)
 	require.Zero(t, responseHandlerCalls)
-	_, pending := cc.tokenHandlerContainer.Load(token.Hash())
+	_, pending := cc.tokenHandlerContainer.Load(string(token))
 	require.True(t, pending, "a peer request must not consume the pending response handler")
 
 	response := pool.NewMessage(context.Background())
@@ -130,7 +130,7 @@ func TestRequestWithPendingTokenIsNotResponse(t *testing.T) {
 	require.Equal(t, 1, responseHandlerCalls)
 
 	// 2.00 is an unassigned code of the success response class (RFC 7252 §5.9).
-	cc.tokenHandlerContainer.Store(token.Hash(), func(_ *responsewriter.ResponseWriter[*Conn], _ *pool.Message) {
+	cc.tokenHandlerContainer.Store(string(token), func(_ *responsewriter.ResponseWriter[*Conn], _ *pool.Message) {
 		responseHandlerCalls++
 	})
 	genericSuccess := pool.NewMessage(context.Background())

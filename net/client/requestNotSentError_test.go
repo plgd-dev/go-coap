@@ -13,9 +13,9 @@ import (
 
 func TestRequestNotSentAllowsTokenlessRetry(t *testing.T) {
 	type handlerFunc = func(*responsewriter.ResponseWriter[responsewriter.Client], *pool.Message)
-	handlers := coapSync.NewMap[uint64, handlerFunc]()
+	handlers := coapSync.NewMap[string, handlerFunc]()
 	var tokenless TokenlessHandler[handlerFunc]
-	_, finish, err := RegisterRequestHandler(nil, handlers, &tokenless)
+	_, finish, err := RegisterResponseHandler(nil, handlers, &tokenless)
 	require.NoError(t, err)
 	notSent := fmt.Errorf("write failed: %w", &RequestNotSentError{Err: context.Canceled})
 	failure := finish(notSent)
@@ -23,7 +23,7 @@ func TestRequestNotSentAllowsTokenlessRetry(t *testing.T) {
 	require.NotErrorIs(t, failure, ErrTokenlessRequestsBlocked)
 	require.Equal(t, notSent.Error(), failure.Error())
 
-	_, finishNext, err := RegisterRequestHandler(nil, handlers, &tokenless)
+	_, finishNext, err := RegisterResponseHandler(nil, handlers, &tokenless)
 	require.NoError(t, err)
 	require.NoError(t, finishNext(nil))
 }

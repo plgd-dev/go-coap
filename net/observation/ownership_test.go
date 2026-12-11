@@ -49,7 +49,7 @@ func TestNotificationCleanupUsesMetadataBeforeCallback(t *testing.T) {
 						response.SetObserve(123)
 					}
 				}, make(chan respObservationMessage, 1))
-			_, loaded := handler.observations.LoadOrStore(token.Hash(), observation)
+			_, loaded := handler.observations.LoadOrStore(string(token), observation)
 			require.False(t, loaded)
 			response := pool.NewMessage(context.Background())
 			response.SetCode(codes.Content)
@@ -70,7 +70,7 @@ func TestForgetObservationRemovesLocalRegistration(t *testing.T) {
 	token := message.Token("observe")
 	observation := newObservation(message.Message{Code: codes.GET, Token: token}, handler,
 		func(*pool.Message) {}, make(chan respObservationMessage, 1))
-	_, loaded := handler.observations.LoadOrStore(token.Hash(), observation)
+	_, loaded := handler.observations.LoadOrStore(string(token), observation)
 	require.False(t, loaded)
 
 	require.True(t, handler.ForgetObservation(token))
@@ -88,12 +88,12 @@ func TestCanceledReportsCommittedCleanupBeforeRemoval(t *testing.T) {
 	token := message.Token("observe")
 	observation := newObservation(message.Message{Code: codes.GET, Token: token}, handler,
 		func(*pool.Message) {}, make(chan respObservationMessage, 1))
-	_, loaded := handler.observations.LoadOrStore(token.Hash(), observation)
+	_, loaded := handler.observations.LoadOrStore(string(token), observation)
 	require.False(t, loaded)
 	require.False(t, observation.Canceled())
 
 	require.True(t, observation.active.CompareAndSwap(true, false))
-	_, registered := handler.observations.Load(token.Hash())
+	_, registered := handler.observations.Load(string(token))
 	require.True(t, registered)
 	require.True(t, observation.Canceled())
 	require.False(t, observation.cleanUp(), "the losing cleanup must not report removal")
@@ -107,7 +107,7 @@ func TestCanceledReportsCleanupCommittedDuringLookup(t *testing.T) {
 	token := message.Token("observe")
 	observation := newObservation(message.Message{Code: codes.GET, Token: token}, handler,
 		func(*pool.Message) {}, make(chan respObservationMessage, 1))
-	_, loaded := handler.observations.LoadOrStore(token.Hash(), observation)
+	_, loaded := handler.observations.LoadOrStore(string(token), observation)
 	require.False(t, loaded)
 
 	// Commit a cleanup after Canceled has seen the observation active and
@@ -116,7 +116,7 @@ func TestCanceledReportsCleanupCommittedDuringLookup(t *testing.T) {
 		require.True(t, observation.active.CompareAndSwap(true, false))
 	}
 	require.True(t, observation.Canceled(), "a cleanup committed during the lookup was reported as active")
-	_, registered := handler.observations.Load(token.Hash())
+	_, registered := handler.observations.Load(string(token))
 	require.True(t, registered)
 }
 
@@ -145,7 +145,7 @@ func TestHandleNotificationOrNextMatchesActiveObservation(t *testing.T) {
 	token := message.Token("observe")
 	observation := newObservation(message.Message{Code: codes.GET, Token: token}, handler,
 		func(*pool.Message) { callbacks++ }, make(chan respObservationMessage, 1))
-	_, loaded := handler.observations.LoadOrStore(token.Hash(), observation)
+	_, loaded := handler.observations.LoadOrStore(string(token), observation)
 	require.False(t, loaded)
 	response := pool.NewMessage(context.Background())
 	defer cc.ReleaseMessage(response)
@@ -171,7 +171,7 @@ func TestHandleNotificationOrNextForwardsRequestWithoutEndingObservation(t *test
 	token := message.Token("observe")
 	observation := newObservation(message.Message{Code: codes.GET, Token: token}, handler,
 		func(*pool.Message) { callbacks++ }, make(chan respObservationMessage, 1))
-	_, loaded := handler.observations.LoadOrStore(token.Hash(), observation)
+	_, loaded := handler.observations.LoadOrStore(string(token), observation)
 	require.False(t, loaded)
 	request := pool.NewMessage(context.Background())
 	request.SetCode(codes.GET)
@@ -203,7 +203,7 @@ func TestHandleNotificationFromChecksPeerAndLogsBeforeOwnershipTransfer(t *testi
 			cc.ReleaseMessage(response)
 		}, make(chan respObservationMessage, 1))
 	observation.peerEndpoint = peerA.String()
-	_, loaded := handler.observations.LoadOrStore(token.Hash(), observation)
+	_, loaded := handler.observations.LoadOrStore(string(token), observation)
 	require.False(t, loaded)
 
 	response := pool.NewMessage(context.Background())
@@ -254,7 +254,7 @@ func TestHandleNotificationFromRequiresKnownMatchingPeer(t *testing.T) {
 					cc.ReleaseMessage(response)
 				}, make(chan respObservationMessage, 1))
 			observation.peerEndpoint = test.storedPeer
-			_, loaded := handler.observations.LoadOrStore(token.Hash(), observation)
+			_, loaded := handler.observations.LoadOrStore(string(token), observation)
 			require.False(t, loaded)
 
 			response := pool.NewMessage(context.Background())
@@ -286,7 +286,7 @@ func TestHandleNotificationWithoutPeerEndpointRemainsAvailable(t *testing.T) {
 			callbacks++
 			cc.ReleaseMessage(response)
 		}, make(chan respObservationMessage, 1))
-	_, loaded := handler.observations.LoadOrStore(token.Hash(), observation)
+	_, loaded := handler.observations.LoadOrStore(string(token), observation)
 	require.False(t, loaded)
 
 	response := pool.NewMessage(context.Background())
@@ -322,7 +322,7 @@ func TestHandleNotificationDebugDoesNotReadMessageReleasedConcurrently(t *testin
 				close(releaseMessage)
 			}, make(chan respObservationMessage, 1))
 		observation.peerEndpoint = peer.String()
-		_, loaded := handler.observations.LoadOrStore(token.Hash(), observation)
+		_, loaded := handler.observations.LoadOrStore(string(token), observation)
 		require.False(t, loaded)
 
 		response := pool.NewMessage(context.Background())
@@ -334,7 +334,7 @@ func TestHandleNotificationDebugDoesNotReadMessageReleasedConcurrently(t *testin
 		<-released
 		require.Contains(t, logs[len(logs)-1],
 			fmt.Sprintf("matched=true code=%v mid=%d token=%x", codes.Content, i, token))
-		handler.removeObservation(token.Hash(), observation)
+		handler.removeObservation(string(token), observation)
 	}
 }
 
@@ -348,7 +348,7 @@ func TestNotificationRacingObservationCancellation(t *testing.T) {
 		token := message.Token("observe")
 		observation := newObservation(message.Message{Code: codes.GET, Token: token}, handler,
 			func(*pool.Message) { callbacks.Add(1) }, make(chan respObservationMessage, 1))
-		_, loaded := handler.observations.LoadOrStore(token.Hash(), observation)
+		_, loaded := handler.observations.LoadOrStore(string(token), observation)
 		require.False(t, loaded)
 
 		response := pool.NewMessage(context.Background())
@@ -389,7 +389,7 @@ func TestCancellationAllowsAdmittedNotificationToFinish(t *testing.T) {
 			close(callbackStarted)
 			<-releaseCallback
 		}, make(chan respObservationMessage, 1))
-	_, loaded := handler.observations.LoadOrStore(token.Hash(), observation)
+	_, loaded := handler.observations.LoadOrStore(string(token), observation)
 	require.False(t, loaded)
 
 	response := pool.NewMessage(context.Background())
@@ -415,13 +415,13 @@ func TestFailedObservationRegistrationDoesNotRemoveExistingObservation(t *testin
 	token := message.Token("observe")
 	existing := newObservation(message.Message{Code: codes.GET, Token: token}, handler,
 		func(*pool.Message) {}, make(chan respObservationMessage, 1))
-	_, loaded := handler.observations.LoadOrStore(token.Hash(), existing)
+	_, loaded := handler.observations.LoadOrStore(string(token), existing)
 	require.False(t, loaded)
 
 	failed := newObservation(message.Message{Code: codes.GET, Token: token}, handler,
 		func(*pool.Message) {}, make(chan respObservationMessage, 1))
 	require.False(t, failed.cleanUp())
-	current, ok := handler.GetObservation(token.Hash())
+	current, ok := handler.GetObservationByToken(token)
 	require.True(t, ok)
 	require.Same(t, existing, current)
 }
@@ -470,7 +470,7 @@ func TestRefusedObservationRegistrationDoesNotInvokeCallback(t *testing.T) {
 			require.Error(t, err)
 			require.Nil(t, o)
 			require.Zero(t, callbacks.Load(), "callback must not run for a refused registration")
-			_, ok := handler.GetObservation(token.Hash())
+			_, ok := handler.GetObservationByToken(token)
 			require.False(t, ok)
 			require.False(t, handler.HandleNotification(newRegistrationResponse(token, codes.Content, true)))
 			require.Zero(t, callbacks.Load())
