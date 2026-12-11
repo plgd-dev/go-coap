@@ -194,6 +194,38 @@ Confirmable response receives an Empty RST. Observe peer validation fails
 closed: if the observation has no recorded peer endpoint, a notification from
 an unpaired Block2 response is not accepted.
 
+An Observe callback runs for one notification at a time, in the order the
+notifications were accepted. It may send requests on the same connection and
+wait for their responses. A notification that arrives meanwhile is delivered
+after the callback returns; if several arrive, only the newest is delivered,
+because it supersedes the others (RFC 7641, Section 3.4). A response that ends
+the observation is delivered last. Once the observation is canceled, no
+notification or response accepted afterwards is delivered; a callback for a
+notification accepted before may still run.
+
+The message passed to the callback must not be used after the callback
+returns, unless the callback hijacks it. A notification delivered after
+another callback returned is a copy of the received message that carries its
+context. The dispatch of that message may have finished or may still be
+finishing: a callback that `responsewriter.AfterWrite` registers with that
+context runs once a response to the message is written, at once if it already
+was, and never if none is written.
+
+A confirmable notification whose callback runs while it is dispatched is
+acknowledged once that callback returns, without waiting for the callbacks of
+notifications that arrived meanwhile. A confirmable notification that the
+observation accepts while a callback runs is acknowledged at once, without
+waiting for its own callback, also when a newer notification supersedes it and
+it is never delivered. A notification that arrives after `ForgetObservation`
+removed the observation is not matched to it. When no other handler matches it
+either, the default handler answers a confirmable one with a Reset. A request
+started later with the same token receives it like any other response, except a
+deregistration (Observe 1): a notification never answers a deregistration, so
+it is left to the other handlers.
+
+Registering another observation from a callback needs a confirmable
+registration request.
+
 The default handlers reject unclaimed Confirmable responses, including
 notifications for unknown tokens, with an empty Reset. Custom handlers can
 handle unsolicited responses themselves.

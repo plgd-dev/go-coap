@@ -764,6 +764,24 @@ func (cc *Conn) runReceivedMessageHandler(f func()) bool {
 	return cc.receivedMessageReader.RunHandler(f)
 }
 
+// GoReceivedMessageHandler starts f in a new goroutine as an active handler,
+// unless received message processing has stopped (see
+// client.ReceivedMessageReader.GoHandler), and reports whether it started f.
+// A handler for a received message can hand work over to f and return:
+// stopping received message processing waits for f as it waits for the
+// handler. The Observe handler uses it to deliver notifications kept while a
+// callback ran, so that the acknowledgement of the message that started the
+// callback is not delayed by the callbacks that follow it.
+func (cc *Conn) GoReceivedMessageHandler(f func()) bool {
+	if cc.receivedMessageReader == nil {
+		// Only a zero Conn has no reader (NewConn always sets one): nothing
+		// stops its dispatch, so there is nothing to wait for f.
+		go f()
+		return true
+	}
+	return cc.receivedMessageReader.GoHandler(f)
+}
+
 func (cc *Conn) Session() Session {
 	return cc.session
 }
@@ -1445,7 +1463,9 @@ func (cc *Conn) writeQBlockFetchObserve(req *pool.Message) (bool, error) {
 	if err != nil {
 		return true, err
 	}
-	defer cc.ReleaseMessage(response)
+	// The callback may take the response over with Hijack.
+	generation := response.Generation()
+	defer cc.messagePool.ReleaseMessageIfNotHijacked(response, generation)
 	var active bool
 	if !cc.runReceivedMessageHandler(func() { active = cc.observationHandler.HandleNotification(response) }) {
 		return true, fmt.Errorf("cannot handle Q-Block FETCH Observe response: %w", net.ErrClosed)

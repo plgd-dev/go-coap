@@ -81,3 +81,24 @@ always requires a token. `Do` and `WriteMessage` return
 `limitparallelrequests.ErrTokenlessObserve` for a tokenless request of any
 method that carries an Observe option other than a single deregistration
 (`Observe: 1`). Set a token, or use `Observe`, which generates one.
+
+## Observe callbacks
+
+An Observe callback runs for one notification at a time, in the order the
+notifications were accepted. It may send requests on the same connection and
+wait for their responses. A notification that arrives meanwhile is delivered
+after the callback returns; if several arrive, only the newest is delivered,
+because it supersedes the others (RFC 7641, Section 3.4). A response that ends
+the observation is delivered last. Once the observation is canceled, no
+notification or response accepted afterwards is delivered; a callback for a
+notification accepted before may still run.
+
+The message passed to the callback must not be used after the callback
+returns, unless the callback hijacks it. A notification delivered after
+another callback returned is a copy of the received message that carries its
+context. TCP does not attach post-write callbacks to a notification's
+context, so `responsewriter.AfterWrite` returns false for it and registers
+nothing.
+
+Registering another observation from a callback is not supported yet: the
+callback waits until the request context ends or the connection closes.

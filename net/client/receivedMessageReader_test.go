@@ -571,3 +571,35 @@ func TestReceivedMessageReaderTryPush(t *testing.T) {
 	require.False(t, queued)
 	require.False(t, full)
 }
+
+// A handler that GoHandler starts counts as active from the moment GoHandler
+// returns: the handler that started it may return, and stopping still waits
+// for it. GoHandler does not start f once dispatch has stopped.
+func TestReceivedMessageReaderStopWaitsForGoHandler(t *testing.T) {
+	cc := newReceivedMessageReaderTestClient()
+	reader := NewReceivedMessageReader(cc, 1)
+	release := make(chan struct{})
+	finished := make(chan struct{})
+	require.True(t, reader.RunHandler(func() {
+		require.True(t, reader.GoHandler(func() {
+			<-release
+			close(finished)
+		}))
+	}))
+	called := make(chan struct{})
+	// With no active handler, StopAndThen would call f before it returns.
+	reader.StopAndThen(func() { close(called) })
+	select {
+	case <-called:
+		t.Fatal("dispatch stopped while a handler started by GoHandler was active")
+	default:
+	}
+	close(release)
+	<-finished
+	select {
+	case <-called:
+	case <-time.After(10 * time.Second):
+		t.Fatal("StopAndThen callback was not called after the handler returned")
+	}
+	require.False(t, reader.GoHandler(func() { t.Error("GoHandler started f after dispatch stopped") }))
+}
