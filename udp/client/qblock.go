@@ -185,7 +185,10 @@ func (cc *Conn) validateQBlockObserveContext(req *pool.Message, securityContext 
 }
 
 type qBlockRoute struct {
-	cc          *Conn
+	cc *Conn
+	// bodyCharged is set, under cc.qRateMu, once the Q-Block1 body sent over
+	// this route was charged at the probing rate.
+	bodyCharged bool
 	tokens      map[string]struct{}
 	mu          sync.Mutex
 	closed      bool
@@ -810,12 +813,16 @@ func (cc *Conn) qBlockProbingDelay(size int64) time.Duration {
 // individually. A received Continue or payload immediately makes the peer
 // responsive again. The RFC's jittered NON_PROBING_WAIT caps either wait.
 func (cc *Conn) qBlockProbeRate(msg *pool.Message) error {
-	control, bodyTag, size, charge, err := qBlockRateIdentity(msg)
+	control, size, charge, err := qBlockRateIdentity(msg)
 	if err != nil || !charge {
 		return err
 	}
+	var route *qBlockRoute
+	if !control {
+		route = cc.qBlockBodyRoute(msg.Token())
+	}
 	for {
-		deadline, wake := cc.qBlockRateDeadline(control, bodyTag, size)
+		deadline, wake := cc.qBlockRateDeadline(control, route, size)
 		if deadline.IsZero() {
 			return nil
 		}
@@ -834,33 +841,61 @@ func (cc *Conn) qBlockProbeRate(msg *pool.Message) error {
 	}
 }
 
-func qBlockRateIdentity(msg *pool.Message) (bool, string, int64, bool, error) {
-	control := msg.Code() == codes.RequestEntityIncomplete ||
-		(msg.Code() == codes.GET || msg.Code() == codes.FETCH) && msg.HasOption(message.QBlock2)
-	if control {
+// isQBlockRecoveryControl reports a 4.08 or a GET or FETCH for Q-Block2 blocks
+// that carries no Q-Block1 body payload (RFC 9177 Section 10.3.3, Figure 15).
+// A FETCH payload carries Q-Block1 and Q-Block2 and is charged as its body.
+func isQBlockRecoveryControl(msg *pool.Message) bool {
+	if msg.Code() == codes.RequestEntityIncomplete {
+		return true
+	}
+	if (msg.Code() != codes.GET && msg.Code() != codes.FETCH) || !msg.HasOption(message.QBlock2) {
+		return false
+	}
+	if !msg.HasOption(message.QBlock1) {
+		return true
+	}
+	size, err := msg.BodySize()
+	return err != nil || size == 0
+}
+
+// qBlockBodyRoute returns the route of the Q-Block exchange that carries the
+// body of a Q-Block1 payload. Every body is sent over its own exchange, whose
+// route holds the tokens of all its payloads, so a retransmitted first payload
+// is not charged again, even after another body was charged, but a later body
+// is, even when it reuses the Request-Tag (RFC 9175 Section 3.4). A payload
+// sent outside an exchange cannot be told apart from a new body: it has no
+// route and is charged each time.
+func (cc *Conn) qBlockBodyRoute(token message.Token) *qBlockRoute {
+	cc.qRoutesMu.Lock()
+	defer cc.qRoutesMu.Unlock()
+	return cc.qRoutes[string(token)]
+}
+
+func qBlockRateIdentity(msg *pool.Message) (bool, int64, bool, error) {
+	if isQBlockRecoveryControl(msg) {
 		wire, err := msg.MarshalWithEncoder(coder.DefaultCoder)
 		if err != nil {
-			return true, "", 0, false, err
+			return true, 0, false, err
 		}
-		return true, "", int64(len(wire)), true, nil
+		return true, int64(len(wire)), true, nil
 	}
 	if !msg.HasOption(message.QBlock1) || msg.Code() < codes.GET || msg.Code() >= 32 {
-		return false, "", 0, false, nil
+		return false, 0, false, nil
 	}
 	value, _ := msg.GetOptionUint32(message.QBlock1)
 	_, num, _, err := blockwise.DecodeQBlockOption(value)
 	if err != nil || num != 0 {
-		return false, "", 0, false, err
+		return false, 0, false, err
 	}
-	tag, err := msg.RequestTag()
-	if err != nil {
-		return false, "", 0, false, err
+	// RFC 9177 Section 4.3: every Q-Block1 payload carries a Request-Tag.
+	if _, err = msg.RequestTag(); err != nil {
+		return false, 0, false, err
 	}
 	bodySize, _ := msg.GetOptionUint32(message.Size1)
-	return false, string(tag), int64(bodySize), true, nil
+	return false, int64(bodySize), true, nil
 }
 
-func (cc *Conn) qBlockRateDeadline(control bool, bodyTag string, size int64) (time.Time, <-chan struct{}) {
+func (cc *Conn) qBlockRateDeadline(control bool, route *qBlockRoute, size int64) (time.Time, <-chan struct{}) {
 	cc.qRateMu.Lock()
 	defer cc.qRateMu.Unlock()
 	if cc.qRateWake == nil {
@@ -868,7 +903,7 @@ func (cc *Conn) qBlockRateDeadline(control bool, bodyTag string, size int64) (ti
 	}
 	last, deadline := cc.qLastControl, cc.qControlNotBefore
 	if !control {
-		if bodyTag == cc.qBodyTag {
+		if route != nil && route.bodyCharged {
 			return time.Time{}, nil
 		}
 		last, deadline = cc.qLastBody, cc.qBodyNotBefore
@@ -878,7 +913,10 @@ func (cc *Conn) qBlockRateDeadline(control bool, bodyTag string, size int64) (ti
 		if control {
 			cc.qLastControl, cc.qControlNotBefore = now, now.Add(cc.qBlockProbingDelay(size))
 		} else {
-			cc.qLastBody, cc.qBodyNotBefore, cc.qBodyTag = now, now.Add(cc.qBlockProbingDelay(size)), bodyTag
+			cc.qLastBody, cc.qBodyNotBefore = now, now.Add(cc.qBlockProbingDelay(size))
+			if route != nil {
+				route.bodyCharged = true
+			}
 		}
 		return time.Time{}, nil
 	}

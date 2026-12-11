@@ -55,6 +55,10 @@ func TestQBlockProbingRateAndPeerProgress(t *testing.T) {
 
 	msg.SetCode(codes.PUT)
 	msg.Remove(message.QBlock2)
+	msg.SetToken([]byte("body-a"))
+	bodyA, err := cc.OpenQBlockExchange(context.Background(), msg.Token())
+	require.NoError(t, err)
+	defer bodyA.Close()
 	msg.SetOptionUint32(message.QBlock1, 8)
 	msg.SetOptionUint32(message.Size1, 1024)
 	require.NoError(t, msg.SetRequestTag([]byte("body-a")))
@@ -66,8 +70,49 @@ func TestQBlockProbingRateAndPeerProgress(t *testing.T) {
 	require.NoError(t, cc.qBlockProbeRate(msg), "individual blocks are not charged as new bodies")
 	msg.SetOptionUint32(message.QBlock1, 8)
 	require.NoError(t, msg.SetRequestTag([]byte("body-b")))
+	msg.SetToken([]byte("body-b"))
 	msg.SetContext(canceled)
 	require.ErrorIs(t, cc.qBlockProbeRate(msg), context.Canceled)
+}
+
+func TestQBlockFetchBodyPayloadIsNotChargedAsControl(t *testing.T) {
+	msg := pool.NewMessage(context.Background())
+	msg.SetCode(codes.FETCH)
+	msg.SetType(message.NonConfirmable)
+	msg.SetMessageID(123)
+	msg.SetOptionUint32(message.QBlock2, 0)
+	control, _, charge, err := qBlockRateIdentity(msg)
+	require.NoError(t, err)
+	require.True(t, control)
+	require.True(t, charge)
+
+	// RFC 9177 Figure 15: a request for missing blocks has a Request-Tag and
+	// several Q-Block2 options, but no Q-Block1.
+	require.NoError(t, msg.SetRequestTag([]byte("fetch")))
+	msg.AddOptionUint32(message.QBlock2, 16)
+	control, _, charge, err = qBlockRateIdentity(msg)
+	require.NoError(t, err)
+	require.True(t, control)
+	require.True(t, charge)
+	msg.Remove(message.QBlock2)
+	msg.SetOptionUint32(message.QBlock2, 0)
+
+	msg.SetOptionUint32(message.QBlock1, 8)
+	control, _, charge, err = qBlockRateIdentity(msg)
+	require.NoError(t, err)
+	require.True(t, control, "Q-Block1 without a payload is not a body payload")
+	require.True(t, charge)
+
+	msg.SetBody(bytes.NewReader([]byte("fetch body")))
+	control, _, charge, err = qBlockRateIdentity(msg)
+	require.NoError(t, err)
+	require.False(t, control)
+	require.True(t, charge, "NUM 0 of a FETCH body is charged once")
+	msg.SetOptionUint32(message.QBlock1, 24)
+	control, _, charge, err = qBlockRateIdentity(msg)
+	require.NoError(t, err)
+	require.False(t, control)
+	require.False(t, charge, "later FETCH payload blocks are not charged")
 }
 
 func TestQBlockConfiguredProbingCapAndRouteCapacity(t *testing.T) {
@@ -584,4 +629,93 @@ func TestQBlockNotificationsForgottenOnFirstDeregistrationPayload(t *testing.T) 
 	defer cc.ReleaseMessage(first)
 	cc.checkQObservationCancellation(first)
 	require.Empty(t, cc.qNotificationMIDs)
+}
+
+func TestQBlockBodyWithAnEmptyRequestTagIsCharged(t *testing.T) {
+	cc := &Conn{session: qContextSession{ctx: context.Background()}}
+	msg := pool.NewMessage(context.Background())
+	msg.SetCode(codes.PUT)
+	msg.SetType(message.NonConfirmable)
+	msg.SetOptionUint32(message.QBlock1, 8)
+	msg.SetOptionUint32(message.Size1, 1024)
+	require.NoError(t, msg.SetRequestTag([]byte{}))
+	require.NoError(t, cc.qBlockProbeRate(msg))
+	require.Greater(t, time.Until(cc.qBodyNotBefore), time.Second,
+		"RFC 9175 allows an empty Request-Tag: its first body is charged")
+}
+
+func TestQBlockBodyOutsideAnExchangeIsChargedEachTime(t *testing.T) {
+	cc := &Conn{session: qContextSession{ctx: context.Background()}}
+	msg := pool.NewMessage(context.Background())
+	msg.SetCode(codes.PUT)
+	msg.SetType(message.NonConfirmable)
+	msg.SetToken([]byte("untracked"))
+	msg.SetOptionUint32(message.QBlock1, 8)
+	msg.SetOptionUint32(message.Size1, 1024)
+	require.NoError(t, msg.SetRequestTag([]byte("tag")))
+	require.NoError(t, cc.qBlockProbeRate(msg))
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	msg.SetContext(canceled)
+	require.ErrorIs(t, cc.qBlockProbeRate(msg), context.Canceled,
+		"a first payload sent outside an exchange cannot be told apart from a new body")
+}
+
+func TestQBlockBodyReusingARequestTagIsChargedAgain(t *testing.T) {
+	cc := &Conn{session: qContextSession{ctx: context.Background()}}
+	body := func(token string) *pool.Message {
+		msg := pool.NewMessage(context.Background())
+		msg.SetCode(codes.PUT)
+		msg.SetType(message.NonConfirmable)
+		msg.SetToken([]byte(token))
+		msg.SetOptionUint32(message.QBlock1, 8)
+		msg.SetOptionUint32(message.Size1, 1024)
+		require.NoError(t, msg.SetRequestTag([]byte{}))
+		return msg
+	}
+	first, err := cc.OpenQBlockExchange(context.Background(), []byte("first"))
+	require.NoError(t, err)
+	require.NoError(t, cc.qBlockProbeRate(body("first")))
+	require.NoError(t, cc.qBlockProbeRate(body("first")), "a retransmitted NUM0 is not a new body")
+	first.Close()
+
+	second, err := cc.OpenQBlockExchange(context.Background(), []byte("second"))
+	require.NoError(t, err)
+	defer second.Close()
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	msg := body("second")
+	msg.SetContext(canceled)
+	require.ErrorIs(t, cc.qBlockProbeRate(msg), context.Canceled,
+		"a later body that reuses the Request-Tag waits for the probing rate")
+}
+
+func TestQBlockChargedBodyIsNotChargedAgainAfterAnotherBody(t *testing.T) {
+	cc := &Conn{session: qContextSession{ctx: context.Background()}}
+	body := func(token string, ctx context.Context) *pool.Message {
+		msg := pool.NewMessage(ctx)
+		msg.SetCode(codes.FETCH)
+		msg.SetType(message.NonConfirmable)
+		msg.SetToken([]byte(token))
+		msg.SetOptionUint32(message.QBlock1, 8)
+		msg.SetOptionUint32(message.QBlock2, 0)
+		msg.SetOptionUint32(message.Size1, 1024)
+		msg.SetBody(bytes.NewReader([]byte("body")))
+		require.NoError(t, msg.SetRequestTag([]byte(token)))
+		return msg
+	}
+	first, err := cc.OpenQBlockExchange(context.Background(), []byte("first"))
+	require.NoError(t, err)
+	defer first.Close()
+	require.NoError(t, cc.qBlockProbeRate(body("first", context.Background())))
+	cc.qBlockPeerProgress()
+	second, err := cc.OpenQBlockExchange(context.Background(), []byte("second"))
+	require.NoError(t, err)
+	defer second.Close()
+	require.NoError(t, cc.qBlockProbeRate(body("second", context.Background())))
+
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	require.NoError(t, cc.qBlockProbeRate(body("first", canceled)),
+		"a retransmitted NUM0 of a charged body does not wait behind a later body")
 }
