@@ -646,7 +646,7 @@ func (b *BlockWise[C]) resolveBlock1ExchangeKey(r *pool.Message, remoteAddr net.
 			return matchingKey, nil
 		}
 	}
-	foreignKey, foreignMatches := b.findForeignBlock1Transfer(requestKey, expectedOffset)
+	foreignKey, foreignMatches := b.findForeignBlock1Transfer(requestKey, expectedOffset, blockProtectionIdentityFor(r))
 	if foreignMatches > 1 {
 		return 0, errors.New("cannot identify foreign Block1 continuation: multiple transfers match")
 	}
@@ -681,13 +681,14 @@ func (b *BlockWise[C]) findMatchingBlock1Transfer(
 func (b *BlockWise[C]) findForeignBlock1Transfer(
 	requestKey uint64,
 	expectedOffset int64,
+	identity blockProtectionIdentity,
 ) (uint64, int) {
-	// The caller has found no transfer of the request's own identity at this
-	// position, so every match here belongs to another identity.
 	// Only route a foreign fragment to an existing guard when it targets the
 	// guard's next expected offset. Other offsets are ordinary missing-block
 	// requests and must not be used to select (or disturb) another transfer.
-	return b.block1Positions.findWithCurrentPosition(block1PositionWithoutIdentity{
+	// A transfer of the request's own identity is never foreign: an untagged
+	// continuation must not join it (RFC 9175 §3).
+	return b.block1Positions.findAcceptedWithCurrentPosition(block1PositionWithoutIdentity{
 		matchingKey: requestKey,
 		received:    expectedOffset,
 	}, func(guard *messageGuard) block1PositionWithoutIdentity {
@@ -695,6 +696,8 @@ func (b *BlockWise[C]) findForeignBlock1Transfer(
 			matchingKey: guard.matchingKey,
 			received:    guard.received.Load(),
 		}
+	}, func(guard *messageGuard) bool {
+		return guard.identity != identity
 	})
 }
 

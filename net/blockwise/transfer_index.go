@@ -70,7 +70,7 @@ func (i *transferIndex[P, T]) find(positions ...P) (uint64, int) {
 	var matchingKey uint64
 	matches := 0
 	for _, position := range positions {
-		key, n := i.findLocked(position, nil)
+		key, n := i.findLocked(position, nil, nil)
 		if n == 0 {
 			continue
 		}
@@ -86,17 +86,27 @@ func (i *transferIndex[P, T]) find(positions ...P) (uint64, int) {
 }
 
 func (i *transferIndex[P, T]) findWithCurrentPosition(position P, currentPosition func(T) P) (uint64, int) {
-	i.mutex.Lock()
-	defer i.mutex.Unlock()
-	return i.findLocked(position, currentPosition)
+	return i.findAcceptedWithCurrentPosition(position, currentPosition, nil)
 }
 
-// findLocked is find for one position. The caller must hold i.mutex.
-func (i *transferIndex[P, T]) findLocked(position P, currentPosition func(T) P) (uint64, int) {
+// findAcceptedWithCurrentPosition is findWithCurrentPosition counting only
+// the transfers that accept, if not nil, reports true for.
+func (i *transferIndex[P, T]) findAcceptedWithCurrentPosition(position P, currentPosition func(T) P, accept func(T) bool) (uint64, int) {
+	i.mutex.Lock()
+	defer i.mutex.Unlock()
+	return i.findLocked(position, currentPosition, accept)
+}
+
+// findLocked is find for one position, counting only the transfers that
+// accept, if not nil, reports true for. The caller must hold i.mutex.
+func (i *transferIndex[P, T]) findLocked(position P, currentPosition func(T) P, accept func(T) bool) (uint64, int) {
 	var matchingKey uint64
 	matches := 0
 	for exchangeKey := range i.positions[position] {
 		if !i.refreshIndexed(exchangeKey, position, currentPosition) {
+			continue
+		}
+		if accept != nil && !accept(i.entries[exchangeKey].transfer) {
 			continue
 		}
 		matchingKey = exchangeKey

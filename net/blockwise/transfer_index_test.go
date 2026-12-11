@@ -16,10 +16,13 @@ import (
 
 func TestBlock1TransferIndexTracksIdentityOffsetAndExpiration(t *testing.T) {
 	r := newBlock1Receiver(t, time.Minute)
+	// The continuation below changes the token, so it is tagged (RFC 9175 §3).
+	r.requestTag = []byte("upload1")
 	matchingRequest := r.cc.AcquireMessage(t.Context())
 	defer r.cc.ReleaseMessage(matchingRequest)
 	matchingRequest.SetCode(codes.PUT)
 	matchingRequest.SetToken(r.token)
+	require.NoError(t, matchingRequest.SetRequestTag(r.requestTag))
 	matchingKey := requestMatchingKey(matchingRequest, r.remote)
 
 	require.Equal(t, codes.Continue, r.send(0, true).code)
