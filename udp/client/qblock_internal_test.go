@@ -150,6 +150,27 @@ func overflowLabel(msg *pool.Message) string {
 	return fmt.Sprintf("%d.%02d", msg.Code()>>5, msg.Code()&0x1f)
 }
 
+func TestQBlockRouteOverflowOrdersNotificationsAfterObserveTimeout(t *testing.T) {
+	// RFC 7641 §3.4: a notification received more than 128 seconds after
+	// another is fresher, whatever its Observe value.
+	route, reported := newOverflowRoute(2)
+	received := time.Now()
+	route.enqueueReceivedLocked(overflowNotification(5), received)
+	received = received.Add(observation.ObservationSequenceTimeout + time.Second)
+	route.enqueueReceivedLocked(overflowNotification(3), received)
+	payload := pool.NewMessage(context.Background())
+	payload.SetCode(codes.Content)
+	payload.SetOptionUint32(message.QBlock2, 1<<4|1<<3|6)
+	route.enqueueReceivedLocked(payload, received.Add(time.Second))
+	require.Equal(t, 1, *reported)
+	var got []string
+	for msg := route.nextMessage(); msg != nil; msg = route.nextMessage() {
+		got = append(got, overflowLabel(msg))
+		route.cc.ReleaseMessage(msg)
+	}
+	require.Equal(t, []string{"observe=3", overflowPayload}, got)
+}
+
 func TestQBlockRouteOverflowGivesUpTheLeastNeededResponse(t *testing.T) {
 	payload := func(num uint32) *pool.Message {
 		msg := pool.NewMessage(context.Background())

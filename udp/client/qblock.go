@@ -199,10 +199,18 @@ type qBlockRoute struct {
 	// messages holds the responses not yet received, oldest first, at most
 	// messageLimit of them; both are guarded by mu. messageReady wakes a
 	// receiver.
-	messages     []*pool.Message
+	messages     []qBlockQueuedResponse
 	messageLimit int64
 	messageReady chan struct{}
 	done         chan struct{}
+}
+
+// qBlockQueuedResponse is a response queued in a qBlockRoute, with the time it
+// was received, which tells whether its Observe value is still comparable
+// (RFC 7641 §3.4).
+type qBlockQueuedResponse struct {
+	msg      *pool.Message
+	received time.Time
 }
 
 func hasQBlock(msg *pool.Message) bool {
@@ -304,7 +312,7 @@ func (r *qBlockRoute) nextMessage() *pool.Message {
 	if len(r.messages) == 0 {
 		return nil
 	}
-	msg := r.messages[0]
+	msg := r.messages[0].msg
 	r.messages = slices.Delete(r.messages, 0, 1)
 	if len(r.messages) > 0 {
 		r.signalMessageLocked()
@@ -346,8 +354,8 @@ func (r *qBlockRoute) closeWithError(err error) {
 	clear(r.tokens)
 	r.cc.qActiveRoutes--
 	r.cc.qRoutesMu.Unlock()
-	for _, msg := range r.messages {
-		r.cc.ReleaseMessage(msg)
+	for _, queued := range r.messages {
+		r.cc.ReleaseMessage(queued.msg)
 	}
 	r.messages = nil
 }
@@ -448,10 +456,14 @@ func (cc *Conn) routeQBlockResponse(msg *pool.Message) bool {
 // deregistration, is given up only for lack of anything else; a separate
 // payload of such a response counts as a Q-Block2 payload. The responses kept stay in the order they came.
 func (r *qBlockRoute) enqueueLocked(msg *pool.Message) {
-	r.messages = append(r.messages, msg)
+	r.enqueueReceivedLocked(msg, time.Now())
+}
+
+func (r *qBlockRoute) enqueueReceivedLocked(msg *pool.Message, received time.Time) {
+	r.messages = append(r.messages, qBlockQueuedResponse{msg: msg, received: received})
 	if int64(len(r.messages)) > r.messageLimit {
 		victim := qBlockRouteVictim(r.messages)
-		r.cc.ReleaseMessage(r.messages[victim])
+		r.cc.ReleaseMessage(r.messages[victim].msg)
 		r.cc.errors(errors.New("Q-Block response route capacity exhausted"))
 		r.messages = slices.Delete(r.messages, victim, victim+1)
 	}
@@ -468,16 +480,17 @@ func isQBlockRouteNotification(msg *pool.Message) bool {
 
 // qBlockRouteVictim returns the index of the response to give up: the stalest
 // superseded notification, or else the newest of the least needed responses.
-func qBlockRouteVictim(queued []*pool.Message) int {
-	var freshest *pool.Message
-	for _, msg := range queued {
-		if isQBlockRouteNotification(msg) && (freshest == nil || qBlockNotificationFresher(msg, freshest)) {
-			freshest = msg
+func qBlockRouteVictim(queued []qBlockQueuedResponse) int {
+	freshest := -1
+	for i, q := range queued {
+		if isQBlockRouteNotification(q.msg) && (freshest < 0 || qBlockNotificationFresher(q, queued[freshest])) {
+			freshest = i
 		}
 	}
-	keep := func(msg *pool.Message) int {
+	keep := func(q qBlockQueuedResponse) int {
+		msg := q.msg
 		switch {
-		case isQBlockRouteNotification(msg) && qBlockNotificationFresher(freshest, msg):
+		case isQBlockRouteNotification(msg) && qBlockNotificationFresher(queued[freshest], q):
 			return 0
 		case isQBlockRouteNotification(msg):
 			return 2
@@ -506,16 +519,23 @@ func qBlockRouteVictim(queued []*pool.Message) int {
 }
 
 // qBlockNotificationFresher reports whether notification a is fresher than b:
-// by the authenticated sequence when both carry one, otherwise by the Observe
-// value in serial arithmetic (RFC 7641 §3.4).
-func qBlockNotificationFresher(a, b *pool.Message) bool {
-	sa, aok := observation.AuthenticatedSequenceNumber(a.Context())
-	sb, bok := observation.AuthenticatedSequenceNumber(b.Context())
+// by the authenticated sequence when both carry one, otherwise as RFC 7641
+// §3.4 orders them: a notification received more than 128 seconds after the
+// other is fresher, else the Observe value decides in serial arithmetic.
+func qBlockNotificationFresher(a, b qBlockQueuedResponse) bool {
+	sa, aok := observation.AuthenticatedSequenceNumber(a.msg.Context())
+	sb, bok := observation.AuthenticatedSequenceNumber(b.msg.Context())
 	if aok && bok {
 		return sa > sb
 	}
-	va, errA := a.Observe()
-	vb, errB := b.Observe()
+	switch {
+	case a.received.Sub(b.received) > observation.ObservationSequenceTimeout:
+		return true
+	case b.received.Sub(a.received) > observation.ObservationSequenceTimeout:
+		return false
+	}
+	va, errA := a.msg.Observe()
+	vb, errB := b.msg.Observe()
 	if errA != nil || errB != nil {
 		return false
 	}
