@@ -597,8 +597,12 @@ func makeWriteReq[C Client](t *testing.T, sender, receiver *BlockWise[C], limits
 	receiverMaxSZX, receiverMaxMessageSize := limits.receiverMaxSZX, limits.receiverMaxMessageSize
 	return func(req *pool.Message) error {
 		c := make(chan bool, 1)
+		// done is closed when the goroutine returns, so it does not log
+		// through t after the test ended.
+		done := make(chan struct{})
 		var requestTag []byte
 		go func() {
+			defer close(done)
 			var roReq *pool.Message
 			roReq = req
 			for {
@@ -636,6 +640,7 @@ func makeWriteReq[C Client](t *testing.T, sender, receiver *BlockWise[C], limits
 			}
 		}()
 		<-c
+		<-done
 		return nil
 	}
 }
