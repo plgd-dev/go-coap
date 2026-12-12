@@ -516,6 +516,12 @@ var q2SendFailures = map[string]struct {
 	"deadline before sending": {
 		fmt.Errorf("not sent: %w", context.DeadlineExceeded), false,
 	},
+	// The first payload is sent with the context of the notification; a
+	// deadline of that context shorter than MAX_TRANSMIT_WAIT ends it first
+	// and keeps the observer (see WriteNotification).
+	"context deadline while waiting for the ACK": {
+		fmt.Errorf("cannot write request: %w", context.DeadlineExceeded), false,
+	},
 	"datagram too large": {fmt.Errorf("%w: datagram exceeds limit", ErrQBlockTooLarge), false},
 	"disabled":           {ErrQBlockDisabled, false},
 	"local error":        {errors.New("cannot protect message"), false},
@@ -1187,4 +1193,38 @@ func TestQBlockCancelNotificationObservationKeepsNewerRegistration(t *testing.T)
 	engine.cancelQNotificationObservationLocked(stale)
 	engine.q2SendMu.Unlock()
 	require.Same(t, newer, engine.qObservations[registrationKey])
+}
+
+// A newer notification whose first CON payload is still pending when the
+// observer is removed fails with ErrQBlockObservationCanceled, as later ones
+// do.
+func TestQBlockConfirmableNotificationInFlightFailsWithCanceledObservation(t *testing.T) {
+	cc, engine, request := newNotificationTestEngine(t, func(err error) { t.Error(err) })
+	key := q2TransferKey(request, nil)
+	handled, err := engine.WriteNotification(newTestNotification(request, 1), nil)
+	require.True(t, handled)
+	require.NoError(t, err)
+	old := engine.q2Senders[key]
+	require.NotNil(t, old)
+
+	started := make(chan struct{})
+	cc.hook = func(msg *pool.Message) error {
+		close(started)
+		<-msg.Context().Done()
+		return msg.Context().Err()
+	}
+	result := make(chan error, 1)
+	go func() {
+		_, writeErr := engine.WriteNotification(newTestNotification(request, 2), nil)
+		result <- writeErr
+	}()
+	<-started
+	engine.endQ2AsyncSend(key, old, fmt.Errorf("cannot write request: %w", ErrMessageNotAcknowledged), true)
+	select {
+	case err = <-result:
+	case <-time.After(time.Second):
+		require.FailNow(t, "the pending first payload was not canceled")
+	}
+	require.ErrorIs(t, err, ErrQBlockObservationCanceled)
+	requireNoQRetained(t, engine)
 }

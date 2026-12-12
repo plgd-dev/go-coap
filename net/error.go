@@ -3,6 +3,7 @@ package net
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 
@@ -24,6 +25,13 @@ var (
 	// serves as many connections as its MaxConnections allows, when it refuses
 	// a new connection or stops accepting them.
 	ErrMaxConnectionsReached = errors.New("coap: maximum connections reached")
+	// ErrMessageNotAcknowledged reports a Confirmable message that got neither
+	// an ACK nor a Reset after its last retransmission (RFC 7252 Section 4.2).
+	// It wraps context.DeadlineExceeded.
+	ErrMessageNotAcknowledged = fmt.Errorf("confirmable message not acknowledged after the last retransmission: %w", context.DeadlineExceeded)
+	// ErrMessageReset reports a Confirmable message that the peer rejected
+	// with a Reset (RFC 7252 Section 4.2).
+	ErrMessageReset = errors.New("message rejected by peer with Reset")
 )
 
 // IsLostDatagramError reports whether a datagram write failed in a way that

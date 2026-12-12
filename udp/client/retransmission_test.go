@@ -13,7 +13,6 @@ import (
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
-	"github.com/plgd-dev/go-coap/v3/net/blockwise"
 	"github.com/plgd-dev/go-coap/v3/net/monitor/inactivity"
 	"github.com/plgd-dev/go-coap/v3/net/responsewriter"
 	coapSync "github.com/plgd-dev/go-coap/v3/pkg/sync"
@@ -508,7 +507,10 @@ func TestMidElementRepeatedRetransmissionFailuresAreBounded(t *testing.T) {
 
 	req := cc.AcquireMessage(context.Background())
 	defer cc.ReleaseMessage(req)
-	require.ErrorIs(t, cc.waitForAcknowledge(req, waitForAcknowledge), context.DeadlineExceeded)
+	ackErr := cc.waitForAcknowledge(req, waitForAcknowledge)
+	require.ErrorIs(t, ackErr, context.DeadlineExceeded)
+	require.ErrorIs(t, ackErr, ErrMessageNotAcknowledged,
+		"a message none of whose retransmissions could be written is not acknowledged after the last one")
 
 	_, ok := cc.midHandlerContainer.Load(mid)
 	require.False(t, ok)
@@ -945,7 +947,7 @@ func TestStopReceivedMessageProcessingWaitsForBlock2ContinuationAfterWrite(t *te
 }
 
 // A CON message that is not acknowledged after its last retransmission fails
-// with blockwise.ErrMessageNotAcknowledged, which tells the Q-Block engine to
+// with ErrMessageNotAcknowledged, which tells the Q-Block engine to
 // remove the observer of a notification (RFC 7641 Section 4.5). A message
 // whose context deadline passed first fails with context.DeadlineExceeded
 // only. Both wrap context.DeadlineExceeded.
@@ -985,10 +987,42 @@ func TestMIDHandlerExpiryTellsExhaustedRetransmissions(t *testing.T) {
 			select {
 			case ackErr := <-waitForAcknowledge:
 				require.ErrorIs(t, ackErr, context.DeadlineExceeded)
-				require.Equal(t, tc.exhausted, errors.Is(ackErr, blockwise.ErrMessageNotAcknowledged), "%v", ackErr)
+				require.Equal(t, tc.exhausted, errors.Is(ackErr, ErrMessageNotAcknowledged), "%v", ackErr)
 			case <-time.After(time.Second):
 				require.FailNow(t, "the expired message was not reported")
 			}
+		})
+	}
+}
+
+// notAcknowledged compares the context deadline of a message with the end of
+// the timeout of its last retransmission, whenever the expiration check runs.
+func TestMidElementNotAcknowledged(t *testing.T) {
+	const maxRetransmit = 4
+	start := time.Now()
+	const ackTimeout = 100 * time.Millisecond
+	// The timeout of the 4th retransmission is 16 ACK timeouts.
+	exhaustedAt := start.Add(16 * ackTimeout)
+	for name, tc := range map[string]struct {
+		retransmit uint32
+		deadline   time.Time
+		now        time.Time
+		expired    bool
+		notAcked   bool
+	}{
+		"last retransmission timed out":        {retransmit: 4, now: exhaustedAt.Add(time.Millisecond), expired: true, notAcked: true},
+		"last retransmission still waiting":    {retransmit: 4, now: exhaustedAt.Add(-time.Millisecond)},
+		"retransmissions left":                 {retransmit: 3, now: exhaustedAt.Add(time.Hour)},
+		"deadline before the last timeout":     {retransmit: 4, deadline: exhaustedAt.Add(-time.Millisecond), now: exhaustedAt.Add(time.Hour), expired: true},
+		"deadline after the last timeout":      {retransmit: 4, deadline: exhaustedAt.Add(time.Millisecond), now: exhaustedAt.Add(time.Hour), expired: true, notAcked: true},
+		"deadline with retransmissions left":   {retransmit: 2, deadline: start, now: start.Add(time.Millisecond), expired: true},
+		"deadline checked before the last one": {retransmit: 4, deadline: start, now: exhaustedAt.Add(-time.Millisecond), expired: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := &midElement{start: start, deadline: tc.deadline, acknowledgeTimeout: ackTimeout}
+			m.retransmit.Store(tc.retransmit)
+			require.Equal(t, tc.expired, m.IsExpired(tc.now, maxRetransmit))
+			require.Equal(t, tc.notAcked, m.notAcknowledged(tc.now, maxRetransmit))
 		})
 	}
 }

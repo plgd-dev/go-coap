@@ -37,8 +37,12 @@ type q2SendTransfer struct {
 	terminalObservationKey string
 	// observation is the registration whose notification, with an Observe
 	// option, the transfer carries, or nil.
-	observation   *qObservation
-	recoveryUntil time.Time
+	observation *qObservation
+	// observationCanceled marks a transfer ended because its observation was
+	// canceled, so that its WriteNotification returns
+	// ErrQBlockObservationCanceled.
+	observationCanceled bool
+	recoveryUntil       time.Time
 	// superseded marks a transfer whose resource was answered again by an
 	// unretained single-block response. Only a request with the token of the
 	// transfer still reaches it; the go-coap client recovers with new tokens.

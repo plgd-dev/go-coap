@@ -60,6 +60,7 @@ func (b *Engine[C]) cancelQObservationLocked(observation *qObservation) {
 	b.rememberQCancellationLocked(observation.registrationKey)
 	b.qReleaseTransfer()
 	if transfer := b.q2Senders[observation.key]; transfer != nil {
+		transfer.observationCanceled = true
 		delete(b.q2Senders, observation.key)
 		b.cancelQ2PendingSendsLocked(transfer)
 		b.q2SendBytes -= transfer.size
@@ -157,7 +158,18 @@ func (b *Engine[C]) dropQObservationBodyLocked(previous *qObservation) {
 // cannot be retained within the budgets, it returns ErrQBlockTooLarge and the
 // observation stays registered. For an observation that was canceled, for
 // example because the client did not acknowledge a CON notification (RFC 7641
-// Section 4.5), it returns ErrQBlockObservationCanceled.
+// Section 4.5), it returns ErrQBlockObservationCanceled; the caller should
+// then drop the observer, since the engine remembers the cancellation only
+// for a limited time and number of observations, after which it no longer
+// handles the notification.
+//
+// The first payload of a CON notification is sent with the context of
+// response. If that context ends before the payload is acknowledged or its
+// last retransmission times out (MAX_TRANSMIT_WAIT, RFC 7252 Section 4.8.2),
+// the call fails with the context error and the observer stays registered:
+// with a shorter deadline, a client that is gone is never detected by a
+// notification that fits in one payload. Give such notifications no deadline,
+// or one longer than MAX_TRANSMIT_WAIT.
 func (b *Engine[C]) WriteNotification(response *pool.Message, remote net.Addr) (bool, error) {
 	generation, handled, err := b.registeredQNotification(response, remote)
 	if !handled {
@@ -238,12 +250,16 @@ func (b *Engine[C]) sendQ2FirstNotificationPayload(transport Transport, key stri
 }
 
 // q2NotificationSupersededError returns ErrQBlockNotificationSuperseded when a
-// newer notification replaced transfer, and err otherwise.
+// newer notification replaced transfer, ErrQBlockObservationCanceled when its
+// observation was canceled, and err otherwise.
 func (b *Engine[C]) q2NotificationSupersededError(transfer *q2SendTransfer, err error) error {
 	b.q2SendMu.Lock()
 	defer b.q2SendMu.Unlock()
-	if transfer.replaced {
+	switch {
+	case transfer.replaced:
 		return ErrQBlockNotificationSuperseded
+	case transfer.observationCanceled:
+		return ErrQBlockObservationCanceled
 	}
 	return err
 }
