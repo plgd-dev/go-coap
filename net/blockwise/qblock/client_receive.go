@@ -504,14 +504,15 @@ func (s *q2BodyReceiver[C]) add(response *pool.Message, num int64, more bool) (b
 	if err != nil {
 		return false, false, err
 	}
-	if !s.b.qReserveBytes(int64(len(payload))) {
+	cost := qBlockCost(payload)
+	if !s.b.qReserveBytes(cost) {
 		return false, false, ErrQBlockTooLarge
 	}
 	complete, duplicate, err := s.assembly.Add(num, more, payload)
 	if duplicate || err != nil {
-		s.b.qReleaseBytes(int64(len(payload)))
+		s.b.qReleaseBytes(cost)
 	} else {
-		s.retainedBytes += int64(len(payload))
+		s.retainedBytes += cost
 	}
 	return complete, duplicate, err
 }

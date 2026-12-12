@@ -203,9 +203,10 @@ replayed by a continuation.
 
 Experimental limits are 16 MiB and 65,536 blocks per body, with separate
 per-peer and process-wide body, transfer, and token budgets. A connection has
-a combined 32 MiB retained-body budget and 128 transfer/observation slots across
-both directions; process-wide limits are 256 MiB and 8,192 slots. Failed
-reservations roll back both counters. An active observation, its retained
+a combined 40 MiB retained-body budget and 128 transfer/observation slots across
+both directions; process-wide limits are 256 MiB and 8,192 slots. Partial
+assemblies charge each retained block's payload plus 96 bytes for bookkeeping.
+Failed reservations roll back both counters. An active observation, its retained
 registration response, and its latest Q-Block2 notification share one transfer
 slot. If a replacement notification cannot reserve its full body alongside the
 old one, it borrows the old body's byte quota and requires budget only for
@@ -231,9 +232,13 @@ non-2.xx notification, which carries no Observe option (RFC 7641 section
 recovery/retention lifetime, not the legacy `WithBlockwise` timeout.
 `options.WithBlockwiseMaxReceiveBodySize` lowers the Q-Block1 body limit as
 well as the classic Block1 limit; a nonpositive value keeps the 16 MiB Q-Block1
-default, and a value above the 32 MiB retained-body budget cannot admit a
-larger body. Congestion and recovery defaults can be customized as described
-above.
+default. Q-Block1 bodies are also bounded by the 40 MiB
+retained-body budget, which charges 96 bytes of bookkeeping per block: a Q-Block1
+body is admitted only up to 34 MiB (40 MiB less the bookkeeping of 65,536
+blocks), and the Size1 of a 4.13 response advertises at most 34 MiB, or the
+configured limit if it is lower. With a limit above 16 MiB, a large upload and a
+16 MiB response may not fit in the budget at the same time.
+Congestion and recovery defaults can be customized as described above.
 Proxy and tokenless Q operations are unsupported. Reliable-transport Q is
 outside this implementation. UDP Q-Block1 uploads and Q-Block2 downloads can
 be protected end to end with OSCORE; Q-Block options remain encrypted as

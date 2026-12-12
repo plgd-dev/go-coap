@@ -88,8 +88,9 @@ Links below are relative to this document.
   wire-option range support. Application delivery still needs body-sized storage;
   this is not a streaming API.
 
-Review regressions additionally cover combined per-engine quotas (32 MiB and
-128 transfer/observation slots, below the process-wide 256 MiB/8,192 limits),
+Review regressions additionally cover combined per-engine quotas (40 MiB,
+including per-block bookkeeping, and 128 transfer/observation slots, below the
+process-wide 256 MiB/8,192 limits),
 atomic reservation rollback and cleanup, empty-body missing lists, rejection of
 NUM at the end of a nonempty body, terminal Observe delivery/cleanup,
 single-payload CON sets without recovery, and Q1 timer overflow guards.

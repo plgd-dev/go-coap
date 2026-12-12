@@ -176,9 +176,15 @@ func (b *Engine[C]) sendServiceUnavailable(w *responsewriter.ResponseWriter[C], 
 }
 
 func (b *Engine[C]) sendEntityTooLarge(w *responsewriter.ResponseWriter[C], token message.Token) {
+	blocks.SendEntityTooLarge(b.cc, w, token, b.q1MaxBodySize())
+}
+
+// q1MaxBodySize is the largest Q-Block1 body the engine admits: the configured
+// limit (or the default), but never more than the engine budget can retain.
+func (b *Engine[C]) q1MaxBodySize() int64 {
 	limit := b.maxReceiveBodySize
 	if limit <= 0 {
 		limit = q1DefaultMaxBodySize
 	}
-	blocks.SendEntityTooLarge(b.cc, w, token, limit)
+	return min(limit, qEngineMaxQ1BodySize)
 }

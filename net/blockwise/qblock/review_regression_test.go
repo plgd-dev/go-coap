@@ -176,7 +176,7 @@ func TestQBlockObserveReplacementRetainsNewResponseCache(t *testing.T) {
 }
 
 func TestQBlockTooLargeAdvertisesEffectiveLimit(t *testing.T) {
-	for _, limit := range []int64{0, 1024} {
+	for _, limit := range []int64{0, 1024, qEngineMaxQ1BodySize, 1 << 30} {
 		cc := newTestClient()
 		var reported error
 		engine := New(cc, func(err error) { reported = err })
@@ -185,6 +185,9 @@ func TestQBlockTooLargeAdvertisesEffectiveLimit(t *testing.T) {
 		if effective == 0 {
 			effective = q1DefaultMaxBodySize
 		}
+		// A configured limit above what the engine budget can retain is not
+		// advertised in Size1.
+		effective = min(effective, qEngineMaxQ1BodySize)
 		request := pool.NewMessage(context.Background())
 		request.SetCode(codes.PUT)
 		request.SetType(message.NonConfirmable)
@@ -206,6 +209,61 @@ func TestQBlockTooLargeAdvertisesEffectiveLimit(t *testing.T) {
 		cc.ReleaseMessage(writer.Message())
 		engine.CloseQBlockTransfers()
 	}
+}
+
+func TestQBlock1AdmissionMatchesAdvertisedBudgetLimit(t *testing.T) {
+	bytesBefore, transfersBefore := qRetainedBytes.Load(), qRetainedTransfers.Load()
+	cc := newTestClient()
+	var reported error
+	engine := New(cc, func(err error) { reported = err })
+	defer engine.CloseQBlockTransfers()
+	// A configured limit above the budget must neither be advertised nor
+	// admitted, even at a block size that stays within MaxTrackedBlocks.
+	engine.SetMaxReceiveBodySize(1 << 30)
+
+	request := pool.NewMessage(context.Background())
+	request.SetCode(codes.PUT)
+	request.SetType(message.NonConfirmable)
+	request.SetToken([]byte("budget"))
+	require.NoError(t, request.SetRequestTag([]byte("tag")))
+	request.SetOptionUint32(message.QBlock1, 8|uint32(SZX1024))
+	request.SetOptionUint32(message.Size1, uint32(qEngineMaxQ1BodySize+1))
+	request.SetBody(bytes.NewReader(make([]byte, SZX1024.Size())))
+	writer := responsewriter.New(cc.AcquireMessage(context.Background()), cc)
+	engine.Handle(writer, request, SZX1024, nil,
+		func(*responsewriter.ResponseWriter[*testClient], *pool.Message) {
+			t.Fatal("oversized request reached application")
+		})
+	require.Equal(t, codes.RequestEntityTooLarge, writer.Message().Code())
+	require.ErrorIs(t, reported, ErrQBlockTooLarge)
+	size, err := writer.Message().GetOptionUint32(message.Size1)
+	require.NoError(t, err)
+	require.Equal(t, uint32(qEngineMaxQ1BodySize), size)
+	require.Empty(t, engine.q1Receivers)
+	cc.ReleaseMessage(writer.Message())
+
+	admitted := pool.NewMessage(context.Background())
+	admitted.SetType(message.NonConfirmable)
+	p := q1Parameters{szx: SZX1024, bodySize: uint32(qEngineMaxQ1BodySize), more: true}
+	transfer, err := engine.q1TransferLocked(admitted, "maximum", p)
+	require.NoError(t, err, "a body of exactly the advertised limit is admitted")
+	require.Equal(t, qEngineMaxQ1BodySize, transfer.assembly.bodySize)
+	// The whole body, with the bookkeeping of all its blocks, fits in the budget.
+	payload := make([]byte, SZX1024.Size())
+	blockCount := qEngineMaxQ1BodySize / SZX1024.Size()
+	for num := range blockCount {
+		p.num = num
+		p.more = num < blockCount-1
+		complete, duplicate, err := engine.addQ1PayloadLocked("maximum", transfer, transfer.assembly, p, payload)
+		require.NoError(t, err)
+		require.False(t, duplicate)
+		require.Equal(t, !p.more, complete)
+	}
+	require.Equal(t, qEngineMaxQ1BodySize+blockCount*qBlockOverhead, engine.qRetainedBytes.Load())
+
+	engine.CloseQBlockTransfers()
+	require.Equal(t, bytesBefore, qRetainedBytes.Load())
+	require.Equal(t, transfersBefore, qRetainedTransfers.Load())
 }
 
 type modeTrackingExchange struct {
