@@ -1160,7 +1160,8 @@ func qProbeBadOptionRelevant(response *pool.Message) bool {
 	if strings.Contains(text, "q-block2") {
 		return true
 	}
-	if !strings.Contains(text, "option") {
+	// A size-bounded diagnostic may carry only the option numbers.
+	if !strings.Contains(text, "option") && !isBareOptionList(text) {
 		return false
 	}
 	for _, number := range strings.FieldsFunc(text, func(r rune) bool { return r < '0' || r > '9' }) {
@@ -1169,6 +1170,21 @@ func qProbeBadOptionRelevant(response *pool.Message) bool {
 		}
 	}
 	return false
+}
+
+// isBareOptionList reports whether text is a comma-separated list of option
+// numbers, optionally ending with the ",..." truncation marker.
+func isBareOptionList(text string) bool {
+	text = strings.TrimSuffix(text, ",...")
+	if text == "" {
+		return false
+	}
+	for _, number := range strings.Split(text, ",") {
+		if number == "" || strings.Trim(number, "0123456789") != "" {
+			return false
+		}
+	}
+	return true
 }
 
 func qOptionCount(msg *pool.Message, id message.OptionID) int {
@@ -1258,6 +1274,54 @@ func (cc *Conn) waitForAcknowledge(req *pool.Message, waitForResponseChan chan e
 	}
 }
 
+// registerConfirmableMessage stores the message ID handler for a confirmable
+// req and returns it with the functions that undo the registration.
+func (cc *Conn) registerConfirmableMessage(req *pool.Message, handler HandlerFunc, waitForAcknowledge chan error, midCleanup func()) (*midElement, fn.FuncList, error) {
+	var closeFns fn.FuncList
+	messageID := req.MessageID()
+	msg := cc.AcquireMessage(req.Context())
+	if err := req.Clone(msg); err != nil {
+		cc.ReleaseMessage(msg)
+		return nil, nil, fmt.Errorf("cannot clone message: %w", err)
+	}
+	if req.Code() >= codes.GET && req.Code() < 32 || req.HasOption(message.QBlock1) || req.HasOption(message.QBlock2) {
+		if err := cc.acquireOutstandingInteraction(req.Context()); err != nil {
+			cc.ReleaseMessage(msg)
+			return nil, nil, err
+		}
+		closeFns = append(closeFns, func() {
+			cc.releaseOutstandingInteraction()
+		})
+	}
+	deadline, _ := req.Context().Deadline()
+	created := time.Now()
+	element := &midElement{
+		handler:            handler,
+		created:            created,
+		start:              created,
+		deadline:           deadline,
+		acknowledgeTimeout: cc.transmission.nextAcknowledgeTimeout(),
+		waitForAcknowledge: waitForAcknowledge,
+		// The first transmission is in progress.
+		retransmitting: true,
+		private: struct {
+			sync.Mutex
+			msg *pool.Message
+		}{msg: msg},
+	}
+	if _, loaded := cc.midHandlerContainer.LoadOrStore(messageID, element); loaded {
+		closeFns.Execute()
+		return nil, nil, fmt.Errorf("cannot insert mid(%v) handler: %w", messageID, coapErrors.ErrKeyAlreadyExists)
+	}
+	if midCleanup != nil {
+		closeFns = append(closeFns, midCleanup)
+	}
+	closeFns = append(closeFns, func() {
+		cc.removeMidHandlerIfCurrent(messageID, element)
+	})
+	return element, closeFns, nil
+}
+
 // prepareWriteMessage registers req for its acknowledgement and returns the
 // function that removes it again and the function to call once the write of
 // its first transmission has ended, with or without a transient error. Until
@@ -1270,47 +1334,11 @@ func (cc *Conn) prepareWriteMessage(req *pool.Message, handler HandlerFunc, wait
 	// Only confirmable messages ever match an message ID
 	switch req.Type() {
 	case message.Confirmable:
-		messageID := req.MessageID()
-		msg := cc.AcquireMessage(req.Context())
-		if err := req.Clone(msg); err != nil {
-			cc.ReleaseMessage(msg)
-			return nil, nil, fmt.Errorf("cannot clone message: %w", err)
+		var err error
+		element, closeFns, err = cc.registerConfirmableMessage(req, handler, waitForAcknowledge, midCleanup)
+		if err != nil {
+			return nil, nil, err
 		}
-		if req.Code() >= codes.GET && req.Code() < 32 || req.HasOption(message.QBlock1) || req.HasOption(message.QBlock2) {
-			if err := cc.acquireOutstandingInteraction(req.Context()); err != nil {
-				cc.ReleaseMessage(msg)
-				return nil, nil, err
-			}
-			closeFns = append(closeFns, func() {
-				cc.releaseOutstandingInteraction()
-			})
-		}
-		deadline, _ := req.Context().Deadline()
-		created := time.Now()
-		element = &midElement{
-			handler:            handler,
-			created:            created,
-			start:              created,
-			deadline:           deadline,
-			acknowledgeTimeout: cc.transmission.nextAcknowledgeTimeout(),
-			waitForAcknowledge: waitForAcknowledge,
-			// The first transmission is in progress.
-			retransmitting: true,
-			private: struct {
-				sync.Mutex
-				msg *pool.Message
-			}{msg: msg},
-		}
-		if _, loaded := cc.midHandlerContainer.LoadOrStore(messageID, element); loaded {
-			closeFns.Execute()
-			return nil, nil, fmt.Errorf("cannot insert mid(%v) handler: %w", messageID, coapErrors.ErrKeyAlreadyExists)
-		}
-		if midCleanup != nil {
-			closeFns = append(closeFns, midCleanup)
-		}
-		closeFns = append(closeFns, func() {
-			cc.removeMidHandlerIfCurrent(messageID, element)
-		})
 	case message.NonConfirmable:
 		/* TODO need to acquireOutstandingInteraction
 		if req.Code() >= codes.GET && req.Code() <= codes.DELETE {
@@ -2933,7 +2961,7 @@ func newMalformedMessageError(err error, datagram []byte, req *pool.Message) *Ma
 	return malformedErr
 }
 
-func (cc *Conn) processUnknownCriticalOptions(req *pool.Message) (bool, error) {
+func (cc *Conn) processUnknownCriticalOptions(req *pool.Message, requestSize int) (bool, error) {
 	if (req.Type() != message.Confirmable && req.Type() != message.NonConfirmable) || req.Code() < codes.GET || req.Code() >= 32 {
 		return false, nil
 	}
@@ -2955,7 +2983,7 @@ func (cc *Conn) processUnknownCriticalOptions(req *pool.Message) (bool, error) {
 	if req.Type() == message.Confirmable {
 		// RFC 7252 section 5.4.1: a NON message with an unrecognized critical
 		// option must be rejected (section 4.3), so it is dropped without a reply.
-		err = cc.respondUnknownCriticalOptions(req, unknownCriticalOpts)
+		err = cc.respondUnknownCriticalOptions(req, unknownCriticalOpts, requestSize)
 	}
 	cc.ReleaseMessage(req)
 	return true, err
@@ -3031,7 +3059,7 @@ func (cc *Conn) process(cm *coapNet.ControlMessage, datagram []byte, nonBlocking
 	if cc.processIncomingOSCOREMessage(req, datagram) {
 		return nil
 	}
-	if handled, processErr := cc.processUnknownCriticalOptions(req); handled {
+	if handled, processErr := cc.processUnknownCriticalOptions(req, len(datagram)); handled {
 		return processErr
 	}
 	if accepted, err := cc.monitorRequest(req); !accepted {
@@ -3408,7 +3436,14 @@ func isQRequestInAckOrReset(req *pool.Message) bool {
 		req.Type() != message.Confirmable && req.Type() != message.NonConfirmable
 }
 
-func (cc *Conn) respondUnknownCriticalOptions(req *pool.Message, unknownCriticalOpts []message.OptionID) error {
+// maxBadOptionDiagnosticSize returns the largest diagnostic payload that keeps
+// a 4.02 Bad Option reply no larger than its requestSize-byte request.
+func maxBadOptionDiagnosticSize(requestSize, tokenLen int) int {
+	// Header + Token, then a one-byte Content-Format option and payload marker.
+	return requestSize - (4 + tokenLen + 1 + 1)
+}
+
+func (cc *Conn) respondUnknownCriticalOptions(req *pool.Message, unknownCriticalOpts []message.OptionID, requestSize int) error {
 	resp := cc.AcquireMessage(req.Context())
 	defer cc.ReleaseMessage(resp)
 
@@ -3416,8 +3451,14 @@ func (cc *Conn) respondUnknownCriticalOptions(req *pool.Message, unknownCritical
 	resp.SetToken(req.Token())
 	resp.SetType(message.Acknowledgement)
 	resp.SetMessageID(req.MessageID())
-	resp.SetContentFormat(message.TextPlain)
-	resp.SetBody(bytes.NewReader([]byte(client.FormatUnknownCriticalOptionsDiagnostic(unknownCriticalOpts))))
+	// Keep the diagnostic within the triggering datagram to avoid an oversized
+	// reply that can exceed the peer's accepted MTU.
+	maxDiagnosticSize := maxBadOptionDiagnosticSize(requestSize, len(req.Token()))
+	diagnostic := client.FormatBoundedUnknownCriticalOptionsDiagnostic(unknownCriticalOpts, maxDiagnosticSize)
+	if len(diagnostic) > 0 {
+		resp.SetContentFormat(message.TextPlain)
+		resp.SetBody(bytes.NewReader(diagnostic))
+	}
 
 	cc.setControlInformation(req.ControlMessage())
 	cc.upsertReplyControlInformation(resp, req.ControlMessage())

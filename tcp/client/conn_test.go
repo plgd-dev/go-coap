@@ -486,7 +486,7 @@ func TestInternalTCPOSCOREReplayStoreFailureIsDropped(t *testing.T) {
 	handled := make(chan struct{})
 	go func() {
 		defer close(handled)
-		drop, handleErr := session.handleReceivedRequest(cc, request)
+		drop, handleErr := session.handleReceivedRequest(cc, request, 0)
 		if handleErr != nil || !drop {
 			reported <- errors.New("failed to drop internally-faulted OSCORE request")
 		}
