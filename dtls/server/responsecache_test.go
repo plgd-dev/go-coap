@@ -16,6 +16,7 @@ import (
 	"github.com/plgd-dev/go-coap/v3/net/blockwise"
 	"github.com/plgd-dev/go-coap/v3/net/responsewriter"
 	"github.com/plgd-dev/go-coap/v3/options"
+	"github.com/plgd-dev/go-coap/v3/test/legacyack"
 	"github.com/plgd-dev/go-coap/v3/udp/client"
 	"github.com/plgd-dev/go-coap/v3/udp/coder"
 	"github.com/stretchr/testify/require"
@@ -129,41 +130,21 @@ func responseCacheLimitScenario(t *testing.T, maxEntries uint32, serve func(opts
 }
 
 // The DTLS server passes WithLegacyACKBlock2Continuation to the connections it
-// creates: an ACK carrying a next-block request reaches the handler only with
-// the option (RFC 7252 §4.2).
+// creates: an ACK carrying the next Block2 request of a Confirmable Block2
+// response is served only with the option (RFC 7252 §4.2).
 func TestServerLegacyACKBlock2ContinuationReachesConn(t *testing.T) {
 	for _, legacy := range []bool{false, true} {
 		t.Run("legacy="+strconv.FormatBool(legacy), func(t *testing.T) {
-			var handled atomic.Int32
 			opts := []server.Option{
-				options.WithBlockwise(false, blockwise.SZX1024, time.Second),
-				options.WithHandlerFunc(func(w *responsewriter.ResponseWriter[*client.Conn], _ *pool.Message) {
-					handled.Add(1)
-					_ = w.SetResponse(codes.Content, message.TextPlain, nil)
-				}),
+				options.WithBlockwise(true, blockwise.SZX1024, legacyack.TransferTimeout),
+				options.WithTransmission(1, legacyack.AckTimeout, legacyack.MaxRetransmit),
+				options.WithHandlerFunc(legacyack.Handler),
 			}
 			if legacy {
 				opts = append(opts, options.WithLegacyACKBlock2Continuation())
 			}
 			send, read := serveDTLS(t, opts...)
-			req := pool.NewMessage(context.Background())
-			req.SetType(message.Acknowledgement)
-			req.SetCode(codes.GET)
-			req.SetMessageID(1)
-			req.SetToken(message.Token{0x01})
-			req.SetOptionUint32(message.Block2, 0x16) // NUM=1, SZX=6
-			data, err := req.MarshalWithEncoder(coder.DefaultCoder)
-			require.NoError(t, err)
-			send(data)
-			resp, err := read(500 * time.Millisecond)
-			if !legacy {
-				require.Error(t, err, "an ACK carrying a request must be ignored")
-				require.Zero(t, handled.Load())
-				return
-			}
-			require.NoError(t, err)
-			require.Equal(t, codes.Content, resp.Code())
-			require.Equal(t, int32(1), handled.Load())
+			legacyack.Run(t, legacyack.Peer{Send: send, Read: read}, legacy)
 		})
 	}
 }

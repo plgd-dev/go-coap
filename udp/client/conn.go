@@ -303,6 +303,23 @@ func (m *midElement) carriesTokenOf(r *pool.Message) bool {
 	return m.private.msg != nil && bytes.Equal(m.private.msg.Token(), r.Token())
 }
 
+// sentBlock2WithMore reports whether the message of m is a response, such as
+// a notification, with a Block2 option announcing more blocks.
+func (m *midElement) sentBlock2WithMore() bool {
+	m.private.Lock()
+	defer m.private.Unlock()
+	msg := m.private.msg
+	if msg == nil || msg.Code() < codes.Created || isRequestClassCode(msg.Code()) {
+		return false
+	}
+	block, err := msg.GetOptionUint32(message.Block2)
+	if err != nil {
+		return false
+	}
+	_, _, more, err := blockwise.DecodeBlockOption(block)
+	return err == nil && more
+}
+
 func (m *midElement) ReleaseMessage(cc *Conn) {
 	m.private.Lock()
 	defer m.private.Unlock()
@@ -2415,10 +2432,20 @@ func (cc *Conn) processPongOrResetResponse(reqType message.Type, reqMessageID in
 }
 
 func (cc *Conn) sendRegularResponse(reqType message.Type, reqMessageID int32, cacheResponse bool, w *responsewriter.ResponseWriter[*Conn]) error {
-	if reqType == message.Confirmable {
+	switch reqType {
+	case message.Confirmable:
 		w.Message().SetType(message.Acknowledgement)
 		w.Message().SetMessageID(reqMessageID)
-	} else {
+	case message.Acknowledgement:
+		// A legacy ACK Block2 continuation (claimLegacyACKBlock2Continuation)
+		// acknowledged a Confirmable block; the next block is Confirmable as
+		// well, as go-coap v3.9.1 sends it, so that a lost block is
+		// retransmitted instead of stalling the transfer. Its ACK carries the
+		// following request. The message ID of the ACK is the peer's
+		// acknowledgement of ours, so the response is not cached under it.
+		w.Message().SetType(message.Confirmable)
+		w.Message().SetMessageID(cc.GetMessageID())
+	default:
 		// A response to NON is sent as NON with a fresh MID (RFC 7252
 		// §5.2.3). As NON it is not retransmitted: a lost response is
 		// recovered only if the client repeats its request (RFC 7252 §4.3),
@@ -2898,16 +2925,7 @@ func (cc *Conn) handleSpecialMessages(r *pool.Message) bool {
 		return false
 	}
 	if elem, ok := cc.midHandlerContainer.LoadAndDelete(r.MessageID()); ok {
-		r.SetMatchedByMessageID(elem.carriesTokenOf(r))
-		elem.runCleanup()
-		elem.ReleaseMessage(cc)
-		resp := cc.AcquireMessage(cc.Context())
-		resp.SetToken(r.Token())
-		w := responsewriter.New(resp, cc, r.Options()...)
-		defer func() {
-			cc.ReleaseMessage(w.Message())
-		}()
-		elem.handler(w, r)
+		cc.acknowledgeMidElement(elem, r, elem.carriesTokenOf(r))
 		// we just confirmed that message was processed for cc.writeMessage
 		// the body of the message is need to be processed by the loopOverReceivedMessageQueue goroutine
 		return false
@@ -2922,6 +2940,42 @@ func (cc *Conn) handleSpecialMessages(r *pool.Message) bool {
 		return true
 	}
 	return false
+}
+
+// acknowledgeMidElement completes elem, already removed from
+// midHandlerContainer, with r, which acknowledges or resets it.
+func (cc *Conn) acknowledgeMidElement(elem *midElement, r *pool.Message, matched bool) {
+	r.SetMatchedByMessageID(matched)
+	elem.runCleanup()
+	elem.ReleaseMessage(cc)
+	resp := cc.AcquireMessage(cc.Context())
+	resp.SetToken(r.Token())
+	w := responsewriter.New(resp, cc, r.Options()...)
+	defer func() {
+		cc.ReleaseMessage(w.Message())
+	}()
+	elem.handler(w, r)
+}
+
+// claimLegacyACKBlock2Continuation accepts req, an ACK carrying a request that
+// passed isLegacyACKBlock2Continuation, only if it acknowledges a pending
+// Confirmable Block2 response or notification this endpoint sent: same message
+// ID, same token, and a Block2 option with more blocks to come. That is the
+// only message go-coap v3.9.1 and older answer with a next-block request in
+// the ACK. The pending message is removed atomically, so the ACK confirms it
+// and the request is processed at most once: a duplicate or a spoofed ACK
+// without such a pending message is ignored and gets no response.
+func (cc *Conn) claimLegacyACKBlock2Continuation(req *pool.Message) bool {
+	mid := req.MessageID()
+	elem, ok := cc.midHandlerContainer.Load(mid)
+	if !ok || !elem.carriesTokenOf(req) || !elem.sentBlock2WithMore() {
+		return false
+	}
+	if !cc.removeMidHandlerIfCurrent(mid, elem) {
+		return false
+	}
+	cc.acknowledgeMidElement(elem, req, true)
+	return true
 }
 
 func newMalformedMessageError(err error, datagram []byte, req *pool.Message) *MalformedMessageError {
@@ -3020,11 +3074,7 @@ func (cc *Conn) process(cm *coapNet.ControlMessage, datagram []byte, nonBlocking
 		cc.ReleaseMessage(req)
 		return nil
 	}
-	// RFC 7252 §4.2: an ACK that carries a request is silently ignored. Only
-	// when LegacyACKBlock2Continuation is enabled is the next-block request
-	// that go-coap v3.9.1 and older send in an ACK processed as a request.
-	if req.Type() == message.Acknowledgement && codes.IsRequestClassCode(req.Code()) &&
-		(!cc.legacyACKBlock2Continuation || !isLegacyACKBlock2Continuation(req)) {
+	if cc.ignoresRequestInAcknowledgement(req) {
 		cc.ReleaseMessage(req)
 		return nil
 	}
@@ -3102,6 +3152,13 @@ func (cc *Conn) receivedMessageQueueFull() bool {
 func (cc *Conn) enqueueIncomingRequest(req *pool.Message, nonBlocking bool) error {
 	if hasQBlock(req) {
 		cc.qBlockPeerProgress()
+	}
+	if isRequestInAcknowledgement(req) && !cc.claimLegacyACKBlock2Continuation(req) {
+		if cc.debug != nil {
+			cc.debugf("udp receive: ignoring legacy ACK Block2 continuation without a matching pending Block2 transfer: code=%v mid=%d token=%x", req.Code(), req.MessageID(), req.Token())
+		}
+		cc.ReleaseMessage(req)
+		return nil
 	}
 	cc.inactivityMonitor.Notify()
 	if cc.handleSpecialMessages(req) {
@@ -3406,12 +3463,37 @@ func isQMulticastRequest(req *pool.Message, cm *coapNet.ControlMessage) bool {
 	return req.Code() >= codes.GET && req.Code() < 32 && req.HasOption(message.QBlock2) && cm.IsGroup()
 }
 
+// ignoresRequestInAcknowledgement reports whether req is an ACK that carries
+// a request and is silently ignored (RFC 7252 §4.2). Only when
+// LegacyACKBlock2Continuation is enabled is the next-block request that
+// go-coap v3.9.1 and older send in an ACK processed as a request; it must also
+// acknowledge a pending Block2 block (see claimLegacyACKBlock2Continuation).
+func (cc *Conn) ignoresRequestInAcknowledgement(req *pool.Message) bool {
+	if !isRequestInAcknowledgement(req) {
+		return false
+	}
+	if cc.legacyACKBlock2Continuation {
+		return !isLegacyACKBlock2Continuation(req)
+	}
+	if cc.debug != nil && req.HasOption(message.Block2) {
+		cc.debugf("udp receive: ignoring ACK carrying a request with Block2 (RFC 7252 §4.2); peers such as go-coap v3.9.1 and older need options.WithLegacyACKBlock2Continuation: code=%v mid=%d token=%x", req.Code(), req.MessageID(), req.Token())
+	}
+	return true
+}
+
+// isRequestInAcknowledgement reports an ACK that carries a request.
+func isRequestInAcknowledgement(req *pool.Message) bool {
+	return req.Type() == message.Acknowledgement && codes.IsRequestClassCode(req.Code())
+}
+
 // isLegacyACKBlock2Continuation reports whether req, an Acknowledgement that
 // carries a request, has the shape of the next-block request that go-coap
 // v3.9.1 and older send in the ACK of a Confirmable Block2 response or
 // notification: a Block2 option that asks for a later block (NUM > 0), no
-// payload and no unknown critical option. It is consulted only when
-// Config.LegacyACKBlock2Continuation is enabled.
+// payload and no unknown critical option, which also rejects a repeated Block2
+// option (RFC 7252 §5.4.5). It is consulted only when
+// Config.LegacyACKBlock2Continuation is enabled; claimLegacyACKBlock2Continuation
+// then checks that it acknowledges a pending Block2 block.
 func isLegacyACKBlock2Continuation(req *pool.Message) bool {
 	block, err := req.GetOptionUint32(message.Block2)
 	if err != nil {

@@ -399,11 +399,27 @@ on UDP and DTLS clients and servers:
 server := udp.NewServer(options.WithLegacyACKBlock2Continuation())
 ```
 
-An Acknowledgement is then processed as a request, and confirms the
-Confirmable message with its message ID, only if it has the shape these peers
-send: a Block2 option asking for a later block (NUM > 0), no payload and no
-unknown critical option. Any other Acknowledgement that carries a request is
-still ignored.
+An Acknowledgement that carries a request is then processed only if:
+
+- its Block2 option asks for a later block (NUM > 0), it has no payload and no
+  unknown critical option, and
+- it acknowledges a Confirmable Block2 block with more blocks to come that this
+  endpoint sent and that is still pending: same message ID and same token.
+
+It confirms that block, and the next block is sent as a Confirmable message
+with a new message ID, whose Acknowledgement carries the following request.
+Any other Acknowledgement that carries a request is still ignored, as is a
+duplicate of one that was processed, so an off-path sender that does not know
+the message ID and token of a pending block cannot make the endpoint send
+anything. An on-path attacker could, as with any unprotected CoAP message;
+use DTLS or OSCORE against it.
+
+The option does not help OSCORE peers: their Block2 option is protected inside
+the message (RFC 8613 §4.1.3.4), so the Acknowledgement has no outer Block2
+option.
+
+With the option off, such an Acknowledgement is reported through the
+connection's debug log, if one is configured, with a reference to the option.
 
 ## Observe and transfers
 
