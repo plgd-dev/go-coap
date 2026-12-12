@@ -1006,13 +1006,18 @@ func TestConnRejectUnknownCriticalOptions(t *testing.T) {
 
 		// OCF 1.0 devices send both options with every request.
 		ocfVersion := []byte{0x08, 0x00}
-		getResp, err := cc.Get(ctx, "/store",
+		putResp, err := cc.Put(ctx, "/store", message.TextPlain, bytes.NewReader([]byte("atlas-critical-B")),
 			message.Option{ID: message.OCFAcceptContentFormatVersion, Value: ocfVersion},
 			message.Option{ID: message.OCFContentFormatVersion, Value: ocfVersion},
 		)
 		require.NoError(t, err)
+		require.Equal(t, codes.Changed, putResp.Code())
+
+		// The PUT with the options reached the handler and changed the value.
+		getResp, err := cc.Get(ctx, "/store")
+		require.NoError(t, err)
 		require.Equal(t, codes.Content, getResp.Code())
-		require.Equal(t, []byte("atlas-critical-A"), bodyToBytes(t, getResp.Body()))
+		require.Equal(t, []byte("atlas-critical-B"), bodyToBytes(t, getResp.Body()))
 	})
 
 	for _, tc := range testCases {
