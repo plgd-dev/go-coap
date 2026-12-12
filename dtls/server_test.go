@@ -22,6 +22,7 @@ import (
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
+	"github.com/plgd-dev/go-coap/v3/mux"
 	coapNet "github.com/plgd-dev/go-coap/v3/net"
 	"github.com/plgd-dev/go-coap/v3/net/responsewriter"
 	"github.com/plgd-dev/go-coap/v3/options"
@@ -588,6 +589,90 @@ func TestServerBoundsUnknownCriticalOptionDiagnostic(t *testing.T) {
 
 	require.Equal(t, int32(1), newConnCount.Load())
 	require.False(t, closed.Load())
+}
+
+func TestServerAcceptsOCFContentFormatVersionOptions(t *testing.T) {
+	serverCgf, clientCgf, _, err := createDTLSConfig()
+	require.NoError(t, err)
+
+	ld, err := coapNet.NewDTLSListener("udp4", "", serverCgf)
+	require.NoError(t, err)
+	defer func() {
+		errC := ld.Close()
+		require.NoError(t, errC)
+	}()
+
+	ocfVersion := []byte{0x08, 0x00}
+	type received struct {
+		accept, content []byte
+		acceptErr       error
+		contentErr      error
+	}
+	handled := make(chan received, 1)
+	m := mux.NewRouter()
+	err = m.Handle("/oic/res", mux.HandlerFunc(func(w mux.ResponseWriter, r *mux.Message) {
+		var got received
+		got.accept, got.acceptErr = r.Options().GetBytes(message.OCFAcceptContentFormatVersion)
+		got.content, got.contentErr = r.Options().GetBytes(message.OCFContentFormatVersion)
+		got.accept = append([]byte(nil), got.accept...)
+		got.content = append([]byte(nil), got.content...)
+		handled <- got
+		assert.NoError(t, w.SetResponse(codes.Changed, message.TextPlain, nil))
+	}))
+	require.NoError(t, err)
+
+	sd := dtls.NewServer(options.WithMux(m))
+	var serverWg sync.WaitGroup
+	defer func() {
+		sd.Stop()
+		serverWg.Wait()
+	}()
+	serverWg.Add(1)
+	go func() {
+		defer serverWg.Done()
+		errS := sd.Serve(ld)
+		assert.NoError(t, errS)
+	}()
+
+	cc, err := piondtls.Dial("udp4", &net.UDPAddr{IP: []byte{127, 0, 0, 1}, Port: ld.Addr().(*net.UDPAddr).Port}, clientCgf)
+	require.NoError(t, err)
+	defer func() {
+		errC := cc.Close()
+		require.NoError(t, errC)
+	}()
+
+	// An OCF 1.0 device sends both options with every request.
+	req := pool.NewMessage(context.Background())
+	req.SetType(message.NonConfirmable)
+	req.SetCode(codes.POST)
+	req.SetMessageID(0x5555)
+	req.SetToken([]byte{3})
+	require.NoError(t, req.SetPath("/oic/res"))
+	req.AddOptionBytes(message.OCFAcceptContentFormatVersion, ocfVersion)
+	req.AddOptionBytes(message.OCFContentFormatVersion, ocfVersion)
+	request, err := req.MarshalWithEncoder(coder.DefaultCoder)
+	require.NoError(t, err)
+
+	require.NoError(t, cc.SetDeadline(time.Now().Add(time.Second)))
+	_, err = cc.Write(request)
+	require.NoError(t, err)
+	buf := make([]byte, 1500)
+	n, err := cc.Read(buf)
+	require.NoError(t, err)
+	resp := pool.NewMessage(context.Background())
+	_, err = resp.UnmarshalWithDecoder(coder.DefaultCoder, buf[:n])
+	require.NoError(t, err)
+	require.Equal(t, codes.Changed, resp.Code())
+	require.Equal(t, []byte{3}, []byte(resp.Token()))
+	select {
+	case got := <-handled:
+		require.NoError(t, got.acceptErr)
+		require.NoError(t, got.contentErr)
+		require.Equal(t, ocfVersion, got.accept)
+		require.Equal(t, ocfVersion, got.content)
+	default:
+		require.Fail(t, "the request did not reach the handler")
+	}
 }
 
 // createDTLSOptionsConfig builds DTLSServerOptions / DTLSClientOptions using

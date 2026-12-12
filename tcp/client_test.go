@@ -986,7 +986,34 @@ func TestConnRejectUnknownCriticalOptions(t *testing.T) {
 			},
 			optionID: "17",
 		},
+		{
+			name: "OCF content format versions with 3-byte values",
+			options: message.Options{
+				{ID: message.OCFAcceptContentFormatVersion, Value: []byte{0x00, 0x08, 0x00}},
+				{ID: message.OCFContentFormatVersion, Value: []byte{0x00, 0x08, 0x00}},
+			},
+			optionID: "2049,2053",
+		},
 	}
+
+	t.Run("OCF content format versions are recognized", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+
+		setupResp, err := cc.Put(ctx, "/store", message.TextPlain, bytes.NewReader([]byte("atlas-critical-A")))
+		require.NoError(t, err)
+		require.Equal(t, codes.Changed, setupResp.Code())
+
+		// OCF 1.0 devices send both options with every request.
+		ocfVersion := []byte{0x08, 0x00}
+		getResp, err := cc.Get(ctx, "/store",
+			message.Option{ID: message.OCFAcceptContentFormatVersion, Value: ocfVersion},
+			message.Option{ID: message.OCFContentFormatVersion, Value: ocfVersion},
+		)
+		require.NoError(t, err)
+		require.Equal(t, codes.Content, getResp.Code())
+		require.Equal(t, []byte("atlas-critical-A"), bodyToBytes(t, getResp.Body()))
+	})
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {

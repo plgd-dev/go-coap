@@ -35,6 +35,7 @@ type OptionID uint16
    |     |    |   |   |   |                |        |        | below)  |
    |   4 |    |   |   | x | ETag           | opaque | 1-8    | (none)  |
    |   5 | x  |   |   |   | If-None-Match  | empty  | 0      | (none)  |
+   |   6 |    | x | - |   | Observe        | uint   | 0-3    | (none)  |
    |   7 | x  | x | - |   | Uri-Port       | uint   | 0-2    | (see    |
    |     |    |   |   |   |                |        |        | below)  |
    |   8 |    |   |   | x | Location-Path  | string | 0-255  | (none)  |
@@ -55,11 +56,12 @@ type OptionID uint16
    |  39 | x  | x | - |   | Proxy-Scheme   | string | 1-255  | (none)  |
    |  60 |    |   | x |   | Size1          | uint   | 0-4    | (none)  |
    | 252 |    |   | x |   | Echo           | opaque | 1-40   | (none)  |
+   | 258 |    | x | - |   | No-Response    | uint   | 0-1    | 0       |
    | 292 |    |   |   | x | Request-Tag    | opaque | 0-8    | (none)  |
-   |2049 | x  |   |   |   | OCF-Accept-    | uint   | 0-2    | (none)  |
+   |2049 | x  |   |   |   | OCF-Accept-    | uint   | 2      | (none)  |
    |     |    |   |   |   | Content-Format-|        |        |         |
    |     |    |   |   |   | Version        |        |        |         |
-   |2053 | x  |   |   |   | OCF-Content-   | uint   | 0-2    | (none)  |
+   |2053 | x  |   |   |   | OCF-Content-   | uint   | 2      | (none)  |
    |     |    |   |   |   | Format-Version |        |        |         |
    +-----+----+---+---+---+----------------+--------+--------+---------+
    C=Critical, U=Unsafe, N=NoCacheKey, R=Repeatable
@@ -97,10 +99,17 @@ const (
 	RequestTag    OptionID = 292
 
 	// OCFAcceptContentFormatVersion and OCFContentFormatVersion are the
-	// critical options registered by the Open Connectivity Foundation in the
-	// IANA CoAP Option Numbers registry. OCF devices (e.g. IoTivity-Lite) send
-	// them with every request, so they must be recognized to not be rejected
-	// as unknown critical options (RFC 7252 section 5.4.1).
+	// critical options OCF devices (e.g. IoTivity-Lite) send with every
+	// request. Their numbers come from the IANA CoAP Option Numbers registry
+	// (reference Michael_Koster, for OCF); their format, a uint of exactly
+	// 2 bytes (e.g. 0x0800 for OCF 1.0), comes from the OCF Core
+	// Specification section 12.2.5. They must be recognized to not be
+	// rejected as unknown critical options (RFC 7252 section 5.4.1).
+	//
+	// go-coap only parses them and validates their length: a value that is
+	// not exactly 2 bytes long makes the option unrecognized (RFC 7252
+	// section 5.4.3). Choosing and acting on the content format version
+	// (OCF Core Specification section 12.2.6) is up to the application.
 	OCFAcceptContentFormatVersion OptionID = 2049
 	OCFContentFormatVersion       OptionID = 2053
 )
@@ -199,9 +208,10 @@ var CoapOptionDefs = map[OptionID]OptionDef{
 	NoResponse:    {ValueFormat: ValueUint, MinLen: 0, MaxLen: 1},
 	RequestTag:    {ValueFormat: ValueOpaque, MinLen: 0, MaxLen: 8},
 
-	// OCF options (IANA CoAP Option Numbers registry).
-	OCFAcceptContentFormatVersion: {ValueFormat: ValueUint, MinLen: 0, MaxLen: 2},
-	OCFContentFormatVersion:       {ValueFormat: ValueUint, MinLen: 0, MaxLen: 2},
+	// OCF options: numbers from the IANA CoAP Option Numbers registry, a uint
+	// of exactly 2 bytes per the OCF Core Specification section 12.2.5.
+	OCFAcceptContentFormatVersion: {ValueFormat: ValueUint, MinLen: 2, MaxLen: 2},
+	OCFContentFormatVersion:       {ValueFormat: ValueUint, MinLen: 2, MaxLen: 2},
 }
 
 // MediaType specifies the content format of a message.
