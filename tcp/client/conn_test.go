@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"strconv"
 	"testing"
 	"time"
 
@@ -1507,4 +1508,273 @@ func TestOSCOREObservationNotificationCarriesObserverIdentity(t *testing.T) {
 	cc.withObservationRequestInfo(msg)()
 	_, ok = oscore.RequestInfoFromContext(msg.Context())
 	require.False(t, ok, "a notification without an OSCORE observation is not given an identity")
+}
+
+// tcpUnknownInnerCriticalOptions are critical options that no layer knows.
+// OSCORE treats unknown options as Class E, so they travel encrypted.
+var tcpUnknownInnerCriticalOptions = []message.OptionID{65001, 65003, 65005}
+
+type tcpBadOptionTestConn struct {
+	client   *oscore.Context
+	cc       *Conn
+	session  *Session
+	peerConn net.Conn
+	reported chan error
+}
+
+func newTCPBadOptionTestConn(t *testing.T, plaintextPolicy oscore.PlaintextPolicy) tcpBadOptionTestConn {
+	t.Helper()
+	const masterSecret = "TCP protected bad option response"
+	clientContext, err := oscore.NewContext(oscore.ContextConfig{
+		UnsafeVolatileSenderSequence: true,
+		AcceptReplayStateLoss:        true,
+		MasterSecret:                 []byte(masterSecret),
+		SenderID:                     []byte("client"),
+		RecipientID:                  []byte("server"),
+	})
+	require.NoError(t, err)
+	serverContext, err := oscore.NewContext(oscore.ContextConfig{
+		UnsafeVolatileSenderSequence: true,
+		AcceptReplayStateLoss:        true,
+		MasterSecret:                 []byte(masterSecret),
+		SenderID:                     []byte("server"),
+		RecipientID:                  []byte("client"),
+	})
+	require.NoError(t, err)
+	processor, err := oscore.NewProcessor(oscore.ProcessorConfig{
+		Contexts:        []*oscore.Context{serverContext},
+		PlaintextPolicy: plaintextPolicy,
+	})
+	require.NoError(t, err)
+	serverConn, peerConn := net.Pipe()
+	t.Cleanup(func() {
+		_ = serverConn.Close()
+		_ = peerConn.Close()
+	})
+	reported := make(chan error, 8)
+	session := &Session{
+		connection:  coapNet.NewConn(serverConn),
+		messagePool: pool.New(0, 0),
+		errors:      func(err error) { reported <- err },
+	}
+	cc := &Conn{
+		oscoreProcessor:    processor,
+		oscoreObservations: make(map[string]tcpOSCORERequestContext),
+		session:            session,
+	}
+	return tcpBadOptionTestConn{client: clientContext, cc: cc, session: session, peerConn: peerConn, reported: reported}
+}
+
+func tcpUnknownCriticalOptions(t *testing.T, observe *uint32) message.Options {
+	t.Helper()
+	options := make(message.Options, 0, len(tcpUnknownInnerCriticalOptions)+1)
+	if observe != nil {
+		var err error
+		options, _, err = options.SetObserve(make([]byte, 4), *observe)
+		require.NoError(t, err)
+	}
+	for _, id := range tcpUnknownInnerCriticalOptions {
+		options = append(options, message.Option{ID: id, Value: []byte{1}})
+	}
+	return options
+}
+
+// exchange passes request through handleReceivedRequest, which must drop it,
+// and returns the reply read from the peer and its wire form.
+func (tc tcpBadOptionTestConn) exchange(t *testing.T, request *pool.Message) (*pool.Message, []byte) {
+	t.Helper()
+	type handleResult struct {
+		drop bool
+		err  error
+	}
+	handled := make(chan handleResult, 1)
+	go func() {
+		drop, handleErr := tc.session.handleReceivedRequest(tc.cc, request)
+		handled <- handleResult{drop: drop, err: handleErr}
+	}()
+	require.NoError(t, tc.peerConn.SetReadDeadline(time.Now().Add(time.Second)))
+	responseWire := make([]byte, 0, 256)
+	buf := make([]byte, 256)
+	response := pool.NewMessage(context.Background())
+	for {
+		n, readErr := tc.peerConn.Read(buf)
+		require.NoError(t, readErr)
+		responseWire = append(responseWire, buf[:n]...)
+		if _, decodeErr := response.UnmarshalWithDecoder(coder.DefaultCoder, responseWire); decodeErr == nil {
+			break
+		}
+	}
+	select {
+	case result := <-handled:
+		require.NoError(t, result.err)
+		require.True(t, result.drop)
+	case <-time.After(time.Second):
+		require.FailNow(t, "TCP request processing did not finish")
+	}
+	select {
+	case reportedErr := <-tc.reported:
+		require.FailNow(t, "unexpected error", reportedErr)
+	default:
+	}
+	return response, responseWire
+}
+
+func (tc tcpBadOptionTestConn) protectedRequest(t *testing.T, request message.Message) (*pool.Message, []byte, oscore.Exchange) {
+	t.Helper()
+	protectedRequest, exchange, err := tc.client.ProtectRequest(request)
+	require.NoError(t, err)
+	for _, id := range tcpUnknownInnerCriticalOptions {
+		require.False(t, protectedRequest.Options.HasOption(id), "option %d must be an inner option", id)
+	}
+	wireRequest := pool.NewMessage(context.Background())
+	wireRequest.SetMessage(protectedRequest)
+	requestWire, err := wireRequest.MarshalWithEncoder(coder.DefaultCoder)
+	require.NoError(t, err)
+	return wireRequest, requestWire, exchange
+}
+
+func (tc tcpBadOptionTestConn) requireProtectedBadOption(
+	t *testing.T, response *pool.Message, responseWire []byte, exchange oscore.Exchange,
+) {
+	t.Helper()
+	require.True(t, response.HasOption(message.OSCORE), "the Bad Option reply must be protected")
+	require.NotContains(t, string(responseWire), "unknown critical option")
+	for _, id := range tcpUnknownInnerCriticalOptions {
+		require.False(t, response.HasOption(id))
+		require.NotContains(t, string(responseWire), strconv.Itoa(int(id)))
+	}
+	outer, err := poolMessageToOSCOREMessage(response)
+	require.NoError(t, err)
+	plaintext, err := tc.client.UnprotectResponse(outer, exchange)
+	require.NoError(t, err)
+	require.Equal(t, codes.BadOption, plaintext.Code)
+	require.Empty(t, plaintext.Payload)
+}
+
+func TestTCPOSCORERequestWithUnknownInnerCriticalOptionGetsProtectedBadOption(t *testing.T) {
+	tc := newTCPBadOptionTestConn(t, oscore.PlaintextDisabled)
+	request, requestWire, exchange := tc.protectedRequest(t, message.Message{
+		Code:    codes.GET,
+		Token:   message.Token{0x48},
+		Options: tcpUnknownCriticalOptions(t, nil),
+	})
+	response, responseWire := tc.exchange(t, request)
+	tc.requireProtectedBadOption(t, response, responseWire, exchange)
+	require.Equal(t, message.Token{0x48}, response.Token())
+	// Without Observe, the reply uses the request's nonce and has no inner
+	// options and no payload, so it is no larger than the request.
+	require.LessOrEqual(t, len(responseWire), len(requestWire))
+}
+
+func TestTCPPlaintextRequestWithUnknownCriticalOptionGetsDiagnostic(t *testing.T) {
+	tc := newTCPBadOptionTestConn(t, oscore.PlaintextAllowed)
+	request := pool.NewMessage(context.Background())
+	request.SetMessage(message.Message{
+		Code:    codes.GET,
+		Token:   message.Token{0x49},
+		Options: message.Options{{ID: 65001, Value: []byte{1}}},
+	})
+	response, _ := tc.exchange(t, request)
+	require.Equal(t, codes.BadOption, response.Code())
+	require.False(t, response.HasOption(message.OSCORE))
+	body, err := response.ReadBody()
+	require.NoError(t, err)
+	require.Equal(t, "unknown critical option(s): 65001", string(body))
+}
+
+func TestTCPOSCOREBadOptionReregistrationKeepsObservation(t *testing.T) {
+	token := message.Token{0x4a}
+	key := oscore.ExchangeTrackerKey(token)
+	tc := newTCPBadOptionTestConn(t, oscore.PlaintextDisabled)
+
+	// Register the observation.
+	observeRegister := uint32(0)
+	registerOptions, _, err := (message.Options{}).SetObserve(make([]byte, 4), observeRegister)
+	require.NoError(t, err)
+	request, _, _ := tc.protectedRequest(t, message.Message{
+		Code: codes.GET, Token: token, Options: registerOptions,
+	})
+	require.NoError(t, tc.cc.unprotectIncomingRequest(request))
+	binding, ok := request.Context().Value(tcpOSCORERequestContextKey{}).(tcpOSCORERequestContext)
+	require.True(t, ok)
+	responseOptions, _, err := (message.Options{}).SetObserve(make([]byte, 4), 1)
+	require.NoError(t, err)
+	response := pool.NewMessage(context.Background())
+	response.SetCode(codes.Content)
+	response.SetToken(token)
+	response.ResetOptionsTo(responseOptions)
+	require.NoError(t, tc.cc.protectTCPResponseForRequest(response, binding, key, observeRegister, nil))
+	tc.cc.oscoreMu.Lock()
+	_, observed := tc.cc.oscoreObservations[key]
+	tc.cc.oscoreMu.Unlock()
+	require.True(t, observed)
+
+	// A re-registration with the same token and an unknown critical option is
+	// rejected before the handler, so it must not end the observation.
+	request, _, exchange := tc.protectedRequest(t, message.Message{
+		Code: codes.GET, Token: token, Options: tcpUnknownCriticalOptions(t, &observeRegister),
+	})
+	badOption, badOptionWire := tc.exchange(t, request)
+	tc.requireProtectedBadOption(t, badOption, badOptionWire, exchange)
+	tc.cc.oscoreMu.Lock()
+	_, observed = tc.cc.oscoreObservations[key]
+	tc.cc.oscoreMu.Unlock()
+	require.True(t, observed, "the rejected re-registration must keep the observation")
+
+	// The next notification is still protected.
+	notificationOptions, _, err := (message.Options{}).SetObserve(make([]byte, 4), 2)
+	require.NoError(t, err)
+	notification := pool.NewMessage(context.Background())
+	notification.SetCode(codes.Content)
+	notification.SetToken(token)
+	notification.ResetOptionsTo(notificationOptions)
+	notification.SetBody(bytes.NewReader([]byte("representation")))
+	require.NoError(t, tc.cc.protectObservationResponse(notification))
+	require.True(t, notification.HasOption(message.OSCORE), "the notification must stay protected")
+	body, err := notification.ReadBody()
+	require.NoError(t, err)
+	require.NotContains(t, string(body), "representation")
+}
+
+func TestTCPOSCOREBadOptionProtectionFailureKeepsConnection(t *testing.T) {
+	tc := newTCPBadOptionTestConn(t, oscore.PlaintextDisabled)
+	request, _, _ := tc.protectedRequest(t, message.Message{
+		Code:    codes.GET,
+		Token:   message.Token{0x4c},
+		Options: tcpUnknownCriticalOptions(t, nil),
+	})
+	require.NoError(t, tc.cc.unprotectIncomingRequest(request))
+	binding, ok := request.Context().Value(tcpOSCORERequestContextKey{}).(tcpOSCORERequestContext)
+	require.True(t, ok)
+	// Use up the single response the exchange allows, so that protecting the
+	// 4.02 fails.
+	consumed := pool.NewMessage(context.Background())
+	consumed.SetCode(codes.Content)
+	consumed.SetToken(request.Token())
+	require.NoError(t, protectTCPResponse(consumed, binding))
+
+	written := make(chan struct{})
+	go func() {
+		defer close(written)
+		var b [1]byte
+		_ = tc.peerConn.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+		if n, _ := tc.peerConn.Read(b[:]); n > 0 {
+			tc.reported <- errors.New("a reply was written")
+		}
+	}()
+	drop, err := tc.session.shouldDropRequest(tc.cc, request)
+	require.NoError(t, err, "a protection failure must not close the connection")
+	require.True(t, drop)
+	<-written
+	select {
+	case reportedErr := <-tc.reported:
+		require.ErrorIs(t, reportedErr, oscore.ErrReplay)
+	default:
+		require.FailNow(t, "the protection error was not reported")
+	}
+	select {
+	case reportedErr := <-tc.reported:
+		require.FailNow(t, "unexpected error", reportedErr)
+	default:
+	}
 }
