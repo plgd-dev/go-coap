@@ -3,6 +3,7 @@ package client
 import (
 	"bytes"
 	"context"
+	"errors"
 	"strconv"
 	"sync"
 	"testing"
@@ -46,8 +47,32 @@ func setEntryExpiration(m *messageCache, key string, expires time.Time) {
 	m.entries[key].expires = expires
 }
 
+// checkQueue checks that the queue holds every entry once, in expiration order.
+func (m *messageCache) checkQueue() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	queued := 0
+	var prev *messageCacheEntry
+	for entry := m.front; entry != nil; prev, entry = entry, entry.next {
+		queued++
+		if entry.prev != prev {
+			return errors.New("broken queue link")
+		}
+		if prev != nil && entry.expires.Before(prev.expires) {
+			return errors.New("queue not in expiration order")
+		}
+		if m.entries[entry.key] != entry {
+			return errors.New("queued entry not in the map")
+		}
+	}
+	if prev != m.back || queued != len(m.entries) {
+		return errors.New("queue and map differ")
+	}
+	return nil
+}
+
 func TestMessageCacheEvictsOldestAtCapacity(t *testing.T) {
-	m := newMessageCacheWithLimit(2, 0)
+	m := newMessageCacheWithLimit(2)
 	storeResponse(t, m, "1", codes.Content)
 	storeResponse(t, m, "2", codes.Content)
 	// The first response stored for a message ID is kept.
@@ -71,17 +96,17 @@ func TestMessageCacheEvictsOldestAtCapacity(t *testing.T) {
 	require.Equal(t, codes.NotFound, third.Code())
 	require.Equal(t, 2, m.length())
 
-	// The evicted message ID is remembered until its response would have
-	// expired, and at most tombstonePeriod longer.
+	// The evicted message ID is remembered until at most tombstonePeriod
+	// before its response would have expired, never after.
 	require.True(t, m.evicted("1", time.Now()))
-	require.True(t, m.evicted("1", oldestExpires))
-	require.False(t, m.evicted("1", oldestExpires.Add(tombstonePeriod+time.Second)))
+	require.True(t, m.evicted("1", oldestExpires.Add(-tombstonePeriod-time.Second)))
+	require.False(t, m.evicted("1", oldestExpires))
 	require.False(t, m.evicted("2", time.Now()), "a cached response is not evicted")
 	require.False(t, m.evicted("4", time.Now()))
 }
 
 func TestMessageCacheReclaimsExpiredBeforeEvicting(t *testing.T) {
-	m := newMessageCacheWithLimit(2, 0)
+	m := newMessageCacheWithLimit(2)
 	storeResponse(t, m, "1", codes.Content)
 	storeResponse(t, m, "2", codes.Content)
 	setEntryExpiration(m, "1", time.Now().Add(-time.Second))
@@ -100,7 +125,7 @@ func TestMessageCacheReclaimsExpiredBeforeEvicting(t *testing.T) {
 // A message ID whose response expired, but was not yet removed, can be
 // reused: the new response replaces the expired one.
 func TestMessageCacheReplacesExpiredResponse(t *testing.T) {
-	m := newMessageCacheWithLimit(2, 0)
+	m := newMessageCacheWithLimit(2)
 	storeResponse(t, m, "1", codes.Content)
 	setEntryExpiration(m, "1", time.Now().Add(-time.Second))
 	_, hit := loadResponse(t, m, "1")
@@ -114,7 +139,7 @@ func TestMessageCacheReplacesExpiredResponse(t *testing.T) {
 }
 
 func TestMessageCacheTombstonesExpire(t *testing.T) {
-	m := newMessageCacheWithLimit(1, 0)
+	m := newMessageCacheWithLimit(1)
 	storeResponse(t, m, "1", codes.Content)
 	expires := entryExpiration(m, "1")
 	storeResponse(t, m, "2", codes.Content)
@@ -124,29 +149,53 @@ func TestMessageCacheTombstonesExpire(t *testing.T) {
 	require.True(t, m.evicted("1", time.Now()))
 	require.NotNil(t, m.tombstones)
 
-	m.CheckExpirations(expires.Add(tombstonePeriod + time.Second))
+	// The tombstone of "1" ends no later than its response would have expired.
+	m.CheckExpirations(expires)
+	require.False(t, m.evicted("1", expires))
+	m.CheckExpirations(entryExpiration(m, "2").Add(time.Nanosecond))
 	require.Zero(t, m.length())
 	require.Nil(t, m.tombstones, "tombstones are freed once all have expired")
 	require.False(t, m.evicted("1", time.Now()))
 }
 
-func TestMessageCacheOversizedResponseIsTombstoned(t *testing.T) {
-	m := newMessageCacheWithLimit(4, 16)
+// A response is cached whatever its size: MaxMessageSize bounds only incoming
+// messages, so a larger response is still sent and must be repeated.
+func TestMessageCacheKeepsLargeResponse(t *testing.T) {
+	m := newMessageCacheWithLimit(4)
 	msg := pool.NewMessage(context.Background())
 	msg.SetType(message.Acknowledgement)
 	msg.SetMessageID(42)
 	msg.SetCode(codes.Content)
-	msg.SetBody(bytes.NewReader(make([]byte, 64)))
+	msg.SetBody(bytes.NewReader(make([]byte, 4096)))
 	require.NoError(t, m.Store("7", msg))
 	_, hit := loadResponse(t, m, "7")
-	require.False(t, hit)
-	require.Zero(t, m.length())
-	require.True(t, m.evicted("7", time.Now()))
+	require.True(t, hit)
+	require.False(t, m.evicted("7", time.Now()))
+}
+
+// A tombstone never outlives the response it stands for, whenever in the
+// period the response was evicted: a message ID reused after
+// EXCHANGE_LIFETIME is processed (RFC 7252 §4.4).
+func TestMessageIDTombstonesNeverOutliveResponse(t *testing.T) {
+	base := time.Now()
+	for _, offset := range []time.Duration{0, time.Second, tombstonePeriod / 2, tombstonePeriod - time.Nanosecond, tombstonePeriod, 3 * tombstonePeriod} {
+		tombstones := newMessageIDTombstones(base)
+		now := base.Add(offset)
+		for _, remaining := range []time.Duration{0, time.Second, tombstonePeriod, ExchangeLifetime / 2, ExchangeLifetime} {
+			expires := now.Add(remaining)
+			mid := uint16(remaining / time.Second)
+			tombstones.add(mid, expires, now)
+			require.False(t, tombstones.contains(mid, expires), "offset %v remaining %v", offset, remaining)
+			if remaining > tombstonePeriod {
+				require.True(t, tombstones.contains(mid, expires.Add(-tombstonePeriod)), "offset %v remaining %v", offset, remaining)
+			}
+		}
+	}
 }
 
 // Keys are 16-bit message IDs, so a limit of 65536 never evicts.
 func TestMessageCacheFullMessageIDSpaceNeverEvicts(t *testing.T) {
-	m := newMessageCacheWithLimit(1<<16, 0)
+	m := newMessageCacheWithLimit(1 << 16)
 	for mid := 0; mid < 1<<16; mid++ {
 		storeResponse(t, m, strconv.Itoa(mid), codes.Content)
 	}
@@ -157,7 +206,7 @@ func TestMessageCacheFullMessageIDSpaceNeverEvicts(t *testing.T) {
 
 func TestMessageCacheConcurrentStoreRespectsLimit(t *testing.T) {
 	const limit = 8
-	m := newMessageCacheWithLimit(limit, 0)
+	m := newMessageCacheWithLimit(limit)
 	var wg sync.WaitGroup
 	errs := make(chan string, 64)
 	for w := 0; w < 16; w++ {
@@ -183,6 +232,10 @@ func TestMessageCacheConcurrentStoreRespectsLimit(t *testing.T) {
 				if i%50 == 0 {
 					m.CheckExpirations(time.Now())
 				}
+				if err := m.checkQueue(); err != nil {
+					errs <- err.Error()
+					return
+				}
 				if n := m.length(); n > limit {
 					errs <- "cache size " + strconv.Itoa(n) + " exceeds the limit"
 					return
@@ -196,13 +249,7 @@ func TestMessageCacheConcurrentStoreRespectsLimit(t *testing.T) {
 		require.Fail(t, err)
 	}
 	require.LessOrEqual(t, m.length(), limit)
-	m.mu.Lock()
-	queued := 0
-	for entry := m.front; entry != nil; entry = entry.next {
-		queued++
-	}
-	m.mu.Unlock()
-	require.Equal(t, m.length(), queued)
+	require.NoError(t, m.checkQueue())
 }
 
 func TestMessageCacheLimitFromConfig(t *testing.T) {
@@ -223,7 +270,6 @@ func TestMessageCacheLimitFromConfig(t *testing.T) {
 			messageCache, ok := cc.responseMsgCache.(*messageCache)
 			require.True(t, ok)
 			require.Equal(t, test.expected, messageCache.maxEntries)
-			require.Equal(t, session.MaxMessageSize(), messageCache.maxEntrySize)
 		})
 	}
 }

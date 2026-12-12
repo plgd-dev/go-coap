@@ -108,9 +108,11 @@ lifetime.
 
 When the cache is full, it evicts the oldest response, the one that expires
 first; expired responses are always removed before a live one is evicted. An
-evicted response cannot be sent again, but its message ID is remembered until
-the response would have expired, so a late duplicate is ignored, with no
-reply, rather than processed again. A confirmable request whose response was
+evicted response cannot be sent again, but its message ID is remembered, so a
+late duplicate is ignored, with no reply, rather than processed again. It is
+not answered with an empty Acknowledgement either: the lost response may have
+been piggybacked, and an empty Acknowledgement would make the peer wait for a
+separate response that never comes. A confirmable request whose response was
 evicted therefore never executes twice, but a peer that lost the response and
 retransmits gets no answer and times out. The cache fills at about 4 requests
 per second from one peer (1024 / 247 s) and evicts responses the peer may
@@ -118,17 +120,19 @@ still retransmit at about 11 requests per second (1024 / MAX_TRANSMIT_WAIT of
 93 s); Block1 and Q-Block1 uploads cache one response per block. Raise the
 limit for peers with a higher sustained request rate.
 
-The remembered message IDs take up to 40 KiB per connection, allocated when
+The remembered message IDs take up to 32 KiB per connection, allocated when
 the first response is evicted and freed once they all have expired. A message
-ID is remembered with a granularity of a quarter of the exchange lifetime, so
-up to about 62 seconds longer than its response would have been kept; a new
-message that reuses the ID within that time is ignored as a duplicate.
+ID is remembered with a granularity of a quarter of the exchange lifetime: it
+is forgotten up to about 62 seconds before its response would have expired,
+never after, so a message that reuses the ID after the exchange lifetime
+(RFC 7252 §4.4) is always processed. A duplicate stays recognised for at
+least 185 seconds after the response was cached, more than MAX_TRANSMIT_WAIT
+(93 seconds), the longest a peer retransmits a request.
 
-The limit counts responses, not bytes. A response is cached as it is sent, and
-a response larger than the connection's maximum message size, which cannot be
-sent, is not cached but its message ID is remembered as above. The worst case
-is therefore the limit times the maximum message size: with the defaults,
-1024 × 64 KiB = 64 MiB per connection. With blockwise transfer, each response
+The limit counts responses, not bytes. A response is cached as it is sent, so
+the worst case is the limit times the largest response the handlers send. A
+UDP datagram carries at most about 64 KiB, so with the default limit that is
+at most 1024 × 64 KiB = 64 MiB per connection. With blockwise transfer, each response
 holds at most one block, about 1 KiB plus options, so the default limit takes
 about 1 MiB. This per-connection limit does not impose a process-wide memory
 budget: multiply it by the connection limit.

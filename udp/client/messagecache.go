@@ -39,15 +39,13 @@ type messageCacheEntry struct {
 // queue: front always expires first, which makes expiry and eviction O(1).
 //
 // When the cache is full, the front entry is evicted: its response is
-// dropped, but its message ID is kept in tombstones until the response would
-// have expired, so that a late duplicate is ignored rather than processed
-// again. A response larger than maxEntrySize is not kept either; its message
-// ID is recorded the same way.
+// dropped, but its message ID is kept in tombstones until shortly before the
+// response would have expired, so that a late duplicate is ignored rather
+// than processed again.
 type messageCache struct {
-	mu           sync.Mutex
-	maxEntries   uint32
-	maxEntrySize uint32 // zero means no limit
-	entries      map[string]*messageCacheEntry
+	mu         sync.Mutex
+	maxEntries uint32
+	entries    map[string]*messageCacheEntry
 	// front and back of the FIFO queue of entries; front expires first.
 	front, back *messageCacheEntry
 	tombstones  *messageIDTombstones
@@ -55,20 +53,18 @@ type messageCache struct {
 
 // newMessageCache constructs a new CoAP message cache.
 func newMessageCache() *messageCache {
-	return newMessageCacheWithLimit(DefaultResponseMessageCacheMaxEntries, 0)
+	return newMessageCacheWithLimit(DefaultResponseMessageCacheMaxEntries)
 }
 
-// newMessageCacheWithLimit constructs a cache of at most maxEntries responses
-// (zero selects DefaultResponseMessageCacheMaxEntries) of at most maxEntrySize
-// bytes each (zero means no limit).
-func newMessageCacheWithLimit(maxEntries, maxEntrySize uint32) *messageCache {
+// newMessageCacheWithLimit constructs a cache of at most maxEntries responses;
+// zero selects DefaultResponseMessageCacheMaxEntries.
+func newMessageCacheWithLimit(maxEntries uint32) *messageCache {
 	if maxEntries == 0 {
 		maxEntries = DefaultResponseMessageCacheMaxEntries
 	}
 	return &messageCache{
-		maxEntries:   maxEntries,
-		maxEntrySize: maxEntrySize,
-		entries:      make(map[string]*messageCacheEntry),
+		maxEntries: maxEntries,
+		entries:    make(map[string]*messageCacheEntry),
 	}
 }
 
@@ -101,9 +97,10 @@ func (m *messageCache) Store(key string, msg *pool.Message) error {
 	if err != nil {
 		return err
 	}
-	now := time.Now()
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	// Read under mu: insertion order must be expiration order.
+	now := time.Now()
 	if entry, ok := m.entries[key]; ok {
 		if !isExpired(entry.expires, now) {
 			return nil
@@ -112,12 +109,6 @@ func (m *messageCache) Store(key string, msg *pool.Message) error {
 	}
 	m.expire(now)
 	expires := now.Add(ExchangeLifetime)
-	if m.maxEntrySize > 0 && uint64(len(marshaledResp)) > uint64(m.maxEntrySize) {
-		// The response cannot be sent anyway; do not keep it, but do not
-		// process a duplicate of its request again either.
-		m.addTombstone(key, expires, now)
-		return nil
-	}
 	for m.front != nil && uint64(len(m.entries)) >= uint64(m.maxEntries) {
 		evicted := m.front
 		m.remove(evicted)
@@ -170,11 +161,11 @@ func (m *messageCache) addTombstone(key string, expires, now time.Time) {
 	if m.tombstones == nil {
 		m.tombstones = newMessageIDTombstones(now)
 	}
-	m.tombstones.add(uint16(mid), expires)
+	m.tombstones.add(uint16(mid), expires, now)
 }
 
-// evicted reports whether the response stored under key was dropped before
-// it expired, and the time it would have expired has not passed yet.
+// evicted reports whether the response stored under key was evicted before
+// it expired and its tombstone is still live.
 func (m *messageCache) evicted(key string, now time.Time) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -210,11 +201,16 @@ func (m *messageCache) length() int {
 }
 
 const (
-	// tombstoneGenerations is the number of message ID bitmaps. A tombstone
-	// expires up to ExchangeLifetime/(tombstoneGenerations-1) after the
-	// response it stands for would have expired.
-	tombstoneGenerations = 5
-	tombstonePeriod      = ExchangeLifetime / (tombstoneGenerations - 1)
+	// tombstoneGenerations is the number of message ID bitmaps, and
+	// tombstonePeriod the time each covers. A tombstone ends at the start of
+	// the period in which its response would have expired: up to
+	// tombstonePeriod early, never late, so it never outlives
+	// EXCHANGE_LIFETIME and never blocks a message ID the peer may reuse
+	// (RFC 7252 §4.4). A duplicate stays protected for at least
+	// ExchangeLifetime - tombstonePeriod (185 s) after the response was
+	// stored, more than MAX_TRANSMIT_WAIT (93 s).
+	tombstoneGenerations = 4
+	tombstonePeriod      = ExchangeLifetime / tombstoneGenerations
 	messageIDBitmapWords = (1 << 16) / 64
 )
 
@@ -226,10 +222,10 @@ type messageIDBitmap struct {
 
 // messageIDTombstones records message IDs until an expiration time, with a
 // granularity of tombstonePeriod. A message ID expiring at time t is set in
-// the bitmap of generation (t-base)/tombstonePeriod, and that bitmap is
-// cleared once the generation has passed. Expirations are at most
-// ExchangeLifetime ahead, so at most tombstoneGenerations generations are
-// live at once and the memory is fixed: tombstoneGenerations × 8 KiB.
+// the bitmap of generation g = (t-base)/tombstonePeriod, which is live while
+// the current generation is below g. Expirations are at most ExchangeLifetime
+// ahead, so live generations are current+1 to current+tombstoneGenerations,
+// one per bitmap, and the memory is fixed: tombstoneGenerations × 8 KiB.
 type messageIDTombstones struct {
 	base    time.Time
 	bitmaps [tombstoneGenerations]messageIDBitmap
@@ -247,12 +243,22 @@ func (t *messageIDTombstones) generation(at time.Time) int64 {
 	return int64(d / tombstonePeriod)
 }
 
-func (t *messageIDTombstones) add(mid uint16, expires time.Time) {
+// add records mid until the start of the generation of expires. Callers pass
+// expires in [now, now+ExchangeLifetime], the lifetime of a cached response.
+func (t *messageIDTombstones) add(mid uint16, expires, now time.Time) {
+	if expires.After(now.Add(ExchangeLifetime)) {
+		// A later expiration could share a bitmap with a live generation.
+		expires = now.Add(ExchangeLifetime)
+	}
 	g := t.generation(expires)
+	if g <= t.generation(now) {
+		// The tombstone would already have ended.
+		return
+	}
 	b := &t.bitmaps[g%tombstoneGenerations]
 	if !b.used || b.generation != g {
-		// The generation that used this bitmap has passed: expires is at most
-		// ExchangeLifetime ahead, so g-tombstoneGenerations is in the past.
+		// The generation that used this bitmap has ended: g is at most
+		// tombstoneGenerations ahead of now, so g-tombstoneGenerations is not.
 		clear(b.bits[:])
 		b.generation = g
 		b.used = true
@@ -264,21 +270,21 @@ func (t *messageIDTombstones) contains(mid uint16, now time.Time) bool {
 	current := t.generation(now)
 	for i := range t.bitmaps {
 		b := &t.bitmaps[i]
-		if b.used && b.generation >= current && b.bits[mid/64]&(1<<(mid%64)) != 0 {
+		if b.used && b.generation > current && b.bits[mid/64]&(1<<(mid%64)) != 0 {
 			return true
 		}
 	}
 	return false
 }
 
-// expire clears the bitmaps of past generations and reports whether none is
+// expire clears the bitmaps of ended generations and reports whether none is
 // in use.
 func (t *messageIDTombstones) expire(now time.Time) bool {
 	current := t.generation(now)
 	empty := true
 	for i := range t.bitmaps {
 		b := &t.bitmaps[i]
-		if b.used && b.generation < current {
+		if b.used && b.generation <= current {
 			clear(b.bits[:])
 			b.used = false
 		}

@@ -485,7 +485,7 @@ func WithMessageIDCounter(counter *atomic.Uint32) Option {
 
 func NewConnWithOpts(session Session, cfg *Config, opts ...Option) *Conn {
 	normalizeConnConfig(cfg)
-	cfgOpts := resolveConnOptions(opts, cfg.ResponseMessageCacheMaxEntries, session.MaxMessageSize())
+	cfgOpts := resolveConnOptions(opts, cfg.ResponseMessageCacheMaxEntries)
 	cc := newConn(session, cfg, cfgOpts)
 	cc.initializeBlockwise()
 	cc.initializeQBlockwise(cfg)
@@ -526,7 +526,7 @@ func normalizeConnConfig(cfg *Config) {
 	}
 }
 
-func resolveConnOptions(opts []Option, responseMessageCacheMaxEntries, maxMessageSize uint32) ConnOptions {
+func resolveConnOptions(opts []Option, responseMessageCacheMaxEntries uint32) ConnOptions {
 	cfgOpts := ConnOptions{
 		createBlockWise: func(*Conn) *blockwise.BlockWise[*Conn] {
 			return nil
@@ -538,7 +538,7 @@ func resolveConnOptions(opts []Option, responseMessageCacheMaxEntries, maxMessag
 	}
 	// Only construct cache if one was not set via options.
 	if cfgOpts.responseMsgCache == nil {
-		cfgOpts.responseMsgCache = newMessageCacheWithLimit(responseMessageCacheMaxEntries, maxMessageSize)
+		cfgOpts.responseMsgCache = newMessageCacheWithLimit(responseMessageCacheMaxEntries)
 	}
 	return cfgOpts
 }
@@ -2267,7 +2267,10 @@ func (cc *Conn) handleRequest(w *responsewriter.ResponseWriter[*Conn], req *pool
 	if cachedDuplicate || cc.isEvictedDuplicate(req) {
 		// The cache no longer holds the response this duplicate was admitted
 		// for, or it evicted the response before it expired. The original was
-		// processed, so ignore this copy (RFC 7252 §4.5).
+		// processed, so ignore this copy (RFC 7252 §4.5). It is not answered
+		// with an empty ACK either: the response may have been piggybacked,
+		// and an empty ACK would make the peer wait for a separate response
+		// that never comes, instead of its retransmissions timing out.
 		return
 	}
 	reqCode := req.Code()
