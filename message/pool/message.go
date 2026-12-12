@@ -137,6 +137,11 @@ func (r *Message) SetContext(ctx context.Context) {
 func (r *Message) SetMessage(msg message.Message) {
 	// copy options to avoid sharing the same underlying array
 	msg.Options = append([]message.Option(nil), msg.Options...)
+	// Cap each value at its length, so that appending to one of them cannot
+	// write over a neighbouring value from the same caller buffer.
+	for i, opt := range msg.Options {
+		msg.Options[i].Value = opt.Value[:len(opt.Value):len(opt.Value)]
+	}
 	r.Reset()
 	r.msg = msg
 	if len(msg.Payload) > 0 {

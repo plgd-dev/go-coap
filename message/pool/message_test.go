@@ -299,6 +299,26 @@ func TestRetainedValuesAreCapped(t *testing.T) {
 	requireValuesCapped(t, dst.Options())
 }
 
+func TestSetMessageCapsValues(t *testing.T) {
+	// Two values that share one caller buffer.
+	buf := []byte("ab")
+	msg := pool.NewMessage(context.Background())
+	msg.SetMessage(message.Message{Options: message.Options{
+		{ID: message.URIPath, Value: buf[:1]},
+		{ID: message.URIQuery, Value: buf[1:]},
+	}})
+	requireValuesCapped(t, msg.Options())
+
+	path, err := msg.GetOptionBytes(message.URIPath)
+	require.NoError(t, err)
+	path = append(path, 'x')
+	require.Equal(t, "ax", string(path))
+	query, err := msg.GetOptionBytes(message.URIQuery)
+	require.NoError(t, err)
+	require.Equal(t, "b", string(query))
+	require.Equal(t, "ab", string(buf))
+}
+
 func TestSetTokenKeepsDecodedData(t *testing.T) {
 	forEachCodec(t, func(t *testing.T, c testCodec) {
 		msg := pool.NewMessage(context.Background())
