@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -385,4 +386,35 @@ func TestQBlockTerminalNotificationDuringCopySupersedesIt(t *testing.T) {
 	require.Equal(t, bytesBefore, qRetainedBytes.Load())
 	require.Equal(t, transfersBefore+1, qRetainedTransfers.Load(), "the terminal body keeps the slot")
 	qTestRequireBudgets(t, engine, bytesBefore, transfersBefore)
+}
+
+// The registration response is the first notification of the observation, so
+// a CON payload of its body that the client does not acknowledge removes the
+// observer as for any other notification (RFC 7641 Section 4.5).
+func TestQBlockRegistrationResponseBodyFailureRemovesObserver(t *testing.T) {
+	transport := &qTestTransport{testClient: newTestClient(), jobs: make(map[string]qBlockTestJob)}
+	engine := New(transport, nil)
+	defer engine.CloseQBlockTransfers()
+
+	request := pool.NewMessage(context.Background())
+	request.SetCode(codes.GET)
+	request.SetType(message.Confirmable)
+	request.SetToken([]byte("observe"))
+	require.NoError(t, request.SetPath("/sensor"))
+	request.SetObserve(0)
+	key := q2TransferKey(request, nil)
+	require.NoError(t, engine.cacheQBlock2ResponseForRequest(context.Background(), key,
+		qTransferKey(request, nil, nil, true), qTestNotification(new(uint32), 40), message.Confirmable, 7))
+	require.NoError(t, engine.registerQObservation(request, nil, SZX16))
+	registrationKey := qObservationKey(request.Token(), nil)
+	observation := engine.qObservations[registrationKey]
+	transfer := engine.q2Senders[key]
+	require.Same(t, observation, transfer.observation, "the adopted registration response carries the observation")
+
+	engine.q2SendMu.Lock()
+	transfer.asyncSendPending = true
+	engine.q2SendMu.Unlock()
+	require.True(t, engine.endQ2AsyncSend(key, transfer, fmt.Errorf("cannot write request: %w", ErrMessageNotAcknowledged), true))
+	require.NotContains(t, engine.qObservations, registrationKey)
+	require.Empty(t, engine.q2Senders)
 }

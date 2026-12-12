@@ -52,7 +52,9 @@ func (b *Engine[C]) cancelQNotificationObservationLocked(transfer *q2SendTransfe
 }
 
 // cancelQObservationLocked drops the registered observation and its partial
-// outgoing body. q2SendMu must be held.
+// outgoing body. q2SendMu must be held. Transport.CancelQBlock only takes the
+// transport's own job lock, never q2SendMu, and canceling a key twice, as
+// after removeQ2SenderLocked, is harmless.
 func (b *Engine[C]) cancelQObservationLocked(observation *qObservation) {
 	delete(b.qObservations, observation.registrationKey)
 	b.rememberQCancellationLocked(observation.registrationKey)
@@ -115,14 +117,20 @@ func (b *Engine[C]) registerQObservation(r *pool.Message, remote net.Addr, szx S
 	} else if response != nil {
 		b.qReleaseTransfer()
 	}
-	if response != nil {
-		response.observationSlot = true
-		response.terminalObservationKey = ""
-	}
-	b.qObservations[key] = &qObservation{
+	observation := &qObservation{
 		identity: qTransferKey(r, remote, nil, true), key: transferKey,
 		szx: szx, registrationKey: key,
 	}
+	if response != nil {
+		response.observationSlot = true
+		response.terminalObservationKey = ""
+		if response.message.HasOption(message.Observe) {
+			// The registration response is the first notification, so a CON
+			// payload of its body that fails removes the observer too.
+			response.observation = observation
+		}
+	}
+	b.qObservations[key] = observation
 	return nil
 }
 
@@ -147,7 +155,9 @@ func (b *Engine[C]) dropQObservationBodyLocked(previous *qObservation) {
 // When a newer notification replaces this one before its first CON payload is
 // acknowledged, it returns ErrQBlockNotificationSuperseded. When the body
 // cannot be retained within the budgets, it returns ErrQBlockTooLarge and the
-// observation stays registered.
+// observation stays registered. For an observation that was canceled, for
+// example because the client did not acknowledge a CON notification (RFC 7641
+// Section 4.5), it returns ErrQBlockObservationCanceled.
 func (b *Engine[C]) WriteNotification(response *pool.Message, remote net.Addr) (bool, error) {
 	generation, handled, err := b.registeredQNotification(response, remote)
 	if !handled {
@@ -260,7 +270,7 @@ func (b *Engine[C]) registeredQNotification(response *pool.Message, remote net.A
 		canceled := b.qCanceledObservations[observationKey].After(time.Now())
 		b.q2SendMu.Unlock()
 		if canceled {
-			return nil, true, context.Canceled
+			return nil, true, ErrQBlockObservationCanceled
 		}
 		return nil, false, nil
 	}

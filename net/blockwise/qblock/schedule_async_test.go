@@ -407,9 +407,9 @@ func TestQBlockConfirmableExpiredTransferSendsAndParksNothing(t *testing.T) {
 
 func TestQBlockConfirmableFailedSendEndsTransfer(t *testing.T) {
 	for name, sendErr := range map[string]error{
-		"timeout": errors.New("ACK timeout"),
-		// Stands for udp/client.ErrMessageReset, which this package cannot import.
-		"reset": errors.New("message rejected by peer with Reset"),
+		"timeout": fmt.Errorf("cannot write request: %w", ErrMessageNotAcknowledged),
+		"reset":   fmt.Errorf("cannot write request: %w", ErrMessageReset),
+		"local":   errors.New("local send failure"),
 	} {
 		t.Run(name, func(t *testing.T) {
 			cc := &asyncTestTransport{qTestTransport: &qTestTransport{
@@ -504,22 +504,60 @@ func TestQBlockConfirmableNotificationFirstPayloadHoldsSend(t *testing.T) {
 	require.Contains(t, cc.jobs, recoveryJob, "the recovery is woken after the first payload")
 }
 
-func TestQBlockConfirmableNotificationFirstPayloadFailureEndsTransfer(t *testing.T) {
-	cc, engine, request := newNotificationTestEngine(t, func(err error) { t.Error(err) })
-	sendErr := errors.New("ACK timeout")
-	cc.hook = func(*pool.Message) error { return sendErr }
-	handled, err := engine.WriteNotification(newTestNotification(request, 1), nil)
-	require.True(t, handled)
-	require.ErrorIs(t, err, sendErr)
-	require.NotContains(t, engine.q2Senders, q2TransferKey(request, nil), "a failed first payload ends the transfer")
-	require.Empty(t, cc.jobs, "no body is scheduled after a failed first payload")
-	require.NotContains(t, engine.qObservations, qObservationKey(request.Token(), nil),
-		"a notification that is not acknowledged removes the observer (RFC 7641 Section 4.5)")
+// q2SendFailures are failures of a CON payload as the transport reports them,
+// and whether each removes the observer of a notification (RFC 7641 Section
+// 4.5): only a Reset and a missing ACK after the last retransmission do.
+var q2SendFailures = map[string]struct {
+	err            error
+	removeObserver bool
+}{
+	"not acknowledged": {fmt.Errorf("cannot write request: %w", ErrMessageNotAcknowledged), true},
+	"reset":            {fmt.Errorf("cannot write request: %w", ErrMessageReset), true},
+	"deadline before sending": {
+		fmt.Errorf("not sent: %w", context.DeadlineExceeded), false,
+	},
+	"datagram too large": {fmt.Errorf("%w: datagram exceeds limit", ErrQBlockTooLarge), false},
+	"disabled":           {ErrQBlockDisabled, false},
+	"local error":        {errors.New("cannot protect message"), false},
+}
 
-	handled, err = engine.WriteNotification(newTestNotification(request, 2), nil)
-	require.True(t, handled)
-	require.ErrorIs(t, err, context.Canceled, "the next notification for the removed observer fails")
-	require.Empty(t, cc.sent)
+func TestQBlockConfirmableNotificationFirstPayloadFailureEndsTransfer(t *testing.T) {
+	for name, tc := range q2SendFailures {
+		t.Run(name, func(t *testing.T) {
+			cc, engine, request := newNotificationTestEngine(t, func(err error) { t.Error(err) })
+			registrationKey := qObservationKey(request.Token(), nil)
+			cc.hook = func(*pool.Message) error { return tc.err }
+			handled, err := engine.WriteNotification(newTestNotification(request, 1), nil)
+			require.True(t, handled)
+			require.ErrorIs(t, err, tc.err)
+			require.NotContains(t, engine.q2Senders, q2TransferKey(request, nil), "a failed first payload ends the transfer")
+			require.Empty(t, cc.jobs, "no body is scheduled after a failed first payload")
+
+			handled, err = engine.WriteNotification(newTestNotification(request, 2), nil)
+			require.True(t, handled)
+			if !tc.removeObserver {
+				require.Contains(t, engine.qObservations, registrationKey, "a payload the client did not reject keeps the observer")
+				require.NoError(t, err)
+				return
+			}
+			require.NotContains(t, engine.qObservations, registrationKey,
+				"a notification that is not acknowledged removes the observer (RFC 7641 Section 4.5)")
+			require.ErrorIs(t, err, ErrQBlockObservationCanceled, "the next notification for the removed observer fails")
+			require.ErrorIs(t, err, context.Canceled)
+			require.Empty(t, cc.sent)
+			requireNoQRetained(t, engine)
+		})
+	}
+}
+
+// requireNoQRetained checks that the engine retains no transfer and no bytes.
+func requireNoQRetained[C Client](t *testing.T, engine *Engine[C]) {
+	t.Helper()
+	engine.q2SendMu.Lock()
+	defer engine.q2SendMu.Unlock()
+	require.Zero(t, engine.qRetainedTransfers.Load(), "retained transfers")
+	require.Zero(t, engine.qRetainedBytes.Load(), "retained bytes")
+	require.Zero(t, engine.q2SendBytes, "retained Q-Block2 bytes")
 }
 
 func TestQBlockConfirmableNotificationReplacementCancelsFirstPayload(t *testing.T) {
@@ -1006,42 +1044,53 @@ func TestQBlock2RecoveryJobKeptBySchedulerLeavesNoEntry(t *testing.T) {
 }
 
 // A CON payload of a notification body that is not acknowledged after its
-// last retransmission removes the client from the observers (RFC 7641 Section
-// 4.5), as a failed first payload does by failing WriteNotification: the next
-// notification for the observation then fails.
+// last retransmission, or rejected with a Reset, removes the client from the
+// observers (RFC 7641 Section 4.5), as a failed first payload does by failing
+// WriteNotification: the next notification for the observation then fails.
+// Any other failure ends the transfer but keeps the observer.
 func TestQBlockConfirmableNotificationBodyFailureCancelsObservation(t *testing.T) {
-	sendErr := errors.New("ACK timeout")
-	var reported []error
-	cc, engine, request := newNotificationTestEngine(t, func(err error) { reported = append(reported, err) })
-	key := q2TransferKey(request, nil)
+	for name, tc := range q2SendFailures {
+		t.Run(name, func(t *testing.T) {
+			var reported []error
+			cc, engine, request := newNotificationTestEngine(t, func(err error) { reported = append(reported, err) })
+			key := q2TransferKey(request, nil)
+			registrationKey := qObservationKey(request.Token(), nil)
 
-	handled, err := engine.WriteNotification(newTestNotification(request, 1), nil)
-	require.True(t, handled)
-	require.NoError(t, err)
-	require.Len(t, cc.sent, 1)
-	for jobKey := range cc.jobs {
-		runAsyncTestJob(t, cc.asyncTestTransport, jobKey)
+			handled, err := engine.WriteNotification(newTestNotification(request, 1), nil)
+			require.True(t, handled)
+			require.NoError(t, err)
+			require.Len(t, cc.sent, 1)
+			for jobKey := range cc.jobs {
+				runAsyncTestJob(t, cc.asyncTestTransport, jobKey)
+			}
+			require.Len(t, cc.sent, 2, "the body goes on with a CON payload")
+			require.NotNil(t, cc.done)
+
+			cc.done(tc.err)
+			require.Len(t, reported, 1)
+			require.ErrorIs(t, reported[0], tc.err)
+			require.NotContains(t, engine.q2Senders, key, "a failed CON payload ends the transfer")
+
+			handled, err = engine.WriteNotification(newTestNotification(request, 2), nil)
+			require.True(t, handled)
+			if !tc.removeObserver {
+				require.Contains(t, engine.qObservations, registrationKey, "a payload the client did not reject keeps the observer")
+				require.NoError(t, err)
+				return
+			}
+			require.NotContains(t, engine.qObservations, registrationKey,
+				"a notification that is not acknowledged removes the observer")
+			require.ErrorIs(t, err, ErrQBlockObservationCanceled, "the next notification for the removed observer fails")
+			require.Len(t, cc.sent, 2)
+			requireNoQRetained(t, engine)
+		})
 	}
-	require.Len(t, cc.sent, 2, "the body goes on with a CON payload")
-	require.NotNil(t, cc.done)
-
-	cc.done(sendErr)
-	require.Len(t, reported, 1)
-	require.ErrorIs(t, reported[0], sendErr)
-	require.NotContains(t, engine.q2Senders, key, "a failed CON payload ends the transfer")
-	require.NotContains(t, engine.qObservations, qObservationKey(request.Token(), nil),
-		"a notification that is not acknowledged removes the observer")
-
-	handled, err = engine.WriteNotification(newTestNotification(request, 2), nil)
-	require.True(t, handled)
-	require.ErrorIs(t, err, context.Canceled, "the next notification for the removed observer fails")
-	require.Len(t, cc.sent, 2)
 }
 
 // A CON payload of a notification that times out after the client registered
 // again with the same token leaves the newer registration in place.
 func TestQBlockConfirmableNotificationBodyFailureKeepsNewerRegistration(t *testing.T) {
-	sendErr := errors.New("ACK timeout")
+	sendErr := fmt.Errorf("cannot write request: %w", ErrMessageNotAcknowledged)
 	var reported []error
 	cc, engine, request := newNotificationTestEngine(t, func(err error) { reported = append(reported, err) })
 	registrationKey := qObservationKey(request.Token(), nil)
@@ -1067,4 +1116,75 @@ func TestQBlockConfirmableNotificationBodyFailureKeepsNewerRegistration(t *testi
 	handled, err = engine.WriteNotification(newTestNotification(request, 2), nil)
 	require.True(t, handled)
 	require.NoError(t, err, "notifications for the newer registration go on")
+}
+
+// A CON payload that the transport reports as not acknowledged after a newer
+// notification of the same observation replaced its transfer still removes
+// the observer: the failure is not lost (RFC 7641 Section 4.5).
+func TestQBlockConfirmableNotificationFailureAfterReplacementRemovesObserver(t *testing.T) {
+	var reported []error
+	cc, engine, request := newNotificationTestEngine(t, func(err error) { reported = append(reported, err) })
+	key := q2TransferKey(request, nil)
+	registrationKey := qObservationKey(request.Token(), nil)
+
+	handled, err := engine.WriteNotification(newTestNotification(request, 1), nil)
+	require.True(t, handled)
+	require.NoError(t, err)
+	old := engine.q2Senders[key]
+	require.NotNil(t, old)
+	cc.hook = func(*pool.Message) error { return nil }
+	handled, err = engine.WriteNotification(newTestNotification(request, 2), nil)
+	require.True(t, handled)
+	require.NoError(t, err)
+	require.NotSame(t, old, engine.q2Senders[key])
+
+	require.False(t, engine.endQ2AsyncSend(key, old, fmt.Errorf("cannot write request: %w", ErrMessageNotAcknowledged), true),
+		"the replaced transfer is not ended again")
+	require.NotContains(t, engine.qObservations, registrationKey, "the observer is removed")
+	require.NotContains(t, engine.q2Senders, key, "the newer body ends with its observer")
+	require.Empty(t, reported)
+	handled, err = engine.WriteNotification(newTestNotification(request, 3), nil)
+	require.True(t, handled)
+	require.ErrorIs(t, err, ErrQBlockObservationCanceled)
+	requireNoQRetained(t, engine)
+}
+
+// A recovery payload answers a client request for missing blocks, not a
+// notification: its failure ends the transfer but keeps the observer.
+func TestQBlockConfirmableRecoveryFailureKeepsObserver(t *testing.T) {
+	cc, engine, request := newNotificationTestEngine(t, func(err error) { t.Error(err) })
+	key := q2TransferKey(request, nil)
+	registrationKey := qObservationKey(request.Token(), nil)
+	handled, err := engine.WriteNotification(newTestNotification(request, 1), nil)
+	require.True(t, handled)
+	require.NoError(t, err)
+	transfer := engine.q2Senders[key]
+	require.NotNil(t, transfer)
+	engine.q2SendMu.Lock()
+	transfer.asyncSendPending = true
+	engine.q2SendMu.Unlock()
+
+	require.True(t, engine.endQ2AsyncSend(key, transfer, fmt.Errorf("cannot write request: %w", ErrMessageNotAcknowledged), false))
+	require.NotContains(t, engine.q2Senders, key, "the failed payload ends the transfer")
+	require.Contains(t, engine.qObservations, registrationKey, "the observer stays")
+	cc.hook = func(*pool.Message) error { return nil }
+	handled, err = engine.WriteNotification(newTestNotification(request, 2), nil)
+	require.True(t, handled)
+	require.NoError(t, err)
+}
+
+// A transfer whose observation was replaced by a newer registration with the
+// same token does not cancel that registration.
+func TestQBlockCancelNotificationObservationKeepsNewerRegistration(t *testing.T) {
+	_, engine, request := newNotificationTestEngine(t, func(err error) { t.Error(err) })
+	registrationKey := qObservationKey(request.Token(), nil)
+	stale := &q2SendTransfer{observation: engine.qObservations[registrationKey]}
+	require.NoError(t, engine.registerQObservation(request, nil, SZX16))
+	newer := engine.qObservations[registrationKey]
+	require.NotSame(t, stale.observation, newer)
+
+	engine.q2SendMu.Lock()
+	engine.cancelQNotificationObservationLocked(stale)
+	engine.q2SendMu.Unlock()
+	require.Same(t, newer, engine.qObservations[registrationKey])
 }

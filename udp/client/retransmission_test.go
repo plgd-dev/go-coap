@@ -13,6 +13,7 @@ import (
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
+	"github.com/plgd-dev/go-coap/v3/net/blockwise"
 	"github.com/plgd-dev/go-coap/v3/net/monitor/inactivity"
 	"github.com/plgd-dev/go-coap/v3/net/responsewriter"
 	coapSync "github.com/plgd-dev/go-coap/v3/pkg/sync"
@@ -187,7 +188,7 @@ func TestMIDHandlerTimeoutRacesWithACK(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			<-start
-			cc.expireMidHandler(124, element)
+			cc.expireMidHandler(124, element, false)
 		}()
 		go func() {
 			defer wg.Done()
@@ -940,5 +941,54 @@ func TestStopReceivedMessageProcessingWaitsForBlock2ContinuationAfterWrite(t *te
 	case <-stopped:
 	case <-time.After(time.Second):
 		require.FailNow(t, "StopReceivedMessageProcessing did not return after the post-write callback")
+	}
+}
+
+// A CON message that is not acknowledged after its last retransmission fails
+// with blockwise.ErrMessageNotAcknowledged, which tells the Q-Block engine to
+// remove the observer of a notification (RFC 7641 Section 4.5). A message
+// whose context deadline passed first fails with context.DeadlineExceeded
+// only. Both wrap context.DeadlineExceeded.
+func TestMIDHandlerExpiryTellsExhaustedRetransmissions(t *testing.T) {
+	for name, tc := range map[string]struct {
+		deadline      time.Duration
+		after         time.Duration
+		maxRetransmit uint32
+		exhausted     bool
+	}{
+		"retransmissions exhausted": {after: time.Hour, exhausted: true},
+		"context deadline":          {deadline: time.Millisecond, after: 10 * time.Millisecond, maxRetransmit: 4},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cc, _ := newTestConnWithSession(t)
+			ctx := context.Background()
+			if tc.deadline > 0 {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, tc.deadline)
+				defer cancel()
+			}
+			req := cc.AcquireMessage(ctx)
+			defer cc.ReleaseMessage(req)
+			req.SetType(message.Confirmable)
+			req.SetCode(codes.Content)
+			req.SetMessageID(125)
+			waitForAcknowledge := make(chan error, 1)
+			closeFn, firstWriteEnded, err := cc.prepareWriteMessage(req, func(*responsewriter.ResponseWriter[*Conn], *pool.Message) {},
+				waitForAcknowledge, nil)
+			require.NoError(t, err)
+			defer closeFn()
+			firstWriteEnded()
+			element, ok := cc.midHandlerContainer.Load(125)
+			require.True(t, ok)
+
+			cc.checkMidHandlerContainer(element.created.Add(tc.after), tc.maxRetransmit, 125, element)
+			select {
+			case ackErr := <-waitForAcknowledge:
+				require.ErrorIs(t, ackErr, context.DeadlineExceeded)
+				require.Equal(t, tc.exhausted, errors.Is(ackErr, blockwise.ErrMessageNotAcknowledged), "%v", ackErr)
+			case <-time.After(time.Second):
+				require.FailNow(t, "the expired message was not reported")
+			}
+		})
 	}
 }

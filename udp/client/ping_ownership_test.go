@@ -74,7 +74,7 @@ func TestAsyncPingOwnsMessageDuringEarlyCompletion(t *testing.T) {
 			element, ok := cc.midHandlerContainer.Load(123)
 			require.True(t, ok)
 			if completion == "expiry" {
-				cc.expireMidHandler(123, element)
+				cc.expireMidHandler(123, element, false)
 			} else {
 				reply := cc.AcquireMessage(context.Background())
 				reply.SetCode(codes.Empty)

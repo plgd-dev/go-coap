@@ -57,6 +57,11 @@ var (
 	ErrQBlockUnsupported       = qblock.ErrQBlockUnsupported
 	// ErrQBlockNotificationSuperseded wraps context.Canceled.
 	ErrQBlockNotificationSuperseded = qblock.ErrQBlockNotificationSuperseded
+	// ErrQBlockObservationCanceled wraps context.Canceled.
+	ErrQBlockObservationCanceled = qblock.ErrQBlockObservationCanceled
+	// ErrMessageNotAcknowledged wraps context.DeadlineExceeded.
+	ErrMessageNotAcknowledged = qblock.ErrMessageNotAcknowledged
+	ErrMessageReset           = qblock.ErrMessageReset
 )
 
 // ValidateQBlockwiseConfig checks Q mode and blockwise support.

@@ -189,7 +189,7 @@ func (cc *Conn) hasConfirmableRegisteredBy(deadline time.Time) bool {
 
 // ErrMessageReset is returned by WriteMessage when the peer rejects a confirmable
 // message with a Reset message (RFC 7252 section 4.2).
-var ErrMessageReset = errors.New("message rejected by peer with Reset")
+var ErrMessageReset = blockwise.ErrMessageReset
 
 // ErrReceivedMessageQueueFull is returned when a non-blocking receive queue
 // enqueue cannot accept a message.
@@ -343,6 +343,12 @@ func (m *midElement) IsExpired(now time.Time, maxRetransmit uint32) bool {
 		// remove element if deadline is exceeded
 		return true
 	}
+	return m.retransmissionsExhausted(now, maxRetransmit)
+}
+
+// retransmissionsExhausted reports whether the message got no ACK within the
+// timeout of its last retransmission (RFC 7252 Section 4.2).
+func (m *midElement) retransmissionsExhausted(now time.Time, maxRetransmit uint32) bool {
 	m.retransmitMu.Lock()
 	defer m.retransmitMu.Unlock()
 	retransmit := m.retransmit.Load()
@@ -3847,7 +3853,7 @@ func (cc *Conn) checkMidHandlerContainer(now time.Time, maxRetransmit uint32, ke
 func (cc *Conn) checkMidHandlerInPass(clock expirationClock, maxRetransmit uint32, key int32, value *midElement) {
 	now := clock.now
 	if value.IsExpired(now, maxRetransmit) {
-		cc.expireMidHandler(key, value)
+		cc.expireMidHandler(key, value, value.retransmissionsExhausted(now, maxRetransmit))
 		return
 	}
 	if !value.Retransmit(now) {
@@ -3894,13 +3900,21 @@ func (cc *Conn) retransmitMidHandler(clock expirationClock, key int32, maxRetran
 	cc.errors(fmt.Errorf(errFmtWrite(msg), err))
 }
 
-func (cc *Conn) expireMidHandler(key int32, value *midElement) {
+// expireMidHandler ends the exchange of value. exhausted tells a message that
+// was not acknowledged after its last retransmission, reported with
+// blockwise.ErrMessageNotAcknowledged, from one whose context deadline passed
+// first. Both wrap context.DeadlineExceeded.
+func (cc *Conn) expireMidHandler(key int32, value *midElement, exhausted bool) {
 	if !cc.removeMidHandlerIfCurrent(key, value) {
 		return
 	}
 	value.runCleanup()
 	value.ReleaseMessage(cc)
-	expired := fmt.Errorf(errFmtWriteRequest, context.DeadlineExceeded)
+	reason := context.DeadlineExceeded
+	if exhausted {
+		reason = blockwise.ErrMessageNotAcknowledged
+	}
+	expired := fmt.Errorf(errFmtWriteRequest, reason)
 	notifyWaitForAcknowledge(value.waitForAcknowledge, expired)
 	cc.errors(expired)
 }

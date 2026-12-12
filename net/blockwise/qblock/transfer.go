@@ -71,6 +71,18 @@ var (
 	// payload was acknowledged (RFC 7641 Section 4.5.2). It wraps
 	// context.Canceled.
 	ErrQBlockNotificationSuperseded = fmt.Errorf("Q-Block notification superseded by a newer one: %w", context.Canceled)
+	// ErrQBlockObservationCanceled is returned by WriteNotification for an
+	// observation that was canceled: by the client, by a Reset, or because a
+	// CON notification was not acknowledged (RFC 7641 Section 4.5). It wraps
+	// context.Canceled.
+	ErrQBlockObservationCanceled = fmt.Errorf("Q-Block observation canceled: %w", context.Canceled)
+	// ErrMessageNotAcknowledged is returned by a Transport when a Confirmable
+	// message got neither an ACK nor a Reset after its last retransmission
+	// (RFC 7252 Section 4.2). It wraps context.DeadlineExceeded.
+	ErrMessageNotAcknowledged = fmt.Errorf("confirmable message not acknowledged after the last retransmission: %w", context.DeadlineExceeded)
+	// ErrMessageReset is returned by a Transport when the peer rejects a
+	// Confirmable message with a Reset (RFC 7252 Section 4.2).
+	ErrMessageReset = errors.New("message rejected by peer with Reset")
 )
 
 // Assembly stores out-of-order datagram blocks without allocating the
