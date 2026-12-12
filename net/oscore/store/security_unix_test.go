@@ -38,9 +38,12 @@ func TestNewHighWaterFileStoreRejectsSymlinkDirectoryComponent(t *testing.T) {
 	}
 }
 
-// skipUnlessTrustedTempAncestors skips the test when an ancestor of root is
-// group- or world-writable without the sticky bit, for example when TMPDIR
-// points below such a directory: no trusted symlink target can exist there.
+// skipUnlessTrustedTempAncestors skips the test when an ancestor of root
+// cannot hold a trusted symlink target: it is owned by another user than the
+// current one or root, or it is group- or world-writable without the sticky
+// bit, for example when TMPDIR points below such a directory. The check is
+// independent of validateTrustedStoreDirectory, so a regression in that
+// function fails the tests instead of skipping them.
 func skipUnlessTrustedTempAncestors(t *testing.T, root string) {
 	t.Helper()
 	resolved, err := filepath.EvalSymlinks(root)
@@ -48,8 +51,19 @@ func skipUnlessTrustedTempAncestors(t *testing.T, root string) {
 		t.Fatal(err)
 	}
 	for dir := filepath.Dir(resolved); ; dir = filepath.Dir(dir) {
-		if err := validateTrustedStoreDirectory(dir); err != nil {
-			t.Skipf("temporary directory has an untrusted ancestor: %v", err)
+		info, err := os.Stat(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		stat, ok := info.Sys().(*syscall.Stat_t)
+		if !ok {
+			t.Fatalf("cannot determine owner of %q", dir)
+		}
+		if int(stat.Uid) != os.Geteuid() && stat.Uid != 0 {
+			t.Skipf("temporary directory ancestor %q is owned by another user", dir)
+		}
+		if info.Mode().Perm()&0o022 != 0 && info.Mode()&os.ModeSticky == 0 {
+			t.Skipf("temporary directory ancestor %q is group- or world-writable without the sticky bit", dir)
 		}
 		if parent := filepath.Dir(dir); parent == dir {
 			return

@@ -100,10 +100,15 @@ func validateStoreSymlinkTarget(path string) error {
 }
 
 func validateTrustedStoreDirectory(path string) error {
+	// Lstat: path comes from EvalSymlinks, so a symlink here means the
+	// component was swapped after resolution.
 	// #nosec G703 -- path is a canonical ancestor resolved from an approved symlink.
-	info, err := os.Stat(path)
+	info, err := os.Lstat(path)
 	if err != nil {
 		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("%q became a symlink after resolution", path)
 	}
 	if !info.IsDir() {
 		return fmt.Errorf("%q is not a directory", path)
