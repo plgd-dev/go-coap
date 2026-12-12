@@ -14,7 +14,11 @@ import (
 )
 
 // Exchange routes every response token for a body until Close, rather
-// than retiring a token after the first payload.
+// than retiring a token after the first payload. An Exchange that can stop
+// routing the recovery tokens of a replaced Observe representation before
+// Close should also implement AliasRetirer; an Exchange that wraps another
+// one, such as one that protects its messages, must implement AliasRetirer by
+// delegating to the wrapped Exchange, or the tokens stay reserved until Close.
 type Exchange interface {
 	NewToken() (message.Token, error)
 	Send(*pool.Message) error
@@ -26,6 +30,14 @@ type Exchange interface {
 	// a failure keeps that error.
 	Receive(context.Context) (*pool.Message, error)
 	Close()
+}
+
+// AliasRetirer releases recovery tokens belonging to a replaced body while
+// keeping the exchange's original token routed. It is a separate interface so
+// that adding it does not break the existing implementations of Exchange; the
+// engine calls it through a type assertion (RFC 9177 Section 4.4).
+type AliasRetirer interface {
+	RetireAliases(message.Token)
 }
 
 // Transport is implemented by datagram connections. A connection owns

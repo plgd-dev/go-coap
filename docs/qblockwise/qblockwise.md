@@ -206,7 +206,18 @@ per-peer and process-wide body, transfer, and token budgets. A connection has
 a combined 40 MiB retained-body budget and 128 transfer/observation slots across
 both directions; process-wide limits are 256 MiB and 8,192 slots. Partial
 assemblies charge each retained block's payload plus 96 bytes for bookkeeping.
-Failed reservations roll back both counters. An active observation, its retained
+Failed reservations roll back both counters. Each client body (route) keeps its own
+token and its newest request tokens: those of the current and the previous
+set of payloads and one more, 2 × MaxPayloads + 1, or at least 255. A 2.31
+(Continue) or 4.08 (Request Entity Incomplete) response must carry the token
+of a request of the latest set (RFC 9177 Section 4.3). A newer request token
+takes the place of the oldest one, so a body that already has a request token
+never runs out of them, and a late response to a retired token is not routed.
+A body that has none yet is refused one only when the process-wide budget is
+exhausted. With at most 128 bodies, a connection holds at most 32,768 tokens up to
+MaxPayloads 127 (65,792 at the largest, 256), and the process at most 262,144.
+Replacing a partial observation representation releases that body's recovery
+tokens. An active observation, its retained
 registration response, and its latest Q-Block2 notification share one transfer
 slot. If a replacement notification cannot reserve its full body alongside the
 old one, it borrows the old body's byte quota and requires budget only for
