@@ -14,6 +14,7 @@ import (
 	"github.com/plgd-dev/go-coap/v3/message/pool"
 	coapNet "github.com/plgd-dev/go-coap/v3/net"
 	"github.com/plgd-dev/go-coap/v3/tcp/coder"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -244,7 +245,9 @@ func TestSessionWritesRaceClose(t *testing.T) {
 			req := pool.NewMessage(context.Background())
 			req.SetCode(codes.POST)
 			req.SetToken(message.Token(path))
-			require.NoError(t, req.SetPath(path))
+			if err := req.SetPath(path); err != nil {
+				return err
+			}
 			req.SetBody(bytes.NewReader(bytes.Repeat([]byte{'x'}, 4096)))
 			return session.WriteMessage(req)
 		}
@@ -252,7 +255,7 @@ func TestSessionWritesRaceClose(t *testing.T) {
 		for _, path := range []string{"/1", "/2"} {
 			wg.Go(func() { _ = write(path) })
 		}
-		wg.Go(func() { require.NoError(t, session.Close()) })
+		wg.Go(func() { assert.NoError(t, session.Close()) })
 		finished := make(chan struct{})
 		go func() {
 			wg.Wait()
