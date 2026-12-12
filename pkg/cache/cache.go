@@ -70,10 +70,18 @@ func (c *Cache[K, D]) LoadOrStore(key K, e *Element[D]) (actual *Element[D], loa
 // is capacity. A non-positive maxEntries means unlimited. Expired entries are
 // reclaimed when the cache is full. Existing entries can be loaded at capacity.
 func (c *Cache[K, D]) LoadOrStoreWithLimit(key K, e *Element[D], maxEntries int) (actual *Element[D], loaded bool, err error) {
-	now := time.Now()
 	if maxEntries > 0 && c.Length() >= maxEntries {
-		c.CheckExpirations(now)
+		c.CheckExpirations(time.Now())
 	}
+	return c.LoadOrStoreWithLimitNoReclaim(key, e, maxEntries)
+}
+
+// LoadOrStoreWithLimitNoReclaim is LoadOrStoreWithLimit without reclaiming
+// the expired entries of other keys when the cache is full: an expired entry
+// under key is still replaced, and its onExpire called. A caller that
+// reclaims them itself, e.g. at most once in a while, uses it.
+func (c *Cache[K, D]) LoadOrStoreWithLimitNoReclaim(key K, e *Element[D], maxEntries int) (actual *Element[D], loaded bool, err error) {
+	now := time.Now()
 	var expired *Element[D]
 	actual, _, accepted := c.LoadOrStoreWithFuncAndLimit(key, maxEntries, func(old *Element[D]) *Element[D] {
 		if old.IsExpired(now) {
@@ -91,6 +99,30 @@ func (c *Cache[K, D]) LoadOrStoreWithLimit(key K, e *Element[D], maxEntries int)
 		return nil, false, ErrCacheFull
 	}
 	return actual, actual != e, nil
+}
+
+// LoadOrReplaceExpired loads the unexpired entry under key, or replaces an
+// expired one with e and calls its onExpire. It never stores e under a key
+// without an entry. stored reports that e replaced an expired entry.
+func (c *Cache[K, D]) LoadOrReplaceExpired(key K, e *Element[D]) (actual *Element[D], loaded, stored bool) {
+	now := time.Now()
+	var expired *Element[D]
+	c.ReplaceWithFunc(key, func(oldValue *Element[D], oldLoaded bool) (*Element[D], bool) {
+		if !oldLoaded {
+			return oldValue, true
+		}
+		if !oldValue.IsExpired(now) {
+			actual = oldValue
+			return oldValue, false
+		}
+		expired = oldValue
+		return e, false
+	})
+	if expired != nil {
+		expired.onExpire(expired.Data())
+		return e, false, true
+	}
+	return actual, actual != nil, false
 }
 
 func (c *Cache[K, D]) Load(key K) (actual *Element[D]) {

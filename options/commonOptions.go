@@ -836,6 +836,61 @@ func WithBlockwiseReceivingMessagesCacheMaxEntries(maxEntries int) BlockwiseRece
 	return BlockwiseReceivingMessagesCacheMaxEntriesOpt{maxEntries: maxEntries}
 }
 
+// BlockwiseSendingMessagesCacheMaxEntriesOpt network option.
+type BlockwiseSendingMessagesCacheMaxEntriesOpt struct {
+	maxEntries int
+}
+
+func (o BlockwiseSendingMessagesCacheMaxEntriesOpt) UDPServerApply(cfg *udpServer.Config) {
+	cfg.BlockwiseSendingMessagesCacheMaxEntries = o.maxEntries
+}
+
+func (o BlockwiseSendingMessagesCacheMaxEntriesOpt) DTLSServerApply(cfg *dtlsServer.Config) {
+	cfg.BlockwiseSendingMessagesCacheMaxEntries = o.maxEntries
+}
+
+func (o BlockwiseSendingMessagesCacheMaxEntriesOpt) UDPClientApply(cfg *udpClient.Config) {
+	cfg.BlockwiseSendingMessagesCacheMaxEntries = o.maxEntries
+}
+
+func (o BlockwiseSendingMessagesCacheMaxEntriesOpt) TCPServerApply(cfg *tcpServer.Config) {
+	cfg.BlockwiseSendingMessagesCacheMaxEntries = o.maxEntries
+}
+
+func (o BlockwiseSendingMessagesCacheMaxEntriesOpt) TCPClientApply(cfg *tcpClient.Config) {
+	cfg.BlockwiseSendingMessagesCacheMaxEntries = o.maxEntries
+}
+
+// WithBlockwiseSendingMessagesCacheMaxEntries configures max entries for
+// outgoing block-wise transfers per connection that a peer can make it keep:
+// responses whose remaining blocks the peer may still request, including FETCH
+// Observe registrations and notifications, and requests that retrieve the rest
+// of a notification sent in blocks. A zero or negative value means unlimited;
+// the default is blockwise.DefaultSendingMessagesCacheMaxEntries. Requests
+// that the application sends, with Do or WriteMessage, are neither limited nor
+// counted, and Q-Block transfers have their own limits.
+//
+// When no entry is free, a POST, a PATCH, a DELETE or a FETCH Observe
+// registration gets 5.03 Service Unavailable before its handler runs, even if
+// its response would fit in one block; for one sent in Block1 blocks, its last
+// block is refused and the received blocks are kept, so the client can repeat
+// it. Another request is handled: a GET 2.05 response is sent without storing
+// its transfer, and any other response that needs more than one block gets
+// 5.03 after the handler ran, e.g. after a PUT applied the change.
+// WriteMessage fails with blockwise.ErrSendingMessagesCacheFull, sending
+// nothing, for a response in more than one block that needs a new entry,
+// including a FETCH notification whose observation has no transfer to
+// replace, or a final response that would end it, which then goes on; the
+// application should send the current state again later. See
+// blockwise.BlockWise.SetSendingMessagesCacheMaxEntries.
+//
+// The limit bounds the number of transfers, not the memory they take: each
+// keeps the whole response, so it is no complete protection against memory
+// exhaustion by peers that request large responses.
+func WithBlockwiseSendingMessagesCacheMaxEntries(maxEntries int) BlockwiseSendingMessagesCacheMaxEntriesOpt {
+	return BlockwiseSendingMessagesCacheMaxEntriesOpt{maxEntries: maxEntries}
+}
+
 type OnNewConnFunc interface {
 	tcpServer.OnNewConnFunc | udpServer.OnNewConnFunc
 }
