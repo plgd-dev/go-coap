@@ -1103,7 +1103,7 @@ func TestConnHandlerRequestWaitsForRequestLimit(t *testing.T) {
 	s := NewServer(options.WithHandlerFunc(func(w *responsewriter.ResponseWriter[*client.Conn], r *pool.Message) {
 		path, errP := r.Path()
 		if errP != nil {
-			t.Error(errP)
+			// a response to /trigger that comes after the connection closed
 			return
 		}
 		if path == "/slow" {
@@ -1157,4 +1157,69 @@ func TestConnHandlerRequestWaitsForRequestLimit(t *testing.T) {
 	case <-ctx.Done():
 		require.Fail(t, "the handler request did not complete")
 	}
+}
+
+// Handlers that send a request to a peer that never answers wait for the only
+// slot of the parallel request limit. The reader hands itself over before such
+// a wait only up to a bound, so the handlers of one connection stay bounded
+// however many requests the peer sends.
+func TestConnHandlersWaitingForRequestLimitAreBounded(t *testing.T) {
+	const queueSize = 2
+	const numRequests = 20
+	l, err := coapNet.NewTCPListener("tcp", "")
+	require.NoError(t, err)
+	defer func() {
+		require.NoError(t, l.Close())
+	}()
+	var wg sync.WaitGroup
+	defer wg.Wait()
+
+	var entered atomic.Int32
+	s := NewServer(options.WithReceivedMessageQueueSize(queueSize), options.WithHandlerFunc(func(w *responsewriter.ResponseWriter[*client.Conn], _ *pool.Message) {
+		entered.Add(1)
+		resp, errG := w.Conn().Get(w.Conn().Context(), "/trigger")
+		if errG == nil {
+			w.Conn().ReleaseMessage(resp)
+		}
+	}))
+	defer s.Stop()
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		assert.NoError(t, s.Serve(l))
+	}()
+
+	unblock := make(chan struct{})
+	cc, err := Dial(l.Addr().String(), options.WithLimitClientParallelRequest(0), options.WithLimitClientEndpointParallelRequest(0),
+		options.WithMux(mux.HandlerFunc(func(mux.ResponseWriter, *mux.Message) {
+			// never answer the requests of the server's handlers
+			<-unblock
+		})))
+	require.NoError(t, err)
+	defer func() {
+		close(unblock)
+		require.NoError(t, cc.Close())
+		<-cc.Done()
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	var requests sync.WaitGroup
+	for range numRequests {
+		requests.Add(1)
+		go func() {
+			defer requests.Done()
+			resp, errG := cc.Get(ctx, "/a")
+			if errG == nil {
+				cc.ReleaseMessage(resp)
+			}
+		}()
+	}
+	requests.Wait()
+	// The first handler holds the slot and hands the reader over after its
+	// request is written; at most queueSize more loops are left waiting, and
+	// one handler waits on the reading loop.
+	got := entered.Load()
+	require.Greater(t, got, int32(2), "handlers waiting for the slot did not hand the reader over")
+	require.LessOrEqual(t, got, int32(queueSize+2))
 }

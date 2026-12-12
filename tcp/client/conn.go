@@ -223,7 +223,7 @@ func NewConnWithOpts(connection *coapNet.Conn, cfg *Config, opts ...Option) *Con
 		limitparallelrequests.WithDestination(cc.RemoteAddr),
 		limitparallelrequests.WithBeforeWait(func() {
 			// receivedMessageReader is set after the limiter is created.
-			cc.receivedMessageReader.TryToReplaceLoop()
+			cc.receivedMessageReader.TryToReplaceLoopBeforeWait()
 		}))
 	cc.observationHandler = observation.NewHandler(&cc, cfg.Handler, limitParallelRequests.Do)
 	cc.Client = client.New(&cc, cc.observationHandler, cfg.GetToken, limitParallelRequests)

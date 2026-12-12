@@ -603,3 +603,91 @@ func TestReceivedMessageReaderStopWaitsForGoHandler(t *testing.T) {
 	}
 	require.False(t, reader.GoHandler(func() { t.Error("GoHandler started f after dispatch stopped") }))
 }
+
+type waitingHandlerTestClient struct {
+	done    chan struct{}
+	reader  *ReceivedMessageReader[*waitingHandlerTestClient]
+	started chan *pool.Message
+	resume  chan struct{}
+	handled atomic.Int32
+}
+
+func (c *waitingHandlerTestClient) Done() <-chan struct{} {
+	return c.done
+}
+
+// ProcessReceivedMessage hands the reader over, as a handler does before it
+// waits for a request slot, and waits until the test resumes it.
+func (c *waitingHandlerTestClient) ProcessReceivedMessage(req *pool.Message) {
+	c.reader.TryToReplaceLoopBeforeWait()
+	c.started <- req
+	<-c.resume
+	c.handled.Add(1)
+}
+
+func (c *waitingHandlerTestClient) ReleaseMessage(*pool.Message) {}
+
+// Handlers that wait after TryToReplaceLoopBeforeWait start at most queue size
+// loops besides the reading one, however many messages arrive; the other
+// messages wait in the queue until the handlers return.
+func TestReceivedMessageReaderBoundsLoopsReplacedBeforeWait(t *testing.T) {
+	const queueSize = 2
+	const numMessages = 10
+	cc := &waitingHandlerTestClient{
+		done:    make(chan struct{}),
+		started: make(chan *pool.Message, numMessages),
+		resume:  make(chan struct{}),
+	}
+	defer close(cc.done)
+	cc.reader = NewReceivedMessageReader(cc, queueSize)
+	pushed := make(chan struct{})
+	go func() {
+		defer close(pushed)
+		for range numMessages {
+			if !cc.reader.Push(context.Background(), new(pool.Message)) {
+				return
+			}
+		}
+	}()
+
+	for range queueSize + 1 {
+		select {
+		case <-cc.started:
+		case <-time.After(time.Second):
+			t.Fatal("a waiting handler did not start")
+		}
+	}
+	select {
+	case <-cc.started:
+		t.Fatal("more handlers started than the bound allows")
+	case <-time.After(200 * time.Millisecond):
+	}
+	require.LessOrEqual(t, cc.reader.loopsRunning.Load(), int32(queueSize+1))
+
+	close(cc.resume)
+	<-pushed
+	require.Eventually(t, func() bool {
+		return cc.handled.Load() == numMessages
+	}, time.Second, 10*time.Millisecond)
+	cc.reader.StopAndWait()
+}
+
+// TryToReplaceLoop, used once a request was sent, is not bounded.
+func TestReceivedMessageReaderTryToReplaceLoopIsNotBounded(t *testing.T) {
+	cc := newReceivedMessageReaderTestClient()
+	reader := NewReceivedMessageReader(cc, 1)
+	defer func() {
+		close(cc.resume)
+		reader.StopAndWait()
+	}()
+	for i := range 3 {
+		require.True(t, reader.Push(context.Background(), new(pool.Message)))
+		select {
+		case <-cc.started:
+		case <-time.After(time.Second):
+			t.Fatalf("handler %d did not start", i)
+		}
+		reader.TryToReplaceLoop()
+	}
+	require.Equal(t, int32(4), reader.loopsRunning.Load())
+}

@@ -764,7 +764,7 @@ func (cc *Conn) initializeQBlockwise(cfg *Config) {
 		limitparallelrequests.WithDestination(cc.RemoteAddr),
 		limitparallelrequests.WithBeforeWait(func() {
 			// receivedMessageReader is set after the limiter is created.
-			cc.receivedMessageReader.TryToReplaceLoop()
+			cc.receivedMessageReader.TryToReplaceLoopBeforeWait()
 		}))
 	cc.observationHandler = observation.NewHandler(cc, cfg.Handler, limitParallelRequests.Do)
 	cc.observationHandler.SetDebug(cc.debug)
@@ -1231,7 +1231,7 @@ func (cc *Conn) acquireOutstandingInteraction(ctx context.Context) error {
 	if !cc.numOutstandingInteraction.TryAcquire(n) {
 		// A handler or callback running on the reader of received messages
 		// must not hold up the message that ends an outstanding interaction.
-		cc.receivedMessageReader.TryToReplaceLoop()
+		cc.receivedMessageReader.TryToReplaceLoopBeforeWait()
 		if err := cc.numOutstandingInteraction.Acquire(ctx, n); err != nil {
 			return err
 		}

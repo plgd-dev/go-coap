@@ -2,6 +2,7 @@ package client
 
 import (
 	"context"
+	"math"
 	"sync"
 	stdatomic "sync/atomic"
 
@@ -18,6 +19,11 @@ type ReceivedMessageReaderClient interface {
 type ReceivedMessageReader[C ReceivedMessageReaderClient] struct {
 	queue chan *pool.Message
 	cc    C
+	// maxWaitingLoops bounds the replaced loops that TryToReplaceLoopBeforeWait
+	// leaves running a handler.
+	maxWaitingLoops int32
+	// loopsRunning counts the loops that have not returned.
+	loopsRunning stdatomic.Int32
 
 	private struct {
 		mutex           sync.Mutex
@@ -39,8 +45,9 @@ type ReceivedMessageReader[C ReceivedMessageReaderClient] struct {
 // NewReceivedMessageReader creates a new ReceivedMessageReader[C] instance.
 func NewReceivedMessageReader[C ReceivedMessageReaderClient](cc C, queueSize int) *ReceivedMessageReader[C] {
 	r := ReceivedMessageReader[C]{
-		queue: make(chan *pool.Message, queueSize),
-		cc:    cc,
+		queue:           make(chan *pool.Message, queueSize),
+		cc:              cc,
+		maxWaitingLoops: maxWaitingLoops(queueSize),
 		private: struct {
 			mutex           sync.Mutex
 			loopDone        chan struct{}
@@ -64,8 +71,22 @@ func NewReceivedMessageReader[C ReceivedMessageReaderClient](cc C, queueSize int
 	}
 
 	r.private.loops.Add(1)
+	r.loopsRunning.Add(1)
 	go r.loop(r.private.loopDone, r.private.readingMessages)
 	return &r
+}
+
+// maxWaitingLoops returns the bound of the loops TryToReplaceLoopBeforeWait
+// leaves waiting: the queue size, so that the messages a connection holds
+// stay bounded by twice the queue size, and at least one.
+func maxWaitingLoops(queueSize int) int32 {
+	if queueSize < 1 {
+		return 1
+	}
+	if queueSize > math.MaxInt32 {
+		return math.MaxInt32
+	}
+	return int32(queueSize)
 }
 
 // C returns the channel to push received messages to.
@@ -146,6 +167,7 @@ func (r *ReceivedMessageReader[C]) TryPush(ctx context.Context, req *pool.Messag
 // If the client is closed, the loop also closes.
 func (r *ReceivedMessageReader[C]) loop(loopDone chan struct{}, readingMessages *atomic.Bool) {
 	defer r.private.loops.Done()
+	defer r.loopsRunning.Add(-1)
 	for {
 		select {
 		case <-r.private.stopping:
@@ -191,18 +213,36 @@ func (r *ReceivedMessageReader[C]) loop(loopDone chan struct{}, readingMessages 
 // the function returns immediately. If the loop is not reading messages, the current loop is closed,
 // and new loopDone and readingMessages channels and variables are created.
 func (r *ReceivedMessageReader[C]) TryToReplaceLoop() {
+	r.tryToReplaceLoop(false)
+}
+
+// TryToReplaceLoopBeforeWait is TryToReplaceLoop for a handler that is about
+// to wait for something another received message may free, such as a slot of
+// a request limit. Such a wait has no bound of its own, so each message of
+// a peer could leave a loop waiting: once maxWaitingLoops loops besides the
+// reading one have not returned, the loop is not replaced, and the handler
+// waits on it as it would without a hand-off. The number of handlers and
+// messages a connection holds then stays bounded.
+func (r *ReceivedMessageReader[C]) TryToReplaceLoopBeforeWait() {
+	r.tryToReplaceLoop(true)
+}
+
+func (r *ReceivedMessageReader[C]) tryToReplaceLoop(bounded bool) {
 	r.private.mutex.Lock()
+	defer r.private.mutex.Unlock()
 	if r.private.stopped || r.private.readingMessages.Load() {
-		r.private.mutex.Unlock()
 		return
 	}
-	defer r.private.mutex.Unlock()
+	if bounded && r.loopsRunning.Load() > r.maxWaitingLoops {
+		return
+	}
 	close(r.private.loopDone)
 	loopDone := make(chan struct{})
 	readingMessages := atomic.NewBool(true)
 	r.private.loopDone = loopDone
 	r.private.readingMessages = readingMessages
 	r.private.loops.Add(1)
+	r.loopsRunning.Add(1)
 	go r.loop(loopDone, readingMessages)
 }
 
