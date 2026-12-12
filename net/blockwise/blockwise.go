@@ -385,8 +385,6 @@ type messageGuard struct {
 
 	*pool.Message
 	*semaphore.Weighted
-	// waitCtx stays stable when the message context is replaced by a later block.
-	waitCtx context.Context
 	// matchingKey (RFC 9175 §3.3) and received are read without the semaphore,
 	// so a token-changed continuation never waits for another transfer.
 	matchingKey uint64
@@ -458,7 +456,6 @@ func newRequestGuard(request *pool.Message, matchingKey, sendingKey uint64, iden
 	return &messageGuard{
 		Message:     request,
 		Weighted:    semaphore.NewWeighted(1),
-		waitCtx:     request.Context(),
 		matchingKey: matchingKey,
 		identity:    identity,
 		sendingKey:  sendingKey,
@@ -3252,8 +3249,15 @@ func copyToPayloadFromOffset(r *pool.Message, payloadFile *memfile.File, offset 
 	return payloadSize, nil
 }
 
-func acquireMessageGuard(mg *messageGuard) error {
-	if err := mg.Acquire(mg.waitCtx, 1); err != nil {
+// acquireMessageGuard waits for mg on behalf of the block that ctx belongs to.
+// It does not use the context of the cached message: the block that completes
+// a Block1 transfer replaces it, and the block that created it may already
+// have finished its exchange.
+func acquireMessageGuard(ctx context.Context, mg *messageGuard) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := mg.Acquire(ctx, 1); err != nil {
 		return fmt.Errorf("processReceivedMessage: cannot lock message: %w", err)
 	}
 	return nil
@@ -3287,14 +3291,19 @@ func (b *BlockWise[C]) getOrCreateReceivedMessageGuard(
 	msg.SetSequence(r.Sequence())
 	msg.SetBody(memfile.New(make([]byte, 0, 1024)))
 	msg.SetCode(r.Code())
-	// The reassembled response is a piggybacked response if its first block
-	// is (see deregistration.IsLateNotification); it takes the type of its
-	// last block.
+	// The reassembled message starts with the metadata of its first block.
+	// A reassembled response keeps it, except for the type, which it takes
+	// from its last block; it is a piggybacked response if its first block is
+	// (see deregistration.IsLateNotification), and its context keeps values
+	// that only the first block of a notification carries, such as its
+	// authenticated sequence number. A reassembled Block1 request takes the
+	// options, token, type, message ID, sequence, context and control message
+	// of the block that completes it (see appendReceivedBlock).
 	msg.SetMatchedByMessageID(r.MatchedByMessageID())
 	identity := blockProtectionIdentityFor(r)
 	mg := newRequestGuard(msg, matchingKey, receivedMessageSendingKey(exchangeKey, sendingKey), identity)
 	// Lock before publishing so later blocks cannot overtake the first block.
-	if err := acquireMessageGuard(mg); err != nil {
+	if err := acquireMessageGuard(r.Context(), mg); err != nil {
 		b.cc.ReleaseMessage(msg)
 		return nil, false, err
 	}
@@ -3343,7 +3352,7 @@ func (b *BlockWise[C]) getCachedReceivedMessage(mg *messageGuard, r *pool.Messag
 		}
 	}
 	if !locked {
-		if err := acquireMessageGuard(mg); err != nil {
+		if err := acquireMessageGuard(r.Context(), mg); err != nil {
 			return nil, nil, err
 		}
 	}
@@ -3726,14 +3735,22 @@ func (b *BlockWise[C]) appendReceivedBlock(w *responsewriter.ResponseWriter[C], 
 	}
 	cachedReceivedMessage.Remove(block.blockType)
 	cachedReceivedMessage.Remove(block.sizeType)
+	cachedReceivedMessage.SetType(r.Type())
 	if block.blockType == message.Block1 {
 		// Request-Tag only ties the blocks of the body together (RFC 9175
 		// section 3.2); the reassembled request does not carry it.
 		cachedReceivedMessage.Remove(message.RequestTag)
+		// The handler answers the request that completes the transfer (RFC
+		// 7959 section 2.5), so it sees that exchange: its context with the
+		// callbacks run after its response is written, the path it arrived
+		// on, its message ID and its order of receipt. A reassembled Block2
+		// response keeps the context of its first block, which carries
+		// values such as the authenticated sequence number of a notification.
+		cachedReceivedMessage.SetContext(r.Context())
+		cachedReceivedMessage.SetControlMessage(r.ControlMessage())
+		cachedReceivedMessage.SetMessageID(r.MessageID())
+		cachedReceivedMessage.SetSequence(r.Sequence())
 	}
-	cachedReceivedMessage.SetType(r.Type())
-	cachedReceivedMessage.SetContext(r.Context())
-	cachedReceivedMessage.SetControlMessage(r.ControlMessage())
 	if !bytes.Equal(cachedReceivedMessage.Token(), block.token) {
 		b.deleteSendingMessage(receivedMessageSendingKey(block.exchangeKey, block.sendingKey))
 	}

@@ -12,6 +12,7 @@ import (
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
 	coapNet "github.com/plgd-dev/go-coap/v3/net"
+	"github.com/plgd-dev/go-coap/v3/net/observation"
 	"github.com/plgd-dev/go-coap/v3/net/oscore"
 	"github.com/plgd-dev/go-coap/v3/net/responsewriter"
 	"github.com/stretchr/testify/assert"
@@ -34,6 +35,10 @@ type block1Receiver struct {
 	identities      []oscore.RequestInfo
 	contexts        []context.Context
 	controlMessages []*coapNet.ControlMessage
+	messageIDs      []int32
+	sequences       []uint64
+	// onRequest, when set, is called with every request delivered to the handler.
+	onRequest func(*pool.Message)
 }
 
 func newBlock1Receiver(t *testing.T, expiration time.Duration) *block1Receiver {
@@ -98,6 +103,8 @@ type block1Request struct {
 	path      string
 	protected bool
 	size1     []uint32
+	messageID int32
+	sequence  uint64
 }
 
 func (b *block1Receiver) sendPayloadWithMetadata(
@@ -112,6 +119,10 @@ func (b *block1Receiver) sendPayloadWithMetadata(
 	b.setRequestTag(req)
 	req.SetType(message.Confirmable)
 	req.SetControlMessage(controlMessage)
+	if blockReq.messageID != 0 {
+		req.SetMessageID(blockReq.messageID)
+	}
+	req.SetSequence(blockReq.sequence)
 	if blockReq.protected {
 		req.SetOptionBytes(message.OSCORE, []byte{0})
 	}
@@ -135,6 +146,11 @@ func (b *block1Receiver) sendPayloadWithMetadata(
 		b.deliveredTagged = append(b.deliveredTagged, r.HasOption(message.RequestTag))
 		b.contexts = append(b.contexts, r.Context())
 		b.controlMessages = append(b.controlMessages, r.ControlMessage())
+		b.messageIDs = append(b.messageIDs, r.MessageID())
+		b.sequences = append(b.sequences, r.Sequence())
+		if b.onRequest != nil {
+			b.onRequest(r)
+		}
 		require.NoError(b.t, w.SetResponse(codes.Changed, message.TextPlain, nil))
 	})
 	respSize1, _ := w.Message().GetOptionUint32(message.Size1)
@@ -1126,65 +1142,192 @@ func (b *block1Receiver) post(token message.Token, block1, block2 *uint32, paylo
 }
 
 // TestBlockWiseReceiveBlock1UsesFinalRequestMetadata checks that the handler of
-// a reassembled Block1 request sees the context and control message of the
-// block that completed the transfer, not those of the first block.
+// a reassembled Block1 request sees the context, control message, message ID
+// and sequence of the block that completed the transfer (RFC 7959 section 2.5),
+// not those of an earlier block.
 func TestBlockWiseReceiveBlock1UsesFinalRequestMetadata(t *testing.T) {
 	type contextKey struct{}
 	r := newBlock1Receiver(t, time.Minute)
-	firstContext := context.WithValue(context.Background(), contextKey{}, "first")
-	finalContext := context.WithValue(context.Background(), contextKey{}, "final")
-	firstControl := &coapNet.ControlMessage{IfIndex: 1}
-	finalControl := &coapNet.ControlMessage{IfIndex: 2}
-
-	first := r.sendPayloadWithMetadata(
-		firstContext, block1Request{num: 0, more: true, payload: bytes.Repeat([]byte{0}, testBlock1Size)}, firstControl,
-	)
-	require.Equal(t, codes.Continue, first.code)
-	final := r.sendPayloadWithMetadata(
-		finalContext, block1Request{num: 1, more: false, payload: bytes.Repeat([]byte{1}, testBlock1Size)}, finalControl,
-	)
-	require.Equal(t, codes.Changed, final.code)
+	blocks := []struct {
+		name    string
+		control *coapNet.ControlMessage
+	}{
+		{name: "first", control: &coapNet.ControlMessage{IfIndex: 1}},
+		{name: "middle"},
+		{name: "final", control: &coapNet.ControlMessage{IfIndex: 3}},
+	}
+	var want []byte
+	for i, blk := range blocks {
+		more := i < len(blocks)-1
+		payload := bytes.Repeat([]byte{byte(i)}, testBlock1Size)
+		want = append(want, payload...)
+		ctx := context.WithValue(context.Background(), contextKey{}, blk.name)
+		resp := r.sendPayloadWithMetadata(ctx, block1Request{
+			num: int64(i), more: more, payload: payload,
+			messageID: int32(100 + i), sequence: uint64(10 + i),
+		}, blk.control)
+		if more {
+			require.Equal(t, codes.Continue, resp.code, "block %v", i)
+		} else {
+			require.Equal(t, codes.Changed, resp.code)
+		}
+	}
+	require.Equal(t, [][]byte{want}, r.delivered)
 	require.Len(t, r.contexts, 1)
 	require.Equal(t, "final", r.contexts[0].Value(contextKey{}))
-	require.Len(t, r.controlMessages, 1)
-	require.Same(t, finalControl, r.controlMessages[0])
+	require.Equal(t, []*coapNet.ControlMessage{blocks[2].control}, r.controlMessages)
+	require.Equal(t, []int32{102}, r.messageIDs)
+	require.Equal(t, []uint64{12}, r.sequences)
 }
 
-// TestBlockWiseMessageGuardWaitIgnoresReplacedContext checks that a block
-// waiting for a transfer does not use the context of the reassembled message,
-// which the block that completes the transfer replaces with its own.
-func TestBlockWiseMessageGuardWaitIgnoresReplacedContext(t *testing.T) {
-	canceled, cancel := context.WithCancel(context.Background())
-	cancel()
+// TestBlockWiseReceiveBlock1AfterWriteRunsAfterFinalResponse checks that a
+// callback the handler of a reassembled Block1 request registers with
+// responsewriter.AfterWrite runs after the response to the final block is
+// written, not at once because the first block's response was written long ago.
+func TestBlockWiseReceiveBlock1AfterWriteRunsAfterFinalResponse(t *testing.T) {
+	r := newBlock1Receiver(t, time.Minute)
+	firstCtx, firstWritten := responsewriter.WithPostWriteCallbacks(t.Context())
+	resp := r.sendPayloadWithMetadata(firstCtx, block1Request{
+		num: 0, more: true, payload: bytes.Repeat([]byte{0}, testBlock1Size),
+	}, nil)
+	require.Equal(t, codes.Continue, resp.code)
+	firstWritten()
 
-	t.Run("after replacement", func(t *testing.T) {
-		mg := newRequestGuard(pool.NewMessage(t.Context()), 0, 0, blockProtectionIdentity{})
-		require.NoError(t, acquireMessageGuard(mg))
-		mg.SetContext(canceled)
-		mg.Release(1)
-		require.NoError(t, acquireMessageGuard(mg))
-		mg.Release(1)
-	})
+	called := false
+	r.onRequest = func(req *pool.Message) {
+		require.True(t, responsewriter.AfterWrite(req.Context(), func() { called = true }))
+	}
+	finalCtx, finalWritten := responsewriter.WithPostWriteCallbacks(t.Context())
+	resp = r.sendPayloadWithMetadata(finalCtx, block1Request{
+		num: 1, payload: bytes.Repeat([]byte{1}, testBlock1Size),
+	}, nil)
+	require.Equal(t, codes.Changed, resp.code)
+	require.False(t, called, "callback ran before the final response was written")
+	finalWritten()
+	require.True(t, called)
+}
 
-	t.Run("during replacement", func(t *testing.T) {
-		mg := newRequestGuard(pool.NewMessage(t.Context()), 0, 0, blockProtectionIdentity{})
-		require.NoError(t, acquireMessageGuard(mg))
-		acquired := make(chan error, 1)
-		go func() {
-			acquired <- acquireMessageGuard(mg)
-		}()
-		// The waiter reads its context without synchronizing with this write;
-		// the race detector reports it if the waiter uses the message context.
-		mg.SetContext(canceled)
+// TestBlockWiseReceiveBlock1AfterFirstExchangeContextCanceled checks that the
+// blocks of a transfer do not depend on the context of the block that started
+// it: that exchange ended with 2.31 (Continue), and a transport may cancel its
+// context.
+func TestBlockWiseReceiveBlock1AfterFirstExchangeContextCanceled(t *testing.T) {
+	r := newBlock1Receiver(t, time.Minute)
+	firstCtx, cancelFirst := context.WithCancel(t.Context())
+	resp := r.sendPayloadWithMetadata(firstCtx, block1Request{
+		num: 0, more: true, payload: bytes.Repeat([]byte{0}, testBlock1Size),
+	}, nil)
+	require.Equal(t, codes.Continue, resp.code)
+	cancelFirst()
+
+	require.Equal(t, codes.Continue, r.send(1, true).code)
+	require.Equal(t, codes.Changed, r.send(2, false).code)
+	require.Len(t, r.delivered, 1)
+	require.Len(t, r.delivered[0], 3*testBlock1Size)
+}
+
+// TestBlockWiseReceiveBlock1WaitEndsWithOwnContext checks that a block waiting
+// for its transfer, which another block holds, stops waiting when its own
+// context is canceled, and that the transfer then continues.
+func TestBlockWiseReceiveBlock1WaitEndsWithOwnContext(t *testing.T) {
+	r := newBlock1Receiver(t, time.Minute)
+	require.Equal(t, codes.Continue, r.send(0, true).code)
+	e := r.bw.receivingMessagesCache.Load(r.exchangeKey())
+	require.NotNil(t, e)
+	mg := e.Data()
+	require.NoError(t, acquireMessageGuard(t.Context(), mg))
+
+	waitCtx, cancelWait := context.WithCancel(t.Context())
+	done := make(chan block1Response, 1)
+	go func() {
+		done <- r.sendPayloadWithMetadata(waitCtx, block1Request{
+			num: 1, more: true, payload: bytes.Repeat([]byte{1}, testBlock1Size),
+		}, nil)
+	}()
+	select {
+	case <-done:
 		mg.Release(1)
-		select {
-		case err := <-acquired:
-			require.NoError(t, err)
-			mg.Release(1)
-		case <-time.After(5 * time.Second):
-			require.FailNow(t, "waiter did not acquire the guard")
+		require.FailNow(t, "block did not wait for the transfer")
+	case <-time.After(50 * time.Millisecond):
+	}
+	cancelWait()
+	select {
+	case resp := <-done:
+		require.NotEqual(t, codes.Continue, resp.code)
+	case <-time.After(5 * time.Second):
+		mg.Release(1)
+		require.FailNow(t, "block kept waiting after its context was canceled")
+	}
+	mg.Release(1)
+	require.Empty(t, r.delivered)
+
+	require.Equal(t, codes.Continue, r.send(1, true).code)
+	require.Equal(t, codes.Changed, r.send(2, false).code)
+	require.Len(t, r.delivered, 1)
+	require.Len(t, r.delivered[0], 3*testBlock1Size)
+}
+
+// TestBlockWiseBlock2NotificationKeepsFirstBlockContext checks that a
+// notification reassembled from Block2 responses keeps the context of its
+// first block. Only that block carries Observe (RFC 7959 section 2.6), so only
+// its context has the authenticated sequence number that orders OSCORE
+// notifications (RFC 8613 section 7.4.1).
+func TestBlockWiseBlock2NotificationKeepsFirstBlockContext(t *testing.T) {
+	const authenticatedSequence = 7
+	sender := New(newTestClient(), time.Minute, func(error) {}, nil)
+	receiver := New(newTestClient(), time.Minute, func(error) {}, nil)
+	body := bytes.Repeat([]byte{0xab}, 3*int(SZX64.Size())+10)
+	handler := func(w *responsewriter.ResponseWriter[*testClient], r *pool.Message) {
+		require.NoError(t, w.SetResponse(codes.Content, message.TextPlain, bytes.NewReader(body)))
+		if r.HasOption(message.Observe) {
+			w.Message().SetObserve(2)
+		}
+	}
+
+	req := sender.cc.AcquireMessage(t.Context())
+	defer sender.cc.ReleaseMessage(req)
+	req.SetCode(codes.GET)
+	req.SetToken(message.Token{0x07})
+	require.NoError(t, req.SetPath("/obs"))
+	req.SetObserve(0)
+
+	blocks := 0
+	resp, err := sender.Do(req, SZX64, 1024, nil, func(msg *pool.Message) (*pool.Message, error) {
+		for {
+			blocks++
+			if blocks > 20 {
+				return nil, fmt.Errorf("no reassembled notification, last %v", msg)
+			}
+			receiverResp := responsewriter.New(receiver.cc.AcquireMessage(msg.Context()), receiver.cc)
+			receiverResp.Message().SetToken(msg.Token())
+			receiver.Handle(receiverResp, msg, SZX64, 1024, nil, handler)
+			incoming := receiverResp.Message()
+			// Every block arrives with a context of its own; the transport
+			// marks only the block that carries Observe.
+			incoming.SetContext(context.Background())
+			if incoming.HasOption(message.Observe) {
+				observation.SetAuthenticatedSequenceNumber(incoming, authenticatedSequence)
+			}
+			var reassembled *pool.Message
+			senderResp := responsewriter.New(sender.cc.AcquireMessage(msg.Context()), sender.cc)
+			sender.Handle(senderResp, incoming, SZX64, 1024, nil, func(_ *responsewriter.ResponseWriter[*testClient], r *pool.Message) {
+				reassembled = r
+			})
+			if reassembled != nil {
+				return reassembled, nil
+			}
+			msg = senderResp.Message()
 		}
 	})
+	require.NoError(t, err)
+	require.Greater(t, blocks, 1)
+	got, err := resp.ReadBody()
+	require.NoError(t, err)
+	require.Equal(t, body, got)
+	require.True(t, resp.HasOption(message.Observe))
+	sequence, ok := observation.AuthenticatedSequenceNumber(resp.Context())
+	require.True(t, ok, "reassembled notification lost its authenticated sequence number")
+	require.Equal(t, uint64(authenticatedSequence), sequence)
 }
 
 // TestBlockWiseReceivePostBlock1ThenBlock2 covers RFC 7959 section 2.7 (combined
@@ -1702,10 +1845,10 @@ func TestBlockWiseReceiveBlock1ContinuationDoesNotWaitForBusyTransfer(t *testing
 	nextKey := r.exchangeKeyWithPath("/next")
 
 	busy := r.bw.receivingMessagesCache.Load(busyKey).Data()
-	require.NoError(t, acquireMessageGuard(busy))
+	require.NoError(t, acquireMessageGuard(t.Context(), busy))
 	defer busy.Release(1)
 	next := r.bw.receivingMessagesCache.Load(nextKey).Data()
-	require.NoError(t, acquireMessageGuard(next))
+	require.NoError(t, acquireMessageGuard(t.Context(), next))
 
 	resolve := func(path string) uint64 {
 		req := r.cc.AcquireMessage(t.Context())
