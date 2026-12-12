@@ -190,7 +190,12 @@ type qBlockRoute struct {
 	// bodyCharged is set, under cc.qRateMu, once the Q-Block1 body sent over
 	// this route was charged at the probing rate.
 	bodyCharged bool
+	// tokens holds the token the route was opened with and its aliases, the
+	// request tokens of the body; aliases lists the aliases oldest first.
+	// Both are guarded by cc.qRoutesMu and mu.
 	tokens      map[string]struct{}
+	aliases     []string
+	maxTokens   int
 	mu          sync.Mutex
 	closed      bool
 	closeErr    error
@@ -223,6 +228,43 @@ type qCapabilityResult struct {
 	err       error
 }
 
+// Q-Block request tokens are bounded per route (one body), per connection and
+// per process. A route keeps at most maxTokens tokens (see qRouteMaxTokens):
+// its own and the newest request tokens of its body. Once a limit is reached,
+// a new request token reuses the reservation of the route's oldest one, which
+// stops being routed: a late response to it is of a payload or a set the body
+// has already moved past. A body that already has a request token therefore
+// never runs out of tokens however many requests it sends: a lossless Q-Block1
+// body of 65,536 payloads alone needs 65,535 request tokens, and recovery
+// sends more. Only a route that has no request token yet can be refused one,
+// and only when the process has none left: a connection holds at most
+// qMaxQBlockRoutes routes, so every route has its own share of the connection
+// budget and cannot take the share of another route.
+const (
+	qMaxQBlockRoutes = 128
+	// qMaxPayloads is the largest MaxPayloads of a Q-Block configuration.
+	qMaxPayloads = 256
+	// qRouteMinTokens is the route's own token and 255 request tokens: the
+	// requests of about 25 sets of the default MaxPayloads of 10.
+	qRouteMinTokens = 256
+	// qConnectionMaxTokens is the most qMaxQBlockRoutes routes can hold with
+	// the largest MaxPayloads, 128 × 514 = 65,792.
+	qConnectionMaxTokens = qMaxQBlockRoutes * (2*qMaxPayloads + 2)
+	// qProcessMaxTokens lets 8 connections at the default MaxPayloads use
+	// their whole budget; at the largest MaxPayloads, 3 connections fit
+	// completely and a fourth shares the rest.
+	qProcessMaxTokens = qBlockMetadataLimit
+)
+
+// qRouteMaxTokens returns how many tokens a route keeps: its own and the
+// request tokens of the current and the previous set of payloads and one more
+// request, as a 2.31 (Continue) or 4.08 (Request Entity Incomplete) response
+// must carry the token of a request of the latest set (RFC 9177 Section 4.3),
+// and at least qRouteMinTokens.
+func qRouteMaxTokens(maxPayloads int64) int {
+	return max(qRouteMinTokens, int(2*min(maxPayloads, qMaxPayloads)+2))
+}
+
 const qBlockMetadataLimit int64 = 262144
 
 var (
@@ -233,13 +275,17 @@ var (
 )
 
 func reserveQBlockToken() bool {
-	return reserveQBlockMetadata(&qBlockRetainedTokens)
+	return reserveQBlockCounter(&qBlockRetainedTokens, qProcessMaxTokens)
 }
 
 func reserveQBlockMetadata(counter *atomic.Int64) bool {
+	return reserveQBlockCounter(counter, qBlockMetadataLimit)
+}
+
+func reserveQBlockCounter(counter *atomic.Int64, limit int64) bool {
 	for {
 		current := counter.Load()
-		if current >= qBlockMetadataLimit {
+		if current >= limit {
 			return false
 		}
 		if counter.CompareAndSwap(current, current+1) {
@@ -272,11 +318,20 @@ func (r *qBlockRoute) NewToken() (message.Token, error) {
 	if r.cc.qRoutes[key] != nil {
 		return nil, errors.New("Q-Block token generator returned an active token")
 	}
-	if len(r.tokens) >= 131072 || !reserveQBlockToken() {
-		return nil, errors.New("Q-Block token capacity exhausted")
+	// A token past a limit reuses the reservation of the oldest alias.
+	// The connection limit is a guard: its routes cannot hold more tokens.
+	if len(r.tokens) >= r.maxTokens || len(r.cc.qRoutes) >= qConnectionMaxTokens || !reserveQBlockToken() {
+		if len(r.aliases) == 0 {
+			return nil, errors.New("Q-Block token capacity exhausted")
+		}
+		oldest := r.aliases[0]
+		r.aliases = slices.Delete(r.aliases, 0, 1)
+		delete(r.tokens, oldest)
+		delete(r.cc.qRoutes, oldest)
 	}
 	r.cc.qRoutes[key] = r
 	r.tokens[key] = struct{}{}
+	r.aliases = append(r.aliases, key)
 	return token, nil
 }
 
@@ -363,6 +418,7 @@ func (r *qBlockRoute) closeWithError(err error) {
 	}
 	qBlockRetainedTokens.Add(-int64(len(r.tokens)))
 	clear(r.tokens)
+	r.aliases = nil
 	r.cc.qActiveRoutes--
 	r.cc.qRoutesMu.Unlock()
 	for _, queued := range r.messages {
@@ -380,7 +436,11 @@ func (cc *Conn) failQBlockRoute(token message.Token, err error) {
 	}
 }
 
-func (r *qBlockRoute) retireAliases(token message.Token) {
+var _ qblock.AliasRetirer = (*qBlockRoute)(nil)
+
+// RetireAliases stops routing every token of the route but token, and
+// releases their reservations.
+func (r *qBlockRoute) RetireAliases(token message.Token) {
 	r.cc.qRoutesMu.Lock()
 	defer r.cc.qRoutesMu.Unlock()
 	r.mu.Lock()
@@ -392,6 +452,7 @@ func (r *qBlockRoute) retireAliases(token message.Token) {
 			qBlockRetainedTokens.Add(-1)
 		}
 	}
+	r.aliases = slices.DeleteFunc(r.aliases, func(key string) bool { return key != string(token) })
 }
 
 // OpenQBlockExchange reserves a full token for the lifetime of a Q body.
@@ -411,14 +472,19 @@ func (cc *Conn) OpenQBlockExchange(ctx context.Context, token message.Token) (bl
 	if cc.qRoutes == nil {
 		cc.qRoutes = make(map[string]*qBlockRoute)
 	}
-	if cc.qRoutes[key] != nil || cc.qActiveRoutes >= 128 {
+	if cc.qRoutes[key] != nil || cc.qActiveRoutes >= qMaxQBlockRoutes {
 		return nil, errors.New("Q-Block transfer token is active or route capacity exhausted")
+	}
+	// A guard: qMaxQBlockRoutes routes cannot hold more tokens.
+	if len(cc.qRoutes) >= qConnectionMaxTokens {
+		return nil, errors.New("Q-Block token capacity exhausted")
 	}
 	if !reserveQBlockToken() {
 		return nil, errors.New("Q-Block token capacity exhausted")
 	}
 	route := &qBlockRoute{
 		cc: cc, contextDone: ctx.Done(), tokens: map[string]struct{}{key: {}},
+		maxTokens:    qRouteMaxTokens(cc.qParameters.MaxPayloads),
 		messageLimit: max(32, 2*cc.qParameters.MaxPayloads), messageReady: make(chan struct{}, 1), done: make(chan struct{}),
 	}
 	route.stopContext = context.AfterFunc(ctx, func() { route.closeWithError(ctx.Err()) })
@@ -888,8 +954,8 @@ func setQObservationRequestType(req *pool.Message, notificationType message.Type
 
 func (cc *Conn) advanceQBlockObservation(req *pool.Message, szx blockwise.SZX, exchange blockwise.QBlockExchange, initial *pool.Message, sequence qBlockNotificationSequence) (*pool.Message, qBlockNotificationSequence, bool) {
 	response, err := cc.receiveQNotification(req, szx, exchange, initial)
-	if route, ok := exchange.(*qBlockRoute); ok {
-		route.retireAliases(req.Token())
+	if retirer, ok := exchange.(qblock.AliasRetirer); ok {
+		retirer.RetireAliases(req.Token())
 	}
 	if errors.Is(err, context.Canceled) || cc.Context().Err() != nil {
 		return nil, sequence, false

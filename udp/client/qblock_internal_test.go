@@ -859,6 +859,225 @@ func TestQBlockBodyTokenLifetime(t *testing.T) {
 	require.Equal(t, before, qBlockRetainedTokens.Load())
 }
 
+func newQTokenConn(t *testing.T) *Conn {
+	t.Helper()
+	cc := &Conn{session: qContextSession{ctx: context.Background()}, messagePool: pool.New(0, 0)}
+	cc.Client = netclient.New[*Conn](cc, nil, message.GetToken, nil)
+	t.Cleanup(cc.closeQBlocks)
+	return cc
+}
+
+func qRouted(cc *Conn, token message.Token) bool {
+	cc.qRoutesMu.Lock()
+	defer cc.qRoutesMu.Unlock()
+	return cc.qRoutes[string(token)] != nil
+}
+
+func TestQBlockTokenBudgetIsSharedPerConnection(t *testing.T) {
+	before := qBlockRetainedTokens.Load()
+	t.Cleanup(func() { require.Equal(t, before, qBlockRetainedTokens.Load()) })
+	greedy := newQTokenConn(t)
+	temperature, err := greedy.OpenQBlockExchange(context.Background(), []byte("temperature"))
+	require.NoError(t, err)
+	humidity, err := greedy.OpenQBlockExchange(context.Background(), []byte("humidity"))
+	require.NoError(t, err)
+
+	perRoute := qRouteMaxTokens(greedy.qParameters.MaxPayloads)
+	require.Equal(t, qRouteMinTokens, perRoute)
+	// A body never runs out of tokens: past its share, a new token takes the
+	// place of its oldest one.
+	first, err := temperature.NewToken()
+	require.NoError(t, err)
+	var last message.Token
+	for range 4 * perRoute {
+		last, err = temperature.NewToken()
+		require.NoError(t, err)
+	}
+	require.False(t, qRouted(greedy, first))
+	require.True(t, qRouted(greedy, last))
+	require.True(t, qRouted(greedy, []byte("temperature")))
+	require.Len(t, greedy.qRoutes, perRoute+1)
+	require.Equal(t, before+int64(perRoute)+1, qBlockRetainedTokens.Load())
+
+	// Another body of the connection keeps its own share.
+	for range perRoute - 1 {
+		_, err = humidity.NewToken()
+		require.NoError(t, err)
+	}
+	for i := len(greedy.qRoutes); i < qMaxQBlockRoutes*perRoute; i += perRoute {
+		route, openErr := greedy.OpenQBlockExchange(context.Background(), []byte(fmt.Sprint("route", i)))
+		require.NoError(t, openErr)
+		for range perRoute - 1 {
+			_, err = route.NewToken()
+			require.NoError(t, err)
+		}
+	}
+	require.Len(t, greedy.qRoutes, qMaxQBlockRoutes*perRoute)
+	require.Equal(t, qMaxQBlockRoutes, greedy.qActiveRoutes)
+	_, err = greedy.OpenQBlockExchange(context.Background(), []byte("pressure"))
+	require.Error(t, err)
+	_, err = humidity.NewToken()
+	require.NoError(t, err)
+	require.Len(t, greedy.qRoutes, qMaxQBlockRoutes*perRoute)
+
+	other := newQTokenConn(t)
+	exchange, err := other.OpenQBlockExchange(context.Background(), []byte("valve"))
+	require.NoError(t, err)
+	_, err = exchange.NewToken()
+	require.NoError(t, err)
+	_, ok := exchange.(qblock.AliasRetirer)
+	require.True(t, ok)
+}
+
+// TestQBlockRouteKeepsTheTokensOfTwoSetsAndOneRequest checks that a route keeps
+// the request tokens of the current and the previous set of the largest
+// MaxPayloads and one more request: a 2.31 or 4.08 response carries the token
+// of a request of the latest set.
+func TestQBlockRouteKeepsTheTokensOfTwoSetsAndOneRequest(t *testing.T) {
+	config := qblock.DefaultConfig()
+	config.MaxPayloads = qMaxPayloads
+	_, err := config.Resolve()
+	require.NoError(t, err)
+	config.MaxPayloads = qMaxPayloads + 1
+	_, err = config.Resolve()
+	require.Error(t, err, "qMaxPayloads must be the largest valid MaxPayloads")
+	require.Equal(t, qConnectionMaxTokens, qMaxQBlockRoutes*qRouteMaxTokens(qMaxPayloads))
+	require.LessOrEqual(t, qConnectionMaxTokens, int(qProcessMaxTokens))
+
+	cc := newQTokenConn(t)
+	cc.qParameters.MaxPayloads = qMaxPayloads
+	exchange, err := cc.OpenQBlockExchange(context.Background(), []byte("upload"))
+	require.NoError(t, err)
+	tokens := make([]message.Token, 0, 3*qMaxPayloads)
+	for range cap(tokens) {
+		token, tokenErr := exchange.NewToken()
+		require.NoError(t, tokenErr)
+		tokens = append(tokens, token)
+	}
+	kept := 2*qMaxPayloads + 1
+	require.Len(t, cc.qRoutes, kept+1)
+	for i, token := range tokens {
+		require.Equal(t, i >= len(tokens)-kept, qRouted(cc, token), "token %d", i)
+	}
+}
+
+// TestQBlockTokenProcessCeiling changes the process-wide token counter, so it
+// must not run in parallel with a test that uses Q-Block tokens: no test of
+// the package calls t.Parallel.
+func TestQBlockTokenProcessCeiling(t *testing.T) {
+	before := qBlockRetainedTokens.Load()
+	used := qProcessMaxTokens - before - 1
+	qBlockRetainedTokens.Add(used)
+	t.Cleanup(func() {
+		qBlockRetainedTokens.Add(-used)
+		require.Equal(t, before, qBlockRetainedTokens.Load())
+	})
+	cc := newQTokenConn(t)
+	exchange, err := cc.OpenQBlockExchange(context.Background(), []byte("last"))
+	require.NoError(t, err)
+	require.Equal(t, qProcessMaxTokens, qBlockRetainedTokens.Load())
+	_, err = cc.OpenQBlockExchange(context.Background(), []byte("refused"))
+	require.Error(t, err)
+	_, err = newQTokenConn(t).OpenQBlockExchange(context.Background(), []byte("refused"))
+	require.Error(t, err)
+	_, err = exchange.NewToken()
+	require.Error(t, err, "a body without a request token has none to reuse")
+
+	qBlockRetainedTokens.Add(-1)
+	first, err := exchange.NewToken()
+	require.NoError(t, err)
+	require.Equal(t, qProcessMaxTokens, qBlockRetainedTokens.Load())
+	second, err := exchange.NewToken()
+	require.NoError(t, err, "a body at the ceiling reuses its oldest request token")
+	require.Equal(t, qProcessMaxTokens, qBlockRetainedTokens.Load())
+	require.False(t, qRouted(cc, first))
+	require.True(t, qRouted(cc, second))
+	require.Len(t, cc.qRoutes, 2, "the reused reservation is still counted once")
+	qBlockRetainedTokens.Add(1)
+	exchange.Close()
+	require.Equal(t, qProcessMaxTokens-1, qBlockRetainedTokens.Load())
+}
+
+func qObserveRepresentation(t *testing.T, cc *Conn, token message.Token, num int64, size int, etag byte, observe uint32) *pool.Message {
+	t.Helper()
+	szx := blockwise.SZX16
+	msg := cc.AcquireMessage(cc.Context())
+	msg.SetCode(codes.Content)
+	msg.SetType(message.NonConfirmable)
+	msg.SetToken(token)
+	value, err := blockwise.EncodeQBlockOption(szx, num, (num+1)*szx.Size() < int64(size))
+	require.NoError(t, err)
+	msg.SetOptionUint32(message.QBlock2, value)
+	msg.SetOptionUint32(message.Size2, uint32(size))
+	msg.SetOptionBytes(message.ETag, []byte{etag})
+	msg.SetObserve(observe)
+	msg.SetBody(bytes.NewReader(bytes.Repeat([]byte{etag}, int(min(szx.Size(), int64(size)-num*szx.Size())))))
+	return msg
+}
+
+func TestQBlockObserveReplacementRetiresRecoveryTokensOfTheConnection(t *testing.T) {
+	before := qBlockRetainedTokens.Load()
+	cc, session, _ := newQNotificationConn(t)
+	token := message.Token("observe")
+	exchange, err := cc.OpenQBlockExchange(cc.Context(), token)
+	require.NoError(t, err)
+	req := cc.AcquireMessage(cc.Context())
+	defer cc.ReleaseMessage(req)
+	req.SetCode(codes.GET)
+	req.SetToken(token)
+	req.SetType(message.NonConfirmable)
+	req.SetObserve(0)
+	maxPayloads := cc.qParameters.MaxPayloads
+	size := int(maxPayloads+2) * 16
+	initial := qObserveRepresentation(t, cc, token, 0, size, 1, 11)
+	received := make(chan error, 1)
+	go func() {
+		_, receiveErr := cc.blockWise.ReceiveQBlock2(req, blockwise.SZX16, exchange, initial)
+		received <- receiveErr
+	}()
+	deliver := func(msg *pool.Message) {
+		defer cc.ReleaseMessage(msg)
+		require.True(t, cc.routeQBlockResponse(msg))
+	}
+	// The first set of the old representation makes the client ask for the
+	// next set with a new request token.
+	for num := int64(1); num < maxPayloads; num++ {
+		deliver(qObserveRepresentation(t, cc, token, num, size, 1, 11))
+	}
+	var alias message.Token
+	require.Eventually(t, func() bool {
+		cc.qRoutesMu.Lock()
+		defer cc.qRoutesMu.Unlock()
+		for key := range cc.qRoutes {
+			if key != string(token) {
+				alias = message.Token(key)
+			}
+		}
+		return len(cc.qRoutes) == 2 && session.writtenCount() == 1
+	}, 5*time.Second, time.Millisecond)
+	require.Equal(t, before+2, qBlockRetainedTokens.Load())
+
+	// A newer notification replaces the partial body: its request token is
+	// released, and the observation keeps its own.
+	deliver(qObserveRepresentation(t, cc, token, 0, size, 2, 12))
+	require.Eventually(t, func() bool {
+		cc.qRoutesMu.Lock()
+		defer cc.qRoutesMu.Unlock()
+		return len(cc.qRoutes) == 1 && qBlockRetainedTokens.Load() == before+1
+	}, 5*time.Second, time.Millisecond)
+	require.True(t, qRouted(cc, token))
+	// A late response to the old representation's request is not routed.
+	late := qObserveRepresentation(t, cc, alias, maxPayloads, size, 1, 11)
+	late.Remove(message.Observe)
+	require.False(t, cc.routeQBlockResponse(late))
+	cc.ReleaseMessage(late)
+
+	exchange.Close()
+	require.ErrorIs(t, <-received, context.Canceled)
+	require.Empty(t, cc.qRoutes)
+	require.Equal(t, before, qBlockRetainedTokens.Load())
+}
+
 func TestQBlockObservationRetainsTokenAcrossBodies(t *testing.T) {
 	before := qBlockRetainedTokens.Load()
 	cc := &Conn{session: qContextSession{ctx: context.Background()}, messagePool: pool.New(0, 0)}
@@ -876,7 +1095,7 @@ func TestQBlockObservationRetainsTokenAcrossBodies(t *testing.T) {
 		route.mu.Lock()
 		require.NoError(t, route.enqueueLocked(nextNotification))
 		route.mu.Unlock()
-		route.retireAliases(token)
+		route.RetireAliases(token)
 		require.Len(t, cc.qRoutes, 1)
 		require.Same(t, route, cc.qRoutes[string(token)])
 		require.Equal(t, before+1, qBlockRetainedTokens.Load())

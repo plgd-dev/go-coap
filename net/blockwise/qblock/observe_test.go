@@ -192,6 +192,70 @@ func TestQBlockObservePartialReplacement(t *testing.T) {
 	require.Equal(t, transfersBefore, qRetainedTransfers.Load())
 }
 
+type qAliasExchange struct {
+	qObserveExchange
+	aliases [][]byte
+	retired [][][]byte
+	kept    []message.Token
+}
+
+func (e *qAliasExchange) NewToken() (message.Token, error) {
+	token := []byte("recovery" + strconv.Itoa(len(e.aliases)))
+	e.aliases = append(e.aliases, token)
+	return token, nil
+}
+
+func (e *qAliasExchange) RetireAliases(token message.Token) {
+	e.retired = append(e.retired, e.aliases)
+	e.aliases = nil
+	e.kept = append(e.kept, token)
+}
+
+func TestQBlockObserveReplacementRetiresRecoveryTokens(t *testing.T) {
+	cc := &qTestTransport{testClient: newTestClient(), jobs: make(map[string]qBlockTestJob)}
+	b := New(cc, nil)
+	defer b.CloseQBlockTransfers()
+	req := pool.NewMessage(context.Background())
+	req.SetCode(codes.GET)
+	req.SetToken([]byte("observe"))
+	req.SetType(message.NonConfirmable)
+	req.SetObserve(0)
+	const replacements = 20
+	maxPayloads := b.config.MaxPayloads
+	size := int(3*maxPayloads+2) * 16
+	sequence := uint32(10)
+	exchange := new(qAliasExchange)
+	// Each representation completes its first set, which asks for the next
+	// one, and skips to the third set, which asks for the missing second one:
+	// two recovery tokens before the next representation replaces it.
+	var initial *pool.Message
+	representation := func(etag byte) {
+		sequence++
+		for num := range maxPayloads {
+			payload := qObservePayload(t, SZX16, num, size, etag, &sequence)
+			if initial == nil {
+				initial = payload
+				continue
+			}
+			exchange.messages = append(exchange.messages, payload)
+		}
+		exchange.messages = append(exchange.messages,
+			qObservePayload(t, SZX16, 2*maxPayloads+1, size, etag, &sequence))
+	}
+	representation(1)
+	for i := range replacements {
+		representation(byte(2 + i))
+	}
+	_, err := b.ReceiveQBlock2(req, SZX16, exchange, initial)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Len(t, exchange.kept, replacements)
+	for i, token := range exchange.kept {
+		require.Equal(t, message.Token("observe"), token)
+		require.Len(t, exchange.retired[i], 2, "replacement %d", i)
+	}
+	require.Len(t, exchange.aliases, 2)
+}
+
 func TestQBlockObserveTerminalNotificationDuringPartialBody(t *testing.T) {
 	bytesBefore, transfersBefore := qRetainedBytes.Load(), qRetainedTransfers.Load()
 	cc := &qTestTransport{testClient: newTestClient(), jobs: make(map[string]qBlockTestJob)}
