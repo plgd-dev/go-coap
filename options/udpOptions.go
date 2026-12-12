@@ -200,14 +200,17 @@ func (o ClosingConnectionsLimitOpt) UDPServerApply(cfg *udpServer.Config) {
 // from the start of its close until its active handlers have returned and its
 // OnClose callbacks have finished; meanwhile it holds a goroutine and its
 // session, but no longer counts against WithMaxConnections.
-// MaxTotal (default 4096) limits closing connections server-wide: at the limit
-// no connection is created for a new peer, while existing connections are
-// still served and a peer whose previous connection is still closing gets one
-// replacement, so closing connections stay at most 2*MaxTotal plus those that
-// were already open. MaxPerPeer (default 2) limits closing connections of one
-// remote endpoint. Zero selects the default; negative values make Serve fail.
-// The limits also apply to Server.NewConn (udp/server
-// ErrClosingConnectionsLimit and ErrPeerClosingConnectionsLimit).
+// MaxTotal (default 4096) limits admission server-wide: while MaxTotal
+// connections are closing, no connection is created for a new peer and
+// existing connections are still served; a peer with exactly one closing
+// connection and no open one still gets a replacement, but only while fewer
+// than 2*MaxTotal connections are closing. MaxPerPeer (default 2) limits
+// closing connections of one remote endpoint: no connection is created for it
+// while that many are closing. The limits bound admission, not closing: the
+// connections that are already open can still close beyond them. Zero selects
+// the default; negative values make Serve fail. The limits also apply to
+// Server.NewConn, which returns udp/server ErrClosingConnectionsLimit or
+// ErrPeerClosingConnectionsLimit.
 //
 // The limits bound the state pinned when handlers or OnClose callbacks are
 // slow and peers, possibly with spoofed source addresses (for example a
@@ -219,9 +222,10 @@ func (o ClosingConnectionsLimitOpt) UDPServerApply(cfg *udpServer.Config) {
 // message: a reply would send traffic toward possibly spoofed addresses
 // (RFC 7252 Sections 11.3 and 11.4). Recovery is best effort: the peer
 // retransmits a Confirmable request only for MAX_TRANSMIT_SPAN (45 seconds by
-// default) and never retransmits a Non-confirmable one. Refusals are reported
-// to the error handler at most once per minute for each limit, server-wide, so
-// a report is a sample, not a count. Keep handlers and OnClose callbacks
+// default) and never retransmits a Non-confirmable one. Refusals of incoming
+// datagrams are reported to the error handler at most once per minute for each
+// limit, server-wide, so a report is a sample, not a count; a refused NewConn
+// is reported only through its returned error. Keep handlers and OnClose callbacks
 // short, and make handlers return once cc.Context() is done.
 func WithClosingConnectionsLimit(config ClosingConnectionsLimitConfig) ClosingConnectionsLimitOpt {
 	return ClosingConnectionsLimitOpt{config: config}

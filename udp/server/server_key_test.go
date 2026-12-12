@@ -157,7 +157,7 @@ func TestGetConnSkipsExpiredPeerConnsForWildcardLocalAddress(t *testing.T) {
 	_, releaseSecond := blockingOnClose(t, second)
 	monitor.close.Store(true)
 	_, _, err = s.getConn(l, remote, wildcard)
-	require.ErrorIs(t, err, errConnectionClosing)
+	require.ErrorIs(t, err, ErrPeerClosingConnectionsLimit)
 	require.Error(t, first.Context().Err())
 	require.Error(t, second.Context().Err())
 

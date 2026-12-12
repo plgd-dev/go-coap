@@ -93,15 +93,13 @@ const DefaultMaxClosingConnsPerPeer = 2
 // The limits are read when the server is created. They apply to connections
 // created for incoming datagrams and to Server.NewConn alike.
 type ClosingConnectionsLimitConfig struct {
-	// MaxTotal limits admission server-wide. At this limit no connection is
-	// created for a new peer (ErrClosingConnectionsLimit); existing
-	// connections keep being served, and a peer with exactly one closing
-	// connection and no open one gets a replacement, so that a peer that
-	// reconnects while its previous connection closes stays reachable. A
-	// replacement takes a peer to at most two closing connections whatever
-	// MaxPerPeer is, so connections created while the limit is reached keep
-	// the closing connections at most 2*MaxTotal; connections that were
-	// already open can still close beyond that. A peer whose close has
+	// MaxTotal limits admission server-wide. While MaxTotal connections are
+	// closing, no connection is created for a new peer
+	// (ErrClosingConnectionsLimit) and existing connections keep being served.
+	// A peer with exactly one closing connection and no open one still gets a
+	// replacement, so that a peer that reconnects while its previous
+	// connection closes stays reachable, but only while fewer than 2*MaxTotal
+	// connections are closing, whatever MaxPerPeer is. A peer whose close has
 	// already finished counts as new again. Zero means DefaultMaxClosingConns;
 	// negative values make Serve fail.
 	MaxTotal int

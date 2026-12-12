@@ -46,14 +46,13 @@ counts against `WithMaxConnections`, so
 with spoofed source addresses and a malformed first datagram that makes the
 server close each new connection at once:
 
-- `MaxTotal` (4096 by default) limits closing connections server-wide. At the
-  limit no connection is created for a new peer
-  (`ErrClosingConnectionsLimit`); existing connections are still served, and a
-  peer with exactly one closing connection and no open one gets a
+- `MaxTotal` (4096 by default) limits admission server-wide. While `MaxTotal`
+  connections are closing, no connection is created for a new peer
+  (`ErrClosingConnectionsLimit`) and existing connections are still served. A
+  peer with exactly one closing connection and no open one still gets a
   replacement, so that a peer that reconnects while its previous connection
-  closes stays reachable. A replacement takes a peer to at most two closing
-  connections whatever `MaxPerPeer` is, so connections created at the limit
-  keep the closing connections at most twice `MaxTotal`.
+  closes stays reachable, but only while fewer than twice `MaxTotal`
+  connections are closing, whatever `MaxPerPeer` is.
 - `MaxPerPeer` (2 by default) limits closing connections of one remote
   endpoint: no connection is created for it while that many are closing
   (`ErrPeerClosingConnectionsLimit`). With `MaxPerPeer` 1 a peer gets no
@@ -61,9 +60,10 @@ server close each new connection at once:
   `MaxTotal`.
 
 Both limits apply to connections created for incoming datagrams and to
-`Server.NewConn`, which returns the errors above. Neither limit bounds how many
-connections can be open at once, and connections that are already open may
-still close together beyond them. Zero selects the default; negative values
+`Server.NewConn`, which returns the errors above. The limits bound admission,
+not closing: neither bounds how many connections can be open at once, and the
+connections that are already open can still close beyond them, for example
+when many of them expire together. Zero selects the default; negative values
 make `Serve` fail.
 
 ```go
@@ -83,12 +83,11 @@ with exponential backoff, but only for MAX_TRANSMIT_SPAN (45 seconds with the
 default transmission parameters); a Non-confirmable message is never
 retransmitted (Section 4.3).
 
-Refusals by either limit are reported to the server error handler at most once
-per minute per limit, for the whole server, so a report is a sample, not a
-count; refusals while the server shuts down are not reported. From this
-version on, per-peer refusals (`ErrPeerClosingConnectionsLimit`) are reported
-too; they used to be silent, so a peer that keeps reconnecting while its
-connections close now shows up in the error handler.
+Refused incoming datagrams are reported to the server error handler, per-peer
+refusals (`ErrPeerClosingConnectionsLimit`) included, at most once per minute
+per limit for the whole server, so a report is a sample, not a count;
+refusals while the server shuts down are not reported. A refused
+`Server.NewConn` is reported only through the error it returns.
 
 Keep handlers and `OnClose` callbacks short: a handler or callback that never
 returns, for example a handler that ignores `cc.Context()`, keeps its
@@ -382,6 +381,11 @@ may therefore come later than the context's deadline: `receiverFunc` must
 return promptly,
 must not wait for the caller and must not take locks the caller holds. They
 also stop waiting for the server to start serving when the context ends.
+
+Responses are received like any other datagram: a response from a peer
+without a connection is dropped while the server is at its connection limit or
+its closing-connection limits, so the discovery then gets fewer responses,
+without an error.
 
 Once the request has been written, the end of the context ends the discovery
 normally and they return `nil`. A server shutdown instead returns an error

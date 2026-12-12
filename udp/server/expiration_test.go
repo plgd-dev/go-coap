@@ -98,7 +98,7 @@ func TestGetConnBoundsReplacementsWhileOnCloseRuns(t *testing.T) {
 	}
 
 	got, created, err := server.getConn(listener, remote, local)
-	require.ErrorIs(t, err, errConnectionClosing)
+	require.ErrorIs(t, err, ErrPeerClosingConnectionsLimit)
 	require.Nil(t, got)
 	require.False(t, created)
 
@@ -794,7 +794,7 @@ func TestServerClosingConnsSharesWildcardPeerBudget(t *testing.T) {
 
 	concrete2 := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 2), Port: port}
 	_, created, err = server.getConn(listener, remote, concrete2)
-	require.ErrorIs(t, err, errConnectionClosing)
+	require.ErrorIs(t, err, ErrPeerClosingConnectionsLimit)
 	require.False(t, created)
 
 	releaseConcrete()
@@ -855,7 +855,7 @@ func TestServerClosingConnsLimitAdmitsOneReplacementPerPeer(t *testing.T) {
 	server.closeConnection(replacement)
 	waitStarted(t, replacementStarted)
 	_, _, err = server.getConn(listener, remote, local(3))
-	require.ErrorIs(t, err, errConnectionClosing)
+	require.ErrorIs(t, err, ErrPeerClosingConnectionsLimit)
 
 	// Once one of its closes finishes, the peer may get a replacement again.
 	releaseFirst()

@@ -106,6 +106,7 @@ func TestServerClosingConnectionsLimitCustomTotal(t *testing.T) {
 	replacement, created, err := server.getConn(listener, remote, local(2))
 	require.NoError(t, err)
 	require.True(t, created)
+	// One closing and one open connection: no further replacement.
 	_, _, err = server.getConn(listener, remote, local(3))
 	require.ErrorIs(t, err, ErrClosingConnectionsLimit)
 
@@ -210,6 +211,51 @@ func TestServerReportsPeerClosingRefusals(t *testing.T) {
 
 	release()
 	require.Eventually(t, func() bool { return closingTotal(server) == 0 }, time.Second, time.Millisecond)
+}
+
+// Replacements stop at 2*MaxTotal closing connections even when more peers
+// qualify for one, because their open connections closed together beyond
+// MaxTotal.
+func TestServerClosingConnectionsLimitCapsReplacementsAfterMassClose(t *testing.T) {
+	for _, open := range []int{3, 4, 6} {
+		t.Run(fmt.Sprintf("open=%d", open), func(t *testing.T) {
+			const maxTotal = 2
+			server := New(closingConnectionsLimitOption{MaxTotal: maxTotal, MaxPerPeer: 50})
+			defer server.Stop()
+			listener, err := coapNet.NewListenUDP("udp4", "127.0.0.1:0")
+			require.NoError(t, err)
+			defer listener.Close()
+			local := listener.LocalAddr().(*net.UDPAddr)
+
+			conns := make([]*client.Conn, 0, open)
+			for p := range open {
+				cc, created, connErr := server.getConn(listener, testPeer(20000+p), local)
+				require.NoError(t, connErr)
+				require.True(t, created)
+				conns = append(conns, cc)
+			}
+			// The open connections close together, beyond MaxTotal; each peer
+			// is left with one closing connection and no open one.
+			for _, cc := range conns {
+				started, _ := blockingOnClose(t, cc)
+				server.closeConnection(cc)
+				waitStarted(t, started)
+			}
+			require.Equal(t, open, closingTotal(server))
+
+			for p := range open {
+				cc, _, connErr := server.getConn(listener, testPeer(20000+p), local)
+				if connErr != nil {
+					require.ErrorIs(t, connErr, ErrClosingConnectionsLimit)
+					continue
+				}
+				started, _ := blockingOnClose(t, cc)
+				server.closeConnection(cc)
+				waitStarted(t, started)
+			}
+			require.Equal(t, max(open, 2*maxTotal), closingTotal(server))
+		})
+	}
 }
 
 // A peer that reconnects while its connections are still closing is refused

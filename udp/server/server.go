@@ -61,9 +61,9 @@ type Server struct {
 	openPeers    map[string]int
 	closingPeers map[string]int
 	// closingTotal counts connections whose close (waiting for active handlers,
-	// then OnClose callbacks) is still running; at maxClosingConns only
-	// replacements for peers whose previous connection is still closing are
-	// admitted (closingAdmissionErr).
+	// then OnClose callbacks) is still running; at maxClosingConns only a
+	// replacement for a peer with one closing connection and no open one is
+	// admitted, and only below twice maxClosingConns (closingAdmissionErr).
 	closingTotal int
 	// maxClosingConns and maxClosingConnsPerPeer are the resolved
 	// cfg.ClosingConnectionsLimit.
@@ -76,7 +76,7 @@ type Server struct {
 	nextClosingLimitWarning time.Time
 	// nextMaxConnectionsWarning rate-limits ErrMaxConnectionsReached reports.
 	nextMaxConnectionsWarning time.Time
-	// nextPeerClosingWarning rate-limits errConnectionClosing reports.
+	// nextPeerClosingWarning rate-limits ErrPeerClosingConnectionsLimit reports.
 	nextPeerClosingWarning time.Time
 
 	listenMutex sync.Mutex
@@ -473,7 +473,7 @@ func (s *Server) reportGetConnError(addr *net.UDPAddr, err error) {
 	}
 	report := true
 	switch {
-	case errors.Is(err, errConnectionClosing):
+	case errors.Is(err, ErrPeerClosingConnectionsLimit):
 		report = s.shouldReport(&s.nextPeerClosingWarning, time.Now())
 	case errors.Is(err, ErrEndpointMessageIDsFull):
 		report = s.shouldReportMIDOverflow(time.Now())
@@ -682,9 +682,6 @@ var errServerShuttingDown = errors.New("server is shutting down")
 // still closing: waiting for their active handlers to return or running their
 // OnClose callbacks.
 var ErrPeerClosingConnectionsLimit = errors.New("too many connections of the peer are still waiting for handlers or running OnClose callbacks")
-
-// errConnectionClosing is the internal name of ErrPeerClosingConnectionsLimit.
-var errConnectionClosing = ErrPeerClosingConnectionsLimit
 
 // ErrClosingConnectionsLimit means that no new connection is created because
 // too many closed connections are still closing: waiting for their active
@@ -1158,17 +1155,19 @@ func (s *Server) newConnConfig() client.Config {
 func (s *Server) closingAdmissionErr(endpoint string) error {
 	closing := s.closingPeers[endpoint]
 	if closing >= s.maxClosingConnsPerPeer {
-		return errConnectionClosing
+		return ErrPeerClosingConnectionsLimit
+	}
+	if s.closingTotal < s.maxClosingConns {
+		return nil
 	}
 	// At the server-wide limit only a peer with exactly one closing connection
 	// and no open one gets a replacement, whatever local address it is keyed
 	// by, so that a peer that reconnects while its previous connection closes
-	// stays reachable. Such a replacement takes the peer to at most two
-	// closing connections, whatever maxClosingConnsPerPeer is, and a peer
-	// without a closing connection gets none, so admissions at the limit keep
-	// closingTotal at most twice maxClosingConns; only connections that were
-	// already open can close beyond that.
-	if s.closingTotal >= s.maxClosingConns && (closing != 1 || s.openPeers[endpoint] != 0) {
+	// stays reachable; a peer without a closing connection gets none. Many
+	// peers can qualify at once, for example after open connections expired
+	// together, so replacements stop once twice maxClosingConns connections
+	// are closing (written as a difference, which cannot overflow).
+	if closing != 1 || s.openPeers[endpoint] != 0 || s.closingTotal-s.maxClosingConns >= s.maxClosingConns {
 		return ErrClosingConnectionsLimit
 	}
 	return nil

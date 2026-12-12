@@ -374,7 +374,7 @@ func TestServerConcurrentCloseAndNewConnWithSlowOnClose(t *testing.T) {
 					// Refused by a limit, or the connection it found and the one
 					// it created in its place were both closed by other workers.
 					if !errors.Is(err, ErrMaxConnectionsReached) && !errors.Is(err, ErrClosingConnectionsLimit) &&
-						!errors.Is(err, errConnectionClosing) && err.Error() != "connection is closed" {
+						!errors.Is(err, ErrPeerClosingConnectionsLimit) && err.Error() != "connection is closed" {
 						assert.NoError(t, err)
 						return
 					}
