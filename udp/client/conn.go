@@ -2388,7 +2388,10 @@ func (cc *Conn) handleRequest(w *responsewriter.ResponseWriter[*Conn], req *pool
 // handleResponseWriteError reports a failed response write and closes the
 // connection unless the failure is a transient local send error (e.g. ENOBUFS)
 // or a peer-unreachable error (see coapNet.IsLostDatagramError): an
-// unauthenticated ICMP error must not end the session (RFC 8085 §5.2).
+// unauthenticated ICMP error must not end the session (RFC 8085 §5.2). Nor
+// does a message size error (see coapNet.IsDroppedResponseError): the write
+// retry clears one that an ICMP error left pending, and a response that is
+// itself too large fails only its exchange.
 // Over UDP such a failure is equivalent to a lost datagram (RFC 7252 §4.2),
 // and the loss is recovered as one: a response to a confirmable request is
 // already in the deduplication cache (RFC 7252 §4.5), so the peer's
@@ -2399,7 +2402,7 @@ func (cc *Conn) handleRequest(w *responsewriter.ResponseWriter[*Conn], req *pool
 // instead discard the deduplication cache and any Block1/Block2 transfer
 // state (RFC 7959 §2.5), turning a recoverable loss into a failed transfer.
 func (cc *Conn) handleResponseWriteError(err error) {
-	if !coapNet.IsLostDatagramError(err) {
+	if !coapNet.IsDroppedResponseError(err) {
 		cc.closeConnection()
 	}
 	cc.errors(fmt.Errorf(errFmtWriteResponse, err))

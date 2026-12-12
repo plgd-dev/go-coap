@@ -66,6 +66,8 @@ type peerUnreachableWriteConn struct {
 	pionErr bool
 	// onWrite, if set, runs at each write, before its result.
 	onWrite func()
+	// errno, if set, replaces the errno of a failed write.
+	errno syscall.Errno
 }
 
 func (c *peerUnreachableWriteConn) Read([]byte) (int, error)         { return 0, io.EOF }
@@ -85,13 +87,20 @@ func (c *peerUnreachableWriteConn) Write(buffer []byte) (int, error) {
 		return len(buffer), nil
 	}
 	if !c.pionErr {
-		return 0, syscall.ECONNREFUSED
+		return 0, c.errnoOr(syscall.ECONNREFUSED)
 	}
 	return len(buffer), &piondtls.FatalError{Err: &net.OpError{
 		Op:  opWrite,
 		Net: udpNetwork,
-		Err: os.NewSyscallError(opWrite, syscall.EHOSTUNREACH),
+		Err: os.NewSyscallError(opWrite, c.errnoOr(syscall.EHOSTUNREACH)),
 	}}
+}
+
+func (c *peerUnreachableWriteConn) errnoOr(errno syscall.Errno) syscall.Errno {
+	if c.errno != 0 {
+		return c.errno
+	}
+	return errno
 }
 
 func TestDTLSConnRetriesPeerUnreachableWriteError(t *testing.T) {
@@ -172,4 +181,51 @@ func TestUDPConnSkipsRetryWhenContextEnded(t *testing.T) {
 	require.ErrorIs(t, err, context.Canceled)
 	require.True(t, IsPeerUnreachableError(err), "%v", err)
 	require.Equal(t, 1, writes)
+}
+
+// TestConnsRetryMessageSizeWriteError checks that a datagram write that fails
+// with EMSGSIZE, which a connected socket reports for an ICMP "fragmentation
+// needed" or "packet too big" left pending by an earlier datagram, is retried
+// once, and that a datagram that is itself too large fails the retry too.
+func TestConnsRetryMessageSizeWriteError(t *testing.T) {
+	for _, failures := range []int{1, 2} {
+		t.Run(fmt.Sprintf("dtls/failures=%d", failures), func(t *testing.T) {
+			underlying := &peerUnreachableWriteConn{failures: failures, pionErr: true, errno: syscall.EMSGSIZE}
+			conn := NewDTLSClientConn(underlying, nil)
+			defer conn.Close()
+			err := conn.WriteWithContext(context.Background(), []byte("message"))
+			require.Equal(t, 2, underlying.writes)
+			if failures == 1 {
+				require.NoError(t, err)
+			} else {
+				require.True(t, IsMessageSizeError(err), "%v", err)
+			}
+			require.False(t, conn.closed.Load())
+		})
+		t.Run(fmt.Sprintf("udp/failures=%d", failures), func(t *testing.T) {
+			conn := &UDPConn{}
+			originalWriteTo := udpConnWriteTo
+			defer func() {
+				udpConnWriteTo = originalWriteTo
+			}()
+			writes := 0
+			udpConnWriteTo = func(_ *UDPConn, _ *net.UDPAddr, _ *ControlMessage, buffer []byte) (int, error) {
+				writes++
+				if writes <= failures {
+					return 0, os.NewSyscallError("sendmsg", syscall.EMSGSIZE)
+				}
+				return len(buffer), nil
+			}
+			err := conn.writeWithCfg([]byte("message"), UDPWriteCfg{
+				Ctx:        context.Background(),
+				RemoteAddr: &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5683},
+			})
+			require.Equal(t, 2, writes)
+			if failures == 1 {
+				require.NoError(t, err)
+			} else {
+				require.True(t, IsMessageSizeError(err), "%v", err)
+			}
+		})
+	}
 }

@@ -219,7 +219,12 @@ because there is no route to the peer, the write is handled as a lost datagram,
 like a transient local send error: a confirmable message stays queued for
 retransmission, a request fails only after `MAX_RETRANSMIT`, and a failed
 response write does not close the session. A write whose context ends between
-the two attempts returns a `*net/client.RequestNotSentError`.
+the two attempts returns a `*net/client.RequestNotSentError`. A message size
+error on a datagram write, which a connected socket also reports for an ICMP
+"fragmentation needed" or "packet too big" left pending by an earlier
+datagram, is retried once as well; if the retry fails, the datagram itself is
+too large: a request fails at once, and a failed response write does not close
+the session.
 
 A client therefore no longer closes when its peer goes away. `udp.Dial` and
 `dtls.Dial` use no inactivity monitor by default, so a client that talks to a

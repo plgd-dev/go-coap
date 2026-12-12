@@ -18,3 +18,11 @@ const (
 	errPeerUnreachable       = syscall.ECONNREFUSED
 	errPeerUnreachableIsLost = true
 )
+
+// errMessageSize is the error of a datagram write that is too large, or that
+// consumed an EMSGSIZE an ICMP error left pending; a response write that fails
+// with it keeps the connection where IsMessageSizeError recognizes it.
+const (
+	errMessageSize          = syscall.EMSGSIZE
+	errMessageSizeKeepsConn = true
+)

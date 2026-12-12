@@ -153,6 +153,7 @@ func TestResponseWriteErrorClosesConnectionOnlyIfNotTransient(t *testing.T) {
 	}{
 		{name: "transient", writeErr: os.NewSyscallError("sendmsg", errTransientSend), keepsConn: errTransientSendIsTransient},
 		{name: "peer-unreachable", writeErr: os.NewSyscallError("sendmsg", errPeerUnreachable), keepsConn: errPeerUnreachableIsLost},
+		{name: "message-size", writeErr: os.NewSyscallError("sendmsg", errMessageSize), keepsConn: errMessageSizeKeepsConn},
 		{name: "permanent", writeErr: writeFailed, keepsConn: false},
 	} {
 		for _, respond := range []bool{true, false} {

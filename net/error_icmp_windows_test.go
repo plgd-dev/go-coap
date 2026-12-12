@@ -30,3 +30,7 @@ func notPeerUnreachableErrnos() []syscall.Errno {
 		syscall.ECONNREFUSED,
 	}
 }
+
+func messageSizeErrno() syscall.Errno {
+	return windows.WSAEMSGSIZE
+}

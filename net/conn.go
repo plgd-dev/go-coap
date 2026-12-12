@@ -284,10 +284,11 @@ func (c *Conn) writeDatagramWithContext(ctx context.Context, data []byte, should
 	var notSent bool
 	err := c.withWriteContext(ctx, func() error {
 		written, started, transportErr = c.writeAll(ctx, data)
-		if !IsPeerUnreachableError(transportErr) {
+		if !isRetriableDatagramWriteError(transportErr) {
 			return transportErr
 		}
-		// A datagram write that fails with a pending ICMP error sends nothing,
+		// A datagram write that fails with a pending ICMP error (see
+		// isRetriableDatagramWriteError) sends nothing,
 		// even when the DTLS layer reports the payload length as written, and
 		// consumes the error (Linux and the BSDs clear the pending socket
 		// error), so the retry sends the record once. started is always set

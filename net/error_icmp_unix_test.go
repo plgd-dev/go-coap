@@ -27,3 +27,7 @@ func notPeerUnreachableErrnos() []syscall.Errno {
 		syscall.EPERM,
 	}
 }
+
+func messageSizeErrno() syscall.Errno {
+	return syscall.EMSGSIZE
+}

@@ -825,14 +825,15 @@ func (c *UDPConn) writeWithCfg(buffer []byte, cfg UDPWriteCfg) error {
 			return nil
 		}
 		err := write()
-		if !IsPeerUnreachableError(err) {
+		if !isRetriableDatagramWriteError(err) {
 			return err
 		}
 		// A write on a connected socket that has an ICMP error pending fails
 		// with it and sends nothing; the error is cleared (Linux and the BSDs
 		// consume the pending socket error), so the retry sends the datagram
-		// once. Without a pending error, as for a missing route, the retry
-		// fails the same way and nothing was sent either.
+		// once. Without a pending error, as for a missing route or a datagram
+		// that is too large, the retry fails the same way and nothing was
+		// sent either.
 		if ctxErr := udpWriteContextError(cfg.Ctx); ctxErr != nil {
 			return &requestnotsent.Error{Err: errors.Join(ctxErr, err)}
 		}

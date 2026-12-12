@@ -51,3 +51,17 @@ func TestIsLostDatagramErrorNotSent(t *testing.T) {
 		require.False(t, IsLostDatagramError(&requestnotsent.Error{Err: attempt}), "%v", errno)
 	}
 }
+
+// TestIsDroppedResponseError checks that a message size error keeps the
+// connection after a response write, unless the write was not sent.
+func TestIsDroppedResponseError(t *testing.T) {
+	for _, errno := range append(peerUnreachableErrnos(), messageSizeErrno()) {
+		attempt := &net.OpError{Op: opWrite, Net: udpNetwork, Err: os.NewSyscallError(opWrite, errno)}
+		require.True(t, IsDroppedResponseError(attempt), "%v", errno)
+		require.False(t, IsDroppedResponseError(errors.Join(context.Canceled, attempt)), "%v", errno)
+		require.False(t, IsDroppedResponseError(&requestnotsent.Error{Err: attempt}), "%v", errno)
+	}
+	require.False(t, IsLostDatagramError(os.NewSyscallError(opWrite, messageSizeErrno())))
+	require.False(t, IsDroppedResponseError(nil))
+	require.False(t, IsDroppedResponseError(net.ErrClosed))
+}
