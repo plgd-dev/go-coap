@@ -71,9 +71,9 @@ func testPeerAddr(i int) *net.UDPAddr {
 	return &net.UDPAddr{IP: net.IPv4(127, 0, byte(i>>8), byte(i)), Port: 10000 + i}
 }
 
-func newMaxConnectionsServer(t *testing.T, limit uint32) (*Server, *coapNet.UDPConn) {
+func newMaxConnectionsServer(t *testing.T, limit uint32, opts ...Option) (*Server, *coapNet.UDPConn) {
 	t.Helper()
-	s := New(maxConnectionsOption(limit))
+	s := New(append([]Option{maxConnectionsOption(limit)}, opts...)...)
 	t.Cleanup(s.Stop)
 	listener, err := coapNet.NewListenUDP("udp4", "127.0.0.1:0")
 	require.NoError(t, err)
@@ -254,15 +254,14 @@ func TestServerMaxConnectionsCloseAdmissionRace(t *testing.T) {
 	require.NoError(t, connInvariantsErr(s, limit))
 }
 
-// MaxConnections bounds open connections and maxClosingConns bounds admission
-// while closed ones still run OnClose callbacks; the two are separate. Closing
-// connections do not take MaxConnections slots, so a server can track up to
-// MaxConnections open connections plus the closing ones, and admits no new
-// peer once maxClosingConns closes are pending.
+// MaxConnections bounds open connections and ClosingConnectionsLimit.MaxTotal
+// bounds admission while closed ones still run OnClose callbacks; the two are
+// separate. Closing connections do not take MaxConnections slots, so a server
+// can track up to MaxConnections open connections plus the closing ones, and
+// admits no new peer once MaxTotal closes are pending.
 func TestServerMaxConnectionsAndClosingLimitAreSeparate(t *testing.T) {
 	const limit, maxClosing = 2, 2
-	s, listener := newMaxConnectionsServer(t, limit)
-	s.maxClosingConns = maxClosing
+	s, listener := newMaxConnectionsServer(t, limit, closingConnectionsLimitOption{MaxTotal: maxClosing})
 	local := listener.LocalAddr().(*net.UDPAddr)
 	peer := 0
 	create := func() (*client.Conn, error) {
@@ -375,7 +374,7 @@ func TestServerConcurrentCloseAndNewConnWithSlowOnClose(t *testing.T) {
 					// Refused by a limit, or the connection it found and the one
 					// it created in its place were both closed by other workers.
 					if !errors.Is(err, ErrMaxConnectionsReached) && !errors.Is(err, ErrClosingConnectionsLimit) &&
-						!errors.Is(err, errConnectionClosing) && err.Error() != "connection is closed" {
+						!errors.Is(err, ErrPeerClosingConnectionsLimit) && err.Error() != "connection is closed" {
 						assert.NoError(t, err)
 						return
 					}

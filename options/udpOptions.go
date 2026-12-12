@@ -173,6 +173,64 @@ func WithEndpointMessageIDCache(config EndpointMessageIDCacheConfig) EndpointMes
 	return EndpointMessageIDCacheOpt{config: config}
 }
 
+// ClosingConnectionsLimitConfig configures the UDP server closing-connection limits.
+type ClosingConnectionsLimitConfig = udpServer.ClosingConnectionsLimitConfig
+
+const (
+	DefaultMaxClosingConns        = udpServer.DefaultMaxClosingConns
+	DefaultMaxClosingConnsPerPeer = udpServer.DefaultMaxClosingConnsPerPeer
+)
+
+// DefaultClosingConnectionsLimitConfig returns the default closing-connection limits.
+func DefaultClosingConnectionsLimitConfig() ClosingConnectionsLimitConfig {
+	return udpServer.DefaultClosingConnectionsLimitConfig()
+}
+
+// ClosingConnectionsLimitOpt configures the UDP server's closing-connection limits.
+type ClosingConnectionsLimitOpt struct {
+	config ClosingConnectionsLimitConfig
+}
+
+func (o ClosingConnectionsLimitOpt) UDPServerApply(cfg *udpServer.Config) {
+	cfg.ClosingConnectionsLimit = o.config
+}
+
+// WithClosingConnectionsLimit bounds admission of new UDP server connections
+// while closed connections are still closing. A connection counts as closing
+// from the start of its close until its active handlers have returned and its
+// OnClose callbacks have finished; meanwhile it holds a goroutine and its
+// session, but no longer counts against WithMaxConnections.
+// MaxTotal (default 4096) limits admission server-wide: while MaxTotal
+// connections are closing, no connection is created for a new peer and
+// existing connections are still served; a peer with exactly one closing
+// connection and no open one still gets a replacement, but only while fewer
+// than 2*MaxTotal connections are closing. MaxPerPeer (default 2) limits
+// closing connections of one remote endpoint: no connection is created for it
+// while that many are closing. The limits bound admission, not closing: the
+// connections that are already open can still close beyond them. Zero selects
+// the default; negative values make Serve fail. The limits also apply to
+// Server.NewConn, which returns udp/server ErrClosingConnectionsLimit or
+// ErrPeerClosingConnectionsLimit.
+//
+// The limits bound the state pinned when handlers or OnClose callbacks are
+// slow and peers, possibly with spoofed source addresses (for example a
+// malformed first datagram makes the server close the new connection at once),
+// keep creating connections. A too low MaxTotal lets such a flood lock out new
+// legitimate peers until handlers and callbacks return; a too high one lets it
+// pin more memory. Refused datagrams are dropped without an ACK, RST or 5.03
+// reply, which RFC 7252 Section 4.2 otherwise expects for a Confirmable
+// message: a reply would send traffic toward possibly spoofed addresses
+// (RFC 7252 Sections 11.3 and 11.4). Recovery is best effort: the peer
+// retransmits a Confirmable request only for MAX_TRANSMIT_SPAN (45 seconds by
+// default) and never retransmits a Non-confirmable one. Refusals of incoming
+// datagrams are reported to the error handler at most once per minute for each
+// limit, server-wide, so a report is a sample, not a count; a refused NewConn
+// is reported only through its returned error. Keep handlers and OnClose callbacks
+// short, and make handlers return once cc.Context() is done.
+func WithClosingConnectionsLimit(config ClosingConnectionsLimitConfig) ClosingConnectionsLimitOpt {
+	return ClosingConnectionsLimitOpt{config: config}
+}
+
 // TransmissionOpt transmission options.
 type TransmissionOpt struct {
 	transmissionNStart                  uint32
