@@ -35,6 +35,64 @@ idle connections sooner with `options.WithInactivityMonitor`, and make sure the
 inactivity callback of a custom monitor or keepalive closes the connection: a
 callback that only logs leaves the connection, and its slot, in place.
 
+## Closing connections
+
+A UDP server connection counts as closing from the start of its close until
+its active handlers have returned and its `OnClose` callbacks have finished.
+Meanwhile it holds a goroutine and its session. A closing connection no longer
+counts against `WithMaxConnections`, so
+`options.WithClosingConnectionsLimit` bounds that state when handlers or
+`OnClose` callbacks are slow and peers keep creating connections, for example
+with spoofed source addresses and a malformed first datagram that makes the
+server close each new connection at once:
+
+- `MaxTotal` (4096 by default) limits admission server-wide. While `MaxTotal`
+  connections are closing, no connection is created for a new peer
+  (`ErrClosingConnectionsLimit`) and existing connections are still served. A
+  peer with exactly one closing connection and no open one still gets a
+  replacement, so that a peer that reconnects while its previous connection
+  closes stays reachable, but only while fewer than twice `MaxTotal`
+  connections are closing, whatever `MaxPerPeer` is.
+- `MaxPerPeer` (2 by default) limits closing connections of one remote
+  endpoint: no connection is created for it while that many are closing
+  (`ErrPeerClosingConnectionsLimit`). With `MaxPerPeer` 1 a peer gets no
+  replacement until its previous connection has finished closing, even below
+  `MaxTotal`.
+
+Both limits apply to connections created for incoming datagrams and to
+`Server.NewConn`, which returns the errors above. The limits bound admission,
+not closing: neither bounds how many connections can be open at once, and the
+connections that are already open can still close beyond them, for example
+when many of them expire together. Zero selects the default; negative values
+make `Serve` fail.
+
+```go
+server := udp.NewServer(options.WithClosingConnectionsLimit(
+    options.ClosingConnectionsLimitConfig{MaxTotal: 8192, MaxPerPeer: 2},
+))
+```
+
+The server-wide limit is a trade-off: too low, and such a flood locks out new
+legitimate peers until handlers and callbacks return; too high, and it pins
+more memory. Refused datagrams are dropped without a reply. For a Confirmable
+message this deliberately departs from RFC 7252 Section 4.2, which expects an
+ACK or an RST: any reply, an RST or a 5.03 (Service Unavailable) alike, would
+send traffic toward possibly spoofed source addresses (RFC 7252 Sections 11.3
+and 11.4). Recovery is best effort. A peer retransmits a Confirmable request
+with exponential backoff, but only for MAX_TRANSMIT_SPAN (45 seconds with the
+default transmission parameters); a Non-confirmable message is never
+retransmitted (Section 4.3).
+
+Refused incoming datagrams are reported to the server error handler, per-peer
+refusals (`ErrPeerClosingConnectionsLimit`) included, at most once per minute
+per limit for the whole server, so a report is a sample, not a count;
+refusals while the server shuts down are not reported. A refused
+`Server.NewConn` is reported only through the error it returns.
+
+Keep handlers and `OnClose` callbacks short: a handler or callback that never
+returns, for example a handler that ignores `cc.Context()`, keeps its
+connection closing for good.
+
 ## Incoming option limit
 
 go-coap stores at most 1,024 options (`message.MaxDecodedOptions`) when it
@@ -323,6 +381,11 @@ may therefore come later than the context's deadline: `receiverFunc` must
 return promptly,
 must not wait for the caller and must not take locks the caller holds. They
 also stop waiting for the server to start serving when the context ends.
+
+Responses are received like any other datagram: a response from a peer
+without a connection is dropped while the server is at its connection limit or
+its closing-connection limits, so the discovery then gets fewer responses,
+without an error.
 
 Once the request has been written, the end of the context ends the discovery
 normally and they return `nil`. A server shutdown instead returns an error

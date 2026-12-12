@@ -82,6 +82,21 @@ func TestEndpointMessageIDCacheOption(t *testing.T) {
 	require.True(t, cfg.EndpointMessageIDCache.Unlimited)
 }
 
+func TestClosingConnectionsLimitOption(t *testing.T) {
+	cfg := udpServer.DefaultConfig
+	defaults := options.DefaultClosingConnectionsLimitConfig()
+	require.Equal(t, options.ClosingConnectionsLimitConfig{MaxTotal: 4096, MaxPerPeer: 2}, defaults)
+	require.Equal(t, options.DefaultMaxClosingConns, defaults.MaxTotal)
+	require.Equal(t, options.DefaultMaxClosingConnsPerPeer, defaults.MaxPerPeer)
+	require.Equal(t, defaults, cfg.ClosingConnectionsLimit)
+	custom := options.ClosingConnectionsLimitConfig{MaxTotal: 16, MaxPerPeer: 1}
+	opt := options.WithClosingConnectionsLimit(custom)
+	custom.MaxTotal = 17
+	opt.UDPServerApply(&cfg)
+	require.Equal(t, options.ClosingConnectionsLimitConfig{MaxTotal: 16, MaxPerPeer: 1}, cfg.ClosingConnectionsLimit)
+	require.Equal(t, defaults, options.DefaultClosingConnectionsLimitConfig())
+}
+
 func TestUDPServerApply(t *testing.T) {
 	require.Equal(t, 5*time.Second, udpServer.DefaultConfig.WriteTimeout)
 	cfg := udpServer.Config{}
