@@ -3035,12 +3035,6 @@ var errBlock2TransferKeyHeldByRequest = errors.New("Block2 transfer key holds a 
 // startSendingTransfer is startSendingMessage. It reports whether it tried to
 // store the response as a transfer of a FETCH observation.
 func (b *BlockWise[C]) startSendingTransfer(w *responsewriter.ResponseWriter[C], maxSZX SZX, maxMessageSize, block uint32, exchangeKey uint64, match sendingMatch) (bool, error) {
-	if w.Message().Code() == codes.Empty {
-		// An Empty message carries no payload (RFC 7252 §4.1): the transport
-		// discards any body a handler set with code 0.00, so it is neither
-		// read nor split into blocks.
-		return false, nil
-	}
 	payloadSize, err := w.Message().BodySize()
 	if err != nil {
 		return false, payloadSizeError(err)

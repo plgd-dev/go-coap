@@ -1805,10 +1805,23 @@ func (cc *Conn) handle(w *responsewriter.ResponseWriter[*Conn], m *pool.Message)
 	var responseHandled bool
 	if handled, blockwiseResponseHandled := cc.handleBlockwise(w, m, func(w *responsewriter.ResponseWriter[*Conn], m *pool.Message) {
 		responseHandled = cc.handleResponse(w, m)
+		discardEmptyResponseBody(w)
 	}); handled {
 		return responseHandled || blockwiseResponseHandled
 	}
 	return cc.handleResponse(w, m)
+}
+
+// discardEmptyResponseBody drops the body of a response with code 0.00 that
+// a handler set. On UDP and DTLS such a response is sent as an Empty ACK or
+// not at all (RFC 7252 §4.1, §4.3; see processPongOrResetResponse), so
+// blockwise processing must neither read the body nor split it into blocks:
+// a body that cannot be read would turn the answer into an error, and a
+// large one would start a Block2 transfer that is never used.
+func discardEmptyResponseBody(w *responsewriter.ResponseWriter[*Conn]) {
+	if w.Message().IsModified() && w.Message().Code() == codes.Empty && w.Message().Body() != nil {
+		w.Message().SetBody(nil)
+	}
 }
 
 func (cc *Conn) handleQDiscovery(w *responsewriter.ResponseWriter[*Conn], probeSZX blockwise.SZX) {

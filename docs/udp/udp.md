@@ -141,7 +141,7 @@ and finally times out. The old peer does not cache that Acknowledgement, so
 its handler runs again for each retransmission, which matters for handlers
 that are not idempotent. Upgrade both sides, or let the handler on the old
 side leave the response unset instead of setting `codes.Empty`: the old
-version then sends a clean Empty Acknowledgement. go-coap v3.8.x and earlier
+version then sends a clean Empty Acknowledgement. go-coap v3.9.1 and earlier
 also sent the token in an Acknowledgement with code 0.00 when a handler set
 the type of its response to a Confirmable request to Reset without setting a
 response code. Empty Acknowledgements that older versions send on their own

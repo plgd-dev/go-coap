@@ -48,5 +48,16 @@ func TestServerRejectsNonEmptyMessagesWithCodeEmpty(t *testing.T) {
 		t.Fatal("the handler must not see a Confirmable message with code 0.00")
 	default:
 	}
+	// The handler runs from the received message queue, in order, and blocks
+	// on any Non-confirmable message. A marker CON GET is handled only if no
+	// NON 0.00 reached the queue before it.
+	require.NoError(t, b.clientSide.SetWriteDeadline(time.Now().Add(Timeout)))
+	_, err = b.clientSide.Write([]byte{0x40, 0x01, 0x12, 0x37})
+	require.NoError(t, err)
+	select {
+	case <-b.conHandled:
+	case <-time.After(Timeout):
+		t.Fatal("the marker request was not handled: a Non-confirmable message with code 0.00 reached the handler")
+	}
 	require.Zero(t, b.nonHandled.Load(), "the handler must not see a Non-confirmable message with code 0.00")
 }
