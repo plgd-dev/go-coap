@@ -189,7 +189,12 @@ func (cc *Conn) hasConfirmableRegisteredBy(deadline time.Time) bool {
 
 // ErrMessageReset is returned by WriteMessage when the peer rejects a confirmable
 // message with a Reset message (RFC 7252 section 4.2).
-var ErrMessageReset = errors.New("message rejected by peer with Reset")
+var ErrMessageReset = coapNet.ErrMessageReset
+
+// ErrMessageNotAcknowledged is returned by WriteMessage when a confirmable
+// message gets neither an ACK nor a Reset after its last retransmission (RFC
+// 7252 section 4.2). It wraps context.DeadlineExceeded.
+var ErrMessageNotAcknowledged = coapNet.ErrMessageNotAcknowledged
 
 // ErrReceivedMessageQueueFull is returned when a non-blocking receive queue
 // enqueue cannot accept a message.
@@ -343,13 +348,51 @@ func (m *midElement) IsExpired(now time.Time, maxRetransmit uint32) bool {
 		// remove element if deadline is exceeded
 		return true
 	}
+	return m.retransmissionsExhausted(now, maxRetransmit)
+}
+
+// notAcknowledged reports whether an expired message ended because it got no
+// ACK within the timeout of its last retransmission (RFC 7252 Section 4.2),
+// and not because its context deadline passed before that timeout. The times
+// themselves are compared, so a late expiration check that finds both passed
+// still tells which came first.
+func (m *midElement) notAcknowledged(now time.Time, maxRetransmit uint32) bool {
 	m.retransmitMu.Lock()
 	defer m.retransmitMu.Unlock()
+	if !m.retransmissionsExhaustedLocked(now, maxRetransmit) {
+		return false
+	}
+	if m.deadline.IsZero() {
+		return true
+	}
+	// With more retransmissions than maxRetransmit, possible only after
+	// maxRetransmit was lowered, the last one already ended the exchange.
+	exhaustedAt := m.start
+	if m.retransmit.Load() == maxRetransmit {
+		exhaustedAt = m.start.Add(retransmissionDelay(m.acknowledgeTimeout, maxRetransmit))
+	}
+	return !m.deadline.Before(exhaustedAt)
+}
+
+// retransmissionsExhausted reports whether the message got no ACK within the
+// timeout of its last retransmission (RFC 7252 Section 4.2). The timeout
+// counts from the end of the write of that transmission, so a first
+// transmission still being written, the last one when maxRetransmit is 0, has
+// not timed out yet.
+func (m *midElement) retransmissionsExhausted(now time.Time, maxRetransmit uint32) bool {
+	m.retransmitMu.Lock()
+	defer m.retransmitMu.Unlock()
+	return m.retransmissionsExhaustedLocked(now, maxRetransmit)
+}
+
+// retransmissionsExhaustedLocked is retransmissionsExhausted with
+// retransmitMu held.
+func (m *midElement) retransmissionsExhaustedLocked(now time.Time, maxRetransmit uint32) bool {
 	retransmit := m.retransmit.Load()
 	if retransmit > maxRetransmit {
 		return true
 	}
-	return retransmit == maxRetransmit &&
+	return retransmit == maxRetransmit && !m.retransmitting &&
 		now.After(m.start.Add(retransmissionDelay(m.acknowledgeTimeout, retransmit)))
 }
 
@@ -1317,10 +1360,37 @@ func (cc *Conn) waitForAcknowledge(req *pool.Message, waitForResponseChan chan e
 			return err
 		default:
 		}
+		if cc.confirmableNotAcknowledged(req, waitForResponseChan) {
+			// The last retransmission timed out before the context ended,
+			// but the expiration pass has not reported it yet.
+			return ErrMessageNotAcknowledged
+		}
 		return req.Context().Err()
 	case <-cc.Context().Done():
 		return fmt.Errorf("connection was closed: %w", cc.Context().Err())
 	}
+}
+
+// confirmableNotAcknowledged reports whether the exchange of req, still
+// registered with waitForResponseChan, got no ACK after its last
+// retransmission before its context ended (midElement.notAcknowledged): the
+// last ACK timeout must have passed by now and not after the context
+// deadline, if there is one. This holds for a canceled context too, which
+// has no time of its own, so an exchange whose last ACK timeout passed
+// before the cancellation is reported as not acknowledged rather than
+// canceled (RFC 7641 Section 4.5.2). For a cancellation the reference is the
+// time it is observed here, not when it happened: if the last ACK timeout
+// passes between the two (only the waiter's wake-up latency, against ACK
+// timeouts of seconds), the exchange is reported as not acknowledged.
+func (cc *Conn) confirmableNotAcknowledged(req *pool.Message, waitForResponseChan chan error) bool {
+	if req.Type() != message.Confirmable {
+		return false
+	}
+	element, ok := cc.midHandlerContainer.Load(req.MessageID())
+	if !ok || element.waitForAcknowledge != waitForResponseChan {
+		return false
+	}
+	return element.notAcknowledged(time.Now(), cc.transmission.maxRetransmit.Load())
 }
 
 // registerConfirmableMessage stores the message ID handler for a confirmable
@@ -3847,7 +3917,7 @@ func (cc *Conn) checkMidHandlerContainer(now time.Time, maxRetransmit uint32, ke
 func (cc *Conn) checkMidHandlerInPass(clock expirationClock, maxRetransmit uint32, key int32, value *midElement) {
 	now := clock.now
 	if value.IsExpired(now, maxRetransmit) {
-		cc.expireMidHandler(key, value)
+		cc.expireMidHandler(key, value, value.notAcknowledged(now, maxRetransmit))
 		return
 	}
 	if !value.Retransmit(now) {
@@ -3889,18 +3959,29 @@ func (cc *Conn) retransmitMidHandler(clock expirationClock, key int32, maxRetran
 		return
 	}
 	if value.MarkRetransmissionFailed(maxRetransmit) {
+		// These write failures never reached the peer, so they are not
+		// reported as ErrMessageNotAcknowledged; a lost datagram is handled
+		// above as transmitted and expires as not acknowledged.
 		cc.removeFailedMidHandler(key, value, err)
 	}
 	cc.errors(fmt.Errorf(errFmtWrite(msg), err))
 }
 
-func (cc *Conn) expireMidHandler(key int32, value *midElement) {
+// expireMidHandler ends the exchange of value. exhausted tells a message that
+// was not acknowledged after its last retransmission, reported with
+// ErrMessageNotAcknowledged, from one whose context deadline passed first.
+// Both wrap context.DeadlineExceeded.
+func (cc *Conn) expireMidHandler(key int32, value *midElement, exhausted bool) {
 	if !cc.removeMidHandlerIfCurrent(key, value) {
 		return
 	}
 	value.runCleanup()
 	value.ReleaseMessage(cc)
-	expired := fmt.Errorf(errFmtWriteRequest, context.DeadlineExceeded)
+	reason := context.DeadlineExceeded
+	if exhausted {
+		reason = ErrMessageNotAcknowledged
+	}
+	expired := fmt.Errorf(errFmtWriteRequest, reason)
 	notifyWaitForAcknowledge(value.waitForAcknowledge, expired)
 	cc.errors(expired)
 }

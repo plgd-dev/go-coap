@@ -55,7 +55,11 @@ type Transport interface {
 	DelayQBlock(string, time.Time)
 	CancelQBlock(string)
 	// SendQBlock returns after the ACK of a CON message, or when its context
-	// is canceled.
+	// is canceled. A CON message rejected with a Reset fails with an error
+	// wrapping ErrMessageReset, and one that is not acknowledged after its
+	// last retransmission with an error wrapping ErrMessageNotAcknowledged;
+	// only these two remove the observer of a notification (RFC 7641
+	// Section 4.5).
 	SendQBlock(*pool.Message) error
 }
 

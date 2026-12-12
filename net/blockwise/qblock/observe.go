@@ -33,23 +33,43 @@ func qObservationKey(token message.Token, remote net.Addr) string {
 func (b *Engine[C]) CancelQBlockObservation(token message.Token, remote net.Addr) {
 	b.q2SendMu.Lock()
 	key := qObservationKey(token, remote)
-	observation := b.qObservations[key]
-	if observation != nil {
-		delete(b.qObservations, key)
-		b.rememberQCancellationLocked(key)
-		b.qReleaseTransfer()
-		if transfer := b.q2Senders[observation.key]; transfer != nil {
-			delete(b.q2Senders, observation.key)
-			b.cancelQ2PendingSendsLocked(transfer)
-			b.q2SendBytes -= transfer.size
-			b.qReleaseResponse(transfer)
-			b.cc.ReleaseMessage(transfer.message)
-		}
-		if transport, ok := any(b.cc).(Transport); ok {
-			transport.CancelQBlock("q2:" + observation.key)
-		}
+	if observation := b.qObservations[key]; observation != nil {
+		b.cancelQObservationLocked(observation)
 	}
 	b.q2SendMu.Unlock()
+}
+
+// cancelQNotificationObservationLocked removes the observation whose
+// notification a CON payload of transfer carried after that payload was not
+// acknowledged: the server removes the client from the observers (RFC 7641
+// Section 4.5), so the next notification for it fails. A newer registration
+// with the same token is left alone. q2SendMu must be held.
+func (b *Engine[C]) cancelQNotificationObservationLocked(transfer *q2SendTransfer) {
+	observation := transfer.observation
+	if observation != nil && b.qObservations[observation.registrationKey] == observation {
+		b.cancelQObservationLocked(observation)
+	}
+}
+
+// cancelQObservationLocked drops the registered observation and its partial
+// outgoing body. q2SendMu must be held. Transport.CancelQBlock only takes the
+// transport's own job lock, never q2SendMu, and canceling a key twice, as
+// after removeQ2SenderLocked, is harmless.
+func (b *Engine[C]) cancelQObservationLocked(observation *qObservation) {
+	delete(b.qObservations, observation.registrationKey)
+	b.rememberQCancellationLocked(observation.registrationKey)
+	b.qReleaseTransfer()
+	if transfer := b.q2Senders[observation.key]; transfer != nil {
+		transfer.observationCanceled = true
+		delete(b.q2Senders, observation.key)
+		b.cancelQ2PendingSendsLocked(transfer)
+		b.q2SendBytes -= transfer.size
+		b.qReleaseResponse(transfer)
+		b.cc.ReleaseMessage(transfer.message)
+	}
+	if transport, ok := any(b.cc).(Transport); ok {
+		transport.CancelQBlock("q2:" + observation.key)
+	}
 }
 
 func (b *Engine[C]) rememberQCancellationLocked(key string) {
@@ -98,14 +118,20 @@ func (b *Engine[C]) registerQObservation(r *pool.Message, remote net.Addr, szx S
 	} else if response != nil {
 		b.qReleaseTransfer()
 	}
-	if response != nil {
-		response.observationSlot = true
-		response.terminalObservationKey = ""
-	}
-	b.qObservations[key] = &qObservation{
+	observation := &qObservation{
 		identity: qTransferKey(r, remote, nil, true), key: transferKey,
 		szx: szx, registrationKey: key,
 	}
+	if response != nil {
+		response.observationSlot = true
+		response.terminalObservationKey = ""
+		if response.message.HasOption(message.Observe) {
+			// The registration response is the first notification, so a CON
+			// payload of its body that fails removes the observer too.
+			response.observation = observation
+		}
+	}
+	b.qObservations[key] = observation
 	return nil
 }
 
@@ -130,7 +156,22 @@ func (b *Engine[C]) dropQObservationBodyLocked(previous *qObservation) {
 // When a newer notification replaces this one before its first CON payload is
 // acknowledged, it returns ErrQBlockNotificationSuperseded. When the body
 // cannot be retained within the budgets, it returns ErrQBlockTooLarge and the
-// observation stays registered.
+// observation stays registered. For an observation that was canceled, for
+// example because the client did not acknowledge a CON notification (RFC 7641
+// Section 4.5), it returns ErrQBlockObservationCanceled; the caller should
+// then drop the observer, since the engine remembers the cancellation only
+// for a limited time and number of observations, after which it no longer
+// handles the notification. A first CON payload that fails with an error
+// wrapping ErrMessageNotAcknowledged or ErrMessageReset has removed the
+// observer as well.
+//
+// The first payload of a CON notification is sent with the context of
+// response. If that context ends before the payload is acknowledged or its
+// last retransmission times out (MAX_TRANSMIT_WAIT, RFC 7252 Section 4.8.2),
+// the call fails with the context error and the observer stays registered:
+// with a shorter deadline, a client that is gone is never detected by a
+// notification that fits in one payload. Give such notifications no deadline,
+// or one longer than MAX_TRANSMIT_WAIT.
 func (b *Engine[C]) WriteNotification(response *pool.Message, remote net.Addr) (bool, error) {
 	generation, handled, err := b.registeredQNotification(response, remote)
 	if !handled {
@@ -211,12 +252,16 @@ func (b *Engine[C]) sendQ2FirstNotificationPayload(transport Transport, key stri
 }
 
 // q2NotificationSupersededError returns ErrQBlockNotificationSuperseded when a
-// newer notification replaced transfer, and err otherwise.
+// newer notification replaced transfer, ErrQBlockObservationCanceled when its
+// observation was canceled, and err otherwise.
 func (b *Engine[C]) q2NotificationSupersededError(transfer *q2SendTransfer, err error) error {
 	b.q2SendMu.Lock()
 	defer b.q2SendMu.Unlock()
-	if transfer.replaced {
+	switch {
+	case transfer.replaced:
 		return ErrQBlockNotificationSuperseded
+	case transfer.observationCanceled:
+		return ErrQBlockObservationCanceled
 	}
 	return err
 }
@@ -224,10 +269,11 @@ func (b *Engine[C]) q2NotificationSupersededError(transfer *q2SendTransfer, err 
 // endQ2FirstNotificationSend ends the claim on the single pending CON payload
 // that cacheQBlock2Notification took for the first payload of a notification.
 // Transport.SendQBlock of a CON payload returns after its ACK, so the claim is
-// held until then.
+// held until then. A payload that was not acknowledged also removes the
+// observer (RFC 7641 Section 4.5).
 func (b *Engine[C]) endQ2FirstNotificationSend(key string, transfer *q2SendTransfer, mode message.Type, sendErr error) {
 	if mode == message.Confirmable {
-		b.endQ2AsyncSend(key, transfer, sendErr)
+		b.endQ2AsyncSend(key, transfer, sendErr, true)
 	}
 }
 
@@ -242,7 +288,7 @@ func (b *Engine[C]) registeredQNotification(response *pool.Message, remote net.A
 		canceled := b.qCanceledObservations[observationKey].After(time.Now())
 		b.q2SendMu.Unlock()
 		if canceled {
-			return nil, true, context.Canceled
+			return nil, true, ErrQBlockObservationCanceled
 		}
 		return nil, false, nil
 	}

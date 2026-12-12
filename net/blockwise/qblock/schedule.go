@@ -220,13 +220,31 @@ func isQ2SendFailure(err error) bool {
 	return err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, net.ErrClosed)
 }
 
+// isQ2ObserverGone reports a CON payload that the client rejected with a
+// Reset or did not acknowledge after its last retransmission: only these
+// remove the client from the observers (RFC 7641 Section 4.5). A payload that
+// was not sent at all, such as one failing a local check or still waiting for
+// NSTART when its context ended, leaves the observer registered.
+func isQ2ObserverGone(err error) bool {
+	return errors.Is(err, ErrMessageNotAcknowledged) || errors.Is(err, ErrMessageReset)
+}
+
 // endQ2AsyncSend ends the pending CON payload of transfer and reports whether
-// a failure ended the transfer. A payload that timed out or was rejected with
-// a Reset ends it: the server stops sending the body (RFC 9177 Section 4.4) and
-// cancels the exchange (RFC 7252 Section 4.2). Otherwise the next parked job is
-// woken. It is scheduled with q2SendMu held, so that removeQ2SenderLocked
-// cannot run between the check that the transfer is current and the insert.
-func (b *Engine[C]) endQ2AsyncSend(key string, transfer *q2SendTransfer, sendErr error) bool {
+// a failure ended the transfer. A payload that failed, for example timed out
+// or was rejected with a Reset, ends it: the server stops sending the body
+// (RFC 9177 Section 4.4) and cancels the exchange (RFC 7252 Section 4.2).
+// Otherwise the next parked job is woken. It is scheduled with q2SendMu held,
+// so that removeQ2SenderLocked cannot run between the check that the transfer
+// is current and the insert.
+//
+// When mayRemoveObserver is set (the payload belongs to a notification body,
+// not to a recovery answer) and the client rejected the payload or did not
+// acknowledge it, the observer of the notification is removed in the same
+// critical section (RFC 7641 Section 4.5). This is done even if a newer
+// notification has replaced transfer since the transport reported the
+// failure, so that the failure is not lost; a newer registration with the
+// same token is kept.
+func (b *Engine[C]) endQ2AsyncSend(key string, transfer *q2SendTransfer, sendErr error, mayRemoveObserver bool) bool {
 	var scheduleErr error
 	ended := false
 	b.q2SendMu.Lock()
@@ -256,6 +274,9 @@ func (b *Engine[C]) endQ2AsyncSend(key string, transfer *q2SendTransfer, sendErr
 			scheduleErr = errors.Join(scheduleErr, err)
 		}
 	}
+	if mayRemoveObserver && isQ2ObserverGone(sendErr) {
+		b.cancelQNotificationObservationLocked(transfer)
+	}
 	b.q2SendMu.Unlock()
 	if scheduleErr != nil {
 		b.errors(scheduleErr)
@@ -283,7 +304,7 @@ func (s *q2SetJob[C]) sendAsync(ctx context.Context, transport AsyncSender) erro
 	}
 	var releaseOnce sync.Once
 	release := func(sendErr error) (ended bool) {
-		releaseOnce.Do(func() { ended = s.b.endQ2AsyncSend(s.key, s.generation, sendErr) })
+		releaseOnce.Do(func() { ended = s.b.endQ2AsyncSend(s.key, s.generation, sendErr, !s.recovery) })
 		return ended
 	}
 	response, err := s.response(ctx, s.nums[0])

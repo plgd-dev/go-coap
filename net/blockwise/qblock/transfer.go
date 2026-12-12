@@ -9,6 +9,8 @@ import (
 	"math"
 	"sort"
 	"sync"
+
+	coapNet "github.com/plgd-dev/go-coap/v3/net"
 )
 
 // ValidateQBlockwiseConfig checks mode and blockwise support before a connection
@@ -71,6 +73,18 @@ var (
 	// payload was acknowledged (RFC 7641 Section 4.5.2). It wraps
 	// context.Canceled.
 	ErrQBlockNotificationSuperseded = fmt.Errorf("Q-Block notification superseded by a newer one: %w", context.Canceled)
+	// ErrQBlockObservationCanceled is returned by WriteNotification for an
+	// observation that was canceled: by the client, by a Reset, or because a
+	// CON notification was not acknowledged (RFC 7641 Section 4.5). It wraps
+	// context.Canceled.
+	ErrQBlockObservationCanceled = fmt.Errorf("Q-Block observation canceled: %w", context.Canceled)
+	// ErrMessageNotAcknowledged is net.ErrMessageNotAcknowledged: a Transport
+	// returns it for a Confirmable message that got neither an ACK nor a Reset
+	// after its last retransmission. It wraps context.DeadlineExceeded.
+	ErrMessageNotAcknowledged = coapNet.ErrMessageNotAcknowledged
+	// ErrMessageReset is net.ErrMessageReset: a Transport returns it for a
+	// Confirmable message that the peer rejected with a Reset.
+	ErrMessageReset = coapNet.ErrMessageReset
 )
 
 // Assembly stores out-of-order datagram blocks without allocating the

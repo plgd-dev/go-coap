@@ -5,6 +5,7 @@ import (
 	"errors"
 	"math"
 	"net"
+	"os"
 	"sync"
 	stdatomic "sync/atomic"
 	"testing"
@@ -187,7 +188,7 @@ func TestMIDHandlerTimeoutRacesWithACK(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			<-start
-			cc.expireMidHandler(124, element)
+			cc.expireMidHandler(124, element, false)
 		}()
 		go func() {
 			defer wg.Done()
@@ -507,7 +508,10 @@ func TestMidElementRepeatedRetransmissionFailuresAreBounded(t *testing.T) {
 
 	req := cc.AcquireMessage(context.Background())
 	defer cc.ReleaseMessage(req)
-	require.ErrorIs(t, cc.waitForAcknowledge(req, waitForAcknowledge), context.DeadlineExceeded)
+	ackErr := cc.waitForAcknowledge(req, waitForAcknowledge)
+	require.ErrorIs(t, ackErr, context.DeadlineExceeded)
+	require.NotErrorIs(t, ackErr, ErrMessageNotAcknowledged,
+		"retransmissions that could not be written never reached the peer")
 
 	_, ok := cc.midHandlerContainer.Load(mid)
 	require.False(t, ok)
@@ -941,4 +945,215 @@ func TestStopReceivedMessageProcessingWaitsForBlock2ContinuationAfterWrite(t *te
 	case <-time.After(time.Second):
 		require.FailNow(t, "StopReceivedMessageProcessing did not return after the post-write callback")
 	}
+}
+
+// A CON message that is not acknowledged after its last retransmission fails
+// with ErrMessageNotAcknowledged, which tells the Q-Block engine to
+// remove the observer of a notification (RFC 7641 Section 4.5). A message
+// whose context deadline passed first fails with context.DeadlineExceeded
+// only. Both wrap context.DeadlineExceeded.
+func TestMIDHandlerExpiryTellsExhaustedRetransmissions(t *testing.T) {
+	for name, tc := range map[string]struct {
+		deadline      time.Duration
+		after         time.Duration
+		maxRetransmit uint32
+		exhausted     bool
+	}{
+		"retransmissions exhausted": {after: time.Hour, exhausted: true},
+		"context deadline":          {deadline: time.Millisecond, after: 10 * time.Millisecond, maxRetransmit: 4},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cc, _ := newTestConnWithSession(t)
+			ctx := context.Background()
+			if tc.deadline > 0 {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, tc.deadline)
+				defer cancel()
+			}
+			req := cc.AcquireMessage(ctx)
+			defer cc.ReleaseMessage(req)
+			req.SetType(message.Confirmable)
+			req.SetCode(codes.Content)
+			req.SetMessageID(125)
+			waitForAcknowledge := make(chan error, 1)
+			closeFn, firstWriteEnded, err := cc.prepareWriteMessage(req, func(*responsewriter.ResponseWriter[*Conn], *pool.Message) {},
+				waitForAcknowledge, nil)
+			require.NoError(t, err)
+			defer closeFn()
+			firstWriteEnded()
+			element, ok := cc.midHandlerContainer.Load(125)
+			require.True(t, ok)
+
+			cc.checkMidHandlerContainer(element.created.Add(tc.after), tc.maxRetransmit, 125, element)
+			select {
+			case ackErr := <-waitForAcknowledge:
+				require.ErrorIs(t, ackErr, context.DeadlineExceeded)
+				require.Equal(t, tc.exhausted, errors.Is(ackErr, ErrMessageNotAcknowledged), "%v", ackErr)
+			case <-time.After(time.Second):
+				require.FailNow(t, "the expired message was not reported")
+			}
+		})
+	}
+}
+
+// notAcknowledged compares the context deadline of a message with the end of
+// the timeout of its last retransmission, whenever the expiration check runs.
+func TestMidElementNotAcknowledged(t *testing.T) {
+	const maxRetransmit = 4
+	start := time.Now()
+	const ackTimeout = 100 * time.Millisecond
+	// The timeout of the 4th retransmission is 16 ACK timeouts.
+	exhaustedAt := start.Add(16 * ackTimeout)
+	for name, tc := range map[string]struct {
+		retransmit uint32
+		deadline   time.Time
+		now        time.Time
+		expired    bool
+		notAcked   bool
+	}{
+		"last retransmission timed out":        {retransmit: 4, now: exhaustedAt.Add(time.Millisecond), expired: true, notAcked: true},
+		"last retransmission still waiting":    {retransmit: 4, now: exhaustedAt.Add(-time.Millisecond)},
+		"retransmissions left":                 {retransmit: 3, now: exhaustedAt.Add(time.Hour)},
+		"deadline before the last timeout":     {retransmit: 4, deadline: exhaustedAt.Add(-time.Millisecond), now: exhaustedAt.Add(time.Hour), expired: true},
+		"deadline after the last timeout":      {retransmit: 4, deadline: exhaustedAt.Add(time.Millisecond), now: exhaustedAt.Add(time.Hour), expired: true, notAcked: true},
+		"deadline with retransmissions left":   {retransmit: 2, deadline: start, now: start.Add(time.Millisecond), expired: true},
+		"deadline checked before the last one": {retransmit: 4, deadline: start, now: exhaustedAt.Add(-time.Millisecond), expired: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := &midElement{start: start, deadline: tc.deadline, acknowledgeTimeout: ackTimeout}
+			m.retransmit.Store(tc.retransmit)
+			require.Equal(t, tc.expired, m.IsExpired(tc.now, maxRetransmit))
+			require.Equal(t, tc.notAcked, m.notAcknowledged(tc.now, maxRetransmit))
+		})
+	}
+}
+
+// A retransmission whose write fails because the peer is unreachable is
+// handled as a lost datagram, so a message none of whose retransmissions get
+// through still ends as not acknowledged after the last one.
+func TestMidElementPeerUnreachableRetransmissionsEndNotAcknowledged(t *testing.T) {
+	if !errPeerUnreachableIsLost {
+		t.Skip("a peer-unreachable write error is not a lost datagram on this platform")
+	}
+	cc, session := newTestConnWithSession(t)
+	session.setWriteError(os.NewSyscallError("sendmsg", errPeerUnreachable))
+	msg := cc.AcquireMessage(context.Background())
+	const (
+		mid           = 1
+		maxRetransmit = 2
+	)
+	waitForAcknowledge := make(chan error, 1)
+	now := time.Now()
+	element := &midElement{
+		start:              now,
+		acknowledgeTimeout: 100 * time.Millisecond,
+		waitForAcknowledge: waitForAcknowledge,
+		private: struct {
+			sync.Mutex
+			msg *pool.Message
+		}{msg: msg},
+	}
+	cc.midHandlerContainer.Store(mid, element)
+
+	for range maxRetransmit + 1 {
+		now = now.Add(time.Hour)
+		cc.checkMidHandlerContainer(now, maxRetransmit, mid, element)
+	}
+	require.EqualValues(t, maxRetransmit, element.retransmit.Load(), "every retransmission counts as sent")
+
+	req := cc.AcquireMessage(context.Background())
+	defer cc.ReleaseMessage(req)
+	ackErr := cc.waitForAcknowledge(req, waitForAcknowledge)
+	require.ErrorIs(t, ackErr, ErrMessageNotAcknowledged)
+	require.ErrorIs(t, ackErr, context.DeadlineExceeded)
+	_, ok := cc.midHandlerContainer.Load(mid)
+	require.False(t, ok)
+}
+
+// When the context deadline of a CON message ends the wait for its ACK
+// before the expiration pass has reported its last retransmission as timed
+// out, the wait still tells which came first.
+// The expiration pass does not run here (newTestConnWithSession does not start
+// Run), so waitForAcknowledge alone tells a missing ACK from an ended context.
+func TestWaitForAcknowledgeTellsNotAcknowledgedBeforeDeadline(t *testing.T) {
+	for name, tc := range map[string]struct {
+		startBefore     time.Duration
+		cancel          bool
+		noRetransmit    bool
+		writeInProgress bool
+		notAcked        bool
+	}{
+		"last retransmission timed out first":        {startBefore: time.Hour, notAcked: true},
+		"deadline first":                             {},
+		"canceled after the last retransmission":     {startBefore: time.Hour, cancel: true, notAcked: true},
+		"canceled before the last ACK timeout":       {cancel: true},
+		"no retransmission timed out first":          {startBefore: time.Hour, noRetransmit: true, notAcked: true},
+		"no retransmission, deadline first":          {noRetransmit: true},
+		"no retransmission, first write in progress": {startBefore: time.Hour, noRetransmit: true, writeInProgress: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cc, _ := newTestConnWithSession(t)
+			if tc.noRetransmit {
+				cc.transmission.maxRetransmit.Store(0)
+			}
+			var ctx context.Context
+			var cancel context.CancelFunc
+			if tc.cancel {
+				ctx, cancel = context.WithCancel(context.Background())
+			} else {
+				ctx, cancel = context.WithTimeout(context.Background(), 20*time.Millisecond)
+			}
+			defer cancel()
+			req := cc.AcquireMessage(ctx)
+			defer cc.ReleaseMessage(req)
+			req.SetType(message.Confirmable)
+			req.SetCode(codes.Content)
+			req.SetMessageID(126)
+			waitForAcknowledge := make(chan error, 1)
+			closeFn, firstWriteEnded, err := cc.prepareWriteMessage(req, func(*responsewriter.ResponseWriter[*Conn], *pool.Message) {},
+				waitForAcknowledge, nil)
+			require.NoError(t, err)
+			defer closeFn()
+			if !tc.writeInProgress {
+				firstWriteEnded()
+			}
+			element, ok := cc.midHandlerContainer.Load(126)
+			require.True(t, ok)
+			element.retransmitMu.Lock()
+			element.start = time.Now().Add(-tc.startBefore)
+			element.retransmitMu.Unlock()
+			element.retransmit.Store(cc.transmission.maxRetransmit.Load())
+			if tc.cancel {
+				cancel()
+			}
+
+			ackErr := cc.waitForAcknowledge(req, waitForAcknowledge)
+			switch {
+			case tc.notAcked:
+				require.ErrorIs(t, ackErr, ErrMessageNotAcknowledged)
+				require.ErrorIs(t, ackErr, context.DeadlineExceeded)
+			case tc.cancel:
+				require.ErrorIs(t, ackErr, context.Canceled)
+			default:
+				require.ErrorIs(t, ackErr, context.DeadlineExceeded)
+				require.NotErrorIs(t, ackErr, ErrMessageNotAcknowledged)
+			}
+		})
+	}
+}
+
+// With MAX_RETRANSMIT 0 the first transmission is the last one: its ACK
+// timeout counts from the end of its write, so a write that takes longer than
+// the timeout does not end the exchange as not acknowledged.
+func TestMidElementFirstWriteInProgressIsNotExhausted(t *testing.T) {
+	start := time.Now()
+	m := &midElement{start: start, acknowledgeTimeout: 100 * time.Millisecond, retransmitting: true}
+	later := start.Add(time.Second)
+	require.False(t, m.IsExpired(later, 0), "the first transmission is still being written")
+	require.False(t, m.notAcknowledged(later, 0))
+
+	m.firstTransmissionWritten(later)
+	require.False(t, m.IsExpired(later.Add(100*time.Millisecond), 0), "the ACK timeout counts from the end of the write")
+	require.True(t, m.IsExpired(later.Add(101*time.Millisecond), 0))
+	require.True(t, m.notAcknowledged(later.Add(101*time.Millisecond), 0))
 }
