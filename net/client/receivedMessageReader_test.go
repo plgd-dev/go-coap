@@ -617,39 +617,49 @@ func (c *waitingHandlerTestClient) Done() <-chan struct{} {
 }
 
 // ProcessReceivedMessage hands the reader over, as a handler does before it
-// waits for a request slot, and waits until the test resumes it.
+// waits for a request slot, and waits until the test resumes it or the client
+// is closed.
 func (c *waitingHandlerTestClient) ProcessReceivedMessage(req *pool.Message) {
-	c.reader.TryToReplaceLoopBeforeWait()
+	afterWait := c.reader.HandOffBeforeWait()
+	defer afterWait()
 	c.started <- req
-	<-c.resume
+	select {
+	case <-c.resume:
+	case <-c.done:
+	}
 	c.handled.Add(1)
 }
 
 func (c *waitingHandlerTestClient) ReleaseMessage(*pool.Message) {}
 
-// Handlers that wait after TryToReplaceLoopBeforeWait start at most queue size
-// loops besides the reading one, however many messages arrive; the other
-// messages wait in the queue until the handlers return.
-func TestReceivedMessageReaderBoundsLoopsReplacedBeforeWait(t *testing.T) {
-	const queueSize = 2
-	const numMessages = 10
+func newWaitingHandlerTestClient(queueSize, numMessages int) *waitingHandlerTestClient {
 	cc := &waitingHandlerTestClient{
 		done:    make(chan struct{}),
 		started: make(chan *pool.Message, numMessages),
 		resume:  make(chan struct{}),
 	}
-	defer close(cc.done)
 	cc.reader = NewReceivedMessageReader(cc, queueSize)
-	pushed := make(chan struct{})
+	return cc
+}
+
+func (c *waitingHandlerTestClient) waitingHandOffs() int {
+	c.reader.private.mutex.Lock()
+	defer c.reader.private.mutex.Unlock()
+	return c.reader.waitingHandOffs
+}
+
+// startWaitingHandlers pushes numMessages messages and returns once the
+// handlers the bound admits (queueSize hand-offs and the handler that waits
+// on the loop) have started, checking that no more start.
+func startWaitingHandlers(t *testing.T, cc *waitingHandlerTestClient, queueSize, numMessages int) {
+	t.Helper()
 	go func() {
-		defer close(pushed)
 		for range numMessages {
 			if !cc.reader.Push(context.Background(), new(pool.Message)) {
 				return
 			}
 		}
 	}()
-
 	for range queueSize + 1 {
 		select {
 		case <-cc.started:
@@ -662,32 +672,125 @@ func TestReceivedMessageReaderBoundsLoopsReplacedBeforeWait(t *testing.T) {
 		t.Fatal("more handlers started than the bound allows")
 	case <-time.After(200 * time.Millisecond):
 	}
-	require.LessOrEqual(t, cc.reader.loopsRunning.Load(), int32(queueSize+1))
+	require.Equal(t, queueSize, cc.waitingHandOffs())
+}
+
+// Handlers that wait after HandOffBeforeWait replace the loop at most queue
+// size times, however many messages arrive; the other messages wait in the
+// queue until the handlers return.
+func TestReceivedMessageReaderBoundsHandOffsBeforeWait(t *testing.T) {
+	const queueSize = 2
+	const numMessages = 10
+	cc := newWaitingHandlerTestClient(queueSize, numMessages)
+	defer close(cc.done)
+	startWaitingHandlers(t, cc, queueSize, numMessages)
 
 	close(cc.resume)
-	<-pushed
 	require.Eventually(t, func() bool {
 		return cc.handled.Load() == numMessages
 	}, time.Second, 10*time.Millisecond)
+	require.Equal(t, 0, cc.waitingHandOffs())
 	cc.reader.StopAndWait()
 }
 
-// TryToReplaceLoop, used once a request was sent, is not bounded.
-func TestReceivedMessageReaderTryToReplaceLoopIsNotBounded(t *testing.T) {
-	cc := newReceivedMessageReaderTestClient()
-	reader := NewReceivedMessageReader(cc, 1)
-	defer func() {
-		close(cc.resume)
-		reader.StopAndWait()
+// Closing the client while handlers wait after a hand-off lets them return:
+// the hand-offs are released and StopAndWait returns.
+func TestReceivedMessageReaderCloseReleasesHandOffsBeforeWait(t *testing.T) {
+	const queueSize = 2
+	const numMessages = 10
+	cc := newWaitingHandlerTestClient(queueSize, numMessages)
+	startWaitingHandlers(t, cc, queueSize, numMessages)
+
+	close(cc.done)
+	stopped := make(chan struct{})
+	go func() {
+		cc.reader.StopAndWait()
+		close(stopped)
 	}()
-	for i := range 3 {
-		require.True(t, reader.Push(context.Background(), new(pool.Message)))
-		select {
-		case <-cc.started:
-		case <-time.After(time.Second):
-			t.Fatalf("handler %d did not start", i)
-		}
-		reader.TryToReplaceLoop()
+	select {
+	case <-stopped:
+	case <-time.After(time.Second):
+		t.Fatal("StopAndWait did not return")
 	}
-	require.Equal(t, int32(4), reader.loopsRunning.Load())
+	require.GreaterOrEqual(t, cc.handled.Load(), int32(queueSize+1))
+	require.Equal(t, 0, cc.waitingHandOffs())
+}
+
+type orderTestClient struct {
+	done     chan struct{}
+	reader   *ReceivedMessageReader[*orderTestClient]
+	handOff  chan struct{}
+	firstRun chan struct{}
+	mutex    sync.Mutex
+	active   int
+	overlap  bool
+	order    []uint16
+}
+
+func (c *orderTestClient) Done() <-chan struct{} {
+	return c.done
+}
+
+func (c *orderTestClient) ProcessReceivedMessage(req *pool.Message) {
+	if req.MessageID() == 0 {
+		// The first handler hands the loop over and returns while the new
+		// loop runs the next handler.
+		c.reader.TryToReplaceLoop()
+		<-c.handOff
+		return
+	}
+	c.mutex.Lock()
+	c.active++
+	if c.active > 1 {
+		c.overlap = true
+	}
+	c.order = append(c.order, uint16(req.MessageID()))
+	c.mutex.Unlock()
+	if req.MessageID() == 1 {
+		close(c.firstRun)
+		<-c.handOff
+		// let the replaced loop see the queued messages
+		time.Sleep(time.Millisecond)
+	}
+	c.mutex.Lock()
+	c.active--
+	c.mutex.Unlock()
+}
+
+func (c *orderTestClient) ReleaseMessage(*pool.Message) {}
+
+// A loop replaced by TryToReplaceLoop returns once its handler returns, even
+// with messages queued, so a single loop runs the handlers in order.
+func TestReceivedMessageReaderReplacedLoopStopsReading(t *testing.T) {
+	const numMessages = 8
+	for range 50 {
+		cc := &orderTestClient{
+			done:     make(chan struct{}),
+			handOff:  make(chan struct{}),
+			firstRun: make(chan struct{}),
+		}
+		cc.reader = NewReceivedMessageReader(cc, numMessages)
+		for i := range numMessages {
+			m := pool.NewMessage(context.Background())
+			m.SetMessageID(int32(i))
+			require.True(t, cc.reader.Push(context.Background(), m))
+			if i == 1 {
+				<-cc.firstRun
+			}
+		}
+		// Both the first handler and the second one return now; the queue
+		// holds the other messages.
+		close(cc.handOff)
+		require.Eventually(t, func() bool {
+			cc.mutex.Lock()
+			defer cc.mutex.Unlock()
+			return len(cc.order) == numMessages-1
+		}, time.Second, time.Millisecond)
+		cc.reader.StopAndWait()
+		close(cc.done)
+		require.False(t, cc.overlap, "handlers ran concurrently")
+		for i, id := range cc.order {
+			require.Equal(t, uint16(i+1), id)
+		}
+	}
 }

@@ -2,7 +2,6 @@ package client
 
 import (
 	"context"
-	"math"
 	"sync"
 	stdatomic "sync/atomic"
 
@@ -19,11 +18,11 @@ type ReceivedMessageReaderClient interface {
 type ReceivedMessageReader[C ReceivedMessageReaderClient] struct {
 	queue chan *pool.Message
 	cc    C
-	// maxWaitingLoops bounds the replaced loops that TryToReplaceLoopBeforeWait
-	// leaves running a handler.
-	maxWaitingLoops int32
-	// loopsRunning counts the loops that have not returned.
-	loopsRunning stdatomic.Int32
+	// maxWaitingHandOffs bounds waitingHandOffs.
+	maxWaitingHandOffs int
+	// waitingHandOffs counts the handlers that replaced the loop by
+	// HandOffBeforeWait and still wait; guarded by private.mutex.
+	waitingHandOffs int
 
 	private struct {
 		mutex           sync.Mutex
@@ -45,9 +44,9 @@ type ReceivedMessageReader[C ReceivedMessageReaderClient] struct {
 // NewReceivedMessageReader creates a new ReceivedMessageReader[C] instance.
 func NewReceivedMessageReader[C ReceivedMessageReaderClient](cc C, queueSize int) *ReceivedMessageReader[C] {
 	r := ReceivedMessageReader[C]{
-		queue:           make(chan *pool.Message, queueSize),
-		cc:              cc,
-		maxWaitingLoops: maxWaitingLoops(queueSize),
+		queue:              make(chan *pool.Message, queueSize),
+		cc:                 cc,
+		maxWaitingHandOffs: max(queueSize, 1),
 		private: struct {
 			mutex           sync.Mutex
 			loopDone        chan struct{}
@@ -71,22 +70,8 @@ func NewReceivedMessageReader[C ReceivedMessageReaderClient](cc C, queueSize int
 	}
 
 	r.private.loops.Add(1)
-	r.loopsRunning.Add(1)
 	go r.loop(r.private.loopDone, r.private.readingMessages)
 	return &r
-}
-
-// maxWaitingLoops returns the bound of the loops TryToReplaceLoopBeforeWait
-// leaves waiting: the queue size, so that the messages a connection holds
-// stay bounded by twice the queue size, and at least one.
-func maxWaitingLoops(queueSize int) int32 {
-	if queueSize < 1 {
-		return 1
-	}
-	if queueSize > math.MaxInt32 {
-		return math.MaxInt32
-	}
-	return int32(queueSize)
 }
 
 // C returns the channel to push received messages to.
@@ -167,10 +152,14 @@ func (r *ReceivedMessageReader[C]) TryPush(ctx context.Context, req *pool.Messag
 // If the client is closed, the loop also closes.
 func (r *ReceivedMessageReader[C]) loop(loopDone chan struct{}, readingMessages *atomic.Bool) {
 	defer r.private.loops.Done()
-	defer r.loopsRunning.Add(-1)
 	for {
+		// A replaced loop must not read the queue again: select picks a ready
+		// case at random, so with messages queued it could otherwise take one
+		// while the new loop runs another, and run handlers out of order.
 		select {
 		case <-r.private.stopping:
+			return
+		case <-loopDone:
 			return
 		default:
 		}
@@ -194,8 +183,7 @@ func (r *ReceivedMessageReader[C]) loop(loopDone chan struct{}, readingMessages 
 			}
 			// This signalizes that the loop is not reading messages.
 			readingMessages.Store(false)
-			r.cc.ProcessReceivedMessage(req)
-			r.private.activeHandlers.Add(-1)
+			r.processReceivedMessage(req)
 			// This signalizes that the loop is reading messages. We call mutex because we want to ensure that TryToReplaceLoop has ended and
 			// loopDone is closed if it was replaced.
 			r.private.mutex.Lock()
@@ -208,33 +196,61 @@ func (r *ReceivedMessageReader[C]) loop(loopDone chan struct{}, readingMessages 
 	}
 }
 
+// processReceivedMessage runs the processor for req as an active handler. The
+// handler stops being counted even if the processor exits its goroutine, so
+// that stopping does not wait for it forever.
+func (r *ReceivedMessageReader[C]) processReceivedMessage(req *pool.Message) {
+	defer r.private.activeHandlers.Add(-1)
+	r.cc.ProcessReceivedMessage(req)
+}
+
 // TryToReplaceLoop function attempts to replace the loop with a new one,
 // but only if the loop is not currently reading messages. If the loop is reading messages,
 // the function returns immediately. If the loop is not reading messages, the current loop is closed,
 // and new loopDone and readingMessages channels and variables are created.
 func (r *ReceivedMessageReader[C]) TryToReplaceLoop() {
-	r.tryToReplaceLoop(false)
-}
-
-// TryToReplaceLoopBeforeWait is TryToReplaceLoop for a handler that is about
-// to wait for something another received message may free, such as a slot of
-// a request limit. Such a wait has no bound of its own, so each message of
-// a peer could leave a loop waiting: once maxWaitingLoops loops besides the
-// reading one have not returned, the loop is not replaced, and the handler
-// waits on it as it would without a hand-off. The number of handlers and
-// messages a connection holds then stays bounded.
-func (r *ReceivedMessageReader[C]) TryToReplaceLoopBeforeWait() {
-	r.tryToReplaceLoop(true)
-}
-
-func (r *ReceivedMessageReader[C]) tryToReplaceLoop(bounded bool) {
 	r.private.mutex.Lock()
 	defer r.private.mutex.Unlock()
-	if r.private.stopped || r.private.readingMessages.Load() {
-		return
+	r.replaceLoopLocked()
+}
+
+// HandOffBeforeWait is TryToReplaceLoop for a caller that is about to wait for
+// something another received message may free, such as a slot of a request
+// limit. The caller must call the returned function once the wait ends.
+//
+// Such a wait has no bound of its own: a peer whose requests make handlers
+// wait for a slot that is never freed could make every handler hand the loop
+// over. So at most the queue size of handlers (at least one) that replaced the
+// loop by HandOffBeforeWait may wait at once; beyond that the loop is not
+// replaced, and a handler that calls it waits on the loop, as it would without
+// a hand-off, until a waiting handler returns. Responses that the loop would
+// read then wait as well. The bound covers only these hand-offs:
+// TryToReplaceLoop, which requests call once sent, is not bounded here.
+//
+// It cannot tell whether the caller runs on the loop, so a caller on another
+// goroutine may replace a busy loop too; the bound applies to it as well.
+func (r *ReceivedMessageReader[C]) HandOffBeforeWait() (afterWait func()) {
+	r.private.mutex.Lock()
+	defer r.private.mutex.Unlock()
+	if r.waitingHandOffs >= r.maxWaitingHandOffs || !r.replaceLoopLocked() {
+		return func() {}
 	}
-	if bounded && r.loopsRunning.Load() > r.maxWaitingLoops {
-		return
+	r.waitingHandOffs++
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			r.private.mutex.Lock()
+			defer r.private.mutex.Unlock()
+			r.waitingHandOffs--
+		})
+	}
+}
+
+// replaceLoopLocked replaces a loop that is not reading messages and reports
+// whether it did. The caller holds private.mutex.
+func (r *ReceivedMessageReader[C]) replaceLoopLocked() bool {
+	if r.private.stopped || r.private.readingMessages.Load() {
+		return false
 	}
 	close(r.private.loopDone)
 	loopDone := make(chan struct{})
@@ -242,8 +258,8 @@ func (r *ReceivedMessageReader[C]) tryToReplaceLoop(bounded bool) {
 	r.private.loopDone = loopDone
 	r.private.readingMessages = readingMessages
 	r.private.loops.Add(1)
-	r.loopsRunning.Add(1)
 	go r.loop(loopDone, readingMessages)
+	return true
 }
 
 // RunHandler calls f and reports whether it called f. Use it for handlers and

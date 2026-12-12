@@ -221,10 +221,7 @@ func NewConnWithOpts(connection *coapNet.Conn, cfg *Config, opts ...Option) *Con
 	}
 	limitParallelRequests := limitparallelrequests.New(cfg.LimitClientParallelRequests, cfg.LimitClientEndpointParallelRequests, cc.do, cc.doObserve,
 		limitparallelrequests.WithDestination(cc.RemoteAddr),
-		limitparallelrequests.WithBeforeWait(func() {
-			// receivedMessageReader is set after the limiter is created.
-			cc.receivedMessageReader.TryToReplaceLoopBeforeWait()
-		}))
+		limitparallelrequests.WithBeforeWait(cc.handOffBeforeWait))
 	cc.observationHandler = observation.NewHandler(&cc, cfg.Handler, limitParallelRequests.Do)
 	cc.Client = client.New(&cc, cc.observationHandler, cfg.GetToken, limitParallelRequests)
 	cc.blockWise = cfgOpts.CreateBlockWise(&cc)
@@ -1273,4 +1270,14 @@ func (cc *Conn) pushToReceivedMessageQueue(r *pool.Message) {
 	if !cc.receivedMessageReader.Push(cc.Context(), r) {
 		cc.ReleaseMessage(r)
 	}
+}
+
+// handOffBeforeWait hands the reader of received messages over before
+// a request waits for a slot (see client.ReceivedMessageReader.HandOffBeforeWait).
+// The reader is set after the request limiter is created, so it may be nil.
+func (cc *Conn) handOffBeforeWait() (afterWait func()) {
+	if cc.receivedMessageReader == nil {
+		return func() {}
+	}
+	return cc.receivedMessageReader.HandOffBeforeWait()
 }

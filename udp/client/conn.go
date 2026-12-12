@@ -762,10 +762,7 @@ func (cc *Conn) initializeBlockwise() {
 func (cc *Conn) initializeQBlockwise(cfg *Config) {
 	limitParallelRequests := limitparallelrequests.New(cfg.LimitClientParallelRequests, cfg.LimitClientEndpointParallelRequests, cc.do, cc.doObserve,
 		limitparallelrequests.WithDestination(cc.RemoteAddr),
-		limitparallelrequests.WithBeforeWait(func() {
-			// receivedMessageReader is set after the limiter is created.
-			cc.receivedMessageReader.TryToReplaceLoopBeforeWait()
-		}))
+		limitparallelrequests.WithBeforeWait(cc.handOffBeforeWait))
 	cc.observationHandler = observation.NewHandler(cc, cfg.Handler, limitParallelRequests.Do)
 	cc.observationHandler.SetDebug(cc.debug)
 	cc.Client = client.New(cc, cc.observationHandler, cfg.GetToken, limitParallelRequests)
@@ -1231,8 +1228,10 @@ func (cc *Conn) acquireOutstandingInteraction(ctx context.Context) error {
 	if !cc.numOutstandingInteraction.TryAcquire(n) {
 		// A handler or callback running on the reader of received messages
 		// must not hold up the message that ends an outstanding interaction.
-		cc.receivedMessageReader.TryToReplaceLoopBeforeWait()
-		if err := cc.numOutstandingInteraction.Acquire(ctx, n); err != nil {
+		afterWait := cc.handOffBeforeWait()
+		err := cc.numOutstandingInteraction.Acquire(ctx, n)
+		afterWait()
+		if err != nil {
 			return err
 		}
 	}
@@ -3671,4 +3670,14 @@ func (cc *Conn) InactivityMonitor() InactivityMonitor {
 // NetConn returns the underlying connection that is wrapped by cc. The Conn returned is shared by all invocations of NetConn, so do not modify it.
 func (cc *Conn) NetConn() net.Conn {
 	return cc.session.NetConn()
+}
+
+// handOffBeforeWait hands the reader of received messages over before
+// a request waits for a slot (see client.ReceivedMessageReader.HandOffBeforeWait).
+// The reader is set after the request limiter is created, so it may be nil.
+func (cc *Conn) handOffBeforeWait() (afterWait func()) {
+	if cc.receivedMessageReader == nil {
+		return func() {}
+	}
+	return cc.receivedMessageReader.HandOffBeforeWait()
 }
