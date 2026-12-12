@@ -248,28 +248,67 @@ func readBodyKeepingOffset(req *pool.Message) (payload []byte, err error) {
 	return req.ReadBody()
 }
 
+// addFetchObservationRequestTag gives a FETCH registration without a
+// Request-Tag a unique one, so that the block-wise continuations of its
+// notifications, which carry no payload, stay scoped to its query (RFC 9175
+// section 3.3). It returns the tag it added, or nil.
+func addFetchObservationRequestTag(req *pool.Message) ([]byte, error) {
+	if req.Code() != codes.FETCH || req.HasOption(message.RequestTag) {
+		return nil, nil
+	}
+	requestTag, err := message.GetToken()
+	if err != nil {
+		return nil, fmt.Errorf("cannot generate Request-Tag for FETCH observation: %w", err)
+	}
+	if err = req.SetRequestTag(requestTag); err != nil {
+		return nil, fmt.Errorf("cannot set Request-Tag for FETCH observation: %w", err)
+	}
+	return requestTag, nil
+}
+
 // NewObservation registers an observation with req, which Cancel repeats to
-// deregister.
+// deregister. A FETCH request without a Request-Tag is registered with a
+// unique one: it is sent, kept for the block-wise continuations of the
+// notifications and repeated by Cancel, but not left in req.
 func (h *Handler[C]) NewObservation(req *pool.Message, observeFunc func(req *pool.Message)) (*Observation[C], error) {
 	return h.NewObservationWithPrepare(req, nil, observeFunc)
 }
 
 // NewObservationWithPrepare registers an observation with req, for a
 // transport that adds options of its own to the registration, such as
-// Q-Block2 or a generated Request-Tag. prepare, if not nil, adds them to req
-// after the registration is copied: Cancel repeats the registration without
-// them, while notifications continue with req as sent. prepare must not
-// change the code, token or payload of req.
+// Q-Block2 and the Request-Tag of a Q-Block1 body. prepare, if not nil, adds
+// them to req after the registration is copied: Cancel repeats the
+// registration without them, as the transport adds its own options to the
+// deregistration again, while notifications continue with req as sent. They
+// stay in req. prepare must not change the code, token or payload of req.
+//
+// A FETCH request still without a Request-Tag after prepare is registered
+// with a generated one, as by NewObservation: it is part of the registration,
+// which Cancel repeats with all its options but ETag (RFC 7641 section 3.6),
+// and it is not left in req.
 func (h *Handler[C]) NewObservationWithPrepare(req *pool.Message, prepare func(req *pool.Message) error, observeFunc func(req *pool.Message)) (*Observation[C], error) {
 	reg, err := registration(req)
 	if err != nil {
 		return nil, err
 	}
+	if prepare != nil {
+		if err = prepare(req); err != nil {
+			return nil, err
+		}
+	}
+	requestTag, err := addFetchObservationRequestTag(req)
+	if err != nil {
+		return nil, err
+	}
+	if requestTag != nil {
+		reg.Options = reg.Options.Set(message.Option{ID: message.RequestTag, Value: requestTag})
+		// This runs once the registration is answered or given up: the
+		// transport does not keep req, and the observation keeps its own
+		// copies of the options.
+		defer req.Remove(message.RequestTag)
+	}
 	if prepare == nil {
 		return h.newObservation(req, reg, reg, observeFunc)
-	}
-	if err = prepare(req); err != nil {
-		return nil, err
 	}
 	options, err := req.Options().Clone()
 	if err != nil {
