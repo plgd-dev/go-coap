@@ -16,10 +16,10 @@ import (
 )
 
 // A request carrying an active observation token is not a notification: it
-// must neither reach the observe callback nor end the observation. By default
-// the ACK-carried request is dropped (RFC 7252 §4.2); with legacy ACK Block2
-// continuations enabled it is processed as a request, which must not affect the
-// observation either.
+// must neither reach the observe callback nor end the observation. The
+// ACK-carried request acknowledges no pending Block2 block, so it is ignored
+// (RFC 7252 §4.2) also with legacy ACK Block2 continuations enabled; the
+// observation must survive either way.
 func TestClientObservationSurvivesAckCarriedBlock2RequestWithSameToken(t *testing.T) {
 	t.Run("default", func(t *testing.T) {
 		testClientObservationSurvivesAckCarriedBlock2RequestWithSameToken(t)
