@@ -100,8 +100,8 @@ type Config struct {
 	// MaxConnections, zero neither disables the cache nor removes the
 	// limit. The cache is keyed by 16-bit message ID, so 65536 or more never
 	// evicts. When full, the response that expires first is evicted and its
-	// message ID remembered, so a late duplicate is ignored, not processed
-	// again. The limit counts responses, not bytes; see docs/udp/udp.md.
+	// message ID remembered for most of its lifetime, so a late duplicate
+	// is not processed again. The limit counts responses, not bytes; see docs/udp/udp.md.
 	ResponseMessageCacheMaxEntries uint32
 	// WriteTimeout bounds network writes. Nonpositive values disable the timeout.
 	WriteTimeout time.Duration

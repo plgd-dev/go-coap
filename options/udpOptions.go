@@ -122,11 +122,12 @@ func (o ResponseMessageCacheMaxEntriesOpt) UDPClientApply(cfg *udpClient.Config)
 // (zero disables) and WithMaxConnections (zero means no limit), zero neither
 // disables the cache nor removes the limit.
 //
-// Responses are kept for client.ExchangeLifetime. When the cache is full, the
-// oldest response, which expires first, is evicted; its message ID is
-// remembered until shortly before the response would have expired, so a late
-// duplicate is ignored rather than processed again. The cache is keyed by 16-bit message
-// ID, so a limit of 65536 or more never evicts. The limit counts responses,
+// Responses are kept for client.ExchangeLifetime after the request was
+// received. When the cache is full, the oldest response, which expires first,
+// is evicted; its message ID is remembered until shortly before the response
+// would have expired, so that meanwhile a late duplicate is not processed
+// again. The cache is keyed by 16-bit message ID, so a limit of 65536 or more
+// never evicts. The limit counts responses,
 // not bytes: the worst case per connection is the limit times the largest
 // response sent. See docs/udp/udp.md.
 func WithResponseMessageCacheMaxEntries(maxEntries uint32) ResponseMessageCacheMaxEntriesOpt {

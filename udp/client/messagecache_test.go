@@ -47,6 +47,13 @@ func setEntryExpiration(m *messageCache, key string, expires time.Time) {
 	m.entries[key].expires = expires
 }
 
+// evicted reports whether the response to key was evicted and its tombstone
+// is live.
+func (m *messageCache) evicted(key string, now time.Time) bool {
+	state := m.responseState(key, now)
+	return state == responseEvicted || state == responseEvictedEmptyAck
+}
+
 // checkQueue checks that the queue holds every entry once, in expiration order.
 func (m *messageCache) checkQueue() error {
 	m.mu.Lock()
@@ -184,10 +191,10 @@ func TestMessageIDTombstonesNeverOutliveResponse(t *testing.T) {
 		for _, remaining := range []time.Duration{0, time.Second, tombstonePeriod, ExchangeLifetime / 2, ExchangeLifetime} {
 			expires := now.Add(remaining)
 			mid := uint16(remaining / time.Second)
-			tombstones.add(mid, expires, now)
-			require.False(t, tombstones.contains(mid, expires), "offset %v remaining %v", offset, remaining)
+			tombstones.add(mid, expires, now, false)
+			require.Equal(t, responseUnknown, tombstones.state(mid, expires), "offset %v remaining %v", offset, remaining)
 			if remaining > tombstonePeriod {
-				require.True(t, tombstones.contains(mid, expires.Add(-tombstonePeriod)), "offset %v remaining %v", offset, remaining)
+				require.NotEqual(t, responseUnknown, tombstones.state(mid, expires.Add(-tombstonePeriod)), "offset %v remaining %v", offset, remaining)
 			}
 		}
 	}
@@ -350,4 +357,152 @@ func testConnDuplicateAfterEviction(t *testing.T, typ message.Type, maxEntries u
 	answer := session.writtenAt(2)
 	require.Equal(t, codes.Changed, answer.Code(), "the duplicate was not answered from the cache")
 	require.Equal(t, message.Token{1}, answer.Token())
+}
+
+// A confirmable duplicate whose evicted response was an Empty ACK gets an
+// Empty ACK again, without reaching the handler; a duplicate whose evicted
+// response was piggybacked is ignored.
+func TestConnDuplicateAfterEmptyAckEvictionAcknowledged(t *testing.T) {
+	handled := make(chan int32, 8)
+	cfg := DefaultConfig
+	cfg.Errors = func(error) {}
+	cfg.ResponseMessageCacheMaxEntries = 1
+	cfg.Handler = func(w *responsewriter.ResponseWriter[*Conn], r *pool.Message) {
+		handled <- r.MessageID()
+		if r.MessageID() != 1 {
+			assert.NoError(t, w.SetResponse(codes.Changed, message.TextPlain, nil))
+		}
+	}
+	session := newRecordingSession()
+	defer func() { require.NoError(t, session.Close()) }()
+	cc := NewConnWithOpts(session, &cfg)
+	defer func() { require.NoError(t, cc.Close()) }()
+	receive := func() int32 {
+		select {
+		case mid := <-handled:
+			return mid
+		case <-time.After(time.Second):
+			require.FailNow(t, "no message was handled")
+			return 0
+		}
+	}
+
+	// Message 1 is answered with an Empty ACK, message 2 with a piggybacked
+	// response that evicts it.
+	require.NoError(t, cc.Process(nil, marshalPOST(t, message.Confirmable, 1)))
+	require.Equal(t, int32(1), receive())
+	require.NoError(t, cc.Process(nil, marshalPOST(t, message.Confirmable, 2)))
+	require.Equal(t, int32(2), receive())
+	waitForNoPendingMessages(t, cc)
+	require.Equal(t, 2, session.writtenCount())
+	require.Equal(t, codes.Empty, session.writtenAt(0).Code())
+
+	// Message 3 evicts the response to message 2.
+	require.NoError(t, cc.Process(nil, marshalPOST(t, message.Confirmable, 3)))
+	require.Equal(t, int32(3), receive())
+	require.NoError(t, cc.Process(nil, marshalPOST(t, message.Confirmable, 1)))
+	require.NoError(t, cc.Process(nil, marshalPOST(t, message.Confirmable, 2)))
+	require.NoError(t, cc.Process(nil, marshalPOST(t, message.NonConfirmable, 4)))
+	require.Equal(t, int32(4), receive(), "a duplicate was processed again")
+	waitForNoPendingMessages(t, cc)
+	require.Equal(t, 5, session.writtenCount(), "only the duplicate of message 1 is answered")
+	ack := session.writtenAt(3)
+	require.Equal(t, codes.Empty, ack.Code())
+	require.Equal(t, message.Acknowledgement, ack.Type())
+	require.Equal(t, int32(1), ack.MessageID())
+}
+
+// The decision that a message is a duplicate is taken when it is received: a
+// duplicate queued behind a slow handler is not processed again, even if its
+// tombstone ends before it is dispatched.
+func TestConnEvictedDuplicateDecidedAtAdmission(t *testing.T) {
+	handled := make(chan int32, 8)
+	release := make(chan struct{})
+	cfg := DefaultConfig
+	cfg.Errors = func(error) {}
+	cfg.ResponseMessageCacheMaxEntries = 1
+	cfg.Handler = func(w *responsewriter.ResponseWriter[*Conn], r *pool.Message) {
+		handled <- r.MessageID()
+		if r.MessageID() == 10 {
+			<-release
+		}
+		assert.NoError(t, w.SetResponse(codes.Changed, message.TextPlain, nil))
+	}
+	session := newRecordingSession()
+	defer func() { require.NoError(t, session.Close()) }()
+	cc := NewConnWithOpts(session, &cfg)
+	defer func() { require.NoError(t, cc.Close()) }()
+	receive := func() int32 {
+		select {
+		case mid := <-handled:
+			return mid
+		case <-time.After(time.Second):
+			require.FailNow(t, "no message was handled")
+			return 0
+		}
+	}
+	require.NoError(t, cc.Process(nil, marshalPOST(t, message.Confirmable, 1)))
+	require.Equal(t, int32(1), receive())
+	require.NoError(t, cc.Process(nil, marshalPOST(t, message.Confirmable, 2)))
+	require.Equal(t, int32(2), receive())
+	waitForNoPendingMessages(t, cc)
+
+	// Message 10 holds the reader while the duplicate of 1 is queued.
+	require.NoError(t, cc.Process(nil, marshalPOST(t, message.Confirmable, 10)))
+	require.Equal(t, int32(10), receive())
+	require.NoError(t, cc.Process(nil, marshalPOST(t, message.Confirmable, 1)))
+	// The tombstone of message 1 ends before the duplicate is dispatched.
+	cache, ok := cc.responseMsgCache.(*messageCache)
+	require.True(t, ok)
+	cache.CheckExpirations(time.Now().Add(2 * ExchangeLifetime))
+	require.False(t, cache.evicted("1", time.Now()))
+	close(release)
+	require.NoError(t, cc.Process(nil, marshalPOST(t, message.NonConfirmable, 3)))
+	require.Equal(t, int32(3), receive(), "the queued duplicate was processed again")
+}
+
+// A response expires ExchangeLifetime after its request was received, not
+// after it was handled, and the queue stays in expiration order.
+func TestMessageCacheAnchorsExpirationAtReceipt(t *testing.T) {
+	session := newRecordingSession()
+	defer func() { require.NoError(t, session.Close()) }()
+	cfg := DefaultConfig
+	cc := NewConnWithOpts(session, &cfg)
+	cache, ok := cc.responseMsgCache.(*messageCache)
+	require.True(t, ok)
+	resp := pool.NewMessage(context.Background())
+	resp.SetType(message.Acknowledgement)
+	resp.SetCode(codes.Changed)
+	resp.SetMessageID(1)
+
+	require.NoError(t, cc.addResponseToCache(1, resp))
+	receivedAt := time.Now().Add(-100 * time.Second)
+	_, err := cc.addPendingMessage(2, 1, receivedAt)
+	require.NoError(t, err)
+	require.NoError(t, cc.addResponseToCache(2, resp))
+	require.Equal(t, receivedAt.Add(ExchangeLifetime), entryExpiration(cache, "2"))
+	require.NoError(t, cache.checkQueue())
+	cache.mu.Lock()
+	front := cache.front.key
+	cache.mu.Unlock()
+	require.Equal(t, "2", front, "the response to the earlier request expires first")
+
+	// A request handled for longer than the exchange lifetime is not cached.
+	require.NoError(t, cache.storeReceived("3", resp, time.Now().Add(-ExchangeLifetime-time.Second)))
+	require.Equal(t, responseUnknown, cache.responseState("3", time.Now()))
+}
+
+func TestMessageCacheRemembersEvictedEmptyAck(t *testing.T) {
+	m := newMessageCacheWithLimit(1)
+	ack := pool.NewMessage(context.Background())
+	ack.SetType(message.Acknowledgement)
+	ack.SetCode(codes.Empty)
+	ack.SetMessageID(1)
+	require.NoError(t, m.Store("1", ack))
+	storeResponse(t, m, "2", codes.Content)
+	storeResponse(t, m, "3", codes.Content)
+	require.Equal(t, responseEvictedEmptyAck, m.responseState("1", time.Now()))
+	require.Equal(t, responseEvicted, m.responseState("2", time.Now()))
+	require.Equal(t, responseCached, m.responseState("3", time.Now()))
+	require.Equal(t, responseUnknown, m.responseState("4", time.Now()))
 }

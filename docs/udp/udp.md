@@ -87,8 +87,11 @@ cannot deterministically select the initial MID.
 
 Each UDP/DTLS connection keeps the response to every confirmable and
 non-confirmable message it received for `client.ExchangeLifetime` (247
-seconds), so that a duplicate of the message is answered with the same
-response instead of being processed again (RFC 7252 §4.5).
+seconds) after the message was received, so that a duplicate of the message
+is answered with the same response instead of being processed again
+(RFC 7252 §4.5). Whether a message is a duplicate is decided when it is
+received, so a duplicate that waits behind a slow handler is still not
+processed again.
 
 The cache holds at most 1024 responses per connection by default. Configure
 the limit for UDP and DTLS clients and servers with
@@ -108,32 +111,41 @@ lifetime.
 
 When the cache is full, it evicts the oldest response, the one that expires
 first; expired responses are always removed before a live one is evicted. An
-evicted response cannot be sent again, but its message ID is remembered, so a
-late duplicate is ignored, with no reply, rather than processed again. It is
-not answered with an empty Acknowledgement either: the lost response may have
-been piggybacked, and an empty Acknowledgement would make the peer wait for a
-separate response that never comes. A confirmable request whose response was
-evicted therefore never executes twice, but a peer that lost the response and
-retransmits gets no answer and times out. The cache fills at about 4 requests
-per second from one peer (1024 / 247 s) and evicts responses the peer may
-still retransmit at about 11 requests per second (1024 / MAX_TRANSMIT_WAIT of
-93 s); Block1 and Q-Block1 uploads cache one response per block. Raise the
-limit for peers with a higher sustained request rate.
+evicted response cannot be sent again, but its message ID is remembered for
+most of the response's remaining lifetime (see below). While it is
+remembered, a late duplicate is not processed again: a confirmable duplicate
+whose evicted response was an Empty Acknowledgement gets an Empty
+Acknowledgement again, and any other duplicate is ignored, with no reply. A
+piggybacked response is not replaced by an Empty Acknowledgement, which would
+make the peer wait for a separate response that never comes; a peer that
+lost such a response and retransmits gets no answer and times out. Once the
+message ID is no longer remembered, a duplicate is processed as a new
+message. The cache fills at about 4 requests per second from one peer
+(1024 / 247 s) and evicts responses the peer may still retransmit at about
+11 requests per second (1024 / MAX_TRANSMIT_WAIT of 93 s); Block1 and
+Q-Block1 uploads cache one response per block. Raise the limit for peers
+with a higher sustained request rate.
 
-The remembered message IDs take up to 32 KiB per connection, allocated when
+The remembered message IDs take up to 72 KiB per connection, allocated when
 the first response is evicted and freed once they all have expired. A message
-ID is remembered with a granularity of a quarter of the exchange lifetime: it
-is forgotten up to about 62 seconds before its response would have expired,
+ID is remembered with a granularity of an eighth of the exchange lifetime: it
+is forgotten up to about 31 seconds before its response would have expired,
 never after, so a message that reuses the ID after the exchange lifetime
 (RFC 7252 §4.4) is always processed. A duplicate stays recognised for at
-least 185 seconds after the response was cached, more than MAX_TRANSMIT_WAIT
-(93 seconds), the longest a peer retransmits a request.
+least 216 seconds after its original was received, more than
+MAX_TRANSMIT_WAIT (93 seconds), the longest a peer retransmits a request.
+
+`client.ExchangeLifetime`, and so all duplicate detection, assumes the default
+transmission parameters (RFC 7252 §4.8.2) on both sides. It is not
+configurable: a peer that retransmits for longer, with a larger ACK_TIMEOUT,
+ACK_RANDOM_FACTOR or MAX_RETRANSMIT, can have a late retransmission
+processed again once its message ID is no longer remembered.
 
 The limit counts responses, not bytes. A response is cached as it is sent, so
 the worst case is the limit times the largest response the handlers send. A
 UDP datagram carries at most about 64 KiB, so with the default limit that is
-at most 1024 × 64 KiB = 64 MiB per connection. With blockwise transfer, each response
-holds at most one block, about 1 KiB plus options, so the default limit takes
+at most 1024 × 64 KiB = 64 MiB per connection. With blockwise transfer, each
+response holds at most one block, about 1 KiB plus options, so the default limit takes
 about 1 MiB. This per-connection limit does not impose a process-wide memory
 budget: multiply it by the connection limit.
 

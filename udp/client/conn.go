@@ -461,10 +461,15 @@ func WithRequestMonitor(requestMonitor RequestMonitorFunc) Option {
 // The default response message cache stores responses with an expiration of
 // 247 seconds, which is EXCHANGE_LIFETIME when using default CoAP transmission
 // parameters, and holds at most Config.ResponseMessageCacheMaxEntries of them.
-// When it drops a response before it expires, it remembers the message ID, so
-// that a duplicate is still ignored instead of processed again. A cache set by
-// this option replaces the default cache: it must bound its own memory, and a
-// duplicate whose response it no longer holds is processed as a new message.
+// When it evicts a response before it expires, it remembers the message ID
+// for most of the remaining lifetime, so that a duplicate is still ignored
+// instead of processed again. A cache set by this option replaces the default
+// cache and must bound its own memory. With it, a duplicate that arrives while
+// the original is still being processed is ignored unless the cache already
+// holds its response, and a duplicate admitted for its cached response is
+// ignored if the cache drops the response before the duplicate is dispatched.
+// Any other message whose response the cache does not hold is processed as a
+// new message.
 // https://datatracker.ietf.org/doc/html/rfc7252#section-4.8.2
 func WithResponseMessageCache(cache MessageCache) Option {
 	return func(opts *ConnOptions) {
@@ -658,10 +663,12 @@ func (cc *Conn) ProcessReceivedMessage(req *pool.Message) {
 	mid, sequence := req.MessageID(), req.Sequence()
 	defer cc.deletePendingMessage(mid, sequence)
 	handler := cc.handleReq
-	if takeCachedDuplicateMark(req) {
+	if mark, ok := takeDuplicateMark(req); ok {
 		// Decided, and the mark removed, before the processor runs: it may
 		// replace the context of req or derive other contexts from it.
-		handler = cc.handleCachedDuplicate
+		handler = func(w *responsewriter.ResponseWriter[*Conn], r *pool.Message) {
+			cc.handleRequest(w, r, mark)
+		}
 	}
 	cc.processReceivedMessage(req, cc, handler)
 }
@@ -1195,22 +1202,16 @@ func (cc *Conn) writeMessageAsyncWithCleanup(req *pool.Message, midCleanup func(
 	}()
 	req.UpsertType(message.Confirmable)
 	cc.upsertMessageID(req)
-	forgetQNotification, err := cc.rememberQNotification(req)
+	midCleanup, forgetUnsentQNotification, err := cc.rememberAsyncQNotification(req, midCleanup)
 	if err != nil {
 		return err
 	}
 	sent := false
-	if req.Type() == message.Confirmable {
-		// The record of a confirmable notification lives as long as its
-		// exchange; midCleanup runs when the exchange ends or is not started.
-		midCleanup = joinCleanup(midCleanup, forgetQNotification)
-	} else {
-		defer func() {
-			if !sent {
-				forgetQNotification()
-			}
-		}()
-	}
+	defer func() {
+		if !sent {
+			forgetUnsentQNotification()
+		}
+	}()
 	wireReq, releaseWireReq, err := cc.protectOutgoingRequest(req)
 	if err != nil {
 		return &client.RequestNotSentError{Err: err}
@@ -1238,6 +1239,24 @@ func (cc *Conn) writeMessageAsyncWithCleanup(req *pool.Message, midCleanup func(
 	firstWriteEnded()
 	sent = true
 	return nil
+}
+
+// rememberAsyncQNotification remembers req if it is a Q-Block notification.
+// The record of a confirmable notification lives as long as its exchange, so
+// it is joined to midCleanup, which runs when the exchange ends or is not
+// started. The record of a non-confirmable one is forgotten by the returned
+// function if req is not sent.
+func (cc *Conn) rememberAsyncQNotification(req *pool.Message, midCleanup func()) (func(), func(), error) {
+	forgetQNotification, err := cc.rememberQNotification(req)
+	if err != nil {
+		return midCleanup, nil, err
+	}
+	if req.Type() == message.Confirmable {
+		return joinCleanup(midCleanup, forgetQNotification), func() {
+			// forgotten by midCleanup
+		}, nil
+	}
+	return midCleanup, forgetQNotification, nil
 }
 
 // joinCleanup returns a function that calls first, if any, and then second.
@@ -1888,9 +1907,27 @@ func (cc *Conn) getResponseFromCache(mid int32, resp *pool.Message) (bool, error
 	return cc.responseMsgCache.Load(strconv.Itoa(int(mid)), resp)
 }
 
-// addResponseToCache adds a message to the response message cache under the request's message ID.
+// addResponseToCache adds a message to the response message cache under the
+// request's message ID. The default cache keeps it for ExchangeLifetime after
+// the request was received, not after it was handled.
 func (cc *Conn) addResponseToCache(reqMessageID int32, resp *pool.Message) error {
-	return cc.responseMsgCache.Store(strconv.Itoa(int(reqMessageID)), resp)
+	key := strconv.Itoa(int(reqMessageID))
+	if tracker, ok := cc.responseMsgCache.(responseTracker); ok {
+		return tracker.storeReceived(key, resp, cc.pendingReceivedAt(reqMessageID, time.Now()))
+	}
+	return cc.responseMsgCache.Store(key, resp)
+}
+
+// pendingReceivedAt returns when the message mid still being processed was
+// received, or zero if it is not tracked.
+func (cc *Conn) pendingReceivedAt(mid int32, now time.Time) time.Time {
+	cc.pendingMessagesMutex.Lock()
+	defer cc.pendingMessagesMutex.Unlock()
+	pending, ok := cc.pendingMessages[mid]
+	if !ok || !now.Before(pending.expires) {
+		return time.Time{}
+	}
+	return pending.expires.Add(-ExchangeLifetime)
 }
 
 // hasCachedResponse reports whether the response cache holds a response to the
@@ -1906,37 +1943,62 @@ func (cc *Conn) hasCachedResponse(mid int32) bool {
 	return ok && err == nil
 }
 
-// isEvictedDuplicate reports whether req is a confirmable or non-confirmable
-// message whose response the default cache evicted before it expired, so that
-// req is a duplicate of an already processed message (RFC 7252 §4.5).
-func (cc *Conn) isEvictedDuplicate(req *pool.Message) bool {
-	if req.Type() != message.Confirmable && req.Type() != message.NonConfirmable {
-		return false
-	}
-	tracker, ok := cc.responseMsgCache.(evictionTracker)
-	return ok && tracker.evicted(strconv.Itoa(int(req.MessageID())), time.Now())
-}
-
-// cachedDuplicateKey marks a duplicate that was admitted only to be answered
-// from the response cache: the context of the request carries, under this
-// key, the context it had before. ProcessReceivedMessage takes the mark off
-// before the processor runs, so no context that a processor sees or derives
-// carries it.
-type cachedDuplicateKey struct{}
-
-func markCachedDuplicate(req *pool.Message) {
-	ctx := req.Context()
-	req.SetContext(context.WithValue(ctx, cachedDuplicateKey{}, ctx))
-}
-
-// takeCachedDuplicateMark reports whether req was marked by
-// markCachedDuplicate and gives it back the context it had before.
-func takeCachedDuplicateMark(req *pool.Message) bool {
-	unmarked, ok := req.Context().Value(cachedDuplicateKey{}).(context.Context)
-	if ok {
-		req.SetContext(unmarked)
-	}
+// tracksResponses reports whether the response cache is the default one.
+func (cc *Conn) tracksResponses() bool {
+	_, ok := cc.responseMsgCache.(responseTracker)
 	return ok
+}
+
+// responseStateOf reports what the default response cache knows of a
+// response to the peer's message mid; a custom cache reports
+// responseUnknown.
+func (cc *Conn) responseStateOf(mid int32, now time.Time) responseState {
+	tracker, ok := cc.responseMsgCache.(responseTracker)
+	if !ok {
+		return responseUnknown
+	}
+	return tracker.responseState(strconv.Itoa(int(mid)), now)
+}
+
+// duplicateMark is the decision, taken when a message is received, that it
+// is a duplicate of a message already processed or being processed: it is
+// only answered from the response cache, or with an Empty ACK if that was
+// the evicted response, and never processed again (RFC 7252 §4.5).
+type duplicateMark struct {
+	// duplicate is set for a message marked as a duplicate.
+	duplicate bool
+	// emptyAck is set if its evicted response was an Empty ACK.
+	emptyAck bool
+}
+
+// duplicateMarkKey marks a duplicate: the context of the request carries,
+// under this key, a duplicateMarkValue with the context it had before.
+// ProcessReceivedMessage takes the mark off before the processor runs, so no
+// context that a processor sees or derives carries it.
+type duplicateMarkKey struct{}
+
+type duplicateMarkValue struct {
+	ctx  context.Context
+	mark duplicateMark
+}
+
+func markDuplicate(req *pool.Message, emptyAck bool) {
+	ctx := req.Context()
+	req.SetContext(context.WithValue(ctx, duplicateMarkKey{}, duplicateMarkValue{
+		ctx:  ctx,
+		mark: duplicateMark{duplicate: true, emptyAck: emptyAck},
+	}))
+}
+
+// takeDuplicateMark returns the mark set by markDuplicate, if any, and gives
+// req back the context it had before.
+func takeDuplicateMark(req *pool.Message) (duplicateMark, bool) {
+	value, ok := req.Context().Value(duplicateMarkKey{}).(duplicateMarkValue)
+	if !ok {
+		return duplicateMark{}, false
+	}
+	req.SetContext(value.ctx)
+	return value.mark, true
 }
 
 func (cc *Conn) checkResponseCache(req *pool.Message, w *responsewriter.ResponseWriter[*Conn]) (bool, error) {
@@ -2233,17 +2295,32 @@ func isQNonResponse(reqType message.Type, qResponse bool, response *pool.Message
 }
 
 func (cc *Conn) handleReq(w *responsewriter.ResponseWriter[*Conn], req *pool.Message) {
-	cc.handleRequest(w, req, false)
+	cc.handleRequest(w, req, duplicateMark{})
 }
 
-// handleCachedDuplicate answers a duplicate that was admitted for its cached
-// response (see enqueueIncomingRequest) from the response cache only; it never
-// calls the request handler.
-func (cc *Conn) handleCachedDuplicate(w *responsewriter.ResponseWriter[*Conn], req *pool.Message) {
-	cc.handleRequest(w, req, true)
+// handleUncachedDuplicate handles req, whose response is not cached, if it is
+// a duplicate: marked as one when received (see enqueueIncomingRequest), or
+// one whose response was evicted since. The original was processed, so the
+// duplicate is not processed again (RFC 7252 §4.5). A confirmable duplicate
+// whose evicted response was an Empty ACK gets an Empty ACK again. Any other
+// duplicate is ignored: its response may have been piggybacked, and an Empty
+// ACK would make the peer wait for a separate response that never comes,
+// instead of its retransmissions timing out.
+func (cc *Conn) handleUncachedDuplicate(w *responsewriter.ResponseWriter[*Conn], req *pool.Message, mark duplicateMark) bool {
+	if req.Type() != message.Confirmable && req.Type() != message.NonConfirmable {
+		return mark.duplicate
+	}
+	state := cc.responseStateOf(req.MessageID(), time.Now())
+	if !mark.duplicate && state != responseEvicted && state != responseEvictedEmptyAck {
+		return false
+	}
+	if req.Type() == message.Confirmable && (mark.emptyAck || state == responseEvictedEmptyAck) {
+		setEmptyAcknowledgement(req.MessageID(), w)
+	}
+	return true
 }
 
-func (cc *Conn) handleRequest(w *responsewriter.ResponseWriter[*Conn], req *pool.Message, cachedDuplicate bool) {
+func (cc *Conn) handleRequest(w *responsewriter.ResponseWriter[*Conn], req *pool.Message, mark duplicateMark) {
 	defer cc.inactivityMonitor.Notify()
 	reqMid := req.MessageID()
 	// The flag stays set: deregistration.IsLateNotification reads it while
@@ -2264,13 +2341,7 @@ func (cc *Conn) handleRequest(w *responsewriter.ResponseWriter[*Conn], req *pool
 	}
 
 	w.Message().SetModified(false)
-	if cachedDuplicate || cc.isEvictedDuplicate(req) {
-		// The cache no longer holds the response this duplicate was admitted
-		// for, or it evicted the response before it expired. The original was
-		// processed, so ignore this copy (RFC 7252 §4.5). It is not answered
-		// with an empty ACK either: the response may have been piggybacked,
-		// and an empty ACK would make the peer wait for a separate response
-		// that never comes, instead of its retransmissions timing out.
+	if cc.handleUncachedDuplicate(w, req, mark) {
 		return
 	}
 	reqCode := req.Code()
@@ -2809,20 +2880,34 @@ func (cc *Conn) enqueueIncomingRequest(req *pool.Message, nonBlocking bool) erro
 			cc.errors(err)
 			return nil
 		}
-		// A duplicate of a message still being processed is ignored, unless its
-		// response is already cached: then it is answered from the cache, as a
-		// peer that got the response may repeat the request before processing
-		// of the original returned (RFC 7252 §4.5). It is never processed
-		// again, also when the cache drops the response before it is dispatched.
-		if duplicate {
-			if !cc.hasCachedResponse(req.MessageID()) {
-				cc.ReleaseMessage(req)
-				return nil
-			}
-			markCachedDuplicate(req)
+		if !cc.admitDuplicate(req, duplicate) {
+			cc.ReleaseMessage(req)
+			return nil
 		}
 	}
 	return cc.pushReceivedMessage(req, nonBlocking)
+}
+
+// admitDuplicate decides, when req is received, whether it is a duplicate
+// (RFC 7252 §4.5), and reports whether to queue it. A duplicate is marked, so
+// that it is never processed again, however long it waits in the queue.
+//
+// A duplicate of a message still being processed (pending) is ignored, unless
+// its response is already cached: then it is answered from the cache, as a
+// peer that got the response may repeat the request before processing of the
+// original returned. With the default cache, a message whose response is
+// cached, or was evicted and its tombstone is live, is a duplicate too.
+func (cc *Conn) admitDuplicate(req *pool.Message, pending bool) bool {
+	state := cc.responseStateOf(req.MessageID(), time.Now())
+	if state == responseUnknown && pending && !cc.tracksResponses() && cc.hasCachedResponse(req.MessageID()) {
+		// A custom cache tells only by a lookup.
+		state = responseCached
+	}
+	if state != responseUnknown {
+		markDuplicate(req, state == responseEvictedEmptyAck)
+		return true
+	}
+	return !pending
 }
 
 // pushReceivedMessage queues req for the handlers. Without blocking, it

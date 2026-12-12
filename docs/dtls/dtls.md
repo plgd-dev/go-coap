@@ -153,8 +153,8 @@ generally harmless.
 Completed responses retained for duplicate requests are bounded to 1024 entries
 per DTLS connection by default. Use
 `options.WithResponseMessageCacheMaxEntries` to configure the limit; zero
-selects the default limit. A duplicate whose response was evicted is ignored,
-not processed again. See the
+selects the default limit. A duplicate whose response was evicted is not
+processed again while its message ID is remembered. See the
 [UDP guide](../udp/udp.md#duplicate-response-cache) for details.
 
 See the [Q-Blockwise](../qblockwise/qblockwise.md) and
