@@ -1057,7 +1057,11 @@ func newGroupMembership(ifi *net.Interface, group net.Addr) groupMembership {
 
 // HasJoinedGroups reports whether c has joined a multicast group by JoinGroup
 // that it has not left. It counts only JoinGroup and LeaveGroup called on c,
-// not groups joined through NetConn or another wrapper of the socket.
+// not groups joined through NetConn or another wrapper of the socket. A
+// membership is counted by the group and the index of ifi (0 for a nil ifi),
+// so a group joined by JoinGroup(nil, g) keeps counting until
+// LeaveGroup(nil, g), even after LeaveGroup(ifi, g) with the interface the
+// system chose has left it.
 func (c *UDPConn) HasJoinedGroups() bool {
 	return c.joinedGroups.Load() > 0
 }

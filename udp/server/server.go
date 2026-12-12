@@ -1190,7 +1190,7 @@ func (s *Server) admitNewConnLocked(raddr *net.UDPAddr, endpoint string, now tim
 	if midErr := s.endpointMessageIDAdmissionErr(getEndpointKey(raddr), time.Now()); midErr != nil {
 		return nil, midErr
 	}
-	evicted := s.evictIdleConnLocked(now)
+	evicted := s.evictIdleConnLocked(now, endpoint)
 	if evicted == nil {
 		return nil, ErrMaxConnectionsReached
 	}
@@ -1510,8 +1510,11 @@ func (s *Server) localUseGrace(minIdle time.Duration) time.Duration {
 // its place, so it is the first candidate once that protection ends.
 //
 // It evicts nothing while the closing connections are at their server-wide
-// limit, which the evicted one would exceed. Caller holds connsMutex.
-func (s *Server) evictIdleConnLocked(now time.Time) *connCloser {
+// limit, which the evicted one would exceed. It passes over, without moving
+// it, a connection of the new peer itself (endpoint) whose close would leave
+// the peer as many closing connections as closingAdmissionErr refuses it a
+// new one at. Caller holds connsMutex.
+func (s *Server) evictIdleConnLocked(now time.Time, endpoint string) *connCloser {
 	minIdle := s.cfg.EvictIdleConnectionsAfter
 	if minIdle <= 0 || s.closingAtLimitLocked() {
 		return nil
@@ -1529,6 +1532,10 @@ func (s *Server) evictIdleConnLocked(now time.Time) *connCloser {
 		}
 		if now.Sub(c.lastReceived) < minIdle {
 			return nil
+		}
+		if c.endpoint == endpoint && s.closingPeers[endpoint]+1 >= s.maxClosingConnsPerPeer {
+			e = prev
+			continue
 		}
 		if s.evictableLocked(c, now, minIdle, grace) {
 			c.startLocked()

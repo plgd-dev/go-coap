@@ -663,3 +663,58 @@ func TestSessionCountsWritesWaitingForTheSocket(t *testing.T) {
 		})
 	}
 }
+
+// A peer does not get a new connection by evicting another connection of its
+// own, such as one keyed by another local address, if that close would leave
+// it as many closing connections as MaxPerPeer refuses a new one at.
+func TestServerDoesNotEvictConnectionOfTheNewPeer(t *testing.T) {
+	for _, tt := range []struct {
+		maxPerPeer int
+		evicts     bool
+	}{
+		{maxPerPeer: 1, evicts: false},
+		{maxPerPeer: 2, evicts: true},
+	} {
+		t.Run(fmt.Sprintf("MaxPerPeer=%d", tt.maxPerPeer), func(t *testing.T) {
+			const idle = time.Minute
+			s := New(maxConnectionsOption(1), evictIdleConnectionsOption(idle), configOption(func(cfg *Config) {
+				cfg.ClosingConnectionsLimit.MaxPerPeer = tt.maxPerPeer
+			}))
+			t.Cleanup(s.Stop)
+			listener, local := newEvictionListener(t)
+			clock := useTestClock(s)
+			otherLocal := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 2), Port: local.Port}
+			peer := testPeerAddr(2)
+			endpoint := getEndpointKey(peer)
+
+			first, created, err := s.getConn(listener, peer, local)
+			require.NoError(t, err)
+			require.True(t, created)
+			clock.Advance(2 * idle)
+
+			second, created, err := s.getConn(listener, peer, otherLocal)
+			if !tt.evicts {
+				require.ErrorIs(t, err, ErrMaxConnectionsReached)
+				select {
+				case <-first.Done():
+					t.Fatal("the peer's own connection was evicted")
+				default:
+				}
+				s.connsMutex.Lock()
+				require.Zero(t, s.closingPeers[endpoint])
+				s.connsMutex.Unlock()
+				// Another peer may still evict it.
+				_, created, err = s.getConn(listener, testPeerAddr(3), local)
+				require.NoError(t, err)
+				require.True(t, created)
+				requireClosing(t, first)
+				return
+			}
+			require.NoError(t, err)
+			require.True(t, created)
+			require.NotSame(t, first, second)
+			requireClosing(t, first)
+			require.NoError(t, connInvariantsErr(s, 1))
+		})
+	}
+}

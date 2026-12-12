@@ -54,7 +54,9 @@ at their server-wide limit (`MaxTotal`, see [Closing
 connections](#closing-connections)). A connection is not evicted either if its
 peer would then reach `MaxPerPeer` closing connections and be refused a new
 one; with `MaxPerPeer` 1, only a connection whose peer already has one closing
-is spared. The message ID cache keeps a peer's sequence for a while after its
+is spared, except that a peer never evicts a connection of its own (for
+example one keyed by another local address) to get a new one, as it would then
+be refused anyway. The message ID cache keeps a peer's sequence for a while after its
 connection closes, so with `EndpointMessageIDFailClosed` (the default is
 fail-open) and `MaxEntries` close to the connection limit, a full server
 refuses most new peers before it can evict anything: size the cache well above
