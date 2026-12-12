@@ -56,6 +56,7 @@ type Conn struct {
 	observationHandler              *observation.Handler[*Conn]
 	processReceivedMessage          func(req *pool.Message, cc *Conn, handler HandlerFunc)
 	tokenHandlerContainer           *coapSync.Map[uint64, HandlerFunc]
+	pongHandlerContainer            *coapSync.Map[uint64, HandlerFunc]
 	tokenlessHandler                client.TokenlessHandler[HandlerFunc]
 	blockWise                       *blockwise.BlockWise[*Conn]
 	blockwiseSZX                    blockwise.SZX
@@ -209,6 +210,7 @@ func NewConnWithOpts(connection *coapNet.Conn, cfg *Config, opts ...Option) *Con
 	}
 	cc := Conn{
 		tokenHandlerContainer:           coapSync.NewMap[uint64, HandlerFunc](),
+		pongHandlerContainer:            coapSync.NewMap[uint64, HandlerFunc](),
 		deregistrations:                 deregistration.NewTracker(),
 		blockwiseSZX:                    cfg.BlockwiseSZX,
 		disablePeerTCPSignalMessageCSMs: cfg.DisablePeerTCPSignalMessageCSMs,
@@ -850,7 +852,7 @@ func (cc *Conn) AsyncPing(receivedPong func()) (func(), error) {
 		cc.ReleaseMessage(req)
 	}()
 
-	if _, loaded := cc.tokenHandlerContainer.LoadOrStore(token.Hash(), func(_ *responsewriter.ResponseWriter[*Conn], r *pool.Message) {
+	if _, loaded := cc.pongHandlerContainer.LoadOrStore(token.Hash(), func(_ *responsewriter.ResponseWriter[*Conn], r *pool.Message) {
 		if r.Code() == codes.Pong {
 			receivedPong()
 		}
@@ -858,7 +860,7 @@ func (cc *Conn) AsyncPing(receivedPong func()) (func(), error) {
 		return nil, fmt.Errorf("cannot add token handler: %w", coapErrors.ErrKeyAlreadyExists)
 	}
 	removeTokenHandler := func() {
-		_, _ = cc.tokenHandlerContainer.LoadAndDelete(token.Hash())
+		_, _ = cc.pongHandlerContainer.LoadAndDelete(token.Hash())
 	}
 	err = cc.session.WriteMessage(req)
 	if err != nil {
@@ -1238,7 +1240,10 @@ func (cc *Conn) handleSignals(r *pool.Message) bool {
 		cc.handleTCPSignalReceived(codes.Ping)
 		return true
 	case codes.Pong:
-		if h, ok := cc.tokenHandlerContainer.LoadAndDelete(r.Token().Hash()); ok {
+		// RFC 8323 section 5.4: a Pong answers a Ping, so only a Ping that is
+		// still waiting may consume it. An outstanding request keeps its
+		// response handler.
+		if h, ok := cc.pongHandlerContainer.LoadAndDelete(r.Token().Hash()); ok {
 			cc.processReceivedMessage(r, cc, h)
 		}
 
