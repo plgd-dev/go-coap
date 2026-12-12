@@ -2,6 +2,7 @@ package blockwise
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"net"
 	"testing"
@@ -10,6 +11,7 @@ import (
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
+	coapNet "github.com/plgd-dev/go-coap/v3/net"
 	"github.com/plgd-dev/go-coap/v3/net/oscore"
 	"github.com/plgd-dev/go-coap/v3/net/responsewriter"
 	"github.com/stretchr/testify/assert"
@@ -30,6 +32,8 @@ type block1Receiver struct {
 	deliveredTagged []bool
 	protected       []bool
 	identities      []oscore.RequestInfo
+	contexts        []context.Context
+	controlMessages []*coapNet.ControlMessage
 }
 
 func newBlock1Receiver(t *testing.T, expiration time.Duration) *block1Receiver {
@@ -81,25 +85,46 @@ func (b *block1Receiver) sendPayloadWithPath(num int64, more bool, payload []byt
 }
 
 func (b *block1Receiver) sendPayloadWithPathAndOSCORE(num int64, more bool, payload []byte, path string, protected bool, size1 ...uint32) block1Response {
-	req := b.cc.AcquireMessage(b.t.Context())
+	return b.sendPayloadWithMetadata(b.t.Context(), block1Request{
+		num: num, more: more, payload: payload, path: path, protected: protected, size1: size1,
+	}, nil)
+}
+
+// block1Request describes a single Block1 request sent by sendPayloadWithMetadata.
+type block1Request struct {
+	num       int64
+	more      bool
+	payload   []byte
+	path      string
+	protected bool
+	size1     []uint32
+}
+
+func (b *block1Receiver) sendPayloadWithMetadata(
+	ctx context.Context,
+	blockReq block1Request,
+	controlMessage *coapNet.ControlMessage,
+) block1Response {
+	req := b.cc.AcquireMessage(ctx)
 	defer b.cc.ReleaseMessage(req)
 	req.SetCode(codes.PUT)
 	req.SetToken(b.token)
 	b.setRequestTag(req)
 	req.SetType(message.Confirmable)
-	if protected {
+	req.SetControlMessage(controlMessage)
+	if blockReq.protected {
 		req.SetOptionBytes(message.OSCORE, []byte{0})
 	}
-	if path != "" {
-		require.NoError(b.t, req.SetPath(path))
+	if blockReq.path != "" {
+		require.NoError(b.t, req.SetPath(blockReq.path))
 	}
-	block, err := EncodeBlockOption(SZX1024, num, more)
+	block, err := EncodeBlockOption(SZX1024, blockReq.num, blockReq.more)
 	require.NoError(b.t, err)
 	req.SetOptionUint32(message.Block1, block)
-	for _, v := range size1 {
+	for _, v := range blockReq.size1 {
 		req.SetOptionUint32(message.Size1, v)
 	}
-	req.SetBody(bytes.NewReader(payload))
+	req.SetBody(bytes.NewReader(blockReq.payload))
 
 	w := responsewriter.New(b.cc.AcquireMessage(b.t.Context()), b.cc)
 	defer func() { b.cc.ReleaseMessage(w.Message()) }()
@@ -108,6 +133,8 @@ func (b *block1Receiver) sendPayloadWithPathAndOSCORE(num int64, more bool, payl
 		require.NoError(b.t, errR)
 		b.delivered = append(b.delivered, body)
 		b.deliveredTagged = append(b.deliveredTagged, r.HasOption(message.RequestTag))
+		b.contexts = append(b.contexts, r.Context())
+		b.controlMessages = append(b.controlMessages, r.ControlMessage())
 		require.NoError(b.t, w.SetResponse(codes.Changed, message.TextPlain, nil))
 	})
 	respSize1, _ := w.Message().GetOptionUint32(message.Size1)
@@ -1096,6 +1123,31 @@ func (b *block1Receiver) post(token message.Token, block1, block2 *uint32, paylo
 		resp.payload = body
 	}
 	return resp
+}
+
+// TestBlockWiseReceiveBlock1UsesFinalRequestMetadata checks that the handler of
+// a reassembled Block1 request sees the context and control message of the
+// block that completed the transfer, not those of the first block.
+func TestBlockWiseReceiveBlock1UsesFinalRequestMetadata(t *testing.T) {
+	type contextKey struct{}
+	r := newBlock1Receiver(t, time.Minute)
+	firstContext := context.WithValue(context.Background(), contextKey{}, "first")
+	finalContext := context.WithValue(context.Background(), contextKey{}, "final")
+	firstControl := &coapNet.ControlMessage{IfIndex: 1}
+	finalControl := &coapNet.ControlMessage{IfIndex: 2}
+
+	first := r.sendPayloadWithMetadata(
+		firstContext, block1Request{num: 0, more: true, payload: bytes.Repeat([]byte{0}, testBlock1Size)}, firstControl,
+	)
+	require.Equal(t, codes.Continue, first.code)
+	final := r.sendPayloadWithMetadata(
+		finalContext, block1Request{num: 1, more: false, payload: bytes.Repeat([]byte{1}, testBlock1Size)}, finalControl,
+	)
+	require.Equal(t, codes.Changed, final.code)
+	require.Len(t, r.contexts, 1)
+	require.Equal(t, "final", r.contexts[0].Value(contextKey{}))
+	require.Len(t, r.controlMessages, 1)
+	require.Same(t, finalControl, r.controlMessages[0])
 }
 
 // TestBlockWiseReceivePostBlock1ThenBlock2 covers RFC 7959 section 2.7 (combined
