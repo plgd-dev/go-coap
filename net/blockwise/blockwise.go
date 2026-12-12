@@ -854,22 +854,31 @@ func requiresSendingReservation(r *pool.Message) bool {
 	}
 }
 
-// done releases the reserved entry, if any.
 // coversOwnResponse reports whether the reservation covers the transfer of the
 // handler's own response: it holds an entry that no separate response of the
-// handler used.
+// handler took. It is called once the handler returned, and stops covering
+// separate responses first, so none takes the entry afterwards: one written
+// later is limited, and the entry covers one transfer.
 func (reservation *sendingReservation) coversOwnResponse() bool {
-	return reservation.release != nil && (reservation.held == nil || !reservation.held.used.Load())
+	reservation.stopCovering()
+	return reservation.release != nil
 }
 
-func (reservation *sendingReservation) done() {
-	if reservation.untrack != nil {
-		if reservation.untrack() {
-			// The separate response that took it releases it.
-			reservation.release = nil
-		}
-		reservation.untrack = nil
+// stopCovering stops the reservation from covering the separate responses of
+// the handler. When one took it, that response releases it.
+func (reservation *sendingReservation) stopCovering() {
+	if reservation.untrack == nil {
+		return
 	}
+	if reservation.untrack() {
+		reservation.release = nil
+	}
+	reservation.untrack = nil
+}
+
+// done releases the reserved entry, if any.
+func (reservation *sendingReservation) done() {
+	reservation.stopCovering()
 	if reservation.release != nil {
 		reservation.release()
 		reservation.release = nil
@@ -2116,19 +2125,19 @@ func (b *BlockWise[C]) trackWrittenResponseReserving(response *pool.Message, end
 		// The transfers of the observation are dropped when the response is
 		// stored, in the same step, so a continuation finds either them or
 		// the response.
-		registered, reserved, ok := b.forgetFetchObservationOrDrop(observation, exchangeKey)
-		if reserved == nil {
+		registered, reservation, reserved, ok := b.forgetFetchObservationOrDrop(observation, exchangeKey)
+		if reservation == nil {
 			return sendingMatch{}, release, ErrSendingMessagesCacheFull
 		}
 		if ok {
 			registered.endsObservation = true
 			registered.supersedesObservation = true
-			// It has an entry: reserved, or one of its observation, or an
-			// expired one, that it replaces.
-			registered.reserved = exchangeKey != nil
-			return registered, reserved, nil
+			// Without a reservation, it only replaces a transfer under its
+			// keys, or reserves an entry when that one is gone.
+			registered.reserved = reserved
+			return registered, reservation, nil
 		}
-		return sendingMatch{identity: identity}, reserved, nil
+		return sendingMatch{identity: identity}, reservation, nil
 	}
 	// The client retrieves the rest of the notification with Block2
 	// continuations of its FETCH (RFC 7959 section 2.6), which carry no
@@ -2559,16 +2568,16 @@ var afterFetchObservationMiss func()
 // happen in one step under fetchNotificationsMutex, so a registration made
 // meanwhile is neither forgotten nor loses its transfers. When the response
 // takes more than one block, exchangeKey points to the key of its transfer:
-// the registration is then forgotten only once the transfer has an entry, so
-// it is never forgotten for a response that is not sent. Unless the keys of
-// the transfer hold an expired transfer or one of the observation, which it
-// replaces, an entry is reserved; release is nil when none is free.
-// Otherwise the caller calls release once the transfer is stored, or not.
-//
-// The transfer is stored as reserved either way: should the transfer it
-// replaces be removed before, e.g. as it expired, it still takes the entry
-// that one held, so the cache exceeds its limit by at most that entry.
-func (b *BlockWise[C]) forgetFetchObservationOrDrop(observation fetchObservation, exchangeKey *uint64) (match sendingMatch, release func(), ok bool) {
+// the registration is then forgotten only once the transfer has an entry. An
+// entry is reserved, and reserved reports it; when none is free, the
+// registration is forgotten only when the keys of the transfer hold an
+// expired transfer or one of the observation, which it replaces in one step
+// (see storeFetchNotificationOrReserveLocked), and release is nil otherwise.
+// Should the transfer it replaces be removed before, e.g. as it completes or
+// expires, the response then needs an entry that may not be free: it is not
+// sent, after its registration was forgotten. The caller calls release once
+// the transfer is stored, or not.
+func (b *BlockWise[C]) forgetFetchObservationOrDrop(observation fetchObservation, exchangeKey *uint64) (match sendingMatch, release func(), reserved, ok bool) {
 	release = func() {
 		// Nothing is reserved.
 	}
@@ -2580,15 +2589,15 @@ func (b *BlockWise[C]) forgetFetchObservationOrDrop(observation fetchObservation
 	// getMessageExchangeKey) or through the index, so it never selects that
 	// response, and the transfers of the registration stay reachable.
 	if !b.hasFetchObservationState(observation) {
-		return sendingMatch{}, release, false
+		return sendingMatch{}, release, false, false
 	}
 	b.fetchNotificationsMutex.Lock()
-	if registration, registered := b.fetchObservationLocked(observation); registered && exchangeKey != nil &&
-		b.fetchNotificationNeedsNewEntry([2]uint64{*exchangeKey, notificationExchangeKey(*exchangeKey)}, finalResponseProbe(observation, registration), time.Now()) {
-		var reserved bool
-		if release, reserved = b.reserveSendingTransfer(); !reserved {
+	if registration, registered := b.fetchObservationLocked(observation); registered && exchangeKey != nil {
+		if reservation, taken := b.reserveSendingTransfer(); taken {
+			release, reserved = reservation, true
+		} else if b.fetchNotificationNeedsNewEntry([2]uint64{*exchangeKey, notificationExchangeKey(*exchangeKey)}, finalResponseProbe(observation, registration), time.Now()) {
 			b.fetchNotificationsMutex.Unlock()
-			return sendingMatch{}, nil, false
+			return sendingMatch{}, nil, false, false
 		}
 	}
 	match, ok = b.forgetFetchObservationLocked(observation)
@@ -2598,7 +2607,7 @@ func (b *BlockWise[C]) forgetFetchObservationOrDrop(observation fetchObservation
 	}
 	b.fetchNotificationsMutex.Unlock()
 	disableFetchObservationTransfers(dropped)
-	return match, release, ok
+	return match, release, reserved, ok
 }
 
 // notificationExchangeKey returns the key under which a FETCH notification is

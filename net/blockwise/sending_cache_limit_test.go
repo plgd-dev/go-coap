@@ -785,3 +785,133 @@ func TestRefusedNotificationInOneBlockSupersedesTransfersOfItsObservation(t *tes
 	require.True(t, old.Data().superseded.Load())
 	require.Nil(t, bw.sendingMessagesCache.Load(requestKey))
 }
+
+func TestFinalFetchResponseReservesWhenTheTransferItReplacesIsRemoved(t *testing.T) {
+	bw := newLimitedSendingBlockWise(t, 1)
+	remote := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 8), Port: 5683}
+	token := message.Token{0x0c}
+	observation := newFetchObservation(remote.String(), token, blockProtectionIdentity{})
+	bw.rememberFetchObservation(observation, sendingMatch{code: codes.FETCH, endpoint: remote.String()})
+	write := func(observe bool) error {
+		msg := bw.cc.AcquireMessage(t.Context())
+		defer bw.cc.ReleaseMessage(msg)
+		msg.SetCode(codes.Content)
+		msg.SetToken(token)
+		if observe {
+			msg.SetObserve(5)
+		}
+		msg.SetBody(bytes.NewReader(make([]byte, 2*SZX16.Size())))
+		return bw.WriteMessage(msg, SZX16, 1024, remote, func(m *pool.Message) error {
+			bw.cc.ReleaseMessage(m)
+			return nil
+		})
+	}
+	// The transfer of a notification takes the only entry.
+	require.NoError(t, write(true))
+	require.Equal(t, 1, bw.sendingMessagesCache.Length())
+
+	// The final response would replace it, so no entry needs to be free.
+	// Before it is stored, that transfer completes and another transfer takes
+	// the entry it held: the final response is not stored without one.
+	afterFetchNotificationReservation = func() {
+		bw.deleteSendingMessage(token.Hash())
+		fillSendingMessagesCache(t, bw, 7)
+	}
+	t.Cleanup(func() { afterFetchNotificationReservation = nil })
+	require.ErrorIs(t, write(false), ErrSendingMessagesCacheFull)
+	require.Equal(t, 1, bw.sendingMessagesCache.Length())
+	require.Zero(t, bw.sendingReservations.Load())
+}
+
+func TestHandlerReservationCoversNoSeparateResponseOnceTheHandlerReturned(t *testing.T) {
+	bw := newLimitedSendingBlockWise(t, 1)
+	remote := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 9), Port: 5683}
+	token := message.Token{0x0d}
+	reservation := bw.newSendingReservation(remote, token, blockProtectionIdentity{})
+	req := bw.cc.AcquireMessage(t.Context())
+	defer bw.cc.ReleaseMessage(req)
+	req.SetCode(codes.POST)
+	require.True(t, reservation.acquire(req))
+
+	// The handler returned and its own response takes the reservation: a
+	// separate response written by a goroutine of the handler cannot take it
+	// as well.
+	require.True(t, reservation.coversOwnResponse())
+	_, ok := bw.handlerReservations.take(newFetchObservation(remote.String(), token, blockProtectionIdentity{}))
+	require.False(t, ok)
+	reservation.done()
+	require.Zero(t, bw.sendingReservations.Load())
+}
+
+func TestFetchNotificationReplacedUnderItsSecondKeyIsContinuedWithItsToken(t *testing.T) {
+	cc := newTestClient()
+	bw := New(cc, time.Minute, func(error) {}, nil)
+	bw.SetSendingMessagesCacheMaxEntries(2)
+	remote := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5683}
+	token := message.Token{0x0e}
+	tokenKey, err := getExchangeKey(token, remote)
+	require.NoError(t, err)
+	tokenKey = scopeExchangeKeyToIdentity(tokenKey, blockProtectionIdentity{})
+	request := func(setup func(r *pool.Message)) *pool.Message {
+		r := cc.AcquireMessage(t.Context())
+		t.Cleanup(func() { cc.ReleaseMessage(r) })
+		r.SetCode(codes.FETCH)
+		r.SetType(message.Confirmable)
+		r.SetToken(token)
+		require.NoError(t, r.SetPath("/records"))
+		r.SetContentFormat(message.AppJSON)
+		setup(r)
+		return r
+	}
+	handle := func(r *pool.Message) *pool.Message {
+		w := responsewriter.New(cc.AcquireMessage(t.Context()), cc)
+		w.Message().SetToken(r.Token())
+		t.Cleanup(func() { cc.ReleaseMessage(w.Message()) })
+		bw.Handle(w, r, SZX16, 1024, remote, func(w *responsewriter.ResponseWriter[*testClient], _ *pool.Message) {
+			require.NoError(t, w.SetResponse(codes.Content, message.TextPlain, bytes.NewReader([]byte("small"))))
+			w.Message().SetObserve(2)
+		})
+		return w.Message()
+	}
+	notify := func(body []byte) {
+		msg := cc.AcquireMessage(t.Context())
+		defer cc.ReleaseMessage(msg)
+		msg.SetCode(codes.Content)
+		msg.SetToken(token)
+		msg.SetObserve(3)
+		msg.SetBody(bytes.NewReader(body))
+		require.NoError(t, bw.WriteMessage(msg, SZX16, 1024, remote, func(m *pool.Message) error {
+			cc.ReleaseMessage(m)
+			return nil
+		}))
+	}
+	require.Equal(t, codes.Content, handle(request(func(r *pool.Message) {
+		r.SetObserve(0)
+		r.SetBody(bytes.NewReader([]byte("q")))
+	})).Code())
+
+	// The key of the token holds another transfer, so the first notification
+	// takes the second key.
+	fillSendingMessagesCache(t, bw, tokenKey)
+	notify(bytes.Repeat([]byte{'N'}, 40))
+	require.NotNil(t, bw.sendingMessagesCache.Load(notificationExchangeKey(tokenKey)))
+	// The key of the token is free again, but no entry is: the next
+	// notification replaces the first under the second key.
+	bw.deleteSendingMessage(tokenKey)
+	fillSendingMessagesCache(t, bw, 99)
+	notification := bytes.Repeat([]byte{'M'}, 40)
+	notify(notification)
+	require.Nil(t, bw.sendingMessagesCache.Load(tokenKey))
+	require.NotNil(t, bw.sendingMessagesCache.Load(notificationExchangeKey(tokenKey)))
+
+	// A continuation with the token of the observation gets its blocks.
+	block2, err := EncodeBlockOption(SZX16, 1, false)
+	require.NoError(t, err)
+	resp := handle(request(func(r *pool.Message) {
+		r.SetOptionUint32(message.Block2, block2)
+	}))
+	require.Equal(t, codes.Content, resp.Code())
+	body, err := resp.ReadBody()
+	require.NoError(t, err)
+	require.Equal(t, notification[16:32], body)
+}
