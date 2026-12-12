@@ -66,6 +66,8 @@ func fromPoolMessage(m *pool.Message) *testmessage {
 
 type testClient struct {
 	p *pool.Pool
+	// acquired holds the messages acquired and not released yet.
+	acquired sync.Map
 }
 
 func newTestClient() *testClient {
@@ -75,11 +77,24 @@ func newTestClient() *testClient {
 }
 
 func (c *testClient) AcquireMessage(ctx context.Context) *pool.Message {
-	return c.p.AcquireMessage(ctx)
+	m := c.p.AcquireMessage(ctx)
+	c.acquired.Store(m, struct{}{})
+	return m
 }
 
 func (c *testClient) ReleaseMessage(m *pool.Message) {
+	c.acquired.Delete(m)
 	c.p.ReleaseMessage(m)
+}
+
+// acquiredMessages counts the messages acquired and not released yet.
+func (c *testClient) acquiredMessages() int {
+	n := 0
+	c.acquired.Range(func(any, any) bool {
+		n++
+		return true
+	})
+	return n
 }
 
 func makeDo[C Client](t *testing.T, sender, receiver *BlockWise[C], senderMaxSZX SZX, senderMaxMessageSize uint32, receiverMaxSZX SZX, receiverMaxMessageSize uint32, next func(*responsewriter.ResponseWriter[C], *pool.Message)) func(*pool.Message) (*pool.Message, error) {

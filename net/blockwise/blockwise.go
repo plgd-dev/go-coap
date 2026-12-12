@@ -382,6 +382,9 @@ func newSendingMessage(msg *pool.Message) *sendingMessage {
 
 type messageGuard struct {
 	received atomic.Int64
+	// completed is set, under the semaphore, by the block that completes
+	// the transfer and hands its message to the handler.
+	completed atomic.Bool
 
 	*pool.Message
 	*semaphore.Weighted
@@ -444,8 +447,11 @@ var (
 	errReceivedBlockWaitAbandoned = errors.New("block stopped waiting for its transfer")
 	errNoPairedRequest            = errors.New("cannot request body without paired request")
 	// errReceivedTransferEnded reports that a block waited for a transfer
-	// that another block completed, or that expired, in the meantime.
-	errReceivedTransferEnded      = fmt.Errorf("%w: transfer ended while the block waited for it", ErrRequestEntityIncomplete)
+	// that ended in the meantime: it expired or was dropped.
+	errReceivedTransferEnded = fmt.Errorf("%w: transfer ended while the block waited for it", ErrRequestEntityIncomplete)
+	// errReceivedTransferCompleted is errReceivedTransferEnded for a transfer
+	// that another block completed.
+	errReceivedTransferCompleted  = fmt.Errorf("%w: it was completed", errReceivedTransferEnded)
 	errBlock2PeerEndpointMismatch = errors.New("block2 response peer endpoint does not match request")
 )
 
@@ -3396,16 +3402,24 @@ func (b *BlockWise[C]) getCachedReceivedMessage(mg *messageGuard, r *pool.Messag
 	}
 	// While this block waited for the guard, another block may have completed
 	// the transfer and handed its message to the handler, or the transfer may
-	// have expired: its message is no longer the transfer's to use.
+	// have expired or been dropped: its message is no longer the transfer's
+	// to use. A guard that is not current never becomes current again, and
+	// mg.Message is read only under the guard after this check.
 	if cachedReceivedMessageGuardByToken(b, block.exchangeKey) != mg {
+		ended := errReceivedTransferEnded
+		if mg.completed.Load() {
+			ended = errReceivedTransferCompleted
+		}
 		if locked {
-			// This block created the transfer with a deadline that has
-			// already passed: nobody else can use its message.
+			// This block created the transfer, and it never got to use it:
+			// its deadline has already passed, or another block dropped it
+			// (see validateReceivedBlockBeforeProcessing). Nobody else reads
+			// its message, so return it to the pool.
 			b.deleteReceivedMessageIfCurrent(block.exchangeKey, mg)
 			b.cc.ReleaseMessage(mg.Message)
 		}
 		mg.Release(1)
-		return nil, nil, fmt.Errorf("block %v: %w", block.num, errReceivedTransferEnded)
+		return nil, nil, fmt.Errorf("block %v: %w", block.num, ended)
 	}
 	if block.blockType == message.Block2 && validUntil.IsZero() && !b.isWaitingWithoutDeadline(block.exchangeKey) {
 		b.deleteReceivedMessageIfCurrent(block.exchangeKey, mg)
@@ -3577,33 +3591,42 @@ func (b *BlockWise[C]) processReceivedBlock(w *responsewriter.ResponseWriter[C],
 		block.exchangeKey = token.Hash()
 	}
 
-	return matchedRequest, b.processReceivedBlockOfEndedTransfer(w, r, next, block, sentRequest, validUntil)
+	return matchedRequest, b.processReceivedBlockRetryingEndedTransfer(w, r, next, block, sentRequest, validUntil, isObserveResponse(r))
 }
 
-// processReceivedBlockOfEndedTransfer processes a block of a transfer, and
-// handles a block that waited for a transfer that ended in the meantime.
-func (b *BlockWise[C]) processReceivedBlockOfEndedTransfer(
+// processReceivedBlockRetryingEndedTransfer processes a block of a transfer.
+// A block that waited for a transfer that ended in the meantime is processed
+// again, once, if it would have started a new transfer had it come a moment
+// later.
+func (b *BlockWise[C]) processReceivedBlockRetryingEndedTransfer(
 	w *responsewriter.ResponseWriter[C], r *pool.Message, next func(w *responsewriter.ResponseWriter[C], r *pool.Message),
-	block receivedBlock, sentRequest *pool.Message, validUntil time.Time,
+	block receivedBlock, sentRequest *pool.Message, validUntil time.Time, observe bool,
 ) error {
 	err := b.processReceivedBlockOfTransfer(w, r, next, block, sentRequest, validUntil)
 	if !errors.Is(err, errReceivedTransferEnded) {
 		return err
 	}
+	// The failed attempt did not touch w: errReceivedTransferEnded is
+	// returned before anything is written to it.
 	switch {
-	case block.blockType == message.Block1 && block.num == 0:
-		// Had it come a moment later, the first block would have started a
-		// new transfer (RFC 7959 section 2.5); let it.
-		return b.processReceivedBlockOfTransfer(w, r, next, block, sentRequest, validUntil)
-	case block.blockType == message.Block2:
-		// The response this block belongs to was already reassembled, or
-		// nobody waits for it any more. Rejecting the block would end an
-		// observation (RFC 7641 section 3.6), and requesting the body again
-		// is useless for a duplicate, so drop it.
+	case block.blockType == message.Block2 && errors.Is(err, errReceivedTransferCompleted):
+		// The response this block belongs to was reassembled already: the
+		// block is a duplicate that needs at most an ACK. Neither request
+		// the body again nor report an error, which would also make a
+		// confirmable block be rejected with RST.
 		if b.debug != nil {
 			b.debugf("blockwise: drop block num=%d token=%x: %v", block.num, block.token, err)
 		}
 		return nil
+	case block.blockType == message.Block2 || block.blockType == message.Block1 && block.num == 0:
+		// Had it come a moment later, the block would have started a new
+		// transfer (RFC 7959 sections 2.4 and 2.5); let it. The waiting may
+		// have taken longer than the expiration, so it is counted anew,
+		// except for an explicit deadline of the paired request.
+		if !observe {
+			validUntil = b.getValidUntil(block, sentRequest)
+		}
+		return b.processReceivedBlockOfTransfer(w, r, next, block, sentRequest, validUntil)
 	default:
 		return err
 	}
@@ -3816,6 +3839,7 @@ func (b *BlockWise[C]) appendReceivedBlock(w *responsewriter.ResponseWriter[C], 
 	if block.more {
 		return b.sendReceivedBlockContinue(w, r, block, sentRequest, payloadSize)
 	}
+	mg.completed.Store(true)
 	b.deleteReceivedMessageIfCurrent(block.exchangeKey, mg)
 	if block.blockType == message.Block1 {
 		// Options excluded from the matching key can change between blocks.

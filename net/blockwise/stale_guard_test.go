@@ -29,21 +29,29 @@ func (c *onDoneContext) Done() <-chan struct{} {
 	return c.Context.Done()
 }
 
-// onReadReader runs onRead before the first Read, which happens while the
-// block holds the guard of its transfer and copies its payload into it. It
-// hides the WriteTo of bytes.Reader, which io.Copy would use instead.
-type onReadReader struct {
+// hookReader runs hook before the first Read, or the first Seek if onSeek is
+// set. It hides the WriteTo of bytes.Reader, which io.Copy would use instead.
+// A block reads its payload when it copies it into its transfer, under the
+// guard; it seeks it first to check the size of the payload, before it waits
+// for the guard.
+type hookReader struct {
 	reader *bytes.Reader
 	once   sync.Once
-	onRead func()
+	onSeek bool
+	hook   func()
 }
 
-func (r *onReadReader) Read(p []byte) (int, error) {
-	r.once.Do(r.onRead)
+func (r *hookReader) Read(p []byte) (int, error) {
+	if !r.onSeek {
+		r.once.Do(r.hook)
+	}
 	return r.reader.Read(p)
 }
 
-func (r *onReadReader) Seek(offset int64, whence int) (int64, error) {
+func (r *hookReader) Seek(offset int64, whence int) (int64, error) {
+	if r.onSeek {
+		r.once.Do(r.hook)
+	}
 	return r.reader.Seek(offset, whence)
 }
 
@@ -54,17 +62,22 @@ type staleGuardTransfer struct {
 	code      codes.Code
 	blockType message.OptionID
 	token     message.Token
-	errs      []error
-	delivered [][]byte
+	// requestCtx is the context of the request a Block2 response answers.
+	requestCtx context.Context
+	errs       []error
+	delivered  [][]byte
 }
 
 func newStaleGuardTransfer(t *testing.T, code codes.Code, blockType message.OptionID) *staleGuardTransfer {
-	s := &staleGuardTransfer{t: t, cc: newTestClient(), code: code, blockType: blockType, token: message.Token{1}}
+	s := &staleGuardTransfer{
+		t: t, cc: newTestClient(), code: code, blockType: blockType, token: message.Token{1},
+		requestCtx: t.Context(),
+	}
 	s.bw = New(s.cc, time.Minute, func(err error) { s.errs = append(s.errs, err) }, func(message.Token) (*pool.Message, bool) {
 		if blockType != message.Block2 {
 			return nil, false
 		}
-		req := s.cc.AcquireMessage(t.Context())
+		req := s.cc.AcquireMessage(s.requestCtx)
 		req.SetCode(codes.GET)
 		req.SetToken(s.token)
 		return req, true
@@ -72,9 +85,16 @@ func newStaleGuardTransfer(t *testing.T, code codes.Code, blockType message.Opti
 	return s
 }
 
-// handle passes a block through Handle and reports the code of its response
-// and whether it has one.
-func (s *staleGuardTransfer) handle(ctx context.Context, num int64, more bool, body io.ReadSeeker) (codes.Code, bool) {
+type staleGuardResponse struct {
+	answered bool
+	code     codes.Code
+	// block2 is the number in the Block2 option of the response, or -1.
+	block2 int64
+}
+
+// handle passes a block through Handle and reports its response. size, if
+// not zero, is the total size the block announces.
+func (s *staleGuardTransfer) handle(ctx context.Context, num int64, more bool, body io.ReadSeeker, size uint32) staleGuardResponse {
 	t := s.t
 	msg := s.cc.AcquireMessage(ctx)
 	defer s.cc.ReleaseMessage(msg)
@@ -83,6 +103,13 @@ func (s *staleGuardTransfer) handle(ctx context.Context, num int64, more bool, b
 	value, err := EncodeBlockOption(SZX16, num, more)
 	require.NoError(t, err)
 	msg.SetOptionUint32(s.blockType, value)
+	if size != 0 {
+		sizeOption := message.Size1
+		if s.blockType == message.Block2 {
+			sizeOption = message.Size2
+		}
+		msg.SetOptionUint32(sizeOption, size)
+	}
 	msg.SetBody(body)
 	w := responsewriter.New(s.cc.AcquireMessage(t.Context()), s.cc)
 	defer func() { s.cc.ReleaseMessage(w.Message()) }()
@@ -94,7 +121,20 @@ func (s *staleGuardTransfer) handle(ctx context.Context, num int64, more bool, b
 		// with it, as the caller of Do does with a response.
 		s.cc.ReleaseMessage(r)
 	})
-	return w.Message().Code(), w.Message().IsModified()
+	resp := staleGuardResponse{answered: w.Message().IsModified(), code: w.Message().Code(), block2: -1}
+	if value, errB := w.Message().GetOptionUint32(message.Block2); errB == nil {
+		_, resp.block2, _, errB = DecodeBlockOption(value)
+		require.NoError(t, errB)
+	}
+	return resp
+}
+
+func (s *staleGuardTransfer) first() {
+	s.handle(s.t.Context(), 0, true, bytes.NewReader(staleGuardFirst), 0)
+}
+
+func (s *staleGuardTransfer) last() {
+	s.handle(s.t.Context(), 1, false, bytes.NewReader(staleGuardLast), 0)
 }
 
 var (
@@ -118,7 +158,8 @@ var staleGuardKinds = []struct {
 // must be left alone.
 func TestBlockWaitingForEndedTransferIsRejected(t *testing.T) {
 	ends := []struct {
-		name string
+		name      string
+		completed bool
 		// end ends the transfer while the late block waits for it, and
 		// reports how many transfers it leaves in the cache.
 		end func(s *staleGuardTransfer) int
@@ -126,9 +167,10 @@ func TestBlockWaitingForEndedTransferIsRejected(t *testing.T) {
 		delivered [][]byte
 	}{
 		{
-			name: "completed",
+			name:      "completed",
+			completed: true,
 			end: func(s *staleGuardTransfer) int {
-				s.handle(s.t.Context(), 1, false, bytes.NewReader(staleGuardLast))
+				s.last()
 				return 0
 			},
 			delivered: [][]byte{staleGuardBody},
@@ -141,10 +183,11 @@ func TestBlockWaitingForEndedTransferIsRejected(t *testing.T) {
 			},
 		},
 		{
-			name: "replaced by a new transfer",
+			name:      "replaced by a new transfer",
+			completed: true,
 			end: func(s *staleGuardTransfer) int {
-				s.handle(s.t.Context(), 1, false, bytes.NewReader(staleGuardLast))
-				s.handle(s.t.Context(), 0, true, bytes.NewReader(staleGuardFirst))
+				s.last()
+				s.first()
 				return 1
 			},
 			delivered: [][]byte{staleGuardBody},
@@ -154,7 +197,7 @@ func TestBlockWaitingForEndedTransferIsRejected(t *testing.T) {
 		for _, end := range ends {
 			t.Run(kind.name+"/"+end.name, func(t *testing.T) {
 				s := newStaleGuardTransfer(t, kind.code, kind.blockType)
-				s.handle(t.Context(), 0, true, bytes.NewReader(staleGuardFirst))
+				s.first()
 				require.Empty(t, s.delivered)
 				require.Empty(t, s.errs)
 
@@ -166,48 +209,74 @@ func TestBlockWaitingForEndedTransferIsRejected(t *testing.T) {
 					remaining = end.end(s)
 					ended = true
 				}}
-				code, answered := s.handle(late, 1, false, bytes.NewReader(staleGuardLast))
+				resp := s.handle(late, 1, false, bytes.NewReader(staleGuardLast), 0)
 				require.True(t, ended)
 
 				require.Equal(t, end.delivered, s.delivered)
 				require.Equal(t, remaining, s.bw.receivingMessagesCache.Length())
-				if kind.blockType == message.Block1 {
-					require.True(t, answered)
-					require.Equal(t, codes.RequestEntityIncomplete, code)
+				switch {
+				case kind.blockType == message.Block1:
+					require.True(t, resp.answered)
+					require.Equal(t, codes.RequestEntityIncomplete, resp.code)
 					require.Len(t, s.errs, 1)
 					require.ErrorIs(t, s.errs[0], errReceivedTransferEnded)
-					return
+				case end.completed:
+					// A duplicate of a response received already is dropped.
+					require.False(t, resp.answered)
+					require.Empty(t, s.errs)
+				default:
+					// Had it come a moment later, the last block would have
+					// restarted the transfer from its first block.
+					require.True(t, resp.answered)
+					require.Equal(t, codes.GET, resp.code)
+					require.Zero(t, resp.block2)
+					require.Empty(t, s.errs)
 				}
-				// A duplicate of a response is dropped: rejecting it would end
-				// an observation, and its body was received already.
-				require.False(t, answered)
-				require.Empty(t, s.errs)
 			})
 		}
 	}
 }
 
 // The first block of a Block1 transfer that waited for a transfer which ended
-// meanwhile starts a new one, as it would have had it come a moment later.
+// meanwhile starts a new one, as it would have had it come a moment later,
+// also when it waited longer than the expiration.
 func TestBlock1FirstBlockWaitingForEndedTransferStartsNewTransfer(t *testing.T) {
-	s := newStaleGuardTransfer(t, codes.PUT, message.Block1)
-	s.handle(t.Context(), 0, true, bytes.NewReader(staleGuardFirst))
-	ended := false
-	late := &onDoneContext{Context: t.Context(), onDone: func() {
-		require.Equal(t, 1, s.bw.receivingMessagesCache.Length())
-		s.handle(t.Context(), 1, false, bytes.NewReader(staleGuardLast))
-		ended = true
-	}}
-	code, answered := s.handle(late, 0, true, bytes.NewReader(staleGuardFirst))
-	require.True(t, ended)
-	require.True(t, answered)
-	require.Equal(t, codes.Continue, code)
-	require.Empty(t, s.errs)
-	require.Equal(t, 1, s.bw.receivingMessagesCache.Length())
+	tests := []struct {
+		name string
+		// waitedLong makes the expiration end while the block waits.
+		waitedLong bool
+	}{
+		{name: "waited briefly"},
+		{name: "waited longer than the expiration", waitedLong: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := newStaleGuardTransfer(t, codes.PUT, message.Block1)
+			s.first()
+			if tt.waitedLong {
+				// The expiration the block counts from its arrival has passed
+				// when it stops waiting.
+				s.bw.expiration = -time.Minute
+			}
+			ended := false
+			late := &onDoneContext{Context: t.Context(), onDone: func() {
+				require.Equal(t, 1, s.bw.receivingMessagesCache.Length())
+				s.bw.expiration = time.Minute
+				s.last()
+				ended = true
+			}}
+			resp := s.handle(late, 0, true, bytes.NewReader(staleGuardFirst), 0)
+			require.True(t, ended)
+			require.True(t, resp.answered)
+			require.Equal(t, codes.Continue, resp.code)
+			require.Empty(t, s.errs)
+			require.Equal(t, 1, s.bw.receivingMessagesCache.Length())
 
-	s.handle(t.Context(), 1, false, bytes.NewReader(staleGuardLast))
-	require.Equal(t, [][]byte{staleGuardBody, staleGuardBody}, s.delivered)
-	require.Empty(t, s.errs)
+			s.last()
+			require.Equal(t, [][]byte{staleGuardBody, staleGuardBody}, s.delivered)
+			require.Empty(t, s.errs)
+		})
+	}
 }
 
 // A block whose transfer expires while it holds the guard must not delete a
@@ -216,25 +285,81 @@ func TestBlockHoldingExpiredTransferKeepsNewerTransfer(t *testing.T) {
 	for _, kind := range staleGuardKinds {
 		t.Run(kind.name, func(t *testing.T) {
 			s := newStaleGuardTransfer(t, kind.code, kind.blockType)
-			s.handle(t.Context(), 0, true, bytes.NewReader(staleGuardFirst))
+			s.first()
 			replaced := false
-			last := &onReadReader{reader: bytes.NewReader(staleGuardLast), onRead: func() {
+			last := &hookReader{reader: bytes.NewReader(staleGuardLast), hook: func() {
 				s.bw.CheckExpirations(time.Now().Add(2 * time.Minute))
 				require.Zero(t, s.bw.receivingMessagesCache.Length())
-				s.handle(t.Context(), 0, true, bytes.NewReader(staleGuardFirst))
+				s.first()
 				require.Equal(t, 1, s.bw.receivingMessagesCache.Length())
 				replaced = true
 			}}
-			s.handle(t.Context(), 1, false, last)
+			s.handle(t.Context(), 1, false, last, 0)
 			require.True(t, replaced)
 			// The holder completed its own transfer.
 			require.Equal(t, [][]byte{staleGuardBody}, s.delivered)
 			require.Equal(t, 1, s.bw.receivingMessagesCache.Length())
 
-			s.handle(t.Context(), 1, false, bytes.NewReader(staleGuardLast))
+			s.last()
 			require.Equal(t, [][]byte{staleGuardBody, staleGuardBody}, s.delivered)
 			require.Zero(t, s.bw.receivingMessagesCache.Length())
 			require.Empty(t, s.errs)
 		})
 	}
+}
+
+// A block whose announced size exceeds the reassembled payload limit drops
+// the transfer it looked up, but not a newer one that replaced it.
+func TestBlockOverReassembledPayloadLimitDropsOnlyItsTransfer(t *testing.T) {
+	for _, kind := range staleGuardKinds {
+		for _, replace := range []bool{false, true} {
+			name := kind.name + "/own transfer"
+			if replace {
+				name = kind.name + "/replaced transfer"
+			}
+			t.Run(name, func(t *testing.T) {
+				s := newStaleGuardTransfer(t, kind.code, kind.blockType)
+				s.bw.SetMaxReassembledPayloadSize(64)
+				s.first()
+				replaced := false
+				body := &hookReader{reader: bytes.NewReader(staleGuardFirst), onSeek: true, hook: func() {
+					if !replace {
+						return
+					}
+					require.Equal(t, 1, s.bw.receivingMessagesCache.Length())
+					s.bw.CheckExpirations(time.Now().Add(2 * time.Minute))
+					s.first()
+					require.Equal(t, 1, s.bw.receivingMessagesCache.Length())
+					replaced = true
+				}}
+				s.handle(t.Context(), 1, true, body, 1024)
+				require.Equal(t, replace, replaced)
+				require.Len(t, s.errs, 1)
+				require.ErrorIs(t, s.errs[0], ErrRequestEntityTooLarge)
+				if !replace {
+					require.Zero(t, s.bw.receivingMessagesCache.Length())
+					return
+				}
+				require.Equal(t, 1, s.bw.receivingMessagesCache.Length())
+				s.last()
+				require.Equal(t, [][]byte{staleGuardBody}, s.delivered)
+				require.Len(t, s.errs, 1)
+			})
+		}
+	}
+}
+
+// A Block2 transfer created with a deadline that has already passed is
+// dropped, and its message returned to the pool.
+func TestBlock2TransferCreatedExpiredIsDropped(t *testing.T) {
+	s := newStaleGuardTransfer(t, codes.Content, message.Block2)
+	ctx, cancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+	defer cancel()
+	s.requestCtx = ctx
+	s.first()
+	require.Empty(t, s.delivered)
+	require.Zero(t, s.bw.receivingMessagesCache.Length())
+	require.Zero(t, s.cc.acquiredMessages())
+	require.Len(t, s.errs, 1)
+	require.ErrorIs(t, s.errs[0], errReceivedTransferEnded)
 }
