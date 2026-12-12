@@ -33,6 +33,24 @@ func TestGetUnknownCriticalOptionsIllegalLength(t *testing.T) {
 	require.Equal(t, []message.OptionID{message.IfNoneMatch, message.URIPath}, unknownCriticalOpts)
 }
 
+func TestGetUnknownCriticalOptionsOCFContentFormatVersion(t *testing.T) {
+	// OCF devices send both options with every request: value 0x0800 is OCF 1.0.
+	ocfVersion := []byte{0x08, 0x00}
+	require.Empty(t, GetUnknownCriticalOptions(message.Options{
+		{ID: message.URIPath, Value: []byte("oic")},
+		{ID: message.OCFAcceptContentFormatVersion, Value: ocfVersion},
+		{ID: message.OCFContentFormatVersion, Value: ocfVersion},
+	}))
+	// A value longer than the registered 0-2 bytes is still rejected.
+	require.Equal(t,
+		[]message.OptionID{message.OCFAcceptContentFormatVersion, message.OCFContentFormatVersion},
+		GetUnknownCriticalOptions(message.Options{
+			{ID: message.OCFAcceptContentFormatVersion, Value: []byte{0x00, 0x08, 0x00}},
+			{ID: message.OCFContentFormatVersion, Value: []byte{0x00, 0x08, 0x00}},
+		}),
+	)
+}
+
 func TestOSCOREIsRejectedUntilProtectionProcessingIsEnabled(t *testing.T) {
 	require.Equal(t,
 		[]message.OptionID{message.OSCORE},

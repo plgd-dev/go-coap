@@ -56,6 +56,11 @@ type OptionID uint16
    |  60 |    |   | x |   | Size1          | uint   | 0-4    | (none)  |
    | 252 |    |   | x |   | Echo           | opaque | 1-40   | (none)  |
    | 292 |    |   |   | x | Request-Tag    | opaque | 0-8    | (none)  |
+   |2049 | x  |   |   |   | OCF-Accept-    | uint   | 0-2    | (none)  |
+   |     |    |   |   |   | Content-Format-|        |        |         |
+   |     |    |   |   |   | Version        |        |        |         |
+   |2053 | x  |   |   |   | OCF-Content-   | uint   | 0-2    | (none)  |
+   |     |    |   |   |   | Format-Version |        |        |         |
    +-----+----+---+---+---+----------------+--------+--------+---------+
    C=Critical, U=Unsafe, N=NoCacheKey, R=Repeatable
 */
@@ -90,6 +95,14 @@ const (
 	Echo          OptionID = 252
 	NoResponse    OptionID = 258
 	RequestTag    OptionID = 292
+
+	// OCFAcceptContentFormatVersion and OCFContentFormatVersion are the
+	// critical options registered by the Open Connectivity Foundation in the
+	// IANA CoAP Option Numbers registry. OCF devices (e.g. IoTivity-Lite) send
+	// them with every request, so they must be recognized to not be rejected
+	// as unknown critical options (RFC 7252 section 5.4.1).
+	OCFAcceptContentFormatVersion OptionID = 2049
+	OCFContentFormatVersion       OptionID = 2053
 )
 
 var optionIDToString = map[OptionID]string{
@@ -119,6 +132,10 @@ var optionIDToString = map[OptionID]string{
 	Echo:          "Echo",
 	NoResponse:    "NoResponse",
 	RequestTag:    "RequestTag",
+
+	// OCF options (IANA CoAP Option Numbers registry).
+	OCFAcceptContentFormatVersion: "OCFAcceptContentFormatVersion",
+	OCFContentFormatVersion:       "OCFContentFormatVersion",
 }
 
 func (o OptionID) String() string {
@@ -181,6 +198,10 @@ var CoapOptionDefs = map[OptionID]OptionDef{
 	Echo:          {ValueFormat: ValueOpaque, MinLen: 1, MaxLen: 40},
 	NoResponse:    {ValueFormat: ValueUint, MinLen: 0, MaxLen: 1},
 	RequestTag:    {ValueFormat: ValueOpaque, MinLen: 0, MaxLen: 8},
+
+	// OCF options (IANA CoAP Option Numbers registry).
+	OCFAcceptContentFormatVersion: {ValueFormat: ValueUint, MinLen: 0, MaxLen: 2},
+	OCFContentFormatVersion:       {ValueFormat: ValueUint, MinLen: 0, MaxLen: 2},
 }
 
 // MediaType specifies the content format of a message.
