@@ -1953,11 +1953,6 @@ func (b *BlockWise[C]) prepareSendingRequest(r *pool.Message, maxSzx SZX, maxMes
 		return nil, fmt.Errorf("cannot set payload size: %w", err)
 	}
 	req.SetOptionUint32(message.Size1, payloadSizeUint32)
-	block, err := EncodeBlockOption(maxSzx, 0, true)
-	if err != nil {
-		return nil, fmt.Errorf("cannot encode block option(%v, %v, %v) to bw request: %w", maxSzx, 0, true, err)
-	}
-	req.SetOptionUint32(message.Block1, block)
 	newBufLen := bufferSize(maxSzx, maxMessageSize)
 	buf := make([]byte, newBufLen)
 	newOff, err := r.Body().Seek(0, io.SeekStart)
@@ -1974,6 +1969,14 @@ func (b *BlockWise[C]) prepareSendingRequest(r *pool.Message, maxSzx SZX, maxMes
 		return nil, fmt.Errorf("cannot read payload: %w", err)
 	}
 	buf = buf[:readed]
+	// A BERT block may hold the whole body: M is set only when bytes remain
+	// (RFC 7959 section 2.2, RFC 8323 section 6).
+	more := newOff+int64(readed) < payloadSize
+	block, err := EncodeBlockOption(maxSzx, 0, more)
+	if err != nil {
+		return nil, fmt.Errorf("cannot encode block option(%v, %v, %v) to bw request: %w", maxSzx, 0, more, err)
+	}
+	req.SetOptionUint32(message.Block1, block)
 	req.SetBody(bytes.NewReader(buf))
 	return req, nil
 }
@@ -3875,8 +3878,18 @@ func (b *BlockWise[C]) createFirstSendingMessage(msg *pool.Message, maxSZX SZX, 
 	if first == msg {
 		return nil, false, nil
 	}
-	// Block 0 of a request in more than one block announces more blocks.
-	return first, true, nil
+	// A BERT block 0 may hold the whole body.
+	block1, err := first.GetOptionUint32(message.Block1)
+	if err != nil {
+		b.cc.ReleaseMessage(first)
+		return nil, false, fmt.Errorf("handleSendingMessage: cannot get Block1 option: %w", err)
+	}
+	_, _, more, err := DecodeBlockOption(block1)
+	if err != nil {
+		b.cc.ReleaseMessage(first)
+		return nil, false, fmt.Errorf("handleSendingMessage: cannot decode Block1 option: %w", err)
+	}
+	return first, more, nil
 }
 
 // startSendingTransfer is startSendingMessage. It reports whether it tried to

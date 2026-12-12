@@ -146,3 +146,80 @@ func TestWriteMessageDropsRequestTransferEndedByFinalResponse(t *testing.T) {
 	require.True(t, handled, "the final response must reach the application")
 	require.Nil(t, sender.sendingMessagesCache.Load(token.Hash()), "the transfer must be gone once a final response ended it")
 }
+
+// A BERT block 0 that holds the whole body of a request does not announce
+// more blocks (RFC 7959 section 2.2, RFC 8323 section 6), so the receiver
+// handles it at once instead of rejecting a block with M set whose size is not
+// a multiple of 1024. Its final response ends the transfer.
+func TestWriteMessageSendsWholeBodyInOneBERTBlock(t *testing.T) {
+	const maxMessageSize = 2048
+	for _, viaDo := range []bool{false, true} {
+		name := "WriteMessage"
+		if viaDo {
+			name = "Do"
+		}
+		t.Run(name, func(t *testing.T) {
+			sender := New(newTestClient(), time.Minute, func(err error) { t.Log(err) }, nil)
+			receiver := New(newTestClient(), time.Minute, func(err error) { t.Log(err) }, nil)
+			senderAddr := &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5683}
+			receiverAddr := &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5684}
+			body := bytes.Repeat([]byte{'B'}, 1500)
+
+			req := sender.cc.AcquireMessage(context.Background())
+			defer sender.cc.ReleaseMessage(req)
+			req.SetCode(codes.POST)
+			req.SetToken(message.Token{9, 9, 9, 9})
+			require.NoError(t, req.SetPath("/bert"))
+			req.SetBody(bytes.NewReader(body))
+
+			var first *pool.Message
+			capture := func(r *pool.Message) {
+				first = sender.cc.AcquireMessage(context.Background())
+				first.SetCode(r.Code())
+				first.SetToken(r.Token())
+				first.ResetOptionsTo(r.Options())
+				got, errR := r.ReadBody()
+				require.NoError(t, errR)
+				first.SetBody(bytes.NewReader(got))
+			}
+			if viaDo {
+				_, err := sender.Do(req, SZXBERT, maxMessageSize, receiverAddr, func(r *pool.Message) (*pool.Message, error) {
+					capture(r)
+					return nil, context.Canceled
+				})
+				require.ErrorIs(t, err, context.Canceled)
+			} else {
+				require.NoError(t, sender.WriteMessage(req, SZXBERT, maxMessageSize, receiverAddr, func(r *pool.Message) error {
+					capture(r)
+					return nil
+				}))
+			}
+			require.NotNil(t, first)
+			defer sender.cc.ReleaseMessage(first)
+			value, err := first.GetOptionUint32(message.Block1)
+			require.NoError(t, err)
+			_, num, more, err := DecodeBlockOption(value)
+			require.NoError(t, err)
+			require.Equal(t, int64(0), num)
+			require.False(t, more, "a block holding the whole body must not set M")
+
+			var handled [][]byte
+			receiverResp := responsewriter.New(receiver.cc.AcquireMessage(context.Background()), receiver.cc)
+			receiver.Handle(receiverResp, first, SZXBERT, maxMessageSize, senderAddr, func(w *responsewriter.ResponseWriter[*testClient], r *pool.Message) {
+				got, errR := r.ReadBody()
+				require.NoError(t, errR)
+				handled = append(handled, got)
+				require.NoError(t, w.SetResponse(codes.Changed, message.TextPlain, bytes.NewReader([]byte("ok"))))
+			})
+			require.Equal(t, [][]byte{body}, handled)
+			require.Equal(t, codes.Changed, receiverResp.Message().Code())
+
+			// The final response ends the transfer of the written request.
+			resp := receiverResp.Message()
+			resp.SetToken(first.Token())
+			senderResp := responsewriter.New(sender.cc.AcquireMessage(context.Background()), sender.cc)
+			sender.Handle(senderResp, resp, SZXBERT, maxMessageSize, receiverAddr, func(*responsewriter.ResponseWriter[*testClient], *pool.Message) {})
+			require.Nil(t, sender.sendingMessagesCache.Load(first.Token().Hash()))
+		})
+	}
+}
