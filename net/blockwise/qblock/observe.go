@@ -39,6 +39,54 @@ func (b *Engine[C]) CancelQBlockObservation(token message.Token, remote net.Addr
 	b.q2SendMu.Unlock()
 }
 
+type qObservationContextKey struct{}
+
+// withQObservation returns ctx carrying observation, the registration a
+// notification payload built with it is sent for. A nil ctx is taken for
+// context.Background.
+func withQObservation(ctx context.Context, observation *qObservation) context.Context {
+	if observation == nil {
+		return ctx
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, qObservationContextKey{}, observation)
+}
+
+// ObservationOf returns the registration that the Q-Block2 notification
+// payload with context ctx was sent for, or nil if it was not sent by the
+// engine for a registered observation. The value only identifies the
+// registration; pass it to CancelQBlockObservationOf.
+func ObservationOf(ctx context.Context) any {
+	if ctx == nil {
+		return nil
+	}
+	if observation, ok := ctx.Value(qObservationContextKey{}).(*qObservation); ok {
+		return observation
+	}
+	return nil
+}
+
+// CancelQBlockObservationOf drops the registration observation, as returned
+// by ObservationOf, and its partial outgoing body, but only while it is still
+// the registration of its token. A newer registration with the same token,
+// which replaced it (RFC 7641 Section 4.1), is left alone. It reports whether
+// the registration was dropped.
+func (b *Engine[C]) CancelQBlockObservationOf(observation any) bool {
+	registration, ok := observation.(*qObservation)
+	if !ok || registration == nil {
+		return false
+	}
+	b.q2SendMu.Lock()
+	defer b.q2SendMu.Unlock()
+	if b.qObservations[registration.registrationKey] != registration {
+		return false
+	}
+	b.cancelQObservationLocked(registration)
+	return true
+}
+
 // cancelQNotificationObservationLocked removes the observation whose
 // notification a CON payload of transfer carried after that payload was not
 // acknowledged: the server removes the client from the observers (RFC 7641

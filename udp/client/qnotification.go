@@ -47,6 +47,12 @@ type qNotificationRecord struct {
 	// section 4.5).
 	expires time.Time
 	seq     uint64
+	// observation is the registration the notification was sent for (see
+	// blockwise.QBlockObservationOf), or nil if the engine did not tell. A
+	// Reset to the notification cancels only that registration, so that a
+	// payload of an earlier registration recorded after a newer one with the
+	// same token arrived cannot end the newer one.
+	observation any
 }
 
 type qNotificationTokenState struct {
@@ -234,6 +240,7 @@ func (r *qNotificationRecords) add(msg *pool.Message, now time.Time) (uint64, bo
 		observe:     observe,
 		confirmable: confirmable,
 		seq:         r.seq,
+		observation: blockwise.QBlockObservationOf(msg.Context()),
 	}
 	if !confirmable {
 		record.expires = now.Add(ExchangeLifetime)
@@ -328,8 +335,23 @@ func (cc *Conn) handleQNotificationAcknowledgement(msg *pool.Message) {
 	cc.qRoutesMu.Lock()
 	record, exists := cc.qNotifications.remove(msg.MessageID())
 	cc.qRoutesMu.Unlock()
-	if exists && (record.confirmable || record.expires.After(time.Now())) && msg.Type() == message.Reset && cc.blockWise != nil {
-		cc.blockWise.CancelQBlockObservation(record.token, cc.RemoteAddr())
+	if exists && (record.confirmable || record.expires.After(time.Now())) && msg.Type() == message.Reset && cc.blockWise != nil &&
+		cc.cancelQNotificationObservation(record) {
 		cc.forgetQNotificationToken(record.token)
 	}
+}
+
+// cancelQNotificationObservation cancels the observation that the
+// notification of record was sent for, and reports whether it did. A record
+// that knows its registration cancels it only while it is still the
+// registration of its token: a Reset to a notification of an earlier
+// registration then leaves a newer one, and the records of its notifications,
+// alone. A record that does not know its registration cancels the
+// observation of its token.
+func (cc *Conn) cancelQNotificationObservation(record qNotificationRecord) bool {
+	if record.observation != nil {
+		return cc.blockWise.CancelQBlockObservationOf(record.observation)
+	}
+	cc.blockWise.CancelQBlockObservation(record.token, cc.RemoteAddr())
+	return true
 }

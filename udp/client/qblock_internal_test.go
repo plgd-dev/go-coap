@@ -1521,7 +1521,7 @@ func TestQBlockNotificationsForgottenOnDeregistration(t *testing.T) {
 			deregistration.SetCode(code)
 			deregistration.SetToken([]byte("observe"))
 			deregistration.SetObserve(1)
-			cc.checkQObservationCancellation(deregistration)
+			cc.forgetQNotificationsOnObserveRequest(deregistration)
 			require.Equal(t, before, qBlockRetainedNotificationMIDs.Load())
 			require.Empty(t, cc.qNotifications.byMID)
 		})
@@ -1561,12 +1561,12 @@ func TestQBlockNotificationsForgottenOnFirstDeregistrationPayload(t *testing.T) 
 	}
 	later := payload(1)
 	defer cc.ReleaseMessage(later)
-	cc.checkQObservationCancellation(later)
+	cc.forgetQNotificationsOnObserveRequest(later)
 	require.Len(t, cc.qNotifications.byMID, 1)
 
 	first := payload(0)
 	defer cc.ReleaseMessage(first)
-	cc.checkQObservationCancellation(first)
+	cc.forgetQNotificationsOnObserveRequest(first)
 	require.Empty(t, cc.qNotifications.byMID)
 }
 

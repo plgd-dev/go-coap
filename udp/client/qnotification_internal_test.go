@@ -1,6 +1,7 @@
 package client
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -13,6 +14,7 @@ import (
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
 	"github.com/plgd-dev/go-coap/v3/net/blockwise"
+	"github.com/plgd-dev/go-coap/v3/net/responsewriter"
 	"github.com/plgd-dev/go-coap/v3/udp/coder"
 	"github.com/stretchr/testify/require"
 )
@@ -406,4 +408,114 @@ func TestWriteMessageAsyncCleanupNonConfirmable(t *testing.T) {
 	msg.SetMessageID(7)
 	require.NoError(t, cc.writeMessageAsyncWithCleanup(msg, func() { cleaned++ }))
 	require.Equal(t, 1, cleaned, "the cleanup of a confirmable message runs when its exchange ends")
+
+	// A non-confirmable message whose write fails is cleaned up too, once.
+	session.setWriteError(errors.New("write failed"))
+	msg.SetType(message.NonConfirmable)
+	msg.SetMessageID(8)
+	require.Error(t, cc.writeMessageAsyncWithCleanup(msg, func() { cleaned++ }))
+	require.Equal(t, 2, cleaned)
+}
+
+// qNotificationRecordOf returns the record of the newest notification payload
+// with token and observe written to session, and its message ID.
+func qNotificationRecordOf(t *testing.T, cc *Conn, session *recordingSession, observe uint32) (int32, qNotificationRecord) {
+	t.Helper()
+	for i := session.writtenCount() - 1; i >= 0; i-- {
+		written := session.writtenAt(i)
+		if value, err := written.Observe(); err != nil || value != observe || !written.HasOption(message.QBlock2) {
+			continue
+		}
+		cc.qRoutesMu.Lock()
+		record, ok := cc.qNotifications.byMID[written.MessageID()]
+		cc.qRoutesMu.Unlock()
+		require.True(t, ok, "the notification payload must be recorded")
+		return written.MessageID(), record
+	}
+	require.FailNow(t, "no notification payload written", "observe %d", observe)
+	return 0, qNotificationRecord{}
+}
+
+// TestQBlockLateRecordOfReplacedRegistration checks that the record of a
+// notification payload of a registration, made after a newer registration
+// with the same token arrived, as by a payload job that was already running,
+// cannot end the newer registration with a Reset, while a Reset to a
+// notification of the newer registration still ends it (RFC 7641 sections
+// 3.6, 4.1 and 4.5).
+func TestQBlockLateRecordOfReplacedRegistration(t *testing.T) {
+	cc, session, _ := newQNotificationConn(t)
+	token := message.Token("observe")
+	register := func(mid int32) {
+		t.Helper()
+		request := cc.AcquireMessage(cc.Context())
+		defer cc.ReleaseMessage(request)
+		request.SetCode(codes.GET)
+		request.SetType(message.NonConfirmable)
+		request.SetMessageID(mid)
+		request.SetToken(token)
+		request.SetObserve(0)
+		require.NoError(t, request.SetPath("/observe"))
+		value, err := blockwise.EncodeQBlockOption(blockwise.SZX16, 0, true)
+		require.NoError(t, err)
+		request.SetOptionUint32(message.QBlock2, value)
+		cc.forgetQNotificationsOnObserveRequest(request)
+		w := responsewriter.New(cc.AcquireMessage(cc.Context()), cc)
+		defer cc.ReleaseMessage(w.Message())
+		cc.blockWise.Handle(w, request, blockwise.SZX16, session.MaxMessageSize(), cc.RemoteAddr(),
+			func(w *responsewriter.ResponseWriter[*Conn], _ *pool.Message) {
+				require.NoError(t, w.SetResponse(codes.Content, message.TextPlain, bytes.NewReader([]byte("initial"))))
+				w.Message().SetObserve(10)
+			})
+		require.Equal(t, codes.Content, w.Message().Code())
+	}
+	notify := func(observe uint32) error {
+		notification := cc.AcquireMessage(cc.Context())
+		defer cc.ReleaseMessage(notification)
+		notification.SetCode(codes.Content)
+		notification.SetType(message.NonConfirmable)
+		notification.SetToken(token)
+		notification.SetObserve(observe)
+		notification.SetBody(bytes.NewReader([]byte("notification")))
+		return cc.WriteMessage(notification)
+	}
+	reset := func(mid int32) {
+		msg := cc.AcquireMessage(cc.Context())
+		defer cc.ReleaseMessage(msg)
+		msg.SetCode(codes.Empty)
+		msg.SetType(message.Reset)
+		msg.SetMessageID(mid)
+		cc.handleQNotificationAcknowledgement(msg)
+	}
+
+	register(1)
+	require.NoError(t, notify(11))
+	_, old := qNotificationRecordOf(t, cc, session, 11)
+	require.NotNil(t, old.observation, "a payload sent by the engine knows its registration")
+
+	register(2)
+	// A payload of the replaced registration recorded late.
+	late := cc.AcquireMessage(cc.Context())
+	defer cc.ReleaseMessage(late)
+	late.SetCode(codes.Content)
+	late.SetType(message.NonConfirmable)
+	late.SetMessageID(500)
+	late.SetToken(token)
+	late.SetObserve(11)
+	late.SetOptionUint32(message.QBlock2, 0)
+	rememberQNotification(t, cc, late)
+	cc.qRoutesMu.Lock()
+	record := cc.qNotifications.byMID[500]
+	record.observation = old.observation
+	cc.qNotifications.byMID[500] = record
+	cc.qRoutesMu.Unlock()
+
+	reset(500)
+	require.NoError(t, notify(12), "a Reset to a notification of a replaced registration must not end the newer one")
+	mid, current := qNotificationRecordOf(t, cc, session, 12)
+	require.NotNil(t, current.observation)
+	require.NotSame(t, old.observation, current.observation)
+
+	reset(mid)
+	require.ErrorIs(t, notify(13), blockwise.ErrQBlockObservationCanceled,
+		"a Reset to a notification of the registration ends it")
 }

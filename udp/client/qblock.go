@@ -1354,16 +1354,23 @@ func (cc *Conn) closeQBlocks() {
 	}
 }
 
-// checkQObservationCancellation forgets the Q-Block notifications sent on
-// the token of a registration or a deregistration. A deregistration repeats
-// the registration (RFC 7641 section 3.6), so both are a GET or a FETCH
-// (RFC 8132 section 2.4). A registration with the token of an existing one
-// replaces it (RFC 7641 section 4.1), so a late Reset to a notification sent
-// before it answers that notification, not the new registration, and must
-// not end the new one. Of a request sent in several Q-Block1 payloads, only
-// the first one carries the token of the observation, so the later ones are
-// skipped rather than searched for.
-func (cc *Conn) checkQObservationCancellation(msg *pool.Message) {
+// forgetQNotificationsOnObserveRequest forgets the Q-Block notifications sent
+// on the token of a registration or a deregistration. A deregistration
+// repeats the registration (RFC 7641 section 3.6), so both are a GET or a
+// FETCH (RFC 8132 section 2.4). A registration with the token of an existing
+// one replaces it (RFC 7641 section 4.1). We choose to keep a late Reset to a
+// notification of the earlier registration from ending the newer one, as the
+// engine does for a confirmable notification that fails: a record bound to
+// its registration cancels only that registration (see
+// cancelQNotificationObservation), so forgetting the records here mainly
+// frees them early, and covers the records that do not know their
+// registration. The records are forgotten before the request is handled,
+// even if it then fails; a Reset to a non-confirmable notification may be
+// treated as lost anyway (RFC 7641 section 4.5), and the Reset to a
+// confirmable one still reaches its own exchange. Of a request sent in
+// several Q-Block1 payloads, only the first one carries the token of the
+// observation, so the later ones are skipped rather than searched for.
+func (cc *Conn) forgetQNotificationsOnObserveRequest(msg *pool.Message) {
 	if msg.Code() != codes.GET && msg.Code() != codes.FETCH {
 		return
 	}
