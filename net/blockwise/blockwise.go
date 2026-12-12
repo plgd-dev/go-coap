@@ -3203,6 +3203,7 @@ func (b *BlockWise[C]) HandleWithResultAndUnpairedResponse(
 	if initialSkipsStored {
 		sendingMessageExist = false
 	}
+	b.dropWrittenRequestEndedBy(received.code, sendingExchangeKey)
 	if !sendingMessageExist || wantsToBeReceived(r) {
 		return b.handleIncomingMessage(w, r, received, newIncomingMessageContext(
 			maxSZX, maxMessageSize, remoteAddr,
@@ -3224,6 +3225,28 @@ func (b *BlockWise[C]) HandleWithResultAndUnpairedResponse(
 		b.finishSentTransfer(sendingMessageCode, requestExchangeKey, sendingExchangeKey, token, element)
 	}
 	return codes.IsResponseClassCode(received.code)
+}
+
+// dropWrittenRequestEndedBy drops the transfer of a request written with
+// WriteMessage that a response with code ends before its last block is sent:
+// a final response, unlike 2.31 Continue, means the peer takes no more blocks
+// of it (RFC 7959 section 2.3), so its token is free for a later request, e.g.
+// a new registration. A request sent with Do is removed by Do.
+func (b *BlockWise[C]) dropWrittenRequestEndedBy(code codes.Code, exchangeKey uint64) {
+	if !codes.IsResponseClassCode(code) || code == codes.Continue {
+		return
+	}
+	element := b.sendingMessagesCache.Load(exchangeKey)
+	if element == nil {
+		return
+	}
+	sending := element.Data()
+	sending.mutex.Lock()
+	written := sending.Message != nil && sending.local && !sending.trackedRequest && isRequestCode(sending.Code())
+	sending.mutex.Unlock()
+	if written {
+		b.deleteSendingMessageIfCurrent(exchangeKey, element)
+	}
 }
 
 // finishSentTransfer drops a transfer whose last block was just sent.
