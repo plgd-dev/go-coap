@@ -56,6 +56,8 @@ func (r *hookReader) Seek(offset int64, whence int) (int64, error) {
 	return r.reader.Seek(offset, whence)
 }
 
+// staleGuardTransfer is used by one goroutine at a time: tests that run a
+// block in a goroutine of their own order it with the test by channels.
 type staleGuardTransfer struct {
 	t         *testing.T
 	cc        *testClient
@@ -357,8 +359,7 @@ func TestBlockOverReassembledPayloadLimitDropsOnlyItsTransfer(t *testing.T) {
 }
 
 // A Block2 transfer created with a deadline that has already passed is
-// dropped, and its message returned to the pool. The request has ended, so
-// the response answers no request.
+// dropped, and its message returned to the pool.
 func TestBlock2TransferCreatedExpiredIsDropped(t *testing.T) {
 	s := newStaleGuardTransfer(t, codes.Content, message.Block2)
 	ctx, cancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
@@ -368,7 +369,27 @@ func TestBlock2TransferCreatedExpiredIsDropped(t *testing.T) {
 	require.Empty(t, s.delivered)
 	require.Zero(t, s.bw.receivingMessagesCache.Length())
 	require.Zero(t, s.cc.acquiredMessages())
-	require.Equal(t, 1, s.unpaired)
+	require.Len(t, s.errs, 1)
+	require.ErrorIs(t, s.errs[0], errReceivedTransferEnded)
+}
+
+// A Block2 block that waited for a transfer which expired meanwhile restarts
+// it also when the context of its request has ended, as that of the request
+// of an observation may have while the observation goes on.
+func TestBlock2RetryOfRequestWithEndedContextRestarts(t *testing.T) {
+	s := newStaleGuardTransfer(t, codes.Content, message.Block2)
+	ctx, cancel := context.WithCancel(t.Context())
+	s.requestCtx = ctx
+	s.first()
+	cancel()
+	late := &onDoneContext{Context: t.Context(), onDone: func() {
+		s.bw.CheckExpirations(time.Now().Add(2 * time.Minute))
+	}}
+	resp := s.handle(late, 1, false, bytes.NewReader(staleGuardLast), 0)
+	require.True(t, resp.answered)
+	require.Equal(t, codes.GET, resp.code)
+	require.Zero(t, resp.block2)
+	require.Zero(t, s.unpaired)
 	require.Empty(t, s.errs)
 }
 

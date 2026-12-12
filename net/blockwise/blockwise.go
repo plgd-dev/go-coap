@@ -3623,13 +3623,18 @@ func (b *BlockWise[C]) processReceivedBlockRetryingEndedTransfer(
 		// transfer (RFC 7959 sections 2.4 and 2.5); let it.
 		if observe {
 			// The first block of a notification gets a new token and so a
-			// transfer of its own, which no other block can complete or
-			// drop while it waits: there is nothing to look up again.
-			return b.processReceivedBlockOfTransfer(w, r, next, block, sentRequest, validUntil)
+			// transfer of its own, locked before it is published: no other
+			// block can complete or drop it. It ends only if it was created
+			// expired, which a retry would repeat.
+			return err
 		}
 		if block.blockType == message.Block2 {
 			// The request may have ended while the block waited, as when
 			// its Do returned: look it up again, as a later block would.
+			// This is not atomic with the end of the request, no more than
+			// the lookup in processReceivedBlock is: a request that ends
+			// right after it leaves a transfer that nobody completes, until
+			// it expires.
 			fresh, errS := b.getCurrentSentRequest(r, block)
 			if errS != nil {
 				return errS
@@ -3646,10 +3651,12 @@ func (b *BlockWise[C]) processReceivedBlockRetryingEndedTransfer(
 }
 
 // getCurrentSentRequest looks up the request that the Block2 response r
-// answers, as processReceivedBlock does. The caller releases it.
+// answers, as processReceivedBlock does. The caller releases it. Like there,
+// the context of the request does not matter: the request of an observation
+// may have ended while the observation, and so its transfers, go on.
 func (b *BlockWise[C]) getCurrentSentRequest(r *pool.Message, block receivedBlock) (*pool.Message, error) {
 	sentRequest, endpointMismatch := b.getSentRequestWithEndpointStatus(block.exchangeKey, block.token, block.remoteAddr)
-	if sentRequest != nil && (deregistration.IsLateNotification(sentRequest, r) || sentRequest.Context().Err() != nil) {
+	if sentRequest != nil && deregistration.IsLateNotification(sentRequest, r) {
 		b.cc.ReleaseMessage(sentRequest)
 		sentRequest = nil
 	}
