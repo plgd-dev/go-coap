@@ -65,9 +65,55 @@ func skipUnlessTrustedTempAncestors(t *testing.T, root string) {
 		if info.Mode().Perm()&0o022 != 0 && info.Mode()&os.ModeSticky == 0 {
 			t.Skipf("temporary directory ancestor %q is group- or world-writable without the sticky bit", dir)
 		}
-		if parent := filepath.Dir(dir); parent == dir {
+		if filepath.Dir(dir) == dir {
 			return
 		}
+	}
+}
+
+func TestValidateTrustedStoreDirectory(t *testing.T) {
+	root := privateTempDir(t)
+	sticky := filepath.Join(root, "sticky")
+	if err := os.Mkdir(sticky, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(sticky, 0o777|os.ModeSticky); err != nil {
+		t.Fatal(err)
+	}
+	writable := filepath.Join(root, "writable")
+	if err := os.Mkdir(writable, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(writable, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(root, "file")
+	if err := os.WriteFile(file, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(root, "link")
+	if err := os.Symlink(root, link); err != nil {
+		t.Fatal(err)
+	}
+	tests := []struct {
+		name    string
+		path    string
+		wantErr bool
+	}{
+		{name: "private", path: root},
+		{name: "sticky writable", path: sticky},
+		{name: "writable without sticky bit", path: writable, wantErr: true},
+		{name: "regular file", path: file, wantErr: true},
+		{name: "symlink to trusted directory", path: link, wantErr: true},
+		{name: "missing", path: filepath.Join(root, "missing"), wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := validateTrustedStoreDirectory(tt.path)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("validateTrustedStoreDirectory(%q) error = %v, wantErr %v", tt.path, err, tt.wantErr)
+			}
+		})
 	}
 }
 
