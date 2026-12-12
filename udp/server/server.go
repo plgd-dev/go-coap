@@ -49,8 +49,11 @@ type Server struct {
 	// peerConns lists, per remote endpoint (endpointKeyOn), the open
 	// connections in conns, oldest first, so a datagram sent to a wildcard
 	// local address (multicast or broadcast) continues on the peer's connection.
-	peerConns      map[string][]peerConn
-	broadcastAddrs *broadcastAddrs
+	peerConns map[string][]peerConn
+	// wildcardLocalKeys holds, per conn keyed by a wildcard local address, the key (connKeyOn) of the
+	// concrete local address it took its first unicast datagram for (see adoptLocalAddr).
+	wildcardLocalKeys map[*client.Conn]string
+	broadcastAddrs    *broadcastAddrs
 	// openPeers and closingPeers count, per remote endpoint (endpointKeyOn),
 	// the connections whose close has not started yet and those whose close
 	// (waiting for active handlers, then OnClose callbacks) is still running,
@@ -147,6 +150,7 @@ func New(opt ...Option) *Server {
 		doneCancel:        doneCancel,
 		conns:             make(map[string]*client.Conn),
 		peerConns:         make(map[string][]peerConn),
+		wildcardLocalKeys: make(map[*client.Conn]string),
 		broadcastAddrs:    newBroadcastAddrs(),
 		openPeers:         make(map[string]int),
 		closingPeers:      make(map[string]int),
@@ -612,6 +616,7 @@ func (s *Server) detachSessions() (map[string]*client.Conn, func()) {
 	conns := s.conns
 	s.conns = make(map[string]*client.Conn)
 	s.peerConns = make(map[string][]peerConn)
+	s.wildcardLocalKeys = make(map[*client.Conn]string)
 	if len(conns) == 0 {
 		return nil, func() {
 			// nothing was registered as pending
@@ -743,6 +748,12 @@ func connKeyOn(raddr, laddr *net.UDPAddr, ifIndex int) string {
 		normalizedLocalAddr.IP = nil
 		normalizedLocalAddr.Zone = ""
 	}
+	if ifIndex > 0 && normalizedLocalAddr.IP.IsLinkLocalUnicast() {
+		// A link-local address of the server is reachable only on its link, which the
+		// interface identifies: an exchange to it is keyed per interface, as one with a
+		// link-local peer is.
+		normalizedLocalAddr.Zone = strconv.Itoa(ifIndex)
+	}
 	return endpointKeyOn(raddr, ifIndex) + "-" + normalizedLocalAddr.String()
 }
 
@@ -784,46 +795,109 @@ func toWildcardLocalAddr(laddr *net.UDPAddr) *net.UDPAddr {
 }
 
 // findConn returns the conn of a datagram from raddr to laddr that arrived on the interface ifIndex
-// (0 when unknown). A conn created by NewConn knows no interface, so it gets the datagrams of an IPv4
-// link-local peer that no conn on their interface takes, e.g. the responses to its requests. An exact
-// local address is matched before a wildcard one: a conn on the interface first, then one created by
-// NewConn.
+// (0 when unknown). An exact local address is matched before a wildcard one, the conn keyed by the
+// interface before one keyed by none (see findConnAt).
+//
+// A conn keyed by a wildcard local address, e.g. one created by NewConn, takes the unicast datagrams of
+// one concrete local address only, the first it gets (see adoptLocalAddr). A datagram that a routable
+// peer sends to a link-local address of the server never falls back to it: it gets a conn of its own,
+// keyed by its interface, so that it neither pins the peer's conn to that interface nor gives it a
+// link-local source.
 //
 // Caller holds connsMutex.
 func (s *Server) findConn(raddr, laddr *net.UDPAddr, ifIndex int) *client.Conn {
 	if cc := s.findConnAt(raddr, laddr, ifIndex); cc != nil {
 		return cc
 	}
+	if !localAddrCanFallbackToWildcard(laddr) || (laddr.IP.IsLinkLocalUnicast() && !raddr.IP.IsLinkLocalUnicast()) {
+		return nil
+	}
 	// NewConn on a wildcard listener is keyed by wildcard local address, but
 	// incoming packets can carry a concrete destination address.
-	if localAddrCanFallbackToWildcard(laddr) {
-		return s.findConnAt(raddr, toWildcardLocalAddr(laddr), ifIndex)
+	cc := s.findConnAt(raddr, toWildcardLocalAddr(laddr), ifIndex)
+	if cc == nil {
+		return nil
+	}
+	return s.adoptLocalAddr(cc, connKeyOn(raddr, laddr, ifIndex))
+}
+
+// adoptLocalAddr returns cc, a conn keyed by a wildcard local address, for a unicast datagram keyed by
+// key, when key is the first one cc takes, or nil when cc took another. A conn sends its messages from
+// one local address, the destination of the request they answer (RFC 7252, Section 5.3.2), such as
+// the registration of an observation (RFC 7641, Section 3.2); a request sent to another local address
+// gets a conn of its own instead. Caller holds connsMutex.
+func (s *Server) adoptLocalAddr(cc *client.Conn, key string) *client.Conn {
+	adopted, ok := s.wildcardLocalKeys[cc]
+	if !ok {
+		s.wildcardLocalKeys[cc] = key
+		return cc
+	}
+	if adopted == key {
+		return cc
 	}
 	return nil
 }
 
-// findConnAt returns the conn keyed by raddr and laddr on the interface ifIndex, or the one keyed by
-// no interface. Caller holds connsMutex.
+// findConnAt returns the conn keyed by raddr and laddr on the interface ifIndex or, when there is
+// none, the one keyed by no interface, e.g. one created by NewConn, unless that one is pinned to
+// another interface (see pinCompatible). Caller holds connsMutex.
 func (s *Server) findConnAt(raddr, laddr *net.UDPAddr, ifIndex int) *client.Conn {
 	if cc := s.conns[connKeyOn(raddr, laddr, ifIndex)]; cc != nil || ifIndex == 0 {
 		return cc
 	}
-	return s.conns[connKeyOn(raddr, laddr, 0)]
+	if cc := s.conns[connKeyOn(raddr, laddr, 0)]; cc != nil && pinCompatible(cc, ifIndex) {
+		return cc
+	}
+	return nil
+}
+
+// pinCompatible reports whether a datagram that arrived on the interface ifIndex may continue on cc,
+// a conn keyed by no interface: cc is not pinned yet, or pinned to that interface. Once pinned, the
+// conn is the conn of its interface, and the same address on another link gets a conn of its own.
+func pinCompatible(cc *client.Conn, ifIndex int) bool {
+	pinned := cc.ReplyInterface(nil)
+	return ifIndex == 0 || pinned == 0 || pinned == ifIndex
 }
 
 // findOpenConn returns the conn that takes a datagram from raddr to laddr that arrived on the interface
 // ifIndex, if there is one: its own conn, or for a wildcard local address an open conn of the peer on
-// the interface, or one created by NewConn. Caller holds connsMutex.
+// the interface, or one keyed by no interface. Caller holds connsMutex.
 func (s *Server) findOpenConn(raddr, laddr *net.UDPAddr, ifIndex int) *client.Conn {
 	if cc := s.findConn(raddr, laddr, ifIndex); cc != nil {
 		return cc
 	}
+	if ifIndex == 0 {
+		if cc := s.findScopedConn(raddr, laddr); cc != nil {
+			return cc
+		}
+	}
 	endpoint := endpointKeyOn(raddr, ifIndex)
-	if cc := s.findPeerConn(endpoint, laddr, ifIndex); cc != nil {
+	if cc := s.findPeerConn(endpoint, laddr, ifIndex, false); cc != nil {
 		return cc
 	}
 	if unzoned := getEndpointKey(raddr); unzoned != endpoint {
-		return s.findPeerConn(unzoned, laddr, ifIndex)
+		return s.findPeerConn(unzoned, laddr, ifIndex, true)
+	}
+	return nil
+}
+
+// findScopedConn returns the oldest open conn keyed by an interface that a lookup without one, such as
+// NewConn, finds for raddr and the concrete local address laddr: one of an IPv4 link-local peer, or one
+// keyed by a link-local local address. Its peer's datagrams continue on it, so a second conn keyed by no
+// interface would send requests whose responses never reach it. peerConns lists such a conn under the
+// endpoint without an interface as well. Caller holds connsMutex.
+func (s *Server) findScopedConn(raddr, laddr *net.UDPAddr) *client.Conn {
+	if isWildcardLocalAddr(laddr) {
+		// findPeerConn takes any open conn of the peer.
+		return nil
+	}
+	for _, pc := range s.peerConns[getEndpointKey(raddr)] {
+		if pc.ifIndex == 0 || pc.cc.Context().Err() != nil {
+			continue
+		}
+		if s.conns[connKeyOn(raddr, laddr, pc.ifIndex)] == pc.cc {
+			return pc.cc
+		}
 	}
 	return nil
 }
@@ -833,6 +907,9 @@ func (s *Server) findOpenConn(raddr, laddr *net.UDPAddr, ifIndex int) *client.Co
 type peerConn struct {
 	cc      *client.Conn
 	ifIndex int
+	// linkLocalOnly marks a conn of a routable peer keyed by a link-local local address: it sends from
+	// that address, so it never takes the peer's datagrams sent to a wildcard local address.
+	linkLocalOnly bool
 }
 
 // isWildcardLocalAddr reports whether laddr names no concrete local address: an unspecified address
@@ -853,14 +930,17 @@ func isWildcardLocalAddr(laddr *net.UDPAddr) bool {
 // subnets, where the same peer endpoint is reachable on two interfaces, are the only case where
 // the preference matters.
 //
+// When unzoned is set, endpoint is the key of an IPv4 link-local peer that names no interface, and a
+// conn pinned to another interface than ifIndex is skipped (see pinCompatible).
+//
 // Caller holds connsMutex.
-func (s *Server) findPeerConn(endpoint string, laddr *net.UDPAddr, ifIndex int) *client.Conn {
+func (s *Server) findPeerConn(endpoint string, laddr *net.UDPAddr, ifIndex int, unzoned bool) *client.Conn {
 	if !isWildcardLocalAddr(laddr) {
 		return nil
 	}
 	var oldest *client.Conn
 	for _, pc := range s.peerConns[endpoint] {
-		if pc.cc.Context().Err() != nil {
+		if pc.linkLocalOnly || pc.cc.Context().Err() != nil || (unzoned && !pinCompatible(pc.cc, ifIndex)) {
 			continue
 		}
 		if ifIndex == 0 || pc.ifIndex == ifIndex {
@@ -1014,7 +1094,12 @@ func (s *Server) getOrCreateConnOn(udpConn *coapNet.UDPConn, raddr, laddr *net.U
 	context.AfterFunc(cc.Context(), func() { closer() })
 	cc.AddOnClose(func() { s.onConnClose(key, endpoint, midEndpoint, tracked, cc) })
 	s.conns[key] = cc
-	s.peerConns[endpoint] = append(s.peerConns[endpoint], peerConn{cc: cc, ifIndex: ifIndex})
+	pc := peerConn{cc: cc, ifIndex: ifIndex, linkLocalOnly: laddr.IP.IsLinkLocalUnicast() && !raddr.IP.IsLinkLocalUnicast()}
+	s.peerConns[endpoint] = append(s.peerConns[endpoint], pc)
+	if midEndpoint != endpoint {
+		// Listed under the endpoint without an interface too, for findScopedConn and findPeerConn.
+		s.peerConns[midEndpoint] = append(s.peerConns[midEndpoint], pc)
+	}
 	s.openPeers[endpoint]++
 	return cc, true, nil
 }
@@ -1092,6 +1177,8 @@ func (s *Server) newConnCloser(key, endpoint string, cc *client.Conn, session *S
 				delete(s.conns, key)
 			}
 			s.removePeerConn(endpoint, cc)
+			// A conn keyed by an interface is listed under the endpoint without one as well.
+			s.removePeerConn(getEndpointKey(session.raddr), cc)
 			s.connsMutex.Unlock()
 			if err := session.Close(); err != nil {
 				s.cfg.Errors(fmt.Errorf("cannot close session: %w", err))
@@ -1133,6 +1220,10 @@ func (s *Server) onConnClose(key, endpoint, midEndpoint string, tracked bool, cc
 		delete(s.conns, key)
 	}
 	s.removePeerConn(endpoint, cc)
+	if midEndpoint != endpoint {
+		s.removePeerConn(midEndpoint, cc)
+	}
+	delete(s.wildcardLocalKeys, cc)
 	s.connsMutex.Unlock()
 	if releaseErr != nil {
 		s.cfg.Errors(releaseErr)

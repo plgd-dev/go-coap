@@ -25,7 +25,7 @@ func TestSetControlInformationNil(t *testing.T) {
 	cc.setControlInformation(nil)
 
 	require.Equal(t, int64(7), cc.interfaceIndex.Load(), "a datagram without control information keeps the pinned interface")
-	require.Nil(t, cc.localAddr.Load())
+	require.True(t, cc.localAddr.Load().Equal(addr), "a datagram without control information keeps the source")
 }
 
 func TestSetControlInformationUnicastCopiesAddress(t *testing.T) {
@@ -45,7 +45,7 @@ func TestSetControlInformationUnicastCopiesAddress(t *testing.T) {
 	require.True(t, stored.Equal(expected))
 }
 
-func TestSetControlInformationMulticastClearsAddress(t *testing.T) {
+func TestSetControlInformationMulticastKeepsAddress(t *testing.T) {
 	cc, session := newTestConnWithSession(t)
 	// The zone of an IPv6 link-local peer is the interface its datagrams arrive on.
 	session.raddr = &net.UDPAddr{IP: net.ParseIP("fe80::50"), Port: 5683, Zone: "11"}
@@ -55,10 +55,10 @@ func TestSetControlInformationMulticastClearsAddress(t *testing.T) {
 	cc.setControlInformation(&coapNet.ControlMessage{Dst: net.ParseIP("ff02::1"), IfIndex: 11})
 
 	require.Equal(t, int64(11), cc.interfaceIndex.Load())
-	require.Nil(t, cc.localAddr.Load())
+	require.True(t, cc.localAddr.Load().Equal(addr), "a group destination identifies no source and keeps the conn's")
 }
 
-func TestSetControlInformationBroadcastClearsAddress(t *testing.T) {
+func TestSetControlInformationBroadcastKeepsAddress(t *testing.T) {
 	var cc Conn
 	addr := net.ParseIP("192.0.2.1").To4()
 	cc.localAddr.Store(&addr)
@@ -69,7 +69,7 @@ func TestSetControlInformationBroadcastClearsAddress(t *testing.T) {
 
 	// The response is unicast to the peer (RFC 7252, Section 8.2), so routing picks its interface.
 	require.Zero(t, cc.interfaceIndex.Load())
-	require.Nil(t, cc.localAddr.Load())
+	require.True(t, cc.localAddr.Load().Equal(addr))
 	require.Nil(t, cc.responseControlMessage(cm).Src, "a reply never comes from a broadcast address")
 	require.Zero(t, cc.responseControlMessage(cm).IfIndex)
 
@@ -177,10 +177,11 @@ func TestSetControlInformationLinkLocalPeerKeepsInterfaceIndexForUnicast(t *test
 	}
 }
 
-// TestGlobalPeerToLinkLocalDestinationIsNotPinned checks that a datagram a routable peer sends to a
-// link-local address of the server gets its direct reply through the interface it arrived on, but
-// does not pin the conn: the later messages to the peer follow routing.
-func TestGlobalPeerToLinkLocalDestinationIsNotPinned(t *testing.T) {
+// TestLinkLocalDestinationPinsConn checks a conn whose requests a routable peer sends to a link-local
+// address of the server, which the server keys by that address and interface: the direct reply and
+// the later messages, such as notifications of an observation registered there, leave through that
+// interface from that address (RFC 7641, Section 3.2), and never off the link (RFC 3927, Section 2.6.2).
+func TestLinkLocalDestinationPinsConn(t *testing.T) {
 	cc, session := newTestConnWithSession(t)
 	linkLocal := net.ParseIP("169.254.1.1").To4()
 
@@ -207,7 +208,7 @@ func TestGlobalPeerToLinkLocalDestinationIsNotPinned(t *testing.T) {
 	require.NotNil(t, reply)
 	require.Equal(t, 3, reply.IfIndex, "the direct reply leaves the link the request came from")
 	require.True(t, reply.Src.Equal(linkLocal))
-	require.Zero(t, cc.interfaceIndex.Load(), "a routable peer is never pinned")
+	require.Equal(t, int64(3), cc.interfaceIndex.Load())
 
 	notification := cc.AcquireMessage(context.Background())
 	notification.SetType(message.NonConfirmable)
@@ -217,11 +218,50 @@ func TestGlobalPeerToLinkLocalDestinationIsNotPinned(t *testing.T) {
 	require.NoError(t, cc.WriteMessage(notification))
 	written := session.lastWritten()
 	require.NotNil(t, written)
-	require.Zero(t, written.ControlMessage().GetIfIndex())
-	if cm := written.ControlMessage(); cm != nil {
-		require.False(t, cm.Src.IsLinkLocalUnicast(), "a message leaving the link never comes from a link-local address")
-	}
+	cm := written.ControlMessage()
+	require.NotNil(t, cm)
+	require.Equal(t, 3, cm.IfIndex, "a notification stays on the link of its registration")
+	require.True(t, cm.Src.Equal(linkLocal), "a notification comes from the destination of its registration")
+}
+
+// TestSetControlInformationTakesSourceOnlyFromPinnedInterface checks that a pinned conn never pairs its
+// interface with a source taken from a datagram that arrived on another interface.
+func TestSetControlInformationTakesSourceOnlyFromPinnedInterface(t *testing.T) {
+	cc, session := newTestConnWithSession(t)
+	session.raddr = &net.UDPAddr{IP: net.IPv4(169, 254, 10, 20).To4(), Port: 5683}
+
+	// A group datagram pins the conn but names no source.
+	cc.setControlInformation(&coapNet.ControlMessage{Dst: net.IPv4(224, 0, 1, 187).To4(), IfIndex: 2})
+	require.Equal(t, int64(2), cc.interfaceIndex.Load())
 	require.Nil(t, cc.localAddr.Load())
+
+	cc.setControlInformation(&coapNet.ControlMessage{Dst: net.IPv4(192, 0, 2, 3).To4(), IfIndex: 3})
+	require.Nil(t, cc.localAddr.Load(), "a destination of another interface is not the conn's source")
+
+	onLink := net.IPv4(169, 254, 1, 1).To4()
+	cc.setControlInformation(&coapNet.ControlMessage{Dst: onLink, IfIndex: 2})
+	require.True(t, cc.localAddr.Load().Equal(onLink))
+	require.Equal(t, int64(2), cc.interfaceIndex.Load())
+}
+
+// TestSetControlInformationKeepsFirstSource checks the source of the later messages of a conn that gets
+// requests sent to two local addresses: the destination of the first one. The server gives a request
+// sent to another local address a conn of its own, so this conn answers only requests sent to the first.
+func TestSetControlInformationKeepsFirstSource(t *testing.T) {
+	cc, session := newTestConnWithSession(t)
+	first := net.IPv4(203, 0, 113, 10).To4()
+	cc.setControlInformation(&coapNet.ControlMessage{Dst: first, IfIndex: 2})
+	cc.setControlInformation(&coapNet.ControlMessage{Dst: net.IPv4(203, 0, 113, 11).To4(), IfIndex: 2})
+
+	notification := cc.AcquireMessage(context.Background())
+	notification.SetType(message.NonConfirmable)
+	notification.SetCode(codes.Content)
+	notification.SetMessageID(7)
+	require.NoError(t, cc.WriteMessage(notification))
+	cm := session.lastWritten().ControlMessage()
+	require.NotNil(t, cm)
+	require.True(t, cm.Src.Equal(first), "Src=%v want %v", cm.Src, first)
+	require.Zero(t, cm.IfIndex)
 }
 
 func TestWriteEmptyAcknowledgementRepliesThroughRequestInterface(t *testing.T) {

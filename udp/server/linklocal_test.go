@@ -154,16 +154,20 @@ func TestFindConnPrefersExactLocalAddressOverZonedWildcard(t *testing.T) {
 	require.Same(t, unzonedExact, s.findConn(peer, local, 2))
 	s.conns[connKeyOn(peer, local, 2)] = zonedExact
 	require.Same(t, zonedExact, s.findConn(peer, local, 2))
+	// The stubs are not pinned, so the conn keyed by no interface takes another interface too; a pinned
+	// one does not (TestSameIPv4LinkLocalAddressOnTwoLinks).
 	require.Same(t, unzonedExact, s.findConn(peer, local, 3))
 }
 
-func TestNewConnToIPv4LinkLocalPeerKeepsFirstInterface(t *testing.T) {
+// TestNewConnToIPv4LinkLocalPeerIsTakenOnlyOnItsInterface checks that a conn created by NewConn, which
+// knows no interface, takes the peer's datagrams until the first one pins it, and then only those of
+// its interface: the same address on another link, another device or a forged datagram, gets a conn of
+// its own.
+func TestNewConnToIPv4LinkLocalPeerIsTakenOnlyOnItsInterface(t *testing.T) {
 	s, l := newLinkLocalTestServer(t)
 	peer := &net.UDPAddr{IP: net.IPv4(169, 254, 10, 20), Port: 5683}
 	local := net.IPv4(169, 254, 1, 1).To4()
 
-	// A conn created by NewConn knows no interface: it takes the peer's
-	// datagrams and is pinned to the interface of the first one.
 	cc, _, err := s.getConn(l, peer, nil)
 	require.NoError(t, err)
 	require.Zero(t, cc.ReplyInterface(nil))
@@ -173,34 +177,143 @@ func TestNewConnToIPv4LinkLocalPeerKeepsFirstInterface(t *testing.T) {
 	require.Same(t, cc, got)
 	require.Equal(t, 2, cc.ReplyInterface(nil))
 
-	forged := &coapNet.ControlMessage{Dst: local, IfIndex: 3}
-	got, created = receive(t, s, l, peer, forged)
-	require.False(t, created)
-	require.Same(t, cc, got)
+	other, created := receive(t, s, l, peer, &coapNet.ControlMessage{Dst: local, IfIndex: 3})
+	require.True(t, created)
+	require.NotSame(t, cc, other)
 	require.Equal(t, 2, cc.ReplyInterface(nil), "a datagram from another interface must not move the peer")
-	require.Equal(t, 2, cc.ReplyInterface(forged), "a reply to it, such as an RST, leaves through the pinned interface")
+	require.Equal(t, 3, other.ReplyInterface(nil))
 }
 
-func TestGlobalPeerIsNotPinnedByLinkLocalDestination(t *testing.T) {
+// TestSameIPv4LinkLocalAddressOnTwoLinks checks that a device on another link, with the address of a
+// peer whose NewConn conn is pinned, gets its own conn for its group and unicast datagrams.
+func TestSameIPv4LinkLocalAddressOnTwoLinks(t *testing.T) {
+	s, l := newLinkLocalTestServer(t)
+	peer := &net.UDPAddr{IP: net.IPv4(169, 254, 10, 20), Port: 5683}
+	listenerAddr, err := s.getListenerLocalAddr(l)
+	require.NoError(t, err)
+	local := &net.UDPAddr{IP: net.IPv4(169, 254, 1, 1).To4(), Port: listenerAddr.Port}
+
+	first, _, err := s.getConn(l, peer, local)
+	require.NoError(t, err)
+	got, _ := receive(t, s, l, peer, &coapNet.ControlMessage{Dst: local.IP, IfIndex: 2})
+	require.Same(t, first, got)
+	require.Equal(t, 2, first.ReplyInterface(nil))
+
+	group, created := receive(t, s, l, peer, &coapNet.ControlMessage{Dst: net.IPv4(224, 0, 1, 187).To4(), IfIndex: 3})
+	require.True(t, created, "a conn pinned to another interface does not take the group datagram")
+	unicast, created := receive(t, s, l, peer, &coapNet.ControlMessage{Dst: local.IP, IfIndex: 3})
+	require.False(t, created)
+	require.Same(t, group, unicast, "the unicast datagram continues the second device's exchange")
+	require.Equal(t, 3, group.ReplyInterface(nil))
+	require.Equal(t, 2, first.ReplyInterface(nil))
+}
+
+// TestGlobalPeerToLinkLocalAddressGetsConnPerInterface checks that a datagram a routable peer sends to a
+// link-local address of the server does not fall back to the peer's wildcard conn: it gets a conn keyed
+// by that address and interface, pinned to the interface and sending from that address, so that its
+// notifications match the registration and stay on the link.
+func TestGlobalPeerToLinkLocalAddressGetsConnPerInterface(t *testing.T) {
 	s, l := newLinkLocalTestServer(t)
 	peer := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 7), Port: 5683}
+	linkLocal := net.IPv4(169, 254, 1, 1).To4()
 
-	// The wildcard conn created by NewConn takes the datagrams the peer sends
-	// to any local address, including a link-local one.
 	cc, _, err := s.getConn(l, peer, nil)
 	require.NoError(t, err)
-	toLinkLocal := &coapNet.ControlMessage{Dst: net.IPv4(169, 254, 1, 1).To4(), IfIndex: 3}
-	got, created := receive(t, s, l, peer, toLinkLocal)
+	onLink3, created := receive(t, s, l, peer, &coapNet.ControlMessage{Dst: linkLocal, IfIndex: 3})
+	require.True(t, created)
+	require.NotSame(t, cc, onLink3)
+	require.Zero(t, cc.ReplyInterface(nil), "the peer's other messages follow routing")
+	require.Equal(t, 3, onLink3.ReplyInterface(nil))
+	session, ok := onLink3.Session().(*Session)
+	require.True(t, ok)
+	require.True(t, session.localIP.Equal(linkLocal), "the conn sends from the link-local address")
+
+	again, created := receive(t, s, l, peer, &coapNet.ControlMessage{Dst: linkLocal, IfIndex: 3})
 	require.False(t, created)
-	require.Same(t, cc, got)
-	require.Zero(t, cc.ReplyInterface(nil), "later messages to a routable peer follow routing")
-	require.Equal(t, 3, cc.ReplyInterface(toLinkLocal), "the direct reply leaves the link it came from")
+	require.Same(t, onLink3, again)
+	onLink4, created := receive(t, s, l, peer, &coapNet.ControlMessage{Dst: linkLocal, IfIndex: 4})
+	require.True(t, created)
+	require.NotSame(t, onLink3, onLink4)
 
 	// A broadcast to the link-local network addresses a group, not a link-local endpoint.
 	broadcast := &coapNet.ControlMessage{Dst: net.IPv4(169, 254, 255, 255).To4(), IfIndex: 4}
-	got, _ = receive(t, s, l, peer, broadcast)
-	require.Same(t, cc, got, "a broadcast continues on the peer's conn")
+	got, _ := receive(t, s, l, peer, broadcast)
 	require.True(t, broadcast.IsGroup())
-	require.Zero(t, cc.ReplyInterface(broadcast))
+	require.Zero(t, got.ReplyInterface(broadcast))
 	require.Zero(t, cc.ReplyInterface(nil))
+}
+
+// TestWildcardConnTakesOneLocalAddress checks that a conn keyed by a wildcard local address takes the
+// unicast datagrams of the first concrete local address only: a request sent to another local address
+// gets a conn of its own, so each conn sends its notifications from the address of their registration.
+func TestWildcardConnTakesOneLocalAddress(t *testing.T) {
+	s, l := newLinkLocalTestServer(t)
+	peer := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 7), Port: 5683}
+	first := &coapNet.ControlMessage{Dst: net.IPv4(203, 0, 113, 10).To4(), IfIndex: 2}
+
+	cc, _, err := s.getConn(l, peer, nil)
+	require.NoError(t, err)
+	got, created := receive(t, s, l, peer, first)
+	require.False(t, created)
+	require.Same(t, cc, got)
+
+	other, created := receive(t, s, l, peer, &coapNet.ControlMessage{Dst: net.IPv4(203, 0, 113, 11).To4(), IfIndex: 2})
+	require.True(t, created)
+	require.NotSame(t, cc, other)
+
+	got, created = receive(t, s, l, peer, first)
+	require.False(t, created)
+	require.Same(t, cc, got)
+}
+
+// TestNewConnReturnsConnOfTheInterface checks that NewConn, which names no interface, returns the
+// conn a peer already has on an interface instead of creating a second one, whose requests would get
+// their responses on the first: for an IPv4 link-local peer and for a link-local local address.
+func TestNewConnReturnsConnOfTheInterface(t *testing.T) {
+	s, l := newLinkLocalTestServer(t)
+	listenerAddr, err := s.getListenerLocalAddr(l)
+	require.NoError(t, err)
+	local := &net.UDPAddr{IP: net.IPv4(169, 254, 1, 1).To4(), Port: listenerAddr.Port}
+
+	for _, peer := range []*net.UDPAddr{
+		{IP: net.IPv4(169, 254, 10, 20), Port: 5683},
+		{IP: net.IPv4(198, 51, 100, 7), Port: 5683},
+	} {
+		scoped, created := receive(t, s, l, peer, &coapNet.ControlMessage{Dst: local.IP, IfIndex: 2})
+		require.True(t, created)
+
+		// Even at the connection limit, NewConn gets the existing conn.
+		s.cfg.MaxConnections = uint32(len(s.conns))
+		cc, created, err := s.getConn(l, peer, local)
+		require.NoError(t, err, "%v", peer)
+		require.False(t, created)
+		require.Same(t, scoped, cc, "%v", peer)
+		if peer.IP.IsLinkLocalUnicast() {
+			cc, created, err = s.getConn(l, peer, nil)
+			require.NoError(t, err)
+			require.False(t, created)
+			require.Same(t, scoped, cc, "NewConn without a local address")
+		}
+		s.cfg.MaxConnections = 0
+	}
+}
+
+// TestRoutablePeerWildcardDatagramSkipsLinkLocalAddressConn checks that the conn a routable peer has
+// for a link-local address of the server, which sends from that address, takes neither its group
+// datagrams nor NewConn without a local address: their messages leave the link.
+func TestRoutablePeerWildcardDatagramSkipsLinkLocalAddressConn(t *testing.T) {
+	s, l := newLinkLocalTestServer(t)
+	peer := &net.UDPAddr{IP: net.IPv4(198, 51, 100, 7), Port: 5683}
+
+	scoped, created := receive(t, s, l, peer, &coapNet.ControlMessage{Dst: net.IPv4(169, 254, 1, 1).To4(), IfIndex: 2})
+	require.True(t, created)
+	group, created := receive(t, s, l, peer, &coapNet.ControlMessage{Dst: net.IPv4(224, 0, 1, 187).To4(), IfIndex: 2})
+	require.True(t, created)
+	require.NotSame(t, scoped, group)
+	require.Zero(t, group.ReplyInterface(nil))
+
+	cc, created, err := s.getConn(l, peer, nil)
+	require.NoError(t, err)
+	require.False(t, created)
+	require.Same(t, group, cc, "NewConn without a local address continues on the routable conn")
 }

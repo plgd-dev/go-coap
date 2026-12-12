@@ -2637,35 +2637,48 @@ func (cc *Conn) handlePong(w *responsewriter.ResponseWriter[*Conn], r *pool.Mess
 	cc.sendPong(w, r)
 }
 
+// setControlInformation takes in the control message of a datagram that reached the connection: it pins
+// the connection to the interface of a link-local exchange (pinInterface), and the destination of its
+// first unicast datagram becomes the source of the connection's later messages, such as notifications.
+//
+// A connection sends from one local address, the destination of the requests it answers (RFC 7252,
+// Section 5.3.2), as a notification must come from the destination of its registration (RFC 7641,
+// Section 3.2). The server gives a request sent to another local address a connection of its own, so a
+// later datagram never changes the source; a datagram sent to a group, which identifies no source, and
+// a datagram without a control message leave it as it is.
 func (cc *Conn) setControlInformation(cm *coapNet.ControlMessage) {
 	cc.pinInterface(cm)
-	src := cm.ReplySource()
-	// A link-local address is not a source for messages that leave the link (RFC 3927, Section 2.6.2), and
-	// the later messages to a routable peer follow routing: they keep the system's choice of the source.
-	// The direct reply to such a datagram still comes from its destination (upsertReplyControlInformation).
-	if src == nil || (src.IsLinkLocalUnicast() && !cc.remoteIP().IsLinkLocalUnicast()) {
-		cc.localAddr.Store(nil)
+	// The source of a pinned connection is an address of its interface: a datagram that arrived on
+	// another one, which the server does not give such a connection, never provides it.
+	if pinned := int(cc.interfaceIndex.Load()); pinned != 0 && cm.GetIfIndex() != 0 && cm.GetIfIndex() != pinned {
 		return
 	}
-	cc.localAddr.Store(&src)
+	if src := cm.ReplySource(); src != nil {
+		cc.localAddr.CompareAndSwap(nil, &src)
+	}
 }
 
-// pinInterface pins the connection of a link-local peer to the interface its first datagram arrived on,
-// which then carries every message to the peer. Any datagram pins, well-formed or not, as it may get a
-// reply: the first datagram that reaches the connection wins for the connection's lifetime. A link-local peer is reachable only on its own link, so
-// routing cannot pick the interface for it; the server gives such a peer a connection per interface, so
-// only a datagram from that interface reaches it, except on a connection created by NewConn. The pin
-// depends on the peer only: the messages to any other peer follow routing, as the sender of a datagram
-// chooses the interface it arrives on (see ControlMessage.ReplyIfIndex).
+// pinInterface pins a connection whose exchanges are link-local to the interface its first datagram
+// arrived on, which then carries every message of the connection. An exchange is link-local when the
+// peer, or the local address it is sent to, is a link-local address: such an address is reachable only
+// on its own link, so routing cannot pick the interface. The server keys these connections by interface
+// (or by the zone of an IPv6 peer), so only datagrams from that interface reach them, except a
+// connection created by NewConn, which takes them only until it is pinned. Any datagram pins, well-formed
+// or not, as it may get a reply. Messages of any other exchange follow routing, as the sender of a
+// datagram chooses the interface it arrives on (see ControlMessage.ReplyIfIndex).
 func (cc *Conn) pinInterface(cm *coapNet.ControlMessage) {
-	if ifIndex := cm.GetIfIndex(); ifIndex != 0 && cc.remoteIP().IsLinkLocalUnicast() {
+	if cm.GetIfIndex() == 0 {
+		return
+	}
+	if ifIndex := cm.ReplyIfIndex(cc.remoteIP()); ifIndex != 0 {
 		cc.interfaceIndex.CompareAndSwap(0, int64(ifIndex))
 	}
 }
 
 // ReplyInterface returns the index of the interface a reply to a datagram received with cm leaves
-// through, or 0 when routing chooses it: the pinned interface of a link-local peer, otherwise the
-// arrival interface of a datagram sent to a link-local unicast address, otherwise 0.
+// through, or 0 when routing chooses it: the interface the connection is pinned to, otherwise the
+// arrival interface of a link-local exchange (see ControlMessage.ReplyIfIndex), otherwise 0. With a nil
+// cm it returns the pinned interface, which carries the messages that answer no datagram.
 func (cc *Conn) ReplyInterface(cm *coapNet.ControlMessage) int {
 	if pinned := int(cc.interfaceIndex.Load()); pinned != 0 {
 		return pinned
