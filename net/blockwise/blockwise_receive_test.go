@@ -1150,6 +1150,43 @@ func TestBlockWiseReceiveBlock1UsesFinalRequestMetadata(t *testing.T) {
 	require.Same(t, finalControl, r.controlMessages[0])
 }
 
+// TestBlockWiseMessageGuardWaitIgnoresReplacedContext checks that a block
+// waiting for a transfer does not use the context of the reassembled message,
+// which the block that completes the transfer replaces with its own.
+func TestBlockWiseMessageGuardWaitIgnoresReplacedContext(t *testing.T) {
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	t.Run("after replacement", func(t *testing.T) {
+		mg := newRequestGuard(pool.NewMessage(t.Context()), 0, 0, blockProtectionIdentity{})
+		require.NoError(t, acquireMessageGuard(mg))
+		mg.SetContext(canceled)
+		mg.Release(1)
+		require.NoError(t, acquireMessageGuard(mg))
+		mg.Release(1)
+	})
+
+	t.Run("during replacement", func(t *testing.T) {
+		mg := newRequestGuard(pool.NewMessage(t.Context()), 0, 0, blockProtectionIdentity{})
+		require.NoError(t, acquireMessageGuard(mg))
+		acquired := make(chan error, 1)
+		go func() {
+			acquired <- acquireMessageGuard(mg)
+		}()
+		// The waiter reads its context without synchronizing with this write;
+		// the race detector reports it if the waiter uses the message context.
+		mg.SetContext(canceled)
+		mg.Release(1)
+		select {
+		case err := <-acquired:
+			require.NoError(t, err)
+			mg.Release(1)
+		case <-time.After(5 * time.Second):
+			require.FailNow(t, "waiter did not acquire the guard")
+		}
+	})
+}
+
 // TestBlockWiseReceivePostBlock1ThenBlock2 covers RFC 7959 section 2.7 (combined
 // Block1 and Block2): a large POST request is uploaded with Block1, the large
 // response is returned with Block2 and the client changes the token for every
