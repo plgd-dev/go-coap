@@ -138,9 +138,21 @@ func startSendingCacheServer(t *testing.T, maxEntries int, transferTimeout time.
 func TestServerBoundsBlockwiseSendingMessagesCache(t *testing.T) {
 	exact := bytes.Repeat([]byte{'y'}, int(blockwise.SZX16.Size()))
 	var handled sync.Map
+	var uploaded atomic.Value
 	c := startSendingCacheServer(t, 1, time.Minute, func(w *responsewriter.ResponseWriter[*client.Conn], r *pool.Message) {
 		path, errP := r.Path()
-		require.NoError(t, errP)
+		if errP != nil {
+			t.Errorf("cannot get path: %v", errP)
+			return
+		}
+		if path == "/upload" {
+			body, errB := r.ReadBody()
+			if errB != nil {
+				t.Errorf("cannot read body: %v", errB)
+				return
+			}
+			uploaded.Store(string(body))
+		}
 		count, _ := handled.LoadOrStore(r.Code().String()+path, new(atomic.Int32))
 		count.(*atomic.Int32).Add(1)
 		code, payload := codes.Content, sendingCacheBody
@@ -166,11 +178,12 @@ func TestServerBoundsBlockwiseSendingMessagesCache(t *testing.T) {
 	refused := func(got sendingCacheResponse) {
 		t.Helper()
 		require.Equal(t, codes.ServiceUnavailable, got.code)
-		require.Equal(t, uint32(60), got.maxAge, "Max-Age is the transfer timeout")
+		require.Equal(t, uint32(1), got.maxAge)
 	}
 
 	// The first transfer is stored and takes the only entry.
-	got := c.do(ctx, codes.FETCH, "/a")
+	fillToken := message.Token("fill")
+	got := c.doWithBody(ctx, codes.FETCH, "/a", fillToken, []byte("q"))
 	require.Equal(t, codes.Content, got.code)
 	require.Equal(t, sendingCacheBody[:16], got.body)
 	require.True(t, got.more)
@@ -201,15 +214,41 @@ func TestServerBoundsBlockwiseSendingMessagesCache(t *testing.T) {
 	uploadToken := message.Token("upload")
 	got = c.doWithBody(ctx, codes.POST, "/upload", uploadToken, exact, sendingCacheBlockOption(t, message.Block1, 0, true))
 	require.Equal(t, codes.Continue, got.code)
-	refused(c.doWithBody(ctx, codes.POST, "/upload", uploadToken, []byte("q"), sendingCacheBlockOption(t, message.Block1, 1, false)))
+	lastBlock := func() sendingCacheResponse {
+		return c.doWithBody(ctx, codes.POST, "/upload", uploadToken, []byte("q"), sendingCacheBlockOption(t, message.Block1, 1, false))
+	}
+	refused(lastBlock())
 	require.Zero(t, handledCount(codes.POST, "/upload"))
 
-	// A DELETE or a GET without 2.05 is handled, but its response in blocks
-	// cannot be resumed: a continuation would not regenerate it from the
-	// block it asks for.
+	// Once the client retrieved the last block of the stored transfer with
+	// its token, which ends it, it repeats the refused block, whose transfer was kept, and the
+	// handler gets the whole body (RFC 7959 section 2.3).
+	for num := int64(1); ; num++ {
+		got = c.doWithBody(ctx, codes.FETCH, "/a", fillToken, []byte("q"), sendingCacheBlockOption(t, message.Block2, num, false))
+		require.Equal(t, codes.Content, got.code)
+		if !got.more {
+			break
+		}
+	}
+	got = lastBlock()
+	require.Equal(t, codes.Content, got.code)
+	require.True(t, got.more)
+	require.Equal(t, int32(1), handledCount(codes.POST, "/upload"))
+	require.Equal(t, string(exact)+"q", uploaded.Load())
+
+	// The transfer of the response to the POST takes the entry again. A
+	// DELETE is refused before its handler runs: a retry after the deletion
+	// would not get the response that reports it.
 	refused(c.do(ctx, codes.DELETE, "/a"))
+	require.Zero(t, handledCount(codes.DELETE, "/a"))
+
+	// A PUT or a GET without 2.05 is handled, as the client may repeat it,
+	// but its response in blocks cannot be resumed: a continuation would not
+	// regenerate it from the block it asks for.
+	refused(c.do(ctx, codes.PUT, "/a"))
 	refused(c.do(ctx, codes.GET, "/missing"))
-	require.Equal(t, int32(1), handledCount(codes.DELETE, "/a"))
+	require.Equal(t, int32(1), handledCount(codes.PUT, "/a"))
+	require.Equal(t, int32(1), handledCount(codes.GET, "/missing"))
 
 	// A GET 2.05 response is sent, and its continuations regenerate it.
 	var received []byte

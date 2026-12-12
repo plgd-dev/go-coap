@@ -8,6 +8,7 @@ import (
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
+	"github.com/plgd-dev/go-coap/v3/net/responsewriter"
 	"github.com/plgd-dev/go-coap/v3/pkg/cache"
 	"github.com/stretchr/testify/require"
 )
@@ -70,6 +71,7 @@ func TestSendingMessagesCacheReclaimsExpiredEntries(t *testing.T) {
 	require.Nil(t, bw.sendingMessagesCache.Load(1))
 
 	// A later full store does not scan the cache again right away.
+	bw.sendingReclaimedAt.Store(time.Now().UnixNano())
 	expired := bw.sendingMessagesCache.Load(2)
 	expired.ValidUntil.Store(time.Now().Add(-time.Second))
 	msg = bw.cc.AcquireMessage(t.Context())
@@ -160,11 +162,81 @@ func TestFetchNotificationReplacesItsTransferWhenSendingMessagesCacheIsFull(t *t
 	require.Same(t, second, bw.sendingMessagesCache.Load(key))
 
 	// One of another observation needs a new entry, which is not free.
-	require.False(t, bw.storeFetchNotification(key, newElement("b"), false))
+	stored, err := bw.storeFetchNotificationFor(key, newElement("b"), sendingMatch{})
+	require.ErrorIs(t, err, ErrSendingMessagesCacheFull)
+	require.False(t, stored)
 	require.Nil(t, bw.sendingMessagesCache.Load(notificationExchangeKey(key)))
 	require.Equal(t, 1, bw.sendingMessagesCache.Length())
 
 	// A reserved response is stored without the limit.
-	require.True(t, bw.storeFetchNotificationFor(key, newElement("c"), sendingMatch{reserved: true}))
+	stored, err = bw.storeFetchNotificationFor(key, newElement("c"), sendingMatch{reserved: true})
+	require.NoError(t, err)
+	require.True(t, stored)
 	require.Equal(t, 2, bw.sendingMessagesCache.Length())
+}
+
+func TestFullSendingMessagesCacheReplacesExpiredEntryUnderKey(t *testing.T) {
+	bw := newLimitedSendingBlockWise(t, 1)
+	release, ok := bw.reserveSendingTransfer()
+	require.True(t, ok)
+	defer release()
+	// A reserved store takes the entry; then it expires.
+	msg := bw.cc.AcquireMessage(t.Context())
+	_, _, err := bw.storeSendingMessageLimited(1, newSendingMessage(msg), time.Now().Add(-time.Second), false)
+	require.NoError(t, err)
+	bw.sendingReclaimedAt.Store(time.Now().UnixNano())
+
+	// Every entry is reserved, but the expired one under the key is replaced.
+	fillSendingMessagesCache(t, bw, 1)
+	msg = bw.cc.AcquireMessage(t.Context())
+	defer bw.cc.ReleaseMessage(msg)
+	_, _, err = bw.storeSendingMessage(2, newSendingMessage(msg), time.Now().Add(time.Minute))
+	require.ErrorIs(t, err, ErrSendingMessagesCacheFull)
+}
+
+func TestDoRequestsDoNotCountAgainstSendingMessagesCacheLimit(t *testing.T) {
+	bw := newLimitedSendingBlockWise(t, 1)
+	req := bw.cc.AcquireMessage(t.Context())
+	defer bw.cc.ReleaseMessage(req)
+	req.SetCode(codes.GET)
+	req.SetToken(message.Token{0x01})
+	resp, err := bw.Do(req, SZX16, 1024, nil, func(*pool.Message) (*pool.Message, error) {
+		// While the request waits for its response, the peer can still get
+		// the entry.
+		release, ok := bw.reserveSendingTransfer()
+		require.True(t, ok)
+		release()
+		fillSendingMessagesCache(t, bw, 2)
+		resp := bw.cc.AcquireMessage(t.Context())
+		resp.SetCode(codes.Content)
+		resp.SetToken(message.Token{0x01})
+		return resp, nil
+	})
+	require.NoError(t, err)
+	bw.cc.ReleaseMessage(resp)
+}
+
+func TestFetchNotificationWithoutTransferFailsWhenSendingMessagesCacheIsFull(t *testing.T) {
+	bw := newLimitedSendingBlockWise(t, 1)
+	fillSendingMessagesCache(t, bw, 1)
+	token := message.Token{0x09}
+	send := func(size int64) error {
+		msg := bw.cc.AcquireMessage(t.Context())
+		msg.SetCode(codes.Content)
+		msg.SetToken(token)
+		msg.SetObserve(2)
+		msg.SetBody(bytes.NewReader(make([]byte, size)))
+		w := responsewriter.New(msg, bw.cc)
+		defer bw.cc.ReleaseMessage(w.Message())
+		block, err := EncodeBlockOption(SZX16, 0, true)
+		require.NoError(t, err)
+		_, err = bw.startSendingTransfer(w, SZX16, 1024, block, token.Hash(), sendingMatch{code: codes.FETCH, endpoint: "192.0.2.2:5683"})
+		return err
+	}
+	// The observation has no transfer to replace, and its blocks could not
+	// be retrieved.
+	require.ErrorIs(t, send(2*SZX16.Size()), ErrSendingMessagesCacheFull)
+	// A notification in one block needs no transfer.
+	require.NoError(t, send(SZX16.Size()))
+	require.Equal(t, 1, bw.sendingMessagesCache.Length())
 }

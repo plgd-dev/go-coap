@@ -122,6 +122,18 @@ func TestServerBoundsBlockwiseSendingMessagesCache(t *testing.T) {
 		require.Equal(t, message.Token{token}, resp.Token())
 		return resp
 	}
+	refused := func(resp *pool.Message) {
+		require.Equal(t, codes.ServiceUnavailable, resp.Code())
+		maxAge, errM := resp.GetOptionUint32(message.MaxAge)
+		require.NoError(t, errM)
+		require.Equal(t, uint32(1), maxAge)
+	}
+	firstBlock := func(resp *pool.Message) {
+		require.Equal(t, codes.Content, resp.Code())
+		got, errR := resp.ReadBody()
+		require.NoError(t, errR)
+		require.Equal(t, body[:16], got)
+	}
 	more := func(resp *pool.Message) bool {
 		block, errB := resp.GetOptionUint32(message.Block2)
 		require.NoError(t, errB)
@@ -132,17 +144,17 @@ func TestServerBoundsBlockwiseSendingMessagesCache(t *testing.T) {
 
 	// The first transfer is stored and takes the only entry.
 	resp := do(codes.FETCH)
-	require.Equal(t, codes.Content, resp.Code())
+	firstBlock(resp)
 	require.True(t, more(resp))
 
-	resp = do(codes.POST)
-	require.Equal(t, codes.ServiceUnavailable, resp.Code())
+	// A POST is refused before its handler runs; a FETCH is handled, but its
+	// transfer cannot be stored.
+	refused(do(codes.POST))
 	require.Zero(t, posts.Load())
-	resp = do(codes.FETCH)
-	require.Equal(t, codes.ServiceUnavailable, resp.Code())
+	refused(do(codes.FETCH))
 
 	// A GET 2.05 response is sent without storing its transfer.
 	resp = do(codes.GET)
-	require.Equal(t, codes.Content, resp.Code())
+	firstBlock(resp)
 	require.True(t, more(resp))
 }

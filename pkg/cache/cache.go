@@ -101,6 +101,30 @@ func (c *Cache[K, D]) LoadOrStoreWithLimitNoReclaim(key K, e *Element[D], maxEnt
 	return actual, actual != e, nil
 }
 
+// LoadOrReplaceExpired loads the unexpired entry under key, or replaces an
+// expired one with e and calls its onExpire. It never stores e under a key
+// without an entry. stored reports that e replaced an expired entry.
+func (c *Cache[K, D]) LoadOrReplaceExpired(key K, e *Element[D]) (actual *Element[D], loaded, stored bool) {
+	now := time.Now()
+	var expired *Element[D]
+	c.ReplaceWithFunc(key, func(oldValue *Element[D], oldLoaded bool) (*Element[D], bool) {
+		if !oldLoaded {
+			return oldValue, true
+		}
+		if !oldValue.IsExpired(now) {
+			actual = oldValue
+			return oldValue, false
+		}
+		expired = oldValue
+		return e, false
+	})
+	if expired != nil {
+		expired.onExpire(expired.Data())
+		return e, false, true
+	}
+	return actual, actual != nil, false
+}
+
 func (c *Cache[K, D]) Load(key K) (actual *Element[D]) {
 	actual, loaded := c.Map.Load(key)
 	if !loaded {
