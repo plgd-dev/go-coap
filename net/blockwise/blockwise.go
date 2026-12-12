@@ -3643,8 +3643,13 @@ func (b *BlockWise[C]) processReceivedBlockRetryingEndedTransfer(
 			sentRequest = fresh
 		}
 		// The waiting may have taken longer than the expiration, so it is
-		// counted anew, except for an explicit deadline of the request.
-		return b.processReceivedBlockOfTransfer(w, r, next, block, sentRequest, b.getValidUntil(block, sentRequest))
+		// counted anew, except for an explicit deadline of the request,
+		// which may have passed already.
+		validUntil = b.getValidUntil(block, sentRequest)
+		if !validUntil.IsZero() && !time.Now().Before(validUntil) {
+			return err
+		}
+		return b.processReceivedBlockOfTransfer(w, r, next, block, sentRequest, validUntil)
 	default:
 		return err
 	}

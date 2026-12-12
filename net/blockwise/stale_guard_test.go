@@ -56,8 +56,10 @@ func (r *hookReader) Seek(offset int64, whence int) (int64, error) {
 	return r.reader.Seek(offset, whence)
 }
 
-// staleGuardTransfer is used by one goroutine at a time: tests that run a
-// block in a goroutine of their own order it with the test by channels.
+// staleGuardTransfer is not safe for concurrent use. A test that runs a block
+// in a goroutine of its own has two goroutines in handle, but blocks one of
+// them while the other runs, and orders them by channels. handle reports
+// errors without stopping the test, so it can run in such a goroutine.
 type staleGuardTransfer struct {
 	t         *testing.T
 	cc        *testClient
@@ -108,7 +110,9 @@ func (s *staleGuardTransfer) handle(ctx context.Context, num int64, more bool, b
 	msg.SetCode(s.code)
 	msg.SetToken(s.token)
 	value, err := EncodeBlockOption(SZX16, num, more)
-	require.NoError(t, err)
+	if err != nil {
+		t.Errorf("cannot encode block option: %v", err)
+	}
 	msg.SetOptionUint32(s.blockType, value)
 	if size != 0 {
 		sizeOption := message.Size1
@@ -122,7 +126,9 @@ func (s *staleGuardTransfer) handle(ctx context.Context, num int64, more bool, b
 	defer func() { s.cc.ReleaseMessage(w.Message()) }()
 	s.bw.HandleWithResultAndUnpairedResponse(w, msg, SZX16, 1024, nil, func(_ *responsewriter.ResponseWriter[*testClient], r *pool.Message) {
 		got, errR := r.ReadBody()
-		require.NoError(t, errR)
+		if errR != nil {
+			t.Errorf("cannot read reassembled body: %v", errR)
+		}
 		s.delivered = append(s.delivered, got)
 		// The owner of the reassembled message releases it once it is done
 		// with it, as the caller of Do does with a response.
@@ -133,9 +139,17 @@ func (s *staleGuardTransfer) handle(ctx context.Context, num int64, more bool, b
 	resp := staleGuardResponse{answered: w.Message().IsModified(), code: w.Message().Code(), block2: -1}
 	if value, errB := w.Message().GetOptionUint32(message.Block2); errB == nil {
 		_, resp.block2, _, errB = DecodeBlockOption(value)
-		require.NoError(t, errB)
+		if errB != nil {
+			t.Errorf("cannot decode Block2 of the response: %v", errB)
+		}
 	}
 	return resp
+}
+
+// requireNoLeakedMessages checks that every message acquired is released,
+// except the one of each cached transfer.
+func (s *staleGuardTransfer) requireNoLeakedMessages() {
+	require.Equal(s.t, s.bw.receivingMessagesCache.Length(), s.cc.acquiredMessages())
 }
 
 func (s *staleGuardTransfer) first() {
@@ -223,6 +237,11 @@ func TestBlockWaitingForEndedTransferIsRejected(t *testing.T) {
 
 				require.Equal(t, end.delivered, s.delivered)
 				require.Equal(t, remaining, s.bw.receivingMessagesCache.Length())
+				if end.completed {
+					// An expired transfer is not released to the pool, so
+					// only a completed one can be checked for leaks.
+					s.requireNoLeakedMessages()
+				}
 				switch {
 				case kind.blockType == message.Block1:
 					require.True(t, resp.answered)
@@ -284,6 +303,7 @@ func TestBlock1FirstBlockWaitingForEndedTransferStartsNewTransfer(t *testing.T) 
 			s.last()
 			require.Equal(t, [][]byte{staleGuardBody, staleGuardBody}, s.delivered)
 			require.Empty(t, s.errs)
+			s.requireNoLeakedMessages()
 		})
 	}
 }
@@ -359,7 +379,8 @@ func TestBlockOverReassembledPayloadLimitDropsOnlyItsTransfer(t *testing.T) {
 }
 
 // A Block2 transfer created with a deadline that has already passed is
-// dropped, and its message returned to the pool.
+// dropped, and its message returned to the pool. It is not retried: the
+// deadline of its request would still have passed.
 func TestBlock2TransferCreatedExpiredIsDropped(t *testing.T) {
 	s := newStaleGuardTransfer(t, codes.Content, message.Block2)
 	ctx, cancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
@@ -368,7 +389,7 @@ func TestBlock2TransferCreatedExpiredIsDropped(t *testing.T) {
 	s.first()
 	require.Empty(t, s.delivered)
 	require.Zero(t, s.bw.receivingMessagesCache.Length())
-	require.Zero(t, s.cc.acquiredMessages())
+	s.requireNoLeakedMessages()
 	require.Len(t, s.errs, 1)
 	require.ErrorIs(t, s.errs[0], errReceivedTransferEnded)
 }
@@ -385,12 +406,14 @@ func TestBlock2RetryOfRequestWithEndedContextRestarts(t *testing.T) {
 	late := &onDoneContext{Context: t.Context(), onDone: func() {
 		s.bw.CheckExpirations(time.Now().Add(2 * time.Minute))
 	}}
-	resp := s.handle(late, 1, false, bytes.NewReader(staleGuardLast), 0)
+	resp := s.handle(late, 1, true, bytes.NewReader(staleGuardFirst), 0)
 	require.True(t, resp.answered)
 	require.Equal(t, codes.GET, resp.code)
 	require.Zero(t, resp.block2)
 	require.Zero(t, s.unpaired)
 	require.Empty(t, s.errs)
+	// The restarted transfer stays cached for the first block.
+	require.Equal(t, 1, s.bw.receivingMessagesCache.Length())
 }
 
 // A Block2 block that waited while the Do of its request returned answers no
