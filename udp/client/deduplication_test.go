@@ -1221,6 +1221,8 @@ func TestConnNonRequestProcessedWhenCustomCacheDroppedResponse(t *testing.T) {
 		{message.NonConfirmable, codes.Content},
 		{message.NonConfirmable, codes.Empty},
 		{message.Confirmable, codes.Content},
+		// A CON Empty message is a ping: it gets a Reset in
+		// handleSpecialMessages before any cache lookup, so it is not listed.
 	} {
 		t.Run(tc.typ.String()+"/"+tc.code.String(), func(t *testing.T) {
 			var handlerCalls atomic.Int32

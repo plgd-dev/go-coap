@@ -3366,7 +3366,7 @@ func (cc *Conn) retransmitCachedOSCOREAcknowledgment(req *pool.Message, acknowle
 	if err != nil {
 		return fmt.Errorf("load cached acknowledgment: %w", err)
 	}
-	if !ok && !acknowledged && cc.responseStateOf(req.MessageID(), time.Now()) != responseEvicted {
+	if !ok && !acknowledged && cc.responseStateOf(req.MessageID(), time.Now()) == responseUnknown {
 		return nil
 	}
 	setEmptyAcknowledgementMessage(resp, req.MessageID())

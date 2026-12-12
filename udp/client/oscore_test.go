@@ -3252,7 +3252,7 @@ func testDuplicateOSCOREResponseAcknowledgedAfterEviction(t *testing.T, order os
 // request: its first copy and its retransmission both get an Empty ACK, never
 // the cached response (RFC 7252 §4.5, §5.2.1).
 func TestOSCOREConfirmableResponseReusingRequestMessageIDIsAcknowledged(t *testing.T) {
-	for _, variant := range []reusedMIDCache{reusedMIDCached, reusedMIDEvicted, reusedMIDCustomCache} {
+	for _, variant := range []reusedMIDCache{reusedMIDCached, reusedMIDEvicted, reusedMIDCustomCache, reusedMIDNone} {
 		t.Run(string(variant), func(t *testing.T) {
 			testOSCOREConfirmableResponseReusingRequestMessageID(t, variant)
 		})
@@ -3267,6 +3267,9 @@ const (
 	reusedMIDCached      reusedMIDCache = "cached"
 	reusedMIDEvicted     reusedMIDCache = "evicted"
 	reusedMIDCustomCache reusedMIDCache = "custom"
+	// reusedMIDNone: no request used the Message ID, so the response is not a
+	// duplicate and is processed.
+	reusedMIDNone reusedMIDCache = "none"
 )
 
 func testOSCOREConfirmableResponseReusingRequestMessageID(t *testing.T, variant reusedMIDCache) {
@@ -3340,6 +3343,17 @@ func testOSCOREConfirmableResponseReusingRequestMessageID(t *testing.T, variant 
 		context:  clientContext,
 		exchange: exchange,
 		observe:  true,
+	}
+	if variant == reusedMIDNone {
+		// The response matches no observation, so it is processed and rejected.
+		processAndWait(t, cc, completed, datagram)
+		require.Equal(t, 1, session.writtenCount())
+		require.Equal(t, message.Reset, session.lastWritten().Type())
+		// Nothing tells that the first copy was acknowledged, so its
+		// retransmission is not.
+		require.NoError(t, cc.Process(nil, datagram))
+		require.Equal(t, 1, session.writtenCount())
+		return
 	}
 	// The peer's request mid was answered with a piggybacked response.
 	cachePiggybackedResponse(t, cc, mid)
