@@ -14,6 +14,7 @@ import (
 	"github.com/plgd-dev/go-coap/v3/message/pool"
 	"github.com/plgd-dev/go-coap/v3/mux"
 	coapNet "github.com/plgd-dev/go-coap/v3/net"
+	"github.com/plgd-dev/go-coap/v3/net/responsewriter"
 	"github.com/plgd-dev/go-coap/v3/options"
 	"github.com/plgd-dev/go-coap/v3/options/config"
 	"github.com/plgd-dev/go-coap/v3/pkg/runner/periodic"
@@ -1083,5 +1084,77 @@ func TestConnWithCSMExchangeTimeout(t *testing.T) {
 				<-cc.Done()
 			}()
 		})
+	}
+}
+
+// A handler of the client sends a request while another request holds the
+// only slot of the parallel request limit. The response that frees the slot
+// is read by the reader of received messages, which runs the handler, so the
+// handler must hand the reader over before it waits for the slot.
+func TestConnHandlerRequestWaitsForRequestLimit(t *testing.T) {
+	l, err := coapNet.NewTCPListener("tcp", "")
+	require.NoError(t, err)
+	defer func() {
+		require.NoError(t, l.Close())
+	}()
+	var wg sync.WaitGroup
+	defer wg.Wait()
+
+	s := NewServer(options.WithHandlerFunc(func(w *responsewriter.ResponseWriter[*client.Conn], r *pool.Message) {
+		path, errP := r.Path()
+		if errP != nil {
+			t.Error(errP)
+			return
+		}
+		if path == "/slow" {
+			cc := w.Conn()
+			go func() {
+				ctx, cancel := context.WithTimeout(cc.Context(), 4*time.Second)
+				defer cancel()
+				resp, errG := cc.Get(ctx, "/trigger")
+				if errG == nil {
+					cc.ReleaseMessage(resp)
+				}
+			}()
+			// let the client start handling /trigger before /slow completes
+			time.Sleep(200 * time.Millisecond)
+		}
+		if errS := w.SetResponse(codes.Content, message.TextPlain, bytes.NewReader([]byte(path))); errS != nil {
+			t.Error(errS)
+		}
+	}))
+	defer s.Stop()
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		assert.NoError(t, s.Serve(l))
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	triggerErr := make(chan error, 1)
+	var cc *client.Conn
+	cc, err = Dial(l.Addr().String(), options.WithMux(mux.HandlerFunc(func(w mux.ResponseWriter, _ *mux.Message) {
+		resp, errG := cc.Get(ctx, "/other")
+		if errG == nil {
+			cc.ReleaseMessage(resp)
+		}
+		triggerErr <- errG
+		_ = w.SetResponse(codes.Content, message.TextPlain, bytes.NewReader([]byte("done")))
+	})))
+	require.NoError(t, err)
+	defer func() {
+		require.NoError(t, cc.Close())
+		<-cc.Done()
+	}()
+
+	resp, err := cc.Get(ctx, "/slow")
+	require.NoError(t, err)
+	cc.ReleaseMessage(resp)
+	select {
+	case errG := <-triggerErr:
+		require.NoError(t, errG)
+	case <-ctx.Done():
+		require.Fail(t, "the handler request did not complete")
 	}
 }

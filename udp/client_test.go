@@ -22,6 +22,7 @@ import (
 	"github.com/plgd-dev/go-coap/v3/pkg/runner/periodic"
 	"github.com/plgd-dev/go-coap/v3/pkg/sync/atomic"
 	"github.com/plgd-dev/go-coap/v3/udp/client"
+	"github.com/plgd-dev/go-coap/v3/udp/coder"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sync/semaphore"
@@ -849,4 +850,125 @@ func TestClientRejectsMalformedConfirmableWithoutClosingConnection(t *testing.T)
 	// The same connection still answers a valid CoAP ping.
 	requireReset(sendAndRead([]byte{0x40, 0x00, 0x33, 0x33}), 0x3333)
 	require.NoError(t, cc.Context().Err())
+}
+
+// A handler of the client sends a request while another request holds the
+// only slot of the parallel request limit or of NSTART (RFC 7252 §4.7). The
+// separate response that frees the slot is read by the reader of received
+// messages, which runs the handler, so the handler must hand the reader over
+// before it waits for the slot.
+func TestConnHandlerRequestWaitsForRequestSlot(t *testing.T) {
+	noLimit := []Option{options.WithLimitClientParallelRequest(0), options.WithLimitClientEndpointParallelRequest(0)}
+	tests := []struct {
+		name     string
+		separate bool
+		opts     []Option
+	}{
+		{name: "parallelRequestLimit", separate: true},
+		// /slow stays outstanding until its ACK, so the handler waits for NSTART.
+		{name: "nstart", opts: noLimit},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			testConnHandlerRequestWaitsForRequestSlot(t, tt.separate, tt.opts...)
+		})
+	}
+}
+
+func readPeerMessage(t *testing.T, peer *net.UDPConn, deadline time.Time) (*pool.Message, *net.UDPAddr) {
+	t.Helper()
+	require.NoError(t, peer.SetReadDeadline(deadline))
+	buf := make([]byte, 1500)
+	n, addr, err := peer.ReadFromUDP(buf)
+	require.NoError(t, err)
+	m := pool.NewMessage(context.Background())
+	_, err = m.UnmarshalWithDecoder(coder.DefaultCoder, buf[:n])
+	require.NoError(t, err)
+	return m, addr
+}
+
+func writePeerMessage(t *testing.T, peer *net.UDPConn, addr *net.UDPAddr, typ message.Type, code codes.Code, mid int32, token message.Token, path string) {
+	t.Helper()
+	m := pool.NewMessage(context.Background())
+	m.SetType(typ)
+	m.SetCode(code)
+	m.SetMessageID(mid)
+	m.SetToken(token)
+	if path != "" {
+		require.NoError(t, m.SetPath(path))
+	}
+	data, err := m.MarshalWithEncoder(coder.DefaultCoder)
+	require.NoError(t, err)
+	_, err = peer.WriteToUDP(data, addr)
+	require.NoError(t, err)
+}
+
+func testConnHandlerRequestWaitsForRequestSlot(t *testing.T, separate bool, opts ...Option) {
+	peer, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	require.NoError(t, err)
+	defer func() {
+		require.NoError(t, peer.Close())
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	handlerErr := make(chan error, 1)
+	var cc *client.Conn
+	cc, err = Dial(peer.LocalAddr().String(), append([]Option{options.WithMux(mux.HandlerFunc(func(w mux.ResponseWriter, _ *mux.Message) {
+		resp, errG := cc.Get(ctx, "/other")
+		if errG == nil {
+			cc.ReleaseMessage(resp)
+		}
+		handlerErr <- errG
+		if errS := w.SetResponse(codes.Content, message.TextPlain, bytes.NewReader([]byte("done"))); errS != nil {
+			t.Error(errS)
+		}
+	}))}, opts...)...)
+	require.NoError(t, err)
+	defer func() {
+		require.NoError(t, cc.Close())
+		<-cc.Done()
+	}()
+
+	slowErr := make(chan error, 1)
+	go func() {
+		resp, errG := cc.Get(ctx, "/slow")
+		if errG == nil {
+			cc.ReleaseMessage(resp)
+		}
+		slowErr <- errG
+	}()
+
+	deadline := time.Now().Add(2 * time.Second)
+	slow, addr := readPeerMessage(t, peer, deadline)
+	require.Equal(t, message.Confirmable, slow.Type())
+	if separate {
+		// Acknowledge /slow with an empty ACK, so that its response comes separately.
+		writePeerMessage(t, peer, addr, message.Acknowledgement, codes.Empty, slow.MessageID(), nil, "")
+	}
+	// Let the request of /slow hand over the reader, if it does, while the
+	// reader is idle.
+	time.Sleep(50 * time.Millisecond)
+	// The handler of /trigger waits for the slot that /slow holds.
+	writePeerMessage(t, peer, addr, message.Confirmable, codes.GET, 0x100, message.Token{0x77}, "/trigger")
+	time.Sleep(100 * time.Millisecond)
+	if separate {
+		writePeerMessage(t, peer, addr, message.Confirmable, codes.Content, 0x101, slow.Token(), "")
+	} else {
+		writePeerMessage(t, peer, addr, message.Acknowledgement, codes.Content, slow.MessageID(), slow.Token(), "")
+	}
+
+	for gotTrigger := false; !gotTrigger; {
+		m, from := readPeerMessage(t, peer, deadline)
+		switch {
+		case m.Type() == message.Acknowledgement && m.MessageID() == 0x100:
+			gotTrigger = true
+		case m.Code() == codes.GET && m.Type() == message.Confirmable:
+			writePeerMessage(t, peer, from, message.Acknowledgement, codes.Content, m.MessageID(), m.Token(), "")
+		case m.Code() == codes.GET:
+			writePeerMessage(t, peer, from, message.NonConfirmable, codes.Content, 0x102, m.Token(), "")
+		}
+	}
+	require.NoError(t, <-slowErr)
+	require.NoError(t, <-handlerErr)
 }
