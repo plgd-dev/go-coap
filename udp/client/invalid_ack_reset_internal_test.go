@@ -321,6 +321,11 @@ func TestIsSilentlyIgnoredMessage(t *testing.T) {
 			"token":   func(m *pool.Message) { m.SetToken([]byte{1}) },
 			"option":  func(m *pool.Message) { m.SetOptionUint32(message.ContentFormat, 0) },
 			"payload": func(m *pool.Message) { m.SetBody(bytes.NewReader([]byte{1})) },
+			"token, option and payload": func(m *pool.Message) {
+				m.SetToken([]byte{1})
+				m.SetOptionUint32(message.ContentFormat, 0)
+				m.SetBody(bytes.NewReader([]byte{1}))
+			},
 		} {
 			msg := pool.NewMessage(context.Background())
 			msg.SetType(typ)

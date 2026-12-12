@@ -134,14 +134,18 @@ Acknowledgement is cached for duplicate detection like any other response.
 The same answer to a Non-confirmable request sends nothing.
 
 Compatibility: go-coap v3.9.x and earlier send the request token, options
-and payload in that Acknowledgement. This version ignores such an
-Acknowledgement. So when such a peer sends a Confirmable message and its
-handler answers 0.00, this side never accepts the acknowledgement: the old
-peer keeps retransmitting and finally times out. Upgrade both sides, or make
-the handler on the old side send a response code instead of `codes.Empty`.
-Empty Acknowledgements that older versions send on their own, without the
-handler setting `codes.Empty`, carry nothing after the Message ID and are
-accepted.
+and payload in that Acknowledgement, and this version ignores it. So when
+this side sends a Confirmable message to such a peer and the peer's handler
+answers 0.00, this side ignores the Acknowledgement, retransmits the message
+and finally times out. The old peer does not cache that Acknowledgement, so
+its handler runs again for each retransmission, which matters for handlers
+that are not idempotent. Upgrade both sides, or let the handler on the old
+side leave the response unset instead of setting `codes.Empty`: the old
+version then sends a clean Empty Acknowledgement. go-coap v3.8.x and earlier
+also sent the token in an Acknowledgement with code 0.00 when a handler set
+the type of its response to a Confirmable request to Reset without setting a
+response code. Empty Acknowledgements that older versions send on their own
+carry nothing after the Message ID and are accepted.
 
 ## Server message IDs
 

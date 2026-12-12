@@ -195,10 +195,10 @@ var ErrMessageReset = errors.New("message rejected by peer with Reset")
 // enqueue cannot accept a message.
 var ErrReceivedMessageQueueFull = errors.New("received message queue is full")
 
-// errMalformedEmptyMessage is the error of a MalformedMessageError for a
-// Confirmable message with code 0.00 that carries a token, options or a
-// payload, which is not an Empty message (RFC 7252 §4.1).
-var errMalformedEmptyMessage = errors.New("message with code 0.00 is not Empty")
+// ErrMalformedEmptyMessage is wrapped by the MalformedMessageError that
+// Process returns for a Confirmable message with code 0.00 that carries a
+// token, options or a payload, which is not an Empty message (RFC 7252 §4.1).
+var ErrMalformedEmptyMessage = errors.New("message with code 0.00 is not Empty")
 
 // MalformedMessageError contains best-effort CoAP header metadata extracted
 // during decode failure. HasHeader indicates whether Type and MessageID are
@@ -297,7 +297,9 @@ func (m *midElement) runCleanup() {
 }
 
 // carriesTokenOf reports whether r, matched to the request of m by message
-// ID, is an empty acknowledgement or carries the token of that request. A
+// ID, is an Empty ACK or RST or carries the token of that request. An Empty
+// message has no token: process ignores an ACK or RST with code 0.00 that
+// carries anything after its Message ID (RFC 7252 sections 4.1 and 4.2). A
 // piggybacked response with another token, or with none where the request had
 // one, does not answer the request (RFC 7252 section 5.3.2).
 func (m *midElement) carriesTokenOf(r *pool.Message) bool {
@@ -3561,7 +3563,7 @@ func isQRequestInAckOrReset(req *pool.Message) bool {
 func (cc *Conn) rejectInvalidMessage(req *pool.Message) (bool, error) {
 	if isMalformedEmptyConfirmable(req) {
 		malformedErr := &MalformedMessageError{
-			Err:       errMalformedEmptyMessage,
+			Err:       ErrMalformedEmptyMessage,
 			Type:      message.Confirmable,
 			MessageID: req.MessageID(),
 			HasHeader: true,
@@ -3616,9 +3618,10 @@ func isMalformedEmptyConfirmable(req *pool.Message) bool {
 }
 
 // isEmptyMessage reports whether req carries nothing after its Message ID: no
-// token, no options and no payload. The decoder rejects a payload marker that
-// is followed by no payload (RFC 7252 §3), and a decoded message with no
-// payload has a nil body.
+// token, no options and no payload. It is meant for decoded messages: the
+// decoder rejects a payload marker that is followed by no payload (RFC 7252
+// §3), and a decoded message with no payload has a nil body. A message built
+// in memory with a non-nil body of length zero is not reported as Empty.
 func isEmptyMessage(req *pool.Message) bool {
 	return len(req.Token()) == 0 && len(req.Options()) == 0 && req.Body() == nil
 }

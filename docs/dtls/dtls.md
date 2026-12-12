@@ -93,8 +93,10 @@ non-confirmable one is dropped. See the
 ## Empty, Acknowledgement and Reset messages
 
 DTLS follows the same RFC 7252 rules as UDP. It silently ignores invalid
-Acknowledgements and Resets and Non-confirmable messages with code 0.00. It
-sends an Empty Acknowledgement without a token when a handler answers 0.00.
+Acknowledgements and Resets and Non-confirmable messages with code 0.00. A
+Confirmable message with code 0.00 that is not Empty gets an Empty Reset.
+When a handler answers 0.00, a Confirmable request gets an Empty
+Acknowledgement without a token, and a Non-confirmable request gets nothing.
 That changes how older go-coap peers interoperate. See the
 [UDP guide](../udp/udp.md#empty-acknowledgement-and-reset-messages).
 
