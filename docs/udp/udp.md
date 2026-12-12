@@ -381,6 +381,48 @@ co, err := udp.Dial("localhost:5688",
 )
 ```
 
+## Requests carried by an Acknowledgement
+
+An Acknowledgement must carry a response or be Empty; one that carries a
+request is silently ignored (RFC 7252 §4.2) and does not confirm the
+Confirmable message whose message ID it carries. go-coap v3.9.1 and older (and
+v2) send the next Block2 request inside the Acknowledgement of a Confirmable
+Block2 response or notification, so such a peer cannot receive a multi-block
+Confirmable response or notification from this endpoint: the response is
+retransmitted until it times out. Current go-coap and libcoap send an Empty
+Acknowledgement followed by a separate Confirmable request instead.
+
+To interoperate with such peers, enable `options.WithLegacyACKBlock2Continuation`
+on UDP and DTLS clients and servers:
+
+```go
+server := udp.NewServer(options.WithLegacyACKBlock2Continuation())
+```
+
+An Acknowledgement that carries a request is then processed only if:
+
+- its Block2 option asks for a later block (NUM > 0), it has no Block1 option,
+  no payload and no unknown critical option, and
+- it acknowledges a Confirmable Block2 block with more blocks to come that this
+  endpoint sent and that is still pending: same message ID and same token.
+
+It confirms that block, and the next block is sent as a Confirmable message
+with a new message ID, whose Acknowledgement carries the following request.
+Any other Acknowledgement that carries a request is still ignored, as is a
+duplicate of one that was processed, so an off-path sender that does not know
+the message ID and token of a pending block cannot make the endpoint send
+anything. An on-path attacker could, as with any unprotected CoAP message;
+use DTLS or OSCORE against it.
+
+The option does not help OSCORE peers: their Block2 option is protected inside
+the message (RFC 8613 §4.1.3.4), so the Acknowledgement has no outer Block2
+option.
+
+With the option off, an ignored Acknowledgement that carries a request with a
+Block2 option is reported through the connection's debug log, if one is
+configured, with a reference to the option. With the option on, an ignored
+Acknowledgement that carries a request is reported there as well.
+
 ## Observe and transfers
 
 Block2 responses without a matching tracked blockwise request are not passed to

@@ -157,6 +157,9 @@ type Config struct {
 	// message ID remembered for most of its lifetime, so a late duplicate
 	// is not processed again. The limit counts responses, not bytes; see docs/udp/udp.md.
 	ResponseMessageCacheMaxEntries uint32
+	// LegacyACKBlock2Continuation is off by default; see
+	// options.WithLegacyACKBlock2Continuation.
+	LegacyACKBlock2Continuation bool
 	// WriteTimeout bounds a UDP write, including time waiting for the shared
 	// socket. Nonpositive values disable the timeout; the default is five seconds.
 	WriteTimeout time.Duration

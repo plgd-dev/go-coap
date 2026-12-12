@@ -134,6 +134,46 @@ func WithResponseMessageCacheMaxEntries(maxEntries uint32) ResponseMessageCacheM
 	return ResponseMessageCacheMaxEntriesOpt{maxEntries: maxEntries}
 }
 
+// LegacyACKBlock2ContinuationOpt enables processing of next-block requests
+// carried by an Acknowledgement.
+type LegacyACKBlock2ContinuationOpt struct{}
+
+func (LegacyACKBlock2ContinuationOpt) UDPServerApply(cfg *udpServer.Config) {
+	cfg.LegacyACKBlock2Continuation = true
+}
+
+func (LegacyACKBlock2ContinuationOpt) DTLSServerApply(cfg *dtlsServer.Config) {
+	cfg.LegacyACKBlock2Continuation = true
+}
+
+func (LegacyACKBlock2ContinuationOpt) UDPClientApply(cfg *udpClient.Config) {
+	cfg.LegacyACKBlock2Continuation = true
+}
+
+// WithLegacyACKBlock2Continuation enables processing of the next-block request
+// that go-coap v3.9.1 and older (and v2) send inside the Acknowledgement of a
+// Confirmable Block2 response or notification. It is off by default, because
+// RFC 7252 Section 4.2 requires an Acknowledgement that carries a request to be
+// silently ignored; such an Acknowledgement then does not confirm the
+// Confirmable message with its message ID either.
+//
+// With the option, an Acknowledgement that carries a request is processed only
+// if its Block2 option asks for a later block (NUM > 0), it has no Block1
+// option, no payload and no unknown critical option, and it acknowledges a
+// pending Confirmable Block2 block with more to come that this endpoint sent,
+// by message ID and token. It then confirms that block, and the next block is sent as a Confirmable
+// message with a new message ID, as those versions expect. Any other such
+// Acknowledgement, including a duplicate, is ignored and gets no response.
+//
+// Enable it only to interoperate with such peers: without it, they cannot
+// receive multi-block Confirmable responses or notifications from this endpoint.
+// It does not help OSCORE peers, whose Block2 option is protected inside the
+// message, so the Acknowledgement carries no outer Block2 option.
+// Applies to UDP and DTLS clients and servers.
+func WithLegacyACKBlock2Continuation() LegacyACKBlock2ContinuationOpt {
+	return LegacyACKBlock2ContinuationOpt{}
+}
+
 // EndpointMessageIDOverflowMode selects the UDP server MID cache overflow policy.
 type EndpointMessageIDOverflowMode = udpServer.EndpointMessageIDOverflowMode
 

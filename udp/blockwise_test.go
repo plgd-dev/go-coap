@@ -5,10 +5,12 @@ import (
 	"context"
 	"io"
 	"net"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/plgd-dev/go-coap/v3/internal/testutil/legacyack"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
@@ -19,6 +21,8 @@ import (
 	"github.com/plgd-dev/go-coap/v3/pkg/sync/atomic"
 	"github.com/plgd-dev/go-coap/v3/udp"
 	"github.com/plgd-dev/go-coap/v3/udp/client"
+	"github.com/plgd-dev/go-coap/v3/udp/coder"
+	"github.com/plgd-dev/go-coap/v3/udp/server"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -318,6 +322,70 @@ func TestServerBlockwiseMissingPreviousBlockReturnsRequestEntityIncomplete(t *te
 			require.Equal(t, byte(codes.Continue), sendBlock(0, true)[1])
 			require.Equal(t, byte(codes.Changed), sendBlock(1, false)[1])
 			require.Equal(t, before+1, handlerCalls.Load())
+		})
+	}
+}
+
+// An ACK that carries the next Block2 request, as go-coap v3.9.1 and older
+// send it in the ACK of a Confirmable Block2 block, is silently ignored by
+// default (RFC 7252 §4.2) and served only when WithLegacyACKBlock2Continuation
+// is enabled and the ACK confirms that block.
+func TestServerLegacyACKBlock2Continuation(t *testing.T) {
+	for _, legacy := range []bool{false, true} {
+		t.Run("legacy="+strconv.FormatBool(legacy), func(t *testing.T) {
+			ld, err := coapNet.NewListenUDP("udp4", "127.0.0.1:0")
+			require.NoError(t, err)
+			defer func() {
+				errC := ld.Close()
+				require.NoError(t, errC)
+			}()
+			opts := []server.Option{
+				options.WithBlockwise(true, blockwise.SZX1024, legacyack.TransferTimeout),
+				options.WithTransmission(1, legacyack.AckTimeout, legacyack.MaxRetransmit),
+				options.WithHandlerFunc(legacyack.Handler),
+			}
+			if legacy {
+				opts = append(opts, options.WithLegacyACKBlock2Continuation())
+			}
+			sd := udp.NewServer(opts...)
+			var wg sync.WaitGroup
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				assert.NoError(t, sd.Serve(ld))
+			}()
+			defer func() {
+				sd.Stop()
+				wg.Wait()
+			}()
+
+			serverAddr, ok := ld.LocalAddr().(*net.UDPAddr)
+			require.True(t, ok)
+			peer, err := net.DialUDP("udp4", nil, serverAddr)
+			require.NoError(t, err)
+			defer func() {
+				errC := peer.Close()
+				require.NoError(t, errC)
+			}()
+			legacyack.Run(t, legacyack.Peer{
+				Send: func(data []byte) {
+					_, errW := peer.Write(data)
+					require.NoError(t, errW)
+				},
+				Read: func(timeout time.Duration) (*pool.Message, error) {
+					buf := make([]byte, 1500)
+					if errD := peer.SetReadDeadline(time.Now().Add(timeout)); errD != nil {
+						return nil, errD
+					}
+					n, errR := peer.Read(buf)
+					if errR != nil {
+						return nil, errR
+					}
+					m := pool.NewMessage(context.Background())
+					_, errU := m.UnmarshalWithDecoder(coder.DefaultCoder, buf[:n])
+					return m, errU
+				},
+			}, legacy)
 		})
 	}
 }

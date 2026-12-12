@@ -196,5 +196,13 @@ selects the default limit. A duplicate whose response was evicted is not
 processed again while its message ID is remembered. See the
 [UDP guide](../udp/udp.md#duplicate-response-cache) for details.
 
+An Acknowledgement that carries a request is ignored, as over UDP. Enable
+`options.WithLegacyACKBlock2Continuation` on DTLS clients and servers for peers,
+such as go-coap v3.9.1 and older, that send the next Block2 request inside the
+Acknowledgement of a Confirmable Block2 block; only an Acknowledgement that
+matches such a pending block by message ID and token is processed. It does not
+help OSCORE peers, whose Block2 option is protected. See the
+[UDP guide](../udp/udp.md#requests-carried-by-an-acknowledgement).
+
 See the [Q-Blockwise](../qblockwise/qblockwise.md) and
 [OSCORE](../oscore/oscore.md) guides for configuration and limitations.

@@ -5,6 +5,8 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1039,19 +1041,209 @@ func TestQBlockRequestsInAckOrResetAreIgnored(t *testing.T) {
 	}
 
 	t.Run("ACK Block2 continuation", func(t *testing.T) {
-		cc, _ := newTestConnWithSession(t)
+		cc, session := newTestConnWithSession(t)
 		processed := false
 		cc.requestMonitor = func(*Conn, *pool.Message) (bool, error) {
 			processed = true
 			return true, nil
 		}
 		req := qControlSessionMessage(message.Acknowledgement, codes.GET, message.Block2)
+		req.SetOptionUint32(message.Block2, 0x16) // NUM=1, SZX=6
 		wire, err := req.MarshalWithEncoder(coder.DefaultCoder)
 		require.NoError(t, err)
 
 		require.NoError(t, cc.Process(nil, wire))
-		require.True(t, processed, "legacy Block2 continuation must remain processable")
+		require.False(t, processed, "an ACK carrying a Block2 request must be ignored by default")
+		require.Zero(t, session.writtenCount(), "an ignored ACK must not receive a response")
 	})
+}
+
+// legacyACKHandled counts the requests that reached the handler of a test
+// connection, apart from the barrier requests.
+type legacyACKHandled struct {
+	count   atomic.Int32
+	barrier atomic.Int32
+}
+
+func newLegacyACKBlock2TestConn(t *testing.T, legacy bool) (*Conn, *recordingSession, *legacyACKHandled) {
+	t.Helper()
+	session := newRecordingSession()
+	handled := &legacyACKHandled{}
+	cfg := DefaultConfig
+	cfg.Errors = func(error) {}
+	cfg.BlockwiseEnable = false
+	cfg.LegacyACKBlock2Continuation = legacy
+	cfg.Handler = func(_ *responsewriter.ResponseWriter[*Conn], r *pool.Message) {
+		if bytes.Equal(r.Token(), []byte("barrier")) {
+			handled.barrier.Add(1)
+			return
+		}
+		handled.count.Add(1)
+	}
+	cc := NewConnWithOpts(session, &cfg)
+	t.Cleanup(func() {
+		_ = session.Close()
+	})
+	return cc, session, handled
+}
+
+// handledAfterBarrier processes a NON request after everything processed so
+// far, waits until it is handled and returns the number of other requests
+// handled.
+func (h *legacyACKHandled) handledAfterBarrier(t *testing.T, cc *Conn) int32 {
+	t.Helper()
+	want := h.barrier.Load() + 1
+	barrier := pool.NewMessage(context.Background())
+	barrier.SetType(message.NonConfirmable)
+	barrier.SetCode(codes.GET)
+	barrier.SetMessageID(0x7000 + want)
+	barrier.SetToken([]byte("barrier"))
+	wire, err := barrier.MarshalWithEncoder(coder.DefaultCoder)
+	require.NoError(t, err)
+	require.NoError(t, cc.Process(nil, wire))
+	require.Eventually(t, func() bool { return h.barrier.Load() == want }, 5*time.Second, time.Millisecond)
+	return h.count.Load()
+}
+
+// legacyACKPendingBlock2 registers, as pending under mid, a Confirmable
+// message this endpoint sent, and reports through the returned function
+// whether an ACK has confirmed it.
+func legacyACKPendingBlock2(t *testing.T, cc *Conn, mid int32, msg *pool.Message) func() bool {
+	t.Helper()
+	var acknowledged atomic.Bool
+	pending := &midElement{
+		handler: func(*responsewriter.ResponseWriter[*Conn], *pool.Message) {
+			acknowledged.Store(true)
+		},
+		start:              time.Now(),
+		acknowledgeTimeout: time.Hour,
+	}
+	pending.private.msg = msg
+	_, loaded := cc.midHandlerContainer.LoadOrStore(mid, pending)
+	require.False(t, loaded)
+	return acknowledged.Load
+}
+
+// legacyACKSentBlock2 returns a Confirmable 2.05 Content block with token and
+// the Block2 option block, as a Block2 response or notification is sent.
+func legacyACKSentBlock2(cc *Conn, token []byte, block uint32) *pool.Message {
+	msg := cc.AcquireMessage(context.Background())
+	msg.SetType(message.Confirmable)
+	msg.SetCode(codes.Content)
+	msg.SetMessageID(1)
+	msg.SetToken(token)
+	msg.SetOptionUint32(message.Block2, block)
+	msg.SetBody(bytes.NewReader(make([]byte, 1024)))
+	return msg
+}
+
+// An ACK that carries a request is silently ignored (RFC 7252 §4.2). Only with
+// LegacyACKBlock2Continuation enabled is the next-block request that go-coap
+// v3.9.1 and older send in the ACK of a Confirmable Block2 block processed: it
+// must have a Block2 option asking for a later block, no payload and no unknown
+// critical option, and acknowledge a pending Confirmable Block2 block with more
+// to come, by message ID and token. It confirms that block exactly when it is
+// processed.
+func TestRequestInAcknowledgementProcessedOnlyAsLegacyBlock2Continuation(t *testing.T) {
+	const (
+		block1SZX6     = 0x16 // NUM=1, SZX=6
+		block0MoreSZX6 = 0x0e // NUM=0, M=1, SZX=6
+		block0LastSZX6 = 0x06 // NUM=0, M=0, SZX=6
+	)
+	token := []byte("transfer")
+	sentBlock := func(cc *Conn) *pool.Message { return legacyACKSentBlock2(cc, token, block0MoreSZX6) }
+	tests := []struct {
+		name            string
+		code            codes.Code
+		mid             int32
+		setup           func(*pool.Message)
+		sent            func(*Conn) *pool.Message
+		processedLegacy bool
+	}{
+		{name: "GET next block", code: codes.GET, processedLegacy: true},
+		{name: "FETCH next block", code: codes.FETCH, processedLegacy: true},
+		{name: "POST next block", code: codes.POST, processedLegacy: true},
+		{name: "M bit set", code: codes.GET, setup: func(m *pool.Message) { m.SetOptionUint32(message.Block2, block1SZX6|0x08) }, processedLegacy: true},
+		{name: "first block", code: codes.GET, setup: func(m *pool.Message) { m.SetOptionUint32(message.Block2, 0x06) }},
+		{name: "with payload", code: codes.POST, setup: func(m *pool.Message) { m.SetBody(bytes.NewReader([]byte("payload"))) }},
+		{name: "unknown critical option", code: codes.GET, setup: func(m *pool.Message) { m.SetOptionBytes(message.OptionID(65001), []byte{1}) }},
+		{name: "invalid Block2", code: codes.GET, setup: func(m *pool.Message) { m.SetOptionUint32(message.Block2, 0x0f) }},
+		{name: "repeated Block2", code: codes.GET, setup: func(m *pool.Message) { m.AddOptionUint32(message.Block2, 0x26) }},
+		{name: "no Block2", code: codes.GET, setup: func(m *pool.Message) { m.Remove(message.Block2) }},
+		{name: "with Block1", code: codes.POST, setup: func(m *pool.Message) { m.SetOptionUint32(message.Block1, 0x16) }},
+		{name: "no pending message with the message ID", code: codes.GET, mid: 2},
+		{name: "foreign token", code: codes.GET, setup: func(m *pool.Message) { m.SetToken([]byte("other")) }},
+		{name: "pending last block", code: codes.GET, sent: func(cc *Conn) *pool.Message { return legacyACKSentBlock2(cc, token, block0LastSZX6) }},
+		{name: "pending response without Block2", code: codes.GET, sent: func(cc *Conn) *pool.Message {
+			msg := legacyACKSentBlock2(cc, token, block0MoreSZX6)
+			msg.Remove(message.Block2)
+			return msg
+		}},
+		{name: "pending request", code: codes.GET, sent: func(cc *Conn) *pool.Message {
+			msg := legacyACKSentBlock2(cc, token, block0MoreSZX6)
+			msg.SetCode(codes.GET)
+			return msg
+		}},
+		{name: "pending ping", code: codes.GET, setup: func(m *pool.Message) { m.SetToken(nil) }, sent: func(cc *Conn) *pool.Message {
+			msg := cc.AcquireMessage(context.Background())
+			msg.SetType(message.Confirmable)
+			msg.SetCode(codes.Empty)
+			msg.SetMessageID(1)
+			return msg
+		}},
+	}
+	for _, legacy := range []bool{false, true} {
+		for _, tt := range tests {
+			t.Run(fmt.Sprintf("legacy=%v/%s", legacy, tt.name), func(t *testing.T) {
+				cc, session, handled := newLegacyACKBlock2TestConn(t, legacy)
+				sent := sentBlock
+				if tt.sent != nil {
+					sent = tt.sent
+				}
+				acknowledged := legacyACKPendingBlock2(t, cc, 1, sent(cc))
+				// An ACK that is not processed must not reach the request
+				// monitor either.
+				var monitored atomic.Int32
+				cc.requestMonitor = func(_ *Conn, r *pool.Message) (bool, error) {
+					if !bytes.Equal(r.Token(), []byte("barrier")) {
+						monitored.Add(1)
+					}
+					return false, nil
+				}
+				mid := tt.mid
+				if mid == 0 {
+					mid = 1
+				}
+				req := pool.NewMessage(context.Background())
+				req.SetType(message.Acknowledgement)
+				req.SetCode(tt.code)
+				req.SetMessageID(mid)
+				req.SetToken(token)
+				req.SetOptionUint32(message.Block2, block1SZX6)
+				if tt.setup != nil {
+					tt.setup(req)
+				}
+				wire, err := req.MarshalWithEncoder(coder.DefaultCoder)
+				require.NoError(t, err)
+
+				require.NoError(t, cc.Process(nil, wire))
+				want := legacy && tt.processedLegacy
+				require.Equal(t, want, handled.handledAfterBarrier(t, cc) == 1, "processed")
+				require.Equal(t, want, acknowledged(), "the ACK must confirm the pending CON exactly when it is processed")
+				require.Equal(t, want, monitored.Load() == 1, "the request monitor must see the ACK exactly when it is processed")
+				_, pendingLeft := cc.midHandlerContainer.Load(1)
+				require.Equal(t, !want, pendingLeft)
+				require.Zero(t, session.writtenCount(), "an ignored ACK must not receive a response")
+				if !want {
+					return
+				}
+				// A duplicate of the ACK finds no pending block and is ignored.
+				require.NoError(t, cc.Process(nil, wire))
+				require.Equal(t, int32(1), handled.handledAfterBarrier(t, cc), "a duplicate ACK must not be processed again")
+				require.Equal(t, int32(1), monitored.Load(), "a duplicate ACK must not reach the request monitor")
+			})
+		}
+	}
 }
 
 func TestRequestCodeInAcknowledgementIsIgnored(t *testing.T) {
@@ -1385,4 +1577,40 @@ func TestQBlockRouteFullOfUnprotectedErrorsDebugsWithoutTheRouteLock(t *testing.
 	require.Equal(t, route.messageLimit+1, routed.Load())
 	require.Positive(t, debugged.Load(), "the given-up error must be logged for debugging")
 	require.Zero(t, reported.Load(), "the given-up error must not be reported")
+}
+
+// By default an ignored ACK carrying a Block2 request is reported through the
+// debug log with a reference to the option that accepts it.
+func TestRequestInAcknowledgementIgnoredIsLogged(t *testing.T) {
+	session := newRecordingSession()
+	t.Cleanup(func() { _ = session.Close() })
+	var mu sync.Mutex
+	var logged []string
+	cfg := DefaultConfig
+	cfg.Errors = func(error) {}
+	cfg.Debug = func(format string, args ...any) {
+		mu.Lock()
+		defer mu.Unlock()
+		logged = append(logged, fmt.Sprintf(format, args...))
+	}
+	cc := NewConnWithOpts(session, &cfg)
+	req := pool.NewMessage(context.Background())
+	req.SetType(message.Acknowledgement)
+	req.SetCode(codes.GET)
+	req.SetMessageID(1)
+	req.SetToken([]byte("transfer"))
+	req.SetOptionUint32(message.Block2, 0x16)
+	wire, err := req.MarshalWithEncoder(coder.DefaultCoder)
+	require.NoError(t, err)
+	require.NoError(t, cc.Process(nil, wire))
+	mu.Lock()
+	defer mu.Unlock()
+	require.Condition(t, func() bool {
+		for _, l := range logged {
+			if strings.Contains(l, "WithLegacyACKBlock2Continuation") {
+				return true
+			}
+		}
+		return false
+	}, "logged: %v", logged)
 }

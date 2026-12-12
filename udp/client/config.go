@@ -91,6 +91,9 @@ type Config struct {
 	// message ID remembered for most of its lifetime, so a late duplicate
 	// is not processed again. The limit counts responses, not bytes; see docs/udp/udp.md.
 	ResponseMessageCacheMaxEntries uint32
+	// LegacyACKBlock2Continuation is off by default; see
+	// options.WithLegacyACKBlock2Continuation.
+	LegacyACKBlock2Continuation bool
 	// QBlockwiseMode is Disabled by default. QBlockwiseSecure is set by the DTLS
 	// client integration and must not be set for a plain UDP transport.
 	QBlockwiseMode   blockwise.QBlockwiseMode
