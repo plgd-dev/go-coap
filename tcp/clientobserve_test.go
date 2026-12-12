@@ -200,6 +200,88 @@ func TestConnObserve(t *testing.T) {
 	}
 }
 
+func TestConnObserveCallbackSendsRequest(t *testing.T) {
+	l, err := coapNet.NewTCPListener("tcp", "")
+	require.NoError(t, err)
+	defer func() {
+		require.NoError(t, l.Close())
+	}()
+	var wg sync.WaitGroup
+	defer wg.Wait()
+
+	const numNotifications = 3
+	s := NewServer(options.WithHandlerFunc(func(w *responsewriter.ResponseWriter[*client.Conn], r *pool.Message) {
+		if _, errO := r.Observe(); errO != nil {
+			assert.NoError(t, w.SetResponse(codes.Content, message.TextPlain, bytes.NewReader([]byte("details"))))
+			return
+		}
+		cc := w.Conn()
+		for i := uint32(1); i <= numNotifications; i++ {
+			n := cc.AcquireMessage(cc.Context())
+			n.SetCode(codes.Content)
+			n.SetContentFormat(message.TextPlain)
+			n.SetBody(bytes.NewReader([]byte("status")))
+			n.SetObserve(i)
+			n.SetToken(r.Token())
+			errW := cc.WriteMessage(n)
+			cc.ReleaseMessage(n)
+			if !assert.NoError(t, errW) {
+				return
+			}
+		}
+	}))
+	defer s.Stop()
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		assert.NoError(t, s.Serve(l))
+	}()
+
+	cc, err := Dial(l.Addr().String())
+	require.NoError(t, err)
+	defer func() {
+		require.NoError(t, cc.Close())
+		<-cc.Done()
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	type result struct {
+		seq uint32
+		err error
+	}
+	results := make(chan result, numNotifications)
+	_, err = cc.Observe(ctx, testObservePath, func(n *pool.Message) {
+		seq, errO := n.Observe()
+		if errO != nil {
+			results <- result{err: errO}
+			return
+		}
+		// The Get waits for a response that only the reader of received
+		// messages can deliver, while this callback holds up that reader.
+		resp, errG := cc.Get(ctx, "/details")
+		if errG == nil {
+			cc.ReleaseMessage(resp)
+		}
+		results <- result{seq: seq, err: errG}
+	})
+	require.NoError(t, err)
+	// Notifications that arrive while a callback runs may be coalesced into
+	// the freshest one, so wait for the callback of the last notification.
+	for {
+		select {
+		case r := <-results:
+			require.NoError(t, r.err)
+			if r.seq == numNotifications {
+				return
+			}
+		case <-ctx.Done():
+			require.Fail(t, "the last notification was not handled")
+			return
+		}
+	}
+}
+
 func TestConnObserveNotSupported(t *testing.T) {
 	type args struct {
 		path    string

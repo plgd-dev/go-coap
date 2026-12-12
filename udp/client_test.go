@@ -22,6 +22,7 @@ import (
 	"github.com/plgd-dev/go-coap/v3/pkg/runner/periodic"
 	"github.com/plgd-dev/go-coap/v3/pkg/sync/atomic"
 	"github.com/plgd-dev/go-coap/v3/udp/client"
+	"github.com/plgd-dev/go-coap/v3/udp/coder"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sync/semaphore"
@@ -849,4 +850,171 @@ func TestClientRejectsMalformedConfirmableWithoutClosingConnection(t *testing.T)
 	// The same connection still answers a valid CoAP ping.
 	requireReset(sendAndRead([]byte{0x40, 0x00, 0x33, 0x33}), 0x3333)
 	require.NoError(t, cc.Context().Err())
+}
+
+// A handler of the client, /trigger, sends a request while a request of
+// another handler, /a, holds the only slot of the parallel request limit or of
+// NSTART (RFC 7252 §4.7). /trigger is queued before the message that frees the
+// slot, so the reader runs it first: unless it hands the reader over before it
+// waits, that message is never read.
+//
+// The response to a NON request is read by the reader. The ACK of a CON
+// request is handled by the receive path, which blocks while the queue is
+// full, so the nstart case fills the queue behind /trigger.
+//
+// /a hands the reader over once, when its request is sent, while the reader
+// runs /a itself, so that hand-off cannot let /trigger pass.
+func TestConnHandlerRequestWaitsForRequestSlot(t *testing.T) {
+	tests := []struct {
+		name string
+		typ  message.Type
+		opts []Option
+	}{
+		{name: "parallelRequestLimit", typ: message.NonConfirmable},
+		{
+			name: "nstart",
+			typ:  message.Confirmable,
+			opts: []Option{
+				options.WithLimitClientParallelRequest(0),
+				options.WithLimitClientEndpointParallelRequest(0),
+				options.WithReceivedMessageQueueSize(1),
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			testConnHandlerRequestWaitsForRequestSlot(t, tt.typ, tt.opts...)
+		})
+	}
+}
+
+func readPeerMessage(t *testing.T, peer *net.UDPConn, deadline time.Time) (*pool.Message, *net.UDPAddr) {
+	t.Helper()
+	require.NoError(t, peer.SetReadDeadline(deadline))
+	buf := make([]byte, 1500)
+	n, addr, err := peer.ReadFromUDP(buf)
+	require.NoError(t, err)
+	m := pool.NewMessage(context.Background())
+	_, err = m.UnmarshalWithDecoder(coder.DefaultCoder, buf[:n])
+	require.NoError(t, err)
+	return m, addr
+}
+
+type peerMessage struct {
+	typ   message.Type
+	code  codes.Code
+	mid   int32
+	token message.Token
+	path  string
+}
+
+func writePeerMessage(t *testing.T, peer *net.UDPConn, addr *net.UDPAddr, pm peerMessage) {
+	t.Helper()
+	m := pool.NewMessage(context.Background())
+	m.SetType(pm.typ)
+	m.SetCode(pm.code)
+	m.SetMessageID(pm.mid)
+	m.SetToken(pm.token)
+	if pm.path != "" {
+		require.NoError(t, m.SetPath(pm.path))
+	}
+	data, err := m.MarshalWithEncoder(coder.DefaultCoder)
+	require.NoError(t, err)
+	_, err = peer.WriteToUDP(data, addr)
+	require.NoError(t, err)
+}
+
+func testConnHandlerRequestWaitsForRequestSlot(t *testing.T, slowType message.Type, opts ...Option) {
+	peer, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	require.NoError(t, err)
+	defer func() {
+		require.NoError(t, peer.Close())
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	slowErr := make(chan error, 1)
+	triggerErr := make(chan error, 1)
+	doGet := func(cc *client.Conn, path string, typ message.Type) error {
+		req, errR := cc.NewGetRequest(ctx, path)
+		if errR != nil {
+			return errR
+		}
+		defer cc.ReleaseMessage(req)
+		req.SetType(typ)
+		resp, errG := cc.Do(req)
+		if errG == nil {
+			cc.ReleaseMessage(resp)
+		}
+		return errG
+	}
+	var cc *client.Conn
+	cc, err = Dial(peer.LocalAddr().String(), append([]Option{options.WithMux(mux.HandlerFunc(func(w mux.ResponseWriter, r *mux.Message) {
+		path, _ := r.Options().Path()
+		switch path {
+		case "/a":
+			slowErr <- doGet(cc, "/slow", slowType)
+		case "/trigger":
+			triggerErr <- doGet(cc, "/other", message.Confirmable)
+		}
+		if errS := w.SetResponse(codes.Content, message.TextPlain, bytes.NewReader([]byte("done"))); errS != nil {
+			t.Error(errS)
+		}
+	}))}, opts...)...)
+	require.NoError(t, err)
+	defer func() {
+		require.NoError(t, cc.Close())
+		<-cc.Done()
+	}()
+
+	// The peer learns the address of the client from a first request.
+	helloErr := make(chan error, 1)
+	go func() {
+		resp, errG := cc.Get(ctx, "/hello")
+		if errG == nil {
+			cc.ReleaseMessage(resp)
+		}
+		helloErr <- errG
+	}()
+	deadline := time.Now().Add(2 * time.Second)
+	hello, addr := readPeerMessage(t, peer, deadline)
+	writePeerMessage(t, peer, addr, peerMessage{typ: message.Acknowledgement, code: codes.Content, mid: hello.MessageID(), token: hello.Token()})
+	require.NoError(t, <-helloErr)
+
+	writePeerMessage(t, peer, addr, peerMessage{typ: message.Confirmable, code: codes.GET, mid: 0x200, token: message.Token{0x55}, path: "/a"})
+	var slow *pool.Message
+	for slow == nil {
+		m, _ := readPeerMessage(t, peer, deadline)
+		if path, errP := m.Path(); errP == nil && path == "/slow" {
+			slow = m
+		}
+	}
+	writePeerMessage(t, peer, addr, peerMessage{typ: message.Confirmable, code: codes.GET, mid: 0x100, token: message.Token{0x77}, path: "/trigger"})
+	if slowType == message.Confirmable {
+		// Fill the queue, of one message, and block the receive path, so that
+		// it does not read the ACK of /slow.
+		for i := range int32(4) {
+			writePeerMessage(t, peer, addr, peerMessage{typ: message.NonConfirmable, code: codes.GET, mid: 0x300 + i, token: message.Token{0x66, byte(i)}, path: "/n"})
+		}
+		writePeerMessage(t, peer, addr, peerMessage{typ: message.Acknowledgement, code: codes.Content, mid: slow.MessageID(), token: slow.Token()})
+	} else {
+		writePeerMessage(t, peer, addr, peerMessage{typ: message.NonConfirmable, code: codes.Content, mid: 0x101, token: slow.Token()})
+	}
+
+	var answeredA, answeredTrigger bool
+	for !answeredA || !answeredTrigger {
+		m, from := readPeerMessage(t, peer, deadline)
+		switch {
+		case m.Code() == codes.GET && m.Type() == message.Confirmable:
+			writePeerMessage(t, peer, from, peerMessage{typ: message.Acknowledgement, code: codes.Content, mid: m.MessageID(), token: m.Token()})
+		case m.Code() == codes.GET:
+			writePeerMessage(t, peer, from, peerMessage{typ: message.NonConfirmable, code: codes.Content, mid: 0x102, token: m.Token()})
+		case bytes.Equal(m.Token(), message.Token{0x55}):
+			answeredA = true
+		case bytes.Equal(m.Token(), message.Token{0x77}):
+			answeredTrigger = true
+		}
+	}
+	require.NoError(t, <-slowErr)
+	require.NoError(t, <-triggerErr)
 }

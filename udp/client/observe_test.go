@@ -260,6 +260,89 @@ func TestConnObserve(t *testing.T) {
 	}
 }
 
+func TestConnBlockwiseNotificationsDuringConfirmableRequest(t *testing.T) {
+	l, err := coapNet.NewListenUDP("udp", "")
+	require.NoError(t, err)
+	defer func() {
+		require.NoError(t, l.Close())
+	}()
+	var wg sync.WaitGroup
+	defer wg.Wait()
+
+	payload := make([]byte, 2048)
+	// The handler of the registration sets it, the handler of /slow reads it.
+	var observerToken atomic.Pointer[message.Token]
+	// Each notification may make the client wait for the slot that /slow
+	// holds, to get the other blocks; keep them below the bound of the
+	// hand-offs before such waits, the queue size. This is a regression guard
+	// that blockwise notifications during a CON request do not stall it; it
+	// passes without the hand-off too, and more notifications than the queue
+	// size would exceed the bound of the hand-offs as well.
+	const queueSize = 16
+	const numNotifications = queueSize / 2
+	s := udp.NewServer(options.WithHandlerFunc(func(w *responsewriter.ResponseWriter[*client.Conn], r *pool.Message) {
+		notify := func(seq uint32) {
+			cc := w.Conn()
+			n := cc.AcquireMessage(cc.Context())
+			defer cc.ReleaseMessage(n)
+			n.SetType(message.NonConfirmable)
+			n.SetCode(codes.Content)
+			n.SetToken(*observerToken.Load())
+			n.SetContentFormat(message.TextPlain)
+			n.SetBody(bytes.NewReader(payload))
+			n.SetObserve(seq)
+			if errW := cc.WriteMessage(n); errW != nil {
+				t.Error(errW)
+			}
+		}
+		path, errP := r.Path()
+		if errP != nil {
+			t.Error(errP)
+			return
+		}
+		switch {
+		case path == "/slow":
+			for seq := uint32(2); seq < 2+numNotifications; seq++ {
+				notify(seq)
+			}
+			time.Sleep(200 * time.Millisecond)
+			if errS := w.SetResponse(codes.Content, message.TextPlain, bytes.NewReader([]byte("slow"))); errS != nil {
+				t.Error(errS)
+			}
+		case r.HasOption(message.Observe):
+			token := r.Token()
+			observerToken.Store(&token)
+			notify(1)
+		default:
+			if errS := w.SetResponse(codes.Content, message.TextPlain, bytes.NewReader(payload)); errS != nil {
+				t.Error(errS)
+			}
+		}
+	}))
+	defer s.Stop()
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		assert.NoError(t, s.Serve(l))
+	}()
+
+	cc, err := udp.Dial(l.LocalAddr().String(), options.WithReceivedMessageQueueSize(queueSize))
+	require.NoError(t, err)
+	defer func() {
+		require.NoError(t, cc.Close())
+		<-cc.Done()
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	_, err = cc.Observe(ctx, testObservePath, func(*pool.Message) {})
+	require.NoError(t, err)
+	resp, err := cc.Get(ctx, "/slow")
+	require.NoError(t, err)
+	require.Equal(t, codes.Content, resp.Code())
+	cc.ReleaseMessage(resp)
+}
+
 func TestConnObserveNotSupported(t *testing.T) {
 	type args struct {
 		path    string

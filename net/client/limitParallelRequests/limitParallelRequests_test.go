@@ -900,7 +900,7 @@ func TestLimitParallelRequestsCanceledRequestReleasesGrantedSlot(t *testing.T) {
 	for range 100 {
 		// The slot is free, so it is granted at once; the canceled context may
 		// still win the select, and then the slot must be released.
-		if err := c.acquireEndpoint(ctx, key); err == nil {
+		if err := c.acquireEndpoint(ctx, key, func() {}); err == nil {
 			c.releaseEndpoint(key)
 		} else {
 			require.ErrorIs(t, err, context.Canceled)
@@ -914,7 +914,7 @@ func TestLimitParallelRequestsCanceledRequestReleasesGrantedSlot(t *testing.T) {
 func TestLimitParallelRequestsDequeueKeepsGrantedWaiter(t *testing.T) {
 	c := New(0, 1, (&mockClient{}).do, (&mockClient{}).doObserve)
 	key := c.endpointKey(newReq(context.Background(), t).Options())
-	require.NoError(t, c.acquireEndpoint(context.Background(), key))
+	require.NoError(t, c.acquireEndpoint(context.Background(), key, func() {}))
 
 	granted := &endpointWaiter{ready: make(chan struct{})}
 	granted.grant()
@@ -970,4 +970,118 @@ func TestLimitParallelRequestsCanceledWaitersStress(t *testing.T) {
 	require.Zero(t, unexpected.Load())
 	require.LessOrEqual(t, maxActive.Load(), int32(endpointLimit))
 	require.Zero(t, c.endpointQueues.Length())
+}
+
+// beforeWait is called only when a request has to wait for a slot, once per
+// request, and its afterWait once the request stops waiting.
+func TestLimitParallelRequestsBeforeWait(t *testing.T) {
+	tests := []struct {
+		name          string
+		limit         int64
+		endpointLimit int64
+	}{
+		{name: "limit", limit: 1},
+		{name: "endpointLimit", endpointLimit: 1},
+		{name: "both", limit: 1, endpointLimit: 1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var mutex sync.Mutex
+			var before, after int
+			release := make(chan struct{})
+			started := make(chan struct{}, 2)
+			do := func(*pool.Message) (*pool.Message, error) {
+				started <- struct{}{}
+				<-release
+				return pool.NewMessage(context.Background()), nil
+			}
+			c := New(tt.limit, tt.endpointLimit, do, (&mockClient{}).doObserve, WithBeforeWait(func() func() {
+				mutex.Lock()
+				defer mutex.Unlock()
+				before++
+				return func() {
+					mutex.Lock()
+					defer mutex.Unlock()
+					after++
+				}
+			}))
+			counts := func() (int, int) {
+				mutex.Lock()
+				defer mutex.Unlock()
+				return before, after
+			}
+
+			var wg sync.WaitGroup
+			defer wg.Wait()
+			// release before waiting, even if an assertion fails
+			releaseAll := sync.OnceFunc(func() { close(release) })
+			defer releaseAll()
+			req1 := newReq(context.Background(), t)
+			req2 := newReq(context.Background(), t)
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				_, err := c.Do(req1)
+				assert.NoError(t, err)
+			}()
+			<-started
+			b, a := counts()
+			require.Equal(t, 0, b, "beforeWait called although a slot was free")
+			require.Equal(t, 0, a)
+
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				_, err := c.Do(req2)
+				assert.NoError(t, err)
+			}()
+			require.Eventually(t, func() bool {
+				calls, _ := counts()
+				return calls == 1
+			}, time.Second, time.Millisecond)
+			_, a = counts()
+			require.Equal(t, 0, a, "afterWait called while the request waits")
+
+			releaseAll()
+			<-started
+			wg.Wait()
+			b, a = counts()
+			require.Equal(t, 1, b)
+			require.Equal(t, 1, a)
+		})
+	}
+}
+
+// A request whose wait is canceled calls afterWait too.
+func TestLimitParallelRequestsBeforeWaitCanceled(t *testing.T) {
+	release := make(chan struct{})
+	started := make(chan struct{})
+	do := func(*pool.Message) (*pool.Message, error) {
+		close(started)
+		<-release
+		return pool.NewMessage(context.Background()), nil
+	}
+	var before, after atomic.Int32
+	c := New(1, 1, do, (&mockClient{}).doObserve, WithBeforeWait(func() func() {
+		before.Add(1)
+		return func() { after.Add(1) }
+	}))
+	done := make(chan struct{})
+	defer func() { <-done }()
+	releaseAll := sync.OnceFunc(func() { close(release) })
+	defer releaseAll()
+	req := newReq(context.Background(), t)
+	go func() {
+		defer close(done)
+		_, err := c.Do(req)
+		assert.NoError(t, err)
+	}()
+	<-started
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	_, err := c.Do(newReq(ctx, t))
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.Equal(t, int32(1), before.Load())
+	require.Equal(t, int32(1), after.Load())
+	releaseAll()
 }

@@ -761,7 +761,8 @@ func (cc *Conn) initializeBlockwise() {
 
 func (cc *Conn) initializeQBlockwise(cfg *Config) {
 	limitParallelRequests := limitparallelrequests.New(cfg.LimitClientParallelRequests, cfg.LimitClientEndpointParallelRequests, cc.do, cc.doObserve,
-		limitparallelrequests.WithDestination(cc.RemoteAddr))
+		limitparallelrequests.WithDestination(cc.RemoteAddr),
+		limitparallelrequests.WithBeforeWait(cc.handOffBeforeWait))
 	cc.observationHandler = observation.NewHandler(cc, cfg.Handler, limitParallelRequests.Do)
 	cc.observationHandler.SetDebug(cc.debug)
 	cc.Client = client.New(cc, cc.observationHandler, cfg.GetToken, limitParallelRequests)
@@ -1221,9 +1222,22 @@ func (cc *Conn) acquireOutstandingInteraction(ctx context.Context) error {
 		return fmt.Errorf("invalid NStart value %v", nStart)
 	}
 	n := math.MaxInt64 - int64(cc.Transmission().nStart.Load()) + 1
-	err := cc.numOutstandingInteraction.Acquire(ctx, n)
-	if err != nil {
+	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if !cc.numOutstandingInteraction.TryAcquire(n) {
+		// The ACK that ends an outstanding interaction (RFC 7252 §4.7) is
+		// handled by the receive path, but that path blocks while the queue
+		// of received messages is full. A handler or callback that waits here
+		// on the reader would keep the queue full, so hand the reader over.
+		// A server connection does not block: it drops the datagram when the
+		// queue is full, and the interaction recovers by retransmission.
+		afterWait := cc.handOffBeforeWait()
+		err := cc.numOutstandingInteraction.Acquire(ctx, n)
+		afterWait()
+		if err != nil {
+			return err
+		}
 	}
 	cc.numOutstandingInteraction.Release(n - 1)
 	return nil
@@ -3660,4 +3674,16 @@ func (cc *Conn) InactivityMonitor() InactivityMonitor {
 // NetConn returns the underlying connection that is wrapped by cc. The Conn returned is shared by all invocations of NetConn, so do not modify it.
 func (cc *Conn) NetConn() net.Conn {
 	return cc.session.NetConn()
+}
+
+// handOffBeforeWait hands the reader of received messages over before
+// a request waits for a slot (see client.ReceivedMessageReader.HandOffBeforeWait).
+// The reader is set after the request limiter is created, so it may be nil.
+func (cc *Conn) handOffBeforeWait() (afterWait func()) {
+	if cc.receivedMessageReader == nil {
+		return func() {
+			// There is no reader to hand over, so there is nothing to undo.
+		}
+	}
+	return cc.receivedMessageReader.HandOffBeforeWait()
 }
