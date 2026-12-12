@@ -19,7 +19,10 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-const testPathABC = "/a/b/c"
+const (
+	testPathABC              = "/a/b/c"
+	testPathDuplicateSlashes = "/a///b//c/"
+)
 
 func TestMessageSetPathAfterBufferGrowth(t *testing.T) {
 	longSegment := strings.Repeat("a", 130)
@@ -214,9 +217,9 @@ func TestMessageSetPath(t *testing.T) {
 			wantErr: true,
 		},
 		{
-			name:    "Empty (multiple slashes)",
-			args:    args{p: "//////////"},
-			wantErr: true,
+			name: "Empty (multiple slashes)",
+			args: args{p: "//////////"},
+			want: "//////////",
 		},
 		{
 			name: "Basic path",
@@ -225,8 +228,8 @@ func TestMessageSetPath(t *testing.T) {
 		},
 		{
 			name: "Bath with duplicit slashes",
-			args: args{p: "/a///b//c/"},
-			want: testPathABC,
+			args: args{p: testPathDuplicateSlashes},
+			want: testPathDuplicateSlashes,
 		},
 		{
 			name: "Path without first slash",
@@ -284,7 +287,8 @@ func TestMessageSetPathValidLength(t *testing.T) {
 		require.NoError(t, err)
 		outPath, err := msg.Path()
 		require.NoError(t, err)
-		require.Equal(t, net.NormalizeURLPath(inPath), outPath)
+		// empty segments are preserved, so the path must round-trip exactly
+		require.Equal(t, inPath, outPath)
 		size *= 4
 	}
 }
@@ -419,8 +423,8 @@ func TestMessageMustSetPath(t *testing.T) {
 		},
 		{
 			name: "Bath with duplicit slashes",
-			args: args{p: "/a///b//c/"},
-			want: testPathABC,
+			args: args{p: testPathDuplicateSlashes},
+			want: testPathDuplicateSlashes,
 		},
 		{
 			name: "Path without first slash",
