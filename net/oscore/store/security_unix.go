@@ -85,24 +85,35 @@ func validateStoreSymlinkTarget(path string) error {
 	if !info.IsDir() {
 		return fmt.Errorf("allowed OSCORE store symlink target %q is not a directory", resolved)
 	}
+	if err := validateTrustedStoreDirectoryChain(resolved); err != nil {
+		return fmt.Errorf("validate allowed OSCORE store symlink target: %w", err)
+	}
+	return nil
+}
+
+// validateTrustedStoreDirectoryChain checks every component of resolved, a
+// path returned by EvalSymlinks, including resolved itself, with
+// validateTrustedStoreDirectory.
+func validateTrustedStoreDirectoryChain(resolved string) error {
 	current := string(filepath.Separator)
 	for _, component := range strings.Split(strings.TrimPrefix(resolved, current), current) {
 		if component == "" {
 			continue
 		}
 		current = filepath.Join(current, component)
-		// #nosec G703 -- current is a cleaned ancestor of the resolved target.
+		// #nosec G703 -- current is a cleaned component of a resolved store path.
 		if err := validateTrustedStoreDirectory(current); err != nil {
-			return fmt.Errorf("validate allowed OSCORE store symlink ancestor %q: %w", current, err)
+			return fmt.Errorf("validate OSCORE store directory component %q: %w", current, err)
 		}
 	}
 	return nil
 }
 
 func validateTrustedStoreDirectory(path string) error {
-	// Lstat: path comes from EvalSymlinks, so a symlink here means the
-	// component was swapped after resolution.
-	// #nosec G703 -- path is a canonical ancestor resolved from an approved symlink.
+	// Lstat rather than Stat: path comes from EvalSymlinks, so a symlink here
+	// means the component was swapped after resolution. This only detects a
+	// swap that happened before the check; it cannot prevent one afterwards.
+	// #nosec G703 -- path is a component of a path resolved by EvalSymlinks.
 	info, err := os.Lstat(path)
 	if err != nil {
 		return err
@@ -110,44 +121,96 @@ func validateTrustedStoreDirectory(path string) error {
 	if info.Mode()&os.ModeSymlink != 0 {
 		return fmt.Errorf("%q became a symlink after resolution", path)
 	}
+	uid, err := directoryOwner(path, info)
+	if err != nil {
+		return err
+	}
+	return checkTrustedDirectory(path, uid, info.Mode(), currentEUID())
+}
+
+// validateStoreDirectory checks the store directory path after it has been
+// created. Every ancestor of the resolved path must be trusted, and the store
+// directory itself must be private to the current user.
+func validateStoreDirectory(path string) error {
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return err
+	}
+	if err = validateTrustedStoreDirectoryChain(filepath.Dir(resolved)); err != nil {
+		return err
+	}
+	// #nosec G703 -- resolved is the caller-selected store root without symlinks.
+	info, err := os.Lstat(resolved)
+	if err != nil {
+		return err
+	}
+	return checkPrivateStoreDirectoryInfo(resolved, info)
+}
+
+// validateOpenedStoreDirectory checks the owner and mode of the directory the
+// guard holds open, so a directory swapped in after validateStoreDirectory and
+// before os.OpenRoot is rejected.
+func validateOpenedStoreDirectory(guard storeDirectoryGuard, path string) error {
+	rooted, ok := guard.(*unixStoreDirectoryGuard)
+	if !ok {
+		return fmt.Errorf("unexpected OSCORE store directory guard for %q", path)
+	}
+	info, err := rooted.root.Stat(".")
+	if err != nil {
+		return fmt.Errorf("stat rooted OSCORE store directory: %w", err)
+	}
+	return checkPrivateStoreDirectoryInfo(path, info)
+}
+
+func checkPrivateStoreDirectoryInfo(path string, info os.FileInfo) error {
+	if info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("%q is a symlink", path)
+	}
+	uid, err := directoryOwner(path, info)
+	if err != nil {
+		return err
+	}
+	return checkPrivateStoreDirectory(path, uid, info.Mode(), currentEUID())
+}
+
+func directoryOwner(path string, info os.FileInfo) (uint32, error) {
 	if !info.IsDir() {
-		return fmt.Errorf("%q is not a directory", path)
+		return 0, fmt.Errorf("%q is not a directory", path)
 	}
 	stat, ok := info.Sys().(*syscall.Stat_t)
 	if !ok {
-		return fmt.Errorf("cannot determine owner of %q", path)
+		return 0, fmt.Errorf("cannot determine owner of %q", path)
 	}
-	// #nosec G115 -- Unix file owners and effective user IDs are both uint32.
-	if stat.Uid != uint32(os.Geteuid()) && stat.Uid != 0 {
+	return stat.Uid, nil
+}
+
+func currentEUID() uint32 {
+	// #nosec G115 -- Unix effective user IDs are uint32.
+	return uint32(os.Geteuid())
+}
+
+// checkTrustedDirectory is the trust rule for every ancestor of the store
+// directory: it must be owned by the current user or root, and it may be
+// group- or world-writable only when it is sticky. A sticky directory such as
+// /tmp, /var/tmp or /dev/shm stops other users from renaming or removing
+// entries they do not own, so they cannot swap the next component.
+func checkTrustedDirectory(path string, uid uint32, mode os.FileMode, euid uint32) error {
+	if uid != euid && uid != 0 {
 		return fmt.Errorf("directory %q is not owned by the current user or root", path)
 	}
-	// A sticky directory such as /tmp, /var/tmp or /dev/shm stops other users
-	// from renaming or removing entries they do not own, so it cannot be used to
-	// swap the resolved target.
-	if info.Mode().Perm()&0o022 != 0 && info.Mode()&os.ModeSticky == 0 {
+	if mode.Perm()&0o022 != 0 && mode&os.ModeSticky == 0 {
 		return fmt.Errorf("directory %q is group- or world-writable", path)
 	}
 	return nil
 }
 
-func validateStoreDirectory(path string) error {
-	// #nosec G703 -- path is the caller-selected persistent-store root.
-	info, err := os.Stat(path)
-	if err != nil {
-		return err
-	}
-	if !info.IsDir() {
-		return fmt.Errorf("%q is not a directory", path)
-	}
-	stat, ok := info.Sys().(*syscall.Stat_t)
-	if !ok {
-		return fmt.Errorf("cannot determine owner of %q", path)
-	}
-	// #nosec G115 -- Unix file owners and effective user IDs are both uint32.
-	if stat.Uid != uint32(os.Geteuid()) {
+// checkPrivateStoreDirectory is the rule for the store directory itself: it
+// must be owned by the current user and must not be group- or world-writable.
+func checkPrivateStoreDirectory(path string, uid uint32, mode os.FileMode, euid uint32) error {
+	if uid != euid {
 		return fmt.Errorf("directory %q is not owned by the current user", path)
 	}
-	if info.Mode().Perm()&0o022 != 0 {
+	if mode.Perm()&0o022 != 0 {
 		return fmt.Errorf("directory %q is group- or world-writable", path)
 	}
 	return nil

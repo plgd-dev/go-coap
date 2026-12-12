@@ -48,6 +48,13 @@ func newStoreDirectoryGuard(path string) (storeDirectoryGuard, error) {
 	return guard, nil
 }
 
+// validateOpenedStoreDirectory has nothing to add on Windows: the guard opens
+// and validates the whole directory chain without reparse points on every
+// operation.
+func validateOpenedStoreDirectory(storeDirectoryGuard, string) error {
+	return nil
+}
+
 func (g *windowsStoreDirectoryGuard) withOperation(action func() error) error {
 	handles, err := openWindowsStoreDirectoryChain(g.path)
 	if err != nil {

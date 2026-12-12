@@ -114,6 +114,16 @@ func WithSingleProcessOnly() HighWaterFileStoreOption {
 // WithAllowedSymlinks permits the listed directory components to be symlinks
 // on Unix-like systems. The resolved targets are still checked for trusted
 // ownership and permissions; Windows continues to reject all reparse points.
+//
+// On darwin, /tmp and /var are always allowed, even without this option,
+// because they are system symlinks to /private/tmp and /private/var. Their
+// targets are checked like any other, so a store directory below /tmp or
+// /var on darwin is accepted whenever the rest of its path is trusted.
+//
+// On Unix-like systems, every component of the resolved store path must be
+// owned by the current user or root, and may be group- or world-writable only
+// when it is sticky. The store directory itself must be owned by the current
+// user and must not be group- or world-writable.
 func WithAllowedSymlinks(paths ...string) HighWaterFileStoreOption {
 	return HighWaterFileStoreOption{allowedSymlinks: append([]string(nil), paths...)}
 }
@@ -306,6 +316,10 @@ func prepareStoreDirectory(dir string, allowedSymlinks []string) (string, storeD
 	directoryGuard, err := newStoreDirectoryGuard(absoluteDir)
 	if err != nil {
 		return "", nil, fmt.Errorf("secure OSCORE store directory: %w", err)
+	}
+	if err = validateOpenedStoreDirectory(directoryGuard, absoluteDir); err != nil {
+		_ = closeStoreDirectoryGuard(directoryGuard)
+		return "", nil, fmt.Errorf("validate opened OSCORE file store directory: %w", err)
 	}
 	return absoluteDir, directoryGuard, nil
 }

@@ -285,7 +285,11 @@ func TestHighWaterFileStoreCloseReleasesRoot(t *testing.T) {
 func TestNewHighWaterFileStoreRejectsConfiguredSymlinkToForeignOwner(t *testing.T) {
 	root := t.TempDir()
 	target := filepath.Join(root, "foreign")
-	if err := os.Mkdir(target, 0o777); err != nil {
+	if err := os.Mkdir(target, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// 0o755 is trusted by mode, so only the owner can cause the rejection.
+	if err := os.Chmod(target, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	if err := syscall.Chown(target, os.Geteuid()+1, -1); err != nil {
@@ -368,5 +372,136 @@ func TestOpenFileAtRootRejectsSymlink(t *testing.T) {
 	}
 	if string(got) != "unchanged" {
 		t.Fatalf("symlink target contents = %q, want unchanged", got)
+	}
+}
+
+func TestCheckTrustedDirectory(t *testing.T) {
+	const euid, other = 1000, 1001
+	tests := []struct {
+		name    string
+		uid     uint32
+		mode    os.FileMode
+		wantErr bool
+	}{
+		{name: "owned by current user", uid: euid, mode: 0o755},
+		{name: "owned by root", uid: 0, mode: 0o755},
+		{name: "owned by another user", uid: other, mode: 0o755, wantErr: true},
+		{name: "owned by another user and sticky", uid: other, mode: 0o777 | os.ModeSticky, wantErr: true},
+		{name: "sticky world-writable owned by root", uid: 0, mode: 0o777 | os.ModeSticky},
+		{name: "sticky group-writable owned by current user", uid: euid, mode: 0o775 | os.ModeSticky},
+		{name: "world-writable without sticky bit", uid: 0, mode: 0o777, wantErr: true},
+		{name: "group-writable without sticky bit", uid: euid, mode: 0o775, wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := checkTrustedDirectory("/dir", tt.uid, os.ModeDir|tt.mode, euid)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("checkTrustedDirectory(uid %d, mode %v) error = %v, wantErr %v", tt.uid, tt.mode, err, tt.wantErr)
+			}
+		})
+	}
+}
+
+func TestCheckPrivateStoreDirectory(t *testing.T) {
+	const euid, other = 1000, 1001
+	tests := []struct {
+		name    string
+		uid     uint32
+		mode    os.FileMode
+		wantErr bool
+	}{
+		{name: "private", uid: euid, mode: 0o700},
+		{name: "readable by others", uid: euid, mode: 0o755},
+		{name: "owned by root", uid: 0, mode: 0o700, wantErr: true},
+		{name: "owned by another user", uid: other, mode: 0o700, wantErr: true},
+		{name: "group-writable", uid: euid, mode: 0o770, wantErr: true},
+		{name: "sticky world-writable", uid: euid, mode: 0o777 | os.ModeSticky, wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := checkPrivateStoreDirectory("/dir", tt.uid, os.ModeDir|tt.mode, euid)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("checkPrivateStoreDirectory(uid %d, mode %v) error = %v, wantErr %v", tt.uid, tt.mode, err, tt.wantErr)
+			}
+		})
+	}
+}
+
+// makeForeignDirectoryBelowSticky creates root/shared, a sticky world-writable
+// directory, and root/shared/foreign, a world-writable directory owned by
+// another user. It skips the test when it cannot change the owner.
+func makeForeignDirectoryBelowSticky(t *testing.T, root string) (shared, foreign string) {
+	t.Helper()
+	shared = filepath.Join(root, "shared")
+	if err := os.Mkdir(shared, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(shared, 0o777|os.ModeSticky); err != nil {
+		t.Fatal(err)
+	}
+	foreign = filepath.Join(shared, "foreign")
+	if err := os.Mkdir(foreign, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(foreign, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Chown(foreign, os.Geteuid()+1, -1); err != nil {
+		t.Skipf("cannot create a directory owned by another user: %v", err)
+	}
+	return shared, foreign
+}
+
+func TestNewHighWaterFileStoreRejectsForeignDirectoryBelowSticky(t *testing.T) {
+	root := privateTempDir(t)
+	skipUnlessTrustedTempAncestors(t, root)
+	_, foreign := makeForeignDirectoryBelowSticky(t, root)
+	storeDir := filepath.Join(foreign, "a", "b")
+	if _, err := NewHighWaterFileStore(storeDir, "foreign-below-sticky"); err == nil {
+		t.Fatal("NewHighWaterFileStore accepted a store below a directory owned by another user")
+	}
+}
+
+func TestNewHighWaterFileStoreRejectsForeignDirectoryBelowAllowedSymlink(t *testing.T) {
+	root := privateTempDir(t)
+	skipUnlessTrustedTempAncestors(t, root)
+	shared, _ := makeForeignDirectoryBelowSticky(t, root)
+	link := filepath.Join(root, "alias")
+	if err := os.Symlink(shared, link); err != nil {
+		t.Skipf("directory symlinks are unavailable: %v", err)
+	}
+	storeDir := filepath.Join(link, "foreign", "a", "b")
+	if _, err := NewHighWaterFileStore(
+		storeDir, "foreign-below-symlink", WithAllowedSymlinks(link),
+	); err == nil {
+		t.Fatal("NewHighWaterFileStore accepted a store below a directory owned by another user")
+	}
+}
+
+func TestValidateOpenedStoreDirectoryRejectsWritableRoot(t *testing.T) {
+	dir := privateTempDir(t)
+	guard, err := newStoreDirectoryGuard(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = closeStoreDirectoryGuard(guard) })
+	if err := validateOpenedStoreDirectory(guard, dir); err != nil {
+		t.Fatalf("validateOpenedStoreDirectory rejected a private directory: %v", err)
+	}
+	// Swap the directory after it was opened: the check must use the open
+	// directory, not the path.
+	moved := dir + ".moved"
+	if err := os.Rename(dir, moved); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(moved) })
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(moved, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateOpenedStoreDirectory(guard, dir); err == nil {
+		t.Fatal("validateOpenedStoreDirectory accepted a writable opened directory")
 	}
 }

@@ -26,6 +26,10 @@ func validateStoreDirectoryPath(_ string, allowedSymlinks []string) error {
 	return nil
 }
 
+func validateOpenedStoreDirectory(storeDirectoryGuard, string) error {
+	return nil
+}
+
 type otherStoreDirectoryGuard struct{}
 
 func newStoreDirectoryGuard(string) (storeDirectoryGuard, error) {
