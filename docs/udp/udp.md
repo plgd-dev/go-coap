@@ -85,15 +85,57 @@ cannot deterministically select the initial MID.
 
 ## Duplicate response cache
 
-Each UDP/DTLS connection retains completed responses for duplicate requests
-for `client.ExchangeLifetime` (247 seconds). The cache is bounded to 1024
-responses per connection by default; when full, it evicts the response with
-the earliest expiration. Configure the limit for UDP and DTLS clients or
-servers with `options.WithResponseMessageCacheMaxEntries`. A zero value selects
-the default limit. A custom cache supplied through the lower-level
-`client.WithResponseMessageCache` replaces the default cache and must enforce
-its own bounds. This per-connection limit does not impose a process-wide memory
-budget.
+Each UDP/DTLS connection keeps the response to every confirmable and
+non-confirmable message it received for `client.ExchangeLifetime` (247
+seconds), so that a duplicate of the message is answered with the same
+response instead of being processed again (RFC 7252 §4.5).
+
+The cache holds at most 1024 responses per connection by default. Configure
+the limit for UDP and DTLS clients and servers with
+`options.WithResponseMessageCacheMaxEntries`:
+
+```go
+server := udp.NewServer(options.WithResponseMessageCacheMaxEntries(4096))
+```
+
+**A value of zero selects the default limit of 1024; it neither disables the
+cache nor removes the limit.** This differs from `WithMaxPendingMessages`,
+where zero disables in-flight tracking, and from `WithMaxConnections`, where
+zero means no limit. The cache is keyed by the peer's 16-bit message ID, so a
+connection never holds more than 65536 responses: a limit of 65536 or more
+never evicts a response and keeps every response for the whole exchange
+lifetime.
+
+When the cache is full, it evicts the oldest response, the one that expires
+first; expired responses are always removed before a live one is evicted. An
+evicted response cannot be sent again, but its message ID is remembered until
+the response would have expired, so a late duplicate is ignored, with no
+reply, rather than processed again. A confirmable request whose response was
+evicted therefore never executes twice, but a peer that lost the response and
+retransmits gets no answer and times out. The cache fills at about 4 requests
+per second from one peer (1024 / 247 s) and evicts responses the peer may
+still retransmit at about 11 requests per second (1024 / MAX_TRANSMIT_WAIT of
+93 s); Block1 and Q-Block1 uploads cache one response per block. Raise the
+limit for peers with a higher sustained request rate.
+
+The remembered message IDs take up to 40 KiB per connection, allocated when
+the first response is evicted and freed once they all have expired. A message
+ID is remembered with a granularity of a quarter of the exchange lifetime, so
+up to about 62 seconds longer than its response would have been kept; a new
+message that reuses the ID within that time is ignored as a duplicate.
+
+The limit counts responses, not bytes. A response is cached as it is sent, and
+a response larger than the connection's maximum message size, which cannot be
+sent, is not cached but its message ID is remembered as above. The worst case
+is therefore the limit times the maximum message size: with the defaults,
+1024 × 64 KiB = 64 MiB per connection. With blockwise transfer, each response
+holds at most one block, about 1 KiB plus options, so the default limit takes
+about 1 MiB. This per-connection limit does not impose a process-wide memory
+budget: multiply it by the connection limit.
+
+A custom cache supplied through the lower-level `client.WithResponseMessageCache`
+replaces the default cache. It must bound its own memory, and a duplicate whose
+response it no longer holds is processed again as a new message.
 
 ## Write deadlines and session closure
 

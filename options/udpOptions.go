@@ -115,9 +115,20 @@ func (o ResponseMessageCacheMaxEntriesOpt) UDPClientApply(cfg *udpClient.Config)
 	cfg.ResponseMessageCacheMaxEntries = o.maxEntries
 }
 
-// WithResponseMessageCacheMaxEntries limits completed responses retained per
-// UDP/DTLS connection (default: 1024). When full, the oldest response is evicted.
-// Zero uses the default limit.
+// WithResponseMessageCacheMaxEntries limits the responses each UDP/DTLS
+// connection retains to answer duplicate requests (RFC 7252 §4.5).
+//
+// Zero selects the default limit of 1024. Unlike WithMaxPendingMessages
+// (zero disables) and WithMaxConnections (zero means no limit), zero neither
+// disables the cache nor removes the limit.
+//
+// Responses are kept for client.ExchangeLifetime. When the cache is full, the
+// oldest response, which expires first, is evicted; its message ID is
+// remembered until the response would have expired, so a late duplicate is
+// ignored rather than processed again. The cache is keyed by 16-bit message
+// ID, so a limit of 65536 or more never evicts. The limit counts responses,
+// not bytes: the worst case per connection is the limit times the maximum
+// message size. See docs/udp/udp.md.
 func WithResponseMessageCacheMaxEntries(maxEntries uint32) ResponseMessageCacheMaxEntriesOpt {
 	return ResponseMessageCacheMaxEntriesOpt{maxEntries: maxEntries}
 }

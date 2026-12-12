@@ -26,7 +26,6 @@ import (
 	"github.com/plgd-dev/go-coap/v3/net/oscore"
 	"github.com/plgd-dev/go-coap/v3/net/responsewriter"
 	"github.com/plgd-dev/go-coap/v3/options/config"
-	"github.com/plgd-dev/go-coap/v3/pkg/cache"
 	coapErrors "github.com/plgd-dev/go-coap/v3/pkg/errors"
 	"github.com/plgd-dev/go-coap/v3/pkg/fn"
 	pkgMath "github.com/plgd-dev/go-coap/v3/pkg/math"
@@ -276,101 +275,6 @@ func (m *midElement) GetMessage(cc *Conn) (*pool.Message, bool, error) {
 	return msg, true, nil
 }
 
-// MessageCache is a cache of CoAP messages.
-type MessageCache interface {
-	Load(key string, msg *pool.Message) (bool, error)
-	// Store must retain an independent representation; the message may be released
-	// or reused as soon as Store returns.
-	Store(key string, msg *pool.Message) error
-	CheckExpirations(time.Time)
-}
-
-// messageCache is a CoAP message cache backed by an in-memory cache.
-type messageCache struct {
-	c          *cache.Cache[string, []byte]
-	maxEntries uint32
-	storeMu    sync.Mutex
-}
-
-// newMessageCache constructs a new CoAP message cache.
-func newMessageCache() *messageCache {
-	return newMessageCacheWithLimit(DefaultResponseMessageCacheMaxEntries)
-}
-
-func newMessageCacheWithLimit(maxEntries uint32) *messageCache {
-	if maxEntries == 0 {
-		maxEntries = DefaultResponseMessageCacheMaxEntries
-	}
-	return &messageCache{
-		c:          cache.NewCache[string, []byte](),
-		maxEntries: maxEntries,
-	}
-}
-
-// Load loads a message from the cache if one exists with key.
-func (m *messageCache) Load(key string, msg *pool.Message) (bool, error) {
-	cachedResp := m.c.Load(key)
-	if cachedResp == nil {
-		return false, nil
-	}
-	if rawMsg := cachedResp.Data(); len(rawMsg) > 0 {
-		_, err := msg.UnmarshalWithDecoder(coder.DefaultCoder, rawMsg)
-		if err != nil {
-			return false, err
-		}
-		return true, nil
-	}
-	return false, nil
-}
-
-// Store stores a message in the cache.
-func (m *messageCache) Store(key string, msg *pool.Message) error {
-	marshaledResp, err := msg.MarshalWithEncoder(coder.DefaultCoder)
-	if err != nil {
-		return err
-	}
-	cacheMsg := make([]byte, len(marshaledResp))
-	copy(cacheMsg, marshaledResp)
-
-	m.storeMu.Lock()
-	defer m.storeMu.Unlock()
-	if m.c.Load(key) != nil {
-		return nil
-	}
-	now := time.Now()
-	if pkgMath.CastTo[uint32](m.c.Length()) >= m.maxEntries {
-		m.c.CheckExpirations(now)
-		if pkgMath.CastTo[uint32](m.c.Length()) >= m.maxEntries {
-			m.evictOldest()
-		}
-	}
-	m.c.LoadOrStore(key, cache.NewElement(cacheMsg, now.Add(ExchangeLifetime), nil))
-	return nil
-}
-
-func (m *messageCache) evictOldest() {
-	var oldestKey string
-	var oldestExpiration time.Time
-	foundOldest := false
-	m.c.Range(func(key string, element *cache.Element[[]byte]) bool {
-		expiration := element.ValidUntil.Load()
-		if !foundOldest || expiration.Before(oldestExpiration) {
-			oldestKey = key
-			oldestExpiration = expiration
-			foundOldest = true
-		}
-		return true
-	})
-	if foundOldest {
-		m.c.Delete(oldestKey)
-	}
-}
-
-// CheckExpirations checks the cache for any expirations.
-func (m *messageCache) CheckExpirations(now time.Time) {
-	m.c.CheckExpirations(now)
-}
-
 type pendingMessage struct {
 	sequence uint64
 	expires  time.Time
@@ -554,9 +458,13 @@ func WithRequestMonitor(requestMonitor RequestMonitorFunc) Option {
 // confirmable messages within an EXCHANGE_LIFETIME. It may be desirable to
 // relax this behavior in some scenarios.
 // https://datatracker.ietf.org/doc/html/rfc7252#section-4.5
-// The default response message cache stores all responses with an expiration of
+// The default response message cache stores responses with an expiration of
 // 247 seconds, which is EXCHANGE_LIFETIME when using default CoAP transmission
-// parameters.
+// parameters, and holds at most Config.ResponseMessageCacheMaxEntries of them.
+// When it drops a response before it expires, it remembers the message ID, so
+// that a duplicate is still ignored instead of processed again. A cache set by
+// this option replaces the default cache: it must bound its own memory, and a
+// duplicate whose response it no longer holds is processed as a new message.
 // https://datatracker.ietf.org/doc/html/rfc7252#section-4.8.2
 func WithResponseMessageCache(cache MessageCache) Option {
 	return func(opts *ConnOptions) {
@@ -577,7 +485,7 @@ func WithMessageIDCounter(counter *atomic.Uint32) Option {
 
 func NewConnWithOpts(session Session, cfg *Config, opts ...Option) *Conn {
 	normalizeConnConfig(cfg)
-	cfgOpts := resolveConnOptions(opts, cfg.ResponseMessageCacheMaxEntries)
+	cfgOpts := resolveConnOptions(opts, cfg.ResponseMessageCacheMaxEntries, session.MaxMessageSize())
 	cc := newConn(session, cfg, cfgOpts)
 	cc.initializeBlockwise()
 	cc.initializeQBlockwise(cfg)
@@ -618,7 +526,7 @@ func normalizeConnConfig(cfg *Config) {
 	}
 }
 
-func resolveConnOptions(opts []Option, responseMessageCacheMaxEntries uint32) ConnOptions {
+func resolveConnOptions(opts []Option, responseMessageCacheMaxEntries, maxMessageSize uint32) ConnOptions {
 	cfgOpts := ConnOptions{
 		createBlockWise: func(*Conn) *blockwise.BlockWise[*Conn] {
 			return nil
@@ -630,7 +538,7 @@ func resolveConnOptions(opts []Option, responseMessageCacheMaxEntries uint32) Co
 	}
 	// Only construct cache if one was not set via options.
 	if cfgOpts.responseMsgCache == nil {
-		cfgOpts.responseMsgCache = newMessageCacheWithLimit(responseMessageCacheMaxEntries)
+		cfgOpts.responseMsgCache = newMessageCacheWithLimit(responseMessageCacheMaxEntries, maxMessageSize)
 	}
 	return cfgOpts
 }
@@ -1998,6 +1906,17 @@ func (cc *Conn) hasCachedResponse(mid int32) bool {
 	return ok && err == nil
 }
 
+// isEvictedDuplicate reports whether req is a confirmable or non-confirmable
+// message whose response the default cache evicted before it expired, so that
+// req is a duplicate of an already processed message (RFC 7252 §4.5).
+func (cc *Conn) isEvictedDuplicate(req *pool.Message) bool {
+	if req.Type() != message.Confirmable && req.Type() != message.NonConfirmable {
+		return false
+	}
+	tracker, ok := cc.responseMsgCache.(evictionTracker)
+	return ok && tracker.evicted(strconv.Itoa(int(req.MessageID())), time.Now())
+}
+
 // cachedDuplicateKey marks a duplicate that was admitted only to be answered
 // from the response cache: the context of the request carries, under this
 // key, the context it had before. ProcessReceivedMessage takes the mark off
@@ -2345,9 +2264,10 @@ func (cc *Conn) handleRequest(w *responsewriter.ResponseWriter[*Conn], req *pool
 	}
 
 	w.Message().SetModified(false)
-	if cachedDuplicate {
+	if cachedDuplicate || cc.isEvictedDuplicate(req) {
 		// The cache no longer holds the response this duplicate was admitted
-		// for. The original was processed, so ignore this copy (RFC 7252 §4.5).
+		// for, or it evicted the response before it expired. The original was
+		// processed, so ignore this copy (RFC 7252 §4.5).
 		return
 	}
 	reqCode := req.Code()

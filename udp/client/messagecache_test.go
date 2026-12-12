@@ -1,0 +1,307 @@
+package client
+
+import (
+	"bytes"
+	"context"
+	"strconv"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/plgd-dev/go-coap/v3/message"
+	"github.com/plgd-dev/go-coap/v3/message/codes"
+	"github.com/plgd-dev/go-coap/v3/message/pool"
+	"github.com/plgd-dev/go-coap/v3/net/responsewriter"
+	"github.com/plgd-dev/go-coap/v3/udp/coder"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func storeResponse(t *testing.T, m *messageCache, key string, code codes.Code) {
+	t.Helper()
+	msg := pool.NewMessage(context.Background())
+	msg.SetType(message.Acknowledgement)
+	msg.SetMessageID(42)
+	msg.SetCode(code)
+	require.NoError(t, m.Store(key, msg))
+}
+
+func loadResponse(t *testing.T, m *messageCache, key string) (*pool.Message, bool) {
+	t.Helper()
+	msg := pool.NewMessage(context.Background())
+	hit, err := m.Load(key, msg)
+	require.NoError(t, err)
+	return msg, hit
+}
+
+func entryExpiration(m *messageCache, key string) time.Time {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.entries[key].expires
+}
+
+func setEntryExpiration(m *messageCache, key string, expires time.Time) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.entries[key].expires = expires
+}
+
+func TestMessageCacheEvictsOldestAtCapacity(t *testing.T) {
+	m := newMessageCacheWithLimit(2, 0)
+	storeResponse(t, m, "1", codes.Content)
+	storeResponse(t, m, "2", codes.Content)
+	// The first response stored for a message ID is kept.
+	storeResponse(t, m, "2", codes.NotFound)
+	_, hit := loadResponse(t, m, "1")
+	require.True(t, hit)
+	second, hit := loadResponse(t, m, "2")
+	require.True(t, hit)
+	require.Equal(t, codes.Content, second.Code())
+	require.Nil(t, m.tombstones, "tombstones are allocated only once eviction starts")
+
+	oldestExpires := entryExpiration(m, "1")
+	storeResponse(t, m, "3", codes.NotFound)
+
+	_, hit = loadResponse(t, m, "1")
+	require.False(t, hit)
+	_, hit = loadResponse(t, m, "2")
+	require.True(t, hit)
+	third, hit := loadResponse(t, m, "3")
+	require.True(t, hit)
+	require.Equal(t, codes.NotFound, third.Code())
+	require.Equal(t, 2, m.length())
+
+	// The evicted message ID is remembered until its response would have
+	// expired, and at most tombstonePeriod longer.
+	require.True(t, m.evicted("1", time.Now()))
+	require.True(t, m.evicted("1", oldestExpires))
+	require.False(t, m.evicted("1", oldestExpires.Add(tombstonePeriod+time.Second)))
+	require.False(t, m.evicted("2", time.Now()), "a cached response is not evicted")
+	require.False(t, m.evicted("4", time.Now()))
+}
+
+func TestMessageCacheReclaimsExpiredBeforeEvicting(t *testing.T) {
+	m := newMessageCacheWithLimit(2, 0)
+	storeResponse(t, m, "1", codes.Content)
+	storeResponse(t, m, "2", codes.Content)
+	setEntryExpiration(m, "1", time.Now().Add(-time.Second))
+
+	storeResponse(t, m, "3", codes.Content)
+
+	_, hit := loadResponse(t, m, "2")
+	require.True(t, hit)
+	_, hit = loadResponse(t, m, "3")
+	require.True(t, hit)
+	require.Equal(t, 2, m.length())
+	require.False(t, m.evicted("1", time.Now()), "an expired response is not a tombstone")
+	require.Nil(t, m.tombstones)
+}
+
+// A message ID whose response expired, but was not yet removed, can be
+// reused: the new response replaces the expired one.
+func TestMessageCacheReplacesExpiredResponse(t *testing.T) {
+	m := newMessageCacheWithLimit(2, 0)
+	storeResponse(t, m, "1", codes.Content)
+	setEntryExpiration(m, "1", time.Now().Add(-time.Second))
+	_, hit := loadResponse(t, m, "1")
+	require.False(t, hit, "an expired response must not be loaded")
+
+	storeResponse(t, m, "1", codes.NotFound)
+	resp, hit := loadResponse(t, m, "1")
+	require.True(t, hit)
+	require.Equal(t, codes.NotFound, resp.Code())
+	require.Equal(t, 1, m.length())
+}
+
+func TestMessageCacheTombstonesExpire(t *testing.T) {
+	m := newMessageCacheWithLimit(1, 0)
+	storeResponse(t, m, "1", codes.Content)
+	expires := entryExpiration(m, "1")
+	storeResponse(t, m, "2", codes.Content)
+	require.NotNil(t, m.tombstones)
+
+	m.CheckExpirations(time.Now())
+	require.True(t, m.evicted("1", time.Now()))
+	require.NotNil(t, m.tombstones)
+
+	m.CheckExpirations(expires.Add(tombstonePeriod + time.Second))
+	require.Zero(t, m.length())
+	require.Nil(t, m.tombstones, "tombstones are freed once all have expired")
+	require.False(t, m.evicted("1", time.Now()))
+}
+
+func TestMessageCacheOversizedResponseIsTombstoned(t *testing.T) {
+	m := newMessageCacheWithLimit(4, 16)
+	msg := pool.NewMessage(context.Background())
+	msg.SetType(message.Acknowledgement)
+	msg.SetMessageID(42)
+	msg.SetCode(codes.Content)
+	msg.SetBody(bytes.NewReader(make([]byte, 64)))
+	require.NoError(t, m.Store("7", msg))
+	_, hit := loadResponse(t, m, "7")
+	require.False(t, hit)
+	require.Zero(t, m.length())
+	require.True(t, m.evicted("7", time.Now()))
+}
+
+// Keys are 16-bit message IDs, so a limit of 65536 never evicts.
+func TestMessageCacheFullMessageIDSpaceNeverEvicts(t *testing.T) {
+	m := newMessageCacheWithLimit(1<<16, 0)
+	for mid := 0; mid < 1<<16; mid++ {
+		storeResponse(t, m, strconv.Itoa(mid), codes.Content)
+	}
+	storeResponse(t, m, "0", codes.Content)
+	require.Equal(t, 1<<16, m.length())
+	require.Nil(t, m.tombstones)
+}
+
+func TestMessageCacheConcurrentStoreRespectsLimit(t *testing.T) {
+	const limit = 8
+	m := newMessageCacheWithLimit(limit, 0)
+	var wg sync.WaitGroup
+	errs := make(chan string, 64)
+	for w := 0; w < 16; w++ {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			msg := pool.NewMessage(context.Background())
+			msg.SetType(message.Acknowledgement)
+			msg.SetCode(codes.Content)
+			resp := pool.NewMessage(context.Background())
+			for i := 0; i < 500; i++ {
+				key := strconv.Itoa((w*500 + i) % 1000)
+				msg.SetMessageID(int32(i))
+				if err := m.Store(key, msg); err != nil {
+					errs <- err.Error()
+					return
+				}
+				if _, err := m.Load(key, resp); err != nil {
+					errs <- err.Error()
+					return
+				}
+				m.evicted(key, time.Now())
+				if i%50 == 0 {
+					m.CheckExpirations(time.Now())
+				}
+				if n := m.length(); n > limit {
+					errs <- "cache size " + strconv.Itoa(n) + " exceeds the limit"
+					return
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		require.Fail(t, err)
+	}
+	require.LessOrEqual(t, m.length(), limit)
+	m.mu.Lock()
+	queued := 0
+	for entry := m.front; entry != nil; entry = entry.next {
+		queued++
+	}
+	m.mu.Unlock()
+	require.Equal(t, m.length(), queued)
+}
+
+func TestMessageCacheLimitFromConfig(t *testing.T) {
+	for _, test := range []struct {
+		name       string
+		configured uint32
+		expected   uint32
+	}{
+		{name: "default", configured: 0, expected: DefaultResponseMessageCacheMaxEntries},
+		{name: "custom", configured: 7, expected: 7},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			session := newRecordingSession()
+			defer func() { require.NoError(t, session.Close()) }()
+			cfg := DefaultConfig
+			cfg.ResponseMessageCacheMaxEntries = test.configured
+			cc := NewConnWithOpts(session, &cfg)
+			messageCache, ok := cc.responseMsgCache.(*messageCache)
+			require.True(t, ok)
+			require.Equal(t, test.expected, messageCache.maxEntries)
+			require.Equal(t, session.MaxMessageSize(), messageCache.maxEntrySize)
+		})
+	}
+}
+
+func marshalPOST(t *testing.T, typ message.Type, mid int32) []byte {
+	t.Helper()
+	m := pool.NewMessage(context.Background())
+	m.SetType(typ)
+	m.SetCode(codes.POST)
+	m.SetMessageID(mid)
+	m.SetToken(message.Token{byte(mid)})
+	data, err := m.MarshalWithEncoder(coder.DefaultCoder)
+	require.NoError(t, err)
+	return data
+}
+
+// A duplicate of a request whose response the cache evicted before it
+// expired is ignored: it does not reach the handler again (RFC 7252 §4.5).
+// With room for the response, the duplicate is answered from the cache.
+func TestConnDuplicateAfterEvictionNotProcessedAgain(t *testing.T) {
+	for _, typ := range []message.Type{message.Confirmable, message.NonConfirmable} {
+		for _, tc := range []struct {
+			name       string
+			maxEntries uint32
+			answered   bool
+		}{
+			{name: "evicted", maxEntries: 1},
+			{name: "cached", maxEntries: 2, answered: true},
+		} {
+			t.Run(typ.String()+"/"+tc.name, func(t *testing.T) {
+				testConnDuplicateAfterEviction(t, typ, tc.maxEntries, tc.answered)
+			})
+		}
+	}
+}
+
+func testConnDuplicateAfterEviction(t *testing.T, typ message.Type, maxEntries uint32, answered bool) {
+	handled := make(chan int32, 8)
+	cfg := DefaultConfig
+	cfg.Errors = func(error) {}
+	cfg.ResponseMessageCacheMaxEntries = maxEntries
+	cfg.Handler = func(w *responsewriter.ResponseWriter[*Conn], r *pool.Message) {
+		handled <- r.MessageID()
+		assert.NoError(t, w.SetResponse(codes.Changed, message.TextPlain, nil))
+	}
+	session := newRecordingSession()
+	defer func() { require.NoError(t, session.Close()) }()
+	cc := NewConnWithOpts(session, &cfg)
+	defer func() { require.NoError(t, cc.Close()) }()
+	receive := func() int32 {
+		select {
+		case mid := <-handled:
+			return mid
+		case <-time.After(time.Second):
+			require.FailNow(t, "no message was handled")
+			return 0
+		}
+	}
+
+	require.NoError(t, cc.Process(nil, marshalPOST(t, typ, 1)))
+	require.Equal(t, int32(1), receive())
+	require.NoError(t, cc.Process(nil, marshalPOST(t, typ, 2)))
+	require.Equal(t, int32(2), receive())
+	waitForNoPendingMessages(t, cc)
+	require.Equal(t, 2, session.writtenCount())
+
+	// The late duplicate of message 1, then message 3 to know when the
+	// duplicate was dispatched.
+	require.NoError(t, cc.Process(nil, marshalPOST(t, typ, 1)))
+	require.NoError(t, cc.Process(nil, marshalPOST(t, message.NonConfirmable, 3)))
+	require.Equal(t, int32(3), receive(), "the duplicate was processed again")
+	waitForNoPendingMessages(t, cc)
+	if !answered {
+		require.Equal(t, 3, session.writtenCount(), "the ignored duplicate was answered")
+		return
+	}
+	require.Equal(t, 4, session.writtenCount())
+	answer := session.writtenAt(2)
+	require.Equal(t, codes.Changed, answer.Code(), "the duplicate was not answered from the cache")
+	require.Equal(t, message.Token{1}, answer.Token())
+}

@@ -94,8 +94,14 @@ type Config struct {
 	// MaxPendingMessages limits in-flight duplicate suppression per connection.
 	// Zero disables in-flight tracking.
 	MaxPendingMessages uint32
-	// ResponseMessageCacheMaxEntries limits completed responses retained per
-	// connection for duplicate requests. Zero uses the default limit.
+	// ResponseMessageCacheMaxEntries limits the responses retained per
+	// connection to answer duplicate requests (RFC 7252 §4.5). Zero selects
+	// the default limit of 1024: unlike MaxPendingMessages and
+	// MaxConnections, zero neither disables the cache nor removes the
+	// limit. The cache is keyed by 16-bit message ID, so 65536 or more never
+	// evicts. When full, the response that expires first is evicted and its
+	// message ID remembered, so a late duplicate is ignored, not processed
+	// again. The limit counts responses, not bytes; see docs/udp/udp.md.
 	ResponseMessageCacheMaxEntries uint32
 	// WriteTimeout bounds network writes. Nonpositive values disable the timeout.
 	WriteTimeout time.Duration
