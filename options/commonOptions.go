@@ -858,12 +858,21 @@ func (o BlockwiseSendingMessagesCacheMaxEntriesOpt) TCPClientApply(cfg *tcpClien
 }
 
 // WithBlockwiseSendingMessagesCacheMaxEntries configures max entries for
-// outgoing block-wise transfers per connection: responses whose remaining
-// blocks the peer may still request, and requests awaiting their response.
-// Value 0 means unlimited; the default is
-// blockwise.DefaultSendingMessagesCacheMaxEntries. See
-// blockwise.BlockWise.SetSendingMessagesCacheMaxEntries for how a request is
-// answered when the limit is reached.
+// outgoing block-wise transfers per connection that a peer can make it keep:
+// responses whose remaining blocks the peer may still request, including FETCH
+// Observe registrations, and requests that retrieve the rest of a notification
+// sent in blocks. A zero or negative value means unlimited; the default is
+// blockwise.DefaultSendingMessagesCacheMaxEntries. Requests sent by the
+// application are not limited, and Q-Block transfers have their own limits.
+//
+// When no entry is free, a POST, a PATCH or a FETCH Observe registration gets
+// 5.03 Service Unavailable before its handler runs, even if its response would
+// fit in one block; the response of another request that needs more than one
+// block gets 5.03, except for a GET 2.05 response, which is sent without
+// storing its transfer; and WriteMessage fails with
+// blockwise.ErrSendingMessagesCacheFull, except for a FETCH notification that
+// replaces the transfer of its observation. See
+// blockwise.BlockWise.SetSendingMessagesCacheMaxEntries.
 func WithBlockwiseSendingMessagesCacheMaxEntries(maxEntries int) BlockwiseSendingMessagesCacheMaxEntriesOpt {
 	return BlockwiseSendingMessagesCacheMaxEntriesOpt{maxEntries: maxEntries}
 }

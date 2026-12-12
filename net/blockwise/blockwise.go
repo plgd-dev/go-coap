@@ -64,6 +64,17 @@ const (
 	maxFetchObservations = 4096
 )
 
+// ErrSendingMessagesCacheFull reports that an outgoing block-wise transfer
+// cannot be stored, as the limit of SetSendingMessagesCacheMaxEntries is
+// reached.
+var ErrSendingMessagesCacheFull = errors.New("sending messages cache is full")
+
+// sendingReclaimInterval is the least time between two scans for expired
+// transfers that a store into the full sending messages cache makes, so a
+// peer that keeps it full does not get a scan of the whole cache per request.
+// The periodic CheckExpirations reclaims them too.
+const sendingReclaimInterval = 100 * time.Millisecond
+
 // SZX enum representation for the size of the block: https://tools.ietf.org/html/rfc7959#section-2.2
 type SZX = blocks.SZX
 
@@ -143,7 +154,13 @@ type BlockWise[C Client] struct {
 	receivingMessagesCache           *cache.Cache[uint64, *messageGuard]
 	receivingMessagesCacheMaxEntries *atomic.Int64
 	sendingMessagesCacheMaxEntries   *atomic.Int64
-	block1Transfers                  *transferIndex[block1Position, *messageGuard]
+	// sendingReservations counts the entries reserved for the transfers of
+	// responses whose handlers run; see reserveSendingTransfer.
+	sendingReservations atomic.Int64
+	// sendingReclaimedAt is when a store last scanned the sending messages
+	// cache for expired entries, in Unix nanoseconds.
+	sendingReclaimedAt atomic.Int64
+	block1Transfers    *transferIndex[block1Position, *messageGuard]
 	// block1Positions supports foreign-identity rejection after an exact miss.
 	block1Positions      *transferIndex[block1PositionWithoutIdentity, *messageGuard]
 	sendingMessagesCache *cache.Cache[uint64, *sendingMessage]
@@ -375,6 +392,9 @@ type sendingMatch struct {
 	// requestTag is the Request-Tag of a FETCH Observe registration, as
 	// requestTagOf returns it.
 	requestTag string
+	// reserved marks a response for whose transfer an entry is reserved, so
+	// it is stored without the limit; see reserveSendingTransfer.
+	reserved bool
 }
 
 func newSendingMessage(msg *pool.Message) *sendingMessage {
@@ -442,7 +462,6 @@ func block2PayloadPositionOf(position block2Position, payload fetchPayload) bloc
 
 var (
 	errReceivingMessagesCacheFull = errors.New("receiving messages cache is full")
-	errSendingMessagesCacheFull   = errors.New("sending messages cache is full")
 	errNoPairedRequest            = errors.New("cannot request body without paired request")
 	errBlock2PeerEndpointMismatch = errors.New("block2 response peer endpoint does not match request")
 )
@@ -517,51 +536,144 @@ func (b *BlockWise[C]) SetReceivingMessagesCacheMaxEntries(maxEntries int) {
 }
 
 // SetSendingMessagesCacheMaxEntries sets max entries for outgoing block-wise
-// transfers per connection: responses whose remaining blocks the peer may
-// still request, requests sent by Do awaiting their response, and requests
-// that retrieve the rest of a notification. Value 0 means unlimited.
+// transfers per connection that a peer can make this endpoint keep: responses
+// whose remaining blocks the peer may still request (RFC 7959 section 2.4),
+// including FETCH Observe registrations, and the requests that retrieve the
+// rest of a notification sent in blocks (RFC 7959 section 2.6). A zero or
+// negative value means unlimited. Requests sent by Do are stored, but not
+// limited: the application bounds them. Q-Block transfers have their own
+// limits.
 //
-// When the limit is reached, a GET or DELETE response is sent without storing
-// its transfer, as its continuations regenerate it (RFC 7959 section 2.4); a
-// response of another method that needs more than one block is replaced by
-// 5.03 Service Unavailable, and a POST or PATCH request is refused with 5.03
-// before its handler runs, so a client that retries it does not repeat an
-// applied change. Do and WriteMessage return an error.
+// The handler of a DELETE or of a request with a body gets the request only
+// when an entry is free for the transfer of its response, which it reserves;
+// otherwise the request gets 5.03 Service Unavailable with Max-Age (RFC 7252
+// section 5.9.3.4), and the handler does not apply it. An intermediate Block1
+// block, answered with 2.31 Continue, needs no entry. A GET is handled anyway:
+// when its 2.05 response cannot be stored, its block is sent without storing
+// the transfer, as a continuation regenerates it (RFC 7959 section 2.4), and
+// another response in more than one block gets 5.03. WriteMessage returns
+// ErrSendingMessagesCacheFull for a message in more than one block that it
+// cannot store, except for a notification of a FETCH observation, which
+// replaces the transfer of its observation and is not limited.
+//
+// Each stored transfer keeps the whole response, so the memory it takes
+// depends on the size of the responses as well.
 func (b *BlockWise[C]) SetSendingMessagesCacheMaxEntries(maxEntries int) {
 	b.sendingMessagesCacheMaxEntries.Store(int64(max(maxEntries, 0)))
 }
 
-func (b *BlockWise[C]) sendingMessagesCacheLimit() int {
-	return int(b.sendingMessagesCacheMaxEntries.Load())
+// reclaimExpiredSendingMessages removes the expired transfers, unless a scan
+// ran less than sendingReclaimInterval ago.
+func (b *BlockWise[C]) reclaimExpiredSendingMessages(now time.Time) {
+	last := b.sendingReclaimedAt.Load()
+	if now.UnixNano()-last < int64(sendingReclaimInterval) || !b.sendingReclaimedAt.CompareAndSwap(last, now.UnixNano()) {
+		return
+	}
+	b.sendingMessagesCache.CheckExpirations(now)
 }
 
-// sendingMessagesCacheFull reports whether no new transfer can be stored,
-// after reclaiming expired entries.
-func (b *BlockWise[C]) sendingMessagesCacheFull() bool {
-	maxEntries := b.sendingMessagesCacheLimit()
-	if maxEntries <= 0 || b.sendingMessagesCache.Length() < maxEntries {
-		return false
+// sendingStoreLimit returns the limit of a store that holds no reservation:
+// the entries that are not reserved. full reports that there is none.
+func (b *BlockWise[C]) sendingStoreLimit() (limit int, full bool) {
+	maxEntries := int(b.sendingMessagesCacheMaxEntries.Load())
+	if maxEntries <= 0 {
+		return 0, false
 	}
-	b.sendingMessagesCache.CheckExpirations(time.Now())
-	return b.sendingMessagesCache.Length() >= maxEntries
+	limit = maxEntries - int(b.sendingReservations.Load())
+	return limit, limit <= 0
 }
 
-// refuseUnsafeRequestWhenSendingCacheFull reports whether r, a POST or PATCH
-// that its handler would get now, must be refused because the transfer of its
-// response could not be stored: a 5.03 sent after the handler applied the
-// request would invite the client to repeat it (RFC 7252 section 4.2 marks
-// these methods as not idempotent). An intermediate Block1 block is answered
-// with 2.31 Continue, which needs no transfer.
-func (b *BlockWise[C]) refuseUnsafeRequestWhenSendingCacheFull(r *pool.Message) bool {
-	if r.Code() != codes.POST && r.Code() != codes.PATCH {
-		return false
+// reserveSendingTransfer reserves an entry for the transfer of the response
+// to a request before its handler runs, so a request is refused before it is
+// applied rather than after. The transfer is then stored without the limit,
+// so the cache holds at most twice the limit when unreserved stores race with
+// reservations. It reports false when no entry is free; otherwise the caller
+// calls release once the response is stored or sent.
+func (b *BlockWise[C]) reserveSendingTransfer() (release func(), ok bool) {
+	maxEntries := int(b.sendingMessagesCacheMaxEntries.Load())
+	if maxEntries <= 0 {
+		return func() {
+			// Nothing is reserved without a limit.
+		}, true
 	}
-	if block, err := r.GetOptionUint32(message.Block1); err == nil {
-		if _, _, more, errD := DecodeBlockOption(block); errD == nil && more {
-			return false
+	reclaimed := false
+	for {
+		reserved := b.sendingReservations.Load()
+		if b.sendingMessagesCache.Length()+int(reserved) >= maxEntries {
+			if reclaimed {
+				return nil, false
+			}
+			b.reclaimExpiredSendingMessages(time.Now())
+			reclaimed = true
+			continue
+		}
+		if b.sendingReservations.CompareAndSwap(reserved, reserved+1) {
+			return func() { b.sendingReservations.Add(-1) }, true
 		}
 	}
-	return b.sendingMessagesCacheFull()
+}
+
+// sendingReservation is the entry reserved for the transfer of the response
+// to a request; see reserveSendingTransfer.
+type sendingReservation struct {
+	release func()
+	// refused reports that no entry was free, so the handler did not get the
+	// request.
+	refused bool
+}
+
+// reservedHandler returns next, which reserves an entry in reservation for
+// the transfer of the response before it gets the request. A request that
+// requiresSendingReservation is refused when no entry is free; another one is
+// handled anyway, and its response is stored within the limit.
+func (b *BlockWise[C]) reservedHandler(reservation *sendingReservation, next func(*responsewriter.ResponseWriter[C], *pool.Message)) func(*responsewriter.ResponseWriter[C], *pool.Message) {
+	return func(w *responsewriter.ResponseWriter[C], r *pool.Message) {
+		release, ok := b.reserveSendingTransfer()
+		if ok {
+			reservation.release = release
+		} else if requiresSendingReservation(r) {
+			reservation.refused = true
+			return
+		}
+		next(w, r)
+	}
+}
+
+// requiresSendingReservation reports whether r must not be handled without an
+// entry reserved for the transfer of its response, as a 5.03 sent once its
+// handler applied it would do harm. A POST or PATCH is not idempotent (RFC
+// 7252 section 5.8.2, RFC 8132 section 3), so a client that retries it would
+// repeat the change. A FETCH Observe registration adds an observer whose
+// notifications in blocks could not be retrieved (RFC 7959 section 2.6). A
+// safe or idempotent request is handled anyway: a 5.03 sent instead of its
+// response tells the client to retry it, which repeats nothing.
+func requiresSendingReservation(r *pool.Message) bool {
+	switch r.Code() {
+	case codes.POST, codes.PATCH:
+		return true
+	case codes.FETCH:
+		observe, err := r.Observe()
+		return err == nil && observe == 0
+	default:
+		return false
+	}
+}
+
+// done releases the reserved entry, if any.
+func (reservation *sendingReservation) done() {
+	if reservation.release != nil {
+		reservation.release()
+		reservation.release = nil
+	}
+}
+
+// sendingRetryAfter is the Max-Age, in seconds, of the 5.03 response to a
+// request refused as the sending messages cache is full: the time after which
+// a transfer stored now expires.
+func (b *BlockWise[C]) sendingRetryAfter() uint32 {
+	const maxAge = 1<<32 - 1
+	seconds := int64((b.expiration + time.Second - 1) / time.Second)
+	return uint32(min(max(seconds, 1), maxAge))
 }
 
 func bufferSize(szx SZX, maxMessageSize uint32) int64 {
@@ -579,15 +691,36 @@ func (b *BlockWise[C]) CheckExpirations(now time.Time) {
 }
 
 // storeSendingMessage stores a transfer that onExpire unindexes, within the
-// limit of SetSendingMessagesCacheMaxEntries. It returns
-// errSendingMessagesCacheFull when the cache is full; an existing entry under
-// exchangeKey is loaded even then.
+// limit of SetSendingMessagesCacheMaxEntries; see storeSendingMessageLimited.
 func (b *BlockWise[C]) storeSendingMessage(exchangeKey uint64, sending *sendingMessage, expire time.Time) (*cache.Element[*sendingMessage], bool, error) {
-	el, loaded, err := b.sendingMessagesCache.LoadOrStoreWithLimit(exchangeKey, cache.NewElement(sending, expire, func(d *sendingMessage) {
+	return b.storeSendingMessageLimited(exchangeKey, sending, expire, true)
+}
+
+// storeSendingMessageLimited stores a transfer that onExpire unindexes. A
+// limited store keeps within the limit of SetSendingMessagesCacheMaxEntries
+// and the entries reserved; it returns ErrSendingMessagesCacheFull when the
+// cache is full, but loads an existing entry under exchangeKey even then.
+func (b *BlockWise[C]) storeSendingMessageLimited(exchangeKey uint64, sending *sendingMessage, expire time.Time, limited bool) (*cache.Element[*sendingMessage], bool, error) {
+	limit, full := 0, false
+	if limited {
+		limit, full = b.sendingStoreLimit()
+		if full || (limit > 0 && b.sendingMessagesCache.Length() >= limit) {
+			b.reclaimExpiredSendingMessages(time.Now())
+		}
+	}
+	if full {
+		if el := b.sendingMessagesCache.Load(exchangeKey); el != nil {
+			return el, true, nil
+		}
+		return nil, false, ErrSendingMessagesCacheFull
+	}
+	// LoadOrStoreWithLimitNoReclaim calls onExpire for an expired entry that
+	// it replaces, unlike LoadOrStore.
+	el, loaded, err := b.sendingMessagesCache.LoadOrStoreWithLimitNoReclaim(exchangeKey, cache.NewElement(sending, expire, func(d *sendingMessage) {
 		b.forgetSendingMessage(exchangeKey, d)
-	}), b.sendingMessagesCacheLimit())
+	}), limit)
 	if errors.Is(err, cache.ErrCacheFull) {
-		return nil, false, errSendingMessagesCacheFull
+		return nil, false, ErrSendingMessagesCacheFull
 	}
 	return el, loaded, err
 }
@@ -725,7 +858,8 @@ func (b *BlockWise[C]) Do(r *pool.Message, maxSzx SZX, maxMessageSize uint32, re
 		sending.peerEndpoint = remoteAddr.String()
 	}
 	sending.mutex.Lock()
-	_, loaded, err := b.storeSendingMessage(exchangeKey, sending, expire)
+	// The application bounds its own requests, so they are not limited.
+	_, loaded, err := b.storeSendingMessageLimited(exchangeKey, sending, expire, false)
 	if err != nil {
 		sending.mutex.Unlock()
 		return nil, fmt.Errorf("cannot store sending request: %w", err)
@@ -1632,6 +1766,8 @@ func (b *BlockWise[C]) WriteMessage(request *pool.Message, maxSZX SZX, maxMessag
 	w := newWriteRequestResponse(b.cc, request)
 	err = b.startSendingMessage(w, maxSZX, maxMessageSize, startSendingMessageBlock, exchangeKey, match)
 	if err != nil {
+		// The message in w is not sent, and nothing else refers to it.
+		b.cc.ReleaseMessage(w.Message())
 		return fmt.Errorf("cannot start writing request: %w", err)
 	}
 	return writeMessage(w.Message())
@@ -2166,7 +2302,7 @@ func (b *BlockWise[C]) storeFetchNotificationLocked(exchangeKey uint64, element 
 	// lock.
 	position := block2PositionOf(sending)
 	for i, key := range keys {
-		if !b.replaceFetchNotificationLocked(key, element, now) {
+		if !b.replaceFetchNotificationLocked(key, element, now, !match.reserved) {
 			continue
 		}
 		// Lookups hold fetchNotificationsMutex for reading, so they see the
@@ -2188,17 +2324,21 @@ func (b *BlockWise[C]) storeFetchNotificationLocked(exchangeKey uint64, element 
 
 // replaceFetchNotificationLocked stores element under key when the key is
 // free, expired or holds a transfer of the same observation, which it
-// unindexes. The caller holds fetchNotificationsMutex.
-func (b *BlockWise[C]) replaceFetchNotificationLocked(key uint64, element *cache.Element[*sendingMessage], now time.Time) bool {
-	maxEntries := b.sendingMessagesCacheLimit()
-	if maxEntries > 0 && b.sendingMessagesCache.Length() >= maxEntries {
-		b.sendingMessagesCache.CheckExpirations(now)
+// unindexes. A limited store takes a free key only within the limit of
+// SetSendingMessagesCacheMaxEntries; a notification usually replaces the
+// transfer of its observation, which needs no new entry. The caller holds
+// fetchNotificationsMutex.
+func (b *BlockWise[C]) replaceFetchNotificationLocked(key uint64, element *cache.Element[*sendingMessage], now time.Time, limited bool) bool {
+	limit, full := 0, false
+	if limited {
+		limit, full = b.sendingStoreLimit()
+		if full || (limit > 0 && b.sendingMessagesCache.Length() >= limit) {
+			b.reclaimExpiredSendingMessages(now)
+		}
 	}
 	stored := false
 	var replaced *cache.Element[*sendingMessage]
-	// A new key is stored only within the limit of
-	// SetSendingMessagesCacheMaxEntries.
-	b.sendingMessagesCache.LoadOrStoreWithFuncAndLimit(key, maxEntries, func(current *cache.Element[*sendingMessage]) *cache.Element[*sendingMessage] {
+	replace := func(current *cache.Element[*sendingMessage]) *cache.Element[*sendingMessage] {
 		// An expired entry is free, as for LoadOrStore.
 		if !current.IsExpired(now) && !sameFetchObservation(current.Data(), element.Data()) {
 			return current
@@ -2206,10 +2346,22 @@ func (b *BlockWise[C]) replaceFetchNotificationLocked(key uint64, element *cache
 		stored = true
 		replaced = current
 		return element
-	}, func() *cache.Element[*sendingMessage] {
-		stored = true
-		return element
-	})
+	}
+	if full {
+		// No entry is free, so only an entry under key can be replaced.
+		b.sendingMessagesCache.ReplaceWithFunc(key, func(current *cache.Element[*sendingMessage], loaded bool) (*cache.Element[*sendingMessage], bool) {
+			if !loaded {
+				return current, true
+			}
+			return replace(current), false
+		})
+	} else {
+		b.sendingMessagesCache.LoadOrStoreWithFuncAndLimit(key, limit, replace, func() *cache.Element[*sendingMessage] {
+			// It is called only for a free key that the limit admits.
+			stored = true
+			return element
+		})
+	}
 	if replaced != nil {
 		b.forgetSendingMessage(key, replaced.Data())
 	}
@@ -2610,7 +2762,12 @@ func (b *BlockWise[C]) handleReceiveError(w *responsewriter.ResponseWriter[C], r
 		return
 	}
 	switch {
-	case errors.Is(err, errReceivingMessagesCacheFull), errors.Is(err, errSendingMessagesCacheFull):
+	case errors.Is(err, ErrSendingMessagesCacheFull):
+		// The client may retry once a stored transfer expired (RFC 7252
+		// section 5.9.3.4).
+		b.sendServiceUnavailable(w, r.token)
+		w.Message().SetOptionUint32(message.MaxAge, b.sendingRetryAfter())
+	case errors.Is(err, errReceivingMessagesCacheFull):
 		b.sendServiceUnavailable(w, r.token)
 	case errors.Is(err, ErrRequestEntityTooLarge) && r.hasBlock1:
 		b.sendEntityTooLarge(w, r.token, r.options.HasOption(message.OSCORE))
@@ -2645,6 +2802,9 @@ func (b *BlockWise[C]) handleReceivedMessage(
 	// handled reports that the handler got the request; it does not get an
 	// incomplete Block1 transfer, which is acknowledged with 2.31 Continue.
 	handled := false
+	var reservation sendingReservation
+	defer reservation.done()
+	handler := b.requestHandler(receivedCode, &reservation, ctx.next)
 	switch receivedCode {
 	case codes.Empty, codes.CSM, codes.Ping, codes.Pong, codes.Release, codes.Abort:
 		ctx.next(w, r)
@@ -2652,7 +2812,7 @@ func (b *BlockWise[C]) handleReceivedMessage(
 	case codes.GET, codes.DELETE:
 		ctx.maxSZX = fitSZX(r, message.Block2, ctx.maxSZX)
 		handled = true
-		startSendingMessageBlock = handleBlock2Request(w, r, ctx.next, startSendingMessageBlock)
+		startSendingMessageBlock = handleBlock2Request(w, r, handler, startSendingMessageBlock)
 	case codes.POST, codes.PUT, codes.FETCH, codes.PATCH, codes.IPATCH:
 		// A FETCH is safe and idempotent (RFC 8132 section 2), so a
 		// continuation that carries its payload could regenerate the
@@ -2660,8 +2820,8 @@ func (b *BlockWise[C]) handleReceivedMessage(
 		// newer notification replaced its transfer. It gets 4.08 instead, as
 		// the other methods with a body do: one without the payload cannot
 		// regenerate it, and the handler would see a FETCH with Block2 NUM > 0.
-		if err = b.checkBodyRequest(r); err != nil {
-			return false, err
+		if isBlock2Continuation(r) && !r.HasOption(message.Block1) {
+			return false, fmt.Errorf("cannot resume Block2 response: %w", ErrRequestEntityIncomplete)
 		}
 		ctx.maxSZX = fitSZX(r, message.Block1, ctx.maxSZX)
 		next := func(w *responsewriter.ResponseWriter[C], req *pool.Message) {
@@ -2672,7 +2832,7 @@ func (b *BlockWise[C]) handleReceivedMessage(
 				// of the response, and of the notifications of an observation.
 				assembledPayload = fetchBodyPayload(req)
 			}
-			ctx.next(w, req)
+			handler(w, req)
 		}
 		matchedRequest, errP := b.processReceivedMessage(w, r, ctx.maxSZX, next, ctx.remoteAddr,
 			transferKeys{
@@ -2698,11 +2858,12 @@ func (b *BlockWise[C]) handleReceivedMessage(
 		}
 		matchedResponse = isMatchedResponse(matchedRequest, receivedCode)
 	}
-	match := getSendingMatchForOptions(received.code, received.options, w.Message(), receivedCode, ctx.remoteAddr, ctx.identity)
-	match.payload = received.payload
-	if !match.payload.valid {
-		match.payload = assembledPayload
+	if reservation.refused {
+		return matchedResponse, ErrSendingMessagesCacheFull
 	}
+	match := getSendingMatchForOptions(received.code, received.options, w.Message(), receivedCode, ctx.remoteAddr, ctx.identity)
+	match.payload = received.payload.or(assembledPayload)
+	match.reserved = reservation.release != nil
 	// The response to a FETCH registration is stored as a notification of
 	// the registration: only while it is current. A request replaces or ends
 	// an observation with its token (RFC 7641 section 4.1) only once the
@@ -2718,26 +2879,33 @@ func (b *BlockWise[C]) handleReceivedMessage(
 	return matchedResponse, nil
 }
 
-// checkBodyRequest reports why r, a request of a method with a body, cannot
-// be handled now.
-func (b *BlockWise[C]) checkBodyRequest(r *pool.Message) error {
-	// See handleReceivedMessage for why a Block2 continuation gets 4.08.
-	if isBlock2Continuation(r) && !r.HasOption(message.Block1) {
-		return fmt.Errorf("cannot resume Block2 response: %w", ErrRequestEntityIncomplete)
+// or returns payload, unless it is not valid, and other otherwise.
+func (payload fetchPayload) or(other fetchPayload) fetchPayload {
+	if payload.valid {
+		return payload
 	}
-	if b.refuseUnsafeRequestWhenSendingCacheFull(r) {
-		return errSendingMessagesCacheFull
+	return other
+}
+
+// requestHandler returns the handler of a request of code. A DELETE or a
+// request with a body may be applied, so its handler gets it only once an
+// entry is reserved in reservation for the transfer of its response: the
+// request is refused before it is applied rather than after.
+func (b *BlockWise[C]) requestHandler(code codes.Code, reservation *sendingReservation, next func(*responsewriter.ResponseWriter[C], *pool.Message)) func(*responsewriter.ResponseWriter[C], *pool.Message) {
+	if code == codes.DELETE || isBodyMethod(code) {
+		return b.reservedHandler(reservation, next)
 	}
-	return nil
+	return next
 }
 
 // startSendingResponse is startSendingMessage for the response to a request
-// of requestCode. When the transfer of the response to a GET or DELETE cannot
-// be stored, its first block is sent anyway: a continuation regenerates the
-// representation (RFC 7959 section 2.4).
+// of requestCode. When the transfer of a 2.05 response to a GET cannot be
+// stored, its block is sent anyway: a continuation, which handleBlock2Request
+// passes to the handler, regenerates the representation from the block it
+// asks for (RFC 7959 section 2.4).
 func (b *BlockWise[C]) startSendingResponse(w *responsewriter.ResponseWriter[C], ctx incomingMessageContext[C], block uint32, match sendingMatch, requestCode codes.Code) error {
 	err := b.startSendingMessage(w, ctx.maxSZX, ctx.maxMessageSize, block, ctx.sendingExchangeKey, match)
-	if errors.Is(err, errSendingMessagesCacheFull) && (requestCode == codes.GET || requestCode == codes.DELETE) {
+	if errors.Is(err, ErrSendingMessagesCacheFull) && requestCode == codes.GET && w.Message().Code() == codes.Content {
 		return nil
 	}
 	return err
@@ -3126,10 +3294,10 @@ func (b *BlockWise[C]) startSendingTransfer(w *responsewriter.ResponseWriter[C],
 		}
 		return true, nil
 	}
-	el, loaded, err := b.storeSendingMessage(exchangeKey, sending, expire)
+	el, loaded, err := b.storeSendingMessageLimited(exchangeKey, sending, expire, !match.reserved)
 	if err != nil {
 		b.cc.ReleaseMessage(originalSendingMessage)
-		if !more && errors.Is(err, errSendingMessagesCacheFull) {
+		if !more && errors.Is(err, ErrSendingMessagesCacheFull) {
 			// The block in w is the last one: there is nothing to resume.
 			return false, nil
 		}

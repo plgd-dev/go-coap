@@ -37,10 +37,11 @@ type Common[C responsewriter.Client] struct {
 	BlockwiseTransferTimeout                  time.Duration
 	BlockwiseReceivingMessagesCacheMaxEntries int
 	// BlockwiseSendingMessagesCacheMaxEntries limits the outgoing block-wise
-	// transfers kept per connection: responses whose remaining blocks the
-	// peer may still request, and requests sent with Do awaiting a response.
-	// NewCommon sets blockwise.DefaultSendingMessagesCacheMaxEntries; zero
-	// means unlimited.
+	// transfers per connection that a peer can make it keep: responses whose
+	// remaining blocks the peer may still request, FETCH notifications and
+	// requests that retrieve the rest of a notification. NewCommon sets
+	// blockwise.DefaultSendingMessagesCacheMaxEntries; zero or negative means
+	// unlimited. See options.WithBlockwiseSendingMessagesCacheMaxEntries.
 	BlockwiseSendingMessagesCacheMaxEntries int
 	// BlockwiseMaxReceiveBodySize limits the total incoming Block1 body size.
 	// A nonpositive value disables the classic Block1 limit; Q-Block1 retains

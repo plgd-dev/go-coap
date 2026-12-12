@@ -70,10 +70,18 @@ func (c *Cache[K, D]) LoadOrStore(key K, e *Element[D]) (actual *Element[D], loa
 // is capacity. A non-positive maxEntries means unlimited. Expired entries are
 // reclaimed when the cache is full. Existing entries can be loaded at capacity.
 func (c *Cache[K, D]) LoadOrStoreWithLimit(key K, e *Element[D], maxEntries int) (actual *Element[D], loaded bool, err error) {
-	now := time.Now()
 	if maxEntries > 0 && c.Length() >= maxEntries {
-		c.CheckExpirations(now)
+		c.CheckExpirations(time.Now())
 	}
+	return c.LoadOrStoreWithLimitNoReclaim(key, e, maxEntries)
+}
+
+// LoadOrStoreWithLimitNoReclaim is LoadOrStoreWithLimit without reclaiming
+// the expired entries of other keys when the cache is full: an expired entry
+// under key is still replaced, and its onExpire called. A caller that
+// reclaims them itself, e.g. at most once in a while, uses it.
+func (c *Cache[K, D]) LoadOrStoreWithLimitNoReclaim(key K, e *Element[D], maxEntries int) (actual *Element[D], loaded bool, err error) {
+	now := time.Now()
 	var expired *Element[D]
 	actual, _, accepted := c.LoadOrStoreWithFuncAndLimit(key, maxEntries, func(old *Element[D]) *Element[D] {
 		if old.IsExpired(now) {
