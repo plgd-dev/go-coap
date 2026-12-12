@@ -1361,6 +1361,10 @@ func (b *BlockWise[C]) hasDirectBlock2TransferWithPayload(r *pool.Message, excha
 	if r.Code() != codes.FETCH {
 		return true, nil, nil
 	}
+	// The key of a FETCH continuation covers its Request-Tag list (see
+	// getRequestExchangeMatchingKey), so the transfer found under it answers
+	// a request with the same list; a continuation with another list, or
+	// without one, is looked up in the index by requestTagScope instead.
 	if sending.hasOtherPayload(payload) {
 		return true, nil, errors.New("cannot identify Block2 continuation: the transfer answers another payload")
 	}

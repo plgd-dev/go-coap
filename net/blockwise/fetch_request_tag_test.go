@@ -284,3 +284,103 @@ func TestFetchNotificationOfARegistrationSentInBlocksIsContinuedWithItsRequestTa
 	_, err = resp.Options().Observe()
 	require.Error(t, err, "a continuation response is not a notification")
 }
+
+// A continuation with the token of a FETCH notification finds its transfer
+// directly, under that token, and still continues it only with the whole
+// Request-Tag list of its registration (RFC 9175 section 3.3); without a
+// Request-Tag, as a client that added it only to the blocks of its query
+// sends it, it continues it too.
+func TestFetchNotificationContinuationWithItsTokenChecksTheRequestTag(t *testing.T) {
+	for _, test := range []struct {
+		name         string
+		continuation [][]byte
+		served       bool
+	}{
+		{name: "same tag list", continuation: [][]byte{[]byte("a"), []byte("b")}, served: true},
+		{name: "tag list that differs in its second value", continuation: [][]byte{[]byte("a"), []byte("c")}},
+		{name: "first value of the tag list", continuation: [][]byte{[]byte("a")}},
+		{name: "no tag", served: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			cc := newTestClient()
+			bw := New(cc, time.Minute, func(error) {}, nil)
+			remote := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5683}
+			token := message.Token{0x01}
+			notification := bytes.Repeat([]byte{'N'}, 40)
+			request := func(setup func(r *pool.Message)) *pool.Message {
+				r := cc.AcquireMessage(t.Context())
+				t.Cleanup(func() { cc.ReleaseMessage(r) })
+				r.SetCode(codes.FETCH)
+				r.SetType(message.Confirmable)
+				r.SetToken(token)
+				require.NoError(t, r.SetPath("/records"))
+				r.SetContentFormat(message.AppJSON)
+				setup(r)
+				return r
+			}
+			handled := 0
+			handle := func(r *pool.Message) *pool.Message {
+				resp := cc.AcquireMessage(t.Context())
+				resp.SetToken(r.Token())
+				w := responsewriter.New(resp, cc)
+				t.Cleanup(func() { cc.ReleaseMessage(w.Message()) })
+				bw.Handle(w, r, SZX16, 1024, remote, func(w *responsewriter.ResponseWriter[*testClient], _ *pool.Message) {
+					handled++
+					require.NoError(t, w.SetResponse(codes.Content, message.TextPlain, bytes.NewReader([]byte("small"))))
+					w.Message().SetObserve(2)
+				})
+				return w.Message()
+			}
+			resp := handle(request(func(r *pool.Message) {
+				r.SetObserve(0)
+				r.AddOptionBytes(message.RequestTag, []byte("a"))
+				r.AddOptionBytes(message.RequestTag, []byte("b"))
+				r.SetBody(bytes.NewReader([]byte("q")))
+			}))
+			require.Equal(t, codes.Content, resp.Code())
+			msg := cc.AcquireMessage(t.Context())
+			msg.SetCode(codes.Content)
+			msg.SetToken(token)
+			msg.SetObserve(3)
+			msg.SetBody(bytes.NewReader(notification))
+			require.NoError(t, bw.WriteMessage(msg, SZX16, 1024, remote, func(m *pool.Message) error {
+				cc.ReleaseMessage(m)
+				return nil
+			}))
+			cc.ReleaseMessage(msg)
+			handled = 0
+			transfers := func() map[uint64]*sendingMessage {
+				r := make(map[uint64]*sendingMessage)
+				bw.sendingMessagesCache.Range(func(key uint64, element *cache.Element[*sendingMessage]) bool {
+					if !element.Data().superseded.Load() {
+						r[key] = element.Data()
+					}
+					return true
+				})
+				return r
+			}
+			before := transfers()
+			require.Len(t, before, 1, "the notification is stored")
+
+			block2, err := EncodeBlockOption(SZX16, 1, false)
+			require.NoError(t, err)
+			continuation := request(func(r *pool.Message) {
+				r.SetOptionUint32(message.Block2, block2)
+				for _, tag := range test.continuation {
+					r.AddOptionBytes(message.RequestTag, tag)
+				}
+			})
+			resp = handle(continuation)
+			require.Zero(t, handled)
+			if !test.served {
+				require.Equal(t, codes.RequestEntityIncomplete, resp.Code())
+				require.Equal(t, before, transfers(), "the transfer stays")
+				return
+			}
+			require.Equal(t, codes.Content, resp.Code())
+			body, err := resp.ReadBody()
+			require.NoError(t, err)
+			require.Equal(t, notification[16:32], body)
+		})
+	}
+}

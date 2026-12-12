@@ -237,6 +237,11 @@ func TestFetchObserveNotificationsOfTwoQueriesReachTheirObservers(t *testing.T) 
 	for _, n := range pending {
 		n.notify()
 	}
+	// The first continuation is held, so the server stored both
+	// notifications before it gets any continuation. The client asks for the
+	// rest of the second notification only once it has the first whole.
+	require.Eventually(t, func() bool { return relay.heldContinuations() > 0 }, 5*time.Second, 10*time.Millisecond,
+		"the relay holds a continuation")
 	relay.release()
 	for _, n := range pending {
 		select {
@@ -258,6 +263,9 @@ type continuationRelay struct {
 	client   net.Addr
 	holding  bool
 	held     [][]byte
+	// heldIDs are the message IDs of the held continuations: a
+	// retransmission repeats one.
+	heldIDs map[int32]struct{}
 }
 
 func newContinuationRelay(t *testing.T, server string) *continuationRelay {
@@ -313,8 +321,9 @@ func (r *continuationRelay) fromClient(from net.Addr, datagram []byte) {
 	r.mutex.Lock()
 	defer r.mutex.Unlock()
 	r.client = from
-	if r.holding && isBlock2ContinuationDatagram(datagram) {
+	if id, ok := block2ContinuationID(datagram); r.holding && ok {
 		r.held = append(r.held, datagram)
+		r.heldIDs[id] = struct{}{}
 		return
 	}
 	_, _ = r.upstream.Write(datagram)
@@ -324,6 +333,15 @@ func (r *continuationRelay) hold() {
 	r.mutex.Lock()
 	defer r.mutex.Unlock()
 	r.holding = true
+	r.heldIDs = make(map[int32]struct{})
+}
+
+// heldContinuations returns how many continuations the relay holds, counting
+// retransmissions once.
+func (r *continuationRelay) heldContinuations() int {
+	r.mutex.Lock()
+	defer r.mutex.Unlock()
+	return len(r.heldIDs)
 }
 
 // release forwards the held continuations and stops holding.
@@ -337,15 +355,44 @@ func (r *continuationRelay) release() {
 	r.held = nil
 }
 
-func isBlock2ContinuationDatagram(datagram []byte) bool {
-	var msg message.Message
+// block2ContinuationID returns the message ID of datagram when it is a FETCH
+// Block2 continuation, a request for a block other than the first.
+func block2ContinuationID(datagram []byte) (int32, bool) {
+	// Decode keeps the options in the capacity of msg.Options.
+	msg := message.Message{Options: make(message.Options, 0, 32)}
 	if _, err := coder.DefaultCoder.Decode(datagram, &msg); err != nil || msg.Code != codes.FETCH {
-		return false
+		return 0, false
 	}
 	block, err := msg.Options.GetUint32(message.Block2)
 	if err != nil {
-		return false
+		return 0, false
 	}
 	_, num, _, err := blockwise.DecodeBlockOption(block)
-	return err == nil && num > 0
+	return msg.MessageID, err == nil && num > 0
+}
+
+// The relay recognizes a FETCH Block2 continuation and nothing else.
+func TestContinuationRelayRecognizesBlock2Continuations(t *testing.T) {
+	encode := func(code codes.Code, num int64) []byte {
+		msg := pool.NewMessage(context.Background())
+		msg.SetCode(code)
+		msg.SetType(message.Confirmable)
+		msg.SetMessageID(7)
+		msg.SetToken(message.Token{1, 2})
+		require.NoError(t, msg.SetPath("/records"))
+		require.NoError(t, msg.SetRequestTag([]byte("tag")))
+		block, err := blockwise.EncodeBlockOption(blockwise.SZX16, num, false)
+		require.NoError(t, err)
+		msg.SetOptionUint32(message.Block2, block)
+		data, err := msg.MarshalWithEncoder(coder.DefaultCoder)
+		require.NoError(t, err)
+		return data
+	}
+	id, ok := block2ContinuationID(encode(codes.FETCH, 1))
+	require.True(t, ok)
+	require.Equal(t, int32(7), id)
+	_, ok = block2ContinuationID(encode(codes.FETCH, 0))
+	require.False(t, ok, "a request for the first block")
+	_, ok = block2ContinuationID(encode(codes.GET, 1))
+	require.False(t, ok, "a GET")
 }
