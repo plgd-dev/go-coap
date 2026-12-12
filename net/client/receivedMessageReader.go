@@ -18,6 +18,11 @@ type ReceivedMessageReaderClient interface {
 type ReceivedMessageReader[C ReceivedMessageReaderClient] struct {
 	queue chan *pool.Message
 	cc    C
+	// maxWaitingHandOffs bounds waitingHandOffs.
+	maxWaitingHandOffs int
+	// waitingHandOffs counts the handlers that replaced the loop by
+	// HandOffBeforeWait and still wait; guarded by private.mutex.
+	waitingHandOffs int
 
 	private struct {
 		mutex           sync.Mutex
@@ -39,8 +44,9 @@ type ReceivedMessageReader[C ReceivedMessageReaderClient] struct {
 // NewReceivedMessageReader creates a new ReceivedMessageReader[C] instance.
 func NewReceivedMessageReader[C ReceivedMessageReaderClient](cc C, queueSize int) *ReceivedMessageReader[C] {
 	r := ReceivedMessageReader[C]{
-		queue: make(chan *pool.Message, queueSize),
-		cc:    cc,
+		queue:              make(chan *pool.Message, queueSize),
+		cc:                 cc,
+		maxWaitingHandOffs: max(queueSize, 1),
 		private: struct {
 			mutex           sync.Mutex
 			loopDone        chan struct{}
@@ -147,8 +153,13 @@ func (r *ReceivedMessageReader[C]) TryPush(ctx context.Context, req *pool.Messag
 func (r *ReceivedMessageReader[C]) loop(loopDone chan struct{}, readingMessages *atomic.Bool) {
 	defer r.private.loops.Done()
 	for {
+		// A replaced loop must not read the queue again: select picks a ready
+		// case at random, so with messages queued it could otherwise take one
+		// while the new loop runs another, and run handlers out of order.
 		select {
 		case <-r.private.stopping:
+			return
+		case <-loopDone:
 			return
 		default:
 		}
@@ -172,8 +183,7 @@ func (r *ReceivedMessageReader[C]) loop(loopDone chan struct{}, readingMessages 
 			}
 			// This signalizes that the loop is not reading messages.
 			readingMessages.Store(false)
-			r.cc.ProcessReceivedMessage(req)
-			r.private.activeHandlers.Add(-1)
+			r.processReceivedMessage(req)
 			// This signalizes that the loop is reading messages. We call mutex because we want to ensure that TryToReplaceLoop has ended and
 			// loopDone is closed if it was replaced.
 			r.private.mutex.Lock()
@@ -186,17 +196,74 @@ func (r *ReceivedMessageReader[C]) loop(loopDone chan struct{}, readingMessages 
 	}
 }
 
+// processReceivedMessage runs the processor for req as an active handler. The
+// handler stops being counted even if the processor exits its goroutine, so
+// that stopping does not wait for it forever.
+func (r *ReceivedMessageReader[C]) processReceivedMessage(req *pool.Message) {
+	defer r.private.activeHandlers.Add(-1)
+	r.cc.ProcessReceivedMessage(req)
+}
+
 // TryToReplaceLoop function attempts to replace the loop with a new one,
 // but only if the loop is not currently reading messages. If the loop is reading messages,
 // the function returns immediately. If the loop is not reading messages, the current loop is closed,
 // and new loopDone and readingMessages channels and variables are created.
 func (r *ReceivedMessageReader[C]) TryToReplaceLoop() {
 	r.private.mutex.Lock()
-	if r.private.stopped || r.private.readingMessages.Load() {
-		r.private.mutex.Unlock()
-		return
-	}
 	defer r.private.mutex.Unlock()
+	r.replaceLoopLocked()
+}
+
+// HandOffBeforeWait is TryToReplaceLoop for a caller that is about to wait for
+// something another received message may free, such as a slot of a request
+// limit. The caller must call the returned afterWait once the wait ends.
+//
+// Such a wait has no bound of its own: a peer whose requests make handlers
+// wait for a slot that is never freed could make every handler hand the loop
+// over. So at most the queue size (at least one) of these hand-offs may be
+// waiting at once. A hand-off counts from HandOffBeforeWait until its
+// afterWait is called, that is while its caller waits, not while its handler
+// runs, so more handlers than that may run on replaced loops. After a hand-off
+// the waiting handler runs concurrently with the handlers of later messages,
+// so handlers of the same connection may complete out of order.
+//
+// Beyond the bound the loop is not replaced and the caller waits on it, as it
+// would without a hand-off: received messages, responses included, are not
+// read until one of the waiting hand-offs ends. If the slots they wait for are
+// never freed, that happens only when the context of one of their waits ends
+// or the connection closes, so a handler that waits with a context without
+// a deadline, such as the connection's context, can stall the connection until
+// it closes.
+//
+// The bound covers only these hand-offs: TryToReplaceLoop, which requests call
+// once sent, is not bounded here. HandOffBeforeWait cannot tell whether the
+// caller runs on the loop, so a caller on another goroutine may replace a busy
+// loop too; the bound applies to it as well.
+func (r *ReceivedMessageReader[C]) HandOffBeforeWait() (afterWait func()) {
+	r.private.mutex.Lock()
+	defer r.private.mutex.Unlock()
+	if r.waitingHandOffs >= r.maxWaitingHandOffs || !r.replaceLoopLocked() {
+		return func() {
+			// The reader was not handed over, so there is nothing to undo.
+		}
+	}
+	r.waitingHandOffs++
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			r.private.mutex.Lock()
+			defer r.private.mutex.Unlock()
+			r.waitingHandOffs--
+		})
+	}
+}
+
+// replaceLoopLocked replaces a loop that is not reading messages and reports
+// whether it did. The caller holds private.mutex.
+func (r *ReceivedMessageReader[C]) replaceLoopLocked() bool {
+	if r.private.stopped || r.private.readingMessages.Load() {
+		return false
+	}
 	close(r.private.loopDone)
 	loopDone := make(chan struct{})
 	readingMessages := atomic.NewBool(true)
@@ -204,6 +271,7 @@ func (r *ReceivedMessageReader[C]) TryToReplaceLoop() {
 	r.private.readingMessages = readingMessages
 	r.private.loops.Add(1)
 	go r.loop(loopDone, readingMessages)
+	return true
 }
 
 // RunHandler calls f and reports whether it called f. Use it for handlers and

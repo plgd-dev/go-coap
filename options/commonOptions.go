@@ -1147,6 +1147,15 @@ func (o ReceivedMessageQueueSizeOpt) UDPClientApply(cfg *udpClient.Config) {
 // connection, DTLS alerts included) and reports the drops to the errors
 // callback; with Q-Block enabled, it keeps room for twice MAX_PAYLOADS
 // messages (RFC 9177 section 7.2), so a burst of payloads fits.
+//
+// The size also bounds how many requests of a connection that wait for a slot
+// of the parallel request limits (or, over UDP, for NSTART) may have handed the
+// reading of received messages over to another goroutine at once. A request
+// sent from a handler beyond that bound waits on the reader, so received
+// messages, responses included, wait until one of those waits ends: if their
+// slots are never freed, until the context of one of them ends or the
+// connection closes. Send requests from handlers with a context that has
+// a deadline, not with the connection's context alone.
 func WithReceivedMessageQueueSize(receivedMessageQueueSize int) ReceivedMessageQueueSizeOpt {
 	return ReceivedMessageQueueSizeOpt{receivedMessageQueueSize: receivedMessageQueueSize}
 }

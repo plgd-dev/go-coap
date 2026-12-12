@@ -65,6 +65,7 @@ type LimitParallelRequests struct {
 	do            DoFunc
 	doObserve     DoObserveFunc
 	destination   func() net.Addr
+	beforeWait    func() (afterWait func())
 	// requests of each target, at most endpointLimit of them processed at once
 	endpointQueues *coapSync.Map[string, *endpointQueue]
 }
@@ -80,6 +81,69 @@ func WithDestination(destination func() net.Addr) Option {
 	return func(c *LimitParallelRequests) {
 		c.destination = destination
 	}
+}
+
+// WithBeforeWait sets a function that is called before a request waits for
+// a slot of a limit, once per request and only when no slot is free. The
+// afterWait function it returns is called once the request stops waiting.
+// A request sent from a callback of a received message, such as a handler or
+// an Observe callback, may wait there for a request whose response that
+// callback holds up, so beforeWait is meant to hand the reading of received
+// messages over to another goroutine first.
+func WithBeforeWait(beforeWait func() (afterWait func())) Option {
+	return func(c *LimitParallelRequests) {
+		c.beforeWait = beforeWait
+	}
+}
+
+// waitHandOff calls beforeWait before the first wait of a request and its
+// afterWait once the request stops waiting.
+type waitHandOff struct {
+	beforeWait func() (afterWait func())
+	afterWait  func()
+}
+
+func (h *waitHandOff) wait() {
+	if h.beforeWait == nil || h.afterWait != nil {
+		return
+	}
+	h.afterWait = h.beforeWait()
+	if h.afterWait == nil {
+		h.afterWait = func() {
+			// No hand-off happened, so there is nothing to undo after the wait;
+			// the non-nil value marks the wait as already handled.
+		}
+	}
+}
+
+func (h *waitHandOff) done() {
+	if h.afterWait != nil {
+		h.afterWait()
+		h.beforeWait = nil
+	}
+}
+
+// acquire gets an endpoint slot for endpointLimitKey and a slot of the
+// limit. On success the caller must release both.
+func (c *LimitParallelRequests) acquire(ctx context.Context, endpointLimitKey string) (endpointErr, limitErr error) {
+	h := waitHandOff{beforeWait: c.beforeWait}
+	defer h.done()
+	if err := c.acquireEndpoint(ctx, endpointLimitKey, h.wait); err != nil {
+		return err, nil
+	}
+	// As Acquire does, fail a done context even when a slot is free.
+	if err := ctx.Err(); err != nil {
+		c.releaseEndpoint(endpointLimitKey)
+		return nil, err
+	}
+	if !c.limit.TryAcquire(1) {
+		h.wait()
+		if err := c.limit.Acquire(ctx, 1); err != nil {
+			c.releaseEndpoint(endpointLimitKey)
+			return nil, err
+		}
+	}
+	return nil, nil
 }
 
 // New creates new LimitParallelRequests. When limit or endpointLimit is <= 0,
@@ -355,7 +419,7 @@ func appendURIHostKey(key []byte, opt message.Option, destination netip.AddrPort
 	return appendEndpointKeyPart(key, opt.ID, canonicalHost(opt.Value))
 }
 
-func (c *LimitParallelRequests) acquireEndpoint(ctx context.Context, endpointLimitKey string) error {
+func (c *LimitParallelRequests) acquireEndpoint(ctx context.Context, endpointLimitKey string, beforeWait func()) error {
 	waiter := &endpointWaiter{ready: make(chan struct{})} // ready is closed when the request gets a slot
 	_, _ = c.endpointQueues.LoadOrStoreWithFunc(endpointLimitKey, func(value *endpointQueue) *endpointQueue {
 		if value.processedCounter < c.endpointLimit {
@@ -371,6 +435,12 @@ func (c *LimitParallelRequests) acquireEndpoint(ctx context.Context, endpointLim
 			processedCounter: 1,
 		}
 	})
+	select {
+	case <-waiter.ready:
+	default:
+		// only a request that has to wait hands the reader over
+		beforeWait()
+	}
 	select {
 	case <-ctx.Done():
 		if !c.dequeueEndpoint(endpointLimitKey, waiter) {
@@ -436,13 +506,12 @@ func (c *LimitParallelRequests) Do(req *pool.Message) (*pool.Message, error) {
 		return nil, err
 	}
 	endpointLimitKey := c.endpointKey(req.Options())
-	if err := c.acquireEndpoint(req.Context(), endpointLimitKey); err != nil {
-		return nil, fmt.Errorf("cannot process request %v for client endpoint limit: %w", req, err)
+	if endpointErr, limitErr := c.acquire(req.Context(), endpointLimitKey); endpointErr != nil {
+		return nil, fmt.Errorf("cannot process request %v for client endpoint limit: %w", req, endpointErr)
+	} else if limitErr != nil {
+		return nil, fmt.Errorf("cannot process request %v for client limit: %w", req, limitErr)
 	}
 	defer c.releaseEndpoint(endpointLimitKey)
-	if err := c.limit.Acquire(req.Context(), 1); err != nil {
-		return nil, fmt.Errorf("cannot process request %v for client limit: %w", req, err)
-	}
 	defer c.limit.Release(1)
 	return c.do(req)
 }
@@ -484,14 +553,12 @@ func (c *LimitParallelRequests) DoObserve(req *pool.Message, observeFunc func(re
 		return nil, ErrTokenlessObserve
 	}
 	endpointLimitKey := c.endpointKey(req.Options())
-	if err := c.acquireEndpoint(req.Context(), endpointLimitKey); err != nil {
-		return nil, fmt.Errorf("cannot process observe request %v for client endpoint limit: %w", req, err)
+	if endpointErr, limitErr := c.acquire(req.Context(), endpointLimitKey); endpointErr != nil {
+		return nil, fmt.Errorf("cannot process observe request %v for client endpoint limit: %w", req, endpointErr)
+	} else if limitErr != nil {
+		return nil, fmt.Errorf("cannot process observe request %v for client limit: %w", req, limitErr)
 	}
 	defer c.releaseEndpoint(endpointLimitKey)
-	err := c.limit.Acquire(req.Context(), 1)
-	if err != nil {
-		return nil, fmt.Errorf("cannot process observe request %v for client limit: %w", req, err)
-	}
 	defer c.limit.Release(1)
 	return c.doObserve(req, observeFunc)
 }
