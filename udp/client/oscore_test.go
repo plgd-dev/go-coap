@@ -3252,7 +3252,10 @@ func testDuplicateOSCOREResponseAcknowledgedAfterEviction(t *testing.T, order os
 // request: its first copy and its retransmission both get an Empty ACK, never
 // the cached response (RFC 7252 §4.5, §5.2.1).
 func TestOSCOREConfirmableResponseReusingRequestMessageIDIsAcknowledged(t *testing.T) {
-	for _, variant := range []reusedMIDCache{reusedMIDCached, reusedMIDEvicted, reusedMIDCustomCache, reusedMIDNone} {
+	for _, variant := range []reusedMIDCache{
+		reusedMIDCached, reusedMIDEvicted, reusedMIDCustomCache, reusedMIDNone,
+		reusedMIDExpiredAfterFirst, reusedMIDEvictedExpiredAfterFirst, reusedMIDDroppedAfterFirst,
+	} {
 		t.Run(string(variant), func(t *testing.T) {
 			testOSCOREConfirmableResponseReusingRequestMessageID(t, variant)
 		})
@@ -3270,6 +3273,16 @@ const (
 	// reusedMIDNone: no request used the Message ID, so the response is not a
 	// duplicate and is processed.
 	reusedMIDNone reusedMIDCache = "none"
+	// reusedMIDExpiredAfterFirst: the cached response expires after the first
+	// copy got its Empty ACK.
+	reusedMIDExpiredAfterFirst reusedMIDCache = "expired-after-first"
+	// reusedMIDEvictedExpiredAfterFirst: the cached response was evicted, and
+	// the record of its eviction expires after the first copy got its Empty
+	// ACK.
+	reusedMIDEvictedExpiredAfterFirst reusedMIDCache = "evicted-expired-after-first"
+	// reusedMIDDroppedAfterFirst: a custom cache drops the response once the
+	// first copy has looked it up.
+	reusedMIDDroppedAfterFirst reusedMIDCache = "dropped-after-first"
 )
 
 func testOSCOREConfirmableResponseReusingRequestMessageID(t *testing.T, variant reusedMIDCache) {
@@ -3332,10 +3345,12 @@ func testOSCOREConfirmableResponseReusingRequestMessageID(t *testing.T, variant 
 	}
 	var opts []Option
 	switch variant {
-	case reusedMIDEvicted:
+	case reusedMIDEvicted, reusedMIDEvictedExpiredAfterFirst:
 		cfg.ResponseMessageCacheMaxEntries = 1
 	case reusedMIDCustomCache:
 		opts = append(opts, WithResponseMessageCache(newMapResponseCache()))
+	case reusedMIDDroppedAfterFirst:
+		opts = append(opts, WithResponseMessageCache(&evictingResponseCache{responses: make(map[string][]byte)}))
 	}
 	cc := NewConnWithOpts(session, &cfg, opts...)
 	defer func() { require.NoError(t, cc.Close()) }()
@@ -3357,7 +3372,7 @@ func testOSCOREConfirmableResponseReusingRequestMessageID(t *testing.T, variant 
 	}
 	// The peer's request mid was answered with a piggybacked response.
 	cachePiggybackedResponse(t, cc, mid)
-	if variant == reusedMIDEvicted {
+	if variant == reusedMIDEvicted || variant == reusedMIDEvictedExpiredAfterFirst {
 		cachePiggybackedResponse(t, cc, mid+1)
 		require.Equal(t, responseEvicted, cc.responseStateOf(mid, time.Now()))
 	}
@@ -3366,6 +3381,17 @@ func testOSCOREConfirmableResponseReusingRequestMessageID(t *testing.T, variant 
 	processAndWait(t, cc, completed, datagram)
 	require.Equal(t, 1, session.writtenCount())
 	requireEmptyAck(t, session.lastWritten(), mid)
+
+	switch variant {
+	case reusedMIDExpiredAfterFirst, reusedMIDEvictedExpiredAfterFirst:
+		cc.responseMsgCache.CheckExpirations(time.Now().Add(ExchangeLifetime + time.Second))
+		require.Equal(t, responseUnknown, cc.responseStateOf(mid, time.Now()))
+		fallthrough
+	case reusedMIDDroppedAfterFirst:
+		hit, errL := cc.getResponseFromCache(mid, pool.NewMessage(context.Background()))
+		require.NoError(t, errL)
+		require.False(t, hit, "the cached response is still held")
+	}
 
 	// Its retransmission, after the first Empty ACK was lost.
 	require.NoError(t, cc.Process(nil, datagram))

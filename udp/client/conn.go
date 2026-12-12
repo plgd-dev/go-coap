@@ -2222,6 +2222,7 @@ func (cc *Conn) repeatCachedResponse(req, resp *pool.Message) {
 		// with an Empty ACK (RFC 7252 §4.5): a response is piggybacked only
 		// on the ACK of a CON request (RFC 7252 §5.2.1).
 		setEmptyAcknowledgementMessage(resp, req.MessageID())
+		cc.acknowledgeIncomingOSCOREResponse(req.MessageID())
 		return
 	}
 	if req.Type() == message.Confirmable {
@@ -2533,6 +2534,9 @@ func (cc *Conn) handleUncachedDuplicate(w *responsewriter.ResponseWriter[*Conn],
 	}
 	if req.Type() == message.Confirmable && (mark.emptyAck || state == responseEvictedEmptyAck || !isRequestClassCode(req.Code())) {
 		setEmptyAcknowledgement(req.MessageID(), w)
+		if !isRequestClassCode(req.Code()) {
+			cc.acknowledgeIncomingOSCOREResponse(req.MessageID())
+		}
 	}
 	return true
 }
@@ -3430,6 +3434,25 @@ func (cc *Conn) acknowledgeIncomingOSCOREMessage(mid int32) {
 	if request, ok := cc.oscoreRequests[mid]; ok {
 		request.acknowledged = true
 		cc.oscoreRequests[mid] = request
+	}
+}
+
+// acknowledgeIncomingOSCOREResponse records that the protected confirmable
+// response mid, if it is tracked, was answered with an Empty ACK that is not
+// cached: one sent because the response reuses the Message ID of a request
+// whose response is cached under it (see repeatCachedResponse and
+// handleUncachedDuplicate). Its retransmission then gets an Empty ACK, also
+// once the cache no longer holds that response. A protected request with the
+// same Message ID is left as it is: its response was not an Empty ACK.
+func (cc *Conn) acknowledgeIncomingOSCOREResponse(mid int32) {
+	if cc.oscoreProcessor == nil {
+		return
+	}
+	cc.oscoreMu.Lock()
+	defer cc.oscoreMu.Unlock()
+	if response, ok := cc.oscoreResponses[mid]; ok {
+		response.acknowledged = true
+		cc.oscoreResponses[mid] = response
 	}
 }
 
