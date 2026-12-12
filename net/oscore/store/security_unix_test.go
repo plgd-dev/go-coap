@@ -38,8 +38,28 @@ func TestNewHighWaterFileStoreRejectsSymlinkDirectoryComponent(t *testing.T) {
 	}
 }
 
+// skipUnlessTrustedTempAncestors skips the test when an ancestor of root is
+// group- or world-writable without the sticky bit, for example when TMPDIR
+// points below such a directory: no trusted symlink target can exist there.
+func skipUnlessTrustedTempAncestors(t *testing.T, root string) {
+	t.Helper()
+	resolved, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for dir := filepath.Dir(resolved); ; dir = filepath.Dir(dir) {
+		if err := validateTrustedStoreDirectory(dir); err != nil {
+			t.Skipf("temporary directory has an untrusted ancestor: %v", err)
+		}
+		if parent := filepath.Dir(dir); parent == dir {
+			return
+		}
+	}
+}
+
 func TestNewHighWaterFileStoreAllowsConfiguredTrustedSymlink(t *testing.T) {
 	root := privateTempDir(t)
+	skipUnlessTrustedTempAncestors(t, root)
 	target := filepath.Join(root, "target")
 	if err := os.Mkdir(target, 0o700); err != nil {
 		t.Fatal(err)
@@ -56,6 +76,31 @@ func TestNewHighWaterFileStoreAllowsConfiguredTrustedSymlink(t *testing.T) {
 	}
 	if _, err := os.Stat(store.dir); err != nil {
 		t.Fatalf("store directory was not created through the allowed symlink: %v", err)
+	}
+}
+
+func TestNewHighWaterFileStoreAllowsConfiguredSymlinkBelowStickyDirectory(t *testing.T) {
+	root := privateTempDir(t)
+	skipUnlessTrustedTempAncestors(t, root)
+	shared := filepath.Join(root, "shared")
+	if err := os.Mkdir(shared, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(shared, 0o777|os.ModeSticky); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(shared, "target")
+	if err := os.Mkdir(target, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(root, "alias")
+	if err := os.Symlink(target, link); err != nil {
+		t.Skipf("directory symlinks are unavailable: %v", err)
+	}
+	if _, err := NewHighWaterFileStore(
+		filepath.Join(link, "nested"), "sticky-symlink-parent", WithAllowedSymlinks(link),
+	); err != nil {
+		t.Fatalf("NewHighWaterFileStore rejected an allowed symlink below a sticky directory: %v", err)
 	}
 }
 
