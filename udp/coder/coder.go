@@ -122,7 +122,7 @@ func (c *Coder) Decode(data []byte, m *message.Message) (int, error) {
 	if len(data) < tokenLen {
 		return -1, ErrMessageTruncated
 	}
-	token := data[:tokenLen]
+	token := data[:tokenLen:tokenLen]
 	if len(token) == 0 {
 		token = nil
 	}
@@ -136,6 +136,8 @@ func (c *Coder) Decode(data []byte, m *message.Message) (int, error) {
 	data = data[proc:]
 	if len(data) == 0 {
 		data = nil
+	} else {
+		data = data[:len(data):len(data)]
 	}
 
 	m.Payload = data

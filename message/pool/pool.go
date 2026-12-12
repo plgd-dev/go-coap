@@ -49,8 +49,11 @@ func (p *Pool) AcquireMessage(ctx context.Context) *Message {
 
 // ReleaseMessage returns req acquired via AcquireMessage to Message pool.
 //
-// It is forbidden accessing req and/or its' members after returning
-// it to Message pool.
+// It is forbidden to call any method of req after returning it to Message
+// pool. Data obtained from req before, such as the slice returned by Options,
+// an option value or the reader returned by Body, may still be used: the pool
+// never writes to it again. Token returns a copy, which is the caller's. The bytes returned by
+// MarshalWithEncoder are the exception and must not be used.
 func (p *Pool) ReleaseMessage(req *Message) {
 	state := req.lifetime.Load()
 	if state&1 != 0 || !req.lifetime.CompareAndSwap(state, state|1) {

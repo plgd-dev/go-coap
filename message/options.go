@@ -362,7 +362,7 @@ func (options Options) SetBytes(buf []byte, id OptionID, data []byte) (Options, 
 		return options, len(data), ErrTooSmall
 	}
 	copy(buf, data)
-	return options.Set(Option{ID: id, Value: buf[:len(data)]}), len(data), nil
+	return options.Set(Option{ID: id, Value: buf[:len(data):len(data)]}), len(data), nil
 }
 
 // AddBytes appends bytes of a option to options.
@@ -383,7 +383,7 @@ func (options Options) AddBytes(buf []byte, id OptionID, data []byte) (Options, 
 		return options, len(data), ErrTooSmall
 	}
 	copy(buf, data)
-	return options.Add(Option{ID: id, Value: buf[:len(data)]}), len(data), nil
+	return options.Add(Option{ID: id, Value: buf[:len(data):len(data)]}), len(data), nil
 }
 
 // GetBytes gets bytes of the first option with given id.
@@ -421,7 +421,7 @@ func (options Options) AddUint32(buf []byte, id OptionID, value uint32) (Options
 	if err != nil {
 		return options, enc, err
 	}
-	o := options.Add(Option{ID: id, Value: buf[:enc]})
+	o := options.Add(Option{ID: id, Value: buf[:enc:enc]})
 	return o, enc, err
 }
 
@@ -433,7 +433,7 @@ func (options Options) SetUint32(buf []byte, id OptionID, value uint32) (Options
 	if err != nil {
 		return options, enc, err
 	}
-	o := options.Set(Option{ID: id, Value: buf[:enc]})
+	o := options.Set(Option{ID: id, Value: buf[:enc:enc]})
 	return o, enc, err
 }
 
@@ -683,7 +683,7 @@ func (options *Options) Unmarshal(data []byte, optionDefs map[OptionID]OptionDef
 		if err != nil {
 			return -1, fmt.Errorf("%w: %w", ErrOptionNotFound, err)
 		}
-		proc, err = option.Unmarshal(data[:length], optionDefs, oid)
+		proc, err = option.Unmarshal(data[:length:length], optionDefs, oid)
 		if err != nil {
 			return -1, err
 		}
@@ -725,7 +725,7 @@ func (options Options) ResetOptionsTo(buf []byte, in Options) (Options, int, err
 		used += len(o.Value)
 		opts = opts.Add(Option{
 			ID:    o.ID,
-			Value: buf[:len(o.Value)],
+			Value: buf[:len(o.Value):len(o.Value)],
 		})
 		buf = buf[len(o.Value):]
 	}
