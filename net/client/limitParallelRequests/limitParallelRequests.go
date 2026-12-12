@@ -109,7 +109,10 @@ func (h *waitHandOff) wait() {
 	}
 	h.afterWait = h.beforeWait()
 	if h.afterWait == nil {
-		h.afterWait = func() {}
+		h.afterWait = func() {
+			// No hand-off happened, so there is nothing to undo after the wait;
+			// the non-nil value marks the wait as already handled.
+		}
 	}
 }
 

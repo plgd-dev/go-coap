@@ -1277,7 +1277,9 @@ func (cc *Conn) pushToReceivedMessageQueue(r *pool.Message) {
 // The reader is set after the request limiter is created, so it may be nil.
 func (cc *Conn) handOffBeforeWait() (afterWait func()) {
 	if cc.receivedMessageReader == nil {
-		return func() {}
+		return func() {
+			// There is no reader to hand over, so there is nothing to undo.
+		}
 	}
 	return cc.receivedMessageReader.HandOffBeforeWait()
 }

@@ -900,15 +900,23 @@ func readPeerMessage(t *testing.T, peer *net.UDPConn, deadline time.Time) (*pool
 	return m, addr
 }
 
-func writePeerMessage(t *testing.T, peer *net.UDPConn, addr *net.UDPAddr, typ message.Type, code codes.Code, mid int32, token message.Token, path string) {
+type peerMessage struct {
+	typ   message.Type
+	code  codes.Code
+	mid   int32
+	token message.Token
+	path  string
+}
+
+func writePeerMessage(t *testing.T, peer *net.UDPConn, addr *net.UDPAddr, pm peerMessage) {
 	t.Helper()
 	m := pool.NewMessage(context.Background())
-	m.SetType(typ)
-	m.SetCode(code)
-	m.SetMessageID(mid)
-	m.SetToken(token)
-	if path != "" {
-		require.NoError(t, m.SetPath(path))
+	m.SetType(pm.typ)
+	m.SetCode(pm.code)
+	m.SetMessageID(pm.mid)
+	m.SetToken(pm.token)
+	if pm.path != "" {
+		require.NoError(t, m.SetPath(pm.path))
 	}
 	data, err := m.MarshalWithEncoder(coder.DefaultCoder)
 	require.NoError(t, err)
@@ -970,10 +978,10 @@ func testConnHandlerRequestWaitsForRequestSlot(t *testing.T, slowType message.Ty
 	}()
 	deadline := time.Now().Add(2 * time.Second)
 	hello, addr := readPeerMessage(t, peer, deadline)
-	writePeerMessage(t, peer, addr, message.Acknowledgement, codes.Content, hello.MessageID(), hello.Token(), "")
+	writePeerMessage(t, peer, addr, peerMessage{typ: message.Acknowledgement, code: codes.Content, mid: hello.MessageID(), token: hello.Token()})
 	require.NoError(t, <-helloErr)
 
-	writePeerMessage(t, peer, addr, message.Confirmable, codes.GET, 0x200, message.Token{0x55}, "/a")
+	writePeerMessage(t, peer, addr, peerMessage{typ: message.Confirmable, code: codes.GET, mid: 0x200, token: message.Token{0x55}, path: "/a"})
 	var slow *pool.Message
 	for slow == nil {
 		m, _ := readPeerMessage(t, peer, deadline)
@@ -981,16 +989,16 @@ func testConnHandlerRequestWaitsForRequestSlot(t *testing.T, slowType message.Ty
 			slow = m
 		}
 	}
-	writePeerMessage(t, peer, addr, message.Confirmable, codes.GET, 0x100, message.Token{0x77}, "/trigger")
+	writePeerMessage(t, peer, addr, peerMessage{typ: message.Confirmable, code: codes.GET, mid: 0x100, token: message.Token{0x77}, path: "/trigger"})
 	if slowType == message.Confirmable {
 		// Fill the queue, of one message, and block the receive path, so that
 		// it does not read the ACK of /slow.
 		for i := range int32(4) {
-			writePeerMessage(t, peer, addr, message.NonConfirmable, codes.GET, 0x300+i, message.Token{0x66, byte(i)}, "/n")
+			writePeerMessage(t, peer, addr, peerMessage{typ: message.NonConfirmable, code: codes.GET, mid: 0x300 + i, token: message.Token{0x66, byte(i)}, path: "/n"})
 		}
-		writePeerMessage(t, peer, addr, message.Acknowledgement, codes.Content, slow.MessageID(), slow.Token(), "")
+		writePeerMessage(t, peer, addr, peerMessage{typ: message.Acknowledgement, code: codes.Content, mid: slow.MessageID(), token: slow.Token()})
 	} else {
-		writePeerMessage(t, peer, addr, message.NonConfirmable, codes.Content, 0x101, slow.Token(), "")
+		writePeerMessage(t, peer, addr, peerMessage{typ: message.NonConfirmable, code: codes.Content, mid: 0x101, token: slow.Token()})
 	}
 
 	var answeredA, answeredTrigger bool
@@ -998,9 +1006,9 @@ func testConnHandlerRequestWaitsForRequestSlot(t *testing.T, slowType message.Ty
 		m, from := readPeerMessage(t, peer, deadline)
 		switch {
 		case m.Code() == codes.GET && m.Type() == message.Confirmable:
-			writePeerMessage(t, peer, from, message.Acknowledgement, codes.Content, m.MessageID(), m.Token(), "")
+			writePeerMessage(t, peer, from, peerMessage{typ: message.Acknowledgement, code: codes.Content, mid: m.MessageID(), token: m.Token()})
 		case m.Code() == codes.GET:
-			writePeerMessage(t, peer, from, message.NonConfirmable, codes.Content, 0x102, m.Token(), "")
+			writePeerMessage(t, peer, from, peerMessage{typ: message.NonConfirmable, code: codes.Content, mid: 0x102, token: m.Token()})
 		case bytes.Equal(m.Token(), message.Token{0x55}):
 			answeredA = true
 		case bytes.Equal(m.Token(), message.Token{0x77}):

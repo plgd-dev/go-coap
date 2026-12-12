@@ -243,7 +243,9 @@ func (r *ReceivedMessageReader[C]) HandOffBeforeWait() (afterWait func()) {
 	r.private.mutex.Lock()
 	defer r.private.mutex.Unlock()
 	if r.waitingHandOffs >= r.maxWaitingHandOffs || !r.replaceLoopLocked() {
-		return func() {}
+		return func() {
+			// The reader was not handed over, so there is nothing to undo.
+		}
 	}
 	r.waitingHandOffs++
 	var once sync.Once
