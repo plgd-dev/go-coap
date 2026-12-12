@@ -13,6 +13,7 @@ import (
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
+	"github.com/plgd-dev/go-coap/v3/net/monitor/inactivity"
 	"github.com/plgd-dev/go-coap/v3/net/responsewriter"
 	coapSync "github.com/plgd-dev/go-coap/v3/pkg/sync"
 	"github.com/plgd-dev/go-coap/v3/pkg/sync/atomic"
@@ -517,27 +518,350 @@ func TestMidElementRepeatedRetransmissionFailuresAreBounded(t *testing.T) {
 }
 
 type inactivityMonitorRecorder struct {
-	checks int
+	checks   int
+	notifies int
 }
 
-func (m *inactivityMonitorRecorder) Notify() {}
+func (m *inactivityMonitorRecorder) Notify() {
+	m.notifies++
+}
 
 func (m *inactivityMonitorRecorder) CheckInactivity(time.Time, *Conn) {
 	m.checks++
 }
 
+// deferringMonitor wraps a recorder with a deferring monitor whose clock is
+// the time of the last check.
+type deferringMonitor struct {
+	*inactivityMonitorRecorder
+	wrapped *pendingConfirmableInactivityMonitor
+	now     time.Time
+}
+
+func newDeferringMonitor() *deferringMonitor {
+	m := &deferringMonitor{inactivityMonitorRecorder: &inactivityMonitorRecorder{}}
+	m.wrapped = DeferInactivityWhileConfirmableMessagesPending(m.inactivityMonitorRecorder).(*pendingConfirmableInactivityMonitor)
+	m.wrapped.clock = func() time.Time { return m.now }
+	return m
+}
+
+func (m *deferringMonitor) check(now time.Time, cc *Conn) {
+	m.now = now
+	m.wrapped.CheckInactivity(now, cc)
+}
+
 func TestInactivityDeferredWhileConfirmableMessagesPending(t *testing.T) {
 	monitor := &inactivityMonitorRecorder{}
-	cc := Conn{midHandlerContainer: coapSync.NewMap[int32, *midElement]()}
+	cc := newDeferralTestConn()
 	wrapped := DeferInactivityWhileConfirmableMessagesPending(monitor)
 
-	cc.midHandlerContainer.Store(1, &midElement{})
-	wrapped.CheckInactivity(time.Now(), &cc)
+	cc.midHandlerContainer.Store(1, &midElement{created: time.Now()})
+	wrapped.CheckInactivity(time.Now(), cc)
 	require.Zero(t, monitor.checks)
 
 	cc.midHandlerContainer.Delete(1)
-	wrapped.CheckInactivity(time.Now(), &cc)
+	wrapped.CheckInactivity(time.Now(), cc)
 	require.Equal(t, 1, monitor.checks)
+}
+
+func newDeferralTestConn() *Conn {
+	return &Conn{
+		midHandlerContainer: coapSync.NewMap[int32, *midElement](),
+		transmission: &Transmission{
+			acknowledgeTimeout:      atomic.NewDuration(2 * time.Second),
+			acknowledgeRandomFactor: atomic.NewFloat64(1.5),
+			maxRetransmit:           atomic.NewUint32(4),
+		},
+	}
+}
+
+func TestInactivityDeferralEndsForSilentPeer(t *testing.T) {
+	monitor := newDeferringMonitor()
+	cc := newDeferralTestConn()
+	maxTransmitWait := cc.transmission.maxTransmitWait()
+	require.Equal(t, 93*time.Second, maxTransmitWait)
+	const tick = 4 * time.Second
+
+	// Each check sees a new Confirmable message replacing the previous one.
+	// Those registered within the window keep the check deferred.
+	start := time.Now()
+	now := start
+	mid := int32(1)
+	replace := func(created time.Time) {
+		cc.midHandlerContainer.Store(mid, &midElement{created: created})
+		cc.midHandlerContainer.Delete(mid - 1)
+		mid++
+	}
+	for ; now.Sub(start) < maxTransmitWait; now = now.Add(tick) {
+		replace(now)
+		monitor.check(now, cc)
+	}
+	require.Zero(t, monitor.checks)
+	// The last one, registered within the window, is still outstanding.
+	monitor.check(now, cc)
+	require.Zero(t, monitor.checks)
+
+	// Messages registered after the window do not extend the deferral.
+	for i := 1; i <= 10; i++ {
+		replace(now)
+		monitor.check(now, cc)
+		require.Equal(t, i, monitor.checks)
+		now = now.Add(tick)
+	}
+
+	// A message from the peer opens a new window at the next check.
+	monitor.wrapped.Notify()
+	require.Equal(t, 1, monitor.notifies)
+	monitor.check(now, cc)
+	monitor.check(now.Add(maxTransmitWait-time.Nanosecond), cc)
+	require.Equal(t, 10, monitor.checks)
+	now = now.Add(maxTransmitWait)
+	replace(now.Add(time.Nanosecond))
+	monitor.check(now, cc)
+	require.Equal(t, 11, monitor.checks)
+
+	// A check without outstanding messages closes the window.
+	cc.midHandlerContainer.Range(func(mid int32, _ *midElement) bool {
+		cc.midHandlerContainer.Delete(mid)
+		return true
+	})
+	monitor.check(now, cc)
+	require.Equal(t, 12, monitor.checks)
+	replace(now.Add(time.Hour))
+	monitor.check(now, cc)
+	monitor.check(now.Add(maxTransmitWait-time.Nanosecond), cc)
+	require.Equal(t, 12, monitor.checks)
+	monitor.check(now.Add(maxTransmitWait), cc)
+	require.Equal(t, 13, monitor.checks)
+}
+
+// The window keeps the length it had when it opened: raising the
+// transmission settings within it neither extends it nor lets messages
+// registered after its original end extend the deferral.
+func TestInactivityDeferralWindowKeepsItsLength(t *testing.T) {
+	monitor := newDeferringMonitor()
+	cc := newDeferralTestConn()
+	maxTransmitWait := cc.transmission.maxTransmitWait()
+	start := time.Now()
+	cc.midHandlerContainer.Store(1, &midElement{created: start})
+	monitor.check(start, cc)
+
+	cc.transmission.SetTransmissionAcknowledgeTimeout(time.Minute)
+	cc.transmission.SetTransmissionMaxRetransmit(10)
+	require.Greater(t, cc.transmission.maxTransmitWait(), maxTransmitWait)
+	monitor.check(start.Add(maxTransmitWait-time.Nanosecond), cc)
+	require.Zero(t, monitor.checks)
+
+	cc.midHandlerContainer.Store(2, &midElement{created: start.Add(maxTransmitWait + time.Nanosecond)})
+	cc.midHandlerContainer.Delete(1)
+	monitor.check(start.Add(maxTransmitWait), cc)
+	require.Equal(t, 1, monitor.checks)
+}
+
+// The window and the registration of messages are measured on the clock of
+// the monitor, not on the time given to the check, so a periodic runner
+// whose time lags does not extend the deferral.
+func TestInactivityDeferralIgnoresCheckTime(t *testing.T) {
+	monitor := newDeferringMonitor()
+	cc := newDeferralTestConn()
+	maxTransmitWait := cc.transmission.maxTransmitWait()
+	start := time.Now()
+	stale := start.Add(-time.Hour)
+	cc.midHandlerContainer.Store(1, &midElement{created: start})
+	monitor.now = start
+	monitor.wrapped.CheckInactivity(stale, cc)
+
+	cc.midHandlerContainer.Store(2, &midElement{created: start.Add(maxTransmitWait + time.Second)})
+	cc.midHandlerContainer.Delete(1)
+	monitor.now = start.Add(maxTransmitWait + time.Second)
+	monitor.wrapped.CheckInactivity(stale, cc)
+	require.Equal(t, 1, monitor.checks)
+}
+
+// Retransmissions run only at expiration checks, so each step of the back-off
+// can be late by up to one check interval and an exchange can outlast
+// MAX_TRANSMIT_WAIT. The inactivity check stays deferred until the exchange
+// ends by its own expiration.
+func TestInactivityDeferralLetsConfirmableExchangeFinish(t *testing.T) {
+	cc, _ := newTestConnWithSession(t)
+	monitor := newDeferringMonitor()
+	maxTransmitWait := cc.transmission.maxTransmitWait()
+	maxRetransmit := cc.transmission.maxRetransmit.Load()
+	require.Equal(t, 93*time.Second, maxTransmitWait)
+	require.Equal(t, uint32(4), maxRetransmit)
+	const tick = 4 * time.Second
+	const mid = 1
+
+	start := time.Now()
+	element := &midElement{created: start, start: start, acknowledgeTimeout: 3 * time.Second}
+	cc.midHandlerContainer.Store(mid, element)
+
+	now := start
+	for ; ; now = now.Add(tick) {
+		monitor.check(now, cc)
+		cc.checkMidHandlerContainer(now, maxRetransmit, mid, element)
+		if _, ok := cc.midHandlerContainer.Load(mid); !ok {
+			break
+		}
+		require.Zero(t, monitor.checks, "inactivity checked at %v with the exchange outstanding", now.Sub(start))
+		require.Less(t, now.Sub(start), time.Hour)
+	}
+	require.Equal(t, maxRetransmit, element.retransmit.Load())
+	require.Zero(t, monitor.checks)
+	require.Greater(t, now.Sub(start), maxTransmitWait+tick)
+
+	monitor.check(now.Add(tick), cc)
+	require.Equal(t, 1, monitor.checks)
+}
+
+// A message that never expires, as when the time given to the expiration
+// checks lags, does not defer the check past the cap.
+func TestInactivityDeferralEndsAtCapForStaleConfirmable(t *testing.T) {
+	monitor := newDeferringMonitor()
+	cc := newDeferralTestConn()
+	maxTransmitWait := cc.transmission.maxTransmitWait()
+	start := time.Now()
+	cc.midHandlerContainer.Store(1, &midElement{created: start})
+
+	monitor.check(start, cc)
+	monitor.check(start.Add(2*maxTransmitWait), cc)
+	monitor.check(start.Add(deferralCap(maxTransmitWait)-time.Nanosecond), cc)
+	require.Zero(t, monitor.checks)
+	monitor.check(start.Add(deferralCap(maxTransmitWait)), cc)
+	require.Equal(t, 1, monitor.checks)
+	monitor.check(start.Add(10*maxTransmitWait), cc)
+	require.Equal(t, 2, monitor.checks)
+}
+
+// Raising MAX_RETRANSMIT during an exchange lengthens the exchange, but not
+// the deferral.
+func TestInactivityDeferralEndsAtCapWhenMaxRetransmitRaised(t *testing.T) {
+	cc, _ := newTestConnWithSession(t)
+	monitor := newDeferringMonitor()
+	maxTransmitWait := cc.transmission.maxTransmitWait()
+	const tick = 4 * time.Second
+	const mid = 1
+
+	start := time.Now()
+	element := &midElement{created: start, start: start, acknowledgeTimeout: 3 * time.Second}
+	cc.midHandlerContainer.Store(mid, element)
+	monitor.check(start, cc)
+	cc.transmission.SetTransmissionMaxRetransmit(10)
+
+	now := start.Add(tick)
+	for ; monitor.checks == 0; now = now.Add(tick) {
+		monitor.check(now, cc)
+		cc.checkMidHandlerContainer(now, cc.transmission.maxRetransmit.Load(), mid, element)
+		require.Less(t, now.Sub(start), time.Hour)
+	}
+	checkedAt := now.Add(-tick).Sub(start)
+	require.GreaterOrEqual(t, checkedAt, deferralCap(maxTransmitWait))
+	require.Less(t, checkedAt, deferralCap(maxTransmitWait)+tick)
+	_, ok := cc.midHandlerContainer.Load(mid)
+	require.True(t, ok)
+}
+
+func TestDeferralCapSaturates(t *testing.T) {
+	require.Equal(t, 279*time.Second, deferralCap(93*time.Second))
+	require.Equal(t, time.Duration(math.MaxInt64), deferralCap(time.Duration(math.MaxInt64)))
+}
+
+// Checks, notifications and changes of the outstanding messages run
+// concurrently: the server also checks inactivity from its read loop.
+func TestInactivityDeferralConcurrentUse(t *testing.T) {
+	cc := newDeferralTestConn()
+	wrapped := DeferInactivityWhileConfirmableMessagesPending(inactivity.New(time.Hour, func(*Conn) {}))
+	const iterations = 1000
+	var wg sync.WaitGroup
+	// Two checkers: the periodic runner and the server's read loop.
+	for range 2 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range iterations {
+				wrapped.CheckInactivity(time.Now(), cc)
+			}
+		}()
+	}
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for range iterations {
+			wrapped.Notify()
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := range int32(iterations) {
+			cc.midHandlerContainer.Store(i%8, &midElement{created: time.Now()})
+			cc.midHandlerContainer.Delete((i + 4) % 8)
+		}
+	}()
+	wg.Wait()
+
+	wrapped.Notify()
+	m := wrapped.(*pendingConfirmableInactivityMonitor)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	require.True(t, m.since.IsZero())
+	require.Zero(t, m.length)
+}
+
+func TestInactivityNotDeferredWithoutAcknowledgeTimeout(t *testing.T) {
+	monitor := newDeferringMonitor()
+	cc := newDeferralTestConn()
+	start := time.Now()
+	cc.midHandlerContainer.Store(1, &midElement{created: start})
+
+	monitor.check(start, cc)
+	require.Zero(t, monitor.checks)
+
+	cc.transmission.SetTransmissionAcknowledgeTimeout(0)
+	monitor.check(start.Add(time.Second), cc)
+	require.Equal(t, 1, monitor.checks)
+	cc.transmission.SetTransmissionAcknowledgeTimeout(-time.Second)
+	monitor.check(start.Add(2*time.Second), cc)
+	require.Equal(t, 2, monitor.checks)
+
+	// The window opened before was closed, so a new one opens now.
+	cc.transmission.SetTransmissionAcknowledgeTimeout(2 * time.Second)
+	now := start.Add(200 * time.Second)
+	cc.midHandlerContainer.Store(1, &midElement{created: now.Add(time.Hour)})
+	monitor.check(now, cc)
+	require.Equal(t, 2, monitor.checks)
+}
+
+func TestTransmissionMaxTransmitWait(t *testing.T) {
+	tests := []struct {
+		name               string
+		acknowledgeTimeout time.Duration
+		randomFactor       float64
+		maxRetransmit      uint32
+		want               time.Duration
+	}{
+		{name: "defaults", acknowledgeTimeout: 2 * time.Second, randomFactor: 1.5, maxRetransmit: 4, want: 93 * time.Second},
+		{name: "no retransmission", acknowledgeTimeout: 2 * time.Second, randomFactor: 1.5, maxRetransmit: 0, want: 3 * time.Second},
+		{name: "no timeout", acknowledgeTimeout: 0, randomFactor: 1.5, maxRetransmit: 4, want: 0},
+		{name: "negative timeout", acknowledgeTimeout: -time.Second, randomFactor: 1.5, maxRetransmit: 4, want: 0},
+		{name: "no random factor", acknowledgeTimeout: 2 * time.Second, randomFactor: 1, maxRetransmit: 4, want: 62 * time.Second},
+		{name: "random factor below one", acknowledgeTimeout: 2 * time.Second, randomFactor: 0.5, maxRetransmit: 4, want: 62 * time.Second},
+		{name: "negative random factor", acknowledgeTimeout: 2 * time.Second, randomFactor: -1, maxRetransmit: 4, want: 62 * time.Second},
+		{name: "invalid random factor", acknowledgeTimeout: 2 * time.Second, randomFactor: math.NaN(), maxRetransmit: 4, want: 62 * time.Second},
+		{name: "infinite random factor", acknowledgeTimeout: 2 * time.Second, randomFactor: math.Inf(1), maxRetransmit: 4, want: 62 * time.Second},
+		{name: "timeout limit", acknowledgeTimeout: time.Duration(math.MaxInt64), randomFactor: 2, maxRetransmit: 4, want: time.Duration(math.MaxInt64)},
+		{name: "retransmit limit", acknowledgeTimeout: 2 * time.Second, randomFactor: 1.5, maxRetransmit: math.MaxUint32, want: time.Duration(math.MaxInt64)},
+		{name: "duration limit", acknowledgeTimeout: 2 * time.Second, randomFactor: 1.5, maxRetransmit: 40, want: time.Duration(math.MaxInt64)},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			transmission := Transmission{
+				acknowledgeTimeout:      atomic.NewDuration(tt.acknowledgeTimeout),
+				acknowledgeRandomFactor: atomic.NewFloat64(tt.randomFactor),
+				maxRetransmit:           atomic.NewUint32(tt.maxRetransmit),
+			}
+			require.Equal(t, tt.want, transmission.maxTransmitWait())
+		})
+	}
 }
 
 func TestTransmissionNextAcknowledgeTimeoutRandomFactor(t *testing.T) {
@@ -554,7 +878,7 @@ func TestTransmissionNextAcknowledgeTimeoutRandomFactor(t *testing.T) {
 }
 
 func TestTransmissionNextAcknowledgeTimeoutInvalidFactor(t *testing.T) {
-	for _, factor := range []float64{math.NaN(), math.Inf(1)} {
+	for _, factor := range []float64{math.NaN(), math.Inf(1), 0.5, -1} {
 		transmission := Transmission{
 			acknowledgeTimeout:      atomic.NewDuration(100 * time.Millisecond),
 			acknowledgeRandomFactor: atomic.NewFloat64(factor),
