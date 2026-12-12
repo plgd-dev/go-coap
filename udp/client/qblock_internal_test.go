@@ -1104,8 +1104,21 @@ func TestRequestInAcknowledgementProcessedOnlyAsLegacyBlock2Continuation(t *test
 				processed := false
 				cc.requestMonitor = func(*Conn, *pool.Message) (bool, error) {
 					processed = true
-					return true, nil
+					return false, nil // keep processing, so that the ACK reaches the pending CON
 				}
+				// A pending CON (a Block2 response or notification) with the
+				// ACK's message ID: the ACK confirms it only if it is processed.
+				acknowledged := false
+				pending := &midElement{
+					handler: func(*responsewriter.ResponseWriter[*Conn], *pool.Message) {
+						acknowledged = true
+					},
+					start:              time.Now(),
+					acknowledgeTimeout: time.Hour,
+				}
+				pending.private.msg = cc.AcquireMessage(context.Background())
+				_, loaded := cc.midHandlerContainer.LoadOrStore(1, pending)
+				require.False(t, loaded)
 				req := pool.NewMessage(context.Background())
 				req.SetType(message.Acknowledgement)
 				req.SetCode(tt.code)
@@ -1118,6 +1131,9 @@ func TestRequestInAcknowledgementProcessedOnlyAsLegacyBlock2Continuation(t *test
 				require.NoError(t, cc.Process(nil, wire))
 				want := legacy && tt.processedLegacy
 				require.Equal(t, want, processed)
+				require.Equal(t, want, acknowledged, "the ACK must confirm the pending CON exactly when it is processed")
+				_, pendingLeft := cc.midHandlerContainer.Load(1)
+				require.Equal(t, !want, pendingLeft)
 				if !want {
 					require.Zero(t, session.writtenCount(), "an ignored ACK must not receive a response")
 				}

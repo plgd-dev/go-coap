@@ -381,6 +381,30 @@ co, err := udp.Dial("localhost:5688",
 )
 ```
 
+## Requests carried by an Acknowledgement
+
+An Acknowledgement must carry a response or be Empty; one that carries a
+request is silently ignored (RFC 7252 §4.2) and does not confirm the
+Confirmable message whose message ID it carries. go-coap v3.9.1 and older (and
+v2) send the next Block2 request inside the Acknowledgement of a Confirmable
+Block2 response or notification, so such a peer cannot receive a multi-block
+Confirmable response or notification from this endpoint: the response is
+retransmitted until it times out. Current go-coap and libcoap send an Empty
+Acknowledgement followed by a separate Confirmable request instead.
+
+To interoperate with such peers, enable `options.WithLegacyACKBlock2Continuation`
+on UDP and DTLS clients and servers:
+
+```go
+server := udp.NewServer(options.WithLegacyACKBlock2Continuation())
+```
+
+An Acknowledgement is then processed as a request, and confirms the
+Confirmable message with its message ID, only if it has the shape these peers
+send: a Block2 option asking for a later block (NUM > 0), no payload and no
+unknown critical option. Any other Acknowledgement that carries a request is
+still ignored.
+
 ## Observe and transfers
 
 Block2 responses without a matching tracked blockwise request are not passed to
