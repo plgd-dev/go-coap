@@ -291,8 +291,11 @@ func (s *Session) respondUnknownCriticalOptions(req *pool.Message, unknownCritic
 // stays open. When it ends after the frame has started, the frame is still
 // completed, so the peer processes the request, and WriteMessage returns nil
 // once the whole frame is written. A frame that cannot complete within the
-// write timeout, or within the frame completion timeout after the request
-// context ended, closes the connection.
+// write timeout, or within the frame completion timeout (5 seconds) after the
+// request context ended, closes the connection. On TLS, a started write cannot
+// be interrupted without closing the connection, so a request whose context
+// ends while its write is blocked by a peer that does not read returns only
+// when one of those bounds ends the write.
 func (s *Session) WriteMessage(req *pool.Message) error {
 	return s.writeMessage(req, s.writeTimeout)
 }

@@ -47,28 +47,27 @@ func TestClientPeerStopsReadingClosesConnection(t *testing.T) {
 	require.NoError(t, err)
 	defer func() { _ = cc.Close() }()
 	payload := bytes.Repeat([]byte{'x'}, 512*1024)
-	finished := make(chan struct{})
-	go func() {
-		defer close(finished)
-		for range 64 {
-			ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
-			_, _ = cc.Post(ctx, "/a", message.TextPlain, bytes.NewReader(payload))
-			cancel()
-			select {
-			case <-cc.Done():
-				return
-			default:
-			}
+	// Post until the connection closes: how many Posts fit in the socket
+	// buffers before the peer's window is full depends on the system.
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		select {
+		case <-cc.Done():
+			return
+		default:
 		}
-	}()
-	select {
-	case <-finished:
-	case <-time.After(30 * time.Second):
-		t.Fatal("a request to a peer that stopped reading did not return")
-	}
-	select {
-	case <-cc.Done():
-	case <-time.After(5 * time.Second):
-		t.Fatal("the connection to a peer that stopped reading was not closed")
+		require.True(t, time.Now().Before(deadline), "the connection to a peer that stopped reading was not closed")
+		posted := make(chan struct{})
+		go func() {
+			defer close(posted)
+			ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+			defer cancel()
+			_, _ = cc.Post(ctx, "/a", message.TextPlain, bytes.NewReader(payload))
+		}()
+		select {
+		case <-posted:
+		case <-time.After(10 * time.Second):
+			t.Fatal("a request to a peer that stopped reading did not return")
+		}
 	}
 }
