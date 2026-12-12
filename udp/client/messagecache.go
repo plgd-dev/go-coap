@@ -29,6 +29,8 @@ const (
 	responseUnknown responseState = iota
 	// responseCached: a response is cached.
 	responseCached
+	// responseCachedEmptyAck: an Empty ACK is cached.
+	responseCachedEmptyAck
 	// responseEvicted: a response was evicted before it expired.
 	responseEvicted
 	// responseEvictedEmptyAck: an Empty ACK was evicted before it expired.
@@ -223,6 +225,9 @@ func (m *messageCache) responseState(key string, now time.Time) responseState {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if entry, ok := m.entries[key]; ok && !isExpired(entry.expires, now) {
+		if entry.emptyAck {
+			return responseCachedEmptyAck
+		}
 		return responseCached
 	}
 	if m.tombstones == nil {

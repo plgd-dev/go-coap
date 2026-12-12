@@ -1912,6 +1912,9 @@ func (cc *Conn) getResponseFromCache(mid int32, resp *pool.Message) (bool, error
 // the request was received, not after it was handled.
 func (cc *Conn) addResponseToCache(reqMessageID int32, resp *pool.Message) error {
 	key := strconv.Itoa(int(reqMessageID))
+	if resp.Code() == codes.Empty && resp.Type() == message.Acknowledgement {
+		cc.acknowledgeIncomingOSCOREResponse(reqMessageID)
+	}
 	if tracker, ok := cc.responseMsgCache.(responseTracker); ok {
 		return tracker.storeReceived(key, resp, cc.pendingReceivedAt(reqMessageID, time.Now()))
 	}
@@ -2906,7 +2909,7 @@ func (cc *Conn) admitDuplicate(req *pool.Message, pending bool) bool {
 		state = responseCached
 	}
 	if state != responseUnknown {
-		markDuplicate(req, state == responseEvictedEmptyAck)
+		markDuplicate(req, state == responseCachedEmptyAck || state == responseEvictedEmptyAck)
 		return true
 	}
 	return !pending
@@ -3067,19 +3070,28 @@ func (cc *Conn) processIncomingOSCOREResponseRetransmission(req *pool.Message, d
 		return false, nil
 	}
 	if cached.digest != digest {
-		ackErr := cc.retransmitCachedOSCOREAcknowledgment(req)
+		ackErr := cc.retransmitCachedOSCOREAcknowledgment(req, cached.acknowledged)
 		protocolErr := fmt.Errorf("%w: Message ID reused for different protected response", oscore.ErrInvalidOSCOREMessage)
 		return true, errors.Join(protocolErr, ackErr)
 	}
-	return true, cc.retransmitCachedOSCOREAcknowledgment(req)
+	return true, cc.retransmitCachedOSCOREAcknowledgment(req, cached.acknowledged)
 }
 
-func (cc *Conn) retransmitCachedOSCOREAcknowledgment(req *pool.Message) error {
+// retransmitCachedOSCOREAcknowledgment sends the Empty ACK to a retransmitted
+// protected response again. It is taken from the response cache, or, if the
+// cache no longer holds it, built anew when acknowledged reports that it was
+// sent: the bounded cache can evict it while the response is still tracked.
+func (cc *Conn) retransmitCachedOSCOREAcknowledgment(req *pool.Message, acknowledged bool) error {
 	resp := cc.AcquireMessage(req.Context())
 	defer cc.ReleaseMessage(resp)
 	ok, err := cc.getResponseFromCache(req.MessageID(), resp)
 	if err != nil {
 		return fmt.Errorf("load cached acknowledgment: %w", err)
+	}
+	if !ok && acknowledged {
+		resp.SetCode(codes.Empty)
+		resp.SetType(message.Acknowledgement)
+		ok = true
 	}
 	if !ok || resp.Code() != codes.Empty || resp.Type() != message.Acknowledgement {
 		return nil
@@ -3104,8 +3116,21 @@ func (cc *Conn) recordIncomingOSCOREResponse(mid int32, datagram []byte) {
 	cc.oscoreResponses[mid] = udpOSCOREResponse{
 		digest:  sha256.Sum256(datagram),
 		expires: time.Now().Add(ExchangeLifetime),
+		// An Empty ACK cached before the response was recorded.
+		acknowledged: cc.responseStateOf(mid, time.Now()) == responseCachedEmptyAck,
 	}
 	cc.oscoreMu.Unlock()
+}
+
+// acknowledgeIncomingOSCOREResponse records that the protected confirmable
+// response mid, if it is tracked, was answered with an Empty ACK.
+func (cc *Conn) acknowledgeIncomingOSCOREResponse(mid int32) {
+	cc.oscoreMu.Lock()
+	defer cc.oscoreMu.Unlock()
+	if response, ok := cc.oscoreResponses[mid]; ok {
+		response.acknowledged = true
+		cc.oscoreResponses[mid] = response
+	}
 }
 
 // isQMulticastRequest reports a request with Q-Block2 sent to a group, which

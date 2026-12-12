@@ -499,6 +499,7 @@ func TestMessageCacheRemembersEvictedEmptyAck(t *testing.T) {
 	ack.SetCode(codes.Empty)
 	ack.SetMessageID(1)
 	require.NoError(t, m.Store("1", ack))
+	require.Equal(t, responseCachedEmptyAck, m.responseState("1", time.Now()))
 	storeResponse(t, m, "2", codes.Content)
 	storeResponse(t, m, "3", codes.Content)
 	require.Equal(t, responseEvictedEmptyAck, m.responseState("1", time.Now()))
@@ -542,4 +543,61 @@ func TestMessageCacheWithoutPendingTrackingAnchorsAtStore(t *testing.T) {
 	before := time.Now()
 	require.NoError(t, cc.addResponseToCache(1, resp))
 	require.False(t, entryExpiration(cache, "1").Before(before.Add(ExchangeLifetime)))
+}
+
+// A confirmable duplicate admitted while its Empty ACK was cached gets an
+// Empty ACK even if the ACK leaves the cache, without a tombstone, before the
+// duplicate is dispatched.
+func TestConnQueuedDuplicateOfCachedEmptyAckAcknowledged(t *testing.T) {
+	handled := make(chan int32, 8)
+	release := make(chan struct{})
+	cfg := DefaultConfig
+	cfg.Errors = func(error) {}
+	cfg.Handler = func(w *responsewriter.ResponseWriter[*Conn], r *pool.Message) {
+		handled <- r.MessageID()
+		if r.MessageID() == 10 {
+			<-release
+		}
+		if r.MessageID() != 1 {
+			assert.NoError(t, w.SetResponse(codes.Changed, message.TextPlain, nil))
+		}
+	}
+	session := newRecordingSession()
+	defer func() { require.NoError(t, session.Close()) }()
+	cc := NewConnWithOpts(session, &cfg)
+	defer func() { require.NoError(t, cc.Close()) }()
+	receive := func() int32 {
+		select {
+		case mid := <-handled:
+			return mid
+		case <-time.After(time.Second):
+			require.FailNow(t, "no message was handled")
+			return 0
+		}
+	}
+	cache, ok := cc.responseMsgCache.(*messageCache)
+	require.True(t, ok)
+
+	require.NoError(t, cc.Process(nil, marshalPOST(t, message.Confirmable, 1)))
+	require.Equal(t, int32(1), receive())
+	waitForNoPendingMessages(t, cc)
+	require.Equal(t, responseCachedEmptyAck, cache.responseState("1", time.Now()))
+
+	require.NoError(t, cc.Process(nil, marshalPOST(t, message.Confirmable, 10)))
+	require.Equal(t, int32(10), receive())
+	require.NoError(t, cc.Process(nil, marshalPOST(t, message.Confirmable, 1)))
+	// The Empty ACK leaves the cache with no tombstone before the duplicate
+	// is dispatched.
+	cache.mu.Lock()
+	cache.remove(cache.entries["1"])
+	cache.mu.Unlock()
+	close(release)
+	require.NoError(t, cc.Process(nil, marshalPOST(t, message.NonConfirmable, 3)))
+	require.Equal(t, int32(3), receive(), "the queued duplicate was processed again")
+	waitForNoPendingMessages(t, cc)
+	require.Equal(t, 4, session.writtenCount())
+	ack := session.writtenAt(2)
+	require.Equal(t, codes.Empty, ack.Code())
+	require.Equal(t, message.Acknowledgement, ack.Type())
+	require.Equal(t, int32(1), ack.MessageID())
 }

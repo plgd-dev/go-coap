@@ -63,6 +63,9 @@ type udpOSCORERequest struct {
 type udpOSCOREResponse struct {
 	digest  [sha256.Size]byte
 	expires time.Time
+	// acknowledged is set once an Empty ACK to the response was cached, so
+	// that a retransmission is acknowledged also after the cache evicted it.
+	acknowledged bool
 }
 
 func udpPoolMessageToOSCOREMessage(msg *pool.Message) (message.Message, error) {
