@@ -690,6 +690,28 @@ func (b *blockedHandlerServer) writeNonConfirmable(t *testing.T, count int) {
 	require.NoError(t, b.clientSide.SetWriteDeadline(time.Time{}))
 }
 
+// waitForReadLoop sends a CoAP ping and waits for its Reset. The session
+// answers a ping on its read loop without queuing it, and it never drops one
+// for a full queue, so once the Reset arrives, every datagram written before
+// the ping has been processed.
+func (b *blockedHandlerServer) waitForReadLoop(t *testing.T) {
+	require.NoError(t, b.clientSide.SetWriteDeadline(time.Now().Add(Timeout)))
+	_, err := b.clientSide.Write([]byte{0x40, 0x00, 0xff, 0xfe})
+	require.NoError(t, err)
+	require.NoError(t, b.clientSide.SetWriteDeadline(time.Time{}))
+	timeout := time.After(Timeout)
+	for {
+		select {
+		case datagram := <-b.received:
+			if bytes.Equal(datagram, []byte{0x70, 0x00, 0xff, 0xfe}) {
+				return
+			}
+		case <-timeout:
+			t.Fatal("no reset for the ping")
+		}
+	}
+}
+
 // TestServerReadsConnectionWhileHandlerIsBusy verifies that a session keeps
 // reading its connection while the handler is slower than the peer, drops
 // datagrams beyond its received message queue and reports the drops.
@@ -699,6 +721,9 @@ func TestServerReadsConnectionWhileHandlerIsBusy(t *testing.T) {
 	b.writeNonConfirmable(t, 1000)
 	// The drops are reported at least once; how often depends on timing.
 	require.True(t, b.is(client.ErrReceivedMessageQueueFull), "dropped datagrams are reported")
+	// Release the handler only once the last request has been queued or
+	// dropped, so that none of them takes a slot the handler frees.
+	b.waitForReadLoop(t)
 	b.release()
 	b.waitForConfirmableHandled(t)
 	// The request being handled when the queue filled up, and the queued ones.
