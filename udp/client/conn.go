@@ -1983,21 +1983,22 @@ type duplicateMark struct {
 }
 
 // duplicateMarkKey marks a duplicate: the context of the request carries,
-// under this key, a duplicateMarkValue with the context it had before.
-// ProcessReceivedMessage takes the mark off before the processor runs, so no
-// context that a processor sees or derives carries it.
+// under this key, a duplicateMarkValue that gives back the context the
+// request had before. ProcessReceivedMessage takes the mark off before the
+// processor runs, so no context that a processor sees or derives carries it.
 type duplicateMarkKey struct{}
 
 type duplicateMarkValue struct {
-	ctx  context.Context
 	mark duplicateMark
+	// unmarked returns the context the request had before it was marked.
+	unmarked func() context.Context
 }
 
 func markDuplicate(req *pool.Message, emptyAck bool) {
 	ctx := req.Context()
 	req.SetContext(context.WithValue(ctx, duplicateMarkKey{}, duplicateMarkValue{
-		ctx:  ctx,
-		mark: duplicateMark{duplicate: true, emptyAck: emptyAck},
+		mark:     duplicateMark{duplicate: true, emptyAck: emptyAck},
+		unmarked: func() context.Context { return ctx },
 	}))
 }
 
@@ -2008,7 +2009,7 @@ func takeDuplicateMark(req *pool.Message) (duplicateMark, bool) {
 	if !ok {
 		return duplicateMark{}, false
 	}
-	req.SetContext(value.ctx)
+	req.SetContext(value.unmarked())
 	return value.mark, true
 }
 
