@@ -314,6 +314,14 @@ func TestAsyncPingUsesStoredOriginalDestinationIP(t *testing.T) {
 	require.Equal(t, message.Confirmable, written.Type())
 }
 
+// tooManyOptionsDatagram returns a confirmable GET with message ID 0x1111 and
+// one more empty If-Match option than the decoder stores.
+func tooManyOptionsDatagram() []byte {
+	datagram := make([]byte, 5+message.MaxDecodedOptions)
+	copy(datagram, []byte{0x40, 0x01, 0x11, 0x11, byte(message.IfMatch) << 4})
+	return datagram
+}
+
 func TestProcessReturnsMalformedMessageErrorForDecodeFailures(t *testing.T) {
 	tests := []struct {
 		name      string
@@ -330,6 +338,7 @@ func TestProcessReturnsMalformedMessageErrorForDecodeFailures(t *testing.T) {
 		{name: "option extended delta truncated", datagram: []byte{0x40, 0x01, 0x11, 0x11, 0xD0}, wantErr: message.ErrOptionTruncated, hasHeader: true},
 		{name: "option unexpected extend marker", datagram: []byte{0x40, 0x01, 0x11, 0x11, 0xF0}, wantErr: message.ErrOptionUnexpectedExtendMarker, hasHeader: true},
 		{name: "option id overflow", datagram: []byte{0x40, 0x01, 0x11, 0x11, 0xE0, 0xFF, 0xFF}, wantErr: message.ErrOptionNotFound, hasHeader: true},
+		{name: "too many options", datagram: tooManyOptionsDatagram(), wantErr: message.ErrTooManyOptions, hasHeader: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

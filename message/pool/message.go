@@ -45,11 +45,15 @@ type Message struct {
 	bufferMarshal   []byte
 }
 
-const valueBufferSize = 256
+const (
+	valueBufferSize = 256
+
+	defaultOptionsCapacity = 16
+)
 
 func NewMessage(ctx context.Context) *Message {
 	valueBuffer := make([]byte, valueBufferSize)
-	options := make(message.Options, 0, 16)
+	options := make(message.Options, 0, defaultOptionsCapacity)
 	return &Message{
 		ctx: ctx,
 		msg: message.Message{
@@ -622,16 +626,26 @@ func (r *Message) MarshalWithEncoder(encoder Encoder) ([]byte, error) {
 func (r *Message) decode(decoder Decoder) (int, error) {
 	var n int
 	var err error
+	// Decoders may append to the options (the TCP coder does), so options
+	// from an earlier decode must not carry into this message. Keep the
+	// capacity for reuse.
+	r.msg.Options = r.msg.Options[:0]
 	for {
 		n, err = decoder.Decode(r.bufferUnmarshal, &r.msg)
 		if errors.Is(err, message.ErrOptionsTooSmall) {
-			// increase buffer size and try again
-			capacity := cap(r.msg.Options) * 2
-			if capacity == 0 {
-				capacity = 1
+			// The decoder needs room for more options than the buffer can hold.
+			size := cap(r.msg.Options)
+			if size >= message.MaxDecodedOptions {
+				return -1, message.ErrTooManyOptions
 			}
-			r.msg.Options = make(message.Options, 0, capacity)
+			// increase buffer size and try again
+			size = min(max(size*2, defaultOptionsCapacity), message.MaxDecodedOptions)
+			r.msg.Options = make(message.Options, 0, size)
 			continue
+		}
+		if err == nil && len(r.msg.Options) > message.MaxDecodedOptions {
+			// the options buffer may already be larger than the limit (e.g. set by SetMessage)
+			return -1, message.ErrTooManyOptions
 		}
 		return n, err
 	}

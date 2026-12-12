@@ -83,6 +83,13 @@ Deployments that serve more than 4,096 clients at once must raise the limit.
 A connection keeps its slot until it closes, so an inactivity monitor or
 keepalive whose callback does not close the connection keeps it counted.
 
+## Incoming option limit
+
+DTLS uses the same incoming option limit as UDP: at most 1,024 stored options
+per message. A confirmable message over the limit gets a Reset and a
+non-confirmable one is dropped. See the
+[UDP guide](../udp/udp.md#incoming-option-limit).
+
 ## Write deadlines
 
 Server writes use a five-second timeout by default, configurable with

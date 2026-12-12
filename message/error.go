@@ -11,8 +11,11 @@ var (
 	ErrOptionTruncated              = errors.New("option truncated")
 	ErrOptionUnexpectedExtendMarker = errors.New("option unexpected extend marker")
 	ErrOptionsTooSmall              = errors.New("too small options buffer")
-	ErrInvalidEncoding              = errors.New("invalid encoding")
-	ErrOptionNotFound               = errors.New("option not found")
-	ErrOptionDuplicate              = errors.New("duplicated option")
-	ErrPayloadMarkerWithoutPayload  = errors.New("payload marker followed by zero-length payload")
+	// ErrTooManyOptions is returned when a decoded message would store more than
+	// MaxDecodedOptions options. See MaxDecodedOptions.
+	ErrTooManyOptions              = errors.New("too many options")
+	ErrInvalidEncoding             = errors.New("invalid encoding")
+	ErrOptionNotFound              = errors.New("option not found")
+	ErrOptionDuplicate             = errors.New("duplicated option")
+	ErrPayloadMarkerWithoutPayload = errors.New("payload marker followed by zero-length payload")
 )
