@@ -375,7 +375,10 @@ func (m *midElement) notAcknowledged(now time.Time, maxRetransmit uint32) bool {
 }
 
 // retransmissionsExhausted reports whether the message got no ACK within the
-// timeout of its last retransmission (RFC 7252 Section 4.2).
+// timeout of its last retransmission (RFC 7252 Section 4.2). The timeout
+// counts from the end of the write of that transmission, so a first
+// transmission still being written, the last one when maxRetransmit is 0, has
+// not timed out yet.
 func (m *midElement) retransmissionsExhausted(now time.Time, maxRetransmit uint32) bool {
 	m.retransmitMu.Lock()
 	defer m.retransmitMu.Unlock()
@@ -383,7 +386,7 @@ func (m *midElement) retransmissionsExhausted(now time.Time, maxRetransmit uint3
 	if retransmit > maxRetransmit {
 		return true
 	}
-	return retransmit == maxRetransmit &&
+	return retransmit == maxRetransmit && !m.retransmitting &&
 		now.After(m.start.Add(retransmissionDelay(m.acknowledgeTimeout, retransmit)))
 }
 

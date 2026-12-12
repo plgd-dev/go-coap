@@ -1109,3 +1109,19 @@ func TestWaitForAcknowledgeTellsNotAcknowledgedBeforeDeadline(t *testing.T) {
 		})
 	}
 }
+
+// With MAX_RETRANSMIT 0 the first transmission is the last one: its ACK
+// timeout counts from the end of its write, so a write that takes longer than
+// the timeout does not end the exchange as not acknowledged.
+func TestMidElementFirstWriteInProgressIsNotExhausted(t *testing.T) {
+	start := time.Now()
+	m := &midElement{start: start, acknowledgeTimeout: 100 * time.Millisecond, retransmitting: true}
+	later := start.Add(time.Second)
+	require.False(t, m.IsExpired(later, 0), "the first transmission is still being written")
+	require.False(t, m.notAcknowledged(later, 0))
+
+	m.firstTransmissionWritten(later)
+	require.False(t, m.IsExpired(later.Add(100*time.Millisecond), 0), "the ACK timeout counts from the end of the write")
+	require.True(t, m.IsExpired(later.Add(101*time.Millisecond), 0))
+	require.True(t, m.notAcknowledged(later.Add(101*time.Millisecond), 0))
+}
