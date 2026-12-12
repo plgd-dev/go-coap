@@ -8,6 +8,7 @@ import (
 	"os"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -151,6 +152,7 @@ func TestResponseWriteErrorClosesConnectionOnlyIfNotTransient(t *testing.T) {
 		keepsConn bool
 	}{
 		{name: "transient", writeErr: os.NewSyscallError("sendmsg", errTransientSend), keepsConn: errTransientSendIsTransient},
+		{name: "peer-unreachable", writeErr: os.NewSyscallError("sendmsg", errPeerUnreachable), keepsConn: true},
 		{name: "permanent", writeErr: writeFailed, keepsConn: false},
 	} {
 		for _, respond := range []bool{true, false} {
@@ -232,72 +234,76 @@ func TestConfirmableTransientSendErrorIsRetransmitted(t *testing.T) {
 	if !errTransientSendIsTransient {
 		t.Skip("platform has no transient send errno")
 	}
-	for _, tc := range []struct {
-		name  string
-		write func(cc *Conn, req *pool.Message) error
-	}{
-		{name: "awaiting-ack", write: (*Conn).writeMessage},
-		{name: "pending-response", write: func(cc *Conn, req *pool.Message) error {
-			return cc.writeMessageAsync(req)
-		}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			session := newRecordingSession()
-			defer func() { require.NoError(t, session.Close()) }()
-			var errsMu sync.Mutex
-			var errs []error
-			cfg := DefaultConfig
-			cfg.Errors = func(err error) {
-				errsMu.Lock()
-				errs = append(errs, err)
-				errsMu.Unlock()
+	for _, errno := range lostDatagramErrnos() {
+		t.Run(errno.Error(), func(t *testing.T) {
+			for _, tc := range []struct {
+				name  string
+				write func(cc *Conn, req *pool.Message) error
+			}{
+				{name: "awaiting-ack", write: (*Conn).writeMessage},
+				{name: "pending-response", write: func(cc *Conn, req *pool.Message) error {
+					return cc.writeMessageAsync(req)
+				}},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					session := newRecordingSession()
+					defer func() { require.NoError(t, session.Close()) }()
+					var errsMu sync.Mutex
+					var errs []error
+					cfg := DefaultConfig
+					cfg.Errors = func(err error) {
+						errsMu.Lock()
+						errs = append(errs, err)
+						errsMu.Unlock()
+					}
+					cc := NewConnWithOpts(session, &cfg)
+					writeErr := os.NewSyscallError("sendmsg", errno)
+					failNextWrite(session, writeErr)
+
+					const mid = int32(0x1234)
+					req := cc.AcquireMessage(context.Background())
+					defer cc.ReleaseMessage(req)
+					req.SetType(message.Confirmable)
+					req.SetCode(codes.GET)
+					req.SetMessageID(mid)
+					req.SetToken([]byte("token"))
+					require.NoError(t, req.SetPath("/a"))
+					written := make(chan error, 1)
+					go func() { written <- tc.write(cc, req) }()
+
+					require.Eventually(t, func() bool {
+						errsMu.Lock()
+						defer errsMu.Unlock()
+						return len(errs) == 1
+					}, time.Second, time.Millisecond)
+					require.Zero(t, session.writtenCount())
+					require.NoError(t, session.Context().Err())
+
+					cc.CheckExpirations(time.Now().Add(time.Minute))
+					require.Equal(t, 1, session.writtenCount(), "the message must be retransmitted")
+					require.Equal(t, mid, session.lastWritten().MessageID())
+					require.Equal(t, message.Confirmable, session.lastWritten().Type())
+
+					ack := cc.AcquireMessage(context.Background())
+					defer cc.ReleaseMessage(ack)
+					ack.SetType(message.Acknowledgement)
+					ack.SetCode(codes.Empty)
+					ack.SetMessageID(mid)
+					datagram, err := ack.MarshalWithEncoder(coder.DefaultCoder)
+					require.NoError(t, err)
+					require.NoError(t, cc.Process(nil, datagram))
+					select {
+					case err := <-written:
+						require.NoError(t, err)
+					case <-time.After(time.Second):
+						require.FailNow(t, "the write did not complete on the ACK")
+					}
+					errsMu.Lock()
+					defer errsMu.Unlock()
+					require.Len(t, errs, 1)
+					require.ErrorIs(t, errs[0], writeErr)
+				})
 			}
-			cc := NewConnWithOpts(session, &cfg)
-			writeErr := os.NewSyscallError("sendmsg", errTransientSend)
-			failNextWrite(session, writeErr)
-
-			const mid = int32(0x1234)
-			req := cc.AcquireMessage(context.Background())
-			defer cc.ReleaseMessage(req)
-			req.SetType(message.Confirmable)
-			req.SetCode(codes.GET)
-			req.SetMessageID(mid)
-			req.SetToken([]byte("token"))
-			require.NoError(t, req.SetPath("/a"))
-			written := make(chan error, 1)
-			go func() { written <- tc.write(cc, req) }()
-
-			require.Eventually(t, func() bool {
-				errsMu.Lock()
-				defer errsMu.Unlock()
-				return len(errs) == 1
-			}, time.Second, time.Millisecond)
-			require.Zero(t, session.writtenCount())
-			require.NoError(t, session.Context().Err())
-
-			cc.CheckExpirations(time.Now().Add(time.Minute))
-			require.Equal(t, 1, session.writtenCount(), "the message must be retransmitted")
-			require.Equal(t, mid, session.lastWritten().MessageID())
-			require.Equal(t, message.Confirmable, session.lastWritten().Type())
-
-			ack := cc.AcquireMessage(context.Background())
-			defer cc.ReleaseMessage(ack)
-			ack.SetType(message.Acknowledgement)
-			ack.SetCode(codes.Empty)
-			ack.SetMessageID(mid)
-			datagram, err := ack.MarshalWithEncoder(coder.DefaultCoder)
-			require.NoError(t, err)
-			require.NoError(t, cc.Process(nil, datagram))
-			select {
-			case err := <-written:
-				require.NoError(t, err)
-			case <-time.After(time.Second):
-				require.FailNow(t, "the write did not complete on the ACK")
-			}
-			errsMu.Lock()
-			defer errsMu.Unlock()
-			require.Len(t, errs, 1)
-			require.ErrorIs(t, errs[0], writeErr)
 		})
 	}
 }
@@ -368,6 +374,12 @@ func TestResponseToNonConfirmableRequestIsNotRetransmitted(t *testing.T) {
 	}
 }
 
+// lostDatagramErrnos returns the write errors handled as a lost datagram: a
+// transient send error and a peer-unreachable error the retry did not clear.
+func lostDatagramErrnos() []syscall.Errno {
+	return []syscall.Errno{errTransientSend, errPeerUnreachable}
+}
+
 func midHandlerCount(cc *Conn) int {
 	n := 0
 	cc.midHandlerContainer.Range(func(int32, *midElement) bool {
@@ -436,72 +448,76 @@ func TestTransientRetransmissionErrorBacksOff(t *testing.T) {
 	if !errTransientSendIsTransient {
 		t.Skip("platform has no transient send errno")
 	}
-	session := newRecordingSession()
-	defer func() { require.NoError(t, session.Close()) }()
-	var errsMu sync.Mutex
-	var errs []error
-	cfg := DefaultConfig
-	cfg.Errors = func(err error) {
-		errsMu.Lock()
-		errs = append(errs, err)
-		errsMu.Unlock()
-	}
-	cc := NewConnWithOpts(session, &cfg)
-	writeErr := os.NewSyscallError("sendmsg", errTransientSend)
-	const failedAttempts = 3
-	var attempts atomic.Int32
-	session.mu.Lock()
-	session.writeErr = writeErr
-	session.writeErrorHook = func() {
-		if attempts.Add(1) == failedAttempts {
-			session.setWriteError(nil)
-		}
-	}
-	session.mu.Unlock()
+	for _, errno := range lostDatagramErrnos() {
+		t.Run(errno.Error(), func(t *testing.T) {
+			session := newRecordingSession()
+			defer func() { require.NoError(t, session.Close()) }()
+			var errsMu sync.Mutex
+			var errs []error
+			cfg := DefaultConfig
+			cfg.Errors = func(err error) {
+				errsMu.Lock()
+				errs = append(errs, err)
+				errsMu.Unlock()
+			}
+			cc := NewConnWithOpts(session, &cfg)
+			writeErr := os.NewSyscallError("sendmsg", errno)
+			const failedAttempts = 3
+			var attempts atomic.Int32
+			session.mu.Lock()
+			session.writeErr = writeErr
+			session.writeErrorHook = func() {
+				if attempts.Add(1) == failedAttempts {
+					session.setWriteError(nil)
+				}
+			}
+			session.mu.Unlock()
 
-	const mid = int32(0x1236)
-	req := cc.AcquireMessage(context.Background())
-	defer cc.ReleaseMessage(req)
-	req.SetType(message.Confirmable)
-	req.SetCode(codes.GET)
-	req.SetMessageID(mid)
-	req.SetToken([]byte("token"))
-	require.NoError(t, req.SetPath("/a"))
-	start := time.Now()
-	require.NoError(t, cc.writeMessageAsync(req))
-	require.Equal(t, int32(1), attempts.Load())
+			const mid = int32(0x1236)
+			req := cc.AcquireMessage(context.Background())
+			defer cc.ReleaseMessage(req)
+			req.SetType(message.Confirmable)
+			req.SetCode(codes.GET)
+			req.SetMessageID(mid)
+			req.SetToken([]byte("token"))
+			require.NoError(t, req.SetPath("/a"))
+			start := time.Now()
+			require.NoError(t, cc.writeMessageAsync(req))
+			require.Equal(t, int32(1), attempts.Load())
 
-	// ACK_TIMEOUT is between 2 s and 3 s, and each transmission restarts the
-	// doubled timeout at the time of the check that sent it. The first
-	// retransmission is due within [2 s, 3 s] of start and is sent by the
-	// check at 3.5 s; the second is due within [4 s, 6 s] of that check,
-	// [7.5 s, 9.5 s] of start, and is sent by the check at 9.6 s; the third is
-	// due within [8 s, 12 s] of that check, [17.6 s, 21.6 s] of start.
-	for _, step := range []struct {
-		after    time.Duration
-		attempts int32
-		written  int
-	}{
-		{after: 1900 * time.Millisecond, attempts: 1},
-		{after: 3500 * time.Millisecond, attempts: 2},
-		{after: 3500 * time.Millisecond, attempts: 2},
-		{after: 7400 * time.Millisecond, attempts: 2},
-		{after: 9600 * time.Millisecond, attempts: 3},
-		{after: 17500 * time.Millisecond, attempts: 3},
-		{after: 21700 * time.Millisecond, attempts: 3, written: 1},
-	} {
-		cc.CheckExpirations(start.Add(step.after))
-		require.Equal(t, step.attempts, attempts.Load(), "failed attempts at %v", step.after)
-		require.Equal(t, step.written, session.writtenCount(), "transmissions at %v", step.after)
-		_, ok := cc.midHandlerContainer.Load(mid)
-		require.True(t, ok, "the exchange must stay at %v", step.after)
-	}
-	require.Equal(t, mid, session.lastWritten().MessageID())
-	errsMu.Lock()
-	defer errsMu.Unlock()
-	require.Len(t, errs, failedAttempts)
-	for _, err := range errs {
-		require.ErrorIs(t, err, writeErr)
+			// ACK_TIMEOUT is between 2 s and 3 s, and each transmission restarts the
+			// doubled timeout at the time of the check that sent it. The first
+			// retransmission is due within [2 s, 3 s] of start and is sent by the
+			// check at 3.5 s; the second is due within [4 s, 6 s] of that check,
+			// [7.5 s, 9.5 s] of start, and is sent by the check at 9.6 s; the third is
+			// due within [8 s, 12 s] of that check, [17.6 s, 21.6 s] of start.
+			for _, step := range []struct {
+				after    time.Duration
+				attempts int32
+				written  int
+			}{
+				{after: 1900 * time.Millisecond, attempts: 1},
+				{after: 3500 * time.Millisecond, attempts: 2},
+				{after: 3500 * time.Millisecond, attempts: 2},
+				{after: 7400 * time.Millisecond, attempts: 2},
+				{after: 9600 * time.Millisecond, attempts: 3},
+				{after: 17500 * time.Millisecond, attempts: 3},
+				{after: 21700 * time.Millisecond, attempts: 3, written: 1},
+			} {
+				cc.CheckExpirations(start.Add(step.after))
+				require.Equal(t, step.attempts, attempts.Load(), "failed attempts at %v", step.after)
+				require.Equal(t, step.written, session.writtenCount(), "transmissions at %v", step.after)
+				_, ok := cc.midHandlerContainer.Load(mid)
+				require.True(t, ok, "the exchange must stay at %v", step.after)
+			}
+			require.Equal(t, mid, session.lastWritten().MessageID())
+			errsMu.Lock()
+			defer errsMu.Unlock()
+			require.Len(t, errs, failedAttempts)
+			for _, err := range errs {
+				require.ErrorIs(t, err, writeErr)
+			}
+		})
 	}
 }
 

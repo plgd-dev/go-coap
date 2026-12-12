@@ -24,6 +24,16 @@ var (
 	ErrMaxConnectionsReached = errors.New("coap: maximum connections reached")
 )
 
+// IsLostDatagramError reports whether a datagram write failed in a way that
+// CoAP over UDP or DTLS handles as a lost datagram (RFC 7252 §4.2): a
+// transient local send error (IsTransientSendError) or a peer-unreachable
+// error that the write retry did not clear (IsPeerUnreachableError). The
+// session stays usable; a confirmable message is retransmitted, and the
+// exchange fails only after MAX_RETRANSMIT, as for a loss.
+func IsLostDatagramError(err error) bool {
+	return IsTransientSendError(err) || IsPeerUnreachableError(err)
+}
+
 func IsCancelOrCloseError(err error) bool {
 	if err == nil {
 		return false

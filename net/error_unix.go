@@ -40,11 +40,12 @@ func IsMessageSizeError(err error) bool {
 // ends by its retransmission limit (RFC 7252 §4.2) as for any lost datagram;
 // closing the connection would not free the resource either.
 //
-// Errors that report the path to the peer as gone, such as ENETUNREACH,
-// EHOSTUNREACH, ENETDOWN or EADDRNOTAVAIL after an interface went down or an
-// address changed, are deliberately not included: they are not a local
-// resource shortage, and whether the path returns is not known, so such a
-// write error still closes the connection.
+// Errors that report the path to the peer as unreachable, such as ENETUNREACH
+// or EHOSTUNREACH, are not a local resource shortage and are not included
+// here; IsPeerUnreachableError classifies them, and IsLostDatagramError
+// accepts both. ENETDOWN and EADDRNOTAVAIL, after an interface went down or an
+// address changed, are in neither, so such a write error still closes the
+// connection.
 func IsTransientSendError(err error) bool {
 	return errors.Is(err, syscall.ENOBUFS) ||
 		errors.Is(err, syscall.EAGAIN) ||

@@ -1272,13 +1272,15 @@ func joinCleanup(first, second func()) func() {
 
 // leaveToRetransmission reports whether the failed first transmission of a
 // confirmable message is left to retransmission. A transient local send
-// error is the same as a lost datagram (RFC 7252 §4.2), so the message counts
+// error, or a peer-unreachable error that the write retry did not clear (see
+// coapNet.IsLostDatagramError), is the same as a lost datagram (RFC 7252
+// §4.2), so the message counts
 // as sent: it is sent again after ACK_TIMEOUT, and the exchange fails only
 // after MAX_RETRANSMIT, as for a loss. A retransmission that fails the same
 // way also counts as sent (see retransmitMidHandler), so the back-off is that
 // of a loss throughout. The error is reported to Errors.
 func (cc *Conn) leaveToRetransmission(msg *pool.Message, err error) bool {
-	if !coapNet.IsTransientSendError(err) {
+	if !coapNet.IsLostDatagramError(err) {
 		return false
 	}
 	cc.errors(fmt.Errorf(errFmtWrite(msg), err))
@@ -2384,7 +2386,9 @@ func (cc *Conn) handleRequest(w *responsewriter.ResponseWriter[*Conn], req *pool
 }
 
 // handleResponseWriteError reports a failed response write and closes the
-// connection unless the failure is a transient local send error (e.g. ENOBUFS).
+// connection unless the failure is a transient local send error (e.g. ENOBUFS)
+// or a peer-unreachable error (see coapNet.IsLostDatagramError): an
+// unauthenticated ICMP error must not end the session (RFC 8085 §5.2).
 // Over UDP such a failure is equivalent to a lost datagram (RFC 7252 §4.2),
 // and the loss is recovered as one: a response to a confirmable request is
 // already in the deduplication cache (RFC 7252 §4.5), so the peer's
@@ -2395,7 +2399,7 @@ func (cc *Conn) handleRequest(w *responsewriter.ResponseWriter[*Conn], req *pool
 // instead discard the deduplication cache and any Block1/Block2 transfer
 // state (RFC 7959 §2.5), turning a recoverable loss into a failed transfer.
 func (cc *Conn) handleResponseWriteError(err error) {
-	if !coapNet.IsTransientSendError(err) {
+	if !coapNet.IsLostDatagramError(err) {
 		cc.closeConnection()
 	}
 	cc.errors(fmt.Errorf(errFmtWriteResponse, err))
@@ -3240,7 +3244,7 @@ func (cc *Conn) retransmitMidHandler(clock expirationClock, key int32, maxRetran
 		value.MarkRetransmitted(sentAt)
 		return
 	}
-	if coapNet.IsTransientSendError(err) {
+	if coapNet.IsLostDatagramError(err) {
 		// The datagram is lost as if it had been sent: back off as after a
 		// transmission (RFC 7252 §4.2), so the exchange ends after
 		// MAX_RETRANSMIT with exponential back-off instead of a retry on
