@@ -81,7 +81,9 @@ func newSession(
 		mtu:            mtu,
 		done:           make(chan struct{}),
 		writeTimeout:   writeTimeout,
-		errors:         func(error) {},
+		errors: func(error) {
+			// Reporting is optional: drop errors until SetErrors installs a handler.
+		},
 	}
 	s.ctx.Store(&ctx)
 	return s
@@ -180,7 +182,9 @@ func (s *Session) rejectMalformedConfirmable(malformedErr *client.MalformedMessa
 // example those over the max message size. It must be called before Run.
 func (s *Session) SetErrors(errorsFunc func(error)) {
 	if errorsFunc == nil {
-		errorsFunc = func(error) {}
+		errorsFunc = func(error) {
+			// No handler: dropped datagrams are not reported.
+		}
 	}
 	s.errors = errorsFunc
 }
