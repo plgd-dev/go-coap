@@ -1922,7 +1922,9 @@ func (cc *Conn) addResponseToCache(reqMessageID int32, resp *pool.Message) error
 	if err == nil && emptyAck {
 		// After the store: recordIncomingOSCOREResponse checks the cache under
 		// oscoreMu, so either it sees the Empty ACK or this sees its record.
-		cc.acknowledgeIncomingOSCOREResponse(reqMessageID)
+		// A protected request is recorded on receipt, before its handler runs,
+		// so its record exists whenever its Empty ACK is stored.
+		cc.acknowledgeIncomingOSCOREMessage(reqMessageID)
 	}
 	return err
 }
@@ -3126,17 +3128,17 @@ func (cc *Conn) recordIncomingOSCOREResponse(mid int32, datagram []byte) {
 		// An Empty ACK cached, and maybe already evicted, before the response
 		// was recorded. A custom cache (WithResponseMessageCache) reports
 		// responseUnknown, so there only an Empty ACK cached after the
-		// response was recorded is known (see acknowledgeIncomingOSCOREResponse).
+		// response was recorded is known (see acknowledgeIncomingOSCOREMessage).
 		acknowledged: isEmptyAckState(cc.responseStateOf(mid, time.Now())),
 	}
 	cc.oscoreMu.Unlock()
 }
 
-// acknowledgeIncomingOSCOREResponse records that the protected confirmable
-// response mid, if it is tracked, was answered with an Empty ACK.
-func (cc *Conn) acknowledgeIncomingOSCOREResponse(mid int32) {
+// acknowledgeIncomingOSCOREMessage records that the protected confirmable
+// request or response mid, if it is tracked, was answered with an Empty ACK.
+func (cc *Conn) acknowledgeIncomingOSCOREMessage(mid int32) {
 	if cc.oscoreProcessor == nil {
-		// Without OSCORE no response is recorded.
+		// Without OSCORE no request or response is recorded.
 		return
 	}
 	cc.oscoreMu.Lock()
@@ -3144,6 +3146,10 @@ func (cc *Conn) acknowledgeIncomingOSCOREResponse(mid int32) {
 	if response, ok := cc.oscoreResponses[mid]; ok {
 		response.acknowledged = true
 		cc.oscoreResponses[mid] = response
+	}
+	if request, ok := cc.oscoreRequests[mid]; ok {
+		request.acknowledged = true
+		cc.oscoreRequests[mid] = request
 	}
 }
 

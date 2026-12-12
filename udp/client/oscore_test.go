@@ -1997,7 +1997,7 @@ func TestRetransmitCachedOSCOREResponse(t *testing.T) {
 	retransmittedRequest.SetMessage(outerRequest)
 	localAddress := net.ParseIP("203.0.113.42").To4()
 	retransmittedRequest.SetControlMessage(&coapNet.ControlMessage{Dst: localAddress, IfIndex: 9})
-	require.NoError(t, cc.retransmitOSCOREResponse(retransmittedRequest))
+	require.NoError(t, cc.retransmitOSCOREResponse(retransmittedRequest, false))
 	cc.ReleaseMessage(retransmittedRequest)
 
 	got := session.lastWritten()
@@ -2502,6 +2502,110 @@ func TestProtectedRequestCachesEmptyAcknowledgementForRetransmission(t *testing.
 	require.Equal(t, codes.Empty, retransmittedAck.Code())
 	require.Equal(t, message.Acknowledgement, retransmittedAck.Type())
 	require.Equal(t, int32(mid), retransmittedAck.MessageID())
+	require.EqualValues(t, 1, handlerCalls.Load(), "duplicate protected request must not invoke the handler again")
+}
+
+// TestProtectedRequestAcknowledgedAfterEmptyAckEviction checks that a
+// retransmitted protected CON request, whose handler sent no response, is
+// acknowledged again after the response cache no longer holds its Empty ACK,
+// and that the handler is not invoked again (RFC 7252 §4.5).
+func TestProtectedRequestAcknowledgedAfterEmptyAckEviction(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		opts []Option
+		// evict removes the Empty ACK of the request from the response cache.
+		evict bool
+	}{
+		{name: "bounded-cache-evicts", evict: true},
+		{name: "response-not-kept", opts: []Option{WithResponseMessageCache(discardingResponseCache{})}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			testProtectedRequestAcknowledgedAfterEmptyAckEviction(t, test.opts, test.evict)
+		})
+	}
+}
+
+func testProtectedRequestAcknowledgedAfterEmptyAckEviction(t *testing.T, opts []Option, evict bool) {
+	const mid = 3457
+	masterSecret := []byte("protected empty ACK eviction test secret")
+	clientContext, err := oscore.NewContext(oscore.ContextConfig{
+		UnsafeVolatileSenderSequence: true,
+		AcceptReplayStateLoss:        true,
+		MasterSecret:                 masterSecret,
+		SenderID:                     []byte("client"),
+		RecipientID:                  []byte("server"),
+	})
+	require.NoError(t, err)
+	serverContext, err := oscore.NewContext(oscore.ContextConfig{
+		UnsafeVolatileSenderSequence: true,
+		AcceptReplayStateLoss:        true,
+		MasterSecret:                 masterSecret,
+		SenderID:                     []byte("server"),
+		RecipientID:                  []byte("client"),
+	})
+	require.NoError(t, err)
+	processor, err := oscore.NewProcessor(oscore.ProcessorConfig{
+		Contexts:        []*oscore.Context{serverContext},
+		PlaintextPolicy: oscore.PlaintextDisabled,
+	})
+	require.NoError(t, err)
+
+	var handlerCalls atomic.Int32
+	callbackErrors := make(chan error, 4)
+	session := newRecordingSession()
+	defer session.Close()
+	cfg := DefaultConfig
+	cfg.OSCORE = processor
+	cfg.Errors = func(err error) { callbackErrors <- err }
+	cfg.ResponseMessageCacheMaxEntries = 1
+	cfg.Handler = func(_ *responsewriter.ResponseWriter[*Conn], _ *pool.Message) {
+		handlerCalls.Add(1)
+	}
+	cc := NewConnWithOpts(session, &cfg, opts...)
+	defer cc.Close()
+
+	protectedRequest, _, err := clientContext.ProtectRequest(message.Message{
+		Code:      codes.GET,
+		Token:     message.Token{0x44},
+		Type:      message.Confirmable,
+		MessageID: mid,
+	})
+	require.NoError(t, err)
+	wireRequest := pool.NewMessage(context.Background())
+	wireRequest.SetMessage(protectedRequest)
+	datagram, err := wireRequest.MarshalWithEncoder(coder.DefaultCoder)
+	require.NoError(t, err)
+
+	require.NoError(t, cc.Process(nil, datagram))
+	require.Eventually(t, func() bool { return session.writtenCount() == 1 }, time.Second, time.Millisecond)
+	firstAck := session.lastWritten()
+	require.NotNil(t, firstAck)
+	require.Equal(t, codes.Empty, firstAck.Code())
+	require.Equal(t, message.Acknowledgement, firstAck.Type())
+
+	if evict {
+		// Another response evicts the Empty ACK from the cache of one entry.
+		other := cc.AcquireMessage(context.Background())
+		other.SetCode(codes.Changed)
+		other.SetType(message.Acknowledgement)
+		other.SetMessageID(7)
+		require.NoError(t, cc.addResponseToCache(7, other))
+		cc.ReleaseMessage(other)
+	}
+	hit, err := cc.getResponseFromCache(mid, pool.NewMessage(context.Background()))
+	require.NoError(t, err)
+	require.False(t, hit, "the Empty ACK is still cached")
+
+	require.NoError(t, cc.Process(nil, datagram))
+	require.Eventually(t, func() bool { return session.writtenCount() == 2 }, time.Second, time.Millisecond)
+	assertNoCallbackErrors(t, callbackErrors)
+	retransmittedAck := session.lastWritten()
+	require.NotNil(t, retransmittedAck)
+	require.Equal(t, codes.Empty, retransmittedAck.Code())
+	require.Equal(t, message.Acknowledgement, retransmittedAck.Type())
+	require.Equal(t, int32(mid), retransmittedAck.MessageID())
+	require.Empty(t, retransmittedAck.Token())
+	require.Empty(t, retransmittedAck.Options())
 	require.EqualValues(t, 1, handlerCalls.Load(), "duplicate protected request must not invoke the handler again")
 }
 
