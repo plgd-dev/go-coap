@@ -650,7 +650,11 @@ func TestServerCleanUpConns(t *testing.T) {
 	require.NoError(t, err)
 }
 
-func TestServerHandlersWaitingForRequestLimitDoNotBlockOtherPeers(t *testing.T) {
+// Handlers of a peer that send requests to it, which it never answers, wait
+// for the slot of the parallel request limit. They hand the reader of the
+// peer's connection over, so a later request of the same peer is still
+// answered.
+func TestServerHandlersWaitingForRequestLimitDoNotBlockPeer(t *testing.T) {
 	l, err := coapNet.NewListenUDP("udp", "127.0.0.1:0")
 	require.NoError(t, err)
 	defer func() {
@@ -659,23 +663,26 @@ func TestServerHandlersWaitingForRequestLimitDoNotBlockOtherPeers(t *testing.T) 
 
 	var wg sync.WaitGroup
 	defer wg.Wait()
-	triggerStarted := make(chan struct{}, 32)
+	const numTriggers = 3
+	triggerStarted := make(chan struct{}, numTriggers)
 	s := udp.NewServer(options.WithHandlerFunc(func(w *responsewriter.ResponseWriter[*client.Conn], req *pool.Message) {
 		path, errP := req.Path()
-		require.NoError(t, errP)
-		if path == "/status" {
-			require.NoError(t, w.SetResponse(codes.Content, message.TextPlain, bytes.NewReader([]byte("ok"))))
+		if errP != nil {
 			return
 		}
-		if path != "/trigger" {
-			return
-		}
-		triggerStarted <- struct{}{}
-		ctx, cancel := context.WithTimeout(w.Conn().Context(), 5*time.Second)
-		defer cancel()
-		resp, errG := w.Conn().Get(ctx, "/status")
-		if errG == nil {
-			w.Conn().ReleaseMessage(resp)
+		switch path {
+		case "/status":
+			if errS := w.SetResponse(codes.Content, message.TextPlain, bytes.NewReader([]byte("ok"))); errS != nil {
+				t.Error(errS)
+			}
+		case "/trigger":
+			triggerStarted <- struct{}{}
+			ctx, cancel := context.WithTimeout(w.Conn().Context(), 5*time.Second)
+			defer cancel()
+			resp, errG := w.Conn().Get(ctx, "/status")
+			if errG == nil {
+				w.Conn().ReleaseMessage(resp)
+			}
 		}
 	}))
 	defer s.Stop()
@@ -685,42 +692,50 @@ func TestServerHandlersWaitingForRequestLimitDoNotBlockOtherPeers(t *testing.T) 
 		assert.NoError(t, s.Serve(l))
 	}()
 
-	silentPeer, err := net.Dial("udp", l.LocalAddr().String())
+	peer, err := net.Dial("udp", l.LocalAddr().String())
 	require.NoError(t, err)
 	defer func() {
-		require.NoError(t, silentPeer.Close())
+		require.NoError(t, peer.Close())
 	}()
-	for i := int32(1); i <= 32; i++ {
+	send := func(mid int32, path string) {
 		req := pool.NewMessage(context.Background())
 		req.SetType(message.Confirmable)
 		req.SetCode(codes.GET)
-		req.SetMessageID(i)
-		req.SetToken([]byte{byte(i)})
-		require.NoError(t, req.SetPath("/trigger"))
+		req.SetMessageID(mid)
+		req.SetToken([]byte{byte(mid)})
+		require.NoError(t, req.SetPath(path))
 		data, errM := req.MarshalWithEncoder(coder.DefaultCoder)
 		require.NoError(t, errM)
-		_, err = silentPeer.Write(data)
+		_, err = peer.Write(data)
 		require.NoError(t, err)
 	}
-	select {
-	case <-triggerStarted:
-	case <-time.After(2 * time.Second):
-		t.Fatal("server did not start processing trigger requests")
+	// The first handler holds the slot; the others wait for it.
+	for i := int32(1); i <= numTriggers; i++ {
+		send(i, "/trigger")
+		select {
+		case <-triggerStarted:
+		case <-time.After(2 * time.Second):
+			t.Fatal("server did not start processing a trigger request")
+		}
 	}
-	time.Sleep(50 * time.Millisecond)
+	const statusMID = 0x100
+	send(statusMID, "/status")
 
-	cc, err := udp.Dial(l.LocalAddr().String())
-	require.NoError(t, err)
-	defer func() {
-		require.NoError(t, cc.Close())
-		<-cc.Done()
-	}()
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	resp, err := cc.Get(ctx, "/status")
-	require.NoError(t, err)
-	require.Equal(t, codes.Content, resp.Code())
-	cc.ReleaseMessage(resp)
+	deadline := time.Now().Add(2 * time.Second)
+	buf := make([]byte, 1500)
+	for {
+		require.NoError(t, peer.SetReadDeadline(deadline))
+		n, errR := peer.Read(buf)
+		require.NoError(t, errR, "the request of the peer was not answered")
+		m := pool.NewMessage(context.Background())
+		_, errU := m.UnmarshalWithDecoder(coder.DefaultCoder, buf[:n])
+		require.NoError(t, errU)
+		// skip the requests of the handlers, which the peer never answers
+		if m.Type() == message.Acknowledgement && m.MessageID() == statusMID {
+			require.Equal(t, codes.Content, m.Code())
+			return
+		}
+	}
 }
 
 func TestServerInactiveMonitor(t *testing.T) {

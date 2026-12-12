@@ -212,7 +212,7 @@ func TestConnObserveCallbackSendsRequest(t *testing.T) {
 	const numNotifications = 3
 	s := NewServer(options.WithHandlerFunc(func(w *responsewriter.ResponseWriter[*client.Conn], r *pool.Message) {
 		if _, errO := r.Observe(); errO != nil {
-			require.NoError(t, w.SetResponse(codes.Content, message.TextPlain, bytes.NewReader([]byte("details"))))
+			assert.NoError(t, w.SetResponse(codes.Content, message.TextPlain, bytes.NewReader([]byte("details"))))
 			return
 		}
 		cc := w.Conn()
@@ -225,7 +225,9 @@ func TestConnObserveCallbackSendsRequest(t *testing.T) {
 			n.SetToken(r.Token())
 			errW := cc.WriteMessage(n)
 			cc.ReleaseMessage(n)
-			require.NoError(t, errW)
+			if !assert.NoError(t, errW) {
+				return
+			}
 		}
 	}))
 	defer s.Stop()

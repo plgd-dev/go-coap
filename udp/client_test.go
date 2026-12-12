@@ -913,8 +913,11 @@ func testConnHandlerRequestWaitsForRequestSlot(t *testing.T, separate bool, opts
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	handlerErr := make(chan error, 1)
+	// closed by the handler just before it sends its request
+	handlerWaits := make(chan struct{})
 	var cc *client.Conn
 	cc, err = Dial(peer.LocalAddr().String(), append([]Option{options.WithMux(mux.HandlerFunc(func(w mux.ResponseWriter, _ *mux.Message) {
+		close(handlerWaits)
 		resp, errG := cc.Get(ctx, "/other")
 		if errG == nil {
 			cc.ReleaseMessage(resp)
@@ -951,7 +954,12 @@ func testConnHandlerRequestWaitsForRequestSlot(t *testing.T, separate bool, opts
 	time.Sleep(50 * time.Millisecond)
 	// The handler of /trigger waits for the slot that /slow holds.
 	writePeerMessage(t, peer, addr, message.Confirmable, codes.GET, 0x100, message.Token{0x77}, "/trigger")
-	time.Sleep(100 * time.Millisecond)
+	select {
+	case <-handlerWaits:
+	case <-time.After(2 * time.Second):
+		require.Fail(t, "the handler did not start")
+	}
+	time.Sleep(20 * time.Millisecond)
 	if separate {
 		writePeerMessage(t, peer, addr, message.Confirmable, codes.Content, 0x101, slow.Token(), "")
 	} else {

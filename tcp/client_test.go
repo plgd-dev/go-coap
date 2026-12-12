@@ -1099,6 +1099,8 @@ func TestConnHandlerRequestWaitsForRequestLimit(t *testing.T) {
 	}()
 	var wg sync.WaitGroup
 	defer wg.Wait()
+	// closed by the client's handler just before it sends its request
+	handlerWaits := make(chan struct{})
 
 	s := NewServer(options.WithHandlerFunc(func(w *responsewriter.ResponseWriter[*client.Conn], r *pool.Message) {
 		path, errP := r.Path()
@@ -1116,8 +1118,13 @@ func TestConnHandlerRequestWaitsForRequestLimit(t *testing.T) {
 					cc.ReleaseMessage(resp)
 				}
 			}()
-			// let the client start handling /trigger before /slow completes
-			time.Sleep(200 * time.Millisecond)
+			// answer /slow only once the client's handler waits for the slot
+			select {
+			case <-handlerWaits:
+			case <-time.After(2 * time.Second):
+				t.Error("the client's handler did not start")
+			}
+			time.Sleep(50 * time.Millisecond)
 		}
 		if errS := w.SetResponse(codes.Content, message.TextPlain, bytes.NewReader([]byte(path))); errS != nil {
 			t.Error(errS)
@@ -1135,6 +1142,7 @@ func TestConnHandlerRequestWaitsForRequestLimit(t *testing.T) {
 	triggerErr := make(chan error, 1)
 	var cc *client.Conn
 	cc, err = Dial(l.Addr().String(), options.WithMux(mux.HandlerFunc(func(w mux.ResponseWriter, _ *mux.Message) {
+		close(handlerWaits)
 		resp, errG := cc.Get(ctx, "/other")
 		if errG == nil {
 			cc.ReleaseMessage(resp)
@@ -1162,7 +1170,8 @@ func TestConnHandlerRequestWaitsForRequestLimit(t *testing.T) {
 // Handlers that send a request to a peer that never answers wait for the only
 // slot of the parallel request limit. The reader hands itself over before such
 // a wait only up to a bound, so the handlers of one connection stay bounded
-// however many requests the peer sends.
+// however many requests the peer sends, and they all return once the
+// connection closes.
 func TestConnHandlersWaitingForRequestLimitAreBounded(t *testing.T) {
 	const queueSize = 2
 	const numRequests = 20
@@ -1174,9 +1183,13 @@ func TestConnHandlersWaitingForRequestLimitAreBounded(t *testing.T) {
 	var wg sync.WaitGroup
 	defer wg.Wait()
 
-	var entered atomic.Int32
+	var entered, returned atomic.Int32
+	serverConn := make(chan *client.Conn, 1)
 	s := NewServer(options.WithReceivedMessageQueueSize(queueSize), options.WithHandlerFunc(func(w *responsewriter.ResponseWriter[*client.Conn], _ *pool.Message) {
-		entered.Add(1)
+		if entered.Add(1) == 1 {
+			serverConn <- w.Conn()
+		}
+		defer returned.Add(1)
 		resp, errG := w.Conn().Get(w.Conn().Context(), "/trigger")
 		if errG == nil {
 			w.Conn().ReleaseMessage(resp)
@@ -1217,9 +1230,15 @@ func TestConnHandlersWaitingForRequestLimitAreBounded(t *testing.T) {
 	}
 	requests.Wait()
 	// The first handler holds the slot and hands the reader over after its
-	// request is written; at most queueSize more loops are left waiting, and
-	// one handler waits on the reading loop.
+	// request is written; at most queueSize handlers wait after a hand-off,
+	// and one more waits on the reading loop.
 	got := entered.Load()
 	require.Greater(t, got, int32(2), "handlers waiting for the slot did not hand the reader over")
 	require.LessOrEqual(t, got, int32(queueSize+2))
+
+	// Closing the connection of the waiting handlers lets them all return.
+	require.NoError(t, (<-serverConn).Close())
+	require.Eventually(t, func() bool {
+		return returned.Load() == entered.Load()
+	}, 2*time.Second, 10*time.Millisecond, "handlers still wait after the connection closed")
 }
