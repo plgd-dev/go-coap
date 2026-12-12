@@ -844,14 +844,30 @@ func (c *UDPConn) writeWithCfg(buffer []byte, cfg UDPWriteCfg) error {
 		return ErrConnectionIsClosed
 	}
 	return c.withWriteContext(cfg.Ctx, func() error {
-		n, err := udpConnWriteTo(c, cfg.RemoteAddr, cfg.ControlMessage, buffer)
-		if err != nil {
+		write := func() error {
+			n, err := udpConnWriteTo(c, cfg.RemoteAddr, cfg.ControlMessage, buffer)
+			if err != nil {
+				return err
+			}
+			if n != len(buffer) {
+				return ErrWriteInterrupted
+			}
+			return nil
+		}
+		err := write()
+		if !isRetriableDatagramWriteError(err) {
 			return err
 		}
-		if n != len(buffer) {
-			return ErrWriteInterrupted
+		// A write on a connected socket that has an ICMP error pending fails
+		// with it and sends nothing; the error is cleared (Linux and the BSDs
+		// consume the pending socket error), so the retry sends the datagram
+		// once. Without a pending error, as for a missing route or a datagram
+		// that is too large, the retry fails the same way and nothing was
+		// sent either.
+		if ctxErr := udpWriteContextError(cfg.Ctx); ctxErr != nil {
+			return &requestnotsent.Error{Err: errors.Join(ctxErr, err)}
 		}
-		return nil
+		return write()
 	})
 }
 

@@ -15,6 +15,7 @@ import (
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
 	"github.com/plgd-dev/go-coap/v3/net/blockwise"
+	netclient "github.com/plgd-dev/go-coap/v3/net/client"
 	"github.com/plgd-dev/go-coap/v3/net/responsewriter"
 	"github.com/plgd-dev/go-coap/v3/options/config"
 	"github.com/plgd-dev/go-coap/v3/udp/coder"
@@ -151,6 +152,8 @@ func TestResponseWriteErrorClosesConnectionOnlyIfNotTransient(t *testing.T) {
 		keepsConn bool
 	}{
 		{name: "transient", writeErr: os.NewSyscallError("sendmsg", errTransientSend), keepsConn: errTransientSendIsTransient},
+		{name: "peer-unreachable", writeErr: os.NewSyscallError("sendmsg", errPeerUnreachable), keepsConn: errPeerUnreachableIsLost},
+		{name: "message-size", writeErr: os.NewSyscallError("sendmsg", errMessageSize), keepsConn: errMessageSizeKeepsConn},
 		{name: "permanent", writeErr: writeFailed, keepsConn: false},
 	} {
 		for _, respond := range []bool{true, false} {
@@ -232,72 +235,71 @@ func TestConfirmableTransientSendErrorIsRetransmitted(t *testing.T) {
 	if !errTransientSendIsTransient {
 		t.Skip("platform has no transient send errno")
 	}
-	for _, tc := range []struct {
-		name  string
-		write func(cc *Conn, req *pool.Message) error
-	}{
-		{name: "awaiting-ack", write: (*Conn).writeMessage},
-		{name: "pending-response", write: func(cc *Conn, req *pool.Message) error {
-			return cc.writeMessageAsync(req)
-		}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			session := newRecordingSession()
-			defer func() { require.NoError(t, session.Close()) }()
-			var errsMu sync.Mutex
-			var errs []error
-			cfg := DefaultConfig
-			cfg.Errors = func(err error) {
-				errsMu.Lock()
-				errs = append(errs, err)
-				errsMu.Unlock()
+	for _, errno := range lostDatagramErrnos() {
+		t.Run(errno.Error(), func(t *testing.T) {
+			for _, tc := range confirmableWrites() {
+				t.Run(tc.name, func(t *testing.T) {
+					session := newRecordingSession()
+					defer func() { require.NoError(t, session.Close()) }()
+					var errsMu sync.Mutex
+					var errs []error
+					cfg := DefaultConfig
+					cfg.Errors = func(err error) {
+						errsMu.Lock()
+						errs = append(errs, err)
+						errsMu.Unlock()
+					}
+					cc := NewConnWithOpts(session, &cfg)
+					writeErr := os.NewSyscallError("sendmsg", errno)
+					failNextWrite(session, writeErr)
+
+					const mid = int32(0x1234)
+					req := cc.AcquireMessage(context.Background())
+					defer cc.ReleaseMessage(req)
+					req.SetType(message.Confirmable)
+					req.SetCode(codes.GET)
+					req.SetMessageID(mid)
+					req.SetToken([]byte("token"))
+					require.NoError(t, req.SetPath("/a"))
+					written := make(chan error, 1)
+					go func() { written <- tc.write(cc, req) }()
+
+					require.Eventually(t, func() bool {
+						errsMu.Lock()
+						defer errsMu.Unlock()
+						return len(errs) == 1
+					}, time.Second, time.Millisecond)
+					require.Zero(t, session.writtenCount())
+					require.NoError(t, session.Context().Err())
+					// The error is reported before the first transmission ends;
+					// until then, an expiration check does not retransmit it.
+					waitFirstTransmissionEnded(t, cc, mid)
+
+					cc.CheckExpirations(time.Now().Add(time.Minute))
+					require.Equal(t, 1, session.writtenCount(), "the message must be retransmitted")
+					require.Equal(t, mid, session.lastWritten().MessageID())
+					require.Equal(t, message.Confirmable, session.lastWritten().Type())
+
+					ack := cc.AcquireMessage(context.Background())
+					defer cc.ReleaseMessage(ack)
+					ack.SetType(message.Acknowledgement)
+					ack.SetCode(codes.Empty)
+					ack.SetMessageID(mid)
+					datagram, err := ack.MarshalWithEncoder(coder.DefaultCoder)
+					require.NoError(t, err)
+					require.NoError(t, cc.Process(nil, datagram))
+					select {
+					case err := <-written:
+						require.NoError(t, err)
+					case <-time.After(time.Second):
+						require.FailNow(t, "the write did not complete on the ACK")
+					}
+					errsMu.Lock()
+					defer errsMu.Unlock()
+					require.Len(t, errs, 1)
+					require.ErrorIs(t, errs[0], writeErr)
+				})
 			}
-			cc := NewConnWithOpts(session, &cfg)
-			writeErr := os.NewSyscallError("sendmsg", errTransientSend)
-			failNextWrite(session, writeErr)
-
-			const mid = int32(0x1234)
-			req := cc.AcquireMessage(context.Background())
-			defer cc.ReleaseMessage(req)
-			req.SetType(message.Confirmable)
-			req.SetCode(codes.GET)
-			req.SetMessageID(mid)
-			req.SetToken([]byte("token"))
-			require.NoError(t, req.SetPath("/a"))
-			written := make(chan error, 1)
-			go func() { written <- tc.write(cc, req) }()
-
-			require.Eventually(t, func() bool {
-				errsMu.Lock()
-				defer errsMu.Unlock()
-				return len(errs) == 1
-			}, time.Second, time.Millisecond)
-			require.Zero(t, session.writtenCount())
-			require.NoError(t, session.Context().Err())
-
-			cc.CheckExpirations(time.Now().Add(time.Minute))
-			require.Equal(t, 1, session.writtenCount(), "the message must be retransmitted")
-			require.Equal(t, mid, session.lastWritten().MessageID())
-			require.Equal(t, message.Confirmable, session.lastWritten().Type())
-
-			ack := cc.AcquireMessage(context.Background())
-			defer cc.ReleaseMessage(ack)
-			ack.SetType(message.Acknowledgement)
-			ack.SetCode(codes.Empty)
-			ack.SetMessageID(mid)
-			datagram, err := ack.MarshalWithEncoder(coder.DefaultCoder)
-			require.NoError(t, err)
-			require.NoError(t, cc.Process(nil, datagram))
-			select {
-			case err := <-written:
-				require.NoError(t, err)
-			case <-time.After(time.Second):
-				require.FailNow(t, "the write did not complete on the ACK")
-			}
-			errsMu.Lock()
-			defer errsMu.Unlock()
-			require.Len(t, errs, 1)
-			require.ErrorIs(t, errs[0], writeErr)
 		})
 	}
 }
@@ -368,6 +370,50 @@ func TestResponseToNonConfirmableRequestIsNotRetransmitted(t *testing.T) {
 	}
 }
 
+// waitFirstTransmissionEnded waits until the first transmission of the
+// confirmable message mid has ended, so that an expiration check may
+// retransmit it.
+func waitFirstTransmissionEnded(t *testing.T, cc *Conn, mid int32) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		value, ok := cc.midHandlerContainer.Load(mid)
+		if !ok {
+			return false
+		}
+		value.retransmitMu.Lock()
+		defer value.retransmitMu.Unlock()
+		return !value.retransmitting
+	}, time.Second, time.Millisecond)
+}
+
+// confirmableWrite is a way to write a confirmable message: waiting for its
+// ACK or leaving its response pending.
+type confirmableWrite struct {
+	name  string
+	write func(cc *Conn, req *pool.Message) error
+}
+
+func confirmableWrites() []confirmableWrite {
+	return []confirmableWrite{
+		{name: "awaiting-ack", write: (*Conn).writeMessage},
+		{name: "pending-response", write: (*Conn).writeMessageAsync},
+	}
+}
+
+// lostDatagramErrnos returns the write errors handled as a lost datagram on
+// this platform: a transient send error and a peer-unreachable error the
+// retry did not clear.
+func lostDatagramErrnos() []error {
+	var errs []error
+	if errTransientSendIsTransient {
+		errs = append(errs, errTransientSend)
+	}
+	if errPeerUnreachableIsLost {
+		errs = append(errs, errPeerUnreachable)
+	}
+	return errs
+}
+
 func midHandlerCount(cc *Conn) int {
 	n := 0
 	cc.midHandlerContainer.Range(func(int32, *midElement) bool {
@@ -436,72 +482,76 @@ func TestTransientRetransmissionErrorBacksOff(t *testing.T) {
 	if !errTransientSendIsTransient {
 		t.Skip("platform has no transient send errno")
 	}
-	session := newRecordingSession()
-	defer func() { require.NoError(t, session.Close()) }()
-	var errsMu sync.Mutex
-	var errs []error
-	cfg := DefaultConfig
-	cfg.Errors = func(err error) {
-		errsMu.Lock()
-		errs = append(errs, err)
-		errsMu.Unlock()
-	}
-	cc := NewConnWithOpts(session, &cfg)
-	writeErr := os.NewSyscallError("sendmsg", errTransientSend)
-	const failedAttempts = 3
-	var attempts atomic.Int32
-	session.mu.Lock()
-	session.writeErr = writeErr
-	session.writeErrorHook = func() {
-		if attempts.Add(1) == failedAttempts {
-			session.setWriteError(nil)
-		}
-	}
-	session.mu.Unlock()
+	for _, errno := range lostDatagramErrnos() {
+		t.Run(errno.Error(), func(t *testing.T) {
+			session := newRecordingSession()
+			defer func() { require.NoError(t, session.Close()) }()
+			var errsMu sync.Mutex
+			var errs []error
+			cfg := DefaultConfig
+			cfg.Errors = func(err error) {
+				errsMu.Lock()
+				errs = append(errs, err)
+				errsMu.Unlock()
+			}
+			cc := NewConnWithOpts(session, &cfg)
+			writeErr := os.NewSyscallError("sendmsg", errno)
+			const failedAttempts = 3
+			var attempts atomic.Int32
+			session.mu.Lock()
+			session.writeErr = writeErr
+			session.writeErrorHook = func() {
+				if attempts.Add(1) == failedAttempts {
+					session.setWriteError(nil)
+				}
+			}
+			session.mu.Unlock()
 
-	const mid = int32(0x1236)
-	req := cc.AcquireMessage(context.Background())
-	defer cc.ReleaseMessage(req)
-	req.SetType(message.Confirmable)
-	req.SetCode(codes.GET)
-	req.SetMessageID(mid)
-	req.SetToken([]byte("token"))
-	require.NoError(t, req.SetPath("/a"))
-	start := time.Now()
-	require.NoError(t, cc.writeMessageAsync(req))
-	require.Equal(t, int32(1), attempts.Load())
+			const mid = int32(0x1236)
+			req := cc.AcquireMessage(context.Background())
+			defer cc.ReleaseMessage(req)
+			req.SetType(message.Confirmable)
+			req.SetCode(codes.GET)
+			req.SetMessageID(mid)
+			req.SetToken([]byte("token"))
+			require.NoError(t, req.SetPath("/a"))
+			start := time.Now()
+			require.NoError(t, cc.writeMessageAsync(req))
+			require.Equal(t, int32(1), attempts.Load())
 
-	// ACK_TIMEOUT is between 2 s and 3 s, and each transmission restarts the
-	// doubled timeout at the time of the check that sent it. The first
-	// retransmission is due within [2 s, 3 s] of start and is sent by the
-	// check at 3.5 s; the second is due within [4 s, 6 s] of that check,
-	// [7.5 s, 9.5 s] of start, and is sent by the check at 9.6 s; the third is
-	// due within [8 s, 12 s] of that check, [17.6 s, 21.6 s] of start.
-	for _, step := range []struct {
-		after    time.Duration
-		attempts int32
-		written  int
-	}{
-		{after: 1900 * time.Millisecond, attempts: 1},
-		{after: 3500 * time.Millisecond, attempts: 2},
-		{after: 3500 * time.Millisecond, attempts: 2},
-		{after: 7400 * time.Millisecond, attempts: 2},
-		{after: 9600 * time.Millisecond, attempts: 3},
-		{after: 17500 * time.Millisecond, attempts: 3},
-		{after: 21700 * time.Millisecond, attempts: 3, written: 1},
-	} {
-		cc.CheckExpirations(start.Add(step.after))
-		require.Equal(t, step.attempts, attempts.Load(), "failed attempts at %v", step.after)
-		require.Equal(t, step.written, session.writtenCount(), "transmissions at %v", step.after)
-		_, ok := cc.midHandlerContainer.Load(mid)
-		require.True(t, ok, "the exchange must stay at %v", step.after)
-	}
-	require.Equal(t, mid, session.lastWritten().MessageID())
-	errsMu.Lock()
-	defer errsMu.Unlock()
-	require.Len(t, errs, failedAttempts)
-	for _, err := range errs {
-		require.ErrorIs(t, err, writeErr)
+			// ACK_TIMEOUT is between 2 s and 3 s, and each transmission restarts the
+			// doubled timeout at the time of the check that sent it. The first
+			// retransmission is due within [2 s, 3 s] of start and is sent by the
+			// check at 3.5 s; the second is due within [4 s, 6 s] of that check,
+			// [7.5 s, 9.5 s] of start, and is sent by the check at 9.6 s; the third is
+			// due within [8 s, 12 s] of that check, [17.6 s, 21.6 s] of start.
+			for _, step := range []struct {
+				after    time.Duration
+				attempts int32
+				written  int
+			}{
+				{after: 1900 * time.Millisecond, attempts: 1},
+				{after: 3500 * time.Millisecond, attempts: 2},
+				{after: 3500 * time.Millisecond, attempts: 2},
+				{after: 7400 * time.Millisecond, attempts: 2},
+				{after: 9600 * time.Millisecond, attempts: 3},
+				{after: 17500 * time.Millisecond, attempts: 3},
+				{after: 21700 * time.Millisecond, attempts: 3, written: 1},
+			} {
+				cc.CheckExpirations(start.Add(step.after))
+				require.Equal(t, step.attempts, attempts.Load(), "failed attempts at %v", step.after)
+				require.Equal(t, step.written, session.writtenCount(), "transmissions at %v", step.after)
+				_, ok := cc.midHandlerContainer.Load(mid)
+				require.True(t, ok, "the exchange must stay at %v", step.after)
+			}
+			require.Equal(t, mid, session.lastWritten().MessageID())
+			errsMu.Lock()
+			defer errsMu.Unlock()
+			require.Len(t, errs, failedAttempts)
+			for _, err := range errs {
+				require.ErrorIs(t, err, writeErr)
+			}
+		})
 	}
 }
 
@@ -682,5 +732,48 @@ func TestFirstAckTimeoutCountsFromFirstWriteEnd(t *testing.T) {
 			cc.CheckExpirations(start.Add(2700 * time.Millisecond))
 			require.Equal(t, int32(2), attempts.Load())
 		})
+	}
+}
+
+// TestConfirmableNotSentWriteIsNotRetransmitted checks that a confirmable
+// message whose write was not sent because its context ended fails at once
+// as not sent, even when the error of a failed peer-unreachable or transient
+// attempt is joined to it: it is not left to retransmission as a lost
+// datagram would be.
+func TestConfirmableNotSentWriteIsNotRetransmitted(t *testing.T) {
+	for _, attemptErr := range []error{errPeerUnreachable, errTransientSend} {
+		for _, tc := range confirmableWrites() {
+			t.Run(attemptErr.Error()+"/"+tc.name, func(t *testing.T) {
+				session := newRecordingSession()
+				defer func() { require.NoError(t, session.Close()) }()
+				cfg := DefaultConfig
+				cfg.Errors = func(error) {}
+				cc := NewConnWithOpts(session, &cfg)
+				writeErr := &netclient.RequestNotSentError{Err: errors.Join(context.Canceled, os.NewSyscallError("sendmsg", attemptErr))}
+				failNextWrite(session, writeErr)
+
+				const mid = int32(0x1240)
+				req := cc.AcquireMessage(context.Background())
+				defer cc.ReleaseMessage(req)
+				req.SetType(message.Confirmable)
+				req.SetCode(codes.GET)
+				req.SetMessageID(mid)
+				req.SetToken([]byte("token"))
+				require.NoError(t, req.SetPath("/a"))
+				written := make(chan error, 1)
+				go func() { written <- tc.write(cc, req) }()
+				select {
+				case err := <-written:
+					var notSent *netclient.RequestNotSentError
+					require.ErrorAs(t, err, &notSent)
+				case <-time.After(time.Second):
+					require.FailNow(t, "the write did not fail at once")
+				}
+				_, ok := cc.midHandlerContainer.Load(mid)
+				require.False(t, ok, "a message that was not sent must not stay queued for retransmission")
+				cc.CheckExpirations(time.Now().Add(time.Minute))
+				require.Zero(t, session.writtenCount())
+			})
+		}
 	}
 }

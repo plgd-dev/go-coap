@@ -259,8 +259,14 @@ func shouldCloseDTLSWrite(err error, _ int, started bool) bool {
 
 func shouldCloseDTLSClientWrite(err error, _ int, started bool) bool {
 	// A transient local send error drops the record, which DTLS tolerates as a
-	// lost record (RFC 6347 §4.1.2), so it does not end the association.
-	if err == nil || !started || errors.Is(err, context.Canceled) || isWriteTimeout(err) || IsMessageSizeError(err) || IsTransientSendError(err) {
+	// lost record (RFC 6347 §4.1.2), so it does not end the association. Nor
+	// does a peer-unreachable error that the retry did not clear: it reports
+	// an ICMP/ICMPv6 error, which is not authenticated (RFC 8085 §5.2), or a
+	// missing route, which closing the association would not bring back.
+	// Either says nothing about the DTLS state, and the retransmission limits
+	// of CoAP (RFC 7252 §4.2) decide whether the peer is gone.
+	if err == nil || !started || errors.Is(err, context.Canceled) || isWriteTimeout(err) || IsMessageSizeError(err) ||
+		IsTransientSendError(err) || IsPeerUnreachableError(err) {
 		return false
 	}
 	var temporaryErr interface{ Temporary() bool }
@@ -275,11 +281,33 @@ func (c *Conn) writeDatagramWithContext(ctx context.Context, data []byte, should
 	var written int
 	var started bool
 	var transportErr error
+	var notSent bool
 	err := c.withWriteContext(ctx, func() error {
+		written, started, transportErr = c.writeAll(ctx, data)
+		if !isRetriableDatagramWriteError(transportErr) {
+			return transportErr
+		}
+		// A datagram write that fails with a pending ICMP error (see
+		// isRetriableDatagramWriteError) sends nothing,
+		// even when the DTLS layer reports the payload length as written, and
+		// consumes the error (Linux and the BSDs clear the pending socket
+		// error), so the retry sends the record once. started is always set
+		// here, as the transport write was called, so it does not tell
+		// whether anything was sent: pion/dtls writes the payload as one
+		// record in one datagram, and a datagram send that returns an error
+		// sends nothing. The retry encrypts the payload again with a new
+		// record sequence number, so the peer cannot take it for a replay
+		// (RFC 6347 §4.1.2.6).
+		if ctx.Err() != nil {
+			notSent = true
+			return transportErr
+		}
 		written, started, transportErr = c.writeAll(ctx, data)
 		return transportErr
 	})
-	if err != nil && !started && ctx.Err() != nil {
+	if notSent || (err != nil && !started && ctx.Err() != nil) {
+		// Neither write function retires the connection for an error of a
+		// write that sent nothing.
 		return &requestnotsent.Error{Err: err}
 	}
 	// Retirement follows the underlying write result, not a context error

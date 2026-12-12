@@ -114,9 +114,11 @@ through the configured
 `options.WithErrors` callback.
 
 For DTLS clients, a write timeout or cancellation does not itself close the
-connection. Pion-classified temporary errors and definite datagram-size errors
-also leave it usable: they do not indicate that the DTLS association became
-invalid, and an oversized datagram was not sent. Other errors after the
+connection. Pion-classified temporary errors, definite datagram-size errors,
+transient local send errors and peer-unreachable (ICMP/ICMPv6) errors also
+leave it usable, even when the retry of a peer-unreachable write fails: they do
+not indicate that the DTLS association became invalid, and the datagram was
+not sent. Other errors after the
 underlying write starts make the client connection unusable because Pion treats
 unclassified write failures as potentially fatal to its DTLS state. The server
 keeps ordinary transport errors open because its shared-socket send path does
@@ -137,6 +139,36 @@ detected before transmission, `Conn.WriteWithContext` can return a
 `*net/client.RequestNotSentError` wrapping the context error. Use `errors.Is`
 to check for `context.Canceled` or `context.DeadlineExceeded` rather than
 comparing errors directly.
+
+ICMP errors associated with earlier datagrams (port, host or network
+unreachable and similar) are not authenticated, so they do not by themselves
+close DTLS client sessions. Those received while reading are reported through
+the configured error callback, at most once a second per session with a
+count (errors after a report are counted into the next one or into a final
+report when the session ends). A
+peer-unreachable error encountered during a datagram write is retried once: if
+the retry succeeds, the first error is not reported; if it fails, for example
+because there is no route to the peer, the write is handled as a lost datagram,
+like a transient local send error: a confirmable message stays queued for
+retransmission, a request fails only after `MAX_RETRANSMIT`, and a failed
+response write does not close the session. A write whose context ends between
+the two attempts returns a `*net/client.RequestNotSentError`. A message size
+error on a datagram write, which a connected socket also reports for an ICMP
+"fragmentation needed" or "packet too big" left pending by an earlier
+datagram, is retried once as well; if the retry fails, the datagram itself is
+too large: a request fails at once, and a failed response write does not close
+the session.
+
+A client therefore no longer closes when its peer goes away. `udp.Dial` and
+`dtls.Dial` use no inactivity monitor by default, so a client that talks to a
+peer that is gone stays open until the application closes it. To detect a dead
+peer, configure `options.WithInactivityMonitor` or `options.WithKeepAlive`
+with a callback that closes the connection, or close the client when its
+requests keep failing.
+
+DTLS sessions also report and discard DTLS records larger than the read
+buffer (`MTU`) and CoAP messages that exceed the configured `MaxMessageSize`;
+these conditions do not close the session.
 
 ## Protocol diagnostics
 

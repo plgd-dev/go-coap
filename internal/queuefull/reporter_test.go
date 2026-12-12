@@ -44,3 +44,14 @@ func TestReporterIsRateLimited(t *testing.T) {
 	quiet.Flush(nil)
 	require.Zero(t, quiet.drops)
 }
+
+// TestReporterWithoutCallback checks that a reporter without a callback
+// counts and flushes without reporting.
+func TestReporterWithoutCallback(t *testing.T) {
+	r := NewICMPErrorReporter()
+	require.NotPanics(t, func() {
+		r.Report(nil, nil, errors.New("ignored"))
+		r.Report(nil, nil, errors.New("ignored"))
+		r.Flush(nil)
+	})
+}

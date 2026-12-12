@@ -53,7 +53,9 @@ func TestDTLSClientMessageSizeErrorKeepsConnection(t *testing.T) {
 
 	require.ErrorIs(t, conn.WriteWithContext(context.Background(), []byte("frame")), writeErr)
 	require.ErrorIs(t, conn.WriteWithContext(context.Background(), []byte("next")), writeErr)
-	require.Equal(t, 2, underlying.writes)
+	// Each write is retried once, as the error may be one that an ICMP
+	// error left pending for an earlier datagram.
+	require.Equal(t, 4, underlying.writes)
 	require.Empty(t, underlying.datagrams)
 }
 

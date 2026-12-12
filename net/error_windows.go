@@ -29,7 +29,7 @@ func IsMessageSizeError(err error) bool {
 // WSAEWOULDBLOCK that the send buffer of a non-blocking socket is full; neither
 // changes the state of the socket. The Go runtime handles WSAEWOULDBLOCK
 // itself, so it is accepted only as a safeguard. See the Unix variant for a
-// shortage that persists and for the errors deliberately not included.
+// shortage that persists and for the errors not included.
 func IsTransientSendError(err error) bool {
 	return errors.Is(err, windows.WSAENOBUFS) ||
 		errors.Is(err, windows.WSAEWOULDBLOCK)
