@@ -2,6 +2,7 @@ package connections
 
 import (
 	"context"
+	"math"
 	"net"
 	"runtime"
 	"sync"
@@ -224,6 +225,36 @@ func TestEqualComparableValuesAreOneConnection(t *testing.T) {
 	c.Delete(comparableValueConn{id: 1})
 	require.Equal(t, 1, c.length())
 	loadMonitor(t, c, comparableValueConn{id: 2})
+}
+
+// nanValueConn is a comparable Connection that is not a pointer and, holding
+// a NaN, is not equal to itself.
+type nanValueConn struct {
+	remote net.Addr
+	value  float64
+}
+
+func (c nanValueConn) Context() context.Context   { return context.Background() }
+func (c nanValueConn) Close() error               { return nil }
+func (c nanValueConn) RemoteAddr() net.Addr       { return c.remote }
+func (c nanValueConn) CheckExpirations(time.Time) {}
+
+func TestConnectionNotEqualToItselfIsTrackedByRemoteAddress(t *testing.T) {
+	c := New()
+	addr := &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5683}
+	conn := nanValueConn{remote: addr, value: math.NaN()}
+	other := nanValueConn{remote: &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5684}, value: math.NaN()}
+
+	c.Store(conn)
+	c.Store(conn)
+	c.Store(other)
+	require.Equal(t, 2, c.length(), "storing a connection again must not add an entry")
+	loadMonitor(t, c, conn)
+
+	c.Delete(conn)
+	require.Equal(t, 1, c.length(), "deleting a connection must remove it")
+	c.Delete(other)
+	require.Zero(t, c.length())
 }
 
 // Connections stored concurrently from the same remote address are all

@@ -22,12 +22,13 @@ func New() *Connections {
 }
 
 // Connection is a connection tracked by Connections. A Connection whose dynamic
-// value is comparable is tracked by that value, so implementations should be
-// pointers: then each connection is tracked on its own even when it shares its
-// remote address with another one. The key is the value, not the object: equal
-// comparable values, such as two copies of a struct, are one tracked
-// connection. A Connection whose dynamic value is not comparable is tracked by
-// its remote address instead: storing it replaces any other non-comparable
+// value is comparable and equal to itself is tracked by that value, so
+// implementations should be pointers: then each connection is tracked on its
+// own even when it shares its remote address with another one. The key is the
+// value, not the object: equal comparable values, such as two copies of a
+// struct, are one tracked connection. A Connection whose dynamic value is not
+// comparable, or not equal to itself, such as a struct holding a NaN float, is
+// tracked by its remote address instead: storing it replaces any other such
 // connection tracked for that address, and deleting any of them stops tracking
 // the address. Connections without a remote address share one such key.
 type Connection interface {
@@ -42,14 +43,16 @@ type monitored struct {
 	checking atomic.Bool
 }
 
-// remoteAddrKey keys a connection whose dynamic value is not comparable.
+// remoteAddrKey keys a connection whose dynamic value cannot key it by
+// identity: one not comparable or not equal to itself.
 type remoteAddrKey string
 
 // key returns the key that tracks conn: conn itself when its dynamic value is
-// comparable, otherwise its remote address. A non-comparable map key would
-// panic.
+// comparable and equal to itself, otherwise its remote address. A
+// non-comparable map key would panic, and a key not equal to itself, such as
+// one holding a NaN, could be neither found again nor deleted.
 func key(conn Connection) interface{} {
-	if reflect.ValueOf(conn).Comparable() {
+	if reflect.ValueOf(conn).Comparable() && isReflexive(conn) {
 		return conn
 	}
 	addr := conn.RemoteAddr()
@@ -57,6 +60,13 @@ func key(conn Connection) interface{} {
 		return remoteAddrKey("")
 	}
 	return remoteAddrKey(addr.String())
+}
+
+// isReflexive reports whether v equals itself. v must be comparable, so the
+// comparison cannot panic.
+func isReflexive(v interface{}) bool {
+	same := v
+	return v == same
 }
 
 // Store tracks conn independently from other connections with the same remote
@@ -121,8 +131,8 @@ func (c *Connections) Close() {
 }
 
 // Delete stops tracking conn. It removes only conn itself, not another
-// connection with the same remote address (unless conn is not comparable; see
-// Connection). Deleting a connection that is not tracked does nothing.
+// connection with the same remote address (unless conn is tracked by its
+// remote address; see Connection). Deleting a connection that is not tracked does nothing.
 func (c *Connections) Delete(conn Connection) {
 	c.data.Delete(key(conn))
 }
