@@ -1230,6 +1230,8 @@ func (cc *Conn) acquireOutstandingInteraction(ctx context.Context) error {
 		// handled by the receive path, but that path blocks while the queue
 		// of received messages is full. A handler or callback that waits here
 		// on the reader would keep the queue full, so hand the reader over.
+		// A server connection does not block: it drops the datagram when the
+		// queue is full, and the interaction recovers by retransmission.
 		afterWait := cc.handOffBeforeWait()
 		err := cc.numOutstandingInteraction.Acquire(ctx, n)
 		afterWait()

@@ -274,7 +274,10 @@ func TestConnBlockwiseNotificationsDuringConfirmableRequest(t *testing.T) {
 	var observerToken atomic.Pointer[message.Token]
 	// Each notification may make the client wait for the slot that /slow
 	// holds, to get the other blocks; keep them below the bound of the
-	// hand-offs before such waits, the queue size.
+	// hand-offs before such waits, the queue size. This is a regression guard
+	// that blockwise notifications during a CON request do not stall it; it
+	// passes without the hand-off too, and more notifications than the queue
+	// size would exceed the bound of the hand-offs as well.
 	const queueSize = 16
 	const numNotifications = queueSize / 2
 	s := udp.NewServer(options.WithHandlerFunc(func(w *responsewriter.ResponseWriter[*client.Conn], r *pool.Message) {

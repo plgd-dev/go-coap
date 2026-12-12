@@ -223,7 +223,9 @@ func (r *ReceivedMessageReader[C]) TryToReplaceLoop() {
 // over. So at most the queue size (at least one) of these hand-offs may be
 // waiting at once. A hand-off counts from HandOffBeforeWait until its
 // afterWait is called, that is while its caller waits, not while its handler
-// runs, so more handlers than that may run on replaced loops.
+// runs, so more handlers than that may run on replaced loops. After a hand-off
+// the waiting handler runs concurrently with the handlers of later messages,
+// so handlers of the same connection may complete out of order.
 //
 // Beyond the bound the loop is not replaced and the caller waits on it, as it
 // would without a hand-off: received messages, responses included, are not

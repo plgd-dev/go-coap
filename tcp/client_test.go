@@ -1091,9 +1091,13 @@ func TestConnWithCSMExchangeTimeout(t *testing.T) {
 // another handler, /a, holds the only slot of the parallel request limit. The
 // server sends /trigger before the response that frees the slot, so the reader
 // runs /trigger first: unless it hands the reader over before it waits, the
-// response is never read. /a hands the reader over once, when its request is
-// written, while the reader runs /a itself, so that hand-off cannot let
-// /trigger pass.
+// response is never read.
+//
+// /a may first wait for the slot that /start holds, and hand the reader over
+// then. Once its request is written, /a hands the reader over again if the
+// reader is busy; if /trigger already runs on it, that hand-off lets the
+// response be read without /trigger's own, so the test may rarely pass
+// without the fix, but it does not fail with it.
 func TestConnHandlerRequestWaitsForRequestLimit(t *testing.T) {
 	l, err := coapNet.NewTCPListener("tcp", "")
 	require.NoError(t, err)
