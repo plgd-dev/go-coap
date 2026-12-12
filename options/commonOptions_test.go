@@ -124,6 +124,36 @@ func TestCommonTCPServerApply(t *testing.T) {
 	require.NotNil(t, cfg.CreateInactivityMonitor)
 }
 
+func TestBlockwiseSendingMessagesCacheMaxEntriesOption(t *testing.T) {
+	const maxEntries = 17
+	opt := options.WithBlockwiseSendingMessagesCacheMaxEntries(maxEntries)
+	require.Equal(
+		t,
+		blockwise.DefaultSendingMessagesCacheMaxEntries,
+		config.NewCommon[*client.Conn]().BlockwiseSendingMessagesCacheMaxEntries,
+	)
+
+	tcpServerCfg := server.Config{}
+	opt.TCPServerApply(&tcpServerCfg)
+	require.Equal(t, maxEntries, tcpServerCfg.BlockwiseSendingMessagesCacheMaxEntries)
+
+	tcpClientCfg := client.Config{}
+	opt.TCPClientApply(&tcpClientCfg)
+	require.Equal(t, maxEntries, tcpClientCfg.BlockwiseSendingMessagesCacheMaxEntries)
+
+	udpServerCfg := udpServer.Config{}
+	opt.UDPServerApply(&udpServerCfg)
+	require.Equal(t, maxEntries, udpServerCfg.BlockwiseSendingMessagesCacheMaxEntries)
+
+	dtlsServerCfg := dtlsServer.Config{}
+	opt.DTLSServerApply(&dtlsServerCfg)
+	require.Equal(t, maxEntries, dtlsServerCfg.BlockwiseSendingMessagesCacheMaxEntries)
+
+	udpClientCfg := udpClient.Config{}
+	opt.UDPClientApply(&udpClientCfg)
+	require.Equal(t, maxEntries, udpClientCfg.BlockwiseSendingMessagesCacheMaxEntries)
+}
+
 func TestCommonTCPClientApply(t *testing.T) {
 	cfg := client.Config{}
 	handler := func(*responsewriter.ResponseWriter[*client.Conn], *pool.Message) {
