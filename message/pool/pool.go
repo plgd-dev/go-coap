@@ -2,26 +2,30 @@ package pool
 
 import (
 	"context"
-	"fmt"
-	"sync"
-
-	"github.com/plgd-dev/go-coap/v3/pkg/sync/atomic"
 )
 
+// Pool recycles released messages. It keeps at most maxNumMessages of them;
+// a message released while the pool is full is left to the garbage collector.
 type Pool struct {
-	// This field needs to be the first in the struct to ensure proper word alignment on 32-bit platforms.
-	// See: https://golang.org/pkg/sync/atomic/#pkg-note-BUG
-	currentMessagesInPool atomic.Int64
-	messagePool           sync.Pool
-	maxNumMessages        uint32
-	maxMessageBufferSize  uint16
+	// messages holds the released messages. It is nil when maxNumMessages is
+	// 0, so the pool keeps none.
+	messages             chan *Message
+	maxNumMessages       uint32
+	maxMessageBufferSize uint16
 }
 
+// New creates a pool that keeps at most maxNumMessages released messages for
+// reuse; 0 disables pooling. The pool holds on to the messages it keeps until
+// they are acquired again.
 func New(maxNumMessages uint32, maxMessageBufferSize uint16) *Pool {
-	return &Pool{
+	p := &Pool{
 		maxNumMessages:       maxNumMessages,
 		maxMessageBufferSize: maxMessageBufferSize,
 	}
+	if maxNumMessages > 0 {
+		p.messages = make(chan *Message, maxNumMessages)
+	}
+	return p
 }
 
 // AcquireMessage returns an empty Message instance from Message pool.
@@ -30,15 +34,12 @@ func New(maxNumMessages uint32, maxMessageBufferSize uint16) *Pool {
 // no longer needed. This allows Message recycling, reduces GC pressure
 // and usually improves performance.
 func (p *Pool) AcquireMessage(ctx context.Context) *Message {
-	v := p.messagePool.Get()
-	if v == nil {
+	var r *Message
+	select {
+	case r = <-p.messages:
+	default:
 		return NewMessage(ctx)
 	}
-	r, ok := v.(*Message)
-	if !ok {
-		panic(fmt.Errorf("invalid message type(%T) for pool", v))
-	}
-	p.currentMessagesInPool.Add(-1)
 	r.ctx = ctx
 	r.hijacked.Store(false)
 	// Pooled messages have an odd (released) state. Advance to the next
@@ -73,18 +74,18 @@ func (p *Pool) ReleaseMessageIfNotHijacked(req *Message, generation uint64) {
 	p.releaseMessage(req)
 }
 
+// releaseMessage keeps req for reuse unless the pool is full. Unlike a
+// sync.Pool, the bounded list never loses a message it took, so the number
+// of kept messages cannot drift from the messages that can be acquired.
 func (p *Pool) releaseMessage(req *Message) {
-	for {
-		v := p.currentMessagesInPool.Load()
-		if v >= int64(p.maxNumMessages) {
-			return
-		}
-		next := v + 1
-		if p.currentMessagesInPool.CompareAndSwap(v, next) {
-			break
-		}
+	if len(p.messages) == cap(p.messages) {
+		return
 	}
 	req.Reset()
 	req.ctx = nil
-	p.messagePool.Put(req)
+	select {
+	case p.messages <- req:
+	default:
+		// Another release filled the pool meanwhile.
+	}
 }
