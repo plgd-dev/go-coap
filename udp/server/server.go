@@ -675,13 +675,16 @@ func (s *Server) waitForPendingCloses() {
 
 const closeKey = "gocoapCloseConnection"
 
-var (
-	// errConnectionClosing means that no new connection is created for a peer
-	// because too many of its connections are still closing
-	// (ClosingConnectionsLimitConfig.MaxPerPeer).
-	errConnectionClosing  = errors.New("too many connections of the peer are still closing")
-	errServerShuttingDown = errors.New("server is shutting down")
-)
+var errServerShuttingDown = errors.New("server is shutting down")
+
+// ErrPeerClosingConnectionsLimit means that no new connection is created for a
+// peer because ClosingConnectionsLimitConfig.MaxPerPeer of its connections are
+// still closing: waiting for their active handlers to return or running their
+// OnClose callbacks.
+var ErrPeerClosingConnectionsLimit = errors.New("too many connections of the peer are still waiting for handlers or running OnClose callbacks")
+
+// errConnectionClosing is the internal name of ErrPeerClosingConnectionsLimit.
+var errConnectionClosing = ErrPeerClosingConnectionsLimit
 
 // ErrClosingConnectionsLimit means that no new connection is created because
 // too many closed connections are still closing: waiting for their active
@@ -1157,11 +1160,15 @@ func (s *Server) closingAdmissionErr(endpoint string) error {
 	if closing >= s.maxClosingConnsPerPeer {
 		return errConnectionClosing
 	}
-	// At the server-wide limit only a peer whose previous connection is still
-	// closing gets a replacement, and only while its closing and open
-	// connections together stay below maxClosingConnsPerPeer, whatever local
-	// address the replacement is keyed by.
-	if s.closingTotal >= s.maxClosingConns && (closing == 0 || closing+s.openPeers[endpoint] >= s.maxClosingConnsPerPeer) {
+	// At the server-wide limit only a peer with exactly one closing connection
+	// and no open one gets a replacement, whatever local address it is keyed
+	// by, so that a peer that reconnects while its previous connection closes
+	// stays reachable. Such a replacement takes the peer to at most two
+	// closing connections, whatever maxClosingConnsPerPeer is, and a peer
+	// without a closing connection gets none, so admissions at the limit keep
+	// closingTotal at most twice maxClosingConns; only connections that were
+	// already open can close beyond that.
+	if s.closingTotal >= s.maxClosingConns && (closing != 1 || s.openPeers[endpoint] != 0) {
 		return ErrClosingConnectionsLimit
 	}
 	return nil
@@ -1322,7 +1329,10 @@ func (s *Server) closeInactivePeerConns(endpoint string) {
 
 // NewConn creates or gets a connection for the provided remote address. A new
 // connection counts against MaxConnections: at the limit NewConn returns
-// ErrMaxConnectionsReached.
+// ErrMaxConnectionsReached. It is also refused while too many closed
+// connections are still closing (see ClosingConnectionsLimitConfig): NewConn
+// returns ErrClosingConnectionsLimit at the server-wide limit and
+// ErrPeerClosingConnectionsLimit at the per-peer one.
 //
 // Optional laddr may be used to pin a concrete local address when the listener is bound to a wildcard address.
 // If laddr is omitted or nil, listener's local address is used.

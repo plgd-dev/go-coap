@@ -150,7 +150,8 @@ func TestGetConnSkipsExpiredPeerConnsForWildcardLocalAddress(t *testing.T) {
 
 	// Both conns of the peer have expired: they are closed together, not one
 	// per retry, so the datagram is refused only while they are closing
-	// (maxClosingConnsPerPeer), never given an expired conn.
+	// (ClosingConnectionsLimitConfig.MaxPerPeer, 2 by default), never given an
+	// expired conn.
 	// OnClose callbacks that wait keep both conns closing until released.
 	_, releaseFirst := blockingOnClose(t, first)
 	_, releaseSecond := blockingOnClose(t, second)

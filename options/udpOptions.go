@@ -202,18 +202,27 @@ func (o ClosingConnectionsLimitOpt) UDPServerApply(cfg *udpServer.Config) {
 // session, but no longer counts against WithMaxConnections.
 // MaxTotal (default 4096) limits closing connections server-wide: at the limit
 // no connection is created for a new peer, while existing connections are
-// still served. MaxPerPeer (default 2) limits closing connections of one
+// still served and a peer whose previous connection is still closing gets one
+// replacement, so closing connections stay at most 2*MaxTotal plus those that
+// were already open. MaxPerPeer (default 2) limits closing connections of one
 // remote endpoint. Zero selects the default; negative values make Serve fail.
+// The limits also apply to Server.NewConn (udp/server
+// ErrClosingConnectionsLimit and ErrPeerClosingConnectionsLimit).
 //
 // The limits bound the state pinned when handlers or OnClose callbacks are
 // slow and peers, possibly with spoofed source addresses (for example a
 // malformed first datagram makes the server close the new connection at once),
 // keep creating connections. A too low MaxTotal lets such a flood lock out new
 // legitimate peers until handlers and callbacks return; a too high one lets it
-// pin more memory. Refused datagrams are dropped without a reply; peers
-// retransmit Confirmable requests with backoff (RFC 7252 Section 4.2), so short
-// refusals recover. Refusals are reported to the error handler at most once
-// per minute for each limit. Keep handlers and OnClose callbacks short.
+// pin more memory. Refused datagrams are dropped without an ACK, RST or 5.03
+// reply, which RFC 7252 Section 4.2 otherwise expects for a Confirmable
+// message: a reply would send traffic toward possibly spoofed addresses
+// (RFC 7252 Sections 11.3 and 11.4). Recovery is best effort: the peer
+// retransmits a Confirmable request only for MAX_TRANSMIT_SPAN (45 seconds by
+// default) and never retransmits a Non-confirmable one. Refusals are reported
+// to the error handler at most once per minute for each limit, server-wide, so
+// a report is a sample, not a count. Keep handlers and OnClose callbacks
+// short, and make handlers return once cc.Context() is done.
 func WithClosingConnectionsLimit(config ClosingConnectionsLimitConfig) ClosingConnectionsLimitOpt {
 	return ClosingConnectionsLimitOpt{config: config}
 }

@@ -82,22 +82,36 @@ const DefaultMaxClosingConnsPerPeer = 2
 // session, but no longer counts against MaxConnections. The limits bound that
 // state when handlers or OnClose callbacks are slow and peers (possibly with
 // spoofed source addresses) keep creating connections. Refused datagrams are
-// dropped without a reply. The limits do not bound how many connections can be open
-// at once, and connections that are already open may still close together
-// beyond them.
+// dropped without a reply. The limits do not bound how many connections can be
+// open at once, and connections that are already open may still close
+// together beyond them.
+//
+// A handler or OnClose callback that never returns, for example one that
+// ignores the connection's context, keeps its connection closing for good.
+// Handlers should return once cc.Context() is done.
+//
+// The limits are read when the server is created. They apply to connections
+// created for incoming datagrams and to Server.NewConn alike.
 type ClosingConnectionsLimitConfig struct {
-	// MaxTotal limits closing connections server-wide. At this limit no
-	// connection is created for a new peer (ErrClosingConnectionsLimit);
-	// existing connections keep being served, and a peer whose previous
-	// connection is still closing gets a replacement only while its closing
-	// and open connections together stay below MaxPerPeer. A peer whose close
-	// has already finished counts as new again. Zero means
-	// DefaultMaxClosingConns; negative values make Serve fail.
+	// MaxTotal limits admission server-wide. At this limit no connection is
+	// created for a new peer (ErrClosingConnectionsLimit); existing
+	// connections keep being served, and a peer with exactly one closing
+	// connection and no open one gets a replacement, so that a peer that
+	// reconnects while its previous connection closes stays reachable. A
+	// replacement takes a peer to at most two closing connections whatever
+	// MaxPerPeer is, so connections created while the limit is reached keep
+	// the closing connections at most 2*MaxTotal; connections that were
+	// already open can still close beyond that. A peer whose close has
+	// already finished counts as new again. Zero means DefaultMaxClosingConns;
+	// negative values make Serve fail.
 	MaxTotal int
 	// MaxPerPeer limits closing connections of one peer (remote endpoint,
 	// whatever local address its connections were keyed by): no connection is
-	// created for it while that many are closing. Zero means
-	// DefaultMaxClosingConnsPerPeer; negative values make Serve fail.
+	// created for it while that many are closing
+	// (ErrPeerClosingConnectionsLimit). With MaxPerPeer 1 a peer gets no
+	// replacement until its previous connection has finished closing, even
+	// below MaxTotal. Zero means DefaultMaxClosingConnsPerPeer; negative
+	// values make Serve fail.
 	MaxPerPeer int
 }
 

@@ -49,14 +49,22 @@ server close each new connection at once:
 - `MaxTotal` (4096 by default) limits closing connections server-wide. At the
   limit no connection is created for a new peer
   (`ErrClosingConnectionsLimit`); existing connections are still served, and a
-  peer whose previous connection is still closing can get a replacement while
-  its closing and open connections together stay below `MaxPerPeer`.
+  peer with exactly one closing connection and no open one gets a
+  replacement, so that a peer that reconnects while its previous connection
+  closes stays reachable. A replacement takes a peer to at most two closing
+  connections whatever `MaxPerPeer` is, so connections created at the limit
+  keep the closing connections at most twice `MaxTotal`.
 - `MaxPerPeer` (2 by default) limits closing connections of one remote
-  endpoint: no connection is created for it while that many are closing.
+  endpoint: no connection is created for it while that many are closing
+  (`ErrPeerClosingConnectionsLimit`). With `MaxPerPeer` 1 a peer gets no
+  replacement until its previous connection has finished closing, even below
+  `MaxTotal`.
 
-Neither limit bounds how many connections can be open at once, and
-connections that are already open may still close together beyond them.
-Zero selects the default; negative values make `Serve` fail.
+Both limits apply to connections created for incoming datagrams and to
+`Server.NewConn`, which returns the errors above. Neither limit bounds how many
+connections can be open at once, and connections that are already open may
+still close together beyond them. Zero selects the default; negative values
+make `Serve` fail.
 
 ```go
 server := udp.NewServer(options.WithClosingConnectionsLimit(
@@ -66,13 +74,25 @@ server := udp.NewServer(options.WithClosingConnectionsLimit(
 
 The server-wide limit is a trade-off: too low, and such a flood locks out new
 legitimate peers until handlers and callbacks return; too high, and it pins
-more memory. Refused datagrams are dropped without a reply. Peers retransmit
-Confirmable requests with exponential backoff (RFC 7252 Section 4.2), so short
-refusals recover. The server does not answer with 5.03 or RST because that
-would add reflection traffic toward spoofed addresses (RFC 7252 Section 11.3).
+more memory. Refused datagrams are dropped without a reply. For a Confirmable
+message this deliberately departs from RFC 7252 Section 4.2, which expects an
+ACK or an RST: any reply, an RST or a 5.03 (Service Unavailable) alike, would
+send traffic toward possibly spoofed source addresses (RFC 7252 Sections 11.3
+and 11.4). Recovery is best effort. A peer retransmits a Confirmable request
+with exponential backoff, but only for MAX_TRANSMIT_SPAN (45 seconds with the
+default transmission parameters); a Non-confirmable message is never
+retransmitted (Section 4.3).
+
 Refusals by either limit are reported to the server error handler at most once
-per minute per limit; refusals while the server shuts down are not reported.
-Keep handlers and `OnClose` callbacks short.
+per minute per limit, for the whole server, so a report is a sample, not a
+count; refusals while the server shuts down are not reported. From this
+version on, per-peer refusals (`ErrPeerClosingConnectionsLimit`) are reported
+too; they used to be silent, so a peer that keeps reconnecting while its
+connections close now shows up in the error handler.
+
+Keep handlers and `OnClose` callbacks short: a handler or callback that never
+returns, for example a handler that ignores `cc.Context()`, keeps its
+connection closing for good.
 
 ## Incoming option limit
 

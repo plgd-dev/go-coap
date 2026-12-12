@@ -811,7 +811,7 @@ func TestServerClosingConnsSharesWildcardPeerBudget(t *testing.T) {
 // At the server-wide limit a peer whose previous connection is still closing
 // and that has no other open connection gets one replacement, whatever local
 // address it arrives on, so admissions at the limit never take its closing and
-// open connections together beyond maxClosingConnsPerPeer.
+// open connections together beyond two.
 func TestServerClosingConnsLimitAdmitsOneReplacementPerPeer(t *testing.T) {
 	server := New(closingConnectionsLimitOption{MaxTotal: 1})
 	defer server.Stop()
