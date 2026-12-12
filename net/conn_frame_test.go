@@ -194,6 +194,61 @@ func TestConnStreamExchangeEndedMidFrameCompletesFrame(t *testing.T) {
 	}
 }
 
+// On an atomic stream, as every stream on Windows is, a started write that
+// reports no bytes may have sent some: the end of its exchange does not
+// interrupt it, and when the frame bounds end it the connection closes.
+func TestConnStreamAtomicWriteIsNotResumed(t *testing.T) {
+	defer writecontext.SetAtomicStreams(writecontext.SetAtomicStreams(true))
+	defer writecontext.SetFrameCompletionTimeout(writecontext.SetFrameCompletionTimeout(50 * time.Millisecond))
+	underlying, peer := newFrameWriteConn(t, frameWriteStep{block: true})
+	conn := NewConn(underlying)
+	defer conn.Close()
+	req, cancelReq := context.WithCancel(context.Background())
+	defer cancelReq()
+	ctx, cancel := writecontext.New(req, context.Background(), 0)
+	defer cancel()
+
+	done := make(chan error, 1)
+	go func() { done <- conn.WriteWithContext(ctx, []byte("test")) }()
+	waitWriteStarted(t, underlying.started, done)
+	cancelReq()
+	err := <-done
+	require.ErrorIs(t, err, writecontext.ErrFrameTimeout)
+	require.NotErrorIs(t, err, context.Canceled)
+	var notSent *requestnotsent.Error
+	require.NotErrorAs(t, err, &notSent)
+	_, writes := underlying.written()
+	require.Equal(t, 1, writes, "a started atomic write is not resumed")
+	require.ErrorIs(t, conn.WriteWithContext(context.Background(), []byte("next")), ErrConnectionIsClosed)
+	_, err = peer.Read(make([]byte, 1))
+	require.ErrorIs(t, err, io.EOF)
+}
+
+// A frame that its completion timeout ends before the rest of it starts
+// reports the frame completion timeout alone, not the cancellation that
+// carries it.
+func TestConnStreamFrameTimeoutBeforeSuffixIsNotCancel(t *testing.T) {
+	defer writecontext.SetFrameCompletionTimeout(writecontext.SetFrameCompletionTimeout(time.Millisecond))
+	underlying, _ := newFrameWriteConn(t)
+	conn := NewConn(underlying)
+	defer conn.Close()
+	req, cancelReq := context.WithCancel(context.Background())
+	ctx, cancel := writecontext.New(req, context.Background(), 0)
+	defer cancel()
+	_, frame, stop, bounded := writecontext.Frame(ctx)
+	defer stop()
+	require.True(t, bounded)
+	cancelReq()
+	<-frame.Done()
+
+	_, started, _, err := conn.writeStream(frame, frame, []byte("st"))
+	require.False(t, started)
+	require.ErrorIs(t, err, writecontext.ErrFrameTimeout)
+	require.NotErrorIs(t, err, context.Canceled)
+	stream, _ := underlying.written()
+	require.Empty(t, stream)
+}
+
 // A started write on a context not created by writecontext.New keeps its own
 // error when it ends with no byte written, and keeps the connection.
 func TestConnStreamOrdinaryContextStartedWriteKeepsError(t *testing.T) {

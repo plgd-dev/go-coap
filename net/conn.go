@@ -7,9 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"runtime"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/pion/dtls/v3"
@@ -46,8 +44,8 @@ type Conn struct {
 	tlsStream bool
 	// atomicStream marks a stream whose started write cannot be resumed after
 	// an interruption, because the bytes it reports are not those on the
-	// stream: a TLS record, or a socket write on Windows, where a canceled
-	// overlapped send may report no bytes for data it has sent.
+	// stream: a TLS record, or any stream on Windows; see
+	// writecontext.AtomicStreams.
 	atomicStream bool
 }
 
@@ -78,8 +76,7 @@ func NewConnWithErrors(c net.Conn, onError func(error)) *Conn {
 	_, connection.tlsStream = c.(interface {
 		ConnectionState() tls.ConnectionState
 	})
-	_, isSocket := c.(syscall.Conn)
-	connection.atomicStream = connection.tlsStream || (runtime.GOOS == "windows" && isSocket)
+	connection.atomicStream = connection.tlsStream || writecontext.AtomicStreams()
 
 	if v, ok := c.(interface {
 		HandshakeContext(ctx context.Context) error
@@ -202,18 +199,18 @@ func (c *Conn) runHandshake(ctx context.Context, done chan struct{}) {
 //
 // A stream write whose context ends before the write starts is reported as
 // requestnotsent.Error and keeps the connection, so the caller can retry it.
-// For a context from writecontext.New, so is a plain TCP write that ends
-// before any byte of data is on the stream. A stream write that fails after a
-// partial frame closes the connection, because the stream is no longer in
-// sync. For a context from writecontext.New, the end of the exchange does not
-// cut a started frame short; it is completed within the bounds of
-// writecontext.Frame, and the call returns nil when it completes, so the peer
-// processes the message although the exchange ended. A TLS write, or a socket
-// write on Windows, that has started is interrupted only by those bounds, and
-// closes the connection when they end it, as does any other failure of such a
-// started write. So when the exchange of such a started write ends and the
-// peer does not read, the call returns only when the frame completion timeout
-// (5 seconds by default) or the write timeout ends it.
+// For a context from writecontext.New, so is a plain TCP write, except on
+// Windows, that ends before any byte of data is on the stream. A stream write that fails after a partial
+// frame closes the connection, because the stream is no longer in sync. For a
+// context from writecontext.New, the end of the exchange does not cut a started
+// frame short; it is completed within the bounds of writecontext.Frame, and the
+// call returns nil when it completes, so the peer processes the message
+// although the exchange ended. A TLS write, or any stream write on Windows,
+// that has started is interrupted only by those bounds, and closes the
+// connection when they end it, as does any other failure of such a started
+// write. So when the exchange of such a started write ends and the peer does
+// not read, the call returns only when the frame completion timeout (5 seconds
+// by default) or the write timeout ends it.
 //
 // A started DTLS server write that fails with a timeout or cancellation also
 // closes the connection; DTLS client connections created with
@@ -257,9 +254,9 @@ func (c *Conn) WriteWithContext(ctx context.Context, data []byte) error {
 
 // writeStreamWithContext writes one frame to a stream within the bounds of
 // writecontext.Frame. On plain TCP the end of the exchange interrupts the
-// write: with no byte written it is reported as not sent; otherwise the rest
-// of the frame is written within the frame bounds. On TLS, and on a Windows
-// socket, an interruption corrupts the connection, so a write runs within the
+// write: with no byte written it is reported as not sent; otherwise the rest of
+// the frame is written within the frame bounds. On TLS, and on any stream on
+// Windows, an interruption corrupts the connection, so a write runs within the
 // frame bounds only, which end it the frame completion timeout after the
 // exchange ended.
 func (c *Conn) writeStreamWithContext(ctx context.Context, data []byte) error {
@@ -443,8 +440,10 @@ func isWriteTimeout(err error) bool {
 
 func (c *Conn) writeAll(ctx, start context.Context, data []byte) (written int, started bool, err error) {
 	for written < len(data) {
-		if err := ctx.Err(); err != nil {
-			return written, started, err
+		if ctx.Err() != nil {
+			// Error keeps the frame completion timeout and the write timeout
+			// of a frame apart from the cancellation that carries them.
+			return written, started, writecontext.Error(ctx)
 		}
 		// The end of start is read at once, also when its callbacks have
 		// not run yet; a started write does not look at it.
