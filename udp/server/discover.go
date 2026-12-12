@@ -267,6 +267,14 @@ func (h *multicastResponseHandler) handle(w *responsewriter.ResponseWriter[*clie
 	return true
 }
 
+// accepting reports whether the handler would take a response now: it is not
+// closed and neither its listen nor its server context has ended.
+func (h *multicastResponseHandler) accepting() bool {
+	h.mutex.Lock()
+	defer h.mutex.Unlock()
+	return h.admits()
+}
+
 // isClosed reports whether close has been called.
 func (h *multicastResponseHandler) isClosed() bool {
 	h.mutex.Lock()

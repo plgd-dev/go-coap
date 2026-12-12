@@ -42,6 +42,15 @@ type Session struct {
 	maxMessageSize uint32
 	mtu            uint16
 
+	// created is when the session was created, with its monotonic clock
+	// reading; lastWrite is when a message was last written to the peer, as
+	// nanoseconds since created plus one, zero if none was, so that a change
+	// of the wall clock does not change it.
+	created   time.Time
+	lastWrite atomic.Int64
+	// writing counts the writes in progress, unicast or multicast.
+	writing atomic.Int32
+
 	closeSocket  bool
 	errors       client.ErrorFunc
 	writeMu      sync.RWMutex
@@ -94,6 +103,7 @@ func newSession(cfg sessionConfig) *Session {
 		doneCancel:     doneCancel,
 		errors:         client.DefaultConfig.Errors,
 		writeTimeout:   cfg.writeTimeout,
+		created:        time.Now(),
 	}
 	if len(cfg.errorHandlers) > 0 {
 		s.errors = func(err error) {
@@ -165,12 +175,38 @@ func (s *Session) WriteMessage(req *pool.Message) error {
 	}
 	ctx, cancel := writecontext.New(req.Context(), s.Context(), s.writeTimeout)
 	defer cancel()
+	// Counted before waiting for the shared socket, so a connection with a
+	// write pending is not evicted.
+	s.writing.Add(1)
+	defer s.writing.Add(-1)
 	s.writeMu.RLock()
 	defer s.writeMu.RUnlock()
-	if err := s.Context().Err(); err != nil {
-		return &netClient.RequestNotSentError{Err: errors.Join(err, net.ErrClosed)}
+	if ctxErr := s.Context().Err(); ctxErr != nil {
+		return &netClient.RequestNotSentError{Err: errors.Join(ctxErr, net.ErrClosed)}
 	}
-	return s.connection.WriteWithOptions(data, coapNet.WithContext(ctx), coapNet.WithRemoteAddr(s.raddr), coapNet.WithControlMessage(s.withLocalIP(req.ControlMessage())))
+	err = s.connection.WriteWithOptions(data, coapNet.WithContext(ctx), coapNet.WithRemoteAddr(s.raddr), coapNet.WithControlMessage(s.withLocalIP(req.ControlMessage())))
+	if err == nil {
+		s.setLastWrite(time.Now())
+	}
+	return err
+}
+
+// setLastWrite records t as the time of the last write to the peer, unless a
+// concurrent write has recorded a later one.
+func (s *Session) setLastWrite(t time.Time) {
+	v := int64(max(t.Sub(s.created), 0)) + 1
+	for {
+		old := s.lastWrite.Load()
+		if old >= v || s.lastWrite.CompareAndSwap(old, v) {
+			return
+		}
+	}
+}
+
+// writesInProgress reports whether a write, unicast or multicast, is in
+// progress.
+func (s *Session) writesInProgress() bool {
+	return s.writing.Load() > 0
 }
 
 // withLocalIP returns the control message with the local address of the session as the source address
@@ -196,6 +232,17 @@ func (s *Session) localSource() net.IP {
 func (s *Session) setLocalIP(ip net.IP) {
 	localIP := slices.Clone(ip)
 	s.localIP.Store(&localIP)
+}
+
+// lastWriteTime returns when a message was last written to the peer, or the
+// zero time if none was.
+func (s *Session) lastWriteTime() time.Time {
+	n := s.lastWrite.Load()
+	if n == 0 {
+		return time.Time{}
+	}
+	// Add keeps the monotonic clock reading of created.
+	return s.created.Add(time.Duration(n - 1))
 }
 
 // WriteMulticastMessage sends multicast to the remote multicast address.
@@ -226,6 +273,9 @@ func (s *Session) WriteMulticastMessage(req *pool.Message, address *net.UDPAddr,
 		}
 		ctx, cancel := writecontext.New(req.Context(), s.Context(), s.writeTimeout)
 		defer cancel()
+		// Counted like a unicast write, before waiting for the shared socket.
+		s.writing.Add(1)
+		defer s.writing.Add(-1)
 		s.writeMu.RLock()
 		defer s.writeMu.RUnlock()
 		if s.Context().Err() != nil {

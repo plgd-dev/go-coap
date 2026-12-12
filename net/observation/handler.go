@@ -414,6 +414,13 @@ func waitForInitialResponse(requestContext, connectionContext context.Context, r
 	}
 }
 
+// Observing reports whether the client observes any resource. It only reads
+// the size of the observation map under the map's lock, so it may be called
+// while holding other locks, such as a server's lock around client.Conn.Idle.
+func (h *Handler[C]) Observing() bool {
+	return h.observations.Length() > 0
+}
+
 // GetObservation returns the active observation with key. An observation that
 // has ended is not returned, also while its token stays reserved for its
 // deregistration.

@@ -31,7 +31,7 @@ func receive(t *testing.T, s *Server, l *coapNet.UDPConn, raddr *net.UDPAddr, cm
 	t.Helper()
 	laddr, err := s.resolvePacketLocalAddr(l, cm)
 	require.NoError(t, err)
-	cc, created, err := s.getConnOn(l, raddr, laddr, cm.GetIfIndex(), true)
+	cc, created, err := s.getConnOn(l, raddr, laddr, cm.GetIfIndex(), testLookup, true)
 	require.NoError(t, err)
 	require.NoError(t, cc.ProcessNonBlocking(cm, emptyAck))
 	return cc, created
@@ -74,7 +74,7 @@ func TestMalformedFirstDatagramPinsLinkLocalPeer(t *testing.T) {
 	cm := &coapNet.ControlMessage{Dst: net.IPv4(169, 254, 1, 1).To4(), IfIndex: 2}
 	laddr, err := s.resolvePacketLocalAddr(l, cm)
 	require.NoError(t, err)
-	cc, _, err := s.getConnOn(l, peer, laddr, cm.IfIndex, true)
+	cc, _, err := s.getConnOn(l, peer, laddr, cm.IfIndex, testLookup, true)
 	require.NoError(t, err)
 
 	// A malformed confirmable message gets an RST, so it pins the conn too.
@@ -317,3 +317,6 @@ func TestRoutablePeerWildcardDatagramSkipsLinkLocalAddressConn(t *testing.T) {
 	require.False(t, created)
 	require.Same(t, group, cc, "NewConn without a local address continues on the routable conn")
 }
+
+// testLookup is the lookup of a datagram that may create a connection.
+var testLookup = connLookup{create: true, received: true}

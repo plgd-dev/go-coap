@@ -476,9 +476,10 @@ func TestServerRejectsMalformedConfirmableWithoutTearingDownConnection(t *testin
 		require.NoError(t, errC)
 	}()
 
-	// Create the per-peer connection with a valid ping and verify RST response.
-	pong := sendAndReadUDPDatagram(t, cli, []byte{0x40, 0x00, 0x11, 0x11})
-	requireResetWithMID(t, pong, 0x1111)
+	// Create the per-peer connection with a request (a ping from a peer without
+	// a connection is answered without creating one).
+	resp := sendAndReadUDPDatagram(t, cli, []byte{0x50, 0x01, 0x11, 0x11})
+	require.Equal(t, byte(codes.NotFound), resp[1])
 	require.Eventually(t, func() bool {
 		return newConnCount.Load() == 1
 	}, time.Second, 10*time.Millisecond)
@@ -487,9 +488,10 @@ func TestServerRejectsMalformedConfirmableWithoutTearingDownConnection(t *testin
 	rst := sendAndReadUDPDatagram(t, cli, []byte{0x49, 0x01, 0x22, 0x22})
 	requireResetWithMID(t, rst, 0x2222)
 
-	// Verify the same per-peer connection remains alive and is reused.
-	pong = sendAndReadUDPDatagram(t, cli, []byte{0x40, 0x00, 0x33, 0x33})
-	requireResetWithMID(t, pong, 0x3333)
+	// Verify the same per-peer connection remains alive and is reused: a
+	// request, unlike a ping, would create a new connection if it had closed.
+	resp = sendAndReadUDPDatagram(t, cli, []byte{0x50, 0x01, 0x33, 0x33})
+	require.Equal(t, byte(codes.NotFound), resp[1])
 	require.Equal(t, int32(1), newConnCount.Load(), "malformed datagram must not recreate per-peer connection")
 }
 
@@ -709,14 +711,26 @@ func TestServerDoesNotRetainConnectionForMalformedFirstPacket(t *testing.T) {
 		require.NoError(t, errC)
 	}()
 
-	// Malformed CON: version=1, type=CON, TKL=9 (invalid), MID=0x4444.
-	rst := sendAndReadUDPDatagram(t, cli, []byte{0x49, 0x01, 0x44, 0x44})
+	// A CON with a malformed header (TKL=9) is rejected without a connection.
+	rst := sendAndReadUDPDatagram(t, cli, []byte{0x49, 0x01, 0x33, 0x33})
+	requireResetWithMID(t, rst, 0x3333)
+	require.Zero(t, newConnCount.Load())
+
+	// Malformed CON request whose header is valid: an option with the
+	// reserved delta 15 that is not the payload marker. It creates a
+	// connection, which rejects it and is closed.
+	rst = sendAndReadUDPDatagram(t, cli, []byte{0x40, 0x01, 0x44, 0x44, 0xf0})
 	requireResetWithMID(t, rst, 0x4444)
 	require.Equal(t, int32(1), newConnCount.Load())
 
-	// A valid packet from the same peer must create a new connection.
+	// A ping from the same peer is answered without creating a connection.
 	rst = sendAndReadUDPDatagram(t, cli, []byte{0x40, 0x00, 0x55, 0x55})
 	requireResetWithMID(t, rst, 0x5555)
+	require.Equal(t, int32(1), newConnCount.Load())
+
+	// A valid request from the same peer must create a new connection.
+	resp := sendAndReadUDPDatagram(t, cli, []byte{0x50, 0x01, 0x66, 0x66})
+	require.Equal(t, byte(codes.NotFound), resp[1])
 	require.Equal(t, int32(2), newConnCount.Load())
 }
 
@@ -749,8 +763,8 @@ func TestServerOnCloseCanWaitForResponseFromAnotherPeer(t *testing.T) {
 	srvCh := make(chan *server.Server, 1)
 	var once sync.Once
 	pingResult := make(chan error, 1)
-	// The read loop is the only path that sees the closed connection, so it
-	// starts the close; the callback needs the read loop to receive the reply.
+	// The read loop starts the close of the connection it created for a
+	// malformed message; the callback needs the read loop to receive the reply.
 	srvCh <- serveUDP(ld, options.WithPeriodicRunner(func(func(time.Time) bool) {}),
 		options.WithOnNewConn(func(cc *client.Conn) {
 			if cc.RemoteAddr().String() != cliAddr {
@@ -770,10 +784,12 @@ func TestServerOnCloseCanWaitForResponseFromAnotherPeer(t *testing.T) {
 			})
 		}))
 
-	// Malformed CON: the server answers with RST and closes the new connection.
-	rst := sendAndReadUDPDatagram(t, cli, []byte{0x49, 0x01, 0x44, 0x44})
+	// Malformed CON request with a valid header (an option with the reserved
+	// delta 15): the server answers with RST and closes the new connection.
+	rst := sendAndReadUDPDatagram(t, cli, []byte{0x40, 0x01, 0x44, 0x44, 0xf0})
 	requireResetWithMID(t, rst, 0x4444)
-	// The next datagram makes the read loop finish closing the old connection.
+	// The close started right away; the read loop is not held up by the
+	// OnClose callback and still answers the peer, here a ping with a Reset.
 	rst = sendAndReadUDPDatagram(t, cli, []byte{0x40, 0x00, 0x55, 0x55})
 	requireResetWithMID(t, rst, 0x5555)
 	select {
@@ -827,7 +843,8 @@ func TestServerCleanUpConns(t *testing.T) {
 		require.NoError(t, errC)
 		<-cc.Done()
 	}()
-	err = cc.Ping(ctx)
+	// A request creates the server-side connection; a ping would not.
+	_, err = cc.Get(ctx, "/")
 	require.NoError(t, err)
 }
 
@@ -974,10 +991,10 @@ func TestServerInactiveMonitor(t *testing.T) {
 		checkClose.Release(1)
 	})
 
-	// send ping to create serverside connection
+	// A request creates the server-side connection; a ping would not.
 	ctxPing, cancel := context.WithTimeout(ctx, time.Second)
 	defer cancel()
-	err = cc.Ping(ctxPing)
+	_, err = cc.Get(ctxPing, "/")
 	require.NoError(t, err)
 
 	err = cc.Ping(ctxPing)
@@ -1052,10 +1069,10 @@ func TestServerKeepAliveMonitor(t *testing.T) {
 		checkClose.Release(1)
 	})
 
-	// send ping to create serverside connection
+	// A request creates the server-side connection; a ping would not.
 	ctx, cancel = context.WithTimeout(ctx, time.Second)
 	defer cancel()
-	err = cc.Ping(ctx)
+	_, err = cc.Get(ctx, "/")
 	require.NoError(t, err)
 
 	err = checkClose.Acquire(ctx, 2)

@@ -163,13 +163,23 @@ func TestServerConnRunsNoDefaultRequestMonitor(t *testing.T) {
 			}
 		}
 	}
-	ping(1)
+	// A request creates the connection: a ping from a peer without one is
+	// answered without creating it.
+	get := pool.NewMessage(context.Background())
+	get.SetType(message.NonConfirmable)
+	get.SetCode(codes.GET)
+	get.SetMessageID(1)
+	data, marshalErr := get.MarshalWithEncoder(coder.DefaultCoder)
+	require.NoError(t, marshalErr)
+	_, writeErr := peer.Write(data)
+	require.NoError(t, writeErr)
 	var cc *client.Conn
 	select {
 	case cc = <-conns:
 	case <-time.After(5 * time.Second):
 		t.Fatal("the server did not create a connection")
 	}
+	ping(1)
 	require.True(t, answered(1), "the ping was not answered")
 	cc.StopReceivedMessageProcessing()
 	ping(2)

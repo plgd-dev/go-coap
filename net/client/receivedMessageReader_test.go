@@ -795,3 +795,159 @@ func TestReceivedMessageReaderReplacedLoopStopsReading(t *testing.T) {
 		}
 	}
 }
+
+// A message a loop has taken from the queue but not yet counted as an active
+// handler still keeps the reader from being idle.
+func TestReceivedMessageReaderIdleWhileDequeuing(t *testing.T) {
+	cc := newReceivedMessageReaderTestClient()
+	reader := NewReceivedMessageReader(cc, 1)
+	dequeued := make(chan struct{})
+	proceed := make(chan struct{})
+	reader.afterDequeue = func() {
+		close(dequeued)
+		<-proceed
+	}
+	var proceedOnce sync.Once
+	release := func() { proceedOnce.Do(func() { close(proceed) }) }
+	defer func() {
+		// Unblock a loop paused by a failed assertion before stopping.
+		release()
+		close(cc.resume)
+		reader.StopAndWait()
+	}()
+	require.True(t, reader.Idle())
+
+	require.True(t, reader.Push(context.Background(), new(pool.Message)))
+	<-dequeued
+	// The queue is empty and no handler is counted yet.
+	require.Empty(t, reader.queue)
+	require.Zero(t, reader.private.activeHandlers.Load())
+	require.False(t, reader.Idle())
+
+	release()
+	<-cc.started
+	require.False(t, reader.Idle())
+	cc.resume <- struct{}{}
+	require.Eventually(t, reader.Idle, time.Second, time.Millisecond)
+}
+
+// A message queued by TryPush keeps the reader from being idle like one queued
+// by Push, also while a loop has taken it from the queue but not yet counted
+// it as an active handler; one TryPush could not queue is not counted.
+func TestReceivedMessageReaderIdleAfterTryPush(t *testing.T) {
+	cc := newReceivedMessageReaderTestClient()
+	reader := NewReceivedMessageReader(cc, 1)
+	dequeued := make(chan struct{})
+	proceed := make(chan struct{})
+	var once sync.Once
+	reader.afterDequeue = func() {
+		once.Do(func() {
+			close(dequeued)
+			<-proceed
+		})
+	}
+	var proceedOnce sync.Once
+	release := func() { proceedOnce.Do(func() { close(proceed) }) }
+	defer func() {
+		// Unblock a loop paused by a failed assertion before stopping.
+		release()
+		close(cc.resume)
+		reader.StopAndWait()
+	}()
+
+	queued, full := reader.TryPush(context.Background(), new(pool.Message))
+	require.True(t, queued)
+	require.False(t, full)
+	<-dequeued
+	require.Empty(t, reader.queue)
+	require.Zero(t, reader.private.activeHandlers.Load())
+	require.False(t, reader.Idle())
+
+	// The queue has room for one more; a third does not fit.
+	queued, _ = reader.TryPush(context.Background(), new(pool.Message))
+	require.True(t, queued)
+	queued, full = reader.TryPush(context.Background(), new(pool.Message))
+	require.False(t, queued)
+	require.True(t, full)
+	require.Equal(t, int32(2), reader.private.queued.Load())
+
+	release()
+	<-cc.started
+	cc.resume <- struct{}{}
+	<-cc.started
+	cc.resume <- struct{}{}
+	require.Eventually(t, reader.Idle, time.Second, time.Millisecond)
+}
+
+// Handlers run by RunHandler or GoHandler keep the reader from being idle, and
+// one started by GoHandler from a handler is counted before that handler
+// stops being counted.
+func TestReceivedMessageReaderIdleWithRunAndGoHandlers(t *testing.T) {
+	cc := newReceivedMessageReaderTestClient()
+	reader := NewReceivedMessageReader(cc, 1)
+	defer func() {
+		close(cc.resume)
+		reader.StopAndWait()
+	}()
+	release := make(chan struct{})
+	finished := make(chan struct{})
+	require.True(t, reader.RunHandler(func() {
+		require.False(t, reader.Idle())
+		require.True(t, reader.GoHandler(func() {
+			<-release
+			close(finished)
+		}))
+	}))
+	require.False(t, reader.Idle(), "a handler started by GoHandler is running")
+	close(release)
+	<-finished
+	require.Eventually(t, reader.Idle, time.Second, time.Millisecond)
+}
+
+// Every message a loop or drain takes from the queue is counted as busy once
+// and stops being counted once, whether it was queued by Push or sent on C
+// directly and whether it was processed or released by stop, so the busy
+// counter returns to zero and never drops below it.
+func TestReceivedMessageReaderBusyBalanced(t *testing.T) {
+	cc := newReceivedMessageReaderTestClient()
+	reader := NewReceivedMessageReader(cc, 2)
+	resumed := false
+	defer func() {
+		if !resumed {
+			close(cc.resume)
+		}
+		reader.StopAndWait()
+	}()
+
+	reader.C() <- new(pool.Message)
+	<-cc.started
+	require.True(t, reader.Push(context.Background(), new(pool.Message)))
+	cc.resume <- struct{}{}
+	<-cc.started
+	cc.resume <- struct{}{}
+	require.Eventually(t, reader.Idle, time.Second, time.Millisecond)
+	require.Zero(t, reader.private.busy.Load())
+	require.Zero(t, reader.private.queued.Load())
+
+	// One message is being processed, one was pushed and one sent on C: stop
+	// releases the two queued ones without processing them.
+	require.True(t, reader.Push(context.Background(), new(pool.Message)))
+	<-cc.started
+	require.True(t, reader.Push(context.Background(), new(pool.Message)))
+	reader.C() <- new(pool.Message)
+	stopped := make(chan struct{})
+	go func() {
+		reader.StopAndWait()
+		close(stopped)
+	}()
+	<-reader.private.stopping
+	close(cc.resume)
+	resumed = true
+	for range 2 {
+		<-cc.released
+	}
+	<-stopped
+	require.Zero(t, reader.private.busy.Load())
+	require.Zero(t, reader.private.queued.Load())
+	require.True(t, reader.Idle())
+}
