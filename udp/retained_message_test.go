@@ -27,29 +27,26 @@ import (
 const retainedTimeout = 8 * time.Second
 
 // retainedData is what a handler or a client may keep of a message after the
-// pool takes it back: the token, the option table, option values and the body
-// reader, with copies of their contents to compare against.
+// pool takes it back: the option table, option values and the body reader,
+// with copies of their contents to compare against. The token is not among
+// them, as Token returns a copy.
 type retainedData struct {
-	token   message.Token
 	options message.Options
 	query   []byte
 	body    io.ReadSeeker
 
-	wantToken   string
 	wantFormat  message.MediaType
 	wantQuery   string
 	wantPayload string
 }
 
 func retain(t *testing.T, msg interface {
-	Token() message.Token
 	Options() message.Options
 	Body() io.ReadSeeker
 }, payload string,
 ) retainedData {
 	t.Helper()
-	r := retainedData{token: msg.Token(), options: msg.Options(), body: msg.Body(), wantPayload: payload}
-	r.wantToken = string(r.token)
+	r := retainedData{options: msg.Options(), body: msg.Body(), wantPayload: payload}
 	format, err := r.options.GetUint32(message.ContentFormat)
 	require.NoError(t, err)
 	r.wantFormat = message.MediaType(format)
@@ -61,9 +58,6 @@ func retain(t *testing.T, msg interface {
 }
 
 func (r retainedData) check() error {
-	if string(r.token) != r.wantToken {
-		return fmt.Errorf("retained token %x, want %x", r.token, r.wantToken)
-	}
 	got, err := r.options.GetUint32(message.ContentFormat)
 	if err != nil || message.MediaType(got) != r.wantFormat {
 		return fmt.Errorf("retained content format %v: %w", got, err)
@@ -157,7 +151,7 @@ func retainedTransports(t *testing.T) []retainedTransport {
 	}
 }
 
-// TestRetainedMessageDataAfterRelease keeps the token, options and body of the
+// TestRetainedMessageDataAfterRelease keeps the options and body of the
 // first request a server handles and of the first response a client receives,
 // and checks that the messages that reuse them from the pools do not change
 // them.

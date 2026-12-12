@@ -13,3 +13,8 @@ func DecodeOptionsOf(m *Message) message.Options {
 func ValueBufferHintOf(m *Message) int {
 	return m.valueBufferHint
 }
+
+// OptionsHintOf returns the number of options m expects of its next message.
+func OptionsHintOf(m *Message) int {
+	return m.optionsHint
+}

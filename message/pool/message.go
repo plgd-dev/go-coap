@@ -44,8 +44,11 @@ type Message struct {
 	// valueBufferHint and optionsHint are the option value bytes and the number
 	// of options of the previous message, kept by Reset so that the next one
 	// allocates its value buffer and option table at once. They retain no data.
-	valueBufferHint    int
-	optionsHint        int
+	valueBufferHint int
+	optionsHint     int
+	// setterOptions reports that the setters allocated the option table, so
+	// that Reset learns optionsHint only from messages built by them.
+	setterOptions      bool
 	body               io.ReadSeeker
 	sequence           uint64
 	matchedByMessageID bool
@@ -99,6 +102,7 @@ func NewMessage(ctx context.Context) *Message {
 func (r *Message) prepareOptions() {
 	if r.msg.Options == nil {
 		r.msg.Options = make(message.Options, 0, max(r.optionsHint, minOptionsCapacity))
+		r.setterOptions = true
 	}
 	if r.valueBuffer == nil {
 		r.valueBuffer = emptyValueBuffer
@@ -226,8 +230,9 @@ func (r *Message) Reset() {
 	if r.valueBytes > 0 {
 		r.valueBufferHint = min(r.valueBytes, maxValueBufferSize)
 	}
-	if r.msg.Options != nil {
+	if r.setterOptions {
 		r.optionsHint = min(len(r.msg.Options), maxOptionsCapacity)
+		r.setterOptions = false
 	}
 	r.msg.Options = nil
 	r.msg.MessageID = -1
@@ -287,6 +292,7 @@ func (r *Message) ResetOptionsTo(in message.Options) {
 		r.prepareOptions()
 		if cap(r.msg.Options) < len(in) {
 			r.msg.Options = make(message.Options, 0, len(in))
+			r.setterOptions = true
 		}
 	}
 	opts, used, err := r.msg.Options.ResetOptionsTo(r.valueBuffer, in)
@@ -731,14 +737,18 @@ func (r *Message) decode(decoder Decoder) (int, error) {
 		n, err := decoder.Decode(r.bufferUnmarshal, &r.msg)
 		if errors.Is(err, message.ErrOptionsTooSmall) {
 			// The decoder needs room for more options than the table can hold.
-			// The table never grows beyond the limit, so the decoded options
-			// never exceed it either.
 			size := cap(r.decodeOptions)
 			if size < message.MaxDecodedOptions {
 				// increase buffer size and try again
-				r.decodeOptions = make(message.Options, 0, min(2*size, message.MaxDecodedOptions))
+				size = min(max(2*size, decodeOptionsCapacity), message.MaxDecodedOptions)
+				r.decodeOptions = make(message.Options, 0, size)
 				continue
 			}
+			n, err = -1, message.ErrTooManyOptions
+		}
+		if err == nil && len(r.msg.Options) > message.MaxDecodedOptions {
+			// A decoder may grow the table itself instead of asking for a
+			// larger one.
 			n, err = -1, message.ErrTooManyOptions
 		}
 		decoded := r.msg.Options
@@ -761,7 +771,9 @@ func (r *Message) decode(decoder Decoder) (int, error) {
 func (r *Message) UnmarshalWithDecoder(decoder Decoder, data []byte) (int, error) {
 	r.bufferUnmarshal = append(make([]byte, 0, len(data)), data...)
 	// A decoder may fail, or find no token or payload, before it sets them, so
-	// clear what an earlier decode set.
+	// clear what an earlier decode set. The type and message ID stay: a UDP
+	// reply to a message that failed to decode needs them.
+	r.msg.Code = codes.Empty
 	r.msg.Token = nil
 	r.msg.Payload = nil
 	r.body = nil

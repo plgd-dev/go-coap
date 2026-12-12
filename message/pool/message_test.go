@@ -382,11 +382,59 @@ func TestFailedDecodeClearsEarlierData(t *testing.T) {
 		// Too short for a header of either coder.
 		_, err := msg.UnmarshalWithDecoder(c.decoder, []byte{0xff})
 		require.Error(t, err)
+		require.Equal(t, codes.Empty, msg.Code())
 		require.Nil(t, msg.Token())
 		require.Empty(t, msg.Options())
 		require.Nil(t, msg.Body())
 		require.NotContains(t, msg.String(), "PayloadLen")
 	})
+}
+
+// growingDecoder decodes numOptions options into a table it allocates itself,
+// as a custom Decoder may do instead of returning ErrOptionsTooSmall.
+type growingDecoder struct {
+	numOptions int
+}
+
+func (d growingDecoder) Decode(buf []byte, m *message.Message) (int, error) {
+	m.Code = codes.GET
+	m.Options = make(message.Options, 0, 2*message.MaxDecodedOptions)
+	for range d.numOptions {
+		m.Options = append(m.Options, message.Option{ID: message.URIQuery, Value: buf[:1:1]})
+	}
+	return len(buf), nil
+}
+
+func TestDecodeLimitsOptionsOfGrowingDecoder(t *testing.T) {
+	msg := pool.NewMessage(context.Background())
+	_, err := msg.UnmarshalWithDecoder(growingDecoder{numOptions: message.MaxDecodedOptions}, []byte{'a'})
+	require.NoError(t, err)
+	require.Len(t, msg.Options(), message.MaxDecodedOptions)
+
+	_, err = msg.UnmarshalWithDecoder(growingDecoder{numOptions: message.MaxDecodedOptions + 1}, []byte{'a'})
+	require.ErrorIs(t, err, message.ErrTooManyOptions)
+	require.Empty(t, msg.Options())
+}
+
+func TestOptionsHintIgnoresDecodedMessages(t *testing.T) {
+	msg := pool.NewMessage(context.Background())
+	for range 2 {
+		require.NoError(t, msg.SetPath("/a/b"))
+		msg.Reset()
+	}
+	require.Equal(t, 2, pool.OptionsHintOf(msg))
+
+	// A decoded message with many options does not raise the hint.
+	req := pool.NewMessage(context.Background())
+	for i := range 10 {
+		req.AddOptionUint32(message.URIQuery, uint32(i))
+	}
+	data, err := req.MarshalWithEncoder(coder.DefaultCoder)
+	require.NoError(t, err)
+	_, err = msg.UnmarshalWithDecoder(coder.DefaultCoder, data)
+	require.NoError(t, err)
+	msg.Reset()
+	require.Equal(t, 2, pool.OptionsHintOf(msg))
 }
 
 func TestValueBufferHintFollowsLastMessage(t *testing.T) {
