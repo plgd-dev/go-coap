@@ -113,7 +113,8 @@ func TestWriteMessageSendsRequestBodyInBlocks(t *testing.T) {
 
 // A final response to a block before the last one ends the Block1 transfer of
 // a request written by WriteMessage (RFC 7959 section 2.3): the sender sends
-// no more blocks and drops the transfer, so its token is free again.
+// no more blocks and drops the transfer, so its token is free again. A
+// notification with the same token does not end it.
 func TestWriteMessageDropsRequestTransferEndedByFinalResponse(t *testing.T) {
 	sender := New(newTestClient(), time.Minute, func(err error) { t.Log(err) }, nil)
 	receiverAddr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5684}
@@ -132,6 +133,19 @@ func TestWriteMessageDropsRequestTransferEndedByFinalResponse(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.NotNil(t, sender.sendingMessagesCache.Load(token.Hash()))
+
+	// A notification of the observation that the registration refreshes with
+	// the same token (RFC 7641 section 3.3.1) does not end the upload.
+	notification := sender.cc.AcquireMessage(context.Background())
+	defer sender.cc.ReleaseMessage(notification)
+	notification.SetCode(codes.Content)
+	notification.SetToken(token)
+	notification.SetType(message.NonConfirmable)
+	notification.SetObserve(7)
+	notification.SetBody(bytes.NewReader([]byte("old")))
+	notificationResp := responsewriter.New(sender.cc.AcquireMessage(context.Background()), sender.cc)
+	sender.Handle(notificationResp, notification, SZX16, uint32(SZX1024.Size()), receiverAddr, func(*responsewriter.ResponseWriter[*testClient], *pool.Message) {})
+	require.NotNil(t, sender.sendingMessagesCache.Load(token.Hash()), "a notification must not end the upload")
 
 	resp := sender.cc.AcquireMessage(context.Background())
 	defer sender.cc.ReleaseMessage(resp)

@@ -3206,7 +3206,7 @@ func (b *BlockWise[C]) HandleWithResultAndUnpairedResponse(
 	if initialSkipsStored {
 		sendingMessageExist = false
 	}
-	b.dropWrittenRequestEndedBy(received.code, sendingExchangeKey)
+	b.dropWrittenRequestEndedBy(received, sendingExchangeKey)
 	if !sendingMessageExist || wantsToBeReceived(r) {
 		return b.handleIncomingMessage(w, r, received, newIncomingMessageContext(
 			maxSZX, maxMessageSize, remoteAddr,
@@ -3231,12 +3231,18 @@ func (b *BlockWise[C]) HandleWithResultAndUnpairedResponse(
 }
 
 // dropWrittenRequestEndedBy drops the transfer of a request written with
-// WriteMessage that a response with code ends before its last block is sent:
+// WriteMessage that the received response ends before its last block is sent:
 // a final response, unlike 2.31 Continue, means the peer takes no more blocks
 // of it (RFC 7959 section 2.3), so its token is free for a later request, e.g.
 // a new registration. A request sent with Do is removed by Do.
-func (b *BlockWise[C]) dropWrittenRequestEndedBy(code codes.Code, exchangeKey uint64) {
-	if !codes.IsResponseClassCode(code) || code == codes.Continue {
+//
+// A response with Observe does not end it: the peer answers a registration
+// with Observe only once it got the whole body, so such a response before the
+// last block is a notification of the observation that a registration with the
+// same token refreshes (RFC 7641 section 3.3.1), which goes on until the new
+// registration is complete.
+func (b *BlockWise[C]) dropWrittenRequestEndedBy(received receivedMessageSnapshot, exchangeKey uint64) {
+	if !codes.IsResponseClassCode(received.code) || received.code == codes.Continue || received.options.HasOption(message.Observe) {
 		return
 	}
 	element := b.sendingMessagesCache.Load(exchangeKey)
