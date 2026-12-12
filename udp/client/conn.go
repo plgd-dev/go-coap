@@ -1919,7 +1919,9 @@ func (cc *Conn) addResponseToCache(reqMessageID int32, resp *pool.Message) error
 }
 
 // pendingReceivedAt returns when the message mid still being processed was
-// received, or zero if it is not tracked.
+// received, or zero if it is not tracked, as with in-flight tracking disabled
+// (MaxPendingMessages zero): the response then expires ExchangeLifetime after
+// it is stored.
 func (cc *Conn) pendingReceivedAt(mid int32, now time.Time) time.Time {
 	cc.pendingMessagesMutex.Lock()
 	defer cc.pendingMessagesMutex.Unlock()

@@ -506,3 +506,40 @@ func TestMessageCacheRemembersEvictedEmptyAck(t *testing.T) {
 	require.Equal(t, responseCached, m.responseState("3", time.Now()))
 	require.Equal(t, responseUnknown, m.responseState("4", time.Now()))
 }
+
+// A full cache evicts the response that expires first, which can be the one
+// just stored, if its request was received earlier than the others.
+func TestMessageCacheEvictsLateStoreThatExpiresFirst(t *testing.T) {
+	m := newMessageCacheWithLimit(1)
+	storeResponse(t, m, "1", codes.Content)
+	msg := pool.NewMessage(context.Background())
+	msg.SetType(message.Acknowledgement)
+	msg.SetMessageID(2)
+	msg.SetCode(codes.Content)
+	require.NoError(t, m.storeReceived("2", msg, time.Now().Add(-100*time.Second)))
+	require.Equal(t, responseCached, m.responseState("1", time.Now()))
+	require.Equal(t, responseEvicted, m.responseState("2", time.Now()))
+	require.Equal(t, 1, m.length())
+	require.NoError(t, m.checkQueue())
+}
+
+// Without in-flight tracking, there is no receipt time: the response expires
+// ExchangeLifetime after it is stored.
+func TestMessageCacheWithoutPendingTrackingAnchorsAtStore(t *testing.T) {
+	session := newRecordingSession()
+	defer func() { require.NoError(t, session.Close()) }()
+	cfg := DefaultConfig
+	cfg.MaxPendingMessages = 0
+	cc := NewConnWithOpts(session, &cfg)
+	cache, ok := cc.responseMsgCache.(*messageCache)
+	require.True(t, ok)
+	_, err := cc.addPendingMessage(1, 1, time.Now().Add(-100*time.Second))
+	require.NoError(t, err)
+	resp := pool.NewMessage(context.Background())
+	resp.SetType(message.Acknowledgement)
+	resp.SetCode(codes.Changed)
+	resp.SetMessageID(1)
+	before := time.Now()
+	require.NoError(t, cc.addResponseToCache(1, resp))
+	require.False(t, entryExpiration(cache, "1").Before(before.Add(ExchangeLifetime)))
+}

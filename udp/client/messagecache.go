@@ -144,14 +144,16 @@ func (m *messageCache) storeReceived(key string, msg *pool.Message, receivedAt t
 		m.remove(entry)
 	}
 	m.expire(now)
-	for m.front != nil && uint64(len(m.entries)) >= uint64(m.maxEntries) {
+	cacheMsg := make([]byte, len(marshaledResp))
+	copy(cacheMsg, marshaledResp)
+	// Insert first: the response of a late store may itself be the one that
+	// expires first, and then it is the one evicted.
+	m.insert(&messageCacheEntry{key: key, data: cacheMsg, expires: expires, emptyAck: emptyAck})
+	for uint64(len(m.entries)) > uint64(m.maxEntries) {
 		evicted := m.front
 		m.remove(evicted)
 		m.addTombstone(evicted, now)
 	}
-	cacheMsg := make([]byte, len(marshaledResp))
-	copy(cacheMsg, marshaledResp)
-	m.insert(&messageCacheEntry{key: key, data: cacheMsg, expires: expires, emptyAck: emptyAck})
 	return nil
 }
 
@@ -259,8 +261,8 @@ const (
 	// EXCHANGE_LIFETIME and never blocks a message ID the peer may reuse
 	// (RFC 7252 §4.4). A duplicate stays recognised for at least
 	// ExchangeLifetime - tombstonePeriod (about 216 s) after its request was
-	// received, more than MAX_TRANSMIT_WAIT (93 s) with the default
-	// transmission parameters.
+	// received, more than MAX_TRANSMIT_SPAN + MAX_LATENCY (145 s), the
+	// latest a duplicate can arrive with the default transmission parameters.
 	tombstoneGenerations = 8
 	tombstonePeriod      = ExchangeLifetime / tombstoneGenerations
 	messageIDBitmapWords = (1 << 16) / 64

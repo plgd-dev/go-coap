@@ -93,6 +93,15 @@ is answered with the same response instead of being processed again
 received, so a duplicate that waits behind a slow handler is still not
 processed again.
 
+The time a message was received is taken from its in-flight record. With
+in-flight tracking disabled (`options.WithMaxPendingMessages(0)`), there is
+no such record, and the response is kept for 247 seconds after it was cached
+instead: after a slow handler, a message that reuses the ID after the
+exchange lifetime (RFC 7252 §4.4) can then get the cached response of the
+earlier message, as before this cache was bounded. Disabling in-flight
+tracking also lets a duplicate that arrives while the original is still
+being handled be processed again.
+
 The cache holds at most 1024 responses per connection by default. Configure
 the limit for UDP and DTLS clients and servers with
 `options.WithResponseMessageCacheMaxEntries`:
@@ -121,9 +130,9 @@ make the peer wait for a separate response that never comes; a peer that
 lost such a response and retransmits gets no answer and times out. Once the
 message ID is no longer remembered, a duplicate is processed as a new
 message. The cache fills at about 4 requests per second from one peer
-(1024 / 247 s) and evicts responses the peer may still retransmit at about
-11 requests per second (1024 / MAX_TRANSMIT_WAIT of 93 s); Block1 and
-Q-Block1 uploads cache one response per block. Raise the limit for peers
+(1024 / 247 s) and evicts responses whose duplicates may still arrive at
+about 7 requests per second (1024 / 145 s, MAX_TRANSMIT_SPAN plus
+MAX_LATENCY); Block1 and Q-Block1 uploads cache one response per block. Raise the limit for peers
 with a higher sustained request rate.
 
 The remembered message IDs take up to 72 KiB per connection, allocated when
@@ -132,8 +141,11 @@ ID is remembered with a granularity of an eighth of the exchange lifetime: it
 is forgotten up to about 31 seconds before its response would have expired,
 never after, so a message that reuses the ID after the exchange lifetime
 (RFC 7252 §4.4) is always processed. A duplicate stays recognised for at
-least 216 seconds after its original was received, more than
-MAX_TRANSMIT_WAIT (93 seconds), the longest a peer retransmits a request.
+least 216 seconds after its original was received. With the default
+transmission parameters, a peer sends its last retransmission at most
+MAX_TRANSMIT_SPAN (45 seconds) after the original, and a duplicate delayed
+in the network arrives at most MAX_TRANSMIT_SPAN + MAX_LATENCY (145 seconds)
+after it.
 
 `client.ExchangeLifetime`, and so all duplicate detection, assumes the default
 transmission parameters (RFC 7252 §4.8.2) on both sides. It is not
