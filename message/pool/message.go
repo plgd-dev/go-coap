@@ -646,6 +646,11 @@ func (r *Message) MatchedByMessageID() bool {
 	return r.matchedByMessageID
 }
 
+// Hijack takes ownership of a received message from the transport, which then
+// does not release it through ReleaseMessageIfNotHijacked; the new owner may
+// release it with ReleaseMessage when done. A handler must call it before it
+// returns. Responses written via the ResponseWriter are always released by the
+// transport: ReleaseMessage ignores Hijack.
 func (r *Message) Hijack() {
 	r.hijacked.Store(true)
 }
