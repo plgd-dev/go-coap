@@ -1015,7 +1015,9 @@ func (o MessagePoolOpt) UDPClientApply(cfg *udpClient.Config) {
 	cfg.MessagePool = o.messagePool
 }
 
-// WithMessagePool configure's message pool for acquire/releasing coap messages
+// WithMessagePool configure's message pool for acquire/releasing coap messages.
+// The pool keeps up to its maxNumMessages released messages until they are
+// acquired again; see pool.New.
 func WithMessagePool(messagePool *pool.Pool) MessagePoolOpt {
 	return MessagePoolOpt{
 		messagePool: messagePool,
