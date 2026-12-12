@@ -176,6 +176,26 @@ func WithLegacyACKBlock2Continuation() LegacyACKBlock2ContinuationOpt {
 	return LegacyACKBlock2ContinuationOpt{}
 }
 
+// EvictIdleConnectionsOpt configures when a UDP server at its connection limit
+// may evict an idle connection.
+type EvictIdleConnectionsOpt struct {
+	after time.Duration
+}
+
+func (o EvictIdleConnectionsOpt) UDPServerApply(cfg *udpServer.Config) {
+	cfg.EvictIdleConnectionsAfter = o.after
+}
+
+// WithEvictIdleConnectionsAfter lets a UDP server at its connection limit (see
+// WithMaxConnections) admit a new peer by evicting one of the connections that
+// have received a datagram least recently, if it has neither received nor sent
+// one for the given time (default: 45s) and has no work in flight. A value of
+// zero or less disables eviction, so a full server refuses new peers. See
+// udpServer.Config.EvictIdleConnectionsAfter.
+func WithEvictIdleConnectionsAfter(after time.Duration) EvictIdleConnectionsOpt {
+	return EvictIdleConnectionsOpt{after: after}
+}
+
 // EndpointMessageIDOverflowMode selects the UDP server MID cache overflow policy.
 type EndpointMessageIDOverflowMode = udpServer.EndpointMessageIDOverflowMode
 

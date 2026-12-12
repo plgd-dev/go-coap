@@ -45,6 +45,17 @@ func (h *TokenlessHandler[H]) Register(handler H) (func(bool), error) {
 	}, nil
 }
 
+// Pending reports whether a tokenless request is registered and waits for its
+// response or cleanup. It holds the handler's lock only to read the state and
+// calls out to nothing, so it may be called while holding other locks, such as
+// a server's lock around client.Conn.Idle; nothing may call back into such a
+// caller while holding the handler's lock.
+func (h *TokenlessHandler[H]) Pending() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.handler != nil
+}
+
 // Load returns the current handler, optionally consuming it. The registration
 // remains reserved until cleanup determines whether the request completed.
 func (h *TokenlessHandler[H]) Load(remove bool) (H, bool) {

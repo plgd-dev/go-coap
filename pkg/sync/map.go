@@ -96,7 +96,10 @@ func (m *Map[K, V]) CopyData() map[K]V {
 	return c
 }
 
-// Length returns number of stored values.
+// Length returns number of stored values. It holds the map's read lock only
+// to read the size, so it may be called while holding other locks (as
+// client.Conn.Idle is, under a server's lock); a function passed to the *WithFunc
+// methods runs under the map's lock and must not take such locks.
 func (m *Map[K, V]) Length() int {
 	m.mutex.RLock()
 	defer m.mutex.RUnlock()

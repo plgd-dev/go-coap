@@ -23,6 +23,9 @@ type ReceivedMessageReader[C ReceivedMessageReaderClient] struct {
 	// waitingHandOffs counts the handlers that replaced the loop by
 	// HandOffBeforeWait and still wait; guarded by private.mutex.
 	waitingHandOffs int
+	// afterDequeue, if set, is called by a loop right after it has taken a
+	// message from the queue; tests use it to pause the loop there.
+	afterDequeue func()
 
 	private struct {
 		mutex           sync.Mutex
@@ -35,9 +38,19 @@ type ReceivedMessageReader[C ReceivedMessageReaderClient] struct {
 		running         int // handlers RunHandler or GoHandler is running; guarded by mutex
 		drained         chan struct{}
 		activeHandlers  stdatomic.Int32
-		loops           sync.WaitGroup
-		pushers         sync.WaitGroup
-		handlers        sync.WaitGroup
+		// queued counts messages Push or TryPush is queuing or has queued that no loop
+		// has yet taken from the queue.
+		queued stdatomic.Int32
+		// busy counts the work Idle sees: a message from the moment Push or
+		// TryPush is called, or one sent on C from the moment a loop takes it,
+		// until its handler has returned or it has been released, and each
+		// handler run by RunHandler or GoHandler. Work started by a handler is
+		// counted before the handler stops being counted, so busy never drops
+		// to zero while work is in flight.
+		busy     stdatomic.Int32
+		loops    sync.WaitGroup
+		pushers  sync.WaitGroup
+		handlers sync.WaitGroup
 	}
 }
 
@@ -58,6 +71,8 @@ func NewReceivedMessageReader[C ReceivedMessageReaderClient](cc C, queueSize int
 			running         int
 			drained         chan struct{}
 			activeHandlers  stdatomic.Int32
+			queued          stdatomic.Int32
+			busy            stdatomic.Int32
 			loops           sync.WaitGroup
 			pushers         sync.WaitGroup
 			handlers        sync.WaitGroup
@@ -74,9 +89,68 @@ func NewReceivedMessageReader[C ReceivedMessageReaderClient](cc C, queueSize int
 	return &r
 }
 
+// Idle reports whether no handler is active and no received message waits to
+// be dispatched. A message pushed by Push or TryPush counts from the moment it is
+// called until its handler has returned or it has been released, and a handler
+// run by RunHandler or GoHandler while it runs. All of them are kept in one
+// counter, which a handler that starts more work does not let drop to zero in
+// between, so a true answer means that the reader was idle when Idle read it.
+// Idle is only best-effort for a message sent on the deprecated C: it is seen
+// while in the queue and from the moment a loop counts it, and mixing C with
+// Push can hide a message Push is still queuing. The answer may be stale as
+// soon as it is returned.
+func (r *ReceivedMessageReader[C]) Idle() bool {
+	return r.private.busy.Load() == 0 && len(r.queue) == 0
+}
+
+// reserve counts a message Push or TryPush is about to queue.
+func (r *ReceivedMessageReader[C]) reserve() {
+	r.private.busy.Add(1)
+	r.private.queued.Add(1)
+}
+
+// unreserve undoes reserve for a message that was not queued.
+func (r *ReceivedMessageReader[C]) unreserve() {
+	r.private.queued.Add(-1)
+	r.private.busy.Add(-1)
+}
+
+// dequeued stops counting a message taken from the queue as queued. A message
+// sent on C directly was not counted by reserve, so it starts counting as busy
+// here.
+func (r *ReceivedMessageReader[C]) dequeued() {
+	for {
+		n := r.private.queued.Load()
+		if n <= 0 {
+			r.private.busy.Add(1)
+			return
+		}
+		if r.private.queued.CompareAndSwap(n, n-1) {
+			return
+		}
+	}
+}
+
+// finished stops counting a message whose handler has returned or that was
+// released after a loop took it from the queue.
+func (r *ReceivedMessageReader[C]) finished() {
+	r.private.busy.Add(-1)
+}
+
 // C returns the channel to push received messages to.
+//
+// Deprecated: Use Push or TryPush. Idle is only best-effort for a message
+// sent on C: it is not counted between a loop taking it from the queue and
+// counting it, and mixing C with Push can hide a message Push is still
+// queuing.
 func (r *ReceivedMessageReader[C]) C() chan<- *pool.Message {
 	return r.queue
+}
+
+// QueueFull reports whether the queue of received messages is full, so that
+// TryPush would fail.
+func (r *ReceivedMessageReader[C]) QueueFull() bool {
+	return len(r.queue) >= cap(r.queue)
 }
 
 // Push queues a received message unless shutdown has started, ctx is done or
@@ -99,6 +173,7 @@ func (r *ReceivedMessageReader[C]) Push(ctx context.Context, req *pool.Message) 
 		return false
 	}
 	r.private.pushers.Add(1)
+	r.reserve()
 	r.private.mutex.Unlock()
 	defer r.private.pushers.Done()
 
@@ -106,12 +181,11 @@ func (r *ReceivedMessageReader[C]) Push(ctx context.Context, req *pool.Message) 
 	case r.queue <- req:
 		return true
 	case <-r.private.stopping:
-		return false
 	case <-ctx.Done():
-		return false
 	case <-r.cc.Done():
-		return false
 	}
+	r.unreserve()
+	return false
 }
 
 // TryPush queues a received message like Push, but without waiting for a
@@ -133,6 +207,7 @@ func (r *ReceivedMessageReader[C]) TryPush(ctx context.Context, req *pool.Messag
 		return false, false
 	}
 	r.private.pushers.Add(1)
+	r.reserve()
 	r.private.mutex.Unlock()
 	defer r.private.pushers.Done()
 
@@ -140,6 +215,7 @@ func (r *ReceivedMessageReader[C]) TryPush(ctx context.Context, req *pool.Messag
 	case r.queue <- req:
 		return true, false
 	default:
+		r.unreserve()
 		return false, true
 	}
 }
@@ -171,13 +247,18 @@ func (r *ReceivedMessageReader[C]) loop(loopDone chan struct{}, readingMessages 
 			return
 		// process received message until the queue is empty
 		case req := <-r.queue:
+			if r.afterDequeue != nil {
+				r.afterDequeue()
+			}
 			// Count the handler before checking stopping, so stop observes either
 			// the active handler or a loop that will not start one.
 			r.private.activeHandlers.Add(1)
+			r.dequeued()
 			select {
 			case <-r.private.stopping:
 				r.private.activeHandlers.Add(-1)
 				r.cc.ReleaseMessage(req)
+				r.finished()
 				return
 			default:
 			}
@@ -197,9 +278,11 @@ func (r *ReceivedMessageReader[C]) loop(loopDone chan struct{}, readingMessages 
 }
 
 // processReceivedMessage runs the processor for req as an active handler. The
-// handler stops being counted even if the processor exits its goroutine, so
-// that stopping does not wait for it forever.
+// handler stops being counted, first as active and then as busy, even if the
+// processor exits its goroutine, so that stopping does not wait for it forever
+// and Idle does not stay false.
 func (r *ReceivedMessageReader[C]) processReceivedMessage(req *pool.Message) {
+	defer r.finished()
 	defer r.private.activeHandlers.Add(-1)
 	r.cc.ProcessReceivedMessage(req)
 }
@@ -322,6 +405,7 @@ func (r *ReceivedMessageReader[C]) admitHandler() bool {
 		return false
 	}
 	r.private.activeHandlers.Add(1)
+	r.private.busy.Add(1)
 	r.private.running++
 	r.private.handlers.Add(1)
 	return true
@@ -329,6 +413,7 @@ func (r *ReceivedMessageReader[C]) admitHandler() bool {
 
 func (r *ReceivedMessageReader[C]) handlerDone() {
 	r.private.activeHandlers.Add(-1)
+	r.private.busy.Add(-1)
 	// running drops before handlers.Done, so a RunHandler that sees it above
 	// zero adds to a handlers counter that is above zero too.
 	r.private.mutex.Lock()
@@ -381,7 +466,9 @@ func (r *ReceivedMessageReader[C]) drain() {
 	for {
 		select {
 		case req := <-r.queue:
+			r.dequeued()
 			r.cc.ReleaseMessage(req)
+			r.finished()
 		default:
 			return
 		}

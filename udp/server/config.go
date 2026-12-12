@@ -34,6 +34,16 @@ type GetMIDFunc = func() int32
 // DefaultMaxEndpointMessageIDs is the default number of retained peer sequences.
 const DefaultMaxEndpointMessageIDs uint32 = 4096
 
+// DefaultEvictIdleConnectionsAfter is the default idle time after which a
+// connection may be evicted to make room for a new one at MaxConnections:
+// MAX_TRANSMIT_SPAN (RFC 7252 section 4.8.2), so that the peer has stopped
+// retransmitting a Confirmable request it sent before the connection went
+// idle. Duplicate detection (RFC 7252 section 4.5) is not preserved: the
+// evicted connection's message IDs and cached responses are lost, and a
+// duplicate the network delays for up to EXCHANGE_LIFETIME reaches a new
+// connection and is handled again, as after any close of a connection.
+const DefaultEvictIdleConnectionsAfter = 45 * time.Second
+
 // DefaultMaxConnections is the default number of connections a UDP server holds.
 const DefaultMaxConnections uint32 = 4096
 
@@ -155,6 +165,7 @@ var DefaultConfig = func() Config {
 		MaxPendingMessages:                  udpClient.DefaultMaxPendingMessages,
 		MaxConnections:                      DefaultMaxConnections,
 		ResponseMessageCacheMaxEntries:      udpClient.DefaultResponseMessageCacheMaxEntries,
+		EvictIdleConnectionsAfter:           DefaultEvictIdleConnectionsAfter,
 		EndpointMessageIDCache:              DefaultEndpointMessageIDCacheConfig(),
 		ClosingConnectionsLimit:             DefaultClosingConnectionsLimitConfig(),
 		WriteTimeout:                        5 * time.Second,
@@ -226,6 +237,27 @@ type Config struct {
 	// LegacyACKBlock2Continuation is off by default; see
 	// options.WithLegacyACKBlock2Continuation.
 	LegacyACKBlock2Continuation bool
+	// EvictIdleConnectionsAfter lets a server at MaxConnections admit a new peer
+	// by evicting a connection that has neither received nor sent a datagram for
+	// this long and has no work in flight: no active handler, no received
+	// message waiting for one, no confirmable message waiting for its
+	// acknowledgement, no request waiting for its response, no observation
+	// (see client.Conn.Idle) and no write in progress; a finished write to the
+	// peer counts as a datagram sent. Connections that have received a datagram
+	// least recently go first, in an approximate order; a
+	// connection NewConn finds or creates is protected until NewConn returns
+	// and then for TransmissionAcknowledgeTimeout. An evicted connection is
+	// closed like any other, so its OnClose callbacks run; its duplicate
+	// detection and a blockwise transfer in progress on it are lost. The server
+	// does not know about observations registered with its handlers or delayed
+	// responses, so it may evict their connections between two messages.
+	// A value of zero or less disables eviction, so a full server refuses new
+	// peers. With EndpointMessageIDFailClosed, a peer the full message ID cache
+	// refuses is refused before eviction, and the cache keeps the sequences of
+	// closed connections for a while, so size EndpointMessageIDCache.MaxEntries
+	// well above MaxConnections or eviction rarely admits anyone. See
+	// DefaultEvictIdleConnectionsAfter and docs/udp/udp.md.
+	EvictIdleConnectionsAfter time.Duration
 	// WriteTimeout bounds a UDP write, including time waiting for the shared
 	// socket. Nonpositive values disable the timeout; the default is five seconds.
 	WriteTimeout time.Duration

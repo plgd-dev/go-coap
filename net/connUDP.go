@@ -7,6 +7,7 @@ import (
 	"net"
 	"strings"
 	"sync"
+	stdatomic "sync/atomic"
 	"time"
 
 	"github.com/plgd-dev/go-coap/v3/internal/requestnotsent"
@@ -27,8 +28,16 @@ type UDPConn struct {
 	connection *net.UDPConn
 	errors     func(err error)
 	closed     atomic.Bool
-	writeOnce  sync.Once
-	writeGate  chan struct{}
+	// joinedGroups counts the memberships in joined, so that HasJoinedGroups
+	// does not take groupsMu.
+	joinedGroups stdatomic.Int32
+	groupsMu     sync.Mutex
+	// joined holds the memberships joined by JoinGroup and not left, so that
+	// leaving a group joined otherwise, for example through NetConn, does not
+	// cancel one of them.
+	joined    map[groupMembership]struct{}
+	writeOnce sync.Once
+	writeGate chan struct{}
 }
 
 type ControlMessage struct {
@@ -997,13 +1006,60 @@ func (c *UDPConn) SetMulticastLoopback(on bool) error {
 // depends on platforms and sometimes it might require routing
 // configuration.
 func (c *UDPConn) JoinGroup(ifi *net.Interface, group net.Addr) error {
-	return c.packetConn.JoinGroup(ifi, group)
+	c.groupsMu.Lock()
+	defer c.groupsMu.Unlock()
+	if err := c.packetConn.JoinGroup(ifi, group); err != nil {
+		return err
+	}
+	m := newGroupMembership(ifi, group)
+	if _, ok := c.joined[m]; !ok {
+		if c.joined == nil {
+			c.joined = make(map[groupMembership]struct{})
+		}
+		c.joined[m] = struct{}{}
+		c.joinedGroups.Store(int32(len(c.joined))) //nolint:gosec // bounded by the memberships the system allows
+	}
+	return nil
 }
 
 // LeaveGroup leaves the group address group on the interface ifi
 // regardless of whether the group is any-source group or source-specific group.
 func (c *UDPConn) LeaveGroup(ifi *net.Interface, group net.Addr) error {
-	return c.packetConn.LeaveGroup(ifi, group)
+	c.groupsMu.Lock()
+	defer c.groupsMu.Unlock()
+	if err := c.packetConn.LeaveGroup(ifi, group); err != nil {
+		return err
+	}
+	delete(c.joined, newGroupMembership(ifi, group))
+	c.joinedGroups.Store(int32(len(c.joined))) //nolint:gosec // bounded by the memberships the system allows
+	return nil
+}
+
+// groupMembership identifies a group joined on an interface.
+type groupMembership struct {
+	ifIndex int
+	group   string
+}
+
+func newGroupMembership(ifi *net.Interface, group net.Addr) groupMembership {
+	m := groupMembership{group: group.String()}
+	if ifi != nil {
+		m.ifIndex = ifi.Index
+	}
+	switch g := group.(type) {
+	case *net.UDPAddr:
+		m.group = g.IP.String()
+	case *net.IPAddr:
+		m.group = g.IP.String()
+	}
+	return m
+}
+
+// HasJoinedGroups reports whether c has joined a multicast group by JoinGroup
+// that it has not left. It counts only JoinGroup and LeaveGroup called on c,
+// not groups joined through NetConn or another wrapper of the socket.
+func (c *UDPConn) HasJoinedGroups() bool {
+	return c.joinedGroups.Load() > 0
 }
 
 // NetConn returns the underlying connection that is wrapped by c. The Conn returned is shared by all invocations of NetConn, so do not modify it.

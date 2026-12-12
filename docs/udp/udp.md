@@ -25,15 +25,112 @@ A closed connection frees its slot as soon as its close starts.
 Deployments that serve more than 4096 peers at once must raise the limit: from
 this version on, a server at the limit drops new peers instead of growing.
 
-Plain UDP does not authenticate source addresses. The limit bounds the memory
-that spoofed addresses can take, but they can still occupy every slot: each
-slot stays taken until its connection is closed by the inactivity monitor
-(16 seconds by default), so about `limit / 16` datagrams per second from
-spoofed addresses keep a default server full and new peers out. A server
-exposed to such traffic should size the limit to the peers it expects, close
-idle connections sooner with `options.WithInactivityMonitor`, and make sure the
-inactivity callback of a custom monitor or keepalive closes the connection: a
-callback that only logs leaves the connection, and its slot, in place.
+At the limit, the server makes room for a new peer by evicting an idle
+connection, one of those that have received a datagram least recently,
+provided it has neither received nor sent one for 45 seconds and has no work
+in flight: no active handler, no received message waiting for one, no
+confirmable message waiting for its acknowledgement, no request waiting for
+its response, no write in progress and no observation of the connection
+itself. A finished write to the peer counts as a datagram sent. One admission
+inspects at most eight connections, so a new peer can be refused although a
+connection further on could be evicted; a later admission inspects others. The
+order is only approximate: a connection that is busy when it is inspected
+moves to the front and is inspected again only later, and an admission stops
+at the first connection that has received a datagram within the idle time, so
+a busy connection that has become idle may be found only later. A connection
+that `NewConn` finds or creates is not evicted until `NewConn` returns, also
+while `OnNewConn` runs, and then for the ACK timeout (2 seconds by default),
+so that the caller can start an exchange on it; one it created, on which
+nothing has been received, can be evicted right after that. Such a connection
+keeps its place among the first candidates while it is protected, so a burst
+of eight or more `NewConn` calls at the limit can refuse new peers for that
+time. An evicted connection is closed like any other, so its OnClose callbacks
+run; a Block2 or Q-Block transfer in progress on it is lost, and the peer has
+to start it again. `options.WithEvictIdleConnectionsAfter` changes the idle
+time; a value of zero or less disables eviction, so a full server refuses new
+peers. Eviction never starts for a peer that is refused anyway, for example by
+a full fail-closed message ID cache, and not while the closing connections are
+at their server-wide limit (`MaxTotal`, see [Closing
+connections](#closing-connections)). A connection is not evicted either if its
+peer would then reach `MaxPerPeer` closing connections and be refused a new
+one; with `MaxPerPeer` 1, only a connection whose peer already has one closing
+is spared. The message ID cache keeps a peer's sequence for a while after its
+connection closes, so with `EndpointMessageIDFailClosed` (the default is
+fail-open) and `MaxEntries` close to the connection limit, a full server
+refuses most new peers before it can evict anything: size the cache well above
+the limit.
+
+An evicted connection takes its duplicate detection (RFC 7252 section 4.5)
+with it: the message IDs it has seen and the responses it has cached. A
+duplicate that reaches a new connection of the peer is handled again. The
+default idle time of 45 seconds, MAX_TRANSMIT_SPAN (RFC 7252 section 4.8.2),
+only ensures that the peer has stopped retransmitting a Confirmable request
+sent before the connection went idle; it does not cover a duplicate that the
+network delays, which may arrive for up to EXCHANGE_LIFETIME (247 seconds).
+The same holds whenever a connection closes, for example when the default
+inactivity monitor closes it after 16 seconds without a datagram from its
+peer, which happens before it can be evicted: eviction matters for servers
+with a longer inactivity timeout or a keepalive. A shorter idle time admits
+new peers sooner, at the cost of more duplicates handled twice.
+
+The server does not know which connections the application keeps for its own
+use. Eviction can close a connection between two messages of:
+
+- an observation registered with a handler of the server (RFC 7641) whose
+  notifications are sent less often than the idle time;
+- a request answered with a delayed separate response (RFC 7252 section
+  5.2.2) that the application sends later than the idle time;
+- any other exchange that the application starts on a connection it keeps,
+  such as server push.
+
+The OnClose callbacks of the connection run, but the peer is not told: an
+observer receives no notifications until it registers again. A server with
+such peers should size the limit to the peers it expects or raise the idle
+time.
+
+Only a Confirmable or Non-confirmable request with a well-formed header
+creates a connection. A datagram from a peer without one that cannot start
+anything on it, such as a CoAP ping, an ACK or a Reset, even one carrying a
+request code, a response nothing waits for or a message with a malformed
+header, creates none and takes no slot. A Confirmable one is answered with a
+Reset (RFC 7252 sections 4.2 and 4.3), unless it may have been sent to a
+multicast or broadcast address, where messages must be Non-confirmable (RFC
+7252 section 8.1); the others are ignored. A listener that receives no control
+messages, as on Windows, cannot see the destination address: it sends no such
+Reset if it is bound to a group address or has joined a multicast group
+through `UDPConn.JoinGroup`, and answers otherwise, also to a broadcast it
+cannot tell apart. A Confirmable or Non-confirmable response to a multicast
+request of the server that is still in progress is the exception and still
+reaches a connection; at the limit, each response to a discovery sent to a
+large group may evict an idle connection.
+
+This changes what a datagram from a new peer does: a CoAP ping, for example
+one a client sends to keep a NAT binding open, no longer creates a
+connection, and `OnNewConn` is not called for it. The ping is still answered
+with a Reset.
+
+A Reset that is not Empty is a format error (RFC 7252 section 4.2): UDP and
+DTLS connections ignore it, so it does not reach the handler.
+
+Plain UDP does not authenticate source addresses, so spoofed requests can
+fill the connection table. A connection from a spoofed address never sends
+again, so it is among the first to be closed or evicted, and new peers are
+still admitted once it has been idle long enough. An attacker that sends
+spoofed requests from new addresses at the limit divided by the lifetime of an
+idle connection per second still keeps the server full: with the default
+inactivity monitor, which closes a connection after 16 seconds, that is about
+4096 / 16 = 256 requests per second; with a longer inactivity timeout or a
+keepalive, eviction bounds the lifetime at the idle time, about 4096 / 45 =
+91 per second. A shorter idle time raises that rate at the cost of duplicate
+detection, as described above. The cost also falls on idle peers: at the
+limit, a peer silent for longer than the idle time loses its connection and
+is served by a new connection when it sends again. The limit is not per
+address: a single host, or one that can spoof addresses, can take every slot
+with requests from many addresses or source ports. Limiting connections per
+address is out of scope of this limit.
+
+An inactivity monitor or keepalive whose callback does not close the
+connection keeps it, and its slot, in place until it is evicted.
 
 ## Closing connections
 

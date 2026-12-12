@@ -970,3 +970,34 @@ func TestPacketConnReadFrom(t *testing.T) {
 		})
 	}
 }
+
+// fakeGroupPacketConn accepts every JoinGroup and LeaveGroup, as a socket
+// does whose groups are also joined by another wrapper.
+type fakeGroupPacketConn struct {
+	packetConn
+}
+
+func (fakeGroupPacketConn) JoinGroup(*net.Interface, net.Addr) error  { return nil }
+func (fakeGroupPacketConn) LeaveGroup(*net.Interface, net.Addr) error { return nil }
+
+func TestUDPConnHasJoinedGroupsCountsOnlyItsOwnMemberships(t *testing.T) {
+	c := &UDPConn{packetConn: fakeGroupPacketConn{}}
+	ifi := &net.Interface{Index: 1}
+	group := &net.UDPAddr{IP: net.IPv4(224, 0, 1, 187), Port: 5683}
+	other := &net.UDPAddr{IP: net.IPv4(224, 0, 1, 188), Port: 5683}
+
+	// Leaving a group joined otherwise does not cancel a later join.
+	require.NoError(t, c.LeaveGroup(ifi, other))
+	require.False(t, c.HasJoinedGroups())
+	require.NoError(t, c.JoinGroup(ifi, group))
+	require.True(t, c.HasJoinedGroups())
+
+	// A membership is counted once, whatever the port of the group address.
+	require.NoError(t, c.JoinGroup(ifi, &net.UDPAddr{IP: group.IP, Port: 1}))
+	require.NoError(t, c.LeaveGroup(ifi, other))
+	require.True(t, c.HasJoinedGroups())
+	require.NoError(t, c.LeaveGroup(&net.Interface{Index: 2}, group))
+	require.True(t, c.HasJoinedGroups())
+	require.NoError(t, c.LeaveGroup(ifi, group))
+	require.False(t, c.HasJoinedGroups())
+}

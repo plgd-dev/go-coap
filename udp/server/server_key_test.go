@@ -339,10 +339,10 @@ func TestFindPeerConnPrefersConnOfTheSameInterface(t *testing.T) {
 	remote := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 56832}
 	wildcard := &net.UDPAddr{Port: 5683}
 
-	first, created, err := s.getConnOn(l, remote, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 2), Port: 5683}, 1, true)
+	first, created, err := s.getConnOn(l, remote, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 2), Port: 5683}, 1, testLookup, true)
 	require.NoError(t, err)
 	require.True(t, created)
-	second, created, err := s.getConnOn(l, remote, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 3), Port: 5683}, 2, true)
+	second, created, err := s.getConnOn(l, remote, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 3), Port: 5683}, 2, testLookup, true)
 	require.NoError(t, err)
 	require.True(t, created)
 
@@ -355,7 +355,7 @@ func TestFindPeerConnPrefersConnOfTheSameInterface(t *testing.T) {
 		{ifIndex: 0, want: first},
 		{ifIndex: 3, want: first},
 	} {
-		cc, isNew, errG := s.getConnOn(l, remote, wildcard, tc.ifIndex, true)
+		cc, isNew, errG := s.getConnOn(l, remote, wildcard, tc.ifIndex, testLookup, true)
 		require.NoError(t, errG)
 		require.False(t, isNew)
 		require.Same(t, tc.want, cc, "ifIndex %d", tc.ifIndex)
@@ -363,7 +363,7 @@ func TestFindPeerConnPrefersConnOfTheSameInterface(t *testing.T) {
 
 	// An expired conn of the interface is skipped for an open one of another interface.
 	require.NoError(t, second.Close())
-	cc, created, err := s.getConnOn(l, remote, wildcard, 2, true)
+	cc, created, err := s.getConnOn(l, remote, wildcard, 2, testLookup, true)
 	require.NoError(t, err)
 	require.False(t, created)
 	require.Same(t, first, cc)
@@ -422,7 +422,7 @@ func TestGroupPacketErrorKeepsTheReusedPeerConnOpen(t *testing.T) {
 	defer s.Stop()
 	newConn := func(port int) *client.Conn {
 		remote := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: port}
-		cc, created, errG := s.getConnOn(l, remote, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 2), Port: 5683}, 0, true)
+		cc, created, errG := s.getConnOn(l, remote, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 2), Port: 5683}, 0, testLookup, true)
 		require.NoError(t, errG)
 		require.True(t, created)
 		return cc

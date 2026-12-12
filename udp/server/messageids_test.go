@@ -293,7 +293,8 @@ func TestServerReportsEndpointCapacity(t *testing.T) {
 	second, err := net.DialUDP("udp4", nil, listener.LocalAddr().(*net.UDPAddr))
 	require.NoError(t, err)
 	defer second.Close()
-	ping := []byte{0x40, 0x00, 0x00, 0x01}
+	// A request creates a connection; a ping from a peer without one does not.
+	ping := []byte{0x50, 0x01, 0x00, 0x01} // NON GET, MID 1
 	_, err = first.Write(ping)
 	require.NoError(t, err)
 	require.NoError(t, first.SetReadDeadline(time.Now().Add(time.Second)))
@@ -416,7 +417,8 @@ func TestServerFailOpenHandlesDatagramsAtCapacity(t *testing.T) {
 	second, err := net.DialUDP("udp4", nil, listener.LocalAddr().(*net.UDPAddr))
 	require.NoError(t, err)
 	defer second.Close()
-	ping := []byte{0x40, 0x00, 0x00, 0x01}
+	// A request creates a connection; a ping from a peer without one does not.
+	ping := []byte{0x50, 0x01, 0x00, 0x01} // NON GET, MID 1
 	for _, peer := range []*net.UDPConn{first, second} {
 		_, err = peer.Write(ping)
 		require.NoError(t, err)
@@ -424,7 +426,8 @@ func TestServerFailOpenHandlesDatagramsAtCapacity(t *testing.T) {
 		buf := make([]byte, 16)
 		n, readErr := peer.Read(buf)
 		require.NoError(t, readErr)
-		require.Equal(t, []byte{0x70, 0x00, 0x00, 0x01}, buf[:n])
+		require.GreaterOrEqual(t, n, 2)
+		require.Equal(t, byte(codes.NotFound), buf[1], "the request was not answered")
 	}
 	select {
 	case reportedErr := <-reported:
