@@ -45,9 +45,21 @@ type ControlMessage struct {
 }
 
 // IsGroup reports whether the packet was sent to a group: to a multicast
-// address, or to a broadcast address that the receiver marked with Group.
+// address, to the broadcast address 255.255.255.255 or 169.254.255.255, or to
+// a broadcast address that the receiver marked with Group.
 func (c *ControlMessage) IsGroup() bool {
-	return c != nil && (c.Group || c.Dst.IsMulticast())
+	return c != nil && (c.Group || c.Dst.IsMulticast() || isBroadcast(c.Dst))
+}
+
+// isBroadcast reports whether ip is a broadcast address known without the local networks: the limited
+// broadcast address 255.255.255.255, or 169.254.255.255, the broadcast address of the IPv4 link-local
+// network (RFC 3927, Section 2.1), which net.IP.IsLinkLocalUnicast reports as unicast.
+func isBroadcast(ip net.IP) bool {
+	ip4 := ip.To4()
+	if ip4 == nil {
+		return false
+	}
+	return ip4.Equal(net.IPv4bcast) || (ip4[0] == 169 && ip4[1] == 254 && ip4[2] == 255 && ip4[3] == 255)
 }
 
 // ReplySource returns the address a reply to the packet is sent from: its
@@ -78,6 +90,24 @@ func (c *ControlMessage) String() string {
 		sb.WriteString("Group, ")
 	}
 	return sb.String()
+}
+
+// ReplyIfIndex returns the interface a reply to the packet, sent back to peer, must leave through: the
+// interface the packet arrived on when the exchange is link-local, otherwise 0, which leaves the choice
+// to the routing table. The sender of a packet chooses the interface it arrives on, and a packet that
+// carries a forged source address and arrives on another interface must not redirect the traffic for
+// that address. A response to a multicast or broadcast request is unicast to the peer (RFC 7252,
+// Section 8.2), so a group destination does not pin the reply either, nor does an unknown one. A
+// link-local peer, or a link-local unicast destination, is reachable only on its own link, so the
+// arrival interface is kept for it.
+func (c *ControlMessage) ReplyIfIndex(peer net.IP) int {
+	if c == nil {
+		return 0
+	}
+	if peer.IsLinkLocalUnicast() || (c.Dst.IsLinkLocalUnicast() && !c.IsGroup()) {
+		return c.IfIndex
+	}
+	return 0
 }
 
 // GetIfIndex returns the interface index of the network interface. 0 means no interface index specified.

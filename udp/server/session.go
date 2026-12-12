@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -33,8 +34,9 @@ type Session struct {
 
 	cancel context.CancelFunc
 	raddr  *net.UDPAddr
-	// localIP is the source address of the messages that don't carry one.
-	localIP net.IP
+	// localIP is the source address of the messages that don't carry one: the local address the conn
+	// is keyed by, or the one a conn keyed by a wildcard local address adopted (see setLocalIP).
+	localIP atomic.Pointer[net.IP]
 
 	maxMessageSize uint32
 	mtu            uint16
@@ -170,10 +172,26 @@ func (s *Session) WriteMessage(req *pool.Message) error {
 // withLocalIP returns the control message with the local address of the session as the source address
 // when the control message doesn't carry one, e.g. for the response to a multicast request.
 func (s *Session) withLocalIP(cm *coapNet.ControlMessage) *coapNet.ControlMessage {
-	if len(s.localIP) == 0 || (cm != nil && len(cm.Src) > 0) {
+	localIP := s.localSource()
+	if len(localIP) == 0 || (cm != nil && len(cm.Src) > 0) {
 		return cm
 	}
-	return &coapNet.ControlMessage{IfIndex: cm.GetIfIndex(), Src: s.localIP}
+	return &coapNet.ControlMessage{IfIndex: cm.GetIfIndex(), Src: localIP}
+}
+
+// localSource returns the source address of the messages that don't carry one, or nil when the
+// system chooses it.
+func (s *Session) localSource() net.IP {
+	if ip := s.localIP.Load(); ip != nil {
+		return *ip
+	}
+	return nil
+}
+
+// setLocalIP makes a copy of ip the source address of the messages that don't carry one.
+func (s *Session) setLocalIP(ip net.IP) {
+	localIP := slices.Clone(ip)
+	s.localIP.Store(&localIP)
 }
 
 // WriteMulticastMessage sends multicast to the remote multicast address.
@@ -218,19 +236,20 @@ func (s *Session) WriteMulticastMessage(req *pool.Message, address *net.UDPAddr,
 }
 
 // resetControlMessage returns the control message of an RST answering a
-// datagram received with cm: it leaves on the interface the datagram arrived
-// on and, for a datagram sent to a group, not from the group address. withLocalIP
-// then sends it from the address of the conn, as its other messages.
-func resetControlMessage(cm *coapNet.ControlMessage) *coapNet.ControlMessage {
+// datagram received with cm: it leaves through ifIndex, the interface the conn
+// gives a reply to that datagram (client.Conn.ReplyInterface), and, for a
+// datagram sent to a group, not from the group address. withLocalIP then sends
+// it from the address of the conn, as its other messages.
+func resetControlMessage(cm *coapNet.ControlMessage, ifIndex int) *coapNet.ControlMessage {
 	if cm == nil {
 		return nil
 	}
-	return &coapNet.ControlMessage{IfIndex: cm.GetIfIndex(), Src: cm.ReplySource()}
+	return &coapNet.ControlMessage{IfIndex: ifIndex, Src: cm.ReplySource()}
 }
 
 // rejectMalformedConfirmable replies with RST to a malformed confirmable message
 // whose header could be parsed (RFC 7252 section 4.2). Unknown versions are silently ignored (section 3).
-func (s *Session) rejectMalformedConfirmable(cm *coapNet.ControlMessage, malformedErr *client.MalformedMessageError) {
+func (s *Session) rejectMalformedConfirmable(cc *client.Conn, cm *coapNet.ControlMessage, malformedErr *client.MalformedMessageError) {
 	if malformedErr.InvalidVersion {
 		return
 	}
@@ -245,7 +264,7 @@ func (s *Session) rejectMalformedConfirmable(cm *coapNet.ControlMessage, malform
 	ctx, cancel := writecontext.New(context.Background(), s.Context(), s.writeTimeout)
 	defer cancel()
 	writeOpts := []coapNet.UDPWriteOption{coapNet.WithContext(ctx), coapNet.WithRemoteAddr(s.raddr)}
-	if rstCM := s.withLocalIP(resetControlMessage(cm)); rstCM != nil {
+	if rstCM := s.withLocalIP(resetControlMessage(cm, cc.ReplyInterface(cm))); rstCM != nil {
 		writeOpts = append(writeOpts, coapNet.WithControlMessage(rstCM))
 	}
 	if err := s.connection.WriteWithOptions(rst, writeOpts...); err != nil {
@@ -291,7 +310,7 @@ func (s *Session) Run(cc *client.Conn) (err error) {
 				return err
 			}
 			// Malformed datagram must not tear down the session.
-			s.rejectMalformedConfirmable(cm, malformedErr)
+			s.rejectMalformedConfirmable(cc, cm, malformedErr)
 		}
 	}
 }

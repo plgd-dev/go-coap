@@ -2267,6 +2267,8 @@ type responseContext struct {
 	responseHandled bool
 	qResponse       bool
 	cacheResponse   bool
+	// reqControlMessage is the control message of the datagram that carried the request.
+	reqControlMessage *coapNet.ControlMessage
 }
 
 const cannotCacheResponseError = "cannot cache response"
@@ -2324,7 +2326,7 @@ func (cc *Conn) processRequestClassResponse(ctx responseContext, w *responsewrit
 	if ctx.reqIsRequest {
 		w.Message().SetModified(false)
 		if ctx.reqType == message.Confirmable {
-			return cc.writeEmptyAcknowledgement(ctx.reqMessageID, ctx.cacheResponse)
+			return cc.writeEmptyAcknowledgement(ctx.reqMessageID, ctx.cacheResponse, ctx.reqControlMessage)
 		}
 		return nil
 	}
@@ -2336,23 +2338,25 @@ func (cc *Conn) processRequestClassResponse(ctx responseContext, w *responsewrit
 		return nil
 	}
 	if ctx.reqType == message.Confirmable {
-		return cc.sendEmptyAcknowledgement(ctx.reqMessageID, w, ctx.cacheResponse)
+		return cc.sendEmptyAcknowledgement(ctx, w)
 	}
 	w.Message().SetType(message.Confirmable)
 	w.Message().SetMessageID(cc.GetMessageID())
 	return nil
 }
 
-func (cc *Conn) sendEmptyAcknowledgement(reqMessageID int32, w *responsewriter.ResponseWriter[*Conn], cacheResponse bool) error {
+func (cc *Conn) sendEmptyAcknowledgement(ctx responseContext, w *responsewriter.ResponseWriter[*Conn]) error {
 	// The request the handler made is sent as a new confirmable message even
 	// if the ACK cannot be written: a transient send error keeps the
 	// connection, and the cached ACK answers the peer's retransmission.
 	w.Message().SetType(message.Confirmable)
 	w.Message().SetMessageID(cc.GetMessageID())
-	return cc.writeEmptyAcknowledgement(reqMessageID, cacheResponse)
+	return cc.writeEmptyAcknowledgement(ctx.reqMessageID, ctx.cacheResponse, ctx.reqControlMessage)
 }
 
-func (cc *Conn) writeEmptyAcknowledgement(reqMessageID int32, cacheResponse bool) error {
+// writeEmptyAcknowledgement acknowledges the request reqMessageID, which a datagram with the control
+// message request carried.
+func (cc *Conn) writeEmptyAcknowledgement(reqMessageID int32, cacheResponse bool, request *coapNet.ControlMessage) error {
 	ack := cc.AcquireMessage(cc.Context())
 	defer cc.ReleaseMessage(ack)
 	ack.SetCode(codes.Empty)
@@ -2364,7 +2368,7 @@ func (cc *Conn) writeEmptyAcknowledgement(reqMessageID int32, cacheResponse bool
 	if err := cc.cacheResponseIfRequested(cacheResponse, reqMessageID, cannotCacheResponseError, ack); err != nil {
 		return err
 	}
-	cc.upsertControlInformation(ack)
+	cc.upsertReplyControlInformation(ack, request)
 	if err := cc.session.WriteMessage(ack); err != nil {
 		return fmt.Errorf(errFmtWriteResponse, err)
 	}
@@ -2522,6 +2526,7 @@ func (cc *Conn) handleRequest(w *responsewriter.ResponseWriter[*Conn], req *pool
 	}
 	qResponse := req.HasOption(message.QBlock1) || req.HasOption(message.QBlock2)
 	cacheResponse := !hasOSCOREContext(req.Context())
+	reqControlMessage := req.ControlMessage()
 	responseHandled := cc.handle(w, req) || matchedMessageID
 
 	err := cc.processResponse(responseContext{
@@ -2532,6 +2537,8 @@ func (cc *Conn) handleRequest(w *responsewriter.ResponseWriter[*Conn], req *pool
 		responseHandled: responseHandled,
 		qResponse:       qResponse,
 		cacheResponse:   cacheResponse,
+
+		reqControlMessage: reqControlMessage,
 	}, w)
 	if err != nil {
 		cc.handleResponseWriteError(err)
@@ -2625,6 +2632,8 @@ func (cc *Conn) processReceivedMessageWithHandler(req *pool.Message, handler con
 		qResponse:  qResponse,
 		observe:    reqObserve,
 		hasObserve: reqObserveErr == nil,
+		// The control message belongs to the datagram, not to the pooled message, so it outlives req.
+		controlMessage: req.ControlMessage(),
 	}
 	resp := cc.AcquireMessage(cc.Context())
 	resp.SetToken(reqToken)
@@ -2646,6 +2655,8 @@ type handlerRequest struct {
 	qResponse  bool
 	observe    uint32
 	hasObserve bool
+	// controlMessage is the control message of the datagram that carried the request.
+	controlMessage *coapNet.ControlMessage
 }
 
 func (cc *Conn) processHandlerResponse(
@@ -2685,7 +2696,7 @@ func (cc *Conn) processHandlerResponse(
 			return
 		}
 	}
-	cc.upsertControlInformation(w.Message())
+	cc.upsertReplyControlInformation(w.Message(), req.controlMessage)
 	if errW := cc.writeHandlerResponseForCode(req.code, w.Message(), afterWrite); errW != nil {
 		cc.handleResponseWriteError(errW)
 	}
@@ -2781,20 +2792,65 @@ func (cc *Conn) handlePong(w *responsewriter.ResponseWriter[*Conn], r *pool.Mess
 	cc.sendPong(w, r)
 }
 
+// setControlInformation takes in the control message of a datagram that reached the connection: it pins
+// the connection to the interface of a link-local exchange (pinInterface), and the destination of its
+// first unicast datagram becomes the source of the connection's later messages, such as notifications.
+//
+// A connection sends from one local address, the destination of the requests it answers (RFC 7252,
+// Section 5.3.2), as a notification must come from the destination of its registration (RFC 7641,
+// Section 3.2). The server gives a request sent to another local address a connection of its own, so a
+// later datagram never changes the source; a datagram sent to a group, which identifies no source, and
+// a datagram without a control message leave it as it is.
 func (cc *Conn) setControlInformation(cm *coapNet.ControlMessage) {
-	if cm == nil {
-		cc.interfaceIndex.Store(0)
-		cc.localAddr.Store(nil)
+	cc.pinInterface(cm)
+	// The source of a pinned connection is an address of its interface: a datagram that arrived on
+	// another one, which the server does not give such a connection, never provides it.
+	if pinned := int(cc.interfaceIndex.Load()); pinned != 0 && cm.GetIfIndex() != 0 && cm.GetIfIndex() != pinned {
 		return
 	}
+	if src := cm.ReplySource(); src != nil {
+		cc.localAddr.CompareAndSwap(nil, &src)
+	}
+}
 
-	cc.interfaceIndex.Store(int64(cm.GetIfIndex()))
-	src := cm.ReplySource()
-	if src == nil {
-		cc.localAddr.Store(nil)
+// pinInterface pins a connection whose exchanges are link-local to the interface its first datagram
+// arrived on, which then carries every message of the connection. An exchange is link-local when the
+// peer, or the local address it is sent to, is a link-local address: such an address is reachable only
+// on its own link, so routing cannot pick the interface. The server keys these connections by interface
+// (or by the zone of an IPv6 peer), so only datagrams from that interface reach them, except a
+// connection created by NewConn, which takes them only until it is pinned. Any datagram pins, well-formed
+// or not, as it may get a reply. Messages of any other exchange follow routing, as the sender of a
+// datagram chooses the interface it arrives on (see ControlMessage.ReplyIfIndex).
+func (cc *Conn) pinInterface(cm *coapNet.ControlMessage) {
+	if cm.GetIfIndex() == 0 {
 		return
 	}
-	cc.localAddr.Store(&src)
+	if ifIndex := cm.ReplyIfIndex(cc.remoteIP()); ifIndex != 0 {
+		cc.interfaceIndex.CompareAndSwap(0, int64(ifIndex))
+	}
+}
+
+// ReplyInterface returns the index of the interface a reply to a datagram received with cm leaves
+// through, or 0 when routing chooses it: the interface the connection is pinned to, otherwise the
+// arrival interface of a link-local exchange (see ControlMessage.ReplyIfIndex), otherwise 0. With a nil
+// cm it returns the pinned interface, which carries the messages that answer no datagram.
+func (cc *Conn) ReplyInterface(cm *coapNet.ControlMessage) int {
+	if pinned := int(cc.interfaceIndex.Load()); pinned != 0 {
+		return pinned
+	}
+	return cm.ReplyIfIndex(cc.remoteIP())
+}
+
+// remoteIP returns the IP address of the peer, or nil when it is unknown.
+func (cc *Conn) remoteIP() net.IP {
+	if cc.session == nil {
+		return nil
+	}
+	raddr, ok := cc.session.RemoteAddr().(*net.UDPAddr)
+	if !ok || raddr == nil {
+		return nil
+	}
+	return raddr.IP
 }
 
 func (cc *Conn) upsertControlInformation(msg *pool.Message) {
@@ -2929,6 +2985,9 @@ func (cc *Conn) process(cm *coapNet.ControlMessage, datagram []byte, nonBlocking
 	if cc.oscoreOuterBlockwiseErr != nil {
 		return cc.oscoreOuterBlockwiseErr
 	}
+	// Pinned before any path answers the datagram, such as an RST to a malformed message or a reply to
+	// an OSCORE request that cannot be processed.
+	cc.pinInterface(cm)
 	if pkgMath.CastTo[uint32](len(datagram)) > cc.session.MaxMessageSize() {
 		return fmt.Errorf("max message size(%v) was exceeded %v", cc.session.MaxMessageSize(), len(datagram))
 	}
@@ -3261,15 +3320,31 @@ func (cc *Conn) retransmitCachedOSCOREAcknowledgment(req *pool.Message, acknowle
 		return nil
 	}
 	resp.SetMessageID(req.MessageID())
-	resp.SetControlMessage(responseControlMessage(req.ControlMessage()))
+	resp.SetControlMessage(cc.responseControlMessage(req.ControlMessage()))
 	return cc.session.WriteMessage(resp)
 }
 
-func responseControlMessage(request *coapNet.ControlMessage) *coapNet.ControlMessage {
+// responseControlMessage returns the control message of a direct reply to a datagram received with request.
+func (cc *Conn) responseControlMessage(request *coapNet.ControlMessage) *coapNet.ControlMessage {
 	if request == nil {
 		return nil
 	}
-	return &coapNet.ControlMessage{IfIndex: request.GetIfIndex(), Src: request.ReplySource()}
+	return &coapNet.ControlMessage{IfIndex: cc.ReplyInterface(request), Src: request.ReplySource()}
+}
+
+// upsertReplyControlInformation sets the control message of a direct reply to a datagram received with
+// request, unless msg has one. Unlike upsertControlInformation, it leaves through the arrival interface
+// of a datagram sent to a link-local address, without pinning the connection to it.
+func (cc *Conn) upsertReplyControlInformation(msg *pool.Message, request *coapNet.ControlMessage) {
+	if request == nil {
+		cc.upsertControlInformation(msg)
+		return
+	}
+	reply := cc.responseControlMessage(request)
+	if reply.IfIndex < 1 && reply.Src == nil {
+		return
+	}
+	msg.UpsertControlMessage(reply)
 }
 
 func (cc *Conn) recordIncomingOSCOREResponse(mid int32, datagram []byte) {
@@ -3338,7 +3413,7 @@ func (cc *Conn) respondUnknownCriticalOptions(req *pool.Message, unknownCritical
 	resp.SetBody(bytes.NewReader([]byte(client.FormatUnknownCriticalOptionsDiagnostic(unknownCriticalOpts))))
 
 	cc.setControlInformation(req.ControlMessage())
-	cc.upsertControlInformation(resp)
+	cc.upsertReplyControlInformation(resp, req.ControlMessage())
 
 	if err := cc.session.WriteMessage(resp); err != nil {
 		return fmt.Errorf(errFmtWriteResponse, err)

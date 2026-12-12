@@ -183,6 +183,74 @@ A custom cache supplied through the lower-level `client.WithResponseMessageCache
 replaces the default cache. It must bound its own memory, and a duplicate whose
 response it no longer holds is processed again as a new message.
 
+## Interface selection
+
+UDP server messages to a peer with a routable address, including responses,
+resets, cached responses and later notifications, are sent from the address
+the peer sent its datagram to, but the operating system's routing table
+chooses the outgoing interface. The arrival interface of a datagram is chosen
+by its sender, so a datagram cannot pin the traffic for its source address to
+that interface. The same applies to requests sent to a multicast or broadcast
+address, including 255.255.255.255 and the IPv4 link-local broadcast address
+169.254.255.255: the response is unicast to the peer (RFC 7252, Section 8.2).
+
+A peer reachable through more than one interface, for example on overlapping
+subnets, is therefore reached through the interface the routing table selects,
+not the one its datagrams arrived on. Configure the routes, or the source-based
+routing rules, so that they lead to the peer.
+
+### Source address of later messages
+
+A connection sends its later messages, such as Observe notifications, from one
+local address: the destination of the first unicast request it received. A
+notification is a response, so it must come from the address its registration
+was sent to (RFC 7252, Section 5.3.2; RFC 7641, Section 3.2). A request sent to
+a group does not change it. A connection keyed by a wildcard local address, for
+example one created by `Server.NewConn` without a local address, takes the
+unicast requests of the first local address it gets one for, and then sends
+from that address too; a request the peer sends to another local address gets a
+connection of its own. Until it takes one, the system chooses the source: a
+connection created by `Server.NewConn` without a local address sends its first
+request from an address the system picks, and if the peer sends to another
+local address before it answers, the connection takes that address instead.
+Likewise, a later `Server.NewConn` with a local address that returns this
+connection makes it send from that address: a response to a request the
+connection sent earlier from the system-picked address then reaches a new
+connection. Give `Server.NewConn` a local address from the start when the
+source matters.
+
+### Link-local exchanges
+
+An exchange is link-local when the peer, or the local address it sends to, is a
+link-local address, which is reachable only on its own link. Its connection is
+pinned to the interface its first datagram arrived on, well-formed or not, and
+every message of the connection leaves through that interface; a connection to
+a link-local local address also sends from it, so its notifications match their
+registration. Such a connection is keyed by its interface: an IPv6 link-local
+peer by its zone, and an IPv4 link-local peer, or any peer sending to a
+link-local address of the server, by the arrival interface, since an IPv4
+link-local address is unique only on its own link (RFC 3927, Section 3.2). Peers
+with the same address on two links, or a datagram that forges the address of a
+peer on another link, get a connection and connection limits of their own. They
+share one message ID sequence, which belongs to the address, so a device
+reachable on two links never sees a message ID reused (RFC 7252, Section 4.4).
+A datagram a routable peer sends to a link-local address never continues on the
+peer's other connections, and the connection it gets takes none of the peer's
+group datagrams.
+
+`Server.NewConn` names no interface. When the peer already has a connection on
+an interface for the requested local address, NewConn returns it, the oldest
+one if there are several, so that the responses to its requests reach the
+connection that sent them. Otherwise the connection it creates knows no
+interface: it takes the peer's datagrams until the first of them pins it, and
+then only those of that interface.
+
+Pinning the interface keeps these messages on the link but does not choose the
+next hop: when a routable peer is not on the link, the system may still send
+them through a gateway on that interface, from the link-local address, which
+RFC 3927, Section 2.6.2 does not allow. Reach routable peers through a routable
+address of the server.
+
 ## Write deadlines and session closure
 
 Server writes use a five-second timeout by default, configurable with
