@@ -103,6 +103,9 @@ type Config struct {
 	// message ID remembered for most of its lifetime, so a late duplicate
 	// is not processed again. The limit counts responses, not bytes; see docs/udp/udp.md.
 	ResponseMessageCacheMaxEntries uint32
+	// LegacyACKBlock2Continuation is off by default; see
+	// options.WithLegacyACKBlock2Continuation.
+	LegacyACKBlock2Continuation bool
 	// WriteTimeout bounds network writes. Nonpositive values disable the timeout.
 	WriteTimeout time.Duration
 	// QBlockwiseMode is Disabled by default.
