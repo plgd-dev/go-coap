@@ -374,6 +374,12 @@ func (o MaxMessageSizeOpt) UDPClientApply(cfg *udpClient.Config) {
 }
 
 // WithMaxMessageSize limit size of processed message.
+//
+// A DTLS connection, like a UDP client connection, reads at most MTU bytes of a
+// datagram (see WithMTU) and drops and reports a larger one, so a limit above
+// the MTU does not apply to the datagrams it receives. A received datagram
+// over the limit is dropped and reported to the errors callback; a DTLS
+// connection rejects a confirmable one with a Reset and goes on.
 func WithMaxMessageSize(maxMessageSize uint32) MaxMessageSizeOpt {
 	return MaxMessageSizeOpt{maxMessageSize: maxMessageSize}
 }
@@ -406,7 +412,9 @@ func (o ErrorsOpt) UDPClientApply(cfg *udpClient.Config) {
 // WithErrors set function for logging error. Servers and connections call it
 // from their own goroutines, including those that Serve and connection
 // shutdown wait for, so it must not block on Serve returning, on Stop or on
-// OnClose callbacks.
+// OnClose callbacks. UDP and DTLS servers call it synchronously from the loop
+// that reads datagrams, for example to report dropped ones, so it should
+// return quickly.
 func WithErrors(errors ErrorFunc) ErrorsOpt {
 	return ErrorsOpt{errors: errors}
 }
@@ -1129,11 +1137,12 @@ func (o ReceivedMessageQueueSizeOpt) UDPClientApply(cfg *udpClient.Config) {
 
 // WithReceivedMessageQueueSize limit's message queue size for received messages. (default: 16)
 //
-// A UDP or DTLS connection keeps room for at least one message. A UDP server
-// drops a message for a peer whose queue is full instead of waiting, so that
-// it keeps serving the other peers; with Q-Block enabled, it keeps room for
-// twice MAX_PAYLOADS messages (RFC 9177 section 7.2), so a burst of payloads
-// fits.
+// A UDP or DTLS connection keeps room for at least one message. A UDP or DTLS
+// server drops a message for a peer whose queue is full instead of waiting, so
+// that it keeps reading (the UDP server its other peers, the DTLS server the
+// connection, DTLS alerts included) and reports the drops to the errors
+// callback; with Q-Block enabled, it keeps room for twice MAX_PAYLOADS
+// messages (RFC 9177 section 7.2), so a burst of payloads fits.
 func WithReceivedMessageQueueSize(receivedMessageQueueSize int) ReceivedMessageQueueSizeOpt {
 	return ReceivedMessageQueueSizeOpt{receivedMessageQueueSize: receivedMessageQueueSize}
 }

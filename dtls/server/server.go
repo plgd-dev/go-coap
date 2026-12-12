@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/plgd-dev/go-coap/v3/internal/acceptloop"
+	"github.com/plgd-dev/go-coap/v3/internal/queuefull"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
 	coapNet "github.com/plgd-dev/go-coap/v3/net"
@@ -222,6 +223,12 @@ func (s *Server) Stop() {
 	}
 }
 
+// receivedMessageQueueSize is the size of the received message queue of a
+// connection (see queuefull.ReceivedMessageQueueSize).
+func (s *Server) receivedMessageQueueSize() int {
+	return queuefull.ReceivedMessageQueueSize(s.cfg.ReceivedMessageQueueSize, s.cfg.QBlockwiseMode, s.cfg.QBlockwiseConfig)
+}
+
 func (s *Server) createConn(connection *coapNet.Conn, inactivityMonitor udpClient.InactivityMonitor, requestMonitor udpClient.RequestMonitorFunc) *udpClient.Conn {
 	createBlockWise := func(*udpClient.Conn) *blockwise.BlockWise[*udpClient.Conn] {
 		return nil
@@ -242,13 +249,13 @@ func (s *Server) createConn(connection *coapNet.Conn, inactivityMonitor udpClien
 			return bw
 		}
 	}
-	session := newSession(
+	session := newServerSession(
 		s.ctx,
 		connection,
 		s.cfg.MaxMessageSize,
 		s.cfg.MTU,
-		true,
 		s.cfg.WriteTimeout,
+		s.cfg.Errors,
 	)
 	cfg := udpClient.DefaultConfig
 	cfg.TransmissionNStart = s.cfg.TransmissionNStart
@@ -273,7 +280,7 @@ func (s *Server) createConn(connection *coapNet.Conn, inactivityMonitor udpClien
 	cfg.OSCOREErrorResponses = s.cfg.OSCOREErrorResponses
 	cfg.OSCOREOuterBlockwise = s.cfg.OSCOREOuterBlockwise
 	cfg.OSCOREOuterBlockwiseMaxReassembledPayloadSize = s.cfg.OSCOREOuterBlockwiseMaxReassembledPayloadSize
-	cfg.ReceivedMessageQueueSize = s.cfg.ReceivedMessageQueueSize
+	cfg.ReceivedMessageQueueSize = s.receivedMessageQueueSize()
 	cfg.ProcessReceivedMessage = s.cfg.ProcessReceivedMessage
 
 	cc := udpClient.NewConnWithOpts(

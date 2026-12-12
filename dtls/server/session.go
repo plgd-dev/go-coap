@@ -9,7 +9,9 @@ import (
 	"sync/atomic"
 	"time"
 
+	piondtls "github.com/pion/dtls/v3"
 	"github.com/plgd-dev/go-coap/v3/internal/onclose"
+	"github.com/plgd-dev/go-coap/v3/internal/queuefull"
 	"github.com/plgd-dev/go-coap/v3/internal/writecontext"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
@@ -38,6 +40,18 @@ type Session struct {
 
 	closeSocket  bool
 	writeTimeout time.Duration
+
+	// dropWhenQueueFull is set for server sessions: a datagram for a full
+	// received message queue is dropped, so that the connection is read, and
+	// DTLS records such as alerts are processed, while handlers are busy.
+	dropWhenQueueFull bool
+	// errors reports dropped datagrams; only Run uses it and the reporters,
+	// which rate-limit the reports of datagrams dropped for a full queue, over
+	// the max message size and of DTLS records pion/dtls dropped.
+	errors         func(error)
+	queueFull      queuefull.Reporter
+	oversized      queuefull.Reporter
+	droppedRecords queuefull.Reporter
 }
 
 func NewSession(
@@ -67,6 +81,9 @@ func newSession(
 		mtu:            mtu,
 		done:           make(chan struct{}),
 		writeTimeout:   writeTimeout,
+		errors: func(error) {
+			// Reporting is optional: drop errors until SetErrors installs a handler.
+		},
 	}
 	s.ctx.Store(&ctx)
 	return s
@@ -161,9 +178,120 @@ func (s *Session) rejectMalformedConfirmable(malformedErr *client.MalformedMessa
 	_ = s.connection.WriteWithContext(ctx, rst)
 }
 
+// SetErrors sets the function that reports datagrams the session drops, for
+// example those over the max message size. It must be called before Run.
+func (s *Session) SetErrors(errorsFunc func(error)) {
+	if errorsFunc == nil {
+		errorsFunc = func(error) {
+			// No handler: dropped datagrams are not reported.
+		}
+	}
+	s.errors = errorsFunc
+}
+
+// newServerSession creates the session of a connection accepted by a server: it
+// drops a datagram for a full received message queue, as the UDP server does,
+// and reports the drops to errorsFunc, as it reports datagrams over the max
+// message size.
+func newServerSession(
+	ctx context.Context,
+	connection *coapNet.Conn,
+	maxMessageSize uint32,
+	mtu uint16,
+	writeTimeout time.Duration,
+	errorsFunc func(error),
+) *Session {
+	s := newSession(ctx, connection, maxMessageSize, mtu, true, writeTimeout)
+	s.dropWhenQueueFull = true
+	s.SetErrors(errorsFunc)
+	return s
+}
+
+func (s *Session) process(cc *client.Conn, datagram []byte) error {
+	if !s.dropWhenQueueFull {
+		return cc.Process(nil, datagram)
+	}
+	err := cc.ProcessNonBlocking(nil, datagram)
+	if errors.Is(err, client.ErrReceivedMessageQueueFull) {
+		// Like a datagram lost in the network (RFC 7252 section 4.2 and 4.3):
+		// the peer retransmits a confirmable message.
+		s.queueFull.Report(s.errors, s.RemoteAddr(), err)
+		return nil
+	}
+	return err
+}
+
+// oversizedMessageError describes a datagram over the max message size, with
+// the type and message ID from its header, if it has one, so that a confirmable
+// message can be rejected with a Reset: dropped silently, it would be
+// retransmitted in vain (RFC 7252 section 4.2).
+func oversizedMessageError(datagram []byte, maxMessageSize uint32) *client.MalformedMessageError {
+	malformedErr := &client.MalformedMessageError{
+		Err: fmt.Errorf("max message size(%v) was exceeded %v", maxMessageSize, len(datagram)),
+	}
+	if len(datagram) >= 1 && datagram[0]>>6 != 1 {
+		malformedErr.InvalidVersion = true
+		return malformedErr
+	}
+	if len(datagram) >= 4 {
+		malformedErr.HasHeader = true
+		malformedErr.Type = message.Type((datagram[0] >> 4) & 0x3)
+		malformedErr.MessageID = int32(binary.BigEndian.Uint16(datagram[2:4]))
+	}
+	return malformedErr
+}
+
+// recordTooLargeMessage is the message of the temporary error that pion/dtls
+// returns from Read, once the handshake has completed, for a record larger than
+// the read buffer: it has consumed the record and sent nothing to the peer, so
+// the connection stays usable. The error is not exported, so it is matched by
+// message; should a pion/dtls update change it, such a record ends the session,
+// as it did before.
+//
+// Its other record-level temporary errors (application data of epoch 0, an
+// unhandled or invalid content type) come with a fatal alert that pion/dtls
+// sends to the peer, which then closes the connection (RFC 5246 section 7.2.2,
+// RFC 6347), so they end the session.
+const recordTooLargeMessage = "buffer is too small"
+
+// isDroppedRecordError reports whether a read failed for a DTLS record larger
+// than the read buffer, which pion/dtls dropped. Other temporary errors, such
+// as those of the handshake (run by the first read) and of the network (an
+// ICMP port unreachable reported as a refused connection), end the session.
+func isDroppedRecordError(err error) bool {
+	var temporaryErr *piondtls.TemporaryError
+	if !errors.As(err, &temporaryErr) || temporaryErr.Err == nil {
+		return false
+	}
+	// pion/dtls wraps every handshake error in a HandshakeError, so a message
+	// it might reuse on the handshake path is not taken for a dropped record.
+	var handshakeErr *piondtls.HandshakeError
+	if errors.As(err, &handshakeErr) {
+		return false
+	}
+	var opErr *net.OpError
+	if errors.As(temporaryErr.Err, &opErr) {
+		return false
+	}
+	return temporaryErr.Err.Error() == recordTooLargeMessage
+}
+
 // Run reads and processes requests from a connection, until the connection is closed.
+//
+// A datagram is read into a buffer of MTU bytes. A DTLS record larger than
+// that, which pion/dtls drops (see isDroppedRecordError), is dropped and
+// reported without a Reset, as nothing of it can be read. A
+// datagram that fits the buffer but exceeds the max message size is dropped
+// and reported, and rejected with a Reset if it is confirmable. Neither ends
+// the session, and their reports are rate-limited like those of a full queue.
+// A failed handshake, a network error (an ICMP port unreachable included), a
+// record that pion/dtls answers with a fatal alert, or a DTLS alert received
+// ends the session.
 func (s *Session) Run(cc *client.Conn) (err error) {
 	defer func() {
+		s.queueFull.Flush(s.errors)
+		s.oversized.Flush(s.errors)
+		s.droppedRecords.Flush(s.errors)
 		err1 := s.Close()
 		if err == nil {
 			err = err1
@@ -175,10 +303,22 @@ func (s *Session) Run(cc *client.Conn) (err error) {
 		readBuf := m
 		readLen, err := s.connection.ReadWithContext(s.Context(), readBuf)
 		if err != nil {
+			if s.Context().Err() == nil && isDroppedRecordError(err) {
+				s.droppedRecords.Report(s.errors, s.RemoteAddr(), fmt.Errorf("DTLS record larger than the read buffer MTU(%v): %w", s.mtu, err))
+				continue
+			}
 			return fmt.Errorf("cannot read from connection: %w", err)
 		}
 		readBuf = readBuf[:readLen]
-		err = cc.Process(nil, readBuf)
+		if pkgMath.CastTo[uint32](readLen) > s.maxMessageSize {
+			// Like the UDP session and server, drop it: a single datagram must
+			// not tear down the DTLS session.
+			oversizedErr := oversizedMessageError(readBuf, s.maxMessageSize)
+			s.oversized.Report(s.errors, s.RemoteAddr(), oversizedErr)
+			s.rejectMalformedConfirmable(oversizedErr)
+			continue
+		}
+		err = s.process(cc, readBuf)
 		if err != nil {
 			var malformedErr *client.MalformedMessageError
 			if !errors.As(err, &malformedErr) {

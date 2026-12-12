@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/plgd-dev/go-coap/v3/internal/queuefull"
 	"github.com/plgd-dev/go-coap/v3/internal/writecontext"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
@@ -38,10 +39,9 @@ type Server struct {
 	doneCancel        context.CancelFunc
 	cancel            context.CancelFunc
 
-	// queueFullDrops and queueFullReported rate-limit reports of messages
-	// dropped for a full received message queue (see reportQueueFull).
-	queueFullDrops    int
-	queueFullReported time.Time
+	// queueFull rate-limits reports of messages dropped for a full received
+	// message queue (see reportQueueFull).
+	queueFull queuefull.Reporter
 
 	connsMutex sync.Mutex
 	conns      map[string]*client.Conn
@@ -328,33 +328,15 @@ func (s *Server) handlePacketError(l *coapNet.UDPConn, cc *client.Conn, created 
 }
 
 // receivedMessageQueueSize is the size of the received message queue of a
-// connection. A message for a full queue is dropped, so with Q-Block enabled
-// the queue keeps room for twice MAX_PAYLOADS messages: a burst of payloads
-// (RFC 9177 section 7.2) then fits while the previous one is processed.
+// connection (see queuefull.ReceivedMessageQueueSize).
 func (s *Server) receivedMessageQueueSize() int {
-	size := s.cfg.ReceivedMessageQueueSize
-	if s.cfg.QBlockwiseMode == blockwise.QBlockwiseDisabled {
-		return size
-	}
-	qConfig, err := s.cfg.QBlockwiseConfig.Resolve()
-	if err != nil {
-		return size
-	}
-	return max(size, int(2*qConfig.MaxPayloads))
+	return queuefull.ReceivedMessageQueueSize(s.cfg.ReceivedMessageQueueSize, s.cfg.QBlockwiseMode, s.cfg.QBlockwiseConfig)
 }
 
 // reportQueueFull reports messages dropped for a full received message queue
-// at most once a second, with how many were dropped, so that a flood of
-// dropped datagrams does not flood the error log. Only Serve calls it.
+// at most once a second (see queuefull.Reporter). Only Serve calls it.
 func (s *Server) reportQueueFull(remoteAddr net.Addr, err error) {
-	s.queueFullDrops++
-	now := time.Now()
-	if !s.queueFullReported.IsZero() && now.Sub(s.queueFullReported) < time.Second {
-		return
-	}
-	s.cfg.Errors(fmt.Errorf("dropping incoming messages (%d dropped since the last report, the last from %v): %w", s.queueFullDrops, remoteAddr, err))
-	s.queueFullDrops = 0
-	s.queueFullReported = now
+	s.queueFull.Report(s.cfg.Errors, remoteAddr, err)
 }
 
 func (s *Server) handleProcessError(l *coapNet.UDPConn, cc *client.Conn, cm *coapNet.ControlMessage, err error) {
@@ -418,6 +400,8 @@ func (s *Server) Serve(l *coapNet.UDPConn) error {
 		s.handleInactivityMonitors(now)
 		return s.ctx.Err() == nil
 	})
+	// Report the drops that the rate limit has not reported yet.
+	defer s.queueFull.Flush(s.cfg.Errors)
 
 	for {
 		packet, err := s.readIncomingDatagram(l, m)
