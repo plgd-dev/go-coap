@@ -237,23 +237,23 @@ func oversizedMessageError(datagram []byte, maxMessageSize uint32) *client.Malfo
 	return malformedErr
 }
 
-// droppedRecordErrors are the messages of the temporary errors that pion/dtls
-// returns from Read for a single record it has consumed and dropped, with the
-// connection still usable: a record larger than the read buffer, application
-// data of epoch 0, and records of an invalid or unhandled content type. The
-// errors are not exported, so they are matched by message; should a pion/dtls
-// update change one, that record ends the session, as it did before.
-var droppedRecordErrors = map[string]struct{}{
-	"buffer is too small":             {},
-	"ApplicationData with epoch of 0": {},
-	"invalid content type":            {},
-	"unhandled contentType":           {},
-}
+// recordTooLargeMessage is the message of the temporary error that pion/dtls
+// returns from Read, once the handshake has completed, for a record larger than
+// the read buffer: it has consumed the record and sent nothing to the peer, so
+// the connection stays usable. The error is not exported, so it is matched by
+// message; should a pion/dtls update change it, such a record ends the session,
+// as it did before.
+//
+// Its other record-level temporary errors (application data of epoch 0, an
+// unhandled or invalid content type) come with a fatal alert that pion/dtls
+// sends to the peer, which then closes the connection (RFC 5246 section 7.2.2,
+// RFC 6347), so they end the session.
+const recordTooLargeMessage = "buffer is too small"
 
-// isDroppedRecordError reports whether a read failed for a single DTLS record
-// that pion/dtls dropped. Other temporary errors, those of the handshake (run
-// by the first read) and of the network, such as an ICMP port unreachable
-// reported as a refused connection, still end the session.
+// isDroppedRecordError reports whether a read failed for a DTLS record larger
+// than the read buffer, which pion/dtls dropped. Other temporary errors, such
+// as those of the handshake (run by the first read) and of the network (an
+// ICMP port unreachable reported as a refused connection), end the session.
 func isDroppedRecordError(err error) bool {
 	var temporaryErr *piondtls.TemporaryError
 	if !errors.As(err, &temporaryErr) || temporaryErr.Err == nil {
@@ -263,20 +263,20 @@ func isDroppedRecordError(err error) bool {
 	if errors.As(temporaryErr.Err, &opErr) {
 		return false
 	}
-	_, ok := droppedRecordErrors[temporaryErr.Err.Error()]
-	return ok
+	return temporaryErr.Err.Error() == recordTooLargeMessage
 }
 
 // Run reads and processes requests from a connection, until the connection is closed.
 //
 // A datagram is read into a buffer of MTU bytes. A DTLS record larger than
-// that, or another record pion/dtls drops (see isDroppedRecordError), is
-// dropped and reported without a Reset, as nothing of it can be read. A
+// that, which pion/dtls drops (see isDroppedRecordError), is dropped and
+// reported without a Reset, as nothing of it can be read. A
 // datagram that fits the buffer but exceeds the max message size is dropped
 // and reported, and rejected with a Reset if it is confirmable. Neither ends
 // the session, and their reports are rate-limited like those of a full queue.
-// A failed handshake, a network error (an ICMP port unreachable included) or
-// a DTLS alert other than for a dropped record ends the session.
+// A failed handshake, a network error (an ICMP port unreachable included), a
+// record that pion/dtls answers with a fatal alert, or a DTLS alert received
+// ends the session.
 func (s *Session) Run(cc *client.Conn) (err error) {
 	defer func() {
 		s.queueFull.Flush(s.errors)
@@ -294,7 +294,7 @@ func (s *Session) Run(cc *client.Conn) (err error) {
 		readLen, err := s.connection.ReadWithContext(s.Context(), readBuf)
 		if err != nil {
 			if s.Context().Err() == nil && isDroppedRecordError(err) {
-				s.droppedRecords.Report(s.errors, s.RemoteAddr(), fmt.Errorf("invalid DTLS record (read buffer MTU(%v)): %w", s.mtu, err))
+				s.droppedRecords.Report(s.errors, s.RemoteAddr(), fmt.Errorf("DTLS record larger than the read buffer MTU(%v): %w", s.mtu, err))
 				continue
 			}
 			return fmt.Errorf("cannot read from connection: %w", err)

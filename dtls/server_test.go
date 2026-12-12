@@ -872,7 +872,7 @@ func TestServerDropsRecordLargerThanMTU(t *testing.T) {
 	_, err = cc.Post(ctx, "/a", message.TextPlain, bytes.NewReader(make([]byte, 512)))
 	require.Error(t, err)
 	require.Eventually(t, func() bool {
-		return serverErrors.contains("invalid DTLS record (read buffer MTU(256))") && serverErrors.contains("buffer is too small")
+		return serverErrors.contains("DTLS record larger than the read buffer MTU(256)") && serverErrors.contains("buffer is too small")
 	}, Timeout, time.Millisecond)
 
 	ctx, cancel = context.WithTimeout(context.Background(), Timeout)
@@ -882,25 +882,43 @@ func TestServerDropsRecordLargerThanMTU(t *testing.T) {
 	require.Equal(t, codes.Changed, resp.Code())
 }
 
-// TestClientReportsRefusedHandshake verifies that a handshake that fails,
-// here because nothing listens on the port, ends the client connection with
-// its cause, and is not taken for a dropped DTLS record.
-func TestClientReportsRefusedHandshake(t *testing.T) {
-	l, err := net.ListenPacket("udp", "127.0.0.1:0")
-	require.NoError(t, err)
-	addr := l.LocalAddr().String()
-	require.NoError(t, l.Close())
-
-	var clientErrors errorRecorder
-	cc, err := dtls.Dial(addr, newPSKConfig(), options.WithErrors(clientErrors.record))
-	require.NoError(t, err)
-	select {
-	case <-cc.Done():
-	case <-time.After(Timeout):
-		t.Fatal("client connection did not end")
+// TestClientReportsFailedHandshake verifies that a failed handshake ends the
+// client connection and is reported, and is not taken for a dropped DTLS
+// record. Nothing listens on the closed port: the handshake fails with a
+// refused connection where the system reports the ICMP port unreachable, and
+// times out where it does not. The silent peer never answers, so the handshake
+// times out. The error text depends on the system, so it is not checked.
+func TestClientReportsFailedHandshake(t *testing.T) {
+	closedPort := func(t *testing.T) string {
+		l, err := net.ListenPacket("udp", "127.0.0.1:0")
+		require.NoError(t, err)
+		addr := l.LocalAddr().String()
+		require.NoError(t, l.Close())
+		return addr
 	}
-	require.Eventually(t, func() bool { return clientErrors.contains("connection refused") }, Timeout, time.Millisecond)
-	require.False(t, clientErrors.contains("invalid DTLS record"))
+	silentPeer := func(t *testing.T) string {
+		l, err := net.ListenPacket("udp", "127.0.0.1:0")
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = l.Close() })
+		return l.LocalAddr().String()
+	}
+	for name, peer := range map[string]func(t *testing.T) string{"closed port": closedPort, "silent peer": silentPeer} {
+		t.Run(name, func(t *testing.T) {
+			var clientErrors errorRecorder
+			cc, err := dtls.Dial(peer(t), newPSKConfig(),
+				options.WithHandshakeTimeout(500*time.Millisecond),
+				options.WithErrors(clientErrors.record),
+			)
+			require.NoError(t, err)
+			select {
+			case <-cc.Done():
+			case <-time.After(Timeout):
+				t.Fatal("client connection did not end")
+			}
+			require.Eventually(t, func() bool { return clientErrors.contains("cannot read from connection") }, Timeout, time.Millisecond)
+			require.False(t, clientErrors.contains("DTLS record larger than the read buffer"))
+		})
+	}
 }
 
 // TestClientReportsOversizedDatagram verifies that a DTLS client reports a
