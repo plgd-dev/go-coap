@@ -217,15 +217,24 @@ func (s *Session) WriteMulticastMessage(req *pool.Message, address *net.UDPAddr,
 	return writeErr
 }
 
+// remoteIP returns the IP address of raddr, or nil when raddr is nil.
+func remoteIP(raddr *net.UDPAddr) net.IP {
+	if raddr == nil {
+		return nil
+	}
+	return raddr.IP
+}
+
 // resetControlMessage returns the control message of an RST answering a
-// datagram received with cm: it leaves on the interface the datagram arrived
-// on and, for a datagram sent to a group, not from the group address. withLocalIP
-// then sends it from the address of the conn, as its other messages.
-func resetControlMessage(cm *coapNet.ControlMessage) *coapNet.ControlMessage {
+// datagram that peer sent with cm: it leaves on the interface the datagram
+// arrived on only when the exchange is link-local (see ReplyIfIndex) and, for a
+// datagram sent to a group, not from the group address. withLocalIP then sends
+// it from the address of the conn, as its other messages.
+func resetControlMessage(cm *coapNet.ControlMessage, peer net.IP) *coapNet.ControlMessage {
 	if cm == nil {
 		return nil
 	}
-	return &coapNet.ControlMessage{IfIndex: cm.GetIfIndex(), Src: cm.ReplySource()}
+	return &coapNet.ControlMessage{IfIndex: cm.ReplyIfIndex(peer), Src: cm.ReplySource()}
 }
 
 // rejectMalformedConfirmable replies with RST to a malformed confirmable message
@@ -245,7 +254,7 @@ func (s *Session) rejectMalformedConfirmable(cm *coapNet.ControlMessage, malform
 	ctx, cancel := writecontext.New(context.Background(), s.Context(), s.writeTimeout)
 	defer cancel()
 	writeOpts := []coapNet.UDPWriteOption{coapNet.WithContext(ctx), coapNet.WithRemoteAddr(s.raddr)}
-	if rstCM := s.withLocalIP(resetControlMessage(cm)); rstCM != nil {
+	if rstCM := s.withLocalIP(resetControlMessage(cm, remoteIP(s.raddr))); rstCM != nil {
 		writeOpts = append(writeOpts, coapNet.WithControlMessage(rstCM))
 	}
 	if err := s.connection.WriteWithOptions(rst, writeOpts...); err != nil {

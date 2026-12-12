@@ -387,16 +387,20 @@ func TestResolvePacketLocalAddrKeepsWildcardForBroadcast(t *testing.T) {
 func TestResetControlMessageLeavesFromTheConnAddress(t *testing.T) {
 	session := &Session{localIP: net.IPv4(127, 0, 0, 2).To4()}
 	group := &coapNet.ControlMessage{Dst: net.IPv4(127, 255, 255, 255).To4(), IfIndex: 4, Group: true}
-	rst := session.withLocalIP(resetControlMessage(group))
+	peer := net.IPv4(127, 0, 0, 9).To4()
+	rst := session.withLocalIP(resetControlMessage(group, peer))
 	require.True(t, rst.Src.Equal(net.IPv4(127, 0, 0, 2)), "an RST to a group datagram leaves from the conn address")
-	require.Equal(t, 4, rst.IfIndex)
+	require.Zero(t, rst.IfIndex, "routing picks the interface of an RST to a routable peer")
+	rst = session.withLocalIP(resetControlMessage(group, net.IPv4(169, 254, 0, 9).To4()))
+	require.Equal(t, 4, rst.IfIndex, "an RST to a link-local peer leaves on the arrival interface")
 
 	unicast := &coapNet.ControlMessage{Dst: net.IPv4(127, 0, 0, 3).To4(), IfIndex: 4}
-	rst = session.withLocalIP(resetControlMessage(unicast))
+	rst = session.withLocalIP(resetControlMessage(unicast, peer))
 	require.True(t, rst.Src.Equal(net.IPv4(127, 0, 0, 3)))
+	require.Zero(t, rst.IfIndex)
 
-	require.Nil(t, (&Session{}).withLocalIP(resetControlMessage(nil)))
-	rst = (&Session{}).withLocalIP(resetControlMessage(group))
+	require.Nil(t, (&Session{}).withLocalIP(resetControlMessage(nil, peer)))
+	rst = (&Session{}).withLocalIP(resetControlMessage(group, peer))
 	require.Nil(t, rst.Src, "the system chooses the source of an RST to a group datagram")
 }
 

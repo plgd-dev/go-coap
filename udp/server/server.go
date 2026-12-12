@@ -246,7 +246,7 @@ func (s *Server) maybeRejectMalformedConfirmable(l *coapNet.UDPConn, cc *client.
 	ctx, cancel := writecontext.New(context.Background(), s.ctx, s.cfg.WriteTimeout)
 	defer cancel()
 	writeOpts := []coapNet.UDPWriteOption{coapNet.WithContext(ctx), coapNet.WithRemoteAddr(raddr)}
-	rstCM := resetControlMessage(cm)
+	rstCM := resetControlMessage(cm, raddr.IP)
 	if session, ok := cc.Session().(*Session); ok {
 		rstCM = session.withLocalIP(rstCM)
 	}

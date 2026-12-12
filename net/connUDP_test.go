@@ -103,3 +103,30 @@ func TestControlMessageReplySource(t *testing.T) {
 	require.Nil(t, (&ControlMessage{Dst: stdnet.IPv4(192, 0, 2, 255).To4(), Group: true}).ReplySource())
 	require.Nil(t, (&ControlMessage{}).ReplySource())
 }
+
+func TestControlMessageReplyIfIndex(t *testing.T) {
+	globalPeer := stdnet.IPv4(198, 51, 100, 7).To4()
+	tests := []struct {
+		name string
+		cm   *ControlMessage
+		peer stdnet.IP
+		want int
+	}{
+		{name: "nil", cm: nil, peer: globalPeer, want: 0},
+		{name: "unknown destination", cm: &ControlMessage{IfIndex: 3}, peer: globalPeer, want: 3},
+		{name: "global unicast", cm: &ControlMessage{Dst: stdnet.IPv4(192, 0, 2, 1).To4(), IfIndex: 3}, peer: globalPeer, want: 0},
+		{name: "global unicast ipv6", cm: &ControlMessage{Dst: stdnet.ParseIP("2001:db8::1"), IfIndex: 3}, peer: stdnet.ParseIP("2001:db8::7"), want: 0},
+		{name: "multicast from global peer", cm: &ControlMessage{Dst: stdnet.IPv4(224, 0, 1, 187).To4(), IfIndex: 3}, peer: globalPeer, want: 0},
+		{name: "broadcast from global peer", cm: &ControlMessage{Dst: stdnet.IPv4(192, 0, 2, 255).To4(), IfIndex: 3, Group: true}, peer: globalPeer, want: 0},
+		{name: "link-local destination", cm: &ControlMessage{Dst: stdnet.IPv4(169, 254, 1, 1).To4(), IfIndex: 3}, peer: globalPeer, want: 3},
+		{name: "link-local ipv6 destination", cm: &ControlMessage{Dst: stdnet.ParseIP("fe80::1"), IfIndex: 3}, peer: nil, want: 3},
+		{name: "multicast from link-local peer", cm: &ControlMessage{Dst: stdnet.ParseIP("ff02::fd"), IfIndex: 3}, peer: stdnet.ParseIP("fe80::7"), want: 3},
+		{name: "global destination from link-local peer", cm: &ControlMessage{Dst: stdnet.IPv4(192, 0, 2, 1).To4(), IfIndex: 3}, peer: stdnet.IPv4(169, 254, 0, 7).To4(), want: 3},
+		{name: "unknown peer", cm: &ControlMessage{Dst: stdnet.IPv4(192, 0, 2, 1).To4(), IfIndex: 3}, peer: nil, want: 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			require.Equal(t, tt.want, tt.cm.ReplyIfIndex(tt.peer))
+		})
+	}
+}

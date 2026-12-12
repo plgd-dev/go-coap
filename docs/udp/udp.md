@@ -183,6 +183,19 @@ A custom cache supplied through the lower-level `client.WithResponseMessageCache
 replaces the default cache. It must bound its own memory, and a duplicate whose
 response it no longer holds is processed again as a new message.
 
+## Interface selection
+
+UDP server messages to a peer with a routable address, including responses,
+resets, cached responses and later notifications, are sent from the address
+the peer sent its datagram to, but the operating system's routing table
+chooses the outgoing interface. The arrival interface of a datagram is chosen
+by its sender, so a datagram cannot pin the traffic for its source address to
+that interface. The same applies to requests sent to a multicast or broadcast
+address: the response is unicast to the peer (RFC 7252, Section 8.2). The
+arrival interface is kept for datagrams sent to a link-local address and for
+every datagram from a link-local peer, whatever its destination, because such
+a peer is reachable only on its own link.
+
 ## Write deadlines and session closure
 
 Server writes use a five-second timeout by default, configurable with

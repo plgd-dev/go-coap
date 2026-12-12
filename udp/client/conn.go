@@ -2633,13 +2633,27 @@ func (cc *Conn) setControlInformation(cm *coapNet.ControlMessage) {
 		return
 	}
 
-	cc.interfaceIndex.Store(int64(cm.GetIfIndex()))
+	// Replies follow routing instead of an ingress interface chosen by the sender, unless the exchange is
+	// link-local.
+	cc.interfaceIndex.Store(int64(cm.ReplyIfIndex(cc.remoteIP())))
 	src := cm.ReplySource()
 	if src == nil {
 		cc.localAddr.Store(nil)
 		return
 	}
 	cc.localAddr.Store(&src)
+}
+
+// remoteIP returns the IP address of the peer, or nil when it is unknown.
+func (cc *Conn) remoteIP() net.IP {
+	if cc.session == nil {
+		return nil
+	}
+	raddr, ok := cc.session.RemoteAddr().(*net.UDPAddr)
+	if !ok || raddr == nil {
+		return nil
+	}
+	return raddr.IP
 }
 
 func (cc *Conn) upsertControlInformation(msg *pool.Message) {
@@ -3106,15 +3120,15 @@ func (cc *Conn) retransmitCachedOSCOREAcknowledgment(req *pool.Message, acknowle
 		return nil
 	}
 	resp.SetMessageID(req.MessageID())
-	resp.SetControlMessage(responseControlMessage(req.ControlMessage()))
+	resp.SetControlMessage(responseControlMessage(req.ControlMessage(), cc.remoteIP()))
 	return cc.session.WriteMessage(resp)
 }
 
-func responseControlMessage(request *coapNet.ControlMessage) *coapNet.ControlMessage {
+func responseControlMessage(request *coapNet.ControlMessage, peer net.IP) *coapNet.ControlMessage {
 	if request == nil {
 		return nil
 	}
-	return &coapNet.ControlMessage{IfIndex: request.GetIfIndex(), Src: request.ReplySource()}
+	return &coapNet.ControlMessage{IfIndex: request.ReplyIfIndex(peer), Src: request.ReplySource()}
 }
 
 func (cc *Conn) recordIncomingOSCOREResponse(mid int32, datagram []byte) {

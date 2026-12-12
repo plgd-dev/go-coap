@@ -2006,7 +2006,7 @@ func TestRetransmitCachedOSCOREResponse(t *testing.T) {
 	require.Equal(t, message.Acknowledgement, got.Type())
 	require.Equal(t, int32(mid), got.MessageID())
 	require.True(t, got.ControlMessage().Src.Equal(localAddress))
-	require.Equal(t, 9, got.ControlMessage().IfIndex)
+	require.Zero(t, got.ControlMessage().IfIndex, "a cached response to a routable peer follows routing, not the arrival interface")
 	require.True(t, got.HasOption(message.OSCORE))
 	body, err := got.ReadBody()
 	require.NoError(t, err)
@@ -2314,7 +2314,7 @@ func TestDuplicateOSCOREConfirmableResponseIsAcknowledged(t *testing.T) {
 	controlMessage := written.ControlMessage()
 	require.NotNil(t, controlMessage)
 	require.True(t, controlMessage.Src.Equal(localAddress))
-	require.Equal(t, 6, controlMessage.IfIndex)
+	require.Zero(t, controlMessage.IfIndex, "routing picks the interface of a reply to a routable peer")
 	cc.ReleaseMessage(duplicate)
 
 	changedOptions, _, err := (message.Options{}).SetObserve(make([]byte, 4), 2)
@@ -2870,7 +2870,7 @@ func TestOSCOREProcessingErrorResponseUsesRequestControlMessage(t *testing.T) {
 	responseControl := response.ControlMessage()
 	require.NotNil(t, responseControl)
 	require.True(t, responseControl.Src.Equal(requestControl.Dst))
-	require.Equal(t, requestControl.IfIndex, responseControl.IfIndex)
+	require.Zero(t, responseControl.IfIndex, "routing picks the interface of a reply to a routable peer")
 }
 
 func TestInternalOSCOREReplayStoreFailureIsDropped(t *testing.T) {

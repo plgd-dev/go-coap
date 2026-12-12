@@ -80,6 +80,23 @@ func (c *ControlMessage) String() string {
 	return sb.String()
 }
 
+// ReplyIfIndex returns the interface a reply to the packet, sent back to peer, must leave through: the
+// interface the packet arrived on when the exchange is link-local, otherwise 0, which leaves the choice
+// to the routing table. The sender of a packet chooses the interface it arrives on, and a packet that
+// carries a forged source address and arrives on another interface must not redirect the traffic for
+// that address. A response to a multicast request is unicast to the peer (RFC 7252, Section 8.2), so a
+// group destination does not pin the reply either. A link-local destination or peer is reachable only on
+// its own link, so the arrival interface is kept for it.
+func (c *ControlMessage) ReplyIfIndex(peer net.IP) int {
+	if c == nil {
+		return 0
+	}
+	if len(c.Dst) == 0 || c.Dst.IsLinkLocalUnicast() || peer.IsLinkLocalUnicast() {
+		return c.IfIndex
+	}
+	return 0
+}
+
 // GetIfIndex returns the interface index of the network interface. 0 means no interface index specified.
 func (c *ControlMessage) GetIfIndex() int {
 	if c == nil {

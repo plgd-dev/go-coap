@@ -656,7 +656,7 @@ func setReplayRecoveryEcho(processingErr error, resp *pool.Message) error {
 }
 
 func (cc *Conn) sendOSCOREProcessingErrorResponse(req, resp *pool.Message, protected bool) error {
-	resp.SetControlMessage(responseControlMessage(req.ControlMessage()))
+	resp.SetControlMessage(responseControlMessage(req.ControlMessage(), cc.remoteIP()))
 	if protected && req.Type() == message.Confirmable {
 		if err := cc.addResponseToCache(req.MessageID(), resp); err != nil {
 			return fmt.Errorf("cache OSCORE processing-error response: %w", err)
@@ -694,7 +694,7 @@ func (cc *Conn) retransmitOSCOREResponse(req *pool.Message, acknowledged bool) e
 	} else {
 		resp.SetType(message.NonConfirmable)
 	}
-	resp.SetControlMessage(responseControlMessage(req.ControlMessage()))
+	resp.SetControlMessage(responseControlMessage(req.ControlMessage(), cc.remoteIP()))
 	return cc.session.WriteMessage(resp)
 }
 
