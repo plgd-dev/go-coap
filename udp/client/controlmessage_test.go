@@ -24,7 +24,7 @@ func TestSetControlInformationNil(t *testing.T) {
 
 	cc.setControlInformation(nil)
 
-	require.Equal(t, int64(0), cc.interfaceIndex.Load())
+	require.Equal(t, int64(7), cc.interfaceIndex.Load(), "a datagram without control information keeps the pinned interface")
 	require.Nil(t, cc.localAddr.Load())
 }
 
@@ -69,9 +69,43 @@ func TestSetControlInformationBroadcastClearsAddress(t *testing.T) {
 	// The response is unicast to the peer (RFC 7252, Section 8.2), so routing picks its interface.
 	require.Zero(t, cc.interfaceIndex.Load())
 	require.Nil(t, cc.localAddr.Load())
-	require.Nil(t, responseControlMessage(cm, nil).Src, "a reply never comes from a broadcast address")
-	require.Zero(t, responseControlMessage(cm, net.IPv4(192, 0, 2, 5)).IfIndex)
-	require.Equal(t, 7, responseControlMessage(cm, net.IPv4(169, 254, 0, 5)).IfIndex)
+	require.Nil(t, cc.responseControlMessage(cm).Src, "a reply never comes from a broadcast address")
+	require.Zero(t, cc.responseControlMessage(cm).IfIndex)
+
+	linkLocal, session := newTestConnWithSession(t)
+	session.raddr = &net.UDPAddr{IP: net.IPv4(169, 254, 0, 5).To4(), Port: 5683}
+	require.Equal(t, 7, linkLocal.responseControlMessage(cm).IfIndex)
+}
+
+// TestSetControlInformationIPv4LinkLocalPeerKeepsFirstInterface checks that a datagram carrying the
+// source address of an IPv4 link-local peer but arriving on another interface does not move the
+// peer's traffic: unlike an IPv6 one, an IPv4 link-local address has no zone that would give it a
+// connection of its own on each link.
+func TestSetControlInformationIPv4LinkLocalPeerKeepsFirstInterface(t *testing.T) {
+	cc, session := newTestConnWithSession(t)
+	session.raddr = &net.UDPAddr{IP: net.IPv4(169, 254, 10, 20).To4(), Port: 5683}
+	dst := net.IPv4(169, 254, 1, 1).To4()
+
+	cc.setControlInformation(&coapNet.ControlMessage{Dst: dst, IfIndex: 2})
+	require.Equal(t, int64(2), cc.interfaceIndex.Load())
+
+	forged := &coapNet.ControlMessage{Dst: dst, IfIndex: 3}
+	cc.setControlInformation(forged)
+	require.Equal(t, int64(2), cc.interfaceIndex.Load(), "a datagram from another interface must not move the peer")
+	require.Equal(t, 2, cc.responseControlMessage(forged).IfIndex, "a direct reply leaves through the pinned interface")
+
+	req := cc.AcquireMessage(context.Background())
+	req.SetType(message.NonConfirmable)
+	req.SetCode(codes.Content)
+	token, err := message.GetToken()
+	require.NoError(t, err)
+	req.SetToken(token)
+	req.SetMessageID(7)
+	require.NoError(t, cc.WriteMessage(req))
+
+	written := session.lastWritten()
+	require.NotNil(t, written)
+	require.Equal(t, 2, written.ControlMessage().GetIfIndex())
 }
 
 func TestSetControlInformationMulticastDoesNotPinGlobalPeerInterface(t *testing.T) {

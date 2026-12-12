@@ -194,7 +194,11 @@ that interface. The same applies to requests sent to a multicast or broadcast
 address: the response is unicast to the peer (RFC 7252, Section 8.2). The
 arrival interface is kept for datagrams sent to a link-local address and for
 every datagram from a link-local peer, whatever its destination, because such
-a peer is reachable only on its own link.
+a peer is reachable only on its own link. The connection keeps the interface
+of the first such datagram: a later datagram that arrives on another interface
+does not move it. An IPv4 link-local address carries no zone, so without this
+a datagram with a forged link-local source address arriving on another link
+would draw the peer's traffic to that link.
 
 ## Write deadlines and session closure
 

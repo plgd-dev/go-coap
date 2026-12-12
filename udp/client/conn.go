@@ -2628,20 +2628,38 @@ func (cc *Conn) handlePong(w *responsewriter.ResponseWriter[*Conn], r *pool.Mess
 
 func (cc *Conn) setControlInformation(cm *coapNet.ControlMessage) {
 	if cm == nil {
-		cc.interfaceIndex.Store(0)
 		cc.localAddr.Store(nil)
 		return
 	}
 
 	// Replies follow routing instead of an ingress interface chosen by the sender, unless the exchange is
 	// link-local.
-	cc.interfaceIndex.Store(int64(cm.ReplyIfIndex(cc.remoteIP())))
+	if ifIndex := cm.ReplyIfIndex(cc.remoteIP()); ifIndex != 0 {
+		// The first interface stays: the arrival interface of a later datagram is chosen by its sender.
+		cc.interfaceIndex.CompareAndSwap(0, int64(ifIndex))
+	}
 	src := cm.ReplySource()
 	if src == nil {
 		cc.localAddr.Store(nil)
 		return
 	}
 	cc.localAddr.Store(&src)
+}
+
+// replyIfIndex returns the interface a reply to a datagram received with cm leaves through: none when
+// routing chooses it (see ControlMessage.ReplyIfIndex), otherwise the interface the connection is pinned
+// to, which is the arrival interface of its first link-local datagram. A forged datagram that arrives on
+// another interface with the source address of a link-local peer must not draw the replies to it, which
+// would happen with IPv4, whose link-local peers carry no zone that keeps them apart per link.
+func (cc *Conn) replyIfIndex(cm *coapNet.ControlMessage) int {
+	ifIndex := cm.ReplyIfIndex(cc.remoteIP())
+	if ifIndex == 0 {
+		return 0
+	}
+	if pinned := int(cc.interfaceIndex.Load()); pinned != 0 {
+		return pinned
+	}
+	return ifIndex
 }
 
 // remoteIP returns the IP address of the peer, or nil when it is unknown.
@@ -3120,15 +3138,16 @@ func (cc *Conn) retransmitCachedOSCOREAcknowledgment(req *pool.Message, acknowle
 		return nil
 	}
 	resp.SetMessageID(req.MessageID())
-	resp.SetControlMessage(responseControlMessage(req.ControlMessage(), cc.remoteIP()))
+	resp.SetControlMessage(cc.responseControlMessage(req.ControlMessage()))
 	return cc.session.WriteMessage(resp)
 }
 
-func responseControlMessage(request *coapNet.ControlMessage, peer net.IP) *coapNet.ControlMessage {
+// responseControlMessage returns the control message of a direct reply to a datagram received with request.
+func (cc *Conn) responseControlMessage(request *coapNet.ControlMessage) *coapNet.ControlMessage {
 	if request == nil {
 		return nil
 	}
-	return &coapNet.ControlMessage{IfIndex: request.ReplyIfIndex(peer), Src: request.ReplySource()}
+	return &coapNet.ControlMessage{IfIndex: cc.replyIfIndex(request), Src: request.ReplySource()}
 }
 
 func (cc *Conn) recordIncomingOSCOREResponse(mid int32, datagram []byte) {
