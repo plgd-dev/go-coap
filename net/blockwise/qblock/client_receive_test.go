@@ -194,6 +194,49 @@ func TestQBlock2FetchRecoveryPreservesSelectorBody(t *testing.T) {
 	require.Equal(t, []byte("selector"), body)
 }
 
+func TestQBlock2RepeatsOnlyUnacknowledgedIdempotentRequest(t *testing.T) {
+	tests := []struct {
+		name string
+		t    message.Type
+		code codes.Code
+		want bool
+	}{
+		{name: "CON POST", t: message.Confirmable, code: codes.POST, want: false},
+		{name: "CON GET", t: message.Confirmable, code: codes.GET, want: false},
+		{name: "NON POST", t: message.NonConfirmable, code: codes.POST, want: false},
+		{name: "NON PATCH", t: message.NonConfirmable, code: codes.PATCH, want: false},
+		{name: "NON GET", t: message.NonConfirmable, code: codes.GET, want: true},
+		{name: "NON PUT", t: message.NonConfirmable, code: codes.PUT, want: true},
+		{name: "NON FETCH", t: message.NonConfirmable, code: codes.FETCH, want: true},
+		{name: "NON iPATCH", t: message.NonConfirmable, code: codes.IPATCH, want: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			client := newTestClient()
+			engine := New(client, nil)
+			request := client.AcquireMessage(context.Background())
+			defer client.ReleaseMessage(request)
+			request.SetType(tt.t)
+			request.SetCode(tt.code)
+			request.SetToken(message.Token("original"))
+			exchange := &qObserveExchange{}
+			receiver := q2BodyReceiver[*testClient]{
+				b: engine, req: request, exchange: exchange, szx: SZX16, maxSZX: SZX16, requestedSet: -1,
+			}
+			require.Equal(t, tt.want, receiver.repeatable())
+
+			require.NoError(t, receiver.send([]int64{0}, true, false))
+			require.NoError(t, receiver.recover(context.DeadlineExceeded))
+			wantSent := 1
+			if tt.want {
+				wantSent = 2
+			}
+			require.Len(t, exchange.sent, wantSent, "only an unacknowledged idempotent request is sent again")
+			require.Equal(t, 1, receiver.retries, "waiting for the response still backs off")
+		})
+	}
+}
+
 func TestCopyRequestBodyErrorsAndEmptyBody(t *testing.T) {
 	seekErr := errors.New("seek failed")
 	readErr := errors.New("read failed")
