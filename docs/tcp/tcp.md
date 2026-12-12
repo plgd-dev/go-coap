@@ -25,6 +25,12 @@ On TCP and TLS a message over the limit is rejected with
 connection is closed. The limit also applies to UDP and DTLS; see the
 [UDP guide](../udp/udp.md#incoming-option-limit).
 
+## Unknown critical options
+
+The 4.02 Bad Option diagnostic for a request is limited so the reply is no
+larger than the triggering message. The diagnostic option list may therefore
+be truncated (marked with `,...`) or omitted.
+
 ## Server handshake limits
 
 TCP-TLS servers allow at most 1,024 concurrent handshakes by default, with a

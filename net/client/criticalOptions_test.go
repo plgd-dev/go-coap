@@ -1,6 +1,7 @@
 package client
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/plgd-dev/go-coap/v3/message"
@@ -65,4 +66,67 @@ func TestGetUnknownCriticalOptionsRepeated(t *testing.T) {
 func TestFormatUnknownCriticalOptionsDiagnostic(t *testing.T) {
 	diagnostic := FormatUnknownCriticalOptionsDiagnostic([]message.OptionID{13, 99})
 	require.Equal(t, "unknown critical option(s): 13,99", diagnostic)
+}
+
+func TestFormatBoundedUnknownCriticalOptionsDiagnostic(t *testing.T) {
+	opts := []message.OptionID{9, 1001, 1003, 65001}
+	full := FormatUnknownCriticalOptionsDiagnostic(opts)
+	require.Equal(t, full, string(FormatBoundedUnknownCriticalOptionsDiagnostic(opts, len(full))))
+	require.Equal(t, full, string(FormatBoundedUnknownCriticalOptionsDiagnostic(opts, len(full)+10)))
+	for maxSize := -1; maxSize < len(full); maxSize++ {
+		diagnostic := string(FormatBoundedUnknownCriticalOptionsDiagnostic(opts, maxSize))
+		require.LessOrEqual(t, len(diagnostic), max(maxSize, 0), "maxSize=%d diagnostic=%q", maxSize, diagnostic)
+		if diagnostic != "" && diagnostic != "9,1001,1003,65001" {
+			require.True(t, strings.HasSuffix(diagnostic, ",..."), "maxSize=%d diagnostic=%q", maxSize, diagnostic)
+		}
+	}
+	require.Equal(t, "9,1001,1003,65001", string(FormatBoundedUnknownCriticalOptionsDiagnostic(opts, len("unknown critical option(s): 9,..."))))
+	require.Nil(t, FormatBoundedUnknownCriticalOptionsDiagnostic(nil, 100))
+}
+
+func TestFormatBoundedUnknownCriticalOptionsDiagnosticWithoutPrefix(t *testing.T) {
+	single := []message.OptionID{9}
+	full := FormatUnknownCriticalOptionsDiagnostic(single)
+	require.Nil(t, FormatBoundedUnknownCriticalOptionsDiagnostic(single, 0))
+	for maxSize := 1; maxSize < len(full); maxSize++ {
+		// A complete list is never marked as truncated.
+		require.Equal(t, "9", string(FormatBoundedUnknownCriticalOptionsDiagnostic(single, maxSize)), "maxSize=%d", maxSize)
+	}
+	require.Equal(t, full, string(FormatBoundedUnknownCriticalOptionsDiagnostic(single, len(full))))
+
+	opts := []message.OptionID{9, 1001, 65001}
+	require.Nil(t, FormatBoundedUnknownCriticalOptionsDiagnostic(opts, 4))
+	require.Equal(t, "9,...", string(FormatBoundedUnknownCriticalOptionsDiagnostic(opts, 5)))
+	require.Equal(t, "9,...", string(FormatBoundedUnknownCriticalOptionsDiagnostic(opts, 9)))
+	require.Equal(t, "9,1001,...", string(FormatBoundedUnknownCriticalOptionsDiagnostic(opts, 10)))
+	require.Equal(t, "9,1001,65001", string(FormatBoundedUnknownCriticalOptionsDiagnostic(opts, 12)))
+	// A complete list without the prefix is preferred to a truncated one with it.
+	require.Equal(t, "9,1001,65001", string(FormatBoundedUnknownCriticalOptionsDiagnostic(opts, 39)))
+	require.Equal(t, FormatUnknownCriticalOptionsDiagnostic(opts), string(FormatBoundedUnknownCriticalOptionsDiagnostic(opts, 40)))
+
+	many := []message.OptionID{9}
+	for id := message.OptionID(1001); id < 1041; id += 2 {
+		many = append(many, id)
+	}
+	require.Equal(t, "unknown critical option(s): 9,1001,...", string(FormatBoundedUnknownCriticalOptionsDiagnostic(many, 38)))
+}
+
+func TestFormatBoundedUnknownCriticalOptionsDiagnosticManyOptions(t *testing.T) {
+	opts := make([]message.OptionID, 0, 100000)
+	for i := range 100000 {
+		opts = append(opts, message.OptionID(1001+2*(i%30000)))
+	}
+	const maxSize = 64
+	allocs := testing.AllocsPerRun(10, func() {
+		diagnostic := FormatBoundedUnknownCriticalOptionsDiagnostic(opts, maxSize)
+		if len(diagnostic) > maxSize {
+			panic("diagnostic exceeds maxSize")
+		}
+	})
+	// The full list is never formatted: allocations do not grow with it.
+	require.LessOrEqual(t, allocs, float64(8))
+	diagnostic := string(FormatBoundedUnknownCriticalOptionsDiagnostic(opts, maxSize))
+	require.LessOrEqual(t, len(diagnostic), maxSize)
+	require.True(t, strings.HasPrefix(diagnostic, "unknown critical option(s): 1001,"), diagnostic)
+	require.True(t, strings.HasSuffix(diagnostic, ",..."), diagnostic)
 }

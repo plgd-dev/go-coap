@@ -495,6 +495,101 @@ func TestServerDiscardsOversizedMessagesWithoutClosingSession(t *testing.T) {
 	require.False(t, closed.Load())
 }
 
+func TestServerBoundsUnknownCriticalOptionDiagnostic(t *testing.T) {
+	serverCgf, clientCgf, _, err := createDTLSConfig()
+	require.NoError(t, err)
+
+	ld, err := coapNet.NewDTLSListener("udp4", "", serverCgf)
+	require.NoError(t, err)
+	defer func() {
+		errC := ld.Close()
+		require.NoError(t, errC)
+	}()
+
+	var newConnCount atomic.Int32
+	var closed atomic.Bool
+	sd := dtls.NewServer(options.WithOnNewConn(func(cc *client.Conn) {
+		newConnCount.Add(1)
+		cc.AddOnClose(func() {
+			closed.Store(true)
+		})
+	}))
+	var serverWg sync.WaitGroup
+	defer func() {
+		sd.Stop()
+		serverWg.Wait()
+	}()
+	serverWg.Add(1)
+	go func() {
+		defer serverWg.Done()
+		errS := sd.Serve(ld)
+		assert.NoError(t, errS)
+	}()
+
+	cc, err := piondtls.Dial("udp4", &net.UDPAddr{IP: []byte{127, 0, 0, 1}, Port: ld.Addr().(*net.UDPAddr).Port}, clientCgf)
+	require.NoError(t, err)
+	defer func() {
+		errC := cc.Close()
+		require.NoError(t, errC)
+	}()
+
+	sendAndRead := func(req []byte) *pool.Message {
+		require.NoError(t, cc.SetDeadline(time.Now().Add(time.Second)))
+		_, errW := cc.Write(req)
+		require.NoError(t, errW)
+		buf := make([]byte, 1500)
+		n, errR := cc.Read(buf)
+		require.NoError(t, errR)
+		require.LessOrEqual(t, n, len(req), "reply must not be larger than its request")
+		resp := pool.NewMessage(context.Background())
+		_, errU := resp.UnmarshalWithDecoder(coder.DefaultCoder, buf[:n])
+		require.NoError(t, errU)
+		return resp
+	}
+
+	req := pool.NewMessage(context.Background())
+	req.SetType(message.Confirmable)
+	req.SetCode(codes.GET)
+	req.SetMessageID(0x4444)
+	req.SetToken([]byte{1})
+	for optionID := message.OptionID(1001); optionID < 1400; optionID += 2 {
+		req.AddOptionBytes(optionID, nil)
+	}
+	request, err := req.MarshalWithEncoder(coder.DefaultCoder)
+	require.NoError(t, err)
+
+	resp := sendAndRead(request)
+	require.Equal(t, codes.BadOption, resp.Code())
+	require.Equal(t, message.Acknowledgement, resp.Type())
+	require.Equal(t, int32(0x4444), resp.MessageID())
+	diagnostic, err := resp.ReadBody()
+	require.NoError(t, err)
+	require.True(t, bytes.HasPrefix(diagnostic, []byte("unknown critical option(s): 1001,")), "diagnostic=%q", diagnostic)
+	require.True(t, bytes.HasSuffix(diagnostic, []byte(",...")), "diagnostic=%q", diagnostic)
+
+	// The same session still serves a valid request.
+	validRequest := pool.NewMessage(context.Background())
+	validRequest.SetType(message.Confirmable)
+	validRequest.SetCode(codes.GET)
+	validRequest.SetMessageID(0x4445)
+	validRequest.SetToken([]byte{2})
+	request, err = validRequest.MarshalWithEncoder(coder.DefaultCoder)
+	require.NoError(t, err)
+	require.NoError(t, cc.SetDeadline(time.Now().Add(time.Second)))
+	_, err = cc.Write(request)
+	require.NoError(t, err)
+	buf := make([]byte, 1500)
+	n, err := cc.Read(buf)
+	require.NoError(t, err)
+	resp = pool.NewMessage(context.Background())
+	_, err = resp.UnmarshalWithDecoder(coder.DefaultCoder, buf[:n])
+	require.NoError(t, err)
+	require.Equal(t, codes.NotFound, resp.Code())
+
+	require.Equal(t, int32(1), newConnCount.Load())
+	require.False(t, closed.Load())
+}
+
 // createDTLSOptionsConfig builds DTLSServerOptions / DTLSClientOptions using
 // PKI certificates — mirrors createDTLSConfig but returns the options-based
 // wrappers instead of deprecated *piondtls.Config pointers.
