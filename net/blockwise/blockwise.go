@@ -382,6 +382,9 @@ func newSendingMessage(msg *pool.Message) *sendingMessage {
 
 type messageGuard struct {
 	received atomic.Int64
+	// completed is set, under the semaphore, by the block that completes
+	// the transfer and hands its message to the handler.
+	completed atomic.Bool
 
 	*pool.Message
 	*semaphore.Weighted
@@ -443,6 +446,12 @@ var (
 	// is intact.
 	errReceivedBlockWaitAbandoned = errors.New("block stopped waiting for its transfer")
 	errNoPairedRequest            = errors.New("cannot request body without paired request")
+	// errReceivedTransferEnded reports that a block waited for a transfer
+	// that ended in the meantime: it expired or was dropped.
+	errReceivedTransferEnded = fmt.Errorf("%w: transfer ended while the block waited for it", ErrRequestEntityIncomplete)
+	// errReceivedTransferCompleted is errReceivedTransferEnded for a transfer
+	// that another block completed.
+	errReceivedTransferCompleted  = fmt.Errorf("%w: it was completed", errReceivedTransferEnded)
 	errBlock2PeerEndpointMismatch = errors.New("block2 response peer endpoint does not match request")
 )
 
@@ -601,6 +610,20 @@ func (b *BlockWise[C]) deleteReceivedMessage(exchangeKey uint64) {
 	if element, loaded := b.receivingMessagesCache.LoadAndDelete(exchangeKey); loaded {
 		b.block1Transfers.remove(exchangeKey, element.Data())
 		b.block1Positions.remove(exchangeKey, element.Data())
+	}
+}
+
+// deleteReceivedMessageIfCurrent deletes the transfer of mg, but not a newer
+// transfer that replaced it under the same key after it expired.
+func (b *BlockWise[C]) deleteReceivedMessageIfCurrent(exchangeKey uint64, mg *messageGuard) {
+	removed := false
+	b.receivingMessagesCache.ReplaceWithFunc(exchangeKey, func(current *cache.Element[*messageGuard], loaded bool) (*cache.Element[*messageGuard], bool) {
+		removed = loaded && current.Data() == mg
+		return current, !loaded || removed
+	})
+	if removed {
+		b.block1Transfers.remove(exchangeKey, mg)
+		b.block1Positions.remove(exchangeKey, mg)
 	}
 }
 
@@ -3377,8 +3400,29 @@ func (b *BlockWise[C]) getCachedReceivedMessage(mg *messageGuard, r *pool.Messag
 			return nil, nil, err
 		}
 	}
+	// While this block waited for the guard, another block may have completed
+	// the transfer and handed its message to the handler, or the transfer may
+	// have expired or been dropped: its message is no longer the transfer's
+	// to use. A guard that is not current never becomes current again, and
+	// mg.Message is read only under the guard after this check.
+	if cachedReceivedMessageGuardByToken(b, block.exchangeKey) != mg {
+		ended := errReceivedTransferEnded
+		if mg.completed.Load() {
+			ended = errReceivedTransferCompleted
+		}
+		if locked {
+			// This block created the transfer, and it never got to use it:
+			// its deadline has already passed, or another block dropped it
+			// (see validateReceivedBlockBeforeProcessing). Nobody else reads
+			// its message, so return it to the pool.
+			b.deleteReceivedMessageIfCurrent(block.exchangeKey, mg)
+			b.cc.ReleaseMessage(mg.Message)
+		}
+		mg.Release(1)
+		return nil, nil, fmt.Errorf("block %v: %w", block.num, ended)
+	}
 	if block.blockType == message.Block2 && validUntil.IsZero() && !b.isWaitingWithoutDeadline(block.exchangeKey) {
-		b.deleteReceivedMessage(block.exchangeKey)
+		b.deleteReceivedMessageIfCurrent(block.exchangeKey, mg)
 		mg.Release(1)
 		return nil, nil, errNoPairedRequest
 	}
@@ -3547,24 +3591,111 @@ func (b *BlockWise[C]) processReceivedBlock(w *responsewriter.ResponseWriter[C],
 		block.exchangeKey = token.Hash()
 	}
 
+	return matchedRequest, b.processReceivedBlockRetryingEndedTransfer(w, r, next, block, sentRequest, validUntil, isObserveResponse(r))
+}
+
+// processReceivedBlockRetryingEndedTransfer processes a block of a transfer.
+// A block that waited for a transfer that ended in the meantime is processed
+// again, once, if it would have started a new transfer had it come a moment
+// later.
+func (b *BlockWise[C]) processReceivedBlockRetryingEndedTransfer(
+	w *responsewriter.ResponseWriter[C], r *pool.Message, next func(w *responsewriter.ResponseWriter[C], r *pool.Message),
+	block receivedBlock, sentRequest *pool.Message, validUntil time.Time, observe bool,
+) error {
+	err := b.processReceivedBlockOfTransfer(w, r, next, block, sentRequest, validUntil)
+	if !errors.Is(err, errReceivedTransferEnded) {
+		return err
+	}
+	// The failed attempt did not touch w: errReceivedTransferEnded is
+	// returned before anything is written to it.
+	switch {
+	case block.blockType == message.Block2 && errors.Is(err, errReceivedTransferCompleted):
+		// The response this block belongs to was reassembled already: the
+		// block is a duplicate that needs at most an ACK. Neither request
+		// the body again nor report an error, which would also make a
+		// confirmable block be rejected with RST.
+		if b.debug != nil {
+			b.debugf("blockwise: drop block num=%d token=%x: %v", block.num, block.token, err)
+		}
+		return nil
+	case block.blockType == message.Block2 || block.blockType == message.Block1 && block.num == 0:
+		// Had it come a moment later, the block would have started a new
+		// transfer (RFC 7959 sections 2.4 and 2.5); let it.
+		if observe {
+			// The first block of a notification gets a new token and so a
+			// transfer of its own, locked before it is published: no other
+			// block can complete or drop it. It ends only if it was created
+			// expired, which a retry would repeat.
+			return err
+		}
+		if block.blockType == message.Block2 {
+			// The request may have ended while the block waited, as when
+			// its Do returned: look it up again, as a later block would.
+			// This is not atomic with the end of the request, no more than
+			// the lookup in processReceivedBlock is: a request that ends
+			// right after it leaves a transfer that nobody completes, until
+			// it expires.
+			fresh, errS := b.getCurrentSentRequest(r, block)
+			if errS != nil {
+				return errS
+			}
+			defer b.cc.ReleaseMessage(fresh)
+			sentRequest = fresh
+		}
+		// The waiting may have taken longer than the expiration, so it is
+		// counted anew, except for an explicit deadline of the request,
+		// which may have passed already.
+		validUntil = b.getValidUntil(block, sentRequest)
+		if !validUntil.IsZero() && !time.Now().Before(validUntil) {
+			return err
+		}
+		return b.processReceivedBlockOfTransfer(w, r, next, block, sentRequest, validUntil)
+	default:
+		return err
+	}
+}
+
+// getCurrentSentRequest looks up the request that the Block2 response r
+// answers, as processReceivedBlock does. The caller releases it. Like there,
+// the context of the request does not matter: the request of an observation
+// may have ended while the observation, and so its transfers, go on.
+func (b *BlockWise[C]) getCurrentSentRequest(r *pool.Message, block receivedBlock) (*pool.Message, error) {
+	sentRequest, endpointMismatch := b.getSentRequestWithEndpointStatus(block.exchangeKey, block.token, block.remoteAddr)
+	if sentRequest != nil && deregistration.IsLateNotification(sentRequest, r) {
+		b.cc.ReleaseMessage(sentRequest)
+		sentRequest = nil
+	}
+	if sentRequest != nil {
+		return sentRequest, nil
+	}
+	if endpointMismatch {
+		return nil, errBlock2PeerEndpointMismatch
+	}
+	return nil, errNoPairedRequest
+}
+
+func (b *BlockWise[C]) processReceivedBlockOfTransfer(
+	w *responsewriter.ResponseWriter[C], r *pool.Message, next func(w *responsewriter.ResponseWriter[C], r *pool.Message),
+	block receivedBlock, sentRequest *pool.Message, validUntil time.Time,
+) error {
 	cachedReceivedMessageGuard, err := b.validateReceivedBlockBeforeProcessing(r, block)
 	if err != nil {
-		return matchedRequest, err
+		return err
 	}
 	if cachedReceivedMessageGuard == nil {
 		handled, handleErr := b.handleUncachedReceivedBlock(w, r, next, block, sentRequest)
 		if handled || handleErr != nil {
-			return matchedRequest, handleErr
+			return handleErr
 		}
 		block.szx = getSzx(block.szx, block.maxSzx)
 	}
 	cachedReceivedMessageGuard, closeCachedReceivedMessage, err := b.getCachedReceivedMessage(cachedReceivedMessageGuard, r, block, validUntil)
 	if err != nil {
-		return matchedRequest, err
+		return err
 	}
 	defer closeCachedReceivedMessage()
 
-	return matchedRequest, b.processCachedReceivedBlock(w, r, cachedReceivedMessageGuard, next, block, sentRequest)
+	return b.processCachedReceivedBlock(w, r, cachedReceivedMessageGuard, next, block, sentRequest)
 }
 
 func (b *BlockWise[C]) handleUncachedReceivedBlock(
@@ -3636,7 +3767,9 @@ func (b *BlockWise[C]) validateReceivedBlockBeforeProcessing(
 		}
 	}
 	if err := b.checkReassembledPayloadSize(r, block.num*block.szx.Size(), block.sizeType); err != nil {
-		b.deleteReceivedMessage(block.exchangeKey)
+		if cachedReceivedMessageGuard != nil {
+			b.deleteReceivedMessageIfCurrent(block.exchangeKey, cachedReceivedMessageGuard)
+		}
 		return nil, err
 	}
 	return cachedReceivedMessageGuard, nil
@@ -3647,7 +3780,7 @@ func (b *BlockWise[C]) processCachedReceivedBlock(w *responsewriter.ResponseWrit
 		if err != nil &&
 			!errors.Is(err, ErrMixedProtectionBlock1Transfer) &&
 			!errors.Is(err, ErrBlock1TransferIdentityMismatch) {
-			b.deleteReceivedMessage(block.exchangeKey)
+			b.deleteReceivedMessageIfCurrent(block.exchangeKey, mg)
 		}
 	}()
 	payloadFile, payloadSize, err := b.getPayloadFromCachedReceivedMessage(r, mg.Message)
@@ -3660,7 +3793,7 @@ func (b *BlockWise[C]) processCachedReceivedBlock(w *responsewriter.ResponseWrit
 	}
 
 	if tooLarge, errS := b.rejectTooLarge(w, r, block.blockType, block.token, off); tooLarge || errS != nil {
-		b.deleteReceivedMessage(block.exchangeKey)
+		b.deleteReceivedMessageIfCurrent(block.exchangeKey, mg)
 		return errS
 	}
 	return b.appendReceivedBlock(w, r, mg, next, block, sentRequest, payloadFile, payloadSize, off)
@@ -3744,11 +3877,12 @@ func (b *BlockWise[C]) appendReceivedBlock(w *responsewriter.ResponseWriter[C], 
 	}
 	b.setReceived(block.exchangeKey, mg, payloadSize)
 	cachedReceivedMessage := mg.Message
-	b.refreshReceiveExpiration(block, payloadSize > off)
+	b.refreshReceiveExpiration(block, mg, payloadSize > off)
 	if block.more {
 		return b.sendReceivedBlockContinue(w, r, block, sentRequest, payloadSize)
 	}
-	b.deleteReceivedMessage(block.exchangeKey)
+	mg.completed.Store(true)
+	b.deleteReceivedMessageIfCurrent(block.exchangeKey, mg)
 	if block.blockType == message.Block1 {
 		// Options excluded from the matching key can change between blocks.
 		// The handler must see those of the request that completes the transfer.
@@ -3790,11 +3924,12 @@ func (b *BlockWise[C]) appendReceivedBlock(w *responsewriter.ResponseWriter[C], 
 	return nil
 }
 
-func (b *BlockWise[C]) refreshReceiveExpiration(block receivedBlock, newData bool) {
+func (b *BlockWise[C]) refreshReceiveExpiration(block receivedBlock, mg *messageGuard, newData bool) {
 	if !block.more || block.blockType != message.Block1 || !b.rollingExpiration || !newData {
 		return
 	}
-	if e := b.receivingMessagesCache.Load(block.exchangeKey); e != nil {
+	// An expired transfer stays expired: a newer transfer may have replaced it.
+	if e := b.receivingMessagesCache.Load(block.exchangeKey); e != nil && e.Data() == mg {
 		e.ValidUntil.Store(time.Now().Add(b.expiration))
 	}
 }
