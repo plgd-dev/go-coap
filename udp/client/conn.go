@@ -611,7 +611,11 @@ func WithRequestMonitor(requestMonitor RequestMonitorFunc) Option {
 // holds its response, and a duplicate admitted for its cached response is
 // ignored if the cache drops the response before the duplicate is dispatched.
 // Any other message whose response the cache does not hold is processed as a
-// new message.
+// new message. A message that is not a request but reuses the Message ID of a
+// request whose response the cache holds is not processed: a NON one is
+// ignored, and a CON one gets an Empty ACK. To tell, the cache is looked up for
+// every NON message that is not a request, such as every NON notification and
+// Q-Block2 block, and a hit unmarshals the cached response.
 // https://datatracker.ietf.org/doc/html/rfc7252#section-4.8.2
 func WithResponseMessageCache(cache MessageCache) Option {
 	return func(opts *ConnOptions) {
@@ -2105,7 +2109,6 @@ func (cc *Conn) pendingReceivedAt(mid int32, now time.Time) time.Time {
 // (see WithResponseMessageCache), so only a lookup can tell. The lookup
 // unmarshals the cached response only to discard it: MessageCache has no
 // cheaper membership check, and adding one would change a public interface.
-// It runs only for a duplicate of a message still being processed.
 func (cc *Conn) hasCachedResponse(mid int32) bool {
 	resp := cc.AcquireMessage(cc.Context())
 	defer cc.ReleaseMessage(resp)
@@ -2176,6 +2179,13 @@ func (cc *Conn) checkResponseCache(req *pool.Message, w *responsewriter.Response
 	if req.Type() != message.Confirmable && req.Type() != message.NonConfirmable {
 		return false, nil
 	}
+	if req.Type() == message.NonConfirmable && !isRequestClassCode(req.Code()) {
+		// A NON response or Empty message that reuses the Message ID of a
+		// request is a duplicate of it (RFC 7252 §4.5), but the cached response
+		// is not repeated: it would answer a message that is not a request
+		// (RFC 7252 §4.3).
+		return cc.dropNonConfirmableNonRequestDuplicate(req, w), nil
+	}
 	ok, err := cc.getResponseFromCache(req.MessageID(), w.Message())
 	if err != nil {
 		return false, fmt.Errorf("cannot unmarshal response from cache: %w", err)
@@ -2187,10 +2197,34 @@ func (cc *Conn) checkResponseCache(req *pool.Message, w *responsewriter.Response
 	return true, nil
 }
 
+// dropNonConfirmableNonRequestDuplicate reports whether req, a NON message
+// that is not a request, is a duplicate to ignore without a reply. The
+// default cache marks such a duplicate when it is received (see
+// admitDuplicate), and handleUncachedDuplicate ignores it. A custom cache
+// tells only by a lookup; a failed lookup is not a duplicate, and does not
+// close the connection, as nothing would be sent anyway. A CON message, request
+// or not, is looked up to be answered from the cache, so a failed lookup for
+// it closes the connection (see checkResponseCache).
+func (cc *Conn) dropNonConfirmableNonRequestDuplicate(req *pool.Message, w *responsewriter.ResponseWriter[*Conn]) bool {
+	if cc.tracksResponses() || !cc.hasCachedResponse(req.MessageID()) {
+		return false
+	}
+	w.Message().SetModified(false)
+	return true
+}
+
 // repeatCachedResponse prepares resp, the cached response to req, to be sent
 // again for the duplicate req, or marks it unmodified if nothing is to be
 // sent.
 func (cc *Conn) repeatCachedResponse(req, resp *pool.Message) {
+	if req.Type() == message.Confirmable && !isRequestClassCode(req.Code()) {
+		// A CON response reusing the Message ID of a request is acknowledged
+		// with an Empty ACK (RFC 7252 §4.5): a response is piggybacked only
+		// on the ACK of a CON request (RFC 7252 §5.2.1).
+		setEmptyAcknowledgementMessage(resp, req.MessageID())
+		cc.acknowledgeIncomingOSCOREResponse(req.MessageID())
+		return
+	}
 	if req.Type() == message.Confirmable {
 		// req could be changed from NonConfirmation to confirmation message.
 		// An ACK carries the message ID of the request it acknowledges.
@@ -2378,12 +2412,18 @@ func (cc *Conn) writeEmptyAcknowledgement(reqMessageID int32, cacheResponse bool
 }
 
 func setEmptyAcknowledgement(reqMessageID int32, w *responsewriter.ResponseWriter[*Conn]) {
-	w.Message().SetCode(codes.Empty)
-	w.Message().SetType(message.Acknowledgement)
-	w.Message().SetMessageID(reqMessageID)
-	w.Message().SetToken(nil)
-	w.Message().ResetOptionsTo(nil)
-	w.Message().SetBody(nil)
+	setEmptyAcknowledgementMessage(w.Message(), reqMessageID)
+}
+
+// setEmptyAcknowledgementMessage turns msg into an Empty ACK of the message
+// reqMessageID.
+func setEmptyAcknowledgementMessage(msg *pool.Message, reqMessageID int32) {
+	msg.SetCode(codes.Empty)
+	msg.SetType(message.Acknowledgement)
+	msg.SetMessageID(reqMessageID)
+	msg.SetToken(nil)
+	msg.ResetOptionsTo(nil)
+	msg.SetBody(nil)
 }
 
 func (cc *Conn) processPongOrResetResponse(reqType message.Type, reqMessageID int32, w *responsewriter.ResponseWriter[*Conn]) error {
@@ -2477,10 +2517,13 @@ func (cc *Conn) handleReq(w *responsewriter.ResponseWriter[*Conn], req *pool.Mes
 // a duplicate: marked as one when received (see enqueueIncomingRequest), or
 // one whose response was evicted since. The original was processed, so the
 // duplicate is not processed again (RFC 7252 §4.5). A confirmable duplicate
-// whose evicted response was an Empty ACK gets an Empty ACK again. Any other
-// duplicate is ignored: its response may have been piggybacked, and an Empty
-// ACK would make the peer wait for a separate response that never comes,
-// instead of its retransmissions timing out.
+// whose evicted response was an Empty ACK gets an Empty ACK again, as does a
+// confirmable duplicate that is not a request, such as a CON response reusing
+// the Message ID of a request: an Empty ACK is all it can get, and without one
+// the peer would retransmit it until it gives up. Any other duplicate is
+// ignored: its response may have been piggybacked, and an Empty ACK would make
+// the peer wait for a separate response that never comes, instead of its
+// retransmissions timing out.
 func (cc *Conn) handleUncachedDuplicate(w *responsewriter.ResponseWriter[*Conn], req *pool.Message, mark duplicateMark) bool {
 	if req.Type() != message.Confirmable && req.Type() != message.NonConfirmable {
 		return mark.duplicate
@@ -2489,8 +2532,11 @@ func (cc *Conn) handleUncachedDuplicate(w *responsewriter.ResponseWriter[*Conn],
 	if !mark.duplicate && state != responseEvicted && state != responseEvictedEmptyAck {
 		return false
 	}
-	if req.Type() == message.Confirmable && (mark.emptyAck || state == responseEvictedEmptyAck) {
+	if req.Type() == message.Confirmable && (mark.emptyAck || state == responseEvictedEmptyAck || !isRequestClassCode(req.Code())) {
 		setEmptyAcknowledgement(req.MessageID(), w)
+		if !isRequestClassCode(req.Code()) {
+			cc.acknowledgeIncomingOSCOREResponse(req.MessageID())
+		}
 	}
 	return true
 }
@@ -3308,9 +3354,15 @@ func (cc *Conn) processIncomingOSCOREResponseRetransmission(req *pool.Message, d
 }
 
 // retransmitCachedOSCOREAcknowledgment sends the Empty ACK to a retransmitted
-// protected response again. It is taken from the response cache, or, if the
-// cache no longer holds it, built anew when acknowledged reports that it was
-// sent: the bounded cache can evict it while the response is still tracked.
+// protected CON response req again, if the first copy got one. It did if the
+// response cache holds the Empty ACK, or, when the cache no longer holds it,
+// if acknowledged reports that it was sent: the bounded cache can evict it
+// while the response is still tracked. A response is cached under the Message
+// ID of req also when req reuses the Message ID of a peer's request: the first
+// copy of req was then a duplicate of that request and got an Empty ACK (see
+// repeatCachedResponse and handleUncachedDuplicate), so the cached response, or
+// the record that it was evicted, means an Empty ACK too. Only an Empty ACK or
+// a response that is not a Reset is ever cached (see shouldCacheResponse).
 func (cc *Conn) retransmitCachedOSCOREAcknowledgment(req *pool.Message, acknowledged bool) error {
 	resp := cc.AcquireMessage(req.Context())
 	defer cc.ReleaseMessage(resp)
@@ -3318,15 +3370,10 @@ func (cc *Conn) retransmitCachedOSCOREAcknowledgment(req *pool.Message, acknowle
 	if err != nil {
 		return fmt.Errorf("load cached acknowledgment: %w", err)
 	}
-	if !ok && acknowledged {
-		resp.SetCode(codes.Empty)
-		resp.SetType(message.Acknowledgement)
-		ok = true
-	}
-	if !ok || resp.Code() != codes.Empty || resp.Type() != message.Acknowledgement {
+	if !ok && !acknowledged && cc.responseStateOf(req.MessageID(), time.Now()) == responseUnknown {
 		return nil
 	}
-	resp.SetMessageID(req.MessageID())
+	setEmptyAcknowledgementMessage(resp, req.MessageID())
 	resp.SetControlMessage(cc.responseControlMessage(req.ControlMessage()))
 	return cc.session.WriteMessage(resp)
 }
@@ -3387,6 +3434,25 @@ func (cc *Conn) acknowledgeIncomingOSCOREMessage(mid int32) {
 	if request, ok := cc.oscoreRequests[mid]; ok {
 		request.acknowledged = true
 		cc.oscoreRequests[mid] = request
+	}
+}
+
+// acknowledgeIncomingOSCOREResponse records that the protected confirmable
+// response mid, if it is tracked, was answered with an Empty ACK that is not
+// cached: one sent because the response reuses the Message ID of a request
+// whose response is cached under it (see repeatCachedResponse and
+// handleUncachedDuplicate). Its retransmission then gets an Empty ACK, also
+// once the cache no longer holds that response. A protected request with the
+// same Message ID is left as it is: its response was not an Empty ACK.
+func (cc *Conn) acknowledgeIncomingOSCOREResponse(mid int32) {
+	if cc.oscoreProcessor == nil {
+		return
+	}
+	cc.oscoreMu.Lock()
+	defer cc.oscoreMu.Unlock()
+	if response, ok := cc.oscoreResponses[mid]; ok {
+		response.acknowledged = true
+		cc.oscoreResponses[mid] = response
 	}
 }
 

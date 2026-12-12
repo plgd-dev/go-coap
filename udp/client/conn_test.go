@@ -282,6 +282,13 @@ func TestConnDeduplicationNonConfirmable(t *testing.T) {
 		require.NoError(t, errH)
 	}))
 	require.NoError(t, err)
+	// Messages without a matching route, such as an Empty message, are counted
+	// here. A response never reaches the router: whether one is processed is
+	// covered by TestConnNonRequestDuplicateNotAnsweredWithCachedResponse.
+	var unrouted atomic.Int32
+	m.DefaultHandle(mux.HandlerFunc(func(mux.ResponseWriter, *mux.Message) {
+		unrouted.Add(1)
+	}))
 
 	s := udp.NewServer(options.WithMux(m))
 	defer s.Stop()
@@ -338,6 +345,56 @@ func TestConnDeduplicationNonConfirmable(t *testing.T) {
 	require.Equal(t, message.Token{0x0b}, got.Token())
 	require.Equal(t, []byte{2}, bodyToBytes(t, got.Body()))
 	require.Equal(t, int32(2), cnt.Load())
+
+	for _, code := range []codes.Code{codes.Content, codes.Empty} {
+		nonRequest := pool.NewMessage(context.Background())
+		nonRequest.SetType(message.NonConfirmable)
+		nonRequest.SetMessageID(0x1000)
+		nonRequest.SetCode(code)
+		if code == codes.Content {
+			nonRequest.SetToken(message.Token{0x0a})
+		}
+		data, errM := nonRequest.MarshalWithEncoder(coder.DefaultCoder)
+		require.NoError(t, errM)
+		_, errW := conn.Write(data)
+		require.NoError(t, errW)
+		require.NoError(t, conn.SetReadDeadline(time.Now().Add(300*time.Millisecond)))
+
+		_, errR := conn.Read(make([]byte, 4096))
+		require.Error(t, errR, "non-request code %v must not receive the cached response", code)
+		var netErr net.Error
+		require.ErrorAs(t, errR, &netErr)
+		require.True(t, netErr.Timeout())
+	}
+
+	// A CON response reusing the request's Message ID is a duplicate too: it
+	// gets an Empty ACK, not the cached response (RFC 7252 §4.5, §5.2.1).
+	conResponse := pool.NewMessage(context.Background())
+	conResponse.SetType(message.Confirmable)
+	conResponse.SetMessageID(0x1000)
+	conResponse.SetCode(codes.Content)
+	conResponse.SetToken(message.Token{0x0a})
+	data, err := conResponse.MarshalWithEncoder(coder.DefaultCoder)
+	require.NoError(t, err)
+	_, err = conn.Write(data)
+	require.NoError(t, err)
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(2*time.Second)))
+	buf := make([]byte, 4096)
+	n, err := conn.Read(buf)
+	require.NoError(t, err)
+	ack := pool.NewMessage(context.Background())
+	_, err = ack.UnmarshalWithDecoder(coder.DefaultCoder, buf[:n])
+	require.NoError(t, err)
+	require.Equal(t, message.Acknowledgement, ack.Type())
+	require.Equal(t, codes.Empty, ack.Code())
+	require.Equal(t, int32(0x1000), ack.MessageID())
+	require.Empty(t, ack.Token())
+	require.Nil(t, ack.Body())
+
+	// The messages reuse a request's Message ID: they are duplicates (RFC 7252
+	// §4.5), and the Empty message does not reach the router.
+	require.Equal(t, int32(2), cnt.Load())
+	require.Zero(t, unrouted.Load())
 }
 
 func testParallelConnGet(t *testing.T, numParallel int) {
