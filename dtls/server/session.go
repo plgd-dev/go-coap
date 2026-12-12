@@ -45,10 +45,13 @@ type Session struct {
 	// received message queue is dropped, so that the connection is read, and
 	// DTLS records such as alerts are processed, while handlers are busy.
 	dropWhenQueueFull bool
-	// errors reports dropped datagrams; only Run uses it and queueFull, which
-	// rate-limits the reports of datagrams dropped for a full queue.
-	errors    func(error)
-	queueFull queuefull.Reporter
+	// errors reports dropped datagrams; only Run uses it and the reporters,
+	// which rate-limit the reports of datagrams dropped for a full queue, over
+	// the max message size and of DTLS records pion/dtls dropped.
+	errors         func(error)
+	queueFull      queuefull.Reporter
+	oversized      queuefull.Reporter
+	droppedRecords queuefull.Reporter
 }
 
 func NewSession(
@@ -234,25 +237,51 @@ func oversizedMessageError(datagram []byte, maxMessageSize uint32) *client.Malfo
 	return malformedErr
 }
 
+// droppedRecordErrors are the messages of the temporary errors that pion/dtls
+// returns from Read for a single record it has consumed and dropped, with the
+// connection still usable: a record larger than the read buffer, application
+// data of epoch 0, and records of an invalid or unhandled content type. The
+// errors are not exported, so they are matched by message; should a pion/dtls
+// update change one, that record ends the session, as it did before.
+var droppedRecordErrors = map[string]struct{}{
+	"buffer is too small":             {},
+	"ApplicationData with epoch of 0": {},
+	"invalid content type":            {},
+	"unhandled contentType":           {},
+}
+
 // isDroppedRecordError reports whether a read failed for a single DTLS record
-// that pion/dtls dropped, with the connection still usable: it returns a
-// temporary error for a record larger than the read buffer (MTU) and for a few
-// other invalid records, each of which it has consumed.
+// that pion/dtls dropped. Other temporary errors, those of the handshake (run
+// by the first read) and of the network, such as an ICMP port unreachable
+// reported as a refused connection, still end the session.
 func isDroppedRecordError(err error) bool {
 	var temporaryErr *piondtls.TemporaryError
-	return errors.As(err, &temporaryErr)
+	if !errors.As(err, &temporaryErr) || temporaryErr.Err == nil {
+		return false
+	}
+	var opErr *net.OpError
+	if errors.As(temporaryErr.Err, &opErr) {
+		return false
+	}
+	_, ok := droppedRecordErrors[temporaryErr.Err.Error()]
+	return ok
 }
 
 // Run reads and processes requests from a connection, until the connection is closed.
 //
 // A datagram is read into a buffer of MTU bytes. A DTLS record larger than
-// that is dropped and reported without a Reset, as nothing of it can be read.
-// A datagram that fits the buffer but exceeds the max message size is dropped
+// that, or another record pion/dtls drops (see isDroppedRecordError), is
+// dropped and reported without a Reset, as nothing of it can be read. A
+// datagram that fits the buffer but exceeds the max message size is dropped
 // and reported, and rejected with a Reset if it is confirmable. Neither ends
-// the session.
+// the session, and their reports are rate-limited like those of a full queue.
+// A failed handshake, a network error (an ICMP port unreachable included) or
+// a DTLS alert other than for a dropped record ends the session.
 func (s *Session) Run(cc *client.Conn) (err error) {
 	defer func() {
 		s.queueFull.Flush(s.errors)
+		s.oversized.Flush(s.errors)
+		s.droppedRecords.Flush(s.errors)
 		err1 := s.Close()
 		if err == nil {
 			err = err1
@@ -265,7 +294,7 @@ func (s *Session) Run(cc *client.Conn) (err error) {
 		readLen, err := s.connection.ReadWithContext(s.Context(), readBuf)
 		if err != nil {
 			if s.Context().Err() == nil && isDroppedRecordError(err) {
-				s.errors(fmt.Errorf("%v: dropping DTLS record (read buffer MTU(%v)): %w", s.RemoteAddr(), s.mtu, err))
+				s.droppedRecords.Report(s.errors, s.RemoteAddr(), fmt.Errorf("invalid DTLS record (read buffer MTU(%v)): %w", s.mtu, err))
 				continue
 			}
 			return fmt.Errorf("cannot read from connection: %w", err)
@@ -275,7 +304,7 @@ func (s *Session) Run(cc *client.Conn) (err error) {
 			// Like the UDP session and server, drop it: a single datagram must
 			// not tear down the DTLS session.
 			oversizedErr := oversizedMessageError(readBuf, s.maxMessageSize)
-			s.errors(fmt.Errorf("%v: dropping datagram: %w", s.RemoteAddr(), oversizedErr))
+			s.oversized.Report(s.errors, s.RemoteAddr(), oversizedErr)
 			s.rejectMalformedConfirmable(oversizedErr)
 			continue
 		}

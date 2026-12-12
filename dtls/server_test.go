@@ -620,8 +620,7 @@ type blockedHandlerServer struct {
 	// received gets the datagrams the server sends, while it has room.
 	received chan []byte
 
-	errorsMutex sync.Mutex
-	errors      []error
+	errorRecorder
 }
 
 func newBlockedHandlerServer(t *testing.T, opts ...dtlsServer.Option) *blockedHandlerServer {
@@ -648,11 +647,7 @@ func newBlockedHandlerServer(t *testing.T, opts ...dtlsServer.Option) *blockedHa
 			b.nonHandled.Add(1)
 			<-releaseCh
 		}),
-		options.WithErrors(func(err error) {
-			b.errorsMutex.Lock()
-			defer b.errorsMutex.Unlock()
-			b.errors = append(b.errors, err)
-		}),
+		options.WithErrors(b.record),
 		options.WithOnNewConn(func(cc *client.Conn) { b.conn <- cc }),
 	}, opts...)
 	b.sd = dtls.NewServer(opts...)
@@ -695,17 +690,6 @@ func (b *blockedHandlerServer) writeNonConfirmable(t *testing.T, count int) {
 	require.NoError(t, b.clientSide.SetWriteDeadline(time.Time{}))
 }
 
-func (b *blockedHandlerServer) hasError(target error) bool {
-	b.errorsMutex.Lock()
-	defer b.errorsMutex.Unlock()
-	for _, err := range b.errors {
-		if errors.Is(err, target) {
-			return true
-		}
-	}
-	return false
-}
-
 // TestServerReadsConnectionWhileHandlerIsBusy verifies that a session keeps
 // reading its connection while the handler is slower than the peer, drops
 // datagrams beyond its received message queue and reports the drops.
@@ -714,7 +698,7 @@ func TestServerReadsConnectionWhileHandlerIsBusy(t *testing.T) {
 	b := newBlockedHandlerServer(t, options.WithReceivedMessageQueueSize(queueSize))
 	b.writeNonConfirmable(t, 1000)
 	// The drops are reported at least once; how often depends on timing.
-	require.True(t, b.hasError(client.ErrReceivedMessageQueueFull), "dropped datagrams are reported")
+	require.True(t, b.is(client.ErrReceivedMessageQueueFull), "dropped datagrams are reported")
 	b.release()
 	b.waitForConfirmableHandled(t)
 	// The request being handled when the queue filled up, and the queued ones.
@@ -755,17 +739,6 @@ func TestServerStopWhileHandlerIsBlocked(t *testing.T) {
 	require.Equal(t, int32(1), b.nonHandled.Load(), "queued requests are not dispatched after stop")
 }
 
-func (b *blockedHandlerServer) hasErrorContaining(text string) bool {
-	b.errorsMutex.Lock()
-	defer b.errorsMutex.Unlock()
-	for _, err := range b.errors {
-		if strings.Contains(err.Error(), text) {
-			return true
-		}
-	}
-	return false
-}
-
 // waitForConfirmableHandled writes a confirmable request until the handler
 // gets one.
 func (b *blockedHandlerServer) waitForConfirmableHandled(t *testing.T) {
@@ -799,7 +772,7 @@ func TestServerDropsOversizedDatagram(t *testing.T) {
 		t.Fatal("no reset for the oversized confirmable message")
 	}
 	b.waitForConfirmableHandled(t)
-	require.True(t, b.hasErrorContaining("max message size(16) was exceeded 37"))
+	require.True(t, b.contains("max message size(16) was exceeded 37"))
 	require.Zero(t, b.nonHandled.Load())
 	select {
 	case <-cc.Done():
@@ -830,6 +803,17 @@ func (r *errorRecorder) record(err error) {
 	r.mutex.Lock()
 	defer r.mutex.Unlock()
 	r.errors = append(r.errors, err)
+}
+
+func (r *errorRecorder) is(target error) bool {
+	r.mutex.Lock()
+	defer r.mutex.Unlock()
+	for _, err := range r.errors {
+		if errors.Is(err, target) {
+			return true
+		}
+	}
+	return false
 }
 
 func (r *errorRecorder) contains(text string) bool {
@@ -883,15 +867,40 @@ func TestServerDropsRecordLargerThanMTU(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
 	defer cancel()
+	// pion/dtls sends application data as one record, without fragmenting it,
+	// so the record is larger than the server MTU: the report says so.
 	_, err = cc.Post(ctx, "/a", message.TextPlain, bytes.NewReader(make([]byte, 512)))
 	require.Error(t, err)
-	require.True(t, serverErrors.contains("dropping DTLS record (read buffer MTU(256))"))
+	require.Eventually(t, func() bool {
+		return serverErrors.contains("invalid DTLS record (read buffer MTU(256))") && serverErrors.contains("buffer is too small")
+	}, Timeout, time.Millisecond)
 
 	ctx, cancel = context.WithTimeout(context.Background(), Timeout)
 	defer cancel()
 	resp, err := cc.Post(ctx, "/a", message.TextPlain, bytes.NewReader(make([]byte, 16)))
 	require.NoError(t, err)
 	require.Equal(t, codes.Changed, resp.Code())
+}
+
+// TestClientReportsRefusedHandshake verifies that a handshake that fails,
+// here because nothing listens on the port, ends the client connection with
+// its cause, and is not taken for a dropped DTLS record.
+func TestClientReportsRefusedHandshake(t *testing.T) {
+	l, err := net.ListenPacket("udp", "127.0.0.1:0")
+	require.NoError(t, err)
+	addr := l.LocalAddr().String()
+	require.NoError(t, l.Close())
+
+	var clientErrors errorRecorder
+	cc, err := dtls.Dial(addr, newPSKConfig(), options.WithErrors(clientErrors.record))
+	require.NoError(t, err)
+	select {
+	case <-cc.Done():
+	case <-time.After(Timeout):
+		t.Fatal("client connection did not end")
+	}
+	require.Eventually(t, func() bool { return clientErrors.contains("connection refused") }, Timeout, time.Millisecond)
+	require.False(t, clientErrors.contains("invalid DTLS record"))
 }
 
 // TestClientReportsOversizedDatagram verifies that a DTLS client reports a
@@ -942,7 +951,7 @@ func TestServerClosesConnectionOnProcessError(t *testing.T) {
 	case <-time.After(Timeout):
 		t.Fatal("connection was not closed")
 	}
-	require.Eventually(t, func() bool { return b.hasError(errMonitor) }, Timeout, time.Millisecond)
+	require.Eventually(t, func() bool { return b.is(errMonitor) }, Timeout, time.Millisecond)
 	require.Zero(t, b.nonHandled.Load())
 }
 
