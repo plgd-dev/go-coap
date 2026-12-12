@@ -160,8 +160,8 @@ type BlockWise[C Client] struct {
 	// sendingReclaimedAt is when a store last scanned the sending messages
 	// cache for expired entries, in Unix nanoseconds.
 	sendingReclaimedAt atomic.Int64
-	// sendingTracked counts the requests sent by Do that are stored, which do
-	// not count against the limit.
+	// sendingTracked counts the stored requests that the application sent,
+	// which do not count against the limit; see sendingMessage.local.
 	sendingTracked  atomic.Int64
 	block1Transfers *transferIndex[block1Position, *messageGuard]
 	// block1Positions supports foreign-identity rejection after an exact miss.
@@ -289,6 +289,13 @@ type sendingMessage struct {
 	// FETCH observation replaces this transfer: no continuation with a changed
 	// token selects it afterwards.
 	superseded atomic.Bool
+	// local marks a request that the application sent, with Do or
+	// WriteMessage: it is stored without the limit of
+	// SetSendingMessagesCacheMaxEntries and counted in sendingTracked while
+	// localCounted is set, which the first of its failed store and its removal
+	// from the cache clears.
+	local        bool
+	localCounted atomic.Bool
 }
 
 // fetchPayload is the digest of the payload of a FETCH request sent in one
@@ -398,6 +405,9 @@ type sendingMatch struct {
 	// reserved marks a response for whose transfer an entry is reserved, so
 	// it is stored without the limit; see reserveSendingTransfer.
 	reserved bool
+	// local marks a request that the application sent with WriteMessage; see
+	// sendingMessage.local.
+	local bool
 }
 
 func newSendingMessage(msg *pool.Message) *sendingMessage {
@@ -417,6 +427,9 @@ type messageGuard struct {
 	matchingKey uint64
 	identity    blockProtectionIdentity
 	sendingKey  uint64
+	// refusalExtended is set once the transfer was kept longer after its last
+	// block was refused; see keepRefusedTransfer.
+	refusalExtended atomic.Bool
 }
 
 type block1Position struct {
@@ -543,25 +556,27 @@ func (b *BlockWise[C]) SetReceivingMessagesCacheMaxEntries(maxEntries int) {
 // whose remaining blocks the peer may still request (RFC 7959 section 2.4),
 // including FETCH Observe registrations and notifications, and the requests
 // that retrieve the rest of a notification sent in blocks (RFC 7959 section
-// 2.6). A zero or negative value means unlimited. Requests sent by Do are
-// stored, but neither limited nor counted: the application bounds them. Q-Block
-// transfers have their own limits.
+// 2.6). A zero or negative value means unlimited. Requests that the
+// application sends, with Do or WriteMessage, are stored, but neither limited
+// nor counted: the application bounds them. Q-Block transfers have their own
+// limits.
 //
 // A DELETE or a request with a body reserves an entry for the transfer of its
 // response before its handler gets it; for a request in Block1 blocks, when
 // its last block arrives. A POST, a PATCH, a DELETE or a FETCH Observe
-// registration is not handled without a reservation: it gets 5.03 Service Unavailable with
-// Max-Age (RFC 7252 section 5.9.3.4), and a refused last Block1 block leaves
-// the received blocks in place, so the client can repeat that block. Another
-// request is handled anyway, as is a GET: when its 2.05 response cannot be
-// stored, its block is sent without storing the transfer, as a continuation
-// regenerates it (RFC 7959 section 2.4), but another response in more than one
-// block gets 5.03 after the handler ran, e.g. after a PUT applied the change,
-// which the client may safely repeat. An intermediate Block1 block,
-// answered with 2.31 Continue, needs no entry. WriteMessage returns
-// ErrSendingMessagesCacheFull, without sending anything, for a message in more
-// than one block that it cannot store, including a notification of a FETCH
-// observation that has no transfer to replace.
+// registration is not handled without a reservation: it gets 5.03 Service
+// Unavailable with Max-Age (RFC 7252 section 5.9.3.4). A refused last Block1
+// block leaves the received blocks in place, for the transfer timeout from
+// the first refusal, so the client can repeat that block. Another request is
+// handled anyway, as is a GET: when its 2.05 response cannot be stored, its
+// block is sent without storing the transfer, as a continuation regenerates
+// it (RFC 7959 section 2.4), but another response in more than one block gets
+// 5.03 after the handler ran, e.g. after a PUT applied the change, which the
+// client may safely repeat. An intermediate Block1 block, answered with 2.31
+// Continue, needs no entry. WriteMessage returns ErrSendingMessagesCacheFull,
+// without sending anything, for a response in more than one block that it
+// cannot store, including a notification of a FETCH observation that has no
+// transfer to replace; the transfers of the observation are then kept.
 //
 // The limit bounds the number of transfers, not their size: each keeps the
 // whole response, so the memory they take also grows with the size of the
@@ -698,9 +713,12 @@ func (reservation *sendingReservation) done() {
 }
 
 // sendingRetryAfter is the Max-Age, in seconds, of the 5.03 response to a
-// request refused as the sending messages cache is full. It is short: an
-// entry may be freed any time, and a refused last Block1 block is kept only
-// until its transfer expires.
+// request refused as the sending messages cache is full (RFC 7252 section
+// 5.9.3.4). It is the shortest one, for every refusal, rather than the
+// transfer timeout: an entry is freed whenever a transfer completes, not only
+// when one expires, and the received blocks of a refused last Block1 block are
+// kept only for the transfer timeout (see keepRefusedTransfer), which a retry
+// after a Max-Age as long would miss.
 const sendingRetryAfter = 1
 
 func bufferSize(szx SZX, maxMessageSize uint32) int64 {
@@ -729,6 +747,36 @@ func (b *BlockWise[C]) storeSendingMessage(exchangeKey uint64, sending *sendingM
 // cache is full, but loads an existing entry under exchangeKey, or replaces an
 // expired one, even then.
 func (b *BlockWise[C]) storeSendingMessageLimited(exchangeKey uint64, sending *sendingMessage, expire time.Time, limited bool) (*cache.Element[*sendingMessage], bool, error) {
+	if sending.local {
+		// It is counted before it is stored, so it never counts against the
+		// limit, and uncounted unless it is stored.
+		b.countLocalSendingMessage(sending)
+	}
+	el, loaded, err := b.storeSendingMessageWithLimit(exchangeKey, sending, expire, limited)
+	if err != nil || loaded {
+		b.uncountLocalSendingMessage(sending)
+	}
+	return el, loaded, err
+}
+
+// countLocalSendingMessage counts sending, a local request, in
+// sendingTracked.
+func (b *BlockWise[C]) countLocalSendingMessage(sending *sendingMessage) {
+	if sending.localCounted.CompareAndSwap(false, true) {
+		b.sendingTracked.Add(1)
+	}
+}
+
+// uncountLocalSendingMessage stops counting sending in sendingTracked, once.
+func (b *BlockWise[C]) uncountLocalSendingMessage(sending *sendingMessage) {
+	if sending.local && sending.localCounted.CompareAndSwap(true, false) {
+		b.sendingTracked.Add(-1)
+	}
+}
+
+// storeSendingMessageWithLimit is storeSendingMessageLimited without the
+// accounting of local requests.
+func (b *BlockWise[C]) storeSendingMessageWithLimit(exchangeKey uint64, sending *sendingMessage, expire time.Time, limited bool) (*cache.Element[*sendingMessage], bool, error) {
 	limit, full := 0, false
 	if limited {
 		limit, full = b.sendingStoreLimit()
@@ -772,6 +820,7 @@ func (b *BlockWise[C]) unindexBlock2Transfer(exchangeKey uint64, sending *sendin
 // forgetSendingMessage drops the state kept about sending, which was removed
 // from the cache under exchangeKey.
 func (b *BlockWise[C]) forgetSendingMessage(exchangeKey uint64, sending *sendingMessage) {
+	b.uncountLocalSendingMessage(sending)
 	b.unindexBlock2Transfer(exchangeKey, sending)
 	b.untrackFetchObservationTransfer(exchangeKey, sending)
 }
@@ -884,6 +933,7 @@ func (b *BlockWise[C]) Do(r *pool.Message, maxSzx SZX, maxMessageSize uint32, re
 	expire, _ := r.Context().Deadline()
 	sending := newSendingMessage(r)
 	sending.trackedRequest = true
+	sending.local = true
 	if remoteAddr != nil {
 		sending.peerEndpoint = remoteAddr.String()
 	}
@@ -901,9 +951,6 @@ func (b *BlockWise[C]) Do(r *pool.Message, maxSzx SZX, maxMessageSize uint32, re
 		}
 		return nil, errors.New("invalid token")
 	}
-	// The request is not counted against the limit while Do runs.
-	b.sendingTracked.Add(1)
-	defer b.sendingTracked.Add(-1)
 	defer func() {
 		sending.mutex.Lock()
 		defer sending.mutex.Unlock()
@@ -912,6 +959,8 @@ func (b *BlockWise[C]) Do(r *pool.Message, maxSzx SZX, maxMessageSize uint32, re
 		b.deleteReceivedMessage(exchangeKey)
 		// A continuation may have loaded this entry before it was removed.
 		sending.Message = nil
+		// It is no longer counted, also when another entry replaced it.
+		b.uncountLocalSendingMessage(sending)
 	}()
 	req, err := b.prepareSendingRequest(r, maxSzx, maxMessageSize)
 	sending.mutex.Unlock()
@@ -1792,7 +1841,7 @@ func (b *BlockWise[C]) WriteMessage(request *pool.Message, maxSZX SZX, maxMessag
 		exchangeKey = scopeExchangeKeyToIdentity(exchangeKey, identity)
 	}
 
-	match := sendingMatch{identity: identity}
+	match := sendingMatch{identity: identity, local: isRequestCode(request.Code())}
 	if remoteAddr != nil && !isRequestCode(request.Code()) {
 		match = b.trackWrittenResponse(request, remoteAddr.String(), identity)
 	}
@@ -2327,6 +2376,11 @@ func (b *BlockWise[C]) storeFetchNotificationLocked(exchangeKey uint64, element 
 			return false, false, nil
 		}
 	}
+	if b.fetchNotificationNeedsFreeEntryLocked(keys, sending, now, match.reserved) {
+		// Nothing is dropped: the client may still retrieve the transfers of
+		// the observation, as the notification is not sent.
+		return false, true, nil
+	}
 	if match.supersedesObservation {
 		dropped = b.unlinkFetchObservationTransfers(observation)
 	}
@@ -2342,9 +2396,7 @@ func (b *BlockWise[C]) storeFetchNotificationLocked(exchangeKey uint64, element 
 	// lock.
 	position := block2PositionOf(sending)
 	for i, key := range keys {
-		replaced, keyFull := b.replaceFetchNotificationLocked(key, element, now, !match.reserved)
-		if !replaced {
-			full = full || keyFull
+		if !b.replaceFetchNotificationLocked(key, element, now) {
 			continue
 		}
 		// Lookups hold fetchNotificationsMutex for reading, so they see the
@@ -2361,54 +2413,62 @@ func (b *BlockWise[C]) storeFetchNotificationLocked(exchangeKey uint64, element 
 		}
 		return true, false, dropped
 	}
-	return false, full, dropped
+	return false, false, dropped
+}
+
+// fetchNotificationNeedsFreeEntryLocked reports whether the transfer of
+// sending cannot be stored under keys as no entry is free: neither key holds
+// an expired transfer or one of its observation, which it would replace, and
+// one is free, but a store that is not reserved finds no free entry within the
+// limit of SetSendingMessagesCacheMaxEntries. It is checked before the
+// transfers of the observation are dropped, which frees no entry for the
+// notification under its keys. Once it passes, the notification is stored
+// without the limit: the stores of FETCH notifications take
+// fetchNotificationsMutex, so at most one store races with other ones. The
+// caller holds fetchNotificationsMutex.
+func (b *BlockWise[C]) fetchNotificationNeedsFreeEntryLocked(keys [2]uint64, sending *sendingMessage, now time.Time, reserved bool) bool {
+	free := false
+	for _, key := range keys {
+		current, ok := b.sendingMessagesCache.Map.Load(key)
+		if !ok {
+			free = true
+			continue
+		}
+		if current.IsExpired(now) || sameFetchObservation(current.Data(), sending) {
+			return false
+		}
+	}
+	if !free || reserved {
+		return false
+	}
+	limit, full := b.sendingStoreLimit()
+	if full || (limit > 0 && b.sendingMessagesCache.Length() >= limit) {
+		b.reclaimExpiredSendingMessages(now)
+	}
+	return full || (limit > 0 && b.sendingMessagesCache.Length() >= limit)
 }
 
 // replaceFetchNotificationLocked stores element under key when the key is
 // free, expired or holds a transfer of the same observation, which it
-// unindexes. A limited store takes a free key only within the limit of
-// SetSendingMessagesCacheMaxEntries; a notification usually replaces the
-// transfer of its observation, which needs no new entry. full reports that
-// the key is free but no entry is. The caller holds fetchNotificationsMutex.
-func (b *BlockWise[C]) replaceFetchNotificationLocked(key uint64, element *cache.Element[*sendingMessage], now time.Time, limited bool) (stored, full bool) {
-	limit, full := 0, false
-	if limited {
-		limit, full = b.sendingStoreLimit()
-		if full || (limit > 0 && b.sendingMessagesCache.Length() >= limit) {
-			b.reclaimExpiredSendingMessages(now)
-		}
-	}
+// unindexes. The caller holds fetchNotificationsMutex.
+func (b *BlockWise[C]) replaceFetchNotificationLocked(key uint64, element *cache.Element[*sendingMessage], now time.Time) bool {
+	stored := false
 	var replaced *cache.Element[*sendingMessage]
-	replace := func(current *cache.Element[*sendingMessage]) *cache.Element[*sendingMessage] {
+	b.sendingMessagesCache.ReplaceWithFunc(key, func(current *cache.Element[*sendingMessage], loaded bool) (*cache.Element[*sendingMessage], bool) {
 		// An expired entry is free, as for LoadOrStore.
-		if !current.IsExpired(now) && !sameFetchObservation(current.Data(), element.Data()) {
-			return current
+		if loaded && !current.IsExpired(now) && !sameFetchObservation(current.Data(), element.Data()) {
+			return current, false
 		}
 		stored = true
-		replaced = current
-		return element
-	}
-	if full {
-		// No entry is free, so only an entry under key can be replaced.
-		b.sendingMessagesCache.ReplaceWithFunc(key, func(current *cache.Element[*sendingMessage], loaded bool) (*cache.Element[*sendingMessage], bool) {
-			if !loaded {
-				return current, true
-			}
-			full = false
-			return replace(current), false
-		})
-	} else {
-		_, _, accepted := b.sendingMessagesCache.LoadOrStoreWithFuncAndLimit(key, limit, replace, func() *cache.Element[*sendingMessage] {
-			// It is called only for a free key that the limit admits.
-			stored = true
-			return element
-		})
-		full = !accepted
-	}
+		if loaded {
+			replaced = current
+		}
+		return element, false
+	})
 	if replaced != nil {
 		b.forgetSendingMessage(key, replaced.Data())
 	}
-	return stored, full
+	return stored
 }
 
 // dropFetchNotificationLocked removes and unindexes the transfer under key if
@@ -3326,6 +3386,7 @@ func (b *BlockWise[C]) startSendingTransfer(w *responsewriter.ResponseWriter[C],
 	sending.requestCode = match.code
 	sending.endpoint = match.endpoint
 	sending.identity = match.identity
+	sending.local = match.local
 	if isObserveResponse(w.Message()) || match.endsObservation {
 		// A FETCH Observe response, GET ones returned above, or the final
 		// response of a FETCH observation, which is stored as a notification.
@@ -3334,7 +3395,7 @@ func (b *BlockWise[C]) startSendingTransfer(w *responsewriter.ResponseWriter[C],
 		sending.generation = match.generation
 		return true, b.storeNotificationTransfer(exchangeKey, sending, expire, match, more)
 	}
-	el, loaded, err := b.storeSendingMessageLimited(exchangeKey, sending, expire, !match.reserved)
+	el, loaded, err := b.storeSendingMessageLimited(exchangeKey, sending, expire, !match.reserved && !match.local)
 	if err != nil {
 		b.cc.ReleaseMessage(originalSendingMessage)
 		if !more && errors.Is(err, ErrSendingMessagesCacheFull) {
@@ -4037,6 +4098,7 @@ func (b *BlockWise[C]) appendReceivedBlock(w *responsewriter.ResponseWriter[C], 
 		return b.sendReceivedBlockContinue(w, r, block, sentRequest, payloadSize)
 	}
 	if !block.more && block.beforeComplete != nil && !block.beforeComplete(r) {
+		b.keepRefusedTransfer(block.exchangeKey, mg)
 		return ErrSendingMessagesCacheFull
 	}
 	payloadSize, err := copyToPayloadFromOffset(r, payloadFile, off)
@@ -4079,6 +4141,20 @@ func (b *BlockWise[C]) appendReceivedBlock(w *responsewriter.ResponseWriter[C], 
 	}
 	next(w, cachedReceivedMessage)
 	return nil
+}
+
+// keepRefusedTransfer keeps the transfer of mg, whose last block was refused
+// with 5.03, for the transfer timeout from now, so the client can repeat that
+// block after Max-Age even late in the transfer. It does so once per transfer:
+// a peer that keeps the sending messages cache full cannot keep the received
+// blocks for longer than twice the timeout.
+func (b *BlockWise[C]) keepRefusedTransfer(exchangeKey uint64, mg *messageGuard) {
+	if !mg.refusalExtended.CompareAndSwap(false, true) {
+		return
+	}
+	if e := b.receivingMessagesCache.Load(exchangeKey); e != nil && e.Data() == mg {
+		e.ValidUntil.Store(time.Now().Add(b.expiration))
+	}
 }
 
 func (b *BlockWise[C]) refreshReceiveExpiration(block receivedBlock, newData bool) {

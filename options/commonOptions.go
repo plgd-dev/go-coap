@@ -863,19 +863,18 @@ func (o BlockwiseSendingMessagesCacheMaxEntriesOpt) TCPClientApply(cfg *tcpClien
 // Observe registrations and notifications, and requests that retrieve the rest
 // of a notification sent in blocks. A zero or negative value means unlimited;
 // the default is blockwise.DefaultSendingMessagesCacheMaxEntries. Requests
-// sent by the application are neither limited nor counted, and Q-Block
-// transfers have their own limits.
+// that the application sends, with Do or WriteMessage, are neither limited nor
+// counted, and Q-Block transfers have their own limits.
 //
 // When no entry is free, a POST, a PATCH, a DELETE or a FETCH Observe
-// registration gets
-// 5.03 Service Unavailable before its handler runs, even if its response would
-// fit in one block; for one sent in Block1 blocks, its last block is refused
-// and the received blocks are kept, so the client can repeat it. Another
-// request is handled: a GET 2.05 response is sent without storing its
-// transfer, and any other response that needs more than one block gets 5.03
-// after the handler ran, e.g. after a PUT applied the change.
+// registration gets 5.03 Service Unavailable before its handler runs, even if
+// its response would fit in one block; for one sent in Block1 blocks, its last
+// block is refused and the received blocks are kept, so the client can repeat
+// it. Another request is handled: a GET 2.05 response is sent without storing
+// its transfer, and any other response that needs more than one block gets
+// 5.03 after the handler ran, e.g. after a PUT applied the change.
 // WriteMessage fails with blockwise.ErrSendingMessagesCacheFull, sending
-// nothing, for a message in more than one block that needs a new entry,
+// nothing, for a response in more than one block that needs a new entry,
 // including a FETCH notification whose observation has no transfer to
 // replace; the application should send the current state again later. See
 // blockwise.BlockWise.SetSendingMessagesCacheMaxEntries.

@@ -13,6 +13,9 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// testSendingEndpoint is the endpoint of the transfers of FETCH observations.
+const testSendingEndpoint = "192.0.2.2:5683"
+
 func newLimitedSendingBlockWise(t *testing.T, maxEntries int) *BlockWise[*testClient] {
 	t.Helper()
 	bw := New(newTestClient(), time.Minute, func(error) {}, nil)
@@ -147,7 +150,7 @@ func TestFetchNotificationReplacesItsTransferWhenSendingMessagesCacheIsFull(t *t
 		t.Cleanup(func() { bw.cc.ReleaseMessage(msg) })
 		sending := newSendingMessage(msg)
 		sending.requestCode = codes.FETCH
-		sending.endpoint = "192.0.2.2:5683"
+		sending.endpoint = testSendingEndpoint
 		sending.observation = true
 		sending.observationToken = token
 		return bw.newFetchNotificationElement(key, sending, time.Now().Add(time.Minute))
@@ -230,7 +233,7 @@ func TestFetchNotificationWithoutTransferFailsWhenSendingMessagesCacheIsFull(t *
 		defer bw.cc.ReleaseMessage(w.Message())
 		block, err := EncodeBlockOption(SZX16, 0, true)
 		require.NoError(t, err)
-		_, err = bw.startSendingTransfer(w, SZX16, 1024, block, token.Hash(), sendingMatch{code: codes.FETCH, endpoint: "192.0.2.2:5683"})
+		_, err = bw.startSendingTransfer(w, SZX16, 1024, block, token.Hash(), sendingMatch{code: codes.FETCH, endpoint: testSendingEndpoint})
 		return err
 	}
 	// The observation has no transfer to replace, and its blocks could not
@@ -239,4 +242,135 @@ func TestFetchNotificationWithoutTransferFailsWhenSendingMessagesCacheIsFull(t *
 	// A notification in one block needs no transfer.
 	require.NoError(t, send(SZX16.Size()))
 	require.Equal(t, 1, bw.sendingMessagesCache.Length())
+}
+
+func TestFetchNotificationKeepsObservationTransfersWhenSendingMessagesCacheIsFull(t *testing.T) {
+	bw := newLimitedSendingBlockWise(t, 1)
+	newElement := func(key uint64) *cache.Element[*sendingMessage] {
+		msg := bw.cc.AcquireMessage(t.Context())
+		t.Cleanup(func() { bw.cc.ReleaseMessage(msg) })
+		sending := newSendingMessage(msg)
+		sending.requestCode = codes.FETCH
+		sending.endpoint = testSendingEndpoint
+		sending.observation = true
+		sending.observationToken = "a"
+		return bw.newFetchNotificationElement(key, sending, time.Now().Add(time.Minute))
+	}
+	// The only entry is reserved, and its response, a transfer of the
+	// observation, is stored under another key.
+	release, ok := bw.reserveSendingTransfer()
+	require.True(t, ok)
+	defer release()
+	const oldKey, key = uint64(7), uint64(42)
+	old := newElement(oldKey)
+	stored, err := bw.storeFetchNotificationFor(oldKey, old, sendingMatch{reserved: true})
+	require.NoError(t, err)
+	require.True(t, stored)
+
+	// A newer notification that needs a free entry is not stored, and the
+	// client can still retrieve the transfer it would have replaced.
+	stored, err = bw.storeFetchNotificationFor(key, newElement(key), sendingMatch{supersedesObservation: true})
+	require.ErrorIs(t, err, ErrSendingMessagesCacheFull)
+	require.False(t, stored)
+	require.Same(t, old, bw.sendingMessagesCache.Load(oldKey))
+	require.False(t, old.Data().superseded.Load())
+}
+
+func TestRefusedLastBlock1BlockKeepsTransferOnce(t *testing.T) {
+	bw := newLimitedSendingBlockWise(t, 1)
+	fillSendingMessagesCache(t, bw, 1)
+	token := message.Token("upload")
+	send := func(num int64, more bool, body []byte) codes.Code {
+		req := bw.cc.AcquireMessage(t.Context())
+		defer bw.cc.ReleaseMessage(req)
+		req.SetCode(codes.POST)
+		req.SetToken(token)
+		block, err := EncodeBlockOption(SZX16, num, more)
+		require.NoError(t, err)
+		req.SetOptionUint32(message.Block1, block)
+		req.SetBody(bytes.NewReader(body))
+		w := responsewriter.New(bw.cc.AcquireMessage(t.Context()), bw.cc)
+		defer bw.cc.ReleaseMessage(w.Message())
+		bw.Handle(w, req, SZX16, 1024, nil, func(w *responsewriter.ResponseWriter[*testClient], _ *pool.Message) {
+			w.Message().SetCode(codes.Changed)
+		})
+		return w.Message().Code()
+	}
+	require.Equal(t, codes.Continue, send(0, true, make([]byte, SZX16.Size())))
+	element := bw.receivingMessagesCache.Load(token.Hash())
+	require.NotNil(t, element)
+
+	// The transfer would expire soon; the refusal of its last block keeps it
+	// for the transfer timeout from now.
+	soon := time.Now().Add(time.Millisecond * 50)
+	element.ValidUntil.Store(soon)
+	require.Equal(t, codes.ServiceUnavailable, send(1, false, []byte("q")))
+	require.True(t, element.ValidUntil.Load().After(time.Now().Add(30*time.Second)))
+	require.Same(t, element, bw.receivingMessagesCache.Load(token.Hash()))
+
+	// It does so only once.
+	element.ValidUntil.Store(soon)
+	require.Equal(t, codes.ServiceUnavailable, send(1, false, []byte("q")))
+	require.Equal(t, soon, element.ValidUntil.Load())
+}
+
+func TestWriteMessageRequestsAreNotLimitedBySendingMessagesCache(t *testing.T) {
+	bw := newLimitedSendingBlockWise(t, 1)
+	fillSendingMessagesCache(t, bw, 1)
+
+	req := bw.cc.AcquireMessage(t.Context())
+	defer bw.cc.ReleaseMessage(req)
+	req.SetCode(codes.POST)
+	req.SetToken(message.Token{0x02})
+	req.SetBody(bytes.NewReader(make([]byte, 2*SZX16.Size())))
+	require.NoError(t, bw.WriteMessage(req, SZX16, 1024, nil, func(m *pool.Message) error {
+		bw.cc.ReleaseMessage(m)
+		return nil
+	}))
+	require.Equal(t, 2, bw.sendingMessagesCache.Length())
+	require.Equal(t, int64(1), bw.sendingTracked.Load())
+	_, ok := bw.reserveSendingTransfer()
+	require.False(t, ok, "the request does not free an entry for the peer either")
+
+	// It is no longer counted once it is removed.
+	bw.deleteSendingMessage(message.Token{0x02}.Hash())
+	require.Zero(t, bw.sendingTracked.Load())
+}
+
+func TestDoRequestIsUncountedWhenItExpires(t *testing.T) {
+	bw := newLimitedSendingBlockWise(t, 1)
+	req := bw.cc.AcquireMessage(t.Context())
+	defer bw.cc.ReleaseMessage(req)
+	req.SetCode(codes.GET)
+	req.SetToken(message.Token{0x01})
+	resp, err := bw.Do(req, SZX16, 1024, nil, func(*pool.Message) (*pool.Message, error) {
+		require.Equal(t, int64(1), bw.sendingTracked.Load())
+		bw.sendingMessagesCache.Load(message.Token{0x01}.Hash()).ValidUntil.Store(time.Now().Add(-time.Second))
+		bw.CheckExpirations(time.Now())
+		require.Zero(t, bw.sendingTracked.Load())
+		resp := bw.cc.AcquireMessage(t.Context())
+		resp.SetCode(codes.Content)
+		return resp, nil
+	})
+	require.NoError(t, err)
+	bw.cc.ReleaseMessage(resp)
+	require.Zero(t, bw.sendingTracked.Load())
+}
+
+func TestLocalRequestIsUncountedWhenItsKeyIsTaken(t *testing.T) {
+	bw := newLimitedSendingBlockWise(t, 2)
+	token := message.Token{0x03}
+	fillSendingMessagesCache(t, bw, token.Hash())
+
+	req := bw.cc.AcquireMessage(t.Context())
+	defer bw.cc.ReleaseMessage(req)
+	req.SetCode(codes.POST)
+	req.SetToken(token)
+	req.SetBody(bytes.NewReader(make([]byte, 2*SZX16.Size())))
+	_ = bw.WriteMessage(req, SZX16, 1024, nil, func(m *pool.Message) error {
+		bw.cc.ReleaseMessage(m)
+		return nil
+	})
+	require.Equal(t, 1, bw.sendingMessagesCache.Length())
+	require.Zero(t, bw.sendingTracked.Load(), "a request that is not stored is not counted")
 }
