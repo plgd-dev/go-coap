@@ -52,6 +52,8 @@ type Session struct {
 	queueFull      queuefull.Reporter
 	oversized      queuefull.Reporter
 	droppedRecords queuefull.Reporter
+	// unreachable rate-limits the reports of peer-unreachable read errors.
+	unreachable queuefull.Reporter
 }
 
 func NewSession(
@@ -81,6 +83,7 @@ func newSession(
 		mtu:            mtu,
 		done:           make(chan struct{}),
 		writeTimeout:   writeTimeout,
+		unreachable:    newUnreachableReporter(),
 		errors: func(error) {
 			// Reporting is optional: drop errors until SetErrors installs a handler.
 		},
@@ -277,14 +280,31 @@ func isDroppedRecordError(err error) bool {
 	return temporaryErr.Err.Error() == recordTooLargeMessage
 }
 
+// newUnreachableReporter returns the reporter of the recoverable network
+// errors of a session's reads (see isRecoverableNetworkError), rate-limited
+// like those of dropped datagrams: anyone who can send ICMP errors for the
+// path can make the session read them.
+func newUnreachableReporter() queuefull.Reporter {
+	return queuefull.Reporter{Summary: "ignoring recoverable datagram read errors", Counted: "received"}
+}
+
 // isRecoverableNetworkError reports whether a read, after the handshake, failed
 // because the system reported an ICMP/ICMPv6 error for an earlier datagram
 // (see coapNet.IsPeerUnreachableError) or a datagram over the socket buffer.
-// Such an error says nothing about the datagrams that follow: pion/dtls keeps
-// its read loop running after it, as for a lost datagram (RFC 6347 section
-// 4.1.2.7, RFC 7252 section 4.2), so the session is kept and CoAP
-// retransmission or the inactivity monitor ends the exchange or the session.
-// A handshake error is not recoverable: the connection is closed after it.
+// Such an error says nothing about the datagrams that follow, and ICMP is not
+// authenticated (RFC 8085 §5.2; RFC 1122 §4.1.3.3 has UDP pass it to the
+// application, which decides). Like a lost datagram (RFC 7252 §4.2), it keeps
+// the session: CoAP retransmission or the inactivity monitor ends the
+// exchange or the session.
+//
+// After the handshake, pion/dtls reports such an error of its socket read to
+// Read and keeps its read loop running (an ICMP port unreachable as a
+// TemporaryError, others as a FatalError). Its own alert writes cannot put a
+// network error there: each fatal alert it sends comes with the error that
+// caused it, which it returns instead of an error of the alert write.
+//
+// A handshake error is not recoverable: pion/dtls returns it for every later
+// read, and coapNet.Conn closes the connection after a failed handshake.
 func isRecoverableNetworkError(err error) bool {
 	var handshakeErr *piondtls.HandshakeError
 	if errors.As(err, &handshakeErr) {
@@ -310,6 +330,7 @@ func (s *Session) Run(cc *client.Conn) (err error) {
 		s.queueFull.Flush(s.errors)
 		s.oversized.Flush(s.errors)
 		s.droppedRecords.Flush(s.errors)
+		s.unreachable.Flush(s.errors)
 		err1 := s.Close()
 		if err == nil {
 			err = err1
@@ -326,7 +347,7 @@ func (s *Session) Run(cc *client.Conn) (err error) {
 				continue
 			}
 			if s.Context().Err() == nil && isRecoverableNetworkError(err) {
-				s.errors(fmt.Errorf("ignoring recoverable datagram read error: %w", err))
+				s.unreachable.Report(s.errors, s.RemoteAddr(), fmt.Errorf("cannot read from connection: %w", err))
 				continue
 			}
 			return fmt.Errorf("cannot read from connection: %w", err)

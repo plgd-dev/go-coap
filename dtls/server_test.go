@@ -417,10 +417,15 @@ func TestServerDiscardsOversizedMessagesWithoutClosingSession(t *testing.T) {
 
 	var opened atomic.Int32
 	var closed atomic.Bool
-	reported := make(chan error, 2)
+	reported := make(chan error, 16)
 	server := dtls.NewServer(
 		options.WithMaxMessageSize(1024),
-		options.WithErrors(func(err error) { reported <- err }),
+		options.WithErrors(func(err error) {
+			select {
+			case reported <- err:
+			default:
+			}
+		}),
 		options.WithOnNewConn(func(conn *client.Conn) {
 			opened.Add(1)
 			conn.AddOnClose(func() { closed.Store(true) })

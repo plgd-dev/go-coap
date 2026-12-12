@@ -14,7 +14,14 @@ const reportInterval = time.Second
 // Reporter reports dropped messages at most once a second, with how many were
 // dropped, so that a flood of dropped datagrams does not flood the error log.
 // It is not safe for concurrent use: a server calls it from its read loop only.
+//
+// Summary and Counted, if set, replace "dropping incoming messages" at the
+// start of a report and "dropped" in its count, for a reporter of errors
+// other than dropped messages.
 type Reporter struct {
+	Summary string
+	Counted string
+
 	drops        int
 	lastFrom     net.Addr
 	lastErr      error
@@ -45,7 +52,15 @@ func (r *Reporter) Flush(errors func(error)) {
 
 func (r *Reporter) report(errors func(error)) {
 	if errors != nil {
-		errors(fmt.Errorf("dropping incoming messages (%d dropped since the last report, the last from %v): %w", r.drops, r.lastFrom, r.lastErr))
+		summary := r.Summary
+		if summary == "" {
+			summary = "dropping incoming messages"
+		}
+		counted := r.Counted
+		if counted == "" {
+			counted = "dropped"
+		}
+		errors(fmt.Errorf("%s (%d %s since the last report, the last from %v): %w", summary, r.drops, counted, r.lastFrom, r.lastErr))
 	}
 	r.drops = 0
 	r.lastFrom = nil

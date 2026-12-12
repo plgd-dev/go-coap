@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/plgd-dev/go-coap/v3/internal/onclose"
+	"github.com/plgd-dev/go-coap/v3/internal/queuefull"
 	"github.com/plgd-dev/go-coap/v3/internal/writecontext"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
@@ -43,6 +44,8 @@ type Session struct {
 	errors       client.ErrorFunc
 	writeMu      sync.RWMutex
 	writeTimeout time.Duration
+	// unreachable rate-limits the reports of ICMP errors that Run reads.
+	unreachable queuefull.Reporter
 }
 
 // NewSession creates a UDP session. Optional error handlers receive recoverable
@@ -254,7 +257,10 @@ func (s *Session) rejectMalformedConfirmable(cm *coapNet.ControlMessage, malform
 }
 
 func (s *Session) Run(cc *client.Conn) (err error) {
+	s.unreachable.Summary = "ignoring ICMP errors"
+	s.unreachable.Counted = "received"
 	defer func() {
+		s.unreachable.Flush(s.errors)
 		err1 := s.Close()
 		if err == nil {
 			err = err1
@@ -274,7 +280,12 @@ func (s *Session) Run(cc *client.Conn) (err error) {
 				continue
 			}
 			if coapNet.IsPeerUnreachableError(err) {
-				s.errors(fmt.Errorf("ignoring ICMP error: %w", err))
+				// An ICMP/ICMPv6 error for an earlier datagram, which is not
+				// authenticated (RFC 8085 §5.2): like a lost datagram (RFC
+				// 7252 §4.2), it leaves the session to retransmission and the
+				// inactivity monitor. Its reports are rate-limited, as anyone
+				// who can send ICMP errors for the path can make Run read them.
+				s.unreachable.Report(s.errors, s.raddr, fmt.Errorf("ignoring ICMP error: %w", err))
 				continue
 			}
 			return err

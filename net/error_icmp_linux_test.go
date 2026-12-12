@@ -12,6 +12,7 @@ import (
 	"time"
 
 	piondtls "github.com/pion/dtls/v3"
+	"github.com/plgd-dev/go-coap/v3/internal/requestnotsent"
 	"github.com/stretchr/testify/require"
 )
 
@@ -56,8 +57,6 @@ func TestUDPConnRetriesPeerUnreachableWriteError(t *testing.T) {
 	require.Equal(t, 2, writes)
 }
 
-const opWrite = "write"
-
 type peerUnreachableWriteConn struct {
 	writes int
 	// failures is the number of leading writes that fail.
@@ -65,6 +64,8 @@ type peerUnreachableWriteConn struct {
 	// pionErr makes failed writes look like pion/dtls: the payload length is
 	// reported as written and the socket error is wrapped in a FatalError.
 	pionErr bool
+	// onWrite, if set, runs at each write, before its result.
+	onWrite func()
 }
 
 func (c *peerUnreachableWriteConn) Read([]byte) (int, error)         { return 0, io.EOF }
@@ -77,6 +78,9 @@ func (c *peerUnreachableWriteConn) SetWriteDeadline(time.Time) error { return ni
 
 func (c *peerUnreachableWriteConn) Write(buffer []byte) (int, error) {
 	c.writes++
+	if c.onWrite != nil {
+		c.onWrite()
+	}
 	if c.writes > c.failures {
 		return len(buffer), nil
 	}
@@ -120,4 +124,52 @@ func TestDTLSClientConnStaysOpenAfterPeerUnreachableWriteError(t *testing.T) {
 func TestIsPeerUnreachableErrorDoesNotMatchWrappedUnrelatedError(t *testing.T) {
 	err := fmt.Errorf("read failed: %w", errors.New("unrelated"))
 	require.False(t, IsPeerUnreachableError(err))
+}
+
+// TestDTLSConnSkipsRetryWhenContextEnded checks that the write retry is
+// skipped once the context of the write has ended, and that the write is
+// then reported as not sent: a write that fails with a peer-unreachable error
+// sends nothing, even when pion/dtls reports the payload length as written.
+func TestDTLSConnSkipsRetryWhenContextEnded(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	underlying := &peerUnreachableWriteConn{failures: 1, pionErr: true, onWrite: cancel}
+	conn := NewDTLSClientConn(underlying, nil)
+	defer conn.Close()
+
+	err := conn.WriteWithContext(ctx, []byte("message"))
+	var notSent *requestnotsent.Error
+	require.ErrorAs(t, err, &notSent)
+	require.True(t, IsPeerUnreachableError(err), "%v", err)
+	require.Equal(t, 1, underlying.writes)
+	require.False(t, conn.closed.Load())
+}
+
+// TestUDPConnSkipsRetryWhenContextEnded checks the same for a UDP write.
+func TestUDPConnSkipsRetryWhenContextEnded(t *testing.T) {
+	conn, err := NewListenUDP(udpNetwork, "127.0.0.1:0")
+	require.NoError(t, err)
+	defer func() { require.NoError(t, conn.Close()) }()
+	originalWriteTo := udpConnWriteTo
+	defer func() {
+		udpConnWriteTo = originalWriteTo
+	}()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	writes := 0
+	udpConnWriteTo = func(*UDPConn, *net.UDPAddr, *ControlMessage, []byte) (int, error) {
+		writes++
+		cancel()
+		return 0, os.NewSyscallError("sendmsg", syscall.ECONNREFUSED)
+	}
+
+	err = conn.writeWithCfg([]byte("message"), UDPWriteCfg{
+		Ctx:        ctx,
+		RemoteAddr: &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5683},
+	})
+	var notSent *requestnotsent.Error
+	require.ErrorAs(t, err, &notSent)
+	require.ErrorIs(t, err, context.Canceled)
+	require.True(t, IsPeerUnreachableError(err), "%v", err)
+	require.Equal(t, 1, writes)
 }

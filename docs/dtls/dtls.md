@@ -140,14 +140,24 @@ detected before transmission, `Conn.WriteWithContext` can return a
 to check for `context.Canceled` or `context.DeadlineExceeded` rather than
 comparing errors directly.
 
-ICMP errors associated with earlier datagrams that are received while reading
-are reported through the configured error callback and do not by themselves
-close DTLS client sessions. A peer-unreachable error encountered during a
-datagram write is retried once: if the retry succeeds, the first error is not
-reported; if it fails, the error is returned to the writer and handled like
-any other failed write (a failed response write closes the session). Request
-retransmissions, request contexts and inactivity monitoring determine whether a
-peer is actually unavailable.
+ICMP errors associated with earlier datagrams (port, host or network
+unreachable and similar) are not authenticated, so they do not by themselves
+close DTLS client sessions. Those received while reading are reported through
+the configured error callback, at most once a second with a count. A
+peer-unreachable error encountered during a datagram write is retried once: if
+the retry succeeds, the first error is not reported; if it fails, for example
+because there is no route to the peer, the write is handled as a lost datagram,
+like a transient local send error: a confirmable message stays queued for
+retransmission, a request fails only after `MAX_RETRANSMIT`, and a failed
+response write does not close the session. A write whose context ends between
+the two attempts returns a `*net/client.RequestNotSentError`.
+
+A client therefore no longer closes when its peer goes away. `udp.Dial` and
+`dtls.Dial` use no inactivity monitor by default, so a client that talks to a
+peer that is gone stays open until the application closes it. To detect a dead
+peer, configure `options.WithInactivityMonitor` or `options.WithKeepAlive`
+with a callback that closes the connection, or close the client when its
+requests keep failing.
 
 DTLS sessions also report and discard DTLS records larger than the read
 buffer (`MTU`) and CoAP messages that exceed the configured `MaxMessageSize`;

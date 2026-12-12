@@ -22,7 +22,10 @@ func TestClientConnSurvivesICMPPortUnreachable(t *testing.T) {
 
 	readErrors := make(chan error, 10)
 	cc, err := Dial(addr, options.WithErrors(func(err error) {
-		readErrors <- err
+		select {
+		case readErrors <- err:
+		default:
+		}
 	}))
 	require.NoError(t, err)
 	defer func() {
