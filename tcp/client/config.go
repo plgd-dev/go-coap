@@ -55,6 +55,9 @@ type Config struct {
 	CSMExchangeTimeout              time.Duration
 	OSCOREExchangeTimeout           time.Duration
 	// WriteTimeout bounds network writes. Nonpositive values disable the timeout.
+	// On TCP and TLS it bounds waiting for other writes and for the TLS
+	// handshake, and then the write of the message from its start, so one
+	// message may take up to twice WriteTimeout in all.
 	WriteTimeout time.Duration
 	// HandshakeTimeout bounds the lazy TLS handshake of a client connection;
 	// nonpositive values disable it.

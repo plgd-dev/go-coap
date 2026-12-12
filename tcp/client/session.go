@@ -286,7 +286,23 @@ func (s *Session) respondUnknownCriticalOptions(req *pool.Message, unknownCritic
 	return nil
 }
 
+// WriteMessage writes req. When the request context ends before any byte of
+// the frame is written, the error is a RequestNotSentError and the connection
+// stays open. When it ends after the frame has started, the frame is still
+// completed, so the peer processes the request, and WriteMessage returns nil
+// once the whole frame is written. A frame that cannot complete within the
+// write timeout, or within the frame completion timeout (5 seconds) after the
+// request context ended, closes the connection. On TLS, a started write cannot
+// be interrupted without closing the connection, so a request whose context
+// ends while its write is blocked by a peer that does not read returns only
+// when one of those bounds ends the write.
 func (s *Session) WriteMessage(req *pool.Message) error {
+	return s.writeMessage(req, s.writeTimeout)
+}
+
+// writeMessage writes req bounded by writeTimeout, which, unlike the request
+// context, also bounds a frame whose write has started.
+func (s *Session) writeMessage(req *pool.Message, writeTimeout time.Duration) error {
 	data, err := req.MarshalWithEncoder(coder.DefaultCoder)
 	if err != nil {
 		return &netClient.RequestNotSentError{Err: fmt.Errorf("cannot marshal: %w", err)}
@@ -295,7 +311,7 @@ func (s *Session) WriteMessage(req *pool.Message) error {
 	if sessionCtx := s.ctx.Load(); sessionCtx != nil {
 		closeCtx = *sessionCtx
 	}
-	ctx, cancel := writecontext.New(req.Context(), closeCtx, s.writeTimeout)
+	ctx, cancel := writecontext.New(req.Context(), closeCtx, writeTimeout)
 	defer cancel()
 	err = s.connection.WriteWithContext(ctx, data)
 	if err != nil {

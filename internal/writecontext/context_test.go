@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -273,4 +274,163 @@ func TestNewCancelUnregistersCallbacksAndCancelsTimerContext(t *testing.T) {
 		require.EqualValues(t, 0, closeCtx.active.Load())
 		cancel()
 	}
+}
+
+func TestFrameKeepsOnlyCloseAndWriteTimeout(t *testing.T) {
+	t.Run("request cancel", func(t *testing.T) {
+		defer SetFrameCompletionTimeout(SetFrameCompletionTimeout(time.Hour))
+		req, cancelReq := context.WithCancel(context.Background())
+		ctx, cancel := New(req, context.Background(), time.Hour)
+		defer cancel()
+		exchange, frame, stop, ok := Frame(ctx)
+		defer stop()
+		require.True(t, ok)
+		cancelReq()
+		<-exchange.Done()
+		require.ErrorIs(t, Error(exchange), context.Canceled)
+		require.NoError(t, Error(frame))
+	})
+	t.Run("request deadline", func(t *testing.T) {
+		defer SetFrameCompletionTimeout(SetFrameCompletionTimeout(time.Hour))
+		req, cancelReq := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+		defer cancelReq()
+		ctx, cancel := New(req, context.Background(), 0)
+		defer cancel()
+		exchange, frame, stop, _ := Frame(ctx)
+		defer stop()
+		require.ErrorIs(t, Error(exchange), context.DeadlineExceeded)
+		require.NoError(t, Error(frame))
+		_, ok := frame.Deadline()
+		require.False(t, ok)
+	})
+	t.Run("frame completion timeout after the exchange ended", func(t *testing.T) {
+		defer SetFrameCompletionTimeout(SetFrameCompletionTimeout(time.Millisecond))
+		req, cancelReq := context.WithCancel(context.Background())
+		ctx, cancel := New(req, context.Background(), 0)
+		defer cancel()
+		_, frame, stop, _ := Frame(ctx)
+		defer stop()
+		cancelReq()
+		<-frame.Done()
+		err := Error(frame)
+		require.ErrorIs(t, err, ErrFrameTimeout)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.NotErrorIs(t, err, context.Canceled)
+	})
+	t.Run("session close", func(t *testing.T) {
+		closeCtx, closeSession := context.WithCancel(context.Background())
+		ctx, cancel := New(context.Background(), closeCtx, 0)
+		defer cancel()
+		exchange, frame, stop, _ := Frame(ctx)
+		defer stop()
+		closeSession()
+		<-frame.Done()
+		<-exchange.Done()
+		require.ErrorIs(t, Error(frame), context.Canceled)
+		require.ErrorIs(t, Error(frame), net.ErrClosed)
+		require.ErrorIs(t, Error(exchange), net.ErrClosed)
+	})
+	t.Run("write timeout counts from Frame and is shared", func(t *testing.T) {
+		ctx, cancel := New(context.Background(), context.Background(), time.Hour)
+		defer cancel()
+		newDeadline, _ := ctx.Deadline()
+		exchange, frame, stop, _ := Frame(ctx)
+		defer stop()
+		frameDeadline, ok := frame.Deadline()
+		require.True(t, ok)
+		exchangeDeadline, ok := exchange.Deadline()
+		require.True(t, ok)
+		require.Equal(t, frameDeadline, exchangeDeadline)
+		require.False(t, frameDeadline.Before(newDeadline))
+	})
+	t.Run("write timeout", func(t *testing.T) {
+		ctx, cancel := New(context.Background(), context.Background(), time.Nanosecond)
+		defer cancel()
+		exchange, frame, stop, _ := Frame(ctx)
+		defer stop()
+		// A coarse clock, as on Windows, may not have passed the deadline yet.
+		deadline, _ := frame.Deadline()
+		for time.Now().Before(deadline) {
+			runtime.Gosched()
+		}
+		// A passed deadline is reported without waiting for its timer.
+		err := Error(frame)
+		require.ErrorIs(t, err, ErrWriteTimeout)
+		require.NotErrorIs(t, err, context.Canceled)
+		require.ErrorIs(t, Error(exchange), ErrWriteTimeout)
+		<-frame.Done()
+		require.Equal(t, ErrWriteTimeout, Error(frame))
+	})
+	t.Run("passed timeout of New is not renewed", func(t *testing.T) {
+		ctx, cancel := New(context.Background(), context.Background(), 10*time.Millisecond)
+		defer cancel()
+		newDeadline, _ := ctx.Deadline()
+		<-ctx.Done()
+		exchange, frame, stop, _ := Frame(ctx)
+		defer stop()
+		exchangeDeadline, _ := exchange.Deadline()
+		require.Equal(t, newDeadline, exchangeDeadline)
+		require.ErrorIs(t, Error(exchange), ErrWriteTimeout)
+		require.ErrorIs(t, Error(frame), ErrWriteTimeout)
+	})
+	t.Run("cancel of New ends the exchange", func(t *testing.T) {
+		defer SetFrameCompletionTimeout(SetFrameCompletionTimeout(time.Hour))
+		ctx, cancel := New(context.Background(), context.Background(), time.Hour)
+		exchange, frame, stop, _ := Frame(ctx)
+		defer stop()
+		cancel()
+		<-exchange.Done()
+		require.ErrorIs(t, Error(exchange), context.Canceled)
+		require.NoError(t, Error(frame))
+	})
+	t.Run("timeout of New does not end the exchange", func(t *testing.T) {
+		ctx, cancel := New(context.Background(), context.Background(), 100*time.Millisecond)
+		defer cancel()
+		newDeadline, _ := ctx.Deadline()
+		// The write starts after New, so its own timeout ends later.
+		time.Sleep(20 * time.Millisecond)
+		exchange, _, stop, _ := Frame(ctx)
+		defer stop()
+		exchangeDeadline, _ := exchange.Deadline()
+		if !exchangeDeadline.After(newDeadline) {
+			t.Skip("the write started after the timeout of New")
+		}
+		// An exchange ended by the timeout of New would end before its own
+		// deadline.
+		<-exchange.Done()
+		require.False(t, time.Now().Before(exchangeDeadline), "the exchange ended before its own deadline")
+		require.ErrorIs(t, Error(exchange), ErrWriteTimeout)
+	})
+	t.Run("end of the request or of New is seen at once", func(t *testing.T) {
+		for _, end := range []string{"request", "session", "New"} {
+			req, cancelReq := context.WithCancel(context.Background())
+			closeCtx, closeSession := context.WithCancel(context.Background())
+			ctx, cancel := New(req, closeCtx, time.Hour)
+			exchange, _, stop, _ := Frame(ctx)
+			want := context.Canceled
+			switch end {
+			case "request":
+				cancelReq()
+			case "session":
+				closeSession()
+				want = net.ErrClosed
+			default:
+				cancel()
+			}
+			// No wait for the callbacks that end the exchange.
+			require.ErrorIs(t, Error(exchange), want, end)
+			stop()
+			cancel()
+			closeSession()
+			cancelReq()
+		}
+	})
+	t.Run("other context", func(t *testing.T) {
+		ctx := context.Background()
+		exchange, frame, stop, ok := Frame(ctx)
+		defer stop()
+		require.False(t, ok)
+		require.Equal(t, ctx, exchange)
+		require.Equal(t, ctx, frame)
+	})
 }
