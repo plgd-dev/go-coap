@@ -154,7 +154,11 @@ func TestConnStreamExchangeEndedMidFrameCompletesFrame(t *testing.T) {
 				step.onWrite = func() {
 					cancelReq()
 					// The write context interrupts the write once it ended.
-					<-underlying.interrupted
+					select {
+					case <-underlying.interrupted:
+					case <-time.After(5 * time.Second):
+						t.Error("the write was not interrupted")
+					}
 				}
 			}
 			underlying, _ = newFrameWriteConn(t, step)

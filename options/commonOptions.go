@@ -80,7 +80,9 @@ func (o ServerWriteTimeoutOpt) DTLSServerApply(cfg *dtlsServer.Config) {
 // WithServerWriteTimeout sets the maximum duration of a server network write.
 // Nonpositive values disable the timeout; the default is five seconds.
 // For DTLS, it bounds waiting for the write gate but cannot interrupt a write
-// already in progress on the shared UDP socket.
+// already in progress on the shared UDP socket. For TCP and TLS, it bounds
+// waiting for the write gate and the handshake, and then the write itself from
+// its start, so one message may take up to twice the timeout in all.
 func WithServerWriteTimeout(timeout time.Duration) ServerWriteTimeoutOpt {
 	return ServerWriteTimeoutOpt{timeout: timeout}
 }

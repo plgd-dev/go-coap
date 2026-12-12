@@ -827,9 +827,11 @@ func (cc *Conn) Context() context.Context {
 }
 
 // AsyncPing sends ping and receivedPong will be called when pong arrives. It returns cancellation of ping operation.
-// Writing the Ping, including waiting for other writes and for the TLS
-// handshake, is bounded by WriteTimeout, or by 5 seconds when WriteTimeout is
-// disabled. A write that times out after it has started closes the connection.
+// The Ping write uses WriteTimeout, or 5 seconds when WriteTimeout is
+// disabled, twice: once for waiting for other writes and for the TLS
+// handshake, and once more for the write itself from its start, so it may
+// take up to twice that in all. A write that times out after it has started
+// closes the connection.
 func (cc *Conn) AsyncPing(receivedPong func()) (func(), error) {
 	token, err := message.GetToken()
 	if err != nil {

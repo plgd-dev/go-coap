@@ -260,24 +260,32 @@ func (c *Conn) writeStreamWithContext(ctx context.Context, data []byte) error {
 		}
 		writeCtx = frame
 	}
-	written, started, transportErr, err := c.writeStream(writeCtx, data)
+	// The exchange is checked again right before the first byte; a TLS write
+	// is atomic from here, so an exchange that ends after that check cannot
+	// stop it.
+	written, started, transportErr, err := c.writeStream(writeCtx, exchange, data)
 	if err != nil && bounded && !c.tlsStream {
 		written, err = c.completeFrame(frame, data, written, transportErr, err)
 	}
-	return c.streamWriteResult(writeCtx, written, started, err)
+	return c.streamWriteResult(exchange, writeCtx, written, started, err)
 }
 
 // streamWriteResult classifies a stream write that ended with err after
 // writing written bytes within writeCtx, and closes the connection when the
 // stream is no longer usable.
-func (c *Conn) streamWriteResult(writeCtx context.Context, written int, started bool, err error) error {
+func (c *Conn) streamWriteResult(exchange, writeCtx context.Context, written int, started bool, err error) error {
 	if err == nil {
 		return nil
 	}
 	// A started TLS write reports 0 bytes even when part of its record was
 	// sent, and any failure leaves the TLS connection unusable.
-	if written == 0 && (!c.tlsStream || !started) && writecontext.Error(writeCtx) != nil {
-		return &requestnotsent.Error{Err: err}
+	if written == 0 && (!c.tlsStream || !started) {
+		if ended := writecontext.Error(writeCtx); ended != nil {
+			return &requestnotsent.Error{Err: err}
+		}
+		if ended := writecontext.Error(exchange); ended != nil && !started {
+			return &requestnotsent.Error{Err: errors.Join(ended, err)}
+		}
 	}
 	if written > 0 || (c.tlsStream && started) {
 		if closeErr := c.abortStream(); closeErr != nil {
@@ -295,13 +303,15 @@ func (c *Conn) completeFrame(frame context.Context, data []byte, written int, tr
 	if written == 0 || !interrupted || writecontext.Error(frame) != nil {
 		return written, err
 	}
-	n, _, _, err := c.writeStream(frame, data[written:])
+	n, _, _, err := c.writeStream(frame, frame, data[written:])
 	return written + n, err
 }
 
-func (c *Conn) writeStream(ctx context.Context, data []byte) (written int, started bool, transportErr, err error) {
+// writeStream writes data within ctx; start must not have ended before the
+// first write.
+func (c *Conn) writeStream(ctx, start context.Context, data []byte) (written int, started bool, transportErr, err error) {
 	err = c.withWriteContext(ctx, func() error {
-		written, started, transportErr = c.writeAll(ctx, data)
+		written, started, transportErr = c.writeAll(ctx, start, data)
 		return transportErr
 	})
 	return written, started, transportErr, err
@@ -311,15 +321,20 @@ func (c *Conn) abortStream() error {
 	if !c.closed.CompareAndSwap(false, true) {
 		return nil
 	}
-	// Closing a TLS connection first tries to send close_notify through the
-	// failed write, so the transport under it is closed instead. A wrapper
-	// that does not expose it gets a past write deadline, so that close_notify
-	// cannot block.
+	// Closing a TLS connection first sends close_notify through the failed
+	// write, with a deadline of its own, so the transport under it is closed
+	// instead. A wrapper that does not expose the transport is closed in the
+	// background, and its close error is reported through onError.
 	if c.tlsStream {
 		if tlsConn, ok := c.connection.(interface{ NetConn() net.Conn }); ok {
 			return tlsConn.NetConn().Close()
 		}
-		_ = c.connection.SetWriteDeadline(time.Now())
+		go func() {
+			if err := c.connection.Close(); err != nil {
+				c.onError(fmt.Errorf("cannot close TLS connection after failed write: %w", err))
+			}
+		}()
+		return nil
 	}
 	return c.connection.Close()
 }
@@ -354,7 +369,7 @@ func (c *Conn) writeDatagramWithContext(ctx context.Context, data []byte, should
 	var transportErr error
 	var notSent bool
 	err := c.withWriteContext(ctx, func() error {
-		written, started, transportErr = c.writeAll(ctx, data)
+		written, started, transportErr = c.writeAll(ctx, ctx, data)
 		if !isRetriableDatagramWriteError(transportErr) {
 			return transportErr
 		}
@@ -373,7 +388,7 @@ func (c *Conn) writeDatagramWithContext(ctx context.Context, data []byte, should
 			notSent = true
 			return transportErr
 		}
-		written, started, transportErr = c.writeAll(ctx, data)
+		written, started, transportErr = c.writeAll(ctx, ctx, data)
 		return transportErr
 	})
 	if notSent || (err != nil && !started && ctx.Err() != nil) {
@@ -405,9 +420,12 @@ func isWriteTimeout(err error) bool {
 	return errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &netErr) && netErr.Timeout())
 }
 
-func (c *Conn) writeAll(ctx context.Context, data []byte) (written int, started bool, err error) {
+func (c *Conn) writeAll(ctx, start context.Context, data []byte) (written int, started bool, err error) {
 	for written < len(data) {
 		if err := ctx.Err(); err != nil {
+			return written, started, err
+		}
+		if err := start.Err(); err != nil && !started {
 			return written, started, err
 		}
 		if c.closed.Load() {
