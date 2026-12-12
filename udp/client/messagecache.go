@@ -37,6 +37,12 @@ const (
 	responseEvictedEmptyAck
 )
 
+// isEmptyAckState reports whether state is that of a cached or evicted Empty
+// ACK.
+func isEmptyAckState(state responseState) bool {
+	return state == responseCachedEmptyAck || state == responseEvictedEmptyAck
+}
+
 // responseTracker is implemented by the default cache only. It lets Conn
 // recognise a duplicate whose response was evicted (RFC 7252 §4.5) and
 // anchor the lifetime of a response at the receipt of its request.

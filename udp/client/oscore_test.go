@@ -2953,14 +2953,22 @@ func TestOSCOREObservationNotificationCarriesObserverIdentity(t *testing.T) {
 // after the bounded response cache evicted its Empty ACK, whether the ACK was
 // cached before or after the response was recorded.
 func TestDuplicateOSCOREConfirmableResponseAcknowledgedAfterEviction(t *testing.T) {
-	for _, ackFirst := range []bool{true, false} {
-		t.Run(map[bool]string{true: "ack-before-record", false: "ack-after-record"}[ackFirst], func(t *testing.T) {
-			testDuplicateOSCOREResponseAcknowledgedAfterEviction(t, ackFirst)
+	for _, order := range []oscoreAckOrder{ackBeforeRecord, ackAfterRecord, ackEvictedBeforeRecord} {
+		t.Run(string(order), func(t *testing.T) {
+			testDuplicateOSCOREResponseAcknowledgedAfterEviction(t, order)
 		})
 	}
 }
 
-func testDuplicateOSCOREResponseAcknowledgedAfterEviction(t *testing.T, ackFirst bool) {
+type oscoreAckOrder string
+
+const (
+	ackBeforeRecord        oscoreAckOrder = "ack-before-record"
+	ackAfterRecord         oscoreAckOrder = "ack-after-record"
+	ackEvictedBeforeRecord oscoreAckOrder = "ack-evicted-before-record"
+)
+
+func testDuplicateOSCOREResponseAcknowledgedAfterEviction(t *testing.T, order oscoreAckOrder) {
 	const mid = 1234
 	masterSecret := []byte("duplicate OSCORE response test secret")
 	clientContext, err := oscore.NewContext(oscore.ContextConfig{
@@ -3028,24 +3036,35 @@ func testDuplicateOSCOREResponseAcknowledgedAfterEviction(t *testing.T, ackFirst
 		require.NoError(t, cc.addResponseToCache(mid, ack))
 		cc.ReleaseMessage(ack)
 	}
-	if ackFirst {
-		cacheAck()
-	}
-	first := cc.AcquireMessage(context.Background())
-	first.SetMessage(notification)
-	require.False(t, cc.processIncomingOSCOREMessage(first, datagram))
-	cc.ReleaseMessage(first)
-	if !ackFirst {
-		cacheAck()
-	}
-
 	// Another response evicts the Empty ACK from the cache of one entry.
-	other := cc.AcquireMessage(context.Background())
-	other.SetCode(codes.Changed)
-	other.SetType(message.Acknowledgement)
-	other.SetMessageID(7)
-	require.NoError(t, cc.addResponseToCache(7, other))
-	cc.ReleaseMessage(other)
+	evictAck := func() {
+		other := cc.AcquireMessage(context.Background())
+		other.SetCode(codes.Changed)
+		other.SetType(message.Acknowledgement)
+		other.SetMessageID(7)
+		require.NoError(t, cc.addResponseToCache(7, other))
+		cc.ReleaseMessage(other)
+	}
+	record := func() {
+		first := cc.AcquireMessage(context.Background())
+		first.SetMessage(notification)
+		require.False(t, cc.processIncomingOSCOREMessage(first, datagram))
+		cc.ReleaseMessage(first)
+	}
+	switch order {
+	case ackBeforeRecord:
+		cacheAck()
+		record()
+		evictAck()
+	case ackAfterRecord:
+		record()
+		cacheAck()
+		evictAck()
+	case ackEvictedBeforeRecord:
+		cacheAck()
+		evictAck()
+		record()
+	}
 	hit, err := cc.getResponseFromCache(mid, pool.NewMessage(context.Background()))
 	require.NoError(t, err)
 	require.False(t, hit, "the Empty ACK was not evicted")

@@ -1912,13 +1912,19 @@ func (cc *Conn) getResponseFromCache(mid int32, resp *pool.Message) (bool, error
 // the request was received, not after it was handled.
 func (cc *Conn) addResponseToCache(reqMessageID int32, resp *pool.Message) error {
 	key := strconv.Itoa(int(reqMessageID))
-	if resp.Code() == codes.Empty && resp.Type() == message.Acknowledgement {
+	emptyAck := resp.Code() == codes.Empty && resp.Type() == message.Acknowledgement
+	var err error
+	if tracker, ok := cc.responseMsgCache.(responseTracker); ok {
+		err = tracker.storeReceived(key, resp, cc.pendingReceivedAt(reqMessageID, time.Now()))
+	} else {
+		err = cc.responseMsgCache.Store(key, resp)
+	}
+	if err == nil && emptyAck {
+		// After the store: recordIncomingOSCOREResponse checks the cache under
+		// oscoreMu, so either it sees the Empty ACK or this sees its record.
 		cc.acknowledgeIncomingOSCOREResponse(reqMessageID)
 	}
-	if tracker, ok := cc.responseMsgCache.(responseTracker); ok {
-		return tracker.storeReceived(key, resp, cc.pendingReceivedAt(reqMessageID, time.Now()))
-	}
-	return cc.responseMsgCache.Store(key, resp)
+	return err
 }
 
 // pendingReceivedAt returns when the message mid still being processed was
@@ -2909,7 +2915,7 @@ func (cc *Conn) admitDuplicate(req *pool.Message, pending bool) bool {
 		state = responseCached
 	}
 	if state != responseUnknown {
-		markDuplicate(req, state == responseCachedEmptyAck || state == responseEvictedEmptyAck)
+		markDuplicate(req, isEmptyAckState(state))
 		return true
 	}
 	return !pending
@@ -3116,8 +3122,11 @@ func (cc *Conn) recordIncomingOSCOREResponse(mid int32, datagram []byte) {
 	cc.oscoreResponses[mid] = udpOSCOREResponse{
 		digest:  sha256.Sum256(datagram),
 		expires: time.Now().Add(ExchangeLifetime),
-		// An Empty ACK cached before the response was recorded.
-		acknowledged: cc.responseStateOf(mid, time.Now()) == responseCachedEmptyAck,
+		// An Empty ACK cached, and maybe already evicted, before the response
+		// was recorded. A custom cache (WithResponseMessageCache) reports
+		// responseUnknown, so there only an Empty ACK cached after the
+		// response was recorded is known (see acknowledgeIncomingOSCOREResponse).
+		acknowledged: isEmptyAckState(cc.responseStateOf(mid, time.Now())),
 	}
 	cc.oscoreMu.Unlock()
 }
@@ -3125,6 +3134,10 @@ func (cc *Conn) recordIncomingOSCOREResponse(mid int32, datagram []byte) {
 // acknowledgeIncomingOSCOREResponse records that the protected confirmable
 // response mid, if it is tracked, was answered with an Empty ACK.
 func (cc *Conn) acknowledgeIncomingOSCOREResponse(mid int32) {
+	if cc.oscoreProcessor == nil {
+		// Without OSCORE no response is recorded.
+		return
+	}
 	cc.oscoreMu.Lock()
 	defer cc.oscoreMu.Unlock()
 	if response, ok := cc.oscoreResponses[mid]; ok {
