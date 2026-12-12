@@ -158,10 +158,10 @@ func (LegacyACKBlock2ContinuationOpt) UDPClientApply(cfg *udpClient.Config) {
 // Confirmable message with its message ID either.
 //
 // With the option, an Acknowledgement that carries a request is processed only
-// if its Block2 option asks for a later block (NUM > 0), it has no payload and
-// no unknown critical option, and it acknowledges a pending Confirmable Block2
-// block with more to come that this endpoint sent, by message ID and token. It
-// then confirms that block, and the next block is sent as a Confirmable
+// if its Block2 option asks for a later block (NUM > 0), it has no Block1
+// option, no payload and no unknown critical option, and it acknowledges a
+// pending Confirmable Block2 block with more to come that this endpoint sent,
+// by message ID and token. It then confirms that block, and the next block is sent as a Confirmable
 // message with a new message ID, as those versions expect. Any other such
 // Acknowledgement, including a duplicate, is ignored and gets no response.
 //

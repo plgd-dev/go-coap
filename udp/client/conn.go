@@ -309,7 +309,8 @@ func (m *midElement) sentBlock2WithMore() bool {
 	m.private.Lock()
 	defer m.private.Unlock()
 	msg := m.private.msg
-	if msg == nil || msg.Code() < codes.Created || isRequestClassCode(msg.Code()) {
+	// Request (0.xx) and Empty codes are below 2.01.
+	if msg == nil || msg.Code() < codes.Created {
 		return false
 	}
 	block, err := msg.GetOptionUint32(message.Block2)
@@ -2967,8 +2968,8 @@ func (cc *Conn) acknowledgeMidElement(elem *midElement, r *pool.Message, matched
 // without such a pending message is ignored and gets no response.
 func (cc *Conn) claimLegacyACKBlock2Continuation(req *pool.Message) bool {
 	mid := req.MessageID()
-	elem, ok := cc.midHandlerContainer.Load(mid)
-	if !ok || !elem.carriesTokenOf(req) || !elem.sentBlock2WithMore() {
+	elem, ok := cc.pendingLegacyACKBlock2(req)
+	if !ok {
 		return false
 	}
 	if !cc.removeMidHandlerIfCurrent(mid, elem) {
@@ -2976,6 +2977,21 @@ func (cc *Conn) claimLegacyACKBlock2Continuation(req *pool.Message) bool {
 	}
 	cc.acknowledgeMidElement(elem, req, true)
 	return true
+}
+
+// pendingLegacyACKBlock2 returns the pending Confirmable Block2 block with more
+// to come that req, an ACK, acknowledges by message ID and token.
+func (cc *Conn) pendingLegacyACKBlock2(req *pool.Message) (*midElement, bool) {
+	elem, ok := cc.midHandlerContainer.Load(req.MessageID())
+	if !ok || !elem.carriesTokenOf(req) || !elem.sentBlock2WithMore() {
+		return nil, false
+	}
+	return elem, true
+}
+
+func (cc *Conn) hasPendingLegacyACKBlock2(req *pool.Message) bool {
+	_, ok := cc.pendingLegacyACKBlock2(req)
+	return ok
 }
 
 func newMalformedMessageError(err error, datagram []byte, req *pool.Message) *MalformedMessageError {
@@ -3155,7 +3171,7 @@ func (cc *Conn) enqueueIncomingRequest(req *pool.Message, nonBlocking bool) erro
 	}
 	if isRequestInAcknowledgement(req) && !cc.claimLegacyACKBlock2Continuation(req) {
 		if cc.debug != nil {
-			cc.debugf("udp receive: ignoring legacy ACK Block2 continuation without a matching pending Block2 transfer: code=%v mid=%d token=%x", req.Code(), req.MessageID(), req.Token())
+			cc.debugf("udp receive: ignoring legacy ACK Block2 continuation whose pending Block2 block is gone: code=%v mid=%d token=%x", req.Code(), req.MessageID(), req.Token())
 		}
 		cc.ReleaseMessage(req)
 		return nil
@@ -3473,7 +3489,17 @@ func (cc *Conn) ignoresRequestInAcknowledgement(req *pool.Message) bool {
 		return false
 	}
 	if cc.legacyACKBlock2Continuation {
-		return !isLegacyACKBlock2Continuation(req)
+		// The pending block is only looked up here, so that an ACK that
+		// cannot be claimed never reaches the request monitor; it is claimed
+		// after the monitor, in enqueueIncomingRequest, so that an ACK the
+		// monitor drops leaves the block pending.
+		if isLegacyACKBlock2Continuation(req) && cc.hasPendingLegacyACKBlock2(req) {
+			return false
+		}
+		if cc.debug != nil {
+			cc.debugf("udp receive: ignoring ACK carrying a request that is not a legacy Block2 continuation of a pending Block2 block (RFC 7252 §4.2): code=%v mid=%d token=%x", req.Code(), req.MessageID(), req.Token())
+		}
+		return true
 	}
 	if cc.debug != nil && req.HasOption(message.Block2) {
 		cc.debugf("udp receive: ignoring ACK carrying a request with Block2 (RFC 7252 §4.2); peers such as go-coap v3.9.1 and older need options.WithLegacyACKBlock2Continuation: code=%v mid=%d token=%x", req.Code(), req.MessageID(), req.Token())
@@ -3490,11 +3516,15 @@ func isRequestInAcknowledgement(req *pool.Message) bool {
 // carries a request, has the shape of the next-block request that go-coap
 // v3.9.1 and older send in the ACK of a Confirmable Block2 response or
 // notification: a Block2 option that asks for a later block (NUM > 0), no
-// payload and no unknown critical option, which also rejects a repeated Block2
+// Block1 option, no payload and no unknown critical option, which also rejects a repeated Block2
 // option (RFC 7252 §5.4.5). It is consulted only when
 // Config.LegacyACKBlock2Continuation is enabled; claimLegacyACKBlock2Continuation
 // then checks that it acknowledges a pending Block2 block.
 func isLegacyACKBlock2Continuation(req *pool.Message) bool {
+	if req.HasOption(message.Block1) {
+		// go-coap v3.9.1 removes Block1 from the next-block request.
+		return false
+	}
 	block, err := req.GetOptionUint32(message.Block2)
 	if err != nil {
 		return false

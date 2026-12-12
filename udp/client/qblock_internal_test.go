@@ -1170,6 +1170,7 @@ func TestRequestInAcknowledgementProcessedOnlyAsLegacyBlock2Continuation(t *test
 		{name: "invalid Block2", code: codes.GET, setup: func(m *pool.Message) { m.SetOptionUint32(message.Block2, 0x0f) }},
 		{name: "repeated Block2", code: codes.GET, setup: func(m *pool.Message) { m.AddOptionUint32(message.Block2, 0x26) }},
 		{name: "no Block2", code: codes.GET, setup: func(m *pool.Message) { m.Remove(message.Block2) }},
+		{name: "with Block1", code: codes.POST, setup: func(m *pool.Message) { m.SetOptionUint32(message.Block1, 0x16) }},
 		{name: "no pending message with the message ID", code: codes.GET, mid: 2},
 		{name: "foreign token", code: codes.GET, setup: func(m *pool.Message) { m.SetToken([]byte("other")) }},
 		{name: "pending last block", code: codes.GET, sent: func(cc *Conn) *pool.Message { return legacyACKSentBlock2(cc, token, block0LastSZX6) }},
@@ -1200,6 +1201,15 @@ func TestRequestInAcknowledgementProcessedOnlyAsLegacyBlock2Continuation(t *test
 					sent = tt.sent
 				}
 				acknowledged := legacyACKPendingBlock2(t, cc, 1, sent(cc))
+				// An ACK that is not processed must not reach the request
+				// monitor either.
+				var monitored atomic.Int32
+				cc.requestMonitor = func(_ *Conn, r *pool.Message) (bool, error) {
+					if !bytes.Equal(r.Token(), []byte("barrier")) {
+						monitored.Add(1)
+					}
+					return false, nil
+				}
 				mid := tt.mid
 				if mid == 0 {
 					mid = 1
@@ -1220,6 +1230,7 @@ func TestRequestInAcknowledgementProcessedOnlyAsLegacyBlock2Continuation(t *test
 				want := legacy && tt.processedLegacy
 				require.Equal(t, want, handled.handledAfterBarrier(t, cc) == 1, "processed")
 				require.Equal(t, want, acknowledged(), "the ACK must confirm the pending CON exactly when it is processed")
+				require.Equal(t, want, monitored.Load() == 1, "the request monitor must see the ACK exactly when it is processed")
 				_, pendingLeft := cc.midHandlerContainer.Load(1)
 				require.Equal(t, !want, pendingLeft)
 				require.Zero(t, session.writtenCount(), "an ignored ACK must not receive a response")
@@ -1229,6 +1240,7 @@ func TestRequestInAcknowledgementProcessedOnlyAsLegacyBlock2Continuation(t *test
 				// A duplicate of the ACK finds no pending block and is ignored.
 				require.NoError(t, cc.Process(nil, wire))
 				require.Equal(t, int32(1), handled.handledAfterBarrier(t, cc), "a duplicate ACK must not be processed again")
+				require.Equal(t, int32(1), monitored.Load(), "a duplicate ACK must not reach the request monitor")
 			})
 		}
 	}

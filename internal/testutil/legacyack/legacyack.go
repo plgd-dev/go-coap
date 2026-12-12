@@ -6,6 +6,7 @@ package legacyack
 import (
 	"bytes"
 	"context"
+	"net"
 	"testing"
 	"time"
 
@@ -49,6 +50,9 @@ func Handler(w *responsewriter.ResponseWriter[*client.Conn], r *pool.Message) {
 		msg.SetToken(tok)
 		msg.SetContentFormat(message.TextPlain)
 		msg.SetBody(bytes.NewReader(Payload))
+		// The error is expected when the transfer is not acknowledged, and
+		// the goroutine may outlive the test, so it cannot report it there;
+		// Run checks what the peer receives instead.
 		_ = cc.WriteMessage(msg)
 	}()
 }
@@ -175,5 +179,7 @@ func Run(t *testing.T, p Peer, legacy bool) {
 	// Every block was confirmed: nothing is retransmitted, and the duplicate
 	// ACK got no response.
 	m, err := p.Read(4 * AckTimeout)
-	require.Error(t, err, "unexpected message %v", m)
+	var netErr net.Error
+	require.ErrorAs(t, err, &netErr, "unexpected message %v", m)
+	require.True(t, netErr.Timeout(), "unexpected error %v", err)
 }

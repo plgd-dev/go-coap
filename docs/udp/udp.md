@@ -401,8 +401,8 @@ server := udp.NewServer(options.WithLegacyACKBlock2Continuation())
 
 An Acknowledgement that carries a request is then processed only if:
 
-- its Block2 option asks for a later block (NUM > 0), it has no payload and no
-  unknown critical option, and
+- its Block2 option asks for a later block (NUM > 0), it has no Block1 option,
+  no payload and no unknown critical option, and
 - it acknowledges a Confirmable Block2 block with more blocks to come that this
   endpoint sent and that is still pending: same message ID and same token.
 
@@ -418,8 +418,10 @@ The option does not help OSCORE peers: their Block2 option is protected inside
 the message (RFC 8613 §4.1.3.4), so the Acknowledgement has no outer Block2
 option.
 
-With the option off, such an Acknowledgement is reported through the
-connection's debug log, if one is configured, with a reference to the option.
+With the option off, an ignored Acknowledgement that carries a request with a
+Block2 option is reported through the connection's debug log, if one is
+configured, with a reference to the option. With the option on, an ignored
+Acknowledgement that carries a request is reported there as well.
 
 ## Observe and transfers
 
