@@ -90,6 +90,14 @@ per message. A confirmable message over the limit gets a Reset and a
 non-confirmable one is dropped. See the
 [UDP guide](../udp/udp.md#incoming-option-limit).
 
+## Empty, Acknowledgement and Reset messages
+
+DTLS follows the same RFC 7252 rules as UDP. It silently ignores invalid
+Acknowledgements and Resets and Non-confirmable messages with code 0.00. It
+sends an Empty Acknowledgement without a token when a handler answers 0.00.
+That changes how older go-coap peers interoperate. See the
+[UDP guide](../udp/udp.md#empty-acknowledgement-and-reset-messages).
+
 ## Write deadlines
 
 Server writes use a five-second timeout by default, configurable with

@@ -111,6 +111,38 @@ confirmable message gets a Reset and a non-confirmable message is dropped. The
 connection stays open. The limit also applies to TCP and TLS, which close the
 connection.
 
+## Empty, Acknowledgement and Reset messages
+
+RFC 7252 §4.1 defines an Empty message as the 4-byte header alone, with code
+0.00. UDP and DTLS connections enforce the rules for these messages:
+
+- An Acknowledgement whose code has a reserved class (1.xx, 6.xx or 7.xx, RFC
+  7252 §12.1), a Reset that is not Empty, and an Acknowledgement or Reset with
+  code 0.00 that carries a token, options or a payload are silently ignored
+  (RFC 7252 §4.2). They complete no pending Confirmable message, reach no
+  handler or request monitor, are answered with nothing and are not reported
+  to the error callback.
+- A Non-confirmable message with code 0.00 is silently ignored: a
+  Non-confirmable message must not be Empty (RFC 7252 §4.3).
+- A Confirmable message with code 0.00 that is not Empty is not a ping. It is
+  a message format error and gets an Empty Reset, like a Confirmable message
+  that cannot be decoded.
+
+A handler that answers with `codes.Empty` sends an Empty Acknowledgement to a
+Confirmable request. Any token, options or payload it set are dropped. The
+Acknowledgement is cached for duplicate detection like any other response.
+The same answer to a Non-confirmable request sends nothing.
+
+Compatibility: go-coap v3.9.x and earlier send the request token, options
+and payload in that Acknowledgement. This version ignores such an
+Acknowledgement. So when such a peer sends a Confirmable message and its
+handler answers 0.00, this side never accepts the acknowledgement: the old
+peer keeps retransmitting and finally times out. Upgrade both sides, or make
+the handler on the old side send a response code instead of `codes.Empty`.
+Empty Acknowledgements that older versions send on their own, without the
+handler setting `codes.Empty`, carry nothing after the Message ID and are
+accepted.
+
 ## Server message IDs
 
 UDP servers retain outgoing message ID sequences per remote endpoint across

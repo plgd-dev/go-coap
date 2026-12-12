@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -119,11 +120,15 @@ func startUnmatchedResponseEndpoint(t *testing.T, serverSide bool, handler func(
 // RFC 7252 §4.1: a handler that answers a Confirmable request with code 0.00
 // makes the endpoint send an Empty ACK, which carries nothing after its
 // Message ID, whatever token, options or payload the handler set. A peer
-// silently ignores any other ACK with code 0.00 (RFC 7252 §4.2).
+// silently ignores any other ACK with code 0.00 (RFC 7252 §4.2). The ACK is
+// cached, so a retransmission of the request gets it again without the
+// handler running twice (RFC 7252 §4.5).
 func TestHandlerEmptyResponseIsSentAsEmptyAcknowledgement(t *testing.T) {
 	for _, serverSide := range []bool{false, true} {
 		t.Run(fmt.Sprintf("serverSide=%v", serverSide), func(t *testing.T) {
+			var calls atomic.Int32
 			handler := func(w *responsewriter.ResponseWriter[*client.Conn], _ *pool.Message) {
+				calls.Add(1)
 				assert.NoError(t, w.SetResponse(codes.Empty, message.TextPlain, bytes.NewReader([]byte("body")),
 					message.Option{ID: message.ETag, Value: []byte{1}}))
 			}
@@ -131,14 +136,79 @@ func TestHandlerEmptyResponseIsSentAsEmptyAcknowledgement(t *testing.T) {
 
 			const mid = 0x3456
 			packet := rawMessage(uint8(message.Confirmable), uint8(codes.GET), mid, []byte{0xca, 0xfe}, nil, nil)
+			buf := make([]byte, 1500)
+			for i := range 2 {
+				_, err := peer.WriteToUDP(packet, target)
+				require.NoError(t, err)
+				require.NoError(t, peer.SetReadDeadline(time.Now().Add(2*time.Second)))
+				n, _, err := peer.ReadFromUDP(buf)
+				require.NoError(t, err)
+				require.Equal(t, []byte{0x60, 0x00, 0x34, 0x56}, buf[:n], "transmission %d: expected an Empty ACK with the request MID", i)
+			}
+			require.Equal(t, int32(1), calls.Load(), "the retransmission must be answered from the cache")
+		})
+	}
+}
+
+// RFC 7252 §4.3: a Non-confirmable message must not be Empty, so a handler
+// that answers a NON request with code 0.00 makes the endpoint send nothing.
+func TestHandlerEmptyResponseToNonConfirmableSendsNothing(t *testing.T) {
+	for _, serverSide := range []bool{false, true} {
+		t.Run(fmt.Sprintf("serverSide=%v", serverSide), func(t *testing.T) {
+			handled := make(chan struct{}, 1)
+			handler := func(w *responsewriter.ResponseWriter[*client.Conn], _ *pool.Message) {
+				assert.NoError(t, w.SetResponse(codes.Empty, message.TextPlain, nil))
+				handled <- struct{}{}
+			}
+			target, peer := startUnmatchedResponseEndpoint(t, serverSide, handler)
+
+			packet := rawMessage(uint8(message.NonConfirmable), uint8(codes.GET), 0x4567, []byte{0xca, 0xfe}, nil, nil)
 			_, err := peer.WriteToUDP(packet, target)
 			require.NoError(t, err)
+			select {
+			case <-handled:
+			case <-time.After(2 * time.Second):
+				require.FailNow(t, "handler was not invoked")
+			}
+			requireNoDatagram(t, peer)
+		})
+	}
+}
 
+// RFC 7252 §4.1 and §4.2: a Confirmable message with code 0.00 that carries a
+// token is not a ping but a message format error: it is rejected with an
+// Empty RST and never reaches the handler.
+func TestMalformedEmptyConfirmableIsReset(t *testing.T) {
+	for _, serverSide := range []bool{false, true} {
+		t.Run(fmt.Sprintf("serverSide=%v", serverSide), func(t *testing.T) {
+			var calls atomic.Int32
+			handler := func(*responsewriter.ResponseWriter[*client.Conn], *pool.Message) {
+				calls.Add(1)
+			}
+			target, peer := startUnmatchedResponseEndpoint(t, serverSide, handler)
+
+			packet := rawMessage(uint8(message.Confirmable), uint8(codes.Empty), 0x5678, []byte{0xca, 0xfe}, nil, nil)
+			_, err := peer.WriteToUDP(packet, target)
+			require.NoError(t, err)
 			buf := make([]byte, 1500)
 			require.NoError(t, peer.SetReadDeadline(time.Now().Add(2*time.Second)))
 			n, _, err := peer.ReadFromUDP(buf)
 			require.NoError(t, err)
-			require.Equal(t, []byte{0x60, 0x00, 0x34, 0x56}, buf[:n], "expected an Empty ACK with the request MID")
+			require.Equal(t, []byte{0x70, 0x00, 0x56, 0x78}, buf[:n], "expected an Empty RST with the message MID")
+			requireNoDatagram(t, peer)
+			require.Zero(t, calls.Load())
 		})
 	}
+}
+
+// requireNoDatagram asserts that peer receives nothing for a while. A slow
+// endpoint can only make it pass, never fail spuriously.
+func requireNoDatagram(t *testing.T, peer *net.UDPConn) {
+	t.Helper()
+	buf := make([]byte, 1500)
+	require.NoError(t, peer.SetReadDeadline(time.Now().Add(300*time.Millisecond)))
+	n, _, err := peer.ReadFromUDP(buf)
+	var netErr net.Error
+	require.ErrorAs(t, err, &netErr, "unexpected datagram % x", buf[:n])
+	require.True(t, netErr.Timeout())
 }

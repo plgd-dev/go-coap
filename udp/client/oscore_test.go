@@ -2749,9 +2749,11 @@ func TestOSCOREEmptyResetUsesNormalControlMessagePath(t *testing.T) {
 }
 
 func TestOSCORERejectsMalformedEmptyControlAndUnexpectedPlaintextResponse(t *testing.T) {
-	_, cc, _ := newOSCOREControlMessageTestConn(t)
+	_, cc, session := newOSCOREControlMessageTestConn(t)
 	var reported []error
 	cc.errors = func(err error) { reported = append(reported, err) }
+	// An ACK with code 0.00 and a token is not Empty (RFC 7252 §4.1): it is
+	// silently ignored before OSCORE processing (RFC 7252 §4.2).
 	malformedACK := cc.AcquireMessage(context.Background())
 	malformedACK.SetCode(codes.Empty)
 	malformedACK.SetType(message.Acknowledgement)
@@ -2759,8 +2761,10 @@ func TestOSCORERejectsMalformedEmptyControlAndUnexpectedPlaintextResponse(t *tes
 	malformedACK.SetToken(message.Token{1})
 	malformedDatagram, err := malformedACK.MarshalWithEncoder(coder.DefaultCoder)
 	require.NoError(t, err)
-	require.True(t, cc.processIncomingOSCOREMessage(malformedACK, malformedDatagram))
-	require.ErrorIs(t, reported[len(reported)-1], oscore.ErrInvalidOSCOREMessage)
+	cc.ReleaseMessage(malformedACK)
+	require.NoError(t, cc.Process(nil, malformedDatagram))
+	require.Empty(t, reported)
+	require.Zero(t, session.writtenCount())
 
 	request := cc.AcquireMessage(context.Background())
 	request.SetCode(codes.GET)
