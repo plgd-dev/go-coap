@@ -1605,13 +1605,31 @@ func (b *BlockWise[C]) removeWriteMessageTransfer(token message.Token, remoteAdd
 }
 
 // writeMessageBlock2ExchangeKey finds a response stored by WriteMessage that a
-// GET or DELETE continuation with the response's token resumes.
+// continuation with the response's token resumes: a GET or DELETE
+// continuation, or one of a method with a body other than FETCH. A server that
+// handles a request asynchronously answers it with WriteMessage, so the Block2
+// continuation of a POST, PUT, PATCH or iPATCH request can be served only from
+// that response; the handler is never run again for it. The payload of a FETCH
+// is part of its request (RFC 8132 section 2), which a response stored by
+// WriteMessage does not record.
 func (b *BlockWise[C]) writeMessageBlock2ExchangeKey(r *pool.Message, remoteAddr net.Addr, exchangeKey uint64) (uint64, bool) {
-	if (r.Code() != codes.GET && r.Code() != codes.DELETE) || remoteAddr == nil {
+	if !resumesWriteMessageBlock2(r) || remoteAddr == nil {
 		return 0, false
 	}
 	key, _, ok := b.findWriteMessageTransfer(r.Token(), remoteAddr, exchangeKey, blockProtectionIdentityFor(r))
 	return key, ok
+}
+
+// resumesWriteMessageBlock2 reports whether r may resume a response stored by
+// WriteMessage with r's token (see writeMessageBlock2ExchangeKey).
+func resumesWriteMessageBlock2(r *pool.Message) bool {
+	switch r.Code() {
+	case codes.GET, codes.DELETE:
+		return true
+	case codes.POST, codes.PUT, codes.PATCH, codes.IPATCH:
+		return mayResumeBlock2(r)
+	}
+	return false
 }
 
 // mayResumeBlock2 reports whether r can continue a stored Block2 response.
@@ -1776,9 +1794,9 @@ func (b *BlockWise[C]) resolveBlock2ExchangeKey(r *pool.Message, remoteAddr net.
 // resolveBlock2ExchangeKeyWithPayload is resolveBlock2ExchangeKey for a
 // request whose fetchPayloadOf is payload, which it does not compute again.
 //
-// A response stored by WriteMessage is resumed by a GET or DELETE continuation
-// with its token only when no transfer of the request matches: it carries no
-// request to match against.
+// A response stored by WriteMessage is resumed by a continuation with its
+// token only when no transfer of the request matches: it carries no request to
+// match against (see writeMessageBlock2ExchangeKey).
 func (b *BlockWise[C]) resolveBlock2ExchangeKeyWithPayload(r *pool.Message, remoteAddr net.Addr, exchangeKey uint64, payload fetchPayload) (uint64, *block2Lookup, error) {
 	key, lookup, resolved, err := b.resolveIndexedBlock2ExchangeKey(r, remoteAddr, exchangeKey, payload)
 	if resolved || err != nil {
