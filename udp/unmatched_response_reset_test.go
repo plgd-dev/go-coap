@@ -3,7 +3,9 @@ package udp_test
 import (
 	"bytes"
 	"fmt"
+	"io"
 	"net"
+	"os"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -123,31 +125,56 @@ func startUnmatchedResponseEndpoint(t *testing.T, serverSide bool, handler func(
 // silently ignores any other ACK with code 0.00 (RFC 7252 §4.2). The ACK is
 // cached, so a retransmission of the request gets it again without the
 // handler running twice (RFC 7252 §4.5).
+//
+// With blockwise transfers enabled (the default), the body is not read or
+// split into blocks: a large body or one that cannot be read still yields
+// the Empty ACK.
 func TestHandlerEmptyResponseIsSentAsEmptyAcknowledgement(t *testing.T) {
-	for _, serverSide := range []bool{false, true} {
-		t.Run(fmt.Sprintf("serverSide=%v", serverSide), func(t *testing.T) {
-			var calls atomic.Int32
-			handler := func(w *responsewriter.ResponseWriter[*client.Conn], _ *pool.Message) {
-				calls.Add(1)
-				assert.NoError(t, w.SetResponse(codes.Empty, message.TextPlain, bytes.NewReader([]byte("body")),
-					message.Option{ID: message.ETag, Value: []byte{1}}))
-			}
-			target, peer := startUnmatchedResponseEndpoint(t, serverSide, handler)
-
-			const mid = 0x3456
-			packet := rawMessage(uint8(message.Confirmable), uint8(codes.GET), mid, []byte{0xca, 0xfe}, nil, nil)
-			buf := make([]byte, 1500)
-			for i := range 2 {
-				_, err := peer.WriteToUDP(packet, target)
-				require.NoError(t, err)
-				require.NoError(t, peer.SetReadDeadline(time.Now().Add(2*time.Second)))
-				n, _, err := peer.ReadFromUDP(buf)
-				require.NoError(t, err)
-				require.Equal(t, []byte{0x60, 0x00, 0x34, 0x56}, buf[:n], "transmission %d: expected an Empty ACK with the request MID", i)
-			}
-			require.Equal(t, int32(1), calls.Load(), "the retransmission must be answered from the cache")
-		})
+	bodies := []struct {
+		name string
+		body func() io.ReadSeeker
+	}{
+		{name: "small body", body: func() io.ReadSeeker { return bytes.NewReader([]byte("body")) }},
+		{name: "body larger than a block", body: func() io.ReadSeeker { return bytes.NewReader(bytes.Repeat([]byte{'x'}, 4096)) }},
+		{name: "unreadable body", body: func() io.ReadSeeker { return failingReadSeeker{} }},
 	}
+	for _, serverSide := range []bool{false, true} {
+		for _, b := range bodies {
+			t.Run(fmt.Sprintf("serverSide=%v/%s", serverSide, b.name), func(t *testing.T) {
+				testHandlerEmptyResponseIsSentAsEmptyAcknowledgement(t, serverSide, b.body)
+			})
+		}
+	}
+}
+
+// failingReadSeeker is a body that can be neither read nor sought, like a
+// closed file.
+type failingReadSeeker struct{}
+
+func (failingReadSeeker) Read([]byte) (int, error)       { return 0, os.ErrClosed }
+func (failingReadSeeker) Seek(int64, int) (int64, error) { return 0, os.ErrClosed }
+
+func testHandlerEmptyResponseIsSentAsEmptyAcknowledgement(t *testing.T, serverSide bool, body func() io.ReadSeeker) {
+	var calls atomic.Int32
+	handler := func(w *responsewriter.ResponseWriter[*client.Conn], _ *pool.Message) {
+		calls.Add(1)
+		assert.NoError(t, w.SetResponse(codes.Empty, message.TextPlain, body(),
+			message.Option{ID: message.ETag, Value: []byte{1}}))
+	}
+	target, peer := startUnmatchedResponseEndpoint(t, serverSide, handler)
+
+	const mid = 0x3456
+	packet := rawMessage(uint8(message.Confirmable), uint8(codes.GET), mid, []byte{0xca, 0xfe}, nil, nil)
+	buf := make([]byte, 1500)
+	for i := range 2 {
+		_, err := peer.WriteToUDP(packet, target)
+		require.NoError(t, err)
+		require.NoError(t, peer.SetReadDeadline(time.Now().Add(2*time.Second)))
+		n, _, err := peer.ReadFromUDP(buf)
+		require.NoError(t, err)
+		require.Equal(t, []byte{0x60, 0x00, 0x34, 0x56}, buf[:n], "transmission %d: expected an Empty ACK with the request MID", i)
+	}
+	require.Equal(t, int32(1), calls.Load(), "the retransmission must be answered from the cache")
 }
 
 // RFC 7252 §4.3: a Non-confirmable message must not be Empty, so a handler
