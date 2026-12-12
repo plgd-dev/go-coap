@@ -12,6 +12,7 @@ import (
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
 	"github.com/plgd-dev/go-coap/v3/net/responsewriter"
+	"github.com/plgd-dev/go-coap/v3/pkg/cache"
 	"github.com/stretchr/testify/require"
 )
 
@@ -64,8 +65,12 @@ type staleGuardTransfer struct {
 	token     message.Token
 	// requestCtx is the context of the request a Block2 response answers.
 	requestCtx context.Context
-	errs       []error
-	delivered  [][]byte
+	// onlyDo makes a Block2 response answer only a request sent with Do.
+	onlyDo    bool
+	errs      []error
+	delivered [][]byte
+	// unpaired counts the responses that answer no request.
+	unpaired int
 }
 
 func newStaleGuardTransfer(t *testing.T, code codes.Code, blockType message.OptionID) *staleGuardTransfer {
@@ -74,7 +79,7 @@ func newStaleGuardTransfer(t *testing.T, code codes.Code, blockType message.Opti
 		requestCtx: t.Context(),
 	}
 	s.bw = New(s.cc, time.Minute, func(err error) { s.errs = append(s.errs, err) }, func(message.Token) (*pool.Message, bool) {
-		if blockType != message.Block2 {
+		if blockType != message.Block2 || s.onlyDo {
 			return nil, false
 		}
 		req := s.cc.AcquireMessage(s.requestCtx)
@@ -113,13 +118,15 @@ func (s *staleGuardTransfer) handle(ctx context.Context, num int64, more bool, b
 	msg.SetBody(body)
 	w := responsewriter.New(s.cc.AcquireMessage(t.Context()), s.cc)
 	defer func() { s.cc.ReleaseMessage(w.Message()) }()
-	s.bw.Handle(w, msg, SZX16, 1024, nil, func(_ *responsewriter.ResponseWriter[*testClient], r *pool.Message) {
+	s.bw.HandleWithResultAndUnpairedResponse(w, msg, SZX16, 1024, nil, func(_ *responsewriter.ResponseWriter[*testClient], r *pool.Message) {
 		got, errR := r.ReadBody()
 		require.NoError(t, errR)
 		s.delivered = append(s.delivered, got)
 		// The owner of the reassembled message releases it once it is done
 		// with it, as the caller of Do does with a response.
 		s.cc.ReleaseMessage(r)
+	}, func(*responsewriter.ResponseWriter[*testClient], *pool.Message) {
+		s.unpaired++
 	})
 	resp := staleGuardResponse{answered: w.Message().IsModified(), code: w.Message().Code(), block2: -1}
 	if value, errB := w.Message().GetOptionUint32(message.Block2); errB == nil {
@@ -350,7 +357,8 @@ func TestBlockOverReassembledPayloadLimitDropsOnlyItsTransfer(t *testing.T) {
 }
 
 // A Block2 transfer created with a deadline that has already passed is
-// dropped, and its message returned to the pool.
+// dropped, and its message returned to the pool. The request has ended, so
+// the response answers no request.
 func TestBlock2TransferCreatedExpiredIsDropped(t *testing.T) {
 	s := newStaleGuardTransfer(t, codes.Content, message.Block2)
 	ctx, cancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
@@ -360,6 +368,101 @@ func TestBlock2TransferCreatedExpiredIsDropped(t *testing.T) {
 	require.Empty(t, s.delivered)
 	require.Zero(t, s.bw.receivingMessagesCache.Length())
 	require.Zero(t, s.cc.acquiredMessages())
-	require.Len(t, s.errs, 1)
-	require.ErrorIs(t, s.errs[0], errReceivedTransferEnded)
+	require.Equal(t, 1, s.unpaired)
+	require.Empty(t, s.errs)
+}
+
+// A Block2 block that waited while the Do of its request returned answers no
+// request any more: it neither restarts the transfer nor stores a new one.
+func TestBlock2BlockWaitingWhileDoReturnsIsUnpaired(t *testing.T) {
+	s := newStaleGuardTransfer(t, codes.Content, message.Block2)
+	s.onlyDo = true
+	req := s.cc.AcquireMessage(t.Context())
+	defer s.cc.ReleaseMessage(req)
+	req.SetCode(codes.GET)
+	req.SetToken(s.token)
+	sent := make(chan struct{})
+	cancelDo := make(chan struct{})
+	doErr := make(chan error, 1)
+	go func() {
+		_, err := s.bw.Do(req, SZX16, 1024, nil, func(*pool.Message) (*pool.Message, error) {
+			close(sent)
+			<-cancelDo
+			return nil, context.Canceled
+		})
+		doErr <- err
+	}()
+	<-sent
+	s.first()
+	require.Equal(t, 1, s.bw.receivingMessagesCache.Length())
+
+	late := &onDoneContext{Context: t.Context(), onDone: func() {
+		close(cancelDo)
+		require.ErrorIs(t, <-doErr, context.Canceled)
+		require.Zero(t, s.bw.receivingMessagesCache.Length())
+	}}
+	resp := s.handle(late, 1, false, bytes.NewReader(staleGuardLast), 0)
+	require.False(t, resp.answered)
+	require.Equal(t, 1, s.unpaired)
+	require.Empty(t, s.errs)
+	require.Empty(t, s.delivered)
+	require.Zero(t, s.bw.receivingMessagesCache.Length())
+}
+
+// A Block2 block that restarts a transfer which expired while it waited keeps
+// the deadline of its request: the retry does not extend it.
+func TestBlock2RetryKeepsDeadlineOfRequest(t *testing.T) {
+	s := newStaleGuardTransfer(t, codes.Content, message.Block2)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Hour)
+	defer cancel()
+	deadline, _ := ctx.Deadline()
+	s.requestCtx = ctx
+	s.first()
+	late := &onDoneContext{Context: t.Context(), onDone: func() {
+		s.bw.CheckExpirations(deadline.Add(time.Second))
+		require.Zero(t, s.bw.receivingMessagesCache.Length())
+	}}
+	resp := s.handle(late, 1, true, bytes.NewReader(staleGuardFirst), 0)
+	require.True(t, resp.answered)
+	require.Equal(t, codes.GET, resp.code)
+	require.Zero(t, resp.block2)
+	require.Empty(t, s.errs)
+	require.Equal(t, 1, s.bw.receivingMessagesCache.Length())
+	var validUntil time.Time
+	s.bw.receivingMessagesCache.Range(func(_ uint64, e *cache.Element[*messageGuard]) bool {
+		validUntil = e.ValidUntil.Load()
+		return true
+	})
+	require.True(t, deadline.Equal(validUntil), "valid until %v, deadline %v", validUntil, deadline)
+}
+
+// The same as TestBlockHoldingExpiredTransferKeepsNewerTransfer, with the
+// holder in a goroutine of its own.
+func TestBlockHoldingExpiredTransferInGoroutineKeepsNewerTransfer(t *testing.T) {
+	s := newStaleGuardTransfer(t, codes.PUT, message.Block1)
+	s.first()
+	holding := make(chan struct{})
+	resume := make(chan struct{})
+	done := make(chan struct{})
+	body := &hookReader{reader: bytes.NewReader(staleGuardLast), hook: func() {
+		close(holding)
+		<-resume
+	}}
+	go func() {
+		defer close(done)
+		s.handle(t.Context(), 1, false, body, 0)
+	}()
+	<-holding
+	s.bw.CheckExpirations(time.Now().Add(2 * time.Minute))
+	s.first()
+	require.Equal(t, 1, s.bw.receivingMessagesCache.Length())
+	close(resume)
+	<-done
+	require.Equal(t, [][]byte{staleGuardBody}, s.delivered)
+	require.Equal(t, 1, s.bw.receivingMessagesCache.Length())
+
+	s.last()
+	require.Equal(t, [][]byte{staleGuardBody, staleGuardBody}, s.delivered)
+	require.Zero(t, s.bw.receivingMessagesCache.Length())
+	require.Empty(t, s.errs)
 }

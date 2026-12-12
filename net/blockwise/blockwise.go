@@ -3620,16 +3620,46 @@ func (b *BlockWise[C]) processReceivedBlockRetryingEndedTransfer(
 		return nil
 	case block.blockType == message.Block2 || block.blockType == message.Block1 && block.num == 0:
 		// Had it come a moment later, the block would have started a new
-		// transfer (RFC 7959 sections 2.4 and 2.5); let it. The waiting may
-		// have taken longer than the expiration, so it is counted anew,
-		// except for an explicit deadline of the paired request.
-		if !observe {
-			validUntil = b.getValidUntil(block, sentRequest)
+		// transfer (RFC 7959 sections 2.4 and 2.5); let it.
+		if observe {
+			// The first block of a notification gets a new token and so a
+			// transfer of its own, which no other block can complete or
+			// drop while it waits: there is nothing to look up again.
+			return b.processReceivedBlockOfTransfer(w, r, next, block, sentRequest, validUntil)
 		}
-		return b.processReceivedBlockOfTransfer(w, r, next, block, sentRequest, validUntil)
+		if block.blockType == message.Block2 {
+			// The request may have ended while the block waited, as when
+			// its Do returned: look it up again, as a later block would.
+			fresh, errS := b.getCurrentSentRequest(r, block)
+			if errS != nil {
+				return errS
+			}
+			defer b.cc.ReleaseMessage(fresh)
+			sentRequest = fresh
+		}
+		// The waiting may have taken longer than the expiration, so it is
+		// counted anew, except for an explicit deadline of the request.
+		return b.processReceivedBlockOfTransfer(w, r, next, block, sentRequest, b.getValidUntil(block, sentRequest))
 	default:
 		return err
 	}
+}
+
+// getCurrentSentRequest looks up the request that the Block2 response r
+// answers, as processReceivedBlock does. The caller releases it.
+func (b *BlockWise[C]) getCurrentSentRequest(r *pool.Message, block receivedBlock) (*pool.Message, error) {
+	sentRequest, endpointMismatch := b.getSentRequestWithEndpointStatus(block.exchangeKey, block.token, block.remoteAddr)
+	if sentRequest != nil && (deregistration.IsLateNotification(sentRequest, r) || sentRequest.Context().Err() != nil) {
+		b.cc.ReleaseMessage(sentRequest)
+		sentRequest = nil
+	}
+	if sentRequest != nil {
+		return sentRequest, nil
+	}
+	if endpointMismatch {
+		return nil, errBlock2PeerEndpointMismatch
+	}
+	return nil, errNoPairedRequest
 }
 
 func (b *BlockWise[C]) processReceivedBlockOfTransfer(
