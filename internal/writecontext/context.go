@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"runtime"
 	"sync"
 	"time"
 
@@ -25,6 +26,25 @@ const DefaultFrameCompletionTimeout = 5 * time.Second
 
 var frameCompletionTimeout = atomic.NewDuration(DefaultFrameCompletionTimeout)
 
+// atomicStreams makes every stream atomic: a started write on it is not
+// resumed after an interruption, and its failure closes the connection. On
+// Windows a canceled overlapped send may report no bytes for data it has sent,
+// and a wrapper of a socket cannot be told from a stream that is not one, so
+// all streams are atomic there.
+var atomicStreams = atomic.NewBool(runtime.GOOS == "windows")
+
+// AtomicStreams reports whether every stream is atomic; see atomicStreams.
+func AtomicStreams() bool {
+	return atomicStreams.Load()
+}
+
+// SetAtomicStreams sets whether streams created later are all atomic and
+// returns the previous value. Tests whose fake transports report exactly the
+// bytes they write use it to resume their writes on Windows too.
+func SetAtomicStreams(enabled bool) bool {
+	return atomicStreams.Swap(enabled)
+}
+
 // SetFrameCompletionTimeout sets the frame completion timeout of frames
 // started later and returns the previous value. Tests use it to shorten the
 // timeout.
@@ -36,8 +56,10 @@ func SetFrameCompletionTimeout(timeout time.Duration) time.Duration {
 
 type requestDeadline struct {
 	context.Context
-	request       context.Context
-	closeCtx      context.Context
+	request context.Context
+	// session returns the context that ends with the session; a function
+	// keeps no context field beside the request.
+	session       func() context.Context
 	timeout       time.Duration
 	cancellation  *cancellation
 	cancelRequest func()
@@ -114,10 +136,11 @@ func newWithDeadline(request, closeCtx context.Context, timeout time.Duration, d
 		cancelRequest()
 	}
 	stop := context.AfterFunc(closeCtx, func() { cancellation.cancelWith(context.Canceled, net.ErrClosed) })
+	session := func() context.Context { return closeCtx }
 	if !deadline.IsZero() {
 		timedCtx, timedCancel := context.WithDeadlineCause(ctx, deadline, ErrWriteTimeout)
 		return requestDeadline{
-			Context: timedCtx, request: request, closeCtx: closeCtx, timeout: timeout,
+			Context: timedCtx, request: request, session: session, timeout: timeout,
 			cancellation: cancellation, cancelRequest: cancelRequest,
 		}, func() {
 			stopRequest()
@@ -127,7 +150,7 @@ func newWithDeadline(request, closeCtx context.Context, timeout time.Duration, d
 		}
 	}
 	return requestDeadline{
-		Context: ctx, request: request, closeCtx: closeCtx,
+		Context: ctx, request: request, session: session,
 		cancellation: cancellation, cancelRequest: cancelRequest,
 	}, func() {
 		stopRequest()
@@ -168,7 +191,8 @@ func Frame(ctx context.Context) (exchange, frame context.Context, stop func(), o
 			deadline = timeout
 		}
 	}
-	bound, stopExchange := newWithDeadline(c.request, c.closeCtx, c.timeout, deadline)
+	closeCtx := c.session()
+	bound, stopExchange := newWithDeadline(c.request, closeCtx, c.timeout, deadline)
 	bound.parent = &c
 	// The exchange also ends when the cancel function of New is called. The
 	// timeout of New is left out: the write has a timeout of its own.
@@ -178,10 +202,10 @@ func Frame(ctx context.Context) (exchange, frame context.Context, stop func(), o
 		}
 	})
 	base, cancelBase := context.WithCancelCause(context.WithoutCancel(c.request))
-	if c.closeCtx.Err() != nil {
+	if closeCtx.Err() != nil {
 		cancelBase(net.ErrClosed)
 	}
-	stopClose := context.AfterFunc(c.closeCtx, func() { cancelBase(net.ErrClosed) })
+	stopClose := context.AfterFunc(closeCtx, func() { cancelBase(net.ErrClosed) })
 	frame, cancelDeadline := base, context.CancelFunc(func() {
 		// No write timeout.
 	})
@@ -240,7 +264,7 @@ func (c requestDeadline) endNow() {
 	if c.Context.Err() != nil {
 		return
 	}
-	if c.closeCtx.Err() != nil || c.request.Err() != nil {
+	if c.session().Err() != nil || c.request.Err() != nil {
 		c.cancelRequest()
 		return
 	}
