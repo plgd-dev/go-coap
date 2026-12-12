@@ -220,7 +220,11 @@ func NewConnWithOpts(connection *coapNet.Conn, cfg *Config, opts ...Option) *Con
 		oscoreObservations:              make(map[string]tcpOSCORERequestContext),
 	}
 	limitParallelRequests := limitparallelrequests.New(cfg.LimitClientParallelRequests, cfg.LimitClientEndpointParallelRequests, cc.do, cc.doObserve,
-		limitparallelrequests.WithDestination(cc.RemoteAddr))
+		limitparallelrequests.WithDestination(cc.RemoteAddr),
+		limitparallelrequests.WithBeforeWait(func() {
+			// receivedMessageReader is set after the limiter is created.
+			cc.receivedMessageReader.TryToReplaceLoop()
+		}))
 	cc.observationHandler = observation.NewHandler(&cc, cfg.Handler, limitParallelRequests.Do)
 	cc.Client = client.New(&cc, cc.observationHandler, cfg.GetToken, limitParallelRequests)
 	cc.blockWise = cfgOpts.CreateBlockWise(&cc)

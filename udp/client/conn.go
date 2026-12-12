@@ -761,7 +761,11 @@ func (cc *Conn) initializeBlockwise() {
 
 func (cc *Conn) initializeQBlockwise(cfg *Config) {
 	limitParallelRequests := limitparallelrequests.New(cfg.LimitClientParallelRequests, cfg.LimitClientEndpointParallelRequests, cc.do, cc.doObserve,
-		limitparallelrequests.WithDestination(cc.RemoteAddr))
+		limitparallelrequests.WithDestination(cc.RemoteAddr),
+		limitparallelrequests.WithBeforeWait(func() {
+			// receivedMessageReader is set after the limiter is created.
+			cc.receivedMessageReader.TryToReplaceLoop()
+		}))
 	cc.observationHandler = observation.NewHandler(cc, cfg.Handler, limitParallelRequests.Do)
 	cc.observationHandler.SetDebug(cc.debug)
 	cc.Client = client.New(cc, cc.observationHandler, cfg.GetToken, limitParallelRequests)
@@ -1221,9 +1225,16 @@ func (cc *Conn) acquireOutstandingInteraction(ctx context.Context) error {
 		return fmt.Errorf("invalid NStart value %v", nStart)
 	}
 	n := math.MaxInt64 - int64(cc.Transmission().nStart.Load()) + 1
-	err := cc.numOutstandingInteraction.Acquire(ctx, n)
-	if err != nil {
+	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if !cc.numOutstandingInteraction.TryAcquire(n) {
+		// A handler or callback running on the reader of received messages
+		// must not hold up the message that ends an outstanding interaction.
+		cc.receivedMessageReader.TryToReplaceLoop()
+		if err := cc.numOutstandingInteraction.Acquire(ctx, n); err != nil {
+			return err
+		}
 	}
 	cc.numOutstandingInteraction.Release(n - 1)
 	return nil

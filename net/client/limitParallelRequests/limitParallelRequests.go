@@ -65,6 +65,7 @@ type LimitParallelRequests struct {
 	do            DoFunc
 	doObserve     DoObserveFunc
 	destination   func() net.Addr
+	beforeWait    func()
 	// requests of each target, at most endpointLimit of them processed at once
 	endpointQueues *coapSync.Map[string, *endpointQueue]
 }
@@ -79,6 +80,17 @@ type Option func(*LimitParallelRequests)
 func WithDestination(destination func() net.Addr) Option {
 	return func(c *LimitParallelRequests) {
 		c.destination = destination
+	}
+}
+
+// WithBeforeWait sets a function that is called before a request waits for
+// a free slot of a limit. A request sent from a callback of a received
+// message, such as a handler or an Observe callback, may wait there for
+// a request whose response that callback holds up, so beforeWait is meant to
+// hand the reading of received messages over to another goroutine first.
+func WithBeforeWait(beforeWait func()) Option {
+	return func(c *LimitParallelRequests) {
+		c.beforeWait = beforeWait
 	}
 }
 
@@ -435,6 +447,9 @@ func (c *LimitParallelRequests) Do(req *pool.Message) (*pool.Message, error) {
 	if err := ValidateTokenlessObserve(req); err != nil {
 		return nil, err
 	}
+	if c.beforeWait != nil {
+		c.beforeWait()
+	}
 	endpointLimitKey := c.endpointKey(req.Options())
 	if err := c.acquireEndpoint(req.Context(), endpointLimitKey); err != nil {
 		return nil, fmt.Errorf("cannot process request %v for client endpoint limit: %w", req, err)
@@ -482,6 +497,9 @@ func ValidateTokenlessObserve(req *pool.Message) error {
 func (c *LimitParallelRequests) DoObserve(req *pool.Message, observeFunc func(req *pool.Message)) (Observation, error) {
 	if len(req.Token()) == 0 {
 		return nil, ErrTokenlessObserve
+	}
+	if c.beforeWait != nil {
+		c.beforeWait()
 	}
 	endpointLimitKey := c.endpointKey(req.Options())
 	if err := c.acquireEndpoint(req.Context(), endpointLimitKey); err != nil {
