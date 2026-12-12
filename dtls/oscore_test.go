@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -748,13 +749,20 @@ func TestOSCOREDTLSObserveNotificationsAndCancellation(t *testing.T) {
 		received <- string(body)
 	})
 	require.NoError(t, err)
-	waitForBody := func(expected string) {
+	// waitForBody waits for expected, the last of bodies; the bodies before
+	// it may be delivered first, in order, or be skipped.
+	waitForBody := func(bodies ...string) {
 		t.Helper()
+		expected := bodies[len(bodies)-1]
 		for {
 			select {
 			case body := <-received:
-				require.Equal(t, expected, body)
-				return
+				require.Contains(t, bodies, body)
+				if body == expected {
+					return
+				}
+				i := slices.Index(bodies, body)
+				bodies = bodies[i+1:]
 			case sendErr := <-notificationsSent:
 				if sendErr != nil {
 					require.NoError(t, sendErr)
@@ -774,8 +782,10 @@ func TestOSCOREDTLSObserveNotificationsAndCancellation(t *testing.T) {
 	}
 	waitForBody("initial")
 	close(sendNotifications)
-	waitForBody("notification-1")
-	waitForBody("notification-2")
+	// A notification that arrives while a callback still runs is kept, and
+	// a newer one supersedes it (RFC 7641 section 3.4), so notification-1
+	// may not be delivered: only the newest notification must be.
+	waitForBody("notification-1", "notification-2")
 	if notificationsSent != nil {
 		select {
 		case err := <-notificationsSent:
