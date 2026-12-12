@@ -1,0 +1,163 @@
+package blockwise
+
+import (
+	"bytes"
+	"testing"
+	"time"
+
+	"github.com/plgd-dev/go-coap/v3/message"
+	"github.com/plgd-dev/go-coap/v3/message/codes"
+	"github.com/plgd-dev/go-coap/v3/message/pool"
+	"github.com/plgd-dev/go-coap/v3/net/responsewriter"
+	"github.com/stretchr/testify/require"
+)
+
+type payloadOptionsRequest struct {
+	token         message.Token
+	query         string
+	contentFormat *message.MediaType
+	continuation  bool
+}
+
+type payloadOptionsReceiver struct {
+	t       *testing.T
+	r       *block1Receiver
+	method  codes.Code
+	body    []byte
+	calls   int
+	handler func(w *responsewriter.ResponseWriter[*testClient], req *pool.Message)
+}
+
+func newPayloadOptionsReceiver(t *testing.T, method codes.Code) *payloadOptionsReceiver {
+	p := &payloadOptionsReceiver{
+		t:      t,
+		r:      newBlock1Receiver(t, time.Minute),
+		method: method,
+		body:   bytes.Repeat([]byte{0x42}, 2*testBlock1Size+100),
+	}
+	p.handler = func(w *responsewriter.ResponseWriter[*testClient], req *pool.Message) {
+		p.calls++
+		requestBody, err := req.ReadBody()
+		require.NoError(t, err)
+		require.Equal(t, []byte("payload"), requestBody)
+		require.NoError(t, w.SetResponse(codes.Content, message.AppOcfCbor, bytes.NewReader(p.body)))
+	}
+	return p
+}
+
+// send sends a request as IoTivity-Lite does: the initial request carries its
+// payload with Content-Format and OCF-Content-Format-Version, a Block2
+// continuation carries neither the payload nor the options that describe it.
+func (p *payloadOptionsReceiver) send(req payloadOptionsRequest) (codes.Code, []byte) {
+	t := p.t
+	msg := p.r.cc.AcquireMessage(t.Context())
+	defer p.r.cc.ReleaseMessage(msg)
+	msg.SetCode(p.method)
+	msg.SetToken(req.token)
+	require.NoError(t, msg.SetPath("/oic/rd"))
+	if req.query != "" {
+		require.NoError(t, msg.AddQuery(req.query))
+	}
+	msg.SetAccept(message.AppOcfCbor)
+	msg.SetOptionUint32(ocfAcceptContentFormatVersion, 0x0800)
+	if req.continuation {
+		block, err := EncodeBlockOption(SZX1024, 1, false)
+		require.NoError(t, err)
+		msg.SetOptionUint32(message.Block2, block)
+	} else {
+		contentFormat := message.AppOcfCbor
+		if req.contentFormat != nil {
+			contentFormat = *req.contentFormat
+		}
+		msg.SetContentFormat(contentFormat)
+		msg.SetOptionUint32(ocfContentFormatVersion, 0x0800)
+		msg.SetBody(bytes.NewReader([]byte("payload")))
+	}
+	w := responsewriter.New(p.r.cc.AcquireMessage(t.Context()), p.r.cc)
+	defer func() { p.r.cc.ReleaseMessage(w.Message()) }()
+	w.Message().SetToken(req.token)
+	p.r.bw.Handle(w, msg, SZX1024, 64*1024, p.r.remote, p.handler)
+	var payload []byte
+	if w.Message().Body() != nil {
+		var err error
+		payload, err = w.Message().ReadBody()
+		require.NoError(t, err)
+	}
+	return w.Message().Code(), payload
+}
+
+// ocfAcceptContentFormatVersion is the OCF-Accept-Content-Format-Version
+// option, which IoTivity-Lite also repeats in a Block2 continuation.
+const ocfAcceptContentFormatVersion message.OptionID = 2049
+
+// rdPublishQuery is the query of the resource directory publish of IoTivity-Lite,
+// whose response is large enough to be sent in blocks.
+const rdPublishQuery = "rt=oic.wk.rdpub"
+
+var payloadOptionsMethods = []codes.Code{codes.POST, codes.PUT, codes.PATCH, codes.IPATCH}
+
+// A Block2 continuation of a method with a body carries no payload (RFC 7959
+// section 3.3), so a client may omit the options that describe the payload.
+// The continuation is still served from the stored response and the handler,
+// which may not be idempotent, does not run again.
+func TestBlock2BodyMethodContinuationWithoutPayloadOptions(t *testing.T) {
+	for _, method := range payloadOptionsMethods {
+		t.Run(method.String(), func(t *testing.T) {
+			for _, test := range []struct {
+				name              string
+				continuationToken message.Token
+			}{
+				{name: "continuation with the token of the request", continuationToken: message.Token{1}},
+				{name: "continuation with a new token", continuationToken: message.Token{2}},
+			} {
+				t.Run(test.name, func(t *testing.T) {
+					p := newPayloadOptionsReceiver(t, method)
+					code, payload := p.send(payloadOptionsRequest{token: message.Token{1}, query: rdPublishQuery})
+					require.Equal(t, codes.Content, code)
+					require.Equal(t, p.body[:testBlock1Size], payload)
+
+					code, payload = p.send(payloadOptionsRequest{token: test.continuationToken, query: rdPublishQuery, continuation: true})
+					require.Equal(t, codes.Content, code)
+					require.Equal(t, p.body[testBlock1Size:2*testBlock1Size], payload)
+					require.Equal(t, 1, p.calls)
+				})
+			}
+		})
+	}
+}
+
+// Only the options that describe the payload are left out of the match: a
+// continuation that differs in another option does not resume the transfer.
+func TestBlock2BodyMethodContinuationWithOtherOptionIsRejected(t *testing.T) {
+	for _, method := range payloadOptionsMethods {
+		t.Run(method.String(), func(t *testing.T) {
+			p := newPayloadOptionsReceiver(t, method)
+			code, _ := p.send(payloadOptionsRequest{token: message.Token{1}, query: rdPublishQuery})
+			require.Equal(t, codes.Content, code)
+
+			code, _ = p.send(payloadOptionsRequest{token: message.Token{2}, query: "rt=other", continuation: true})
+			require.Equal(t, codes.RequestEntityIncomplete, code)
+			require.Equal(t, 1, p.calls)
+		})
+	}
+}
+
+// Two transfers that differ only in the Content-Format of their requests both
+// match a continuation with a new token, which therefore stays ambiguous and
+// is rejected instead of being served a block of either of them.
+func TestBlock2BodyMethodContinuationAmbiguousContentFormatIsRejected(t *testing.T) {
+	for _, method := range payloadOptionsMethods {
+		t.Run(method.String(), func(t *testing.T) {
+			p := newPayloadOptionsReceiver(t, method)
+			code, _ := p.send(payloadOptionsRequest{token: message.Token{1}})
+			require.Equal(t, codes.Content, code)
+			json := message.AppJSON
+			code, _ = p.send(payloadOptionsRequest{token: message.Token{2}, contentFormat: &json})
+			require.Equal(t, codes.Content, code)
+
+			code, _ = p.send(payloadOptionsRequest{token: message.Token{3}, continuation: true})
+			require.Equal(t, codes.RequestEntityIncomplete, code)
+			require.Equal(t, 2, p.calls)
+		})
+	}
+}

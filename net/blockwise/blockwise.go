@@ -1347,13 +1347,42 @@ func getFetchObservationMatchingKey(code codes.Code, options message.Options, re
 	return getRequestMatchingKeyForOptions(code, options, remoteAddr, false)
 }
 
+// ocfContentFormatVersion is the OCF-Content-Format-Version option, registered
+// by the Open Connectivity Foundation in the IANA CoAP Option Numbers registry.
+// It qualifies the Content-Format of the payload of the message.
+const ocfContentFormatVersion message.OptionID = 2053
+
+// withoutRequestPayloadOptions returns options without the options that
+// describe the payload of a request of a method with a body other than FETCH:
+// Content-Format and OCF-Content-Format-Version. A Block2 continuation of such
+// a request carries no payload (RFC 7959 section 3.3), so a client may omit
+// them, as IoTivity-Lite does. They are therefore not part of the key that
+// matches the continuation to the stored response. The payload of a FETCH is
+// part of its request (RFC 8132 section 2), so its options are kept.
+func withoutRequestPayloadOptions(code codes.Code, options message.Options) message.Options {
+	if code == codes.FETCH || !isBodyMethod(code) {
+		return options
+	}
+	if !options.HasOption(message.ContentFormat) && !options.HasOption(ocfContentFormatVersion) {
+		return options
+	}
+	filtered := make(message.Options, 0, len(options))
+	for _, option := range options {
+		if option.ID == message.ContentFormat || option.ID == ocfContentFormatVersion {
+			continue
+		}
+		filtered = append(filtered, option)
+	}
+	return filtered
+}
+
 func getSendingMatchForOptions(code codes.Code, options message.Options, response *pool.Message, requestCode codes.Code, remoteAddr net.Addr, identity blockProtectionIdentity) sendingMatch {
 	if remoteAddr == nil || (requestCode != codes.GET && !isBodyMethod(requestCode)) {
 		return sendingMatch{identity: identity}
 	}
 	// Block2 continuation requests omit Observe (RFC 7959 §2.4), also after a
 	// declined registration, so key the response without it.
-	matchKey := getRequestMatchingKeyForOptions(code, options, remoteAddr, false)
+	matchKey := getRequestMatchingKeyForOptions(code, withoutRequestPayloadOptions(code, options), remoteAddr, false)
 	var requestTag string
 	if requestCode == codes.FETCH && isObserveResponse(response) {
 		// The response to a FETCH registration is continued as its
@@ -1648,7 +1677,7 @@ const (
 
 func newBlock2Lookup(r *pool.Message, remoteAddr net.Addr, payload fetchPayload) *block2Lookup {
 	l := &block2Lookup{
-		requestKey: getRequestMatchingKey(r, remoteAddr),
+		requestKey: getRequestMatchingKeyForOptions(r.Code(), withoutRequestPayloadOptions(r.Code(), r.Options()), remoteAddr, true),
 		isFetch:    r.Code() == codes.FETCH,
 		identity:   blockProtectionIdentityFor(r),
 		// A continuation that carries the payload of its FETCH does not
