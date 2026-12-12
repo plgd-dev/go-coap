@@ -3037,11 +3037,11 @@ func (b *BlockWise[C]) getPayloadFromCachedReceivedMessage(r, cachedReceivedMess
 	rETAG, errETAG := r.GetOptionBytes(message.ETag)
 	cachedReceivedMessageETAG, errCachedReceivedMessageETAG := cachedReceivedMessage.GetOptionBytes(message.ETag)
 	switch {
-	case errETAG == nil && errCachedReceivedMessageETAG != nil:
+	case errETAG != nil && errCachedReceivedMessageETAG == nil:
 		if len(cachedReceivedMessageETAG) > 0 { // make sure there is an etag there
 			return nil, 0, fmt.Errorf("received message doesn't contains ETAG but cached received message contains it(%v)", cachedReceivedMessageETAG)
 		}
-	case errETAG != nil && errCachedReceivedMessageETAG == nil:
+	case errETAG == nil && errCachedReceivedMessageETAG != nil:
 		if len(rETAG) > 0 { // make sure there is an etag there
 			return nil, 0, fmt.Errorf("received message contains ETAG(%v) but cached received message doesn't", rETAG)
 		}
