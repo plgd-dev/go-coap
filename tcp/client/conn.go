@@ -10,6 +10,7 @@ import (
 
 	"github.com/plgd-dev/go-coap/v3/internal/deregistration"
 	"github.com/plgd-dev/go-coap/v3/internal/observationidentity"
+	"github.com/plgd-dev/go-coap/v3/internal/writecontext"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
@@ -1061,7 +1062,7 @@ func (cc *Conn) processReceivedMessageWithHandler(req *pool.Message, handler Han
 	if !w.Message().IsModified() {
 		return
 	}
-	if !reqIsRequest && !codes.IsRequestClassCode(w.Message().Code()) && !isTCPSignalCode(w.Message().Code()) {
+	if !cc.shouldWriteHandlerMessage(reqIsRequest, w.Message().Code()) {
 		return
 	}
 	if cc.oscoreProcessor != nil && hasRequestBinding {
@@ -1072,19 +1073,68 @@ func (cc *Conn) processReceivedMessageWithHandler(req *pool.Message, handler Han
 			return
 		}
 	}
+	cc.writeHandlerMessage(w.Message(), reqIsRequest, hasRequestBinding)
+}
+
+// shouldWriteHandlerMessage reports whether the message with code that a
+// handler set is written. Handling a received response, only a request (the
+// next block of a block-wise transfer) or a signal is. Handling a request, a
+// message with a request code is not a response (RFC 7252 §5.2), so, as over
+// UDP, it is reported and not sent.
+func (cc *Conn) shouldWriteHandlerMessage(reqIsRequest bool, code codes.Code) bool {
+	if !reqIsRequest {
+		return codes.IsRequestClassCode(code) || isTCPSignalCode(code)
+	}
+	if codes.IsRequestClassCode(code) {
+		cc.Session().errors(fmt.Errorf("cannot reply to %v with %v: a response needs a response code", cc.RemoteAddr(), code))
+		return false
+	}
+	return true
+}
+
+// writeHandlerMessage writes the message a handler set and closes the
+// connection when that write fails, unless only the exchange of a request
+// continuation has ended.
+func (cc *Conn) writeHandlerMessage(msg *pool.Message, reqIsRequest, hasRequestBinding bool) {
+	// Only a request written while handling a received response (the next
+	// block of a block-wise transfer) continues an exchange of this endpoint;
+	// shouldWriteHandlerMessage drops a request set as a reply to a request.
+	continuesExchange := !reqIsRequest && codes.IsRequestClassCode(msg.Code())
+	if !continuesExchange {
+		// The handler may replace the reply with a message from another
+		// connection. Only this connection's context may interrupt its write.
+		msg.SetContext(cc.Context())
+	}
+	// A continuation keeps the context of its exchange, so ending that
+	// exchange abandons only it.
+	exchangeContext := msg.Context()
 	var err error
 	if cc.oscoreProcessor != nil && !hasRequestBinding &&
-		w.Message().Code() >= codes.GET && w.Message().Code() <= codes.IPATCH {
-		err = cc.writeMessage(w.Message())
+		msg.Code() >= codes.GET && msg.Code() <= codes.IPATCH {
+		err = cc.writeMessage(msg)
 	} else {
-		err = cc.Session().WriteMessage(w.Message())
+		err = cc.Session().WriteMessage(msg)
 	}
 	if err != nil {
+		if continuesExchange && exchangeAbandonedBeforeWrite(exchangeContext, err) {
+			return
+		}
 		if errC := cc.Close(); errC != nil {
 			cc.Session().errors(fmt.Errorf("cannot close connection: %w", errC))
 		}
 		cc.Session().errors(fmt.Errorf("cannot write response to %v: %w", cc.RemoteAddr(), err))
 	}
+}
+
+// exchangeAbandonedBeforeWrite reports whether a request continuation was not
+// written at all because ctx, the context of its exchange, was canceled or
+// passed its deadline (see writecontext.ExchangeEnded). Giving up on a request
+// is the application's choice; keeping the connection afterwards is ours, and
+// is safe only because no byte of the frame reached the stream. A server write
+// timeout, or a write that had started, still closes the connection.
+func exchangeAbandonedBeforeWrite(ctx context.Context, err error) bool {
+	var notSent *client.RequestNotSentError
+	return errors.As(err, &notSent) && writecontext.ExchangeEnded(ctx, err)
 }
 
 func isTCPSignalCode(code codes.Code) bool {
@@ -1166,6 +1216,14 @@ func (cc *Conn) protectTCPResponseForRequest(
 
 func (cc *Conn) blockwiseHandle(w *responsewriter.ResponseWriter[*Conn], r *pool.Message) {
 	cc.handleResponse(w, r, false)
+	// Give a response the handler set the context of this connection, as
+	// writeHandlerMessage does, before block-wise splits it: the blocks and
+	// the stored transfer, which expires with the deadline of that context,
+	// must not depend on a context the message brought from elsewhere. A
+	// request continuation keeps the context of its exchange.
+	if !codes.IsRequestClassCode(w.Message().Code()) {
+		w.Message().SetContext(cc.Context())
+	}
 }
 
 func (cc *Conn) handleResponse(w *responsewriter.ResponseWriter[*Conn], r *pool.Message, removeHandler bool) {

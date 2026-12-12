@@ -2,7 +2,9 @@ package client
 
 import (
 	"context"
+	"fmt"
 	"net"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -12,6 +14,7 @@ import (
 	"github.com/plgd-dev/go-coap/v3/message/pool"
 	coapNet "github.com/plgd-dev/go-coap/v3/net"
 	"github.com/plgd-dev/go-coap/v3/net/responsewriter"
+	"github.com/plgd-dev/go-coap/v3/pkg/sync/atomic"
 	"github.com/plgd-dev/go-coap/v3/udp/coder"
 	"github.com/stretchr/testify/require"
 )
@@ -444,6 +447,10 @@ func (s *recordingSession) lastWritten() *pool.Message {
 	return s.written[len(s.written)-1]
 }
 
+func (s *recordingSession) firstWritten() *pool.Message {
+	return s.writtenAt(0)
+}
+
 func (s *recordingSession) writtenAt(index int) *pool.Message {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -471,6 +478,101 @@ func newTestConnWithSession(t *testing.T) (*Conn, *recordingSession) {
 		_ = session.Close()
 	})
 	return cc, session
+}
+
+func TestSetMessageWritesWithClientConnectionContext(t *testing.T) {
+	cc, session := newTestConnWithSession(t)
+	defer func() { require.NoError(t, cc.Close()) }()
+
+	sourceCtx, cancelSource := context.WithCancel(context.Background())
+	cancelSource()
+	req := cc.AcquireMessage(cc.Context())
+	req.SetType(message.Confirmable)
+	req.SetCode(codes.GET)
+	req.SetToken(message.Token{1})
+	cc.ProcessReceivedMessageWithHandler(req, func(w *responsewriter.ResponseWriter[*Conn], _ *pool.Message) {
+		response := pool.NewMessage(sourceCtx)
+		response.SetCode(codes.Content)
+		response.SetToken(message.Token{1})
+		w.SetMessage(response)
+	})
+
+	require.Eventually(t, func() bool {
+		return session.writtenCount() == 1
+	}, time.Second, 5*time.Millisecond)
+	require.NoError(t, session.firstWritten().Context().Err())
+	require.NoError(t, cc.Context().Err(), "a canceled source context must not close this connection")
+}
+
+func TestBlock2ContinuationKeepsTransferContext(t *testing.T) {
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	for _, test := range []struct {
+		name        string
+		transferCtx context.Context
+		// writeErr is what the transport reports, as a real UDP session does
+		// for a context whose deadline has passed before its timer fired.
+		writeErr    error
+		wantWritten bool
+	}{
+		{name: "live transfer is continued", transferCtx: context.Background(), wantWritten: true},
+		// The application gave up on the transfer; only this exchange ends.
+		{name: "canceled transfer is abandoned", transferCtx: canceled},
+		{name: "expired transfer is abandoned", transferCtx: deadlineOnlyContext{
+			Context: context.Background(), deadline: atomic.NewTime(time.Now().Add(-time.Second)),
+		}, writeErr: fmt.Errorf("cannot write: %w", context.DeadlineExceeded)},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			session := newRecordingSession()
+			cfg := DefaultConfig
+			cfg.Errors = func(error) {}
+			cfg.BlockwiseEnable = false
+			// The continuation is written by a goroutine; it reports through
+			// the debug log when it has abandoned the exchange.
+			abandoned := make(chan struct{}, 1)
+			cfg.Debug = func(format string, _ ...any) {
+				if strings.HasPrefix(format, "udp: Block2 continuation abandoned") {
+					select {
+					case abandoned <- struct{}{}:
+					default:
+					}
+				}
+			}
+			cc := NewConnWithOpts(session, &cfg)
+			t.Cleanup(func() { _ = session.Close() })
+			defer func() { require.NoError(t, cc.Close()) }()
+			session.setWriteError(test.writeErr)
+
+			// A received Block2 response carries the context of the request
+			// that started the transfer.
+			resp := cc.AcquireMessage(test.transferCtx)
+			resp.SetType(message.Acknowledgement)
+			resp.SetCode(codes.Content)
+			resp.SetToken(message.Token{1})
+			cc.ProcessReceivedMessageWithHandler(resp, func(w *responsewriter.ResponseWriter[*Conn], r *pool.Message) {
+				continuation := pool.NewMessage(r.Context())
+				continuation.SetCode(codes.GET)
+				continuation.SetToken(message.Token{2})
+				continuation.SetOptionUint32(message.Block2, 0x16)
+				w.SetMessage(continuation)
+			})
+
+			if test.wantWritten {
+				require.Eventually(t, func() bool {
+					return session.writtenCount() == 1
+				}, time.Second, 5*time.Millisecond)
+				require.Equal(t, codes.GET, session.firstWritten().Code())
+			} else {
+				select {
+				case <-abandoned:
+				case <-time.After(5 * time.Second):
+					require.FailNow(t, "the continuation of an ended transfer was not abandoned")
+				}
+				require.Zero(t, session.writtenCount(), "the continuation of an ended transfer must not be sent")
+			}
+			require.NoError(t, cc.Context().Err(), "the transfer context must not close this connection")
+		})
+	}
 }
 
 func TestProcessReceivedMessageRepliesFromOriginalDestinationIP(t *testing.T) {
@@ -512,6 +614,175 @@ func TestProcessReceivedMessageRepliesFromOriginalDestinationIP(t *testing.T) {
 	require.NotNil(t, cm, "response must carry a control message with Src set")
 	require.True(t, cm.Src.Equal(publicIP), "Src=%v want %v", cm.Src, publicIP)
 	require.Zero(t, cm.IfIndex)
+}
+
+func TestSetMessageRepliesFromOriginalDestinationIP(t *testing.T) {
+	// A handler may reply with a message taken from another connection, which
+	// carries that connection's control message. The response must still be
+	// sent from the endpoint the request was sent to (RFC 7252 §5.3.2).
+	cc, session := newTestConnWithSession(t)
+
+	publicIP := net.ParseIP("203.0.113.10").To4()
+	foreignIP := net.ParseIP("198.51.100.7").To4()
+	req := cc.AcquireMessage(context.Background())
+	req.SetType(message.Confirmable)
+	req.SetCode(codes.GET)
+	req.SetToken(message.Token{1})
+	req.SetMessageID(42)
+	req.SetControlMessage(&coapNet.ControlMessage{Dst: publicIP, IfIndex: 5})
+
+	cc.ProcessReceivedMessageWithHandler(req, func(w *responsewriter.ResponseWriter[*Conn], _ *pool.Message) {
+		response := pool.NewMessage(context.Background())
+		response.SetCode(codes.Content)
+		response.SetToken(message.Token{1})
+		response.SetControlMessage(&coapNet.ControlMessage{Src: foreignIP, IfIndex: 9})
+		w.SetMessage(response)
+	})
+
+	require.Eventually(t, func() bool {
+		return session.writtenCount() >= 1
+	}, time.Second, 5*time.Millisecond)
+	cm := session.lastWritten().ControlMessage()
+	require.NotNil(t, cm)
+	require.True(t, cm.Src.Equal(publicIP), "Src=%v want %v", cm.Src, publicIP)
+	// The peer is routable, so routing picks the interface.
+	require.Zero(t, cm.IfIndex)
+}
+
+func TestResponseKeepsHandlerControlMessage(t *testing.T) {
+	// A handler may choose the control message of its own response, for
+	// example the interface of the reply to a multicast request.
+	cc, session := newTestConnWithSession(t)
+
+	publicIP := net.ParseIP("203.0.113.10").To4()
+	chosenIP := net.ParseIP("192.0.2.33").To4()
+	req := cc.AcquireMessage(context.Background())
+	req.SetType(message.Confirmable)
+	req.SetCode(codes.GET)
+	req.SetToken(message.Token{1})
+	req.SetMessageID(42)
+	req.SetControlMessage(&coapNet.ControlMessage{Dst: publicIP, IfIndex: 5})
+
+	cc.ProcessReceivedMessageWithHandler(req, func(w *responsewriter.ResponseWriter[*Conn], _ *pool.Message) {
+		require.NoError(t, w.SetResponse(codes.Content, message.TextPlain, nil))
+		w.Message().SetControlMessage(&coapNet.ControlMessage{Src: chosenIP, IfIndex: 7})
+	})
+
+	require.Eventually(t, func() bool {
+		return session.writtenCount() >= 1
+	}, time.Second, 5*time.Millisecond)
+	cm := session.lastWritten().ControlMessage()
+	require.NotNil(t, cm)
+	require.True(t, cm.Src.Equal(chosenIP), "Src=%v want %v", cm.Src, chosenIP)
+	require.Equal(t, 7, cm.IfIndex)
+}
+
+func TestReplyUsesControlMessageOfItsRequest(t *testing.T) {
+	// Handlers of one connection may run concurrently, so the control
+	// information stored on the connection may come from another request by
+	// the time a reply is written. The reply uses that of its own request.
+	publicIP := net.ParseIP("203.0.113.10").To4()
+	otherIP := net.ParseIP("203.0.113.99").To4()
+	for _, test := range []struct {
+		name  string
+		reply func(*responsewriter.ResponseWriter[*Conn])
+		want  codes.Code
+	}{
+		{name: "response", want: codes.Content, reply: func(w *responsewriter.ResponseWriter[*Conn]) {
+			require.NoError(t, w.SetResponse(codes.Content, message.TextPlain, nil))
+		}},
+		// A request code is no response: only an empty ACK is sent.
+		{name: "empty acknowledgement", want: codes.Empty, reply: func(w *responsewriter.ResponseWriter[*Conn]) {
+			w.Message().SetCode(codes.GET)
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			session := newRecordingSession()
+			cfg := DefaultConfig
+			cfg.Errors = func(error) {}
+			cfg.BlockwiseEnable = false
+			var cc *Conn
+			cfg.Handler = func(w *responsewriter.ResponseWriter[*Conn], _ *pool.Message) {
+				// Another request of this connection is received meanwhile.
+				cc.setControlInformation(&coapNet.ControlMessage{Dst: otherIP, IfIndex: 6})
+				test.reply(w)
+			}
+			cc = NewConnWithOpts(session, &cfg)
+			t.Cleanup(func() { _ = session.Close() })
+
+			req := cc.AcquireMessage(context.Background())
+			req.SetType(message.Confirmable)
+			req.SetCode(codes.GET)
+			req.SetToken(message.Token{1})
+			req.SetMessageID(42)
+			req.SetControlMessage(&coapNet.ControlMessage{Dst: publicIP, IfIndex: 5})
+			cc.ProcessReceivedMessage(req)
+
+			require.Eventually(t, func() bool {
+				return session.writtenCount() >= 1
+			}, time.Second, 5*time.Millisecond)
+			written := session.firstWritten()
+			require.Equal(t, test.want, written.Code())
+			cm := written.ControlMessage()
+			require.NotNil(t, cm)
+			require.True(t, cm.Src.Equal(publicIP), "Src=%v want %v", cm.Src, publicIP)
+			// The peer is routable, so routing picks the interface.
+			require.Zero(t, cm.IfIndex)
+		})
+	}
+}
+
+func TestContinuationUsesControlMessageOfItsResponse(t *testing.T) {
+	// The request for the next block is sent from the endpoint the received
+	// response was sent to, even when another exchange of this connection
+	// changed the stored control information meanwhile, and even when the
+	// handler installed a message carrying another connection's control
+	// message.
+	publicIP := net.ParseIP("203.0.113.10").To4()
+	otherIP := net.ParseIP("203.0.113.99").To4()
+	foreignIP := net.ParseIP("198.51.100.7").To4()
+	for _, test := range []struct {
+		name       string
+		setMessage bool
+	}{
+		{name: "modified in place"},
+		{name: "installed with SetMessage", setMessage: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			cc, session := newTestConnWithSession(t)
+			defer func() { require.NoError(t, cc.Close()) }()
+
+			resp := cc.AcquireMessage(context.Background())
+			resp.SetType(message.Acknowledgement)
+			resp.SetCode(codes.Content)
+			resp.SetToken(message.Token{1})
+			resp.SetControlMessage(&coapNet.ControlMessage{Dst: publicIP, IfIndex: 5})
+			cc.ProcessReceivedMessageWithHandler(resp, func(w *responsewriter.ResponseWriter[*Conn], r *pool.Message) {
+				// Another exchange of this connection is handled meanwhile.
+				cc.setControlInformation(&coapNet.ControlMessage{Dst: otherIP, IfIndex: 6})
+				continuation := w.Message()
+				if test.setMessage {
+					continuation = pool.NewMessage(r.Context())
+					continuation.SetControlMessage(&coapNet.ControlMessage{Src: foreignIP, IfIndex: 9})
+					w.SetMessage(continuation)
+				}
+				continuation.SetCode(codes.GET)
+				continuation.SetToken(message.Token{2})
+				continuation.SetOptionUint32(message.Block2, 0x16)
+			})
+
+			require.Eventually(t, func() bool {
+				return session.writtenCount() >= 1
+			}, time.Second, 5*time.Millisecond)
+			written := session.firstWritten()
+			require.Equal(t, codes.GET, written.Code())
+			cm := written.ControlMessage()
+			require.NotNil(t, cm)
+			require.True(t, cm.Src.Equal(publicIP), "Src=%v want %v", cm.Src, publicIP)
+			// The peer is routable, so routing picks the interface.
+			require.Zero(t, cm.IfIndex)
+		})
+	}
 }
 
 func TestWriteMessageUsesStoredOriginalDestinationIP(t *testing.T) {

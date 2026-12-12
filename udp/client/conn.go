@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/plgd-dev/go-coap/v3/internal/deregistration"
+	"github.com/plgd-dev/go-coap/v3/internal/writecontext"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
@@ -1905,7 +1906,7 @@ func (cc *Conn) handleBlockwise(w *responsewriter.ResponseWriter[*Conn], m *pool
 		}
 		return true, false
 	}
-	next = cc.outerBlockwiseRequestHandler(m, next)
+	next = cc.withConnectionResponseContext(cc.outerBlockwiseRequestHandler(m, next))
 	unpairedResponseHandled := false
 	blockwiseResponseHandled := cc.blockWise.HandleWithResultAndUnpairedResponse(
 		w, m, maxSZX, cc.session.MaxMessageSize(), cc.RemoteAddr(), next,
@@ -1918,6 +1919,21 @@ func (cc *Conn) handleBlockwise(w *responsewriter.ResponseWriter[*Conn], m *pool
 		cc.debugf("udp blockwise: handled=true response_matched=%t code=%v type=%v mid=%d token=%x", responseHandled, code, typ, messageID, token)
 	}
 	return true, responseHandled
+}
+
+// withConnectionResponseContext returns next followed by giving a response
+// the handler set the context of this connection, as processHandlerResponse
+// does, before block-wise splits it: the blocks and the stored transfer, which
+// expires with the deadline of that context, must not depend on a context
+// the message brought from elsewhere. A request continuation keeps the
+// context of its exchange.
+func (cc *Conn) withConnectionResponseContext(next HandlerFunc) HandlerFunc {
+	return func(w *responsewriter.ResponseWriter[*Conn], m *pool.Message) {
+		next(w, m)
+		if !isRequestClassCode(w.Message().Code()) {
+			w.Message().SetContext(cc.Context())
+		}
+	}
 }
 
 func (cc *Conn) messageBlockwiseSZX(m *pool.Message) (blockwise.SZX, error) {
@@ -2703,6 +2719,20 @@ func (cc *Conn) processHandlerResponse(
 			return
 		}
 	}
+	if !isRequestClassCode(w.Message().Code()) {
+		// Only this connection's context may interrupt the write of a
+		// response, whatever message the handler set. A request continuation
+		// keeps the context of its exchange: ending that exchange abandons
+		// only it.
+		w.Message().SetContext(cc.Context())
+	}
+	if w.MessageReplaced() {
+		// The message may come from another connection: send it from the
+		// endpoint the received message was sent to (RFC 7252 §5.3.2 for a
+		// response), not with the control message of that connection.
+		w.Message().SetControlMessage(nil)
+	}
+	// Keep a control message the handler set on its own message.
 	cc.upsertReplyControlInformation(w.Message(), req.controlMessage)
 	if errW := cc.writeHandlerResponseForCode(req.code, w.Message(), afterWrite); errW != nil {
 		cc.handleResponseWriteError(errW)
@@ -2722,39 +2752,7 @@ func (cc *Conn) writeHandlerResponseForCode(reqCode codes.Code, response *pool.M
 		return err
 	}
 	if response.HasOption(message.Block2) && !isRequestClassCode(reqCode) {
-		continuation := cc.AcquireMessage(response.Context())
-		if err := response.Clone(continuation); err != nil {
-			cc.ReleaseMessage(continuation)
-			return fmt.Errorf("cannot clone Block2 continuation request: %w", err)
-		}
-		// Acquiring an outstanding slot can wait for an ACK handled by this receive loop.
-		requestContext := continuation.Context()
-		if requestContext == nil {
-			requestContext = cc.Context()
-		}
-		continuationContext, cancel := context.WithCancel(requestContext)
-		stopConnectionCancellation := context.AfterFunc(cc.Context(), cancel)
-		continuation.SetContext(continuationContext)
-		var cleanupOnce sync.Once
-		cleanupContinuation := func() {
-			cleanupOnce.Do(func() {
-				cancel()
-				stopConnectionCancellation()
-			})
-		}
-		// The goroutine owns only the cloned continuation and afterWrite's
-		// callback state; req and response are not accessed after this point.
-		go func() {
-			defer cc.ReleaseMessage(continuation)
-			if err := cc.writeMessageAsyncWithCleanup(continuation, cleanupContinuation); err != nil {
-				cc.closeConnection()
-				cc.errors(fmt.Errorf("cannot write Block2 continuation request: %w", err))
-				return
-			}
-			// The handler has returned, so track the post-write callbacks on their own.
-			cc.runReceivedMessageHandler(afterWrite)
-		}()
-		return nil
+		return cc.writeBlock2Continuation(response, afterWrite)
 	}
 	if response.HasOption(message.Block2) {
 		err := cc.writeMessageAsync(response)
@@ -2769,30 +2767,65 @@ func (cc *Conn) writeHandlerResponseForCode(reqCode codes.Code, response *pool.M
 		return nil
 	}
 	if continuationAbandoned(response, err) {
+		cc.debugf("udp: request continuation abandoned, its exchange ended: token=%v err=%v", response.Token(), err)
 		return nil
 	}
 	return err
 }
 
-// continuationAbandoned reports whether a request continuation written from the
-// receive path (the next Block1 block) failed only because the context of the
-// exchange it continues has ended. A server write timeout also wraps
-// context.DeadlineExceeded but means the socket could not be written, so it
-// never counts as abandonment. It applies only to the request-class write at the
-// end of writeHandlerResponseForCode; Block2 continuations take their own
-// branches there, and a failed write of one still closes the connection.
+// writeBlock2Continuation sends the request for the next Block2 block from a
+// goroutine, so that acquiring an outstanding slot does not block this receive loop.
+func (cc *Conn) writeBlock2Continuation(response *pool.Message, afterWrite func()) error {
+	continuation := cc.AcquireMessage(response.Context())
+	if err := response.Clone(continuation); err != nil {
+		cc.ReleaseMessage(continuation)
+		return fmt.Errorf("cannot clone Block2 continuation request: %w", err)
+	}
+	// Acquiring an outstanding slot can wait for an ACK handled by this receive loop.
+	requestContext := continuation.Context()
+	if requestContext == nil {
+		requestContext = cc.Context()
+	}
+	continuationContext, cancel := context.WithCancel(requestContext)
+	stopConnectionCancellation := context.AfterFunc(cc.Context(), cancel)
+	continuation.SetContext(continuationContext)
+	var cleanupOnce sync.Once
+	cleanupContinuation := func() {
+		cleanupOnce.Do(func() {
+			cancel()
+			stopConnectionCancellation()
+		})
+	}
+	// The goroutine owns only the cloned continuation and afterWrite's
+	// callback state; req and response are not accessed after this point.
+	go func() {
+		defer cc.ReleaseMessage(continuation)
+		if err := cc.writeMessageAsyncWithCleanup(continuation, cleanupContinuation); err != nil {
+			if writecontext.ExchangeEnded(requestContext, err) {
+				// The application gave up on this transfer, which RFC 7252
+				// §4.2 permits for a confirmable request. Ending only this
+				// exchange and keeping the connection is our choice.
+				cc.debugf("udp: Block2 continuation abandoned, its transfer ended: token=%v err=%v", continuation.Token(), err)
+				return
+			}
+			cc.closeConnection()
+			cc.errors(fmt.Errorf("cannot write Block2 continuation request: %w", err))
+			return
+		}
+		// The handler has returned, so track the post-write callbacks on their own.
+		cc.runReceivedMessageHandler(afterWrite)
+	}()
+	return nil
+}
+
+// continuationAbandoned reports whether the synchronous request-class write at
+// the end of writeHandlerResponseForCode (the next Block1 block) failed only
+// because the context of the exchange it continues has ended, see
+// writecontext.ExchangeEnded. A server write timeout never counts. The Block2
+// continuation request is written by writeBlock2Continuation, which checks its
+// transfer context the same way.
 func continuationAbandoned(continuation *pool.Message, err error) bool {
-	ctx := continuation.Context()
-	if ctx == nil || errors.Is(err, coapNet.ErrWriteTimeout) {
-		return false
-	}
-	if ctx.Err() != nil {
-		return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
-	}
-	// CheckExpirations and the write path report an expired deadline before the
-	// context's own timer has canceled it.
-	deadline, ok := ctx.Deadline()
-	return ok && !time.Now().Before(deadline) && errors.Is(err, context.DeadlineExceeded)
+	return writecontext.ExchangeEnded(continuation.Context(), err)
 }
 
 func (cc *Conn) handlePong(w *responsewriter.ResponseWriter[*Conn], r *pool.Message) {

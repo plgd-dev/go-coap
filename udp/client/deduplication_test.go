@@ -571,7 +571,7 @@ func testConnInFlightDuplicateAnsweredOnlyFromCache(t *testing.T, typ message.Ty
 		return
 	}
 	require.Equal(t, 1, session.writtenCount())
-	answer := session.writtenAt(0)
+	answer := session.firstWritten()
 	require.Equal(t, codes.Content, answer.Code(), "the duplicate was not answered from the cache")
 	if typ == message.Confirmable {
 		require.Equal(t, int32(42), answer.MessageID(), "an ACK carries the request's message ID")
@@ -734,7 +734,7 @@ func TestConnCachedDuplicateMarkNotInherited(t *testing.T) {
 	}
 	require.Equal(t, cc.Context(), processorContext, "the processor got a marked context")
 	require.Eventually(t, func() bool { return session.writtenCount() == 1 }, time.Second, time.Millisecond)
-	require.Equal(t, codes.Content, session.writtenAt(0).Code(), "the duplicate was not answered from the cache")
+	require.Equal(t, codes.Content, session.firstWritten().Code(), "the duplicate was not answered from the cache")
 
 	// A connection built on that context, as udp.Dial with
 	// options.WithContext(req.Context()) builds one.
