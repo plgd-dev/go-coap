@@ -640,7 +640,9 @@ func TestServerAcceptsOCFContentFormatVersionOptions(t *testing.T) {
 	}()
 
 	// A value of any other length than 2 bytes is still an unrecognized
-	// critical option, so the NON request is silently dropped.
+	// critical option. go-coap drops such a NON request silently; rejecting
+	// it (RFC 7252 sections 5.4.1 and 4.3) may also mean a Reset, so this test
+	// pins that choice.
 	invalid := marshalOCFContentFormatVersionRequest(t, 0x5554, 2, []byte{0x00, 0x08, 0x00})
 	require.NoError(t, cli.SetDeadline(time.Now().Add(200*time.Millisecond)))
 	_, err = cli.Write(invalid)
