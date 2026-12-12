@@ -45,14 +45,7 @@ func TestMessageSetPathAfterBufferGrowth(t *testing.T) {
 	require.Equal(t, want, msg.Options())
 	msg.SetType(message.Confirmable)
 	msg.SetMessageID(42)
-	for _, codec := range []struct {
-		name    string
-		encoder pool.Encoder
-		decoder pool.Decoder
-	}{
-		{name: "UDP", encoder: udpCoder.DefaultCoder, decoder: udpCoder.DefaultCoder},
-		{name: "TCP", encoder: coder.DefaultCoder, decoder: coder.DefaultCoder},
-	} {
+	for _, codec := range testCodecs {
 		t.Run(codec.name, func(t *testing.T) {
 			wire, err := msg.MarshalWithEncoder(codec.encoder)
 			require.NoError(t, err)
@@ -78,16 +71,43 @@ func TestMessageResetDropsLargeOptionsTable(t *testing.T) {
 	require.LessOrEqual(t, cap(msg.Options()), 64)
 }
 
-func marshalTestRequest(t *testing.T, query, payload string) []byte {
+type testCodec struct {
+	name    string
+	encoder pool.Encoder
+	decoder pool.Decoder
+}
+
+var testCodecs = []testCodec{
+	{name: "UDP", encoder: udpCoder.DefaultCoder, decoder: udpCoder.DefaultCoder},
+	{name: "TCP", encoder: coder.DefaultCoder, decoder: coder.DefaultCoder},
+}
+
+func forEachCodec(t *testing.T, test func(t *testing.T, c testCodec)) {
+	t.Helper()
+	for _, c := range testCodecs {
+		t.Run(c.name, func(t *testing.T) { test(t, c) })
+	}
+}
+
+// marshalTestRequest encodes a request with the query and the payload.
+func marshalTestRequest(t *testing.T, c testCodec, query, payload string) []byte {
 	t.Helper()
 	request := pool.NewMessage(context.Background())
 	request.SetCode(codes.POST)
+	request.SetType(message.Confirmable)
+	request.SetMessageID(1)
 	request.SetToken(message.Token("tok"))
 	require.NoError(t, request.AddQuery(query))
 	request.SetBody(bytes.NewReader([]byte(payload)))
-	wire, err := request.MarshalWithEncoder(coder.DefaultCoder)
+	wire, err := request.MarshalWithEncoder(c.encoder)
 	require.NoError(t, err)
 	return append([]byte(nil), wire...)
+}
+
+func unmarshalTestRequest(t *testing.T, c testCodec, msg *pool.Message, query, payload string) {
+	t.Helper()
+	_, err := msg.UnmarshalWithDecoder(c.decoder, marshalTestRequest(t, c, query, payload))
+	require.NoError(t, err)
 }
 
 // retainedMessage holds what a caller may keep of a message after handing it
@@ -105,47 +125,70 @@ func retainMessage(t *testing.T, msg *pool.Message) retainedMessage {
 	return retainedMessage{options: msg.Options(), query: query, body: msg.Body()}
 }
 
-// requireUnchanged checks that the retained data still holds the query
-// firstQuery and, when a body was retained, payload.
+// check reports whether the retained data still holds the query firstQuery
+// and, when a body was retained, payload. It reads the body with ReadAt, so
+// that it does not move the reader.
+func (r retainedMessage) check(payload string) error {
+	if string(r.query) != firstQuery {
+		return fmt.Errorf("retained query %q", r.query)
+	}
+	got, err := r.options.GetBytes(message.URIQuery)
+	if err != nil || string(got) != firstQuery {
+		return fmt.Errorf("retained options query %q: %w", got, err)
+	}
+	if r.body == nil {
+		return nil
+	}
+	gotBody := make([]byte, len(payload)+1)
+	n, err := r.body.(io.ReaderAt).ReadAt(gotBody, 0)
+	if !errors.Is(err, io.EOF) || string(gotBody[:n]) != payload {
+		return fmt.Errorf("retained body %q: %w", gotBody[:n], err)
+	}
+	return nil
+}
+
 func (r retainedMessage) requireUnchanged(t *testing.T, payload string) {
 	t.Helper()
-	require.Equal(t, firstQuery, string(r.query))
-	got, err := r.options.GetBytes(message.URIQuery)
-	require.NoError(t, err)
-	require.Equal(t, firstQuery, string(got))
-	if r.body != nil {
-		_, err = r.body.Seek(0, io.SeekStart)
-		require.NoError(t, err)
-		gotBody, errR := io.ReadAll(r.body)
-		require.NoError(t, errR)
-		require.Equal(t, payload, string(gotBody))
-	}
+	require.NoError(t, r.check(payload))
 }
 
 func TestUnmarshalDataRemainsValidAfterReset(t *testing.T) {
-	msg := pool.NewMessage(context.Background())
-	_, err := msg.UnmarshalWithDecoder(coder.DefaultCoder, marshalTestRequest(t, firstQuery, "first body"))
-	require.NoError(t, err)
-	retained := retainMessage(t, msg)
+	forEachCodec(t, func(t *testing.T, c testCodec) {
+		msg := pool.NewMessage(context.Background())
+		unmarshalTestRequest(t, c, msg, firstQuery, "first body")
+		retained := retainMessage(t, msg)
 
-	msg.Reset()
-	_, err = msg.UnmarshalWithDecoder(coder.DefaultCoder, marshalTestRequest(t, "other query", "other body"))
-	require.NoError(t, err)
-	retained.requireUnchanged(t, "first body")
-
-	// Detaching the buffers must not cost an allocation per Reset.
-	require.Zero(t, testing.AllocsPerRun(10, msg.Reset))
+		msg.Reset()
+		unmarshalTestRequest(t, c, msg, "other query", "other body")
+		retained.requireUnchanged(t, "first body")
+	})
 }
 
 func TestUnmarshalTwiceKeepsEarlierData(t *testing.T) {
-	msg := pool.NewMessage(context.Background())
-	_, err := msg.UnmarshalWithDecoder(coder.DefaultCoder, marshalTestRequest(t, firstQuery, "first body"))
-	require.NoError(t, err)
-	retained := retainMessage(t, msg)
+	forEachCodec(t, func(t *testing.T, c testCodec) {
+		msg := pool.NewMessage(context.Background())
+		unmarshalTestRequest(t, c, msg, firstQuery, "first body")
+		retained := retainMessage(t, msg)
 
-	_, err = msg.UnmarshalWithDecoder(coder.DefaultCoder, marshalTestRequest(t, "other query", "other body"))
-	require.NoError(t, err)
-	retained.requireUnchanged(t, "first body")
+		unmarshalTestRequest(t, c, msg, "other query", "other body")
+		retained.requireUnchanged(t, "first body")
+	})
+}
+
+func TestDecodeAndResetAllocations(t *testing.T) {
+	forEachCodec(t, func(t *testing.T, c testCodec) {
+		wire := marshalTestRequest(t, c, firstQuery, "first body")
+		msg := pool.NewMessage(context.Background())
+		allocs := testing.AllocsPerRun(100, func() {
+			if _, err := msg.UnmarshalWithDecoder(c.decoder, wire); err != nil {
+				panic(err)
+			}
+			msg.Reset()
+		})
+		// The copy of the data, the option table and the body reader: Reset
+		// itself allocates nothing.
+		require.InDelta(t, 3, allocs, 0)
+	})
 }
 
 func TestSetterOptionsRemainValidAfterReset(t *testing.T) {
@@ -170,28 +213,29 @@ func TestSetterOptionsRemainValidAfterReset(t *testing.T) {
 }
 
 func TestCopiedOptionsRemainValidAfterReset(t *testing.T) {
-	newSource := func(query, payload string) *pool.Message {
-		src := pool.NewMessage(context.Background())
-		_, err := src.UnmarshalWithDecoder(coder.DefaultCoder, marshalTestRequest(t, query, payload))
-		require.NoError(t, err)
-		return src
-	}
+	forEachCodec(t, func(t *testing.T, c testCodec) {
+		newSource := func(query, payload string) *pool.Message {
+			src := pool.NewMessage(context.Background())
+			unmarshalTestRequest(t, c, src, query, payload)
+			return src
+		}
 
-	// The reassembled block-wise message copies the options of the first block.
-	dst := pool.NewMessage(context.Background())
-	dst.ResetOptionsTo(newSource(firstQuery, "first body").Options())
-	retained := retainMessage(t, dst)
-	dst.Reset()
-	dst.ResetOptionsTo(newSource("other query", "other body").Options())
-	retained.requireUnchanged(t, "")
+		// The reassembled block-wise message copies the options of the first block.
+		dst := pool.NewMessage(context.Background())
+		dst.ResetOptionsTo(newSource(firstQuery, "first body").Options())
+		retained := retainMessage(t, dst)
+		dst.Reset()
+		dst.ResetOptionsTo(newSource("other query", "other body").Options())
+		retained.requireUnchanged(t, "")
 
-	// Q-Block stores and replays messages through Clone.
-	dst.Reset()
-	require.NoError(t, newSource(firstQuery, "first body").Clone(dst))
-	retained = retainMessage(t, dst)
-	dst.Reset()
-	require.NoError(t, newSource("other query", "other body").Clone(dst))
-	retained.requireUnchanged(t, "first body")
+		// Q-Block stores and replays messages through Clone.
+		dst.Reset()
+		require.NoError(t, newSource(firstQuery, "first body").Clone(dst))
+		retained = retainMessage(t, dst)
+		dst.Reset()
+		require.NoError(t, newSource("other query", "other body").Clone(dst))
+		retained.requireUnchanged(t, "first body")
+	})
 }
 
 func TestEmptyOptionValueIsNotNil(t *testing.T) {
@@ -209,27 +253,107 @@ func TestEmptyOptionValueIsNotNil(t *testing.T) {
 
 func TestSettersKeepValuesAcrossBufferGrowth(t *testing.T) {
 	msg := pool.NewMessage(context.Background())
-	values := make([]string, 0, 40)
-	for i := range 40 {
-		v := fmt.Sprintf("value-%02d", i)
-		require.NoError(t, msg.AddOptionString(message.URIQuery, v))
-		values = append(values, v)
+	for range 2 {
+		values := make([]string, 0, 40)
+		for i := range 40 {
+			v := fmt.Sprintf("value-%02d", i)
+			require.NoError(t, msg.AddOptionString(message.URIQuery, v))
+			values = append(values, v)
+		}
+		queries, err := msg.Queries()
+		require.NoError(t, err)
+		require.Equal(t, values, queries)
+		// The next message starts from the sizes of this one.
+		msg.Reset()
 	}
-	queries, err := msg.Queries()
-	require.NoError(t, err)
-	require.Equal(t, values, queries)
+}
+
+// requireValuesCapped checks that appending to any option value of opts
+// cannot write over the value that follows it.
+func requireValuesCapped(t *testing.T, opts message.Options) {
+	t.Helper()
+	require.NotEmpty(t, opts)
+	for _, opt := range opts {
+		require.Equal(t, len(opt.Value), cap(opt.Value), "option %v", opt.ID)
+	}
+}
+
+func TestRetainedValuesAreCapped(t *testing.T) {
+	forEachCodec(t, func(t *testing.T, c testCodec) {
+		msg := pool.NewMessage(context.Background())
+		_, err := msg.UnmarshalWithDecoder(c.decoder, marshalTestRequest(t, c, "a=1", "body"))
+		require.NoError(t, err)
+		require.NoError(t, msg.AddQuery("b=2"))
+		requireValuesCapped(t, msg.Options())
+	})
+
+	msg := pool.NewMessage(context.Background())
+	require.NoError(t, msg.SetPath("/a/b/c"))
+	require.NoError(t, msg.AddQuery("x=1"))
+	msg.AddOptionBytes(message.ETag, []byte("etag"))
+	msg.SetOptionBytes(message.IfMatch, []byte("match"))
+	msg.SetContentFormat(message.AppJSON)
+	requireValuesCapped(t, msg.Options())
+	dst := pool.NewMessage(context.Background())
+	dst.ResetOptionsTo(msg.Options())
+	requireValuesCapped(t, dst.Options())
 }
 
 func TestSetTokenKeepsDecodedData(t *testing.T) {
-	msg := pool.NewMessage(context.Background())
-	_, err := msg.UnmarshalWithDecoder(coder.DefaultCoder, marshalTestRequest(t, firstQuery, "first body"))
-	require.NoError(t, err)
-	retained := retainMessage(t, msg)
+	forEachCodec(t, func(t *testing.T, c testCodec) {
+		msg := pool.NewMessage(context.Background())
+		unmarshalTestRequest(t, c, msg, firstQuery, "first body")
+		retained := retainMessage(t, msg)
 
-	// A longer token must not be written over the decoded options and payload.
-	msg.SetToken(message.Token("01234567"))
-	require.Equal(t, message.Token("01234567"), msg.Token())
-	retained.requireUnchanged(t, "first body")
+		// A longer token must not be written over the decoded options and payload.
+		msg.SetToken(message.Token("01234567"))
+		require.Equal(t, message.Token("01234567"), msg.Token())
+		retained.requireUnchanged(t, "first body")
+	})
+}
+
+// TestPoolRetainedDataWhileReused reads data retained from a released message
+// while the pool reuses the message, so that the race detector reports any
+// write to it.
+func TestPoolRetainedDataWhileReused(t *testing.T) {
+	forEachCodec(t, func(t *testing.T, c testCodec) {
+		p := pool.New(1, 2048)
+		first := marshalTestRequest(t, c, firstQuery, "first body")
+		other := marshalTestRequest(t, c, "other query", "other body")
+
+		msg := p.AcquireMessage(context.Background())
+		_, err := msg.UnmarshalWithDecoder(c.decoder, first)
+		require.NoError(t, err)
+		retained := retainMessage(t, msg)
+		p.ReleaseMessage(msg)
+
+		done := make(chan struct{})
+		var wg sync.WaitGroup
+		var readErr error
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-done:
+					return
+				default:
+				}
+				if readErr = retained.check("first body"); readErr != nil {
+					return
+				}
+			}
+		}()
+		for range 1000 {
+			m := p.AcquireMessage(context.Background())
+			_, errU := m.UnmarshalWithDecoder(c.decoder, other)
+			require.NoError(t, errU)
+			p.ReleaseMessage(m)
+		}
+		close(done)
+		wg.Wait()
+		require.NoError(t, readErr)
+	})
 }
 
 func TestSetupRFC8132Requests(t *testing.T) {
@@ -956,11 +1080,18 @@ func TestMessageResetReleasesOptions(t *testing.T) {
 		require.Len(t, msg.Options(), numOptions)
 
 		msg.Reset()
-		// A message waiting in the pool must keep neither a large options array
-		// nor, through the elements of the array, the buffers of earlier messages.
-		opts := msg.Options()
-		require.Empty(t, opts)
-		require.Zero(t, cap(opts))
+		require.Empty(t, msg.Options())
+		// The decode table a message keeps in the pool must be neither large
+		// nor, through its elements, keep the buffers of earlier messages.
+		decodeOptions := pool.DecodeOptionsOf(msg)
+		if numOptions > 64 {
+			require.Nil(t, decodeOptions)
+			continue
+		}
+		require.LessOrEqual(t, cap(decodeOptions), 64)
+		for _, opt := range decodeOptions[:cap(decodeOptions)] {
+			require.Nil(t, opt.Value)
+		}
 	}
 }
 

@@ -224,7 +224,7 @@ func (c *Coder) DecodeHeader(data []byte, h *MessageHeader) (int, error) {
 		return -1, message.ErrShortRead
 	}
 	if tkl > 0 {
-		h.Token = data[:tkl]
+		h.Token = data[:tkl:tkl]
 	}
 	hdrOff += uint32(tkl)
 	h.Length = hdrOff
@@ -255,7 +255,7 @@ func (c *Coder) DecodeWithHeader(data []byte, header MessageHeader, m *message.M
 	processed += math.CastTo[uint32](proc)
 
 	if len(data) > 0 {
-		m.Payload = data
+		m.Payload = data[:len(data):len(data)]
 	}
 	processed += math.CastTo[uint32](len(data))
 	m.Code = header.Code

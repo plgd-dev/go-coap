@@ -37,8 +37,13 @@ type Message struct {
 	// written by the setters, and valueBufferSize the size it was allocated
 	// with. Reset drops it, like the option table and the decoded buffer, so a
 	// value retained from an earlier message is never overwritten.
-	valueBuffer        []byte
-	valueBufferSize    int
+	valueBuffer     []byte
+	valueBufferSize int
+	// valueBufferHint and optionsHint are the sizes of the last value buffer and
+	// option table of the previous message, kept by Reset so that the next one
+	// allocates them at once. They retain no data.
+	valueBufferHint    int
+	optionsHint        int
 	body               io.ReadSeeker
 	sequence           uint64
 	matchedByMessageID bool
@@ -58,8 +63,10 @@ const (
 	// more.
 	minValueBufferSize = 16
 	maxValueBufferSize = 256
-	// optionsCapacity is the initial size of the option table of the setters.
-	optionsCapacity = 4
+	// minOptionsCapacity and maxOptionsCapacity bound the initial size of the
+	// option table of the setters.
+	minOptionsCapacity = 4
+	maxOptionsCapacity = 16
 	// decodeOptionsCapacity is the initial size of decodeOptions, and
 	// maxDecodeOptionsCapacity the largest one Reset keeps.
 	decodeOptionsCapacity    = 16
@@ -71,8 +78,8 @@ const (
 // written through it, but a zero-length value taken from it is not nil.
 var emptyValueBuffer = []byte{}
 
-// NewMessage creates a message. The option table, the option value buffer and
-// the decode buffer are allocated on first use.
+// NewMessage creates a message. The option table, the option value buffer, the
+// decode buffer and the marshal buffer are allocated on first use.
 func NewMessage(ctx context.Context) *Message {
 	return &Message{
 		ctx: ctx,
@@ -80,7 +87,6 @@ func NewMessage(ctx context.Context) *Message {
 			MessageID: -1,
 			Type:      message.Unset,
 		},
-		bufferMarshal: make([]byte, 256),
 	}
 }
 
@@ -90,7 +96,7 @@ func NewMessage(ctx context.Context) *Message {
 // first value that needs bytes does.
 func (r *Message) prepareOptions() {
 	if r.msg.Options == nil {
-		r.msg.Options = make(message.Options, 0, optionsCapacity)
+		r.msg.Options = make(message.Options, 0, max(r.optionsHint, minOptionsCapacity))
 	}
 	if r.valueBuffer == nil {
 		r.valueBuffer = emptyValueBuffer
@@ -99,13 +105,17 @@ func (r *Message) prepareOptions() {
 
 // growValueBuffer makes room for n bytes of option values. It allocates a new
 // buffer instead of extending the current one, so option values already
-// handed out keep their bytes.
+// handed out keep their bytes. The first buffer of a message has the size of
+// the last one of the previous message; each next one doubles.
 func (r *Message) growValueBuffer(n int) {
 	if len(r.valueBuffer) >= n {
 		return
 	}
-	size := min(max(2*r.valueBufferSize, minValueBufferSize), maxValueBufferSize)
-	size = max(size, n)
+	size := 2 * r.valueBufferSize
+	if r.valueBufferSize == 0 {
+		size = r.valueBufferHint
+	}
+	size = max(min(max(size, minValueBufferSize), maxValueBufferSize), n)
 	r.valueBuffer = make([]byte, size)
 	r.valueBufferSize = size
 }
@@ -195,6 +205,12 @@ func (r *Message) Reset() {
 	// body reader of this message. Drop every buffer they refer to instead of
 	// reusing it, so they never see a later message's bytes; the next write or
 	// decode allocates new ones.
+	if r.valueBufferSize > 0 {
+		r.valueBufferHint = min(r.valueBufferSize, maxValueBufferSize)
+	}
+	if r.msg.Options != nil {
+		r.optionsHint = min(len(r.msg.Options), maxOptionsCapacity)
+	}
 	r.msg.Options = nil
 	r.msg.MessageID = -1
 	r.msg.Type = message.Unset
@@ -207,13 +223,12 @@ func (r *Message) Reset() {
 	r.matchedByMessageID = false
 	r.sequence = 0
 	if cap(r.bufferMarshal) > 1024 {
-		r.bufferMarshal = make([]byte, 256)
+		r.bufferMarshal = nil
 	}
 	r.bufferUnmarshal = nil
 	if cap(r.decodeOptions) > maxDecodeOptionsCapacity {
 		r.decodeOptions = nil
 	}
-	r.isModified = false
 }
 
 func (r *Message) Path() (string, error) {
@@ -273,7 +288,8 @@ func (r *Message) ResetOptionsTo(in message.Options) {
 // Options returns the options of the message. The returned slice and the option
 // values stay valid after the message is reset or released to the pool: neither
 // is written to again. A later change to the options of this same message, before
-// it is reset, may change them.
+// it is reset, may change them. Appending to an option value never changes the
+// bytes of another value.
 func (r *Message) Options() message.Options {
 	return r.msg.Options
 }
@@ -340,7 +356,8 @@ func (r *Message) SetETag(value []byte) error {
 	return nil
 }
 
-// ETag returns first ETag value
+// ETag returns first ETag value. The value stays valid after the message is
+// reset or released, as described for Options.
 func (r *Message) ETag() ([]byte, error) {
 	return r.GetOptionBytes(message.ETag)
 }
@@ -453,7 +470,7 @@ func (r *Message) AddOptionBytes(opt message.OptionID, value []byte) {
 	r.prepareOptions()
 	r.growValueBuffer(len(value))
 	n := copy(r.valueBuffer, value)
-	v := r.valueBuffer[:n]
+	v := r.valueBuffer[:n:n]
 	r.msg.Options = r.msg.Options.Add(message.Option{ID: opt, Value: v})
 	r.valueBuffer = r.valueBuffer[n:]
 	r.isModified = true
@@ -466,13 +483,15 @@ func (r *Message) SetOptionBytes(opt message.OptionID, value []byte) {
 	r.prepareOptions()
 	r.growValueBuffer(len(value))
 	n := copy(r.valueBuffer, value)
-	v := r.valueBuffer[:n]
+	v := r.valueBuffer[:n:n]
 	r.msg.Options = r.msg.Options.Set(message.Option{ID: opt, Value: v})
 	r.valueBuffer = r.valueBuffer[n:]
 	r.isModified = true
 }
 
-// GetOptionBytes gets bytes of the first option with given ID.
+// GetOptionBytes gets bytes of the first option with given ID. The returned
+// value stays valid after the message is reset or released, as described for
+// Options.
 func (r *Message) GetOptionBytes(id message.OptionID) ([]byte, error) {
 	return r.msg.Options.GetBytes(id)
 }
@@ -572,6 +591,10 @@ func (r *Message) SetBody(s io.ReadSeeker) {
 	r.isModified = true
 }
 
+// Body returns the body of the message. The reader of a decoded body reads a
+// copy of the received data that stays valid after the message is reset or
+// released. A reader set by SetBody is the caller's, and the message does not
+// change it beyond reading it when it is marshaled.
 func (r *Message) Body() io.ReadSeeker {
 	return r.body
 }
@@ -657,6 +680,9 @@ func (r *Message) toMessage() (message.Message, error) {
 	return m, nil
 }
 
+// MarshalWithEncoder encodes the message. The returned bytes are a buffer of
+// the message, valid only until the next MarshalWithEncoder or Reset of the
+// message: copy them to keep them longer.
 func (r *Message) MarshalWithEncoder(encoder Encoder) ([]byte, error) {
 	msg, err := r.toMessage()
 	if err != nil {
@@ -698,9 +724,10 @@ func (r *Message) decode(decoder Decoder) (int, error) {
 		}
 		decoded := r.msg.Options
 		// Hand out a table of the exact size, and clear the reused one so that
-		// it does not keep the decoded buffer alive.
+		// it does not keep the decoded buffer alive. A message that failed to
+		// decode keeps no options.
 		r.msg.Options = nil
-		if len(decoded) > 0 {
+		if err == nil && len(decoded) > 0 {
 			r.msg.Options = append(make(message.Options, 0, len(decoded)), decoded...)
 		}
 		clear(decoded)
