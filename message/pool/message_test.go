@@ -79,7 +79,7 @@ func TestUnmarshalDataRemainsValidAfterReset(t *testing.T) {
 	marshalRequest := func(query, payload string) []byte {
 		request := pool.NewMessage(context.Background())
 		request.SetCode(codes.POST)
-		request.AddQuery(query)
+		require.NoError(t, request.AddQuery(query))
 		request.SetBody(bytes.NewReader([]byte(payload)))
 		wire, err := request.MarshalWithEncoder(coder.DefaultCoder)
 		require.NoError(t, err)
