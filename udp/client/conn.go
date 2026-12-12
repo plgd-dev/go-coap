@@ -3355,7 +3355,10 @@ func (cc *Conn) process(cm *coapNet.ControlMessage, datagram []byte, nonBlocking
 	if rejected, rejectErr := cc.rejectInvalidMessage(req); rejected {
 		return rejectErr
 	}
-	if cc.dropForFullQueue(req, nonBlocking) {
+	// Decided before handleSpecialMessages removes the pending confirmable
+	// request that the response answers.
+	answersOwnRequest := cc.answersPendingConfirmable(req)
+	if !answersOwnRequest && cc.dropForFullQueue(req, nonBlocking) {
 		return ErrReceivedMessageQueueFull
 	}
 	if cc.processIncomingOSCOREMessage(req, datagram) {
@@ -3367,7 +3370,7 @@ func (cc *Conn) process(cm *coapNet.ControlMessage, datagram []byte, nonBlocking
 	if accepted, err := cc.monitorRequest(req); !accepted {
 		return err
 	}
-	return cc.enqueueIncomingRequest(req, nonBlocking)
+	return cc.enqueueIncomingRequest(req, nonBlocking, answersOwnRequest)
 }
 
 // monitorRequest runs the request monitor, if one is set, and reports whether
@@ -3404,7 +3407,8 @@ func (cc *Conn) monitorRequest(req *pool.Message) (bool, error) {
 // a Reset) is handled on the read path, by handleSpecialMessages or its
 // message ID handler, so it is never dropped here: otherwise a peer would get
 // no answer to its ping and its ACKs of our confirmable messages would be
-// lost.
+// lost. Nor is a piggybacked response to a confirmable request of ours (see
+// answersPendingConfirmable), which process does not pass here.
 func (cc *Conn) dropForFullQueue(req *pool.Message, nonBlocking bool) bool {
 	if !nonBlocking || req.Code() == codes.Empty || !cc.receivedMessageQueueFull() {
 		return false
@@ -3421,7 +3425,23 @@ func (cc *Conn) receivedMessageQueueFull() bool {
 	return cc.receivedMessageReader.QueueFull()
 }
 
-func (cc *Conn) enqueueIncomingRequest(req *pool.Message, nonBlocking bool) error {
+// answersPendingConfirmable reports whether req is a piggybacked response
+// (RFC 7252 §5.2.1) to a confirmable request this endpoint sent and still
+// waits for: an ACK with a response code, the message ID of that request and
+// its token. The peer does not retransmit an ACK, so the response must not be
+// dropped for a full received message queue: the peer may have changed state
+// and would then have to answer the retransmitted request from its
+// deduplication state (RFC 7252 §4.5), which it may not keep, or it may have
+// closed the session meanwhile, as a device does after a factory reset.
+func (cc *Conn) answersPendingConfirmable(req *pool.Message) bool {
+	if req.Type() != message.Acknowledgement || req.Code() == codes.Empty || isRequestClassCode(req.Code()) {
+		return false
+	}
+	elem, ok := cc.midHandlerContainer.Load(req.MessageID())
+	return ok && elem.carriesTokenOf(req)
+}
+
+func (cc *Conn) enqueueIncomingRequest(req *pool.Message, nonBlocking, answersOwnRequest bool) error {
 	if hasQBlock(req) {
 		cc.qBlockPeerProgress()
 	}
@@ -3456,7 +3476,7 @@ func (cc *Conn) enqueueIncomingRequest(req *pool.Message, nonBlocking bool) erro
 			return nil
 		}
 	}
-	return cc.pushReceivedMessage(req, nonBlocking)
+	return cc.pushReceivedMessage(req, nonBlocking, answersOwnRequest)
 }
 
 // admitDuplicate decides, when req is received, whether it is a duplicate
@@ -3482,15 +3502,23 @@ func (cc *Conn) admitDuplicate(req *pool.Message, pending bool) bool {
 }
 
 // pushReceivedMessage queues req for the handlers. Without blocking, it
-// returns ErrReceivedMessageQueueFull when the queue is full. A message that
-// is not queued is released and its pending record removed, so that its
-// retransmission is processed as new.
-func (cc *Conn) pushReceivedMessage(req *pool.Message, nonBlocking bool) error {
+// returns ErrReceivedMessageQueueFull when the queue is full, unless req
+// answers a confirmable request of this endpoint (see
+// answersPendingConfirmable): such a response is handled in a goroutine of its
+// own instead, so that the read path still does not wait for busy handlers.
+// Its message ID handler has already been removed, so this happens at most
+// once for each confirmable request sent. A message that is not queued is
+// released and its pending record removed, so that its retransmission is
+// processed as new.
+func (cc *Conn) pushReceivedMessage(req *pool.Message, nonBlocking, answersOwnRequest bool) error {
 	reqMessageID, sequence := req.MessageID(), req.Sequence()
 	var full bool
 	if nonBlocking {
 		var queued bool
 		if queued, full = cc.receivedMessageReader.TryPush(cc.Context(), req); queued {
+			return nil
+		}
+		if full && answersOwnRequest && cc.receivedMessageReader.GoHandler(func() { cc.ProcessReceivedMessage(req) }) {
 			return nil
 		}
 	} else if cc.receivedMessageReader.Push(cc.Context(), req) {
