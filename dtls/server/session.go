@@ -83,7 +83,7 @@ func newSession(
 		mtu:            mtu,
 		done:           make(chan struct{}),
 		writeTimeout:   writeTimeout,
-		unreachable:    newUnreachableReporter(),
+		unreachable:    queuefull.NewICMPErrorReporter(),
 		errors: func(error) {
 			// Reporting is optional: drop errors until SetErrors installs a handler.
 		},
@@ -280,17 +280,14 @@ func isDroppedRecordError(err error) bool {
 	return temporaryErr.Err.Error() == recordTooLargeMessage
 }
 
-// newUnreachableReporter returns the reporter of the recoverable network
-// errors of a session's reads (see isRecoverableNetworkError), rate-limited
-// like those of dropped datagrams: anyone who can send ICMP errors for the
-// path can make the session read them.
-func newUnreachableReporter() queuefull.Reporter {
-	return queuefull.Reporter{Summary: "ignoring recoverable datagram read errors", Counted: "received"}
-}
-
 // isRecoverableNetworkError reports whether a read, after the handshake, failed
 // because the system reported an ICMP/ICMPv6 error for an earlier datagram
-// (see coapNet.IsPeerUnreachableError) or a datagram over the socket buffer.
+// (see coapNet.IsPeerUnreachableError) or a message size error. On a connected
+// socket, Linux reports an ICMP "fragmentation needed" or "packet too big"
+// for an earlier datagram as EMSGSIZE, like the other ICMP errors; on Windows,
+// a datagram larger than the read buffer fails the read with WSAEMSGSIZE and
+// is dropped. The UDP session keeps going after a message size error too.
+//
 // Such an error says nothing about the datagrams that follow, and ICMP is not
 // authenticated (RFC 8085 §5.2; RFC 1122 §4.1.3.3 has UDP pass it to the
 // application, which decides). Like a lost datagram (RFC 7252 §4.2), it keeps
@@ -347,7 +344,7 @@ func (s *Session) Run(cc *client.Conn) (err error) {
 				continue
 			}
 			if s.Context().Err() == nil && isRecoverableNetworkError(err) {
-				s.unreachable.Report(s.errors, s.RemoteAddr(), fmt.Errorf("cannot read from connection: %w", err))
+				s.unreachable.Report(s.errors, s.RemoteAddr(), err)
 				continue
 			}
 			return fmt.Errorf("cannot read from connection: %w", err)

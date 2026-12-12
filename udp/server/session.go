@@ -81,6 +81,7 @@ func newSession(cfg sessionConfig) *Session {
 
 	doneCtx, doneCancel := context.WithCancel(cfg.doneCtx)
 	s := &Session{
+		unreachable:    queuefull.NewICMPErrorReporter(),
 		cancel:         cancel,
 		connection:     cfg.connection,
 		raddr:          cfg.raddr,
@@ -257,8 +258,6 @@ func (s *Session) rejectMalformedConfirmable(cm *coapNet.ControlMessage, malform
 }
 
 func (s *Session) Run(cc *client.Conn) (err error) {
-	s.unreachable.Summary = "ignoring ICMP errors"
-	s.unreachable.Counted = "received"
 	defer func() {
 		s.unreachable.Flush(s.errors)
 		err1 := s.Close()
@@ -285,7 +284,7 @@ func (s *Session) Run(cc *client.Conn) (err error) {
 				// 7252 §4.2), it leaves the session to retransmission and the
 				// inactivity monitor. Its reports are rate-limited, as anyone
 				// who can send ICMP errors for the path can make Run read them.
-				s.unreachable.Report(s.errors, s.raddr, fmt.Errorf("ignoring ICMP error: %w", err))
+				s.unreachable.Report(s.errors, s.raddr, err)
 				continue
 			}
 			return err

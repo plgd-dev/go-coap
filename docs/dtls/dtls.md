@@ -143,7 +143,9 @@ comparing errors directly.
 ICMP errors associated with earlier datagrams (port, host or network
 unreachable and similar) are not authenticated, so they do not by themselves
 close DTLS client sessions. Those received while reading are reported through
-the configured error callback, at most once a second with a count. A
+the configured error callback, at most once a second per session with a
+count (errors after a report are counted into the next one or into a final
+report when the session ends). A
 peer-unreachable error encountered during a datagram write is retried once: if
 the retry succeeds, the first error is not reported; if it fails, for example
 because there is no route to the peer, the write is handled as a lost datagram,

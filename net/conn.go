@@ -290,7 +290,13 @@ func (c *Conn) writeDatagramWithContext(ctx context.Context, data []byte, should
 		// A datagram write that fails with a pending ICMP error sends nothing,
 		// even when the DTLS layer reports the payload length as written, and
 		// consumes the error (Linux and the BSDs clear the pending socket
-		// error), so the retry sends the record once.
+		// error), so the retry sends the record once. started is always set
+		// here, as the transport write was called, so it does not tell
+		// whether anything was sent: pion/dtls writes the payload as one
+		// record in one datagram, and a datagram send that returns an error
+		// sends nothing. The retry encrypts the payload again with a new
+		// record sequence number, so the peer cannot take it for a replay
+		// (RFC 6347 §4.1.2.6).
 		if ctx.Err() != nil {
 			notSent = true
 			return transportErr

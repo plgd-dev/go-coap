@@ -15,6 +15,11 @@ const reportInterval = time.Second
 // dropped, so that a flood of dropped datagrams does not flood the error log.
 // It is not safe for concurrent use: a server calls it from its read loop only.
 //
+// The limit is per reporter: each session has its own, so many sessions can
+// each report once a second. Messages dropped after a report are counted, and
+// reported with the next one, a second or more later, or by Flush when the
+// session ends, which can be much later if no more messages are dropped.
+//
 // Summary and Counted, if set, replace "dropping incoming messages" at the
 // start of a report and "dropped" in its count, for a reporter of errors
 // other than dropped messages.
@@ -65,4 +70,11 @@ func (r *Reporter) report(errors func(error)) {
 	r.drops = 0
 	r.lastFrom = nil
 	r.lastErr = nil
+}
+
+// NewICMPErrorReporter returns the reporter of the ICMP/ICMPv6 errors that a
+// UDP or DTLS session reads for earlier datagrams and ignores: anyone who can
+// send ICMP errors for the path can make the session read them.
+func NewICMPErrorReporter() Reporter {
+	return Reporter{Summary: "ignoring ICMP errors for earlier datagrams", Counted: "received"}
 }
