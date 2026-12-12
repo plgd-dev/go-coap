@@ -39,6 +39,7 @@ func TestResponseCacheOnlyLooksUpPeerInitiatedMessages(t *testing.T) {
 		t.Run(typ.String(), func(t *testing.T) {
 			req.SetType(typ)
 			req.SetMessageID(42)
+			req.SetCode(codes.GET)
 			hit, err := cc.checkResponseCache(req, w)
 			require.False(t, hit)
 			if typ == message.Confirmable || typ == message.NonConfirmable {
@@ -1024,4 +1025,233 @@ func TestNonConfirmableDuplicateOfEmptyAcknowledgementSendsNothing(t *testing.T)
 	waitForNoPendingMessages(t, cc)
 	require.Zero(t, session.writtenCount(), "a NON duplicate of an empty ACK must not be answered")
 	require.Zero(t, handlerCalls.Load(), "the duplicate must not reach the handler")
+}
+
+// newCustomCacheConn returns a connection whose response cache is cache, set
+// with WithResponseMessageCache, so that it is not the default cache.
+func newCustomCacheConn(t *testing.T, cfg *Config, cache MessageCache) (*Conn, *recordingSession) {
+	t.Helper()
+	session := newRecordingSession()
+	t.Cleanup(func() { require.NoError(t, session.Close()) })
+	cc := NewConnWithOpts(session, cfg, WithResponseMessageCache(cache))
+	t.Cleanup(func() { require.NoError(t, cc.Close()) })
+	return cc, session
+}
+
+// A NON message that is not a request is looked up in a custom cache only to
+// tell whether it is a duplicate to ignore: a failed lookup is a miss, not an
+// error that closes the connection. A NON request is answered from the cache,
+// so a failed lookup for it is an error.
+func TestResponseCacheNonRequestLookupErrorIsMiss(t *testing.T) {
+	cacheErr := errors.New("cache read failed")
+	cfg := DefaultConfig
+	cc, _ := newCustomCacheConn(t, &cfg, failingResponseCache{MessageCache: newMessageCache(), err: cacheErr})
+	resp := pool.NewMessage(context.Background())
+	w := responsewriter.New(resp, cc)
+	for _, code := range []codes.Code{codes.GET, codes.IPATCH, codes.Code(8), codes.Code(31), codes.Empty, codes.Content, codes.NotFound} {
+		t.Run(code.String(), func(t *testing.T) {
+			req := pool.NewMessage(context.Background())
+			req.SetType(message.NonConfirmable)
+			req.SetMessageID(42)
+			req.SetCode(code)
+			hit, err := cc.checkResponseCache(req, w)
+			require.False(t, hit)
+			if codes.IsRequestClassCode(code) {
+				require.ErrorIs(t, err, cacheErr)
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+}
+
+// mapResponseCache is a custom response cache that keeps every response.
+type mapResponseCache struct {
+	evictingResponseCache
+}
+
+func newMapResponseCache() *mapResponseCache {
+	return &mapResponseCache{evictingResponseCache{responses: make(map[string][]byte)}}
+}
+
+func (c *mapResponseCache) Load(key string, msg *pool.Message) (bool, error) {
+	c.mu.Lock()
+	data, ok := c.responses[key]
+	c.mu.Unlock()
+	if !ok {
+		return false, nil
+	}
+	_, err := msg.UnmarshalWithDecoder(coder.DefaultCoder, data)
+	return err == nil, err
+}
+
+func marshalNonRequest(t *testing.T, typ message.Type, code codes.Code, mid int32) []byte {
+	t.Helper()
+	m := pool.NewMessage(context.Background())
+	m.SetType(typ)
+	m.SetCode(code)
+	m.SetMessageID(mid)
+	if code != codes.Empty {
+		m.SetToken(message.Token{0x0a})
+		m.SetBody(bytes.NewReader([]byte("stale")))
+	}
+	data, err := m.MarshalWithEncoder(coder.DefaultCoder)
+	require.NoError(t, err)
+	return data
+}
+
+// cachePiggybackedResponse caches a piggybacked 2.05 response with a token and
+// a payload to the peer's CON request mid.
+func cachePiggybackedResponse(t *testing.T, cc *Conn, mid int32) {
+	t.Helper()
+	resp := cc.AcquireMessage(context.Background())
+	defer cc.ReleaseMessage(resp)
+	resp.SetType(message.Acknowledgement)
+	resp.SetCode(codes.Content)
+	resp.SetMessageID(mid)
+	resp.SetToken(message.Token{0x0a})
+	resp.SetBody(bytes.NewReader([]byte("cached")))
+	require.NoError(t, cc.addResponseToCache(mid, resp))
+}
+
+// processAndWait processes datagram and waits until its processing returned.
+func processAndWait(t *testing.T, cc *Conn, completed <-chan struct{}, datagram []byte) {
+	t.Helper()
+	require.NoError(t, cc.Process(nil, datagram))
+	select {
+	case <-completed:
+	case <-time.After(time.Second):
+		require.FailNow(t, "message was not processed")
+	}
+	waitForNoPendingMessages(t, cc)
+}
+
+func requireEmptyAck(t *testing.T, msg *pool.Message, mid int32) {
+	t.Helper()
+	require.NotNil(t, msg)
+	require.Equal(t, message.Acknowledgement, msg.Type())
+	require.Equal(t, codes.Empty, msg.Code())
+	require.Equal(t, mid, msg.MessageID())
+	require.Empty(t, msg.Token())
+	require.Empty(t, msg.Options())
+	body, err := msg.ReadBody()
+	require.NoError(t, err)
+	require.Empty(t, body)
+}
+
+// A message that is not a request but reuses the Message ID of a request whose
+// response is cached, or was evicted from the cache, is a duplicate (RFC 7252
+// §4.5): it is not processed again, and it never gets the cached response,
+// which may be piggybacked only on the ACK of a CON request (RFC 7252
+// §5.2.1). A CON one gets an Empty ACK, a NON one nothing.
+func TestConnNonRequestDuplicateNotAnsweredWithCachedResponse(t *testing.T) {
+	const mid = int32(0x1000)
+	for _, tc := range []struct {
+		name  string
+		cache func() MessageCache
+		evict bool
+	}{
+		{name: "default-cache"},
+		{name: "default-cache-evicted", evict: true},
+		{name: "custom-cache", cache: func() MessageCache { return newMapResponseCache() }},
+	} {
+		for _, typ := range []message.Type{message.Confirmable, message.NonConfirmable} {
+			for _, code := range []codes.Code{codes.Content, codes.Changed, codes.NotFound, codes.Empty} {
+				if typ == message.Confirmable && code == codes.Empty {
+					continue // a CON Empty message is a ping
+				}
+				t.Run(tc.name+"/"+typ.String()+"/"+code.String(), func(t *testing.T) {
+					var handlerCalls atomic.Int32
+					completed := make(chan struct{}, 1)
+					cfg := DefaultConfig
+					cfg.Errors = func(error) {}
+					cfg.Handler = func(*responsewriter.ResponseWriter[*Conn], *pool.Message) {
+						handlerCalls.Add(1)
+					}
+					// A response matching no request reaches only this handler.
+					cfg.UnmatchedResponseHandler = func(*responsewriter.ResponseWriter[*Conn], *pool.Message) bool {
+						handlerCalls.Add(1)
+						return false
+					}
+					cfg.ProcessReceivedMessage = func(req *pool.Message, cc *Conn, handler config.HandlerFunc[*Conn]) {
+						cc.ProcessReceivedMessageWithHandler(req, handler)
+						completed <- struct{}{}
+					}
+					var opts []Option
+					if tc.cache != nil {
+						opts = append(opts, WithResponseMessageCache(tc.cache()))
+					}
+					if tc.evict {
+						cfg.ResponseMessageCacheMaxEntries = 1
+					}
+					session := newRecordingSession()
+					defer func() { require.NoError(t, session.Close()) }()
+					cc := NewConnWithOpts(session, &cfg, opts...)
+					defer func() { require.NoError(t, cc.Close()) }()
+
+					cachePiggybackedResponse(t, cc, mid)
+					if tc.evict {
+						cachePiggybackedResponse(t, cc, mid+1)
+						require.Equal(t, responseEvicted, cc.responseStateOf(mid, time.Now()))
+					}
+
+					processAndWait(t, cc, completed, marshalNonRequest(t, typ, code, mid))
+					require.Zero(t, handlerCalls.Load(), "the duplicate reached the handler")
+					if typ == message.NonConfirmable {
+						require.Zero(t, session.writtenCount(), "a NON duplicate was answered")
+						return
+					}
+					require.Equal(t, 1, session.writtenCount())
+					requireEmptyAck(t, session.lastWritten(), mid)
+				})
+			}
+		}
+	}
+}
+
+// A custom cache that no longer holds the response to a request tells nothing
+// about it, so a message that is not a request but reuses its Message ID is
+// processed as a new message, as documented on WithResponseMessageCache.
+func TestConnNonRequestProcessedWhenCustomCacheDroppedResponse(t *testing.T) {
+	const mid = int32(0x1000)
+	for _, tc := range []struct {
+		typ  message.Type
+		code codes.Code
+	}{
+		{message.NonConfirmable, codes.Content},
+		{message.NonConfirmable, codes.Empty},
+		{message.Confirmable, codes.Content},
+		// A CON Empty message is a ping: it gets a Reset in
+		// handleSpecialMessages before any cache lookup, so it is not listed.
+	} {
+		t.Run(tc.typ.String()+"/"+tc.code.String(), func(t *testing.T) {
+			var handlerCalls atomic.Int32
+			completed := make(chan struct{}, 1)
+			cfg := DefaultConfig
+			cfg.Errors = func(error) {}
+			cfg.Handler = func(*responsewriter.ResponseWriter[*Conn], *pool.Message) {
+				handlerCalls.Add(1)
+			}
+			cfg.UnmatchedResponseHandler = func(*responsewriter.ResponseWriter[*Conn], *pool.Message) bool {
+				handlerCalls.Add(1)
+				return false
+			}
+			cfg.ProcessReceivedMessage = func(req *pool.Message, cc *Conn, handler config.HandlerFunc[*Conn]) {
+				cc.ProcessReceivedMessageWithHandler(req, handler)
+				completed <- struct{}{}
+			}
+			cc, session := newCustomCacheConn(t, &cfg, discardingResponseCache{})
+			cachePiggybackedResponse(t, cc, mid) // dropped by the cache
+
+			processAndWait(t, cc, completed, marshalNonRequest(t, tc.typ, tc.code, mid))
+			require.Equal(t, int32(1), handlerCalls.Load(), "the message was not processed")
+			if tc.typ == message.NonConfirmable {
+				require.Zero(t, session.writtenCount())
+				return
+			}
+			// An unmatched CON response is rejected, not acknowledged.
+			require.Equal(t, 1, session.writtenCount())
+			require.Equal(t, message.Reset, session.lastWritten().Type())
+		})
+	}
 }

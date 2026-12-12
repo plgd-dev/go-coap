@@ -17,6 +17,7 @@ import (
 	"github.com/plgd-dev/go-coap/v3/net/observation"
 	"github.com/plgd-dev/go-coap/v3/net/oscore"
 	"github.com/plgd-dev/go-coap/v3/net/responsewriter"
+	"github.com/plgd-dev/go-coap/v3/options/config"
 	"github.com/plgd-dev/go-coap/v3/pkg/sync/atomic"
 	"github.com/plgd-dev/go-coap/v3/udp/coder"
 	"github.com/stretchr/testify/require"
@@ -3244,4 +3245,156 @@ func testDuplicateOSCOREResponseAcknowledgedAfterEviction(t *testing.T, order os
 	require.True(t, controlMessage.Src.Equal(localAddress))
 	require.Zero(t, controlMessage.IfIndex, "routing picks the interface of a reply to a routable peer")
 	require.NoError(t, cc.Close())
+}
+
+// A protected CON response that reuses the Message ID of a peer's request whose
+// response is cached, or was evicted from the cache, is a duplicate of that
+// request: its first copy and its retransmission both get an Empty ACK, never
+// the cached response (RFC 7252 §4.5, §5.2.1).
+func TestOSCOREConfirmableResponseReusingRequestMessageIDIsAcknowledged(t *testing.T) {
+	for _, variant := range []reusedMIDCache{
+		reusedMIDCached, reusedMIDEvicted, reusedMIDCustomCache, reusedMIDNone,
+		reusedMIDExpiredAfterFirst, reusedMIDEvictedExpiredAfterFirst, reusedMIDDroppedAfterFirst,
+	} {
+		t.Run(string(variant), func(t *testing.T) {
+			testOSCOREConfirmableResponseReusingRequestMessageID(t, variant)
+		})
+	}
+}
+
+// reusedMIDCache is how the response to the request whose Message ID is reused
+// is kept.
+type reusedMIDCache string
+
+const (
+	reusedMIDCached      reusedMIDCache = "cached"
+	reusedMIDEvicted     reusedMIDCache = "evicted"
+	reusedMIDCustomCache reusedMIDCache = "custom"
+	// reusedMIDNone: no request used the Message ID, so the response is not a
+	// duplicate and is processed.
+	reusedMIDNone reusedMIDCache = "none"
+	// reusedMIDExpiredAfterFirst: the cached response expires after the first
+	// copy got its Empty ACK.
+	reusedMIDExpiredAfterFirst reusedMIDCache = "expired-after-first"
+	// reusedMIDEvictedExpiredAfterFirst: the cached response was evicted, and
+	// the record of its eviction expires after the first copy got its Empty
+	// ACK.
+	reusedMIDEvictedExpiredAfterFirst reusedMIDCache = "evicted-expired-after-first"
+	// reusedMIDDroppedAfterFirst: a custom cache drops the response once the
+	// first copy has looked it up.
+	reusedMIDDroppedAfterFirst reusedMIDCache = "dropped-after-first"
+)
+
+func testOSCOREConfirmableResponseReusingRequestMessageID(t *testing.T, variant reusedMIDCache) {
+	const mid = 1234
+	masterSecret := []byte("duplicate OSCORE response test secret")
+	clientContext, err := oscore.NewContext(oscore.ContextConfig{
+		UnsafeVolatileSenderSequence: true,
+		AcceptReplayStateLoss:        true,
+		MasterSecret:                 masterSecret,
+		SenderID:                     []byte("client"),
+		RecipientID:                  []byte("server"),
+	})
+	require.NoError(t, err)
+	serverContext, err := oscore.NewContext(oscore.ContextConfig{
+		UnsafeVolatileSenderSequence: true,
+		AcceptReplayStateLoss:        true,
+		MasterSecret:                 masterSecret,
+		SenderID:                     []byte("server"),
+		RecipientID:                  []byte("client"),
+	})
+	require.NoError(t, err)
+	processor, err := oscore.NewProcessor(oscore.ProcessorConfig{Contexts: []*oscore.Context{clientContext}})
+	require.NoError(t, err)
+	observeOptions, _, err := (message.Options{}).SetObserve(nil, 0)
+	require.NoError(t, err)
+	outerRequest, exchange, err := clientContext.ProtectRequest(message.Message{
+		Code:      codes.GET,
+		Token:     message.Token{1},
+		Options:   observeOptions,
+		Type:      message.Confirmable,
+		MessageID: 1,
+	})
+	require.NoError(t, err)
+	_, serverExchange, err := serverContext.UnprotectRequest(outerRequest)
+	require.NoError(t, err)
+	notificationOptions, _, err := (message.Options{}).SetObserve(make([]byte, 4), 1)
+	require.NoError(t, err)
+	notification, err := serverContext.ProtectResponseWithPartialIV(message.Message{
+		Code:      codes.Content,
+		Token:     outerRequest.Token,
+		Options:   notificationOptions,
+		Type:      message.Confirmable,
+		MessageID: mid,
+	}, serverExchange)
+	require.NoError(t, err)
+	wireMessage := pool.NewMessage(context.Background())
+	wireMessage.SetMessage(notification)
+	datagram, err := wireMessage.MarshalWithEncoder(coder.DefaultCoder)
+	require.NoError(t, err)
+
+	session := newRecordingSession()
+	defer session.Close()
+	completed := make(chan struct{}, 1)
+	cfg := DefaultConfig
+	cfg.OSCORE = processor
+	cfg.Errors = func(error) {}
+	cfg.ProcessReceivedMessage = func(req *pool.Message, cc *Conn, handler config.HandlerFunc[*Conn]) {
+		cc.ProcessReceivedMessageWithHandler(req, handler)
+		completed <- struct{}{}
+	}
+	var opts []Option
+	switch variant {
+	case reusedMIDEvicted, reusedMIDEvictedExpiredAfterFirst:
+		cfg.ResponseMessageCacheMaxEntries = 1
+	case reusedMIDCustomCache:
+		opts = append(opts, WithResponseMessageCache(newMapResponseCache()))
+	case reusedMIDDroppedAfterFirst:
+		opts = append(opts, WithResponseMessageCache(&evictingResponseCache{responses: make(map[string][]byte)}))
+	}
+	cc := NewConnWithOpts(session, &cfg, opts...)
+	defer func() { require.NoError(t, cc.Close()) }()
+	cc.oscoreExchanges[string(outerRequest.Token)] = udpOSCOREExchange{
+		context:  clientContext,
+		exchange: exchange,
+		observe:  true,
+	}
+	if variant == reusedMIDNone {
+		// The response matches no observation, so it is processed and rejected.
+		processAndWait(t, cc, completed, datagram)
+		require.Equal(t, 1, session.writtenCount())
+		require.Equal(t, message.Reset, session.lastWritten().Type())
+		// Nothing tells that the first copy was acknowledged, so its
+		// retransmission is not.
+		require.NoError(t, cc.Process(nil, datagram))
+		require.Equal(t, 1, session.writtenCount())
+		return
+	}
+	// The peer's request mid was answered with a piggybacked response.
+	cachePiggybackedResponse(t, cc, mid)
+	if variant == reusedMIDEvicted || variant == reusedMIDEvictedExpiredAfterFirst {
+		cachePiggybackedResponse(t, cc, mid+1)
+		require.Equal(t, responseEvicted, cc.responseStateOf(mid, time.Now()))
+	}
+
+	// The first copy is a duplicate of the request.
+	processAndWait(t, cc, completed, datagram)
+	require.Equal(t, 1, session.writtenCount())
+	requireEmptyAck(t, session.lastWritten(), mid)
+
+	switch variant {
+	case reusedMIDExpiredAfterFirst, reusedMIDEvictedExpiredAfterFirst:
+		cc.responseMsgCache.CheckExpirations(time.Now().Add(ExchangeLifetime + time.Second))
+		require.Equal(t, responseUnknown, cc.responseStateOf(mid, time.Now()))
+		fallthrough
+	case reusedMIDDroppedAfterFirst:
+		hit, errL := cc.getResponseFromCache(mid, pool.NewMessage(context.Background()))
+		require.NoError(t, errL)
+		require.False(t, hit, "the cached response is still held")
+	}
+
+	// Its retransmission, after the first Empty ACK was lost.
+	require.NoError(t, cc.Process(nil, datagram))
+	require.Equal(t, 2, session.writtenCount())
+	requireEmptyAck(t, session.lastWritten(), mid)
 }
