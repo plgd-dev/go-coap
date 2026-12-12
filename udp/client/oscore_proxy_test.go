@@ -15,7 +15,7 @@ func TestOSCOREProxyAllowsOSCOREOptionToReachHandler(t *testing.T) {
 	})
 	conn := &Conn{oscoreProxy: true}
 
-	handled, err := conn.processUnknownCriticalOptions(request)
+	handled, err := conn.processUnknownCriticalOptions(request, 0)
 	if err != nil {
 		t.Fatal(err)
 	}

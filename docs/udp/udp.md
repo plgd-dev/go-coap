@@ -251,6 +251,12 @@ them through a gateway on that interface, from the link-local address, which
 RFC 3927, Section 2.6.2 does not allow. Reach routable peers through a routable
 address of the server.
 
+## Unknown critical options
+
+The 4.02 Bad Option diagnostic for a Confirmable UDP/DTLS request is limited so
+the reply is no larger than the triggering datagram. The diagnostic option list
+may therefore be truncated (marked with `,...`) or omitted.
+
 ## Write deadlines and session closure
 
 Server writes use a five-second timeout by default, configurable with

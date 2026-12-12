@@ -176,35 +176,35 @@ func seekBufferToNextMessage(buffer *bytes.Buffer, msgSize int) *bytes.Buffer {
 	return buffer
 }
 
-func (s *Session) decodeMessageFromBuffer(buffer *bytes.Buffer) (*pool.Message, bool, error) {
+func (s *Session) decodeMessageFromBuffer(buffer *bytes.Buffer) (*pool.Message, int, bool, error) {
 	var header coder.MessageHeader
 	_, err := coder.DefaultCoder.DecodeHeader(buffer.Bytes(), &header)
 	if errors.Is(err, message.ErrShortRead) {
-		return nil, false, nil
+		return nil, 0, false, nil
 	}
 	if err != nil {
-		return nil, false, fmt.Errorf("cannot decode header: %w", err)
+		return nil, 0, false, fmt.Errorf("cannot decode header: %w", err)
 	}
 	if header.MessageLength > s.maxMessageSize {
-		return nil, false, fmt.Errorf("max message size(%v) was exceeded %v", s.maxMessageSize, header.MessageLength)
+		return nil, 0, false, fmt.Errorf("max message size(%v) was exceeded %v", s.maxMessageSize, header.MessageLength)
 	}
 	if math.CastTo[uint32](buffer.Len()) < header.MessageLength {
-		return nil, false, nil
+		return nil, 0, false, nil
 	}
 
 	req := s.messagePool.AcquireMessage(s.Context())
 	read, err := req.UnmarshalWithDecoder(coder.DefaultCoder, buffer.Bytes()[:header.MessageLength])
 	if err != nil {
 		s.messagePool.ReleaseMessage(req)
-		return nil, false, fmt.Errorf("cannot unmarshal with header: %w", err)
+		return nil, 0, false, fmt.Errorf("cannot unmarshal with header: %w", err)
 	}
 
 	seekBufferToNextMessage(buffer, read)
 	req.SetSequence(s.Sequence())
-	return req, true, nil
+	return req, read, true, nil
 }
 
-func (s *Session) shouldDropRequest(req *pool.Message) (bool, error) {
+func (s *Session) shouldDropRequest(req *pool.Message, requestSize int) (bool, error) {
 	if req.Code() < codes.GET || req.Code() >= 32 {
 		return false, nil
 	}
@@ -212,13 +212,13 @@ func (s *Session) shouldDropRequest(req *pool.Message) (bool, error) {
 	if len(unknownCriticalOpts) == 0 {
 		return false, nil
 	}
-	if err := s.respondUnknownCriticalOptions(req, unknownCriticalOpts); err != nil {
+	if err := s.respondUnknownCriticalOptions(req, unknownCriticalOpts, requestSize); err != nil {
 		return false, err
 	}
 	return true, nil
 }
 
-func (s *Session) handleReceivedRequest(cc *Conn, req *pool.Message) (bool, error) {
+func (s *Session) handleReceivedRequest(cc *Conn, req *pool.Message, requestSize int) (bool, error) {
 	if req.Code() >= codes.GET && req.Code() <= codes.IPATCH {
 		if err := cc.unprotectIncomingRequest(req); err != nil {
 			if responseErr := cc.respondToOSCOREProcessingError(req, err); responseErr != nil {
@@ -228,7 +228,7 @@ func (s *Session) handleReceivedRequest(cc *Conn, req *pool.Message) (bool, erro
 			return true, nil
 		}
 	}
-	drop, err := s.shouldDropRequest(req)
+	drop, err := s.shouldDropRequest(req, requestSize)
 	if err != nil {
 		return false, err
 	}
@@ -251,7 +251,7 @@ func (s *Session) handleReceivedRequest(cc *Conn, req *pool.Message) (bool, erro
 
 func (s *Session) processBuffer(buffer *bytes.Buffer, cc *Conn) error {
 	for buffer.Len() > 0 {
-		req, ready, err := s.decodeMessageFromBuffer(buffer)
+		req, requestSize, ready, err := s.decodeMessageFromBuffer(buffer)
 		if err != nil {
 			return err
 		}
@@ -259,7 +259,7 @@ func (s *Session) processBuffer(buffer *bytes.Buffer, cc *Conn) error {
 			return nil
 		}
 
-		drop, err := s.handleReceivedRequest(cc, req)
+		drop, err := s.handleReceivedRequest(cc, req, requestSize)
 		if err != nil {
 			s.messagePool.ReleaseMessage(req)
 			return err
@@ -271,14 +271,41 @@ func (s *Session) processBuffer(buffer *bytes.Buffer, cc *Conn) error {
 	return nil
 }
 
-func (s *Session) respondUnknownCriticalOptions(req *pool.Message, unknownCriticalOpts []message.OptionID) error {
+// maxBadOptionDiagnosticSize returns the largest diagnostic payload that keeps
+// a 4.02 Bad Option reply no larger than its requestSize-byte request.
+func maxBadOptionDiagnosticSize(requestSize, tokenLen int) int {
+	// Len/TKL byte + Code + Token, then Content-Format option and payload marker.
+	const contentFormatAndMarkerLen = 2
+	fixed := 2 + tokenLen + contentFormatAndMarkerLen
+	for _, extLen := range []struct {
+		size  int
+		limit int
+	}{
+		{0, coder.MessageLength13Base},
+		{1, coder.MessageLength14Base},
+		{2, coder.MessageLength15Base},
+	} {
+		diagnosticSize := requestSize - fixed - extLen.size
+		if diagnosticSize+contentFormatAndMarkerLen < extLen.limit {
+			return diagnosticSize
+		}
+	}
+	return requestSize - fixed - 4
+}
+
+func (s *Session) respondUnknownCriticalOptions(req *pool.Message, unknownCriticalOpts []message.OptionID, requestSize int) error {
 	resp := s.messagePool.AcquireMessage(req.Context())
 	defer s.messagePool.ReleaseMessage(resp)
 
 	resp.SetCode(codes.BadOption)
 	resp.SetToken(req.Token())
-	resp.SetContentFormat(message.TextPlain)
-	resp.SetBody(bytes.NewReader([]byte(netClient.FormatUnknownCriticalOptionsDiagnostic(unknownCriticalOpts))))
+	// Keep the reply within the size of the triggering request so a request
+	// full of unknown critical options cannot produce a larger reply.
+	maxDiagnosticSize := maxBadOptionDiagnosticSize(requestSize, len(req.Token()))
+	if diagnostic := netClient.FormatBoundedUnknownCriticalOptionsDiagnostic(unknownCriticalOpts, maxDiagnosticSize); len(diagnostic) > 0 {
+		resp.SetContentFormat(message.TextPlain)
+		resp.SetBody(bytes.NewReader(diagnostic))
+	}
 
 	if err := s.WriteMessage(resp); err != nil {
 		return fmt.Errorf("cannot write bad option response: %w", err)
