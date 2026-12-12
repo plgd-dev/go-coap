@@ -3,6 +3,7 @@ package client
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
 	"time"
 
@@ -30,17 +31,50 @@ func newQRouteContextConn(t *testing.T) *Conn {
 	return cc
 }
 
+// expiringContext is a context whose deadline the test expires explicitly, so
+// the work before the expiry does not race a wall-clock timer.
+type expiringContext struct {
+	context.Context
+	done chan struct{}
+	mu   sync.Mutex
+	err  error
+}
+
+func newExpiringContext() *expiringContext {
+	return &expiringContext{Context: context.Background(), done: make(chan struct{})}
+}
+
+func (c *expiringContext) Done() <-chan struct{} { return c.done }
+
+func (c *expiringContext) Err() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.err
+}
+
+func (c *expiringContext) expire() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.err == nil {
+		c.err = context.DeadlineExceeded
+		close(c.done)
+	}
+}
+
 func TestQBlockExchangeCancellationReleasesRoutes(t *testing.T) {
 	for _, deadline := range []bool{false, true} {
 		t.Run(map[bool]string{false: "cancel", true: "deadline"}[deadline], func(t *testing.T) {
 			before := qBlockRetainedTokens.Load()
 			cc := newQRouteContextConn(t)
-			ctx, cancel := context.WithCancel(context.Background())
+			var ctx context.Context
+			var cancel func()
 			wantErr := context.Canceled
 			if deadline {
-				cancel()
-				ctx, cancel = context.WithTimeout(context.Background(), 250*time.Millisecond)
+				expiring := newExpiringContext()
+				ctx, cancel = expiring, expiring.expire
 				wantErr = context.DeadlineExceeded
+			} else {
+				ctx, cancel = context.WithCancel(context.Background())
 			}
 			defer cancel()
 			exchange, err := cc.OpenQBlockExchange(ctx, []byte("context"))
@@ -53,9 +87,7 @@ func TestQBlockExchangeCancellationReleasesRoutes(t *testing.T) {
 			queued.SetToken([]byte("context"))
 			require.True(t, cc.routeQBlockResponse(queued))
 			cc.ReleaseMessage(queued)
-			if !deadline {
-				cancel()
-			}
+			cancel()
 			<-ctx.Done()
 			_, err = exchange.NewToken()
 			require.ErrorIs(t, err, context.Canceled)
