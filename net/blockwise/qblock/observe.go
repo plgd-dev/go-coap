@@ -39,21 +39,16 @@ func (b *Engine[C]) CancelQBlockObservation(token message.Token, remote net.Addr
 	b.q2SendMu.Unlock()
 }
 
-// cancelQNotificationObservation removes the observation whose notification a
-// CON payload of transfer carried after that payload was not acknowledged:
-// the server removes the client from the observers (RFC 7641 Section 4.5), so
-// the next notification for it fails. A newer registration with the same
-// token is left alone.
-func (b *Engine[C]) cancelQNotificationObservation(transfer *q2SendTransfer) {
+// cancelQNotificationObservationLocked removes the observation whose
+// notification a CON payload of transfer carried after that payload was not
+// acknowledged: the server removes the client from the observers (RFC 7641
+// Section 4.5), so the next notification for it fails. A newer registration
+// with the same token is left alone. q2SendMu must be held.
+func (b *Engine[C]) cancelQNotificationObservationLocked(transfer *q2SendTransfer) {
 	observation := transfer.observation
-	if observation == nil {
-		return
-	}
-	b.q2SendMu.Lock()
-	if b.qObservations[observation.registrationKey] == observation {
+	if observation != nil && b.qObservations[observation.registrationKey] == observation {
 		b.cancelQObservationLocked(observation)
 	}
-	b.q2SendMu.Unlock()
 }
 
 // cancelQObservationLocked drops the registered observation and its partial
@@ -249,8 +244,8 @@ func (b *Engine[C]) q2NotificationSupersededError(transfer *q2SendTransfer, err 
 // held until then. A payload that was not acknowledged also removes the
 // observer (RFC 7641 Section 4.5).
 func (b *Engine[C]) endQ2FirstNotificationSend(key string, transfer *q2SendTransfer, mode message.Type, sendErr error) {
-	if mode == message.Confirmable && b.endQ2AsyncSend(key, transfer, sendErr) {
-		b.cancelQNotificationObservation(transfer)
+	if mode == message.Confirmable {
+		b.endQ2AsyncSend(key, transfer, sendErr, true)
 	}
 }
 

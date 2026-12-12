@@ -582,7 +582,7 @@ func TestQBlockConfirmableWakeSchedulesUnderLockAndSkipsFailures(t *testing.T) {
 		}
 		return nil
 	}
-	engine.endQ2AsyncSend(key, transfer, nil)
+	engine.endQ2AsyncSend(key, transfer, nil, false)
 	cc.scheduleHook = nil
 	require.Len(t, cc.jobs, 1, "the job after the failed ones is woken")
 	for jobKey := range cc.jobs {
@@ -762,11 +762,11 @@ func TestQBlockConfirmableReleaseWakesRecoveryFirst(t *testing.T) {
 	recoveryJob := runAsyncTestRecovery(t, cc, engine, key, message.Token("recovery"))
 	requireAsyncWaiters(t, engine, transfer, bodyJob, recoveryJob)
 
-	engine.endQ2AsyncSend(key, transfer, nil)
+	engine.endQ2AsyncSend(key, transfer, nil, false)
 	require.Len(t, cc.jobs, 1, "one job is woken for the single send slot")
 	require.Contains(t, cc.jobs, recoveryJob, "recovery answers a waiting client before the body goes on")
 	requireAsyncWaiters(t, engine, transfer, bodyJob)
-	engine.endQ2AsyncSend(key, transfer, nil)
+	engine.endQ2AsyncSend(key, transfer, nil, false)
 	require.Contains(t, cc.jobs, bodyJob)
 	requireAsyncWaiters(t, engine, transfer)
 }
@@ -902,7 +902,7 @@ func TestQBlock2RetirementCancelsScheduledRecoveryJobs(t *testing.T) {
 			key, transfer, _ := startAsyncTestTransfer(t, cc, engine, "body")
 			// A woken waiter and a recovery job scheduled for later.
 			woken := runAsyncTestRecovery(t, cc, engine, key, message.Token("woken"))
-			engine.endQ2AsyncSend(key, transfer, nil)
+			engine.endQ2AsyncSend(key, transfer, nil, false)
 			require.Contains(t, cc.jobs, woken)
 			later := &q2SetJob[*asyncTestTransport]{
 				transport: cc, key: key, token: message.Token("later"), szx: SZX16,
@@ -951,7 +951,7 @@ func TestQBlock2RecoveryJobIsForgottenWhenSchedulingFails(t *testing.T) {
 		require.ErrorIs(t, engine.scheduleQ2Set(context.Background(), recovery, time.Now()), scheduleErr)
 	}
 	// Parked recovery jobs woken while the scheduler is full.
-	engine.endQ2AsyncSend(key, transfer, nil)
+	engine.endQ2AsyncSend(key, transfer, nil, false)
 	require.Len(t, reported, 1)
 	requireAsyncWaiters(t, engine, transfer)
 
@@ -1036,4 +1036,35 @@ func TestQBlockConfirmableNotificationBodyFailureCancelsObservation(t *testing.T
 	require.True(t, handled)
 	require.ErrorIs(t, err, context.Canceled, "the next notification for the removed observer fails")
 	require.Len(t, cc.sent, 2)
+}
+
+// A CON payload of a notification that times out after the client registered
+// again with the same token leaves the newer registration in place.
+func TestQBlockConfirmableNotificationBodyFailureKeepsNewerRegistration(t *testing.T) {
+	sendErr := errors.New("ACK timeout")
+	var reported []error
+	cc, engine, request := newNotificationTestEngine(t, func(err error) { reported = append(reported, err) })
+	registrationKey := qObservationKey(request.Token(), nil)
+
+	handled, err := engine.WriteNotification(newTestNotification(request, 1), nil)
+	require.True(t, handled)
+	require.NoError(t, err)
+	for jobKey := range cc.jobs {
+		runAsyncTestJob(t, cc.asyncTestTransport, jobKey)
+	}
+	require.Len(t, cc.sent, 2, "the body goes on with a CON payload")
+	require.NotNil(t, cc.done)
+	old := engine.qObservations[registrationKey]
+
+	require.NoError(t, engine.registerQObservation(request, nil, SZX16))
+	newer := engine.qObservations[registrationKey]
+	require.NotSame(t, old, newer)
+
+	cc.done(sendErr)
+	require.Empty(t, reported, "the payload of a dropped body ends nothing")
+	require.Same(t, newer, engine.qObservations[registrationKey], "the newer registration stays")
+
+	handled, err = engine.WriteNotification(newTestNotification(request, 2), nil)
+	require.True(t, handled)
+	require.NoError(t, err, "notifications for the newer registration go on")
 }

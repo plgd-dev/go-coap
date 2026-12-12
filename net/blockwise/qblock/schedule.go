@@ -226,7 +226,10 @@ func isQ2SendFailure(err error) bool {
 // cancels the exchange (RFC 7252 Section 4.2). Otherwise the next parked job is
 // woken. It is scheduled with q2SendMu held, so that removeQ2SenderLocked
 // cannot run between the check that the transfer is current and the insert.
-func (b *Engine[C]) endQ2AsyncSend(key string, transfer *q2SendTransfer, sendErr error) bool {
+// When the failed payload was a notification, the observer is removed in the
+// same critical section (RFC 7641 Section 4.5), so no later notification for
+// it can be accepted in between.
+func (b *Engine[C]) endQ2AsyncSend(key string, transfer *q2SendTransfer, sendErr error, notification bool) bool {
 	var scheduleErr error
 	ended := false
 	b.q2SendMu.Lock()
@@ -234,6 +237,9 @@ func (b *Engine[C]) endQ2AsyncSend(key string, transfer *q2SendTransfer, sendErr
 	case b.q2Senders[key] != transfer:
 	case isQ2SendFailure(sendErr):
 		b.removeQ2SenderLocked(key)
+		if notification {
+			b.cancelQNotificationObservationLocked(transfer)
+		}
 		ended = true
 	default:
 		transfer.asyncSendPending = false
@@ -283,7 +289,7 @@ func (s *q2SetJob[C]) sendAsync(ctx context.Context, transport AsyncSender) erro
 	}
 	var releaseOnce sync.Once
 	release := func(sendErr error) (ended bool) {
-		releaseOnce.Do(func() { ended = s.b.endQ2AsyncSend(s.key, s.generation, sendErr) })
+		releaseOnce.Do(func() { ended = s.b.endQ2AsyncSend(s.key, s.generation, sendErr, !s.recovery) })
 		return ended
 	}
 	response, err := s.response(ctx, s.nums[0])
@@ -310,10 +316,6 @@ func (s *q2SetJob[C]) sendAsync(ctx context.Context, transport AsyncSender) erro
 	err = transport.SendQBlockAsync(response, func(sendErr error) {
 		cancelSend()
 		if release(sendErr) {
-			if !s.recovery {
-				// The payload was a notification (RFC 7641 Section 4.5).
-				s.b.cancelQNotificationObservation(s.generation)
-			}
 			s.b.errors(sendErr)
 			return
 		}
