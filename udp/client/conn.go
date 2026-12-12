@@ -1226,8 +1226,10 @@ func (cc *Conn) acquireOutstandingInteraction(ctx context.Context) error {
 		return err
 	}
 	if !cc.numOutstandingInteraction.TryAcquire(n) {
-		// A handler or callback running on the reader of received messages
-		// must not hold up the message that ends an outstanding interaction.
+		// The ACK that ends an outstanding interaction (RFC 7252 §4.7) is
+		// handled by the receive path, but that path blocks while the queue
+		// of received messages is full. A handler or callback that waits here
+		// on the reader would keep the queue full, so hand the reader over.
 		afterWait := cc.handOffBeforeWait()
 		err := cc.numOutstandingInteraction.Acquire(ctx, n)
 		afterWait()

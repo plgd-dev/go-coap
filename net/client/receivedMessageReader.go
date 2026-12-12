@@ -216,19 +216,27 @@ func (r *ReceivedMessageReader[C]) TryToReplaceLoop() {
 
 // HandOffBeforeWait is TryToReplaceLoop for a caller that is about to wait for
 // something another received message may free, such as a slot of a request
-// limit. The caller must call the returned function once the wait ends.
+// limit. The caller must call the returned afterWait once the wait ends.
 //
 // Such a wait has no bound of its own: a peer whose requests make handlers
 // wait for a slot that is never freed could make every handler hand the loop
-// over. So at most the queue size of handlers (at least one) that replaced the
-// loop by HandOffBeforeWait may wait at once; beyond that the loop is not
-// replaced, and a handler that calls it waits on the loop, as it would without
-// a hand-off, until a waiting handler returns. Responses that the loop would
-// read then wait as well. The bound covers only these hand-offs:
-// TryToReplaceLoop, which requests call once sent, is not bounded here.
+// over. So at most the queue size (at least one) of these hand-offs may be
+// waiting at once. A hand-off counts from HandOffBeforeWait until its
+// afterWait is called, that is while its caller waits, not while its handler
+// runs, so more handlers than that may run on replaced loops.
 //
-// It cannot tell whether the caller runs on the loop, so a caller on another
-// goroutine may replace a busy loop too; the bound applies to it as well.
+// Beyond the bound the loop is not replaced and the caller waits on it, as it
+// would without a hand-off: received messages, responses included, are not
+// read until one of the waiting hand-offs ends. If the slots they wait for are
+// never freed, that happens only when the context of one of their waits ends
+// or the connection closes, so a handler that waits with a context without
+// a deadline, such as the connection's context, can stall the connection until
+// it closes.
+//
+// The bound covers only these hand-offs: TryToReplaceLoop, which requests call
+// once sent, is not bounded here. HandOffBeforeWait cannot tell whether the
+// caller runs on the loop, so a caller on another goroutine may replace a busy
+// loop too; the bound applies to it as well.
 func (r *ReceivedMessageReader[C]) HandOffBeforeWait() (afterWait func()) {
 	r.private.mutex.Lock()
 	defer r.private.mutex.Unlock()
