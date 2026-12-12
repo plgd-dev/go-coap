@@ -406,7 +406,7 @@ func TestMatchedBlockwiseContinuationIsWritten(t *testing.T) {
 			}, time.Second, time.Millisecond)
 
 			if test.requestType == message.Confirmable {
-				ack := session.writtenAt(0)
+				ack := session.firstWritten()
 				require.Equal(t, []byte{0x60, 0x00, 0x67, 0x89}, mustMarshal(t, ack))
 			}
 			continuation := session.lastWritten()

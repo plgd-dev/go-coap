@@ -77,6 +77,7 @@ type ResponseWriter[C Client] struct {
 	noResponseValue *uint32
 	response        *pool.Message
 	cc              C
+	replaced        bool
 }
 
 func New[C Client](response *pool.Message, cc C, requestOptions ...message.Option) *ResponseWriter[C] {
@@ -115,17 +116,46 @@ func (r *ResponseWriter[C]) SetResponse(code codes.Code, contentFormat message.M
 }
 
 // SetMessage replaces the response message. The original message was released to the message pool, so don't use it any more. Ensure that Token, MessageID(udp), and Type(udp) messages are paired correctly.
+//
+// m may come from another connection, so the connection writes it as for a
+// message it did not allocate: a response (any code except a request code)
+// is written with the context of the connection that received the request,
+// replacing the context of m with its deadline and cancellation, and over UDP
+// it is sent from the endpoint the request was sent to, replacing the control
+// message of m. A request set while handling a received response (the next
+// block of a block-wise transfer) keeps the context of m, and canceling that
+// context abandons only its exchange. See Message for a response modified in
+// place.
 func (r *ResponseWriter[C]) SetMessage(m *pool.Message) {
 	r.cc.ReleaseMessage(r.response)
 	r.response = m
+	r.replaced = true
 }
 
-// Message direct access to the response.
+// MessageReplaced reports whether SetMessage has installed a message other
+// than the one the connection allocated for the response.
+func (r *ResponseWriter[C]) MessageReplaced() bool {
+	return r.replaced
+}
+
+// Message direct access to the response. A response modified in place is
+// still written with the context of the connection that received the request.
+// Over UDP, a control message set on it is kept, for example to choose the
+// interface of the reply to a multicast request; without one, the response is
+// sent from the endpoint the request was sent to. A response split into
+// Block2 blocks keeps it on its first block; later blocks answer other
+// requests and are sent from their endpoints, and so are Q-Block2 responses.
 func (r *ResponseWriter[C]) Message() *pool.Message {
 	return r.response
 }
 
-// Swap message in response without releasing.
+// Swap message in response without releasing. Swap does not change whether
+// the response counts as replaced (see MessageReplaced): after a direct Swap,
+// m is written as the connection's own response message (see Message) and
+// keeps a control message set on it, but after SetMessage it is written as a
+// replaced one and its control message is replaced. Block-wise swaps in the
+// blocks of a split response this way, so a response installed with
+// SetMessage never sends control information it brought from elsewhere.
 func (r *ResponseWriter[C]) Swap(m *pool.Message) *pool.Message {
 	tmp := r.response
 	r.response = m

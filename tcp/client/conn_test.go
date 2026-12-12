@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -15,6 +17,7 @@ import (
 	"github.com/plgd-dev/go-coap/v3/message/pool"
 	coapNet "github.com/plgd-dev/go-coap/v3/net"
 	"github.com/plgd-dev/go-coap/v3/net/blockwise"
+	netClient "github.com/plgd-dev/go-coap/v3/net/client"
 	"github.com/plgd-dev/go-coap/v3/net/oscore"
 	"github.com/plgd-dev/go-coap/v3/net/responsewriter"
 	"github.com/plgd-dev/go-coap/v3/tcp/coder"
@@ -139,6 +142,245 @@ func TestRequestWithPendingTokenIsNotResponse(t *testing.T) {
 	cc.handleResponse(writer, genericSuccess, true)
 	require.Equal(t, 2, responseHandlerCalls)
 	require.Equal(t, 1, requestHandlerCalls)
+}
+
+func TestSetMessageWritesWithClientConnectionContext(t *testing.T) {
+	transport := &tcpClientWriteRecorder{}
+	cfg := DefaultConfig
+	cc := NewConnWithOpts(coapNet.NewConn(transport), &cfg)
+	defer func() { require.NoError(t, cc.Close()) }()
+	transport.writes = nil
+
+	sourceCtx, cancelSource := context.WithCancel(context.Background())
+	cancelSource()
+	req := cc.AcquireMessage(cc.Context())
+	req.SetCode(codes.GET)
+	req.SetToken([]byte{1})
+	cc.ProcessReceivedMessageWithHandler(req, func(w *responsewriter.ResponseWriter[*Conn], _ *pool.Message) {
+		response := pool.NewMessage(sourceCtx)
+		response.SetCode(codes.Content)
+		response.SetToken([]byte{1})
+		w.SetMessage(response)
+	})
+
+	require.Len(t, transport.writes, 1)
+	require.NoError(t, cc.Context().Err(), "a canceled source context must not close this connection")
+}
+
+// expiredDeadlineContext stands for an exchange context whose deadline has
+// passed while its own timer has not canceled it yet.
+type expiredDeadlineContext struct {
+	context.Context
+}
+
+func (expiredDeadlineContext) Deadline() (time.Time, bool) {
+	return time.Now().Add(-time.Second), true
+}
+
+// processBlock2Continuation lets cc receive a Block2 response carrying
+// transferCtx, the context of the request that started the transfer, and has
+// the handler set the request for the next block.
+func processBlock2Continuation(transferCtx context.Context, cc *Conn) {
+	resp := cc.AcquireMessage(transferCtx)
+	resp.SetCode(codes.Content)
+	resp.SetToken([]byte{1})
+	cc.ProcessReceivedMessageWithHandler(resp, func(w *responsewriter.ResponseWriter[*Conn], r *pool.Message) {
+		continuation := pool.NewMessage(r.Context())
+		continuation.SetCode(codes.GET)
+		continuation.SetToken([]byte{2})
+		continuation.SetOptionUint32(message.Block2, 0x16)
+		w.SetMessage(continuation)
+	})
+}
+
+func TestBlock2ContinuationKeepsTransferContext(t *testing.T) {
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	for _, test := range []struct {
+		name        string
+		transferCtx context.Context
+		wantWrites  int
+	}{
+		{name: "live transfer is continued", transferCtx: context.Background(), wantWrites: 1},
+		// The application gave up on the transfer; only this exchange ends.
+		{name: "canceled transfer is abandoned", transferCtx: canceled},
+		{name: "expired transfer is abandoned", transferCtx: expiredDeadlineContext{Context: context.Background()}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			transport := &tcpClientWriteRecorder{}
+			cfg := DefaultConfig
+			cc := NewConnWithOpts(coapNet.NewConn(transport), &cfg)
+			defer func() { require.NoError(t, cc.Close()) }()
+			transport.writes = nil
+
+			processBlock2Continuation(test.transferCtx, cc)
+
+			require.Len(t, transport.writes, test.wantWrites)
+			require.NoError(t, cc.Context().Err(), "the transfer context must not close this connection")
+		})
+	}
+}
+
+// tcpClientWriteBlocker blocks each write until its write deadline passes.
+type tcpClientWriteBlocker struct {
+	tcpClientWriteRecorder
+	deadline chan time.Time
+}
+
+func (c *tcpClientWriteBlocker) SetWriteDeadline(deadline time.Time) error {
+	select {
+	case <-c.deadline:
+	default:
+	}
+	c.deadline <- deadline
+	return nil
+}
+
+func (c *tcpClientWriteBlocker) Write([]byte) (int, error) {
+	deadline := <-c.deadline
+	if !deadline.IsZero() {
+		time.Sleep(time.Until(deadline))
+	}
+	return 0, os.ErrDeadlineExceeded
+}
+
+// tcpClientPartialWrite writes part of a frame, then runs onWrite and fails.
+type tcpClientPartialWrite struct {
+	tcpClientWriteRecorder
+	onWrite func()
+}
+
+func (c *tcpClientPartialWrite) Write(p []byte) (int, error) {
+	c.onWrite()
+	return len(p) / 2, errors.New("connection broken")
+}
+
+func TestBlock2ContinuationWriteFailureClosesConnection(t *testing.T) {
+	t.Run("server write timeout", func(t *testing.T) {
+		transport := &tcpClientWriteBlocker{deadline: make(chan time.Time, 1)}
+		cfg := DefaultConfig
+		cfg.DisableTCPSignalMessageCSM = true
+		cfg.WriteTimeout = 50 * time.Millisecond
+		cc := NewConnWithOpts(coapNet.NewConn(transport), &cfg)
+		defer func() { _ = cc.Close() }()
+
+		processBlock2Continuation(context.Background(), cc)
+
+		require.Error(t, cc.Context().Err(), "a write timeout must close the connection")
+	})
+	t.Run("partial write of an abandoned exchange", func(t *testing.T) {
+		transferCtx, cancelTransfer := context.WithCancel(context.Background())
+		defer cancelTransfer()
+		// The exchange ends while its frame is being written: part of the
+		// frame is on the stream, so the connection cannot be kept.
+		transport := &tcpClientPartialWrite{onWrite: cancelTransfer}
+		cfg := DefaultConfig
+		// No CSM is written, so the only write is that of the continuation.
+		cfg.DisableTCPSignalMessageCSM = true
+		var reported []error
+		cfg.Errors = func(err error) { reported = append(reported, err) }
+		cc := NewConnWithOpts(coapNet.NewConn(transport), &cfg)
+		defer func() { _ = cc.Close() }()
+		require.NoError(t, transferCtx.Err(), "the exchange must be live until its frame is written")
+
+		processBlock2Continuation(transferCtx, cc)
+
+		require.Error(t, transferCtx.Err())
+		require.Error(t, cc.Context().Err(), "a partial write must close the connection")
+		var writeErr error
+		for _, err := range reported {
+			if errors.Is(err, context.Canceled) || strings.Contains(err.Error(), "connection broken") {
+				writeErr = err
+			}
+		}
+		require.Error(t, writeErr, "the failed write must be reported")
+		var notSent *netClient.RequestNotSentError
+		require.NotErrorAs(t, writeErr, &notSent, "the frame was partly written")
+	})
+}
+
+func TestRequestCodeReplyToRequestIsNotSent(t *testing.T) {
+	transport := &tcpClientWriteRecorder{}
+	cfg := DefaultConfig
+	var reported []error
+	cfg.Errors = func(err error) { reported = append(reported, err) }
+	cc := NewConnWithOpts(coapNet.NewConn(transport), &cfg)
+	defer func() { require.NoError(t, cc.Close()) }()
+	transport.writes = nil
+
+	// A message with a request code is not a response, so it is reported and
+	// not sent, whatever its context; the connection stays open.
+	sourceCtx, cancelSource := context.WithCancel(context.Background())
+	cancelSource()
+	req := cc.AcquireMessage(cc.Context())
+	req.SetCode(codes.GET)
+	req.SetToken([]byte{1})
+	cc.ProcessReceivedMessageWithHandler(req, func(w *responsewriter.ResponseWriter[*Conn], _ *pool.Message) {
+		reply := pool.NewMessage(sourceCtx)
+		reply.SetCode(codes.GET)
+		reply.SetToken([]byte{1})
+		w.SetMessage(reply)
+	})
+
+	require.Empty(t, transport.writes)
+	require.Len(t, reported, 1)
+	require.NoError(t, cc.Context().Err())
+}
+
+// A handler may install a response that carries a context from elsewhere,
+// whose deadline has already passed. Block-wise must store the transfer with
+// the context of this connection, so the later blocks of the response to a
+// POST, which cannot be regenerated, are still served.
+func TestBlockwiseResponseWithExpiredForeignContext(t *testing.T) {
+	transport := &tcpClientWriteRecorder{}
+	payload := bytes.Repeat([]byte{0x5a}, 64)
+	expired, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+	calls := 0
+	cfg := DefaultConfig
+	cfg.DisableTCPSignalMessageCSM = true
+	cfg.BlockwiseSZX = blockwise.SZX16
+	cfg.Handler = func(w *responsewriter.ResponseWriter[*Conn], r *pool.Message) {
+		calls++
+		response := pool.NewMessage(expired)
+		response.SetCode(codes.Content)
+		response.SetToken(r.Token())
+		response.SetContentFormat(message.TextPlain)
+		response.SetBody(bytes.NewReader(payload))
+		w.SetMessage(response)
+	}
+	cc := NewConnWithOpts(coapNet.NewConn(transport), &cfg, WithBlockWise(func(cc *Conn) *blockwise.BlockWise[*Conn] {
+		return blockwise.New(cc, time.Minute, func(error) {}, nil)
+	}))
+	defer func() { require.NoError(t, cc.Close()) }()
+	cc.peerBlockWiseTranferEnabled.Store(true)
+	transport.writes = nil
+
+	for num := int64(0); num < 2; num++ {
+		req := cc.AcquireMessage(cc.Context())
+		req.SetCode(codes.POST)
+		req.SetToken(message.Token{1})
+		require.NoError(t, req.SetPath("/resource"))
+		if num > 0 {
+			block, err := blockwise.EncodeBlockOption(blockwise.SZX16, num, false)
+			require.NoError(t, err)
+			req.SetOptionUint32(message.Block2, block)
+		}
+		cc.ProcessReceivedMessage(req)
+
+		require.Len(t, transport.writes, int(num)+1)
+		written := message.Message{Options: make(message.Options, 0, 16)}
+		_, err := coder.DefaultCoder.Decode(transport.writes[num], &written)
+		require.NoError(t, err)
+		require.Equal(t, codes.Content, written.Code, "block %d", num)
+		block, err := written.Options.GetUint32(message.Block2)
+		require.NoError(t, err)
+		_, gotNum, _, err := blockwise.DecodeBlockOption(block)
+		require.NoError(t, err)
+		require.Equal(t, num, gotNum)
+	}
+	require.Equal(t, 1, calls)
+	require.NoError(t, cc.Context().Err())
 }
 
 func TestPingSignalSendsPong(t *testing.T) {

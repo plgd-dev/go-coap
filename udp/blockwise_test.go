@@ -321,3 +321,56 @@ func TestServerBlockwiseMissingPreviousBlockReturnsRequestEntityIncomplete(t *te
 		})
 	}
 }
+
+// A handler may install a response that carries a context from elsewhere,
+// whose deadline has already passed. Block-wise must store the transfer with
+// the context of this connection, so the later blocks of the response to a
+// POST, which cannot be regenerated, are still served.
+func TestServerBlockwiseResponseWithExpiredForeignContext(t *testing.T) {
+	payload := bytes.Repeat([]byte{0x5a}, 4*1024)
+	var handlerCalls atomic.Int32
+	expired, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+
+	ld, err := coapNet.NewListenUDP("udp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer func() { require.NoError(t, ld.Close()) }()
+	sd := udp.NewServer(
+		options.WithBlockwise(true, blockwise.SZX1024, time.Second*5),
+		options.WithHandlerFunc(func(w *responsewriter.ResponseWriter[*client.Conn], r *pool.Message) {
+			handlerCalls.Add(1)
+			response := pool.NewMessage(expired)
+			response.SetCode(codes.Content)
+			response.SetToken(r.Token())
+			response.SetContentFormat(message.TextPlain)
+			response.SetBody(bytes.NewReader(payload))
+			w.SetMessage(response)
+		}),
+	)
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		assert.NoError(t, sd.Serve(ld))
+	}()
+	defer func() {
+		sd.Stop()
+		wg.Wait()
+	}()
+
+	cc, err := udp.Dial(ld.LocalAddr().String(), options.WithBlockwise(true, blockwise.SZX1024, time.Second*5))
+	require.NoError(t, err)
+	defer func() {
+		require.NoError(t, cc.Close())
+		<-cc.Done()
+	}()
+	ctx, cancelReq := context.WithTimeout(context.Background(), time.Second*10)
+	defer cancelReq()
+	resp, err := cc.Post(ctx, "/test", message.TextPlain, bytes.NewReader([]byte("q")))
+	require.NoError(t, err)
+	require.Equal(t, codes.Content, resp.Code())
+	body, err := io.ReadAll(resp.Body())
+	require.NoError(t, err)
+	require.Equal(t, payload, body)
+	require.Equal(t, int32(1), handlerCalls.Load())
+}
