@@ -6,14 +6,31 @@ import (
 )
 
 // Each engine shares one quota across Q1 receivers, Q2 senders, client bodies,
-// and observations: at most 1/8 of process bytes and 1/64 of process slots.
-// The byte quota still permits a complete 16 MiB representation.
+// and observations. These connection-level limits are also charged to the
+// process-wide ceilings.
+//
+// A retained assembly block costs its payload plus qBlockOverhead. A body has
+// at most MaxTrackedBlocks blocks, so a DefaultMaxBodySize (16 MiB) upload
+// costs at most 16 MiB + 65,536 * 96 B (6 MiB) of bookkeeping. qEngineMaxBytes
+// (40 MiB) still holds that upload together with a DefaultMaxBodySize response
+// cached for Q-Block2 (16 + 6 + 16 = 38 MiB).
 const (
-	qProcessMaxBytes     = 256 << 20
-	qProcessMaxTransfers = 8192
-	qEngineMaxBytes      = 32 << 20
-	qEngineMaxTransfers  = 128
+	qProcessMaxBytes           = 256 << 20
+	qProcessMaxTransfers       = 8192
+	qEngineMaxBytes            = 40 << 20
+	qEngineMaxTransfers        = 128
+	qBlockOverhead       int64 = 96
+	// qEngineMaxQ1BodySize caps the Q-Block1 body size the engine admits and
+	// advertises in the Size1 of a 4.13 response (34 MiB). It is a conservative
+	// bound: it reserves bookkeeping for MaxTrackedBlocks blocks, although a
+	// 34 MiB body has at most 34,816 blocks at SZX1024, and NewAssembly rejects
+	// it at block sizes that would need more than MaxTrackedBlocks.
+	qEngineMaxQ1BodySize = qEngineMaxBytes - MaxTrackedBlocks*qBlockOverhead
 )
+
+// The budget must leave room for a Q-Block1 body: this conversion of a
+// constant fails to compile if qEngineMaxQ1BodySize is not positive.
+const _ = uint64(qEngineMaxQ1BodySize - 1)
 
 // These process-wide ceilings also bound aggregate retention across server
 // connections, not just the per-peer limits. They do not affect legacy bodies.
@@ -21,6 +38,10 @@ var (
 	qRetainedBytes     atomic.Int64
 	qRetainedTransfers atomic.Int64
 )
+
+func qBlockCost(payload []byte) int64 {
+	return int64(len(payload)) + qBlockOverhead
+}
 
 func qReserve(counter *atomic.Int64, amount, limit int64) bool {
 	if amount < 0 {
