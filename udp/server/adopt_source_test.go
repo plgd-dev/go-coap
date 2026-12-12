@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"net"
+	"runtime"
 	"testing"
 	"time"
 
@@ -22,10 +23,30 @@ func newSourcePeer(t *testing.T) *net.UDPConn {
 	return peer
 }
 
-// requireSentFrom writes a message on cc through its real session and checks the source address the
-// peer receives it from.
+// requireSourceSelection skips the rest of a test that needs the system to send from a chosen local
+// address: only Linux sets the source of a datagram from its control message, and 127.0.0.2 is a
+// local address there; on macOS lo0 has 127.0.0.1 only, and on Windows the control message is ignored.
+func requireSourceSelection(t *testing.T, ip net.IP) {
+	t.Helper()
+	if runtime.GOOS != "linux" {
+		t.Skipf("the system does not send from a chosen source address on %v", runtime.GOOS)
+	}
+	probe, err := net.ListenUDP("udp4", &net.UDPAddr{IP: ip})
+	if err != nil {
+		t.Skipf("%v is not a local address: %v", ip, err)
+	}
+	_ = probe.Close()
+}
+
+// requireSentFrom checks the source of the messages of cc without one of their own, first as the
+// session sets it, then, where the system supports it, as the peer receives a message on a real socket.
 func requireSentFrom(t *testing.T, cc *client.Conn, peer *net.UDPConn, want net.IP) {
 	t.Helper()
+	session, ok := cc.Session().(*Session)
+	require.True(t, ok)
+	require.True(t, session.withLocalIP(nil).Src.Equal(want), "session source %v, want %v", session.localSource(), want)
+
+	requireSourceSelection(t, want)
 	msg := cc.AcquireMessage(context.Background())
 	defer cc.ReleaseMessage(msg)
 	msg.SetType(message.NonConfirmable)

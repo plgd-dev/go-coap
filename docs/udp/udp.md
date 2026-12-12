@@ -213,6 +213,11 @@ connection of its own. Until it takes one, the system chooses the source: a
 connection created by `Server.NewConn` without a local address sends its first
 request from an address the system picks, and if the peer sends to another
 local address before it answers, the connection takes that address instead.
+Likewise, a later `Server.NewConn` with a local address that returns this
+connection makes it send from that address: a response to a request the
+connection sent earlier from the system-picked address then reaches a new
+connection. Give `Server.NewConn` a local address from the start when the
+source matters.
 
 ### Link-local exchanges
 

@@ -831,7 +831,8 @@ func (s *Server) findConn(raddr, laddr *net.UDPAddr, ifIndex int) *client.Conn {
 // to a later group request or a request of NewConn, so the peer keeps sending to the address the conn
 // takes. Until it adopts one, the system chooses the source: a NewConn without a local address sends
 // its first request from an address the system picks, and if the peer sends to another local address
-// first, the conn adopts that one. Caller holds connsMutex.
+// first, the conn adopts that one; a later NewConn with a local address that adopts it changes the
+// source of a conn that already sent from the picked one. Caller holds connsMutex.
 func (s *Server) adoptLocalAddr(cc *client.Conn, key string, ip net.IP) *client.Conn {
 	adopted, ok := s.wildcardLocalKeys[cc]
 	if !ok {
