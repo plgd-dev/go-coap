@@ -114,9 +114,11 @@ through the configured
 `options.WithErrors` callback.
 
 For DTLS clients, a write timeout or cancellation does not itself close the
-connection. Pion-classified temporary errors and definite datagram-size errors
-also leave it usable: they do not indicate that the DTLS association became
-invalid, and an oversized datagram was not sent. Other errors after the
+connection. Pion-classified temporary errors, definite datagram-size errors,
+transient local send errors and peer-unreachable (ICMP/ICMPv6) errors also
+leave it usable, even when the retry of a peer-unreachable write fails: they do
+not indicate that the DTLS association became invalid, and the datagram was
+not sent. Other errors after the
 underlying write starts make the client connection unusable because Pion treats
 unclassified write failures as potentially fatal to its DTLS state. The server
 keeps ordinary transport errors open because its shared-socket send path does
@@ -142,7 +144,8 @@ ICMP errors associated with earlier datagrams that are received while reading
 are reported through the configured error callback and do not by themselves
 close DTLS client sessions. A peer-unreachable error encountered during a
 datagram write is retried once: if the retry succeeds, the first error is not
-reported; if it fails, the error is returned to the writer. Request
+reported; if it fails, the error is returned to the writer and handled like
+any other failed write (a failed response write closes the session). Request
 retransmissions, request contexts and inactivity monitoring determine whether a
 peer is actually unavailable.
 

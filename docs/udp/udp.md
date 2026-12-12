@@ -211,7 +211,8 @@ ICMP errors associated with earlier datagrams that are received while reading
 are reported through the configured error callback and do not by themselves
 close UDP or DTLS client sessions. A peer-unreachable error encountered during
 a datagram write is retried once: if the retry succeeds, the first error is not
-reported; if it fails, the error is returned to the writer. Request
+reported; if it fails, the error is returned to the writer and handled like
+any other failed write (a failed response write closes the session). Request
 retransmissions, request contexts and inactivity monitoring determine whether a
 peer is actually unavailable.
 

@@ -56,6 +56,8 @@ func TestUDPConnRetriesPeerUnreachableWriteError(t *testing.T) {
 	require.Equal(t, 2, writes)
 }
 
+const opWrite = "write"
+
 type peerUnreachableWriteConn struct {
 	writes int
 	// failures is the number of leading writes that fail.
@@ -82,9 +84,9 @@ func (c *peerUnreachableWriteConn) Write(buffer []byte) (int, error) {
 		return 0, syscall.ECONNREFUSED
 	}
 	return len(buffer), &piondtls.FatalError{Err: &net.OpError{
-		Op:  "write",
+		Op:  opWrite,
 		Net: udpNetwork,
-		Err: os.NewSyscallError("write", syscall.EHOSTUNREACH),
+		Err: os.NewSyscallError(opWrite, syscall.EHOSTUNREACH),
 	}}
 }
 

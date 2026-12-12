@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"os"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -31,6 +32,11 @@ func (c *transientReadErrorConn) Read(buffer []byte) (int, error) {
 	default:
 	}
 	return c.Conn.Read(buffer)
+}
+
+// udpReadError returns errno as the net package reports it for a UDP read.
+func udpReadError(errno syscall.Errno) error {
+	return &net.OpError{Op: "read", Net: "udp", Err: os.NewSyscallError("recvmsg", errno)}
 }
 
 func runSessionWithReadError(t *testing.T, readErr error) (*transientReadErrorConn, *Session, <-chan error, <-chan error) {
@@ -73,8 +79,8 @@ func TestSessionContinuesAfterRecoverableReadErrors(t *testing.T) {
 		// pion/dtls reports an ICMP port unreachable after the handshake as a
 		// temporary error, and other peer-unreachable errors as fatal ones,
 		// while its read loop keeps running.
-		&piondtls.TemporaryError{Err: &net.OpError{Op: "read", Net: "udp", Err: syscall.ECONNREFUSED}},
-		&piondtls.FatalError{Err: &net.OpError{Op: "read", Net: "udp", Err: syscall.ENETUNREACH}},
+		&piondtls.TemporaryError{Err: udpReadError(syscall.ECONNREFUSED)},
+		&piondtls.FatalError{Err: udpReadError(syscall.ENETUNREACH)},
 		// A record larger than the read buffer, which pion/dtls dropped.
 		&piondtls.TemporaryError{Err: errors.New("buffer is too small")},
 	} {
@@ -111,13 +117,13 @@ func TestSessionContinuesAfterRecoverableReadErrors(t *testing.T) {
 // that fails because the peer is unreachable ends the session: the
 // connection is closed after a failed handshake, so there is nothing to keep.
 func TestSessionEndsOnPeerUnreachableHandshakeError(t *testing.T) {
-	readErr := &piondtls.HandshakeError{Err: &piondtls.TemporaryError{Err: &net.OpError{Op: "read", Net: "udp", Err: syscall.ECONNREFUSED}}}
+	readErr := &piondtls.HandshakeError{Err: &piondtls.TemporaryError{Err: udpReadError(syscall.ECONNREFUSED)}}
 	underlying, _, _, runDone := runSessionWithReadError(t, readErr)
 	select {
 	case err := <-runDone:
 		require.ErrorIs(t, err, syscall.ECONNREFUSED)
 		var handshakeErr *piondtls.HandshakeError
-		require.True(t, errors.As(err, &handshakeErr))
+		require.ErrorAs(t, err, &handshakeErr)
 	case <-time.After(time.Second):
 		t.Fatal("session did not end after a handshake error")
 	}
