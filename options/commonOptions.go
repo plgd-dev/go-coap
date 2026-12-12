@@ -876,7 +876,8 @@ func (o BlockwiseSendingMessagesCacheMaxEntriesOpt) TCPClientApply(cfg *tcpClien
 // WriteMessage fails with blockwise.ErrSendingMessagesCacheFull, sending
 // nothing, for a response in more than one block that needs a new entry,
 // including a FETCH notification whose observation has no transfer to
-// replace; the application should send the current state again later. See
+// replace, or a final response that would end it, which then goes on; the
+// application should send the current state again later. See
 // blockwise.BlockWise.SetSendingMessagesCacheMaxEntries.
 //
 // The limit bounds the number of transfers, not the memory they take: each

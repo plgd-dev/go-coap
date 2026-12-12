@@ -2,6 +2,8 @@ package blockwise
 
 import (
 	"bytes"
+	"net"
+	"sync"
 	"testing"
 	"time"
 
@@ -373,4 +375,79 @@ func TestLocalRequestIsUncountedWhenItsKeyIsTaken(t *testing.T) {
 	})
 	require.Equal(t, 1, bw.sendingMessagesCache.Length())
 	require.Zero(t, bw.sendingTracked.Load(), "a request that is not stored is not counted")
+}
+
+// TestFetchNotificationTakesNoEntryAnotherStoreCountsOn checks that a FETCH
+// notification that needs a new entry and the response to a request, which
+// reserved its entry before its handler ran, never both get the only entry.
+// A store without a reservation may still race with a reserved one; that is
+// the bound of twice the limit, see reserveSendingTransfer.
+func TestFetchNotificationTakesNoEntryAnotherStoreCountsOn(t *testing.T) {
+	for i := range 1000 {
+		bw := newLimitedSendingBlockWise(t, 1)
+		msg := bw.cc.AcquireMessage(t.Context())
+		sending := newSendingMessage(msg)
+		sending.requestCode = codes.FETCH
+		sending.endpoint = testSendingEndpoint
+		sending.observation = true
+		sending.observationToken = "a"
+		const notificationKey, transferKey = uint64(42), uint64(7)
+		element := bw.newFetchNotificationElement(notificationKey, sending, time.Now().Add(time.Minute))
+		other := bw.cc.AcquireMessage(t.Context())
+		other.SetCode(codes.Content)
+
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+		wg.Go(func() {
+			<-start
+			_, _ = bw.storeFetchNotificationFor(notificationKey, element, sendingMatch{})
+		})
+		wg.Go(func() {
+			<-start
+			release, ok := bw.reserveSendingTransfer()
+			if !ok {
+				return
+			}
+			defer release()
+			_, _, _ = bw.storeSendingMessageLimited(transferKey, newSendingMessage(other), time.Now().Add(time.Minute), false)
+		})
+		close(start)
+		wg.Wait()
+		require.LessOrEqual(t, bw.sendingMessagesCache.Length(), 1, "iteration %d", i)
+		bw.cc.ReleaseMessage(msg)
+		bw.cc.ReleaseMessage(other)
+	}
+}
+
+func TestFinalFetchResponseKeepsObservationWhenSendingMessagesCacheIsFull(t *testing.T) {
+	bw := newLimitedSendingBlockWise(t, 1)
+	fillSendingMessagesCache(t, bw, 1)
+	remote := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 3), Port: 5683}
+	token := message.Token{0x05}
+	observation := newFetchObservation(remote.String(), token, blockProtectionIdentity{})
+	bw.rememberFetchObservation(observation, sendingMatch{code: codes.FETCH, endpoint: remote.String()})
+	registration := func() (fetchObservationEntry, bool) {
+		bw.fetchObservationsMutex.Lock()
+		defer bw.fetchObservationsMutex.Unlock()
+		entry, ok := bw.fetchObservations[observation]
+		return entry, ok
+	}
+	before, ok := registration()
+	require.True(t, ok)
+
+	// A final response, without Observe, in more than one block cannot be
+	// stored: it is not sent, and the observation goes on.
+	msg := bw.cc.AcquireMessage(t.Context())
+	defer bw.cc.ReleaseMessage(msg)
+	msg.SetCode(codes.Content)
+	msg.SetToken(token)
+	msg.SetBody(bytes.NewReader(make([]byte, 2*SZX16.Size())))
+	err := bw.WriteMessage(msg, SZX16, 1024, remote, func(*pool.Message) error {
+		t.Error("the final response must not be sent")
+		return nil
+	})
+	require.ErrorIs(t, err, ErrSendingMessagesCacheFull)
+	after, ok := registration()
+	require.True(t, ok)
+	require.Equal(t, before.match, after.match)
 }

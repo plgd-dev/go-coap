@@ -576,7 +576,8 @@ func (b *BlockWise[C]) SetReceivingMessagesCacheMaxEntries(maxEntries int) {
 // Continue, needs no entry. WriteMessage returns ErrSendingMessagesCacheFull,
 // without sending anything, for a response in more than one block that it
 // cannot store, including a notification of a FETCH observation that has no
-// transfer to replace; the transfers of the observation are then kept.
+// transfer to replace; the transfers of the observation are then kept. A
+// final response that would end a FETCH observation leaves it registered.
 //
 // The limit bounds the number of transfers, not their size: each keeps the
 // whole response, so the memory they take also grows with the size of the
@@ -596,8 +597,8 @@ func (b *BlockWise[C]) reclaimExpiredSendingMessages(now time.Time) {
 }
 
 // sendingStoreLimit returns the limit, on all entries, of a store that holds
-// no reservation: the entries that are not reserved, plus those of requests
-// sent by Do, which are not counted. full reports that no entry is free.
+// no reservation: the entries that are not reserved, plus those of local
+// requests, sent with Do or WriteMessage, which are not counted. full reports that no entry is free.
 func (b *BlockWise[C]) sendingStoreLimit() (limit int, full bool) {
 	maxEntries := int(b.sendingMessagesCacheMaxEntries.Load())
 	if maxEntries <= 0 {
@@ -608,7 +609,7 @@ func (b *BlockWise[C]) sendingStoreLimit() (limit int, full bool) {
 }
 
 // sendingEntriesUsed returns the entries of the cache that count against its
-// limit: all but those of requests sent by Do.
+// limit: all but those of local requests, sent with Do or WriteMessage.
 func (b *BlockWise[C]) sendingEntriesUsed() int {
 	return max(b.sendingMessagesCache.Length()-int(b.sendingTracked.Load()), 0)
 }
@@ -619,7 +620,9 @@ func (b *BlockWise[C]) sendingEntriesUsed() int {
 // A reservation is granted only while the used and reserved entries are below
 // the limit, so at most limit of them are outstanding, and stores without a
 // reservation keep the used entries below the limit: the cache holds at most
-// twice the limit, plus the requests sent by Do, even when they race. It
+// twice the limit, plus the local requests, sent with Do or WriteMessage, even
+// when they race; a FETCH notification that needs a new entry takes a
+// reservation too, see reserveFetchNotificationEntryLocked. It
 // reports false when no entry is free; otherwise the caller calls release once
 // the response is stored or sent.
 func (b *BlockWise[C]) reserveSendingTransfer() (release func(), ok bool) {
@@ -629,20 +632,22 @@ func (b *BlockWise[C]) reserveSendingTransfer() (release func(), ok bool) {
 			// Nothing is reserved without a limit.
 		}, true
 	}
-	reclaimed := false
-	for {
-		reserved := b.sendingReservations.Load()
-		if b.sendingEntriesUsed()+int(reserved) >= maxEntries {
-			if reclaimed {
-				return nil, false
-			}
-			b.reclaimExpiredSendingMessages(time.Now())
-			reclaimed = true
-			continue
+	release = func() { b.sendingReservations.Add(-1) }
+	for reclaimed := false; ; reclaimed = true {
+		// The reservation is taken before the used entries are read: a
+		// transfer is stored before its reservation is released, so the
+		// entries counted here include those of every reservation taken
+		// earlier, even one released meanwhile. Two racing reservations
+		// may both back off, but never both get the last entry.
+		reserved := b.sendingReservations.Add(1)
+		if b.sendingEntriesUsed()+int(reserved) <= maxEntries {
+			return release, true
 		}
-		if b.sendingReservations.CompareAndSwap(reserved, reserved+1) {
-			return func() { b.sendingReservations.Add(-1) }, true
+		release()
+		if reclaimed {
+			return nil, false
 		}
+		b.reclaimExpiredSendingMessages(time.Now())
 	}
 }
 
@@ -754,6 +759,9 @@ func (b *BlockWise[C]) storeSendingMessageLimited(exchangeKey uint64, sending *s
 	}
 	el, loaded, err := b.storeSendingMessageWithLimit(exchangeKey, sending, expire, limited)
 	if err != nil || loaded {
+		// Do uncounts its request again when it returns, which the CAS in
+		// uncountLocalSendingMessage makes a no-op; a WriteMessage request
+		// has no such step.
 		b.uncountLocalSendingMessage(sending)
 	}
 	return el, loaded, err
@@ -1850,6 +1858,11 @@ func (b *BlockWise[C]) WriteMessage(request *pool.Message, maxSZX SZX, maxMessag
 	if err != nil {
 		// The message in w is not sent, and nothing else refers to it.
 		b.cc.ReleaseMessage(w.Message())
+		if match.endsObservation && errors.Is(err, ErrSendingMessagesCacheFull) {
+			// The final response is not sent, so the observation goes on: the
+			// application may send it again.
+			b.restoreFetchObservation(newFetchObservation(remoteAddr.String(), request.Token(), identity), match)
+		}
 		return fmt.Errorf("cannot start writing request: %w", err)
 	}
 	return writeMessage(w.Message())
@@ -2174,6 +2187,29 @@ func (b *BlockWise[C]) forgetFetchObservation(observation fetchObservation) (sen
 	return b.forgetFetchObservationLocked(observation)
 }
 
+// restoreFetchObservation remembers again the FETCH Observe registration of
+// observation, with match, which a final response that was not sent forgot.
+// A registration remembered meanwhile is kept.
+func (b *BlockWise[C]) restoreFetchObservation(observation fetchObservation, match sendingMatch) {
+	match.endsObservation = false
+	match.supersedesObservation = false
+	b.fetchNotificationsMutex.Lock()
+	defer b.fetchNotificationsMutex.Unlock()
+	b.fetchObservationsMutex.Lock()
+	defer b.fetchObservationsMutex.Unlock()
+	if _, ok := b.fetchObservations[observation]; ok {
+		return
+	}
+	if b.fetchObservations == nil {
+		b.fetchObservations = make(map[fetchObservation]fetchObservationEntry)
+	}
+	if len(b.fetchObservations) >= maxFetchObservations {
+		b.evictLeastRecentlyUsedFetchObservation()
+	}
+	b.fetchObservationsClock++
+	b.fetchObservations[observation] = fetchObservationEntry{match: match, used: b.fetchObservationsClock}
+}
+
 // replaceFetchObservation records a FETCH Observe registration and drops the
 // transfers of the registration it replaces. Both run in one step under
 // fetchNotificationsMutex, under which storeFetchNotification checks the
@@ -2376,11 +2412,15 @@ func (b *BlockWise[C]) storeFetchNotificationLocked(exchangeKey uint64, element 
 			return false, false, nil
 		}
 	}
-	if b.fetchNotificationNeedsFreeEntryLocked(keys, sending, now, match.reserved) {
+	release, ok := b.reserveFetchNotificationEntryLocked(keys, sending, now, match.reserved)
+	if !ok {
 		// Nothing is dropped: the client may still retrieve the transfers of
 		// the observation, as the notification is not sent.
 		return false, true, nil
 	}
+	// The reservation is released once the transfer is stored, or not: it
+	// then counts as a used entry.
+	defer release()
 	if match.supersedesObservation {
 		dropped = b.unlinkFetchObservationTransfers(observation)
 	}
@@ -2416,36 +2456,39 @@ func (b *BlockWise[C]) storeFetchNotificationLocked(exchangeKey uint64, element 
 	return false, false, dropped
 }
 
-// fetchNotificationNeedsFreeEntryLocked reports whether the transfer of
-// sending cannot be stored under keys as no entry is free: neither key holds
+// reserveFetchNotificationEntryLocked reserves an entry for the transfer of
+// sending, to be stored under keys, when it needs a new one: neither key holds
 // an expired transfer or one of its observation, which it would replace, and
-// one is free, but a store that is not reserved finds no free entry within the
-// limit of SetSendingMessagesCacheMaxEntries. It is checked before the
-// transfers of the observation are dropped, which frees no entry for the
-// notification under its keys. Once it passes, the notification is stored
-// without the limit: the stores of FETCH notifications take
-// fetchNotificationsMutex, so at most one store races with other ones. The
-// caller holds fetchNotificationsMutex.
-func (b *BlockWise[C]) fetchNotificationNeedsFreeEntryLocked(keys [2]uint64, sending *sendingMessage, now time.Time, reserved bool) bool {
+// one is free. A transfer that is reserved already, or that replaces one,
+// needs none. The reservation is taken as by reserveSendingTransfer, so the
+// notification, stored without the limit, never takes an entry that another
+// store or reservation counts on. It reports false when no entry is free. It
+// is called before the transfers of the observation are dropped: dropping
+// them frees no entry under keys, and they are kept when the notification is
+// refused. A notification that would replace transfers of its observation
+// under other keys only is still refused when no entry is free, although the
+// total would not grow: it is stored before they are dropped, and they stay
+// retrievable when it is refused. The caller holds fetchNotificationsMutex
+// and calls release once the transfer is stored or not.
+func (b *BlockWise[C]) reserveFetchNotificationEntryLocked(keys [2]uint64, sending *sendingMessage, now time.Time, reserved bool) (release func(), ok bool) {
 	free := false
 	for _, key := range keys {
-		current, ok := b.sendingMessagesCache.Map.Load(key)
-		if !ok {
+		current, loaded := b.sendingMessagesCache.Map.Load(key)
+		if !loaded {
 			free = true
 			continue
 		}
 		if current.IsExpired(now) || sameFetchObservation(current.Data(), sending) {
-			return false
+			free = false
+			break
 		}
 	}
 	if !free || reserved {
-		return false
+		return func() {
+			// Nothing is reserved.
+		}, true
 	}
-	limit, full := b.sendingStoreLimit()
-	if full || (limit > 0 && b.sendingMessagesCache.Length() >= limit) {
-		b.reclaimExpiredSendingMessages(now)
-	}
-	return full || (limit > 0 && b.sendingMessagesCache.Length() >= limit)
+	return b.reserveSendingTransfer()
 }
 
 // replaceFetchNotificationLocked stores element under key when the key is

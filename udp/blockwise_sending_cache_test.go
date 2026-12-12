@@ -221,8 +221,8 @@ func TestServerBoundsBlockwiseSendingMessagesCache(t *testing.T) {
 	require.Zero(t, handledCount(codes.POST, "/upload"))
 
 	// Once the client retrieved the last block of the stored transfer with
-	// its token, which ends it, it repeats the refused block, whose transfer was kept, and the
-	// handler gets the whole body (RFC 7959 section 2.3).
+	// its token, which ends it, it repeats the refused block, whose transfer
+	// was kept, and the handler gets the whole body (RFC 7959 section 2.3).
 	for num := int64(1); ; num++ {
 		got = c.doWithBody(ctx, codes.FETCH, "/a", fillToken, []byte("q"), sendingCacheBlockOption(t, message.Block2, num, false))
 		require.Equal(t, codes.Content, got.code)
