@@ -359,6 +359,9 @@ func TestConnDeduplicationNonConfirmable(t *testing.T) {
 		require.ErrorAs(t, err, &netErr)
 		require.True(t, netErr.Timeout())
 	}
+	// The messages reuse a request's Message ID: they are duplicates (RFC 7252
+	// §4.5) and do not reach the handler either.
+	require.Equal(t, int32(2), cnt.Load())
 }
 
 func testParallelConnGet(t *testing.T, numParallel int) {
