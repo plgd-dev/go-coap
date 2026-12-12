@@ -13,7 +13,22 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-func validateStoreDirectory(path string) error {
+// validateStoreDirectory checks the owner and ACL of the store directory and
+// returns path unchanged: Windows rejects every reparse point in the path.
+func validateStoreDirectory(path string) (string, error) {
+	if err := validateWindowsStoreDirectory(path); err != nil {
+		return "", err
+	}
+	return path, nil
+}
+
+// validateStoreDirectoryParent returns path unchanged: the Windows guard
+// opens and checks the whole directory chain itself.
+func validateStoreDirectoryParent(path string) (string, error) {
+	return path, nil
+}
+
+func validateWindowsStoreDirectory(path string) error {
 	handle, err := openWindowsPathNoFollow(path, true, windows.READ_CONTROL|windows.FILE_READ_ATTRIBUTES)
 	if err != nil {
 		return err
@@ -48,10 +63,15 @@ func newStoreDirectoryGuard(path string) (storeDirectoryGuard, error) {
 	return guard, nil
 }
 
-// validateOpenedStoreDirectory has nothing to add on Windows: the guard opens
+// validateOpenedStoreDirectory and validateOpenedStoreDirectoryParent have
+// nothing to add on Windows: the guard opens
 // and validates the whole directory chain without reparse points on every
 // operation.
 func validateOpenedStoreDirectory(storeDirectoryGuard, string) error {
+	return nil
+}
+
+func validateOpenedStoreDirectoryParent(storeDirectoryGuard, string) error {
 	return nil
 }
 

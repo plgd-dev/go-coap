@@ -63,3 +63,7 @@ func TestFallbackFileLockResolvesDirectorySymlink(t *testing.T) {
 		t.Fatal("symlink aliases to the same store received different mutexes")
 	}
 }
+
+// requireTrustedTempDir has nothing to check on this platform: the OSCORE
+// file store does not apply the Unix trust rule to the ancestors of dir.
+func requireTrustedTempDir(testing.TB, string) {}

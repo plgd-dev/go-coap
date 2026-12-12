@@ -24,6 +24,7 @@ func privateTempDir(t testing.TB) string {
 	if err := os.Chmod(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
+	requireTrustedTempDir(t, dir)
 	return dir
 }
 
@@ -50,7 +51,7 @@ func TestCreateStoreDirectorySyncsEachNewEntryParent(t *testing.T) {
 			t.Fatalf("synced parent directories = %q, want %q", synced, want)
 		}
 	}
-	if err := validateStoreDirectory(storeDir); err != nil {
+	if _, err := validateStoreDirectory(storeDir); err != nil {
 		t.Fatalf("created store directory is invalid: %v", err)
 	}
 }

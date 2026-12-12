@@ -5,6 +5,8 @@ package store
 import (
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"syscall"
 	"testing"
 )
@@ -20,7 +22,7 @@ func TestNewHighWaterFileStoreRejectsWritableDirectory(t *testing.T) {
 }
 
 func TestNewHighWaterFileStoreRejectsSymlinkDirectoryComponent(t *testing.T) {
-	root := t.TempDir()
+	root := privateTempDir(t)
 	target := filepath.Join(root, "target")
 	if err := os.Mkdir(target, 0o700); err != nil {
 		t.Fatal(err)
@@ -38,35 +40,44 @@ func TestNewHighWaterFileStoreRejectsSymlinkDirectoryComponent(t *testing.T) {
 	}
 }
 
-// skipUnlessTrustedTempAncestors skips the test when an ancestor of root
-// cannot hold a trusted symlink target: it is owned by another user than the
-// current one or root, or it is group- or world-writable without the sticky
-// bit, for example when TMPDIR points below such a directory. The check is
-// independent of validateTrustedStoreDirectory, so a regression in that
-// function fails the tests instead of skipping them.
-func skipUnlessTrustedTempAncestors(t *testing.T, root string) {
+// requireTrustedTempDir fails the test with a clear message when an ancestor
+// of dir does not pass the trust rule of the OSCORE file store, for example
+// when TMPDIR points below a directory owned by another user. Every store in
+// such a directory would be rejected, so the test cannot run.
+func requireTrustedTempDir(t testing.TB, dir string) {
 	t.Helper()
-	resolved, err := filepath.EvalSymlinks(root)
+	resolved, err := filepath.EvalSymlinks(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for dir := filepath.Dir(resolved); ; dir = filepath.Dir(dir) {
-		info, err := os.Stat(dir)
-		if err != nil {
-			t.Fatal(err)
-		}
-		stat, ok := info.Sys().(*syscall.Stat_t)
-		if !ok {
-			t.Fatalf("cannot determine owner of %q", dir)
-		}
-		if int(stat.Uid) != os.Geteuid() && stat.Uid != 0 {
-			t.Skipf("temporary directory ancestor %q is owned by another user", dir)
-		}
-		if info.Mode().Perm()&0o022 != 0 && info.Mode()&os.ModeSticky == 0 {
-			t.Skipf("temporary directory ancestor %q is group- or world-writable without the sticky bit", dir)
-		}
-		if filepath.Dir(dir) == dir {
-			return
+	if err := validateTrustedStoreDirectoryChain(filepath.Dir(resolved)); err != nil {
+		t.Fatalf("temporary directory %q is below a directory that the OSCORE file store does not trust; "+
+			"set TMPDIR to a directory whose ancestors are owned by the current user or root and are "+
+			"not writable by others: %v", dir, err)
+	}
+}
+
+// resolvedPath returns path with every symlink resolved, as it appears in
+// errors of the store.
+func resolvedPath(t *testing.T, path string) string {
+	t.Helper()
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return resolved
+}
+
+// requireErrorContains fails the test unless err is non-nil and its message
+// contains every part.
+func requireErrorContains(t *testing.T, err error, parts ...string) {
+	t.Helper()
+	if err == nil {
+		t.Fatalf("error = nil, want an error containing %q", parts)
+	}
+	for _, part := range parts {
+		if !strings.Contains(err.Error(), part) {
+			t.Fatalf("error = %v, want it to contain %q", err, part)
 		}
 	}
 }
@@ -87,6 +98,17 @@ func TestValidateTrustedStoreDirectory(t *testing.T) {
 	if err := os.Chmod(writable, 0o777); err != nil {
 		t.Fatal(err)
 	}
+	groupWritable := filepath.Join(root, "group-writable")
+	if err := os.Mkdir(groupWritable, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// BSD systems inherit the group of the parent, so set it explicitly.
+	if err := os.Chown(groupWritable, -1, os.Getegid()); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(groupWritable, 0o770); err != nil {
+		t.Fatal(err)
+	}
 	file := filepath.Join(root, "file")
 	if err := os.WriteFile(file, nil, 0o600); err != nil {
 		t.Fatal(err)
@@ -103,13 +125,18 @@ func TestValidateTrustedStoreDirectory(t *testing.T) {
 		{name: "private", path: root},
 		{name: "sticky writable", path: sticky},
 		{name: "writable without sticky bit", path: writable, wantErr: true},
+		{name: "group-writable by the process group", path: groupWritable},
 		{name: "regular file", path: file, wantErr: true},
 		{name: "symlink to trusted directory", path: link, wantErr: true},
 		{name: "missing", path: filepath.Join(root, "missing"), wantErr: true},
 	}
+	creds, err := currentCredentials()
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			err := validateTrustedStoreDirectory(tt.path)
+			err := validateTrustedStoreDirectory(tt.path, creds)
 			if (err != nil) != tt.wantErr {
 				t.Fatalf("validateTrustedStoreDirectory(%q) error = %v, wantErr %v", tt.path, err, tt.wantErr)
 			}
@@ -119,7 +146,6 @@ func TestValidateTrustedStoreDirectory(t *testing.T) {
 
 func TestNewHighWaterFileStoreAllowsConfiguredTrustedSymlink(t *testing.T) {
 	root := privateTempDir(t)
-	skipUnlessTrustedTempAncestors(t, root)
 	target := filepath.Join(root, "target")
 	if err := os.Mkdir(target, 0o700); err != nil {
 		t.Fatal(err)
@@ -141,7 +167,6 @@ func TestNewHighWaterFileStoreAllowsConfiguredTrustedSymlink(t *testing.T) {
 
 func TestNewHighWaterFileStoreAllowsConfiguredSymlinkBelowStickyDirectory(t *testing.T) {
 	root := privateTempDir(t)
-	skipUnlessTrustedTempAncestors(t, root)
 	shared := filepath.Join(root, "shared")
 	if err := os.Mkdir(shared, 0o700); err != nil {
 		t.Fatal(err)
@@ -181,11 +206,10 @@ func TestNewHighWaterFileStoreRejectsAllowedSymlinkWithWritableParent(t *testing
 	if err := os.Symlink(target, link); err != nil {
 		t.Skipf("directory symlinks are unavailable: %v", err)
 	}
-	if _, err := NewHighWaterFileStore(
+	_, err := NewHighWaterFileStore(
 		filepath.Join(link, "nested"), "writable-symlink-parent", WithAllowedSymlinks(link),
-	); err == nil {
-		t.Fatal("NewHighWaterFileStore accepted an allowed symlink with a foreign-writable parent")
-	}
+	)
+	requireErrorContains(t, err, resolvedPath(t, parent), "world-writable without the sticky bit")
 }
 
 func TestHighWaterFileStoreRejectsReplacedDirectoryBeforeOperation(t *testing.T) {
@@ -283,7 +307,7 @@ func TestHighWaterFileStoreCloseReleasesRoot(t *testing.T) {
 }
 
 func TestNewHighWaterFileStoreRejectsConfiguredSymlinkToForeignOwner(t *testing.T) {
-	root := t.TempDir()
+	root := privateTempDir(t)
 	target := filepath.Join(root, "foreign")
 	if err := os.Mkdir(target, 0o700); err != nil {
 		t.Fatal(err)
@@ -299,11 +323,10 @@ func TestNewHighWaterFileStoreRejectsConfiguredSymlinkToForeignOwner(t *testing.
 	if err := os.Symlink(target, link); err != nil {
 		t.Skipf("directory symlinks are unavailable: %v", err)
 	}
-	if _, err := NewHighWaterFileStore(
+	_, err := NewHighWaterFileStore(
 		filepath.Join(link, "nested"), "foreign-symlink", WithAllowedSymlinks(link),
-	); err == nil {
-		t.Fatal("NewHighWaterFileStore accepted a configured symlink to a foreign-owned directory")
-	}
+	)
+	requireErrorContains(t, err, resolvedPath(t, target), "not owned by the current user or root")
 }
 
 func TestHighWaterFileStoreRejectsSymlinkLock(t *testing.T) {
@@ -376,28 +399,37 @@ func TestOpenFileAtRootRejectsSymlink(t *testing.T) {
 }
 
 func TestCheckTrustedDirectory(t *testing.T) {
-	const euid, other = 1000, 1001
+	const euid, otherUID = 1000, 1001
+	const egid, supplementaryGID, otherGID = 100, 200, 300
+	creds := processCredentials{euid: euid, gids: []uint32{egid, supplementaryGID}}
 	tests := []struct {
 		name    string
-		uid     uint32
+		owner   fileOwner
 		mode    os.FileMode
-		wantErr bool
+		wantErr string
 	}{
-		{name: "owned by current user", uid: euid, mode: 0o755},
-		{name: "owned by root", uid: 0, mode: 0o755},
-		{name: "owned by another user", uid: other, mode: 0o755, wantErr: true},
-		{name: "owned by another user and sticky", uid: other, mode: 0o777 | os.ModeSticky, wantErr: true},
-		{name: "sticky world-writable owned by root", uid: 0, mode: 0o777 | os.ModeSticky},
-		{name: "sticky group-writable owned by current user", uid: euid, mode: 0o775 | os.ModeSticky},
-		{name: "world-writable without sticky bit", uid: 0, mode: 0o777, wantErr: true},
-		{name: "group-writable without sticky bit", uid: euid, mode: 0o775, wantErr: true},
+		{name: "owned by current user", owner: fileOwner{uid: euid, gid: otherGID}, mode: 0o755},
+		{name: "owned by root", owner: fileOwner{uid: 0, gid: 0}, mode: 0o755},
+		{name: "owned by another user", owner: fileOwner{uid: otherUID, gid: egid}, mode: 0o755, wantErr: "not owned"},
+		{name: "owned by another user and sticky", owner: fileOwner{uid: otherUID}, mode: 0o777 | os.ModeSticky, wantErr: "not owned"},
+		{name: "sticky world-writable owned by root", owner: fileOwner{uid: 0, gid: otherGID}, mode: 0o777 | os.ModeSticky},
+		{name: "sticky group-writable by another group", owner: fileOwner{uid: euid, gid: otherGID}, mode: 0o775 | os.ModeSticky},
+		{name: "world-writable without sticky bit", owner: fileOwner{uid: 0, gid: egid}, mode: 0o777, wantErr: "world-writable"},
+		{name: "world-writable only without sticky bit", owner: fileOwner{uid: euid, gid: egid}, mode: 0o757, wantErr: "world-writable"},
+		{name: "group-writable by effective group", owner: fileOwner{uid: 0, gid: egid}, mode: 0o775},
+		{name: "group-writable setgid by supplementary group", owner: fileOwner{uid: euid, gid: supplementaryGID}, mode: 0o775 | os.ModeSetgid},
+		{name: "group-writable by another group", owner: fileOwner{uid: euid, gid: otherGID}, mode: 0o775, wantErr: "group-writable"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			err := checkTrustedDirectory("/dir", tt.uid, os.ModeDir|tt.mode, euid)
-			if (err != nil) != tt.wantErr {
-				t.Fatalf("checkTrustedDirectory(uid %d, mode %v) error = %v, wantErr %v", tt.uid, tt.mode, err, tt.wantErr)
+			err := checkTrustedDirectory("/dir", tt.owner, os.ModeDir|tt.mode, creds)
+			if tt.wantErr == "" {
+				if err != nil {
+					t.Fatalf("checkTrustedDirectory(%+v, %v) error = %v, want nil", tt.owner, tt.mode, err)
+				}
+				return
 			}
+			requireErrorContains(t, err, `"/dir"`, tt.wantErr)
 		})
 	}
 }
@@ -428,8 +460,9 @@ func TestCheckPrivateStoreDirectory(t *testing.T) {
 }
 
 // makeForeignDirectoryBelowSticky creates root/shared, a sticky world-writable
-// directory, and root/shared/foreign, a world-writable directory owned by
-// another user. It skips the test when it cannot change the owner.
+// directory, and root/shared/foreign, a directory with mode 0755 owned by
+// another user, so only its owner makes it untrusted. It skips the test when
+// it cannot change the owner.
 func makeForeignDirectoryBelowSticky(t *testing.T, root string) (shared, foreign string) {
 	t.Helper()
 	shared = filepath.Join(root, "shared")
@@ -443,10 +476,10 @@ func makeForeignDirectoryBelowSticky(t *testing.T, root string) (shared, foreign
 	if err := os.Mkdir(foreign, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Chmod(foreign, 0o777); err != nil {
+	if err := os.Chmod(foreign, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := syscall.Chown(foreign, os.Geteuid()+1, -1); err != nil {
+	if err := os.Chown(foreign, os.Geteuid()+1, -1); err != nil {
 		t.Skipf("cannot create a directory owned by another user: %v", err)
 	}
 	return shared, foreign
@@ -454,54 +487,164 @@ func makeForeignDirectoryBelowSticky(t *testing.T, root string) (shared, foreign
 
 func TestNewHighWaterFileStoreRejectsForeignDirectoryBelowSticky(t *testing.T) {
 	root := privateTempDir(t)
-	skipUnlessTrustedTempAncestors(t, root)
 	_, foreign := makeForeignDirectoryBelowSticky(t, root)
 	storeDir := filepath.Join(foreign, "a", "b")
-	if _, err := NewHighWaterFileStore(storeDir, "foreign-below-sticky"); err == nil {
-		t.Fatal("NewHighWaterFileStore accepted a store below a directory owned by another user")
+	_, err := NewHighWaterFileStore(storeDir, "foreign-below-sticky")
+	requireErrorContains(t, err, resolvedPath(t, foreign), "not owned by the current user or root")
+	if _, statErr := os.Lstat(filepath.Join(foreign, "a")); !os.IsNotExist(statErr) {
+		t.Fatalf("directory below an untrusted parent status = %v, want not exist", statErr)
 	}
 }
 
 func TestNewHighWaterFileStoreRejectsForeignDirectoryBelowAllowedSymlink(t *testing.T) {
 	root := privateTempDir(t)
-	skipUnlessTrustedTempAncestors(t, root)
-	shared, _ := makeForeignDirectoryBelowSticky(t, root)
+	shared, foreign := makeForeignDirectoryBelowSticky(t, root)
 	link := filepath.Join(root, "alias")
 	if err := os.Symlink(shared, link); err != nil {
 		t.Skipf("directory symlinks are unavailable: %v", err)
 	}
 	storeDir := filepath.Join(link, "foreign", "a", "b")
-	if _, err := NewHighWaterFileStore(
-		storeDir, "foreign-below-symlink", WithAllowedSymlinks(link),
-	); err == nil {
-		t.Fatal("NewHighWaterFileStore accepted a store below a directory owned by another user")
+	_, err := NewHighWaterFileStore(storeDir, "foreign-below-symlink", WithAllowedSymlinks(link))
+	requireErrorContains(t, err, resolvedPath(t, foreign), "not owned by the current user or root")
+}
+
+func TestNewHighWaterFileStoreRejectsAllowedSymlinkOwnedByAnotherUser(t *testing.T) {
+	root := privateTempDir(t)
+	target := filepath.Join(root, "target")
+	if err := os.Mkdir(target, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(root, "alias")
+	if err := os.Symlink(target, link); err != nil {
+		t.Skipf("directory symlinks are unavailable: %v", err)
+	}
+	if err := os.Lchown(link, os.Geteuid()+1, -1); err != nil {
+		t.Skipf("cannot create a symlink owned by another user: %v", err)
+	}
+	_, err := NewHighWaterFileStore(filepath.Join(link, "nested"), "foreign-symlink-owner", WithAllowedSymlinks(link))
+	requireErrorContains(t, err, link, "not owned by the current user or root")
+}
+
+func TestNewHighWaterFileStoreCreatesNothingBelowUntrustedParent(t *testing.T) {
+	root := privateTempDir(t)
+	parent := filepath.Join(root, "writable")
+	if err := os.Mkdir(parent, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(parent, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	_, err := NewHighWaterFileStore(filepath.Join(parent, "a", "b"), "untrusted-parent")
+	requireErrorContains(t, err, resolvedPath(t, parent), "world-writable without the sticky bit")
+	if _, statErr := os.Lstat(filepath.Join(parent, "a")); !os.IsNotExist(statErr) {
+		t.Fatalf("directory below an untrusted parent status = %v, want not exist", statErr)
 	}
 }
 
-func TestValidateOpenedStoreDirectoryRejectsWritableRoot(t *testing.T) {
-	dir := privateTempDir(t)
+func TestNewHighWaterFileStoreAllowsGroupWritableAncestorOfProcessGroup(t *testing.T) {
+	root := privateTempDir(t)
+	shared := filepath.Join(root, "group-volume")
+	if err := os.Mkdir(shared, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chown(shared, -1, os.Getegid()); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(shared, 0o775|os.ModeSetgid); err != nil {
+		t.Fatal(err)
+	}
+	store, err := NewHighWaterFileStore(filepath.Join(shared, "store"), "group-volume")
+	if err != nil {
+		t.Fatalf("NewHighWaterFileStore rejected a group-writable ancestor of the process group: %v", err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestNewHighWaterFileStoreRejectsGroupWritableAncestorOfAnotherGroup(t *testing.T) {
+	root := privateTempDir(t)
+	shared := filepath.Join(root, "group-volume")
+	if err := os.Mkdir(shared, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	creds, err := currentCredentials()
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherGID := uint32(54321)
+	for slices.Contains(creds.gids, otherGID) {
+		otherGID++
+	}
+	if err = os.Chown(shared, -1, int(otherGID)); err != nil {
+		t.Skipf("cannot change the group of a directory to one the process is not in: %v", err)
+	}
+	if err = os.Chmod(shared, 0o775); err != nil {
+		t.Fatal(err)
+	}
+	_, err = NewHighWaterFileStore(filepath.Join(shared, "store"), "foreign-group-volume")
+	requireErrorContains(t, err, resolvedPath(t, shared), "group-writable by a group the process is not in")
+}
+
+func TestValidateOpenedStoreDirectory(t *testing.T) {
+	t.Run("private", func(t *testing.T) {
+		dir := resolvedPath(t, privateTempDir(t))
+		guard := openTestStoreDirectoryGuard(t, dir)
+		if err := validateOpenedStoreDirectory(guard, dir); err != nil {
+			t.Fatalf("validateOpenedStoreDirectory rejected a private directory: %v", err)
+		}
+	})
+	t.Run("writable after opening", func(t *testing.T) {
+		dir := resolvedPath(t, privateTempDir(t))
+		guard := openTestStoreDirectoryGuard(t, dir)
+		if err := os.Chmod(dir, 0o777); err != nil {
+			t.Fatal(err)
+		}
+		requireErrorContains(t, validateOpenedStoreDirectory(guard, dir), "group- or world-writable")
+	})
+	t.Run("replaced after opening", func(t *testing.T) {
+		root := resolvedPath(t, privateTempDir(t))
+		dir := filepath.Join(root, "store")
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		guard := openTestStoreDirectoryGuard(t, dir)
+		// The replacement is private too: only the identity check rejects it.
+		if err := os.Rename(dir, filepath.Join(root, "moved")); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		requireErrorContains(t, validateOpenedStoreDirectory(guard, dir), "not the validated directory")
+	})
+}
+
+func TestValidateOpenedStoreDirectoryParentRejectsReplacedParent(t *testing.T) {
+	root := resolvedPath(t, privateTempDir(t))
+	parent := filepath.Join(root, "parent")
+	if err := os.Mkdir(parent, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	guard := openTestStoreDirectoryGuard(t, parent)
+	if err := validateOpenedStoreDirectoryParent(guard, parent); err != nil {
+		t.Fatalf("validateOpenedStoreDirectoryParent rejected a trusted parent: %v", err)
+	}
+	if err := os.Rename(parent, filepath.Join(root, "moved")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(parent, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	requireErrorContains(t, validateOpenedStoreDirectoryParent(guard, parent), "not the validated directory")
+}
+
+func openTestStoreDirectoryGuard(t *testing.T, dir string) storeDirectoryGuard {
+	t.Helper()
 	guard, err := newStoreDirectoryGuard(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = closeStoreDirectoryGuard(guard) })
-	if err := validateOpenedStoreDirectory(guard, dir); err != nil {
-		t.Fatalf("validateOpenedStoreDirectory rejected a private directory: %v", err)
-	}
-	// Swap the directory after it was opened: the check must use the open
-	// directory, not the path.
-	moved := dir + ".moved"
-	if err := os.Rename(dir, moved); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(moved) })
-	if err := os.Mkdir(dir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chmod(moved, 0o777); err != nil {
-		t.Fatal(err)
-	}
-	if err := validateOpenedStoreDirectory(guard, dir); err == nil {
-		t.Fatal("validateOpenedStoreDirectory accepted a writable opened directory")
-	}
+	return guard
 }

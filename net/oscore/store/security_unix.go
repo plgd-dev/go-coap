@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"syscall"
 
@@ -36,7 +37,7 @@ func validateStoreDirectoryPath(path string, allowedSymlinks []string) error {
 		}
 		if info.Mode()&os.ModeSymlink != 0 {
 			if isAllowedStoreSymlink(current, allowedSymlinks) {
-				if err := validateStoreSymlinkTarget(current); err != nil {
+				if err := validateAllowedStoreSymlink(current, info); err != nil {
 					return err
 				}
 				continue
@@ -72,6 +73,20 @@ func isAllowedUnixSystemSymlink(path string) bool {
 	}
 }
 
+// validateAllowedStoreSymlink checks an allowed symlink and its target. The
+// symlink must be owned by the current user or root, so no other user can
+// repoint it after its target was validated.
+func validateAllowedStoreSymlink(path string, info os.FileInfo) error {
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return fmt.Errorf("cannot determine owner of allowed OSCORE store symlink %q", path)
+	}
+	if stat.Uid != currentEUID() && stat.Uid != 0 {
+		return fmt.Errorf("allowed OSCORE store symlink %q is not owned by the current user or root", path)
+	}
+	return validateStoreSymlinkTarget(path)
+}
+
 func validateStoreSymlinkTarget(path string) error {
 	resolved, err := filepath.EvalSymlinks(path)
 	if err != nil {
@@ -92,24 +107,31 @@ func validateStoreSymlinkTarget(path string) error {
 }
 
 // validateTrustedStoreDirectoryChain checks every component of resolved, a
-// path returned by EvalSymlinks, including resolved itself, with
-// validateTrustedStoreDirectory.
+// path returned by EvalSymlinks, from the root directory down to and including
+// resolved itself, with validateTrustedStoreDirectory.
 func validateTrustedStoreDirectoryChain(resolved string) error {
+	creds, err := currentCredentials()
+	if err != nil {
+		return err
+	}
 	current := string(filepath.Separator)
+	if err = validateTrustedStoreDirectory(current, creds); err != nil {
+		return fmt.Errorf("validate OSCORE store directory component %q: %w", current, err)
+	}
 	for _, component := range strings.Split(strings.TrimPrefix(resolved, current), current) {
 		if component == "" {
 			continue
 		}
 		current = filepath.Join(current, component)
 		// #nosec G703 -- current is a cleaned component of a resolved store path.
-		if err := validateTrustedStoreDirectory(current); err != nil {
+		if err = validateTrustedStoreDirectory(current, creds); err != nil {
 			return fmt.Errorf("validate OSCORE store directory component %q: %w", current, err)
 		}
 	}
 	return nil
 }
 
-func validateTrustedStoreDirectory(path string) error {
+func validateTrustedStoreDirectory(path string, creds processCredentials) error {
 	// Lstat rather than Stat: path comes from EvalSymlinks, so a symlink here
 	// means the component was swapped after resolution. This only detects a
 	// swap that happened before the check; it cannot prevent one afterwards.
@@ -121,67 +143,134 @@ func validateTrustedStoreDirectory(path string) error {
 	if info.Mode()&os.ModeSymlink != 0 {
 		return fmt.Errorf("%q became a symlink after resolution", path)
 	}
-	uid, err := directoryOwner(path, info)
-	if err != nil {
-		return err
-	}
-	return checkTrustedDirectory(path, uid, info.Mode(), currentEUID())
+	return checkTrustedDirectoryInfo(path, info, creds)
 }
 
-// validateStoreDirectory checks the store directory path after it has been
-// created. Every ancestor of the resolved path must be trusted, and the store
-// directory itself must be private to the current user.
-func validateStoreDirectory(path string) error {
+// validateStoreDirectoryParent checks the existing directory that missing
+// store directories are created in. It returns the resolved path; every
+// component of it must be trusted.
+func validateStoreDirectoryParent(path string) (string, error) {
 	resolved, err := filepath.EvalSymlinks(path)
 	if err != nil {
-		return err
+		return "", err
+	}
+	if err = validateTrustedStoreDirectoryChain(resolved); err != nil {
+		return "", err
+	}
+	return resolved, nil
+}
+
+// validateStoreDirectory checks the store directory after it has been created
+// and returns its resolved path. Every ancestor of the resolved path must be
+// trusted, and the store directory itself must be private to the current user.
+//
+// It resolves symlinks without checking whether they are allowed: the caller
+// must run validateStoreDirectoryPath on path first, which rejects every
+// symlink that is not allowed.
+func validateStoreDirectory(path string) (string, error) {
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return "", err
 	}
 	if err = validateTrustedStoreDirectoryChain(filepath.Dir(resolved)); err != nil {
-		return err
+		return "", err
 	}
 	// #nosec G703 -- resolved is the caller-selected store root without symlinks.
 	info, err := os.Lstat(resolved)
 	if err != nil {
-		return err
+		return "", err
 	}
-	return checkPrivateStoreDirectoryInfo(resolved, info)
+	if err = checkPrivateStoreDirectoryInfo(resolved, info); err != nil {
+		return "", err
+	}
+	return resolved, nil
 }
 
-// validateOpenedStoreDirectory checks the owner and mode of the directory the
-// guard holds open, so a directory swapped in after validateStoreDirectory and
-// before os.OpenRoot is rejected.
-func validateOpenedStoreDirectory(guard storeDirectoryGuard, path string) error {
+// validateOpenedStoreDirectory checks that the guard holds the validated
+// store directory open and that it is still private to the current user. A
+// directory swapped in after validation and before os.OpenRoot is rejected.
+func validateOpenedStoreDirectory(guard storeDirectoryGuard, validated string) error {
+	info, err := openedStoreDirectoryInfo(guard, validated)
+	if err != nil {
+		return err
+	}
+	return checkPrivateStoreDirectoryInfo(validated, info)
+}
+
+// validateOpenedStoreDirectoryParent checks that the guard holds the validated
+// parent directory open and that it is still trusted.
+func validateOpenedStoreDirectoryParent(guard storeDirectoryGuard, validated string) error {
+	info, err := openedStoreDirectoryInfo(guard, validated)
+	if err != nil {
+		return err
+	}
+	creds, err := currentCredentials()
+	if err != nil {
+		return err
+	}
+	return checkTrustedDirectoryInfo(validated, info, creds)
+}
+
+func openedStoreDirectoryInfo(guard storeDirectoryGuard, validated string) (os.FileInfo, error) {
 	rooted, ok := guard.(*unixStoreDirectoryGuard)
 	if !ok {
-		return fmt.Errorf("unexpected OSCORE store directory guard for %q", path)
+		return nil, fmt.Errorf("unexpected OSCORE store directory guard for %q", validated)
 	}
-	info, err := rooted.root.Stat(".")
+	openedInfo, err := rooted.root.Stat(".")
 	if err != nil {
-		return fmt.Errorf("stat rooted OSCORE store directory: %w", err)
+		return nil, fmt.Errorf("stat rooted OSCORE store directory: %w", err)
 	}
-	return checkPrivateStoreDirectoryInfo(path, info)
+	// #nosec G703 -- validated is a resolved path checked by the caller.
+	validatedInfo, err := os.Lstat(validated)
+	if err != nil {
+		return nil, fmt.Errorf("stat validated OSCORE store directory: %w", err)
+	}
+	if !os.SameFile(openedInfo, validatedInfo) {
+		return nil, fmt.Errorf("opened OSCORE store directory is not the validated directory %q", validated)
+	}
+	return openedInfo, nil
 }
 
 func checkPrivateStoreDirectoryInfo(path string, info os.FileInfo) error {
 	if info.Mode()&os.ModeSymlink != 0 {
 		return fmt.Errorf("%q is a symlink", path)
 	}
-	uid, err := directoryOwner(path, info)
+	owner, err := directoryOwner(path, info)
 	if err != nil {
 		return err
 	}
-	return checkPrivateStoreDirectory(path, uid, info.Mode(), currentEUID())
+	return checkPrivateStoreDirectory(path, owner.uid, info.Mode(), currentEUID())
 }
 
-func directoryOwner(path string, info os.FileInfo) (uint32, error) {
+func checkTrustedDirectoryInfo(path string, info os.FileInfo, creds processCredentials) error {
+	owner, err := directoryOwner(path, info)
+	if err != nil {
+		return err
+	}
+	return checkTrustedDirectory(path, owner, info.Mode(), creds)
+}
+
+// fileOwner is the owning user and group of a file.
+type fileOwner struct {
+	uid uint32
+	gid uint32
+}
+
+// processCredentials is the effective user and every group of the process.
+type processCredentials struct {
+	euid uint32
+	gids []uint32
+}
+
+func directoryOwner(path string, info os.FileInfo) (fileOwner, error) {
 	if !info.IsDir() {
-		return 0, fmt.Errorf("%q is not a directory", path)
+		return fileOwner{}, fmt.Errorf("%q is not a directory", path)
 	}
 	stat, ok := info.Sys().(*syscall.Stat_t)
 	if !ok {
-		return 0, fmt.Errorf("cannot determine owner of %q", path)
+		return fileOwner{}, fmt.Errorf("cannot determine owner of %q", path)
 	}
-	return stat.Uid, nil
+	return fileOwner{uid: stat.Uid, gid: stat.Gid}, nil
 }
 
 func currentEUID() uint32 {
@@ -189,17 +278,43 @@ func currentEUID() uint32 {
 	return uint32(os.Geteuid())
 }
 
+func currentCredentials() (processCredentials, error) {
+	groups, err := os.Getgroups()
+	if err != nil {
+		return processCredentials{}, fmt.Errorf("get process groups: %w", err)
+	}
+	// #nosec G115 -- Unix group IDs are uint32.
+	gids := []uint32{uint32(os.Getegid())}
+	for _, gid := range groups {
+		// #nosec G115 -- Unix group IDs are uint32.
+		gids = append(gids, uint32(gid))
+	}
+	return processCredentials{euid: currentEUID(), gids: gids}, nil
+}
+
 // checkTrustedDirectory is the trust rule for every ancestor of the store
-// directory: it must be owned by the current user or root, and it may be
-// group- or world-writable only when it is sticky. A sticky directory such as
-// /tmp, /var/tmp or /dev/shm stops other users from renaming or removing
-// entries they do not own, so they cannot swap the next component.
-func checkTrustedDirectory(path string, uid uint32, mode os.FileMode, euid uint32) error {
-	if uid != euid && uid != 0 {
+// directory, from the root directory down:
+//   - it must be owned by the current user or root;
+//   - if it is world-writable, it must be sticky;
+//   - if it is group-writable and not sticky, its group must be the effective
+//     group or a supplementary group of the process.
+//
+// A sticky directory such as /tmp, /var/tmp or /dev/shm stops other users
+// from renaming or removing entries they do not own, so they cannot swap the
+// next component. Members of a group the process belongs to are in the same
+// trust domain as the process, as with a Kubernetes fsGroup volume.
+func checkTrustedDirectory(path string, owner fileOwner, mode os.FileMode, creds processCredentials) error {
+	if owner.uid != creds.euid && owner.uid != 0 {
 		return fmt.Errorf("directory %q is not owned by the current user or root", path)
 	}
-	if mode.Perm()&0o022 != 0 && mode&os.ModeSticky == 0 {
-		return fmt.Errorf("directory %q is group- or world-writable", path)
+	if mode&os.ModeSticky != 0 {
+		return nil
+	}
+	if mode.Perm()&0o002 != 0 {
+		return fmt.Errorf("directory %q is world-writable without the sticky bit", path)
+	}
+	if mode.Perm()&0o020 != 0 && !slices.Contains(creds.gids, owner.gid) {
+		return fmt.Errorf("directory %q is group-writable by a group the process is not in", path)
 	}
 	return nil
 }

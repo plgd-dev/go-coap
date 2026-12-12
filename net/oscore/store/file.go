@@ -120,10 +120,9 @@ func WithSingleProcessOnly() HighWaterFileStoreOption {
 // targets are checked like any other, so a store directory below /tmp or
 // /var on darwin is accepted whenever the rest of its path is trusted.
 //
-// On Unix-like systems, every component of the resolved store path must be
-// owned by the current user or root, and may be group- or world-writable only
-// when it is sticky. The store directory itself must be owned by the current
-// user and must not be group- or world-writable.
+// An allowed symlink must itself be owned by the current user or root, and
+// its target must pass the same checks as the rest of the path; see
+// NewHighWaterFileStore.
 func WithAllowedSymlinks(paths ...string) HighWaterFileStoreOption {
 	return HighWaterFileStoreOption{allowedSymlinks: append([]string(nil), paths...)}
 }
@@ -237,6 +236,17 @@ type replayHighWaterPendingFile struct {
 // platforms that cannot sync directory metadata, dir must already exist.
 // Call Close when the store is no longer needed to release its rooted
 // directory handle.
+//
+// On Unix-like systems, dir must not contain symlinks other than those
+// allowed by WithAllowedSymlinks. Every directory of the resolved path, from
+// the root directory down to the parent of the store directory, must be:
+//   - owned by the current user or root;
+//   - sticky, if it is world-writable;
+//   - sticky or owned by the effective group or a supplementary group of the
+//     process, if it is group-writable.
+//
+// The store directory itself must be owned by the current user and must not
+// be group- or world-writable.
 func NewHighWaterFileStore(dir, id string, options ...HighWaterFileStoreOption) (*HighWaterFileStore, error) {
 	if id == "" {
 		return nil, ErrInvalidStoreID
@@ -287,41 +297,69 @@ func prepareStoreDirectory(dir string, allowedSymlinks []string) (string, storeD
 	if err = validateStoreDirectoryPath(absoluteDir, allowedSymlinks); err != nil {
 		return "", nil, fmt.Errorf("validate OSCORE file store directory path: %w", err)
 	}
-	missing, existingParent, err := findMissingStoreDirectories(absoluteDir)
-	if err != nil {
-		return "", nil, fmt.Errorf("locate OSCORE store directory parent: %w", err)
-	}
-	creationGuard, err := newStoreDirectoryGuard(existingParent)
-	if err != nil {
-		return "", nil, fmt.Errorf("secure OSCORE store directory parent: %w", err)
-	}
-	err = creationGuard.withOperation(func() error {
-		if rooted, ok := creationGuard.(interface{ fileRoot() *os.Root }); ok {
-			return createStoreDirectoryAt(rooted.fileRoot(), existingParent, missing)
-		}
-		return createStoreDirectory(absoluteDir, syncDirectory)
-	})
-	if closeErr := closeStoreDirectoryGuard(creationGuard); err == nil && closeErr != nil {
-		err = closeErr
-	}
-	if err != nil {
-		return "", nil, fmt.Errorf("create OSCORE file store directory: %w", err)
+	if err = createStoreDirectoriesUnderTrustedParent(absoluteDir); err != nil {
+		return "", nil, err
 	}
 	if err = validateStoreDirectoryPath(absoluteDir, allowedSymlinks); err != nil {
 		return "", nil, fmt.Errorf("validate OSCORE file store directory path: %w", err)
 	}
-	if err = validateStoreDirectory(absoluteDir); err != nil {
-		return "", nil, fmt.Errorf("validate OSCORE file store directory: %w", err)
+	directoryGuard, err := openValidatedStoreDirectory(absoluteDir)
+	if err != nil {
+		return "", nil, err
+	}
+	return absoluteDir, directoryGuard, nil
+}
+
+// createStoreDirectoriesUnderTrustedParent creates the missing directories of
+// absoluteDir below its deepest existing ancestor, after checking that the
+// ancestor is trusted and is the directory the creation guard holds open.
+func createStoreDirectoriesUnderTrustedParent(absoluteDir string) error {
+	missing, existingParent, err := findMissingStoreDirectories(absoluteDir)
+	if err != nil {
+		return fmt.Errorf("locate OSCORE store directory parent: %w", err)
+	}
+	validatedParent, err := validateStoreDirectoryParent(existingParent)
+	if err != nil {
+		return fmt.Errorf("validate OSCORE store directory parent: %w", err)
+	}
+	creationGuard, err := newStoreDirectoryGuard(existingParent)
+	if err != nil {
+		return fmt.Errorf("secure OSCORE store directory parent: %w", err)
+	}
+	err = validateOpenedStoreDirectoryParent(creationGuard, validatedParent)
+	if err == nil {
+		err = creationGuard.withOperation(func() error {
+			if rooted, ok := creationGuard.(interface{ fileRoot() *os.Root }); ok {
+				return createStoreDirectoryAt(rooted.fileRoot(), existingParent, missing)
+			}
+			return createStoreDirectory(absoluteDir, syncDirectory)
+		})
+	}
+	if closeErr := closeStoreDirectoryGuard(creationGuard); err == nil && closeErr != nil {
+		err = closeErr
+	}
+	if err != nil {
+		return fmt.Errorf("create OSCORE file store directory: %w", err)
+	}
+	return nil
+}
+
+// openValidatedStoreDirectory validates the store directory and opens its
+// guard, then checks that the guard holds the validated directory open.
+func openValidatedStoreDirectory(absoluteDir string) (storeDirectoryGuard, error) {
+	validatedDir, err := validateStoreDirectory(absoluteDir)
+	if err != nil {
+		return nil, fmt.Errorf("validate OSCORE file store directory: %w", err)
 	}
 	directoryGuard, err := newStoreDirectoryGuard(absoluteDir)
 	if err != nil {
-		return "", nil, fmt.Errorf("secure OSCORE store directory: %w", err)
+		return nil, fmt.Errorf("secure OSCORE store directory: %w", err)
 	}
-	if err = validateOpenedStoreDirectory(directoryGuard, absoluteDir); err != nil {
+	if err = validateOpenedStoreDirectory(directoryGuard, validatedDir); err != nil {
 		_ = closeStoreDirectoryGuard(directoryGuard)
-		return "", nil, fmt.Errorf("validate opened OSCORE file store directory: %w", err)
+		return nil, fmt.Errorf("validate opened OSCORE file store directory: %w", err)
 	}
-	return absoluteDir, directoryGuard, nil
+	return directoryGuard, nil
 }
 
 func createStoreDirectoryAt(root *os.Root, existing string, missing []string) error {
