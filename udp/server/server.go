@@ -1527,26 +1527,33 @@ func (s *Server) evictIdleConnLocked(now time.Time, endpoint string) *connCloser
 		}
 		prev := e.Prev()
 		c, ok := e.Value.(*connCloser)
-		if !ok {
+		if !ok || now.Sub(c.lastReceived) < minIdle {
 			return nil
 		}
-		if now.Sub(c.lastReceived) < minIdle {
-			return nil
-		}
-		if c.endpoint == endpoint && s.closingPeers[endpoint]+1 >= s.maxClosingConnsPerPeer {
-			e = prev
-			continue
-		}
-		if s.evictableLocked(c, now, minIdle, grace) {
-			c.startLocked()
+		if s.evictCandidateLocked(e, c, now, minIdle, grace, endpoint) {
 			return c
-		}
-		if !c.lastReceived.IsZero() || !s.locallyProtectedLocked(c, now, grace) {
-			s.evictionOrder.MoveToFront(e)
 		}
 		e = prev
 	}
 	return nil
+}
+
+// evictCandidateLocked starts closing c, the connection of e in
+// evictionOrder, and reports true if it may be evicted for a new connection
+// of endpoint. Otherwise it reorders e as evictIdleConnLocked describes and
+// reports false. Caller holds connsMutex.
+func (s *Server) evictCandidateLocked(e *list.Element, c *connCloser, now time.Time, minIdle, grace time.Duration, endpoint string) bool {
+	if c.endpoint == endpoint && s.closingPeers[endpoint]+1 >= s.maxClosingConnsPerPeer {
+		return false
+	}
+	if s.evictableLocked(c, now, minIdle, grace) {
+		c.startLocked()
+		return true
+	}
+	if !c.lastReceived.IsZero() || !s.locallyProtectedLocked(c, now, grace) {
+		s.evictionOrder.MoveToFront(e)
+	}
+	return false
 }
 
 // locallyProtectedLocked reports whether NewConn is returning c (pinned) or
