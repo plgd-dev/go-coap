@@ -675,9 +675,9 @@ func startWaitingHandlers(t *testing.T, cc *waitingHandlerTestClient, queueSize,
 	require.Equal(t, queueSize, cc.waitingHandOffs())
 }
 
-// Handlers that wait after HandOffBeforeWait replace the loop at most queue
-// size times, however many messages arrive; the other messages wait in the
-// queue until the handlers return.
+// At most queue size hand-offs by HandOffBeforeWait wait at once, however
+// many messages arrive: the next handler waits on the loop, and the other
+// messages wait in the queue until the waits end.
 func TestReceivedMessageReaderBoundsHandOffsBeforeWait(t *testing.T) {
 	const queueSize = 2
 	const numMessages = 10

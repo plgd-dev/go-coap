@@ -1087,10 +1087,13 @@ func TestConnWithCSMExchangeTimeout(t *testing.T) {
 	}
 }
 
-// A handler of the client sends a request while another request holds the
-// only slot of the parallel request limit. The response that frees the slot
-// is read by the reader of received messages, which runs the handler, so the
-// handler must hand the reader over before it waits for the slot.
+// A handler of the client, /trigger, sends a request while a request of
+// another handler, /a, holds the only slot of the parallel request limit. The
+// server sends /trigger before the response that frees the slot, so the reader
+// runs /trigger first: unless it hands the reader over before it waits, the
+// response is never read. /a hands the reader over once, when its request is
+// written, while the reader runs /a itself, so that hand-off cannot let
+// /trigger pass.
 func TestConnHandlerRequestWaitsForRequestLimit(t *testing.T) {
 	l, err := coapNet.NewTCPListener("tcp", "")
 	require.NoError(t, err)
@@ -1099,32 +1102,32 @@ func TestConnHandlerRequestWaitsForRequestLimit(t *testing.T) {
 	}()
 	var wg sync.WaitGroup
 	defer wg.Wait()
-	// closed by the client's handler just before it sends its request
-	handlerWaits := make(chan struct{})
 
+	sendRequest := func(cc *client.Conn, path string, token message.Token) error {
+		req := cc.AcquireMessage(cc.Context())
+		defer cc.ReleaseMessage(req)
+		req.SetCode(codes.GET)
+		req.SetToken(token)
+		if errP := req.SetPath(path); errP != nil {
+			return errP
+		}
+		return cc.WriteMessage(req)
+	}
 	s := NewServer(options.WithHandlerFunc(func(w *responsewriter.ResponseWriter[*client.Conn], r *pool.Message) {
 		path, errP := r.Path()
 		if errP != nil {
-			// a response to /trigger that comes after the connection closed
+			// the responses to /a and /trigger
 			return
 		}
-		if path == "/slow" {
-			cc := w.Conn()
-			go func() {
-				ctx, cancel := context.WithTimeout(cc.Context(), 4*time.Second)
-				defer cancel()
-				resp, errG := cc.Get(ctx, "/trigger")
-				if errG == nil {
-					cc.ReleaseMessage(resp)
-				}
-			}()
-			// answer /slow only once the client's handler waits for the slot
-			select {
-			case <-handlerWaits:
-			case <-time.After(2 * time.Second):
-				t.Error("the client's handler did not start")
+		switch path {
+		case "/start":
+			if errS := sendRequest(w.Conn(), "/a", message.Token{0x55}); errS != nil {
+				t.Error(errS)
 			}
-			time.Sleep(50 * time.Millisecond)
+		case "/slow":
+			if errS := sendRequest(w.Conn(), "/trigger", message.Token{0x77}); errS != nil {
+				t.Error(errS)
+			}
 		}
 		if errS := w.SetResponse(codes.Content, message.TextPlain, bytes.NewReader([]byte(path))); errS != nil {
 			t.Error(errS)
@@ -1139,16 +1142,27 @@ func TestConnHandlerRequestWaitsForRequestLimit(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
+	slowErr := make(chan error, 1)
 	triggerErr := make(chan error, 1)
-	var cc *client.Conn
-	cc, err = Dial(l.Addr().String(), options.WithMux(mux.HandlerFunc(func(w mux.ResponseWriter, _ *mux.Message) {
-		close(handlerWaits)
-		resp, errG := cc.Get(ctx, "/other")
+	get := func(cc *client.Conn, path string) error {
+		resp, errG := cc.Get(ctx, path)
 		if errG == nil {
 			cc.ReleaseMessage(resp)
 		}
-		triggerErr <- errG
-		_ = w.SetResponse(codes.Content, message.TextPlain, bytes.NewReader([]byte("done")))
+		return errG
+	}
+	var cc *client.Conn
+	cc, err = Dial(l.Addr().String(), options.WithMux(mux.HandlerFunc(func(w mux.ResponseWriter, r *mux.Message) {
+		path, _ := r.Options().Path()
+		switch path {
+		case "/a":
+			slowErr <- get(cc, "/slow")
+		case "/trigger":
+			triggerErr <- get(cc, "/other")
+		}
+		if errS := w.SetResponse(codes.Content, message.TextPlain, bytes.NewReader([]byte("done"))); errS != nil {
+			t.Error(errS)
+		}
 	})))
 	require.NoError(t, err)
 	defer func() {
@@ -1156,14 +1170,14 @@ func TestConnHandlerRequestWaitsForRequestLimit(t *testing.T) {
 		<-cc.Done()
 	}()
 
-	resp, err := cc.Get(ctx, "/slow")
-	require.NoError(t, err)
-	cc.ReleaseMessage(resp)
-	select {
-	case errG := <-triggerErr:
-		require.NoError(t, errG)
-	case <-ctx.Done():
-		require.Fail(t, "the handler request did not complete")
+	require.NoError(t, get(cc, "/start"))
+	for _, ch := range []chan error{slowErr, triggerErr} {
+		select {
+		case errG := <-ch:
+			require.NoError(t, errG)
+		case <-ctx.Done():
+			require.Fail(t, "a handler request did not complete")
+		}
 	}
 }
 
@@ -1215,9 +1229,11 @@ func TestConnHandlersWaitingForRequestLimitAreBounded(t *testing.T) {
 		<-cc.Done()
 	}()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
-	defer cancel()
+	// The requests are never answered; they end with the test.
+	ctx, cancel := context.WithCancel(context.Background())
 	var requests sync.WaitGroup
+	defer requests.Wait()
+	defer cancel()
 	for range numRequests {
 		requests.Add(1)
 		go func() {
@@ -1228,13 +1244,16 @@ func TestConnHandlersWaitingForRequestLimitAreBounded(t *testing.T) {
 			}
 		}()
 	}
-	requests.Wait()
-	// The first handler holds the slot and hands the reader over after its
-	// request is written; at most queueSize handlers wait after a hand-off,
-	// and one more waits on the reading loop.
-	got := entered.Load()
-	require.Greater(t, got, int32(2), "handlers waiting for the slot did not hand the reader over")
-	require.LessOrEqual(t, got, int32(queueSize+2))
+	// The first handler holds the slot and hands the reader over once its
+	// request is written (not bounded); then queueSize handlers wait for the
+	// slot after a hand-off, and one more waits for it on the reading loop.
+	const bound = queueSize + 2
+	require.Eventually(t, func() bool {
+		return entered.Load() == bound
+	}, 2*time.Second, 10*time.Millisecond, "handlers waiting for the slot did not hand the reader over")
+	require.Never(t, func() bool {
+		return entered.Load() > bound
+	}, 200*time.Millisecond, 10*time.Millisecond, "more handlers started than the bound allows")
 
 	// Closing the connection of the waiting handlers lets them all return.
 	require.NoError(t, (<-serverConn).Close())

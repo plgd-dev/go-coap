@@ -270,7 +270,13 @@ func TestConnBlockwiseNotificationsDuringConfirmableRequest(t *testing.T) {
 	defer wg.Wait()
 
 	payload := make([]byte, 2048)
-	var observerToken message.Token
+	// The handler of the registration sets it, the handler of /slow reads it.
+	var observerToken atomic.Pointer[message.Token]
+	// Each notification may make the client wait for the slot that /slow
+	// holds, to get the other blocks; keep them below the bound of the
+	// hand-offs before such waits, the queue size.
+	const queueSize = 16
+	const numNotifications = queueSize / 2
 	s := udp.NewServer(options.WithHandlerFunc(func(w *responsewriter.ResponseWriter[*client.Conn], r *pool.Message) {
 		notify := func(seq uint32) {
 			cc := w.Conn()
@@ -278,7 +284,7 @@ func TestConnBlockwiseNotificationsDuringConfirmableRequest(t *testing.T) {
 			defer cc.ReleaseMessage(n)
 			n.SetType(message.NonConfirmable)
 			n.SetCode(codes.Content)
-			n.SetToken(observerToken)
+			n.SetToken(*observerToken.Load())
 			n.SetContentFormat(message.TextPlain)
 			n.SetBody(bytes.NewReader(payload))
 			n.SetObserve(seq)
@@ -291,7 +297,7 @@ func TestConnBlockwiseNotificationsDuringConfirmableRequest(t *testing.T) {
 		}
 		switch {
 		case path == "/slow":
-			for seq := uint32(2); seq < 32; seq++ {
+			for seq := uint32(2); seq < 2+numNotifications; seq++ {
 				notify(seq)
 			}
 			time.Sleep(200 * time.Millisecond)
@@ -299,7 +305,8 @@ func TestConnBlockwiseNotificationsDuringConfirmableRequest(t *testing.T) {
 				t.Error(errS)
 			}
 		case r.HasOption(message.Observe):
-			observerToken = r.Token()
+			token := r.Token()
+			observerToken.Store(&token)
 			notify(1)
 		default:
 			assert.NoError(t, w.SetResponse(codes.Content, message.TextPlain, bytes.NewReader(payload)))
@@ -312,7 +319,7 @@ func TestConnBlockwiseNotificationsDuringConfirmableRequest(t *testing.T) {
 		assert.NoError(t, s.Serve(l))
 	}()
 
-	cc, err := udp.Dial(l.LocalAddr().String())
+	cc, err := udp.Dial(l.LocalAddr().String(), options.WithReceivedMessageQueueSize(queueSize))
 	require.NoError(t, err)
 	defer func() {
 		require.NoError(t, cc.Close())
