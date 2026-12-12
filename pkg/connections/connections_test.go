@@ -23,7 +23,9 @@ func (c *testConn) Close() error             { c.closes.Add(1); return nil }
 func (c *testConn) RemoteAddr() net.Addr     { return c.remote }
 func (c *testConn) CheckExpirations(time.Time) {
 	c.checks.Add(1)
-	c.check()
+	if c.check != nil {
+		c.check()
+	}
 }
 
 func TestCheckExpirationsDoesNotWaitForSlowConnections(t *testing.T) {
@@ -103,14 +105,6 @@ func TestConnectionsWithSameRemoteAddressAreTrackedIndependently(t *testing.T) {
 		remote: addr,
 		check:  func() { secondChecked <- struct{}{} },
 	}
-	waitChecked := func(ch <-chan struct{}, msg string) {
-		t.Helper()
-		select {
-		case <-ch:
-		case <-time.After(time.Second):
-			t.Fatal(msg)
-		}
-	}
 
 	// The peer reconnects from the same address while the previous connection
 	// is still being torn down: both must stay tracked.
@@ -118,8 +112,13 @@ func TestConnectionsWithSameRemoteAddressAreTrackedIndependently(t *testing.T) {
 	c.Store(second)
 	require.Equal(t, 2, c.length())
 	c.CheckExpirations(time.Now())
-	waitChecked(firstChecked, "previous connection is no longer monitored")
-	waitChecked(secondChecked, "reconnected connection is not monitored")
+	waitSignal(t, firstChecked, "previous connection is no longer monitored")
+	waitSignal(t, secondChecked, "reconnected connection is not monitored")
+	// The signal comes before the check returns: wait for it to return, or
+	// the next CheckExpirations skips the still running check.
+	waitCheckDone(t, c, second)
+	// Close closes the connections but keeps tracking them: their serving
+	// goroutines delete them when they end, as done below.
 	c.Close()
 	require.EqualValues(t, 1, first.closes.Load())
 	require.EqualValues(t, 1, second.closes.Load())
@@ -129,7 +128,7 @@ func TestConnectionsWithSameRemoteAddressAreTrackedIndependently(t *testing.T) {
 	c.Delete(first)
 	require.Equal(t, 1, c.length())
 	c.CheckExpirations(time.Now())
-	waitChecked(secondChecked, "deleting one connection removed another connection with the same remote address")
+	waitSignal(t, secondChecked, "deleting one connection removed another connection with the same remote address")
 	require.EqualValues(t, 1, first.checks.Load())
 
 	c.Delete(second)

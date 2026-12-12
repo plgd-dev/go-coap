@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"reflect"
 	"sync"
 	"time"
 
@@ -20,6 +21,13 @@ func New() *Connections {
 	}
 }
 
+// Connection is a connection tracked by Connections. A Connection is tracked by
+// its identity, so implementations should be comparable values, typically
+// pointers: then each connection is tracked on its own even when it shares its
+// remote address with another one. A Connection whose dynamic value is not
+// comparable is tracked by its remote address instead: storing it replaces any
+// other non-comparable connection tracked for that address, and deleting any of
+// them stops tracking the address.
 type Connection interface {
 	Context() context.Context
 	CheckExpirations(now time.Time)
@@ -32,11 +40,31 @@ type monitored struct {
 	checking atomic.Bool
 }
 
+// remoteAddrKey keys a connection whose dynamic value is not comparable.
+type remoteAddrKey string
+
+// key returns the key that tracks conn: conn itself when its dynamic value is
+// comparable, otherwise its remote address. A non-comparable map key would
+// panic.
+func key(conn Connection) interface{} {
+	if reflect.ValueOf(conn).Comparable() {
+		return conn
+	}
+	return remoteAddrKey(conn.RemoteAddr().String())
+}
+
 // Store tracks conn independently from other connections with the same remote
-// address. Connection implementations must be comparable values, typically
-// pointers.
+// address; see Connection. Storing a tracked comparable connection again keeps
+// its current state, such as a check in progress.
 func (c *Connections) Store(conn Connection) {
-	c.data.Store(conn, &monitored{Connection: conn})
+	k := key(conn)
+	m := &monitored{Connection: conn}
+	if _, ok := k.(remoteAddrKey); ok {
+		// Another connection may hold the key: the newest one wins.
+		c.data.Store(k, m)
+		return
+	}
+	c.data.LoadOrStore(k, m)
 }
 
 func (c *Connections) length() int {
@@ -86,6 +114,9 @@ func (c *Connections) Close() {
 	}
 }
 
+// Delete stops tracking conn. It removes only conn itself, not another
+// connection with the same remote address (unless conn is not comparable; see
+// Connection). Deleting a connection that is not tracked does nothing.
 func (c *Connections) Delete(conn Connection) {
-	c.data.Delete(conn)
+	c.data.Delete(key(conn))
 }
