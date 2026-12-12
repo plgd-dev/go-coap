@@ -438,6 +438,9 @@ func block2PayloadPositionOf(position block2Position, payload fetchPayload) bloc
 
 var (
 	errReceivingMessagesCacheFull = errors.New("receiving messages cache is full")
+	// errReceivedBlockWaitAbandoned reports that a block stopped waiting for
+	// its transfer because its own context ended; the transfer is intact.
+	errReceivedBlockWaitAbandoned = errors.New("block stopped waiting for its transfer")
 	errNoPairedRequest            = errors.New("cannot request body without paired request")
 	errBlock2PeerEndpointMismatch = errors.New("block2 response peer endpoint does not match request")
 )
@@ -2207,6 +2210,15 @@ func (b *BlockWise[C]) sendServiceUnavailable(w *responsewriter.ResponseWriter[C
 	blocks.SendServiceUnavailable(b.cc, w, token)
 }
 
+// receivedBlockRetryAfter is the Max-Age, in seconds, of the 5.03 response to
+// a block that stopped waiting for its transfer.
+const receivedBlockRetryAfter = 1
+
+func (b *BlockWise[C]) sendServiceUnavailableRetryAfter(w *responsewriter.ResponseWriter[C], token message.Token, maxAge uint32) {
+	b.sendServiceUnavailable(w, token)
+	w.Message().SetOptionUint32(message.MaxAge, maxAge)
+}
+
 // sendEntityTooLarge responds with 4.13 and the size limit in Size1 (RFC 7959
 // §4): the smaller of the limits the request is subject to. The reassembled
 // payload limit applies to a request without OSCORE only if it is not limited
@@ -2546,6 +2558,13 @@ func (b *BlockWise[C]) handleReceiveError(w *responsewriter.ResponseWriter[C], r
 	switch {
 	case errors.Is(err, errReceivingMessagesCacheFull):
 		b.sendServiceUnavailable(w, r.token)
+	case errors.Is(err, errReceivedBlockWaitAbandoned):
+		// The transfer is intact, so 4.08 (RFC 7959 section 2.9.2) would
+		// wrongly make the client restart it. Leaving the response empty is
+		// no better: UDP would answer a CON block with an Empty ACK and the
+		// client would wait for a response that never comes. 5.03 with
+		// Max-Age (RFC 7252 section 5.9.3.4) asks it to send the block again.
+		b.sendServiceUnavailableRetryAfter(w, r.token, receivedBlockRetryAfter)
 	case errors.Is(err, ErrRequestEntityTooLarge) && r.hasBlock1:
 		b.sendEntityTooLarge(w, r.token, r.options.HasOption(message.OSCORE))
 	default:
@@ -3258,7 +3277,7 @@ func acquireMessageGuard(ctx context.Context, mg *messageGuard) error {
 		ctx = context.Background()
 	}
 	if err := mg.Acquire(ctx, 1); err != nil {
-		return fmt.Errorf("processReceivedMessage: cannot lock message: %w", err)
+		return fmt.Errorf("processReceivedMessage: cannot lock message: %w: %w", errReceivedBlockWaitAbandoned, err)
 	}
 	return nil
 }

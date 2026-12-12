@@ -3,9 +3,12 @@ package blockwise
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"net"
+	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/plgd-dev/go-coap/v3/message"
@@ -75,6 +78,7 @@ type block1Response struct {
 	code   codes.Code
 	size1  uint32
 	block1 *uint32
+	maxAge *uint32
 }
 
 func (b *block1Receiver) send(num int64, more bool, size1 ...uint32) block1Response {
@@ -112,6 +116,18 @@ func (b *block1Receiver) sendPayloadWithMetadata(
 	blockReq block1Request,
 	controlMessage *coapNet.ControlMessage,
 ) block1Response {
+	resp, err := b.trySendPayloadWithMetadata(ctx, blockReq, controlMessage)
+	require.NoError(b.t, err)
+	return resp
+}
+
+// trySendPayloadWithMetadata is sendPayloadWithMetadata for a goroutine other
+// than the test's: it reports failures instead of stopping the test.
+func (b *block1Receiver) trySendPayloadWithMetadata(
+	ctx context.Context,
+	blockReq block1Request,
+	controlMessage *coapNet.ControlMessage,
+) (block1Response, error) {
 	req := b.cc.AcquireMessage(ctx)
 	defer b.cc.ReleaseMessage(req)
 	req.SetCode(codes.PUT)
@@ -127,10 +143,14 @@ func (b *block1Receiver) sendPayloadWithMetadata(
 		req.SetOptionBytes(message.OSCORE, []byte{0})
 	}
 	if blockReq.path != "" {
-		require.NoError(b.t, req.SetPath(blockReq.path))
+		if err := req.SetPath(blockReq.path); err != nil {
+			return block1Response{}, err
+		}
 	}
 	block, err := EncodeBlockOption(SZX1024, blockReq.num, blockReq.more)
-	require.NoError(b.t, err)
+	if err != nil {
+		return block1Response{}, err
+	}
 	req.SetOptionUint32(message.Block1, block)
 	for _, v := range blockReq.size1 {
 		req.SetOptionUint32(message.Size1, v)
@@ -139,9 +159,13 @@ func (b *block1Receiver) sendPayloadWithMetadata(
 
 	w := responsewriter.New(b.cc.AcquireMessage(b.t.Context()), b.cc)
 	defer func() { b.cc.ReleaseMessage(w.Message()) }()
+	var handlerErr error
 	b.bw.Handle(w, req, SZX1024, 64*1024, b.remote, func(w *responsewriter.ResponseWriter[*testClient], r *pool.Message) {
 		body, errR := r.ReadBody()
-		require.NoError(b.t, errR)
+		if errR != nil {
+			handlerErr = errR
+			return
+		}
 		b.delivered = append(b.delivered, body)
 		b.deliveredTagged = append(b.deliveredTagged, r.HasOption(message.RequestTag))
 		b.contexts = append(b.contexts, r.Context())
@@ -151,14 +175,20 @@ func (b *block1Receiver) sendPayloadWithMetadata(
 		if b.onRequest != nil {
 			b.onRequest(r)
 		}
-		require.NoError(b.t, w.SetResponse(codes.Changed, message.TextPlain, nil))
+		handlerErr = w.SetResponse(codes.Changed, message.TextPlain, nil)
 	})
+	if handlerErr != nil {
+		return block1Response{}, handlerErr
+	}
 	respSize1, _ := w.Message().GetOptionUint32(message.Size1)
 	resp := block1Response{code: w.Message().Code(), size1: respSize1}
 	if v, err := w.Message().GetOptionUint32(message.Block1); err == nil {
 		resp.block1 = &v
 	}
-	return resp
+	if v, err := w.Message().GetOptionUint32(message.MaxAge); err == nil {
+		resp.maxAge = &v
+	}
+	return resp, nil
 }
 
 // sendBlocks sends blocks 0..n-1, all with the M bit set.
@@ -1175,7 +1205,8 @@ func TestBlockWiseReceiveBlock1UsesFinalRequestMetadata(t *testing.T) {
 	require.Equal(t, [][]byte{want}, r.delivered)
 	require.Len(t, r.contexts, 1)
 	require.Equal(t, "final", r.contexts[0].Value(contextKey{}))
-	require.Equal(t, []*coapNet.ControlMessage{blocks[2].control}, r.controlMessages)
+	require.Len(t, r.controlMessages, 1)
+	require.Same(t, blocks[2].control, r.controlMessages[0])
 	require.Equal(t, []int32{102}, r.messageIDs)
 	require.Equal(t, []uint64{12}, r.sequences)
 }
@@ -1228,43 +1259,70 @@ func TestBlockWiseReceiveBlock1AfterFirstExchangeContextCanceled(t *testing.T) {
 
 // TestBlockWiseReceiveBlock1WaitEndsWithOwnContext checks that a block waiting
 // for its transfer, which another block holds, stops waiting when its own
-// context is canceled, and that the transfer then continues.
+// context is canceled. The transfer is intact, so the block is answered with
+// 5.03 and Max-Age, not 4.08 (RFC 7959 section 2.9.2), and then continues.
 func TestBlockWiseReceiveBlock1WaitEndsWithOwnContext(t *testing.T) {
-	r := newBlock1Receiver(t, time.Minute)
-	require.Equal(t, codes.Continue, r.send(0, true).code)
-	e := r.bw.receivingMessagesCache.Load(r.exchangeKey())
-	require.NotNil(t, e)
-	mg := e.Data()
-	require.NoError(t, acquireMessageGuard(t.Context(), mg))
-
-	waitCtx, cancelWait := context.WithCancel(t.Context())
-	done := make(chan block1Response, 1)
-	go func() {
-		done <- r.sendPayloadWithMetadata(waitCtx, block1Request{
-			num: 1, more: true, payload: bytes.Repeat([]byte{1}, testBlock1Size),
+	synctest.Test(t, func(t *testing.T) {
+		r := newBlock1Receiver(t, time.Minute)
+		var errs []error
+		var errsMu sync.Mutex
+		r.bw = New(r.cc, time.Minute, func(err error) {
+			errsMu.Lock()
+			defer errsMu.Unlock()
+			errs = append(errs, err)
 		}, nil)
-	}()
-	select {
-	case <-done:
-		mg.Release(1)
-		require.FailNow(t, "block did not wait for the transfer")
-	case <-time.After(50 * time.Millisecond):
-	}
-	cancelWait()
-	select {
-	case resp := <-done:
-		require.NotEqual(t, codes.Continue, resp.code)
-	case <-time.After(5 * time.Second):
-		mg.Release(1)
-		require.FailNow(t, "block kept waiting after its context was canceled")
-	}
-	mg.Release(1)
-	require.Empty(t, r.delivered)
+		require.Equal(t, codes.Continue, r.send(0, true).code)
+		e := r.bw.receivingMessagesCache.Load(r.exchangeKey())
+		require.NotNil(t, e)
+		mg := e.Data()
+		require.NoError(t, acquireMessageGuard(t.Context(), mg))
 
-	require.Equal(t, codes.Continue, r.send(1, true).code)
-	require.Equal(t, codes.Changed, r.send(2, false).code)
-	require.Len(t, r.delivered, 1)
-	require.Len(t, r.delivered[0], 3*testBlock1Size)
+		type result struct {
+			resp block1Response
+			err  error
+		}
+		waitCtx, cancelWait := context.WithCancel(t.Context())
+		done := make(chan result, 1)
+		go func() {
+			resp, err := r.trySendPayloadWithMetadata(waitCtx, block1Request{
+				num: 1, more: true, payload: bytes.Repeat([]byte{1}, testBlock1Size),
+			}, nil)
+			done <- result{resp: resp, err: err}
+		}()
+		// Wait returns once the block is durably blocked waiting for the guard.
+		synctest.Wait()
+		select {
+		case <-done:
+			require.FailNow(t, "block did not wait for the transfer")
+		default:
+		}
+		cancelWait()
+		synctest.Wait()
+		var res result
+		select {
+		case res = <-done:
+			mg.Release(1)
+		default:
+			mg.Release(1)
+			<-done
+			require.FailNow(t, "block kept waiting after its context was canceled")
+		}
+		require.NoError(t, res.err)
+		require.Equal(t, codes.ServiceUnavailable, res.resp.code)
+		require.NotNil(t, res.resp.maxAge)
+		require.Equal(t, uint32(receivedBlockRetryAfter), *res.resp.maxAge)
+		require.Nil(t, res.resp.block1)
+		require.Empty(t, r.delivered)
+		errsMu.Lock()
+		require.Len(t, errs, 1)
+		require.ErrorIs(t, errs[0], context.Canceled)
+		errsMu.Unlock()
+
+		require.Equal(t, codes.Continue, r.send(1, true).code)
+		require.Equal(t, codes.Changed, r.send(2, false).code)
+		require.Len(t, r.delivered, 1)
+		require.Len(t, r.delivered[0], 3*testBlock1Size)
+	})
 }
 
 // TestBlockWiseBlock2NotificationKeepsFirstBlockContext checks that a
@@ -1293,14 +1351,24 @@ func TestBlockWiseBlock2NotificationKeepsFirstBlockContext(t *testing.T) {
 
 	blocks := 0
 	resp, err := sender.Do(req, SZX64, 1024, nil, func(msg *pool.Message) (*pool.Message, error) {
+		// release returns a continuation request this loop created; the
+		// first request belongs to the caller of Do.
+		release := func(m *pool.Message) {
+			if m != req {
+				sender.cc.ReleaseMessage(m)
+			}
+		}
 		for {
 			blocks++
 			if blocks > 20 {
-				return nil, fmt.Errorf("no reassembled notification, last %v", msg)
+				release(msg)
+				return nil, errors.New("no reassembled notification")
 			}
 			receiverResp := responsewriter.New(receiver.cc.AcquireMessage(msg.Context()), receiver.cc)
 			receiverResp.Message().SetToken(msg.Token())
 			receiver.Handle(receiverResp, msg, SZX64, 1024, nil, handler)
+			senderResp := responsewriter.New(sender.cc.AcquireMessage(msg.Context()), sender.cc)
+			release(msg)
 			incoming := receiverResp.Message()
 			// Every block arrives with a context of its own; the transport
 			// marks only the block that carries Observe.
@@ -1309,11 +1377,14 @@ func TestBlockWiseBlock2NotificationKeepsFirstBlockContext(t *testing.T) {
 				observation.SetAuthenticatedSequenceNumber(incoming, authenticatedSequence)
 			}
 			var reassembled *pool.Message
-			senderResp := responsewriter.New(sender.cc.AcquireMessage(msg.Context()), sender.cc)
 			sender.Handle(senderResp, incoming, SZX64, 1024, nil, func(_ *responsewriter.ResponseWriter[*testClient], r *pool.Message) {
 				reassembled = r
 			})
+			if reassembled != incoming {
+				receiver.cc.ReleaseMessage(incoming)
+			}
 			if reassembled != nil {
+				sender.cc.ReleaseMessage(senderResp.Message())
 				return reassembled, nil
 			}
 			msg = senderResp.Message()
