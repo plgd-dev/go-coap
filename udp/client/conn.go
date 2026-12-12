@@ -195,6 +195,11 @@ var ErrMessageReset = errors.New("message rejected by peer with Reset")
 // enqueue cannot accept a message.
 var ErrReceivedMessageQueueFull = errors.New("received message queue is full")
 
+// ErrMalformedEmptyMessage is wrapped by the MalformedMessageError that
+// Process returns for a Confirmable message with code 0.00 that carries a
+// token, options or a payload, which is not an Empty message (RFC 7252 §4.1).
+var ErrMalformedEmptyMessage = errors.New("message with code 0.00 is not Empty")
+
 // MalformedMessageError contains best-effort CoAP header metadata extracted
 // during decode failure. HasHeader indicates whether Type and MessageID are
 // valid and can be used by callers for protocol-level decisions.
@@ -292,7 +297,9 @@ func (m *midElement) runCleanup() {
 }
 
 // carriesTokenOf reports whether r, matched to the request of m by message
-// ID, is an empty acknowledgement or carries the token of that request. A
+// ID, is an Empty ACK or RST or carries the token of that request. An Empty
+// message has no token: process ignores an ACK or RST with code 0.00 that
+// carries anything after its Message ID (RFC 7252 sections 4.1 and 4.2). A
 // piggybacked response with another token, or with none where the request had
 // one, does not answer the request (RFC 7252 section 5.3.2).
 func (m *midElement) carriesTokenOf(r *pool.Message) bool {
@@ -1821,10 +1828,23 @@ func (cc *Conn) handle(w *responsewriter.ResponseWriter[*Conn], m *pool.Message)
 	var responseHandled bool
 	if handled, blockwiseResponseHandled := cc.handleBlockwise(w, m, func(w *responsewriter.ResponseWriter[*Conn], m *pool.Message) {
 		responseHandled = cc.handleResponse(w, m)
+		discardEmptyResponseBody(w)
 	}); handled {
 		return responseHandled || blockwiseResponseHandled
 	}
 	return cc.handleResponse(w, m)
+}
+
+// discardEmptyResponseBody drops the body of a response with code 0.00 that
+// a handler set. On UDP and DTLS such a response is sent as an Empty ACK or
+// not at all (RFC 7252 §4.1, §4.3; see processPongOrResetResponse), so
+// blockwise processing must neither read the body nor split it into blocks:
+// a body that cannot be read would turn the answer into an error, and a
+// large one would start a Block2 transfer that is never used.
+func discardEmptyResponseBody(w *responsewriter.ResponseWriter[*Conn]) {
+	if w.Message().IsModified() && w.Message().Code() == codes.Empty && w.Message().Body() != nil {
+		w.Message().SetBody(nil)
+	}
 }
 
 func (cc *Conn) handleQDiscovery(w *responsewriter.ResponseWriter[*Conn], probeSZX blockwise.SZX) {
@@ -2405,7 +2425,7 @@ func (cc *Conn) processResponse(ctx responseContext, w *responsewriter.ResponseW
 		return nil
 	}
 	if isPongOrResetResponse(w) {
-		return cc.processPongOrResetResponse(ctx.reqType, ctx.reqMessageID, w)
+		return cc.processPongOrResetResponse(ctx.reqType, ctx.reqMessageID, ctx.cacheResponse, w)
 	}
 	if sendJustAcknowledgeMessage(ctx.reqType, w) {
 		setEmptyAcknowledgement(ctx.reqMessageID, w)
@@ -2429,7 +2449,7 @@ func (cc *Conn) processMatchedNonRequestResponse(ctx responseContext, w *respons
 		cc.debugf("udp response: matched response disposition: req_type=%v req_code=%v mid=%d", ctx.reqType, ctx.reqCode, ctx.reqMessageID)
 	}
 	if w.Message().IsModified() && w.Message().Type() == message.Reset {
-		return cc.processPongOrResetResponse(ctx.reqType, ctx.reqMessageID, w)
+		return cc.processPongOrResetResponse(ctx.reqType, ctx.reqMessageID, ctx.cacheResponse, w)
 	}
 	if ctx.reqType != message.Confirmable {
 		w.Message().SetModified(false)
@@ -2507,7 +2527,7 @@ func setEmptyAcknowledgementMessage(msg *pool.Message, reqMessageID int32) {
 	msg.SetBody(nil)
 }
 
-func (cc *Conn) processPongOrResetResponse(reqType message.Type, reqMessageID int32, w *responsewriter.ResponseWriter[*Conn]) error {
+func (cc *Conn) processPongOrResetResponse(reqType message.Type, reqMessageID int32, cacheResponse bool, w *responsewriter.ResponseWriter[*Conn]) error {
 	if w.Message().Type() == message.Reset {
 		if reqType != message.Confirmable && reqType != message.NonConfirmable {
 			w.Message().SetModified(false)
@@ -2520,14 +2540,19 @@ func (cc *Conn) processPongOrResetResponse(reqType message.Type, reqMessageID in
 		w.Message().SetMessageID(reqMessageID)
 		return nil
 	}
-	if reqType == message.Confirmable {
-		w.Message().SetType(message.Acknowledgement)
-		w.Message().SetMessageID(reqMessageID)
-	} else {
-		w.Message().SetType(message.NonConfirmable)
-		w.Message().SetMessageID(cc.GetMessageID())
+	if reqType != message.Confirmable {
+		// A Non-confirmable message must not be Empty (RFC 7252 §4.3), so a
+		// response with code 0.00 to anything but a CON sends nothing.
+		w.Message().SetModified(false)
+		return nil
 	}
-	return nil
+	// An Empty ACK carries nothing after its Message ID (RFC 7252 §4.1), so
+	// drop the token, options and payload the handler may have left: the peer
+	// silently ignores any other ACK with code 0.00 (RFC 7252 §4.2). Cache it
+	// so a retransmission of the CON request gets it again without invoking
+	// the handler (RFC 7252 §4.5).
+	setEmptyAcknowledgement(reqMessageID, w)
+	return cc.cacheResponseIfRequested(cacheResponse, reqMessageID, cannotCacheResponseError, w.Message())
 }
 
 func (cc *Conn) sendRegularResponse(reqType message.Type, reqMessageID int32, cacheResponse bool, w *responsewriter.ResponseWriter[*Conn]) error {
@@ -3219,6 +3244,9 @@ func (cc *Conn) process(cm *coapNet.ControlMessage, datagram []byte, nonBlocking
 		cc.ReleaseMessage(req)
 		return nil
 	}
+	if rejected, rejectErr := cc.rejectInvalidMessage(req); rejected {
+		return rejectErr
+	}
 	if cc.dropForFullQueue(req, nonBlocking) {
 		return ErrReceivedMessageQueueFull
 	}
@@ -3376,8 +3404,10 @@ func (cc *Conn) processIncomingOSCOREMessage(req *pool.Message, datagram []byte)
 	if cc.oscoreProcessor == nil {
 		return false
 	}
-	if isControl, handled := cc.processIncomingOSCOREEmptyControl(req); isControl {
-		return handled
+	if req.Code() == codes.Empty && (req.Type() == message.Acknowledgement || req.Type() == message.Reset) {
+		// An Empty ACK or RST is never protected. One with code 0.00 that is
+		// not Empty has already been ignored in process.
+		return false
 	}
 	if cc.oscoreOuterBlockwise && (req.HasOption(message.Block1) || req.HasOption(message.Block2)) {
 		cc.normalizeOuterBlockwiseCode(req)
@@ -3390,18 +3420,6 @@ func (cc *Conn) processIncomingOSCOREMessage(req *pool.Message, datagram []byte)
 		return cc.processIncomingOSCOREResponse(req, datagram)
 	}
 	return false
-}
-
-func (cc *Conn) processIncomingOSCOREEmptyControl(req *pool.Message) (bool, bool) {
-	if req.Code() != codes.Empty || req.Type() != message.Acknowledgement && req.Type() != message.Reset {
-		return false, false
-	}
-	if len(req.Token()) == 0 && len(req.Options()) == 0 && req.Body() == nil {
-		return true, false
-	}
-	cc.ReleaseMessage(req)
-	cc.errors(fmt.Errorf("%w: malformed Empty ACK or RST", oscore.ErrInvalidOSCOREMessage))
-	return true, true
 }
 
 func (cc *Conn) isOSCOREResponseMessage(req *pool.Message) bool {
@@ -3687,6 +3705,78 @@ func isLegacyACKBlock2Continuation(req *pool.Message) bool {
 func isQRequestInAckOrReset(req *pool.Message) bool {
 	return req.Code() >= codes.GET && req.Code() < 32 && hasQBlock(req) &&
 		req.Type() != message.Confirmable && req.Type() != message.NonConfirmable
+}
+
+// rejectInvalidMessage releases req and reports true if RFC 7252 requires it
+// to be rejected before any processing. A Confirmable message with code 0.00
+// that is not Empty is returned as a MalformedMessageError, so that the
+// session rejects it with an Empty RST, as it does a Confirmable message that
+// cannot be decoded (RFC 7252 §4.1, §4.2). The messages of
+// isSilentlyIgnoredMessage are dropped without an error.
+func (cc *Conn) rejectInvalidMessage(req *pool.Message) (bool, error) {
+	if isMalformedEmptyConfirmable(req) {
+		malformedErr := &MalformedMessageError{
+			Err:       ErrMalformedEmptyMessage,
+			Type:      message.Confirmable,
+			MessageID: req.MessageID(),
+			HasHeader: true,
+		}
+		cc.ReleaseMessage(req)
+		return true, malformedErr
+	}
+	if isSilentlyIgnoredMessage(req) {
+		cc.ReleaseMessage(req)
+		return true, nil
+	}
+	return false, nil
+}
+
+// isSilentlyIgnoredMessage reports whether req is a message that RFC 7252
+// requires to be rejected by silently ignoring it (§4.2, §4.3):
+//   - an Acknowledgement carrying a code with a reserved class: 1.xx, 6.xx or
+//     7.xx (§12.1);
+//   - a Reset that is not Empty;
+//   - an Acknowledgement with code 0.00 that is not Empty;
+//   - a Non-confirmable message with code 0.00, as a Non-confirmable message
+//     must not be Empty (§4.3).
+//
+// An Empty message is the 4-byte header alone (§4.1): one with code 0.00 that
+// has a token, options or a payload is a message format error. Such messages
+// must not complete a pending Confirmable message, reach any handler or
+// request monitor, or provoke an Acknowledgement or Reset. Acknowledgements
+// carrying request-class codes are handled separately in process.
+func isSilentlyIgnoredMessage(req *pool.Message) bool {
+	code := req.Code()
+	switch req.Type() {
+	case message.Acknowledgement:
+		if code == codes.Empty {
+			return !isEmptyMessage(req)
+		}
+		return !codes.IsRequestClassCode(code) && !codes.IsResponseClassCode(code)
+	case message.Reset:
+		return code != codes.Empty || !isEmptyMessage(req)
+	case message.NonConfirmable:
+		return code == codes.Empty
+	default:
+		return false
+	}
+}
+
+// isMalformedEmptyConfirmable reports whether req is a Confirmable message
+// with code 0.00 that is not Empty. It is not a CoAP ping, and RFC 7252 §4.1
+// requires it to be rejected as a message format error, which for a
+// Confirmable message is a Reset (§4.2).
+func isMalformedEmptyConfirmable(req *pool.Message) bool {
+	return req.Type() == message.Confirmable && req.Code() == codes.Empty && !isEmptyMessage(req)
+}
+
+// isEmptyMessage reports whether req carries nothing after its Message ID: no
+// token, no options and no payload. It is meant for decoded messages: the
+// decoder rejects a payload marker that is followed by no payload (RFC 7252
+// §3), and a decoded message with no payload has a nil body. A message built
+// in memory with a non-nil body of length zero is not reported as Empty.
+func isEmptyMessage(req *pool.Message) bool {
+	return len(req.Token()) == 0 && len(req.Options()) == 0 && req.Body() == nil
 }
 
 // maxBadOptionDiagnosticSize returns the largest diagnostic payload that keeps

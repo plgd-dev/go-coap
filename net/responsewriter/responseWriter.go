@@ -98,6 +98,15 @@ func New[C Client](response *pool.Message, cc C, requestOptions ...message.Optio
 }
 
 // SetResponse simplifies the setup of the response for the request. ETags must be set via options. For advanced setup, use Message().
+//
+// Over UDP and DTLS, code codes.Empty answers a Confirmable request with an
+// Empty Acknowledgement, which carries no token, options or payload (RFC 7252
+// §4.1). The same code answers a Non-confirmable request with nothing (RFC 7252
+// §4.3). go-coap v3.9.x and earlier send the token, options and payload in that
+// Acknowledgement, and newer versions ignore it (RFC 7252 §4.2), so a newer
+// sender retransmits to an older peer whose handler answers codes.Empty until
+// it times out. Leaving the response unset sends a clean Empty Acknowledgement
+// in every version. See the UDP guide.
 func (r *ResponseWriter[C]) SetResponse(code codes.Code, contentFormat message.MediaType, d io.ReadSeeker, opts ...message.Option) error {
 	if r.noResponseValue != nil {
 		err := noresponse.IsNoResponseCode(code, *r.noResponseValue)

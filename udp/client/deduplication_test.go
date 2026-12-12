@@ -1157,8 +1157,10 @@ func TestConnNonRequestDuplicateNotAnsweredWithCachedResponse(t *testing.T) {
 	} {
 		for _, typ := range []message.Type{message.Confirmable, message.NonConfirmable} {
 			for _, code := range []codes.Code{codes.Content, codes.Changed, codes.NotFound, codes.Empty} {
-				if typ == message.Confirmable && code == codes.Empty {
-					continue // a CON Empty message is a ping
+				if code == codes.Empty {
+					// A CON Empty message is a ping, and a NON one is
+					// silently ignored before deduplication (RFC 7252 §4.3).
+					continue
 				}
 				t.Run(tc.name+"/"+typ.String()+"/"+code.String(), func(t *testing.T) {
 					var handlerCalls atomic.Int32
@@ -1219,10 +1221,11 @@ func TestConnNonRequestProcessedWhenCustomCacheDroppedResponse(t *testing.T) {
 		code codes.Code
 	}{
 		{message.NonConfirmable, codes.Content},
-		{message.NonConfirmable, codes.Empty},
 		{message.Confirmable, codes.Content},
 		// A CON Empty message is a ping: it gets a Reset in
-		// handleSpecialMessages before any cache lookup, so it is not listed.
+		// handleSpecialMessages before any cache lookup, and a NON Empty
+		// message is silently ignored in process (RFC 7252 §4.3), so neither
+		// is listed.
 	} {
 		t.Run(tc.typ.String()+"/"+tc.code.String(), func(t *testing.T) {
 			var handlerCalls atomic.Int32
