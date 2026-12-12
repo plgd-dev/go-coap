@@ -439,7 +439,8 @@ func block2PayloadPositionOf(position block2Position, payload fetchPayload) bloc
 var (
 	errReceivingMessagesCacheFull = errors.New("receiving messages cache is full")
 	// errReceivedBlockWaitAbandoned reports that a block stopped waiting for
-	// its transfer because its own context ended; the transfer is intact.
+	// its transfer because its own context ended; any transfer it waited for
+	// is intact.
 	errReceivedBlockWaitAbandoned = errors.New("block stopped waiting for its transfer")
 	errNoPairedRequest            = errors.New("cannot request body without paired request")
 	errBlock2PeerEndpointMismatch = errors.New("block2 response peer endpoint does not match request")
@@ -2559,11 +2560,12 @@ func (b *BlockWise[C]) handleReceiveError(w *responsewriter.ResponseWriter[C], r
 	case errors.Is(err, errReceivingMessagesCacheFull):
 		b.sendServiceUnavailable(w, r.token)
 	case errors.Is(err, errReceivedBlockWaitAbandoned):
-		// The transfer is intact, so 4.08 (RFC 7959 section 2.9.2) would
-		// wrongly make the client restart it. Leaving the response empty is
-		// no better: UDP would answer a CON block with an Empty ACK and the
-		// client would wait for a response that never comes. 5.03 with
-		// Max-Age (RFC 7252 section 5.9.3.4) asks it to send the block again.
+		// Any transfer the block waited for is intact, so 4.08 (RFC 7959
+		// section 2.9.2) would wrongly tell the client that blocks are
+		// missing. Leaving the response empty is no better: UDP would answer
+		// a CON block with an Empty ACK and the client would wait for a
+		// response that never comes. 5.03 with Max-Age lets the client retry
+		// the block after Max-Age (RFC 7252 section 5.9.3.4).
 		b.sendServiceUnavailableRetryAfter(w, r.token, receivedBlockRetryAfter)
 	case errors.Is(err, ErrRequestEntityTooLarge) && r.hasBlock1:
 		b.sendEntityTooLarge(w, r.token, r.options.HasOption(message.OSCORE))

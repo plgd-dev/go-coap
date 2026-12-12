@@ -1304,7 +1304,10 @@ func TestBlockWiseReceiveBlock1WaitEndsWithOwnContext(t *testing.T) {
 			mg.Release(1)
 		default:
 			mg.Release(1)
-			<-done
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+			}
 			require.FailNow(t, "block kept waiting after its context was canceled")
 		}
 		require.NoError(t, res.err)
@@ -1323,6 +1326,32 @@ func TestBlockWiseReceiveBlock1WaitEndsWithOwnContext(t *testing.T) {
 		require.Len(t, r.delivered, 1)
 		require.Len(t, r.delivered[0], 3*testBlock1Size)
 	})
+}
+
+// TestBlockWiseReceiveBlock1FirstBlockWithCanceledContext checks that a first
+// block whose context has already ended is answered with 5.03 and Max-Age,
+// creates no transfer, and does not keep a later first block from starting one.
+func TestBlockWiseReceiveBlock1FirstBlockWithCanceledContext(t *testing.T) {
+	r := newBlock1Receiver(t, time.Minute)
+	var errs []error
+	r.bw = New(r.cc, time.Minute, func(err error) { errs = append(errs, err) }, nil)
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	resp := r.sendPayloadWithMetadata(canceled, block1Request{
+		num: 0, more: true, payload: bytes.Repeat([]byte{0}, testBlock1Size),
+	}, nil)
+	require.Equal(t, codes.ServiceUnavailable, resp.code)
+	require.NotNil(t, resp.maxAge)
+	require.Equal(t, uint32(receivedBlockRetryAfter), *resp.maxAge)
+	require.Nil(t, r.bw.receivingMessagesCache.Load(r.exchangeKey()))
+	require.Len(t, errs, 1)
+	require.ErrorIs(t, errs[0], context.Canceled)
+
+	require.Equal(t, codes.Continue, r.send(0, true).code)
+	require.NotNil(t, r.bw.receivingMessagesCache.Load(r.exchangeKey()))
+	require.Equal(t, codes.Changed, r.send(1, false).code)
+	require.Len(t, r.delivered, 1)
+	require.Len(t, r.delivered[0], 2*testBlock1Size)
 }
 
 // TestBlockWiseBlock2NotificationKeepsFirstBlockContext checks that a
