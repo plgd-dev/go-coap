@@ -96,8 +96,6 @@ The endpoint cache applies to UDP servers, not DTLS servers. A DTLS reconnect
 establishes a new DTLS session and CoAP connection, so the prior connection's
 duplicate-response cache is not retained; this does not imply MID reuse is
 generally harmless.
-Cached responses are replayed for duplicate requests, not for NON responses or
-NON Empty messages that reuse a request's Message ID.
 
 The server's `GetMID` callback runs under the connection lock and must not
 block or re-enter the server. A random offset is added to its value, so it
@@ -112,6 +110,13 @@ is answered with the same response instead of being processed again
 (RFC 7252 §4.5). Whether a message is a duplicate is decided when it is
 received, so a duplicate that waits behind a slow handler is still not
 processed again.
+
+Only a duplicate request is answered with its cached response. A message
+that is not a request (a response or an Empty message) but reuses the Message
+ID of a request is a duplicate as well and is not processed again, but it never
+gets the cached response, which would answer a response: a non-confirmable one
+is ignored, and a confirmable one gets an Empty Acknowledgement (RFC 7252
+§4.5, §5.2.1).
 
 The time a message was received is taken from its in-flight record. With
 in-flight tracking disabled (`options.WithMaxPendingMessages(0)`), there is

@@ -611,7 +611,9 @@ func WithRequestMonitor(requestMonitor RequestMonitorFunc) Option {
 // holds its response, and a duplicate admitted for its cached response is
 // ignored if the cache drops the response before the duplicate is dispatched.
 // Any other message whose response the cache does not hold is processed as a
-// new message.
+// new message. A message that is not a request but reuses the Message ID of a
+// response the cache holds is not processed: a NON one is ignored, and a CON
+// one gets an Empty ACK.
 // https://datatracker.ietf.org/doc/html/rfc7252#section-4.8.2
 func WithResponseMessageCache(cache MessageCache) Option {
 	return func(opts *ConnOptions) {
@@ -2177,8 +2179,11 @@ func (cc *Conn) checkResponseCache(req *pool.Message, w *responsewriter.Response
 		return false, nil
 	}
 	if req.Type() == message.NonConfirmable && !isRequestClassCode(req.Code()) {
-		// A NON response reusing a request MID is not a duplicate request.
-		return false, nil
+		// A NON response or Empty message that reuses the Message ID of a
+		// request is a duplicate of it (RFC 7252 §4.5), but the cached response
+		// is not repeated: it would answer a message that is not a request
+		// (RFC 7252 §4.3).
+		return cc.dropNonConfirmableNonRequestDuplicate(req, w), nil
 	}
 	ok, err := cc.getResponseFromCache(req.MessageID(), w.Message())
 	if err != nil {
@@ -2191,10 +2196,36 @@ func (cc *Conn) checkResponseCache(req *pool.Message, w *responsewriter.Response
 	return true, nil
 }
 
+// dropNonConfirmableNonRequestDuplicate reports whether req, a NON message
+// that is not a request, is a duplicate to ignore without a reply. The
+// default cache marks such a duplicate when it is received (see
+// admitDuplicate), and handleUncachedDuplicate ignores it. A custom cache
+// tells only by a lookup; a failed lookup is not a duplicate, and does not
+// close the connection, as nothing would be sent anyway.
+func (cc *Conn) dropNonConfirmableNonRequestDuplicate(req *pool.Message, w *responsewriter.ResponseWriter[*Conn]) bool {
+	if cc.tracksResponses() || !cc.hasCachedResponse(req.MessageID()) {
+		return false
+	}
+	w.Message().SetModified(false)
+	return true
+}
+
 // repeatCachedResponse prepares resp, the cached response to req, to be sent
 // again for the duplicate req, or marks it unmodified if nothing is to be
 // sent.
 func (cc *Conn) repeatCachedResponse(req, resp *pool.Message) {
+	if req.Type() == message.Confirmable && !isRequestClassCode(req.Code()) {
+		// A CON response reusing the Message ID of a request is acknowledged
+		// with an Empty ACK (RFC 7252 §4.5): a response is piggybacked only
+		// on the ACK of a CON request (RFC 7252 §5.2.1).
+		resp.SetCode(codes.Empty)
+		resp.SetType(message.Acknowledgement)
+		resp.SetMessageID(req.MessageID())
+		resp.SetToken(nil)
+		resp.ResetOptionsTo(nil)
+		resp.SetBody(nil)
+		return
+	}
 	if req.Type() == message.Confirmable {
 		// req could be changed from NonConfirmation to confirmation message.
 		// An ACK carries the message ID of the request it acknowledges.
@@ -2481,10 +2512,13 @@ func (cc *Conn) handleReq(w *responsewriter.ResponseWriter[*Conn], req *pool.Mes
 // a duplicate: marked as one when received (see enqueueIncomingRequest), or
 // one whose response was evicted since. The original was processed, so the
 // duplicate is not processed again (RFC 7252 §4.5). A confirmable duplicate
-// whose evicted response was an Empty ACK gets an Empty ACK again. Any other
-// duplicate is ignored: its response may have been piggybacked, and an Empty
-// ACK would make the peer wait for a separate response that never comes,
-// instead of its retransmissions timing out.
+// whose evicted response was an Empty ACK gets an Empty ACK again, as does a
+// confirmable duplicate that is not a request, such as a CON response reusing
+// the Message ID of a request: an Empty ACK is all it can get, and without one
+// the peer would retransmit it until it gives up. Any other duplicate is
+// ignored: its response may have been piggybacked, and an Empty ACK would make
+// the peer wait for a separate response that never comes, instead of its
+// retransmissions timing out.
 func (cc *Conn) handleUncachedDuplicate(w *responsewriter.ResponseWriter[*Conn], req *pool.Message, mark duplicateMark) bool {
 	if req.Type() != message.Confirmable && req.Type() != message.NonConfirmable {
 		return mark.duplicate
@@ -2493,7 +2527,7 @@ func (cc *Conn) handleUncachedDuplicate(w *responsewriter.ResponseWriter[*Conn],
 	if !mark.duplicate && state != responseEvicted && state != responseEvictedEmptyAck {
 		return false
 	}
-	if req.Type() == message.Confirmable && (mark.emptyAck || state == responseEvictedEmptyAck) {
+	if req.Type() == message.Confirmable && (mark.emptyAck || state == responseEvictedEmptyAck || !isRequestClassCode(req.Code())) {
 		setEmptyAcknowledgement(req.MessageID(), w)
 	}
 	return true
