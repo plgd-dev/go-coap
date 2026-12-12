@@ -384,8 +384,9 @@ also stop waiting for the server to start serving when the context ends.
 
 Responses are received like any other datagram: a response from a peer
 without a connection is dropped while the server is at its connection limit or
-its closing-connection limits, so the discovery then gets fewer responses,
-without an error.
+its closing-connection limits. The discovery then gets fewer responses and
+still returns nil; the refusals are reported to the server error handler like
+other refused datagrams.
 
 Once the request has been written, the end of the context ends the discovery
 normally and they return `nil`. A server shutdown instead returns an error

@@ -221,7 +221,13 @@ func TestServerClosingConnectionsLimitCapsReplacementsAfterMassClose(t *testing.
 		t.Run(fmt.Sprintf("open=%d", open), func(t *testing.T) {
 			const maxTotal = 2
 			server := New(closingConnectionsLimitOption{MaxTotal: maxTotal, MaxPerPeer: 50})
-			defer server.Stop()
+			var releases []func()
+			defer func() {
+				for _, release := range releases {
+					release()
+				}
+				server.Stop()
+			}()
 			listener, err := coapNet.NewListenUDP("udp4", "127.0.0.1:0")
 			require.NoError(t, err)
 			defer listener.Close()
@@ -237,7 +243,8 @@ func TestServerClosingConnectionsLimitCapsReplacementsAfterMassClose(t *testing.
 			// The open connections close together, beyond MaxTotal; each peer
 			// is left with one closing connection and no open one.
 			for _, cc := range conns {
-				started, _ := blockingOnClose(t, cc)
+				started, release := blockingOnClose(t, cc)
+				releases = append(releases, release)
 				server.closeConnection(cc)
 				waitStarted(t, started)
 			}
@@ -249,7 +256,8 @@ func TestServerClosingConnectionsLimitCapsReplacementsAfterMassClose(t *testing.
 					require.ErrorIs(t, connErr, ErrClosingConnectionsLimit)
 					continue
 				}
-				started, _ := blockingOnClose(t, cc)
+				started, release := blockingOnClose(t, cc)
+				releases = append(releases, release)
 				server.closeConnection(cc)
 				waitStarted(t, started)
 			}
