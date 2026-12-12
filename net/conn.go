@@ -200,17 +200,17 @@ func (c *Conn) runHandshake(ctx context.Context, done chan struct{}) {
 // A stream write whose context ends before the write starts is reported as
 // requestnotsent.Error and keeps the connection, so the caller can retry it.
 // For a context from writecontext.New, so is a plain TCP write, except on
-// Windows, that ends before any byte of data is on the stream. A stream write that fails after a partial
-// frame closes the connection, because the stream is no longer in sync. For a
-// context from writecontext.New, the end of the exchange does not cut a started
-// frame short; it is completed within the bounds of writecontext.Frame, and the
-// call returns nil when it completes, so the peer processes the message
-// although the exchange ended. A TLS write, or any stream write on Windows,
-// that has started is interrupted only by those bounds, and closes the
-// connection when they end it, as does any other failure of such a started
-// write. So when the exchange of such a started write ends and the peer does
-// not read, the call returns only when the frame completion timeout (5 seconds
-// by default) or the write timeout ends it.
+// Windows, that ends before any byte of data is on the stream. A stream write
+// that fails after a partial frame closes the connection, because the stream is
+// no longer in sync. For a context from writecontext.New, the end of the
+// exchange does not cut a started frame short; it is completed within the
+// bounds of writecontext.Frame, and the call returns nil when it completes, so
+// the peer processes the message although the exchange ended. A TLS write, or
+// any stream write on Windows, that has started is interrupted only by those
+// bounds, and closes the connection when they end it, as does any other failure
+// of such a started write. So when the exchange of such a started write ends
+// and the peer does not read, the call returns only when the frame completion
+// timeout (5 seconds by default) or the write timeout ends it.
 //
 // A started DTLS server write that fails with a timeout or cancellation also
 // closes the connection; DTLS client connections created with
