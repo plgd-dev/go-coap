@@ -2,6 +2,7 @@ package net
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net"
 	"os"
@@ -16,10 +17,13 @@ import (
 
 // frameWriteStep scripts one Write call of frameWriteConn. A blocking step
 // waits until the write deadline is moved to the past, as a write interrupted
-// through its deadline does, and then reports n bytes with a timeout.
+// through its deadline does, and then reports n bytes with a timeout. A step
+// with release waits until it is closed. Other steps report n bytes and err.
 type frameWriteStep struct {
 	n       int
 	block   bool
+	release <-chan struct{}
+	err     error
 	onWrite func()
 }
 
@@ -31,6 +35,7 @@ type frameWriteConn struct {
 	steps       []frameWriteStep
 	stream      []byte
 	writes      int
+	deadlines   []time.Time
 	started     chan struct{}
 	interrupted chan struct{}
 }
@@ -60,7 +65,11 @@ func (c *frameWriteConn) Write(data []byte) (int, error) {
 	if step.onWrite != nil {
 		step.onWrite()
 	}
-	var err error
+	err := step.err
+	if step.release != nil {
+		c.started <- struct{}{}
+		<-step.release
+	}
 	if step.block {
 		c.started <- struct{}{}
 		<-c.interrupted
@@ -74,6 +83,11 @@ func (c *frameWriteConn) Write(data []byte) (int, error) {
 }
 
 func (c *frameWriteConn) SetWriteDeadline(deadline time.Time) error {
+	if deadline.After(time.Now()) {
+		c.mu.Lock()
+		c.deadlines = append(c.deadlines, deadline)
+		c.mu.Unlock()
+	}
 	if !deadline.IsZero() && !deadline.After(time.Now()) {
 		select {
 		case c.interrupted <- struct{}{}:
@@ -81,6 +95,12 @@ func (c *frameWriteConn) SetWriteDeadline(deadline time.Time) error {
 		}
 	}
 	return nil
+}
+
+func (c *frameWriteConn) writeDeadlines() []time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]time.Time(nil), c.deadlines...)
 }
 
 func (c *frameWriteConn) written() (string, int) {
@@ -129,13 +149,15 @@ func TestConnStreamExchangeEndedMidFrameCompletesFrame(t *testing.T) {
 			ctx, cancel := writecontext.New(req, context.Background(), time.Hour)
 			defer cancel()
 			step := frameWriteStep{n: 2, block: tt.blockFirst}
+			var underlying *frameWriteConn
 			if !tt.blockFirst {
 				step.onWrite = func() {
 					cancelReq()
-					<-ctx.Done()
+					// The write context interrupts the write once it ended.
+					<-underlying.interrupted
 				}
 			}
-			underlying, _ := newFrameWriteConn(t, step)
+			underlying, _ = newFrameWriteConn(t, step)
 			conn := NewConn(underlying)
 			defer conn.Close()
 
@@ -146,7 +168,7 @@ func TestConnStreamExchangeEndedMidFrameCompletesFrame(t *testing.T) {
 				cancelReq()
 			}
 			require.NoError(t, <-done)
-			require.ErrorIs(t, writecontext.Error(ctx), context.Canceled)
+			<-ctx.Done()
 
 			require.NoError(t, conn.WriteWithContext(context.Background(), []byte("next")))
 			stream, _ := underlying.written()
@@ -174,6 +196,8 @@ func TestConnStreamWriteTimeoutBeforeFirstByteIsNotSent(t *testing.T) {
 	require.Equal(t, "next", stream)
 }
 
+var errBrokenTransport = errors.New("broken transport")
+
 // completedPart is the part of the frame "test" that the scripted steps of
 // a frame completion write before the frame bounds end it.
 const completedPart = "tes"
@@ -190,8 +214,10 @@ func TestConnStreamFrameBoundsCloseConnection(t *testing.T) {
 		closeSession bool
 		// frameCompletion overrides the frame completion timeout of an hour.
 		frameCompletion time.Duration
-		wantErr         error
-		wantInStream    string
+		// requestTimeout is a deadline of the request.
+		requestTimeout time.Duration
+		wantErr        error
+		wantInStream   string
 	}{
 		{
 			name:         "write timeout mid-frame",
@@ -217,6 +243,22 @@ func TestConnStreamFrameBoundsCloseConnection(t *testing.T) {
 			wantInStream:    "tes",
 		},
 		{
+			name:           "write timeout ends a frame completed after the request deadline",
+			writeTimeout:   200 * time.Millisecond,
+			requestTimeout: 50 * time.Millisecond,
+			steps:          []frameWriteStep{{n: 2, block: true}, {n: 1, block: true}},
+			wantErr:        ErrWriteTimeout,
+			wantInStream:   completedPart,
+		},
+		{
+			name:         "transport error while completing a frame",
+			writeTimeout: time.Hour,
+			steps:        []frameWriteStep{{n: 2, block: true}, {n: 1, err: errBrokenTransport}},
+			cancelFirst:  true,
+			wantErr:      errBrokenTransport,
+			wantInStream: completedPart,
+		},
+		{
 			name:         "session close while completing a frame",
 			writeTimeout: time.Hour,
 			steps:        []frameWriteStep{{n: 2, block: true}, {n: 1, block: true}},
@@ -237,6 +279,11 @@ func TestConnStreamFrameBoundsCloseConnection(t *testing.T) {
 			defer conn.Close()
 			req, cancelReq := context.WithCancel(context.Background())
 			defer cancelReq()
+			if tt.requestTimeout > 0 {
+				var cancelTimeout context.CancelFunc
+				req, cancelTimeout = context.WithTimeout(req, tt.requestTimeout)
+				defer cancelTimeout()
+			}
 			closeCtx, closeSession := context.WithCancel(context.Background())
 			defer closeSession()
 			ctx, cancel := writecontext.New(req, closeCtx, tt.writeTimeout)
@@ -315,4 +362,75 @@ func TestConnStreamSessionCloseRacesWrite(t *testing.T) {
 		require.NoError(t, conn.WriteWithContext(context.Background(), []byte("next")))
 		require.NoError(t, conn.Close())
 	}
+}
+
+// The write timeout of a frame counts from the start of its write, not from
+// writecontext.New: a write that waited for the gate gets the whole timeout,
+// with one deadline for the first byte and for the rest of the frame.
+func TestConnStreamWriteTimeoutCountsFromWriteStart(t *testing.T) {
+	const timeout = 200 * time.Millisecond
+	release := make(chan struct{})
+	underlying, peer := newFrameWriteConn(t,
+		frameWriteStep{n: 5, release: release},
+		frameWriteStep{n: 2, block: true},
+	)
+	conn := NewConn(underlying)
+	defer conn.Close()
+
+	first := make(chan error, 1)
+	go func() { first <- conn.WriteWithContext(context.Background(), []byte("first")) }()
+	<-underlying.started
+	ctx, cancel := writecontext.New(context.Background(), context.Background(), timeout)
+	defer cancel()
+	newDeadline, _ := ctx.Deadline()
+	second := make(chan error, 1)
+	go func() { second <- conn.WriteWithContext(ctx, []byte("test")) }()
+	// Hold the gate for most of the write timeout of the second write. An
+	// observing wrapper would hide the context from writecontext.Frame.
+	time.Sleep(timeout * 3 / 4)
+	released := time.Now()
+	close(release)
+	require.NoError(t, <-first)
+
+	err := <-second
+	require.ErrorIs(t, err, ErrWriteTimeout)
+	var notSent *requestnotsent.Error
+	require.NotErrorAs(t, err, &notSent)
+	deadlines := underlying.writeDeadlines()
+	require.Len(t, deadlines, 1, "one deadline bounds the whole frame")
+	require.True(t, deadlines[0].After(newDeadline))
+	require.False(t, deadlines[0].Before(released.Add(timeout)))
+	stream, writes := underlying.written()
+	require.Equal(t, "firstte", stream)
+	require.Equal(t, 2, writes, "the frame is not resumed after its write timeout")
+	_, err = peer.Read(make([]byte, 1))
+	require.ErrorIs(t, err, io.EOF)
+}
+
+// After the frame completion timeout closes the connection, a write that waits
+// for the gate and a new write both fail with ErrConnectionIsClosed.
+func TestConnStreamFrameTimeoutFailsPendingWrites(t *testing.T) {
+	defer writecontext.SetFrameCompletionTimeout(writecontext.SetFrameCompletionTimeout(50 * time.Millisecond))
+	underlying, _ := newFrameWriteConn(t, frameWriteStep{n: 2, block: true}, frameWriteStep{n: 1, block: true})
+	conn := NewConn(underlying)
+	defer conn.Close()
+	req, cancelReq := context.WithCancel(context.Background())
+	defer cancelReq()
+	ctx, cancel := writecontext.New(req, context.Background(), 0)
+	defer cancel()
+
+	first := make(chan error, 1)
+	go func() { first <- conn.WriteWithContext(ctx, []byte("test")) }()
+	<-underlying.started
+	pendingCtx := &observedContext{Context: context.Background(), waiting: make(chan struct{})}
+	pending := make(chan error, 1)
+	go func() { pending <- conn.WriteWithContext(pendingCtx, []byte("next")) }()
+	<-pendingCtx.waiting
+	cancelReq()
+
+	require.ErrorIs(t, <-first, writecontext.ErrFrameTimeout)
+	require.ErrorIs(t, <-pending, ErrConnectionIsClosed)
+	require.ErrorIs(t, conn.WriteWithContext(context.Background(), []byte("new")), ErrConnectionIsClosed)
+	stream, _ := underlying.written()
+	require.Equal(t, completedPart, stream)
 }

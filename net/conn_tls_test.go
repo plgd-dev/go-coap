@@ -136,6 +136,8 @@ func TestTLSWriteContextCauses(t *testing.T) {
 				go func() { done <- conn.WriteWithContext(context.Background(), []byte("next")) }()
 				requireTLSRead(t, tlsServer, "next")
 				require.NoError(t, <-done)
+				// Let the close of the open connection send its close_notify.
+				go func() { _, _ = io.Copy(io.Discard, tlsServer) }()
 				return
 			}
 			select {
@@ -164,18 +166,19 @@ func requireTLSRead(t *testing.T, conn *tls.Conn, want string) {
 	require.Equal(t, want, string(buf))
 }
 
-// A TLS peer that stops reading must not hold a started write forever when no
-// write timeout is set: the write ends the frame completion timeout after the
-// exchange ended, and the connection closes.
-func TestTLSPeerStopsReadingWithoutWriteTimeout(t *testing.T) {
-	defer writecontext.SetFrameCompletionTimeout(writecontext.SetFrameCompletionTimeout(100 * time.Millisecond))
+// newTLSPair returns a TLS client over wrap(client end of a pipe) and the
+// TLS server at the other end, both after the handshake.
+func newTLSPair(t *testing.T, wrap func(net.Conn) net.Conn) (*tls.Conn, *tls.Conn) {
+	t.Helper()
 	cert, err := tls.X509KeyPair(CertPEMBlock, KeyPEMBlock)
 	require.NoError(t, err)
 	client, server := net.Pipe()
-	defer client.Close()
-	defer server.Close()
+	t.Cleanup(func() {
+		_ = client.Close()
+		_ = server.Close()
+	})
 	tlsServer := tls.Server(server, &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12})
-	tlsClient := tls.Client(client, &tls.Config{
+	tlsClient := tls.Client(wrap(client), &tls.Config{
 		MinVersion:         tls.VersionTLS12,
 		InsecureSkipVerify: true,
 		VerifyConnection: func(state tls.ConnectionState) error {
@@ -189,7 +192,17 @@ func TestTLSPeerStopsReadingWithoutWriteTimeout(t *testing.T) {
 	go func() { handshake <- tlsServer.Handshake() }()
 	require.NoError(t, tlsClient.Handshake())
 	require.NoError(t, <-handshake)
+	return tlsClient, tlsServer
+}
 
+func noWrap(c net.Conn) net.Conn { return c }
+
+// A TLS peer that stops reading must not hold a started write forever when no
+// write timeout is set: the write ends the frame completion timeout after the
+// exchange ended, and the connection closes.
+func TestTLSPeerStopsReadingWithoutWriteTimeout(t *testing.T) {
+	defer writecontext.SetFrameCompletionTimeout(writecontext.SetFrameCompletionTimeout(100 * time.Millisecond))
+	tlsClient, _ := newTLSPair(t, noWrap)
 	conn := coapNet.NewConn(tlsClient)
 	defer conn.Close()
 	req, cancelReq := context.WithTimeout(context.Background(), 100*time.Millisecond)
@@ -201,8 +214,122 @@ func TestTLSPeerStopsReadingWithoutWriteTimeout(t *testing.T) {
 	select {
 	case err := <-done:
 		require.ErrorIs(t, err, writecontext.ErrFrameTimeout)
+		require.NotErrorIs(t, err, context.Canceled)
 	case <-time.After(5 * time.Second):
 		t.Fatal("a TLS write to a peer that stopped reading did not return")
 	}
 	require.ErrorIs(t, conn.WriteWithContext(context.Background(), []byte("next")), coapNet.ErrConnectionIsClosed)
+}
+
+// An exchange that ended before its TLS write starts is not sent, even when it
+// ended after the checks that precede the stream write.
+func TestTLSExchangeEndedBeforeWriteIsNotSent(t *testing.T) {
+	observed := &tlsWriteObserver{}
+	tlsClient, tlsServer := newTLSPair(t, func(c net.Conn) net.Conn {
+		observed.Conn = c
+		return observed
+	})
+	observed.started = make(chan struct{})
+	conn := coapNet.NewConn(tlsClient)
+	defer conn.Close()
+	req, cancelReq := context.WithCancel(context.Background())
+	cancelReq()
+	ctx, cancel := writecontext.New(req, context.Background(), 0)
+	defer cancel()
+
+	err := conn.WriteStreamForTest(ctx, []byte("frame"))
+	var notSent *coapNet.RequestNotSentForTestError
+	require.ErrorAs(t, err, &notSent)
+	require.ErrorIs(t, err, context.Canceled)
+	select {
+	case <-observed.started:
+		t.Fatal("the TLS write started")
+	default:
+	}
+	done := make(chan error, 1)
+	go func() { done <- conn.WriteWithContext(context.Background(), []byte("next")) }()
+	requireTLSRead(t, tlsServer, "next")
+	require.NoError(t, <-done)
+	// Let the close of the open connection send its close_notify.
+	go func() { _, _ = io.Copy(io.Discard, tlsServer) }()
+}
+
+// failingWriteConn fails every write with a non-timeout error once failing is
+// set, before any byte is written.
+type failingWriteConn struct {
+	net.Conn
+	failing bool
+}
+
+func (c *failingWriteConn) Write(data []byte) (int, error) {
+	if c.failing {
+		return 0, errors.New("broken transport")
+	}
+	return c.Conn.Write(data)
+}
+
+// A started TLS write that fails with any error closes the connection, even
+// with 0 bytes reported, as part of its record may be on the stream.
+func TestTLSFailedWriteClosesConnection(t *testing.T) {
+	failing := &failingWriteConn{}
+	tlsClient, _ := newTLSPair(t, func(c net.Conn) net.Conn {
+		failing.Conn = c
+		return failing
+	})
+	failing.failing = true
+	conn := coapNet.NewConn(tlsClient)
+	defer conn.Close()
+	ctx, cancel := writecontext.New(context.Background(), context.Background(), 0)
+	defer cancel()
+	err := conn.WriteWithContext(ctx, []byte("frame"))
+	require.Error(t, err)
+	var notSent *coapNet.RequestNotSentForTestError
+	require.NotErrorAs(t, err, &notSent)
+	require.ErrorIs(t, conn.WriteWithContext(context.Background(), []byte("next")), coapNet.ErrConnectionIsClosed)
+}
+
+// After the exchange of a started TLS write ended, the frame bounds still end
+// the write and close the connection.
+func TestTLSFrameBoundsEndWriteAfterExchangeEnded(t *testing.T) {
+	defer writecontext.SetFrameCompletionTimeout(writecontext.SetFrameCompletionTimeout(time.Hour))
+	for _, tt := range []struct {
+		name         string
+		writeTimeout time.Duration
+		closeSession bool
+		wantErr      error
+	}{
+		{name: "write timeout", writeTimeout: 200 * time.Millisecond, wantErr: coapNet.ErrWriteTimeout},
+		{name: "session close", closeSession: true, wantErr: net.ErrClosed},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			observed := &tlsWriteObserver{}
+			tlsClient, _ := newTLSPair(t, func(c net.Conn) net.Conn {
+				observed.Conn = c
+				return observed
+			})
+			observed.started = make(chan struct{})
+			conn := coapNet.NewConn(tlsClient)
+			defer conn.Close()
+			req, cancelReq := context.WithCancel(context.Background())
+			defer cancelReq()
+			closeCtx, closeSession := context.WithCancel(context.Background())
+			defer closeSession()
+			ctx, cancel := writecontext.New(req, closeCtx, tt.writeTimeout)
+			defer cancel()
+			done := make(chan error, 1)
+			go func() { done <- conn.WriteWithContext(ctx, []byte("frame")) }()
+			<-observed.started
+			cancelReq()
+			if tt.closeSession {
+				closeSession()
+			}
+			select {
+			case err := <-done:
+				require.ErrorIs(t, err, tt.wantErr)
+			case <-time.After(5 * time.Second):
+				t.Fatal("the TLS write did not end")
+			}
+			require.ErrorIs(t, conn.WriteWithContext(context.Background(), []byte("next")), coapNet.ErrConnectionIsClosed)
+		})
+	}
 }

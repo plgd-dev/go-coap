@@ -37,7 +37,7 @@ func SetFrameCompletionTimeout(timeout time.Duration) time.Duration {
 type requestDeadline struct {
 	context.Context
 	request       context.Context
-	frame         context.Context
+	closeCtx      context.Context
 	timeout       time.Duration
 	cancellation  *cancellation
 	cancelRequest func()
@@ -85,7 +85,16 @@ func (c requestDeadline) Err() error {
 
 // New returns a context canceled with the request, session close, or timeout.
 func New(ctx, closeCtx context.Context, timeout time.Duration) (context.Context, func()) {
-	request := ctx
+	var deadline time.Time
+	if timeout > 0 {
+		deadline = time.Now().Add(timeout)
+	}
+	return newWithDeadline(ctx, closeCtx, timeout, deadline)
+}
+
+// newWithDeadline is New with the write timeout ending at deadline; a zero
+// deadline means no write timeout.
+func newWithDeadline(request, closeCtx context.Context, timeout time.Duration, deadline time.Time) (context.Context, func()) {
 	ctx, cancel := context.WithCancelCause(context.WithoutCancel(request))
 	cancellation := &cancellation{cancel: cancel}
 	cancelRequest := func() {
@@ -101,88 +110,119 @@ func New(ctx, closeCtx context.Context, timeout time.Duration) (context.Context,
 	} else if request.Err() != nil {
 		cancelRequest()
 	}
-	frame, cancelFrame := context.WithCancelCause(context.WithoutCancel(request))
-	if closeCtx.Err() != nil {
-		cancelFrame(net.ErrClosed)
-	}
-	stop := context.AfterFunc(closeCtx, func() {
-		cancellation.cancelWith(context.Canceled, net.ErrClosed)
-		cancelFrame(net.ErrClosed)
-	})
-	if timeout > 0 {
-		timedCtx, timedCancel := context.WithTimeoutCause(ctx, timeout, ErrWriteTimeout)
+	stop := context.AfterFunc(closeCtx, func() { cancellation.cancelWith(context.Canceled, net.ErrClosed) })
+	if !deadline.IsZero() {
+		timedCtx, timedCancel := context.WithDeadlineCause(ctx, deadline, ErrWriteTimeout)
 		return requestDeadline{
-			Context: timedCtx, request: request, frame: frame, timeout: timeout,
+			Context: timedCtx, request: request, closeCtx: closeCtx, timeout: timeout,
 			cancellation: cancellation, cancelRequest: cancelRequest,
 		}, func() {
 			stopRequest()
 			stop()
 			cancellation.cancelWith(context.Canceled, context.Canceled)
 			timedCancel()
-			cancelFrame(context.Canceled)
 		}
 	}
 	return requestDeadline{
-		Context: ctx, request: request, frame: frame,
+		Context: ctx, request: request, closeCtx: closeCtx,
 		cancellation: cancellation, cancelRequest: cancelRequest,
 	}, func() {
 		stopRequest()
 		stop()
 		cancellation.cancelWith(context.Canceled, context.Canceled)
-		cancelFrame(context.Canceled)
 	}
 }
 
 // Frame starts the bounds of a frame write for a context created by New and
-// returns them with true; call stop when the write ends. A frame whose bytes
-// have reached the stream must be completed, because RFC 8323 has no way to
-// abort a message, so the end of the exchange does not end the frame at once.
-// The frame ends with the session close, with the write timeout counted from
-// this call rather than from New, and with the frame completion timeout counted
-// from the end of the exchange, so that a peer that stops reading cannot hold
-// the write forever when no write timeout is set. Any other context is
-// returned unchanged, with false.
-func Frame(ctx context.Context) (frame context.Context, stop func(), ok bool) {
+// returns them with true; call stop when the write ends. The write timeout of
+// both is counted from this call, not from New, whose timeout also covers
+// waiting for the write gate and the handshake, and both share one deadline.
+//
+// exchange ends with the request, the session close or the write timeout; it
+// bounds a write until the first byte of the frame is on the stream.
+//
+// frame bounds the rest of the write. A frame whose bytes have reached the
+// stream must be completed, because RFC 8323 has no way to abort a message,
+// so the end of the request does not end the frame. The frame ends with the
+// session close, with the write timeout, and with the frame completion timeout
+// counted from the end of exchange, so that a peer that stops reading cannot
+// hold the write forever when no write timeout is set.
+//
+// Any other context is returned as both, with false.
+func Frame(ctx context.Context) (exchange, frame context.Context, stop func(), ok bool) {
 	c, ok := ctx.(requestDeadline)
 	if !ok {
-		return ctx, func() {
+		return ctx, ctx, func() {
 			// Nothing was started.
 		}, false
 	}
-	frame, cancelTimeout := c.frame, context.CancelFunc(func() {
+	var deadline time.Time
+	if c.timeout > 0 {
+		deadline = time.Now().Add(c.timeout)
+	}
+	exchange, stopExchange := newWithDeadline(c.request, c.closeCtx, c.timeout, deadline)
+	base, cancelBase := context.WithCancelCause(context.WithoutCancel(c.request))
+	if c.closeCtx.Err() != nil {
+		cancelBase(net.ErrClosed)
+	}
+	stopClose := context.AfterFunc(c.closeCtx, func() { cancelBase(net.ErrClosed) })
+	frame, cancelDeadline := base, context.CancelFunc(func() {
 		// No write timeout.
 	})
-	if c.timeout > 0 {
-		frame, cancelTimeout = context.WithTimeoutCause(frame, c.timeout, ErrWriteTimeout)
+	if !deadline.IsZero() {
+		frame, cancelDeadline = context.WithDeadlineCause(base, deadline, ErrWriteTimeout)
 	}
-	frame, cancelFrame := context.WithCancelCause(frame)
 	grace := frameCompletionTimeout.Load()
 	var mu sync.Mutex
 	var timer *time.Timer
 	stopped := false
-	stopExchange := context.AfterFunc(ctx, func() {
+	stopGrace := context.AfterFunc(exchange, func() {
 		mu.Lock()
 		defer mu.Unlock()
 		if !stopped {
-			timer = time.AfterFunc(grace, func() { cancelFrame(ErrFrameTimeout) })
+			timer = time.AfterFunc(grace, func() { cancelBase(ErrFrameTimeout) })
 		}
 	})
-	return frameContext{frame}, func() {
-		stopExchange()
+	return exchange, frameContext{frame}, func() {
+		stopGrace()
 		mu.Lock()
 		stopped = true
 		if timer != nil {
 			timer.Stop()
 		}
 		mu.Unlock()
-		cancelFrame(context.Canceled)
-		cancelTimeout()
+		stopClose()
+		cancelBase(context.Canceled)
+		cancelDeadline()
+		stopExchange()
 	}, true
+}
+
+// frameError reports the end of a frame without waiting: a passed deadline is
+// the write timeout even before its timer fires. The write timeout and the
+// frame completion timeout are reported alone, without the context.Canceled
+// of the cancellation that carries them, so they are not taken for a canceled
+// request.
+func frameError(f frameContext) error {
+	if f.Err() == nil {
+		if deadline, ok := f.Deadline(); !ok || time.Now().Before(deadline) {
+			return nil
+		}
+		return ErrWriteTimeout
+	}
+	cause := context.Cause(f)
+	if errors.Is(cause, ErrWriteTimeout) || errors.Is(cause, ErrFrameTimeout) {
+		return cause
+	}
+	return errors.Join(f.Err(), cause)
 }
 
 // Error joins a context's cancellation and cause, preserving both identities.
 // An expired external deadline is reported without waiting for its cancellation.
 func Error(ctx context.Context) error {
+	if f, isFrame := ctx.(frameContext); isFrame {
+		return frameError(f)
+	}
 	if err := ctx.Err(); err != nil {
 		return errors.Join(err, context.Cause(ctx))
 	}
@@ -192,11 +232,6 @@ func Error(ctx context.Context) error {
 	}
 	if err := ctx.Err(); err != nil {
 		return errors.Join(err, context.Cause(ctx))
-	}
-	if f, isFrame := ctx.(frameContext); isFrame {
-		// This deadline belongs to the standard-library timer created by Frame.
-		<-f.Done()
-		return errors.Join(f.Err(), context.Cause(f))
 	}
 	c, ok := ctx.(requestDeadline)
 	if !ok {

@@ -11,6 +11,7 @@ import (
 
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
+	"github.com/plgd-dev/go-coap/v3/message/pool"
 	coapNet "github.com/plgd-dev/go-coap/v3/net"
 	"github.com/plgd-dev/go-coap/v3/tcp/coder"
 	"github.com/stretchr/testify/require"
@@ -202,5 +203,70 @@ func TestAsyncPingWithoutWriteTimeoutWhileWriterHoldsGate(t *testing.T) {
 		require.ErrorIs(t, err, coapNet.ErrWriteTimeout)
 	case <-time.After(5 * time.Second):
 		t.Fatal("a Ping waiting for a held write did not return")
+	}
+}
+
+// countingConn counts the writes that reach the transport.
+type countingConn struct {
+	net.Conn
+	mu     sync.Mutex
+	writes int
+}
+
+func (c *countingConn) Write(data []byte) (int, error) {
+	c.mu.Lock()
+	c.writes++
+	c.mu.Unlock()
+	return c.Conn.Write(data)
+}
+
+func (c *countingConn) count() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.writes
+}
+
+// Writes that race the close of their session end without hanging, every frame
+// the peer receives in full decodes, and no write reaches the transport once
+// the session is closed.
+func TestSessionWritesRaceClose(t *testing.T) {
+	for range 100 {
+		local, peer := net.Pipe()
+		transport := &countingConn{Conn: local}
+		session := NewSession(context.Background(), coapNet.NewConn(transport), 1024*1024, nil, true, true, nil, nil, 1024, pool.New(0, 0))
+		received := make(chan message.Message, 8)
+		peerDone := make(chan struct{})
+		go func() {
+			defer close(peerDone)
+			servePeer(t, peer, received)
+		}()
+		write := func(path string) error {
+			req := pool.NewMessage(context.Background())
+			req.SetCode(codes.POST)
+			req.SetToken(message.Token(path))
+			require.NoError(t, req.SetPath(path))
+			req.SetBody(bytes.NewReader(bytes.Repeat([]byte{'x'}, 4096)))
+			return session.WriteMessage(req)
+		}
+		var wg sync.WaitGroup
+		for _, path := range []string{"/1", "/2"} {
+			wg.Go(func() { _ = write(path) })
+		}
+		wg.Go(func() { require.NoError(t, session.Close()) })
+		finished := make(chan struct{})
+		go func() {
+			wg.Wait()
+			close(finished)
+		}()
+		select {
+		case <-finished:
+		case <-time.After(5 * time.Second):
+			t.Fatal("a write racing the session close did not return")
+		}
+		writes := transport.count()
+		require.Error(t, write("/3"))
+		require.Equal(t, writes, transport.count(), "a write reached the transport after the close")
+		_ = peer.Close()
+		<-peerDone
 	}
 }
