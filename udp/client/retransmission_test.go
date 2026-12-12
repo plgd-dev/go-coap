@@ -5,6 +5,7 @@ import (
 	"errors"
 	"math"
 	"net"
+	"os"
 	"sync"
 	stdatomic "sync/atomic"
 	"testing"
@@ -509,8 +510,8 @@ func TestMidElementRepeatedRetransmissionFailuresAreBounded(t *testing.T) {
 	defer cc.ReleaseMessage(req)
 	ackErr := cc.waitForAcknowledge(req, waitForAcknowledge)
 	require.ErrorIs(t, ackErr, context.DeadlineExceeded)
-	require.ErrorIs(t, ackErr, ErrMessageNotAcknowledged,
-		"a message none of whose retransmissions could be written is not acknowledged after the last one")
+	require.NotErrorIs(t, ackErr, ErrMessageNotAcknowledged,
+		"retransmissions that could not be written never reached the peer")
 
 	_, ok := cc.midHandlerContainer.Load(mid)
 	require.False(t, ok)
@@ -1023,6 +1024,88 @@ func TestMidElementNotAcknowledged(t *testing.T) {
 			m.retransmit.Store(tc.retransmit)
 			require.Equal(t, tc.expired, m.IsExpired(tc.now, maxRetransmit))
 			require.Equal(t, tc.notAcked, m.notAcknowledged(tc.now, maxRetransmit))
+		})
+	}
+}
+
+// A retransmission whose write fails because the peer is unreachable is
+// handled as a lost datagram, so a message none of whose retransmissions get
+// through still ends as not acknowledged after the last one.
+func TestMidElementPeerUnreachableRetransmissionsEndNotAcknowledged(t *testing.T) {
+	if !errPeerUnreachableIsLost {
+		t.Skip("a peer-unreachable write error is not a lost datagram on this platform")
+	}
+	cc, session := newTestConnWithSession(t)
+	session.setWriteError(os.NewSyscallError("sendmsg", errPeerUnreachable))
+	msg := cc.AcquireMessage(context.Background())
+	const (
+		mid           = 1
+		maxRetransmit = 2
+	)
+	waitForAcknowledge := make(chan error, 1)
+	now := time.Now()
+	element := &midElement{
+		start:              now,
+		acknowledgeTimeout: 100 * time.Millisecond,
+		waitForAcknowledge: waitForAcknowledge,
+		private: struct {
+			sync.Mutex
+			msg *pool.Message
+		}{msg: msg},
+	}
+	cc.midHandlerContainer.Store(mid, element)
+
+	for range maxRetransmit + 1 {
+		now = now.Add(time.Hour)
+		cc.checkMidHandlerContainer(now, maxRetransmit, mid, element)
+	}
+	require.EqualValues(t, maxRetransmit, element.retransmit.Load(), "every retransmission counts as sent")
+
+	req := cc.AcquireMessage(context.Background())
+	defer cc.ReleaseMessage(req)
+	ackErr := cc.waitForAcknowledge(req, waitForAcknowledge)
+	require.ErrorIs(t, ackErr, ErrMessageNotAcknowledged)
+	require.ErrorIs(t, ackErr, context.DeadlineExceeded)
+	_, ok := cc.midHandlerContainer.Load(mid)
+	require.False(t, ok)
+}
+
+// When the context deadline of a CON message ends the wait for its ACK
+// before the expiration pass has reported its last retransmission as timed
+// out, the wait still tells which came first.
+func TestWaitForAcknowledgeTellsNotAcknowledgedBeforeDeadline(t *testing.T) {
+	for name, tc := range map[string]struct {
+		startBefore time.Duration
+		notAcked    bool
+	}{
+		"last retransmission timed out first": {startBefore: time.Hour, notAcked: true},
+		"deadline first":                      {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cc, _ := newTestConnWithSession(t)
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+			defer cancel()
+			req := cc.AcquireMessage(ctx)
+			defer cc.ReleaseMessage(req)
+			req.SetType(message.Confirmable)
+			req.SetCode(codes.Content)
+			req.SetMessageID(126)
+			waitForAcknowledge := make(chan error, 1)
+			closeFn, firstWriteEnded, err := cc.prepareWriteMessage(req, func(*responsewriter.ResponseWriter[*Conn], *pool.Message) {},
+				waitForAcknowledge, nil)
+			require.NoError(t, err)
+			defer closeFn()
+			firstWriteEnded()
+			element, ok := cc.midHandlerContainer.Load(126)
+			require.True(t, ok)
+			element.retransmitMu.Lock()
+			element.start = time.Now().Add(-tc.startBefore)
+			element.retransmitMu.Unlock()
+			element.retransmit.Store(cc.transmission.maxRetransmit.Load())
+
+			ackErr := cc.waitForAcknowledge(req, waitForAcknowledge)
+			require.ErrorIs(t, ackErr, context.DeadlineExceeded)
+			require.Equal(t, tc.notAcked, errors.Is(ackErr, ErrMessageNotAcknowledged), "%v", ackErr)
 		})
 	}
 }

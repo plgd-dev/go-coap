@@ -161,7 +161,9 @@ func (b *Engine[C]) dropQObservationBodyLocked(previous *qObservation) {
 // Section 4.5), it returns ErrQBlockObservationCanceled; the caller should
 // then drop the observer, since the engine remembers the cancellation only
 // for a limited time and number of observations, after which it no longer
-// handles the notification.
+// handles the notification. A first CON payload that fails with an error
+// wrapping ErrMessageNotAcknowledged or ErrMessageReset has removed the
+// observer as well.
 //
 // The first payload of a CON notification is sent with the context of
 // response. If that context ends before the payload is acknowledged or its

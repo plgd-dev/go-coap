@@ -365,6 +365,8 @@ func (m *midElement) notAcknowledged(now time.Time, maxRetransmit uint32) bool {
 	}
 	m.retransmitMu.Lock()
 	defer m.retransmitMu.Unlock()
+	// With more retransmissions than maxRetransmit, possible only after
+	// maxRetransmit was lowered, the last one already ended the exchange.
 	exhaustedAt := m.start
 	if m.retransmit.Load() == maxRetransmit {
 		exhaustedAt = m.start.Add(retransmissionDelay(m.acknowledgeTimeout, maxRetransmit))
@@ -1349,10 +1351,29 @@ func (cc *Conn) waitForAcknowledge(req *pool.Message, waitForResponseChan chan e
 			return err
 		default:
 		}
+		if cc.confirmableNotAcknowledged(req, waitForResponseChan) {
+			// The last retransmission timed out before the deadline, but
+			// the expiration pass has not reported it yet.
+			return ErrMessageNotAcknowledged
+		}
 		return req.Context().Err()
 	case <-cc.Context().Done():
 		return fmt.Errorf("connection was closed: %w", cc.Context().Err())
 	}
+}
+
+// confirmableNotAcknowledged reports whether the exchange of req, still
+// registered with waitForResponseChan, got no ACK after its last
+// retransmission before its context deadline (midElement.notAcknowledged).
+func (cc *Conn) confirmableNotAcknowledged(req *pool.Message, waitForResponseChan chan error) bool {
+	if req.Type() != message.Confirmable {
+		return false
+	}
+	element, ok := cc.midHandlerContainer.Load(req.MessageID())
+	if !ok || element.waitForAcknowledge != waitForResponseChan {
+		return false
+	}
+	return element.notAcknowledged(time.Now(), cc.transmission.maxRetransmit.Load())
 }
 
 // registerConfirmableMessage stores the message ID handler for a confirmable
@@ -3921,9 +3942,10 @@ func (cc *Conn) retransmitMidHandler(clock expirationClock, key int32, maxRetran
 		return
 	}
 	if value.MarkRetransmissionFailed(maxRetransmit) {
-		// No retransmission could be written, so the message is not
-		// acknowledged after the last one either.
-		cc.removeFailedMidHandler(key, value, fmt.Errorf("%w: %w", ErrMessageNotAcknowledged, err))
+		// These write failures never reached the peer, so they are not
+		// reported as ErrMessageNotAcknowledged; a lost datagram is handled
+		// above as transmitted and expires as not acknowledged.
+		cc.removeFailedMidHandler(key, value, err)
 	}
 	cc.errors(fmt.Errorf(errFmtWrite(msg), err))
 }
