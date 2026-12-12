@@ -13,6 +13,7 @@ import (
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
+	"github.com/plgd-dev/go-coap/v3/net/blockwise"
 	"github.com/plgd-dev/go-coap/v3/net/responsewriter"
 	"github.com/plgd-dev/go-coap/v3/options"
 	"github.com/plgd-dev/go-coap/v3/udp/client"
@@ -26,39 +27,46 @@ func TestServerResponseCacheLimitReachesConn(t *testing.T) {
 	for _, maxEntries := range []uint32{1, 2} {
 		t.Run(strconv.Itoa(int(maxEntries)), func(t *testing.T) {
 			responseCacheLimitScenario(t, maxEntries, func(opts ...server.Option) (func([]byte), func(time.Duration) (*pool.Message, error)) {
-				serverSocket, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-				require.NoError(t, err)
-				t.Cleanup(func() { _ = serverSocket.Close() })
-				clientSocket, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-				require.NoError(t, err)
-				t.Cleanup(func() { _ = clientSocket.Close() })
-				psk := piondtls.WithPSK(func([]byte) ([]byte, error) { return []byte{0xab, 0xc1, 0x23}, nil })
-				identity := piondtls.WithPSKIdentityHint([]byte("identity"))
-				cipher := piondtls.WithCipherSuites(piondtls.TLS_PSK_WITH_AES_128_CCM_8)
-				serverConn, err := piondtls.ServerWithOptions(serverSocket, clientSocket.LocalAddr(), psk, identity, cipher)
-				require.NoError(t, err)
-				clientConn, err := piondtls.ClientWithOptions(clientSocket, serverSocket.LocalAddr(), psk, identity, cipher)
-				require.NoError(t, err)
-				t.Cleanup(func() { _ = clientConn.Close() })
-				listener := &singleConnListener{conn: serverConn, closed: make(chan struct{})}
-				s := server.New(opts...)
-				served := make(chan error, 1)
-				go func() { served <- s.Serve(listener) }()
-				t.Cleanup(func() {
-					s.Stop()
-					require.NoError(t, <-served)
-				})
-				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-				defer cancel()
-				require.NoError(t, clientConn.HandshakeContext(ctx))
-				send := func(data []byte) {
-					_, err := clientConn.Write(data)
-					require.NoError(t, err)
-				}
-				return send, func(timeout time.Duration) (*pool.Message, error) { return readMessage(clientConn, timeout) }
+				return serveDTLS(t, opts...)
 			})
 		})
 	}
+}
+
+// serveDTLS serves a DTLS server with opts over a single PSK session and
+// returns functions to send a datagram to it and to read its reply.
+func serveDTLS(t *testing.T, opts ...server.Option) (func([]byte), func(time.Duration) (*pool.Message, error)) {
+	t.Helper()
+	serverSocket, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = serverSocket.Close() })
+	clientSocket, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = clientSocket.Close() })
+	psk := piondtls.WithPSK(func([]byte) ([]byte, error) { return []byte{0xab, 0xc1, 0x23}, nil })
+	identity := piondtls.WithPSKIdentityHint([]byte("identity"))
+	cipher := piondtls.WithCipherSuites(piondtls.TLS_PSK_WITH_AES_128_CCM_8)
+	serverConn, err := piondtls.ServerWithOptions(serverSocket, clientSocket.LocalAddr(), psk, identity, cipher)
+	require.NoError(t, err)
+	clientConn, err := piondtls.ClientWithOptions(clientSocket, serverSocket.LocalAddr(), psk, identity, cipher)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = clientConn.Close() })
+	listener := &singleConnListener{conn: serverConn, closed: make(chan struct{})}
+	s := server.New(opts...)
+	served := make(chan error, 1)
+	go func() { served <- s.Serve(listener) }()
+	t.Cleanup(func() {
+		s.Stop()
+		require.NoError(t, <-served)
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	require.NoError(t, clientConn.HandshakeContext(ctx))
+	send := func(data []byte) {
+		_, err := clientConn.Write(data)
+		require.NoError(t, err)
+	}
+	return send, func(timeout time.Duration) (*pool.Message, error) { return readMessage(clientConn, timeout) }
 }
 
 func readMessage(conn net.Conn, timeout time.Duration) (*pool.Message, error) {
@@ -118,4 +126,44 @@ func responseCacheLimitScenario(t *testing.T, maxEntries uint32, serve func(opts
 		require.Error(t, err, "the duplicate was answered after its response was evicted")
 	}
 	require.Equal(t, int32(2), handled.Load(), "the duplicate was processed again")
+}
+
+// The DTLS server passes WithLegacyACKBlock2Continuation to the connections it
+// creates: an ACK carrying a next-block request reaches the handler only with
+// the option (RFC 7252 §4.2).
+func TestServerLegacyACKBlock2ContinuationReachesConn(t *testing.T) {
+	for _, legacy := range []bool{false, true} {
+		t.Run("legacy="+strconv.FormatBool(legacy), func(t *testing.T) {
+			var handled atomic.Int32
+			opts := []server.Option{
+				options.WithBlockwise(false, blockwise.SZX1024, time.Second),
+				options.WithHandlerFunc(func(w *responsewriter.ResponseWriter[*client.Conn], _ *pool.Message) {
+					handled.Add(1)
+					_ = w.SetResponse(codes.Content, message.TextPlain, nil)
+				}),
+			}
+			if legacy {
+				opts = append(opts, options.WithLegacyACKBlock2Continuation())
+			}
+			send, read := serveDTLS(t, opts...)
+			req := pool.NewMessage(context.Background())
+			req.SetType(message.Acknowledgement)
+			req.SetCode(codes.GET)
+			req.SetMessageID(1)
+			req.SetToken(message.Token{0x01})
+			req.SetOptionUint32(message.Block2, 0x16) // NUM=1, SZX=6
+			data, err := req.MarshalWithEncoder(coder.DefaultCoder)
+			require.NoError(t, err)
+			send(data)
+			resp, err := read(500 * time.Millisecond)
+			if !legacy {
+				require.Error(t, err, "an ACK carrying a request must be ignored")
+				require.Zero(t, handled.Load())
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, codes.Content, resp.Code())
+			require.Equal(t, int32(1), handled.Load())
+		})
+	}
 }
