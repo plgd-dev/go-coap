@@ -502,7 +502,9 @@ option.
 With the option off, an ignored Acknowledgement that carries a request with a
 Block2 option is reported through the connection's debug log, if one is
 configured, with a reference to the option. With the option on, an ignored
-Acknowledgement that carries a request is reported there as well.
+Acknowledgement that carries a request is reported there as well. These debug
+messages are not rate-limited: a peer can produce one per datagram, so keep
+debug logging off where that matters.
 
 ## Observe and transfers
 

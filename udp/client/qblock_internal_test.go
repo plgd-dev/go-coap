@@ -1833,3 +1833,38 @@ func TestRequestInAcknowledgementIgnoredIsLogged(t *testing.T) {
 		return false
 	}, "logged: %v", logged)
 }
+
+// A legacy ACK Block2 continuation that the request monitor drops is not
+// processed and does not confirm the pending block, which stays pending; the
+// same ACK, once the monitor keeps it, claims the block.
+func TestLegacyACKBlock2ContinuationDroppedByMonitorLeavesBlockPending(t *testing.T) {
+	cc, _, handled := newLegacyACKBlock2TestConn(t, true)
+	token := []byte("transfer")
+	acknowledged := legacyACKPendingBlock2(t, cc, 1, legacyACKSentBlock2(cc, token, 0x0e))
+	var drop atomic.Bool
+	drop.Store(true)
+	cc.requestMonitor = func(*Conn, *pool.Message) (bool, error) {
+		return drop.Load(), nil
+	}
+	req := pool.NewMessage(context.Background())
+	req.SetType(message.Acknowledgement)
+	req.SetCode(codes.GET)
+	req.SetMessageID(1)
+	req.SetToken(token)
+	req.SetOptionUint32(message.Block2, 0x16)
+	wire, err := req.MarshalWithEncoder(coder.DefaultCoder)
+	require.NoError(t, err)
+
+	require.NoError(t, cc.Process(nil, wire))
+	drop.Store(false)
+	require.Zero(t, handled.handledAfterBarrier(t, cc))
+	require.False(t, acknowledged(), "a dropped ACK must not confirm the pending block")
+	_, pending := cc.midHandlerContainer.Load(1)
+	require.True(t, pending, "a dropped ACK must leave the block pending")
+
+	require.NoError(t, cc.Process(nil, wire))
+	require.Equal(t, int32(1), handled.handledAfterBarrier(t, cc))
+	require.True(t, acknowledged())
+	_, pending = cc.midHandlerContainer.Load(1)
+	require.False(t, pending)
+}

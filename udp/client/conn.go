@@ -3657,10 +3657,11 @@ func isRequestInAcknowledgement(req *pool.Message) bool {
 // carries a request, has the shape of the next-block request that go-coap
 // v3.9.1 and older send in the ACK of a Confirmable Block2 response or
 // notification: a Block2 option that asks for a later block (NUM > 0), no
-// Block1 option, no payload and no unknown critical option, which also rejects a repeated Block2
-// option (RFC 7252 §5.4.5). It is consulted only when
-// Config.LegacyACKBlock2Continuation is enabled; claimLegacyACKBlock2Continuation
-// then checks that it acknowledges a pending Block2 block.
+// Block1 option, no payload and no unknown critical option, which also
+// rejects a repeated Block2 option (RFC 7252 §5.4.5). It is consulted only
+// when Config.LegacyACKBlock2Continuation is enabled;
+// claimLegacyACKBlock2Continuation then checks that it acknowledges a pending
+// Block2 block.
 func isLegacyACKBlock2Continuation(req *pool.Message) bool {
 	if req.HasOption(message.Block1) {
 		// go-coap v3.9.1 removes Block1 from the next-block request.
