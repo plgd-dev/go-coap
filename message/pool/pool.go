@@ -22,11 +22,12 @@ type Pool struct {
 //
 // The pool keeps the messages until they are acquired again, also when the
 // load that released them is gone. Reset bounds what each of them holds: it
-// drops the body and replaces marshal and unmarshal buffers larger than
-// 1 KiB, so a kept message holds a few KiB at most. Those buffers may still
-// contain bytes of the last message it carried. The list of kept messages
-// also stays at its largest size, a pointer per message. Choose
-// maxNumMessages for the memory the pool may keep.
+// drops the body, the decoded datagram, the option values and a marshal
+// buffer larger than 1 KiB, so a kept message holds a few KiB at most. A
+// marshal buffer it keeps may still contain bytes of the last message it
+// carried. The list of kept messages also stays at its largest size, a
+// pointer per message. Choose maxNumMessages for the memory the pool may
+// keep.
 //
 // maxMessageBufferSize is not used.
 func New(maxNumMessages uint32, maxMessageBufferSize uint16) *Pool {
