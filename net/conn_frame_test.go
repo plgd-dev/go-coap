@@ -25,6 +25,8 @@ type frameWriteStep struct {
 	release <-chan struct{}
 	err     error
 	onWrite func()
+	// beforeReturn runs right before the write returns.
+	beforeReturn func()
 }
 
 // frameWriteConn is a stream transport that records the bytes written to it.
@@ -79,6 +81,9 @@ func (c *frameWriteConn) Write(data []byte) (int, error) {
 	c.mu.Lock()
 	c.stream = append(c.stream, data[:n]...)
 	c.mu.Unlock()
+	if step.beforeReturn != nil {
+		step.beforeReturn()
+	}
 	return n, err
 }
 
@@ -247,6 +252,41 @@ func TestConnStreamFrameTimeoutBeforeSuffixIsNotCancel(t *testing.T) {
 	require.NotErrorIs(t, err, context.Canceled)
 	stream, _ := underlying.written()
 	require.Empty(t, stream)
+}
+
+// A partial write that the end of its exchange interrupts after the write
+// timeout of its frame passed reports the write timeout, not the end of the
+// exchange, and closes the connection.
+func TestConnStreamWriteTimeoutPassedDuringExchangeEnd(t *testing.T) {
+	defer writecontext.SetFrameCompletionTimeout(writecontext.SetFrameCompletionTimeout(time.Hour))
+	const timeout = 100 * time.Millisecond
+	underlying, peer := newFrameWriteConn(t, frameWriteStep{
+		n:     2,
+		block: true,
+		// The write timeout of the frame passes before the interrupted write
+		// returns.
+		beforeReturn: func() { time.Sleep(timeout + 50*time.Millisecond) },
+	})
+	conn := NewConn(underlying)
+	defer conn.Close()
+	req, cancelReq := context.WithCancel(context.Background())
+	defer cancelReq()
+	ctx, cancel := writecontext.New(req, context.Background(), timeout)
+	defer cancel()
+
+	done := make(chan error, 1)
+	go func() { done <- conn.WriteWithContext(ctx, []byte("test")) }()
+	waitWriteStarted(t, underlying.started, done)
+	cancelReq()
+	err := <-done
+	require.ErrorIs(t, err, ErrWriteTimeout)
+	require.NotErrorIs(t, err, context.Canceled)
+	stream, writes := underlying.written()
+	require.Equal(t, "te", stream)
+	require.Equal(t, 1, writes, "the frame is not resumed after its write timeout")
+	require.ErrorIs(t, conn.WriteWithContext(context.Background(), []byte("next")), ErrConnectionIsClosed)
+	_, err = peer.Read(make([]byte, 1))
+	require.ErrorIs(t, err, io.EOF)
 }
 
 // A started write on a context not created by writecontext.New keeps its own

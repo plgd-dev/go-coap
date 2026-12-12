@@ -309,12 +309,17 @@ func (c *Conn) streamWriteResult(exchange, writeCtx context.Context, bounded boo
 }
 
 // completeFrame writes the rest of a frame whose first bytes are on the stream
-// when only its exchange ended, so the frame bounds still allow writing. Any
-// other failure is returned as is.
+// when only its exchange ended, so the frame bounds still allow writing. When
+// the frame bounds have ended too, their error is returned, so a write timeout
+// that passed meanwhile is not reported as the end of the exchange. Any other
+// failure is returned as is.
 func (c *Conn) completeFrame(frame context.Context, data []byte, written int, transportErr, err error) (int, error) {
 	interrupted := isWriteTimeout(transportErr) || errors.Is(transportErr, context.Canceled)
-	if written == 0 || !interrupted || writecontext.Error(frame) != nil {
+	if written == 0 || !interrupted {
 		return written, err
+	}
+	if frameErr := writecontext.Error(frame); frameErr != nil {
+		return written, frameErr
 	}
 	n, _, _, err := c.writeStream(frame, frame, data[written:])
 	return written + n, err
