@@ -113,10 +113,11 @@ processed again.
 
 Only a duplicate request is answered with its cached response. A message
 that is not a request (a response or an Empty message) but reuses the Message
-ID of a request is a duplicate as well and is not processed again, but it never
-gets the cached response, which would answer a response: a non-confirmable one
-is ignored, and a confirmable one gets an Empty Acknowledgement (RFC 7252
-§4.5, §5.2.1).
+ID of a request is a duplicate as well and is not processed again, with the
+exception for a custom cache described below, but it never gets the cached
+response, which would answer a response: a non-confirmable one is ignored, and
+a confirmable response gets an Empty Acknowledgement (RFC 7252 §4.5, §5.2.1).
+A confirmable Empty message is a ping and gets a Reset.
 
 The time a message was received is taken from its in-flight record. With
 in-flight tracking disabled (`options.WithMaxPendingMessages(0)`), there is
@@ -188,7 +189,10 @@ budget: multiply it by the connection limit.
 
 A custom cache supplied through the lower-level `client.WithResponseMessageCache`
 replaces the default cache. It must bound its own memory, and a duplicate whose
-response it no longer holds is processed again as a new message.
+response it no longer holds is processed again as a new message. To recognise
+a non-confirmable message that is not a request but reuses the Message ID of a
+request, the connection looks up such a custom cache for every one of them,
+such as every non-confirmable notification and Q-Block2 block.
 
 ## Interface selection
 

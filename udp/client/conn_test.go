@@ -282,8 +282,9 @@ func TestConnDeduplicationNonConfirmable(t *testing.T) {
 		require.NoError(t, errH)
 	}))
 	require.NoError(t, err)
-	// Messages without a matching route, such as responses and Empty messages
-	// that the connection passes to the handler, are counted here.
+	// Messages without a matching route, such as an Empty message, are counted
+	// here. A response never reaches the router: whether one is processed is
+	// covered by TestConnNonRequestDuplicateNotAnsweredWithCachedResponse.
 	var unrouted atomic.Int32
 	m.DefaultHandle(mux.HandlerFunc(func(mux.ResponseWriter, *mux.Message) {
 		unrouted.Add(1)
@@ -391,7 +392,7 @@ func TestConnDeduplicationNonConfirmable(t *testing.T) {
 	require.Nil(t, ack.Body())
 
 	// The messages reuse a request's Message ID: they are duplicates (RFC 7252
-	// §4.5) and reach no handler.
+	// §4.5), and the Empty message does not reach the router.
 	require.Equal(t, int32(2), cnt.Load())
 	require.Zero(t, unrouted.Load())
 }
