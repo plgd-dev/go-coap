@@ -18,3 +18,10 @@ func ValueBufferHintOf(m *Message) int {
 func OptionsHintOf(m *Message) int {
 	return m.optionsHint
 }
+
+// LenOf returns the number of messages p keeps.
+func LenOf(p *Pool) int {
+	p.mutex.Lock()
+	defer p.mutex.Unlock()
+	return len(p.messages)
+}

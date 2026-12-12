@@ -2,30 +2,37 @@ package pool
 
 import (
 	"context"
+	"sync"
 )
 
 // Pool recycles released messages. It keeps at most maxNumMessages of them;
 // a message released while the pool is full is left to the garbage collector.
 type Pool struct {
-	// messages holds the released messages. It is nil when maxNumMessages is
-	// 0, so the pool keeps none.
-	messages             chan *Message
+	mutex sync.Mutex
+	// messages holds the released messages, the last released on top. It
+	// grows only as messages are released, up to maxNumMessages.
+	messages             []*Message
 	maxNumMessages       uint32
 	maxMessageBufferSize uint16
 }
 
 // New creates a pool that keeps at most maxNumMessages released messages for
-// reuse; 0 disables pooling. The pool holds on to the messages it keeps until
-// they are acquired again.
+// reuse; 0 disables pooling. The pool allocates room for them only as they
+// are released.
+//
+// The pool keeps the messages until they are acquired again, also when the
+// load that released them is gone. Reset bounds what each of them holds: it
+// drops the body and replaces marshal and unmarshal buffers larger than
+// 1 KiB, so a kept message holds a few KiB at most. Those buffers may still
+// contain bytes of the last message it carried. Choose maxNumMessages for the
+// memory the pool may keep.
+//
+// maxMessageBufferSize is not used.
 func New(maxNumMessages uint32, maxMessageBufferSize uint16) *Pool {
-	p := &Pool{
+	return &Pool{
 		maxNumMessages:       maxNumMessages,
 		maxMessageBufferSize: maxMessageBufferSize,
 	}
-	if maxNumMessages > 0 {
-		p.messages = make(chan *Message, maxNumMessages)
-	}
-	return p
 }
 
 // AcquireMessage returns an empty Message instance from Message pool.
@@ -34,10 +41,8 @@ func New(maxNumMessages uint32, maxMessageBufferSize uint16) *Pool {
 // no longer needed. This allows Message recycling, reduces GC pressure
 // and usually improves performance.
 func (p *Pool) AcquireMessage(ctx context.Context) *Message {
-	var r *Message
-	select {
-	case r = <-p.messages:
-	default:
+	r := p.pop()
+	if r == nil {
 		return NewMessage(ctx)
 	}
 	r.ctx = ctx
@@ -74,18 +79,33 @@ func (p *Pool) ReleaseMessageIfNotHijacked(req *Message, generation uint64) {
 	p.releaseMessage(req)
 }
 
+// pop returns the last released message, or nil when the pool has none.
+func (p *Pool) pop() *Message {
+	p.mutex.Lock()
+	defer p.mutex.Unlock()
+	n := len(p.messages)
+	if n == 0 {
+		return nil
+	}
+	r := p.messages[n-1]
+	p.messages[n-1] = nil
+	p.messages = p.messages[:n-1]
+	return r
+}
+
 // releaseMessage keeps req for reuse unless the pool is full. Unlike a
-// sync.Pool, the bounded list never loses a message it took, so the number
-// of kept messages cannot drift from the messages that can be acquired.
+// sync.Pool, the pool never loses a message it took, so the number of kept
+// messages is exact and needs no separate counter.
 func (p *Pool) releaseMessage(req *Message) {
-	if len(p.messages) == cap(p.messages) {
+	if p.maxNumMessages == 0 {
 		return
 	}
+	// Reset outside the lock; a message that finds the pool full is dropped.
 	req.Reset()
 	req.ctx = nil
-	select {
-	case p.messages <- req:
-	default:
-		// Another release filled the pool meanwhile.
+	p.mutex.Lock()
+	defer p.mutex.Unlock()
+	if uint64(len(p.messages)) < uint64(p.maxNumMessages) {
+		p.messages = append(p.messages, req)
 	}
 }
