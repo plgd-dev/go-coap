@@ -89,7 +89,7 @@ func TestTrackerKeepsEachDeregistrationOfAToken(t *testing.T) {
 
 func TestLoadResponseHandler(t *testing.T) {
 	tracker := NewTracker()
-	handlers := coapSync.NewMap[uint64, string]()
+	handlers := coapSync.NewMap[string, string]()
 	deregistration := newMessage("t", 1, message.Confirmable, false)
 	notification := newMessage("t", 5, message.NonConfirmable, false)
 	response := newMessage("t", -1, message.Acknowledgement, true)
@@ -100,22 +100,22 @@ func TestLoadResponseHandler(t *testing.T) {
 	// As in doInternal: the deregistration is recorded before its handler.
 	done := tracker.Start(deregistration)
 	defer done()
-	handlers.Store(deregistration.Token().Hash(), "deregistration")
+	handlers.Store(string(deregistration.Token()), "deregistration")
 
 	_, ok = LoadResponseHandler(tracker, handlers, notification, true)
 	require.False(t, ok, "a late notification must not take the handler")
-	_, ok = handlers.Load(deregistration.Token().Hash())
+	_, ok = handlers.Load(string(deregistration.Token()))
 	require.True(t, ok, "a late notification must not remove the handler")
 
 	handler, ok := LoadResponseHandler(tracker, handlers, response, false)
 	require.True(t, ok)
 	require.Equal(t, "deregistration", handler)
-	_, ok = handlers.Load(deregistration.Token().Hash())
+	_, ok = handlers.Load(string(deregistration.Token()))
 	require.True(t, ok, "kept without remove")
 
 	handler, ok = LoadResponseHandler(tracker, handlers, response, true)
 	require.True(t, ok)
 	require.Equal(t, "deregistration", handler)
-	_, ok = handlers.Load(deregistration.Token().Hash())
+	_, ok = handlers.Load(string(deregistration.Token()))
 	require.False(t, ok, "removed with remove")
 }

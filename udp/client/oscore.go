@@ -190,7 +190,7 @@ func (cc *Conn) hasPendingOSCOREObservation(token string, exchange udpOSCOREExch
 	if !exchange.observe || cc.observationHandler == nil {
 		return false
 	}
-	_, exists := cc.observationHandler.GetObservation(message.Token(token).Hash())
+	_, exists := cc.observationHandler.GetObservationByToken(message.Token(token))
 	return exists
 }
 
@@ -920,11 +920,11 @@ func (cc *Conn) expireOSCORERequiredResponses() {
 
 func (cc *Conn) hasOSCOREResponseConsumer(token string) bool {
 	tokenValue := message.Token(token)
-	_, hasHandler := cc.tokenHandlerContainer.Load(tokenValue.Hash())
+	_, hasHandler := cc.tokenHandlerContainer.Load(string(tokenValue))
 	_, hasObservation := cc.oscoreObservations[token]
 	hasObservationConsumer := false
 	if cc.observationHandler != nil {
-		_, hasObservationConsumer = cc.observationHandler.GetObservation(tokenValue.Hash())
+		_, hasObservationConsumer = cc.observationHandler.GetObservationByToken(tokenValue)
 	}
 	hasTokenlessHandler := false
 	if token == "" {

@@ -31,10 +31,12 @@ import (
 var ErrServerClosed = coapNet.ErrServerClosed
 
 type Server struct {
-	doneCtx           context.Context
-	ctx               context.Context
-	multicastRequests *client.RequestsMap
-	multicastHandler  *coapSync.Map[uint64, *multicastResponseHandler]
+	doneCtx context.Context
+	ctx     context.Context
+	// multicastRequests and multicastHandler are keyed by the token bytes of
+	// a discovery: distinct tokens can share a Token.Hash.
+	multicastRequests *coapSync.Map[string, *pool.Message]
+	multicastHandler  *coapSync.Map[string, *multicastResponseHandler]
 	serverStartedChan chan struct{}
 	doneCancel        context.CancelFunc
 	cancel            context.CancelFunc
@@ -139,8 +141,8 @@ func New(opt ...Option) *Server {
 	return &Server{
 		ctx:               ctx,
 		cancel:            cancel,
-		multicastHandler:  coapSync.NewMap[uint64, *multicastResponseHandler](),
-		multicastRequests: coapSync.NewMap[uint64, *pool.Message](),
+		multicastHandler:  coapSync.NewMap[string, *multicastResponseHandler](),
+		multicastRequests: coapSync.NewMap[string, *pool.Message](),
 		serverStartedChan: serverStartedChan,
 		doneCtx:           doneCtx,
 		doneCancel:        doneCancel,
@@ -847,7 +849,7 @@ func (s *Server) blockWiseFactory() func(*client.Conn) *blockwise.BlockWise[*cli
 				if ok {
 					return msg, ok
 				}
-				return s.multicastRequests.LoadWithFunc(token.Hash(), func(m *pool.Message) *pool.Message {
+				return s.multicastRequests.LoadWithFunc(string(token), func(m *pool.Message) *pool.Message {
 					msg := cc.AcquireMessage(m.Context())
 					msg.ResetOptionsTo(m.Options())
 					msg.SetCode(m.Code())
@@ -982,7 +984,7 @@ func (s *Server) newConnConfig() client.Config {
 	cfg.MTU = s.cfg.MTU
 	cfg.Handler = s.cfg.Handler
 	cfg.UnmatchedResponseHandler = func(w *responsewriter.ResponseWriter[*client.Conn], r *pool.Message) bool {
-		h, ok := s.multicastHandler.Load(r.Token().Hash())
+		h, ok := s.multicastHandler.Load(string(r.Token()))
 		if !ok {
 			return false
 		}

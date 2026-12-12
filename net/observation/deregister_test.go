@@ -103,7 +103,7 @@ func TestNewObservationDeregistersWhenRequestContextEnds(t *testing.T) {
 	require.Nil(t, o)
 	requireDeregistered(t, sent)
 	require.Eventually(t, func() bool {
-		_, ok := handler.observations.Load(message.Token("observe").Hash())
+		_, ok := handler.observations.Load(string(message.Token("observe")))
 		return !ok
 	}, time.Second*5, time.Millisecond*10)
 }
@@ -129,13 +129,13 @@ func TestNewObservationKeepsTheTokenUntilDeregistered(t *testing.T) {
 	_, err = handler.NewObservation(newObserveRequest(context.Background(), t), func(*pool.Message) {})
 	require.ErrorIs(t, err, pkgErrors.ErrKeyAlreadyExists)
 	// The reserved token belongs to no active observation.
-	_, ok := handler.GetObservation(message.Token("observe").Hash())
+	_, ok := handler.GetObservationByToken(message.Token("observe"))
 	require.False(t, ok)
 	_, ok = handler.GetObservationRequest(message.Token("observe"))
 	require.False(t, ok)
 	close(release)
 	require.Eventually(t, func() bool {
-		_, ok := handler.observations.Load(message.Token("observe").Hash())
+		_, ok := handler.observations.Load(string(message.Token("observe")))
 		return !ok
 	}, time.Second*5, time.Millisecond*10)
 }
@@ -192,7 +192,7 @@ func TestNewObservationDoesNotDeregisterUnsentRequest(t *testing.T) {
 	_, err := handler.NewObservation(newObserveRequest(context.Background(), t), func(*pool.Message) {})
 	require.Error(t, err)
 	requireNotDeregistered(t, sent)
-	_, ok := handler.GetObservation(message.Token("observe").Hash())
+	_, ok := handler.GetObservationByToken(message.Token("observe"))
 	require.False(t, ok)
 }
 
