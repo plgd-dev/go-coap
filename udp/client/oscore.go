@@ -732,6 +732,43 @@ func (cc *Conn) protectResponseForRequestData(
 	return cc.updateOSCOREObservationForResponseData(reqToken, reqObserve, hasObserve, resp, binding)
 }
 
+// protectBadOptionResponse protects resp, a 4.02 Bad Option reply, when req
+// was an OSCORE-protected request that was unprotected successfully: its
+// response must be protected (RFC 8613 section 8.3). Only OSCORE processing
+// errors may be sent unprotected (sections 7.4 and 8.2). The reply carries no
+// diagnostic payload, as the options it would list were encrypted; this also
+// keeps the reply about the size of the request.
+//
+// The request never reached the handler, so the reply deliberately leaves the
+// observation state of its token as it is: an Observe registration that is
+// rejected does not remove the binding of an earlier registration with the
+// same token. Removing it without the application knowing would let its next
+// notifications go out in plaintext. The client will likely take the 4.02 on
+// the token as the end of the observation (RFC 7641), and drop
+// the notifications that follow.
+//
+// It reports whether req was protected. On an error, resp is left unchanged
+// and must not be sent.
+func (cc *Conn) protectBadOptionResponse(req, resp *pool.Message) (bool, error) {
+	if cc.oscoreProcessor == nil || req.Context() == nil {
+		return false, nil
+	}
+	binding, ok := req.Context().Value(udpOSCORERequestContextKey{}).(udpOSCORERequestContext)
+	if !ok {
+		return false, nil
+	}
+	response, err := udpPoolMessageToOSCOREMessage(resp)
+	if err != nil {
+		return true, fmt.Errorf("read response for OSCORE: %w", err)
+	}
+	protected, err := protectOSCOREResponse(binding, response)
+	if err != nil {
+		return true, fmt.Errorf("protect OSCORE response: %w", err)
+	}
+	setMessagePreservingControlMessage(resp, protected)
+	return true, nil
+}
+
 func (cc *Conn) oscoreResponseExceedsOuterBlockwiseLimit(req, resp *pool.Message) (bool, error) {
 	limit := int64(cc.oscoreOuterBlockwiseMaxReassembledPayloadSize)
 	if limit <= 0 {
