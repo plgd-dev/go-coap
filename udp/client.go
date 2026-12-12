@@ -96,6 +96,7 @@ func Client(conn *net.UDPConn, opts ...Option) *client.Conn {
 			)
 			bw.SetReceivingMessagesCacheMaxEntries(cfg.BlockwiseReceivingMessagesCacheMaxEntries)
 			bw.SetMaxReceiveBodySize(cfg.BlockwiseMaxReceiveBodySize)
+			bw.SetSendingMessagesCacheMaxEntries(cfg.BlockwiseSendingMessagesCacheMaxEntries)
 			return bw
 		}
 	}

@@ -832,6 +832,42 @@ func WithBlockwiseReceivingMessagesCacheMaxEntries(maxEntries int) BlockwiseRece
 	return BlockwiseReceivingMessagesCacheMaxEntriesOpt{maxEntries: maxEntries}
 }
 
+// BlockwiseSendingMessagesCacheMaxEntriesOpt network option.
+type BlockwiseSendingMessagesCacheMaxEntriesOpt struct {
+	maxEntries int
+}
+
+func (o BlockwiseSendingMessagesCacheMaxEntriesOpt) UDPServerApply(cfg *udpServer.Config) {
+	cfg.BlockwiseSendingMessagesCacheMaxEntries = o.maxEntries
+}
+
+func (o BlockwiseSendingMessagesCacheMaxEntriesOpt) DTLSServerApply(cfg *dtlsServer.Config) {
+	cfg.BlockwiseSendingMessagesCacheMaxEntries = o.maxEntries
+}
+
+func (o BlockwiseSendingMessagesCacheMaxEntriesOpt) UDPClientApply(cfg *udpClient.Config) {
+	cfg.BlockwiseSendingMessagesCacheMaxEntries = o.maxEntries
+}
+
+func (o BlockwiseSendingMessagesCacheMaxEntriesOpt) TCPServerApply(cfg *tcpServer.Config) {
+	cfg.BlockwiseSendingMessagesCacheMaxEntries = o.maxEntries
+}
+
+func (o BlockwiseSendingMessagesCacheMaxEntriesOpt) TCPClientApply(cfg *tcpClient.Config) {
+	cfg.BlockwiseSendingMessagesCacheMaxEntries = o.maxEntries
+}
+
+// WithBlockwiseSendingMessagesCacheMaxEntries configures max entries for
+// outgoing block-wise transfers per connection: responses whose remaining
+// blocks the peer may still request, and requests awaiting their response.
+// Value 0 means unlimited; the default is
+// blockwise.DefaultSendingMessagesCacheMaxEntries. See
+// blockwise.BlockWise.SetSendingMessagesCacheMaxEntries for how a request is
+// answered when the limit is reached.
+func WithBlockwiseSendingMessagesCacheMaxEntries(maxEntries int) BlockwiseSendingMessagesCacheMaxEntriesOpt {
+	return BlockwiseSendingMessagesCacheMaxEntriesOpt{maxEntries: maxEntries}
+}
+
 type OnNewConnFunc interface {
 	tcpServer.OnNewConnFunc | udpServer.OnNewConnFunc
 }

@@ -36,6 +36,12 @@ type Common[C responsewriter.Client] struct {
 	MaxMessageSize                            uint32
 	BlockwiseTransferTimeout                  time.Duration
 	BlockwiseReceivingMessagesCacheMaxEntries int
+	// BlockwiseSendingMessagesCacheMaxEntries limits the outgoing block-wise
+	// transfers kept per connection: responses whose remaining blocks the
+	// peer may still request, and requests sent with Do awaiting a response.
+	// NewCommon sets blockwise.DefaultSendingMessagesCacheMaxEntries; zero
+	// means unlimited.
+	BlockwiseSendingMessagesCacheMaxEntries int
 	// BlockwiseMaxReceiveBodySize limits the total incoming Block1 body size.
 	// A nonpositive value disables the classic Block1 limit; Q-Block1 retains
 	// its own default.
@@ -68,6 +74,7 @@ func NewCommon[C responsewriter.Client]() Common[C] {
 		BlockwiseTransferTimeout: time.Second * 3,
 		BlockwiseReceivingMessagesCacheMaxEntries: blockwise.DefaultReceivingMessagesCacheMaxEntries,
 		BlockwiseMaxReceiveBodySize:               DefaultBlockwiseMaxReceiveBodySize,
+		BlockwiseSendingMessagesCacheMaxEntries:   blockwise.DefaultSendingMessagesCacheMaxEntries,
 		PeriodicRunner: func(f func(now time.Time) bool) {
 			go func() {
 				for f(time.Now()) {
