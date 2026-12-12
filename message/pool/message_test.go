@@ -139,8 +139,12 @@ func (r retainedMessage) check(payload string) error {
 	if r.body == nil {
 		return nil
 	}
+	readerAt, ok := r.body.(io.ReaderAt)
+	if !ok {
+		return fmt.Errorf("retained body %T cannot be read at an offset", r.body)
+	}
 	gotBody := make([]byte, len(payload)+1)
-	n, err := r.body.(io.ReaderAt).ReadAt(gotBody, 0)
+	n, err := readerAt.ReadAt(gotBody, 0)
 	if !errors.Is(err, io.EOF) || string(gotBody[:n]) != payload {
 		return fmt.Errorf("retained body %q: %w", gotBody[:n], err)
 	}
@@ -332,48 +336,69 @@ func TestSetTokenKeepsDecodedData(t *testing.T) {
 	})
 }
 
-// TestPoolRetainedDataWhileReused reads data retained from a released message
-// while the pool reuses the message, so that the race detector reports any
-// write to it.
-func TestPoolRetainedDataWhileReused(t *testing.T) {
+// TestRetainedDataWhileReused reads data retained from a message while the
+// message decodes other data and is reset, so that the race detector reports
+// any write to it.
+func TestRetainedDataWhileReused(t *testing.T) {
 	forEachCodec(t, func(t *testing.T, c testCodec) {
-		p := pool.New(1, 2048)
-		first := marshalTestRequest(t, c, firstQuery, "first body")
 		other := marshalTestRequest(t, c, "other query", "other body")
-
-		msg := p.AcquireMessage(context.Background())
-		_, err := msg.UnmarshalWithDecoder(c.decoder, first)
-		require.NoError(t, err)
+		msg := pool.NewMessage(context.Background())
+		unmarshalTestRequest(t, c, msg, firstQuery, "first body")
 		retained := retainMessage(t, msg)
-		p.ReleaseMessage(msg)
+		msg.Reset()
 
 		done := make(chan struct{})
-		var wg sync.WaitGroup
-		var readErr error
-		wg.Add(1)
+		readErr := make(chan error, 1)
 		go func() {
-			defer wg.Done()
 			for {
 				select {
 				case <-done:
+					readErr <- nil
 					return
 				default:
 				}
-				if readErr = retained.check("first body"); readErr != nil {
+				if err := retained.check("first body"); err != nil {
+					readErr <- err
 					return
 				}
 			}
 		}()
 		for range 1000 {
-			m := p.AcquireMessage(context.Background())
-			_, errU := m.UnmarshalWithDecoder(c.decoder, other)
-			require.NoError(t, errU)
-			p.ReleaseMessage(m)
+			_, err := msg.UnmarshalWithDecoder(c.decoder, other)
+			require.NoError(t, err)
+			msg.Reset()
 		}
 		close(done)
-		wg.Wait()
-		require.NoError(t, readErr)
+		require.NoError(t, <-readErr)
 	})
+}
+
+func TestFailedDecodeClearsEarlierData(t *testing.T) {
+	forEachCodec(t, func(t *testing.T, c testCodec) {
+		msg := pool.NewMessage(context.Background())
+		unmarshalTestRequest(t, c, msg, firstQuery, "first body")
+		require.NotNil(t, msg.Token())
+
+		// Too short for a header of either coder.
+		_, err := msg.UnmarshalWithDecoder(c.decoder, []byte{0xff})
+		require.Error(t, err)
+		require.Nil(t, msg.Token())
+		require.Empty(t, msg.Options())
+		require.Nil(t, msg.Body())
+		require.NotContains(t, msg.String(), "PayloadLen")
+	})
+}
+
+func TestValueBufferHintFollowsLastMessage(t *testing.T) {
+	msg := pool.NewMessage(context.Background())
+	require.NoError(t, msg.AddOptionString(message.URIQuery, strings.Repeat("a", 200)))
+	msg.Reset()
+	require.Equal(t, 200, pool.ValueBufferHintOf(msg))
+
+	// A small message after a large one lowers the hint again.
+	require.NoError(t, msg.AddOptionString(message.URIQuery, "a=1"))
+	msg.Reset()
+	require.Equal(t, 3, pool.ValueBufferHintOf(msg))
 }
 
 func TestSetupRFC8132Requests(t *testing.T) {

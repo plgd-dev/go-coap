@@ -39,9 +39,11 @@ type Message struct {
 	// value retained from an earlier message is never overwritten.
 	valueBuffer     []byte
 	valueBufferSize int
-	// valueBufferHint and optionsHint are the sizes of the last value buffer and
-	// option table of the previous message, kept by Reset so that the next one
-	// allocates them at once. They retain no data.
+	// valueBytes counts the option value bytes the setters wrote since Reset.
+	valueBytes int
+	// valueBufferHint and optionsHint are the option value bytes and the number
+	// of options of the previous message, kept by Reset so that the next one
+	// allocates its value buffer and option table at once. They retain no data.
 	valueBufferHint    int
 	optionsHint        int
 	body               io.ReadSeeker
@@ -105,8 +107,8 @@ func (r *Message) prepareOptions() {
 
 // growValueBuffer makes room for n bytes of option values. It allocates a new
 // buffer instead of extending the current one, so option values already
-// handed out keep their bytes. The first buffer of a message has the size of
-// the last one of the previous message; each next one doubles.
+// handed out keep their bytes. The first buffer of a message has room for the
+// option values of the previous message; each next one doubles.
 func (r *Message) growValueBuffer(n int) {
 	if len(r.valueBuffer) >= n {
 		return
@@ -118,6 +120,13 @@ func (r *Message) growValueBuffer(n int) {
 	size = max(min(max(size, minValueBufferSize), maxValueBufferSize), n)
 	r.valueBuffer = make([]byte, size)
 	r.valueBufferSize = size
+}
+
+// useValueBuffer marks the first n bytes of the value buffer as used by option
+// values.
+func (r *Message) useValueBuffer(n int) {
+	r.valueBuffer = r.valueBuffer[n:]
+	r.valueBytes += n
 }
 
 func (r *Message) Context() context.Context {
@@ -134,6 +143,10 @@ func (r *Message) SetContext(ctx context.Context) {
 	r.ctx = ctx
 }
 
+// SetMessage replaces the message with msg. It copies the option table but not
+// the option values, the token or the payload: the message refers to the
+// caller's bytes, which must not change while the message uses them. Each
+// option value is capped at its length, so appending to it allocates.
 func (r *Message) SetMessage(msg message.Message) {
 	// copy options to avoid sharing the same underlying array
 	msg.Options = append([]message.Option(nil), msg.Options...)
@@ -210,8 +223,8 @@ func (r *Message) Reset() {
 	// body reader of this message. Drop every buffer they refer to instead of
 	// reusing it, so they never see a later message's bytes; the next write or
 	// decode allocates new ones.
-	if r.valueBufferSize > 0 {
-		r.valueBufferHint = min(r.valueBufferSize, maxValueBufferSize)
+	if r.valueBytes > 0 {
+		r.valueBufferHint = min(r.valueBytes, maxValueBufferSize)
 	}
 	if r.msg.Options != nil {
 		r.optionsHint = min(len(r.msg.Options), maxOptionsCapacity)
@@ -222,6 +235,7 @@ func (r *Message) Reset() {
 	r.msg.Payload = nil
 	r.valueBuffer = nil
 	r.valueBufferSize = 0
+	r.valueBytes = 0
 	r.body = nil
 	r.isModified = false
 	r.controlMessage = nil
@@ -284,7 +298,7 @@ func (r *Message) ResetOptionsTo(in message.Options) {
 		panic(fmt.Errorf("cannot reset options to: %w", err))
 	}
 	r.msg.Options = opts
-	r.valueBuffer = r.valueBuffer[used:]
+	r.useValueBuffer(used)
 	if len(in) > 0 {
 		r.isModified = true
 	}
@@ -317,7 +331,7 @@ func (r *Message) SetPath(p string) error {
 		return fmt.Errorf("cannot set path: %w", err)
 	}
 	r.msg.Options = opts
-	r.valueBuffer = r.valueBuffer[used:]
+	r.useValueBuffer(used)
 	r.isModified = true
 	return nil
 }
@@ -443,7 +457,7 @@ func (r *Message) SetOptionString(opt message.OptionID, value string) error {
 		return fmt.Errorf("cannot set string option: %w", err)
 	}
 	r.msg.Options = opts
-	r.valueBuffer = r.valueBuffer[used:]
+	r.useValueBuffer(used)
 	r.isModified = true
 	return nil
 }
@@ -463,7 +477,7 @@ func (r *Message) AddOptionString(opt message.OptionID, value string) error {
 		return fmt.Errorf("cannot add string option: %w", err)
 	}
 	r.msg.Options = opts
-	r.valueBuffer = r.valueBuffer[used:]
+	r.useValueBuffer(used)
 	r.isModified = true
 	return nil
 }
@@ -477,7 +491,7 @@ func (r *Message) AddOptionBytes(opt message.OptionID, value []byte) {
 	n := copy(r.valueBuffer, value)
 	v := r.valueBuffer[:n:n]
 	r.msg.Options = r.msg.Options.Add(message.Option{ID: opt, Value: v})
-	r.valueBuffer = r.valueBuffer[n:]
+	r.useValueBuffer(n)
 	r.isModified = true
 }
 
@@ -490,7 +504,7 @@ func (r *Message) SetOptionBytes(opt message.OptionID, value []byte) {
 	n := copy(r.valueBuffer, value)
 	v := r.valueBuffer[:n:n]
 	r.msg.Options = r.msg.Options.Set(message.Option{ID: opt, Value: v})
-	r.valueBuffer = r.valueBuffer[n:]
+	r.useValueBuffer(n)
 	r.isModified = true
 }
 
@@ -517,7 +531,7 @@ func (r *Message) SetOptionUint32(opt message.OptionID, value uint32) {
 		panic(fmt.Errorf("cannot set uint32 option: %w", err))
 	}
 	r.msg.Options = opts
-	r.valueBuffer = r.valueBuffer[used:]
+	r.useValueBuffer(used)
 	r.isModified = true
 }
 
@@ -532,7 +546,7 @@ func (r *Message) AddOptionUint32(opt message.OptionID, value uint32) {
 		panic(fmt.Errorf("cannot add uint32 option: %w", err))
 	}
 	r.msg.Options = opts
-	r.valueBuffer = r.valueBuffer[used:]
+	r.useValueBuffer(used)
 	r.isModified = true
 }
 
@@ -746,6 +760,10 @@ func (r *Message) decode(decoder Decoder) (int, error) {
 // message keeps its bytes.
 func (r *Message) UnmarshalWithDecoder(decoder Decoder, data []byte) (int, error) {
 	r.bufferUnmarshal = append(make([]byte, 0, len(data)), data...)
+	// A decoder may fail, or find no token or payload, before it sets them, so
+	// clear what an earlier decode set.
+	r.msg.Token = nil
+	r.msg.Payload = nil
 	r.body = nil
 	n, err := r.decode(decoder)
 	if err != nil {

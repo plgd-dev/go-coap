@@ -7,3 +7,9 @@ import "github.com/plgd-dev/go-coap/v3/message"
 func DecodeOptionsOf(m *Message) message.Options {
 	return m.decodeOptions
 }
+
+// ValueBufferHintOf returns the option value bytes m expects of its next
+// message.
+func ValueBufferHintOf(m *Message) int {
+	return m.valueBufferHint
+}
