@@ -31,29 +31,33 @@ func TestPoolKeepsReusingAfterGC(t *testing.T) {
 
 func TestPoolKeepsAtMostMaxNumMessages(t *testing.T) {
 	p := pool.New(4, 0)
-	released := make(map[*pool.Message]bool)
+	released := make([]*pool.Message, 0, 10)
 	for range 10 {
 		msg := pool.NewMessage(context.Background())
-		released[msg] = true
+		released = append(released, msg)
 		p.ReleaseMessage(msg)
 	}
 	require.Equal(t, 4, pool.LenOf(p))
 
-	reused := 0
-	for range 10 {
-		if released[p.AcquireMessage(context.Background())] {
-			reused++
-		}
+	// The pool kept the first four and returns the last released first.
+	for i := 3; i >= 0; i-- {
+		require.Same(t, released[i], p.AcquireMessage(context.Background()))
 	}
-	require.Equal(t, 4, reused)
+	for range 6 {
+		require.NotContains(t, released, p.AcquireMessage(context.Background()))
+	}
 }
 
 func TestPoolWithLargeLimitAllocatesLazily(t *testing.T) {
-	// A limit of math.MaxUint32 stands for "practically unlimited" and must
-	// not reserve room for that many messages up front.
+	// A large limit must not reserve room for that many messages up front.
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
 	p := pool.New(math.MaxUint32, 0)
 	msg := p.AcquireMessage(context.Background())
 	p.ReleaseMessage(msg)
+	runtime.ReadMemStats(&after)
+	require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(1<<20))
+
 	require.Equal(t, 1, pool.LenOf(p))
 	require.Same(t, msg, p.AcquireMessage(context.Background()))
 }
@@ -144,6 +148,25 @@ func TestPoolStaleReleaseIfNotHijackedKeepsReacquiredMessage(t *testing.T) {
 	p.ReleaseMessageIfNotHijacked(msg, generation)
 	require.Zero(t, pool.LenOf(p))
 	require.NotSame(t, msg, p.AcquireMessage(context.Background()))
+}
+
+// BenchmarkPoolParallelOverLimit holds more messages in each goroutine than the
+// pool keeps, so that acquires find the pool empty and releases find it full.
+func BenchmarkPoolParallelOverLimit(b *testing.B) {
+	const held = 8
+	p := pool.New(4, 2048)
+	b.ReportAllocs()
+	b.RunParallel(func(pb *testing.PB) {
+		messages := make([]*pool.Message, held)
+		for pb.Next() {
+			for i := range messages {
+				messages[i] = p.AcquireMessage(context.Background())
+			}
+			for _, msg := range messages {
+				p.ReleaseMessage(msg)
+			}
+		}
+	})
 }
 
 func BenchmarkPoolParallel(b *testing.B) {

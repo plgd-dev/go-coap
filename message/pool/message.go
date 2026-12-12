@@ -646,6 +646,8 @@ func (r *Message) MatchedByMessageID() bool {
 	return r.matchedByMessageID
 }
 
+// Hijack takes ownership of the message from the transport, which then does
+// not release it. A handler must call it before it returns.
 func (r *Message) Hijack() {
 	r.hijacked.Store(true)
 }
