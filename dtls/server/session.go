@@ -259,6 +259,12 @@ func isDroppedRecordError(err error) bool {
 	if !errors.As(err, &temporaryErr) || temporaryErr.Err == nil {
 		return false
 	}
+	// pion/dtls wraps every handshake error in a HandshakeError, so a message
+	// it might reuse on the handshake path is not taken for a dropped record.
+	var handshakeErr *piondtls.HandshakeError
+	if errors.As(err, &handshakeErr) {
+		return false
+	}
 	var opErr *net.OpError
 	if errors.As(temporaryErr.Err, &opErr) {
 		return false
