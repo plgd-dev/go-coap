@@ -218,6 +218,41 @@ func TestGlobalPeerToLinkLocalDestinationIsNotPinned(t *testing.T) {
 	written := session.lastWritten()
 	require.NotNil(t, written)
 	require.Zero(t, written.ControlMessage().GetIfIndex())
+	if cm := written.ControlMessage(); cm != nil {
+		require.False(t, cm.Src.IsLinkLocalUnicast(), "a message leaving the link never comes from a link-local address")
+	}
+	require.Nil(t, cc.localAddr.Load())
+}
+
+func TestWriteEmptyAcknowledgementRepliesThroughRequestInterface(t *testing.T) {
+	cc, session := newTestConnWithSession(t)
+	linkLocal := net.IPv4(169, 254, 1, 1).To4()
+
+	// A routable peer: the ACK leaves the link of a request sent to a link-local address.
+	require.NoError(t, cc.writeEmptyAcknowledgement(41, false, &coapNet.ControlMessage{Dst: linkLocal, IfIndex: 3}))
+	ack := session.lastWritten().ControlMessage()
+	require.NotNil(t, ack)
+	require.Equal(t, 3, ack.IfIndex)
+	require.True(t, ack.Src.Equal(linkLocal))
+	require.Zero(t, cc.interfaceIndex.Load())
+
+	// A pinned link-local peer: the ACK to a datagram from another interface leaves through the pin.
+	session.raddr = &net.UDPAddr{IP: net.IPv4(169, 254, 10, 20).To4(), Port: 5683}
+	cc.setControlInformation(&coapNet.ControlMessage{Dst: linkLocal, IfIndex: 2})
+	require.NoError(t, cc.writeEmptyAcknowledgement(42, false, &coapNet.ControlMessage{Dst: linkLocal, IfIndex: 3}))
+	require.Equal(t, 2, session.lastWritten().ControlMessage().GetIfIndex())
+}
+
+func TestMalformedFirstDatagramPinsLinkLocalPeer(t *testing.T) {
+	cc, session := newTestConnWithSession(t)
+	session.raddr = &net.UDPAddr{IP: net.IPv4(169, 254, 10, 20).To4(), Port: 5683}
+	linkLocal := net.IPv4(169, 254, 1, 1).To4()
+
+	err := cc.ProcessNonBlocking(&coapNet.ControlMessage{Dst: linkLocal, IfIndex: 2}, []byte{0x40})
+	var malformed *MalformedMessageError
+	require.ErrorAs(t, err, &malformed)
+	require.Equal(t, int64(2), cc.interfaceIndex.Load())
+	require.Equal(t, 2, cc.ReplyInterface(&coapNet.ControlMessage{Dst: linkLocal, IfIndex: 3}))
 }
 
 func TestSetControlInformationUnknownDestinationDoesNotPinGlobalPeer(t *testing.T) {

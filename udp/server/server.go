@@ -785,25 +785,45 @@ func toWildcardLocalAddr(laddr *net.UDPAddr) *net.UDPAddr {
 
 // findConn returns the conn of a datagram from raddr to laddr that arrived on the interface ifIndex
 // (0 when unknown). A conn created by NewConn knows no interface, so it gets the datagrams of an IPv4
-// link-local peer that no conn on their interface takes, e.g. the responses to its requests.
+// link-local peer that no conn on their interface takes, e.g. the responses to its requests. An exact
+// local address is matched before a wildcard one: a conn on the interface first, then one created by
+// NewConn.
 //
 // Caller holds connsMutex.
 func (s *Server) findConn(raddr, laddr *net.UDPAddr, ifIndex int) *client.Conn {
-	if cc := s.findConnOn(raddr, laddr, ifIndex); cc != nil || ifIndex == 0 {
-		return cc
-	}
-	return s.findConnOn(raddr, laddr, 0)
-}
-
-// Caller holds connsMutex.
-func (s *Server) findConnOn(raddr, laddr *net.UDPAddr, ifIndex int) *client.Conn {
-	if cc := s.conns[connKeyOn(raddr, laddr, ifIndex)]; cc != nil {
+	if cc := s.findConnAt(raddr, laddr, ifIndex); cc != nil {
 		return cc
 	}
 	// NewConn on a wildcard listener is keyed by wildcard local address, but
 	// incoming packets can carry a concrete destination address.
 	if localAddrCanFallbackToWildcard(laddr) {
-		return s.conns[connKeyOn(raddr, toWildcardLocalAddr(laddr), ifIndex)]
+		return s.findConnAt(raddr, toWildcardLocalAddr(laddr), ifIndex)
+	}
+	return nil
+}
+
+// findConnAt returns the conn keyed by raddr and laddr on the interface ifIndex, or the one keyed by
+// no interface. Caller holds connsMutex.
+func (s *Server) findConnAt(raddr, laddr *net.UDPAddr, ifIndex int) *client.Conn {
+	if cc := s.conns[connKeyOn(raddr, laddr, ifIndex)]; cc != nil || ifIndex == 0 {
+		return cc
+	}
+	return s.conns[connKeyOn(raddr, laddr, 0)]
+}
+
+// findOpenConn returns the conn that takes a datagram from raddr to laddr that arrived on the interface
+// ifIndex, if there is one: its own conn, or for a wildcard local address an open conn of the peer on
+// the interface, or one created by NewConn. Caller holds connsMutex.
+func (s *Server) findOpenConn(raddr, laddr *net.UDPAddr, ifIndex int) *client.Conn {
+	if cc := s.findConn(raddr, laddr, ifIndex); cc != nil {
+		return cc
+	}
+	endpoint := endpointKeyOn(raddr, ifIndex)
+	if cc := s.findPeerConn(endpoint, laddr, ifIndex); cc != nil {
+		return cc
+	}
+	if unzoned := getEndpointKey(raddr); unzoned != endpoint {
+		return s.findPeerConn(unzoned, laddr, ifIndex)
 	}
 	return nil
 }
@@ -933,10 +953,7 @@ func (s *Server) getOrCreateConnOn(udpConn *coapNet.UDPConn, raddr, laddr *net.U
 	}()
 	key := connKeyOn(raddr, laddr, ifIndex)
 	endpoint := endpointKeyOn(raddr, ifIndex)
-	if cc = s.findConn(raddr, laddr, ifIndex); cc != nil {
-		return cc, false, nil
-	}
-	if cc = s.findPeerConn(endpoint, laddr, ifIndex); cc != nil {
+	if cc = s.findOpenConn(raddr, laddr, ifIndex); cc != nil {
 		return cc, false, nil
 	}
 	// Checked under connsMutex, which detachSessions holds while it detaches the
@@ -955,7 +972,11 @@ func (s *Server) getOrCreateConnOn(udpConn *coapNet.UDPConn, raddr, laddr *net.U
 		return nil, false, admitErr
 	}
 
-	counter, tracked, warn, err := s.acquireEndpointMessageID(endpoint)
+	// The message ID sequence belongs to the peer's address whatever the interface, so a device that
+	// reaches the server on two links never sees a message ID reused within its lifetime (RFC 7252,
+	// Section 4.4).
+	midEndpoint := getEndpointKey(raddr)
+	counter, tracked, warn, err := s.acquireEndpointMessageID(midEndpoint)
 	if err != nil {
 		return nil, false, err
 	}
@@ -991,7 +1012,7 @@ func (s *Server) getOrCreateConnOn(udpConn *coapNet.UDPConn, raddr, laddr *net.U
 	// start their server-side close as soon as they are canceled instead of at
 	// the next periodic run, so they are counted against maxClosingConns.
 	context.AfterFunc(cc.Context(), func() { closer() })
-	cc.AddOnClose(func() { s.onConnClose(key, endpoint, tracked, cc) })
+	cc.AddOnClose(func() { s.onConnClose(key, endpoint, midEndpoint, tracked, cc) })
 	s.conns[key] = cc
 	s.peerConns[endpoint] = append(s.peerConns[endpoint], peerConn{cc: cc, ifIndex: ifIndex})
 	s.openPeers[endpoint]++
@@ -1102,11 +1123,11 @@ func decrementPeer(counts map[string]int, endpoint string) {
 	}
 }
 
-func (s *Server) onConnClose(key, endpoint string, tracked bool, cc *client.Conn) {
+func (s *Server) onConnClose(key, endpoint, midEndpoint string, tracked bool, cc *client.Conn) {
 	s.connsMutex.Lock()
 	var releaseErr error
 	if tracked {
-		releaseErr = s.messageIDs.release(endpoint, time.Now())
+		releaseErr = s.messageIDs.release(midEndpoint, time.Now())
 	}
 	if cc == s.conns[key] {
 		delete(s.conns, key)

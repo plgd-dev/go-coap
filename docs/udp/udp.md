@@ -208,11 +208,17 @@ peer leaves through it. An IPv6 link-local peer has a zone and gets a
 connection per interface. An IPv4 link-local address is unique only on its own
 link (RFC 3927, Section 3.2), so the server keys such a peer by the arrival
 interface as well: peers with the same address on two links, or a datagram that
-forges the address of a peer on another link, get a connection, a message ID
-sequence and connection limits of their own. A connection created by
-`Server.NewConn` for an IPv4 link-local peer knows no interface; it takes the
-peer's datagrams that no connection of their interface takes, and is pinned to
-the interface of the first of them for as long as it lives.
+forges the address of a peer on another link, get a connection and connection
+limits of their own. They share one message ID sequence, which belongs to the
+address, so a device reachable on two links never sees a message ID reused
+(RFC 7252, Section 4.4). A connection created by `Server.NewConn` for an IPv4
+link-local peer knows no interface; it takes the peer's datagrams that no
+connection of their interface takes, and is pinned to the interface of the
+first of them, well-formed or not, for as long as it lives.
+
+Later messages to a routable peer, such as notifications, never come from a
+link-local address of the server (RFC 3927, Section 2.6.2); only the direct
+reply to a datagram sent to such an address does.
 
 ## Write deadlines and session closure
 

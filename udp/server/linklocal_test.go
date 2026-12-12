@@ -57,11 +57,104 @@ func TestIPv4LinkLocalPeerGetsConnPerInterface(t *testing.T) {
 	require.Equal(t, 2, onA.ReplyInterface(nil), "notifications leave through the interface of the conn")
 	require.Equal(t, 3, onB.ReplyInterface(nil))
 
+	// The message ID sequence belongs to the address, so a device that reaches
+	// the server on two links never sees a message ID reused.
+	first := onA.GetMessageID()
+	require.Equal(t, (first+1)&0xffff, onB.GetMessageID())
+
 	s.connsMutex.Lock()
 	defer s.connsMutex.Unlock()
 	require.Equal(t, 1, s.openPeers[endpointKeyOn(peer, 2)])
 	require.Equal(t, 1, s.openPeers[endpointKeyOn(peer, 3)])
-	require.NotEqual(t, endpointKeyOn(peer, 2), endpointKeyOn(peer, 3), "each link has its own message ID sequence")
+}
+
+func TestMalformedFirstDatagramPinsLinkLocalPeer(t *testing.T) {
+	s, l := newLinkLocalTestServer(t)
+	peer := &net.UDPAddr{IP: net.IPv4(169, 254, 10, 20), Port: 5683}
+	cm := &coapNet.ControlMessage{Dst: net.IPv4(169, 254, 1, 1).To4(), IfIndex: 2}
+	laddr, err := s.resolvePacketLocalAddr(l, cm)
+	require.NoError(t, err)
+	cc, _, err := s.getConnOn(l, peer, laddr, cm.IfIndex, true)
+	require.NoError(t, err)
+
+	// A malformed confirmable message gets an RST, so it pins the conn too.
+	err = cc.ProcessNonBlocking(cm, []byte{0x40})
+	var malformed *client.MalformedMessageError
+	require.ErrorAs(t, err, &malformed)
+	require.Equal(t, 2, cc.ReplyInterface(nil))
+	require.Equal(t, 2, cc.ReplyInterface(&coapNet.ControlMessage{Dst: cm.Dst, IfIndex: 3}))
+}
+
+func TestIPv6LinkLocalPeerGetsConnPerZone(t *testing.T) {
+	s, l := newLinkLocalTestServer(t)
+	local := net.ParseIP("fe80::1")
+
+	// The zone of an IPv6 link-local peer is the interface its datagrams arrive on.
+	onA, created := receive(t, s, l, &net.UDPAddr{IP: net.ParseIP("fe80::7"), Port: 5683, Zone: "2"}, &coapNet.ControlMessage{Dst: local, IfIndex: 2})
+	require.True(t, created)
+	onB, created := receive(t, s, l, &net.UDPAddr{IP: net.ParseIP("fe80::7"), Port: 5683, Zone: "3"}, &coapNet.ControlMessage{Dst: local, IfIndex: 3})
+	require.True(t, created)
+	require.NotSame(t, onA, onB)
+	require.Equal(t, 2, onA.ReplyInterface(nil))
+	require.Equal(t, 3, onB.ReplyInterface(nil))
+}
+
+func TestMulticastFromGlobalPeerIsNotPinned(t *testing.T) {
+	s, l := newLinkLocalTestServer(t)
+	for _, tc := range []struct {
+		peer  *net.UDPAddr
+		group net.IP
+	}{
+		{peer: &net.UDPAddr{IP: net.IPv4(198, 51, 100, 7), Port: 5683}, group: net.IPv4(224, 0, 1, 187).To4()},
+		{peer: &net.UDPAddr{IP: net.ParseIP("2001:db8::7"), Port: 5683}, group: net.ParseIP("ff02::fd")},
+	} {
+		cm := &coapNet.ControlMessage{Dst: tc.group, IfIndex: 4}
+		cc, _ := receive(t, s, l, tc.peer, cm)
+		require.Zero(t, cc.ReplyInterface(nil), "%v", tc.group)
+		require.Zero(t, cc.ReplyInterface(cm), "the response is unicast to the peer by routing (%v)", tc.group)
+	}
+}
+
+// TestNewConnWithLocalAddressTakesLinkLocalPeerDatagrams checks the lookup order: the conn NewConn
+// created for a local address takes the peer's group and unicast datagrams of any interface that has no
+// conn of its own, before a conn keyed by the wildcard local address.
+func TestNewConnWithLocalAddressTakesLinkLocalPeerDatagrams(t *testing.T) {
+	s, l := newLinkLocalTestServer(t)
+	peer := &net.UDPAddr{IP: net.IPv4(169, 254, 10, 20), Port: 5683}
+	listenerAddr, err := s.getListenerLocalAddr(l)
+	require.NoError(t, err)
+	local := &net.UDPAddr{IP: net.IPv4(169, 254, 1, 1).To4(), Port: listenerAddr.Port}
+
+	cc, _, err := s.getConn(l, peer, local)
+	require.NoError(t, err)
+	group, created := receive(t, s, l, peer, &coapNet.ControlMessage{Dst: net.IPv4(224, 0, 1, 187).To4(), IfIndex: 2})
+	require.False(t, created)
+	require.Same(t, cc, group, "a group datagram continues on the conn NewConn created")
+	unicast, created := receive(t, s, l, peer, &coapNet.ControlMessage{Dst: local.IP, IfIndex: 2})
+	require.False(t, created)
+	require.Same(t, cc, unicast)
+	require.Equal(t, 2, cc.ReplyInterface(nil))
+}
+
+func TestFindConnPrefersExactLocalAddressOverZonedWildcard(t *testing.T) {
+	s := New()
+	defer s.Stop()
+	peer := &net.UDPAddr{IP: net.IPv4(169, 254, 10, 20), Port: 5683}
+	local := &net.UDPAddr{IP: net.IPv4(169, 254, 1, 1).To4(), Port: 5683}
+	wildcard := toWildcardLocalAddr(local)
+	zonedExact, unzonedExact, zonedWildcard, unzonedWildcard := &client.Conn{}, &client.Conn{}, &client.Conn{}, &client.Conn{}
+	// The stubs are no real conns: Stop must not close them.
+	defer clear(s.conns)
+
+	s.conns[connKeyOn(peer, wildcard, 0)] = unzonedWildcard
+	require.Same(t, unzonedWildcard, s.findConn(peer, local, 2))
+	s.conns[connKeyOn(peer, wildcard, 2)] = zonedWildcard
+	require.Same(t, zonedWildcard, s.findConn(peer, local, 2))
+	s.conns[connKeyOn(peer, local, 0)] = unzonedExact
+	require.Same(t, unzonedExact, s.findConn(peer, local, 2))
+	s.conns[connKeyOn(peer, local, 2)] = zonedExact
+	require.Same(t, zonedExact, s.findConn(peer, local, 2))
+	require.Same(t, unzonedExact, s.findConn(peer, local, 3))
 }
 
 func TestNewConnToIPv4LinkLocalPeerKeepsFirstInterface(t *testing.T) {

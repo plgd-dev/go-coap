@@ -106,6 +106,9 @@ func TestControlMessageReplySource(t *testing.T) {
 	require.True(t, linkLocalBroadcast.IsGroup())
 	require.Nil(t, linkLocalBroadcast.ReplySource(), "a reply never comes from the link-local broadcast address")
 	require.False(t, (&ControlMessage{Dst: stdnet.IPv4(169, 254, 255, 254).To4()}).IsGroup())
+	limited := &ControlMessage{Dst: stdnet.IPv4bcast}
+	require.True(t, limited.IsGroup(), "the limited broadcast address is a group without the Group mark")
+	require.Nil(t, limited.ReplySource())
 }
 
 func TestControlMessageReplyIfIndex(t *testing.T) {

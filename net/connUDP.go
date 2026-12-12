@@ -45,17 +45,21 @@ type ControlMessage struct {
 }
 
 // IsGroup reports whether the packet was sent to a group: to a multicast
-// address, to the IPv4 link-local broadcast address 169.254.255.255, or to a
-// broadcast address that the receiver marked with Group.
+// address, to the broadcast address 255.255.255.255 or 169.254.255.255, or to
+// a broadcast address that the receiver marked with Group.
 func (c *ControlMessage) IsGroup() bool {
-	return c != nil && (c.Group || c.Dst.IsMulticast() || isLinkLocalBroadcast(c.Dst))
+	return c != nil && (c.Group || c.Dst.IsMulticast() || isBroadcast(c.Dst))
 }
 
-// isLinkLocalBroadcast reports whether ip is 169.254.255.255, the broadcast address of the IPv4
-// link-local network (RFC 3927, Section 2.1), which net.IP.IsLinkLocalUnicast reports as unicast.
-func isLinkLocalBroadcast(ip net.IP) bool {
+// isBroadcast reports whether ip is a broadcast address known without the local networks: the limited
+// broadcast address 255.255.255.255, or 169.254.255.255, the broadcast address of the IPv4 link-local
+// network (RFC 3927, Section 2.1), which net.IP.IsLinkLocalUnicast reports as unicast.
+func isBroadcast(ip net.IP) bool {
 	ip4 := ip.To4()
-	return ip4 != nil && ip4[0] == 169 && ip4[1] == 254 && ip4[2] == 255 && ip4[3] == 255
+	if ip4 == nil {
+		return false
+	}
+	return ip4.Equal(net.IPv4bcast) || (ip4[0] == 169 && ip4[1] == 254 && ip4[2] == 255 && ip4[3] == 255)
 }
 
 // ReplySource returns the address a reply to the packet is sent from: its
