@@ -73,12 +73,12 @@ func TestFindConnPrefersExactMatchAndFallsBackToWildcard(t *testing.T) {
 	wildcardKey := getConnKey(remote, wildcard)
 
 	s.conns[wildcardKey] = wildcardConn
-	require.Same(t, wildcardConn, s.findConn(key, remote, local))
+	require.Same(t, wildcardConn, s.findConn(remote, local, 0))
 	s.conns[key] = exactConn
-	require.Same(t, exactConn, s.findConn(key, remote, local))
+	require.Same(t, exactConn, s.findConn(remote, local, 0))
 	delete(s.conns, key)
 	delete(s.conns, wildcardKey)
-	require.Nil(t, s.findConn(key, remote, local))
+	require.Nil(t, s.findConn(remote, local, 0))
 }
 
 func TestEndpointKeyNormalizesIPv4AndPreservesIPv6Zone(t *testing.T) {
@@ -92,6 +92,15 @@ func TestEndpointKeyNormalizesIPv4AndPreservesIPv6Zone(t *testing.T) {
 	zone1 := &net.UDPAddr{IP: net.ParseIP("fe80::1"), Port: 5683, Zone: "eth0"}
 	zone2 := &net.UDPAddr{IP: net.ParseIP("fe80::1"), Port: 5683, Zone: "eth1"}
 	require.NotEqual(t, getEndpointKey(zone1), getEndpointKey(zone2))
+
+	// An IPv4 link-local address is keyed per interface, as an IPv6 one is per zone.
+	linkLocal := &net.UDPAddr{IP: net.IPv4(169, 254, 0, 7), Port: 5683}
+	mappedLinkLocal := &net.UDPAddr{IP: net.ParseIP("::ffff:169.254.0.7"), Port: 5683}
+	require.NotEqual(t, endpointKeyOn(linkLocal, 2), endpointKeyOn(linkLocal, 3))
+	require.Equal(t, endpointKeyOn(linkLocal, 2), endpointKeyOn(mappedLinkLocal, 2))
+	require.Equal(t, getEndpointKey(linkLocal), endpointKeyOn(linkLocal, 0))
+	require.NotEqual(t, connKeyOn(linkLocal, local, 2), connKeyOn(linkLocal, local, 3))
+	require.Equal(t, endpointKeyOn(ipv4, 2), getEndpointKey(ipv4), "a routable peer is not keyed by interface")
 }
 
 func TestNormalizedEndpointSharesSequenceAcrossConnections(t *testing.T) {
@@ -387,20 +396,19 @@ func TestResolvePacketLocalAddrKeepsWildcardForBroadcast(t *testing.T) {
 func TestResetControlMessageLeavesFromTheConnAddress(t *testing.T) {
 	session := &Session{localIP: net.IPv4(127, 0, 0, 2).To4()}
 	group := &coapNet.ControlMessage{Dst: net.IPv4(127, 255, 255, 255).To4(), IfIndex: 4, Group: true}
-	peer := net.IPv4(127, 0, 0, 9).To4()
-	rst := session.withLocalIP(resetControlMessage(group, peer))
+	rst := session.withLocalIP(resetControlMessage(group, 0))
 	require.True(t, rst.Src.Equal(net.IPv4(127, 0, 0, 2)), "an RST to a group datagram leaves from the conn address")
-	require.Zero(t, rst.IfIndex, "routing picks the interface of an RST to a routable peer")
-	rst = session.withLocalIP(resetControlMessage(group, net.IPv4(169, 254, 0, 9).To4()))
-	require.Equal(t, 4, rst.IfIndex, "an RST to a link-local peer leaves on the arrival interface")
+	require.Zero(t, rst.IfIndex, "the conn decides the interface, not the arrival of the datagram")
+	rst = session.withLocalIP(resetControlMessage(group, 5))
+	require.Equal(t, 5, rst.IfIndex)
 
 	unicast := &coapNet.ControlMessage{Dst: net.IPv4(127, 0, 0, 3).To4(), IfIndex: 4}
-	rst = session.withLocalIP(resetControlMessage(unicast, peer))
+	rst = session.withLocalIP(resetControlMessage(unicast, 0))
 	require.True(t, rst.Src.Equal(net.IPv4(127, 0, 0, 3)))
 	require.Zero(t, rst.IfIndex)
 
-	require.Nil(t, (&Session{}).withLocalIP(resetControlMessage(nil, peer)))
-	rst = (&Session{}).withLocalIP(resetControlMessage(group, peer))
+	require.Nil(t, (&Session{}).withLocalIP(resetControlMessage(nil, 0)))
+	rst = (&Session{}).withLocalIP(resetControlMessage(group, 0))
 	require.Nil(t, rst.Src, "the system chooses the source of an RST to a group datagram")
 }
 

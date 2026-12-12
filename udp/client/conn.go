@@ -2470,6 +2470,8 @@ func (cc *Conn) processReceivedMessageWithHandler(req *pool.Message, handler con
 		qResponse:  qResponse,
 		observe:    reqObserve,
 		hasObserve: reqObserveErr == nil,
+		// The control message belongs to the datagram, not to the pooled message, so it outlives req.
+		controlMessage: req.ControlMessage(),
 	}
 	resp := cc.AcquireMessage(cc.Context())
 	resp.SetToken(reqToken)
@@ -2491,6 +2493,8 @@ type handlerRequest struct {
 	qResponse  bool
 	observe    uint32
 	hasObserve bool
+	// controlMessage is the control message of the datagram that carried the request.
+	controlMessage *coapNet.ControlMessage
 }
 
 func (cc *Conn) processHandlerResponse(
@@ -2530,7 +2534,7 @@ func (cc *Conn) processHandlerResponse(
 			return
 		}
 	}
-	cc.upsertControlInformation(w.Message())
+	cc.upsertReplyControlInformation(w.Message(), req.controlMessage)
 	if errW := cc.writeHandlerResponseForCode(req.code, w.Message(), afterWrite); errW != nil {
 		cc.handleResponseWriteError(errW)
 	}
@@ -2627,17 +2631,7 @@ func (cc *Conn) handlePong(w *responsewriter.ResponseWriter[*Conn], r *pool.Mess
 }
 
 func (cc *Conn) setControlInformation(cm *coapNet.ControlMessage) {
-	if cm == nil {
-		cc.localAddr.Store(nil)
-		return
-	}
-
-	// Replies follow routing instead of an ingress interface chosen by the sender, unless the exchange is
-	// link-local.
-	if ifIndex := cm.ReplyIfIndex(cc.remoteIP()); ifIndex != 0 {
-		// The first interface stays: the arrival interface of a later datagram is chosen by its sender.
-		cc.interfaceIndex.CompareAndSwap(0, int64(ifIndex))
-	}
+	cc.pinInterface(cm)
 	src := cm.ReplySource()
 	if src == nil {
 		cc.localAddr.Store(nil)
@@ -2646,20 +2640,26 @@ func (cc *Conn) setControlInformation(cm *coapNet.ControlMessage) {
 	cc.localAddr.Store(&src)
 }
 
-// replyIfIndex returns the interface a reply to a datagram received with cm leaves through: none when
-// routing chooses it (see ControlMessage.ReplyIfIndex), otherwise the interface the connection is pinned
-// to, which is the arrival interface of its first link-local datagram. A forged datagram that arrives on
-// another interface with the source address of a link-local peer must not draw the replies to it, which
-// would happen with IPv4, whose link-local peers carry no zone that keeps them apart per link.
-func (cc *Conn) replyIfIndex(cm *coapNet.ControlMessage) int {
-	ifIndex := cm.ReplyIfIndex(cc.remoteIP())
-	if ifIndex == 0 {
-		return 0
+// pinInterface pins the connection of a link-local peer to the interface its first datagram arrived on,
+// which then carries every message to the peer. A link-local peer is reachable only on its own link, so
+// routing cannot pick the interface for it; the server gives such a peer a connection per interface, so
+// only a datagram from that interface reaches it, except on a connection created by NewConn. The pin
+// depends on the peer only: the messages to any other peer follow routing, as the sender of a datagram
+// chooses the interface it arrives on (see ControlMessage.ReplyIfIndex).
+func (cc *Conn) pinInterface(cm *coapNet.ControlMessage) {
+	if ifIndex := cm.GetIfIndex(); ifIndex != 0 && cc.remoteIP().IsLinkLocalUnicast() {
+		cc.interfaceIndex.CompareAndSwap(0, int64(ifIndex))
 	}
+}
+
+// ReplyInterface returns the index of the interface a reply to a datagram received with cm leaves
+// through, or 0 when routing chooses it: the pinned interface of a link-local peer, otherwise the
+// arrival interface of a datagram sent to a link-local unicast address, otherwise 0.
+func (cc *Conn) ReplyInterface(cm *coapNet.ControlMessage) int {
 	if pinned := int(cc.interfaceIndex.Load()); pinned != 0 {
 		return pinned
 	}
-	return ifIndex
+	return cm.ReplyIfIndex(cc.remoteIP())
 }
 
 // remoteIP returns the IP address of the peer, or nil when it is unknown.
@@ -2817,6 +2817,8 @@ func (cc *Conn) process(cm *coapNet.ControlMessage, datagram []byte, nonBlocking
 		return malformedErr
 	}
 	req.SetControlMessage(cm)
+	// Pinned before any path answers the datagram, such as a reply to a malformed OSCORE request.
+	cc.pinInterface(cm)
 	req.SetSequence(cc.Sequence())
 	if isQMulticastRequest(req, cm) {
 		if cc.oscoreProcessor != nil {
@@ -3147,7 +3149,22 @@ func (cc *Conn) responseControlMessage(request *coapNet.ControlMessage) *coapNet
 	if request == nil {
 		return nil
 	}
-	return &coapNet.ControlMessage{IfIndex: cc.replyIfIndex(request), Src: request.ReplySource()}
+	return &coapNet.ControlMessage{IfIndex: cc.ReplyInterface(request), Src: request.ReplySource()}
+}
+
+// upsertReplyControlInformation sets the control message of a direct reply to a datagram received with
+// request, unless msg has one. Unlike upsertControlInformation, it leaves through the arrival interface
+// of a datagram sent to a link-local address, without pinning the connection to it.
+func (cc *Conn) upsertReplyControlInformation(msg *pool.Message, request *coapNet.ControlMessage) {
+	if request == nil {
+		cc.upsertControlInformation(msg)
+		return
+	}
+	reply := cc.responseControlMessage(request)
+	if reply.IfIndex < 1 && reply.Src == nil {
+		return
+	}
+	msg.UpsertControlMessage(reply)
 }
 
 func (cc *Conn) recordIncomingOSCOREResponse(mid int32, datagram []byte) {
@@ -3216,7 +3233,7 @@ func (cc *Conn) respondUnknownCriticalOptions(req *pool.Message, unknownCritical
 	resp.SetBody(bytes.NewReader([]byte(client.FormatUnknownCriticalOptionsDiagnostic(unknownCriticalOpts))))
 
 	cc.setControlInformation(req.ControlMessage())
-	cc.upsertControlInformation(resp)
+	cc.upsertReplyControlInformation(resp, req.ControlMessage())
 
 	if err := cc.session.WriteMessage(resp); err != nil {
 		return fmt.Errorf(errFmtWriteResponse, err)

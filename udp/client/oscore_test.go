@@ -2873,6 +2873,60 @@ func TestOSCOREProcessingErrorResponseUsesRequestControlMessage(t *testing.T) {
 	require.Zero(t, responseControl.IfIndex, "routing picks the interface of a reply to a routable peer")
 }
 
+// TestOSCORERepliesToLinkLocalPeerUseThePinnedInterface checks that the conn of a link-local peer is
+// pinned by the first datagram it processes, before any handler runs, and that the replies OSCORE
+// builds from a single later datagram, which may be forged on another link, leave through that pin.
+func TestOSCORERepliesToLinkLocalPeerUseThePinnedInterface(t *testing.T) {
+	cc, session := newTestConnWithSession(t)
+	session.raddr = &net.UDPAddr{IP: net.IPv4(169, 254, 10, 20).To4(), Port: 5683}
+	cc.oscoreErrorResponses = true
+	local := net.IPv4(169, 254, 1, 1).To4()
+
+	// An empty ACK for an unknown message ID reaches no handler.
+	require.NoError(t, cc.ProcessNonBlocking(&coapNet.ControlMessage{Dst: local, IfIndex: 2}, []byte{0x60, 0x00, 0x12, 0x34}))
+	require.Equal(t, int64(2), cc.interfaceIndex.Load())
+	forged := &coapNet.ControlMessage{Dst: local, IfIndex: 3}
+	requireLastWrittenOn := func(msg string) {
+		t.Helper()
+		written := session.lastWritten()
+		require.NotNil(t, written, msg)
+		require.Equal(t, 2, written.ControlMessage().GetIfIndex(), msg)
+	}
+
+	request := cc.AcquireMessage(context.Background())
+	defer cc.ReleaseMessage(request)
+	request.SetCode(codes.GET)
+	request.SetType(message.Confirmable)
+	request.SetMessageID(42)
+	request.ResetOptionsTo(message.Options{{ID: message.OSCORE}})
+	request.SetControlMessage(forged)
+	responded, err := cc.respondToOSCOREProcessingError(request, oscore.ErrNoSecurityContext)
+	require.NoError(t, err)
+	require.True(t, responded)
+	requireLastWrittenOn("processing-error response")
+
+	ack := cc.AcquireMessage(context.Background())
+	ack.SetCode(codes.Empty)
+	ack.SetType(message.Acknowledgement)
+	ack.SetMessageID(43)
+	require.NoError(t, cc.addResponseToCache(43, ack))
+	cc.ReleaseMessage(ack)
+	request.SetMessageID(43)
+	require.NoError(t, cc.retransmitCachedOSCOREAcknowledgment(request, false))
+	requireLastWrittenOn("cached acknowledgement")
+
+	response := cc.AcquireMessage(context.Background())
+	response.SetCode(codes.Changed)
+	response.SetType(message.Acknowledgement)
+	response.SetMessageID(44)
+	require.NoError(t, cc.addResponseToCache(44, response))
+	cc.ReleaseMessage(response)
+	request.SetMessageID(44)
+	require.NoError(t, cc.retransmitOSCOREResponse(request, false))
+	requireLastWrittenOn("cached response")
+	require.Equal(t, codes.Changed, session.lastWritten().Code())
+}
+
 func TestInternalOSCOREReplayStoreFailureIsDropped(t *testing.T) {
 	const masterSecret = "UDP internal replay store failure"
 	clientContext, err := oscore.NewContext(oscore.ContextConfig{
@@ -3188,6 +3242,6 @@ func testDuplicateOSCOREResponseAcknowledgedAfterEviction(t *testing.T, order os
 	controlMessage := written.ControlMessage()
 	require.NotNil(t, controlMessage)
 	require.True(t, controlMessage.Src.Equal(localAddress))
-	require.Equal(t, 6, controlMessage.IfIndex)
+	require.Zero(t, controlMessage.IfIndex, "routing picks the interface of a reply to a routable peer")
 	require.NoError(t, cc.Close())
 }

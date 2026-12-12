@@ -47,7 +47,8 @@ func TestSetControlInformationUnicastCopiesAddress(t *testing.T) {
 
 func TestSetControlInformationMulticastClearsAddress(t *testing.T) {
 	cc, session := newTestConnWithSession(t)
-	session.raddr = &net.UDPAddr{IP: net.ParseIP("fe80::50"), Port: 5683, Zone: "eth0"}
+	// The zone of an IPv6 link-local peer is the interface its datagrams arrive on.
+	session.raddr = &net.UDPAddr{IP: net.ParseIP("fe80::50"), Port: 5683, Zone: "11"}
 	addr := net.ParseIP("192.0.2.1").To4()
 	cc.localAddr.Store(&addr)
 
@@ -145,7 +146,7 @@ func TestSetControlInformationLinkLocalPeerKeepsInterfaceIndexForUnicast(t *test
 		},
 		{
 			name:  "ipv6",
-			raddr: &net.UDPAddr{IP: net.ParseIP("fe80::50"), Port: 5683, Zone: "eth0"},
+			raddr: &net.UDPAddr{IP: net.ParseIP("fe80::50"), Port: 5683, Zone: "6"},
 			dst:   net.ParseIP("2001:db8::1"),
 		},
 	}
@@ -176,13 +177,68 @@ func TestSetControlInformationLinkLocalPeerKeepsInterfaceIndexForUnicast(t *test
 	}
 }
 
-func TestSetControlInformationLinkLocalKeepsInterfaceIndex(t *testing.T) {
-	var cc Conn
-	dst := net.ParseIP("169.254.1.1").To4()
+// TestGlobalPeerToLinkLocalDestinationIsNotPinned checks that a datagram a routable peer sends to a
+// link-local address of the server gets its direct reply through the interface it arrived on, but
+// does not pin the conn: the later messages to the peer follow routing.
+func TestGlobalPeerToLinkLocalDestinationIsNotPinned(t *testing.T) {
+	cc, session := newTestConnWithSession(t)
+	linkLocal := net.ParseIP("169.254.1.1").To4()
 
-	cc.setControlInformation(&coapNet.ControlMessage{Dst: dst, IfIndex: 9})
+	req := cc.AcquireMessage(context.Background())
+	req.SetType(message.Confirmable)
+	req.SetCode(codes.GET)
+	token, err := message.GetToken()
+	require.NoError(t, err)
+	req.SetToken(token)
+	req.SetMessageID(42)
+	req.SetControlMessage(&coapNet.ControlMessage{Dst: linkLocal, IfIndex: 3})
+	done := make(chan struct{})
+	cc.ProcessReceivedMessageWithHandler(req, func(w *responsewriter.ResponseWriter[*Conn], _ *pool.Message) {
+		require.NoError(t, w.SetResponse(codes.Content, message.TextPlain, nil))
+		close(done)
+	})
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("handler was not invoked")
+	}
+	require.Eventually(t, func() bool { return session.writtenCount() >= 1 }, time.Second, 5*time.Millisecond)
+	reply := session.lastWritten().ControlMessage()
+	require.NotNil(t, reply)
+	require.Equal(t, 3, reply.IfIndex, "the direct reply leaves the link the request came from")
+	require.True(t, reply.Src.Equal(linkLocal))
+	require.Zero(t, cc.interfaceIndex.Load(), "a routable peer is never pinned")
 
-	require.Equal(t, int64(9), cc.interfaceIndex.Load())
+	notification := cc.AcquireMessage(context.Background())
+	notification.SetType(message.NonConfirmable)
+	notification.SetCode(codes.Content)
+	notification.SetToken(token)
+	notification.SetMessageID(7)
+	require.NoError(t, cc.WriteMessage(notification))
+	written := session.lastWritten()
+	require.NotNil(t, written)
+	require.Zero(t, written.ControlMessage().GetIfIndex())
+}
+
+func TestSetControlInformationUnknownDestinationDoesNotPinGlobalPeer(t *testing.T) {
+	cc, _ := newTestConnWithSession(t)
+	cm := &coapNet.ControlMessage{IfIndex: 9}
+
+	cc.setControlInformation(cm)
+
+	require.Zero(t, cc.interfaceIndex.Load())
+	require.Zero(t, cc.ReplyInterface(cm))
+}
+
+func TestSetControlInformationLinkLocalBroadcastDoesNotPinGlobalPeer(t *testing.T) {
+	cc, _ := newTestConnWithSession(t)
+	cm := &coapNet.ControlMessage{Dst: net.IPv4(169, 254, 255, 255).To4(), IfIndex: 4}
+
+	cc.setControlInformation(cm)
+
+	require.Zero(t, cc.interfaceIndex.Load())
+	require.Nil(t, cc.localAddr.Load(), "a reply never comes from a broadcast address")
+	require.Zero(t, cc.ReplyInterface(cm))
 }
 
 func TestUpsertControlInformationUsesOriginalDestinationAsSrc(t *testing.T) {

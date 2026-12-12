@@ -191,14 +191,28 @@ the peer sent its datagram to, but the operating system's routing table
 chooses the outgoing interface. The arrival interface of a datagram is chosen
 by its sender, so a datagram cannot pin the traffic for its source address to
 that interface. The same applies to requests sent to a multicast or broadcast
-address: the response is unicast to the peer (RFC 7252, Section 8.2). The
-arrival interface is kept for datagrams sent to a link-local address and for
-every datagram from a link-local peer, whatever its destination, because such
-a peer is reachable only on its own link. The connection keeps the interface
-of the first such datagram: a later datagram that arrives on another interface
-does not move it. An IPv4 link-local address carries no zone, so without this
-a datagram with a forged link-local source address arriving on another link
-would draw the peer's traffic to that link.
+address, including the IPv4 link-local broadcast address 169.254.255.255: the
+response is unicast to the peer (RFC 7252, Section 8.2). A direct reply to a
+datagram sent to a link-local unicast address of the server leaves through the
+interface that datagram arrived on, without affecting the peer's other
+messages.
+
+A peer reachable through more than one interface, for example on overlapping
+subnets, is therefore reached through the interface the routing table selects,
+not the one its datagrams arrived on. Configure the routes, or the source-based
+routing rules, so that they lead to the peer.
+
+A link-local peer is reachable only on its own link, so its connection is
+pinned to the interface its first datagram arrived on, and every message to the
+peer leaves through it. An IPv6 link-local peer has a zone and gets a
+connection per interface. An IPv4 link-local address is unique only on its own
+link (RFC 3927, Section 3.2), so the server keys such a peer by the arrival
+interface as well: peers with the same address on two links, or a datagram that
+forges the address of a peer on another link, get a connection, a message ID
+sequence and connection limits of their own. A connection created by
+`Server.NewConn` for an IPv4 link-local peer knows no interface; it takes the
+peer's datagrams that no connection of their interface takes, and is pinned to
+the interface of the first of them for as long as it lives.
 
 ## Write deadlines and session closure
 

@@ -217,29 +217,21 @@ func (s *Session) WriteMulticastMessage(req *pool.Message, address *net.UDPAddr,
 	return writeErr
 }
 
-// remoteIP returns the IP address of raddr, or nil when raddr is nil.
-func remoteIP(raddr *net.UDPAddr) net.IP {
-	if raddr == nil {
-		return nil
-	}
-	return raddr.IP
-}
-
 // resetControlMessage returns the control message of an RST answering a
-// datagram that peer sent with cm: it leaves on the interface the datagram
-// arrived on only when the exchange is link-local (see ReplyIfIndex) and, for a
+// datagram received with cm: it leaves through ifIndex, the interface the conn
+// gives a reply to that datagram (client.Conn.ReplyInterface), and, for a
 // datagram sent to a group, not from the group address. withLocalIP then sends
 // it from the address of the conn, as its other messages.
-func resetControlMessage(cm *coapNet.ControlMessage, peer net.IP) *coapNet.ControlMessage {
+func resetControlMessage(cm *coapNet.ControlMessage, ifIndex int) *coapNet.ControlMessage {
 	if cm == nil {
 		return nil
 	}
-	return &coapNet.ControlMessage{IfIndex: cm.ReplyIfIndex(peer), Src: cm.ReplySource()}
+	return &coapNet.ControlMessage{IfIndex: ifIndex, Src: cm.ReplySource()}
 }
 
 // rejectMalformedConfirmable replies with RST to a malformed confirmable message
 // whose header could be parsed (RFC 7252 section 4.2). Unknown versions are silently ignored (section 3).
-func (s *Session) rejectMalformedConfirmable(cm *coapNet.ControlMessage, malformedErr *client.MalformedMessageError) {
+func (s *Session) rejectMalformedConfirmable(cc *client.Conn, cm *coapNet.ControlMessage, malformedErr *client.MalformedMessageError) {
 	if malformedErr.InvalidVersion {
 		return
 	}
@@ -254,7 +246,7 @@ func (s *Session) rejectMalformedConfirmable(cm *coapNet.ControlMessage, malform
 	ctx, cancel := writecontext.New(context.Background(), s.Context(), s.writeTimeout)
 	defer cancel()
 	writeOpts := []coapNet.UDPWriteOption{coapNet.WithContext(ctx), coapNet.WithRemoteAddr(s.raddr)}
-	if rstCM := s.withLocalIP(resetControlMessage(cm, remoteIP(s.raddr))); rstCM != nil {
+	if rstCM := s.withLocalIP(resetControlMessage(cm, cc.ReplyInterface(cm))); rstCM != nil {
 		writeOpts = append(writeOpts, coapNet.WithControlMessage(rstCM))
 	}
 	if err := s.connection.WriteWithOptions(rst, writeOpts...); err != nil {
@@ -300,7 +292,7 @@ func (s *Session) Run(cc *client.Conn) (err error) {
 				return err
 			}
 			// Malformed datagram must not tear down the session.
-			s.rejectMalformedConfirmable(cm, malformedErr)
+			s.rejectMalformedConfirmable(cc, cm, malformedErr)
 		}
 	}
 }
