@@ -98,6 +98,42 @@ func WithMaxPendingMessages(maxPendingMessages uint32) MaxPendingMessagesOpt {
 	return MaxPendingMessagesOpt{maxPendingMessages: maxPendingMessages}
 }
 
+// ResponseMessageCacheMaxEntriesOpt configures the completed-response cache.
+type ResponseMessageCacheMaxEntriesOpt struct {
+	maxEntries uint32
+}
+
+func (o ResponseMessageCacheMaxEntriesOpt) UDPServerApply(cfg *udpServer.Config) {
+	cfg.ResponseMessageCacheMaxEntries = o.maxEntries
+}
+
+func (o ResponseMessageCacheMaxEntriesOpt) DTLSServerApply(cfg *dtlsServer.Config) {
+	cfg.ResponseMessageCacheMaxEntries = o.maxEntries
+}
+
+func (o ResponseMessageCacheMaxEntriesOpt) UDPClientApply(cfg *udpClient.Config) {
+	cfg.ResponseMessageCacheMaxEntries = o.maxEntries
+}
+
+// WithResponseMessageCacheMaxEntries limits the responses each UDP/DTLS
+// connection retains to answer duplicate requests (RFC 7252 §4.5).
+//
+// Zero selects the default limit of 1024. Unlike WithMaxPendingMessages
+// (zero disables) and WithMaxConnections (zero means no limit), zero neither
+// disables the cache nor removes the limit.
+//
+// Responses are kept for client.ExchangeLifetime after the request was
+// received. When the cache is full, the oldest response, which expires first,
+// is evicted; its message ID is remembered until shortly before the response
+// would have expired, so that meanwhile a late duplicate is not processed
+// again. The cache is keyed by 16-bit message ID, so a limit of 65536 or more
+// never evicts. The limit counts responses,
+// not bytes: the worst case per connection is the limit times the largest
+// response sent. See docs/udp/udp.md.
+func WithResponseMessageCacheMaxEntries(maxEntries uint32) ResponseMessageCacheMaxEntriesOpt {
+	return ResponseMessageCacheMaxEntriesOpt{maxEntries: maxEntries}
+}
+
 // EndpointMessageIDOverflowMode selects the UDP server MID cache overflow policy.
 type EndpointMessageIDOverflowMode = udpServer.EndpointMessageIDOverflowMode
 

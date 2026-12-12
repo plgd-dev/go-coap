@@ -1997,7 +1997,7 @@ func TestRetransmitCachedOSCOREResponse(t *testing.T) {
 	retransmittedRequest.SetMessage(outerRequest)
 	localAddress := net.ParseIP("203.0.113.42").To4()
 	retransmittedRequest.SetControlMessage(&coapNet.ControlMessage{Dst: localAddress, IfIndex: 9})
-	require.NoError(t, cc.retransmitOSCOREResponse(retransmittedRequest))
+	require.NoError(t, cc.retransmitOSCOREResponse(retransmittedRequest, false))
 	cc.ReleaseMessage(retransmittedRequest)
 
 	got := session.lastWritten()
@@ -2505,6 +2505,110 @@ func TestProtectedRequestCachesEmptyAcknowledgementForRetransmission(t *testing.
 	require.EqualValues(t, 1, handlerCalls.Load(), "duplicate protected request must not invoke the handler again")
 }
 
+// TestProtectedRequestAcknowledgedAfterEmptyAckEviction checks that a
+// retransmitted protected CON request, whose handler sent no response, is
+// acknowledged again after the response cache no longer holds its Empty ACK,
+// and that the handler is not invoked again (RFC 7252 §4.5).
+func TestProtectedRequestAcknowledgedAfterEmptyAckEviction(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		opts []Option
+		// evict removes the Empty ACK of the request from the response cache.
+		evict bool
+	}{
+		{name: "bounded-cache-evicts", evict: true},
+		{name: "response-not-kept", opts: []Option{WithResponseMessageCache(discardingResponseCache{})}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			testProtectedRequestAcknowledgedAfterEmptyAckEviction(t, test.opts, test.evict)
+		})
+	}
+}
+
+func testProtectedRequestAcknowledgedAfterEmptyAckEviction(t *testing.T, opts []Option, evict bool) {
+	const mid = 3457
+	masterSecret := []byte("protected empty ACK eviction test secret")
+	clientContext, err := oscore.NewContext(oscore.ContextConfig{
+		UnsafeVolatileSenderSequence: true,
+		AcceptReplayStateLoss:        true,
+		MasterSecret:                 masterSecret,
+		SenderID:                     []byte("client"),
+		RecipientID:                  []byte("server"),
+	})
+	require.NoError(t, err)
+	serverContext, err := oscore.NewContext(oscore.ContextConfig{
+		UnsafeVolatileSenderSequence: true,
+		AcceptReplayStateLoss:        true,
+		MasterSecret:                 masterSecret,
+		SenderID:                     []byte("server"),
+		RecipientID:                  []byte("client"),
+	})
+	require.NoError(t, err)
+	processor, err := oscore.NewProcessor(oscore.ProcessorConfig{
+		Contexts:        []*oscore.Context{serverContext},
+		PlaintextPolicy: oscore.PlaintextDisabled,
+	})
+	require.NoError(t, err)
+
+	var handlerCalls atomic.Int32
+	callbackErrors := make(chan error, 4)
+	session := newRecordingSession()
+	defer session.Close()
+	cfg := DefaultConfig
+	cfg.OSCORE = processor
+	cfg.Errors = func(err error) { callbackErrors <- err }
+	cfg.ResponseMessageCacheMaxEntries = 1
+	cfg.Handler = func(_ *responsewriter.ResponseWriter[*Conn], _ *pool.Message) {
+		handlerCalls.Add(1)
+	}
+	cc := NewConnWithOpts(session, &cfg, opts...)
+	defer cc.Close()
+
+	protectedRequest, _, err := clientContext.ProtectRequest(message.Message{
+		Code:      codes.GET,
+		Token:     message.Token{0x44},
+		Type:      message.Confirmable,
+		MessageID: mid,
+	})
+	require.NoError(t, err)
+	wireRequest := pool.NewMessage(context.Background())
+	wireRequest.SetMessage(protectedRequest)
+	datagram, err := wireRequest.MarshalWithEncoder(coder.DefaultCoder)
+	require.NoError(t, err)
+
+	require.NoError(t, cc.Process(nil, datagram))
+	require.Eventually(t, func() bool { return session.writtenCount() == 1 }, time.Second, time.Millisecond)
+	firstAck := session.lastWritten()
+	require.NotNil(t, firstAck)
+	require.Equal(t, codes.Empty, firstAck.Code())
+	require.Equal(t, message.Acknowledgement, firstAck.Type())
+
+	if evict {
+		// Another response evicts the Empty ACK from the cache of one entry.
+		other := cc.AcquireMessage(context.Background())
+		other.SetCode(codes.Changed)
+		other.SetType(message.Acknowledgement)
+		other.SetMessageID(7)
+		require.NoError(t, cc.addResponseToCache(7, other))
+		cc.ReleaseMessage(other)
+	}
+	hit, err := cc.getResponseFromCache(mid, pool.NewMessage(context.Background()))
+	require.NoError(t, err)
+	require.False(t, hit, "the Empty ACK is still cached")
+
+	require.NoError(t, cc.Process(nil, datagram))
+	require.Eventually(t, func() bool { return session.writtenCount() == 2 }, time.Second, time.Millisecond)
+	assertNoCallbackErrors(t, callbackErrors)
+	retransmittedAck := session.lastWritten()
+	require.NotNil(t, retransmittedAck)
+	require.Equal(t, codes.Empty, retransmittedAck.Code())
+	require.Equal(t, message.Acknowledgement, retransmittedAck.Type())
+	require.Equal(t, int32(mid), retransmittedAck.MessageID())
+	require.Empty(t, retransmittedAck.Token())
+	require.Empty(t, retransmittedAck.Options())
+	require.EqualValues(t, 1, handlerCalls.Load(), "duplicate protected request must not invoke the handler again")
+}
+
 func TestOSCOREEmptyControlMessagesWithTokenlessExchange(t *testing.T) {
 	for _, test := range []struct {
 		name  string
@@ -2947,4 +3051,143 @@ func TestOSCOREObservationNotificationCarriesObserverIdentity(t *testing.T) {
 			require.False(t, info.Protected)
 		})
 	}
+}
+
+// A retransmitted protected confirmable response is acknowledged again also
+// after the bounded response cache evicted its Empty ACK, whether the ACK was
+// cached before or after the response was recorded.
+func TestDuplicateOSCOREConfirmableResponseAcknowledgedAfterEviction(t *testing.T) {
+	for _, order := range []oscoreAckOrder{ackBeforeRecord, ackAfterRecord, ackEvictedBeforeRecord} {
+		t.Run(string(order), func(t *testing.T) {
+			testDuplicateOSCOREResponseAcknowledgedAfterEviction(t, order)
+		})
+	}
+}
+
+type oscoreAckOrder string
+
+const (
+	ackBeforeRecord        oscoreAckOrder = "ack-before-record"
+	ackAfterRecord         oscoreAckOrder = "ack-after-record"
+	ackEvictedBeforeRecord oscoreAckOrder = "ack-evicted-before-record"
+)
+
+func testDuplicateOSCOREResponseAcknowledgedAfterEviction(t *testing.T, order oscoreAckOrder) {
+	const mid = 1234
+	masterSecret := []byte("duplicate OSCORE response test secret")
+	clientContext, err := oscore.NewContext(oscore.ContextConfig{
+		UnsafeVolatileSenderSequence: true,
+		AcceptReplayStateLoss:        true,
+		MasterSecret:                 masterSecret,
+		SenderID:                     []byte("client"),
+		RecipientID:                  []byte("server"),
+	})
+	require.NoError(t, err)
+	serverContext, err := oscore.NewContext(oscore.ContextConfig{
+		UnsafeVolatileSenderSequence: true,
+		AcceptReplayStateLoss:        true,
+		MasterSecret:                 masterSecret,
+		SenderID:                     []byte("server"),
+		RecipientID:                  []byte("client"),
+	})
+	require.NoError(t, err)
+	processor, err := oscore.NewProcessor(oscore.ProcessorConfig{Contexts: []*oscore.Context{clientContext}})
+	require.NoError(t, err)
+	observeOptions, _, err := (message.Options{}).SetObserve(nil, 0)
+	require.NoError(t, err)
+	outerRequest, exchange, err := clientContext.ProtectRequest(message.Message{
+		Code:      codes.GET,
+		Token:     message.Token{1},
+		Options:   observeOptions,
+		Type:      message.Confirmable,
+		MessageID: 1,
+	})
+	require.NoError(t, err)
+	_, serverExchange, err := serverContext.UnprotectRequest(outerRequest)
+	require.NoError(t, err)
+	notificationOptions, _, err := (message.Options{}).SetObserve(make([]byte, 4), 1)
+	require.NoError(t, err)
+	notification, err := serverContext.ProtectResponseWithPartialIV(message.Message{
+		Code:      codes.Content,
+		Token:     outerRequest.Token,
+		Options:   notificationOptions,
+		Type:      message.Confirmable,
+		MessageID: mid,
+	}, serverExchange)
+	require.NoError(t, err)
+	wireMessage := pool.NewMessage(context.Background())
+	wireMessage.SetMessage(notification)
+	datagram, err := wireMessage.MarshalWithEncoder(coder.DefaultCoder)
+	require.NoError(t, err)
+
+	session := newRecordingSession()
+	defer session.Close()
+	cfg := DefaultConfig
+	cfg.OSCORE = processor
+	cfg.Errors = func(error) {}
+	cfg.ResponseMessageCacheMaxEntries = 1
+	cc := NewConnWithOpts(session, &cfg)
+	cc.oscoreExchanges[string(outerRequest.Token)] = udpOSCOREExchange{
+		context:  clientContext,
+		exchange: exchange,
+		observe:  true,
+	}
+	cacheAck := func() {
+		ack := cc.AcquireMessage(context.Background())
+		ack.SetCode(codes.Empty)
+		ack.SetType(message.Acknowledgement)
+		ack.SetMessageID(mid)
+		require.NoError(t, cc.addResponseToCache(mid, ack))
+		cc.ReleaseMessage(ack)
+	}
+	// Another response evicts the Empty ACK from the cache of one entry.
+	evictAck := func() {
+		other := cc.AcquireMessage(context.Background())
+		other.SetCode(codes.Changed)
+		other.SetType(message.Acknowledgement)
+		other.SetMessageID(7)
+		require.NoError(t, cc.addResponseToCache(7, other))
+		cc.ReleaseMessage(other)
+	}
+	record := func() {
+		first := cc.AcquireMessage(context.Background())
+		first.SetMessage(notification)
+		require.False(t, cc.processIncomingOSCOREMessage(first, datagram))
+		cc.ReleaseMessage(first)
+	}
+	switch order {
+	case ackBeforeRecord:
+		cacheAck()
+		record()
+		evictAck()
+	case ackAfterRecord:
+		record()
+		cacheAck()
+		evictAck()
+	case ackEvictedBeforeRecord:
+		cacheAck()
+		evictAck()
+		record()
+	}
+	hit, err := cc.getResponseFromCache(mid, pool.NewMessage(context.Background()))
+	require.NoError(t, err)
+	require.False(t, hit, "the Empty ACK was not evicted")
+
+	duplicate := cc.AcquireMessage(context.Background())
+	duplicate.SetMessage(notification)
+	localAddress := net.ParseIP("203.0.113.12").To4()
+	duplicate.SetControlMessage(&coapNet.ControlMessage{Dst: localAddress, IfIndex: 6})
+	require.True(t, cc.processIncomingOSCOREMessage(duplicate, datagram))
+	cc.ReleaseMessage(duplicate)
+	require.Equal(t, 1, session.writtenCount())
+	written := session.lastWritten()
+	require.Equal(t, codes.Empty, written.Code())
+	require.Equal(t, message.Acknowledgement, written.Type())
+	require.Equal(t, int32(mid), written.MessageID())
+	require.Empty(t, written.Token())
+	controlMessage := written.ControlMessage()
+	require.NotNil(t, controlMessage)
+	require.True(t, controlMessage.Src.Equal(localAddress))
+	require.Equal(t, 6, controlMessage.IfIndex)
+	require.NoError(t, cc.Close())
 }

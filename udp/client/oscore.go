@@ -58,11 +58,17 @@ type udpOSCORERequest struct {
 	digest   [sha256.Size]byte
 	expires  time.Time
 	inFlight bool
+	// acknowledged is set once an Empty ACK to the request was cached, so
+	// that a retransmission is acknowledged also after the cache evicted it.
+	acknowledged bool
 }
 
 type udpOSCOREResponse struct {
 	digest  [sha256.Size]byte
 	expires time.Time
+	// acknowledged is set once an Empty ACK to the response was cached, so
+	// that a retransmission is acknowledged also after the cache evicted it.
+	acknowledged bool
 }
 
 func udpPoolMessageToOSCOREMessage(msg *pool.Message) (message.Message, error) {
@@ -548,7 +554,7 @@ func (cc *Conn) beginOSCORERequest(req *pool.Message, digest [sha256.Size]byte) 
 	if cached.inFlight {
 		return true, nil
 	}
-	return true, cc.retransmitOSCOREResponse(req)
+	return true, cc.retransmitOSCOREResponse(req, cached.acknowledged)
 }
 
 func (cc *Conn) finishOSCORERequest(mid int32, digest [sha256.Size]byte, processed bool) {
@@ -665,7 +671,11 @@ func (cc *Conn) sendOSCOREProcessingErrorResponse(req, resp *pool.Message, prote
 	return nil
 }
 
-func (cc *Conn) retransmitOSCOREResponse(req *pool.Message) error {
+// retransmitOSCOREResponse answers a retransmitted protected request with its
+// cached response. If the bounded cache has evicted it, a confirmable request
+// whose Empty ACK was cached (acknowledged) is acknowledged again with an Empty
+// ACK built anew (RFC 7252 §4.5); the handler is not invoked again.
+func (cc *Conn) retransmitOSCOREResponse(req *pool.Message, acknowledged bool) error {
 	resp := cc.AcquireMessage(req.Context())
 	defer cc.ReleaseMessage(resp)
 	ok, err := cc.getResponseFromCache(req.MessageID(), resp)
@@ -673,7 +683,10 @@ func (cc *Conn) retransmitOSCOREResponse(req *pool.Message) error {
 		return fmt.Errorf("load cached OSCORE response: %w", err)
 	}
 	if !ok {
-		return nil
+		if !acknowledged || req.Type() != message.Confirmable {
+			return nil
+		}
+		resp.SetCode(codes.Empty)
 	}
 	resp.SetMessageID(req.MessageID())
 	if req.Type() == message.Confirmable {
