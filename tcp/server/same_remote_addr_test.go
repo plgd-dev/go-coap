@@ -1,4 +1,4 @@
-package server
+package server_test
 
 import (
 	"context"
@@ -8,9 +8,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/plgd-dev/go-coap/v3/net/monitor/inactivity"
+	coapNet "github.com/plgd-dev/go-coap/v3/net"
+	"github.com/plgd-dev/go-coap/v3/options"
 	"github.com/plgd-dev/go-coap/v3/pkg/runner/periodic"
 	"github.com/plgd-dev/go-coap/v3/tcp/client"
+	"github.com/plgd-dev/go-coap/v3/tcp/server"
 	"github.com/stretchr/testify/require"
 )
 
@@ -42,7 +44,7 @@ func (l *queueListener) AcceptWithContext(ctx context.Context) (net.Conn, error)
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	case <-l.closed:
-		return nil, net.ErrClosed
+		return nil, coapNet.ErrListenerIsClosed
 	}
 }
 
@@ -69,12 +71,13 @@ func TestServerTracksConnectionsWithSameRemoteAddress(t *testing.T) {
 	var mu sync.Mutex
 	inactive := make(map[*client.Conn]struct{})
 	allInactive := make(chan struct{})
-	s := New()
 	stop := make(chan struct{})
 	defer close(stop)
-	s.cfg.PeriodicRunner = periodic.New(stop, 10*time.Millisecond)
-	s.cfg.CreateInactivityMonitor = func() client.InactivityMonitor {
-		return inactivity.New(50*time.Millisecond, func(cc *client.Conn) {
+	var closed sync.WaitGroup
+	closed.Add(numConns)
+	s := server.New(
+		options.WithPeriodicRunner(periodic.New(stop, 10*time.Millisecond)),
+		options.WithInactivityMonitor(50*time.Millisecond, func(cc *client.Conn) {
 			mu.Lock()
 			defer mu.Unlock()
 			if _, ok := inactive[cc]; ok {
@@ -84,13 +87,11 @@ func TestServerTracksConnectionsWithSameRemoteAddress(t *testing.T) {
 			if len(inactive) == numConns {
 				close(allInactive)
 			}
-		})
-	}
-	var closed sync.WaitGroup
-	closed.Add(numConns)
-	s.cfg.OnNewConn = func(cc *client.Conn) {
-		cc.AddOnClose(closed.Done)
-	}
+		}),
+		options.WithOnNewConn(func(cc *client.Conn) {
+			cc.AddOnClose(closed.Done)
+		}),
+	)
 
 	served := make(chan error, 1)
 	go func() { served <- s.Serve(l) }()

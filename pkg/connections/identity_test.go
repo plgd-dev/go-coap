@@ -10,6 +10,11 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+const (
+	firstTag  = "first"
+	secondTag = "second"
+)
+
 // nonComparableConn is a Connection whose dynamic value cannot be a map key.
 type nonComparableConn struct {
 	remote net.Addr
@@ -162,8 +167,8 @@ func TestDeleteDuringExpirationCheck(t *testing.T) {
 func TestNonComparableConnectionsAreTrackedByRemoteAddress(t *testing.T) {
 	c := New()
 	addr := &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5683}
-	first := nonComparableConn{remote: addr, tags: []string{"first"}}
-	second := nonComparableConn{remote: addr, tags: []string{"second"}}
+	first := nonComparableConn{remote: addr, tags: []string{firstTag}}
+	second := nonComparableConn{remote: addr, tags: []string{secondTag}}
 	other := nonComparableConn{remote: &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5684}}
 
 	require.NotPanics(t, func() {
@@ -174,7 +179,7 @@ func TestNonComparableConnectionsAreTrackedByRemoteAddress(t *testing.T) {
 	require.Equal(t, 2, c.length())
 	tracked, ok := loadMonitor(t, c, first).Connection.(nonComparableConn)
 	require.True(t, ok)
-	require.Equal(t, []string{"second"}, tracked.tags, "the newest connection must be tracked")
+	require.Equal(t, []string{secondTag}, tracked.tags, "the newest connection must be tracked")
 	c.CheckExpirations(time.Now())
 	c.Close()
 
@@ -184,11 +189,50 @@ func TestNonComparableConnectionsAreTrackedByRemoteAddress(t *testing.T) {
 	require.Zero(t, c.length())
 }
 
+func TestNonComparableConnectionWithoutRemoteAddress(t *testing.T) {
+	c := New()
+	first := nonComparableConn{tags: []string{firstTag}}
+	second := nonComparableConn{tags: []string{secondTag}}
+
+	require.NotPanics(t, func() {
+		c.Store(first)
+		c.Store(second)
+	})
+	require.Equal(t, 1, c.length())
+	require.NotPanics(t, func() { c.Delete(first) })
+	require.Zero(t, c.length())
+}
+
+// comparableValueConn is a comparable Connection that is not a pointer.
+type comparableValueConn struct {
+	id int
+}
+
+func (c comparableValueConn) Context() context.Context   { return context.Background() }
+func (c comparableValueConn) Close() error               { return nil }
+func (c comparableValueConn) RemoteAddr() net.Addr       { return nil }
+func (c comparableValueConn) CheckExpirations(time.Time) {}
+
+func TestEqualComparableValuesAreOneConnection(t *testing.T) {
+	c := New()
+	c.Store(comparableValueConn{id: 1})
+	c.Store(comparableValueConn{id: 1})
+	c.Store(comparableValueConn{id: 2})
+	require.Equal(t, 2, c.length())
+
+	c.Delete(comparableValueConn{id: 1})
+	require.Equal(t, 1, c.length())
+	loadMonitor(t, c, comparableValueConn{id: 2})
+}
+
+// Connections stored concurrently from the same remote address are all
+// tracked: in each round every worker keeps its connection stored until a
+// concurrent CheckExpirations has checked it, and only then deletes it.
 func TestConcurrentStoreDeleteAndCheckExpirations(t *testing.T) {
 	c := New()
 	addr := &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5683}
 	const workers = 8
-	const iterations = 200
+	const rounds = 20
 	stop := make(chan struct{})
 	var checker sync.WaitGroup
 	checker.Add(1)
@@ -204,21 +248,45 @@ func TestConcurrentStoreDeleteAndCheckExpirations(t *testing.T) {
 			c.Close()
 		}
 	}()
-	var wg sync.WaitGroup
-	for range workers {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for range iterations {
-				conn := &testConn{remote: addr}
+	defer func() {
+		close(stop)
+		checker.Wait()
+	}()
+
+	for round := range rounds {
+		var stored, done sync.WaitGroup
+		stored.Add(workers)
+		allStored := make(chan struct{})
+		for range workers {
+			done.Add(1)
+			go func() {
+				defer done.Done()
+				checked := make(chan struct{})
+				var once sync.Once
+				conn := &testConn{remote: addr, check: func() { once.Do(func() { close(checked) }) }}
 				c.Store(conn)
 				c.Store(conn)
+				stored.Done()
+				<-allStored
+				select {
+				case <-checked:
+				case <-time.After(5 * time.Second):
+					t.Errorf("round %v: a connection sharing its remote address was not checked", round)
+				}
 				c.Delete(conn)
-			}
-		}()
+				// Churn a short-lived connection with the same address too.
+				churn := &testConn{remote: addr}
+				c.Store(churn)
+				c.Delete(churn)
+			}()
+		}
+		stored.Wait()
+		require.Equal(t, workers, c.length(), "round %v: connections sharing a remote address replaced each other", round)
+		close(allStored)
+		done.Wait()
+		if t.Failed() {
+			return
+		}
+		require.Zero(t, c.length())
 	}
-	wg.Wait()
-	close(stop)
-	checker.Wait()
-	require.Zero(t, c.length())
 }

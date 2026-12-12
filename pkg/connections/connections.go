@@ -21,13 +21,15 @@ func New() *Connections {
 	}
 }
 
-// Connection is a connection tracked by Connections. A Connection is tracked by
-// its identity, so implementations should be comparable values, typically
+// Connection is a connection tracked by Connections. A Connection whose dynamic
+// value is comparable is tracked by that value, so implementations should be
 // pointers: then each connection is tracked on its own even when it shares its
-// remote address with another one. A Connection whose dynamic value is not
-// comparable is tracked by its remote address instead: storing it replaces any
-// other non-comparable connection tracked for that address, and deleting any of
-// them stops tracking the address.
+// remote address with another one. The key is the value, not the object: equal
+// comparable values, such as two copies of a struct, are one tracked
+// connection. A Connection whose dynamic value is not comparable is tracked by
+// its remote address instead: storing it replaces any other non-comparable
+// connection tracked for that address, and deleting any of them stops tracking
+// the address. Connections without a remote address share one such key.
 type Connection interface {
 	Context() context.Context
 	CheckExpirations(now time.Time)
@@ -50,12 +52,16 @@ func key(conn Connection) interface{} {
 	if reflect.ValueOf(conn).Comparable() {
 		return conn
 	}
-	return remoteAddrKey(conn.RemoteAddr().String())
+	addr := conn.RemoteAddr()
+	if addr == nil {
+		return remoteAddrKey("")
+	}
+	return remoteAddrKey(addr.String())
 }
 
 // Store tracks conn independently from other connections with the same remote
-// address; see Connection. Storing a tracked comparable connection again keeps
-// its current state, such as a check in progress.
+// address; see Connection. Storing a tracked comparable connection again, or a
+// value equal to it, keeps its current state, such as a check in progress.
 func (c *Connections) Store(conn Connection) {
 	k := key(conn)
 	m := &monitored{Connection: conn}
