@@ -3,6 +3,7 @@ package connections
 import (
 	"context"
 	"net"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -246,6 +247,7 @@ func TestConcurrentStoreDeleteAndCheckExpirations(t *testing.T) {
 			}
 			c.CheckExpirations(time.Now())
 			c.Close()
+			runtime.Gosched()
 		}
 	}()
 	defer func() {
@@ -281,9 +283,12 @@ func TestConcurrentStoreDeleteAndCheckExpirations(t *testing.T) {
 			}()
 		}
 		stored.Wait()
-		require.Equal(t, workers, c.length(), "round %v: connections sharing a remote address replaced each other", round)
+		n := c.length()
+		// Release the workers before asserting, so that a failure does not
+		// leave them blocked.
 		close(allStored)
 		done.Wait()
+		require.Equal(t, workers, n, "round %v: connections sharing a remote address replaced each other", round)
 		if t.Failed() {
 			return
 		}
