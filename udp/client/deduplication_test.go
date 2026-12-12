@@ -39,6 +39,7 @@ func TestResponseCacheOnlyLooksUpPeerInitiatedMessages(t *testing.T) {
 		t.Run(typ.String(), func(t *testing.T) {
 			req.SetType(typ)
 			req.SetMessageID(42)
+			req.SetCode(codes.GET)
 			hit, err := cc.checkResponseCache(req, w)
 			require.False(t, hit)
 			if typ == message.Confirmable || typ == message.NonConfirmable {

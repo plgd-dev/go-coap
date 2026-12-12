@@ -338,6 +338,27 @@ func TestConnDeduplicationNonConfirmable(t *testing.T) {
 	require.Equal(t, message.Token{0x0b}, got.Token())
 	require.Equal(t, []byte{2}, bodyToBytes(t, got.Body()))
 	require.Equal(t, int32(2), cnt.Load())
+
+	for _, code := range []codes.Code{codes.Content, codes.Empty} {
+		nonRequest := pool.NewMessage(context.Background())
+		nonRequest.SetType(message.NonConfirmable)
+		nonRequest.SetMessageID(0x1000)
+		nonRequest.SetCode(code)
+		if code == codes.Content {
+			nonRequest.SetToken(message.Token{0x0a})
+		}
+		data, err := nonRequest.MarshalWithEncoder(coder.DefaultCoder)
+		require.NoError(t, err)
+		_, err = conn.Write(data)
+		require.NoError(t, err)
+		require.NoError(t, conn.SetReadDeadline(time.Now().Add(300*time.Millisecond)))
+
+		_, err = conn.Read(make([]byte, 4096))
+		require.Error(t, err, "non-request code %v must not receive the cached response", code)
+		var netErr net.Error
+		require.ErrorAs(t, err, &netErr)
+		require.True(t, netErr.Timeout())
+	}
 }
 
 func testParallelConnGet(t *testing.T, numParallel int) {

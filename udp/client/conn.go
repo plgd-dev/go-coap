@@ -2176,6 +2176,10 @@ func (cc *Conn) checkResponseCache(req *pool.Message, w *responsewriter.Response
 	if req.Type() != message.Confirmable && req.Type() != message.NonConfirmable {
 		return false, nil
 	}
+	if req.Type() == message.NonConfirmable && !isRequestCode(req.Code()) {
+		// A NON response reusing a request MID is not a duplicate request.
+		return false, nil
+	}
 	ok, err := cc.getResponseFromCache(req.MessageID(), w.Message())
 	if err != nil {
 		return false, fmt.Errorf("cannot unmarshal response from cache: %w", err)
