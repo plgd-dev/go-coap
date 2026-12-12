@@ -151,7 +151,7 @@ func Run(t *testing.T, p Peer, legacy bool) {
 
 	p.Send(nextBlockRequest(t, first.mid, message.Token{0xff}, 1))
 	p.requireRetransmission(t, first.mid, "an ACK with a foreign token must be ignored")
-	p.Send(nextBlockRequest(t, first.mid+1, token, 1))
+	p.Send(nextBlockRequest(t, (first.mid+1)&0xffff, token, 1))
 	p.requireRetransmission(t, first.mid, "an ACK without a pending block must be ignored")
 	p.Send(nextBlockRequest(t, first.mid, token, 1))
 	if !legacy {
