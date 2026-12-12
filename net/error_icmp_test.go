@@ -4,11 +4,13 @@ package net
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"os"
 	"testing"
 
+	"github.com/plgd-dev/go-coap/v3/internal/requestnotsent"
 	"github.com/stretchr/testify/require"
 )
 
@@ -34,4 +36,18 @@ func TestIsPeerUnreachableErrorClassification(t *testing.T) {
 	require.False(t, IsPeerUnreachableError(context.Canceled))
 	require.False(t, IsPeerUnreachableError(net.ErrClosed))
 	require.False(t, IsLostDatagramError(nil))
+}
+
+// TestIsLostDatagramErrorNotSent checks that a write that was not sent because
+// its context ended is never a lost datagram, even with the error of a failed
+// attempt joined to it.
+func TestIsLostDatagramErrorNotSent(t *testing.T) {
+	for _, errno := range peerUnreachableErrnos() {
+		attempt := &net.OpError{Op: opWrite, Net: udpNetwork, Err: os.NewSyscallError(opWrite, errno)}
+		require.True(t, IsLostDatagramError(attempt))
+		for _, ctxErr := range []error{context.Canceled, context.DeadlineExceeded, ErrWriteTimeout} {
+			require.False(t, IsLostDatagramError(errors.Join(ctxErr, attempt)), "%v %v", ctxErr, errno)
+		}
+		require.False(t, IsLostDatagramError(&requestnotsent.Error{Err: attempt}), "%v", errno)
+	}
 }

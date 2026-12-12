@@ -8,7 +8,6 @@ import (
 	"os"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"testing"
 	"time"
 
@@ -16,6 +15,7 @@ import (
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
 	"github.com/plgd-dev/go-coap/v3/net/blockwise"
+	netclient "github.com/plgd-dev/go-coap/v3/net/client"
 	"github.com/plgd-dev/go-coap/v3/net/responsewriter"
 	"github.com/plgd-dev/go-coap/v3/options/config"
 	"github.com/plgd-dev/go-coap/v3/udp/coder"
@@ -152,7 +152,7 @@ func TestResponseWriteErrorClosesConnectionOnlyIfNotTransient(t *testing.T) {
 		keepsConn bool
 	}{
 		{name: "transient", writeErr: os.NewSyscallError("sendmsg", errTransientSend), keepsConn: errTransientSendIsTransient},
-		{name: "peer-unreachable", writeErr: os.NewSyscallError("sendmsg", errPeerUnreachable), keepsConn: true},
+		{name: "peer-unreachable", writeErr: os.NewSyscallError("sendmsg", errPeerUnreachable), keepsConn: errPeerUnreachableIsLost},
 		{name: "permanent", writeErr: writeFailed, keepsConn: false},
 	} {
 		for _, respond := range []bool{true, false} {
@@ -236,15 +236,7 @@ func TestConfirmableTransientSendErrorIsRetransmitted(t *testing.T) {
 	}
 	for _, errno := range lostDatagramErrnos() {
 		t.Run(errno.Error(), func(t *testing.T) {
-			for _, tc := range []struct {
-				name  string
-				write func(cc *Conn, req *pool.Message) error
-			}{
-				{name: "awaiting-ack", write: (*Conn).writeMessage},
-				{name: "pending-response", write: func(cc *Conn, req *pool.Message) error {
-					return cc.writeMessageAsync(req)
-				}},
-			} {
+			for _, tc := range confirmableWrites() {
 				t.Run(tc.name, func(t *testing.T) {
 					session := newRecordingSession()
 					defer func() { require.NoError(t, session.Close()) }()
@@ -374,10 +366,32 @@ func TestResponseToNonConfirmableRequestIsNotRetransmitted(t *testing.T) {
 	}
 }
 
-// lostDatagramErrnos returns the write errors handled as a lost datagram: a
-// transient send error and a peer-unreachable error the retry did not clear.
-func lostDatagramErrnos() []syscall.Errno {
-	return []syscall.Errno{errTransientSend, errPeerUnreachable}
+// confirmableWrite is a way to write a confirmable message: waiting for its
+// ACK or leaving its response pending.
+type confirmableWrite struct {
+	name  string
+	write func(cc *Conn, req *pool.Message) error
+}
+
+func confirmableWrites() []confirmableWrite {
+	return []confirmableWrite{
+		{name: "awaiting-ack", write: (*Conn).writeMessage},
+		{name: "pending-response", write: (*Conn).writeMessageAsync},
+	}
+}
+
+// lostDatagramErrnos returns the write errors handled as a lost datagram on
+// this platform: a transient send error and a peer-unreachable error the
+// retry did not clear.
+func lostDatagramErrnos() []error {
+	var errs []error
+	if errTransientSendIsTransient {
+		errs = append(errs, errTransientSend)
+	}
+	if errPeerUnreachableIsLost {
+		errs = append(errs, errPeerUnreachable)
+	}
+	return errs
 }
 
 func midHandlerCount(cc *Conn) int {
@@ -698,5 +712,48 @@ func TestFirstAckTimeoutCountsFromFirstWriteEnd(t *testing.T) {
 			cc.CheckExpirations(start.Add(2700 * time.Millisecond))
 			require.Equal(t, int32(2), attempts.Load())
 		})
+	}
+}
+
+// TestConfirmableNotSentWriteIsNotRetransmitted checks that a confirmable
+// message whose write was not sent because its context ended fails at once
+// as not sent, even when the error of a failed peer-unreachable or transient
+// attempt is joined to it: it is not left to retransmission as a lost
+// datagram would be.
+func TestConfirmableNotSentWriteIsNotRetransmitted(t *testing.T) {
+	for _, attemptErr := range []error{errPeerUnreachable, errTransientSend} {
+		for _, tc := range confirmableWrites() {
+			t.Run(attemptErr.Error()+"/"+tc.name, func(t *testing.T) {
+				session := newRecordingSession()
+				defer func() { require.NoError(t, session.Close()) }()
+				cfg := DefaultConfig
+				cfg.Errors = func(error) {}
+				cc := NewConnWithOpts(session, &cfg)
+				writeErr := &netclient.RequestNotSentError{Err: errors.Join(context.Canceled, os.NewSyscallError("sendmsg", attemptErr))}
+				failNextWrite(session, writeErr)
+
+				const mid = int32(0x1240)
+				req := cc.AcquireMessage(context.Background())
+				defer cc.ReleaseMessage(req)
+				req.SetType(message.Confirmable)
+				req.SetCode(codes.GET)
+				req.SetMessageID(mid)
+				req.SetToken([]byte("token"))
+				require.NoError(t, req.SetPath("/a"))
+				written := make(chan error, 1)
+				go func() { written <- tc.write(cc, req) }()
+				select {
+				case err := <-written:
+					var notSent *netclient.RequestNotSentError
+					require.ErrorAs(t, err, &notSent)
+				case <-time.After(time.Second):
+					require.FailNow(t, "the write did not fail at once")
+				}
+				_, ok := cc.midHandlerContainer.Load(mid)
+				require.False(t, ok, "a message that was not sent must not stay queued for retransmission")
+				cc.CheckExpirations(time.Now().Add(time.Minute))
+				require.Zero(t, session.writtenCount())
+			})
+		}
 	}
 }

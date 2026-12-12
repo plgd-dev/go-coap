@@ -15,4 +15,7 @@ const (
 // errPeerUnreachable is the errno a connected socket returns for an ICMP port
 // unreachable received for an earlier datagram; a write that the retry does
 // not clear is handled as a lost datagram, as a transient send error is.
-const errPeerUnreachable = windows.WSAECONNRESET
+const (
+	errPeerUnreachable       = windows.WSAECONNRESET
+	errPeerUnreachableIsLost = true
+)

@@ -10,3 +10,10 @@ const (
 	errTransientSend            = syscall.ErrorString("no buffer space available")
 	errTransientSendIsTransient = false
 )
+
+// Plan 9 reports no ICMP errors; IsPeerUnreachableError always reports false
+// there, so a peer-unreachable write error is not handled as a lost datagram.
+const (
+	errPeerUnreachable       = syscall.ErrorString("connection refused")
+	errPeerUnreachableIsLost = false
+)

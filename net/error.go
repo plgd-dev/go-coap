@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 
+	"github.com/plgd-dev/go-coap/v3/internal/requestnotsent"
 	"github.com/plgd-dev/go-coap/v3/internal/writecontext"
 )
 
@@ -30,7 +31,20 @@ var (
 // error that the write retry did not clear (IsPeerUnreachableError). The
 // session stays usable; a confirmable message is retransmitted, and the
 // exchange fails only after MAX_RETRANSMIT, as for a loss.
+//
+// A write that was not sent because its context ended (a canceled request, a
+// closing session or an expired write timeout) is never a lost datagram, even
+// when the error of a failed attempt is joined to it: the message must fail
+// as not sent instead of being left to retransmission.
 func IsLostDatagramError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var notSent *requestnotsent.Error
+	// ErrWriteTimeout wraps context.DeadlineExceeded.
+	if errors.As(err, &notSent) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
 	return IsTransientSendError(err) || IsPeerUnreachableError(err)
 }
 
