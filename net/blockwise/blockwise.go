@@ -1529,6 +1529,12 @@ func newWriteRequestResponse[C Client](cc C, request *pool.Message) *responsewri
 // of the newer representation. To let the client detect the change, a
 // notification sent in blocks should carry an ETag (RFC 7959 section 2.6).
 //
+// A Q-Block2 notification that cannot be retained within the Q-Block budgets
+// returns qblock.ErrQBlockTooLarge and leaves the observation registered, so
+// the client may lack the current state. The application should soon send the
+// current state again, or end the observation with a non-2.xx notification,
+// which carries no Observe option (RFC 7641 section 3.2).
+//
 // For a response, the OSCORE identity of the request it answers comes only
 // from the oscore.RequestInfo in request's context. Without it the response is
 // treated as unprotected, so it neither replaces nor drops a transfer of a

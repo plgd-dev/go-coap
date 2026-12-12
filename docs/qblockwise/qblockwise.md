@@ -205,13 +205,35 @@ Experimental limits are 16 MiB and 65,536 blocks per body, with separate
 per-peer and process-wide body, transfer, and token budgets. A connection has
 a combined 32 MiB retained-body budget and 128 transfer/observation slots across
 both directions; process-wide limits are 256 MiB and 8,192 slots. Failed
-reservations roll back both counters. Q transfer state
-uses its own recovery/retention lifetime, not the legacy `WithBlockwise`
-timeout. `options.WithBlockwiseMaxReceiveBodySize` lowers the Q-Block1 body
-limit as well as the classic Block1 limit; a nonpositive value keeps the
-16 MiB Q-Block1 default, and a value above the 32 MiB retained-body budget
-cannot admit a larger body. Congestion and recovery defaults can be
-customized as described above.
+reservations roll back both counters. An active observation, its retained
+registration response, and its latest Q-Block2 notification share one transfer
+slot. If a replacement notification cannot reserve its full body alongside the
+old one, it borrows the old body's byte quota and requires budget only for
+growth; one replacement at a time can borrow a given body's quota. A newer
+notification that arrives while a replacement is copied keeps that older
+replacement from being retained, so the newest state is never overtaken by a
+stale one; the newer one is retained if it can reserve its full body, and
+otherwise returns `qblock.ErrQBlockTooLarge`. While such a
+replacement copies its body, the old and the new body are both in memory but
+only the larger is charged, so transiently a connection's notification bodies
+can use up to about twice the retained-body budget. The bodies are supplied by
+the application, which controls their size and how many observations it
+notifies at once. A terminal notification (one without Observe) keeps the slot
+until its retained body expires, is replaced, is dropped by a new registration
+with its token, or the connection closes. When a notification still cannot be
+retained, `WriteMessage` returns `qblock.ErrQBlockTooLarge` and the observation
+stays registered, but the client may not have its current state (RFC 7641
+section 1.3 aims at eventual consistency). The application should soon send
+a notification with the current state again, or end the observation with a
+non-2.xx notification, which carries no Observe option (RFC 7641 section
+3.2). A notification overtaken by a newer one returns
+`qblock.ErrQBlockNotificationSuperseded`. Q transfer state uses its own
+recovery/retention lifetime, not the legacy `WithBlockwise` timeout.
+`options.WithBlockwiseMaxReceiveBodySize` lowers the Q-Block1 body limit as
+well as the classic Block1 limit; a nonpositive value keeps the 16 MiB Q-Block1
+default, and a value above the 32 MiB retained-body budget cannot admit a
+larger body. Congestion and recovery defaults can be customized as described
+above.
 Proxy and tokenless Q operations are unsupported. Reliable-transport Q is
 outside this implementation. UDP Q-Block1 uploads and Q-Block2 downloads can
 be protected end to end with OSCORE; Q-Block options remain encrypted as
