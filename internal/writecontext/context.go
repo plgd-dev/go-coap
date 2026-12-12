@@ -41,6 +41,9 @@ type requestDeadline struct {
 	timeout       time.Duration
 	cancellation  *cancellation
 	cancelRequest func()
+	// parent is the context of New that a context of Frame was started
+	// from; its end other than by its timeout ends this context too.
+	parent *requestDeadline
 }
 
 // frameContext bounds a frame write that has started; see Frame.
@@ -166,6 +169,7 @@ func Frame(ctx context.Context) (exchange, frame context.Context, stop func(), o
 		}
 	}
 	bound, stopExchange := newWithDeadline(c.request, c.closeCtx, c.timeout, deadline)
+	bound.parent = &c
 	// The exchange also ends when the cancel function of New is called. The
 	// timeout of New is left out: the write has a timeout of its own.
 	stopCancel := context.AfterFunc(c, func() {
@@ -230,11 +234,39 @@ func frameError(f frameContext) error {
 	return errors.Join(f.Err(), cause)
 }
 
+// endNow ends c at once when its request, its session or its parent has
+// ended, without waiting for the callbacks that end it.
+func (c requestDeadline) endNow() {
+	if c.Context.Err() != nil {
+		return
+	}
+	if c.closeCtx.Err() != nil || c.request.Err() != nil {
+		c.cancelRequest()
+		return
+	}
+	if c.parent == nil {
+		return
+	}
+	// The cancellation of the parent records no timeout, and it cancels the
+	// parent while holding the lock, so its cause is set once err is.
+	c.parent.cancellation.mu.Lock()
+	err := c.parent.cancellation.err
+	c.parent.cancellation.mu.Unlock()
+	if err != nil {
+		c.cancellation.cancelWith(err, context.Cause(c.parent))
+	}
+}
+
 // Error joins a context's cancellation and cause, preserving both identities.
-// An expired external deadline is reported without waiting for its cancellation.
+// An expired external deadline, and the end of the request or the session of
+// a context created by New or Frame, are reported without waiting for their
+// cancellation.
 func Error(ctx context.Context) error {
 	if f, isFrame := ctx.(frameContext); isFrame {
 		return frameError(f)
+	}
+	if c, ok := ctx.(requestDeadline); ok {
+		c.endNow()
 	}
 	if err := ctx.Err(); err != nil {
 		return errors.Join(err, context.Cause(ctx))

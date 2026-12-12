@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"runtime"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/pion/dtls/v3"
@@ -42,6 +44,11 @@ type Conn struct {
 	// ConnectionState method of tls.Conn. An interrupted TLS write leaves the
 	// connection unusable.
 	tlsStream bool
+	// atomicStream marks a stream whose started write cannot be resumed after
+	// an interruption, because the bytes it reports are not those on the
+	// stream: a TLS record, or a socket write on Windows, where a canceled
+	// overlapped send may report no bytes for data it has sent.
+	atomicStream bool
 }
 
 // NewConn creates a connection over net.Conn. Pion DTLS connections retain
@@ -71,6 +78,8 @@ func NewConnWithErrors(c net.Conn, onError func(error)) *Conn {
 	_, connection.tlsStream = c.(interface {
 		ConnectionState() tls.ConnectionState
 	})
+	_, isSocket := c.(syscall.Conn)
+	connection.atomicStream = connection.tlsStream || (runtime.GOOS == "windows" && isSocket)
 
 	if v, ok := c.(interface {
 		HandshakeContext(ctx context.Context) error
@@ -191,18 +200,20 @@ func (c *Conn) runHandshake(ctx context.Context, done chan struct{}) {
 // cancellation interrupts them through the connection write deadline where the
 // transport honors one, and the call waits for the underlying write to finish.
 //
-// A stream write that ends before any byte of data is on the stream is
-// reported as requestnotsent.Error and keeps the connection, so the caller can
-// retry it. A stream write that fails after a partial frame closes the
-// connection, because the stream is no longer in sync. For a context from
-// writecontext.New, the end of the exchange does not cut a started frame
-// short; it is completed within the bounds of writecontext.Frame, and the call
-// returns nil when it completes, so the peer processes the message although
-// the exchange ended. A TLS write that has started is interrupted only by
-// those bounds, and closes the connection when they end it, as does any other
-// failure of a started TLS write. So when the exchange of a started TLS write
-// ends and the peer does not read, the call returns only when the frame
-// completion timeout (5 seconds by default) or the write timeout ends it.
+// A stream write whose context ends before the write starts is reported as
+// requestnotsent.Error and keeps the connection, so the caller can retry it.
+// For a context from writecontext.New, so is a plain TCP write that ends
+// before any byte of data is on the stream. A stream write that fails after a
+// partial frame closes the connection, because the stream is no longer in
+// sync. For a context from writecontext.New, the end of the exchange does not
+// cut a started frame short; it is completed within the bounds of
+// writecontext.Frame, and the call returns nil when it completes, so the peer
+// processes the message although the exchange ended. A TLS write, or a socket
+// write on Windows, that has started is interrupted only by those bounds, and
+// closes the connection when they end it, as does any other failure of such a
+// started write. So when the exchange of such a started write ends and the
+// peer does not read, the call returns only when the frame completion timeout
+// (5 seconds by default) or the write timeout ends it.
 //
 // A started DTLS server write that fails with a timeout or cancellation also
 // closes the connection; DTLS client connections created with
@@ -247,47 +258,52 @@ func (c *Conn) WriteWithContext(ctx context.Context, data []byte) error {
 // writeStreamWithContext writes one frame to a stream within the bounds of
 // writecontext.Frame. On plain TCP the end of the exchange interrupts the
 // write: with no byte written it is reported as not sent; otherwise the rest
-// of the frame is written within the frame bounds. On TLS an interruption
-// corrupts the connection, so a write runs within the frame bounds only, which
-// end it the frame completion timeout after the exchange ended.
+// of the frame is written within the frame bounds. On TLS, and on a Windows
+// socket, an interruption corrupts the connection, so a write runs within the
+// frame bounds only, which end it the frame completion timeout after the
+// exchange ended.
 func (c *Conn) writeStreamWithContext(ctx context.Context, data []byte) error {
 	exchange, frame, stopFrame, bounded := writecontext.Frame(ctx)
 	defer stopFrame()
 	writeCtx := exchange
-	if bounded && c.tlsStream {
+	if bounded && c.atomicStream {
 		if err := writecontext.Error(exchange); err != nil {
 			return &requestnotsent.Error{Err: err}
 		}
 		writeCtx = frame
 	}
-	// The exchange is checked again right before the first byte; a TLS write
-	// is atomic from here, so an exchange that ends after that check cannot
-	// stop it.
+	// The exchange is checked again right before the first byte; an atomic
+	// write cannot be stopped from here, so an exchange that ends after that
+	// check does not stop it.
 	written, started, transportErr, err := c.writeStream(writeCtx, exchange, data)
-	if err != nil && bounded && !c.tlsStream {
+	if err != nil && bounded && !c.atomicStream {
 		written, err = c.completeFrame(frame, data, written, transportErr, err)
 	}
-	return c.streamWriteResult(exchange, writeCtx, written, started, err)
+	return c.streamWriteResult(exchange, writeCtx, bounded, written, started, err)
 }
 
 // streamWriteResult classifies a stream write that ended with err after
 // writing written bytes within writeCtx, and closes the connection when the
-// stream is no longer usable.
-func (c *Conn) streamWriteResult(exchange, writeCtx context.Context, written int, started bool, err error) error {
+// stream is no longer usable. A write that ended with no byte written is not
+// sent only when it did not start, or when it ran within the bounds of
+// writecontext.Frame; a started write on another context keeps its own error.
+func (c *Conn) streamWriteResult(exchange, writeCtx context.Context, bounded bool, written int, started bool, err error) error {
 	if err == nil {
 		return nil
 	}
-	// A started TLS write reports 0 bytes even when part of its record was
-	// sent, and any failure leaves the TLS connection unusable.
-	if written == 0 && (!c.tlsStream || !started) {
-		if ended := writecontext.Error(writeCtx); ended != nil {
+	// A started atomic write may report 0 bytes even when part of it was
+	// sent, and any failure leaves the connection unusable. The error of the
+	// context that ended the write is already in err: withWriteContext joins
+	// the one of writeCtx, and writeAll returns the one of exchange.
+	if written == 0 && (!c.atomicStream || !started) {
+		if writecontext.Error(writeCtx) != nil && (bounded || !started) {
 			return &requestnotsent.Error{Err: err}
 		}
-		if ended := writecontext.Error(exchange); ended != nil && !started {
-			return &requestnotsent.Error{Err: errors.Join(ended, err)}
+		if !started && writecontext.Error(exchange) != nil {
+			return &requestnotsent.Error{Err: err}
 		}
 	}
-	if written > 0 || (c.tlsStream && started) {
+	if written > 0 || (c.atomicStream && started) {
 		if closeErr := c.abortStream(); closeErr != nil {
 			return errors.Join(err, fmt.Errorf("cannot close connection after partial write: %w", closeErr))
 		}
@@ -307,8 +323,8 @@ func (c *Conn) completeFrame(frame context.Context, data []byte, written int, tr
 	return written + n, err
 }
 
-// writeStream writes data within ctx; start must not have ended before the
-// first write.
+// writeStream writes data within ctx; start, when not nil, must not have ended
+// before the first write.
 func (c *Conn) writeStream(ctx, start context.Context, data []byte) (written int, started bool, transportErr, err error) {
 	err = c.withWriteContext(ctx, func() error {
 		written, started, transportErr = c.writeAll(ctx, start, data)
@@ -324,11 +340,16 @@ func (c *Conn) abortStream() error {
 	// Closing a TLS connection first sends close_notify through the failed
 	// write, with a deadline of its own, so the transport under it is closed
 	// instead. A wrapper that does not expose the transport is closed in the
-	// background, and its close error is reported through onError.
+	// background, and its close error is reported through onError. Its write
+	// deadline is moved to the past first, so a close_notify of a wrapper
+	// that keeps that deadline fails at once; tls.Conn sets a deadline of
+	// five seconds of its own. A Close that ignores both blocks only its own
+	// goroutine.
 	if c.tlsStream {
 		if tlsConn, ok := c.connection.(interface{ NetConn() net.Conn }); ok {
 			return tlsConn.NetConn().Close()
 		}
+		_ = c.connection.SetWriteDeadline(time.Now())
 		go func() {
 			if err := c.connection.Close(); err != nil {
 				c.onError(fmt.Errorf("cannot close TLS connection after failed write: %w", err))
@@ -369,7 +390,7 @@ func (c *Conn) writeDatagramWithContext(ctx context.Context, data []byte, should
 	var transportErr error
 	var notSent bool
 	err := c.withWriteContext(ctx, func() error {
-		written, started, transportErr = c.writeAll(ctx, ctx, data)
+		written, started, transportErr = c.writeAll(ctx, nil, data)
 		if !isRetriableDatagramWriteError(transportErr) {
 			return transportErr
 		}
@@ -388,7 +409,7 @@ func (c *Conn) writeDatagramWithContext(ctx context.Context, data []byte, should
 			notSent = true
 			return transportErr
 		}
-		written, started, transportErr = c.writeAll(ctx, ctx, data)
+		written, started, transportErr = c.writeAll(ctx, nil, data)
 		return transportErr
 	})
 	if notSent || (err != nil && !started && ctx.Err() != nil) {
@@ -425,8 +446,12 @@ func (c *Conn) writeAll(ctx, start context.Context, data []byte) (written int, s
 		if err := ctx.Err(); err != nil {
 			return written, started, err
 		}
-		if err := start.Err(); err != nil && !started {
-			return written, started, err
+		// The end of start is read at once, also when its callbacks have
+		// not run yet; a started write does not look at it.
+		if !started && start != nil {
+			if err := writecontext.Error(start); err != nil {
+				return written, started, err
+			}
 		}
 		if c.closed.Load() {
 			return written, started, ErrConnectionIsClosed

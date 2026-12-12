@@ -190,7 +190,17 @@ func TestAsyncPingWithoutWriteTimeoutWhileWriterHoldsGate(t *testing.T) {
 	req.SetCode(codes.POST)
 	req.SetToken(message.Token{1})
 	req.SetBody(bytes.NewReader([]byte("held")))
-	go func() { _ = cc.session.WriteMessage(req) }()
+	written := make(chan struct{})
+	go func() {
+		defer close(written)
+		_ = cc.session.WriteMessage(req)
+	}()
+	// The held write ends only when its transport closes; it ends before req
+	// is released.
+	defer func() {
+		_ = transport.Close()
+		<-written
+	}()
 	<-transport.started
 
 	done := make(chan error, 1)

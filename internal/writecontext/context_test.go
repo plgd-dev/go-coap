@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -347,6 +348,11 @@ func TestFrameKeepsOnlyCloseAndWriteTimeout(t *testing.T) {
 		defer cancel()
 		exchange, frame, stop, _ := Frame(ctx)
 		defer stop()
+		// A coarse clock, as on Windows, may not have passed the deadline yet.
+		deadline, _ := frame.Deadline()
+		for time.Now().Before(deadline) {
+			runtime.Gosched()
+		}
 		// A passed deadline is reported without waiting for its timer.
 		err := Error(frame)
 		require.ErrorIs(t, err, ErrWriteTimeout)
@@ -378,15 +384,46 @@ func TestFrameKeepsOnlyCloseAndWriteTimeout(t *testing.T) {
 		require.NoError(t, Error(frame))
 	})
 	t.Run("timeout of New does not end the exchange", func(t *testing.T) {
-		ctx, cancel := New(context.Background(), context.Background(), 200*time.Millisecond)
+		ctx, cancel := New(context.Background(), context.Background(), 100*time.Millisecond)
 		defer cancel()
-		// The write starts half the timeout after New, so its own timeout
-		// ends that much later.
-		time.Sleep(100 * time.Millisecond)
+		newDeadline, _ := ctx.Deadline()
+		// The write starts after New, so its own timeout ends later.
+		time.Sleep(20 * time.Millisecond)
 		exchange, _, stop, _ := Frame(ctx)
 		defer stop()
-		<-ctx.Done()
-		require.NoError(t, Error(exchange))
+		exchangeDeadline, _ := exchange.Deadline()
+		if !exchangeDeadline.After(newDeadline) {
+			t.Skip("the write started after the timeout of New")
+		}
+		// An exchange ended by the timeout of New would end before its own
+		// deadline.
+		<-exchange.Done()
+		require.False(t, time.Now().Before(exchangeDeadline), "the exchange ended before its own deadline")
+		require.ErrorIs(t, Error(exchange), ErrWriteTimeout)
+	})
+	t.Run("end of the request or of New is seen at once", func(t *testing.T) {
+		for _, end := range []string{"request", "session", "New"} {
+			req, cancelReq := context.WithCancel(context.Background())
+			closeCtx, closeSession := context.WithCancel(context.Background())
+			ctx, cancel := New(req, closeCtx, time.Hour)
+			exchange, _, stop, _ := Frame(ctx)
+			want := context.Canceled
+			switch end {
+			case "request":
+				cancelReq()
+			case "session":
+				closeSession()
+				want = net.ErrClosed
+			default:
+				cancel()
+			}
+			// No wait for the callbacks that end the exchange.
+			require.ErrorIs(t, Error(exchange), want, end)
+			stop()
+			cancel()
+			closeSession()
+			cancelReq()
+		}
 	})
 	t.Run("other context", func(t *testing.T) {
 		ctx := context.Background()
