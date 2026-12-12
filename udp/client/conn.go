@@ -2498,8 +2498,10 @@ func (cc *Conn) processPongOrResetResponse(reqType message.Type, reqMessageID in
 		return nil
 	}
 	if reqType == message.Confirmable {
-		w.Message().SetType(message.Acknowledgement)
-		w.Message().SetMessageID(reqMessageID)
+		// An Empty ACK carries nothing after its Message ID (RFC 7252 §4.1),
+		// so drop the token, options and payload the handler may have left;
+		// the peer must silently ignore any other ACK with code 0.00.
+		setEmptyAcknowledgement(reqMessageID, w)
 	} else {
 		w.Message().SetType(message.NonConfirmable)
 		w.Message().SetMessageID(cc.GetMessageID())
@@ -3554,21 +3556,33 @@ func isQRequestInAckOrReset(req *pool.Message) bool {
 }
 
 // isInvalidAcknowledgementOrReset reports whether req is an Acknowledgement
-// carrying a code with a reserved class or a Reset that is not Empty.
-// RFC 7252 §4.2 requires such messages to be rejected by silently ignoring
-// them: they must not complete a pending Confirmable message, reach any
-// handler, or provoke an Acknowledgement or Reset. Acknowledgements carrying
-// request-class codes are handled separately in Process.
+// carrying a code with a reserved class, a Reset that is not Empty, or an
+// Acknowledgement or Reset with code 0.00 that has a token, options or a
+// payload. An Empty message is only the 4-byte header (RFC 7252 §4.1); any
+// bytes after the Message ID are a message format error. RFC 7252 §4.2
+// requires such messages to be rejected by silently ignoring them: they must
+// not complete a pending Confirmable message, reach any handler, or provoke an
+// Acknowledgement or Reset. Acknowledgements carrying request-class codes are
+// handled separately in process.
 func isInvalidAcknowledgementOrReset(req *pool.Message) bool {
+	code := req.Code()
 	switch req.Type() {
 	case message.Acknowledgement:
-		code := req.Code()
-		return code != codes.Empty && !codes.IsRequestClassCode(code) && !codes.IsResponseClassCode(code)
+		if code == codes.Empty {
+			return !isEmptyMessage(req)
+		}
+		return !codes.IsRequestClassCode(code) && !codes.IsResponseClassCode(code)
 	case message.Reset:
-		return req.Code() != codes.Empty
+		return code != codes.Empty || !isEmptyMessage(req)
 	default:
 		return false
 	}
+}
+
+// isEmptyMessage reports whether req, whose code is 0.00, carries nothing
+// after its Message ID: no token, no options and no payload.
+func isEmptyMessage(req *pool.Message) bool {
+	return len(req.Token()) == 0 && len(req.Options()) == 0 && req.Body() == nil
 }
 
 // maxBadOptionDiagnosticSize returns the largest diagnostic payload that keeps

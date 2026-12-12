@@ -2,6 +2,7 @@ package udp_test
 
 import (
 	"bytes"
+	"fmt"
 	"net"
 	"sync"
 	"testing"
@@ -113,4 +114,31 @@ func startUnmatchedResponseEndpoint(t *testing.T, serverSide bool, handler func(
 	target, err := net.ResolveUDPAddr("udp4", cc.LocalAddr().String())
 	require.NoError(t, err)
 	return target, peer
+}
+
+// RFC 7252 §4.1: a handler that answers a Confirmable request with code 0.00
+// makes the endpoint send an Empty ACK, which carries nothing after its
+// Message ID, whatever token, options or payload the handler set. A peer
+// silently ignores any other ACK with code 0.00 (RFC 7252 §4.2).
+func TestHandlerEmptyResponseIsSentAsEmptyAcknowledgement(t *testing.T) {
+	for _, serverSide := range []bool{false, true} {
+		t.Run(fmt.Sprintf("serverSide=%v", serverSide), func(t *testing.T) {
+			handler := func(w *responsewriter.ResponseWriter[*client.Conn], _ *pool.Message) {
+				assert.NoError(t, w.SetResponse(codes.Empty, message.TextPlain, bytes.NewReader([]byte("body")),
+					message.Option{ID: message.ETag, Value: []byte{1}}))
+			}
+			target, peer := startUnmatchedResponseEndpoint(t, serverSide, handler)
+
+			const mid = 0x3456
+			packet := rawMessage(uint8(message.Confirmable), uint8(codes.GET), mid, []byte{0xca, 0xfe}, nil, nil)
+			_, err := peer.WriteToUDP(packet, target)
+			require.NoError(t, err)
+
+			buf := make([]byte, 1500)
+			require.NoError(t, peer.SetReadDeadline(time.Now().Add(2*time.Second)))
+			n, _, err := peer.ReadFromUDP(buf)
+			require.NoError(t, err)
+			require.Equal(t, []byte{0x60, 0x00, 0x34, 0x56}, buf[:n], "expected an Empty ACK with the request MID")
+		})
+	}
 }
