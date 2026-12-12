@@ -207,8 +207,12 @@ notification is a response, so it must come from the address its registration
 was sent to (RFC 7252, Section 5.3.2; RFC 7641, Section 3.2). A request sent to
 a group does not change it. A connection keyed by a wildcard local address, for
 example one created by `Server.NewConn` without a local address, takes the
-unicast requests of the first local address it gets one for; a request the peer
-sends to another local address gets a connection of its own.
+unicast requests of the first local address it gets one for, and then sends
+from that address too; a request the peer sends to another local address gets a
+connection of its own. Until it takes one, the system chooses the source: a
+connection created by `Server.NewConn` without a local address sends its first
+request from an address the system picks, and if the peer sends to another
+local address before it answers, the connection takes that address instead.
 
 ### Link-local exchanges
 

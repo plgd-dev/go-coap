@@ -394,7 +394,8 @@ func TestResolvePacketLocalAddrKeepsWildcardForBroadcast(t *testing.T) {
 }
 
 func TestResetControlMessageLeavesFromTheConnAddress(t *testing.T) {
-	session := &Session{localIP: net.IPv4(127, 0, 0, 2).To4()}
+	session := &Session{}
+	session.setLocalIP(net.IPv4(127, 0, 0, 2).To4())
 	group := &coapNet.ControlMessage{Dst: net.IPv4(127, 255, 255, 255).To4(), IfIndex: 4, Group: true}
 	rst := session.withLocalIP(resetControlMessage(group, 0))
 	require.True(t, rst.Src.Equal(net.IPv4(127, 0, 0, 2)), "an RST to a group datagram leaves from the conn address")

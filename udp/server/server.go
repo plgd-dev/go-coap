@@ -818,18 +818,27 @@ func (s *Server) findConn(raddr, laddr *net.UDPAddr, ifIndex int) *client.Conn {
 	if cc == nil {
 		return nil
 	}
-	return s.adoptLocalAddr(cc, connKeyOn(raddr, laddr, ifIndex))
+	return s.adoptLocalAddr(cc, connKeyOn(raddr, laddr, ifIndex), laddr.IP)
 }
 
-// adoptLocalAddr returns cc, a conn keyed by a wildcard local address, for a unicast datagram keyed by
-// key, when key is the first one cc takes, or nil when cc took another. A conn sends its messages from
-// one local address, the destination of the request they answer (RFC 7252, Section 5.3.2), such as
-// the registration of an observation (RFC 7641, Section 3.2); a request sent to another local address
-// gets a conn of its own instead. Caller holds connsMutex.
-func (s *Server) adoptLocalAddr(cc *client.Conn, key string) *client.Conn {
+// adoptLocalAddr returns cc, a conn keyed by a wildcard local address, for a unicast datagram to, or a
+// NewConn from, the local address ip keyed by key, when key is the first one cc takes, or nil when cc
+// took another. A conn sends its messages from one local address, the destination of the request they
+// answer (RFC 7252, Section 5.3.2), such as the registration of an observation (RFC 7641, Section 3.2);
+// a request sent to another local address gets a conn of its own instead.
+//
+// The adopted address becomes the source of the conn's messages that carry none, such as a response
+// to a later group request or a request of NewConn, so the peer keeps sending to the address the conn
+// takes. Until it adopts one, the system chooses the source: a NewConn without a local address sends
+// its first request from an address the system picks, and if the peer sends to another local address
+// first, the conn adopts that one. Caller holds connsMutex.
+func (s *Server) adoptLocalAddr(cc *client.Conn, key string, ip net.IP) *client.Conn {
 	adopted, ok := s.wildcardLocalKeys[cc]
 	if !ok {
 		s.wildcardLocalKeys[cc] = key
+		if session, isSession := cc.Session().(*Session); isSession {
+			session.setLocalIP(ip)
+		}
 		return cc
 	}
 	if adopted == key {
@@ -1072,7 +1081,7 @@ func (s *Server) getOrCreateConnOn(udpConn *coapNet.UDPConn, raddr, laddr *net.U
 		// The peer's datagrams are matched to this conn by the local address they are sent to, and the peer
 		// sends them to the address our messages come from. So a message without a source address, e.g. the
 		// response to a multicast request, must leave from the address this conn is keyed by.
-		session.localIP = slices.Clone(laddr.IP)
+		session.setLocalIP(laddr.IP)
 	}
 	monitor := s.cfg.CreateInactivityMonitor()
 	cfg := s.newConnConfig()

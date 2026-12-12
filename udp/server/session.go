@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -33,8 +34,9 @@ type Session struct {
 
 	cancel context.CancelFunc
 	raddr  *net.UDPAddr
-	// localIP is the source address of the messages that don't carry one.
-	localIP net.IP
+	// localIP is the source address of the messages that don't carry one: the local address the conn
+	// is keyed by, or the one a conn keyed by a wildcard local address adopted (see setLocalIP).
+	localIP atomic.Pointer[net.IP]
 
 	maxMessageSize uint32
 	mtu            uint16
@@ -170,10 +172,26 @@ func (s *Session) WriteMessage(req *pool.Message) error {
 // withLocalIP returns the control message with the local address of the session as the source address
 // when the control message doesn't carry one, e.g. for the response to a multicast request.
 func (s *Session) withLocalIP(cm *coapNet.ControlMessage) *coapNet.ControlMessage {
-	if len(s.localIP) == 0 || (cm != nil && len(cm.Src) > 0) {
+	localIP := s.localSource()
+	if len(localIP) == 0 || (cm != nil && len(cm.Src) > 0) {
 		return cm
 	}
-	return &coapNet.ControlMessage{IfIndex: cm.GetIfIndex(), Src: s.localIP}
+	return &coapNet.ControlMessage{IfIndex: cm.GetIfIndex(), Src: localIP}
+}
+
+// localSource returns the source address of the messages that don't carry one, or nil when the
+// system chooses it.
+func (s *Session) localSource() net.IP {
+	if ip := s.localIP.Load(); ip != nil {
+		return *ip
+	}
+	return nil
+}
+
+// setLocalIP makes a copy of ip the source address of the messages that don't carry one.
+func (s *Session) setLocalIP(ip net.IP) {
+	localIP := slices.Clone(ip)
+	s.localIP.Store(&localIP)
 }
 
 // WriteMulticastMessage sends multicast to the remote multicast address.

@@ -226,7 +226,7 @@ func TestGlobalPeerToLinkLocalAddressGetsConnPerInterface(t *testing.T) {
 	require.Equal(t, 3, onLink3.ReplyInterface(nil))
 	session, ok := onLink3.Session().(*Session)
 	require.True(t, ok)
-	require.True(t, session.localIP.Equal(linkLocal), "the conn sends from the link-local address")
+	require.True(t, session.localSource().Equal(linkLocal), "the conn sends from the link-local address")
 
 	again, created := receive(t, s, l, peer, &coapNet.ControlMessage{Dst: linkLocal, IfIndex: 3})
 	require.False(t, created)

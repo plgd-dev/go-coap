@@ -73,8 +73,8 @@ func TestSetControlInformationBroadcastKeepsAddress(t *testing.T) {
 	require.Nil(t, cc.responseControlMessage(cm).Src, "a reply never comes from a broadcast address")
 	require.Zero(t, cc.responseControlMessage(cm).IfIndex)
 
-	linkLocal, session := newTestConnWithSession(t)
-	session.raddr = &net.UDPAddr{IP: net.IPv4(169, 254, 0, 5).To4(), Port: 5683}
+	linkLocal, linkLocalSession := newTestConnWithSession(t)
+	linkLocalSession.raddr = &net.UDPAddr{IP: net.IPv4(169, 254, 0, 5).To4(), Port: 5683}
 	require.Equal(t, 7, linkLocal.responseControlMessage(cm).IfIndex)
 }
 
