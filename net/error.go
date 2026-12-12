@@ -14,7 +14,8 @@ var (
 	ErrListenerIsClosed   = io.EOF
 	ErrConnectionIsClosed = io.EOF
 	ErrWriteInterrupted   = errors.New("only part data was written to socket")
-	// ErrWriteTimeout identifies expiration of the configured server write timeout.
+	// ErrWriteTimeout identifies expiration of the configured write timeout: the
+	// server WriteTimeout, or the bound of a client Ping write.
 	ErrWriteTimeout = writecontext.ErrWriteTimeout
 	// ErrServerClosed is returned by Serve of a UDP, TCP or DTLS server that has
 	// already served or was stopped: a server serves only once.

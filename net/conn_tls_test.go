@@ -163,3 +163,46 @@ func requireTLSRead(t *testing.T, conn *tls.Conn, want string) {
 	require.NoError(t, err)
 	require.Equal(t, want, string(buf))
 }
+
+// A TLS peer that stops reading must not hold a started write forever when no
+// write timeout is set: the write ends the frame completion timeout after the
+// exchange ended, and the connection closes.
+func TestTLSPeerStopsReadingWithoutWriteTimeout(t *testing.T) {
+	defer writecontext.SetFrameCompletionTimeout(writecontext.SetFrameCompletionTimeout(100 * time.Millisecond))
+	cert, err := tls.X509KeyPair(CertPEMBlock, KeyPEMBlock)
+	require.NoError(t, err)
+	client, server := net.Pipe()
+	defer client.Close()
+	defer server.Close()
+	tlsServer := tls.Server(server, &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12})
+	tlsClient := tls.Client(client, &tls.Config{
+		MinVersion:         tls.VersionTLS12,
+		InsecureSkipVerify: true,
+		VerifyConnection: func(state tls.ConnectionState) error {
+			if len(state.PeerCertificates) != 1 || !bytes.Equal(state.PeerCertificates[0].Raw, cert.Certificate[0]) {
+				return errors.New("unexpected test certificate")
+			}
+			return nil
+		},
+	})
+	handshake := make(chan error, 1)
+	go func() { handshake <- tlsServer.Handshake() }()
+	require.NoError(t, tlsClient.Handshake())
+	require.NoError(t, <-handshake)
+
+	conn := coapNet.NewConn(tlsClient)
+	defer conn.Close()
+	req, cancelReq := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancelReq()
+	ctx, cancel := writecontext.New(req, context.Background(), 0)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- conn.WriteWithContext(ctx, []byte("frame")) }()
+	select {
+	case err := <-done:
+		require.ErrorIs(t, err, writecontext.ErrFrameTimeout)
+	case <-time.After(5 * time.Second):
+		t.Fatal("a TLS write to a peer that stopped reading did not return")
+	}
+	require.ErrorIs(t, conn.WriteWithContext(context.Background(), []byte("next")), coapNet.ErrConnectionIsClosed)
+}

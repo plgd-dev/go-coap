@@ -286,6 +286,13 @@ func (s *Session) respondUnknownCriticalOptions(req *pool.Message, unknownCritic
 	return nil
 }
 
+// WriteMessage writes req. When the request context ends before any byte of
+// the frame is written, the error is a RequestNotSentError and the connection
+// stays open. When it ends after the frame has started, the frame is still
+// completed, so the peer processes the request, and WriteMessage returns nil
+// once the whole frame is written. A frame that cannot complete within the
+// write timeout, or within the frame completion timeout after the request
+// context ended, closes the connection.
 func (s *Session) WriteMessage(req *pool.Message) error {
 	return s.writeMessage(req, s.writeTimeout)
 }

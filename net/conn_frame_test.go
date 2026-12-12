@@ -155,31 +155,91 @@ func TestConnStreamExchangeEndedMidFrameCompletesFrame(t *testing.T) {
 	}
 }
 
-func TestConnStreamWriteTimeoutClosesConnection(t *testing.T) {
+func TestConnStreamWriteTimeoutBeforeFirstByteIsNotSent(t *testing.T) {
+	underlying, _ := newFrameWriteConn(t, frameWriteStep{block: true})
+	conn := NewConn(underlying)
+	defer conn.Close()
+	// The fake blocks until the timeout moves the write deadline to the past,
+	// so the length of the timeout only delays the test.
+	ctx, cancel := writecontext.New(context.Background(), context.Background(), 50*time.Millisecond)
+	defer cancel()
+
+	err := conn.WriteWithContext(ctx, []byte("test"))
+	require.ErrorIs(t, err, ErrWriteTimeout)
+	var notSent *requestnotsent.Error
+	require.ErrorAs(t, err, &notSent)
+
+	require.NoError(t, conn.WriteWithContext(context.Background(), []byte("next")))
+	stream, _ := underlying.written()
+	require.Equal(t, "next", stream)
+}
+
+// completedPart is the part of the frame "test" that the scripted steps of
+// a frame completion write before the frame bounds end it.
+const completedPart = "tes"
+
+func TestConnStreamFrameBoundsCloseConnection(t *testing.T) {
 	for _, tt := range []struct {
-		name         string
+		name string
+		// writeTimeout is the write timeout passed to writecontext.New.
+		writeTimeout time.Duration
 		steps        []frameWriteStep
-		cancelFirst  bool
-		wantInStream string
+		// cancelFirst ends the exchange once the first write blocks.
+		cancelFirst bool
+		// closeSession closes the session once the frame completion blocks.
+		closeSession bool
+		// frameCompletion overrides the frame completion timeout of an hour.
+		frameCompletion time.Duration
+		wantErr         error
+		wantInStream    string
 	}{
-		{name: "before first byte", steps: []frameWriteStep{{block: true}}},
-		{name: "mid-frame", steps: []frameWriteStep{{n: 2, block: true}}, wantInStream: "te"},
 		{
-			name:         "while completing a frame after its exchange ended",
+			name:         "write timeout mid-frame",
+			writeTimeout: 50 * time.Millisecond,
+			steps:        []frameWriteStep{{n: 2, block: true}},
+			wantErr:      ErrWriteTimeout,
+			wantInStream: "te",
+		},
+		{
+			name:         "write timeout while completing a frame after its exchange ended",
+			writeTimeout: 50 * time.Millisecond,
 			steps:        []frameWriteStep{{n: 2, block: true}, {n: 1, block: true}},
 			cancelFirst:  true,
-			wantInStream: "tes",
+			wantErr:      ErrWriteTimeout,
+			wantInStream: completedPart,
+		},
+		{
+			name:            "frame completion timeout without a write timeout",
+			steps:           []frameWriteStep{{n: 2, block: true}, {n: 1, block: true}},
+			cancelFirst:     true,
+			frameCompletion: 50 * time.Millisecond,
+			wantErr:         writecontext.ErrFrameTimeout,
+			wantInStream:    "tes",
+		},
+		{
+			name:         "session close while completing a frame",
+			writeTimeout: time.Hour,
+			steps:        []frameWriteStep{{n: 2, block: true}, {n: 1, block: true}},
+			cancelFirst:  true,
+			closeSession: true,
+			wantErr:      net.ErrClosed,
+			wantInStream: completedPart,
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
+			frameCompletion := time.Hour
+			if tt.frameCompletion > 0 {
+				frameCompletion = tt.frameCompletion
+			}
+			defer writecontext.SetFrameCompletionTimeout(writecontext.SetFrameCompletionTimeout(frameCompletion))
 			underlying, peer := newFrameWriteConn(t, tt.steps...)
 			conn := NewConn(underlying)
 			defer conn.Close()
 			req, cancelReq := context.WithCancel(context.Background())
 			defer cancelReq()
-			// The fake blocks until the timeout moves the write deadline to
-			// the past, so the length of the timeout only delays the test.
-			ctx, cancel := writecontext.New(req, context.Background(), 50*time.Millisecond)
+			closeCtx, closeSession := context.WithCancel(context.Background())
+			defer closeSession()
+			ctx, cancel := writecontext.New(req, closeCtx, tt.writeTimeout)
 			defer cancel()
 
 			done := make(chan error, 1)
@@ -188,8 +248,12 @@ func TestConnStreamWriteTimeoutClosesConnection(t *testing.T) {
 				<-underlying.started
 				cancelReq()
 			}
+			if tt.closeSession {
+				<-underlying.started
+				closeSession()
+			}
 			err := <-done
-			require.ErrorIs(t, err, ErrWriteTimeout)
+			require.ErrorIs(t, err, tt.wantErr)
 			var notSent *requestnotsent.Error
 			require.NotErrorAs(t, err, &notSent)
 			stream, writes := underlying.written()
@@ -201,5 +265,54 @@ func TestConnStreamWriteTimeoutClosesConnection(t *testing.T) {
 			_, err = peer.Read(make([]byte, 1))
 			require.ErrorIs(t, err, io.EOF)
 		})
+	}
+}
+
+// A peer that stops reading mid-frame must not hold the write forever when no
+// write timeout is set.
+func TestConnStreamPeerStopsReadingWithoutWriteTimeout(t *testing.T) {
+	defer writecontext.SetFrameCompletionTimeout(writecontext.SetFrameCompletionTimeout(100 * time.Millisecond))
+	client, peer := net.Pipe()
+	defer peer.Close()
+	conn := NewConn(client)
+	defer conn.Close()
+	read := make(chan error, 1)
+	go func() {
+		_, err := io.ReadFull(peer, make([]byte, 2))
+		read <- err
+	}()
+	req, cancelReq := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancelReq()
+	ctx, cancel := writecontext.New(req, context.Background(), 0)
+	defer cancel()
+
+	done := make(chan error, 1)
+	go func() { done <- conn.WriteWithContext(ctx, []byte("test")) }()
+	select {
+	case err := <-done:
+		require.ErrorIs(t, err, writecontext.ErrFrameTimeout)
+	case <-time.After(5 * time.Second):
+		t.Fatal("a write to a peer that stopped reading did not return")
+	}
+	require.NoError(t, <-read)
+	require.ErrorIs(t, conn.WriteWithContext(context.Background(), []byte("next")), ErrConnectionIsClosed)
+}
+
+func TestConnStreamSessionCloseRacesWrite(t *testing.T) {
+	for range 100 {
+		underlying, _ := newFrameWriteConn(t)
+		conn := NewConn(underlying)
+		closeCtx, closeSession := context.WithCancel(context.Background())
+		go closeSession()
+		ctx, cancel := writecontext.New(context.Background(), closeCtx, time.Hour)
+		err := conn.WriteWithContext(ctx, []byte("test"))
+		cancel()
+		if err != nil {
+			var notSent *requestnotsent.Error
+			require.ErrorAs(t, err, &notSent)
+			require.ErrorIs(t, err, net.ErrClosed)
+		}
+		require.NoError(t, conn.WriteWithContext(context.Background(), []byte("next")))
+		require.NoError(t, conn.Close())
 	}
 }
