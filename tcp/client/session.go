@@ -204,7 +204,7 @@ func (s *Session) decodeMessageFromBuffer(buffer *bytes.Buffer) (*pool.Message, 
 	return req, read, true, nil
 }
 
-func (s *Session) shouldDropRequest(req *pool.Message, requestSize int) (bool, error) {
+func (s *Session) shouldDropRequest(cc *Conn, req *pool.Message, requestSize int) (bool, error) {
 	if req.Code() < codes.GET || req.Code() >= 32 {
 		return false, nil
 	}
@@ -212,7 +212,7 @@ func (s *Session) shouldDropRequest(req *pool.Message, requestSize int) (bool, e
 	if len(unknownCriticalOpts) == 0 {
 		return false, nil
 	}
-	if err := s.respondUnknownCriticalOptions(req, unknownCriticalOpts, requestSize); err != nil {
+	if err := s.respondUnknownCriticalOptions(cc, req, unknownCriticalOpts, requestSize); err != nil {
 		return false, err
 	}
 	return true, nil
@@ -228,7 +228,7 @@ func (s *Session) handleReceivedRequest(cc *Conn, req *pool.Message, requestSize
 			return true, nil
 		}
 	}
-	drop, err := s.shouldDropRequest(req, requestSize)
+	drop, err := s.shouldDropRequest(cc, req, requestSize)
 	if err != nil {
 		return false, err
 	}
@@ -293,18 +293,27 @@ func maxBadOptionDiagnosticSize(requestSize, tokenLen int) int {
 	return requestSize - fixed - 4
 }
 
-func (s *Session) respondUnknownCriticalOptions(req *pool.Message, unknownCriticalOpts []message.OptionID, requestSize int) error {
+func (s *Session) respondUnknownCriticalOptions(cc *Conn, req *pool.Message, unknownCriticalOpts []message.OptionID, requestSize int) error {
 	resp := s.messagePool.AcquireMessage(req.Context())
 	defer s.messagePool.ReleaseMessage(resp)
 
 	resp.SetCode(codes.BadOption)
 	resp.SetToken(req.Token())
-	// Keep the reply within the size of the triggering request so a request
-	// full of unknown critical options cannot produce a larger reply.
-	maxDiagnosticSize := maxBadOptionDiagnosticSize(requestSize, len(req.Token()))
-	if diagnostic := netClient.FormatBoundedUnknownCriticalOptionsDiagnostic(unknownCriticalOpts, maxDiagnosticSize); len(diagnostic) > 0 {
-		resp.SetContentFormat(message.TextPlain)
-		resp.SetBody(bytes.NewReader(diagnostic))
+	protected, err := cc.protectBadOptionResponse(req, resp)
+	if err != nil {
+		// The response to a protected request must not be sent unprotected, so
+		// no reply is sent. Only a write failure closes the connection.
+		s.errors(fmt.Errorf("cannot protect bad option response: %w", err))
+		return nil
+	}
+	if !protected {
+		// Keep the reply within the size of the triggering request so a request
+		// full of unknown critical options cannot produce a larger reply.
+		maxDiagnosticSize := maxBadOptionDiagnosticSize(requestSize, len(req.Token()))
+		if diagnostic := netClient.FormatBoundedUnknownCriticalOptionsDiagnostic(unknownCriticalOpts, maxDiagnosticSize); len(diagnostic) > 0 {
+			resp.SetContentFormat(message.TextPlain)
+			resp.SetBody(bytes.NewReader(diagnostic))
+		}
 	}
 
 	if err := s.WriteMessage(resp); err != nil {
