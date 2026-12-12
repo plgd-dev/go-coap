@@ -207,14 +207,19 @@ func TestEmptyConfirmableIsStillAPing(t *testing.T) {
 	require.Equal(t, int32(0x2222), rst.MessageID())
 }
 
-// An ACK carrying a request with a Block2 option is not dropped by the
-// invalid ACK filter: it reaches the request processing (legacy Block2
-// continuation path), unlike one with a reserved-class code.
-func TestAcknowledgementCarryingBlock2RequestIsNotIgnored(t *testing.T) {
+// RFC 7252 §4.2: an ACK carrying a request with a Block2 option is silently
+// ignored by default. It does not confirm the pending Confirmable message,
+// reaches neither the request monitor nor a handler, and gets no reply. Only
+// with Config.LegacyACKBlock2Continuation is such an ACK processed, and then
+// only when it acknowledges a pending Block2 block (tested with that option).
+func TestAcknowledgementCarryingBlock2RequestIsIgnoredByDefault(t *testing.T) {
 	tc := newInvalidAckResetConn(t)
 	block2 := message.Options{{ID: message.Block2, Value: []byte{0x10}}}
 	tc.processWire(t, marshalAckOrReset(t, message.Acknowledgement, codes.GET, []byte("pending"), block2, nil))
-	require.Equal(t, int32(1), tc.monitorCalls.Load(), "the request monitor must see the message")
+	require.Zero(t, tc.monitorCalls.Load(), "the request monitor must not see the message")
+	require.Zero(t, tc.handlerCalls.Load(), "the handler must not run")
+	require.Zero(t, tc.midHandlerCall.Load(), "the pending message must not be confirmed")
+	require.Zero(t, tc.session.writtenCount(), "nothing must be sent in reply")
 }
 
 // With ProcessNonBlocking and a full received message queue, an ignored ACK or
