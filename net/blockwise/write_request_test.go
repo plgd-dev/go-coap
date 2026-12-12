@@ -5,6 +5,7 @@ import (
 	"context"
 	"io"
 	"net"
+	"sync"
 	"testing"
 	"time"
 
@@ -111,60 +112,201 @@ func TestWriteMessageSendsRequestBodyInBlocks(t *testing.T) {
 	}
 }
 
-// A final response to a block before the last one ends the Block1 transfer of
-// a request written by WriteMessage (RFC 7959 section 2.3): the sender sends
-// no more blocks and drops the transfer, so its token is free again. A
-// notification with the same token does not end it.
-func TestWriteMessageDropsRequestTransferEndedByFinalResponse(t *testing.T) {
-	sender := New(newTestClient(), time.Minute, func(err error) { t.Log(err) }, nil)
-	receiverAddr := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5684}
-	token := message.Token{5, 6, 7, 8}
+// writtenUpload is a request written by WriteMessage whose body is sent in
+// Block1 blocks, and the first block that was written.
+type writtenUpload struct {
+	sender *BlockWise[*testClient]
+	token  message.Token
+	first  *pool.Message
+}
 
-	req := sender.cc.AcquireMessage(context.Background())
-	defer sender.cc.ReleaseMessage(req)
+var uploadReceiverAddr = &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5684}
+
+// startWrittenUpload writes a FETCH Observe registration with a body of size
+// bytes in blocks of szx, with the context ctx.
+func startWrittenUpload(ctx context.Context, t *testing.T, szx SZX, size int) writtenUpload {
+	t.Helper()
+	sender := New(newTestClient(), time.Minute, func(err error) { t.Log(err) }, nil)
+	token := message.Token{5, 6, 7, 8}
+	req := sender.cc.AcquireMessage(ctx)
+	t.Cleanup(func() { sender.cc.ReleaseMessage(req) })
 	req.SetCode(codes.FETCH)
 	req.SetToken(token)
 	req.SetType(message.Confirmable)
 	require.NoError(t, req.SetPath("/obs"))
 	req.SetObserve(0)
-	req.SetBody(bytes.NewReader(bytes.Repeat([]byte{'Q'}, 60)))
-	err := sender.WriteMessage(req, SZX16, uint32(SZX1024.Size()), receiverAddr, func(*pool.Message) error {
+	body := make([]byte, size)
+	for i := range body {
+		body[i] = byte(i)
+	}
+	req.SetBody(bytes.NewReader(body))
+	var first *pool.Message
+	err := sender.WriteMessage(req, szx, uint32(SZX1024.Size()), uploadReceiverAddr, func(r *pool.Message) error {
+		first = r
 		return nil
 	})
 	require.NoError(t, err)
 	require.NotNil(t, sender.sendingMessagesCache.Load(token.Hash()))
+	return writtenUpload{sender: sender, token: token, first: first}
+}
 
-	// A notification of the observation that the registration refreshes with
-	// the same token (RFC 7641 section 3.3.1) does not end the upload.
-	notification := sender.cc.AcquireMessage(context.Background())
-	defer sender.cc.ReleaseMessage(notification)
-	notification.SetCode(codes.Content)
-	notification.SetToken(token)
-	notification.SetType(message.NonConfirmable)
-	notification.SetObserve(7)
-	notification.SetBody(bytes.NewReader([]byte("old")))
-	notificationResp := responsewriter.New(sender.cc.AcquireMessage(context.Background()), sender.cc)
-	sender.Handle(notificationResp, notification, SZX16, uint32(SZX1024.Size()), receiverAddr, func(*responsewriter.ResponseWriter[*testClient], *pool.Message) {})
-	require.NotNil(t, sender.sendingMessagesCache.Load(token.Hash()), "a notification must not end the upload")
-
-	resp := sender.cc.AcquireMessage(context.Background())
-	defer sender.cc.ReleaseMessage(resp)
-	resp.SetCode(codes.RequestEntityTooLarge)
-	resp.SetToken(token)
+// respond delivers a response with code and options to the sender, and
+// returns the block the sender writes next, or nil, and whether the
+// application got the response.
+func (u writtenUpload) respond(t *testing.T, code codes.Code, opts ...message.Option) (*pool.Message, bool) {
+	t.Helper()
+	resp := u.sender.cc.AcquireMessage(context.Background())
+	defer u.sender.cc.ReleaseMessage(resp)
+	resp.SetCode(code)
+	resp.SetToken(u.token)
 	resp.SetType(message.Acknowledgement)
+	for _, opt := range opts {
+		resp.AddOptionBytes(opt.ID, opt.Value)
+	}
 	handled := false
-	senderResp := responsewriter.New(sender.cc.AcquireMessage(context.Background()), sender.cc)
-	sender.Handle(senderResp, resp, SZX16, uint32(SZX1024.Size()), receiverAddr, func(*responsewriter.ResponseWriter[*testClient], *pool.Message) {
+	w := responsewriter.New(u.sender.cc.AcquireMessage(context.Background()), u.sender.cc)
+	orig := w.Message()
+	u.sender.Handle(w, resp, SZX1024, uint32(SZX1024.Size()), uploadReceiverAddr, func(*responsewriter.ResponseWriter[*testClient], *pool.Message) {
 		handled = true
 	})
-	require.True(t, handled, "the final response must reach the application")
-	require.Nil(t, sender.sendingMessagesCache.Load(token.Hash()), "the transfer must be gone once a final response ended it")
+	if w.Message() == orig {
+		return nil, handled
+	}
+	return w.Message(), handled
+}
+
+func (u writtenUpload) stored() bool {
+	return u.sender.sendingMessagesCache.Load(u.token.Hash()) != nil
+}
+
+func block1Option(t *testing.T, szx SZX, num int64, more bool) message.Option {
+	t.Helper()
+	value, err := EncodeBlockOption(szx, num, more)
+	require.NoError(t, err)
+	buf := make([]byte, 4)
+	n, err := message.EncodeUint32(buf, value)
+	require.NoError(t, err)
+	return message.Option{ID: message.Block1, Value: buf[:n]}
+}
+
+func decodedBlock1(t *testing.T, m *pool.Message) (SZX, int64, bool) {
+	t.Helper()
+	value, err := m.GetOptionUint32(message.Block1)
+	require.NoError(t, err)
+	szx, num, more, err := DecodeBlockOption(value)
+	require.NoError(t, err)
+	return szx, num, more
+}
+
+// A final response to a block before the last one ends the Block1 transfer of
+// a request written by WriteMessage (RFC 7959 section 2.3): the application
+// gets it, the sender sends no more blocks, and the token is free again. A
+// notification with the same token does not end it.
+func TestWriteMessageDropsRequestTransferEndedByFinalResponse(t *testing.T) {
+	for _, code := range []codes.Code{codes.RequestEntityIncomplete, codes.RequestEntityTooLarge, codes.ServiceUnavailable, codes.Changed} {
+		t.Run(code.String(), func(t *testing.T) {
+			u := startWrittenUpload(context.Background(), t, SZX16, 60)
+
+			// A notification of the observation that the registration
+			// refreshes with the same token (RFC 7641 section 3.3.1) does
+			// not end the upload.
+			_, _ = u.respond(t, codes.Content, message.Option{ID: message.Observe, Value: []byte{7}})
+			require.True(t, u.stored(), "a notification must not end the upload")
+
+			next, handled := u.respond(t, code)
+			require.Nil(t, next)
+			require.True(t, handled, "the final response must reach the application")
+			require.False(t, u.stored(), "the transfer must be gone once a final response ended it")
+
+			// A late 2.31 Continue gets no more blocks.
+			next, _ = u.respond(t, codes.Continue, block1Option(t, SZX16, 0, true))
+			require.Nil(t, next)
+		})
+	}
+}
+
+// A 2.xx response with the Block1 option of a block before the last one comes
+// from a peer that processes the blocks one by one (RFC 7959 section 2.3): the
+// sender sends the next block, as on a 2.31 Continue.
+func TestWriteMessageContinuesOnSuccessWithBlock1(t *testing.T) {
+	u := startWrittenUpload(context.Background(), t, SZX16, 60)
+	next, handled := u.respond(t, codes.Changed, block1Option(t, SZX16, 0, false))
+	require.NotNil(t, next, "the next block must be sent")
+	require.False(t, handled)
+	_, num, more := decodedBlock1(t, next)
+	require.Equal(t, int64(1), num)
+	require.True(t, more)
+	require.True(t, u.stored())
+}
+
+// A 2.31 Continue that asks for smaller blocks is followed by the block after
+// the bytes already sent (RFC 7959 section 2.3): 0/1/128 acknowledged with
+// 0/1/32 is followed by 4/1/32.
+func TestWriteMessageContinuesWithSmallerBlocks(t *testing.T) {
+	u := startWrittenUpload(context.Background(), t, SZX128, 300)
+	szx, num, more := decodedBlock1(t, u.first)
+	require.Equal(t, SZX128, szx)
+	require.Equal(t, int64(0), num)
+	require.True(t, more)
+
+	next, _ := u.respond(t, codes.Continue, block1Option(t, SZX32, 0, true))
+	require.NotNil(t, next)
+	szx, num, more = decodedBlock1(t, next)
+	require.Equal(t, SZX32, szx)
+	require.Equal(t, int64(4), num)
+	require.True(t, more)
+	got, err := next.ReadBody()
+	require.NoError(t, err)
+	want := make([]byte, 32)
+	for i := range want {
+		want[i] = byte(128 + i)
+	}
+	require.Equal(t, want, got)
+
+	next, _ = u.respond(t, codes.Continue, block1Option(t, SZX32, 4, true))
+	require.NotNil(t, next)
+	_, num, _ = decodedBlock1(t, next)
+	require.Equal(t, int64(5), num)
+}
+
+// Once the context of a request written by WriteMessage is done, its transfer
+// is removed, and a later 2.31 Continue gets no more blocks.
+func TestWriteMessageDropsRequestTransferWhenContextIsDone(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	u := startWrittenUpload(ctx, t, SZX16, 60)
+	cancel()
+	require.Eventually(t, func() bool { return !u.stored() }, time.Second, time.Millisecond)
+	next, _ := u.respond(t, codes.Continue, block1Option(t, SZX16, 0, true))
+	require.Nil(t, next)
+}
+
+// A 2.31 Continue that races with a final response ending the upload either
+// gets its block before the transfer goes, or no block.
+func TestWriteMessageFinalResponseRacesWithContinue(t *testing.T) {
+	for range 50 {
+		u := startWrittenUpload(context.Background(), t, SZX16, 60)
+		ack := block1Option(t, SZX16, 0, true)
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			_, _ = u.respond(t, codes.Continue, ack)
+		}()
+		go func() {
+			defer wg.Done()
+			_, _ = u.respond(t, codes.RequestEntityTooLarge)
+		}()
+		wg.Wait()
+		require.False(t, u.stored())
+		next, _ := u.respond(t, codes.Continue, block1Option(t, SZX16, 1, true))
+		require.Nil(t, next)
+	}
 }
 
 // A BERT block 0 that holds the whole body of a request does not announce
 // more blocks (RFC 7959 section 2.2, RFC 8323 section 6), so the receiver
 // handles it at once instead of rejecting a block with M set whose size is not
-// a multiple of 1024. Its final response ends the transfer.
+// a multiple of 1024. No transfer of it is kept.
 func TestWriteMessageSendsWholeBodyInOneBERTBlock(t *testing.T) {
 	const maxMessageSize = 2048
 	for _, viaDo := range []bool{false, true} {
@@ -228,12 +370,47 @@ func TestWriteMessageSendsWholeBodyInOneBERTBlock(t *testing.T) {
 			require.Equal(t, [][]byte{body}, handled)
 			require.Equal(t, codes.Changed, receiverResp.Message().Code())
 
-			// The final response ends the transfer of the written request.
-			resp := receiverResp.Message()
-			resp.SetToken(first.Token())
-			senderResp := responsewriter.New(sender.cc.AcquireMessage(context.Background()), sender.cc)
-			sender.Handle(senderResp, resp, SZXBERT, maxMessageSize, receiverAddr, func(*responsewriter.ResponseWriter[*testClient], *pool.Message) {})
+			// Nothing more is sent, so no transfer keeps the token, whatever
+			// the response, e.g. one with Observe: a request with the same
+			// token, such as the deregistration of an observation, is sent.
 			require.Nil(t, sender.sendingMessagesCache.Load(first.Token().Hash()))
+			_, err = sender.Do(req, SZXBERT, maxMessageSize, receiverAddr, func(*pool.Message) (*pool.Message, error) {
+				return nil, context.Canceled
+			})
+			require.ErrorIs(t, err, context.Canceled)
 		})
 	}
+}
+
+// A request sent with Do continues with smaller blocks as one written by
+// WriteMessage does.
+func TestDoContinuesWithSmallerBlocks(t *testing.T) {
+	sender := New(newTestClient(), time.Minute, func(err error) { t.Log(err) }, nil)
+	req := sender.cc.AcquireMessage(context.Background())
+	defer sender.cc.ReleaseMessage(req)
+	req.SetCode(codes.POST)
+	req.SetToken(message.Token{7, 7})
+	require.NoError(t, req.SetPath("/do"))
+	req.SetBody(bytes.NewReader(make([]byte, 300)))
+	_, err := sender.Do(req, SZX128, uint32(SZX1024.Size()), uploadReceiverAddr, func(first *pool.Message) (*pool.Message, error) {
+		szx, num, _ := decodedBlock1(t, first)
+		require.Equal(t, SZX128, szx)
+		require.Equal(t, int64(0), num)
+		resp := sender.cc.AcquireMessage(context.Background())
+		defer sender.cc.ReleaseMessage(resp)
+		resp.SetCode(codes.Continue)
+		resp.SetToken(first.Token())
+		resp.SetType(message.Acknowledgement)
+		opt := block1Option(t, SZX32, 0, true)
+		resp.AddOptionBytes(opt.ID, opt.Value)
+		w := responsewriter.New(sender.cc.AcquireMessage(context.Background()), sender.cc)
+		orig := w.Message()
+		sender.Handle(w, resp, SZX1024, uint32(SZX1024.Size()), uploadReceiverAddr, func(*responsewriter.ResponseWriter[*testClient], *pool.Message) {})
+		require.NotSame(t, orig, w.Message())
+		szx, num, _ = decodedBlock1(t, w.Message())
+		require.Equal(t, SZX32, szx)
+		require.Equal(t, int64(4), num)
+		return nil, context.Canceled
+	})
+	require.ErrorIs(t, err, context.Canceled)
 }
