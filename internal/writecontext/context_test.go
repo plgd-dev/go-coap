@@ -274,3 +274,53 @@ func TestNewCancelUnregistersCallbacksAndCancelsTimerContext(t *testing.T) {
 		cancel()
 	}
 }
+
+func TestFrameKeepsOnlyCloseAndWriteTimeout(t *testing.T) {
+	t.Run("request cancel", func(t *testing.T) {
+		req, cancelReq := context.WithCancel(context.Background())
+		ctx, cancel := New(req, context.Background(), time.Hour)
+		defer cancel()
+		frame, ok := Frame(ctx)
+		require.True(t, ok)
+		cancelReq()
+		<-ctx.Done()
+		require.NoError(t, Error(frame))
+		deadline, ok := frame.Deadline()
+		require.True(t, ok)
+		requestDeadline, _ := ctx.Deadline()
+		require.Equal(t, requestDeadline, deadline)
+	})
+	t.Run("request deadline", func(t *testing.T) {
+		req, cancelReq := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+		defer cancelReq()
+		ctx, cancel := New(req, context.Background(), 0)
+		defer cancel()
+		frame, _ := Frame(ctx)
+		require.Error(t, Error(ctx))
+		require.NoError(t, Error(frame))
+		_, ok := frame.Deadline()
+		require.False(t, ok)
+	})
+	t.Run("session close", func(t *testing.T) {
+		closeCtx, closeSession := context.WithCancel(context.Background())
+		ctx, cancel := New(context.Background(), closeCtx, 0)
+		defer cancel()
+		frame, _ := Frame(ctx)
+		closeSession()
+		<-frame.Done()
+		require.ErrorIs(t, Error(frame), context.Canceled)
+		require.ErrorIs(t, Error(frame), net.ErrClosed)
+	})
+	t.Run("write timeout", func(t *testing.T) {
+		ctx, cancel := New(context.Background(), context.Background(), time.Nanosecond)
+		defer cancel()
+		frame, _ := Frame(ctx)
+		require.ErrorIs(t, Error(frame), ErrWriteTimeout)
+	})
+	t.Run("other context", func(t *testing.T) {
+		ctx := context.Background()
+		frame, ok := Frame(ctx)
+		require.False(t, ok)
+		require.Equal(t, ctx, frame)
+	})
+}

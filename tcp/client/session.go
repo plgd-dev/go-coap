@@ -287,6 +287,12 @@ func (s *Session) respondUnknownCriticalOptions(req *pool.Message, unknownCritic
 }
 
 func (s *Session) WriteMessage(req *pool.Message) error {
+	return s.writeMessage(req, s.writeTimeout)
+}
+
+// writeMessage writes req bounded by writeTimeout, which, unlike the request
+// context, also bounds a frame whose write has started.
+func (s *Session) writeMessage(req *pool.Message, writeTimeout time.Duration) error {
 	data, err := req.MarshalWithEncoder(coder.DefaultCoder)
 	if err != nil {
 		return &netClient.RequestNotSentError{Err: fmt.Errorf("cannot marshal: %w", err)}
@@ -295,7 +301,7 @@ func (s *Session) WriteMessage(req *pool.Message) error {
 	if sessionCtx := s.ctx.Load(); sessionCtx != nil {
 		closeCtx = *sessionCtx
 	}
-	ctx, cancel := writecontext.New(req.Context(), closeCtx, s.writeTimeout)
+	ctx, cancel := writecontext.New(req.Context(), closeCtx, writeTimeout)
 	defer cancel()
 	err = s.connection.WriteWithContext(ctx, data)
 	if err != nil {

@@ -184,7 +184,10 @@ func (c *Conn) runHandshake(ctx context.Context, done chan struct{}) {
 // been written closes the connection to prevent reuse of an incomplete frame.
 // Writes are synchronous: cancellation interrupts them through the connection
 // write deadline where the transport honors one, and the call waits for the
-// underlying write to finish. A started DTLS server write that fails with a
+// underlying write to finish. A stream write that fails with no bytes written
+// because ctx ended is reported as requestnotsent.Error and keeps the
+// connection. For a context from writecontext.New, the end of the exchange does
+// not interrupt a frame that has started; see writecontext.Frame. A started DTLS server write that fails with a
 // timeout or cancellation also closes the connection; DTLS client connections
 // created with NewDTLSClientConn remain open on cancellation or timeout.
 func (c *Conn) WriteWithContext(ctx context.Context, data []byte) error {
@@ -224,23 +227,66 @@ func (c *Conn) WriteWithContext(ctx context.Context, data []byte) error {
 	return c.writeStreamWithContext(ctx, data)
 }
 
+// writeStreamWithContext writes one frame to a stream. Cancellation of the
+// exchange interrupts the write only until its first byte is on the stream:
+// such a write is reported as not sent and leaves the connection open. Once
+// bytes are written, the frame is completed within the bounds of
+// writecontext.Frame, because a partial frame desynchronizes the stream and
+// RFC 8323 cannot abort a message. A TLS write is not interrupted by the
+// exchange at all, because an interrupted write corrupts the TLS connection.
+// A started write that the server write timeout ends, or a write that fails
+// after a partial frame, closes the connection.
 func (c *Conn) writeStreamWithContext(ctx context.Context, data []byte) error {
-	written := 0
-	started := false
-	err := c.withWriteContext(ctx, func() error {
-		var writeErr error
-		written, started, writeErr = c.writeAll(ctx, data)
-		return writeErr
-	})
-	if err != nil && !started && ctx.Err() != nil {
+	frame, bounded := writecontext.Frame(ctx)
+	_, isTLS := c.connection.(*tls.Conn)
+	writeCtx := ctx
+	if bounded && isTLS {
+		writeCtx = frame
+	}
+	written, started, transportErr, err := c.writeStream(writeCtx, data)
+	if err != nil && bounded && !isTLS {
+		written, transportErr, err = c.completeFrame(frame, data, written, transportErr, err)
+	}
+	if err == nil {
+		return nil
+	}
+	timedOut := bounded && started && errors.Is(writecontext.Error(frame), writecontext.ErrWriteTimeout)
+	if !timedOut && exchangeEndedBeforeSending(ctx, written, started, isTLS) {
 		return &requestnotsent.Error{Err: err}
 	}
-	if err != nil && (written > 0 || c.tlsWriteTimedOut(err, started)) {
+	// The transport error decides, not a context error joined to it.
+	if timedOut || written > 0 || c.tlsWriteTimedOut(transportErr, started) {
 		if closeErr := c.abortStream(); closeErr != nil {
 			return errors.Join(err, fmt.Errorf("cannot close connection after partial write: %w", closeErr))
 		}
 	}
 	return err
+}
+
+// exchangeEndedBeforeSending reports whether ctx ended before any byte of the
+// frame was on the stream. A started TLS write reports 0 bytes even when part
+// of its record was sent.
+func exchangeEndedBeforeSending(ctx context.Context, written int, started, isTLS bool) bool {
+	return written == 0 && (!isTLS || !started) && writecontext.Error(ctx) != nil
+}
+
+// completeFrame writes the rest of a frame whose first bytes are on the stream
+// when only its exchange ended, so the frame bounds still allow writing. Any
+// other failure is returned as is.
+func (c *Conn) completeFrame(frame context.Context, data []byte, written int, transportErr, err error) (int, error, error) {
+	if written == 0 || writecontext.Error(frame) != nil || (!isWriteTimeout(transportErr) && !errors.Is(transportErr, context.Canceled)) {
+		return written, transportErr, err
+	}
+	n, _, transportErr, err := c.writeStream(frame, data[written:])
+	return written + n, transportErr, err
+}
+
+func (c *Conn) writeStream(ctx context.Context, data []byte) (written int, started bool, transportErr, err error) {
+	err = c.withWriteContext(ctx, func() error {
+		written, started, transportErr = c.writeAll(ctx, data)
+		return transportErr
+	})
+	return written, started, transportErr, err
 }
 
 func (c *Conn) abortStream() error {

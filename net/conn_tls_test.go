@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"io"
 	"net"
 	"sync"
 	"testing"
@@ -126,25 +127,39 @@ func TestTLSWriteContextCauses(t *testing.T) {
 			case sessionClose:
 				cancelClose()
 			}
+			if cause == requestCancel || cause == requestDeadline {
+				// The exchange ended after the frame started: the frame completes
+				// and the connection stays open.
+				<-ctx.Done()
+				requireTLSRead(t, tlsServer, "frame")
+				require.NoError(t, <-done)
+				go func() { done <- conn.WriteWithContext(context.Background(), []byte("next")) }()
+				requireTLSRead(t, tlsServer, "next")
+				require.NoError(t, <-done)
+				return
+			}
 			select {
 			case err := <-done:
 				switch cause {
-				case requestDeadline:
-					require.ErrorIs(t, err, context.DeadlineExceeded)
-					require.NotErrorIs(t, err, context.Canceled)
-					require.NotErrorIs(t, err, coapNet.ErrWriteTimeout)
 				case serverTimeout:
 					require.ErrorIs(t, err, context.DeadlineExceeded)
 					require.ErrorIs(t, err, coapNet.ErrWriteTimeout)
-				case requestCancel:
-					require.ErrorIs(t, err, context.Canceled)
 				case sessionClose:
 					require.ErrorIs(t, err, context.Canceled)
 					require.ErrorIs(t, err, net.ErrClosed)
 				}
+				require.ErrorIs(t, conn.WriteWithContext(context.Background(), []byte("next")), coapNet.ErrConnectionIsClosed)
 			case <-time.After(2 * time.Second):
 				t.Fatal("TLS write did not stop")
 			}
 		})
 	}
+}
+
+func requireTLSRead(t *testing.T, conn *tls.Conn, want string) {
+	t.Helper()
+	buf := make([]byte, len(want))
+	_, err := io.ReadFull(conn, buf)
+	require.NoError(t, err)
+	require.Equal(t, want, string(buf))
 }
