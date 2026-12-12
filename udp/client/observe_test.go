@@ -288,7 +288,9 @@ func TestConnBlockwiseNotificationsDuringConfirmableRequest(t *testing.T) {
 			n.SetContentFormat(message.TextPlain)
 			n.SetBody(bytes.NewReader(payload))
 			n.SetObserve(seq)
-			assert.NoError(t, cc.WriteMessage(n))
+			if errW := cc.WriteMessage(n); errW != nil {
+				t.Error(errW)
+			}
 		}
 		path, errP := r.Path()
 		if errP != nil {
@@ -309,7 +311,9 @@ func TestConnBlockwiseNotificationsDuringConfirmableRequest(t *testing.T) {
 			observerToken.Store(&token)
 			notify(1)
 		default:
-			assert.NoError(t, w.SetResponse(codes.Content, message.TextPlain, bytes.NewReader(payload)))
+			if errS := w.SetResponse(codes.Content, message.TextPlain, bytes.NewReader(payload)); errS != nil {
+				t.Error(errS)
+			}
 		}
 	}))
 	defer s.Stop()

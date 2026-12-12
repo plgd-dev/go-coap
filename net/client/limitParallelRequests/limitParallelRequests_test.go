@@ -1013,6 +1013,9 @@ func TestLimitParallelRequestsBeforeWait(t *testing.T) {
 
 			var wg sync.WaitGroup
 			defer wg.Wait()
+			// release before waiting, even if an assertion fails
+			releaseAll := sync.OnceFunc(func() { close(release) })
+			defer releaseAll()
 			req1 := newReq(context.Background(), t)
 			req2 := newReq(context.Background(), t)
 			wg.Add(1)
@@ -1039,7 +1042,7 @@ func TestLimitParallelRequestsBeforeWait(t *testing.T) {
 			_, a = counts()
 			require.Equal(t, 0, a, "afterWait called while the request waits")
 
-			close(release)
+			releaseAll()
 			<-started
 			wg.Wait()
 			b, a = counts()
@@ -1064,6 +1067,9 @@ func TestLimitParallelRequestsBeforeWaitCanceled(t *testing.T) {
 		return func() { after.Add(1) }
 	}))
 	done := make(chan struct{})
+	defer func() { <-done }()
+	releaseAll := sync.OnceFunc(func() { close(release) })
+	defer releaseAll()
 	req := newReq(context.Background(), t)
 	go func() {
 		defer close(done)
@@ -1077,6 +1083,5 @@ func TestLimitParallelRequestsBeforeWaitCanceled(t *testing.T) {
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	require.Equal(t, int32(1), before.Load())
 	require.Equal(t, int32(1), after.Load())
-	close(release)
-	<-done
+	releaseAll()
 }

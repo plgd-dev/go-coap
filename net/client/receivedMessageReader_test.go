@@ -689,8 +689,9 @@ func TestReceivedMessageReaderBoundsHandOffsBeforeWait(t *testing.T) {
 	require.Eventually(t, func() bool {
 		return cc.handled.Load() == numMessages
 	}, time.Second, 10*time.Millisecond)
-	require.Equal(t, 0, cc.waitingHandOffs())
+	// A handler counts as handled before its afterWait runs.
 	cc.reader.StopAndWait()
+	require.Equal(t, 0, cc.waitingHandOffs())
 }
 
 // Closing the client while handlers wait after a hand-off lets them return:
