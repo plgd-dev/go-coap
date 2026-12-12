@@ -156,11 +156,11 @@ func TestUnmarshalMessage(t *testing.T) {
 				Value: []byte{0x16},
 			},
 			{
-				ID:    2049,
+				ID:    message.OCFAcceptContentFormatVersion,
 				Value: []byte{0x08, 0x00},
 			},
 			{
-				ID:    2053,
+				ID:    message.OCFContentFormatVersion,
 				Value: []byte{0x08, 0x00},
 			},
 		},

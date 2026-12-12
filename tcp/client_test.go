@@ -986,7 +986,40 @@ func TestConnRejectUnknownCriticalOptions(t *testing.T) {
 			},
 			optionID: "17",
 		},
+		{
+			name: "OCF content format versions with 3-byte values",
+			options: message.Options{
+				{ID: message.OCFAcceptContentFormatVersion, Value: []byte{0x00, 0x08, 0x00}},
+				{ID: message.OCFContentFormatVersion, Value: []byte{0x00, 0x08, 0x00}},
+			},
+			optionID: "2049,2053",
+		},
 	}
+
+	t.Run("OCF content format versions are recognized", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+
+		setupResp, err := cc.Put(ctx, "/store", message.TextPlain, bytes.NewReader([]byte("atlas-critical-A")))
+		require.NoError(t, err)
+		require.Equal(t, codes.Changed, setupResp.Code())
+
+		// A PUT with both options set to OCF 1.0 (as OCF devices send them) is
+		// not rejected; the plain GET below proves it reached the handler.
+		ocfVersion := []byte{0x08, 0x00}
+		putResp, err := cc.Put(ctx, "/store", message.TextPlain, bytes.NewReader([]byte("atlas-critical-B")),
+			message.Option{ID: message.OCFAcceptContentFormatVersion, Value: ocfVersion},
+			message.Option{ID: message.OCFContentFormatVersion, Value: ocfVersion},
+		)
+		require.NoError(t, err)
+		require.Equal(t, codes.Changed, putResp.Code())
+
+		// The PUT with the options reached the handler and changed the value.
+		getResp, err := cc.Get(ctx, "/store")
+		require.NoError(t, err)
+		require.Equal(t, codes.Content, getResp.Code())
+		require.Equal(t, []byte("atlas-critical-B"), bodyToBytes(t, getResp.Body()))
+	})
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {

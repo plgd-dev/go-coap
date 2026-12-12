@@ -33,6 +33,52 @@ func TestGetUnknownCriticalOptionsIllegalLength(t *testing.T) {
 	require.Equal(t, []message.OptionID{message.IfNoneMatch, message.URIPath}, unknownCriticalOpts)
 }
 
+func TestGetUnknownCriticalOptionsOCFContentFormatVersion(t *testing.T) {
+	// OCF devices send both options with every request: value 0x0800 is OCF 1.0.
+	// OCF Core Specification section 12.2.5 requires exactly 2 bytes.
+	ocfVersion := []byte{0x08, 0x00}
+	ocfIDs := []message.OptionID{message.OCFAcceptContentFormatVersion, message.OCFContentFormatVersion}
+	for _, id := range ocfIDs {
+		for _, tc := range []struct {
+			name  string
+			opts  message.Options
+			wantU []message.OptionID
+		}{
+			{name: "length 0", opts: message.Options{{ID: id, Value: []byte{}}}, wantU: []message.OptionID{id}},
+			{name: "length 1", opts: message.Options{{ID: id, Value: []byte{0x08}}}, wantU: []message.OptionID{id}},
+			{name: "length 2", opts: message.Options{{ID: id, Value: ocfVersion}}},
+			// 0x00 0x08 0x00 is a valid uint (0x0800 with a leading zero), but its
+			// length makes the option unrecognized (RFC 7252 section 5.4.3).
+			{name: "length 3", opts: message.Options{{ID: id, Value: []byte{0x00, 0x08, 0x00}}}, wantU: []message.OptionID{id}},
+			// The option is not repeatable (RFC 7252 section 5.4.5).
+			{name: "repeated", opts: message.Options{{ID: id, Value: ocfVersion}, {ID: id, Value: ocfVersion}}, wantU: []message.OptionID{id}},
+		} {
+			t.Run(id.String()+"/"+tc.name, func(t *testing.T) {
+				got := GetUnknownCriticalOptions(tc.opts)
+				if tc.wantU == nil {
+					require.Empty(t, got)
+					return
+				}
+				require.Equal(t, tc.wantU, got)
+			})
+		}
+	}
+
+	t.Run("both with Uri-Path", func(t *testing.T) {
+		require.Empty(t, GetUnknownCriticalOptions(message.Options{
+			{ID: message.URIPath, Value: []byte("oic")},
+			{ID: message.OCFAcceptContentFormatVersion, Value: ocfVersion},
+			{ID: message.OCFContentFormatVersion, Value: ocfVersion},
+		}))
+	})
+	t.Run("both with length 3", func(t *testing.T) {
+		require.Equal(t, ocfIDs, GetUnknownCriticalOptions(message.Options{
+			{ID: message.OCFAcceptContentFormatVersion, Value: []byte{0x00, 0x08, 0x00}},
+			{ID: message.OCFContentFormatVersion, Value: []byte{0x00, 0x08, 0x00}},
+		}))
+	})
+}
+
 func TestOSCOREIsRejectedUntilProtectionProcessingIsEnabled(t *testing.T) {
 	require.Equal(t,
 		[]message.OptionID{message.OSCORE},

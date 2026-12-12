@@ -570,6 +570,109 @@ func TestServerBoundsUnknownCriticalOptionDiagnostic(t *testing.T) {
 	require.Equal(t, int32(1), newConnCount.Load(), "rejected option must not tear down the peer connection")
 }
 
+func marshalOCFContentFormatVersionRequest(t *testing.T, mid int32, token byte, version []byte) []byte {
+	t.Helper()
+	// An OCF 1.0 device sends both options with every request.
+	req := pool.NewMessage(context.Background())
+	req.SetType(message.NonConfirmable)
+	req.SetCode(codes.POST)
+	req.SetMessageID(mid)
+	req.SetToken([]byte{token})
+	require.NoError(t, req.SetPath("/oic/res"))
+	req.AddOptionBytes(message.OCFAcceptContentFormatVersion, version)
+	req.AddOptionBytes(message.OCFContentFormatVersion, version)
+	request, err := req.MarshalWithEncoder(coder.DefaultCoder)
+	require.NoError(t, err)
+	return request
+}
+
+func TestServerAcceptsOCFContentFormatVersionOptions(t *testing.T) {
+	ld, err := coapNet.NewListenUDP("udp4", "")
+	require.NoError(t, err)
+	defer func() {
+		errC := ld.Close()
+		require.NoError(t, errC)
+	}()
+
+	ocfVersion := []byte{0x08, 0x00}
+	type received struct {
+		token           []byte
+		accept, content []byte
+		acceptErr       error
+		contentErr      error
+	}
+	handled := make(chan received, 2)
+	m := mux.NewRouter()
+	err = m.Handle("/oic/res", mux.HandlerFunc(func(w mux.ResponseWriter, r *mux.Message) {
+		var got received
+		got.token = append([]byte(nil), r.Token()...)
+		got.accept, got.acceptErr = r.Options().GetBytes(message.OCFAcceptContentFormatVersion)
+		got.content, got.contentErr = r.Options().GetBytes(message.OCFContentFormatVersion)
+		got.accept = append([]byte(nil), got.accept...)
+		got.content = append([]byte(nil), got.content...)
+		handled <- got
+		assert.NoError(t, w.SetResponse(codes.Changed, message.TextPlain, nil))
+	}))
+	require.NoError(t, err)
+
+	s := udp.NewServer(options.WithMux(m))
+	t.Cleanup(func() {
+		s.Stop()
+	})
+
+	var wg sync.WaitGroup
+	t.Cleanup(func() {
+		wg.Wait()
+	})
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		assert.NoError(t, s.Serve(ld))
+	}()
+
+	serverAddr, ok := ld.LocalAddr().(*net.UDPAddr)
+	require.True(t, ok)
+	cli, err := net.DialUDP("udp4", nil, serverAddr)
+	require.NoError(t, err)
+	defer func() {
+		errC := cli.Close()
+		require.NoError(t, errC)
+	}()
+
+	// A value of any other length than 2 bytes is still an unrecognized
+	// critical option. go-coap drops such a NON request silently; rejecting
+	// it (RFC 7252 sections 5.4.1 and 4.3) may also mean a Reset, so this test
+	// pins that choice.
+	invalid := marshalOCFContentFormatVersionRequest(t, 0x5554, 2, []byte{0x00, 0x08, 0x00})
+	require.NoError(t, cli.SetDeadline(time.Now().Add(200*time.Millisecond)))
+	_, err = cli.Write(invalid)
+	require.NoError(t, err)
+	_, err = cli.Read(make([]byte, 1500))
+	var netErr net.Error
+	require.ErrorAs(t, err, &netErr, "a NON request with an invalid OCF option must get no response")
+	require.True(t, netErr.Timeout(), "err=%v", err)
+
+	// The same socket is still served and a valid request reaches the handler.
+	request := marshalOCFContentFormatVersionRequest(t, 0x5555, 3, ocfVersion)
+	response := sendAndReadUDPDatagram(t, cli, request)
+	responseMessage := pool.NewMessage(context.Background())
+	_, err = responseMessage.UnmarshalWithDecoder(coder.DefaultCoder, response)
+	require.NoError(t, err)
+	require.Equal(t, codes.Changed, responseMessage.Code())
+	require.Equal(t, []byte{3}, []byte(responseMessage.Token()))
+	select {
+	case got := <-handled:
+		require.Equal(t, []byte{3}, got.token, "the invalid request must not reach the handler")
+		require.NoError(t, got.acceptErr)
+		require.NoError(t, got.contentErr)
+		require.Equal(t, ocfVersion, got.accept)
+		require.Equal(t, ocfVersion, got.content)
+	default:
+		require.Fail(t, "the request did not reach the handler")
+	}
+	require.Empty(t, handled, "the invalid request must not reach the handler")
+}
+
 func TestServerDoesNotRetainConnectionForMalformedFirstPacket(t *testing.T) {
 	ld, err := coapNet.NewListenUDP("udp4", "")
 	require.NoError(t, err)
