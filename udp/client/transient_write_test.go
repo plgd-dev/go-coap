@@ -271,6 +271,9 @@ func TestConfirmableTransientSendErrorIsRetransmitted(t *testing.T) {
 					}, time.Second, time.Millisecond)
 					require.Zero(t, session.writtenCount())
 					require.NoError(t, session.Context().Err())
+					// The error is reported before the first transmission ends;
+					// until then, an expiration check does not retransmit it.
+					waitFirstTransmissionEnded(t, cc, mid)
 
 					cc.CheckExpirations(time.Now().Add(time.Minute))
 					require.Equal(t, 1, session.writtenCount(), "the message must be retransmitted")
@@ -365,6 +368,22 @@ func TestResponseToNonConfirmableRequestIsNotRetransmitted(t *testing.T) {
 			require.Equal(t, tc.written, session.writtenCount(), "a NON response must not be retransmitted")
 		})
 	}
+}
+
+// waitFirstTransmissionEnded waits until the first transmission of the
+// confirmable message mid has ended, so that an expiration check may
+// retransmit it.
+func waitFirstTransmissionEnded(t *testing.T, cc *Conn, mid int32) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		value, ok := cc.midHandlerContainer.Load(mid)
+		if !ok {
+			return false
+		}
+		value.retransmitMu.Lock()
+		defer value.retransmitMu.Unlock()
+		return !value.retransmitting
+	}, time.Second, time.Millisecond)
 }
 
 // confirmableWrite is a way to write a confirmable message: waiting for its
