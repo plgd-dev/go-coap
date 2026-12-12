@@ -24,7 +24,8 @@ func TestClientPeerStopsReadingClosesConnection(t *testing.T) {
 	defer l.Close()
 	var accepted []net.Conn
 	var mu sync.Mutex
-	go func() {
+	var acceptWg sync.WaitGroup
+	acceptWg.Go(func() {
 		for {
 			c, errA := l.Accept()
 			if errA != nil {
@@ -34,8 +35,11 @@ func TestClientPeerStopsReadingClosesConnection(t *testing.T) {
 			accepted = append(accepted, c) // never read
 			mu.Unlock()
 		}
-	}()
+	})
 	defer func() {
+		// The accept loop ends before the sockets it accepted are closed.
+		_ = l.Close()
+		acceptWg.Wait()
 		mu.Lock()
 		defer mu.Unlock()
 		for _, c := range accepted {

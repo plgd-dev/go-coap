@@ -47,6 +47,9 @@ type Server struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 	cfg    *Config
+	// reportCloseError reports a connection close that runs in the
+	// background, unfiltered, as the DTLS server does.
+	reportCloseError func(error)
 }
 
 // A Option sets options such as credentials, codec and keepalive parameters, etc.
@@ -93,6 +96,8 @@ func New(opt ...Option) *Server {
 		ctx:    ctx,
 		cancel: cancel,
 		cfg:    &cfg,
+
+		reportCloseError: errorsFunc,
 	}
 }
 
@@ -140,7 +145,10 @@ func (s *Server) checkAcceptError(err error) bool {
 func (s *Server) serveConnection(connections *connections.Connections, rw net.Conn) {
 	inactivityMonitor := s.cfg.CreateInactivityMonitor()
 	requestMonitor := s.cfg.RequestMonitor
-	cc := s.createConn(coapNet.NewConn(rw), inactivityMonitor, requestMonitor)
+	conn := coapNet.NewConnWithErrors(rw, func(err error) {
+		s.reportCloseError(fmt.Errorf("tcp: %v: %w", rw.RemoteAddr(), err))
+	})
+	cc := s.createConn(conn, inactivityMonitor, requestMonitor)
 	if s.cfg.OnNewConn != nil {
 		s.cfg.OnNewConn(cc)
 	}

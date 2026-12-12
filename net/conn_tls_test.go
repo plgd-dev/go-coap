@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/plgd-dev/go-coap/v3/internal/requestnotsent"
 	"github.com/plgd-dev/go-coap/v3/internal/writecontext"
 	coapNet "github.com/plgd-dev/go-coap/v3/net"
 	"github.com/stretchr/testify/require"
@@ -318,7 +319,7 @@ func TestTLSFrameBoundsEndWriteAfterExchangeEnded(t *testing.T) {
 			defer cancel()
 			done := make(chan error, 1)
 			go func() { done <- conn.WriteWithContext(ctx, []byte("frame")) }()
-			<-observed.started
+			waitTLSWriteStarted(t, observed.started, done)
 			cancelReq()
 			if tt.closeSession {
 				closeSession()
@@ -331,6 +332,19 @@ func TestTLSFrameBoundsEndWriteAfterExchangeEnded(t *testing.T) {
 			}
 			require.ErrorIs(t, conn.WriteWithContext(context.Background(), []byte("next")), coapNet.ErrConnectionIsClosed)
 		})
+	}
+}
+
+// waitTLSWriteStarted waits until a TLS write reaches the transport and fails
+// the test when the write returns before that.
+func waitTLSWriteStarted(t *testing.T, started <-chan struct{}, done <-chan error) {
+	t.Helper()
+	select {
+	case <-started:
+	case err := <-done:
+		t.Fatalf("the TLS write returned before it reached the transport: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the TLS write did not reach the transport")
 	}
 }
 
@@ -384,16 +398,53 @@ func TestTLSRequestEndsBeforeWriteTimeout(t *testing.T) {
 	observed.started = make(chan struct{})
 	conn := coapNet.NewConn(tlsClient)
 	defer conn.Close()
-	req, cancelReq := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	req, cancelReq := context.WithCancel(context.Background())
 	defer cancelReq()
 	ctx, cancel := writecontext.New(req, context.Background(), time.Minute)
 	defer cancel()
 	done := make(chan error, 1)
 	go func() { done <- conn.WriteWithContext(ctx, []byte("frame")) }()
-	<-observed.started
-	<-req.Done()
+	waitTLSWriteStarted(t, observed.started, done)
+	cancelReq()
 	requireTLSRead(t, tlsServer, "frame")
 	require.NoError(t, <-done)
+	go func() { done <- conn.WriteWithContext(context.Background(), []byte("next")) }()
+	requireTLSRead(t, tlsServer, "next")
+	require.NoError(t, <-done)
+	// Let the close of the open connection send its close_notify.
+	go func() { _, _ = io.Copy(io.Discard, tlsServer) }()
+}
+
+// tlsDeadlineHook calls onDeadline when the first write deadline is set, which
+// is after the exchange check of a TLS write and before its first byte.
+type tlsDeadlineHook struct {
+	*tls.Conn
+	once       sync.Once
+	onDeadline func()
+}
+
+func (c *tlsDeadlineHook) SetWriteDeadline(deadline time.Time) error {
+	c.once.Do(c.onDeadline)
+	return c.Conn.SetWriteDeadline(deadline)
+}
+
+// A request that ends after the exchange check of a TLS write and before its
+// first byte ends the write before it starts: the frame is not sent, and the
+// connection stays open.
+func TestTLSRequestEndsBeforeFirstByte(t *testing.T) {
+	tlsClient, tlsServer := newTLSPair(t, noWrap)
+	req, cancelReq := context.WithCancel(context.Background())
+	defer cancelReq()
+	conn := coapNet.NewConn(&tlsDeadlineHook{Conn: tlsClient, onDeadline: cancelReq})
+	defer conn.Close()
+	ctx, cancel := writecontext.New(req, context.Background(), 0)
+	defer cancel()
+
+	err := conn.WriteWithContext(ctx, []byte("frame"))
+	var notSent *requestnotsent.Error
+	require.ErrorAs(t, err, &notSent)
+	require.ErrorIs(t, err, context.Canceled)
+	done := make(chan error, 1)
 	go func() { done <- conn.WriteWithContext(context.Background(), []byte("next")) }()
 	requireTLSRead(t, tlsServer, "next")
 	require.NoError(t, <-done)
