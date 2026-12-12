@@ -57,19 +57,133 @@ type InactivityMonitor interface {
 
 type pendingConfirmableInactivityMonitor struct {
 	InactivityMonitor
+	// clock returns the time against which the window is measured. It must
+	// match time.Now, which stamps midElement.created; tests replace it.
+	clock func() time.Time
+
+	mu sync.Mutex
+	// since is when the deferral window opened; zero when it is closed.
+	since time.Time
+	// length is MAX_TRANSMIT_WAIT when the window opened.
+	length time.Duration
 }
 
 // DeferInactivityWhileConfirmableMessagesPending postpones inactivity checks
-// until all outstanding Confirmable messages have completed.
+// of monitor while Confirmable messages are outstanding, within a bound, as
+// long as the peer sends nothing.
+//
+// The deferral window opens at the first check that sees an outstanding
+// Confirmable message and lasts MAX_TRANSMIT_WAIT (RFC 7252 §4.8.2) of the
+// transmission settings at that check; changing the settings later does not
+// move its end. After it, checks stay deferred only while a Confirmable
+// message registered no later than the end of the window is outstanding, so
+// an exchange started within the window runs its whole retransmission
+// schedule and ends by its own expiration (RFC 7252 §4.2). A message
+// registered after the window does not extend the deferral. A message from
+// the peer (Notify), a check that sees no outstanding Confirmable message or
+// a nonpositive MAX_TRANSMIT_WAIT closes the window.
+//
+// Whatever messages stay outstanding and however the settings change, checks
+// are never deferred for 3 × MAX_TRANSMIT_WAIT or more after the window
+// opened (see deferralCap), so the deferral since the last message from the
+// peer is bounded by that.
+//
+// The window, its cap and the registration of messages are measured on the
+// wall clock (time.Now), whatever time the caller passes to CheckInactivity;
+// the given time is passed on to monitor. A periodic runner whose time lags
+// can delay the expiration of messages, but not beyond the cap.
+//
+// The returned monitor is stateful and belongs to one connection: create one
+// per connection.
 func DeferInactivityWhileConfirmableMessagesPending(monitor InactivityMonitor) InactivityMonitor {
-	return pendingConfirmableInactivityMonitor{InactivityMonitor: monitor}
+	return &pendingConfirmableInactivityMonitor{InactivityMonitor: monitor, clock: time.Now}
 }
 
-func (m pendingConfirmableInactivityMonitor) CheckInactivity(now time.Time, cc *Conn) {
-	if cc.midHandlerContainer.Length() > 0 {
+func (m *pendingConfirmableInactivityMonitor) Notify() {
+	// Record the activity first, so a concurrent check that sees the window
+	// closed also sees the activity.
+	m.InactivityMonitor.Notify()
+	m.closeWindow()
+}
+
+func (m *pendingConfirmableInactivityMonitor) CheckInactivity(now time.Time, cc *Conn) {
+	if m.deferCheck(cc) {
 		return
 	}
 	m.InactivityMonitor.CheckInactivity(now, cc)
+}
+
+func (m *pendingConfirmableInactivityMonitor) closeWindow() {
+	m.mu.Lock()
+	m.since = time.Time{}
+	m.length = 0
+	m.mu.Unlock()
+}
+
+// deferCheck reports whether the inactivity check is deferred.
+func (m *pendingConfirmableInactivityMonitor) deferCheck(cc *Conn) bool {
+	if cc.midHandlerContainer.Length() == 0 {
+		m.closeWindow()
+		return false
+	}
+	maxTransmitWait := cc.transmission.maxTransmitWait()
+	if maxTransmitWait <= 0 {
+		m.closeWindow()
+		return false
+	}
+	now := m.clock()
+	m.mu.Lock()
+	if m.since.IsZero() {
+		m.since = now
+		m.length = maxTransmitWait
+		m.mu.Unlock()
+		return true
+	}
+	since, length := m.since, m.length
+	m.mu.Unlock()
+	elapsed := now.Sub(since)
+	if elapsed < length {
+		return true
+	}
+	if elapsed >= deferralCap(length) {
+		return false
+	}
+	return cc.hasConfirmableRegisteredBy(since.Add(length))
+}
+
+// deferralCap returns how long after the window opened checks may be
+// deferred at most, for a window of length MAX_TRANSMIT_WAIT: 3 × length,
+// saturated. A message registered by the end of the window, at length, waits
+// for its acknowledgements at most MAX_TRANSMIT_WAIT more, as its randomized
+// ACK timeout is at most ACK_TIMEOUT × ACK_RANDOM_FACTOR. Each of its
+// MAX_RETRANSMIT + 1 waits can end up to one expiration check interval plus
+// one write late, as the next wait counts from the end of the write of the
+// retransmission, which can block up to the write timeout. The third length
+// covers that while the check interval plus the write timeout stays under
+// length / (MAX_RETRANSMIT + 1), about 18.6 s with the default settings:
+// with the default 4 s interval and 5 s write timeout, the delay is at most
+// 5 × (4 s + 5 s) = 45 s of the 93 s. The cap also ends the deferral when
+// messages do not expire in time, as when the time given to the expiration
+// checks lags or MAX_RETRANSMIT is raised during an exchange.
+func deferralCap(length time.Duration) time.Duration {
+	if length > math.MaxInt64/3 {
+		return time.Duration(math.MaxInt64)
+	}
+	return 3 * length
+}
+
+// hasConfirmableRegisteredBy reports whether a Confirmable message registered
+// no later than deadline is still outstanding.
+func (cc *Conn) hasConfirmableRegisteredBy(deadline time.Time) bool {
+	found := false
+	cc.midHandlerContainer.Range(func(_ int32, value *midElement) bool {
+		if !value.created.After(deadline) {
+			found = true
+			return false
+		}
+		return true
+	})
+	return found
 }
 
 // ErrMessageReset is returned by WriteMessage when the peer rejects a confirmable
@@ -126,7 +240,10 @@ const (
 )
 
 type midElement struct {
-	handler            HandlerFunc
+	handler HandlerFunc
+	// created is when the message was registered; start, unlike it, moves
+	// with each transmission.
+	created            time.Time
 	start              time.Time
 	deadline           time.Time
 	acknowledgeTimeout time.Duration
@@ -413,6 +530,31 @@ func (t *Transmission) nextAcknowledgeTimeout() time.Duration {
 		return time.Duration(math.MaxInt64)
 	}
 	return time.Duration(randomizedTimeout)
+}
+
+// maxTransmitWait returns MAX_TRANSMIT_WAIT from RFC 7252 section 4.8.2.
+func (t *Transmission) maxTransmitWait() time.Duration {
+	timeout := t.acknowledgeTimeout.Load()
+	if timeout <= 0 {
+		return 0
+	}
+	factor := t.acknowledgeRandomFactor.Load()
+	if factor > 1 && !math.IsInf(factor, 0) {
+		randomizedTimeout := float64(timeout) * factor
+		if randomizedTimeout >= float64(math.MaxInt64) {
+			return time.Duration(math.MaxInt64)
+		}
+		timeout = time.Duration(randomizedTimeout)
+	}
+	maxRetransmit := t.maxRetransmit.Load()
+	if maxRetransmit >= 62 {
+		return time.Duration(math.MaxInt64)
+	}
+	spans := (int64(1) << (maxRetransmit + 1)) - 1
+	if int64(timeout) > math.MaxInt64/spans {
+		return time.Duration(math.MaxInt64)
+	}
+	return time.Duration(int64(timeout) * spans)
 }
 
 type ConnOptions struct {
@@ -1144,9 +1286,11 @@ func (cc *Conn) prepareWriteMessage(req *pool.Message, handler HandlerFunc, wait
 			})
 		}
 		deadline, _ := req.Context().Deadline()
+		created := time.Now()
 		element = &midElement{
 			handler:            handler,
-			start:              time.Now(),
+			created:            created,
+			start:              created,
 			deadline:           deadline,
 			acknowledgeTimeout: cc.transmission.nextAcknowledgeTimeout(),
 			waitForAcknowledge: waitForAcknowledge,
@@ -1231,10 +1375,8 @@ func (cc *Conn) writeMessageAsyncWithCleanup(req *pool.Message, midCleanup func(
 			closeFn()
 		}
 	}()
-	if err := cc.session.WriteMessage(wireReq); err != nil {
-		if wireReq.Type() != message.Confirmable || !cc.leaveToRetransmission(wireReq, err) {
-			return fmt.Errorf(errFmtWriteRequest, err)
-		}
+	if err := cc.writeFirstTransmission(wireReq); err != nil {
+		return err
 	}
 	firstWriteEnded()
 	sent = true
@@ -1257,6 +1399,17 @@ func (cc *Conn) rememberAsyncQNotification(req *pool.Message, midCleanup func())
 		}, nil
 	}
 	return midCleanup, forgetQNotification, nil
+}
+
+// writeFirstTransmission writes the first transmission of req. A failed
+// write of a confirmable message that is left to retransmission (see
+// leaveToRetransmission) counts as sent.
+func (cc *Conn) writeFirstTransmission(req *pool.Message) error {
+	err := cc.session.WriteMessage(req)
+	if err == nil || req.Type() == message.Confirmable && cc.leaveToRetransmission(req, err) {
+		return nil
+	}
+	return fmt.Errorf(errFmtWriteRequest, err)
 }
 
 // joinCleanup returns a function that calls first, if any, and then second.
@@ -1495,6 +1648,7 @@ func (cc *Conn) AsyncPing(receivedPong func()) (func(), error) {
 		cc.ReleaseMessage(retained)
 		return nil, fmt.Errorf("cannot clone ping: %w", err)
 	}
+	created := time.Now()
 	element := &midElement{
 		handler: func(_ *responsewriter.ResponseWriter[*Conn], r *pool.Message) {
 			if r.Type() == message.Reset || r.Type() == message.Acknowledgement {
@@ -1502,7 +1656,8 @@ func (cc *Conn) AsyncPing(receivedPong func()) (func(), error) {
 				cc.runReceivedMessageHandler(receivedPong)
 			}
 		},
-		start:              time.Now(),
+		created:            created,
+		start:              created,
 		deadline:           time.Time{}, // no deadline
 		acknowledgeTimeout: cc.transmission.nextAcknowledgeTimeout(),
 		private: struct {
