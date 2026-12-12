@@ -1378,7 +1378,10 @@ func (cc *Conn) waitForAcknowledge(req *pool.Message, waitForResponseChan chan e
 // deadline, if there is one. This holds for a canceled context too, which
 // has no time of its own, so an exchange whose last ACK timeout passed
 // before the cancellation is reported as not acknowledged rather than
-// canceled (RFC 7641 Section 4.5.2).
+// canceled (RFC 7641 Section 4.5.2). For a cancellation the reference is the
+// time it is observed here, not when it happened: if the last ACK timeout
+// passes between the two (only the waiter's wake-up latency, against ACK
+// timeouts of seconds), the exchange is reported as not acknowledged.
 func (cc *Conn) confirmableNotAcknowledged(req *pool.Message, waitForResponseChan chan error) bool {
 	if req.Type() != message.Confirmable {
 		return false
