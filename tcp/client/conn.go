@@ -1125,13 +1125,9 @@ func (cc *Conn) protectTCPResponseWithFallback(
 	return nil
 }
 
-func (cc *Conn) protectTCPResponseForRequest(
-	response *pool.Message,
-	binding tcpOSCORERequestContext,
-	token string,
-	observeValue uint32,
-	observeErr error,
-) error {
+// protectTCPResponse replaces response with its protected form for the
+// request binding.
+func protectTCPResponse(response *pool.Message, binding tcpOSCORERequestContext) error {
 	outer, err := poolMessageToOSCOREMessage(response)
 	if err != nil {
 		return fmt.Errorf("read response for OSCORE: %w", err)
@@ -1146,6 +1142,19 @@ func (cc *Conn) protectTCPResponseForRequest(
 		return fmt.Errorf("protect OSCORE response: %w", err)
 	}
 	response.SetMessage(protected)
+	return nil
+}
+
+func (cc *Conn) protectTCPResponseForRequest(
+	response *pool.Message,
+	binding tcpOSCORERequestContext,
+	token string,
+	observeValue uint32,
+	observeErr error,
+) error {
+	if err := protectTCPResponse(response, binding); err != nil {
+		return err
+	}
 	cc.oscoreMu.Lock()
 	defer cc.oscoreMu.Unlock()
 	switch {
@@ -1162,6 +1171,25 @@ func (cc *Conn) protectTCPResponseForRequest(
 		delete(cc.oscoreObservations, token)
 	}
 	return nil
+}
+
+// protectBadOptionResponse protects resp, a 4.02 Bad Option reply, when req
+// was an OSCORE-protected request that was unprotected successfully, without
+// changing the observation state of its token. See protectBadOptionResponse in
+// udp/client for the reasons. It reports whether req was protected. On an
+// error, resp is left unchanged and must not be sent.
+func (cc *Conn) protectBadOptionResponse(req, resp *pool.Message) (bool, error) {
+	if cc == nil || cc.oscoreProcessor == nil || req.Context() == nil {
+		return false, nil
+	}
+	binding, ok := req.Context().Value(tcpOSCORERequestContextKey{}).(tcpOSCORERequestContext)
+	if !ok {
+		return false, nil
+	}
+	if err := protectTCPResponse(resp, binding); err != nil {
+		return true, err
+	}
+	return true, nil
 }
 
 func (cc *Conn) blockwiseHandle(w *responsewriter.ResponseWriter[*Conn], r *pool.Message) {

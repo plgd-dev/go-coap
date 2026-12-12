@@ -204,7 +204,7 @@ func (s *Session) decodeMessageFromBuffer(buffer *bytes.Buffer) (*pool.Message, 
 	return req, true, nil
 }
 
-func (s *Session) shouldDropRequest(req *pool.Message) (bool, error) {
+func (s *Session) shouldDropRequest(cc *Conn, req *pool.Message) (bool, error) {
 	if req.Code() < codes.GET || req.Code() >= 32 {
 		return false, nil
 	}
@@ -212,7 +212,7 @@ func (s *Session) shouldDropRequest(req *pool.Message) (bool, error) {
 	if len(unknownCriticalOpts) == 0 {
 		return false, nil
 	}
-	if err := s.respondUnknownCriticalOptions(req, unknownCriticalOpts); err != nil {
+	if err := s.respondUnknownCriticalOptions(cc, req, unknownCriticalOpts); err != nil {
 		return false, err
 	}
 	return true, nil
@@ -228,7 +228,7 @@ func (s *Session) handleReceivedRequest(cc *Conn, req *pool.Message) (bool, erro
 			return true, nil
 		}
 	}
-	drop, err := s.shouldDropRequest(req)
+	drop, err := s.shouldDropRequest(cc, req)
 	if err != nil {
 		return false, err
 	}
@@ -271,14 +271,23 @@ func (s *Session) processBuffer(buffer *bytes.Buffer, cc *Conn) error {
 	return nil
 }
 
-func (s *Session) respondUnknownCriticalOptions(req *pool.Message, unknownCriticalOpts []message.OptionID) error {
+func (s *Session) respondUnknownCriticalOptions(cc *Conn, req *pool.Message, unknownCriticalOpts []message.OptionID) error {
 	resp := s.messagePool.AcquireMessage(req.Context())
 	defer s.messagePool.ReleaseMessage(resp)
 
 	resp.SetCode(codes.BadOption)
 	resp.SetToken(req.Token())
-	resp.SetContentFormat(message.TextPlain)
-	resp.SetBody(bytes.NewReader([]byte(netClient.FormatUnknownCriticalOptionsDiagnostic(unknownCriticalOpts))))
+	protected, err := cc.protectBadOptionResponse(req, resp)
+	if err != nil {
+		// The response to a protected request must not be sent unprotected, so
+		// no reply is sent. Only a write failure closes the connection.
+		s.errors(fmt.Errorf("cannot protect bad option response: %w", err))
+		return nil
+	}
+	if !protected {
+		resp.SetContentFormat(message.TextPlain)
+		resp.SetBody(bytes.NewReader([]byte(netClient.FormatUnknownCriticalOptionsDiagnostic(unknownCriticalOpts))))
+	}
 
 	if err := s.WriteMessage(resp); err != nil {
 		return fmt.Errorf("cannot write bad option response: %w", err)

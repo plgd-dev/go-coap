@@ -3416,13 +3416,32 @@ func (cc *Conn) respondUnknownCriticalOptions(req *pool.Message, unknownCritical
 	resp.SetToken(req.Token())
 	resp.SetType(message.Acknowledgement)
 	resp.SetMessageID(req.MessageID())
-	resp.SetContentFormat(message.TextPlain)
-	resp.SetBody(bytes.NewReader([]byte(client.FormatUnknownCriticalOptionsDiagnostic(unknownCriticalOpts))))
+	protected, err := cc.protectBadOptionResponse(req, resp)
+	if err != nil {
+		// The response to a protected request must not be sent unprotected, so
+		// no reply is sent. The error is only reported: it does not end the
+		// session. The request stays marked as processed, so a retransmission
+		// gets no reply either; processing it again would only fail as a replay.
+		cc.errors(fmt.Errorf("cannot protect bad option response: %w", err))
+		return nil
+	}
+	if !protected {
+		resp.SetContentFormat(message.TextPlain)
+		resp.SetBody(bytes.NewReader([]byte(client.FormatUnknownCriticalOptionsDiagnostic(unknownCriticalOpts))))
+	}
 
 	cc.setControlInformation(req.ControlMessage())
 	cc.upsertReplyControlInformation(resp, req.ControlMessage())
 
-	if err := cc.session.WriteMessage(resp); err != nil {
+	if protected {
+		// The request is marked as processed, so a duplicate is answered from the
+		// response cache. Store keeps a serialized copy, so resp can be released.
+		// Without the cached copy, the reply is still sent once.
+		if cacheErr := cc.addResponseToCache(req.MessageID(), resp); cacheErr != nil {
+			cc.errors(fmt.Errorf("cannot cache bad option response: %w", cacheErr))
+		}
+	}
+	if err = cc.session.WriteMessage(resp); err != nil {
 		return fmt.Errorf(errFmtWriteResponse, err)
 	}
 	return nil
