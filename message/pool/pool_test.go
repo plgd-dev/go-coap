@@ -44,22 +44,35 @@ func TestPoolKeepsAtMostMaxNumMessages(t *testing.T) {
 		require.Same(t, released[i], p.AcquireMessage(context.Background()))
 	}
 	for range 6 {
-		require.NotContains(t, released, p.AcquireMessage(context.Background()))
+		msg := p.AcquireMessage(context.Background())
+		for _, r := range released {
+			require.NotSame(t, r, msg)
+		}
 	}
 }
 
 func TestPoolWithLargeLimitAllocatesLazily(t *testing.T) {
 	// A large limit must not reserve room for that many messages up front.
-	var before, after runtime.MemStats
-	runtime.ReadMemStats(&before)
-	p := pool.New(math.MaxUint32, 0)
-	msg := p.AcquireMessage(context.Background())
-	p.ReleaseMessage(msg)
-	runtime.ReadMemStats(&after)
-	require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(1<<20))
+	// Room for 1<<24 pointers would take 128 MiB, so reserving it fails the
+	// check below before the larger limit could exhaust memory.
+	for _, limit := range []uint32{1 << 24, math.MaxUint32} {
+		ok := t.Run(fmt.Sprint(limit), func(t *testing.T) {
+			var before, after runtime.MemStats
+			runtime.ReadMemStats(&before)
+			p := pool.New(limit, 0)
+			msg := p.AcquireMessage(context.Background())
+			p.ReleaseMessage(msg)
+			runtime.ReadMemStats(&after)
+			require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(1<<20))
 
-	require.Equal(t, 1, pool.LenOf(p))
-	require.Same(t, msg, p.AcquireMessage(context.Background()))
+			require.Equal(t, 1, pool.LenOf(p))
+			require.Same(t, msg, p.AcquireMessage(context.Background()))
+		})
+		if !ok {
+			// Do not try a larger limit that could exhaust memory.
+			return
+		}
+	}
 }
 
 func TestPoolWithoutMessagesDoesNotReuse(t *testing.T) {
