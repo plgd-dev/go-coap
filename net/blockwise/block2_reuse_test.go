@@ -8,6 +8,7 @@ import (
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
+	coapNet "github.com/plgd-dev/go-coap/v3/net"
 	"github.com/plgd-dev/go-coap/v3/net/oscore"
 	"github.com/plgd-dev/go-coap/v3/net/responsewriter"
 	"github.com/plgd-dev/go-coap/v3/pkg/cache"
@@ -30,9 +31,10 @@ type block2ReuseRequest struct {
 }
 
 type block2ReuseResponse struct {
-	code    codes.Code
-	body    []byte
-	observe bool
+	code           codes.Code
+	body           []byte
+	observe        bool
+	controlMessage *coapNet.ControlMessage
 }
 
 func observeValue(v uint32) *uint32 { return &v }
@@ -65,7 +67,10 @@ func (r *block1Receiver) handleBlock2(req block2ReuseRequest, handler func(*resp
 	w := responsewriter.New(respMsg, r.cc)
 	defer func() { r.cc.ReleaseMessage(w.Message()) }()
 	r.bw.Handle(w, msg, SZX1024, 64*1024, r.remote, handler)
-	resp := block2ReuseResponse{code: w.Message().Code(), observe: w.Message().HasOption(message.Observe)}
+	resp := block2ReuseResponse{
+		code: w.Message().Code(), observe: w.Message().HasOption(message.Observe),
+		controlMessage: w.Message().ControlMessage(),
+	}
 	if w.Message().Body() != nil {
 		body, err := w.Message().ReadBody()
 		require.NoError(t, err)
@@ -442,5 +447,30 @@ func TestBlock2WriteMessageContinuationKeepsIdentitiesApart(t *testing.T) {
 	require.True(t, bytes.Equal(bodyB[testBlock1Size:2*testBlock1Size], resp.body), "identity B must get its own response")
 	resp = r.handleBlock2(block2ReuseRequest{code: codes.GET, token: token, path: reusePath, block: blockNum(1), info: clientA}, handler)
 	require.True(t, bytes.Equal(bodyA[testBlock1Size:2*testBlock1Size], resp.body), "identity A must keep its transfer")
+	require.Equal(t, 1, calls)
+}
+
+// The first block answers the request the handler answered, so it keeps the
+// control message the handler set on the response. A later block answers
+// another request and is sent from that request's endpoint by the connection.
+func TestBlock2FirstBlockKeepsHandlerControlMessage(t *testing.T) {
+	r := newBlock1Receiver(t, time.Minute)
+	token := message.Token{0x54}
+	body := bytes.Repeat([]byte{9}, reuseResponseSize)
+	chosen := &coapNet.ControlMessage{IfIndex: 7}
+	calls := 0
+	handler := func(w *responsewriter.ResponseWriter[*testClient], _ *pool.Message) {
+		calls++
+		require.NoError(t, w.SetResponse(codes.Content, message.TextPlain, bytes.NewReader(body)))
+		w.Message().SetControlMessage(chosen)
+	}
+
+	resp := r.handleBlock2(block2ReuseRequest{code: codes.GET, token: token, path: reusePath}, handler)
+	require.True(t, bytes.Equal(body[:testBlock1Size], resp.body), "unexpected block")
+	require.Same(t, chosen, resp.controlMessage)
+
+	resp = r.handleBlock2(block2ReuseRequest{code: codes.GET, token: token, path: reusePath, block: blockNum(1)}, handler)
+	require.True(t, bytes.Equal(body[testBlock1Size:2*testBlock1Size], resp.body), "unexpected block")
+	require.Nil(t, resp.controlMessage)
 	require.Equal(t, 1, calls)
 }

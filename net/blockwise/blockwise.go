@@ -3003,6 +3003,9 @@ func (b *BlockWise[C]) startSendingTransfer(w *responsewriter.ResponseWriter[C],
 	if err != nil {
 		return false, fmt.Errorf("handleSendingMessage: cannot create sending message: %w", err)
 	}
+	// The first block answers the same request as the response, so it keeps a
+	// control message the handler set; later blocks answer other requests.
+	sendingMessage.SetControlMessage(w.Message().ControlMessage())
 	originalSendingMessage := w.Swap(sendingMessage)
 	if isObserveResponse(w.Message()) && match.code != codes.FETCH {
 		b.cc.ReleaseMessage(originalSendingMessage)

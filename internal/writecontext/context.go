@@ -121,3 +121,20 @@ func Error(ctx context.Context) error {
 	}
 	return context.DeadlineExceeded
 }
+
+// ExchangeEnded reports whether err comes only from ctx, the context of the
+// exchange a request was written for, having been canceled or having passed
+// its deadline. A deadline that has passed counts before the context's own
+// timer cancels it, because Error reports it in that window too. A server
+// write timeout also wraps context.DeadlineExceeded but means the transport
+// could not be written, so it never counts.
+func ExchangeEnded(ctx context.Context, err error) bool {
+	if ctx == nil || err == nil || errors.Is(err, ErrWriteTimeout) {
+		return false
+	}
+	if ctx.Err() != nil {
+		return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+	}
+	deadline, ok := ctx.Deadline()
+	return ok && !time.Now().Before(deadline) && errors.Is(err, context.DeadlineExceeded)
+}

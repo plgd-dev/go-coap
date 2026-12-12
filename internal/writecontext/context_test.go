@@ -3,6 +3,7 @@ package writecontext
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -272,5 +273,34 @@ func TestNewCancelUnregistersCallbacksAndCancelsTimerContext(t *testing.T) {
 		require.EqualValues(t, 0, request.active.Load())
 		require.EqualValues(t, 0, closeCtx.active.Load())
 		cancel()
+	}
+}
+
+func TestExchangeEnded(t *testing.T) {
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	expired := expiredDeadlineContext{Context: context.Background(), deadline: time.Now().Add(-time.Second)}
+	live, cancelLive := context.WithTimeout(context.Background(), time.Hour)
+	defer cancelLive()
+	wrap := func(err error) error { return fmt.Errorf("cannot write: %w", err) }
+	for _, tt := range []struct {
+		name string
+		ctx  context.Context
+		err  error
+		want bool
+	}{
+		{name: "canceled", ctx: canceled, err: wrap(context.Canceled), want: true},
+		{name: "canceled with deadline error", ctx: canceled, err: wrap(context.DeadlineExceeded), want: true},
+		{name: "deadline passed before its timer", ctx: expired, err: wrap(context.DeadlineExceeded), want: true},
+		{name: "deadline passed with cancel error", ctx: expired, err: wrap(context.Canceled)},
+		{name: "server write timeout", ctx: canceled, err: wrap(ErrWriteTimeout)},
+		{name: "other error", ctx: canceled, err: errors.New("write failed")},
+		{name: "live exchange", ctx: live, err: wrap(context.DeadlineExceeded)},
+		{name: "no error", ctx: canceled},
+		{name: "nil context", err: context.Canceled},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			require.Equal(t, tt.want, ExchangeEnded(tt.ctx, tt.err))
+		})
 	}
 }
