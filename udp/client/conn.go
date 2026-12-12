@@ -357,14 +357,14 @@ func (m *midElement) IsExpired(now time.Time, maxRetransmit uint32) bool {
 // themselves are compared, so a late expiration check that finds both passed
 // still tells which came first.
 func (m *midElement) notAcknowledged(now time.Time, maxRetransmit uint32) bool {
-	if !m.retransmissionsExhausted(now, maxRetransmit) {
+	m.retransmitMu.Lock()
+	defer m.retransmitMu.Unlock()
+	if !m.retransmissionsExhaustedLocked(now, maxRetransmit) {
 		return false
 	}
 	if m.deadline.IsZero() {
 		return true
 	}
-	m.retransmitMu.Lock()
-	defer m.retransmitMu.Unlock()
 	// With more retransmissions than maxRetransmit, possible only after
 	// maxRetransmit was lowered, the last one already ended the exchange.
 	exhaustedAt := m.start
@@ -382,6 +382,12 @@ func (m *midElement) notAcknowledged(now time.Time, maxRetransmit uint32) bool {
 func (m *midElement) retransmissionsExhausted(now time.Time, maxRetransmit uint32) bool {
 	m.retransmitMu.Lock()
 	defer m.retransmitMu.Unlock()
+	return m.retransmissionsExhaustedLocked(now, maxRetransmit)
+}
+
+// retransmissionsExhaustedLocked is retransmissionsExhausted with
+// retransmitMu held.
+func (m *midElement) retransmissionsExhaustedLocked(now time.Time, maxRetransmit uint32) bool {
 	retransmit := m.retransmit.Load()
 	if retransmit > maxRetransmit {
 		return true
@@ -1355,8 +1361,8 @@ func (cc *Conn) waitForAcknowledge(req *pool.Message, waitForResponseChan chan e
 		default:
 		}
 		if cc.confirmableNotAcknowledged(req, waitForResponseChan) {
-			// The last retransmission timed out before the deadline, but
-			// the expiration pass has not reported it yet.
+			// The last retransmission timed out before the context ended,
+			// but the expiration pass has not reported it yet.
 			return ErrMessageNotAcknowledged
 		}
 		return req.Context().Err()
@@ -1367,7 +1373,12 @@ func (cc *Conn) waitForAcknowledge(req *pool.Message, waitForResponseChan chan e
 
 // confirmableNotAcknowledged reports whether the exchange of req, still
 // registered with waitForResponseChan, got no ACK after its last
-// retransmission before its context deadline (midElement.notAcknowledged).
+// retransmission before its context ended (midElement.notAcknowledged): the
+// last ACK timeout must have passed by now and not after the context
+// deadline, if there is one. This holds for a canceled context too, which
+// has no time of its own, so an exchange whose last ACK timeout passed
+// before the cancellation is reported as not acknowledged rather than
+// canceled (RFC 7641 Section 4.5.2).
 func (cc *Conn) confirmableNotAcknowledged(req *pool.Message, waitForResponseChan chan error) bool {
 	if req.Type() != message.Confirmable {
 		return false

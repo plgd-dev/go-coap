@@ -1073,17 +1073,36 @@ func TestMidElementPeerUnreachableRetransmissionsEndNotAcknowledged(t *testing.T
 // When the context deadline of a CON message ends the wait for its ACK
 // before the expiration pass has reported its last retransmission as timed
 // out, the wait still tells which came first.
+// The expiration pass does not run here (newTestConnWithSession does not start
+// Run), so waitForAcknowledge alone tells a missing ACK from an ended context.
 func TestWaitForAcknowledgeTellsNotAcknowledgedBeforeDeadline(t *testing.T) {
 	for name, tc := range map[string]struct {
-		startBefore time.Duration
-		notAcked    bool
+		startBefore     time.Duration
+		cancel          bool
+		noRetransmit    bool
+		writeInProgress bool
+		notAcked        bool
 	}{
-		"last retransmission timed out first": {startBefore: time.Hour, notAcked: true},
-		"deadline first":                      {},
+		"last retransmission timed out first":        {startBefore: time.Hour, notAcked: true},
+		"deadline first":                             {},
+		"canceled after the last retransmission":     {startBefore: time.Hour, cancel: true, notAcked: true},
+		"canceled before the last ACK timeout":       {cancel: true},
+		"no retransmission timed out first":          {startBefore: time.Hour, noRetransmit: true, notAcked: true},
+		"no retransmission, deadline first":          {noRetransmit: true},
+		"no retransmission, first write in progress": {startBefore: time.Hour, noRetransmit: true, writeInProgress: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			cc, _ := newTestConnWithSession(t)
-			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+			if tc.noRetransmit {
+				cc.transmission.maxRetransmit.Store(0)
+			}
+			var ctx context.Context
+			var cancel context.CancelFunc
+			if tc.cancel {
+				ctx, cancel = context.WithCancel(context.Background())
+			} else {
+				ctx, cancel = context.WithTimeout(context.Background(), 20*time.Millisecond)
+			}
 			defer cancel()
 			req := cc.AcquireMessage(ctx)
 			defer cc.ReleaseMessage(req)
@@ -1095,17 +1114,30 @@ func TestWaitForAcknowledgeTellsNotAcknowledgedBeforeDeadline(t *testing.T) {
 				waitForAcknowledge, nil)
 			require.NoError(t, err)
 			defer closeFn()
-			firstWriteEnded()
+			if !tc.writeInProgress {
+				firstWriteEnded()
+			}
 			element, ok := cc.midHandlerContainer.Load(126)
 			require.True(t, ok)
 			element.retransmitMu.Lock()
 			element.start = time.Now().Add(-tc.startBefore)
 			element.retransmitMu.Unlock()
 			element.retransmit.Store(cc.transmission.maxRetransmit.Load())
+			if tc.cancel {
+				cancel()
+			}
 
 			ackErr := cc.waitForAcknowledge(req, waitForAcknowledge)
-			require.ErrorIs(t, ackErr, context.DeadlineExceeded)
-			require.Equal(t, tc.notAcked, errors.Is(ackErr, ErrMessageNotAcknowledged), "%v", ackErr)
+			switch {
+			case tc.notAcked:
+				require.ErrorIs(t, ackErr, ErrMessageNotAcknowledged)
+				require.ErrorIs(t, ackErr, context.DeadlineExceeded)
+			case tc.cancel:
+				require.ErrorIs(t, ackErr, context.Canceled)
+			default:
+				require.ErrorIs(t, ackErr, context.DeadlineExceeded)
+				require.NotErrorIs(t, ackErr, ErrMessageNotAcknowledged)
+			}
 		})
 	}
 }
