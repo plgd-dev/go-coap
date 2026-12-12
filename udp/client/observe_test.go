@@ -25,6 +25,116 @@ import (
 
 const testObservePath = "/tmp"
 
+func TestDoObserveFetchWithBlock2Response(t *testing.T) {
+	listener, err := coapNet.NewListenUDP("udp", "")
+	require.NoError(t, err)
+	defer listener.Close()
+
+	responseBody := bytes.Repeat([]byte("fetch-observe"), 128)
+	var handlerCalls atomic.Int32
+	server := udp.NewServer(options.WithHandlerFunc(func(w *responsewriter.ResponseWriter[*client.Conn], r *pool.Message) {
+		require.Equal(t, codes.FETCH, r.Code())
+		handlerCalls.Add(1)
+		require.NoError(t, w.SetResponse(codes.Content, message.AppOctets, bytes.NewReader(responseBody)))
+		w.Message().SetObserve(1)
+	}))
+	serverResult := make(chan error, 1)
+	go func() {
+		serverResult <- server.Serve(listener)
+	}()
+	defer func() {
+		server.Stop()
+		require.NoError(t, <-serverResult)
+	}()
+
+	cc, err := udp.Dial(listener.LocalAddr().String())
+	require.NoError(t, err)
+	defer cc.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	req := cc.AcquireMessage(ctx)
+	defer cc.ReleaseMessage(req)
+	req.SetCode(codes.FETCH)
+	req.SetToken(message.Token{0x42})
+	require.NoError(t, req.SetPath(testObservePath))
+	req.SetContentFormat(message.AppOctets)
+	req.SetObserve(0)
+	req.SetBody(bytes.NewReader([]byte("query")))
+
+	type result struct {
+		body []byte
+		err  error
+	}
+	received := make(chan result, 1)
+	_, err = cc.DoObserve(req, func(r *pool.Message) {
+		body, readErr := r.ReadBody()
+		received <- result{body: body, err: readErr}
+	})
+	require.NoError(t, err)
+
+	select {
+	case got := <-received:
+		require.NoError(t, got.err)
+		require.Equal(t, responseBody, got.body)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	require.Equal(t, int32(1), handlerCalls.Load(), "Block2 continuations must use the cached FETCH response")
+}
+
+// The server repeats Observe in every Block2 response; only the first block is a
+// notification (RFC 7959 §2.6), so the client must still reassemble the representation.
+func TestObserveWithObserveOptionInEveryBlock2Response(t *testing.T) {
+	listener, err := coapNet.NewListenUDP("udp", "")
+	require.NoError(t, err)
+	defer listener.Close()
+
+	responseBody := bytes.Repeat([]byte("get-observe"), 128)
+	server := udp.NewServer(options.WithHandlerFunc(func(w *responsewriter.ResponseWriter[*client.Conn], _ *pool.Message) {
+		require.NoError(t, w.SetResponse(codes.Content, message.AppOctets, bytes.NewReader(responseBody)))
+		w.Message().SetObserve(1)
+	}))
+	serverResult := make(chan error, 1)
+	go func() {
+		serverResult <- server.Serve(listener)
+	}()
+	defer func() {
+		server.Stop()
+		require.NoError(t, <-serverResult)
+	}()
+
+	cc, err := udp.Dial(listener.LocalAddr().String())
+	require.NoError(t, err)
+	defer cc.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	type result struct {
+		body []byte
+		err  error
+	}
+	received := make(chan result, 1)
+	obs, err := cc.Observe(ctx, testObservePath, func(r *pool.Message) {
+		body, readErr := r.ReadBody()
+		select {
+		case received <- result{body: body, err: readErr}:
+		default:
+		}
+	})
+	require.NoError(t, err)
+	defer func() {
+		_ = obs.Cancel(ctx)
+	}()
+
+	select {
+	case got := <-received:
+		require.NoError(t, got.err)
+		require.Equal(t, responseBody, got.body)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+}
+
 func TestConnObserve(t *testing.T) {
 	type args struct {
 		path      string
