@@ -388,16 +388,20 @@ func TestEndedDiscoveryStartsNoBlock2Transfer(t *testing.T) {
 }
 
 // block2Response returns a CON 2.05 response carrying block num of a body
-// made of 64-byte blocks, with Block2 SZX=2.
+// made of 64-byte blocks, with Block2 SZX=2 and the same ETag in every block
+// (RFC 7959 section 2.4).
 func block2Response(mid uint16, token message.Token, num byte, more bool, payload []byte) []byte {
 	value := num<<4 | 0x02
 	if more {
 		value |= 0x08
 	}
-	resp := make([]byte, 0, 4+len(token)+4+len(payload))
+	etag := []byte("version1")
+	resp := make([]byte, 0, 4+len(token)+1+len(etag)+4+len(payload))
 	resp = append(resp, 0x40|byte(message.Confirmable)<<4|byte(len(token)), 0x45, byte(mid>>8), byte(mid))
 	resp = append(resp, token...)
-	resp = append(resp, 0xd1, 23-13, value, 0xff)
+	resp = append(resp, byte(message.ETag)<<4|byte(len(etag)))
+	resp = append(resp, etag...)
+	resp = append(resp, 0xd1, byte(message.Block2-message.ETag)-13, value, 0xff)
 	return append(resp, payload...)
 }
 

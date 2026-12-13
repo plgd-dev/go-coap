@@ -650,6 +650,48 @@ Confirmable response receives an Empty RST. Observe peer validation fails
 closed: if the observation has no recorded peer endpoint, a notification from
 an unpaired Block2 response is not accepted.
 
+A response received in Block2 blocks is assembled only from blocks that agree
+on their representation (RFC 7959 §2.4):
+
+- Every block must carry the ETag of block 0, or no ETag when block 0 has
+  none, and the response code of block 0. As for any elective option, an ETag
+  whose length is outside 1 to 8 bytes is ignored (RFC 7252 §5.4.3), and of
+  repeated ETags only the first counts (RFC 7252 §5.4.5).
+- When only the value of the ETag changes, the representation changed. A new
+  block 0 replaces what the transfer held and gives it its options. A later
+  block of a response to GET makes the client ask for block 0 again, without
+  appending that block, at most 3 times per transfer; the transfer then takes
+  the options of the new block 0. A response to another method, FETCH
+  included, is not asked for again: its continuation carries no payload, so it
+  would not repeat the request.
+- Any other mismatch rejects the transfer and drops its partial body. `Do` and
+  `Get` return `blockwise.ErrBlock2ETagMismatch`, which wraps
+  `blockwise.ErrRequestEntityIncomplete` and also covers a changed response
+  code, without waiting for their context; a Confirmable block is answered
+  with a Reset. A rejected notification is reported only through the errors
+  callback of the connection.
+- A message with the OSCORE option (outer block-wise) is checked only for its
+  response code: its ETag is protected inside it (RFC 8613 §4.1), and OSCORE
+  verifies the reassembled message.
+
+By default, a 2.05 (Content) response whose blocks consistently carry no ETag
+is assembled, so peers that do not send the ETag, which RFC 7959 recommends but
+does not require, can still be read in blocks. Without an ETag, blocks of
+different representations cannot be told apart: if the representation changes
+during such a transfer, the assembled body may combine parts of both.
+`options.WithBlockwiseRequireBlock2ETag(true)` closes that case by requiring an
+ETag in every block of a 2.05 response but the last; such a response from a
+peer that sends no ETag is then rejected. Q-Block2 always requires an ETag and
+Size2 in every payload (RFC 9177 §4.4; see `qblock.Q2RepresentationIdentity`).
+
+go-coap always sends the ETag: an outgoing 2.05 response sent in more than one
+block, unless it carries the OSCORE option, keeps the first valid ETag the
+application set, and otherwise gets `message.GetETag` of its body, which
+hashes the body with SHA-256 each time a transfer starts. It does not tell
+apart representations with the same body in different Content-Formats; an
+application that serves those, or that can identify a representation more
+cheaply, sets the ETag itself.
+
 An Observe callback runs for one notification at a time, in the order the
 notifications were accepted. It may send requests on the same connection and
 wait for their responses. A notification that arrives meanwhile is delivered

@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/dsnet/golib/memfile"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
@@ -342,4 +343,190 @@ func TestCachedOutgoingBlock2ResponseDoesNotMatchIncomingResponse(t *testing.T) 
 		func(*responsewriter.ResponseWriter[*testClient], *pool.Message) { nextCalled = true })
 	require.True(t, nextCalled, "unpaired confirmable responses proceed to the caller for rejection")
 	require.False(t, matched, "a cached outgoing response is not a tracked request")
+}
+
+// With SetRequireBlock2ETag, a 2.05 response sent in blocks without an ETag
+// is rejected at its first block, and Do returns the rejection.
+func TestBlock2MultiBlockResponseWithoutETagIsRejected(t *testing.T) {
+	cc := newTestClient()
+	var reported []error
+	bw := New(cc, time.Minute, func(err error) { reported = append(reported, err) }, nil)
+	bw.SetRequireBlock2ETag(true)
+	remote := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5683}
+	request := cc.AcquireMessage(context.Background())
+	defer cc.ReleaseMessage(request)
+	request.SetCode(codes.GET)
+	request.SetToken(message.Token("missing-etag"))
+	require.NoError(t, request.SetPath("/resource"))
+
+	errNoResponse := errors.New("no response")
+	answered := true
+	received, err := bw.Do(request, SZX16, 1152, remote, func(req *pool.Message) (*pool.Message, error) {
+		response := cc.AcquireMessage(context.Background())
+		defer cc.ReleaseMessage(response)
+		response.SetCode(codes.Content)
+		response.SetType(message.Confirmable)
+		response.SetToken(request.Token())
+		response.SetBody(bytes.NewReader(bytes.Repeat([]byte("a"), int(SZX16.Size()))))
+		block, err := EncodeBlockOption(SZX16, 0, true)
+		require.NoError(t, err)
+		response.SetOptionUint32(message.Block2, block)
+
+		writer := responsewriter.New(cc.AcquireMessage(context.Background()), cc)
+		defer cc.ReleaseMessage(writer.Message())
+		bw.HandleWithResult(writer, response, SZX16, 1152, remote,
+			func(*responsewriter.ResponseWriter[*testClient], *pool.Message) {
+				t.Fatal("an incomplete response must not be delivered")
+			})
+		answered = writer.Message().IsModified()
+		// A client waits for the response or for ResponseFailed.
+		select {
+		case errF := <-ResponseFailed(req.Context()):
+			return nil, errF
+		default:
+			return nil, errNoResponse
+		}
+	})
+	require.ErrorIs(t, err, ErrBlock2ETagMismatch, "the wait of Do ends with the rejection")
+	require.Equal(t, context.Background(), request.Context(), "Do leaves the context of the request as it was")
+	require.Nil(t, received)
+	require.False(t, answered, "a rejected response is not answered with a request-side error")
+	require.ErrorIs(t, errors.Join(reported...), ErrRequestEntityIncomplete)
+	require.Zero(t, bw.receivingMessagesCache.Length(), "rejected response must not retain partial body")
+}
+
+func TestCheckBlock2Representation(t *testing.T) {
+	v1, v2 := []byte("version1"), []byte("version2")
+	const (
+		accept = iota
+		restart
+		replace
+		reject
+	)
+	tests := []struct {
+		name         string
+		code         codes.Code
+		cachedCode   codes.Code
+		cachedETag   []byte
+		responseETag []byte
+		more         bool
+		num          int64
+		method       codes.Code
+		restarts     int
+		oscore       bool
+		repeatETag   bool
+		strict       bool
+		observe      *uint32
+		want         int
+	}{
+		{name: "same ETag", code: codes.Content, cachedETag: v1, responseETag: v1, num: 1},
+		{name: "changed ETag in GET restarts", code: codes.Content, cachedETag: v1, responseETag: v2, num: 1, want: restart},
+		{name: "changed ETag at block 0 replaces", code: codes.Content, cachedETag: v1, responseETag: v2, more: true, method: codes.POST, want: replace},
+		{name: "changed ETag at block 0 replaces after restarts", code: codes.Content, cachedETag: v1, responseETag: v2, more: true, restarts: maxBlock2RepresentationRestarts, want: replace},
+		{name: "block 0 with Observe keeps its Observe", code: codes.Content, cachedETag: v1, responseETag: v2, more: true, observe: new(uint32(9)), want: replace},
+		{name: "changed ETag in POST", code: codes.Content, cachedETag: v1, responseETag: v2, num: 1, method: codes.POST, want: reject},
+		{name: "changed ETag in FETCH", code: codes.Content, cachedETag: v1, responseETag: v2, num: 1, method: codes.FETCH, want: reject},
+		{name: "changed ETag after restarts", code: codes.Content, cachedETag: v1, responseETag: v2, num: 1, restarts: maxBlock2RepresentationRestarts, want: reject},
+		{name: "missing ETag", code: codes.Content, cachedETag: v1, num: 1, want: reject},
+		{name: "missing ETag on non-final block", code: codes.Content, cachedETag: v1, more: true, num: 1, want: reject},
+		{name: "no ETag in 2.05 transfer", code: codes.Content, more: true, num: 1},
+		{name: "no ETag in final block of 2.05 transfer", code: codes.Content, num: 1},
+		{name: "no ETag in 2.05 transfer, strict", code: codes.Content, more: true, strict: true, want: reject},
+		{name: "no ETag in final block of 2.05 transfer, strict", code: codes.Content, num: 1, strict: true},
+		{name: "no ETag in 2.04 transfer, strict", code: codes.Changed, more: true, strict: true},
+		{name: "added ETag in 2.05 transfer", code: codes.Content, responseETag: v1, num: 1, want: reject},
+		{name: "repeated ETag uses the first", code: codes.Content, cachedETag: v1, responseETag: v1, num: 1, repeatETag: true},
+		{name: "ETag longer than 8 bytes is absent", code: codes.Content, cachedETag: v1, responseETag: []byte("123456789"), num: 1, want: reject},
+		{name: "ETag longer than 8 bytes in both is absent", code: codes.Content, cachedETag: []byte("123456789"), responseETag: []byte("987654321"), num: 1},
+		{name: "code changed", code: codes.Content, cachedCode: codes.Changed, cachedETag: v1, responseETag: v1, num: 1, want: reject},
+		{name: "no ETag in OSCORE outer transfer", code: codes.Content, more: true, num: 1, oscore: true},
+		{name: "code changed in OSCORE outer transfer", code: codes.Content, cachedCode: codes.Changed, num: 1, oscore: true, want: reject},
+		{name: "no ETag in 2.04 transfer", code: codes.Changed, more: true},
+		{name: "no ETag in 4.00 transfer", code: codes.BadRequest, more: true},
+		{name: "added ETag in 2.04 transfer", code: codes.Changed, responseETag: v1, want: reject},
+		{name: "changed ETag in 2.04 transfer", code: codes.Changed, cachedETag: v1, responseETag: v2, more: true, num: 1, method: codes.POST, want: reject},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			bw := New(newTestClient(), time.Minute, func(error) {}, nil)
+			bw.SetRequireBlock2ETag(test.strict)
+			response := pool.NewMessage(context.Background())
+			response.SetCode(test.code)
+			if len(test.responseETag) > 0 {
+				response.SetOptionBytes(message.ETag, test.responseETag)
+			}
+			if test.repeatETag {
+				response.AddOptionBytes(message.ETag, v2)
+			}
+			if test.observe != nil {
+				response.SetObserve(*test.observe)
+			}
+			response.SetContentFormat(message.AppJSON)
+			cached := pool.NewMessage(context.Background())
+			cached.SetCode(test.code)
+			if test.cachedCode != 0 {
+				cached.SetCode(test.cachedCode)
+			}
+			if len(test.cachedETag) > 0 {
+				cached.SetOptionBytes(message.ETag, test.cachedETag)
+			}
+			if test.oscore {
+				response.SetOptionBytes(message.OSCORE, []byte{1})
+				cached.SetOptionBytes(message.OSCORE, []byte{1})
+			}
+			cached.SetObserve(7)
+			cached.SetBody(memfile.New([]byte("old")))
+			mg := &messageGuard{Message: cached, representationRestarts: test.restarts}
+			request := pool.NewMessage(context.Background())
+			method := test.method
+			if method == 0 {
+				method = codes.GET
+			}
+			request.SetCode(method)
+
+			err := bw.checkBlock2Representation(response, mg, receivedBlock{num: test.num, more: test.more}, request)
+			switch test.want {
+			case reject:
+				require.ErrorIs(t, err, ErrBlock2ETagMismatch)
+				require.ErrorIs(t, err, ErrRequestEntityIncomplete)
+				require.Equal(t, test.restarts, mg.representationRestarts)
+			case restart:
+				require.NoError(t, err)
+				require.Equal(t, test.restarts+1, mg.representationRestarts)
+				size, errS := cached.BodySize()
+				require.NoError(t, errS)
+				require.Zero(t, size, "the blocks of the old representation are dropped")
+				etag, errE := cached.GetOptionBytes(message.ETag)
+				require.NoError(t, errE)
+				require.Equal(t, test.responseETag, etag)
+				observe, errO := cached.Observe()
+				require.NoError(t, errO)
+				require.Equal(t, uint32(7), observe, "a notification keeps its Observe option")
+				require.True(t, mg.awaitingBlock0)
+				require.False(t, cached.HasOption(message.ContentFormat), "the options come from the new block 0")
+			case replace:
+				require.NoError(t, err)
+				require.Equal(t, test.restarts, mg.representationRestarts, "a block 0 replacement is not a restart")
+				size, errS := cached.BodySize()
+				require.NoError(t, errS)
+				require.Zero(t, size, "the blocks of the old representation are dropped")
+				etag, errE := cached.GetOptionBytes(message.ETag)
+				require.NoError(t, errE)
+				require.Equal(t, test.responseETag, etag)
+				format, errF := cached.ContentFormat()
+				require.NoError(t, errF)
+				require.Equal(t, message.AppJSON, format, "the transfer takes the options of block 0")
+				observe, errO := cached.Observe()
+				require.NoError(t, errO)
+				want := uint32(7)
+				if test.observe != nil {
+					want = *test.observe
+				}
+				require.Equal(t, want, observe)
+			default:
+				require.NoError(t, err)
+				require.Zero(t, mg.representationRestarts)
+			}
+		})
+	}
 }

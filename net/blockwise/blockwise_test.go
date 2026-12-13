@@ -54,9 +54,17 @@ func fromPoolMessage(m *pool.Message) *testmessage {
 	if len(opts) == 0 {
 		opts = nil
 	}
+	ctx := m.Context()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if failure, ok := ctx.Value(responseFailureKey{}).(*responseFailure); ok {
+		// The context Do gives the request while it waits for the response.
+		ctx = failure.parent
+	}
 	return &testmessage{
 		code:     m.Code(),
-		ctx:      m.Context(),
+		ctx:      ctx,
 		token:    m.Token(),
 		options:  opts,
 		payload:  m.Body(),
@@ -137,6 +145,11 @@ func makeDo[C Client](t *testing.T, sender, receiver *BlockWise[C], senderMaxSZX
 func TestBlockWiseDo(t *testing.T) {
 	sender := New(newTestClient(), time.Second*3600, func(err error) { t.Log(err) }, nil)
 	receiver := New(newTestClient(), time.Second*3600, func(err error) { t.Log(err) }, nil)
+	getETag := func(size int) []byte {
+		etag, err := message.GetETag(bytes.NewReader(make([]byte, size)))
+		require.NoError(t, err)
+		return etag
+	}
 	type args struct {
 		r              *testmessage
 		szx            SZX
@@ -329,6 +342,7 @@ func TestBlockWiseDo(t *testing.T) {
 			want: &testmessage{
 				ctx:     context.Background(),
 				token:   []byte{2},
+				options: message.Options{{ID: message.ETag, Value: getETag(399)}},
 				code:    codes.Content,
 				payload: memfile.New(make([]byte, 399)),
 			},

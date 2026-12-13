@@ -75,6 +75,16 @@ type staleGuardTransfer struct {
 	delivered [][]byte
 	// unpaired counts the responses that answer no request.
 	unpaired int
+	// etag gives the ETag of Block2 block num, none when empty; nil gives
+	// every block the same one.
+	etag func(num int64) []byte
+	// requestCode is the method of the request a Block2 response answers,
+	// GET when not set.
+	requestCode codes.Code
+	// decorate, when set, changes block num before it is handled.
+	decorate func(num int64, msg *pool.Message)
+	// deliveredOptions holds the options of each delivered message.
+	deliveredOptions []message.Options
 }
 
 func newStaleGuardTransfer(t *testing.T, code codes.Code, blockType message.OptionID) *staleGuardTransfer {
@@ -88,6 +98,9 @@ func newStaleGuardTransfer(t *testing.T, code codes.Code, blockType message.Opti
 		}
 		req := s.cc.AcquireMessage(s.requestCtx)
 		req.SetCode(codes.GET)
+		if s.requestCode != 0 {
+			req.SetCode(s.requestCode)
+		}
 		req.SetToken(s.token)
 		return req, true
 	})
@@ -114,6 +127,16 @@ func (s *staleGuardTransfer) handle(ctx context.Context, num int64, more bool, b
 		t.Errorf("cannot encode block option: %v", err)
 	}
 	msg.SetOptionUint32(s.blockType, value)
+	if s.blockType == message.Block2 {
+		// A 2.05 response sent in blocks carries an ETag (RFC 7959 section 2.4).
+		etag := []byte("version1")
+		if s.etag != nil {
+			etag = s.etag(num)
+		}
+		if len(etag) > 0 {
+			msg.SetOptionBytes(message.ETag, etag)
+		}
+	}
 	if size != 0 {
 		sizeOption := message.Size1
 		if s.blockType == message.Block2 {
@@ -122,6 +145,9 @@ func (s *staleGuardTransfer) handle(ctx context.Context, num int64, more bool, b
 		msg.SetOptionUint32(sizeOption, size)
 	}
 	msg.SetBody(body)
+	if s.decorate != nil {
+		s.decorate(num, msg)
+	}
 	w := responsewriter.New(s.cc.AcquireMessage(t.Context()), s.cc)
 	defer func() { s.cc.ReleaseMessage(w.Message()) }()
 	s.bw.HandleWithResultAndUnpairedResponse(w, msg, SZX16, 1024, nil, func(_ *responsewriter.ResponseWriter[*testClient], r *pool.Message) {
@@ -130,6 +156,11 @@ func (s *staleGuardTransfer) handle(ctx context.Context, num int64, more bool, b
 			t.Errorf("cannot read reassembled body: %v", errR)
 		}
 		s.delivered = append(s.delivered, got)
+		options, errO := r.Options().Clone()
+		if errO != nil {
+			t.Errorf("cannot clone options: %v", errO)
+		}
+		s.deliveredOptions = append(s.deliveredOptions, options)
 		// The owner of the reassembled message releases it once it is done
 		// with it, as the caller of Do does with a response.
 		s.cc.ReleaseMessage(r)
