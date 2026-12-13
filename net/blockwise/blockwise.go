@@ -4710,7 +4710,8 @@ func isFetchObservationResponse(sending *sendingMessage) bool {
 
 // observeContinuation identifies the notification that a continuation request
 // fetches the rest of: the token of its observation and the Observe value of
-// its first block.
+// its first block. It is immutable once created, so it is shared without a
+// lock by the entry of the continuation and the blocks of its transfer.
 type observeContinuation struct {
 	token   message.Token
 	observe uint32
@@ -5424,6 +5425,12 @@ type receivedBlock struct {
 	// continuation, when set, is the notification whose rest this Block2
 	// transfer fetches; the completed representation is delivered as it.
 	continuation *observeContinuation
+	// onlyInTransfer is set for a later Block2 block with Observe on the
+	// observation token that classifyObserveBlock let through because a
+	// transfer started without Observe was there: it may only continue that
+	// transfer. Found without one, it is dropped, as it would have been
+	// had it come once the transfer had ended.
+	onlyInTransfer bool
 }
 
 // transferKeys identify a received transfer: exchange is the cache key, matching
@@ -5461,6 +5468,9 @@ func (b *BlockWise[C]) processReceivedMessage(
 	block, err := r.GetOptionUint32(options.block)
 	if err != nil {
 		if errors.Is(err, message.ErrOptionNotFound) {
+			if options.block == message.Block2 && b.handleContinuationReplyWithoutBlock2(w, r, next, keys.exchange, remoteAddr) {
+				return true, nil
+			}
 			next(w, r)
 			return false, nil
 		}
@@ -5477,6 +5487,47 @@ func (b *BlockWise[C]) processReceivedMessage(
 		szx:      szx, reqSzx: szx, maxSzx: maxSzx, num: num, more: more,
 		beforeComplete: options.beforeComplete,
 	})
+}
+
+// handleContinuationReplyWithoutBlock2 handles r, a response without Block2,
+// when it answers the continuation of a notification (RFC 7959 section 2.6),
+// as when the server answers it with an error or answers a restarted one in a
+// single message. The continuation ends with it. A success response is the
+// representation, delivered as the notification; any other response is
+// dropped: it answers the continuation, not the observation, and delivered
+// with the observation token but without Observe it would end the observation
+// (RFC 7641 section 3.2). It reports whether r answered a continuation.
+func (b *BlockWise[C]) handleContinuationReplyWithoutBlock2(
+	w *responsewriter.ResponseWriter[C], r *pool.Message, next func(w *responsewriter.ResponseWriter[C], r *pool.Message),
+	exchangeKey blockwiseKey, remoteAddr net.Addr,
+) bool {
+	if !codes.IsResponseClassCode(r.Code()) {
+		return false
+	}
+	element := b.sendingMessagesCache.Load(exchangeKey)
+	if element == nil {
+		return false
+	}
+	sending := element.Data()
+	sending.mutex.Lock()
+	continuation := sending.continuationOf
+	matches := continuation != nil && sending.Message != nil && sending.trackedRequest &&
+		(sending.peerEndpoint == "" || remoteAddr != nil && sending.peerEndpoint == remoteAddr.String())
+	sending.mutex.Unlock()
+	if !matches {
+		return false
+	}
+	b.deleteSendingMessageIfCurrent(exchangeKey, element)
+	if r.Code() >= codes.Created && r.Code() < codes.BadRequest {
+		r.SetToken(continuation.token)
+		r.SetObserve(continuation.observe)
+		next(w, r)
+		return true
+	}
+	if b.debug != nil {
+		b.debugf("blockwise: drop reply code=%v to continuation token=%x of observation token=%x", r.Code(), r.Token(), continuation.token)
+	}
+	return true
 }
 
 func blockProtectionIdentityFor(r *pool.Message) blockProtectionIdentity {
@@ -5607,7 +5658,13 @@ func (b *BlockWise[C]) classifyObserveBlock(r *pool.Message, block *receivedBloc
 	if block.num == 0 {
 		return true, false
 	}
-	if !isObserveRegistration(sentRequest) || cachedReceivedMessageGuardByToken(b, block.exchangeKey) != nil {
+	if !isObserveRegistration(sentRequest) {
+		return false, false
+	}
+	if cachedReceivedMessageGuardByToken(b, block.exchangeKey) != nil {
+		// The transfer may end before the block gets to it; then
+		// handleUncachedReceivedBlock drops the block, as below.
+		block.onlyInTransfer = true
 		return false, false
 	}
 	// A notification carries only the first block (RFC 7959 §2.6), and the
@@ -5732,6 +5789,15 @@ func (b *BlockWise[C]) handleUncachedReceivedBlock(
 	w *responsewriter.ResponseWriter[C], r *pool.Message, next func(*responsewriter.ResponseWriter[C], *pool.Message),
 	block receivedBlock, sentRequest *pool.Message,
 ) (bool, error) {
+	if block.onlyInTransfer {
+		// The transfer it continued ended after classifyObserveBlock found
+		// it, also while the block waited for it: never fetch the rest with
+		// the observation token (RFC 7252 section 5.3.1).
+		if b.debug != nil {
+			b.debugf("blockwise: drop Observe block num=%d on observation token=%x: its transfer ended", block.num, block.token)
+		}
+		return true, nil
+	}
 	if block.blockType == message.Block1 && block.num == 0 {
 		// Refuse a first block that is too large (RFC 7959 section 2.9.3), by
 		// its payload or its Size1, or not a full block though more follow

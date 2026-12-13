@@ -161,18 +161,18 @@ func TestObserveWithObserveOptionInEveryBlock2Response(t *testing.T) {
 				body  []byte
 				err   error
 			}
-			received := make(chan result, 1)
+			// Every notification is kept, so an extra one, as a later block
+			// taken for a notification, is seen.
+			received := make(chan result, 16)
 			obs, err := cc.DoObserve(req, func(r *pool.Message) {
 				body, readErr := r.ReadBody()
 				select {
 				case received <- result{token: r.Token(), body: body, err: readErr}:
 				default:
+					t.Error("too many notifications")
 				}
 			})
 			require.NoError(t, err)
-			defer func() {
-				_ = obs.Cancel(ctx)
-			}()
 
 			select {
 			case got := <-received:
@@ -183,6 +183,10 @@ func TestObserveWithObserveOptionInEveryBlock2Response(t *testing.T) {
 				t.Fatal(ctx.Err())
 			}
 			require.Equal(t, int32(1), registrations.Load())
+			// The server sends no other notification, so no other block may
+			// have been delivered as one.
+			require.NoError(t, obs.Cancel(ctx))
+			require.Empty(t, received, "the server sent one notification")
 		})
 	}
 }
