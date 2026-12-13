@@ -48,11 +48,11 @@ type qNotificationRecord struct {
 	expires time.Time
 	seq     uint64
 	// observation is the registration the notification was sent for (see
-	// blockwise.QBlockObservationOf), or nil if the engine did not tell. A
-	// Reset to the notification cancels only that registration, so that a
-	// payload of an earlier registration recorded after a newer one with the
-	// same token arrived cannot end the newer one.
-	observation any
+	// blockwise.QBlockObservationOf), or the zero value if the engine did not
+	// tell. A Reset to the notification cancels only that registration, so
+	// that a payload of an earlier registration recorded after a newer one
+	// with the same token arrived cannot end the newer one.
+	observation blockwise.QBlockObservation
 }
 
 type qNotificationTokenState struct {
@@ -120,6 +120,20 @@ func (r *qNotificationRecords) removeToken(token message.Token) {
 	}
 	for mid, record := range r.byMID {
 		if string(record.token) == string(token) {
+			r.remove(mid)
+		}
+	}
+}
+
+// removeObservation removes the records of the notifications sent on token
+// for the registration observation. The records of another registration with
+// the same token are kept.
+func (r *qNotificationRecords) removeObservation(token message.Token, observation blockwise.QBlockObservation) {
+	if _, ok := r.byToken[string(token)]; !ok {
+		return
+	}
+	for mid, record := range r.byMID {
+		if string(record.token) == string(token) && record.observation == observation {
 			r.remove(mid)
 		}
 	}
@@ -337,8 +351,25 @@ func (cc *Conn) handleQNotificationAcknowledgement(msg *pool.Message) {
 	cc.qRoutesMu.Unlock()
 	if exists && (record.confirmable || record.expires.After(time.Now())) && msg.Type() == message.Reset && cc.blockWise != nil &&
 		cc.cancelQNotificationObservation(record) {
-		cc.forgetQNotificationToken(record.token)
+		cc.forgetQNotificationsOf(record)
 	}
+}
+
+// forgetQNotificationsOf forgets the records of the notifications of the
+// observation that record was sent for, once it is canceled. A record that
+// knows its registration forgets only the records of that registration: a
+// newer registration with the same token (RFC 7641 section 4.1) may have
+// recorded a notification since the cancellation, and a Reset to it must
+// still end the newer registration (RFC 7641 section 4.5). A record that does
+// not know its registration forgets the records of its token.
+func (cc *Conn) forgetQNotificationsOf(record qNotificationRecord) {
+	if record.observation.IsZero() {
+		cc.forgetQNotificationToken(record.token)
+		return
+	}
+	cc.qRoutesMu.Lock()
+	defer cc.qRoutesMu.Unlock()
+	cc.qNotifications.removeObservation(record.token, record.observation)
 }
 
 // cancelQNotificationObservation cancels the observation that the
@@ -349,7 +380,7 @@ func (cc *Conn) handleQNotificationAcknowledgement(msg *pool.Message) {
 // alone. A record that does not know its registration cancels the
 // observation of its token.
 func (cc *Conn) cancelQNotificationObservation(record qNotificationRecord) bool {
-	if record.observation != nil {
+	if !record.observation.IsZero() {
 		return cc.blockWise.CancelQBlockObservationOf(record.observation)
 	}
 	cc.blockWise.CancelQBlockObservation(record.token, cc.RemoteAddr())

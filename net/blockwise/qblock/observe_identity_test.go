@@ -32,16 +32,19 @@ func TestQBlockCancelObservationOfOnlyCurrent(t *testing.T) {
 	newer := b.qObservations[key]
 	require.NotSame(t, earlier, newer)
 
-	require.Nil(t, ObservationOf(nil)) //nolint:staticcheck // a message may have no context
-	require.Nil(t, ObservationOf(context.Background()))
-	require.Same(t, earlier, ObservationOf(withQObservation(nil, earlier))) //nolint:staticcheck // as above
+	require.True(t, ObservationOf(nil).IsZero()) //nolint:staticcheck // a message may have no context
+	require.True(t, ObservationOf(context.Background()).IsZero())
 	require.Equal(t, context.Background(), withQObservation(context.Background(), nil))
+	earlierID := ObservationOf(withQObservation(nil, earlier)) //nolint:staticcheck // as above
+	newerID := ObservationOf(withQObservation(context.Background(), newer))
+	require.False(t, earlierID.IsZero())
+	require.Same(t, earlier, earlierID.registration)
+	require.Same(t, newer, newerID.registration)
 
-	require.False(t, b.CancelQBlockObservationOf(nil))
-	require.False(t, b.CancelQBlockObservationOf("foreign"))
-	require.False(t, b.CancelQBlockObservationOf(earlier))
+	require.False(t, b.CancelQBlockObservationOf(Observation{}))
+	require.False(t, b.CancelQBlockObservationOf(earlierID))
 	require.Same(t, newer, b.qObservations[key])
-	require.True(t, b.CancelQBlockObservationOf(newer))
+	require.True(t, b.CancelQBlockObservationOf(newerID))
 	require.Empty(t, b.qObservations)
-	require.False(t, b.CancelQBlockObservationOf(newer))
+	require.False(t, b.CancelQBlockObservationOf(newerID))
 }

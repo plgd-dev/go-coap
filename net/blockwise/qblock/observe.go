@@ -54,18 +54,28 @@ func withQObservation(ctx context.Context, observation *qObservation) context.Co
 	return context.WithValue(ctx, qObservationContextKey{}, observation)
 }
 
+// Observation identifies the registration that a Q-Block2 notification
+// payload was sent for. It is opaque and comparable; its zero value
+// identifies no registration.
+type Observation struct {
+	registration *qObservation
+}
+
+// IsZero reports whether o identifies no registration.
+func (o Observation) IsZero() bool {
+	return o.registration == nil
+}
+
 // ObservationOf returns the registration that the Q-Block2 notification
-// payload with context ctx was sent for, or nil if it was not sent by the
-// engine for a registered observation. The value only identifies the
-// registration; pass it to CancelQBlockObservationOf.
-func ObservationOf(ctx context.Context) any {
+// payload with context ctx was sent for, or the zero Observation if it was
+// not sent by the engine for a registered observation. Pass it to
+// CancelQBlockObservationOf.
+func ObservationOf(ctx context.Context) Observation {
 	if ctx == nil {
-		return nil
+		return Observation{}
 	}
-	if observation, ok := ctx.Value(qObservationContextKey{}).(*qObservation); ok {
-		return observation
-	}
-	return nil
+	registration, _ := ctx.Value(qObservationContextKey{}).(*qObservation)
+	return Observation{registration: registration}
 }
 
 // CancelQBlockObservationOf drops the registration observation, as returned
@@ -73,9 +83,9 @@ func ObservationOf(ctx context.Context) any {
 // the registration of its token. A newer registration with the same token,
 // which replaced it (RFC 7641 Section 4.1), is left alone. It reports whether
 // the registration was dropped.
-func (b *Engine[C]) CancelQBlockObservationOf(observation any) bool {
-	registration, ok := observation.(*qObservation)
-	if !ok || registration == nil {
+func (b *Engine[C]) CancelQBlockObservationOf(observation Observation) bool {
+	registration := observation.registration
+	if registration == nil {
 		return false
 	}
 	b.q2SendMu.Lock()
