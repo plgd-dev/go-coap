@@ -1438,13 +1438,18 @@ func (o requestPayloadOptions) admitsContinuation(c requestPayloadOptions) bool 
 		(c.version == "" || c.version == o.version)
 }
 
+// getSendingMatchForOptions returns how a Block2 continuation finds the
+// response to a request with code and options. Its only caller passes the
+// code of the received request both as code, which keys the response, and as
+// requestCode; the options that describe the payload of the request, which
+// the key leaves out, are recorded for requestCode too.
 func getSendingMatchForOptions(code codes.Code, options message.Options, response *pool.Message, requestCode codes.Code, remoteAddr net.Addr, identity blockProtectionIdentity) sendingMatch {
 	if remoteAddr == nil || (requestCode != codes.GET && !isBodyMethod(requestCode)) {
 		return sendingMatch{identity: identity}
 	}
 	// Block2 continuation requests omit Observe (RFC 7959 §2.4), also after a
 	// declined registration, so key the response without it.
-	matchKey := getRequestMatchingKeyForOptions(code, withoutRequestPayloadOptions(code, options), remoteAddr, false)
+	matchKey := getRequestMatchingKeyForOptions(code, withoutRequestPayloadOptions(requestCode, options), remoteAddr, false)
 	var requestTag string
 	if requestCode == codes.FETCH && isObserveResponse(response) {
 		// The response to a FETCH registration is continued as its
@@ -1455,7 +1460,7 @@ func getSendingMatchForOptions(code codes.Code, options message.Options, respons
 	}
 	return sendingMatch{
 		key: matchKey, code: requestCode, endpoint: remoteAddr.String(), identity: identity, requestTag: requestTag,
-		payloadOptions: requestPayloadOptionsOf(code, options),
+		payloadOptions: requestPayloadOptionsOf(requestCode, options),
 	}
 }
 

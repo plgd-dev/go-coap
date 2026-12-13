@@ -425,3 +425,88 @@ func TestProcessNonBlockingHandlesEmptyACKWhenQueueIsFull(t *testing.T) {
 		require.FailNow(t, "empty ACK was not handled while the queue was full")
 	}
 }
+
+// addPendingTestRequest prepares a confirmable GET with token and message ID
+// mid on cc that waits for its acknowledgement on the returned channel.
+func addPendingTestRequest(t *testing.T, cc *Conn, token message.Token, mid int32) <-chan error {
+	t.Helper()
+	req := cc.AcquireMessage(context.Background())
+	t.Cleanup(func() { cc.ReleaseMessage(req) })
+	req.SetType(message.Confirmable)
+	req.SetCode(codes.GET)
+	req.SetToken(token)
+	req.SetMessageID(mid)
+	waitForAcknowledge := make(chan error, 1)
+	closeFn, _, err := cc.prepareWriteMessage(req, func(*responsewriter.ResponseWriter[*Conn], *pool.Message) {
+		notifyWaitForAcknowledge(waitForAcknowledge, nil)
+	}, waitForAcknowledge, nil)
+	require.NoError(t, err)
+	t.Cleanup(closeFn)
+	return waitForAcknowledge
+}
+
+// maxFullQueueBypasses piggybacked responses whose handlers block occupy all
+// reservations: one more is dropped with ErrReceivedMessageQueueFull and its
+// request stays pending, so it is retransmitted. Once the handlers return, the
+// response of the retransmitted request is handled.
+func TestProcessNonBlockingBypassLimitWithBlockedHandlers(t *testing.T) {
+	const firstMID = 300
+	cc, handlerStarted, release, _ := newQueueFullTestConn(t, 1, message.Token{0x30}, firstMID-1)
+	defer close(release)
+	// All the requests are outstanding at once (RFC 7252 section 4.7).
+	cc.Transmission().SetTransmissionNStart(2 * maxFullQueueBypasses)
+	unblock := make(chan struct{})
+	defer close(unblock)
+	handling := make(chan struct{}, maxFullQueueBypasses+1)
+	acks := make([]<-chan error, 0, maxFullQueueBypasses+1)
+	for i := range maxFullQueueBypasses + 1 {
+		token := message.Token{0x40, byte(i)}
+		acks = append(acks, addPendingTestRequest(t, cc, token, firstMID+int32(i)))
+		cc.tokenHandlerContainer.Store(token.Hash(), func(*responsewriter.ResponseWriter[*Conn], *pool.Message) {
+			handling <- struct{}{}
+			<-unblock
+		})
+	}
+	piggybacked := func(i int) []byte {
+		return marshalTestDatagram(t, message.Message{
+			Code: codes.Content, Type: message.Acknowledgement, MessageID: firstMID + int32(i), Token: message.Token{0x40, byte(i)},
+		})
+	}
+
+	saturateReceivedMessageQueue(t, cc, handlerStarted,
+		marshalTestDatagram(t, message.Message{Code: codes.GET, Type: message.NonConfirmable, MessageID: 1, Token: message.Token{0x10}}),
+		marshalTestDatagram(t, message.Message{Code: codes.GET, Type: message.NonConfirmable, MessageID: 2, Token: message.Token{0x11}}))
+
+	for i := range maxFullQueueBypasses {
+		require.NoError(t, cc.ProcessNonBlocking(nil, piggybacked(i)))
+		select {
+		case <-handling:
+		case <-time.After(time.Second):
+			require.FailNow(t, "the piggybacked response was not handled outside the full queue", "response %d", i)
+		}
+		require.NoError(t, <-acks[i])
+	}
+	require.Equal(t, int32(maxFullQueueBypasses), cc.fullQueueBypasses.Load())
+
+	last := maxFullQueueBypasses
+	require.ErrorIs(t, cc.ProcessNonBlocking(nil, piggybacked(last)), ErrReceivedMessageQueueFull)
+	_, pending := cc.midHandlerContainer.Load(firstMID + int32(last))
+	require.True(t, pending, "the request of a dropped response must stay pending")
+	select {
+	case ackErr := <-acks[last]:
+		require.FailNow(t, "dropped response must not acknowledge the request", "got %v", ackErr)
+	default:
+	}
+
+	for range maxFullQueueBypasses {
+		unblock <- struct{}{}
+	}
+	require.Eventually(t, func() bool { return cc.fullQueueBypasses.Load() == 0 }, time.Second, time.Millisecond)
+	require.NoError(t, cc.ProcessNonBlocking(nil, piggybacked(last)))
+	select {
+	case <-handling:
+	case <-time.After(time.Second):
+		require.FailNow(t, "the response of the retransmitted request was not handled")
+	}
+	require.NoError(t, <-acks[last])
+}

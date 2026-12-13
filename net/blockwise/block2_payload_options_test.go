@@ -2,6 +2,7 @@ package blockwise
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"testing"
 	"time"
@@ -356,4 +357,66 @@ func TestBlock2RegeneratedGETContinuationPastEndIsRejected(t *testing.T) {
 		r.cc.ReleaseMessage(msg)
 	}
 	require.Equal(t, 2, calls)
+}
+
+// Two transfers that differ only in the OCF-Content-Format-Version of their
+// requests are told apart by a continuation that carries the version of one,
+// or the token it was requested with.
+func TestBlock2BodyMethodContinuationAmbiguousVersionIsResolved(t *testing.T) {
+	for _, method := range payloadOptionsMethods {
+		t.Run(method.String(), func(t *testing.T) {
+			for _, test := range []struct {
+				name string
+				req  payloadOptionsRequest
+			}{
+				{name: "by OCF-Content-Format-Version", req: payloadOptionsRequest{token: message.Token{3}, payloadOptions: true, withoutContentFormat: true, version: 0x0801}},
+				{name: "by token", req: payloadOptionsRequest{token: message.Token{2}}},
+			} {
+				t.Run(test.name, func(t *testing.T) {
+					p := newPayloadOptionsReceiver(t, method)
+					code, _ := p.send(payloadOptionsRequest{token: message.Token{1}})
+					require.Equal(t, codes.Content, code)
+					otherBody := bytes.Repeat([]byte{0x44}, 2*testBlock1Size+100)
+					p.body = otherBody
+					code, _ = p.send(payloadOptionsRequest{token: message.Token{2}, version: 0x0801})
+					require.Equal(t, codes.Content, code)
+
+					req := test.req
+					req.continuation = true
+					code, payload := p.send(req)
+					require.Equal(t, codes.Content, code)
+					require.Equal(t, otherBody[testBlock1Size:2*testBlock1Size], payload)
+					require.Equal(t, 2, p.calls)
+				})
+			}
+		})
+	}
+}
+
+// answerFailedContinuation answers a failed continuation request with the code
+// of its failure and only reports a failed continuation of a response.
+func TestAnswerFailedContinuation(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		received codes.Code
+		err      error
+		want     codes.Code
+	}{
+		{name: "block not in the response", received: codes.POST, err: errBlockOutOfRange, want: codes.BadRequest},
+		{name: "transfer gone", received: codes.POST, err: errBlock2TransferMissing, want: codes.RequestEntityIncomplete},
+		{name: "other failure", received: codes.GET, err: errors.New("cannot read response"), want: codes.InternalServerError},
+		{name: "response", received: codes.Content, err: errBlock2TransferMissing, want: codes.Empty},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			r := newBlock1Receiver(t, time.Minute)
+			w := responsewriter.New(r.cc.AcquireMessage(t.Context()), r.cc)
+			defer func() { r.cc.ReleaseMessage(w.Message()) }()
+			r.bw.answerFailedContinuation(w, receivedMessageSnapshot{code: test.received, token: message.Token{7}},
+				fmt.Errorf("continueSendingMessage: %w", test.err))
+			require.Equal(t, test.want, w.Message().Code())
+			if test.want != codes.Empty {
+				require.Equal(t, message.Token{7}, w.Message().Token())
+			}
+		})
+	}
 }
