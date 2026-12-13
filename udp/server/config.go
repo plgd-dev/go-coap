@@ -25,8 +25,16 @@ type ErrorFunc = func(error)
 // synchronously by the goroutine that creates the connection: the datagram
 // read loop for connections opened by a peer, or the caller of Server.NewConn.
 // Calls from these paths can run concurrently with each other and with other
-// callbacks, so they are not serialized. When called from the read loop it must
-// not wait for messages from the server.
+// callbacks, so they are not serialized.
+//
+// The connection processes no message before the callback returns: datagrams
+// of the peer received meanwhile are held, as many as the received message
+// queue takes, and processed once it returns. Server.NewConn calls for the
+// same peer wait until it returns. The callback must therefore not wait for
+// messages from the peer, such as the response to a request, nor call
+// Server.NewConn for the same peer; it may set up the connection, for example
+// add OnClose callbacks or store it, and start exchanges without waiting for
+// them.
 type OnNewConnFunc = func(cc *udpClient.Conn)
 
 type GetMIDFunc = func() int32
