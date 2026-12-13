@@ -355,3 +355,41 @@ func BenchmarkHandleGET(b *testing.B) {
 		bw.Handle(w, req, SZX1024, 1024, remote, func(*responsewriter.ResponseWriter[*testClient], *pool.Message) {})
 	}
 }
+
+// A Block2 continuation of a method with a body other than FETCH may omit
+// Content-Format and OCF-Content-Format-Version, so its continuation key
+// leaves them out; for GET and FETCH it is the matching key.
+func TestContinuationKeyLeavesOutRequestPayloadOptions(t *testing.T) {
+	remote := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5683}
+	cc := newTestClient()
+	newRequest := func(code codes.Code, payloadOptions bool) *requestKeys {
+		req := cc.AcquireMessage(t.Context())
+		t.Cleanup(func() { cc.ReleaseMessage(req) })
+		req.SetCode(code)
+		req.SetToken(message.Token{1})
+		require.NoError(t, req.SetPath("/a"))
+		req.SetObserve(0)
+		if payloadOptions {
+			req.SetContentFormat(message.AppCBOR)
+			req.AddOptionBytes(message.OCFContentFormatVersion, []byte{0x08, 0x00})
+		}
+		return newRequestKeysFor(req, remote)
+	}
+	for _, code := range []codes.Code{codes.POST, codes.PUT, codes.PATCH, codes.IPATCH} {
+		with, without := newRequest(code, true), newRequest(code, false)
+		require.NotEqual(t, with.matchingKey(), without.matchingKey(), code)
+		require.Equal(t, without.matchingKey(), with.continuationKey(), code)
+		require.Equal(t, without.matchingKeyWithoutObserve(), with.continuationKeyWithoutObserve(), code)
+		require.Equal(t, without.matchingKey(), without.continuationKey(), code)
+	}
+	for _, code := range []codes.Code{codes.GET, codes.FETCH} {
+		keys := newRequest(code, true)
+		require.Equal(t, keys.matchingKey(), keys.continuationKey(), code)
+		require.Equal(t, keys.matchingKeyWithoutObserve(), keys.continuationKeyWithoutObserve(), code)
+	}
+	keys := newRequest(codes.PUT, true)
+	keys.endpointString()
+	require.Zero(t, testing.AllocsPerRun(100, func() {
+		_ = hashRequestKey(keys.code, keys.options, keys.endpoint, true, true, false)
+	}))
+}
