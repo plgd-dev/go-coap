@@ -2032,9 +2032,9 @@ func TestTCPOSCOREBadOptionProtectionFailureKeepsConnection(t *testing.T) {
 }
 
 func TestAbortOnMalformedMessageReturnsWhenThePeerStopsReading(t *testing.T) {
-	timeout := abortWriteTimeout
-	abortWriteTimeout = 100 * time.Millisecond
-	defer func() { abortWriteTimeout = timeout }()
+	timeout := abortWriteTimeout.Load()
+	abortWriteTimeout.Store(100 * time.Millisecond)
+	defer abortWriteTimeout.Store(timeout)
 	for _, atomicStreams := range []bool{false, true} {
 		// An atomic stream, as TLS is and every stream on Windows, starts the
 		// write within the frame bounds, so a request deadline alone would let

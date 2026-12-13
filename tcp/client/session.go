@@ -177,8 +177,9 @@ func seekBufferToNextMessage(buffer *bytes.Buffer, msgSize int) *bytes.Buffer {
 }
 
 // abortWriteTimeout bounds the best-effort write of an Abort sent before the
-// connection is closed on a malformed message. A variable, so tests can shorten it.
-var abortWriteTimeout = time.Second
+// connection is closed on a malformed message. Atomic, so a test can shorten it
+// while a session of another test still reads it.
+var abortWriteTimeout = atomic.NewDuration(time.Second)
 
 // malformedMessageError reports a received message that cannot be decoded.
 // RFC 8323 section 5.6 requires such messages to be rejected with an Abort.
@@ -250,7 +251,7 @@ func (s *Session) decodeMessageFromBuffer(buffer *bytes.Buffer) (*pool.Message, 
 // deadline, also ends a frame whose write has started, so neither a TLS write
 // nor a partial TCP write runs on for the frame completion timeout.
 func (s *Session) sendAbort(diagnostic string) error {
-	timeout := abortWriteTimeout
+	timeout := abortWriteTimeout.Load()
 	if s.writeTimeout > 0 && s.writeTimeout < timeout {
 		timeout = s.writeTimeout
 	}
