@@ -491,6 +491,15 @@ func (o ProcessReceivedMessageOpt[C]) UDPClientApply(cfg *udpClient.Config) {
 // but none starts once OnClose callbacks have started. Messages not passed to
 // this function yet when processing stops are released without calling it.
 // Shutdown does not wait for other work that the function starts.
+//
+// UDP, DTLS, TCP and TLS connections all apply the function to the messages of
+// the application: requests, responses, Observe notifications and block-wise
+// transfers, after OSCORE has unprotected them. Transport messages bypass it:
+// on UDP and DTLS a CoAP ping and its reply, and on TCP and TLS the signals of
+// RFC 8323 section 5 (CSM, Ping, Pong, Release and Abort). On TCP and TLS the
+// function runs on a goroutine that takes messages from the queue of
+// received messages (see WithReceivedMessageQueueSize): a function that blocks
+// fills the queue, and then the socket is not read, signals included.
 func WithProcessReceivedMessageFunc[C responsewriter.Client](processReceivedMessageFunc config.ProcessReceivedMessageFunc[C]) ProcessReceivedMessageOpt[C] {
 	return ProcessReceivedMessageOpt[C]{ProcessReceivedMessageFunc: processReceivedMessageFunc}
 }

@@ -10,6 +10,8 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -411,36 +413,47 @@ func TestProcessReceivedMessageUsesConfiguredFunction(t *testing.T) {
 
 // The processor set by WithProcessReceivedMessageFunc sees every received
 // message of the application, as it does on UDP: requests and responses
-// matched to pending requests alike. A Pong, a signal of the transport
-// (RFC 8323 section 5.4), bypasses it, as the reply to a CoAP ping does on
+// matched to pending requests alike. The signals of the transport (RFC 8323
+// section 5), a Pong included, bypass it, as a CoAP ping and its reply do on
 // UDP.
 func TestProcessReceivedMessageCoversApplicationMessagesOnly(t *testing.T) {
 	transport := &tcpClientWriteRecorder{}
 	cfg := DefaultConfig
+	var processedMu sync.Mutex
 	var processed []codes.Code
+	processedCodes := func() []codes.Code {
+		processedMu.Lock()
+		defer processedMu.Unlock()
+		return append([]codes.Code(nil), processed...)
+	}
 	// The processor drops every message, as an application limit may.
 	cfg.ProcessReceivedMessage = func(req *pool.Message, cc *Conn, _ config.HandlerFunc[*Conn]) {
+		processedMu.Lock()
 		processed = append(processed, req.Code())
+		processedMu.Unlock()
 		cc.ReleaseMessage(req)
 	}
-	requestCalls := 0
+	var requestCalls atomic.Int32
 	cfg.Handler = func(*responsewriter.ResponseWriter[*Conn], *pool.Message) {
-		requestCalls++
+		requestCalls.Add(1)
 	}
 	cc := NewConnWithOpts(coapNet.NewConn(transport), &cfg)
 	defer func() { require.NoError(t, cc.Close()) }()
+	// The connection copied the processor: changing cfg afterwards must not
+	// change it.
+	cfg.ProcessReceivedMessage = nil
 
 	responseToken := message.Token{0x01}
-	responseCalls := 0
+	var responseCalls atomic.Int32
 	_, loaded := cc.tokenHandlerContainer.LoadOrStore(string(responseToken), func(*responsewriter.ResponseWriter[*Conn], *pool.Message) {
-		responseCalls++
+		responseCalls.Add(1)
 	})
 	require.False(t, loaded)
 	pingToken := message.Token{0x02}
-	pongs := 0
+	var pongs atomic.Int32
 	_, loaded = cc.tokenHandlerContainer.LoadOrStore(string(pingToken), func(_ *responsewriter.ResponseWriter[*Conn], r *pool.Message) {
 		if r.Code() == codes.Pong {
-			pongs++
+			pongs.Add(1)
 		}
 	})
 	require.False(t, loaded)
@@ -453,17 +466,22 @@ func TestProcessReceivedMessageCoversApplicationMessagesOnly(t *testing.T) {
 	response.SetCode(codes.Content)
 	response.SetToken(responseToken)
 	cc.ProcessReceivedMessage(response)
-	require.Equal(t, []codes.Code{codes.GET, codes.Content}, processed)
-	require.Zero(t, requestCalls, "the dropped request reached the handler")
-	require.Zero(t, responseCalls, "the dropped response reached the handler of its request")
+	application := []codes.Code{codes.GET, codes.Content}
+	require.Equal(t, application, processedCodes())
+	require.Zero(t, requestCalls.Load(), "the dropped request reached the handler")
+	require.Zero(t, responseCalls.Load(), "the dropped response reached the handler of its request")
 
-	pong := cc.AcquireMessage(context.Background())
-	defer cc.ReleaseMessage(pong)
-	pong.SetCode(codes.Pong)
-	pong.SetToken(pingToken)
-	require.True(t, cc.handleSignals(pong))
-	require.Equal(t, 1, pongs, "the Pong did not reach the handler of its Ping")
-	require.Equal(t, []codes.Code{codes.GET, codes.Content}, processed, "the Pong went through the processor")
+	for _, code := range []codes.Code{codes.CSM, codes.Ping, codes.Pong, codes.Release, codes.Abort} {
+		signal := cc.AcquireMessage(context.Background())
+		signal.SetCode(code)
+		if code == codes.Pong {
+			signal.SetToken(pingToken)
+		}
+		require.True(t, cc.handleSignals(signal), "%v is a signal", code)
+		cc.ReleaseMessage(signal)
+	}
+	require.Equal(t, int32(1), pongs.Load(), "the Pong did not reach the handler of its Ping")
+	require.Equal(t, application, processedCodes(), "a signal went through the processor")
 }
 
 func TestPingSignalSendsPong(t *testing.T) {
