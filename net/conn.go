@@ -224,11 +224,12 @@ func (c *Conn) WriteWithContext(ctx context.Context, data []byte) error {
 
 // WriteFinalWithContext writes data like WriteWithContext and then shuts down
 // writing: a later write is not sent and returns a requestnotsent.Error that
-// wraps ErrWriteShutdown. Writing is shut down before the write gate is
-// released, so no other write can follow data, and also when data could not be
-// written. The connection itself stays open, so it can still be read.
+// wraps ErrWriteShutdown. Writing is shut down while the write gate is still
+// held, so no other write can follow data. It is shut down also when data
+// could not be written: when ctx ends while waiting for the gate, it is shut
+// down without the gate, so a write holding the gate completes and none
+// starts after it. The connection itself stays open, so it can still be read.
 func (c *Conn) WriteFinalWithContext(ctx context.Context, data []byte) error {
-	defer c.writeShut.Store(true)
 	return c.writeWithContext(ctx, data, true)
 }
 
@@ -246,6 +247,9 @@ func (c *Conn) writeWithContext(ctx context.Context, data []byte, final bool) er
 	}
 	if err := c.handshake(ctx); err != nil {
 		// No data is written before the handshake completes.
+		if final {
+			c.writeShut.Store(true)
+		}
 		return &requestnotsent.Error{Err: err}
 	}
 	select {
@@ -257,6 +261,9 @@ func (c *Conn) writeWithContext(ctx context.Context, data []byte, final bool) er
 			<-c.writeGate
 		}()
 	case <-ctx.Done():
+		if final {
+			c.writeShut.Store(true)
+		}
 		return &requestnotsent.Error{Err: writecontext.Error(ctx)}
 	}
 	return c.writeGated(ctx, data)

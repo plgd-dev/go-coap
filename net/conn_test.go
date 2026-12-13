@@ -1042,6 +1042,47 @@ func TestConnWriteFinalShutsDownWriting(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, "in", string(b[:n]))
 	})
+	t.Run("a write concurrent with the final write", func(t *testing.T) {
+		local, peer := net.Pipe()
+		defer local.Close()
+		defer peer.Close()
+		c := NewConn(local)
+		// The peer does not read yet, so the final write holds the gate.
+		finalDone := make(chan error, 1)
+		go func() {
+			finalDone <- c.WriteFinalWithContext(context.Background(), []byte("final"))
+		}()
+		require.Eventually(t, func() bool { return len(c.writeGate) == 1 }, time.Second, time.Millisecond)
+		laterDone := make(chan error, 1)
+		go func() {
+			laterDone <- c.WriteWithContext(context.Background(), []byte("later"))
+		}()
+		b := make([]byte, 16)
+		n, err := peer.Read(b)
+		require.NoError(t, err)
+		require.Equal(t, "final", string(b[:n]))
+		require.NoError(t, <-finalDone)
+		require.ErrorIs(t, <-laterDone, ErrWriteShutdown)
+		// Nothing follows the final write.
+		require.NoError(t, peer.SetReadDeadline(time.Now().Add(50*time.Millisecond)))
+		_, err = peer.Read(b)
+		var netErr net.Error
+		require.ErrorAs(t, err, &netErr)
+		require.True(t, netErr.Timeout())
+	})
+	t.Run("final write canceled while waiting for the gate", func(t *testing.T) {
+		local, peer := net.Pipe()
+		defer local.Close()
+		defer peer.Close()
+		c := NewConn(local)
+		// Hold the gate as a write in progress does.
+		c.writeGate <- struct{}{}
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
+		defer cancel()
+		require.Error(t, c.WriteFinalWithContext(ctx, []byte("final")))
+		<-c.writeGate
+		require.ErrorIs(t, c.WriteWithContext(context.Background(), []byte("later")), ErrWriteShutdown)
+	})
 	t.Run("after a failed write", func(t *testing.T) {
 		local, peer := net.Pipe()
 		defer local.Close()
