@@ -23,6 +23,7 @@ import (
 	"github.com/plgd-dev/go-coap/v3/options"
 	"github.com/plgd-dev/go-coap/v3/pkg/runner/periodic"
 	"github.com/plgd-dev/go-coap/v3/pkg/sync/atomic"
+	"github.com/plgd-dev/go-coap/v3/udp"
 	"github.com/plgd-dev/go-coap/v3/udp/client"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -36,6 +37,57 @@ const (
 	testNameOKB      = "ok-b"
 	testNameNotFound = "notfound"
 )
+
+// TestDialDoesNotModifyOptionSlice dials concurrently with one shared option
+// slice that has spare capacity. Dial must not write past the end of the
+// slice into the caller's backing array, and so must not race with itself.
+func TestDialDoesNotModifyOptionSlice(t *testing.T) {
+	dtlsCfg := &piondtls.Config{
+		PSK: func([]byte) ([]byte, error) {
+			return []byte{0xAB, 0xC1, 0x23}, nil
+		},
+		PSKIdentityHint: []byte("Pion DTLS Server"),
+		CipherSuites:    []piondtls.CipherSuiteID{piondtls.TLS_PSK_WITH_AES_128_CCM_8},
+	}
+	l, err := coapNet.NewDTLSListener("udp", "127.0.0.1:0", dtlsCfg)
+	require.NoError(t, err)
+	defer func() {
+		errC := l.Close()
+		require.NoError(t, errC)
+	}()
+	var wg sync.WaitGroup
+	defer wg.Wait()
+
+	s := dtls.NewServer()
+	defer s.Stop()
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		errS := s.Serve(l)
+		assert.NoError(t, errS)
+	}()
+
+	backing := []udp.Option{options.WithMTU(1024), options.WithMaxMessageSize(2048)}
+	opts := backing[:1]
+	const dials = 4
+	var dialWg sync.WaitGroup
+	for range dials {
+		dialWg.Add(1)
+		go func() {
+			defer dialWg.Done()
+			cc, errD := dtls.Dial(l.Addr().String(), dtlsCfg, opts...)
+			if !assert.NoError(t, errD) {
+				return
+			}
+			assert.NoError(t, cc.Close())
+			<-cc.Done()
+		}()
+	}
+	dialWg.Wait()
+
+	require.IsType(t, options.MTUOpt{}, backing[0])
+	require.IsType(t, options.MaxMessageSizeOpt{}, backing[1], "Dial must not overwrite the caller's option backing array")
+}
 
 func TestConnGet(t *testing.T) {
 	type args struct {

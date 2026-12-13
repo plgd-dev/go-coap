@@ -119,8 +119,10 @@ func Dial(target string, opts ...Option) (*client.Conn, error) {
 		}
 		conn = tlsConn
 	}
-	opts = append(opts, options.WithCloseSocket())
-	return Client(conn, opts...)
+	clientOptions := make([]Option, len(opts)+1)
+	copy(clientOptions, opts)
+	clientOptions[len(opts)] = options.WithCloseSocket()
+	return Client(conn, clientOptions...)
 }
 
 // dialTLSHandshake runs the TLS handshake of Dial, so Dial reports its

@@ -36,6 +36,39 @@ const (
 	testNameNotFound = "notfound"
 )
 
+// TestDialDoesNotModifyOptionSlice dials concurrently with one shared option
+// slice that has spare capacity. Dial must not write past the end of the
+// slice into the caller's backing array, and so must not race with itself.
+func TestDialDoesNotModifyOptionSlice(t *testing.T) {
+	l, err := coapNet.NewListenUDP("udp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer func() {
+		errC := l.Close()
+		require.NoError(t, errC)
+	}()
+
+	backing := []Option{options.WithMTU(1024), options.WithMaxMessageSize(2048)}
+	opts := backing[:1]
+	const dials = 8
+	var wg sync.WaitGroup
+	for range dials {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			cc, errD := Dial(l.LocalAddr().String(), opts...)
+			if !assert.NoError(t, errD) {
+				return
+			}
+			assert.NoError(t, cc.Close())
+			<-cc.Done()
+		}()
+	}
+	wg.Wait()
+
+	require.IsType(t, options.MTUOpt{}, backing[0])
+	require.IsType(t, options.MaxMessageSizeOpt{}, backing[1], "Dial must not overwrite the caller's option backing array")
+}
+
 func TestConnGet(t *testing.T) {
 	type args struct {
 		path string

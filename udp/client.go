@@ -41,8 +41,10 @@ func Dial(target string, opts ...Option) (*client.Conn, error) {
 	if !ok {
 		return nil, fmt.Errorf("unsupported connection type: %T", c)
 	}
-	opts = append(opts, options.WithCloseSocket())
-	return Client(conn, opts...), nil
+	clientOptions := make([]Option, len(opts)+1)
+	copy(clientOptions, opts)
+	clientOptions[len(opts)] = options.WithCloseSocket()
+	return Client(conn, clientOptions...), nil
 }
 
 // Client creates client over udp connection.

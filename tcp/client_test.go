@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net"
 	"sync"
 	"testing"
 	"time"
@@ -25,6 +26,61 @@ import (
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sync/semaphore"
 )
+
+// TestDialDoesNotModifyOptionSlice dials concurrently with one shared option
+// slice that has spare capacity. Dial must not write past the end of the
+// slice into the caller's backing array, and so must not race with itself.
+func TestDialDoesNotModifyOptionSlice(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+
+	var mu sync.Mutex
+	var accepted []net.Conn
+	var wg sync.WaitGroup
+	defer func() {
+		require.NoError(t, listener.Close())
+		wg.Wait()
+		mu.Lock()
+		defer mu.Unlock()
+		for _, c := range accepted {
+			_ = c.Close()
+		}
+	}()
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			conn, errA := listener.Accept()
+			if errA != nil {
+				return
+			}
+			mu.Lock()
+			accepted = append(accepted, conn)
+			mu.Unlock()
+		}
+	}()
+
+	backing := []Option{options.WithMaxMessageSize(1024), options.WithConnectionCacheSize(64)}
+	opts := backing[:1]
+	const dials = 8
+	var dialWg sync.WaitGroup
+	for range dials {
+		dialWg.Add(1)
+		go func() {
+			defer dialWg.Done()
+			cc, errD := Dial(listener.Addr().String(), opts...)
+			if !assert.NoError(t, errD) {
+				return
+			}
+			assert.NoError(t, cc.Close())
+			<-cc.Done()
+		}()
+	}
+	dialWg.Wait()
+
+	require.IsType(t, options.MaxMessageSizeOpt{}, backing[0])
+	require.IsType(t, options.ConnectionCacheSizeOpt{}, backing[1], "Dial must not overwrite the caller's option backing array")
+}
 
 const (
 	testNameOKA      = "ok-a"
