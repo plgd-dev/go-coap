@@ -25,17 +25,24 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// readFramesUntilClose decodes every frame the server sends until it closes
-// the connection and returns their codes and payloads.
-func readFramesUntilClose(t *testing.T, conn net.Conn, deadline time.Time) ([]codes.Code, [][]byte) {
+// readUntilClose reads conn until the server closes it or deadline passes,
+// and returns the data and the error that ended the read, nil for a clean EOF.
+// It makes no assertions, so it can run outside the test goroutine.
+func readUntilClose(conn net.Conn, deadline time.Time) ([]byte, error) {
+	if err := conn.SetReadDeadline(deadline); err != nil {
+		return nil, err
+	}
+	return io.ReadAll(conn)
+}
+
+// decodeFrames decodes the frames read until the server closed the connection
+// and returns their codes and payloads.
+func decodeFrames(t *testing.T, data []byte, readErr error) ([]codes.Code, [][]byte) {
 	t.Helper()
-	require.NoError(t, conn.SetReadDeadline(deadline))
-	data, err := io.ReadAll(conn)
 	var netErr net.Error
-	if errors.As(err, &netErr) && netErr.Timeout() {
+	if errors.As(readErr, &netErr) && netErr.Timeout() {
 		require.FailNow(t, "connection was not closed", "read so far: %x", data)
 	}
-	// A reset after the server closes still ends the stream.
 	var gotCodes []codes.Code
 	var payloads [][]byte
 	for len(data) > 0 {
@@ -51,6 +58,17 @@ func readFramesUntilClose(t *testing.T, conn net.Conn, deadline time.Time) ([]co
 		data = data[header.MessageLength:]
 	}
 	return gotCodes, payloads
+}
+
+// readFramesUntilClose decodes every frame the server sends until it closes
+// the connection and returns their codes and payloads, and the error that
+// ended the read, nil for a clean EOF; a reset after the server closes still
+// ends the stream.
+func readFramesUntilClose(t *testing.T, conn net.Conn, deadline time.Time) ([]codes.Code, [][]byte, error) {
+	t.Helper()
+	data, readErr := readUntilClose(conn, deadline)
+	gotCodes, payloads := decodeFrames(t, data, readErr)
+	return gotCodes, payloads, readErr
 }
 
 func TestServerSendsAbortOnMalformedMessage(t *testing.T) {
@@ -69,6 +87,8 @@ func TestServerSendsAbortOnMalformedMessage(t *testing.T) {
 	oversized := []byte{0xf0}
 	oversized = binary.BigEndian.AppendUint32(oversized, 16<<20)
 	oversized = append(oversized, byte(codes.GET))
+	oversizedAbort := bytes.Clone(oversized)
+	oversizedAbort[5] = byte(codes.Abort)
 
 	tests := []struct {
 		name       string
@@ -107,6 +127,10 @@ func TestServerSendsAbortOnMalformedMessage(t *testing.T) {
 			// No Abort answers a malformed Abort.
 			name:  "malformed abort",
 			frame: []byte{0x10, byte(codes.Abort), 0xd0},
+		},
+		{
+			name:  "abort too large",
+			frame: oversizedAbort,
 		},
 		{
 			// Nor an Abort whose header is invalid, once its code is known.
@@ -164,7 +188,10 @@ func TestServerSendsAbortOnMalformedMessage(t *testing.T) {
 			require.NoError(t, err)
 
 			deadline, _ := ctx.Deadline()
-			gotCodes, payloads := readFramesUntilClose(t, conn, deadline)
+			gotCodes, payloads, _ := readFramesUntilClose(t, conn, deadline)
+			// A peer closes once it has read the Abort, which ends the drain
+			// of the server.
+			_ = conn.Close()
 			select {
 			case <-connClosed:
 			case <-ctx.Done():
@@ -180,7 +207,7 @@ func TestServerSendsAbortOnMalformedMessage(t *testing.T) {
 				return
 			}
 			require.Equal(t, []codes.Code{codes.CSM, codes.Abort}, gotCodes)
-			require.True(t, bytes.Equal([]byte(tt.diagnostic), payloads[1]), "diagnostic %q", payloads[1])
+			require.Equal(t, tt.diagnostic, string(payloads[1]))
 		})
 	}
 }
@@ -228,11 +255,115 @@ func TestServerDoesNotSendAbortOnPeerClose(t *testing.T) {
 	require.NoError(t, tcpConn.CloseWrite())
 
 	deadline, _ := ctx.Deadline()
-	gotCodes, _ := readFramesUntilClose(t, conn, deadline)
+	gotCodes, _, _ := readFramesUntilClose(t, conn, deadline)
 	select {
 	case <-connClosed:
 	case <-ctx.Done():
 		require.FailNow(t, "connection was not closed")
 	}
 	require.Equal(t, []codes.Code{codes.CSM}, gotCodes)
+}
+
+func TestServerAbortReachesPeerThatKeepsSending(t *testing.T) {
+	ld, err := coapNet.NewTCPListener("tcp4", "")
+	require.NoError(t, err)
+	defer func() {
+		_ = ld.Close()
+	}()
+	connClosed := make(chan struct{})
+	sd := tcp.NewServer(
+		options.WithOnNewConn(func(cc *client.Conn) {
+			cc.AddOnClose(func() {
+				close(connClosed)
+			})
+		}),
+	)
+	var serverWg sync.WaitGroup
+	defer func() {
+		sd.Stop()
+		serverWg.Wait()
+	}()
+	serverWg.Add(1)
+	go func() {
+		defer serverWg.Done()
+		errS := sd.Serve(ld)
+		assert.NoError(t, errS)
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	dialer := net.Dialer{}
+	conn, err := dialer.DialContext(ctx, "tcp", ld.Addr().String())
+	require.NoError(t, err)
+	defer func() {
+		_ = conn.Close()
+	}()
+
+	// A header above MaxMessageSize followed by part of its body, which the
+	// server has not read when it decides. Closing with that data unread
+	// resets the connection, and the reset discards the Abort that this peer
+	// has not read yet.
+	frame := []byte{0xf0}
+	frame = binary.BigEndian.AppendUint32(frame, 16<<20)
+	frame = append(frame, byte(codes.GET))
+	frame = append(frame, make([]byte, 512<<10)...)
+	_, err = conn.Write(frame)
+	require.NoError(t, err)
+	// Read only once the server has closed; this peer does not close first,
+	// so the drain of the server ends with its timeout.
+	select {
+	case <-connClosed:
+	case <-ctx.Done():
+		require.FailNow(t, "connection was not closed")
+	}
+	deadline, _ := ctx.Deadline()
+	gotCodes, payloads, readErr := readFramesUntilClose(t, conn, deadline)
+	// The server shuts down writing and drains, so its close is a clean EOF,
+	// not a reset that could have discarded the Abort.
+	require.NoError(t, readErr)
+	require.Equal(t, []codes.Code{codes.CSM, codes.Abort}, gotCodes)
+	require.Equal(t, "message too large", string(payloads[1]))
+}
+
+func TestClientSendsAbortOnMalformedMessage(t *testing.T) {
+	ld, err := net.Listen("tcp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer func() {
+		_ = ld.Close()
+	}()
+	type result struct {
+		data []byte
+		err  error
+	}
+	served := make(chan result, 1)
+	go func() {
+		conn, errA := ld.Accept()
+		if errA != nil {
+			served <- result{err: errA}
+			return
+		}
+		defer func() {
+			_ = conn.Close()
+		}()
+		// A truncated option.
+		_, _ = conn.Write([]byte{0x10, byte(codes.GET), 0xd0})
+		data, errR := readUntilClose(conn, time.Now().Add(8*time.Second))
+		served <- result{data: data, err: errR}
+	}()
+
+	cc, err := tcp.Dial(ld.Addr().String())
+	require.NoError(t, err)
+	defer func() {
+		_ = cc.Close()
+	}()
+	select {
+	case <-cc.Done():
+	case <-time.After(8 * time.Second):
+		require.FailNow(t, "the client did not close the connection")
+	}
+	r := <-served
+	gotCodes, payloads := decodeFrames(t, r.data, r.err)
+	// The client opens with its CSM, then rejects the message.
+	require.Equal(t, []codes.Code{codes.CSM, codes.Abort}, gotCodes)
+	require.Equal(t, "message format error", string(payloads[1]))
 }
