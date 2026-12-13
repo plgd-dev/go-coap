@@ -58,9 +58,9 @@ type q2SendTransfer struct {
 	// borrows while it copies its body outside q2SendMu. Retiring the transfer
 	// then leaves its bytes charged until that replacement settles.
 	quotaLent bool
-	// setClaims counts the whole-body NON requests, by NUM, whose set is
-	// being scheduled (claimQ2Set).
-	setClaims map[int64]int
+	// setClaims holds the pending claims of whole-body NON requests on their
+	// sets (claimQ2Set).
+	setClaims map[*q2SetClaim]struct{}
 }
 
 // q2AsyncWaiter is a CON payload job parked on its transfer while another
@@ -475,12 +475,26 @@ func finishNoQ2Claim(error) {
 	// No set was claimed, so there is nothing to record or release.
 }
 
-// claimQ2Set claims the set from num for a whole-body NON request while it
-// is scheduled, and reports whether the set was already sent or claimed, so
-// that a delayed Continue does not retransmit it. The returned finish must
-// be called with the result of scheduling the set: on success the set counts
-// as sent; on failure only this claim is released, so the request stays
-// retryable and other claims and the progress already made are kept.
+// q2SetClaim is the pending claim of a whole-body NON request on the set
+// from num. It lapses at until, so that a claim whose response is never
+// written, or whose finish is otherwise never called, does not keep
+// suppressing the set until the transfer expires.
+type q2SetClaim struct {
+	num   int64
+	until time.Time
+}
+
+// claimQ2Set claims the set from num for a whole-body NON request until its
+// first payload is written and the rest scheduled, and reports whether the
+// set was already sent or claimed, so that a delayed Continue does not
+// retransmit it. A Continue for NUM confirms every block before NUM (RFC
+// 9177 Section 4.4), so a set at or below the progress or a pending claim is
+// a delayed request. The returned finish must be called with the result: on
+// success the set counts as sent; on failure only this claim is released, so
+// the request stays retryable and other claims and the progress already made
+// are kept. A claim whose finish is not called lapses after NonTimeout.
+// Success means that the payloads were handed to the scheduler, not that
+// they were sent: a later send error does not make the set retryable.
 func (b *Engine[C]) claimQ2Set(key string, num int64) (func(error), bool) {
 	b.q2SendMu.Lock()
 	defer b.q2SendMu.Unlock()
@@ -488,31 +502,36 @@ func (b *Engine[C]) claimQ2Set(key string, num int64) (func(error), bool) {
 	if transfer == nil {
 		return finishNoQ2Claim, false
 	}
+	now := time.Now()
 	// A delayed Continue must not retransmit a set already sent.
-	if num != 0 && (num <= transfer.sentThrough || num <= maxQ2Claim(transfer.setClaims)) {
+	if num != 0 && (num <= transfer.sentThrough || num <= maxQ2Claim(transfer.setClaims, now)) {
 		return nil, true
 	}
 	if transfer.setClaims == nil {
-		transfer.setClaims = make(map[int64]int)
+		transfer.setClaims = make(map[*q2SetClaim]struct{})
 	}
-	transfer.setClaims[num]++
+	claim := &q2SetClaim{num: num, until: now.Add(b.config.NonTimeout)}
+	transfer.setClaims[claim] = struct{}{}
 	return func(err error) {
 		b.q2SendMu.Lock()
 		defer b.q2SendMu.Unlock()
-		if transfer.setClaims[num]--; transfer.setClaims[num] <= 0 {
-			delete(transfer.setClaims, num)
-		}
+		delete(transfer.setClaims, claim)
 		if err == nil && b.q2Senders[key] == transfer {
 			transfer.sentThrough = max(transfer.sentThrough, num)
 		}
 	}, false
 }
 
-// maxQ2Claim returns the largest NUM in claims, or -1.
-func maxQ2Claim(claims map[int64]int) int64 {
+// maxQ2Claim removes the lapsed claims and returns the largest NUM of the
+// others, or -1.
+func maxQ2Claim(claims map[*q2SetClaim]struct{}, now time.Time) int64 {
 	largest := int64(-1)
-	for num := range claims {
-		largest = max(largest, num)
+	for claim := range claims {
+		if !claim.until.After(now) {
+			delete(claims, claim)
+			continue
+		}
+		largest = max(largest, claim.num)
 	}
 	return largest
 }
@@ -561,12 +580,15 @@ func (b *Engine[C]) prepareQ2NonSend(r *pool.Message, key string, szx SZX, nums 
 
 // continueQ2Response schedules the payloads after the first one and calls
 // finish with the result, also when scheduling is deferred until the first
-// payload is written.
+// payload is written. When there is nothing more to schedule, finish is
+// called once the first payload is written.
 func (b *Engine[C]) continueQ2Response(r *pool.Message, key string, szx SZX, nums []int64, count int64, wholeBody bool,
 	finish func(error),
 ) error {
 	if len(nums) <= 1 && (!wholeBody || nums[len(nums)-1]+1 >= count) {
-		finish(nil)
+		if !responsewriter.AfterWrite(r.Context(), func() { finish(nil) }) {
+			finish(nil)
+		}
 		return nil
 	}
 	return b.scheduleQ2Continuation(r, key, szx, nums, count, wholeBody, finish)
@@ -716,6 +738,7 @@ func q2Covered(nums []int64, num int64) bool {
 
 // appendQ2Implied appends the blocks after the last number in nums up to last,
 // while fewer than q2MaxImpliedBlocks were implied, and returns the new count.
+// nums is not empty: the option's own NUM was selected before (admit).
 // For an option covered by an earlier M bit, last is the end of the same
 // MAX_PAYLOADS_SET, which that M bit already reached unless the bound stopped
 // it, so nothing more is appended.

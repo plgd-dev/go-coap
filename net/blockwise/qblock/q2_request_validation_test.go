@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"testing"
+	"time"
 
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
@@ -414,4 +415,116 @@ func TestQBlock2SetClaims(t *testing.T) {
 	finish(nil)
 	_, sent = engine.claimQ2Set(key, 10)
 	require.True(t, sent, "a scheduled set is not sent again")
+}
+
+// lapseQ2Claims makes every pending set claim of engine lapse.
+func lapseQ2Claims(engine *Engine[*qTestTransport]) {
+	engine.q2SendMu.Lock()
+	defer engine.q2SendMu.Unlock()
+	for _, transfer := range engine.q2Senders {
+		for claim := range transfer.setClaims {
+			claim.until = time.Time{}
+		}
+	}
+}
+
+// startQ2Transfer retains a NON whole-body response of blocks blocks for
+// token and drops its scheduled jobs.
+func startQ2Transfer(t *testing.T, engine *Engine[*qTestTransport], token string, blocks int) {
+	t.Helper()
+	request := qTestRequest(t, token, q2Control{num: 0, more: true})
+	request.SetMessageID(1)
+	_, calls := dispatchQ2Request(t, engine, request, blocks)
+	require.Equal(t, 1, calls)
+	engine.cc.jobs = make(map[string]qBlockTestJob)
+}
+
+// q2UnwrittenContinue dispatches a NON Continue for num whose response is
+// not written, and returns the function that would report the write.
+func q2UnwrittenContinue(t *testing.T, engine *Engine[*qTestTransport], token string, num int64, messageID int32, blocks int) func() {
+	t.Helper()
+	request := qTestRequest(t, token, q2Control{num: num, more: true})
+	request.SetMessageID(messageID)
+	ctx, afterWrite := responsewriter.WithPostWriteCallbacks(request.Context())
+	request.SetContext(ctx)
+	response, calls := dispatchQ2Request(t, engine, request, blocks)
+	require.Zero(t, calls)
+	require.Equal(t, num, q2BlockNum(t, response))
+	return afterWrite
+}
+
+// TestQBlock2UnwrittenContinueClaimLapses checks that the claim of a NON
+// Continue whose response is never written lapses, so that the set can be
+// asked for again.
+func TestQBlock2UnwrittenContinueClaimLapses(t *testing.T) {
+	engine := newQ2ValidationEngine(t)
+	cc := engine.cc
+	const blocks = 25
+	startQ2Transfer(t, engine, "unwritten", blocks)
+	q2UnwrittenContinue(t, engine, "unwritten", 10, 2, blocks)
+	require.Empty(t, cc.jobs)
+
+	retry := func(messageID int32) {
+		request := qTestRequest(t, "unwritten", q2Control{num: 10, more: true})
+		request.SetMessageID(messageID)
+		_, calls := dispatchQ2Request(t, engine, request, blocks)
+		require.Zero(t, calls)
+	}
+	retry(3)
+	require.Empty(t, cc.jobs, "a pending claim suppresses a duplicate Continue")
+	lapseQ2Claims(engine)
+	retry(4)
+	require.Len(t, cc.jobs, 1, "a lapsed claim no longer suppresses the Continue")
+}
+
+// TestQBlock2TerminalContinueCountsOnceWritten checks that a NON Continue
+// for the last block counts as sent only once its response is written.
+func TestQBlock2TerminalContinueCountsOnceWritten(t *testing.T) {
+	engine := newQ2ValidationEngine(t)
+	const blocks = 11
+	startQ2Transfer(t, engine, "terminal", blocks)
+	q2UnwrittenContinue(t, engine, "terminal", 10, 2, blocks)
+
+	// The response was not written: once the claim lapses, the Continue is
+	// answered again.
+	lapseQ2Claims(engine)
+	afterWrite := q2UnwrittenContinue(t, engine, "terminal", 10, 3, blocks)
+	afterWrite()
+
+	// Once written, a delayed duplicate is not answered.
+	request := qTestRequest(t, "terminal", q2Control{num: 10, more: true})
+	request.SetMessageID(4)
+	response, calls := dispatchQ2Request(t, engine, request, blocks)
+	require.Zero(t, calls)
+	require.False(t, response.HasOption(message.QBlock2))
+}
+
+// TestQBlock2SetClaimsAreIndependent checks that a failed or lapsed claim
+// does not suppress a later claim for its own set, that a claim for the
+// next set is not suppressed by a pending one, and that a claim that
+// finishes after it lapsed still records its set.
+func TestQBlock2SetClaimsAreIndependent(t *testing.T) {
+	engine := newQ2ValidationEngine(t)
+	startQ2Transfer(t, engine, "independent", 40)
+	var key string
+	for key = range engine.q2Senders {
+		break
+	}
+
+	failed, sent := engine.claimQ2Set(key, 10)
+	require.False(t, sent)
+	failed(ErrQBlockScheduleFull)
+	pending, sent := engine.claimQ2Set(key, 10)
+	require.False(t, sent, "a failed claim leaves its set retryable")
+	next, sent := engine.claimQ2Set(key, 20)
+	require.False(t, sent, "a pending claim does not suppress the next set")
+	next(ErrQBlockScheduleFull)
+
+	lapseQ2Claims(engine)
+	again, sent := engine.claimQ2Set(key, 10)
+	require.False(t, sent, "a lapsed claim leaves its set retryable")
+	again(ErrQBlockScheduleFull)
+	pending(nil)
+	_, sent = engine.claimQ2Set(key, 10)
+	require.True(t, sent, "a claim that succeeds after it lapsed still records its set")
 }
