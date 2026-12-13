@@ -3830,7 +3830,7 @@ func (b *BlockWise[C]) continueSelectedSendingMessage(w *responsewriter.Response
 	if sending.answersAnotherRequest(selected.method) {
 		return false, nil, fmt.Errorf("handleSendingMessage: cannot continue sending message for token(%v): %w", r.Token(), errBlock2TransferReplaced)
 	}
-	block, err = nextBlock1(sending, block, maxSZX, maxMessageSize)
+	block, commit, err := nextBlock1(sending, block, maxSZX, maxMessageSize)
 	if err != nil {
 		return false, nil, fmt.Errorf("handleSendingMessage: cannot continue sending message for token(%v): %w", r.Token(), err)
 	}
@@ -3838,6 +3838,7 @@ func (b *BlockWise[C]) continueSelectedSendingMessage(w *responsewriter.Response
 	if err != nil {
 		return false, nil, fmt.Errorf("handleSendingMessage: cannot create sending message: %w", err)
 	}
+	commit()
 	if isRequestCode(r.Code()) {
 		// the continuation may use a new token, the response must echo it (RFC 7252 §5.3.2)
 		sendMessage.SetToken(r.Token())
@@ -3853,32 +3854,38 @@ func (b *BlockWise[C]) continueSelectedSendingMessage(w *responsewriter.Response
 // already sent (RFC 7959 section 2.3): an acknowledgement 0/1/32 of the block
 // 0/1/128 is followed by the block 4/1/32. A repeated acknowledgement, e.g. a
 // duplicated ACK, selects no block: errBlock1AlreadyAcknowledged. The caller
-// holds sending.mutex.
-func nextBlock1(sending *sendingMessage, ack uint32, maxSZX SZX, maxMessageSize uint32) (uint32, error) {
+// holds sending.mutex, and calls commit once the block is prepared, so an
+// acknowledgement whose block could not be prepared may be repeated.
+func nextBlock1(sending *sendingMessage, ack uint32, maxSZX SZX, maxMessageSize uint32) (block uint32, commit func(), err error) {
+	commit = func() {
+		// Nothing to record for a transfer that is not a Block1 request.
+	}
 	if !sending.block1SZXSet {
-		return ack, nil
+		return ack, commit, nil
 	}
 	szx, num, more, err := DecodeBlockOption(ack)
 	if err != nil {
-		return 0, fmt.Errorf("cannot decode Block1 option: %w", err)
+		return 0, nil, fmt.Errorf("cannot decode Block1 option: %w", err)
 	}
 	sent := sending.block1SZX
 	end := num*sent.Size() + bufferSize(sent, maxMessageSize)
 	if end <= sending.block1Acknowledged {
-		return 0, errBlock1AlreadyAcknowledged
+		return 0, nil, errBlock1AlreadyAcknowledged
 	}
-	sending.block1Acknowledged = end
 	// A peer may only ask for smaller blocks.
 	next := min(getSzx(szx, maxSZX), sent)
-	sending.block1SZX = next
+	commit = func() {
+		sending.block1Acknowledged = end
+		sending.block1SZX = next
+	}
 	if next == sent {
-		return ack, nil
+		return ack, commit, nil
 	}
 	adjusted, err := EncodeBlockOption(next, (end-bufferSize(next, maxMessageSize))/next.Size(), more)
 	if err != nil {
-		return 0, fmt.Errorf("cannot encode Block1 option: %w", err)
+		return 0, nil, fmt.Errorf("cannot encode Block1 option: %w", err)
 	}
-	return adjusted, nil
+	return adjusted, commit, nil
 }
 
 // errBlock1AlreadyAcknowledged reports an acknowledgement of a Block1 block

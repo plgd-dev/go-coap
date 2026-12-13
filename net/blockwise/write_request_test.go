@@ -3,6 +3,7 @@ package blockwise
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"net"
 	"sync"
@@ -419,4 +420,43 @@ func TestDoContinuesWithSmallerBlocks(t *testing.T) {
 		return nil, context.Canceled
 	})
 	require.ErrorIs(t, err, context.Canceled)
+}
+
+// failingOnceReader is a body whose next read fails once fail is set.
+type failingOnceReader struct {
+	*bytes.Reader
+	fail bool
+}
+
+func (r *failingOnceReader) Read(p []byte) (int, error) {
+	if r.fail {
+		r.fail = false
+		return 0, errors.New("read failed")
+	}
+	return r.Reader.Read(p)
+}
+
+// When the block after an acknowledged one cannot be prepared, the
+// acknowledgement may be repeated to get it.
+func TestWriteMessageRetriesBlockAfterFailedPreparation(t *testing.T) {
+	sender := New(newTestClient(), time.Minute, func(err error) { t.Log(err) }, nil)
+	body := &failingOnceReader{Reader: bytes.NewReader(make([]byte, 60))}
+	req := sender.cc.AcquireMessage(context.Background())
+	defer sender.cc.ReleaseMessage(req)
+	req.SetCode(codes.POST)
+	req.SetToken(message.Token{5, 6, 7, 8})
+	require.NoError(t, req.SetPath("/retry"))
+	req.SetBody(body)
+	require.NoError(t, sender.WriteMessage(req, SZX16, uint32(SZX1024.Size()), uploadReceiverAddr, func(*pool.Message) error {
+		return nil
+	}))
+	u := writtenUpload{sender: sender, token: req.Token()}
+
+	body.fail = true
+	next, _ := u.respond(t, codes.Continue, block1Option(t, SZX16, 0, true))
+	require.Nil(t, next)
+	next, _ = u.respond(t, codes.Continue, block1Option(t, SZX16, 0, true))
+	require.NotNil(t, next, "a repeated acknowledgement must get the block that could not be prepared")
+	_, num, _ := decodedBlock1(t, next)
+	require.Equal(t, int64(1), num)
 }
