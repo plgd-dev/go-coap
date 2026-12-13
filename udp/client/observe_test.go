@@ -82,56 +82,108 @@ func TestDoObserveFetchWithBlock2Response(t *testing.T) {
 	require.Equal(t, int32(1), handlerCalls.Load(), "Block2 continuations must use the cached FETCH response")
 }
 
-// The server repeats Observe in every Block2 response; only the first block is a
-// notification (RFC 7959 §2.6), so the client must still reassemble the representation.
-func TestObserveWithObserveOptionInEveryBlock2Response(t *testing.T) {
+// serveBlock2WithObserveInEveryBlock answers every request with one Block2 block
+// of body and repeats Observe in each block, as some servers do. Blockwise is
+// disabled on the server, so the blocks are built here.
+func serveBlock2WithObserveInEveryBlock(t *testing.T, body []byte, observationToken message.Token) (string, *atomic.Int32) {
+	t.Helper()
 	listener, err := coapNet.NewListenUDP("udp", "")
 	require.NoError(t, err)
-	defer listener.Close()
-
-	responseBody := bytes.Repeat([]byte("get-observe"), 128)
-	server := udp.NewServer(options.WithHandlerFunc(func(w *responsewriter.ResponseWriter[*client.Conn], _ *pool.Message) {
-		require.NoError(t, w.SetResponse(codes.Content, message.AppOctets, bytes.NewReader(responseBody)))
-		w.Message().SetObserve(1)
-	}))
+	var registrations atomic.Int32
+	server := udp.NewServer(
+		options.WithBlockwise(false, blockwise.SZX1024, time.Second),
+		options.WithHandlerFunc(func(w *responsewriter.ResponseWriter[*client.Conn], r *pool.Message) {
+			szx, num := blockwise.SZX64, int64(0)
+			if v, errB := r.GetOptionUint32(message.Block2); errB == nil {
+				var errD error
+				szx, num, _, errD = blockwise.DecodeBlockOption(v)
+				assert.NoError(t, errD)
+			}
+			if num == 0 {
+				registrations.Add(1)
+			} else {
+				// RFC 7252 §5.3.1: the observation token stays in use, so
+				// continuations need their own.
+				assert.NotEqual(t, observationToken, r.Token(), "Block2 continuation must not reuse the observation token")
+				assert.False(t, r.HasOption(message.Observe), "Block2 continuation must not carry Observe")
+			}
+			start := num * szx.Size()
+			end := min(start+szx.Size(), int64(len(body)))
+			more := end < int64(len(body))
+			block, errE := blockwise.EncodeBlockOption(szx, num, more)
+			if !assert.NoError(t, errE) {
+				return
+			}
+			assert.NoError(t, w.SetResponse(codes.Content, message.AppOctets, bytes.NewReader(body[start:end])))
+			w.Message().SetOptionUint32(message.Block2, block)
+			w.Message().SetObserve(1)
+		}))
 	serverResult := make(chan error, 1)
 	go func() {
 		serverResult <- server.Serve(listener)
 	}()
-	defer func() {
+	t.Cleanup(func() {
 		server.Stop()
 		require.NoError(t, <-serverResult)
-	}()
-
-	cc, err := udp.Dial(listener.LocalAddr().String())
-	require.NoError(t, err)
-	defer cc.Close()
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-
-	type result struct {
-		body []byte
-		err  error
-	}
-	received := make(chan result, 1)
-	obs, err := cc.Observe(ctx, testObservePath, func(r *pool.Message) {
-		body, readErr := r.ReadBody()
-		select {
-		case received <- result{body: body, err: readErr}:
-		default:
-		}
+		_ = listener.Close()
 	})
-	require.NoError(t, err)
-	defer func() {
-		_ = obs.Cancel(ctx)
-	}()
+	return listener.LocalAddr().String(), &registrations
+}
 
-	select {
-	case got := <-received:
-		require.NoError(t, got.err)
-		require.Equal(t, responseBody, got.body)
-	case <-ctx.Done():
-		t.Fatal(ctx.Err())
+// The server repeats Observe in every Block2 response; only the first block is a
+// notification (RFC 7959 §2.6), so the client must still reassemble the
+// representation and deliver it under the observation token.
+func TestObserveWithObserveOptionInEveryBlock2Response(t *testing.T) {
+	for _, code := range []codes.Code{codes.GET, codes.FETCH} {
+		t.Run(code.String(), func(t *testing.T) {
+			token := message.Token{0x42}
+			responseBody := bytes.Repeat([]byte("observe-block2"), 32)
+			addr, registrations := serveBlock2WithObserveInEveryBlock(t, responseBody, token)
+
+			cc, err := udp.Dial(addr)
+			require.NoError(t, err)
+			defer cc.Close()
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			req := cc.AcquireMessage(ctx)
+			defer cc.ReleaseMessage(req)
+			req.SetCode(code)
+			req.SetToken(token)
+			require.NoError(t, req.SetPath(testObservePath))
+			req.SetObserve(0)
+			if code == codes.FETCH {
+				req.SetContentFormat(message.AppOctets)
+				req.SetBody(bytes.NewReader([]byte("query")))
+			}
+
+			type result struct {
+				token message.Token
+				body  []byte
+				err   error
+			}
+			received := make(chan result, 1)
+			obs, err := cc.DoObserve(req, func(r *pool.Message) {
+				body, readErr := r.ReadBody()
+				select {
+				case received <- result{token: r.Token(), body: body, err: readErr}:
+				default:
+				}
+			})
+			require.NoError(t, err)
+			defer func() {
+				_ = obs.Cancel(ctx)
+			}()
+
+			select {
+			case got := <-received:
+				require.NoError(t, got.err)
+				require.Equal(t, responseBody, got.body)
+				require.Equal(t, token, got.token, "reassembled notification must carry the observation token")
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			require.Equal(t, int32(1), registrations.Load())
+		})
 	}
 }
 
