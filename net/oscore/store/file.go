@@ -122,7 +122,9 @@ func WithSingleProcessOnly() HighWaterFileStoreOption {
 //
 // An allowed symlink must itself be owned by the current user or root, and
 // both the directory that contains it and its target must pass the same
-// checks as the rest of the path; see NewHighWaterFileStore.
+// checks as the rest of the path; see NewHighWaterFileStore. Every symlink
+// that its target passes through must be allowed as well, and a target with
+// a ".." component is rejected.
 func WithAllowedSymlinks(paths ...string) HighWaterFileStoreOption {
 	return HighWaterFileStoreOption{allowedSymlinks: append([]string(nil), paths...)}
 }

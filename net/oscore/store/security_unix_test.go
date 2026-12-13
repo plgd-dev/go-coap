@@ -279,6 +279,83 @@ func TestNewHighWaterFileStoreAllowsAllowedSymlinkInStickyDirectory(t *testing.T
 	}
 }
 
+// makeSymlinkChain creates a private target directory, a symlink hop to it
+// and an alias symlink to the hop, all directly in root.
+func makeSymlinkChain(t *testing.T, root string) (hop, alias string) {
+	t.Helper()
+	target := filepath.Join(root, "target")
+	if err := os.Mkdir(target, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	hop = filepath.Join(root, "hop")
+	if err := os.Symlink(target, hop); err != nil {
+		t.Skipf("directory symlinks are unavailable: %v", err)
+	}
+	alias = filepath.Join(root, "alias")
+	if err := os.Symlink(hop, alias); err != nil {
+		t.Fatal(err)
+	}
+	return hop, alias
+}
+
+func TestNewHighWaterFileStoreRejectsAllowedSymlinkThroughUnallowedSymlink(t *testing.T) {
+	root := privateTempDir(t)
+	hop, alias := makeSymlinkChain(t, root)
+	_, err := NewHighWaterFileStore(
+		filepath.Join(alias, "nested"), "symlink-through-unallowed-hop", WithAllowedSymlinks(alias),
+	)
+	requireErrorContains(t, err, hop, "is a symlink")
+	if _, statErr := os.Lstat(filepath.Join(root, "target", "nested")); !os.IsNotExist(statErr) {
+		t.Fatalf("symlink target child status = %v, want not exist", statErr)
+	}
+}
+
+func TestNewHighWaterFileStoreAllowsChainOfAllowedSymlinks(t *testing.T) {
+	root := privateTempDir(t)
+	hop, alias := makeSymlinkChain(t, root)
+	if _, err := NewHighWaterFileStore(
+		filepath.Join(alias, "nested"), "chain-of-allowed-symlinks", WithAllowedSymlinks(alias, hop),
+	); err != nil {
+		t.Fatalf("NewHighWaterFileStore rejected a chain of allowed symlinks: %v", err)
+	}
+}
+
+func TestNewHighWaterFileStoreRejectsAllowedSymlinkWithParentTarget(t *testing.T) {
+	root := privateTempDir(t)
+	target := filepath.Join(root, "target")
+	if err := os.Mkdir(target, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	sub := filepath.Join(root, "sub")
+	if err := os.Mkdir(sub, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	alias := filepath.Join(sub, "alias")
+	if err := os.Symlink(filepath.Join("..", "target"), alias); err != nil {
+		t.Skipf("directory symlinks are unavailable: %v", err)
+	}
+	_, err := NewHighWaterFileStore(
+		filepath.Join(alias, "nested"), "symlink-with-parent-target", WithAllowedSymlinks(alias),
+	)
+	requireErrorContains(t, err, alias, `".." component`)
+}
+
+func TestNewHighWaterFileStoreRejectsCycleOfAllowedSymlinks(t *testing.T) {
+	root := privateTempDir(t)
+	first := filepath.Join(root, "first")
+	second := filepath.Join(root, "second")
+	if err := os.Symlink(second, first); err != nil {
+		t.Skipf("directory symlinks are unavailable: %v", err)
+	}
+	if err := os.Symlink(first, second); err != nil {
+		t.Fatal(err)
+	}
+	_, err := NewHighWaterFileStore(
+		filepath.Join(first, "nested"), "cycle-of-allowed-symlinks", WithAllowedSymlinks(first, second),
+	)
+	requireErrorContains(t, err, "too many levels of allowed OSCORE store symlinks")
+}
+
 func TestHighWaterFileStoreRejectsReplacedDirectoryBeforeOperation(t *testing.T) {
 	root := privateTempDir(t)
 	dir := filepath.Join(root, "store")

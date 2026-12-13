@@ -15,7 +15,18 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// maxStoreSymlinkDepth bounds how many allowed symlinks may be followed while
+// validating a store path, so a symlink cycle cannot recurse forever.
+const maxStoreSymlinkDepth = 40
+
 func validateStoreDirectoryPath(path string, allowedSymlinks []string) error {
+	return walkStoreDirectoryPath(path, allowedSymlinks, 0, false)
+}
+
+// walkStoreDirectoryPath checks every existing component of path: each must
+// be a directory or an allowed symlink, which is validated together with its
+// own target. Missing components end the walk, unless mustExist is set.
+func walkStoreDirectoryPath(path string, allowedSymlinks []string, depth int, mustExist bool) error {
 	absolute, err := filepath.Abs(filepath.Clean(path))
 	if err != nil {
 		return fmt.Errorf("make OSCORE store directory absolute: %w", err)
@@ -29,7 +40,7 @@ func validateStoreDirectoryPath(path string, allowedSymlinks []string) error {
 		current = filepath.Join(current, component)
 		// #nosec G703 -- current is a cleaned prefix of the caller-selected store root.
 		info, err := os.Lstat(current)
-		if errors.Is(err, os.ErrNotExist) {
+		if errors.Is(err, os.ErrNotExist) && !mustExist {
 			return nil
 		}
 		if err != nil {
@@ -37,7 +48,7 @@ func validateStoreDirectoryPath(path string, allowedSymlinks []string) error {
 		}
 		if info.Mode()&os.ModeSymlink != 0 {
 			if isAllowedStoreSymlink(current, allowedSymlinks) {
-				if err := validateAllowedStoreSymlink(current, info); err != nil {
+				if err := validateAllowedStoreSymlink(current, info, allowedSymlinks, depth); err != nil {
 					return err
 				}
 				continue
@@ -78,7 +89,11 @@ func isAllowedUnixSystemSymlink(path string) bool {
 // or root, and every component of the resolved path of the directory that
 // contains it must be trusted, so no other user can repoint, remove or
 // recreate the symlink after its target was validated.
-func validateAllowedStoreSymlink(path string, info os.FileInfo) error {
+//
+// The target is walked like the store path itself: every symlink it passes
+// through must also be allowed and is validated the same way, so resolving
+// the target never traverses a symlink that another user can repoint.
+func validateAllowedStoreSymlink(path string, info os.FileInfo, allowedSymlinks []string, depth int) error {
 	stat, ok := info.Sys().(*syscall.Stat_t)
 	if !ok {
 		return fmt.Errorf("cannot determine owner of allowed OSCORE store symlink %q", path)
@@ -89,7 +104,30 @@ func validateAllowedStoreSymlink(path string, info os.FileInfo) error {
 	if err := validateStoreSymlinkParent(path); err != nil {
 		return err
 	}
+	if err := validateStoreSymlinkHops(path, allowedSymlinks, depth); err != nil {
+		return err
+	}
 	return validateStoreSymlinkTarget(path)
+}
+
+// validateStoreSymlinkHops walks the target of an allowed symlink. A target
+// with a ".." component is rejected, because the lexical walk could then
+// check a different path than the one the kernel resolves.
+func validateStoreSymlinkHops(path string, allowedSymlinks []string, depth int) error {
+	if depth >= maxStoreSymlinkDepth {
+		return fmt.Errorf("too many levels of allowed OSCORE store symlinks at %q", path)
+	}
+	target, err := os.Readlink(path)
+	if err != nil {
+		return fmt.Errorf("read allowed OSCORE store symlink %q: %w", path, err)
+	}
+	if slices.Contains(strings.Split(filepath.ToSlash(target), "/"), "..") {
+		return fmt.Errorf("allowed OSCORE store symlink %q has a target with a \"..\" component", path)
+	}
+	if !filepath.IsAbs(target) {
+		target = filepath.Join(filepath.Dir(path), target)
+	}
+	return walkStoreDirectoryPath(target, allowedSymlinks, depth+1, true)
 }
 
 func validateStoreSymlinkParent(path string) error {
