@@ -60,7 +60,10 @@ func startDialTestServer(t *testing.T) (string, *piondtls.Config) {
 	go func() {
 		defer close(served)
 		errS := s.Serve(l)
-		assert.NoError(t, errS)
+		// The test may end and stop the server before Serve starts.
+		if !errors.Is(errS, coapNet.ErrServerClosed) {
+			assert.NoError(t, errS)
+		}
 	}()
 	t.Cleanup(func() {
 		s.Stop()
