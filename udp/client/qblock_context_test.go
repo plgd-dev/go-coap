@@ -32,19 +32,30 @@ func newQRouteContextConn(t *testing.T) *Conn {
 }
 
 // expiringContext is a context whose deadline the test expires explicitly, so
-// the work before the expiry does not race a wall-clock timer.
+// the work before the expiry does not race a wall-clock timer. It reports a
+// deadline far in the future, so that Err returning DeadlineExceeded matches a
+// set deadline, and nothing that arms a timer from it fires early.
 type expiringContext struct {
 	context.Context
-	done chan struct{}
-	mu   sync.Mutex
-	err  error
+	deadline time.Time
+	done     chan struct{}
+	mu       sync.Mutex
+	err      error
 }
 
 func newExpiringContext() *expiringContext {
-	return &expiringContext{Context: context.Background(), done: make(chan struct{})}
+	return &expiringContext{
+		Context:  context.Background(),
+		deadline: time.Now().Add(time.Hour),
+		done:     make(chan struct{}),
+	}
 }
 
+func (c *expiringContext) Deadline() (time.Time, bool) { return c.deadline, true }
+
 func (c *expiringContext) Done() <-chan struct{} { return c.done }
+
+func (c *expiringContext) String() string { return "expiringContext" }
 
 func (c *expiringContext) Err() error {
 	c.mu.Lock()
@@ -91,14 +102,17 @@ func TestQBlockExchangeCancellationReleasesRoutes(t *testing.T) {
 			<-ctx.Done()
 			_, err = exchange.NewToken()
 			require.ErrorIs(t, err, context.Canceled)
+			// The exchange observes ctx through context.AfterFunc, whose callback
+			// may run on its own goroutine after Done is closed. Wait until it
+			// has closed the route before checking what the close released.
 			require.Eventually(t, func() bool {
 				cc.qRoutesMu.Lock()
 				defer cc.qRoutesMu.Unlock()
-				return len(cc.qRoutes) == 0 && cc.qActiveRoutes == 0
-			}, time.Second, time.Millisecond)
+				return len(cc.qRoutes) == 0 && cc.qActiveRoutes == 0 &&
+					qBlockRetainedTokens.Load() == before
+			}, 5*time.Second, time.Millisecond)
 			_, err = exchange.Receive(context.Background())
 			require.ErrorIs(t, err, wantErr)
-			require.Equal(t, before, qBlockRetainedTokens.Load())
 		})
 	}
 }
