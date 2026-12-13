@@ -241,7 +241,7 @@ func TestWriteMessageContinuesOnSuccessWithBlock1(t *testing.T) {
 
 // A 2.31 Continue that asks for smaller blocks is followed by the block after
 // the bytes already sent (RFC 7959 section 2.3): 0/1/128 acknowledged with
-// 0/1/32 is followed by 4/1/32.
+// 0/1/32 is followed by 4/1/32. A repeated acknowledgement selects no block.
 func TestWriteMessageContinuesWithSmallerBlocks(t *testing.T) {
 	u := startWrittenUpload(context.Background(), t, SZX128, 300)
 	szx, num, more := decodedBlock1(t, u.first)
@@ -263,10 +263,16 @@ func TestWriteMessageContinuesWithSmallerBlocks(t *testing.T) {
 	}
 	require.Equal(t, want, got)
 
+	// A repeated acknowledgement, e.g. a duplicated ACK, selects no block.
+	next, _ = u.respond(t, codes.Continue, block1Option(t, SZX32, 0, true))
+	require.Nil(t, next)
+
 	next, _ = u.respond(t, codes.Continue, block1Option(t, SZX32, 4, true))
 	require.NotNil(t, next)
 	_, num, _ = decodedBlock1(t, next)
 	require.Equal(t, int64(5), num)
+	next, _ = u.respond(t, codes.Continue, block1Option(t, SZX32, 4, true))
+	require.Nil(t, next)
 }
 
 // Once the context of a request written by WriteMessage is done, its transfer

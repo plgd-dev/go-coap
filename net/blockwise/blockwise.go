@@ -379,6 +379,10 @@ type sendingMessage struct {
 	// Both change only under mutex.
 	block1SZX    SZX
 	block1SZXSet bool
+	// block1Acknowledged is the number of bytes of the body that the peer
+	// acknowledged, so a repeated acknowledgement selects no block. It
+	// changes only under mutex.
+	block1Acknowledged int64
 	// stopContext unregisters the function that removes a request written
 	// with WriteMessage once its context is done; see bindWrittenRequest.
 	stopContext atomic.Pointer[func() bool]
@@ -3826,7 +3830,10 @@ func (b *BlockWise[C]) continueSelectedSendingMessage(w *responsewriter.Response
 	if sending.answersAnotherRequest(selected.method) {
 		return false, nil, fmt.Errorf("handleSendingMessage: cannot continue sending message for token(%v): %w", r.Token(), errBlock2TransferReplaced)
 	}
-	block = nextBlock1(sending, block, maxSZX, maxMessageSize)
+	block, err = nextBlock1(sending, block, maxSZX, maxMessageSize)
+	if err != nil {
+		return false, nil, fmt.Errorf("handleSendingMessage: cannot continue sending message for token(%v): %w", r.Token(), err)
+	}
 	sendMessage, more, err := b.createSendingMessage(sending.Message, maxSZX, maxMessageSize, block)
 	if err != nil {
 		return false, nil, fmt.Errorf("handleSendingMessage: cannot create sending message: %w", err)
@@ -3844,29 +3851,39 @@ func (b *BlockWise[C]) continueSelectedSendingMessage(w *responsewriter.Response
 // acknowledged block has the number in ack and the size of the block sent; a
 // smaller size in ack is that of the later blocks, which start after the bytes
 // already sent (RFC 7959 section 2.3): an acknowledgement 0/1/32 of the block
-// 0/1/128 is followed by the block 4/1/32. The caller holds sending.mutex.
-func nextBlock1(sending *sendingMessage, ack uint32, maxSZX SZX, maxMessageSize uint32) uint32 {
+// 0/1/128 is followed by the block 4/1/32. A repeated acknowledgement, e.g. a
+// duplicated ACK, selects no block: errBlock1AlreadyAcknowledged. The caller
+// holds sending.mutex.
+func nextBlock1(sending *sendingMessage, ack uint32, maxSZX SZX, maxMessageSize uint32) (uint32, error) {
 	if !sending.block1SZXSet {
-		return ack
+		return ack, nil
 	}
 	szx, num, more, err := DecodeBlockOption(ack)
 	if err != nil {
-		return ack
+		return 0, fmt.Errorf("cannot decode Block1 option: %w", err)
 	}
 	sent := sending.block1SZX
+	end := num*sent.Size() + bufferSize(sent, maxMessageSize)
+	if end <= sending.block1Acknowledged {
+		return 0, errBlock1AlreadyAcknowledged
+	}
+	sending.block1Acknowledged = end
 	// A peer may only ask for smaller blocks.
 	next := min(getSzx(szx, maxSZX), sent)
 	sending.block1SZX = next
 	if next == sent {
-		return ack
+		return ack, nil
 	}
-	end := num*sent.Size() + bufferSize(sent, maxMessageSize)
 	adjusted, err := EncodeBlockOption(next, (end-bufferSize(next, maxMessageSize))/next.Size(), more)
 	if err != nil {
-		return ack
+		return 0, fmt.Errorf("cannot encode Block1 option: %w", err)
 	}
-	return adjusted
+	return adjusted, nil
 }
+
+// errBlock1AlreadyAcknowledged reports an acknowledgement of a Block1 block
+// that the peer acknowledged before, whose next block was already sent.
+var errBlock1AlreadyAcknowledged = errors.New("the Block1 block was already acknowledged")
 
 // isFetchObservationResponse reports whether sending is a response of a FETCH
 // observation: a notification or the final response that ended it. Only those
