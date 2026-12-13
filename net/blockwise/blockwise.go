@@ -377,6 +377,11 @@ type sendingMessage struct {
 	// from the cache clears.
 	local        bool
 	localCounted atomic.Bool
+	// tokenless marks the response to a request without a token. Such a
+	// transfer is stored under a key derived from the request itself, so
+	// invalidateObservationTransfers drops it rather than only unindexing it.
+	// It is set before the transfer is stored and does not change.
+	tokenless bool
 	// block1 is the progress of the upload of a request sent in Block1
 	// blocks. It changes only under mutex.
 	block1 block1Progress
@@ -502,6 +507,9 @@ type sendingMatch struct {
 	// local marks a request that the application sent with WriteMessage; see
 	// sendingMessage.local.
 	local bool
+	// tokenless marks the response to a request without a token; see
+	// sendingMessage.tokenless.
+	tokenless bool
 }
 
 func newSendingMessage(msg *pool.Message) *sendingMessage {
@@ -2585,8 +2593,22 @@ func (b *BlockWise[C]) trackWrittenResponseReserving(response *pool.Message, end
 	return sendingMatch{identity: identity}, release, nil
 }
 
-// invalidateObservationTransfers invalidates cached GET transfers for an endpoint
-// and OSCORE identity. When matchingKey is non-nil, it further restricts by request key.
+// invalidateObservationTransfers invalidates the cached transfers of responses
+// to GET requests of an endpoint and OSCORE identity, so that a Block2
+// continuation does not combine blocks of two representations (RFC 7959
+// sections 2.4 and 2.6). When matchingKey is non-nil, as for an Observe
+// registration, only the transfers of that request are invalidated. When it is
+// nil, as for a notification written with WriteMessage, which does not say
+// which resource it belongs to, the transfers of every resource of that
+// endpoint and identity are invalidated; transfers of other OSCORE identities,
+// or of unprotected requests when the notification is protected and the other
+// way round, are kept.
+//
+// The transfer of a request without a token is stored under a key derived
+// from the request (scoped to its OSCORE identity), which a later request of
+// the same resource maps to again, so it is dropped. The transfer of a request
+// with a token is only unindexed: a continuation with another token no longer
+// finds it, while one with the original token still does.
 func (b *BlockWise[C]) invalidateObservationTransfers(endpoint string, matchingKey *blockwiseKey, identity blockProtectionIdentity) {
 	var drop map[blockwiseKey]*cache.Element[*sendingMessage]
 	b.sendingMessagesCache.Range(func(key blockwiseKey, element *cache.Element[*sendingMessage]) bool {
@@ -2600,10 +2622,7 @@ func (b *BlockWise[C]) invalidateObservationTransfers(endpoint string, matchingK
 		sendingMatchingKey := sending.matchingKey.Load()
 		if !sendingMatchingKey.isZero() &&
 			(matchingKey == nil || sendingMatchingKey == *matchingKey) {
-			// A tokenless transfer is stored under its matching key, scoped
-			// to the OSCORE identity of its request like any request
-			// exchange key; a transfer with a token is only unindexed.
-			if key == scopeExchangeKeyToIdentity(sendingMatchingKey, identity) {
+			if sending.tokenless {
 				if drop == nil {
 					drop = make(map[blockwiseKey]*cache.Element[*sendingMessage])
 				}
@@ -4027,6 +4046,7 @@ func (b *BlockWise[C]) handleReceivedMessage(
 	match := getSendingMatch(&ctx.requestKeys, w.Message(), ctx.identity)
 	match.payload = received.payload.or(assembledPayload)
 	match.reserved = reservation.coversOwnResponse()
+	match.tokenless = len(received.token) == 0
 	// The response to a FETCH registration is stored as a notification of
 	// the registration: only while it is current. A request replaces or ends
 	// an observation with its token (RFC 7641 section 4.1) only once the
@@ -4690,6 +4710,7 @@ func (b *BlockWise[C]) startSendingTransfer(w *responsewriter.ResponseWriter[C],
 	sending.endpoint = match.endpoint
 	sending.identity = match.identity
 	sending.local = match.local
+	sending.tokenless = match.tokenless
 	if isRequestCode(sendingMessage.Code()) {
 		sending.block1.recordFirst(sendingMessage)
 		sending.protectedRequest = originalSendingMessage.HasOption(message.OSCORE)
