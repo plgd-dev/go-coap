@@ -429,8 +429,8 @@ func TestWriteMessageAsyncCleanupNonConfirmable(t *testing.T) {
 }
 
 // TestWriteMessageAsyncCleanupOnPanic checks that a write that panics leaves
-// no exchange registered and runs the cleanup exactly once, for a
-// confirmable and a non-confirmable message.
+// no exchange registered, releases its outstanding interaction and runs the
+// cleanup exactly once, for a confirmable and a non-confirmable message.
 func TestWriteMessageAsyncCleanupOnPanic(t *testing.T) {
 	for _, typ := range []message.Type{message.Confirmable, message.NonConfirmable} {
 		t.Run(typ.String(), func(t *testing.T) {
@@ -449,6 +449,12 @@ func TestWriteMessageAsyncCleanupOnPanic(t *testing.T) {
 			require.Equal(t, 1, cleaned)
 			_, registered := cc.midHandlerContainer.Load(9)
 			require.False(t, registered, "the exchange of a write that panicked is closed")
+			// The NSTART slot (RFC 7252 section 4.7) that the confirmable
+			// message took is released, so that another one can be sent.
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			require.NoError(t, cc.acquireOutstandingInteraction(ctx), "the outstanding interaction is released")
+			cc.releaseOutstandingInteraction()
 		})
 	}
 }
@@ -479,12 +485,6 @@ func qNotificationRecordOf(t *testing.T, cc *Conn, session *recordingSession, ob
 	return 0, qNotificationRecord{}
 }
 
-// TestQBlockLateRecordOfReplacedRegistration checks that the record of a
-// notification payload of a registration, made after a newer registration
-// with the same token arrived, as by a payload job that was already running,
-// cannot end the newer registration with a Reset, while a Reset to a
-// notification of the newer registration still ends it (RFC 7641 sections
-// 3.6, 4.1 and 4.5).
 // qRegistrationHarness drives the Q-Block observations of a connection with
 // the token "observe".
 type qRegistrationHarness struct {
@@ -544,6 +544,12 @@ func newQRegistrationHarness(t *testing.T) qRegistrationHarness {
 	return qRegistrationHarness{cc: cc, session: session, register: register, notify: notify, reset: reset}
 }
 
+// TestQBlockLateRecordOfReplacedRegistration checks that the record of a
+// notification payload of a registration, made after a newer registration
+// with the same token arrived, as by a payload job that was already running,
+// cannot end the newer registration with a Reset, while a Reset to a
+// notification of the newer registration still ends it (RFC 7641 sections
+// 3.6, 4.1 and 4.5).
 func TestQBlockLateRecordOfReplacedRegistration(t *testing.T) {
 	h := newQRegistrationHarness(t)
 	cc, session, register, notify, reset := h.cc, h.session, h.register, h.notify, h.reset

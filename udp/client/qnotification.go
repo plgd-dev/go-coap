@@ -129,6 +129,8 @@ func (r *qNotificationRecords) removeToken(token message.Token) {
 // for the registration observation. The records of another registration with
 // the same token are kept.
 func (r *qNotificationRecords) removeObservation(token message.Token, observation blockwise.QBlockObservation) {
+	// The records are indexed by message ID only; byToken just lets a token
+	// without records skip the scan.
 	if _, ok := r.byToken[string(token)]; !ok {
 		return
 	}
@@ -361,7 +363,12 @@ func (cc *Conn) handleQNotificationAcknowledgement(msg *pool.Message) {
 // newer registration with the same token (RFC 7641 section 4.1) may have
 // recorded a notification since the cancellation, and a Reset to it must
 // still end the newer registration (RFC 7641 section 4.5). A record that does
-// not know its registration forgets the records of its token.
+// not know its registration forgets the records of its token, including those
+// of a registration known to them: its Reset canceled whatever registration
+// its token then had (CancelQBlockObservation), so a newer registration with
+// the token is gone as well, and keeping its records would only hold room
+// until they expire or their exchanges end, as a Reset to them would cancel
+// nothing.
 func (cc *Conn) forgetQNotificationsOf(record qNotificationRecord) {
 	if record.observation.IsZero() {
 		cc.forgetQNotificationToken(record.token)
