@@ -353,3 +353,65 @@ func TestQBlock2RejectedNonContinueStaysRetryable(t *testing.T) {
 	require.Zero(t, calls)
 	require.Len(t, cc.jobs, 1, "the rejected Continue must be scheduled when asked again")
 }
+
+// TestQBlock2DeferredRejectedContinueStaysRetryable checks that a NON
+// Continue whose set is scheduled only after its first payload is written,
+// and then rejected, can be asked for again.
+func TestQBlock2DeferredRejectedContinueStaysRetryable(t *testing.T) {
+	engine := newQ2ValidationEngine(t)
+	cc := engine.cc
+	const blocks = 25
+	request := qTestRequest(t, "deferred", q2Control{num: 0, more: true})
+	request.SetMessageID(1)
+	_, calls := dispatchQ2Request(t, engine, request, blocks)
+	require.Equal(t, 1, calls)
+	cc.jobs = make(map[string]qBlockTestJob)
+
+	continueRequest := qTestRequest(t, "deferred", q2Control{num: 10, more: true}, q2Control{num: 11})
+	continueRequest.SetMessageID(2)
+	ctx, afterWrite := responsewriter.WithPostWriteCallbacks(continueRequest.Context())
+	continueRequest.SetContext(ctx)
+	cc.scheduleErr = ErrQBlockScheduleFull
+	response, calls := dispatchQ2Request(t, engine, continueRequest, blocks)
+	require.Zero(t, calls)
+	require.Equal(t, int64(10), q2BlockNum(t, response))
+	afterWrite()
+	require.Empty(t, cc.jobs)
+
+	cc.scheduleErr = nil
+	retry := qTestRequest(t, "deferred", q2Control{num: 10, more: true})
+	retry.SetMessageID(3)
+	_, calls = dispatchQ2Request(t, engine, retry, blocks)
+	require.Zero(t, calls)
+	require.Len(t, cc.jobs, 1, "the rejected Continue must be scheduled when asked again")
+}
+
+// TestQBlock2SetClaims checks that a claimed set suppresses a delayed
+// Continue while it is scheduled and once it is sent, and that failed claims
+// release only themselves, even when they overlap.
+func TestQBlock2SetClaims(t *testing.T) {
+	engine := newQ2ValidationEngine(t)
+	request := qTestRequest(t, "claims", q2Control{num: 0, more: true})
+	_, calls := dispatchQ2Request(t, engine, request, 40)
+	require.Equal(t, 1, calls)
+	require.Len(t, engine.q2Senders, 1)
+	var key string
+	for key = range engine.q2Senders {
+		break
+	}
+
+	finish10, sent := engine.claimQ2Set(key, 10)
+	require.False(t, sent)
+	finish20, sent := engine.claimQ2Set(key, 20)
+	require.False(t, sent)
+	_, sent = engine.claimQ2Set(key, 20)
+	require.True(t, sent, "a set being scheduled is not claimed twice")
+	finish10(ErrQBlockScheduleFull)
+	finish20(ErrQBlockScheduleFull)
+
+	finish, sent := engine.claimQ2Set(key, 10)
+	require.False(t, sent, "failed claims must leave the earlier progress")
+	finish(nil)
+	_, sent = engine.claimQ2Set(key, 10)
+	require.True(t, sent, "a scheduled set is not sent again")
+}

@@ -58,6 +58,9 @@ type q2SendTransfer struct {
 	// borrows while it copies its body outside q2SendMu. Retiring the transfer
 	// then leaves its bytes charged until that replacement settles.
 	quotaLent bool
+	// setClaims counts the whole-body NON requests, by NUM, whose set is
+	// being scheduled (claimQ2Set).
+	setClaims map[int64]int
 }
 
 // q2AsyncWaiter is a CON payload job parked on its transfer while another
@@ -151,11 +154,11 @@ func (b *Engine[C]) handleQBlock2(
 		b.cc.ReleaseMessage(response)
 		return ErrInvalidOptionBlock2
 	}
-	undo := noQ2Undo
+	finish := finishNoQ2Claim
 	if request.Type() == message.NonConfirmable {
 		var handled bool
 		var prepareErr error
-		handled, undo, prepareErr = b.prepareQ2NonSend(request, key, szx, nums, count, wholeBody)
+		handled, finish, prepareErr = b.prepareQ2NonSend(request, key, szx, nums, count, wholeBody)
 		if handled || prepareErr != nil {
 			b.cc.ReleaseMessage(response)
 			return prepareErr
@@ -172,11 +175,7 @@ func (b *Engine[C]) handleQBlock2(
 		b.supersedeQ2Responses(identity)
 	}
 	w.SetMessage(response)
-	if err := b.continueQ2Response(request, key, szx, nums, count, wholeBody); err != nil {
-		undo()
-		return err
-	}
-	return nil
+	return b.continueQ2Response(request, key, szx, nums, count, wholeBody, finish)
 }
 
 func (b *Engine[C]) negotiateQBlock2(r *pool.Message, maxSZX SZX) (SZX, int64, bool, bool, error) {
@@ -471,52 +470,69 @@ func (b *Engine[C]) buildSingleQBlock2Response(request, response *pool.Message, 
 	return nil
 }
 
-// noQ2Undo is the undo of a set that claimQ2Set did not mark.
-func noQ2Undo() {
-	// Nothing was marked, so there is nothing to restore.
+// finishNoQ2Claim finishes a request that claimed no set.
+func finishNoQ2Claim(error) {
+	// No set was claimed, so there is nothing to record or release.
 }
 
-// claimQ2Set marks the set from num of a whole-body NON request as sent, so
-// that a delayed Continue does not retransmit it, and reports whether it was
-// already sent. The returned undo removes the mark again if the set could
-// not be scheduled, so that the request stays retryable.
-func (b *Engine[C]) claimQ2Set(key string, num int64) (func(), bool) {
+// claimQ2Set claims the set from num for a whole-body NON request while it
+// is scheduled, and reports whether the set was already sent or claimed, so
+// that a delayed Continue does not retransmit it. The returned finish must
+// be called with the result of scheduling the set: on success the set counts
+// as sent; on failure only this claim is released, so the request stays
+// retryable and other claims and the progress already made are kept.
+func (b *Engine[C]) claimQ2Set(key string, num int64) (func(error), bool) {
 	b.q2SendMu.Lock()
 	defer b.q2SendMu.Unlock()
 	transfer := b.q2Senders[key]
 	if transfer == nil {
-		return noQ2Undo, false
+		return finishNoQ2Claim, false
 	}
 	// A delayed Continue must not retransmit a set already sent.
-	if num != 0 && num <= transfer.sentThrough {
+	if num != 0 && (num <= transfer.sentThrough || num <= maxQ2Claim(transfer.setClaims)) {
 		return nil, true
 	}
-	previous := transfer.sentThrough
-	transfer.sentThrough = num
-	return func() {
+	if transfer.setClaims == nil {
+		transfer.setClaims = make(map[int64]int)
+	}
+	transfer.setClaims[num]++
+	return func(err error) {
 		b.q2SendMu.Lock()
 		defer b.q2SendMu.Unlock()
-		if b.q2Senders[key] == transfer && transfer.sentThrough == num {
-			transfer.sentThrough = previous
+		if transfer.setClaims[num]--; transfer.setClaims[num] <= 0 {
+			delete(transfer.setClaims, num)
+		}
+		if err == nil && b.q2Senders[key] == transfer {
+			transfer.sentThrough = max(transfer.sentThrough, num)
 		}
 	}, false
 }
 
+// maxQ2Claim returns the largest NUM in claims, or -1.
+func maxQ2Claim(claims map[int64]int) int64 {
+	largest := int64(-1)
+	for num := range claims {
+		largest = max(largest, num)
+	}
+	return largest
+}
+
 // prepareQ2NonSend prepares the payloads of a NON request and reports
 // whether it handled them. When it did not, the caller sends them and calls
-// the returned undo if it cannot schedule them.
-func (b *Engine[C]) prepareQ2NonSend(r *pool.Message, key string, szx SZX, nums []int64, count int64, wholeBody bool) (bool, func(), error) {
-	undo := noQ2Undo
+// the returned finish with the result of scheduling them.
+func (b *Engine[C]) prepareQ2NonSend(r *pool.Message, key string, szx SZX, nums []int64, count int64, wholeBody bool) (bool, func(error), error) {
+	finish := finishNoQ2Claim
 	if wholeBody {
 		var sent bool
-		if undo, sent = b.claimQ2Set(key, nums[0]); sent {
+		if finish, sent = b.claimQ2Set(key, nums[0]); sent {
 			return true, nil, nil
 		}
 	}
 	transport, ok := any(b.cc).(Transport)
 	if !ok {
-		undo()
-		return false, nil, errors.New("Q-Block burst transport is unavailable")
+		err := errors.New("Q-Block burst transport is unavailable")
+		finish(err)
+		return false, nil, err
 	}
 	b.q2SendMu.Lock()
 	transfer := b.q2Senders[key]
@@ -537,25 +553,33 @@ func (b *Engine[C]) prepareQ2NonSend(r *pool.Message, key string, szx SZX, nums 
 			transport: transport, key: key, token: r.Token(), szx: szx, mode: r.Type(),
 			nums: nums, count: count, wholeBody: true,
 		}, recoveryUntil)
-		if err != nil {
-			undo()
-		}
+		finish(err)
 		return true, nil, err
 	}
-	return false, undo, nil
+	return false, finish, nil
 }
 
-func (b *Engine[C]) continueQ2Response(r *pool.Message, key string, szx SZX, nums []int64, count int64, wholeBody bool) error {
+// continueQ2Response schedules the payloads after the first one and calls
+// finish with the result, also when scheduling is deferred until the first
+// payload is written.
+func (b *Engine[C]) continueQ2Response(r *pool.Message, key string, szx SZX, nums []int64, count int64, wholeBody bool,
+	finish func(error),
+) error {
 	if len(nums) <= 1 && (!wholeBody || nums[len(nums)-1]+1 >= count) {
+		finish(nil)
 		return nil
 	}
-	return b.scheduleQ2Continuation(r, key, szx, nums, count, wholeBody)
+	return b.scheduleQ2Continuation(r, key, szx, nums, count, wholeBody, finish)
 }
 
-func (b *Engine[C]) scheduleQ2Continuation(r *pool.Message, key string, szx SZX, nums []int64, count int64, wholeBody bool) error {
+func (b *Engine[C]) scheduleQ2Continuation(r *pool.Message, key string, szx SZX, nums []int64, count int64, wholeBody bool,
+	finish func(error),
+) error {
 	transport, ok := any(b.cc).(Transport)
 	if !ok {
-		return errors.New("Q-Block burst transport is unavailable")
+		err := errors.New("Q-Block burst transport is unavailable")
+		finish(err)
+		return err
 	}
 	// The first payload is piggybacked by the caller. Subsequent payloads
 	// share its reliability mode and pass through the connection worker.
@@ -578,7 +602,9 @@ func (b *Engine[C]) scheduleQ2Continuation(r *pool.Message, key string, szx SZX,
 		count: count, wholeBody: wholeBody, recovery: !wholeBody,
 	}
 	schedule := func() error {
-		return b.scheduleQ2Set(ctx, job, time.Now().Add(delay))
+		err := b.scheduleQ2Set(ctx, job, time.Now().Add(delay))
+		finish(err)
+		return err
 	}
 	if responsewriter.AfterWrite(r.Context(), func() {
 		if err := schedule(); err != nil {
