@@ -107,6 +107,7 @@ func runQ2Jobs(t *testing.T, cc *qTestTransport) []int64 {
 			require.NoError(t, job.run())
 		}
 	}
+	require.Empty(t, cc.jobs, "the scheduled Q-Block2 jobs must finish")
 	nums := make([]int64, 0, len(cc.sent))
 	for _, msg := range cc.sent {
 		nums = append(nums, q2BlockNum(t, msg))
@@ -145,14 +146,91 @@ func TestQBlock2MoreOptionsThanMaxPayloads(t *testing.T) {
 // does not keep a later block out (RFC 9177 Section 4.4).
 func TestQBlock2CoveredOptionsDoNotUseMaxPayloads(t *testing.T) {
 	engine := newQ2ValidationEngine(t)
-	maxPayloads := DefaultConfig().MaxPayloads
-	controls := []q2Control{{num: 0, more: true}}
-	for num := int64(1); num <= maxPayloads; num++ {
+	require.Equal(t, int64(10), engine.config.MaxPayloads)
+	// 1 and 11 imply the rest of their sets, which 2-9 and 12-19 ask for
+	// again. Only 1, 11 and 20-27 add a block: 10 options, so 28 is left out.
+	controls := make([]q2Control, 0, 28)
+	controls = append(controls, q2Control{num: 1, more: true})
+	for _, num := range q2Range(2, 9) {
 		controls = append(controls, q2Control{num: num})
 	}
-	requested, _, err := engine.q2RequestedBlocks(qTestRequest(t, "covered", controls...), SZX16, 2*maxPayloads)
+	controls = append(controls, q2Control{num: 11, more: true})
+	for _, num := range q2Range(12, 28) {
+		controls = append(controls, q2Control{num: num})
+	}
+	requested, wholeBody, err := engine.q2RequestedBlocks(qTestRequest(t, "covered", controls...), SZX16, 40)
 	require.NoError(t, err)
-	require.Equal(t, q2Range(0, maxPayloads), requested)
+	require.False(t, wholeBody)
+	require.Equal(t, append(q2Range(1, 9), q2Range(11, 27)...), requested)
+}
+
+// TestQBlock2WholeBodyWithCoveredOptions checks that a first option asking
+// for the entire body (NUM 0, M bit set) does so whatever options follow
+// (RFC 9177 Section 4.4), and that each block is sent once.
+func TestQBlock2WholeBodyWithCoveredOptions(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		controls []q2Control
+	}{
+		{"single", []q2Control{{num: 0, more: true}}},
+		{"covered", []q2Control{{num: 0, more: true}, {num: 1}}},
+		{"later set", []q2Control{{num: 0, more: true}, {num: 1}, {num: 15, more: true}, {num: 22}}},
+	} {
+		for _, typ := range []message.Type{message.NonConfirmable, message.Confirmable} {
+			t.Run(tc.name+"/"+typ.String(), func(t *testing.T) {
+				engine := newQ2ValidationEngine(t)
+				const blocks = 25
+				request := qTestRequest(t, "whole", tc.controls...)
+				request.SetType(typ)
+				request.SetMessageID(7)
+				response, calls := dispatchQ2Request(t, engine, request, blocks)
+				require.Equal(t, 1, calls)
+				require.Equal(t, codes.Content, response.Code())
+				require.Equal(t, int64(0), q2BlockNum(t, response))
+				require.Equal(t, q2Range(1, blocks-1), runQ2Jobs(t, engine.cc))
+			})
+		}
+	}
+}
+
+// TestQBlock2InvalidOptionAfterMaxPayloadsRejected checks that an option
+// beyond the first MaxPayloads ones is still validated before the handler
+// runs (RFC 9177 Section 4.4).
+func TestQBlock2InvalidOptionAfterMaxPayloadsRejected(t *testing.T) {
+	engine := newQ2ValidationEngine(t)
+	maxPayloads := DefaultConfig().MaxPayloads
+	nums := append(q2Range(0, maxPayloads+1), maxPayloads+1)
+	response, calls := dispatchQ2Request(t, engine, q2ConRequest(t, "late", nums...), int(maxPayloads)+5)
+	require.Zero(t, calls)
+	require.Equal(t, codes.BadRequest, response.Code())
+}
+
+// TestQBlock2MalformedFirstOptionRejected checks that a reserved SZX in the
+// first option and Observe on a request for missing blocks are answered with
+// 4.00 (RFC 7959 Section 2.2, RFC 9177 Section 4.5), not with 4.02, which
+// would tell the client that Q-Block2 is not supported (RFC 9177 Section 4.1).
+func TestQBlock2MalformedFirstOptionRejected(t *testing.T) {
+	reserved := q2ConRequest(t, "szx")
+	reserved.AddOptionUint32(message.QBlock2, 7)
+	missing := q2ConRequest(t, "observe-missing", 3)
+	missing.SetObserve(0)
+	several := q2ConRequest(t, "observe-several", 0, 1)
+	several.SetObserve(0)
+	for _, tc := range []struct {
+		name    string
+		request *pool.Message
+	}{
+		{"reserved SZX", reserved},
+		{"Observe with missing block", missing},
+		{"Observe with several options", several},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			engine := newQ2ValidationEngine(t)
+			response, calls := dispatchQ2Request(t, engine, tc.request, 3)
+			require.Zero(t, calls)
+			require.Equal(t, codes.BadRequest, response.Code())
+		})
+	}
 }
 
 // TestQBlock2InvalidRequestRejectedBeforeHandler checks that Q-Block2 options
@@ -195,6 +273,8 @@ func TestQBlock2NonIdempotentBlocksBeyondBody(t *testing.T) {
 	response, calls := dispatchQ2RequestCode(t, engine, post(), codes.Changed, 3)
 	require.Equal(t, codes.Changed, response.Code())
 	require.Equal(t, 1, calls)
+	require.Equal(t, int64(0), q2BlockNum(t, response))
+	require.Equal(t, []int64{1}, runQ2Jobs(t, engine.cc))
 
 	response, calls = dispatchQ2RequestCode(t, engine, post(), codes.Changed, 3)
 	require.Equal(t, codes.Changed, response.Code())
@@ -210,13 +290,11 @@ func TestQBlock2BlocksBeyondBodyAfterHandler(t *testing.T) {
 	response, calls := dispatchQ2Request(t, engine, request, 3)
 	require.Equal(t, 1, calls)
 	require.Equal(t, codes.Content, response.Code())
-
-	requested, _, err := engine.q2RequestedBlocks(request, SZX16, 3)
-	require.NoError(t, err)
-	require.Equal(t, []int64{0, 2}, requested)
+	require.Equal(t, int64(0), q2BlockNum(t, response))
+	require.Equal(t, []int64{2}, runQ2Jobs(t, engine.cc))
 
 	// The requested blocks must still increase (RFC 9177 Section 4.4).
-	_, _, err = engine.q2RequestedBlocks(q2ConRequest(t, "order", 0, 50, 2), SZX16, 3)
+	_, _, err := engine.q2RequestedBlocks(q2ConRequest(t, "order", 0, 50, 2), SZX16, 3)
 	require.ErrorIs(t, err, ErrInvalidOptionBlock2)
 
 	// A block beyond a retained representation is rejected before the
@@ -234,8 +312,6 @@ func TestQBlock2EmptyBodyIgnoresBlocksBeyondBody(t *testing.T) {
 	response, calls := dispatchQ2Request(t, engine, request, 0)
 	require.Equal(t, 1, calls)
 	require.Equal(t, codes.Content, response.Code())
-
-	requested, _, err := engine.q2RequestedBlocks(request, SZX16, 1)
-	require.NoError(t, err)
-	require.Equal(t, []int64{0}, requested)
+	require.Equal(t, int64(0), q2BlockNum(t, response))
+	require.Empty(t, runQ2Jobs(t, engine.cc))
 }

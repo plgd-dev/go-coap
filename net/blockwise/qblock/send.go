@@ -163,8 +163,9 @@ func (b *Engine[C]) handleQBlock2(
 	}
 	if single {
 		// Only a newer representation that is sent supersedes retained ones.
-		// A single-block response is never retained, so no transfer exists
-		// under key and prepareQ2NonSend never holds it back: it is sent.
+		// A single-block response is never retained, so normally no transfer
+		// exists under key and prepareQ2NonSend does not hold it back: it is
+		// sent.
 		b.supersedeQ2Responses(identity)
 	}
 	w.SetMessage(response)
@@ -234,17 +235,22 @@ func (b *Engine[C]) parseQBlock2(r *pool.Message) (SZX, int64, bool, error) {
 	if err != nil {
 		return 0, 0, false, ErrInvalidOptionBlock2
 	}
+	// A reserved SZX of 7 leads to 4.00 (RFC 7959 Section 2.2), as in any
+	// later option; 4.02 would tell the client that Q-Block2 is not supported
+	// (RFC 9177 Section 4.1).
 	szx, num, more, err := DecodeQBlockOption(value)
 	if err != nil || szx > qBlockMaxSZX {
-		return 0, 0, false, errQBlockBadOption
+		return 0, 0, false, ErrInvalidOptionBlock2
 	}
 	if requestedErr := validQ2RequestedOptions(r, szx); requestedErr != nil {
 		return 0, 0, false, requestedErr
 	}
 	if r.HasOption(message.Observe) {
 		observe, observeErr := r.Observe()
+		// A request for missing blocks must not carry Observe (RFC 9177
+		// Section 4.5): the request is malformed, so 4.00, not 4.02.
 		if observeErr != nil || observe > 1 || num != 0 || optionCount(r, message.QBlock2) != 1 {
-			return 0, 0, false, errQBlockBadOption
+			return 0, 0, false, ErrInvalidOptionBlock2
 		}
 	}
 	return szx, num, more, nil
@@ -555,6 +561,11 @@ func (b *Engine[C]) scheduleQ2Continuation(r *pool.Message, key string, szx SZX,
 // the MAX_PAYLOADS_SET after NUM (RFC 9177 Section 4.4), are bounded by
 // q2MaxImpliedBlocks, so a request yields at most MaxPayloads+256 numbers.
 // The client asks again for the blocks left out (RFC 9177 Section 7.2).
+// A first option with the M bit set and NUM a multiple of MAX_PAYLOADS asks
+// for the entire body, or for the rest of it from NUM on (Continue), whatever
+// other options follow (RFC 9177 Section 4.4). Their NUMs are larger, so the
+// blocks they ask for are part of it: they are validated but select nothing,
+// and each block is sent once.
 // The first requested block is always below count when this is reached: the
 // handler runs only for NUM 0 and a body has at least one block, and a
 // retained representation fails to build a block beyond its body earlier.
@@ -562,7 +573,6 @@ func (b *Engine[C]) q2RequestedBlocks(r *pool.Message, szx SZX, count int64) ([]
 	var selection q2Selection
 	previous := int64(-1)
 	wholeBody := false
-	single := optionCount(r, message.QBlock2) == 1
 	for _, option := range r.Options() {
 		if option.ID != message.QBlock2 {
 			continue
@@ -571,13 +581,15 @@ func (b *Engine[C]) q2RequestedBlocks(r *pool.Message, szx SZX, count int64) ([]
 		if err != nil {
 			return nil, false, err
 		}
+		first := previous < 0
 		previous = num
-		if num >= count || !selection.admit(num, b.config.MaxPayloads) || !more {
+		if wholeBody || num >= count {
 			continue
 		}
-		if num%b.config.MaxPayloads == 0 && single {
-			wholeBody = true
+		if !selection.admit(num, b.config.MaxPayloads) || !more {
+			continue
 		}
+		wholeBody = first && num%b.config.MaxPayloads == 0
 		selection.nums, selection.implied = appendQ2Implied(selection.nums, b.config.setLast(num, count), selection.implied)
 	}
 	return selection.nums, wholeBody, nil
@@ -628,13 +640,19 @@ const q2MaxImpliedBlocks = maxQBlockPayloads
 
 // q2Covered reports whether an earlier option already implied num, so a
 // block requested twice is sent once (RFC 9177 Section 4.4). Such an option
-// adds no block, so it does not count against MaxPayloads.
+// adds no block, so it does not count against MaxPayloads. nums is strictly
+// increasing and NUMs that do not increase are rejected before this
+// (decodeQ2RequestedOption), so num is above every explicit NUM in nums and
+// can only fall within blocks an earlier M bit implied.
 func q2Covered(nums []int64, num int64) bool {
 	return len(nums) > 0 && num <= nums[len(nums)-1]
 }
 
 // appendQ2Implied appends the blocks after the last number in nums up to last,
 // while fewer than q2MaxImpliedBlocks were implied, and returns the new count.
+// For an option covered by an earlier M bit, last is the end of the same
+// MAX_PAYLOADS_SET, which that M bit already reached unless the bound stopped
+// it, so nothing more is appended.
 func appendQ2Implied(nums []int64, last int64, implied int) ([]int64, int) {
 	for num := nums[len(nums)-1] + 1; num <= last && implied < q2MaxImpliedBlocks; num++ {
 		nums = append(nums, num)
