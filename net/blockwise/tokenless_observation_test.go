@@ -235,6 +235,29 @@ func TestObserveInvalidatesCompletedTokenlessBlock2Transfer(t *testing.T) {
 }
 
 // A tokenless GET with Observe that the handler answers without Observe is
+// stored under a key that keeps Observe. Once its last block was sent to a
+// continuation with a changed token, it is no longer indexed; a registration
+// of the resource with a token still drops it, so a later tokenless block
+// asked for with Observe is not served from the superseded representation.
+func TestRegistrationInvalidatesCompletedTokenlessDeclinedRegistration(t *testing.T) {
+	for _, tt := range tokenlessObservationIdentities() {
+		t.Run(tt.name, func(t *testing.T) {
+			s := newTokenlessObservationServer(t)
+			s.declineObserve = true
+			require.Equal(t, block('A'), s.send(tokenlessObservationRequest{info: tt.info, path: "/a", observe: true}))
+			require.Equal(t, block('A'), s.send(tokenlessObservationRequest{info: tt.info, path: "/a", token: message.Token{0x33}, blockNum: 2}))
+			require.Equal(t, int32(1), s.calls.Load(), "the last block must be served from the transfer")
+			s.declineObserve = false
+			s.version.Store('B')
+			require.Equal(t, []byte(tokenlessObservationNotified), s.send(tokenlessObservationRequest{info: tt.info, path: "/a", token: message.Token{0x55}, observe: true}))
+			s.declineObserve = true
+			require.Equal(t, block('B'), s.send(tokenlessObservationRequest{info: tt.info, path: "/a", observe: true, blockNum: 1}))
+			require.Equal(t, int32(2), s.calls.Load(), "the continuation must not be served from the dropped transfer")
+		})
+	}
+}
+
+// A tokenless GET with Observe that the handler answers without Observe is
 // stored under a key that keeps Observe, scoped to the OSCORE identity. A
 // notification drops that transfer too, so a later block asked for with
 // Observe is not served from the superseded representation.

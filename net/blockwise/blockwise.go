@@ -382,6 +382,10 @@ type sendingMessage struct {
 	// invalidateObservationTransfers drops it rather than only unindexing it.
 	// It is set before the transfer is stored and does not change.
 	tokenless bool
+	// requestKey is the matching key that the transfer was stored with, which
+	// omits Observe; unlike matchingKey, it does not change, so a tokenless
+	// transfer is matched by it also once it is no longer indexed.
+	requestKey blockwiseKey
 	// block1 is the progress of the upload of a request sent in Block1
 	// blocks. It changes only under mutex.
 	block1 block1Progress
@@ -2611,23 +2615,16 @@ func (b *BlockWise[C]) trackWrittenResponseReserving(response *pool.Message, end
 // a request with a token is only unindexed: a continuation with another token
 // no longer finds it, while one with the original token still does.
 func (b *BlockWise[C]) invalidateObservationTransfers(endpoint string, matchingKey *blockwiseKey, identity blockProtectionIdentity) {
-	// A tokenless transfer of the registered request is stored under this
-	// key. Its matching key is zero once it was completed through a changed
-	// token, and it is still found by the key.
-	var registeredKey blockwiseKey
-	if matchingKey != nil {
-		registeredKey = scopeExchangeKeyToIdentity(*matchingKey, identity)
-	}
 	var drop map[blockwiseKey]*cache.Element[*sendingMessage]
 	b.sendingMessagesCache.Range(func(key blockwiseKey, element *cache.Element[*sendingMessage]) bool {
 		sending := element.Data()
-		// requestCode, endpoint, identity and tokenless are set before the
-		// transfer is stored, so other transfers are skipped without taking
-		// their lock.
+		// requestCode, endpoint, identity, tokenless and requestKey are set
+		// before the transfer is stored, so other transfers are skipped
+		// without taking their lock.
 		if sending.requestCode != codes.GET || sending.endpoint != endpoint || sending.identity != identity {
 			return true
 		}
-		if b.invalidateObservationTransfer(key, sending, matchingKey, registeredKey) {
+		if b.invalidateObservationTransfer(key, sending, matchingKey) {
 			if drop == nil {
 				drop = make(map[blockwiseKey]*cache.Element[*sendingMessage])
 			}
@@ -2643,21 +2640,19 @@ func (b *BlockWise[C]) invalidateObservationTransfers(endpoint string, matchingK
 // invalidateObservationTransfer unindexes the transfer sending, stored under
 // key, when it answers the request of matchingKey, or any request when
 // matchingKey is nil; see invalidateObservationTransfers. It reports whether
-// the transfer is to be dropped: a tokenless one that answers that request,
-// or any request, or that is stored under registeredKey.
-func (b *BlockWise[C]) invalidateObservationTransfer(key blockwiseKey, sending *sendingMessage, matchingKey *blockwiseKey, registeredKey blockwiseKey) bool {
+// the transfer is to be dropped: a tokenless one of that request, or of any
+// request, also when it is no longer indexed.
+func (b *BlockWise[C]) invalidateObservationTransfer(key blockwiseKey, sending *sendingMessage, matchingKey *blockwiseKey) bool {
 	sending.mutex.Lock()
-	defer sending.mutex.Unlock()
 	sendingMatchingKey := sending.matchingKey.Load()
-	indexed := !sendingMatchingKey.isZero()
-	matches := matchingKey == nil || (indexed && sendingMatchingKey == *matchingKey)
-	if indexed && matches {
+	if !sendingMatchingKey.isZero() && (matchingKey == nil || sendingMatchingKey == *matchingKey) {
 		sending.matchingKey.Store(blockwiseKey{})
 		// Unindex before unlocking so that no lookup counts the transfer
 		// once it cannot be continued.
 		b.unindexBlock2Transfer(key, sending)
 	}
-	return sending.tokenless && (matches || key == registeredKey)
+	sending.mutex.Unlock()
+	return sending.tokenless && (matchingKey == nil || sending.requestKey == *matchingKey)
 }
 
 // invalidateFetchObservationTransfers drops cached responses of the FETCH
@@ -4730,6 +4725,7 @@ func (b *BlockWise[C]) startSendingTransfer(w *responsewriter.ResponseWriter[C],
 	sending.identity = match.identity
 	sending.local = match.local
 	sending.tokenless = match.tokenless
+	sending.requestKey = match.key
 	if isRequestCode(sendingMessage.Code()) {
 		sending.block1.recordFirst(sendingMessage)
 		sending.protectedRequest = originalSendingMessage.HasOption(message.OSCORE)
