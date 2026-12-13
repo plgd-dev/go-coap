@@ -1954,16 +1954,7 @@ func (b *BlockWise[C]) resolveIndexedBlock2ExchangeKey(r *pool.Message, remoteAd
 		matchingKey, matching, matches = b.findBlock2Continuation(lookup)
 	}
 	if matches > 1 {
-		if r.Code() == codes.GET {
-			return exchangeKey, nil, true, nil
-		}
-		if key, ok := b.findBlock2TransferByPayload(lookup); ok {
-			return key, lookup, true, nil
-		}
-		if key, ok := b.findBlock2TransferByToken(lookup, r.Code()); ok {
-			return key, lookup, true, nil
-		}
-		return 0, nil, true, errors.New("cannot identify Block2 continuation: multiple transfers match")
+		return b.resolveAmbiguousBlock2Continuation(r, exchangeKey, lookup)
 	}
 	if matches == 1 && b.confirmBlock2Continuation(matchingKey, matching, lookup) {
 		// The selected transfer is replaced only by one answering its payload.
@@ -1971,6 +1962,25 @@ func (b *BlockWise[C]) resolveIndexedBlock2ExchangeKey(r *pool.Message, remoteAd
 		return matchingKey, lookup, true, nil
 	}
 	return exchangeKey, nil, false, nil
+}
+
+// resolveAmbiguousBlock2Continuation resolves a continuation that matches
+// several transfers. A GET is handled as a new request, which regenerates the
+// representation (RFC 7959 section 2.4). A request with a body selects the
+// transfer answering its payload or, without one, the transfer stored with
+// its token; it is rejected when neither selects one, as methods with bodies
+// cannot be run again.
+func (b *BlockWise[C]) resolveAmbiguousBlock2Continuation(r *pool.Message, exchangeKey uint64, lookup *block2Lookup) (uint64, *block2Lookup, bool, error) {
+	if r.Code() == codes.GET {
+		return exchangeKey, nil, true, nil
+	}
+	if key, ok := b.findBlock2TransferByPayload(lookup); ok {
+		return key, lookup, true, nil
+	}
+	if key, ok := b.findBlock2TransferByToken(lookup, r.Code()); ok {
+		return key, lookup, true, nil
+	}
+	return 0, nil, true, errors.New("cannot identify Block2 continuation: multiple transfers match")
 }
 
 // hasDirectBlock2Transfer reports whether the transfer under the key of the
