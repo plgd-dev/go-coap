@@ -263,6 +263,28 @@ func opaqueOptions(n int) message.Options {
 	return opts
 }
 
+// decodeWithHeader decodes the first frame in data with DecodeHeader and
+// DecodeWithHeader, so that tests reach DecodeWithHeader without the reset
+// that Decode does first.
+func decodeWithHeader(t *testing.T, data []byte, m *message.Message) (int, error) {
+	t.Helper()
+	var h MessageHeader
+	_, err := DefaultCoder.DecodeHeader(data, &h)
+	require.NoError(t, err)
+	require.GreaterOrEqual(t, uint32(len(data)), h.MessageLength)
+	return DefaultCoder.DecodeWithHeader(data[h.Length:h.MessageLength], h, m)
+}
+
+// reusedMessage returns a message that holds a token, options and a payload
+// from an earlier frame.
+func reusedMessage(t *testing.T) message.Message {
+	t.Helper()
+	m := message.Message{Options: make(message.Options, 0, 16)}
+	_, err := DefaultCoder.Decode(encodeTestFrameWithEverything(t), &m)
+	require.NoError(t, err)
+	return m
+}
+
 func TestDecodeIntoReusedMessage(t *testing.T) {
 	// Each frame uses another length form of RFC 8323 section 3.2: zero
 	// length, the Len nibble alone, and the 8-bit, 16-bit and 32-bit extended
@@ -323,14 +345,18 @@ func TestDecodeIntoReusedMessage(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, len(frame), n)
 
-			reused := message.Message{Options: make(message.Options, 0, 16)}
-			_, err = DefaultCoder.Decode(encodeTestFrameWithEverything(t), &reused)
-			require.NoError(t, err)
+			reused := reusedMessage(t)
 			n, err = DefaultCoder.Decode(frame, &reused)
 			require.NoError(t, err)
 			require.Equal(t, len(frame), n)
-
 			require.Equal(t, fresh, reused)
+
+			viaHeader := reusedMessage(t)
+			n, err = decodeWithHeader(t, frame, &viaHeader)
+			require.NoError(t, err)
+			require.Equal(t, len(frame), n)
+			require.Equal(t, fresh, viaHeader)
+
 			require.Equal(t, tt.msg.Code, reused.Code)
 			require.Len(t, reused.Options, len(tt.msg.Options))
 			if len(tt.msg.Token) == 0 {
@@ -357,18 +383,27 @@ func TestDecodeErrorClearsReusedMessage(t *testing.T) {
 		{name: "payload marker without payload", data: []byte{0x10, byte(codes.GET), 0xff}, wantErr: message.ErrPayloadMarkerWithoutPayload},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			msg := message.Message{Options: make(message.Options, 0, 16)}
-			_, err := DefaultCoder.Decode(encodeTestFrameWithEverything(t), &msg)
-			require.NoError(t, err)
-
-			_, err = DefaultCoder.Decode(tt.data, &msg)
+			msg := reusedMessage(t)
+			_, err := DefaultCoder.Decode(tt.data, &msg)
 			require.ErrorIs(t, err, tt.wantErr)
-			require.Equal(t, codes.Empty, msg.Code)
-			require.Nil(t, msg.Token)
-			require.Empty(t, msg.Options)
-			require.Nil(t, msg.Payload)
+			requireCleared(t, msg)
 		})
 	}
+
+	// DecodeWithHeader itself clears the message on an error in the frame
+	// body, without the reset that Decode does first.
+	msg := reusedMessage(t)
+	_, err := decodeWithHeader(t, []byte{0x10, byte(codes.GET), 0xff}, &msg)
+	require.ErrorIs(t, err, message.ErrPayloadMarkerWithoutPayload)
+	requireCleared(t, msg)
+}
+
+func requireCleared(t *testing.T, msg message.Message) {
+	t.Helper()
+	require.Equal(t, codes.Empty, msg.Code)
+	require.Nil(t, msg.Token)
+	require.Empty(t, msg.Options)
+	require.Nil(t, msg.Payload)
 }
 
 func TestDecodeAliasesData(t *testing.T) {
