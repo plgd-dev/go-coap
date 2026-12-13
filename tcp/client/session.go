@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"time"
 
@@ -40,6 +41,9 @@ type Session struct {
 	disableTCPSignalMessageCSM bool
 	closeSocket                bool
 	writeTimeout               time.Duration
+	// abortTimeout bounds each step of rejecting a malformed message; zero
+	// means defaultAbortTimeout.
+	abortTimeout time.Duration
 }
 
 func NewSession(
@@ -176,10 +180,28 @@ func seekBufferToNextMessage(buffer *bytes.Buffer, msgSize int) *bytes.Buffer {
 	return buffer
 }
 
-// abortWriteTimeout bounds the best-effort write of an Abort sent before the
-// connection is closed on a malformed message. Atomic, so a test can shorten it
-// while a session of another test still reads it.
-var abortWriteTimeout = atomic.NewDuration(time.Second)
+const (
+	// defaultAbortTimeout bounds each step of rejecting a malformed message:
+	// waiting for the code byte of an invalid header, writing the Abort, and
+	// draining the connection after it.
+	defaultAbortTimeout = time.Second
+	// abortDrainLimit bounds the bytes discarded after an Abort.
+	abortDrainLimit = 1 << 20
+)
+
+// incompleteHeaderError reports an invalid header whose code byte has not been
+// received yet; until it arrives, it is unknown whether it is an Abort.
+type incompleteHeaderError struct {
+	err error
+}
+
+func (e *incompleteHeaderError) Error() string {
+	return e.err.Error()
+}
+
+func (e *incompleteHeaderError) Unwrap() error {
+	return e.err
+}
 
 // malformedMessageError reports a received message that cannot be decoded.
 // RFC 8323 section 5.6 requires such messages to be rejected with an Abort.
@@ -226,14 +248,15 @@ func (s *Session) decodeMessageFromBuffer(buffer *bytes.Buffer) (*pool.Message, 
 		if errors.Is(err, coder.ErrMessageTooLong) {
 			diagnostic = "message too large"
 		}
+		err = fmt.Errorf("cannot decode header: %w", err)
 		code, hasCode := peekMessageCode(buffer.Bytes())
 		if !hasCode {
-			// Wait for the code byte, at most 5 more bytes, so that an Abort
-			// split across reads is not answered with an Abort either.
-			return nil, 0, false, nil
+			// Run waits for the code byte, at most 5 more bytes, so that an
+			// Abort split across reads is not answered with an Abort either.
+			return nil, 0, false, &incompleteHeaderError{err: err}
 		}
 		return nil, 0, false, &malformedMessageError{
-			err:        fmt.Errorf("cannot decode header: %w", err),
+			err:        err,
 			code:       code,
 			diagnostic: diagnostic,
 		}
@@ -265,15 +288,26 @@ func (s *Session) decodeMessageFromBuffer(buffer *bytes.Buffer) (*pool.Message, 
 	return req, read, true, nil
 }
 
+// abortTimeoutOrDefault returns the bound of each step of rejecting a
+// malformed message.
+func (s *Session) abortTimeoutOrDefault() time.Duration {
+	if s.abortTimeout > 0 {
+		return s.abortTimeout
+	}
+	return defaultAbortTimeout
+}
+
 // sendAbort writes an Abort (7.05) with a diagnostic payload on a best-effort
-// basis. The write is bounded, so a peer that stops reading cannot stall the
-// close. The bound is passed as the write timeout, which, unlike a request
-// deadline, also ends a frame whose write has started, so neither a TLS write
-// nor a partial TCP write runs on for the frame completion timeout. As for any
-// write, it bounds waiting for the connection and writing the frame each, so
-// the attempt takes at most twice the bound.
+// basis, as the last frame of the connection: no write follows it. The write
+// is bounded by the shorter of the write timeout and the abort timeout, so a
+// peer that stops reading cannot stall the close. The bound is passed as the
+// write timeout, which, unlike a request deadline, also ends a frame whose
+// write has started, so neither a TLS write nor a partial TCP write runs on for
+// the frame completion timeout. As for any write, it bounds waiting for the
+// connection and writing the frame each, so the attempt takes at most twice
+// the bound.
 func (s *Session) sendAbort(diagnostic string) error {
-	timeout := abortWriteTimeout.Load()
+	timeout := s.abortTimeoutOrDefault()
 	if s.writeTimeout > 0 && s.writeTimeout < timeout {
 		timeout = s.writeTimeout
 	}
@@ -283,25 +317,75 @@ func (s *Session) sendAbort(diagnostic string) error {
 	if diagnostic != "" {
 		req.SetBody(bytes.NewReader([]byte(diagnostic)))
 	}
-	return s.writeMessage(req, timeout)
+	return s.writeMessageWith(req, timeout, s.connection.WriteFinalWithContext)
 }
 
 // abortMalformedMessage rejects a malformed message with an Abort before the
-// connection is closed (RFC 8323 section 5.6). No Abort answers an Abort.
-func (s *Session) abortMalformedMessage(err error) {
+// connection is closed (RFC 8323 section 5.6) and reports whether the Abort was
+// sent. No Abort answers an Abort. A failure is reported only while the
+// connection is still open and not reset by the peer.
+func (s *Session) abortMalformedMessage(err error) bool {
 	var malformed *malformedMessageError
 	if !errors.As(err, &malformed) {
-		return
+		return false
 	}
 	if malformed.code == codes.Abort {
-		return
+		return false
 	}
 	if s.Context().Err() != nil {
-		return
+		return false
 	}
-	if abortErr := s.sendAbort(malformed.diagnostic); abortErr != nil {
+	abortErr := s.sendAbort(malformed.diagnostic)
+	if abortErr == nil {
+		return true
+	}
+	if s.Context().Err() == nil && !coapNet.IsConnectionBrokenError(abortErr) && !errors.Is(abortErr, coapNet.ErrConnectionIsClosed) {
 		s.errors(fmt.Errorf("cannot send abort: %w", abortErr))
 	}
+	return false
+}
+
+// closeWriteAndDrain shuts down writing after a sent Abort and discards what
+// the peer still sends, bounded in time and bytes, until the peer closes.
+// Closing a TCP connection with unread data resets it, and a reset can discard
+// the Abort before the peer reads it. It applies only to a socket the session
+// closes and that can shut down writing, as TCP and TLS connections can.
+func (s *Session) closeWriteAndDrain() {
+	if !s.closeSocket {
+		return
+	}
+	nc := s.connection.NetConn()
+	closeWriter, ok := nc.(interface{ CloseWrite() error })
+	if !ok || closeWriter.CloseWrite() != nil {
+		return
+	}
+	if nc.SetReadDeadline(time.Now().Add(s.abortTimeoutOrDefault())) != nil {
+		return
+	}
+	_, _ = io.CopyN(io.Discard, nc, abortDrainLimit)
+}
+
+// handleBufferError handles an error of processBuffer and returns the error
+// that ends Run, or nil to read on. An invalid header without its code byte is
+// kept in pending, and the wait for that byte is bounded by the abort timeout,
+// counted once from when the header is first found invalid, so neither a
+// silent peer nor one sending byte by byte holds the connection longer. Any
+// other malformed message is rejected with an Abort.
+func (s *Session) handleBufferError(err error, pending *error) error {
+	var incomplete *incompleteHeaderError
+	if !errors.As(err, &incomplete) {
+		if s.abortMalformedMessage(err) {
+			s.closeWriteAndDrain()
+		}
+		return err
+	}
+	if *pending == nil {
+		if errD := s.connection.NetConn().SetReadDeadline(time.Now().Add(s.abortTimeoutOrDefault())); errD != nil {
+			return errors.Join(err, fmt.Errorf("cannot bound the wait for the message code: %w", errD))
+		}
+		*pending = err
+	}
+	return nil
 }
 
 func (s *Session) shouldDropRequest(cc *Conn, req *pool.Message, requestSize int) (bool, error) {
@@ -353,7 +437,6 @@ func (s *Session) processBuffer(buffer *bytes.Buffer, cc *Conn) error {
 	for buffer.Len() > 0 {
 		req, requestSize, ready, err := s.decodeMessageFromBuffer(buffer)
 		if err != nil {
-			s.abortMalformedMessage(err)
 			return err
 		}
 		if !ready {
@@ -440,6 +523,11 @@ func (s *Session) WriteMessage(req *pool.Message) error {
 // writeMessage writes req bounded by writeTimeout, which, unlike the request
 // context, also bounds a frame whose write has started.
 func (s *Session) writeMessage(req *pool.Message, writeTimeout time.Duration) error {
+	return s.writeMessageWith(req, writeTimeout, s.connection.WriteWithContext)
+}
+
+// writeMessageWith is writeMessage that writes the frame with write.
+func (s *Session) writeMessageWith(req *pool.Message, writeTimeout time.Duration, write func(context.Context, []byte) error) error {
 	data, err := req.MarshalWithEncoder(coder.DefaultCoder)
 	if err != nil {
 		return &netClient.RequestNotSentError{Err: fmt.Errorf("cannot marshal: %w", err)}
@@ -450,7 +538,7 @@ func (s *Session) writeMessage(req *pool.Message, writeTimeout time.Duration) er
 	}
 	ctx, cancel := writecontext.New(req.Context(), closeCtx, writeTimeout)
 	defer cancel()
-	err = s.connection.WriteWithContext(ctx, data)
+	err = write(ctx, data)
 	if err != nil {
 		return fmt.Errorf("cannot write to connection: %w", err)
 	}
@@ -490,14 +578,24 @@ func (s *Session) Run(cc *Conn) (err error) {
 	}
 	buffer := bytes.NewBuffer(make([]byte, 0, s.connectionCacheSize))
 	readBuf := make([]byte, s.connectionCacheSize)
+	// pending is an invalid header still waiting for its code byte.
+	var pending error
 	for {
 		err = s.processBuffer(buffer, cc)
 		if err != nil {
-			return err
+			if err = s.handleBufferError(err, &pending); err != nil {
+				return err
+			}
 		}
 		buffer = shrinkBufferIfNecessary(buffer, s.connectionCacheSize)
 		readLen, err := s.connection.ReadWithContext(s.Context(), readBuf)
 		if err != nil {
+			if pending != nil {
+				// The code byte did not arrive in time, or the peer closed
+				// first; it is unknown whether the message was an Abort, so
+				// none is sent.
+				return pending
+			}
 			if coapNet.IsConnectionBrokenError(err) { // other side closed the connection, ignore the error and return
 				return nil
 			}
