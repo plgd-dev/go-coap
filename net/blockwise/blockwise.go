@@ -2608,9 +2608,8 @@ func (b *BlockWise[C]) trackWrittenResponseReserving(response *pool.Message, end
 // from the request (scoped to its OSCORE identity), which a later request of
 // the same resource maps to again, so it is dropped, also when it was
 // completed through a changed token and is no longer indexed. The transfer of
-// a request
-// with a token is only unindexed: a continuation with another token no longer
-// finds it, while one with the original token still does.
+// a request with a token is only unindexed: a continuation with another token
+// no longer finds it, while one with the original token still does.
 func (b *BlockWise[C]) invalidateObservationTransfers(endpoint string, matchingKey *blockwiseKey, identity blockProtectionIdentity) {
 	// A tokenless transfer of the registered request is stored under this
 	// key. Its matching key is zero once it was completed through a changed
@@ -2628,27 +2627,37 @@ func (b *BlockWise[C]) invalidateObservationTransfers(endpoint string, matchingK
 		if sending.requestCode != codes.GET || sending.endpoint != endpoint || sending.identity != identity {
 			return true
 		}
-		sending.mutex.Lock()
-		sendingMatchingKey := sending.matchingKey.Load()
-		matches := matchingKey == nil || (!sendingMatchingKey.isZero() && sendingMatchingKey == *matchingKey)
-		if sending.tokenless && (matches || key == registeredKey) {
+		if b.invalidateObservationTransfer(key, sending, matchingKey, registeredKey) {
 			if drop == nil {
 				drop = make(map[blockwiseKey]*cache.Element[*sendingMessage])
 			}
 			drop[key] = element
 		}
-		if !sendingMatchingKey.isZero() && matches {
-			sending.matchingKey.Store(blockwiseKey{})
-			// Unindex before unlocking so that no lookup counts the transfer
-			// once it cannot be continued.
-			b.unindexBlock2Transfer(key, sending)
-		}
-		sending.mutex.Unlock()
 		return true
 	})
 	for key, element := range drop {
 		b.deleteSendingMessageIfCurrent(key, element)
 	}
+}
+
+// invalidateObservationTransfer unindexes the transfer sending, stored under
+// key, when it answers the request of matchingKey, or any request when
+// matchingKey is nil; see invalidateObservationTransfers. It reports whether
+// the transfer is to be dropped: a tokenless one that answers that request,
+// or any request, or that is stored under registeredKey.
+func (b *BlockWise[C]) invalidateObservationTransfer(key blockwiseKey, sending *sendingMessage, matchingKey *blockwiseKey, registeredKey blockwiseKey) bool {
+	sending.mutex.Lock()
+	defer sending.mutex.Unlock()
+	sendingMatchingKey := sending.matchingKey.Load()
+	indexed := !sendingMatchingKey.isZero()
+	matches := matchingKey == nil || (indexed && sendingMatchingKey == *matchingKey)
+	if indexed && matches {
+		sending.matchingKey.Store(blockwiseKey{})
+		// Unindex before unlocking so that no lookup counts the transfer
+		// once it cannot be continued.
+		b.unindexBlock2Transfer(key, sending)
+	}
+	return sending.tokenless && (matches || key == registeredKey)
 }
 
 // invalidateFetchObservationTransfers drops cached responses of the FETCH
