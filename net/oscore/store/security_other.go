@@ -66,3 +66,9 @@ func replaceFileAtomicallyAt(root *os.Root, _, source, destination string) error
 	}
 	return replaceFileAtomically(source, destination)
 }
+
+// checkExistingStoreDirectoryInfo has nothing to check: directories are
+// created in a rooted guard only on Unix-like systems.
+func checkExistingStoreDirectoryInfo(string, os.FileInfo, bool) error {
+	return nil
+}

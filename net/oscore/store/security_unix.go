@@ -131,7 +131,8 @@ func (w *storeSymlinkWalker) walkSymlink(
 		spelling = path
 	}
 	if !isAllowedStoreSymlink(path, w.allowed) && !isAllowedStoreSymlink(spelling, w.allowed) {
-		return validatedStoreSymlink{}, fmt.Errorf("OSCORE store directory component %q is a symlink", path)
+		return validatedStoreSymlink{}, fmt.Errorf(
+			"OSCORE store directory component %q is a symlink; list it in WithAllowedSymlinks to allow it", path)
 	}
 	return w.validateSymlink(path, spelling, info, depth)
 }
@@ -458,6 +459,20 @@ func openedStoreDirectoryInfo(guard storeDirectoryGuard, validated validatedStor
 	return openedInfo, nil
 }
 
+// checkExistingStoreDirectoryInfo checks a directory that another process
+// created where a missing store directory was being created: the store
+// directory must be private, and a directory above it must be trusted.
+func checkExistingStoreDirectoryInfo(path string, info os.FileInfo, store bool) error {
+	if store {
+		return checkPrivateStoreDirectoryInfo(path, info)
+	}
+	creds, err := currentCredentials()
+	if err != nil {
+		return err
+	}
+	return checkTrustedDirectoryInfo(path, info, creds)
+}
+
 func checkPrivateStoreDirectoryInfo(path string, info os.FileInfo) error {
 	if info.Mode()&os.ModeSymlink != 0 {
 		return fmt.Errorf("%q is a symlink", path)
@@ -570,10 +585,6 @@ type unixStoreDirectoryGuard struct {
 	root *os.Root
 }
 
-// beforeOpenStoreDirectoryRoot, when set by a test, runs right before
-// newStoreDirectoryGuard opens path.
-var beforeOpenStoreDirectoryRoot func(path string)
-
 // newStoreDirectoryGuard opens the validated directory by its resolved path,
 // so no symlink of configured is followed again, and keeps configured for the
 // checks before every operation.
@@ -582,9 +593,7 @@ func newStoreDirectoryGuard(configured string, validated validatedStoreDirectory
 	if path == "" {
 		path = configured
 	}
-	if beforeOpenStoreDirectoryRoot != nil {
-		beforeOpenStoreDirectoryRoot(path)
-	}
+	runStoreDirectoryTestHook(beforeOpenStoreDirectory, path)
 	root, err := os.OpenRoot(path)
 	if err != nil {
 		return nil, fmt.Errorf("open rooted OSCORE store directory %q: %w", path, err)

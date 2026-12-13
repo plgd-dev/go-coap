@@ -1079,13 +1079,12 @@ func TestNewHighWaterFileStoreRejectsDirectoryReplacedBeforeOpening(t *testing.T
 			}
 			replaced := filepath.Join(root, tt.replaced)
 			swapped := false
-			beforeOpenStoreDirectoryRoot = func(path string) {
-				if path == replaced && !swapped {
+			setStoreDirectoryTestHook(t, func(stage storeDirectoryTestStage, path string) {
+				if stage == beforeOpenStoreDirectory && path == replaced && !swapped {
 					swapped = true
 					replaceTestDirectory(t, path)
 				}
-			}
-			t.Cleanup(func() { beforeOpenStoreDirectoryRoot = nil })
+			})
 			_, err := newTestStore(t, filepath.Join(root, "parent", "store"), "replaced-before-opening")
 			if !swapped {
 				t.Fatalf("the guard of %q was never opened", replaced)
@@ -1163,8 +1162,8 @@ func TestNewHighWaterFileStoreRejectsSymlinkSwappedInAfterWalk(t *testing.T) {
 				hooked = swappedDir
 			}
 			swapped := false
-			beforeValidateStoreDirectory = func(configured string) {
-				if configured != hooked || swapped {
+			setStoreDirectoryTestHook(t, func(stage storeDirectoryTestStage, configured string) {
+				if stage != beforeValidateStoreDirectory || configured != hooked || swapped {
 					return
 				}
 				swapped = true
@@ -1174,8 +1173,7 @@ func TestNewHighWaterFileStoreRejectsSymlinkSwappedInAfterWalk(t *testing.T) {
 				if err := os.Symlink(other, swappedDir); err != nil {
 					t.Error(err)
 				}
-			}
-			t.Cleanup(func() { beforeValidateStoreDirectory = nil })
+			})
 			_, err := newTestStore(t, storePath, "symlink-swapped-in-after-walk")
 			if !swapped {
 				t.Fatalf("%q was never validated", hooked)
@@ -1391,8 +1389,11 @@ func TestNewHighWaterFileStoreReopensExistingStore(t *testing.T) {
 		t.Fatal(err)
 	}
 	var opened []string
-	beforeOpenStoreDirectoryRoot = func(path string) { opened = append(opened, path) }
-	t.Cleanup(func() { beforeOpenStoreDirectoryRoot = nil })
+	setStoreDirectoryTestHook(t, func(stage storeDirectoryTestStage, path string) {
+		if stage == beforeOpenStoreDirectory {
+			opened = append(opened, path)
+		}
+	})
 	if _, err = newTestStore(t, dir, "reopen"); err != nil {
 		t.Fatalf("NewHighWaterFileStore rejected an existing store directory: %v", err)
 	}
@@ -1404,4 +1405,76 @@ func TestNewHighWaterFileStoreReopensExistingStore(t *testing.T) {
 	}
 	_, err = newTestStore(t, dir, "reopen")
 	requireErrorContains(t, err, dir, "group- or world-writable")
+}
+
+// setStoreDirectoryTestHook sets storeDirectoryTestHook until the test ends.
+func setStoreDirectoryTestHook(t *testing.T, hook func(stage storeDirectoryTestStage, path string)) {
+	t.Helper()
+	storeDirectoryTestHook = hook
+	t.Cleanup(func() { storeDirectoryTestHook = nil })
+}
+
+// TestNewHighWaterFileStoreRejectsPathRetargetedAfterOpening repoints an
+// allowed symlink of the store path to another private store directory after
+// the walk and before the guard opens the directory: the walk after opening
+// no longer reaches the opened directory.
+func TestNewHighWaterFileStoreRejectsPathRetargetedAfterOpening(t *testing.T) {
+	root := resolvedPath(t, privateTempDir(t))
+	for _, dir := range []string{filepath.Join(root, "a", "store"), filepath.Join(root, "b", "store")} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	link := filepath.Join(root, "link")
+	if err := os.Symlink(filepath.Join(root, "a"), link); err != nil {
+		t.Skipf("directory symlinks are unavailable: %v", err)
+	}
+	retargeted := false
+	setStoreDirectoryTestHook(t, func(stage storeDirectoryTestStage, _ string) {
+		if stage != beforeOpenStoreDirectory || retargeted {
+			return
+		}
+		retargeted = true
+		if err := os.Remove(link); err != nil {
+			t.Error(err)
+		}
+		if err := os.Symlink(filepath.Join(root, "b"), link); err != nil {
+			t.Error(err)
+		}
+	})
+	_, err := newTestStore(t, filepath.Join(link, "store"), "retargeted-after-opening", WithAllowedSymlinks(link))
+	if !retargeted {
+		t.Fatal("the store directory was never opened")
+	}
+	requireErrorContains(t, err, "no longer resolves to the opened directory")
+}
+
+// TestNewHighWaterFileStoreRejectsUntrustedDirectoryCreatedConcurrently
+// creates a missing directory of the store path, world-writable, after the
+// parent was opened and before the store creates it: the store rejects it
+// and creates nothing in it.
+func TestNewHighWaterFileStoreRejectsUntrustedDirectoryCreatedConcurrently(t *testing.T) {
+	root := resolvedPath(t, privateTempDir(t))
+	intermediate := filepath.Join(root, "shared")
+	created := false
+	setStoreDirectoryTestHook(t, func(stage storeDirectoryTestStage, path string) {
+		if stage != beforeOpenStoreDirectory || path != root || created {
+			return
+		}
+		created = true
+		if err := os.Mkdir(intermediate, 0o700); err != nil {
+			t.Error(err)
+		}
+		if err := os.Chmod(intermediate, 0o777); err != nil {
+			t.Error(err)
+		}
+	})
+	_, err := newTestStore(t, filepath.Join(intermediate, "store"), "created-concurrently")
+	if !created {
+		t.Fatal("the parent was never opened")
+	}
+	requireErrorContains(t, err, "created by another process", "world-writable without the sticky bit")
+	if _, statErr := os.Lstat(filepath.Join(intermediate, "store")); !os.IsNotExist(statErr) {
+		t.Fatalf("store directory status = %v, want not exist", statErr)
+	}
 }
