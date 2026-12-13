@@ -1,6 +1,7 @@
 package client
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -13,6 +14,7 @@ import (
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
 	"github.com/plgd-dev/go-coap/v3/net/blockwise"
+	"github.com/plgd-dev/go-coap/v3/net/responsewriter"
 	"github.com/plgd-dev/go-coap/v3/udp/coder"
 	"github.com/stretchr/testify/require"
 )
@@ -387,4 +389,232 @@ func TestQBlockConfirmableNotificationsOutsideProcessBudget(t *testing.T) {
 	busy.closeQBlocks()
 	other.closeQBlocks()
 	require.Equal(t, before+free, qBlockRetainedNotificationMIDs.Load())
+}
+
+// TestWriteMessageAsyncCleanupNonConfirmable checks that the cleanup of a
+// non-confirmable message runs once it is sent: there is no exchange that
+// would run it later (RFC 7252 section 4.3).
+func TestWriteMessageAsyncCleanupNonConfirmable(t *testing.T) {
+	cc, session, msg := newQNotificationConn(t)
+	msg.SetCode(codes.GET)
+	msg.Remove(message.Observe)
+	msg.Remove(message.QBlock2)
+	cleaned := 0
+	require.NoError(t, cc.writeMessageAsyncWithCleanup(msg, func() { cleaned++ }))
+	require.Equal(t, 1, session.writtenCount())
+	require.Equal(t, 1, cleaned)
+
+	msg.SetType(message.Confirmable)
+	msg.SetMessageID(7)
+	require.NoError(t, cc.writeMessageAsyncWithCleanup(msg, func() { cleaned++ }))
+	require.Equal(t, 1, cleaned, "the cleanup of a confirmable message runs when its exchange ends")
+	ack := cc.AcquireMessage(context.Background())
+	defer cc.ReleaseMessage(ack)
+	ack.SetType(message.Acknowledgement)
+	ack.SetCode(codes.Empty)
+	ack.SetMessageID(7)
+	wire, err := ack.MarshalWithEncoder(coder.DefaultCoder)
+	require.NoError(t, err)
+	require.NoError(t, cc.Process(nil, wire))
+	require.Equal(t, 2, cleaned, "the acknowledgement ends the exchange, which runs the cleanup once")
+	require.NoError(t, cc.Process(nil, wire))
+	require.Equal(t, 2, cleaned, "a duplicate acknowledgement does not run it again")
+
+	// A non-confirmable message whose write fails is cleaned up too, once.
+	session.setWriteError(errors.New("write failed"))
+	msg.SetType(message.NonConfirmable)
+	msg.SetMessageID(8)
+	require.Error(t, cc.writeMessageAsyncWithCleanup(msg, func() { cleaned++ }))
+	require.Equal(t, 3, cleaned)
+}
+
+// TestWriteMessageAsyncCleanupOnPanic checks that a write that panics leaves
+// no exchange registered, releases its outstanding interaction and runs the
+// cleanup exactly once, for a confirmable and a non-confirmable message.
+func TestWriteMessageAsyncCleanupOnPanic(t *testing.T) {
+	for _, typ := range []message.Type{message.Confirmable, message.NonConfirmable} {
+		t.Run(typ.String(), func(t *testing.T) {
+			cc, session, msg := newQNotificationConn(t)
+			msg.SetCode(codes.GET)
+			msg.Remove(message.Observe)
+			msg.Remove(message.QBlock2)
+			msg.SetType(typ)
+			msg.SetMessageID(9)
+			session.setWriteError(errors.New("write failed"))
+			session.writeErrorHook = func() { panic("write panicked") }
+			cleaned := 0
+			require.PanicsWithValue(t, "write panicked", func() {
+				_ = cc.writeMessageAsyncWithCleanup(msg, func() { cleaned++ })
+			})
+			require.Equal(t, 1, cleaned)
+			_, registered := cc.midHandlerContainer.Load(9)
+			require.False(t, registered, "the exchange of a write that panicked is closed")
+			// The NSTART slot (RFC 7252 section 4.7) that the confirmable
+			// message took is released, so that another one can be sent.
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			require.NoError(t, cc.acquireOutstandingInteraction(ctx), "the outstanding interaction is released")
+			cc.releaseOutstandingInteraction()
+		})
+	}
+}
+
+// sameQObservation reports whether a and b identify the same registration.
+// require.Equal would compare the registrations they point to deeply, and two
+// registrations of the same request are deeply equal.
+func sameQObservation(a, b blockwise.QBlockObservation) bool {
+	return a == b
+}
+
+// qNotificationRecordOf returns the record of the newest notification payload
+// with token and observe written to session, and its message ID.
+func qNotificationRecordOf(t *testing.T, cc *Conn, session *recordingSession, observe uint32) (int32, qNotificationRecord) {
+	t.Helper()
+	for i := session.writtenCount() - 1; i >= 0; i-- {
+		written := session.writtenAt(i)
+		if value, err := written.Observe(); err != nil || value != observe || !written.HasOption(message.QBlock2) {
+			continue
+		}
+		cc.qRoutesMu.Lock()
+		record, ok := cc.qNotifications.byMID[written.MessageID()]
+		cc.qRoutesMu.Unlock()
+		require.True(t, ok, "the notification payload must be recorded")
+		return written.MessageID(), record
+	}
+	require.FailNow(t, "no notification payload written", "observe %d", observe)
+	return 0, qNotificationRecord{}
+}
+
+// qRegistrationHarness drives the Q-Block observations of a connection with
+// the token "observe".
+type qRegistrationHarness struct {
+	cc       *Conn
+	session  *recordingSession
+	register func(mid int32)
+	notify   func(observe uint32) error
+	reset    func(mid int32)
+}
+
+func newQRegistrationHarness(t *testing.T) qRegistrationHarness {
+	t.Helper()
+	cc, session, _ := newQNotificationConn(t)
+	token := message.Token("observe")
+	register := func(mid int32) {
+		t.Helper()
+		request := cc.AcquireMessage(cc.Context())
+		defer cc.ReleaseMessage(request)
+		request.SetCode(codes.GET)
+		request.SetType(message.NonConfirmable)
+		request.SetMessageID(mid)
+		request.SetToken(token)
+		request.SetObserve(0)
+		require.NoError(t, request.SetPath("/observe"))
+		value, err := blockwise.EncodeQBlockOption(blockwise.SZX16, 0, true)
+		require.NoError(t, err)
+		request.SetOptionUint32(message.QBlock2, value)
+		cc.forgetQNotificationsOnObserveRequest(request)
+		w := responsewriter.New(cc.AcquireMessage(cc.Context()), cc)
+		defer cc.ReleaseMessage(w.Message())
+		cc.blockWise.Handle(w, request, blockwise.SZX16, session.MaxMessageSize(), cc.RemoteAddr(),
+			func(w *responsewriter.ResponseWriter[*Conn], _ *pool.Message) {
+				require.NoError(t, w.SetResponse(codes.Content, message.TextPlain, bytes.NewReader([]byte("initial"))))
+				w.Message().SetObserve(10)
+			})
+		require.Equal(t, codes.Content, w.Message().Code())
+	}
+	notify := func(observe uint32) error {
+		notification := cc.AcquireMessage(cc.Context())
+		defer cc.ReleaseMessage(notification)
+		notification.SetCode(codes.Content)
+		notification.SetType(message.NonConfirmable)
+		notification.SetToken(token)
+		notification.SetObserve(observe)
+		notification.SetBody(bytes.NewReader([]byte("notification")))
+		return cc.WriteMessage(notification)
+	}
+	reset := func(mid int32) {
+		msg := cc.AcquireMessage(cc.Context())
+		defer cc.ReleaseMessage(msg)
+		msg.SetCode(codes.Empty)
+		msg.SetType(message.Reset)
+		msg.SetMessageID(mid)
+		cc.handleQNotificationAcknowledgement(msg)
+	}
+
+	return qRegistrationHarness{cc: cc, session: session, register: register, notify: notify, reset: reset}
+}
+
+// TestQBlockLateRecordOfReplacedRegistration checks that the record of a
+// notification payload of a registration, made after a newer registration
+// with the same token arrived, as by a payload job that was already running,
+// cannot end the newer registration with a Reset, while a Reset to a
+// notification of the newer registration still ends it (RFC 7641 sections
+// 3.6, 4.1 and 4.5).
+func TestQBlockLateRecordOfReplacedRegistration(t *testing.T) {
+	h := newQRegistrationHarness(t)
+	cc, session, register, notify, reset := h.cc, h.session, h.register, h.notify, h.reset
+	register(1)
+	require.NoError(t, notify(11))
+	_, old := qNotificationRecordOf(t, cc, session, 11)
+	require.False(t, old.observation.IsZero(), "a payload sent by the engine knows its registration")
+	// A payload of the registration built by the engine, as by a payload job
+	// that was already running; its context carries the registration.
+	late := cc.AcquireMessage(cc.Context())
+	defer cc.ReleaseMessage(late)
+	written := session.lastWritten()
+	require.NoError(t, written.Clone(late))
+	late.SetContext(written.Context())
+	require.True(t, sameQObservation(old.observation, blockwise.QBlockObservationOf(late.Context())))
+
+	register(2)
+	// The payload of the replaced registration is written, and recorded, late.
+	require.NoError(t, cc.SendQBlock(late))
+	lateMID, lateRecord := qNotificationRecordOf(t, cc, session, 11)
+	require.True(t, sameQObservation(old.observation, lateRecord.observation), "the identity is carried to the record")
+
+	reset(lateMID)
+	require.NoError(t, notify(12), "a Reset to a notification of a replaced registration must not end the newer one")
+	mid, current := qNotificationRecordOf(t, cc, session, 12)
+	require.False(t, current.observation.IsZero())
+	require.False(t, sameQObservation(old.observation, current.observation), "the newer registration has its own identity")
+
+	reset(mid)
+	require.ErrorIs(t, notify(13), blockwise.ErrQBlockObservationCanceled,
+		"a Reset to a notification of the registration ends it")
+}
+
+// TestQBlockResetKeepsRecordsOfNewerRegistration checks that a Reset that
+// cancels a registration forgets only the records of its notifications: a
+// newer registration with the same token (RFC 7641 section 4.1) whose
+// notification is recorded between the cancellation and the cleanup keeps
+// its record, so that a Reset to that notification still ends it (RFC 7641
+// section 4.5). The steps of handleQNotificationAcknowledgement are taken
+// one by one, with the newer registration in between.
+func TestQBlockResetKeepsRecordsOfNewerRegistration(t *testing.T) {
+	h := newQRegistrationHarness(t)
+	cc := h.cc
+	h.register(1)
+	require.NoError(t, h.notify(11))
+	oldMID, _ := qNotificationRecordOf(t, cc, h.session, 11)
+
+	cc.qRoutesMu.Lock()
+	record, ok := cc.qNotifications.remove(oldMID)
+	cc.qRoutesMu.Unlock()
+	require.True(t, ok)
+	require.True(t, cc.cancelQNotificationObservation(record))
+
+	h.register(2)
+	require.NoError(t, h.notify(12))
+	newMID, current := qNotificationRecordOf(t, cc, h.session, 12)
+	require.False(t, sameQObservation(record.observation, current.observation))
+
+	cc.forgetQNotificationsOf(record)
+	cc.qRoutesMu.Lock()
+	_, kept := cc.qNotifications.byMID[newMID]
+	cc.qRoutesMu.Unlock()
+	require.True(t, kept, "the record of the newer registration is kept")
+
+	h.reset(newMID)
+	require.ErrorIs(t, h.notify(13), blockwise.ErrQBlockObservationCanceled,
+		"a Reset to a notification of the newer registration ends it")
 }

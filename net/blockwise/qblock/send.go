@@ -622,7 +622,10 @@ func (b *Engine[C]) buildQBlock2ResponseFrom(ctx context.Context, key string, to
 		b.removeQ2SenderLocked(key)
 		return nil, errQBlock2ResponseNotFound
 	}
-	response := b.cc.AcquireMessage(ctx)
+	// A payload of a notification carries its registration, so that a Reset
+	// to it cancels that registration only, not a newer one with the same
+	// token.
+	response := b.cc.AcquireMessage(withQObservation(ctx, transfer.observation))
 	response.SetCode(transfer.message.Code())
 	response.SetToken(token)
 	response.SetType(transfer.message.Type())

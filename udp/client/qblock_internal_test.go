@@ -1495,36 +1495,55 @@ func qControlSessionMessage(typ message.Type, code codes.Code, option message.Op
 	return msg
 }
 
+// TestQBlockNotificationsForgottenOnDeregistration checks that a GET or a
+// FETCH with Observe 1 (a deregistration, RFC 7641 section 3.6) or Observe 0
+// (a registration that replaces one with the same token, RFC 7641 section
+// 4.1) forgets the notifications sent on its token, and that another Observe
+// value does not.
 func TestQBlockNotificationsForgottenOnDeregistration(t *testing.T) {
 	for _, code := range []codes.Code{codes.GET, codes.FETCH} {
-		t.Run(code.String(), func(t *testing.T) {
-			before := qBlockRetainedNotificationMIDs.Load()
-			cc := &Conn{
-				session: qContextSession{ctx: context.Background()}, messagePool: pool.New(0, 0),
-				qBlockwiseMode: blockwise.QBlockwiseOnly,
-			}
-			cc.blockWise = blockwise.New(cc, time.Second, func(error) {}, nil)
-			defer cc.closeQBlocks()
-			notification := cc.AcquireMessage(context.Background())
-			defer cc.ReleaseMessage(notification)
-			notification.SetCode(codes.Content)
-			notification.SetType(message.NonConfirmable)
-			notification.SetMessageID(100)
-			notification.SetToken([]byte("observe"))
-			notification.SetObserve(10)
-			notification.SetOptionUint32(message.QBlock2, 0)
-			rememberQNotification(t, cc, notification)
-			require.Equal(t, before+1, qBlockRetainedNotificationMIDs.Load())
+		for _, tc := range []struct {
+			observe uint32
+			forgets bool
+		}{
+			{observe: 0, forgets: true},
+			{observe: 1, forgets: true},
+			{observe: 2, forgets: false},
+		} {
+			t.Run(fmt.Sprintf("%v/observe %d", code, tc.observe), func(t *testing.T) {
+				before := qBlockRetainedNotificationMIDs.Load()
+				cc := &Conn{
+					session: qContextSession{ctx: context.Background()}, messagePool: pool.New(0, 0),
+					qBlockwiseMode: blockwise.QBlockwiseOnly,
+				}
+				cc.blockWise = blockwise.New(cc, time.Second, func(error) {}, nil)
+				defer cc.closeQBlocks()
+				notification := cc.AcquireMessage(context.Background())
+				defer cc.ReleaseMessage(notification)
+				notification.SetCode(codes.Content)
+				notification.SetType(message.NonConfirmable)
+				notification.SetMessageID(100)
+				notification.SetToken([]byte("observe"))
+				notification.SetObserve(10)
+				notification.SetOptionUint32(message.QBlock2, 0)
+				rememberQNotification(t, cc, notification)
+				require.Equal(t, before+1, qBlockRetainedNotificationMIDs.Load())
 
-			deregistration := cc.AcquireMessage(context.Background())
-			defer cc.ReleaseMessage(deregistration)
-			deregistration.SetCode(code)
-			deregistration.SetToken([]byte("observe"))
-			deregistration.SetObserve(1)
-			cc.checkQObservationCancellation(deregistration)
-			require.Equal(t, before, qBlockRetainedNotificationMIDs.Load())
-			require.Empty(t, cc.qNotifications.byMID)
-		})
+				request := cc.AcquireMessage(context.Background())
+				defer cc.ReleaseMessage(request)
+				request.SetCode(code)
+				request.SetToken([]byte("observe"))
+				request.SetObserve(tc.observe)
+				cc.forgetQNotificationsOnObserveRequest(request)
+				if !tc.forgets {
+					require.Equal(t, before+1, qBlockRetainedNotificationMIDs.Load())
+					require.Len(t, cc.qNotifications.byMID, 1)
+					return
+				}
+				require.Equal(t, before, qBlockRetainedNotificationMIDs.Load())
+				require.Empty(t, cc.qNotifications.byMID)
+			})
+		}
 	}
 }
 
@@ -1561,12 +1580,12 @@ func TestQBlockNotificationsForgottenOnFirstDeregistrationPayload(t *testing.T) 
 	}
 	later := payload(1)
 	defer cc.ReleaseMessage(later)
-	cc.checkQObservationCancellation(later)
+	cc.forgetQNotificationsOnObserveRequest(later)
 	require.Len(t, cc.qNotifications.byMID, 1)
 
 	first := payload(0)
 	defer cc.ReleaseMessage(first)
-	cc.checkQObservationCancellation(first)
+	cc.forgetQNotificationsOnObserveRequest(first)
 	require.Empty(t, cc.qNotifications.byMID)
 }
 

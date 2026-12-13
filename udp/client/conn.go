@@ -1528,24 +1528,37 @@ func (cc *Conn) writeMessageAsyncWithCleanup(req *pool.Message, midCleanup func(
 	if releaseWireReq != nil {
 		defer func() { releaseWireReq(sent) }()
 	}
+	sent, err = cc.writeProtectedMessageAsync(wireReq, midCleanup, &cleanupTransferred)
+	return err
+}
+
+// writeProtectedMessageAsync registers and writes the protected wireReq and
+// reports whether it was sent. It sets cleanupTransferred, as soon as that is
+// so, when the exchange of wireReq has taken over midCleanup. Only the
+// exchange of a confirmable message takes it over; a non-confirmable message
+// has none (RFC 7252 section 4.3), so the caller runs its cleanup once the
+// write has ended.
+func (cc *Conn) writeProtectedMessageAsync(wireReq *pool.Message, midCleanup func(), cleanupTransferred *bool) (bool, error) {
 	closeFn, firstWriteEnded, err := cc.prepareWriteMessage(wireReq, func(*responsewriter.ResponseWriter[*Conn], *pool.Message) {
 		// do nothing
 	}, nil, midCleanup)
 	if err != nil {
-		return &client.RequestNotSentError{Err: err}
+		return false, &client.RequestNotSentError{Err: err}
 	}
-	cleanupTransferred = midCleanup != nil
+	*cleanupTransferred = midCleanup != nil && wireReq.Type() == message.Confirmable
+	sent := false
 	defer func() {
+		// Also on a panic, so that the exchange is not left registered.
 		if !sent {
 			closeFn()
 		}
 	}()
 	if err := cc.writeFirstTransmission(wireReq); err != nil {
-		return err
+		return false, err
 	}
 	firstWriteEnded()
 	sent = true
-	return nil
+	return true, nil
 }
 
 // rememberAsyncQNotification remembers req if it is a Q-Block notification.
@@ -1898,7 +1911,7 @@ func (cc *Conn) sendPong(w *responsewriter.ResponseWriter[*Conn], r *pool.Messag
 }
 
 func (cc *Conn) handle(w *responsewriter.ResponseWriter[*Conn], m *pool.Message) bool {
-	cc.checkQObservationCancellation(m)
+	cc.forgetQNotificationsOnObserveRequest(m)
 	if m.IsSeparateMessage() {
 		// msg was processed by token handler - just drop it.
 		return true
