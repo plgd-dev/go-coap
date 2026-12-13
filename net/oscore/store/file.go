@@ -310,6 +310,15 @@ func NewHighWaterFileStore(dir, id string, options ...HighWaterFileStoreOption) 
 	return store, nil
 }
 
+// validatedStoreDirectory is a directory checked before its guard is opened:
+// its path, resolved where the platform resolves it, and, where the platform
+// records it, the information of the directory taken by the check, so the
+// guard can be compared with the directory that was checked.
+type validatedStoreDirectory struct {
+	path string
+	info os.FileInfo
+}
+
 func prepareStoreDirectory(dir string, allowedSymlinks []string) (string, storeDirectoryGuard, error) {
 	absoluteDir, err := filepath.Abs(filepath.Clean(dir))
 	if err != nil {

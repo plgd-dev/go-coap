@@ -15,17 +15,17 @@ import (
 
 // validateStoreDirectory checks the owner and ACL of the store directory and
 // returns path unchanged: Windows rejects every reparse point in the path.
-func validateStoreDirectory(path string) (string, error) {
+func validateStoreDirectory(path string) (validatedStoreDirectory, error) {
 	if err := validateWindowsStoreDirectory(path); err != nil {
-		return "", err
+		return validatedStoreDirectory{}, err
 	}
-	return path, nil
+	return validatedStoreDirectory{path: path}, nil
 }
 
 // validateStoreDirectoryParent returns path unchanged: the Windows guard
 // opens and checks the whole directory chain itself.
-func validateStoreDirectoryParent(path string) (string, error) {
-	return path, nil
+func validateStoreDirectoryParent(path string) (validatedStoreDirectory, error) {
+	return validatedStoreDirectory{path: path}, nil
 }
 
 func validateWindowsStoreDirectory(path string) error {
@@ -67,11 +67,11 @@ func newStoreDirectoryGuard(path string) (storeDirectoryGuard, error) {
 // nothing to add on Windows: the guard opens
 // and validates the whole directory chain without reparse points on every
 // operation.
-func validateOpenedStoreDirectory(storeDirectoryGuard, string) error {
+func validateOpenedStoreDirectory(storeDirectoryGuard, validatedStoreDirectory) error {
 	return nil
 }
 
-func validateOpenedStoreDirectoryParent(storeDirectoryGuard, string) error {
+func validateOpenedStoreDirectoryParent(storeDirectoryGuard, validatedStoreDirectory) error {
 	return nil
 }
 

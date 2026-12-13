@@ -8,19 +8,19 @@ import (
 	"os"
 )
 
-func validateStoreDirectory(path string) (string, error) {
+func validateStoreDirectory(path string) (validatedStoreDirectory, error) {
 	info, err := os.Stat(path)
 	if err != nil {
-		return "", err
+		return validatedStoreDirectory{}, err
 	}
 	if !info.IsDir() {
-		return "", fmt.Errorf("%q is not a directory", path)
+		return validatedStoreDirectory{}, fmt.Errorf("%q is not a directory", path)
 	}
-	return path, nil
+	return validatedStoreDirectory{path: path, info: info}, nil
 }
 
-func validateStoreDirectoryParent(path string) (string, error) {
-	return path, nil
+func validateStoreDirectoryParent(path string) (validatedStoreDirectory, error) {
+	return validatedStoreDirectory{path: path}, nil
 }
 
 func validateStoreDirectoryPath(_ string, allowedSymlinks []string) error {
@@ -30,11 +30,11 @@ func validateStoreDirectoryPath(_ string, allowedSymlinks []string) error {
 	return nil
 }
 
-func validateOpenedStoreDirectory(storeDirectoryGuard, string) error {
+func validateOpenedStoreDirectory(storeDirectoryGuard, validatedStoreDirectory) error {
 	return nil
 }
 
-func validateOpenedStoreDirectoryParent(storeDirectoryGuard, string) error {
+func validateOpenedStoreDirectoryParent(storeDirectoryGuard, validatedStoreDirectory) error {
 	return nil
 }
 

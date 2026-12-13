@@ -51,7 +51,7 @@ func requireTrustedTempDir(t testing.TB, dir string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := validateTrustedStoreDirectoryChain(filepath.Dir(resolved)); err != nil {
+	if _, err := validateTrustedStoreDirectoryChain(filepath.Dir(resolved)); err != nil {
 		t.Fatalf("temporary directory %q is below a directory that the OSCORE file store does not trust; "+
 			"set TMPDIR to a directory whose ancestors are owned by the current user or root and are "+
 			"not writable by others, or the trust rule regressed: %v", dir, err)
@@ -137,7 +137,7 @@ func TestValidateTrustedStoreDirectory(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			err := validateTrustedStoreDirectory(tt.path, creds)
+			_, err := validateTrustedStoreDirectory(tt.path, creds)
 			if (err != nil) != tt.wantErr {
 				t.Fatalf("validateTrustedStoreDirectory(%q) error = %v, wantErr %v", tt.path, err, tt.wantErr)
 			}
@@ -930,18 +930,20 @@ func TestNewHighWaterFileStoreRejectsGroupWritableAncestorOfAnotherGroup(t *test
 func TestValidateOpenedStoreDirectory(t *testing.T) {
 	t.Run("private", func(t *testing.T) {
 		dir := resolvedPath(t, privateTempDir(t))
+		validated := validatedTestDirectory(t, dir)
 		guard := openTestStoreDirectoryGuard(t, dir)
-		if err := validateOpenedStoreDirectory(guard, dir); err != nil {
+		if err := validateOpenedStoreDirectory(guard, validated); err != nil {
 			t.Fatalf("validateOpenedStoreDirectory rejected a private directory: %v", err)
 		}
 	})
 	t.Run("writable after opening", func(t *testing.T) {
 		dir := resolvedPath(t, privateTempDir(t))
+		validated := validatedTestDirectory(t, dir)
 		guard := openTestStoreDirectoryGuard(t, dir)
 		if err := os.Chmod(dir, 0o777); err != nil {
 			t.Fatal(err)
 		}
-		requireErrorContains(t, validateOpenedStoreDirectory(guard, dir), "group- or world-writable")
+		requireErrorContains(t, validateOpenedStoreDirectory(guard, validated), "group- or world-writable")
 	})
 	t.Run("replaced after opening", func(t *testing.T) {
 		root := resolvedPath(t, privateTempDir(t))
@@ -949,15 +951,22 @@ func TestValidateOpenedStoreDirectory(t *testing.T) {
 		if err := os.Mkdir(dir, 0o700); err != nil {
 			t.Fatal(err)
 		}
+		validated := validatedTestDirectory(t, dir)
 		guard := openTestStoreDirectoryGuard(t, dir)
 		// The replacement is private too: only the identity check rejects it.
-		if err := os.Rename(dir, filepath.Join(root, "moved")); err != nil {
-			t.Fatal(err)
-		}
+		replaceTestDirectory(t, dir)
+		requireErrorContains(t, validateOpenedStoreDirectory(guard, validated), "not the validated directory")
+	})
+	t.Run("replaced before opening", func(t *testing.T) {
+		root := resolvedPath(t, privateTempDir(t))
+		dir := filepath.Join(root, "store")
 		if err := os.Mkdir(dir, 0o700); err != nil {
 			t.Fatal(err)
 		}
-		requireErrorContains(t, validateOpenedStoreDirectory(guard, dir), "not the validated directory")
+		validated := validatedTestDirectory(t, dir)
+		replaceTestDirectory(t, dir)
+		guard := openTestStoreDirectoryGuard(t, dir)
+		requireErrorContains(t, validateOpenedStoreDirectory(guard, validated), "not the validated directory")
 	})
 }
 
@@ -967,17 +976,84 @@ func TestValidateOpenedStoreDirectoryParentRejectsReplacedParent(t *testing.T) {
 	if err := os.Mkdir(parent, 0o700); err != nil {
 		t.Fatal(err)
 	}
+	validated := validatedTestDirectory(t, parent)
 	guard := openTestStoreDirectoryGuard(t, parent)
-	if err := validateOpenedStoreDirectoryParent(guard, parent); err != nil {
+	if err := validateOpenedStoreDirectoryParent(guard, validated); err != nil {
 		t.Fatalf("validateOpenedStoreDirectoryParent rejected a trusted parent: %v", err)
 	}
-	if err := os.Rename(parent, filepath.Join(root, "moved")); err != nil {
-		t.Fatal(err)
-	}
+	replaceTestDirectory(t, parent)
+	requireErrorContains(t, validateOpenedStoreDirectoryParent(guard, validated), "not the validated directory")
+}
+
+func TestValidateOpenedStoreDirectoryParentRejectsParentReplacedBeforeOpening(t *testing.T) {
+	root := resolvedPath(t, privateTempDir(t))
+	parent := filepath.Join(root, "parent")
 	if err := os.Mkdir(parent, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	requireErrorContains(t, validateOpenedStoreDirectoryParent(guard, parent), "not the validated directory")
+	validated := validatedTestDirectory(t, parent)
+	replaceTestDirectory(t, parent)
+	guard := openTestStoreDirectoryGuard(t, parent)
+	requireErrorContains(t, validateOpenedStoreDirectoryParent(guard, validated), "not the validated directory")
+}
+
+// TestNewHighWaterFileStoreRejectsDirectoryReplacedBeforeOpening replaces the
+// parent the store directory is created in, or the created store directory,
+// with another private directory after it was validated and before its guard
+// is opened.
+func TestNewHighWaterFileStoreRejectsDirectoryReplacedBeforeOpening(t *testing.T) {
+	tests := []struct {
+		name     string
+		replaced string
+	}{
+		{name: "parent", replaced: "parent"},
+		{name: "store directory", replaced: filepath.Join("parent", "store")},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			root := resolvedPath(t, privateTempDir(t))
+			if err := os.Mkdir(filepath.Join(root, "parent"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			replaced := filepath.Join(root, tt.replaced)
+			swapped := false
+			beforeOpenStoreDirectoryRoot = func(path string) {
+				if path == replaced && !swapped {
+					swapped = true
+					replaceTestDirectory(t, path)
+				}
+			}
+			t.Cleanup(func() { beforeOpenStoreDirectoryRoot = nil })
+			_, err := NewHighWaterFileStore(filepath.Join(root, "parent", "store"), "replaced-before-opening")
+			if !swapped {
+				t.Fatalf("the guard of %q was never opened", replaced)
+			}
+			requireErrorContains(t, err, "not the validated directory")
+		})
+	}
+}
+
+// validatedTestDirectory records dir as validateStoreDirectory and
+// validateStoreDirectoryParent do.
+func validatedTestDirectory(t *testing.T, dir string) validatedStoreDirectory {
+	t.Helper()
+	info, err := os.Lstat(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return validatedStoreDirectory{path: dir, info: info}
+}
+
+// replaceTestDirectory moves dir aside and creates another private directory
+// at its path.
+func replaceTestDirectory(t *testing.T, dir string) {
+	t.Helper()
+	if err := os.Rename(dir, dir+".moved"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func openTestStoreDirectoryGuard(t *testing.T, dir string) storeDirectoryGuard {

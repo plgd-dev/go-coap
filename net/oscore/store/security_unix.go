@@ -223,7 +223,7 @@ func validateStoreSymlinkParent(path string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("resolve parent of allowed OSCORE store symlink %q: %w", path, err)
 	}
-	if err := validateTrustedStoreDirectoryChain(resolved); err != nil {
+	if _, err := validateTrustedStoreDirectoryChain(resolved); err != nil {
 		return "", fmt.Errorf("validate parent of allowed OSCORE store symlink %q: %w", path, err)
 	}
 	return resolved, nil
@@ -236,7 +236,7 @@ func validateStoreSymlinkTarget(path string) error {
 	if err != nil {
 		return fmt.Errorf("resolve allowed OSCORE store symlink %q: %w", path, err)
 	}
-	if err := validateTrustedStoreDirectoryChain(resolved); err != nil {
+	if _, err := validateTrustedStoreDirectoryChain(resolved); err != nil {
 		return fmt.Errorf("validate allowed OSCORE store symlink target: %w", err)
 	}
 	return nil
@@ -244,15 +244,17 @@ func validateStoreSymlinkTarget(path string) error {
 
 // validateTrustedStoreDirectoryChain checks every component of resolved, a
 // path returned by EvalSymlinks, from the root directory down to and including
-// resolved itself, with validateTrustedStoreDirectory.
-func validateTrustedStoreDirectoryChain(resolved string) error {
+// resolved itself, with validateTrustedStoreDirectory. It returns the
+// information of resolved recorded by the check.
+func validateTrustedStoreDirectoryChain(resolved string) (os.FileInfo, error) {
 	creds, err := currentCredentials()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	current := string(filepath.Separator)
-	if err = validateTrustedStoreDirectory(current, creds); err != nil {
-		return fmt.Errorf("validate OSCORE store directory component %q: %w", current, err)
+	info, err := validateTrustedStoreDirectory(current, creds)
+	if err != nil {
+		return nil, fmt.Errorf("validate OSCORE store directory component %q: %w", current, err)
 	}
 	for _, component := range strings.Split(strings.TrimPrefix(resolved, current), current) {
 		if component == "" {
@@ -260,82 +262,88 @@ func validateTrustedStoreDirectoryChain(resolved string) error {
 		}
 		current = filepath.Join(current, component)
 		// #nosec G703 -- current is a cleaned component of a resolved store path.
-		if err = validateTrustedStoreDirectory(current, creds); err != nil {
-			return fmt.Errorf("validate OSCORE store directory component %q: %w", current, err)
+		if info, err = validateTrustedStoreDirectory(current, creds); err != nil {
+			return nil, fmt.Errorf("validate OSCORE store directory component %q: %w", current, err)
 		}
 	}
-	return nil
+	return info, nil
 }
 
-func validateTrustedStoreDirectory(path string, creds processCredentials) error {
+func validateTrustedStoreDirectory(path string, creds processCredentials) (os.FileInfo, error) {
 	// Lstat rather than Stat: path comes from EvalSymlinks, so a symlink here
 	// means the component was swapped after resolution. This only detects a
 	// swap that happened before the check; it cannot prevent one afterwards.
 	// #nosec G703 -- path is a component of a path resolved by EvalSymlinks.
 	info, err := os.Lstat(path)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if info.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("%q became a symlink after resolution", path)
+		return nil, fmt.Errorf("%q became a symlink after resolution", path)
 	}
-	return checkTrustedDirectoryInfo(path, info, creds)
+	if err = checkTrustedDirectoryInfo(path, info, creds); err != nil {
+		return nil, err
+	}
+	return info, nil
 }
 
 // validateStoreDirectoryParent checks the existing directory that missing
-// store directories are created in. It returns the resolved path; every
-// component of it must be trusted.
-func validateStoreDirectoryParent(path string) (string, error) {
+// store directories are created in. It returns the resolved path, every
+// component of which must be trusted, and the identity the directory had when
+// it was checked.
+func validateStoreDirectoryParent(path string) (validatedStoreDirectory, error) {
 	resolved, err := filepath.EvalSymlinks(path)
 	if err != nil {
-		return "", err
+		return validatedStoreDirectory{}, err
 	}
-	if err = validateTrustedStoreDirectoryChain(resolved); err != nil {
-		return "", err
+	info, err := validateTrustedStoreDirectoryChain(resolved)
+	if err != nil {
+		return validatedStoreDirectory{}, err
 	}
-	return resolved, nil
+	return validatedStoreDirectory{path: resolved, info: info}, nil
 }
 
 // validateStoreDirectory checks the store directory after it has been created
-// and returns its resolved path. Every ancestor of the resolved path must be
-// trusted, and the store directory itself must be private to the current user.
+// and returns its resolved path and the identity it had when it was checked.
+// Every ancestor of the resolved path must be trusted, and the store directory
+// itself must be private to the current user.
 //
 // It resolves symlinks without checking whether they are allowed: the caller
 // must run validateStoreDirectoryPath on path first, which rejects every
 // symlink that is not allowed.
-func validateStoreDirectory(path string) (string, error) {
+func validateStoreDirectory(path string) (validatedStoreDirectory, error) {
 	resolved, err := filepath.EvalSymlinks(path)
 	if err != nil {
-		return "", err
+		return validatedStoreDirectory{}, err
 	}
-	if err = validateTrustedStoreDirectoryChain(filepath.Dir(resolved)); err != nil {
-		return "", err
+	if _, err = validateTrustedStoreDirectoryChain(filepath.Dir(resolved)); err != nil {
+		return validatedStoreDirectory{}, err
 	}
 	// #nosec G703 -- resolved is the caller-selected store root without symlinks.
 	info, err := os.Lstat(resolved)
 	if err != nil {
-		return "", err
+		return validatedStoreDirectory{}, err
 	}
 	if err = checkPrivateStoreDirectoryInfo(resolved, info); err != nil {
-		return "", err
+		return validatedStoreDirectory{}, err
 	}
-	return resolved, nil
+	return validatedStoreDirectory{path: resolved, info: info}, nil
 }
 
 // validateOpenedStoreDirectory checks that the guard holds the validated
 // store directory open and that it is still private to the current user. A
 // directory swapped in after validation and before os.OpenRoot is rejected.
-func validateOpenedStoreDirectory(guard storeDirectoryGuard, validated string) error {
+func validateOpenedStoreDirectory(guard storeDirectoryGuard, validated validatedStoreDirectory) error {
 	info, err := openedStoreDirectoryInfo(guard, validated)
 	if err != nil {
 		return err
 	}
-	return checkPrivateStoreDirectoryInfo(validated, info)
+	return checkPrivateStoreDirectoryInfo(validated.path, info)
 }
 
 // validateOpenedStoreDirectoryParent checks that the guard holds the validated
 // parent directory open and that it is still trusted.
-func validateOpenedStoreDirectoryParent(guard storeDirectoryGuard, validated string) error {
+func validateOpenedStoreDirectoryParent(guard storeDirectoryGuard, validated validatedStoreDirectory) error {
 	info, err := openedStoreDirectoryInfo(guard, validated)
 	if err != nil {
 		return err
@@ -344,25 +352,35 @@ func validateOpenedStoreDirectoryParent(guard storeDirectoryGuard, validated str
 	if err != nil {
 		return err
 	}
-	return checkTrustedDirectoryInfo(validated, info, creds)
+	return checkTrustedDirectoryInfo(validated.path, info, creds)
 }
 
-func openedStoreDirectoryInfo(guard storeDirectoryGuard, validated string) (os.FileInfo, error) {
+// openedStoreDirectoryInfo returns the information of the directory the guard
+// holds open. The directory must be the one recorded by the validation, which
+// rejects a directory swapped in before os.OpenRoot, and the one validated.path
+// still names, which rejects a directory swapped in after it.
+func openedStoreDirectoryInfo(guard storeDirectoryGuard, validated validatedStoreDirectory) (os.FileInfo, error) {
 	rooted, ok := guard.(*unixStoreDirectoryGuard)
 	if !ok {
-		return nil, fmt.Errorf("unexpected OSCORE store directory guard for %q", validated)
+		return nil, fmt.Errorf("unexpected OSCORE store directory guard for %q", validated.path)
+	}
+	if validated.info == nil {
+		return nil, fmt.Errorf("OSCORE store directory %q has no recorded identity", validated.path)
 	}
 	openedInfo, err := rooted.root.Stat(".")
 	if err != nil {
 		return nil, fmt.Errorf("stat rooted OSCORE store directory: %w", err)
 	}
-	// #nosec G703 -- validated is a resolved path checked by the caller.
-	validatedInfo, err := os.Lstat(validated)
+	if !os.SameFile(openedInfo, validated.info) {
+		return nil, fmt.Errorf("opened OSCORE store directory is not the validated directory %q", validated.path)
+	}
+	// #nosec G703 -- validated.path is a resolved path checked by the caller.
+	currentInfo, err := os.Lstat(validated.path)
 	if err != nil {
 		return nil, fmt.Errorf("stat validated OSCORE store directory: %w", err)
 	}
-	if !os.SameFile(openedInfo, validatedInfo) {
-		return nil, fmt.Errorf("opened OSCORE store directory is not the validated directory %q", validated)
+	if !os.SameFile(openedInfo, currentInfo) {
+		return nil, fmt.Errorf("opened OSCORE store directory is not the validated directory %q", validated.path)
 	}
 	return openedInfo, nil
 }
@@ -476,7 +494,14 @@ type unixStoreDirectoryGuard struct {
 	root *os.Root
 }
 
+// beforeOpenStoreDirectoryRoot, when set by a test, runs right before
+// newStoreDirectoryGuard opens path.
+var beforeOpenStoreDirectoryRoot func(path string)
+
 func newStoreDirectoryGuard(path string) (storeDirectoryGuard, error) {
+	if beforeOpenStoreDirectoryRoot != nil {
+		beforeOpenStoreDirectoryRoot(path)
+	}
 	root, err := os.OpenRoot(path)
 	if err != nil {
 		return nil, fmt.Errorf("open rooted OSCORE store directory %q: %w", path, err)
