@@ -370,7 +370,11 @@ func TestQBlock2SingleBlockResponseRejectsAnInvalidResponse(t *testing.T) {
 	}
 }
 
-func TestQBlock2RejectedSingleBlockResponseKeepsRetainedTransfer(t *testing.T) {
+// TestQBlock2SingleBlockResponseIgnoresBlocksBeyondBody checks that a
+// request that also asks for a block a one-block body does not have is
+// answered with the block the body has, and that this newer representation,
+// being sent, supersedes the retained one.
+func TestQBlock2SingleBlockResponseIgnoresBlocksBeyondBody(t *testing.T) {
 	type control = struct {
 		num  int64
 		more bool
@@ -385,21 +389,20 @@ func TestQBlock2RejectedSingleBlockResponseKeepsRetainedTransfer(t *testing.T) {
 	large := runSingleBlockExchange(t, cc, engine, qTestRequest(t, "token-a", control{num: 0, more: true}), respond)
 	defer large.release(cc)
 
-	// The request asks for block 1 too, which a one-block body does not have:
-	// the newer representation is not sent, so it supersedes nothing.
 	body = []byte("new")
-	request := qTestRequest(t, "token-b", control{num: 0, more: true}, control{num: 1, more: false})
+	single := runSingleBlockExchange(t, cc, engine,
+		qTestRequest(t, "token-b", control{num: 0, more: true}, control{num: 1, more: false}), respond)
+	defer single.release(cc)
+	require.Equal(t, 1, single.calls)
+	got, err := single.response.ReadBody()
+	require.NoError(t, err)
+	require.Equal(t, body, got)
+
+	request := qTestRequest(t, "token-c", control{num: 1, more: false})
 	defer cc.ReleaseMessage(request)
 	writer := responsewriter.New(cc.AcquireMessage(request.Context()), cc)
 	defer cc.ReleaseMessage(writer.Message())
-	err := engine.handleQBlock2(writer, request, SZX16, nil,
+	err = engine.handleQBlock2(writer, request, SZX16, nil,
 		func(w *responsewriter.ResponseWriter[*qTestTransport], _ *pool.Message) { respond(w) })
-	require.ErrorIs(t, err, ErrInvalidOptionBlock2)
-
-	recovery := runSingleBlockExchange(t, cc, engine, qTestRequest(t, "token-c", control{num: 1, more: false}), respond)
-	defer recovery.release(cc)
-	require.Zero(t, recovery.calls)
-	got, err := recovery.response.ReadBody()
-	require.NoError(t, err)
-	require.Equal(t, bytes.Repeat([]byte("o"), 16), got)
+	require.ErrorIs(t, err, ErrQBlockInvalidNUM, "a superseded representation answers only its own token")
 }

@@ -58,6 +58,9 @@ type q2SendTransfer struct {
 	// borrows while it copies its body outside q2SendMu. Retiring the transfer
 	// then leaves its bytes charged until that replacement settles.
 	quotaLent bool
+	// setClaims holds the pending claims of whole-body NON requests on their
+	// sets (claimQ2Set).
+	setClaims map[*q2SetClaim]struct{}
 }
 
 // q2AsyncWaiter is a CON payload job parked on its transfer while another
@@ -151,8 +154,11 @@ func (b *Engine[C]) handleQBlock2(
 		b.cc.ReleaseMessage(response)
 		return ErrInvalidOptionBlock2
 	}
+	var finish func(error)
 	if request.Type() == message.NonConfirmable {
-		handled, prepareErr := b.prepareQ2NonSend(request, key, szx, nums, count, wholeBody)
+		var handled bool
+		var prepareErr error
+		handled, finish, prepareErr = b.prepareQ2NonSend(request, key, szx, nums, count, wholeBody)
 		if handled || prepareErr != nil {
 			b.cc.ReleaseMessage(response)
 			return prepareErr
@@ -163,10 +169,13 @@ func (b *Engine[C]) handleQBlock2(
 	}
 	if single {
 		// Only a newer representation that is sent supersedes retained ones.
+		// A single-block response is never retained, so normally no transfer
+		// exists under key and prepareQ2NonSend does not hold it back: it is
+		// sent.
 		b.supersedeQ2Responses(identity)
 	}
 	w.SetMessage(response)
-	return b.continueQ2Response(request, key, szx, nums, count, wholeBody)
+	return b.continueQ2Response(request, key, szx, nums, count, wholeBody, finish)
 }
 
 func (b *Engine[C]) negotiateQBlock2(r *pool.Message, maxSZX SZX) (SZX, int64, bool, bool, error) {
@@ -232,25 +241,51 @@ func (b *Engine[C]) parseQBlock2(r *pool.Message) (SZX, int64, bool, error) {
 	if err != nil {
 		return 0, 0, false, ErrInvalidOptionBlock2
 	}
+	// A reserved SZX of 7 leads to 4.00 (RFC 7959 Section 2.2), as in any
+	// later option; 4.02 would tell the client that Q-Block2 is not supported
+	// (RFC 9177 Section 4.1).
 	szx, num, more, err := DecodeQBlockOption(value)
 	if err != nil || szx > qBlockMaxSZX {
-		return 0, 0, false, errQBlockBadOption
+		return 0, 0, false, ErrInvalidOptionBlock2
 	}
-	if _, _, requestedErr := b.q2RequestedBlocks(r, szx, qBlockMaxNUM+1); requestedErr != nil {
+	if requestedErr := validQ2RequestedOptions(r, szx); requestedErr != nil {
 		return 0, 0, false, requestedErr
 	}
 	if r.HasOption(message.Observe) {
 		observe, observeErr := r.Observe()
+		// A request for missing blocks must not carry Observe (RFC 9177
+		// Section 4.5): the request is malformed, so 4.00, not 4.02.
 		if observeErr != nil || observe > 1 || num != 0 || optionCount(r, message.QBlock2) != 1 {
-			return 0, 0, false, errQBlockBadOption
+			return 0, 0, false, ErrInvalidOptionBlock2
 		}
 	}
 	return szx, num, more, nil
 }
 
+// validQ2Family reports whether the Q-Block2 options of r may be combined
+// with its other block options. RFC 9177 does not limit how many Q-Block2
+// options a request has, so their number is not checked here:
+// q2RequestedBlocks answers at most MAX_PAYLOADS of them.
 func (b *Engine[C]) validQ2Family(r *pool.Message) bool {
-	return optionCount(r, message.QBlock2) <= int(b.config.MaxPayloads) && !r.HasOption(message.Block1) &&
-		!r.HasOption(message.Block2) && !r.HasOption(message.QBlock1)
+	return !r.HasOption(message.Block1) && !r.HasOption(message.Block2) && !r.HasOption(message.QBlock1)
+}
+
+// validQ2RequestedOptions checks that every Q-Block2 option of r uses szx and
+// that their NUMs increase with no duplicates (RFC 9177 Section 4.4), without
+// building the list of the blocks they ask for.
+func validQ2RequestedOptions(r *pool.Message, szx SZX) error {
+	previous := int64(-1)
+	for _, option := range r.Options() {
+		if option.ID != message.QBlock2 {
+			continue
+		}
+		num, _, err := decodeQ2RequestedOption(option, szx, previous)
+		if err != nil {
+			return err
+		}
+		previous = num
+	}
+	return nil
 }
 
 func (b *Engine[C]) q2ResponseKey(r *pool.Message, remoteAddr net.Addr, num int64, more bool, identity string) (string, error) {
@@ -435,23 +470,96 @@ func (b *Engine[C]) buildSingleQBlock2Response(request, response *pool.Message, 
 	return nil
 }
 
-func (b *Engine[C]) prepareQ2NonSend(r *pool.Message, key string, szx SZX, nums []int64, count int64, wholeBody bool) (bool, error) {
-	num := nums[0]
-	if wholeBody {
+// finishQ2Claim calls finish, the finish of a set claim, with err. A nil
+// finish means that the request claimed no set.
+func finishQ2Claim(finish func(error), err error) {
+	if finish != nil {
+		finish(err)
+	}
+}
+
+// q2SetClaim is the pending claim of a whole-body NON request on the set
+// from num. It lapses at until, so that a claim whose response is never
+// written, or whose finish is otherwise never called, does not keep
+// suppressing the set until the transfer expires.
+type q2SetClaim struct {
+	num   int64
+	until time.Time
+}
+
+// claimQ2Set claims the set from num for a whole-body NON request until its
+// first payload is written and the rest scheduled, and reports whether the
+// set was already sent or claimed, so that a delayed Continue does not
+// retransmit it. A Continue for NUM confirms every block before NUM (RFC
+// 9177 Section 4.4), so a set at or below the progress or a pending claim is
+// a delayed request. The returned finish must be called with the result: on
+// success the set counts as sent; on failure only this claim is released, so
+// the request stays retryable and other claims and the progress already made
+// are kept. A claim whose finish is not called lapses after NonTimeout.
+// Without a retained transfer there is nothing to claim, and finish is nil.
+// Success means that the payloads were handed to the scheduler, not that
+// they were sent: a later send error does not make the set retryable.
+func (b *Engine[C]) claimQ2Set(key string, num int64) (func(error), bool) {
+	b.q2SendMu.Lock()
+	defer b.q2SendMu.Unlock()
+	transfer := b.q2Senders[key]
+	if transfer == nil {
+		return nil, false
+	}
+	now := time.Now()
+	// A delayed Continue must not retransmit a set already sent.
+	// Prune lapsed claims on every request, NUM 0 included, so that claims
+	// whose finish never runs do not accumulate.
+	pending := maxQ2Claim(transfer.setClaims, now)
+	if num != 0 && (num <= transfer.sentThrough || num <= pending) {
+		return nil, true
+	}
+	if transfer.setClaims == nil {
+		transfer.setClaims = make(map[*q2SetClaim]struct{})
+	}
+	claim := &q2SetClaim{num: num, until: now.Add(b.config.NonTimeout)}
+	transfer.setClaims[claim] = struct{}{}
+	return func(err error) {
 		b.q2SendMu.Lock()
-		if transfer := b.q2Senders[key]; transfer != nil {
-			// A delayed Continue must not retransmit a set already sent.
-			if num != 0 && num <= transfer.sentThrough {
-				b.q2SendMu.Unlock()
-				return true, nil
-			}
-			transfer.sentThrough = num
+		defer b.q2SendMu.Unlock()
+		delete(transfer.setClaims, claim)
+		if err == nil && b.q2Senders[key] == transfer {
+			transfer.sentThrough = max(transfer.sentThrough, num)
 		}
-		b.q2SendMu.Unlock()
+	}, false
+}
+
+// maxQ2Claim removes the lapsed claims and returns the largest NUM of the
+// others, or -1.
+func maxQ2Claim(claims map[*q2SetClaim]struct{}, now time.Time) int64 {
+	largest := int64(-1)
+	for claim := range claims {
+		if !claim.until.After(now) {
+			delete(claims, claim)
+			continue
+		}
+		largest = max(largest, claim.num)
+	}
+	return largest
+}
+
+// prepareQ2NonSend prepares the payloads of a NON request and reports
+// whether it handled them. When it did not, the caller sends them and calls
+// the returned finish, if not nil, with the result of scheduling them. A nil
+// finish means that the request claimed no set.
+func (b *Engine[C]) prepareQ2NonSend(r *pool.Message, key string, szx SZX, nums []int64, count int64, wholeBody bool) (bool, func(error), error) {
+	var finish func(error)
+	if wholeBody {
+		var sent bool
+		if finish, sent = b.claimQ2Set(key, nums[0]); sent {
+			return true, nil, nil
+		}
 	}
 	transport, ok := any(b.cc).(Transport)
 	if !ok {
-		return false, errors.New("Q-Block burst transport is unavailable")
+		err := errors.New("Q-Block burst transport is unavailable")
+		finishQ2Claim(finish, err)
+		return false, nil, err
 	}
 	b.q2SendMu.Lock()
 	transfer := b.q2Senders[key]
@@ -468,25 +576,40 @@ func (b *Engine[C]) prepareQ2NonSend(r *pool.Message, key string, szx SZX, nums 
 	b.q2SendMu.Unlock()
 	transport.DelayQBlock("q2:"+key, recoveryUntil)
 	if wholeBody && recoveryUntil.After(time.Now()) {
-		return true, b.scheduleQ2Set(r.Context(), &q2SetJob[C]{
+		err := b.scheduleQ2Set(r.Context(), &q2SetJob[C]{
 			transport: transport, key: key, token: r.Token(), szx: szx, mode: r.Type(),
 			nums: nums, count: count, wholeBody: true,
 		}, recoveryUntil)
+		finishQ2Claim(finish, err)
+		return true, nil, err
 	}
-	return false, nil
+	return false, finish, nil
 }
 
-func (b *Engine[C]) continueQ2Response(r *pool.Message, key string, szx SZX, nums []int64, count int64, wholeBody bool) error {
+// continueQ2Response schedules the payloads after the first one and calls
+// finish with the result, also when scheduling is deferred until the first
+// payload is written. When there is nothing more to schedule, finish is
+// called once the first payload is written.
+func (b *Engine[C]) continueQ2Response(r *pool.Message, key string, szx SZX, nums []int64, count int64, wholeBody bool,
+	finish func(error),
+) error {
 	if len(nums) <= 1 && (!wholeBody || nums[len(nums)-1]+1 >= count) {
+		if finish != nil && !responsewriter.AfterWrite(r.Context(), func() { finish(nil) }) {
+			finish(nil)
+		}
 		return nil
 	}
-	return b.scheduleQ2Continuation(r, key, szx, nums, count, wholeBody)
+	return b.scheduleQ2Continuation(r, key, szx, nums, count, wholeBody, finish)
 }
 
-func (b *Engine[C]) scheduleQ2Continuation(r *pool.Message, key string, szx SZX, nums []int64, count int64, wholeBody bool) error {
+func (b *Engine[C]) scheduleQ2Continuation(r *pool.Message, key string, szx SZX, nums []int64, count int64, wholeBody bool,
+	finish func(error),
+) error {
 	transport, ok := any(b.cc).(Transport)
 	if !ok {
-		return errors.New("Q-Block burst transport is unavailable")
+		err := errors.New("Q-Block burst transport is unavailable")
+		finishQ2Claim(finish, err)
+		return err
 	}
 	// The first payload is piggybacked by the caller. Subsequent payloads
 	// share its reliability mode and pass through the connection worker.
@@ -509,7 +632,9 @@ func (b *Engine[C]) scheduleQ2Continuation(r *pool.Message, key string, szx SZX,
 		count: count, wholeBody: wholeBody, recovery: !wholeBody,
 	}
 	schedule := func() error {
-		return b.scheduleQ2Set(ctx, job, time.Now().Add(delay))
+		err := b.scheduleQ2Set(ctx, job, time.Now().Add(delay))
+		finishQ2Claim(finish, err)
+		return err
 	}
 	if responsewriter.AfterWrite(r.Context(), func() {
 		if err := schedule(); err != nil {
@@ -521,51 +646,83 @@ func (b *Engine[C]) scheduleQ2Continuation(r *pool.Message, key string, szx SZX,
 	return schedule()
 }
 
-// q2RequestedBlocks returns the block numbers a Q-Block2 request asks for, in
-// increasing order, and whether it asks for the whole body. Every option is
-// validated. The NUM of each option is always included; there are at most
-// MaxPayloads of them (validQ2Family). Only the blocks implied by an M bit, the
-// rest of the MAX_PAYLOADS_SET after NUM (RFC 9177 Section 4.4), are bounded by
-// q2MaxImpliedBlocks, so a request yields at most MaxPayloads+256 numbers. The
-// client asks again for the implied blocks left out (RFC 9177 Section 7.2).
+// q2RequestedBlocks returns the block numbers below count a Q-Block2 request
+// asks for, in increasing order, and whether it asks for the whole body.
+// Every option is validated. The NUMs of the first MaxPayloads options that
+// add a block not already implied by an earlier option are included; RFC 9177
+// does not limit the options of a request, but at most MAX_PAYLOADS payloads
+// are sent at a time (RFC 9177 Section 7.2). Blocks beyond the body are left
+// out: the body is known only once the handler has produced it, and its
+// response is still sent. Only the blocks implied by an M bit, the rest of
+// the MAX_PAYLOADS_SET after NUM (RFC 9177 Section 4.4), are bounded by
+// q2MaxImpliedBlocks, so a request yields at most MaxPayloads+256 numbers.
+// The client asks again for the blocks left out (RFC 9177 Section 7.2).
+// A first option with the M bit set and NUM a multiple of MAX_PAYLOADS asks
+// for the entire body, or for the rest of it from NUM on (Continue), whatever
+// other options follow (RFC 9177 Section 4.4). Their NUMs are larger, so the
+// blocks they ask for are part of it: they are validated but select nothing,
+// and each block is sent once.
+// The first requested block is always below count when this is reached: the
+// handler runs only for NUM 0 and a body has at least one block, and a
+// retained representation fails to build a block beyond its body earlier.
 func (b *Engine[C]) q2RequestedBlocks(r *pool.Message, szx SZX, count int64) ([]int64, bool, error) {
-	var nums []int64
+	var selection q2Selection
 	previous := int64(-1)
 	wholeBody := false
-	implied := 0
 	for _, option := range r.Options() {
 		if option.ID != message.QBlock2 {
 			continue
 		}
-		num, more, err := decodeQ2RequestedOption(option, szx, previous, count)
+		num, more, err := decodeQ2RequestedOption(option, szx, previous)
 		if err != nil {
 			return nil, false, err
 		}
+		first := previous < 0
 		previous = num
-		nums = appendQ2Num(nums, num)
-		if !more {
+		if wholeBody || num >= count {
 			continue
 		}
-		if num%b.config.MaxPayloads == 0 && optionCount(r, message.QBlock2) == 1 {
-			wholeBody = true
+		if !selection.admit(num, b.config.MaxPayloads) || !more {
+			continue
 		}
-		if implied < q2MaxImpliedBlocks {
-			nums, implied = appendQ2Implied(nums, b.config.setLast(num, count), implied)
-		}
+		wholeBody = first && num%b.config.MaxPayloads == 0
+		selection.nums, selection.implied = appendQ2Implied(selection.nums, b.config.setLast(num, count), selection.implied)
 	}
-	return nums, wholeBody, nil
+	return selection.nums, wholeBody, nil
+}
+
+// q2Selection collects the block numbers a Q-Block2 request asks for.
+type q2Selection struct {
+	nums     []int64
+	explicit int64 // options that added a block
+	implied  int   // blocks added by M bits
+}
+
+// admit adds num unless an earlier option already implied it, and reports
+// whether num is selected. An option that adds a block counts against
+// maxPayloads; one whose block is already selected does not.
+func (s *q2Selection) admit(num, maxPayloads int64) bool {
+	if q2Covered(s.nums, num) {
+		return true
+	}
+	if s.explicit >= maxPayloads {
+		return false
+	}
+	s.explicit++
+	s.nums = append(s.nums, num)
+	return true
 }
 
 // decodeQ2RequestedOption decodes one Q-Block2 option of a request and checks
-// that it uses szx and that its NUM is below count and above previous, so the
-// NUMs increase with no duplicates (RFC 9177 Section 4.4).
-func decodeQ2RequestedOption(option message.Option, szx SZX, previous, count int64) (int64, bool, error) {
+// that it uses szx and that its NUM is above previous, so the NUMs increase
+// with no duplicates (RFC 9177 Section 4.4).
+func decodeQ2RequestedOption(option message.Option, szx SZX, previous int64) (int64, bool, error) {
 	value, _, err := message.DecodeUint32(option.Value)
 	if err != nil {
 		return 0, false, err
 	}
 	optionSZX, num, more, err := DecodeQBlockOption(value)
-	if err != nil || optionSZX != szx || num <= previous || num >= count {
+	if err != nil || optionSZX != szx || num <= previous {
 		return 0, false, ErrInvalidOptionBlock2
 	}
 	return num, more, nil
@@ -577,17 +734,22 @@ func decodeQ2RequestedOption(option message.Option, szx SZX, previous, count int
 // several M-bit options and MaxPayloads of 17 or more.
 const q2MaxImpliedBlocks = maxQBlockPayloads
 
-// appendQ2Num appends num unless an earlier option already implied it, so a
-// block requested twice is sent once (RFC 9177 Section 4.4).
-func appendQ2Num(nums []int64, num int64) []int64 {
-	if len(nums) == 0 || num > nums[len(nums)-1] {
-		return append(nums, num)
-	}
-	return nums
+// q2Covered reports whether an earlier option already implied num, so a
+// block requested twice is sent once (RFC 9177 Section 4.4). Such an option
+// adds no block, so it does not count against MaxPayloads. nums is strictly
+// increasing and NUMs that do not increase are rejected before this
+// (decodeQ2RequestedOption), so num is above every explicit NUM in nums and
+// can only fall within blocks an earlier M bit implied.
+func q2Covered(nums []int64, num int64) bool {
+	return len(nums) > 0 && num <= nums[len(nums)-1]
 }
 
 // appendQ2Implied appends the blocks after the last number in nums up to last,
 // while fewer than q2MaxImpliedBlocks were implied, and returns the new count.
+// nums is not empty: the option's own NUM was selected before (admit).
+// For an option covered by an earlier M bit, last is the end of the same
+// MAX_PAYLOADS_SET, which that M bit already reached unless the bound stopped
+// it, so nothing more is appended.
 func appendQ2Implied(nums []int64, last int64, implied int) ([]int64, int) {
 	for num := nums[len(nums)-1] + 1; num <= last && implied < q2MaxImpliedBlocks; num++ {
 		nums = append(nums, num)

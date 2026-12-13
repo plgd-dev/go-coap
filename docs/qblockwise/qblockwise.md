@@ -62,13 +62,22 @@ cc, err := udp.Dial(addr,
 | `MaxLatency` | 100 s | Positive, at most 24 hours; used in derived lifetimes. |
 
 These bounds are local resource/overflow policies, not RFC-specified maxima.
-A Q-Block2 request is also bounded: every block number named in a Q-Block2
-option is served, but the blocks implied by M bits (the rest of each
-`MAX_PAYLOADS_SET`) are limited to 256 per request, so one request selects at
-most `MaxPayloads + 256` blocks. A whole-body or Continue request implies at
-most one set, so the bound matters only for recovery requests with several
-M-bit options and `MaxPayloads` of 17 or more. Implied blocks past the bound are
-left out silently; the client asks for them in a later recovery request.
+A Q-Block2 request is also bounded: the block numbers named in its first
+`MaxPayloads` Q-Block2 options are served (an option naming a block that an
+earlier M bit already implied does not count), and the blocks implied by M bits
+(the rest of each `MAX_PAYLOADS_SET`) are limited to 256 per request, so one
+request selects at most `MaxPayloads + 256` blocks. RFC 9177 does not limit the
+Q-Block2 options of a request, so more options are not an error; every option
+is still validated, and an invalid one is answered with 4.00 before the handler
+runs. Requested blocks beyond the body are left out rather than discarding the
+response the handler produced. A first option asking for the whole body (NUM 0,
+M set) or a Continue covers every option after it: their blocks belong to the
+rest of the body and are each sent once, with the later sets paced by
+`NonTimeout`.
+A whole-body or Continue request implies at most one set, so the bound matters
+only for recovery requests with several M-bit options and `MaxPayloads` of 17
+or more. Implied blocks past the bound are left out silently; the client asks
+for them in a later recovery request.
 The entire zero `qblock.Config{}` selects defaults. Other configurations are
 complete values, not partial overrides: start from `qblock.DefaultConfig()`.
 Validation runs even when Q is disabled. `Dial` and server `Serve` return errors
