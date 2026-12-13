@@ -424,11 +424,12 @@ func TestNewHighWaterFileStoreAllowsAllowedSymlinkReachedTwice(t *testing.T) {
 
 // makeLongSymlinkChain creates a private target directory and a chain of n
 // symlinks in root that ends at it, and returns the symlinks, first to last.
-// The targets are relative, so they are resolved in the resolved root and do
-// not pass again through a system symlink that leads to root, such as /var on
-// darwin.
+// The chain is created in the resolved root, so it does not pass through a
+// system symlink that leads to root, such as /var on darwin, which would add
+// a hop to every link of the chain.
 func makeLongSymlinkChain(t *testing.T, root string, n int) []string {
 	t.Helper()
+	root = resolvedPath(t, root)
 	next := filepath.Join(root, "target")
 	if err := os.Mkdir(next, 0o700); err != nil {
 		t.Fatal(err)
@@ -436,7 +437,7 @@ func makeLongSymlinkChain(t *testing.T, root string, n int) []string {
 	links := make([]string, n)
 	for i := n - 1; i >= 0; i-- {
 		links[i] = filepath.Join(root, fmt.Sprintf("link%d", i))
-		if err := os.Symlink(filepath.Base(next), links[i]); err != nil {
+		if err := os.Symlink(next, links[i]); err != nil {
 			t.Skipf("directory symlinks are unavailable: %v", err)
 		}
 		next = links[i]
@@ -477,9 +478,7 @@ func TestValidateStoreDirectoryPathRejectsMemoizedSymlinkReusedTooDeep(t *testin
 		t.Fatalf("walk rejected %d allowed symlinks through a memoized symlink: %v", maxStoreSymlinkDepth, err)
 	}
 	_, err := newWalker(t).walk(links[0], 0, true)
-	// The error names links[middle] as reached through the resolved root.
-	requireErrorContains(t, err, "too many levels of allowed OSCORE store symlinks",
-		filepath.Base(links[middle])+`"`)
+	requireErrorContains(t, err, "too many levels of allowed OSCORE store symlinks", links[middle])
 }
 
 func TestValidateStoreDirectoryPathValidatesSymlinkReachedThroughTwoSymlinksOnce(t *testing.T) {
