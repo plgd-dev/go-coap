@@ -86,7 +86,7 @@ func TestDialClosesSocket(t *testing.T) {
 	}{
 		{name: "nil", opts: nil},
 		{name: "empty", opts: []Option{}},
-		{name: "options", opts: []Option{options.WithMTU(1024)}},
+		{name: "options", opts: []Option{options.WithMTU(1024), options.WithMaxMessageSize(2048)}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

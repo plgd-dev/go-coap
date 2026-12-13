@@ -67,8 +67,15 @@ func startDialTestServer(t *testing.T) (string, *piondtls.Config) {
 	}()
 	t.Cleanup(func() {
 		s.Stop()
-		<-served
-		require.NoError(t, l.Close())
+		select {
+		case <-served:
+		case <-time.After(10 * time.Second):
+			require.FailNow(t, "the DTLS server did not return from Serve after Stop")
+		}
+		// Serve closes l when it returns, so l may already be closed.
+		if errC := l.Close(); !errors.Is(errC, net.ErrClosed) {
+			require.NoError(t, errC)
+		}
 	})
 	return l.Addr().String(), dtlsCfg
 }
@@ -81,7 +88,7 @@ func TestDialDoesNotModifyOptionSlice(t *testing.T) {
 
 	backing := []udp.Option{options.WithMTU(1024), options.WithMaxMessageSize(2048)}
 	opts := backing[:1]
-	const dials = 4
+	const dials = 8
 	var dialWg sync.WaitGroup
 	for range dials {
 		dialWg.Add(1)
@@ -102,8 +109,9 @@ func TestDialDoesNotModifyOptionSlice(t *testing.T) {
 }
 
 // TestDialClosesSocket checks that Dial still applies WithCloseSocket, so
-// closing the client closes the connection that Dial opened, for nil, empty
-// and non-empty options and for both kinds of DTLS configuration.
+// closing the client closes the DTLS connection that Dial opened, whose
+// Close also closes the UDP socket under it. It covers nil, empty and
+// non-empty options and both kinds of DTLS configuration.
 func TestDialClosesSocket(t *testing.T) {
 	addr, dtlsCfg := startDialTestServer(t)
 	clientOptions := dtls.NewDTLSClientOptions(
@@ -129,7 +137,7 @@ func TestDialClosesSocket(t *testing.T) {
 	}{
 		{name: "nil", opts: nil},
 		{name: "empty", opts: []udp.Option{}},
-		{name: "options", opts: []udp.Option{options.WithMTU(1024)}},
+		{name: "options", opts: []udp.Option{options.WithMTU(1024), options.WithMaxMessageSize(2048)}},
 	}
 	for _, tt := range tests {
 		for _, set := range optionSets {
@@ -140,7 +148,7 @@ func TestDialClosesSocket(t *testing.T) {
 				require.NoError(t, cc.Close())
 				<-cc.Done()
 				_, errW := conn.Write([]byte{0})
-				require.Error(t, errW, "Dial must close the connection it opened")
+				require.ErrorIs(t, errW, piondtls.ErrConnClosed, "Dial must close the connection it opened")
 			})
 		}
 	}
