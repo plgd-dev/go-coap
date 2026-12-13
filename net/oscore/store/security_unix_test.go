@@ -444,12 +444,12 @@ func makeLongSymlinkChain(t *testing.T, root string, n int) []string {
 func TestValidateStoreDirectoryPathSymlinkDepthLimit(t *testing.T) {
 	root := privateTempDir(t)
 	links := makeLongSymlinkChain(t, root, maxStoreSymlinkDepth+1)
-	if err := validateStoreDirectoryPath(
-		filepath.Join(links[1], "nested"), links[1:],
-	); err != nil {
+	// The path ends at the first symlink: the kernel limit on symlinks in
+	// one lookup, 32 on darwin, would otherwise reject a path below it.
+	if err := validateStoreDirectoryPath(links[1], links[1:]); err != nil {
 		t.Fatalf("validateStoreDirectoryPath rejected %d allowed symlinks: %v", maxStoreSymlinkDepth, err)
 	}
-	err := validateStoreDirectoryPath(filepath.Join(links[0], "nested"), links)
+	err := validateStoreDirectoryPath(links[0], links)
 	requireErrorContains(t, err, "too many levels of allowed OSCORE store symlinks")
 }
 
