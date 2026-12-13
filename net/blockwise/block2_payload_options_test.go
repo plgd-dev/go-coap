@@ -17,6 +17,9 @@ type payloadOptionsRequest struct {
 	query         string
 	contentFormat *message.MediaType
 	continuation  bool
+	// repeatPayload makes a continuation repeat the payload of the request
+	// and the options that describe it.
+	repeatPayload bool
 }
 
 type payloadOptionsReceiver struct {
@@ -47,7 +50,8 @@ func newPayloadOptionsReceiver(t *testing.T, method codes.Code) *payloadOptionsR
 
 // send sends a request as IoTivity-Lite does: the initial request carries its
 // payload with Content-Format and OCF-Content-Format-Version, a Block2
-// continuation carries neither the payload nor the options that describe it.
+// continuation carries neither the payload nor the options that describe it,
+// unless repeatPayload is set.
 func (p *payloadOptionsReceiver) send(req payloadOptionsRequest) (codes.Code, []byte) {
 	t := p.t
 	msg := p.r.cc.AcquireMessage(t.Context())
@@ -64,7 +68,8 @@ func (p *payloadOptionsReceiver) send(req payloadOptionsRequest) (codes.Code, []
 		block, err := EncodeBlockOption(SZX1024, 1, false)
 		require.NoError(t, err)
 		msg.SetOptionUint32(message.Block2, block)
-	} else {
+	}
+	if !req.continuation || req.repeatPayload {
 		contentFormat := message.AppOcfCbor
 		if req.contentFormat != nil {
 			contentFormat = *req.contentFormat
@@ -106,9 +111,12 @@ func TestBlock2BodyMethodContinuationWithoutPayloadOptions(t *testing.T) {
 			for _, test := range []struct {
 				name              string
 				continuationToken message.Token
+				repeatPayload     bool
 			}{
 				{name: "continuation with the token of the request", continuationToken: message.Token{1}},
 				{name: "continuation with a new token", continuationToken: message.Token{2}},
+				{name: "continuation with the token of the request repeating the payload", continuationToken: message.Token{1}, repeatPayload: true},
+				{name: "continuation with a new token repeating the payload", continuationToken: message.Token{2}, repeatPayload: true},
 			} {
 				t.Run(test.name, func(t *testing.T) {
 					p := newPayloadOptionsReceiver(t, method)
@@ -116,7 +124,7 @@ func TestBlock2BodyMethodContinuationWithoutPayloadOptions(t *testing.T) {
 					require.Equal(t, codes.Content, code)
 					require.Equal(t, p.body[:testBlock1Size], payload)
 
-					code, payload = p.send(payloadOptionsRequest{token: test.continuationToken, query: rdPublishQuery, continuation: true})
+					code, payload = p.send(payloadOptionsRequest{token: test.continuationToken, query: rdPublishQuery, continuation: true, repeatPayload: test.repeatPayload})
 					require.Equal(t, codes.Content, code)
 					require.Equal(t, p.body[testBlock1Size:2*testBlock1Size], payload)
 					require.Equal(t, 1, p.calls)
