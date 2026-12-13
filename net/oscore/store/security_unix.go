@@ -95,14 +95,7 @@ func (w *storeSymlinkWalker) walk(path string, alias storePathAlias, depth int, 
 			return 0, fmt.Errorf("lstat OSCORE store directory component %q: %w", current, err)
 		}
 		if info.Mode()&os.ModeSymlink != 0 {
-			spelling, ok := alias.of(current)
-			if !ok {
-				spelling = current
-			}
-			if !isAllowedStoreSymlink(current, w.allowed) && !isAllowedStoreSymlink(spelling, w.allowed) {
-				return 0, fmt.Errorf("OSCORE store directory component %q is a symlink", current)
-			}
-			linkHeight, err := w.validateSymlink(current, spelling, info, depth)
+			linkHeight, err := w.walkSymlink(current, alias, info, depth)
 			if err != nil {
 				return 0, err
 			}
@@ -114,6 +107,20 @@ func (w *storeSymlinkWalker) walk(path string, alias storePathAlias, depth int, 
 		}
 	}
 	return height, nil
+}
+
+// walkSymlink checks that the symlink at path is allowed, as spelled in path
+// or as spelled by alias, and validates it. It returns the height of the
+// symlink.
+func (w *storeSymlinkWalker) walkSymlink(path string, alias storePathAlias, info os.FileInfo, depth int) (int, error) {
+	spelling, ok := alias.of(path)
+	if !ok {
+		spelling = path
+	}
+	if !isAllowedStoreSymlink(path, w.allowed) && !isAllowedStoreSymlink(spelling, w.allowed) {
+		return 0, fmt.Errorf("OSCORE store directory component %q is a symlink", path)
+	}
+	return w.validateSymlink(path, spelling, info, depth)
 }
 
 func isAllowedStoreSymlink(path string, allowedSymlinks []string) bool {
