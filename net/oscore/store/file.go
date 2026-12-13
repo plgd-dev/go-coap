@@ -123,8 +123,12 @@ func WithSingleProcessOnly() HighWaterFileStoreOption {
 // An allowed symlink must itself be owned by the current user or root, and
 // both the directory that contains it and its target must pass the same
 // checks as the rest of the path; see NewHighWaterFileStore. Every symlink
-// that its target passes through must be allowed as well, and a target with
-// a ".." component is rejected.
+// that its target passes through must be allowed as well. A relative target
+// is resolved against the resolved directory that contains the symlink, so it
+// may start with ".." components, but a target with a ".." component after
+// any other component is rejected. An absolute target is walked as written:
+// if it passes through a system symlink, such as /home on ostree-based
+// systems, that symlink must be allowed too.
 func WithAllowedSymlinks(paths ...string) HighWaterFileStoreOption {
 	return HighWaterFileStoreOption{allowedSymlinks: append([]string(nil), paths...)}
 }
@@ -252,8 +256,8 @@ type replayHighWaterPendingFile struct {
 // owned by the current user or root.
 //
 // A group-writable ancestor extends trust to every member of its group when
-// the process belongs to that group, including supplementary groups such as
-// staff on macOS, which every local user is a member of. Members of such a
+// that group is the effective or a supplementary group of the process, such
+// as staff on macOS, the primary group of every local user. Members of such a
 // group can replace the next component of the path, so the store directory
 // itself must still be private: it must be owned by the current user and must
 // not be group- or world-writable.
