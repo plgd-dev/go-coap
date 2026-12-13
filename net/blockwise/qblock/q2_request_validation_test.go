@@ -528,3 +528,25 @@ func TestQBlock2SetClaimsAreIndependent(t *testing.T) {
 	_, sent = engine.claimQ2Set(key, 10)
 	require.True(t, sent, "a claim that succeeds after it lapsed still records its set")
 }
+
+// TestQBlock2LapsedClaimsArePrunedForNUM0 checks that lapsed claims are
+// removed also when only NUM 0 requests follow, so that claims whose finish
+// never runs do not accumulate.
+func TestQBlock2LapsedClaimsArePrunedForNUM0(t *testing.T) {
+	engine := newQ2ValidationEngine(t)
+	startQ2Transfer(t, engine, "num0", 40)
+	var key string
+	for key = range engine.q2Senders {
+		break
+	}
+	for range 3 {
+		_, sent := engine.claimQ2Set(key, 0)
+		require.False(t, sent)
+	}
+	lapseQ2Claims(engine)
+	_, sent := engine.claimQ2Set(key, 0)
+	require.False(t, sent)
+	engine.q2SendMu.Lock()
+	defer engine.q2SendMu.Unlock()
+	require.Len(t, engine.q2Senders[key].setClaims, 1)
+}

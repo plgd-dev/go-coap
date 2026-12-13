@@ -508,7 +508,10 @@ func (b *Engine[C]) claimQ2Set(key string, num int64) (func(error), bool) {
 	}
 	now := time.Now()
 	// A delayed Continue must not retransmit a set already sent.
-	if num != 0 && (num <= transfer.sentThrough || num <= maxQ2Claim(transfer.setClaims, now)) {
+	// Prune lapsed claims on every request, NUM 0 included, so that claims
+	// whose finish never runs do not accumulate.
+	pending := maxQ2Claim(transfer.setClaims, now)
+	if num != 0 && (num <= transfer.sentThrough || num <= pending) {
 		return nil, true
 	}
 	if transfer.setClaims == nil {
