@@ -453,6 +453,71 @@ func TestValidateStoreDirectoryPathSymlinkDepthLimit(t *testing.T) {
 	requireErrorContains(t, err, "too many levels of allowed OSCORE store symlinks")
 }
 
+func TestValidateStoreDirectoryPathRejectsMemoizedSymlinkReusedTooDeep(t *testing.T) {
+	root := privateTempDir(t)
+	links := makeLongSymlinkChain(t, root, maxStoreSymlinkDepth+1)
+	const middle = maxStoreSymlinkDepth / 2
+	newWalker := func(t *testing.T) *storeSymlinkWalker {
+		t.Helper()
+		w := &storeSymlinkWalker{allowed: links, validated: make(map[storeSymlinkID]int)}
+		// Memoize links[middle], which starts a chain of
+		// maxStoreSymlinkDepth+1-middle allowed symlinks.
+		if _, err := w.walk(links[middle], 0, true); err != nil {
+			t.Fatalf("walk rejected %d allowed symlinks: %v", maxStoreSymlinkDepth+1-middle, err)
+		}
+		return w
+	}
+	// The chain from links[1] through the memoized links[middle] has
+	// maxStoreSymlinkDepth allowed symlinks; the chain from links[0] has one
+	// too many.
+	if _, err := newWalker(t).walk(links[1], 0, true); err != nil {
+		t.Fatalf("walk rejected %d allowed symlinks through a memoized symlink: %v", maxStoreSymlinkDepth, err)
+	}
+	_, err := newWalker(t).walk(links[0], 0, true)
+	requireErrorContains(t, err, "too many levels of allowed OSCORE store symlinks", links[middle])
+}
+
+func TestValidateStoreDirectoryPathValidatesSymlinkReachedThroughTwoSymlinksOnce(t *testing.T) {
+	root := privateTempDir(t)
+	dir := filepath.Join(root, "dir")
+	target := filepath.Join(root, "target")
+	for _, d := range []string{dir, target} {
+		if err := os.Mkdir(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(target, filepath.Join(dir, "shared")); err != nil {
+		t.Skipf("directory symlinks are unavailable: %v", err)
+	}
+	first := filepath.Join(root, "first")
+	second := filepath.Join(root, "second")
+	for _, link := range []string{first, second} {
+		if err := os.Symlink(dir, link); err != nil {
+			t.Fatal(err)
+		}
+	}
+	viaFirst := filepath.Join(first, "shared")
+	viaSecond := filepath.Join(second, "shared")
+	allowed := []string{first, second, viaFirst, viaSecond}
+	w := &storeSymlinkWalker{allowed: allowed, validated: make(map[storeSymlinkID]int)}
+	if _, err := w.walk(viaFirst, 0, true); err != nil {
+		t.Fatal(err)
+	}
+	// A target that is no longer trusted shows whether the target of shared
+	// is walked again when shared is reached through second.
+	if err := os.Chmod(target, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.walk(viaSecond, 0, true); err != nil {
+		t.Fatalf("walk validated the shared symlink again: %v", err)
+	}
+	if len(w.validated) != 3 {
+		t.Fatalf("walk memoized %d symlinks, want 3: %v", len(w.validated), w.validated)
+	}
+	err := validateStoreDirectoryPath(viaSecond, allowed)
+	requireErrorContains(t, err, "world-writable")
+}
+
 func TestNewHighWaterFileStoreRejectsCycleOfAllowedSymlinks(t *testing.T) {
 	root := privateTempDir(t)
 	first := filepath.Join(root, "first")
