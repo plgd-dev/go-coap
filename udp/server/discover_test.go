@@ -92,8 +92,8 @@ func TestDiscoveryRequestTokenCollisionKeepsOwnerRequest(t *testing.T) {
 	owner := pool.NewMessage(context.Background())
 	owner.SetToken(token)
 	ownerHandler := &multicastResponseHandler{}
-	s.multicastHandler.Store(token.Hash(), ownerHandler)
-	s.multicastRequests.Store(token.Hash(), owner)
+	s.multicastHandler.Store(string(token), ownerHandler)
+	s.multicastRequests.Store(string(token), owner)
 
 	// A broken collision guard would run the discovery until its context ends.
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -105,10 +105,10 @@ func TestDiscoveryRequestTokenCollisionKeepsOwnerRequest(t *testing.T) {
 	err = s.DiscoveryRequest(req, listener.LocalAddr().String(), func(*client.Conn, *pool.Message) {})
 	require.ErrorIs(t, err, pkgErrors.ErrKeyAlreadyExists)
 
-	stored, ok := s.multicastRequests.Load(token.Hash())
+	stored, ok := s.multicastRequests.Load(string(token))
 	require.True(t, ok, "colliding discovery must not remove the owner's request")
 	require.Same(t, owner, stored)
-	h, ok := s.multicastHandler.Load(token.Hash())
+	h, ok := s.multicastHandler.Load(string(token))
 	require.True(t, ok)
 	require.Same(t, ownerHandler, h)
 }

@@ -41,8 +41,11 @@ type Client interface {
 type HandlerFunc[C Client] func(*responsewriter.ResponseWriter[C], *pool.Message)
 
 type Handler[C Client] struct {
-	cc           C
-	observations *coapSync.Map[uint64, *Observation[C]]
+	cc C
+	// observations is keyed by the token bytes: a notification is matched by
+	// its token (RFC 7252 section 5.3.2), and distinct tokens can share a
+	// Token.Hash.
+	observations *coapSync.Map[string, *Observation[C]]
 	next         HandlerFunc[C]
 	do           DoFunc
 	debug        func(format string, args ...any)
@@ -140,7 +143,7 @@ func (h *Handler[C]) Handle(w *responsewriter.ResponseWriter[C], r *pool.Message
 // observation handled the message.
 func (h *Handler[C]) HandleNotificationOrNext(w *responsewriter.ResponseWriter[C], r *pool.Message) bool {
 	code, messageID, token := r.Code(), r.MessageID(), r.Token()
-	if o, ok := h.observations.Load(r.Token().Hash()); ok {
+	if o, ok := h.observations.Load(string(r.Token())); ok {
 		if o.handleNotification(r) {
 			return true
 		}
@@ -169,7 +172,7 @@ func (h *Handler[C]) HandleNotificationFrom(r *pool.Message, remoteAddr net.Addr
 
 func (h *Handler[C]) handleNotification(r *pool.Message, remoteAddr net.Addr, checkPeer bool) bool {
 	code, messageID, token := r.Code(), r.MessageID(), r.Token()
-	o, ok := h.observations.Load(r.Token().Hash())
+	o, ok := h.observations.Load(string(r.Token()))
 	if !ok {
 		if h.debug != nil {
 			h.debugf("observation: unknown token code=%v mid=%d token=%x", code, messageID, token)
@@ -347,7 +350,7 @@ func (h *Handler[C]) newObservation(req *pool.Message, sent, registration messag
 			o.cleanUp()
 		}
 	}(&err)
-	if _, loaded := h.observations.LoadOrStore(token.Hash(), o); loaded {
+	if _, loaded := h.observations.LoadOrStore(string(token), o); loaded {
 		err = pkgErrors.ErrKeyAlreadyExists
 		return nil, err
 	}
@@ -421,11 +424,39 @@ func (h *Handler[C]) Observing() bool {
 	return h.observations.Length() > 0
 }
 
-// GetObservation returns the active observation with key. An observation that
-// has ended is not returned, also while its token stays reserved for its
-// deregistration.
+// GetObservation returns the active observation whose token has the
+// Token.Hash key. It scans all observations, so it takes O(N) time. When
+// several active observations have tokens with the same Token.Hash, it is
+// ambiguous which one key means, so none is returned. The result is a
+// best-effort snapshot: an observation can end while or after it is found.
+//
+// Deprecated: distinct tokens can share a Token.Hash, so key does not
+// identify an observation. Use GetObservationByToken.
 func (h *Handler[C]) GetObservation(key uint64) (*Observation[C], bool) {
-	o, ok := h.observations.Load(key)
+	var found *Observation[C]
+	ambiguous := false
+	h.observations.Range2(func(_ string, o *Observation[C]) bool {
+		if !o.active.Load() || o.req.Token.Hash() != key {
+			return true
+		}
+		if found != nil {
+			ambiguous = true
+			return false
+		}
+		found = o
+		return true
+	})
+	if ambiguous || found == nil || !found.active.Load() {
+		return nil, false
+	}
+	return found, true
+}
+
+// GetObservationByToken returns the active observation with token. An
+// observation that has ended is not returned, also while its token stays
+// reserved for its deregistration.
+func (h *Handler[C]) GetObservationByToken(token message.Token) (*Observation[C], bool) {
+	o, ok := h.observations.Load(string(token))
 	if !ok || !o.active.Load() {
 		return nil, false
 	}
@@ -434,7 +465,7 @@ func (h *Handler[C]) GetObservation(key uint64) (*Observation[C], bool) {
 
 // ForgetObservation removes a local observation without sending a cancellation request.
 func (h *Handler[C]) ForgetObservation(token message.Token) bool {
-	o, ok := h.GetObservation(token.Hash())
+	o, ok := h.GetObservationByToken(token)
 	return ok && o.cancel()
 }
 
@@ -442,7 +473,7 @@ func (h *Handler[C]) ForgetObservation(token message.Token) bool {
 // without its payload: a request for further blocks of a notification carries
 // no payload, also for FETCH (RFC 7959 section 2.7, RFC 9177 section 10.3.3).
 func (h *Handler[C]) GetObservationRequest(token message.Token) (*pool.Message, bool) {
-	obs, ok := h.GetObservation(token.Hash())
+	obs, ok := h.GetObservationByToken(token)
 	if !ok {
 		return nil, false
 	}
@@ -460,7 +491,7 @@ func (h *Handler[C]) GetObservationRequest(token message.Token) (*pool.Message, 
 	return msg, true
 }
 
-func (h *Handler[C]) removeObservation(key uint64, expected *Observation[C]) bool {
+func (h *Handler[C]) removeObservation(key string, expected *Observation[C]) bool {
 	removed := false
 	h.observations.ReplaceWithFunc(key, func(current *Observation[C], loaded bool) (*Observation[C], bool) {
 		if loaded && current == expected {
@@ -475,7 +506,7 @@ func (h *Handler[C]) removeObservation(key uint64, expected *Observation[C]) boo
 func NewHandler[C Client](cc C, next HandlerFunc[C], do DoFunc) *Handler[C] {
 	return &Handler[C]{
 		cc:           cc,
-		observations: coapSync.NewMap[uint64, *Observation[C]](),
+		observations: coapSync.NewMap[string, *Observation[C]](),
 		next:         next,
 		do:           do,
 	}
@@ -563,7 +594,7 @@ func (o *Observation[C]) Canceled() bool {
 	if hook := o.observationHandler.beforeCanceledLookup; hook != nil {
 		hook()
 	}
-	current, ok := o.observationHandler.GetObservation(o.req.Token.Hash())
+	current, ok := o.observationHandler.GetObservationByToken(o.req.Token)
 	return !ok || current != o || !o.active.Load()
 }
 
@@ -854,7 +885,7 @@ func (o *Observation[C]) cleanUp() bool {
 	if !o.active.CompareAndSwap(true, false) {
 		return false
 	}
-	removed := o.observationHandler.removeObservation(o.req.Token.Hash(), o)
+	removed := o.observationHandler.removeObservation(string(o.req.Token), o)
 	if !removed {
 		return false
 	}
@@ -895,7 +926,7 @@ func (o *Observation[C]) deregister() {
 	if client, supports := any(cc).(interface{ CancelObservation(message.Token) }); supports {
 		client.CancelObservation(o.req.Token)
 	}
-	key := o.req.Token.Hash()
+	key := string(o.req.Token)
 	if cc.Context().Err() != nil {
 		o.observationHandler.removeObservation(key, o)
 		return

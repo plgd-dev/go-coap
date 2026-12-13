@@ -125,19 +125,19 @@ func (s *Server) DiscoveryRequest(req *pool.Message, address string, receiverFun
 	handler := &multicastResponseHandler{receiverFunc: receiverFunc, listen: listen, server: s.ctx}
 	// Claim the token before publishing req, so a colliding discovery cannot
 	// replace or remove the request of the discovery that owns the token.
-	if _, loaded := s.multicastHandler.LoadOrStore(token.Hash(), handler); loaded {
+	if _, loaded := s.multicastHandler.LoadOrStore(string(token), handler); loaded {
 		return pkgErrors.ErrKeyAlreadyExists
 	}
-	s.multicastRequests.Store(token.Hash(), req)
+	s.multicastRequests.Store(string(token), req)
 	defer func() {
 		// No receiverFunc call starts once the handler is closed, and no
 		// Block2 transfer pairs with req once it is removed; a transfer
 		// already in progress is dropped. The handler stays registered until
 		// the calls in progress return, so the token remains claimed.
 		handler.close()
-		s.multicastRequests.Delete(token.Hash())
+		s.multicastRequests.Delete(string(token))
 		handler.wait()
-		_, _ = s.multicastHandler.LoadAndDelete(token.Hash())
+		_, _ = s.multicastHandler.LoadAndDelete(string(token))
 	}()
 
 	if err = s.sendDiscovery(listen, c, addr, data, opts...); err != nil {

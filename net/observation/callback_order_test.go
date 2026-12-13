@@ -66,7 +66,7 @@ func newCallbackOrderTest(t *testing.T) *callbackOrderTest {
 			tt.started <- r
 			<-tt.resume
 		}, make(chan respObservationMessage, 1))
-	_, loaded := tt.handler.observations.LoadOrStore(tt.token.Hash(), tt.observed)
+	_, loaded := tt.handler.observations.LoadOrStore(string(tt.token), tt.observed)
 	require.False(t, loaded)
 	return tt
 }
@@ -398,7 +398,7 @@ func newGoCallbackOrderTest(t *testing.T, refuse bool) (*Handler[*goClient], *go
 			started <- r
 			<-resume
 		}, make(chan respObservationMessage, 1))
-	_, loaded := h.observations.LoadOrStore(token.Hash(), o)
+	_, loaded := h.observations.LoadOrStore(string(token), o)
 	require.False(t, loaded)
 	return h, cc, started, resume
 }

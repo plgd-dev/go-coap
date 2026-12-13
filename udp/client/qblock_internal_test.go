@@ -1166,7 +1166,7 @@ func TestHandleResponseDoesNotMatchRequestCodeToPendingToken(t *testing.T) {
 		unmatchedCalled = true
 		return true
 	}
-	cc.tokenHandlerContainer.Store(token.Hash(), func(*responsewriter.ResponseWriter[*Conn], *pool.Message) {
+	cc.tokenHandlerContainer.Store(string(token), func(*responsewriter.ResponseWriter[*Conn], *pool.Message) {
 		called = true
 	})
 
@@ -1179,7 +1179,7 @@ func TestHandleResponseDoesNotMatchRequestCodeToPendingToken(t *testing.T) {
 	cc.handleResponse(writer, request)
 	require.False(t, called)
 	require.False(t, unmatchedCalled, "a request code must not reach the multicast response handler")
-	_, exists := cc.tokenHandlerContainer.Load(token.Hash())
+	_, exists := cc.tokenHandlerContainer.Load(string(token))
 	require.True(t, exists, "a request code must not consume the pending response handler")
 
 	response := cc.AcquireMessage(ctx)
@@ -1199,7 +1199,7 @@ func TestHandleResponseAcceptsSuccessCodeBoundary(t *testing.T) {
 	t.Run("token", func(t *testing.T) {
 		token := message.Token("pending")
 		called := false
-		cc.tokenHandlerContainer.Store(token.Hash(), func(*responsewriter.ResponseWriter[*Conn], *pool.Message) {
+		cc.tokenHandlerContainer.Store(string(token), func(*responsewriter.ResponseWriter[*Conn], *pool.Message) {
 			called = true
 		})
 

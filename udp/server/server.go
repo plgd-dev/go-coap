@@ -34,10 +34,12 @@ import (
 var ErrServerClosed = coapNet.ErrServerClosed
 
 type Server struct {
-	doneCtx           context.Context
-	ctx               context.Context
-	multicastRequests *client.RequestsMap
-	multicastHandler  *coapSync.Map[uint64, *multicastResponseHandler]
+	doneCtx context.Context
+	ctx     context.Context
+	// multicastRequests and multicastHandler are keyed by the token bytes of
+	// a discovery: distinct tokens can share a Token.Hash.
+	multicastRequests *coapSync.Map[string, *pool.Message]
+	multicastHandler  *coapSync.Map[string, *multicastResponseHandler]
 	serverStartedChan chan struct{}
 	doneCancel        context.CancelFunc
 	cancel            context.CancelFunc
@@ -160,8 +162,8 @@ func New(opt ...Option) *Server {
 	return &Server{
 		ctx:                    ctx,
 		cancel:                 cancel,
-		multicastHandler:       coapSync.NewMap[uint64, *multicastResponseHandler](),
-		multicastRequests:      coapSync.NewMap[uint64, *pool.Message](),
+		multicastHandler:       coapSync.NewMap[string, *multicastResponseHandler](),
+		multicastRequests:      coapSync.NewMap[string, *pool.Message](),
 		serverStartedChan:      serverStartedChan,
 		doneCtx:                doneCtx,
 		doneCancel:             doneCancel,
@@ -355,7 +357,7 @@ func (s *Server) datagramAdmission(datagram []byte) (create, ignore bool) {
 		return true, false
 	}
 	if code >= minResponseCode && code <= maxResponseCode {
-		if h, ok := s.multicastHandler.Load(message.Token(datagram[headerLen : headerLen+tkl]).Hash()); ok && h.accepting() {
+		if h, ok := s.multicastHandler.Load(string(datagram[headerLen : headerLen+tkl])); ok && h.accepting() {
 			return true, false
 		}
 	}
@@ -1103,14 +1105,7 @@ func (s *Server) blockWiseFactory() func(*client.Conn) *blockwise.BlockWise[*cli
 				if ok {
 					return msg, ok
 				}
-				return s.multicastRequests.LoadWithFunc(token.Hash(), func(m *pool.Message) *pool.Message {
-					msg := cc.AcquireMessage(m.Context())
-					msg.ResetOptionsTo(m.Options())
-					msg.SetCode(m.Code())
-					msg.SetToken(m.Token())
-					msg.SetMessageID(m.MessageID())
-					return msg
-				})
+				return s.loadMulticastRequest(token, cc.AcquireMessage)
 			},
 		)
 		bw.SetReceivingMessagesCacheMaxEntries(s.cfg.BlockwiseReceivingMessagesCacheMaxEntries)
@@ -1118,6 +1113,20 @@ func (s *Server) blockWiseFactory() func(*client.Conn) *blockwise.BlockWise[*cli
 		bw.SetSendingMessagesCacheMaxEntries(s.cfg.BlockwiseSendingMessagesCacheMaxEntries)
 		return bw
 	}
+}
+
+// loadMulticastRequest returns a copy of the discovery request with token,
+// acquired by acquire. Discoveries are keyed by the token bytes, so a token
+// that only shares the Token.Hash of a discovery finds none.
+func (s *Server) loadMulticastRequest(token message.Token, acquire func(context.Context) *pool.Message) (*pool.Message, bool) {
+	return s.multicastRequests.LoadWithFunc(string(token), func(m *pool.Message) *pool.Message {
+		msg := acquire(m.Context())
+		msg.ResetOptionsTo(m.Options())
+		msg.SetCode(m.Code())
+		msg.SetToken(m.Token())
+		msg.SetMessageID(m.MessageID())
+		return msg
+	})
 }
 
 // endpointMessageIDAdmissionErr returns the error acquireEndpointMessageID
@@ -1310,7 +1319,7 @@ func (s *Server) newConnConfig() client.Config {
 	cfg.MTU = s.cfg.MTU
 	cfg.Handler = s.cfg.Handler
 	cfg.UnmatchedResponseHandler = func(w *responsewriter.ResponseWriter[*client.Conn], r *pool.Message) bool {
-		h, ok := s.multicastHandler.Load(r.Token().Hash())
+		h, ok := s.multicastHandler.Load(string(r.Token()))
 		if !ok {
 			return false
 		}
