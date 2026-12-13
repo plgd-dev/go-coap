@@ -326,6 +326,10 @@ type sendingMessage struct {
 	*pool.Message
 	// originalToken remains stable when a continuation changes Message's token.
 	originalToken message.Token
+	// payloadOptions are the options that describe the payload of the request
+	// the transfer answers, see requestPayloadOptions. It does not change once
+	// the transfer is stored.
+	payloadOptions requestPayloadOptions
 	// mutex protects Message's lifetime and the body's seek position.
 	mutex sync.Mutex
 	// matchingKey allows a Block2 continuation with a changed token to resume the
@@ -489,6 +493,9 @@ type sendingMatch struct {
 	// requestTag is the Request-Tag of a FETCH Observe registration, as
 	// requestTagOf returns it.
 	requestTag string
+	// payloadOptions are the options that describe the payload of the
+	// request, see requestPayloadOptions.
+	payloadOptions requestPayloadOptions
 	// reserved marks a response for whose transfer an entry is reserved, so
 	// it is stored without the limit; see reserveSendingTransfer.
 	reserved bool
@@ -1347,33 +1354,69 @@ func getFetchObservationMatchingKey(code codes.Code, options message.Options, re
 	return getRequestMatchingKeyForOptions(code, options, remoteAddr, false)
 }
 
-// ocfContentFormatVersion is the OCF-Content-Format-Version option, registered
-// by the Open Connectivity Foundation in the IANA CoAP Option Numbers registry.
-// It qualifies the Content-Format of the payload of the message.
-const ocfContentFormatVersion message.OptionID = 2053
+// stripsRequestPayloadOptions reports whether a Block2 continuation of a
+// request of code may omit the options that describe the request payload:
+// one of a method with a body other than FETCH. Such a continuation carries no
+// payload (RFC 7959 section 3.3), so a client may leave out Content-Format and
+// OCF-Content-Format-Version, as IoTivity-Lite does. The payload of a FETCH is
+// part of its request (RFC 8132 section 2), so its options are kept.
+func stripsRequestPayloadOptions(code codes.Code) bool {
+	return code != codes.FETCH && isBodyMethod(code)
+}
+
+// isRequestPayloadOption reports whether id describes the payload of a
+// request: Content-Format or OCF-Content-Format-Version.
+func isRequestPayloadOption(id message.OptionID) bool {
+	return id == message.ContentFormat || id == message.OCFContentFormatVersion
+}
 
 // withoutRequestPayloadOptions returns options without the options that
-// describe the payload of a request of a method with a body other than FETCH:
-// Content-Format and OCF-Content-Format-Version. A Block2 continuation of such
-// a request carries no payload (RFC 7959 section 3.3), so a client may omit
-// them, as IoTivity-Lite does. They are therefore not part of the key that
-// matches the continuation to the stored response. The payload of a FETCH is
-// part of its request (RFC 8132 section 2), so its options are kept.
+// describe the payload of a request (see stripsRequestPayloadOptions). They
+// are therefore not part of the key that matches a continuation to the stored
+// response; requestPayloadOptions checks those a continuation carries.
 func withoutRequestPayloadOptions(code codes.Code, options message.Options) message.Options {
-	if code == codes.FETCH || !isBodyMethod(code) {
+	if !stripsRequestPayloadOptions(code) {
 		return options
 	}
-	if !options.HasOption(message.ContentFormat) && !options.HasOption(ocfContentFormatVersion) {
+	if !options.HasOption(message.ContentFormat) && !options.HasOption(message.OCFContentFormatVersion) {
 		return options
 	}
 	filtered := make(message.Options, 0, len(options))
 	for _, option := range options {
-		if option.ID == message.ContentFormat || option.ID == ocfContentFormatVersion {
+		if isRequestPayloadOption(option.ID) {
 			continue
 		}
 		filtered = append(filtered, option)
 	}
 	return filtered
+}
+
+// requestPayloadOptions holds the options that describe the payload of a
+// request of a method with a body other than FETCH, encoded with their
+// lengths in order, or "" when it has none.
+type requestPayloadOptions string
+
+func requestPayloadOptionsOf(code codes.Code, options message.Options) requestPayloadOptions {
+	if !stripsRequestPayloadOptions(code) {
+		return ""
+	}
+	var encoded []byte
+	for _, option := range options {
+		if !isRequestPayloadOption(option.ID) {
+			continue
+		}
+		encoded = binary.BigEndian.AppendUint16(encoded, uint16(option.ID))
+		encoded = binary.BigEndian.AppendUint64(encoded, uint64(len(option.Value)))
+		encoded = append(encoded, option.Value...)
+	}
+	return requestPayloadOptions(encoded)
+}
+
+// admitsContinuation reports whether a continuation whose options that
+// describe the payload are c continues a transfer whose request had o. A
+// continuation may omit them, but those it carries must be the request's.
+func (o requestPayloadOptions) admitsContinuation(c requestPayloadOptions) bool {
+	return c == "" || c == o
 }
 
 func getSendingMatchForOptions(code codes.Code, options message.Options, response *pool.Message, requestCode codes.Code, remoteAddr net.Addr, identity blockProtectionIdentity) sendingMatch {
@@ -1391,7 +1434,10 @@ func getSendingMatchForOptions(code codes.Code, options message.Options, respons
 		matchKey = getFetchObservationMatchingKey(code, options, remoteAddr)
 		requestTag = requestTagOf(options)
 	}
-	return sendingMatch{key: matchKey, code: requestCode, endpoint: remoteAddr.String(), identity: identity, requestTag: requestTag}
+	return sendingMatch{
+		key: matchKey, code: requestCode, endpoint: remoteAddr.String(), identity: identity, requestTag: requestTag,
+		payloadOptions: requestPayloadOptionsOf(code, options),
+	}
 }
 
 func (b *BlockWise[C]) resolveBlock1ExchangeKey(r *pool.Message, remoteAddr net.Addr, exchangeKey uint64) (uint64, error) {
@@ -1612,6 +1658,13 @@ func (b *BlockWise[C]) removeWriteMessageTransfer(token message.Token, remoteAdd
 // that response; the handler is never run again for it. The payload of a FETCH
 // is part of its request (RFC 8132 section 2), which a response stored by
 // WriteMessage does not record.
+//
+// Such a response records neither the method nor the options of its request,
+// so only the token and the peer tie a continuation to it: a client continues
+// it with the token of its request, and one that reuses the token for another
+// request with a Block2 number above 0 reads the response. A continuation that
+// asks for smaller blocks with Block2 number 0 (RFC 7959 section 2.4) is an
+// initial request and runs the handler again.
 func (b *BlockWise[C]) writeMessageBlock2ExchangeKey(r *pool.Message, remoteAddr net.Addr, exchangeKey uint64) (uint64, bool) {
 	if !resumesWriteMessageBlock2(r) || remoteAddr == nil {
 		return 0, false
@@ -1643,7 +1696,9 @@ func mayResumeBlock2(r *pool.Message) bool {
 	}
 	switch r.Code() {
 	case codes.POST, codes.PUT, codes.PATCH, codes.IPATCH:
-		return isBlock2Continuation(r)
+		// A continuation carries no payload (RFC 7959 section 3.3). One that
+		// does is a new request: the payload is not dropped silently.
+		return isBlock2Continuation(r) && !hasRequestPayload(r)
 	case codes.GET:
 		return !r.HasOption(message.Observe) && isBlock2Continuation(r)
 	case codes.FETCH:
@@ -1652,10 +1707,24 @@ func mayResumeBlock2(r *pool.Message) bool {
 	return false
 }
 
+// hasRequestPayload reports whether r carries a payload.
+func hasRequestPayload(r *pool.Message) bool {
+	size, err := r.BodySize()
+	return err != nil || size > 0
+}
+
 // block2Lookup is what a Block2 continuation with a changed token selects its
 // transfer by.
 type block2Lookup struct {
-	requestKey      uint64
+	requestKey uint64
+	// payloadOptions are the options that describe the payload that the
+	// continuation carries, which the request of the transfer must have had.
+	payloadOptions requestPayloadOptions
+	// token, when sameToken is set, is the token the transfer must have been
+	// stored with: it tells apart transfers that the continuation, without
+	// the options that describe the payload, matches all of.
+	token           message.Token
+	sameToken       bool
 	fetchObserveKey uint64
 	isFetch         bool
 	identity        blockProtectionIdentity
@@ -1695,9 +1764,11 @@ const (
 
 func newBlock2Lookup(r *pool.Message, remoteAddr net.Addr, payload fetchPayload) *block2Lookup {
 	l := &block2Lookup{
-		requestKey: getRequestMatchingKeyForOptions(r.Code(), withoutRequestPayloadOptions(r.Code(), r.Options()), remoteAddr, true),
-		isFetch:    r.Code() == codes.FETCH,
-		identity:   blockProtectionIdentityFor(r),
+		requestKey:     getRequestMatchingKeyForOptions(r.Code(), withoutRequestPayloadOptions(r.Code(), r.Options()), remoteAddr, true),
+		payloadOptions: requestPayloadOptionsOf(r.Code(), r.Options()),
+		token:          append(message.Token(nil), r.Token()...),
+		isFetch:        r.Code() == codes.FETCH,
+		identity:       blockProtectionIdentityFor(r),
 		// A continuation that carries the payload of its FETCH does not
 		// resume a transfer of another payload.
 		payload: payload,
@@ -1732,7 +1803,17 @@ func requestTagOf(options message.Options) string {
 // accepts reports, without taking the transfer's lock, whether the
 // continuation may select sending, apart from its matching key.
 func (l *block2Lookup) accepts(sending *sendingMessage) bool {
-	return isContinuableBlock2Transfer(sending) && l.acceptsRequestTag(sending)
+	return isContinuableBlock2Transfer(sending) && l.acceptsRequestTag(sending) && l.acceptsRequest(sending)
+}
+
+// acceptsRequest reports whether sending answers the options that describe
+// the payload the continuation carries and, when sameToken is set, its token.
+// It reads only fields that do not change once the transfer is stored.
+func (l *block2Lookup) acceptsRequest(sending *sendingMessage) bool {
+	if !sending.payloadOptions.admitsContinuation(l.payloadOptions) {
+		return false
+	}
+	return !l.sameToken || bytes.Equal(sending.originalToken, l.token)
 }
 
 // acceptsRequestTag reports whether sending answers the Request-Tag of a
@@ -1769,7 +1850,7 @@ func (l *block2Lookup) matches(sending *sendingMessage) bool {
 	if l.selected.valid && sending.payload != l.selected {
 		return false
 	}
-	if !l.acceptsRequestTag(sending) {
+	if !l.acceptsRequestTag(sending) || !l.acceptsRequest(sending) {
 		return false
 	}
 	if l.direct {
@@ -1860,6 +1941,9 @@ func (b *BlockWise[C]) resolveIndexedBlock2ExchangeKey(r *pool.Message, remoteAd
 		if key, ok := b.findBlock2TransferByPayload(lookup); ok {
 			return key, lookup, true, nil
 		}
+		if key, ok := b.findBlock2TransferByToken(lookup, r.Code()); ok {
+			return key, lookup, true, nil
+		}
 		return 0, nil, true, errors.New("cannot identify Block2 continuation: multiple transfers match")
 	}
 	if matches == 1 && b.confirmBlock2Continuation(matchingKey, matching, lookup) {
@@ -1934,6 +2018,24 @@ func (b *BlockWise[C]) findBlock2TransferByPayload(lookup *block2Lookup) (uint64
 	}
 	matchingKey, matching, matches := b.block2PayloadTransfers.findAccepted(lookup.accepts, payloadPositions...)
 	return matchingKey, matches == 1 && b.confirmBlock2Continuation(matchingKey, matching, lookup)
+}
+
+// findBlock2TransferByToken selects, among the transfers that a continuation
+// of a method with a body other than FETCH matches, the one stored with the
+// token of the continuation. Without the options that describe the payload,
+// requests that differ only in them match it all, and its token, which the
+// client keeps for the transfer of its request, is left to tell them apart.
+func (b *BlockWise[C]) findBlock2TransferByToken(lookup *block2Lookup, code codes.Code) (uint64, bool) {
+	if !stripsRequestPayloadOptions(code) || len(lookup.token) == 0 {
+		return 0, false
+	}
+	lookup.sameToken = true
+	matchingKey, matching, matches := b.findBlock2Continuation(lookup)
+	if matches == 1 && b.confirmBlock2Continuation(matchingKey, matching, lookup) {
+		return matchingKey, true
+	}
+	lookup.sameToken = false
+	return 0, false
 }
 
 // positions returns the index positions of the transfers that the
@@ -3050,8 +3152,13 @@ func fitSZX(r *pool.Message, blockType message.OptionID, maxSZX SZX) SZX {
 }
 
 func (b *BlockWise[C]) sendEntityIncomplete(w *responsewriter.ResponseWriter[C], token message.Token) {
+	b.sendErrorCode(w, token, codes.RequestEntityIncomplete)
+}
+
+// sendErrorCode responds with code and no payload.
+func (b *BlockWise[C]) sendErrorCode(w *responsewriter.ResponseWriter[C], token message.Token, code codes.Code) {
 	sendMessage := b.cc.AcquireMessage(w.Message().Context())
-	sendMessage.SetCode(codes.RequestEntityIncomplete)
+	sendMessage.SetCode(code)
 	sendMessage.SetToken(token)
 	sendMessage.SetType(message.NonConfirmable)
 	w.SetMessage(sendMessage)
@@ -3513,11 +3620,29 @@ func (b *BlockWise[C]) continueSendingMessageOrRegenerate(
 		}
 		return false, nil, false, b.handleIncomingMessage(w, r, received, ctx)
 	}
-	// A request, e.g. for a block past the end of the stored response, is
-	// answered with an error: an Empty ACK would make the client wait for a
-	// separate response that never comes. A response is only reported.
-	b.handleReceiveError(w, received, fmt.Errorf("continueSendingMessage(%v): %w", r, err))
+	b.answerFailedContinuation(w, received, fmt.Errorf("continueSendingMessage(%v): %w", r, err))
 	return false, nil, false, false
+}
+
+// answerFailedContinuation answers a continuation request that the stored
+// transfer cannot serve with an error: an Empty ACK would make the client wait
+// for a separate response that never comes. A block that is not in the stored
+// response is a bad request; a transfer that is gone is answered with 4.08, so
+// the client starts again (RFC 7959 section 2.9.2); any other failure is the
+// server's. A failed continuation of a response is only reported.
+func (b *BlockWise[C]) answerFailedContinuation(w *responsewriter.ResponseWriter[C], r receivedMessageSnapshot, err error) {
+	b.errors(fmt.Errorf("handleReceivedMessage(code=%v, mid=%d, token=%x): %w", r.code, r.messageID, r.token, err))
+	if codes.IsResponseClassCode(r.code) {
+		return
+	}
+	switch {
+	case errors.Is(err, errBlockOutOfRange):
+		b.sendErrorCode(w, r.token, codes.BadRequest)
+	case errors.Is(err, errBlock2TransferMissing):
+		b.sendEntityIncomplete(w, r.token)
+	default:
+		b.sendErrorCode(w, r.token, codes.InternalServerError)
+	}
 }
 
 func (b *BlockWise[C]) handleIncomingMessage(
@@ -3824,7 +3949,7 @@ func (b *BlockWise[C]) createSendingMessage(sendingMessage *pool.Message, maxSZX
 
 	szx, num, _, err := DecodeBlockOption(block)
 	if err != nil {
-		return nil, false, fmt.Errorf("cannot decode %v option: %w", blockType, err)
+		return nil, false, fmt.Errorf("cannot decode %v option: %w: %w", blockType, errBlockOutOfRange, err)
 	}
 	szx = getSzx(szx, maxSZX)
 	off := num * szx.Size()
@@ -3846,7 +3971,7 @@ func (b *BlockWise[C]) createBlockMessage(sendingMessage *pool.Message, szx SZX,
 	}
 
 	sendMessage = b.newBlockMessage(sendingMessage, blockType, off/szx.Size())
-	payloadSize, body, err := getSendingMessageBody(sendingMessage)
+	payloadSize, body, err := getSendingMessageBodyAt(sendingMessage, blockType, off)
 	if err != nil {
 		b.cc.ReleaseMessage(sendMessage)
 		return nil, false, err
@@ -3901,10 +4026,16 @@ func (b *BlockWise[C]) createBlockMessage(sendingMessage *pool.Message, szx SZX,
 	return sendMessage, more, nil
 }
 
-func getSendingMessageBody(sendingMessage *pool.Message) (int64, io.ReadSeeker, error) {
+// getSendingMessageBodyAt returns the size and the body of sendingMessage, of
+// which a block of blockType at off is sent. A Block2 block past the end of
+// the body is not in it: only the first block of an empty body is empty.
+func getSendingMessageBodyAt(sendingMessage *pool.Message, blockType message.OptionID, off int64) (int64, io.ReadSeeker, error) {
 	payloadSize, err := sendingMessage.BodySize()
 	if err != nil {
 		return 0, nil, payloadSizeError(err)
+	}
+	if blockType == message.Block2 && off > 0 && off >= payloadSize {
+		return 0, nil, fmt.Errorf("block at offset %v of a body of %v bytes: %w", off, payloadSize, errBlockOutOfRange)
 	}
 	body := sendingMessage.Body()
 	if body == nil {
@@ -3934,8 +4065,16 @@ func (s selectedTransfer) missing(r *pool.Message) error {
 	if s.lookup != nil {
 		return fmt.Errorf("handleSendingMessage: cannot continue sending message for token(%v): %w", r.Token(), errBlock2TransferReplaced)
 	}
-	return fmt.Errorf("handleSendingMessage: cannot find sending message for token(%v)", r.Token())
+	return fmt.Errorf("handleSendingMessage: cannot find sending message for token(%v): %w", r.Token(), errBlock2TransferMissing)
 }
+
+// errBlock2TransferMissing reports that the transfer a continuation reads is
+// gone.
+var errBlock2TransferMissing = errors.New("the Block2 transfer is gone")
+
+// errBlockOutOfRange reports a block option that does not select a block of
+// the stored message: one that cannot be decoded, or one past its end.
+var errBlockOutOfRange = errors.New("the block is not in the message")
 
 // errBlock2TransferReplaced reports that the transfer a lookup selected was
 // replaced before the continuation read it.
@@ -4316,6 +4455,7 @@ func (b *BlockWise[C]) startSendingTransfer(w *responsewriter.ResponseWriter[C],
 	sending.matchingKey.Store(match.key)
 	sending.payload = match.payload
 	sending.requestTag = match.requestTag
+	sending.payloadOptions = match.payloadOptions
 	sending.requestCode = match.code
 	sending.endpoint = match.endpoint
 	sending.identity = match.identity

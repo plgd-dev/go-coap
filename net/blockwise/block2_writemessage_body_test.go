@@ -31,10 +31,10 @@ func writeMessageBodyMethodResponse(t *testing.T, r *block1Receiver, token messa
 	return body
 }
 
-// continueWriteMessageBlock2 sends a Block2 continuation of method without a
-// payload, as IoTivity-Lite does, and returns the response code and payload
-// and how often the handler ran.
-func continueWriteMessageBlock2(t *testing.T, r *block1Receiver, method codes.Code, token message.Token, remote net.Addr) (codes.Code, []byte, int) {
+// continueWriteMessageBlock2 sends a Block2 continuation of method with
+// requestPayload, none as IoTivity-Lite does, and returns the response code
+// and payload and how often the handler ran.
+func continueWriteMessageBlock2(t *testing.T, r *block1Receiver, method codes.Code, token message.Token, remote net.Addr, requestPayload []byte) (codes.Code, []byte, int) {
 	req := r.cc.AcquireMessage(t.Context())
 	defer r.cc.ReleaseMessage(req)
 	req.SetCode(method)
@@ -44,6 +44,10 @@ func continueWriteMessageBlock2(t *testing.T, r *block1Receiver, method codes.Co
 	block, err := EncodeBlockOption(SZX1024, 1, false)
 	require.NoError(t, err)
 	req.SetOptionUint32(message.Block2, block)
+	if requestPayload != nil {
+		req.SetContentFormat(message.AppOcfCbor)
+		req.SetBody(bytes.NewReader(requestPayload))
+	}
 	respMsg := r.cc.AcquireMessage(t.Context())
 	respMsg.SetToken(token)
 	w := responsewriter.New(respMsg, r.cc)
@@ -72,7 +76,7 @@ func TestWriteMessageBlock2BodyMethodContinuationWithToken(t *testing.T) {
 			token := message.Token{0x44}
 			body := writeMessageBodyMethodResponse(t, r, token)
 
-			code, payload, calls := continueWriteMessageBlock2(t, r, method, token, r.remote)
+			code, payload, calls := continueWriteMessageBlock2(t, r, method, token, r.remote, nil)
 			require.Zero(t, calls, "the continuation must use the stored response")
 			require.Equal(t, codes.Changed, code)
 			require.Equal(t, body[testBlock1Size:2*testBlock1Size], payload)
@@ -87,18 +91,22 @@ func TestWriteMessageBlock2BodyMethodContinuationWithToken(t *testing.T) {
 // reach the handler.
 func TestWriteMessageBlock2BodyMethodContinuationIsRejected(t *testing.T) {
 	for _, test := range []struct {
-		name   string
-		method codes.Code
-		token  message.Token
+		name    string
+		method  codes.Code
+		token   message.Token
+		payload []byte
 	}{
 		{name: "other token", method: codes.POST, token: message.Token{0x46}},
 		{name: codes.FETCH.String(), method: codes.FETCH, token: message.Token{0x45}},
+		// A continuation carries no payload (RFC 7959 section 3.3), and one
+		// that does is not tied to a response that records no request.
+		{name: "with a payload", method: codes.POST, token: message.Token{0x45}, payload: []byte("payload")},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			r := newBlock1Receiver(t, time.Minute)
 			writeMessageBodyMethodResponse(t, r, message.Token{0x45})
 
-			code, _, calls := continueWriteMessageBlock2(t, r, test.method, test.token, r.remote)
+			code, _, calls := continueWriteMessageBlock2(t, r, test.method, test.token, r.remote, test.payload)
 			require.Zero(t, calls)
 			require.Equal(t, codes.RequestEntityIncomplete, code)
 		})
