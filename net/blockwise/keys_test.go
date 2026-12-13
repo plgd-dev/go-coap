@@ -10,7 +10,6 @@ import (
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
-	"github.com/plgd-dev/go-coap/v3/net/oscore"
 	"github.com/plgd-dev/go-coap/v3/net/responsewriter"
 	"github.com/stretchr/testify/require"
 )
@@ -105,14 +104,10 @@ func TestExchangeKeyDomainSeparation(t *testing.T) {
 	require.NoError(t, err)
 	require.NotEqual(t, endpointKey, tokenlessKey)
 	require.NotEqual(t, tokenKey, tokenlessKey)
-	// A tokenless request is keyed by its matching key, scoped to its OSCORE
-	// identity like every request exchange key; see
-	// TestTokenlessOSCOREBlock2TransferKey for the key Handle stores it under.
+	// A tokenless request is keyed by its matching key. Under OSCORE that key
+	// is scoped to the identity of the request: see
+	// TestTokenlessOSCOREBlock2TransferKey.
 	require.Equal(t, getRequestMatchingKey(req, remote), tokenlessKey)
-	identity := blockProtectionIdentityFromRequestInfo(oscore.RequestInfo{Protected: true, RecipientID: []byte(testClientARecipientID)})
-	require.Equal(t, scopeExchangeKeyToIdentity(getRequestMatchingKey(req, remote), identity),
-		exchangeKeyForIdentity(codes.GET, tokenlessKey, identity))
-	require.NotEqual(t, tokenlessKey, exchangeKeyForIdentity(codes.GET, tokenlessKey, identity))
 
 	// The OSCORE-scoped key differs from the key it scopes.
 	scoped := scopeExchangeKeyToIdentity(tokenKey, blockProtectionIdentity{protected: true})

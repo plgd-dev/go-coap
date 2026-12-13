@@ -147,7 +147,9 @@ func tokenlessObservationIdentities() []tokenlessObservationIdentity {
 func TestObserveInvalidatesTokenlessBlock2Transfer(t *testing.T) {
 	clientA := &oscore.RequestInfo{Protected: true, RecipientID: []byte(testClientARecipientID)}
 	clientB := &oscore.RequestInfo{Protected: true, RecipientID: []byte("client-b")}
-	clientAOtherContext := &oscore.RequestInfo{Protected: true, RecipientID: []byte(testClientARecipientID), IDContext: []byte("other-context")}
+	clientAOtherContext := &oscore.RequestInfo{Protected: true, RecipientID: []byte(testClientARecipientID), IDContext: []byte("other-context"), IDContextSet: true}
+	// An empty ID Context that is present differs from an absent one.
+	clientAEmptyContext := &oscore.RequestInfo{Protected: true, RecipientID: []byte(testClientARecipientID), IDContextSet: true}
 	for _, mode := range tokenlessObservationModes {
 		t.Run(mode.name, func(t *testing.T) {
 			for _, tt := range []struct {
@@ -164,6 +166,8 @@ func TestObserveInvalidatesTokenlessBlock2Transfer(t *testing.T) {
 				{name: "oscore", transfer: clientA, observer: clientA, byRegistration: true, byNotification: true},
 				{name: "oscore another identity", transfer: clientA, observer: clientB},
 				{name: "oscore another ID Context", transfer: clientA, observer: clientAOtherContext},
+				{name: "oscore empty ID Context", transfer: clientA, observer: clientAEmptyContext},
+				{name: "oscore without ID Context", transfer: clientAEmptyContext, observer: clientA},
 				{name: "unprotected observer", transfer: clientA},
 				{name: "oscore observer", observer: clientA},
 				{name: "oscore another resource", transfer: clientA, observer: clientA, observedPath: "/b", byNotification: true},
