@@ -334,6 +334,19 @@ func (m *midElement) carriesTokenOf(r *pool.Message) bool {
 	return m.private.msg != nil && bytes.Equal(m.private.msg.Token(), r.Token())
 }
 
+// answeredByPiggybackedResponse reports whether r, an ACK with a response
+// code matched to m by message ID, is a piggybacked response to the message of
+// m: that message is a request (RFC 7252 section 5.2.1), not a confirmable
+// response such as a notification or a separate response, and r carries its
+// token.
+func (m *midElement) answeredByPiggybackedResponse(r *pool.Message) bool {
+	m.private.Lock()
+	defer m.private.Unlock()
+	msg := m.private.msg
+	return msg != nil && msg.Code() != codes.Empty && isRequestClassCode(msg.Code()) &&
+		bytes.Equal(msg.Token(), r.Token())
+}
+
 // sentBlock2WithMore reports whether the message of m is a response, such as
 // a notification, with a Block2 option announcing more blocks.
 func (m *midElement) sentBlock2WithMore() bool {
@@ -513,39 +526,42 @@ type Conn struct {
 
 	tokenHandlerContainer *coapSync.Map[uint64, HandlerFunc]
 	midHandlerContainer   *coapSync.Map[int32, *midElement]
-	pendingMessagesMutex  sync.Mutex
-	pendingMessages       map[int32]pendingMessage
-	maxPendingMessages    uint32
-	tokenlessHandler      client.TokenlessHandler[HandlerFunc]
-	msgID                 *atomic.Uint32
-	sharedMessageID       bool
-	blockwiseSZX          blockwise.SZX
-	qBlockwiseMode        blockwise.QBlockwiseMode
-	qParameters           blockwise.QBlockwiseConfig
-	qProbeMu              sync.Mutex
-	qProbeWait            chan struct{}
-	qProbeSupported       bool
-	qProbeExpires         time.Time
-	qProbeRetry           time.Time
-	qProbeRoute           string
-	qProbeResult          *qCapabilityResult
-	qConfigErr            error
-	qDatagramLimit        uint32
-	qRateMu               sync.Mutex
-	qRateWake             chan struct{}
-	qPeerActivity         time.Time
-	qLastControl          time.Time
-	qControlNotBefore     time.Time
-	qLastBody             time.Time
-	qBodyNotBefore        time.Time
-	qRoutesMu             sync.Mutex
-	qRoutes               map[string]*qBlockRoute
-	qNotifications        qNotificationRecords
-	qActiveRoutes         int
-	qJobsMu               sync.Mutex
-	qJobs                 map[string]qBlockJob
-	qJobsWake             chan struct{}
-	qAsyncSends           int
+	// fullQueueBypasses counts the piggybacked responses handled outside a
+	// full received message queue (see reserveFullQueueBypass).
+	fullQueueBypasses    atomic.Int32
+	pendingMessagesMutex sync.Mutex
+	pendingMessages      map[int32]pendingMessage
+	maxPendingMessages   uint32
+	tokenlessHandler     client.TokenlessHandler[HandlerFunc]
+	msgID                *atomic.Uint32
+	sharedMessageID      bool
+	blockwiseSZX         blockwise.SZX
+	qBlockwiseMode       blockwise.QBlockwiseMode
+	qParameters          blockwise.QBlockwiseConfig
+	qProbeMu             sync.Mutex
+	qProbeWait           chan struct{}
+	qProbeSupported      bool
+	qProbeExpires        time.Time
+	qProbeRetry          time.Time
+	qProbeRoute          string
+	qProbeResult         *qCapabilityResult
+	qConfigErr           error
+	qDatagramLimit       uint32
+	qRateMu              sync.Mutex
+	qRateWake            chan struct{}
+	qPeerActivity        time.Time
+	qLastControl         time.Time
+	qControlNotBefore    time.Time
+	qLastBody            time.Time
+	qBodyNotBefore       time.Time
+	qRoutesMu            sync.Mutex
+	qRoutes              map[string]*qBlockRoute
+	qNotifications       qNotificationRecords
+	qActiveRoutes        int
+	qJobsMu              sync.Mutex
+	qJobs                map[string]qBlockJob
+	qJobsWake            chan struct{}
+	qAsyncSends          int
 
 	oscoreProcessor                               *oscore.Processor
 	oscoreProxy                                   bool
@@ -3355,9 +3371,12 @@ func (cc *Conn) process(cm *coapNet.ControlMessage, datagram []byte, nonBlocking
 	if rejected, rejectErr := cc.rejectInvalidMessage(req); rejected {
 		return rejectErr
 	}
-	if cc.dropForFullQueue(req, nonBlocking) {
+	bypass, dropped := cc.dropForFullQueue(req, nonBlocking)
+	if dropped {
 		return ErrReceivedMessageQueueFull
 	}
+	// A reservation that the message does not take is returned on any path.
+	defer bypass.release()
 	if cc.processIncomingOSCOREMessage(req, datagram) {
 		return nil
 	}
@@ -3367,7 +3386,7 @@ func (cc *Conn) process(cm *coapNet.ControlMessage, datagram []byte, nonBlocking
 	if accepted, err := cc.monitorRequest(req); !accepted {
 		return err
 	}
-	return cc.enqueueIncomingRequest(req, nonBlocking)
+	return cc.enqueueIncomingRequest(req, nonBlocking, bypass)
 }
 
 // monitorRequest runs the request monitor, if one is set, and reports whether
@@ -3405,12 +3424,63 @@ func (cc *Conn) monitorRequest(req *pool.Message) (bool, error) {
 // message ID handler, so it is never dropped here: otherwise a peer would get
 // no answer to its ping and its ACKs of our confirmable messages would be
 // lost.
-func (cc *Conn) dropForFullQueue(req *pool.Message, nonBlocking bool) bool {
+//
+// Nor is a piggybacked response to a confirmable request of ours (see
+// answersPendingRequest) while a reservation to handle it outside the queue
+// is available: dropForFullQueue returns that reservation. Without one, the
+// response is dropped too, before its message ID handler is removed, so the
+// request is still retransmitted.
+func (cc *Conn) dropForFullQueue(req *pool.Message, nonBlocking bool) (*fullQueueBypass, bool) {
 	if !nonBlocking || req.Code() == codes.Empty || !cc.receivedMessageQueueFull() {
-		return false
+		return nil, false
+	}
+	if cc.answersPendingRequest(req) {
+		if bypass := cc.reserveFullQueueBypass(); bypass != nil {
+			return bypass, false
+		}
 	}
 	cc.ReleaseMessage(req)
-	return true
+	return nil, true
+}
+
+// maxFullQueueBypasses bounds the piggybacked responses of a connection that
+// are handled outside its full received message queue at once. A response
+// beyond it is dropped with its request still pending, so the request is
+// retransmitted and its response comes again.
+const maxFullQueueBypasses = 8
+
+// fullQueueBypass is a reservation to handle one piggybacked response in a
+// goroutine of its own while the received message queue is full.
+type fullQueueBypass struct {
+	cc   *Conn
+	held bool
+}
+
+// reserveFullQueueBypass returns a reservation, or nil when
+// maxFullQueueBypasses responses are being handled.
+func (cc *Conn) reserveFullQueueBypass() *fullQueueBypass {
+	if cc.fullQueueBypasses.Add(1) > maxFullQueueBypasses {
+		cc.fullQueueBypasses.Add(-1)
+		return nil
+	}
+	return &fullQueueBypass{cc: cc, held: true}
+}
+
+// release returns the reservation unless it was taken by takeOver. It may be
+// called on a nil reservation and more than once.
+func (b *fullQueueBypass) release() {
+	if b == nil || !b.held {
+		return
+	}
+	b.held = false
+	b.cc.fullQueueBypasses.Add(-1)
+}
+
+// takeOver hands the reservation over to the goroutine handling the
+// response, which calls the returned function when it is done.
+func (b *fullQueueBypass) takeOver() func() {
+	b.held = false
+	return func() { b.cc.fullQueueBypasses.Add(-1) }
 }
 
 // receivedMessageQueueFull reports whether a non-blocking enqueue would fail.
@@ -3421,7 +3491,25 @@ func (cc *Conn) receivedMessageQueueFull() bool {
 	return cc.receivedMessageReader.QueueFull()
 }
 
-func (cc *Conn) enqueueIncomingRequest(req *pool.Message, nonBlocking bool) error {
+// answersPendingRequest reports whether req is a piggybacked response (RFC
+// 7252 §5.2.1) to a confirmable request this endpoint sent and still waits
+// for: an ACK with a response code, the message ID of that request and its
+// token. The peer does not retransmit an ACK, so the response should not be
+// dropped for a full received message queue: the peer may have changed state
+// and would then have to answer the retransmitted request from its
+// deduplication state (RFC 7252 §4.5), which it may not keep, or it may have
+// closed the session meanwhile, as a device does after a factory reset. An
+// ACK of a confirmable response of ours, such as a notification, carries no
+// response, so it does not qualify.
+func (cc *Conn) answersPendingRequest(req *pool.Message) bool {
+	if req.Type() != message.Acknowledgement || req.Code() == codes.Empty || isRequestClassCode(req.Code()) {
+		return false
+	}
+	elem, ok := cc.midHandlerContainer.Load(req.MessageID())
+	return ok && elem.answeredByPiggybackedResponse(req)
+}
+
+func (cc *Conn) enqueueIncomingRequest(req *pool.Message, nonBlocking bool, bypass *fullQueueBypass) error {
 	if hasQBlock(req) {
 		cc.qBlockPeerProgress()
 	}
@@ -3456,7 +3544,7 @@ func (cc *Conn) enqueueIncomingRequest(req *pool.Message, nonBlocking bool) erro
 			return nil
 		}
 	}
-	return cc.pushReceivedMessage(req, nonBlocking)
+	return cc.pushReceivedMessage(req, nonBlocking, bypass)
 }
 
 // admitDuplicate decides, when req is received, whether it is a duplicate
@@ -3485,13 +3573,23 @@ func (cc *Conn) admitDuplicate(req *pool.Message, pending bool) bool {
 // returns ErrReceivedMessageQueueFull when the queue is full. A message that
 // is not queued is released and its pending record removed, so that its
 // retransmission is processed as new.
-func (cc *Conn) pushReceivedMessage(req *pool.Message, nonBlocking bool) error {
+//
+// With a bypass reservation (see dropForFullQueue), a piggybacked response
+// that its message ID handler matched to our request is handled in a
+// goroutine of its own instead, so that the read path still does not wait for
+// busy handlers. It may therefore be handled before messages queued earlier.
+// Whether it matched is decided by handleSpecialMessages, which removed that
+// handler: a response whose handler expired meanwhile is dropped as before.
+func (cc *Conn) pushReceivedMessage(req *pool.Message, nonBlocking bool, bypass *fullQueueBypass) error {
 	reqMessageID, sequence := req.MessageID(), req.Sequence()
 	var full bool
 	if nonBlocking {
 		var queued bool
 		if queued, full = cc.receivedMessageReader.TryPush(cc.Context(), req); queued {
 			return nil
+		}
+		if full && bypass != nil && req.MatchedByMessageID() {
+			return cc.handleOutsideQueue(req, bypass)
 		}
 	} else if cc.receivedMessageReader.Push(cc.Context(), req) {
 		return nil
@@ -3504,6 +3602,23 @@ func (cc *Conn) pushReceivedMessage(req *pool.Message, nonBlocking bool) error {
 	if full && !empty {
 		return ErrReceivedMessageQueueFull
 	}
+	return nil
+}
+
+// handleOutsideQueue handles req, a piggybacked response matched to our
+// request, in a goroutine of its own. Its request is already acknowledged, so
+// when dispatch has stopped, as the connection closes, req is released
+// without an error: it is not a dropped message that the peer would repeat.
+func (cc *Conn) handleOutsideQueue(req *pool.Message, bypass *fullQueueBypass) error {
+	done := bypass.takeOver()
+	if cc.receivedMessageReader.GoHandler(func() {
+		defer done()
+		cc.ProcessReceivedMessage(req)
+	}) {
+		return nil
+	}
+	done()
+	cc.ReleaseMessage(req)
 	return nil
 }
 
