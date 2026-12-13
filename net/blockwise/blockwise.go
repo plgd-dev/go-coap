@@ -385,6 +385,7 @@ type sendingMessage struct {
 	block1Acknowledged int64
 	// stopContext unregisters the function that removes a request written
 	// with WriteMessage once its context is done; see bindWrittenRequest.
+	// forgetSendingMessage sets it to stopContextRemoved.
 	stopContext atomic.Pointer[func() bool]
 }
 
@@ -1012,7 +1013,7 @@ func (b *BlockWise[C]) unindexBlock2Transfer(exchangeKey uint64, sending *sendin
 // forgetSendingMessage drops the state kept about sending, which was removed
 // from the cache under exchangeKey.
 func (b *BlockWise[C]) forgetSendingMessage(exchangeKey uint64, sending *sendingMessage) {
-	if stop := sending.stopContext.Swap(nil); stop != nil {
+	if stop := sending.stopContext.Swap(stopContextRemoved); stop != nil && stop != stopContextRemoved {
 		(*stop)()
 	}
 	b.uncountLocalSendingMessage(sending)
@@ -3277,8 +3278,17 @@ func (b *BlockWise[C]) continuesWrittenRequest(received receivedMessageSnapshot,
 	sending := element.Data()
 	sending.mutex.Lock()
 	written := sending.Message != nil && sending.local && !sending.trackedRequest && isRequestCode(sending.Code())
-	acknowledged := written && acknowledgesBlockBeforeLast(sending, received, maxMessageSize)
+	acknowledged, err := false, error(nil)
+	if written {
+		acknowledged, err = acknowledgesBlockBeforeLast(sending, received, maxMessageSize)
+	}
 	sending.mutex.Unlock()
+	if err != nil {
+		// Whether the response ends the upload is not known: the transfer
+		// is kept, so a repeated acknowledgement may continue it.
+		b.errors(fmt.Errorf("cannot check the Block1 acknowledgement of token(%v): %w", received.token, err))
+		return false
+	}
 	if written && !acknowledged {
 		b.dropWrittenRequest(exchangeKey, element)
 	}
@@ -3287,21 +3297,23 @@ func (b *BlockWise[C]) continuesWrittenRequest(received receivedMessageSnapshot,
 
 // acknowledgesBlockBeforeLast reports whether received, a response with a
 // 2.xx code, carries the Block1 option of a block of sending before its last
-// one. The caller holds sending.mutex.
-func acknowledgesBlockBeforeLast(sending *sendingMessage, received receivedMessageSnapshot, maxMessageSize uint32) bool {
+// one. It fails when the size of the body is not known. The caller holds
+// sending.mutex.
+func acknowledgesBlockBeforeLast(sending *sendingMessage, received receivedMessageSnapshot, maxMessageSize uint32) (bool, error) {
 	// The class of a code is in its top 3 bits; 2 is Success.
 	if received.code>>5 != 2 || !received.hasBlock1 || !received.block1Valid || !sending.block1SZXSet {
-		return false
+		return false, nil
 	}
 	_, num, _, err := DecodeBlockOption(received.block1)
 	if err != nil {
-		return false
+		// Not an acknowledgement of a block: the response is final.
+		return false, nil //nolint:nilerr // an invalid Block1 option makes the response final
 	}
 	size, err := sending.BodySize()
 	if err != nil {
-		return false
+		return false, payloadSizeError(err)
 	}
-	return num*sending.block1SZX.Size()+bufferSize(sending.block1SZX, maxMessageSize) < size
+	return num*sending.block1SZX.Size()+bufferSize(sending.block1SZX, maxMessageSize) < size, nil
 }
 
 // dropWrittenRequest removes the transfer of a request written with
@@ -4088,8 +4100,15 @@ func (b *BlockWise[C]) bindWrittenRequest(exchangeKey uint64, el *cache.Element[
 	stop := context.AfterFunc(sending.Context(), func() {
 		b.dropWrittenRequest(exchangeKey, el)
 	})
-	sending.stopContext.Store(&stop)
+	if !sending.stopContext.CompareAndSwap(nil, &stop) {
+		// The transfer was removed meanwhile, e.g. it expired.
+		stop()
+	}
 }
+
+// stopContextRemoved marks in sendingMessage.stopContext a transfer that was
+// removed, so no function is registered for it afterwards.
+var stopContextRemoved = new(func() bool)
 
 // sentWithoutTransfer reports whether first, the first block of a message, is
 // sent without storing its transfer. GET Observe clients can retrieve a

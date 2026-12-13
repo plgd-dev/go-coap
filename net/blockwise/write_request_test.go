@@ -422,10 +422,12 @@ func TestDoContinuesWithSmallerBlocks(t *testing.T) {
 	require.ErrorIs(t, err, context.Canceled)
 }
 
-// failingOnceReader is a body whose next read fails once fail is set.
+// failingOnceReader is a body whose next read fails once fail is set, and
+// whose next seek fails once failSeek is set.
 type failingOnceReader struct {
 	*bytes.Reader
-	fail bool
+	fail     bool
+	failSeek bool
 }
 
 func (r *failingOnceReader) Read(p []byte) (int, error) {
@@ -434,6 +436,14 @@ func (r *failingOnceReader) Read(p []byte) (int, error) {
 		return 0, errors.New("read failed")
 	}
 	return r.Reader.Read(p)
+}
+
+func (r *failingOnceReader) Seek(offset int64, whence int) (int64, error) {
+	if r.failSeek {
+		r.failSeek = false
+		return 0, errors.New("seek failed")
+	}
+	return r.Reader.Seek(offset, whence)
 }
 
 // When the block after an acknowledged one cannot be prepared, the
@@ -459,4 +469,45 @@ func TestWriteMessageRetriesBlockAfterFailedPreparation(t *testing.T) {
 	require.NotNil(t, next, "a repeated acknowledgement must get the block that could not be prepared")
 	_, num, _ := decodedBlock1(t, next)
 	require.Equal(t, int64(1), num)
+}
+
+// When the size of the body is not known, a 2.xx response with Block1 does
+// not end the upload: a repeated acknowledgement continues it.
+func TestWriteMessageKeepsUploadWhenBodySizeFails(t *testing.T) {
+	sender := New(newTestClient(), time.Minute, func(err error) { t.Log(err) }, nil)
+	body := &failingOnceReader{Reader: bytes.NewReader(make([]byte, 60))}
+	req := sender.cc.AcquireMessage(context.Background())
+	defer sender.cc.ReleaseMessage(req)
+	req.SetCode(codes.POST)
+	req.SetToken(message.Token{5, 6, 7, 8})
+	require.NoError(t, req.SetPath("/size"))
+	req.SetBody(body)
+	require.NoError(t, sender.WriteMessage(req, SZX16, uint32(SZX1024.Size()), uploadReceiverAddr, func(*pool.Message) error {
+		return nil
+	}))
+	u := writtenUpload{sender: sender, token: req.Token()}
+
+	body.failSeek = true
+	next, _ := u.respond(t, codes.Changed, block1Option(t, SZX16, 0, false))
+	require.Nil(t, next)
+	require.True(t, u.stored(), "the upload must be kept when the body size is not known")
+	next, _ = u.respond(t, codes.Changed, block1Option(t, SZX16, 0, false))
+	require.NotNil(t, next)
+	_, num, _ := decodedBlock1(t, next)
+	require.Equal(t, int64(1), num)
+}
+
+// A transfer removed before its context is bound registers no function for
+// its context, so it is not kept until the context ends.
+func TestWriteMessageBindsNoContextToRemovedTransfer(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	u := startWrittenUpload(ctx, t, SZX16, 60)
+	el := u.sender.sendingMessagesCache.Load(u.token.Hash())
+	require.NotNil(t, el)
+	require.NotNil(t, el.Data().stopContext.Load())
+	u.sender.deleteSendingMessage(u.token.Hash())
+	require.Same(t, stopContextRemoved, el.Data().stopContext.Load())
+	u.sender.bindWrittenRequest(u.token.Hash(), el)
+	require.Same(t, stopContextRemoved, el.Data().stopContext.Load())
 }
