@@ -1392,31 +1392,50 @@ func withoutRequestPayloadOptions(code codes.Code, options message.Options) mess
 }
 
 // requestPayloadOptions holds the options that describe the payload of a
-// request of a method with a body other than FETCH, encoded with their
+// request of a method with a body other than FETCH, see
+// stripsRequestPayloadOptions: for Content-Format and for
+// OCF-Content-Format-Version, the values of that option encoded with their
 // lengths in order, or "" when it has none.
-type requestPayloadOptions string
+type requestPayloadOptions struct {
+	contentFormat string
+	version       string
+}
 
 func requestPayloadOptionsOf(code codes.Code, options message.Options) requestPayloadOptions {
 	if !stripsRequestPayloadOptions(code) {
+		return requestPayloadOptions{}
+	}
+	return requestPayloadOptions{
+		contentFormat: encodedOptionValues(options, message.ContentFormat),
+		version:       encodedOptionValues(options, message.OCFContentFormatVersion),
+	}
+}
+
+// encodedOptionValues returns the values of the option id in options, each
+// with its length, in order, or "" when there is none. A present option with
+// an empty value differs from none.
+func encodedOptionValues(options message.Options, id message.OptionID) string {
+	if !options.HasOption(id) {
 		return ""
 	}
-	var encoded []byte
+	encoded := []byte{1}
 	for _, option := range options {
-		if !isRequestPayloadOption(option.ID) {
+		if option.ID != id {
 			continue
 		}
-		encoded = binary.BigEndian.AppendUint16(encoded, uint16(option.ID))
 		encoded = binary.BigEndian.AppendUint64(encoded, uint64(len(option.Value)))
 		encoded = append(encoded, option.Value...)
 	}
-	return requestPayloadOptions(encoded)
+	return string(encoded)
 }
 
 // admitsContinuation reports whether a continuation whose options that
 // describe the payload are c continues a transfer whose request had o. A
-// continuation may omit them, but those it carries must be the request's.
+// continuation may omit each of them, but one it carries must be the
+// request's.
 func (o requestPayloadOptions) admitsContinuation(c requestPayloadOptions) bool {
-	return c == "" || c == o
+	return (c.contentFormat == "" || c.contentFormat == o.contentFormat) &&
+		(c.version == "" || c.version == o.version)
 }
 
 func getSendingMatchForOptions(code codes.Code, options message.Options, response *pool.Message, requestCode codes.Code, remoteAddr net.Addr, identity blockProtectionIdentity) sendingMatch {

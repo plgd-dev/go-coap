@@ -27,6 +27,9 @@ type payloadOptionsRequest struct {
 	// that of the request, and OCF-Content-Format-Version version.
 	payloadOptions bool
 	version        uint32
+	// withoutContentFormat and withoutVersion leave out one of them.
+	withoutContentFormat bool
+	withoutVersion       bool
 }
 
 type payloadOptionsReceiver struct {
@@ -89,8 +92,12 @@ func (p *payloadOptionsReceiver) send(req payloadOptionsRequest) (codes.Code, []
 		if req.version != 0 {
 			version = req.version
 		}
-		msg.SetContentFormat(contentFormat)
-		msg.SetOptionUint32(message.OCFContentFormatVersion, version)
+		if !req.withoutContentFormat {
+			msg.SetContentFormat(contentFormat)
+		}
+		if !req.withoutVersion {
+			msg.SetOptionUint32(message.OCFContentFormatVersion, version)
+		}
 	}
 	if !req.continuation || req.repeatPayload {
 		msg.SetBody(bytes.NewReader([]byte("payload")))
@@ -250,6 +257,10 @@ func TestBlock2BodyMethodContinuationPayloadOptionsMustMatch(t *testing.T) {
 			}{
 				{name: "omitted", req: payloadOptionsRequest{}, accepted: true},
 				{name: "same", req: payloadOptionsRequest{payloadOptions: true}, accepted: true},
+				{name: "only the same Content-Format", req: payloadOptionsRequest{payloadOptions: true, withoutVersion: true}, accepted: true},
+				{name: "only the same OCF-Content-Format-Version", req: payloadOptionsRequest{payloadOptions: true, withoutContentFormat: true}, accepted: true},
+				{name: "only another Content-Format", req: payloadOptionsRequest{payloadOptions: true, withoutVersion: true, contentFormat: &json}},
+				{name: "only another OCF-Content-Format-Version", req: payloadOptionsRequest{payloadOptions: true, withoutContentFormat: true, version: 0x0801}},
 				{name: "other Content-Format", req: payloadOptionsRequest{payloadOptions: true, contentFormat: &json}},
 				{name: "other OCF-Content-Format-Version", req: payloadOptionsRequest{payloadOptions: true, version: 0x0801}},
 			} {
