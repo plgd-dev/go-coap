@@ -74,7 +74,7 @@ func TestProcessNonBlockingHandlesPiggybackedResponseWhenQueueIsFull(t *testing.
 	const ackMID = 123
 	cc, handlerStarted, release, acknowledged := newQueueFullTestConn(t, 1, message.Token{0x01}, ackMID)
 	defer close(release)
-	responses, removeHandler, err := client.RegisterRequestHandler(message.Token{0x01}, cc.tokenHandlerContainer, &cc.tokenlessHandler)
+	responses, removeHandler, err := client.RegisterResponseHandler(message.Token{0x01}, cc.tokenHandlerContainer, &cc.tokenlessHandler)
 	require.NoError(t, err)
 	defer func() { _ = removeHandler(nil) }()
 
@@ -323,7 +323,7 @@ func TestProcessNonBlockingUnbufferedQueueHandlesPiggybackedResponse(t *testing.
 	const ackMID = 124
 	cc, handlerStarted, release, acknowledged := newQueueFullTestConn(t, 0, message.Token{0x02}, ackMID)
 	defer close(release)
-	responses, removeHandler, err := client.RegisterRequestHandler(message.Token{0x02}, cc.tokenHandlerContainer, &cc.tokenlessHandler)
+	responses, removeHandler, err := client.RegisterResponseHandler(message.Token{0x02}, cc.tokenHandlerContainer, &cc.tokenlessHandler)
 	require.NoError(t, err)
 	defer func() { _ = removeHandler(nil) }()
 
@@ -449,7 +449,7 @@ func TestProcessNonBlockingBypassLimitWithBlockedHandlers(t *testing.T) {
 	for i := range maxFullQueueBypasses + 1 {
 		token := message.Token{0x40, byte(i)}
 		acks = append(acks, addPendingTestRequest(t, cc, token, firstMID+int32(i)))
-		cc.tokenHandlerContainer.Store(token.Hash(), func(*responsewriter.ResponseWriter[*Conn], *pool.Message) {
+		cc.tokenHandlerContainer.Store(string(token), func(*responsewriter.ResponseWriter[*Conn], *pool.Message) {
 			handling <- struct{}{}
 			<-unblock
 		})
