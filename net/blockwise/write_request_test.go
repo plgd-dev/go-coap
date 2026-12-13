@@ -837,3 +837,130 @@ func TestWriteMessageKeepsTransferUntilFinalResponse(t *testing.T) {
 		})
 	}
 }
+
+// A repeated acknowledgement of the block before the last one may ask for
+// smaller blocks: the last block is sent again, in the smaller size.
+func TestUploadResendsLastBlockOnSmallerRepeatedAcknowledgement(t *testing.T) {
+	uploadWith(t, SZX128, 600, uint32(SZX1024.Size()), func(t *testing.T, u writtenUpload) {
+		next, _ := u.respond(t, codes.Continue, block1Option(t, SZX128, 0, true))
+		require.NotNil(t, next)
+		_, num, _ := decodedBlock1(t, next)
+		require.Equal(t, int64(1), num)
+		for _, ack := range []message.Option{
+			block1Option(t, SZX32, 0, true), // numbered in the size sent
+			block1Option(t, SZX32, 3, true), // by its last unit of 32 bytes
+		} {
+			next, _ = u.respond(t, codes.Continue, ack)
+			require.NotNil(t, next, "the last block must be sent again")
+			szx, num, _ := decodedBlock1(t, next)
+			require.Equal(t, SZX32, szx)
+			require.Equal(t, int64(4), num)
+			got, err := next.ReadBody()
+			require.NoError(t, err)
+			require.Equal(t, byte(128), got[0])
+		}
+	})
+}
+
+// A Block1 acknowledgement is of a whole block: one numbered by the start of
+// the block in a smaller size, 2/1/32 for 1/1/64, acknowledges all of it, and
+// the next block follows its 64 bytes.
+func TestUploadAcknowledgementIsOfWholeBlock(t *testing.T) {
+	uploadWith(t, SZX64, 300, uint32(SZX1024.Size()), func(t *testing.T, u writtenUpload) {
+		next, _ := u.respond(t, codes.Continue, block1Option(t, SZX64, 0, true))
+		require.NotNil(t, next)
+		next, _ = u.respond(t, codes.Continue, block1Option(t, SZX32, 2, true))
+		require.NotNil(t, next)
+		szx, num, _ := decodedBlock1(t, next)
+		require.Equal(t, SZX32, szx)
+		require.Equal(t, int64(4), num)
+		got, err := next.ReadBody()
+		require.NoError(t, err)
+		require.Equal(t, byte(128), got[0])
+	})
+}
+
+// Once the last block was sent, a 2.xx response with Block1 is final also
+// when it numbers the block in a smaller size or by its last BERT unit.
+func TestUploadEndsOnRenumberedFinalResponse(t *testing.T) {
+	t.Run("smaller size", func(t *testing.T) {
+		uploadWith(t, SZX128, 300, uint32(SZX1024.Size()), func(t *testing.T, u writtenUpload) {
+			for num := range int64(2) {
+				next, _ := u.respond(t, codes.Continue, block1Option(t, SZX128, num, true))
+				require.NotNil(t, next)
+			}
+			// The last block, 2/0/128, numbered by its start in 32 bytes.
+			next, handled := u.respond(t, codes.Changed, block1Option(t, SZX32, 8, false))
+			require.Nil(t, next)
+			require.True(t, handled, "the final response must reach the application")
+		})
+	})
+	t.Run("BERT", func(t *testing.T) {
+		uploadWith(t, SZXBERT, 3000, 2048, func(t *testing.T, u writtenUpload) {
+			// respond handles the acknowledgement with a message size of
+			// 1024: the last block holds the bytes [2048, 3000).
+			next, _ := u.respond(t, codes.Continue, block1Option(t, SZXBERT, 0, true))
+			require.NotNil(t, next)
+			_, _, more := decodedBlock1(t, next)
+			require.False(t, more)
+			next, handled := u.respond(t, codes.Changed, block1Option(t, SZXBERT, 2, false))
+			require.Nil(t, next)
+			require.True(t, handled, "the final response must reach the application")
+		})
+	})
+}
+
+// A request written with WriteMessage replaces the transfer stored under its
+// key of one whose last block was sent and that got no response, e.g. the
+// tokenless upload before to the same peer; one still sending blocks is kept.
+func TestWriteMessageReplacesFinishedUploadUnderSameKey(t *testing.T) {
+	sender := New(newTestClient(), time.Minute, func(err error) { t.Log(err) }, nil)
+	write := func() (writtenUpload, error) {
+		req := sender.cc.AcquireMessage(context.Background())
+		t.Cleanup(func() { sender.cc.ReleaseMessage(req) })
+		req.SetCode(codes.POST)
+		req.SetType(message.NonConfirmable)
+		require.NoError(t, req.SetPath("/tokenless"))
+		req.SetBody(bytes.NewReader(make([]byte, 60)))
+		err := sender.WriteMessage(req, SZX16, uint32(SZX1024.Size()), uploadReceiverAddr, func(*pool.Message) error {
+			return nil
+		})
+		return writtenUpload{sender: sender}, err
+	}
+	u, err := write()
+	require.NoError(t, err)
+	_, err = write()
+	require.Error(t, err, "an upload still sending blocks must be kept")
+	for num := range int64(3) {
+		next, _ := u.respond(t, codes.Continue, block1Option(t, SZX16, num, true))
+		require.NotNil(t, next)
+	}
+	// The last block was sent, and no response comes.
+	u2, err := write()
+	require.NoError(t, err)
+	next, _ := u2.respond(t, codes.Continue, block1Option(t, SZX16, 0, true))
+	require.NotNil(t, next)
+	_, num, _ := decodedBlock1(t, next)
+	require.Equal(t, int64(1), num)
+}
+
+// A request sent with Do replaces the transfer of a request written with
+// WriteMessage with the same token whose last block was sent, e.g. the
+// deregistration of an observation whose registration got no response yet.
+func TestDoReplacesFinishedWrittenUpload(t *testing.T) {
+	u := startWrittenUpload(context.Background(), t, SZX16, 60)
+	for num := range int64(3) {
+		next, _ := u.respond(t, codes.Continue, block1Option(t, SZX16, num, true))
+		require.NotNil(t, next)
+	}
+	req := u.sender.cc.AcquireMessage(context.Background())
+	defer u.sender.cc.ReleaseMessage(req)
+	req.SetCode(codes.FETCH)
+	req.SetToken(u.token)
+	require.NoError(t, req.SetPath("/obs"))
+	req.SetBody(bytes.NewReader(make([]byte, 60)))
+	_, err := u.sender.Do(req, SZX16, uint32(SZX1024.Size()), uploadReceiverAddr, func(*pool.Message) (*pool.Message, error) {
+		return nil, context.Canceled
+	})
+	require.ErrorIs(t, err, context.Canceled)
+}
