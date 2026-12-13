@@ -63,7 +63,8 @@ cc, err := udp.Dial(addr,
 
 These bounds are local resource/overflow policies, not RFC-specified maxima.
 A Q-Block2 request is also bounded: the block numbers named in its first
-`MaxPayloads` Q-Block2 options are served, and the blocks implied by M bits
+`MaxPayloads` Q-Block2 options are served (an option naming a block that an
+earlier M bit already implied does not count), and the blocks implied by M bits
 (the rest of each `MAX_PAYLOADS_SET`) are limited to 256 per request, so one
 request selects at most `MaxPayloads + 256` blocks. RFC 9177 does not limit the
 Q-Block2 options of a request, so more options are not an error; every option

@@ -163,6 +163,8 @@ func (b *Engine[C]) handleQBlock2(
 	}
 	if single {
 		// Only a newer representation that is sent supersedes retained ones.
+		// A single-block response is never retained, so no transfer exists
+		// under key and prepareQ2NonSend never holds it back: it is sent.
 		b.supersedeQ2Responses(identity)
 	}
 	w.SetMessage(response)
@@ -544,16 +546,18 @@ func (b *Engine[C]) scheduleQ2Continuation(r *pool.Message, key string, szx SZX,
 
 // q2RequestedBlocks returns the block numbers below count a Q-Block2 request
 // asks for, in increasing order, and whether it asks for the whole body.
-// Every option is validated. The blocks of the first MaxPayloads options are
-// included; RFC 9177 does not limit the options of a request, but at most
-// MAX_PAYLOADS payloads are sent at a time (RFC 9177 Section 7.2). Blocks
-// beyond the body are left out: the body is known only once the handler has
-// produced it, and its response is still sent. Only the blocks implied by an
-// M bit, the rest of the MAX_PAYLOADS_SET after NUM (RFC 9177 Section 4.4),
-// are bounded by q2MaxImpliedBlocks, so a request yields at most
-// MaxPayloads+256 numbers. The client asks again for the blocks left out
-// (RFC 9177 Section 7.2). A request whose first block is beyond the body
-// yields no number for it, which the caller rejects.
+// Every option is validated. The NUMs of the first MaxPayloads options that
+// add a block not already implied by an earlier option are included; RFC 9177
+// does not limit the options of a request, but at most MAX_PAYLOADS payloads
+// are sent at a time (RFC 9177 Section 7.2). Blocks beyond the body are left
+// out: the body is known only once the handler has produced it, and its
+// response is still sent. Only the blocks implied by an M bit, the rest of
+// the MAX_PAYLOADS_SET after NUM (RFC 9177 Section 4.4), are bounded by
+// q2MaxImpliedBlocks, so a request yields at most MaxPayloads+256 numbers.
+// The client asks again for the blocks left out (RFC 9177 Section 7.2).
+// The first requested block is always below count when this is reached: the
+// handler runs only for NUM 0 and a body has at least one block, and a
+// retained representation fails to build a block beyond its body earlier.
 func (b *Engine[C]) q2RequestedBlocks(r *pool.Message, szx SZX, count int64) ([]int64, bool, error) {
 	var nums []int64
 	previous := int64(-1)
@@ -570,11 +574,16 @@ func (b *Engine[C]) q2RequestedBlocks(r *pool.Message, szx SZX, count int64) ([]
 			return nil, false, err
 		}
 		previous = num
-		if num >= count || explicit >= b.config.MaxPayloads {
+		if num >= count {
 			continue
 		}
-		explicit++
-		nums = appendQ2Num(nums, num)
+		if !q2Covered(nums, num) {
+			if explicit >= b.config.MaxPayloads {
+				continue
+			}
+			explicit++
+			nums = append(nums, num)
+		}
 		if !more {
 			continue
 		}
@@ -609,13 +618,11 @@ func decodeQ2RequestedOption(option message.Option, szx SZX, previous int64) (in
 // several M-bit options and MaxPayloads of 17 or more.
 const q2MaxImpliedBlocks = maxQBlockPayloads
 
-// appendQ2Num appends num unless an earlier option already implied it, so a
-// block requested twice is sent once (RFC 9177 Section 4.4).
-func appendQ2Num(nums []int64, num int64) []int64 {
-	if len(nums) == 0 || num > nums[len(nums)-1] {
-		return append(nums, num)
-	}
-	return nums
+// q2Covered reports whether an earlier option already implied num, so a
+// block requested twice is sent once (RFC 9177 Section 4.4). Such an option
+// adds no block, so it does not count against MaxPayloads.
+func q2Covered(nums []int64, num int64) bool {
+	return len(nums) > 0 && num <= nums[len(nums)-1]
 }
 
 // appendQ2Implied appends the blocks after the last number in nums up to last,
