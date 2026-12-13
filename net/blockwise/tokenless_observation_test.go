@@ -13,13 +13,22 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// An Observe registration of a resource drops the cached Block2 transfer of
-// that resource for the endpoint and identity of the registration, so a
+// An Observe registration of a resource, or a GET notification written with
+// WriteMessage, drops the cached Block2 transfer of that resource for the
+// endpoint and identity of the registration or notification, so a
 // continuation does not combine blocks of two representations (RFC 7959
 // section 2.4, RFC 7641 section 3.4). For a tokenless request the transfer is
 // stored under its identity-scoped exchange key, and is dropped also when the
 // request is protected by OSCORE (RFC 8613 section 7.2).
-func TestObserveRegistrationInvalidatesTokenlessBlock2Transfer(t *testing.T) {
+func TestObserveInvalidatesTokenlessBlock2Transfer(t *testing.T) {
+	for _, notification := range []bool{false, true} {
+		t.Run(map[bool]string{false: "registration", true: "notification"}[notification], func(t *testing.T) {
+			testObserveInvalidatesTokenlessBlock2Transfer(t, notification)
+		})
+	}
+}
+
+func testObserveInvalidatesTokenlessBlock2Transfer(t *testing.T, notification bool) {
 	clientA := oscore.RequestInfo{Protected: true, RecipientID: []byte(testClientARecipientID)}
 	clientB := oscore.RequestInfo{Protected: true, RecipientID: []byte("client-b")}
 	for _, tt := range []struct {
@@ -75,14 +84,18 @@ func TestObserveRegistrationInvalidatesTokenlessBlock2Transfer(t *testing.T) {
 
 			require.Equal(t, bytes.Repeat([]byte{'A'}, testBlock1Size), send(tt.transfer, 0, false))
 			version = 'B'
-			require.Equal(t, []byte("observed"), send(tt.registration, 0, true))
+			if notification {
+				r.writeLargeMessageWithRequestInfo(codes.Content, message.Token{0x7e}, observeValue(1), []byte("observed"), tt.registration)
+			} else {
+				require.Equal(t, []byte("observed"), send(tt.registration, 0, true))
+			}
 			continued := send(tt.transfer, 1, false)
 			if tt.invalidated {
 				require.Equal(t, 2, handlerCalls, "the continuation must not be served from the dropped transfer")
 				require.Equal(t, bytes.Repeat([]byte{'B'}, testBlock1Size), continued)
 				return
 			}
-			require.Equal(t, 1, handlerCalls, "a registration of another identity must not drop the transfer")
+			require.Equal(t, 1, handlerCalls, "a registration or notification of another identity must not drop the transfer")
 			require.Equal(t, bytes.Repeat([]byte{'A'}, testBlock1Size), continued)
 		})
 	}
