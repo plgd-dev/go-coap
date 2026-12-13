@@ -3,6 +3,7 @@ package client
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
 	"time"
 
@@ -11,6 +12,7 @@ import (
 	"github.com/plgd-dev/go-coap/v3/message/pool"
 	netclient "github.com/plgd-dev/go-coap/v3/net/client"
 	"github.com/plgd-dev/go-coap/v3/net/observation"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -30,17 +32,66 @@ func newQRouteContextConn(t *testing.T) *Conn {
 	return cc
 }
 
+// expiringContext is a context whose deadline the test expires explicitly, so
+// the work before the expiry does not race a wall-clock timer. Its deadline is
+// an hour ahead until expire moves it to the time of the expiry, so Deadline
+// agrees with Err, and nothing that arms a timer from it fires early.
+type expiringContext struct {
+	context.Context
+	deadline time.Time
+	done     chan struct{}
+	mu       sync.Mutex
+	err      error
+}
+
+func newExpiringContext() *expiringContext {
+	return &expiringContext{
+		Context:  context.Background(),
+		deadline: time.Now().Add(time.Hour),
+		done:     make(chan struct{}),
+	}
+}
+
+func (c *expiringContext) Deadline() (time.Time, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.deadline, true
+}
+
+func (c *expiringContext) Done() <-chan struct{} { return c.done }
+
+func (c *expiringContext) String() string { return "expiringContext" }
+
+func (c *expiringContext) Err() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.err
+}
+
+func (c *expiringContext) expire() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.err == nil {
+		c.deadline = time.Now()
+		c.err = context.DeadlineExceeded
+		close(c.done)
+	}
+}
+
 func TestQBlockExchangeCancellationReleasesRoutes(t *testing.T) {
 	for _, deadline := range []bool{false, true} {
 		t.Run(map[bool]string{false: "cancel", true: "deadline"}[deadline], func(t *testing.T) {
 			before := qBlockRetainedTokens.Load()
 			cc := newQRouteContextConn(t)
-			ctx, cancel := context.WithCancel(context.Background())
+			var ctx context.Context
+			var cancel func()
 			wantErr := context.Canceled
 			if deadline {
-				cancel()
-				ctx, cancel = context.WithTimeout(context.Background(), 250*time.Millisecond)
+				expiring := newExpiringContext()
+				ctx, cancel = expiring, expiring.expire
 				wantErr = context.DeadlineExceeded
+			} else {
+				ctx, cancel = context.WithCancel(context.Background())
 			}
 			defer cancel()
 			exchange, err := cc.OpenQBlockExchange(ctx, []byte("context"))
@@ -53,20 +104,26 @@ func TestQBlockExchangeCancellationReleasesRoutes(t *testing.T) {
 			queued.SetToken([]byte("context"))
 			require.True(t, cc.routeQBlockResponse(queued))
 			cc.ReleaseMessage(queued)
-			if !deadline {
-				cancel()
-			}
+			cancel()
 			<-ctx.Done()
+			// NewToken reports context.Canceled for an expired deadline too, unlike
+			// Receive, which returns ctx.Err().
 			_, err = exchange.NewToken()
 			require.ErrorIs(t, err, context.Canceled)
-			require.Eventually(t, func() bool {
+			// The exchange observes ctx through context.AfterFunc, whose callback
+			// runs on its own goroutine after Done is closed; for a context that
+			// is not from the context package, it starts after one more goroutine
+			// sees Done closed. Wait until it has closed the route before
+			// checking what the close released.
+			require.EventuallyWithT(t, func(c *assert.CollectT) {
 				cc.qRoutesMu.Lock()
 				defer cc.qRoutesMu.Unlock()
-				return len(cc.qRoutes) == 0 && cc.qActiveRoutes == 0
-			}, time.Second, time.Millisecond)
+				assert.Empty(c, cc.qRoutes)
+				assert.Zero(c, cc.qActiveRoutes)
+				assert.Equal(c, before, qBlockRetainedTokens.Load())
+			}, 5*time.Second, time.Millisecond)
 			_, err = exchange.Receive(context.Background())
 			require.ErrorIs(t, err, wantErr)
-			require.Equal(t, before, qBlockRetainedTokens.Load())
 		})
 	}
 }
