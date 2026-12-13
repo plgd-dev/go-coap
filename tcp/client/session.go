@@ -185,9 +185,8 @@ var abortWriteTimeout = atomic.NewDuration(time.Second)
 // RFC 8323 section 5.6 requires such messages to be rejected with an Abort.
 type malformedMessageError struct {
 	err error
-	// code of the malformed message when its header was decoded.
-	code    codes.Code
-	hasCode bool
+	// code of the malformed message.
+	code codes.Code
 	// diagnostic is sent as the payload of the Abort.
 	diagnostic string
 }
@@ -202,7 +201,8 @@ func (e *malformedMessageError) Unwrap() error {
 
 // peekMessageCode returns the code of the message at the start of data when
 // its byte has been received, even when the header is invalid, so that a
-// malformed Abort is not answered with an Abort.
+// malformed Abort is not answered with an Abort. The code byte follows the
+// Len/TKL byte and the extended length, so it comes before any token.
 func peekMessageCode(data []byte) (codes.Code, bool) {
 	if len(data) == 0 {
 		return 0, false
@@ -227,10 +227,14 @@ func (s *Session) decodeMessageFromBuffer(buffer *bytes.Buffer) (*pool.Message, 
 			diagnostic = "message too large"
 		}
 		code, hasCode := peekMessageCode(buffer.Bytes())
+		if !hasCode {
+			// Wait for the code byte, at most 5 more bytes, so that an Abort
+			// split across reads is not answered with an Abort either.
+			return nil, 0, false, nil
+		}
 		return nil, 0, false, &malformedMessageError{
 			err:        fmt.Errorf("cannot decode header: %w", err),
 			code:       code,
-			hasCode:    hasCode,
 			diagnostic: diagnostic,
 		}
 	}
@@ -238,7 +242,6 @@ func (s *Session) decodeMessageFromBuffer(buffer *bytes.Buffer) (*pool.Message, 
 		return nil, 0, false, &malformedMessageError{
 			err:        fmt.Errorf("max message size(%v) was exceeded %v", s.maxMessageSize, header.MessageLength),
 			code:       header.Code,
-			hasCode:    true,
 			diagnostic: "message too large",
 		}
 	}
@@ -253,7 +256,6 @@ func (s *Session) decodeMessageFromBuffer(buffer *bytes.Buffer) (*pool.Message, 
 		return nil, 0, false, &malformedMessageError{
 			err:        fmt.Errorf("cannot unmarshal with header: %w", err),
 			code:       header.Code,
-			hasCode:    true,
 			diagnostic: "message format error",
 		}
 	}
@@ -291,7 +293,7 @@ func (s *Session) abortMalformedMessage(err error) {
 	if !errors.As(err, &malformed) {
 		return
 	}
-	if malformed.hasCode && malformed.code == codes.Abort {
+	if malformed.code == codes.Abort {
 		return
 	}
 	if s.Context().Err() != nil {

@@ -2069,3 +2069,33 @@ func TestAbortOnMalformedMessageReturnsWhenThePeerStopsReading(t *testing.T) {
 		})
 	}
 }
+
+func TestDecodeMalformedHeaderWaitsForTheCode(t *testing.T) {
+	unrepresentable := []byte{0xf1, 0xff, 0xfe, 0xfe, 0xf3}
+	tests := []struct {
+		name   string
+		prefix []byte
+	}{
+		{name: "reserved token length", prefix: []byte{0x0f}},
+		{name: "unrepresentable message length", prefix: unrepresentable},
+	}
+	for _, tt := range tests {
+		for _, code := range []codes.Code{codes.GET, codes.Abort} {
+			t.Run(tt.name+"/"+code.String(), func(t *testing.T) {
+				s := &Session{maxMessageSize: 1024, messagePool: pool.New(0, 0)}
+				// A header error is not reported before its code byte arrives.
+				for n := 1; n <= len(tt.prefix); n++ {
+					msg, _, ready, err := s.decodeMessageFromBuffer(bytes.NewBuffer(bytes.Clone(tt.prefix[:n])))
+					require.NoError(t, err)
+					require.False(t, ready)
+					require.Nil(t, msg)
+				}
+				frame := append(bytes.Clone(tt.prefix), byte(code))
+				_, _, _, err := s.decodeMessageFromBuffer(bytes.NewBuffer(frame))
+				var malformed *malformedMessageError
+				require.ErrorAs(t, err, &malformed)
+				require.Equal(t, code, malformed.code)
+			})
+		}
+	}
+}
