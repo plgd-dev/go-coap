@@ -1105,14 +1105,7 @@ func (s *Server) blockWiseFactory() func(*client.Conn) *blockwise.BlockWise[*cli
 				if ok {
 					return msg, ok
 				}
-				return s.multicastRequests.LoadWithFunc(string(token), func(m *pool.Message) *pool.Message {
-					msg := cc.AcquireMessage(m.Context())
-					msg.ResetOptionsTo(m.Options())
-					msg.SetCode(m.Code())
-					msg.SetToken(m.Token())
-					msg.SetMessageID(m.MessageID())
-					return msg
-				})
+				return s.loadMulticastRequest(token, cc.AcquireMessage)
 			},
 		)
 		bw.SetReceivingMessagesCacheMaxEntries(s.cfg.BlockwiseReceivingMessagesCacheMaxEntries)
@@ -1120,6 +1113,20 @@ func (s *Server) blockWiseFactory() func(*client.Conn) *blockwise.BlockWise[*cli
 		bw.SetSendingMessagesCacheMaxEntries(s.cfg.BlockwiseSendingMessagesCacheMaxEntries)
 		return bw
 	}
+}
+
+// loadMulticastRequest returns a copy of the discovery request with token,
+// acquired by acquire. Discoveries are keyed by the token bytes, so a token
+// that only shares the Token.Hash of a discovery finds none.
+func (s *Server) loadMulticastRequest(token message.Token, acquire func(context.Context) *pool.Message) (*pool.Message, bool) {
+	return s.multicastRequests.LoadWithFunc(string(token), func(m *pool.Message) *pool.Message {
+		msg := acquire(m.Context())
+		msg.ResetOptionsTo(m.Options())
+		msg.SetCode(m.Code())
+		msg.SetToken(m.Token())
+		msg.SetMessageID(m.MessageID())
+		return msg
+	})
 }
 
 // endpointMessageIDAdmissionErr returns the error acquireEndpointMessageID

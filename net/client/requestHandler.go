@@ -11,8 +11,10 @@ import (
 	coapSync "github.com/plgd-dev/go-coap/v3/pkg/sync"
 )
 
-// RegisterRequestHandler registers a response handler keyed by
-// Token.Hash.
+// RegisterRequestHandler is RegisterResponseHandler with tokenHandlers keyed
+// by Token.Hash: it returns the response channel and the cleanup function
+// described there, and errors marked RequestNotSentError leave tokenless
+// requests usable as well.
 //
 // Deprecated: distinct tokens can share a Token.Hash, so a response could
 // reach the handler of another token. Use RegisterResponseHandler, which keys

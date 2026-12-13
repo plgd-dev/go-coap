@@ -65,3 +65,27 @@ func TestDatagramAdmissionIgnoresTokenSharingHash(t *testing.T) {
 	require.True(t, create)
 	require.False(t, ignore)
 }
+
+// A Block2 response to a discovery is paired with the discovery request by the
+// token bytes: a token that only shares the hash of the discovery token finds
+// no request.
+func TestMulticastRequestLookupIgnoresTokenSharingHash(t *testing.T) {
+	require.Equal(t, discoveryToken.Hash(), discoveryTokenPeer.Hash(), "the tokens must share a hash")
+	s := New()
+	t.Cleanup(s.Stop)
+	req := pool.NewMessage(context.Background())
+	req.SetCode(codes.GET)
+	req.SetToken(discoveryToken)
+	require.NoError(t, req.SetPath("/oic/res"))
+	s.multicastRequests.Store(string(discoveryToken), req)
+
+	_, ok := s.loadMulticastRequest(discoveryTokenPeer, pool.NewMessage)
+	require.False(t, ok, "a token sharing the hash found the discovery request")
+
+	found, ok := s.loadMulticastRequest(discoveryToken, pool.NewMessage)
+	require.True(t, ok)
+	require.Equal(t, discoveryToken, found.Token())
+	path, err := found.Path()
+	require.NoError(t, err)
+	require.Equal(t, "/oic/res", path)
+}
