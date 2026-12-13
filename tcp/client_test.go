@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net"
 	"sync"
 	"testing"
 	"time"
@@ -25,6 +26,96 @@ import (
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sync/semaphore"
 )
+
+// startTCPAcceptor accepts TCP connections until the test ends and closes
+// them afterwards.
+func startTCPAcceptor(t *testing.T) string {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+
+	var mu sync.Mutex
+	var accepted []net.Conn
+	var wg sync.WaitGroup
+	t.Cleanup(func() {
+		require.NoError(t, listener.Close())
+		wg.Wait()
+		mu.Lock()
+		defer mu.Unlock()
+		for _, c := range accepted {
+			_ = c.Close()
+		}
+	})
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			conn, errA := listener.Accept()
+			if errA != nil {
+				return
+			}
+			mu.Lock()
+			accepted = append(accepted, conn)
+			mu.Unlock()
+		}
+	}()
+	return listener.Addr().String()
+}
+
+// TestDialDoesNotModifyOptionSlice dials concurrently with one shared option
+// slice that has spare capacity. Dial must not write past the end of the
+// slice into the caller's backing array, and so must not race with itself.
+func TestDialDoesNotModifyOptionSlice(t *testing.T) {
+	addr := startTCPAcceptor(t)
+
+	backing := []Option{options.WithMaxMessageSize(1024), options.WithConnectionCacheSize(64)}
+	opts := backing[:1]
+	const dials = 8
+	var dialWg sync.WaitGroup
+	for range dials {
+		dialWg.Add(1)
+		go func() {
+			defer dialWg.Done()
+			cc, errD := Dial(addr, opts...)
+			if !assert.NoError(t, errD) {
+				return
+			}
+			assert.NoError(t, cc.Close())
+			<-cc.Done()
+		}()
+	}
+	dialWg.Wait()
+
+	require.IsType(t, options.MaxMessageSizeOpt{}, backing[0])
+	require.IsType(t, options.ConnectionCacheSizeOpt{}, backing[1], "Dial must not overwrite the caller's option backing array")
+}
+
+// TestDialClosesSocket checks that Dial still applies WithCloseSocket, so
+// closing the client closes the socket that Dial opened, for nil, empty and
+// non-empty options.
+func TestDialClosesSocket(t *testing.T) {
+	addr := startTCPAcceptor(t)
+
+	tests := []struct {
+		name string
+		opts []Option
+	}{
+		{name: "nil", opts: nil},
+		{name: "empty", opts: []Option{}},
+		{name: "options", opts: []Option{options.WithMaxMessageSize(1024), options.WithConnectionCacheSize(64)}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cc, errD := Dial(addr, tt.opts...)
+			require.NoError(t, errD)
+			conn := cc.NetConn()
+			require.NoError(t, cc.Close())
+			<-cc.Done()
+			_, errW := conn.Write([]byte{0})
+			require.ErrorIs(t, errW, net.ErrClosed, "Dial must close the socket it opened")
+		})
+	}
+}
 
 const (
 	testNameOKA      = "ok-a"

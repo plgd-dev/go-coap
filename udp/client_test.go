@@ -36,6 +36,71 @@ const (
 	testNameNotFound = "notfound"
 )
 
+// TestDialDoesNotModifyOptionSlice dials concurrently with one shared option
+// slice that has spare capacity. Dial must not write past the end of the
+// slice into the caller's backing array, and so must not race with itself.
+func TestDialDoesNotModifyOptionSlice(t *testing.T) {
+	l, err := coapNet.NewListenUDP("udp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer func() {
+		errC := l.Close()
+		require.NoError(t, errC)
+	}()
+
+	backing := []Option{options.WithMTU(1024), options.WithMaxMessageSize(2048)}
+	opts := backing[:1]
+	const dials = 8
+	var wg sync.WaitGroup
+	for range dials {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			cc, errD := Dial(l.LocalAddr().String(), opts...)
+			if !assert.NoError(t, errD) {
+				return
+			}
+			assert.NoError(t, cc.Close())
+			<-cc.Done()
+		}()
+	}
+	wg.Wait()
+
+	require.IsType(t, options.MTUOpt{}, backing[0])
+	require.IsType(t, options.MaxMessageSizeOpt{}, backing[1], "Dial must not overwrite the caller's option backing array")
+}
+
+// TestDialClosesSocket checks that Dial still applies WithCloseSocket, so
+// closing the client closes the socket that Dial opened, for nil, empty and
+// non-empty options.
+func TestDialClosesSocket(t *testing.T) {
+	l, err := coapNet.NewListenUDP("udp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer func() {
+		errC := l.Close()
+		require.NoError(t, errC)
+	}()
+
+	tests := []struct {
+		name string
+		opts []Option
+	}{
+		{name: "nil", opts: nil},
+		{name: "empty", opts: []Option{}},
+		{name: "options", opts: []Option{options.WithMTU(1024), options.WithMaxMessageSize(2048)}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cc, errD := Dial(l.LocalAddr().String(), tt.opts...)
+			require.NoError(t, errD)
+			conn := cc.NetConn()
+			require.NoError(t, cc.Close())
+			<-cc.Done()
+			_, errW := conn.Write([]byte{0})
+			require.ErrorIs(t, errW, net.ErrClosed, "Dial must close the socket it opened")
+		})
+	}
+}
+
 func TestConnGet(t *testing.T) {
 	type args struct {
 		path string

@@ -72,8 +72,11 @@ func Dial[T DTLSClientConfig](target string, cfg T, opts ...udp.Option) (*udpCli
 		_ = c.Close()
 		return nil, err
 	}
-	opts = append(opts, options.WithCloseSocket())
-	return Client(conn, opts...), nil
+	// Never append to the caller's variadic slice: it may share its backing array.
+	clientOptions := make([]udp.Option, len(opts)+1)
+	copy(clientOptions, opts)
+	clientOptions[len(opts)] = options.WithCloseSocket()
+	return Client(conn, clientOptions...), nil
 }
 
 func serverNameFromTarget(target string) (string, error) {

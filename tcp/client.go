@@ -119,8 +119,11 @@ func Dial(target string, opts ...Option) (*client.Conn, error) {
 		}
 		conn = tlsConn
 	}
-	opts = append(opts, options.WithCloseSocket())
-	return Client(conn, opts...)
+	// Never append to the caller's variadic slice: it may share its backing array.
+	clientOptions := make([]Option, len(opts)+1)
+	copy(clientOptions, opts)
+	clientOptions[len(opts)] = options.WithCloseSocket()
+	return Client(conn, clientOptions...)
 }
 
 // dialTLSHandshake runs the TLS handshake of Dial, so Dial reports its
