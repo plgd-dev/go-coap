@@ -1,6 +1,10 @@
 package dtls
 
-import piondtls "github.com/pion/dtls/v3"
+import (
+	"slices"
+
+	piondtls "github.com/pion/dtls/v3"
+)
 
 // DTLSClientOptions holds DTLS client-side configuration options for use with
 // Dial. It wraps the options-based API of pion/dtls, keeping
@@ -16,8 +20,9 @@ type DTLSClientOptions struct {
 // Most pion/dtls options implement the shared piondtls.Option interface, which
 // satisfies both ServerOption and ClientOption, so they can be passed here
 // directly.
+// The opts slice is copied, so later changes to it do not affect the result.
 func NewDTLSClientOptions(opts ...piondtls.ClientOption) DTLSClientOptions {
-	return DTLSClientOptions{opts: opts}
+	return DTLSClientOptions{opts: slices.Clone(opts)}
 }
 
 // WithoutHostnameVerification disables server certificate hostname

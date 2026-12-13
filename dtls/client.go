@@ -72,6 +72,7 @@ func Dial[T DTLSClientConfig](target string, cfg T, opts ...udp.Option) (*udpCli
 		_ = c.Close()
 		return nil, err
 	}
+	// Never append to the caller's variadic slice: it may share its backing array.
 	clientOptions := make([]udp.Option, len(opts)+1)
 	copy(clientOptions, opts)
 	clientOptions[len(opts)] = options.WithCloseSocket()

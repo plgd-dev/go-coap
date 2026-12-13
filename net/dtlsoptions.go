@@ -1,6 +1,10 @@
 package net
 
-import piondtls "github.com/pion/dtls/v3"
+import (
+	"slices"
+
+	piondtls "github.com/pion/dtls/v3"
+)
 
 // DTLSServerOptions holds DTLS server-side configuration options for use with
 // NewDTLSListener. It wraps the options-based API of pion/dtls,
@@ -16,8 +20,9 @@ type DTLSServerOptions struct {
 // satisfies both ServerOption and ClientOption, so they can be passed here
 // directly. Server-only options such as piondtls.WithClientAuth are also
 // accepted.
+// The opts slice is copied, so later changes to it do not affect the result.
 func NewDTLSServerOptions(opts ...piondtls.ServerOption) DTLSServerOptions {
-	return DTLSServerOptions{opts: opts}
+	return DTLSServerOptions{opts: slices.Clone(opts)}
 }
 
 // DTLSServerConfig is a type constraint accepted by NewDTLSListener,
