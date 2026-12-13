@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -237,7 +238,9 @@ func TestBlockWiseReceiveBlock1ExpirationIgnoresPairedRequestDeadline(t *testing
 	discoverRequest.SetCode(codes.GET)
 	discoverRequest.SetToken(token)
 
+	var lookups atomic.Int32
 	bw := New(cc, time.Minute, func(err error) { t.Error(err) }, func(gotToken message.Token) (*pool.Message, bool) {
+		lookups.Add(1)
 		if !bytes.Equal(gotToken, token) {
 			return nil, false
 		}
@@ -270,6 +273,7 @@ func TestBlockWiseReceiveBlock1ExpirationIgnoresPairedRequestDeadline(t *testing
 	require.True(t, entry.ValidUntil.Load().Before(discoverDeadline),
 		"an unrelated Discover request deadline must not extend Block1 transfer lifetime")
 	require.WithinDuration(t, time.Now().Add(time.Minute), entry.ValidUntil.Load(), time.Second)
+	require.Zero(t, lookups.Load(), "a Block1 block of the peer must not be paired with a request of ours")
 }
 
 func TestBlockWiseGetValidUntilBlock1IgnoresPairedRequestDeadline(t *testing.T) {

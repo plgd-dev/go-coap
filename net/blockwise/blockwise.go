@@ -4906,7 +4906,8 @@ func (b *BlockWise[C]) getValidUntil(block receivedBlock, sentRequest *pool.Mess
 	validUntil := time.Now().Add(b.expiration)
 	// Block1 blocks come in a request of the peer: a request of ours that
 	// happens to use the same token does not bound its transfer, which
-	// expires after the transfer timeout like any other (RFC 7959 section 2.5).
+	// belongs to the peer's request (RFC 7959 section 2.5) and expires after
+	// the configured transfer timeout.
 	if sentRequest != nil && block.blockType != message.Block1 {
 		if deadline, ok := sentRequest.Context().Deadline(); ok {
 			return deadline
@@ -5299,7 +5300,13 @@ func rawOSCOREOptions(options message.Options) string {
 }
 
 func (b *BlockWise[C]) processReceivedBlock(w *responsewriter.ResponseWriter[C], r *pool.Message, next func(w *responsewriter.ResponseWriter[C], r *pool.Message), block receivedBlock) (bool, error) {
-	sentRequest, endpointMismatch := b.getSentRequestWithEndpointStatus(block.exchangeKey, block.token, block.remoteAddr)
+	var sentRequest *pool.Message
+	var endpointMismatch bool
+	if block.blockType != message.Block1 {
+		// Block1 blocks come in a request of the peer, never in a response to
+		// a request of ours, even one that happens to use the same token.
+		sentRequest, endpointMismatch = b.getSentRequestWithEndpointStatus(block.exchangeKey, block.token, block.remoteAddr)
+	}
 	if sentRequest != nil && deregistration.IsLateNotification(sentRequest, r) {
 		// Not a block of the response to the deregistration.
 		b.cc.ReleaseMessage(sentRequest)
@@ -5380,8 +5387,8 @@ func (b *BlockWise[C]) processReceivedBlockRetryingEndedTransfer(
 			sentRequest = fresh
 		}
 		// The waiting may have taken longer than the expiration, so it is
-		// counted anew, except for an explicit deadline of the request,
-		// which may have passed already.
+		// counted anew, except, for Block2 only, for an explicit deadline of
+		// the request, which may have passed already.
 		validUntil = b.getValidUntil(block, sentRequest)
 		if !validUntil.IsZero() && !time.Now().Before(validUntil) {
 			return err
