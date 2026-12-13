@@ -427,7 +427,8 @@ func (h *Handler[C]) Observing() bool {
 // GetObservation returns the active observation whose token has the
 // Token.Hash key. It scans all observations, so it takes O(N) time. When
 // several active observations have tokens with the same Token.Hash, it is
-// ambiguous which one key means, so none is returned.
+// ambiguous which one key means, so none is returned. The result is a
+// best-effort snapshot: an observation can end while or after it is found.
 //
 // Deprecated: distinct tokens can share a Token.Hash, so key does not
 // identify an observation. Use GetObservationByToken.
@@ -445,7 +446,7 @@ func (h *Handler[C]) GetObservation(key uint64) (*Observation[C], bool) {
 		found = o
 		return true
 	})
-	if ambiguous || found == nil {
+	if ambiguous || found == nil || !found.active.Load() {
 		return nil, false
 	}
 	return found, true

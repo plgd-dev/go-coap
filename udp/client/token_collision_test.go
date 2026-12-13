@@ -57,14 +57,11 @@ func TestResponseWithTokenSharingHashDoesNotAnswerRequest(t *testing.T) {
 		cc.ProcessReceivedMessageWithHandler(resp, cc.handleReq)
 	}
 	respond(other, 0x1001)
-	// An unmatched Non-confirmable response is dropped, not answered (RFC
-	// 7252 section 4.3), and leaves the request waiting.
+	// go-coap drops an unmatched Non-confirmable response (RFC 7252 section
+	// 4.3 allows a Reset or nothing), and the request keeps waiting.
 	require.Equal(t, 1, session.writtenCount())
-	select {
-	case r := <-done:
-		require.Failf(t, "request answered by a response with another token", "%+v", r)
-	default:
-	}
+	require.Never(t, func() bool { return len(done) > 0 }, 100*time.Millisecond, 5*time.Millisecond,
+		"the request was answered by a response with another token")
 	respond(token, 0x1002)
 
 	select {
