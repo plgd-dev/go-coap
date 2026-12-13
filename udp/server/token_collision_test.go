@@ -46,3 +46,22 @@ func TestDiscoveryResponseWithTokenSharingHashIsNotDelivered(t *testing.T) {
 	require.True(t, respond(discoveryToken))
 	require.Equal(t, []message.Token{discoveryToken}, delivered)
 }
+
+// A response whose token only shares the hash of a discovery token creates no
+// connection: admission matches the token bytes as well.
+func TestDatagramAdmissionIgnoresTokenSharingHash(t *testing.T) {
+	require.Equal(t, discoveryToken.Hash(), discoveryTokenPeer.Hash(), "the tokens must share a hash")
+	s := New()
+	t.Cleanup(s.Stop)
+	s.multicastHandler.Store(string(discoveryToken), &multicastResponseHandler{receiverFunc: func(*client.Conn, *pool.Message) {}})
+	datagram := func(token message.Token) []byte {
+		// Version 1, Non-confirmable, 2.05 Content, message ID 0x1235.
+		return append([]byte{0x50 | byte(len(token)), byte(codes.Content), 0x12, 0x35}, token...)
+	}
+	create, ignore := s.datagramAdmission(datagram(discoveryTokenPeer))
+	require.False(t, create)
+	require.False(t, ignore)
+	create, ignore = s.datagramAdmission(datagram(discoveryToken))
+	require.True(t, create)
+	require.False(t, ignore)
+}

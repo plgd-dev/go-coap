@@ -85,9 +85,9 @@ func (t *Tracker) IsLateNotification(response *pool.Message) bool {
 
 // LoadResponseHandler returns the handler registered in handlers, keyed by
 // token bytes, for the token of response, and removes it when remove is set,
-// unless response is a late notification. The check and the lookup are one operation under the
-// lock of handlers, so a handler registered after Start is never taken by a
-// late notification checked before Start.
+// unless response is a late notification. The check and the lookup are one
+// operation under the lock of handlers, so a handler registered after Start
+// is never taken by a late notification checked before Start.
 func LoadResponseHandler[V any](t *Tracker, handlers *coapSync.Map[string, V], response *pool.Message, remove bool) (V, bool) {
 	var handler V
 	var found bool
