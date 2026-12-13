@@ -151,7 +151,7 @@ func (b *Engine[C]) handleQBlock2(
 		b.cc.ReleaseMessage(response)
 		return ErrInvalidOptionBlock2
 	}
-	undo := func() {}
+	undo := noQ2Undo
 	if request.Type() == message.NonConfirmable {
 		var handled bool
 		var prepareErr error
@@ -471,6 +471,11 @@ func (b *Engine[C]) buildSingleQBlock2Response(request, response *pool.Message, 
 	return nil
 }
 
+// noQ2Undo is the undo of a set that claimQ2Set did not mark.
+func noQ2Undo() {
+	// Nothing was marked, so there is nothing to restore.
+}
+
 // claimQ2Set marks the set from num of a whole-body NON request as sent, so
 // that a delayed Continue does not retransmit it, and reports whether it was
 // already sent. The returned undo removes the mark again if the set could
@@ -480,7 +485,7 @@ func (b *Engine[C]) claimQ2Set(key string, num int64) (func(), bool) {
 	defer b.q2SendMu.Unlock()
 	transfer := b.q2Senders[key]
 	if transfer == nil {
-		return func() {}, false
+		return noQ2Undo, false
 	}
 	// A delayed Continue must not retransmit a set already sent.
 	if num != 0 && num <= transfer.sentThrough {
@@ -501,7 +506,7 @@ func (b *Engine[C]) claimQ2Set(key string, num int64) (func(), bool) {
 // whether it handled them. When it did not, the caller sends them and calls
 // the returned undo if it cannot schedule them.
 func (b *Engine[C]) prepareQ2NonSend(r *pool.Message, key string, szx SZX, nums []int64, count int64, wholeBody bool) (bool, func(), error) {
-	undo := func() {}
+	undo := noQ2Undo
 	if wholeBody {
 		var sent bool
 		if undo, sent = b.claimQ2Set(key, nums[0]); sent {
