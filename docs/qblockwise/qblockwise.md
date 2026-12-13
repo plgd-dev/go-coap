@@ -71,7 +71,9 @@ Q-Block2 options of a request, so more options are not an error; every option
 is still validated, and an invalid one is answered with 4.00 before the handler
 runs. Requested blocks beyond the body are left out rather than discarding the
 response the handler produced. A first option asking for the whole body (NUM 0,
-M set) or a Continue covers every option after it, so each block is sent once.
+M set) or a Continue covers every option after it: their blocks belong to the
+rest of the body and are each sent once, with the later sets paced by
+`NonTimeout`.
 A whole-body or Continue request implies at most one set, so the bound matters
 only for recovery requests with several M-bit options and `MaxPayloads` of 17
 or more. Implied blocks past the bound are left out silently; the client asks

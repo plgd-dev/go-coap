@@ -154,7 +154,7 @@ func (b *Engine[C]) handleQBlock2(
 		b.cc.ReleaseMessage(response)
 		return ErrInvalidOptionBlock2
 	}
-	finish := finishNoQ2Claim
+	var finish func(error)
 	if request.Type() == message.NonConfirmable {
 		var handled bool
 		var prepareErr error
@@ -470,9 +470,12 @@ func (b *Engine[C]) buildSingleQBlock2Response(request, response *pool.Message, 
 	return nil
 }
 
-// finishNoQ2Claim finishes a request that claimed no set.
-func finishNoQ2Claim(error) {
-	// No set was claimed, so there is nothing to record or release.
+// finishQ2Claim calls finish, the finish of a set claim, with err. A nil
+// finish means that the request claimed no set.
+func finishQ2Claim(finish func(error), err error) {
+	if finish != nil {
+		finish(err)
+	}
 }
 
 // q2SetClaim is the pending claim of a whole-body NON request on the set
@@ -493,6 +496,7 @@ type q2SetClaim struct {
 // success the set counts as sent; on failure only this claim is released, so
 // the request stays retryable and other claims and the progress already made
 // are kept. A claim whose finish is not called lapses after NonTimeout.
+// Without a retained transfer there is nothing to claim, and finish is nil.
 // Success means that the payloads were handed to the scheduler, not that
 // they were sent: a later send error does not make the set retryable.
 func (b *Engine[C]) claimQ2Set(key string, num int64) (func(error), bool) {
@@ -500,7 +504,7 @@ func (b *Engine[C]) claimQ2Set(key string, num int64) (func(error), bool) {
 	defer b.q2SendMu.Unlock()
 	transfer := b.q2Senders[key]
 	if transfer == nil {
-		return finishNoQ2Claim, false
+		return nil, false
 	}
 	now := time.Now()
 	// A delayed Continue must not retransmit a set already sent.
@@ -538,9 +542,10 @@ func maxQ2Claim(claims map[*q2SetClaim]struct{}, now time.Time) int64 {
 
 // prepareQ2NonSend prepares the payloads of a NON request and reports
 // whether it handled them. When it did not, the caller sends them and calls
-// the returned finish with the result of scheduling them.
+// the returned finish, if not nil, with the result of scheduling them. A nil
+// finish means that the request claimed no set.
 func (b *Engine[C]) prepareQ2NonSend(r *pool.Message, key string, szx SZX, nums []int64, count int64, wholeBody bool) (bool, func(error), error) {
-	finish := finishNoQ2Claim
+	var finish func(error)
 	if wholeBody {
 		var sent bool
 		if finish, sent = b.claimQ2Set(key, nums[0]); sent {
@@ -550,7 +555,7 @@ func (b *Engine[C]) prepareQ2NonSend(r *pool.Message, key string, szx SZX, nums 
 	transport, ok := any(b.cc).(Transport)
 	if !ok {
 		err := errors.New("Q-Block burst transport is unavailable")
-		finish(err)
+		finishQ2Claim(finish, err)
 		return false, nil, err
 	}
 	b.q2SendMu.Lock()
@@ -572,7 +577,7 @@ func (b *Engine[C]) prepareQ2NonSend(r *pool.Message, key string, szx SZX, nums 
 			transport: transport, key: key, token: r.Token(), szx: szx, mode: r.Type(),
 			nums: nums, count: count, wholeBody: true,
 		}, recoveryUntil)
-		finish(err)
+		finishQ2Claim(finish, err)
 		return true, nil, err
 	}
 	return false, finish, nil
@@ -586,7 +591,7 @@ func (b *Engine[C]) continueQ2Response(r *pool.Message, key string, szx SZX, num
 	finish func(error),
 ) error {
 	if len(nums) <= 1 && (!wholeBody || nums[len(nums)-1]+1 >= count) {
-		if !responsewriter.AfterWrite(r.Context(), func() { finish(nil) }) {
+		if finish != nil && !responsewriter.AfterWrite(r.Context(), func() { finish(nil) }) {
 			finish(nil)
 		}
 		return nil
@@ -600,7 +605,7 @@ func (b *Engine[C]) scheduleQ2Continuation(r *pool.Message, key string, szx SZX,
 	transport, ok := any(b.cc).(Transport)
 	if !ok {
 		err := errors.New("Q-Block burst transport is unavailable")
-		finish(err)
+		finishQ2Claim(finish, err)
 		return err
 	}
 	// The first payload is piggybacked by the caller. Subsequent payloads
@@ -625,7 +630,7 @@ func (b *Engine[C]) scheduleQ2Continuation(r *pool.Message, key string, szx SZX,
 	}
 	schedule := func() error {
 		err := b.scheduleQ2Set(ctx, job, time.Now().Add(delay))
-		finish(err)
+		finishQ2Claim(finish, err)
 		return err
 	}
 	if responsewriter.AfterWrite(r.Context(), func() {
