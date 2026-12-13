@@ -1338,8 +1338,13 @@ func (cc *Conn) handleSignals(r *pool.Message) bool {
 		cc.handleTCPSignalReceived(codes.Ping)
 		return true
 	case codes.Pong:
+		// A Pong is a signal of the transport (RFC 8323 section 5), which
+		// answers a Ping of this endpoint, as the reply to a CoAP ping is on
+		// UDP: it bypasses the processor set by WithProcessReceivedMessageFunc,
+		// which is for messages of the application, so that the processor
+		// cannot hold up the reader loop or drop the Pong of a keepalive.
 		if h, ok := cc.tokenHandlerContainer.LoadAndDelete(string(r.Token())); ok {
-			cc.processReceivedMessage(r, cc, h)
+			cc.ProcessReceivedMessageWithHandler(r, h)
 		}
 
 		cc.handleTCPSignalReceived(codes.Pong)

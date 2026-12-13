@@ -409,6 +409,63 @@ func TestProcessReceivedMessageUsesConfiguredFunction(t *testing.T) {
 	require.Equal(t, 1, handlerCalls)
 }
 
+// The processor set by WithProcessReceivedMessageFunc sees every received
+// message of the application, as it does on UDP: requests and responses
+// matched to pending requests alike. A Pong, a signal of the transport
+// (RFC 8323 section 5.4), bypasses it, as the reply to a CoAP ping does on
+// UDP.
+func TestProcessReceivedMessageCoversApplicationMessagesOnly(t *testing.T) {
+	transport := &tcpClientWriteRecorder{}
+	cfg := DefaultConfig
+	var processed []codes.Code
+	// The processor drops every message, as an application limit may.
+	cfg.ProcessReceivedMessage = func(req *pool.Message, cc *Conn, _ config.HandlerFunc[*Conn]) {
+		processed = append(processed, req.Code())
+		cc.ReleaseMessage(req)
+	}
+	requestCalls := 0
+	cfg.Handler = func(*responsewriter.ResponseWriter[*Conn], *pool.Message) {
+		requestCalls++
+	}
+	cc := NewConnWithOpts(coapNet.NewConn(transport), &cfg)
+	defer func() { require.NoError(t, cc.Close()) }()
+
+	responseToken := message.Token{0x01}
+	responseCalls := 0
+	_, loaded := cc.tokenHandlerContainer.LoadOrStore(string(responseToken), func(*responsewriter.ResponseWriter[*Conn], *pool.Message) {
+		responseCalls++
+	})
+	require.False(t, loaded)
+	pingToken := message.Token{0x02}
+	pongs := 0
+	_, loaded = cc.tokenHandlerContainer.LoadOrStore(string(pingToken), func(_ *responsewriter.ResponseWriter[*Conn], r *pool.Message) {
+		if r.Code() == codes.Pong {
+			pongs++
+		}
+	})
+	require.False(t, loaded)
+
+	request := cc.AcquireMessage(context.Background())
+	request.SetCode(codes.GET)
+	request.SetToken(message.Token{0x03})
+	cc.ProcessReceivedMessage(request)
+	response := cc.AcquireMessage(context.Background())
+	response.SetCode(codes.Content)
+	response.SetToken(responseToken)
+	cc.ProcessReceivedMessage(response)
+	require.Equal(t, []codes.Code{codes.GET, codes.Content}, processed)
+	require.Zero(t, requestCalls, "the dropped request reached the handler")
+	require.Zero(t, responseCalls, "the dropped response reached the handler of its request")
+
+	pong := cc.AcquireMessage(context.Background())
+	defer cc.ReleaseMessage(pong)
+	pong.SetCode(codes.Pong)
+	pong.SetToken(pingToken)
+	require.True(t, cc.handleSignals(pong))
+	require.Equal(t, 1, pongs, "the Pong did not reach the handler of its Ping")
+	require.Equal(t, []codes.Code{codes.GET, codes.Content}, processed, "the Pong went through the processor")
+}
+
 func TestPingSignalSendsPong(t *testing.T) {
 	transport := &tcpClientWriteRecorder{}
 	cfg := DefaultConfig
