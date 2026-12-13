@@ -660,28 +660,52 @@ func TestUploadContinuesAfterBERTBlock(t *testing.T) {
 	}
 }
 
-// A response under another OSCORE identity than the request's neither
-// continues nor ends its upload.
-func TestUploadIgnoresResponseOfAnotherIdentity(t *testing.T) {
-	t.Run("protected response", func(t *testing.T) {
-		u := startWrittenUpload(context.Background(), t, SZX16, 60)
-		next, _ := u.respond(t, codes.RequestEntityTooLarge, message.Option{ID: message.OSCORE, Value: []byte{0x09, 0x01}})
-		require.Nil(t, next)
-		require.True(t, u.stored())
-	})
-	t.Run("unprotected response", func(t *testing.T) {
-		u := startWrittenUpload(context.Background(), t, SZX16, 60)
-		sending := u.sender.sendingMessagesCache.Load(u.token.Hash()).Data()
-		sending.mutex.Lock()
-		sending.identity = blockProtectionIdentity{protected: true, identityKnown: true, rawOption: "kid"}
-		sending.mutex.Unlock()
-		next, _ := u.respond(t, codes.RequestEntityTooLarge)
-		require.Nil(t, next)
-		require.True(t, u.stored())
-		next, _ = u.respond(t, codes.Changed, block1Option(t, SZX16, 0, false))
-		require.Nil(t, next)
-		require.True(t, u.stored())
-	})
+// A request that carries the OSCORE option, as with outer block-wise, is
+// ended by a protected final response or an unprotected OSCORE processing
+// error, but not by another unprotected response. One without it is ended by
+// any final response.
+func TestUploadEndsOnFinalResponseByProtection(t *testing.T) {
+	oscoreOption := func(value ...byte) message.Option {
+		return message.Option{ID: message.OSCORE, Value: value}
+	}
+	tests := []struct {
+		name      string
+		protected bool
+		code      codes.Code
+		opts      []message.Option
+		wantEnded bool
+	}{
+		{name: "protected upload, protected 2.04", protected: true, code: codes.Changed, opts: []message.Option{oscoreOption()}, wantEnded: true},
+		{name: "protected upload, protected 4.13", protected: true, code: codes.RequestEntityTooLarge, opts: []message.Option{oscoreOption()}, wantEnded: true},
+		{name: "protected upload, unprotected 4.13", protected: true, code: codes.RequestEntityTooLarge},
+		{name: "protected upload, unprotected 2.04", protected: true, code: codes.Changed},
+		{name: "protected upload, unprotected 4.01", protected: true, code: codes.Unauthorized, wantEnded: true},
+		{name: "unprotected upload, unprotected 4.13", code: codes.RequestEntityTooLarge, wantEnded: true},
+		{name: "unprotected upload, protected 4.13", code: codes.RequestEntityTooLarge, opts: []message.Option{oscoreOption()}, wantEnded: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			sender := New(newTestClient(), time.Minute, func(err error) { t.Log(err) }, nil)
+			req := sender.cc.AcquireMessage(context.Background())
+			defer sender.cc.ReleaseMessage(req)
+			req.SetCode(codes.POST)
+			req.SetToken(message.Token{5, 6, 7, 8})
+			require.NoError(t, req.SetPath("/p"))
+			if tt.protected {
+				// The sender ID of the request, which its responses do not
+				// carry (RFC 8613 section 6.1).
+				req.AddOptionBytes(message.OSCORE, []byte{0x09, 0x01, 0x42})
+			}
+			req.SetBody(bytes.NewReader(make([]byte, 60)))
+			require.NoError(t, sender.WriteMessage(req, SZX16, uint32(SZX1024.Size()), uploadReceiverAddr, func(*pool.Message) error {
+				return nil
+			}))
+			u := writtenUpload{sender: sender, token: req.Token()}
+			next, _ := u.respond(t, tt.code, tt.opts...)
+			require.Nil(t, next)
+			require.Equal(t, !tt.wantEnded, u.stored())
+		})
+	}
 }
 
 // A request whose body fits in one block is not uploaded in blocks.

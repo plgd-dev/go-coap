@@ -376,6 +376,9 @@ type sendingMessage struct {
 	// block1 is the progress of the upload of a request sent in Block1
 	// blocks. It changes only under mutex.
 	block1 block1Progress
+	// protectedRequest marks a request that carries the OSCORE option; see
+	// continuesUpload. It is set before the transfer is stored.
+	protectedRequest bool
 	// stopContext unregisters the function that removes a request written
 	// with WriteMessage once its context is done; see bindWrittenRequest.
 	// forgetSendingMessage sets it to stopContextRemoved.
@@ -1137,6 +1140,7 @@ func (b *BlockWise[C]) Do(r *pool.Message, maxSzx SZX, maxMessageSize uint32, re
 	sending := newSendingMessage(r)
 	sending.trackedRequest = true
 	sending.local = true
+	sending.protectedRequest = r.HasOption(message.OSCORE)
 	if remoteAddr != nil {
 		sending.peerEndpoint = remoteAddr.String()
 	}
@@ -3263,8 +3267,21 @@ func (b *BlockWise[C]) HandleWithResultAndUnpairedResponse(
 // again, or nothing. Any other final response ends the transfer of a written
 // request: no more blocks are sent, and its token is free for a later request,
 // e.g. a new registration. Do returns such a response and removes its own
-// transfer. A response under another OSCORE identity than the request's
-// neither continues nor ends it.
+// transfer.
+//
+// Only a response under the identity of the transfer continues it, as only
+// such a response continues it in getSendingMessageCode. Ending it is not
+// gated on that identity: the identity of a request, taken when it is stored,
+// cannot be compared with that of its responses. With inner block-wise the
+// request is protected below this package, so its identity here is empty, as
+// is that of its unprotected responses; the transport refuses an unprotected
+// response to a protected request, except an OSCORE processing error, which
+// ends the exchange. A request that carries the OSCORE option, e.g. with outer
+// block-wise, carries its sender ID there, which its responses do not carry
+// (RFC 8613 section 6.1). So a request with the OSCORE option is ended only
+// by a protected response or by an unprotected OSCORE processing error
+// (RFC 8613 section 8.4): another unprotected response, which anybody on the
+// path could send, is ignored. Others end on any final response, as before.
 //
 // A response with Observe does not end it: the peer answers a registration
 // with Observe only once it got the whole body, so such a response before the
@@ -3282,11 +3299,12 @@ func (b *BlockWise[C]) continuesUpload(received receivedMessageSnapshot, exchang
 	}
 	sending := element.Data()
 	sending.mutex.Lock()
-	uploading := sending.Message != nil && sending.local && isRequestCode(sending.Code()) && sending.identity == identity
+	uploading := sending.Message != nil && sending.local && isRequestCode(sending.Code())
 	continues, err := false, error(nil)
-	if uploading {
+	if uploading && sending.identity == identity {
 		continues, err = acknowledgesBlockBeforeLast(sending, received)
 	}
+	ends := uploading && !continues && mayEndProtectedUpload(sending, received, identity)
 	sending.mutex.Unlock()
 	if err != nil {
 		// Whether the response ends the upload is not known: the transfer
@@ -3296,10 +3314,20 @@ func (b *BlockWise[C]) continuesUpload(received receivedMessageSnapshot, exchang
 	}
 	// trackedRequest is set before the transfer is stored and does not
 	// change, so it is read without the mutex.
-	if uploading && !continues && !sending.trackedRequest {
+	if ends && !sending.trackedRequest {
 		b.dropWrittenRequest(exchangeKey, element)
 	}
 	return continues
+}
+
+// mayEndProtectedUpload reports whether received, a final response with the
+// OSCORE identity identity, may end the upload of sending; see
+// continuesUpload. The caller holds sending.mutex.
+func mayEndProtectedUpload(sending *sendingMessage, received receivedMessageSnapshot, identity blockProtectionIdentity) bool {
+	if !sending.protectedRequest {
+		return true
+	}
+	return identity.protected || oscore.IsUnprotectedProcessingErrorCode(received.code)
 }
 
 // acknowledgesBlockBeforeLast reports whether received, a response with a
@@ -4178,6 +4206,7 @@ func (b *BlockWise[C]) startSendingTransfer(w *responsewriter.ResponseWriter[C],
 	sending.local = match.local
 	if isRequestCode(sendingMessage.Code()) {
 		sending.block1.recordFirst(sendingMessage)
+		sending.protectedRequest = originalSendingMessage.HasOption(message.OSCORE)
 	}
 	if isObserveResponse(w.Message()) || match.endsObservation {
 		// A FETCH Observe response, GET ones returned above, or the final
