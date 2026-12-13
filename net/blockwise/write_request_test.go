@@ -109,7 +109,7 @@ func TestWriteMessageSendsRequestBodyInBlocks(t *testing.T) {
 			}
 			require.Equal(t, []int64{0, 1, 2, 3}, nums)
 			require.Equal(t, []handledRequest{{body: body, observe: tt.observe}}, handled)
-			require.Nil(t, sender.sendingMessagesCache.Load(token.Hash()), "the transfer must be gone once its last block is sent")
+			require.Nil(t, sender.sendingMessagesCache.Load(token.Hash()), "the transfer must be gone once the final response came")
 		})
 	}
 }
@@ -963,4 +963,51 @@ func TestDoReplacesFinishedWrittenUpload(t *testing.T) {
 		return nil, context.Canceled
 	})
 	require.ErrorIs(t, err, context.Canceled)
+}
+
+// A GET or DELETE whose body does not fit in one block is refused, by
+// WriteMessage as by Do: Block1 is for methods with a body. One that fits is
+// sent as it is.
+func TestWriteMessageRefusesBodyInBlocksForMethodWithoutBody(t *testing.T) {
+	for _, code := range []codes.Code{codes.GET, codes.DELETE} {
+		t.Run(code.String(), func(t *testing.T) {
+			sender := New(newTestClient(), time.Minute, func(err error) { t.Log(err) }, nil)
+			send := func(size int, viaDo bool) (*pool.Message, error) {
+				req := sender.cc.AcquireMessage(context.Background())
+				defer sender.cc.ReleaseMessage(req)
+				req.SetCode(code)
+				req.SetToken(message.Token{3, 3})
+				require.NoError(t, req.SetPath("/m"))
+				req.SetBody(bytes.NewReader(make([]byte, size)))
+				var written *pool.Message
+				if viaDo {
+					_, err := sender.Do(req, SZX16, uint32(SZX1024.Size()), uploadReceiverAddr, func(r *pool.Message) (*pool.Message, error) {
+						written = r
+						return nil, context.Canceled
+					})
+					return written, err
+				}
+				err := sender.WriteMessage(req, SZX16, uint32(SZX1024.Size()), uploadReceiverAddr, func(r *pool.Message) error {
+					written = r
+					return nil
+				})
+				return written, err
+			}
+			for _, viaDo := range []bool{false, true} {
+				written, err := send(60, viaDo)
+				require.ErrorContains(t, err, "unsupported command")
+				require.Nil(t, written)
+				written, err = send(16, viaDo)
+				if viaDo {
+					require.ErrorIs(t, err, context.Canceled)
+				} else {
+					require.NoError(t, err)
+				}
+				require.NotNil(t, written)
+				require.False(t, written.HasOption(message.Block1))
+				require.False(t, written.HasOption(message.Block2))
+			}
+			require.Nil(t, sender.sendingMessagesCache.Load(message.Token{3, 3}.Hash()))
+		})
+	}
 }

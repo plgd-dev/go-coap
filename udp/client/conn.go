@@ -1670,6 +1670,8 @@ func (cc *Conn) writeMessage(req *pool.Message) error {
 // after WriteMessage returns, each once the peer acknowledged the one before,
 // only while the context of req is not done: cancel it only once the request
 // is no longer needed, e.g. when the observation it registers ends.
+// Its body is read again for each block, so do not change, read or close it
+// until the final response came or the context is done.
 func (cc *Conn) WriteMessage(req *pool.Message) error {
 	if codes.IsRequestClassCode(req.Code()) {
 		if err := limitparallelrequests.ValidateTokenlessObserve(req); err != nil {

@@ -1096,7 +1096,7 @@ func isBodyMethod(code codes.Code) bool {
 
 // addBlock1RequestTagIfRequired gives client-created multi-block uploads a stable
 // identity for continuations that use different CoAP tokens.
-func addBlock1RequestTagIfRequired(r *pool.Message, maxSZX SZX) (func(), error) {
+func addBlock1RequestTagIfRequired(r *pool.Message, maxSZX SZX, maxMessageSize uint32) (func(), error) {
 	if r.HasOption(message.RequestTag) || !isRequestCode(r.Code()) || !isBodyMethod(r.Code()) {
 		return func() {
 			// Nothing to clean up: no Request-Tag was added by this function.
@@ -1106,9 +1106,10 @@ func addBlock1RequestTagIfRequired(r *pool.Message, maxSZX SZX) (func(), error) 
 	if err != nil {
 		return nil, payloadSizeError(err)
 	}
-	if payloadSize <= maxSZX.Size() {
+	if payloadSize <= maxSZX.Size() || payloadSize <= bufferSize(maxSZX, maxMessageSize) {
 		return func() {
-			// Nothing to clean up: single-block requests do not get a Request-Tag.
+			// Nothing to clean up: single-block requests, also those in one
+			// BERT block, do not get a Request-Tag.
 		}, nil
 	}
 	tag, err := message.GetToken()
@@ -1126,7 +1127,7 @@ func (b *BlockWise[C]) Do(r *pool.Message, maxSzx SZX, maxMessageSize uint32, re
 	if maxSzx > SZXBERT {
 		return nil, errors.New("invalid szx")
 	}
-	cleanupRequestTag, err := addBlock1RequestTagIfRequired(r, maxSzx)
+	cleanupRequestTag, err := addBlock1RequestTagIfRequired(r, maxSzx, maxMessageSize)
 	if err != nil {
 		return nil, err
 	}
@@ -2030,7 +2031,12 @@ func newWriteRequestResponse[C Client](cc C, request *pool.Message) *responsewri
 // cancels the context as soon as WriteMessage returns sends only the first
 // block. Its transfer stays until its final response, its context is done or
 // it expires; a later request under the same key, e.g. another tokenless one
-// to the same peer, replaces it once its last block was sent. With
+// to the same peer, replaces it once its last block was sent. A late response
+// to the replaced request then reaches the request that replaced it, as
+// responses are matched by token (RFC 7252 section 5.3.2, RFC 7641 section
+// 3.6). The body of request is read again for each block after WriteMessage
+// returns, so the caller must neither change, read nor close it until the
+// final response came or the context is done. With
 // block-wise, this package drives Block1: a 2.31 Continue that continues no
 // upload of it is not passed on, also to an application that set Block1
 // itself. A 2.xx response that acknowledges a block before the last one asks
@@ -2049,7 +2055,7 @@ func (b *BlockWise[C]) WriteMessage(request *pool.Message, maxSZX SZX, maxMessag
 	if err != nil {
 		return fmt.Errorf("cannot encode start sending message block option(%v,%v,%v): %w", maxSZX, 0, true, err)
 	}
-	cleanupRequestTag, err := addBlock1RequestTagIfRequired(request, maxSZX)
+	cleanupRequestTag, err := addBlock1RequestTagIfRequired(request, maxSZX, maxMessageSize)
 	if err != nil {
 		return err
 	}
@@ -3347,7 +3353,8 @@ func acknowledgesBlockBeforeLast(sending *sendingMessage, received receivedMessa
 	if !isSuccessCode(received.code) || !received.hasBlock1 || !received.block1Valid || !sending.block1.set {
 		return false
 	}
-	switch sending.block1.classify(received.block1) {
+	kind, _ := sending.block1.classify(received.block1)
+	switch kind {
 	case block1AckRepeated, block1AckStale:
 		return true
 	case block1AckLast, block1AckAhead:
@@ -3971,6 +3978,9 @@ func (blk block1Block) identifiedBy(szx SZX, num int64) bool {
 	if num*blk.szx.Size() == blk.start {
 		return true
 	}
+	// The order of SZX values is that of their sizes; SZXBERT, last, has the
+	// units of SZX1024, so a BERT acknowledgement of an SZX1024 block is
+	// only taken by the first form, which is the same for it.
 	if szx > blk.szx || (szx == blk.szx && blk.szx != SZXBERT) {
 		// Larger units, or the same: only the number in the size sent.
 		return false
@@ -4020,22 +4030,22 @@ func (p *block1Progress) recordFirst(block *pool.Message) {
 }
 
 // classify reports what ack, the Block1 option of an acknowledgement, refers
-// to; see block1Block.identifiedBy. One that refers to no block sent is
-// placed by the offset its number gives in its own size.
-func (p *block1Progress) classify(ack uint32) block1AckKind {
+// to, and the size it asks for; see block1Block.identifiedBy. One that refers
+// to no block sent is placed by the offset its number gives in its own size.
+func (p *block1Progress) classify(ack uint32) (block1AckKind, SZX) {
 	szx, num, _, err := DecodeBlockOption(ack)
 	if err != nil {
-		return block1AckInvalid
+		return block1AckInvalid, 0
 	}
 	switch {
 	case p.last().identifiedBy(szx, num):
-		return block1AckLast
+		return block1AckLast, szx
 	case p.prevSet && p.prev.identifiedBy(szx, num):
-		return block1AckRepeated
+		return block1AckRepeated, szx
 	case num*szx.Size() < p.start:
-		return block1AckStale
+		return block1AckStale, szx
 	default:
-		return block1AckAhead
+		return block1AckAhead, szx
 	}
 }
 
@@ -4047,7 +4057,7 @@ func (p *block1Progress) classify(ack uint32) block1AckKind {
 // repeated. The caller holds sending.mutex.
 func (b *BlockWise[C]) continueBlock1(sending *sendingMessage, ack uint32, maxSZX SZX, maxMessageSize uint32) (*pool.Message, bool, error) {
 	p := &sending.block1
-	kind := p.classify(ack)
+	kind, askedSZX := p.classify(ack)
 	off := p.end
 	switch kind {
 	case block1AckLast:
@@ -4060,10 +4070,6 @@ func (b *BlockWise[C]) continueBlock1(sending *sendingMessage, ack uint32, maxSZ
 		return nil, false, errBlock1NotSent
 	default:
 		return nil, false, fmt.Errorf("invalid Block1 option(%v)", ack)
-	}
-	askedSZX, _, _, err := DecodeBlockOption(ack)
-	if err != nil {
-		return nil, false, fmt.Errorf("invalid Block1 option(%v): %w", ack, err)
 	}
 	// In the size the peer asks for: a peer may only ask for smaller blocks.
 	szx := min(getSzx(askedSZX, maxSZX), p.szx)
@@ -4193,7 +4199,15 @@ func (b *BlockWise[C]) createFirstSendingMessage(msg *pool.Message, maxSZX SZX, 
 	if payloadSize < maxSZX.Size() {
 		return nil, false, nil
 	}
-	if !isRequestCode(msg.Code()) || !isBodyMethod(msg.Code()) {
+	if isRequestCode(msg.Code()) && !isBodyMethod(msg.Code()) {
+		if payloadSize > maxSZX.Size() {
+			// As Do refuses it: Block1 is for methods with a body.
+			return nil, false, fmt.Errorf("unsupported command(%v)", msg.Code())
+		}
+		// It fits in one block: sent as it is.
+		return nil, false, nil
+	}
+	if !isRequestCode(msg.Code()) {
 		first, more, errC := b.createSendingMessage(msg, maxSZX, maxMessageSize, block)
 		if errC != nil {
 			return nil, false, fmt.Errorf("handleSendingMessage: cannot create sending message: %w", errC)

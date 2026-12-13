@@ -1024,7 +1024,7 @@ func TestAddBlock1RequestTagIfRequired(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			cleanup, err := addBlock1RequestTagIfRequired(tt.req, SZX16)
+			cleanup, err := addBlock1RequestTagIfRequired(tt.req, SZX16, uint32(SZX1024.Size()))
 			require.NoError(t, err)
 			require.Equal(t, tt.wantTag, tt.req.HasOption(message.RequestTag))
 			if tt.wantTag {
@@ -1037,10 +1037,23 @@ func TestAddBlock1RequestTagIfRequired(t *testing.T) {
 		})
 	}
 
+	t.Run("one BERT block", func(t *testing.T) {
+		for _, tt := range []struct {
+			size    int64
+			wantTag bool
+		}{{size: 1500}, {size: 3000, wantTag: true}} {
+			req := newReq(codes.PUT, tt.size)
+			cleanup, err := addBlock1RequestTagIfRequired(req, SZXBERT, 2048)
+			require.NoError(t, err)
+			require.Equal(t, tt.wantTag, req.HasOption(message.RequestTag))
+			cleanup()
+		}
+	})
+
 	t.Run("existing tag is kept", func(t *testing.T) {
 		req := newReq(codes.PUT, 2*SZX16.Size())
 		require.NoError(t, req.SetRequestTag([]byte("app")))
-		cleanup, err := addBlock1RequestTagIfRequired(req, SZX16)
+		cleanup, err := addBlock1RequestTagIfRequired(req, SZX16, uint32(SZX1024.Size()))
 		require.NoError(t, err)
 		cleanup()
 		tag, err := req.RequestTag()
@@ -1051,7 +1064,7 @@ func TestAddBlock1RequestTagIfRequired(t *testing.T) {
 	t.Run("body size error", func(t *testing.T) {
 		req := newReq(codes.PUT, 0)
 		req.SetBody(failingSeeker{})
-		cleanup, err := addBlock1RequestTagIfRequired(req, SZX16)
+		cleanup, err := addBlock1RequestTagIfRequired(req, SZX16, uint32(SZX1024.Size()))
 		require.ErrorIs(t, err, errFailingSeek)
 		require.Nil(t, cleanup)
 		require.False(t, req.HasOption(message.RequestTag))
