@@ -174,9 +174,9 @@ func TestFetchNotificationContinuationSelectsItsObservationByRequestTag(t *testi
 				cc.ReleaseMessage(msg)
 			}
 			handled = 0
-			transfers := func() map[uint64]*sendingMessage {
-				r := make(map[uint64]*sendingMessage)
-				bw.sendingMessagesCache.Range(func(key uint64, element *cache.Element[*sendingMessage]) bool {
+			transfers := func() map[blockwiseKey]*sendingMessage {
+				r := make(map[blockwiseKey]*sendingMessage)
+				bw.sendingMessagesCache.Range(func(key blockwiseKey, element *cache.Element[*sendingMessage]) bool {
 					if !element.Data().superseded.Load() {
 						r[key] = element.Data()
 					}
@@ -349,9 +349,9 @@ func TestFetchNotificationContinuationWithItsTokenChecksTheRequestTag(t *testing
 			}))
 			cc.ReleaseMessage(msg)
 			handled = 0
-			transfers := func() map[uint64]*sendingMessage {
-				r := make(map[uint64]*sendingMessage)
-				bw.sendingMessagesCache.Range(func(key uint64, element *cache.Element[*sendingMessage]) bool {
+			transfers := func() map[blockwiseKey]*sendingMessage {
+				r := make(map[blockwiseKey]*sendingMessage)
+				bw.sendingMessagesCache.Range(func(key blockwiseKey, element *cache.Element[*sendingMessage]) bool {
 					if !element.Data().superseded.Load() {
 						r[key] = element.Data()
 					}

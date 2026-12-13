@@ -261,7 +261,7 @@ func TestWriteMessageBlock2ContinuationUsesRequestInfoIdentity(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, bytes.Repeat([]byte("A"), testBlock1Size), secondBlock)
 
-	r.bw.sendingMessagesCache.Range(func(key uint64, element *cache.Element[*sendingMessage]) bool {
+	r.bw.sendingMessagesCache.Range(func(key blockwiseKey, element *cache.Element[*sendingMessage]) bool {
 		r.bw.sendingMessagesCache.Delete(key)
 		r.cc.ReleaseMessage(element.Data().Message)
 		return true
@@ -309,7 +309,7 @@ func TestWriteMessageBlock2ContinuationRegeneratesForDifferentRequestInfoIdentit
 		"the original identity's cached representation must remain available")
 	require.Equal(t, 1, handlerCalls)
 
-	r.bw.sendingMessagesCache.Range(func(key uint64, element *cache.Element[*sendingMessage]) bool {
+	r.bw.sendingMessagesCache.Range(func(key blockwiseKey, element *cache.Element[*sendingMessage]) bool {
 		r.bw.sendingMessagesCache.Delete(key)
 		r.cc.ReleaseMessage(element.Data().Message)
 		return true
@@ -913,7 +913,7 @@ func TestFetchObserveNotificationKeepsGetTransfers(t *testing.T) {
 func TestStoreFetchNotificationReplacesItsObservation(t *testing.T) {
 	cc := newTestClient()
 	bw := New(cc, time.Minute, func(error) {}, nil)
-	const key = uint64(42)
+	key := testKey(42)
 	newElementValidUntil := func(token string, tracked bool, validUntil time.Time) *cache.Element[*sendingMessage] {
 		msg := cc.AcquireMessage(t.Context())
 		t.Cleanup(func() { cc.ReleaseMessage(msg) })
@@ -1007,7 +1007,7 @@ func TestStoreFetchNotificationSwapIsAtomicForContinuations(t *testing.T) {
 		sending.matchingKey.Store(matchingKey)
 		return cache.NewElement(sending, time.Now().Add(time.Minute), nil)
 	}
-	const key = uint64(42)
+	key := testKey(42)
 
 	// A newer notification taking the first key back from the transfer of its
 	// observation under the other key is never seen as a second transfer.
@@ -1018,7 +1018,7 @@ func TestStoreFetchNotificationSwapIsAtomicForContinuations(t *testing.T) {
 	go func() {
 		defer wg.Done()
 		for !done.Load() {
-			if _, _, errR := bw.resolveBlock2ExchangeKey(continuation, remote, 0); errR != nil {
+			if _, _, errR := bw.resolveBlock2ExchangeKey(continuation, remote, blockwiseKey{}); errR != nil {
 				ambiguous.Add(1)
 			}
 		}
@@ -1081,10 +1081,10 @@ func TestBlock2ContinuationRechecksTheSelectedTransfer(t *testing.T) {
 		sending.payload = fetchPayloadOf(fetch(query))
 		return cache.NewElement(sending, time.Now().Add(time.Minute), nil)
 	}
-	const key = uint64(42)
+	key := testKey(42)
 	continueRequestWith := func(continuation *pool.Message, replacement *cache.Element[*sendingMessage]) ([]byte, error) {
 		storeIndexedSendingMessage(bw, key, transfer("first", 'A'))
-		resolved, lookup, errR := bw.resolveBlock2ExchangeKey(continuation, remote, 0)
+		resolved, lookup, errR := bw.resolveBlock2ExchangeKey(continuation, remote, blockwiseKey{})
 		require.NoError(t, errR)
 		require.Equal(t, key, resolved)
 		require.NotNil(t, lookup)
@@ -1138,7 +1138,7 @@ func TestBlock2ContinuationRechecksTheSelectedTransfer(t *testing.T) {
 
 	// The same holds when the payload chose among several transfers: one of
 	// an unknown payload matches the continuation as well.
-	storeIndexedSendingMessage(bw, key+1, unknownPayload())
+	storeIndexedSendingMessage(bw, testOtherKey(key), unknownPayload())
 	_, err = continueWith(unknownPayload())
 	require.ErrorIs(t, err, errBlock2TransferReplaced)
 	body, err = continueWith(transfer("first", 'Y'))
@@ -1152,13 +1152,13 @@ func TestFetchObservationsAreBounded(t *testing.T) {
 		return fetchObservation{endpoint: "192.0.2.1:5683", token: strconv.Itoa(n)}
 	}
 	for n := range maxFetchObservations {
-		bw.rememberFetchObservation(observation(n), sendingMatch{key: uint64(n) + 1})
+		bw.rememberFetchObservation(observation(n), sendingMatch{key: testKey(uint64(n) + 1)})
 	}
 	// A notification of registration 0 makes registration 1 the least recently
 	// used, so a new registration evicts it.
 	_, ok := bw.fetchObservationMatch(observation(0))
 	require.True(t, ok)
-	bw.rememberFetchObservation(observation(maxFetchObservations), sendingMatch{key: 1})
+	bw.rememberFetchObservation(observation(maxFetchObservations), sendingMatch{key: testKey(1)})
 	require.Len(t, bw.fetchObservations, maxFetchObservations)
 	for _, n := range []int{0, 2, maxFetchObservations} {
 		_, ok = bw.fetchObservationMatch(observation(n))
@@ -1167,10 +1167,10 @@ func TestFetchObservationsAreBounded(t *testing.T) {
 	_, ok = bw.fetchObservationMatch(observation(1))
 	require.False(t, ok)
 
-	bw.rememberFetchObservation(observation(0), sendingMatch{key: 42})
+	bw.rememberFetchObservation(observation(0), sendingMatch{key: testKey(42)})
 	match, ok := bw.fetchObservationMatch(observation(0))
 	require.True(t, ok)
-	require.Equal(t, uint64(42), match.key, "a remembered registration is updated")
+	require.Equal(t, testKey(42), match.key, "a remembered registration is updated")
 	require.Len(t, bw.fetchObservations, maxFetchObservations)
 
 	bw.forgetFetchObservation(observation(0))
@@ -1181,7 +1181,7 @@ func TestFetchObservationsAreBounded(t *testing.T) {
 func TestDeleteSendingMessageIfCurrentKeepsNewerEntry(t *testing.T) {
 	cc := newTestClient()
 	bw := New(cc, time.Minute, func(error) {}, nil)
-	const key = uint64(42)
+	key := testKey(42)
 	newElement := func() *cache.Element[*sendingMessage] {
 		msg := cc.AcquireMessage(t.Context())
 		t.Cleanup(func() { cc.ReleaseMessage(msg) })
@@ -1209,7 +1209,7 @@ func TestGetSendingMessageCodeRejectsMismatchedIdentity(t *testing.T) {
 	defer cc.ReleaseMessage(requestA)
 	requestB := requestWithInfo(t, cc, message.Token{0x74}, &clientB)
 	defer cc.ReleaseMessage(requestB)
-	key := uint64(0x1234)
+	key := blockwiseKey{0x12, 0x34}
 	stored := cc.AcquireMessage(t.Context())
 	defer cc.ReleaseMessage(stored)
 	stored.SetCode(codes.Content)
@@ -1646,7 +1646,7 @@ func TestBlock2ContinuationRechecksIdentityAfterReload(t *testing.T) {
 			identityRequest := requestWithInfo(t, cli, token, &clientA)
 			sending.identity = blockProtectionIdentityFor(identityRequest)
 			defer cli.ReleaseMessage(identityRequest)
-			b.sendingMessagesCache.LoadOrStore(token.Hash(), cache.NewElement(sending, time.Now().Add(time.Hour), nil))
+			b.sendingMessagesCache.LoadOrStore(tokenExchangeKey(token), cache.NewElement(sending, time.Now().Add(time.Hour), nil))
 
 			block, err := EncodeBlockOption(SZX1024, 1, false)
 			require.NoError(t, err)
@@ -1657,7 +1657,7 @@ func TestBlock2ContinuationRechecksIdentityAfterReload(t *testing.T) {
 			w := responsewriter.New(cli.AcquireMessage(t.Context()), cli)
 			defer func() { cli.ReleaseMessage(w.Message()) }()
 			_, _, err = b.continueSendingMessage(w, r, SZX1024, 64*1024, codes.Content,
-				token.Hash(), blockProtectionIdentityFor(r))
+				tokenExchangeKey(token), blockProtectionIdentityFor(r))
 			require.ErrorIs(t, err, ErrBlock2TransferIdentityMismatch)
 			require.Nil(t, w.Message().Body(), "continuation read the body of another identity")
 		})
@@ -1698,7 +1698,7 @@ func TestBlock2StartSendingMessageRejectsUnregenerableIdentityCollision(t *testi
 			existingResponse.SetBody(bytes.NewReader(bytes.Repeat([]byte("A"), 2*testBlock1Size)))
 			existingSending := newSendingMessage(existingResponse)
 			existingSending.identity = identityA
-			exchangeKey := uint64(test.code)
+			exchangeKey := blockwiseKey{byte(test.code)}
 			entry := cache.NewElement(existingSending, time.Now().Add(time.Hour), nil)
 			_, loaded := bw.sendingMessagesCache.LoadOrStore(exchangeKey, entry)
 			require.False(t, loaded)
@@ -1763,7 +1763,7 @@ func TestBlock2BodyMethodContinuationRejectsForeignIdentity(t *testing.T) {
 			existingResponse.SetBody(bytes.NewReader(bytes.Repeat([]byte("A"), 2*testBlock1Size)))
 			existingSending := newSendingMessage(existingResponse)
 			existingSending.identity = identityA
-			exchangeKey := uint64(test.code)
+			exchangeKey := blockwiseKey{byte(test.code)}
 			entry := cache.NewElement(existingSending, time.Now().Add(time.Hour), nil)
 			_, loaded := bw.sendingMessagesCache.LoadOrStore(exchangeKey, entry)
 			require.False(t, loaded)
@@ -1980,10 +1980,10 @@ func TestReceivedGuardEvictionDeletesSendingEntryForMessageType(t *testing.T) {
 			probe.SetContext(oscore.ContextWithRequestInfo(probe.Context(), identityInfo))
 			identity := blockProtectionIdentityFor(probe)
 
-			exchangeKey := uint64(0x1234)
+			exchangeKey := blockwiseKey{0x12, 0x34}
 			for _, keyCase := range []struct {
 				name       string
-				sendingKey uint64
+				sendingKey blockwiseKey
 			}{
 				{name: "explicit sending key", sendingKey: exchangeKeyForIdentity(test.code, exchangeKey, identity)},
 				{name: "legacy exchange key fallback"},
@@ -2005,7 +2005,7 @@ func TestReceivedGuardEvictionDeletesSendingEntryForMessageType(t *testing.T) {
 					incoming.SetCode(test.code)
 					incoming.SetContext(oscore.ContextWithRequestInfo(incoming.Context(), identityInfo))
 					guard, locked, err := bw.getOrCreateReceivedMessageGuard(
-						incoming, exchangeKey, 0, keyCase.sendingKey, time.Now().Add(-time.Second))
+						incoming, exchangeKey, blockwiseKey{}, keyCase.sendingKey, time.Now().Add(-time.Second))
 					require.NoError(t, err)
 					require.True(t, locked)
 					guard.Release(1)
@@ -2139,7 +2139,7 @@ func TestBlock2ContinuationIsRegeneratedUnderItsOwnKey(t *testing.T) {
 	require.NoError(t, continuation.SetPath("/get"))
 	continuation.SetOptionUint32(message.Block2, block1)
 
-	transfer := func(matchingKey uint64, letter byte) *cache.Element[*sendingMessage] {
+	transfer := func(matchingKey blockwiseKey, letter byte) *cache.Element[*sendingMessage] {
 		msg := cc.AcquireMessage(t.Context())
 		msg.SetCode(codes.Content)
 		msg.SetToken(message.Token{0x01})
@@ -2150,14 +2150,14 @@ func TestBlock2ContinuationIsRegeneratedUnderItsOwnKey(t *testing.T) {
 		sending.matchingKey.Store(matchingKey)
 		return cache.NewElement(sending, time.Now().Add(time.Minute), nil)
 	}
-	const selectedKey, ownKey = uint64(42), uint64(7)
+	selectedKey, ownKey := testKey(42), testKey(7)
 	storeIndexedSendingMessage(bw, selectedKey, transfer(getRequestMatchingKey(continuation, remote), 'A'))
 	resolved, lookup, err := bw.resolveBlock2ExchangeKey(continuation, remote, ownKey)
 	require.NoError(t, err)
 	require.Equal(t, selectedKey, resolved)
 	// A request run concurrently stores the transfer of another resource
 	// under the key.
-	replacement := transfer(getRequestMatchingKey(continuation, remote)+1, 'B')
+	replacement := transfer(testOtherKey(getRequestMatchingKey(continuation, remote)), 'B')
 	storeIndexedSendingMessage(bw, selectedKey, replacement)
 
 	w := responsewriter.New(cc.AcquireMessage(t.Context()), cc)
@@ -2212,7 +2212,7 @@ func TestFetchContinuationOfItsTokenRechecksThePayload(t *testing.T) {
 		sending.payload = fetchPayloadOf(fetch(query))
 		return cache.NewElement(sending, time.Now().Add(time.Minute), nil)
 	}
-	const key = uint64(42)
+	key := testKey(42)
 	storeIndexedSendingMessage(bw, key, transfer("first", 'A'))
 
 	for _, tt := range []struct {
@@ -2256,7 +2256,7 @@ func TestFetchContinuationOfItsTokenRechecksThePayload(t *testing.T) {
 }
 
 func TestNewRequestSendingKey(t *testing.T) {
-	const resolved, own = uint64(1), uint64(2)
+	resolved, own := testKey(1), testKey(2)
 	lookup := &block2Lookup{}
 	require.Equal(t, own, newRequestSendingKey(resolved, own, lookup, false),
 		"the transfer a lookup selected is gone")
@@ -2298,8 +2298,8 @@ func TestRequestWithTheTokenOfAFetchObservationDropsItsTransfer(t *testing.T) {
 			sending.endpoint = remote.String()
 			sending.observation = true
 			sending.observationToken = string(token)
-			sending.matchingKey.Store(7)
-			const key = uint64(42)
+			sending.matchingKey.Store(testKey(7))
+			key := testKey(42)
 			storeIndexedSendingMessage(bw, key, cache.NewElement(sending, time.Now().Add(time.Minute), nil))
 
 			// The registration of the observation was evicted earlier, and a
@@ -2392,7 +2392,7 @@ func TestBlock2ContinuationSkipsTheTransferOfAnotherMethodWithItsToken(t *testin
 	sending.requestCode = codes.FETCH
 	sending.observation = true
 	sending.observationToken = string(token)
-	const key = uint64(42)
+	key := testKey(42)
 	storeIndexedSendingMessage(bw, key, cache.NewElement(sending, time.Now().Add(time.Minute), nil))
 
 	block2, err := EncodeBlockOption(SZX16, 1, false)
@@ -2411,14 +2411,14 @@ func TestBlock2ContinuationSkipsTheTransferOfAnotherMethodWithItsToken(t *testin
 
 // storeFetchObserveTransfer stores a transfer of a FETCH notification with
 // token for remote under key.
-func storeFetchObserveTransfer(t *testing.T, bw *BlockWise[*testClient], cc *testClient, remote net.Addr, token message.Token, key uint64) *sendingMessage {
+func storeFetchObserveTransfer(t *testing.T, bw *BlockWise[*testClient], cc *testClient, remote net.Addr, token message.Token, key blockwiseKey) *sendingMessage {
 	return storeFetchObserveTransferOf(t, bw, cc, remote, token, key, 0)
 }
 
 // storeFetchObserveTransferOf is storeFetchObserveTransfer for a notification
 // of registration generation, which is set before the transfer is stored, as
 // in storeFetchNotification.
-func storeFetchObserveTransferOf(t *testing.T, bw *BlockWise[*testClient], cc *testClient, remote net.Addr, token message.Token, key, generation uint64) *sendingMessage {
+func storeFetchObserveTransferOf(t *testing.T, bw *BlockWise[*testClient], cc *testClient, remote net.Addr, token message.Token, key blockwiseKey, generation uint64) *sendingMessage {
 	msg := cc.AcquireMessage(t.Context())
 	msg.SetCode(codes.Content)
 	msg.SetToken(token)
@@ -2439,7 +2439,7 @@ func TestNotificationOfAnEvictedFetchObservationKeepsGETTransfers(t *testing.T) 
 	bw := New(cc, time.Minute, func(error) {}, nil)
 	remote := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5683}
 	token := message.Token{0x01}
-	storeFetchObserveTransfer(t, bw, cc, remote, token, 42)
+	storeFetchObserveTransfer(t, bw, cc, remote, token, testKey(42))
 
 	get := cc.AcquireMessage(t.Context())
 	get.SetCode(codes.Content)
@@ -2447,8 +2447,8 @@ func TestNotificationOfAnEvictedFetchObservationKeepsGETTransfers(t *testing.T) 
 	getSending := newSendingMessage(get)
 	getSending.requestCode = codes.GET
 	getSending.endpoint = remote.String()
-	getSending.matchingKey.Store(7)
-	storeIndexedSendingMessage(bw, 7, cache.NewElement(getSending, time.Now().Add(time.Minute), nil))
+	getSending.matchingKey.Store(testKey(7))
+	storeIndexedSendingMessage(bw, testKey(7), cache.NewElement(getSending, time.Now().Add(time.Minute), nil))
 
 	// The registration of the FETCH observation was evicted; its next
 	// notification replaces the transfer of the earlier one, not GET transfers.
@@ -2459,20 +2459,20 @@ func TestNotificationOfAnEvictedFetchObservationKeepsGETTransfers(t *testing.T) 
 	notification.SetObserve(3)
 	match := bw.trackWrittenResponse(notification, remote.String(), blockProtectionIdentity{})
 	require.Equal(t, codes.Empty, match.code)
-	require.Nil(t, bw.sendingMessagesCache.Load(42))
-	require.NotNil(t, bw.sendingMessagesCache.Load(7))
+	require.Nil(t, bw.sendingMessagesCache.Load(testKey(42)))
+	require.NotNil(t, bw.sendingMessagesCache.Load(testKey(7)))
 }
 
 func TestInvalidateFetchObservationTransfersSkipsUnrelatedTransfersWithoutLocking(t *testing.T) {
 	cc := newTestClient()
 	bw := New(cc, time.Minute, func(error) {}, nil)
 	remote := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5683}
-	storeFetchObserveTransfer(t, bw, cc, remote, message.Token{0x01}, 42)
-	busy := storeFetchObserveTransfer(t, bw, cc, remote, message.Token{0x02}, 43)
+	storeFetchObserveTransfer(t, bw, cc, remote, message.Token{0x01}, testKey(42))
+	busy := storeFetchObserveTransfer(t, bw, cc, remote, message.Token{0x02}, testKey(43))
 	get := newSendingMessage(cc.AcquireMessage(t.Context()))
 	get.requestCode = codes.GET
 	get.endpoint = remote.String()
-	storeIndexedSendingMessage(bw, 44, cache.NewElement(get, time.Now().Add(time.Minute), nil))
+	storeIndexedSendingMessage(bw, testKey(44), cache.NewElement(get, time.Now().Add(time.Minute), nil))
 
 	// Transfers being read by continuations hold their locks.
 	busy.mutex.Lock()
@@ -2490,8 +2490,8 @@ func TestInvalidateFetchObservationTransfersSkipsUnrelatedTransfersWithoutLockin
 	case <-time.After(5 * time.Second):
 		require.FailNow(t, "an unrelated transfer blocked the invalidation")
 	}
-	require.Nil(t, bw.sendingMessagesCache.Load(42))
-	require.NotNil(t, bw.sendingMessagesCache.Load(43))
+	require.Nil(t, bw.sendingMessagesCache.Load(testKey(42)))
+	require.NotNil(t, bw.sendingMessagesCache.Load(testKey(43)))
 }
 
 func TestFetchNotificationIsStoredOnlyForItsRegistration(t *testing.T) {
@@ -2519,38 +2519,38 @@ func TestFetchNotificationIsStoredOnlyForItsRegistration(t *testing.T) {
 		return registered.generation
 	}
 	first := register()
-	require.True(t, bw.storeFetchNotification(1, newElement(first), false))
+	require.True(t, bw.storeFetchNotification(testKey(1), newElement(first), false))
 
 	// A notification prepared for a registration that a new registration
 	// replaced, or that a final response ended, is not stored.
 	second := register()
-	require.False(t, bw.storeFetchNotification(2, newElement(first), false))
+	require.False(t, bw.storeFetchNotification(testKey(2), newElement(first), false))
 	bw.forgetFetchObservation(observation)
-	require.False(t, bw.storeFetchNotification(3, newElement(second), false))
-	require.True(t, bw.storeFetchNotification(4, newElement(0), false), "a transfer without a generation is not checked")
+	require.False(t, bw.storeFetchNotification(testKey(3), newElement(second), false))
+	require.True(t, bw.storeFetchNotification(testKey(4), newElement(0), false), "a transfer without a generation is not checked")
 
 	// The final response that ended a registration is stored, unless a newer
 	// registration of the observation is remembered or has a transfer.
-	require.True(t, bw.storeFetchNotification(5, newElement(second), true))
+	require.True(t, bw.storeFetchNotification(testKey(5), newElement(second), true))
 	third := register()
-	require.True(t, bw.storeFetchNotification(6, newElement(third), false))
-	require.False(t, bw.storeFetchNotification(7, newElement(second), true), "a newer registration is remembered")
+	require.True(t, bw.storeFetchNotification(testKey(6), newElement(third), false))
+	require.False(t, bw.storeFetchNotification(testKey(7), newElement(second), true), "a newer registration is remembered")
 	bw.forgetFetchObservation(observation)
-	require.False(t, bw.storeFetchNotification(6, newElement(second), true), "the newer registration has a transfer")
-	require.Equal(t, third, bw.sendingMessagesCache.Load(6).Data().generation)
+	require.False(t, bw.storeFetchNotification(testKey(6), newElement(second), true), "the newer registration has a transfer")
+	require.Equal(t, third, bw.sendingMessagesCache.Load(testKey(6)).Data().generation)
 
 	// The same holds when the key holds a request, so the transfer of the newer
 	// registration was stored under notificationExchangeKey.
 	fourth := register()
 	request := newElement(0)
 	request.Data().observation = false
-	_, loaded := bw.sendingMessagesCache.LoadOrStore(8, request)
+	_, loaded := bw.sendingMessagesCache.LoadOrStore(testKey(8), request)
 	require.False(t, loaded)
-	require.True(t, bw.storeFetchNotification(8, newElement(fourth), false))
-	require.Equal(t, fourth, bw.sendingMessagesCache.Load(notificationExchangeKey(8)).Data().generation)
+	require.True(t, bw.storeFetchNotification(testKey(8), newElement(fourth), false))
+	require.Equal(t, fourth, bw.sendingMessagesCache.Load(notificationExchangeKey(testKey(8))).Data().generation)
 	bw.forgetFetchObservation(observation)
-	require.False(t, bw.storeFetchNotification(8, newElement(third), true))
-	require.Equal(t, fourth, bw.sendingMessagesCache.Load(notificationExchangeKey(8)).Data().generation)
+	require.False(t, bw.storeFetchNotification(testKey(8), newElement(third), true))
+	require.Equal(t, fourth, bw.sendingMessagesCache.Load(notificationExchangeKey(testKey(8))).Data().generation)
 }
 
 func TestFetchObservationChangesWaitForANotificationBeingStored(t *testing.T) {
@@ -2627,7 +2627,7 @@ func TestFetchRegistrationResponseIsStoredForItsRegistration(t *testing.T) {
 	require.Equal(t, codes.Content, s.fetch(token, nil, clientA).code)
 
 	var stored *sendingMessage
-	s.bw.sendingMessagesCache.Range(func(_ uint64, element *cache.Element[*sendingMessage]) bool {
+	s.bw.sendingMessagesCache.Range(func(_ blockwiseKey, element *cache.Element[*sendingMessage]) bool {
 		if sending := element.Data(); sending.observation && sending.observationToken == string(token) {
 			stored = sending
 		}
@@ -2646,10 +2646,10 @@ func TestFetchRegistrationResponseIsStoredForItsRegistration(t *testing.T) {
 // storeIndexedSendingMessage stores a transfer and indexes it for Block2
 // continuations with a changed token and by its FETCH observation, as
 // startSendingMessage does.
-func storeIndexedSendingMessage(bw *BlockWise[*testClient], key uint64, element *cache.Element[*sendingMessage]) {
+func storeIndexedSendingMessage(bw *BlockWise[*testClient], key blockwiseKey, element *cache.Element[*sendingMessage]) {
 	bw.sendingMessagesCache.Store(key, element)
 	sending := element.Data()
-	if sending.matchingKey.Load() != 0 {
+	if sending.matchingKey.Load() != (blockwiseKey{}) {
 		bw.indexBlock2Transfer(key, sending, block2PositionOf(sending))
 	}
 	if sending.observation {

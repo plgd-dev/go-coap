@@ -447,6 +447,12 @@ func (h *Handler[C]) GetObservationRequest(token message.Token) (*pool.Message, 
 		return nil, false
 	}
 	req := obs.Request()
+	// The lookup may be keyed by a hash of the token: the observation of
+	// another token that shares it is not the one asked for (RFC 7252 section
+	// 5.3.2), and the caller tries its next source instead.
+	if !bytes.Equal(req.Token, token) {
+		return nil, false
+	}
 	msg := h.cc.AcquireMessage(h.cc.Context())
 	msg.ResetOptionsTo(req.Options)
 	msg.SetCode(req.Code)

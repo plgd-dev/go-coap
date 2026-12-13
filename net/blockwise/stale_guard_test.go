@@ -473,7 +473,7 @@ func TestBlock2RetryKeepsDeadlineOfRequest(t *testing.T) {
 	require.Empty(t, s.errs)
 	require.Equal(t, 1, s.bw.receivingMessagesCache.Length())
 	var validUntil time.Time
-	s.bw.receivingMessagesCache.Range(func(_ uint64, e *cache.Element[*messageGuard]) bool {
+	s.bw.receivingMessagesCache.Range(func(_ blockwiseKey, e *cache.Element[*messageGuard]) bool {
 		validUntil = e.ValidUntil.Load()
 		return true
 	})
