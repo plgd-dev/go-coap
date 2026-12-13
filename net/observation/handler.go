@@ -424,21 +424,31 @@ func (h *Handler[C]) Observing() bool {
 	return h.observations.Length() > 0
 }
 
-// GetObservation returns an active observation whose token has the
-// Token.Hash key.
+// GetObservation returns the active observation whose token has the
+// Token.Hash key. It scans all observations, so it takes O(N) time. When
+// several active observations have tokens with the same Token.Hash, it is
+// ambiguous which one key means, so none is returned.
 //
-// Deprecated: distinct tokens can share a Token.Hash, so the observation of
-// another token may be returned. Use GetObservationByToken.
+// Deprecated: distinct tokens can share a Token.Hash, so key does not
+// identify an observation. Use GetObservationByToken.
 func (h *Handler[C]) GetObservation(key uint64) (*Observation[C], bool) {
 	var found *Observation[C]
-	h.observations.Range(func(_ string, o *Observation[C]) bool {
-		if o.req.Token.Hash() == key && o.active.Load() {
-			found = o
+	ambiguous := false
+	h.observations.Range2(func(_ string, o *Observation[C]) bool {
+		if !o.active.Load() || o.req.Token.Hash() != key {
+			return true
+		}
+		if found != nil {
+			ambiguous = true
 			return false
 		}
+		found = o
 		return true
 	})
-	return found, found != nil
+	if ambiguous || found == nil {
+		return nil, false
+	}
+	return found, true
 }
 
 // GetObservationByToken returns the active observation with token. An

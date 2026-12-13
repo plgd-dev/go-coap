@@ -56,4 +56,48 @@ func TestNotificationWithTokenSharingHashIsNotDelivered(t *testing.T) {
 
 	require.True(t, handler.HandleNotification(notification(token, 12)))
 	require.Equal(t, []uint32{10, 12}, delivered)
+
+	require.NoError(t, o.Cancel(context.Background()))
+	require.True(t, o.Canceled())
+	_, ok = handler.GetObservationByToken(token)
+	require.False(t, ok)
+}
+
+// The deprecated GetObservation finds an observation by Token.Hash. A key that
+// several active observations share is ambiguous, so it finds none, and an
+// observation that has ended is not counted.
+func TestGetObservationByHashIsUnambiguous(t *testing.T) {
+	token := message.Token{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07}
+	other := message.Token{0x42, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0xf7}
+	require.Equal(t, token.Hash(), other.Hash(), "the tokens must share a hash")
+
+	handler, _ := newDeregisterHandler(&deregisterClient{ctx: context.Background()})
+	store := func(tok message.Token, active bool) *Observation[*deregisterClient] {
+		o := &Observation[*deregisterClient]{req: message.Message{Token: tok}}
+		o.active.Store(active)
+		handler.observations.Store(string(tok), o)
+		return o
+	}
+
+	_, ok := handler.GetObservation(token.Hash())
+	require.False(t, ok)
+
+	first := store(token, true)
+	found, ok := handler.GetObservation(token.Hash())
+	require.True(t, ok)
+	require.Same(t, first, found)
+
+	// An observation that has ended does not make the key ambiguous.
+	ended := store(other, false)
+	found, ok = handler.GetObservation(token.Hash())
+	require.True(t, ok)
+	require.Same(t, first, found)
+
+	ended.active.Store(true)
+	found, ok = handler.GetObservation(token.Hash())
+	require.False(t, ok, "a key shared by two active observations must not find either")
+	require.Nil(t, found)
+	found, ok = handler.GetObservationByToken(other)
+	require.True(t, ok)
+	require.Same(t, ended, found)
 }
