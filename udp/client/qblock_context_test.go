@@ -12,6 +12,7 @@ import (
 	"github.com/plgd-dev/go-coap/v3/message/pool"
 	netclient "github.com/plgd-dev/go-coap/v3/net/client"
 	"github.com/plgd-dev/go-coap/v3/net/observation"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -32,9 +33,9 @@ func newQRouteContextConn(t *testing.T) *Conn {
 }
 
 // expiringContext is a context whose deadline the test expires explicitly, so
-// the work before the expiry does not race a wall-clock timer. It reports a
-// deadline far in the future, so that Err returning DeadlineExceeded matches a
-// set deadline, and nothing that arms a timer from it fires early.
+// the work before the expiry does not race a wall-clock timer. Its deadline is
+// an hour ahead until expire moves it to the time of the expiry, so Deadline
+// agrees with Err, and nothing that arms a timer from it fires early.
 type expiringContext struct {
 	context.Context
 	deadline time.Time
@@ -51,7 +52,11 @@ func newExpiringContext() *expiringContext {
 	}
 }
 
-func (c *expiringContext) Deadline() (time.Time, bool) { return c.deadline, true }
+func (c *expiringContext) Deadline() (time.Time, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.deadline, true
+}
 
 func (c *expiringContext) Done() <-chan struct{} { return c.done }
 
@@ -67,6 +72,7 @@ func (c *expiringContext) expire() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.err == nil {
+		c.deadline = time.Now()
 		c.err = context.DeadlineExceeded
 		close(c.done)
 	}
@@ -100,16 +106,21 @@ func TestQBlockExchangeCancellationReleasesRoutes(t *testing.T) {
 			cc.ReleaseMessage(queued)
 			cancel()
 			<-ctx.Done()
+			// NewToken reports context.Canceled for an expired deadline too, unlike
+			// Receive, which returns ctx.Err().
 			_, err = exchange.NewToken()
 			require.ErrorIs(t, err, context.Canceled)
 			// The exchange observes ctx through context.AfterFunc, whose callback
-			// may run on its own goroutine after Done is closed. Wait until it
-			// has closed the route before checking what the close released.
-			require.Eventually(t, func() bool {
+			// runs on its own goroutine after Done is closed; for a context that
+			// is not from the context package, it starts after one more goroutine
+			// sees Done closed. Wait until it has closed the route before
+			// checking what the close released.
+			require.EventuallyWithT(t, func(c *assert.CollectT) {
 				cc.qRoutesMu.Lock()
 				defer cc.qRoutesMu.Unlock()
-				return len(cc.qRoutes) == 0 && cc.qActiveRoutes == 0 &&
-					qBlockRetainedTokens.Load() == before
+				assert.Empty(c, cc.qRoutes)
+				assert.Zero(c, cc.qActiveRoutes)
+				assert.Equal(c, before, qBlockRetainedTokens.Load())
 			}, 5*time.Second, time.Millisecond)
 			_, err = exchange.Receive(context.Background())
 			require.ErrorIs(t, err, wantErr)
