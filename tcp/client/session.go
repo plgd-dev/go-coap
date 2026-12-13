@@ -200,6 +200,21 @@ func (e *malformedMessageError) Unwrap() error {
 	return e.err
 }
 
+// peekMessageCode returns the code of the message at the start of data when
+// its byte has been received, even when the header is invalid, so that a
+// malformed Abort is not answered with an Abort.
+func peekMessageCode(data []byte) (codes.Code, bool) {
+	if len(data) == 0 {
+		return 0, false
+	}
+	// The Len nibble selects 0, 1, 2 or 4 extended length bytes.
+	extLen := [16]int{13: 1, 14: 2, 15: 4}[data[0]>>4]
+	if len(data) <= 1+extLen {
+		return 0, false
+	}
+	return codes.Code(data[1+extLen]), true
+}
+
 func (s *Session) decodeMessageFromBuffer(buffer *bytes.Buffer) (*pool.Message, int, bool, error) {
 	var header coder.MessageHeader
 	_, err := coder.DefaultCoder.DecodeHeader(buffer.Bytes(), &header)
@@ -211,8 +226,11 @@ func (s *Session) decodeMessageFromBuffer(buffer *bytes.Buffer) (*pool.Message, 
 		if errors.Is(err, coder.ErrMessageTooLong) {
 			diagnostic = "message too large"
 		}
+		code, hasCode := peekMessageCode(buffer.Bytes())
 		return nil, 0, false, &malformedMessageError{
 			err:        fmt.Errorf("cannot decode header: %w", err),
+			code:       code,
+			hasCode:    hasCode,
 			diagnostic: diagnostic,
 		}
 	}
@@ -249,7 +267,9 @@ func (s *Session) decodeMessageFromBuffer(buffer *bytes.Buffer) (*pool.Message, 
 // basis. The write is bounded, so a peer that stops reading cannot stall the
 // close. The bound is passed as the write timeout, which, unlike a request
 // deadline, also ends a frame whose write has started, so neither a TLS write
-// nor a partial TCP write runs on for the frame completion timeout.
+// nor a partial TCP write runs on for the frame completion timeout. As for any
+// write, it bounds waiting for the connection and writing the frame each, so
+// the attempt takes at most twice the bound.
 func (s *Session) sendAbort(diagnostic string) error {
 	timeout := abortWriteTimeout.Load()
 	if s.writeTimeout > 0 && s.writeTimeout < timeout {

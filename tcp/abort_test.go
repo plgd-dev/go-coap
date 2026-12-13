@@ -62,6 +62,9 @@ func TestServerSendsAbortOnMalformedMessage(t *testing.T) {
 	unrepresentable := []byte{0xf1}
 	unrepresentable = binary.BigEndian.AppendUint32(unrepresentable, 1<<32-coder.MessageLength15Base)
 	unrepresentable = append(unrepresentable, byte(codes.GET), 0x01)
+	// The same unrepresentable length on an Abort.
+	unrepresentableAbort := bytes.Clone(unrepresentable)
+	unrepresentableAbort[5] = byte(codes.Abort)
 	// Declares a 16 MiB message, above the default MaxMessageSize.
 	oversized := []byte{0xf0}
 	oversized = binary.BigEndian.AppendUint32(oversized, 16<<20)
@@ -104,6 +107,15 @@ func TestServerSendsAbortOnMalformedMessage(t *testing.T) {
 			// No Abort answers a malformed Abort.
 			name:  "malformed abort",
 			frame: []byte{0x10, byte(codes.Abort), 0xd0},
+		},
+		{
+			// Nor an Abort whose header is invalid, once its code is known.
+			name:  "abort with reserved token length",
+			frame: []byte{0x0f, byte(codes.Abort)},
+		},
+		{
+			name:  "abort with unrepresentable message length",
+			frame: unrepresentableAbort,
 		},
 	}
 	for _, tt := range tests {
