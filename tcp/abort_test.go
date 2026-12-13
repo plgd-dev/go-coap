@@ -3,6 +3,7 @@ package tcp_test
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/binary"
 	"errors"
 	"io"
@@ -366,4 +367,97 @@ func TestClientSendsAbortOnMalformedMessage(t *testing.T) {
 	// The client opens with its CSM, then rejects the message.
 	require.Equal(t, []codes.Code{codes.CSM, codes.Abort}, gotCodes)
 	require.Equal(t, "message format error", string(payloads[1]))
+}
+
+func TestClientOverCallerSocketEndsTransportAfterAbort(t *testing.T) {
+	ld, err := net.Listen("tcp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer func() {
+		_ = ld.Close()
+	}()
+	type result struct {
+		data []byte
+		err  error
+	}
+	served := make(chan result, 1)
+	go func() {
+		conn, errA := ld.Accept()
+		if errA != nil {
+			served <- result{err: errA}
+			return
+		}
+		defer func() {
+			_ = conn.Close()
+		}()
+		// A truncated option.
+		_, _ = conn.Write([]byte{0x10, byte(codes.GET), 0xd0})
+		data, errR := readUntilClose(conn, time.Now().Add(8*time.Second))
+		served <- result{data: data, err: errR}
+	}()
+
+	dialer := net.Dialer{}
+	conn, err := dialer.Dial("tcp4", ld.Addr().String())
+	require.NoError(t, err)
+	// The session does not close a socket passed to tcp.Client.
+	defer func() {
+		_ = conn.Close()
+	}()
+	cc, err := tcp.Client(conn)
+	require.NoError(t, err)
+	select {
+	case <-cc.Done():
+	case <-time.After(8 * time.Second):
+		require.FailNow(t, "the client did not end the session")
+	}
+	// The peer reads the Abort and then the end of the transport, although
+	// the socket stays open for its owner.
+	r := <-served
+	require.NoError(t, r.err)
+	gotCodes, payloads := decodeFrames(t, r.data, r.err)
+	require.Equal(t, []codes.Code{codes.CSM, codes.Abort}, gotCodes)
+	require.Equal(t, "message format error", string(payloads[1]))
+}
+
+func TestTLSServerSendsAbortOnMalformedMessage(t *testing.T) {
+	serverCfg, clientCfg, _, err := createTLSConfig()
+	require.NoError(t, err)
+	ld, err := coapNet.NewTLSListener("tcp4", "", serverCfg)
+	require.NoError(t, err)
+	defer func() {
+		_ = ld.Close()
+	}()
+	var handlerCalled atomic.Bool
+	sd := tcp.NewServer(options.WithHandlerFunc(func(*responsewriter.ResponseWriter[*client.Conn], *pool.Message) {
+		handlerCalled.Store(true)
+	}))
+	var serverWg sync.WaitGroup
+	defer func() {
+		sd.Stop()
+		serverWg.Wait()
+	}()
+	serverWg.Add(1)
+	go func() {
+		defer serverWg.Done()
+		errS := sd.Serve(ld)
+		assert.NoError(t, errS)
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	dialer := tls.Dialer{Config: clientCfg}
+	conn, err := dialer.DialContext(ctx, "tcp4", ld.Addr().String())
+	require.NoError(t, err)
+	defer func() {
+		_ = conn.Close()
+	}()
+	// A truncated option.
+	_, err = conn.Write([]byte{0x10, byte(codes.GET), 0xd0})
+	require.NoError(t, err)
+	deadline, _ := ctx.Deadline()
+	gotCodes, payloads, readErr := readFramesUntilClose(t, conn, deadline)
+	// The server ends the transport with close_notify.
+	require.NoError(t, readErr)
+	require.Equal(t, []codes.Code{codes.CSM, codes.Abort}, gotCodes)
+	require.Equal(t, "message format error", string(payloads[1]))
+	require.False(t, handlerCalled.Load())
 }

@@ -2031,6 +2031,16 @@ func TestTCPOSCOREBadOptionProtectionFailureKeepsConnection(t *testing.T) {
 	}
 }
 
+// newConnWithAtomicStreams creates a connection whose streams are atomic or
+// not. AtomicStreams is global and read only when a connection is created, so
+// it is restored at once; that is safe only because no test of this package
+// runs in parallel.
+func newConnWithAtomicStreams(c net.Conn, atomicStreams bool) *coapNet.Conn {
+	previous := writecontext.SetAtomicStreams(atomicStreams)
+	defer writecontext.SetAtomicStreams(previous)
+	return coapNet.NewConn(c)
+}
+
 func TestAbortOnMalformedMessageReturnsWhenThePeerStopsReading(t *testing.T) {
 	const abortTimeout = 100 * time.Millisecond
 	for _, atomicStreams := range []bool{false, true} {
@@ -2040,11 +2050,7 @@ func TestAbortOnMalformedMessageReturnsWhenThePeerStopsReading(t *testing.T) {
 		t.Run(fmt.Sprintf("atomic=%v", atomicStreams), func(t *testing.T) {
 			local, peer := net.Pipe()
 			defer peer.Close()
-			// SetAtomicStreams is global; it is safe here only because no
-			// test of this package runs in parallel.
-			previous := writecontext.SetAtomicStreams(atomicStreams)
-			conn := coapNet.NewConn(local)
-			writecontext.SetAtomicStreams(previous)
+			conn := newConnWithAtomicStreams(local, atomicStreams)
 			reported := make(chan error, 8)
 			cfg := DefaultConfig
 			cfg.DisableTCPSignalMessageCSM = true
@@ -2245,4 +2251,36 @@ func TestHandlerResponseAfterAbortKeepsConnectionForDrain(t *testing.T) {
 	default:
 	}
 	require.Empty(t, reported)
+}
+
+func TestInvalidHeaderLeavesNoReadDeadlineOnAnOwnedSocket(t *testing.T) {
+	local, peer := net.Pipe()
+	defer local.Close()
+	defer peer.Close()
+	cfg := DefaultConfig
+	cfg.DisableTCPSignalMessageCSM = true
+	// The caller owns the socket.
+	cfg.CloseSocket = false
+	cc := NewConnWithOpts(coapNet.NewConn(local), &cfg)
+	cc.session.abortTimeout = 50 * time.Millisecond
+	done := make(chan error, 1)
+	go func() {
+		done <- cc.Run()
+	}()
+	// An invalid header whose code byte never comes.
+	_, err := peer.Write([]byte{0xff})
+	require.NoError(t, err)
+	select {
+	case runErr := <-done:
+		require.ErrorContains(t, runErr, "cannot decode header")
+	case <-time.After(3 * time.Second):
+		require.FailNow(t, "the wait for the code byte was not bounded")
+	}
+	// The owner can still read the socket without the deadline of the wait.
+	go func() {
+		_, _ = peer.Write([]byte{1})
+	}()
+	b := make([]byte, 1)
+	_, err = local.Read(b)
+	require.NoError(t, err)
 }

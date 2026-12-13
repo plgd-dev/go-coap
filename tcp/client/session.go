@@ -183,7 +183,10 @@ func seekBufferToNextMessage(buffer *bytes.Buffer, msgSize int) *bytes.Buffer {
 const (
 	// defaultAbortTimeout bounds each step of rejecting a malformed message:
 	// waiting for the code byte of an invalid header, writing the Abort, and
-	// draining the connection after it.
+	// draining the connection after it. On TLS, shutting down writing sends a
+	// close_notify alert, which crypto/tls bounds by a write deadline of its
+	// own of 5 seconds, so a peer that does not read can delay the close by
+	// that much more.
 	defaultAbortTimeout = time.Second
 	// abortDrainLimit bounds the bytes discarded after an Abort.
 	abortDrainLimit = 1 << 20
@@ -345,18 +348,22 @@ func (s *Session) abortMalformedMessage(err error) bool {
 	return false
 }
 
-// closeWriteAndDrain shuts down writing after a sent Abort and discards what
-// the peer still sends, bounded in time and bytes, until the peer closes.
-// Closing a TCP connection with unread data resets it, and a reset can discard
-// the Abort before the peer reads it. It applies only to a socket the session
-// closes and that can shut down writing, as TCP and TLS connections can.
+// closeWriteAndDrain ends the CoAP transport after a sent Abort (RFC 8323
+// section 5.6) by shutting down writing, when the connection supports it: a
+// TCP connection sends FIN, and a TLS connection sends a close_notify alert and
+// leaves the TCP connection open. Writing is shut down also on a socket that
+// the session does not close, because the caller owns the socket, but the
+// Abort ends the transport over it.
+//
+// On a socket that the session closes, it then discards what the peer still
+// sends, bounded in time and bytes, until the peer closes. Closing a TCP
+// connection with unread data resets it, and a reset can discard the Abort
+// before the peer reads it. A socket that the session does not close is left
+// to its owner without draining it.
 func (s *Session) closeWriteAndDrain() {
-	if !s.closeSocket {
-		return
-	}
 	nc := s.connection.NetConn()
 	closeWriter, ok := nc.(interface{ CloseWrite() error })
-	if !ok || closeWriter.CloseWrite() != nil {
+	if !ok || closeWriter.CloseWrite() != nil || !s.closeSocket {
 		return
 	}
 	if nc.SetReadDeadline(time.Now().Add(s.abortTimeoutOrDefault())) != nil {
@@ -566,7 +573,14 @@ func shrinkBufferIfNecessary(buffer *bytes.Buffer, maxCap uint16) *bytes.Buffer 
 
 // Run reads and process requests from a connection, until the connection is not closed.
 func (s *Session) Run(cc *Conn) (err error) {
+	// pending is an invalid header still waiting for its code byte.
+	var pending error
 	defer func() {
+		if pending != nil && !s.closeSocket {
+			// The wait for the code byte set a read deadline; the socket is
+			// left to its owner without it.
+			_ = s.connection.NetConn().SetReadDeadline(time.Time{})
+		}
 		err1 := s.Close()
 		if err == nil {
 			err = err1
@@ -578,8 +592,6 @@ func (s *Session) Run(cc *Conn) (err error) {
 	}
 	buffer := bytes.NewBuffer(make([]byte, 0, s.connectionCacheSize))
 	readBuf := make([]byte, s.connectionCacheSize)
-	// pending is an invalid header still waiting for its code byte.
-	var pending error
 	for {
 		err = s.processBuffer(buffer, cc)
 		if err != nil {
