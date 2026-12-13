@@ -21,8 +21,28 @@ const maxStoreSymlinkDepth = 40
 
 func validateStoreDirectoryPath(path string, allowedSymlinks []string) error {
 	w := storeSymlinkWalker{allowed: allowedSymlinks, validated: make(map[storeSymlinkID]int)}
-	_, err := w.walk(path, 0, false)
+	_, err := w.walk(path, storePathAlias{}, 0, false)
 	return err
+}
+
+// storePathAlias is another spelling of the paths below base: a path below
+// base is also spelled as the same path below spelling. The zero value spells
+// no path.
+type storePathAlias struct {
+	base     string
+	spelling string
+}
+
+// of returns the other spelling of path, if path is below base.
+func (a storePathAlias) of(path string) (string, bool) {
+	if a.base == "" {
+		return "", false
+	}
+	rel, err := filepath.Rel(a.base, path)
+	if err != nil || rel == "." || hasLeadingParentComponent(rel) {
+		return "", false
+	}
+	return filepath.Join(a.spelling, rel), true
 }
 
 // storeSymlinkID identifies an allowed symlink by its file identity and the
@@ -49,9 +69,11 @@ type storeSymlinkWalker struct {
 
 // walk checks every existing component of path: each must be a directory or
 // an allowed symlink, which is validated together with its own target.
-// Missing components end the walk, unless mustExist is set. It returns the
-// greatest height of the allowed symlinks that path passes through.
-func (w *storeSymlinkWalker) walk(path string, depth int, mustExist bool) (int, error) {
+// Missing components end the walk, unless mustExist is set. A symlink is
+// allowed if it is listed as spelled in path or as spelled by alias. walk
+// returns the greatest height of the allowed symlinks that path passes
+// through.
+func (w *storeSymlinkWalker) walk(path string, alias storePathAlias, depth int, mustExist bool) (int, error) {
 	absolute, err := filepath.Abs(filepath.Clean(path))
 	if err != nil {
 		return 0, fmt.Errorf("make OSCORE store directory absolute: %w", err)
@@ -73,10 +95,14 @@ func (w *storeSymlinkWalker) walk(path string, depth int, mustExist bool) (int, 
 			return 0, fmt.Errorf("lstat OSCORE store directory component %q: %w", current, err)
 		}
 		if info.Mode()&os.ModeSymlink != 0 {
-			if !isAllowedStoreSymlink(current, w.allowed) {
+			spelling, ok := alias.of(current)
+			if !ok {
+				spelling = current
+			}
+			if !isAllowedStoreSymlink(current, w.allowed) && !isAllowedStoreSymlink(spelling, w.allowed) {
 				return 0, fmt.Errorf("OSCORE store directory component %q is a symlink", current)
 			}
-			linkHeight, err := w.validateSymlink(current, info, depth)
+			linkHeight, err := w.validateSymlink(current, spelling, info, depth)
 			if err != nil {
 				return 0, err
 			}
@@ -123,10 +149,15 @@ func isAllowedUnixSystemSymlink(path string) bool {
 // the target never traverses a symlink that another user can repoint.
 //
 // The owner and the parent are checked every time the symlink is reached; its
-// target is walked only the first time. A symlink validated before is reused
+// target is walked only the first time, with the spelling it was reached by
+// then: the symlinks of the target are the same files whichever listed
+// spelling lets them through. A symlink validated before is reused
 // only if the chain it starts still fits within maxStoreSymlinkDepth at the
-// current depth. validateSymlink returns the height of the symlink.
-func (w *storeSymlinkWalker) validateSymlink(path string, info os.FileInfo, depth int) (int, error) {
+// current depth. spelling is the path of the symlink as the configuration
+// spells it, which differs from path when path was reached through the
+// relative target of another symlink. validateSymlink returns the height of
+// the symlink.
+func (w *storeSymlinkWalker) validateSymlink(path, spelling string, info os.FileInfo, depth int) (int, error) {
 	stat, ok := info.Sys().(*syscall.Stat_t)
 	if !ok {
 		return 0, fmt.Errorf("cannot determine owner of allowed OSCORE store symlink %q", path)
@@ -145,7 +176,7 @@ func (w *storeSymlinkWalker) validateSymlink(path string, info os.FileInfo, dept
 		}
 		return height, nil
 	}
-	below, err := w.validateHops(path, parent, depth)
+	below, err := w.validateHops(path, spelling, parent, depth)
 	if err != nil {
 		return 0, err
 	}
@@ -179,9 +210,14 @@ func deviceNumber[T ~int32 | ~uint32 | ~uint64](dev T) uint64 {
 // lexical walk would remove the component before it, while the kernel
 // resolves ".." against the target of that component if it is a symlink.
 //
+// The symlinks a relative target without leading ".." components passes
+// through are also matched as spelled below the directory of spelling, the
+// path the configuration uses for the symlink, so they may be listed as
+// reached through the symlinks that lead to parent.
+//
 // It returns the greatest height of the allowed symlinks the target passes
 // through.
-func (w *storeSymlinkWalker) validateHops(path, parent string, depth int) (int, error) {
+func (w *storeSymlinkWalker) validateHops(path, spelling, parent string, depth int) (int, error) {
 	if depth >= maxStoreSymlinkDepth {
 		return 0, fmt.Errorf("too many levels of allowed OSCORE store symlinks at %q", path)
 	}
@@ -192,10 +228,20 @@ func (w *storeSymlinkWalker) validateHops(path, parent string, depth int) (int, 
 	if hasInnerParentComponent(target) {
 		return 0, fmt.Errorf("allowed OSCORE store symlink %q has a target with a \"..\" component after another component", path)
 	}
+	var alias storePathAlias
 	if !filepath.IsAbs(target) {
+		if !hasLeadingParentComponent(filepath.Clean(target)) {
+			alias = storePathAlias{base: parent, spelling: filepath.Dir(spelling)}
+		}
 		target = filepath.Join(parent, target)
 	}
-	return w.walk(target, depth+1, true)
+	return w.walk(target, alias, depth+1, true)
+}
+
+// hasLeadingParentComponent reports whether the cleaned relative path starts
+// with a ".." component.
+func hasLeadingParentComponent(path string) bool {
+	return path == ".." || strings.HasPrefix(path, ".."+string(filepath.Separator))
 }
 
 // hasInnerParentComponent reports whether target has a ".." component that

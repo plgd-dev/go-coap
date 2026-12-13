@@ -126,7 +126,10 @@ func WithSingleProcessOnly() HighWaterFileStoreOption {
 // that its target passes through must be allowed as well. A relative target
 // is resolved against the resolved directory that contains the symlink, so it
 // may start with ".." components, but a target with a ".." component after
-// any other component is rejected. An absolute target is walked as written:
+// any other component is rejected. A symlink reached through a relative
+// target may be listed as spelled below that resolved directory or, unless
+// the target starts with "..", below the directory that contains the symlink
+// as the configuration spells it. An absolute target is walked as written:
 // if it passes through a system symlink, such as /home on ostree-based
 // systems, that symlink must be allowed too.
 func WithAllowedSymlinks(paths ...string) HighWaterFileStoreOption {

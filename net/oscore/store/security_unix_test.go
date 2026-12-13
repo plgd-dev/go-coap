@@ -370,6 +370,68 @@ func TestNewHighWaterFileStoreAllowsAllowedSymlinkWithRelativeTarget(t *testing.
 	}
 }
 
+// TestNewHighWaterFileStoreAllowsRelativeTargetSpelledThroughSymlink reaches
+// shared through the relative target of inner, which sits behind the symlink
+// hop. shared may be allowed as spelled through hop, like the store path, or
+// as spelled in the resolved directory that contains it.
+func TestNewHighWaterFileStoreAllowsRelativeTargetSpelledThroughSymlink(t *testing.T) {
+	tests := []struct {
+		name   string
+		shared string
+	}{
+		{name: "through symlink", shared: filepath.Join("hop", "shared")},
+		{name: "resolved", shared: filepath.Join("dir", "shared")},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			root := resolvedPath(t, privateTempDir(t))
+			for _, dir := range []string{"dir", "target"} {
+				if err := os.Mkdir(filepath.Join(root, dir), 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			hop := filepath.Join(root, "hop")
+			if err := os.Symlink(filepath.Join(root, "dir"), hop); err != nil {
+				t.Skipf("directory symlinks are unavailable: %v", err)
+			}
+			if err := os.Symlink("shared", filepath.Join(root, "dir", "inner")); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(filepath.Join(root, "target"), filepath.Join(root, "dir", "shared")); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := NewHighWaterFileStore(
+				filepath.Join(hop, "inner", "nested"), "relative-target-spelled-through-symlink",
+				WithAllowedSymlinks(hop, filepath.Join(hop, "inner"), filepath.Join(root, tt.shared)),
+			); err != nil {
+				t.Fatalf("NewHighWaterFileStore rejected an allowed symlink: %v", err)
+			}
+			if _, err := os.Stat(filepath.Join(root, "target", "nested")); err != nil {
+				t.Fatalf("store directory was not created in the symlink target: %v", err)
+			}
+		})
+	}
+}
+
+func TestNewHighWaterFileStoreRejectsRelativeTargetThroughUnlistedSymlink(t *testing.T) {
+	root := resolvedPath(t, privateTempDir(t))
+	if err := os.Mkdir(filepath.Join(root, "target"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	hop := makeRelativeSymlink(t, root, "dir", "hop", "dir")
+	if err := os.Symlink("shared", filepath.Join(hop, "inner")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(root, "target"), filepath.Join(hop, "shared")); err != nil {
+		t.Fatal(err)
+	}
+	_, err := NewHighWaterFileStore(
+		filepath.Join(hop, "inner", "nested"), "relative-target-through-unlisted-symlink",
+		WithAllowedSymlinks(hop, filepath.Join(hop, "inner"), filepath.Join(hop, "other")),
+	)
+	requireErrorContains(t, err, filepath.Join(root, "dir", "shared"), "is a symlink")
+}
+
 func TestNewHighWaterFileStoreRejectsAllowedSymlinkWithInnerParentTarget(t *testing.T) {
 	root := privateTempDir(t)
 	if err := os.Mkdir(filepath.Join(root, "other"), 0o700); err != nil {
@@ -466,7 +528,7 @@ func TestValidateStoreDirectoryPathRejectsMemoizedSymlinkReusedTooDeep(t *testin
 		w := &storeSymlinkWalker{allowed: links, validated: make(map[storeSymlinkID]int)}
 		// Memoize links[middle], which starts a chain of
 		// maxStoreSymlinkDepth+1-middle allowed symlinks.
-		if _, err := w.walk(links[middle], 0, true); err != nil {
+		if _, err := w.walk(links[middle], storePathAlias{}, 0, true); err != nil {
 			t.Fatalf("walk rejected %d allowed symlinks: %v", maxStoreSymlinkDepth+1-middle, err)
 		}
 		return w
@@ -474,10 +536,10 @@ func TestValidateStoreDirectoryPathRejectsMemoizedSymlinkReusedTooDeep(t *testin
 	// The chain from links[1] through the memoized links[middle] has
 	// maxStoreSymlinkDepth allowed symlinks; the chain from links[0] has one
 	// too many.
-	if _, err := newWalker(t).walk(links[1], 0, true); err != nil {
+	if _, err := newWalker(t).walk(links[1], storePathAlias{}, 0, true); err != nil {
 		t.Fatalf("walk rejected %d allowed symlinks through a memoized symlink: %v", maxStoreSymlinkDepth, err)
 	}
-	_, err := newWalker(t).walk(links[0], 0, true)
+	_, err := newWalker(t).walk(links[0], storePathAlias{}, 0, true)
 	requireErrorContains(t, err, "too many levels of allowed OSCORE store symlinks", links[middle])
 }
 
@@ -513,7 +575,7 @@ func TestValidateStoreDirectoryPathValidatesSymlinkReachedThroughTwoSymlinksOnce
 	viaSecond := filepath.Join(second, "shared")
 	allowed := []string{first, second, viaFirst, viaSecond}
 	w := &storeSymlinkWalker{allowed: allowed, validated: make(map[storeSymlinkID]int)}
-	if _, err := w.walk(viaFirst, 0, true); err != nil {
+	if _, err := w.walk(viaFirst, storePathAlias{}, 0, true); err != nil {
 		t.Fatal(err)
 	}
 	// A target that is no longer trusted shows whether the target of shared
@@ -521,7 +583,7 @@ func TestValidateStoreDirectoryPathValidatesSymlinkReachedThroughTwoSymlinksOnce
 	if err := os.Chmod(target, 0o777); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := w.walk(viaSecond, 0, true); err != nil {
+	if _, err := w.walk(viaSecond, storePathAlias{}, 0, true); err != nil {
 		t.Fatalf("walk validated the shared symlink again: %v", err)
 	}
 	sharedEntries := 0
