@@ -96,9 +96,10 @@ func TestBlock2ResponsesOfCollidingTokensAreNotMerged(t *testing.T) {
 	partB := []byte("BBBB")
 	handle(tokenA, 0, true, partA)
 	handle(tokenB, 1, false, partB)
-	for _, body := range bodies {
-		require.NotEqual(t, append(append([]byte{}, partA...), partB...), body,
-			"a block with another token must not complete the body of the first")
-		require.False(t, bytes.HasPrefix(body, partA), "the body of token A must not be handed over for token B")
-	}
+	require.Empty(t, bodies, "a block with another token must not complete the body of the first")
+
+	// The transfer of token A is still there and completes with its own block.
+	lastA := []byte("aaaa")
+	handle(tokenA, 1, false, lastA)
+	require.Equal(t, [][]byte{append(append([]byte{}, partA...), lastA...)}, bodies)
 }
