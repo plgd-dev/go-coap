@@ -370,11 +370,12 @@ type sendingMessage struct {
 	// may be empty (RFC 7252 section 5.3.1).
 	observation      bool
 	observationToken string
-	// continuationOf is the token of the observation whose notification this
-	// request entry fetches the rest of (RFC 7959 section 2.6). Responses to it
-	// answer the continuation, never start a notification, and the completed
-	// representation is delivered under that token.
-	continuationOf message.Token
+	// continuationOf is set when this request entry fetches the rest of a
+	// notification (RFC 7959 section 2.6). Responses to it answer the
+	// continuation and never start a notification; the completed
+	// representation is delivered as that notification. It does not change
+	// once the entry is stored.
+	continuationOf *observeContinuation
 	// generation is the generation of the FETCH Observe registration whose
 	// response this transfer sends. A transfer of an older registration never
 	// replaces it.
@@ -4707,9 +4708,34 @@ func isFetchObservationResponse(sending *sendingMessage) bool {
 	return sending.observation
 }
 
+// observeContinuation identifies the notification that a continuation request
+// fetches the rest of: the token of its observation and the Observe value of
+// its first block.
+type observeContinuation struct {
+	token   message.Token
+	observe uint32
+}
+
+// deliverAsNotification gives msg, the representation fetched by the
+// continuation of a notification, the token of its observation and the Observe
+// value of the notification's first block (RFC 7959 section 2.6). The
+// responses to the continuation need not carry Observe, and without it the
+// observation would take msg for the response that ends it (RFC 7641 section
+// 3.2).
+func deliverAsNotification(msg *pool.Message, block receivedBlock) {
+	if block.blockType != message.Block2 || block.continuation == nil {
+		return
+	}
+	msg.SetToken(block.continuation.token)
+	msg.SetObserve(block.continuation.observe)
+}
+
 // isObserveRegistration reports whether req registers an observation
 // (RFC 7641 section 3.1).
 func isObserveRegistration(req *pool.Message) bool {
+	if req == nil {
+		return false
+	}
 	obs, err := req.Observe()
 	return err == nil && obs == 0
 }
@@ -5032,8 +5058,8 @@ func (b *BlockWise[C]) getSentRequest(exchangeKey blockwiseKey, token message.To
 // The peer check intentionally rejects a response whose observed source differs
 // from the request destination, which can happen when a proxy changes the return
 // path or source address. When the request fetches the rest of a notification,
-// the token of its observation is returned too.
-func (b *BlockWise[C]) getSentRequestWithEndpointStatus(exchangeKey blockwiseKey, token message.Token, remoteAddr net.Addr) (*pool.Message, bool, message.Token) {
+// that notification is returned too.
+func (b *BlockWise[C]) getSentRequestWithEndpointStatus(exchangeKey blockwiseKey, token message.Token, remoteAddr net.Addr) (*pool.Message, bool, *observeContinuation) {
 	value := b.sendingMessagesCache.Load(exchangeKey)
 	if value == nil {
 		msg, mismatch := b.getSentRequestFromOutsideOrEmpty(token)
@@ -5049,9 +5075,9 @@ func (b *BlockWise[C]) getSentRequestWithEndpointStatus(exchangeKey blockwiseKey
 			return nil, true, nil
 		}
 		msg := b.cloneMessage(sending.Message)
-		continuationOf := sending.continuationOf
+		continuation := sending.continuationOf
 		sending.mutex.Unlock()
-		return msg, false, continuationOf
+		return msg, false, continuation
 	}
 	sending.mutex.Unlock()
 	msg, mismatch := b.getSentRequestFromOutsideOrEmpty(token)
@@ -5075,7 +5101,7 @@ func (b *BlockWise[C]) getSentRequestFromOutsideOrEmpty(token message.Token) (*p
 	return globalRequest, false
 }
 
-func (b *BlockWise[C]) handleObserveResponse(sentRequest *pool.Message, remoteAddr net.Addr) (message.Token, time.Time, error) {
+func (b *BlockWise[C]) handleObserveResponse(sentRequest *pool.Message, observe uint32, remoteAddr net.Addr) (message.Token, time.Time, error) {
 	// https://tools.ietf.org/html/rfc7959#section-2.6 - performs GET with new token.
 	if sentRequest == nil {
 		return nil, time.Time{}, errors.New("observation is not registered")
@@ -5092,8 +5118,10 @@ func (b *BlockWise[C]) handleObserveResponse(sentRequest *pool.Message, remoteAd
 	// A Do waiting for the first notification still learns of its rejection
 	// under the new token.
 	sending.fail = responseFailureCallback(bwSentRequest.Context())
-	// Non-nil also for an empty observation token.
-	sending.continuationOf = append(message.Token{}, sentRequest.Token()...)
+	sending.continuationOf = &observeContinuation{
+		token:   append(message.Token{}, sentRequest.Token()...),
+		observe: observe,
+	}
 	if remoteAddr != nil {
 		sending.peerEndpoint = remoteAddr.String()
 	}
@@ -5393,10 +5421,9 @@ type receivedBlock struct {
 	// which it gets, may complete it; see receivedBlockOptions.
 	beforeComplete func(r *pool.Message) bool
 
-	// observationToken, when set, is the token of the observation whose
-	// notification this Block2 transfer fetches the rest of; the completed
-	// representation is delivered under it.
-	observationToken message.Token
+	// continuation, when set, is the notification whose rest this Block2
+	// transfer fetches; the completed representation is delivered as it.
+	continuation *observeContinuation
 }
 
 // transferKeys identify a received transfer: exchange is the cache key, matching
@@ -5517,11 +5544,11 @@ func rawOSCOREOptions(options message.Options) string {
 func (b *BlockWise[C]) processReceivedBlock(w *responsewriter.ResponseWriter[C], r *pool.Message, next func(w *responsewriter.ResponseWriter[C], r *pool.Message), block receivedBlock) (bool, error) {
 	var sentRequest *pool.Message
 	var endpointMismatch bool
-	var continuationOf message.Token
+	var continuation *observeContinuation
 	if block.blockType != message.Block1 {
 		// Block1 blocks come in a request of the peer, never in a response to
 		// a request of ours, even one that happens to use the same token.
-		sentRequest, endpointMismatch, continuationOf = b.getSentRequestWithEndpointStatus(block.exchangeKey, block.token, block.remoteAddr)
+		sentRequest, endpointMismatch, continuation = b.getSentRequestWithEndpointStatus(block.exchangeKey, block.token, block.remoteAddr)
 	}
 	if sentRequest != nil && deregistration.IsLateNotification(sentRequest, r) {
 		// Not a block of the response to the deregistration.
@@ -5542,12 +5569,16 @@ func (b *BlockWise[C]) processReceivedBlock(w *responsewriter.ResponseWriter[C],
 		}
 		return false, errNoPairedRequest
 	}
-	notification, drop := b.classifyObserveBlock(r, &block, sentRequest, continuationOf)
+	notification, drop := b.classifyObserveBlock(r, &block, sentRequest, continuation)
 	if drop {
 		return matchedRequest, nil
 	}
-	if notification {
-		token, deadline, err := b.handleObserveResponse(sentRequest, block.remoteAddr)
+	// A notification in one block has no rest to fetch, so it needs no
+	// continuation.
+	startsTransfer := notification && block.more
+	if startsTransfer {
+		observe, _ := r.Observe()
+		token, deadline, err := b.handleObserveResponse(sentRequest, observe, block.remoteAddr)
 		if err != nil {
 			return matchedRequest, fmt.Errorf("cannot process message: %w", err)
 		}
@@ -5555,19 +5586,19 @@ func (b *BlockWise[C]) processReceivedBlock(w *responsewriter.ResponseWriter[C],
 		block.exchangeKey = tokenExchangeKey(token)
 	}
 
-	return matchedRequest, b.processReceivedBlockRetryingEndedTransfer(w, r, next, block, sentRequest, validUntil, notification)
+	return matchedRequest, b.processReceivedBlockRetryingEndedTransfer(w, r, next, block, sentRequest, validUntil, startsTransfer)
 }
 
 // classifyObserveBlock reports whether the Block2 response r starts a
 // notification, and whether it is to be dropped. Which request r answers
 // decides it.
-func (b *BlockWise[C]) classifyObserveBlock(r *pool.Message, block *receivedBlock, sentRequest *pool.Message, continuationOf message.Token) (notification, drop bool) {
-	if continuationOf != nil {
+func (b *BlockWise[C]) classifyObserveBlock(r *pool.Message, block *receivedBlock, sentRequest *pool.Message, continuation *observeContinuation) (notification, drop bool) {
+	if continuation != nil {
 		// RFC 7959 §2.6: a response to a request that fetches the rest of a
 		// notification answers that request, even when the server repeats
 		// Observe in it or restarts the transfer at block 0. It is never a
 		// notification, and the representation goes to the observation.
-		block.observationToken = continuationOf
+		block.continuation = continuation
 		return false, false
 	}
 	if block.blockType != message.Block2 || !isObserveResponse(r) {
@@ -5723,6 +5754,12 @@ func (b *BlockWise[C]) handleUncachedReceivedBlock(
 			// A body sent in one block has no other blocks to tie together
 			// (RFC 9175 section 3.2): the handler does not see Request-Tag.
 			r.Remove(message.RequestTag)
+		}
+		if block.continuation != nil {
+			// A continuation answered in one block, as when it was restarted
+			// and the representation now fits one, ends with it.
+			deliverAsNotification(r, block)
+			b.deleteSendingMessage(receivedMessageSendingKey(block.exchangeKey, block.sendingKey))
 		}
 		next(w, r)
 		return true, nil
@@ -6173,11 +6210,7 @@ func (b *BlockWise[C]) appendReceivedBlock(w *responsewriter.ResponseWriter[C], 
 		cachedReceivedMessage.SetMessageID(r.MessageID())
 		cachedReceivedMessage.SetSequence(r.Sequence())
 	}
-	if block.blockType == message.Block2 && block.observationToken != nil {
-		// A notification whose blocks were fetched with another token is
-		// delivered under the token of its observation (RFC 7959 §2.6).
-		cachedReceivedMessage.SetToken(block.observationToken)
-	}
+	deliverAsNotification(cachedReceivedMessage, block)
 	if !bytes.Equal(cachedReceivedMessage.Token(), block.token) {
 		b.deleteSendingMessage(receivedMessageSendingKey(block.exchangeKey, block.sendingKey))
 	}

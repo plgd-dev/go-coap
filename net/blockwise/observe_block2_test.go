@@ -3,6 +3,8 @@ package blockwise
 import (
 	"bytes"
 	"context"
+	"fmt"
+	"io"
 	"net"
 	"testing"
 	"time"
@@ -24,6 +26,9 @@ type observeBlock2Client struct {
 	remote       net.Addr
 	body         []byte
 	delivered    []*pool.Message
+	// handled is what the last receive reported: a confirmable response
+	// that is handled is acknowledged, otherwise it is reset.
+	handled bool
 }
 
 func newObserveBlock2Client(t *testing.T, code codes.Code, token message.Token, body []byte) *observeBlock2Client {
@@ -54,29 +59,67 @@ func newObserveBlock2Client(t *testing.T, code codes.Code, token message.Token, 
 
 // block returns block num of body in SZX16 blocks with the given token and Observe value.
 func (c *observeBlock2Client) block(token message.Token, num int64, observe uint32) *pool.Message {
+	resp := c.blockWithoutObserve(token, num)
+	resp.SetObserve(observe)
+	return resp
+}
+
+// blockWithoutObserve returns block num of body, as a server sends it in reply
+// to a continuation (RFC 7959 section 2.6).
+func (c *observeBlock2Client) blockWithoutObserve(token message.Token, num int64) *pool.Message {
+	return blockOf(c.t, c.body, token, num)
+}
+
+func blockOf(t *testing.T, body []byte, token message.Token, num int64) *pool.Message {
 	start := num * SZX16.Size()
-	end := min(start+SZX16.Size(), int64(len(c.body)))
-	block, err := EncodeBlockOption(SZX16, num, end < int64(len(c.body)))
-	require.NoError(c.t, err)
+	end := min(start+SZX16.Size(), int64(len(body)))
+	block, err := EncodeBlockOption(SZX16, num, end < int64(len(body)))
+	require.NoError(t, err)
 	resp := pool.NewMessage(context.Background())
 	resp.SetCode(codes.Content)
 	resp.SetToken(token)
 	resp.SetContentFormat(message.AppOctets)
 	resp.SetOptionUint32(message.Block2, block)
-	resp.SetObserve(observe)
-	resp.SetBody(bytes.NewReader(c.body[start:end]))
+	resp.SetBody(bytes.NewReader(body[start:end]))
 	return resp
+}
+
+func (c *observeBlock2Client) acquired() int {
+	n := 0
+	c.bw.cc.acquired.Range(func(any, any) bool {
+		n++
+		return true
+	})
+	return n
+}
+
+// requireDelivered checks that the i-th delivered message is the notification
+// of the observation with the given Observe value and body.
+func (c *observeBlock2Client) requireDelivered(i int, observe uint32, body []byte) {
+	c.t.Helper()
+	require.Greater(c.t, len(c.delivered), i)
+	msg := c.delivered[i]
+	require.Equal(c.t, c.registration.Token(), msg.Token())
+	got, err := msg.Observe()
+	require.NoError(c.t, err, "a notification must keep Observe, or it ends the observation")
+	require.Equal(c.t, observe, got)
+	_, err = msg.Body().Seek(0, io.SeekStart)
+	require.NoError(c.t, err)
+	data, err := msg.ReadBody()
+	require.NoError(c.t, err)
+	require.Equal(c.t, body, data)
 }
 
 // receive hands resp to the client and returns the request it sends in reply,
 // or nil.
 func (c *observeBlock2Client) receive(resp *pool.Message) *pool.Message {
 	w := responsewriter.New(c.bw.cc.AcquireMessage(context.Background()), c.bw.cc)
-	c.bw.Handle(w, resp, SZX16, 1024, c.remote, func(_ *responsewriter.ResponseWriter[*testClient], r *pool.Message) {
+	c.handled = c.bw.HandleWithResult(w, resp, SZX16, 1024, c.remote, func(_ *responsewriter.ResponseWriter[*testClient], r *pool.Message) {
 		c.delivered = append(c.delivered, r)
 	})
 	req := w.Message()
 	if req.Code() != codes.GET && req.Code() != codes.FETCH {
+		c.bw.cc.ReleaseMessage(req)
 		return nil
 	}
 	return req
@@ -100,8 +143,11 @@ func TestObserveBlock2LaterBlockOnObservationTokenIsDropped(t *testing.T) {
 			token := message.Token{0x42}
 			c := newObserveBlock2Client(t, code, token, bytes.Repeat([]byte("0123456789abcdef"), 4))
 			for _, num := range []int64{1, 3} {
+				acquired := c.acquired()
 				req := c.receive(c.block(token, num, 5))
 				require.Nil(t, req, "no request may be sent for a later block on the observation token")
+				require.True(t, c.handled, "a confirmable block must be acknowledged, not reset")
+				require.Equal(t, acquired, c.acquired(), "a dropped block must not leak pooled messages")
 			}
 			require.Empty(t, c.delivered)
 
@@ -198,4 +244,99 @@ func TestObserveBlock2TransferWithoutObservationContinues(t *testing.T) {
 	body, err := c.delivered[0].ReadBody()
 	require.NoError(t, err)
 	require.Equal(t, c.body, body)
+}
+
+// A conforming server omits Observe in the replies to the continuation (RFC
+// 7959 section 2.6). The notification keeps the Observe value of its first
+// block also when the continuation was restarted, so the observation does not
+// take it for the response that ends it (RFC 7641 section 3.2).
+func TestObserveBlock2ContinuationRepliesWithoutObserve(t *testing.T) {
+	token := message.Token{0x42}
+	body := bytes.Repeat([]byte("0123456789abcdef"), 3)
+
+	t.Run("in order", func(t *testing.T) {
+		c := newObserveBlock2Client(t, codes.GET, token, body)
+		req := c.receive(c.block(token, 0, 7))
+		for req != nil {
+			req = c.receive(c.blockWithoutObserve(req.Token(), requestedBlock(t, req)))
+		}
+		require.Len(t, c.delivered, 1)
+		c.requireDelivered(0, 7, body)
+		require.Zero(t, c.bw.sendingMessagesCache.Length())
+	})
+
+	// The lost transfer is restarted by the next block: block 1 does not end
+	// the representation (M=1) and opens the transfer again, block 2 ends it
+	// (M=0) and makes the client ask for block 0 again.
+	for _, lostAt := range []int64{1, 2} {
+		t.Run(fmt.Sprintf("restarted by block %d", lostAt), func(t *testing.T) {
+			c := newObserveBlock2Client(t, codes.FETCH, token, body)
+			req := c.receive(c.block(token, 0, 7))
+			continuation := req.Token()
+			if lostAt == 2 {
+				req = c.receive(c.blockWithoutObserve(continuation, 1))
+				require.Equal(t, int64(2), requestedBlock(t, req))
+			}
+			_, loaded := c.bw.receivingMessagesCache.LoadAndDelete(tokenExchangeKey(continuation))
+			require.True(t, loaded)
+			req = c.receive(c.blockWithoutObserve(continuation, lostAt))
+			for req != nil {
+				require.Equal(t, continuation, req.Token())
+				req = c.receive(c.blockWithoutObserve(req.Token(), requestedBlock(t, req)))
+			}
+			require.Len(t, c.delivered, 1)
+			c.requireDelivered(0, 7, body)
+			require.Zero(t, c.bw.sendingMessagesCache.Length())
+		})
+	}
+}
+
+// A restarted continuation that the server answers in one block, as when the
+// representation shrank, is delivered as the notification and ends.
+func TestObserveBlock2RestartedContinuationAnsweredInOneBlock(t *testing.T) {
+	token := message.Token{0x42}
+	c := newObserveBlock2Client(t, codes.GET, token, bytes.Repeat([]byte("0123456789abcdef"), 2))
+	req := c.receive(c.block(token, 0, 7))
+	continuation := req.Token()
+	_, loaded := c.bw.receivingMessagesCache.LoadAndDelete(tokenExchangeKey(continuation))
+	require.True(t, loaded)
+	req = c.receive(c.blockWithoutObserve(continuation, 1))
+	require.Equal(t, int64(0), requestedBlock(t, req))
+
+	short := []byte("short")
+	require.Nil(t, c.receive(blockOf(t, short, continuation, 0)))
+	require.Len(t, c.delivered, 1)
+	c.requireDelivered(0, 7, short)
+	require.Zero(t, c.bw.sendingMessagesCache.Length(), "the continuation ends with its reply")
+}
+
+// A notification in one block has no rest to fetch: it gets no continuation.
+func TestObserveBlock2SingleBlockNotificationHasNoContinuation(t *testing.T) {
+	token := message.Token{0x42}
+	short := []byte("short")
+	c := newObserveBlock2Client(t, codes.GET, token, short)
+	resp := blockOf(t, short, token, 0)
+	resp.SetObserve(7)
+	require.Nil(t, c.receive(resp))
+	require.Len(t, c.delivered, 1)
+	c.requireDelivered(0, 7, short)
+	require.Zero(t, c.bw.sendingMessagesCache.Length())
+}
+
+// A new notification while the rest of an earlier one is fetched gets its own
+// continuation; each is delivered as its notification, and the observation
+// orders them by their Observe values (RFC 7641 section 3.4).
+func TestObserveBlock2NewNotificationDuringContinuation(t *testing.T) {
+	token := message.Token{0x42}
+	body := bytes.Repeat([]byte("0123456789abcdef"), 2)
+	c := newObserveBlock2Client(t, codes.GET, token, body)
+	first := c.receive(c.block(token, 0, 7))
+	second := c.receive(c.block(token, 0, 8))
+	require.NotEqual(t, first.Token(), second.Token())
+	require.Nil(t, c.receive(c.blockWithoutObserve(second.Token(), requestedBlock(t, second))))
+	require.Nil(t, c.receive(c.blockWithoutObserve(first.Token(), requestedBlock(t, first))))
+	require.Len(t, c.delivered, 2)
+	c.requireDelivered(0, 8, body)
+	c.requireDelivered(1, 7, body)
+	require.Zero(t, c.bw.sendingMessagesCache.Length())
 }
