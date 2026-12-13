@@ -4,6 +4,7 @@ import (
 	"context"
 	"testing"
 
+	"github.com/plgd-dev/go-coap/v3/internal/testutil"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
@@ -26,7 +27,7 @@ func discoveryTokenPeer() message.Token {
 // 5.3.2, section 8.2): a response carrying a distinct token that shares the
 // hash of the discovery token must not reach the discovery.
 func TestDiscoveryResponseWithTokenSharingHashIsNotDelivered(t *testing.T) {
-	require.Equal(t, discoveryToken().Hash(), discoveryTokenPeer().Hash(), "the tokens must share a hash")
+	require.Equal(t, testutil.TokenHash(discoveryToken()), testutil.TokenHash(discoveryTokenPeer()), "the tokens must share a hash")
 	s := New()
 	defer s.Stop()
 
@@ -55,7 +56,7 @@ func TestDiscoveryResponseWithTokenSharingHashIsNotDelivered(t *testing.T) {
 // A response whose token only shares the hash of a discovery token creates no
 // connection: admission matches the token bytes as well.
 func TestDatagramAdmissionIgnoresTokenSharingHash(t *testing.T) {
-	require.Equal(t, discoveryToken().Hash(), discoveryTokenPeer().Hash(), "the tokens must share a hash")
+	require.Equal(t, testutil.TokenHash(discoveryToken()), testutil.TokenHash(discoveryTokenPeer()), "the tokens must share a hash")
 	s := New()
 	t.Cleanup(s.Stop)
 	s.multicastHandler.Store(string(discoveryToken()), &multicastResponseHandler{receiverFunc: func(*client.Conn, *pool.Message) {}})
@@ -75,7 +76,7 @@ func TestDatagramAdmissionIgnoresTokenSharingHash(t *testing.T) {
 // token bytes: a token that only shares the hash of the discovery token finds
 // no request.
 func TestMulticastRequestLookupIgnoresTokenSharingHash(t *testing.T) {
-	require.Equal(t, discoveryToken().Hash(), discoveryTokenPeer().Hash(), "the tokens must share a hash")
+	require.Equal(t, testutil.TokenHash(discoveryToken()), testutil.TokenHash(discoveryTokenPeer()), "the tokens must share a hash")
 	s := New()
 	t.Cleanup(s.Stop)
 	req := pool.NewMessage(context.Background())

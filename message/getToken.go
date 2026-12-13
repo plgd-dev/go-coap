@@ -12,6 +12,11 @@ func (t Token) String() string {
 	return hex.EncodeToString(t)
 }
 
+// Hash returns the CRC-64 (ISO) checksum of the token.
+//
+// Deprecated: distinct tokens can share a hash, so the hash must not identify
+// a token or an exchange. Key by the token bytes instead, e.g. string(token).
+// Hash will be removed in the next major version.
 func (t Token) Hash() uint64 {
 	return crc64.Checksum(t, crc64.MakeTable(crc64.ISO))
 }

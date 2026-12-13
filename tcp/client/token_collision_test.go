@@ -4,6 +4,7 @@ import (
 	"context"
 	"testing"
 
+	"github.com/plgd-dev/go-coap/v3/internal/testutil"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
@@ -18,7 +19,7 @@ import (
 func TestPongWithTokenSharingHashKeepsRequestHandler(t *testing.T) {
 	requestToken := message.Token{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07}
 	pingToken := message.Token{0x42, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0xf7}
-	require.Equal(t, requestToken.Hash(), pingToken.Hash(), "the tokens must share a hash")
+	require.Equal(t, testutil.TokenHash(requestToken), testutil.TokenHash(pingToken), "the tokens must share a hash")
 
 	cfg := DefaultConfig
 	cc := NewConnWithOpts(coapNet.NewConn(&tcpClientWriteRecorder{}), &cfg)

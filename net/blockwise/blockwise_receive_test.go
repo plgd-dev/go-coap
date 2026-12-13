@@ -11,6 +11,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/plgd-dev/go-coap/v3/internal/testutil"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
@@ -1727,7 +1728,7 @@ func TestGetRequestMatchingKey(t *testing.T) {
 func TestGetMessageExchangeKeyAvoidsTokenHashCollisions(t *testing.T) {
 	tokenA := message.Token{0x01}
 	tokenB := message.Token{0x42, 0x2f, 0xf4, 0x42, 0x2f, 0xf4, 0x42, 0xf1}
-	require.Equal(t, tokenA.Hash(), tokenB.Hash(), "the tokens collide under the legacy CRC64 hash")
+	require.Equal(t, testutil.TokenHash(tokenA), testutil.TokenHash(tokenB), "the tokens collide under the legacy CRC64 hash")
 
 	cc := newTestClient()
 	remote := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5683}
@@ -1765,7 +1766,7 @@ func TestGetMessageExchangeKeyAvoidsTokenHashCollisions(t *testing.T) {
 func TestBlockWiseBlock2DoesNotServeResponseOfCollidingToken(t *testing.T) {
 	tokenA := message.Token{0x01}
 	tokenB := message.Token{0x42, 0x2f, 0xf4, 0x42, 0x2f, 0xf4, 0x42, 0xf1}
-	require.Equal(t, tokenA.Hash(), tokenB.Hash())
+	require.Equal(t, testutil.TokenHash(tokenA), testutil.TokenHash(tokenB))
 
 	r := newBlock1Receiver(t, time.Minute)
 	secret := bytes.Repeat([]byte("S"), 3*testBlock1Size)

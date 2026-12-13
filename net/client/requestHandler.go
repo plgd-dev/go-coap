@@ -18,7 +18,8 @@ import (
 //
 // Deprecated: distinct tokens can share a Token.Hash, so a response could
 // reach the handler of another token. Use RegisterResponseHandler, which keys
-// handlers by the token bytes.
+// handlers by the token bytes. RegisterRequestHandler will be removed in the
+// next major version.
 func RegisterRequestHandler[C responsewriter.Client](
 	token message.Token,
 	tokenHandlers *coapSync.Map[uint64, func(*responsewriter.ResponseWriter[C], *pool.Message)],
