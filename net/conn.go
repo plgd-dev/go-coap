@@ -47,6 +47,9 @@ type Conn struct {
 	// stream: a TLS record, or any stream on Windows; see
 	// writecontext.AtomicStreams.
 	atomicStream bool
+	// writeShut is set by a final write before it releases writeGate, so no
+	// write follows it.
+	writeShut atomic.Bool
 }
 
 // NewConn creates a connection over net.Conn. Pion DTLS connections retain
@@ -216,29 +219,69 @@ func (c *Conn) runHandshake(ctx context.Context, done chan struct{}) {
 // closes the connection; DTLS client connections created with
 // NewDTLSClientConn remain open on cancellation or timeout.
 func (c *Conn) WriteWithContext(ctx context.Context, data []byte) error {
+	return c.writeWithContext(ctx, data, false)
+}
+
+// WriteFinalWithContext writes data like WriteWithContext and then shuts down
+// writing: a later write is not sent and returns a requestnotsent.Error that
+// wraps ErrWriteShutdown. Writing is shut down while the write gate is still
+// held, so no other write can follow data. It is shut down also when data
+// could not be written: when ctx ends while waiting for the gate, it is shut
+// down without the gate, so a write holding the gate completes and none
+// starts after it. The connection itself stays open, so it can still be read.
+func (c *Conn) WriteFinalWithContext(ctx context.Context, data []byte) error {
+	return c.writeWithContext(ctx, data, true)
+}
+
+func (c *Conn) writeWithContext(ctx context.Context, data []byte, final bool) error {
 	if c.closed.Load() {
 		return ErrConnectionIsClosed
 	}
+	if c.writeShut.Load() {
+		return &requestnotsent.Error{Err: ErrWriteShutdown}
+	}
 	if c.dtlsClient {
 		if err := writecontext.Error(ctx); err != nil {
+			if final {
+				c.writeShut.Store(true)
+			}
 			return &requestnotsent.Error{Err: err}
 		}
 	}
 	if err := c.handshake(ctx); err != nil {
 		// No data is written before the handshake completes.
+		if final {
+			c.writeShut.Store(true)
+		}
 		return &requestnotsent.Error{Err: err}
 	}
 	select {
 	case c.writeGate <- struct{}{}:
-		defer func() { <-c.writeGate }()
+		defer func() {
+			if final {
+				c.writeShut.Store(true)
+			}
+			<-c.writeGate
+		}()
 	case <-ctx.Done():
+		if final {
+			c.writeShut.Store(true)
+		}
 		return &requestnotsent.Error{Err: writecontext.Error(ctx)}
 	}
+	return c.writeGated(ctx, data)
+}
+
+// writeGated writes data while holding the write gate.
+func (c *Conn) writeGated(ctx context.Context, data []byte) error {
 	if err := writecontext.Error(ctx); err != nil {
 		return &requestnotsent.Error{Err: err}
 	}
 	if c.closed.Load() {
 		return ErrConnectionIsClosed
+	}
+	if c.writeShut.Load() {
+		return &requestnotsent.Error{Err: ErrWriteShutdown}
 	}
 	if c.dtlsClient {
 		return c.writeDatagramWithContext(ctx, data, shouldCloseDTLSClientWrite)

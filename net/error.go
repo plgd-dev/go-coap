@@ -15,6 +15,10 @@ var (
 	ErrListenerIsClosed   = io.EOF
 	ErrConnectionIsClosed = io.EOF
 	ErrWriteInterrupted   = errors.New("only part data was written to socket")
+	// ErrWriteShutdown is wrapped by the error of a write that is not sent
+	// because a final write, see Conn.WriteFinalWithContext, shut down
+	// writing on the connection.
+	ErrWriteShutdown = errors.New("connection writing is shut down")
 	// ErrWriteTimeout identifies expiration of the configured write timeout: the
 	// server WriteTimeout, or the bound of a client Ping write.
 	ErrWriteTimeout = writecontext.ErrWriteTimeout

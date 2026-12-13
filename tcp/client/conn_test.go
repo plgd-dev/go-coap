@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/plgd-dev/go-coap/v3/internal/writecontext"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
@@ -2028,4 +2029,258 @@ func TestTCPOSCOREBadOptionProtectionFailureKeepsConnection(t *testing.T) {
 		require.FailNow(t, "unexpected error", reportedErr)
 	default:
 	}
+}
+
+// newConnWithAtomicStreams creates a connection whose streams are atomic or
+// not. AtomicStreams is global and read only when a connection is created, so
+// it is restored at once; that is safe only because no test of this package
+// runs in parallel.
+func newConnWithAtomicStreams(c net.Conn, atomicStreams bool) *coapNet.Conn {
+	previous := writecontext.SetAtomicStreams(atomicStreams)
+	defer writecontext.SetAtomicStreams(previous)
+	return coapNet.NewConn(c)
+}
+
+func TestAbortOnMalformedMessageReturnsWhenThePeerStopsReading(t *testing.T) {
+	const abortTimeout = 100 * time.Millisecond
+	for _, atomicStreams := range []bool{false, true} {
+		// An atomic stream, as TLS is and every stream on Windows, starts the
+		// write within the frame bounds, so a request deadline alone would let
+		// it run on for the frame completion timeout.
+		t.Run(fmt.Sprintf("atomic=%v", atomicStreams), func(t *testing.T) {
+			local, peer := net.Pipe()
+			defer peer.Close()
+			conn := newConnWithAtomicStreams(local, atomicStreams)
+			reported := make(chan error, 8)
+			cfg := DefaultConfig
+			cfg.DisableTCPSignalMessageCSM = true
+			cfg.WriteTimeout = 0
+			cfg.Errors = func(err error) { reported <- err }
+			cc := NewConnWithOpts(conn, &cfg)
+			cc.session.abortTimeout = abortTimeout
+
+			done := make(chan error, 1)
+			start := time.Now()
+			go func() {
+				done <- cc.Run()
+			}()
+			// A truncated option; the peer then never reads, so the Abort write
+			// blocks until its deadline.
+			_, err := peer.Write([]byte{0x10, byte(codes.GET), 0xd0})
+			require.NoError(t, err)
+			// The frame completion timeout is 5 seconds; the Abort write is
+			// bounded by twice the abort timeout.
+			select {
+			case err := <-done:
+				require.ErrorContains(t, err, "option truncated")
+			case <-time.After(3 * time.Second):
+				require.FailNow(t, "closing on a malformed message stalled on a peer that stops reading")
+			}
+			require.GreaterOrEqual(t, time.Since(start), abortTimeout, "the Abort write was not attempted")
+			var abortErr error
+			for len(reported) > 0 {
+				if err := <-reported; strings.Contains(err.Error(), "cannot send abort") {
+					abortErr = err
+				}
+			}
+			require.ErrorIs(t, abortErr, context.DeadlineExceeded, "the Abort write did not time out")
+		})
+	}
+}
+
+// invalidHeaderPrefixes are invalid headers without their code byte.
+var invalidHeaderPrefixes = []struct {
+	name   string
+	prefix []byte
+}{
+	// TKL values 9-15 are reserved.
+	{name: "reserved token length", prefix: []byte{0x0f}},
+	// Len 15 with an extended length that cannot be represented.
+	{name: "unrepresentable message length", prefix: []byte{0xf1, 0xff, 0xfe, 0xfe, 0xf3}},
+}
+
+func TestDecodeMalformedHeaderWaitsForTheCode(t *testing.T) {
+	for _, tt := range invalidHeaderPrefixes {
+		for _, code := range []codes.Code{codes.GET, codes.Abort} {
+			t.Run(tt.name+"/"+code.String(), func(t *testing.T) {
+				s := &Session{maxMessageSize: 1024, messagePool: pool.New(0, 0)}
+				// A header error is not reported as malformed before its code
+				// byte arrives.
+				for n := 1; n <= len(tt.prefix); n++ {
+					msg, _, ready, err := s.decodeMessageFromBuffer(bytes.NewBuffer(bytes.Clone(tt.prefix[:n])))
+					require.False(t, ready)
+					require.Nil(t, msg)
+					var malformed *malformedMessageError
+					require.NotErrorAs(t, err, &malformed, "prefix %x", tt.prefix[:n])
+				}
+				var incomplete *incompleteHeaderError
+				_, _, _, err := s.decodeMessageFromBuffer(bytes.NewBuffer(bytes.Clone(tt.prefix)))
+				require.ErrorAs(t, err, &incomplete)
+				frame := append(bytes.Clone(tt.prefix), byte(code))
+				_, _, _, err = s.decodeMessageFromBuffer(bytes.NewBuffer(frame))
+				var malformed *malformedMessageError
+				require.ErrorAs(t, err, &malformed)
+				require.Equal(t, code, malformed.code)
+			})
+		}
+	}
+}
+
+// pipeSession runs a connection over net.Pipe without a CSM. A write to the
+// returned peer returns once Run has read it.
+func pipeSession(t *testing.T, abortTimeout time.Duration) (net.Conn, <-chan error) {
+	t.Helper()
+	local, peer := net.Pipe()
+	t.Cleanup(func() { _ = peer.Close() })
+	cfg := DefaultConfig
+	cfg.DisableTCPSignalMessageCSM = true
+	cfg.CloseSocket = true
+	cc := NewConnWithOpts(coapNet.NewConn(local), &cfg)
+	cc.session.abortTimeout = abortTimeout
+	done := make(chan error, 1)
+	go func() {
+		done <- cc.Run()
+	}()
+	return peer, done
+}
+
+// readPipeFrames returns the codes of the frames read from peer until it is
+// closed.
+func readPipeFrames(peer net.Conn) <-chan []codes.Code {
+	frames := make(chan []codes.Code, 1)
+	go func() {
+		data, _ := io.ReadAll(peer)
+		var got []codes.Code
+		for len(data) > 0 {
+			var m message.Message
+			n, err := coder.DefaultCoder.Decode(data, &m)
+			if err != nil {
+				break
+			}
+			got = append(got, m.Code)
+			data = data[n:]
+		}
+		frames <- got
+	}()
+	return frames
+}
+
+func TestSplitInvalidHeaderGetsAbortOnlyForNonAbort(t *testing.T) {
+	for _, tt := range invalidHeaderPrefixes {
+		for _, code := range []codes.Code{codes.GET, codes.Abort} {
+			t.Run(tt.name+"/"+code.String(), func(t *testing.T) {
+				peer, done := pipeSession(t, time.Second)
+				frames := readPipeFrames(peer)
+				// net.Pipe returns from Write once Run has read the bytes, so
+				// the header is processed without its code byte first.
+				_, err := peer.Write(tt.prefix)
+				require.NoError(t, err)
+				_, err = peer.Write([]byte{byte(code)})
+				require.NoError(t, err)
+				select {
+				case err := <-done:
+					require.ErrorContains(t, err, "cannot decode header")
+				case <-time.After(5 * time.Second):
+					require.FailNow(t, "the connection was not closed")
+				}
+				want := []codes.Code{codes.Abort}
+				if code == codes.Abort {
+					want = nil
+				}
+				require.Equal(t, want, <-frames)
+			})
+		}
+	}
+}
+
+func TestInvalidHeaderWithoutCodeClosesWithoutAbort(t *testing.T) {
+	const abortTimeout = 100 * time.Millisecond
+	t.Run("silent peer", func(t *testing.T) {
+		peer, done := pipeSession(t, abortTimeout)
+		frames := readPipeFrames(peer)
+		// Len 15 and TKL 15: invalid, and its code byte never comes.
+		_, err := peer.Write([]byte{0xff})
+		require.NoError(t, err)
+		select {
+		case err := <-done:
+			require.ErrorContains(t, err, "cannot decode header")
+		case <-time.After(3 * time.Second):
+			require.FailNow(t, "the wait for the code byte was not bounded")
+		}
+		require.Empty(t, <-frames)
+	})
+	t.Run("peer closes", func(t *testing.T) {
+		peer, done := pipeSession(t, time.Minute)
+		_, err := peer.Write([]byte{0x0f})
+		require.NoError(t, err)
+		require.NoError(t, peer.Close())
+		select {
+		case err := <-done:
+			require.ErrorContains(t, err, "cannot decode header")
+		case <-time.After(3 * time.Second):
+			require.FailNow(t, "the connection was not closed")
+		}
+	})
+}
+
+func TestHandlerResponseAfterAbortKeepsConnectionForDrain(t *testing.T) {
+	local, peer := net.Pipe()
+	defer peer.Close()
+	reported := make(chan error, 8)
+	cfg := DefaultConfig
+	cfg.DisableTCPSignalMessageCSM = true
+	cfg.CloseSocket = true
+	cfg.Errors = func(err error) { reported <- err }
+	cc := NewConnWithOpts(coapNet.NewConn(local), &cfg)
+	// An Abort was written as the last frame; the peer does not read it.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	require.Error(t, cc.session.connection.WriteFinalWithContext(ctx, []byte{0}))
+
+	resp := cc.AcquireMessage(context.Background())
+	defer cc.ReleaseMessage(resp)
+	resp.SetCode(codes.Content)
+	resp.SetToken(message.Token{1})
+	cc.writeHandlerMessage(resp, true, false)
+
+	// The rejected response neither closes the connection, which Run drains
+	// and closes, nor is reported.
+	select {
+	case <-cc.Context().Done():
+		require.FailNow(t, "the connection was closed")
+	default:
+	}
+	require.Empty(t, reported)
+}
+
+func TestInvalidHeaderLeavesNoReadDeadlineOnAnOwnedSocket(t *testing.T) {
+	local, peer := net.Pipe()
+	defer local.Close()
+	defer peer.Close()
+	cfg := DefaultConfig
+	cfg.DisableTCPSignalMessageCSM = true
+	// The caller owns the socket.
+	cfg.CloseSocket = false
+	cc := NewConnWithOpts(coapNet.NewConn(local), &cfg)
+	cc.session.abortTimeout = 50 * time.Millisecond
+	done := make(chan error, 1)
+	go func() {
+		done <- cc.Run()
+	}()
+	// An invalid header whose code byte never comes.
+	_, err := peer.Write([]byte{0xff})
+	require.NoError(t, err)
+	select {
+	case runErr := <-done:
+		require.ErrorContains(t, runErr, "cannot decode header")
+	case <-time.After(3 * time.Second):
+		require.FailNow(t, "the wait for the code byte was not bounded")
+	}
+	// The owner can still read the socket without the deadline of the wait.
+	go func() {
+		_, _ = peer.Write([]byte{1})
+	}()
+	b := make([]byte, 1)
+	_, err = local.Read(b)
+	require.NoError(t, err)
 }
