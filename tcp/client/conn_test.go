@@ -2216,3 +2216,33 @@ func TestInvalidHeaderWithoutCodeClosesWithoutAbort(t *testing.T) {
 		}
 	})
 }
+
+func TestHandlerResponseAfterAbortKeepsConnectionForDrain(t *testing.T) {
+	local, peer := net.Pipe()
+	defer peer.Close()
+	reported := make(chan error, 8)
+	cfg := DefaultConfig
+	cfg.DisableTCPSignalMessageCSM = true
+	cfg.CloseSocket = true
+	cfg.Errors = func(err error) { reported <- err }
+	cc := NewConnWithOpts(coapNet.NewConn(local), &cfg)
+	// An Abort was written as the last frame; the peer does not read it.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	require.Error(t, cc.session.connection.WriteFinalWithContext(ctx, []byte{0}))
+
+	resp := cc.AcquireMessage(context.Background())
+	defer cc.ReleaseMessage(resp)
+	resp.SetCode(codes.Content)
+	resp.SetToken(message.Token{1})
+	cc.writeHandlerMessage(resp, true, false)
+
+	// The rejected response neither closes the connection, which Run drains
+	// and closes, nor is reported.
+	select {
+	case <-cc.Context().Done():
+		require.FailNow(t, "the connection was closed")
+	default:
+	}
+	require.Empty(t, reported)
+}

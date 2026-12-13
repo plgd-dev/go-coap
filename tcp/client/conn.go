@@ -1123,6 +1123,11 @@ func (cc *Conn) writeHandlerMessage(msg *pool.Message, reqIsRequest, hasRequestB
 		if continuesExchange && exchangeAbandonedBeforeWrite(exchangeContext, err) {
 			return
 		}
+		if errors.Is(err, coapNet.ErrWriteShutdown) {
+			// An Abort was the last frame; Run drains and closes the
+			// connection, and closing it here would cut the drain short.
+			return
+		}
 		if errC := cc.Close(); errC != nil {
 			cc.Session().errors(fmt.Errorf("cannot close connection: %w", errC))
 		}
