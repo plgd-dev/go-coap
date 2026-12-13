@@ -559,12 +559,10 @@ func (b *Engine[C]) scheduleQ2Continuation(r *pool.Message, key string, szx SZX,
 // handler runs only for NUM 0 and a body has at least one block, and a
 // retained representation fails to build a block beyond its body earlier.
 func (b *Engine[C]) q2RequestedBlocks(r *pool.Message, szx SZX, count int64) ([]int64, bool, error) {
-	var nums []int64
+	var selection q2Selection
 	previous := int64(-1)
 	wholeBody := false
 	single := optionCount(r, message.QBlock2) == 1
-	implied := 0
-	explicit := int64(0)
 	for _, option := range r.Options() {
 		if option.ID != message.QBlock2 {
 			continue
@@ -574,27 +572,37 @@ func (b *Engine[C]) q2RequestedBlocks(r *pool.Message, szx SZX, count int64) ([]
 			return nil, false, err
 		}
 		previous = num
-		if num >= count {
-			continue
-		}
-		if !q2Covered(nums, num) {
-			if explicit >= b.config.MaxPayloads {
-				continue
-			}
-			explicit++
-			nums = append(nums, num)
-		}
-		if !more {
+		if num >= count || !selection.admit(num, b.config.MaxPayloads) || !more {
 			continue
 		}
 		if num%b.config.MaxPayloads == 0 && single {
 			wholeBody = true
 		}
-		if implied < q2MaxImpliedBlocks {
-			nums, implied = appendQ2Implied(nums, b.config.setLast(num, count), implied)
-		}
+		selection.nums, selection.implied = appendQ2Implied(selection.nums, b.config.setLast(num, count), selection.implied)
 	}
-	return nums, wholeBody, nil
+	return selection.nums, wholeBody, nil
+}
+
+// q2Selection collects the block numbers a Q-Block2 request asks for.
+type q2Selection struct {
+	nums     []int64
+	explicit int64 // options that added a block
+	implied  int   // blocks added by M bits
+}
+
+// admit adds num unless an earlier option already implied it, and reports
+// whether num is selected. An option that adds a block counts against
+// maxPayloads; one whose block is already selected does not.
+func (s *q2Selection) admit(num, maxPayloads int64) bool {
+	if q2Covered(s.nums, num) {
+		return true
+	}
+	if s.explicit >= maxPayloads {
+		return false
+	}
+	s.explicit++
+	s.nums = append(s.nums, num)
+	return true
 }
 
 // decodeQ2RequestedOption decodes one Q-Block2 option of a request and checks
