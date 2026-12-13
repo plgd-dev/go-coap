@@ -55,7 +55,7 @@ type windowsStoreDirectoryGuard struct {
 	path string
 }
 
-func newStoreDirectoryGuard(path string) (storeDirectoryGuard, error) {
+func newStoreDirectoryGuard(path string, _ validatedStoreDirectory) (storeDirectoryGuard, error) {
 	guard := &windowsStoreDirectoryGuard{path: path}
 	if err := guard.withOperation(func() error { return nil }); err != nil {
 		return nil, err
@@ -198,15 +198,19 @@ func closeWindowsHandles(handles []windows.Handle) {
 // every component. os.Lstat alone is useful for the final component; opening
 // the directory by handle below also verifies that no reparse point was raced
 // in while the path was being resolved.
-func validateStoreDirectoryPath(path string, allowedSymlinks []string) error {
+// It returns the absolute path.
+func validateStoreDirectoryPath(path string, allowedSymlinks []string) (string, error) {
 	if len(allowedSymlinks) > 0 {
-		return errors.New("allowed OSCORE store symlinks are unsupported on Windows")
+		return "", errors.New("allowed OSCORE store symlinks are unsupported on Windows")
 	}
 	absolute, err := filepath.Abs(filepath.Clean(path))
 	if err != nil {
-		return fmt.Errorf("make OSCORE store directory absolute: %w", err)
+		return "", fmt.Errorf("make OSCORE store directory absolute: %w", err)
 	}
-	return validateWindowsStoreDirectoryComponents(absolute)
+	if err = validateWindowsStoreDirectoryComponents(absolute); err != nil {
+		return "", err
+	}
+	return absolute, nil
 }
 
 func validateWindowsStoreDirectoryComponents(absolute string) error {

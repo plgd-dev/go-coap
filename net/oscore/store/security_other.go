@@ -23,11 +23,11 @@ func validateStoreDirectoryParent(path string) (validatedStoreDirectory, error) 
 	return validatedStoreDirectory{path: path}, nil
 }
 
-func validateStoreDirectoryPath(_ string, allowedSymlinks []string) error {
+func validateStoreDirectoryPath(path string, allowedSymlinks []string) (string, error) {
 	if len(allowedSymlinks) > 0 {
-		return errors.New("allowed OSCORE store symlinks are unsupported on this platform")
+		return "", errors.New("allowed OSCORE store symlinks are unsupported on this platform")
 	}
-	return nil
+	return path, nil
 }
 
 func validateOpenedStoreDirectory(storeDirectoryGuard, validatedStoreDirectory) error {
@@ -40,7 +40,7 @@ func validateOpenedStoreDirectoryParent(storeDirectoryGuard, validatedStoreDirec
 
 type otherStoreDirectoryGuard struct{}
 
-func newStoreDirectoryGuard(string) (storeDirectoryGuard, error) {
+func newStoreDirectoryGuard(string, validatedStoreDirectory) (storeDirectoryGuard, error) {
 	return otherStoreDirectoryGuard{}, nil
 }
 

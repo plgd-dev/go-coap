@@ -17,7 +17,7 @@ func TestNewHighWaterFileStoreRejectsWritableDirectory(t *testing.T) {
 	if err := os.Chmod(dir, 0o777); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := NewHighWaterFileStore(dir, "writable-directory"); err == nil {
+	if _, err := newTestStore(t, dir, "writable-directory"); err == nil {
 		t.Fatal("NewHighWaterFileStore accepted a group/world-writable directory")
 	}
 }
@@ -33,7 +33,7 @@ func TestNewHighWaterFileStoreRejectsSymlinkDirectoryComponent(t *testing.T) {
 		t.Skipf("directory symlinks are unavailable: %v", err)
 	}
 	storePath := filepath.Join(link, "nested")
-	if _, err := NewHighWaterFileStore(storePath, "symlink-component"); err == nil {
+	if _, err := newTestStore(t, storePath, "symlink-component"); err == nil {
 		t.Fatal("NewHighWaterFileStore accepted a directory path containing a symlink")
 	}
 	if _, err := os.Lstat(filepath.Join(target, "nested")); !os.IsNotExist(err) {
@@ -155,7 +155,7 @@ func TestNewHighWaterFileStoreAllowsConfiguredTrustedSymlink(t *testing.T) {
 	if err := os.Symlink(target, link); err != nil {
 		t.Skipf("directory symlinks are unavailable: %v", err)
 	}
-	store, err := NewHighWaterFileStore(
+	store, err := newTestStore(t,
 		filepath.Join(link, "nested"), "allowed-symlink", WithAllowedSymlinks(link),
 	)
 	if err != nil {
@@ -183,7 +183,7 @@ func TestNewHighWaterFileStoreAllowsConfiguredSymlinkBelowStickyDirectory(t *tes
 	if err := os.Symlink(target, link); err != nil {
 		t.Skipf("directory symlinks are unavailable: %v", err)
 	}
-	if _, err := NewHighWaterFileStore(
+	if _, err := newTestStore(t,
 		filepath.Join(link, "nested"), "sticky-symlink-parent", WithAllowedSymlinks(link),
 	); err != nil {
 		t.Fatalf("NewHighWaterFileStore rejected an allowed symlink below a sticky directory: %v", err)
@@ -207,7 +207,7 @@ func TestNewHighWaterFileStoreRejectsAllowedSymlinkWithWritableParent(t *testing
 	if err := os.Symlink(target, link); err != nil {
 		t.Skipf("directory symlinks are unavailable: %v", err)
 	}
-	_, err := NewHighWaterFileStore(
+	_, err := newTestStore(t,
 		filepath.Join(link, "nested"), "writable-symlink-parent", WithAllowedSymlinks(link),
 	)
 	requireErrorContains(t, err, resolvedPath(t, parent), "world-writable without the sticky bit")
@@ -239,7 +239,7 @@ func makeAllowedSymlinkIn(t *testing.T, root string, mode os.FileMode) (parent, 
 func TestNewHighWaterFileStoreRejectsAllowedSymlinkInWritableDirectory(t *testing.T) {
 	root := privateTempDir(t)
 	parent, link := makeAllowedSymlinkIn(t, root, 0o777)
-	_, err := NewHighWaterFileStore(
+	_, err := newTestStore(t,
 		filepath.Join(link, "nested"), "symlink-in-writable-directory", WithAllowedSymlinks(link),
 	)
 	requireErrorContains(t, err, "parent of allowed OSCORE store symlink",
@@ -263,7 +263,7 @@ func TestNewHighWaterFileStoreRejectsAllowedSymlinkInGroupWritableDirectoryOfAno
 	if err = os.Chown(parent, -1, int(otherGID)); err != nil {
 		t.Skipf("cannot change the group of a directory to one the process is not in: %v", err)
 	}
-	_, err = NewHighWaterFileStore(
+	_, err = newTestStore(t,
 		filepath.Join(link, "nested"), "symlink-in-foreign-group-directory", WithAllowedSymlinks(link),
 	)
 	requireErrorContains(t, err, "parent of allowed OSCORE store symlink",
@@ -273,7 +273,7 @@ func TestNewHighWaterFileStoreRejectsAllowedSymlinkInGroupWritableDirectoryOfAno
 func TestNewHighWaterFileStoreAllowsAllowedSymlinkInStickyDirectory(t *testing.T) {
 	root := privateTempDir(t)
 	_, link := makeAllowedSymlinkIn(t, root, 0o777|os.ModeSticky)
-	if _, err := NewHighWaterFileStore(
+	if _, err := newTestStore(t,
 		filepath.Join(link, "nested"), "symlink-in-sticky-directory", WithAllowedSymlinks(link),
 	); err != nil {
 		t.Fatalf("NewHighWaterFileStore rejected an allowed symlink in a sticky directory: %v", err)
@@ -302,7 +302,7 @@ func makeSymlinkChain(t *testing.T, root string) (hop, alias string) {
 func TestNewHighWaterFileStoreRejectsAllowedSymlinkThroughUnallowedSymlink(t *testing.T) {
 	root := privateTempDir(t)
 	hop, alias := makeSymlinkChain(t, root)
-	_, err := NewHighWaterFileStore(
+	_, err := newTestStore(t,
 		filepath.Join(alias, "nested"), "symlink-through-unallowed-hop", WithAllowedSymlinks(alias),
 	)
 	requireErrorContains(t, err, hop, "is a symlink")
@@ -314,7 +314,7 @@ func TestNewHighWaterFileStoreRejectsAllowedSymlinkThroughUnallowedSymlink(t *te
 func TestNewHighWaterFileStoreAllowsChainOfAllowedSymlinks(t *testing.T) {
 	root := privateTempDir(t)
 	hop, alias := makeSymlinkChain(t, root)
-	if _, err := NewHighWaterFileStore(
+	if _, err := newTestStore(t,
 		filepath.Join(alias, "nested"), "chain-of-allowed-symlinks", WithAllowedSymlinks(alias, hop),
 	); err != nil {
 		t.Fatalf("NewHighWaterFileStore rejected a chain of allowed symlinks: %v", err)
@@ -352,13 +352,13 @@ func TestNewHighWaterFileStoreAllowsAllowedSymlinkWithRelativeTarget(t *testing.
 		{name: "sibling", targetDir: target, linkPath: alias, target: target},
 		{name: "nested", targetDir: filepath.Join("sub", target), linkPath: alias, target: "sub/" + target},
 		{name: "leading parent", targetDir: target, linkPath: filepath.Join("sub", alias), target: "../" + target},
-		{name: "dot dot prefixed name", targetDir: "..data", linkPath: alias, target: "..data"},
+		{name: "dot dot prefixed name", targetDir: dotDotData, linkPath: alias, target: dotDotData},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			root := privateTempDir(t)
 			link := makeRelativeSymlink(t, root, tt.targetDir, tt.linkPath, tt.target)
-			if _, err := NewHighWaterFileStore(
+			if _, err := newTestStore(t,
 				filepath.Join(link, "nested"), "symlink-with-relative-target", WithAllowedSymlinks(link),
 			); err != nil {
 				t.Fatalf("NewHighWaterFileStore rejected an allowed symlink to %q: %v", tt.target, err)
@@ -385,8 +385,8 @@ func TestNewHighWaterFileStoreAllowsRelativeTargetSpelledThroughSymlink(t *testi
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			root := resolvedPath(t, privateTempDir(t))
-			for _, dir := range []string{"dir", "target"} {
-				if err := os.Mkdir(filepath.Join(root, dir), 0o700); err != nil {
+			for _, dir := range []string{filepath.Join(root, "dir"), filepath.Join(root, "target")} {
+				if err := os.Mkdir(dir, 0o700); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -400,7 +400,7 @@ func TestNewHighWaterFileStoreAllowsRelativeTargetSpelledThroughSymlink(t *testi
 			if err := os.Symlink(filepath.Join(root, "target"), filepath.Join(root, "dir", "shared")); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := NewHighWaterFileStore(
+			if _, err := newTestStore(t,
 				filepath.Join(hop, "inner", "nested"), "relative-target-spelled-through-symlink",
 				WithAllowedSymlinks(hop, filepath.Join(hop, "inner"), filepath.Join(root, tt.shared)),
 			); err != nil {
@@ -425,7 +425,7 @@ func TestNewHighWaterFileStoreRejectsRelativeTargetThroughUnlistedSymlink(t *tes
 	if err := os.Symlink(filepath.Join(root, "target"), filepath.Join(hop, "shared")); err != nil {
 		t.Fatal(err)
 	}
-	_, err := NewHighWaterFileStore(
+	_, err := newTestStore(t,
 		filepath.Join(hop, "inner", "nested"), "relative-target-through-unlisted-symlink",
 		WithAllowedSymlinks(hop, filepath.Join(hop, "inner"), filepath.Join(hop, "other")),
 	)
@@ -438,7 +438,7 @@ func TestNewHighWaterFileStoreRejectsAllowedSymlinkWithInnerParentTarget(t *test
 		t.Fatal(err)
 	}
 	alias := makeRelativeSymlink(t, root, "target", "alias", "other/../target")
-	_, err := NewHighWaterFileStore(
+	_, err := newTestStore(t,
 		filepath.Join(alias, "nested"), "symlink-with-inner-parent-target", WithAllowedSymlinks(alias),
 	)
 	requireErrorContains(t, err, alias, `".." component after another component`)
@@ -451,7 +451,7 @@ func TestNewHighWaterFileStoreRejectsAllowedHopInWritableDirectory(t *testing.T)
 	if err := os.Symlink(hop, alias); err != nil {
 		t.Fatal(err)
 	}
-	_, err := NewHighWaterFileStore(
+	_, err := newTestStore(t,
 		filepath.Join(alias, "nested"), "hop-in-writable-directory", WithAllowedSymlinks(alias, hop),
 	)
 	requireErrorContains(t, err, "parent of allowed OSCORE store symlink", hop,
@@ -474,7 +474,7 @@ func TestNewHighWaterFileStoreAllowsAllowedSymlinkReachedTwice(t *testing.T) {
 	if err := os.Symlink(filepath.Join(hop, "sub"), inner); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := NewHighWaterFileStore(
+	if _, err := newTestStore(t,
 		filepath.Join(inner, "nested"), "symlink-reached-twice", WithAllowedSymlinks(hop, inner),
 	); err != nil {
 		t.Fatalf("NewHighWaterFileStore rejected an allowed symlink reached twice: %v", err)
@@ -512,10 +512,10 @@ func TestValidateStoreDirectoryPathSymlinkDepthLimit(t *testing.T) {
 	links := makeLongSymlinkChain(t, root, maxStoreSymlinkDepth+1)
 	// The path ends at the first symlink: the kernel limit on symlinks in
 	// one lookup, 32 on darwin, would otherwise reject a path below it.
-	if err := validateStoreDirectoryPath(links[1], links[1:]); err != nil {
+	if _, err := validateStoreDirectoryPath(links[1], links[1:]); err != nil {
 		t.Fatalf("validateStoreDirectoryPath rejected %d allowed symlinks: %v", maxStoreSymlinkDepth, err)
 	}
-	err := validateStoreDirectoryPath(links[0], links)
+	_, err := validateStoreDirectoryPath(links[0], links)
 	requireErrorContains(t, err, "too many levels of allowed OSCORE store symlinks")
 }
 
@@ -525,10 +525,10 @@ func TestValidateStoreDirectoryPathRejectsMemoizedSymlinkReusedTooDeep(t *testin
 	const middle = maxStoreSymlinkDepth / 2
 	newWalker := func(t *testing.T) *storeSymlinkWalker {
 		t.Helper()
-		w := &storeSymlinkWalker{allowed: links, validated: make(map[storeSymlinkID]int)}
+		w := &storeSymlinkWalker{allowed: links, validated: make(map[storeSymlinkID]validatedStoreSymlink)}
 		// Memoize links[middle], which starts a chain of
 		// maxStoreSymlinkDepth+1-middle allowed symlinks.
-		if _, err := w.walk(links[middle], storePathAlias{}, 0, true); err != nil {
+		if _, _, err := w.walk(links[middle], storePathAlias{}, 0, true); err != nil {
 			t.Fatalf("walk rejected %d allowed symlinks: %v", maxStoreSymlinkDepth+1-middle, err)
 		}
 		return w
@@ -536,10 +536,10 @@ func TestValidateStoreDirectoryPathRejectsMemoizedSymlinkReusedTooDeep(t *testin
 	// The chain from links[1] through the memoized links[middle] has
 	// maxStoreSymlinkDepth allowed symlinks; the chain from links[0] has one
 	// too many.
-	if _, err := newWalker(t).walk(links[1], storePathAlias{}, 0, true); err != nil {
+	if _, _, err := newWalker(t).walk(links[1], storePathAlias{}, 0, true); err != nil {
 		t.Fatalf("walk rejected %d allowed symlinks through a memoized symlink: %v", maxStoreSymlinkDepth, err)
 	}
-	_, err := newWalker(t).walk(links[0], storePathAlias{}, 0, true)
+	_, _, err := newWalker(t).walk(links[0], storePathAlias{}, 0, true)
 	requireErrorContains(t, err, "too many levels of allowed OSCORE store symlinks", links[middle])
 }
 
@@ -574,8 +574,8 @@ func TestValidateStoreDirectoryPathValidatesSymlinkReachedThroughTwoSymlinksOnce
 	viaFirst := filepath.Join(first, "shared")
 	viaSecond := filepath.Join(second, "shared")
 	allowed := []string{first, second, viaFirst, viaSecond}
-	w := &storeSymlinkWalker{allowed: allowed, validated: make(map[storeSymlinkID]int)}
-	if _, err := w.walk(viaFirst, storePathAlias{}, 0, true); err != nil {
+	w := &storeSymlinkWalker{allowed: allowed, validated: make(map[storeSymlinkID]validatedStoreSymlink)}
+	if _, _, err := w.walk(viaFirst, storePathAlias{}, 0, true); err != nil {
 		t.Fatal(err)
 	}
 	// A target that is no longer trusted shows whether the target of shared
@@ -583,7 +583,7 @@ func TestValidateStoreDirectoryPathValidatesSymlinkReachedThroughTwoSymlinksOnce
 	if err := os.Chmod(target, 0o777); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := w.walk(viaSecond, storePathAlias{}, 0, true); err != nil {
+	if _, _, err := w.walk(viaSecond, storePathAlias{}, 0, true); err != nil {
 		t.Fatalf("walk validated the shared symlink again: %v", err)
 	}
 	sharedEntries := 0
@@ -595,7 +595,7 @@ func TestValidateStoreDirectoryPathValidatesSymlinkReachedThroughTwoSymlinksOnce
 	if sharedEntries != 1 {
 		t.Fatalf("walk memoized the shared symlink %d times, want once: %v", sharedEntries, w.validated)
 	}
-	err := validateStoreDirectoryPath(viaSecond, allowed)
+	_, err := validateStoreDirectoryPath(viaSecond, allowed)
 	requireErrorContains(t, err, "world-writable")
 }
 
@@ -609,7 +609,7 @@ func TestNewHighWaterFileStoreRejectsCycleOfAllowedSymlinks(t *testing.T) {
 	if err := os.Symlink(first, second); err != nil {
 		t.Fatal(err)
 	}
-	_, err := NewHighWaterFileStore(
+	_, err := newTestStore(t,
 		filepath.Join(first, "nested"), "cycle-of-allowed-symlinks", WithAllowedSymlinks(first, second),
 	)
 	requireErrorContains(t, err, "too many levels of allowed OSCORE store symlinks")
@@ -726,7 +726,7 @@ func TestNewHighWaterFileStoreRejectsConfiguredSymlinkToForeignOwner(t *testing.
 	if err := os.Symlink(target, link); err != nil {
 		t.Skipf("directory symlinks are unavailable: %v", err)
 	}
-	_, err := NewHighWaterFileStore(
+	_, err := newTestStore(t,
 		filepath.Join(link, "nested"), "foreign-symlink", WithAllowedSymlinks(link),
 	)
 	requireErrorContains(t, err, resolvedPath(t, target), "not owned by the current user or root")
@@ -892,7 +892,7 @@ func TestNewHighWaterFileStoreRejectsForeignDirectoryBelowSticky(t *testing.T) {
 	root := privateTempDir(t)
 	_, foreign := makeForeignDirectoryBelowSticky(t, root)
 	storeDir := filepath.Join(foreign, "a", "b")
-	_, err := NewHighWaterFileStore(storeDir, "foreign-below-sticky")
+	_, err := newTestStore(t, storeDir, "foreign-below-sticky")
 	requireErrorContains(t, err, resolvedPath(t, foreign), "not owned by the current user or root")
 	if _, statErr := os.Lstat(filepath.Join(foreign, "a")); !os.IsNotExist(statErr) {
 		t.Fatalf("directory below an untrusted parent status = %v, want not exist", statErr)
@@ -907,7 +907,7 @@ func TestNewHighWaterFileStoreRejectsForeignDirectoryBelowAllowedSymlink(t *test
 		t.Skipf("directory symlinks are unavailable: %v", err)
 	}
 	storeDir := filepath.Join(link, "foreign", "a", "b")
-	_, err := NewHighWaterFileStore(storeDir, "foreign-below-symlink", WithAllowedSymlinks(link))
+	_, err := newTestStore(t, storeDir, "foreign-below-symlink", WithAllowedSymlinks(link))
 	requireErrorContains(t, err, resolvedPath(t, foreign), "not owned by the current user or root")
 }
 
@@ -924,7 +924,7 @@ func TestNewHighWaterFileStoreRejectsAllowedSymlinkOwnedByAnotherUser(t *testing
 	if err := os.Lchown(link, os.Geteuid()+1, -1); err != nil {
 		t.Skipf("cannot create a symlink owned by another user: %v", err)
 	}
-	_, err := NewHighWaterFileStore(filepath.Join(link, "nested"), "foreign-symlink-owner", WithAllowedSymlinks(link))
+	_, err := newTestStore(t, filepath.Join(link, "nested"), "foreign-symlink-owner", WithAllowedSymlinks(link))
 	requireErrorContains(t, err, link, "not owned by the current user or root")
 }
 
@@ -937,7 +937,7 @@ func TestNewHighWaterFileStoreCreatesNothingBelowUntrustedParent(t *testing.T) {
 	if err := os.Chmod(parent, 0o777); err != nil {
 		t.Fatal(err)
 	}
-	_, err := NewHighWaterFileStore(filepath.Join(parent, "a", "b"), "untrusted-parent")
+	_, err := newTestStore(t, filepath.Join(parent, "a", "b"), "untrusted-parent")
 	requireErrorContains(t, err, resolvedPath(t, parent), "world-writable without the sticky bit")
 	if _, statErr := os.Lstat(filepath.Join(parent, "a")); !os.IsNotExist(statErr) {
 		t.Fatalf("directory below an untrusted parent status = %v, want not exist", statErr)
@@ -985,7 +985,7 @@ func TestNewHighWaterFileStoreRejectsGroupWritableAncestorOfAnotherGroup(t *test
 	if err = os.Chmod(shared, 0o775); err != nil {
 		t.Fatal(err)
 	}
-	_, err = NewHighWaterFileStore(filepath.Join(shared, "store"), "foreign-group-volume")
+	_, err = newTestStore(t, filepath.Join(shared, "store"), "foreign-group-volume")
 	requireErrorContains(t, err, resolvedPath(t, shared), "group-writable by a group the process is not in")
 }
 
@@ -1086,7 +1086,7 @@ func TestNewHighWaterFileStoreRejectsDirectoryReplacedBeforeOpening(t *testing.T
 				}
 			}
 			t.Cleanup(func() { beforeOpenStoreDirectoryRoot = nil })
-			_, err := NewHighWaterFileStore(filepath.Join(root, "parent", "store"), "replaced-before-opening")
+			_, err := newTestStore(t, filepath.Join(root, "parent", "store"), "replaced-before-opening")
 			if !swapped {
 				t.Fatalf("the guard of %q was never opened", replaced)
 			}
@@ -1120,10 +1120,288 @@ func replaceTestDirectory(t *testing.T, dir string) {
 
 func openTestStoreDirectoryGuard(t *testing.T, dir string) storeDirectoryGuard {
 	t.Helper()
-	guard, err := newStoreDirectoryGuard(dir)
+	guard, err := newStoreDirectoryGuard(dir, validatedStoreDirectory{path: dir})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = closeStoreDirectoryGuard(guard) })
 	return guard
+}
+
+// TestNewHighWaterFileStoreRejectsSymlinkSwappedInAfterWalk replaces a
+// directory of the store path with a symlink that is not allowed, to another
+// private directory, after the path was walked and before the directory it
+// names is validated: before the missing store directory is created in its
+// parent, or before the existing store directory is opened.
+func TestNewHighWaterFileStoreRejectsSymlinkSwappedInAfterWalk(t *testing.T) {
+	tests := []struct {
+		name        string
+		storeExists bool
+	}{
+		{name: "parent before creation"},
+		{name: "store directory", storeExists: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			root := resolvedPath(t, privateTempDir(t))
+			swappedDir := filepath.Join(root, "dir")
+			other := filepath.Join(root, "other")
+			storePath := filepath.Join(swappedDir, "store")
+			for _, dir := range []string{swappedDir, other} {
+				if err := os.Mkdir(dir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if !tt.storeExists {
+					continue
+				}
+				if err := os.Mkdir(filepath.Join(dir, "store"), 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			hooked := storePath
+			if !tt.storeExists {
+				hooked = swappedDir
+			}
+			swapped := false
+			beforeValidateStoreDirectory = func(configured string) {
+				if configured != hooked || swapped {
+					return
+				}
+				swapped = true
+				if err := os.Rename(swappedDir, swappedDir+".moved"); err != nil {
+					t.Error(err)
+				}
+				if err := os.Symlink(other, swappedDir); err != nil {
+					t.Error(err)
+				}
+			}
+			t.Cleanup(func() { beforeValidateStoreDirectory = nil })
+			_, err := newTestStore(t, storePath, "symlink-swapped-in-after-walk")
+			if !swapped {
+				t.Fatalf("%q was never validated", hooked)
+			}
+			requireErrorContains(t, err, "not to the walked directory")
+			// Nothing may be created in the swapped-in directory.
+			untouched := other
+			if tt.storeExists {
+				untouched = filepath.Join(other, "store")
+			}
+			entries, err := os.ReadDir(untouched)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(entries) != 0 {
+				t.Fatalf("swapped-in directory %q has entries %v, want none", untouched, entries)
+			}
+		})
+	}
+}
+
+// newTestStore creates a store like NewHighWaterFileStore and closes it when
+// the test ends.
+func newTestStore(t *testing.T, dir, id string, options ...HighWaterFileStoreOption) (*HighWaterFileStore, error) {
+	t.Helper()
+	store, err := NewHighWaterFileStore(dir, id, options...)
+	if err == nil {
+		t.Cleanup(func() { _ = store.Close() })
+	}
+	return store, err
+}
+
+// dotDotData is a name that starts with ".." but is not "..".
+const dotDotData = "..data"
+
+func TestHasInnerParentComponent(t *testing.T) {
+	tests := []struct {
+		target string
+		want   bool
+	}{
+		{target: "name"},
+		{target: "../target"},
+		{target: "../../target"},
+		{target: "./../target"},
+		{target: "/../target"},
+		{target: dotDotData},
+		{target: "a/..data"},
+		{target: "a/..", want: true},
+		{target: "a/./..", want: true},
+		{target: "../a/../b", want: true},
+		{target: "/a/../b", want: true},
+	}
+	for _, tt := range tests {
+		if got := hasInnerParentComponent(tt.target); got != tt.want {
+			t.Errorf("hasInnerParentComponent(%q) = %v, want %v", tt.target, got, tt.want)
+		}
+	}
+}
+
+func TestHasLeadingParentComponent(t *testing.T) {
+	tests := []struct {
+		path string
+		want bool
+	}{
+		{path: "..", want: true},
+		{path: "../target", want: true},
+		{path: "../../target", want: true},
+		{path: dotDotData},
+		{path: "target/.."},
+		{path: "."},
+		{path: "name"},
+	}
+	for _, tt := range tests {
+		if got := hasLeadingParentComponent(tt.path); got != tt.want {
+			t.Errorf("hasLeadingParentComponent(%q) = %v, want %v", tt.path, got, tt.want)
+		}
+	}
+}
+
+func TestStorePathAliasOf(t *testing.T) {
+	alias := storePathAlias{base: "/r/dir", spelling: "/r/hop"}
+	tests := []struct {
+		alias  storePathAlias
+		path   string
+		want   string
+		wantOK bool
+	}{
+		{alias: alias, path: "/r/dir/shared", want: "/r/hop/shared", wantOK: true},
+		{alias: alias, path: "/r/dir/a/b", want: "/r/hop/a/b", wantOK: true},
+		{alias: alias, path: "/r/dir/..data", want: "/r/hop/..data", wantOK: true},
+		{alias: alias, path: "/r/dir"},
+		{alias: alias, path: "/r/dirx/shared"},
+		{alias: alias, path: "/r/other"},
+		{alias: storePathAlias{base: "/", spelling: "/r/hop"}, path: "/a", want: "/r/hop/a", wantOK: true},
+		{path: "/r/dir/shared"},
+	}
+	for _, tt := range tests {
+		got, ok := tt.alias.of(tt.path)
+		if got != tt.want || ok != tt.wantOK {
+			t.Errorf("%+v.of(%q) = %q, %v, want %q, %v", tt.alias, tt.path, got, ok, tt.want, tt.wantOK)
+		}
+	}
+}
+
+// TestNewHighWaterFileStoreResolvesHardLinkedSymlinkInItsOwnDirectory reaches
+// one relative symlink through two hard links in different directories. The
+// target of each is resolved in the directory of that hard link, also after
+// the other hard link was validated.
+func TestNewHighWaterFileStoreResolvesHardLinkedSymlinkInItsOwnDirectory(t *testing.T) {
+	root := resolvedPath(t, privateTempDir(t))
+	for _, dir := range []string{"d1/t", "d2/t"} {
+		if err := os.MkdirAll(filepath.Join(root, dir), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	first := filepath.Join(root, "d1", "link")
+	if err := os.Symlink("t", first); err != nil {
+		t.Skipf("directory symlinks are unavailable: %v", err)
+	}
+	second := filepath.Join(root, "d2", "link")
+	if err := os.Link(first, second); err != nil {
+		t.Skipf("hard links are unavailable: %v", err)
+	}
+	if info, err := os.Lstat(second); err != nil || info.Mode()&os.ModeSymlink == 0 {
+		t.Skipf("the hard link does not link the symlink itself: %v", err)
+	}
+	via := filepath.Join(root, "d1", "t", "via")
+	if err := os.Symlink(second, via); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := newTestStore(t,
+		filepath.Join(first, "via", "store"), "hard-linked-symlink",
+		WithAllowedSymlinks(first, filepath.Join(first, "via"), second),
+	); err != nil {
+		t.Fatalf("NewHighWaterFileStore rejected a hard-linked symlink: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "d2", "t", "store")); err != nil {
+		t.Fatalf("store directory was not created in the target of the second hard link: %v", err)
+	}
+}
+
+func TestNewHighWaterFileStoreSelfReferencingSymlink(t *testing.T) {
+	t.Run("to its own directory", func(t *testing.T) {
+		root := resolvedPath(t, privateTempDir(t))
+		link := filepath.Join(root, "self")
+		if err := os.Symlink(".", link); err != nil {
+			t.Skipf("directory symlinks are unavailable: %v", err)
+		}
+		if _, err := newTestStore(t,
+			filepath.Join(link, "store"), "symlink-to-own-directory", WithAllowedSymlinks(link),
+		); err != nil {
+			t.Fatalf("NewHighWaterFileStore rejected a symlink to its own directory: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(root, "store")); err != nil {
+			t.Fatalf("store directory was not created in the symlink target: %v", err)
+		}
+	})
+	t.Run("to itself", func(t *testing.T) {
+		root := resolvedPath(t, privateTempDir(t))
+		link := filepath.Join(root, "loop")
+		if err := os.Symlink("loop", link); err != nil {
+			t.Skipf("directory symlinks are unavailable: %v", err)
+		}
+		_, err := newTestStore(t, filepath.Join(link, "store"), "symlink-to-itself", WithAllowedSymlinks(link))
+		requireErrorContains(t, err, "too many levels of allowed OSCORE store symlinks")
+	})
+}
+
+func TestNewHighWaterFileStoreRelativeDirectoryAndAllowedSymlinks(t *testing.T) {
+	tests := []struct {
+		name    string
+		allowed func(root string) string
+	}{
+		{name: "relative allowed symlink", allowed: func(string) string { return "./link/" }},
+		{name: "absolute allowed symlink", allowed: func(root string) string { return filepath.Join(root, "link") }},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			root := resolvedPath(t, privateTempDir(t))
+			if err := os.Mkdir(filepath.Join(root, "target"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink("target", filepath.Join(root, "link")); err != nil {
+				t.Skipf("directory symlinks are unavailable: %v", err)
+			}
+			t.Chdir(root)
+			if _, err := newTestStore(t,
+				"link/store", "relative-directory", WithAllowedSymlinks(tt.allowed(root)),
+			); err != nil {
+				t.Fatalf("NewHighWaterFileStore rejected a relative store directory: %v", err)
+			}
+			if _, err := os.Stat(filepath.Join(root, "target", "store")); err != nil {
+				t.Fatalf("store directory was not created in the symlink target: %v", err)
+			}
+		})
+	}
+}
+
+// TestNewHighWaterFileStoreReopensExistingStore reopens a store whose
+// directory exists: only the store directory itself is opened. A store
+// directory that became group-writable, as a Kubernetes fsGroup volume with
+// fsGroupChangePolicy Always makes it on every mount, is rejected.
+func TestNewHighWaterFileStoreReopensExistingStore(t *testing.T) {
+	dir := filepath.Join(resolvedPath(t, privateTempDir(t)), "store")
+	store, err := NewHighWaterFileStore(dir, "reopen")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = store.Reserve(); err != nil {
+		t.Fatal(err)
+	}
+	if err = store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	var opened []string
+	beforeOpenStoreDirectoryRoot = func(path string) { opened = append(opened, path) }
+	t.Cleanup(func() { beforeOpenStoreDirectoryRoot = nil })
+	if _, err = newTestStore(t, dir, "reopen"); err != nil {
+		t.Fatalf("NewHighWaterFileStore rejected an existing store directory: %v", err)
+	}
+	if !slices.Equal(opened, []string{dir}) {
+		t.Fatalf("opened directories = %q, want only the store directory %q", opened, dir)
+	}
+	if err = os.Chmod(dir, 0o2770); err != nil {
+		t.Fatal(err)
+	}
+	_, err = newTestStore(t, dir, "reopen")
+	requireErrorContains(t, err, dir, "group- or world-writable")
 }
