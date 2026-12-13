@@ -911,8 +911,9 @@ func TestUploadEndsOnRenumberedFinalResponse(t *testing.T) {
 }
 
 // A request written with WriteMessage replaces the transfer stored under its
-// key of one whose last block was sent and that got no response, e.g. the
-// tokenless upload before to the same peer; one still sending blocks is kept.
+// key of one whose last block was sent and that got no response: here both
+// are written without a token, so their key is that of the peer. One still
+// sending blocks is kept.
 func TestWriteMessageReplacesFinishedUploadUnderSameKey(t *testing.T) {
 	sender := New(newTestClient(), time.Minute, func(err error) { t.Log(err) }, nil)
 	write := func() (writtenUpload, error) {
@@ -921,6 +922,7 @@ func TestWriteMessageReplacesFinishedUploadUnderSameKey(t *testing.T) {
 		req.SetCode(codes.POST)
 		req.SetType(message.NonConfirmable)
 		require.NoError(t, req.SetPath("/tokenless"))
+		require.Empty(t, req.Token())
 		req.SetBody(bytes.NewReader(make([]byte, 60)))
 		err := sender.WriteMessage(req, SZX16, uint32(SZX1024.Size()), uploadReceiverAddr, func(*pool.Message) error {
 			return nil
@@ -1009,5 +1011,57 @@ func TestWriteMessageRefusesBodyInBlocksForMethodWithoutBody(t *testing.T) {
 			}
 			require.Nil(t, sender.sendingMessagesCache.Load(message.Token{3, 3}.Hash()))
 		})
+	}
+}
+
+// A GET or DELETE whose body fits in one BERT message is sent as it is, by
+// WriteMessage as by Do; one that does not is refused by both.
+func TestMethodWithoutBodyFitsInOneBERTMessage(t *testing.T) {
+	const maxMessageSize = 2048
+	for _, code := range []codes.Code{codes.GET, codes.DELETE} {
+		for _, viaDo := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%v/Do=%v", code, viaDo), func(t *testing.T) {
+				sender := New(newTestClient(), time.Minute, func(err error) { t.Log(err) }, nil)
+				// send returns the size of the body sent and whether it was
+				// sent in blocks, or the error.
+				send := func(size int) (int64, bool, error) {
+					req := sender.cc.AcquireMessage(context.Background())
+					defer sender.cc.ReleaseMessage(req)
+					req.SetCode(code)
+					req.SetToken(message.Token{4, 4})
+					require.NoError(t, req.SetPath("/m"))
+					req.SetBody(bytes.NewReader(make([]byte, size)))
+					sent, inBlocks := int64(-1), false
+					capture := func(r *pool.Message) {
+						var err error
+						sent, err = r.BodySize()
+						require.NoError(t, err)
+						inBlocks = r.HasOption(message.Block1) || r.HasOption(message.Block2)
+					}
+					if viaDo {
+						_, err := sender.Do(req, SZXBERT, maxMessageSize, uploadReceiverAddr, func(r *pool.Message) (*pool.Message, error) {
+							capture(r)
+							return nil, context.Canceled
+						})
+						if errors.Is(err, context.Canceled) {
+							err = nil
+						}
+						return sent, inBlocks, err
+					}
+					err := sender.WriteMessage(req, SZXBERT, maxMessageSize, uploadReceiverAddr, func(r *pool.Message) error {
+						capture(r)
+						return nil
+					})
+					return sent, inBlocks, err
+				}
+				sent, inBlocks, err := send(1500)
+				require.NoError(t, err)
+				require.Equal(t, int64(1500), sent)
+				require.False(t, inBlocks)
+				sent, _, err = send(3000)
+				require.ErrorContains(t, err, "unsupported command")
+				require.Equal(t, int64(-1), sent, "nothing must be sent")
+			})
+		}
 	}
 }

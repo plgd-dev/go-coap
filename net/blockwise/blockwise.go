@@ -1959,7 +1959,7 @@ func (b *BlockWise[C]) prepareSendingRequest(r *pool.Message, maxSzx SZX, maxMes
 	}
 
 	if !isBodyMethod(r.Code()) {
-		return nil, fmt.Errorf("unsupported command(%v)", r.Code())
+		return withoutBlock1(r, payloadSize, maxSzx, maxMessageSize)
 	}
 	req := b.cloneMessage(r)
 	defer func() {
@@ -1998,6 +1998,17 @@ func (b *BlockWise[C]) prepareSendingRequest(r *pool.Message, maxSzx SZX, maxMes
 	req.SetOptionUint32(message.Block1, block)
 	req.SetBody(bytes.NewReader(buf))
 	return req, nil
+}
+
+// withoutBlock1 returns r, a request of a method without a body, whose body
+// of payloadSize bytes is sent as it is when it fits in one message of blocks
+// of maxSZX, also one BERT message, and fails otherwise: Block1 is for
+// methods with a body. Do and WriteMessage decide alike.
+func withoutBlock1(r *pool.Message, payloadSize int64, maxSZX SZX, maxMessageSize uint32) (*pool.Message, error) {
+	if payloadSize <= maxSZX.Size() || payloadSize <= bufferSize(maxSZX, maxMessageSize) {
+		return r, nil
+	}
+	return nil, fmt.Errorf("unsupported command(%v)", r.Code())
 }
 
 func newWriteRequestResponse[C Client](cc C, request *pool.Message) *responsewriter.ResponseWriter[C] {
@@ -4200,12 +4211,9 @@ func (b *BlockWise[C]) createFirstSendingMessage(msg *pool.Message, maxSZX SZX, 
 		return nil, false, nil
 	}
 	if isRequestCode(msg.Code()) && !isBodyMethod(msg.Code()) {
-		if payloadSize > maxSZX.Size() {
-			// As Do refuses it: Block1 is for methods with a body.
-			return nil, false, fmt.Errorf("unsupported command(%v)", msg.Code())
-		}
-		// It fits in one block: sent as it is.
-		return nil, false, nil
+		// As in Do: it is sent as it is, or refused.
+		_, errW := withoutBlock1(msg, payloadSize, maxSZX, maxMessageSize)
+		return nil, false, errW
 	}
 	if !isRequestCode(msg.Code()) {
 		first, more, errC := b.createSendingMessage(msg, maxSZX, maxMessageSize, block)
