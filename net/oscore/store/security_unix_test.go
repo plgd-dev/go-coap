@@ -424,6 +424,9 @@ func TestNewHighWaterFileStoreAllowsAllowedSymlinkReachedTwice(t *testing.T) {
 
 // makeLongSymlinkChain creates a private target directory and a chain of n
 // symlinks in root that ends at it, and returns the symlinks, first to last.
+// The targets are relative, so they are resolved in the resolved root and do
+// not pass again through a system symlink that leads to root, such as /var on
+// darwin.
 func makeLongSymlinkChain(t *testing.T, root string, n int) []string {
 	t.Helper()
 	next := filepath.Join(root, "target")
@@ -433,7 +436,7 @@ func makeLongSymlinkChain(t *testing.T, root string, n int) []string {
 	links := make([]string, n)
 	for i := n - 1; i >= 0; i-- {
 		links[i] = filepath.Join(root, fmt.Sprintf("link%d", i))
-		if err := os.Symlink(next, links[i]); err != nil {
+		if err := os.Symlink(filepath.Base(next), links[i]); err != nil {
 			t.Skipf("directory symlinks are unavailable: %v", err)
 		}
 		next = links[i]
@@ -474,7 +477,9 @@ func TestValidateStoreDirectoryPathRejectsMemoizedSymlinkReusedTooDeep(t *testin
 		t.Fatalf("walk rejected %d allowed symlinks through a memoized symlink: %v", maxStoreSymlinkDepth, err)
 	}
 	_, err := newWalker(t).walk(links[0], 0, true)
-	requireErrorContains(t, err, "too many levels of allowed OSCORE store symlinks", links[middle])
+	// The error names links[middle] as reached through the resolved root.
+	requireErrorContains(t, err, "too many levels of allowed OSCORE store symlinks",
+		filepath.Base(links[middle])+`"`)
 }
 
 func TestValidateStoreDirectoryPathValidatesSymlinkReachedThroughTwoSymlinksOnce(t *testing.T) {
@@ -486,8 +491,17 @@ func TestValidateStoreDirectoryPathValidatesSymlinkReachedThroughTwoSymlinksOnce
 			t.Fatal(err)
 		}
 	}
-	if err := os.Symlink(target, filepath.Join(dir, "shared")); err != nil {
+	shared := filepath.Join(dir, "shared")
+	if err := os.Symlink(target, shared); err != nil {
 		t.Skipf("directory symlinks are unavailable: %v", err)
+	}
+	sharedInfo, lstatErr := os.Lstat(shared)
+	if lstatErr != nil {
+		t.Fatal(lstatErr)
+	}
+	sharedStat, ok := sharedInfo.Sys().(*syscall.Stat_t)
+	if !ok {
+		t.Fatalf("unexpected stat type %T", sharedInfo.Sys())
 	}
 	first := filepath.Join(root, "first")
 	second := filepath.Join(root, "second")
@@ -511,8 +525,14 @@ func TestValidateStoreDirectoryPathValidatesSymlinkReachedThroughTwoSymlinksOnce
 	if _, err := w.walk(viaSecond, 0, true); err != nil {
 		t.Fatalf("walk validated the shared symlink again: %v", err)
 	}
-	if len(w.validated) != 3 {
-		t.Fatalf("walk memoized %d symlinks, want 3: %v", len(w.validated), w.validated)
+	sharedEntries := 0
+	for id := range w.validated {
+		if id.dev == statDevice(sharedStat) && id.ino == sharedStat.Ino {
+			sharedEntries++
+		}
+	}
+	if sharedEntries != 1 {
+		t.Fatalf("walk memoized the shared symlink %d times, want once: %v", sharedEntries, w.validated)
 	}
 	err := validateStoreDirectoryPath(viaSecond, allowed)
 	requireErrorContains(t, err, "world-writable")
