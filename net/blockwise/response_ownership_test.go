@@ -397,6 +397,8 @@ func TestBlock2MultiBlockResponseWithoutETagIsRejected(t *testing.T) {
 
 func TestCheckBlock2Representation(t *testing.T) {
 	v1, v2 := []byte("version1"), []byte("version2")
+	protectedIdentity := blockProtectionIdentity{protected: true, identityKnown: true}
+	otherIdentity := blockProtectionIdentity{protected: true, identityKnown: true, senderIDSet: true, recipientID: "other"}
 	const (
 		accept = iota
 		restart
@@ -417,7 +419,12 @@ func TestCheckBlock2Representation(t *testing.T) {
 		repeatETag   bool
 		strict       bool
 		observe      *uint32
-		want         int
+		// identity and cachedIdentity are the protection of the block and
+		// of block 0.
+		identity       blockProtectionIdentity
+		cachedIdentity blockProtectionIdentity
+		awaitingBlock0 bool
+		want           int
 	}{
 		{name: "same ETag", code: codes.Content, cachedETag: v1, responseETag: v1, num: 1},
 		{name: "changed ETag in GET restarts", code: codes.Content, cachedETag: v1, responseETag: v2, num: 1, want: restart},
@@ -443,7 +450,14 @@ func TestCheckBlock2Representation(t *testing.T) {
 		{name: "code changed in OSCORE outer transfer", code: codes.Content, cachedCode: codes.Changed, num: 1, oscore: true, want: reject},
 		{name: "no ETag in 2.04 transfer", code: codes.Changed, more: true},
 		{name: "no ETag in 4.00 transfer", code: codes.BadRequest, more: true},
-		{name: "added ETag in 2.04 transfer", code: codes.Changed, responseETag: v1, want: reject},
+		{name: "added ETag in 2.04 transfer", code: codes.Changed, responseETag: v1, num: 1, want: reject},
+		{name: "block 0 adds an ETag", code: codes.Content, responseETag: v1, more: true, want: replace},
+		{name: "block 0 removes the ETag", code: codes.Content, cachedETag: v1, more: true, want: replace},
+		{name: "single block 0 without ETag after restart", code: codes.Content, cachedETag: v1, awaitingBlock0: true, want: replace},
+		{name: "protected block after plaintext block 0", code: codes.Content, cachedETag: v1, responseETag: v1, num: 1, identity: protectedIdentity, want: reject},
+		{name: "plaintext block after protected block 0", code: codes.Content, cachedETag: v1, responseETag: v1, num: 1, cachedIdentity: protectedIdentity, want: reject},
+		{name: "block of another OSCORE identity", code: codes.Content, num: 1, oscore: true, cachedIdentity: protectedIdentity, identity: otherIdentity, want: reject},
+		{name: "protected block 0 of another protection", code: codes.Content, more: true, identity: protectedIdentity, want: reject},
 		{name: "changed ETag in 2.04 transfer", code: codes.Changed, cachedETag: v1, responseETag: v2, more: true, num: 1, method: codes.POST, want: reject},
 	}
 	for _, test := range tests {
@@ -476,7 +490,7 @@ func TestCheckBlock2Representation(t *testing.T) {
 			}
 			cached.SetObserve(7)
 			cached.SetBody(memfile.New([]byte("old")))
-			mg := &messageGuard{Message: cached, representationRestarts: test.restarts}
+			mg := &messageGuard{Message: cached, representationRestarts: test.restarts, identity: test.cachedIdentity, awaitingBlock0: test.awaitingBlock0}
 			request := pool.NewMessage(context.Background())
 			method := test.method
 			if method == 0 {
@@ -484,10 +498,14 @@ func TestCheckBlock2Representation(t *testing.T) {
 			}
 			request.SetCode(method)
 
-			err := bw.checkBlock2Representation(response, mg, receivedBlock{num: test.num, more: test.more}, request)
+			err := bw.checkBlock2Representation(response, mg, receivedBlock{num: test.num, more: test.more, identity: test.identity}, request)
 			switch test.want {
 			case reject:
-				require.ErrorIs(t, err, ErrBlock2ETagMismatch)
+				if test.identity != test.cachedIdentity {
+					require.True(t, errors.Is(err, ErrMixedProtectionBlock2Transfer) || errors.Is(err, ErrBlock2ResponseIdentityMismatch), "%v", err)
+				} else {
+					require.ErrorIs(t, err, ErrBlock2ETagMismatch)
+				}
 				require.ErrorIs(t, err, ErrRequestEntityIncomplete)
 				require.Equal(t, test.restarts, mg.representationRestarts)
 			case restart:
@@ -511,8 +529,13 @@ func TestCheckBlock2Representation(t *testing.T) {
 				require.NoError(t, errS)
 				require.Zero(t, size, "the blocks of the old representation are dropped")
 				etag, errE := cached.GetOptionBytes(message.ETag)
-				require.NoError(t, errE)
-				require.Equal(t, test.responseETag, etag)
+				if test.responseETag == nil {
+					require.Error(t, errE, "the transfer takes the absence of the ETag of block 0")
+				} else {
+					require.NoError(t, errE)
+					require.Equal(t, test.responseETag, etag)
+				}
+				require.False(t, mg.awaitingBlock0)
 				format, errF := cached.ContentFormat()
 				require.NoError(t, errF)
 				require.Equal(t, message.AppJSON, format, "the transfer takes the options of block 0")

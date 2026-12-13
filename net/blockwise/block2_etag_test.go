@@ -2,6 +2,7 @@ package blockwise
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"net"
@@ -361,5 +362,81 @@ func TestBlock2BERTResponseETagChange(t *testing.T) {
 			require.Empty(t, errs)
 			require.Equal(t, [][]byte{{3, 4, 5}}, delivered)
 		})
+	}
+}
+
+// A block 0 defines the representation: one that adds or removes the ETag
+// replaces the transfer rather than being rejected.
+func TestBlock2ResponseBlock0ChangingETagPresenceReplacesTransfer(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		before []byte
+		after  []byte
+	}{
+		{name: "ETag added", before: nil, after: []byte("version2")},
+		{name: "ETag removed", before: []byte("version1"), after: nil},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			s := newStaleGuardTransfer(t, codes.Content, message.Block2)
+			etag := tt.before
+			s.etag = func(int64) []byte { return etag }
+			s.handle(s.t.Context(), 0, true, bytes.NewReader(bytes.Repeat([]byte{7}, 16)), 0)
+			etag = tt.after
+			s.first()
+			s.last()
+			require.Empty(t, s.errs)
+			require.Equal(t, [][]byte{staleGuardBody}, s.delivered)
+		})
+	}
+}
+
+// After a restart, the new representation may fit in a single block 0, which
+// a go-coap server sends without an ETag (see createFirstResponseBlock).
+func TestBlock2ResponseRestartToSingleBlockWithoutETag(t *testing.T) {
+	s := newStaleGuardTransfer(t, codes.Content, message.Block2)
+	etag := []byte("version1")
+	s.etag = func(int64) []byte { return etag }
+	s.first()
+	etag = []byte("version2")
+	resp := s.handle(s.t.Context(), 1, true, bytes.NewReader(bytes.Repeat([]byte{9}, 16)), 0)
+	require.Equal(t, codes.GET, resp.code)
+	require.Zero(t, resp.block2)
+	etag = nil
+	s.handle(s.t.Context(), 0, false, bytes.NewReader([]byte{4, 5}), 0)
+	require.Empty(t, s.errs)
+	require.Equal(t, [][]byte{{4, 5}}, s.delivered)
+}
+
+// Once Do returns, a failure of its response no longer reaches requests sent
+// with a context copied from its request, such as a stored registration.
+func TestDoResponseFailureEndsWithDo(t *testing.T) {
+	cc := newTestClient()
+	bw := New(cc, time.Minute, func(error) {}, nil)
+	remote := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5683}
+	request := cc.AcquireMessage(t.Context())
+	defer cc.ReleaseMessage(request)
+	request.SetCode(codes.GET)
+	request.SetToken(message.Token("late"))
+	require.NoError(t, request.SetPath("/resource"))
+	key, err := getExchangeKey(request.Token(), remote)
+	require.NoError(t, err)
+
+	var copied context.Context
+	var fail func(error)
+	_, err = bw.Do(request, SZX16, 1152, remote, func(req *pool.Message) (*pool.Message, error) {
+		copied = req.Context()
+		require.NotNil(t, ResponseFailed(copied))
+		e := bw.sendingMessagesCache.Load(key)
+		require.NotNil(t, e)
+		fail = e.Data().fail
+		return nil, errors.New("no response")
+	})
+	require.Error(t, err)
+	fail(ErrBlock2ETagMismatch)
+	require.Nil(t, ResponseFailed(copied), "a copy of the request does not see a failure after Do returned")
+	select {
+	case errF := <-ResponseFailed(copied):
+		t.Fatalf("stale failure %v", errF)
+	default:
 	}
 }

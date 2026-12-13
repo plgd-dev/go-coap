@@ -129,3 +129,98 @@ func TestGetBlock2ResponseWithoutETag(t *testing.T) {
 		}
 	}
 }
+
+// serveChangingBlock2 answers a GET for block 0 first with block 0 of a
+// representation sent in blocks with ETag "v1", a GET for block 1 with block 1
+// of another one with ETag "v2", and a later GET for block 0 with a newer
+// representation that fits in one block, without an ETag, as a go-coap server
+// sends such a response: with a Block2 option when withBlock2 is set, as one
+// that fills the block, and otherwise without one.
+func serveChangingBlock2(server net.PacketConn, withBlock2 bool) {
+	buf := make([]byte, 2048)
+	block0Requests := 0
+	for {
+		n, addr, err := server.ReadFrom(buf)
+		if err != nil {
+			return
+		}
+		req := message.Message{Options: make(message.Options, 0, 16)}
+		if _, err = coder.DefaultCoder.Decode(buf[:n], &req); err != nil || req.Code != codes.GET {
+			continue
+		}
+		var num int64
+		if value, errB := req.Options.GetUint32(message.Block2); errB == nil {
+			if _, num, _, errB = blockwise.DecodeBlockOption(value); errB != nil {
+				return
+			}
+		}
+		var etag []byte
+		payload, more := etaglessLast, false
+		switch {
+		case num > 0:
+			etag = []byte("v2")
+			payload = bytes.Repeat([]byte{8}, 16)
+			more = true
+		case block0Requests == 0:
+			etag = []byte("v1")
+			payload, more = etaglessFirst, true
+		}
+		if num == 0 {
+			block0Requests++
+		}
+		value, err := blockwise.EncodeBlockOption(blockwise.SZX16, num, more)
+		if err != nil {
+			return
+		}
+		var encoded [4]byte
+		size, err := message.EncodeUint32(encoded[:], value)
+		if err != nil {
+			return
+		}
+		options := message.Options{{ID: message.Block2, Value: encoded[:size]}}
+		if !withBlock2 && etag == nil {
+			options = nil
+		}
+		if etag != nil {
+			options = append(message.Options{{ID: message.ETag, Value: etag}}, options...)
+		}
+		resp := message.Message{
+			Code: codes.Content, Type: message.Acknowledgement, MessageID: req.MessageID, Token: req.Token,
+			Options: options, Payload: payload,
+		}
+		out := make([]byte, 2048)
+		k, err := coder.DefaultCoder.Encode(resp, out)
+		if err != nil {
+			return
+		}
+		_, _ = server.WriteTo(out[:k], addr)
+	}
+}
+
+// When the representation changes during a Get, the client starts again from
+// block 0 and gets the newer representation, also when it fits in one block
+// without an ETag.
+func TestGetBlock2ResponseRestartsToShorterRepresentation(t *testing.T) {
+	for _, tt := range []struct{ strict, withBlock2 bool }{{false, true}, {false, false}, {true, true}, {true, false}} {
+		strict := tt.strict
+		t.Run(fmt.Sprintf("strict=%v/block2=%v", strict, tt.withBlock2), func(t *testing.T) {
+			server, err := net.ListenPacket("udp", "127.0.0.1:0")
+			require.NoError(t, err)
+			defer server.Close()
+			go serveChangingBlock2(server, tt.withBlock2)
+			cc, err := udp.Dial(server.LocalAddr().String(),
+				options.WithBlockwise(true, blockwise.SZX16, time.Minute),
+				options.WithBlockwiseRequireBlock2ETag(strict))
+			require.NoError(t, err)
+			defer cc.Close()
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			resp, err := cc.Get(ctx, "/resource")
+			require.NoError(t, err)
+			defer cc.ReleaseMessage(resp)
+			body, err := resp.ReadBody()
+			require.NoError(t, err)
+			require.Equal(t, etaglessLast, body, "only the newer representation is delivered")
+		})
+	}
+}

@@ -44,6 +44,16 @@ var (
 	// protected and plaintext request blocks.
 	ErrMixedProtectionBlock1Transfer = errors.New("Block1 transfer mixes protected and plaintext messages")
 
+	// ErrMixedProtectionBlock2Transfer indicates that a response received in
+	// Block2 blocks mixes protected and plaintext blocks. It wraps
+	// ErrRequestEntityIncomplete.
+	ErrMixedProtectionBlock2Transfer = fmt.Errorf("%w: Block2 transfer mixes protected and plaintext messages", ErrRequestEntityIncomplete)
+
+	// ErrBlock2ResponseIdentityMismatch indicates that a response received in
+	// Block2 blocks mixes blocks protected under different OSCORE identities.
+	// It wraps ErrRequestEntityIncomplete.
+	ErrBlock2ResponseIdentityMismatch = fmt.Errorf("%w: Block2 response mixes OSCORE identities", ErrRequestEntityIncomplete)
+
 	// ErrBlock1TransferIdentityMismatch indicates that a Block1 transfer mixes
 	// requests authenticated under different OSCORE identities.
 	ErrBlock1TransferIdentityMismatch = errors.New("Block1 transfer uses different OSCORE identities")

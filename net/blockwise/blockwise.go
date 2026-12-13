@@ -1180,6 +1180,7 @@ func (b *BlockWise[C]) Do(r *pool.Message, maxSzx SZX, maxMessageSize uint32, re
 	failure := &responseFailure{parent: requestCtx, failed: make(chan error, 1)}
 	r.SetContext(context.WithValue(parentCtx, responseFailureKey{}, failure))
 	defer r.SetContext(requestCtx)
+	defer failure.finish()
 	sending := newSendingMessage(r)
 	sending.trackedRequest = true
 	sending.fail = failure.fail
@@ -1229,18 +1230,35 @@ func (b *BlockWise[C]) Do(r *pool.Message, maxSzx SZX, maxMessageSize uint32, re
 }
 
 // responseFailure is the value of responseFailureKey in the context Do gives
-// its request while it waits for the response. parent is the context the
-// request had before.
+// its request while it waits for the response. Copies of the request made
+// during Do keep it, so once Do returns it is done: it takes no more errors,
+// and ResponseFailed no longer returns its channel.
 type responseFailure struct {
+	// parent is the context the request had before; Do restores it, and
+	// tests compare it.
 	parent context.Context
 	failed chan error
+	done   atomic.Bool
 }
 
 type responseFailureKey struct{}
 
 func (f *responseFailure) fail(err error) {
+	if f.done.Load() {
+		return
+	}
 	select {
 	case f.failed <- err:
+	default:
+	}
+}
+
+// finish makes f done and drops an error it took that nobody received.
+func (f *responseFailure) finish() {
+	f.done.Store(true)
+	select {
+	case err := <-f.failed:
+		_ = err // nobody waits for it any more
 	default:
 	}
 }
@@ -1254,7 +1272,7 @@ func ResponseFailed(ctx context.Context) <-chan error {
 	if ctx == nil {
 		return nil
 	}
-	if f, ok := ctx.Value(responseFailureKey{}).(*responseFailure); ok {
+	if f, ok := ctx.Value(responseFailureKey{}).(*responseFailure); ok && !f.done.Load() {
 		return f.failed
 	}
 	return nil
@@ -5723,13 +5741,15 @@ func isRestartableBlock2Request(request *pool.Message) bool {
 // checkBlock2Representation checks that block r of a response received in
 // Block2 blocks comes from the representation of the blocks received before
 // it, held in mg (RFC 7959 section 2.4). Every block must keep the response
-// code, the ETag and its presence; with SetRequireBlock2ETag, every block but
-// the last of a 2.05 response must carry an ETag. When only the value of the
-// ETag changed, the representation changed: a block 0 replaces the transfer,
-// and a later block of a response to GET starts it again from block 0 (see
-// restartBlock2Transfer). Otherwise it returns ErrBlock2ETagMismatch. A block
-// with the OSCORE option is checked only for its code: its ETag is protected
-// inside it, and OSCORE verifies the reassembled message.
+// code and its OSCORE protection and identity, and every block after block 0
+// its ETag and its presence; with SetRequireBlock2ETag, every block but the
+// last of a 2.05 response must carry an ETag. A block 0 whose ETag differs,
+// also in its presence, starts a new representation and replaces the
+// transfer. When the ETag of a later block of a response to GET changes, the
+// transfer starts again from block 0 (see restartBlock2Transfer). Otherwise it
+// returns ErrBlock2ETagMismatch. A block with the OSCORE option is not checked
+// for its ETag: that is protected inside it, and OSCORE verifies the
+// reassembled message.
 //
 // A block 0 with the Observe option starts a transfer of its own (see
 // handleObserveResponse), so a block 0 that reaches an existing transfer is
@@ -5739,29 +5759,50 @@ func (b *BlockWise[C]) checkBlock2Representation(r *pool.Message, mg *messageGua
 	if r.Code() != cached.Code() {
 		return fmt.Errorf("%w: response code changed from %v to %v", ErrBlock2ETagMismatch, cached.Code(), r.Code())
 	}
+	if err := checkBlock2Protection(mg, block); err != nil {
+		return err
+	}
 	if r.HasOption(message.OSCORE) {
 		return nil
 	}
 	etag, has := block2ETag(r)
-	cachedETag, cachedHas := block2ETag(cached)
 	if block.more && !has && b.requiresBlock2ETag(r.Code()) {
 		return fmt.Errorf("%w: non-final block has no ETag", ErrBlock2ETagMismatch)
+	}
+	cachedETag, cachedHas := block2ETag(cached)
+	sameETag := has == cachedHas && bytes.Equal(etag, cachedETag)
+	if block.num == 0 {
+		// Block 0 defines the representation: one whose ETag differs,
+		// also in its presence, replaces the transfer, and the block 0 the
+		// transfer restarted for gives it its options.
+		if !sameETag {
+			return b.replaceBlock2Representation(r, mg, block)
+		}
+		if mg.awaitingBlock0 {
+			adoptBlock0Options(r, mg)
+		}
+		return nil
 	}
 	if has != cachedHas {
 		return fmt.Errorf("%w: ETag added or removed", ErrBlock2ETagMismatch)
 	}
-	if has && !bytes.Equal(etag, cachedETag) {
-		if block.num == 0 {
-			return b.replaceBlock2Representation(r, mg, block)
-		}
-		if !isRestartableBlock2Request(sentRequest) || mg.representationRestarts >= maxBlock2RepresentationRestarts {
-			return fmt.Errorf("%w: ETag changed", ErrBlock2ETagMismatch)
-		}
-		return b.restartBlock2Transfer(r, mg, block)
+	if sameETag {
+		return nil
 	}
-	if block.num == 0 && mg.awaitingBlock0 {
-		// The block 0 of the representation the transfer restarted with.
-		adoptBlock0Options(r, mg)
+	if !isRestartableBlock2Request(sentRequest) || mg.representationRestarts >= maxBlock2RepresentationRestarts {
+		return fmt.Errorf("%w: ETag changed", ErrBlock2ETagMismatch)
+	}
+	return b.restartBlock2Transfer(r, mg, block)
+}
+
+// checkBlock2Protection checks that block is protected like the blocks of the
+// transfer in mg: by OSCORE or not, and then under the same identity.
+func checkBlock2Protection(mg *messageGuard, block receivedBlock) error {
+	if mg.identity.protected != block.identity.protected {
+		return ErrMixedProtectionBlock2Transfer
+	}
+	if mg.identity != block.identity {
+		return ErrBlock2ResponseIdentityMismatch
 	}
 	return nil
 }
