@@ -1171,16 +1171,11 @@ func (b *BlockWise[C]) Do(r *pool.Message, maxSzx SZX, maxMessageSize uint32, re
 	// the channel ResponseFailed finds in the context of the request. The
 	// context is only given a value, not a cancellation, so nothing that
 	// keeps a copy of the request after Do returns is ended by it.
-	requestCtx := r.Context()
-	parentCtx := requestCtx
-	if parentCtx == nil {
-		parentCtx = context.Background()
-	}
-	expire, _ := parentCtx.Deadline()
-	failure := &responseFailure{parent: requestCtx, failed: make(chan error, 1)}
-	r.SetContext(context.WithValue(parentCtx, responseFailureKey{}, failure))
-	defer r.SetContext(requestCtx)
+	failure := newResponseFailure()
+	defer r.SetContext(r.Context())
+	r.SetContext(withResponseFailure(r.Context(), failure))
 	defer failure.finish()
+	expire, _ := r.Context().Deadline()
 	sending := newSendingMessage(r)
 	sending.trackedRequest = true
 	sending.fail = failure.fail
@@ -1230,62 +1225,107 @@ func (b *BlockWise[C]) Do(r *pool.Message, maxSzx SZX, maxMessageSize uint32, re
 }
 
 // responseFailure is the value of responseFailureKey in the context Do gives
-// its request while it waits for the response. Copies of the request made
-// during Do keep it, so once Do returns it is done: it takes no more errors,
-// and ResponseFailed no longer returns its channel.
+// its request while it waits for the response. It takes the first error that
+// rejects the response and closes failed, so every receiver sees it, such as
+// the wait for the response and the wait for the ACK of the request. Copies
+// of the request made during Do keep it, so once Do returns it is done: it
+// takes no more errors, and ResponseFailed no longer returns its channel.
 type responseFailure struct {
-	// parent is the context the request had before; Do restores it, and
-	// tests compare it.
-	parent context.Context
-	failed chan error
+	once   sync.Once
+	failed chan struct{}
+	err    error
 	done   atomic.Bool
 }
 
+func newResponseFailure() *responseFailure {
+	return &responseFailure{failed: make(chan struct{})}
+}
+
 type responseFailureKey struct{}
+
+// responseFailureContext is the context Do gives its request: the context the
+// request had, with failure as the value of responseFailureKey.
+type responseFailureContext struct {
+	context.Context
+	failure *responseFailure
+}
+
+func (c responseFailureContext) Value(key any) any {
+	if key == (responseFailureKey{}) {
+		return c.failure
+	}
+	return c.Context.Value(key)
+}
+
+// withResponseFailure returns ctx, or the background context when it is nil,
+// with failure as the value of responseFailureKey.
+func withResponseFailure(ctx context.Context, failure *responseFailure) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return responseFailureContext{Context: ctx, failure: failure}
+}
 
 func (f *responseFailure) fail(err error) {
 	if f.done.Load() {
 		return
 	}
+	f.once.Do(func() {
+		f.err = err
+		close(f.failed)
+	})
+}
+
+// finish makes f done.
+func (f *responseFailure) finish() {
+	f.done.Store(true)
+}
+
+// error returns the error that failed f, or nil when nothing failed it.
+func (f *responseFailure) error() error {
 	select {
-	case f.failed <- err:
+	case <-f.failed:
+		return f.err
 	default:
+		return nil
 	}
 }
 
-// finish makes f done and drops an error it took that nobody received.
-func (f *responseFailure) finish() {
-	f.done.Store(true)
-	select {
-	case err := <-f.failed:
-		_ = err // nobody waits for it any more
-	default:
+func responseFailureOf(ctx context.Context) *responseFailure {
+	if ctx == nil {
+		return nil
 	}
+	f, _ := ctx.Value(responseFailureKey{}).(*responseFailure)
+	return f
 }
 
 // responseFailureCallback returns the fail function of the Do that sends the
 // request with ctx, or nil when no Do sends it.
 func responseFailureCallback(ctx context.Context) func(error) {
-	if ctx == nil {
-		return nil
-	}
-	if f, ok := ctx.Value(responseFailureKey{}).(*responseFailure); ok {
+	if f := responseFailureOf(ctx); f != nil {
 		return f.fail
 	}
 	return nil
 }
 
-// ResponseFailed returns the channel that receives the error that rejected
-// the Block2 response to the request with ctx, a request that Do sends, such
-// as ErrBlock2ETagMismatch, or nil for another request. The do function given
-// to Do returns that error when the channel receives it, rather than waiting
-// for a response that will not be delivered.
-func ResponseFailed(ctx context.Context) <-chan error {
-	if ctx == nil {
-		return nil
-	}
-	if f, ok := ctx.Value(responseFailureKey{}).(*responseFailure); ok && !f.done.Load() {
+// ResponseFailed returns the channel that is closed when the Block2 response
+// to the request with ctx, a request that Do sends, is rejected, or nil for
+// another request or once Do returned. ResponseError then returns the error
+// that rejected it, such as ErrBlock2ETagMismatch. The do function given to
+// Do returns that error when the channel is closed, rather than waiting for a
+// response that will not be delivered; any number of waits may select on it.
+func ResponseFailed(ctx context.Context) <-chan struct{} {
+	if f := responseFailureOf(ctx); f != nil && !f.done.Load() {
 		return f.failed
+	}
+	return nil
+}
+
+// ResponseError returns the error that rejected the Block2 response to the
+// request with ctx once ResponseFailed is closed, and nil otherwise.
+func ResponseError(ctx context.Context) error {
+	if f := responseFailureOf(ctx); f != nil {
+		return f.error()
 	}
 	return nil
 }
@@ -5827,7 +5867,7 @@ func checkBlock2Protection(mg *messageGuard, block receivedBlock) error {
 		return ErrMixedProtectionBlock2Transfer
 	}
 	if mg.identity != block.identity {
-		return fmt.Errorf("%w: %w", ErrRequestEntityIncomplete, ErrBlock2TransferIdentityMismatch)
+		return fmt.Errorf("%w: %w", ErrBlock2TransferIdentityMismatch, ErrRequestEntityIncomplete)
 	}
 	return nil
 }

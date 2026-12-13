@@ -653,12 +653,13 @@ an unpaired Block2 response is not accepted.
 A response received in Block2 blocks is assembled only from blocks that agree
 on their representation (RFC 7959 §2.4):
 
-- Block 0 defines the representation: its response code and its ETag, or
-  the absence of one. A new block 0 always replaces what the transfer held,
-  and the transfer takes its response code and options, whatever the earlier
-  blocks carried. As for any elective option, an ETag whose length is outside
-  1 to 8 bytes is ignored (RFC 7252 §5.4.3), and of repeated ETags only the
-  first counts (RFC 7252 §5.4.5).
+- Block 0 defines the representation: its response code and its ETag, or the
+  absence of one. A block 0 whose response code or ETag, also in its presence,
+  differs from that of the transfer replaces what the transfer held, and the
+  transfer takes its response code and options; an identical block 0 does not
+  reset the transfer. As for any elective option, an ETag whose length is
+  outside 1 to 8 bytes is ignored (RFC 7252 §5.4.3), and of repeated ETags
+  only the first counts (RFC 7252 §5.4.5).
 - Every later block must carry the response code of block 0 and its ETag, or
   no ETag when block 0 has none.
 - When only the value of the ETag of a later block changes, the

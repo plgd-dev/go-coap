@@ -435,9 +435,42 @@ func TestDoResponseFailureEndsWithDo(t *testing.T) {
 	require.Error(t, err)
 	fail(ErrBlock2ETagMismatch)
 	require.Nil(t, ResponseFailed(copied), "a copy of the request does not see a failure after Do returned")
-	select {
-	case errF := <-ResponseFailed(copied):
-		t.Fatalf("stale failure %v", errF)
-	default:
-	}
+	require.NoError(t, ResponseError(copied))
+}
+
+// Every wait that selects on ResponseFailed, such as the wait for the
+// response and the wait for the ACK of the request, sees the rejection.
+func TestDoResponseFailureReachesEveryReceiver(t *testing.T) {
+	cc := newTestClient()
+	bw := New(cc, time.Minute, func(error) {}, nil)
+	remote := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5683}
+	request := cc.AcquireMessage(t.Context())
+	defer cc.ReleaseMessage(request)
+	request.SetCode(codes.GET)
+	request.SetToken(message.Token("broadcast"))
+	require.NoError(t, request.SetPath("/resource"))
+	key, err := getExchangeKey(request.Token(), remote)
+	require.NoError(t, err)
+
+	_, err = bw.Do(request, SZX16, 1152, remote, func(req *pool.Message) (*pool.Message, error) {
+		ctx := req.Context()
+		require.NoError(t, ResponseError(ctx), "nothing failed yet")
+		const receivers = 3
+		errs := make(chan error, receivers)
+		for range receivers {
+			go func() {
+				<-ResponseFailed(ctx)
+				errs <- ResponseError(ctx)
+			}()
+		}
+		e := bw.sendingMessagesCache.Load(key)
+		require.NotNil(t, e)
+		e.Data().fail(ErrBlock2ETagMismatch)
+		e.Data().fail(errors.New("a later failure is ignored"))
+		for range receivers {
+			require.ErrorIs(t, <-errs, ErrBlock2ETagMismatch)
+		}
+		return nil, ResponseError(ctx)
+	})
+	require.ErrorIs(t, err, ErrBlock2ETagMismatch)
 }

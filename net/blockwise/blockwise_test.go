@@ -58,9 +58,9 @@ func fromPoolMessage(m *pool.Message) *testmessage {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if failure, ok := ctx.Value(responseFailureKey{}).(*responseFailure); ok {
+	if c, ok := ctx.(responseFailureContext); ok {
 		// The context Do gives the request while it waits for the response.
-		ctx = failure.parent
+		ctx = c.Context
 	}
 	return &testmessage{
 		code:     m.Code(),

@@ -381,8 +381,8 @@ func TestBlock2MultiBlockResponseWithoutETagIsRejected(t *testing.T) {
 		answered = writer.Message().IsModified()
 		// A client waits for the response or for ResponseFailed.
 		select {
-		case errF := <-ResponseFailed(req.Context()):
-			return nil, errF
+		case <-ResponseFailed(req.Context()):
+			return nil, ResponseError(req.Context())
 		default:
 			return nil, errNoResponse
 		}
@@ -434,8 +434,8 @@ func TestBlock2ObserveResponseWithoutETagFailsDo(t *testing.T) {
 		answered = writer.Message().IsModified()
 		// A client waits for the response or for ResponseFailed.
 		select {
-		case errF := <-ResponseFailed(req.Context()):
-			return nil, errF
+		case <-ResponseFailed(req.Context()):
+			return nil, ResponseError(req.Context())
 		default:
 			return nil, errNoResponse
 		}
@@ -501,6 +501,10 @@ func TestCheckBlock2Representation(t *testing.T) {
 		{name: "code changed", code: codes.Content, cachedCode: codes.Changed, cachedETag: v1, responseETag: v1, num: 1, want: reject},
 		{name: "no ETag in OSCORE outer transfer", code: codes.Content, more: true, num: 1, oscore: true},
 		{name: "code changed in OSCORE outer transfer", code: codes.Content, cachedCode: codes.Changed, num: 1, oscore: true, want: reject},
+		{name: "empty ETag in a later block is absent", code: codes.Content, cachedETag: v1, responseETag: []byte{}, num: 1, want: reject},
+		{name: "empty ETag in a later block of a transfer without ETag", code: codes.Content, responseETag: []byte{}, num: 1, more: true},
+		{name: "empty ETag in a non-final block in strict mode", code: codes.Content, responseETag: []byte{}, num: 1, more: true, strict: true, want: reject},
+		{name: "block 0 with empty ETag replaces a tagged transfer", code: codes.Content, cachedETag: v1, responseETag: []byte{}, more: true, want: replace},
 		{name: "block 0 with another code replaces", code: codes.Content, cachedCode: codes.Changed, cachedETag: v1, responseETag: v1, more: true, want: replace},
 		{name: "block 0 with another code and no ETag replaces", code: codes.NotFound, cachedETag: v1, more: true, want: replace},
 		{name: "OSCORE block 0 with another code replaces", code: codes.Content, cachedCode: codes.Changed, more: true, oscore: true, want: replace},
@@ -522,7 +526,7 @@ func TestCheckBlock2Representation(t *testing.T) {
 			bw.SetRequireBlock2ETag(test.strict)
 			response := pool.NewMessage(context.Background())
 			response.SetCode(test.code)
-			if len(test.responseETag) > 0 {
+			if test.responseETag != nil {
 				response.SetOptionBytes(message.ETag, test.responseETag)
 			}
 			if test.repeatETag {
