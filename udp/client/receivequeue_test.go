@@ -118,10 +118,126 @@ func TestProcessNonBlockingHandlesPiggybackedResponseWhenQueueIsFull(t *testing.
 		require.FailNow(t, "the piggybacked response must be handled while the queued messages wait")
 	}
 	require.True(t, cc.receivedMessageQueueFull())
+	require.Eventually(t, func() bool { return cc.fullQueueBypasses.Load() == 0 }, time.Second, time.Millisecond)
 
 	// The request is answered, so a duplicate of its ACK is dropped as any
 	// other message.
 	require.ErrorIs(t, cc.ProcessNonBlocking(nil, piggybacked), ErrReceivedMessageQueueFull)
+}
+
+// While maxFullQueueBypasses responses are handled outside the full queue, a
+// further piggybacked response is dropped before its message ID handler is
+// removed: the request is still retransmitted, so its response comes again
+// and is handled once a reservation is free.
+func TestProcessNonBlockingDropsPiggybackedResponseOverBypassLimit(t *testing.T) {
+	const ackMID = 126
+	cc, handlerStarted, release, acknowledged := newQueueFullTestConn(t, 1, message.Token{0x05}, ackMID)
+	defer close(release)
+
+	saturateReceivedMessageQueue(t, cc, handlerStarted,
+		marshalTestDatagram(t, message.Message{Code: codes.GET, Type: message.NonConfirmable, MessageID: 1, Token: message.Token{0x10}}),
+		marshalTestDatagram(t, message.Message{Code: codes.GET, Type: message.NonConfirmable, MessageID: 2, Token: message.Token{0x11}}))
+
+	piggybacked := marshalTestDatagram(t, message.Message{
+		Code: codes.Content, Type: message.Acknowledgement, MessageID: ackMID, Token: message.Token{0x05},
+	})
+	cc.fullQueueBypasses.Store(maxFullQueueBypasses)
+	require.ErrorIs(t, cc.ProcessNonBlocking(nil, piggybacked), ErrReceivedMessageQueueFull)
+	require.Equal(t, int32(maxFullQueueBypasses), cc.fullQueueBypasses.Load())
+	_, pending := cc.midHandlerContainer.Load(ackMID)
+	require.True(t, pending)
+	select {
+	case ackErr := <-acknowledged:
+		require.FailNow(t, "dropped ACK must not acknowledge the request", "got %v", ackErr)
+	default:
+	}
+
+	cc.fullQueueBypasses.Store(0)
+	require.NoError(t, cc.ProcessNonBlocking(nil, piggybacked))
+	select {
+	case ackErr := <-acknowledged:
+		require.NoError(t, ackErr)
+	case <-time.After(time.Second):
+		require.FailNow(t, "piggybacked response did not acknowledge the request")
+	}
+}
+
+// An ACK of a confirmable response of ours, such as a notification, carries no
+// response (RFC 7252 section 5.2.1): one with a response code does not bypass
+// a full queue and leaves the message ID handler of the notification in place.
+func TestProcessNonBlockingDropsACKWithCodeOfNotificationWhenQueueIsFull(t *testing.T) {
+	const ackMID = 127
+	cc, handlerStarted, release, _ := newQueueFullTestConn(t, 1, message.Token{0x06}, 1000)
+	defer close(release)
+
+	notification := cc.AcquireMessage(context.Background())
+	t.Cleanup(func() { cc.ReleaseMessage(notification) })
+	notification.SetType(message.Confirmable)
+	notification.SetCode(codes.Content)
+	notification.SetToken(message.Token{0x07})
+	notification.SetMessageID(ackMID)
+	closeFn, _, err := cc.prepareWriteMessage(notification, func(*responsewriter.ResponseWriter[*Conn], *pool.Message) {}, make(chan error, 1), nil)
+	require.NoError(t, err)
+	t.Cleanup(closeFn)
+
+	saturateReceivedMessageQueue(t, cc, handlerStarted,
+		marshalTestDatagram(t, message.Message{Code: codes.GET, Type: message.NonConfirmable, MessageID: 1, Token: message.Token{0x10}}),
+		marshalTestDatagram(t, message.Message{Code: codes.GET, Type: message.NonConfirmable, MessageID: 2, Token: message.Token{0x11}}))
+
+	ack := marshalTestDatagram(t, message.Message{
+		Code: codes.Content, Type: message.Acknowledgement, MessageID: ackMID, Token: message.Token{0x07},
+	})
+	require.ErrorIs(t, cc.ProcessNonBlocking(nil, ack), ErrReceivedMessageQueueFull)
+	require.Zero(t, cc.fullQueueBypasses.Load())
+	_, pending := cc.midHandlerContainer.Load(ackMID)
+	require.True(t, pending)
+}
+
+// A reserved response that its message ID handler did not match, because the
+// handler expired after the reservation, is dropped as before and returns the
+// reservation.
+func TestPushReceivedMessageDropsUnmatchedResponseWithBypass(t *testing.T) {
+	cc, handlerStarted, release, _ := newQueueFullTestConn(t, 1, message.Token{0x08}, 128)
+	defer close(release)
+	saturateReceivedMessageQueue(t, cc, handlerStarted,
+		marshalTestDatagram(t, message.Message{Code: codes.GET, Type: message.NonConfirmable, MessageID: 1, Token: message.Token{0x10}}),
+		marshalTestDatagram(t, message.Message{Code: codes.GET, Type: message.NonConfirmable, MessageID: 2, Token: message.Token{0x11}}))
+
+	bypass := cc.reserveFullQueueBypass()
+	require.NotNil(t, bypass)
+	resp := cc.AcquireMessage(context.Background())
+	resp.SetType(message.Acknowledgement)
+	resp.SetCode(codes.Content)
+	resp.SetToken(message.Token{0x08})
+	resp.SetMessageID(128)
+	require.ErrorIs(t, cc.pushReceivedMessage(resp, true, bypass), ErrReceivedMessageQueueFull)
+	bypass.release()
+	require.Zero(t, cc.fullQueueBypasses.Load())
+}
+
+// Once dispatch has stopped, as the connection closes, a matched response
+// that cannot be handled outside the queue is released without an error: its
+// request is already acknowledged, so it is not a message the peer repeats.
+func TestHandleOutsideQueueAfterDispatchStopped(t *testing.T) {
+	session := newRecordingSession()
+	t.Cleanup(func() { _ = session.Close() })
+	cfg := DefaultConfig
+	cfg.Errors = func(error) {}
+	var handled atomic.Int32
+	cfg.Handler = func(*responsewriter.ResponseWriter[*Conn], *pool.Message) { handled.Add(1) }
+	cc := NewConnWithOpts(session, &cfg)
+	t.Cleanup(func() { _ = cc.Close() })
+	cc.receivedMessageReader.StopAndWait()
+
+	bypass := cc.reserveFullQueueBypass()
+	require.NotNil(t, bypass)
+	resp := cc.AcquireMessage(context.Background())
+	resp.SetType(message.Acknowledgement)
+	resp.SetCode(codes.Content)
+	require.NoError(t, cc.handleOutsideQueue(resp, bypass))
+	bypass.release()
+	require.Zero(t, cc.fullQueueBypasses.Load())
+	require.Zero(t, handled.Load())
 }
 
 // Only a response that answers a pending request bypasses a full queue: an ACK
@@ -214,12 +330,15 @@ func TestProcessNonBlockingDropsOSCORERequestBeforeReplayState(t *testing.T) {
 }
 
 // An unbuffered queue cannot report free capacity before receive state is
-// committed, so the connection keeps room for one message and a piggybacked
-// response that cannot be queued still leaves the request retransmitting.
+// committed, so the connection keeps room for one message. A piggybacked
+// response that finds it taken is still handled outside the queue.
 func TestProcessNonBlockingUnbufferedQueueHandlesPiggybackedResponse(t *testing.T) {
 	const ackMID = 124
 	cc, handlerStarted, release, acknowledged := newQueueFullTestConn(t, 0, message.Token{0x02}, ackMID)
 	defer close(release)
+	responses, removeHandler, err := client.RegisterRequestHandler(message.Token{0x02}, cc.tokenHandlerContainer, &cc.tokenlessHandler)
+	require.NoError(t, err)
+	defer func() { _ = removeHandler(nil) }()
 
 	first := marshalTestDatagram(t, message.Message{Code: codes.GET, Type: message.NonConfirmable, MessageID: 1, Token: message.Token{0x10}})
 	require.Eventually(t, func() bool { return cc.ProcessNonBlocking(nil, first) == nil }, time.Second, time.Millisecond)
@@ -242,6 +361,17 @@ func TestProcessNonBlockingUnbufferedQueueHandlesPiggybackedResponse(t *testing.
 		require.NoError(t, ackErr)
 	case <-time.After(time.Second):
 		require.FailNow(t, "piggybacked response did not acknowledge the request")
+	}
+	_, pending := cc.midHandlerContainer.Load(ackMID)
+	require.False(t, pending)
+	select {
+	case resp := <-responses:
+		body, err := resp.ReadBody()
+		require.NoError(t, err)
+		require.Equal(t, []byte("piggybacked"), body)
+		cc.ReleaseMessage(resp)
+	case <-time.After(time.Second):
+		require.FailNow(t, "the piggybacked response was not delivered")
 	}
 }
 
