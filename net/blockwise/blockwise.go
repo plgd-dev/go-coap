@@ -1243,31 +1243,17 @@ func newResponseFailure() *responseFailure {
 
 type responseFailureKey struct{}
 
-// responseFailureContext is the context Do gives its request: the context the
-// request had, with failure as the value of responseFailureKey.
-type responseFailureContext struct {
-	context.Context
-	failure *responseFailure
-}
-
-func (c responseFailureContext) Value(key any) any {
-	if key == (responseFailureKey{}) {
-		return c.failure
-	}
-	return c.Context.Value(key)
-}
-
 // withResponseFailure returns ctx, or the background context when it is nil,
 // with failure as the value of responseFailureKey.
 func withResponseFailure(ctx context.Context, failure *responseFailure) context.Context {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	return responseFailureContext{Context: ctx, failure: failure}
+	return context.WithValue(ctx, responseFailureKey{}, failure)
 }
 
 func (f *responseFailure) fail(err error) {
-	if f.done.Load() {
+	if err == nil || f.done.Load() {
 		return
 	}
 	f.once.Do(func() {
@@ -5804,8 +5790,7 @@ func isRestartableBlock2Request(request *pool.Message) bool {
 // of a response to GET changes, the transfer starts again from block 0 (see
 // restartBlock2Transfer). Otherwise it returns ErrBlock2ETagMismatch. A block
 // with the OSCORE option is not checked for its ETag: that is protected inside
-// it, and OSCORE verifies the
-// reassembled message.
+// it, and OSCORE verifies the reassembled message.
 //
 // A block 0 with the Observe option starts a transfer of its own (see
 // handleObserveResponse), so a block 0 that reaches an existing transfer is

@@ -465,6 +465,8 @@ func TestDoResponseFailureReachesEveryReceiver(t *testing.T) {
 		}
 		e := bw.sendingMessagesCache.Load(key)
 		require.NotNil(t, e)
+		e.Data().fail(nil)
+		require.NoError(t, ResponseError(ctx), "a nil error does not fail the request")
 		e.Data().fail(ErrBlock2ETagMismatch)
 		e.Data().fail(errors.New("a later failure is ignored"))
 		for range receivers {

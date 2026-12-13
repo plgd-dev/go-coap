@@ -58,9 +58,10 @@ func fromPoolMessage(m *pool.Message) *testmessage {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if c, ok := ctx.(responseFailureContext); ok {
-		// The context Do gives the request while it waits for the response.
-		ctx = c.Context
+	if ctx.Value(responseFailureKey{}) != nil {
+		// The context Do gives the request while it waits for the response;
+		// the requests of these tests have the background context.
+		ctx = context.Background()
 	}
 	return &testmessage{
 		code:     m.Code(),
