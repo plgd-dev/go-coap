@@ -2606,28 +2606,38 @@ func (b *BlockWise[C]) trackWrittenResponseReserving(response *pool.Message, end
 //
 // The transfer of a request without a token is stored under a key derived
 // from the request (scoped to its OSCORE identity), which a later request of
-// the same resource maps to again, so it is dropped. The transfer of a request
+// the same resource maps to again, so it is dropped, also when it was
+// completed through a changed token and is no longer indexed. The transfer of
+// a request
 // with a token is only unindexed: a continuation with another token no longer
 // finds it, while one with the original token still does.
 func (b *BlockWise[C]) invalidateObservationTransfers(endpoint string, matchingKey *blockwiseKey, identity blockProtectionIdentity) {
+	// A tokenless transfer of the registered request is stored under this
+	// key. Its matching key is zero once it was completed through a changed
+	// token, and it is still found by the key.
+	var registeredKey blockwiseKey
+	if matchingKey != nil {
+		registeredKey = scopeExchangeKeyToIdentity(*matchingKey, identity)
+	}
 	var drop map[blockwiseKey]*cache.Element[*sendingMessage]
 	b.sendingMessagesCache.Range(func(key blockwiseKey, element *cache.Element[*sendingMessage]) bool {
 		sending := element.Data()
-		// requestCode, endpoint and identity are set before the transfer is
-		// stored, so other transfers are skipped without taking their lock.
+		// requestCode, endpoint, identity and tokenless are set before the
+		// transfer is stored, so other transfers are skipped without taking
+		// their lock.
 		if sending.requestCode != codes.GET || sending.endpoint != endpoint || sending.identity != identity {
 			return true
 		}
 		sending.mutex.Lock()
 		sendingMatchingKey := sending.matchingKey.Load()
-		if !sendingMatchingKey.isZero() &&
-			(matchingKey == nil || sendingMatchingKey == *matchingKey) {
-			if sending.tokenless {
-				if drop == nil {
-					drop = make(map[blockwiseKey]*cache.Element[*sendingMessage])
-				}
-				drop[key] = element
+		matches := matchingKey == nil || (!sendingMatchingKey.isZero() && sendingMatchingKey == *matchingKey)
+		if sending.tokenless && (matches || key == registeredKey) {
+			if drop == nil {
+				drop = make(map[blockwiseKey]*cache.Element[*sendingMessage])
 			}
+			drop[key] = element
+		}
+		if !sendingMatchingKey.isZero() && matches {
 			sending.matchingKey.Store(blockwiseKey{})
 			// Unindex before unlocking so that no lookup counts the transfer
 			// once it cannot be continued.

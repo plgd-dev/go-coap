@@ -118,6 +118,20 @@ var tokenlessObservationModes = []struct {
 	{name: "notification", notification: true},
 }
 
+type tokenlessObservationIdentity struct {
+	name string
+	info *oscore.RequestInfo
+}
+
+// tokenlessObservationIdentities returns an unprotected identity and an
+// OSCORE one.
+func tokenlessObservationIdentities() []tokenlessObservationIdentity {
+	return []tokenlessObservationIdentity{
+		{name: "unprotected"},
+		{name: "oscore", info: &oscore.RequestInfo{Protected: true, RecipientID: []byte(testClientARecipientID)}},
+	}
+}
+
 // An Observe registration of a resource, or a GET notification written with
 // WriteMessage, drops the cached Block2 transfer of a request without a token
 // for the endpoint and OSCORE identity of the registration or notification,
@@ -197,19 +211,35 @@ func TestObserveKeepsOSCOREBlock2TransferWithToken(t *testing.T) {
 	}
 }
 
+// A tokenless transfer whose last block was sent to a continuation with a
+// changed token is kept, completed and no longer indexed, so that a repeated
+// last-block request still finds it. A registration or notification of the
+// same identity drops it too, so a later tokenless continuation is not served
+// from the superseded representation.
+func TestObserveInvalidatesCompletedTokenlessBlock2Transfer(t *testing.T) {
+	for _, mode := range tokenlessObservationModes {
+		t.Run(mode.name, func(t *testing.T) {
+			for _, tt := range tokenlessObservationIdentities() {
+				t.Run(tt.name, func(t *testing.T) {
+					s := newTokenlessObservationServer(t)
+					require.Equal(t, block('A'), s.send(tokenlessObservationRequest{info: tt.info, path: "/a"}))
+					require.Equal(t, block('A'), s.send(tokenlessObservationRequest{info: tt.info, path: "/a", token: message.Token{0x33}, blockNum: 2}))
+					require.Equal(t, int32(1), s.calls.Load(), "the last block must be served from the transfer")
+					s.observe(mode.notification, tt.info, "/a")
+					require.Equal(t, block('B'), s.send(tokenlessObservationRequest{info: tt.info, path: "/a", blockNum: 1}))
+					require.Equal(t, int32(2), s.calls.Load(), "the continuation must not be served from the dropped transfer")
+				})
+			}
+		})
+	}
+}
+
 // A tokenless GET with Observe that the handler answers without Observe is
 // stored under a key that keeps Observe, scoped to the OSCORE identity. A
 // notification drops that transfer too, so a later block asked for with
 // Observe is not served from the superseded representation.
 func TestNotificationInvalidatesTokenlessDeclinedRegistration(t *testing.T) {
-	clientA := &oscore.RequestInfo{Protected: true, RecipientID: []byte(testClientARecipientID)}
-	for _, tt := range []struct {
-		name string
-		info *oscore.RequestInfo
-	}{
-		{name: "unprotected"},
-		{name: "oscore", info: clientA},
-	} {
+	for _, tt := range tokenlessObservationIdentities() {
 		t.Run(tt.name, func(t *testing.T) {
 			s := newTokenlessObservationServer(t)
 			s.declineObserve = true
