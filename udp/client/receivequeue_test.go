@@ -63,20 +63,7 @@ func newQueueFullTestConn(t *testing.T, queueSize int, token message.Token, mid 
 	}
 	cc = NewConnWithOpts(session, &cfg)
 	t.Cleanup(func() { _ = cc.Close() })
-
-	req := cc.AcquireMessage(context.Background())
-	t.Cleanup(func() { cc.ReleaseMessage(req) })
-	req.SetType(message.Confirmable)
-	req.SetCode(codes.GET)
-	req.SetToken(token)
-	req.SetMessageID(mid)
-	waitForAcknowledge := make(chan error, 1)
-	closeFn, _, err := cc.prepareWriteMessage(req, func(*responsewriter.ResponseWriter[*Conn], *pool.Message) {
-		notifyWaitForAcknowledge(waitForAcknowledge, nil)
-	}, waitForAcknowledge, nil)
-	require.NoError(t, err)
-	t.Cleanup(closeFn)
-	return cc, started, release, waitForAcknowledge
+	return cc, started, release, addPendingTestRequest(t, cc, token, mid)
 }
 
 // A piggybacked response ends the exchange: the peer does not retransmit it,
