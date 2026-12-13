@@ -5520,7 +5520,8 @@ func (b *BlockWise[C]) processReceivedBlock(w *responsewriter.ResponseWriter[C],
 	}
 	// RFC 7959 §2.6: a notification carries only the first block; later blocks
 	// answer continuation requests even when the server repeats Observe in them.
-	if isObserveResponse(r) && block.num == 0 {
+	notification := isObserveResponse(r) && block.num == 0
+	if notification {
 		token, deadline, err := b.handleObserveResponse(sentRequest, block.remoteAddr)
 		if err != nil {
 			return matchedRequest, fmt.Errorf("cannot process message: %w", err)
@@ -5529,7 +5530,7 @@ func (b *BlockWise[C]) processReceivedBlock(w *responsewriter.ResponseWriter[C],
 		block.exchangeKey = tokenExchangeKey(token)
 	}
 
-	return matchedRequest, b.processReceivedBlockRetryingEndedTransfer(w, r, next, block, sentRequest, validUntil, isObserveResponse(r))
+	return matchedRequest, b.processReceivedBlockRetryingEndedTransfer(w, r, next, block, sentRequest, validUntil, notification)
 }
 
 // processReceivedBlockRetryingEndedTransfer processes a block of a transfer.
@@ -5538,7 +5539,7 @@ func (b *BlockWise[C]) processReceivedBlock(w *responsewriter.ResponseWriter[C],
 // later.
 func (b *BlockWise[C]) processReceivedBlockRetryingEndedTransfer(
 	w *responsewriter.ResponseWriter[C], r *pool.Message, next func(w *responsewriter.ResponseWriter[C], r *pool.Message),
-	block receivedBlock, sentRequest *pool.Message, validUntil time.Time, observe bool,
+	block receivedBlock, sentRequest *pool.Message, validUntil time.Time, notification bool,
 ) error {
 	err := b.processReceivedBlockOfTransfer(w, r, next, block, sentRequest, validUntil)
 	if !errors.Is(err, errReceivedTransferEnded) {
@@ -5559,7 +5560,7 @@ func (b *BlockWise[C]) processReceivedBlockRetryingEndedTransfer(
 	case block.blockType == message.Block2 || block.blockType == message.Block1 && block.num == 0:
 		// Had it come a moment later, the block would have started a new
 		// transfer (RFC 7959 sections 2.4 and 2.5); let it.
-		if observe {
+		if notification {
 			// The first block of a notification gets a new token and so a
 			// transfer of its own, locked before it is published: no other
 			// block can complete or drop it. It ends only if it was created
