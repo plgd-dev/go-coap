@@ -1016,3 +1016,41 @@ func TestConnWriteWithContextCancellationWhileWaiting(t *testing.T) {
 	require.NoError(t, <-first)
 	require.Equal(t, 1, underlying.writes)
 }
+
+func TestConnWriteFinalShutsDownWriting(t *testing.T) {
+	t.Run("after a written frame", func(t *testing.T) {
+		local, peer := net.Pipe()
+		defer local.Close()
+		defer peer.Close()
+		c := NewConn(local)
+		read := make(chan []byte, 1)
+		go func() {
+			b := make([]byte, 16)
+			n, _ := peer.Read(b)
+			read <- b[:n]
+		}()
+		require.NoError(t, c.WriteFinalWithContext(context.Background(), []byte("final")))
+		require.Equal(t, []byte("final"), <-read)
+		err := c.WriteWithContext(context.Background(), []byte("later"))
+		var notSent *requestnotsent.Error
+		require.ErrorAs(t, err, &notSent)
+		require.ErrorIs(t, err, ErrWriteShutdown)
+		// Reading still works.
+		go func() { _, _ = peer.Write([]byte("in")) }()
+		b := make([]byte, 2)
+		n, err := c.ReadWithContext(context.Background(), b)
+		require.NoError(t, err)
+		require.Equal(t, "in", string(b[:n]))
+	})
+	t.Run("after a failed write", func(t *testing.T) {
+		local, peer := net.Pipe()
+		defer local.Close()
+		defer peer.Close()
+		c := NewConn(local)
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		require.Error(t, c.WriteFinalWithContext(ctx, []byte("final")))
+		err := c.WriteWithContext(context.Background(), []byte("later"))
+		require.ErrorIs(t, err, ErrWriteShutdown)
+	})
+}
