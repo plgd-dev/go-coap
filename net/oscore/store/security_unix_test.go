@@ -1425,8 +1425,11 @@ func TestNewHighWaterFileStoreReopensExistingStore(t *testing.T) {
 	if !slices.Equal(opened, []string{dir}) {
 		t.Fatalf("opened directories = %q, want only the store directory %q", opened, dir)
 	}
-	if err = os.Chmod(dir, 0o2770); err != nil {
+	if err = os.Chmod(dir, 0o770|os.ModeSetgid); err != nil {
 		t.Fatal(err)
+	}
+	if info, statErr := os.Stat(dir); statErr != nil || info.Mode()&os.ModeSetgid == 0 {
+		t.Fatalf("store directory is not setgid: %v", statErr)
 	}
 	_, err = newTestStore(t, dir, "reopen")
 	requireErrorContains(t, err, dir, "group- or world-writable")
