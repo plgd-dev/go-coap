@@ -1425,11 +1425,11 @@ func TestNewHighWaterFileStoreReopensExistingStore(t *testing.T) {
 	if !slices.Equal(opened, []string{dir}) {
 		t.Fatalf("opened directories = %q, want only the store directory %q", opened, dir)
 	}
-	if err = os.Chmod(dir, 0o770|os.ModeSetgid); err != nil {
+	// The group-writable mode alone makes the store directory invalid; a
+	// setgid bit, which fsGroup also sets, is not needed for the check and
+	// cannot be set portably below a directory of another group.
+	if err = os.Chmod(dir, 0o770); err != nil {
 		t.Fatal(err)
-	}
-	if info, statErr := os.Stat(dir); statErr != nil || info.Mode()&os.ModeSetgid == 0 {
-		t.Fatalf("store directory is not setgid: %v", statErr)
 	}
 	_, err = newTestStore(t, dir, "reopen")
 	requireErrorContains(t, err, dir, "group- or world-writable")
@@ -1474,7 +1474,7 @@ func TestNewHighWaterFileStoreRejectsPathRetargetedAfterOpening(t *testing.T) {
 	if !retargeted {
 		t.Fatal("the store directory was never opened")
 	}
-	requireErrorContains(t, err, "no longer resolves to the opened directory")
+	requireErrorContains(t, err, "now resolves to", filepath.Join(root, "b", "store"), "not to the opened directory")
 }
 
 // TestNewHighWaterFileStoreRejectsUntrustedDirectoryCreatedConcurrently
@@ -1501,7 +1501,7 @@ func TestNewHighWaterFileStoreRejectsUntrustedDirectoryCreatedConcurrently(t *te
 	if !created {
 		t.Fatal("the parent was never opened")
 	}
-	requireErrorContains(t, err, "check rooted OSCORE store directory", "world-writable without the sticky bit")
+	requireErrorContains(t, err, intermediate, "check rooted OSCORE store directory", "world-writable without the sticky bit")
 	if _, statErr := os.Lstat(filepath.Join(intermediate, "store")); !os.IsNotExist(statErr) {
 		t.Fatalf("store directory status = %v, want not exist", statErr)
 	}

@@ -466,7 +466,7 @@ func openWalkedStoreDirectory(
 	if walked, err = validateStoreDirectoryPath(configured, allowedSymlinks); err != nil {
 		err = fmt.Errorf("validate path after opening: %w", err)
 	} else if walked != validated.path {
-		err = fmt.Errorf("%q no longer resolves to the opened directory %q", configured, validated.path)
+		err = fmt.Errorf("%q now resolves to %q, not to the opened directory %q", configured, walked, validated.path)
 	} else if err = validateOpened(guard, validated); err != nil {
 		err = fmt.Errorf("validate opened directory: %w", err)
 	}
@@ -487,7 +487,7 @@ func createStoreDirectoryAt(root *os.Root, existing string, missing []string) er
 			return fmt.Errorf("resolve rooted OSCORE store directory %q", missing[i])
 		}
 		if err := createStoreDirectoryEntryAt(root, relative, i == 0); err != nil {
-			return err
+			return fmt.Errorf("create OSCORE store directory %q: %w", missing[i], err)
 		}
 	}
 	return nil
