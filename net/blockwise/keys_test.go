@@ -1,6 +1,7 @@
 package blockwise
 
 import (
+	"bytes"
 	"encoding/binary"
 	"net"
 	"testing"
@@ -9,6 +10,7 @@ import (
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
+	"github.com/plgd-dev/go-coap/v3/net/responsewriter"
 	"github.com/stretchr/testify/require"
 )
 
@@ -34,7 +36,10 @@ func BenchmarkMessageExchangeKey(b *testing.B) {
 			}
 			b.ReportAllocs()
 			for b.Loop() {
-				if _, err := getMessageExchangeKey(req, remote); err != nil {
+				// As HandleWithResultAndUnpairedResponse does, the keys are
+				// kept on the stack; computing the endpoint string allocates.
+				keys := newRequestKeys(req.Code(), req.Options(), remote)
+				if _, err := getMessageExchangeKeyWithKeys(req, &keys); err != nil {
 					b.Fatal(err)
 				}
 			}
@@ -43,11 +48,12 @@ func BenchmarkMessageExchangeKey(b *testing.B) {
 }
 
 func newRequestKeysFor(r *pool.Message, remoteAddr net.Addr) *requestKeys {
-	return newRequestKeys(r.Code(), r.Options(), remoteAddr)
+	keys := newRequestKeys(r.Code(), r.Options(), remoteAddr)
+	return &keys
 }
 
 func getMessageExchangeKey(r *pool.Message, remoteAddr net.Addr) (blockwiseKey, error) {
-	return getMessageExchangeKeyWithKeys(r, remoteAddr, newRequestKeysFor(r, remoteAddr))
+	return getMessageExchangeKeyWithKeys(r, newRequestKeysFor(r, remoteAddr))
 }
 
 func requestMatchingKey(r *pool.Message, remoteAddr net.Addr) blockwiseKey {
@@ -174,8 +180,13 @@ func TestExchangeKeysDoNotAllocate(t *testing.T) {
 	}))
 }
 
-// testKey returns a distinct key for each n, ordered like n.
+// testKey returns a distinct key for each n, ordered like n. testKey(0) is the
+// zero key, which marks a disabled key, so it panics: a test that wants the
+// zero key spells it blockwiseKey{}.
 func testKey(n uint64) blockwiseKey {
+	if n == 0 {
+		panic("testKey(0) is the zero key")
+	}
 	var key blockwiseKey
 	binary.BigEndian.PutUint64(key[len(key)-8:], n)
 	return key
@@ -196,4 +207,151 @@ func getRequestMatchingKey(r *pool.Message, remoteAddr net.Addr) blockwiseKey {
 
 func (b *BlockWise[C]) resolveBlock2ExchangeKey(r *pool.Message, remoteAddr net.Addr, exchangeKey blockwiseKey) (blockwiseKey, *block2Lookup, error) {
 	return b.resolveBlock2ExchangeKeyWithPayload(r, remoteAddr, exchangeKey, newRequestKeysFor(r, remoteAddr), fetchPayloadOf(r))
+}
+
+// The FETCH observation key is the matching key without Observe and without
+// Request-Tag: it equals matchingKeyWithoutObserve for a registration without
+// a Request-Tag and differs from it, and from matchingKey, with one.
+func TestFetchObservationKey(t *testing.T) {
+	remote := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5683}
+	cc := newTestClient()
+	newFetch := func(tag []byte) *pool.Message {
+		req := cc.AcquireMessage(t.Context())
+		t.Cleanup(func() { cc.ReleaseMessage(req) })
+		req.SetCode(codes.FETCH)
+		req.SetToken(message.Token{1})
+		require.NoError(t, req.SetPath("/q"))
+		req.SetObserve(0)
+		if tag != nil {
+			req.AddOptionBytes(message.RequestTag, tag)
+		}
+		return req
+	}
+	untagged := newRequestKeysFor(newFetch(nil), remote)
+	require.Equal(t, untagged.matchingKeyWithoutObserve(), untagged.fetchObservationKey())
+	require.NotEqual(t, untagged.matchingKey(), untagged.fetchObservationKey())
+
+	tagged := newRequestKeysFor(newFetch([]byte{7}), remote)
+	require.Equal(t, untagged.fetchObservationKey(), tagged.fetchObservationKey(),
+		"Request-Tag is not part of the FETCH observation key")
+	require.NotEqual(t, tagged.matchingKeyWithoutObserve(), tagged.fetchObservationKey())
+	require.NotEqual(t, tagged.matchingKey(), tagged.fetchObservationKey())
+	require.NotEqual(t, untagged.matchingKeyWithoutObserve(), tagged.matchingKeyWithoutObserve(),
+		"Request-Tag is part of the matching key (RFC 9175 section 3.3)")
+}
+
+// The keys derived from a key or an endpoint are the digests of their own
+// domain and differ from the key they derive from.
+func TestDerivedKeyEncodings(t *testing.T) {
+	key := tokenExchangeKey(message.Token{1, 2})
+	notification := notificationExchangeKey(key)
+	require.Equal(t, exchangeKeyDigest("fetch-notification", key[:]), notification)
+	require.NotEqual(t, key, notification)
+	require.NotEqual(t, notification, notificationExchangeKey(notification))
+
+	const endpoint = "127.0.0.1:5683"
+	require.Equal(t, exchangeKeyDigest("endpoint", []byte(endpoint)), endpointExchangeKey(endpoint))
+	require.Equal(t, exchangeKeyDigest("token", []byte{1, 2}), key)
+}
+
+// Matchable requests may differ in elective NoCacheKey options only (RFC 9175
+// section 1.1, RFC 7252 section 5.4.6): option 28 is elective NoCacheKey and
+// left out of the matching key, while 29, a critical NoCacheKey option, and
+// 30, an unsafe one, are part of it.
+func TestMatchingKeyOmitsOnlyElectiveNoCacheKeyOptions(t *testing.T) {
+	remote := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5683}
+	cc := newTestClient()
+	key := func(opts ...message.Option) blockwiseKey {
+		req := cc.AcquireMessage(t.Context())
+		defer cc.ReleaseMessage(req)
+		req.SetCode(codes.GET)
+		require.NoError(t, req.SetPath("/a"))
+		for _, o := range opts {
+			req.AddOptionBytes(o.ID, o.Value)
+		}
+		return getRequestMatchingKey(req, remote)
+	}
+	base := key()
+	for id := message.OptionID(0); id < 2048; id++ {
+		noCacheKey := id&0x1e == 0x1c
+		critical := id&0x01 != 0
+		require.Equal(t, noCacheKey && !critical, isElectiveNoCacheKey(id), "option %d", id)
+	}
+	require.Equal(t, base, key(message.Option{ID: 28, Value: []byte{1}}))
+	require.Equal(t, base, key(message.Option{ID: message.Size1, Value: []byte{1}}))
+	require.NotEqual(t, base, key(message.Option{ID: 29, Value: []byte{1}}))
+	require.NotEqual(t, base, key(message.Option{ID: 30, Value: []byte{1}}))
+}
+
+// requestKeys hashes the options it was built from: once built from the
+// snapshot of a request, its keys do not change with the request, e.g. after
+// its handler took it over.
+func TestRequestKeysUseTheSnapshotOfTheRequest(t *testing.T) {
+	remote := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5683}
+	cc := newTestClient()
+	req := cc.AcquireMessage(t.Context())
+	defer cc.ReleaseMessage(req)
+	req.SetCode(codes.FETCH)
+	req.SetToken(message.Token{1})
+	require.NoError(t, req.SetPath("/a"))
+	want := getRequestMatchingKey(req, remote)
+	snapshot := snapshotReceivedMessage(req)
+	keys := newRequestKeys(snapshot.code, snapshot.options, remote)
+	require.NoError(t, req.SetPath("/changed"))
+	req.SetCode(codes.GET)
+	require.Equal(t, want, keys.matchingKey())
+	require.NotEqual(t, want, getRequestMatchingKey(req, remote))
+}
+
+// Loading an atomicBlockwiseKey and storing the zero key do not allocate;
+// storing another key allocates its copy once.
+func TestAtomicBlockwiseKeyAllocations(t *testing.T) {
+	var a atomicBlockwiseKey
+	key := testKey(1)
+	require.Zero(t, testing.AllocsPerRun(100, func() { _ = a.Load() }))
+	require.Zero(t, testing.AllocsPerRun(100, func() { a.Store(blockwiseKey{}) }))
+	require.InDelta(t, 1, testing.AllocsPerRun(100, func() { a.Store(key) }), 0)
+	require.Equal(t, key, a.Load())
+	a.Store(blockwiseKey{})
+	require.True(t, a.Load().isZero())
+}
+
+// A response stored by WriteMessage is found only for the token it carries,
+// not for another token whose key holds it (RFC 7252 section 5.3.1).
+func TestFindWriteMessageTransferRequiresItsToken(t *testing.T) {
+	tokenA, tokenB := message.Token{0x0a}, message.Token{0x0b}
+	cc := newTestClient()
+	bw := New(cc, time.Minute, func(error) {}, nil)
+	remote := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5683}
+	msg := cc.AcquireMessage(t.Context())
+	msg.SetCode(codes.Content)
+	msg.SetToken(tokenA)
+	msg.SetBody(bytes.NewReader(bytes.Repeat([]byte{1}, 64)))
+	// Store the response of tokenA under the key of tokenB, as a key shared
+	// by both tokens would.
+	_, loaded, err := bw.storeSendingMessage(tokenExchangeKey(tokenB), newSendingMessage(msg), time.Now().Add(time.Minute))
+	require.NoError(t, err)
+	require.False(t, loaded)
+	_, _, ok := bw.findWriteMessageTransfer(tokenB, remote, blockwiseKey{}, blockProtectionIdentity{})
+	require.False(t, ok, "a response with another token is not resumed")
+}
+
+// BenchmarkHandleGET measures handling a GET answered in one block, including
+// the derivation of its keys.
+func BenchmarkHandleGET(b *testing.B) {
+	cc := newTestClient()
+	bw := New(cc, time.Minute, func(error) {}, nil)
+	remote := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5683}
+	req := cc.AcquireMessage(b.Context())
+	defer cc.ReleaseMessage(req)
+	req.SetCode(codes.GET)
+	req.SetToken(message.Token{1, 2, 3, 4})
+	require.NoError(b, req.SetPath("/a/b"))
+	w := responsewriter.New(cc.AcquireMessage(b.Context()), cc)
+	defer func() { cc.ReleaseMessage(w.Message()) }()
+	b.ReportAllocs()
+	for b.Loop() {
+		w.Message().Reset()
+		bw.Handle(w, req, SZX1024, 1024, remote, func(*responsewriter.ResponseWriter[*testClient], *pool.Message) {})
+	}
 }
