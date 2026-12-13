@@ -233,6 +233,16 @@ func (c *Coder) DecodeHeader(data []byte, h *MessageHeader) (int, error) {
 	return int(h.Length), nil
 }
 
+// resetDecoded clears what an earlier frame left in a reused message, so that
+// neither a frame without options or payload (RFC 8323 section 3.2) nor a
+// decode error leaves stale fields behind.
+func resetDecoded(m *message.Message) {
+	m.Code = codes.Empty
+	m.Token = nil
+	m.Options = m.Options[:0]
+	m.Payload = nil
+}
+
 // DecodeWithHeader decodes options and payload from data containing only the
 // current frame's bytes after the header. Every byte of data after the options
 // becomes the payload.
@@ -241,14 +251,7 @@ func (c *Coder) DecodeHeader(data []byte, h *MessageHeader) (int, error) {
 // several frames. The token, option values and payload alias data and the
 // header token rather than copy them.
 func (c *Coder) DecodeWithHeader(data []byte, header MessageHeader, m *message.Message) (int, error) {
-	// Clear what an earlier frame left in a reused message before parsing, so
-	// that neither a frame without options or payload (RFC 8323 section 3.2)
-	// nor a decode error leaves stale fields behind.
-	m.Code = codes.Empty
-	m.Token = nil
-	m.Options = m.Options[:0]
-	m.Payload = nil
-
+	resetDecoded(m)
 	optionDefs := message.CoapOptionDefs
 	processed := header.Length
 	switch header.Code {
@@ -283,6 +286,9 @@ func (c *Coder) DecodeWithHeader(data []byte, header MessageHeader, m *message.M
 // consumed bytes. As with DecodeWithHeader, m may be reused, and the token,
 // option values and payload alias data.
 func (c *Coder) Decode(data []byte, m *message.Message) (int, error) {
+	// Clear m before the header too, so that a header error or an incomplete
+	// frame leaves no stale fields either.
+	resetDecoded(m)
 	var header MessageHeader
 	_, err := c.DecodeHeader(data, &header)
 	if err != nil {

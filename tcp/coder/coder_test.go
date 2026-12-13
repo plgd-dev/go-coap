@@ -290,6 +290,15 @@ func TestDecodeIntoReusedMessage(t *testing.T) {
 			highBytes: true,
 		},
 		{
+			name: "CSM signal with an option",
+			msg: message.Message{
+				Code:    codes.CSM,
+				Options: message.Options{{ID: message.TCPMaxMessageSize, Value: []byte{0x04, 0x00}}},
+			},
+			firstByte: 0x30,
+		},
+		{name: "Ping signal without options", msg: message.Message{Code: codes.Ping}, firstByte: 0x00},
+		{
 			name: "token without options or payload",
 			msg:  message.Message{Code: codes.GET, Token: []byte{0x0a}},
 			// One token byte, no options and no payload.
@@ -335,17 +344,51 @@ func TestDecodeIntoReusedMessage(t *testing.T) {
 }
 
 func TestDecodeErrorClearsReusedMessage(t *testing.T) {
-	msg := message.Message{Options: make(message.Options, 0, 16)}
-	_, err := DefaultCoder.Decode(encodeTestFrameWithEverything(t), &msg)
+	for _, tt := range []struct {
+		name    string
+		data    []byte
+		wantErr error
+	}{
+		{name: "empty data", data: nil, wantErr: message.ErrShortRead},
+		{name: "incomplete header", data: []byte{0xd0}, wantErr: message.ErrShortRead},
+		{name: "reserved token length", data: []byte{0x09, byte(codes.GET)}, wantErr: message.ErrInvalidTokenLen},
+		{name: "incomplete frame", data: []byte{0x20, byte(codes.GET), 0xff}, wantErr: message.ErrShortRead},
+		// A payload marker without a payload is a message format error.
+		{name: "payload marker without payload", data: []byte{0x10, byte(codes.GET), 0xff}, wantErr: message.ErrPayloadMarkerWithoutPayload},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			msg := message.Message{Options: make(message.Options, 0, 16)}
+			_, err := DefaultCoder.Decode(encodeTestFrameWithEverything(t), &msg)
+			require.NoError(t, err)
+
+			_, err = DefaultCoder.Decode(tt.data, &msg)
+			require.ErrorIs(t, err, tt.wantErr)
+			require.Equal(t, codes.Empty, msg.Code)
+			require.Nil(t, msg.Token)
+			require.Empty(t, msg.Options)
+			require.Nil(t, msg.Payload)
+		})
+	}
+}
+
+func TestDecodeAliasesData(t *testing.T) {
+	frame := encodeTestFrame(t, message.Message{
+		Code:    codes.POST,
+		Token:   []byte{0x01},
+		Options: message.Options{{ID: message.URIPath, Value: []byte("a")}},
+		Payload: []byte{0x02},
+	})
+	msg := message.Message{Options: make(message.Options, 0, 1)}
+	_, err := DefaultCoder.Decode(frame, &msg)
 	require.NoError(t, err)
 
-	// A payload marker without a payload is a message format error.
-	_, err = DefaultCoder.Decode([]byte{0x10, byte(codes.GET), 0xff}, &msg)
-	require.ErrorIs(t, err, message.ErrPayloadMarkerWithoutPayload)
-	require.Equal(t, codes.Empty, msg.Code)
-	require.Nil(t, msg.Token)
-	require.Empty(t, msg.Options)
-	require.Nil(t, msg.Payload)
+	// The frame is: first byte, code, token, option header, option value,
+	// payload marker and payload.
+	require.Len(t, frame, 7)
+	frame[2], frame[4], frame[6] = 0x11, 'b', 0x12
+	require.Equal(t, message.Token{0x11}, msg.Token)
+	require.Equal(t, []byte("b"), msg.Options[0].Value)
+	require.Equal(t, []byte{0x12}, msg.Payload)
 }
 
 func TestDecodeHeaderIntoReusedHeader(t *testing.T) {
