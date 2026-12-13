@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"sync"
@@ -21,8 +22,8 @@ import (
 // in Block1 blocks starting with block 0, and each 2.31 (Continue) gets the
 // next one (RFC 7959 section 2.5). So is a FETCH Observe registration (RFC 8132
 // sections 2.4 and 2.5): the receiver handles it once, with the whole body and
-// the Observe option. Nothing of the transfer is left once its last block is
-// sent, so the token can be used again, e.g. by the deregistration.
+// the Observe option. Nothing of the transfer is left once the final response
+// came, so the token can be used again, e.g. by the deregistration.
 func TestWriteMessageSendsRequestBodyInBlocks(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -219,9 +220,11 @@ func TestWriteMessageDropsRequestTransferEndedByFinalResponse(t *testing.T) {
 			require.True(t, handled, "the final response must reach the application")
 			require.False(t, u.stored(), "the transfer must be gone once a final response ended it")
 
-			// A late 2.31 Continue gets no more blocks.
-			next, _ = u.respond(t, codes.Continue, block1Option(t, SZX16, 0, true))
+			// A late 2.31 Continue gets no more blocks, and is not passed on:
+			// it is never a final response (RFC 7959 section 2.3).
+			next, handled = u.respond(t, codes.Continue, block1Option(t, SZX16, 0, true))
 			require.Nil(t, next)
+			require.False(t, handled, "a late 2.31 must not reach the application")
 		})
 	}
 }
@@ -299,14 +302,43 @@ func TestWriteMessageContinuesWithSmallerBlocks(t *testing.T) {
 }
 
 // Once the context of a request written by WriteMessage is done, its transfer
-// is removed, and a later 2.31 Continue gets no more blocks.
+// is removed, and a later 2.31 Continue gets no more blocks and is not passed
+// on.
 func TestWriteMessageDropsRequestTransferWhenContextIsDone(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	u := startWrittenUpload(ctx, t, SZX16, 60)
 	cancel()
 	require.Eventually(t, func() bool { return !u.stored() }, time.Second, time.Millisecond)
-	next, _ := u.respond(t, codes.Continue, block1Option(t, SZX16, 0, true))
+	next, handled := u.respond(t, codes.Continue, block1Option(t, SZX16, 0, true))
 	require.Nil(t, next)
+	require.False(t, handled)
+}
+
+// A 2.31 Continue that races with the end of the context of the request
+// either gets the next block before the transfer goes, or none.
+func TestWriteMessageContextEndRacesWithContinue(t *testing.T) {
+	for range 50 {
+		ctx, cancel := context.WithCancel(context.Background())
+		u := startWrittenUpload(ctx, t, SZX16, 60)
+		var wg sync.WaitGroup
+		wg.Add(2)
+		var continued *pool.Message
+		ack := block1Option(t, SZX16, 0, true)
+		go func() {
+			defer wg.Done()
+			continued, _ = u.respond(t, codes.Continue, ack)
+		}()
+		go func() {
+			defer wg.Done()
+			cancel()
+		}()
+		wg.Wait()
+		if continued != nil {
+			_, num, _ := decodedBlock1(t, continued)
+			require.Equal(t, int64(1), num)
+		}
+		require.Eventually(t, func() bool { return !u.stored() }, time.Second, time.Millisecond)
+	}
 }
 
 // A 2.31 Continue that races with a final response ending the upload either
@@ -680,6 +712,10 @@ func TestUploadEndsOnFinalResponseByProtection(t *testing.T) {
 		{name: "protected upload, unprotected 4.13", protected: true, code: codes.RequestEntityTooLarge},
 		{name: "protected upload, unprotected 2.04", protected: true, code: codes.Changed},
 		{name: "protected upload, unprotected 4.01", protected: true, code: codes.Unauthorized, wantEnded: true},
+		// The transport, which verifies responses after block-wise, refuses
+		// these; an unprotected 4.08 or 4.13 of the block-wise layer of the
+		// server thus leaves the upload until its context is done.
+		{name: "protected upload, unprotected 4.04", protected: true, code: codes.NotFound},
 		{name: "unprotected upload, unprotected 4.13", code: codes.RequestEntityTooLarge, wantEnded: true},
 		{name: "unprotected upload, protected 4.13", code: codes.RequestEntityTooLarge, opts: []message.Option{oscoreOption()}, wantEnded: true},
 	}
@@ -701,9 +737,12 @@ func TestUploadEndsOnFinalResponseByProtection(t *testing.T) {
 				return nil
 			}))
 			u := writtenUpload{sender: sender, token: req.Token()}
-			next, _ := u.respond(t, tt.code, tt.opts...)
+			next, handled := u.respond(t, tt.code, tt.opts...)
 			require.Nil(t, next)
 			require.Equal(t, !tt.wantEnded, u.stored())
+			// Whether the upload ends or not, the response is passed on, to
+			// be verified by the transport.
+			require.True(t, handled)
 		})
 	}
 }
@@ -718,4 +757,83 @@ func TestDoSingleBlockIsNotUploadedInBlocks(t *testing.T) {
 		defer el.Data().mutex.Unlock()
 		require.False(t, el.Data().block1.set)
 	})
+}
+
+// A BERT block that holds the whole body of a request sent with Do is no
+// upload: the final response, with any Block1 option, reaches Do.
+func TestDoBERTSingleBlockDeliversFinalResponse(t *testing.T) {
+	for _, ack := range []struct {
+		szx SZX
+		num int64
+	}{{SZXBERT, 0}, {SZXBERT, 1}, {SZX512, 0}, {SZX512, 2}} {
+		t.Run(fmt.Sprintf("SZX%d/%d", ack.szx, ack.num), func(t *testing.T) {
+			doUpload(t, SZXBERT, 1500, 2048, func(u writtenUpload) {
+				_, _, more := decodedBlock1(t, u.first)
+				require.False(t, more)
+				next, handled := u.respond(t, codes.Changed, block1Option(t, ack.szx, ack.num, false))
+				require.Nil(t, next)
+				require.True(t, handled, "the final response must reach Do")
+			})
+		})
+	}
+}
+
+// Once the last block was sent, a 2.xx response with Block1 is final whatever
+// its number, e.g. a BERT peer numbers the last 1024 bytes it got.
+func TestUploadEndsOnFinalResponseAfterLastBlock(t *testing.T) {
+	uploadWith(t, SZX16, 60, uint32(SZX1024.Size()), func(t *testing.T, u writtenUpload) {
+		for num := range int64(3) {
+			next, _ := u.respond(t, codes.Continue, block1Option(t, SZX16, num, true))
+			require.NotNil(t, next)
+		}
+		next, handled := u.respond(t, codes.Changed, block1Option(t, SZX16, 5, false))
+		require.Nil(t, next)
+		require.True(t, handled, "the final response must reach the application")
+	})
+}
+
+// A peer that asks for smaller blocks may number the acknowledged block by
+// its start in the smaller size: 2/1/128 acknowledged with 8/1/32 is followed
+// by 12/1/32.
+func TestUploadContinuesWhenSmallerAcknowledgementCountsStart(t *testing.T) {
+	uploadWith(t, SZX128, 600, uint32(SZX1024.Size()), func(t *testing.T, u writtenUpload) {
+		for num := range int64(2) {
+			next, _ := u.respond(t, codes.Continue, block1Option(t, SZX128, num, true))
+			require.NotNil(t, next)
+		}
+		next, _ := u.respond(t, codes.Continue, block1Option(t, SZX32, 8, true))
+		require.NotNil(t, next)
+		szx, num, _ := decodedBlock1(t, next)
+		require.Equal(t, SZX32, szx)
+		require.Equal(t, int64(12), num)
+	})
+}
+
+// The transfer of a request written with WriteMessage stays after its last
+// block was sent, so a repeated acknowledgement of the block before, e.g.
+// after the last block was lost, gets it again. The final response, also one
+// with Observe that answers a registration, ends it.
+func TestWriteMessageKeepsTransferUntilFinalResponse(t *testing.T) {
+	for _, observe := range []bool{false, true} {
+		t.Run(map[bool]string{false: "without Observe", true: "with Observe"}[observe], func(t *testing.T) {
+			u := startWrittenUpload(context.Background(), t, SZX16, 60)
+			for num := range int64(3) {
+				next, _ := u.respond(t, codes.Continue, block1Option(t, SZX16, num, true))
+				require.NotNil(t, next)
+			}
+			require.True(t, u.stored(), "the transfer must stay until the final response")
+			next, _ := u.respond(t, codes.Continue, block1Option(t, SZX16, 2, true))
+			require.NotNil(t, next, "the lost last block must be sent again")
+			_, num, more := decodedBlock1(t, next)
+			require.Equal(t, int64(3), num)
+			require.False(t, more)
+			var opts []message.Option
+			if observe {
+				opts = append(opts, message.Option{ID: message.Observe, Value: []byte{2}})
+			}
+			_, handled := u.respond(t, codes.Content, opts...)
+			require.True(t, handled)
+			require.False(t, u.stored())
+		})
+	}
 }

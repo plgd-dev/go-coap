@@ -3282,36 +3282,35 @@ func (b *BlockWise[C]) HandleWithResultAndUnpairedResponse(
 // by a protected response or by an unprotected OSCORE processing error
 // (RFC 8613 section 8.4): another unprotected response, which anybody on the
 // path could send, is ignored. Others end on any final response, as before.
+// An ignored response is still passed on: the transport, which verifies
+// responses after block-wise, refuses it (RFC 8613 section 8.4). "Protected"
+// here only means that the response carries the OSCORE option, which the
+// transport authenticates, not this package. The errors of the block-wise
+// layer of the server for an outer block-wise upload, e.g. 4.08 or 4.13, are
+// unprotected, so they do not end it: the upload keeps its token until a
+// protected response, its context is done or it expires.
 //
-// A response with Observe does not end it: the peer answers a registration
-// with Observe only once it got the whole body, so such a response before the
-// last block is a notification of the observation that a registration with the
-// same token refreshes (RFC 7641 section 3.3.1). A final notification of that
-// observation, without Observe, cannot be told apart from a response that ends
-// the upload, and ends it.
+// A response with Observe ends it only once its last block was sent: the peer
+// answers a registration with Observe only once it got the whole body, so
+// such a response before is a notification of the observation that a
+// registration with the same token refreshes (RFC 7641 section 3.3.1). A
+// final notification of that observation, without Observe, cannot be told
+// apart from a response that ends the upload, and ends it.
 func (b *BlockWise[C]) continuesUpload(received receivedMessageSnapshot, exchangeKey uint64, identity blockProtectionIdentity) bool {
-	if !codes.IsResponseClassCode(received.code) || received.code == codes.Continue || received.options.HasOption(message.Observe) {
+	if !codes.IsResponseClassCode(received.code) || received.code == codes.Continue {
 		return false
 	}
 	element := b.sendingMessagesCache.Load(exchangeKey)
 	if element == nil {
 		return false
 	}
+	observe := received.options.HasOption(message.Observe)
 	sending := element.Data()
 	sending.mutex.Lock()
 	uploading := sending.Message != nil && sending.local && isRequestCode(sending.Code())
-	continues, err := false, error(nil)
-	if uploading && sending.identity == identity {
-		continues, err = acknowledgesBlockBeforeLast(sending, received)
-	}
-	ends := uploading && !continues && mayEndProtectedUpload(sending, received, identity)
+	continues := !observe && uploading && sending.identity == identity && acknowledgesBlockBeforeLast(sending, received)
+	ends := uploading && !continues && (!observe || sending.block1.lastSent) && mayEndProtectedUpload(sending, received, identity)
 	sending.mutex.Unlock()
-	if err != nil {
-		// Whether the response ends the upload is not known: the transfer
-		// is kept, so a repeated acknowledgement may continue it.
-		b.errors(fmt.Errorf("cannot check the Block1 acknowledgement of token(%v): %w", received.token, err))
-		return false
-	}
 	// trackedRequest is set before the transfer is stored and does not
 	// change, so it is read without the mutex.
 	if ends && !sending.trackedRequest {
@@ -3332,24 +3331,22 @@ func mayEndProtectedUpload(sending *sendingMessage, received receivedMessageSnap
 
 // acknowledgesBlockBeforeLast reports whether received, a response with a
 // 2.xx code, carries the Block1 option of a block of sending other than the
-// last one; see continuesUpload. It fails when the size of the body is not
-// known. The caller holds sending.mutex.
-func acknowledgesBlockBeforeLast(sending *sendingMessage, received receivedMessageSnapshot) (bool, error) {
+// last one; see continuesUpload. Once the last block was sent, a response
+// that acknowledges it or a block after it is final, whatever its number:
+// e.g. a BERT peer may number the last 1024 bytes it got. The caller holds
+// sending.mutex.
+func acknowledgesBlockBeforeLast(sending *sendingMessage, received receivedMessageSnapshot) bool {
 	if !isSuccessCode(received.code) || !received.hasBlock1 || !received.block1Valid || !sending.block1.set {
-		return false, nil
+		return false
 	}
 	switch sending.block1.classify(received.block1) {
-	case block1AckRepeated, block1AckStale, block1AckAhead:
-		return true, nil
-	case block1AckLast:
-		size, err := sending.BodySize()
-		if err != nil {
-			return false, payloadSizeError(err)
-		}
-		return sending.block1.end < size, nil
+	case block1AckRepeated, block1AckStale:
+		return true
+	case block1AckLast, block1AckAhead:
+		return !sending.block1.lastSent
 	default:
 		// Not an acknowledgement of a block: the response is final.
-		return false, nil
+		return false
 	}
 }
 
@@ -3374,12 +3371,12 @@ func (b *BlockWise[C]) dropWrittenRequest(exchangeKey uint64, element *cache.Ele
 	sending.Message = nil
 }
 
-// finishSentTransfer drops a transfer whose last block was just sent.
-// Request transfers sent with Do stay until their paired response completes;
-// Do removes them. A request written with WriteMessage, e.g. an Observe
-// registration, has nothing more to send after its last Block1 block, so its
-// transfer goes now: otherwise it keeps its token from a later request, such
-// as the deregistration. A response is finished by finishBlock2Transfer.
+// finishSentTransfer finishes a transfer whose last block was just sent.
+// Request transfers stay until their final response: Do removes its own, and
+// continuesUpload one written with WriteMessage, e.g. an Observe registration,
+// so a repeated acknowledgement of the block before, e.g. after the last
+// block was lost, gets it again. Its context or expiration ends it otherwise.
+// A response is finished by finishBlock2Transfer.
 func (b *BlockWise[C]) finishSentTransfer(
 	sendingMessageCode codes.Code,
 	requestExchangeKey, sendingExchangeKey uint64,
@@ -3387,11 +3384,6 @@ func (b *BlockWise[C]) finishSentTransfer(
 	element *cache.Element[*sendingMessage],
 ) {
 	if isRequestCode(sendingMessageCode) {
-		// trackedRequest is set before the transfer is stored and does not
-		// change, so it is read without the mutex.
-		if !element.Data().trackedRequest {
-			b.dropWrittenRequest(sendingExchangeKey, element)
-		}
 		return
 	}
 	b.finishBlock2Transfer(requestExchangeKey, sendingExchangeKey, token, element)
@@ -3435,7 +3427,8 @@ func (b *BlockWise[C]) continueSendingMessageOrRegenerate(
 	if err == nil {
 		return more, element, true, false
 	}
-	if errors.Is(err, errBlock1AckIgnored) {
+	if errors.Is(err, errBlock1AckIgnored) || errors.Is(err, errBlock1NotSent) {
+		// The peer may repeat or reorder acknowledgements: not reported.
 		return false, nil, false, false
 	}
 	if errors.Is(err, ErrBlock2TransferIdentityMismatch) || errors.Is(err, errBlock2TransferReplaced) {
@@ -3457,6 +3450,14 @@ func (b *BlockWise[C]) handleIncomingMessage(
 	received receivedMessageSnapshot,
 	ctx incomingMessageContext[C],
 ) bool {
+	if received.code == codes.Continue {
+		// A 2.31 Continue that continues no upload, e.g. a late or duplicated
+		// one for an upload that ended, is dropped: it is never a final
+		// response (RFC 7959 section 2.3), so the application, e.g. an
+		// observation waiting for its registration response, must not take
+		// it as the response.
+		return true
+	}
 	matchedResponse, err := b.handleReceivedMessage(w, r, received, ctx)
 	if b.debug != nil {
 		b.debugf("blockwise: incoming result matched=%t code=%v mid=%d token=%x exchange=%x err=%v", matchedResponse, received.code, received.messageID, received.token, ctx.exchangeKey, err)
@@ -3930,6 +3931,8 @@ type block1Progress struct {
 	// of the body; for BERT, end-start is the number of bytes it held.
 	szx        SZX
 	start, end int64
+	// lastSent marks that the last block is the last one of the body.
+	lastSent bool
 	// ack is the acknowledgement, without its M bit, that the last block
 	// answered, when ackSet.
 	ack    uint32
@@ -3959,8 +3962,9 @@ func (p *block1Progress) recordFirst(block *pool.Message) {
 	if err != nil {
 		return
 	}
-	szx, num, _, err := DecodeBlockOption(value)
-	if err != nil {
+	szx, num, more, err := DecodeBlockOption(value)
+	if err != nil || !more {
+		// A block that holds the whole body, e.g. a BERT one, is no upload.
 		return
 	}
 	size, err := block.BodySize()
@@ -3974,7 +3978,8 @@ func (p *block1Progress) recordFirst(block *pool.Message) {
 // to. The number of an acknowledged block counts blocks of the size it was
 // sent with, also when the acknowledgement asks for smaller blocks: 0/1/32
 // acknowledges 0/1/128 (RFC 7959 section 2.5, figure 9). An acknowledgement
-// that counts blocks of its smaller size, 3/1/32 for 0/1/128, is taken too.
+// that counts blocks of its smaller size is taken too, by the end of the
+// block, 3/1/32 for 0/1/128, or by its start, 8/1/32 for 2/1/128.
 func (p *block1Progress) classify(ack uint32) block1AckKind {
 	szx, num, _, err := DecodeBlockOption(ack)
 	if err != nil {
@@ -3985,7 +3990,7 @@ func (p *block1Progress) classify(ack uint32) block1AckKind {
 	}
 	start := num * p.szx.Size()
 	switch {
-	case start == p.start, szx < p.szx && (num+1)*szx.Size() == p.end:
+	case start == p.start, szx < p.szx && ((num+1)*szx.Size() == p.end || num*szx.Size() == p.start):
 		return block1AckLast
 	case start < p.start:
 		return block1AckStale
@@ -4044,7 +4049,7 @@ func (b *BlockWise[C]) continueBlock1(sending *sendingMessage, ack uint32, maxSZ
 	if kind == block1AckLast {
 		p.ack, p.ackSet = withoutMore(ack), true
 	}
-	p.szx, p.start, p.end = szx, off, off+sent
+	p.szx, p.start, p.end, p.lastSent = szx, off, off+sent, !more
 	return sendMessage, more, nil
 }
 
@@ -4055,7 +4060,8 @@ func (b *BlockWise[C]) continueBlock1(sending *sendingMessage, ack uint32, maxSZ
 var errBlock1AckIgnored = errors.New("the Block1 acknowledgement selects no block")
 
 // errBlock1NotSent reports an acknowledgement of a Block1 block that was not
-// sent yet. No block is sent, and the upload stays where it is.
+// sent yet. No block is sent, and the upload stays where it is. A peer can
+// send it at will, so it is not reported.
 var errBlock1NotSent = errors.New("the acknowledged Block1 block was not sent")
 
 // isFetchObservationResponse reports whether sending is a response of a FETCH
