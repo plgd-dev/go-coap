@@ -405,18 +405,23 @@ func validateStoreDirectory(path string) (validatedStoreDirectory, error) {
 }
 
 // validateOpenedStoreDirectory checks that the guard holds the validated
-// store directory open and that it is still private to the current user. A
-// directory swapped in after validation and before os.OpenRoot is rejected.
+// store directory open, that it is still private to the current user and
+// that its ancestors are still trusted. A directory swapped in after
+// validation and before os.OpenRoot is rejected.
 func validateOpenedStoreDirectory(guard storeDirectoryGuard, validated validatedStoreDirectory) error {
 	info, err := openedStoreDirectoryInfo(guard, validated)
 	if err != nil {
 		return err
 	}
-	return checkPrivateStoreDirectoryInfo(validated.path, info)
+	if err = checkPrivateStoreDirectoryInfo(validated.path, info); err != nil {
+		return err
+	}
+	_, err = validateTrustedStoreDirectoryChain(filepath.Dir(validated.path))
+	return err
 }
 
 // validateOpenedStoreDirectoryParent checks that the guard holds the validated
-// parent directory open and that it is still trusted.
+// parent directory open and that it and its ancestors are still trusted.
 func validateOpenedStoreDirectoryParent(guard storeDirectoryGuard, validated validatedStoreDirectory) error {
 	info, err := openedStoreDirectoryInfo(guard, validated)
 	if err != nil {
@@ -426,7 +431,11 @@ func validateOpenedStoreDirectoryParent(guard storeDirectoryGuard, validated val
 	if err != nil {
 		return err
 	}
-	return checkTrustedDirectoryInfo(validated.path, info, creds)
+	if err = checkTrustedDirectoryInfo(validated.path, info, creds); err != nil {
+		return err
+	}
+	_, err = validateTrustedStoreDirectoryChain(filepath.Dir(validated.path))
+	return err
 }
 
 // openedStoreDirectoryInfo returns the information of the directory the guard
@@ -459,10 +468,10 @@ func openedStoreDirectoryInfo(guard storeDirectoryGuard, validated validatedStor
 	return openedInfo, nil
 }
 
-// checkExistingStoreDirectoryInfo checks a directory that another process
-// created where a missing store directory was being created: the store
+// checkCreatedStoreDirectoryInfo checks a directory created for a missing
+// directory of the store path, possibly by another process first: the store
 // directory must be private, and a directory above it must be trusted.
-func checkExistingStoreDirectoryInfo(path string, info os.FileInfo, store bool) error {
+func checkCreatedStoreDirectoryInfo(path string, info os.FileInfo, store bool) error {
 	if store {
 		return checkPrivateStoreDirectoryInfo(path, info)
 	}

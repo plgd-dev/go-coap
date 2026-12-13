@@ -1069,7 +1069,7 @@ func TestNewHighWaterFileStoreRejectsDirectoryReplacedBeforeOpening(t *testing.T
 		replaced string
 	}{
 		{name: "parent", replaced: "parent"},
-		{name: "store directory", replaced: filepath.Join("parent", "store")},
+		{name: storeDirectoryCase, replaced: filepath.Join("parent", "store")},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1137,8 +1137,8 @@ func TestNewHighWaterFileStoreRejectsSymlinkSwappedInAfterWalk(t *testing.T) {
 		name        string
 		storeExists bool
 	}{
-		{name: "parent before creation"},
-		{name: "store directory", storeExists: true},
+		{name: parentBeforeCreationCase},
+		{name: storeDirectoryCase, storeExists: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1205,6 +1205,13 @@ func newTestStore(t *testing.T, dir, id string, options ...HighWaterFileStoreOpt
 	}
 	return store, err
 }
+
+// Names of the subtests that change the store directory or the parent it is
+// created in.
+const (
+	storeDirectoryCase       = "store directory"
+	parentBeforeCreationCase = "parent before creation"
+)
 
 // dotDotData is a name that starts with ".." but is not "..".
 const dotDotData = "..data"
@@ -1473,8 +1480,59 @@ func TestNewHighWaterFileStoreRejectsUntrustedDirectoryCreatedConcurrently(t *te
 	if !created {
 		t.Fatal("the parent was never opened")
 	}
-	requireErrorContains(t, err, "created by another process", "world-writable without the sticky bit")
+	requireErrorContains(t, err, "check rooted OSCORE store directory", "world-writable without the sticky bit")
 	if _, statErr := os.Lstat(filepath.Join(intermediate, "store")); !os.IsNotExist(statErr) {
 		t.Fatalf("store directory status = %v, want not exist", statErr)
+	}
+}
+
+// TestNewHighWaterFileStoreRejectsAncestorMadeWritableBeforeOpening makes an
+// ancestor of the store directory, or of the parent it is created in,
+// world-writable after validation and before the guard opens the directory.
+func TestNewHighWaterFileStoreRejectsAncestorMadeWritableBeforeOpening(t *testing.T) {
+	tests := []struct {
+		name        string
+		storeExists bool
+	}{
+		{name: parentBeforeCreationCase},
+		{name: storeDirectoryCase, storeExists: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			root := resolvedPath(t, privateTempDir(t))
+			ancestor := filepath.Join(root, "ancestor")
+			parent := filepath.Join(ancestor, "parent")
+			storePath := filepath.Join(parent, "store")
+			if err := os.MkdirAll(parent, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			opened := parent
+			if tt.storeExists {
+				opened = storePath
+				if err := os.Mkdir(storePath, 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			changed := false
+			setStoreDirectoryTestHook(t, func(stage storeDirectoryTestStage, path string) {
+				if stage != beforeOpenStoreDirectory || path != opened || changed {
+					return
+				}
+				changed = true
+				if err := os.Chmod(ancestor, 0o777); err != nil {
+					t.Error(err)
+				}
+			})
+			_, err := newTestStore(t, storePath, "ancestor-made-writable")
+			if !changed {
+				t.Fatalf("%q was never opened", opened)
+			}
+			requireErrorContains(t, err, "validate opened directory", ancestor, "world-writable without the sticky bit")
+			if !tt.storeExists {
+				if _, statErr := os.Lstat(storePath); !os.IsNotExist(statErr) {
+					t.Fatalf("store directory status = %v, want not exist", statErr)
+				}
+			}
+		})
 	}
 }

@@ -518,8 +518,8 @@ func replaceFileAtomicallyAt(root *os.Root, dir, source, destination string) err
 	return replaceFileAtomically(filepath.Join(dir, source), filepath.Join(dir, destination))
 }
 
-// checkExistingStoreDirectoryInfo has nothing to check: directories are
+// checkCreatedStoreDirectoryInfo has nothing to check: directories are
 // created in a rooted guard only on Unix-like systems.
-func checkExistingStoreDirectoryInfo(string, os.FileInfo, bool) error {
+func checkCreatedStoreDirectoryInfo(string, os.FileInfo, bool) error {
 	return nil
 }

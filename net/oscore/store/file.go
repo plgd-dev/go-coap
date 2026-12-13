@@ -499,8 +499,9 @@ func isStorePathRelative(relative string) bool {
 }
 
 // createStoreDirectoryEntryAt creates the directory relative in root; store
-// tells whether it is the store directory itself. A directory that another
-// process created there first must pass the check for its place in the path.
+// tells whether it is the store directory itself. The directory, whether
+// created here or by another process first, must pass the check for its place
+// in the path before anything is created in it.
 func createStoreDirectoryEntryAt(root *os.Root, relative string, store bool) error {
 	mkdirErr := root.Mkdir(relative, 0o700)
 	if mkdirErr != nil && !errors.Is(mkdirErr, os.ErrExist) {
@@ -513,10 +514,8 @@ func createStoreDirectoryEntryAt(root *os.Root, relative string, store bool) err
 	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
 		return fmt.Errorf("rooted OSCORE store path %q is not a directory", relative)
 	}
-	if mkdirErr != nil {
-		if err = checkExistingStoreDirectoryInfo(relative, info, store); err != nil {
-			return fmt.Errorf("rooted OSCORE store directory %q created by another process: %w", relative, err)
-		}
+	if err = checkCreatedStoreDirectoryInfo(relative, info, store); err != nil {
+		return fmt.Errorf("check rooted OSCORE store directory %q: %w", relative, err)
 	}
 	parent := filepath.Dir(relative)
 	directory, err := root.Open(parent)
