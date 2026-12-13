@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/plgd-dev/go-coap/v3/internal/writecontext"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
@@ -2034,25 +2035,37 @@ func TestAbortOnMalformedMessageReturnsWhenThePeerStopsReading(t *testing.T) {
 	timeout := abortWriteTimeout
 	abortWriteTimeout = 100 * time.Millisecond
 	defer func() { abortWriteTimeout = timeout }()
-	local, peer := net.Pipe()
-	defer peer.Close()
-	cfg := DefaultConfig
-	cfg.DisableTCPSignalMessageCSM = true
-	cfg.WriteTimeout = 0
-	cc := NewConnWithOpts(coapNet.NewConn(local), &cfg)
+	for _, atomicStreams := range []bool{false, true} {
+		// An atomic stream, as TLS is and every stream on Windows, starts the
+		// write within the frame bounds, so a request deadline alone would let
+		// it run on for the frame completion timeout.
+		t.Run(fmt.Sprintf("atomic=%v", atomicStreams), func(t *testing.T) {
+			local, peer := net.Pipe()
+			defer peer.Close()
+			previous := writecontext.SetAtomicStreams(atomicStreams)
+			conn := coapNet.NewConn(local)
+			writecontext.SetAtomicStreams(previous)
+			cfg := DefaultConfig
+			cfg.DisableTCPSignalMessageCSM = true
+			cfg.WriteTimeout = 0
+			cc := NewConnWithOpts(conn, &cfg)
 
-	done := make(chan error, 1)
-	go func() {
-		done <- cc.Run()
-	}()
-	// A truncated option; the peer then never reads, so the Abort write blocks
-	// until its deadline.
-	_, err := peer.Write([]byte{0x10, byte(codes.GET), 0xd0})
-	require.NoError(t, err)
-	select {
-	case err := <-done:
-		require.ErrorContains(t, err, "option truncated")
-	case <-time.After(5 * time.Second):
-		require.FailNow(t, "closing on a malformed message stalled on a peer that stops reading")
+			done := make(chan error, 1)
+			go func() {
+				done <- cc.Run()
+			}()
+			// A truncated option; the peer then never reads, so the Abort write
+			// blocks until its deadline.
+			_, err := peer.Write([]byte{0x10, byte(codes.GET), 0xd0})
+			require.NoError(t, err)
+			// The frame completion timeout is 5 seconds; the Abort write is
+			// bounded by twice abortWriteTimeout.
+			select {
+			case err := <-done:
+				require.ErrorContains(t, err, "option truncated")
+			case <-time.After(3 * time.Second):
+				require.FailNow(t, "closing on a malformed message stalled on a peer that stops reading")
+			}
+		})
 	}
 }

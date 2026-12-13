@@ -246,21 +246,21 @@ func (s *Session) decodeMessageFromBuffer(buffer *bytes.Buffer) (*pool.Message, 
 
 // sendAbort writes an Abort (7.05) with a diagnostic payload on a best-effort
 // basis. The write is bounded, so a peer that stops reading cannot stall the
-// close, and it is skipped when the session is already closing.
+// close. The bound is passed as the write timeout, which, unlike a request
+// deadline, also ends a frame whose write has started, so neither a TLS write
+// nor a partial TCP write runs on for the frame completion timeout.
 func (s *Session) sendAbort(diagnostic string) error {
 	timeout := abortWriteTimeout
 	if s.writeTimeout > 0 && s.writeTimeout < timeout {
 		timeout = s.writeTimeout
 	}
-	ctx, cancel := context.WithTimeout(s.Context(), timeout)
-	defer cancel()
-	req := s.messagePool.AcquireMessage(ctx)
+	req := s.messagePool.AcquireMessage(s.Context())
 	defer s.messagePool.ReleaseMessage(req)
 	req.SetCode(codes.Abort)
 	if diagnostic != "" {
 		req.SetBody(bytes.NewReader([]byte(diagnostic)))
 	}
-	return s.WriteMessage(req)
+	return s.writeMessage(req, timeout)
 }
 
 // abortMalformedMessage rejects a malformed message with an Abort before the
