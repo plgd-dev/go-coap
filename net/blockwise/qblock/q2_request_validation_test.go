@@ -315,3 +315,41 @@ func TestQBlock2EmptyBodyIgnoresBlocksBeyondBody(t *testing.T) {
 	require.Equal(t, int64(0), q2BlockNum(t, response))
 	require.Empty(t, runQ2Jobs(t, engine.cc))
 }
+
+// TestQBlock2RejectedNonContinueStaysRetryable checks that a NON Continue
+// whose set the scheduler rejects does not leave the set marked as sent, so
+// that the client can ask for it again.
+func TestQBlock2RejectedNonContinueStaysRetryable(t *testing.T) {
+	engine := newQ2ValidationEngine(t)
+	cc := engine.cc
+	const blocks = 25
+	request := qTestRequest(t, "continue", q2Control{num: 0, more: true})
+	request.SetMessageID(1)
+	response, calls := dispatchQ2Request(t, engine, request, blocks)
+	require.Equal(t, 1, calls)
+	require.Equal(t, codes.Content, response.Code())
+
+	// A recovery request delays the next set (RFC 9177 Section 7.2).
+	recovery := qTestRequest(t, "continue", q2Control{num: 3})
+	recovery.SetMessageID(2)
+	response, calls = dispatchQ2Request(t, engine, recovery, blocks)
+	require.Zero(t, calls)
+	require.Equal(t, codes.Content, response.Code())
+	cc.jobs = make(map[string]qBlockTestJob)
+
+	continueRequest := func(messageID int32, extra ...q2Control) *pool.Message {
+		request := qTestRequest(t, "continue", append([]q2Control{{num: 10, more: true}}, extra...)...)
+		request.SetMessageID(messageID)
+		return request
+	}
+	cc.scheduleErr = ErrQBlockScheduleFull
+	response, calls = dispatchQ2Request(t, engine, continueRequest(3, q2Control{num: 11}), blocks)
+	require.Zero(t, calls)
+	require.Equal(t, codes.ServiceUnavailable, response.Code())
+	require.Empty(t, cc.jobs)
+
+	cc.scheduleErr = nil
+	_, calls = dispatchQ2Request(t, engine, continueRequest(4), blocks)
+	require.Zero(t, calls)
+	require.Len(t, cc.jobs, 1, "the rejected Continue must be scheduled when asked again")
+}

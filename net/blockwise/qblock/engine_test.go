@@ -23,6 +23,7 @@ type qTestTransport struct {
 	jobs            map[string]qBlockTestJob
 	sent            []*pool.Message
 	delayQBlockHook func(string)
+	scheduleErr     error
 }
 
 type testClient struct {
@@ -61,6 +62,9 @@ func (c *qTestTransport) ScheduleQBlock(key string, deadline time.Time, run func
 }
 
 func (c *qTestTransport) ScheduleQBlockKept(key string, deadline time.Time, run func() error) (bool, error) {
+	if c.scheduleErr != nil {
+		return false, c.scheduleErr
+	}
 	if old, ok := c.jobs[key]; ok && old.deadline.Before(deadline) {
 		return true, nil
 	}

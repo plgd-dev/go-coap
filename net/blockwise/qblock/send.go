@@ -151,8 +151,11 @@ func (b *Engine[C]) handleQBlock2(
 		b.cc.ReleaseMessage(response)
 		return ErrInvalidOptionBlock2
 	}
+	undo := func() {}
 	if request.Type() == message.NonConfirmable {
-		handled, prepareErr := b.prepareQ2NonSend(request, key, szx, nums, count, wholeBody)
+		var handled bool
+		var prepareErr error
+		handled, undo, prepareErr = b.prepareQ2NonSend(request, key, szx, nums, count, wholeBody)
 		if handled || prepareErr != nil {
 			b.cc.ReleaseMessage(response)
 			return prepareErr
@@ -169,7 +172,11 @@ func (b *Engine[C]) handleQBlock2(
 		b.supersedeQ2Responses(identity)
 	}
 	w.SetMessage(response)
-	return b.continueQ2Response(request, key, szx, nums, count, wholeBody)
+	if err := b.continueQ2Response(request, key, szx, nums, count, wholeBody); err != nil {
+		undo()
+		return err
+	}
+	return nil
 }
 
 func (b *Engine[C]) negotiateQBlock2(r *pool.Message, maxSZX SZX) (SZX, int64, bool, bool, error) {
@@ -464,23 +471,47 @@ func (b *Engine[C]) buildSingleQBlock2Response(request, response *pool.Message, 
 	return nil
 }
 
-func (b *Engine[C]) prepareQ2NonSend(r *pool.Message, key string, szx SZX, nums []int64, count int64, wholeBody bool) (bool, error) {
-	num := nums[0]
-	if wholeBody {
+// claimQ2Set marks the set from num of a whole-body NON request as sent, so
+// that a delayed Continue does not retransmit it, and reports whether it was
+// already sent. The returned undo removes the mark again if the set could
+// not be scheduled, so that the request stays retryable.
+func (b *Engine[C]) claimQ2Set(key string, num int64) (func(), bool) {
+	b.q2SendMu.Lock()
+	defer b.q2SendMu.Unlock()
+	transfer := b.q2Senders[key]
+	if transfer == nil {
+		return func() {}, false
+	}
+	// A delayed Continue must not retransmit a set already sent.
+	if num != 0 && num <= transfer.sentThrough {
+		return nil, true
+	}
+	previous := transfer.sentThrough
+	transfer.sentThrough = num
+	return func() {
 		b.q2SendMu.Lock()
-		if transfer := b.q2Senders[key]; transfer != nil {
-			// A delayed Continue must not retransmit a set already sent.
-			if num != 0 && num <= transfer.sentThrough {
-				b.q2SendMu.Unlock()
-				return true, nil
-			}
-			transfer.sentThrough = num
+		defer b.q2SendMu.Unlock()
+		if b.q2Senders[key] == transfer && transfer.sentThrough == num {
+			transfer.sentThrough = previous
 		}
-		b.q2SendMu.Unlock()
+	}, false
+}
+
+// prepareQ2NonSend prepares the payloads of a NON request and reports
+// whether it handled them. When it did not, the caller sends them and calls
+// the returned undo if it cannot schedule them.
+func (b *Engine[C]) prepareQ2NonSend(r *pool.Message, key string, szx SZX, nums []int64, count int64, wholeBody bool) (bool, func(), error) {
+	undo := func() {}
+	if wholeBody {
+		var sent bool
+		if undo, sent = b.claimQ2Set(key, nums[0]); sent {
+			return true, nil, nil
+		}
 	}
 	transport, ok := any(b.cc).(Transport)
 	if !ok {
-		return false, errors.New("Q-Block burst transport is unavailable")
+		undo()
+		return false, nil, errors.New("Q-Block burst transport is unavailable")
 	}
 	b.q2SendMu.Lock()
 	transfer := b.q2Senders[key]
@@ -497,12 +528,16 @@ func (b *Engine[C]) prepareQ2NonSend(r *pool.Message, key string, szx SZX, nums 
 	b.q2SendMu.Unlock()
 	transport.DelayQBlock("q2:"+key, recoveryUntil)
 	if wholeBody && recoveryUntil.After(time.Now()) {
-		return true, b.scheduleQ2Set(r.Context(), &q2SetJob[C]{
+		err := b.scheduleQ2Set(r.Context(), &q2SetJob[C]{
 			transport: transport, key: key, token: r.Token(), szx: szx, mode: r.Type(),
 			nums: nums, count: count, wholeBody: true,
 		}, recoveryUntil)
+		if err != nil {
+			undo()
+		}
+		return true, nil, err
 	}
-	return false, nil
+	return false, undo, nil
 }
 
 func (b *Engine[C]) continueQ2Response(r *pool.Message, key string, szx SZX, nums []int64, count int64, wholeBody bool) error {
