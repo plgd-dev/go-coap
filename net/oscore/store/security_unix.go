@@ -321,10 +321,7 @@ func validateStoreSymlinkTarget(path, walked string) error {
 // resolved itself, with validateTrustedStoreDirectory. It returns the
 // information of resolved recorded by the check.
 func validateTrustedStoreDirectoryChain(resolved string) (os.FileInfo, error) {
-	creds, err := currentCredentials()
-	if err != nil {
-		return nil, err
-	}
+	creds := currentCredentials()
 	current := string(filepath.Separator)
 	info, err := validateTrustedStoreDirectory(current, creds)
 	if err != nil {
@@ -427,11 +424,7 @@ func validateOpenedStoreDirectoryParent(guard storeDirectoryGuard, validated val
 	if err != nil {
 		return err
 	}
-	creds, err := currentCredentials()
-	if err != nil {
-		return err
-	}
-	if err = checkTrustedDirectoryInfo(validated.path, info, creds); err != nil {
+	if err = checkTrustedDirectoryInfo(validated.path, info, currentCredentials()); err != nil {
 		return err
 	}
 	_, err = validateTrustedStoreDirectoryChain(filepath.Dir(validated.path))
@@ -475,11 +468,7 @@ func checkCreatedStoreDirectoryInfo(path string, info os.FileInfo, store bool) e
 	if store {
 		return checkPrivateStoreDirectoryInfo(path, info)
 	}
-	creds, err := currentCredentials()
-	if err != nil {
-		return err
-	}
-	return checkTrustedDirectoryInfo(path, info, creds)
+	return checkTrustedDirectoryInfo(path, info, currentCredentials())
 }
 
 func checkPrivateStoreDirectoryInfo(path string, info os.FileInfo) error {
@@ -508,9 +497,13 @@ type fileOwner struct {
 }
 
 // processCredentials is the effective user and every group of the process.
+// groupsErr is the error of looking up the supplementary groups, if any; gids
+// then holds only the effective group, and a check that needs another group
+// fails with groupsErr.
 type processCredentials struct {
-	euid uint32
-	gids []uint32
+	euid      uint32
+	gids      []uint32
+	groupsErr error
 }
 
 func directoryOwner(path string, info os.FileInfo) (fileOwner, error) {
@@ -529,22 +522,28 @@ func currentEUID() uint32 {
 	return uint32(os.Geteuid())
 }
 
-func currentCredentials() (processCredentials, error) {
+// currentCredentials returns the credentials of the process. A failure to
+// look up the supplementary groups is kept in groupsErr, so it only matters
+// for a directory whose trust depends on them.
+func currentCredentials() processCredentials {
 	groups, err := os.Getgroups()
+	var groupsErr error
 	if err != nil {
-		return processCredentials{}, fmt.Errorf("get process groups: %w", err)
+		groups = nil
+		groupsErr = fmt.Errorf("get process groups: %w", err)
 	}
 	// Converting back to uint32 is lossless: os.Getgroups and os.Getegid
 	// return each uint32 group ID as an int, which is negative on 32-bit
 	// platforms for group IDs above math.MaxInt32.
+	gids := make([]uint32, 0, 1+len(groups))
 	// #nosec G115 -- Unix group IDs are uint32.
-	gids := []uint32{uint32(os.Getegid())}
+	gids = append(gids, uint32(os.Getegid()))
 	for _, gid := range groups {
 		// #nosec G115 -- Unix group IDs are uint32.
 		gids = append(gids, uint32(gid))
 	}
 	slices.Sort(gids)
-	return processCredentials{euid: currentEUID(), gids: slices.Compact(gids)}, nil
+	return processCredentials{euid: currentEUID(), gids: slices.Compact(gids), groupsErr: groupsErr}
 }
 
 // checkTrustedDirectory is the trust rule for every ancestor of the store
@@ -569,6 +568,10 @@ func checkTrustedDirectory(path string, owner fileOwner, mode os.FileMode, creds
 		return fmt.Errorf("directory %q is world-writable without the sticky bit", path)
 	}
 	if mode.Perm()&0o020 != 0 && !slices.Contains(creds.gids, owner.gid) {
+		if creds.groupsErr != nil {
+			return fmt.Errorf("directory %q is group-writable, and the groups of the process are unknown: %w",
+				path, creds.groupsErr)
+		}
 		return fmt.Errorf("directory %q is group-writable by a group the process is not in", path)
 	}
 	return nil

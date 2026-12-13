@@ -3,6 +3,7 @@
 package store
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -131,10 +132,7 @@ func TestValidateTrustedStoreDirectory(t *testing.T) {
 		{name: "symlink to trusted directory", path: link, wantErr: true},
 		{name: "missing", path: filepath.Join(root, "missing"), wantErr: true},
 	}
-	creds, err := currentCredentials()
-	if err != nil {
-		t.Fatal(err)
-	}
+	creds := currentCredentials()
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			_, err := validateTrustedStoreDirectory(tt.path, creds)
@@ -250,20 +248,17 @@ func TestNewHighWaterFileStoreRejectsAllowedSymlinkInWritableDirectory(t *testin
 }
 
 func TestNewHighWaterFileStoreRejectsAllowedSymlinkInGroupWritableDirectoryOfAnotherGroup(t *testing.T) {
-	creds, err := currentCredentials()
-	if err != nil {
-		t.Fatal(err)
-	}
+	creds := currentCredentials()
 	otherGID := uint32(54321)
 	for slices.Contains(creds.gids, otherGID) {
 		otherGID++
 	}
 	root := privateTempDir(t)
 	parent, link := makeAllowedSymlinkIn(t, root, 0o770)
-	if err = os.Chown(parent, -1, int(otherGID)); err != nil {
+	if err := os.Chown(parent, -1, int(otherGID)); err != nil {
 		t.Skipf("cannot change the group of a directory to one the process is not in: %v", err)
 	}
-	_, err = newTestStore(t,
+	_, err := newTestStore(t,
 		filepath.Join(link, "nested"), "symlink-in-foreign-group-directory", WithAllowedSymlinks(link),
 	)
 	requireErrorContains(t, err, "parent of allowed OSCORE store symlink",
@@ -837,6 +832,32 @@ func TestCheckTrustedDirectory(t *testing.T) {
 	}
 }
 
+// TestCheckTrustedDirectoryWithUnknownGroups checks that a failed lookup of
+// the supplementary groups matters only for a directory whose trust depends
+// on them.
+func TestCheckTrustedDirectoryWithUnknownGroups(t *testing.T) {
+	const euid, egid, otherGID = 1000, 100, 300
+	groupsErr := errors.New("groups unavailable")
+	creds := processCredentials{euid: euid, gids: []uint32{egid}, groupsErr: groupsErr}
+	for _, tt := range []struct {
+		name  string
+		owner fileOwner
+		mode  os.FileMode
+	}{
+		{name: "not group-writable", owner: fileOwner{uid: euid, gid: otherGID}, mode: 0o755},
+		{name: "sticky", owner: fileOwner{uid: 0, gid: otherGID}, mode: 0o777 | os.ModeSticky},
+		{name: "group-writable by effective group", owner: fileOwner{uid: euid, gid: egid}, mode: 0o775},
+	} {
+		if err := checkTrustedDirectory("/dir", tt.owner, os.ModeDir|tt.mode, creds); err != nil {
+			t.Errorf("%s: checkTrustedDirectory error = %v, want nil", tt.name, err)
+		}
+	}
+	err := checkTrustedDirectory("/dir", fileOwner{uid: euid, gid: otherGID}, os.ModeDir|0o775, creds)
+	if !errors.Is(err, groupsErr) {
+		t.Fatalf("checkTrustedDirectory error = %v, want %v", err, groupsErr)
+	}
+}
+
 func TestCheckPrivateStoreDirectory(t *testing.T) {
 	const euid, other = 1000, 1001
 	tests := []struct {
@@ -971,21 +992,18 @@ func TestNewHighWaterFileStoreRejectsGroupWritableAncestorOfAnotherGroup(t *test
 	if err := os.Mkdir(shared, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	creds, err := currentCredentials()
-	if err != nil {
-		t.Fatal(err)
-	}
+	creds := currentCredentials()
 	otherGID := uint32(54321)
 	for slices.Contains(creds.gids, otherGID) {
 		otherGID++
 	}
-	if err = os.Chown(shared, -1, int(otherGID)); err != nil {
+	if err := os.Chown(shared, -1, int(otherGID)); err != nil {
 		t.Skipf("cannot change the group of a directory to one the process is not in: %v", err)
 	}
-	if err = os.Chmod(shared, 0o775); err != nil {
+	if err := os.Chmod(shared, 0o775); err != nil {
 		t.Fatal(err)
 	}
-	_, err = newTestStore(t, filepath.Join(shared, "store"), "foreign-group-volume")
+	_, err := newTestStore(t, filepath.Join(shared, "store"), "foreign-group-volume")
 	requireErrorContains(t, err, resolvedPath(t, shared), "group-writable by a group the process is not in")
 }
 
