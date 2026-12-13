@@ -92,7 +92,7 @@ func TestWriteMessageBlock2BodyMethodContinuationIsRejected(t *testing.T) {
 		token  message.Token
 	}{
 		{name: "other token", method: codes.POST, token: message.Token{0x46}},
-		{name: "FETCH", method: codes.FETCH, token: message.Token{0x45}},
+		{name: codes.FETCH.String(), method: codes.FETCH, token: message.Token{0x45}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			r := newBlock1Receiver(t, time.Minute)
