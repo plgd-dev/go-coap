@@ -1083,6 +1083,16 @@ func TestConnWriteFinalShutsDownWriting(t *testing.T) {
 		<-c.writeGate
 		require.ErrorIs(t, c.WriteWithContext(context.Background(), []byte("later")), ErrWriteShutdown)
 	})
+	t.Run("canceled final write on a DTLS client", func(t *testing.T) {
+		local, peer := net.Pipe()
+		defer local.Close()
+		defer peer.Close()
+		c := NewDTLSClientConn(local, nil)
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		require.Error(t, c.WriteFinalWithContext(ctx, []byte("final")))
+		require.ErrorIs(t, c.WriteWithContext(context.Background(), []byte("later")), ErrWriteShutdown)
+	})
 	t.Run("after a failed write", func(t *testing.T) {
 		local, peer := net.Pipe()
 		defer local.Close()

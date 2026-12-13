@@ -242,6 +242,9 @@ func (c *Conn) writeWithContext(ctx context.Context, data []byte, final bool) er
 	}
 	if c.dtlsClient {
 		if err := writecontext.Error(ctx); err != nil {
+			if final {
+				c.writeShut.Store(true)
+			}
 			return &requestnotsent.Error{Err: err}
 		}
 	}
