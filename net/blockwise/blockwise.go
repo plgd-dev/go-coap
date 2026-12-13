@@ -5436,14 +5436,24 @@ func (b *BlockWise[C]) handleUncachedReceivedBlock(
 	w *responsewriter.ResponseWriter[C], r *pool.Message, next func(*responsewriter.ResponseWriter[C], *pool.Message),
 	block receivedBlock, sentRequest *pool.Message,
 ) (bool, error) {
+	if block.blockType == message.Block1 && block.num == 0 {
+		// Refuse a first block that is too large (RFC 7959 section 2.9.3), by
+		// its payload or its Size1, or not a full block though more follow
+		// (section 2.2), before it takes an entry of the receive cache.
+		if tooLarge, err := b.rejectTooLarge(w, r, block.blockType, block.token, 0); tooLarge || err != nil {
+			return true, err
+		}
+		if block.more {
+			if err := checkFullBlock(r, block.reqSzx); err != nil {
+				return true, err
+			}
+		}
+	}
 	forward, err := forwardUncachedBlock(sentRequest, block)
 	if err != nil {
 		return true, err
 	}
 	if forward {
-		if tooLarge, errS := b.rejectTooLarge(w, r, block.blockType, block.token, 0); tooLarge || errS != nil {
-			return true, errS
-		}
 		if block.blockType == message.Block1 {
 			// A body sent in one block has no other blocks to tie together
 			// (RFC 9175 section 3.2): the handler does not see Request-Tag.
@@ -5523,25 +5533,36 @@ func (b *BlockWise[C]) processCachedReceivedBlock(w *responsewriter.ResponseWrit
 		return fmt.Errorf("cannot get payload: %w", err)
 	}
 	off := block.num * block.szx.Size()
-	if err = b.validateCachedReceivedBlock(r, mg, block, payloadSize, off); err != nil {
-		return err
+	if block.blockType == message.Block1 {
+		if err = validateBlock1ProtectionIdentity(mg, block); err != nil {
+			return err
+		}
 	}
-
+	// The first block that started this transfer passed these checks in
+	// handleUncachedReceivedBlock already; they run again for every later
+	// block, and for a first block that reaches the transfer again, which is
+	// answered as a duplicate if it passes them. A block that is too large is
+	// refused with 4.13 and Size1 (RFC 7959 section 2.9.3), ending the
+	// transfer, before it is checked for its position or for being a full
+	// block, as in handleUncachedReceivedBlock. The identity is checked first
+	// so that a block of another identity cannot end the transfer.
 	if tooLarge, errS := b.rejectTooLarge(w, r, block.blockType, block.token, off); tooLarge || errS != nil {
 		b.deleteReceivedMessageIfCurrent(block.exchangeKey, mg)
 		return errS
+	}
+	if err = b.validateCachedReceivedBlock(r, block, payloadSize, off); err != nil {
+		return err
 	}
 	return b.appendReceivedBlock(w, r, mg, next, block, sentRequest, payloadFile, payloadSize, off)
 }
 
 func (b *BlockWise[C]) validateCachedReceivedBlock(
 	r *pool.Message,
-	mg *messageGuard,
 	block receivedBlock,
 	payloadSize, off int64,
 ) error {
 	if block.blockType == message.Block1 {
-		if err := validateCachedBlock1(r, mg, block, payloadSize, off); err != nil {
+		if err := validateCachedBlock1(r, block, payloadSize, off); err != nil {
 			return err
 		}
 	}
@@ -5560,13 +5581,10 @@ func validateBlock1ProtectionIdentity(mg *messageGuard, block receivedBlock) err
 
 func validateCachedBlock1(
 	r *pool.Message,
-	mg *messageGuard,
 	block receivedBlock,
 	payloadSize, off int64,
 ) error {
-	if err := validateBlock1ProtectionIdentity(mg, block); err != nil {
-		return err
-	}
+	// processCachedReceivedBlock checked the identity of the block already.
 	if block.more {
 		if err := checkFullBlock(r, block.reqSzx); err != nil {
 			return err

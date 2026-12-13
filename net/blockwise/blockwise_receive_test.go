@@ -18,6 +18,7 @@ import (
 	"github.com/plgd-dev/go-coap/v3/net/observation"
 	"github.com/plgd-dev/go-coap/v3/net/oscore"
 	"github.com/plgd-dev/go-coap/v3/net/responsewriter"
+	"github.com/plgd-dev/go-coap/v3/pkg/cache"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -109,6 +110,9 @@ type block1Request struct {
 	size1     []uint32
 	messageID int32
 	sequence  uint64
+	// bert sends the block with SZX 7 (RFC 8323 section 6) and lets the
+	// receiver accept it.
+	bert bool
 }
 
 func (b *block1Receiver) sendPayloadWithMetadata(
@@ -147,7 +151,11 @@ func (b *block1Receiver) trySendPayloadWithMetadata(
 			return block1Response{}, err
 		}
 	}
-	block, err := EncodeBlockOption(SZX1024, blockReq.num, blockReq.more)
+	szx := SZX1024
+	if blockReq.bert {
+		szx = SZXBERT
+	}
+	block, err := EncodeBlockOption(szx, blockReq.num, blockReq.more)
 	if err != nil {
 		return block1Response{}, err
 	}
@@ -160,7 +168,7 @@ func (b *block1Receiver) trySendPayloadWithMetadata(
 	w := responsewriter.New(b.cc.AcquireMessage(b.t.Context()), b.cc)
 	defer func() { b.cc.ReleaseMessage(w.Message()) }()
 	var handlerErr error
-	b.bw.Handle(w, req, SZX1024, 64*1024, b.remote, func(w *responsewriter.ResponseWriter[*testClient], r *pool.Message) {
+	b.bw.Handle(w, req, szx, 64*1024, b.remote, func(w *responsewriter.ResponseWriter[*testClient], r *pool.Message) {
 		body, errR := r.ReadBody()
 		if errR != nil {
 			handlerErr = errR
@@ -878,6 +886,161 @@ func TestBlockWiseReceiveNonpositiveMaxBodySizeDisablesLimit(t *testing.T) {
 		require.Equal(t, codes.Changed, r.send(3, false).code, "size %d", size)
 		require.Len(t, r.delivered, 1, "size %d", size)
 	}
+}
+
+// TestBlockWiseReceiveRefusedFirstBlockDoesNotUseCache checks that a Block1
+// block that is refused without a transfer to belong to (RFC 7959 sections
+// 2.2, 2.9.2, 2.9.3 and 4) is refused before it takes an entry of the receive
+// cache: a full cache holding an expired entry keeps it, as no entry was
+// needed. An accepted first block of a transfer takes the entry instead.
+func TestBlockWiseReceiveRefusedFirstBlockDoesNotUseCache(t *testing.T) {
+	const limit = 2 * testBlock1Size
+	tests := []struct {
+		name    string
+		num     int64
+		more    bool
+		bert    bool
+		payload int
+		size1   []uint32
+		code    codes.Code
+		// cached reports whether the block takes the entry of the expired
+		// one: it is the accepted first block of a transfer.
+		cached bool
+	}{
+		{name: "payload over limit", more: true, payload: 3 * testBlock1Size, bert: true, code: codes.RequestEntityTooLarge},
+		{name: "Size1 over limit", more: true, payload: testBlock1Size, size1: []uint32{2 * limit}, code: codes.RequestEntityTooLarge},
+		{name: "Size1 over limit, single block", payload: testBlock1Size / 2, size1: []uint32{2 * limit}, code: codes.RequestEntityTooLarge},
+		{name: "non-full block", more: true, payload: testBlock1Size / 2, code: codes.RequestEntityIncomplete},
+		{name: "BERT non-full block", more: true, bert: true, payload: testBlock1Size + testBlock1Size/2, code: codes.RequestEntityIncomplete},
+		{name: "later block without transfer", num: 1, more: true, payload: testBlock1Size, code: codes.RequestEntityIncomplete},
+		{name: "single short block", payload: testBlock1Size / 2, code: codes.Changed},
+		{name: "full first block", more: true, payload: testBlock1Size, code: codes.Continue, cached: true},
+		{name: "BERT first block", more: true, bert: true, payload: limit, code: codes.Continue, cached: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r := newBlock1Receiver(t, time.Minute)
+			expiredKey := testKey(0xdead)
+			r.bw.SetMaxReceiveBodySize(limit)
+			r.bw.SetReceivingMessagesCacheMaxEntries(1)
+			r.bw.receivingMessagesCache.Store(expiredKey, cache.NewElement[*messageGuard](nil, time.Now().Add(-time.Second), nil))
+
+			resp := r.sendPayloadWithMetadata(t.Context(), block1Request{
+				num: tt.num, more: tt.more, bert: tt.bert, payload: make([]byte, tt.payload), size1: tt.size1,
+			}, nil)
+			require.Equal(t, tt.code, resp.code)
+			if tt.code == codes.RequestEntityTooLarge {
+				require.Equal(t, uint32(limit), resp.size1)
+			}
+			_, expiredEntryPresent := r.bw.receivingMessagesCache.Map.Load(expiredKey)
+			require.Equal(t, !tt.cached, expiredEntryPresent, "only an accepted first block of a transfer may sweep the full cache")
+			if tt.code == codes.Changed {
+				require.Len(t, r.delivered, 1)
+			} else {
+				require.Empty(t, r.delivered)
+			}
+		})
+	}
+}
+
+// TestBlockWiseReceiveRepeatedFirstBlockRefusedAsTooLarge checks that a first
+// block that reaches a transfer which already has data is refused as one that
+// starts a transfer: 4.13 with Size1 when it is too large, though it is also
+// not a full block (RFC 7959 sections 2.9.3 and 4). The refusal ends the
+// transfer.
+func TestBlockWiseReceiveRepeatedFirstBlockRefusedAsTooLarge(t *testing.T) {
+	const limit = 2 * testBlock1Size
+	tests := []struct {
+		name    string
+		bert    bool
+		payload int
+	}{
+		{name: "SZX 1024", payload: testBlock1Size / 2},
+		{name: "BERT", bert: true, payload: testBlock1Size + testBlock1Size/2},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r := newBlock1Receiver(t, time.Minute)
+			r.bw.SetMaxReceiveBodySize(limit)
+			first := r.sendPayloadWithMetadata(t.Context(), block1Request{
+				more: true, bert: tt.bert, payload: make([]byte, testBlock1Size),
+			}, nil)
+			require.Equal(t, codes.Continue, first.code)
+			require.NotNil(t, r.bw.receivingMessagesCache.Load(r.exchangeKey()))
+
+			resp := r.sendPayloadWithMetadata(t.Context(), block1Request{
+				more: true, bert: tt.bert, payload: make([]byte, tt.payload), size1: []uint32{2 * limit},
+			}, nil)
+			require.Equal(t, codes.RequestEntityTooLarge, resp.code)
+			require.Equal(t, uint32(limit), resp.size1)
+			require.Nil(t, r.bw.receivingMessagesCache.Load(r.exchangeKey()))
+			require.Empty(t, r.delivered)
+		})
+	}
+}
+
+// TestBlockWiseReceiveLaterBlockRefusedAsTooLarge checks that a later block
+// that is too large is refused with 4.13 and Size1 (RFC 7959 sections 2.9.3
+// and 4) even when it is out of order, and that the refusal ends the transfer.
+func TestBlockWiseReceiveLaterBlockRefusedAsTooLarge(t *testing.T) {
+	const limit = 2 * testBlock1Size
+	r := newBlock1Receiver(t, time.Minute)
+	r.bw.SetMaxReceiveBodySize(limit)
+	require.Equal(t, codes.Continue, r.send(0, true).code)
+
+	resp := r.send(3, true)
+	require.Equal(t, codes.RequestEntityTooLarge, resp.code)
+	require.Equal(t, uint32(limit), resp.size1)
+	require.Nil(t, r.bw.receivingMessagesCache.Load(r.exchangeKey()))
+	require.Empty(t, r.delivered)
+}
+
+// TestBlockWiseReceiveTooLargeBlockOfOtherIdentityKeepsTransfer checks that a
+// block of another OSCORE identity is refused for its identity even when it
+// is too large, so that it cannot end the transfer of the first identity.
+func TestBlockWiseReceiveTooLargeBlockOfOtherIdentityKeepsTransfer(t *testing.T) {
+	const limit = 2 * testBlock1Size
+	r := newBlock1Receiver(t, time.Minute)
+	var errs []error
+	r.bw = New(r.cc, time.Minute, func(err error) { errs = append(errs, err) }, nil)
+	r.bw.SetMaxReceiveBodySize(limit)
+	token := message.Token{0x21}
+	owner := oscore.RequestInfo{Protected: true, RecipientID: []byte("client-a")}
+	other := oscore.RequestInfo{Protected: true, RecipientID: []byte("client-b")}
+	require.Equal(t, codes.Continue, r.sendPostBlockWithIdentity(0, true, token, owner).code)
+
+	require.Equal(t, codes.RequestEntityIncomplete, r.sendPostBlockWithIdentity(1, true, token, other, 2*limit).code)
+	require.Len(t, errs, 1)
+	require.ErrorIs(t, errs[0], ErrBlock1TransferIdentityMismatch)
+	require.Empty(t, r.delivered)
+
+	require.Equal(t, codes.Changed, r.sendPostBlockWithIdentity(1, false, token, owner).code,
+		"a refused block of another identity must not end the transfer")
+	require.Len(t, r.delivered, 1)
+	require.Len(t, r.delivered[0], 2*testBlock1Size)
+}
+
+// TestBlockWiseReceiveBodySizeLimitIgnoresBlock2 checks that the Block1 body
+// size limit does not apply to a Block2 response that is forwarded without a
+// transfer, its only block, while the reassembled payload limit does.
+func TestBlockWiseReceiveBodySizeLimitIgnoresBlock2(t *testing.T) {
+	body := bytes.Repeat([]byte{1}, 16)
+	t.Run("body size limit", func(t *testing.T) {
+		s := newStaleGuardTransfer(t, codes.Content, message.Block2)
+		s.bw.SetMaxReceiveBodySize(8)
+		s.handle(t.Context(), 0, false, bytes.NewReader(body), 64)
+		require.Equal(t, [][]byte{body}, s.delivered)
+		require.Empty(t, s.errs)
+	})
+	t.Run("reassembled payload limit", func(t *testing.T) {
+		s := newStaleGuardTransfer(t, codes.Content, message.Block2)
+		s.bw.SetMaxReassembledPayloadSize(8)
+		s.handle(t.Context(), 0, false, bytes.NewReader(body), 0)
+		require.Empty(t, s.delivered)
+		require.Len(t, s.errs, 1)
+		require.ErrorIs(t, s.errs[0], ErrRequestEntityTooLarge)
+		require.Zero(t, s.bw.receivingMessagesCache.Length())
+	})
 }
 
 func TestBlockWiseReceiveMaxBodySizeSingleBlock(t *testing.T) {
