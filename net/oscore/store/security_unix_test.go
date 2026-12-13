@@ -53,7 +53,7 @@ func requireTrustedTempDir(t testing.TB, dir string) {
 	if err := validateTrustedStoreDirectoryChain(filepath.Dir(resolved)); err != nil {
 		t.Fatalf("temporary directory %q is below a directory that the OSCORE file store does not trust; "+
 			"set TMPDIR to a directory whose ancestors are owned by the current user or root and are "+
-			"not writable by others: %v", dir, err)
+			"not writable by others, or the trust rule regressed: %v", dir, err)
 	}
 }
 
@@ -210,6 +210,73 @@ func TestNewHighWaterFileStoreRejectsAllowedSymlinkWithWritableParent(t *testing
 		filepath.Join(link, "nested"), "writable-symlink-parent", WithAllowedSymlinks(link),
 	)
 	requireErrorContains(t, err, resolvedPath(t, parent), "world-writable without the sticky bit")
+}
+
+// makeAllowedSymlinkIn creates a private target directory and a symlink to it
+// in a new directory of root with the given mode, and returns that directory
+// and the symlink.
+func makeAllowedSymlinkIn(t *testing.T, root string, mode os.FileMode) (parent, link string) {
+	t.Helper()
+	target := filepath.Join(root, "target")
+	if err := os.Mkdir(target, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	parent = filepath.Join(root, "link-parent")
+	if err := os.Mkdir(parent, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	link = filepath.Join(parent, "alias")
+	if err := os.Symlink(target, link); err != nil {
+		t.Skipf("directory symlinks are unavailable: %v", err)
+	}
+	if err := os.Chmod(parent, mode); err != nil {
+		t.Fatal(err)
+	}
+	return parent, link
+}
+
+func TestNewHighWaterFileStoreRejectsAllowedSymlinkInWritableDirectory(t *testing.T) {
+	root := privateTempDir(t)
+	parent, link := makeAllowedSymlinkIn(t, root, 0o777)
+	_, err := NewHighWaterFileStore(
+		filepath.Join(link, "nested"), "symlink-in-writable-directory", WithAllowedSymlinks(link),
+	)
+	requireErrorContains(t, err, "parent of allowed OSCORE store symlink",
+		resolvedPath(t, parent), "world-writable without the sticky bit")
+	if _, statErr := os.Lstat(filepath.Join(root, "target", "nested")); !os.IsNotExist(statErr) {
+		t.Fatalf("symlink target child status = %v, want not exist", statErr)
+	}
+}
+
+func TestNewHighWaterFileStoreRejectsAllowedSymlinkInGroupWritableDirectoryOfAnotherGroup(t *testing.T) {
+	creds, err := currentCredentials()
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherGID := uint32(54321)
+	for slices.Contains(creds.gids, otherGID) {
+		otherGID++
+	}
+	root := privateTempDir(t)
+	parent, link := makeAllowedSymlinkIn(t, root, 0o770)
+	if err = os.Chown(parent, -1, int(otherGID)); err != nil {
+		t.Skipf("cannot change the group of a directory to one the process is not in: %v", err)
+	}
+	_, err = NewHighWaterFileStore(
+		filepath.Join(link, "nested"), "symlink-in-foreign-group-directory", WithAllowedSymlinks(link),
+	)
+	requireErrorContains(t, err, "parent of allowed OSCORE store symlink",
+		resolvedPath(t, parent), "group-writable by a group the process is not in")
+}
+
+func TestNewHighWaterFileStoreAllowsAllowedSymlinkInStickyDirectory(t *testing.T) {
+	root := privateTempDir(t)
+	_, link := makeAllowedSymlinkIn(t, root, 0o777|os.ModeSticky)
+	if _, err := NewHighWaterFileStore(
+		filepath.Join(link, "nested"), "symlink-in-sticky-directory", WithAllowedSymlinks(link),
+	); err != nil {
+		t.Fatalf("NewHighWaterFileStore rejected an allowed symlink in a sticky directory: %v", err)
+	}
 }
 
 func TestHighWaterFileStoreRejectsReplacedDirectoryBeforeOperation(t *testing.T) {

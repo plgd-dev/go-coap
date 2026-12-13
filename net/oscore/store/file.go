@@ -121,8 +121,8 @@ func WithSingleProcessOnly() HighWaterFileStoreOption {
 // /var on darwin is accepted whenever the rest of its path is trusted.
 //
 // An allowed symlink must itself be owned by the current user or root, and
-// its target must pass the same checks as the rest of the path; see
-// NewHighWaterFileStore.
+// both the directory that contains it and its target must pass the same
+// checks as the rest of the path; see NewHighWaterFileStore.
 func WithAllowedSymlinks(paths ...string) HighWaterFileStoreOption {
 	return HighWaterFileStoreOption{allowedSymlinks: append([]string(nil), paths...)}
 }
@@ -245,8 +245,23 @@ type replayHighWaterPendingFile struct {
 //   - sticky or owned by the effective group or a supplementary group of the
 //     process, if it is group-writable.
 //
-// The store directory itself must be owned by the current user and must not
-// be group- or world-writable.
+// The same rule applies to every directory of the resolved path of the
+// directory that contains an allowed symlink, and an allowed symlink must be
+// owned by the current user or root.
+//
+// A group-writable ancestor extends trust to every member of its group when
+// the process belongs to that group, including supplementary groups such as
+// staff on macOS, which every local user is a member of. Members of such a
+// group can replace the next component of the path, so the store directory
+// itself must still be private: it must be owned by the current user and must
+// not be group- or world-writable.
+//
+// The checks use the owner and mode bits only. Access control lists, for
+// example on macOS or on NFSv4 and ZFS file systems, are not inspected and
+// must not grant write access to other users. An ancestor owned by an
+// overflow user ID, such as 65534 (nobody) for files of unmapped users in a
+// user namespace or for root on an NFS export with root_squash, is not owned
+// by root or the current user, so every store below it is rejected.
 func NewHighWaterFileStore(dir, id string, options ...HighWaterFileStoreOption) (*HighWaterFileStore, error) {
 	if id == "" {
 		return nil, ErrInvalidStoreID

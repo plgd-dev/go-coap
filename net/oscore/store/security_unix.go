@@ -73,9 +73,11 @@ func isAllowedUnixSystemSymlink(path string) bool {
 	}
 }
 
-// validateAllowedStoreSymlink checks an allowed symlink and its target. The
-// symlink must be owned by the current user or root, so no other user can
-// repoint it after its target was validated.
+// validateAllowedStoreSymlink checks an allowed symlink, the directory that
+// contains it and its target. The symlink must be owned by the current user
+// or root, and every component of the resolved path of the directory that
+// contains it must be trusted, so no other user can repoint, remove or
+// recreate the symlink after its target was validated.
 func validateAllowedStoreSymlink(path string, info os.FileInfo) error {
 	stat, ok := info.Sys().(*syscall.Stat_t)
 	if !ok {
@@ -84,21 +86,30 @@ func validateAllowedStoreSymlink(path string, info os.FileInfo) error {
 	if stat.Uid != currentEUID() && stat.Uid != 0 {
 		return fmt.Errorf("allowed OSCORE store symlink %q is not owned by the current user or root", path)
 	}
+	if err := validateStoreSymlinkParent(path); err != nil {
+		return err
+	}
 	return validateStoreSymlinkTarget(path)
 }
 
+func validateStoreSymlinkParent(path string) error {
+	parent := filepath.Dir(path)
+	resolved, err := filepath.EvalSymlinks(parent)
+	if err != nil {
+		return fmt.Errorf("resolve parent of allowed OSCORE store symlink %q: %w", path, err)
+	}
+	if err := validateTrustedStoreDirectoryChain(resolved); err != nil {
+		return fmt.Errorf("validate parent of allowed OSCORE store symlink %q: %w", path, err)
+	}
+	return nil
+}
+
+// validateStoreSymlinkTarget checks every component of the resolved target of
+// an allowed symlink, including the target itself, which must be a directory.
 func validateStoreSymlinkTarget(path string) error {
 	resolved, err := filepath.EvalSymlinks(path)
 	if err != nil {
 		return fmt.Errorf("resolve allowed OSCORE store symlink %q: %w", path, err)
-	}
-	// #nosec G703 -- EvalSymlinks resolves the caller-approved symlink before stat.
-	info, err := os.Stat(resolved)
-	if err != nil {
-		return fmt.Errorf("stat allowed OSCORE store symlink target %q: %w", resolved, err)
-	}
-	if !info.IsDir() {
-		return fmt.Errorf("allowed OSCORE store symlink target %q is not a directory", resolved)
 	}
 	if err := validateTrustedStoreDirectoryChain(resolved); err != nil {
 		return fmt.Errorf("validate allowed OSCORE store symlink target: %w", err)
@@ -283,13 +294,17 @@ func currentCredentials() (processCredentials, error) {
 	if err != nil {
 		return processCredentials{}, fmt.Errorf("get process groups: %w", err)
 	}
+	// Converting back to uint32 is lossless: os.Getgroups and os.Getegid
+	// return each uint32 group ID as an int, which is negative on 32-bit
+	// platforms for group IDs above math.MaxInt32.
 	// #nosec G115 -- Unix group IDs are uint32.
 	gids := []uint32{uint32(os.Getegid())}
 	for _, gid := range groups {
 		// #nosec G115 -- Unix group IDs are uint32.
 		gids = append(gids, uint32(gid))
 	}
-	return processCredentials{euid: currentEUID(), gids: gids}, nil
+	slices.Sort(gids)
+	return processCredentials{euid: currentEUID(), gids: slices.Compact(gids)}, nil
 }
 
 // checkTrustedDirectory is the trust rule for every ancestor of the store
