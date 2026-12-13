@@ -232,52 +232,136 @@ func encodeTestFrame(t *testing.T, msg message.Message) []byte {
 	return buf[:n]
 }
 
-func TestDecodeClearsPayloadOfReusedMessage(t *testing.T) {
-	// An unregistered elective option, whose value has no length limit other
-	// than the 16-bit option length.
+// encodeTestFrameWithEverything encodes a frame with a token, options and a
+// payload, so that a message or header reused after decoding it holds all of
+// them.
+func encodeTestFrameWithEverything(t *testing.T) []byte {
+	t.Helper()
+	return encodeTestFrame(t, message.Message{
+		Code:  codes.Content,
+		Token: []byte{0x01, 0x02, 0x03},
+		Options: message.Options{
+			{ID: message.URIPath, Value: []byte("stale")},
+			{ID: message.ContentFormat, Value: []byte{0x2a}},
+		},
+		Payload: bytes.Repeat([]byte{0x02}, MessageLength14Base),
+	})
+}
+
+// opaqueOptions returns options, of an unregistered elective option whose
+// value has no length limit other than the 16-bit option length, holding n
+// bytes of values in total.
+func opaqueOptions(n int) message.Options {
 	const opaqueID message.OptionID = 2048
-	opaque := func(n int) message.Options {
-		half := n / 2
-		return message.Options{
-			{ID: opaqueID, Value: bytes.Repeat([]byte{'a'}, half)},
-			{ID: opaqueID, Value: bytes.Repeat([]byte{'b'}, n-half)},
-		}
+	const maxValueLen = 60000
+	var opts message.Options
+	for n > 0 {
+		l := min(n, maxValueLen)
+		opts = append(opts, message.Option{ID: opaqueID, Value: bytes.Repeat([]byte{'a'}, l)})
+		n -= l
 	}
-	// Each frame without a payload uses another length form of RFC 8323
-	// section 3.2: zero length, the Len nibble alone, and the 8-bit, 16-bit
-	// and 32-bit extended lengths. Options alone fill the frame to the base
-	// of each extended form.
+	return opts
+}
+
+func TestDecodeIntoReusedMessage(t *testing.T) {
+	// Each frame uses another length form of RFC 8323 section 3.2: zero
+	// length, the Len nibble alone, and the 8-bit, 16-bit and 32-bit extended
+	// lengths. The option values alone push the frame into the range of each
+	// extended form, so the frame needs no payload marker.
 	for _, tt := range []struct {
 		name      string
-		options   message.Options
+		msg       message.Message
 		firstByte byte
+		// highBytes requires a 32-bit extended length above 16 bits.
+		highBytes bool
 	}{
-		{name: "zero length", firstByte: 0x00},
-		{name: "length nibble", options: message.Options{{ID: message.URIPath, Value: []byte("a")}}, firstByte: 0x20},
-		{name: "8-bit extended length", options: opaque(MessageLength13Base), firstByte: 0xd0},
-		{name: "16-bit extended length", options: opaque(MessageLength14Base), firstByte: 0xe0},
-		{name: "32-bit extended length", options: opaque(MessageLength15Base), firstByte: 0xf0},
+		{name: "zero length", msg: message.Message{Code: codes.GET}, firstByte: 0x00},
+		{name: "length nibble", msg: message.Message{Code: codes.GET, Options: message.Options{{ID: message.URIPath, Value: []byte("a")}}}, firstByte: 0x20},
+		{name: "8-bit extended length", msg: message.Message{Code: codes.GET, Options: opaqueOptions(MessageLength13Base)}, firstByte: 0xd0},
+		{name: "16-bit extended length", msg: message.Message{Code: codes.GET, Options: opaqueOptions(MessageLength14Base)}, firstByte: 0xe0},
+		{name: "32-bit extended length", msg: message.Message{Code: codes.GET, Options: opaqueOptions(MessageLength15Base)}, firstByte: 0xf0},
+		{
+			name: "32-bit extended length with high bytes",
+			msg: message.Message{
+				Code:    codes.GET,
+				Options: opaqueOptions(MessageLength15Base + math.MaxUint16 + 1),
+			},
+			firstByte: 0xf0,
+			highBytes: true,
+		},
+		{
+			name: "token without options or payload",
+			msg:  message.Message{Code: codes.GET, Token: []byte{0x0a}},
+			// One token byte, no options and no payload.
+			firstByte: 0x01,
+		},
+		{
+			name: "payload without options",
+			msg:  message.Message{Code: codes.POST, Payload: []byte{0x0b}},
+			// The payload marker and one payload byte.
+			firstByte: 0x20,
+		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			withPayload := encodeTestFrame(t, message.Message{
-				Code:    codes.Content,
-				Token:   []byte{0x01},
-				Payload: bytes.Repeat([]byte{0x02}, MessageLength14Base),
-			})
-			withoutPayload := encodeTestFrame(t, message.Message{Code: codes.GET, Options: tt.options})
-			require.Equal(t, tt.firstByte, withoutPayload[0])
+			frame := encodeTestFrame(t, tt.msg)
+			require.Equal(t, tt.firstByte, frame[0])
+			if tt.highBytes {
+				require.Greater(t, binary.BigEndian.Uint32(frame[1:5]), uint32(math.MaxUint16))
+			}
 
-			msg := message.Message{Options: make(message.Options, 0, 16)}
-			_, err := DefaultCoder.Decode(withPayload, &msg)
+			fresh := message.Message{Options: make(message.Options, 0, 16)}
+			n, err := DefaultCoder.Decode(frame, &fresh)
 			require.NoError(t, err)
-			require.NotEmpty(t, msg.Payload)
+			require.Equal(t, len(frame), n)
 
-			n, err := DefaultCoder.Decode(withoutPayload, &msg)
+			reused := message.Message{Options: make(message.Options, 0, 16)}
+			_, err = DefaultCoder.Decode(encodeTestFrameWithEverything(t), &reused)
 			require.NoError(t, err)
-			require.Equal(t, len(withoutPayload), n)
-			require.Equal(t, codes.GET, msg.Code)
-			require.Empty(t, msg.Token)
-			require.Nil(t, msg.Payload)
+			n, err = DefaultCoder.Decode(frame, &reused)
+			require.NoError(t, err)
+			require.Equal(t, len(frame), n)
+
+			require.Equal(t, fresh, reused)
+			require.Equal(t, tt.msg.Code, reused.Code)
+			require.Len(t, reused.Options, len(tt.msg.Options))
+			if len(tt.msg.Token) == 0 {
+				require.Nil(t, reused.Token)
+			}
+			if len(tt.msg.Payload) == 0 {
+				require.Nil(t, reused.Payload)
+			}
 		})
 	}
+}
+
+func TestDecodeErrorClearsReusedMessage(t *testing.T) {
+	msg := message.Message{Options: make(message.Options, 0, 16)}
+	_, err := DefaultCoder.Decode(encodeTestFrameWithEverything(t), &msg)
+	require.NoError(t, err)
+
+	// A payload marker without a payload is a message format error.
+	_, err = DefaultCoder.Decode([]byte{0x10, byte(codes.GET), 0xff}, &msg)
+	require.ErrorIs(t, err, message.ErrPayloadMarkerWithoutPayload)
+	require.Equal(t, codes.Empty, msg.Code)
+	require.Nil(t, msg.Token)
+	require.Empty(t, msg.Options)
+	require.Nil(t, msg.Payload)
+}
+
+func TestDecodeHeaderIntoReusedHeader(t *testing.T) {
+	frame := encodeTestFrame(t, message.Message{Code: codes.GET})
+
+	var fresh MessageHeader
+	_, err := DefaultCoder.DecodeHeader(frame, &fresh)
+	require.NoError(t, err)
+
+	var reused MessageHeader
+	_, err = DefaultCoder.DecodeHeader(encodeTestFrameWithEverything(t), &reused)
+	require.NoError(t, err)
+	require.NotNil(t, reused.Token)
+	_, err = DefaultCoder.DecodeHeader(frame, &reused)
+	require.NoError(t, err)
+
+	require.Equal(t, fresh, reused)
+	require.Nil(t, reused.Token)
 }

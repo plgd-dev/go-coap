@@ -1325,7 +1325,7 @@ func TestSetMessagePreservesAliasedOptions(t *testing.T) {
 	require.Equal(t, want, msg.Options())
 }
 
-func TestUnmarshalClearsPayloadOfReusedMessage(t *testing.T) {
+func TestUnmarshalIntoReusedMessage(t *testing.T) {
 	for _, tt := range []struct {
 		name    string
 		decoder pool.Decoder
@@ -1335,12 +1335,14 @@ func TestUnmarshalClearsPayloadOfReusedMessage(t *testing.T) {
 		{name: "udp", decoder: udpCoder.DefaultCoder, encoder: udpCoder.DefaultCoder},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			withPayload := pool.NewMessage(context.Background())
-			withPayload.SetCode(codes.Content)
-			withPayload.SetMessageID(1)
-			withPayload.SetType(message.Confirmable)
-			withPayload.SetBody(bytes.NewReader([]byte("payload")))
-			data, err := withPayload.MarshalWithEncoder(tt.encoder)
+			withEverything := pool.NewMessage(context.Background())
+			withEverything.SetCode(codes.Content)
+			withEverything.SetMessageID(1)
+			withEverything.SetType(message.Confirmable)
+			withEverything.SetToken(message.Token{0x01, 0x02})
+			require.NoError(t, withEverything.SetPath("/stale"))
+			withEverything.SetBody(bytes.NewReader([]byte("payload")))
+			data, err := withEverything.MarshalWithEncoder(tt.encoder)
 			require.NoError(t, err)
 
 			withoutPayload := pool.NewMessage(context.Background())
@@ -1353,10 +1355,14 @@ func TestUnmarshalClearsPayloadOfReusedMessage(t *testing.T) {
 			msg := pool.NewMessage(context.Background())
 			_, err = msg.UnmarshalWithDecoder(tt.decoder, data)
 			require.NoError(t, err)
+			require.NotNil(t, msg.Token())
+			require.NotEmpty(t, msg.Options())
 			require.NotNil(t, msg.Body())
 
 			_, err = msg.UnmarshalWithDecoder(tt.decoder, emptyData)
 			require.NoError(t, err)
+			require.Nil(t, msg.Token())
+			require.Empty(t, msg.Options())
 			require.Nil(t, msg.Body())
 		})
 	}

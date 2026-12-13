@@ -216,13 +216,19 @@ func FuzzDecode(f *testing.F) {
 	})
 }
 
-func TestDecodeClearsPayloadOfReusedMessage(t *testing.T) {
+func TestDecodeIntoReusedMessage(t *testing.T) {
 	msg := message.Message{Options: make(message.Options, 0, 16)}
-	_, err := DefaultCoder.Decode([]byte{0x40, byte(codes.GET), 0x00, 0x01, 0xff, 0x01}, &msg)
+	// A token, an Uri-Path option and a payload.
+	_, err := DefaultCoder.Decode([]byte{0x41, byte(codes.GET), 0x00, 0x01, 0xaa, 0xb1, 'x', 0xff, 0x01}, &msg)
 	require.NoError(t, err)
+	require.Equal(t, message.Token{0xaa}, msg.Token)
+	require.Len(t, msg.Options, 1)
 	require.Equal(t, []byte{0x01}, msg.Payload)
 
+	// No token, options or payload.
 	_, err = DefaultCoder.Decode([]byte{0x40, byte(codes.GET), 0x00, 0x02}, &msg)
 	require.NoError(t, err)
-	require.Empty(t, msg.Payload)
+	require.Nil(t, msg.Token)
+	require.Empty(t, msg.Options)
+	require.Nil(t, msg.Payload)
 }

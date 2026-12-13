@@ -160,6 +160,8 @@ func (c *Coder) Encode(m message.Message, buf []byte) (int, error) {
 }
 
 func (c *Coder) DecodeHeader(data []byte, h *MessageHeader) (int, error) {
+	// A reused header must not keep fields, such as the token, of an earlier frame.
+	*h = MessageHeader{}
 	hdrOff := uint32(0)
 	if len(data) == 0 {
 		return -1, message.ErrShortRead
@@ -232,8 +234,21 @@ func (c *Coder) DecodeHeader(data []byte, h *MessageHeader) (int, error) {
 }
 
 // DecodeWithHeader decodes options and payload from data containing only the
-// current frame's bytes after the header.
+// current frame's bytes after the header. Every byte of data after the options
+// becomes the payload.
+//
+// It replaces the code, token, options and payload of m, so m may be reused for
+// several frames. The token, option values and payload alias data and the
+// header token rather than copy them.
 func (c *Coder) DecodeWithHeader(data []byte, header MessageHeader, m *message.Message) (int, error) {
+	// Clear what an earlier frame left in a reused message before parsing, so
+	// that neither a frame without options or payload (RFC 8323 section 3.2)
+	// nor a decode error leaves stale fields behind.
+	m.Code = codes.Empty
+	m.Token = nil
+	m.Options = m.Options[:0]
+	m.Payload = nil
+
 	optionDefs := message.CoapOptionDefs
 	processed := header.Length
 	switch header.Code {
@@ -254,8 +269,6 @@ func (c *Coder) DecodeWithHeader(data []byte, header MessageHeader, m *message.M
 	data = data[proc:]
 	processed += math.CastTo[uint32](proc)
 
-	// RFC 8323 section 3.2: without a payload marker the frame has no payload.
-	m.Payload = nil
 	if len(data) > 0 {
 		m.Payload = data[:len(data):len(data)]
 	}
@@ -266,7 +279,9 @@ func (c *Coder) DecodeWithHeader(data []byte, header MessageHeader, m *message.M
 	return int(processed), nil
 }
 
-// Decode decodes the first frame in data and returns the number of consumed bytes.
+// Decode decodes the first frame in data into m and returns the number of
+// consumed bytes. As with DecodeWithHeader, m may be reused, and the token,
+// option values and payload alias data.
 func (c *Coder) Decode(data []byte, m *message.Message) (int, error) {
 	var header MessageHeader
 	_, err := c.DecodeHeader(data, &header)
