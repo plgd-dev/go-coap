@@ -17,6 +17,8 @@ type payloadOptionsRequest struct {
 	query         string
 	contentFormat *message.MediaType
 	continuation  bool
+	// num is the Block2 number of a continuation, 1 when zero.
+	num uint32
 	// repeatPayload makes a continuation repeat the payload of the request
 	// and the options that describe it.
 	repeatPayload bool
@@ -65,7 +67,11 @@ func (p *payloadOptionsReceiver) send(req payloadOptionsRequest) (codes.Code, []
 	msg.SetAccept(message.AppOcfCbor)
 	msg.SetOptionUint32(ocfAcceptContentFormatVersion, 0x0800)
 	if req.continuation {
-		block, err := EncodeBlockOption(SZX1024, 1, false)
+		num := int64(1)
+		if req.num != 0 {
+			num = int64(req.num)
+		}
+		block, err := EncodeBlockOption(SZX1024, num, false)
 		require.NoError(t, err)
 		msg.SetOptionUint32(message.Block2, block)
 	}
@@ -166,6 +172,27 @@ func TestBlock2BodyMethodContinuationAmbiguousContentFormatIsRejected(t *testing
 			code, _ = p.send(payloadOptionsRequest{token: message.Token{3}, continuation: true})
 			require.Equal(t, codes.RequestEntityIncomplete, code)
 			require.Equal(t, 2, p.calls)
+		})
+	}
+}
+
+// A continuation for a block past the end of the stored response is answered
+// with an error, not left without a response, which a confirmable request
+// would get as an Empty ACK followed by nothing.
+func TestBlock2BodyMethodContinuationPastEndIsRejected(t *testing.T) {
+	for _, method := range payloadOptionsMethods {
+		t.Run(method.String(), func(t *testing.T) {
+			p := newPayloadOptionsReceiver(t, method)
+			code, _ := p.send(payloadOptionsRequest{token: message.Token{1}, query: rdPublishQuery})
+			require.Equal(t, codes.Content, code)
+
+			code, _ = p.send(payloadOptionsRequest{token: message.Token{1}, query: rdPublishQuery, continuation: true, num: 3})
+			require.Equal(t, codes.RequestEntityIncomplete, code)
+			require.Equal(t, 1, p.calls)
+
+			code, payload := p.send(payloadOptionsRequest{token: message.Token{1}, query: rdPublishQuery, continuation: true})
+			require.Equal(t, codes.Content, code)
+			require.Equal(t, p.body[testBlock1Size:2*testBlock1Size], payload)
 		})
 	}
 }

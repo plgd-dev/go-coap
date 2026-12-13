@@ -3513,7 +3513,10 @@ func (b *BlockWise[C]) continueSendingMessageOrRegenerate(
 		}
 		return false, nil, false, b.handleIncomingMessage(w, r, received, ctx)
 	}
-	b.errors(fmt.Errorf("continueSendingMessage(%v): %w", r, err))
+	// A request, e.g. for a block past the end of the stored response, is
+	// answered with an error: an Empty ACK would make the client wait for a
+	// separate response that never comes. A response is only reported.
+	b.handleReceiveError(w, received, fmt.Errorf("continueSendingMessage(%v): %w", r, err))
 	return false, nil, false, false
 }
 
