@@ -3733,6 +3733,10 @@ func (b *BlockWise[C]) handleReceiveError(w *responsewriter.ResponseWriter[C], r
 		b.sendServiceUnavailableRetryAfter(w, r.token, receivedBlockRetryAfter)
 	case errors.Is(err, ErrRequestEntityTooLarge) && r.hasBlock1:
 		b.sendEntityTooLarge(w, r.token, r.options.HasOption(message.OSCORE))
+	case errors.Is(err, errBlockOutOfRange):
+		// E.g. a GET continuation whose transfer is gone regenerates a
+		// representation that ends before the block it asks for.
+		b.sendErrorCode(w, r.token, codes.BadRequest)
 	default:
 		b.sendEntityIncomplete(w, r.token)
 	}

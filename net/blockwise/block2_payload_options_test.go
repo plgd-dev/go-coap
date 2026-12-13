@@ -2,6 +2,7 @@ package blockwise
 
 import (
 	"bytes"
+	"fmt"
 	"testing"
 	"time"
 
@@ -320,4 +321,39 @@ func TestBlock2BodyMethodContinuationAmbiguousContentFormatIsResolved(t *testing
 			}
 		})
 	}
+}
+
+// A GET continuation that resumes no transfer, e.g. one that expired,
+// regenerates the representation (RFC 7959 section 2.4). A block past the end
+// of the new representation is a bad request, answered with 4.00 as for a
+// stored response.
+func TestBlock2RegeneratedGETContinuationPastEndIsRejected(t *testing.T) {
+	r := newBlock1Receiver(t, time.Minute)
+	body := bytes.Repeat([]byte{0x42}, 2*testBlock1Size)
+	calls := 0
+	for _, test := range []struct {
+		num  int64
+		code codes.Code
+	}{
+		{num: 1, code: codes.Content},
+		{num: 2, code: codes.BadRequest},
+	} {
+		msg := r.cc.AcquireMessage(t.Context())
+		msg.SetCode(codes.GET)
+		msg.SetToken(message.Token{byte(test.num)})
+		require.NoError(t, msg.SetPath(fmt.Sprintf("/a%d", test.num)))
+		block, err := EncodeBlockOption(SZX1024, test.num, false)
+		require.NoError(t, err)
+		msg.SetOptionUint32(message.Block2, block)
+		w := responsewriter.New(r.cc.AcquireMessage(t.Context()), r.cc)
+		w.Message().SetToken(msg.Token())
+		r.bw.Handle(w, msg, SZX1024, 64*1024, r.remote, func(w *responsewriter.ResponseWriter[*testClient], _ *pool.Message) {
+			calls++
+			require.NoError(t, w.SetResponse(codes.Content, message.TextPlain, bytes.NewReader(body)))
+		})
+		require.Equal(t, test.code, w.Message().Code(), "block %v", test.num)
+		r.cc.ReleaseMessage(w.Message())
+		r.cc.ReleaseMessage(msg)
+	}
+	require.Equal(t, 2, calls)
 }
