@@ -213,6 +213,7 @@ func TestBlock2OutgoingResponseETag(t *testing.T) {
 		{name: "longer than 8 bytes replaced", code: codes.Content, etag: []byte("123456789"), want: derived},
 		{name: "kept", code: codes.Content, etag: []byte("app"), want: []byte("app")},
 		{name: "first of repeated kept", code: codes.Content, etag: []byte("app"), repeat: true, want: []byte("app")},
+		{name: "invalid first of repeated replaced, also a valid one after it", code: codes.Content, etag: []byte("123456789"), repeat: true, want: derived},
 		{name: "last block asked for", code: codes.Content, block: 2, want: derived},
 		{name: "one block", code: codes.Content, size: 16},
 		{name: "not added to 2.04", code: codes.Changed},

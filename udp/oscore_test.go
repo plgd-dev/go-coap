@@ -2023,3 +2023,113 @@ func newUDPOSCOREContextPair(t *testing.T, clientID, serverID string) (*oscore.C
 	require.NoError(t, err)
 	return clientContext, serverContext
 }
+
+// TestOSCOREUDPClassicBlock2RequiresETag reads a 2.05 response and Observe
+// notifications sent in Block2 blocks inside OSCORE, with the ETag required:
+// every block keeps the protection and identity of block 0, and the server
+// tags every block.
+func TestOSCOREUDPClassicBlock2RequiresETag(t *testing.T) {
+	listener, err := coapNet.NewListenUDP("udp", "127.0.0.1:0")
+	require.NoError(t, err)
+	body := func(name string) []byte { return bytes.Repeat([]byte(name+"-block-"), 200) }
+	notificationSent := make(chan error, 1)
+	sendNotification := make(chan struct{})
+	// The observed resource answers every GET with its current
+	// representation, as the client may ask for the blocks of a notification
+	// without Observe (RFC 7959 section 2.6).
+	var current atomic.Pointer[[]byte]
+	initial := body("initial")
+	current.Store(&initial)
+	server := udp.NewServer(
+		options.WithOSCORE(newUDPOSCOREProcessor(t, "server", "client", false)),
+		options.WithBlockwise(true, blockwise.SZX256, 5*time.Second),
+		options.WithBlockwiseRequireBlock2ETag(true),
+		options.WithHandlerFunc(func(w *responsewriter.ResponseWriter[*client.Conn], req *pool.Message) {
+			path, pathErr := req.Path()
+			if pathErr != nil || path != "/oscore-block2-observe" {
+				if responseErr := w.SetResponse(codes.Content, message.AppOctets, bytes.NewReader(body("get"))); responseErr != nil {
+					t.Errorf("set response: %v", responseErr)
+				}
+				return
+			}
+			observe, observeErr := req.Observe()
+			if observeErr != nil || observe != 0 {
+				if responseErr := w.SetResponse(codes.Content, message.AppOctets, bytes.NewReader(*current.Load())); responseErr != nil {
+					t.Errorf("set response: %v", responseErr)
+				}
+				return
+			}
+			if responseErr := w.SetResponse(codes.Content, message.AppOctets, bytes.NewReader(*current.Load())); responseErr != nil {
+				t.Errorf("set initial response: %v", responseErr)
+				return
+			}
+			w.Message().SetObserve(0)
+			cc, token := w.Conn(), append(message.Token(nil), req.Token()...)
+			go func() {
+				<-sendNotification
+				next := body("notification")
+				current.Store(&next)
+				notification := cc.AcquireMessage(cc.Context())
+				defer cc.ReleaseMessage(notification)
+				notification.SetCode(codes.Content)
+				notification.SetToken(token)
+				notification.SetObserve(1)
+				notification.SetContentFormat(message.AppOctets)
+				notification.SetBody(bytes.NewReader(next))
+				notificationSent <- cc.WriteMessage(notification)
+			}()
+		}),
+	)
+	serverDone := make(chan error, 1)
+	go func() { serverDone <- server.Serve(listener) }()
+	defer func() {
+		server.Stop()
+		select {
+		case serverErr := <-serverDone:
+			require.NoError(t, serverErr)
+		case <-time.After(5 * time.Second):
+			require.Fail(t, "UDP blockwise server did not stop")
+		}
+	}()
+
+	cc, err := udp.Dial(listener.LocalAddr().String(),
+		options.WithOSCORE(newUDPOSCOREProcessor(t, "client", "server", false)),
+		options.WithBlockwise(true, blockwise.SZX256, 5*time.Second),
+		options.WithBlockwiseRequireBlock2ETag(true),
+	)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, cc.Close()) }()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	response, err := cc.Get(ctx, "/oscore-block2")
+	require.NoError(t, err)
+	got, err := response.ReadBody()
+	cc.ReleaseMessage(response)
+	require.NoError(t, err)
+	require.Equal(t, body("get"), got)
+
+	received := make(chan []byte, 4)
+	observation, err := cc.Observe(ctx, "/oscore-block2-observe", func(notification *pool.Message) {
+		b, readErr := notification.ReadBody()
+		if readErr != nil {
+			t.Errorf("read notification: %v", readErr)
+			return
+		}
+		received <- b
+	})
+	require.NoError(t, err)
+	for i, want := range [][]byte{body("initial"), body("notification")} {
+		select {
+		case b := <-received:
+			require.Equal(t, want, b)
+		case <-ctx.Done():
+			t.Fatalf("notification %d not received: %v", i, ctx.Err())
+		}
+		if i == 0 {
+			close(sendNotification)
+		}
+	}
+	require.NoError(t, <-notificationSent)
+	require.NoError(t, observation.Cancel(ctx))
+}

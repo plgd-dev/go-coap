@@ -395,6 +395,59 @@ func TestBlock2MultiBlockResponseWithoutETagIsRejected(t *testing.T) {
 	require.Zero(t, bw.receivingMessagesCache.Length(), "rejected response must not retain partial body")
 }
 
+// TestBlock2ObserveResponseWithoutETagFailsDo checks that the rejection of the
+// first notification, whose blocks continue under a token of their own, ends
+// the wait of the Do that registered the observation.
+func TestBlock2ObserveResponseWithoutETagFailsDo(t *testing.T) {
+	cc := newTestClient()
+	var reported []error
+	bw := New(cc, time.Minute, func(err error) { reported = append(reported, err) }, nil)
+	bw.SetRequireBlock2ETag(true)
+	remote := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5683}
+	request := cc.AcquireMessage(context.Background())
+	defer cc.ReleaseMessage(request)
+	request.SetCode(codes.GET)
+	request.SetToken(message.Token("observe-missing-etag"))
+	require.NoError(t, request.SetPath("/resource"))
+	request.SetObserve(0)
+
+	errNoResponse := errors.New("no response")
+	answered := true
+	received, err := bw.Do(request, SZX16, 1152, remote, func(req *pool.Message) (*pool.Message, error) {
+		response := cc.AcquireMessage(context.Background())
+		defer cc.ReleaseMessage(response)
+		response.SetCode(codes.Content)
+		response.SetType(message.Confirmable)
+		response.SetToken(request.Token())
+		response.SetObserve(2)
+		response.SetBody(bytes.NewReader(bytes.Repeat([]byte("a"), int(SZX16.Size()))))
+		block, err := EncodeBlockOption(SZX16, 0, true)
+		require.NoError(t, err)
+		response.SetOptionUint32(message.Block2, block)
+
+		writer := responsewriter.New(cc.AcquireMessage(context.Background()), cc)
+		defer cc.ReleaseMessage(writer.Message())
+		bw.HandleWithResult(writer, response, SZX16, 1152, remote,
+			func(*responsewriter.ResponseWriter[*testClient], *pool.Message) {
+				t.Fatal("an incomplete response must not be delivered")
+			})
+		answered = writer.Message().IsModified()
+		// A client waits for the response or for ResponseFailed.
+		select {
+		case errF := <-ResponseFailed(req.Context()):
+			return nil, errF
+		default:
+			return nil, errNoResponse
+		}
+	})
+	require.ErrorIs(t, err, ErrBlock2ETagMismatch, "the wait of Do ends with the rejection")
+	require.Equal(t, context.Background(), request.Context(), "Do leaves the context of the request as it was")
+	require.Nil(t, received)
+	require.False(t, answered, "a rejected response is not answered with a request-side error")
+	require.ErrorIs(t, errors.Join(reported...), ErrRequestEntityIncomplete)
+	require.Zero(t, bw.receivingMessagesCache.Length(), "rejected response must not retain partial body")
+}
+
 func TestCheckBlock2Representation(t *testing.T) {
 	v1, v2 := []byte("version1"), []byte("version2")
 	protectedIdentity := blockProtectionIdentity{protected: true, identityKnown: true}
@@ -448,6 +501,9 @@ func TestCheckBlock2Representation(t *testing.T) {
 		{name: "code changed", code: codes.Content, cachedCode: codes.Changed, cachedETag: v1, responseETag: v1, num: 1, want: reject},
 		{name: "no ETag in OSCORE outer transfer", code: codes.Content, more: true, num: 1, oscore: true},
 		{name: "code changed in OSCORE outer transfer", code: codes.Content, cachedCode: codes.Changed, num: 1, oscore: true, want: reject},
+		{name: "block 0 with another code replaces", code: codes.Content, cachedCode: codes.Changed, cachedETag: v1, responseETag: v1, more: true, want: replace},
+		{name: "block 0 with another code and no ETag replaces", code: codes.NotFound, cachedETag: v1, more: true, want: replace},
+		{name: "OSCORE block 0 with another code replaces", code: codes.Content, cachedCode: codes.Changed, more: true, oscore: true, want: replace},
 		{name: "no ETag in 2.04 transfer", code: codes.Changed, more: true},
 		{name: "no ETag in 4.00 transfer", code: codes.BadRequest, more: true},
 		{name: "added ETag in 2.04 transfer", code: codes.Changed, responseETag: v1, num: 1, want: reject},
@@ -502,7 +558,7 @@ func TestCheckBlock2Representation(t *testing.T) {
 			switch test.want {
 			case reject:
 				if test.identity != test.cachedIdentity {
-					require.True(t, errors.Is(err, ErrMixedProtectionBlock2Transfer) || errors.Is(err, ErrBlock2ResponseIdentityMismatch), "%v", err)
+					require.True(t, errors.Is(err, ErrMixedProtectionBlock2Transfer) || errors.Is(err, ErrBlock2TransferIdentityMismatch), "%v", err)
 				} else {
 					require.ErrorIs(t, err, ErrBlock2ETagMismatch)
 				}
@@ -525,6 +581,7 @@ func TestCheckBlock2Representation(t *testing.T) {
 			case replace:
 				require.NoError(t, err)
 				require.Equal(t, test.restarts, mg.representationRestarts, "a block 0 replacement is not a restart")
+				require.Equal(t, test.code, cached.Code(), "the transfer takes the response code of block 0")
 				size, errS := cached.BodySize()
 				require.NoError(t, errS)
 				require.Zero(t, size, "the blocks of the old representation are dropped")

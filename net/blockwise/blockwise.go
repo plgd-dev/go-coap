@@ -1263,6 +1263,18 @@ func (f *responseFailure) finish() {
 	}
 }
 
+// responseFailureCallback returns the fail function of the Do that sends the
+// request with ctx, or nil when no Do sends it.
+func responseFailureCallback(ctx context.Context) func(error) {
+	if ctx == nil {
+		return nil
+	}
+	if f, ok := ctx.Value(responseFailureKey{}).(*responseFailure); ok {
+		return f.fail
+	}
+	return nil
+}
+
 // ResponseFailed returns the channel that receives the error that rejected
 // the Block2 response to the request with ctx, a request that Do sends, such
 // as ErrBlock2ETagMismatch, or nil for another request. The do function given
@@ -4996,6 +5008,9 @@ func (b *BlockWise[C]) handleObserveResponse(sentRequest *pool.Message, remoteAd
 	bwSentRequest.SetToken(token)
 	sending := newSendingMessage(bwSentRequest)
 	sending.trackedRequest = true
+	// A Do waiting for the first notification still learns of its rejection
+	// under the new token.
+	sending.fail = responseFailureCallback(bwSentRequest.Context())
 	if remoteAddr != nil {
 		sending.peerEndpoint = remoteAddr.String()
 	}
@@ -5740,54 +5755,45 @@ func isRestartableBlock2Request(request *pool.Message) bool {
 
 // checkBlock2Representation checks that block r of a response received in
 // Block2 blocks comes from the representation of the blocks received before
-// it, held in mg (RFC 7959 section 2.4). Every block must keep the response
-// code and its OSCORE protection and identity, and every block after block 0
-// its ETag and its presence; with SetRequireBlock2ETag, every block but the
-// last of a 2.05 response must carry an ETag. A block 0 whose ETag differs,
-// also in its presence, starts a new representation and replaces the
-// transfer. When the ETag of a later block of a response to GET changes, the
-// transfer starts again from block 0 (see restartBlock2Transfer). Otherwise it
-// returns ErrBlock2ETagMismatch. A block with the OSCORE option is not checked
-// for its ETag: that is protected inside it, and OSCORE verifies the
+// it, held in mg (RFC 7959 section 2.4). Every block must keep the OSCORE
+// protection and identity of the transfer; with SetRequireBlock2ETag, every
+// block but the last of a 2.05 response must carry an ETag. Block 0 defines
+// the representation: a block 0 whose response code or ETag differs, also in
+// the presence of the ETag, replaces the transfer. Every later block must keep
+// the response code, the ETag and its presence. When the ETag of a later block
+// of a response to GET changes, the transfer starts again from block 0 (see
+// restartBlock2Transfer). Otherwise it returns ErrBlock2ETagMismatch. A block
+// with the OSCORE option is not checked for its ETag: that is protected inside
+// it, and OSCORE verifies the
 // reassembled message.
 //
 // A block 0 with the Observe option starts a transfer of its own (see
 // handleObserveResponse), so a block 0 that reaches an existing transfer is
 // one the client asked for and carries no newer notification.
 func (b *BlockWise[C]) checkBlock2Representation(r *pool.Message, mg *messageGuard, block receivedBlock, sentRequest *pool.Message) error {
-	cached := mg.Message
-	if r.Code() != cached.Code() {
-		return fmt.Errorf("%w: response code changed from %v to %v", ErrBlock2ETagMismatch, cached.Code(), r.Code())
-	}
 	if err := checkBlock2Protection(mg, block); err != nil {
 		return err
 	}
-	if r.HasOption(message.OSCORE) {
-		return nil
-	}
+	oscore := r.HasOption(message.OSCORE)
 	etag, has := block2ETag(r)
-	if block.more && !has && b.requiresBlock2ETag(r.Code()) {
+	if !oscore && block.more && !has && b.requiresBlock2ETag(r.Code()) {
 		return fmt.Errorf("%w: non-final block has no ETag", ErrBlock2ETagMismatch)
 	}
+	cached := mg.Message
 	cachedETag, cachedHas := block2ETag(cached)
-	sameETag := has == cachedHas && bytes.Equal(etag, cachedETag)
+	sameCode := r.Code() == cached.Code()
+	sameETag := oscore || (has == cachedHas && bytes.Equal(etag, cachedETag))
 	if block.num == 0 {
-		// Block 0 defines the representation: one whose ETag differs,
-		// also in its presence, replaces the transfer, and the block 0 the
-		// transfer restarted for gives it its options.
-		if !sameETag {
-			return b.replaceBlock2Representation(r, mg, block)
-		}
-		if mg.awaitingBlock0 {
-			adoptBlock0Options(r, mg)
-		}
+		return b.acceptBlock2Block0(r, mg, block, sameCode && sameETag)
+	}
+	if !sameCode {
+		return fmt.Errorf("%w: response code changed from %v to %v", ErrBlock2ETagMismatch, cached.Code(), r.Code())
+	}
+	if sameETag {
 		return nil
 	}
 	if has != cachedHas {
 		return fmt.Errorf("%w: ETag added or removed", ErrBlock2ETagMismatch)
-	}
-	if sameETag {
-		return nil
 	}
 	if !isRestartableBlock2Request(sentRequest) || mg.representationRestarts >= maxBlock2RepresentationRestarts {
 		return fmt.Errorf("%w: ETag changed", ErrBlock2ETagMismatch)
@@ -5795,14 +5801,33 @@ func (b *BlockWise[C]) checkBlock2Representation(r *pool.Message, mg *messageGua
 	return b.restartBlock2Transfer(r, mg, block)
 }
 
+// acceptBlock2Block0 takes block 0 r into the transfer in mg. Block 0 defines
+// the representation: one that is not the same, by its response code or its
+// ETag, also in the presence of the ETag, replaces the transfer, and the block
+// 0 the transfer restarted for gives it its options.
+func (b *BlockWise[C]) acceptBlock2Block0(r *pool.Message, mg *messageGuard, block receivedBlock, same bool) error {
+	if !same {
+		return b.replaceBlock2Representation(r, mg, block)
+	}
+	if mg.awaitingBlock0 {
+		adoptBlock0Options(r, mg)
+	}
+	return nil
+}
+
 // checkBlock2Protection checks that block is protected like the blocks of the
-// transfer in mg: by OSCORE or not, and then under the same identity.
+// transfer in mg: by OSCORE or not, and then under the same identity. A
+// mismatch of identities wraps ErrBlock2TransferIdentityMismatch. The
+// transport already refuses an unprotected response to a protected request
+// and verifies a protected one with the security context of its request, so
+// this is defense in depth: the transfer is keyed by token alone, and must not
+// combine blocks that the transport would not pair the same way.
 func checkBlock2Protection(mg *messageGuard, block receivedBlock) error {
 	if mg.identity.protected != block.identity.protected {
 		return ErrMixedProtectionBlock2Transfer
 	}
 	if mg.identity != block.identity {
-		return ErrBlock2ResponseIdentityMismatch
+		return fmt.Errorf("%w: %w", ErrRequestEntityIncomplete, ErrBlock2TransferIdentityMismatch)
 	}
 	return nil
 }
@@ -5840,6 +5865,7 @@ func (b *BlockWise[C]) replaceBlock2Representation(r *pool.Message, mg *messageG
 	if err := b.truncateBlock2Transfer(mg, block); err != nil {
 		return err
 	}
+	mg.SetCode(r.Code())
 	adoptBlock0Options(r, mg)
 	if b.debug != nil {
 		b.debugf("blockwise: representation changed, replace block2 transfer token=%x", block.token)

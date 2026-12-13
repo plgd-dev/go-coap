@@ -72,7 +72,7 @@ func serveBlock2WithoutETag(server net.PacketConn, typ message.Type, received ch
 				return
 			}
 			_, _ = server.WriteTo(out[:k], addr)
-			resp.MessageID = req.MessageID + 1000
+			resp.MessageID = (req.MessageID + 1000) & 0xffff
 		}
 		k, err := coder.DefaultCoder.Encode(resp, out)
 		if err != nil {
@@ -130,13 +130,73 @@ func TestGetBlock2ResponseWithoutETag(t *testing.T) {
 	}
 }
 
+// A Get whose separate response is rejected while the ACK of its request is
+// lost returns ErrBlock2ETagMismatch at once rather than after the request is
+// retransmitted and acknowledged.
+func TestGetBlock2ResponseWithoutETagWhileACKIsLost(t *testing.T) {
+	server, err := net.ListenPacket("udp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer server.Close()
+	go func() {
+		buf := make([]byte, 2048)
+		for {
+			n, addr, errR := server.ReadFrom(buf)
+			if errR != nil {
+				return
+			}
+			req := message.Message{Options: make(message.Options, 0, 16)}
+			if _, errR = coder.DefaultCoder.Decode(buf[:n], &req); errR != nil || req.Code != codes.GET {
+				continue
+			}
+			value, errR := blockwise.EncodeBlockOption(blockwise.SZX16, 0, true)
+			if errR != nil {
+				return
+			}
+			var encoded [4]byte
+			size, errR := message.EncodeUint32(encoded[:], value)
+			if errR != nil {
+				return
+			}
+			// No ACK: the separate response is all the client gets.
+			resp := message.Message{
+				Code: codes.Content, Type: message.NonConfirmable,
+				MessageID: (req.MessageID + 1000) & 0xffff, Token: req.Token,
+				Options: message.Options{{ID: message.Block2, Value: encoded[:size]}},
+				Payload: etaglessFirst,
+			}
+			out := make([]byte, 2048)
+			k, errR := coder.DefaultCoder.Encode(resp, out)
+			if errR != nil {
+				return
+			}
+			_, _ = server.WriteTo(out[:k], addr)
+		}
+	}()
+	const ackTimeout = 5 * time.Second
+	cc, err := udp.Dial(server.LocalAddr().String(),
+		options.WithBlockwise(true, blockwise.SZX16, time.Minute),
+		options.WithBlockwiseRequireBlock2ETag(true),
+		options.WithTransmission(1, ackTimeout, 1))
+	require.NoError(t, err)
+	defer cc.Close()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 4*ackTimeout)
+	defer cancel()
+	start := time.Now()
+	resp, err := cc.Get(ctx, "/resource")
+	require.Nil(t, resp)
+	require.ErrorIs(t, err, blockwise.ErrBlock2ETagMismatch)
+	require.Less(t, time.Since(start), ackTimeout/2, "Get must not wait for the ACK")
+}
+
 // serveChangingBlock2 answers a GET for block 0 first with block 0 of a
 // representation sent in blocks with ETag "v1", a GET for block 1 with block 1
 // of another one with ETag "v2", and a later GET for block 0 with a newer
 // representation that fits in one block, without an ETag, as a go-coap server
 // sends such a response: with a Block2 option when withBlock2 is set, as one
-// that fills the block, and otherwise without one.
-func serveChangingBlock2(server net.PacketConn, withBlock2 bool) {
+// that fills the block, and otherwise without one. The newer representation
+// has the response code newerCode.
+func serveChangingBlock2(server net.PacketConn, withBlock2 bool, newerCode codes.Code) {
 	buf := make([]byte, 2048)
 	block0Requests := 0
 	for {
@@ -155,15 +215,15 @@ func serveChangingBlock2(server net.PacketConn, withBlock2 bool) {
 			}
 		}
 		var etag []byte
-		payload, more := etaglessLast, false
+		payload, more, code := etaglessLast, false, newerCode
 		switch {
 		case num > 0:
 			etag = []byte("v2")
 			payload = bytes.Repeat([]byte{8}, 16)
-			more = true
+			more, code = true, codes.Content
 		case block0Requests == 0:
 			etag = []byte("v1")
-			payload, more = etaglessFirst, true
+			payload, more, code = etaglessFirst, true, codes.Content
 		}
 		if num == 0 {
 			block0Requests++
@@ -185,7 +245,7 @@ func serveChangingBlock2(server net.PacketConn, withBlock2 bool) {
 			options = append(message.Options{{ID: message.ETag, Value: etag}}, options...)
 		}
 		resp := message.Message{
-			Code: codes.Content, Type: message.Acknowledgement, MessageID: req.MessageID, Token: req.Token,
+			Code: code, Type: message.Acknowledgement, MessageID: req.MessageID, Token: req.Token,
 			Options: options, Payload: payload,
 		}
 		out := make([]byte, 2048)
@@ -199,15 +259,25 @@ func serveChangingBlock2(server net.PacketConn, withBlock2 bool) {
 
 // When the representation changes during a Get, the client starts again from
 // block 0 and gets the newer representation, also when it fits in one block
-// without an ETag.
+// without an ETag or has another response code.
 func TestGetBlock2ResponseRestartsToShorterRepresentation(t *testing.T) {
-	for _, tt := range []struct{ strict, withBlock2 bool }{{false, true}, {false, false}, {true, true}, {true, false}} {
+	for _, tt := range []struct {
+		strict, withBlock2 bool
+		code               codes.Code
+	}{
+		{false, true, codes.Content},
+		{false, false, codes.Content},
+		{true, true, codes.Content},
+		{true, false, codes.Content},
+		{false, true, codes.Valid},
+		{true, false, codes.NotFound},
+	} {
 		strict := tt.strict
-		t.Run(fmt.Sprintf("strict=%v/block2=%v", strict, tt.withBlock2), func(t *testing.T) {
+		t.Run(fmt.Sprintf("strict=%v/block2=%v/%v", strict, tt.withBlock2, tt.code), func(t *testing.T) {
 			server, err := net.ListenPacket("udp", "127.0.0.1:0")
 			require.NoError(t, err)
 			defer server.Close()
-			go serveChangingBlock2(server, tt.withBlock2)
+			go serveChangingBlock2(server, tt.withBlock2, tt.code)
 			cc, err := udp.Dial(server.LocalAddr().String(),
 				options.WithBlockwise(true, blockwise.SZX16, time.Minute),
 				options.WithBlockwiseRequireBlock2ETag(strict))
@@ -218,6 +288,7 @@ func TestGetBlock2ResponseRestartsToShorterRepresentation(t *testing.T) {
 			resp, err := cc.Get(ctx, "/resource")
 			require.NoError(t, err)
 			defer cc.ReleaseMessage(resp)
+			require.Equal(t, tt.code, resp.Code(), "the response code is that of the newer block 0")
 			body, err := resp.ReadBody()
 			require.NoError(t, err)
 			require.Equal(t, etaglessLast, body, "only the newer representation is delivered")

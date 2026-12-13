@@ -655,10 +655,10 @@ on their representation (RFC 7959 §2.4):
 
 - Block 0 defines the representation: its response code and its ETag, or
   the absence of one. A new block 0 always replaces what the transfer held,
-  and the transfer takes its options, whatever ETag the earlier blocks
-  carried. As for any elective option, an ETag whose length is outside 1 to 8
-  bytes is ignored (RFC 7252 §5.4.3), and of repeated ETags only the first
-  counts (RFC 7252 §5.4.5).
+  and the transfer takes its response code and options, whatever the earlier
+  blocks carried. As for any elective option, an ETag whose length is outside
+  1 to 8 bytes is ignored (RFC 7252 §5.4.3), and of repeated ETags only the
+  first counts (RFC 7252 §5.4.5).
 - Every later block must carry the response code of block 0 and its ETag, or
   no ETag when block 0 has none.
 - When only the value of the ETag of a later block changes, the
@@ -671,17 +671,18 @@ on their representation (RFC 7959 §2.4):
 - Every block must be protected the way block 0 was: a transfer that mixes
   blocks verified by OSCORE with plaintext blocks, or blocks protected under
   different OSCORE security contexts, is rejected with
-  `blockwise.ErrMixedProtectionBlock2Transfer` or
-  `blockwise.ErrBlock2ResponseIdentityMismatch`.
+  `blockwise.ErrMixedProtectionBlock2Transfer` or an error that wraps
+  `blockwise.ErrBlock2TransferIdentityMismatch`.
 - Any other mismatch rejects the transfer and drops its partial body. `Do` and
-  `Get` return `blockwise.ErrBlock2ETagMismatch`, which also covers a
-  changed response code, or one of the errors above; all of them wrap
+  `Get` return `blockwise.ErrBlock2ETagMismatch`, which also covers a changed
+  response code, or one of the errors above; all of them wrap
   `blockwise.ErrRequestEntityIncomplete`. They return without waiting for
-  their context, and a Confirmable block is answered with a Reset. A rejected notification is reported only through the errors
-  callback of the connection.
+  their context, and a Confirmable block is answered with a Reset. A rejected
+  notification is reported only through the errors callback of the
+  connection.
 - A message with the OSCORE option (outer block-wise) is checked only for its
-  response code and its protection: its ETag is protected inside it (RFC 8613 §4.1), and OSCORE
-  verifies the reassembled message.
+  response code and its protection: its ETag is protected inside it (RFC 8613
+  §4.1), and OSCORE verifies the reassembled message.
 
 By default, a 2.05 (Content) response whose blocks consistently carry no ETag
 is assembled, so peers that do not send the ETag, which RFC 7959 recommends but
