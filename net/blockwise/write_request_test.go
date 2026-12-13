@@ -242,7 +242,9 @@ func TestWriteMessageContinuesOnSuccessWithBlock1(t *testing.T) {
 
 // A 2.31 Continue that asks for smaller blocks is followed by the block after
 // the bytes already sent (RFC 7959 section 2.3): 0/1/128 acknowledged with
-// 0/1/32 is followed by 4/1/32. A repeated acknowledgement selects no block.
+// 0/1/32 is followed by 4/1/32. A repeated acknowledgement gets the same block
+// again, an acknowledgement of an earlier block gets none, and one asking for
+// larger blocks again gets blocks of the smaller size.
 func TestWriteMessageContinuesWithSmallerBlocks(t *testing.T) {
 	u := startWrittenUpload(context.Background(), t, SZX128, 300)
 	szx, num, more := decodedBlock1(t, u.first)
@@ -264,16 +266,36 @@ func TestWriteMessageContinuesWithSmallerBlocks(t *testing.T) {
 	}
 	require.Equal(t, want, got)
 
-	// A repeated acknowledgement, e.g. a duplicated ACK, selects no block.
+	// A repeated acknowledgement, e.g. after the block was lost, gets it
+	// again.
 	next, _ = u.respond(t, codes.Continue, block1Option(t, SZX32, 0, true))
-	require.Nil(t, next)
+	require.NotNil(t, next)
+	szx, num, _ = decodedBlock1(t, next)
+	require.Equal(t, SZX32, szx)
+	require.Equal(t, int64(4), num)
+	got, err = next.ReadBody()
+	require.NoError(t, err)
+	require.Equal(t, want, got)
 
 	next, _ = u.respond(t, codes.Continue, block1Option(t, SZX32, 4, true))
 	require.NotNil(t, next)
 	_, num, _ = decodedBlock1(t, next)
 	require.Equal(t, int64(5), num)
 	next, _ = u.respond(t, codes.Continue, block1Option(t, SZX32, 4, true))
+	require.NotNil(t, next)
+	_, num, _ = decodedBlock1(t, next)
+	require.Equal(t, int64(5), num)
+
+	// An acknowledgement of an earlier block gets none.
+	next, _ = u.respond(t, codes.Continue, block1Option(t, SZX32, 0, true))
 	require.Nil(t, next)
+
+	// The blocks do not grow again.
+	next, _ = u.respond(t, codes.Continue, block1Option(t, SZX64, 5, true))
+	require.NotNil(t, next)
+	szx, num, _ = decodedBlock1(t, next)
+	require.Equal(t, SZX32, szx)
+	require.Equal(t, int64(6), num)
 }
 
 // Once the context of a request written by WriteMessage is done, its transfer
@@ -295,15 +317,21 @@ func TestWriteMessageFinalResponseRacesWithContinue(t *testing.T) {
 		ack := block1Option(t, SZX16, 0, true)
 		var wg sync.WaitGroup
 		wg.Add(2)
+		var continued *pool.Message
 		go func() {
 			defer wg.Done()
-			_, _ = u.respond(t, codes.Continue, ack)
+			continued, _ = u.respond(t, codes.Continue, ack)
 		}()
 		go func() {
 			defer wg.Done()
 			_, _ = u.respond(t, codes.RequestEntityTooLarge)
 		}()
 		wg.Wait()
+		if continued != nil {
+			_, num, more := decodedBlock1(t, continued)
+			require.Equal(t, int64(1), num)
+			require.True(t, more)
+		}
 		require.False(t, u.stored())
 		next, _ := u.respond(t, codes.Continue, block1Option(t, SZX16, 1, true))
 		require.Nil(t, next)
@@ -510,4 +538,160 @@ func TestWriteMessageBindsNoContextToRemovedTransfer(t *testing.T) {
 	require.Same(t, stopContextRemoved, el.Data().stopContext.Load())
 	u.sender.bindWrittenRequest(u.token.Hash(), el)
 	require.Same(t, stopContextRemoved, el.Data().stopContext.Load())
+}
+
+// doUpload sends a POST with a body of size bytes, byte i being i, in blocks
+// of szx with Do, and runs steps with the upload while Do waits.
+func doUpload(t *testing.T, szx SZX, size int, maxMessageSize uint32, steps func(u writtenUpload)) {
+	t.Helper()
+	sender := New(newTestClient(), time.Minute, func(err error) { t.Log(err) }, nil)
+	req := sender.cc.AcquireMessage(context.Background())
+	defer sender.cc.ReleaseMessage(req)
+	req.SetCode(codes.POST)
+	req.SetToken(message.Token{7, 7})
+	require.NoError(t, req.SetPath("/do"))
+	body := make([]byte, size)
+	for i := range body {
+		body[i] = byte(i)
+	}
+	req.SetBody(bytes.NewReader(body))
+	_, err := sender.Do(req, szx, maxMessageSize, uploadReceiverAddr, func(first *pool.Message) (*pool.Message, error) {
+		steps(writtenUpload{sender: sender, token: first.Token(), first: first})
+		return nil, context.Canceled
+	})
+	require.ErrorIs(t, err, context.Canceled)
+}
+
+// uploadWith runs steps with an upload of size bytes in blocks of szx, written
+// with WriteMessage and sent with Do.
+func uploadWith(t *testing.T, szx SZX, size int, maxMessageSize uint32, steps func(t *testing.T, u writtenUpload)) {
+	t.Run("WriteMessage", func(t *testing.T) {
+		sender := New(newTestClient(), time.Minute, func(err error) { t.Log(err) }, nil)
+		req := sender.cc.AcquireMessage(context.Background())
+		defer sender.cc.ReleaseMessage(req)
+		req.SetCode(codes.POST)
+		req.SetToken(message.Token{5, 6, 7, 8})
+		require.NoError(t, req.SetPath("/w"))
+		body := make([]byte, size)
+		for i := range body {
+			body[i] = byte(i)
+		}
+		req.SetBody(bytes.NewReader(body))
+		var first *pool.Message
+		require.NoError(t, sender.WriteMessage(req, szx, maxMessageSize, uploadReceiverAddr, func(r *pool.Message) error {
+			first = r
+			return nil
+		}))
+		steps(t, writtenUpload{sender: sender, token: req.Token(), first: first})
+	})
+	t.Run("Do", func(t *testing.T) {
+		doUpload(t, szx, size, maxMessageSize, func(u writtenUpload) { steps(t, u) })
+	})
+}
+
+// An acknowledgement of a block not sent yet gets no block and leaves the
+// upload where it is: the next block follows the bytes actually sent.
+func TestUploadIgnoresAcknowledgementOfBlockNotSent(t *testing.T) {
+	uploadWith(t, SZX16, 60, uint32(SZX1024.Size()), func(t *testing.T, u writtenUpload) {
+		next, _ := u.respond(t, codes.Continue, block1Option(t, SZX16, 2, true))
+		require.Nil(t, next)
+		next, handled := u.respond(t, codes.Changed, block1Option(t, SZX16, 2, true))
+		require.Nil(t, next)
+		require.False(t, handled)
+		require.True(t, u.stored())
+		next, _ = u.respond(t, codes.Continue, block1Option(t, SZX16, 0, true))
+		require.NotNil(t, next)
+		_, num, _ := decodedBlock1(t, next)
+		require.Equal(t, int64(1), num)
+	})
+}
+
+// A 2.xx response with the Block1 option of a block before the last one asks
+// for the next block, also of a request sent with Do, and is not passed on.
+func TestDoContinuesOnSuccessWithBlock1(t *testing.T) {
+	doUpload(t, SZX16, 60, uint32(SZX1024.Size()), func(u writtenUpload) {
+		next, handled := u.respond(t, codes.Changed, block1Option(t, SZX16, 0, false))
+		require.NotNil(t, next, "the next block must be sent")
+		require.False(t, handled)
+		_, num, more := decodedBlock1(t, next)
+		require.Equal(t, int64(1), num)
+		require.True(t, more)
+		// The response to the last block is the final one.
+		_, _ = u.respond(t, codes.Continue, block1Option(t, SZX16, 1, true))
+		_, _ = u.respond(t, codes.Continue, block1Option(t, SZX16, 2, true))
+		next, handled = u.respond(t, codes.Changed, block1Option(t, SZX16, 3, false))
+		require.Nil(t, next)
+		require.True(t, handled)
+	})
+}
+
+// A BERT block holds the bytes that fitted in a message when it was sent; the
+// next block follows them also when the message size, or the block size,
+// became smaller since (RFC 8323 section 5.3.1).
+func TestUploadContinuesAfterBERTBlock(t *testing.T) {
+	const maxMessageSize = 2048
+	for _, tt := range []struct {
+		name    string
+		ack     SZX
+		wantSZX SZX
+		wantNum int64
+	}{
+		{name: "BERT", ack: SZXBERT, wantSZX: SZX1024, wantNum: 2},
+		{name: "512", ack: SZX512, wantSZX: SZX512, wantNum: 4},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			uploadWith(t, SZXBERT, 5000, maxMessageSize, func(t *testing.T, u writtenUpload) {
+				got, err := u.first.ReadBody()
+				require.NoError(t, err)
+				require.Len(t, got, maxMessageSize)
+				// respond handles the acknowledgement with a message size of
+				// 1024.
+				next, _ := u.respond(t, codes.Continue, block1Option(t, tt.ack, 0, true))
+				require.NotNil(t, next)
+				szx, num, more := decodedBlock1(t, next)
+				require.Equal(t, tt.wantSZX, szx)
+				require.Equal(t, tt.wantNum, num)
+				require.True(t, more)
+				got, err = next.ReadBody()
+				require.NoError(t, err)
+				require.Equal(t, byte(maxMessageSize%256), got[0])
+			})
+		})
+	}
+}
+
+// A response under another OSCORE identity than the request's neither
+// continues nor ends its upload.
+func TestUploadIgnoresResponseOfAnotherIdentity(t *testing.T) {
+	t.Run("protected response", func(t *testing.T) {
+		u := startWrittenUpload(context.Background(), t, SZX16, 60)
+		next, _ := u.respond(t, codes.RequestEntityTooLarge, message.Option{ID: message.OSCORE, Value: []byte{0x09, 0x01}})
+		require.Nil(t, next)
+		require.True(t, u.stored())
+	})
+	t.Run("unprotected response", func(t *testing.T) {
+		u := startWrittenUpload(context.Background(), t, SZX16, 60)
+		sending := u.sender.sendingMessagesCache.Load(u.token.Hash()).Data()
+		sending.mutex.Lock()
+		sending.identity = blockProtectionIdentity{protected: true, identityKnown: true, rawOption: "kid"}
+		sending.mutex.Unlock()
+		next, _ := u.respond(t, codes.RequestEntityTooLarge)
+		require.Nil(t, next)
+		require.True(t, u.stored())
+		next, _ = u.respond(t, codes.Changed, block1Option(t, SZX16, 0, false))
+		require.Nil(t, next)
+		require.True(t, u.stored())
+	})
+}
+
+// A request whose body fits in one block is not uploaded in blocks.
+func TestDoSingleBlockIsNotUploadedInBlocks(t *testing.T) {
+	doUpload(t, SZX64, 60, uint32(SZX1024.Size()), func(u writtenUpload) {
+		require.False(t, u.first.HasOption(message.Block1))
+		el := u.sender.sendingMessagesCache.Load(u.token.Hash())
+		require.NotNil(t, el)
+		el.Data().mutex.Lock()
+		defer el.Data().mutex.Unlock()
+		require.False(t, el.Data().block1.set)
+	})
 }

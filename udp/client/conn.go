@@ -1665,6 +1665,11 @@ func (cc *Conn) writeMessage(req *pool.Message) error {
 
 // WriteMessage sends an coap message. A tokenless request cannot register an
 // observation (limitparallelrequests.ErrTokenlessObserve).
+//
+// A request whose body does not fit in one block is sent in Block1 blocks
+// after WriteMessage returns, each once the peer acknowledged the one before,
+// only while the context of req is not done: cancel it only once the request
+// is no longer needed, e.g. when the observation it registers ends.
 func (cc *Conn) WriteMessage(req *pool.Message) error {
 	if codes.IsRequestClassCode(req.Code()) {
 		if err := limitparallelrequests.ValidateTokenlessObserve(req); err != nil {
