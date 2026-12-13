@@ -373,6 +373,16 @@ type sendingMessage struct {
 	// from the cache clears.
 	local        bool
 	localCounted atomic.Bool
+	// block1 is the progress of the upload of a request sent in Block1
+	// blocks. It changes only under mutex.
+	block1 block1Progress
+	// protectedRequest marks a request that carries the OSCORE option; see
+	// continuesUpload. It is set before the transfer is stored.
+	protectedRequest bool
+	// stopContext unregisters the function that removes a request written
+	// with WriteMessage once its context is done; see bindWrittenRequest.
+	// forgetSendingMessage sets it to stopContextRemoved.
+	stopContext atomic.Pointer[func() bool]
 }
 
 // fetchPayload is the digest of the payload of a FETCH request sent in one
@@ -999,6 +1009,9 @@ func (b *BlockWise[C]) unindexBlock2Transfer(exchangeKey uint64, sending *sendin
 // forgetSendingMessage drops the state kept about sending, which was removed
 // from the cache under exchangeKey.
 func (b *BlockWise[C]) forgetSendingMessage(exchangeKey uint64, sending *sendingMessage) {
+	if stop := sending.stopContext.Swap(stopContextRemoved); stop != nil && stop != stopContextRemoved {
+		(*stop)()
+	}
 	b.uncountLocalSendingMessage(sending)
 	b.unindexBlock2Transfer(exchangeKey, sending)
 	b.untrackFetchObservationTransfer(exchangeKey, sending)
@@ -1083,7 +1096,7 @@ func isBodyMethod(code codes.Code) bool {
 
 // addBlock1RequestTagIfRequired gives client-created multi-block uploads a stable
 // identity for continuations that use different CoAP tokens.
-func addBlock1RequestTagIfRequired(r *pool.Message, maxSZX SZX) (func(), error) {
+func addBlock1RequestTagIfRequired(r *pool.Message, maxSZX SZX, maxMessageSize uint32) (func(), error) {
 	if r.HasOption(message.RequestTag) || !isRequestCode(r.Code()) || !isBodyMethod(r.Code()) {
 		return func() {
 			// Nothing to clean up: no Request-Tag was added by this function.
@@ -1093,9 +1106,10 @@ func addBlock1RequestTagIfRequired(r *pool.Message, maxSZX SZX) (func(), error) 
 	if err != nil {
 		return nil, payloadSizeError(err)
 	}
-	if payloadSize <= maxSZX.Size() {
+	if payloadSize <= maxSZX.Size() || payloadSize <= bufferSize(maxSZX, maxMessageSize) {
 		return func() {
-			// Nothing to clean up: single-block requests do not get a Request-Tag.
+			// Nothing to clean up: single-block requests, also those in one
+			// BERT block, do not get a Request-Tag.
 		}, nil
 	}
 	tag, err := message.GetToken()
@@ -1113,7 +1127,7 @@ func (b *BlockWise[C]) Do(r *pool.Message, maxSzx SZX, maxMessageSize uint32, re
 	if maxSzx > SZXBERT {
 		return nil, errors.New("invalid szx")
 	}
-	cleanupRequestTag, err := addBlock1RequestTagIfRequired(r, maxSzx)
+	cleanupRequestTag, err := addBlock1RequestTagIfRequired(r, maxSzx, maxMessageSize)
 	if err != nil {
 		return nil, err
 	}
@@ -1127,12 +1141,13 @@ func (b *BlockWise[C]) Do(r *pool.Message, maxSzx SZX, maxMessageSize uint32, re
 	sending := newSendingMessage(r)
 	sending.trackedRequest = true
 	sending.local = true
+	sending.protectedRequest = r.HasOption(message.OSCORE)
 	if remoteAddr != nil {
 		sending.peerEndpoint = remoteAddr.String()
 	}
 	sending.mutex.Lock()
 	// The application bounds its own requests, so they are not limited.
-	_, loaded, err := b.storeSendingMessageLimited(exchangeKey, sending, expire, false)
+	_, loaded, err := b.storeSendingTransfer(exchangeKey, sending, expire, sendingMatch{local: true})
 	if err != nil {
 		sending.mutex.Unlock()
 		return nil, fmt.Errorf("cannot store sending request: %w", err)
@@ -1156,6 +1171,10 @@ func (b *BlockWise[C]) Do(r *pool.Message, maxSzx SZX, maxMessageSize uint32, re
 		b.uncountLocalSendingMessage(sending)
 	}()
 	req, err := b.prepareSendingRequest(r, maxSzx, maxMessageSize)
+	if err == nil && req != r {
+		// Only a body sent in more than one block is uploaded in blocks.
+		sending.block1.recordFirst(req)
+	}
 	sending.mutex.Unlock()
 	if err != nil {
 		return nil, err
@@ -1940,7 +1959,7 @@ func (b *BlockWise[C]) prepareSendingRequest(r *pool.Message, maxSzx SZX, maxMes
 	}
 
 	if !isBodyMethod(r.Code()) {
-		return nil, fmt.Errorf("unsupported command(%v)", r.Code())
+		return withoutBlock1(r, payloadSize, maxSzx, maxMessageSize)
 	}
 	req := b.cloneMessage(r)
 	defer func() {
@@ -1953,11 +1972,6 @@ func (b *BlockWise[C]) prepareSendingRequest(r *pool.Message, maxSzx SZX, maxMes
 		return nil, fmt.Errorf("cannot set payload size: %w", err)
 	}
 	req.SetOptionUint32(message.Size1, payloadSizeUint32)
-	block, err := EncodeBlockOption(maxSzx, 0, true)
-	if err != nil {
-		return nil, fmt.Errorf("cannot encode block option(%v, %v, %v) to bw request: %w", maxSzx, 0, true, err)
-	}
-	req.SetOptionUint32(message.Block1, block)
 	newBufLen := bufferSize(maxSzx, maxMessageSize)
 	buf := make([]byte, newBufLen)
 	newOff, err := r.Body().Seek(0, io.SeekStart)
@@ -1974,8 +1988,27 @@ func (b *BlockWise[C]) prepareSendingRequest(r *pool.Message, maxSzx SZX, maxMes
 		return nil, fmt.Errorf("cannot read payload: %w", err)
 	}
 	buf = buf[:readed]
+	// A BERT block may hold the whole body: M is set only when bytes remain
+	// (RFC 7959 section 2.2, RFC 8323 section 6).
+	more := newOff+int64(readed) < payloadSize
+	block, err := EncodeBlockOption(maxSzx, 0, more)
+	if err != nil {
+		return nil, fmt.Errorf("cannot encode block option(%v, %v, %v) to bw request: %w", maxSzx, 0, more, err)
+	}
+	req.SetOptionUint32(message.Block1, block)
 	req.SetBody(bytes.NewReader(buf))
 	return req, nil
+}
+
+// withoutBlock1 returns r, a request of a method without a body, whose body
+// of payloadSize bytes is sent as it is when it fits in one message of blocks
+// of maxSZX, also one BERT message, and fails otherwise: Block1 is for
+// methods with a body. Do and WriteMessage decide alike.
+func withoutBlock1(r *pool.Message, payloadSize int64, maxSZX SZX, maxMessageSize uint32) (*pool.Message, error) {
+	if payloadSize <= maxSZX.Size() || payloadSize <= bufferSize(maxSZX, maxMessageSize) {
+		return r, nil
+	}
+	return nil, fmt.Errorf("unsupported command(%v)", r.Code())
 }
 
 func newWriteRequestResponse[C Client](cc C, request *pool.Message) *responsewriter.ResponseWriter[C] {
@@ -2003,6 +2036,24 @@ func newWriteRequestResponse[C Client](cc C, request *pool.Message) *responsewri
 // current state again, or end the observation with a non-2.xx notification,
 // which carries no Observe option (RFC 7641 section 3.2).
 //
+// A request whose body does not fit in one block is sent in Block1 blocks,
+// each after the peer acknowledged the one before, while the context of
+// request is not done: once it is, no more blocks are sent. So a caller that
+// cancels the context as soon as WriteMessage returns sends only the first
+// block. Its transfer stays until its final response, its context is done or
+// it expires; a later request under the same key, e.g. another tokenless one
+// to the same peer, replaces it once its last block was sent. A late response
+// to the replaced request then reaches the request that replaced it, as
+// responses are matched by token (RFC 7252 section 5.3.2, RFC 7641 section
+// 3.6). The body of request is read again for each block after WriteMessage
+// returns, so the caller must neither change, read nor close it until the
+// final response came or the context is done. With
+// block-wise, this package drives Block1: a 2.31 Continue that continues no
+// upload of it is not passed on, also to an application that set Block1
+// itself. A 2.xx response that acknowledges a block before the last one asks
+// for the next block, as a 2.31 Continue does (RFC 7959 section 2.3), and is
+// not passed on to the application.
+//
 // For a response, the OSCORE identity of the request it answers comes only
 // from the oscore.RequestInfo in request's context. Without it the response is
 // treated as unprotected, so it neither replaces nor drops a transfer of a
@@ -2015,7 +2066,7 @@ func (b *BlockWise[C]) WriteMessage(request *pool.Message, maxSZX SZX, maxMessag
 	if err != nil {
 		return fmt.Errorf("cannot encode start sending message block option(%v,%v,%v): %w", maxSZX, 0, true, err)
 	}
-	cleanupRequestTag, err := addBlock1RequestTagIfRequired(request, maxSZX)
+	cleanupRequestTag, err := addBlock1RequestTagIfRequired(request, maxSZX, maxMessageSize)
 	if err != nil {
 		return err
 	}
@@ -3203,7 +3254,8 @@ func (b *BlockWise[C]) HandleWithResultAndUnpairedResponse(
 	if initialSkipsStored {
 		sendingMessageExist = false
 	}
-	if !sendingMessageExist || wantsToBeReceived(r) {
+	continuesUpload := b.continuesUpload(received, sendingExchangeKey, identity)
+	if !sendingMessageExist || (wantsToBeReceived(r) && !continuesUpload) {
 		return b.handleIncomingMessage(w, r, received, newIncomingMessageContext(
 			maxSZX, maxMessageSize, remoteAddr,
 			incomingExchangeKeys{exchange: exchangeKey, sendingExchange: newRequestSendingKey(sendingExchangeKey, ownSendingExchangeKey, lookup, sendingMessageExist)},
@@ -3220,11 +3272,147 @@ func (b *BlockWise[C]) HandleWithResultAndUnpairedResponse(
 	if !continued {
 		return matched
 	}
-	// Keep request transfers until their paired response completes; clean up completed responses.
-	if !more && !isRequestCode(sendingMessageCode) {
-		b.finishBlock2Transfer(requestExchangeKey, sendingExchangeKey, token, element)
+	if !more {
+		b.finishSentTransfer(sendingMessageCode, requestExchangeKey, sendingExchangeKey, token, element)
 	}
 	return codes.IsResponseClassCode(received.code)
+}
+
+// continuesUpload handles a response to a request sent with Do or written
+// with WriteMessage whose Block1 transfer is stored under exchangeKey. It
+// reports whether the response, with a 2.xx code and Block1, acknowledges a
+// block before the last one: the peer, which may process the blocks one by
+// one, takes the next block (RFC 7959 section 2.3), so the transfer goes on as
+// on a 2.31 Continue, and the response is not delivered to the application.
+// An acknowledgement of a block whose next block was already sent, or of a
+// block not sent yet, continues it too: the continuation sends that block
+// again, or nothing. Any other final response ends the transfer of a written
+// request: no more blocks are sent, and its token is free for a later request,
+// e.g. a new registration. Do returns such a response and removes its own
+// transfer.
+//
+// Only a response under the identity of the transfer continues it, as only
+// such a response continues it in getSendingMessageCode. Ending it is not
+// gated on that identity: the identity of a request, taken when it is stored,
+// cannot be compared with that of its responses. With inner block-wise the
+// request is protected below this package, so its identity here is empty, as
+// is that of its unprotected responses; the transport refuses an unprotected
+// response to a protected request, except an OSCORE processing error, which
+// ends the exchange. A request that carries the OSCORE option, e.g. with outer
+// block-wise, carries its sender ID there, which its responses do not carry
+// (RFC 8613 section 6.1). So a request with the OSCORE option is ended only
+// by a protected response or by an unprotected OSCORE processing error
+// (RFC 8613 section 8.4): another unprotected response, which anybody on the
+// path could send, is ignored. Others end on any final response, as before.
+// An ignored response is still passed on: the transport, which verifies
+// responses after block-wise, refuses it (RFC 8613 section 8.4). "Protected"
+// here only means that the response carries the OSCORE option, which the
+// transport authenticates, not this package. The errors of the block-wise
+// layer of the server for an outer block-wise upload, e.g. 4.08 or 4.13, are
+// unprotected, so they do not end it: the upload keeps its token until a
+// protected response, its context is done or it expires.
+//
+// A response with Observe ends it only once its last block was sent: the peer
+// answers a registration with Observe only once it got the whole body, so
+// such a response before is a notification of the observation that a
+// registration with the same token refreshes (RFC 7641 section 3.3.1). A
+// final notification of that observation, without Observe, cannot be told
+// apart from a response that ends the upload, and ends it.
+func (b *BlockWise[C]) continuesUpload(received receivedMessageSnapshot, exchangeKey uint64, identity blockProtectionIdentity) bool {
+	if !codes.IsResponseClassCode(received.code) || received.code == codes.Continue {
+		return false
+	}
+	element := b.sendingMessagesCache.Load(exchangeKey)
+	if element == nil {
+		return false
+	}
+	observe := received.options.HasOption(message.Observe)
+	sending := element.Data()
+	sending.mutex.Lock()
+	uploading := sending.Message != nil && sending.local && isRequestCode(sending.Code())
+	continues := !observe && uploading && sending.identity == identity && acknowledgesBlockBeforeLast(sending, received)
+	ends := uploading && !continues && (!observe || sending.block1.lastSent) && mayEndProtectedUpload(sending, received, identity)
+	sending.mutex.Unlock()
+	// trackedRequest is set before the transfer is stored and does not
+	// change, so it is read without the mutex.
+	if ends && !sending.trackedRequest {
+		b.dropWrittenRequest(exchangeKey, element)
+	}
+	return continues
+}
+
+// mayEndProtectedUpload reports whether received, a final response with the
+// OSCORE identity identity, may end the upload of sending; see
+// continuesUpload. The caller holds sending.mutex.
+func mayEndProtectedUpload(sending *sendingMessage, received receivedMessageSnapshot, identity blockProtectionIdentity) bool {
+	if !sending.protectedRequest {
+		return true
+	}
+	return identity.protected || oscore.IsUnprotectedProcessingErrorCode(received.code)
+}
+
+// acknowledgesBlockBeforeLast reports whether received, a response with a
+// 2.xx code, carries the Block1 option of a block of sending other than the
+// last one; see continuesUpload. Once the last block was sent, a response
+// that acknowledges it or a block after it is final, whatever its number:
+// e.g. a BERT peer may number the last 1024 bytes it got. A final response
+// whose number is of an earlier block, e.g. one that repeats 0, cannot be told
+// apart from a delayed 2.xx of a peer that processes the blocks one by one,
+// so it is dropped as that is: Do then waits for its timeout. The caller holds
+// sending.mutex.
+func acknowledgesBlockBeforeLast(sending *sendingMessage, received receivedMessageSnapshot) bool {
+	if !isSuccessCode(received.code) || !received.hasBlock1 || !received.block1Valid || !sending.block1.set {
+		return false
+	}
+	kind, _ := sending.block1.classify(received.block1)
+	switch kind {
+	case block1AckRepeated, block1AckStale:
+		return true
+	case block1AckLast, block1AckAhead:
+		return !sending.block1.lastSent
+	default:
+		// Not an acknowledgement of a block: the response is final.
+		return false
+	}
+}
+
+// isSuccessCode reports whether code is of the class 2.xx, Success (RFC 7252
+// section 5.9.1); the class is in the top 3 bits of a code.
+func isSuccessCode(code codes.Code) bool {
+	return code>>5 == 2
+}
+
+// dropWrittenRequest removes the transfer of a request written with
+// WriteMessage, stored in element under exchangeKey. A continuation that
+// loaded it before finds no message, so it sends no block after the transfer
+// ended.
+func (b *BlockWise[C]) dropWrittenRequest(exchangeKey uint64, element *cache.Element[*sendingMessage]) {
+	sending := element.Data()
+	sending.mutex.Lock()
+	defer sending.mutex.Unlock()
+	if sending.Message == nil {
+		return
+	}
+	b.deleteSendingMessageIfCurrent(exchangeKey, element)
+	sending.Message = nil
+}
+
+// finishSentTransfer finishes a transfer whose last block was just sent.
+// Request transfers stay until their final response: Do removes its own, and
+// continuesUpload one written with WriteMessage, e.g. an Observe registration,
+// so a repeated acknowledgement of the block before, e.g. after the last
+// block was lost, gets it again. Its context or expiration ends it otherwise.
+// A response is finished by finishBlock2Transfer.
+func (b *BlockWise[C]) finishSentTransfer(
+	sendingMessageCode codes.Code,
+	requestExchangeKey, sendingExchangeKey uint64,
+	token message.Token,
+	element *cache.Element[*sendingMessage],
+) {
+	if isRequestCode(sendingMessageCode) {
+		return
+	}
+	b.finishBlock2Transfer(requestExchangeKey, sendingExchangeKey, token, element)
 }
 
 // finishBlock2Transfer releases a Block2 response after its last block was sent.
@@ -3265,6 +3453,10 @@ func (b *BlockWise[C]) continueSendingMessageOrRegenerate(
 	if err == nil {
 		return more, element, true, false
 	}
+	if errors.Is(err, errBlock1AckIgnored) || errors.Is(err, errBlock1NotSent) {
+		// The peer may repeat or reorder acknowledgements: not reported.
+		return false, nil, false, false
+	}
 	if errors.Is(err, ErrBlock2TransferIdentityMismatch) || errors.Is(err, errBlock2TransferReplaced) {
 		// The request is handled as a new one: its response is stored under its
 		// own key, not under the key of the transfer a lookup selected.
@@ -3284,6 +3476,18 @@ func (b *BlockWise[C]) handleIncomingMessage(
 	received receivedMessageSnapshot,
 	ctx incomingMessageContext[C],
 ) bool {
+	if received.code == codes.Continue {
+		// A 2.31 Continue that continues no upload, e.g. a late or duplicated
+		// one for an upload that ended, is dropped: it is never a final
+		// response (RFC 7959 section 2.3), so the application, e.g. an
+		// observation waiting for its registration response, must not take
+		// it as the response. An application that sets Block1 itself does
+		// not get it either: with block-wise enabled, this package drives
+		// Block1. It is reported as handled, so the UDP client acknowledges a
+		// confirmable one instead of resetting it, which is intended: the
+		// peer is not to repeat it.
+		return true
+	}
 	matchedResponse, err := b.handleReceivedMessage(w, r, received, ctx)
 	if b.debug != nil {
 		b.debugf("blockwise: incoming result matched=%t code=%v mid=%d token=%x exchange=%x err=%v", matchedResponse, received.code, received.messageID, received.token, ctx.exchangeKey, err)
@@ -3564,30 +3768,40 @@ func (b *BlockWise[C]) newBlockMessage(sendingMessage *pool.Message, blockType m
 
 func (b *BlockWise[C]) createSendingMessage(sendingMessage *pool.Message, maxSZX SZX, maxMessageSize uint32, block uint32) (sendMessage *pool.Message, more bool, err error) {
 	blockType := message.Block2
-	sizeType := message.Size2
 	if isBodyMethod(sendingMessage.Code()) {
 		blockType = message.Block1
-		sizeType = message.Size1
 	}
 
 	szx, num, _, err := DecodeBlockOption(block)
 	if err != nil {
 		return nil, false, fmt.Errorf("cannot decode %v option: %w", blockType, err)
 	}
+	szx = getSzx(szx, maxSZX)
+	off := num * szx.Size()
+	if blockType == message.Block1 {
+		// For block1, we need to skip the already sent bytes.
+		off += bufferSize(szx, maxMessageSize)
+	}
+	return b.createBlockMessage(sendingMessage, szx, off, maxMessageSize)
+}
 
-	sendMessage = b.newBlockMessage(sendingMessage, blockType, num)
+// createBlockMessage creates the block of sendingMessage of the size szx that
+// starts at off.
+func (b *BlockWise[C]) createBlockMessage(sendingMessage *pool.Message, szx SZX, off int64, maxMessageSize uint32) (sendMessage *pool.Message, more bool, err error) {
+	blockType := message.Block2
+	sizeType := message.Size2
+	if isBodyMethod(sendingMessage.Code()) {
+		blockType = message.Block1
+		sizeType = message.Size1
+	}
+
+	sendMessage = b.newBlockMessage(sendingMessage, blockType, off/szx.Size())
 	payloadSize, body, err := getSendingMessageBody(sendingMessage)
 	if err != nil {
 		b.cc.ReleaseMessage(sendMessage)
 		return nil, false, err
 	}
-	szx = getSzx(szx, maxSZX)
 	newBufLen := bufferSize(szx, maxMessageSize)
-	off := num * szx.Size()
-	if blockType == message.Block1 {
-		// For block1, we need to skip the already sent bytes.
-		off += newBufLen
-	}
 	offSeek, err := body.Seek(off, io.SeekStart)
 	if err != nil {
 		b.cc.ReleaseMessage(sendMessage)
@@ -3627,8 +3841,8 @@ func (b *BlockWise[C]) createSendingMessage(sendingMessage *pool.Message, maxSZX
 	if offSeek+int64(readed) == payloadSize {
 		more = false
 	}
-	num = offSeek / szx.Size()
-	block, err = EncodeBlockOption(szx, num, more)
+	num := offSeek / szx.Size()
+	block, err := EncodeBlockOption(szx, num, more)
 	if err != nil {
 		b.cc.ReleaseMessage(sendMessage)
 		return nil, false, fmt.Errorf("cannot encode block option(%v,%v,%v): %w", szx, num, more, err)
@@ -3715,9 +3929,18 @@ func (b *BlockWise[C]) continueSelectedSendingMessage(w *responsewriter.Response
 	if sending.answersAnotherRequest(selected.method) {
 		return false, nil, fmt.Errorf("handleSendingMessage: cannot continue sending message for token(%v): %w", r.Token(), errBlock2TransferReplaced)
 	}
-	sendMessage, more, err := b.createSendingMessage(sending.Message, maxSZX, maxMessageSize, block)
-	if err != nil {
-		return false, nil, fmt.Errorf("handleSendingMessage: cannot create sending message: %w", err)
+	var sendMessage *pool.Message
+	var more bool
+	if sending.block1.set {
+		sendMessage, more, err = b.continueBlock1(sending, block, maxSZX, maxMessageSize)
+		if err != nil {
+			return false, nil, fmt.Errorf("handleSendingMessage: cannot continue sending message for token(%v): %w", r.Token(), err)
+		}
+	} else {
+		sendMessage, more, err = b.createSendingMessage(sending.Message, maxSZX, maxMessageSize, block)
+		if err != nil {
+			return false, nil, fmt.Errorf("handleSendingMessage: cannot create sending message: %w", err)
+		}
 	}
 	if isRequestCode(r.Code()) {
 		// the continuation may use a new token, the response must echo it (RFC 7252 §5.3.2)
@@ -3726,6 +3949,175 @@ func (b *BlockWise[C]) continueSelectedSendingMessage(w *responsewriter.Response
 	w.SetMessage(sendMessage)
 	return more, value, nil
 }
+
+// block1Progress is the progress of the upload of a request in Block1 blocks:
+// the last block prepared, sent or about to be, and the block before it.
+// Blocks follow the bytes actually sent, never an offset that an
+// acknowledgement claims (RFC 7959 section 2.3).
+type block1Progress struct {
+	// set marks a request sent in more than one block.
+	set bool
+	// szx is the size of the last block, which spans the bytes [start, end)
+	// of the body; for BERT, end-start is the number of bytes it held.
+	szx        SZX
+	start, end int64
+	// lastSent marks that the last block is the last one of the body.
+	lastSent bool
+	// prev is the block before the last one, when prevSet: the last block
+	// answered its acknowledgement.
+	prev    block1Block
+	prevSet bool
+}
+
+// block1Block is a Block1 block sent of a size szx, which spans the bytes
+// [start, end) of the body.
+type block1Block struct {
+	szx        SZX
+	start, end int64
+}
+
+// identifiedBy reports whether an acknowledgement with the size szx and the
+// number num refers to the block. A Block1 acknowledgement is always of a
+// whole block that was sent: RFC 7959 has no acknowledgement of a part of a
+// block. Its number counts blocks of the size the block was sent with, also
+// when the acknowledgement asks for smaller blocks: 0/1/32 acknowledges
+// 0/1/128 (RFC 7959 section 2.5, figure 9). A peer may instead count blocks
+// of the smaller size it asks for, numbering the block by its first unit,
+// 8/1/32 for 2/1/128, or by its last one, 11/1/32 for 2/1/128, as a BERT peer
+// may number the last 1024 bytes of a BERT block.
+func (blk block1Block) identifiedBy(szx SZX, num int64) bool {
+	if num*blk.szx.Size() == blk.start {
+		return true
+	}
+	// The order of SZX values is that of their sizes; SZXBERT, last, has the
+	// units of SZX1024, so a BERT acknowledgement of an SZX1024 block is
+	// only taken by the first form, which is the same for it.
+	if szx > blk.szx || (szx == blk.szx && blk.szx != SZXBERT) {
+		// Larger units, or the same: only the number in the size sent.
+		return false
+	}
+	unit := szx.Size()
+	return num*unit == blk.start || (num+1)*unit == blk.end
+}
+
+// block1AckKind is what an acknowledgement of a Block1 block refers to.
+type block1AckKind int
+
+const (
+	// block1AckInvalid is an option that is not a valid block.
+	block1AckInvalid block1AckKind = iota
+	// block1AckLast acknowledges the last block prepared.
+	block1AckLast
+	// block1AckRepeated repeats the acknowledgement that the last block
+	// answered, e.g. after that block was lost.
+	block1AckRepeated
+	// block1AckStale acknowledges a block before.
+	block1AckStale
+	// block1AckAhead acknowledges a block not sent yet.
+	block1AckAhead
+)
+
+// last returns the last block.
+func (p *block1Progress) last() block1Block {
+	return block1Block{szx: p.szx, start: p.start, end: p.end}
+}
+
+// recordFirst records block, the first block of the upload.
+func (p *block1Progress) recordFirst(block *pool.Message) {
+	value, err := block.GetOptionUint32(message.Block1)
+	if err != nil {
+		return
+	}
+	szx, num, more, err := DecodeBlockOption(value)
+	if err != nil || !more {
+		// A block that holds the whole body, e.g. a BERT one, is no upload.
+		return
+	}
+	size, err := block.BodySize()
+	if err != nil {
+		return
+	}
+	p.set, p.szx, p.start, p.end = true, szx, num*szx.Size(), num*szx.Size()+size
+}
+
+// classify reports what ack, the Block1 option of an acknowledgement, refers
+// to, and the size it asks for; see block1Block.identifiedBy. One that refers
+// to no block sent is placed by the offset its number gives in its own size.
+func (p *block1Progress) classify(ack uint32) (block1AckKind, SZX) {
+	szx, num, _, err := DecodeBlockOption(ack)
+	if err != nil {
+		return block1AckInvalid, 0
+	}
+	switch {
+	case p.last().identifiedBy(szx, num):
+		return block1AckLast, szx
+	case p.prevSet && p.prev.identifiedBy(szx, num):
+		return block1AckRepeated, szx
+	case num*szx.Size() < p.start:
+		return block1AckStale, szx
+	default:
+		return block1AckAhead, szx
+	}
+}
+
+// continueBlock1 creates the block of sending, a request uploaded in blocks,
+// that ack asks for: the block after the last one, of the size ack asks for
+// when it is smaller, or, for a repeated acknowledgement, the last block
+// again. The progress is recorded only once the block is created, so an
+// acknowledgement whose block could not be read from the body may be
+// repeated. The caller holds sending.mutex.
+func (b *BlockWise[C]) continueBlock1(sending *sendingMessage, ack uint32, maxSZX SZX, maxMessageSize uint32) (*pool.Message, bool, error) {
+	p := &sending.block1
+	kind, askedSZX := p.classify(ack)
+	off := p.end
+	switch kind {
+	case block1AckLast:
+	case block1AckRepeated:
+		// The last block again.
+		off = p.start
+	case block1AckStale:
+		return nil, false, errBlock1AckIgnored
+	case block1AckAhead:
+		return nil, false, errBlock1NotSent
+	default:
+		return nil, false, fmt.Errorf("invalid Block1 option(%v)", ack)
+	}
+	// In the size the peer asks for: a peer may only ask for smaller blocks.
+	szx := min(getSzx(askedSZX, maxSZX), p.szx)
+	size, err := sending.BodySize()
+	if err != nil {
+		return nil, false, payloadSizeError(err)
+	}
+	if off >= size {
+		// The last block of the body was acknowledged: nothing follows it.
+		return nil, false, errBlock1AckIgnored
+	}
+	sendMessage, more, err := b.createBlockMessage(sending.Message, szx, off, maxMessageSize)
+	if err != nil {
+		return nil, false, fmt.Errorf("cannot create sending message: %w", err)
+	}
+	sent, err := sendMessage.BodySize()
+	if err != nil {
+		b.cc.ReleaseMessage(sendMessage)
+		return nil, false, payloadSizeError(err)
+	}
+	if kind == block1AckLast {
+		p.prev, p.prevSet = p.last(), true
+	}
+	p.szx, p.start, p.end, p.lastSent = szx, off, off+sent, !more
+	return sendMessage, more, nil
+}
+
+// errBlock1AckIgnored reports an acknowledgement of a Block1 block that
+// selects no block: one of a block before the last one, whose next block was
+// already sent, or of the last block of the body. It is not an error of the
+// peer, e.g. a duplicated ACK, so it is not reported.
+var errBlock1AckIgnored = errors.New("the Block1 acknowledgement selects no block")
+
+// errBlock1NotSent reports an acknowledgement of a Block1 block that was not
+// sent yet. No block is sent, and the upload stays where it is. A peer can
+// send it at will, so it is not reported.
+var errBlock1NotSent = errors.New("the acknowledged Block1 block was not sent")
 
 // isFetchObservationResponse reports whether sending is a response of a FETCH
 // observation: a notification or the final response that ended it. Only those
@@ -3804,29 +4196,66 @@ func storedTransferCollision(existing *sendingMessage, match sendingMatch, origi
 // repeating the request.
 var errBlock2TransferKeyHeldByRequest = errors.New("Block2 transfer key holds a request sent by this endpoint")
 
+// createFirstSendingMessage returns the first block of msg, and whether more
+// blocks follow, or nil when msg fits in one block and is sent as it is. For a
+// response, block is the Block2 option of the request. A request with a body
+// starts with its Block1 block 0 (RFC 7959 section 2.3): createSendingMessage
+// gives the block after the one a 2.31 Continue acknowledged, so it is used
+// only for the later blocks.
+func (b *BlockWise[C]) createFirstSendingMessage(msg *pool.Message, maxSZX SZX, maxMessageSize, block uint32) (*pool.Message, bool, error) {
+	payloadSize, err := msg.BodySize()
+	if err != nil {
+		return nil, false, payloadSizeError(err)
+	}
+	if payloadSize < maxSZX.Size() {
+		return nil, false, nil
+	}
+	if isRequestCode(msg.Code()) && !isBodyMethod(msg.Code()) {
+		// As in Do: it is sent as it is, or refused.
+		_, errW := withoutBlock1(msg, payloadSize, maxSZX, maxMessageSize)
+		return nil, false, errW
+	}
+	if !isRequestCode(msg.Code()) {
+		first, more, errC := b.createSendingMessage(msg, maxSZX, maxMessageSize, block)
+		if errC != nil {
+			return nil, false, fmt.Errorf("handleSendingMessage: cannot create sending message: %w", errC)
+		}
+		return first, more, nil
+	}
+	first, err := b.prepareSendingRequest(msg, maxSZX, maxMessageSize)
+	if err != nil {
+		return nil, false, fmt.Errorf("handleSendingMessage: cannot create sending message: %w", err)
+	}
+	if first == msg {
+		return nil, false, nil
+	}
+	// A BERT block 0 may hold the whole body.
+	block1, err := first.GetOptionUint32(message.Block1)
+	if err != nil {
+		b.cc.ReleaseMessage(first)
+		return nil, false, fmt.Errorf("handleSendingMessage: cannot get Block1 option: %w", err)
+	}
+	_, _, more, err := DecodeBlockOption(block1)
+	if err != nil {
+		b.cc.ReleaseMessage(first)
+		return nil, false, fmt.Errorf("handleSendingMessage: cannot decode Block1 option: %w", err)
+	}
+	return first, more, nil
+}
+
 // startSendingTransfer is startSendingMessage. It reports whether it tried to
 // store the response as a transfer of a FETCH observation.
 func (b *BlockWise[C]) startSendingTransfer(w *responsewriter.ResponseWriter[C], maxSZX SZX, maxMessageSize, block uint32, exchangeKey uint64, match sendingMatch) (bool, error) {
-	payloadSize, err := w.Message().BodySize()
-	if err != nil {
-		return false, payloadSizeError(err)
-	}
-
-	if payloadSize < maxSZX.Size() {
-		return false, nil
-	}
-	sendingMessage, more, err := b.createSendingMessage(w.Message(), maxSZX, maxMessageSize, block)
-	if err != nil {
-		return false, fmt.Errorf("handleSendingMessage: cannot create sending message: %w", err)
+	sendingMessage, more, err := b.createFirstSendingMessage(w.Message(), maxSZX, maxMessageSize, block)
+	if err != nil || sendingMessage == nil {
+		return false, err
 	}
 	// The first block answers the same request as the response, so it keeps a
 	// control message the handler set; later blocks answer other requests.
 	sendingMessage.SetControlMessage(w.Message().ControlMessage())
 	originalSendingMessage := w.Swap(sendingMessage)
-	if isObserveResponse(w.Message()) && match.code != codes.FETCH {
+	if sentWithoutTransfer(w.Message(), more, match) {
 		b.cc.ReleaseMessage(originalSendingMessage)
-		// GET Observe clients can retrieve a notification representation with a new GET.
-		// FETCH continuations need the response body because they do not repeat the FETCH payload.
 		return false, nil
 	}
 	expire, ok := sendingMessage.Context().Deadline()
@@ -3841,6 +4270,10 @@ func (b *BlockWise[C]) startSendingTransfer(w *responsewriter.ResponseWriter[C],
 	sending.endpoint = match.endpoint
 	sending.identity = match.identity
 	sending.local = match.local
+	if isRequestCode(sendingMessage.Code()) {
+		sending.block1.recordFirst(sendingMessage)
+		sending.protectedRequest = originalSendingMessage.HasOption(message.OSCORE)
+	}
 	if isObserveResponse(w.Message()) || match.endsObservation {
 		// A FETCH Observe response, GET ones returned above, or the final
 		// response of a FETCH observation, which is stored as a notification.
@@ -3849,7 +4282,7 @@ func (b *BlockWise[C]) startSendingTransfer(w *responsewriter.ResponseWriter[C],
 		sending.generation = match.generation
 		return true, b.storeNotificationTransfer(exchangeKey, sending, expire, match, more)
 	}
-	el, loaded, err := b.storeSendingMessageLimited(exchangeKey, sending, expire, !match.reserved && !match.local)
+	el, loaded, err := b.storeSendingTransfer(exchangeKey, sending, expire, match)
 	if err != nil {
 		b.cc.ReleaseMessage(originalSendingMessage)
 		if !more && errors.Is(err, ErrSendingMessagesCacheFull) {
@@ -3867,7 +4300,86 @@ func (b *BlockWise[C]) startSendingTransfer(w *responsewriter.ResponseWriter[C],
 		b.indexBlock2Transfer(exchangeKey, sending, block2PositionOf(sending))
 	}
 	sending.mutex.Unlock()
+	b.bindWrittenRequest(exchangeKey, el)
 	return false, nil
+}
+
+// storeSendingTransfer stores sending under exchangeKey; see
+// storeSendingMessageLimited. A local request replaces the transfer of a
+// request written with WriteMessage whose last block was sent and that waits
+// only for its final response: e.g. a tokenless request, whose key is that of
+// its peer, or a token the application reused, does not wait for one that
+// got no response, e.g. a non-confirmable one, until it expires.
+func (b *BlockWise[C]) storeSendingTransfer(exchangeKey uint64, sending *sendingMessage, expire time.Time, match sendingMatch) (*cache.Element[*sendingMessage], bool, error) {
+	limited := !match.reserved && !match.local
+	el, loaded, err := b.storeSendingMessageLimited(exchangeKey, sending, expire, limited)
+	if err == nil && loaded && match.local && b.dropFinishedUpload(exchangeKey, el) {
+		return b.storeSendingMessageLimited(exchangeKey, sending, expire, limited)
+	}
+	return el, loaded, err
+}
+
+// dropFinishedUpload removes the transfer in el, stored under exchangeKey,
+// when it is of a request written with WriteMessage whose last block was
+// sent, and reports whether it did.
+func (b *BlockWise[C]) dropFinishedUpload(exchangeKey uint64, el *cache.Element[*sendingMessage]) bool {
+	existing := el.Data()
+	// local and trackedRequest are set before the transfer is stored and do
+	// not change, so they are read without the mutex.
+	if !existing.local || existing.trackedRequest {
+		return false
+	}
+	existing.mutex.Lock()
+	finished := existing.Message != nil && isRequestCode(existing.Code()) && existing.block1.lastSent
+	existing.mutex.Unlock()
+	if !finished {
+		return false
+	}
+	b.dropWrittenRequest(exchangeKey, el)
+	return true
+}
+
+// bindWrittenRequest ties the transfer of a request written with WriteMessage,
+// stored in el under exchangeKey, to the context of the request: once the
+// application gives up on the request, e.g. it cancels the registration of an
+// observation or closes the connection, no more blocks of it are sent on a
+// 2.31 Continue. forgetSendingMessage unregisters it.
+func (b *BlockWise[C]) bindWrittenRequest(exchangeKey uint64, el *cache.Element[*sendingMessage]) {
+	sending := el.Data()
+	if !sending.local || sending.trackedRequest {
+		return
+	}
+	sending.mutex.Lock()
+	defer sending.mutex.Unlock()
+	if sending.Message == nil {
+		return
+	}
+	// The function runs in its own goroutine, so it may wait for the mutex.
+	stop := context.AfterFunc(sending.Context(), func() {
+		b.dropWrittenRequest(exchangeKey, el)
+	})
+	if !sending.stopContext.CompareAndSwap(nil, &stop) {
+		// The transfer was removed meanwhile, e.g. it expired.
+		stop()
+	}
+}
+
+// stopContextRemoved marks in sendingMessage.stopContext a transfer that was
+// removed, so no function is registered for it afterwards.
+var stopContextRemoved = new(func() bool)
+
+// sentWithoutTransfer reports whether first, the first block of a message, is
+// sent without storing its transfer. GET Observe clients can retrieve a
+// notification representation with a new GET, while FETCH continuations need
+// the response body because they do not repeat the FETCH payload. A request
+// whose first block is its last one, e.g. a BERT block that holds the whole
+// body, has nothing more to send: storing it would only keep its token from a
+// later request, such as the deregistration of an observation.
+func sentWithoutTransfer(first *pool.Message, more bool, match sendingMatch) bool {
+	if isRequestCode(first.Code()) {
+		return !more
+	}
+	return isObserveResponse(first) && match.code != codes.FETCH
 }
 
 // storeNotificationTransfer stores the transfer of sending, a FETCH
