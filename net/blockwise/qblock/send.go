@@ -110,7 +110,13 @@ type q2ResponseLoadContext struct {
 	identity string
 	szx      SZX
 	num      int64
+	more     bool
+	// bodyless marks a body-method request without a payload
+	// (isQ2BodylessRequest).
 	bodyless bool
+	// recovery marks a bodyless request that asks for blocks of an earlier
+	// response (isQ2BodylessRecovery).
+	recovery bool
 }
 
 // q2RequestOrigin describes the request whose response a transfer retains.
@@ -148,15 +154,17 @@ func (b *Engine[C]) handleQBlock2(
 		value, _ := EncodeQBlockOption(szx, num, more)
 		request.SetOptionUint32(message.QBlock2, value)
 	}
-	identity := qTransferKey(request, remoteAddr, nil, true)
-	key, err := b.q2ResponseKey(request, remoteAddr, num, more, identity)
+	bodyless := isQ2BodylessRequest(request)
+	ctx := q2ResponseLoadContext{
+		remote: remoteAddr, identity: qTransferKey(request, remoteAddr, nil, true), szx: szx, num: num, more: more,
+		bodyless: bodyless, recovery: isQ2BodylessRecovery(request, more, bodyless),
+	}
+	key, err := b.q2ResponseKey(request, ctx)
 	if err != nil {
 		return err
 	}
-	response, single, err := b.loadQ2Response(w, request, q2ResponseLoadContext{
-		remote: remoteAddr, key: key, identity: identity, szx: szx, num: num,
-		bodyless: isQ2BodylessRequest(request),
-	}, next)
+	ctx.key = key
+	response, single, err := b.loadQ2Response(w, request, ctx, next)
 	if err != nil {
 		return err
 	}
@@ -188,7 +196,7 @@ func (b *Engine[C]) handleQBlock2(
 		// A single-block response is never retained, so normally no transfer
 		// exists under key and prepareQ2NonSend does not hold it back: it is
 		// sent.
-		b.supersedeQ2Responses(identity)
+		b.supersedeQ2Responses(ctx.identity)
 	}
 	w.SetMessage(response)
 	return b.continueQ2Response(request, key, szx, nums, count, wholeBody, finish)
@@ -240,6 +248,56 @@ func (b *Engine[C]) invalidateTerminalQ2Observation(r *pool.Message, remoteAddr 
 		transport.CancelQBlock("q2:" + key)
 	}
 	b.q2SendMu.Unlock()
+}
+
+// isQ2BodylessRecovery reports whether r, a request that isQ2BodylessRequest
+// reports as bodyless, has the shape of a request for blocks of the response
+// to an earlier request rather than of a new request. Such a request is never
+// a new request (isQ2NewRequest): it is answered from a retained transfer,
+// found by its token or its identity, and with 4.00 instead of reaching the
+// handler when none is retained (loadQ2Response). Missing blocks of a
+// body-method response are requested with the same method (RFC 9177 Section
+// 4.4) and the client need not repeat its payload: the go-coap client repeats
+// it only for FETCH, and libcoap sends such requests with a new token, no
+// payload and M unset. Running the handler for such a request would process a
+// request the client never sent, with an empty body, and serve its answer as
+// the missing blocks.
+//
+// The shape alone cannot tell such a request from a new bodyless request, so
+// the policy is:
+//   - several Q-Block2 options, or a Size1 option announcing a request body
+//     (RFC 7959 Section 4; RFC 9177 Section 4.6 sends it with Q-Block1, and
+//     the go-coap client keeps it on its block requests after a Q-Block1
+//     upload), are never sent by a new bodyless request: a recovery, even
+//     with M set and no Request-Tag;
+//   - NUM=0 with M unset asks for block 0 only. It is the shape of a request
+//     for a lost block 0, and a new request asks for the entire body with M
+//     set (libcoap sets M on a new request for NUM=0), so it is a recovery.
+//     RFC 9177 Section 4.4 allows a new request to ask for block 0 only this
+//     way; refusing such a new bodyless request when nothing is retained is a
+//     deliberate interoperability restriction, not an RFC 9177 requirement,
+//     chosen so that a handler that may not be idempotent never runs for a
+//     request that was never sent;
+//   - a single Q-Block2 option with NUM=0 and M set and no Size1 asks for the
+//     entire body, which is also how a new bodyless request asks for it, so
+//     it is not a recovery and, without a Request-Tag, reaches the handler. A
+//     client that re-requests a lost or changed body (RFC 9177 Section 4.4)
+//     this way without its payload gets the handler's answer to a bodyless
+//     request: the server cannot tell, so such a client must resend its
+//     payload or not re-request. The go-coap client re-requests the entire
+//     body of a body-method request only when it is Non-confirmable, neither
+//     observes nor is conditional, and is a bodyless PUT or iPATCH or a FETCH
+//     with its payload;
+//   - a request with an Observe option is never a recovery: a request for
+//     missing blocks must not carry Observe (RFC 9177 Section 4.5), so such a
+//     request is a registration or a deregistration of its own and reaches
+//     the handler when no retained response answers it.
+func isQ2BodylessRecovery(r *pool.Message, more, bodyless bool) bool {
+	if !bodyless || r.HasOption(message.Observe) {
+		return false
+	}
+	requestSize, _ := r.GetOptionUint32(message.Size1)
+	return !more || optionCount(r, message.QBlock2) != 1 || requestSize != 0
 }
 
 func validQ2First(nums []int64, first int64) bool {
@@ -304,11 +362,11 @@ func validQ2RequestedOptions(r *pool.Message, szx SZX) error {
 	return nil
 }
 
-func (b *Engine[C]) q2ResponseKey(r *pool.Message, remoteAddr net.Addr, num int64, more bool, identity string) (string, error) {
-	key := q2TransferKey(r, remoteAddr)
+func (b *Engine[C]) q2ResponseKey(r *pool.Message, ctx q2ResponseLoadContext) (string, error) {
+	key := q2TransferKey(r, ctx.remote)
 	b.q2SendMu.Lock()
 	defer b.q2SendMu.Unlock()
-	newRequest := isQ2NewRequest(r, num, more)
+	newRequest := isQ2NewRequest(r, ctx)
 	if newRequest {
 		if transfer := b.q2Senders[key]; transfer != nil &&
 			transfer.hasRequestMessageID && transfer.mode == r.Type() &&
@@ -319,8 +377,8 @@ func (b *Engine[C]) q2ResponseKey(r *pool.Message, remoteAddr net.Addr, num int6
 	if newRequest {
 		b.removeQ2SenderLocked(key)
 	}
-	if shouldFindQ2Response(r, num, more, newRequest, b.q2Senders[key] != nil) {
-		found, err := b.findQ2ResponseLocked(identity, r.Type())
+	if shouldFindQ2Response(r, ctx, newRequest, b.q2Senders[key] != nil) {
+		found, err := b.findQ2ResponseLocked(ctx.identity, r.Type())
 		if err != nil {
 			return "", err
 		}
@@ -335,28 +393,28 @@ func (b *Engine[C]) q2ResponseKey(r *pool.Message, remoteAddr net.Addr, num int6
 }
 
 // isQ2NewRequest identifies a NUM=0 body-method request that must be answered
-// by its own handler invocation rather than by a cached transfer: either a
-// request for the entire body (RFC 9177 Section 4.4, NUM=0 with M set) that is
-// not bound to an earlier body by a Request-Tag, or a request whose own
-// payload may change the response. A bodyless NUM=0 request without M asks
-// only for block 0, like a request for a missing block, so it may still be
-// answered from a cached transfer.
-func isQ2NewRequest(r *pool.Message, num int64, more bool) bool {
-	if !qBodyMethod(r.Code()) || num != 0 {
+// by its own handler invocation rather than by a cached transfer: a request
+// whose own payload may change the response, or a bodyless request for the
+// entire body (RFC 9177 Section 4.4, NUM=0 with M set) that is not bound to an
+// earlier body by a Request-Tag and that isQ2BodylessRecovery does not take
+// for a request for blocks of an earlier response. A bodyless NUM=0 request
+// without M asks only for block 0, like a request for a missing block, so it
+// may still be answered from a cached transfer.
+func isQ2NewRequest(r *pool.Message, ctx q2ResponseLoadContext) bool {
+	if !qBodyMethod(r.Code()) || ctx.num != 0 {
 		return false
 	}
-	if more && !r.HasOption(message.RequestTag) {
+	if !ctx.bodyless {
 		return true
 	}
-	size, err := r.BodySize()
-	return err != nil || size > 0
+	return ctx.more && !ctx.recovery && !r.HasOption(message.RequestTag)
 }
 
-func shouldFindQ2Response(r *pool.Message, num int64, more, newRequest, hasSender bool) bool {
+func shouldFindQ2Response(r *pool.Message, ctx q2ResponseLoadContext, newRequest, hasSender bool) bool {
 	if hasSender || newRequest {
 		return false
 	}
-	return num != 0 || !more || r.HasOption(message.RequestTag)
+	return ctx.num != 0 || !ctx.more || ctx.recovery || r.HasOption(message.RequestTag)
 }
 
 // findQ2ResponseLocked selects the retained transfer of identity that answers
@@ -407,7 +465,7 @@ func (b *Engine[C]) loadQ2Response(w *responsewriter.ResponseWriter[C], request 
 	if !errors.Is(err, errQBlock2ResponseNotFound) {
 		return response, false, err
 	}
-	if ctx.num != 0 {
+	if ctx.num != 0 || ctx.recovery {
 		return nil, false, ErrQBlockInvalidNUM
 	}
 	handlerRequest := b.cloneMessage(request)
@@ -442,7 +500,9 @@ func (b *Engine[C]) loadQ2Response(w *responsewriter.ResponseWriter[C], request 
 }
 
 // isQ2BodylessRequest reports whether r is a body-method request without a
-// payload, whose transfer identity therefore covers the whole request.
+// payload, whose transfer identity therefore covers the whole request. An
+// empty body is no payload; a body whose size cannot be determined counts as
+// one.
 func isQ2BodylessRequest(r *pool.Message) bool {
 	if !qBodyMethod(r.Code()) {
 		return false
