@@ -84,6 +84,14 @@ func blockOf(t *testing.T, body []byte, token message.Token, num int64) *pool.Me
 	return resp
 }
 
+// acquired counts the messages taken from the pool and not returned. Compared
+// before and after a reply is handled, it shows that handling the reply
+// returns what it takes, such as the copy of the request it answers and the
+// message of its response writer. The messages of cache entries that the
+// reply ends, such as the request of a continuation or a partial body, are
+// left to the garbage collector, as for every entry the block-wise layer
+// drops once it was published: a block handled at the same time may still
+// read them.
 func (c *observeBlock2Client) acquired() int {
 	n := 0
 	c.bw.cc.acquired.Range(func(any, any) bool {

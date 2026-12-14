@@ -5764,6 +5764,10 @@ func (b *BlockWise[C]) handleSingleBlockRepresentation(
 	block receivedBlock, sentRequest *pool.Message,
 ) error {
 	if err := b.validateReceivedBlockBeforeProcessing(r, nil, block); err != nil {
+		// A rejected reply to a continuation ends it, and the transfer it
+		// restarted, as when it is rejected within that transfer: no later
+		// block of the old representation may complete it.
+		b.endRejectedContinuation(block, err)
 		return err
 	}
 	_, err := b.handleUncachedReceivedBlock(w, r, next, block, sentRequest)
@@ -6209,8 +6213,7 @@ func (b *BlockWise[C]) processCachedReceivedBlock(w *responsewriter.ResponseWrit
 	}()
 	if block.blockType == message.Block2 && codes.IsResponseClassCode(r.Code()) {
 		if err = b.checkBlock2Representation(r, mg, block, sentRequest); err != nil {
-			b.failTrackedRequest(block.exchangeKey, err)
-			b.endRejectedContinuation(block)
+			b.rejectBlock2Transfer(block, err)
 			return err
 		}
 	}
@@ -6468,15 +6471,35 @@ func (b *BlockWise[C]) restartBlock2Transfer(r *pool.Message, mg *messageGuard, 
 	return nil
 }
 
+// rejectBlock2Transfer ends the wait, with err, of the Do whose request the
+// rejected Block2 block answers, so it returns err rather than waiting for its
+// context. A block that answers a continuation ends it first, see
+// endRejectedContinuation.
+func (b *BlockWise[C]) rejectBlock2Transfer(block receivedBlock, err error) {
+	if block.continuation != nil {
+		b.endRejectedContinuation(block, err)
+		return
+	}
+	b.failTrackedRequest(block.exchangeKey, err)
+}
+
 // endRejectedContinuation ends the continuation of a notification whose
-// transfer was rejected at block: the client asks for no more blocks of it, so
-// it would only hold its entry until it expires, and a late block of the
-// rejected representation would open the transfer again.
-func (b *BlockWise[C]) endRejectedContinuation(block receivedBlock) {
+// transfer was rejected at block with err, and the transfer: the client asks
+// for no more blocks of it, so it would only hold its entry until it expires,
+// and a later block of the rejected representation would open or complete the
+// transfer again. Only when the rejection is the first reply to end the
+// continuation does a Do waiting for the first notification return err: when
+// another reply ended it, that reply decides the outcome.
+func (b *BlockWise[C]) endRejectedContinuation(block receivedBlock, err error) {
 	if block.continuation == nil {
 		return
 	}
-	b.endClaimedContinuation(receivedMessageSendingKey(block.exchangeKey, block.sendingKey), block.remoteAddr)
+	sending := b.endClaimedContinuation(receivedMessageSendingKey(block.exchangeKey, block.sendingKey), block.remoteAddr)
+	if sending == nil {
+		return
+	}
+	b.deleteReceivedMessage(block.exchangeKey)
+	sending.failWait(err)
 	if b.debug != nil {
 		b.debugf("blockwise: end continuation token=%x of observation token=%x: its transfer was rejected", block.token, block.continuation.token)
 	}
