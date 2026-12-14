@@ -5862,19 +5862,21 @@ func (b *BlockWise[C]) processReceivedBlockOfTransfer(
 	w *responsewriter.ResponseWriter[C], r *pool.Message, next func(w *responsewriter.ResponseWriter[C], r *pool.Message),
 	block receivedBlock, sentRequest *pool.Message, validUntil time.Time,
 ) error {
-	cachedReceivedMessageGuard, err := b.validateReceivedBlockBeforeProcessing(r, block)
-	if err != nil {
-		return err
-	}
+	cachedReceivedMessageGuard := cachedReceivedMessageGuardByToken(b, block.exchangeKey)
 	if block.onlyInTransfer != nil && cachedReceivedMessageGuard != block.onlyInTransfer {
 		// The transfer it continued ended after classifyObserveBlock found
 		// it, also while the block waited for it: never fetch the rest with
 		// the observation token (RFC 7252 section 5.3.1), nor append the
-		// block to a transfer that started on the token since.
+		// block to a transfer that started on the token since. This is
+		// checked before anything else: the block must not touch a newer
+		// transfer, as the validation does when it drops one.
 		if b.debug != nil {
 			b.debugf("blockwise: drop Observe block num=%d on observation token=%x: its transfer ended", block.num, block.token)
 		}
 		return nil
+	}
+	if err := b.validateReceivedBlockBeforeProcessing(r, cachedReceivedMessageGuard, block); err != nil {
+		return err
 	}
 	if cachedReceivedMessageGuard == nil {
 		handled, handleErr := b.handleUncachedReceivedBlock(w, r, next, block, sentRequest)
@@ -5977,26 +5979,26 @@ func requestedBlock2(request *pool.Message, block receivedBlock) (bool, error) {
 	return num*szx.Size() == block.num*block.szx.Size(), nil
 }
 
+// validateReceivedBlockBeforeProcessing validates block against
+// cachedReceivedMessageGuard, the transfer found under its key, if any. A
+// block whose reassembled payload would be too large drops that transfer.
 func (b *BlockWise[C]) validateReceivedBlockBeforeProcessing(
 	r *pool.Message,
+	cachedReceivedMessageGuard *messageGuard,
 	block receivedBlock,
-) (*messageGuard, error) {
-	var cachedReceivedMessageGuard *messageGuard
-	if e := b.receivingMessagesCache.Load(block.exchangeKey); e != nil {
-		cachedReceivedMessageGuard = e.Data()
-	}
+) error {
 	if cachedReceivedMessageGuard != nil && block.blockType == message.Block1 {
 		if err := validateBlock1ProtectionIdentity(cachedReceivedMessageGuard, block); err != nil {
-			return nil, err
+			return err
 		}
 	}
 	if err := b.checkReassembledPayloadSize(r, block.num*block.szx.Size(), block.sizeType); err != nil {
 		if cachedReceivedMessageGuard != nil {
 			b.deleteReceivedMessageIfCurrent(block.exchangeKey, cachedReceivedMessageGuard)
 		}
-		return nil, err
+		return err
 	}
-	return cachedReceivedMessageGuard, nil
+	return nil
 }
 
 func (b *BlockWise[C]) processCachedReceivedBlock(w *responsewriter.ResponseWriter[C], r *pool.Message, mg *messageGuard, next func(w *responsewriter.ResponseWriter[C], r *pool.Message), block receivedBlock, sentRequest *pool.Message) (err error) {

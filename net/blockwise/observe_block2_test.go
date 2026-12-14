@@ -752,3 +752,53 @@ func TestObserveBlock2LaterBlockDoesNotJoinNewerTransfer(t *testing.T) {
 	require.Equal(t, newer, data)
 	require.Zero(t, c.bw.receivingMessagesCache.Length())
 }
+
+// A later block with Observe whose transfer was replaced by a newer one on
+// the token is dropped before it is validated: a Size2 above the limit of the
+// reassembled payload, which drops the transfer it is checked against, must
+// not drop the newer transfer. The limit is set once the block has found its
+// own transfer, so that it is checked only against the newer one, as when
+// that replaced the transfer before the block was validated.
+func TestObserveBlock2LaterBlockTooLargeDoesNotDropNewerTransfer(t *testing.T) {
+	token := message.Token{0x42}
+	older := bytes.Repeat([]byte("0123456789abcdef"), 2)
+	newer := bytes.Repeat([]byte("fedcba9876543210"), 2)
+	c := newObserveBlock2Client(t, codes.GET, token, older)
+	first := c.block(token, 0, 0)
+	first.Remove(message.Observe)
+	req := c.receive(first)
+	require.NotNil(t, req)
+	key := tokenExchangeKey(token)
+	transfer := cachedReceivedMessageGuardByToken(c.bw, key)
+	require.NotNil(t, transfer)
+
+	var current *messageGuard
+	late := c.block(token, 1, 5)
+	late.SetOptionUint32(message.Size2, 4096)
+	late.SetContext(&onDoneContext{Context: t.Context(), onDone: func() {
+		_, loaded := c.bw.receivingMessagesCache.LoadAndDelete(key)
+		require.True(t, loaded)
+		req := c.receive(blockOf(t, newer, token, 0))
+		require.NotNil(t, req)
+		require.Equal(t, int64(1), requestedBlock(t, req))
+		c.bw.cc.ReleaseMessage(req)
+		current = cachedReceivedMessageGuardByToken(c.bw, key)
+		require.NotNil(t, current)
+		c.bw.SetMaxReassembledPayloadSize(1024)
+	}})
+	require.Nil(t, c.receive(late), "no request may be sent with the observation token")
+	require.NotNil(t, current, "the transfer was replaced")
+	require.True(t, c.handled, "the block is dropped as handled")
+	require.Empty(t, c.delivered)
+	require.Same(t, current, cachedReceivedMessageGuardByToken(c.bw, key), "the newer transfer stays")
+	require.NotSame(t, transfer, current)
+
+	require.Nil(t, c.receive(blockOf(t, newer, token, 1)))
+	require.Len(t, c.delivered, 1)
+	_, err := c.delivered[0].Body().Seek(0, io.SeekStart)
+	require.NoError(t, err)
+	data, err := c.delivered[0].ReadBody()
+	require.NoError(t, err)
+	require.Equal(t, newer, data)
+	require.Zero(t, c.bw.receivingMessagesCache.Length())
+}
