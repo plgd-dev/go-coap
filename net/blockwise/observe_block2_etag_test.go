@@ -1,0 +1,102 @@
+package blockwise
+
+import (
+	"bytes"
+	"sync"
+	"testing"
+
+	"github.com/plgd-dev/go-coap/v3/message"
+	"github.com/plgd-dev/go-coap/v3/message/codes"
+	"github.com/plgd-dev/go-coap/v3/message/pool"
+	"github.com/stretchr/testify/require"
+)
+
+// taggedBlock returns block num of body with the given token and ETag.
+func (c *observeBlock2Client) taggedBlock(token message.Token, num int64, etag []byte) *pool.Message {
+	resp := c.blockWithoutObserve(token, num)
+	resp.SetOptionBytes(message.ETag, etag)
+	return resp
+}
+
+// The blocks that a continuation fetches must come from the representation of
+// the notification's first block (RFC 7959 sections 2.4 and 2.6). When the
+// ETag changes in a later block of a FETCH observation, whose continuation
+// cannot be repeated, the transfer is rejected, the continuation ends with it,
+// and the observation goes on with its next notification.
+func TestObserveBlock2ContinuationETagMismatchEndsContinuation(t *testing.T) {
+	token := message.Token{0x42}
+	body := bytes.Repeat([]byte("0123456789abcdef"), 3)
+	c := newObserveBlock2Client(t, codes.FETCH, token, body)
+	var mu sync.Mutex
+	var errs []error
+	c.bw.errors = func(err error) {
+		mu.Lock()
+		defer mu.Unlock()
+		errs = append(errs, err)
+	}
+	first := c.taggedBlock(token, 0, []byte("v1"))
+	first.SetObserve(7)
+	req := c.receive(first)
+	require.NotNil(t, req)
+	continuation := req.Token()
+	require.Equal(t, int64(1), requestedBlock(t, req))
+
+	acquired := c.acquired()
+	require.Nil(t, c.receive(c.taggedBlock(continuation, 1, []byte("v2"))))
+	require.Empty(t, c.delivered, "blocks of different representations must not be assembled")
+	mu.Lock()
+	require.NotEmpty(t, errs)
+	require.ErrorIs(t, errs[0], ErrBlock2ETagMismatch)
+	mu.Unlock()
+	require.Zero(t, c.bw.receivingMessagesCache.Length(), "the rejected transfer keeps no partial body")
+	require.Zero(t, c.bw.sendingMessagesCache.Length(), "the continuation ends with its rejected transfer")
+	require.Equal(t, acquired, c.acquired(), "a rejected block must not leak pooled messages")
+
+	// A late block of the rejected transfer does not open it again.
+	require.Nil(t, c.receive(c.taggedBlock(continuation, 2, []byte("v2"))))
+	require.Zero(t, c.bw.sendingMessagesCache.Length())
+	require.Zero(t, c.bw.receivingMessagesCache.Length())
+
+	// The observation goes on: the next notification is reassembled.
+	first = c.taggedBlock(token, 0, []byte("v3"))
+	first.SetObserve(8)
+	req = c.receive(first)
+	for req != nil {
+		req = c.receive(c.taggedBlock(req.Token(), requestedBlock(t, req), []byte("v3")))
+	}
+	require.Len(t, c.delivered, 1)
+	c.requireDelivered(0, 8, body)
+	require.Zero(t, c.bw.sendingMessagesCache.Length())
+}
+
+// When the ETag changes in a later block that a continuation of a GET
+// observation fetches, the continuation asks for block 0 of the new
+// representation on its own token and delivers it as the notification, with
+// the Observe value of the notification's first block.
+func TestObserveBlock2ContinuationETagChangeRestartsGET(t *testing.T) {
+	token := message.Token{0x42}
+	body := bytes.Repeat([]byte("0123456789abcdef"), 3)
+	c := newObserveBlock2Client(t, codes.GET, token, body)
+	first := c.taggedBlock(token, 0, []byte("v1"))
+	first.SetObserve(7)
+	req := c.receive(first)
+	require.NotNil(t, req)
+	continuation := req.Token()
+
+	req = c.receive(c.taggedBlock(continuation, 1, []byte("v2")))
+	require.NotNil(t, req)
+	require.Equal(t, continuation, req.Token(), "the restart must not use the observation token")
+	require.Zero(t, requestedBlock(t, req))
+	require.Nil(t, req.Body(), "the restart asks for blocks without a payload")
+	for req != nil {
+		require.Equal(t, continuation, req.Token())
+		req = c.receive(c.taggedBlock(req.Token(), requestedBlock(t, req), []byte("v2")))
+	}
+	require.Len(t, c.delivered, 1)
+	c.requireDelivered(0, 7, body)
+	etag, err := c.delivered[0].GetOptionBytes(message.ETag)
+	require.NoError(t, err)
+	require.Equal(t, []byte("v2"), etag)
+	require.Zero(t, c.bw.sendingMessagesCache.Length())
+	require.Zero(t, c.bw.receivingMessagesCache.Length())
+}

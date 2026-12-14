@@ -6171,6 +6171,7 @@ func (b *BlockWise[C]) processCachedReceivedBlock(w *responsewriter.ResponseWrit
 	if block.blockType == message.Block2 && codes.IsResponseClassCode(r.Code()) {
 		if err = b.checkBlock2Representation(r, mg, block, sentRequest); err != nil {
 			b.failTrackedRequest(block.exchangeKey, err)
+			b.endRejectedContinuation(block)
 			return err
 		}
 	}
@@ -6426,6 +6427,23 @@ func (b *BlockWise[C]) restartBlock2Transfer(r *pool.Message, mg *messageGuard, 
 		b.debugf("blockwise: representation changed, restart block2 transfer num=%d token=%x", block.num, block.token)
 	}
 	return nil
+}
+
+// endRejectedContinuation ends the continuation of a notification whose
+// transfer was rejected at block: the client asks for no more blocks of it, so
+// it would only hold its entry until it expires, and a late block of the
+// rejected representation would open the transfer again.
+func (b *BlockWise[C]) endRejectedContinuation(block receivedBlock) {
+	if block.continuation == nil {
+		return
+	}
+	key := receivedMessageSendingKey(block.exchangeKey, block.sendingKey)
+	if b.claimContinuation(key, block.remoteAddr) {
+		b.deleteSendingMessage(key)
+	}
+	if b.debug != nil {
+		b.debugf("blockwise: end continuation token=%x of observation token=%x: its transfer was rejected", block.token, block.continuation.token)
+	}
 }
 
 // failTrackedRequest ends the wait of the Do whose request the rejected
