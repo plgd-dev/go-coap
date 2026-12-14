@@ -254,7 +254,7 @@ func TestQBlock1AdmissionMatchesAdvertisedBudgetLimit(t *testing.T) {
 	for num := range blockCount {
 		p.num = num
 		p.more = num < blockCount-1
-		complete, duplicate, err := engine.addQ1PayloadLocked("maximum", transfer, transfer.assembly, p, payload)
+		complete, duplicate, err := engine.addQ1PayloadLocked(admitted, "maximum", transfer, transfer.assembly, p, payload)
 		require.NoError(t, err)
 		require.False(t, duplicate)
 		require.Equal(t, !p.more, complete)
