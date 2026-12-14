@@ -821,6 +821,14 @@ func (s *q2BodylessTestServer) request(code codes.Code, token, payload string, n
 	return req
 }
 
+// confirmable builds a CON POST request like request, with messageID.
+func (s *q2BodylessTestServer) confirmable(token, payload string, num int64, more bool, messageID uint16) *pool.Message {
+	req := s.request(codes.POST, token, payload, num, more)
+	req.SetType(message.Confirmable)
+	req.SetMessageID(int32(messageID))
+	return req
+}
+
 // send handles req and returns the payload of the response.
 func (s *q2BodylessTestServer) send(req *pool.Message) ([]byte, error) {
 	w := responsewriter.New(s.cc.AcquireMessage(req.Context()), s.cc)
@@ -905,24 +913,40 @@ func TestQBlock2BodylessTransfersSupersedeInRetentionOrder(t *testing.T) {
 
 func TestQBlock2BodylessTransferSupersedesOnlyTransfersOfItsMode(t *testing.T) {
 	s := newQ2BodylessTestServer(t)
-	confirmable := func(token string, num int64, more bool, messageID uint16) *pool.Message {
-		req := s.request(codes.POST, token, "", num, more)
-		req.SetType(message.Confirmable)
-		req.SetMessageID(int32(messageID))
-		return req
-	}
 	s.requireBlock(s.request(codes.POST, q2TestTokenAlpha, "", 0, true), '1')
-	s.requireBlock(confirmable(q2TestTokenBeta, 0, true, 1), '2')
+	s.requireBlock(s.confirmable(q2TestTokenBeta, "", 0, true, 1), '2')
 	// Only a request of its own mode selects a transfer, so a newer transfer
 	// of the other mode leaves the older one in place: a request for a
 	// missing block under a new token gets the transfer of its mode.
 	s.requireBlock(s.request(codes.POST, "gamma-token", "", 1, false), '1')
-	s.requireBlock(confirmable("delta-token", 1, false, 2), '2')
+	s.requireBlock(s.confirmable("delta-token", "", 1, false, 2), '2')
 	// A newer transfer of the same mode still supersedes the older one.
 	s.requireBlock(s.request(codes.POST, "epsilon-token", "", 0, true), '3')
 	s.requireBlock(s.request(codes.POST, "zeta-token", "", 1, false), '3')
-	s.requireBlock(confirmable("eta-token", 1, false, 3), '2')
+	s.requireBlock(s.confirmable("eta-token", "", 1, false, 3), '2')
 	require.Equal(t, 3, s.calls, "a request for a missing block must not invoke the handler")
+}
+
+func TestQBlock2PayloadTransfersOfEachModeRecoverTheirOwn(t *testing.T) {
+	s := newQ2BodylessTestServer(t)
+	s.requireBlock(s.request(codes.POST, q2TestTokenAlpha, "A", 0, true), '1')
+	s.requireBlock(s.confirmable(q2TestTokenBeta, "B", 0, true, 1), '2')
+	// The identity does not cover payloads, but only a request of its own
+	// mode selects a transfer, so a request for a missing block under a new
+	// token gets the transfer of its mode instead of failing as ambiguous.
+	s.requireBlock(s.request(codes.POST, "gamma-token", "", 1, false), '1')
+	s.requireBlock(s.confirmable("delta-token", "", 1, false, 2), '2')
+	require.Equal(t, 2, s.calls, "a request for a missing block must not invoke the handler")
+}
+
+func TestQBlock2RecoveryRejectsTransferOfOtherMode(t *testing.T) {
+	s := newQ2BodylessTestServer(t)
+	s.requireBlock(s.confirmable(q2TestTokenAlpha, "", 0, true, 1), '1')
+	// With no transfer of its mode, a request for a missing block under a new
+	// token still finds the transfer of the other mode and is rejected.
+	_, err := s.send(s.request(codes.POST, "gamma-token", "", 1, false))
+	require.ErrorIs(t, err, errQBlockBadOption)
+	require.Equal(t, 1, s.calls)
 }
 
 func TestQBlock2BodylessConfirmableRetransmissionUsesCachedResponse(t *testing.T) {
