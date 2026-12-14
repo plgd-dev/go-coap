@@ -4729,6 +4729,10 @@ type observeContinuation struct {
 	observation        any
 	observe            uint32
 	matchedByMessageID bool
+	// ofRequest is set when the continuation fetches the rest of the
+	// response to a request of a Do, such as a deregistration, rather than
+	// of a notification of an observation.
+	ofRequest bool
 }
 
 // markNotification gives msg, the representation fetched by the continuation,
@@ -4742,13 +4746,20 @@ type observeContinuation struct {
 // msg is matched by message ID if the first block is, whichever reply to the
 // continuation completes it: a piggybacked response to a deregistration that
 // carries Observe is not taken for a late notification (see
-// deregistration.IsLateNotification), and a notification still is.
+// deregistration.IsLateNotification), and a notification still is. The rest of
+// the response to a request of a Do is marked as such (see
+// observationinstance.WithoutObservation): it goes to that Do only, and is
+// dropped once the Do returned, rather than delivered to an observation that
+// reuses the token since.
 func (c *observeContinuation) markNotification(msg *pool.Message) {
 	msg.SetToken(c.token)
 	msg.SetObserve(c.observe)
 	msg.SetMatchedByMessageID(c.matchedByMessageID)
-	if c.observation != nil {
+	switch {
+	case c.observation != nil:
 		msg.SetContext(observationinstance.With(msg.Context(), c.observation))
+	case c.ofRequest:
+		msg.SetContext(observationinstance.WithoutObservation(msg.Context()))
 	}
 }
 
@@ -5156,6 +5167,7 @@ func (b *BlockWise[C]) handleObserveResponse(sentRequest, first *pool.Message, r
 		observation:        observation,
 		observe:            observe,
 		matchedByMessageID: first.MatchedByMessageID(),
+		ofRequest:          observation == nil && sending.fail != nil,
 	}
 	if remoteAddr != nil {
 		sending.peerEndpoint = remoteAddr.String()
@@ -5830,7 +5842,9 @@ func (b *BlockWise[C]) startNotificationContinuation(r *pool.Message, block *rec
 		// Nothing is kept for the notification. It is reported as handled,
 		// so a confirmable one is acknowledged, not reset, which would
 		// cancel the observation (RFC 7641 section 3.6): the next
-		// notification brings the representation again.
+		// notification brings the representation again. A Do waiting for
+		// this response returns err, as the rest of it is not fetched.
+		b.failTrackedRequest(block.exchangeKey, err)
 		if b.debug != nil {
 			b.debugf("blockwise: drop notification token=%x: %v", block.token, err)
 		}

@@ -13,6 +13,8 @@ import "context"
 
 type instanceKey struct{}
 
+type noObservationKey struct{}
+
 // With returns ctx bound to the observation instance. instance must be
 // comparable, such as a pointer to the observation.
 func With(ctx context.Context, instance any) context.Context {
@@ -37,4 +39,25 @@ func From(ctx context.Context) (any, bool) {
 func Ended(instance any) bool {
 	canceler, ok := instance.(interface{ Canceled() bool })
 	return ok && canceler.Canceled()
+}
+
+// WithoutObservation returns ctx marked as that of a response to a request of
+// a Do, such as a deregistration, that a block-wise continuation fetched: it
+// answers that request only. A handler delivers it to the Do that waits for
+// it, and never to an observation, also not to a later one that reuses the
+// token after the Do returned.
+func WithoutObservation(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, noObservationKey{}, true)
+}
+
+// ForNoObservation reports whether ctx is marked by WithoutObservation.
+func ForNoObservation(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	marked, _ := ctx.Value(noObservationKey{}).(bool)
+	return marked
 }

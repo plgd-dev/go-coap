@@ -181,3 +181,201 @@ func serveDeregistrationWithSeparateContinuationReply(conn *net.UDPConn, body []
 		}
 	}
 }
+
+// TestConnRequestContinuationNotDeliveredToLaterObservation covers a Do with
+// Observe, as a deregistration, whose response starts in a piggybacked first
+// block with Observe, and which returns before the rest of it arrives. The
+// rest, fetched by a continuation with a token of its own, answers only that
+// Do: it is not delivered to an observation registered meanwhile with the
+// same token.
+func TestConnRequestContinuationNotDeliveredToLaterObservation(t *testing.T) {
+	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	require.NoError(t, err)
+	defer func() { _ = conn.Close() }()
+
+	old := bytes.Repeat([]byte("0123456789abcdef"), 2)
+	srv := &lateContinuationServer{
+		conn:         conn,
+		old:          old,
+		continuation: make(chan struct{}),
+		registered:   make(chan struct{}),
+	}
+	served := make(chan error, 1)
+	go func() { served <- srv.serve() }()
+
+	cc, err := udp.Dial(conn.LocalAddr().String(), options.WithBlockwise(true, blockwise.SZX16, 5*time.Second))
+	require.NoError(t, err)
+	defer func() { _ = cc.Close() }()
+
+	doCtx, doCancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer doCancel()
+	req, err := cc.NewGetRequest(doCtx, "/obs")
+	require.NoError(t, err)
+	defer cc.ReleaseMessage(req)
+	token := append(message.Token(nil), req.Token()...)
+	req.SetType(message.Confirmable)
+	req.SetObserve(1)
+	_, err = cc.Do(req)
+	require.ErrorIs(t, err, context.DeadlineExceeded, "the rest of the response does not come in time")
+	select {
+	case <-srv.continuation:
+	case <-time.After(3 * time.Second):
+		require.FailNow(t, "the rest of the response is not requested")
+	}
+
+	obsCtx, obsCancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer obsCancel()
+	obsReq, err := cc.NewObserveRequest(obsCtx, "/obs")
+	require.NoError(t, err)
+	defer cc.ReleaseMessage(obsReq)
+	obsReq.SetToken(token)
+	notifications := make(chan []byte, 8)
+	_, err = cc.DoObserve(obsReq, func(n *pool.Message) {
+		body, errR := n.ReadBody()
+		if errR == nil {
+			notifications <- body
+		}
+	})
+	require.NoError(t, err)
+	close(srv.registered)
+
+	for {
+		select {
+		case body := <-notifications:
+			require.NotEqual(t, old, body, "the rest of the response to the Do must not reach the later observation")
+			if bytes.Equal(body, []byte("after")) {
+				require.NoError(t, cc.Close())
+				require.NoError(t, conn.Close())
+				require.NoError(t, <-served)
+				return
+			}
+		case <-time.After(3 * time.Second):
+			require.FailNow(t, "the notification after the rest of the response is not delivered")
+		}
+	}
+}
+
+// lateContinuationServer answers a Do with Observe with the first block of a
+// response, with Observe, and acknowledges the request for its next block
+// without answering it. It answers the registration of an observation with
+// the token of the Do in one message, and once registered is closed, it
+// sends the rest of the old response to the continuation and then a
+// notification "after" to the observation.
+type lateContinuationServer struct {
+	conn         *net.UDPConn
+	old          []byte
+	continuation chan struct{}
+	registered   chan struct{}
+}
+
+func (s *lateContinuationServer) write(msg *pool.Message, addr *net.UDPAddr) error {
+	data, err := msg.MarshalWithEncoder(coder.DefaultCoder)
+	if err != nil {
+		return err
+	}
+	_, err = s.conn.WriteToUDP(data, addr)
+	return err
+}
+
+func (s *lateContinuationServer) serve() error {
+	buf := make([]byte, 1500)
+	var doToken, continuationToken message.Token
+	for {
+		n, addr, err := s.conn.ReadFromUDP(buf)
+		if errors.Is(err, net.ErrClosed) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		req := pool.NewMessage(context.Background())
+		if _, err = req.UnmarshalWithDecoder(coder.DefaultCoder, buf[:n]); err != nil {
+			return err
+		}
+		switch {
+		case req.Code() == codes.Empty:
+		case doToken == nil:
+			doToken = append(message.Token(nil), req.Token()...)
+			err = s.answerDo(req, addr)
+		case continuationToken == nil && req.HasOption(message.Block2):
+			continuationToken = append(message.Token(nil), req.Token()...)
+			err = s.acknowledge(req, addr)
+			close(s.continuation)
+		case bytes.Equal(req.Token(), doToken) && isRegistration(req):
+			err = s.answerRegistration(req, addr)
+			if err == nil {
+				go s.sendLate(continuationToken, doToken, addr)
+			}
+		}
+		if err != nil {
+			return err
+		}
+	}
+}
+
+func isRegistration(req *pool.Message) bool {
+	observe, err := req.Observe()
+	return err == nil && observe == 0
+}
+
+func (s *lateContinuationServer) answerDo(req *pool.Message, addr *net.UDPAddr) error {
+	first := pool.NewMessage(context.Background())
+	first.SetCode(codes.Content)
+	first.SetType(message.Acknowledgement)
+	first.SetMessageID(req.MessageID())
+	first.SetToken(req.Token())
+	first.SetObserve(5)
+	first.SetContentFormat(message.TextPlain)
+	value, err := blockwise.EncodeBlockOption(blockwise.SZX16, 0, true)
+	if err != nil {
+		return err
+	}
+	first.SetOptionUint32(message.Block2, value)
+	first.SetBody(bytes.NewReader(s.old[:blockwise.SZX16.Size()]))
+	return s.write(first, addr)
+}
+
+func (s *lateContinuationServer) acknowledge(req *pool.Message, addr *net.UDPAddr) error {
+	if req.Type() != message.Confirmable {
+		return nil
+	}
+	ack := pool.NewMessage(context.Background())
+	ack.SetCode(codes.Empty)
+	ack.SetType(message.Acknowledgement)
+	ack.SetMessageID(req.MessageID())
+	return s.write(ack, addr)
+}
+
+func (s *lateContinuationServer) answerRegistration(req *pool.Message, addr *net.UDPAddr) error {
+	resp := pool.NewMessage(context.Background())
+	resp.SetCode(codes.Content)
+	resp.SetType(message.Acknowledgement)
+	resp.SetMessageID(req.MessageID())
+	resp.SetToken(req.Token())
+	resp.SetObserve(2)
+	resp.SetContentFormat(message.TextPlain)
+	resp.SetBody(bytes.NewReader([]byte("new")))
+	return s.write(resp, addr)
+}
+
+// sendLate sends the rest of the old response to the continuation, and then
+// a notification "after" to the observation with the token of the Do.
+func (s *lateContinuationServer) sendLate(continuationToken, token message.Token, addr *net.UDPAddr) {
+	<-s.registered
+	rest := separateReply(continuationToken, s.old[blockwise.SZX16.Size():])
+	value, err := blockwise.EncodeBlockOption(blockwise.SZX16, 1, false)
+	if err != nil {
+		return
+	}
+	rest.SetOptionUint32(message.Block2, value)
+	rest.SetMessageID(7001)
+	if s.write(rest, addr) != nil {
+		return
+	}
+	// The rest is handled before the notification that follows it.
+	time.Sleep(100 * time.Millisecond)
+	after := separateReply(token, []byte("after"))
+	after.SetObserve(6)
+	after.SetMessageID(7002)
+	_ = s.write(after, addr)
+}

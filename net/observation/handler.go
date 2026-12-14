@@ -147,6 +147,9 @@ func (h *Handler[C]) Handle(w *responsewriter.ResponseWriter[C], r *pool.Message
 // observation handled the message.
 func (h *Handler[C]) HandleNotificationOrNext(w *responsewriter.ResponseWriter[C], r *pool.Message) bool {
 	code, messageID, token := r.Code(), r.MessageID(), r.Token()
+	if h.dropResponseOfRequest(r) {
+		return true
+	}
 	o, ok := h.observations.Load(string(r.Token()))
 	if instance, bound := observationinstance.From(r.Context()); bound {
 		h.handleBoundNotification(r, o, ok, instance)
@@ -179,6 +182,9 @@ func (h *Handler[C]) HandleNotificationFrom(r *pool.Message, remoteAddr net.Addr
 
 func (h *Handler[C]) handleNotification(r *pool.Message, remoteAddr net.Addr, checkPeer bool) bool {
 	code, messageID, token := r.Code(), r.MessageID(), r.Token()
+	if h.dropResponseOfRequest(r) {
+		return true
+	}
 	o, ok := h.observations.Load(string(r.Token()))
 	if instance, bound := observationinstance.From(r.Context()); bound {
 		if ok && checkPeer && !o.matchesPeerEndpoint(remoteAddr) {
@@ -224,6 +230,22 @@ func (h *Handler[C]) handleBoundNotification(r *pool.Message, o *Observation[C],
 	if h.debug != nil {
 		h.debugf("observation: drop notification code=%v mid=%d token=%x: its observation ended", r.Code(), r.MessageID(), r.Token())
 	}
+}
+
+// dropResponseOfRequest reports whether r is the response to a request of a
+// Do that a block-wise continuation fetched (see
+// observationinstance.WithoutObservation), and drops it: no Do waits for it
+// any longer, and it is not a notification of any observation, also not of a
+// later one that reuses its token. It is not passed on either, as it answers
+// a request of this client.
+func (h *Handler[C]) dropResponseOfRequest(r *pool.Message) bool {
+	if !observationinstance.ForNoObservation(r.Context()) {
+		return false
+	}
+	if h.debug != nil {
+		h.debugf("observation: drop response code=%v mid=%d token=%x: its request ended", r.Code(), r.MessageID(), r.Token())
+	}
+	return true
 }
 
 func (h *Handler[C]) client() C {

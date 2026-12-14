@@ -124,3 +124,77 @@ func TestObserveBlock2ContinuationEndsWhenReceiveCacheIsFull(t *testing.T) {
 	require.Zero(t, bw.sendingMessagesCache.Length(), "the continuation must not keep its entry")
 	require.Equal(t, 1, bw.receivingMessagesCache.Length())
 }
+
+// When the continuation for the first block of a notification cannot be
+// stored because the sending cache is full, the next block is not requested
+// and the notification is dropped as handled. A Do waiting for the first
+// notification returns the error at once rather than waiting for its context.
+func TestObserveBlock2SendingCacheFullFailsDo(t *testing.T) {
+	cc := newTestClient()
+	bw := New(cc, time.Minute, func(error) {}, nil)
+	bw.SetSendingMessagesCacheMaxEntries(1)
+	fillSendingMessagesCache(t, bw, testKey(1))
+	remote := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5683}
+	body := bytes.Repeat([]byte("0123456789abcdef"), 2)
+	request := cc.AcquireMessage(context.Background())
+	defer cc.ReleaseMessage(request)
+	request.SetCode(codes.GET)
+	request.SetToken(message.Token("observe-sending-cache-full"))
+	require.NoError(t, request.SetPath("/resource"))
+	request.SetObserve(0)
+
+	errNoResponse := errors.New("no response")
+	received, err := bw.Do(request, SZX16, 1152, remote, func(req *pool.Message) (*pool.Message, error) {
+		first := blockOf(t, body, request.Token(), 0)
+		first.SetObserve(2)
+		w := responsewriter.New(cc.AcquireMessage(context.Background()), cc)
+		bw.HandleWithResult(w, first, SZX16, 1152, remote,
+			func(*responsewriter.ResponseWriter[*testClient], *pool.Message) {
+				t.Error("nothing may be delivered for a notification without a continuation")
+			})
+		require.NotEqual(t, codes.GET, w.Message().Code(), "no further block may be requested")
+		cc.ReleaseMessage(w.Message())
+		select {
+		case <-ResponseFailed(req.Context()):
+			return nil, ResponseError(req.Context())
+		default:
+			return nil, errNoResponse
+		}
+	})
+	require.ErrorIs(t, err, ErrSendingMessagesCacheFull, "the wait of Do ends with the dropped notification")
+	require.Nil(t, received)
+	require.Equal(t, 1, bw.sendingMessagesCache.Length(), "only the filler entry is kept")
+}
+
+// A notification of an observation that no Do waits for is still dropped as
+// handled when its continuation cannot be stored: nothing fails, and the
+// notification is acknowledged, not reset.
+func TestObserveBlock2SendingCacheFullWithoutDo(t *testing.T) {
+	cc := newTestClient()
+	token := message.Token("observation-sending-cache-full")
+	bw := New(cc, time.Minute, func(error) {}, func(tk message.Token) (*pool.Message, bool) {
+		if !bytes.Equal(tk, token) {
+			return nil, false
+		}
+		req := cc.AcquireMessage(context.Background())
+		req.SetCode(codes.GET)
+		req.SetToken(token)
+		return req, true
+	})
+	bw.SetSendingMessagesCacheMaxEntries(1)
+	fillSendingMessagesCache(t, bw, testKey(1))
+	remote := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5683}
+	body := bytes.Repeat([]byte("0123456789abcdef"), 2)
+	first := blockOf(t, body, token, 0)
+	first.SetObserve(3)
+	w := responsewriter.New(cc.AcquireMessage(context.Background()), cc)
+	defer cc.ReleaseMessage(w.Message())
+	handled := bw.HandleWithResult(w, first, SZX16, 1152, remote,
+		func(*responsewriter.ResponseWriter[*testClient], *pool.Message) {
+			t.Error("nothing may be delivered for a notification without a continuation")
+		})
+	require.True(t, handled, "the notification is handled, so it is acknowledged")
+	require.NotEqual(t, codes.GET, w.Message().Code(), "no further block may be requested")
+	require.NotEqual(t, message.Reset, w.Message().Type(), "the notification is not reset")
+	require.Equal(t, 1, bw.sendingMessagesCache.Length(), "only the filler entry is kept")
+}
