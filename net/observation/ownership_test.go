@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"runtime"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -832,4 +833,46 @@ func TestRepeatedCancelReservesToken(t *testing.T) {
 	require.False(t, handler.Observing())
 	require.NoError(t, observation.Cancel(context.Background()))
 	require.Equal(t, 3, sent)
+}
+
+// Concurrent Cancel calls never lose a failed deregistration: whichever call
+// fails last, a later Cancel still repeats it.
+func TestConcurrentFailedCancelsStayRepeatable(t *testing.T) {
+	token := message.Token("observe")
+	for range 200 {
+		var fail atomic.Bool
+		fail.Store(true)
+		var sent atomic.Int32
+		handler := NewHandler(new(ownershipClient), nil, func(req *pool.Message) (*pool.Message, error) {
+			sent.Add(1)
+			if fail.Load() {
+				runtime.Gosched()
+				return nil, context.DeadlineExceeded
+			}
+			resp := pool.NewMessage(req.Context())
+			resp.SetCode(codes.Content)
+			resp.SetToken(req.Token())
+			return resp, nil
+		})
+		observation := newObservation(message.Message{Code: codes.GET, Token: token}, handler,
+			func(*pool.Message) {}, make(chan respObservationMessage, 1))
+		handler.observations.Store(string(token), observation)
+		require.Error(t, observation.Cancel(context.Background()))
+
+		var wg sync.WaitGroup
+		for range 4 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				_ = observation.Cancel(context.Background())
+			}()
+		}
+		wg.Wait()
+		require.False(t, handler.Observing())
+
+		fail.Store(false)
+		before := sent.Load()
+		require.NoError(t, observation.Cancel(context.Background()))
+		require.Equal(t, before+1, sent.Load(), "the failed deregistration must be repeated")
+	}
 }

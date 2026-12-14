@@ -971,6 +971,14 @@ func (o *Observation[C]) deregister() {
 // When the deregistration request fails, the next call repeats it. A newer
 // observation or a closed connection prevents repeating for the old token.
 func (o *Observation[C]) Cancel(ctx context.Context, opts ...message.Option) error {
+	failed := false
+	// This runs last, after a repeat released the token: a Cancel that takes
+	// the failure can then reserve the token and repeat the deregistration.
+	defer func() {
+		if failed {
+			o.cancelFailed.Store(true)
+		}
+	}()
 	if o.cancelFailed.CompareAndSwap(true, false) {
 		release, ok := o.reserveTokenForRepeat()
 		if !ok {
@@ -987,7 +995,7 @@ func (o *Observation[C]) Cancel(ctx context.Context, opts ...message.Option) err
 	o.setDeregistration(req, opts...)
 	resp, err := o.observationHandler.do(req)
 	if err != nil {
-		o.cancelFailed.Store(true)
+		failed = true
 		return err
 	}
 	defer o.client().ReleaseMessage(resp)
@@ -996,7 +1004,7 @@ func (o *Observation[C]) Cancel(ctx context.Context, opts ...message.Option) err
 		// server did not process the deregistration, so the observer remains.
 		// An unprotected proxy error likewise means it was not forwarded.
 		if isUnprotectedError(resp) {
-			o.cancelFailed.Store(true)
+			failed = true
 		}
 		return fmt.Errorf("unexpected return code(%v)", resp.Code())
 	}
