@@ -13,7 +13,8 @@ const reportInterval = time.Second
 
 // Reporter reports dropped messages at most once a second, with how many were
 // dropped, so that a flood of dropped datagrams does not flood the error log.
-// It is not safe for concurrent use: a server calls it from its read loop only.
+// It is not safe for concurrent use: callers that report from more than one
+// goroutine serialize their calls.
 //
 // The limit is per reporter: each session has its own, so many sessions can
 // each report once a second. Messages dropped after a report are counted, and

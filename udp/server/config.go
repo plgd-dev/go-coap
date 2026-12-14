@@ -27,14 +27,36 @@ type ErrorFunc = func(error)
 // Calls from these paths can run concurrently with each other and with other
 // callbacks, so they are not serialized.
 //
-// The connection processes no message before the callback returns: datagrams
-// of the peer received meanwhile are held, as many as the received message
-// queue takes, and processed once it returns. Server.NewConn calls for the
-// same peer wait until it returns. The callback must therefore not wait for
-// messages from the peer, such as the response to a request, nor call
-// Server.NewConn for the same peer; it may set up the connection, for example
-// add OnClose callbacks or store it, and start exchanges without waiting for
-// them.
+// The connection processes no message before the callback returns, and
+// Server.NewConn does not return it before then: Server.NewConn calls for the
+// same peer from other goroutines wait until the callback returns. The
+// callback may set up the connection, for example add OnClose callbacks or
+// store it, and start exchanges without waiting for them. It should return
+// promptly: meanwhile no message of the peer is processed, not even the
+// acknowledgement of a confirmable message the callback sent, which is then
+// retransmitted.
+//
+// When called from the read loop, for a connection opened by a peer, the
+// server reads no datagram of any peer until the callback returns. The
+// callback must then not wait for any message the server receives, from this
+// or any other peer, and must not call Server.NewConn at all: Server.NewConn
+// may wait for the callback of another connection, or of this one, and so
+// stall the whole server.
+//
+// When called from Server.NewConn, the read loop keeps serving other peers
+// and holds the datagrams of this peer received meanwhile, as many as the
+// received message queue takes (at least one); they are processed in order
+// once the callback returns, or dropped if the connection was closed. The
+// callback must not wait for messages from this peer, such as the response to
+// a request, nor call Server.NewConn for this peer, which would wait for the
+// callback itself until the connection is closed or the server stops.
+// Server.NewConn for another peer may wait for that peer's callback, so
+// callbacks must not call Server.NewConn for each other's peers.
+//
+// A Server.NewConn call that waits for a callback for 5 seconds reports it to
+// the Errors callback, once, and keeps waiting. If the callback panics, the
+// connection is closed and its held datagrams are dropped; the panic is not
+// recovered.
 type OnNewConnFunc = func(cc *udpClient.Conn)
 
 type GetMIDFunc = func() int32

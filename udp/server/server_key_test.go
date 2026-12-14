@@ -14,6 +14,16 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// getOrCreateConn gets or creates the connection of a peer as a received
+// datagram does, and initializes a connection it creates (see initConn).
+func (s *Server) getOrCreateConn(udpConn *coapNet.UDPConn, raddr, laddr *net.UDPAddr) (cc *client.Conn, created bool, err error) {
+	cc, created, err = s.getOrCreateConnOn(udpConn, raddr, laddr, 0, connLookup{create: true, received: true})
+	if created {
+		s.initConn(udpConn, cc)
+	}
+	return cc, created, err
+}
+
 func TestGetConnKeyIgnoresMulticastLocalAddress(t *testing.T) {
 	raddr := &net.UDPAddr{IP: net.ParseIP("2001:db8::1"), Port: 56830}
 	mcastV6 := &net.UDPAddr{IP: net.ParseIP("ff02::fd"), Port: 5683}
