@@ -336,6 +336,23 @@ func TestSetTokenKeepsDecodedData(t *testing.T) {
 	})
 }
 
+func TestSetTokenKeepsCallerToken(t *testing.T) {
+	// After SetMessage the token is the caller's slice; a longer token must not
+	// be written into the spare capacity behind it.
+	data := []byte("token---")
+	msg := pool.NewMessage(context.Background())
+	msg.SetMessage(message.Message{Code: codes.GET, Token: data[:5]})
+	msg.SetToken(message.Token("12345678"))
+	require.Equal(t, message.Token("12345678"), msg.Token())
+	require.Equal(t, "token---", string(data))
+
+	// A shorter token must not be written over the caller's token either.
+	msg.SetMessage(message.Message{Code: codes.GET, Token: data[:5]})
+	msg.SetToken(message.Token("ab"))
+	require.Equal(t, message.Token("ab"), msg.Token())
+	require.Equal(t, "token---", string(data))
+}
+
 // TestRetainedDataWhileReused reads data retained from a message while the
 // message decodes other data and is reset, so that the race detector reports
 // any write to it.
