@@ -90,10 +90,10 @@ func TestQBlockServerRetentionCoversReceiveWindow(t *testing.T) {
 			response.SetBody(bytes.NewReader(make([]byte, 32)))
 			before := time.Now()
 			require.NoError(t, engine.cacheQBlock2Response(context.Background(), "body", "identity",
-				response, message.NonConfirmable))
+				response, message.NonConfirmable, SZX16))
 			want := min(config.NonPartialTimeout(), max(config.NonReceiveTimeout, time.Duration(age)*time.Second))
 			require.WithinDuration(t, before.Add(want), engine.q2Senders["body"].expires, time.Second)
-			part, err := engine.buildQBlock2Response(context.Background(), "body", []byte("token"), SZX16, 1)
+			part, _, err := engine.buildQBlock2Response(context.Background(), "body", []byte("token"), SZX16, 1)
 			require.NoError(t, err)
 			defer cc.ReleaseMessage(part)
 			gotAge, err := part.GetOptionUint32(message.MaxAge)

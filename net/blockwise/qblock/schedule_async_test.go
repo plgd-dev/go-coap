@@ -712,7 +712,7 @@ func TestQBlockConfirmableReleaseRacesRetirement(t *testing.T) {
 				response.SetCode(codes.Content)
 				response.SetBody(bytes.NewReader(make([]byte, 64)))
 				require.NoError(t, engine.cacheQBlock2Response(context.Background(), keys[i], keys[i], response,
-					message.Confirmable))
+					message.Confirmable, SZX16))
 				generations[i] = engine.q2Senders[keys[i]]
 			}
 			run := func(i, j int) {
@@ -872,7 +872,7 @@ func TestQBlock2RetirementCancelsScheduledBodyJob(t *testing.T) {
 			response.SetCode(codes.Content)
 			response.SetBody(bytes.NewReader(make([]byte, 64)))
 			require.NoError(t, engine.cacheQBlock2Response(context.Background(), "body", "body", response,
-				message.NonConfirmable))
+				message.NonConfirmable, SZX16))
 			require.NoError(t, engine.scheduleQ2Set(context.Background(), &q2SetJob[*qTestTransport]{
 				transport: cc, key: "body", token: message.Token("body"), szx: SZX16,
 				mode: message.NonConfirmable, nums: []int64{1}, count: 4, wholeBody: true,
@@ -898,7 +898,7 @@ func TestQBlockConfirmableNotificationReplacedBeforeFirstPayloadIsBuilt(t *testi
 	require.NoError(t, err)
 	sent := len(cc.sent)
 
-	err = engine.sendQ2Notification(replaced, cc, key, observation.szx, message.Confirmable, transfer)
+	err = engine.sendQ2Notification(replaced, cc, key, message.Confirmable, transfer)
 	require.ErrorIs(t, err, ErrQBlockNotificationSuperseded)
 	require.Len(t, cc.sent, sent, "nothing of the replaced notification is sent")
 }

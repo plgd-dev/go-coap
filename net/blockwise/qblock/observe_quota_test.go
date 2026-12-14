@@ -93,7 +93,7 @@ func TestQBlockObservationAdoptsRegistrationResponseSlot(t *testing.T) {
 	response := qTestNotification(new(uint32), 40)
 	require.NoError(t, engine.cacheQBlock2ResponseForRequest(context.Background(), key,
 		qTransferKey(request, nil, nil, true), response, message.Confirmable,
-		q2RequestOrigin{messageID: 7, hasMessageID: true}))
+		q2RequestOrigin{messageID: 7, hasMessageID: true, szx: SZX16}))
 	require.Equal(t, transfersBefore+1, qRetainedTransfers.Load())
 
 	require.NoError(t, engine.registerQObservation(request, nil, SZX16, nil))
@@ -124,7 +124,7 @@ func TestQBlockNotificationReplacementReleasesResponseSlot(t *testing.T) {
 	engine, generation, _ := qTestNotificationEngine(t)
 	// A response retained under the observation's key holds a slot of its own.
 	require.NoError(t, engine.cacheQBlock2Response(context.Background(), generation.key, generation.identity,
-		qTestNotification(nil, 10), message.Confirmable))
+		qTestNotification(nil, 10), message.Confirmable, SZX16))
 	old := engine.q2Senders[generation.key]
 	require.False(t, old.observationSlot)
 	require.Equal(t, transfersBefore+1, qRetainedTransfers.Load())
@@ -310,7 +310,7 @@ func TestQBlockReregistrationAdoptsResponseSlotOnce(t *testing.T) {
 	require.NotEqual(t, generation.key, key)
 	require.NoError(t, engine.cacheQBlock2ResponseForRequest(context.Background(), key,
 		qTransferKey(request, nil, nil, true), qTestNotification(new(uint32), 10), message.Confirmable,
-		q2RequestOrigin{messageID: 7, hasMessageID: true}))
+		q2RequestOrigin{messageID: 7, hasMessageID: true, szx: SZX16}))
 	require.Equal(t, transfersBefore+1, qRetainedTransfers.Load())
 	qTestRequireSlots(t, engine, 1, 1)
 
@@ -430,7 +430,7 @@ func TestQBlockRegistrationResponseBodyFailureRemovesObserver(t *testing.T) {
 	key := q2TransferKey(request, nil)
 	require.NoError(t, engine.cacheQBlock2ResponseForRequest(context.Background(), key,
 		qTransferKey(request, nil, nil, true), qTestNotification(new(uint32), 40), message.Confirmable,
-		q2RequestOrigin{messageID: 7, hasMessageID: true}))
+		q2RequestOrigin{messageID: 7, hasMessageID: true, szx: SZX16}))
 	require.NoError(t, engine.registerQObservation(request, nil, SZX16, nil))
 	registrationKey := qObservationKey(request.Token(), nil)
 	observation := engine.qObservations[registrationKey]

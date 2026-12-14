@@ -105,7 +105,7 @@ func TestQBlockObservationLimitServesQBlock2ResponseWithoutObserve(t *testing.T)
 	require.NotNil(t, transfer, "the body stays retained for the remaining blocks")
 	require.False(t, transfer.message.HasOption(message.Observe), "the remaining blocks must not carry Observe")
 	require.False(t, transfer.observationSlot)
-	next, err := engine.buildQBlock2Response(context.Background(), q2TransferKey(request, nil), request.Token(), SZX16, 1)
+	next, _, err := engine.buildQBlock2Response(context.Background(), q2TransferKey(request, nil), request.Token(), SZX16, 1)
 	require.NoError(t, err)
 	require.False(t, next.HasOption(message.Observe))
 	engine.cc.ReleaseMessage(next)
@@ -207,7 +207,7 @@ func TestQBlockTerminalNotificationReleasesObservationSlot(t *testing.T) {
 		},
 		"replacing response": func(engine *Engine[*qTestTransport], generation *qObservation) {
 			require.NoError(t, engine.cacheQBlock2Response(context.Background(), generation.key, generation.identity,
-				qTestNotification(nil, 10), message.Confirmable))
+				qTestNotification(nil, 10), message.Confirmable, SZX16))
 			engine.CloseQBlockTransfers()
 		},
 	} {

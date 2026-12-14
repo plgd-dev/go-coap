@@ -74,7 +74,7 @@ func TestQBlockScheduledSetsPreserveContext(t *testing.T) {
 	defer cc.ReleaseMessage(response)
 	response.SetCode(codes.Content)
 	response.SetBody(bytes.NewReader(make([]byte, 48)))
-	require.NoError(t, engine.cacheQBlock2Response(ctx, "context", "identity", response, message.NonConfirmable))
+	require.NoError(t, engine.cacheQBlock2Response(ctx, "context", "identity", response, message.NonConfirmable, SZX16))
 	require.NoError(t, engine.scheduleQ2Set(ctx, &q2SetJob[*contextTransport]{
 		transport: cc, key: "context", token: []byte("token"), szx: SZX16, mode: message.NonConfirmable,
 		nums: []int64{0}, count: 3, wholeBody: true,
