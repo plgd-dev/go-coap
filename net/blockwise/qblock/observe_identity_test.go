@@ -26,9 +26,9 @@ func TestQBlockCancelObservationOfOnlyCurrent(t *testing.T) {
 	require.NoError(t, request.SetPath("/observe"))
 	key := qObservationKey(request.Token(), nil)
 
-	require.NoError(t, b.registerQObservation(request, nil, SZX16))
+	require.NoError(t, b.registerQObservation(request, nil, SZX16, nil))
 	earlier := b.qObservations[key]
-	require.NoError(t, b.registerQObservation(request, nil, SZX16))
+	require.NoError(t, b.registerQObservation(request, nil, SZX16, nil))
 	newer := b.qObservations[key]
 	require.NotSame(t, earlier, newer)
 

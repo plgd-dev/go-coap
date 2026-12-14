@@ -67,7 +67,7 @@ func TestQBlockObserveRegistrationStoresConstantSizeIdentity(t *testing.T) {
 	request.SetObserve(0)
 	remote := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5683}
 
-	require.NoError(t, engine.registerQObservation(request, remote, SZX16))
+	require.NoError(t, engine.registerQObservation(request, remote, SZX16, nil))
 	observation := engine.qObservations[qObservationKey(request.Token(), remote)]
 	require.NotNil(t, observation)
 	require.Len(t, observation.identity, sha256.Size)

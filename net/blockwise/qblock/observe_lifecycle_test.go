@@ -22,7 +22,7 @@ func TestQBlockObserveTerminalWriteCancelsRegistrationAndBody(t *testing.T) {
 	request.SetCode(codes.GET)
 	request.SetToken([]byte("observe"))
 	request.SetObserve(0)
-	require.NoError(t, b.registerQObservation(request, nil, SZX16))
+	require.NoError(t, b.registerQObservation(request, nil, SZX16, nil))
 
 	notification := pool.NewMessage(context.Background())
 	notification.SetCode(codes.Content)
@@ -47,7 +47,7 @@ func TestQBlockObserveTerminalWriteCancelsRegistrationAndBody(t *testing.T) {
 
 	for i := range 128 {
 		request.SetToken([]byte{byte(i), byte(i >> 8)})
-		require.NoError(t, b.registerQObservation(request, nil, SZX16))
+		require.NoError(t, b.registerQObservation(request, nil, SZX16, nil))
 		terminal.SetToken(request.Token())
 		handled, err = b.WriteNotification(terminal, nil)
 		require.True(t, handled)
@@ -70,7 +70,7 @@ func TestQBlockObserveNotificationContinuesAfterSinglePayloadSet(t *testing.T) {
 	request.SetCode(codes.GET)
 	request.SetToken([]byte("single-payload-sets"))
 	request.SetObserve(0)
-	require.NoError(t, b.registerQObservation(request, nil, SZX16))
+	require.NoError(t, b.registerQObservation(request, nil, SZX16, nil))
 
 	notification := pool.NewMessage(context.Background())
 	notification.SetCode(codes.Content)

@@ -212,8 +212,25 @@ replayed by a continuation.
 
 Experimental limits are 16 MiB and 65,536 blocks per body, with separate
 per-peer and process-wide body, transfer, and token budgets. A connection has
-a combined 40 MiB retained-body budget and 128 transfer/observation slots across
-both directions; process-wide limits are 256 MiB and 8,192 slots. Partial
+a combined 40 MiB retained-body budget and 128 transfer slots across
+both directions; process-wide limits are 256 MiB and 8,192 slots. Observe
+registrations have slots of their own, 128 per connection and 8,192 per
+process, so that idle subscriptions cannot take the transfer slots that bodies
+of this or other peers need. Retained terminal notification bodies that hold
+an observation slot count towards these limits too. A registration (Observe 0)
+claims its observation slot before the handler runs; a registration that
+refreshes one with the same token, or follows a terminal notification of that
+token, takes over that slot instead of competing for a new one. The token and
+the remote alone identify the observation, so this holds for a registration of
+another resource and for a Q-Block1 registration with a new Request-Tag too;
+the terminal body is then retired. A registration response that carries
+Observe is retained with the claimed observation slot, so it needs no free
+transfer slot; a response the handler sends without Observe is retained like
+any other response and needs one. The upload of a Q-Block1 registration
+still takes one while its body is received, like any other body. When no
+observation slot is left, the registration falls back to a normal request (RFC
+7641 section 4.1): the handler gets the request without the Observe option, so
+the application adds no observer, and the response is sent without it. Partial
 assemblies charge each retained block's payload plus 96 bytes for bookkeeping.
 Failed reservations roll back both counters. Each client body (route) keeps its own
 token and its newest request tokens: those of the current and the previous
@@ -227,8 +244,8 @@ exhausted. With at most 128 bodies, a connection holds at most 32,768 tokens up 
 MaxPayloads 127 (65,792 at the largest, 256), and the process at most 262,144.
 Replacing a partial observation representation releases that body's recovery
 tokens. An active observation, its retained
-registration response, and its latest Q-Block2 notification share one transfer
-slot. If a replacement notification cannot reserve its full body alongside the
+registration response, and its latest Q-Block2 notification share one
+observation slot. If a replacement notification cannot reserve its full body alongside the
 old one, it borrows the old body's byte quota and requires budget only for
 growth; one replacement at a time can borrow a given body's quota. A newer
 notification that arrives while a replacement is copied keeps that older
@@ -239,8 +256,8 @@ replacement copies its body, the old and the new body are both in memory but
 only the larger is charged, so transiently a connection's notification bodies
 can use up to about twice the retained-body budget. The bodies are supplied by
 the application, which controls their size and how many observations it
-notifies at once. A terminal notification (one without Observe) keeps the slot
-until its retained body expires, is replaced, is dropped by a new registration
+notifies at once. A terminal notification (one without Observe) keeps the
+observation slot until its retained body expires, is replaced, is dropped or taken over by a new registration
 with its token, or the connection closes. When a notification still cannot be
 retained, `WriteMessage` returns `qblock.ErrQBlockTooLarge` and the observation
 stays registered, but the client may not have its current state (RFC 7641

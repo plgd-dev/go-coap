@@ -521,18 +521,22 @@ func (b *Engine[C]) completeQ1(w *responsewriter.ResponseWriter[C], r *pool.Mess
 		transport.CancelQBlock("q1:" + key)
 	}
 
-	q2Request, err := b.prepareQ1ResponseRequest(w, r, transfer, assembly, next)
+	// claim holds the observation slot of a registration until it is
+	// registered (registerCompletedQ1Observation).
+	var claim qObservationClaim
+	defer b.releaseQObservationClaim(&claim)
+	q2Request, err := b.prepareQ1ResponseRequest(w, r, transfer, assembly, remoteAddr, &claim, next)
 	if err != nil {
 		return err
 	}
-	if err := b.completeQ1Response(w, r, transfer, q2Request, maxSZX, remoteAddr, next); err != nil {
+	if err := b.completeQ1Response(w, r, transfer, q1ResponseRequest{request: q2Request, claim: &claim}, maxSZX, remoteAddr, next); err != nil {
 		return err
 	}
 	return b.storeQ1Response(w, r, key, transfer)
 }
 
 func (b *Engine[C]) prepareQ1ResponseRequest(w *responsewriter.ResponseWriter[C], r *pool.Message,
-	transfer *q1ReceiveTransfer, assembly *Assembly,
+	transfer *q1ReceiveTransfer, assembly *Assembly, remoteAddr net.Addr, claim *qObservationClaim,
 	next func(*responsewriter.ResponseWriter[C], *pool.Message),
 ) (*pool.Message, error) {
 	body, err := assembly.ReadSeeker()
@@ -552,11 +556,22 @@ func (b *Engine[C]) prepareQ1ResponseRequest(w *responsewriter.ResponseWriter[C]
 		request.SetToken(transfer.initialToken)
 	}
 	request.SetBody(body)
+	// The observation slot of a registration is decided before the handler
+	// runs. When none is left, neither the handler nor the Q-Block2 response
+	// see Observe, so the request is served as a normal request and the
+	// handler adds no observer (RFC 7641 Section 4.1).
+	refused := isQObservationRegistration(request) && !b.claimQObservationSlot(request, remoteAddr, claim)
+	if refused {
+		request.Remove(message.Observe)
+	}
 	q2Request := b.cloneMessage(request)
 	q2Request.SetBody(nil)
 	generation := request.Generation()
 	next(w, request)
 	b.releaseUnlessHijacked(request, generation)
+	if refused {
+		w.Message().Remove(message.Observe)
+	}
 	return q2Request, nil
 }
 
@@ -568,19 +583,28 @@ func restoresInitialToken(r *pool.Message) bool {
 	return observe == 1 || observe == 0 && r.HasOption(message.QBlock2)
 }
 
+// q1ResponseRequest is the request that asks for the response of a
+// completed Q-Block1 body, with the observation slot its registration
+// claimed, if any.
+type q1ResponseRequest struct {
+	request *pool.Message
+	claim   *qObservationClaim
+}
+
 func (b *Engine[C]) completeQ1Response(w *responsewriter.ResponseWriter[C], r *pool.Message,
-	transfer *q1ReceiveTransfer, q2Request *pool.Message, maxSZX SZX, remoteAddr net.Addr,
+	transfer *q1ReceiveTransfer, q2 q1ResponseRequest, maxSZX SZX, remoteAddr net.Addr,
 	next func(*responsewriter.ResponseWriter[C], *pool.Message),
 ) error {
+	q2Request, claim := q2.request, q2.claim
 	defer b.releaseUnlessHijacked(q2Request, q2Request.Generation())
 	responseSize, sizeErr := w.Message().BodySize()
 	b.ensureQBlock2Capability(q2Request, transfer.szx)
 	if sizeErr == nil && responseSize > transfer.szx.Size() {
-		if err := b.prepareQBlock2Response(w, r, q2Request, maxSZX, remoteAddr, next); err != nil {
+		if err := b.prepareQBlock2Response(w, r, q2Request, maxSZX, remoteAddr, claim, next); err != nil {
 			return err
 		}
 	}
-	if err := b.registerCompletedQ1Observation(w, q2Request, transfer, remoteAddr); err != nil {
+	if err := b.registerCompletedQ1Observation(w, q2Request, transfer, remoteAddr, claim); err != nil {
 		return err
 	}
 	return nil
@@ -596,13 +620,16 @@ func (b *Engine[C]) ensureQBlock2Capability(request *pool.Message, szx SZX) {
 
 func (b *Engine[C]) prepareQBlock2Response(
 	w *responsewriter.ResponseWriter[C], r, q2Request *pool.Message, maxSZX SZX, remoteAddr net.Addr,
-	next func(*responsewriter.ResponseWriter[C], *pool.Message),
+	claim *qObservationClaim, next func(*responsewriter.ResponseWriter[C], *pool.Message),
 ) error {
 	if observe, observeErr := q2Request.Observe(); observeErr == nil && observe == 0 {
 		b.CancelQBlockObservation(q2Request.Token(), remoteAddr)
 	}
-	if err := b.cacheQBlock2Response(r.Context(), q2TransferKey(q2Request, remoteAddr),
-		qTransferKey(q2Request, remoteAddr, nil, true), w.Message(), r.Type()); err != nil {
+	// The response of a registration is retained with its claimed
+	// observation slot, which registerCompletedQ1Observation takes over.
+	if err := b.cacheQBlock2ResponseForRequest(r.Context(), q2TransferKey(q2Request, remoteAddr),
+		qTransferKey(q2Request, remoteAddr, nil, true), w.Message(), r.Type(),
+		q2RequestOrigin{claim: claim}); err != nil {
 		return err
 	}
 	// q2Request has no payload and, when the upload had no Q-Block2 option,
@@ -615,6 +642,7 @@ func (b *Engine[C]) prepareQBlock2Response(
 
 func (b *Engine[C]) registerCompletedQ1Observation(
 	w *responsewriter.ResponseWriter[C], q2Request *pool.Message, transfer *q1ReceiveTransfer, remoteAddr net.Addr,
+	claim *qObservationClaim,
 ) error {
 	if !w.Message().HasOption(message.Observe) || !q2Request.HasOption(message.Observe) {
 		return nil
@@ -626,7 +654,7 @@ func (b *Engine[C]) registerCompletedQ1Observation(
 	if observe != 0 {
 		return nil
 	}
-	return b.registerQObservation(q2Request, remoteAddr, transfer.szx)
+	return b.registerQObservation(q2Request, remoteAddr, transfer.szx, claim)
 }
 
 func (b *Engine[C]) storeQ1Response(w *responsewriter.ResponseWriter[C], r *pool.Message, key string,
