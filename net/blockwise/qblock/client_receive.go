@@ -387,6 +387,9 @@ func (s *q2BodyReceiver[C]) recover(receiveErr error) error {
 	}
 	s.retries++
 	if s.assembly == nil {
+		if !s.repeatable() {
+			return nil
+		}
 		return s.send([]int64{0}, true, true)
 	}
 	nums := qMissingSet(s.assembly.missingSet(s.b.config.MaxPayloads), s.b.config.MaxPayloads)
@@ -395,6 +398,19 @@ func (s *q2BodyReceiver[C]) recover(receiveErr error) error {
 	}
 	s.requestedSet = nums[0] / s.b.config.MaxPayloads
 	return s.send(nums, false, true)
+}
+
+// repeatable reports whether no-response recovery may resend the whole request.
+// The resend carries a new token and Message ID, so the server cannot detect
+// it as a duplicate (RFC 7252 section 4.5) and executes it again. Confirmable
+// requests await their response once acknowledged; Non-confirmable POST and
+// PATCH are not idempotent, and a request whose body the resend would drop
+// (anything but FETCH) is not the same request.
+func (s *q2BodyReceiver[C]) repeatable() bool {
+	return s.req.Type() == message.NonConfirmable &&
+		s.req.Code() != codes.POST &&
+		s.req.Code() != codes.PATCH &&
+		(s.req.Body() == nil || s.req.Code() == codes.FETCH)
 }
 
 func (s *q2BodyReceiver[C]) newRepresentation(response *pool.Message, szx SZX, size uint32, etag []byte) error {
