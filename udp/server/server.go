@@ -289,6 +289,14 @@ func (s *Server) maybeRejectMalformedConfirmable(l *coapNet.UDPConn, cc *client.
 	if !message.ValidateMID(malformedErr.MessageID) {
 		return
 	}
+	if mayBeGroupDestination(l, cm, listenerLocalAddr(l)) {
+		// A datagram that may have been sent to a group gets no Reset, as it
+		// gets none from handleWithoutConn: messages to a group are
+		// Non-confirmable (RFC 7252 section 8.1), and a Reset from every
+		// member of the group would multiply the traffic sent to a possibly
+		// forged source.
+		return
+	}
 
 	raddr, ok := cc.RemoteAddr().(*net.UDPAddr)
 	if !ok || raddr == nil {
@@ -320,6 +328,19 @@ func (s *Server) sendReset(l *coapNet.UDPConn, raddr *net.UDPAddr, rstCM *coapNe
 	if err := l.WriteWithOptions(resetDatagram, writeOpts...); err != nil {
 		s.cfg.Errors(fmt.Errorf("%v: cannot send reset for %s: %w", raddr, what, err))
 	}
+}
+
+// listenerLocalAddr returns the address l is bound to, which stands in for the
+// local address of a datagram whose destination is unknown: for such a
+// datagram resolvePacketLocalAddr keeps that address, so it is the one a reply
+// path that does not carry the resolved local address compares (see
+// mayBeGroupDestination).
+func listenerLocalAddr(l *coapNet.UDPConn) *net.UDPAddr {
+	if l == nil {
+		return nil
+	}
+	laddr, _ := l.LocalAddr().(*net.UDPAddr)
+	return laddr
 }
 
 // mayBeGroupDestination reports whether a datagram received on l with cm,

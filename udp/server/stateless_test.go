@@ -384,3 +384,55 @@ func TestServerMalformedRequestEvictsNothing(t *testing.T) {
 	default:
 	}
 }
+
+// A malformed Confirmable datagram that may have been sent to a group gets no
+// Reset either, whether or not it created a connection for its peer: messages
+// to a group are Non-confirmable (RFC 7252 section 8.1), and a Reset from
+// every member of the group would multiply the traffic sent to a possibly
+// forged source. One sent to the server's own address is rejected with a
+// Reset (section 4.2).
+func TestServerSendsNoResetForMalformedGroupConfirmable(t *testing.T) {
+	listener, _ := newEvictionListener(t)
+	s := New()
+	t.Cleanup(s.Stop)
+	peer, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	require.NoError(t, err)
+	defer peer.Close()
+	raddr := peer.LocalAddr().(*net.UDPAddr)
+	reply := func() []byte {
+		require.NoError(t, peer.SetReadDeadline(time.Now().Add(200*time.Millisecond)))
+		buf := make([]byte, 64)
+		n, _, readErr := peer.ReadFromUDP(buf)
+		if readErr != nil {
+			return nil
+		}
+		return buf[:n]
+	}
+	// A Confirmable GET with message ID 0x1111 whose only option byte carries
+	// the reserved extend marker: its header parses, its options do not, so
+	// the connection it creates reports it as malformed.
+	malformed := []byte{0x40, 0x01, 0x11, 0x11, 0xF0}
+	deliver := func(cm *coapNet.ControlMessage) {
+		laddr, errAddr := s.resolvePacketLocalAddr(listener, cm)
+		require.NoError(t, errAddr)
+		create, ignore := s.datagramAdmission(malformed)
+		require.True(t, create)
+		require.False(t, ignore)
+		cc, _, errConn := s.getConnOn(listener, raddr, laddr, cm.GetIfIndex(), testLookup, true)
+		require.NoError(t, errConn)
+		errProcess := cc.ProcessNonBlocking(cm, malformed)
+		require.Error(t, errProcess)
+		s.handlePacketError(listener, cc, false, cm, errProcess)
+	}
+
+	for _, cm := range []*coapNet.ControlMessage{
+		{Dst: net.IPv4(224, 0, 1, 187)},
+		{Dst: net.IPv4bcast},
+		{Dst: net.IPv4(127, 0, 0, 1), Group: true},
+	} {
+		deliver(cm)
+		require.Nil(t, reply(), "a Reset was sent for the destination %v", cm.Dst)
+	}
+	deliver(&coapNet.ControlMessage{Dst: net.IPv4(127, 0, 0, 1)})
+	require.Equal(t, []byte{0x70, 0x00, 0x11, 0x11}, reply())
+}
