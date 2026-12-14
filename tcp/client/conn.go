@@ -220,6 +220,13 @@ func NewConnWithOpts(connection *coapNet.Conn, cfg *Config, opts ...Option) *Con
 		oscoreRequiredResponses:         oscore.NewResponseRequirements(),
 		oscoreObservations:              make(map[string]tcpOSCORERequestContext),
 	}
+	// Copy the processor once: the connection must not follow later changes
+	// of cfg, which NewConnWithOpts does not own.
+	if process := cfg.ProcessReceivedMessage; process != nil {
+		cc.processReceivedMessage = func(req *pool.Message, cc *Conn, handler HandlerFunc) {
+			process(req, cc, handler)
+		}
+	}
 	limitParallelRequests := limitparallelrequests.New(cfg.LimitClientParallelRequests, cfg.LimitClientEndpointParallelRequests, cc.do, cc.doObserve,
 		limitparallelrequests.WithDestination(cc.RemoteAddr),
 		limitparallelrequests.WithBeforeWait(cc.handOffBeforeWait))
@@ -1335,8 +1342,16 @@ func (cc *Conn) handleSignals(r *pool.Message) bool {
 		cc.handleTCPSignalReceived(codes.Ping)
 		return true
 	case codes.Pong:
+		// A Pong is a signal of the transport (RFC 8323 section 5.4) that
+		// answers a Ping of this endpoint. Like the other signals, and like
+		// the reply to a CoAP ping on UDP, it bypasses the processor set by
+		// WithProcessReceivedMessageFunc, which is for messages of the
+		// application, so the processor cannot drop or delay a Pong it would
+		// otherwise see. This does not prevent back-pressure: a processor
+		// that blocks stalls the queue of received messages, and once the
+		// queue is full the socket is not read, signals included.
 		if h, ok := cc.tokenHandlerContainer.LoadAndDelete(string(r.Token())); ok {
-			cc.processReceivedMessage(r, cc, h)
+			cc.ProcessReceivedMessageWithHandler(r, h)
 		}
 
 		cc.handleTCPSignalReceived(codes.Pong)
