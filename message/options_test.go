@@ -681,6 +681,10 @@ func TestOptionsSetObserveUses24Bits(t *testing.T) {
 		want    uint32
 	}{
 		{name: "zero", observe: 0, want: 0},
+		{name: "one-byte-max", observe: 0xFF, want: 0xFF},
+		{name: "two-byte-min", observe: 0x100, want: 0x100},
+		{name: "two-byte-max", observe: 0xFFFF, want: 0xFFFF},
+		{name: "three-byte-min", observe: 0x10000, want: 0x10000},
 		{name: "max", observe: MaxObserve, want: MaxObserve},
 		{name: "wrap", observe: MaxObserve + 1, want: 0},
 		{name: "after-wrap", observe: MaxObserve + 6, want: 5},

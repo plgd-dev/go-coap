@@ -460,8 +460,11 @@ const MaxObserve = max3ByteNumber
 
 // SetObserve sets Observe option.
 //
-// Only the 24 least significant bits of observe are used, so a strictly
-// increasing sequence number wraps as defined in RFC 7641 section 4.4.
+// Only the 24 least significant bits of observe are used, so a notification
+// built from a strictly increasing counter wraps as the freshness comparison
+// of RFC 7641 section 3.4 expects; section 4.4 limits how fast that counter
+// may advance. The masking is meant for the sequence number of a
+// notification: a request carries only 0 (register) or 1 (deregister).
 func (options Options) SetObserve(buf []byte, observe uint32) (Options, int, error) {
 	return options.SetUint32(buf, Observe, observe)
 }

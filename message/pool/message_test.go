@@ -1379,35 +1379,43 @@ func TestMessageSetObserveUses24Bits(t *testing.T) {
 		{name: "after-wrap", observe: message.MaxObserve + 6, want: 5},
 		{name: "max-uint32", observe: ^uint32(0), want: message.MaxObserve},
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			msg := pool.NewMessage(context.Background())
-			msg.SetCode(codes.Content)
-			msg.SetObserve(tt.observe)
-			data, err := msg.MarshalWithEncoder(coder.DefaultCoder)
-			require.NoError(t, err)
+	forEachCodec(t, func(t *testing.T, c testCodec) {
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				msg := pool.NewMessage(context.Background())
+				msg.SetCode(codes.Content)
+				msg.SetType(message.NonConfirmable)
+				msg.SetMessageID(1)
+				msg.SetObserve(tt.observe)
+				data, err := msg.MarshalWithEncoder(c.encoder)
+				require.NoError(t, err)
 
-			received := pool.NewMessage(context.Background())
-			_, err = received.UnmarshalWithDecoder(coder.DefaultCoder, data)
-			require.NoError(t, err)
-			got, err := received.Observe()
-			require.NoError(t, err)
-			require.Equal(t, tt.want, got)
-		})
-	}
+				received := pool.NewMessage(context.Background())
+				_, err = received.UnmarshalWithDecoder(c.decoder, data)
+				require.NoError(t, err)
+				got, err := received.Observe()
+				require.NoError(t, err)
+				require.Equal(t, tt.want, got)
+			})
+		}
+	})
 }
 
 func TestMessageSetOptionUint32LimitsObserveTo24Bits(t *testing.T) {
 	msg := pool.NewMessage(context.Background())
 	msg.SetCode(codes.Content)
+	msg.SetType(message.NonConfirmable)
+	msg.SetMessageID(1)
 	msg.SetOptionUint32(message.Observe, message.MaxObserve+6)
-	data, err := msg.MarshalWithEncoder(coder.DefaultCoder)
-	require.NoError(t, err)
+	forEachCodec(t, func(t *testing.T, c testCodec) {
+		data, err := msg.MarshalWithEncoder(c.encoder)
+		require.NoError(t, err)
 
-	received := pool.NewMessage(context.Background())
-	_, err = received.UnmarshalWithDecoder(coder.DefaultCoder, data)
-	require.NoError(t, err)
-	got, err := received.Observe()
-	require.NoError(t, err)
-	require.Equal(t, uint32(5), got)
+		received := pool.NewMessage(context.Background())
+		_, err = received.UnmarshalWithDecoder(c.decoder, data)
+		require.NoError(t, err)
+		got, err := received.Observe()
+		require.NoError(t, err)
+		require.Equal(t, uint32(5), got)
+	})
 }
