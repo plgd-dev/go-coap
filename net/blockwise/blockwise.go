@@ -5432,10 +5432,11 @@ type receivedBlock struct {
 	continuation *observeContinuation
 	// onlyInTransfer is set for a later Block2 block with Observe on the
 	// observation token that classifyObserveBlock let through because a
-	// transfer started without Observe was there: it may only continue that
-	// transfer. Found without one, it is dropped, as it would have been
-	// had it come once the transfer had ended.
-	onlyInTransfer bool
+	// transfer started without Observe was there: it is the guard of that
+	// transfer, and the block may only continue it. Found without it, as
+	// when no transfer or a newer one is under the token, the block is
+	// dropped, as it would have been had it come once the transfer had ended.
+	onlyInTransfer *messageGuard
 }
 
 // transferKeys identify a received transfer: exchange is the cache key, matching
@@ -5756,10 +5757,11 @@ func (b *BlockWise[C]) classifyObserveBlock(r *pool.Message, block *receivedBloc
 	if !isObserveRegistration(sentRequest) {
 		return false, false
 	}
-	if cachedReceivedMessageGuardByToken(b, block.exchangeKey) != nil {
-		// The transfer may end before the block gets to it; then
-		// handleUncachedReceivedBlock drops the block, as below.
-		block.onlyInTransfer = true
+	if mg := cachedReceivedMessageGuardByToken(b, block.exchangeKey); mg != nil {
+		// The transfer may end before the block gets to it, and another
+		// may start under the token; then processReceivedBlockOfTransfer
+		// drops the block, as below.
+		block.onlyInTransfer = mg
 		return false, false
 	}
 	// A notification carries only the first block (RFC 7959 §2.6), and the
@@ -5864,6 +5866,16 @@ func (b *BlockWise[C]) processReceivedBlockOfTransfer(
 	if err != nil {
 		return err
 	}
+	if block.onlyInTransfer != nil && cachedReceivedMessageGuard != block.onlyInTransfer {
+		// The transfer it continued ended after classifyObserveBlock found
+		// it, also while the block waited for it: never fetch the rest with
+		// the observation token (RFC 7252 section 5.3.1), nor append the
+		// block to a transfer that started on the token since.
+		if b.debug != nil {
+			b.debugf("blockwise: drop Observe block num=%d on observation token=%x: its transfer ended", block.num, block.token)
+		}
+		return nil
+	}
 	if cachedReceivedMessageGuard == nil {
 		handled, handleErr := b.handleUncachedReceivedBlock(w, r, next, block, sentRequest)
 		if handled || handleErr != nil {
@@ -5884,15 +5896,6 @@ func (b *BlockWise[C]) handleUncachedReceivedBlock(
 	w *responsewriter.ResponseWriter[C], r *pool.Message, next func(*responsewriter.ResponseWriter[C], *pool.Message),
 	block receivedBlock, sentRequest *pool.Message,
 ) (bool, error) {
-	if block.onlyInTransfer {
-		// The transfer it continued ended after classifyObserveBlock found
-		// it, also while the block waited for it: never fetch the rest with
-		// the observation token (RFC 7252 section 5.3.1).
-		if b.debug != nil {
-			b.debugf("blockwise: drop Observe block num=%d on observation token=%x: its transfer ended", block.num, block.token)
-		}
-		return true, nil
-	}
 	if block.blockType == message.Block1 && block.num == 0 {
 		// Refuse a first block that is too large (RFC 7959 section 2.9.3), by
 		// its payload or its Size1, or not a full block though more follow
@@ -6362,6 +6365,9 @@ func (b *BlockWise[C]) appendReceivedBlock(w *responsewriter.ResponseWriter[C], 
 	}
 	mg.completed.Store(true)
 	b.deleteReceivedMessageIfCurrent(block.exchangeKey, mg)
+	if !b.claimCompletedContinuation(block) {
+		return nil
+	}
 	if block.blockType == message.Block1 {
 		// Options excluded from the matching key can change between blocks.
 		// The handler must see those of the request that completes the transfer.
@@ -6402,6 +6408,26 @@ func (b *BlockWise[C]) appendReceivedBlock(w *responsewriter.ResponseWriter[C], 
 	}
 	next(w, cachedReceivedMessage)
 	return nil
+}
+
+// claimCompletedContinuation claims the continuation whose transfer block, the
+// last block, completes, as any other reply that ends it does. It reports
+// false, for the reassembled representation to be dropped, when another reply
+// to the continuation, such as one without Block2 or an error, ended it while
+// the block was being appended: only the first reply is delivered, and none
+// when the first one is an error. A transfer that continues no notification
+// has nothing to claim.
+func (b *BlockWise[C]) claimCompletedContinuation(block receivedBlock) bool {
+	if block.blockType != message.Block2 || block.continuation == nil {
+		return true
+	}
+	if b.claimContinuation(receivedMessageSendingKey(block.exchangeKey, block.sendingKey), block.remoteAddr) {
+		return true
+	}
+	if b.debug != nil {
+		b.debugf("blockwise: drop reassembled notification token=%x of observation token=%x: its continuation was answered already", block.token, block.continuation.token)
+	}
+	return false
 }
 
 // keepRefusedTransfer keeps the transfer of mg, whose last block was refused
