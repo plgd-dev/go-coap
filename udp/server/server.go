@@ -1468,7 +1468,8 @@ func (c *connCloser) startLocked() bool {
 	}
 	if init := s.initializing[c.cc]; init != nil {
 		// Its OnNewConn may still run for long: free the datagrams held for
-		// the closed connection now, which finishInit would drop anyway.
+		// the closed connection now, which finishInit or drainHeld would drop
+		// anyway.
 		init.dropPendingLocked()
 	}
 	return true
@@ -1771,17 +1772,18 @@ func (s *Server) onConnLookedUp(l *coapNet.UDPConn, cc *client.Conn, created boo
 const defaultInitWaitWarning = 5 * time.Second
 
 // connInit is the init state of a connection whose OnNewConn callback has not
-// returned yet, or whose held datagrams are still being processed.
+// returned yet, or whose held datagrams are still being processed by
+// drainHeld, the only goroutine that processes them.
 type connInit struct {
 	// done is closed once OnNewConn has returned, so NewConn may return the
 	// connection; the init state stays until the held datagrams have been
 	// processed or dropped, and the read loop holds new ones meanwhile.
 	done chan struct{}
 	// pending holds, in order of arrival, the datagrams received for the
-	// connection meanwhile that finishInit has not taken yet.
+	// connection meanwhile that drainHeld has not taken yet.
 	pending []heldDatagram
 	// held counts the datagrams held for the connection: those pending and
-	// those that finishInit has taken and not yet processed or dropped. It
+	// those that drainHeld has taken and not yet processed or dropped. It
 	// is bounded by heldDatagramsLimit.
 	held int
 	// heldCON holds the message IDs, with the hashes, of the confirmable
@@ -1856,10 +1858,12 @@ func (s *Server) heldDatagramsLimit() int {
 // only then lets the connection process messages and other lookups return it:
 // no datagram of the peer is processed, and NewConn does not return the
 // connection, before OnNewConn has returned. Datagrams that the read loop
-// received meanwhile are processed here, in order, once OnNewConn returns;
-// they are dropped if the connection was closed. If OnNewConn panics, which
-// leaves the connection set up only partly, the connection is closed and its
-// held datagrams are dropped before the panic goes on.
+// received meanwhile are processed once OnNewConn returns, in order, by a
+// goroutine of their own (see finishInit), so NewConn returns without waiting
+// for them; they are dropped if the connection was closed. If OnNewConn
+// panics, which leaves the connection set up only partly, the connection is
+// closed and its held datagrams are dropped before the panic goes on in this
+// goroutine.
 func (s *Server) initConn(l *coapNet.UDPConn, cc *client.Conn) {
 	returned := false
 	defer func() {
@@ -1874,35 +1878,60 @@ func (s *Server) initConn(l *coapNet.UDPConn, cc *client.Conn) {
 	returned = true
 }
 
-// finishInit lets NewConn return cc, as OnNewConn has returned, then
-// processes the datagrams held for cc and drops its init state. While any are
-// held the read loop keeps holding new ones, so this goroutine is the only one
-// that processes datagrams of cc (see Conn.ProcessNonBlocking) until the init
-// state is dropped.
+// finishInit lets NewConn return cc, as OnNewConn has returned. If datagrams
+// are held for cc, it starts a goroutine that processes them (see drainHeld)
+// and returns at once; otherwise, also when cc is closed, which drops them, it
+// drops the init state of cc itself.
 //
-// NewConn may return cc before the held datagrams are processed, as processing
-// one can run callbacks, such as a RequestMonitor or Errors, in this goroutine,
-// which may call NewConn for the peer.
+// The held datagrams are not processed in the goroutine that ran OnNewConn,
+// which may be a NewConn call: processing one runs callbacks, such as a
+// RequestMonitor or Errors, that may wait for what the caller of NewConn does
+// once it returns, or may call NewConn for the peer.
 //
 // Only a connection that NewConn created can have held datagrams: the read
 // loop runs OnNewConn of a connection a datagram created itself, so it holds
-// nothing meanwhile. Errors are therefore handled as for a datagram that did
-// not create the connection.
+// nothing meanwhile.
 func (s *Server) finishInit(l *coapNet.UDPConn, cc *client.Conn) {
 	s.connsMutex.Lock()
+	defer s.connsMutex.Unlock()
 	init := s.initializing[cc]
-	s.connsMutex.Unlock()
 	if init == nil {
 		return
 	}
 	close(init.done)
+	if cc.Context().Err() != nil {
+		init.dropPendingLocked()
+	}
+	if len(init.pending) == 0 {
+		// The read loop holds a datagram for cc only under connsMutex while
+		// the init state is there, so none can arrive after it is dropped.
+		s.dropInitLocked(cc)
+		return
+	}
+	go s.drainHeld(l, cc, init)
+}
+
+// dropInitLocked drops the init state of cc, so the read loop processes its
+// datagrams again. Caller holds connsMutex.
+func (s *Server) dropInitLocked(cc *client.Conn) {
+	delete(s.initializing, cc)
+	s.initializingCount.Add(-1)
+}
+
+// drainHeld processes the datagrams held for cc, in order, and then drops its
+// init state. It is the only goroutine that processes datagrams of cc (see
+// Conn.ProcessNonBlocking) until then: while the init state is there the read
+// loop keeps holding new datagrams, which drainHeld processes after the
+// earlier ones. Once cc is closed, or the server stops, which closes cc, it
+// drops the rest and returns. Errors are handled as for a datagram that did
+// not create the connection.
+func (s *Server) drainHeld(l *coapNet.UDPConn, cc *client.Conn, init *connInit) {
 	for {
 		s.connsMutex.Lock()
 		pending := init.pending
 		init.pending = nil
 		if len(pending) == 0 {
-			delete(s.initializing, cc)
-			s.initializingCount.Add(-1)
+			s.dropInitLocked(cc)
 			s.connsMutex.Unlock()
 			return
 		}
@@ -1911,17 +1940,17 @@ func (s *Server) finishInit(l *coapNet.UDPConn, cc *client.Conn) {
 	}
 }
 
-// processHeld processes the datagrams that finishInit took from the init state
+// processHeld processes the datagrams that drainHeld took from the init state
 // of cc, in order, and frees their places among the held datagrams one by one;
-// once cc is closed it drops the rest, as the read loop replaces a closed
-// connection.
+// once cc is closed, or the server stops, it drops the rest, as the read loop
+// replaces a closed connection.
 func (s *Server) processHeld(l *coapNet.UDPConn, cc *client.Conn, init *connInit, pending []heldDatagram) {
 	for i, d := range pending {
 		pending[i] = heldDatagram{}
-		if cc.Context().Err() != nil {
+		if cc.Context().Err() != nil || s.ctx.Err() != nil {
 			s.connsMutex.Lock()
 			init.held -= len(pending) - i
-			clear(init.heldCON)
+			init.dropPendingLocked()
 			s.connsMutex.Unlock()
 			return
 		}
@@ -2070,9 +2099,11 @@ func (s *Server) closeInactivePeerConns(endpoint string) {
 // if another goroutine is creating the connection of the peer, NewConn waits
 // for it, until that OnNewConn returns, the connection is closed or the
 // server stops (see OnNewConnFunc, which says when that wait cannot end, such as a call
-// for the peer from its own OnNewConn). NewConn returns an open connection: if
-// the connection is closed before it would be returned, for example by its
-// OnNewConn or by an error processing a datagram held for it, NewConn creates
+// for the peer from its own OnNewConn). NewConn does not wait for the
+// datagrams of the peer held while OnNewConn ran: another goroutine processes
+// them after NewConn may have returned, so processing one can still close the
+// connection. NewConn returns an open connection: if the connection is closed
+// before it would be returned, for example by its OnNewConn, NewConn creates
 // a new one once, which runs OnNewConn again, and otherwise returns an error.
 //
 // Optional laddr may be used to pin a concrete local address when the listener is bound to a wildcard address.

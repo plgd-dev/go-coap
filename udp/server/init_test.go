@@ -496,7 +496,60 @@ func TestNewConnFromCallbackOfHeldDatagram(t *testing.T) {
 	require.Same(t, cc, receiveWithin(t, newConnDone, "NewConn"))
 	require.Equal(t, "/held", receiveWithin(t, handled, "the held request"))
 	require.Equal(t, codes.Content, readReply(t, peer).Code())
-	require.Zero(t, initializingLen(s))
+	// The held datagrams are processed by a goroutine of their own, which
+	// drops the init state once they are.
+	require.Eventually(t, func() bool { return initializingLen(s) == 0 }, 5*time.Second, time.Millisecond)
+}
+
+// NewConn returns once OnNewConn returns, before the datagrams held meanwhile
+// are processed, so a RequestMonitor of a held request may wait for what the
+// caller does after NewConn returns. Datagrams the peer sends while the held
+// ones are processed are held too, and handled after them.
+func TestNewConnDoesNotWaitForHeldDatagrams(t *testing.T) {
+	peer, peerAddr := newInitTestPeer(t)
+	var block atomic.Pointer[net.UDPAddr]
+	block.Store(peerAddr)
+	started := make(chan *client.Conn, 1)
+	release := make(chan struct{})
+	ready := make(chan struct{})
+	monitoring := make(chan struct{})
+	s, laddr, handled := newInitTestServerWith(t, func(s *Server) {
+		s.cfg.OnNewConn = blockingOnNewConn(&block, started, release)
+		s.cfg.RequestMonitor = func(_ *client.Conn, req *pool.Message) (bool, error) {
+			if path, _ := req.Path(); path == "/held" {
+				close(monitoring)
+				<-ready
+			}
+			return false, nil
+		}
+	})
+	// Registered after the server, so it runs before the server is stopped.
+	publish := sync.OnceFunc(func() { close(ready) })
+	t.Cleanup(publish)
+	unblock := releaseOnCleanup(t, release)
+
+	newConnDone := startNewConn(t, s, peerAddr)
+	cc := receiveWithin(t, started, "OnNewConn")
+	_, err := peer.WriteToUDP(initTestRequest(t, 1, "/held"), laddr)
+	require.NoError(t, err)
+	requireHeld(t, s, cc, 1)
+
+	unblock()
+	// NewConn returns while the request monitor of the held request waits
+	// for what is published only after NewConn returns.
+	require.Same(t, cc, receiveWithin(t, newConnDone, "NewConn"))
+	receiveWithin(t, monitoring, "the request monitor of the held request")
+
+	// A request sent meanwhile is held, not processed by the read loop.
+	_, err = peer.WriteToUDP(initTestRequest(t, 2, "/later"), laddr)
+	require.NoError(t, err)
+	requireHeld(t, s, cc, 1)
+	requireNotReceived(t, handled, "request handled before the held one")
+
+	publish()
+	require.Equal(t, "/held", receiveWithin(t, handled, "the held request"))
+	require.Equal(t, "/later", receiveWithin(t, handled, "the later request"))
+	require.Eventually(t, func() bool { return initializingLen(s) == 0 }, 5*time.Second, time.Millisecond)
 }
 
 // A datagram that has the message ID of a held confirmable one but other
@@ -689,7 +742,7 @@ func newInitializingConn(t *testing.T, queueSize int) (*Server, *coapNet.UDPConn
 	return s, listener, cc
 }
 
-// takePending takes the pending datagrams of cc as finishInit does.
+// takePending takes the pending datagrams of cc as drainHeld does.
 func takePending(s *Server, cc *client.Conn) (*connInit, []heldDatagram) {
 	s.connsMutex.Lock()
 	defer s.connsMutex.Unlock()
@@ -706,7 +759,7 @@ func heldCONCount(s *Server, cc *client.Conn) int {
 	return len(s.initializing[cc].heldCON)
 }
 
-// The held datagrams are bounded also while finishInit processes the ones it
+// The held datagrams are bounded also while drainHeld processes the ones it
 // has taken; a retransmission of a held confirmable datagram, that is one with
 // its message ID, is not held again, and a closed connection holds nothing and
 // frees what it held.
@@ -728,7 +781,7 @@ func TestHoldForInitAccounting(t *testing.T) {
 	require.Equal(t, 2, held)
 	require.Equal(t, 1, heldCONCount(s, cc), "a datagram dropped for the limit is not recorded as held")
 
-	// finishInit takes the pending datagrams: they still count.
+	// drainHeld takes the pending datagrams: they still count.
 	init, taken := takePending(s, cc)
 	require.True(t, s.holdForInit(cc, nil, initTestRequest(t, 4, "/full")))
 	pending, held, _ = heldCounts(s, cc)
@@ -755,7 +808,7 @@ func TestHoldForInitAccounting(t *testing.T) {
 	require.False(t, s.holdForInit(cc, nil, con), "an initialized connection holds a datagram")
 }
 
-// A retransmission of a confirmable datagram that finishInit has taken, but
+// A retransmission of a confirmable datagram that drainHeld has taken, but
 // not processed yet, is not held again; once the original is processed, the
 // connection detects duplicates itself, so the message ID is held again.
 func TestHoldForInitDropsRetransmissionOfTakenDatagram(t *testing.T) {

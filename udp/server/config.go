@@ -45,10 +45,14 @@ type ErrorFunc = func(error)
 //
 // When called from Server.NewConn, the read loop keeps serving other peers
 // and holds the datagrams of this peer received meanwhile, as many as the
-// received message queue takes (at least one); they are processed in order
-// once the callback returns, or dropped if the connection was closed. A
-// callback that processing one runs, such as a RequestMonitor, may call
-// Server.NewConn for this peer, which returns the connection. The
+// received message queue takes (at least one); once the callback returns,
+// they are processed in order by a goroutine of their own, or dropped if the
+// connection was closed or the server stops. Server.NewConn returns as soon as
+// the callback has returned, without waiting for them, so a callback that
+// processing one runs, such as a RequestMonitor, may wait for what the caller
+// does once Server.NewConn returns, and may call Server.NewConn for this
+// peer, which returns the connection. Datagrams the peer sends meanwhile are
+// held too and processed after the earlier ones. The
 // callback must not wait for messages from this peer, such as the response to
 // a request, nor call Server.NewConn for this peer, which would wait for the
 // callback itself until the connection is closed or the server stops.
