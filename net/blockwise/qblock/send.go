@@ -47,6 +47,11 @@ type q2SendTransfer struct {
 	// unretained single-block response. Only a request with the token of the
 	// transfer still reaches it; the go-coap client recovers with new tokens.
 	superseded bool
+	// bodylessRequest marks a transfer created for a body-method request
+	// without a payload. Its identity then covers the whole request, so a
+	// newer transfer of the same identity only holds a newer representation
+	// and supersedes it (supersedeOlderBodylessQ2Responses).
+	bodylessRequest bool
 	// replaced marks a transfer replaced by a newer response or notification
 	// for the same key, as opposed to one that expired or whose observation
 	// was canceled.
@@ -104,6 +109,7 @@ type q2ResponseLoadContext struct {
 	identity string
 	szx      SZX
 	num      int64
+	bodyless bool
 }
 
 func q2TransferKey(r *pool.Message, remoteAddr net.Addr) string {
@@ -140,6 +146,7 @@ func (b *Engine[C]) handleQBlock2(
 	}
 	response, single, err := b.loadQ2Response(w, request, q2ResponseLoadContext{
 		remote: remoteAddr, key: key, identity: identity, szx: szx, num: num,
+		bodyless: isQ2BodylessRequest(request),
 	}, next)
 	if err != nil {
 		return err
@@ -322,7 +329,9 @@ func (b *Engine[C]) q2ResponseKey(r *pool.Message, remoteAddr net.Addr, num int6
 // by its own handler invocation rather than by a cached transfer: either a
 // request for the entire body (RFC 9177 Section 4.4, NUM=0 with M set) that is
 // not bound to an earlier body by a Request-Tag, or a request whose own
-// payload may change the response.
+// payload may change the response. A bodyless NUM=0 request without M asks
+// only for block 0, like a request for a missing block, so it may still be
+// answered from a cached transfer.
 func isQ2NewRequest(r *pool.Message, num int64, more bool) bool {
 	if !qBodyMethod(r.Code()) || num != 0 {
 		return false
@@ -396,10 +405,12 @@ func (b *Engine[C]) loadQ2Response(w *responsewriter.ResponseWriter[C], request 
 	if err != nil || single {
 		return response, single, err
 	}
-	if cacheErr := b.cacheQBlock2ResponseForRequest(request.Context(), ctx.key, ctx.identity,
-		w.Message(), request.Type(), request.MessageID()); cacheErr != nil {
+	transfer, cacheErr := b.cacheQBlock2ResponseForRequest(request.Context(), ctx.key, ctx.identity,
+		w.Message(), request.Type(), request.MessageID())
+	if cacheErr != nil {
 		return nil, false, cacheErr
 	}
+	b.supersedeOlderBodylessQ2Responses(ctx, transfer)
 	if observe, observeErr := request.Observe(); observeErr == nil && observe == 0 && w.Message().HasOption(message.Observe) {
 		if registerErr := b.registerQObservation(request, ctx.remote, ctx.szx); registerErr != nil {
 			return nil, false, registerErr
@@ -407,6 +418,40 @@ func (b *Engine[C]) loadQ2Response(w *responsewriter.ResponseWriter[C], request 
 	}
 	response, err = b.buildQBlock2Response(request.Context(), ctx.key, request.Token(), ctx.szx, ctx.num)
 	return response, false, err
+}
+
+// isQ2BodylessRequest reports whether r is a body-method request without a
+// payload, whose transfer identity therefore covers the whole request.
+func isQ2BodylessRequest(r *pool.Message) bool {
+	if !qBodyMethod(r.Code()) {
+		return false
+	}
+	size, err := r.BodySize()
+	return err == nil && size == 0
+}
+
+// supersedeOlderBodylessQ2Responses marks transfer, just retained for a
+// bodyless body-method request, as such, and supersedes the older transfers
+// retained for the same bodyless request under other tokens: they hold older
+// representations of the same response, so a request for missing blocks
+// without the token of a transfer (RFC 9177 Section 4.4) gets the newest one
+// instead of failing as ambiguous. Transfers of requests with a payload stay
+// as they are, since the identity does not cover their payloads.
+func (b *Engine[C]) supersedeOlderBodylessQ2Responses(ctx q2ResponseLoadContext, transfer *q2SendTransfer) {
+	if !ctx.bodyless {
+		return
+	}
+	b.q2SendMu.Lock()
+	defer b.q2SendMu.Unlock()
+	if b.q2Senders[ctx.key] != transfer {
+		return
+	}
+	transfer.bodylessRequest = true
+	for key, older := range b.q2Senders {
+		if key != ctx.key && older.bodylessRequest && older.identity == transfer.identity {
+			older.superseded = true
+		}
+	}
 }
 
 // supersedeQ2Responses keeps the retained transfers of identity from answering
@@ -832,9 +877,8 @@ func (b *Engine[C]) cacheQBlock2Response(ctx context.Context, key, identity stri
 
 func (b *Engine[C]) cacheQBlock2ResponseForRequest(ctx context.Context, key, identity string, response *pool.Message,
 	mode message.Type, requestMessageID int32,
-) error {
-	_, err := b.cacheQBlock2Notification(ctx, key, identity, response, mode, nil, &requestMessageID)
-	return err
+) (*q2SendTransfer, error) {
+	return b.cacheQBlock2Notification(ctx, key, identity, response, mode, nil, &requestMessageID)
 }
 
 func (b *Engine[C]) cacheQBlock2Notification(ctx context.Context, key, identity string, response *pool.Message,

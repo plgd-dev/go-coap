@@ -725,7 +725,7 @@ func TestQBlock2ChangedTokenRecoveryRejectsAmbiguousTransfers(t *testing.T) {
 }
 
 func TestQBlock2FirstBlockBodyRequestDoesNotReuseCachedResponse(t *testing.T) {
-	for _, code := range []codes.Code{codes.POST, codes.FETCH} {
+	for _, code := range []codes.Code{codes.POST, codes.PUT, codes.FETCH, codes.PATCH, codes.IPATCH} {
 		t.Run(code.String(), func(t *testing.T) {
 			cc := &qTestTransport{testClient: newTestClient(), jobs: make(map[string]qBlockTestJob)}
 			b := New(cc, func(error) {})
@@ -766,13 +766,155 @@ func TestQBlock2FirstBlockBodyRequestDoesNotReuseCachedResponse(t *testing.T) {
 
 			// A bodyless request for the entire body under a new token that
 			// carries the Request-Tag of a cached response asks again for that
-			// body, as the go-coap client does when it recovers a lost
-			// response, and is answered from the cache.
+			// body and is answered from the cache. The go-coap client recovers
+			// a lost POST response this way; it repeats the payload of a FETCH,
+			// which then invokes the handler again.
 			require.Equal(t, bytes.Repeat([]byte("3"), 16), send("gamma-token", "C", "tag"))
 			require.Equal(t, bytes.Repeat([]byte("3"), 16), send("delta-token", "", "tag"))
 			require.Equal(t, 3, calls, "a Request-Tag bound recovery must not invoke the handler")
 		})
 	}
+}
+
+func TestQBlock2FreshBodylessRequestSupersedesOlderBodylessTransfer(t *testing.T) {
+	cc := &qTestTransport{testClient: newTestClient(), jobs: make(map[string]qBlockTestJob)}
+	b := New(cc, func(error) {})
+	defer b.CloseQBlockTransfers()
+	calls := 0
+	handler := func(w *responsewriter.ResponseWriter[*qTestTransport], _ *pool.Message) {
+		calls++
+		fill := []byte{byte('0' + calls)}
+		require.NoError(t, w.SetResponse(codes.Changed, message.AppOctets, bytes.NewReader(bytes.Repeat(fill, 32))))
+	}
+	send := func(token, payload string, num int64, more bool) ([]byte, error) {
+		req := qTestRequest(t, token, struct {
+			num  int64
+			more bool
+		}{num, more})
+		req.SetCode(codes.POST)
+		if payload != "" {
+			req.SetBody(bytes.NewReader([]byte(payload)))
+		}
+		w := responsewriter.New(cc.AcquireMessage(req.Context()), cc)
+		err := b.handleQBlock2(w, req, SZX16, nil, handler)
+		cc.ReleaseMessage(req)
+		defer cc.ReleaseMessage(w.Message())
+		if err != nil {
+			return nil, err
+		}
+		return io.ReadAll(w.Message().Body())
+	}
+
+	body, err := send(q2TestTokenAlpha, "", 0, true)
+	require.NoError(t, err)
+	require.Equal(t, bytes.Repeat([]byte("1"), 16), body)
+	body, err = send(q2TestTokenBeta, "", 0, true)
+	require.NoError(t, err)
+	require.Equal(t, bytes.Repeat([]byte("2"), 16), body)
+	// Both bodyless requests are the same request, so the first transfer only
+	// holds an older representation: a request for a missing block under a
+	// new token, without a Request-Tag (RFC 9177 Section 4.4), gets the
+	// newest one instead of failing as ambiguous.
+	body, err = send("gamma-token", "", 1, false)
+	require.NoError(t, err)
+	require.Equal(t, bytes.Repeat([]byte("2"), 16), body)
+	// A bodyless NUM=0 request without M asks only for block 0, so it is a
+	// request for a missing block as well.
+	body, err = send("delta-token", "", 0, false)
+	require.NoError(t, err)
+	require.Equal(t, bytes.Repeat([]byte("2"), 16), body)
+	require.Equal(t, 2, calls, "a request for a missing block must not invoke the handler")
+	// The older transfer still answers a request under its own token.
+	body, err = send(q2TestTokenAlpha, "", 1, false)
+	require.NoError(t, err)
+	require.Equal(t, bytes.Repeat([]byte("1"), 16), body)
+
+	// The identity does not cover payloads, so a bodyless request leaves the
+	// transfer of a request with a payload alone, and recovery without a
+	// token or Request-Tag that selects one of them stays ambiguous.
+	body, err = send("epsilon-token", "P", 0, true)
+	require.NoError(t, err)
+	require.Equal(t, bytes.Repeat([]byte("3"), 16), body)
+	body, err = send("zeta-token", "", 0, true)
+	require.NoError(t, err)
+	require.Equal(t, bytes.Repeat([]byte("4"), 16), body)
+	_, err = send("eta-token", "", 1, false)
+	require.ErrorIs(t, err, ErrInvalidOptionBlock2)
+	require.Equal(t, 4, calls)
+}
+
+func TestQBlock1UploadWithoutQBlock2AnswersMultiBlockResponseOnce(t *testing.T) {
+	cc := &qTestTransport{testClient: newTestClient(), jobs: make(map[string]qBlockTestJob)}
+	b := New(cc, func(error) {})
+	defer b.CloseQBlockTransfers()
+	request := pool.NewMessage(context.Background())
+	request.SetCode(codes.POST)
+	request.SetType(message.NonConfirmable)
+	request.SetToken([]byte(q2TestTokenAlpha))
+	require.NoError(t, request.SetPath("/q"))
+	require.NoError(t, request.SetRequestTag([]byte("tag")))
+	qBlock1, err := EncodeQBlockOption(SZX16, 0, false)
+	require.NoError(t, err)
+	request.SetOptionUint32(message.QBlock1, qBlock1)
+	payload := []byte("upload")
+	request.SetOptionUint32(message.Size1, uint32(len(payload)))
+	request.SetBody(bytes.NewReader(payload))
+
+	writer := responsewriter.New(cc.AcquireMessage(request.Context()), cc)
+	defer cc.ReleaseMessage(writer.Message())
+	calls := 0
+	err = b.handleQBlock1(writer, request, SZX16, nil,
+		func(w *responsewriter.ResponseWriter[*qTestTransport], _ *pool.Message) {
+			calls++
+			require.NoError(t, w.SetResponse(codes.Changed, message.AppOctets, bytes.NewReader(bytes.Repeat([]byte("R"), 48))))
+		})
+	require.NoError(t, err)
+	// The Q-Block2 request derived from the upload has no payload and asks for
+	// the entire body, but its Request-Tag binds it to the response just
+	// cached, so the handler is not invoked again for it.
+	require.Equal(t, 1, calls)
+	body, err := io.ReadAll(writer.Message().Body())
+	require.NoError(t, err)
+	require.Equal(t, bytes.Repeat([]byte("R"), 16), body)
+}
+
+func TestQBlock2BodylessDeregistrationInvokesHandler(t *testing.T) {
+	cc := &qTestTransport{testClient: newTestClient(), jobs: make(map[string]qBlockTestJob)}
+	b := New(cc, func(error) {})
+	defer b.CloseQBlockTransfers()
+	request := qTestRequest(t, q2TestTokenAlpha, struct {
+		num  int64
+		more bool
+	}{0, true})
+	request.SetCode(codes.FETCH)
+	request.SetType(message.Confirmable)
+	request.SetMessageID(1)
+	response := cc.AcquireMessage(request.Context())
+	response.SetCode(codes.Content)
+	response.SetBody(bytes.NewReader(bytes.Repeat([]byte("O"), 32)))
+	_, err := b.cacheQBlock2ResponseForRequest(request.Context(), q2TransferKey(request, nil),
+		qTransferKey(request, nil, nil, true), response, message.Confirmable, 1)
+	require.NoError(t, err)
+	cc.ReleaseMessage(response)
+
+	// A deregistration under the token of the cached transfer (RFC 7641
+	// Section 3.6) is a new request for the entire body, so the handler
+	// processes it instead of the cached response answering it.
+	request.SetMessageID(2)
+	request.SetObserve(1)
+	calls := 0
+	w := responsewriter.New(cc.AcquireMessage(request.Context()), cc)
+	defer cc.ReleaseMessage(w.Message())
+	require.NoError(t, b.handleQBlock2(w, request, SZX16, nil,
+		func(w *responsewriter.ResponseWriter[*qTestTransport], _ *pool.Message) {
+			calls++
+			require.NoError(t, w.SetResponse(codes.Content, message.AppOctets, bytes.NewReader(bytes.Repeat([]byte("N"), 32))))
+		}))
+	cc.ReleaseMessage(request)
+	require.Equal(t, 1, calls)
+	body, err := io.ReadAll(w.Message().Body())
+	require.NoError(t, err)
+	require.Equal(t, bytes.Repeat([]byte("N"), 16), body)
 }
 
 func TestQBlock2ConcurrentNewRequestsKeepSeparateSenders(t *testing.T) {

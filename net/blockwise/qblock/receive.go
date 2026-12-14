@@ -605,6 +605,11 @@ func (b *Engine[C]) prepareQBlock2Response(
 		qTransferKey(q2Request, remoteAddr, nil, true), w.Message(), r.Type()); err != nil {
 		return err
 	}
+	// q2Request has no payload and, when the upload had no Q-Block2 option,
+	// asks for the entire body (ensureQBlock2Capability). It still keeps the
+	// Request-Tag that every Q-Block1 request carries (validateQBlock1, RFC
+	// 9177 Section 4.3), so isQ2NewRequest does not take it for a new request
+	// and handleQBlock2 answers it from the response just cached.
 	return b.handleQBlock2(w, q2Request, maxSZX, remoteAddr, next)
 }
 
