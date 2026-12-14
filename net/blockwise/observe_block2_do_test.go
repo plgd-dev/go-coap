@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"testing"
 	"time"
@@ -336,5 +337,77 @@ func TestObserveBlock2ContinuationOfDoReturnedBeforeDispatch(t *testing.T) {
 			_, ok = handlers.Load(string(token))
 			require.True(t, ok, "the later Do keeps its handler")
 		})
+	}
+}
+
+// When the continuation for the first block of a notification cannot be
+// stored because the sending cache is full, only the Do that sent the request
+// the block answers learns of it, and only while it waits. That Do may return
+// after its request was looked up, and a later Do may take its token: the
+// later Do, whose entry is under the key now, is not failed.
+func TestObserveBlock2SendingCacheFullFailsOnlyTheDoOfTheRequest(t *testing.T) {
+	for _, earlierReturned := range []bool{false, true} {
+		t.Run(fmt.Sprintf("earlierReturned=%t", earlierReturned), func(t *testing.T) {
+			testObserveBlock2SendingCacheFullFailsOnlyTheDoOfTheRequest(t, earlierReturned)
+		})
+	}
+}
+
+func testObserveBlock2SendingCacheFullFailsOnlyTheDoOfTheRequest(t *testing.T, earlierReturned bool) {
+	bw := newLimitedSendingBlockWise(t, 1)
+	fillSendingMessagesCache(t, bw, testKey(1))
+	token := message.Token("reused-token")
+	key := testKey(2)
+	newRequest := func(failure *responseFailure) *pool.Message {
+		r := bw.cc.AcquireMessage(withResponseFailure(context.Background(), failure))
+		r.SetCode(codes.GET)
+		r.SetToken(token)
+		require.NoError(t, r.SetPath("/resource"))
+		return r
+	}
+
+	earlier := newResponseFailure()
+	sentRequest := newRequest(earlier)
+	defer bw.cc.ReleaseMessage(sentRequest)
+	if earlierReturned {
+		earlier.finish()
+	}
+	// The later Do stores its entry under the key, as Do does.
+	later := newResponseFailure()
+	laterRequest := newRequest(later)
+	defer bw.cc.ReleaseMessage(laterRequest)
+	sending := newSendingMessage(laterRequest)
+	sending.trackedRequest = true
+	sending.fail = later.fail
+	sending.local = true
+	_, loaded, err := bw.storeSendingTransfer(key, sending, time.Now().Add(time.Minute), sendingMatch{local: true})
+	require.NoError(t, err)
+	require.False(t, loaded)
+
+	first := blockOf(t, bytes.Repeat([]byte("0123456789abcdef"), 2), token, 0)
+	first.SetObserve(2)
+	block := receivedBlock{
+		exchangeKey: key, sendingKey: key, token: token,
+		blockType: message.Block2, sizeType: message.Size2,
+		szx: SZX16, reqSzx: SZX16, maxSzx: SZX16, more: true,
+	}
+	validUntil := time.Now().Add(time.Minute)
+	started, err := bw.startNotificationContinuation(first, &block, sentRequest, &validUntil)
+	require.NoError(t, err)
+	require.False(t, started)
+
+	select {
+	case <-later.failed:
+		require.Failf(t, "the later Do failed for a block that answers the earlier Do", "err=%v", later.err)
+	default:
+	}
+	if earlierReturned {
+		return
+	}
+	select {
+	case <-earlier.failed:
+		require.ErrorIs(t, earlier.err, ErrSendingMessagesCacheFull)
+	default:
+		require.Fail(t, "the earlier Do, still waiting, did not learn that the notification was dropped")
 	}
 }

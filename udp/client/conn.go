@@ -2084,7 +2084,9 @@ func (cc *Conn) handleTokenlessResponse(rw *responsewriter.ResponseWriter[*Conn]
 	if len(rm.Token()) != 0 {
 		return false
 	}
-	h, ok := cc.tokenlessHandler.Load(true)
+	// The rest of the response to a tokenless Do that returned is not
+	// delivered to a later tokenless Do.
+	h, ok := cc.tokenlessHandler.LoadForResponse(rm, true)
 	if !ok {
 		return false
 	}

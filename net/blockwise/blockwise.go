@@ -5913,8 +5913,12 @@ func (b *BlockWise[C]) startNotificationContinuation(r *pool.Message, block *rec
 		// so a confirmable one is acknowledged, not reset, which would
 		// cancel the observation (RFC 7641 section 3.6): the next
 		// notification brings the representation again. A Do waiting for
-		// this response returns err, as the rest of it is not fetched.
-		b.failTrackedRequest(block.exchangeKey, err)
+		// this response returns err, as the rest of it is not fetched: the
+		// Do that sent sentRequest, not one that took its token since it
+		// returned, and only while it waits (see responseFailure.fail).
+		if fail := responseFailureCallback(sentRequest.Context()); fail != nil {
+			fail(err)
+		}
 		if b.debug != nil {
 			b.debugf("blockwise: drop notification token=%x: %v", block.token, err)
 		}

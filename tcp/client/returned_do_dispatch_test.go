@@ -30,11 +30,20 @@ func (d *waitingDo) Returned() bool { return d.returned.Load() }
 // by its token, the Do returns and a later Do registers a handler for the same
 // token. The rest is bound to the earlier Do: the later Do neither receives it
 // nor loses its handler.
+// The same holds for a tokenless Do, whose handler is the tokenless one.
 func TestRestOfReturnedDoNotDeliveredToLaterDo(t *testing.T) {
+	t.Run("token", func(t *testing.T) {
+		testRestOfReturnedDoNotDeliveredToLaterDo(t, message.Token("reused-token"))
+	})
+	t.Run("tokenless", func(t *testing.T) {
+		testRestOfReturnedDoNotDeliveredToLaterDo(t, nil)
+	})
+}
+
+func testRestOfReturnedDoNotDeliveredToLaterDo(t *testing.T, token message.Token) {
 	cfg := DefaultConfig
 	cc := NewConnWithOpts(coapNet.NewConn(&tcpClientWriteRecorder{}), &cfg)
 	defer func() { require.NoError(t, cc.Close()) }()
-	token := message.Token("reused-token")
 	dispatch := func(r *pool.Message) {
 		cc.handleResponse(responsewriter.New(cc.AcquireMessage(context.Background()), cc), r, true)
 	}
