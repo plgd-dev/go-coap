@@ -1084,10 +1084,16 @@ func (cc *Conn) processReceivedMessageWithHandler(req *pool.Message, handler Han
 // handler set is written. Handling a received response, only a request (the
 // next block of a block-wise transfer) or a signal is. Handling a request, a
 // message with a request code is not a response (RFC 7252 §5.2), so, as over
-// UDP, it is reported and not sent.
+// UDP, it is reported and not sent. Nor is a message with code 0.00: over TCP
+// there is no acknowledgement for it to be (RFC 8323 §2), and the peer ignores
+// it (RFC 8323 §3.4), so a response the No-Response option suppressed sends
+// nothing even if the handler modified the message afterwards.
 func (cc *Conn) shouldWriteHandlerMessage(reqIsRequest bool, code codes.Code) bool {
 	if !reqIsRequest {
 		return codes.IsRequestClassCode(code) || isTCPSignalCode(code)
+	}
+	if code == codes.Empty {
+		return false
 	}
 	if codes.IsRequestClassCode(code) {
 		cc.Session().errors(fmt.Errorf("cannot reply to %v with %v: a response needs a response code", cc.RemoteAddr(), code))

@@ -108,7 +108,12 @@ func New[C Client](response *pool.Message, cc C, requestOptions ...message.Optio
 // it times out. Leaving the response unset sends a clean Empty Acknowledgement
 // in every version. See the UDP guide.
 //
-// If the No-Response option suppresses the code, no response is sent and an earlier response is discarded.
+// If the No-Response option suppresses the code, no response is sent and an
+// earlier response is discarded. Over UDP and DTLS, a Confirmable request is
+// then answered with an Empty Acknowledgement.
+//
+// A nil d sends no payload: it also drops a body set earlier through Message(),
+// which would otherwise be sent without a Content-Format.
 func (r *ResponseWriter[C]) SetResponse(code codes.Code, contentFormat message.MediaType, d io.ReadSeeker, opts ...message.Option) error {
 	if r.noResponseValue != nil {
 		err := noresponse.IsNoResponseCode(code, *r.noResponseValue)
