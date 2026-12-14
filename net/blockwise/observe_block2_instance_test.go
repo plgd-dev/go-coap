@@ -208,7 +208,9 @@ func (c *observationInstanceClient) receive(resp *pool.Message) *pool.Message {
 			c.beforeDelivery = nil
 			hook()
 		}
-		c.handler.HandleNotification(r)
+		// As the connection does, a message no observation takes is passed
+		// on, and counted in unmatched.
+		c.handler.HandleNotificationOrNext(responsewriter.New(c.bw.cc.AcquireMessage(context.Background()), c.conn), r)
 	})
 	req := w.Message()
 	if req.Code() != codes.GET {
@@ -353,4 +355,13 @@ func TestObserveBlock2NotificationDuringDeregistrationStartsNoContinuation(t *te
 			require.Zero(t, c.bw.receivingMessagesCache.Length())
 		})
 	}
+}
+
+// A message that no observation takes is passed on: the checks that nothing
+// was passed on above would otherwise hold whatever is dispatched.
+func TestObserveBlock2InstanceClientPassesOnUnmatchedMessages(t *testing.T) {
+	c := newObservationInstanceClient(t)
+	c.observe(1)
+	require.Nil(t, c.receive(continuationReply(message.Token{0x99}, codes.Content, []byte("other"))))
+	require.Equal(t, 1, c.unmatched)
 }
