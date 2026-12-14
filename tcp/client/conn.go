@@ -307,6 +307,10 @@ func (cc *Conn) doInternal(req *pool.Message) (_ *pool.Message, err error) {
 	}
 	req.SetContext(context.WithValue(requestContext, tcpOSCORERequestConsumerKey{}, true))
 	defer func() {
+		// The rest of the response that a block-wise continuation fetches
+		// is not delivered by the token once the handler is removed (see
+		// blockwise.EndResponseWait).
+		blockwise.EndResponseWait(req.Context())
 		err = removeHandler(err)
 		if !hasTCPOSCOREBlockwiseConsumer(req) {
 			cc.releaseTCPOSCOREResponseRequirement(req)

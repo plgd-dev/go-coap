@@ -2,13 +2,16 @@ package client
 
 import (
 	"context"
+	"errors"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/plgd-dev/go-coap/v3/internal/observationinstance"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
+	"github.com/plgd-dev/go-coap/v3/net/blockwise"
 	netclient "github.com/plgd-dev/go-coap/v3/net/client"
 	"github.com/plgd-dev/go-coap/v3/net/responsewriter"
 	"github.com/stretchr/testify/require"
@@ -72,4 +75,57 @@ func TestRestOfReturnedDoNotDeliveredToLaterDo(t *testing.T) {
 	default:
 		require.Fail(t, "the later Do lost its handler")
 	}
+}
+
+// A Do whose request timed out stops waiting for its response before it
+// removes its handler for the token, not only once it returns. The entry that
+// reserves the token for the Do expired with its request, so it does not keep
+// a later Do with the token from registering a handler before the earlier Do
+// returns; the rest of the response to the earlier Do that a continuation
+// fetches is then already bound to a Do that returned, and is not delivered
+// to that later handler (see observationinstance.ReturnedDo).
+func TestDoEndsResponseWaitBeforeHandlerRemoved(t *testing.T) {
+	cfg := DefaultConfig
+	session := newRecordingSession()
+	cc := NewConnWithOpts(session, &cfg)
+	t.Cleanup(func() {
+		_ = cc.Close()
+		_ = session.Close()
+	})
+	bw := blockwise.New(cc, time.Minute, func(error) {}, nil)
+	token := message.Token("reused-token")
+	newRequest := func(ctx context.Context) *pool.Message {
+		r := cc.AcquireMessage(ctx)
+		r.SetCode(codes.GET)
+		r.SetType(message.NonConfirmable)
+		r.SetMessageID(cc.GetMessageID())
+		r.SetToken(token)
+		require.NoError(t, r.SetPath("/resource"))
+		return r
+	}
+	expired, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+	earlier := newRequest(expired)
+	defer cc.ReleaseMessage(earlier)
+
+	errLater := errors.New("later Do")
+	checked := false
+	_, err := bw.Do(earlier, cc.blockwiseSZX, session.MaxMessageSize(), cc.RemoteAddr(), func(bwReq *pool.Message) (*pool.Message, error) {
+		resp, doErr := cc.doInternal(bwReq)
+		// The handler of the earlier Do is removed, and it has not returned.
+		require.Nil(t, blockwise.ResponseFailed(bwReq.Context()), "the Do still waits for its response after it removed its handler")
+		later := newRequest(context.Background())
+		defer cc.ReleaseMessage(later)
+		_, laterErr := bw.Do(later, cc.blockwiseSZX, session.MaxMessageSize(), cc.RemoteAddr(), func(*pool.Message) (*pool.Message, error) {
+			_, removeLater, regErr := netclient.RegisterResponseHandler(token, cc.tokenHandlerContainer, &cc.tokenlessHandler)
+			require.NoError(t, regErr)
+			_ = removeLater(nil)
+			return nil, errLater
+		})
+		require.ErrorIs(t, laterErr, errLater, "a later Do registers a handler for the token before the earlier Do returns")
+		checked = true
+		return resp, doErr
+	})
+	require.Error(t, err)
+	require.True(t, checked)
 }

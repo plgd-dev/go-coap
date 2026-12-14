@@ -1230,7 +1230,12 @@ func (b *BlockWise[C]) Do(r *pool.Message, maxSzx SZX, maxMessageSize uint32, re
 		// The wait is done before the token is free for another Do: the rest
 		// of the response that a continuation fetches is bound to it, and is
 		// not delivered to a Do that reuses the token (see
-		// observationinstance.ReturnedDo).
+		// observationinstance.ReturnedDo). A do function that registers a
+		// response handler for the token ends the wait already before it
+		// removes that handler (see EndResponseWait): the entry that reserves
+		// the token expires with the context of the request, so it does not
+		// keep a later Do from registering a handler for the token before
+		// this one returns.
 		failure.finish()
 		sending.mutex.Lock()
 		defer sending.mutex.Unlock()
@@ -1300,11 +1305,27 @@ func (f *responseFailure) finish() {
 	f.done.Store(true)
 }
 
-// Returned reports whether the Do that waits with f has returned. It makes f
-// the observationinstance.Do that the rest of the response to the request of
-// that Do is bound to (see observeContinuation.markNotification).
+// Returned reports whether the Do that waits with f has returned, or has
+// stopped waiting for its response (see EndResponseWait). It makes f the
+// observationinstance.Do that the rest of the response to the request of that
+// Do is bound to (see observeContinuation.markNotification).
 func (f *responseFailure) Returned() bool {
 	return f.done.Load()
+}
+
+// EndResponseWait ends the wait of the Do that sends the request with ctx, if
+// a Do sends it: the do function given to Do calls it once it no longer waits
+// for the response, before it removes its response handler for the token of
+// the request. The rest of the response that a continuation fetches is then
+// no longer delivered by that token (see observationinstance.ReturnedDo), so
+// it never takes the handler that another request with the token registers
+// once that handler is removed. Do itself returns only later, and the entry
+// that reserves the token for Do does not keep another Do from the token
+// meanwhile once it expired with the context of the request.
+func EndResponseWait(ctx context.Context) {
+	if f := responseFailureOf(ctx); f != nil {
+		f.finish()
+	}
 }
 
 // error returns the error that failed f, or nil when nothing failed it.
@@ -1336,7 +1357,8 @@ func responseFailureCallback(ctx context.Context) func(error) {
 
 // ResponseFailed returns the channel that is closed when the Block2 response
 // to the request with ctx, a request that Do sends, is rejected, or nil for
-// another request or once Do returned. ResponseError then returns the error
+// another request or once Do returned or its wait ended (see
+// EndResponseWait). ResponseError then returns the error
 // that rejected it, such as ErrBlock2ETagMismatch. The do function given to
 // Do returns that error when the channel is closed, rather than waiting for a
 // response that will not be delivered; any number of waits may select on it.
@@ -4783,7 +4805,8 @@ func (c *observeContinuation) answersReturnedDo() bool {
 // check of answersReturnedDo before msg is passed on only spares the work: the
 // Do may return right after it, so the handler that takes msg by its token
 // checks the binding again in the same step (see
-// observationinstance.ReturnedDo).
+// observationinstance.ReturnedDo). The Do counts as returned already once it
+// stops waiting, before it removes its handler (see EndResponseWait).
 func (c *observeContinuation) markNotification(msg *pool.Message) {
 	msg.SetToken(c.token)
 	msg.SetObserve(c.observe)

@@ -82,9 +82,16 @@ func ForNoObservation(ctx context.Context) bool {
 // has returned. Such a response answers no request in flight: a handler that
 // takes a response by its token checks it in the same step in which it takes
 // the handler, under the lock that the Do holds to remove its own handler and
-// a later Do holds to register one with the same token. A Do returns only
-// after it removed its handler, so a check that finds it not returned takes,
-// if any, the handler of that Do, never one of a later Do.
+// a later Do holds to register one with the same token. A Do reports that it
+// returned already before it removes its handler, as it stops waiting for the
+// response, so a check that finds it not returned takes, if any, the handler
+// of that Do, never one of a later Do. The token is not otherwise kept from a
+// later Do until the earlier one returns: the entry of the block-wise layer
+// that reserves it expires with the context of the request. A request that
+// the transport sends without that layer, e.g. one with a Q-Block option in
+// UDP, binds no response to its Do; an application that reuses a token still
+// in use by such a request does not keep the token unique (RFC 7252 section
+// 5.3.1).
 func ReturnedDo(ctx context.Context) bool {
 	if ctx == nil {
 		return false

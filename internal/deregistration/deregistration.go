@@ -91,7 +91,8 @@ func (t *Tracker) IsLateNotification(response *pool.Message) bool {
 // one operation under the lock of handlers, so a handler registered after
 // Start is never taken by a late notification checked before Start, and the
 // handler of a later Do that reuses the token, registered once the earlier Do
-// returned, is never taken by the rest of the response to the earlier Do.
+// removed its own, is never taken by the rest of the response to the earlier
+// Do: the earlier Do reports that it returned before it removes its handler.
 func LoadResponseHandler[V any](t *Tracker, handlers *coapSync.Map[string, V], response *pool.Message, remove bool) (V, bool) {
 	var handler V
 	var found bool
