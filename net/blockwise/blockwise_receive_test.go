@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -223,6 +224,92 @@ func TestBlockWiseReceiveExpiredTransfer(t *testing.T) {
 			require.Equal(t, codes.Changed, r.send(2, false).code)
 			require.Len(t, r.delivered, 1)
 			require.Len(t, r.delivered[0], 3*testBlock1Size)
+		})
+	}
+}
+
+func TestBlockWiseReceiveBlock1ExpirationIgnoresPairedRequestDeadline(t *testing.T) {
+	cc := newTestClient()
+	token := message.Token{0x42}
+	discoverDeadline := time.Now().Add(time.Hour)
+	discoverCtx, cancel := context.WithDeadline(t.Context(), discoverDeadline)
+	defer cancel()
+	discoverRequest := cc.AcquireMessage(discoverCtx)
+	defer cc.ReleaseMessage(discoverRequest)
+	discoverRequest.SetCode(codes.GET)
+	discoverRequest.SetToken(token)
+
+	var lookups atomic.Int32
+	bw := New(cc, time.Minute, func(err error) { t.Error(err) }, func(gotToken message.Token) (*pool.Message, bool) {
+		lookups.Add(1)
+		if !bytes.Equal(gotToken, token) {
+			return nil, false
+		}
+		request := cc.AcquireMessage(discoverCtx)
+		require.NoError(t, discoverRequest.Clone(request))
+		return request, true
+	})
+	remote := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5683}
+	request := cc.AcquireMessage(t.Context())
+	defer cc.ReleaseMessage(request)
+	request.SetCode(codes.PUT)
+	request.SetToken(token)
+	require.NoError(t, request.SetPath("/resource"))
+	block, err := EncodeBlockOption(SZX1024, 0, true)
+	require.NoError(t, err)
+	request.SetOptionUint32(message.Block1, block)
+	request.SetBody(bytes.NewReader(make([]byte, testBlock1Size)))
+
+	writer := responsewriter.New(cc.AcquireMessage(t.Context()), cc)
+	defer cc.ReleaseMessage(writer.Message())
+	bw.Handle(writer, request, SZX1024, 64*1024, remote, func(*responsewriter.ResponseWriter[*testClient], *pool.Message) {
+		t.Fatal("incomplete Block1 request must not be delivered")
+	})
+	require.Equal(t, codes.Continue, writer.Message().Code())
+
+	exchangeKey, err := getMessageExchangeKey(request, remote)
+	require.NoError(t, err)
+	entry := bw.receivingMessagesCache.Load(exchangeKey)
+	require.NotNil(t, entry)
+	require.True(t, entry.ValidUntil.Load().Before(discoverDeadline),
+		"an unrelated Discover request deadline must not extend Block1 transfer lifetime")
+	require.WithinDuration(t, time.Now().Add(time.Minute), entry.ValidUntil.Load(), time.Second)
+	require.Zero(t, lookups.Load(), "a Block1 block of the peer must not be paired with a request of ours")
+}
+
+func TestBlockWiseGetValidUntilBlock1IgnoresPairedRequestDeadline(t *testing.T) {
+	const expiration = time.Minute
+	for _, test := range []struct {
+		name      string
+		blockType message.OptionID
+		deadline  time.Duration
+		wantOwn   bool
+	}{
+		{name: "Block1 later deadline", blockType: message.Block1, deadline: time.Hour},
+		{name: "Block1 earlier deadline", blockType: message.Block1, deadline: time.Second},
+		{name: "Block2 keeps request deadline", blockType: message.Block2, deadline: time.Hour, wantOwn: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			cc := newTestClient()
+			bw := New(cc, expiration, func(error) {}, nil)
+			deadline := time.Now().Add(test.deadline)
+			ctx, cancel := context.WithDeadline(t.Context(), deadline)
+			defer cancel()
+			sentRequest := cc.AcquireMessage(ctx)
+			defer cc.ReleaseMessage(sentRequest)
+			sentRequest.SetCode(codes.GET)
+			sentRequest.SetToken(message.Token{0x42})
+
+			// The retry of a block that waited for an ended transfer computes
+			// the lifetime again with getValidUntil, so it is checked directly.
+			got := bw.getValidUntil(receivedBlock{
+				exchangeKey: tokenExchangeKey(sentRequest.Token()), blockType: test.blockType,
+			}, sentRequest)
+			if test.wantOwn {
+				require.Equal(t, deadline, got)
+				return
+			}
+			require.WithinDuration(t, time.Now().Add(expiration), got, time.Second)
 		})
 	}
 }
