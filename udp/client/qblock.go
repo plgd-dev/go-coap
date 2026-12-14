@@ -819,6 +819,11 @@ func qBlockNotificationFresher(a, b qBlockQueuedResponse) bool {
 
 // CancelObservation releases any partial notification and its recovery aliases.
 func (cc *Conn) CancelObservation(token message.Token) {
+	if cc.blockWise != nil {
+		// A later observation may reuse the token: no continuation of a
+		// notification of this one may deliver to it.
+		cc.blockWise.CancelNotificationContinuations(token)
+	}
 	cc.qRoutesMu.Lock()
 	route := cc.qRoutes[string(token)]
 	cc.qRoutesMu.Unlock()

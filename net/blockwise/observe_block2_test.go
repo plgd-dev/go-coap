@@ -29,6 +29,9 @@ type observeBlock2Client struct {
 	// handled is what the last receive reported: a confirmable response
 	// that is handled is acknowledged, otherwise it is reset.
 	handled bool
+	// observed, when set, reports whether the observation is still there
+	// when it is looked up.
+	observed func() bool
 }
 
 func newObserveBlock2Client(t *testing.T, code codes.Code, token message.Token, body []byte) *observeBlock2Client {
@@ -45,7 +48,7 @@ func newObserveBlock2Client(t *testing.T, code codes.Code, token message.Token, 
 	// The observation is tracked outside the blockwise layer, as by the
 	// observation handler of a connection.
 	c.bw = New(newTestClient(), time.Hour, func(err error) { t.Error(err) }, func(tok message.Token) (*pool.Message, bool) {
-		if !bytes.Equal(tok, token) {
+		if !bytes.Equal(tok, token) || c.observed != nil && !c.observed() {
 			return nil, false
 		}
 		msg := pool.NewMessage(context.Background())
@@ -800,5 +803,162 @@ func TestObserveBlock2LaterBlockTooLargeDoesNotDropNewerTransfer(t *testing.T) {
 	data, err := c.delivered[0].ReadBody()
 	require.NoError(t, err)
 	require.Equal(t, newer, data)
+	require.Zero(t, c.bw.receivingMessagesCache.Length())
+}
+
+func continuationReply(continuation message.Token, code codes.Code, body []byte) *pool.Message {
+	resp := pool.NewMessage(context.Background())
+	resp.SetCode(code)
+	resp.SetToken(continuation)
+	if body != nil {
+		resp.SetContentFormat(message.AppOctets)
+		resp.SetBody(bytes.NewReader(body))
+	}
+	return resp
+}
+
+// A 3.xx reply to a continuation is no representation of the notification:
+// it ends the continuation, and nothing is delivered to the observation.
+func TestObserveBlock2ContinuationRedirectIsNotDelivered(t *testing.T) {
+	token := message.Token{0x42}
+	body := bytes.Repeat([]byte("0123456789abcdef"), 2)
+	const redirect = codes.Code(3 << 5)
+
+	t.Run("without Block2", func(t *testing.T) {
+		c := newObserveBlock2Client(t, codes.GET, token, body)
+		req := c.receive(c.block(token, 0, 7))
+		require.NotNil(t, req)
+		require.Nil(t, c.receive(continuationReply(req.Token(), redirect, []byte("moved"))))
+		require.True(t, c.handled, "a confirmable reply must be acknowledged, not reset")
+		require.Empty(t, c.delivered)
+		require.Zero(t, c.bw.sendingMessagesCache.Length(), "the continuation ends with its reply")
+		require.Zero(t, c.bw.receivingMessagesCache.Length(), "the transfer ends with its continuation")
+	})
+
+	t.Run("with Block2", func(t *testing.T) {
+		c := newObserveBlock2Client(t, codes.GET, token, body)
+		req := c.receive(c.block(token, 0, 7))
+		require.NotNil(t, req)
+		resp := c.blockWithoutObserve(req.Token(), 1)
+		resp.SetCode(redirect)
+		require.Nil(t, c.receive(resp))
+		require.True(t, c.handled, "a confirmable reply must be acknowledged, not reset")
+		require.Empty(t, c.delivered)
+		require.Zero(t, c.bw.sendingMessagesCache.Length(), "the continuation ends with its reply")
+		require.Zero(t, c.bw.receivingMessagesCache.Length(), "the transfer ends with its continuation")
+	})
+}
+
+// When the observation ends, so do the continuations of its notifications: a
+// later reply to one is never delivered with the observation token, which a
+// new observation may reuse.
+func TestObserveBlock2ContinuationEndsWithObservation(t *testing.T) {
+	token := message.Token{0x42}
+	body := bytes.Repeat([]byte("0123456789abcdef"), 2)
+	for _, tc := range []struct {
+		name  string
+		reply func(c *observeBlock2Client, continuation message.Token) *pool.Message
+	}{
+		{name: "2.05 without Block2", reply: func(_ *observeBlock2Client, continuation message.Token) *pool.Message {
+			return continuationReply(continuation, codes.Content, []byte("short"))
+		}},
+		{name: "last block", reply: func(c *observeBlock2Client, continuation message.Token) *pool.Message {
+			// A block of no request is unpaired, and reported so.
+			c.bw.errors = func(error) {}
+			return c.blockWithoutObserve(continuation, 1)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newObserveBlock2Client(t, codes.GET, token, body)
+			req := c.receive(c.block(token, 0, 7))
+			require.NotNil(t, req)
+			continuation := req.Token()
+			c.bw.CancelNotificationContinuations(message.Token{0x43})
+			require.Equal(t, 1, c.bw.sendingMessagesCache.Length(), "another observation keeps it")
+
+			c.bw.CancelNotificationContinuations(token)
+			require.Zero(t, c.bw.sendingMessagesCache.Length())
+			require.Zero(t, c.bw.receivingMessagesCache.Length())
+			// A new observation reuses the token.
+			c.receive(tc.reply(c, continuation))
+			for _, msg := range c.delivered {
+				require.NotEqual(t, token, msg.Token(), "a reply to the ended continuation must not reach the observation token")
+			}
+		})
+	}
+}
+
+// A notification whose observation ends while its continuation is stored is
+// dropped, together with the continuation.
+func TestObserveBlock2NotificationDroppedWhenObservationEndsMeanwhile(t *testing.T) {
+	token := message.Token{0x42}
+	body := bytes.Repeat([]byte("0123456789abcdef"), 2)
+	c := newObserveBlock2Client(t, codes.GET, token, body)
+	ended := false
+	c.observed = func() bool {
+		if ended {
+			return false
+		}
+		// The notification found the observation, which ends now.
+		ended = true
+		c.bw.CancelNotificationContinuations(token)
+		return true
+	}
+	require.Nil(t, c.receive(c.block(token, 0, 7)), "the rest is not fetched")
+	require.True(t, ended)
+	require.True(t, c.handled, "a confirmable notification must be acknowledged, not reset")
+	require.Empty(t, c.delivered)
+	require.Zero(t, c.bw.sendingMessagesCache.Length(), "the continuation ends with its observation")
+	require.Zero(t, c.bw.receivingMessagesCache.Length())
+}
+
+// A last block that waits for its transfer while a reply ends the
+// continuation is dropped as handled, as when the reply ends it while the
+// block is appended: a confirmable block is acknowledged, not reset.
+func TestObserveBlock2ReplyEndsContinuationWhileLastBlockWaits(t *testing.T) {
+	token := message.Token{0x42}
+	body := bytes.Repeat([]byte("0123456789abcdef"), 2)
+	c := newObserveBlock2Client(t, codes.GET, token, body)
+	req := c.receive(c.block(token, 0, 7))
+	require.NotNil(t, req)
+	continuation := req.Token()
+
+	replied := false
+	last := c.blockWithoutObserve(continuation, 1)
+	last.SetContext(&onDoneContext{Context: t.Context(), onDone: func() {
+		require.Nil(t, c.receive(continuationReply(continuation, codes.RequestEntityIncomplete, nil)))
+		require.True(t, c.handled)
+		replied = true
+	}})
+	require.Nil(t, c.receive(last))
+	require.True(t, replied)
+	require.True(t, c.handled, "a confirmable block must be acknowledged, not reset")
+	require.Empty(t, c.delivered)
+	require.Zero(t, c.bw.sendingMessagesCache.Length())
+	require.Zero(t, c.bw.receivingMessagesCache.Length())
+}
+
+// A block that is not the last requests no further block once a reply has
+// ended the continuation while the block was appended.
+func TestObserveBlock2ReplyEndsContinuationWhileMiddleBlockIsAppended(t *testing.T) {
+	token := message.Token{0x42}
+	body := bytes.Repeat([]byte("0123456789abcdef"), 3)
+	c := newObserveBlock2Client(t, codes.GET, token, body)
+	req := c.receive(c.block(token, 0, 7))
+	require.NotNil(t, req)
+	continuation := req.Token()
+
+	replied := false
+	middle := c.blockWithoutObserve(continuation, 1)
+	middle.SetBody(&hookReader{reader: bytes.NewReader(body[SZX16.Size() : 2*SZX16.Size()]), hook: func() {
+		require.Nil(t, c.receive(continuationReply(continuation, codes.RequestEntityIncomplete, nil)))
+		require.True(t, c.handled)
+		replied = true
+	}})
+	require.Nil(t, c.receive(middle), "no block may be requested with the retired token")
+	require.True(t, replied)
+	require.True(t, c.handled, "a confirmable block must be acknowledged, not reset")
+	require.Empty(t, c.delivered)
+	require.Zero(t, c.bw.sendingMessagesCache.Length())
 	require.Zero(t, c.bw.receivingMessagesCache.Length())
 }

@@ -169,8 +169,12 @@ type BlockWise[C Client] struct {
 	sendingReclaimedAt atomic.Int64
 	// sendingTracked counts the stored requests that the application sent,
 	// which do not count against the limit; see sendingMessage.local.
-	sendingTracked  atomic.Int64
-	block1Transfers *transferIndex[block1Position, *messageGuard]
+	sendingTracked atomic.Int64
+	// observationsEnded counts the calls of CancelNotificationContinuations,
+	// so a notification whose continuation is stored meanwhile is checked
+	// against the end of its observation.
+	observationsEnded atomic.Uint64
+	block1Transfers   *transferIndex[block1Position, *messageGuard]
 	// block1Positions supports foreign-identity rejection after an exact miss.
 	block1Positions      *transferIndex[block1PositionWithoutIdentity, *messageGuard]
 	sendingMessagesCache *cache.Cache[blockwiseKey, *sendingMessage]
@@ -626,6 +630,9 @@ var (
 	// is intact.
 	errReceivedBlockWaitAbandoned = errors.New("block stopped waiting for its transfer")
 	errNoPairedRequest            = errors.New("cannot request body without paired request")
+	// errContinuationEnded reports that the continuation a block answers
+	// has ended; see getCurrentSentRequest.
+	errContinuationEnded = errors.New("continuation ended")
 	// errReceivedTransferEnded reports that a block waited for a transfer
 	// that ended in the meantime: it expired or was dropped.
 	errReceivedTransferEnded = fmt.Errorf("%w: transfer ended while the block waited for it", ErrRequestEntityIncomplete)
@@ -5571,9 +5578,9 @@ func (b *BlockWise[C]) claimContinuation(key blockwiseKey, remoteAddr net.Addr) 
 
 // isSuccessResponse reports whether code is a 2.xx response code: only a
 // success response to a continuation is the representation of its
-// notification.
+// notification; a 3.xx one, like an error, ends the continuation undelivered.
 func isSuccessResponse(code codes.Code) bool {
-	return code >= codes.Created && code < codes.BadRequest
+	return code>>5 == 2
 }
 
 func blockProtectionIdentityFor(r *pool.Message) blockProtectionIdentity {
@@ -5639,6 +5646,8 @@ func rawOSCOREOptions(options message.Options) string {
 }
 
 func (b *BlockWise[C]) processReceivedBlock(w *responsewriter.ResponseWriter[C], r *pool.Message, next func(w *responsewriter.ResponseWriter[C], r *pool.Message), block receivedBlock) (bool, error) {
+	// Read before the request is looked up; see startNotificationContinuation.
+	observationsEnded := b.observationsEnded.Load()
 	var sentRequest *pool.Message
 	var endpointMismatch bool
 	var continuation *observeContinuation
@@ -5674,7 +5683,7 @@ func (b *BlockWise[C]) processReceivedBlock(w *responsewriter.ResponseWriter[C],
 	// continuation.
 	startsTransfer := notification && block.more
 	if startsTransfer {
-		started, err := b.startNotificationContinuation(r, &block, sentRequest, &validUntil)
+		started, err := b.startNotificationContinuation(r, &block, sentRequest, &validUntil, observationsEnded)
 		if !started || err != nil {
 			return matchedRequest, err
 		}
@@ -5686,8 +5695,11 @@ func (b *BlockWise[C]) processReceivedBlock(w *responsewriter.ResponseWriter[C],
 // startNotificationContinuation stores the continuation that fetches the rest
 // of the notification whose first block is r, and moves block to its token.
 // It reports false, with no error, when the notification is dropped because
-// the continuation cannot be stored.
-func (b *BlockWise[C]) startNotificationContinuation(r *pool.Message, block *receivedBlock, sentRequest *pool.Message, validUntil *time.Time) (bool, error) {
+// the continuation cannot be stored, or because its observation ended while it
+// was stored. observationsEnded is the count of ended observations read
+// before sentRequest was looked up.
+func (b *BlockWise[C]) startNotificationContinuation(r *pool.Message, block *receivedBlock, sentRequest *pool.Message, validUntil *time.Time, observationsEnded uint64) (bool, error) {
+	observationKey, observationToken := block.exchangeKey, block.token
 	observe, _ := r.Observe()
 	token, deadline, err := b.handleObserveResponse(sentRequest, observe, block.remoteAddr)
 	if errors.Is(err, ErrSendingMessagesCacheFull) {
@@ -5703,9 +5715,90 @@ func (b *BlockWise[C]) startNotificationContinuation(r *pool.Message, block *rec
 	if err != nil {
 		return false, fmt.Errorf("cannot process message: %w", err)
 	}
+	if b.observationsEnded.Load() != observationsEnded && !b.isObservationRequestCurrent(observationKey, observationToken, block.remoteAddr) {
+		// The observation ended after its request was looked up, and
+		// CancelNotificationContinuations may have missed the continuation
+		// just stored: end it here, so it never delivers to a later
+		// observation with the same token.
+		b.cancelNotificationContinuation(tokenExchangeKey(token), b.sendingMessagesCache.Load(tokenExchangeKey(token)))
+		if b.debug != nil {
+			b.debugf("blockwise: drop notification token=%x: its observation ended", observationToken)
+		}
+		return false, nil
+	}
 	block.token, *validUntil = token, deadline
 	block.exchangeKey = tokenExchangeKey(token)
 	return true, nil
+}
+
+// isObservationRequestCurrent reports whether a request that a response with
+// token answers is still found under key.
+func (b *BlockWise[C]) isObservationRequestCurrent(key blockwiseKey, token message.Token, remoteAddr net.Addr) bool {
+	request, _, _ := b.getSentRequestWithEndpointStatus(key, token, remoteAddr)
+	if request == nil {
+		return false
+	}
+	b.cc.ReleaseMessage(request)
+	return true
+}
+
+// CancelNotificationContinuations ends the continuations that fetch the rest
+// of notifications of the observation with token (RFC 7959 section 2.6), and
+// their transfers. Call it when that observation ends: a reply to such a
+// continuation is then dropped, so it never completes or is delivered to a
+// later observation that reuses the token.
+func (b *BlockWise[C]) CancelNotificationContinuations(token message.Token) {
+	b.observationsEnded.Add(1)
+	type continuationEntry struct {
+		key     blockwiseKey
+		element *cache.Element[*sendingMessage]
+	}
+	var ended []continuationEntry
+	b.sendingMessagesCache.Range2(func(key blockwiseKey, element *cache.Element[*sendingMessage]) bool {
+		// continuationOf does not change once the entry is stored.
+		if c := element.Data().continuationOf; c != nil && bytes.Equal(c.token, token) {
+			ended = append(ended, continuationEntry{key: key, element: element})
+		}
+		return true
+	})
+	for _, e := range ended {
+		b.cancelNotificationContinuation(e.key, e.element)
+	}
+}
+
+// cancelNotificationContinuation ends the continuation stored as element
+// under key, and its transfer, unless a reply ended it already.
+func (b *BlockWise[C]) cancelNotificationContinuation(key blockwiseKey, element *cache.Element[*sendingMessage]) {
+	if element == nil {
+		return
+	}
+	s := element.Data()
+	s.mutex.Lock()
+	first := s.continuationOf != nil && !s.continuationAnswered
+	s.continuationAnswered = true
+	s.mutex.Unlock()
+	if !first {
+		return
+	}
+	b.deleteSendingMessageIfCurrent(key, element)
+	b.deleteReceivedMessage(key)
+}
+
+// continuationEnded reports whether the continuation that block, a Block2
+// response to it, answers has ended, by a reply, the end of its observation
+// or its expiration.
+func (b *BlockWise[C]) continuationEnded(block receivedBlock) bool {
+	if block.blockType != message.Block2 || block.continuation == nil {
+		return false
+	}
+	element := b.sendingMessagesCache.Load(receivedMessageSendingKey(block.exchangeKey, block.sendingKey))
+	if element == nil {
+		return true
+	}
+	s := element.Data()
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	return s.continuationOf != block.continuation || s.continuationAnswered
 }
 
 // endContinuation ends the continuation that r, a response that is not the
@@ -5821,7 +5914,7 @@ func (b *BlockWise[C]) processReceivedBlockRetryingEndedTransfer(
 			// it expires.
 			fresh, errS := b.getCurrentSentRequest(r, block)
 			if errS != nil {
-				return errS
+				return dropIfContinuationEnded(errS)
 			}
 			defer b.cc.ReleaseMessage(fresh)
 			sentRequest = fresh
@@ -5839,11 +5932,30 @@ func (b *BlockWise[C]) processReceivedBlockRetryingEndedTransfer(
 	}
 }
 
+// dropIfContinuationEnded returns err, or nil when err is
+// errContinuationEnded: a block whose continuation ended, while it waited for
+// its transfer, is dropped as handled, as when that happens while the block is
+// appended. A confirmable one is acknowledged, not reset.
+func dropIfContinuationEnded(err error) error {
+	if errors.Is(err, errContinuationEnded) {
+		return nil
+	}
+	return err
+}
+
 // getCurrentSentRequest looks up the request that the Block2 response r
 // answers, as processReceivedBlock does. The caller releases it. Like there,
 // the context of the request does not matter: the request of an observation
-// may have ended while the observation, and so its transfers, go on.
+// may have ended while the observation, and so its transfers, go on. It
+// returns errContinuationEnded when a reply or the end of the observation
+// ended the continuation that r answers.
 func (b *BlockWise[C]) getCurrentSentRequest(r *pool.Message, block receivedBlock) (*pool.Message, error) {
+	if b.continuationEnded(block) {
+		if b.debug != nil {
+			b.debugf("blockwise: drop block num=%d token=%x: its continuation ended", block.num, block.token)
+		}
+		return nil, errContinuationEnded
+	}
 	sentRequest, endpointMismatch, _ := b.getSentRequestWithEndpointStatus(block.exchangeKey, block.token, block.remoteAddr)
 	if sentRequest != nil && deregistration.IsLateNotification(sentRequest, r) {
 		b.cc.ReleaseMessage(sentRequest)
@@ -5851,6 +5963,10 @@ func (b *BlockWise[C]) getCurrentSentRequest(r *pool.Message, block receivedBloc
 	}
 	if sentRequest != nil {
 		return sentRequest, nil
+	}
+	if b.continuationEnded(block) {
+		// It ended since the check above.
+		return nil, errContinuationEnded
 	}
 	if endpointMismatch {
 		return nil, errBlock2PeerEndpointMismatch
@@ -6457,6 +6573,15 @@ func (b *BlockWise[C]) refreshReceiveExpiration(block receivedBlock, mg *message
 }
 
 func (b *BlockWise[C]) sendReceivedBlockContinue(w *responsewriter.ResponseWriter[C], r *pool.Message, block receivedBlock, sentRequest *pool.Message, payloadSize int64) error {
+	if b.continuationEnded(block) {
+		// Another reply or the end of the observation ended the
+		// continuation while the block was processed: request no more of
+		// its representation with the retired token.
+		if b.debug != nil {
+			b.debugf("blockwise: drop block num=%d token=%x: its continuation ended", block.num, block.token)
+		}
+		return nil
+	}
 	szx := getSzx(block.szx, block.maxSzx)
 	num := block.num
 	sendMessage := b.cc.AcquireMessage(r.Context())

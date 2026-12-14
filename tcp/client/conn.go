@@ -1033,6 +1033,11 @@ func (cc *Conn) doObserve(req *pool.Message, observeFunc func(req *pool.Message)
 }
 
 func (cc *Conn) CancelObservation(token message.Token) {
+	if cc.blockWise != nil {
+		// A later observation may reuse the token: no continuation of a
+		// notification of this one may deliver to it.
+		cc.blockWise.CancelNotificationContinuations(token)
+	}
 	key := string(token)
 	cc.oscoreMu.Lock()
 	delete(cc.oscoreObservations, key)
