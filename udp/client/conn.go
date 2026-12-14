@@ -582,6 +582,15 @@ type Conn struct {
 	oscoreRequests                                map[int32]udpOSCORERequest
 	oscoreResponses                               map[int32]udpOSCOREResponse
 	oscoreObservations                            map[string]udpOSCORERequestContext
+	// oscoreManagedRegistrations marks the tokens of the registrations that
+	// doObserve is sending.
+	oscoreManagedRegistrations oscoreRegistrationMarks
+	// beforeOSCORERegistrationOwnerLookup and
+	// afterOSCORERegistrationOwnerLookup, when set, run before and after the
+	// owner of a registration is looked up, before the registration is
+	// published. Tests only.
+	beforeOSCORERegistrationOwnerLookup func()
+	afterOSCORERegistrationOwnerLookup  func()
 
 	localAddr atomic.Pointer[net.IP]
 
@@ -1361,7 +1370,9 @@ func (cc *Conn) doObserve(req *pool.Message, observeFunc func(req *pool.Message)
 		return nil, err
 	}
 	if !useQ {
-		return observationOrNil(cc.observationHandler.NewObservation(req, observeFunc))
+		return cc.observeManaged(req, func() (client.Observation, error) {
+			return observationOrNil(cc.observationHandler.NewObservation(req, observeFunc))
+		})
 	}
 	// Reject a body Q-Block1 would not send before the observation copies it.
 	if err = checkQBlockRequestBodySize(req); err != nil {
@@ -1369,7 +1380,9 @@ func (cc *Conn) doObserve(req *pool.Message, observeFunc func(req *pool.Message)
 	}
 	// Cancel repeats the registration as the caller made it, without the
 	// Q-Block2 option and the Request-Tag that Q-Block adds.
-	return observationOrNil(cc.observationHandler.NewObservationWithPrepare(req, cc.prepareQObservation, observeFunc))
+	return cc.observeManaged(req, func() (client.Observation, error) {
+		return observationOrNil(cc.observationHandler.NewObservationWithPrepare(req, cc.prepareQObservation, observeFunc))
+	})
 }
 
 // observationOrNil returns a nil interface, not a typed nil, when the

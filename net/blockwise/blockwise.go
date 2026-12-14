@@ -5585,11 +5585,15 @@ func (b *BlockWise[C]) processReceivedMessage(
 			next(w, r)
 			return false, nil
 		}
-		return false, fmt.Errorf("cannot get Block(optionID=%d) option: %w", options.block, err)
+		err = fmt.Errorf("cannot get Block(optionID=%d) option: %w", options.block, err)
+		b.endContinuationOfUndecodableReply(r, keys, remoteAddr, options.block, err)
+		return false, err
 	}
 	szx, num, more, err := DecodeBlockOption(block)
 	if err != nil {
-		return false, fmt.Errorf("cannot decode block option: %w", err)
+		err = fmt.Errorf("cannot decode block option: %w", err)
+		b.endContinuationOfUndecodableReply(r, keys, remoteAddr, options.block, err)
+		return false, err
 	}
 	return b.processReceivedBlock(w, r, next, receivedBlock{
 		exchangeKey: keys.exchange, matchingKey: keys.matching, sendingKey: keys.sendingKey, remoteAddr: remoteAddr,
@@ -5598,6 +5602,30 @@ func (b *BlockWise[C]) processReceivedMessage(
 		szx:      szx, reqSzx: szx, maxSzx: maxSzx, num: num, more: more,
 		beforeComplete: options.beforeComplete,
 	})
+}
+
+// endContinuationOfUndecodableReply ends the continuation of a notification
+// that r, a response whose Block2 option does not decode, answers, as
+// endRejectedContinuation does for a rejected block: the continuation and its
+// transfer end, rather than wait to expire, and a Do waiting for the first
+// notification gets err. A response that answers no continuation is left as
+// it is. blockType is the block option of r; only Block2 is read from a
+// response.
+func (b *BlockWise[C]) endContinuationOfUndecodableReply(
+	r *pool.Message, keys transferKeys, remoteAddr net.Addr, blockType message.OptionID, err error,
+) {
+	if blockType != message.Block2 || !codes.IsResponseClassCode(r.Code()) {
+		return
+	}
+	sending := b.endClaimedContinuation(receivedMessageSendingKey(keys.exchange, keys.sendingKey), remoteAddr)
+	if sending == nil {
+		return
+	}
+	b.deleteReceivedMessage(keys.exchange)
+	sending.failWait(err)
+	if b.debug != nil {
+		b.debugf("blockwise: end continuation token=%x: its reply has a Block2 option that does not decode", r.Token())
+	}
 }
 
 // handleContinuationReplyWithoutBlock2 handles r, a response without Block2,

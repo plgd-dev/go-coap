@@ -860,7 +860,8 @@ func (cc *Conn) CancelObservation(token message.Token) {
 // observation is that observation, as the observation handler passes it, or
 // nil when it is not known. The token is free once the observation ended, so
 // only what the observation owns is released, not the transfers or the
-// Q-Block route of a later observation or request that reuses the token.
+// Q-Block route of a later observation or request that reuses the token, and
+// neither their OSCORE exchanges (see expireOSCOREObservationExchangesLocked).
 func (cc *Conn) CancelObservationInstance(token message.Token, observation any) {
 	if cc.blockWise != nil {
 		// A later observation may reuse the token: no continuation of a
@@ -874,12 +875,42 @@ func (cc *Conn) CancelObservationInstance(token message.Token, observation any) 
 		route.Close()
 	}
 	cc.oscoreMu.Lock()
-	delete(cc.oscoreObservations, string(token))
-	if exchange, ok := cc.oscoreExchanges[string(token)]; ok && exchange.observe {
-		exchange.expires = time.Now().Add(ExchangeLifetime)
-		cc.oscoreExchanges[string(token)] = exchange
+	defer cc.oscoreMu.Unlock()
+	key := string(token)
+	if observation == nil {
+		delete(cc.oscoreObservations, key)
+		if exchange, ok := cc.oscoreExchanges[key]; ok && exchange.observe {
+			exchange.expires = time.Now().Add(ExchangeLifetime)
+			cc.oscoreExchanges[key] = exchange
+		}
+		return
 	}
-	cc.oscoreMu.Unlock()
+	cc.expireOSCOREObservationExchangesLocked(key, observation)
+}
+
+// expireOSCOREObservationExchangesLocked lets the OSCORE exchanges of the
+// registration of observation with key expire, the current one and those
+// that a request still pending would restore if it is not sent, and so the
+// exchanges of a registration with the token that has no owner (see
+// releasedWith). The exchange of a later observation or request with the
+// token is kept, and so is any
+// OSCORE binding of an observation that the peer registered: those belong to
+// the peer, not to this observation.
+func (cc *Conn) expireOSCOREObservationExchangesLocked(key string, observation any) {
+	current, ok := cc.oscoreExchanges[key]
+	if !ok {
+		return
+	}
+	expires := time.Now().Add(ExchangeLifetime)
+	if current.releasedWith(observation) {
+		current.expires = expires
+		cc.oscoreExchanges[key] = current
+	}
+	for record := current.record; record != nil; record = record.previous {
+		if record.exchange.releasedWith(observation) {
+			record.exchange.expires = expires
+		}
+	}
 }
 
 func (cc *Conn) startQBlockNotification(msg *pool.Message) bool {

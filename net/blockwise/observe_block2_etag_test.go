@@ -11,9 +11,21 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// taggedBlock returns block num of body with the given token and ETag.
+// maxETagTestRequests bounds the requests that a test sends to fetch one
+// representation, so that a transfer that does not end fails the test.
+const maxETagTestRequests = 16
+
+// etagBody returns the body of the representation with etag: three blocks of
+// SZX16, made of etag repeated, so that each representation has a body of its
+// own and blocks of different ones cannot be assembled unnoticed.
+func etagBody(etag []byte) []byte {
+	return bytes.Repeat(etag, int(3*SZX16.Size())/len(etag))
+}
+
+// taggedBlock returns block num of the representation with etag, see
+// etagBody, with the given token and ETag.
 func (c *observeBlock2Client) taggedBlock(token message.Token, num int64, etag []byte) *pool.Message {
-	resp := c.blockWithoutObserve(token, num)
+	resp := blockOf(c.t, etagBody(etag), token, num)
 	resp.SetOptionBytes(message.ETag, etag)
 	return resp
 }
@@ -25,8 +37,7 @@ func (c *observeBlock2Client) taggedBlock(token message.Token, num int64, etag [
 // and the observation goes on with its next notification.
 func TestObserveBlock2ContinuationETagMismatchEndsContinuation(t *testing.T) {
 	token := message.Token{0x42}
-	body := bytes.Repeat([]byte("0123456789abcdef"), 3)
-	c := newObserveBlock2Client(t, codes.FETCH, token, body)
+	c := newObserveBlock2Client(t, codes.FETCH, token, etagBody([]byte("v1")))
 	var mu sync.Mutex
 	var errs []error
 	c.bw.errors = func(err error) {
@@ -61,11 +72,12 @@ func TestObserveBlock2ContinuationETagMismatchEndsContinuation(t *testing.T) {
 	first = c.taggedBlock(token, 0, []byte("v3"))
 	first.SetObserve(8)
 	req = c.receive(first)
-	for req != nil {
+	for i := 0; req != nil; i++ {
+		require.Less(t, i, maxETagTestRequests, "the transfer does not end")
 		req = c.receive(c.taggedBlock(req.Token(), requestedBlock(t, req), []byte("v3")))
 	}
 	require.Len(t, c.delivered, 1)
-	c.requireDelivered(0, 8, body)
+	c.requireDelivered(0, 8, etagBody([]byte("v3")))
 	require.Zero(t, c.bw.sendingMessagesCache.Length())
 }
 
@@ -75,8 +87,7 @@ func TestObserveBlock2ContinuationETagMismatchEndsContinuation(t *testing.T) {
 // the Observe value of the notification's first block.
 func TestObserveBlock2ContinuationETagChangeRestartsGET(t *testing.T) {
 	token := message.Token{0x42}
-	body := bytes.Repeat([]byte("0123456789abcdef"), 3)
-	c := newObserveBlock2Client(t, codes.GET, token, body)
+	c := newObserveBlock2Client(t, codes.GET, token, etagBody([]byte("v1")))
 	first := c.taggedBlock(token, 0, []byte("v1"))
 	first.SetObserve(7)
 	req := c.receive(first)
@@ -88,12 +99,13 @@ func TestObserveBlock2ContinuationETagChangeRestartsGET(t *testing.T) {
 	require.Equal(t, continuation, req.Token(), "the restart must not use the observation token")
 	require.Zero(t, requestedBlock(t, req))
 	require.Nil(t, req.Body(), "the restart asks for blocks without a payload")
-	for req != nil {
+	for i := 0; req != nil; i++ {
+		require.Less(t, i, maxETagTestRequests, "the transfer does not end")
 		require.Equal(t, continuation, req.Token())
 		req = c.receive(c.taggedBlock(req.Token(), requestedBlock(t, req), []byte("v2")))
 	}
 	require.Len(t, c.delivered, 1)
-	c.requireDelivered(0, 7, body)
+	c.requireDelivered(0, 7, etagBody([]byte("v2")))
 	etag, err := c.delivered[0].GetOptionBytes(message.ETag)
 	require.NoError(t, err)
 	require.Equal(t, []byte("v2"), etag)
@@ -109,7 +121,7 @@ func TestObserveBlock2ETagRestartDeliveredByObservationHandler(t *testing.T) {
 	c := newObservationInstanceClient(t)
 	o := c.observe(1)
 	tagged := func(token message.Token, num int64, etag string) *pool.Message {
-		resp := blockOf(t, c.body, token, num)
+		resp := blockOf(t, etagBody([]byte(etag)), token, num)
 		resp.SetOptionBytes(message.ETag, []byte(etag))
 		return resp
 	}
@@ -121,7 +133,8 @@ func TestObserveBlock2ETagRestartDeliveredByObservationHandler(t *testing.T) {
 	req = c.receive(tagged(continuation, 1, "v2"))
 	require.NotNil(t, req, "the changed representation is fetched again")
 	require.Zero(t, requestedBlock(t, req))
-	for req != nil {
+	for i := 0; req != nil; i++ {
+		require.Less(t, i, maxETagTestRequests, "the transfer does not end")
 		require.Equal(t, continuation, req.Token())
 		req = c.receive(tagged(continuation, requestedBlock(t, req), "v2"))
 	}
@@ -131,7 +144,7 @@ func TestObserveBlock2ETagRestartDeliveredByObservationHandler(t *testing.T) {
 	require.True(t, c.handler.HandleNotification(next))
 	require.Equal(t, []observedNotification{
 		{observe: 1, body: registered},
-		{observe: 7, body: string(c.body)},
+		{observe: 7, body: string(etagBody([]byte("v2")))},
 		{observe: 8, body: "next"},
 	}, c.notifications(o))
 	require.Zero(t, c.unmatched)

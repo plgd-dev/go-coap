@@ -126,8 +126,9 @@ func newObservationInstanceClient(t *testing.T) *observationInstanceClient {
 }
 
 // startObservation sends the registration of an observation with the token of
-// c, and returns, once the registration is written, a function that ends
-// NewObservation and returns its result.
+// c, and returns, once the registration is written or NewObservation
+// returned without writing it, a function that ends NewObservation and
+// returns its result.
 func (c *observationInstanceClient) startObservation(ctx context.Context) func() (*observation.Observation[*observedConn], error) {
 	req := pool.NewMessage(ctx)
 	req.SetCode(codes.GET)
@@ -152,9 +153,21 @@ func (c *observationInstanceClient) startObservation(ctx context.Context) func()
 		})
 		done <- result{o: o, err: err}
 	}()
-	<-c.conn.written
+	// NewObservation may return without writing the registration, e.g. with
+	// ErrKeyAlreadyExists: its result is then kept for the caller.
+	var early *result
+	select {
+	case <-c.conn.written:
+	case r := <-done:
+		early = &r
+	}
 	return func() (*observation.Observation[*observedConn], error) {
-		r := <-done
+		var r result
+		if early != nil {
+			r = *early
+		} else {
+			r = <-done
+		}
 		if r.o != nil {
 			c.mutex.Lock()
 			c.received[r.o] = received

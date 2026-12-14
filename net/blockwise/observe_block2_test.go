@@ -1031,3 +1031,43 @@ func TestObserveBlock2ContinuationKeepsAuthenticatedSequence(t *testing.T) {
 		})
 	}
 }
+
+// A reply to a continuation whose Block2 option does not decode answers the
+// continuation, which then ends with the transfer it continued, rather than
+// wait for them to expire. The reply is refused, as any response whose Block2
+// option does not decode.
+func TestObserveBlock2ContinuationReplyWithUndecodableBlock2(t *testing.T) {
+	token := message.Token{0x42}
+	body := bytes.Repeat([]byte("0123456789abcdef"), 2)
+	for _, tc := range []struct {
+		name  string
+		block func(*pool.Message)
+	}{
+		{
+			name:  "block number past the limit",
+			block: func(r *pool.Message) { r.SetOptionUint32(message.Block2, 0xffff80) },
+		},
+		{
+			name:  "value past the limit",
+			block: func(r *pool.Message) { r.SetOptionUint32(message.Block2, 0x1000000) },
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newObserveBlock2Client(t, codes.GET, token, body)
+			var reported []error
+			c.bw.errors = func(err error) { reported = append(reported, err) }
+			req := c.receive(c.block(token, 0, 7))
+			require.NotNil(t, req)
+			require.Equal(t, 1, c.bw.sendingMessagesCache.Length())
+			require.Equal(t, 1, c.bw.receivingMessagesCache.Length(), "block 0 starts the transfer")
+
+			reply := c.blockWithoutObserve(req.Token(), requestedBlock(t, req))
+			tc.block(reply)
+			require.Nil(t, c.receive(reply))
+			require.Empty(t, c.delivered)
+			require.Len(t, reported, 1, "the reply is refused")
+			require.Zero(t, c.bw.sendingMessagesCache.Length(), "the continuation ends with its reply")
+			require.Zero(t, c.bw.receivingMessagesCache.Length(), "the transfer ends with its continuation")
+		})
+	}
+}
