@@ -664,7 +664,7 @@ func TestMessageSetPathOptionLength(t *testing.T) {
 		}
 		outPath, err := msg.Path()
 		require.NoError(t, err)
-		require.Equal(t, net.NormalizeURLPath(inPath), outPath)
+		require.Equal(t, inPath, outPath)
 		size *= 4
 	}
 }

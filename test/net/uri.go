@@ -2,8 +2,6 @@
 package net
 
 import (
-	"regexp"
-	"strings"
 	"time"
 
 	pkgRand "github.com/plgd-dev/go-coap/v3/pkg/rand"
@@ -85,14 +83,4 @@ func isDotSegmentStart(b []byte, i int) bool {
 		return false
 	}
 	return i+1 == n || b[i+1] == '/' || b[i+1] == '.' && (i+2 == n || b[i+2] == '/')
-}
-
-// NormalizeURLPath replace repeated '/' characters with a single '/' character
-// and remove ending '/'.
-func NormalizeURLPath(s string) string {
-	if len(s) == 0 {
-		return s
-	}
-	space := regexp.MustCompile("/+")
-	return strings.TrimSuffix(space.ReplaceAllString(s, "/"), "/")
 }
