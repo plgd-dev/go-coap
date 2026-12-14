@@ -992,44 +992,92 @@ func TestConnRequestMonitorDropRequest(t *testing.T) {
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 }
 
-func TestConnRequestMonitorSeesUnknownCriticalOptions(t *testing.T) {
+// unknownCriticalOption is a critical option that no layer knows.
+const unknownCriticalOption = 99
+
+// startRequestMonitorServer serves TCP with the request monitor and a /test
+// resource, and returns a connection to it and a channel closed when the
+// server closes its side of that connection.
+func startRequestMonitorServer(t *testing.T, monitor client.RequestMonitorFunc) (*client.Conn, <-chan struct{}) {
+	t.Helper()
 	l, err := coapNet.NewTCPListener("tcp", "")
 	require.NoError(t, err)
-	defer l.Close()
-	var wg sync.WaitGroup
-	defer wg.Wait()
-
-	seen := make(chan struct{}, 1)
-	s := NewServer(options.WithRequestMonitor(func(_ *client.Conn, req *pool.Message) (bool, error) {
-		if req.HasOption(99) {
-			select {
-			case seen <- struct{}{}:
-			default:
-			}
-			return true, nil
-		}
-		return false, nil
+	m := mux.NewRouter()
+	err = m.Handle("/test", mux.HandlerFunc(func(w mux.ResponseWriter, _ *mux.Message) {
+		assert.NoError(t, w.SetResponse(codes.Content, message.TextPlain, nil))
 	}))
-	defer s.Stop()
+	require.NoError(t, err)
+	closed := make(chan struct{})
+	var closeOnce sync.Once
+	s := NewServer(
+		options.WithMux(m),
+		options.WithRequestMonitor(monitor),
+		options.WithErrors(func(err error) { t.Log(err) }),
+		options.WithOnNewConn(func(cc *client.Conn) {
+			cc.AddOnClose(func() { closeOnce.Do(func() { close(closed) }) })
+		}),
+	)
+	var wg sync.WaitGroup
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
 		assert.NoError(t, s.Serve(l))
 	}()
-
-	cc, err := Dial(l.Addr().String())
+	t.Cleanup(func() {
+		s.Stop()
+		wg.Wait()
+		_ = l.Close()
+	})
+	cc, err := Dial(l.Addr().String(), options.WithErrors(func(err error) { t.Log(err) }))
 	require.NoError(t, err)
-	defer cc.Close()
+	t.Cleanup(func() { _ = cc.Close() })
+	return cc, closed
+}
 
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+func TestConnRequestMonitorAcceptsRequestWithUnknownCriticalOption(t *testing.T) {
+	var monitorCalls atomic.Int32
+	cc, _ := startRequestMonitorServer(t, func(_ *client.Conn, req *pool.Message) (bool, error) {
+		if req.HasOption(unknownCriticalOption) {
+			monitorCalls.Add(1)
+		}
+		return false, nil
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	_, err = cc.Get(ctx, "/test", message.Option{ID: 99, Value: []byte{0x01}})
-	require.ErrorIs(t, err, context.DeadlineExceeded)
+	resp, err := cc.Get(ctx, "/test", message.Option{ID: unknownCriticalOption, Value: []byte{0x01}})
+	require.NoError(t, err)
+	require.Equal(t, codes.BadOption, resp.Code())
+	require.Equal(t, int32(1), monitorCalls.Load())
+
+	// The connection stays usable.
+	resp, err = cc.Get(ctx, "/test")
+	require.NoError(t, err)
+	require.Equal(t, codes.Content, resp.Code())
+	require.Equal(t, int32(1), monitorCalls.Load())
+}
+
+func TestConnRequestMonitorErrorForRequestWithUnknownCriticalOptionClosesConnection(t *testing.T) {
+	var monitorCalls atomic.Int32
+	cc, closed := startRequestMonitorServer(t, func(_ *client.Conn, req *pool.Message) (bool, error) {
+		if req.HasOption(unknownCriticalOption) {
+			monitorCalls.Add(1)
+			return false, errors.New("monitor refuses the request")
+		}
+		return false, nil
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_, err := cc.Get(ctx, "/test", message.Option{ID: unknownCriticalOption, Value: []byte{0x01}})
+	require.Error(t, err)
+	require.NotErrorIs(t, err, context.DeadlineExceeded, "the connection must close instead of answering")
 	select {
-	case <-seen:
-	default:
-		t.Fatal("request monitor was not called")
+	case <-closed:
+	case <-time.After(time.Second):
+		require.FailNow(t, "the connection was not closed")
 	}
+	require.Equal(t, int32(1), monitorCalls.Load())
 }
 
 func TestConnRejectUnknownCriticalOptions(t *testing.T) {

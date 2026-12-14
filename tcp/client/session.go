@@ -419,8 +419,10 @@ func (s *Session) handleReceivedRequest(cc *Conn, req *pool.Message, requestSize
 			return true, nil
 		}
 	}
-	// The monitor sees every request, also one rejected below for an unknown
-	// critical option, and its verdict comes before the 4.02 response.
+	// The monitor runs before the unrecognized critical option check, so its
+	// drop or error verdict also applies to a request that would get a 4.02
+	// Bad Option. A request that fails OSCORE processing above never reaches
+	// it (see WithRequestMonitor).
 	drop, err := s.requestMonitor(cc, req)
 	if err != nil {
 		return false, fmt.Errorf("request monitor: %w", err)

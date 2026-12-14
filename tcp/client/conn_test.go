@@ -1928,20 +1928,52 @@ func tcpUnknownCriticalOptions(t *testing.T, observe *uint32) message.Options {
 	return options
 }
 
+type tcpHandleResult struct {
+	drop bool
+	err  error
+}
+
+// handle passes request, requestSize bytes on the wire, through
+// handleReceivedRequest in a new goroutine and returns its result.
+func (tc tcpBadOptionTestConn) handle(request *pool.Message, requestSize int) <-chan tcpHandleResult {
+	handled := make(chan tcpHandleResult, 1)
+	go func() {
+		drop, handleErr := tc.session.handleReceivedRequest(tc.cc, request, requestSize)
+		handled <- tcpHandleResult{drop: drop, err: handleErr}
+	}()
+	return handled
+}
+
+// dropWithoutReply passes request, requestSize bytes on the wire, through
+// handleReceivedRequest, which must drop it without writing to the peer.
+func (tc tcpBadOptionTestConn) dropWithoutReply(t *testing.T, request *pool.Message, requestSize int) {
+	t.Helper()
+	handled := tc.handle(request, requestSize)
+	// A write to a net.Pipe blocks until the peer reads, so a reply would be
+	// read here.
+	require.NoError(t, tc.peerConn.SetReadDeadline(time.Now().Add(100*time.Millisecond)))
+	n, err := tc.peerConn.Read(make([]byte, 256))
+	require.ErrorIs(t, err, os.ErrDeadlineExceeded, "unexpected reply of %d bytes", n)
+	select {
+	case result := <-handled:
+		require.NoError(t, result.err)
+		require.True(t, result.drop)
+	case <-time.After(time.Second):
+		require.FailNow(t, "TCP request processing did not finish")
+	}
+	select {
+	case reportedErr := <-tc.reported:
+		require.FailNow(t, "unexpected error", reportedErr)
+	default:
+	}
+}
+
 // exchange passes request, requestSize bytes on the wire, through
 // handleReceivedRequest, which must drop it, and returns the reply read from
 // the peer and its wire form.
 func (tc tcpBadOptionTestConn) exchange(t *testing.T, request *pool.Message, requestSize int) (*pool.Message, []byte) {
 	t.Helper()
-	type handleResult struct {
-		drop bool
-		err  error
-	}
-	handled := make(chan handleResult, 1)
-	go func() {
-		drop, handleErr := tc.session.handleReceivedRequest(tc.cc, request, requestSize)
-		handled <- handleResult{drop: drop, err: handleErr}
-	}()
+	handled := tc.handle(request, requestSize)
 	require.NoError(t, tc.peerConn.SetReadDeadline(time.Now().Add(time.Second)))
 	responseWire := make([]byte, 0, 256)
 	buf := make([]byte, 256)
@@ -2014,6 +2046,64 @@ func TestTCPOSCORERequestWithUnknownInnerCriticalOptionGetsProtectedBadOption(t 
 	// Without Observe, the reply uses the request's nonce and has no inner
 	// options and no payload, so it is no larger than the request.
 	require.LessOrEqual(t, len(responseWire), len(requestWire))
+}
+
+// The request monitor runs before the unrecognized critical option check, so
+// a request it drops gets no 4.02, and it sees the inner options of a
+// protected request.
+func TestTCPRequestMonitorSeesRequestWithUnknownCriticalOption(t *testing.T) {
+	tests := []struct {
+		name      string
+		protected bool
+		drop      bool
+	}{
+		{name: "plaintext dropped", drop: true},
+		{name: "protected dropped", protected: true, drop: true},
+		{name: "protected accepted", protected: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			policy := oscore.PlaintextDisabled
+			if !tt.protected {
+				policy = oscore.PlaintextAllowed
+			}
+			tc := newTCPBadOptionTestConn(t, policy)
+			var monitorCalls atomic.Int32
+			tc.session.requestMonitor = func(_ *Conn, req *pool.Message) (bool, error) {
+				for _, id := range tcpUnknownInnerCriticalOptions {
+					if !req.HasOption(id) {
+						return false, fmt.Errorf("the monitor does not see option %d", id)
+					}
+				}
+				monitorCalls.Add(1)
+				return tt.drop, nil
+			}
+			plain := message.Message{
+				Code:    codes.GET,
+				Token:   message.Token{0x4c},
+				Options: tcpUnknownCriticalOptions(t, nil),
+			}
+			var request *pool.Message
+			var requestWire []byte
+			var exchange oscore.Exchange
+			if tt.protected {
+				request, requestWire, exchange = tc.protectedRequest(t, plain)
+			} else {
+				request = pool.NewMessage(context.Background())
+				request.SetMessage(plain)
+				var err error
+				requestWire, err = request.MarshalWithEncoder(coder.DefaultCoder)
+				require.NoError(t, err)
+			}
+			if tt.drop {
+				tc.dropWithoutReply(t, request, len(requestWire))
+			} else {
+				response, responseWire := tc.exchange(t, request, len(requestWire))
+				tc.requireProtectedBadOption(t, response, responseWire, exchange)
+			}
+			require.Equal(t, int32(1), monitorCalls.Load())
+		})
+	}
 }
 
 func TestTCPPlaintextRequestWithUnknownCriticalOptionGetsDiagnostic(t *testing.T) {

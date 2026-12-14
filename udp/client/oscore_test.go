@@ -3416,7 +3416,7 @@ type badOptionTestConn struct {
 	callbackErrors chan error
 }
 
-func newBadOptionTestConn(t *testing.T, plaintextPolicy oscore.PlaintextPolicy) badOptionTestConn {
+func newBadOptionTestConn(t *testing.T, plaintextPolicy oscore.PlaintextPolicy, opts ...Option) badOptionTestConn {
 	t.Helper()
 	masterSecret := []byte("protected bad option response test")
 	clientContext, err := oscore.NewContext(oscore.ContextConfig{
@@ -3452,7 +3452,7 @@ func newBadOptionTestConn(t *testing.T, plaintextPolicy oscore.PlaintextPolicy) 
 	cfg.Handler = func(*responsewriter.ResponseWriter[*Conn], *pool.Message) {
 		tc.handlerCalls.Add(1)
 	}
-	tc.cc = NewConnWithOpts(tc.session, &cfg)
+	tc.cc = NewConnWithOpts(tc.session, &cfg, opts...)
 	t.Cleanup(func() {
 		_ = tc.cc.Close()
 		tc.session.Close()
@@ -3558,6 +3558,43 @@ func TestOSCORENonConfirmableRequestWithUnknownInnerCriticalOptionIsDropped(t *t
 	require.Zero(t, tc.session.writtenCount())
 	require.Zero(t, tc.handlerCalls.Load())
 	assertNoCallbackErrors(t, tc.callbackErrors)
+}
+
+// The request monitor runs before the unrecognized critical option check and
+// sees the decrypted request, with its inner options.
+func TestRequestMonitorSeesProtectedRequestWithUnknownInnerCriticalOption(t *testing.T) {
+	for _, drop := range []bool{true, false} {
+		t.Run(fmt.Sprintf("drop=%v", drop), func(t *testing.T) {
+			var monitorCalls atomic.Int32
+			tc := newBadOptionTestConn(t, oscore.PlaintextDisabled, WithRequestMonitor(func(_ *Conn, req *pool.Message) (bool, error) {
+				for _, id := range unknownInnerCriticalOptions {
+					if !req.HasOption(id) {
+						return false, fmt.Errorf("the monitor does not see inner option %d", id)
+					}
+				}
+				monitorCalls.Add(1)
+				return drop, nil
+			}))
+			datagram, exchange := tc.protectedDatagram(t, message.Message{
+				Code:      codes.GET,
+				Token:     message.Token{0x4b},
+				Type:      message.Confirmable,
+				MessageID: 0x4328,
+				Options:   unknownCriticalOptions(t, nil),
+			})
+
+			require.NoError(t, tc.cc.Process(nil, datagram))
+			require.Equal(t, int32(1), monitorCalls.Load())
+			if drop {
+				require.Zero(t, tc.session.writtenCount(), "a dropped request gets no 4.02")
+			} else {
+				require.Equal(t, 1, tc.session.writtenCount())
+				tc.requireProtectedBadOption(t, tc.session.lastWritten(), exchange)
+			}
+			require.Zero(t, tc.handlerCalls.Load())
+			assertNoCallbackErrors(t, tc.callbackErrors)
+		})
+	}
 }
 
 func TestPlaintextRequestWithUnknownCriticalOptionGetsDiagnostic(t *testing.T) {
