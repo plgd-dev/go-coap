@@ -35,8 +35,7 @@ type Session struct {
 	errors                     ErrorFunc
 	connection                 *coapNet.Conn
 	messagePool                *pool.Pool
-	ctx                        atomic.Pointer[context.Context]
-	ctxValues                  connctx.Values
+	ctx                        *connctx.Context
 	maxMessageSize             uint32
 	onClose                    onclose.Callbacks
 	connectionCacheSize        uint16
@@ -98,6 +97,7 @@ func newSession(cfg sessionConfig) *Session {
 	}
 
 	s := &Session{
+		ctx:                        connctx.New(ctx),
 		cancel:                     cancel,
 		connection:                 cfg.connection,
 		maxMessageSize:             cfg.maxMessageSize,
@@ -111,7 +111,6 @@ func newSession(cfg sessionConfig) *Session {
 		messagePool:                cfg.messagePool,
 		writeTimeout:               cfg.writeTimeout,
 	}
-	s.ctx.Store(&ctx)
 
 	if !cfg.disableTCPSignalMessageCSM {
 		err := s.sendCSM()
@@ -124,9 +123,10 @@ func newSession(cfg sessionConfig) *Session {
 }
 
 // SetContextValue stores the value associated with key to context of connection.
-// Setting a key again replaces its value.
+// Setting a key again replaces its value. Each call copies the stored values,
+// so the number of distinct keys is meant to stay small.
 func (s *Session) SetContextValue(key interface{}, val interface{}) {
-	s.ctxValues.Set(&s.ctx, key, val)
+	s.ctx.Set(key, val)
 }
 
 // Done signals that connection shutdown has started.
@@ -159,7 +159,7 @@ func (s *Session) Sequence() uint64 {
 }
 
 func (s *Session) Context() context.Context {
-	return *s.ctx.Load()
+	return s.ctx.Context()
 }
 
 func seekBufferToNextMessage(buffer *bytes.Buffer, msgSize int) *bytes.Buffer {
@@ -542,8 +542,8 @@ func (s *Session) writeMessageWith(req *pool.Message, writeTimeout time.Duration
 		return &netClient.RequestNotSentError{Err: fmt.Errorf("cannot marshal: %w", err)}
 	}
 	closeCtx := req.Context()
-	if sessionCtx := s.ctx.Load(); sessionCtx != nil {
-		closeCtx = *sessionCtx
+	if sessionCtx := s.ctx.Context(); sessionCtx != nil {
+		closeCtx = sessionCtx
 	}
 	ctx, cancel := writecontext.New(req.Context(), closeCtx, writeTimeout)
 	defer cancel()

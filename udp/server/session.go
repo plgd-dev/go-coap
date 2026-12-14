@@ -28,8 +28,7 @@ type Session struct {
 	onClose      onclose.Callbacks
 	shutdownOnce sync.Once
 
-	ctx       atomic.Pointer[context.Context]
-	ctxValues connctx.Values
+	ctx *connctx.Context
 
 	doneCtx    context.Context
 	connection *coapNet.UDPConn
@@ -94,6 +93,7 @@ func newSession(cfg sessionConfig) *Session {
 
 	doneCtx, doneCancel := context.WithCancel(cfg.doneCtx)
 	s := &Session{
+		ctx:            connctx.New(ctx),
 		unreachable:    queuefull.NewICMPErrorReporter(),
 		cancel:         cancel,
 		connection:     cfg.connection,
@@ -116,14 +116,14 @@ func newSession(cfg sessionConfig) *Session {
 			}
 		}
 	}
-	s.ctx.Store(&ctx)
 	return s
 }
 
 // SetContextValue stores the value associated with key to context of connection.
-// Setting a key again replaces its value.
+// Setting a key again replaces its value. Each call copies the stored values,
+// so the number of distinct keys is meant to stay small.
 func (s *Session) SetContextValue(key interface{}, val interface{}) {
-	s.ctxValues.Set(&s.ctx, key, val)
+	s.ctx.Set(key, val)
 }
 
 // Done signals that connection shutdown has started.
@@ -164,7 +164,7 @@ func (s *Session) Close() error {
 }
 
 func (s *Session) Context() context.Context {
-	return *s.ctx.Load()
+	return s.ctx.Context()
 }
 
 func (s *Session) WriteMessage(req *pool.Message) error {

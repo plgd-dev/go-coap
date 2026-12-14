@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/plgd-dev/go-coap/v3/internal/connctx"
 	"github.com/plgd-dev/go-coap/v3/internal/writecontext"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
@@ -569,7 +570,7 @@ func TestTCPOSCOREProtectsGeneratedBlockwiseRequestAfterCSM(t *testing.T) {
 		maxMessageSize:      64,
 		connectionCacheSize: 1,
 	}
-	session.ctx.Store(&sessionContext)
+	session.ctx = connctx.New(sessionContext)
 	cc := &Conn{
 		session:                 session,
 		oscoreProcessor:         processor,
@@ -1267,7 +1268,7 @@ func TestTCPOSCOREStandaloneWriteExpiresByDefault(t *testing.T) {
 		messagePool: pool.New(0, 0),
 	}
 	sessionContext := context.Background()
-	session.ctx.Store(&sessionContext)
+	session.ctx = connctx.New(sessionContext)
 	cc := &Conn{
 		session:                 session,
 		oscoreProcessor:         processor,
@@ -1669,7 +1670,7 @@ func TestTCPOSCOREExchangeLookupRetainsUnexpiredResponseRequirement(t *testing.T
 func TestConnReceiveCleanupPreservesOwnerAcquisition(t *testing.T) {
 	ctx := context.Background()
 	session := &Session{messagePool: pool.New(1, 2048)}
-	session.ctx.Store(&ctx)
+	session.ctx = connctx.New(ctx)
 	cc := &Conn{session: session}
 	for i := 0; i < 64; i++ {
 		req := cc.AcquireMessage(ctx)
