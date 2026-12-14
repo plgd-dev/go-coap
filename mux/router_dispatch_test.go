@@ -22,6 +22,9 @@ func TestRouterDispatchMiddlewareForInvalidPaths(t *testing.T) {
 		{name: "valid matching route", path: [][]byte{[]byte("route"), []byte("child")}, wantHandler: "route"},
 		{name: "valid missing route", path: [][]byte{[]byte("unknown")}, wantHandler: defaultHandler},
 		{name: "empty path", wantHandler: "root"},
+		{name: "single empty segment", path: [][]byte{{}}, wantHandler: "root"},
+		{name: "trailing empty segment", path: [][]byte{[]byte("route"), []byte("child"), {}}, wantHandler: defaultHandler},
+		{name: "repeated empty segment", path: [][]byte{[]byte("route"), {}, []byte("child")}, wantHandler: defaultHandler},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

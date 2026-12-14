@@ -321,6 +321,11 @@ func (r *Message) Options() message.Options {
 
 // SetPath stores the given path within URI-Path options.
 //
+// Empty segments are kept: "/a/" and "/a//b" are not the same paths as "/a"
+// and "/a/b", and a mux.Router route "/a" does not match "/a/". Normalize the
+// path first if repeated or trailing slashes should not be significant.
+// "/" removes all URI-Path options, while "" leaves them unchanged.
+//
 // The value is stored by the algorithm described in RFC7252 and
 // using the internal buffer. If the path is too long, but valid
 // (URI-Path segments must have maximal length of 255) the internal

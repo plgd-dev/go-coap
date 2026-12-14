@@ -40,6 +40,9 @@ func (f HandlerFunc) ServeCOAP(w ResponseWriter, r *Message) {
 // path name of each incoming request against a list of
 // registered patterns add calls the handler for the pattern
 // with same name.
+// The request path is matched exactly as message.Options.Path returns it,
+// so empty segments are significant: "/a/" and "/a//b" do not match the
+// patterns "/a" and "/a/b".
 // Router is also safe for concurrent access from multiple goroutines.
 type Router struct {
 	middlewares []MiddlewareFunc

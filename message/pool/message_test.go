@@ -568,6 +568,26 @@ func TestPoolConcurrentReleaseClaimsMessageOnce(t *testing.T) {
 	}
 }
 
+func TestMessageSetPathEmptyAndRoot(t *testing.T) {
+	msg := pool.NewMessage(context.Background())
+	require.NoError(t, msg.SetPath("/x"))
+	// "" leaves the path unchanged
+	require.NoError(t, msg.SetPath(""))
+	path, err := msg.Path()
+	require.NoError(t, err)
+	require.Equal(t, "/x", path)
+	// "/" removes the path
+	require.NoError(t, msg.SetPath("/"))
+	_, err = msg.Path()
+	require.ErrorIs(t, err, message.ErrOptionNotFound)
+
+	// SetupGet with "" keeps a path passed in the options
+	require.NoError(t, msg.SetupGet("", message.Token{1}, message.Option{ID: message.URIPath, Value: []byte("y")}))
+	path, err = msg.Path()
+	require.NoError(t, err)
+	require.Equal(t, "/y", path)
+}
+
 func TestMessageSetPath(t *testing.T) {
 	type args struct {
 		p string
