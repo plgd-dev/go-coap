@@ -52,6 +52,9 @@ type Handler[C Client] struct {
 	// beforeCanceledLookup, when set by a test, runs in Canceled between
 	// its first check of the active flag and its lookup.
 	beforeCanceledLookup func()
+	// beforeTokenRelease, when set by a test, runs in releaseToken before
+	// the observation is removed from the handler.
+	beforeTokenRelease func()
 	// beforeHandle, when set by a test, runs in handleNotification between
 	// its check of the active flag and handle.
 	beforeHandle func()
@@ -988,7 +991,8 @@ func (o *Observation[C]) deregister() {
 // When the deregistration request fails, or its response is an unprotected
 // OSCORE error, Cancel returns the error and the next call repeats the
 // deregistration. Each call sends the request with its own opts, not those of
-// the call that failed. Cancel returns nil without sending anything when it
+// the call that failed: a caller that passed opts passes the same opts again
+// to repeat the same deregistration. Cancel returns nil without sending anything when it
 // has nothing to deregister: the observation already ended, another call is
 // deregistering it, or a failed deregistration can no longer be repeated,
 // because the connection is closed or a newer observation holds the token,
@@ -1050,10 +1054,9 @@ func (o *Observation[C]) holdToken() (release func(), ok bool) {
 // endHoldingToken ends the observation as cancel does, but keeps it in the
 // handler, inactive, so that its token stays held until release.
 func (o *Observation[C]) endHoldingToken() (release func(), ok bool) {
+	// An active observation holds its token: every path that removes it
+	// from the handler ends it first.
 	if !o.markCanceled() || !o.active.CompareAndSwap(true, false) {
-		return nil, false
-	}
-	if current, loaded := o.observationHandler.observations.Load(string(o.req.Token)); !loaded || current != o {
 		return nil, false
 	}
 	o.cancelTransportObservation()
@@ -1080,6 +1083,9 @@ func (o *Observation[C]) reserveTokenForRepeat() (release func(), ok bool) {
 // releaseToken removes the observation from the handler if it still holds
 // its token.
 func (o *Observation[C]) releaseToken() {
+	if hook := o.observationHandler.beforeTokenRelease; hook != nil {
+		hook()
+	}
 	o.observationHandler.removeObservation(string(o.req.Token), o)
 }
 

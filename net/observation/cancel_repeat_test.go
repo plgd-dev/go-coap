@@ -15,12 +15,10 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// deregistrationClient is a client whose connection can be closed, and which
-// runs onRelease, once, when a message is released. It sends no
-// registration.
+// deregistrationClient is a client whose connection can be closed. It sends
+// no registration.
 type deregistrationClient struct {
-	ctx       context.Context
-	onRelease func()
+	ctx context.Context
 }
 
 func (c *deregistrationClient) Context() context.Context { return c.ctx }
@@ -28,13 +26,7 @@ func (*deregistrationClient) WriteMessage(*pool.Message) error {
 	return &requestnotsent.Error{Err: errors.New("not sent")}
 }
 
-func (c *deregistrationClient) ReleaseMessage(msg *pool.Message) {
-	if hook := c.onRelease; hook != nil {
-		c.onRelease = nil
-		hook()
-	}
-	msg.Reset()
-}
+func (*deregistrationClient) ReleaseMessage(msg *pool.Message) { msg.Reset() }
 
 func (*deregistrationClient) AcquireMessage(ctx context.Context) *pool.Message {
 	return pool.NewMessage(ctx)
@@ -143,9 +135,43 @@ func TestCancelHoldsTokenWhileDeregistering(t *testing.T) {
 	}
 }
 
-// A failure is marked only after the token is released: a Cancel that runs in
-// between, or while the repeat is in flight, sends nothing, and the failure
-// is still repeated by a later call.
+// A failure is marked only after the token is released: a Cancel that runs
+// while the token is still held sends nothing, and the failure is still
+// repeated by a later call. Were the failure marked before the token is
+// released, that Cancel would take it, fail to reserve the token held by the
+// failed call, and the failure would be lost.
+func TestFailureMarkedAfterTokenRelease(t *testing.T) {
+	for _, repeat := range []bool{false, true} {
+		d := newDeregistrationTest(t)
+		d.respond = failWith(context.DeadlineExceeded)
+		sent := 0
+		if repeat {
+			require.ErrorIs(t, d.observation.Cancel(context.Background()), context.DeadlineExceeded)
+			sent++
+		}
+		hookRan := false
+		d.handler.beforeTokenRelease = func() {
+			d.handler.beforeTokenRelease = nil
+			hookRan = true
+			d.requireTokenHeld(t)
+			require.NoError(t, d.observation.Cancel(context.Background()), "nothing to deregister while the token is held")
+		}
+		require.ErrorIs(t, d.observation.Cancel(context.Background()), context.DeadlineExceeded)
+		sent++
+		require.True(t, hookRan)
+		require.Len(t, d.sent, sent, "the Cancel during the release sends nothing")
+		require.False(t, d.handler.Observing())
+
+		d.respond = succeed
+		require.NoError(t, d.observation.Cancel(context.Background()))
+		require.Len(t, d.sent, sent+1, "the failed deregistration must be repeated")
+		require.NoError(t, d.observation.Cancel(context.Background()))
+		require.Len(t, d.sent, sent+1)
+	}
+}
+
+// While a repeat is in flight, a Cancel sends nothing, and a failure of the
+// repeat is still repeated by a later call.
 func TestFailedRepeatStaysRepeatableForConcurrentCancel(t *testing.T) {
 	d := newDeregistrationTest(t)
 	d.respond = failWith(context.DeadlineExceeded)
@@ -160,16 +186,9 @@ func TestFailedRepeatStaysRepeatableForConcurrentCancel(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- d.observation.Cancel(context.Background()) }()
 	<-entered
-	// While the repeat is in flight, a Cancel has nothing to send.
 	require.NoError(t, d.observation.Cancel(context.Background()))
-	// As the failed repeat releases its request, before it releases the
-	// token, another Cancel runs; the repeat cannot be lost to it.
-	var duringRelease error
-	d.cc.onRelease = func() { duringRelease = d.observation.Cancel(context.Background()) }
 	results <- context.DeadlineExceeded
 	require.ErrorIs(t, <-done, context.DeadlineExceeded)
-	require.NoError(t, duringRelease)
-	require.Nil(t, d.cc.onRelease, "the hook ran")
 	require.Len(t, d.sent, 2)
 	require.False(t, d.handler.Observing())
 

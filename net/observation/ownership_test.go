@@ -793,9 +793,11 @@ func TestCancelRejectedByUnprotectedOSCOREErrorCanBeRepeated(t *testing.T) {
 	require.Equal(t, 1, sent)
 }
 
-// While Cancel repeats a failed deregistration, its token stays reserved: a
-// registration with the same token cannot start, so the repeated
-// deregistration cannot end it at the server. The token is free afterwards.
+// While Cancel repeats a failed deregistration, its token stays reserved, as
+// it is while the first Cancel deregisters (see
+// TestCancelHoldsTokenWhileDeregistering): a registration with the same token
+// cannot start, so the repeated deregistration cannot end it at the server.
+// A repeat that fails again stays repeatable. The token is free afterwards.
 func TestRepeatedCancelReservesToken(t *testing.T) {
 	token := message.Token("observe")
 	var handler *Handler[*ownershipClient]
@@ -836,7 +838,9 @@ func TestRepeatedCancelReservesToken(t *testing.T) {
 }
 
 // Concurrent Cancel calls never lose a failed deregistration: whichever call
-// fails last, a later Cancel still repeats it.
+// fails last, a later Cancel still repeats it. This is a stress test; the
+// window between the release of the token and the mark of the failure is
+// covered deterministically by TestFailureMarkedAfterTokenRelease.
 func TestConcurrentFailedCancelsStayRepeatable(t *testing.T) {
 	token := message.Token("observe")
 	for range 200 {
