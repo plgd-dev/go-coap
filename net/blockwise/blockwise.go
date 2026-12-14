@@ -5657,20 +5657,27 @@ func rawOSCOREOptions(options message.Options) string {
 	return string(raw)
 }
 
-func (b *BlockWise[C]) processReceivedBlock(w *responsewriter.ResponseWriter[C], r *pool.Message, next func(w *responsewriter.ResponseWriter[C], r *pool.Message), block receivedBlock) (bool, error) {
-	var sentRequest *pool.Message
-	var endpointMismatch bool
-	var continuation *observeContinuation
-	if block.blockType != message.Block1 {
+// sentRequestOfBlock returns a copy of the request of ours that block r
+// answers, or nil, whether a request was found for another peer, and the
+// notification whose rest the request fetches; see
+// getSentRequestWithEndpointStatus.
+func (b *BlockWise[C]) sentRequestOfBlock(r *pool.Message, block receivedBlock) (*pool.Message, bool, *observeContinuation) {
+	if block.blockType == message.Block1 {
 		// Block1 blocks come in a request of the peer, never in a response to
 		// a request of ours, even one that happens to use the same token.
-		sentRequest, endpointMismatch, continuation = b.getSentRequestWithEndpointStatus(block.exchangeKey, block.token, block.remoteAddr)
+		return nil, false, nil
 	}
+	sentRequest, endpointMismatch, continuation := b.getSentRequestWithEndpointStatus(block.exchangeKey, block.token, block.remoteAddr)
 	if sentRequest != nil && deregistration.IsLateNotification(sentRequest, r) {
 		// Not a block of the response to the deregistration.
 		b.cc.ReleaseMessage(sentRequest)
-		sentRequest = nil
+		return nil, endpointMismatch, continuation
 	}
+	return sentRequest, endpointMismatch, continuation
+}
+
+func (b *BlockWise[C]) processReceivedBlock(w *responsewriter.ResponseWriter[C], r *pool.Message, next func(w *responsewriter.ResponseWriter[C], r *pool.Message), block receivedBlock) (bool, error) {
+	sentRequest, endpointMismatch, continuation := b.sentRequestOfBlock(r, block)
 	if sentRequest != nil {
 		defer b.cc.ReleaseMessage(sentRequest)
 	}
