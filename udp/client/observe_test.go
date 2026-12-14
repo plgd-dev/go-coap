@@ -98,6 +98,9 @@ func TestConnObserve(t *testing.T) {
 				if errO != nil {
 					errS := w.SetResponse(codes.Content, message.TextPlain, bytes.NewReader(tt.args.payload))
 					require.NoError(t, errS)
+					if tt.args.etag != nil {
+						w.Message().SetOptionBytes(message.ETag, tt.args.etag)
+					}
 					return
 				}
 				require.NoError(t, errO)

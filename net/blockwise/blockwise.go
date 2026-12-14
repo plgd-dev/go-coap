@@ -201,6 +201,9 @@ type BlockWise[C Client] struct {
 	// handlers run, by endpoint, token and identity; see
 	// handlerReservations.take.
 	handlerReservations handlerReservations
+	// requireBlock2ETag makes every block but the last of a 2.05 response
+	// carry an ETag; see SetRequireBlock2ETag.
+	requireBlock2ETag bool
 }
 
 // exchangeIdentity identifies an exchange with a peer: its endpoint, the token
@@ -306,6 +309,14 @@ func (b *BlockWise[C]) SetMaxReceiveBodySize(size int64) {
 	b.qblock.SetMaxReceiveBodySize(size)
 }
 
+// SetRequireBlock2ETag makes a 2.05 (Content) response received in Block2
+// blocks carry an ETag in every block but the last; see
+// options.WithBlockwiseRequireBlock2ETag. Without it, blocks that consistently
+// carry no ETag are assembled. Call it before the BlockWise is used.
+func (b *BlockWise[C]) SetRequireBlock2ETag(require bool) {
+	b.requireBlock2ETag = require
+}
+
 // SetMaxReassembledPayloadSize limits the payload size of any reassembled
 // Block1 or Block2 message, including plaintext and OSCORE messages. A value
 // of 0 means unlimited.
@@ -343,6 +354,10 @@ type sendingMessage struct {
 	endpoint string
 	// trackedRequest distinguishes request entries from cached responses.
 	trackedRequest bool
+	// fail, set by Do before the request is stored, ends the wait of Do
+	// with the error that rejected the Block2 response to the request (see
+	// ResponseFailed).
+	fail func(error)
 	// peerEndpoint records the destination of a request tracked by Do. A reply
 	// arriving from another address (for example, through an asymmetric proxy)
 	// is not paired by token alone.
@@ -540,6 +555,12 @@ type messageGuard struct {
 	// refusalExtended is set once the transfer was kept longer after its last
 	// block was refused; see keepRefusedTransfer.
 	refusalExtended atomic.Bool
+	// representationRestarts counts how often a Block2 transfer started
+	// again from block 0 because its representation changed, and
+	// awaitingBlock0 is set while it waits for block 0 of the new one. They
+	// change only under the semaphore.
+	representationRestarts int
+	awaitingBlock0         bool
 }
 
 type block1Position struct {
@@ -1158,9 +1179,18 @@ func (b *BlockWise[C]) Do(r *pool.Message, maxSzx SZX, maxMessageSize uint32, re
 		return nil, err
 	}
 
+	// A rejected Block2 response ends the wait for the response at once, by
+	// the channel ResponseFailed finds in the context of the request. The
+	// context is only given a value, not a cancellation, so nothing that
+	// keeps a copy of the request after Do returns is ended by it.
+	failure := newResponseFailure()
+	defer r.SetContext(r.Context())
+	r.SetContext(withResponseFailure(r.Context(), failure))
+	defer failure.finish()
 	expire, _ := r.Context().Deadline()
 	sending := newSendingMessage(r)
 	sending.trackedRequest = true
+	sending.fail = failure.fail
 	sending.local = true
 	sending.protectedRequest = r.HasOption(message.OSCORE)
 	if remoteAddr != nil {
@@ -1204,6 +1234,98 @@ func (b *BlockWise[C]) Do(r *pool.Message, maxSzx SZX, maxMessageSize uint32, re
 		defer b.cc.ReleaseMessage(req)
 	}
 	return do(req)
+}
+
+// responseFailure is the value of responseFailureKey in the context Do gives
+// its request while it waits for the response. It takes the first error that
+// rejects the response and closes failed, so every receiver sees it, such as
+// the wait for the response and the wait for the ACK of the request. Copies
+// of the request made during Do keep it, so once Do returns it is done: it
+// takes no more errors, and ResponseFailed no longer returns its channel.
+type responseFailure struct {
+	once   sync.Once
+	failed chan struct{}
+	err    error
+	done   atomic.Bool
+}
+
+func newResponseFailure() *responseFailure {
+	return &responseFailure{failed: make(chan struct{})}
+}
+
+type responseFailureKey struct{}
+
+// withResponseFailure returns ctx, or the background context when it is nil,
+// with failure as the value of responseFailureKey.
+func withResponseFailure(ctx context.Context, failure *responseFailure) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, responseFailureKey{}, failure)
+}
+
+func (f *responseFailure) fail(err error) {
+	if err == nil || f.done.Load() {
+		return
+	}
+	f.once.Do(func() {
+		f.err = err
+		close(f.failed)
+	})
+}
+
+// finish makes f done.
+func (f *responseFailure) finish() {
+	f.done.Store(true)
+}
+
+// error returns the error that failed f, or nil when nothing failed it.
+func (f *responseFailure) error() error {
+	select {
+	case <-f.failed:
+		return f.err
+	default:
+		return nil
+	}
+}
+
+func responseFailureOf(ctx context.Context) *responseFailure {
+	if ctx == nil {
+		return nil
+	}
+	f, _ := ctx.Value(responseFailureKey{}).(*responseFailure)
+	return f
+}
+
+// responseFailureCallback returns the fail function of the Do that sends the
+// request with ctx, or nil when no Do sends it.
+func responseFailureCallback(ctx context.Context) func(error) {
+	if f := responseFailureOf(ctx); f != nil {
+		return f.fail
+	}
+	return nil
+}
+
+// ResponseFailed returns the channel that is closed when the Block2 response
+// to the request with ctx, a request that Do sends, is rejected, or nil for
+// another request or once Do returned. ResponseError then returns the error
+// that rejected it, such as ErrBlock2ETagMismatch. The do function given to
+// Do returns that error when the channel is closed, rather than waiting for a
+// response that will not be delivered; any number of waits may select on it.
+func ResponseFailed(ctx context.Context) <-chan struct{} {
+	if f := responseFailureOf(ctx); f != nil && !f.done.Load() {
+		return f.failed
+	}
+	return nil
+}
+
+// ResponseError returns the error that rejected the Block2 response to the
+// request with ctx once ResponseFailed is closed, and nil otherwise.
+func ResponseError(ctx context.Context) error {
+	if f := responseFailureOf(ctx); f != nil {
+		return f.error()
+	}
+	return nil
 }
 
 // blockwiseKey identifies blockwise transfer state. It is a SHA-256 digest so
@@ -2408,8 +2530,9 @@ func newWriteRequestResponse[C Client](cc C, request *pool.Message) *responsewri
 //
 // A notification sent in blocks replaces the representation that its
 // observation was transferring, so a client resuming the transfer gets blocks
-// of the newer representation. To let the client detect the change, a
-// notification sent in blocks should carry an ETag (RFC 7959 section 2.6).
+// of the newer representation. To let the client detect the change, a 2.05
+// notification sent in blocks carries an ETag (RFC 7959 section 2.6): one
+// derived from its body when the application set none.
 //
 // A Q-Block2 notification that cannot be retained within the Q-Block budgets
 // returns qblock.ErrQBlockTooLarge and leaves the observation registered, so
@@ -4669,11 +4792,7 @@ func (b *BlockWise[C]) createFirstSendingMessage(msg *pool.Message, maxSZX SZX, 
 		return nil, false, errW
 	}
 	if !isRequestCode(msg.Code()) {
-		first, more, errC := b.createSendingMessage(msg, maxSZX, maxMessageSize, block)
-		if errC != nil {
-			return nil, false, fmt.Errorf("handleSendingMessage: cannot create sending message: %w", errC)
-		}
-		return first, more, nil
+		return b.createFirstResponseBlock(msg, maxSZX, maxMessageSize, block)
 	}
 	first, err := b.prepareSendingRequest(msg, maxSZX, maxMessageSize)
 	if err != nil {
@@ -4692,6 +4811,37 @@ func (b *BlockWise[C]) createFirstSendingMessage(msg *pool.Message, maxSZX SZX, 
 	if err != nil {
 		b.cc.ReleaseMessage(first)
 		return nil, false, fmt.Errorf("handleSendingMessage: cannot decode Block1 option: %w", err)
+	}
+	return first, more, nil
+}
+
+// createFirstResponseBlock returns the block of the response msg that block
+// asks for, and whether more blocks follow. A 2.05 response that is sent in
+// more than one block gets an ETag (see ensureBlock2ETag); one that fits in the
+// block asked for is sent without one, as it is not a transfer.
+func (b *BlockWise[C]) createFirstResponseBlock(msg *pool.Message, maxSZX SZX, maxMessageSize, block uint32) (*pool.Message, bool, error) {
+	first, more, err := b.createSendingMessage(msg, maxSZX, maxMessageSize, block)
+	if err != nil {
+		return nil, false, fmt.Errorf("handleSendingMessage: cannot create sending message: %w", err)
+	}
+	if !more {
+		if _, num, _, errD := DecodeBlockOption(block); errD == nil && num == 0 {
+			return first, more, nil
+		}
+	}
+	added, err := ensureBlock2ETag(msg)
+	if err != nil || !added {
+		if err != nil {
+			b.cc.ReleaseMessage(first)
+			return nil, false, err
+		}
+		return first, more, nil
+	}
+	// The ETag takes room in each block, so the block is created again.
+	b.cc.ReleaseMessage(first)
+	first, more, err = b.createSendingMessage(msg, maxSZX, maxMessageSize, block)
+	if err != nil {
+		return nil, false, fmt.Errorf("handleSendingMessage: cannot create sending message: %w", err)
 	}
 	return first, more, nil
 }
@@ -4923,6 +5073,9 @@ func (b *BlockWise[C]) handleObserveResponse(sentRequest *pool.Message, remoteAd
 	bwSentRequest.SetToken(token)
 	sending := newSendingMessage(bwSentRequest)
 	sending.trackedRequest = true
+	// A Do waiting for the first notification still learns of its rejection
+	// under the new token.
+	sending.fail = responseFailureCallback(bwSentRequest.Context())
 	if remoteAddr != nil {
 		sending.peerEndpoint = remoteAddr.String()
 	}
@@ -5577,6 +5730,12 @@ func (b *BlockWise[C]) processCachedReceivedBlock(w *responsewriter.ResponseWrit
 			b.deleteReceivedMessageIfCurrent(block.exchangeKey, mg)
 		}
 	}()
+	if block.blockType == message.Block2 && codes.IsResponseClassCode(r.Code()) {
+		if err = b.checkBlock2Representation(r, mg, block, sentRequest); err != nil {
+			b.failTrackedRequest(block.exchangeKey, err)
+			return err
+		}
+	}
 	payloadFile, payloadSize, err := b.getPayloadFromCachedReceivedMessage(r, mg.Message)
 	if err != nil {
 		return fmt.Errorf("cannot get payload: %w", err)
@@ -5603,6 +5762,245 @@ func (b *BlockWise[C]) processCachedReceivedBlock(w *responsewriter.ResponseWrit
 		return err
 	}
 	return b.appendReceivedBlock(w, r, mg, next, block, sentRequest, payloadFile, payloadSize, off)
+}
+
+// maxBlock2RepresentationRestarts bounds how often a Block2 transfer starts
+// again from block 0 because the representation changed, so a peer whose
+// representation keeps changing cannot keep the transfer going forever.
+const maxBlock2RepresentationRestarts = 3
+
+// isTaggedRepresentation reports whether the payload of a response with code
+// is the tagged representation, so that its ETag identifies the payload (RFC
+// 7252 section 5.10.6.1): only for 2.05 (Content). An ETag is not meaningful
+// in an error response, and in a 2.01 or 2.04 response it tags the target
+// resource, not the payload.
+func isTaggedRepresentation(code codes.Code) bool {
+	return code == codes.Content
+}
+
+// requiresBlock2ETag reports whether every block but the last of a response
+// with code received in Block2 blocks must carry an ETag: only a 2.05
+// response, and only when SetRequireBlock2ETag asked for it. The checks of
+// consistency between blocks apply either way.
+func (b *BlockWise[C]) requiresBlock2ETag(code codes.Code) bool {
+	return b.requireBlock2ETag && isTaggedRepresentation(code)
+}
+
+// block2ETag returns the ETag of msg, and whether it has one. Like the
+// decoder, which drops an ETag whose length is outside 1 to 8 bytes as an
+// elective option with an illegal length (RFC 7252 section 5.4.3), it treats
+// such an ETag as absent, and of repeated ETags, which a response must not
+// carry (RFC 7252 section 5.10.6.1), it takes the first (section 5.4.5).
+func block2ETag(msg *pool.Message) ([]byte, bool) {
+	options := msg.Options()
+	start, _, err := options.Find(message.ETag)
+	if err != nil {
+		return nil, false
+	}
+	etag := options[start].Value
+	if len(etag) == 0 || len(etag) > 8 {
+		return nil, false
+	}
+	return etag, true
+}
+
+// ensureBlock2ETag gives a 2.05 response that is sent in more than one block
+// one valid ETag, so the receiver can tell that all blocks come from the same
+// representation (RFC 7959 section 2.4). An ETag the application set is kept,
+// or its first one when it set several; when it set none, or one with an
+// illegal length, the response gets message.GetETag of its body, as
+// applications that tag their notifications with it get for the
+// continuations of a transfer. A response with the OSCORE option is the outer
+// message: its ETag is protected inside it (RFC 8613 section 4.1.1), and its
+// integrity covers all blocks.
+func ensureBlock2ETag(response *pool.Message) (bool, error) {
+	if !isTaggedRepresentation(response.Code()) || response.HasOption(message.OSCORE) {
+		return false, nil
+	}
+	etag, ok := block2ETag(response)
+	if ok && optionCount(response, message.ETag) == 1 {
+		return false, nil
+	}
+	if !ok {
+		var err error
+		if etag, err = message.GetETag(response.Body()); err != nil {
+			return false, fmt.Errorf("cannot calculate Block2 response ETag: %w", err)
+		}
+	}
+	etag = bytes.Clone(etag)
+	response.Remove(message.ETag)
+	response.SetOptionBytes(message.ETag, etag)
+	return true, nil
+}
+
+func optionCount(msg *pool.Message, id message.OptionID) int {
+	start, end, err := msg.Options().Find(id)
+	if err != nil {
+		return 0
+	}
+	return end - start
+}
+
+// isRestartableBlock2Request reports whether a Block2 transfer that answers
+// request may start again from block 0 when its representation changes. Its
+// continuation repeats the request without a payload, so only a GET, which
+// is safe and has none, is repeated (RFC 7959 section 2.4). A continuation of
+// FETCH would be a new FETCH without its payload.
+func isRestartableBlock2Request(request *pool.Message) bool {
+	return request != nil && request.Code() == codes.GET
+}
+
+// checkBlock2Representation checks that block r of a response received in
+// Block2 blocks comes from the representation of the blocks received before
+// it, held in mg (RFC 7959 section 2.4). Every block must keep the OSCORE
+// protection and identity of the transfer; with SetRequireBlock2ETag, every
+// block but the last of a 2.05 response must carry an ETag. Block 0 defines
+// the representation: a block 0 whose response code or ETag differs, also in
+// the presence of the ETag, replaces the transfer. Every later block must keep
+// the response code, the ETag and its presence. When the ETag of a later block
+// of a response to GET changes, the transfer starts again from block 0 (see
+// restartBlock2Transfer). Otherwise it returns ErrBlock2ETagMismatch. A block
+// with the OSCORE option is not checked for its ETag: that is protected inside
+// it, and OSCORE verifies the reassembled message.
+//
+// A block 0 with the Observe option starts a transfer of its own (see
+// handleObserveResponse), so a block 0 that reaches an existing transfer is
+// one the client asked for and carries no newer notification.
+func (b *BlockWise[C]) checkBlock2Representation(r *pool.Message, mg *messageGuard, block receivedBlock, sentRequest *pool.Message) error {
+	if err := checkBlock2Protection(mg, block); err != nil {
+		return err
+	}
+	oscore := r.HasOption(message.OSCORE)
+	etag, has := block2ETag(r)
+	if !oscore && block.more && !has && b.requiresBlock2ETag(r.Code()) {
+		return fmt.Errorf("%w: non-final block has no ETag", ErrBlock2ETagMismatch)
+	}
+	cached := mg.Message
+	cachedETag, cachedHas := block2ETag(cached)
+	sameCode := r.Code() == cached.Code()
+	sameETag := oscore || (has == cachedHas && bytes.Equal(etag, cachedETag))
+	if block.num == 0 {
+		return b.acceptBlock2Block0(r, mg, block, sameCode && sameETag)
+	}
+	if !sameCode {
+		return fmt.Errorf("%w: response code changed from %v to %v", ErrBlock2ETagMismatch, cached.Code(), r.Code())
+	}
+	if sameETag {
+		return nil
+	}
+	if has != cachedHas {
+		return fmt.Errorf("%w: ETag added or removed", ErrBlock2ETagMismatch)
+	}
+	if !isRestartableBlock2Request(sentRequest) || mg.representationRestarts >= maxBlock2RepresentationRestarts {
+		return fmt.Errorf("%w: ETag changed", ErrBlock2ETagMismatch)
+	}
+	return b.restartBlock2Transfer(r, mg, block)
+}
+
+// acceptBlock2Block0 takes block 0 r into the transfer in mg. Block 0 defines
+// the representation: one that is not the same, by its response code or its
+// ETag, also in the presence of the ETag, replaces the transfer, and the block
+// 0 the transfer restarted for gives it its options.
+func (b *BlockWise[C]) acceptBlock2Block0(r *pool.Message, mg *messageGuard, block receivedBlock, same bool) error {
+	if !same {
+		return b.replaceBlock2Representation(r, mg, block)
+	}
+	if mg.awaitingBlock0 {
+		adoptBlock0Options(r, mg)
+	}
+	return nil
+}
+
+// checkBlock2Protection checks that block is protected like the blocks of the
+// transfer in mg: by OSCORE or not, and then under the same identity. A
+// mismatch of identities wraps ErrBlock2TransferIdentityMismatch. The
+// transport already refuses an unprotected response to a protected request
+// and verifies a protected one with the security context of its request, so
+// this is defense in depth: the transfer is keyed by token alone, and must not
+// combine blocks that the transport would not pair the same way.
+func checkBlock2Protection(mg *messageGuard, block receivedBlock) error {
+	if mg.identity.protected != block.identity.protected {
+		return ErrMixedProtectionBlock2Transfer
+	}
+	if mg.identity != block.identity {
+		return fmt.Errorf("%w: %w", ErrBlock2TransferIdentityMismatch, ErrRequestEntityIncomplete)
+	}
+	return nil
+}
+
+// adoptBlock0Options gives the transfer in mg the options of block 0 r of its
+// representation, as its metadata, such as Content-Format or Max-Age, is that
+// of block 0. It keeps the Observe option of a notification, which r, a block
+// the client asked for, does not carry (RFC 7959 section 2.6).
+func adoptBlock0Options(r *pool.Message, mg *messageGuard) {
+	observe, observeErr := mg.Observe()
+	mg.ResetOptionsTo(r.Options())
+	if observeErr == nil && !r.HasOption(message.Observe) {
+		mg.SetObserve(observe)
+	}
+	mg.awaitingBlock0 = false
+}
+
+// truncateBlock2Transfer drops the blocks mg holds.
+func (b *BlockWise[C]) truncateBlock2Transfer(mg *messageGuard, block receivedBlock) error {
+	payloadFile, ok := mg.Body().(*memfile.File)
+	if !ok {
+		return fmt.Errorf("invalid body type(%T) stored in receivingMessagesCache", mg.Body())
+	}
+	if err := payloadFile.Truncate(0); err != nil {
+		return fmt.Errorf("cannot truncate cached response: %w", err)
+	}
+	b.setReceived(block.exchangeKey, mg, 0)
+	return nil
+}
+
+// replaceBlock2Representation makes block 0 r, whose representation is not
+// that of the blocks mg holds, start the transfer anew. It does not count as
+// a restart: it costs the client no request it would not send anyway.
+func (b *BlockWise[C]) replaceBlock2Representation(r *pool.Message, mg *messageGuard, block receivedBlock) error {
+	if err := b.truncateBlock2Transfer(mg, block); err != nil {
+		return err
+	}
+	mg.SetCode(r.Code())
+	adoptBlock0Options(r, mg)
+	if b.debug != nil {
+		b.debugf("blockwise: representation changed, replace block2 transfer token=%x", block.token)
+	}
+	return nil
+}
+
+// restartBlock2Transfer drops the blocks mg holds of a representation that
+// changed at block r, a block after block 0, and makes the client ask for
+// block 0 of the new one: r is not appended. The transfer takes the ETag of r
+// at once and the other options of the new representation from its block 0
+// (see adoptBlock0Options). At most maxBlock2RepresentationRestarts restarts
+// are made per transfer.
+func (b *BlockWise[C]) restartBlock2Transfer(r *pool.Message, mg *messageGuard, block receivedBlock) error {
+	if err := b.truncateBlock2Transfer(mg, block); err != nil {
+		return err
+	}
+	mg.representationRestarts++
+	etag, _ := block2ETag(r)
+	mg.Remove(message.ETag)
+	mg.SetOptionBytes(message.ETag, bytes.Clone(etag))
+	mg.awaitingBlock0 = true
+	if b.debug != nil {
+		b.debugf("blockwise: representation changed, restart block2 transfer num=%d token=%x", block.num, block.token)
+	}
+	return nil
+}
+
+// failTrackedRequest ends the wait of the Do whose request the rejected
+// Block2 response answers, so it returns err rather than waiting for its
+// context.
+func (b *BlockWise[C]) failTrackedRequest(exchangeKey blockwiseKey, err error) {
+	e := b.sendingMessagesCache.Load(exchangeKey)
+	if e == nil {
+		return
+	}
+	if sending := e.Data(); sending.trackedRequest && sending.fail != nil {
+		sending.fail(err)
+	}
 }
 
 func (b *BlockWise[C]) validateCachedReceivedBlock(

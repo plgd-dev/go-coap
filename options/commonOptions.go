@@ -806,6 +806,45 @@ func WithBlockwiseMaxReceiveBodySize(size int64) BlockwiseMaxReceiveBodySizeOpt 
 	return BlockwiseMaxReceiveBodySizeOpt{size: size}
 }
 
+// BlockwiseRequireBlock2ETagOpt makes Block2 responses carry an ETag.
+type BlockwiseRequireBlock2ETagOpt struct {
+	require bool
+}
+
+func (o BlockwiseRequireBlock2ETagOpt) UDPServerApply(cfg *udpServer.Config) {
+	cfg.BlockwiseRequireBlock2ETag = o.require
+}
+
+func (o BlockwiseRequireBlock2ETagOpt) DTLSServerApply(cfg *dtlsServer.Config) {
+	cfg.BlockwiseRequireBlock2ETag = o.require
+}
+
+func (o BlockwiseRequireBlock2ETagOpt) UDPClientApply(cfg *udpClient.Config) {
+	cfg.BlockwiseRequireBlock2ETag = o.require
+}
+
+func (o BlockwiseRequireBlock2ETagOpt) TCPServerApply(cfg *tcpServer.Config) {
+	cfg.BlockwiseRequireBlock2ETag = o.require
+}
+
+func (o BlockwiseRequireBlock2ETagOpt) TCPClientApply(cfg *tcpClient.Config) {
+	cfg.BlockwiseRequireBlock2ETag = o.require
+}
+
+// WithBlockwiseRequireBlock2ETag configures whether a 2.05 (Content) response
+// received in Block2 blocks must carry an ETag in every block but the last.
+// By default it need not, as RFC 7959 section 2.4 only recommends the ETag:
+// blocks that consistently carry no ETag are assembled, while an ETag that is
+// added, removed or changed between blocks is detected either way. Without an
+// ETag, blocks of different representations of the resource cannot be told
+// apart, so a transfer during which the representation changes may assemble
+// parts of both. Requiring the ETag closes that case, at the cost of not
+// reading such responses from peers that send no ETag. go-coap peers always
+// send one. Q-Block2 requires the ETag regardless (RFC 9177 section 4.4).
+func WithBlockwiseRequireBlock2ETag(require bool) BlockwiseRequireBlock2ETagOpt {
+	return BlockwiseRequireBlock2ETagOpt{require: require}
+}
+
 // BlockwiseReceivingMessagesCacheMaxEntriesOpt network option.
 type BlockwiseReceivingMessagesCacheMaxEntriesOpt struct {
 	maxEntries int

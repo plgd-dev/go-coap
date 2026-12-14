@@ -47,7 +47,12 @@ type Common[C responsewriter.Client] struct {
 	// BlockwiseMaxReceiveBodySize limits the total incoming Block1 body size.
 	// A nonpositive value disables the classic Block1 limit; Q-Block1 retains
 	// its own default.
-	BlockwiseMaxReceiveBodySize                   int64
+	BlockwiseMaxReceiveBodySize int64
+	// BlockwiseRequireBlock2ETag makes a 2.05 response received in Block2
+	// blocks carry an ETag in every block but the last. Without it, blocks
+	// that consistently carry no ETag are accepted. See
+	// options.WithBlockwiseRequireBlock2ETag.
+	BlockwiseRequireBlock2ETag                    bool
 	BlockwiseSZX                                  blockwise.SZX
 	BlockwiseEnable                               bool
 	ProcessReceivedMessage                        ProcessReceivedMessageFunc[C]

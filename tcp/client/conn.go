@@ -304,6 +304,8 @@ func (cc *Conn) doInternal(req *pool.Message) (_ *pool.Message, err error) {
 		return nil, fmt.Errorf("connection was closed: %w", cc.Context().Err())
 	case resp := <-respChan:
 		return resp, nil
+	case <-blockwise.ResponseFailed(req.Context()):
+		return nil, blockwise.ResponseError(req.Context())
 	}
 }
 

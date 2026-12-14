@@ -577,6 +577,32 @@ func TestOSCOREOuterBlockwiseMaxReassembledPayloadSizeDefault(t *testing.T) {
 	require.Equal(t, uint32(65536), dtlsServer.DefaultConfig.OSCOREOuterBlockwiseMaxReassembledPayloadSize)
 }
 
+func TestBlockwiseRequireBlock2ETagOption(t *testing.T) {
+	opt := options.WithBlockwiseRequireBlock2ETag(true)
+
+	tcpServerCfg := server.Config{}
+	opt.TCPServerApply(&tcpServerCfg)
+	require.True(t, tcpServerCfg.BlockwiseRequireBlock2ETag)
+
+	dtlsServerCfg := dtlsServer.Config{}
+	opt.DTLSServerApply(&dtlsServerCfg)
+	require.True(t, dtlsServerCfg.BlockwiseRequireBlock2ETag)
+
+	udpServerCfg := udpServer.Config{}
+	opt.UDPServerApply(&udpServerCfg)
+	require.True(t, udpServerCfg.BlockwiseRequireBlock2ETag)
+
+	tcpClientCfg := client.Config{}
+	opt.TCPClientApply(&tcpClientCfg)
+	require.True(t, tcpClientCfg.BlockwiseRequireBlock2ETag)
+
+	udpClientCfg := udpClient.Config{}
+	opt.UDPClientApply(&udpClientCfg)
+	require.True(t, udpClientCfg.BlockwiseRequireBlock2ETag)
+
+	require.False(t, config.NewCommon[*udpClient.Conn]().BlockwiseRequireBlock2ETag, "lenient by default")
+}
+
 func TestBlockwiseMaxReceiveBodySizeOption(t *testing.T) {
 	const maxSize int64 = 1234
 	opt := options.WithBlockwiseMaxReceiveBodySize(maxSize)

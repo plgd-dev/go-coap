@@ -1060,6 +1060,8 @@ func (cc *Conn) doInternal(req *pool.Message) (_ *pool.Message, err error) {
 		return nil, fmt.Errorf("connection was closed: %w", cc.session.Context().Err())
 	case resp := <-respChan:
 		return resp, nil
+	case <-blockwise.ResponseFailed(req.Context()):
+		return nil, blockwise.ResponseError(req.Context())
 	}
 }
 
@@ -1406,6 +1408,10 @@ func (cc *Conn) waitForAcknowledge(req *pool.Message, waitForResponseChan chan e
 		return req.Context().Err()
 	case <-cc.Context().Done():
 		return fmt.Errorf("connection was closed: %w", cc.Context().Err())
+	case <-blockwise.ResponseFailed(req.Context()):
+		// A rejected separate response ends the request even when its ACK
+		// was lost (RFC 7252 section 5.2.2).
+		return blockwise.ResponseError(req.Context())
 	}
 }
 

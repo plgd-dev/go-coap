@@ -34,6 +34,7 @@ type block2ReuseResponse struct {
 	code           codes.Code
 	body           []byte
 	observe        bool
+	etag           []byte
 	controlMessage *coapNet.ControlMessage
 }
 
@@ -70,6 +71,9 @@ func (r *block1Receiver) handleBlock2(req block2ReuseRequest, handler func(*resp
 	resp := block2ReuseResponse{
 		code: w.Message().Code(), observe: w.Message().HasOption(message.Observe),
 		controlMessage: w.Message().ControlMessage(),
+	}
+	if etag, err := w.Message().GetOptionBytes(message.ETag); err == nil {
+		resp.etag = bytes.Clone(etag)
 	}
 	if w.Message().Body() != nil {
 		body, err := w.Message().ReadBody()
@@ -473,4 +477,31 @@ func TestBlock2FirstBlockKeepsHandlerControlMessage(t *testing.T) {
 	require.True(t, bytes.Equal(body[testBlock1Size:2*testBlock1Size], resp.body), "unexpected block")
 	require.Nil(t, resp.controlMessage)
 	require.Equal(t, 1, calls)
+}
+
+// A notification sent in blocks without an ETag of the application gets one
+// derived from its body, so a client continuing the transfer after a newer
+// notification replaced it sees an ETag of another representation and does
+// not combine blocks of both (RFC 7959 sections 2.4 and 2.6).
+func TestBlock2ReplacedNotificationContinuationHasAnotherETag(t *testing.T) {
+	r := newBlock1Receiver(t, time.Minute)
+	token := message.Token{0x5a}
+	first := bytes.Repeat([]byte{1}, reuseResponseSize)
+	second := bytes.Repeat([]byte{2}, reuseResponseSize)
+	calls := 0
+	handler := largeHandler(t, &calls, first, observeValue(1))
+	resp := r.handleBlock2(block2ReuseRequest{code: codes.FETCH, token: token, path: reusePath, observe: observeValue(0), body: []byte("q")}, handler)
+	require.Equal(t, codes.Content, resp.code)
+	firstETag, err := message.GetETag(bytes.NewReader(first))
+	require.NoError(t, err)
+	require.Equal(t, firstETag, resp.etag)
+
+	r.writeLargeMessage(codes.Content, token, observeValue(2), second)
+
+	resp = r.handleBlock2(block2ReuseRequest{code: codes.FETCH, token: token, path: reusePath, block: blockNum(1)}, handler)
+	require.Equal(t, codes.Content, resp.code)
+	secondETag, err := message.GetETag(bytes.NewReader(second))
+	require.NoError(t, err)
+	require.Equal(t, secondETag, resp.etag, "the block of the newer notification carries its ETag")
+	require.NotEqual(t, firstETag, resp.etag)
 }

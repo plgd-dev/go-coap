@@ -2,6 +2,7 @@ package blockwise
 
 import (
 	"errors"
+	"fmt"
 
 	"github.com/plgd-dev/go-coap/v3/net/blockwise/internal/blocks"
 )
@@ -31,9 +32,22 @@ var (
 	// ErrRequestEntityIncomplete request body is missing blocks
 	ErrRequestEntityIncomplete = errors.New("request entity incomplete")
 
+	// ErrBlock2ETagMismatch indicates that the blocks of a response received
+	// in Block2 blocks may come from different representations: the ETag, its
+	// presence or the response code changed between blocks in a way the
+	// transfer cannot recover from by starting again, or, when an ETag is
+	// required (see BlockWise.SetRequireBlock2ETag), a 2.05 (Content) block
+	// lacks one (RFC 7959 section 2.4). It wraps ErrRequestEntityIncomplete.
+	ErrBlock2ETagMismatch = fmt.Errorf("%w: Block2 response blocks of different representations", ErrRequestEntityIncomplete)
+
 	// ErrMixedProtectionBlock1Transfer indicates that a Block1 transfer mixes
 	// protected and plaintext request blocks.
 	ErrMixedProtectionBlock1Transfer = errors.New("Block1 transfer mixes protected and plaintext messages")
+
+	// ErrMixedProtectionBlock2Transfer indicates that a response received in
+	// Block2 blocks mixes protected and plaintext blocks. It wraps
+	// ErrRequestEntityIncomplete.
+	ErrMixedProtectionBlock2Transfer = fmt.Errorf("%w: Block2 transfer mixes protected and plaintext messages", ErrRequestEntityIncomplete)
 
 	// ErrBlock1TransferIdentityMismatch indicates that a Block1 transfer mixes
 	// requests authenticated under different OSCORE identities.

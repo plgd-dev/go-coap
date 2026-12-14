@@ -86,11 +86,13 @@ func TestBlock2ExpiredObserveResponseRestarts(t *testing.T) {
 	})
 	var delivered [][]byte
 	var contentFormats []message.MediaType
+	etag := []byte("version1")
 	send := func(num int64, more bool, body []byte, contentFormat message.MediaType) *pool.Message {
 		resp := cc.AcquireMessage(t.Context())
 		defer cc.ReleaseMessage(resp)
 		resp.SetCode(codes.Content)
 		resp.SetToken(token)
+		resp.SetOptionBytes(message.ETag, etag)
 		value, err := EncodeBlockOption(SZX16, num, more)
 		require.NoError(t, err)
 		resp.SetOptionUint32(message.Block2, value)
@@ -114,7 +116,10 @@ func TestBlock2ExpiredObserveResponseRestarts(t *testing.T) {
 	require.Empty(t, delivered)
 	bw.CheckExpirations(time.Now().Add(2 * time.Minute))
 
+	// A block of another representation, which has another ETag.
+	etag = []byte("version2")
 	response = send(1, false, last, message.AppJSON)
+	etag = []byte("version1")
 	require.Empty(t, delivered)
 	require.Equal(t, codes.GET, response.Code())
 	block, err := response.GetOptionUint32(message.Block2)
