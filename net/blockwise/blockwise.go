@@ -376,6 +376,11 @@ type sendingMessage struct {
 	// representation is delivered as that notification. It does not change
 	// once the entry is stored.
 	continuationOf *observeContinuation
+	// continuationAnswered is set, under mutex, by the first reply that ends
+	// the continuation and is delivered or dropped for it; a concurrent
+	// reply to the same continuation is then dropped, so the notification is
+	// delivered at most once.
+	continuationAnswered bool
 	// generation is the generation of the FETCH Observe registration whose
 	// response this transfer sends. A transfer of an older registration never
 	// replaces it.
@@ -5492,11 +5497,12 @@ func (b *BlockWise[C]) processReceivedMessage(
 // handleContinuationReplyWithoutBlock2 handles r, a response without Block2,
 // when it answers the continuation of a notification (RFC 7959 section 2.6),
 // as when the server answers it with an error or answers a restarted one in a
-// single message. The continuation ends with it. A success response is the
-// representation, delivered as the notification; any other response is
-// dropped: it answers the continuation, not the observation, and delivered
-// with the observation token but without Observe it would end the observation
-// (RFC 7641 section 3.2). It reports whether r answered a continuation.
+// single message. The continuation ends with it, and so does the transfer it
+// continued. A success response is the representation, delivered as the
+// notification; any other response is dropped: it answers the continuation,
+// not the observation, and delivered with the observation token but without
+// Observe it would end the observation (RFC 7641 section 3.2). It reports
+// whether r answered a continuation.
 func (b *BlockWise[C]) handleContinuationReplyWithoutBlock2(
 	w *responsewriter.ResponseWriter[C], r *pool.Message, next func(w *responsewriter.ResponseWriter[C], r *pool.Message),
 	exchangeKey blockwiseKey, remoteAddr net.Addr,
@@ -5508,17 +5514,21 @@ func (b *BlockWise[C]) handleContinuationReplyWithoutBlock2(
 	if element == nil {
 		return false
 	}
-	sending := element.Data()
-	sending.mutex.Lock()
-	continuation := sending.continuationOf
-	matches := continuation != nil && sending.Message != nil && sending.trackedRequest &&
-		(sending.peerEndpoint == "" || remoteAddr != nil && sending.peerEndpoint == remoteAddr.String())
-	sending.mutex.Unlock()
-	if !matches {
+	continuation, first := element.Data().claimContinuationReply(remoteAddr)
+	if continuation == nil {
 		return false
 	}
+	if !first {
+		// Another reply to the continuation, handled at the same time,
+		// ends it and is the one delivered.
+		if b.debug != nil {
+			b.debugf("blockwise: drop reply code=%v to continuation token=%x of observation token=%x: answered already", r.Code(), r.Token(), continuation.token)
+		}
+		return true
+	}
 	b.deleteSendingMessageIfCurrent(exchangeKey, element)
-	if r.Code() >= codes.Created && r.Code() < codes.BadRequest {
+	b.deleteReceivedMessage(exchangeKey)
+	if isSuccessResponse(r.Code()) {
 		r.SetToken(continuation.token)
 		r.SetObserve(continuation.observe)
 		next(w, r)
@@ -5528,6 +5538,41 @@ func (b *BlockWise[C]) handleContinuationReplyWithoutBlock2(
 		b.debugf("blockwise: drop reply code=%v to continuation token=%x of observation token=%x", r.Code(), r.Token(), continuation.token)
 	}
 	return true
+}
+
+// claimContinuationReply returns the notification whose continuation sending
+// is, if a reply from remoteAddr answers it, and reports whether this reply
+// is the first to claim it. Only the first one ends the continuation and is
+// delivered or dropped for it.
+func (s *sendingMessage) claimContinuationReply(remoteAddr net.Addr) (*observeContinuation, bool) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	if s.continuationOf == nil || s.Message == nil || !s.trackedRequest ||
+		s.peerEndpoint != "" && (remoteAddr == nil || s.peerEndpoint != remoteAddr.String()) {
+		return nil, false
+	}
+	first := !s.continuationAnswered
+	s.continuationAnswered = true
+	return s.continuationOf, first
+}
+
+// claimContinuation claims the continuation stored under key for a reply from
+// remoteAddr that ends it, see claimContinuationReply. It reports false when
+// the continuation is gone or another reply claimed it.
+func (b *BlockWise[C]) claimContinuation(key blockwiseKey, remoteAddr net.Addr) bool {
+	element := b.sendingMessagesCache.Load(key)
+	if element == nil {
+		return false
+	}
+	continuation, first := element.Data().claimContinuationReply(remoteAddr)
+	return continuation != nil && first
+}
+
+// isSuccessResponse reports whether code is a 2.xx response code: only a
+// success response to a continuation is the representation of its
+// notification.
+func isSuccessResponse(code codes.Code) bool {
+	return code >= codes.Created && code < codes.BadRequest
 }
 
 func blockProtectionIdentityFor(r *pool.Message) blockProtectionIdentity {
@@ -5630,6 +5675,16 @@ func (b *BlockWise[C]) processReceivedBlock(w *responsewriter.ResponseWriter[C],
 	if startsTransfer {
 		observe, _ := r.Observe()
 		token, deadline, err := b.handleObserveResponse(sentRequest, observe, block.remoteAddr)
+		if errors.Is(err, ErrSendingMessagesCacheFull) {
+			// Nothing is kept for the notification. It is reported as
+			// handled, so a confirmable one is acknowledged, not reset, which
+			// would cancel the observation (RFC 7641 section 3.6): the next
+			// notification brings the representation again.
+			if b.debug != nil {
+				b.debugf("blockwise: drop notification token=%x: %v", block.token, err)
+			}
+			return matchedRequest, nil
+		}
 		if err != nil {
 			return matchedRequest, fmt.Errorf("cannot process message: %w", err)
 		}
@@ -5638,6 +5693,20 @@ func (b *BlockWise[C]) processReceivedBlock(w *responsewriter.ResponseWriter[C],
 	}
 
 	return matchedRequest, b.processReceivedBlockRetryingEndedTransfer(w, r, next, block, sentRequest, validUntil, startsTransfer)
+}
+
+// endContinuation ends the continuation that r, a response that is not the
+// representation of its notification, answers, and the transfer the
+// continuation continued, and drops r.
+func (b *BlockWise[C]) endContinuation(r *pool.Message, block receivedBlock) {
+	key := receivedMessageSendingKey(block.exchangeKey, block.sendingKey)
+	if b.claimContinuation(key, block.remoteAddr) {
+		b.deleteSendingMessage(key)
+		b.deleteReceivedMessage(block.exchangeKey)
+	}
+	if b.debug != nil {
+		b.debugf("blockwise: drop reply code=%v num=%d to continuation token=%x of observation token=%x", r.Code(), block.num, block.token, block.continuation.token)
+	}
 }
 
 // classifyObserveBlock reports whether the Block2 response r starts a
@@ -5650,12 +5719,26 @@ func (b *BlockWise[C]) classifyObserveBlock(r *pool.Message, block *receivedBloc
 		// Observe in it or restarts the transfer at block 0. It is never a
 		// notification, and the representation goes to the observation.
 		block.continuation = continuation
+		if !isSuccessResponse(r.Code()) {
+			// An error with Block2, such as 4.08, answers the continuation,
+			// not the observation: its payload is no block of the
+			// representation, and delivered under the observation token it
+			// would end the observation (RFC 7641 section 3.2). The
+			// continuation ends, as with an error without Block2.
+			b.endContinuation(r, *block)
+			return false, true
+		}
 		return false, false
 	}
 	if block.blockType != message.Block2 || !isObserveResponse(r) {
 		return false, false
 	}
 	if block.num == 0 {
+		// Also the first block with Observe of the response to a
+		// deregistration: its rest is fetched with a token of its own too,
+		// since replies with Observe on the token of a deregistration in
+		// flight are taken for late notifications. The response is still
+		// delivered with the token of the deregistration.
 		return true, false
 	}
 	if !isObserveRegistration(sentRequest) {
@@ -5821,11 +5904,8 @@ func (b *BlockWise[C]) handleUncachedReceivedBlock(
 			// (RFC 9175 section 3.2): the handler does not see Request-Tag.
 			r.Remove(message.RequestTag)
 		}
-		if block.continuation != nil {
-			// A continuation answered in one block, as when it was restarted
-			// and the representation now fits one, ends with it.
-			deliverAsNotification(r, block)
-			b.deleteSendingMessage(receivedMessageSendingKey(block.exchangeKey, block.sendingKey))
+		if block.continuation != nil && !b.endContinuationWithBlock(r, block) {
+			return true, nil
 		}
 		next(w, r)
 		return true, nil
@@ -5835,6 +5915,23 @@ func (b *BlockWise[C]) handleUncachedReceivedBlock(
 		return true, b.sendReceivedBlockContinue(w, r, block, sentRequest, 0)
 	}
 	return false, nil
+}
+
+// endContinuationWithBlock ends the continuation that r answers in one block,
+// as when the continuation was restarted and the representation now fits one,
+// and makes r its notification. It reports false, for r to be dropped, when
+// another reply ended the continuation: only the first is delivered.
+func (b *BlockWise[C]) endContinuationWithBlock(r *pool.Message, block receivedBlock) bool {
+	key := receivedMessageSendingKey(block.exchangeKey, block.sendingKey)
+	if !b.claimContinuation(key, block.remoteAddr) {
+		if b.debug != nil {
+			b.debugf("blockwise: drop block num=%d to continuation token=%x: answered already", block.num, block.token)
+		}
+		return false
+	}
+	deliverAsNotification(r, block)
+	b.deleteSendingMessage(key)
+	return true
 }
 
 func forwardUncachedBlock(request *pool.Message, block receivedBlock) (bool, error) {

@@ -29,10 +29,6 @@ type observeBlock2Client struct {
 	// handled is what the last receive reported: a confirmable response
 	// that is handled is acknowledged, otherwise it is reset.
 	handled bool
-	// errs collects the errors reported, when expectErrors is set; otherwise
-	// an error fails the test.
-	expectErrors bool
-	errs         []error
 }
 
 func newObserveBlock2Client(t *testing.T, code codes.Code, token message.Token, body []byte) *observeBlock2Client {
@@ -48,12 +44,7 @@ func newObserveBlock2Client(t *testing.T, code codes.Code, token message.Token, 
 	c.registration.SetObserve(0)
 	// The observation is tracked outside the blockwise layer, as by the
 	// observation handler of a connection.
-	c.bw = New(newTestClient(), time.Hour, func(err error) {
-		if !c.expectErrors {
-			t.Error(err)
-		}
-		c.errs = append(c.errs, err)
-	}, func(tok message.Token) (*pool.Message, bool) {
+	c.bw = New(newTestClient(), time.Hour, func(err error) { t.Error(err) }, func(tok message.Token) (*pool.Message, bool) {
 		if !bytes.Equal(tok, token) {
 			return nil, false
 		}
@@ -379,6 +370,7 @@ func TestObserveBlock2ContinuationReplyWithoutBlock2(t *testing.T) {
 		require.Len(t, c.delivered, 1)
 		c.requireDelivered(0, 7, short)
 		require.Zero(t, c.bw.sendingMessagesCache.Length(), "the continuation ends with its reply")
+		require.Zero(t, c.bw.receivingMessagesCache.Length(), "the transfer ends with its continuation")
 	})
 
 	t.Run("error 4.08", func(t *testing.T) {
@@ -386,6 +378,7 @@ func TestObserveBlock2ContinuationReplyWithoutBlock2(t *testing.T) {
 		req := c.receive(c.block(token, 0, 7))
 		continuation := req.Token()
 		require.Equal(t, 1, c.bw.sendingMessagesCache.Length())
+		require.Equal(t, 1, c.bw.receivingMessagesCache.Length(), "block 0 starts the transfer")
 
 		acquired := c.acquired()
 		resp := pool.NewMessage(context.Background())
@@ -395,6 +388,7 @@ func TestObserveBlock2ContinuationReplyWithoutBlock2(t *testing.T) {
 		require.True(t, c.handled, "a confirmable reply must be acknowledged, not reset")
 		require.Empty(t, c.delivered, "an error answers the continuation, not the observation")
 		require.Zero(t, c.bw.sendingMessagesCache.Length(), "the continuation ends with its reply")
+		require.Zero(t, c.bw.receivingMessagesCache.Length(), "the transfer ends with its continuation")
 		require.Equal(t, acquired, c.acquired(), "a dropped reply must not leak pooled messages")
 
 		// The observation goes on: the next notification is reassembled.
@@ -438,21 +432,146 @@ func TestObserveBlock2LaterBlockWhoseTransferEndsIsDropped(t *testing.T) {
 	require.Zero(t, c.bw.receivingMessagesCache.Length())
 }
 
-// A notification whose continuation cannot be stored is refused before any
-// state is kept for it, so the server can send it again.
-func TestObserveBlock2NotificationRefusedWhenSendingCacheIsFull(t *testing.T) {
+// A notification whose continuation cannot be stored is dropped before any
+// state is kept for it. It is reported as handled, so a confirmable one is
+// acknowledged, not reset, which would cancel the observation (RFC 7641
+// section 3.6); the next notification brings the representation again.
+func TestObserveBlock2NotificationDroppedWhenSendingCacheIsFull(t *testing.T) {
 	token := message.Token{0x42}
-	c := newObserveBlock2Client(t, codes.GET, token, bytes.Repeat([]byte("0123456789abcdef"), 2))
-	c.expectErrors = true
+	body := bytes.Repeat([]byte("0123456789abcdef"), 2)
+	c := newObserveBlock2Client(t, codes.GET, token, body)
 	c.bw.SetSendingMessagesCacheMaxEntries(1)
 	fillSendingMessagesCache(t, c.bw, testKey(1))
 
 	acquired := c.acquired()
 	require.Nil(t, c.receive(c.block(token, 0, 7)))
-	require.NotEmpty(t, c.errs)
-	require.ErrorIs(t, c.errs[len(c.errs)-1], ErrSendingMessagesCacheFull)
+	require.True(t, c.handled, "a confirmable notification must be acknowledged, not reset")
 	require.Empty(t, c.delivered)
 	require.Equal(t, 1, c.bw.sendingMessagesCache.Length(), "no continuation is stored")
 	require.Zero(t, c.bw.receivingMessagesCache.Length(), "no transfer is started")
-	require.Equal(t, acquired, c.acquired(), "a refused notification must not leak pooled messages")
+	require.Equal(t, acquired, c.acquired(), "a dropped notification must not leak pooled messages")
+
+	// The observation goes on: once there is room, the next notification is
+	// reassembled.
+	c.bw.deleteSendingMessage(testKey(1))
+	req := c.receive(c.block(token, 0, 8))
+	require.NotNil(t, req)
+	for req != nil {
+		req = c.receive(c.blockWithoutObserve(req.Token(), requestedBlock(t, req)))
+	}
+	require.Len(t, c.delivered, 1)
+	c.requireDelivered(0, 8, body)
+}
+
+// An error reply that carries Block2, as a 4.08 with the Block2 option of the
+// request, answers the continuation, not the observation: its payload is no
+// block of the representation, and delivered under the observation token it
+// would end the observation (RFC 7641 section 3.2). It is dropped as handled
+// and the continuation ends with its transfer, whether the transfer has blocks
+// already or not.
+func TestObserveBlock2ContinuationErrorWithBlock2(t *testing.T) {
+	token := message.Token{0x42}
+	body := bytes.Repeat([]byte("0123456789abcdef"), 3)
+	errorReply := func(t *testing.T, continuation message.Token, num int64) *pool.Message {
+		block, err := EncodeBlockOption(SZX16, num, false)
+		require.NoError(t, err)
+		resp := pool.NewMessage(context.Background())
+		resp.SetCode(codes.RequestEntityIncomplete)
+		resp.SetToken(continuation)
+		resp.SetContentFormat(message.TextPlain)
+		resp.SetOptionUint32(message.Block2, block)
+		resp.SetBody(bytes.NewReader([]byte("missing")))
+		return resp
+	}
+	for _, tc := range []struct {
+		name string
+		// lost removes the transfer of block 0 before the reply comes, so
+		// the reply finds none.
+		lost bool
+		num  int64
+	}{
+		{name: "in transfer", num: 1},
+		{name: "without transfer", lost: true, num: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newObserveBlock2Client(t, codes.GET, token, body)
+			req := c.receive(c.block(token, 0, 7))
+			require.NotNil(t, req)
+			continuation := req.Token()
+			if tc.lost {
+				_, loaded := c.bw.receivingMessagesCache.LoadAndDelete(tokenExchangeKey(continuation))
+				require.True(t, loaded)
+			}
+
+			acquired := c.acquired()
+			require.Nil(t, c.receive(errorReply(t, continuation, tc.num)))
+			require.True(t, c.handled, "a confirmable reply must be acknowledged, not reset")
+			require.Empty(t, c.delivered, "an error answers the continuation, not the observation")
+			require.Zero(t, c.bw.sendingMessagesCache.Length(), "the continuation ends with its reply")
+			require.Zero(t, c.bw.receivingMessagesCache.Length(), "the transfer ends with its continuation")
+			require.Equal(t, acquired, c.acquired(), "a dropped reply must not leak pooled messages")
+
+			// The observation goes on: the next notification is reassembled.
+			req = c.receive(c.block(token, 0, 8))
+			require.NotNil(t, req)
+			for req != nil {
+				req = c.receive(c.blockWithoutObserve(req.Token(), requestedBlock(t, req)))
+			}
+			require.Len(t, c.delivered, 1)
+			c.requireDelivered(0, 8, body)
+		})
+	}
+}
+
+// Two replies to the same continuation that are handled at the same time
+// both find its entry before either ends it. Only the first is delivered as
+// the notification; the other is dropped as handled. The second reply is
+// handled here with the entry the first one removed put back, as it is when
+// the second loaded it before the first removed it.
+func TestObserveBlock2ConcurrentRepliesToContinuationDeliverOnce(t *testing.T) {
+	token := message.Token{0x42}
+	body := bytes.Repeat([]byte("0123456789abcdef"), 2)
+	short := []byte("short")
+	for _, tc := range []struct {
+		name  string
+		reply func(t *testing.T, continuation message.Token) *pool.Message
+	}{
+		{name: "without Block2", reply: func(_ *testing.T, continuation message.Token) *pool.Message {
+			resp := pool.NewMessage(context.Background())
+			resp.SetCode(codes.Content)
+			resp.SetToken(continuation)
+			resp.SetContentFormat(message.AppOctets)
+			resp.SetBody(bytes.NewReader(short))
+			return resp
+		}},
+		{name: "in one block", reply: func(t *testing.T, continuation message.Token) *pool.Message {
+			return blockOf(t, short, continuation, 0)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newObserveBlock2Client(t, codes.GET, token, body)
+			req := c.receive(c.block(token, 0, 7))
+			require.NotNil(t, req)
+			continuation := req.Token()
+			key := tokenExchangeKey(continuation)
+			// The transfer was lost, so a reply in one block finds none.
+			_, loaded := c.bw.receivingMessagesCache.LoadAndDelete(key)
+			require.True(t, loaded)
+			element := c.bw.sendingMessagesCache.Load(key)
+			require.NotNil(t, element)
+
+			require.Nil(t, c.receive(tc.reply(t, continuation)))
+			require.True(t, c.handled)
+			require.Len(t, c.delivered, 1)
+			c.requireDelivered(0, 7, short)
+			require.Nil(t, c.bw.sendingMessagesCache.Load(key), "the first reply ends the continuation")
+
+			_, loaded = c.bw.sendingMessagesCache.LoadOrStore(key, element)
+			require.False(t, loaded)
+			require.Nil(t, c.receive(tc.reply(t, continuation)))
+			require.True(t, c.handled, "a confirmable reply must be acknowledged, not reset")
+			require.Len(t, c.delivered, 1, "the notification is delivered once")
+			require.Zero(t, c.bw.receivingMessagesCache.Length())
+		})
+	}
 }
