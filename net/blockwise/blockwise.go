@@ -377,6 +377,15 @@ type sendingMessage struct {
 	// from the cache clears.
 	local        bool
 	localCounted atomic.Bool
+	// tokenless marks the response to a request without a token. Such a
+	// transfer is stored under a key derived from the request itself, so
+	// invalidateObservationTransfers drops it rather than only unindexing it.
+	// It is set before the transfer is stored and does not change.
+	tokenless bool
+	// requestKey is the matching key that the transfer was stored with, which
+	// omits Observe; unlike matchingKey, it does not change, so a tokenless
+	// transfer is matched by it also once it is no longer indexed.
+	requestKey blockwiseKey
 	// block1 is the progress of the upload of a request sent in Block1
 	// blocks. It changes only under mutex.
 	block1 block1Progress
@@ -502,6 +511,9 @@ type sendingMatch struct {
 	// local marks a request that the application sent with WriteMessage; see
 	// sendingMessage.local.
 	local bool
+	// tokenless marks the response to a request without a token; see
+	// sendingMessage.tokenless.
+	tokenless bool
 }
 
 func newSendingMessage(msg *pool.Message) *sendingMessage {
@@ -2585,38 +2597,62 @@ func (b *BlockWise[C]) trackWrittenResponseReserving(response *pool.Message, end
 	return sendingMatch{identity: identity}, release, nil
 }
 
-// invalidateObservationTransfers invalidates cached GET transfers for an endpoint
-// and OSCORE identity. When matchingKey is non-nil, it further restricts by request key.
+// invalidateObservationTransfers invalidates the cached transfers of responses
+// to GET requests of an endpoint and OSCORE identity, so that a Block2
+// continuation does not combine blocks of two representations (RFC 7959
+// sections 2.4 and 2.6). When matchingKey is non-nil, as for an Observe
+// registration, only the transfers of that request are invalidated. When it is
+// nil, as for a notification written with WriteMessage, which does not say
+// which resource it belongs to, the transfers of every resource of that
+// endpoint and identity are invalidated; transfers of other OSCORE identities,
+// or of unprotected requests when the notification is protected and the other
+// way round, are kept.
+//
+// The transfer of a request without a token is stored under a key derived
+// from the request (scoped to its OSCORE identity), which a later request of
+// the same resource maps to again, so it is dropped, also when it was
+// completed through a changed token and is no longer indexed. The transfer of
+// a request with a token is only unindexed: a continuation with another token
+// no longer finds it, while one with the original token still does.
 func (b *BlockWise[C]) invalidateObservationTransfers(endpoint string, matchingKey *blockwiseKey, identity blockProtectionIdentity) {
 	var drop map[blockwiseKey]*cache.Element[*sendingMessage]
 	b.sendingMessagesCache.Range(func(key blockwiseKey, element *cache.Element[*sendingMessage]) bool {
 		sending := element.Data()
-		// requestCode, endpoint and identity are set before the transfer is
-		// stored, so other transfers are skipped without taking their lock.
+		// requestCode, endpoint, identity, tokenless and requestKey are set
+		// before the transfer is stored, so other transfers are skipped
+		// without taking their lock.
 		if sending.requestCode != codes.GET || sending.endpoint != endpoint || sending.identity != identity {
 			return true
 		}
-		sending.mutex.Lock()
-		sendingMatchingKey := sending.matchingKey.Load()
-		if !sendingMatchingKey.isZero() &&
-			(matchingKey == nil || sendingMatchingKey == *matchingKey) {
-			if key == sendingMatchingKey {
-				if drop == nil {
-					drop = make(map[blockwiseKey]*cache.Element[*sendingMessage])
-				}
-				drop[key] = element
+		if b.invalidateObservationTransfer(key, sending, matchingKey) {
+			if drop == nil {
+				drop = make(map[blockwiseKey]*cache.Element[*sendingMessage])
 			}
-			sending.matchingKey.Store(blockwiseKey{})
-			// Unindex before unlocking so that no lookup counts the transfer
-			// once it cannot be continued.
-			b.unindexBlock2Transfer(key, sending)
+			drop[key] = element
 		}
-		sending.mutex.Unlock()
 		return true
 	})
 	for key, element := range drop {
 		b.deleteSendingMessageIfCurrent(key, element)
 	}
+}
+
+// invalidateObservationTransfer unindexes the transfer sending, stored under
+// key, when it answers the request of matchingKey, or any request when
+// matchingKey is nil; see invalidateObservationTransfers. It reports whether
+// the transfer is to be dropped: a tokenless one of that request, or of any
+// request, also when it is no longer indexed.
+func (b *BlockWise[C]) invalidateObservationTransfer(key blockwiseKey, sending *sendingMessage, matchingKey *blockwiseKey) bool {
+	sending.mutex.Lock()
+	sendingMatchingKey := sending.matchingKey.Load()
+	if !sendingMatchingKey.isZero() && (matchingKey == nil || sendingMatchingKey == *matchingKey) {
+		sending.matchingKey.Store(blockwiseKey{})
+		// Unindex before unlocking so that no lookup counts the transfer
+		// once it cannot be continued.
+		b.unindexBlock2Transfer(key, sending)
+	}
+	sending.mutex.Unlock()
+	return sending.tokenless && (matchingKey == nil || sending.requestKey == *matchingKey)
 }
 
 // invalidateFetchObservationTransfers drops cached responses of the FETCH
@@ -4024,6 +4060,7 @@ func (b *BlockWise[C]) handleReceivedMessage(
 	match := getSendingMatch(&ctx.requestKeys, w.Message(), ctx.identity)
 	match.payload = received.payload.or(assembledPayload)
 	match.reserved = reservation.coversOwnResponse()
+	match.tokenless = len(received.token) == 0
 	// The response to a FETCH registration is stored as a notification of
 	// the registration: only while it is current. A request replaces or ends
 	// an observation with its token (RFC 7641 section 4.1) only once the
@@ -4687,6 +4724,8 @@ func (b *BlockWise[C]) startSendingTransfer(w *responsewriter.ResponseWriter[C],
 	sending.endpoint = match.endpoint
 	sending.identity = match.identity
 	sending.local = match.local
+	sending.tokenless = match.tokenless
+	sending.requestKey = match.key
 	if isRequestCode(sendingMessage.Code()) {
 		sending.block1.recordFirst(sendingMessage)
 		sending.protectedRequest = originalSendingMessage.HasOption(message.OSCORE)
