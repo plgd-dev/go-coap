@@ -209,6 +209,10 @@ type qBlockRoute struct {
 	messageLimit int64
 	messageReady chan struct{}
 	done         chan struct{}
+	// observation is the observation instance whose notifications the
+	// route receives (see observationinstance), or nil. It does not change
+	// once the route is opened.
+	observation any
 }
 
 // qBlockQueuedResponse is a response queued in a qBlockRoute, with the time it
@@ -428,6 +432,12 @@ func (r *qBlockRoute) closeWithError(err error) {
 	r.messages = nil
 }
 
+// observationEnded reports whether the route receives the notifications of
+// an observation that has ended.
+func (r *qBlockRoute) observationEnded() bool {
+	return r.observation != nil && observationinstance.Ended(r.observation)
+}
+
 func (cc *Conn) failQBlockRoute(token message.Token, err error) {
 	cc.qRoutesMu.Lock()
 	route := cc.qRoutes[string(token)]
@@ -458,6 +468,17 @@ func (r *qBlockRoute) RetireAliases(token message.Token) {
 
 // OpenQBlockExchange reserves a full token for the lifetime of a Q body.
 func (cc *Conn) OpenQBlockExchange(ctx context.Context, token message.Token) (blockwise.QBlockExchange, error) {
+	route, err := cc.openQBlockExchange(ctx, token, nil)
+	if err != nil {
+		// Not a nil *qBlockRoute in a non-nil interface.
+		return nil, err
+	}
+	return route, nil
+}
+
+// openQBlockExchange is OpenQBlockExchange for a route that receives the
+// notifications of the observation instance, if not nil.
+func (cc *Conn) openQBlockExchange(ctx context.Context, token message.Token, instance any) (*qBlockRoute, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -487,6 +508,7 @@ func (cc *Conn) OpenQBlockExchange(ctx context.Context, token message.Token) (bl
 		cc: cc, contextDone: ctx.Done(), tokens: map[string]struct{}{key: {}},
 		maxTokens:    qRouteMaxTokens(cc.qParameters.MaxPayloads),
 		messageLimit: max(32, 2*cc.qParameters.MaxPayloads), messageReady: make(chan struct{}, 1), done: make(chan struct{}),
+		observation: instance,
 	}
 	route.stopContext = context.AfterFunc(ctx, func() { route.closeWithError(ctx.Err()) })
 	cc.qRoutes[key] = route
@@ -502,6 +524,14 @@ func (cc *Conn) routeQBlockResponse(msg *pool.Message) bool {
 	route := cc.qRoutes[string(msg.Token())]
 	cc.qRoutesMu.Unlock()
 	if route == nil {
+		return false
+	}
+	if route.observationEnded() {
+		// The observation has ended, and CancelObservation is about to
+		// close its route. The response may answer a later request or
+		// registration with the token, so the route does not take it: it
+		// is closed now, and the response is dispatched by its token.
+		route.Close()
 		return false
 	}
 	cc.qBlockPeerProgress()
@@ -896,7 +926,8 @@ func (cc *Conn) prepareQBlockNotification(req, msg *pool.Message) (blockwise.QBl
 		cc.ReleaseMessage(req)
 		return nil, nil
 	}
-	exchange, err := cc.OpenQBlockExchange(cc.Context(), req.Token())
+	instance, _ := observationinstance.From(req.Context())
+	exchange, err := cc.openQBlockExchange(cc.Context(), req.Token(), instance)
 	if err != nil {
 		cc.ReleaseMessage(req)
 		cc.errors(err)

@@ -55,6 +55,10 @@ const (
 	lastBlockReply = "last block"
 	// shortBody is a representation that fits one block.
 	shortBody = "short"
+	// withoutBlock2 and contentWithoutBlock2 name the cases that end a
+	// continuation with a reply without Block2.
+	withoutBlock2        = "without Block2"
+	contentWithoutBlock2 = "2.05 without Block2"
 )
 
 type observedNotification struct {
@@ -245,7 +249,7 @@ var observationInstanceReplies = []struct {
 	name  string
 	reply func(c *observationInstanceClient, continuation message.Token) *pool.Message
 }{
-	{name: "2.05 without Block2", reply: func(_ *observationInstanceClient, continuation message.Token) *pool.Message {
+	{name: contentWithoutBlock2, reply: func(_ *observationInstanceClient, continuation message.Token) *pool.Message {
 		return continuationReply(continuation, codes.Content, []byte(shortBody))
 	}},
 	{name: lastBlockReply, reply: func(c *observationInstanceClient, continuation message.Token) *pool.Message {

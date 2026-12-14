@@ -27,7 +27,7 @@ func TestObserveBlock2ContinuationErrorFailsDo(t *testing.T) {
 		name   string
 		block2 bool
 	}{
-		{name: "without Block2"},
+		{name: withoutBlock2},
 		{name: "with Block2", block2: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -197,4 +197,72 @@ func TestObserveBlock2SendingCacheFullWithoutDo(t *testing.T) {
 	require.NotEqual(t, codes.GET, w.Message().Code(), "no further block may be requested")
 	require.NotEqual(t, message.Reset, w.Message().Type(), "the notification is not reset")
 	require.Equal(t, 1, bw.sendingMessagesCache.Length(), "only the filler entry is kept")
+}
+
+// A Do with Observe, such as a deregistration, returns before the rest of its
+// response, which a continuation fetches under a token of its own, arrives.
+// The reply that completes the continuation then answers no request: it is
+// dropped as handled rather than delivered by the token of the Do, which a
+// later request or observation may reuse, whether it completes the response
+// in one message, restarts it in one block or is its last block.
+func TestObserveBlock2ContinuationOfReturnedDoIsDropped(t *testing.T) {
+	body := bytes.Repeat([]byte("0123456789abcdef"), 2)
+	for _, tc := range []struct {
+		name  string
+		reply func(continuation message.Token) *pool.Message
+	}{
+		{name: withoutBlock2, reply: func(continuation message.Token) *pool.Message {
+			return continuationReply(continuation, codes.Content, body)
+		}},
+		{name: "restarted in one block", reply: func(continuation message.Token) *pool.Message {
+			return blockOf(t, []byte(shortBody), continuation, 0)
+		}},
+		{name: lastBlockReply, reply: func(continuation message.Token) *pool.Message {
+			return blockOf(t, body, continuation, 1)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cc := newTestClient()
+			bw := New(cc, time.Minute, func(error) {}, nil)
+			remote := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5683}
+			request := cc.AcquireMessage(context.Background())
+			defer cc.ReleaseMessage(request)
+			request.SetCode(codes.GET)
+			request.SetToken(message.Token("returned-do"))
+			require.NoError(t, request.SetPath("/resource"))
+			request.SetObserve(1)
+
+			var delivered []*pool.Message
+			receive := func(resp *pool.Message) (*pool.Message, bool) {
+				w := responsewriter.New(cc.AcquireMessage(context.Background()), cc)
+				handled := bw.HandleWithResult(w, resp, SZX16, 1152, remote,
+					func(_ *responsewriter.ResponseWriter[*testClient], r *pool.Message) {
+						delivered = append(delivered, r)
+					})
+				return w.Message(), handled
+			}
+			errNoResponse := errors.New("no response")
+			var continuation message.Token
+			_, err := bw.Do(request, SZX16, 1152, remote, func(*pool.Message) (*pool.Message, error) {
+				first := blockOf(t, body, request.Token(), 0)
+				first.SetObserve(5)
+				// The piggybacked response to the request.
+				first.SetMatchedByMessageID(true)
+				next, _ := receive(first)
+				defer cc.ReleaseMessage(next)
+				require.Equal(t, codes.GET, next.Code(), "the rest of the response is fetched")
+				continuation = append(message.Token(nil), next.Token()...)
+				return nil, errNoResponse
+			})
+			require.ErrorIs(t, err, errNoResponse)
+			require.NotNil(t, continuation)
+
+			next, handled := receive(tc.reply(continuation))
+			cc.ReleaseMessage(next)
+			require.True(t, handled, "the reply answers the continuation, so a confirmable one is acknowledged")
+			require.Empty(t, delivered, "the rest of the response of a Do that returned must not be delivered")
+			require.Zero(t, bw.sendingMessagesCache.Length(), "the continuation ends with its reply")
+			require.Zero(t, bw.receivingMessagesCache.Length(), "the transfer ends with its continuation")
+		})
+	}
 }

@@ -14,6 +14,7 @@ import (
 	"github.com/plgd-dev/go-coap/v3/net/blockwise"
 	"github.com/plgd-dev/go-coap/v3/options"
 	"github.com/plgd-dev/go-coap/v3/udp"
+	"github.com/plgd-dev/go-coap/v3/udp/client"
 	"github.com/plgd-dev/go-coap/v3/udp/coder"
 	"github.com/stretchr/testify/require"
 )
@@ -207,22 +208,7 @@ func TestConnRequestContinuationNotDeliveredToLaterObservation(t *testing.T) {
 	cc, err := udp.Dial(conn.LocalAddr().String(), options.WithBlockwise(true, blockwise.SZX16, 5*time.Second))
 	require.NoError(t, err)
 	defer func() { _ = cc.Close() }()
-
-	doCtx, doCancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
-	defer doCancel()
-	req, err := cc.NewGetRequest(doCtx, "/obs")
-	require.NoError(t, err)
-	defer cc.ReleaseMessage(req)
-	token := append(message.Token(nil), req.Token()...)
-	req.SetType(message.Confirmable)
-	req.SetObserve(1)
-	_, err = cc.Do(req)
-	require.ErrorIs(t, err, context.DeadlineExceeded, "the rest of the response does not come in time")
-	select {
-	case <-srv.continuation:
-	case <-time.After(3 * time.Second):
-		require.FailNow(t, "the rest of the response is not requested")
-	}
+	token := doUntilContinuation(t, cc, srv)
 
 	obsCtx, obsCancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer obsCancel()
@@ -256,13 +242,96 @@ func TestConnRequestContinuationNotDeliveredToLaterObservation(t *testing.T) {
 	}
 }
 
+// doUntilContinuation sends a Do with Observe, as a deregistration, to srv,
+// and ends it once srv got the request for the rest of the response, before
+// the rest arrives. It returns the token of the Do.
+func doUntilContinuation(t *testing.T, cc *client.Conn, srv *lateContinuationServer) message.Token {
+	t.Helper()
+	// The deadline only bounds the test: the Do is canceled once the rest
+	// of its response is requested.
+	doCtx, doCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer doCancel()
+	req, err := cc.NewGetRequest(doCtx, "/obs")
+	require.NoError(t, err)
+	defer cc.ReleaseMessage(req)
+	token := append(message.Token(nil), req.Token()...)
+	req.SetType(message.Confirmable)
+	req.SetObserve(1)
+	done := make(chan error, 1)
+	go func() {
+		resp, errD := cc.Do(req)
+		if resp != nil {
+			cc.ReleaseMessage(resp)
+		}
+		done <- errD
+	}()
+	select {
+	case <-srv.continuation:
+	case err = <-done:
+		require.FailNow(t, "the Do returned before the rest of its response was requested", "error: %v", err)
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "the rest of the response is not requested")
+	}
+	doCancel()
+	require.ErrorIs(t, <-done, context.Canceled, "the Do returns before the rest of its response arrives")
+	return token
+}
+
+// TestConnRequestContinuationNotDeliveredToLaterRequest covers a Do with
+// Observe, as a deregistration, whose response starts in a piggybacked first
+// block with Observe, and which returns before the rest of it arrives. The
+// rest, fetched by a continuation with a token of its own, answers only that
+// Do: it is not the response to a later request with the same token.
+func TestConnRequestContinuationNotDeliveredToLaterRequest(t *testing.T) {
+	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	require.NoError(t, err)
+	defer func() { _ = conn.Close() }()
+
+	old := bytes.Repeat([]byte("0123456789abcdef"), 2)
+	srv := &lateContinuationServer{
+		conn:         conn,
+		old:          old,
+		continuation: make(chan struct{}),
+		registered:   make(chan struct{}),
+		restAcked:    make(chan struct{}),
+	}
+	// The later request waits for its response while the rest arrives.
+	close(srv.registered)
+	served := make(chan error, 1)
+	go func() { served <- srv.serve() }()
+
+	cc, err := udp.Dial(conn.LocalAddr().String(), options.WithBlockwise(true, blockwise.SZX16, 5*time.Second))
+	require.NoError(t, err)
+	defer func() { _ = cc.Close() }()
+	token := doUntilContinuation(t, cc, srv)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	req, err := cc.NewGetRequest(ctx, "/obs")
+	require.NoError(t, err)
+	defer cc.ReleaseMessage(req)
+	req.SetToken(token)
+	req.SetType(message.Confirmable)
+	resp, err := cc.Do(req)
+	require.NoError(t, err)
+	defer cc.ReleaseMessage(resp)
+	body, err := resp.ReadBody()
+	require.NoError(t, err)
+	require.Equal(t, []byte("after"), body, "the rest of the response to the Do must not answer the later request")
+	require.NoError(t, cc.Close())
+	require.NoError(t, conn.Close())
+	require.NoError(t, <-served)
+}
+
 // lateContinuationServer answers a Do with Observe with the first block of a
 // response, with Observe, and acknowledges the request for its next block
 // without answering it. It answers the registration of an observation with
 // the token of the Do in one message, and once registered is closed, it
 // sends the rest of the old response to the continuation, as confirmable,
 // and, once the client acknowledges it, a notification "after" to the
-// observation.
+// observation. It acknowledges a later request without Observe with the
+// token of the Do, sends the rest the same way, and then answers that request
+// with "after".
 type lateContinuationServer struct {
 	conn         *net.UDPConn
 	old          []byte
@@ -315,7 +384,12 @@ func (s *lateContinuationServer) serve() error {
 		case bytes.Equal(req.Token(), doToken) && isRegistration(req):
 			err = s.answerRegistration(req, addr)
 			if err == nil {
-				go s.sendLate(continuationToken, doToken, addr)
+				go s.sendLate(continuationToken, doToken, addr, true)
+			}
+		case bytes.Equal(req.Token(), doToken) && !req.HasOption(message.Observe):
+			err = s.acknowledge(req, addr)
+			if err == nil {
+				go s.sendLate(continuationToken, doToken, addr, false)
 			}
 		}
 		if err != nil {
@@ -370,11 +444,12 @@ func (s *lateContinuationServer) answerRegistration(req *pool.Message, addr *net
 }
 
 // sendLate sends the rest of the old response to the continuation, as
-// confirmable, and, once the client acknowledges it, a notification "after"
-// to the observation with the token of the Do. The client acknowledges a
+// confirmable, and, once the client acknowledges it, "after" with the token
+// of the Do: a notification to the observation when notification is set,
+// otherwise a separate response to the later request. The client acknowledges a
 // confirmable message only after it has processed it, so the rest is handled
 // before "after" arrives.
-func (s *lateContinuationServer) sendLate(continuationToken, token message.Token, addr *net.UDPAddr) {
+func (s *lateContinuationServer) sendLate(continuationToken, token message.Token, addr *net.UDPAddr, notification bool) {
 	<-s.registered
 	rest := separateReply(continuationToken, s.old[blockwise.SZX16.Size():])
 	rest.SetType(message.Confirmable)
@@ -394,7 +469,9 @@ func (s *lateContinuationServer) sendLate(continuationToken, token message.Token
 		return
 	}
 	after := separateReply(token, []byte("after"))
-	after.SetObserve(6)
+	if notification {
+		after.SetObserve(6)
+	}
 	after.SetMessageID(7002)
 	_ = s.write(after, addr)
 }

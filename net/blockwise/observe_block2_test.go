@@ -12,6 +12,7 @@ import (
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
+	"github.com/plgd-dev/go-coap/v3/net/observation"
 	"github.com/plgd-dev/go-coap/v3/net/responsewriter"
 	"github.com/stretchr/testify/require"
 )
@@ -589,7 +590,7 @@ func TestObserveBlock2ConcurrentRepliesToContinuationDeliverOnce(t *testing.T) {
 		name  string
 		reply func(t *testing.T, continuation message.Token) *pool.Message
 	}{
-		{name: "without Block2", reply: func(_ *testing.T, continuation message.Token) *pool.Message {
+		{name: withoutBlock2, reply: func(_ *testing.T, continuation message.Token) *pool.Message {
 			resp := pool.NewMessage(context.Background())
 			resp.SetCode(codes.Content)
 			resp.SetToken(continuation)
@@ -874,7 +875,7 @@ func TestObserveBlock2ContinuationRedirectIsNotDelivered(t *testing.T) {
 	body := bytes.Repeat([]byte("0123456789abcdef"), 2)
 	const redirect = codes.Code(3 << 5)
 
-	t.Run("without Block2", func(t *testing.T) {
+	t.Run(withoutBlock2, func(t *testing.T) {
 		c := newObserveBlock2Client(t, codes.GET, token, body)
 		req := c.receive(c.block(token, 0, 7))
 		require.NotNil(t, req)
@@ -909,7 +910,7 @@ func TestObserveBlock2ContinuationEndsWithObservation(t *testing.T) {
 		name  string
 		reply func(c *observeBlock2Client, continuation message.Token) *pool.Message
 	}{
-		{name: "2.05 without Block2", reply: func(_ *observeBlock2Client, continuation message.Token) *pool.Message {
+		{name: contentWithoutBlock2, reply: func(_ *observeBlock2Client, continuation message.Token) *pool.Message {
 			return continuationReply(continuation, codes.Content, []byte("short"))
 		}},
 		{name: lastBlockReply, reply: func(c *observeBlock2Client, continuation message.Token) *pool.Message {
@@ -987,4 +988,46 @@ func TestObserveBlock2ReplyEndsContinuationWhileMiddleBlockIsAppended(t *testing
 	require.Empty(t, c.delivered)
 	require.Zero(t, c.bw.sendingMessagesCache.Length())
 	require.Zero(t, c.bw.receivingMessagesCache.Length())
+}
+
+// The representation that a continuation fetches is ordered as its
+// notification, by the authenticated sequence number of the notification's
+// first block (see observation.SetAuthenticatedSequenceNumber), whichever
+// reply completes it: the reply to the continuation answers a request without
+// Observe, so it has no authenticated sequence number of its own, and without
+// one a notification of an observation over OSCORE is ordered by its Observe
+// value only.
+func TestObserveBlock2ContinuationKeepsAuthenticatedSequence(t *testing.T) {
+	token := message.Token{0x42}
+	body := bytes.Repeat([]byte("0123456789abcdef"), 2)
+	const sequence = 42
+	for _, tc := range []struct {
+		name  string
+		reply func(c *observeBlock2Client, continuation message.Token) *pool.Message
+	}{
+		{name: contentWithoutBlock2, reply: func(_ *observeBlock2Client, continuation message.Token) *pool.Message {
+			return continuationReply(continuation, codes.Content, body)
+		}},
+		{name: "restarted in one block", reply: func(_ *observeBlock2Client, continuation message.Token) *pool.Message {
+			return blockOf(t, []byte(shortBody), continuation, 0)
+		}},
+		{name: lastBlockReply, reply: func(c *observeBlock2Client, continuation message.Token) *pool.Message {
+			return c.blockWithoutObserve(continuation, 1)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newObserveBlock2Client(t, codes.GET, token, body)
+			first := c.block(token, 0, 7)
+			observation.SetAuthenticatedSequenceNumber(first, sequence)
+			req := c.receive(first)
+			require.NotNil(t, req)
+			continuation := append(message.Token(nil), req.Token()...)
+			c.bw.cc.ReleaseMessage(req)
+			require.Nil(t, c.receive(tc.reply(c, continuation)))
+			require.Len(t, c.delivered, 1)
+			got, ok := observation.AuthenticatedSequenceNumber(c.delivered[0].Context())
+			require.True(t, ok, "the notification must keep the authenticated sequence number of its first block")
+			require.Equal(t, uint64(sequence), got)
+		})
+	}
 }
