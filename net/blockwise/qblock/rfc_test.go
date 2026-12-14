@@ -43,21 +43,21 @@ func TestRFC9177ResponseFamilyAndConsistentBodyType(t *testing.T) {
 			}()
 			first := qObservePayload(t, SZX16, 0, 32, 1, nil)
 			first.SetType(tc.first)
-			complete, err := receiver.accept(first)
+			outcome, err := receiver.accept(first)
 			require.NoError(t, err)
-			require.False(t, complete)
+			require.Equal(t, q2Added, outcome)
 			second := qObservePayload(t, SZX16, 1, 32, 1, nil)
 			second.SetType(tc.second)
 			if tc.mixedBlock {
 				second.SetOptionUint32(message.Block2, 0)
 			}
-			complete, err = receiver.accept(second)
+			outcome, err = receiver.accept(second)
 			if tc.valid {
 				require.NoError(t, err)
-				require.True(t, complete)
+				require.Equal(t, q2Completed, outcome)
 			} else {
 				require.ErrorIs(t, err, ErrInvalidOptionBlock2)
-				require.False(t, complete)
+				require.Equal(t, q2Skipped, outcome)
 				require.False(t, receiver.assembly.Complete())
 			}
 		})

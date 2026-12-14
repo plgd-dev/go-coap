@@ -256,7 +256,10 @@ func TestQBlockObserveReplacementRetiresRecoveryTokens(t *testing.T) {
 	require.Len(t, exchange.aliases, 2)
 }
 
-func TestQBlockObserveTerminalNotificationDuringPartialBody(t *testing.T) {
+// An error response without Q-Block2 on a token the receiver did not send a
+// request with during a partial body answers no request for blocks of that
+// body: it is ignored, and the notification is completed.
+func TestQBlockObserveResponseOnUnknownTokenDuringPartialBody(t *testing.T) {
 	bytesBefore, transfersBefore := qRetainedBytes.Load(), qRetainedTransfers.Load()
 	cc := &qTestTransport{testClient: newTestClient(), jobs: make(map[string]qBlockTestJob)}
 	b := New(cc, nil)
@@ -266,21 +269,65 @@ func TestQBlockObserveTerminalNotificationDuringPartialBody(t *testing.T) {
 	req.SetToken([]byte("observe"))
 	req.SetObserve(0)
 	sequence := uint32(10)
-	terminal := pool.NewMessage(context.Background())
-	terminal.SetCode(codes.NotFound)
-	terminal.SetToken([]byte("recovery"))
-	exchange := &qObserveExchange{messages: []*pool.Message{terminal}}
+	unknown := pool.NewMessage(context.Background())
+	unknown.SetCode(codes.NotFound)
+	unknown.SetToken([]byte("recovery"))
+	exchange := &qObserveExchange{messages: []*pool.Message{
+		unknown,
+		qObservePayload(t, SZX16, 1, 48, 1, &sequence),
+		qObservePayload(t, SZX16, 2, 48, 1, &sequence),
+	}}
 
 	response, err := b.ReceiveQBlock2(req, SZX16, exchange,
 		qObservePayload(t, SZX16, 0, 48, 1, &sequence))
 	require.NoError(t, err)
 	defer cc.ReleaseMessage(response)
-	require.Equal(t, codes.NotFound, response.Code())
-	require.Equal(t, message.Token("observe"), response.Token(),
-		"the terminal notification must route through the registration token")
-	require.False(t, response.HasOption(message.Observe))
+	require.Equal(t, codes.Content, response.Code())
+	body, err := response.ReadBody()
+	require.NoError(t, err)
+	require.Equal(t, bytes.Repeat([]byte{1}, 48), body)
 	require.Equal(t, bytesBefore, qRetainedBytes.Load())
 	require.Equal(t, transfersBefore, qRetainedTransfers.Load())
+}
+
+// A refusal, whatever its code, of a request for blocks of the old body that
+// arrives after a shorter notification has replaced it neither gives up the
+// new notification nor ends the observation: the request tokens of the old
+// body are no longer those of the body being received.
+func TestQBlockObserveRefusedBlockRequestKeepsObservation(t *testing.T) {
+	for _, code := range qRefusalCodes {
+		t.Run(code.String(), func(t *testing.T) {
+			bytesBefore, transfersBefore := qRetainedBytes.Load(), qRetainedTransfers.Load()
+			cc := newQReleaseTracker()
+			b := New(cc, nil)
+			defer b.CloseQBlockTransfers()
+			req := qRefusalObserveRequest()
+			oldSequence, newSequence := uint32(10), uint32(11)
+			exchange := &qRefusalExchange{t: t, steps: []qRefusalStep{
+				{timeout: true}, // r1 asks for NUM 1 and 2 of the old body
+				{msg: qObservePayload(t, SZX16, 0, 32, 2, &newSequence)},
+				{refuse: code, refuseRequest: 1},
+				{msg: qObservePayload(t, SZX16, 1, 32, 2, &newSequence)},
+			}}
+
+			response, err := b.ReceiveQBlock2(req, SZX16, exchange,
+				qObservePayload(t, SZX16, 0, 48, 1, &oldSequence))
+			require.NoError(t, err)
+			defer cc.ReleaseMessage(response)
+			require.Equal(t, []message.Token{message.Token("r1")}, exchange.sent,
+				"the refused request was sent for the old body")
+			require.Equal(t, codes.Content, response.Code(), "a refused block request is not a notification")
+			body, err := response.ReadBody()
+			require.NoError(t, err)
+			require.Equal(t, bytes.Repeat([]byte{2}, 32), body)
+			sequence, err := response.Observe()
+			require.NoError(t, err)
+			require.Equal(t, newSequence, sequence)
+			cc.requireRefusalsReleased(t, exchange)
+			require.Equal(t, bytesBefore, qRetainedBytes.Load())
+			require.Equal(t, transfersBefore, qRetainedTransfers.Load())
+		})
+	}
 }
 
 func TestQBlockObserveZeroMaxAgeAllowsMultiblockBody(t *testing.T) {

@@ -311,8 +311,9 @@ func TestQBlockObserveRecoveryIsNotRegistrationTerminal(t *testing.T) {
 			sequence := uint32(10)
 			response := pool.NewMessage(context.Background())
 			response.SetCode(code)
-			response.SetToken([]byte("recovery"))
-			exchange := &qObserveExchange{messages: []*pool.Message{response}}
+			response.SetToken([]byte("r1"))
+			// The response answers the request for the missing payloads, r1.
+			exchange := &qRefusalExchange{t: t, steps: []qRefusalStep{{timeout: true}, {msg: response}}}
 			got, err := b.ReceiveQBlock2(request, SZX16, exchange,
 				qObservePayload(t, SZX16, 0, 48, 1, &sequence))
 			require.Nil(t, got)
