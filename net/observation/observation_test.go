@@ -96,6 +96,36 @@ func TestValidSequenceNumber(t *testing.T) {
 			want: false,
 		},
 		{
+			name: "(1 << 24)+2, 1, now-1s, now",
+			args: args{
+				old:             1<<24 + 2,
+				new:             1,
+				lastEventOccurs: time.Now().Add(-time.Second),
+				now:             time.Now(),
+			},
+			want: false,
+		},
+		{
+			name: "(1 << 24)-1, 1 << 24, now-1s, now",
+			args: args{
+				old:             1<<24 - 1,
+				new:             1 << 24,
+				lastEventOccurs: time.Now().Add(-time.Second),
+				now:             time.Now(),
+			},
+			want: true,
+		},
+		{
+			name: "5, (1 << 24)+5, now-1s, now",
+			args: args{
+				old:             5,
+				new:             1<<24 + 5,
+				lastEventOccurs: time.Now().Add(-time.Second),
+				now:             time.Now(),
+			},
+			want: false,
+		},
+		{
 			name: "1582, 1582, now-1s, now",
 			args: args{
 				old:             1582,

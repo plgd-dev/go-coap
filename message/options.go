@@ -413,11 +413,22 @@ func (options Options) GetBytess(id OptionID, r [][]byte) (int, error) {
 	return idx, nil
 }
 
+// uint32OptionValue returns the value to encode for the uint option id. Only
+// the 24 least significant bits of an Observe value are kept, so the option
+// never exceeds its 3 bytes (RFC 7641 section 2).
+func uint32OptionValue(id OptionID, value uint32) uint32 {
+	if id == Observe {
+		return value & MaxObserve
+	}
+	return value
+}
+
 // AddUint32 appends uint32 option to options.
 //
 // Returns modified options, number of used buf bytes and error if occurs.
+// Only the 24 least significant bits of an Observe value are used.
 func (options Options) AddUint32(buf []byte, id OptionID, value uint32) (Options, int, error) {
-	enc, err := EncodeUint32(buf, value)
+	enc, err := EncodeUint32(buf, uint32OptionValue(id, value))
 	if err != nil {
 		return options, enc, err
 	}
@@ -428,8 +439,9 @@ func (options Options) AddUint32(buf []byte, id OptionID, value uint32) (Options
 // SetUint32  replaces/stores uint32 option to options.
 //
 // Returns modified options, number of used buf bytes and error if occurs.
+// Only the 24 least significant bits of an Observe value are used.
 func (options Options) SetUint32(buf []byte, id OptionID, value uint32) (Options, int, error) {
-	enc, err := EncodeUint32(buf, value)
+	enc, err := EncodeUint32(buf, uint32OptionValue(id, value))
 	if err != nil {
 		return options, enc, err
 	}
@@ -451,7 +463,7 @@ const MaxObserve = max3ByteNumber
 // Only the 24 least significant bits of observe are used, so a strictly
 // increasing sequence number wraps as defined in RFC 7641 section 4.4.
 func (options Options) SetObserve(buf []byte, observe uint32) (Options, int, error) {
-	return options.SetUint32(buf, Observe, observe&MaxObserve)
+	return options.SetUint32(buf, Observe, observe)
 }
 
 // Observe gets Observe option.

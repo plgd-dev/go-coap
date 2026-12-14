@@ -814,7 +814,7 @@ func qBlockNotificationFresher(a, b qBlockQueuedResponse) bool {
 	if errA != nil || errB != nil {
 		return false
 	}
-	return (va > vb && va-vb < 1<<23) || (va < vb && vb-va > 1<<23)
+	return observeNewer(va, vb)
 }
 
 // CancelObservation releases any partial notification and its recovery aliases.

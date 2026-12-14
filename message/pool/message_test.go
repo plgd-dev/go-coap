@@ -1396,3 +1396,18 @@ func TestMessageSetObserveUses24Bits(t *testing.T) {
 		})
 	}
 }
+
+func TestMessageSetOptionUint32LimitsObserveTo24Bits(t *testing.T) {
+	msg := pool.NewMessage(context.Background())
+	msg.SetCode(codes.Content)
+	msg.SetOptionUint32(message.Observe, message.MaxObserve+6)
+	data, err := msg.MarshalWithEncoder(coder.DefaultCoder)
+	require.NoError(t, err)
+
+	received := pool.NewMessage(context.Background())
+	_, err = received.UnmarshalWithDecoder(coder.DefaultCoder, data)
+	require.NoError(t, err)
+	got, err := received.Observe()
+	require.NoError(t, err)
+	require.Equal(t, uint32(5), got)
+}

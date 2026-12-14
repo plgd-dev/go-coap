@@ -699,6 +699,31 @@ func TestOptionsSetObserveUses24Bits(t *testing.T) {
 	}
 }
 
+func TestOptionsUint32SettersLimitObserveTo24Bits(t *testing.T) {
+	options, _, err := make(Options, 0, 2).SetUint32(make([]byte, 4), Observe, MaxObserve+6)
+	require.NoError(t, err)
+	require.Len(t, options, 1)
+	require.True(t, VerifyOptLen(Observe, len(options[0].Value)))
+	got, err := options.Observe()
+	require.NoError(t, err)
+	require.Equal(t, uint32(5), got)
+
+	options, _, err = make(Options, 0, 2).AddUint32(make([]byte, 4), Observe, ^uint32(0))
+	require.NoError(t, err)
+	require.Len(t, options, 1)
+	require.True(t, VerifyOptLen(Observe, len(options[0].Value)))
+	got, err = options.Observe()
+	require.NoError(t, err)
+	require.Equal(t, MaxObserve, got)
+
+	// Other uint options keep all 32 bits.
+	options, _, err = make(Options, 0, 2).SetUint32(make([]byte, 4), MaxAge, ^uint32(0))
+	require.NoError(t, err)
+	got, err = options.GetUint32(MaxAge)
+	require.NoError(t, err)
+	require.Equal(t, ^uint32(0), got)
+}
+
 func FuzzUnmarshalData(f *testing.F) {
 	f.Fuzz(func(_ *testing.T, input_data []byte) {
 		uoptions := make(Options, 0, 10)
