@@ -1,7 +1,6 @@
 package server
 
 import (
-	"bytes"
 	"container/list"
 	"context"
 	"encoding/binary"
@@ -64,8 +63,12 @@ type Server struct {
 	// initializing holds the connections whose OnNewConn callback has not
 	// returned yet, with the datagrams received for them meanwhile (see
 	// initConn). Guarded by connsMutex.
-	initializing   map[*client.Conn]*connInit
-	broadcastAddrs *broadcastAddrs
+	initializing map[*client.Conn]*connInit
+	// initializingCount is len(initializing), changed only under connsMutex
+	// together with it, so that holdForInit skips connsMutex while no
+	// connection is initializing (see holdForInit).
+	initializingCount atomic.Int32
+	broadcastAddrs    *broadcastAddrs
 	// openPeers and closingPeers count, per remote endpoint (endpointKeyOn),
 	// the connections whose close has not started yet and those whose close
 	// (waiting for active handlers, then OnClose callbacks) is still running,
@@ -1310,6 +1313,7 @@ func (s *Server) getOrCreateConnOn(udpConn *coapNet.UDPConn, raddr, laddr *net.U
 	// Published only together with its init state, so every lookup that finds
 	// the conn also finds that it is initializing.
 	s.initializing[cc] = &connInit{done: make(chan struct{})}
+	s.initializingCount.Add(1)
 	pc := peerConn{cc: cc, ifIndex: ifIndex, linkLocalOnly: laddr.IP.IsLinkLocalUnicast() && !raddr.IP.IsLinkLocalUnicast()}
 	s.peerConns[endpoint] = append(s.peerConns[endpoint], pc)
 	if midEndpoint != endpoint {
@@ -1773,12 +1777,27 @@ type connInit struct {
 	// those that finishInit has taken and not yet processed or dropped. It
 	// is bounded by heldDatagramsLimit.
 	held int
+	// heldCON holds the message IDs of the confirmable datagrams among the
+	// held ones, so that a retransmission of one is not held again.
+	heldCON map[uint16]struct{}
 }
 
 // heldDatagram is a datagram held until its connection is initialized.
 type heldDatagram struct {
 	cm  *coapNet.ControlMessage
 	buf []byte
+	// con tells whether the datagram is confirmable, with the message ID mid.
+	con bool
+	mid uint16
+}
+
+// releaseLocked frees the place of the held datagram d once it is processed
+// or dropped. Caller holds connsMutex.
+func (ci *connInit) releaseLocked(d heldDatagram) {
+	ci.held--
+	if d.con {
+		delete(ci.heldCON, d.mid)
+	}
 }
 
 // dropPendingLocked drops the datagrams pending for the connection, such as
@@ -1786,6 +1805,8 @@ type heldDatagram struct {
 func (ci *connInit) dropPendingLocked() {
 	ci.held -= len(ci.pending)
 	ci.pending = nil
+	// A closed connection holds no datagram anymore (see holdForInit).
+	clear(ci.heldCON)
 }
 
 // heldDatagramsLimit is how many datagrams are held for an initializing
@@ -1838,6 +1859,7 @@ func (s *Server) finishInit(l *coapNet.UDPConn, cc *client.Conn) {
 		init.pending = nil
 		if len(pending) == 0 {
 			delete(s.initializing, cc)
+			s.initializingCount.Add(-1)
 			s.connsMutex.Unlock()
 			close(init.done)
 			return
@@ -1857,6 +1879,7 @@ func (s *Server) processHeld(l *coapNet.UDPConn, cc *client.Conn, init *connInit
 		if cc.Context().Err() != nil {
 			s.connsMutex.Lock()
 			init.held -= len(pending) - i
+			clear(init.heldCON)
 			s.connsMutex.Unlock()
 			return
 		}
@@ -1864,36 +1887,59 @@ func (s *Server) processHeld(l *coapNet.UDPConn, cc *client.Conn, init *connInit
 			s.handlePacketError(l, cc, false, d.cm, err)
 		}
 		s.connsMutex.Lock()
-		init.held--
+		init.releaseLocked(d)
 		s.connsMutex.Unlock()
 	}
 }
 
-// isConfirmableDatagram reports whether datagram has the header of a
-// confirmable CoAP message.
-func isConfirmableDatagram(datagram []byte) bool {
-	return len(datagram) >= 4 && message.Type((datagram[0]>>4)&0x3) == message.Confirmable
+// confirmableMID returns the message ID of datagram if it has a well-formed
+// header of a confirmable CoAP message (RFC 7252 §3): version 1, a token
+// length of at most 8 and the whole token present.
+func confirmableMID(datagram []byte) (uint16, bool) {
+	if len(datagram) < 4 || datagram[0]>>6 != 1 || message.Type((datagram[0]>>4)&0x3) != message.Confirmable {
+		return 0, false
+	}
+	if tkl := int(datagram[0] & 0xf); tkl > 8 || len(datagram) < 4+tkl {
+		return 0, false
+	}
+	return binary.BigEndian.Uint16(datagram[2:4]), true
 }
 
 // holdForInit holds a datagram that the read loop received for cc while cc is
 // initializing, and reports whether it took the datagram: it holds it, or drops
-// it because cc is closed, because it repeats a held confirmable datagram byte
-// for byte (a retransmission, which cc would drop as a duplicate), or because
-// heldDatagramsLimit datagrams are held already. The read loop does not wait
-// for OnNewConn, which runs in another goroutine when NewConn created cc, so
-// other peers are still served meanwhile.
+// it because cc is closed, because it is a confirmable datagram with the
+// message ID of a held one (a duplicate from the same endpoint, RFC 7252 §4.5,
+// which cc would drop as well), or because heldDatagramsLimit datagrams are
+// held already. The read loop does not wait for OnNewConn, which runs in
+// another goroutine when NewConn created cc, so other peers are still served
+// meanwhile.
+//
+// While no connection is initializing it returns false without taking
+// connsMutex. That is exact: a connection is published in conns together with
+// its init state, and initializingCount is incremented, in one critical
+// section of connsMutex, and the read loop found cc under connsMutex after
+// that, so it reads a count of at least one until the init state of cc, or of
+// another connection, is dropped.
 func (s *Server) holdForInit(cc *client.Conn, cm *coapNet.ControlMessage, datagram []byte) bool {
+	if s.initializingCount.Load() == 0 {
+		return false
+	}
 	s.connsMutex.Lock()
 	init := s.initializing[cc]
 	if init == nil {
 		s.connsMutex.Unlock()
 		return false
 	}
-	if cc.Context().Err() != nil || (isConfirmableDatagram(datagram) && slices.ContainsFunc(init.pending, func(d heldDatagram) bool {
-		return bytes.Equal(d.buf, datagram)
-	})) {
+	if cc.Context().Err() != nil {
 		s.connsMutex.Unlock()
 		return true
+	}
+	mid, con := confirmableMID(datagram)
+	if con {
+		if _, dup := init.heldCON[mid]; dup {
+			s.connsMutex.Unlock()
+			return true
+		}
 	}
 	full := init.held >= s.heldDatagramsLimit()
 	if !full {
@@ -1903,7 +1949,14 @@ func (s *Server) holdForInit(cc *client.Conn, cm *coapNet.ControlMessage, datagr
 			heldCM = &c
 		}
 		// The read loop reuses its buffer for the next datagram.
-		init.pending = append(init.pending, heldDatagram{cm: heldCM, buf: slices.Clone(datagram)})
+		d := heldDatagram{cm: heldCM, buf: slices.Clone(datagram), con: con, mid: mid}
+		if con {
+			if init.heldCON == nil {
+				init.heldCON = make(map[uint16]struct{})
+			}
+			init.heldCON[mid] = struct{}{}
+		}
+		init.pending = append(init.pending, d)
 		init.held++
 	}
 	s.connsMutex.Unlock()
@@ -1937,7 +1990,8 @@ func (s *Server) waitForInit(cc *client.Conn) error {
 			return errServerShuttingDown
 		case <-warn.C:
 			s.cfg.Errors(fmt.Errorf("%v: NewConn has waited %v for OnNewConn of the connection to return; "+
-				"OnNewConn must not call NewConn for its own peer, nor at all when it runs in the read loop", cc.RemoteAddr(), s.initWaitWarning))
+				"OnNewConn may be slow, but it should return promptly, and it must not call NewConn "+
+				"for its own peer, nor at all when it runs in the read loop", cc.RemoteAddr(), s.initWaitWarning))
 		}
 	}
 }

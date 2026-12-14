@@ -562,22 +562,51 @@ func TestServerInitializesConnectionsConcurrently(t *testing.T) {
 	}
 }
 
-// The held datagrams are bounded also while finishInit processes the ones it
-// has taken; an exact retransmission of a held confirmable datagram is not
-// held again, and a closed connection holds nothing and frees what it held.
-func TestHoldForInitAccounting(t *testing.T) {
+// newInitializingConn returns a connection of a server whose received
+// message queue takes queueSize messages, initializing as NewConn leaves it
+// while its OnNewConn runs.
+func newInitializingConn(t *testing.T, queueSize int) (*Server, *coapNet.UDPConn, *client.Conn) {
+	t.Helper()
 	listener, _ := newEvictionListener(t)
-	s := New(configOption(func(cfg *Config) { cfg.ReceivedMessageQueueSize = 2 }))
-	defer s.Stop()
+	s := New(configOption(func(cfg *Config) { cfg.ReceivedMessageQueueSize = queueSize }))
+	t.Cleanup(s.Stop)
 	remote := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 12345}
 	cc, created, err := s.getOrCreateConnOn(listener, remote, listener.LocalAddr().(*net.UDPAddr), 0, connLookup{create: true, received: true})
 	require.NoError(t, err)
 	require.True(t, created)
+	return s, listener, cc
+}
 
+// takePending takes the pending datagrams of cc as finishInit does.
+func takePending(s *Server, cc *client.Conn) (*connInit, []heldDatagram) {
+	s.connsMutex.Lock()
+	defer s.connsMutex.Unlock()
+	init := s.initializing[cc]
+	taken := init.pending
+	init.pending = nil
+	return init, taken
+}
+
+// heldCONCount returns how many confirmable message IDs are held for cc.
+func heldCONCount(s *Server, cc *client.Conn) int {
+	s.connsMutex.Lock()
+	defer s.connsMutex.Unlock()
+	return len(s.initializing[cc].heldCON)
+}
+
+// The held datagrams are bounded also while finishInit processes the ones it
+// has taken; a retransmission of a held confirmable datagram, that is one with
+// its message ID, is not held again, and a closed connection holds nothing and
+// frees what it held.
+func TestHoldForInitAccounting(t *testing.T) {
+	s, listener, cc := newInitializingConn(t, 2)
+
+	require.Equal(t, int32(1), s.initializingCount.Load())
 	con := initTestRequest(t, 1, "/con")
 	non := initTestMessage(t, message.NonConfirmable, 2, "/non")
 	require.True(t, s.holdForInit(cc, nil, con))
 	require.True(t, s.holdForInit(cc, nil, con), "a retransmission is taken")
+	require.True(t, s.holdForInit(cc, nil, initTestRequest(t, 1, "/other")), "a duplicate message ID is taken")
 	pending, held, _ := heldCounts(s, cc)
 	require.Equal(t, 1, pending, "a retransmission is held again")
 	require.Equal(t, 1, held)
@@ -586,13 +615,10 @@ func TestHoldForInitAccounting(t *testing.T) {
 	pending, held, _ = heldCounts(s, cc)
 	require.Equal(t, 2, pending)
 	require.Equal(t, 2, held)
+	require.Equal(t, 1, heldCONCount(s, cc), "a datagram dropped for the limit is not recorded as held")
 
 	// finishInit takes the pending datagrams: they still count.
-	s.connsMutex.Lock()
-	init := s.initializing[cc]
-	taken := init.pending
-	init.pending = nil
-	s.connsMutex.Unlock()
+	init, taken := takePending(s, cc)
 	require.True(t, s.holdForInit(cc, nil, initTestRequest(t, 4, "/full")))
 	pending, held, _ = heldCounts(s, cc)
 	require.Equal(t, 0, pending, "a datagram is held beyond the limit")
@@ -605,6 +631,7 @@ func TestHoldForInitAccounting(t *testing.T) {
 	pending, held, _ = heldCounts(s, cc)
 	require.Equal(t, 0, pending)
 	require.Equal(t, 0, held)
+	require.Equal(t, 0, heldCONCount(s, cc))
 	require.True(t, s.holdForInit(cc, nil, initTestRequest(t, 5, "/closed")))
 	pending, held, _ = heldCounts(s, cc)
 	require.Equal(t, 0, pending)
@@ -613,14 +640,84 @@ func TestHoldForInitAccounting(t *testing.T) {
 	s.finishInit(listener, cc)
 	_, _, initializing := heldCounts(s, cc)
 	require.False(t, initializing)
+	require.Equal(t, int32(0), s.initializingCount.Load())
 	require.False(t, s.holdForInit(cc, nil, con), "an initialized connection holds a datagram")
 }
 
-// Only a confirmable message is recognized as one that the peer retransmits,
-// so only such a datagram is not held twice.
-func TestIsConfirmableDatagram(t *testing.T) {
-	require.True(t, isConfirmableDatagram(initTestRequest(t, 1, "/a")))
-	require.False(t, isConfirmableDatagram(initTestMessage(t, message.NonConfirmable, 1, "/a")))
-	require.False(t, isConfirmableDatagram(initTestMessage(t, message.Acknowledgement, 1, "/a")))
-	require.False(t, isConfirmableDatagram([]byte{0x40, 0x01, 0x00}))
+// A retransmission of a confirmable datagram that finishInit has taken, but
+// not processed yet, is not held again; once the original is processed, the
+// connection detects duplicates itself, so the message ID is held again.
+func TestHoldForInitDropsRetransmissionOfTakenDatagram(t *testing.T) {
+	s, listener, cc := newInitializingConn(t, 4)
+
+	con := initTestRequest(t, 1, "/con")
+	require.True(t, s.holdForInit(cc, nil, con))
+	require.True(t, s.holdForInit(cc, nil, initTestMessage(t, message.NonConfirmable, 2, "/non")))
+	init, taken := takePending(s, cc)
+	require.Len(t, taken, 2)
+
+	require.True(t, s.holdForInit(cc, nil, con), "a retransmission is taken")
+	pending, held, _ := heldCounts(s, cc)
+	require.Equal(t, 0, pending, "a retransmission of a taken datagram is held again")
+	require.Equal(t, 2, held)
+
+	s.processHeld(listener, cc, init, taken)
+	pending, held, _ = heldCounts(s, cc)
+	require.Equal(t, 0, pending)
+	require.Equal(t, 0, held)
+	require.Equal(t, 0, heldCONCount(s, cc))
+
+	require.True(t, s.holdForInit(cc, nil, con))
+	pending, held, _ = heldCounts(s, cc)
+	require.Equal(t, 1, pending, "the message ID of a processed datagram is not held again")
+	require.Equal(t, 1, held)
+}
+
+// A datagram without a well-formed confirmable header is never taken for a
+// duplicate: each copy is held.
+func TestHoldForInitHoldsMalformedDatagramsAgain(t *testing.T) {
+	malformed := [][]byte{
+		{0x40, 0x01, 0x00},             // shorter than a header
+		{0x00, 0x01, 0x00, 0x07},       // version 0
+		{0xc0, 0x01, 0x00, 0x07},       // version 3
+		{0x49, 0x01, 0x00, 0x07, 0xaa}, // token length 9
+		{0x42, 0x01, 0x00, 0x07, 0xaa}, // token cut short
+	}
+	s, _, cc := newInitializingConn(t, 2*len(malformed))
+	for _, d := range malformed {
+		require.True(t, s.holdForInit(cc, nil, d))
+		require.True(t, s.holdForInit(cc, nil, d))
+	}
+	pending, held, _ := heldCounts(s, cc)
+	require.Equal(t, 2*len(malformed), pending)
+	require.Equal(t, 2*len(malformed), held)
+	require.Equal(t, 0, heldCONCount(s, cc))
+}
+
+// Only a well-formed confirmable message is recognized as one that the peer
+// retransmits, by its message ID, so only such a datagram is not held twice.
+func TestConfirmableMID(t *testing.T) {
+	mid, ok := confirmableMID(initTestRequest(t, 0x1234, "/a"))
+	require.True(t, ok)
+	require.Equal(t, uint16(0x1234), mid)
+	mid, ok = confirmableMID([]byte{0x40, 0x00, 0xab, 0xcd}) // empty message
+	require.True(t, ok)
+	require.Equal(t, uint16(0xabcd), mid)
+	mid, ok = confirmableMID([]byte{0x48, 0x01, 0x00, 0x07, 1, 2, 3, 4, 5, 6, 7, 8})
+	require.True(t, ok)
+	require.Equal(t, uint16(7), mid)
+
+	for name, d := range map[string][]byte{
+		"non-confirmable": initTestMessage(t, message.NonConfirmable, 1, "/a"),
+		"acknowledgement": initTestMessage(t, message.Acknowledgement, 1, "/a"),
+		"reset":           initTestMessage(t, message.Reset, 1, "/a"),
+		"short":           {0x40, 0x01, 0x00},
+		"version 0":       {0x00, 0x01, 0x00, 0x07},
+		"version 2":       {0x80, 0x01, 0x00, 0x07},
+		"token length 15": {0x4f, 0x01, 0x00, 0x07, 1, 2, 3, 4, 5, 6, 7, 8},
+		"token cut short": {0x44, 0x01, 0x00, 0x07, 1, 2, 3},
+	} {
+		_, ok := confirmableMID(d)
+		require.False(t, ok, name)
+	}
 }

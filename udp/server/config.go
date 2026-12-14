@@ -54,7 +54,8 @@ type ErrorFunc = func(error)
 // callbacks must not call Server.NewConn for each other's peers.
 //
 // A Server.NewConn call that waits for a callback for 5 seconds reports it to
-// the Errors callback, once, and keeps waiting. If the callback panics, the
+// the Errors callback, once, and keeps waiting: the callback may just be slow,
+// though it should return promptly, or it may wait for that very call. If the callback panics, the
 // connection is closed and its held datagrams are dropped; the panic is not
 // recovered.
 type OnNewConnFunc = func(cc *udpClient.Conn)
