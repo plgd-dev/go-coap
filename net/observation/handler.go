@@ -972,12 +972,11 @@ func (o *Observation[C]) deregister() {
 // observation or a closed connection prevents repeating for the old token.
 func (o *Observation[C]) Cancel(ctx context.Context, opts ...message.Option) error {
 	if o.cancelFailed.CompareAndSwap(true, false) {
-		if o.client().Context().Err() != nil {
+		release, ok := o.reserveTokenForRepeat()
+		if !ok {
 			return nil
 		}
-		if successor, ok := o.observationHandler.GetObservationByToken(o.req.Token); ok && successor != o {
-			return nil
-		}
+		defer release()
 	} else if !o.cancel() {
 		// observation was already cleanup
 		return nil
@@ -1002,6 +1001,26 @@ func (o *Observation[C]) Cancel(ctx context.Context, opts ...message.Option) err
 		return fmt.Errorf("unexpected return code(%v)", resp.Code())
 	}
 	return nil
+}
+
+// reserveTokenForRepeat holds the token of the ended observation while Cancel
+// repeats its failed deregistration, as deregister does. It fails when the
+// connection is closed, or when another observation holds the token: the
+// deregistration would end that observation at the server instead. While the
+// token is held, a registration with it fails with ErrKeyAlreadyExists, so it
+// cannot start between the check and the deregistration. The observation
+// stays inactive, so it takes no notification.
+func (o *Observation[C]) reserveTokenForRepeat() (release func(), ok bool) {
+	if o.client().Context().Err() != nil {
+		return nil, false
+	}
+	key := string(o.req.Token)
+	if _, loaded := o.observationHandler.observations.LoadOrStore(key, o); loaded {
+		return nil, false
+	}
+	return func() {
+		o.observationHandler.removeObservation(key, o)
+	}, true
 }
 
 // setDeregistration makes req the registration repeated with Observe set to

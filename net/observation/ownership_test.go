@@ -15,6 +15,7 @@ import (
 	"github.com/plgd-dev/go-coap/v3/message/pool"
 	"github.com/plgd-dev/go-coap/v3/net/oscore"
 	"github.com/plgd-dev/go-coap/v3/net/responsewriter"
+	pkgErrors "github.com/plgd-dev/go-coap/v3/pkg/errors"
 	"github.com/stretchr/testify/require"
 )
 
@@ -789,4 +790,46 @@ func TestCancelRejectedByUnprotectedOSCOREErrorCanBeRepeated(t *testing.T) {
 	require.Error(t, observation.Cancel(context.Background()))
 	require.NoError(t, observation.Cancel(context.Background()))
 	require.Equal(t, 1, sent)
+}
+
+// While Cancel repeats a failed deregistration, its token stays reserved: a
+// registration with the same token cannot start, so the repeated
+// deregistration cannot end it at the server. The token is free afterwards.
+func TestRepeatedCancelReservesToken(t *testing.T) {
+	token := message.Token("observe")
+	var handler *Handler[*ownershipClient]
+	fail := true
+	sent := 0
+	handler = NewHandler(new(ownershipClient), nil, func(req *pool.Message) (*pool.Message, error) {
+		sent++
+		if fail {
+			return nil, context.DeadlineExceeded
+		}
+		_, ok := handler.GetObservationByToken(token)
+		require.False(t, ok, "a reserved token has no active observation")
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		o, err := handler.NewObservation(newRegistrationRequest(ctx, token), func(*pool.Message) {})
+		require.ErrorIs(t, err, pkgErrors.ErrKeyAlreadyExists)
+		require.Nil(t, o)
+		resp := pool.NewMessage(req.Context())
+		resp.SetCode(codes.Content)
+		resp.SetToken(req.Token())
+		return resp, nil
+	})
+	observation := newObservation(message.Message{Code: codes.GET, Token: token}, handler,
+		func(*pool.Message) {}, make(chan respObservationMessage, 1))
+	handler.observations.Store(string(token), observation)
+
+	require.ErrorIs(t, observation.Cancel(context.Background()), context.DeadlineExceeded)
+	require.False(t, handler.Observing())
+	// A repeat that fails again is remembered, and the token is released.
+	require.ErrorIs(t, observation.Cancel(context.Background()), context.DeadlineExceeded)
+	require.False(t, handler.Observing())
+	fail = false
+	require.NoError(t, observation.Cancel(context.Background()))
+	require.Equal(t, 3, sent)
+	require.False(t, handler.Observing())
+	require.NoError(t, observation.Cancel(context.Background()))
+	require.Equal(t, 3, sent)
 }
