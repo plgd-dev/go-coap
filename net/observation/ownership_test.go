@@ -7,13 +7,16 @@ import (
 	"fmt"
 	"net"
 	"runtime"
+	"sync"
 	"sync/atomic"
 	"testing"
 
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
+	"github.com/plgd-dev/go-coap/v3/net/oscore"
 	"github.com/plgd-dev/go-coap/v3/net/responsewriter"
+	pkgErrors "github.com/plgd-dev/go-coap/v3/pkg/errors"
 	"github.com/stretchr/testify/require"
 )
 
@@ -672,4 +675,208 @@ func newRegistrationHandler(cc *registrationClient) *Handler[*registrationClient
 	return NewHandler(cc, nil, func(*pool.Message) (*pool.Message, error) {
 		return nil, errors.New("no response")
 	})
+}
+
+type closedOwnershipClient struct{ ownershipClient }
+
+func (*closedOwnershipClient) Context() context.Context {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	return ctx
+}
+
+func TestFailedCancelCanBeRepeated(t *testing.T) {
+	token := message.Token("observe")
+	var deregistrations []*pool.Message
+	var doErr error
+	do := func(req *pool.Message) (*pool.Message, error) {
+		if doErr != nil {
+			return nil, doErr
+		}
+		sent := pool.NewMessage(req.Context())
+		require.NoError(t, req.Clone(sent))
+		deregistrations = append(deregistrations, sent)
+		resp := pool.NewMessage(req.Context())
+		resp.SetCode(codes.Content)
+		resp.SetToken(req.Token())
+		return resp, nil
+	}
+	handler := NewHandler(new(ownershipClient), nil, do)
+	newStored := func() *Observation[*ownershipClient] {
+		o := newObservation(message.Message{Code: codes.GET, Token: token}, handler,
+			func(*pool.Message) {}, make(chan respObservationMessage, 1))
+		_, loaded := handler.observations.LoadOrStore(string(token), o)
+		require.False(t, loaded)
+		return o
+	}
+
+	observation := newStored()
+	doErr = context.DeadlineExceeded
+	require.ErrorIs(t, observation.Cancel(context.Background()), context.DeadlineExceeded)
+	require.True(t, observation.Canceled())
+	require.ErrorIs(t, observation.Cancel(context.Background()), context.DeadlineExceeded)
+	require.Empty(t, deregistrations)
+
+	doErr = nil
+	require.NoError(t, observation.Cancel(context.Background()))
+	require.Len(t, deregistrations, 1)
+	observe, err := deregistrations[0].Observe()
+	require.NoError(t, err)
+	require.Equal(t, uint32(1), observe)
+	require.Equal(t, token, deregistrations[0].Token())
+	require.NoError(t, observation.Cancel(context.Background()))
+	require.Len(t, deregistrations, 1)
+
+	doErr = context.DeadlineExceeded
+	ended := newStored()
+	require.ErrorIs(t, ended.Cancel(context.Background()), context.DeadlineExceeded)
+	successor := newStored()
+	doErr = nil
+	require.NoError(t, ended.Cancel(context.Background()))
+	require.Len(t, deregistrations, 1)
+	require.False(t, successor.Canceled())
+
+	closedHandler := NewHandler(new(closedOwnershipClient), nil, func(*pool.Message) (*pool.Message, error) {
+		return nil, context.Canceled
+	})
+	closed := newObservation(message.Message{Code: codes.GET, Token: token}, closedHandler,
+		func(*pool.Message) {}, make(chan respObservationMessage, 1))
+	closedHandler.observations.Store(string(token), closed)
+	require.ErrorIs(t, closed.Cancel(context.Background()), context.Canceled)
+	require.NoError(t, closed.Cancel(context.Background()))
+}
+
+func TestCancelRejectedByUnprotectedOSCOREErrorCanBeRepeated(t *testing.T) {
+	token := message.Token("observe")
+	var respCode codes.Code
+	var markResp func(context.Context) context.Context
+	sent := 0
+	handler := NewHandler(new(ownershipClient), nil, func(req *pool.Message) (*pool.Message, error) {
+		sent++
+		resp := pool.NewMessage(context.Background())
+		resp.SetCode(respCode)
+		resp.SetToken(req.Token())
+		if markResp != nil {
+			resp.SetContext(markResp(resp.Context()))
+		}
+		return resp, nil
+	})
+	newStored := func() *Observation[*ownershipClient] {
+		o := newObservation(message.Message{Code: codes.GET, Token: token}, handler,
+			func(*pool.Message) {}, make(chan respObservationMessage, 1))
+		_, loaded := handler.observations.LoadOrStore(string(token), o)
+		require.False(t, loaded)
+		return o
+	}
+
+	for _, mark := range []func(context.Context) context.Context{
+		oscore.ContextWithUnprotectedProcessingError,
+		oscore.ContextWithUnprotectedProxyError,
+	} {
+		sent = 0
+		observation := newStored()
+		respCode, markResp = codes.Unauthorized, mark
+		require.Error(t, observation.Cancel(context.Background()))
+		respCode, markResp = codes.Content, nil
+		require.NoError(t, observation.Cancel(context.Background()))
+		require.Equal(t, 2, sent)
+		require.NoError(t, observation.Cancel(context.Background()))
+		require.Equal(t, 2, sent)
+	}
+
+	// An error response from the origin server still deregisters (RFC 7641 section 4.1).
+	sent = 0
+	observation := newStored()
+	respCode, markResp = codes.NotFound, nil
+	require.Error(t, observation.Cancel(context.Background()))
+	require.NoError(t, observation.Cancel(context.Background()))
+	require.Equal(t, 1, sent)
+}
+
+// While Cancel repeats a failed deregistration, its token stays reserved, as
+// it is while the first Cancel deregisters (see
+// TestCancelHoldsTokenWhileDeregistering): a registration with the same token
+// cannot start, so the repeated deregistration cannot end it at the server.
+// A repeat that fails again stays repeatable. The token is free afterwards.
+func TestRepeatedCancelReservesToken(t *testing.T) {
+	token := message.Token("observe")
+	var handler *Handler[*ownershipClient]
+	fail := true
+	sent := 0
+	handler = NewHandler(new(ownershipClient), nil, func(req *pool.Message) (*pool.Message, error) {
+		sent++
+		if fail {
+			return nil, context.DeadlineExceeded
+		}
+		_, ok := handler.GetObservationByToken(token)
+		require.False(t, ok, "a reserved token has no active observation")
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		o, err := handler.NewObservation(newRegistrationRequest(ctx, token), func(*pool.Message) {})
+		require.ErrorIs(t, err, pkgErrors.ErrKeyAlreadyExists)
+		require.Nil(t, o)
+		resp := pool.NewMessage(req.Context())
+		resp.SetCode(codes.Content)
+		resp.SetToken(req.Token())
+		return resp, nil
+	})
+	observation := newObservation(message.Message{Code: codes.GET, Token: token}, handler,
+		func(*pool.Message) {}, make(chan respObservationMessage, 1))
+	handler.observations.Store(string(token), observation)
+
+	require.ErrorIs(t, observation.Cancel(context.Background()), context.DeadlineExceeded)
+	require.False(t, handler.Observing())
+	// A repeat that fails again is remembered, and the token is released.
+	require.ErrorIs(t, observation.Cancel(context.Background()), context.DeadlineExceeded)
+	require.False(t, handler.Observing())
+	fail = false
+	require.NoError(t, observation.Cancel(context.Background()))
+	require.Equal(t, 3, sent)
+	require.False(t, handler.Observing())
+	require.NoError(t, observation.Cancel(context.Background()))
+	require.Equal(t, 3, sent)
+}
+
+// Concurrent Cancel calls never lose a failed deregistration: whichever call
+// fails last, a later Cancel still repeats it. This is a stress test; the
+// window between the release of the token and the mark of the failure is
+// covered deterministically by TestFailureMarkedAfterTokenRelease.
+func TestConcurrentFailedCancelsStayRepeatable(t *testing.T) {
+	token := message.Token("observe")
+	for range 200 {
+		var fail atomic.Bool
+		fail.Store(true)
+		var sent atomic.Int32
+		handler := NewHandler(new(ownershipClient), nil, func(req *pool.Message) (*pool.Message, error) {
+			sent.Add(1)
+			if fail.Load() {
+				runtime.Gosched()
+				return nil, context.DeadlineExceeded
+			}
+			resp := pool.NewMessage(req.Context())
+			resp.SetCode(codes.Content)
+			resp.SetToken(req.Token())
+			return resp, nil
+		})
+		observation := newObservation(message.Message{Code: codes.GET, Token: token}, handler,
+			func(*pool.Message) {}, make(chan respObservationMessage, 1))
+		handler.observations.Store(string(token), observation)
+		require.Error(t, observation.Cancel(context.Background()))
+
+		var wg sync.WaitGroup
+		for range 4 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				_ = observation.Cancel(context.Background())
+			}()
+		}
+		wg.Wait()
+		require.False(t, handler.Observing())
+
+		fail.Store(false)
+		before := sent.Load()
+		require.NoError(t, observation.Cancel(context.Background()))
+		require.Equal(t, before+1, sent.Load(), "the failed deregistration must be repeated")
+	}
 }

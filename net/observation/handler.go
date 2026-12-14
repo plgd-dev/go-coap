@@ -52,6 +52,9 @@ type Handler[C Client] struct {
 	// beforeCanceledLookup, when set by a test, runs in Canceled between
 	// its first check of the active flag and its lookup.
 	beforeCanceledLookup func()
+	// beforeTokenRelease, when set by a test, runs in releaseToken before
+	// the observation is removed from the handler.
+	beforeTokenRelease func()
 	// beforeHandle, when set by a test, runs in handleNotification between
 	// its check of the active flag and handle.
 	beforeHandle func()
@@ -549,6 +552,7 @@ type Observation[C Client] struct {
 	respObservationChan chan respObservationMessage
 	active              atomic.Bool
 	registrationState   atomic.Int32
+	cancelFailed        atomic.Bool
 	observationHandler  *Handler[C]
 
 	// callbacks orders observeFunc calls; see enqueue.
@@ -861,17 +865,24 @@ func (o *Observation[C]) releaseKept(kept *pool.Message, generation uint64) {
 // and reports whether it ended it. A response that ends the observation and
 // arrives afterwards is not delivered.
 func (o *Observation[C]) cancel() bool {
-	o.callbacks.mutex.Lock()
-	ended := o.callbacks.ended
-	if !ended {
-		o.callbacks.canceled = true
-	}
-	o.callbacks.mutex.Unlock()
-	if ended {
-		// handle ends the observation before the callback of that response.
+	if !o.markCanceled() {
 		return false
 	}
 	return o.cleanUp()
+}
+
+// markCanceled marks the observation canceled locally, so that no response
+// is delivered after, unless a response already ended it, and reports
+// whether it marked it.
+func (o *Observation[C]) markCanceled() bool {
+	o.callbacks.mutex.Lock()
+	defer o.callbacks.mutex.Unlock()
+	if o.callbacks.ended {
+		// handle ends the observation before the callback of that response.
+		return false
+	}
+	o.callbacks.canceled = true
+	return true
 }
 
 // isUnprotectedError reports whether r is an OSCORE error response without
@@ -890,10 +901,16 @@ func (o *Observation[C]) cleanUp() bool {
 	if !removed {
 		return false
 	}
+	o.cancelTransportObservation()
+	return true
+}
+
+// cancelTransportObservation lets the transport release the state it keeps
+// for the observation, such as a partial notification.
+func (o *Observation[C]) cancelTransportObservation() {
 	if client, supports := any(o.client()).(interface{ CancelObservation(message.Token) }); supports {
 		client.CancelObservation(o.req.Token)
 	}
-	return true
 }
 
 func (o *Observation[C]) client() C {
@@ -924,9 +941,7 @@ func (o *Observation[C]) deregister() {
 		return
 	}
 	cc := o.client()
-	if client, supports := any(cc).(interface{ CancelObservation(message.Token) }); supports {
-		client.CancelObservation(o.req.Token)
-	}
+	o.cancelTransportObservation()
 	key := string(o.req.Token)
 	if cc.Context().Err() != nil {
 		o.observationHandler.removeObservation(key, o)
@@ -966,24 +981,112 @@ func (o *Observation[C]) deregister() {
 // any response with Observe over TCP cannot be told from a late
 // notification: against a server that sends one, Cancel waits until ctx is
 // done, so pass a ctx with a deadline.
+//
+// While a call deregisters, the token stays held: Observing reports true, and
+// NewObservation with the same token fails with ErrKeyAlreadyExists, so a new
+// registration can neither take the response of the deregistration nor be
+// ended by it at the server. The observation is no longer active then, so no
+// notification is delivered, and the transport handles one as unmatched.
+//
+// When the deregistration request fails, or its response is an unprotected
+// OSCORE error, Cancel returns the error and the next call repeats the
+// deregistration. Each call sends the request with its own opts, not those of
+// the call that failed: a caller that passed opts passes the same opts again
+// to repeat the same deregistration. Cancel returns nil without sending anything when it
+// has nothing to deregister: the observation already ended, another call is
+// deregistering it, or a failed deregistration can no longer be repeated,
+// because the connection is closed or a newer observation holds the token,
+// which the deregistration would end at the server instead. A call that runs
+// while another one deregisters does not wait for it: if that one fails, a
+// later call repeats it.
 func (o *Observation[C]) Cancel(ctx context.Context, opts ...message.Option) error {
-	if !o.cancel() {
-		// observation was already cleanup
+	failed := false
+	// Deferred calls run last in, first out: this one runs last, after the
+	// token is released. Were the failure visible while the token is still
+	// held, a concurrent Cancel could take it, fail to reserve the token and
+	// return nil, and no later call would repeat the deregistration.
+	defer func() {
+		if failed {
+			o.cancelFailed.Store(true)
+		}
+	}()
+	release, ok := o.holdToken()
+	if !ok {
 		return nil
 	}
+	defer release()
 
 	req := o.client().AcquireMessage(ctx)
 	defer o.client().ReleaseMessage(req)
 	o.setDeregistration(req, opts...)
 	resp, err := o.observationHandler.do(req)
 	if err != nil {
+		failed = true
 		return err
 	}
 	defer o.client().ReleaseMessage(resp)
 	if resp.Code() != codes.Content && resp.Code() != codes.Valid {
+		// An unprotected OSCORE error is not authenticated: anyone on the
+		// path could have sent it (RFC 8613 Appendix D.5.3, section 8.4), and
+		// a proxy that sent one may or may not have forwarded the request.
+		// Whether the server processed the deregistration is unknown, and
+		// repeating it is harmless, so the next call repeats it.
+		if isUnprotectedError(resp) {
+			failed = true
+		}
 		return fmt.Errorf("unexpected return code(%v)", resp.Code())
 	}
 	return nil
+}
+
+// holdToken ends the observation locally and holds its token while Cancel
+// deregisters it, as deregister does; for a failed deregistration it
+// reserves the token again to repeat it. It reports false when there is
+// nothing to deregister. release removes the observation from the handler,
+// only if it still holds the token.
+func (o *Observation[C]) holdToken() (release func(), ok bool) {
+	if o.cancelFailed.CompareAndSwap(true, false) {
+		return o.reserveTokenForRepeat()
+	}
+	return o.endHoldingToken()
+}
+
+// endHoldingToken ends the observation as cancel does, but keeps it in the
+// handler, inactive, so that its token stays held until release.
+func (o *Observation[C]) endHoldingToken() (release func(), ok bool) {
+	// An active observation holds its token: every path that removes it
+	// from the handler ends it first.
+	if !o.markCanceled() || !o.active.CompareAndSwap(true, false) {
+		return nil, false
+	}
+	o.cancelTransportObservation()
+	return o.releaseToken, true
+}
+
+// reserveTokenForRepeat holds the token of the ended observation while Cancel
+// repeats its failed deregistration. It fails when the connection is closed,
+// or when another observation holds the token: the deregistration would end
+// that observation at the server instead. While the token is held, a
+// registration with it fails with ErrKeyAlreadyExists, so it cannot start
+// between the check and the deregistration. The observation stays inactive,
+// so it takes no notification.
+func (o *Observation[C]) reserveTokenForRepeat() (release func(), ok bool) {
+	if o.client().Context().Err() != nil {
+		return nil, false
+	}
+	if _, loaded := o.observationHandler.observations.LoadOrStore(string(o.req.Token), o); loaded {
+		return nil, false
+	}
+	return o.releaseToken, true
+}
+
+// releaseToken removes the observation from the handler if it still holds
+// its token.
+func (o *Observation[C]) releaseToken() {
+	if hook := o.observationHandler.beforeTokenRelease; hook != nil {
+		hook()
+	}
+	o.observationHandler.removeObservation(string(o.req.Token), o)
 }
 
 // setDeregistration makes req the registration repeated with Observe set to
