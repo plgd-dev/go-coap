@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/plgd-dev/go-coap/v3/internal/testutil"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
@@ -65,11 +66,11 @@ func requestMatchingKey(r *pool.Message, remoteAddr net.Addr) blockwiseKey {
 func TestGetSentRequestFromOutsideRequiresSameToken(t *testing.T) {
 	tokenA := message.Token{0x01}
 	tokenB := message.Token{0x42, 0x2f, 0xf4, 0x42, 0x2f, 0xf4, 0x42, 0xf1}
-	require.Equal(t, tokenA.Hash(), tokenB.Hash())
+	require.Equal(t, testutil.TokenHash(tokenA), testutil.TokenHash(tokenB))
 
 	cc := newTestClient()
 	bw := New(cc, time.Minute, func(error) {}, func(token message.Token) (*pool.Message, bool) {
-		if token.Hash() != tokenA.Hash() {
+		if testutil.TokenHash(token) != testutil.TokenHash(tokenA) {
 			return nil, false
 		}
 		req := cc.AcquireMessage(t.Context())

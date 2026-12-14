@@ -4,6 +4,7 @@ import (
 	"context"
 	"testing"
 
+	"github.com/plgd-dev/go-coap/v3/internal/testutil"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
@@ -16,7 +17,7 @@ import (
 func TestNotificationWithTokenSharingHashIsNotDelivered(t *testing.T) {
 	token := message.Token{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07}
 	other := message.Token{0x42, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0xf7}
-	require.Equal(t, token.Hash(), other.Hash(), "the tokens must share a hash")
+	require.Equal(t, testutil.TokenHash(token), testutil.TokenHash(other), "the tokens must share a hash")
 
 	notification := func(tok message.Token, observe uint32) *pool.Message {
 		r := pool.NewMessage(context.Background())
@@ -69,7 +70,7 @@ func TestNotificationWithTokenSharingHashIsNotDelivered(t *testing.T) {
 func TestGetObservationByHashIsUnambiguous(t *testing.T) {
 	token := message.Token{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07}
 	other := message.Token{0x42, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0xf7}
-	require.Equal(t, token.Hash(), other.Hash(), "the tokens must share a hash")
+	require.Equal(t, testutil.TokenHash(token), testutil.TokenHash(other), "the tokens must share a hash")
 
 	handler, _ := newDeregisterHandler(&deregisterClient{ctx: context.Background()})
 	store := func(tok message.Token, active bool) *Observation[*deregisterClient] {
@@ -79,22 +80,22 @@ func TestGetObservationByHashIsUnambiguous(t *testing.T) {
 		return o
 	}
 
-	_, ok := handler.GetObservation(token.Hash())
+	_, ok := handler.GetObservation(testutil.TokenHash(token))
 	require.False(t, ok)
 
 	first := store(token, true)
-	found, ok := handler.GetObservation(token.Hash())
+	found, ok := handler.GetObservation(testutil.TokenHash(token))
 	require.True(t, ok)
 	require.Same(t, first, found)
 
 	// An observation that has ended does not make the key ambiguous.
 	ended := store(other, false)
-	found, ok = handler.GetObservation(token.Hash())
+	found, ok = handler.GetObservation(testutil.TokenHash(token))
 	require.True(t, ok)
 	require.Same(t, first, found)
 
 	ended.active.Store(true)
-	found, ok = handler.GetObservation(token.Hash())
+	found, ok = handler.GetObservation(testutil.TokenHash(token))
 	require.False(t, ok, "a key shared by two active observations must not find either")
 	require.Nil(t, found)
 	found, ok = handler.GetObservationByToken(other)

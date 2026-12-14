@@ -4,6 +4,7 @@ import (
 	"context"
 	"testing"
 
+	"github.com/plgd-dev/go-coap/v3/internal/testutil"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
 	"github.com/plgd-dev/go-coap/v3/net/responsewriter"
@@ -28,7 +29,7 @@ type collisionHandlerFunc = func(*responsewriter.ResponseWriter[responsewriter.C
 // (RFC 7252 section 5.3.2): tokens that share a Token.Hash get handlers of
 // their own, and each response reaches the handler of its own token only.
 func TestRegisterResponseHandlerSeparatesTokensSharingHash(t *testing.T) {
-	require.Equal(t, collidingToken().Hash(), collidingTokenOther().Hash(), "the tokens must share a hash")
+	require.Equal(t, testutil.TokenHash(collidingToken()), testutil.TokenHash(collidingTokenOther()), "the tokens must share a hash")
 	handlers := coapSync.NewMap[string, collisionHandlerFunc]()
 	var tokenless TokenlessHandler[collisionHandlerFunc]
 
@@ -61,7 +62,7 @@ func TestRegisterResponseHandlerSeparatesTokensSharingHash(t *testing.T) {
 // The deprecated RegisterRequestHandler keeps keying handlers by Token.Hash:
 // a second token sharing the hash is refused, and cleanup removes the handler.
 func TestRegisterRequestHandlerKeysByHash(t *testing.T) {
-	require.Equal(t, collidingToken().Hash(), collidingTokenOther().Hash(), "the tokens must share a hash")
+	require.Equal(t, testutil.TokenHash(collidingToken()), testutil.TokenHash(collidingTokenOther()), "the tokens must share a hash")
 	handlers := coapSync.NewMap[uint64, collisionHandlerFunc]()
 	var tokenless TokenlessHandler[collisionHandlerFunc]
 
@@ -71,7 +72,7 @@ func TestRegisterRequestHandlerKeysByHash(t *testing.T) {
 	require.ErrorIs(t, err, coapErrors.ErrKeyAlreadyExists)
 	require.Equal(t, 1, handlers.Length(), "the refused registration changed the handlers")
 
-	handler, ok := handlers.Load(collidingToken().Hash())
+	handler, ok := handlers.Load(testutil.TokenHash(collidingToken()))
 	require.True(t, ok)
 	response := pool.NewMessage(context.Background())
 	handler(nil, response)

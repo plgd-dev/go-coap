@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/plgd-dev/go-coap/v3/internal/testutil"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
@@ -18,7 +19,7 @@ func collidingTokens(t *testing.T) (message.Token, message.Token) {
 	t.Helper()
 	tokenA := message.Token{0x01}
 	tokenB := message.Token{0x42, 0x2f, 0xf4, 0x42, 0x2f, 0xf4, 0x42, 0xf1}
-	require.Equal(t, tokenA.Hash(), tokenB.Hash(), "the tokens collide under the legacy CRC64 hash")
+	require.Equal(t, testutil.TokenHash(tokenA), testutil.TokenHash(tokenB), "the tokens collide under the legacy CRC64 hash")
 	return tokenA, tokenB
 }
 

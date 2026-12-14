@@ -431,7 +431,8 @@ func (h *Handler[C]) Observing() bool {
 // best-effort snapshot: an observation can end while or after it is found.
 //
 // Deprecated: distinct tokens can share a Token.Hash, so key does not
-// identify an observation. Use GetObservationByToken.
+// identify an observation. Use GetObservationByToken. GetObservation will be
+// removed in the next major version.
 func (h *Handler[C]) GetObservation(key uint64) (*Observation[C], bool) {
 	var found *Observation[C]
 	ambiguous := false

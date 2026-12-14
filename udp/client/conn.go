@@ -264,7 +264,7 @@ type Session interface {
 // RequestsMap maps a Token.Hash to a request.
 //
 // Deprecated: distinct tokens can share a Token.Hash; key requests by the
-// token bytes instead.
+// token bytes instead. RequestsMap will be removed in the next major version.
 type RequestsMap = coapSync.Map[uint64, *pool.Message]
 
 const (

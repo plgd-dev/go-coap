@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/plgd-dev/go-coap/v3/internal/testutil"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/stretchr/testify/require"
@@ -16,7 +17,7 @@ import (
 func TestResponseWithTokenSharingHashDoesNotAnswerRequest(t *testing.T) {
 	token := message.Token{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07}
 	other := message.Token{0x42, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0xf7}
-	require.Equal(t, token.Hash(), other.Hash(), "the tokens must share a hash")
+	require.Equal(t, testutil.TokenHash(token), testutil.TokenHash(other), "the tokens must share a hash")
 
 	session := newRecordingSession()
 	cfg := DefaultConfig
