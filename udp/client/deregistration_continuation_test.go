@@ -199,6 +199,7 @@ func TestConnRequestContinuationNotDeliveredToLaterObservation(t *testing.T) {
 		old:          old,
 		continuation: make(chan struct{}),
 		registered:   make(chan struct{}),
+		restAcked:    make(chan struct{}),
 	}
 	served := make(chan error, 1)
 	go func() { served <- srv.serve() }()
@@ -259,14 +260,19 @@ func TestConnRequestContinuationNotDeliveredToLaterObservation(t *testing.T) {
 // response, with Observe, and acknowledges the request for its next block
 // without answering it. It answers the registration of an observation with
 // the token of the Do in one message, and once registered is closed, it
-// sends the rest of the old response to the continuation and then a
-// notification "after" to the observation.
+// sends the rest of the old response to the continuation, as confirmable,
+// and, once the client acknowledges it, a notification "after" to the
+// observation.
 type lateContinuationServer struct {
 	conn         *net.UDPConn
 	old          []byte
 	continuation chan struct{}
 	registered   chan struct{}
+	restAcked    chan struct{}
 }
+
+// restMessageID is the message ID of the rest of the old response.
+const restMessageID = 7001
 
 func (s *lateContinuationServer) write(msg *pool.Message, addr *net.UDPAddr) error {
 	data, err := msg.MarshalWithEncoder(coder.DefaultCoder)
@@ -280,6 +286,7 @@ func (s *lateContinuationServer) write(msg *pool.Message, addr *net.UDPAddr) err
 func (s *lateContinuationServer) serve() error {
 	buf := make([]byte, 1500)
 	var doToken, continuationToken message.Token
+	var restAcked bool
 	for {
 		n, addr, err := s.conn.ReadFromUDP(buf)
 		if errors.Is(err, net.ErrClosed) {
@@ -294,6 +301,10 @@ func (s *lateContinuationServer) serve() error {
 		}
 		switch {
 		case req.Code() == codes.Empty:
+			if req.MessageID() == restMessageID && (req.Type() == message.Acknowledgement || req.Type() == message.Reset) && !restAcked {
+				restAcked = true
+				close(s.restAcked)
+			}
 		case doToken == nil:
 			doToken = append(message.Token(nil), req.Token()...)
 			err = s.answerDo(req, addr)
@@ -358,22 +369,30 @@ func (s *lateContinuationServer) answerRegistration(req *pool.Message, addr *net
 	return s.write(resp, addr)
 }
 
-// sendLate sends the rest of the old response to the continuation, and then
-// a notification "after" to the observation with the token of the Do.
+// sendLate sends the rest of the old response to the continuation, as
+// confirmable, and, once the client acknowledges it, a notification "after"
+// to the observation with the token of the Do. The client acknowledges a
+// confirmable message only after it has processed it, so the rest is handled
+// before "after" arrives.
 func (s *lateContinuationServer) sendLate(continuationToken, token message.Token, addr *net.UDPAddr) {
 	<-s.registered
 	rest := separateReply(continuationToken, s.old[blockwise.SZX16.Size():])
+	rest.SetType(message.Confirmable)
 	value, err := blockwise.EncodeBlockOption(blockwise.SZX16, 1, false)
 	if err != nil {
 		return
 	}
 	rest.SetOptionUint32(message.Block2, value)
-	rest.SetMessageID(7001)
+	rest.SetMessageID(restMessageID)
 	if s.write(rest, addr) != nil {
 		return
 	}
-	// The rest is handled before the notification that follows it.
-	time.Sleep(100 * time.Millisecond)
+	select {
+	case <-s.restAcked:
+	case <-time.After(3 * time.Second):
+		// Without the acknowledgement, "after" is not sent and the test fails.
+		return
+	}
 	after := separateReply(token, []byte("after"))
 	after.SetObserve(6)
 	after.SetMessageID(7002)
