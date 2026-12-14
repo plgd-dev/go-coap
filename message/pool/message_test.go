@@ -1384,3 +1384,55 @@ func TestUnmarshalIntoReusedMessage(t *testing.T) {
 		})
 	}
 }
+
+func TestMessageSetObserveUses24Bits(t *testing.T) {
+	tests := []struct {
+		name    string
+		observe uint32
+		want    uint32
+	}{
+		{name: "max", observe: message.MaxObserve, want: message.MaxObserve},
+		{name: "wrap", observe: message.MaxObserve + 1, want: 0},
+		{name: "after-wrap", observe: message.MaxObserve + 6, want: 5},
+		{name: "max-uint32", observe: ^uint32(0), want: message.MaxObserve},
+	}
+	forEachCodec(t, func(t *testing.T, c testCodec) {
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				msg := pool.NewMessage(context.Background())
+				msg.SetCode(codes.Content)
+				msg.SetType(message.NonConfirmable)
+				msg.SetMessageID(1)
+				msg.SetObserve(tt.observe)
+				data, err := msg.MarshalWithEncoder(c.encoder)
+				require.NoError(t, err)
+
+				received := pool.NewMessage(context.Background())
+				_, err = received.UnmarshalWithDecoder(c.decoder, data)
+				require.NoError(t, err)
+				got, err := received.Observe()
+				require.NoError(t, err)
+				require.Equal(t, tt.want, got)
+			})
+		}
+	})
+}
+
+func TestMessageSetOptionUint32LimitsObserveTo24Bits(t *testing.T) {
+	msg := pool.NewMessage(context.Background())
+	msg.SetCode(codes.Content)
+	msg.SetType(message.NonConfirmable)
+	msg.SetMessageID(1)
+	msg.SetOptionUint32(message.Observe, message.MaxObserve+6)
+	forEachCodec(t, func(t *testing.T, c testCodec) {
+		data, err := msg.MarshalWithEncoder(c.encoder)
+		require.NoError(t, err)
+
+		received := pool.NewMessage(context.Background())
+		_, err = received.UnmarshalWithDecoder(c.decoder, data)
+		require.NoError(t, err)
+		got, err := received.Observe()
+		require.NoError(t, err)
+		require.Equal(t, uint32(5), got)
+	})
+}

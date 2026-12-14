@@ -183,8 +183,7 @@ func (r *qNotificationRecords) sweep(now time.Time, full bool) {
 // Observe option holds at most 3 bytes (RFC 7641 section 2), so higher bits
 // are ignored.
 func observeNewer(a, b uint32) bool {
-	const mask = 1<<24 - 1
-	a, b = a&mask, b&mask
+	a, b = a&message.MaxObserve, b&message.MaxObserve
 	return (a > b && a-b < 1<<23) || (a < b && b-a > 1<<23)
 }
 

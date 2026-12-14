@@ -1109,3 +1109,83 @@ func TestConnObserveRefusedReturnsNilObservation(t *testing.T) {
 		t.Fatalf("expected nil Observation interface, got %#v", got)
 	}
 }
+
+func TestConnObserveNotificationsAcrossObserveWrap(t *testing.T) {
+	l, err := coapNet.NewListenUDP("udp", "")
+	require.NoError(t, err)
+	defer func() {
+		require.NoError(t, l.Close())
+	}()
+	var wg sync.WaitGroup
+	defer wg.Wait()
+
+	// The server counts with a uint32 past the 24 bits of the Observe option.
+	sequence := []uint32{message.MaxObserve - 1, message.MaxObserve, message.MaxObserve + 1, message.MaxObserve + 2}
+	var serverConn atomic.Pointer[client.Conn]
+	var observerToken atomic.Pointer[message.Token]
+	notify := func(cc *client.Conn, seq uint32) {
+		n := cc.AcquireMessage(cc.Context())
+		defer cc.ReleaseMessage(n)
+		n.SetType(message.NonConfirmable)
+		n.SetCode(codes.Content)
+		n.SetToken(*observerToken.Load())
+		n.SetContentFormat(message.TextPlain)
+		n.SetBody(bytes.NewReader([]byte("n")))
+		n.SetObserve(seq)
+		if errW := cc.WriteMessage(n); errW != nil {
+			t.Error(errW)
+		}
+	}
+	s := udp.NewServer(options.WithHandlerFunc(func(w *responsewriter.ResponseWriter[*client.Conn], r *pool.Message) {
+		if !r.HasOption(message.Observe) {
+			return
+		}
+		token := r.Token()
+		observerToken.Store(&token)
+		serverConn.Store(w.Conn())
+		notify(w.Conn(), sequence[0])
+	}))
+	defer s.Stop()
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		assert.NoError(t, s.Serve(l))
+	}()
+
+	cc, err := udp.Dial(l.LocalAddr().String())
+	require.NoError(t, err)
+	defer func() {
+		require.NoError(t, cc.Close())
+		<-cc.Done()
+	}()
+
+	var mutex sync.Mutex
+	var received []uint32
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	obs, err := cc.Observe(ctx, testObservePath, func(n *pool.Message) {
+		v, errO := n.Observe()
+		if errO != nil {
+			t.Error(errO)
+			return
+		}
+		mutex.Lock()
+		defer mutex.Unlock()
+		received = append(received, v)
+	})
+	require.NoError(t, err)
+	receivedLen := func() int {
+		mutex.Lock()
+		defer mutex.Unlock()
+		return len(received)
+	}
+	for i, seq := range sequence[1:] {
+		require.Eventually(t, func() bool { return receivedLen() == i+1 }, 3*time.Second, time.Millisecond)
+		notify(serverConn.Load(), seq)
+	}
+	require.Eventually(t, func() bool { return receivedLen() == len(sequence) }, 3*time.Second, time.Millisecond)
+	mutex.Lock()
+	require.Equal(t, []uint32{message.MaxObserve - 1, message.MaxObserve, 0, 1}, received)
+	mutex.Unlock()
+	require.False(t, obs.Canceled(), "the observation ended at the wrap of the Observe value")
+}

@@ -674,6 +674,60 @@ func TestOptionHeaderExtendedLengthBounds(t *testing.T) {
 	require.ErrorIs(t, err, ErrInvalidValueLength)
 }
 
+func TestOptionsSetObserveUses24Bits(t *testing.T) {
+	tests := []struct {
+		name    string
+		observe uint32
+		want    uint32
+	}{
+		{name: "zero", observe: 0, want: 0},
+		{name: "one-byte-max", observe: 0xFF, want: 0xFF},
+		{name: "two-byte-min", observe: 0x100, want: 0x100},
+		{name: "two-byte-max", observe: 0xFFFF, want: 0xFFFF},
+		{name: "three-byte-min", observe: 0x10000, want: 0x10000},
+		{name: "max", observe: MaxObserve, want: MaxObserve},
+		{name: "wrap", observe: MaxObserve + 1, want: 0},
+		{name: "after-wrap", observe: MaxObserve + 6, want: 5},
+		{name: "max-uint32", observe: ^uint32(0), want: MaxObserve},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			options, _, err := make(Options, 0, 1).SetObserve(make([]byte, 4), tt.observe)
+			require.NoError(t, err)
+			require.Len(t, options, 1)
+			require.True(t, VerifyOptLen(Observe, len(options[0].Value)))
+			got, err := options.Observe()
+			require.NoError(t, err)
+			require.Equal(t, tt.want, got)
+		})
+	}
+}
+
+func TestOptionsUint32SettersLimitObserveTo24Bits(t *testing.T) {
+	options, _, err := make(Options, 0, 2).SetUint32(make([]byte, 4), Observe, MaxObserve+6)
+	require.NoError(t, err)
+	require.Len(t, options, 1)
+	require.True(t, VerifyOptLen(Observe, len(options[0].Value)))
+	got, err := options.Observe()
+	require.NoError(t, err)
+	require.Equal(t, uint32(5), got)
+
+	options, _, err = make(Options, 0, 2).AddUint32(make([]byte, 4), Observe, ^uint32(0))
+	require.NoError(t, err)
+	require.Len(t, options, 1)
+	require.True(t, VerifyOptLen(Observe, len(options[0].Value)))
+	got, err = options.Observe()
+	require.NoError(t, err)
+	require.Equal(t, MaxObserve, got)
+
+	// Other uint options keep all 32 bits.
+	options, _, err = make(Options, 0, 2).SetUint32(make([]byte, 4), MaxAge, ^uint32(0))
+	require.NoError(t, err)
+	got, err = options.GetUint32(MaxAge)
+	require.NoError(t, err)
+	require.Equal(t, ^uint32(0), got)
+}
+
 func FuzzUnmarshalData(f *testing.F) {
 	f.Fuzz(func(_ *testing.T, input_data []byte) {
 		uoptions := make(Options, 0, 10)
