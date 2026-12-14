@@ -30,3 +30,11 @@ func From(ctx context.Context) (any, bool) {
 	instance := ctx.Value(instanceKey{})
 	return instance, instance != nil
 }
+
+// Ended reports whether instance, an observation instance as From returns it,
+// has ended: it implements Canceled, as an observation does, and that reports
+// true. An instance that cannot tell has not ended.
+func Ended(instance any) bool {
+	canceler, ok := instance.(interface{ Canceled() bool })
+	return ok && canceler.Canceled()
+}

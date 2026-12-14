@@ -5734,10 +5734,8 @@ func (b *BlockWise[C]) handleSingleBlockRepresentation(
 // startNotificationContinuation stores the continuation that fetches the rest
 // of the notification whose first block is r, and moves block to its token.
 // It reports false, with no error, when the notification is dropped because
-// the continuation cannot be stored. An observation that ends while the
-// continuation is stored needs no check here: the representation is bound to
-// the observation instance sentRequest belongs to, and the observation
-// handler delivers it to no other.
+// the continuation cannot be stored, or because the observation that
+// sentRequest belongs to ended since sentRequest was looked up.
 func (b *BlockWise[C]) startNotificationContinuation(r *pool.Message, block *receivedBlock, sentRequest *pool.Message, validUntil *time.Time) (bool, error) {
 	observe, _ := r.Observe()
 	token, deadline, err := b.handleObserveResponse(sentRequest, observe, block.remoteAddr)
@@ -5754,18 +5752,40 @@ func (b *BlockWise[C]) startNotificationContinuation(r *pool.Message, block *rec
 	if err != nil {
 		return false, fmt.Errorf("cannot process message: %w", err)
 	}
+	key := tokenExchangeKey(token)
+	element := b.sendingMessagesCache.Load(key)
+	if observation, bound := observationinstance.From(sentRequest.Context()); bound && observationinstance.Ended(observation) {
+		// The observation ended after its request was looked up, and its end
+		// may have missed the continuation, stored only now: end it here,
+		// and drop the notification as handled. An observation ends before
+		// it ends its continuations (see CancelNotificationContinuations),
+		// so one that ends after this check finds the continuation.
+		b.cancelNotificationContinuation(key, element)
+		if b.debug != nil {
+			b.debugf("blockwise: drop notification token=%x: its observation ended", block.token)
+		}
+		return false, nil
+	}
 	block.token, *validUntil = token, deadline
-	block.exchangeKey = tokenExchangeKey(token)
+	// The transfer is the continuation's: its entry is under the new token.
+	block.exchangeKey, block.sendingKey = key, key
+	if element != nil {
+		// The first block requests the next one only while the continuation
+		// has not ended (see sendReceivedBlockContinue).
+		block.continuation = element.Data().continuationOf
+	}
 	return true, nil
 }
 
 // CancelNotificationContinuations ends the continuations that fetch the rest
 // of notifications of the observation with token (RFC 7959 section 2.6), and
-// their transfers. Call it when that observation ends: a reply to such a
+// their transfers. Call it once that observation has ended: a reply to such a
 // continuation is then dropped and no further block is fetched for it. A
-// representation that a reply completes as the observation ends is bound to
-// the observation instance, so it is not delivered to a later observation
-// that reuses the token either.
+// continuation bound to an observation instance that has not ended (see
+// observationinstance.Ended) is kept: it belongs to a later observation that
+// reuses the token. A representation that a reply completes as the
+// observation ends is bound to the observation instance, so it is not
+// delivered to a later observation either.
 func (b *BlockWise[C]) CancelNotificationContinuations(token message.Token) {
 	type continuationEntry struct {
 		key     blockwiseKey
@@ -5780,7 +5800,10 @@ func (b *BlockWise[C]) CancelNotificationContinuations(token message.Token) {
 		return true
 	})
 	for _, e := range ended {
-		b.cancelNotificationContinuation(e.key, e.element)
+		// Checked outside Range2: Ended may look the observation up.
+		if c := e.element.Data().continuationOf; c.observation == nil || observationinstance.Ended(c.observation) {
+			b.cancelNotificationContinuation(e.key, e.element)
+		}
 	}
 }
 
@@ -6595,7 +6618,10 @@ func (b *BlockWise[C]) sendReceivedBlockContinue(w *responsewriter.ResponseWrite
 	if b.continuationEnded(block) {
 		// Another reply or the end of the observation ended the
 		// continuation while the block was processed: request no more of
-		// its representation with the retired token.
+		// its representation with the retired token, and drop its
+		// transfer, which the end of the continuation may have missed.
+		// Nothing else uses the retired token.
+		b.deleteReceivedMessage(block.exchangeKey)
 		if b.debug != nil {
 			b.debugf("blockwise: drop block num=%d token=%x: its continuation ended", block.num, block.token)
 		}

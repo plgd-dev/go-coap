@@ -27,6 +27,9 @@ type observedConn struct {
 	ctx     context.Context
 	written chan struct{}
 	bw      *BlockWise[*testClient]
+	// beforeCancel, when set, runs once when an observation that ended,
+	// and was removed from the handler, is about to end its continuations.
+	beforeCancel func()
 }
 
 func (c *observedConn) Context() context.Context { return c.ctx }
@@ -37,6 +40,10 @@ func (c *observedConn) WriteMessage(*pool.Message) error {
 }
 
 func (c *observedConn) CancelObservation(token message.Token) {
+	if hook := c.beforeCancel; hook != nil {
+		c.beforeCancel = nil
+		hook()
+	}
 	c.bw.CancelNotificationContinuations(token)
 }
 
@@ -273,33 +280,49 @@ func TestObserveBlock2ContinuationReplyNotDeliveredToLaterObservation(t *testing
 	}
 }
 
-// The same holds when the observation ends, and a later one reuses the token,
-// after a notification found the observation and before its continuation is
-// stored: the end of the observation misses the continuation.
+// When the observation ends, and a later one reuses the token, after a
+// notification found the observation and before its continuation is stored,
+// the end of the observation misses the continuation: the notification then
+// starts none, and is dropped as handled.
 func TestObserveBlock2ContinuationStoredAfterObservationEndsNotDeliveredToLaterObservation(t *testing.T) {
-	for _, tc := range observationInstanceReplies {
-		t.Run(tc.name, func(t *testing.T) {
-			c := newObservationInstanceClient(t)
-			first := c.observe(1)
-			var later *observation.Observation[*observedConn]
-			c.beforeLookup = func() {
-				require.True(t, c.handler.ForgetObservation(c.token))
-				later = c.observe(2)
-			}
-			req := c.receive(c.notification())
-			require.NotNil(t, later)
-			if req != nil {
-				require.Nil(t, c.receive(tc.reply(c, req.Token())))
-				require.True(t, c.handled, "a confirmable reply must be acknowledged, not reset")
-			}
-			require.Equal(t, []observedNotification{{observe: 1, body: registered}}, c.notifications(first))
-			require.Equal(t, []observedNotification{{observe: 2, body: registered}}, c.notifications(later),
-				"a notification of the ended observation must not reach the later one")
-			require.Zero(t, c.unmatched, "a reply to the continuation must not be passed on")
-			require.Zero(t, c.bw.sendingMessagesCache.Length())
-			require.Zero(t, c.bw.receivingMessagesCache.Length())
-		})
+	c := newObservationInstanceClient(t)
+	first := c.observe(1)
+	var later *observation.Observation[*observedConn]
+	c.beforeLookup = func() {
+		require.True(t, c.handler.ForgetObservation(c.token))
+		later = c.observe(2)
 	}
+	require.Nil(t, c.receive(c.notification()), "no continuation may be started for an ended observation")
+	require.NotNil(t, later)
+	require.True(t, c.handled, "the notification must be acknowledged, not reset")
+	require.Equal(t, []observedNotification{{observe: 1, body: registered}}, c.notifications(first))
+	require.Equal(t, []observedNotification{{observe: 2, body: registered}}, c.notifications(later),
+		"a notification of the ended observation must not reach the later one")
+	require.Zero(t, c.unmatched)
+	require.Zero(t, c.bw.sendingMessagesCache.Length())
+	require.Zero(t, c.bw.receivingMessagesCache.Length())
+}
+
+// When the observation ends after the continuation of a notification is
+// stored, and before the first block of the notification is appended to its
+// transfer, the end finds the continuation: no further block is requested,
+// and nothing is kept for it.
+func TestObserveBlock2ObservationEndsWhileFirstBlockIsAppended(t *testing.T) {
+	c := newObservationInstanceClient(t)
+	first := c.observe(1)
+	n := c.notification()
+	ended := false
+	n.SetBody(&hookReader{reader: bytes.NewReader(c.body[:SZX16.Size()]), hook: func() {
+		require.True(t, c.handler.ForgetObservation(c.token))
+		ended = true
+	}})
+	require.Nil(t, c.receive(n), "no block may be requested for an ended observation")
+	require.True(t, ended)
+	require.True(t, c.handled, "the notification must be acknowledged, not reset")
+	require.Equal(t, []observedNotification{{observe: 1, body: registered}}, c.notifications(first))
+	require.Zero(t, c.unmatched)
+	require.Zero(t, c.bw.sendingMessagesCache.Length())
+	require.Zero(t, c.bw.receivingMessagesCache.Length())
 }
 
 // An observation that NewObservation gave up on is deregistered, and its
@@ -331,30 +354,25 @@ func TestObserveBlock2NotificationDuringDeregistrationStartsNoContinuation(t *te
 		require.Zero(t, c.bw.receivingMessagesCache.Length())
 	})
 
-	for _, tc := range observationInstanceReplies {
-		t.Run("deregistration starts after the lookup/"+tc.name, func(t *testing.T) {
-			c := newObservationInstanceClient(t)
-			c.deregistration = make(chan struct{})
-			t.Cleanup(func() { close(c.deregistration) })
-			ctx, cancel := context.WithCancel(context.Background())
-			result := c.startObservation(ctx)
-			c.beforeLookup = func() {
-				cancel()
-				_, err := result()
-				require.ErrorIs(t, err, context.Canceled)
-			}
-			req := c.receive(c.notification())
-			require.Nil(t, c.beforeLookup)
-			if req != nil {
-				require.Nil(t, c.receive(tc.reply(c, req.Token())))
-				require.True(t, c.handled, "a confirmable reply must be acknowledged, not reset")
-			}
-			require.Zero(t, c.delivered())
-			require.Zero(t, c.unmatched, "a reply to the continuation must not be passed on")
-			require.Zero(t, c.bw.sendingMessagesCache.Length())
-			require.Zero(t, c.bw.receivingMessagesCache.Length())
-		})
-	}
+	t.Run("deregistration starts after the lookup", func(t *testing.T) {
+		c := newObservationInstanceClient(t)
+		c.deregistration = make(chan struct{})
+		t.Cleanup(func() { close(c.deregistration) })
+		ctx, cancel := context.WithCancel(context.Background())
+		result := c.startObservation(ctx)
+		c.beforeLookup = func() {
+			cancel()
+			_, err := result()
+			require.ErrorIs(t, err, context.Canceled)
+		}
+		require.Nil(t, c.receive(c.notification()), "no continuation may be started for an ended observation")
+		require.Nil(t, c.beforeLookup)
+		require.True(t, c.handled, "the notification must be acknowledged, not reset")
+		require.Zero(t, c.delivered())
+		require.Zero(t, c.unmatched)
+		require.Zero(t, c.bw.sendingMessagesCache.Length())
+		require.Zero(t, c.bw.receivingMessagesCache.Length())
+	})
 }
 
 // A message that no observation takes is passed on: the checks that nothing
@@ -364,4 +382,50 @@ func TestObserveBlock2InstanceClientPassesOnUnmatchedMessages(t *testing.T) {
 	c.observe(1)
 	require.Nil(t, c.receive(continuationReply(message.Token{0x99}, codes.Content, []byte("other"))))
 	require.Equal(t, 1, c.unmatched)
+}
+
+// The end of an observation ends the continuations of its notifications only:
+// a later observation that reuses the token, registered before the ended one
+// ends its continuations, keeps its own.
+func TestObserveBlock2ContinuationOfLaterObservationSurvivesEndOfEarlier(t *testing.T) {
+	for _, tc := range observationInstanceReplies {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newObservationInstanceClient(t)
+			first := c.observe(1)
+			req := c.receive(c.notification())
+			require.NotNil(t, req)
+			earlier := req.Token()
+
+			var later *observation.Observation[*observedConn]
+			var laterContinuation message.Token
+			c.conn.beforeCancel = func() {
+				later = c.observe(2)
+				n := c.notification()
+				n.SetObserve(8)
+				next := c.receive(n)
+				require.NotNil(t, next)
+				laterContinuation = next.Token()
+			}
+			require.True(t, c.handler.ForgetObservation(c.token))
+			require.NotNil(t, later)
+
+			// The continuation of the ended observation has ended: a reply
+			// to it answers no request, and is passed on or reported.
+			c.bw.errors = func(error) {}
+			require.Nil(t, c.receive(tc.reply(c, earlier)))
+			c.bw.errors = func(err error) { t.Error(err) }
+			c.unmatched = 0
+			require.Nil(t, c.receive(tc.reply(c, laterContinuation)))
+			require.Equal(t, []observedNotification{{observe: 1, body: registered}}, c.notifications(first))
+			want := string(c.body)
+			if tc.name != lastBlockReply {
+				want = "short"
+			}
+			require.Equal(t, []observedNotification{{observe: 2, body: registered}, {observe: 8, body: want}}, c.notifications(later),
+				"the end of the earlier observation must not end the continuation of the later one")
+			require.Zero(t, c.unmatched)
+			require.Zero(t, c.bw.sendingMessagesCache.Length())
+			require.Zero(t, c.bw.receivingMessagesCache.Length())
+		})
+	}
 }
