@@ -80,9 +80,8 @@ func TestQBlockObservationAdoptsRegistrationResponseSlot(t *testing.T) {
 	request.SetObserve(0)
 	key := q2TransferKey(request, nil)
 	response := qTestNotification(new(uint32), 40)
-	_, cacheErr := engine.cacheQBlock2ResponseForRequest(context.Background(), key,
-		qTransferKey(request, nil, nil, true), response, message.Confirmable, 7)
-	require.NoError(t, cacheErr)
+	require.NoError(t, engine.cacheQBlock2ResponseForRequest(context.Background(), key,
+		qTransferKey(request, nil, nil, true), response, message.Confirmable, 7, false))
 	require.Equal(t, transfersBefore+1, qRetainedTransfers.Load())
 
 	require.NoError(t, engine.registerQObservation(request, nil, SZX16))
@@ -289,9 +288,8 @@ func TestQBlockReregistrationAdoptsResponseSlotOnce(t *testing.T) {
 	request.SetObserve(0)
 	key := q2TransferKey(request, nil)
 	require.NotEqual(t, generation.key, key)
-	_, cacheErr := engine.cacheQBlock2ResponseForRequest(context.Background(), key,
-		qTransferKey(request, nil, nil, true), qTestNotification(new(uint32), 10), message.Confirmable, 7)
-	require.NoError(t, cacheErr)
+	require.NoError(t, engine.cacheQBlock2ResponseForRequest(context.Background(), key,
+		qTransferKey(request, nil, nil, true), qTestNotification(new(uint32), 10), message.Confirmable, 7, false))
 	require.Equal(t, transfersBefore+2, qRetainedTransfers.Load())
 
 	require.NoError(t, engine.registerQObservation(request, nil, SZX16))
@@ -405,9 +403,8 @@ func TestQBlockRegistrationResponseBodyFailureRemovesObserver(t *testing.T) {
 	require.NoError(t, request.SetPath("/sensor"))
 	request.SetObserve(0)
 	key := q2TransferKey(request, nil)
-	_, cacheErr := engine.cacheQBlock2ResponseForRequest(context.Background(), key,
-		qTransferKey(request, nil, nil, true), qTestNotification(new(uint32), 40), message.Confirmable, 7)
-	require.NoError(t, cacheErr)
+	require.NoError(t, engine.cacheQBlock2ResponseForRequest(context.Background(), key,
+		qTransferKey(request, nil, nil, true), qTestNotification(new(uint32), 40), message.Confirmable, 7, false))
 	require.NoError(t, engine.registerQObservation(request, nil, SZX16))
 	registrationKey := qObservationKey(request.Token(), nil)
 	observation := engine.qObservations[registrationKey]

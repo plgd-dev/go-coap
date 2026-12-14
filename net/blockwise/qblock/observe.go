@@ -17,6 +17,10 @@ type qObservation struct {
 	key             string
 	szx             SZX
 	registrationKey string
+	// bodylessRequest marks an observation registered by a body-method
+	// request without a payload, whose notifications then supersede older
+	// transfers of the same request (markQ2BodylessRequestLocked).
+	bodylessRequest bool
 }
 
 func qObservationKey(token message.Token, remote net.Addr) string {
@@ -178,7 +182,7 @@ func (b *Engine[C]) registerQObservation(r *pool.Message, remote net.Addr, szx S
 	}
 	observation := &qObservation{
 		identity: qTransferKey(r, remote, nil, true), key: transferKey,
-		szx: szx, registrationKey: key,
+		szx: szx, registrationKey: key, bodylessRequest: isQ2BodylessRequest(r),
 	}
 	if response != nil {
 		response.observationSlot = true

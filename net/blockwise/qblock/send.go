@@ -44,13 +44,14 @@ type q2SendTransfer struct {
 	observationCanceled bool
 	recoveryUntil       time.Time
 	// superseded marks a transfer whose resource was answered again by an
-	// unretained single-block response. Only a request with the token of the
+	// unretained single-block response, or whose bodyless request was
+	// answered again by a newer retained transfer. Only a request with the token of the
 	// transfer still reaches it; the go-coap client recovers with new tokens.
 	superseded bool
 	// bodylessRequest marks a transfer created for a body-method request
 	// without a payload. Its identity then covers the whole request, so a
 	// newer transfer of the same identity only holds a newer representation
-	// and supersedes it (supersedeOlderBodylessQ2Responses).
+	// and supersedes it (markQ2BodylessRequestLocked).
 	bodylessRequest bool
 	// replaced marks a transfer replaced by a newer response or notification
 	// for the same key, as opposed to one that expired or whose observation
@@ -109,6 +110,14 @@ type q2ResponseLoadContext struct {
 	identity string
 	szx      SZX
 	num      int64
+	bodyless bool
+}
+
+// q2RequestOrigin describes the request whose response a transfer retains.
+type q2RequestOrigin struct {
+	messageID int32
+	// bodyless marks a body-method request without a payload
+	// (isQ2BodylessRequest).
 	bodyless bool
 }
 
@@ -405,12 +414,10 @@ func (b *Engine[C]) loadQ2Response(w *responsewriter.ResponseWriter[C], request 
 	if err != nil || single {
 		return response, single, err
 	}
-	transfer, cacheErr := b.cacheQBlock2ResponseForRequest(request.Context(), ctx.key, ctx.identity,
-		w.Message(), request.Type(), request.MessageID())
-	if cacheErr != nil {
+	if cacheErr := b.cacheQBlock2ResponseForRequest(request.Context(), ctx.key, ctx.identity,
+		w.Message(), request.Type(), request.MessageID(), ctx.bodyless); cacheErr != nil {
 		return nil, false, cacheErr
 	}
-	b.supersedeOlderBodylessQ2Responses(ctx, transfer)
 	if observe, observeErr := request.Observe(); observeErr == nil && observe == 0 && w.Message().HasOption(message.Observe) {
 		if registerErr := b.registerQObservation(request, ctx.remote, ctx.szx); registerErr != nil {
 			return nil, false, registerErr
@@ -430,25 +437,36 @@ func isQ2BodylessRequest(r *pool.Message) bool {
 	return err == nil && size == 0
 }
 
-// supersedeOlderBodylessQ2Responses marks transfer, just retained for a
-// bodyless body-method request, as such, and supersedes the older transfers
-// retained for the same bodyless request under other tokens: they hold older
-// representations of the same response, so a request for missing blocks
-// without the token of a transfer (RFC 9177 Section 4.4) gets the newest one
-// instead of failing as ambiguous. Transfers of requests with a payload stay
-// as they are, since the identity does not cover their payloads.
-func (b *Engine[C]) supersedeOlderBodylessQ2Responses(ctx q2ResponseLoadContext, transfer *q2SendTransfer) {
-	if !ctx.bodyless {
-		return
+// markQ2BodylessRequestLocked records whether transfer, just retained under
+// key, answers a bodyless body-method request, in the
+// same critical section that retains it, so that the order in which
+// concurrent requests go on to send their responses cannot leave a newer
+// transfer superseded by an older one.
+//
+// Such a transfer supersedes the transfers retained earlier for the same
+// bodyless request under other tokens: they hold older representations of
+// the same response, so a request for missing blocks without the token of a
+// transfer (RFC 9177 Section 4.4) gets the newest one instead of failing as
+// ambiguous. The newer transfer is retained and answers such a request itself
+// even if its own first payload is never sent. Transfers of requests with a
+// payload stay as they are, since the identity does not cover their payloads.
+//
+// A notification of an observation registered by a bodyless request holds a
+// newer representation of the same request, so it is marked and supersedes in
+// the same way.
+func (b *Engine[C]) markQ2BodylessRequestLocked(key string, transfer *q2SendTransfer, origin *q2RequestOrigin,
+	generation *qObservation,
+) {
+	bodyless := origin != nil && origin.bodyless
+	if generation != nil {
+		bodyless = generation.bodylessRequest
 	}
-	b.q2SendMu.Lock()
-	defer b.q2SendMu.Unlock()
-	if b.q2Senders[ctx.key] != transfer {
+	if !bodyless {
 		return
 	}
 	transfer.bodylessRequest = true
-	for key, older := range b.q2Senders {
-		if key != ctx.key && older.bodylessRequest && older.identity == transfer.identity {
+	for other, older := range b.q2Senders {
+		if other != key && older.bodylessRequest && older.identity == transfer.identity {
 			older.superseded = true
 		}
 	}
@@ -876,19 +894,21 @@ func (b *Engine[C]) cacheQBlock2Response(ctx context.Context, key, identity stri
 }
 
 func (b *Engine[C]) cacheQBlock2ResponseForRequest(ctx context.Context, key, identity string, response *pool.Message,
-	mode message.Type, requestMessageID int32,
-) (*q2SendTransfer, error) {
-	return b.cacheQBlock2Notification(ctx, key, identity, response, mode, nil, &requestMessageID)
+	mode message.Type, requestMessageID int32, bodyless bool,
+) error {
+	_, err := b.cacheQBlock2Notification(ctx, key, identity, response, mode, nil,
+		&q2RequestOrigin{messageID: requestMessageID, bodyless: bodyless})
+	return err
 }
 
 func (b *Engine[C]) cacheQBlock2Notification(ctx context.Context, key, identity string, response *pool.Message,
-	mode message.Type, generation *qObservation, requestMessageID *int32,
+	mode message.Type, generation *qObservation, origin *q2RequestOrigin,
 ) (*q2SendTransfer, error) {
 	stored, size, err := b.snapshotQ2NotificationBody(ctx, response, generation == nil)
 	if err != nil {
 		if generation != nil && errors.Is(err, ErrQBlockTooLarge) {
 			return b.cacheQBlock2NotificationWithExistingBody(ctx, key, identity, response, mode, generation,
-				requestMessageID)
+				origin)
 		}
 		return nil, err
 	}
@@ -925,8 +945,9 @@ func (b *Engine[C]) cacheQBlock2Notification(ctx context.Context, key, identity 
 	}
 	b.supersedeQ2LoanLocked(key)
 	b.q2SendBytes += size
-	transfer := b.newQ2SendTransfer(response, stored, size, identity, mode, generation, requestMessageID)
+	transfer := b.newQ2SendTransfer(response, stored, size, identity, mode, generation, origin)
 	b.q2Senders[key] = transfer
+	b.markQ2BodylessRequestLocked(key, transfer, origin, generation)
 	retained = true
 	b.finishQNotificationLocked(generation, transfer, response.HasOption(message.Observe))
 	b.q2SendMu.Unlock()
@@ -940,7 +961,7 @@ func (b *Engine[C]) cacheQBlock2Notification(ctx context.Context, key, identity 
 // read without q2SendMu; the borrowed quota stays charged until the copy
 // settles, even when the old body is retired meanwhile.
 func (b *Engine[C]) cacheQBlock2NotificationWithExistingBody(ctx context.Context, key, identity string,
-	response *pool.Message, mode message.Type, generation *qObservation, requestMessageID *int32,
+	response *pool.Message, mode message.Type, generation *qObservation, origin *q2RequestOrigin,
 ) (*q2SendTransfer, error) {
 	size, err := q2NotificationBodySize(response)
 	if err != nil {
@@ -1022,8 +1043,9 @@ func (b *Engine[C]) cacheQBlock2NotificationWithExistingBody(ctx context.Context
 	b.endQ2LoanLocked(key, old)
 	b.qReleaseBytes(charged - size)
 	b.q2SendBytes += size
-	transfer := b.newQ2SendTransfer(response, stored, size, identity, mode, generation, requestMessageID)
+	transfer := b.newQ2SendTransfer(response, stored, size, identity, mode, generation, origin)
 	b.q2Senders[key] = transfer
+	b.markQ2BodylessRequestLocked(key, transfer, origin, generation)
 	b.finishQNotificationLocked(generation, transfer, response.HasOption(message.Observe))
 	return transfer, nil
 }
@@ -1092,17 +1114,17 @@ func (b *Engine[C]) validateQNotificationReplacementLocked(key string, generatio
 }
 
 func (b *Engine[C]) newQ2SendTransfer(response, stored *pool.Message, size int64, identity string, mode message.Type,
-	generation *qObservation, requestMessageID *int32,
+	generation *qObservation, origin *q2RequestOrigin,
 ) *q2SendTransfer {
 	maxAge, maxAgeErr := response.GetOptionUint32(message.MaxAge)
 	if maxAgeErr != nil {
 		maxAge = 60
 	}
 	lifetime := min(b.config.NonPartialTimeout(), max(b.config.NonReceiveTimeout, time.Duration(maxAge)*time.Second))
-	hasRequestMessageID := requestMessageID != nil
+	hasRequestMessageID := origin != nil
 	var requestMID int32
 	if hasRequestMessageID {
-		requestMID = *requestMessageID
+		requestMID = origin.messageID
 	}
 	transfer := &q2SendTransfer{
 		message: stored, expires: time.Now().Add(lifetime),

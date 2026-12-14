@@ -776,71 +776,192 @@ func TestQBlock2FirstBlockBodyRequestDoesNotReuseCachedResponse(t *testing.T) {
 	}
 }
 
-func TestQBlock2FreshBodylessRequestSupersedesOlderBodylessTransfer(t *testing.T) {
-	cc := &qTestTransport{testClient: newTestClient(), jobs: make(map[string]qBlockTestJob)}
-	b := New(cc, func(error) {})
-	defer b.CloseQBlockTransfers()
-	calls := 0
-	handler := func(w *responsewriter.ResponseWriter[*qTestTransport], _ *pool.Message) {
-		calls++
-		fill := []byte{byte('0' + calls)}
-		require.NoError(t, w.SetResponse(codes.Changed, message.AppOctets, bytes.NewReader(bytes.Repeat(fill, 32))))
-	}
-	send := func(token, payload string, num int64, more bool) ([]byte, error) {
-		req := qTestRequest(t, token, struct {
-			num  int64
-			more bool
-		}{num, more})
-		req.SetCode(codes.POST)
-		if payload != "" {
-			req.SetBody(bytes.NewReader([]byte(payload)))
-		}
-		w := responsewriter.New(cc.AcquireMessage(req.Context()), cc)
-		err := b.handleQBlock2(w, req, SZX16, nil, handler)
-		cc.ReleaseMessage(req)
-		defer cc.ReleaseMessage(w.Message())
-		if err != nil {
-			return nil, err
-		}
-		return io.ReadAll(w.Message().Body())
-	}
+// q2BodylessTestServer answers body-method Q-Block2 requests with a 32-byte
+// body filled with the digit of its handler invocation, and registers an
+// observation for a request with Observe=0.
+type q2BodylessTestServer struct {
+	t     *testing.T
+	cc    *qTestTransport
+	b     *Engine[*qTestTransport]
+	calls int
+}
 
-	body, err := send(q2TestTokenAlpha, "", 0, true)
-	require.NoError(t, err)
-	require.Equal(t, bytes.Repeat([]byte("1"), 16), body)
-	body, err = send(q2TestTokenBeta, "", 0, true)
-	require.NoError(t, err)
-	require.Equal(t, bytes.Repeat([]byte("2"), 16), body)
+func newQ2BodylessTestServer(t *testing.T) *q2BodylessTestServer {
+	t.Helper()
+	cc := &qTestTransport{testClient: newTestClient(), jobs: make(map[string]qBlockTestJob)}
+	s := &q2BodylessTestServer{t: t, cc: cc, b: New(cc, func(error) {})}
+	t.Cleanup(s.b.CloseQBlockTransfers)
+	return s
+}
+
+// q2TestBlock returns the first 16-byte block of a body filled with fill.
+func q2TestBlock(fill byte) []byte {
+	return bytes.Repeat([]byte{fill}, 16)
+}
+
+func (s *q2BodylessTestServer) handler(w *responsewriter.ResponseWriter[*qTestTransport], r *pool.Message) {
+	s.calls++
+	fill := []byte{byte('0' + s.calls)}
+	require.NoError(s.t, w.SetResponse(codes.Changed, message.AppOctets, bytes.NewReader(bytes.Repeat(fill, 32))))
+	if observe, err := r.Observe(); err == nil && observe == 0 {
+		w.Message().SetObserve(2)
+	}
+}
+
+// request builds a NON request of code for /q with one Q-Block2 option.
+func (s *q2BodylessTestServer) request(code codes.Code, token, payload string, num int64, more bool) *pool.Message {
+	req := qTestRequest(s.t, token, struct {
+		num  int64
+		more bool
+	}{num, more})
+	req.SetCode(code)
+	if payload != "" {
+		req.SetBody(bytes.NewReader([]byte(payload)))
+	}
+	return req
+}
+
+// send handles req and returns the payload of the response.
+func (s *q2BodylessTestServer) send(req *pool.Message) ([]byte, error) {
+	w := responsewriter.New(s.cc.AcquireMessage(req.Context()), s.cc)
+	err := s.b.handleQBlock2(w, req, SZX16, nil, s.handler)
+	s.cc.ReleaseMessage(req)
+	defer s.cc.ReleaseMessage(w.Message())
+	if err != nil {
+		return nil, err
+	}
+	return io.ReadAll(w.Message().Body())
+}
+
+// requireBlock sends req and requires block 0 or a missing block of a body
+// filled with fill in response.
+func (s *q2BodylessTestServer) requireBlock(req *pool.Message, fill byte) {
+	s.t.Helper()
+	body, err := s.send(req)
+	require.NoError(s.t, err)
+	require.Equal(s.t, q2TestBlock(fill), body)
+}
+
+// store retains a response with a body filled with fill for req, as a
+// request handled concurrently with others does once its handler returned.
+func (s *q2BodylessTestServer) store(req *pool.Message, fill byte) {
+	s.t.Helper()
+	response := s.cc.AcquireMessage(req.Context())
+	defer s.cc.ReleaseMessage(response)
+	response.SetCode(codes.Changed)
+	response.SetBody(bytes.NewReader(bytes.Repeat([]byte{fill}, 32)))
+	require.NoError(s.t, s.b.cacheQBlock2ResponseForRequest(req.Context(), q2TransferKey(req, nil),
+		qTransferKey(req, nil, nil, true), response, req.Type(), req.MessageID(), isQ2BodylessRequest(req)))
+	s.cc.ReleaseMessage(req)
+}
+
+func TestQBlock2FreshBodylessRequestSupersedesOlderBodylessTransfer(t *testing.T) {
+	s := newQ2BodylessTestServer(t)
+	s.requireBlock(s.request(codes.POST, q2TestTokenAlpha, "", 0, true), '1')
+	s.requireBlock(s.request(codes.POST, q2TestTokenBeta, "", 0, true), '2')
 	// Both bodyless requests are the same request, so the first transfer only
 	// holds an older representation: a request for a missing block under a
 	// new token, without a Request-Tag (RFC 9177 Section 4.4), gets the
 	// newest one instead of failing as ambiguous.
-	body, err = send("gamma-token", "", 1, false)
-	require.NoError(t, err)
-	require.Equal(t, bytes.Repeat([]byte("2"), 16), body)
+	s.requireBlock(s.request(codes.POST, "gamma-token", "", 1, false), '2')
 	// A bodyless NUM=0 request without M asks only for block 0, so it is a
 	// request for a missing block as well.
-	body, err = send("delta-token", "", 0, false)
-	require.NoError(t, err)
-	require.Equal(t, bytes.Repeat([]byte("2"), 16), body)
-	require.Equal(t, 2, calls, "a request for a missing block must not invoke the handler")
+	s.requireBlock(s.request(codes.POST, "delta-token", "", 0, false), '2')
+	require.Equal(t, 2, s.calls, "a request for a missing block must not invoke the handler")
 	// The older transfer still answers a request under its own token.
-	body, err = send(q2TestTokenAlpha, "", 1, false)
-	require.NoError(t, err)
-	require.Equal(t, bytes.Repeat([]byte("1"), 16), body)
+	s.requireBlock(s.request(codes.POST, q2TestTokenAlpha, "", 1, false), '1')
 
 	// The identity does not cover payloads, so a bodyless request leaves the
 	// transfer of a request with a payload alone, and recovery without a
 	// token or Request-Tag that selects one of them stays ambiguous.
-	body, err = send("epsilon-token", "P", 0, true)
-	require.NoError(t, err)
-	require.Equal(t, bytes.Repeat([]byte("3"), 16), body)
-	body, err = send("zeta-token", "", 0, true)
-	require.NoError(t, err)
-	require.Equal(t, bytes.Repeat([]byte("4"), 16), body)
-	_, err = send("eta-token", "", 1, false)
+	s.requireBlock(s.request(codes.POST, "epsilon-token", "P", 0, true), '3')
+	s.requireBlock(s.request(codes.POST, "zeta-token", "", 0, true), '4')
+	_, err := s.send(s.request(codes.POST, "eta-token", "", 1, false))
 	require.ErrorIs(t, err, ErrInvalidOptionBlock2)
-	require.Equal(t, 4, calls)
+	require.Equal(t, 4, s.calls)
+}
+
+func TestQBlock2BodylessTransfersSupersedeInRetentionOrder(t *testing.T) {
+	s := newQ2BodylessTestServer(t)
+	other := s.request(codes.POST, "other-token", "", 0, true)
+	require.NoError(t, other.SetPath("/other"))
+	s.store(other, 'O')
+	// Concurrent handler invocations for the same bodyless request retain
+	// their responses in some order. Each one supersedes the transfers
+	// retained before it as it is retained, so the order in which the
+	// requests go on to send their responses cannot supersede the newest.
+	s.store(s.request(codes.POST, q2TestTokenAlpha, "", 0, true), 'A')
+	s.store(s.request(codes.POST, q2TestTokenBeta, "", 0, true), 'B')
+	s.requireBlock(s.request(codes.POST, q2TestTokenBeta, "", 1, false), 'B')
+	s.requireBlock(s.request(codes.POST, q2TestTokenAlpha, "", 1, false), 'A')
+	s.requireBlock(s.request(codes.POST, "gamma-token", "", 1, false), 'B')
+
+	// A transfer of a request with another identity is not superseded.
+	recovery := s.request(codes.POST, "delta-token", "", 1, false)
+	require.NoError(t, recovery.SetPath("/other"))
+	s.requireBlock(recovery, 'O')
+	require.Zero(t, s.calls)
+}
+
+func TestQBlock2BodylessConfirmableRetransmissionUsesCachedResponse(t *testing.T) {
+	s := newQ2BodylessTestServer(t)
+	for _, more := range []bool{true, false} {
+		for range 2 {
+			req := s.request(codes.FETCH, q2TestTokenAlpha, "", 0, more)
+			req.SetType(message.Confirmable)
+			req.SetMessageID(7)
+			s.requireBlock(req, '1')
+		}
+	}
+	require.Equal(t, 1, s.calls, "a retransmission must not invoke the handler again")
+}
+
+func TestQBlock2NotificationOfBodylessRegistrationTakesItsPlace(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		notificationBefore bool
+		newest             byte
+	}{
+		{"notification-before-fresh-request", true, '2'},
+		{"notification-after-fresh-request", false, 'N'},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newQ2BodylessTestServer(t)
+			registration := s.request(codes.FETCH, q2TestTokenAlpha, "", 0, true)
+			registration.SetObserve(0)
+			key := q2TransferKey(registration, nil)
+			s.requireBlock(registration, '1')
+			s.b.q2SendMu.Lock()
+			observation := s.b.qObservations[qObservationKey([]byte(q2TestTokenAlpha), nil)]
+			s.b.q2SendMu.Unlock()
+			require.NotNil(t, observation)
+			notify := func() {
+				notification := s.cc.AcquireMessage(context.Background())
+				defer s.cc.ReleaseMessage(notification)
+				notification.SetCode(codes.Content)
+				notification.SetToken([]byte(q2TestTokenAlpha))
+				notification.SetObserve(3)
+				notification.SetBody(bytes.NewReader(bytes.Repeat([]byte("N"), 32)))
+				_, err := s.b.cacheQBlock2Notification(notification.Context(), key, observation.identity,
+					notification, message.NonConfirmable, observation, nil)
+				require.NoError(t, err)
+			}
+			if tc.notificationBefore {
+				notify()
+			}
+			s.requireBlock(s.request(codes.FETCH, q2TestTokenBeta, "", 0, true), '2')
+			if !tc.notificationBefore {
+				notify()
+			}
+			// A notification that replaces the transfer of a bodyless
+			// registration is a newer representation of the same request:
+			// a fresh request for the entire body supersedes it, and it
+			// supersedes the transfer of an earlier fresh request.
+			s.requireBlock(s.request(codes.FETCH, "gamma-token", "", 1, false), tc.newest)
+			s.requireBlock(s.request(codes.FETCH, q2TestTokenAlpha, "", 1, false), 'N')
+			s.requireBlock(s.request(codes.FETCH, q2TestTokenBeta, "", 1, false), '2')
+		})
+	}
 }
 
 func TestQBlock1UploadWithoutQBlock2AnswersMultiBlockResponseOnce(t *testing.T) {
@@ -892,8 +1013,8 @@ func TestQBlock2BodylessDeregistrationInvokesHandler(t *testing.T) {
 	response := cc.AcquireMessage(request.Context())
 	response.SetCode(codes.Content)
 	response.SetBody(bytes.NewReader(bytes.Repeat([]byte("O"), 32)))
-	_, err := b.cacheQBlock2ResponseForRequest(request.Context(), q2TransferKey(request, nil),
-		qTransferKey(request, nil, nil, true), response, message.Confirmable, 1)
+	err := b.cacheQBlock2ResponseForRequest(request.Context(), q2TransferKey(request, nil),
+		qTransferKey(request, nil, nil, true), response, message.Confirmable, 1, true)
 	require.NoError(t, err)
 	cc.ReleaseMessage(response)
 
