@@ -70,6 +70,12 @@ type Server struct {
 	// together with it, so that holdForInit skips connsMutex while no
 	// connection is initializing (see holdForInit).
 	initializingCount atomic.Int32
+	// drains counts the running drainHeld goroutines, so that Serve returns
+	// only once they have returned. finishInit adds to it under connsMutex
+	// only while the server context is not canceled, and detachSessions
+	// cancels the context under connsMutex before Serve waits, so no Add
+	// races with that Wait.
+	drains sync.WaitGroup
 	// heldSeed keys the hashes by which holdForInit tells a retransmission of
 	// a held confirmable datagram from another datagram with its message ID.
 	heldSeed       maphash.Seed
@@ -542,6 +548,11 @@ func (s *Server) Serve(l *coapNet.UDPConn) error {
 		// has finished.
 		s.Stop()
 		s.waitForPendingCloses()
+		// Held datagrams are processed by drainHeld as the read loop processes
+		// the others: a drain that runs a callback, such as a RequestMonitor,
+		// when the server stops is waited for, as the read loop would be, and
+		// drops the rest of its datagrams.
+		s.drains.Wait()
 		s.doneCancel()
 		s.listenMutex.Lock()
 		defer s.listenMutex.Unlock()
@@ -704,13 +715,18 @@ func (s *Server) getListenerLocalAddr(l *coapNet.UDPConn) (*net.UDPAddr, error) 
 // concurrently: only the first call closes the listener, and every call
 // returns only once it is closed. Each call also closes the connections that
 // are still open, and closing a connection waits for the writes in flight on
-// it, so Stop can wait for them. A connection's OnClose callbacks run once its active handlers (see
-// client.Conn.StopReceivedMessageProcessing) have returned. Serve returns only
-// after all OnClose callbacks that the server runs when closing its
-// connections have finished: wait for Serve to return before releasing
-// resources that OnClose callbacks use. A callback added after a connection's
-// OnClose callbacks have started runs at once in the goroutine that adds it
-// (see Conn.AddOnClose). Serve waits for it when that goroutine is a handler of
+// it, so Stop can wait for them. A connection's OnClose callbacks run once
+// its active handlers (see client.Conn.StopReceivedMessageProcessing) have
+// returned. Serve returns only after all OnClose callbacks that the server
+// runs when closing its connections have finished: wait for Serve to return
+// before releasing resources that OnClose callbacks use. Serve also waits
+// for the goroutines that process the datagrams held for a connection while
+// its OnNewConn ran (see OnNewConnFunc): once the server stops they drop the
+// datagrams they have not processed yet, but a callback, such as a
+// RequestMonitor or Errors, that one of them runs when Stop is called holds
+// up Serve until it returns, as it would in the read loop. A callback added
+// after a connection's OnClose callbacks have started runs at once in the
+// goroutine that adds it (see Conn.AddOnClose). Serve waits for it when that goroutine is a handler of
 // a connection of the server, whose close waits for the handler, but not when
 // it is, for example, OnNewConn of a NewConn call racing with Stop or a
 // goroutine that a handler started. Serve's read loop has ended while it waits
@@ -1880,8 +1896,8 @@ func (s *Server) initConn(l *coapNet.UDPConn, cc *client.Conn) {
 
 // finishInit lets NewConn return cc, as OnNewConn has returned. If datagrams
 // are held for cc, it starts a goroutine that processes them (see drainHeld)
-// and returns at once; otherwise, also when cc is closed, which drops them, it
-// drops the init state of cc itself.
+// and returns at once; otherwise, also when cc is closed or the server has
+// stopped, which drops them, it drops the init state of cc itself.
 //
 // The held datagrams are not processed in the goroutine that ran OnNewConn,
 // which may be a NewConn call: processing one runs callbacks, such as a
@@ -1899,7 +1915,10 @@ func (s *Server) finishInit(l *coapNet.UDPConn, cc *client.Conn) {
 		return
 	}
 	close(init.done)
-	if cc.Context().Err() != nil {
+	// The server context is checked under connsMutex, which detachSessions
+	// holds while it cancels it: either the drain is added to s.drains before
+	// Serve waits for it, or no drain starts.
+	if cc.Context().Err() != nil || s.ctx.Err() != nil {
 		init.dropPendingLocked()
 	}
 	if len(init.pending) == 0 {
@@ -1908,6 +1927,7 @@ func (s *Server) finishInit(l *coapNet.UDPConn, cc *client.Conn) {
 		s.dropInitLocked(cc)
 		return
 	}
+	s.drains.Add(1)
 	go s.drainHeld(l, cc, init)
 }
 
@@ -1924,8 +1944,9 @@ func (s *Server) dropInitLocked(cc *client.Conn) {
 // loop keeps holding new datagrams, which drainHeld processes after the
 // earlier ones. Once cc is closed, or the server stops, which closes cc, it
 // drops the rest and returns. Errors are handled as for a datagram that did
-// not create the connection.
+// not create the connection. Serve waits for it to return (see s.drains).
 func (s *Server) drainHeld(l *coapNet.UDPConn, cc *client.Conn, init *connInit) {
+	defer s.drains.Done()
 	for {
 		s.connsMutex.Lock()
 		pending := init.pending
@@ -2098,19 +2119,22 @@ func (s *Server) closeInactivePeerConns(endpoint string) {
 // NewConn returns a connection only once its OnNewConn callback has returned:
 // if another goroutine is creating the connection of the peer, NewConn waits
 // for it, until that OnNewConn returns, the connection is closed or the
-// server stops (see OnNewConnFunc, which says when that wait cannot end, such as a call
-// for the peer from its own OnNewConn). NewConn does not wait for the
-// datagrams of the peer held while OnNewConn ran: another goroutine processes
-// them after NewConn may have returned, so processing one can still close the
-// connection. NewConn returns an open connection: if the connection is closed
-// before it would be returned, for example by its OnNewConn, NewConn creates
-// a new one once, which runs OnNewConn again, and otherwise returns an error.
+// server stops (see OnNewConnFunc, which says when that wait cannot end,
+// such as a call for the peer from its own OnNewConn). NewConn does not wait
+// for the datagrams of the peer held while OnNewConn ran: another goroutine
+// processes them after NewConn may have returned, so processing one can
+// still close the connection. NewConn returns an open connection: if the
+// connection is closed before it would be returned, for example by its
+// OnNewConn, NewConn creates a new one once, which runs OnNewConn again, and
+// otherwise returns an error.
 //
-// Optional laddr may be used to pin a concrete local address when the listener is bound to a wildcard address.
-// If laddr is omitted or nil, listener's local address is used.
-// For wildcard listeners, incoming packets addressed to concrete local IPs are matched to this conn.
-// When that address is a wildcard and the peer already has an open conn, e.g. one created by a datagram
-// it sent to a concrete address, NewConn returns that conn instead of creating a second one.
+// Optional laddr may be used to pin a concrete local address when the
+// listener is bound to a wildcard address. If laddr is omitted or nil,
+// listener's local address is used. For wildcard listeners, incoming packets
+// addressed to concrete local IPs are matched to this conn. When that
+// address is a wildcard and the peer already has an open conn, e.g. one
+// created by a datagram it sent to a concrete address, NewConn returns that
+// conn instead of creating a second one.
 func (s *Server) NewConn(addr *net.UDPAddr, laddr ...*net.UDPAddr) (*client.Conn, error) {
 	if len(laddr) > 1 {
 		return nil, fmt.Errorf("invalid number of local addresses: %d", len(laddr))

@@ -21,6 +21,10 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// heldPath is the path of a request that the tests send while OnNewConn
+// runs, so that it is held.
+const heldPath = "/held"
+
 // newInitTestServer serves a server whose OnNewConn blocks for connections
 // of block until release is closed.
 func newInitTestServer(t *testing.T, block *atomic.Pointer[net.UDPAddr], started chan<- *client.Conn, release <-chan struct{}) (*Server, *net.UDPAddr, <-chan string) {
@@ -219,7 +223,7 @@ func TestServerHoldsDatagramsUntilOnNewConnReturns(t *testing.T) {
 	newConnDone := startNewConn(t, s, peerAddr)
 	cc := receiveWithin(t, started, "OnNewConn")
 
-	_, err := peer.WriteToUDP(initTestRequest(t, 1, "/held"), laddr)
+	_, err := peer.WriteToUDP(initTestRequest(t, 1, heldPath), laddr)
 	require.NoError(t, err)
 	// Another peer is served meanwhile, so the held request has been read.
 	syncReadLoop(t, laddr, handled, 100)
@@ -229,7 +233,7 @@ func TestServerHoldsDatagramsUntilOnNewConnReturns(t *testing.T) {
 
 	unblock()
 	require.Same(t, cc, receiveWithin(t, newConnDone, "NewConn"))
-	require.Equal(t, "/held", receiveWithin(t, handled, "the held request"))
+	require.Equal(t, heldPath, receiveWithin(t, handled, "the held request"))
 	resp := readReply(t, peer)
 	require.Equal(t, codes.Content, resp.Code())
 	require.Equal(t, int32(1), resp.MessageID())
@@ -315,7 +319,7 @@ func TestStopWakesNewConnWaitingForOnNewConn(t *testing.T) {
 
 	go func() { _, _ = s.NewConn(peerAddr) }()
 	cc := receiveWithin(t, started, "OnNewConn")
-	_, err := peer.WriteToUDP(initTestRequest(t, 1, "/held"), laddr)
+	_, err := peer.WriteToUDP(initTestRequest(t, 1, heldPath), laddr)
 	require.NoError(t, err)
 	requireHeld(t, s, cc, 1)
 	waited := make(chan error, 1)
@@ -357,7 +361,7 @@ func TestServerDropsHeldDatagramsOfConnectionClosedByOnNewConn(t *testing.T) {
 		_, _ = s.NewConn(peerAddr)
 	}()
 	cc := receiveWithin(t, started, "OnNewConn")
-	_, err := peer.WriteToUDP(initTestRequest(t, 1, "/held"), laddr)
+	_, err := peer.WriteToUDP(initTestRequest(t, 1, heldPath), laddr)
 	require.NoError(t, err)
 	requireHeld(t, s, cc, 1)
 
@@ -473,7 +477,7 @@ func TestNewConnFromCallbackOfHeldDatagram(t *testing.T) {
 	s, laddr, handled := newInitTestServerWith(t, func(s *Server) {
 		s.cfg.OnNewConn = blockingOnNewConn(&block, started, release)
 		s.cfg.RequestMonitor = func(_ *client.Conn, req *pool.Message) (bool, error) {
-			if path, _ := req.Path(); path == "/held" {
+			if path, _ := req.Path(); path == heldPath {
 				cc, err := s.NewConn(peerAddr)
 				if err != nil {
 					return false, err
@@ -487,14 +491,14 @@ func TestNewConnFromCallbackOfHeldDatagram(t *testing.T) {
 
 	newConnDone := startNewConn(t, s, peerAddr)
 	cc := receiveWithin(t, started, "OnNewConn")
-	_, err := peer.WriteToUDP(initTestRequest(t, 1, "/held"), laddr)
+	_, err := peer.WriteToUDP(initTestRequest(t, 1, heldPath), laddr)
 	require.NoError(t, err)
 	requireHeld(t, s, cc, 1)
 
 	unblock()
 	require.Same(t, cc, receiveWithin(t, monitorConn, "NewConn of the request monitor"))
 	require.Same(t, cc, receiveWithin(t, newConnDone, "NewConn"))
-	require.Equal(t, "/held", receiveWithin(t, handled, "the held request"))
+	require.Equal(t, heldPath, receiveWithin(t, handled, "the held request"))
 	require.Equal(t, codes.Content, readReply(t, peer).Code())
 	// The held datagrams are processed by a goroutine of their own, which
 	// drops the init state once they are.
@@ -516,7 +520,7 @@ func TestNewConnDoesNotWaitForHeldDatagrams(t *testing.T) {
 	s, laddr, handled := newInitTestServerWith(t, func(s *Server) {
 		s.cfg.OnNewConn = blockingOnNewConn(&block, started, release)
 		s.cfg.RequestMonitor = func(_ *client.Conn, req *pool.Message) (bool, error) {
-			if path, _ := req.Path(); path == "/held" {
+			if path, _ := req.Path(); path == heldPath {
 				close(monitoring)
 				<-ready
 			}
@@ -530,7 +534,7 @@ func TestNewConnDoesNotWaitForHeldDatagrams(t *testing.T) {
 
 	newConnDone := startNewConn(t, s, peerAddr)
 	cc := receiveWithin(t, started, "OnNewConn")
-	_, err := peer.WriteToUDP(initTestRequest(t, 1, "/held"), laddr)
+	_, err := peer.WriteToUDP(initTestRequest(t, 1, heldPath), laddr)
 	require.NoError(t, err)
 	requireHeld(t, s, cc, 1)
 
@@ -547,9 +551,127 @@ func TestNewConnDoesNotWaitForHeldDatagrams(t *testing.T) {
 	requireNotReceived(t, handled, "request handled before the held one")
 
 	publish()
-	require.Equal(t, "/held", receiveWithin(t, handled, "the held request"))
+	require.Equal(t, heldPath, receiveWithin(t, handled, "the held request"))
 	require.Equal(t, "/later", receiveWithin(t, handled, "the later request"))
 	require.Eventually(t, func() bool { return initializingLen(s) == 0 }, 5*time.Second, time.Millisecond)
+}
+
+// Stop while a goroutine processes held datagrams: Serve returns only once
+// the processing of the datagram being processed has finished, here its
+// RequestMonitor and then the Errors callback that reports the monitor's
+// error, and the datagrams behind it, taken with it or held after it, are
+// dropped, not processed. The drain has returned and the init state is gone
+// once Serve returns.
+func TestServeWaitsForDrainOfHeldDatagrams(t *testing.T) {
+	errMonitor := errors.New("monitor refused the held request")
+	peer, peerAddr := newInitTestPeer(t)
+	var block atomic.Pointer[net.UDPAddr]
+	block.Store(peerAddr)
+	started := make(chan *client.Conn, 1)
+	release := make(chan struct{})
+	monitoring := make(chan struct{})
+	resume := make(chan struct{})
+	reporting := make(chan struct{})
+	reported := make(chan struct{})
+	var monitoredMutex sync.Mutex
+	var monitored []string
+	listener, laddr := newEvictionListener(t)
+	s := New()
+	handled := make(chan string, 64)
+	s.cfg.Handler = func(w *responsewriter.ResponseWriter[*client.Conn], r *pool.Message) {
+		path, _ := r.Path()
+		handled <- path
+		_ = w.SetResponse(codes.Content, message.TextPlain, nil)
+	}
+	s.cfg.OnNewConn = blockingOnNewConn(&block, started, release)
+	s.cfg.RequestMonitor = func(_ *client.Conn, req *pool.Message) (bool, error) {
+		path, _ := req.Path()
+		monitoredMutex.Lock()
+		monitored = append(monitored, path)
+		monitoredMutex.Unlock()
+		if path == heldPath {
+			close(monitoring)
+			<-resume
+			return false, errMonitor
+		}
+		return false, nil
+	}
+	s.cfg.Errors = func(err error) {
+		if errors.Is(err, errMonitor) {
+			close(reporting)
+			<-reported
+		}
+	}
+	served := make(chan error, 1)
+	go func() { served <- s.Serve(listener) }()
+	// Registered after Serve has started, so they run first if the test fails.
+	unresume := sync.OnceFunc(func() { close(resume) })
+	unreport := sync.OnceFunc(func() { close(reported) })
+	t.Cleanup(func() {
+		unresume()
+		unreport()
+		s.Stop()
+	})
+	unblock := releaseOnCleanup(t, release)
+	require.Eventually(t, func() bool { return s.getListener() != nil }, 5*time.Second, time.Millisecond)
+
+	newConnDone := startNewConn(t, s, peerAddr)
+	cc := receiveWithin(t, started, "OnNewConn")
+	for i, path := range []string{heldPath, "/taken1", "/taken2"} {
+		_, err := peer.WriteToUDP(initTestRequest(t, int32(i+1), path), laddr)
+		require.NoError(t, err)
+	}
+	requireHeld(t, s, cc, 3)
+	unblock()
+	require.Same(t, cc, receiveWithin(t, newConnDone, "NewConn"))
+	// The drain took all three datagrams and blocks in the monitor of the
+	// first one; a datagram sent meanwhile is held behind them.
+	receiveWithin(t, monitoring, "the request monitor of the held request")
+	_, err := peer.WriteToUDP(initTestRequest(t, 4, "/pending"), laddr)
+	require.NoError(t, err)
+	requireHeld(t, s, cc, 1)
+
+	stopped := make(chan struct{})
+	go func() {
+		s.Stop()
+		close(stopped)
+	}()
+	receiveWithin(t, stopped, "Stop")
+	require.Error(t, cc.Context().Err())
+	// Serve waits for the drain, which waits for the monitor and then for
+	// the Errors callback.
+	requireServing := func() {
+		t.Helper()
+		select {
+		case err := <-served:
+			t.Fatalf("Serve returned while a held datagram was being processed: %v", err)
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+	requireServing()
+	unresume()
+	receiveWithin(t, reporting, "the report of the monitor's error")
+	requireServing()
+	unreport()
+	require.NoError(t, receiveWithin(t, served, "Serve"))
+	drained := make(chan struct{})
+	go func() {
+		s.drains.Wait()
+		close(drained)
+	}()
+	receiveWithin(t, drained, "the drain")
+	require.Equal(t, 0, initializingLen(s))
+	monitoredMutex.Lock()
+	require.Equal(t, []string{heldPath}, monitored)
+	monitoredMutex.Unlock()
+	for {
+		select {
+		case path := <-handled:
+			require.Equal(t, heldPath, path, "a datagram behind the monitored one was handled")
+		default:
+			return
+		}
+	}
 }
 
 // A datagram that has the message ID of a held confirmable one but other
@@ -657,7 +779,7 @@ func TestServerClosesConnectionWhoseOnNewConnPanics(t *testing.T) {
 		_, _ = s.NewConn(peerAddr)
 	}()
 	cc := receiveWithin(t, started, "OnNewConn")
-	_, err := peer.WriteToUDP(initTestRequest(t, 1, "/held"), laddr)
+	_, err := peer.WriteToUDP(initTestRequest(t, 1, heldPath), laddr)
 	require.NoError(t, err)
 	requireHeld(t, s, cc, 1)
 	waiting := startNewConn(t, s, peerAddr)
