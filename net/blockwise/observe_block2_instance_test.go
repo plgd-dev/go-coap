@@ -53,6 +53,8 @@ func (c *observedConn) CancelObservation(token message.Token) {
 const (
 	registered     = "registered"
 	lastBlockReply = "last block"
+	// shortBody is a representation that fits one block.
+	shortBody = "short"
 )
 
 type observedNotification struct {
@@ -244,7 +246,7 @@ var observationInstanceReplies = []struct {
 	reply func(c *observationInstanceClient, continuation message.Token) *pool.Message
 }{
 	{name: "2.05 without Block2", reply: func(_ *observationInstanceClient, continuation message.Token) *pool.Message {
-		return continuationReply(continuation, codes.Content, []byte("short"))
+		return continuationReply(continuation, codes.Content, []byte(shortBody))
 	}},
 	{name: lastBlockReply, reply: func(c *observationInstanceClient, continuation message.Token) *pool.Message {
 		return blockOf(c.t, c.body, continuation, 1)
@@ -300,6 +302,37 @@ func TestObserveBlock2ContinuationStoredAfterObservationEndsNotDeliveredToLaterO
 	require.Equal(t, []observedNotification{{observe: 1, body: registered}}, c.notifications(first))
 	require.Equal(t, []observedNotification{{observe: 2, body: registered}}, c.notifications(later),
 		"a notification of the ended observation must not reach the later one")
+	require.Zero(t, c.unmatched)
+	require.Zero(t, c.bw.sendingMessagesCache.Length())
+	require.Zero(t, c.bw.receivingMessagesCache.Length())
+}
+
+// A notification in one block that found the observation is delivered to it
+// only: when the observation ends, and a later one reuses the token, after
+// the lookup and before the notification is delivered, it is dropped as
+// handled, not delivered to the later observation.
+func TestObserveBlock2SingleBlockNotificationNotDeliveredToLaterObservation(t *testing.T) {
+	c := newObservationInstanceClient(t)
+	first := c.observe(1)
+	var later *observation.Observation[*observedConn]
+	c.beforeLookup = func() {
+		require.True(t, c.handler.ForgetObservation(c.token))
+		later = c.observe(2)
+	}
+	n := blockOf(t, []byte(shortBody), c.token, 0)
+	n.SetObserve(7)
+	require.Nil(t, c.receive(n))
+	require.NotNil(t, later)
+	require.True(t, c.handled, "the notification must be acknowledged, not reset")
+	require.Equal(t, []observedNotification{{observe: 1, body: registered}}, c.notifications(first))
+	require.Equal(t, []observedNotification{{observe: 2, body: registered}}, c.notifications(later),
+		"a notification of the ended observation must not reach the later one")
+
+	// A notification of the later observation reaches it.
+	n = blockOf(t, []byte(shortBody), c.token, 0)
+	n.SetObserve(8)
+	require.Nil(t, c.receive(n))
+	require.Equal(t, []observedNotification{{observe: 2, body: registered}, {observe: 8, body: shortBody}}, c.notifications(later))
 	require.Zero(t, c.unmatched)
 	require.Zero(t, c.bw.sendingMessagesCache.Length())
 	require.Zero(t, c.bw.receivingMessagesCache.Length())
@@ -458,7 +491,7 @@ func TestObserveBlock2ContinuationOfLaterObservationSurvivesEndOfEarlier(t *test
 			require.Equal(t, []observedNotification{{observe: 1, body: registered}}, c.notifications(first))
 			want := string(c.body)
 			if tc.name != lastBlockReply {
-				want = "short"
+				want = shortBody
 			}
 			require.Equal(t, []observedNotification{{observe: 2, body: registered}, {observe: 8, body: want}}, c.notifications(later),
 				"the end of the earlier observation must not end the continuation of the later one")

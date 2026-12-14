@@ -5758,7 +5758,8 @@ func completesInOneBlock(notification bool, block receivedBlock) bool {
 // handleSingleBlockRepresentation handles r, see completesInOneBlock, as it
 // is handled when no transfer is under its token, after the same payload
 // checks. A reply to a continuation ends it and the transfer it restarted;
-// another transfer under the token goes on.
+// another transfer under the token goes on. A notification is bound to the
+// observation that sentRequest belongs to, see bindToObservation.
 func (b *BlockWise[C]) handleSingleBlockRepresentation(
 	w *responsewriter.ResponseWriter[C], r *pool.Message, next func(w *responsewriter.ResponseWriter[C], r *pool.Message),
 	block receivedBlock, sentRequest *pool.Message,
@@ -5770,8 +5771,24 @@ func (b *BlockWise[C]) handleSingleBlockRepresentation(
 		b.endRejectedContinuation(block, err)
 		return err
 	}
+	if block.continuation == nil {
+		bindToObservation(r, sentRequest)
+	}
 	_, err := b.handleUncachedReceivedBlock(w, r, next, block, sentRequest)
 	return err
+}
+
+// bindToObservation binds r, a notification in one block, to the observation
+// instance that sentRequest is bound to (see observationinstance), as the
+// lookup of an observation by its token returns it: the observation handler
+// then delivers r to that observation only, and only while it is active, not
+// to a later one that reuses the token after this one ended, as for a
+// notification that a continuation fetched. A request of a Do, such as a
+// deregistration, is not bound, and its reply goes on as any reply does.
+func bindToObservation(r, sentRequest *pool.Message) {
+	if observation, bound := observationinstance.From(sentRequest.Context()); bound {
+		r.SetContext(observationinstance.With(r.Context(), observation))
+	}
 }
 
 // startNotificationContinuation stores the continuation that fetches the rest
@@ -6077,6 +6094,10 @@ func (b *BlockWise[C]) processReceivedBlockOfTransfer(
 		return nil
 	}
 	if err := b.validateReceivedBlockBeforeProcessing(r, cachedReceivedMessageGuard, block); err != nil {
+		// A rejected block of a continuation ends it, as in
+		// handleSingleBlockRepresentation: the client asks for no more
+		// blocks, and a Do waiting for the first notification gets err.
+		b.endRejectedContinuation(block, err)
 		return err
 	}
 	if cachedReceivedMessageGuard == nil {
