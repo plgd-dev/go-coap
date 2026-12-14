@@ -532,6 +532,209 @@ func TestQBlock2NegotiatedSZXRetransmissionReusesCachedResponse(t *testing.T) {
 	require.Equal(t, bytes.Repeat([]byte("A"), 16), body)
 }
 
+func TestQBlock2BodyMethodRecoveryWithoutRetainedResponse(t *testing.T) {
+	type control = struct {
+		num  int64
+		more bool
+	}
+	tests := []struct {
+		name     string
+		code     codes.Code
+		szx      SZX
+		controls []control
+		size1    bool
+		payload  []byte
+		// observe, when not nil, is the value of an Observe option.
+		observe *uint32
+		// handlerRuns is false when the request must be refused with 4.00.
+		handlerRuns bool
+	}{
+		{name: "POST block 0 only", code: codes.POST, controls: []control{{0, false}}},
+		{name: "PUT block 0 only", code: codes.PUT, controls: []control{{0, false}}},
+		{name: "PATCH block 0 only", code: codes.PATCH, controls: []control{{0, false}}},
+		{name: "iPATCH block 0 only", code: codes.IPATCH, controls: []control{{0, false}}},
+		{name: "FETCH block 0 only", code: codes.FETCH, controls: []control{{0, false}}},
+		{name: "POST block 0 only with negotiated SZX", code: codes.POST, szx: SZX1024, controls: []control{{0, false}}},
+		{name: "POST block 0 only with empty body", code: codes.POST, controls: []control{{0, false}}, payload: []byte{}},
+		{name: "POST upload recovery entire body with Size1", code: codes.POST, controls: []control{{0, true}}, size1: true},
+		{name: "POST several Q-Block2", code: codes.POST, controls: []control{{0, false}, {1, false}}},
+		{name: "POST nonzero NUM", code: codes.POST, controls: []control{{1, false}}},
+		{name: "fresh bodyless POST entire body", code: codes.POST, controls: []control{{0, true}}, handlerRuns: true},
+		{name: "fresh bodyless PUT entire body", code: codes.PUT, controls: []control{{0, true}}, handlerRuns: true},
+		{name: "fresh bodyless FETCH entire body", code: codes.FETCH, controls: []control{{0, true}}, handlerRuns: true},
+		{name: "fresh bodyless PATCH entire body", code: codes.PATCH, controls: []control{{0, true}}, handlerRuns: true},
+		{name: "fresh bodyless iPATCH entire body", code: codes.IPATCH, controls: []control{{0, true}}, handlerRuns: true},
+		{
+			name: "fresh bodyless POST entire body with negotiated SZX", code: codes.POST, szx: SZX1024,
+			controls: []control{{0, true}}, handlerRuns: true,
+		},
+		{
+			name: "POST with payload", code: codes.POST, controls: []control{{0, false}}, size1: true,
+			payload: []byte("p"), handlerRuns: true,
+		},
+		{name: "FETCH with payload", code: codes.FETCH, controls: []control{{0, false}}, payload: []byte("p"), handlerRuns: true},
+		{name: "GET block 0 only", code: codes.GET, controls: []control{{0, false}}, handlerRuns: true},
+		// A request for missing blocks must not carry Observe (RFC 9177
+		// Section 4.5), so a request with Observe is never one.
+		{
+			name: "bodyless FETCH observe registration block 0 only", code: codes.FETCH,
+			controls: []control{{0, false}}, observe: new(uint32(0)), handlerRuns: true,
+		},
+		{
+			name: "bodyless FETCH observe deregistration block 0 only", code: codes.FETCH,
+			controls: []control{{0, false}}, observe: new(uint32(1)), handlerRuns: true,
+		},
+		{
+			name: "bodyless POST observe registration block 0 only", code: codes.POST,
+			controls: []control{{0, false}}, observe: new(uint32(0)), handlerRuns: true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			request := pool.NewMessage(context.Background())
+			request.SetCode(tt.code)
+			request.SetType(message.NonConfirmable)
+			request.SetToken([]byte("recovery"))
+			require.NoError(t, request.SetPath("/q"))
+			szx := SZX16
+			if tt.szx != 0 {
+				szx = tt.szx
+			}
+			for _, c := range tt.controls {
+				value, err := EncodeQBlockOption(szx, c.num, c.more)
+				require.NoError(t, err)
+				request.AddOptionUint32(message.QBlock2, value)
+			}
+			if tt.size1 {
+				request.SetOptionUint32(message.Size1, 1)
+			}
+			if tt.observe != nil {
+				request.SetObserve(*tt.observe)
+			}
+			if tt.payload != nil {
+				request.SetBody(bytes.NewReader(tt.payload))
+			}
+
+			cc := &qTestTransport{testClient: newTestClient(), jobs: make(map[string]qBlockTestJob)}
+			b := New(cc, func(error) {})
+			defer b.CloseQBlockTransfers()
+			calls := 0
+			handler := func(w *responsewriter.ResponseWriter[*qTestTransport], _ *pool.Message) {
+				calls++
+				require.NoError(t, w.SetResponse(codes.Changed, message.AppOctets, bytes.NewReader([]byte("ok"))))
+			}
+			w := responsewriter.New(cc.AcquireMessage(request.Context()), cc)
+			defer cc.ReleaseMessage(w.Message())
+			b.dispatchQBlock2(w, request, SZX16, nil, handler)
+			if !tt.handlerRuns {
+				require.Zero(t, calls, "a request for blocks without a retained response must not run the handler")
+				require.Equal(t, codes.BadRequest, w.Message().Code())
+				require.False(t, w.Message().HasOption(message.QBlock2))
+				return
+			}
+			require.Equal(t, 1, calls)
+			require.Equal(t, codes.Changed, w.Message().Code())
+		})
+	}
+}
+
+// qBodyMethodTestRequest builds a POST with a Request-Tag and a Content-Format,
+// as the go-coap client sends a request and its requests for blocks.
+func qBodyMethodTestRequest(t *testing.T, token string, messageID int32, payload []byte, size1 bool, controls ...struct {
+	num  int64
+	more bool
+},
+) *pool.Message {
+	t.Helper()
+	req := qTestRequest(t, token, controls...)
+	req.SetMessageID(messageID)
+	req.SetCode(codes.POST)
+	req.SetContentFormat(message.AppCBOR)
+	require.NoError(t, req.SetRequestTag([]byte("tag")))
+	if size1 {
+		req.SetOptionUint32(message.Size1, 1)
+	}
+	if payload != nil {
+		req.SetBody(bytes.NewReader(payload))
+	}
+	return req
+}
+
+func TestQBlock2BodyMethodBlockRequestUsesRetainedResponse(t *testing.T) {
+	type control = struct {
+		num  int64
+		more bool
+	}
+	tests := []struct {
+		name string
+		// newToken sends the request for blocks with a token other than the
+		// one of the first request.
+		newToken bool
+		size1    bool
+		control  control
+		// noRequestTag sends both requests without a Request-Tag.
+		noRequestTag bool
+	}{
+		{name: "same token block 0 only", control: control{0, false}},
+		{name: "new token block 0 only", newToken: true, control: control{0, false}},
+		{name: "new token upload recovery entire body with Size1", newToken: true, size1: true, control: control{0, true}},
+		{
+			name: "same token entire body with Size1 without Request-Tag", size1: true,
+			control: control{0, true}, noRequestTag: true,
+		},
+		{
+			name: "new token entire body with Size1 without Request-Tag", newToken: true, size1: true,
+			control: control{0, true}, noRequestTag: true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cc := &qTestTransport{testClient: newTestClient(), jobs: make(map[string]qBlockTestJob)}
+			b := New(cc, func(error) {})
+			defer b.CloseQBlockTransfers()
+			calls := 0
+			handler := func(w *responsewriter.ResponseWriter[*qTestTransport], _ *pool.Message) {
+				calls++
+				require.NoError(t, w.SetResponse(codes.Changed, message.AppOctets, bytes.NewReader(bytes.Repeat([]byte("A"), 64))))
+			}
+			send := func(req *pool.Message) *pool.Message {
+				if tt.noRequestTag {
+					req.Remove(message.RequestTag)
+				}
+				w := responsewriter.New(cc.AcquireMessage(req.Context()), cc)
+				b.dispatchQBlock2(w, req, SZX16, nil, handler)
+				cc.ReleaseMessage(req)
+				return w.Message()
+			}
+
+			first := send(qBodyMethodTestRequest(t, "retained", 31, []byte("p"), false, control{0, true}))
+			defer cc.ReleaseMessage(first)
+			require.Equal(t, codes.Changed, first.Code())
+			// A request for blocks without the payload is answered from the
+			// retained response, also under a new token with the same
+			// Request-Tag and Content-Format. A Size1 option marks it as such
+			// even with M set and without a Request-Tag, so it does not
+			// discard the retained response as a new request would.
+			token := "retained"
+			if tt.newToken {
+				token = "recovery"
+			}
+			block := send(qBodyMethodTestRequest(t, token, 32, nil, tt.size1, tt.control))
+			defer cc.ReleaseMessage(block)
+			require.Equal(t, 1, calls, "a request for a retained block must not rerun the handler")
+			require.Equal(t, codes.Changed, block.Code())
+			value, err := block.GetOptionUint32(message.QBlock2)
+			require.NoError(t, err)
+			_, num, _, err := DecodeQBlockOption(value)
+			require.NoError(t, err)
+			require.Zero(t, num)
+			body, err := io.ReadAll(block.Body())
+			require.NoError(t, err)
+			require.Equal(t, bytes.Repeat([]byte("A"), 16), body)
+		})
+	}
+}
+
 func TestQBlock2NegotiatedSZXHijackedRequestBodyIsIndependent(t *testing.T) {
 	cc := &qTestTransport{testClient: newTestClient(), jobs: make(map[string]qBlockTestJob)}
 	b := New(cc, func(error) {})
@@ -697,8 +900,9 @@ func TestQBlock2ChangedTokenRecoveryRejectsAmbiguousTransfers(t *testing.T) {
 		more bool
 	}{1, false})
 	ambiguous.SetCode(codes.POST)
-	_, keyErr := b.q2ResponseKey(ambiguous, nil, 1, false,
-		qTransferKey(ambiguous, nil, nil, true))
+	_, keyErr := b.q2ResponseKey(ambiguous, q2ResponseLoadContext{
+		identity: qTransferKey(ambiguous, nil, nil, true), num: 1,
+	})
 	require.ErrorIs(t, keyErr, ErrInvalidOptionBlock2,
 		"ambiguous identity-scoped recovery must not select either cached response")
 	ambiguousResponse := responsewriter.New(cc.AcquireMessage(ambiguous.Context()), cc)
@@ -706,6 +910,25 @@ func TestQBlock2ChangedTokenRecoveryRejectsAmbiguousTransfers(t *testing.T) {
 	cc.ReleaseMessage(ambiguous)
 	defer cc.ReleaseMessage(ambiguousResponse.Message())
 	require.Equal(t, codes.BadRequest, ambiguousResponse.Message().Code())
+	require.Len(t, b.q2Senders, 2)
+	require.Same(t, alphaSender, b.q2Senders[alphaKey])
+	require.Same(t, betaSender, b.q2Senders[betaKey])
+
+	// A bodyless request for the entire body with Size1 and without a
+	// Request-Tag is a request for blocks too (isQ2BodylessRecovery): under a
+	// new token it must neither pick one of the transfers nor run the handler.
+	uploadRecovery := qTestRequest(t, "fresh-token", struct {
+		num  int64
+		more bool
+	}{0, true})
+	uploadRecovery.SetCode(codes.POST)
+	uploadRecovery.SetOptionUint32(message.Size1, 1)
+	uploadRecoveryResponse := responsewriter.New(cc.AcquireMessage(uploadRecovery.Context()), cc)
+	b.Handle(uploadRecoveryResponse, uploadRecovery, SZX16, nil, handler)
+	cc.ReleaseMessage(uploadRecovery)
+	defer cc.ReleaseMessage(uploadRecoveryResponse.Message())
+	require.Equal(t, codes.BadRequest, uploadRecoveryResponse.Message().Code())
+	require.Equal(t, 2, calls, "an ambiguous request for blocks must not invoke the handler")
 	require.Len(t, b.q2Senders, 2)
 	require.Same(t, alphaSender, b.q2Senders[alphaKey])
 	require.Same(t, betaSender, b.q2Senders[betaKey])
