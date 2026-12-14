@@ -957,14 +957,23 @@ func (o *Observation[C]) cleanUp() bool {
 	if !removed {
 		return false
 	}
-	o.cancelTransportObservation()
+	o.cancelAtClient()
 	return true
 }
 
-// cancelTransportObservation lets the transport release the state it keeps
-// for the observation, such as a partial notification.
-func (o *Observation[C]) cancelTransportObservation() {
-	if client, supports := any(o.client()).(interface{ CancelObservation(message.Token) }); supports {
+// cancelAtClient lets the client release what it keeps for the observation
+// under its token, such as the transfers of its notifications. The token is
+// free once the observation is removed, and a later observation, request or
+// transfer may reuse it before this runs: a client that implements
+// CancelObservationInstance is told which observation ended, and releases
+// only what that observation owns.
+func (o *Observation[C]) cancelAtClient() {
+	switch client := any(o.client()).(type) {
+	case interface {
+		CancelObservationInstance(message.Token, any)
+	}:
+		client.CancelObservationInstance(o.req.Token, o)
+	case interface{ CancelObservation(message.Token) }:
 		client.CancelObservation(o.req.Token)
 	}
 }
@@ -997,7 +1006,7 @@ func (o *Observation[C]) deregister() {
 		return
 	}
 	cc := o.client()
-	o.cancelTransportObservation()
+	o.cancelAtClient()
 	key := string(o.req.Token)
 	if cc.Context().Err() != nil {
 		o.observationHandler.removeObservation(key, o)
@@ -1115,7 +1124,7 @@ func (o *Observation[C]) endHoldingToken() (release func(), ok bool) {
 	if !o.markCanceled() || !o.active.CompareAndSwap(true, false) {
 		return nil, false
 	}
-	o.cancelTransportObservation()
+	o.cancelAtClient()
 	return o.releaseToken, true
 }
 

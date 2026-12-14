@@ -39,12 +39,12 @@ func (c *observedConn) WriteMessage(*pool.Message) error {
 	return nil
 }
 
-func (c *observedConn) CancelObservation(token message.Token) {
+func (c *observedConn) CancelObservationInstance(token message.Token, instance any) {
 	if hook := c.beforeCancel; hook != nil {
 		c.beforeCancel = nil
 		hook()
 	}
-	c.bw.CancelNotificationContinuations(token)
+	c.bw.CancelNotificationContinuations(token, instance)
 }
 
 // registered is the body of the response that accepts a registration in the

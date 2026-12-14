@@ -2055,3 +2055,63 @@ func TestQBlockRouteOfEndedObservationDoesNotTakeLaterResponse(t *testing.T) {
 		require.Fail(t, "the route of the ended observation is closed")
 	}
 }
+
+// qTestObservation is an observation instance (see observationinstance) that
+// ends when its ended flag is set.
+type qTestObservation struct {
+	ended atomic.Bool
+}
+
+func (o *qTestObservation) Canceled() bool { return o.ended.Load() }
+
+// An observation that ended frees its token, and a later observation or
+// request may open a Q-Block route with it before the end of the earlier
+// observation is released: that release closes only the route of the ended
+// observation, not the route that reuses the token.
+func TestQBlockEndOfObservationKeepsRouteThatReusesToken(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		later any
+	}{
+		{name: "later observation", later: &qTestObservation{}},
+		{name: "request"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cc := &Conn{session: qContextSession{ctx: context.Background()}, messagePool: pool.New(0, 0)}
+			cc.Client = netclient.New[*Conn](cc, nil, message.GetToken, nil)
+			token := message.Token("observe")
+			earlier := &qTestObservation{}
+			_, err := cc.openQBlockExchange(context.Background(), token, earlier)
+			require.NoError(t, err)
+			earlier.ended.Store(true)
+
+			// A response with the token, which the route of the ended
+			// observation does not take, closes that route.
+			resp := cc.AcquireMessage(context.Background())
+			resp.SetCode(codes.Content)
+			resp.SetToken(token)
+			require.False(t, cc.routeQBlockResponse(resp))
+			cc.ReleaseMessage(resp)
+			require.Empty(t, cc.qRoutes)
+
+			later, err := cc.openQBlockExchange(context.Background(), token, tc.later)
+			require.NoError(t, err)
+			cc.CancelObservationInstance(token, earlier)
+			select {
+			case <-later.done:
+				require.FailNow(t, "the end of the earlier observation closed the route that reuses its token")
+			default:
+			}
+			require.Same(t, later, cc.qRoutes[string(token)])
+
+			if tc.later != nil {
+				// The end of the later observation closes its own route.
+				cc.CancelObservationInstance(token, tc.later)
+			} else {
+				later.Close()
+			}
+			require.Empty(t, cc.qRoutes)
+			require.Zero(t, cc.qActiveRoutes)
+		})
+	}
+}

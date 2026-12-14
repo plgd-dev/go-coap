@@ -496,3 +496,64 @@ func testBlock2RejectedBlockFailsOnlyTheDoOfTheRequest(t *testing.T, earlierRetu
 		require.Fail(t, "the earlier Do, still waiting, did not learn that the block was rejected")
 	}
 }
+
+// endedObservation is an observation instance (see observationinstance) that
+// has ended.
+type endedObservation struct{}
+
+func (*endedObservation) Canceled() bool { return true }
+
+// An observation that ended frees its token, and a Do may reuse it before the
+// end of the observation releases the continuations of its notifications.
+// The first response to that Do may carry Observe and come in Block2 blocks:
+// the continuation that fetches the rest of it belongs to the Do, not to the
+// ended observation, so the end of the observation keeps it, and the Do gets
+// the whole response.
+func TestObserveBlock2EndOfObservationKeepsContinuationOfDo(t *testing.T) {
+	cc := newTestClient()
+	bw := New(cc, time.Minute, func(err error) { t.Error(err) }, nil)
+	remote := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5683}
+	body := bytes.Repeat([]byte("0123456789abcdef"), 2)
+	token := message.Token("reused-observation-token")
+	request := cc.AcquireMessage(context.Background())
+	defer cc.ReleaseMessage(request)
+	request.SetCode(codes.GET)
+	request.SetToken(token)
+	require.NoError(t, request.SetPath("/resource"))
+
+	var response *pool.Message
+	receive := func(resp *pool.Message) *pool.Message {
+		w := responsewriter.New(cc.AcquireMessage(context.Background()), cc)
+		bw.HandleWithResult(w, resp, SZX16, 1152, remote,
+			func(_ *responsewriter.ResponseWriter[*testClient], r *pool.Message) {
+				response = cc.AcquireMessage(context.Background())
+				require.NoError(t, r.Clone(response))
+			})
+		return w.Message()
+	}
+	received, err := bw.Do(request, SZX16, 1152, remote, func(*pool.Message) (*pool.Message, error) {
+		first := blockOf(t, body, token, 0)
+		first.SetObserve(2)
+		next := receive(first)
+		defer cc.ReleaseMessage(next)
+		require.Equal(t, codes.GET, next.Code(), "the rest of the response is fetched")
+
+		// The end of an earlier observation with the token is released now.
+		stored := bw.sendingMessagesCache.Length()
+		bw.CancelNotificationContinuations(token, &endedObservation{})
+		require.Equal(t, stored, bw.sendingMessagesCache.Length(), "the continuation of the Do must be kept")
+
+		cc.ReleaseMessage(receive(blockOf(t, body, next.Token(), 1)))
+		if response == nil {
+			return nil, errors.New("the rest of the response was not delivered")
+		}
+		return response, nil
+	})
+	require.NoError(t, err)
+	defer cc.ReleaseMessage(received)
+	got, err := received.ReadBody()
+	require.NoError(t, err)
+	require.Equal(t, body, got)
+	require.Zero(t, bw.sendingMessagesCache.Length())
+	require.Zero(t, bw.receivingMessagesCache.Length())
+}

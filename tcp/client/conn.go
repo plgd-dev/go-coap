@@ -1037,11 +1037,22 @@ func (cc *Conn) doObserve(req *pool.Message, observeFunc func(req *pool.Message)
 	return obs, nil
 }
 
+// CancelObservation releases what the connection keeps for the observation
+// with token that has ended. See CancelObservationInstance.
 func (cc *Conn) CancelObservation(token message.Token) {
+	cc.CancelObservationInstance(token, nil)
+}
+
+// CancelObservationInstance releases what the connection keeps for the
+// observation with token that has ended: observation is that observation, as
+// the observation handler passes it, or nil when it is not known. The
+// block-wise transfers of its notifications end, but not those of a later
+// observation or Do that reuses the token.
+func (cc *Conn) CancelObservationInstance(token message.Token, observation any) {
 	if cc.blockWise != nil {
 		// A later observation may reuse the token: no continuation of a
 		// notification of this one may deliver to it.
-		cc.blockWise.CancelNotificationContinuations(token)
+		cc.blockWise.CancelNotificationContinuations(token, observation)
 	}
 	key := string(token)
 	cc.oscoreMu.Lock()

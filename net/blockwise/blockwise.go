@@ -5954,14 +5954,16 @@ func (b *BlockWise[C]) startNotificationContinuation(r *pool.Message, block *rec
 
 // CancelNotificationContinuations ends the continuations that fetch the rest
 // of notifications of the observation with token (RFC 7959 section 2.6), and
-// their transfers. Call it once that observation has ended: a reply to such a
-// continuation is then dropped and no further block is fetched for it. A
-// continuation bound to an observation instance that has not ended (see
-// observationinstance.Ended) is kept: it belongs to a later observation that
-// reuses the token. A representation that a reply completes as the
-// observation ends is bound to the observation instance, so it is not
-// delivered to a later observation either.
-func (b *BlockWise[C]) CancelNotificationContinuations(token message.Token) {
+// their transfers. Call it once that observation has ended, with observation,
+// the instance it ended (see observationinstance), or nil when it is not
+// known: a reply to such a continuation is then dropped and no further block
+// is fetched for it. Only the continuations that observation owns end (see
+// observeContinuation.endsWith): a later observation that reuses the token
+// keeps its own, and so does a Do, whose continuation is dropped once the Do
+// returned (see observeContinuation.answersReturnedDo). A representation that a reply completes as the observation ends is
+// bound to the observation instance, so it is not delivered to a later
+// observation either.
+func (b *BlockWise[C]) CancelNotificationContinuations(token message.Token, observation any) {
 	type continuationEntry struct {
 		key     blockwiseKey
 		element *cache.Element[*sendingMessage]
@@ -5976,9 +5978,28 @@ func (b *BlockWise[C]) CancelNotificationContinuations(token message.Token) {
 	})
 	for _, e := range ended {
 		// Checked outside Range2: Ended may look the observation up.
-		if c := e.element.Data().continuationOf; c.observation == nil || observationinstance.Ended(c.observation) {
+		if e.element.Data().continuationOf.endsWith(observation) {
 			b.cancelNotificationContinuation(e.key, e.element)
 		}
+	}
+}
+
+// endsWith reports whether the continuation ends with the observation
+// instance that ended, or, when that is nil, with whichever observation of
+// its token ended. The rest of the response to a request of a Do belongs to
+// that Do, not to an observation, also when the response carries Observe,
+// and it ends with the Do (see answersReturnedDo). A known observation owns only the
+// continuations of its own notifications, not those of a later observation
+// that reuses the token. Without it, a continuation of an observation that
+// has not ended is kept, and one bound to no observation ends.
+func (c *observeContinuation) endsWith(observation any) bool {
+	switch {
+	case c.ofRequest != nil:
+		return false
+	case observation != nil:
+		return c.observation == observation
+	default:
+		return c.observation == nil || observationinstance.Ended(c.observation)
 	}
 }
 

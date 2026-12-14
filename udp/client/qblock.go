@@ -527,10 +527,11 @@ func (cc *Conn) routeQBlockResponse(msg *pool.Message) bool {
 		return false
 	}
 	if route.observationEnded() {
-		// The observation has ended, and CancelObservation is about to
-		// close its route. The response may answer a later request or
-		// registration with the token, so the route does not take it: it
-		// is closed now, and the response is dispatched by its token.
+		// The observation has ended, and CancelObservationInstance is
+		// about to close its route. The response may answer a later
+		// request or registration with the token, so the route does not
+		// take it: it is closed now, and the response is dispatched by its
+		// token.
 		route.Close()
 		return false
 	}
@@ -848,17 +849,28 @@ func qBlockNotificationFresher(a, b qBlockQueuedResponse) bool {
 	return observeNewer(va, vb)
 }
 
-// CancelObservation releases any partial notification and its recovery aliases.
+// CancelObservation releases any partial notification and its recovery
+// aliases. See CancelObservationInstance.
 func (cc *Conn) CancelObservation(token message.Token) {
+	cc.CancelObservationInstance(token, nil)
+}
+
+// CancelObservationInstance releases any partial notification of the
+// observation with token that has ended, and its recovery aliases:
+// observation is that observation, as the observation handler passes it, or
+// nil when it is not known. The token is free once the observation ended, so
+// only what the observation owns is released, not the transfers or the
+// Q-Block route of a later observation or request that reuses the token.
+func (cc *Conn) CancelObservationInstance(token message.Token, observation any) {
 	if cc.blockWise != nil {
 		// A later observation may reuse the token: no continuation of a
 		// notification of this one may deliver to it.
-		cc.blockWise.CancelNotificationContinuations(token)
+		cc.blockWise.CancelNotificationContinuations(token, observation)
 	}
 	cc.qRoutesMu.Lock()
 	route := cc.qRoutes[string(token)]
 	cc.qRoutesMu.Unlock()
-	if route != nil {
+	if route != nil && (observation == nil || route.observation == observation) {
 		route.Close()
 	}
 	cc.oscoreMu.Lock()

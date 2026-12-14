@@ -924,10 +924,10 @@ func TestObserveBlock2ContinuationEndsWithObservation(t *testing.T) {
 			req := c.receive(c.block(token, 0, 7))
 			require.NotNil(t, req)
 			continuation := req.Token()
-			c.bw.CancelNotificationContinuations(message.Token{0x43})
+			c.bw.CancelNotificationContinuations(message.Token{0x43}, nil)
 			require.Equal(t, 1, c.bw.sendingMessagesCache.Length(), "another observation keeps it")
 
-			c.bw.CancelNotificationContinuations(token)
+			c.bw.CancelNotificationContinuations(token, nil)
 			require.Zero(t, c.bw.sendingMessagesCache.Length())
 			require.Zero(t, c.bw.receivingMessagesCache.Length())
 			// A new observation reuses the token.
