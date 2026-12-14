@@ -25,13 +25,55 @@ type ErrorFunc = func(error)
 // synchronously by the goroutine that creates the connection: the datagram
 // read loop for connections opened by a peer, or the caller of Server.NewConn.
 // Calls from these paths can run concurrently with each other and with other
-// callbacks, so they are not serialized. When called from the read loop it must
-// not wait for messages from the server.
+// callbacks, so they are not serialized.
+//
+// The connection processes no message before the callback returns, and
+// Server.NewConn does not return it before then: Server.NewConn calls for the
+// same peer from other goroutines wait until the callback returns. The
+// callback may set up the connection, for example add OnClose callbacks or
+// store it, and start exchanges without waiting for them. It should return
+// promptly: meanwhile no message of the peer is processed, not even the
+// acknowledgement of a confirmable message the callback sent, which is then
+// retransmitted.
+//
+// When called from the read loop, for a connection opened by a peer, the
+// server reads no datagram of any peer until the callback returns. The
+// callback must then not wait for any message the server receives, from this
+// or any other peer, and must not call Server.NewConn at all: Server.NewConn
+// may wait for the callback of another connection, or of this one, and so
+// stall the whole server.
+//
+// When called from Server.NewConn, the read loop keeps serving other peers
+// and holds the datagrams of this peer received meanwhile, as many as the
+// received message queue takes (at least one); once the callback returns,
+// they are processed in order by a goroutine of their own, or dropped if the
+// connection was closed or the server stops. Server.NewConn returns as soon
+// as the callback has returned, without waiting for them, so a callback that
+// processing one runs, such as a RequestMonitor, may wait for what the
+// caller does once Server.NewConn returns, and may call Server.NewConn for
+// this peer, which returns the connection. Datagrams the peer sends
+// meanwhile are held too and processed after the earlier ones. OnNewConn
+// must not wait for messages from this peer, such as the response to a
+// request, nor call Server.NewConn for this peer, which would wait for
+// OnNewConn itself until the connection is closed or the server stops.
+// Server.NewConn for another peer may wait for that peer's callback, so
+// callbacks must not call Server.NewConn for each other's peers. One cycle
+// remains: a caller that, once Server.NewConn returns, waits for a reply of
+// the peer while a callback run for a held datagram, such as its
+// RequestMonitor, waits for that caller deadlocks, because the reply is held
+// behind that datagram.
+//
+// A Server.NewConn call that waits for a callback for 5 seconds reports it
+// to the Errors callback, once, and keeps waiting: the callback may just be
+// slow, though it should return promptly, or it may wait for that very call.
+// If the callback panics, the connection is closed and its held datagrams
+// are dropped; the panic is not recovered.
 type OnNewConnFunc = func(cc *udpClient.Conn)
 
 type GetMIDFunc = func() int32
 
-// DefaultMaxEndpointMessageIDs is the default number of retained peer sequences.
+// DefaultMaxEndpointMessageIDs is the default number of retained peer
+// sequences.
 const DefaultMaxEndpointMessageIDs uint32 = 4096
 
 // DefaultEvictIdleConnectionsAfter is the default idle time after which a
@@ -44,7 +86,8 @@ const DefaultMaxEndpointMessageIDs uint32 = 4096
 // connection and is handled again, as after any close of a connection.
 const DefaultEvictIdleConnectionsAfter = 45 * time.Second
 
-// DefaultMaxConnections is the default number of connections a UDP server holds.
+// DefaultMaxConnections is the default number of connections a UDP server
+// holds.
 const DefaultMaxConnections uint32 = 4096
 
 // EndpointMessageIDOverflowMode controls admission when the MID cache is full.
@@ -53,13 +96,15 @@ type EndpointMessageIDOverflowMode uint8
 const (
 	// EndpointMessageIDFailOpen admits peers with an untracked random sequence.
 	EndpointMessageIDFailOpen EndpointMessageIDOverflowMode = iota
-	// EndpointMessageIDFailClosed rejects peers until a cache entry can be evicted.
+	// EndpointMessageIDFailClosed rejects peers until a cache entry can be
+	// evicted.
 	EndpointMessageIDFailClosed
 )
 
 // EndpointMessageIDCacheConfig controls retention of outgoing peer sequences.
 type EndpointMessageIDCacheConfig struct {
-	// MaxEntries limits retained peers. Zero disables retention when Unlimited is false.
+	// MaxEntries limits retained peers. Zero disables retention when
+	// Unlimited is false.
 	MaxEntries uint32
 	// Unlimited removes the limit and requires MaxEntries to be zero.
 	// It may allow unbounded memory growth.
@@ -69,7 +114,8 @@ type EndpointMessageIDCacheConfig struct {
 	OverflowMode EndpointMessageIDOverflowMode
 }
 
-// DefaultEndpointMessageIDCacheConfig returns the default bounded, fail-open configuration.
+// DefaultEndpointMessageIDCacheConfig returns the default bounded, fail-open
+// configuration.
 func DefaultEndpointMessageIDCacheConfig() EndpointMessageIDCacheConfig {
 	return EndpointMessageIDCacheConfig{
 		MaxEntries:   DefaultMaxEndpointMessageIDs,
@@ -123,7 +169,8 @@ type ClosingConnectionsLimitConfig struct {
 	MaxPerPeer int
 }
 
-// DefaultClosingConnectionsLimitConfig returns the default closing-connection limits.
+// DefaultClosingConnectionsLimitConfig returns the default
+// closing-connection limits.
 func DefaultClosingConnectionsLimitConfig() ClosingConnectionsLimitConfig {
 	return ClosingConnectionsLimitConfig{
 		MaxTotal:   DefaultMaxClosingConns,
@@ -232,7 +279,8 @@ type Config struct {
 	// limit. The cache is keyed by 16-bit message ID, so 65536 or more never
 	// evicts. When full, the response that expires first is evicted and its
 	// message ID remembered for most of its lifetime, so a late duplicate
-	// is not processed again. The limit counts responses, not bytes; see docs/udp/udp.md.
+	// is not processed again. The limit counts responses, not bytes; see
+	// docs/udp/udp.md.
 	ResponseMessageCacheMaxEntries uint32
 	// LegacyACKBlock2Continuation is off by default; see
 	// options.WithLegacyACKBlock2Continuation.
