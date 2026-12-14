@@ -141,7 +141,12 @@ func (r *ResponseWriter[C]) SetResponse(code codes.Code, contentFormat message.M
 // block of a block-wise transfer) keeps the context of m, and canceling that
 // context abandons only its exchange. See Message for a response modified in
 // place.
+//
+// Setting the current response again changes nothing: it is not released.
 func (r *ResponseWriter[C]) SetMessage(m *pool.Message) {
+	if m == r.response {
+		return
+	}
 	r.cc.ReleaseMessage(r.response)
 	r.response = m
 	r.replaced = true

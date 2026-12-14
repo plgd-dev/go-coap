@@ -17,6 +17,35 @@ type testClient struct{}
 
 func (testClient) ReleaseMessage(*pool.Message) {}
 
+type releaseRecorder struct {
+	released *[]*pool.Message
+}
+
+func (c releaseRecorder) ReleaseMessage(m *pool.Message) {
+	*c.released = append(*c.released, m)
+}
+
+func TestSetMessageReleasesOnlyOverriddenMessage(t *testing.T) {
+	var released []*pool.Message
+	response := pool.NewMessage(context.Background())
+	w := responsewriter.New(response, releaseRecorder{released: &released})
+
+	w.SetMessage(response)
+	require.Empty(t, released)
+	require.Same(t, response, w.Message())
+	require.False(t, w.MessageReplaced())
+
+	replacement := pool.NewMessage(context.Background())
+	w.SetMessage(replacement)
+	require.Equal(t, []*pool.Message{response}, released)
+	require.Same(t, replacement, w.Message())
+	require.True(t, w.MessageReplaced())
+
+	w.SetMessage(replacement)
+	require.Equal(t, []*pool.Message{response}, released)
+	require.Same(t, replacement, w.Message())
+}
+
 func TestSetResponseSuppressedByNoResponse(t *testing.T) {
 	token := message.Token{1, 2, 3}
 	noResponse4xx := message.Option{ID: message.NoResponse, Value: []byte{8}}
