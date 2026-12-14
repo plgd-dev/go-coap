@@ -100,3 +100,41 @@ func TestObserveBlock2ContinuationETagChangeRestartsGET(t *testing.T) {
 	require.Zero(t, c.bw.sendingMessagesCache.Length())
 	require.Zero(t, c.bw.receivingMessagesCache.Length())
 }
+
+// The representation that a restarted continuation of a GET observation
+// fetches reaches the observation handler as the notification of the first
+// block: it is accepted with its Observe value, and a later notification is
+// still taken as newer.
+func TestObserveBlock2ETagRestartDeliveredByObservationHandler(t *testing.T) {
+	c := newObservationInstanceClient(t)
+	o := c.observe(1)
+	tagged := func(token message.Token, num int64, etag string) *pool.Message {
+		resp := blockOf(t, c.body, token, num)
+		resp.SetOptionBytes(message.ETag, []byte(etag))
+		return resp
+	}
+	first := tagged(c.token, 0, "v1")
+	first.SetObserve(7)
+	req := c.receive(first)
+	require.NotNil(t, req)
+	continuation := req.Token()
+	req = c.receive(tagged(continuation, 1, "v2"))
+	require.NotNil(t, req, "the changed representation is fetched again")
+	require.Zero(t, requestedBlock(t, req))
+	for req != nil {
+		require.Equal(t, continuation, req.Token())
+		req = c.receive(tagged(continuation, requestedBlock(t, req), "v2"))
+	}
+
+	next := continuationReply(c.token, codes.Content, []byte("next"))
+	next.SetObserve(8)
+	require.True(t, c.handler.HandleNotification(next))
+	require.Equal(t, []observedNotification{
+		{observe: 1, body: registered},
+		{observe: 7, body: string(c.body)},
+		{observe: 8, body: "next"},
+	}, c.notifications(o))
+	require.Zero(t, c.unmatched)
+	require.Zero(t, c.bw.sendingMessagesCache.Length())
+	require.Zero(t, c.bw.receivingMessagesCache.Length())
+}
