@@ -5,7 +5,6 @@ package connctx
 
 import (
 	"context"
-	"maps"
 	"reflect"
 	"sync"
 	"sync/atomic"
@@ -50,29 +49,34 @@ func (c *Context) Context() context.Context {
 // number of distinct keys is meant to stay small.
 //
 // Like context.WithValue, Set panics if key is nil or its type is not
-// comparable. It also panics if key is of a comparable type but its dynamic
-// value is not hashable, such as a struct holding a slice in an interface
-// field.
+// comparable. Unlike context.WithValue, it also panics if the dynamic value of
+// key cannot be compared, such as a struct holding a slice in an interface
+// field: once stored, such a key would make every later lookup of a key of
+// its type panic.
 func (c *Context) Set(key, val interface{}) {
 	if key == nil {
 		panic("nil key")
 	}
-	if !reflect.TypeOf(key).Comparable() {
+	if !reflect.TypeOf(key).Comparable() || !canCompare(key) {
 		panic("key is not comparable")
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	var parent *context.Context
-	var old map[interface{}]interface{}
+	var old []keyValue
 	if c.values == nil {
 		parent = c.cur.Load()
 	} else {
 		parent = c.values.parent.Load()
 		old = c.values.values
 	}
-	values := make(map[interface{}]interface{}, len(old)+1)
-	maps.Copy(values, old)
-	values[key] = val
+	values := make([]keyValue, 0, len(old)+1)
+	for _, kv := range old {
+		if kv.key != key {
+			values = append(values, kv)
+		}
+	}
+	values = append(values, keyValue{key: key, val: val})
 	next := &valuesCtx{values: values}
 	next.parent.Store(parent)
 	c.values = next
@@ -80,12 +84,30 @@ func (c *Context) Set(key, val interface{}) {
 	c.cur.Store(&ctx)
 }
 
+// canCompare reports whether key can be compared with ==: a key of a
+// comparable type can still hold a value that cannot be compared in an
+// interface field, and hashing it, as comparing it, panics.
+func canCompare(key interface{}) (ok bool) {
+	defer func() {
+		if recover() != nil {
+			ok = false
+		}
+	}()
+	_ = map[interface{}]struct{}{key: {}}
+	return true
+}
+
+type keyValue struct {
+	key, val interface{}
+}
+
 // valuesCtx is a context that carries an immutable set of values on top of a
 // parent, which provides the deadline, cancellation and all other values.
 type valuesCtx struct {
 	// parent is set once before the valuesCtx is published.
 	parent atomic.Pointer[context.Context]
-	values map[interface{}]interface{}
+	// values are never changed after the valuesCtx is published.
+	values []keyValue
 }
 
 func (c *valuesCtx) parentCtx() context.Context {
@@ -105,12 +127,13 @@ func (c *valuesCtx) Err() error {
 }
 
 // Value returns the value stored by Set for key, or else the parent's value.
-// A key of a non-comparable type is passed to the parent directly, like
-// context.WithValue does.
+// Keys are compared with ==, as context.WithValue compares them, so a key of
+// a type that no stored key has is passed to the parent without being hashed
+// or compared.
 func (c *valuesCtx) Value(key interface{}) interface{} {
-	if key != nil && reflect.TypeOf(key).Comparable() {
-		if v, ok := c.values[key]; ok {
-			return v
+	for _, kv := range c.values {
+		if kv.key == key {
+			return kv.val
 		}
 	}
 	return c.parentCtx().Value(key)

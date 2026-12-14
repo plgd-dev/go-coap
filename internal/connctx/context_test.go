@@ -137,7 +137,7 @@ func TestSetPanics(t *testing.T) {
 	require.PanicsWithValue(t, "nil key", func() { c.Set(nil, 1) })
 	require.PanicsWithValue(t, "key is not comparable", func() { c.Set([]int{1}, 1) })
 	type anyKey struct{ v interface{} }
-	require.Panics(t, func() { c.Set(anyKey{v: []int{1}}, 1) })
+	require.PanicsWithValue(t, "key is not comparable", func() { c.Set(anyKey{v: []int{1}}, 1) })
 	require.PanicsWithValue(t, "cannot create context from nil parent", func() {
 		//nolint:staticcheck // SA1012: checks the nil parent panic
 		New(nil)
@@ -152,6 +152,12 @@ func TestSetPanics(t *testing.T) {
 	// context.WithValue.
 	require.Nil(t, ctx.Value([]int{1}))
 	require.Nil(t, ctx.Value(nil))
+	// A key of a comparable type whose value cannot be compared is passed to
+	// the parent too, as no stored key has its type.
+	require.Nil(t, ctx.Value(anyKey{v: []int{1}}))
+	c.Set(anyKey{v: 1}, 2)
+	require.Equal(t, 2, c.Context().Value(anyKey{v: 1}))
+	require.Nil(t, c.Context().Value(anyKey{v: 2}))
 }
 
 func TestNilContext(t *testing.T) {
