@@ -12,6 +12,7 @@ import (
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
 	"github.com/plgd-dev/go-coap/v3/net/responsewriter"
+	"github.com/plgd-dev/go-coap/v3/pkg/cache"
 	"github.com/stretchr/testify/require"
 )
 
@@ -79,4 +80,47 @@ func TestObserveBlock2ContinuationErrorFailsDo(t *testing.T) {
 			require.Zero(t, bw.receivingMessagesCache.Length())
 		})
 	}
+}
+
+// When the first block of a notification cannot get a transfer because the
+// receive cache is full, the next block is not requested. The continuation
+// stored for it ends, rather than hold an entry of the sending cache until it
+// expires, and a Do waiting for the first notification returns at once.
+func TestObserveBlock2ContinuationEndsWhenReceiveCacheIsFull(t *testing.T) {
+	cc := newTestClient()
+	bw := New(cc, time.Minute, func(error) {}, nil)
+	bw.SetReceivingMessagesCacheMaxEntries(1)
+	_, loaded := bw.receivingMessagesCache.LoadOrStore(testKey(1), cache.NewElement[*messageGuard](nil, time.Now().Add(time.Minute), nil))
+	require.False(t, loaded)
+	remote := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5683}
+	body := bytes.Repeat([]byte("0123456789abcdef"), 2)
+	request := cc.AcquireMessage(context.Background())
+	defer cc.ReleaseMessage(request)
+	request.SetCode(codes.GET)
+	request.SetToken(message.Token("observe-receive-cache-full"))
+	require.NoError(t, request.SetPath("/resource"))
+	request.SetObserve(0)
+
+	errNoResponse := errors.New("no response")
+	received, err := bw.Do(request, SZX16, 1152, remote, func(req *pool.Message) (*pool.Message, error) {
+		first := blockOf(t, body, request.Token(), 0)
+		first.SetObserve(2)
+		w := responsewriter.New(cc.AcquireMessage(context.Background()), cc)
+		bw.HandleWithResult(w, first, SZX16, 1152, remote,
+			func(*responsewriter.ResponseWriter[*testClient], *pool.Message) {
+				t.Error("nothing may be delivered for a notification without a transfer")
+			})
+		require.NotEqual(t, codes.GET, w.Message().Code(), "no further block may be requested")
+		cc.ReleaseMessage(w.Message())
+		select {
+		case <-ResponseFailed(req.Context()):
+			return nil, ResponseError(req.Context())
+		default:
+			return nil, errNoResponse
+		}
+	})
+	require.ErrorIs(t, err, errReceivingMessagesCacheFull, "the wait of Do ends with the failed continuation")
+	require.Nil(t, received)
+	require.Zero(t, bw.sendingMessagesCache.Length(), "the continuation must not keep its entry")
+	require.Equal(t, 1, bw.receivingMessagesCache.Length())
 }

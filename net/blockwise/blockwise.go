@@ -4720,13 +4720,15 @@ func isFetchObservationResponse(sending *sendingMessage) bool {
 // observeContinuation identifies the notification that a continuation request
 // fetches the rest of: the token of its observation, the observation instance
 // the request for the token was bound to when the notification arrived (see
-// observationinstance), and the Observe value of its first block. It is
+// observationinstance), the Observe value of its first block, and whether the
+// transport matched that block by message ID to a request of its own. It is
 // immutable once created, so it is shared without a lock by the entry of the
 // continuation and the blocks of its transfer.
 type observeContinuation struct {
-	token       message.Token
-	observation any
-	observe     uint32
+	token              message.Token
+	observation        any
+	observe            uint32
+	matchedByMessageID bool
 }
 
 // markNotification gives msg, the representation fetched by the continuation,
@@ -4736,10 +4738,15 @@ type observeContinuation struct {
 // Observe, and without it the observation would take msg for the response
 // that ends it (RFC 7641 section 3.2). The binding keeps msg from a later
 // observation that reuses the token: the observation handler delivers it only
-// to that instance, and only while it is active.
+// to that instance, and only while it is active. Like a reassembled response,
+// msg is matched by message ID if the first block is, whichever reply to the
+// continuation completes it: a piggybacked response to a deregistration that
+// carries Observe is not taken for a late notification (see
+// deregistration.IsLateNotification), and a notification still is.
 func (c *observeContinuation) markNotification(msg *pool.Message) {
 	msg.SetToken(c.token)
 	msg.SetObserve(c.observe)
+	msg.SetMatchedByMessageID(c.matchedByMessageID)
 	if c.observation != nil {
 		msg.SetContext(observationinstance.With(msg.Context(), c.observation))
 	}
@@ -5125,7 +5132,7 @@ func (b *BlockWise[C]) getSentRequestFromOutsideOrEmpty(token message.Token) (*p
 	return globalRequest, false
 }
 
-func (b *BlockWise[C]) handleObserveResponse(sentRequest *pool.Message, observe uint32, remoteAddr net.Addr) (message.Token, time.Time, error) {
+func (b *BlockWise[C]) handleObserveResponse(sentRequest, first *pool.Message, remoteAddr net.Addr) (message.Token, time.Time, error) {
 	// https://tools.ietf.org/html/rfc7959#section-2.6 - performs GET with new token.
 	if sentRequest == nil {
 		return nil, time.Time{}, errors.New("observation is not registered")
@@ -5143,10 +5150,12 @@ func (b *BlockWise[C]) handleObserveResponse(sentRequest *pool.Message, observe 
 	// under the new token.
 	sending.fail = responseFailureCallback(bwSentRequest.Context())
 	observation, _ := observationinstance.From(sentRequest.Context())
+	observe, _ := first.Observe()
 	sending.continuationOf = &observeContinuation{
-		token:       append(message.Token{}, sentRequest.Token()...),
-		observation: observation,
-		observe:     observe,
+		token:              append(message.Token{}, sentRequest.Token()...),
+		observation:        observation,
+		observe:            observe,
+		matchedByMessageID: first.MatchedByMessageID(),
 	}
 	if remoteAddr != nil {
 		sending.peerEndpoint = remoteAddr.String()
@@ -5700,12 +5709,23 @@ func (b *BlockWise[C]) sentRequestOfBlock(r *pool.Message, block receivedBlock) 
 		return nil, false, nil
 	}
 	sentRequest, endpointMismatch, continuation := b.getSentRequestWithEndpointStatus(block.exchangeKey, block.token, block.remoteAddr)
-	if sentRequest != nil && deregistration.IsLateNotification(sentRequest, r) {
+	if isLateNotification(sentRequest, continuation, r) {
 		// Not a block of the response to the deregistration.
 		b.cc.ReleaseMessage(sentRequest)
 		return nil, endpointMismatch, continuation
 	}
 	return sentRequest, endpointMismatch, continuation
+}
+
+// isLateNotification reports whether r, a response to sentRequest, is a late
+// notification on the token of a deregistration (see
+// deregistration.IsLateNotification). A response to the continuation of a
+// notification never is: the continuation has a token of its own and is sent
+// without Observe, even when it fetches the rest of the response to a
+// deregistration, whose copy it keeps; a server may still repeat Observe in
+// its response (RFC 7959 section 2.6).
+func isLateNotification(sentRequest *pool.Message, continuation *observeContinuation, r *pool.Message) bool {
+	return sentRequest != nil && continuation == nil && deregistration.IsLateNotification(sentRequest, r)
 }
 
 func (b *BlockWise[C]) processReceivedBlock(w *responsewriter.ResponseWriter[C], r *pool.Message, next func(w *responsewriter.ResponseWriter[C], r *pool.Message), block receivedBlock) (bool, error) {
@@ -5741,7 +5761,15 @@ func (b *BlockWise[C]) processReceivedBlock(w *responsewriter.ResponseWriter[C],
 		}
 	}
 
-	return matchedRequest, b.processReceivedBlockRetryingEndedTransfer(w, r, next, block, sentRequest, validUntil, startsTransfer)
+	err := b.processReceivedBlockRetryingEndedTransfer(w, r, next, block, sentRequest, validUntil, startsTransfer)
+	if startsTransfer && err != nil {
+		// The first block did not get the transfer of the continuation, e.g.
+		// as the receive cache is full, so the next block is not requested:
+		// the continuation ends, rather than hold its entry until it
+		// expires, and a Do waiting for the first notification gets err.
+		b.endRejectedContinuation(block, err)
+	}
+	return matchedRequest, err
 }
 
 // completesInOneBlock reports whether block, block 0 of a Block2 response
@@ -5797,8 +5825,7 @@ func bindToObservation(r, sentRequest *pool.Message) {
 // the continuation cannot be stored, or because the observation that
 // sentRequest belongs to ended since sentRequest was looked up.
 func (b *BlockWise[C]) startNotificationContinuation(r *pool.Message, block *receivedBlock, sentRequest *pool.Message, validUntil *time.Time) (bool, error) {
-	observe, _ := r.Observe()
-	token, deadline, err := b.handleObserveResponse(sentRequest, observe, block.remoteAddr)
+	token, deadline, err := b.handleObserveResponse(sentRequest, r, block.remoteAddr)
 	if errors.Is(err, ErrSendingMessagesCacheFull) {
 		// Nothing is kept for the notification. It is reported as handled,
 		// so a confirmable one is acknowledged, not reset, which would
@@ -6058,8 +6085,8 @@ func (b *BlockWise[C]) getCurrentSentRequest(r *pool.Message, block receivedBloc
 		}
 		return nil, errContinuationEnded
 	}
-	sentRequest, endpointMismatch, _ := b.getSentRequestWithEndpointStatus(block.exchangeKey, block.token, block.remoteAddr)
-	if sentRequest != nil && deregistration.IsLateNotification(sentRequest, r) {
+	sentRequest, endpointMismatch, continuation := b.getSentRequestWithEndpointStatus(block.exchangeKey, block.token, block.remoteAddr)
+	if isLateNotification(sentRequest, continuation, r) {
 		b.cc.ReleaseMessage(sentRequest)
 		sentRequest = nil
 	}
