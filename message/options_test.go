@@ -267,16 +267,19 @@ func TestSetPath(t *testing.T) {
 
 func TestSetPathKeepsEmptySegments(t *testing.T) {
 	const (
-		admin = "admin"
-		psk   = "psk"
+		a = "a"
+		b = "b"
 	)
 	tests := []struct {
 		path     string
 		segments []string
 	}{
-		{path: "//admin/psk", segments: []string{"", admin, psk}},
-		{path: "/admin//psk", segments: []string{admin, "", psk}},
-		{path: "/admin/psk/", segments: []string{admin, psk, ""}},
+		{path: "/a", segments: []string{a}},
+		{path: "/a/", segments: []string{a, ""}},
+		{path: "/a/b", segments: []string{a, b}},
+		{path: "//a/b", segments: []string{"", a, b}},
+		{path: "/a//b", segments: []string{a, "", b}},
+		{path: "/a/b/", segments: []string{a, b, ""}},
 		{path: "//", segments: []string{"", ""}},
 		{path: "///", segments: []string{"", "", ""}},
 	}
@@ -309,6 +312,37 @@ func TestSetPathKeepsEmptySegments(t *testing.T) {
 		}
 	}
 	for _, path := range []string{"", "/"} {
+		options, used, err := make(Options, 0, 10).SetPath(make([]byte, 32), path)
+		require.NoError(t, err)
+		require.Zero(t, used)
+		require.Empty(t, options)
+	}
+}
+
+func TestSetPathKeepsEmptySegmentsWithDotSegments(t *testing.T) {
+	tests := []struct {
+		path     string
+		segments []string
+	}{
+		{path: "/a/./b/", segments: []string{"a", "b", ""}},
+		{path: "/a/.//b", segments: []string{"a", "", "b"}},
+		{path: "/a/b/..", segments: []string{"a", ""}},
+		{path: "a//b", segments: []string{"a", "", "b"}},
+	}
+	for _, tt := range tests {
+		want := make(Options, 0, len(tt.segments))
+		for _, segment := range tt.segments {
+			want = want.Add(Option{ID: URIPath, Value: []byte(segment)})
+		}
+		// a buffer of the exact size is enough, as empty segments use no bytes
+		size, err := GetPathBufferSize(tt.path)
+		require.NoError(t, err)
+		options, used, err := make(Options, 0, 10).SetPath(make([]byte, size), tt.path)
+		require.NoError(t, err)
+		require.Equal(t, size, used)
+		require.Equal(t, want, options)
+	}
+	for _, path := range []string{"/a/..", "/a/../", "/./"} {
 		options, used, err := make(Options, 0, 10).SetPath(make([]byte, 32), path)
 		require.NoError(t, err)
 		require.Zero(t, used)
@@ -415,10 +449,10 @@ func TestSetPathResolvesDotSegments(t *testing.T) {
 		{path: "/a/..", segments: nil},
 		{path: "..", segments: nil},
 		{path: "/a/.../b", segments: []string{"a", "...", "b"}},
-		{path: "/a/b/..", segments: []string{"a"}},
-		{path: "/a/.", segments: []string{"a"}},
-		{path: "/a//b/../c", segments: []string{"a", "c"}},
-		{path: "//a/../b", segments: []string{"b"}},
+		{path: "/a/b/..", segments: []string{"a", ""}},
+		{path: "/a/.", segments: []string{"a", ""}},
+		{path: "/a//b/../c", segments: []string{"a", "", "c"}},
+		{path: "//a/../b", segments: []string{"", "b"}},
 		{path: "./a", segments: []string{"a"}},
 		{path: "/a/..b/.c", segments: []string{"a", "..b", ".c"}},
 		// SetPath does not decode percent-encoding
