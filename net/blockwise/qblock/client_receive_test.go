@@ -194,6 +194,103 @@ func TestQBlock2FetchRecoveryPreservesSelectorBody(t *testing.T) {
 	require.Equal(t, []byte("selector"), body)
 }
 
+type deadlineTransport struct {
+	*qTestTransport
+	exchange *deadlineExchange
+}
+
+func (c *deadlineTransport) OpenQBlockExchange(context.Context, message.Token) (Exchange, error) {
+	return c.exchange, nil
+}
+
+// TestQBlock2RecoveryResendsOnlyRepeatableRequest checks a Q-Block2 transfer
+// whose response never arrives: recovery resends the whole request only when
+// it is safe to repeat, and the transfer ends once the retries are exhausted.
+func TestQBlock2RecoveryResendsOnlyRepeatableRequest(t *testing.T) {
+	tests := []struct {
+		name    string
+		t       message.Type
+		code    codes.Code
+		body    string
+		options message.Options
+		want    bool
+	}{
+		{name: "CON GET", t: message.Confirmable, code: codes.GET},
+		{name: "CON POST", t: message.Confirmable, code: codes.POST},
+		{name: "NON POST", t: message.NonConfirmable, code: codes.POST},
+		{name: "NON PATCH", t: message.NonConfirmable, code: codes.PATCH},
+		{name: "NON unknown code", t: message.NonConfirmable, code: codes.Code(0x1f)},
+		{name: "NON GET", t: message.NonConfirmable, code: codes.GET, want: true},
+		{name: "NON DELETE", t: message.NonConfirmable, code: codes.DELETE, want: true},
+		{name: "NON PUT", t: message.NonConfirmable, code: codes.PUT, want: true},
+		{name: "NON iPATCH", t: message.NonConfirmable, code: codes.IPATCH, want: true},
+		{name: "NON FETCH", t: message.NonConfirmable, code: codes.FETCH, want: true},
+		{name: "NON FETCH with body", t: message.NonConfirmable, code: codes.FETCH, body: "selector", want: true},
+		{name: "NON PUT with body", t: message.NonConfirmable, code: codes.PUT, body: "content"},
+		{name: "NON iPATCH with body", t: message.NonConfirmable, code: codes.IPATCH, body: "patch"},
+		{
+			name: "NON GET Observe registration", t: message.NonConfirmable, code: codes.GET,
+			options: message.Options{{ID: message.Observe, Value: []byte{}}},
+		},
+		{
+			name: "NON PUT If-Match", t: message.NonConfirmable, code: codes.PUT,
+			options: message.Options{{ID: message.IfMatch, Value: []byte("etag")}},
+		},
+		{
+			name: "NON PUT If-None-Match", t: message.NonConfirmable, code: codes.PUT,
+			options: message.Options{{ID: message.IfNoneMatch}},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cc := &deadlineTransport{
+				qTestTransport: &qTestTransport{testClient: newTestClient(), jobs: make(map[string]qBlockTestJob)},
+				exchange:       new(deadlineExchange),
+			}
+			engine := New(cc, nil)
+			defer engine.CloseQBlockTransfers()
+			config := DefaultConfig()
+			config.NonMaxRetransmit = 2
+			require.NoError(t, engine.SetConfig(config))
+			request := cc.AcquireMessage(context.Background())
+			defer cc.ReleaseMessage(request)
+			request.SetType(tt.t)
+			request.SetCode(tt.code)
+			request.SetToken(message.Token("original"))
+			request.ResetOptionsTo(tt.options)
+			if tt.body != "" {
+				request.SetBody(bytes.NewReader([]byte(tt.body)))
+			}
+
+			response, err := engine.DoQBlock2(request, SZX16, nil)
+			require.Nil(t, response)
+			require.ErrorIs(t, err, ErrQBlockRecoveryExhausted)
+			wantSent := 1
+			if tt.want {
+				wantSent += config.NonMaxRetransmit
+			}
+			sent := cc.exchange.sent
+			require.Len(t, sent, wantSent, "only a request safe to repeat is sent again")
+			original := sent[0]
+			require.Equal(t, tt.code, original.code)
+			require.Equal(t, message.Token("original"), original.token)
+			tokens := map[string]bool{string(original.token): true}
+			for i, resent := range sent[1:] {
+				require.Equal(t, original.code, resent.code, "resend %d keeps the code", i)
+				require.Equal(t, original.body, resent.body, "resend %d keeps the body", i)
+				require.False(t, resent.observe, "resend %d carries no Observe", i)
+				require.False(t, tokens[string(resent.token)], "resend %d has a fresh token", i)
+				tokens[string(resent.token)] = true
+			}
+			if tt.want {
+				for i, s := range sent {
+					require.Equal(t, tt.body, string(s.body), "send %d carries the request body", i)
+				}
+			}
+		})
+	}
+}
+
 func TestCopyRequestBodyErrorsAndEmptyBody(t *testing.T) {
 	seekErr := errors.New("seek failed")
 	readErr := errors.New("read failed")
