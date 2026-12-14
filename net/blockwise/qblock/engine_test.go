@@ -903,6 +903,28 @@ func TestQBlock2BodylessTransfersSupersedeInRetentionOrder(t *testing.T) {
 	require.Zero(t, s.calls)
 }
 
+func TestQBlock2BodylessTransferSupersedesOnlyTransfersOfItsMode(t *testing.T) {
+	s := newQ2BodylessTestServer(t)
+	confirmable := func(token string, num int64, more bool, messageID uint16) *pool.Message {
+		req := s.request(codes.POST, token, "", num, more)
+		req.SetType(message.Confirmable)
+		req.SetMessageID(int32(messageID))
+		return req
+	}
+	s.requireBlock(s.request(codes.POST, q2TestTokenAlpha, "", 0, true), '1')
+	s.requireBlock(confirmable(q2TestTokenBeta, 0, true, 1), '2')
+	// Only a request of its own mode selects a transfer, so a newer transfer
+	// of the other mode leaves the older one in place: a request for a
+	// missing block under a new token gets the transfer of its mode.
+	s.requireBlock(s.request(codes.POST, "gamma-token", "", 1, false), '1')
+	s.requireBlock(confirmable("delta-token", 1, false, 2), '2')
+	// A newer transfer of the same mode still supersedes the older one.
+	s.requireBlock(s.request(codes.POST, "epsilon-token", "", 0, true), '3')
+	s.requireBlock(s.request(codes.POST, "zeta-token", "", 1, false), '3')
+	s.requireBlock(confirmable("eta-token", 1, false, 3), '2')
+	require.Equal(t, 3, s.calls, "a request for a missing block must not invoke the handler")
+}
+
 func TestQBlock2BodylessConfirmableRetransmissionUsesCachedResponse(t *testing.T) {
 	s := newQ2BodylessTestServer(t)
 	for _, more := range []bool{true, false} {

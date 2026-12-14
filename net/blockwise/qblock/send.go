@@ -320,7 +320,7 @@ func (b *Engine[C]) q2ResponseKey(r *pool.Message, remoteAddr net.Addr, num int6
 		b.removeQ2SenderLocked(key)
 	}
 	if shouldFindQ2Response(r, num, more, newRequest, b.q2Senders[key] != nil) {
-		found, err := b.findQ2ResponseLocked(identity)
+		found, err := b.findQ2ResponseLocked(identity, r.Type())
 		if err != nil {
 			return "", err
 		}
@@ -359,10 +359,24 @@ func shouldFindQ2Response(r *pool.Message, num int64, more, newRequest, hasSende
 	return num != 0 || !more || r.HasOption(message.RequestTag)
 }
 
-func (b *Engine[C]) findQ2ResponseLocked(identity string) (string, error) {
+// findQ2ResponseLocked selects the retained transfer of identity that answers
+// a request without its token. Only a transfer of the request's mode can
+// answer it, so a transfer of the other mode is considered only when there is
+// none of the mode, which q2ResponseKey then rejects.
+func (b *Engine[C]) findQ2ResponseLocked(identity string, mode message.Type) (string, error) {
+	found, err := b.findQ2ResponseMatchingLocked(identity, func(transfer *q2SendTransfer) bool {
+		return transfer.mode == mode
+	})
+	if found != "" || err != nil {
+		return found, err
+	}
+	return b.findQ2ResponseMatchingLocked(identity, func(*q2SendTransfer) bool { return true })
+}
+
+func (b *Engine[C]) findQ2ResponseMatchingLocked(identity string, candidate func(*q2SendTransfer) bool) (string, error) {
 	found := ""
 	for key, transfer := range b.q2Senders {
-		if transfer.identity != identity || transfer.superseded || !transfer.expires.After(time.Now()) {
+		if transfer.identity != identity || transfer.superseded || !transfer.expires.After(time.Now()) || !candidate(transfer) {
 			continue
 		}
 		if found != "" {
@@ -449,7 +463,10 @@ func isQ2BodylessRequest(r *pool.Message) bool {
 // transfer (RFC 9177 Section 4.4) gets the newest one instead of failing as
 // ambiguous. The newer transfer is retained and answers such a request itself
 // even if its own first payload is never sent. Transfers of requests with a
-// payload stay as they are, since the identity does not cover their payloads.
+// payload stay as they are, since the identity does not cover their payloads,
+// and so do transfers of the other mode, since only a request of their own
+// mode selects them (findQ2ResponseLocked) and the newer transfer cannot
+// answer it.
 //
 // A notification of an observation registered by a bodyless request holds a
 // newer representation of the same request, so it is marked and supersedes in
@@ -466,14 +483,17 @@ func (b *Engine[C]) markQ2BodylessRequestLocked(key string, transfer *q2SendTran
 	}
 	transfer.bodylessRequest = true
 	for other, older := range b.q2Senders {
-		if other != key && older.bodylessRequest && older.identity == transfer.identity {
+		if other != key && older.bodylessRequest && older.identity == transfer.identity && older.mode == transfer.mode {
 			older.superseded = true
 		}
 	}
 }
 
 // supersedeQ2Responses keeps the retained transfers of identity from answering
-// a request without their token, since a newer representation was sent.
+// a request without their token, since a newer representation was sent. Unlike
+// markQ2BodylessRequestLocked it supersedes transfers of either mode: nothing
+// is retained in their place, so it does not choose among candidates but stops
+// every older representation from being served without its token.
 func (b *Engine[C]) supersedeQ2Responses(identity string) {
 	b.q2SendMu.Lock()
 	defer b.q2SendMu.Unlock()
