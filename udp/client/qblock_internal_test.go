@@ -1244,6 +1244,24 @@ func TestQBlockObservationNotificationNotDeliveredToLaterObservation(t *testing.
 	require.Equal(t, []string{"registered"}, bodies(first))
 	require.Equal(t, []string{"registered"}, bodies(later),
 		"a notification of the ended observation must not reach the later one")
+
+	// A notification of the ended observation that arrives while the later
+	// observation holds the Q-Block exchange of the token neither takes the
+	// exchange nor reports it as in use.
+	exchange.Close()
+	held, err := cc.OpenQBlockExchange(ctx, token)
+	require.NoError(t, err)
+	defer held.Close()
+	var reported atomic.Int32
+	cc.errors = func(error) { reported.Add(1) }
+	ended := cc.AcquireMessage(req.Context())
+	ended.SetToken(token)
+	notification := response(4, "of the ended observation")
+	defer cc.ReleaseMessage(notification)
+	opened, initial := cc.prepareQBlockNotification(ended, notification)
+	require.Nil(t, opened)
+	require.Nil(t, initial)
+	require.Zero(t, reported.Load())
 }
 
 func TestHandleResponseDoesNotMatchRequestCodeToPendingToken(t *testing.T) {

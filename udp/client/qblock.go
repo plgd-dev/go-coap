@@ -890,12 +890,19 @@ func (cc *Conn) prepareQBlockNotification(req, msg *pool.Message) (blockwise.QBl
 	if msg.Type() == message.NonConfirmable {
 		req.SetType(message.NonConfirmable)
 	}
+	// An observation that has ended does not take the token of the Q-Block
+	// exchange, which a later observation with the same token may need.
+	if cc.qBlockObservationEnded(req) {
+		cc.ReleaseMessage(req)
+		return nil, nil
+	}
 	exchange, err := cc.OpenQBlockExchange(cc.Context(), req.Token())
 	if err != nil {
 		cc.ReleaseMessage(req)
 		cc.errors(err)
 		return nil, nil
 	}
+	// The observation may end while the exchange is opened.
 	if cc.qBlockObservationEnded(req) {
 		exchange.Close()
 		cc.ReleaseMessage(req)
