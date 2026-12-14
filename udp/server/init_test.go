@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -38,6 +39,25 @@ func blockingOnNewConn(block *atomic.Pointer[net.UDPAddr], started chan<- *clien
 			<-release
 		}
 	}
+}
+
+// releaseOnCleanup returns a function that closes release, once, and also
+// calls it when the test ends. Called after the server is served, it runs
+// before the server is stopped, so a failing test does not leave an OnNewConn
+// blocked, which Stop would wait for when it runs in the read loop.
+func releaseOnCleanup(t *testing.T, release chan struct{}) func() {
+	t.Helper()
+	unblock := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(unblock)
+	return unblock
+}
+
+// initializingLen returns how many connections are initializing. It does not
+// assert under connsMutex, which a failed assertion would leave locked.
+func initializingLen(s *Server) int {
+	s.connsMutex.Lock()
+	defer s.connsMutex.Unlock()
+	return len(s.initializing)
 }
 
 // newInitTestServerWith serves a server, configured by configure, whose
@@ -194,6 +214,7 @@ func TestServerHoldsDatagramsUntilOnNewConnReturns(t *testing.T) {
 	started := make(chan *client.Conn, 1)
 	release := make(chan struct{})
 	s, laddr, handled := newInitTestServer(t, &block, started, release)
+	unblock := releaseOnCleanup(t, release)
 
 	newConnDone := startNewConn(t, s, peerAddr)
 	cc := receiveWithin(t, started, "OnNewConn")
@@ -206,7 +227,7 @@ func TestServerHoldsDatagramsUntilOnNewConnReturns(t *testing.T) {
 	requireNotReceived(t, handled, "request handled before OnNewConn returned")
 	requireNotReceived(t, newConnDone, "NewConn returned before OnNewConn returned")
 
-	close(release)
+	unblock()
 	require.Same(t, cc, receiveWithin(t, newConnDone, "NewConn"))
 	require.Equal(t, "/held", receiveWithin(t, handled, "the held request"))
 	resp := readReply(t, peer)
@@ -232,6 +253,7 @@ func TestNewConnWaitsForOnNewConn(t *testing.T) {
 			}
 		}
 	})
+	unblock := releaseOnCleanup(t, release)
 
 	first := startNewConn(t, s, remote)
 	cc := receiveWithin(t, started, "OnNewConn")
@@ -240,7 +262,7 @@ func TestNewConnWaitsForOnNewConn(t *testing.T) {
 	require.Eventually(t, warned.Load, 5*time.Second, time.Millisecond)
 	requireNotReceived(t, first, "NewConn returned before OnNewConn returned")
 	requireNotReceived(t, second, "NewConn returned before OnNewConn returned")
-	close(release)
+	unblock()
 	require.Same(t, cc, receiveWithin(t, first, "NewConn"))
 	require.Same(t, cc, receiveWithin(t, second, "NewConn"))
 }
@@ -263,12 +285,13 @@ func TestNewConnReplacesConnectionClosedByOnNewConn(t *testing.T) {
 			_ = cc.Close()
 		}
 	})
+	unblock := releaseOnCleanup(t, release)
 
 	first := startNewConn(t, s, remote)
 	closed := receiveWithin(t, started, "OnNewConn")
 	second := startNewConn(t, s, remote)
 	requireNotReceived(t, second, "NewConn returned before OnNewConn returned")
-	close(release)
+	unblock()
 	firstCC := receiveWithin(t, first, "the first NewConn")
 	secondCC := receiveWithin(t, second, "the second NewConn")
 	require.NotNil(t, firstCC)
@@ -287,8 +310,8 @@ func TestStopWakesNewConnWaitingForOnNewConn(t *testing.T) {
 	block.Store(peerAddr)
 	started := make(chan *client.Conn, 1)
 	release := make(chan struct{})
-	defer close(release)
 	s, laddr, _ := newInitTestServer(t, &block, started, release)
+	releaseOnCleanup(t, release)
 
 	go func() { _, _ = s.NewConn(peerAddr) }()
 	cc := receiveWithin(t, started, "OnNewConn")
@@ -326,6 +349,7 @@ func TestServerDropsHeldDatagramsOfConnectionClosedByOnNewConn(t *testing.T) {
 			_ = cc.Close()
 		}
 	})
+	unblock := releaseOnCleanup(t, release)
 
 	newConnDone := make(chan struct{})
 	go func() {
@@ -337,11 +361,9 @@ func TestServerDropsHeldDatagramsOfConnectionClosedByOnNewConn(t *testing.T) {
 	require.NoError(t, err)
 	requireHeld(t, s, cc, 1)
 
-	close(release)
+	unblock()
 	receiveWithin(t, newConnDone, "NewConn")
-	s.connsMutex.Lock()
-	require.Empty(t, s.initializing)
-	s.connsMutex.Unlock()
+	require.Zero(t, initializingLen(s))
 
 	_, err = peer.WriteToUDP(initTestRequest(t, 2, "/next"), laddr)
 	require.NoError(t, err)
@@ -377,6 +399,7 @@ func TestServerHoldsAtMostQueueSizeDatagrams(t *testing.T) {
 					}
 				}
 			})
+			unblock := releaseOnCleanup(t, release)
 
 			newConnDone := startNewConn(t, s, peerAddr)
 			cc := receiveWithin(t, started, "OnNewConn")
@@ -391,7 +414,7 @@ func TestServerHoldsAtMostQueueSizeDatagrams(t *testing.T) {
 			require.Equal(t, tc.held, held)
 			require.Eventually(t, func() bool { return queueFull.Load() > 0 }, 5*time.Second, time.Millisecond)
 
-			close(release)
+			unblock()
 			require.Same(t, cc, receiveWithin(t, newConnDone, "NewConn"))
 			for i := range tc.held {
 				require.Equal(t, fmt.Sprintf("/%d", i+1), receiveWithin(t, handled, "a held request"))
@@ -416,6 +439,7 @@ func TestServerProcessesHeldDatagramsInOrder(t *testing.T) {
 		s.cfg.ReceivedMessageQueueSize = 32
 		s.cfg.OnNewConn = blockingOnNewConn(&block, started, release)
 	})
+	unblock := releaseOnCleanup(t, release)
 
 	newConnDone := startNewConn(t, s, peerAddr)
 	cc := receiveWithin(t, started, "OnNewConn")
@@ -425,7 +449,7 @@ func TestServerProcessesHeldDatagramsInOrder(t *testing.T) {
 		require.NoError(t, err)
 	}
 	requireHeld(t, s, cc, held)
-	close(release)
+	unblock()
 	for i := held; i < held+more; i++ {
 		_, err := peer.WriteToUDP(initTestRequest(t, int32(i+1), fmt.Sprintf("/%d", i+1)), laddr)
 		require.NoError(t, err)
@@ -434,6 +458,93 @@ func TestServerProcessesHeldDatagramsInOrder(t *testing.T) {
 	for i := range held + more {
 		require.Equal(t, fmt.Sprintf("/%d", i+1), receiveWithin(t, handled, "a request"))
 	}
+}
+
+// A callback that processing a held datagram runs, here a RequestMonitor, may
+// call NewConn for the peer: it returns the connection, as OnNewConn has
+// returned, while the held datagrams are still being processed.
+func TestNewConnFromCallbackOfHeldDatagram(t *testing.T) {
+	peer, peerAddr := newInitTestPeer(t)
+	var block atomic.Pointer[net.UDPAddr]
+	block.Store(peerAddr)
+	started := make(chan *client.Conn, 1)
+	release := make(chan struct{})
+	monitorConn := make(chan *client.Conn, 1)
+	s, laddr, handled := newInitTestServerWith(t, func(s *Server) {
+		s.cfg.OnNewConn = blockingOnNewConn(&block, started, release)
+		s.cfg.RequestMonitor = func(_ *client.Conn, req *pool.Message) (bool, error) {
+			if path, _ := req.Path(); path == "/held" {
+				cc, err := s.NewConn(peerAddr)
+				if err != nil {
+					return false, err
+				}
+				monitorConn <- cc
+			}
+			return false, nil
+		}
+	})
+	unblock := releaseOnCleanup(t, release)
+
+	newConnDone := startNewConn(t, s, peerAddr)
+	cc := receiveWithin(t, started, "OnNewConn")
+	_, err := peer.WriteToUDP(initTestRequest(t, 1, "/held"), laddr)
+	require.NoError(t, err)
+	requireHeld(t, s, cc, 1)
+
+	unblock()
+	require.Same(t, cc, receiveWithin(t, monitorConn, "NewConn of the request monitor"))
+	require.Same(t, cc, receiveWithin(t, newConnDone, "NewConn"))
+	require.Equal(t, "/held", receiveWithin(t, handled, "the held request"))
+	require.Equal(t, codes.Content, readReply(t, peer).Code())
+	require.Zero(t, initializingLen(s))
+}
+
+// A datagram that has the message ID of a held confirmable one but other
+// bytes, such as a valid request after a malformed one that the connection
+// rejects without recording its message ID, is held too, while
+// retransmissions of either are not.
+func TestServerHoldsOtherDatagramWithHeldMessageID(t *testing.T) {
+	peer, peerAddr := newInitTestPeer(t)
+	var block atomic.Pointer[net.UDPAddr]
+	block.Store(peerAddr)
+	started := make(chan *client.Conn, 1)
+	release := make(chan struct{})
+	s, laddr, handled := newInitTestServerWith(t, func(s *Server) {
+		s.cfg.ReceivedMessageQueueSize = 8
+		s.cfg.OnNewConn = blockingOnNewConn(&block, started, release)
+	})
+	unblock := releaseOnCleanup(t, release)
+
+	newConnDone := startNewConn(t, s, peerAddr)
+	cc := receiveWithin(t, started, "OnNewConn")
+	// A payload marker without a payload: the message cannot be decoded.
+	malformed := []byte{0x40, 0x01, 0x12, 0x34, 0xff}
+	valid := initTestRequest(t, 0x1234, "/valid")
+	for _, d := range [][]byte{malformed, malformed, valid, valid} {
+		_, err := peer.WriteToUDP(d, laddr)
+		require.NoError(t, err)
+	}
+	syncReadLoop(t, laddr, handled, 100)
+	pending, held, _ := heldCounts(s, cc)
+	require.Equal(t, 2, pending, "a retransmission is held again, or another datagram is not")
+	require.Equal(t, 2, held)
+	require.Equal(t, 2, heldCONCount(s, cc))
+
+	unblock()
+	require.Same(t, cc, receiveWithin(t, newConnDone, "NewConn"))
+	require.Equal(t, "/valid", receiveWithin(t, handled, "the valid request"))
+	// The malformed message may be answered by a reset; the valid one is
+	// answered by its response.
+	for {
+		resp := readReply(t, peer)
+		if resp.Type() == message.Reset {
+			continue
+		}
+		require.Equal(t, codes.Content, resp.Code())
+		require.Equal(t, int32(0x1234), resp.MessageID())
+		break
+	}
+	requireNotReceived(t, handled, "a request handled twice")
 }
 
 // A NewConn call for a peer whose connection the read loop created waits
@@ -446,6 +557,7 @@ func TestNewConnWaitsForOnNewConnInReadLoop(t *testing.T) {
 	started := make(chan *client.Conn, 1)
 	release := make(chan struct{})
 	s, laddr, handled := newInitTestServer(t, &block, started, release)
+	unblock := releaseOnCleanup(t, release)
 
 	_, err := peer.WriteToUDP(initTestRequest(t, 1, "/first"), laddr)
 	require.NoError(t, err)
@@ -460,7 +572,7 @@ func TestNewConnWaitsForOnNewConnInReadLoop(t *testing.T) {
 	requireNotReceived(t, newConnDone, "NewConn returned before OnNewConn returned")
 	requireNotReceived(t, handled, "request handled before OnNewConn returned")
 
-	close(release)
+	unblock()
 	require.Same(t, cc, receiveWithin(t, newConnDone, "NewConn"))
 	require.Equal(t, "/first", receiveWithin(t, handled, "the request"))
 	require.Equal(t, codes.Content, readReply(t, peer).Code())
@@ -484,6 +596,7 @@ func TestServerClosesConnectionWhoseOnNewConnPanics(t *testing.T) {
 			panic("OnNewConn failed")
 		}
 	})
+	unblock := releaseOnCleanup(t, release)
 
 	panicked := make(chan any, 1)
 	go func() {
@@ -497,16 +610,14 @@ func TestServerClosesConnectionWhoseOnNewConnPanics(t *testing.T) {
 	waiting := startNewConn(t, s, peerAddr)
 	requireNotReceived(t, waiting, "NewConn returned before OnNewConn returned")
 
-	close(release)
+	unblock()
 	require.Equal(t, "OnNewConn failed", receiveWithin(t, panicked, "the panic"))
 	require.Error(t, cc.Context().Err(), "the connection is still open")
 	replacement := receiveWithin(t, waiting, "the waiting NewConn")
 	require.NotNil(t, replacement)
 	require.NotSame(t, cc, replacement)
 	require.NoError(t, replacement.Context().Err())
-	s.connsMutex.Lock()
-	require.Empty(t, s.initializing)
-	s.connsMutex.Unlock()
+	require.Zero(t, initializingLen(s))
 
 	_, err = peer.WriteToUDP(initTestRequest(t, 2, "/next"), laddr)
 	require.NoError(t, err)
@@ -526,6 +637,7 @@ func TestServerInitializesConnectionsConcurrently(t *testing.T) {
 			<-release
 		}
 	})
+	unblock := releaseOnCleanup(t, release)
 
 	type peerState struct {
 		conn *net.UDPConn
@@ -550,7 +662,7 @@ func TestServerInitializesConnectionsConcurrently(t *testing.T) {
 	}
 	requireNotReceived(t, handled, "request handled before OnNewConn returned")
 
-	close(release)
+	unblock()
 	paths := make(map[string]bool, peers)
 	for range peers {
 		paths[receiveWithin(t, handled, "a held request")] = true
@@ -606,7 +718,6 @@ func TestHoldForInitAccounting(t *testing.T) {
 	non := initTestMessage(t, message.NonConfirmable, 2, "/non")
 	require.True(t, s.holdForInit(cc, nil, con))
 	require.True(t, s.holdForInit(cc, nil, con), "a retransmission is taken")
-	require.True(t, s.holdForInit(cc, nil, initTestRequest(t, 1, "/other")), "a duplicate message ID is taken")
 	pending, held, _ := heldCounts(s, cc)
 	require.Equal(t, 1, pending, "a retransmission is held again")
 	require.Equal(t, 1, held)
