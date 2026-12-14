@@ -217,7 +217,9 @@ func (c *observationInstanceClient) receive(resp *pool.Message) *pool.Message {
 		}
 		// As the connection does, a message no observation takes is passed
 		// on, and counted in unmatched.
-		c.handler.HandleNotificationOrNext(responsewriter.New(c.bw.cc.AcquireMessage(context.Background()), c.conn), r)
+		next := c.bw.cc.AcquireMessage(context.Background())
+		defer c.bw.cc.ReleaseMessage(next)
+		c.handler.HandleNotificationOrNext(responsewriter.New(next, c.conn), r)
 	})
 	req := w.Message()
 	if req.Code() != codes.GET {
