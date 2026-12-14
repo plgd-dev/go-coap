@@ -194,51 +194,82 @@ func TestQBlock2FetchRecoveryPreservesSelectorBody(t *testing.T) {
 	require.Equal(t, []byte("selector"), body)
 }
 
-func TestQBlock2RepeatsOnlyUnacknowledgedIdempotentRequest(t *testing.T) {
+type deadlineTransport struct {
+	*qTestTransport
+	exchange *deadlineExchange
+}
+
+func (c *deadlineTransport) OpenQBlockExchange(context.Context, message.Token) (Exchange, error) {
+	return c.exchange, nil
+}
+
+// TestQBlock2RecoveryResendsOnlyRepeatableRequest checks a Q-Block2 transfer
+// whose response never arrives: recovery resends the whole request only when
+// it is safe to repeat, and the transfer ends once the retries are exhausted.
+func TestQBlock2RecoveryResendsOnlyRepeatableRequest(t *testing.T) {
 	tests := []struct {
-		name string
-		t    message.Type
-		code codes.Code
-		body string
-		want bool
+		name    string
+		t       message.Type
+		code    codes.Code
+		body    string
+		options message.Options
+		want    bool
 	}{
-		{name: "CON POST", t: message.Confirmable, code: codes.POST, want: false},
-		{name: "CON GET", t: message.Confirmable, code: codes.GET, want: false},
-		{name: "NON POST", t: message.NonConfirmable, code: codes.POST, want: false},
-		{name: "NON PATCH", t: message.NonConfirmable, code: codes.PATCH, want: false},
+		{name: "CON GET", t: message.Confirmable, code: codes.GET},
+		{name: "CON POST", t: message.Confirmable, code: codes.POST},
+		{name: "NON POST", t: message.NonConfirmable, code: codes.POST},
+		{name: "NON PATCH", t: message.NonConfirmable, code: codes.PATCH},
+		{name: "NON unknown code", t: message.NonConfirmable, code: codes.Code(0x1f)},
 		{name: "NON GET", t: message.NonConfirmable, code: codes.GET, want: true},
+		{name: "NON DELETE", t: message.NonConfirmable, code: codes.DELETE, want: true},
 		{name: "NON PUT", t: message.NonConfirmable, code: codes.PUT, want: true},
-		{name: "NON FETCH", t: message.NonConfirmable, code: codes.FETCH, want: true},
 		{name: "NON iPATCH", t: message.NonConfirmable, code: codes.IPATCH, want: true},
-		{name: "NON PUT with body", t: message.NonConfirmable, code: codes.PUT, body: "content", want: false},
+		{name: "NON FETCH", t: message.NonConfirmable, code: codes.FETCH, want: true},
 		{name: "NON FETCH with body", t: message.NonConfirmable, code: codes.FETCH, body: "selector", want: true},
+		{name: "NON PUT with body", t: message.NonConfirmable, code: codes.PUT, body: "content"},
+		{name: "NON iPATCH with body", t: message.NonConfirmable, code: codes.IPATCH, body: "patch"},
+		{
+			name: "NON GET Observe registration", t: message.NonConfirmable, code: codes.GET,
+			options: message.Options{{ID: message.Observe, Value: []byte{}}},
+		},
+		{
+			name: "NON PUT If-Match", t: message.NonConfirmable, code: codes.PUT,
+			options: message.Options{{ID: message.IfMatch, Value: []byte("etag")}},
+		},
+		{
+			name: "NON PUT If-None-Match", t: message.NonConfirmable, code: codes.PUT,
+			options: message.Options{{ID: message.IfNoneMatch}},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			client := newTestClient()
-			engine := New(client, nil)
-			request := client.AcquireMessage(context.Background())
-			defer client.ReleaseMessage(request)
+			cc := &deadlineTransport{
+				qTestTransport: &qTestTransport{testClient: newTestClient(), jobs: make(map[string]qBlockTestJob)},
+				exchange:       new(deadlineExchange),
+			}
+			engine := New(cc, nil)
+			defer engine.CloseQBlockTransfers()
+			config := DefaultConfig()
+			config.NonMaxRetransmit = 2
+			require.NoError(t, engine.SetConfig(config))
+			request := cc.AcquireMessage(context.Background())
+			defer cc.ReleaseMessage(request)
 			request.SetType(tt.t)
 			request.SetCode(tt.code)
 			request.SetToken(message.Token("original"))
+			request.ResetOptionsTo(tt.options)
 			if tt.body != "" {
 				request.SetBody(bytes.NewReader([]byte(tt.body)))
 			}
-			exchange := &qObserveExchange{}
-			receiver := q2BodyReceiver[*testClient]{
-				b: engine, req: request, exchange: exchange, szx: SZX16, maxSZX: SZX16, requestedSet: -1,
-			}
-			require.Equal(t, tt.want, receiver.repeatable())
 
-			require.NoError(t, receiver.send([]int64{0}, true, false))
-			require.NoError(t, receiver.recover(context.DeadlineExceeded))
+			response, err := engine.DoQBlock2(request, SZX16, nil)
+			require.Nil(t, response)
+			require.ErrorIs(t, err, ErrQBlockRecoveryExhausted)
 			wantSent := 1
 			if tt.want {
-				wantSent = 2
+				wantSent += config.NonMaxRetransmit
 			}
-			require.Len(t, exchange.sent, wantSent, "only an unacknowledged idempotent request is sent again")
-			require.Equal(t, 1, receiver.retries, "waiting for the response still backs off")
+			require.Equal(t, wantSent, cc.exchange.sent, "only a request safe to repeat is sent again")
 		})
 	}
 }

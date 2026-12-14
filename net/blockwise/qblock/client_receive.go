@@ -31,8 +31,11 @@ func (b *Engine[C]) DoQBlock2(req *pool.Message, szx SZX,
 		return nil, err
 	}
 	defer exchange.Close()
+	// Decide on the request of the caller: the clone below keeps the body
+	// only of a FETCH.
+	repeatable := repeatableRequest(req)
 	if req.HasOption(message.RequestTag) {
-		return b.ReceiveQBlock2(req, szx, exchange, nil)
+		return b.receiveQBlock2(req, szx, exchange, nil, repeatable)
 	}
 	request := b.cloneMessage(req)
 	defer b.cc.ReleaseMessage(request)
@@ -48,7 +51,7 @@ func (b *Engine[C]) DoQBlock2(req *pool.Message, szx SZX,
 	if err := request.SetRequestTag(tag); err != nil {
 		return nil, err
 	}
-	return b.ReceiveQBlock2(request, szx, exchange, nil)
+	return b.receiveQBlock2(request, szx, exchange, nil, repeatable)
 }
 
 type q2BodyReceiver[C Client] struct {
@@ -78,6 +81,9 @@ type q2BodyReceiver[C Client] struct {
 	// piggybacked is set when a payload of the representation was a
 	// piggybacked response with Observe (see isLateNotification).
 	piggybacked bool
+	// repeatable is set when recovery may resend the whole request (see
+	// repeatableRequest).
+	repeatable bool
 }
 
 type qBlock2RepresentationCompleter interface {
@@ -387,7 +393,7 @@ func (s *q2BodyReceiver[C]) recover(receiveErr error) error {
 	}
 	s.retries++
 	if s.assembly == nil {
-		if !s.repeatable() {
+		if !s.repeatable {
 			return nil
 		}
 		return s.send([]int64{0}, true, true)
@@ -400,17 +406,31 @@ func (s *q2BodyReceiver[C]) recover(receiveErr error) error {
 	return s.send(nums, false, true)
 }
 
-// repeatable reports whether no-response recovery may resend the whole request.
-// The resend carries a new token and Message ID, so the server cannot detect
-// it as a duplicate (RFC 7252 section 4.5) and executes it again. Confirmable
-// requests await their response once acknowledged; Non-confirmable POST and
-// PATCH are not idempotent, and a request whose body the resend would drop
-// (anything but FETCH) is not the same request.
-func (s *q2BodyReceiver[C]) repeatable() bool {
-	return s.req.Type() == message.NonConfirmable &&
-		s.req.Code() != codes.POST &&
-		s.req.Code() != codes.PATCH &&
-		(s.req.Body() == nil || s.req.Code() == codes.FETCH)
+// repeatableRequest reports whether no-response recovery may resend the whole
+// request. The resend carries a new token and Message ID, so the server cannot
+// detect it as a duplicate (RFC 7252 section 4.5) and executes it again.
+// Only a Non-confirmable request is resent: a Confirmable one awaits its
+// response once acknowledged. Of the methods only the idempotent GET, FETCH,
+// DELETE, PUT and iPATCH are resent; POST, PATCH and any other code are not.
+// Only a FETCH is resent with its body: the resend drops any other body, so a
+// PUT or iPATCH with a body is not resent, as it would not be the same request.
+// Neither is an Observe registration or deregistration, whose resend lacks the
+// Observe option, nor a conditional request (If-Match, If-None-Match), which
+// may fail with 4.12 (Precondition Failed) once the first one changed the
+// state. A resent DELETE may still answer 4.04 (Not Found).
+func repeatableRequest(req *pool.Message) bool {
+	if req.Type() != message.NonConfirmable || req.HasOption(message.Observe) ||
+		req.HasOption(message.IfMatch) || req.HasOption(message.IfNoneMatch) {
+		return false
+	}
+	switch req.Code() {
+	case codes.FETCH:
+		return true
+	case codes.GET, codes.DELETE, codes.PUT, codes.IPATCH:
+		return req.Body() == nil
+	default:
+		return false
+	}
 }
 
 func (s *q2BodyReceiver[C]) newRepresentation(response *pool.Message, szx SZX, size uint32, etag []byte) error {
@@ -656,14 +676,24 @@ func (s *q2BodyReceiver[C]) finish(response *pool.Message) (*pool.Message, error
 
 // ReceiveQBlock2 consumes a Q body through an existing exchange, taking ownership
 // of initial when supplied. Notification exchanges retain the observation token.
+// With initial the request was answered before, and req may lack its body, sent
+// with Q-Block1, so recovery never resends the whole request.
 func (b *Engine[C]) ReceiveQBlock2(req *pool.Message, szx SZX, exchange Exchange, initial *pool.Message) (*pool.Message, error) {
+	return b.receiveQBlock2(req, szx, exchange, initial, initial == nil && repeatableRequest(req))
+}
+
+func (b *Engine[C]) receiveQBlock2(req *pool.Message, szx SZX, exchange Exchange, initial *pool.Message,
+	repeatable bool,
+) (*pool.Message, error) {
 	if !b.qReserveTransfer() {
 		if initial != nil {
 			b.cc.ReleaseMessage(initial)
 		}
 		return nil, ErrQBlockTooLarge
 	}
-	s := &q2BodyReceiver[C]{b: b, req: req, exchange: exchange, szx: szx, maxSZX: szx, requestedSet: -1}
+	s := &q2BodyReceiver[C]{
+		b: b, req: req, exchange: exchange, szx: szx, maxSZX: szx, requestedSet: -1, repeatable: repeatable,
+	}
 	defer func() {
 		b.qReleaseTransfer()
 		b.qReleaseBytes(s.retainedBytes)

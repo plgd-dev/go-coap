@@ -203,13 +203,18 @@ func TestQBlock2WholeBodyAndContinueAreNotBounded(t *testing.T) {
 	}
 }
 
+// deadlineExchange counts the requests sent and never receives a response.
 type deadlineExchange struct {
 	deadline time.Time
+	sent     int
 }
 
 func (*deadlineExchange) NewToken() (message.Token, error) { return []byte("retry"), nil }
-func (*deadlineExchange) Send(*pool.Message) error         { return nil }
-func (*deadlineExchange) Close()                           {}
+func (e *deadlineExchange) Send(*pool.Message) error {
+	e.sent++
+	return nil
+}
+func (*deadlineExchange) Close() {}
 func (e *deadlineExchange) Receive(ctx context.Context) (*pool.Message, error) {
 	e.deadline, _ = ctx.Deadline()
 	return nil, context.DeadlineExceeded
