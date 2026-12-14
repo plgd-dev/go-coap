@@ -423,6 +423,9 @@ func TestServerHoldsAtMostQueueSizeDatagrams(t *testing.T) {
 			for i := range tc.held {
 				require.Equal(t, fmt.Sprintf("/%d", i+1), receiveWithin(t, handled, "a held request"))
 			}
+			// The handler can run before the drain frees the last held slot,
+			// so wait until the connection is no longer initializing.
+			require.Eventually(t, func() bool { return initializingLen(s) == 0 }, 5*time.Second, time.Millisecond)
 			_, err := peer.WriteToUDP(initTestRequest(t, sent+1, "/after"), laddr)
 			require.NoError(t, err)
 			// A dropped request would have been handled before this one.
