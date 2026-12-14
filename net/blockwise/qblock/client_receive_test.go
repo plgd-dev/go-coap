@@ -269,7 +269,24 @@ func TestQBlock2RecoveryResendsOnlyRepeatableRequest(t *testing.T) {
 			if tt.want {
 				wantSent += config.NonMaxRetransmit
 			}
-			require.Equal(t, wantSent, cc.exchange.sent, "only a request safe to repeat is sent again")
+			sent := cc.exchange.sent
+			require.Len(t, sent, wantSent, "only a request safe to repeat is sent again")
+			original := sent[0]
+			require.Equal(t, tt.code, original.code)
+			require.Equal(t, message.Token("original"), original.token)
+			tokens := map[string]bool{string(original.token): true}
+			for i, resent := range sent[1:] {
+				require.Equal(t, original.code, resent.code, "resend %d keeps the code", i)
+				require.Equal(t, original.body, resent.body, "resend %d keeps the body", i)
+				require.False(t, resent.observe, "resend %d carries no Observe", i)
+				require.False(t, tokens[string(resent.token)], "resend %d has a fresh token", i)
+				tokens[string(resent.token)] = true
+			}
+			if tt.want {
+				for i, s := range sent {
+					require.Equal(t, tt.body, string(s.body), "send %d carries the request body", i)
+				}
+			}
 		})
 	}
 }

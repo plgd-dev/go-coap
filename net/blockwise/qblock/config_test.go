@@ -3,6 +3,8 @@ package qblock
 import (
 	"context"
 	"errors"
+	"fmt"
+	"io"
 	"testing"
 	"time"
 
@@ -203,15 +205,49 @@ func TestQBlock2WholeBodyAndContinueAreNotBounded(t *testing.T) {
 	}
 }
 
-// deadlineExchange counts the requests sent and never receives a response.
-type deadlineExchange struct {
-	deadline time.Time
-	sent     int
+// sentRequest records what a request carried when it was sent.
+type sentRequest struct {
+	code    codes.Code
+	token   message.Token
+	body    []byte
+	observe bool
 }
 
-func (*deadlineExchange) NewToken() (message.Token, error) { return []byte("retry"), nil }
-func (e *deadlineExchange) Send(*pool.Message) error {
-	e.sent++
+// deadlineExchange records the requests sent and never receives a response.
+type deadlineExchange struct {
+	deadline time.Time
+	sent     []sentRequest
+	tokens   int
+}
+
+func (e *deadlineExchange) NewToken() (message.Token, error) {
+	e.tokens++
+	return []byte(fmt.Sprintf("retry%d", e.tokens)), nil
+}
+
+func (e *deadlineExchange) Send(req *pool.Message) error {
+	sent := sentRequest{
+		code:    req.Code(),
+		token:   append(message.Token(nil), req.Token()...),
+		observe: req.HasOption(message.Observe),
+	}
+	if body := req.Body(); body != nil {
+		// Read a copy of the whole body and restore the reader position.
+		position, err := body.Seek(0, io.SeekCurrent)
+		if err != nil {
+			return err
+		}
+		if _, err = body.Seek(0, io.SeekStart); err != nil {
+			return err
+		}
+		if sent.body, err = io.ReadAll(body); err != nil {
+			return err
+		}
+		if _, err = body.Seek(position, io.SeekStart); err != nil {
+			return err
+		}
+	}
+	e.sent = append(e.sent, sent)
 	return nil
 }
 func (*deadlineExchange) Close() {}
