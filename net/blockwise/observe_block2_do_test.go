@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/dsnet/golib/memfile"
 	"github.com/plgd-dev/go-coap/v3/internal/deregistration"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
@@ -409,5 +410,89 @@ func testObserveBlock2SendingCacheFullFailsOnlyTheDoOfTheRequest(t *testing.T, e
 		require.ErrorIs(t, earlier.err, ErrSendingMessagesCacheFull)
 	default:
 		require.Fail(t, "the earlier Do, still waiting, did not learn that the notification was dropped")
+	}
+}
+
+// A block of a Block2 response that the representation check rejects, e.g.
+// as its ETag changed, ends the wait of the Do whose request it was validated
+// against. When that Do returned, as its context expired, and a later Do with
+// the same token stored its entry under the key, the later Do must not fail
+// for a block that answers the earlier one: only the earlier Do fails, and
+// neither once the earlier Do returned.
+func TestBlock2RejectedBlockFailsOnlyTheDoOfTheRequest(t *testing.T) {
+	for _, earlierReturned := range []bool{false, true} {
+		t.Run(fmt.Sprintf("earlierReturned=%t", earlierReturned), func(t *testing.T) {
+			testBlock2RejectedBlockFailsOnlyTheDoOfTheRequest(t, earlierReturned)
+		})
+	}
+}
+
+func testBlock2RejectedBlockFailsOnlyTheDoOfTheRequest(t *testing.T, earlierReturned bool) {
+	bw := New(newTestClient(), time.Minute, func(error) {}, nil)
+	token := message.Token("reused-token")
+	key := testKey(2)
+	newRequest := func(failure *responseFailure) *pool.Message {
+		r := bw.cc.AcquireMessage(withResponseFailure(context.Background(), failure))
+		r.SetCode(codes.POST)
+		r.SetToken(token)
+		require.NoError(t, r.SetPath("/resource"))
+		return r
+	}
+
+	earlier := newResponseFailure()
+	sentRequest := newRequest(earlier)
+	defer bw.cc.ReleaseMessage(sentRequest)
+	if earlierReturned {
+		earlier.finish()
+	}
+	// The later Do stores its entry under the key, as Do does.
+	later := newResponseFailure()
+	laterRequest := newRequest(later)
+	defer bw.cc.ReleaseMessage(laterRequest)
+	sending := newSendingMessage(laterRequest)
+	sending.trackedRequest = true
+	sending.fail = later.fail
+	sending.local = true
+	_, loaded, err := bw.storeSendingTransfer(key, sending, time.Now().Add(time.Minute), sendingMatch{local: true})
+	require.NoError(t, err)
+	require.False(t, loaded)
+
+	// The transfer of the earlier Do holds block 0 with one ETag, and block
+	// 1 comes with another one.
+	cached := pool.NewMessage(context.Background())
+	cached.SetCode(codes.Changed)
+	cached.SetOptionBytes(message.ETag, []byte("v1"))
+	cached.SetBody(memfile.New([]byte("0123456789abcdef")))
+	mg := &messageGuard{Message: cached}
+	r := pool.NewMessage(context.Background())
+	r.SetCode(codes.Changed)
+	r.SetToken(token)
+	r.SetOptionBytes(message.ETag, []byte("v2"))
+	block := receivedBlock{
+		exchangeKey: key, sendingKey: key, token: token,
+		blockType: message.Block2, sizeType: message.Size2,
+		num: 1, szx: SZX16, reqSzx: SZX16, maxSzx: SZX16, more: true,
+	}
+	err = bw.processCachedReceivedBlock(nil, r, mg, nil, block, sentRequest)
+	require.ErrorIs(t, err, ErrBlock2ETagMismatch)
+
+	select {
+	case <-later.failed:
+		require.Failf(t, "the later Do failed for a block that answers the earlier Do", "err=%v", later.err)
+	default:
+	}
+	if earlierReturned {
+		select {
+		case <-earlier.failed:
+			require.Fail(t, "the earlier Do failed after it returned")
+		default:
+		}
+		return
+	}
+	select {
+	case <-earlier.failed:
+		require.ErrorIs(t, earlier.err, ErrBlock2ETagMismatch)
+	default:
+		require.Fail(t, "the earlier Do, still waiting, did not learn that the block was rejected")
 	}
 }

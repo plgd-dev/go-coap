@@ -6354,7 +6354,7 @@ func (b *BlockWise[C]) processCachedReceivedBlock(w *responsewriter.ResponseWrit
 	}()
 	if block.blockType == message.Block2 && codes.IsResponseClassCode(r.Code()) {
 		if err = b.checkBlock2Representation(r, mg, block, sentRequest); err != nil {
-			b.rejectBlock2Transfer(block, err)
+			b.rejectBlock2Transfer(block, sentRequest, err)
 			return err
 		}
 	}
@@ -6614,14 +6614,21 @@ func (b *BlockWise[C]) restartBlock2Transfer(r *pool.Message, mg *messageGuard, 
 
 // rejectBlock2Transfer ends the wait, with err, of the Do whose request the
 // rejected Block2 block answers, so it returns err rather than waiting for its
-// context. A block that answers a continuation ends it first, see
-// endRejectedContinuation.
-func (b *BlockWise[C]) rejectBlock2Transfer(block receivedBlock, err error) {
+// context. That is the Do that sent sentRequest, the request the block was
+// validated against, not one that took its token since it returned, and only
+// while it waits (see responseFailure.fail). A block that answers a
+// continuation ends it first, see endRejectedContinuation.
+func (b *BlockWise[C]) rejectBlock2Transfer(block receivedBlock, sentRequest *pool.Message, err error) {
 	if block.continuation != nil {
 		b.endRejectedContinuation(block, err)
 		return
 	}
-	b.failTrackedRequest(block.exchangeKey, err)
+	if sentRequest == nil {
+		return
+	}
+	if fail := responseFailureCallback(sentRequest.Context()); fail != nil {
+		fail(err)
+	}
 }
 
 // endRejectedContinuation ends the continuation of a notification whose
@@ -6643,19 +6650,6 @@ func (b *BlockWise[C]) endRejectedContinuation(block receivedBlock, err error) {
 	sending.failWait(err)
 	if b.debug != nil {
 		b.debugf("blockwise: end continuation token=%x of observation token=%x: its transfer was rejected", block.token, block.continuation.token)
-	}
-}
-
-// failTrackedRequest ends the wait of the Do whose request the rejected
-// Block2 response answers, so it returns err rather than waiting for its
-// context.
-func (b *BlockWise[C]) failTrackedRequest(exchangeKey blockwiseKey, err error) {
-	e := b.sendingMessagesCache.Load(exchangeKey)
-	if e == nil {
-		return
-	}
-	if sending := e.Data(); sending.trackedRequest {
-		sending.failWait(err)
 	}
 }
 
