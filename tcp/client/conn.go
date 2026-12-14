@@ -186,8 +186,8 @@ func WithInactivityMonitor(inactivityMonitor InactivityMonitor) Option {
 //
 // If it returns an error, the connection is closed; this also applies to a
 // request with an unrecognized critical option, which was answered with 4.02
-// before. If it returns true, the message is dropped and nothing is sent, not
-// even the 4.02 Bad Option for a request with an unrecognized critical option.
+// before. If it returns true, the message is dropped and no response is sent
+// for it, not even the 4.02 Bad Option for a request with an unrecognized critical option.
 //
 // The request is borrowed: the monitor must not modify it, and must not keep
 // it, or anything that refers to its data, after it returns.
