@@ -5522,8 +5522,9 @@ func (b *BlockWise[C]) processReceivedMessage(
 // continued. A success response is the representation, delivered as the
 // notification; any other response is dropped: it answers the continuation,
 // not the observation, and delivered with the observation token but without
-// Observe it would end the observation (RFC 7641 section 3.2). It reports
-// whether r answered a continuation.
+// Observe it would end the observation (RFC 7641 section 3.2); a Do that waits
+// for the first notification returns an error at once instead, as the
+// representation will not come. It reports whether r answered a continuation.
 func (b *BlockWise[C]) handleContinuationReplyWithoutBlock2(
 	w *responsewriter.ResponseWriter[C], r *pool.Message, next func(w *responsewriter.ResponseWriter[C], r *pool.Message),
 	exchangeKey blockwiseKey, remoteAddr net.Addr,
@@ -5554,6 +5555,7 @@ func (b *BlockWise[C]) handleContinuationReplyWithoutBlock2(
 		next(w, r)
 		return true
 	}
+	element.Data().failWait(continuationReplyError(r.Code()))
 	if b.debug != nil {
 		b.debugf("blockwise: drop reply code=%v to continuation token=%x of observation token=%x", r.Code(), r.Token(), continuation.token)
 	}
@@ -5577,15 +5579,45 @@ func (s *sendingMessage) claimContinuationReply(remoteAddr net.Addr) (*observeCo
 }
 
 // claimContinuation claims the continuation stored under key for a reply from
-// remoteAddr that ends it, see claimContinuationReply. It reports false when
-// the continuation is gone or another reply claimed it.
-func (b *BlockWise[C]) claimContinuation(key blockwiseKey, remoteAddr net.Addr) bool {
+// remoteAddr that ends it, see claimContinuationReply, and returns its entry.
+// It returns nil when the continuation is gone or another reply claimed it.
+func (b *BlockWise[C]) claimContinuation(key blockwiseKey, remoteAddr net.Addr) *cache.Element[*sendingMessage] {
 	element := b.sendingMessagesCache.Load(key)
 	if element == nil {
-		return false
+		return nil
 	}
-	continuation, first := element.Data().claimContinuationReply(remoteAddr)
-	return continuation != nil && first
+	if continuation, first := element.Data().claimContinuationReply(remoteAddr); continuation == nil || !first {
+		return nil
+	}
+	return element
+}
+
+// endClaimedContinuation claims the continuation stored under key, see
+// claimContinuation, and removes its entry, but no entry stored under key
+// since. It returns the continuation, or nil when it was not claimed.
+func (b *BlockWise[C]) endClaimedContinuation(key blockwiseKey, remoteAddr net.Addr) *sendingMessage {
+	element := b.claimContinuation(key, remoteAddr)
+	if element == nil {
+		return nil
+	}
+	b.deleteSendingMessageIfCurrent(key, element)
+	return element.Data()
+}
+
+// failWait ends, with err, the wait of the Do, if any, for the response
+// whose rest the continuation s fetches, or whose request s is.
+func (s *sendingMessage) failWait(err error) {
+	if s.fail != nil {
+		s.fail(err)
+	}
+}
+
+// continuationReplyError is the error that a Do waiting for the first
+// notification gets when the continuation that fetches the rest of it is
+// answered with code, not with the representation: the representation will
+// not be delivered.
+func continuationReplyError(code codes.Code) error {
+	return fmt.Errorf("%w: continuation of the notification answered with %v", ErrRequestEntityIncomplete, code)
 }
 
 // isSuccessResponse reports whether code is a 2.xx response code: only a
@@ -5851,12 +5883,13 @@ func (b *BlockWise[C]) continuationEnded(block receivedBlock) bool {
 
 // endContinuation ends the continuation that r, a response that is not the
 // representation of its notification, answers, and the transfer the
-// continuation continued, and drops r.
+// continuation continued, and drops r. A Do that waits for the first
+// notification returns an error at once, as the representation will not come.
 func (b *BlockWise[C]) endContinuation(r *pool.Message, block receivedBlock) {
 	key := receivedMessageSendingKey(block.exchangeKey, block.sendingKey)
-	if b.claimContinuation(key, block.remoteAddr) {
-		b.deleteSendingMessage(key)
+	if sending := b.endClaimedContinuation(key, block.remoteAddr); sending != nil {
 		b.deleteReceivedMessage(block.exchangeKey)
+		sending.failWait(continuationReplyError(r.Code()))
 	}
 	if b.debug != nil {
 		b.debugf("blockwise: drop reply code=%v num=%d to continuation token=%x of observation token=%x", r.Code(), block.num, block.token, block.continuation.token)
@@ -6104,14 +6137,13 @@ func (b *BlockWise[C]) handleUncachedReceivedBlock(
 // another reply ended the continuation: only the first is delivered.
 func (b *BlockWise[C]) endContinuationWithBlock(r *pool.Message, block receivedBlock) bool {
 	key := receivedMessageSendingKey(block.exchangeKey, block.sendingKey)
-	if !b.claimContinuation(key, block.remoteAddr) {
+	if b.endClaimedContinuation(key, block.remoteAddr) == nil {
 		if b.debug != nil {
 			b.debugf("blockwise: drop block num=%d to continuation token=%x: answered already", block.num, block.token)
 		}
 		return false
 	}
 	deliverAsNotification(r, block)
-	b.deleteSendingMessage(key)
 	b.deleteReceivedMessage(block.exchangeKey)
 	return true
 }
@@ -6444,10 +6476,7 @@ func (b *BlockWise[C]) endRejectedContinuation(block receivedBlock) {
 	if block.continuation == nil {
 		return
 	}
-	key := receivedMessageSendingKey(block.exchangeKey, block.sendingKey)
-	if b.claimContinuation(key, block.remoteAddr) {
-		b.deleteSendingMessage(key)
-	}
+	b.endClaimedContinuation(receivedMessageSendingKey(block.exchangeKey, block.sendingKey), block.remoteAddr)
 	if b.debug != nil {
 		b.debugf("blockwise: end continuation token=%x of observation token=%x: its transfer was rejected", block.token, block.continuation.token)
 	}
@@ -6461,8 +6490,8 @@ func (b *BlockWise[C]) failTrackedRequest(exchangeKey blockwiseKey, err error) {
 	if e == nil {
 		return
 	}
-	if sending := e.Data(); sending.trackedRequest && sending.fail != nil {
-		sending.fail(err)
+	if sending := e.Data(); sending.trackedRequest {
+		sending.failWait(err)
 	}
 }
 
@@ -6606,7 +6635,7 @@ func (b *BlockWise[C]) claimCompletedContinuation(block receivedBlock) bool {
 	if block.blockType != message.Block2 || block.continuation == nil {
 		return true
 	}
-	if b.claimContinuation(receivedMessageSendingKey(block.exchangeKey, block.sendingKey), block.remoteAddr) {
+	if b.claimContinuation(receivedMessageSendingKey(block.exchangeKey, block.sendingKey), block.remoteAddr) != nil {
 		return true
 	}
 	if b.debug != nil {
