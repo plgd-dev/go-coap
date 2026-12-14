@@ -11,8 +11,10 @@ import (
 // Values tracks the values stored in a connection context. The zero value is
 // ready to use.
 type Values struct {
-	mu     sync.Mutex
-	parent *context.Context
+	mu sync.Mutex
+	// parent is the context held before the first Set; it is held the same
+	// way as the connection context it extends.
+	parent atomic.Pointer[context.Context]
 	values map[interface{}]interface{}
 }
 
@@ -23,10 +25,12 @@ type Values struct {
 func (v *Values) Set(ctx *atomic.Pointer[context.Context], key, val interface{}) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	if v.parent == nil {
-		v.parent = ctx.Load()
+	parent := v.parent.Load()
+	if parent == nil {
+		parent = ctx.Load()
+		v.parent.Store(parent)
 	}
-	c := context.WithValue(*v.parent, key, val)
+	c := context.WithValue(*parent, key, val)
 	for k, kv := range v.values {
 		if k != key {
 			c = context.WithValue(c, k, kv)
