@@ -736,7 +736,7 @@ func TestQBlock2FirstBlockBodyRequestDoesNotReuseCachedResponse(t *testing.T) {
 				fill := []byte{byte('0' + calls)}
 				require.NoError(t, w.SetResponse(codes.Changed, message.AppOctets, bytes.NewReader(bytes.Repeat(fill, 32))))
 			}
-			send := func(token, payload string) []byte {
+			send := func(token, payload, tag string) []byte {
 				req := qTestRequest(t, token, struct {
 					num  int64
 					more bool
@@ -744,6 +744,9 @@ func TestQBlock2FirstBlockBodyRequestDoesNotReuseCachedResponse(t *testing.T) {
 				req.SetCode(code)
 				if payload != "" {
 					req.SetBody(bytes.NewReader([]byte(payload)))
+				}
+				if tag != "" {
+					require.NoError(t, req.SetRequestTag([]byte(tag)))
 				}
 				w := responsewriter.New(cc.AcquireMessage(req.Context()), cc)
 				require.NoError(t, b.handleQBlock2(w, req, SZX16, nil, handler))
@@ -754,12 +757,20 @@ func TestQBlock2FirstBlockBodyRequestDoesNotReuseCachedResponse(t *testing.T) {
 				return body
 			}
 
-			require.Equal(t, bytes.Repeat([]byte("1"), 16), send(q2TestTokenAlpha, "A"))
+			require.Equal(t, bytes.Repeat([]byte("1"), 16), send(q2TestTokenAlpha, "A", ""))
 			// A new request for the entire body (NUM=0, M=1) without a payload
 			// and without a Request-Tag shares the identity of the cached
 			// response but must not be answered from it.
-			require.Equal(t, bytes.Repeat([]byte("2"), 16), send(q2TestTokenBeta, ""))
+			require.Equal(t, bytes.Repeat([]byte("2"), 16), send(q2TestTokenBeta, "", ""))
 			require.Equal(t, 2, calls, "a fresh body-method request must invoke the handler")
+
+			// A bodyless request for the entire body under a new token that
+			// carries the Request-Tag of a cached response asks again for that
+			// body, as the go-coap client does when it recovers a lost
+			// response, and is answered from the cache.
+			require.Equal(t, bytes.Repeat([]byte("3"), 16), send("gamma-token", "C", "tag"))
+			require.Equal(t, bytes.Repeat([]byte("3"), 16), send("delta-token", "", "tag"))
+			require.Equal(t, 3, calls, "a Request-Tag bound recovery must not invoke the handler")
 		})
 	}
 }
