@@ -377,6 +377,43 @@ func TestObserveBlock2NotificationDuringDeregistrationStartsNoContinuation(t *te
 	})
 }
 
+// The first response to a registration is paired with the request that
+// GetObservationRequest returns, which is bound to the observation, not with
+// the registration as written. When the registration is given up on after its
+// first response, a notification in Block2 blocks, found it, and a later
+// observation reuses the token before the continuation is stored, the end of
+// the given up observation, which missed the continuation, is still seen: no
+// continuation is started, and nothing reaches the later observation.
+func TestObserveBlock2RegistrationGivenUpWhileFirstResponseIsProcessed(t *testing.T) {
+	c := newObservationInstanceClient(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	result := c.startObservation(ctx)
+	var later *observation.Observation[*observedConn]
+	c.beforeLookup = func() {
+		cancel()
+		_, err := result()
+		require.ErrorIs(t, err, context.Canceled)
+		// The deregistration of the given up registration frees the token.
+		require.Eventually(t, func() bool { return !c.handler.Observing() }, time.Second, time.Millisecond)
+		later = c.observe(2)
+	}
+	req := c.receive(c.notification())
+	if req != nil {
+		// Complete the continuation, to see where its representation goes.
+		c.receive(blockOf(t, c.body, req.Token(), 1))
+	}
+	require.Nil(t, req, "no continuation may be started for a given up registration")
+	require.NotNil(t, later)
+	require.True(t, c.handled, "the notification must be acknowledged, not reset")
+	require.Equal(t, []observedNotification{{observe: 2, body: registered}}, c.notifications(later),
+		"a notification of the given up registration must not reach the later observation")
+	require.Equal(t, 1, c.delivered())
+	require.Zero(t, c.unmatched)
+	require.Zero(t, c.bw.sendingMessagesCache.Length())
+	require.Zero(t, c.bw.receivingMessagesCache.Length())
+}
+
 // A message that no observation takes is passed on: the checks that nothing
 // was passed on above would otherwise hold whatever is dispatched.
 func TestObserveBlock2InstanceClientPassesOnUnmatchedMessages(t *testing.T) {
