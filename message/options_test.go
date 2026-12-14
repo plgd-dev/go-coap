@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -265,6 +266,167 @@ func TestSetPath(t *testing.T) {
 	require.Equal(t, options, uoptions)
 }
 
+func TestSetPathKeepsEmptySegments(t *testing.T) {
+	const (
+		a = "a"
+		b = "b"
+	)
+	tests := []struct {
+		path     string
+		segments []string
+	}{
+		{path: "/a", segments: []string{a}},
+		{path: "/a/", segments: []string{a, ""}},
+		{path: "/a/b", segments: []string{a, b}},
+		{path: "//a/b", segments: []string{"", a, b}},
+		{path: "/a//b", segments: []string{a, "", b}},
+		{path: "/a/b/", segments: []string{a, b, ""}},
+		{path: "//", segments: []string{"", ""}},
+		{path: "///", segments: []string{"", "", ""}},
+	}
+	for _, tt := range tests {
+		for _, id := range []OptionID{URIPath, LocationPath} {
+			received := make(Options, 0, 10)
+			for _, segment := range tt.segments {
+				received = received.Add(Option{ID: id, Value: []byte(segment)})
+			}
+			var path string
+			var err error
+			if id == LocationPath {
+				path, err = received.LocationPath()
+			} else {
+				path, err = received.Path()
+			}
+			require.NoError(t, err)
+			require.Equal(t, tt.path, path)
+
+			// a buffer of exactly GetPathBufferSize bytes is enough
+			size, err := GetPathBufferSize(path)
+			require.NoError(t, err)
+			require.Equal(t, len(strings.Join(tt.segments, "")), size)
+			setPath := Options.SetPath
+			if id == LocationPath {
+				setPath = Options.SetLocationPath
+			}
+			forwarded, used, err := setPath(make(Options, 0, 10), make([]byte, size), path)
+			require.NoError(t, err)
+			require.Equal(t, size, used)
+			require.Equal(t, received, forwarded)
+			if size > 0 {
+				_, _, err = setPath(make(Options, 0, 10), make([]byte, size-1), path)
+				require.ErrorIs(t, err, ErrTooSmall)
+			}
+		}
+	}
+	for _, id := range []OptionID{URIPath, LocationPath} {
+		// A single empty option reads as "/", which encodes as no option.
+		// Both forms address the root (RFC 7252, Section 6.5, steps 6-7).
+		received := Options{{ID: id, Value: []byte{}}}
+		var path string
+		var err error
+		if id == LocationPath {
+			path, err = received.LocationPath()
+		} else {
+			path, err = received.Path()
+		}
+		require.NoError(t, err)
+		require.Equal(t, "/", path)
+		setPath := Options.SetPath
+		if id == LocationPath {
+			setPath = Options.SetLocationPath
+		}
+		forwarded, used, err := setPath(received, make([]byte, 32), path)
+		require.NoError(t, err)
+		require.Zero(t, used)
+		require.Empty(t, forwarded)
+
+		// without path options the getters return "" and ErrOptionNotFound, not "/"
+		if id == LocationPath {
+			path, err = Options{}.LocationPath()
+		} else {
+			path, err = Options{}.Path()
+		}
+		require.ErrorIs(t, err, ErrOptionNotFound)
+		require.Empty(t, path)
+	}
+	for _, path := range []string{"", "/"} {
+		options, used, err := make(Options, 0, 10).SetPath(make([]byte, 32), path)
+		require.NoError(t, err)
+		require.Zero(t, used)
+		require.Empty(t, options)
+	}
+}
+
+func TestSetPathKeepsEmptySegmentsWithDotSegments(t *testing.T) {
+	tests := []struct {
+		path     string
+		segments []string
+	}{
+		{path: "/a/./b/", segments: []string{"a", "b", ""}},
+		{path: "/a/.//b", segments: []string{"a", "", "b"}},
+		{path: "/a/b/..", segments: []string{"a", ""}},
+		{path: "a//b", segments: []string{"a", "", "b"}},
+	}
+	for _, tt := range tests {
+		want := make(Options, 0, len(tt.segments))
+		for _, segment := range tt.segments {
+			want = want.Add(Option{ID: URIPath, Value: []byte(segment)})
+		}
+		// a buffer of the exact size is enough, as empty segments use no bytes
+		size, err := GetPathBufferSize(tt.path)
+		require.NoError(t, err)
+		options, used, err := make(Options, 0, 10).SetPath(make([]byte, size), tt.path)
+		require.NoError(t, err)
+		require.Equal(t, size, used)
+		require.Equal(t, want, options)
+	}
+	for _, path := range []string{"/a/..", "/a/../", "/./"} {
+		options, used, err := make(Options, 0, 10).SetPath(make([]byte, 32), path)
+		require.NoError(t, err)
+		require.Zero(t, used)
+		require.Empty(t, options)
+	}
+}
+
+func TestSetPathEmptyKeepsPath(t *testing.T) {
+	for _, id := range []OptionID{URIPath, LocationPath} {
+		options := Options{
+			{ID: id, Value: []byte("x")},
+			{ID: URIQuery, Value: []byte("a=b")},
+		}
+		want := slices.Clone(options)
+		var err error
+		var used int
+		if id == LocationPath {
+			options, used, err = options.SetLocationPath(make([]byte, 32), "")
+		} else {
+			options, used, err = options.SetPath(make([]byte, 32), "")
+		}
+		require.NoError(t, err)
+		require.Zero(t, used)
+		require.Equal(t, want, options)
+	}
+}
+
+func TestSetPathRootRemovesPath(t *testing.T) {
+	for _, id := range []OptionID{URIPath, LocationPath} {
+		options := Options{
+			{ID: id, Value: []byte("admin")},
+			{ID: URIQuery, Value: []byte("a=b")},
+		}
+		var err error
+		var used int
+		if id == LocationPath {
+			options, used, err = options.SetLocationPath(make([]byte, 32), "/")
+		} else {
+			options, used, err = options.SetPath(make([]byte, 32), "/")
+		}
+		require.NoError(t, err)
+		require.Zero(t, used)
+		require.Equal(t, Options{{ID: URIQuery, Value: []byte("a=b")}}, options)
+	}
+}
+
 func TestLocationPath(t *testing.T) {
 	options := Options{
 		{ID: LocationPath, Value: []byte("foo")},
@@ -345,10 +507,10 @@ func TestSetPathResolvesDotSegments(t *testing.T) {
 		{path: "/a/..", segments: nil},
 		{path: "..", segments: nil},
 		{path: "/a/.../b", segments: []string{"a", "...", "b"}},
-		{path: "/a/b/..", segments: []string{"a"}},
-		{path: "/a/.", segments: []string{"a"}},
-		{path: "/a//b/../c", segments: []string{"a", "c"}},
-		{path: "//a/../b", segments: []string{"b"}},
+		{path: "/a/b/..", segments: []string{"a", ""}},
+		{path: "/a/.", segments: []string{"a", ""}},
+		{path: "/a//b/../c", segments: []string{"a", "", "c"}},
+		{path: "//a/../b", segments: []string{"", "b"}},
 		{path: "./a", segments: []string{"a"}},
 		{path: "/a/..b/.c", segments: []string{"a", "..b", ".c"}},
 		// SetPath does not decode percent-encoding

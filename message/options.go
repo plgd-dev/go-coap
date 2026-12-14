@@ -58,10 +58,16 @@ func GetPathBufferSize(path string) (int, error) {
 
 func setPath(options Options, optionID OptionID, buf []byte, path string) (Options, int, error) {
 	if len(path) == 0 {
+		// "" leaves the path options unchanged, so callers such as
+		// pool.Message.SetupGet keep a path passed in the options.
 		return options, 0, nil
 	}
 	if path[0] == '/' {
 		path = path[1:]
+	}
+	if len(path) == 0 {
+		// "/" is the root path: it is encoded without any path option (RFC 7252, Section 6.4, step 8).
+		return options.Remove(optionID), 0, nil
 	}
 	requiredSize, err := GetPathBufferSize(path)
 	if err != nil {
@@ -72,30 +78,30 @@ func setPath(options Options, optionID OptionID, buf []byte, path string) (Optio
 	}
 	o := options.Remove(optionID)
 	encoded := 0
-	for start := 0; start < len(path); {
-		subPath := path[start:]
-		end := strings.Index(subPath, "/")
-		if end == 0 {
-			start++
-			continue
-		}
-		if end < 0 {
-			end = len(subPath)
-		}
+	// Keep every segment, including empty segments, so SetPath re-encodes
+	// the path returned by Path to the same options. The one exception is a
+	// single empty option: Path returns "/", which SetPath encodes as no
+	// option. Both forms address the root (RFC 7252, Section 6.5, steps 6-7).
+	for _, segment := range strings.Split(path, "/") {
 		data := buf[encoded:]
 		var enc int
 		var err error
-		o, enc, err = o.AddString(data, optionID, subPath[:end])
+		o, enc, err = o.AddString(data, optionID, segment)
 		if err != nil {
 			return o, -1, err
 		}
 		encoded += enc
-		start += end + 1
 	}
 	return o, encoded, nil
 }
 
 // SetPath splits path by '/' to URIPath options and copies it to buffer.
+// Empty segments are kept, so "/a/b", "/a//b", and "/a/b/" are distinct paths:
+// "/a/" encodes as the options "a" and "", and "/a//b" as "a", "", "b".
+// Normalize the path before calling SetPath if repeated or trailing slashes
+// should not be significant.
+// "/" removes all URIPath options (RFC 7252, Section 6.4, step 8), while ""
+// leaves the options unchanged.
 //
 // Returns modified options, number of used buf bytes and error if occurs.
 // On error, the original options remain unchanged.
@@ -112,6 +118,8 @@ func (options Options) SetPath(buf []byte, path string) (Options, int, error) {
 }
 
 // SetLocationPath splits path by '/' to LocationPath options and copies it to buffer.
+// Empty segments are kept, "/" removes all LocationPath options and "" leaves
+// the options unchanged, as in SetPath.
 //
 // Returns modified options, number of used buf bytes and error if occurs.
 // On error, the original options remain unchanged.
@@ -140,7 +148,7 @@ func verifyStringOptValue(id OptionID, data []byte) bool {
 // removeDotSegments resolves "." and ".." segments of an absolute path as
 // described in RFC 3986, Section 5.2.4. A relative path is resolved as if it
 // started with "/", so ".." never climbs above the root. Empty segments are
-// kept here, but setPath drops them. A path without dot segments is returned
+// kept, as setPath keeps them. A path without dot segments is returned
 // unchanged.
 func removeDotSegments(path string) string {
 	segments := strings.Split(strings.TrimPrefix(path, "/"), "/")
@@ -200,6 +208,10 @@ func (options Options) path(buf []byte, id OptionID) (int, error) {
 
 // Path returns URIPath options joined by '/'. Invalid UTF-8, slash-containing
 // segments, and dot segments return ErrInvalidEncoding.
+//
+// Path returns only the joined option values, not the path composed by
+// RFC 7252, Section 6.5: without URIPath options it returns "" and
+// ErrOptionNotFound, not "/". A single empty URIPath option returns "/".
 func (options Options) Path() (string, error) {
 	buf := make([]byte, 32)
 	m, err := options.path(buf, URIPath)
@@ -219,6 +231,9 @@ func (options Options) Path() (string, error) {
 
 // LocationPath returns Location-Path options joined by '/'. Slash-containing
 // segments and dot segments return ErrInvalidEncoding.
+//
+// As with Path, without Location-Path options it returns "" and
+// ErrOptionNotFound, not "/".
 func (options Options) LocationPath() (string, error) {
 	buf := make([]byte, 32)
 	m, err := options.path(buf, LocationPath)
