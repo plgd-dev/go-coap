@@ -10,6 +10,7 @@ import (
 
 	"github.com/plgd-dev/go-coap/v3/internal/deregistration"
 	"github.com/plgd-dev/go-coap/v3/internal/observationidentity"
+	"github.com/plgd-dev/go-coap/v3/internal/observationinstance"
 	"github.com/plgd-dev/go-coap/v3/internal/writecontext"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
@@ -1302,6 +1303,12 @@ func (cc *Conn) blockwiseHandle(w *responsewriter.ResponseWriter[*Conn], r *pool
 
 func (cc *Conn) handleResponse(w *responsewriter.ResponseWriter[*Conn], r *pool.Message, removeHandler bool) {
 	if !codes.IsResponseClassCode(r.Code()) {
+		cc.observationHandler.Handle(w, r)
+		return
+	}
+	if _, bound := observationinstance.From(r.Context()); bound {
+		// A notification that a block-wise continuation fetched answers
+		// no request with its token: only its observation takes it.
 		cc.observationHandler.Handle(w, r)
 		return
 	}

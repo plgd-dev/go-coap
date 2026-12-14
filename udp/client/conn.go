@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/plgd-dev/go-coap/v3/internal/deregistration"
+	"github.com/plgd-dev/go-coap/v3/internal/observationinstance"
 	"github.com/plgd-dev/go-coap/v3/internal/writecontext"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
@@ -2091,6 +2092,11 @@ func (cc *Conn) handleTokenlessResponse(rw *responsewriter.ResponseWriter[*Conn]
 }
 
 func (cc *Conn) handleTokenResponse(rw *responsewriter.ResponseWriter[*Conn], rm *pool.Message) bool {
+	if _, bound := observationinstance.From(rm.Context()); bound {
+		// A notification that a block-wise continuation fetched answers
+		// no request with its token: only its observation takes it.
+		return false
+	}
 	// A late notification on the token of a deregistration is not its
 	// response: it is handled as unmatched.
 	h, ok := deregistration.LoadResponseHandler(cc.deregistrations, cc.tokenHandlerContainer, rm, true)
