@@ -1817,6 +1817,25 @@ func (ci *connInit) releaseLocked(d heldDatagram) {
 	}
 }
 
+// holdLocked holds a copy of datagram, received with cm, as the read loop
+// reuses its buffer for the next one; con tells whether it is confirmable,
+// with the key conKey. Caller holds connsMutex.
+func (ci *connInit) holdLocked(cm *coapNet.ControlMessage, datagram []byte, con bool, conKey heldCONKey) {
+	var heldCM *coapNet.ControlMessage
+	if cm != nil {
+		c := *cm
+		heldCM = &c
+	}
+	if con {
+		if ci.heldCON == nil {
+			ci.heldCON = make(map[heldCONKey]struct{})
+		}
+		ci.heldCON[conKey] = struct{}{}
+	}
+	ci.pending = append(ci.pending, heldDatagram{cm: heldCM, buf: slices.Clone(datagram), con: con, conKey: conKey})
+	ci.held++
+}
+
 // dropPendingLocked drops the datagrams pending for the connection, such as
 // when it is closed. Caller holds connsMutex.
 func (ci *connInit) dropPendingLocked() {
@@ -1971,21 +1990,7 @@ func (s *Server) holdForInit(cc *client.Conn, cm *coapNet.ControlMessage, datagr
 	}
 	full := init.held >= s.heldDatagramsLimit()
 	if !full {
-		var heldCM *coapNet.ControlMessage
-		if cm != nil {
-			c := *cm
-			heldCM = &c
-		}
-		// The read loop reuses its buffer for the next datagram.
-		d := heldDatagram{cm: heldCM, buf: slices.Clone(datagram), con: con, conKey: conKey}
-		if con {
-			if init.heldCON == nil {
-				init.heldCON = make(map[heldCONKey]struct{})
-			}
-			init.heldCON[conKey] = struct{}{}
-		}
-		init.pending = append(init.pending, d)
-		init.held++
+		init.holdLocked(cm, datagram, con, conKey)
 	}
 	s.connsMutex.Unlock()
 	if full {
