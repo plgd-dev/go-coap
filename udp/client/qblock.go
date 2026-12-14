@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/plgd-dev/go-coap/v3/internal/observationinstance"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
@@ -978,6 +979,7 @@ func (cc *Conn) advanceQBlockObservation(req *pool.Message, szx blockwise.SZX, e
 			sequence.lastEvent = time.Now()
 			sequence.authenticated, sequence.hasAuthenticated = observation.AuthenticatedSequenceNumber(response.Context())
 		}
+		bindQBlockNotification(req, response)
 		generation := response.Generation()
 		// Notifications are delivered outside the reader loop, so track them
 		// like handlers; once processing has stopped the observation ends.
@@ -996,6 +998,18 @@ func (cc *Conn) advanceQBlockObservation(req *pool.Message, szx blockwise.SZX, e
 		return nil, sequence, false
 	}
 	return next, sequence, true
+}
+
+// bindQBlockNotification binds response, a notification of the observation
+// that req, as GetObservationRequest returns it, belongs to, to the
+// observation instance req is bound to (see observationinstance). The
+// observation handler then delivers it to that observation only, and only
+// while it is active, not to a later one that reuses the token after this one
+// ended.
+func bindQBlockNotification(req, response *pool.Message) {
+	if instance, bound := observationinstance.From(req.Context()); bound {
+		response.SetContext(observationinstance.With(response.Context(), instance))
+	}
 }
 
 func (cc *Conn) stopQBlockObservationOnError(token message.Token, err error) bool {

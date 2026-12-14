@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -56,15 +57,18 @@ type observedNotification struct {
 // observation handler of a connection, which tracks the observations and
 // takes the reassembled notifications.
 type observationInstanceClient struct {
-	t        *testing.T
-	token    message.Token
-	body     []byte
-	remote   net.Addr
-	conn     *observedConn
-	bw       *BlockWise[*testClient]
-	handler  *observation.Handler[*observedConn]
-	mutex    sync.Mutex
-	received map[*observation.Observation[*observedConn]][]observedNotification
+	t       *testing.T
+	token   message.Token
+	body    []byte
+	remote  net.Addr
+	conn    *observedConn
+	bw      *BlockWise[*testClient]
+	handler *observation.Handler[*observedConn]
+	mutex   sync.Mutex
+	// received holds, for each observation started, the notifications its
+	// own callback was given.
+	received map[*observation.Observation[*observedConn]]*[]observedNotification
+	started  []*[]observedNotification
 	// unmatched counts the messages the handler passed on.
 	unmatched int
 	handled   bool
@@ -83,7 +87,7 @@ func newObservationInstanceClient(t *testing.T) *observationInstanceClient {
 		token:    message.Token{0x42},
 		body:     bytes.Repeat([]byte("0123456789abcdef"), 2),
 		remote:   &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5683},
-		received: make(map[*observation.Observation[*observedConn]][]observedNotification),
+		received: make(map[*observation.Observation[*observedConn]]*[]observedNotification),
 	}
 	tc := newTestClient()
 	c.conn = &observedConn{testClient: tc, ctx: t.Context(), written: make(chan struct{}, 1)}
@@ -122,17 +126,27 @@ func (c *observationInstanceClient) startObservation(ctx context.Context) func()
 		err error
 	}
 	done := make(chan result, 1)
-	var o *observation.Observation[*observedConn]
+	// The callback records into the notifications of this observation, so
+	// that a notification is attributed to the observation whose callback
+	// was given it.
+	received := new([]observedNotification)
+	c.mutex.Lock()
+	c.started = append(c.started, received)
+	c.mutex.Unlock()
 	go func() {
-		var err error
-		o, err = c.handler.NewObservation(req, func(n *pool.Message) {
-			c.record(n)
+		o, err := c.handler.NewObservation(req, func(n *pool.Message) {
+			c.record(received, n)
 		})
 		done <- result{o: o, err: err}
 	}()
 	<-c.conn.written
 	return func() (*observation.Observation[*observedConn], error) {
 		r := <-done
+		if r.o != nil {
+			c.mutex.Lock()
+			c.received[r.o] = received
+			c.mutex.Unlock()
+		}
 		return r.o, r.err
 	}
 }
@@ -152,23 +166,37 @@ func (c *observationInstanceClient) observe(observe uint32) *observation.Observa
 	return o
 }
 
-// record keeps n, delivered to the observation of its token.
-func (c *observationInstanceClient) record(n *pool.Message) {
-	o, ok := c.handler.GetObservationByToken(n.Token())
-	require.True(c.t, ok)
+// record keeps n, delivered to the callback of the observation whose
+// notifications received holds.
+func (c *observationInstanceClient) record(received *[]observedNotification, n *pool.Message) {
 	observe, err := n.Observe()
 	require.NoError(c.t, err)
 	body, err := n.ReadBody()
 	require.NoError(c.t, err)
 	c.mutex.Lock()
 	defer c.mutex.Unlock()
-	c.received[o] = append(c.received[o], observedNotification{observe: observe, body: string(body)})
+	*received = append(*received, observedNotification{observe: observe, body: string(body)})
 }
 
+// notifications returns the notifications delivered to the callback of o.
 func (c *observationInstanceClient) notifications(o *observation.Observation[*observedConn]) []observedNotification {
 	c.mutex.Lock()
 	defer c.mutex.Unlock()
-	return c.received[o]
+	received, ok := c.received[o]
+	require.True(c.t, ok, "the observation was not started by the client")
+	return slices.Clone(*received)
+}
+
+// delivered reports how many notifications were delivered to the callbacks
+// of all the observations started.
+func (c *observationInstanceClient) delivered() int {
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
+	n := 0
+	for _, received := range c.started {
+		n += len(*received)
+	}
+	return n
 }
 
 // receive hands resp to the client and returns the request it sends in reply,
@@ -296,7 +324,7 @@ func TestObserveBlock2NotificationDuringDeregistrationStartsNoContinuation(t *te
 		// A Block2 response that answers no request is reported unpaired.
 		c.bw.errors = func(error) {}
 		require.Nil(t, c.receive(c.notification()), "no continuation may be started")
-		require.Empty(t, c.received)
+		require.Zero(t, c.delivered())
 		require.Zero(t, c.bw.sendingMessagesCache.Length())
 		require.Zero(t, c.bw.receivingMessagesCache.Length())
 	})
@@ -319,7 +347,7 @@ func TestObserveBlock2NotificationDuringDeregistrationStartsNoContinuation(t *te
 				require.Nil(t, c.receive(tc.reply(c, req.Token())))
 				require.True(t, c.handled, "a confirmable reply must be acknowledged, not reset")
 			}
-			require.Empty(t, c.received)
+			require.Zero(t, c.delivered())
 			require.Zero(t, c.unmatched, "a reply to the continuation must not be passed on")
 			require.Zero(t, c.bw.sendingMessagesCache.Length())
 			require.Zero(t, c.bw.receivingMessagesCache.Length())

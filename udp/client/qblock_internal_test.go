@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1155,6 +1156,80 @@ func TestQBlockObservationHijackedNotificationIsNotReleased(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "notification", string(body))
 	cc.ReleaseMessage(owned)
+}
+
+// A notification that the Q-Block2 observation loop dispatches is bound to the
+// observation the loop serves: once that observation has ended and a later one
+// reuses the token, the notification is dropped, not delivered to the later
+// one.
+func TestQBlockObservationNotificationNotDeliveredToLaterObservation(t *testing.T) {
+	cc, session := newTestConnWithSession(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	token := message.Token("q-reuse")
+	response := func(observe uint32, body string) *pool.Message {
+		r := cc.AcquireMessage(ctx)
+		r.SetCode(codes.Content)
+		r.SetToken(token)
+		r.SetObserve(observe)
+		r.SetBody(bytes.NewReader([]byte(body)))
+		return r
+	}
+	// observe registers an observation with token, and returns the bodies
+	// delivered to it; the server accepts it with Observe value observe.
+	var mutex sync.Mutex
+	bodies := func(delivered *[]string) []string {
+		mutex.Lock()
+		defer mutex.Unlock()
+		return slices.Clone(*delivered)
+	}
+	observe := func(observe uint32) *[]string {
+		var delivered []string
+		req, err := cc.NewObserveRequest(ctx, "/q")
+		require.NoError(t, err)
+		defer cc.ReleaseMessage(req)
+		req.SetType(message.NonConfirmable)
+		req.SetToken(token)
+		written := session.writtenCount()
+		registered := make(chan error, 1)
+		go func() {
+			_, observeErr := cc.DoObserve(req, func(n *pool.Message) {
+				body, readErr := n.ReadBody()
+				if readErr != nil {
+					body = []byte(readErr.Error())
+				}
+				mutex.Lock()
+				defer mutex.Unlock()
+				delivered = append(delivered, string(body))
+			})
+			registered <- observeErr
+		}()
+		require.Eventually(t, func() bool { return session.writtenCount() > written }, 5*time.Second, time.Millisecond)
+		accepted := response(observe, "registered")
+		require.True(t, cc.observationHandler.HandleNotification(accepted))
+		cc.ReleaseMessage(accepted)
+		require.NoError(t, <-registered)
+		return &delivered
+	}
+
+	first := observe(1)
+	// The loop holds the request of the observation it serves.
+	req, ok := cc.observationHandler.GetObservationRequest(token)
+	require.True(t, ok)
+	defer cc.ReleaseMessage(req)
+	exchange, err := cc.OpenQBlockExchange(ctx, token)
+	require.NoError(t, err)
+	exchange.Close()
+
+	// The observation ends, and a later one reuses the token, before the loop
+	// dispatches a completed notification.
+	require.True(t, cc.observationHandler.ForgetObservation(token))
+	later := observe(2)
+	cc.advanceQBlockObservation(req, blockwise.SZX1024, exchange, response(3, "of the ended observation"), qBlockNotificationSequence{})
+
+	require.Equal(t, []string{"registered"}, bodies(first))
+	require.Equal(t, []string{"registered"}, bodies(later),
+		"a notification of the ended observation must not reach the later one")
 }
 
 func TestHandleResponseDoesNotMatchRequestCodeToPendingToken(t *testing.T) {
