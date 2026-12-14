@@ -896,7 +896,7 @@ func (cc *Conn) prepareQBlockNotification(req, msg *pool.Message) (blockwise.QBl
 		cc.errors(err)
 		return nil, nil
 	}
-	if _, active := cc.observationHandler.GetObservationByToken(req.Token()); !active {
+	if cc.qBlockObservationEnded(req) {
 		exchange.Close()
 		cc.ReleaseMessage(req)
 		return nil, nil
@@ -986,8 +986,14 @@ func (cc *Conn) advanceQBlockObservation(req *pool.Message, szx blockwise.SZX, e
 		// After the stop a notification still runs while another handler runs
 		// (see client.ReceivedMessageReader.RunHandler), so only a long-running
 		// handler, not the stream of notifications, can hold up shutdown.
+		// A notification bound to an ended observation is taken and dropped,
+		// so the result of HandleNotification does not tell that the loop's
+		// observation ended: check it, or the loop would take the
+		// notifications of a later observation that reuses the token.
 		var active bool
-		cc.runReceivedMessageHandler(func() { active = cc.observationHandler.HandleNotification(response) })
+		cc.runReceivedMessageHandler(func() {
+			active = cc.observationHandler.HandleNotification(response) && !cc.qBlockObservationEnded(req)
+		})
 		cc.messagePool.ReleaseMessageIfNotHijacked(response, generation)
 		if !active {
 			return nil, sequence, false
@@ -998,6 +1004,17 @@ func (cc *Conn) advanceQBlockObservation(req *pool.Message, szx blockwise.SZX, e
 		return nil, sequence, false
 	}
 	return next, sequence, true
+}
+
+// qBlockObservationEnded reports whether the observation that req, as
+// GetObservationRequest returns it, belongs to has ended: the observation
+// instance req is bound to, not whichever observation now has its token.
+func (cc *Conn) qBlockObservationEnded(req *pool.Message) bool {
+	if instance, bound := observationinstance.From(req.Context()); bound {
+		return observationinstance.Ended(instance)
+	}
+	_, active := cc.observationHandler.GetObservationByToken(req.Token())
+	return !active
 }
 
 // bindQBlockNotification binds response, a notification of the observation

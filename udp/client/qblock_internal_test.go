@@ -1217,15 +1217,29 @@ func TestQBlockObservationNotificationNotDeliveredToLaterObservation(t *testing.
 	req, ok := cc.observationHandler.GetObservationRequest(token)
 	require.True(t, ok)
 	defer cc.ReleaseMessage(req)
-	exchange, err := cc.OpenQBlockExchange(ctx, token)
-	require.NoError(t, err)
-	exchange.Close()
 
 	// The observation ends, and a later one reuses the token, before the loop
-	// dispatches a completed notification.
+	// opens its exchange and dispatches a completed notification. The loop
+	// then stops: it would otherwise take the notifications of the later
+	// observation, and drop them as notifications of the one it serves.
 	require.True(t, cc.observationHandler.ForgetObservation(token))
 	later := observe(2)
-	cc.advanceQBlockObservation(req, blockwise.SZX1024, exchange, response(3, "of the ended observation"), qBlockNotificationSequence{})
+	exchange, err := cc.OpenQBlockExchange(ctx, token)
+	require.NoError(t, err)
+	defer exchange.Close()
+	keepRunning := make(chan bool, 1)
+	go func() {
+		_, _, running := cc.advanceQBlockObservation(req, blockwise.SZX1024, exchange, response(3, "of the ended observation"), qBlockNotificationSequence{})
+		keepRunning <- running
+	}()
+	select {
+	case running := <-keepRunning:
+		require.False(t, running, "the loop of an ended observation must stop")
+	case <-time.After(time.Second):
+		exchange.Close()
+		<-keepRunning
+		require.Fail(t, "the loop of an ended observation must stop, not wait for the next notification")
+	}
 
 	require.Equal(t, []string{"registered"}, bodies(first))
 	require.Equal(t, []string{"registered"}, bodies(later),
