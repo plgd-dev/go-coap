@@ -310,6 +310,51 @@ func TestObserveBlock2RestartedContinuationAnsweredInOneBlock(t *testing.T) {
 	require.Zero(t, c.bw.sendingMessagesCache.Length(), "the continuation ends with its reply")
 }
 
+// A restarted continuation that the server answers in one block is delivered
+// as the notification and ends, also while the transfer it restarted is still
+// there: the block completes the representation, it is not a block of that
+// transfer.
+func TestObserveBlock2ContinuationAnsweredInOneBlockDuringTransfer(t *testing.T) {
+	token := message.Token{0x42}
+	c := newObserveBlock2Client(t, codes.GET, token, bytes.Repeat([]byte("0123456789abcdef"), 2))
+	req := c.receive(c.block(token, 0, 7))
+	require.NotNil(t, req)
+	continuation := req.Token()
+	short := []byte("short")
+	require.Nil(t, c.receive(blockOf(t, short, continuation, 0)))
+	require.Len(t, c.delivered, 1)
+	c.requireDelivered(0, 7, short)
+	require.Zero(t, c.bw.sendingMessagesCache.Length(), "the continuation ends with its reply")
+	require.Zero(t, c.bw.receivingMessagesCache.Length(), "the restarted transfer ends with the continuation")
+}
+
+// A notification in one block is complete: it is delivered also while a
+// transfer that a response without Observe started is under the observation
+// token, and that transfer goes on.
+func TestObserveBlock2SingleBlockNotificationDuringTransferWithoutObserve(t *testing.T) {
+	token := message.Token{0x42}
+	c := newObserveBlock2Client(t, codes.GET, token, bytes.Repeat([]byte("0123456789abcdef"), 2))
+	first := c.block(token, 0, 0)
+	first.Remove(message.Observe)
+	req := c.receive(first)
+	require.NotNil(t, req)
+	require.Equal(t, int64(1), requestedBlock(t, req))
+
+	short := []byte("short")
+	notification := blockOf(t, short, token, 0)
+	notification.SetObserve(7)
+	require.Nil(t, c.receive(notification), "a complete notification needs no further block")
+	require.Len(t, c.delivered, 1)
+	c.requireDelivered(0, 7, short)
+
+	require.Nil(t, c.receive(c.blockWithoutObserve(token, 1)))
+	require.Len(t, c.delivered, 2)
+	require.False(t, c.delivered[1].HasOption(message.Observe))
+	body, err := c.delivered[1].ReadBody()
+	require.NoError(t, err)
+	require.Equal(t, c.body, body)
+}
+
 // A notification in one block has no rest to fetch: it gets no continuation.
 func TestObserveBlock2SingleBlockNotificationHasNoContinuation(t *testing.T) {
 	token := message.Token{0x42}

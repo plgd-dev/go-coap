@@ -5689,6 +5689,9 @@ func (b *BlockWise[C]) processReceivedBlock(w *responsewriter.ResponseWriter[C],
 	if drop {
 		return matchedRequest, nil
 	}
+	if completesInOneBlock(notification, block) {
+		return matchedRequest, b.handleSingleBlockRepresentation(w, r, next, block, sentRequest)
+	}
 	// A notification in one block has no rest to fetch, so it needs no
 	// continuation.
 	startsTransfer := notification && block.more
@@ -5700,6 +5703,32 @@ func (b *BlockWise[C]) processReceivedBlock(w *responsewriter.ResponseWriter[C],
 	}
 
 	return matchedRequest, b.processReceivedBlockRetryingEndedTransfer(w, r, next, block, sentRequest, validUntil, startsTransfer)
+}
+
+// completesInOneBlock reports whether block, block 0 of a Block2 response
+// with no more blocks, is a whole representation: a notification (RFC 7959
+// section 2.6), or the reply to the continuation of one that the server
+// restarted, as when the representation now fits one block. It belongs to no
+// transfer found under its token, such as one that a response without Observe
+// started on the observation token, or the one the continuation restarted.
+func completesInOneBlock(notification bool, block receivedBlock) bool {
+	return block.blockType == message.Block2 && block.num == 0 && !block.more &&
+		(notification || block.continuation != nil)
+}
+
+// handleSingleBlockRepresentation handles r, see completesInOneBlock, as it
+// is handled when no transfer is under its token, after the same payload
+// checks. A reply to a continuation ends it and the transfer it restarted;
+// another transfer under the token goes on.
+func (b *BlockWise[C]) handleSingleBlockRepresentation(
+	w *responsewriter.ResponseWriter[C], r *pool.Message, next func(w *responsewriter.ResponseWriter[C], r *pool.Message),
+	block receivedBlock, sentRequest *pool.Message,
+) error {
+	if err := b.validateReceivedBlockBeforeProcessing(r, nil, block); err != nil {
+		return err
+	}
+	_, err := b.handleUncachedReceivedBlock(w, r, next, block, sentRequest)
+	return err
 }
 
 // startNotificationContinuation stores the continuation that fetches the rest
@@ -6041,7 +6070,7 @@ func (b *BlockWise[C]) handleUncachedReceivedBlock(
 
 // endContinuationWithBlock ends the continuation that r answers in one block,
 // as when the continuation was restarted and the representation now fits one,
-// and makes r its notification. It reports false, for r to be dropped, when
+// and the transfer it restarted, and makes r its notification. It reports false, for r to be dropped, when
 // another reply ended the continuation: only the first is delivered.
 func (b *BlockWise[C]) endContinuationWithBlock(r *pool.Message, block receivedBlock) bool {
 	key := receivedMessageSendingKey(block.exchangeKey, block.sendingKey)
@@ -6053,6 +6082,7 @@ func (b *BlockWise[C]) endContinuationWithBlock(r *pool.Message, block receivedB
 	}
 	deliverAsNotification(r, block)
 	b.deleteSendingMessage(key)
+	b.deleteReceivedMessage(block.exchangeKey)
 	return true
 }
 
