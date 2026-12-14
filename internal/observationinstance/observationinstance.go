@@ -41,16 +41,32 @@ func Ended(instance any) bool {
 	return ok && canceler.Canceled()
 }
 
+// Do is the wait of a Do for the response to its request, as a block-wise
+// continuation that fetches the rest of that response knows it. Returned
+// reports whether the Do has returned; once it reports true it does so for
+// good.
+type Do interface {
+	Returned() bool
+}
+
+// doBinding is the value of noObservationKey: the Do whose request a marked
+// response answers.
+type doBinding struct {
+	do Do
+}
+
 // WithoutObservation returns ctx marked as that of a response to a request of
-// a Do, such as a deregistration, that a block-wise continuation fetched: it
-// answers that request only. A handler delivers it to the Do that waits for
+// do, a Do such as a deregistration, that a block-wise continuation fetched:
+// it answers that request only. A handler delivers it to the Do that waits for
 // it, and never to an observation, also not to a later one that reuses the
-// token after the Do returned.
-func WithoutObservation(ctx context.Context) context.Context {
+// token after the Do returned. The response is bound to do, not only to its
+// token: once do returned, it is not delivered by its token either (see
+// ReturnedDo), so a later Do that reuses the token does not take it.
+func WithoutObservation(ctx context.Context, do Do) context.Context {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	return context.WithValue(ctx, noObservationKey{}, true)
+	return context.WithValue(ctx, noObservationKey{}, doBinding{do: do})
 }
 
 // ForNoObservation reports whether ctx is marked by WithoutObservation.
@@ -58,6 +74,21 @@ func ForNoObservation(ctx context.Context) bool {
 	if ctx == nil {
 		return false
 	}
-	marked, _ := ctx.Value(noObservationKey{}).(bool)
+	_, marked := ctx.Value(noObservationKey{}).(doBinding)
 	return marked
+}
+
+// ReturnedDo reports whether ctx is marked by WithoutObservation for a Do that
+// has returned. Such a response answers no request in flight: a handler that
+// takes a response by its token checks it in the same step in which it takes
+// the handler, under the lock that the Do holds to remove its own handler and
+// a later Do holds to register one with the same token. A Do returns only
+// after it removed its handler, so a check that finds it not returned takes,
+// if any, the handler of that Do, never one of a later Do.
+func ReturnedDo(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	binding, _ := ctx.Value(noObservationKey{}).(doBinding)
+	return binding.do != nil && binding.do.Returned()
 }

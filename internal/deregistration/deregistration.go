@@ -16,6 +16,7 @@
 package deregistration
 
 import (
+	"github.com/plgd-dev/go-coap/v3/internal/observationinstance"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
 	coapSync "github.com/plgd-dev/go-coap/v3/pkg/sync"
@@ -85,9 +86,12 @@ func (t *Tracker) IsLateNotification(response *pool.Message) bool {
 
 // LoadResponseHandler returns the handler registered in handlers, keyed by
 // token bytes, for the token of response, and removes it when remove is set,
-// unless response is a late notification. The check and the lookup are one
-// operation under the lock of handlers, so a handler registered after Start
-// is never taken by a late notification checked before Start.
+// unless response is a late notification or answers a request of a Do that
+// returned (see observationinstance.ReturnedDo). The checks and the lookup are
+// one operation under the lock of handlers, so a handler registered after
+// Start is never taken by a late notification checked before Start, and the
+// handler of a later Do that reuses the token, registered once the earlier Do
+// returned, is never taken by the rest of the response to the earlier Do.
 func LoadResponseHandler[V any](t *Tracker, handlers *coapSync.Map[string, V], response *pool.Message, remove bool) (V, bool) {
 	var handler V
 	var found bool
@@ -95,7 +99,7 @@ func LoadResponseHandler[V any](t *Tracker, handlers *coapSync.Map[string, V], r
 		if !loaded {
 			return value, true
 		}
-		if t.IsLateNotification(response) {
+		if t.IsLateNotification(response) || observationinstance.ReturnedDo(response.Context()) {
 			return value, false
 		}
 		handler, found = value, true

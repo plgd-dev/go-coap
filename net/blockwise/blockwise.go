@@ -1227,6 +1227,11 @@ func (b *BlockWise[C]) Do(r *pool.Message, maxSzx SZX, maxMessageSize uint32, re
 		return nil, errors.New("invalid token")
 	}
 	defer func() {
+		// The wait is done before the token is free for another Do: the rest
+		// of the response that a continuation fetches is bound to it, and is
+		// not delivered to a Do that reuses the token (see
+		// observationinstance.ReturnedDo).
+		failure.finish()
 		sending.mutex.Lock()
 		defer sending.mutex.Unlock()
 		b.deleteSendingMessage(exchangeKey)
@@ -1293,6 +1298,13 @@ func (f *responseFailure) fail(err error) {
 // finish makes f done.
 func (f *responseFailure) finish() {
 	f.done.Store(true)
+}
+
+// Returned reports whether the Do that waits with f has returned. It makes f
+// the observationinstance.Do that the rest of the response to the request of
+// that Do is bound to (see observeContinuation.markNotification).
+func (f *responseFailure) Returned() bool {
+	return f.done.Load()
 }
 
 // error returns the error that failed f, or nil when nothing failed it.
@@ -4746,7 +4758,7 @@ type observeContinuation struct {
 // response any longer, and a later request or observation may reuse its
 // token, so it is dropped rather than delivered by the token.
 func (c *observeContinuation) answersReturnedDo() bool {
-	return c.ofRequest != nil && c.ofRequest.done.Load()
+	return c.ofRequest != nil && c.ofRequest.Returned()
 }
 
 // markNotification gives msg, the representation fetched by the continuation,
@@ -4765,9 +4777,13 @@ func (c *observeContinuation) answersReturnedDo() bool {
 // the first block, if any: a reply to the continuation has none of its own,
 // and an observation over OSCORE orders its notifications by it. The rest of
 // the response to a request of a Do is marked as such (see
-// observationinstance.WithoutObservation): it goes to that Do only, and is
-// dropped once the Do returned, rather than delivered to an observation that
-// reuses the token since.
+// observationinstance.WithoutObservation) and bound to the wait of that Do:
+// it goes to that Do only, and is dropped once the Do returned, rather than
+// delivered to an observation or a later Do that reuses the token since. The
+// check of answersReturnedDo before msg is passed on only spares the work: the
+// Do may return right after it, so the handler that takes msg by its token
+// checks the binding again in the same step (see
+// observationinstance.ReturnedDo).
 func (c *observeContinuation) markNotification(msg *pool.Message) {
 	msg.SetToken(c.token)
 	msg.SetObserve(c.observe)
@@ -4779,7 +4795,7 @@ func (c *observeContinuation) markNotification(msg *pool.Message) {
 	case c.observation != nil:
 		msg.SetContext(observationinstance.With(msg.Context(), c.observation))
 	case c.ofRequest != nil:
-		msg.SetContext(observationinstance.WithoutObservation(msg.Context()))
+		msg.SetContext(observationinstance.WithoutObservation(msg.Context(), c.ofRequest))
 	}
 }
 

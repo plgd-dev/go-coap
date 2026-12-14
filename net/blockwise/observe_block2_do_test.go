@@ -8,11 +8,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/plgd-dev/go-coap/v3/internal/deregistration"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
 	"github.com/plgd-dev/go-coap/v3/net/responsewriter"
 	"github.com/plgd-dev/go-coap/v3/pkg/cache"
+	coapSync "github.com/plgd-dev/go-coap/v3/pkg/sync"
 	"github.com/stretchr/testify/require"
 )
 
@@ -263,6 +265,76 @@ func TestObserveBlock2ContinuationOfReturnedDoIsDropped(t *testing.T) {
 			require.Empty(t, delivered, "the rest of the response of a Do that returned must not be delivered")
 			require.Zero(t, bw.sendingMessagesCache.Length(), "the continuation ends with its reply")
 			require.Zero(t, bw.receivingMessagesCache.Length(), "the transfer ends with its continuation")
+		})
+	}
+}
+
+// The rest of the response to a Do with Observe, such as a deregistration,
+// passes the check that the Do waits for it, and the Do returns before the
+// rest is dispatched by its token, and a later Do registers a handler for the
+// same token. The rest is bound to the Do whose request it answers: the
+// dispatch by the token does not take the handler of the later Do for it.
+func TestObserveBlock2ContinuationOfDoReturnedBeforeDispatch(t *testing.T) {
+	body := bytes.Repeat([]byte("0123456789abcdef"), 2)
+	for _, tc := range []struct {
+		name  string
+		reply func(continuation message.Token) *pool.Message
+	}{
+		{name: withoutBlock2, reply: func(continuation message.Token) *pool.Message {
+			return continuationReply(continuation, codes.Content, body)
+		}},
+		{name: lastBlockReply, reply: func(continuation message.Token) *pool.Message {
+			return blockOf(t, body, continuation, 1)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cc := newTestClient()
+			bw := New(cc, time.Minute, func(error) {}, nil)
+			remote := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5683}
+			token := message.Token("dispatch-later")
+			request := cc.AcquireMessage(context.Background())
+			defer cc.ReleaseMessage(request)
+			request.SetCode(codes.GET)
+			request.SetToken(token)
+			require.NoError(t, request.SetPath("/resource"))
+			request.SetObserve(1)
+
+			// The context of the rest, as the blockwise layer passes it on to
+			// be dispatched by its token.
+			var passedOn context.Context
+			receive := func(resp *pool.Message) *pool.Message {
+				w := responsewriter.New(cc.AcquireMessage(context.Background()), cc)
+				bw.HandleWithResult(w, resp, SZX16, 1152, remote,
+					func(_ *responsewriter.ResponseWriter[*testClient], r *pool.Message) {
+						passedOn = r.Context()
+					})
+				return w.Message()
+			}
+			errNoResponse := errors.New("no response")
+			_, err := bw.Do(request, SZX16, 1152, remote, func(*pool.Message) (*pool.Message, error) {
+				first := blockOf(t, body, token, 0)
+				first.SetObserve(5)
+				first.SetMatchedByMessageID(true)
+				next := receive(first)
+				defer cc.ReleaseMessage(next)
+				require.Equal(t, codes.GET, next.Code(), "the rest of the response is fetched")
+				cc.ReleaseMessage(receive(tc.reply(next.Token())))
+				require.NotNil(t, passedOn, "the rest is passed on while the Do waits for it")
+				return nil, errNoResponse
+			})
+			require.ErrorIs(t, err, errNoResponse)
+
+			// The Do returned; a later Do registers its handler for the token.
+			handlers := coapSync.NewMap[string, string]()
+			handlers.Store(string(token), "later Do")
+			rest := cc.AcquireMessage(passedOn)
+			defer cc.ReleaseMessage(rest)
+			rest.SetCode(codes.Content)
+			rest.SetToken(token)
+			_, ok := deregistration.LoadResponseHandler(deregistration.NewTracker(), handlers, rest, true)
+			require.False(t, ok, "the rest of the response to a Do that returned must not go to a later Do with its token")
+			_, ok = handlers.Load(string(token))
+			require.True(t, ok, "the later Do keeps its handler")
 		})
 	}
 }
