@@ -8,27 +8,39 @@ import (
 	"os"
 )
 
-func validateStoreDirectory(path string) error {
+func validateStoreDirectory(path string) (validatedStoreDirectory, error) {
 	info, err := os.Stat(path)
 	if err != nil {
-		return err
+		return validatedStoreDirectory{}, err
 	}
 	if !info.IsDir() {
-		return fmt.Errorf("%q is not a directory", path)
+		return validatedStoreDirectory{}, fmt.Errorf("%q is not a directory", path)
 	}
+	return validatedStoreDirectory{path: path, info: info}, nil
+}
+
+func validateStoreDirectoryParent(path string) (validatedStoreDirectory, error) {
+	return validatedStoreDirectory{path: path}, nil
+}
+
+func validateStoreDirectoryPath(path string, allowedSymlinks []string) (string, error) {
+	if len(allowedSymlinks) > 0 {
+		return "", errors.New("allowed OSCORE store symlinks are unsupported on this platform")
+	}
+	return path, nil
+}
+
+func validateOpenedStoreDirectory(storeDirectoryGuard, validatedStoreDirectory) error {
 	return nil
 }
 
-func validateStoreDirectoryPath(_ string, allowedSymlinks []string) error {
-	if len(allowedSymlinks) > 0 {
-		return errors.New("allowed OSCORE store symlinks are unsupported on this platform")
-	}
+func validateOpenedStoreDirectoryParent(storeDirectoryGuard, validatedStoreDirectory) error {
 	return nil
 }
 
 type otherStoreDirectoryGuard struct{}
 
-func newStoreDirectoryGuard(string) (storeDirectoryGuard, error) {
+func newStoreDirectoryGuard(string, validatedStoreDirectory) (storeDirectoryGuard, error) {
 	return otherStoreDirectoryGuard{}, nil
 }
 
@@ -53,4 +65,10 @@ func replaceFileAtomicallyAt(root *os.Root, _, source, destination string) error
 		return root.Rename(source, destination)
 	}
 	return replaceFileAtomically(source, destination)
+}
+
+// checkCreatedStoreDirectoryInfo has nothing to check: directories are
+// created in a rooted guard only on Unix-like systems.
+func checkCreatedStoreDirectoryInfo(string, os.FileInfo, bool) error {
+	return nil
 }
