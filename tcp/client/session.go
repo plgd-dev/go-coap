@@ -421,17 +421,21 @@ func (s *Session) handleReceivedRequest(cc *Conn, req *pool.Message, requestSize
 			return true, nil
 		}
 	}
-	drop, err := s.shouldDropRequest(cc, req, requestSize)
+	// The monitor runs before the unrecognized critical option check, so its
+	// drop or error verdict also applies to a request that would get a 4.02
+	// Bad Option. A request that fails OSCORE processing above never reaches
+	// it (see WithRequestMonitor).
+	drop, err := s.requestMonitor(cc, req)
 	if err != nil {
-		return false, err
+		return false, fmt.Errorf("request monitor: %w", err)
 	}
 	if drop {
 		return true, nil
 	}
 
-	drop, err = s.requestMonitor(cc, req)
+	drop, err = s.shouldDropRequest(cc, req, requestSize)
 	if err != nil {
-		return false, fmt.Errorf("request monitor: %w", err)
+		return false, err
 	}
 	if drop {
 		return true, nil

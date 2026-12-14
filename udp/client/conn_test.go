@@ -1273,6 +1273,153 @@ func TestConnRejectUnknownCriticalOptions(t *testing.T) {
 	}
 }
 
+// unknownCriticalOption is a critical option that no layer knows.
+const unknownCriticalOption = 99
+
+// rawRequestWithUnknownCriticalOption returns a GET of type typ, with Message
+// ID mid, token 0xab and an empty unknownCriticalOption.
+func rawRequestWithUnknownCriticalOption(typ message.Type, mid uint16) []byte {
+	return []byte{
+		0x41 | byte(typ)<<4, byte(codes.GET), byte(mid >> 8), byte(mid), 0xab,
+		0xd0, unknownCriticalOption - 13,
+	}
+}
+
+// monitorCalls records the Message IDs of the requests a request monitor
+// sees, without ever blocking the connection's read loop.
+type monitorCalls chan int32
+
+func (c monitorCalls) record(t *testing.T, req *pool.Message) {
+	select {
+	case c <- req.MessageID():
+	default:
+		t.Errorf("request monitor called more often than expected, for Message ID %d", req.MessageID())
+	}
+}
+
+// requireOnce checks that the monitor saw the request with Message ID mid and
+// no other request.
+func (c monitorCalls) requireOnce(t *testing.T, mid uint16) {
+	t.Helper()
+	select {
+	case got := <-c:
+		require.Equal(t, int32(mid), got)
+	case <-time.After(time.Second):
+		require.FailNow(t, "request monitor was not called")
+	}
+	select {
+	case got := <-c:
+		require.FailNow(t, "request monitor called again", "Message ID %d", got)
+	default:
+	}
+}
+
+// startRequestMonitorServer serves UDP with the request monitor and returns a
+// socket connected to the server and a channel closed when the server closes
+// the connection of that socket.
+func startRequestMonitorServer(t *testing.T, monitor client.RequestMonitorFunc) (net.Conn, <-chan struct{}) {
+	t.Helper()
+	l, err := coapNet.NewListenUDP("udp", "")
+	require.NoError(t, err)
+	closed := make(chan struct{})
+	var closeOnce sync.Once
+	s := udp.NewServer(
+		options.WithRequestMonitor(monitor),
+		options.WithErrors(func(err error) { t.Log(err) }),
+		options.WithOnNewConn(func(cc *client.Conn) {
+			cc.AddOnClose(func() { closeOnce.Do(func() { close(closed) }) })
+		}),
+	)
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		assert.NoError(t, s.Serve(l))
+	}()
+	t.Cleanup(func() {
+		s.Stop()
+		wg.Wait()
+		_ = l.Close()
+	})
+	conn, err := net.Dial("udp", l.LocalAddr().String())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+	return conn, closed
+}
+
+func requireNoDatagram(t *testing.T, conn net.Conn) {
+	t.Helper()
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(200*time.Millisecond)))
+	n, err := conn.Read(make([]byte, 64))
+	var netErr net.Error
+	require.ErrorAs(t, err, &netErr, "unexpected datagram of %d bytes", n)
+	require.True(t, netErr.Timeout())
+}
+
+func TestConnRequestMonitorDropsRequestWithUnknownCriticalOption(t *testing.T) {
+	calls := make(monitorCalls, 4)
+	conn, _ := startRequestMonitorServer(t, func(_ *client.Conn, req *pool.Message) (bool, error) {
+		calls.record(t, req)
+		return true, nil
+	})
+	for _, typ := range []message.Type{message.Confirmable, message.NonConfirmable} {
+		mid := uint16(0x1234) + uint16(typ)
+		_, err := conn.Write(rawRequestWithUnknownCriticalOption(typ, mid))
+		require.NoError(t, err)
+		calls.requireOnce(t, mid)
+	}
+	// The monitor dropped both requests, so not even the CON one gets 4.02.
+	requireNoDatagram(t, conn)
+}
+
+func TestConnRequestMonitorAcceptsRequestWithUnknownCriticalOption(t *testing.T) {
+	calls := make(monitorCalls, 4)
+	conn, _ := startRequestMonitorServer(t, func(_ *client.Conn, req *pool.Message) (bool, error) {
+		calls.record(t, req)
+		return false, nil
+	})
+
+	_, err := conn.Write(rawRequestWithUnknownCriticalOption(message.Confirmable, 0x2345))
+	require.NoError(t, err)
+	calls.requireOnce(t, 0x2345)
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(time.Second)))
+	buf := make([]byte, 256)
+	n, err := conn.Read(buf)
+	require.NoError(t, err)
+	resp := pool.NewMessage(context.Background())
+	_, err = resp.UnmarshalWithDecoder(coder.DefaultCoder, buf[:n])
+	require.NoError(t, err)
+	require.Equal(t, message.Acknowledgement, resp.Type())
+	require.Equal(t, codes.BadOption, resp.Code())
+	require.Equal(t, int32(0x2345), resp.MessageID())
+	require.Equal(t, message.Token{0xab}, resp.Token())
+
+	// RFC 7252 section 5.4.1: a NON request is rejected silently.
+	_, err = conn.Write(rawRequestWithUnknownCriticalOption(message.NonConfirmable, 0x2346))
+	require.NoError(t, err)
+	calls.requireOnce(t, 0x2346)
+	requireNoDatagram(t, conn)
+}
+
+func TestConnRequestMonitorErrorForRequestWithUnknownCriticalOptionClosesConnection(t *testing.T) {
+	calls := make(monitorCalls, 4)
+	errMonitor := errors.New("monitor refuses the request")
+	conn, closed := startRequestMonitorServer(t, func(_ *client.Conn, req *pool.Message) (bool, error) {
+		calls.record(t, req)
+		return false, errMonitor
+	})
+
+	_, err := conn.Write(rawRequestWithUnknownCriticalOption(message.Confirmable, 0x3456))
+	require.NoError(t, err)
+	calls.requireOnce(t, 0x3456)
+	select {
+	case <-closed:
+	case <-time.After(time.Second):
+		require.FailNow(t, "the connection was not closed")
+	}
+	requireNoDatagram(t, conn)
+}
+
 func TestConnDropNonConfirmableWithUnknownCriticalOptions(t *testing.T) {
 	l, err := coapNet.NewListenUDP("udp", "")
 	require.NoError(t, err)

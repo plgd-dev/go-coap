@@ -1055,9 +1055,28 @@ func (o WithRequestMonitorOpt[F]) UDPClientApply(cfg *udpClient.Config) {
 }
 
 // WithRequestMonitor enables request monitoring for the connection.
-// It is called for each CoAP message received from the peer before it is processed.
-// If it returns an error, the connection is closed.
-// If it returns true, the message is dropped.
+//
+// It is called for each CoAP message received from the peer before it is
+// processed, after the message has been parsed and, if it is a protected
+// request, OSCORE has unprotected it. In OSCORE proxy mode, and for a block of
+// an OSCORE Outer Block-wise transfer, the monitor sees the protected outer
+// message instead. This includes a request that is then rejected because it
+// carries an unrecognized critical option (RFC 7252, section 5.4.1): the
+// monitor runs before the 4.02 Bad Option response is produced. Earlier
+// versions rejected such a request without calling the monitor. Messages that
+// the connection disposes of earlier, such as malformed messages or protected
+// messages that OSCORE processing rejects, never reach it; see
+// udp/client.WithRequestMonitor and tcp/client.WithRequestMonitor for the full
+// list.
+//
+// If it returns an error, the connection is closed, also for a request with an
+// unrecognized critical option, which was answered with 4.02 before. If it
+// returns true, the message is dropped and no response is sent for it, not
+// even the 4.02 Bad Option that RFC 7252, section 5.4.1 requires for a Confirmable request
+// with an unrecognized critical option.
+//
+// The request is borrowed: the monitor must not modify it, and must not keep
+// it, or anything that refers to its data, after it returns.
 func WithRequestMonitor[F WithRequestMonitorFunc](requestMonitor F) WithRequestMonitorOpt[F] {
 	return WithRequestMonitorOpt[F]{
 		f: requestMonitor,

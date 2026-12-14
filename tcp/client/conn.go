@@ -173,9 +173,24 @@ func WithInactivityMonitor(inactivityMonitor InactivityMonitor) Option {
 }
 
 // WithRequestMonitor enables request monitoring for the connection.
-// It is called for each CoAP message received from the peer before it is processed.
-// If it returns an error, the connection is closed.
-// If it returns true, the message is dropped.
+//
+// It is called for each CoAP message received from the peer before it is
+// processed, once the message has been decoded and, if it is a protected
+// request, OSCORE has unprotected it, so the monitor sees the decrypted
+// request. This includes a request that is then rejected because it carries an
+// unrecognized critical option (RFC 7252, section 5.4.1): the monitor runs
+// before the 4.02 Bad Option response is produced, so its verdict applies to
+// that request too. Earlier versions rejected such a request without calling
+// the monitor. It is not called for a malformed message, which closes the
+// connection, nor for a protected request that OSCORE processing rejects.
+//
+// If it returns an error, the connection is closed; this also applies to a
+// request with an unrecognized critical option, which was answered with 4.02
+// before. If it returns true, the message is dropped and no response is sent
+// for it, not even the 4.02 Bad Option for a request with an unrecognized critical option.
+//
+// The request is borrowed: the monitor must not modify it, and must not keep
+// it, or anything that refers to its data, after it returns.
 func WithRequestMonitor(requestMonitor RequestMonitorFunc) Option {
 	return func(opts *ConnOptions) {
 		opts.RequestMonitor = requestMonitor

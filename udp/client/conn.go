@@ -695,9 +695,37 @@ func WithInactivityMonitor(inactivityMonitor InactivityMonitor) Option {
 }
 
 // WithRequestMonitor enables request monitoring for the connection.
-// It is called for each CoAP message received from the peer before it is processed.
-// If it returns an error, the connection is closed.
-// If it returns true, the message is dropped.
+//
+// It is called for each CoAP message received from the peer before it is
+// processed, once the message has been parsed and, if it is protected, OSCORE
+// has unprotected it, so the monitor sees the decrypted message. In OSCORE
+// proxy mode, and for a block of an OSCORE Outer Block-wise transfer, which is
+// unprotected only once the whole message is reassembled, the monitor sees the
+// protected outer message instead. This includes
+// a request that is then rejected because it carries an unrecognized critical
+// option (RFC 7252, section 5.4.1): the monitor runs before the 4.02 Bad Option
+// response is produced, so its verdict applies to that request too. Earlier
+// versions rejected such a request without calling the monitor.
+//
+// It is not called for a message that the connection disposes of before that
+// point: a malformed or otherwise invalid message, a request carried in an
+// Acknowledgement or Reset that is ignored, a Q-Block request sent to a
+// multicast address, a message dropped because the received message queue is
+// full, and a protected message that OSCORE processing rejects or handles
+// itself, such as a retransmission of a protected request answered from the
+// OSCORE response cache. So a retransmission of a dropped request that is not
+// protected reaches the monitor each time, while one of a protected request
+// may not.
+//
+// If it returns an error, the connection is closed; this also applies to a
+// request with an unrecognized critical option, which was answered with 4.02
+// before. If it returns true, the message is dropped and no response is sent
+// for it, not even the 4.02 Bad Option that RFC 7252, section 5.4.1 requires for a
+// Confirmable request with an unrecognized critical option.
+//
+// The request is borrowed: the monitor must not modify it, and must not keep
+// it, or anything that refers to its data, after it returns.
+//
 // It runs as an active handler (see Conn.StopReceivedMessageProcessing). A nil
 // function, the default, means no monitor.
 func WithRequestMonitor(requestMonitor RequestMonitorFunc) Option {
@@ -3392,11 +3420,15 @@ func (cc *Conn) process(cm *coapNet.ControlMessage, datagram []byte, nonBlocking
 	if cc.processIncomingOSCOREMessage(req, datagram) {
 		return nil
 	}
-	if handled, processErr := cc.processUnknownCriticalOptions(req, len(datagram)); handled {
-		return processErr
-	}
+	// The monitor runs before the unrecognized critical option check, so its
+	// drop or error verdict also applies to a request that would get a 4.02
+	// Bad Option (CON) or be dropped silently (NON). A message that ends
+	// above never reaches it (see WithRequestMonitor).
 	if accepted, err := cc.monitorRequest(req); !accepted {
 		return err
+	}
+	if handled, processErr := cc.processUnknownCriticalOptions(req, len(datagram)); handled {
+		return processErr
 	}
 	return cc.enqueueIncomingRequest(req, nonBlocking, bypass)
 }
