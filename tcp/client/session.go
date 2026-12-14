@@ -419,17 +419,19 @@ func (s *Session) handleReceivedRequest(cc *Conn, req *pool.Message, requestSize
 			return true, nil
 		}
 	}
-	drop, err := s.shouldDropRequest(cc, req, requestSize)
+	// The monitor sees every request, also one rejected below for an unknown
+	// critical option, and its verdict comes before the 4.02 response.
+	drop, err := s.requestMonitor(cc, req)
 	if err != nil {
-		return false, err
+		return false, fmt.Errorf("request monitor: %w", err)
 	}
 	if drop {
 		return true, nil
 	}
 
-	drop, err = s.requestMonitor(cc, req)
+	drop, err = s.shouldDropRequest(cc, req, requestSize)
 	if err != nil {
-		return false, fmt.Errorf("request monitor: %w", err)
+		return false, err
 	}
 	if drop {
 		return true, nil

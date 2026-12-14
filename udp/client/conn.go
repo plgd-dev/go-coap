@@ -3390,11 +3390,13 @@ func (cc *Conn) process(cm *coapNet.ControlMessage, datagram []byte, nonBlocking
 	if cc.processIncomingOSCOREMessage(req, datagram) {
 		return nil
 	}
-	if handled, processErr := cc.processUnknownCriticalOptions(req, len(datagram)); handled {
-		return processErr
-	}
+	// The monitor sees every request, also one rejected below for an unknown
+	// critical option, and its verdict comes before the 4.02 response.
 	if accepted, err := cc.monitorRequest(req); !accepted {
 		return err
+	}
+	if handled, processErr := cc.processUnknownCriticalOptions(req, len(datagram)); handled {
+		return processErr
 	}
 	return cc.enqueueIncomingRequest(req, nonBlocking, bypass)
 }

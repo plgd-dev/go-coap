@@ -44,6 +44,7 @@ func TestBadOptionReplyIsNotLargerThanRequest(t *testing.T) {
 		messagePool:    pool.New(0, 0),
 		maxMessageSize: 1 << 20,
 		errors:         func(err error) { require.NoError(t, err) },
+		requestMonitor: acceptAllRequests,
 	}
 	ctx := context.Background()
 	session.ctx.Store(&ctx)

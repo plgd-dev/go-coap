@@ -1895,9 +1895,10 @@ func newTCPBadOptionTestConn(t *testing.T, plaintextPolicy oscore.PlaintextPolic
 	})
 	reported := make(chan error, 8)
 	session := &Session{
-		connection:  coapNet.NewConn(serverConn),
-		messagePool: pool.New(0, 0),
-		errors:      func(err error) { reported <- err },
+		connection:     coapNet.NewConn(serverConn),
+		messagePool:    pool.New(0, 0),
+		errors:         func(err error) { reported <- err },
+		requestMonitor: acceptAllRequests,
 	}
 	cc := &Conn{
 		oscoreProcessor:    processor,
@@ -1905,6 +1906,12 @@ func newTCPBadOptionTestConn(t *testing.T, plaintextPolicy oscore.PlaintextPolic
 		session:            session,
 	}
 	return tcpBadOptionTestConn{client: clientContext, cc: cc, session: session, peerConn: peerConn, reported: reported}
+}
+
+// acceptAllRequests is the request monitor newSession sets by default, for a
+// Session built in a test without newSession.
+func acceptAllRequests(*Conn, *pool.Message) (bool, error) {
+	return false, nil
 }
 
 func tcpUnknownCriticalOptions(t *testing.T, observe *uint32) message.Options {
