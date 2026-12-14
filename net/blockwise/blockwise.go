@@ -5673,26 +5673,38 @@ func (b *BlockWise[C]) processReceivedBlock(w *responsewriter.ResponseWriter[C],
 	// continuation.
 	startsTransfer := notification && block.more
 	if startsTransfer {
-		observe, _ := r.Observe()
-		token, deadline, err := b.handleObserveResponse(sentRequest, observe, block.remoteAddr)
-		if errors.Is(err, ErrSendingMessagesCacheFull) {
-			// Nothing is kept for the notification. It is reported as
-			// handled, so a confirmable one is acknowledged, not reset, which
-			// would cancel the observation (RFC 7641 section 3.6): the next
-			// notification brings the representation again.
-			if b.debug != nil {
-				b.debugf("blockwise: drop notification token=%x: %v", block.token, err)
-			}
-			return matchedRequest, nil
+		started, err := b.startNotificationContinuation(r, &block, sentRequest, &validUntil)
+		if !started || err != nil {
+			return matchedRequest, err
 		}
-		if err != nil {
-			return matchedRequest, fmt.Errorf("cannot process message: %w", err)
-		}
-		block.token, validUntil = token, deadline
-		block.exchangeKey = tokenExchangeKey(token)
 	}
 
 	return matchedRequest, b.processReceivedBlockRetryingEndedTransfer(w, r, next, block, sentRequest, validUntil, startsTransfer)
+}
+
+// startNotificationContinuation stores the continuation that fetches the rest
+// of the notification whose first block is r, and moves block to its token.
+// It reports false, with no error, when the notification is dropped because
+// the continuation cannot be stored.
+func (b *BlockWise[C]) startNotificationContinuation(r *pool.Message, block *receivedBlock, sentRequest *pool.Message, validUntil *time.Time) (bool, error) {
+	observe, _ := r.Observe()
+	token, deadline, err := b.handleObserveResponse(sentRequest, observe, block.remoteAddr)
+	if errors.Is(err, ErrSendingMessagesCacheFull) {
+		// Nothing is kept for the notification. It is reported as handled,
+		// so a confirmable one is acknowledged, not reset, which would
+		// cancel the observation (RFC 7641 section 3.6): the next
+		// notification brings the representation again.
+		if b.debug != nil {
+			b.debugf("blockwise: drop notification token=%x: %v", block.token, err)
+		}
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("cannot process message: %w", err)
+	}
+	block.token, *validUntil = token, deadline
+	block.exchangeKey = tokenExchangeKey(token)
+	return true, nil
 }
 
 // endContinuation ends the continuation that r, a response that is not the
