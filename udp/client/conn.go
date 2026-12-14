@@ -257,6 +257,8 @@ type Session interface {
 	WriteMulticastMessage(req *pool.Message, address *net.UDPAddr, opts ...coapNet.MulticastOption) error
 	Run(cc *Conn) error
 	AddOnClose(f EventFunc)
+	// SetContextValue stores the value associated with key to context of connection.
+	// Setting a key again replaces its value.
 	SetContextValue(key interface{}, val interface{})
 	Done() <-chan struct{}
 }
@@ -4057,6 +4059,8 @@ func (cc *Conn) respondUnknownCriticalOptions(req *pool.Message, unknownCritical
 }
 
 // SetContextValue stores the value associated with key to context of connection.
+// Setting a key again replaces its value. Each call copies the stored values,
+// so the number of distinct keys is meant to stay small.
 func (cc *Conn) SetContextValue(key interface{}, val interface{}) {
 	cc.session.SetContextValue(key, val)
 }
