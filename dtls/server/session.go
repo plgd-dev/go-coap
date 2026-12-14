@@ -6,10 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"sync/atomic"
 	"time"
 
 	piondtls "github.com/pion/dtls/v3"
+	"github.com/plgd-dev/go-coap/v3/internal/connctx"
 	"github.com/plgd-dev/go-coap/v3/internal/onclose"
 	"github.com/plgd-dev/go-coap/v3/internal/queuefull"
 	"github.com/plgd-dev/go-coap/v3/internal/writecontext"
@@ -27,7 +27,7 @@ type EventFunc = func()
 type Session struct {
 	onClose onclose.Callbacks
 
-	ctx atomic.Pointer[context.Context]
+	ctx *connctx.Context
 
 	cancel     context.CancelFunc
 	connection *coapNet.Conn
@@ -76,6 +76,7 @@ func newSession(
 ) *Session {
 	ctx, cancel := context.WithCancel(ctx)
 	s := &Session{
+		ctx:            connctx.New(ctx),
 		cancel:         cancel,
 		connection:     connection,
 		maxMessageSize: maxMessageSize,
@@ -88,7 +89,6 @@ func newSession(
 			// Reporting is optional: drop errors until SetErrors installs a handler.
 		},
 	}
-	s.ctx.Store(&ctx)
 	return s
 }
 
@@ -118,13 +118,14 @@ func (s *Session) Close() error {
 }
 
 func (s *Session) Context() context.Context {
-	return *s.ctx.Load()
+	return s.ctx.Context()
 }
 
 // SetContextValue stores the value associated with key to context of connection.
+// Setting a key again replaces its value. Each call copies the stored values,
+// so the number of distinct keys is meant to stay small.
 func (s *Session) SetContextValue(key interface{}, val interface{}) {
-	ctx := context.WithValue(s.Context(), key, val)
-	s.ctx.Store(&ctx)
+	s.ctx.Set(key, val)
 }
 
 func (s *Session) WriteMessage(req *pool.Message) error {
@@ -133,8 +134,8 @@ func (s *Session) WriteMessage(req *pool.Message) error {
 		return &netClient.RequestNotSentError{Err: fmt.Errorf("cannot marshal: %w", err)}
 	}
 	closeCtx := req.Context()
-	if sessionCtx := s.ctx.Load(); sessionCtx != nil {
-		closeCtx = *sessionCtx
+	if sessionCtx := s.ctx.Context(); sessionCtx != nil {
+		closeCtx = sessionCtx
 	}
 	ctx, cancel := writecontext.New(req.Context(), closeCtx, s.writeTimeout)
 	defer cancel()

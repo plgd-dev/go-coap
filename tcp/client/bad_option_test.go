@@ -5,6 +5,7 @@ import (
 	"context"
 	"testing"
 
+	"github.com/plgd-dev/go-coap/v3/internal/connctx"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
@@ -46,7 +47,7 @@ func TestBadOptionReplyIsNotLargerThanRequest(t *testing.T) {
 		errors:         func(err error) { require.NoError(t, err) },
 	}
 	ctx := context.Background()
-	session.ctx.Store(&ctx)
+	session.ctx = connctx.New(ctx)
 
 	for _, optionCount := range []int{1, 10, 500} {
 		req := pool.NewMessage(context.Background())
