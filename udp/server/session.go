@@ -304,13 +304,19 @@ func resetControlMessage(cm *coapNet.ControlMessage, ifIndex int) *coapNet.Contr
 }
 
 // rejectMalformedConfirmable replies with RST to a malformed confirmable message
-// whose header could be parsed (RFC 7252 section 4.2). Unknown versions are silently ignored (section 3).
+// whose header could be parsed (RFC 7252 section 4.2), unless it may have been
+// sent to a group (section 8.1). Unknown versions are silently ignored (section 3).
 func (s *Session) rejectMalformedConfirmable(cc *client.Conn, cm *coapNet.ControlMessage, malformedErr *client.MalformedMessageError) {
 	if malformedErr.InvalidVersion {
 		return
 	}
 	s.errors(fmt.Errorf("%v: dropping malformed packet: %w", s.raddr, malformedErr))
 	if !malformedErr.HasHeader || malformedErr.Type != message.Confirmable {
+		return
+	}
+	if mayBeGroupDestination(s.connection, cm, listenerLocalAddr(s.connection)) {
+		// As on the server (see Server.maybeRejectMalformedConfirmable), a
+		// datagram that may have been sent to a group gets no Reset.
 		return
 	}
 	rst, err := makeResetDatagram(malformedErr.MessageID)

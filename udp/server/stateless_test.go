@@ -385,12 +385,60 @@ func TestServerMalformedRequestEvictsNothing(t *testing.T) {
 	}
 }
 
+// malformedConfirmable returns a Confirmable GET with the message ID mid whose
+// only option byte carries the reserved extend marker: its header parses, its
+// options do not, so a connection reports it as malformed.
+func malformedConfirmable(mid uint16) []byte {
+	return []byte{0x40, 0x01, byte(mid >> 8), byte(mid), 0xF0}
+}
+
+// requireOnlyReset reads from peer and requires that the first datagram there
+// is the Reset of the message ID mid. A Reset sent before it, for a datagram
+// that was to get none, would arrive first, as the server writes it on the
+// loopback interface before the one expected.
+func requireOnlyReset(t *testing.T, peer *net.UDPConn, mid uint16, msgAndArgs ...interface{}) {
+	t.Helper()
+	require.NoError(t, peer.SetReadDeadline(time.Now().Add(5*time.Second)))
+	buf := make([]byte, 64)
+	n, _, err := peer.ReadFromUDP(buf)
+	require.NoError(t, err, msgAndArgs...)
+	require.Equal(t, []byte{0x70, 0x00, byte(mid >> 8), byte(mid)}, buf[:n], msgAndArgs...)
+}
+
+// joinAnyGroup makes l join a multicast group on an interface that can, or
+// skips the test.
+func joinAnyGroup(t *testing.T, l *coapNet.UDPConn) {
+	t.Helper()
+	ifaces, err := net.Interfaces()
+	require.NoError(t, err)
+	for i := range ifaces {
+		if ifaces[i].Flags&net.FlagMulticast != 0 && l.JoinGroup(&ifaces[i], &net.UDPAddr{IP: net.IPv4(224, 0, 1, 187)}) == nil {
+			require.True(t, l.HasJoinedGroups())
+			return
+		}
+	}
+	t.Skip("cannot join a multicast group")
+}
+
+// groupDestinations are control messages of datagrams sent to a group: a
+// multicast address, IPv4 or IPv6, or a broadcast address, which the server
+// marks as Group when it is the broadcast address of a local network.
+var groupDestinations = []*coapNet.ControlMessage{
+	{Dst: net.IPv4(224, 0, 1, 187)},
+	{Dst: net.ParseIP("ff02::fd")},
+	{Dst: net.ParseIP("ff05::fd")},
+	{Dst: net.IPv4bcast},
+	{Dst: net.IPv4(169, 254, 255, 255)},
+	{Dst: net.IPv4(127, 0, 0, 1), Group: true},
+}
+
 // A malformed Confirmable datagram that may have been sent to a group gets no
 // Reset either, whether or not it created a connection for its peer: messages
 // to a group are Non-confirmable (RFC 7252 section 8.1), and a Reset from
 // every member of the group would multiply the traffic sent to a possibly
 // forged source. One sent to the server's own address is rejected with a
-// Reset (section 4.2).
+// Reset (section 4.2), as is one without a destination on a listener that has
+// joined no group (as on Windows, which gives no control messages).
 func TestServerSendsNoResetForMalformedGroupConfirmable(t *testing.T) {
 	listener, _ := newEvictionListener(t)
 	s := New()
@@ -399,20 +447,8 @@ func TestServerSendsNoResetForMalformedGroupConfirmable(t *testing.T) {
 	require.NoError(t, err)
 	defer peer.Close()
 	raddr := peer.LocalAddr().(*net.UDPAddr)
-	reply := func() []byte {
-		require.NoError(t, peer.SetReadDeadline(time.Now().Add(200*time.Millisecond)))
-		buf := make([]byte, 64)
-		n, _, readErr := peer.ReadFromUDP(buf)
-		if readErr != nil {
-			return nil
-		}
-		return buf[:n]
-	}
-	// A Confirmable GET with message ID 0x1111 whose only option byte carries
-	// the reserved extend marker: its header parses, its options do not, so
-	// the connection it creates reports it as malformed.
-	malformed := []byte{0x40, 0x01, 0x11, 0x11, 0xF0}
-	deliver := func(cm *coapNet.ControlMessage) {
+	deliver := func(cm *coapNet.ControlMessage, mid uint16) {
+		malformed := malformedConfirmable(mid)
 		laddr, errAddr := s.resolvePacketLocalAddr(listener, cm)
 		require.NoError(t, errAddr)
 		create, ignore := s.datagramAdmission(malformed)
@@ -421,18 +457,85 @@ func TestServerSendsNoResetForMalformedGroupConfirmable(t *testing.T) {
 		cc, _, errConn := s.getConnOn(listener, raddr, laddr, cm.GetIfIndex(), testLookup, true)
 		require.NoError(t, errConn)
 		errProcess := cc.ProcessNonBlocking(cm, malformed)
-		require.Error(t, errProcess)
+		require.True(t, isMalformedMessageError(errProcess), "%v", errProcess)
 		s.handlePacketError(listener, cc, false, cm, errProcess)
 	}
-
-	for _, cm := range []*coapNet.ControlMessage{
-		{Dst: net.IPv4(224, 0, 1, 187)},
-		{Dst: net.IPv4bcast},
-		{Dst: net.IPv4(127, 0, 0, 1), Group: true},
-	} {
-		deliver(cm)
-		require.Nil(t, reply(), "a Reset was sent for the destination %v", cm.Dst)
+	unicast := func() *coapNet.ControlMessage {
+		return &coapNet.ControlMessage{Dst: net.IPv4(127, 0, 0, 1)}
 	}
-	deliver(&coapNet.ControlMessage{Dst: net.IPv4(127, 0, 0, 1)})
-	require.Equal(t, []byte{0x70, 0x00, 0x11, 0x11}, reply())
+
+	mid := uint16(0x1100)
+	for _, cm := range groupDestinations {
+		mid++
+		deliver(cm, mid)
+		// A Reset for the datagram sent to the group would be read first.
+		mid++
+		deliver(unicast(), mid)
+		requireOnlyReset(t, peer, mid, "a Reset was sent for the destination %v", cm.Dst)
+	}
+	// Without a destination, a listener that has joined no group answers.
+	for _, cm := range []*coapNet.ControlMessage{nil, {IfIndex: 1}} {
+		mid++
+		deliver(cm, mid)
+		requireOnlyReset(t, peer, mid, "no Reset without a destination (%v)", cm)
+	}
+	// One that has joined a group may have received group traffic.
+	joinAnyGroup(t, listener)
+	for _, cm := range []*coapNet.ControlMessage{nil, {IfIndex: 1}} {
+		mid++
+		deliver(cm, mid)
+		mid++
+		deliver(unicast(), mid)
+		requireOnlyReset(t, peer, mid, "a Reset was sent by a listener that joined a group (%v)", cm)
+	}
+}
+
+// The session of a client (Session.Run) rejects a malformed Confirmable
+// datagram as the server does: one that may have been sent to a group gets no
+// Reset.
+func TestSessionSendsNoResetForMalformedGroupConfirmable(t *testing.T) {
+	listener, _ := newEvictionListener(t)
+	s := New()
+	t.Cleanup(s.Stop)
+	peer, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	require.NoError(t, err)
+	defer peer.Close()
+	raddr := peer.LocalAddr().(*net.UDPAddr)
+	laddr, err := s.resolvePacketLocalAddr(listener, nil)
+	require.NoError(t, err)
+	cc, _, err := s.getConnOn(listener, raddr, laddr, 0, testLookup, true)
+	require.NoError(t, err)
+	session, ok := cc.Session().(*Session)
+	require.True(t, ok)
+	reject := func(cm *coapNet.ControlMessage, mid uint16) {
+		errProcess := cc.ProcessNonBlocking(cm, malformedConfirmable(mid))
+		var malformedErr *client.MalformedMessageError
+		require.ErrorAs(t, errProcess, &malformedErr)
+		session.rejectMalformedConfirmable(cc, cm, malformedErr)
+	}
+	unicast := func() *coapNet.ControlMessage {
+		return &coapNet.ControlMessage{Dst: net.IPv4(127, 0, 0, 1)}
+	}
+
+	mid := uint16(0x2200)
+	for _, cm := range groupDestinations {
+		mid++
+		reject(cm, mid)
+		mid++
+		reject(unicast(), mid)
+		requireOnlyReset(t, peer, mid, "a Reset was sent for the destination %v", cm.Dst)
+	}
+	for _, cm := range []*coapNet.ControlMessage{nil, {IfIndex: 1}} {
+		mid++
+		reject(cm, mid)
+		requireOnlyReset(t, peer, mid, "no Reset without a destination (%v)", cm)
+	}
+	joinAnyGroup(t, listener)
+	for _, cm := range []*coapNet.ControlMessage{nil, {IfIndex: 1}} {
+		mid++
+		reject(cm, mid)
+		mid++
+		reject(unicast(), mid)
+		requireOnlyReset(t, peer, mid, "a Reset was sent by a session that joined a group (%v)", cm)
+	}
 }
