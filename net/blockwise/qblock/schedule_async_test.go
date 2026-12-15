@@ -464,7 +464,7 @@ func newNotificationTestEngine(t *testing.T, reportError func(error)) (*notifica
 	request.SetCode(codes.GET)
 	request.SetToken([]byte("observe"))
 	request.SetObserve(0)
-	require.NoError(t, engine.registerQObservation(request, nil, SZX16))
+	require.NoError(t, engine.registerQObservation(request, nil, SZX16, nil))
 	return cc, engine, request
 }
 
@@ -1111,7 +1111,7 @@ func TestQBlockConfirmableNotificationBodyFailureKeepsNewerRegistration(t *testi
 	require.NotNil(t, cc.done)
 	old := engine.qObservations[registrationKey]
 
-	require.NoError(t, engine.registerQObservation(request, nil, SZX16))
+	require.NoError(t, engine.registerQObservation(request, nil, SZX16, nil))
 	newer := engine.qObservations[registrationKey]
 	require.NotSame(t, old, newer)
 
@@ -1185,7 +1185,7 @@ func TestQBlockCancelNotificationObservationKeepsNewerRegistration(t *testing.T)
 	_, engine, request := newNotificationTestEngine(t, func(err error) { t.Error(err) })
 	registrationKey := qObservationKey(request.Token(), nil)
 	stale := &q2SendTransfer{observation: engine.qObservations[registrationKey]}
-	require.NoError(t, engine.registerQObservation(request, nil, SZX16))
+	require.NoError(t, engine.registerQObservation(request, nil, SZX16, nil))
 	newer := engine.qObservations[registrationKey]
 	require.NotSame(t, stale.observation, newer)
 

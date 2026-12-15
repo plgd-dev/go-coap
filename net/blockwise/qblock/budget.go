@@ -5,9 +5,11 @@ import (
 	"sync/atomic"
 )
 
-// Each engine shares one quota across Q1 receivers, Q2 senders, client bodies,
-// and observations. These connection-level limits are also charged to the
-// process-wide ceilings.
+// Each engine shares one quota across Q1 receivers, Q2 senders, and client
+// bodies. These connection-level limits are also charged to the process-wide
+// ceilings. Observations have budgets of their own (qEngineMaxObservations),
+// so that registrations, which may stay idle for long, cannot take the
+// transfer slots that bodies of this or other peers need.
 //
 // A retained assembly block costs its payload plus qBlockOverhead. A body has
 // at most MaxTrackedBlocks blocks, so a DefaultMaxBodySize (16 MiB) upload
@@ -32,11 +34,22 @@ const (
 // constant fails to compile if qEngineMaxQ1BodySize is not positive.
 const _ = uint64(qEngineMaxQ1BodySize - 1)
 
+// An observation slot is held by a registered Q-Block2 observation together
+// with its latest notification body, and after a terminal notification by that
+// body alone until it is retired, so retained terminal bodies count towards
+// these limits too. A registration claims its slot before its handler runs.
+// Its bytes are charged to the byte budgets.
+const (
+	qProcessMaxObservations = 8192
+	qEngineMaxObservations  = 128
+)
+
 // These process-wide ceilings also bound aggregate retention across server
 // connections, not just the per-peer limits. They do not affect legacy bodies.
 var (
-	qRetainedBytes     atomic.Int64
-	qRetainedTransfers atomic.Int64
+	qRetainedBytes        atomic.Int64
+	qRetainedTransfers    atomic.Int64
+	qRetainedObservations atomic.Int64
 )
 
 func qBlockCost(payload []byte) int64 {
@@ -80,6 +93,22 @@ func (b *Engine[C]) qReserveTransfer() bool {
 	return true
 }
 
+func (b *Engine[C]) qReserveObservation() bool {
+	if !qReserve(&b.qRetainedObservations, 1, qEngineMaxObservations) {
+		return false
+	}
+	if !qReserve(&qRetainedObservations, 1, qProcessMaxObservations) {
+		b.qRetainedObservations.Add(-1)
+		return false
+	}
+	return true
+}
+
+func (b *Engine[C]) qReleaseObservation() {
+	b.qRetainedObservations.Add(-1)
+	qRetainedObservations.Add(-1)
+}
+
 func (b *Engine[C]) qReleaseBytes(n int64) {
 	b.qRetainedBytes.Add(-n)
 	qRetainedBytes.Add(-n)
@@ -91,13 +120,19 @@ func (b *Engine[C]) qReleaseTransfer() {
 }
 
 // qReleaseResponse releases the budget of a retired Q-Block2 transfer: its
-// bytes, unless a replacement borrows them (quotaLent), and its transfer slot,
-// unless the slot belongs to its observation.
+// bytes, unless a replacement borrows them (quotaLent), and its slot: the
+// observation slot it took over from a retired observation (heldObservationSlot),
+// none while it shares the slot of its active observation (observationSlot),
+// and its transfer slot otherwise. q2SendMu must be held.
 func (b *Engine[C]) qReleaseResponse(transfer *q2SendTransfer) {
 	if !transfer.quotaLent {
 		b.qReleaseBytes(transfer.size)
 	}
-	if !transfer.observationSlot {
+	switch {
+	case transfer.heldObservationSlot:
+		b.forgetQTerminalObservationLocked(transfer)
+		b.qReleaseObservation()
+	case !transfer.observationSlot:
 		b.qReleaseTransfer()
 	}
 }
@@ -121,7 +156,7 @@ func (b *Engine[C]) CloseQBlockTransfers() {
 	b.q2Closed = true
 	clear(b.qCanceledObservations)
 	for key := range b.qObservations {
-		b.qReleaseTransfer()
+		b.qReleaseObservation()
 		delete(b.qObservations, key)
 	}
 	for key, transfer := range b.q2Senders {
@@ -131,6 +166,7 @@ func (b *Engine[C]) CloseQBlockTransfers() {
 		b.qReleaseResponse(transfer)
 		b.cc.ReleaseMessage(transfer.message)
 	}
+	clear(b.qTerminalObservations)
 	b.q2SendBytes = 0
 	b.q2SendMu.Unlock()
 }

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"time"
 
@@ -11,6 +12,10 @@ import (
 	"github.com/plgd-dev/go-coap/v3/message/pool"
 	"github.com/plgd-dev/go-coap/v3/net/blockwise/internal/blocks"
 )
+
+// errQObservationLimit reports that a registration that claimed no
+// observation slot before its handler ran exceeds the observation budgets.
+var errQObservationLimit = fmt.Errorf("%w: Q-Block observation limit reached", ErrQBlockTooLarge)
 
 type qObservation struct {
 	identity        string
@@ -118,9 +123,16 @@ func (b *Engine[C]) cancelQNotificationObservationLocked(transfer *q2SendTransfe
 // transport's own job lock, never q2SendMu, and canceling a key twice, as
 // after removeQ2SenderLocked, is harmless.
 func (b *Engine[C]) cancelQObservationLocked(observation *qObservation) {
+	b.retireQObservationLocked(observation)
+	b.qReleaseObservation()
+}
+
+// retireQObservationLocked cancels the registered observation like
+// cancelQObservationLocked, but leaves its observation slot to the caller.
+// q2SendMu must be held.
+func (b *Engine[C]) retireQObservationLocked(observation *qObservation) {
 	delete(b.qObservations, observation.registrationKey)
 	b.rememberQCancellationLocked(observation.registrationKey)
-	b.qReleaseTransfer()
 	if transfer := b.q2Senders[observation.key]; transfer != nil {
 		transfer.observationCanceled = true
 		delete(b.q2Senders, observation.key)
@@ -150,7 +162,89 @@ func (b *Engine[C]) rememberQCancellationLocked(key string) {
 	b.qCanceledObservations[key] = time.Now().Add(b.config.NonPartialTimeout())
 }
 
-func (b *Engine[C]) registerQObservation(r *pool.Message, remote net.Addr, szx SZX) error {
+// qObservationClaim is the observation slot that an Observe registration
+// holds from before its handler runs until the registration takes it over or
+// the request is done. The slot is decided before the handler runs, so that a
+// handler never adds an observer that the engine cannot register: when no
+// slot is left, the handler gets the request without the Observe option and
+// serves it as a normal request (RFC 7641 Section 4.1).
+type qObservationClaim struct {
+	held bool
+}
+
+// passTo moves the slot of claim, if any, to transfer, the retained response
+// of its registration, which then holds it (heldObservationSlot) until the
+// registration takes it over. q2SendMu must be held.
+func (claim *qObservationClaim) passTo(transfer *q2SendTransfer) {
+	if claim == nil || !claim.held {
+		return
+	}
+	claim.held = false
+	transfer.heldObservationSlot = true
+}
+
+// isQObservationRegistration reports whether r registers an observation
+// (Observe 0).
+func isQObservationRegistration(r *pool.Message) bool {
+	observe, err := r.Observe()
+	return err == nil && observe == 0
+}
+
+// releaseQObservationClaim releases the slot of claim unless a registration
+// took it over.
+func (b *Engine[C]) releaseQObservationClaim(claim *qObservationClaim) {
+	if claim.held {
+		claim.held = false
+		b.qReleaseObservation()
+	}
+}
+
+// takeOverQObservationSlotLocked ends what a registration r replaces and
+// passes its observation slot to claim: the active observation of r's token
+// (RFC 7641 Section 3.3.1), and, when terminal is set, the terminal
+// notification body of that token retained under r's key. A client that
+// refreshes its registration thus keeps its slot while the handler runs,
+// instead of losing it to other peers when the budgets are exhausted. A slot
+// that claim does not need is released. q2SendMu must be held.
+func (b *Engine[C]) takeOverQObservationSlotLocked(r *pool.Message, remote net.Addr, terminal bool, claim *qObservationClaim) {
+	if observation := b.qObservations[qObservationKey(r.Token(), remote)]; observation != nil {
+		b.retireQObservationLocked(observation)
+		b.passQObservationSlotLocked(claim)
+	}
+	if terminal {
+		b.invalidateTerminalQ2ObservationLocked(r, remote, claim)
+	}
+}
+
+// passQObservationSlotLocked gives claim a slot that its holder gives up, or
+// releases that slot when claim already holds one.
+func (b *Engine[C]) passQObservationSlotLocked(claim *qObservationClaim) {
+	if claim.held {
+		b.qReleaseObservation()
+		return
+	}
+	claim.held = true
+}
+
+// claimQObservationSlot provides the observation slot of the registration r
+// before its handler runs: the slot of what r replaces
+// (takeOverQObservationSlotLocked), or a new one. It reports false when no
+// slot is left; the request is then served without Observe.
+func (b *Engine[C]) claimQObservationSlot(r *pool.Message, remote net.Addr, claim *qObservationClaim) bool {
+	b.q2SendMu.Lock()
+	b.takeOverQObservationSlotLocked(r, remote, true, claim)
+	b.q2SendMu.Unlock()
+	if !claim.held {
+		claim.held = b.qReserveObservation()
+	}
+	return claim.held
+}
+
+// registerQObservation registers the observation of r. It takes over the slot
+// of claim, which a registration whose handler ran always holds
+// (claimQObservationSlot); without one, it reserves a slot and fails with
+// errQObservationLimit when the budgets are exhausted.
+func (b *Engine[C]) registerQObservation(r *pool.Message, remote net.Addr, szx SZX, claim *qObservationClaim) error {
 	b.q2SendMu.Lock()
 	defer b.q2SendMu.Unlock()
 	if b.q2Closed {
@@ -160,26 +254,22 @@ func (b *Engine[C]) registerQObservation(r *pool.Message, remote net.Addr, szx S
 		b.qObservations = make(map[string]*qObservation)
 	}
 	key := qObservationKey(r.Token(), remote)
-	delete(b.qCanceledObservations, key)
 	previous := b.qObservations[key]
 	if previous != nil {
 		b.dropQObservationBodyLocked(previous)
 	}
 	transferKey := q2TransferKey(r, remote)
 	// The registration response retained under the observation's key is
-	// replaced by its first notification anyway, so it adopts the
-	// observation's slot now instead of holding a second one meanwhile.
+	// replaced by its first notification anyway, so it shares the
+	// observation's slot now instead of holding a slot of its own meanwhile.
 	response := b.q2Senders[transferKey]
 	if response != nil && response.observationSlot {
 		response = nil
 	}
-	if previous == nil {
-		if len(b.qObservations) >= 128 || response == nil && !b.qReserveTransfer() {
-			return ErrQBlockTooLarge
-		}
-	} else if response != nil {
-		b.qReleaseTransfer()
+	if !b.takeQObservationSlotLocked(previous != nil, claim, response) {
+		return errQObservationLimit
 	}
+	delete(b.qCanceledObservations, key)
 	observation := &qObservation{
 		identity: qTransferKey(r, remote, nil, true), key: transferKey,
 		szx: szx, registrationKey: key, bodylessRequest: isQ2BodylessRequest(r),
@@ -197,9 +287,53 @@ func (b *Engine[C]) registerQObservation(r *pool.Message, remote net.Addr, szx S
 	return nil
 }
 
+// takeQObservationSlotLocked provides the observation slot of a registration
+// and lets response, the transfer retained under its key, if any, share it.
+// The registration may already have slots: that of the registration it
+// replaces (hasSlot), that of claim, and that of a terminal notification of
+// its token retained as response. It keeps one and releases the others; it
+// reserves one when it has none. Any other response gives up its transfer
+// slot. It reports false, and changes nothing, when it has to reserve a slot
+// and the observation budgets are exhausted. q2SendMu must be held.
+func (b *Engine[C]) takeQObservationSlotLocked(hasSlot bool, claim *qObservationClaim, response *q2SendTransfer) bool {
+	claimed := claim != nil && claim.held
+	held := response != nil && response.heldObservationSlot
+	slots := qCountTrue(hasSlot, claimed, held)
+	if slots == 0 {
+		if !b.qReserveObservation() {
+			return false
+		}
+		slots = 1
+	}
+	if claimed {
+		claim.held = false
+	}
+	switch {
+	case held:
+		b.forgetQTerminalObservationLocked(response)
+		response.heldObservationSlot = false
+	case response != nil:
+		b.qReleaseTransfer()
+	}
+	for ; slots > 1; slots-- {
+		b.qReleaseObservation()
+	}
+	return true
+}
+
+func qCountTrue(values ...bool) int {
+	n := 0
+	for _, value := range values {
+		if value {
+			n++
+		}
+	}
+	return n
+}
+
 // dropQObservationBodyLocked cancels the body transfer of an observation that
 // is registered again and releases its retained body. The observation's own
-// transfer slot passes to the new registration.
+// observation slot passes to the new registration.
 func (b *Engine[C]) dropQObservationBodyLocked(previous *qObservation) {
 	if transport, ok := any(b.cc).(Transport); ok {
 		transport.CancelQBlock("q2:" + previous.key)
@@ -384,12 +518,30 @@ func (b *Engine[C]) validateQNotificationLocked(generation *qObservation) error 
 	return nil
 }
 
-func (b *Engine[C]) finishQNotificationLocked(generation *qObservation, transfer *q2SendTransfer, observePresent bool) {
+func (b *Engine[C]) finishQNotificationLocked(key string, generation *qObservation, transfer *q2SendTransfer,
+	observePresent bool,
+) {
 	if generation == nil || observePresent {
 		return
 	}
 	// Retire the registration, but leave the terminal body available to recovery.
 	delete(b.qObservations, generation.registrationKey)
 	b.rememberQCancellationLocked(generation.registrationKey)
+	// The terminal body keeps the observation's slot until it is retired or
+	// a new registration of its token takes the slot over.
 	transfer.observationSlot = false
+	transfer.heldObservationSlot = true
+	if b.qTerminalObservations == nil {
+		b.qTerminalObservations = make(map[string]qTerminalObservation)
+	}
+	b.qTerminalObservations[generation.registrationKey] = qTerminalObservation{key: key, transfer: transfer}
+}
+
+// forgetQTerminalObservationLocked removes transfer, a retained body that
+// gives up the observation slot it held, from the terminal bodies of its
+// token. q2SendMu must be held.
+func (b *Engine[C]) forgetQTerminalObservationLocked(transfer *q2SendTransfer) {
+	if terminal, ok := b.qTerminalObservations[transfer.terminalObservationKey]; ok && terminal.transfer == transfer {
+		delete(b.qTerminalObservations, transfer.terminalObservationKey)
+	}
 }

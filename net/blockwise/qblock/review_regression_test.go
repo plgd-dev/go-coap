@@ -126,7 +126,7 @@ func TestQBlockObserveReplacementRetainsNewResponseCache(t *testing.T) {
 	observation.SetObserve(0)
 	require.NoError(t, observation.SetPath("/observe"))
 	require.NoError(t, observation.SetRequestTag([]byte(tag)))
-	require.NoError(t, engine.registerQObservation(observation, nil, SZX16))
+	require.NoError(t, engine.registerQObservation(observation, nil, SZX16, nil))
 
 	oldNotification := pool.NewMessage(context.Background())
 	oldNotification.SetCode(codes.Content)

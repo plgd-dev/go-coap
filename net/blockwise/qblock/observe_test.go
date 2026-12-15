@@ -423,7 +423,7 @@ func qTestRegisteredObservation(t *testing.T, engine *Engine[*qTestTransport]) *
 	request.SetToken([]byte(token))
 	require.NoError(t, request.SetPath("/sensor"))
 	request.SetObserve(0)
-	require.NoError(t, engine.registerQObservation(request, nil, SZX16))
+	require.NoError(t, engine.registerQObservation(request, nil, SZX16, nil))
 	generation := engine.qObservations[qObservationKey([]byte(token), nil)]
 	require.NotNil(t, generation)
 	return generation
@@ -443,6 +443,7 @@ func qTestNotification(sequence *uint32, size int) *pool.Message {
 
 func TestQBlockNotificationSlotLifecycle(t *testing.T) {
 	bytesBefore, transfersBefore := qRetainedBytes.Load(), qRetainedTransfers.Load()
+	observationsBefore := qRetainedObservations.Load()
 	transport := &qTestTransport{testClient: newTestClient(), jobs: make(map[string]qBlockTestJob)}
 	engine := New(transport, nil)
 	defer engine.CloseQBlockTransfers()
@@ -452,21 +453,24 @@ func TestQBlockNotificationSlotLifecycle(t *testing.T) {
 	handled, err := engine.WriteNotification(qTestNotification(&firstSequence, 10), nil)
 	require.NoError(t, err)
 	require.True(t, handled)
-	require.Equal(t, transfersBefore+1, qRetainedTransfers.Load(),
-		"the retained body shares the registered observation's transfer slot")
+	require.Equal(t, transfersBefore, qRetainedTransfers.Load(),
+		"an observation and its retained body take no transfer slot")
+	require.Equal(t, observationsBefore+1, qRetainedObservations.Load(),
+		"the retained body shares the registered observation's slot")
 	require.True(t, engine.q2Senders[generation.key].observationSlot)
 
 	secondSequence := uint32(2)
 	handled, err = engine.WriteNotification(qTestNotification(&secondSequence, 10), nil)
 	require.NoError(t, err)
 	require.True(t, handled)
-	require.Equal(t, transfersBefore+1, qRetainedTransfers.Load(),
-		"replacing a body must not consume another transfer slot")
+	require.Equal(t, transfersBefore, qRetainedTransfers.Load())
+	require.Equal(t, observationsBefore+1, qRetainedObservations.Load(),
+		"replacing a body must not consume another slot")
 	require.Equal(t, int64(10), engine.q2SendBytes)
 
 	engine.CheckExpirations(time.Now().Add(time.Hour))
 	require.Equal(t, bytesBefore, qRetainedBytes.Load())
-	require.Equal(t, transfersBefore+1, qRetainedTransfers.Load(),
+	require.Equal(t, observationsBefore+1, qRetainedObservations.Load(),
 		"expiring the body must not release the active observation's slot")
 	processTransfers := int64(qProcessMaxTransfers) - qRetainedTransfers.Load()
 	engineTransfers := int64(qEngineMaxTransfers) - engine.qRetainedTransfers.Load()
@@ -478,13 +482,15 @@ func TestQBlockNotificationSlotLifecycle(t *testing.T) {
 		thirdSequence := uint32(3)
 		handled, err = engine.WriteNotification(qTestNotification(&thirdSequence, 10), nil)
 		require.NoError(t, err)
-		require.True(t, handled, "a notification must reuse the observer slot after its body expires")
+		require.True(t, handled, "a notification needs no transfer slot, also after its body expires")
 	}()
-	require.Equal(t, transfersBefore+1, qRetainedTransfers.Load())
+	require.Equal(t, transfersBefore, qRetainedTransfers.Load())
+	require.Equal(t, observationsBefore+1, qRetainedObservations.Load())
 
 	engine.CancelQBlockObservation([]byte("observe"), nil)
 	require.Equal(t, bytesBefore, qRetainedBytes.Load())
 	require.Equal(t, transfersBefore, qRetainedTransfers.Load())
+	require.Equal(t, observationsBefore, qRetainedObservations.Load())
 
 	generation = qTestRegisteredObservation(t, engine)
 	handled, err = engine.WriteNotification(qTestNotification(&firstSequence, 10), nil)
@@ -494,16 +500,20 @@ func TestQBlockNotificationSlotLifecycle(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, handled)
 	require.Empty(t, engine.qObservations)
-	require.False(t, engine.q2Senders[generation.key].observationSlot,
-		"the terminal body inherits the slot after its observation ends")
-	require.Equal(t, transfersBefore+1, qRetainedTransfers.Load())
+	terminal := engine.q2Senders[generation.key]
+	require.False(t, terminal.observationSlot)
+	require.True(t, terminal.heldObservationSlot, "the terminal body inherits the slot after its observation ends")
+	require.Equal(t, transfersBefore, qRetainedTransfers.Load())
+	require.Equal(t, observationsBefore+1, qRetainedObservations.Load())
 
 	engine.CheckExpirations(time.Now().Add(time.Hour))
 	require.Equal(t, bytesBefore, qRetainedBytes.Load())
 	require.Equal(t, transfersBefore, qRetainedTransfers.Load())
+	require.Equal(t, observationsBefore, qRetainedObservations.Load())
 	engine.CloseQBlockTransfers()
 	require.Equal(t, bytesBefore, qRetainedBytes.Load())
 	require.Equal(t, transfersBefore, qRetainedTransfers.Load())
+	require.Equal(t, observationsBefore, qRetainedObservations.Load())
 }
 
 func TestQBlockNotificationReplacementSurvivesFullBudgets(t *testing.T) {
@@ -556,7 +566,8 @@ func TestQBlockNotificationReplacementSurvivesFullBudgets(t *testing.T) {
 	}()
 
 	require.Equal(t, bytesBefore+5, qRetainedBytes.Load())
-	require.Equal(t, transfersBefore+1, qRetainedTransfers.Load())
+	require.Equal(t, transfersBefore, qRetainedTransfers.Load())
+	require.Equal(t, int64(1), engine.qRetainedObservations.Load())
 	engine.CloseQBlockTransfers()
 	require.Equal(t, bytesBefore, qRetainedBytes.Load())
 	require.Equal(t, transfersBefore, qRetainedTransfers.Load())

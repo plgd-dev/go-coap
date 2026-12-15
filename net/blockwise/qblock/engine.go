@@ -56,6 +56,7 @@ type Engine[C Client] struct {
 	receivingMessagesCacheMaxEntries atomic.Int64
 	qRetainedBytes                   atomic.Int64
 	qRetainedTransfers               atomic.Int64
+	qRetainedObservations            atomic.Int64
 
 	config                Config
 	cc                    C
@@ -78,6 +79,17 @@ type Engine[C Client] struct {
 	// notification borrows while it copies its body, even after that body
 	// was retired. It has an entry only while such a copy runs.
 	q2Loans map[string]*q2SendTransfer
+	// qTerminalObservations holds, by observation key, the retained terminal
+	// notification body that keeps the observation slot of its token
+	// (heldObservationSlot), so that a new registration with that token takes
+	// the slot over whatever resource or Request-Tag it carries.
+	qTerminalObservations map[string]qTerminalObservation
+}
+
+// qTerminalObservation is a terminal notification body retained under key.
+type qTerminalObservation struct {
+	key      string
+	transfer *q2SendTransfer
 }
 
 // New creates an engine. reportError must be non-nil when using server request

@@ -35,6 +35,13 @@ type q2SendTransfer struct {
 	hasRequestMessageID    bool
 	requestMessageID       int32
 	terminalObservationKey string
+	// heldObservationSlot marks a transfer that holds an observation slot of
+	// its own instead of sharing that of its observation (observationSlot): a
+	// terminal notification that took over the slot of the observation it
+	// ended, or a registration response retained with the slot its
+	// registration claimed until the registration takes the slot over.
+	// Retiring the transfer releases that slot.
+	heldObservationSlot bool
 	// observation is the registration whose notification, with an Observe
 	// option, the transfer carries, or nil.
 	observation *qObservation
@@ -117,14 +124,35 @@ type q2ResponseLoadContext struct {
 	// recovery marks a bodyless request that asks for blocks of an earlier
 	// response (isQ2BodylessRecovery).
 	recovery bool
+	// claim holds the observation slot of a registration (Observe 0).
+	claim *qObservationClaim
 }
 
 // q2RequestOrigin describes the request whose response a transfer retains.
 type q2RequestOrigin struct {
-	messageID int32
+	// messageID is the message ID of the request, if hasMessageID.
+	messageID    int32
+	hasMessageID bool
 	// bodyless marks a body-method request without a payload
 	// (isQ2BodylessRequest).
 	bodyless bool
+	// claim holds the observation slot of a registration, which retains its
+	// response when that response has Observe (observationClaim).
+	claim *qObservationClaim
+}
+
+// observationClaim returns the claim of the registration whose response, an
+// Observe response, is retained with the claimed observation slot instead of
+// a transfer slot, or nil: the registration takes the slot over from the
+// retained response (registerQObservation), so a registration needs no free
+// transfer slot. Other responses, those of a registration served without
+// Observe included, use a transfer slot, and notifications (generation) the
+// slot of their observation.
+func (o *q2RequestOrigin) observationClaim(generation *qObservation, response *pool.Message) *qObservationClaim {
+	if generation != nil || o == nil || o.claim == nil || !o.claim.held || !response.HasOption(message.Observe) {
+		return nil
+	}
+	return o.claim
 }
 
 func q2TransferKey(r *pool.Message, remoteAddr net.Addr) string {
@@ -144,7 +172,11 @@ func (b *Engine[C]) handleQBlock2(
 	if err != nil {
 		return err
 	}
-	b.prepareQ2ObservationRequest(r, remoteAddr, num)
+	// claim holds the observation slot of a registration until it is
+	// registered (loadQ2Response).
+	var claim qObservationClaim
+	defer b.releaseQObservationClaim(&claim)
+	b.prepareQ2ObservationRequest(r, remoteAddr, num, &claim)
 	// Capture all cache and recovery identity inputs before next can transfer
 	// ownership of r or mutate its OSCORE context.
 	request := b.cloneMessage(r)
@@ -157,7 +189,7 @@ func (b *Engine[C]) handleQBlock2(
 	bodyless := isQ2BodylessRequest(request)
 	ctx := q2ResponseLoadContext{
 		remote: remoteAddr, identity: qTransferKey(request, remoteAddr, nil, true), szx: szx, num: num, more: more,
-		bodyless: bodyless, recovery: isQ2BodylessRecovery(request, more, bodyless),
+		bodyless: bodyless, recovery: isQ2BodylessRecovery(request, more, bodyless), claim: &claim,
 	}
 	key, err := b.q2ResponseKey(request, ctx)
 	if err != nil {
@@ -216,7 +248,11 @@ func (b *Engine[C]) negotiateQBlock2(r *pool.Message, maxSZX SZX) (SZX, int64, b
 	return maxSZX, num, more, true, nil
 }
 
-func (b *Engine[C]) prepareQ2ObservationRequest(r *pool.Message, remoteAddr net.Addr, num int64) {
+// prepareQ2ObservationRequest ends the observation of r's token when r
+// carries Observe. A registration (Observe 0) passes its observation slot, and
+// for NUM=0 that of a terminal notification body of the token, to claim
+// (takeOverQObservationSlotLocked).
+func (b *Engine[C]) prepareQ2ObservationRequest(r *pool.Message, remoteAddr net.Addr, num int64, claim *qObservationClaim) {
 	if !r.HasOption(message.Observe) {
 		return
 	}
@@ -224,30 +260,37 @@ func (b *Engine[C]) prepareQ2ObservationRequest(r *pool.Message, remoteAddr net.
 	if err != nil {
 		return
 	}
-	b.CancelQBlockObservation(r.Token(), remoteAddr)
-	if observe == 0 && num == 0 {
-		b.invalidateTerminalQ2Observation(r, remoteAddr)
-	}
-}
-
-func (b *Engine[C]) invalidateTerminalQ2Observation(r *pool.Message, remoteAddr net.Addr) {
-	key := q2TransferKey(r, remoteAddr)
-	registrationKey := qObservationKey(r.Token(), remoteAddr)
-	b.q2SendMu.Lock()
-	transfer := b.q2Senders[key]
-	if transfer == nil || transfer.terminalObservationKey != registrationKey {
-		b.q2SendMu.Unlock()
+	if observe != 0 {
+		b.CancelQBlockObservation(r.Token(), remoteAddr)
 		return
 	}
-	delete(b.q2Senders, key)
-	b.cancelQ2PendingSendsLocked(transfer)
-	b.q2SendBytes -= transfer.size
-	b.qReleaseResponse(transfer)
-	b.cc.ReleaseMessage(transfer.message)
-	if transport, ok := any(b.cc).(Transport); ok {
-		transport.CancelQBlock("q2:" + key)
-	}
+	b.q2SendMu.Lock()
+	b.takeOverQObservationSlotLocked(r, remoteAddr, num == 0, claim)
 	b.q2SendMu.Unlock()
+}
+
+// invalidateTerminalQ2ObservationLocked drops the terminal notification body
+// of the token of the registration r and passes its observation slot to
+// claim. The body is found by the token and remote alone, so a registration
+// for another resource, or a Q-Block1 registration with a new Request-Tag,
+// takes the slot over as well. q2SendMu must be held.
+func (b *Engine[C]) invalidateTerminalQ2ObservationLocked(r *pool.Message, remoteAddr net.Addr, claim *qObservationClaim) {
+	registrationKey := qObservationKey(r.Token(), remoteAddr)
+	terminal, ok := b.qTerminalObservations[registrationKey]
+	if !ok {
+		return
+	}
+	delete(b.qTerminalObservations, registrationKey)
+	transfer := terminal.transfer
+	if b.q2Senders[terminal.key] != transfer || !transfer.heldObservationSlot {
+		return
+	}
+	// The slot passes to claim, so retiring the transfer releases its bytes
+	// but no slot, as for a transfer that shares its observation's slot.
+	transfer.heldObservationSlot = false
+	transfer.observationSlot = true
+	b.passQObservationSlotLocked(claim)
+	b.removeQ2SenderLocked(terminal.key)
 }
 
 // isQ2BodylessRecovery reports whether r, a request that isQ2BodylessRequest
@@ -475,28 +518,64 @@ func (b *Engine[C]) loadQ2Response(w *responsewriter.ResponseWriter[C], request 
 			return nil, false, copyErr
 		}
 	}
+	registration := b.prepareQ2HandlerObservation(handlerRequest, ctx.claim)
 	next(w, handlerRequest)
 	if w.Message().Code() < codes.Created {
 		return w.Message(), false, nil
 	}
-	if w.Message().Body() == nil {
-		w.Message().SetBody(bytes.NewReader(nil))
-	}
+	prepareQ2HandlerResponse(w.Message(), registration && !ctx.claim.held)
 	response, single, err := b.singleQBlock2Response(request, w.Message(), ctx.szx)
 	if err != nil || single {
 		return response, single, err
 	}
-	if cacheErr := b.cacheQBlock2ResponseForRequest(request.Context(), ctx.key, ctx.identity,
-		w.Message(), request.Type(), request.MessageID(), ctx.bodyless); cacheErr != nil {
+	if cacheErr := b.cacheQBlock2ResponseForRequest(request.Context(), ctx.key, ctx.identity, w.Message(),
+		request.Type(), q2RequestOrigin{
+			messageID: request.MessageID(), hasMessageID: true, bodyless: ctx.bodyless, claim: ctx.claim,
+		}); cacheErr != nil {
 		return nil, false, cacheErr
 	}
-	if observe, observeErr := request.Observe(); observeErr == nil && observe == 0 && w.Message().HasOption(message.Observe) {
-		if registerErr := b.registerQObservation(request, ctx.remote, ctx.szx); registerErr != nil {
+	// A refused registration lost Observe (prepareQ2HandlerResponse); the
+	// claimed slot of any other is held by ctx.claim or, after
+	// cacheQBlock2ResponseForRequest, by the retained response.
+	if registration && w.Message().HasOption(message.Observe) {
+		if registerErr := b.registerQObservation(request, ctx.remote, ctx.szx, ctx.claim); registerErr != nil {
 			return nil, false, registerErr
 		}
 	}
 	response, err = b.buildQBlock2Response(request.Context(), ctx.key, request.Token(), ctx.szx, ctx.num)
 	return response, false, err
+}
+
+// prepareQ2HandlerResponse prepares the handler's response to be retained.
+// A registration that got no observation slot (refused) is a normal request
+// whose handler got no Observe option and added no observer, so its response
+// announces no observation either.
+func prepareQ2HandlerResponse(response *pool.Message, refused bool) {
+	if refused {
+		response.Remove(message.Observe)
+	}
+	if response.Body() == nil {
+		response.SetBody(bytes.NewReader(nil))
+	}
+}
+
+// prepareQ2HandlerObservation claims the observation slot of a registration
+// (Observe 0) before its handler runs, unless prepareQ2ObservationRequest
+// passed it one already. When no slot is left, it removes Observe from r, the
+// request the handler gets, so that the handler serves it as a normal request
+// and adds no observer (RFC 7641 Section 4.1). It reports whether r was a
+// registration.
+func (b *Engine[C]) prepareQ2HandlerObservation(r *pool.Message, claim *qObservationClaim) bool {
+	if !isQObservationRegistration(r) {
+		return false
+	}
+	if !claim.held {
+		claim.held = b.qReserveObservation()
+	}
+	if !claim.held {
+		r.Remove(message.Observe)
+	}
+	return true
 }
 
 // isQ2BodylessRequest reports whether r is a body-method request without a
@@ -973,18 +1052,23 @@ func (b *Engine[C]) cacheQBlock2Response(ctx context.Context, key, identity stri
 	return err
 }
 
+// cacheQBlock2ResponseForRequest retains the response to the request origin.
+// The response of a registration whose claim holds an observation slot takes
+// that slot from the claim once it is retained (observationClaim); on failure
+// the claim keeps it.
 func (b *Engine[C]) cacheQBlock2ResponseForRequest(ctx context.Context, key, identity string, response *pool.Message,
-	mode message.Type, requestMessageID int32, bodyless bool,
+	mode message.Type, origin q2RequestOrigin,
 ) error {
-	_, err := b.cacheQBlock2Notification(ctx, key, identity, response, mode, nil,
-		&q2RequestOrigin{messageID: requestMessageID, bodyless: bodyless})
+	_, err := b.cacheQBlock2Notification(ctx, key, identity, response, mode, nil, &origin)
 	return err
 }
 
 func (b *Engine[C]) cacheQBlock2Notification(ctx context.Context, key, identity string, response *pool.Message,
 	mode message.Type, generation *qObservation, origin *q2RequestOrigin,
 ) (*q2SendTransfer, error) {
-	stored, size, err := b.snapshotQ2NotificationBody(ctx, response, generation == nil)
+	claim := origin.observationClaim(generation, response)
+	reserveTransfer := generation == nil && claim == nil
+	stored, size, err := b.snapshotQ2NotificationBody(ctx, response, reserveTransfer)
 	if err != nil {
 		if generation != nil && errors.Is(err, ErrQBlockTooLarge) {
 			return b.cacheQBlock2NotificationWithExistingBody(ctx, key, identity, response, mode, generation,
@@ -996,7 +1080,7 @@ func (b *Engine[C]) cacheQBlock2Notification(ctx context.Context, key, identity 
 	defer func() {
 		if !retained {
 			b.qReleaseBytes(size)
-			if generation == nil {
+			if reserveTransfer {
 				b.qReleaseTransfer()
 			}
 		}
@@ -1029,7 +1113,8 @@ func (b *Engine[C]) cacheQBlock2Notification(ctx context.Context, key, identity 
 	b.q2Senders[key] = transfer
 	b.markQ2BodylessRequestLocked(key, transfer, origin, generation)
 	retained = true
-	b.finishQNotificationLocked(generation, transfer, response.HasOption(message.Observe))
+	claim.passTo(transfer)
+	b.finishQNotificationLocked(key, generation, transfer, response.HasOption(message.Observe))
 	b.q2SendMu.Unlock()
 	return transfer, nil
 }
@@ -1126,7 +1211,7 @@ func (b *Engine[C]) cacheQBlock2NotificationWithExistingBody(ctx context.Context
 	transfer := b.newQ2SendTransfer(response, stored, size, identity, mode, generation, origin)
 	b.q2Senders[key] = transfer
 	b.markQ2BodylessRequestLocked(key, transfer, origin, generation)
-	b.finishQNotificationLocked(generation, transfer, response.HasOption(message.Observe))
+	b.finishQNotificationLocked(key, generation, transfer, response.HasOption(message.Observe))
 	return transfer, nil
 }
 
@@ -1201,7 +1286,7 @@ func (b *Engine[C]) newQ2SendTransfer(response, stored *pool.Message, size int64
 		maxAge = 60
 	}
 	lifetime := min(b.config.NonPartialTimeout(), max(b.config.NonReceiveTimeout, time.Duration(maxAge)*time.Second))
-	hasRequestMessageID := origin != nil
+	hasRequestMessageID := origin != nil && origin.hasMessageID
 	var requestMID int32
 	if hasRequestMessageID {
 		requestMID = origin.messageID

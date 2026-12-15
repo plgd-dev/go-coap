@@ -28,6 +28,8 @@ type qTestTransport struct {
 
 type testClient struct {
 	p *pool.Pool
+	// acquireHook, if set, runs whenever a message is acquired.
+	acquireHook func()
 }
 
 func newTestClient() *testClient {
@@ -35,6 +37,9 @@ func newTestClient() *testClient {
 }
 
 func (c *testClient) AcquireMessage(ctx context.Context) *pool.Message {
+	if c.acquireHook != nil {
+		c.acquireHook()
+	}
 	return c.p.AcquireMessage(ctx)
 }
 
@@ -1082,7 +1087,8 @@ func (s *q2BodylessTestServer) store(req *pool.Message, fill byte) {
 	response.SetCode(codes.Changed)
 	response.SetBody(bytes.NewReader(bytes.Repeat([]byte{fill}, 32)))
 	require.NoError(s.t, s.b.cacheQBlock2ResponseForRequest(req.Context(), q2TransferKey(req, nil),
-		qTransferKey(req, nil, nil, true), response, req.Type(), req.MessageID(), isQ2BodylessRequest(req)))
+		qTransferKey(req, nil, nil, true), response, req.Type(),
+		q2RequestOrigin{messageID: req.MessageID(), hasMessageID: true, bodyless: isQ2BodylessRequest(req)}))
 	s.cc.ReleaseMessage(req)
 }
 
@@ -1283,7 +1289,8 @@ func TestQBlock2BodylessDeregistrationInvokesHandler(t *testing.T) {
 	response.SetCode(codes.Content)
 	response.SetBody(bytes.NewReader(bytes.Repeat([]byte("O"), 32)))
 	err := b.cacheQBlock2ResponseForRequest(request.Context(), q2TransferKey(request, nil),
-		qTransferKey(request, nil, nil, true), response, message.Confirmable, 1, true)
+		qTransferKey(request, nil, nil, true), response, message.Confirmable,
+		q2RequestOrigin{messageID: 1, hasMessageID: true, bodyless: true})
 	require.NoError(t, err)
 	cc.ReleaseMessage(response)
 
