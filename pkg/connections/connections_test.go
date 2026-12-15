@@ -134,3 +134,29 @@ func TestConnectionsWithSameRemoteAddressAreTrackedIndependently(t *testing.T) {
 	c.Delete(second)
 	require.Zero(t, c.length())
 }
+
+func TestDeleteKeepsConnectionReconnectedFromSameAddress(t *testing.T) {
+	c := New()
+	addr := &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5683}
+
+	closing := &testConn{remote: addr, check: func() {}}
+	c.Store(closing)
+
+	// The peer reconnects from the same address before the closing connection
+	// reaches its deferred cleanup.
+	checked := make(chan struct{}, 1)
+	reconnected := &testConn{remote: addr, check: func() { checked <- struct{}{} }}
+	c.Store(reconnected)
+	c.Delete(closing)
+
+	c.CheckExpirations(time.Now())
+	select {
+	case <-checked:
+	case <-time.After(time.Second):
+		t.Fatal("reconnected connection is no longer monitored")
+	}
+	require.EqualValues(t, 0, closing.checks.Load())
+
+	c.Delete(reconnected)
+	require.Zero(t, c.length())
+}
