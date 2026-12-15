@@ -392,28 +392,27 @@ const (
 // 7252 §3). A datagram too short for a header creates no connection; an
 // existing connection reports it as malformed.
 func (s *Server) datagramAdmission(datagram []byte) (create, ignore bool) {
-	const headerLen = 4
-	if len(datagram) < headerLen {
+	if len(datagram) < coapHeaderLen {
 		return false, false
 	}
-	if datagram[0]>>6 != coapVersion {
+	if datagram[0]>>coapVersionShift != coapVersion {
 		return false, true
 	}
 	tkl := int(datagram[0] & 0x0f)
-	if tkl > message.MaxTokenSize || len(datagram) < headerLen+tkl {
+	if tkl > message.MaxTokenSize || len(datagram) < coapHeaderLen+tkl {
 		return false, false
 	}
 	code := codes.Code(datagram[1])
-	typ := message.Type((datagram[0] >> 4) & 0x03)
+	typ := headerType(datagram)
 	if typ != message.Confirmable && typ != message.NonConfirmable {
 		return false, false
 	}
-	if code != codes.Empty && code < 32 {
+	if code != codes.Empty && code>>coapClassShift == 0 {
 		// A request: class 0 with a nonzero detail.
 		return true, false
 	}
 	if code >= minResponseCode && code <= maxResponseCode {
-		if h, ok := s.multicastHandler.Load(string(datagram[headerLen : headerLen+tkl])); ok && h.accepting() {
+		if h, ok := s.multicastHandler.Load(string(datagram[coapHeaderLen : coapHeaderLen+tkl])); ok && h.accepting() {
 			return true, false
 		}
 	}
@@ -430,8 +429,7 @@ func (s *Server) datagramAdmission(datagram []byte) (create, ignore bool) {
 // the traffic sent to a possibly forged source. laddr is the local address the
 // datagram was resolved to (resolvePacketLocalAddr).
 func (s *Server) handleWithoutConn(l *coapNet.UDPConn, raddr, laddr *net.UDPAddr, cm *coapNet.ControlMessage, datagram []byte) {
-	const headerLen = 4
-	if len(datagram) < headerLen || message.Type((datagram[0]>>4)&0x03) != message.Confirmable || mayBeGroupDestination(l, cm, laddr) {
+	if len(datagram) < coapHeaderLen || headerType(datagram) != message.Confirmable || mayBeGroupDestination(l, cm, laddr) {
 		return
 	}
 	rstCM := resetControlMessage(cm, cm.ReplyIfIndex(raddr.IP))
@@ -2086,10 +2084,10 @@ func (s *Server) processHeld(l *coapNet.UDPConn, cc *client.Conn, init *connInit
 // header of a confirmable CoAP message (RFC 7252 §3): version 1, a token
 // length of at most 8 and the whole token present.
 func confirmableMID(datagram []byte) (uint16, bool) {
-	if len(datagram) < 4 || datagram[0]>>6 != 1 || message.Type((datagram[0]>>4)&0x3) != message.Confirmable {
+	if len(datagram) < coapHeaderLen || datagram[0]>>coapVersionShift != coapVersion || headerType(datagram) != message.Confirmable {
 		return 0, false
 	}
-	if tkl := int(datagram[0] & 0xf); tkl > 8 || len(datagram) < 4+tkl {
+	if tkl := int(datagram[0] & 0xf); tkl > message.MaxTokenSize || len(datagram) < coapHeaderLen+tkl {
 		return 0, false
 	}
 	return binary.BigEndian.Uint16(datagram[2:4]), true
