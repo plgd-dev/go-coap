@@ -8,6 +8,8 @@ import (
 	"io"
 	"net"
 	"slices"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -2143,14 +2145,41 @@ func TestOSCOREUDPUnprotectedResponseWithCollidingTokenIsRejected(t *testing.T) 
 	require.NoError(t, err)
 	defer func() { require.NoError(t, peer.Close()) }()
 
-	cc, err := udp.Dial(peer.LocalAddr().String(),
-		options.WithOSCORE(newUDPOSCOREProcessor(t, "client", "server", false)))
-	require.NoError(t, err)
-	defer func() { require.NoError(t, cc.Close()) }()
-
 	requestToken := message.Token{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07}
 	forgedToken := message.Token{0x42, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0xf7}
 	require.Equal(t, testutil.TokenHash(requestToken), testutil.TokenHash(forgedToken), "the tokens must share a hash")
+
+	// The client may handle received messages in more than one goroutine, so
+	// sending the forged response first does not make it reach token matching
+	// first. The diagnostics report when the forged response was matched to a
+	// request handler or, having matched none, passed on as unmatched; the
+	// peer sends the positive control only then.
+	// Which of the two the diagnostics reported is recorded as well: the
+	// forged response must have matched no request handler, whatever order
+	// the two responses reach the request in.
+	forgedDispatched := make(chan struct{})
+	var forgedDispatchedOnce sync.Once
+	var forgedMatched atomic.Bool
+	forgedTokenField := fmt.Sprintf("token=%x", forgedToken)
+	debug := func(format string, args ...any) {
+		line := fmt.Sprintf(format, args...)
+		if !strings.Contains(line, forgedTokenField) {
+			return
+		}
+		matched := strings.Contains(line, "response matched token handler")
+		if matched || strings.Contains(line, "response observation dispatch") {
+			if matched {
+				forgedMatched.Store(true)
+			}
+			forgedDispatchedOnce.Do(func() { close(forgedDispatched) })
+		}
+	}
+
+	cc, err := udp.Dial(peer.LocalAddr().String(),
+		options.WithOSCORE(newUDPOSCOREProcessor(t, "client", "server", false)),
+		options.WithDebug(debug))
+	require.NoError(t, err)
+	defer func() { require.NoError(t, cc.Close()) }()
 
 	peerDone := make(chan error, 1)
 	require.NoError(t, peer.SetReadDeadline(time.Now().Add(5*time.Second)))
@@ -2193,10 +2222,15 @@ func TestOSCOREUDPUnprotectedResponseWithCollidingTokenIsRejected(t *testing.T) 
 			}); sendErr != nil {
 				return sendErr
 			}
+			select {
+			case <-forgedDispatched:
+			case <-time.After(5 * time.Second):
+				return errors.New("the forged response did not reach token matching")
+			}
 			// Positive control: an unprotected OSCORE processing error with
 			// the request token answers the request (RFC 8613 section 8.3),
-			// so the forged response above was skipped by token matching and
-			// not dropped for another reason.
+			// so the forged response above, which reached token matching
+			// first, was skipped by it and not dropped for another reason.
 			return send(message.Message{
 				Code:      codes.Unauthorized,
 				Type:      message.NonConfirmable,
@@ -2222,6 +2256,7 @@ func TestOSCOREUDPUnprotectedResponseWithCollidingTokenIsRejected(t *testing.T) 
 	defer cc.ReleaseMessage(response)
 	body, err := response.ReadBody()
 	require.NoError(t, err)
+	require.False(t, forgedMatched.Load(), "unprotected response with another token was matched to a protected request")
 	require.NotEqual(t, []byte("forged"), body, "unprotected response with another token answered a protected request")
 	require.Equal(t, codes.Unauthorized, response.Code())
 	require.Equal(t, requestToken, response.Token())
