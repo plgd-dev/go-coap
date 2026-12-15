@@ -848,6 +848,9 @@ func TestSessionDropsUnprotectableGroupRequest(t *testing.T) {
 	}
 
 	mid := uint16(0x5500)
+	// The connection itself refuses such a request, so the session has an
+	// error to drop.
+	require.ErrorIs(t, cc.Process(groupDestinations()[0], qBlock2Request(mid)), oscore.ErrUnsupportedOption)
 	for _, cm := range groupDestinations() {
 		mid++
 		require.NoError(t, session.processDatagram(cc, cm, qBlock2Request(mid)), "the request to %v", cm.Dst)
