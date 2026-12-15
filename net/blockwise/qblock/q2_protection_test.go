@@ -348,12 +348,13 @@ func TestLoadQ2ResponseReleasesHandlerRequestWhenBodyCopyFails(t *testing.T) {
 	defer cc.ReleaseMessage(writer.Message())
 
 	handlerCalls := 0
-	_, _, err := b.loadQ2Response(writer, request, q2ResponseLoadContext{
+	response, _, _, err := b.loadQ2Response(writer, request, q2ResponseLoadContext{
 		key: "copy-failure", identity: q2TestIdentity, szx: SZX16, num: 0,
 	}, func(*responsewriter.ResponseWriter[*trackedQTestTransport], *pool.Message) {
 		handlerCalls++
 	})
 	require.ErrorIs(t, err, copyErr)
+	require.Nil(t, response)
 	require.Zero(t, handlerCalls, "the handler must not run when its request body cannot be copied")
 }
 
@@ -453,7 +454,7 @@ func TestLoadQ2ResponseDoesNotReleaseHijackedHandlerRequest(t *testing.T) {
 	defer cc.ReleaseMessage(writer.Message())
 
 	var hijacked *pool.Message
-	response, _, err := b.loadQ2Response(writer, request, q2ResponseLoadContext{
+	response, _, _, err := b.loadQ2Response(writer, request, q2ResponseLoadContext{
 		key: "hijacked-handler-request", identity: q2TestIdentity, szx: SZX16, num: 0,
 	}, func(w *responsewriter.ResponseWriter[*trackedQTestTransport], r *pool.Message) {
 		hijacked = r
@@ -482,7 +483,7 @@ func TestLoadQ2ResponseReleasesResetHandlerRequest(t *testing.T) {
 	writer := responsewriter.New(cc.AcquireMessage(request.Context()), cc)
 	defer cc.ReleaseMessage(writer.Message())
 
-	response, _, err := b.loadQ2Response(writer, request, q2ResponseLoadContext{
+	response, _, _, err := b.loadQ2Response(writer, request, q2ResponseLoadContext{
 		key: "reset-handler-request", identity: q2TestIdentity, szx: SZX16, num: 0,
 	}, func(w *responsewriter.ResponseWriter[*trackedQTestTransport], r *pool.Message) {
 		r.Reset()

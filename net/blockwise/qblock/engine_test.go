@@ -15,15 +15,45 @@ import (
 	"github.com/plgd-dev/go-coap/v3/message/pool"
 	"github.com/plgd-dev/go-coap/v3/net/responsewriter"
 	"github.com/plgd-dev/go-coap/v3/tcp/coder"
+	udpcoder "github.com/plgd-dev/go-coap/v3/udp/coder"
 	"github.com/stretchr/testify/require"
 )
 
 type qTestTransport struct {
 	*testClient
-	jobs            map[string]qBlockTestJob
-	sent            []*pool.Message
+	jobs map[string]qBlockTestJob
+	sent []*pool.Message
+	// delayQBlockHook, if set, runs before DelayQBlock changes a deadline.
 	delayQBlockHook func(string)
-	scheduleErr     error
+	// releaseHook, if set, runs before a message is released.
+	releaseHook func(*pool.Message)
+	// sendQBlockHook, if set, runs after SendQBlock records a message as sent.
+	sendQBlockHook func(*pool.Message)
+	scheduleErr    error
+	// datagramLimit, if not 0, is the datagram budget ValidateQBlockDatagram
+	// checks a message against, as the UDP connection does.
+	datagramLimit int
+}
+
+func (c *qTestTransport) ValidateQBlockDatagram(m *pool.Message) error {
+	if c.datagramLimit == 0 {
+		return nil
+	}
+	wire, err := m.MarshalWithEncoder(udpcoder.DefaultCoder)
+	if err != nil {
+		return err
+	}
+	if len(wire) > c.datagramLimit {
+		return ErrQBlockTooLarge
+	}
+	return nil
+}
+
+func (c *qTestTransport) ReleaseMessage(m *pool.Message) {
+	if c.releaseHook != nil {
+		c.releaseHook(m)
+	}
+	c.testClient.ReleaseMessage(m)
 }
 
 type testClient struct {
@@ -78,12 +108,12 @@ func (c *qTestTransport) ScheduleQBlockKept(key string, deadline time.Time, run 
 }
 func (c *qTestTransport) CancelQBlock(key string) { delete(c.jobs, key) }
 func (c *qTestTransport) DelayQBlock(key string, deadline time.Time) {
+	if c.delayQBlockHook != nil {
+		c.delayQBlockHook(key)
+	}
 	if job, ok := c.jobs[key]; ok && job.deadline.Before(deadline) {
 		job.deadline = deadline
 		c.jobs[key] = job
-	}
-	if c.delayQBlockHook != nil {
-		c.delayQBlockHook(key)
 	}
 }
 
@@ -95,7 +125,18 @@ func (c *qTestTransport) SendQBlock(msg *pool.Message) error {
 	if err := msg.Clone(cloned); err != nil {
 		return err
 	}
+	// The UDP connection sets the message ID and then writes nothing over its
+	// datagram budget.
+	if cloned.MessageID() < 0 {
+		cloned.SetMessageID(0)
+	}
+	if err := c.ValidateQBlockDatagram(cloned); err != nil {
+		return err
+	}
 	c.sent = append(c.sent, cloned)
+	if c.sendQBlockHook != nil {
+		c.sendQBlockHook(cloned)
+	}
 	return nil
 }
 
@@ -300,16 +341,16 @@ func TestQBlockTransferLifecycleBudget(t *testing.T) {
 	response := cc.AcquireMessage(context.Background())
 	response.SetCode(codes.Content)
 	response.SetBody(bytes.NewReader(bytes.Repeat([]byte{1}, 1024)))
-	require.NoError(t, b.cacheQBlock2Response(response.Context(), "body", "identity", response, message.NonConfirmable))
+	require.NoError(t, b.cacheQBlock2Response(response.Context(), "body", "identity", response, message.NonConfirmable, SZX16))
 	require.Equal(t, bytesBefore+1024, qRetainedBytes.Load())
 	require.Equal(t, transfersBefore+1, qRetainedTransfers.Load())
 	b.CheckExpirations(time.Now().Add(61 * time.Second))
 	require.Equal(t, bytesBefore, qRetainedBytes.Load())
 	require.Equal(t, transfersBefore, qRetainedTransfers.Load())
-	require.NoError(t, b.cacheQBlock2Response(response.Context(), "body", "identity", response, message.NonConfirmable))
+	require.NoError(t, b.cacheQBlock2Response(response.Context(), "body", "identity", response, message.NonConfirmable, SZX16))
 	b.CloseQBlockTransfers()
 	b.CloseQBlockTransfers()
-	require.ErrorIs(t, b.cacheQBlock2Response(response.Context(), "body", "identity", response, message.NonConfirmable), context.Canceled)
+	require.ErrorIs(t, b.cacheQBlock2Response(response.Context(), "body", "identity", response, message.NonConfirmable, SZX16), context.Canceled)
 	require.Equal(t, bytesBefore, qRetainedBytes.Load())
 	require.Equal(t, transfersBefore, qRetainedTransfers.Load())
 }
@@ -1088,7 +1129,7 @@ func (s *q2BodylessTestServer) store(req *pool.Message, fill byte) {
 	response.SetBody(bytes.NewReader(bytes.Repeat([]byte{fill}, 32)))
 	require.NoError(s.t, s.b.cacheQBlock2ResponseForRequest(req.Context(), q2TransferKey(req, nil),
 		qTransferKey(req, nil, nil, true), response, req.Type(),
-		q2RequestOrigin{messageID: req.MessageID(), hasMessageID: true, bodyless: isQ2BodylessRequest(req)}))
+		q2RequestOrigin{messageID: req.MessageID(), hasMessageID: true, bodyless: isQ2BodylessRequest(req), szx: SZX16}))
 	s.cc.ReleaseMessage(req)
 }
 
@@ -1290,7 +1331,7 @@ func TestQBlock2BodylessDeregistrationInvokesHandler(t *testing.T) {
 	response.SetBody(bytes.NewReader(bytes.Repeat([]byte("O"), 32)))
 	err := b.cacheQBlock2ResponseForRequest(request.Context(), q2TransferKey(request, nil),
 		qTransferKey(request, nil, nil, true), response, message.Confirmable,
-		q2RequestOrigin{messageID: 1, hasMessageID: true, bodyless: true})
+		q2RequestOrigin{messageID: 1, hasMessageID: true, bodyless: true, szx: SZX16})
 	require.NoError(t, err)
 	cc.ReleaseMessage(response)
 
@@ -1349,13 +1390,21 @@ func TestQBlock2ConcurrentNewRequestsKeepSeparateSenders(t *testing.T) {
 		payload string
 	}{q2TestTokenAlpha, "A"})
 	defer cc.ReleaseMessage(alphaRequest)
-	alphaKey := "q2:" + q2TransferKey(alphaRequest, nil)
 	alphaPaused, releaseAlpha := make(chan struct{}), make(chan struct{})
 	var pauseAlphaOnce sync.Once
 	var releaseAlphaOnce sync.Once
 	defer releaseAlphaOnce.Do(func() { close(releaseAlpha) })
-	cc.delayQBlockHook = func(key string) {
-		if key == alphaKey {
+	// Alpha pauses when the request its handler ran with is released, once
+	// the response is cached and its first payload built, with q2SendMu
+	// released. The request is matched by identity, so that no other release
+	// of a message with its token, such as one under q2SendMu, pauses it.
+	var alphaHandlerRequest atomic.Pointer[pool.Message]
+	alphaHandler := func(w *responsewriter.ResponseWriter[*qTestTransport], r *pool.Message) {
+		alphaHandlerRequest.Store(r)
+		handler(w, r)
+	}
+	cc.releaseHook = func(m *pool.Message) {
+		if m == alphaHandlerRequest.Load() {
 			pauseAlphaOnce.Do(func() {
 				close(alphaPaused)
 				<-releaseAlpha
@@ -1365,7 +1414,7 @@ func TestQBlock2ConcurrentNewRequestsKeepSeparateSenders(t *testing.T) {
 	alphaResult := make(chan result, 1)
 	go func() {
 		w := responsewriter.New(cc.AcquireMessage(alphaRequest.Context()), cc)
-		err := b.handleQBlock2(w, alphaRequest, SZX16, nil, handler)
+		err := b.handleQBlock2(w, alphaRequest, SZX16, nil, alphaHandler)
 		alphaResult <- result{q2TestTokenAlpha, "A", w.Message(), err}
 	}()
 	select {

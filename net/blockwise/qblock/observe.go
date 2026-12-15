@@ -376,7 +376,7 @@ func (b *Engine[C]) WriteNotification(response *pool.Message, remote net.Addr) (
 	if err != nil {
 		return true, err
 	}
-	key, szx := generation.key, generation.szx
+	key := generation.key
 	transport, ok := any(b.cc).(Transport)
 	if !ok {
 		return true, errors.New("Q-Block notification transport is unavailable")
@@ -390,16 +390,21 @@ func (b *Engine[C]) WriteNotification(response *pool.Message, remote net.Addr) (
 	if err != nil {
 		return true, err
 	}
-	return true, b.sendQ2Notification(response, transport, key, szx, mode, transfer)
+	return true, b.sendQ2Notification(response, transport, key, mode, transfer)
 }
 
 // sendQ2Notification sends the first payload of the cached notification
-// transfer and schedules the rest of its body.
-func (b *Engine[C]) sendQ2Notification(response *pool.Message, transport Transport, key string, szx SZX,
+// transfer and schedules the rest of its body, at the block size its progress
+// counts in, that of its observation (newQ2SendTransfer), so that the
+// payloads it records count for the progress.
+func (b *Engine[C]) sendQ2Notification(response *pool.Message, transport Transport, key string,
 	mode message.Type, transfer *q2SendTransfer,
 ) error {
+	// sentSZX of a notification is set before it is published and never
+	// changes.
+	szx := transfer.sentSZX
 	count := max(int64(1), (transfer.size+szx.Size()-1)/szx.Size())
-	first, err := b.buildQBlock2ResponseFrom(response.Context(), key, response.Token(), szx, 0, transfer)
+	first, _, err := b.buildQBlock2ResponseFrom(response.Context(), key, response.Token(), szx, 0, transfer)
 	if err != nil {
 		b.endQ2FirstNotificationSend(key, transfer, mode, nil)
 		if errors.Is(err, errQBlock2ResponseNotFound) {
@@ -408,6 +413,20 @@ func (b *Engine[C]) sendQ2Notification(response *pool.Message, transport Transpo
 		return err
 	}
 	first.SetType(mode)
+	// NUM 0 is sent here rather than by a set job; record it so the sent
+	// prefix can advance and a Continue for the next set is accepted. A
+	// payload over the datagram budget of the connection is not written
+	// (Transport.SendQBlock returns ErrQBlockTooLarge for it), so it is not
+	// recorded: a Continue after it is dropped.
+	fits := !b.q2OverDatagramBudget(first)
+	b.q2SendMu.Lock()
+	if fits && b.q2Senders[key] == transfer {
+		if transfer.markSent(szx, 0) {
+			transfer.sentThrough = max(transfer.sentThrough, 0)
+			transfer.raiseSentThroughLocked(b.config.MaxPayloads)
+		}
+	}
+	b.q2SendMu.Unlock()
 	err = b.sendQ2FirstNotificationPayload(transport, key, transfer, first)
 	b.cc.ReleaseMessage(first)
 	b.endQ2FirstNotificationSend(key, transfer, mode, err)

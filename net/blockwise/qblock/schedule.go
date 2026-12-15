@@ -52,6 +52,12 @@ func (b *Engine[C]) scheduleQ2Set(ctx context.Context, job *q2SetJob[C], deadlin
 	if generation == nil || job.generation != nil && generation != job.generation {
 		return nil
 	}
+	// A newer notification of the other type may have replaced the transfer
+	// the request was checked against (RFC 7641 Section 4.5); its payloads
+	// are never sent with the type of the request.
+	if generation.mode != job.mode {
+		return nil
+	}
 	job.b, job.generation = b, generation
 	job.token = bytes.Clone(job.token)
 	jobKey := q2JobKey(job.key, job.token, job.nums, job.recovery)
@@ -122,7 +128,7 @@ func (s *q2SetJob[C]) recoveryDeadline() time.Time {
 }
 
 func (s *q2SetJob[C]) response(ctx context.Context, num int64) (*pool.Message, error) {
-	response, err := s.b.buildQBlock2ResponseFrom(ctx, s.key, s.token, s.szx, num, s.generation)
+	response, _, err := s.b.buildQBlock2ResponseFrom(ctx, s.key, s.token, s.szx, num, s.generation)
 	if err != nil {
 		return nil, err
 	}
@@ -130,13 +136,23 @@ func (s *q2SetJob[C]) response(ctx context.Context, num int64) (*pool.Message, e
 	if s.recovery {
 		response.Remove(message.Observe)
 	}
-	if s.wholeBody {
-		s.b.q2SendMu.Lock()
-		if s.b.q2Senders[s.key] == s.generation {
+	// Payloads sent for missing-block requests count for the sent prefix too:
+	// a client whose Continue was lost asks for the missing set and then
+	// continues after it (RFC 9177 Section 4.4). A payload at another block
+	// size than the one the progress counts in is not recorded (markSent).
+	// Neither is a payload over the datagram budget of the connection, which
+	// Transport.SendQBlock rejects without writing it: its NUM, as it grows,
+	// may take one more byte than that of the payload before it. It is
+	// checked as it is sent, without Observe for a recovery job.
+	fits := !s.b.q2OverDatagramBudget(response)
+	s.b.q2SendMu.Lock()
+	if fits && s.b.q2Senders[s.key] == s.generation && s.generation.markSent(s.szx, num) {
+		if s.wholeBody {
 			s.generation.sentThrough = max(s.generation.sentThrough, num)
 		}
-		s.b.q2SendMu.Unlock()
+		s.generation.raiseSentThroughLocked(s.b.config.MaxPayloads)
 	}
+	s.b.q2SendMu.Unlock()
 	return response, nil
 }
 
@@ -351,12 +367,19 @@ func (s *q2SetJob[C]) sendAsync(ctx context.Context, transport AsyncSender) erro
 	return err
 }
 
+// pauseNormalUntil postpones the body of the transfer of the recovery job
+// until deadline. Nothing is postponed once the transfer was replaced: the
+// scheduler job under its key then belongs to the newer transfer, so the
+// deadline is changed with q2SendMu held.
 func (s *q2SetJob[C]) pauseNormalUntil(deadline time.Time) {
 	s.b.q2SendMu.Lock()
-	if s.b.q2Senders[s.key] == s.generation && deadline.After(s.generation.recoveryUntil) {
+	defer s.b.q2SendMu.Unlock()
+	if s.b.q2Senders[s.key] != s.generation {
+		return
+	}
+	if deadline.After(s.generation.recoveryUntil) {
 		s.generation.recoveryUntil = deadline
 	}
-	s.b.q2SendMu.Unlock()
 	s.transport.DelayQBlock("q2:"+s.key, deadline)
 }
 

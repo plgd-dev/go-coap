@@ -24,6 +24,7 @@ type q2SendTransfer struct {
 	expires                time.Time
 	size                   int64
 	sentThrough            int64
+	sentPrefix             int64
 	delay                  time.Duration
 	asyncSendPending       bool
 	asyncWaiters           map[string]q2AsyncWaiter
@@ -74,6 +75,15 @@ type q2SendTransfer struct {
 	// setClaims holds the pending claims of whole-body NON requests on their
 	// sets (claimQ2Set).
 	setClaims map[*q2SetClaim]struct{}
+	// sentAhead holds the NUMs after sentPrefix+1 sent so far, at most
+	// maxQBlockPayloads ahead of it (markSent).
+	sentAhead map[int64]struct{}
+	// sentSZX is the block size that sentPrefix, sentAhead and sentThrough
+	// count in (hasSentSZX): the size of the observation for a notification,
+	// otherwise the size negotiated with the request whose response the
+	// transfer retains, set before the transfer is published.
+	sentSZX    SZX
+	hasSentSZX bool
 }
 
 // q2AsyncWaiter is a CON payload job parked on its transfer while another
@@ -111,6 +121,123 @@ func (b *Engine[C]) cancelQ2PendingSendsLocked(transfer *q2SendTransfer) {
 	transfer.recoveryJobs = nil
 }
 
+// markSent records that the payload NUM is handed to the transport.
+// sentPrefix is the last NUM up to which every payload of the body was handed
+// to the transport, so that a Continue (RFC 9177 Section 4.4) is served only
+// for the set right after payloads of this body that were handed to the
+// transport: no set of the body is sent before the sets in front of it.
+// A payload sent out of order, such as one a missing-block request asks for
+// before an earlier one, is kept until the prefix reaches it, if it is at
+// most maxQBlockPayloads ahead. One further ahead is not recorded, which
+// bounds sentAhead: the prefix then stops before it, and a later Continue
+// past it is dropped, so the client completes the body with its
+// missing-block requests or the next set follows after NON_TIMEOUT.
+//
+// A payload is recorded before it is written, not once the write returns:
+// the client may answer the last payload of a set with a Continue that is
+// read and checked before the writer gets q2SendMu back, and that Continue
+// must be served. A payload whose write fails stays recorded; a client that
+// misses it asks for it again (RFC 9177 Section 4.4). A payload over the
+// connection's datagram budget is the exception: the connection rejects it
+// before writing anything, so it is checked first (q2OverDatagramBudget) and
+// never recorded.
+//
+// The check binds a Continue to a body only by the order of the sets: a
+// Continue carries no ETag (RFC 9177 Section 4.4), so a delayed Continue of
+// a replaced body that arrives once the newer body has sent the sets in
+// front of the one it asks for is served from the newer body, as that body's
+// own Continue would be.
+//
+// The progress counts blocks of one size, sentSZX: for a notification the
+// block size of its observation, otherwise the block size negotiated with the
+// request whose response the transfer retains. newQ2SendTransfer sets it
+// before the transfer is published, so that a missing-block request at
+// another size that reaches the transfer before its first payload is sent
+// cannot change it; only a transfer built without newQ2SendTransfer takes the
+// size of the first payload recorded. A request may ask for a smaller block
+// size than the one the body is sent at (RFC 7959 Section 2.4, RFC 9177
+// Section 4.4), and NUM n at another size covers other bytes than NUM n at
+// sentSZX: a payload sent at another size is not recorded, so a
+// missing-block request at a smaller size cannot raise the prefix past bytes
+// never sent. markSent reports whether szx is sentSZX, so that the caller
+// counts the NUM for sentThrough too only then. q2SendMu must be held.
+func (t *q2SendTransfer) markSent(szx SZX, num int64) bool {
+	if !t.hasSentSZX {
+		t.sentSZX, t.hasSentSZX = szx, true
+	}
+	if szx != t.sentSZX {
+		return false
+	}
+	t.advanceSentPrefix(num)
+	return true
+}
+
+// advanceSentPrefix records NUM num, at sentSZX, for markSent.
+func (t *q2SendTransfer) advanceSentPrefix(num int64) {
+	if num <= t.sentPrefix || num > t.sentPrefix+maxQBlockPayloads {
+		return
+	}
+	if num > t.sentPrefix+1 {
+		if t.sentAhead == nil {
+			t.sentAhead = make(map[int64]struct{})
+		}
+		t.sentAhead[num] = struct{}{}
+		return
+	}
+	t.sentPrefix = num
+	for {
+		if _, ok := t.sentAhead[t.sentPrefix+1]; !ok {
+			return
+		}
+		delete(t.sentAhead, t.sentPrefix+1)
+		t.sentPrefix++
+	}
+}
+
+// raiseSentThroughLocked raises sentThrough to the first NUM of the last set
+// that the sent prefix holds in full, so that a delayed Continue for a set
+// already sent is dropped (claimQ2Set) however the prefix was filled: by a
+// set job, by missing-block requests, which may also send the first payload
+// of their response, or by a payload that lets the prefix catch up over
+// payloads sent ahead of it, across several sets. The Continue for the set
+// right after the prefix is still served: the result is at most the first
+// NUM of a set the prefix holds. q2SendMu must be held.
+func (t *q2SendTransfer) raiseSentThroughLocked(maxPayloads int64) {
+	if !t.hasSentSZX || t.sentPrefix < 0 || maxPayloads <= 0 {
+		return
+	}
+	count := max(int64(1), (t.size+t.sentSZX.Size()-1)/t.sentSZX.Size())
+	last := min(t.sentPrefix, count-1)
+	// The set after last is not held in full, unless last is the last NUM of
+	// the body: then its own set is.
+	first := (last+1)/maxPayloads*maxPayloads - maxPayloads
+	if last == count-1 {
+		first = last / maxPayloads * maxPayloads
+	}
+	if first >= 0 {
+		t.sentThrough = max(t.sentThrough, first)
+	}
+}
+
+// q2Claim is the hold of a request on the retained transfer that answers it.
+// transfer is the transfer the request was checked against, so that the
+// payloads after the first one are taken from that body only: a newer
+// notification may replace it before they are scheduled (RFC 7641 Section
+// 4.2), and a Continue for its sets must not make the server skip sets of the
+// newer body (RFC 9177 Section 4.4). finish, if not nil, ends the claim of a
+// whole-body NON request on its set (claimQ2Set).
+type q2Claim struct {
+	finish   func(error)
+	transfer *q2SendTransfer
+}
+
+// end calls finish, if any, with err.
+func (c q2Claim) end(err error) {
+	if c.finish != nil {
+		c.finish(err)
+	}
+}
+
 type q2ResponseLoadContext struct {
 	remote   net.Addr
 	key      string
@@ -139,6 +266,9 @@ type q2RequestOrigin struct {
 	// claim holds the observation slot of a registration, which retains its
 	// response when that response has Observe (observationClaim).
 	claim *qObservationClaim
+	// szx is the block size negotiated with the request, which the progress
+	// of the transfer counts in (markSent).
+	szx SZX
 }
 
 // observationClaim returns the claim of the registration whose response, an
@@ -196,42 +326,135 @@ func (b *Engine[C]) handleQBlock2(
 		return err
 	}
 	ctx.key = key
-	response, single, err := b.loadQ2Response(w, request, ctx, next)
+	response, built, single, err := b.loadQ2Response(w, request, ctx, next)
 	if err != nil {
 		return err
 	}
+	return b.respondQBlock2(w, request, ctx, response, built, single)
+}
+
+// respondQBlock2 answers a Q-Block2 request with response, its first
+// payload, and schedules the rest from built, the transfer response was built
+// from, or nil for a response not built from a retained transfer, which gets
+// nothing scheduled.
+func (b *Engine[C]) respondQBlock2(w *responsewriter.ResponseWriter[C], request *pool.Message, load q2ResponseLoadContext,
+	response *pool.Message, built *q2SendTransfer, single bool,
+) error {
 	if response.Code() < codes.Created {
 		return nil
 	}
+	key, szx := load.key, load.szx
 	size, _ := response.GetOptionUint32(message.Size2)
 	count := max(int64(1), (int64(size)+szx.Size()-1)/szx.Size())
 	nums, wholeBody, err := b.q2RequestedBlocks(request, szx, count)
-	if err != nil || !validQ2First(nums, num) {
+	if err != nil || !validQ2First(nums, load.num) {
 		b.cc.ReleaseMessage(response)
 		return ErrInvalidOptionBlock2
 	}
-	var finish func(error)
-	if request.Type() == message.NonConfirmable {
+	if built != nil && built.mode != request.Type() {
+		// A newer notification of the other type replaced the transfer
+		// q2ResponseKey checked before the first payload was built (RFC 7641
+		// Section 4.5): it is rejected as a transfer of the other type found
+		// by q2ResponseKey is, and none of its payloads answers the request.
+		b.cc.ReleaseMessage(response)
+		return errQBlockBadOption
+	}
+	var claim q2Claim
+	// A response not built from a retained transfer, a single payload from
+	// the handler, is answered as it is: a transfer that appeared under key
+	// since, such as a newer notification, neither holds it back nor gets it
+	// recorded or claimed as its own payload.
+	if built != nil && request.Type() == message.NonConfirmable {
 		var handled bool
 		var prepareErr error
-		handled, finish, prepareErr = b.prepareQ2NonSend(request, key, szx, nums, count, wholeBody)
+		handled, claim, prepareErr = b.prepareQ2NonSend(request, key, szx, nums, count, wholeBody, built)
 		if handled || prepareErr != nil {
 			b.cc.ReleaseMessage(response)
 			return prepareErr
 		}
+	}
+	if claim.transfer != nil && claim.transfer != built {
+		// A newer notification replaced the transfer the first payload was
+		// built from before the request claimed its set: the claim does not
+		// hold for that payload, and the newer body sends nothing for it.
+		claim.end(errQBlock2ResponseNotFound)
+		claim = q2Claim{}
 	}
 	if !wholeBody {
 		response.Remove(message.Observe)
 	}
 	if single {
 		// Only a newer representation that is sent supersedes retained ones.
-		// A single-block response is never retained, so normally no transfer
-		// exists under key and prepareQ2NonSend does not hold it back: it is
-		// sent.
-		b.supersedeQ2Responses(ctx.identity)
+		// A single-block response is never retained and is always sent.
+		b.supersedeQ2Responses(load.identity)
 	}
+	if b.q2FirstPayloadReplaced(response, built, claim) {
+		w.SetMessage(response)
+		return nil
+	}
+	claim.transfer = b.pinQ2FirstPayload(key, szx, nums[0], built, request.Type(), wholeBody)
 	w.SetMessage(response)
-	return b.continueQ2Response(request, key, szx, nums, count, wholeBody, finish)
+	return b.continueQ2Response(request, key, szx, nums, count, wholeBody, claim)
+}
+
+// q2FirstPayloadReplaced reports whether the connection answers with 4.13
+// instead of response, the first payload built from built, as it does for a
+// payload over its datagram budget, and then releases claim. No payload of
+// the body is sent then: none is recorded or scheduled, so a Continue after
+// it is dropped. A response built from no retained transfer gets nothing
+// recorded or scheduled anyway.
+func (b *Engine[C]) q2FirstPayloadReplaced(response *pool.Message, built *q2SendTransfer, claim q2Claim) bool {
+	if built == nil || !b.q2OverDatagramBudget(response) {
+		return false
+	}
+	claim.end(ErrQBlockTooLarge)
+	return true
+}
+
+// q2OverDatagramBudget reports whether response is over the datagram budget
+// of the connection, which then does not write it. The connection sets the
+// type and message ID of a response only once the handler returns, and those
+// of a payload only as it sends it; they take the same room whatever their
+// value, so placeholders stand in for unset ones during the check.
+func (b *Engine[C]) q2OverDatagramBudget(response *pool.Message) bool {
+	mid, typ := response.MessageID(), response.Type()
+	response.UpsertMessageID(0)
+	response.UpsertType(message.NonConfirmable)
+	err := validateQBlockDatagram(b.cc, response)
+	response.SetMessageID(mid)
+	response.SetType(typ)
+	return errors.Is(err, ErrQBlockTooLarge)
+}
+
+// pinQ2FirstPayload records the first payload of a response, NUM num at szx,
+// as sent (markSent) and returns the transfer that the rest of the response
+// is taken from: from, the transfer the first payload was built from. A
+// response not built from a retained transfer, from nil, is recorded for
+// none, not even one that appeared under key since: its payload is not that
+// transfer's. Every message type is recorded, so that the sent prefix holds
+// for a transfer whatever request it answers; the first payload of a
+// notification is recorded when it is sent (sendQ2Notification). Nothing is
+// recorded when from was replaced since, even by a transfer of the same
+// reliability mode, nor for a transfer of another reliability mode than
+// mode, the type of the request: a newer notification may change it
+// (RFC 7641 Section 4.5), and scheduleQ2Set sends nothing from such a
+// transfer. The first payload of a missing-block request, not wholeBody, also
+// raises sentThrough over the sets the prefix then holds in full. That of a
+// Continue does so only when its claim ends without error: until its response
+// is written, a Continue whose claim lapses is served again (claimQ2Set).
+// This holds only until another path raises sentThrough: a set job or a
+// missing-block request that completes the set in the prefix counts it, and a
+// lapsed Continue for it is then dropped; the client can still ask for its
+// payloads with a missing-block request.
+func (b *Engine[C]) pinQ2FirstPayload(key string, szx SZX, num int64, from *q2SendTransfer, mode message.Type,
+	wholeBody bool,
+) *q2SendTransfer {
+	b.q2SendMu.Lock()
+	defer b.q2SendMu.Unlock()
+	if from != nil && from == b.q2Senders[key] && from.mode == mode && from.markSent(szx, num) && !wholeBody {
+		from.raiseSentThroughLocked(b.config.MaxPayloads)
+	}
+	return from
 }
 
 func (b *Engine[C]) negotiateQBlock2(r *pool.Message, maxSZX SZX) (SZX, int64, bool, bool, error) {
@@ -239,13 +462,35 @@ func (b *Engine[C]) negotiateQBlock2(r *pool.Message, maxSZX SZX) (SZX, int64, b
 	if err != nil {
 		return 0, 0, false, false, err
 	}
+	szx, negotiated, err := negotiateQ2SZX(r, szx, num, maxSZX)
+	if err != nil {
+		return 0, 0, false, false, err
+	}
+	return szx, num, more, negotiated, nil
+}
+
+// q2ResponseSZX returns the block size handleQBlock2 sends the response to r
+// at, with the negotiation of negotiateQBlock2.
+func (b *Engine[C]) q2ResponseSZX(r *pool.Message, maxSZX SZX) (SZX, error) {
+	szx, num, _, err := b.parseQBlock2(r)
+	if err != nil {
+		return 0, err
+	}
+	szx, _, err = negotiateQ2SZX(r, szx, num, maxSZX)
+	return szx, err
+}
+
+// negotiateQ2SZX returns the block size the response to r, which asks for
+// block num at szx, is sent at, and whether it is smaller than szx: only a
+// request with a single Q-Block2 option, for block 0, may get a smaller one.
+func negotiateQ2SZX(r *pool.Message, szx SZX, num int64, maxSZX SZX) (SZX, bool, error) {
 	if szx <= maxSZX {
-		return szx, num, more, false, nil
+		return szx, false, nil
 	}
 	if num != 0 || optionCount(r, message.QBlock2) != 1 {
-		return 0, 0, false, false, ErrQBlockTooLarge
+		return 0, false, ErrQBlockTooLarge
 	}
-	return maxSZX, num, more, true, nil
+	return maxSZX, true, nil
 }
 
 // prepareQ2ObservationRequest ends the observation of r's token when r
@@ -501,49 +746,52 @@ func (b *Engine[C]) removeQ2SenderLocked(key string) {
 	b.cc.ReleaseMessage(transfer.message)
 }
 
+// loadQ2Response returns the response to a Q-Block2 request, built from the
+// retained transfer under ctx.key, which it returns too, or else from the
+// handler, whose response is retained first unless it is single.
 func (b *Engine[C]) loadQ2Response(w *responsewriter.ResponseWriter[C], request *pool.Message,
 	ctx q2ResponseLoadContext, next func(*responsewriter.ResponseWriter[C], *pool.Message),
-) (*pool.Message, bool, error) {
-	response, err := b.buildQBlock2Response(request.Context(), ctx.key, request.Token(), ctx.szx, ctx.num)
+) (*pool.Message, *q2SendTransfer, bool, error) {
+	response, transfer, err := b.buildQBlock2Response(request.Context(), ctx.key, request.Token(), ctx.szx, ctx.num)
 	if !errors.Is(err, errQBlock2ResponseNotFound) {
-		return response, false, err
+		return response, transfer, false, err
 	}
 	if ctx.num != 0 || ctx.recovery {
-		return nil, false, ErrQBlockInvalidNUM
+		return nil, nil, false, ErrQBlockInvalidNUM
 	}
 	handlerRequest := b.cloneMessage(request)
 	defer b.releaseUnlessHijacked(handlerRequest, handlerRequest.Generation())
 	if request.Body() != nil {
 		if copyErr := copyRequestBody(request, handlerRequest); copyErr != nil {
-			return nil, false, copyErr
+			return nil, nil, false, copyErr
 		}
 	}
 	registration := b.prepareQ2HandlerObservation(handlerRequest, ctx.claim)
 	next(w, handlerRequest)
 	if w.Message().Code() < codes.Created {
-		return w.Message(), false, nil
+		return w.Message(), nil, false, nil
 	}
 	prepareQ2HandlerResponse(w.Message(), registration && !ctx.claim.held)
 	response, single, err := b.singleQBlock2Response(request, w.Message(), ctx.szx)
 	if err != nil || single {
-		return response, single, err
+		return response, nil, single, err
 	}
 	if cacheErr := b.cacheQBlock2ResponseForRequest(request.Context(), ctx.key, ctx.identity, w.Message(),
 		request.Type(), q2RequestOrigin{
-			messageID: request.MessageID(), hasMessageID: true, bodyless: ctx.bodyless, claim: ctx.claim,
+			messageID: request.MessageID(), hasMessageID: true, bodyless: ctx.bodyless, claim: ctx.claim, szx: ctx.szx,
 		}); cacheErr != nil {
-		return nil, false, cacheErr
+		return nil, nil, false, cacheErr
 	}
 	// A refused registration lost Observe (prepareQ2HandlerResponse); the
 	// claimed slot of any other is held by ctx.claim or, after
 	// cacheQBlock2ResponseForRequest, by the retained response.
 	if registration && w.Message().HasOption(message.Observe) {
 		if registerErr := b.registerQObservation(request, ctx.remote, ctx.szx, ctx.claim); registerErr != nil {
-			return nil, false, registerErr
+			return nil, nil, false, registerErr
 		}
 	}
-	response, err = b.buildQBlock2Response(request.Context(), ctx.key, request.Token(), ctx.szx, ctx.num)
-	return response, false, err
+	response, transfer, err = b.buildQBlock2Response(request.Context(), ctx.key, request.Token(), ctx.szx, ctx.num)
+	return response, transfer, false, err
 }
 
 // prepareQ2HandlerResponse prepares the handler's response to be retained.
@@ -698,14 +946,6 @@ func (b *Engine[C]) buildSingleQBlock2Response(request, response *pool.Message, 
 	return nil
 }
 
-// finishQ2Claim calls finish, the finish of a set claim, with err. A nil
-// finish means that the request claimed no set.
-func finishQ2Claim(finish func(error), err error) {
-	if finish != nil {
-		finish(err)
-	}
-}
-
 // q2SetClaim is the pending claim of a whole-body NON request on the set
 // from num. It lapses at until, so that a claim whose response is never
 // written, or whose finish is otherwise never called, does not keep
@@ -724,37 +964,57 @@ type q2SetClaim struct {
 // success the set counts as sent; on failure only this claim is released, so
 // the request stays retryable and other claims and the progress already made
 // are kept. A claim whose finish is not called lapses after NonTimeout.
-// Without a retained transfer there is nothing to claim, and finish is nil.
-// Success means that the payloads were handed to the scheduler, not that
-// they were sent: a later send error does not make the set retryable.
-func (b *Engine[C]) claimQ2Set(key string, num int64) (func(error), bool) {
+// Without a retained transfer there is nothing to claim, and the claim is
+// empty. Success means that the payloads were handed to the scheduler, not
+// that they were sent: a later send error does not make the set retryable.
+// The claim holds the transfer checked, whose payloads alone may answer it.
+// A transfer of another reliability mode than mode, the type of the request,
+// is not claimed and the request is dropped: q2ResponseKey checked the mode
+// against the transfer then, which a newer notification of the other type
+// may have replaced since (RFC 7641 Section 4.5).
+//
+// The progress counts blocks of sentSZX (markSent). A Continue after NUM 0
+// at another block size, which a client may switch to (RFC 7959 Section
+// 2.4), is dropped like one for a set never sent: its NUM does not say
+// which blocks of sentSZX were sent, and the client completes the body with
+// its missing-block requests or the next set follows after NON_TIMEOUT. A
+// request for NUM 0 starts at the first byte whatever its size, and only a
+// claim at sentSZX counts its set for sentThrough. Before NUM 0 is
+// recorded, a request for NUM other than 0 is dropped whatever its size.
+func (b *Engine[C]) claimQ2Set(key string, szx SZX, num int64, mode message.Type) (q2Claim, bool) {
 	b.q2SendMu.Lock()
 	defer b.q2SendMu.Unlock()
 	transfer := b.q2Senders[key]
 	if transfer == nil {
-		return nil, false
+		return q2Claim{}, false
+	}
+	if transfer.mode != mode {
+		return q2Claim{}, true
 	}
 	now := time.Now()
-	// A delayed Continue must not retransmit a set already sent.
+	// A delayed Continue must not retransmit a set already sent, nor, as a
+	// Continue left over from an earlier body under the same key, jump to a
+	// set after one that was never sent for this body.
 	// Prune lapsed claims on every request, NUM 0 included, so that claims
 	// whose finish never runs do not accumulate.
 	pending := maxQ2Claim(transfer.setClaims, now)
-	if num != 0 && (num <= transfer.sentThrough || num <= pending) {
-		return nil, true
+	if num != 0 && (!transfer.hasSentSZX || szx != transfer.sentSZX || num <= transfer.sentThrough || num <= pending || num > transfer.sentPrefix+1) {
+		return q2Claim{}, true
 	}
 	if transfer.setClaims == nil {
 		transfer.setClaims = make(map[*q2SetClaim]struct{})
 	}
 	claim := &q2SetClaim{num: num, until: now.Add(b.config.NonTimeout)}
 	transfer.setClaims[claim] = struct{}{}
-	return func(err error) {
+	return q2Claim{transfer: transfer, finish: func(err error) {
 		b.q2SendMu.Lock()
 		defer b.q2SendMu.Unlock()
 		delete(transfer.setClaims, claim)
-		if err == nil && b.q2Senders[key] == transfer {
+		if err == nil && b.q2Senders[key] == transfer && transfer.hasSentSZX && szx == transfer.sentSZX {
 			transfer.sentThrough = max(transfer.sentThrough, num)
+			transfer.raiseSentThroughLocked(b.config.MaxPayloads)
 		}
-	}, false
+	}}, false
 }
 
 // maxQ2Claim removes the lapsed claims and returns the largest NUM of the
@@ -771,72 +1031,130 @@ func maxQ2Claim(claims map[*q2SetClaim]struct{}, now time.Time) int64 {
 	return largest
 }
 
-// prepareQ2NonSend prepares the payloads of a NON request and reports
-// whether it handled them. When it did not, the caller sends them and calls
-// the returned finish, if not nil, with the result of scheduling them. A nil
-// finish means that the request claimed no set.
-func (b *Engine[C]) prepareQ2NonSend(r *pool.Message, key string, szx SZX, nums []int64, count int64, wholeBody bool) (bool, func(error), error) {
-	var finish func(error)
+// prepareQ2NonSend prepares the payloads of a NON request, whose first
+// payload was built from built, and reports whether it handled them. When it
+// did not, the caller sends them from the transfer of the returned claim and
+// ends the claim with the result of scheduling them. A transfer other than
+// built, one that replaced it since, is neither delayed nor given a set: its
+// count and progress are not those the response was built for.
+func (b *Engine[C]) prepareQ2NonSend(r *pool.Message, key string, szx SZX, nums []int64, count int64, wholeBody bool,
+	built *q2SendTransfer,
+) (bool, q2Claim, error) {
+	var claim q2Claim
 	if wholeBody {
 		var sent bool
-		if finish, sent = b.claimQ2Set(key, nums[0]); sent {
-			return true, nil, nil
+		if claim, sent = b.claimQ2Set(key, szx, nums[0], r.Type()); sent {
+			return true, q2Claim{}, nil
 		}
 	}
 	transport, ok := any(b.cc).(Transport)
 	if !ok {
 		err := errors.New("Q-Block burst transport is unavailable")
-		finishQ2Claim(finish, err)
-		return false, nil, err
+		claim.end(err)
+		return false, q2Claim{}, err
 	}
-	b.q2SendMu.Lock()
-	transfer := b.q2Senders[key]
-	if transfer != nil && !wholeBody {
-		deadline := time.Now().Add(transfer.delay)
-		if deadline.After(transfer.recoveryUntil) {
-			transfer.recoveryUntil = deadline
-		}
+	transfer, recoveryUntil, sameMode := b.q2NonSendTransfer(transport, key, r.Type(), wholeBody, built)
+	if !sameMode {
+		claim.end(errQBlockBadOption)
+		return true, q2Claim{}, nil
 	}
-	var recoveryUntil time.Time
-	if transfer != nil {
-		recoveryUntil = transfer.recoveryUntil
+	if transfer != built || wholeBody && transfer != claim.transfer {
+		// The transfer the first payload was built from, or the set claimed
+		// on, was replaced before it was looked up again: the claim does not
+		// hold for the newer one, and none of its sets is deferred or sent
+		// for this request.
+		claim.end(errQBlock2ResponseNotFound)
+		return false, q2Claim{}, nil
 	}
-	b.q2SendMu.Unlock()
-	transport.DelayQBlock("q2:"+key, recoveryUntil)
-	if wholeBody && recoveryUntil.After(time.Now()) {
+	if !wholeBody {
+		claim.transfer = transfer
+	}
+	// A set whose first payload is over the datagram budget is not deferred:
+	// the caller answers with that payload, which the connection replaces
+	// with 4.13, and ends the claim without counting the set as sent
+	// (q2FirstPayloadReplaced).
+	if wholeBody && recoveryUntil.After(time.Now()) && !b.q2SetFirstOverDatagramBudget(r, key, szx, nums[0], transfer) {
 		err := b.scheduleQ2Set(r.Context(), &q2SetJob[C]{
 			transport: transport, key: key, token: r.Token(), szx: szx, mode: r.Type(),
-			nums: nums, count: count, wholeBody: true,
+			nums: nums, count: count, wholeBody: true, generation: claim.transfer,
 		}, recoveryUntil)
-		finishQ2Claim(finish, err)
-		return true, nil, err
+		claim.end(err)
+		return true, q2Claim{}, err
 	}
-	return false, finish, nil
+	return false, claim, nil
 }
 
-// continueQ2Response schedules the payloads after the first one and calls
-// finish with the result, also when scheduling is deferred until the first
-// payload is written. When there is nothing more to schedule, finish is
-// called once the first payload is written.
+// q2SetFirstOverDatagramBudget reports whether payload NUM num at szx of
+// transfer, the first payload of a set deferred for request r, is over the
+// datagram budget of the connection, as the set job would send it.
+func (b *Engine[C]) q2SetFirstOverDatagramBudget(r *pool.Message, key string, szx SZX, num int64, transfer *q2SendTransfer) bool {
+	first, _, err := b.buildQBlock2ResponseFrom(r.Context(), key, r.Token(), szx, num, transfer)
+	if err != nil {
+		// The set job finds no payload to send either.
+		return false
+	}
+	defer b.cc.ReleaseMessage(first)
+	first.SetType(r.Type())
+	return b.q2OverDatagramBudget(first)
+}
+
+// q2NonSendTransfer returns the transfer under key that a NON request is
+// answered from and its recovery deadline, which a missing-block request
+// first extends by the transfer's delay. It reports false, and changes
+// nothing, when the transfer has another reliability mode than mode: a newer
+// notification of the other type replaced the one the request was checked
+// against (RFC 7641 Section 4.5), and the request is dropped. Only built, the
+// transfer the response was built from, has its deadline extended and its
+// scheduled set postponed until it. The set is postponed with q2SendMu held:
+// the scheduler job under key is that of the transfer retained under key, so
+// a newer notification that replaced built cannot have its own set delayed by
+// a request for the older one.
+func (b *Engine[C]) q2NonSendTransfer(transport Transport, key string, mode message.Type, wholeBody bool,
+	built *q2SendTransfer,
+) (*q2SendTransfer, time.Time, bool) {
+	b.q2SendMu.Lock()
+	defer b.q2SendMu.Unlock()
+	transfer := b.q2Senders[key]
+	if transfer == nil {
+		return nil, time.Time{}, true
+	}
+	if transfer.mode != mode {
+		return nil, time.Time{}, false
+	}
+	if transfer != built {
+		return transfer, transfer.recoveryUntil, true
+	}
+	if deadline := time.Now().Add(transfer.delay); !wholeBody && deadline.After(transfer.recoveryUntil) {
+		transfer.recoveryUntil = deadline
+	}
+	transport.DelayQBlock("q2:"+key, transfer.recoveryUntil)
+	return transfer, transfer.recoveryUntil, true
+}
+
+// continueQ2Response schedules the payloads after the first one from the
+// transfer of claim and ends claim with the result, also when scheduling is
+// deferred until the first payload is written. When there is nothing more to
+// schedule, claim ends once the first payload is written. A transfer that was
+// replaced since, or a claim without one, gets nothing scheduled.
 func (b *Engine[C]) continueQ2Response(r *pool.Message, key string, szx SZX, nums []int64, count int64, wholeBody bool,
-	finish func(error),
+	claim q2Claim,
 ) error {
-	if len(nums) <= 1 && (!wholeBody || nums[len(nums)-1]+1 >= count) {
-		if finish != nil && !responsewriter.AfterWrite(r.Context(), func() { finish(nil) }) {
-			finish(nil)
+	if claim.transfer == nil || len(nums) <= 1 && (!wholeBody || nums[len(nums)-1]+1 >= count) {
+		if claim.finish != nil && !responsewriter.AfterWrite(r.Context(), func() { claim.end(nil) }) {
+			claim.end(nil)
 		}
 		return nil
 	}
-	return b.scheduleQ2Continuation(r, key, szx, nums, count, wholeBody, finish)
+	return b.scheduleQ2Continuation(r, key, szx, nums, count, wholeBody, claim)
 }
 
 func (b *Engine[C]) scheduleQ2Continuation(r *pool.Message, key string, szx SZX, nums []int64, count int64, wholeBody bool,
-	finish func(error),
+	claim q2Claim,
 ) error {
 	transport, ok := any(b.cc).(Transport)
 	if !ok {
 		err := errors.New("Q-Block burst transport is unavailable")
-		finishQ2Claim(finish, err)
+		claim.end(err)
 		return err
 	}
 	// The first payload is piggybacked by the caller. Subsequent payloads
@@ -857,11 +1175,11 @@ func (b *Engine[C]) scheduleQ2Continuation(r *pool.Message, key string, szx SZX,
 	}
 	job := &q2SetJob[C]{
 		transport: transport, key: key, token: token, szx: szx, mode: mode, nums: remaining,
-		count: count, wholeBody: wholeBody, recovery: !wholeBody,
+		count: count, wholeBody: wholeBody, recovery: !wholeBody, generation: claim.transfer,
 	}
 	schedule := func() error {
 		err := b.scheduleQ2Set(ctx, job, time.Now().Add(delay))
-		finishQ2Claim(finish, err)
+		claim.end(err)
 		return err
 	}
 	if responsewriter.AfterWrite(r.Context(), func() {
@@ -997,20 +1315,26 @@ func (b *Engine[C]) q2SetDelay(key string) time.Duration {
 
 var errQBlock2ResponseNotFound = errors.New("Q-Block2 response representation not found")
 
-func (b *Engine[C]) buildQBlock2Response(ctx context.Context, key string, token message.Token, szx SZX, num int64) (*pool.Message, error) {
+// buildQBlock2Response builds the payload NUM num of the transfer retained
+// under key and returns it with that transfer.
+func (b *Engine[C]) buildQBlock2Response(ctx context.Context, key string, token message.Token, szx SZX, num int64) (*pool.Message, *q2SendTransfer, error) {
 	return b.buildQBlock2ResponseFrom(ctx, key, token, szx, num, nil)
 }
 
-func (b *Engine[C]) buildQBlock2ResponseFrom(ctx context.Context, key string, token message.Token, szx SZX, num int64, expected *q2SendTransfer) (*pool.Message, error) {
+// buildQBlock2ResponseFrom is buildQBlock2Response for the transfer expected
+// only, if not nil.
+func (b *Engine[C]) buildQBlock2ResponseFrom(ctx context.Context, key string, token message.Token, szx SZX, num int64,
+	expected *q2SendTransfer,
+) (*pool.Message, *q2SendTransfer, error) {
 	b.q2SendMu.Lock()
 	defer b.q2SendMu.Unlock()
 	transfer := b.q2Senders[key]
 	if transfer == nil || expected != nil && transfer != expected {
-		return nil, errQBlock2ResponseNotFound
+		return nil, nil, errQBlock2ResponseNotFound
 	}
 	if !transfer.expires.After(time.Now()) {
 		b.removeQ2SenderLocked(key)
-		return nil, errQBlock2ResponseNotFound
+		return nil, nil, errQBlock2ResponseNotFound
 	}
 	// A payload of a notification carries its registration, so that a Reset
 	// to it cancels that registration only, not a newer one with the same
@@ -1024,31 +1348,35 @@ func (b *Engine[C]) buildQBlock2ResponseFrom(ctx context.Context, key string, to
 	size, err := transfer.message.BodySize()
 	if err != nil {
 		b.cc.ReleaseMessage(response)
-		return nil, err
+		return nil, nil, err
 	}
 	sender, err := NewSender(transfer.message.Body(), szx, size)
 	if err != nil {
 		b.cc.ReleaseMessage(response)
-		return nil, err
+		return nil, nil, err
 	}
 	payload, more, err := sender.Block(num)
 	if err != nil {
 		b.cc.ReleaseMessage(response)
-		return nil, err
+		return nil, nil, err
 	}
 	option, err := EncodeQBlockOption(szx, num, more)
 	if err != nil {
 		b.cc.ReleaseMessage(response)
-		return nil, err
+		return nil, nil, err
 	}
 	response.SetOptionUint32(message.QBlock2, option)
 	response.SetOptionUint32(message.Size2, uint32(size)) // #nosec G115 -- cached representation is bounded to 16 MiB.
 	response.SetBody(bytes.NewReader(payload))
-	return response, nil
+	return response, transfer, nil
 }
 
-func (b *Engine[C]) cacheQBlock2Response(ctx context.Context, key, identity string, response *pool.Message, mode message.Type) error {
-	_, err := b.cacheQBlock2Notification(ctx, key, identity, response, mode, nil, nil)
+// cacheQBlock2Response retains response, whose payloads are sent at szx, the
+// block size negotiated with its request.
+func (b *Engine[C]) cacheQBlock2Response(ctx context.Context, key, identity string, response *pool.Message, mode message.Type,
+	szx SZX,
+) error {
+	_, err := b.cacheQBlock2Notification(ctx, key, identity, response, mode, nil, &q2RequestOrigin{szx: szx})
 	return err
 }
 
@@ -1295,10 +1623,19 @@ func (b *Engine[C]) newQ2SendTransfer(response, stored *pool.Message, size int64
 		message: stored, expires: time.Now().Add(lifetime),
 		size: size, identity: identity, mode: mode, hasRequestMessageID: hasRequestMessageID,
 		observationSlot: generation != nil, requestMessageID: requestMID,
-		sentThrough: -1, delay: b.config.nonDelay(),
+		sentThrough: -1, sentPrefix: -1, delay: b.config.nonDelay(),
 		// WriteNotification sends the first CON payload of a notification
 		// itself and ends this claim when it completes.
 		asyncSendPending: generation != nil && mode == message.Confirmable,
+	}
+	// Fix the progress units before the transfer is published (markSent): a
+	// notification is sent at the block size of its observation
+	// (sendQ2Notification), a response at the one negotiated with its request.
+	switch {
+	case generation != nil:
+		transfer.sentSZX, transfer.hasSentSZX = generation.szx, true
+	case origin != nil:
+		transfer.sentSZX, transfer.hasSentSZX = origin.szx, true
 	}
 	observePresent := response.HasOption(message.Observe)
 	if generation != nil && !observePresent {

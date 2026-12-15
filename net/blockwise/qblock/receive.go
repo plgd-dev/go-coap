@@ -625,11 +625,16 @@ func (b *Engine[C]) prepareQBlock2Response(
 	if observe, observeErr := q2Request.Observe(); observeErr == nil && observe == 0 {
 		b.CancelQBlockObservation(q2Request.Token(), remoteAddr)
 	}
+	// The response is sent at the block size handleQBlock2 negotiates.
+	szx, err := b.q2ResponseSZX(q2Request, maxSZX)
+	if err != nil {
+		return err
+	}
 	// The response of a registration is retained with its claimed
 	// observation slot, which registerCompletedQ1Observation takes over.
 	if err := b.cacheQBlock2ResponseForRequest(r.Context(), q2TransferKey(q2Request, remoteAddr),
 		qTransferKey(q2Request, remoteAddr, nil, true), w.Message(), r.Type(),
-		q2RequestOrigin{claim: claim}); err != nil {
+		q2RequestOrigin{claim: claim, szx: szx}); err != nil {
 		return err
 	}
 	// q2Request has no payload and, when the upload had no Q-Block2 option,
