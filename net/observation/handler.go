@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/plgd-dev/go-coap/v3/internal/observationinstance"
 	"github.com/plgd-dev/go-coap/v3/internal/requestnotsent"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
@@ -146,10 +147,16 @@ func (h *Handler[C]) Handle(w *responsewriter.ResponseWriter[C], r *pool.Message
 // observation handled the message.
 func (h *Handler[C]) HandleNotificationOrNext(w *responsewriter.ResponseWriter[C], r *pool.Message) bool {
 	code, messageID, token := r.Code(), r.MessageID(), r.Token()
-	if o, ok := h.observations.Load(string(r.Token())); ok {
-		if o.handleNotification(r) {
-			return true
-		}
+	if h.dropResponseOfRequest(r) {
+		return true
+	}
+	o, ok := h.observations.Load(string(r.Token()))
+	if instance, bound := observationinstance.From(r.Context()); bound {
+		h.handleBoundNotification(r, o, ok, instance)
+		return true
+	}
+	if ok && o.handleNotification(r) {
+		return true
 	}
 	if h.debug != nil {
 		h.debugf("observation: unmatched notification code=%v mid=%d token=%x; forwarding to next handler", code, messageID, token)
@@ -175,7 +182,17 @@ func (h *Handler[C]) HandleNotificationFrom(r *pool.Message, remoteAddr net.Addr
 
 func (h *Handler[C]) handleNotification(r *pool.Message, remoteAddr net.Addr, checkPeer bool) bool {
 	code, messageID, token := r.Code(), r.MessageID(), r.Token()
+	if h.dropResponseOfRequest(r) {
+		return true
+	}
 	o, ok := h.observations.Load(string(r.Token()))
+	if instance, bound := observationinstance.From(r.Context()); bound {
+		if ok && checkPeer && !o.matchesPeerEndpoint(remoteAddr) {
+			ok = false
+		}
+		h.handleBoundNotification(r, o, ok, instance)
+		return true
+	}
 	if !ok {
 		if h.debug != nil {
 			h.debugf("observation: unknown token code=%v mid=%d token=%x", code, messageID, token)
@@ -196,6 +213,39 @@ func (h *Handler[C]) handleNotification(r *pool.Message, remoteAddr net.Addr, ch
 		h.debugf("observation: notification matched=%t code=%v mid=%d token=%x", matched, code, messageID, token)
 	}
 	return matched
+}
+
+// handleBoundNotification delivers r, a notification bound to the
+// observation instance (see observationinstance), only to that instance, and
+// handle delivers it only while that instance is active: it was fetched for
+// that observation, by a block-wise continuation of a notification (RFC 7959
+// section 2.6). o, when ok, is the observation registered with the token of
+// r. Once the instance has ended, a later observation may have reused the
+// token; r is then dropped, and it is not passed on either, as it answers a
+// request of this client.
+func (h *Handler[C]) handleBoundNotification(r *pool.Message, o *Observation[C], ok bool, instance any) {
+	if ok && any(o) == instance && o.handleNotification(r) {
+		return
+	}
+	if h.debug != nil {
+		h.debugf("observation: drop notification code=%v mid=%d token=%x: its observation ended", r.Code(), r.MessageID(), r.Token())
+	}
+}
+
+// dropResponseOfRequest reports whether r is the response to a request of a
+// Do that a block-wise continuation fetched (see
+// observationinstance.WithoutObservation), and drops it: no Do waits for it
+// any longer, and it is not a notification of any observation, also not of a
+// later one that reuses its token. It is not passed on either, as it answers
+// a request of this client.
+func (h *Handler[C]) dropResponseOfRequest(r *pool.Message) bool {
+	if !observationinstance.ForNoObservation(r.Context()) {
+		return false
+	}
+	if h.debug != nil {
+		h.debugf("observation: drop response code=%v mid=%d token=%x: its request ended", r.Code(), r.MessageID(), r.Token())
+	}
+	return true
 }
 
 func (h *Handler[C]) client() C {
@@ -476,6 +526,8 @@ func (h *Handler[C]) ForgetObservation(token message.Token) bool {
 // GetObservationRequest returns the observation request for token as sent,
 // without its payload: a request for further blocks of a notification carries
 // no payload, also for FETCH (RFC 7959 section 2.7, RFC 9177 section 10.3.3).
+// An observation that has ended, also one whose deregistration still reserves
+// the token, has no request.
 func (h *Handler[C]) GetObservationRequest(token message.Token) (*pool.Message, bool) {
 	obs, ok := h.GetObservationByToken(token)
 	if !ok {
@@ -488,7 +540,11 @@ func (h *Handler[C]) GetObservationRequest(token message.Token) (*pool.Message, 
 	if !bytes.Equal(req.Token, token) {
 		return nil, false
 	}
-	msg := h.cc.AcquireMessage(h.cc.Context())
+	// The request is bound to the observation instance: a block-wise
+	// continuation of a notification then delivers the representation it
+	// fetches to this observation only, not to a later one that reuses the
+	// token.
+	msg := h.cc.AcquireMessage(observationinstance.With(h.cc.Context(), obs))
 	msg.ResetOptionsTo(req.Options)
 	msg.SetCode(req.Code)
 	msg.SetToken(req.Token)
@@ -901,14 +957,23 @@ func (o *Observation[C]) cleanUp() bool {
 	if !removed {
 		return false
 	}
-	o.cancelTransportObservation()
+	o.cancelAtClient()
 	return true
 }
 
-// cancelTransportObservation lets the transport release the state it keeps
-// for the observation, such as a partial notification.
-func (o *Observation[C]) cancelTransportObservation() {
-	if client, supports := any(o.client()).(interface{ CancelObservation(message.Token) }); supports {
+// cancelAtClient lets the client release what it keeps for the observation
+// under its token, such as the transfers of its notifications. The token is
+// free once the observation is removed, and a later observation, request or
+// transfer may reuse it before this runs: a client that implements
+// CancelObservationInstance is told which observation ended, and releases
+// only what that observation owns.
+func (o *Observation[C]) cancelAtClient() {
+	switch client := any(o.client()).(type) {
+	case interface {
+		CancelObservationInstance(message.Token, any)
+	}:
+		client.CancelObservationInstance(o.req.Token, o)
+	case interface{ CancelObservation(message.Token) }:
 		client.CancelObservation(o.req.Token)
 	}
 }
@@ -941,7 +1006,7 @@ func (o *Observation[C]) deregister() {
 		return
 	}
 	cc := o.client()
-	o.cancelTransportObservation()
+	o.cancelAtClient()
 	key := string(o.req.Token)
 	if cc.Context().Err() != nil {
 		o.observationHandler.removeObservation(key, o)
@@ -1059,7 +1124,7 @@ func (o *Observation[C]) endHoldingToken() (release func(), ok bool) {
 	if !o.markCanceled() || !o.active.CompareAndSwap(true, false) {
 		return nil, false
 	}
-	o.cancelTransportObservation()
+	o.cancelAtClient()
 	return o.releaseToken, true
 }
 

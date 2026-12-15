@@ -3,8 +3,10 @@ package client
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1157,6 +1159,112 @@ func TestQBlockObservationHijackedNotificationIsNotReleased(t *testing.T) {
 	cc.ReleaseMessage(owned)
 }
 
+// A notification that the Q-Block2 observation loop dispatches is bound to the
+// observation the loop serves: once that observation has ended and a later one
+// reuses the token, the notification is dropped, not delivered to the later
+// one.
+func TestQBlockObservationNotificationNotDeliveredToLaterObservation(t *testing.T) {
+	cc, session := newTestConnWithSession(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	token := message.Token("q-reuse")
+	response := func(observe uint32, body string) *pool.Message {
+		r := cc.AcquireMessage(ctx)
+		r.SetCode(codes.Content)
+		r.SetToken(token)
+		r.SetObserve(observe)
+		r.SetBody(bytes.NewReader([]byte(body)))
+		return r
+	}
+	// observe registers an observation with token, and returns the bodies
+	// delivered to it; the server accepts it with Observe value observe.
+	var mutex sync.Mutex
+	bodies := func(delivered *[]string) []string {
+		mutex.Lock()
+		defer mutex.Unlock()
+		return slices.Clone(*delivered)
+	}
+	observe := func(observe uint32) *[]string {
+		var delivered []string
+		req, err := cc.NewObserveRequest(ctx, "/q")
+		require.NoError(t, err)
+		defer cc.ReleaseMessage(req)
+		req.SetType(message.NonConfirmable)
+		req.SetToken(token)
+		written := session.writtenCount()
+		registered := make(chan error, 1)
+		go func() {
+			_, observeErr := cc.DoObserve(req, func(n *pool.Message) {
+				body, readErr := n.ReadBody()
+				if readErr != nil {
+					body = []byte(readErr.Error())
+				}
+				mutex.Lock()
+				defer mutex.Unlock()
+				delivered = append(delivered, string(body))
+			})
+			registered <- observeErr
+		}()
+		require.Eventually(t, func() bool { return session.writtenCount() > written }, 5*time.Second, time.Millisecond)
+		accepted := response(observe, "registered")
+		require.True(t, cc.observationHandler.HandleNotification(accepted))
+		cc.ReleaseMessage(accepted)
+		require.NoError(t, <-registered)
+		return &delivered
+	}
+
+	first := observe(1)
+	// The loop holds the request of the observation it serves.
+	req, ok := cc.observationHandler.GetObservationRequest(token)
+	require.True(t, ok)
+	defer cc.ReleaseMessage(req)
+
+	// The observation ends, and a later one reuses the token, before the loop
+	// opens its exchange and dispatches a completed notification. The loop
+	// then stops: it would otherwise take the notifications of the later
+	// observation, and drop them as notifications of the one it serves.
+	require.True(t, cc.observationHandler.ForgetObservation(token))
+	later := observe(2)
+	exchange, err := cc.OpenQBlockExchange(ctx, token)
+	require.NoError(t, err)
+	defer exchange.Close()
+	keepRunning := make(chan bool, 1)
+	go func() {
+		_, _, running := cc.advanceQBlockObservation(req, blockwise.SZX1024, exchange, response(3, "of the ended observation"), qBlockNotificationSequence{})
+		keepRunning <- running
+	}()
+	select {
+	case running := <-keepRunning:
+		require.False(t, running, "the loop of an ended observation must stop")
+	case <-time.After(time.Second):
+		exchange.Close()
+		<-keepRunning
+		require.Fail(t, "the loop of an ended observation must stop, not wait for the next notification")
+	}
+
+	require.Equal(t, []string{"registered"}, bodies(first))
+	require.Equal(t, []string{"registered"}, bodies(later),
+		"a notification of the ended observation must not reach the later one")
+
+	// A notification of the ended observation that arrives while the later
+	// observation holds the Q-Block exchange of the token neither takes the
+	// exchange nor reports it as in use.
+	exchange.Close()
+	held, err := cc.OpenQBlockExchange(ctx, token)
+	require.NoError(t, err)
+	defer held.Close()
+	var reported atomic.Int32
+	cc.errors = func(error) { reported.Add(1) }
+	ended := cc.AcquireMessage(req.Context())
+	ended.SetToken(token)
+	notification := response(4, "of the ended observation")
+	defer cc.ReleaseMessage(notification)
+	opened, initial := cc.prepareQBlockNotification(ended, notification)
+	require.Nil(t, opened)
+	require.Nil(t, initial)
+	require.Zero(t, reported.Load())
+}
+
 func TestHandleResponseDoesNotMatchRequestCodeToPendingToken(t *testing.T) {
 	cc, _ := newTestConnWithSession(t)
 	ctx := context.Background()
@@ -1886,4 +1994,124 @@ func TestLegacyACKBlock2ContinuationDroppedByMonitorLeavesBlockPending(t *testin
 	require.True(t, acknowledged())
 	_, pending = cc.midHandlerContainer.Load(1)
 	require.False(t, pending)
+}
+
+// The Q-Block route of an observation stays open for a while after the
+// observation has ended: until CancelObservation closes it. A response with
+// the token that arrives meanwhile may answer a later registration with the
+// same token: the route does not take it, so it reaches that registration.
+func TestQBlockRouteOfEndedObservationDoesNotTakeLaterResponse(t *testing.T) {
+	cc, session := newTestConnWithSession(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	token := message.Token("q-route")
+	register := func(accept func(*pool.Message)) error {
+		req, err := cc.NewObserveRequest(ctx, "/q")
+		require.NoError(t, err)
+		defer cc.ReleaseMessage(req)
+		req.SetType(message.NonConfirmable)
+		req.SetToken(token)
+		written := session.writtenCount()
+		registered := make(chan error, 1)
+		go func() {
+			_, observeErr := cc.DoObserve(req, func(*pool.Message) {})
+			registered <- observeErr
+		}()
+		require.Eventually(t, func() bool { return session.writtenCount() > written }, 5*time.Second, time.Millisecond)
+		accepted := cc.AcquireMessage(ctx)
+		defer cc.ReleaseMessage(accepted)
+		accepted.SetCode(codes.Content)
+		accepted.SetType(message.NonConfirmable)
+		accepted.SetToken(token)
+		accepted.SetObserve(1)
+		accepted.SetBody(bytes.NewReader([]byte("registered")))
+		accept(accepted)
+		select {
+		case err = <-registered:
+			return err
+		case <-time.After(time.Second):
+			return errors.New("the registration got no response")
+		}
+	}
+	require.NoError(t, register(func(accepted *pool.Message) {
+		require.True(t, cc.observationHandler.HandleNotification(accepted))
+	}))
+	ended, ok := cc.observationHandler.GetObservationByToken(token)
+	require.True(t, ok)
+	require.True(t, cc.observationHandler.ForgetObservation(token))
+	// The route of the observation that ended is still open.
+	route, err := cc.openQBlockExchange(ctx, token, ended)
+	require.NoError(t, err)
+	defer route.Close()
+
+	require.NoError(t, register(func(accepted *pool.Message) {
+		w := responsewriter.New(cc.AcquireMessage(ctx), cc)
+		defer cc.ReleaseMessage(w.Message())
+		cc.handle(w, accepted)
+	}), "the route of the ended observation must not take the response to the later registration")
+	select {
+	case <-route.done:
+	default:
+		require.Fail(t, "the route of the ended observation is closed")
+	}
+}
+
+// qTestObservation is an observation instance (see observationinstance) that
+// ends when its ended flag is set.
+type qTestObservation struct {
+	ended atomic.Bool
+}
+
+func (o *qTestObservation) Canceled() bool { return o.ended.Load() }
+
+// An observation that ended frees its token, and a later observation or
+// request may open a Q-Block route with it before the end of the earlier
+// observation is released: that release closes only the route of the ended
+// observation, not the route that reuses the token.
+func TestQBlockEndOfObservationKeepsRouteThatReusesToken(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		later any
+	}{
+		{name: "later observation", later: &qTestObservation{}},
+		{name: "request"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cc := &Conn{session: qContextSession{ctx: context.Background()}, messagePool: pool.New(0, 0)}
+			cc.Client = netclient.New[*Conn](cc, nil, message.GetToken, nil)
+			token := message.Token("observe")
+			earlier := &qTestObservation{}
+			_, err := cc.openQBlockExchange(context.Background(), token, earlier)
+			require.NoError(t, err)
+			earlier.ended.Store(true)
+
+			// A response with the token, which the route of the ended
+			// observation does not take, closes that route.
+			resp := cc.AcquireMessage(context.Background())
+			resp.SetCode(codes.Content)
+			resp.SetToken(token)
+			require.False(t, cc.routeQBlockResponse(resp))
+			cc.ReleaseMessage(resp)
+			require.Empty(t, cc.qRoutes)
+
+			later, err := cc.openQBlockExchange(context.Background(), token, tc.later)
+			require.NoError(t, err)
+			cc.CancelObservationInstance(token, earlier)
+			select {
+			case <-later.done:
+				require.FailNow(t, "the end of the earlier observation closed the route that reuses its token")
+			default:
+			}
+			require.Same(t, later, cc.qRoutes[string(token)])
+
+			if tc.later != nil {
+				// The end of the later observation closes its own route.
+				cc.CancelObservationInstance(token, tc.later)
+			} else {
+				later.Close()
+			}
+			require.Empty(t, cc.qRoutes)
+			require.Zero(t, cc.qActiveRoutes)
+		})
+	}
 }

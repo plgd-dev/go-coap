@@ -113,7 +113,12 @@ func TestNotificationRetrievalIsLimitedBySendingMessagesCache(t *testing.T) {
 	defer bw.cc.ReleaseMessage(sent)
 	sent.SetCode(codes.GET)
 	sent.SetToken(message.Token{0x02})
-	_, _, err := bw.handleObserveResponse(sent, nil)
+	notification := bw.cc.AcquireMessage(t.Context())
+	defer bw.cc.ReleaseMessage(notification)
+	notification.SetCode(codes.Content)
+	notification.SetToken(message.Token{0x02})
+	notification.SetObserve(2)
+	_, _, err := bw.handleObserveResponse(sent, notification, nil)
 	require.ErrorIs(t, err, ErrSendingMessagesCacheFull)
 	require.Equal(t, 1, bw.sendingMessagesCache.Length())
 }

@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/plgd-dev/go-coap/v3/internal/observationidentity"
@@ -12,6 +13,7 @@ import (
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
 	"github.com/plgd-dev/go-coap/v3/net/blockwise"
+	"github.com/plgd-dev/go-coap/v3/net/client"
 	"github.com/plgd-dev/go-coap/v3/net/observation"
 	"github.com/plgd-dev/go-coap/v3/net/oscore"
 )
@@ -27,6 +29,20 @@ type udpOSCOREExchange struct {
 	cancelContext  *oscore.Context
 	cancelExchange oscore.Exchange
 	cancelExpires  time.Time
+	// owner is the observation that the exchange registers, as the
+	// observation handler knows it, or nil.
+	owner any
+}
+
+// releasedWith reports whether e is released with observation, an ended
+// observation with the token of e: when e is the exchange of a registration
+// that observation owns, or of a registration that has no owner. Every
+// registration of the observation handler has an owner (see
+// oscoreRegistrationOwner), so a registration without one was sent with Do:
+// the release goes by the token for it, as it did before owners were
+// recorded.
+func (e udpOSCOREExchange) releasedWith(observation any) bool {
+	return e.observe && (e.owner == observation || e.owner == nil && e.exchange.IsObserve())
 }
 
 type udpOSCOREExchangeRecord struct {
@@ -186,6 +202,124 @@ func (cc *Conn) requiresOSCOREResponse(token message.Token) bool {
 		cc.hasPendingOSCOREObservation(key, exchange))
 }
 
+// oscoreRegistrationOwner returns the observation that req
+// registers, when registration is set: the active observation of the
+// observation handler with the token, which it stores before it sends the
+// registration. When no such observation is active, it returns
+// endedOSCORERegistrationOwner for a registration of the observation handler,
+// whose observation has ended, and nil for one that a caller sends with Do.
+// It returns nil for another request.
+func (cc *Conn) oscoreRegistrationOwner(req *pool.Message, registration bool) any {
+	if !registration || cc.observationHandler == nil {
+		return nil
+	}
+	if cc.beforeOSCORERegistrationOwnerLookup != nil {
+		cc.beforeOSCORERegistrationOwnerLookup()
+	}
+	o, ok := cc.observationHandler.GetObservationByToken(req.Token())
+	if cc.afterOSCORERegistrationOwnerLookup != nil {
+		cc.afterOSCORERegistrationOwnerLookup()
+	}
+	if ok {
+		return o
+	}
+	if cc.isManagedOSCORERegistration(req) {
+		return endedOSCORERegistrationOwner
+	}
+	return nil
+}
+
+// endedOSCOREObservation stands for an observation that has ended.
+type endedOSCOREObservation struct{ _ byte }
+
+// endedOSCORERegistrationOwner is the owner of a registration of the
+// observation handler whose observation has ended before its owner was looked
+// up. Its release may have run already and found nothing, so the
+// registration must not wait for it: no observation is ever this owner, so
+// the registration is released, or its exchange expires, as one whose owner
+// has ended.
+var endedOSCORERegistrationOwner any = &endedOSCOREObservation{}
+
+// isManagedOSCORERegistration reports whether req is a registration that the
+// observation handler sends for an observation (see doObserve), not one that
+// a caller sends with Do, also with a message that it passed to DoObserve
+// before. The registration is found by its token, as its body may be sent in
+// blocks, each a message of its own.
+func (cc *Conn) isManagedOSCORERegistration(req *pool.Message) bool {
+	return cc.oscoreManagedRegistrations.marked(string(req.Token()))
+}
+
+// observeManaged runs register, which sends req as the registration of an
+// observation, with the token of req marked as such (see
+// isManagedOSCORERegistration). The mark is kept by the connection, not in
+// req, which belongs to the caller and may be sent again with Do once the
+// registration is answered or given up. Each registration with the token
+// holds the mark until it returns, so one that gives up, e.g. as another one
+// took the token, does not remove the mark of the other. A request that
+// reuses the token while a registration is sent is marked as well: a token is
+// not used by two requests at once.
+func (cc *Conn) observeManaged(req *pool.Message, register func() (client.Observation, error)) (client.Observation, error) {
+	token := string(req.Token())
+	cc.oscoreManagedRegistrations.add(token)
+	defer cc.oscoreManagedRegistrations.remove(token)
+	return register()
+}
+
+// oscoreRegistrationMarks counts, by token, the registrations that doObserve
+// is sending.
+type oscoreRegistrationMarks struct {
+	mu     sync.Mutex
+	counts map[string]int
+}
+
+func (m *oscoreRegistrationMarks) add(token string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.counts == nil {
+		m.counts = make(map[string]int)
+	}
+	m.counts[token]++
+}
+
+func (m *oscoreRegistrationMarks) remove(token string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.counts[token] <= 1 {
+		delete(m.counts, token)
+		return
+	}
+	m.counts[token]--
+}
+
+func (m *oscoreRegistrationMarks) marked(token string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.counts[token] > 0
+}
+
+// isOSCOREObservationExchangeActive reports whether a notification may keep
+// exchange, the OSCORE exchange with key, from expiring: when it is the
+// exchange of a registration that has no owner, or whose owner is still the
+// active observation of the observation handler. The owner can end before or
+// while its registration is sent, and its release then lets the exchange
+// expire, or finds nothing, as the exchange is not published yet. A
+// registration is published with an expiry, and a notification must not lift
+// it once the owner has ended. The observation handler makes an observation
+// inactive before it lets the connection release it under oscoreMu: when the
+// owner is active here, that release runs after this and lets the exchange
+// expire. The handler does not call the connection while it looks the
+// observation up, so oscoreMu may be held.
+func (cc *Conn) isOSCOREObservationExchangeActive(key string, exchange udpOSCOREExchange) bool {
+	if !exchange.observe {
+		return false
+	}
+	if exchange.owner == nil {
+		return true
+	}
+	o, ok := cc.observationHandler.GetObservationByToken(message.Token(key))
+	return ok && any(o) == exchange.owner
+}
+
 func (cc *Conn) hasPendingOSCOREObservation(token string, exchange udpOSCOREExchange) bool {
 	if !exchange.observe || cc.observationHandler == nil {
 		return false
@@ -200,6 +334,7 @@ func (cc *Conn) trackOSCOREExchange(
 	key := oscore.ExchangeTrackerKey(req.Token())
 	observeValue, observeErr := req.Options().Observe()
 	isObserveRequest := observeErr == nil
+	owner := cc.oscoreRegistrationOwner(req, isObserveRequest && observeValue == 0)
 	expires := time.Now().Add(ExchangeLifetime)
 	cc.oscoreMu.Lock()
 	previous, hadPrevious := cc.oscoreExchanges[key]
@@ -232,6 +367,7 @@ func (cc *Conn) trackOSCOREExchange(
 		qBlock2:  req.HasOption(message.QBlock2),
 		proxied:  req.HasOption(message.ProxyURI),
 		expires:  expires,
+		owner:    owner,
 	}
 	if isObserveRequest && observeValue == 1 && hadPrevious && previous.observe {
 		next = previous
@@ -442,7 +578,7 @@ func (cc *Conn) updateOSCOREExchangeResponse(
 	if usedCancelExchange && current.cancelExchange != exchange.cancelExchange {
 		return oscore.ErrInvalidOSCOREMessage
 	}
-	if current.observe && !usedCancelExchange && hasObserve {
+	if !usedCancelExchange && hasObserve && cc.isOSCOREObservationExchangeActive(key, current) {
 		current.expires = time.Time{}
 	}
 	qBlock2More := !usedCancelExchange && !hasObserve && qBlockResponseHasMore(options)

@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/plgd-dev/go-coap/v3/internal/observationinstance"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
@@ -208,6 +209,10 @@ type qBlockRoute struct {
 	messageLimit int64
 	messageReady chan struct{}
 	done         chan struct{}
+	// observation is the observation instance whose notifications the
+	// route receives (see observationinstance), or nil. It does not change
+	// once the route is opened.
+	observation any
 }
 
 // qBlockQueuedResponse is a response queued in a qBlockRoute, with the time it
@@ -427,6 +432,12 @@ func (r *qBlockRoute) closeWithError(err error) {
 	r.messages = nil
 }
 
+// observationEnded reports whether the route receives the notifications of
+// an observation that has ended.
+func (r *qBlockRoute) observationEnded() bool {
+	return r.observation != nil && observationinstance.Ended(r.observation)
+}
+
 func (cc *Conn) failQBlockRoute(token message.Token, err error) {
 	cc.qRoutesMu.Lock()
 	route := cc.qRoutes[string(token)]
@@ -457,6 +468,17 @@ func (r *qBlockRoute) RetireAliases(token message.Token) {
 
 // OpenQBlockExchange reserves a full token for the lifetime of a Q body.
 func (cc *Conn) OpenQBlockExchange(ctx context.Context, token message.Token) (blockwise.QBlockExchange, error) {
+	route, err := cc.openQBlockExchange(ctx, token, nil)
+	if err != nil {
+		// Not a nil *qBlockRoute in a non-nil interface.
+		return nil, err
+	}
+	return route, nil
+}
+
+// openQBlockExchange is OpenQBlockExchange for a route that receives the
+// notifications of the observation instance, if not nil.
+func (cc *Conn) openQBlockExchange(ctx context.Context, token message.Token, instance any) (*qBlockRoute, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -486,6 +508,7 @@ func (cc *Conn) OpenQBlockExchange(ctx context.Context, token message.Token) (bl
 		cc: cc, contextDone: ctx.Done(), tokens: map[string]struct{}{key: {}},
 		maxTokens:    qRouteMaxTokens(cc.qParameters.MaxPayloads),
 		messageLimit: max(32, 2*cc.qParameters.MaxPayloads), messageReady: make(chan struct{}, 1), done: make(chan struct{}),
+		observation: instance,
 	}
 	route.stopContext = context.AfterFunc(ctx, func() { route.closeWithError(ctx.Err()) })
 	cc.qRoutes[key] = route
@@ -501,6 +524,15 @@ func (cc *Conn) routeQBlockResponse(msg *pool.Message) bool {
 	route := cc.qRoutes[string(msg.Token())]
 	cc.qRoutesMu.Unlock()
 	if route == nil {
+		return false
+	}
+	if route.observationEnded() {
+		// The observation has ended, and CancelObservationInstance is
+		// about to close its route. The response may answer a later
+		// request or registration with the token, so the route does not
+		// take it: it is closed now, and the response is dispatched by its
+		// token.
+		route.Close()
 		return false
 	}
 	cc.qBlockPeerProgress()
@@ -817,21 +849,68 @@ func qBlockNotificationFresher(a, b qBlockQueuedResponse) bool {
 	return observeNewer(va, vb)
 }
 
-// CancelObservation releases any partial notification and its recovery aliases.
+// CancelObservation releases any partial notification and its recovery
+// aliases. See CancelObservationInstance.
 func (cc *Conn) CancelObservation(token message.Token) {
+	cc.CancelObservationInstance(token, nil)
+}
+
+// CancelObservationInstance releases any partial notification of the
+// observation with token that has ended, and its recovery aliases:
+// observation is that observation, as the observation handler passes it, or
+// nil when it is not known. The token is free once the observation ended, so
+// only what the observation owns is released, not the transfers or the
+// Q-Block route of a later observation or request that reuses the token, and
+// neither their OSCORE exchanges (see expireOSCOREObservationExchangesLocked).
+func (cc *Conn) CancelObservationInstance(token message.Token, observation any) {
+	if cc.blockWise != nil {
+		// A later observation may reuse the token: no continuation of a
+		// notification of this one may deliver to it.
+		cc.blockWise.CancelNotificationContinuations(token, observation)
+	}
 	cc.qRoutesMu.Lock()
 	route := cc.qRoutes[string(token)]
 	cc.qRoutesMu.Unlock()
-	if route != nil {
+	if route != nil && (observation == nil || route.observation == observation) {
 		route.Close()
 	}
 	cc.oscoreMu.Lock()
-	delete(cc.oscoreObservations, string(token))
-	if exchange, ok := cc.oscoreExchanges[string(token)]; ok && exchange.observe {
-		exchange.expires = time.Now().Add(ExchangeLifetime)
-		cc.oscoreExchanges[string(token)] = exchange
+	defer cc.oscoreMu.Unlock()
+	key := string(token)
+	if observation == nil {
+		delete(cc.oscoreObservations, key)
+		if exchange, ok := cc.oscoreExchanges[key]; ok && exchange.observe {
+			exchange.expires = time.Now().Add(ExchangeLifetime)
+			cc.oscoreExchanges[key] = exchange
+		}
+		return
 	}
-	cc.oscoreMu.Unlock()
+	cc.expireOSCOREObservationExchangesLocked(key, observation)
+}
+
+// expireOSCOREObservationExchangesLocked lets the OSCORE exchanges of the
+// registration of observation with key expire, the current one and those
+// that a request still pending would restore if it is not sent, and so the
+// exchanges of a registration with the token that has no owner (see
+// releasedWith). The exchange of a later observation or request with the
+// token is kept, and so is any
+// OSCORE binding of an observation that the peer registered: those belong to
+// the peer, not to this observation.
+func (cc *Conn) expireOSCOREObservationExchangesLocked(key string, observation any) {
+	current, ok := cc.oscoreExchanges[key]
+	if !ok {
+		return
+	}
+	expires := time.Now().Add(ExchangeLifetime)
+	if current.releasedWith(observation) {
+		current.expires = expires
+		cc.oscoreExchanges[key] = current
+	}
+	for record := current.record; record != nil; record = record.previous {
+		if record.exchange.releasedWith(observation) {
+			record.exchange.expires = expires
+		}
+	}
 }
 
 func (cc *Conn) startQBlockNotification(msg *pool.Message) bool {
@@ -884,13 +963,21 @@ func (cc *Conn) prepareQBlockNotification(req, msg *pool.Message) (blockwise.QBl
 	if msg.Type() == message.NonConfirmable {
 		req.SetType(message.NonConfirmable)
 	}
-	exchange, err := cc.OpenQBlockExchange(cc.Context(), req.Token())
+	// An observation that has ended does not take the token of the Q-Block
+	// exchange, which a later observation with the same token may need.
+	if cc.qBlockObservationEnded(req) {
+		cc.ReleaseMessage(req)
+		return nil, nil
+	}
+	instance, _ := observationinstance.From(req.Context())
+	exchange, err := cc.openQBlockExchange(cc.Context(), req.Token(), instance)
 	if err != nil {
 		cc.ReleaseMessage(req)
 		cc.errors(err)
 		return nil, nil
 	}
-	if _, active := cc.observationHandler.GetObservationByToken(req.Token()); !active {
+	// The observation may end while the exchange is opened.
+	if cc.qBlockObservationEnded(req) {
 		exchange.Close()
 		cc.ReleaseMessage(req)
 		return nil, nil
@@ -973,14 +1060,21 @@ func (cc *Conn) advanceQBlockObservation(req *pool.Message, szx blockwise.SZX, e
 			sequence.lastEvent = time.Now()
 			sequence.authenticated, sequence.hasAuthenticated = observation.AuthenticatedSequenceNumber(response.Context())
 		}
+		bindQBlockNotification(req, response)
 		generation := response.Generation()
 		// Notifications are delivered outside the reader loop, so track them
 		// like handlers; once processing has stopped the observation ends.
 		// After the stop a notification still runs while another handler runs
 		// (see client.ReceivedMessageReader.RunHandler), so only a long-running
 		// handler, not the stream of notifications, can hold up shutdown.
+		// A notification bound to an ended observation is taken and dropped,
+		// so the result of HandleNotification does not tell that the loop's
+		// observation ended: check it, or the loop would take the
+		// notifications of a later observation that reuses the token.
 		var active bool
-		cc.runReceivedMessageHandler(func() { active = cc.observationHandler.HandleNotification(response) })
+		cc.runReceivedMessageHandler(func() {
+			active = cc.observationHandler.HandleNotification(response) && !cc.qBlockObservationEnded(req)
+		})
 		cc.messagePool.ReleaseMessageIfNotHijacked(response, generation)
 		if !active {
 			return nil, sequence, false
@@ -991,6 +1085,29 @@ func (cc *Conn) advanceQBlockObservation(req *pool.Message, szx blockwise.SZX, e
 		return nil, sequence, false
 	}
 	return next, sequence, true
+}
+
+// qBlockObservationEnded reports whether the observation that req, as
+// GetObservationRequest returns it, belongs to has ended: the observation
+// instance req is bound to, not whichever observation now has its token.
+func (cc *Conn) qBlockObservationEnded(req *pool.Message) bool {
+	if instance, bound := observationinstance.From(req.Context()); bound {
+		return observationinstance.Ended(instance)
+	}
+	_, active := cc.observationHandler.GetObservationByToken(req.Token())
+	return !active
+}
+
+// bindQBlockNotification binds response, a notification of the observation
+// that req, as GetObservationRequest returns it, belongs to, to the
+// observation instance req is bound to (see observationinstance). The
+// observation handler then delivers it to that observation only, and only
+// while it is active, not to a later one that reuses the token after this one
+// ended.
+func bindQBlockNotification(req, response *pool.Message) {
+	if instance, bound := observationinstance.From(req.Context()); bound {
+		response.SetContext(observationinstance.With(response.Context(), instance))
+	}
 }
 
 func (cc *Conn) stopQBlockObservationOnError(token message.Token, err error) bool {

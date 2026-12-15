@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/plgd-dev/go-coap/v3/internal/deregistration"
+	"github.com/plgd-dev/go-coap/v3/internal/observationinstance"
 	"github.com/plgd-dev/go-coap/v3/internal/writecontext"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
@@ -581,6 +582,15 @@ type Conn struct {
 	oscoreRequests                                map[int32]udpOSCORERequest
 	oscoreResponses                               map[int32]udpOSCOREResponse
 	oscoreObservations                            map[string]udpOSCORERequestContext
+	// oscoreManagedRegistrations marks the tokens of the registrations that
+	// doObserve is sending.
+	oscoreManagedRegistrations oscoreRegistrationMarks
+	// beforeOSCORERegistrationOwnerLookup and
+	// afterOSCORERegistrationOwnerLookup, when set, run before and after the
+	// owner of a registration is looked up, before the registration is
+	// published. Tests only.
+	beforeOSCORERegistrationOwnerLookup func()
+	afterOSCORERegistrationOwnerLookup  func()
 
 	localAddr atomic.Pointer[net.IP]
 
@@ -1075,6 +1085,10 @@ func (cc *Conn) doInternal(req *pool.Message) (_ *pool.Message, err error) {
 		return nil, err
 	}
 	defer func() {
+		// The rest of the response that a block-wise continuation fetches
+		// is not delivered by the token once the handler is removed (see
+		// blockwise.EndResponseWait).
+		blockwise.EndResponseWait(req.Context())
 		err = removeHandler(err)
 	}()
 
@@ -1356,7 +1370,9 @@ func (cc *Conn) doObserve(req *pool.Message, observeFunc func(req *pool.Message)
 		return nil, err
 	}
 	if !useQ {
-		return observationOrNil(cc.observationHandler.NewObservation(req, observeFunc))
+		return cc.observeManaged(req, func() (client.Observation, error) {
+			return observationOrNil(cc.observationHandler.NewObservation(req, observeFunc))
+		})
 	}
 	// Reject a body Q-Block1 would not send before the observation copies it.
 	if err = checkQBlockRequestBodySize(req); err != nil {
@@ -1364,7 +1380,9 @@ func (cc *Conn) doObserve(req *pool.Message, observeFunc func(req *pool.Message)
 	}
 	// Cancel repeats the registration as the caller made it, without the
 	// Q-Block2 option and the Request-Tag that Q-Block adds.
-	return observationOrNil(cc.observationHandler.NewObservationWithPrepare(req, cc.prepareQObservation, observeFunc))
+	return cc.observeManaged(req, func() (client.Observation, error) {
+		return observationOrNil(cc.observationHandler.NewObservationWithPrepare(req, cc.prepareQObservation, observeFunc))
+	})
 }
 
 // observationOrNil returns a nil interface, not a typed nil, when the
@@ -2079,7 +2097,9 @@ func (cc *Conn) handleTokenlessResponse(rw *responsewriter.ResponseWriter[*Conn]
 	if len(rm.Token()) != 0 {
 		return false
 	}
-	h, ok := cc.tokenlessHandler.Load(true)
+	// The rest of the response to a tokenless Do that returned is not
+	// delivered to a later tokenless Do.
+	h, ok := cc.tokenlessHandler.LoadForResponse(rm, true)
 	if !ok {
 		return false
 	}
@@ -2091,6 +2111,11 @@ func (cc *Conn) handleTokenlessResponse(rw *responsewriter.ResponseWriter[*Conn]
 }
 
 func (cc *Conn) handleTokenResponse(rw *responsewriter.ResponseWriter[*Conn], rm *pool.Message) bool {
+	if _, bound := observationinstance.From(rm.Context()); bound {
+		// A notification that a block-wise continuation fetched answers
+		// no request with its token: only its observation takes it.
+		return false
+	}
 	// A late notification on the token of a deregistration is not its
 	// response: it is handled as unmatched.
 	h, ok := deregistration.LoadResponseHandler(cc.deregistrations, cc.tokenHandlerContainer, rm, true)
