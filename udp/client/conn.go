@@ -2123,6 +2123,8 @@ func (cc *Conn) handleTokenResponse(rw *responsewriter.ResponseWriter[*Conn], rm
 		return false
 	}
 	if cc.debug != nil {
+		// TestOSCOREUDPUnprotectedResponseWithCollidingTokenIsRejected waits for this
+		// line (its text and the token=%x format) before it sends its control response.
 		cc.debugf("udp receive: response matched token handler: code=%v type=%v mid=%d token=%x", rm.Code(), rm.Type(), rm.MessageID(), rm.Token())
 	}
 	h(rw, rm)
@@ -2136,6 +2138,8 @@ func (cc *Conn) handleUnmatchedResponse(
 ) bool {
 	code, typ, messageID, token := rm.Code(), rm.Type(), rm.MessageID(), rm.Token()
 	if cc.debug != nil {
+		// TestOSCOREUDPUnprotectedResponseWithCollidingTokenIsRejected waits for this
+		// line (its text and the token=%x format) before it sends its control response.
 		cc.debugf("udp receive: response observation dispatch: code=%v type=%v mid=%d token=%x", code, typ, messageID, token)
 	}
 	var matched bool
