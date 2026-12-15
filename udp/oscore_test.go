@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/plgd-dev/go-coap/v3/internal/testutil"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/noresponse"
@@ -2135,8 +2136,8 @@ func TestOSCOREUDPClassicBlock2RequiresETag(t *testing.T) {
 }
 
 // A peer sees the token of a protected request in the clear, so an unprotected
-// response carrying a different token must not answer that request even when
-// both tokens resolve to the same lookup key.
+// response carrying a different token must not answer that request (RFC 7252
+// section 5.3.2), even when both tokens share the deprecated Token.Hash.
 func TestOSCOREUDPUnprotectedResponseWithCollidingTokenIsRejected(t *testing.T) {
 	peer, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1")})
 	require.NoError(t, err)
@@ -2148,8 +2149,8 @@ func TestOSCOREUDPUnprotectedResponseWithCollidingTokenIsRejected(t *testing.T) 
 	defer func() { require.NoError(t, cc.Close()) }()
 
 	requestToken := message.Token{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07}
-	// Shares a CRC64-ISO checksum with requestToken.
 	forgedToken := message.Token{0x42, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0xf7}
+	require.Equal(t, testutil.TokenHash(requestToken), testutil.TokenHash(forgedToken), "the tokens must share a hash")
 
 	peerDone := make(chan error, 1)
 	require.NoError(t, peer.SetReadDeadline(time.Now().Add(5*time.Second)))
