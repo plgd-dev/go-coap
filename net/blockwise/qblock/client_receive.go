@@ -1043,15 +1043,65 @@ func (s *q2BodyReceiver[C]) observes() bool {
 	return err == nil && observe == 0
 }
 
+// partialBlock2 tells whether response carries an RFC 7959 Block2 option that
+// does not describe a whole body: NUM is not 0 or M is set. A Q-Block exchange
+// cannot fetch the other blocks, so such a response must not be taken as the
+// whole body. An invalid Block2 counts as partial on purpose, since the body it
+// describes is unknown: a repeated Block2 option, a value longer than 3 bytes
+// (RFC 7959 §2.1) and an undecodable value, including the reserved SZX 7 (RFC
+// 7959 §2.2).
+func partialBlock2(response *pool.Message) bool {
+	count := 0
+	for _, option := range response.Options() {
+		if option.ID != message.Block2 {
+			continue
+		}
+		count++
+		if count > 1 || len(option.Value) > 3 {
+			return true
+		}
+	}
+	if count == 0 {
+		return false
+	}
+	value, err := response.GetOptionUint32(message.Block2)
+	if err != nil {
+		return true
+	}
+	_, num, more, err := DecodeQBlockOption(value)
+	return err != nil || num != 0 || more
+}
+
+// partialBlock2Error is the error of a response with a partial or invalid
+// Block2 (see partialBlock2) and without Q-Block2. When first, the response
+// answers the request before any Q-Block payload was received; a 4.02 (Bad
+// Option) then also tells that the peer does not know a Q-Block option, which
+// is critical (RFC 7252 §5.4.1, RFC 9177 §4.1), so its error matches
+// ErrQBlockUnsupported too. A peer that already sent Q-Block2 payloads does
+// support Q-Block.
+func partialBlock2Error(code codes.Code, first bool) error {
+	err := fmt.Errorf("%w: %v with partial or invalid RFC 7959 Block2", ErrInvalidOptionBlock2, code)
+	if first && code == codes.BadOption {
+		return errors.Join(ErrQBlockUnsupported, err)
+	}
+	return err
+}
+
 func (s *q2BodyReceiver[C]) unblocked(response *pool.Message) (*pool.Message, error) {
-	if s.registrationTerminal(response) ||
-		response.Code() >= codes.BadRequest && response.Code() != codes.BadOption {
+	partial := partialBlock2(response)
+	if !partial && (s.registrationTerminal(response) ||
+		response.Code() >= codes.BadRequest && response.Code() != codes.BadOption) {
 		response.SetToken(s.req.Token())
 		return response, nil
 	}
 
+	code := response.Code()
 	s.b.cc.ReleaseMessage(response)
-	if s.assembly == nil && !s.abandoned {
+	first := s.assembly == nil && !s.abandoned
+	if partial {
+		return nil, partialBlock2Error(code, first)
+	}
+	if first {
 		return nil, ErrQBlockUnsupported
 	}
 	return nil, ErrInvalidOptionBlock2

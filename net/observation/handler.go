@@ -638,6 +638,32 @@ type Observation[C Client] struct {
 	}
 }
 
+// NotificationSequence is the state that orders the notifications of an
+// observation (RFC 7641 §3.4).
+type NotificationSequence struct {
+	// Observe is the Observe value of the newest accepted notification.
+	Observe uint32
+	// LastEvent is when it was accepted; zero before the first notification.
+	LastEvent time.Time
+	// AuthenticatedSequence is the newest authenticated sequence number, if
+	// HasAuthenticatedSequence is set.
+	AuthenticatedSequence    uint64
+	HasAuthenticatedSequence bool
+}
+
+// NotificationSequence returns the state that orders the observation's
+// notifications.
+func (o *Observation[C]) NotificationSequence() NotificationSequence {
+	o.private.mutex.Lock()
+	defer o.private.mutex.Unlock()
+	return NotificationSequence{
+		Observe:                  o.private.obsSequence,
+		LastEvent:                o.private.lastEvent,
+		AuthenticatedSequence:    o.private.authenticatedSequence,
+		HasAuthenticatedSequence: o.private.hasAuthenticatedSequence,
+	}
+}
+
 func (o *Observation[C]) matchesPeerEndpoint(remoteAddr net.Addr) bool {
 	return o.peerEndpoint != "" && remoteAddr != nil && o.peerEndpoint == remoteAddr.String()
 }

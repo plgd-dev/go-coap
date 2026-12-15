@@ -213,6 +213,11 @@ type qBlockRoute struct {
 	// route receives (see observationinstance), or nil. It does not change
 	// once the route is opened.
 	observation any
+	// observationToken is the observation's token when the route receives
+	// the notifications of an observation (see prepareQBlockNotification),
+	// and empty for the responses of a request exchange. It is set before the
+	// route is published.
+	observationToken string
 }
 
 // qBlockQueuedResponse is a response queued in a qBlockRoute, with the time it
@@ -468,7 +473,7 @@ func (r *qBlockRoute) RetireAliases(token message.Token) {
 
 // OpenQBlockExchange reserves a full token for the lifetime of a Q body.
 func (cc *Conn) OpenQBlockExchange(ctx context.Context, token message.Token) (blockwise.QBlockExchange, error) {
-	route, err := cc.openQBlockExchange(ctx, token, nil)
+	route, err := cc.openQBlockExchange(ctx, token, nil, false)
 	if err != nil {
 		// Not a nil *qBlockRoute in a non-nil interface.
 		return nil, err
@@ -477,8 +482,9 @@ func (cc *Conn) OpenQBlockExchange(ctx context.Context, token message.Token) (bl
 }
 
 // openQBlockExchange is OpenQBlockExchange for a route that receives the
-// notifications of the observation instance, if not nil.
-func (cc *Conn) openQBlockExchange(ctx context.Context, token message.Token, instance any) (*qBlockRoute, error) {
+// notifications of the observation instance, if not nil. With notifications
+// the route receives the notifications of the observation with the token.
+func (cc *Conn) openQBlockExchange(ctx context.Context, token message.Token, instance any, notifications bool) (*qBlockRoute, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -510,6 +516,9 @@ func (cc *Conn) openQBlockExchange(ctx context.Context, token message.Token, ins
 		messageLimit: max(32, 2*cc.qParameters.MaxPayloads), messageReady: make(chan struct{}, 1), done: make(chan struct{}),
 		observation: instance,
 	}
+	if notifications {
+		route.observationToken = key
+	}
 	route.stopContext = context.AfterFunc(ctx, func() { route.closeWithError(ctx.Err()) })
 	cc.qRoutes[key] = route
 	cc.qActiveRoutes++
@@ -533,6 +542,30 @@ func (cc *Conn) routeQBlockResponse(msg *pool.Message) bool {
 		// take it: it is closed now, and the response is dispatched by its
 		// token.
 		route.Close()
+		return false
+	}
+	// A response on the observation's token with a valid RFC 7959 Block2 and
+	// without Q-Block2 belongs to the legacy blockwise reassembly, not to the
+	// Q-Block2 body of the observation's route: a notification, or a
+	// response without Observe that ends the observation (RFC 7641 §3.2). The
+	// route still receives such a response on the tokens of its block
+	// requests, which only the route matches, and a request exchange on the
+	// token, such as the Q-Block1 body of a FETCH registration, receives it
+	// too: the receiver rejects a partial body. So does the observation's
+	// route for an invalid Block2 (see receiveQNotification), which the
+	// legacy reassembly could take as a whole body.
+	// The bypass does not tell the route that a newer notification arrived:
+	// the route keeps recovering an older Q-Block2 body until it completes or
+	// gives up. The observation handler then orders that body by RFC 7641
+	// §3.4: it drops it as older unless 128 seconds passed since it accepted
+	// the newer notification.
+	// An unauthenticated response to an OSCORE request stays on the route,
+	// which ignores or rejects it: anyone on the path could have sent it (RFC
+	// 8613 Appendix D.5.3), so it must not start a legacy reassembly either.
+	if route.observationToken != "" && string(msg.Token()) == route.observationToken && validLegacyBlock2(msg) &&
+		!cc.unauthenticatedOSCOREResponse(msg) {
+		// The peer answered all the same.
+		cc.qBlockPeerProgress()
 		return false
 	}
 	cc.qBlockPeerProgress()
@@ -970,7 +1003,7 @@ func (cc *Conn) prepareQBlockNotification(req, msg *pool.Message) (blockwise.QBl
 		return nil, nil
 	}
 	instance, _ := observationinstance.From(req.Context())
-	exchange, err := cc.openQBlockExchange(cc.Context(), req.Token(), instance)
+	exchange, err := cc.openQBlockExchange(cc.Context(), req.Token(), instance, true)
 	if err != nil {
 		cc.ReleaseMessage(req)
 		cc.errors(err)
@@ -1120,8 +1153,51 @@ func (cc *Conn) stopQBlockObservationOnError(token message.Token, err error) boo
 	return true
 }
 
+// unauthenticatedOSCOREResponse reports whether msg answers an OSCORE request
+// without being authenticated: an unprotected error that OSCORE processing
+// marked, or a response without the OSCORE option that was not processed,
+// such as one with Block2 that OSCORE outer blockwise leaves to the
+// reassembly (see processIncomingOSCOREMessage).
+func (cc *Conn) unauthenticatedOSCOREResponse(msg *pool.Message) bool {
+	if oscore.IsUnprotectedError(msg.Context()) {
+		return true
+	}
+	return cc.oscoreProcessor != nil && !msg.HasOption(message.OSCORE) && !isOSCOREResponseAlreadyProcessed(msg) &&
+		cc.requiresOSCOREResponse(msg.Token())
+}
+
+// validLegacyBlock2 reports whether msg carries exactly one RFC 7959 Block2
+// option with a valid value (RFC 7959 §2.1, §2.2) and no Q-Block2 option.
+func validLegacyBlock2(msg *pool.Message) bool {
+	if msg.HasOption(message.QBlock2) {
+		return false
+	}
+	var block2 []message.Option
+	for _, option := range msg.Options() {
+		if option.ID == message.Block2 {
+			block2 = append(block2, option)
+		}
+	}
+	if len(block2) != 1 || len(block2[0].Value) > 3 {
+		return false
+	}
+	value, err := msg.GetOptionUint32(message.Block2)
+	if err != nil {
+		return false
+	}
+	szx, _, _, err := blockwise.DecodeQBlockOption(value)
+	return err == nil && szx <= blockwise.SZX1024
+}
+
 func (cc *Conn) receiveQNotification(req *pool.Message, szx blockwise.SZX, exchange blockwise.QBlockExchange, initial *pool.Message) (*pool.Message, error) {
 	if !initial.HasOption(message.QBlock2) {
+		if initial.HasOption(message.Block2) {
+			// A valid Block2 is reassembled by the legacy path (see
+			// routeQBlockResponse): this one is invalid, and its body unknown.
+			code := initial.Code()
+			cc.ReleaseMessage(initial)
+			return nil, fmt.Errorf("%w: %v with invalid RFC 7959 Block2", blockwise.ErrInvalidOptionBlock2, code)
+		}
 		return initial, nil
 	}
 	return cc.blockWise.ReceiveQBlock2(req, szx, exchange, initial)
@@ -1143,11 +1219,32 @@ func (cc *Conn) nextQBlockNotification(token message.Token, exchange blockwise.Q
 		if !response.HasOption(message.Observe) {
 			return response, nil
 		}
-		if sequence.validNotification(response, time.Now()) {
+		now := time.Now()
+		if sequence.validNotification(response, now) {
+			return response, nil
+		}
+		// A legacy Block2 notification bypasses this worker (see
+		// routeQBlockResponse), so the observation may have accepted a newer
+		// notification than the worker's sequence knows.
+		if accepted, ok := cc.acceptedQBlockNotificationSequence(token); ok && accepted.validNotification(response, now) {
 			return response, nil
 		}
 		cc.ReleaseMessage(response)
 	}
+}
+
+// acceptedQBlockNotificationSequence returns the sequence of the newest
+// notification the observation of token accepted, if it accepted one.
+func (cc *Conn) acceptedQBlockNotificationSequence(token message.Token) (qBlockNotificationSequence, bool) {
+	obs, ok := cc.observationHandler.GetObservationByToken(token)
+	if !ok {
+		return qBlockNotificationSequence{}, false
+	}
+	accepted := obs.NotificationSequence()
+	return qBlockNotificationSequence{
+		observe: accepted.Observe, lastEvent: accepted.LastEvent,
+		authenticated: accepted.AuthenticatedSequence, hasAuthenticated: accepted.HasAuthenticatedSequence,
+	}, !accepted.LastEvent.IsZero()
 }
 
 // SendQBlockAsync retains a message copy and awaits its ACK outside the shared

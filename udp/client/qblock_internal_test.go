@@ -2040,7 +2040,7 @@ func TestQBlockRouteOfEndedObservationDoesNotTakeLaterResponse(t *testing.T) {
 	require.True(t, ok)
 	require.True(t, cc.observationHandler.ForgetObservation(token))
 	// The route of the observation that ended is still open.
-	route, err := cc.openQBlockExchange(ctx, token, ended)
+	route, err := cc.openQBlockExchange(ctx, token, ended, true)
 	require.NoError(t, err)
 	defer route.Close()
 
@@ -2081,7 +2081,7 @@ func TestQBlockEndOfObservationKeepsRouteThatReusesToken(t *testing.T) {
 			cc.Client = netclient.New[*Conn](cc, nil, message.GetToken, nil)
 			token := message.Token("observe")
 			earlier := &qTestObservation{}
-			_, err := cc.openQBlockExchange(context.Background(), token, earlier)
+			_, err := cc.openQBlockExchange(context.Background(), token, earlier, true)
 			require.NoError(t, err)
 			earlier.ended.Store(true)
 
@@ -2094,7 +2094,7 @@ func TestQBlockEndOfObservationKeepsRouteThatReusesToken(t *testing.T) {
 			cc.ReleaseMessage(resp)
 			require.Empty(t, cc.qRoutes)
 
-			later, err := cc.openQBlockExchange(context.Background(), token, tc.later)
+			later, err := cc.openQBlockExchange(context.Background(), token, tc.later, true)
 			require.NoError(t, err)
 			cc.CancelObservationInstance(token, earlier)
 			select {
@@ -2112,6 +2112,104 @@ func TestQBlockEndOfObservationKeepsRouteThatReusesToken(t *testing.T) {
 			}
 			require.Empty(t, cc.qRoutes)
 			require.Zero(t, cc.qActiveRoutes)
+		})
+	}
+}
+
+// A response on the token of an observation's route with a valid RFC 7959
+// Block2 goes to the legacy reassembly, and still records the progress of the
+// peer; one with an invalid Block2 stays on the route, which rejects it, and
+// so does an unprotected OSCORE error, which the route ignores.
+func TestQBlockObservationRouteLegacyBlock2(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		block2      [][]byte
+		unprotected bool
+		legacy      bool
+	}{
+		{name: "valid", block2: [][]byte{{0x0e}}, legacy: true},
+		{name: "unprotected OSCORE error", block2: [][]byte{{0x0e}}, unprotected: true},
+		{name: "longer than 3 bytes", block2: [][]byte{{0, 0, 0, 0, 0x08}}},
+		{name: "repeated", block2: [][]byte{{0x06}, {0x16}}},
+		{name: "reserved SZX", block2: [][]byte{{0x07}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cc := newQRouteContextConn(t)
+			token := message.Token("observe")
+			route, err := cc.openQBlockExchange(context.Background(), token, nil, true)
+			require.NoError(t, err)
+			defer route.Close()
+			ctx := context.Background()
+			code := codes.Content
+			if tc.unprotected {
+				ctx = oscore.ContextWithUnprotectedProcessingError(ctx)
+				code = codes.BadOption
+			}
+			msg := pool.NewMessage(ctx)
+			msg.SetCode(code)
+			msg.SetToken(token)
+			msg.SetObserve(4)
+			for _, value := range tc.block2 {
+				msg.AddOptionBytes(message.Block2, value)
+			}
+			require.Equal(t, !tc.legacy, cc.routeQBlockResponse(msg))
+			cc.qRateMu.Lock()
+			progressed := !cc.qPeerActivity.IsZero()
+			cc.qRateMu.Unlock()
+			require.True(t, progressed, "a response is progress of the peer")
+		})
+	}
+}
+
+// With OSCORE outer blockwise a response with Block2 reaches the routing
+// before OSCORE processing (see processIncomingOSCOREMessage). On the token of
+// an observation's route that requires an OSCORE response, one without the
+// OSCORE option is not authenticated: it stays on the route and must not
+// start a legacy reassembly. A protected one, or one already processed, goes
+// to the legacy reassembly.
+func TestQBlockObservationRouteLegacyBlock2OuterBlockwise(t *testing.T) {
+	securityContext, err := oscore.NewContext(oscore.ContextConfig{
+		UnsafeVolatileSenderSequence: true,
+		AcceptReplayStateLoss:        true,
+		MasterSecret:                 []byte("Q-Block outer blockwise routing"),
+		SenderID:                     []byte("client"),
+		RecipientID:                  []byte("server"),
+	})
+	require.NoError(t, err)
+	processor, err := oscore.NewProcessor(oscore.ProcessorConfig{Contexts: []*oscore.Context{securityContext}})
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		name      string
+		protected bool
+		processed bool
+		legacy    bool
+	}{
+		{name: "unprotected"},
+		{name: "protected", protected: true, legacy: true},
+		{name: "processed", processed: true, legacy: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cc := newQRouteContextConn(t)
+			cc.oscoreProcessor = processor
+			cc.oscoreOuterBlockwise = true
+			token := message.Token("observe")
+			cc.oscoreExchanges = map[string]udpOSCOREExchange{string(token): {observe: true}}
+			route, err := cc.openQBlockExchange(context.Background(), token, nil, true)
+			require.NoError(t, err)
+			defer route.Close()
+			ctx := context.Background()
+			if tc.processed {
+				ctx = context.WithValue(ctx, oscoreResponseAlreadyProcessedContextKey{}, true)
+			}
+			msg := pool.NewMessage(ctx)
+			msg.SetCode(codes.Content)
+			msg.SetToken(token)
+			msg.SetObserve(4)
+			msg.SetOptionUint32(message.Block2, 0x0e)
+			if tc.protected {
+				msg.AddOptionBytes(message.OSCORE, []byte{0x09, 0x01})
+			}
+			require.Equal(t, !tc.legacy, cc.routeQBlockResponse(msg))
 		})
 	}
 }

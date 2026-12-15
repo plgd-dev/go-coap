@@ -33,6 +33,8 @@ type qRefusalStep struct {
 	delay         time.Duration
 	refuse        codes.Code
 	refuseRequest int
+	// refuseBlock2 is the value of a Block2 option of the refusal, if any.
+	refuseBlock2 []byte
 }
 
 // qRefusalExchange gives each request a token of its own and records the
@@ -90,6 +92,9 @@ func (e *qRefusalExchange) Receive(ctx context.Context) (*pool.Message, error) {
 		refusal.SetCode(step.refuse)
 		refusal.SetToken(e.sent[index])
 		refusal.SetType(message.NonConfirmable)
+		if step.refuseBlock2 != nil {
+			refusal.AddOptionBytes(message.Block2, step.refuseBlock2)
+		}
 		e.refusals = append(e.refusals, refusal)
 		return refusal, nil
 	}
@@ -368,6 +373,27 @@ func TestQBlockBadOptionOnBlockRequestFailsTransfer(t *testing.T) {
 			cc.requireRefusalsReleased(t, exchange)
 		})
 	}
+}
+
+// A 4.02 (Bad Option) with a partial RFC 7959 Block2 on a block request, once
+// Q-Block2 payloads were received, fails the transfer: the peer does support
+// Q-Block, so the error does not tell otherwise.
+func TestQBlockBadOptionWithPartialBlock2OnBlockRequestFailsTransfer(t *testing.T) {
+	cc := newQReleaseTracker()
+	b := New(cc, nil)
+	defer b.CloseQBlockTransfers()
+	req := qRefusalObserveRequest()
+	sequence := uint32(10)
+	initial := qObservePayload(t, SZX16, 0, 48, 1, &sequence)
+	exchange := &qRefusalExchange{t: t, steps: []qRefusalStep{
+		{timeout: true}, {refuse: codes.BadOption, refuseBlock2: []byte{0x0e}},
+	}}
+
+	response, err := b.ReceiveQBlock2(req, SZX16, exchange, initial)
+	require.ErrorIs(t, err, ErrInvalidOptionBlock2)
+	require.NotErrorIs(t, err, ErrQBlockUnsupported)
+	require.Nil(t, response)
+	cc.requireRefusalsReleased(t, exchange)
 }
 
 // When the body ends the observation, or the server did not accept the

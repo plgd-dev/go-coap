@@ -238,11 +238,16 @@ func parseQBlock1MissingReport(report []byte, blockCount int64) ([]int64, error)
 }
 
 func (s *q1BodySender[C]) final(response *pool.Message) (*pool.Message, error) {
-	if response.Code() == codes.BadOption && !response.HasOption(message.QBlock2) {
-		s.b.cc.ReleaseMessage(response)
-		return nil, ErrQBlockUnsupported
-	}
 	if !response.HasOption(message.QBlock2) {
+		code := response.Code()
+		switch {
+		case partialBlock2(response):
+			s.b.cc.ReleaseMessage(response)
+			return nil, partialBlock2Error(code, true)
+		case code == codes.BadOption:
+			s.b.cc.ReleaseMessage(response)
+			return nil, ErrQBlockUnsupported
+		}
 		response.SetToken(s.request.Token())
 		return response, nil
 	}

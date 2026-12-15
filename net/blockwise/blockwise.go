@@ -6916,6 +6916,8 @@ func (b *BlockWise[C]) sendReceivedBlockContinue(w *responsewriter.ResponseWrite
 		sendMessage.Remove(message.Observe)
 		sendMessage.Remove(message.Block1)
 		sendMessage.Remove(message.Size1)
+		sendMessage.Remove(message.QBlock1)
+		sendMessage.Remove(message.QBlock2)
 	} else {
 		sendMessage.SetCode(codes.Continue)
 	}
