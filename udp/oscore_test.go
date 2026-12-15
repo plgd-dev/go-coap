@@ -2171,28 +2171,44 @@ func TestOSCOREUDPUnprotectedResponseWithCollidingTokenIsRejected(t *testing.T) 
 			if !bytes.Equal(protected.Token, requestToken) {
 				return fmt.Errorf("request carried token %v", protected.Token)
 			}
-			forged := message.Message{
+			send := func(response message.Message) error {
+				size, sizeErr := coder.DefaultCoder.Size(response)
+				if sizeErr != nil {
+					return sizeErr
+				}
+				datagram := make([]byte, size)
+				written, encodeErr := coder.DefaultCoder.Encode(response, datagram)
+				if encodeErr != nil {
+					return encodeErr
+				}
+				_, writeErr := peer.WriteToUDP(datagram[:written], addr)
+				return writeErr
+			}
+			if sendErr := send(message.Message{
 				Code:      codes.Content,
 				Type:      message.NonConfirmable,
 				MessageID: 1,
 				Token:     forgedToken,
 				Payload:   []byte("forged"),
+			}); sendErr != nil {
+				return sendErr
 			}
-			size, sizeErr := coder.DefaultCoder.Size(forged)
-			if sizeErr != nil {
-				return sizeErr
-			}
-			datagram := make([]byte, size)
-			written, encodeErr := coder.DefaultCoder.Encode(forged, datagram)
-			if encodeErr != nil {
-				return encodeErr
-			}
-			_, writeErr := peer.WriteToUDP(datagram[:written], addr)
-			return writeErr
+			// Positive control: an unprotected OSCORE processing error with
+			// the request token answers the request (RFC 8613 section 8.3),
+			// so the forged response above was skipped by token matching and
+			// not dropped for another reason.
+			return send(message.Message{
+				Code:      codes.Unauthorized,
+				Type:      message.NonConfirmable,
+				MessageID: 2,
+				Token:     requestToken,
+				Payload:   []byte("unprotected error"),
+			})
 		}()
 	}()
 
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	// A safety net only: the peer answers the request right away.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	req, err := cc.NewGetRequest(ctx, "/secret")
 	require.NoError(t, err)
@@ -2202,12 +2218,13 @@ func TestOSCOREUDPUnprotectedResponseWithCollidingTokenIsRejected(t *testing.T) 
 
 	response, err := cc.Do(req)
 	require.NoError(t, <-peerDone)
-	if err == nil {
-		defer cc.ReleaseMessage(response)
-		body, bodyErr := response.ReadBody()
-		require.NoError(t, bodyErr)
-		require.FailNowf(t, "unprotected response answered a protected request",
-			"code %v, token %v, payload %q", response.Code(), response.Token(), body)
-	}
-	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.NoError(t, err)
+	defer cc.ReleaseMessage(response)
+	body, err := response.ReadBody()
+	require.NoError(t, err)
+	require.NotEqual(t, []byte("forged"), body, "unprotected response with another token answered a protected request")
+	require.Equal(t, codes.Unauthorized, response.Code())
+	require.Equal(t, requestToken, response.Token())
+	require.Equal(t, []byte("unprotected error"), body)
+	require.True(t, oscore.IsUnprotectedProcessingError(response.Context()))
 }
