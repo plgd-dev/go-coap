@@ -294,7 +294,11 @@ func (s *Server) maybeRejectMalformedConfirmable(l *coapNet.UDPConn, cc *client.
 		// gets none from handleWithoutConn: messages to a group are
 		// Non-confirmable (RFC 7252 section 8.1), and a Reset from every
 		// member of the group would multiply the traffic sent to a possibly
-		// forged source.
+		// forged source (section 11.3). This deliberately departs from the
+		// rejection with a Reset of section 4.2 (see dropGroupConfirmable).
+		// Without a destination it is also skipped for a unicast datagram
+		// to a listener that is bound to a group address or has joined a
+		// group, which cannot be told apart from a group one then.
 		return
 	}
 
@@ -349,9 +353,11 @@ func listenerLocalAddr(l *coapNet.UDPConn) *net.UDPAddr {
 // addresses of the local networks that resolvePacketLocalAddr marks. Without
 // it, as on Windows, which gives no control messages, a datagram is taken as
 // sent to a group when l is bound to a group address or has joined a
-// multicast group; on a listener that has not, such as a plain unicast
-// server, the peer is answered as before, although a broadcast to a wildcard
-// listener cannot be told apart then.
+// multicast group, so such a listener sends no Reset for a unicast one
+// either; on a listener that has not, such as a plain unicast server, the
+// peer is answered as before, although a broadcast to a wildcard listener
+// cannot be told apart then (a known limitation: telling it apart would cost
+// every unicast peer its Reset).
 func mayBeGroupDestination(l *coapNet.UDPConn, cm *coapNet.ControlMessage, laddr *net.UDPAddr) bool {
 	if cm != nil && len(cm.Dst) > 0 {
 		return cm.IsGroup()
@@ -608,33 +614,75 @@ func (s *Server) Serve(l *coapNet.UDPConn) error {
 			continue
 		}
 
-		laddr, err := s.resolvePacketLocalAddr(l, packet.cm)
-		if err != nil {
+		if err := s.handleDatagram(l, packet); err != nil {
 			return err
 		}
-
-		create, ignore := s.datagramAdmission(packet.buf)
-		if ignore {
-			continue
-		}
-		cc, created, err := s.getConnOn(l, packet.raddr, laddr, packet.cm.GetIfIndex(), connLookup{create: create, received: true}, true)
-		if err != nil {
-			s.reportGetConnError(packet.raddr, err)
-			continue
-		}
-		if cc == nil {
-			s.handleWithoutConn(l, packet.raddr, laddr, packet.cm, packet.buf)
-			continue
-		}
-		if s.holdForInit(cc, packet.cm, packet.buf) {
-			continue
-		}
-		err = cc.ProcessNonBlocking(packet.cm, packet.buf)
-		if err != nil {
-			s.handlePacketError(l, cc, created, packet.cm, err)
-			continue
-		}
 	}
+}
+
+// handleDatagram handles a datagram that Serve read from l. It returns an
+// error only when the local address of l cannot be read, which ends Serve.
+func (s *Server) handleDatagram(l *coapNet.UDPConn, packet incomingDatagram) error {
+	laddr, err := s.resolvePacketLocalAddr(l, packet.cm)
+	if err != nil {
+		return err
+	}
+	if dropGroupConfirmable(packet.cm, packet.buf) {
+		return nil
+	}
+
+	create, ignore := s.datagramAdmission(packet.buf)
+	if ignore {
+		return nil
+	}
+	cc, created, err := s.getConnOn(l, packet.raddr, laddr, packet.cm.GetIfIndex(), connLookup{create: create, received: true}, true)
+	if err != nil {
+		s.reportGetConnError(packet.raddr, err)
+		return nil
+	}
+	if cc == nil {
+		s.handleWithoutConn(l, packet.raddr, laddr, packet.cm, packet.buf)
+		return nil
+	}
+	if s.holdForInit(cc, packet.cm, packet.buf) {
+		return nil
+	}
+	if err := cc.ProcessNonBlocking(packet.cm, packet.buf); err != nil {
+		s.handlePacketError(l, cc, created, packet.cm, err)
+	}
+	return nil
+}
+
+// dropGroupConfirmable screens a datagram received with cm before any
+// connection sees it, and reports whether it is to be dropped. A Confirmable
+// message sent to a group (cm.IsGroup: a multicast address or a broadcast
+// address that resolvePacketLocalAddr or Session.Run marked) would otherwise be
+// acknowledged or rejected with a Reset, each member of the group sending its
+// own to a source that may be forged. Messages to a group are Non-confirmable
+// (RFC 7252 section 8.1), and an endpoint should not amplify traffic toward an
+// unverified source (section 11.3), so, as anti-reflection policy, a
+// Confirmable request sent to a group is processed as the Non-confirmable
+// request it was to be (its type is rewritten in datagram), so that it is
+// never acknowledged, and any other Confirmable message sent to a group, such
+// as a CoAP ping or a response, is dropped: this deliberately departs from the
+// rejection with a Reset of section 4.2. A datagram whose destination is
+// unknown (no control message, as on Windows) is passed on: an established
+// connection still answers it, so that unicast pings and requests keep working
+// on a listener that has joined a group; see mayBeGroupDestination for the
+// paths that stay silent then.
+func dropGroupConfirmable(cm *coapNet.ControlMessage, datagram []byte) bool {
+	const headerLen = 4
+	if !cm.IsGroup() || len(datagram) < headerLen || datagram[0]>>6 != coapVersion {
+		return false
+	}
+	if message.Type((datagram[0]>>4)&0x03) != message.Confirmable {
+		return false
+	}
+	if code := codes.Code(datagram[1]); code == codes.Empty || code >= 32 {
+		return true
+	}
+	datagram[0] = datagram[0]&^0x30 | byte(message.NonConfirmable)<<4
+	return false
 }
 
 func (s *Server) validateConfig() error {

@@ -7,10 +7,12 @@ import (
 	"time"
 
 	"github.com/plgd-dev/go-coap/v3/message"
+	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
 	coapNet "github.com/plgd-dev/go-coap/v3/net"
 	"github.com/plgd-dev/go-coap/v3/net/responsewriter"
 	"github.com/plgd-dev/go-coap/v3/udp/client"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -392,21 +394,32 @@ func malformedConfirmable(mid uint16) []byte {
 	return []byte{0x40, 0x01, byte(mid >> 8), byte(mid), 0xF0}
 }
 
-// requireOnlyReset reads from peer and requires that the first datagram there
-// is the Reset of the message ID mid. A Reset sent before it, for a datagram
-// that was to get none, would arrive first, as the server writes it on the
-// loopback interface before the one expected.
-func requireOnlyReset(t *testing.T, peer *net.UDPConn, mid uint16, msgAndArgs ...interface{}) {
+// confirmablePing returns a CoAP ping with the message ID mid.
+func confirmablePing(mid uint16) []byte {
+	return []byte{0x40, 0x00, byte(mid >> 8), byte(mid)}
+}
+
+// readDatagram reads the next datagram from peer.
+func readDatagram(t *testing.T, peer *net.UDPConn, msgAndArgs ...interface{}) []byte {
 	t.Helper()
 	require.NoError(t, peer.SetReadDeadline(time.Now().Add(5*time.Second)))
 	buf := make([]byte, 64)
 	n, _, err := peer.ReadFromUDP(buf)
 	require.NoError(t, err, msgAndArgs...)
-	require.Equal(t, []byte{0x70, 0x00, byte(mid >> 8), byte(mid)}, buf[:n], msgAndArgs...)
+	return buf[:n]
+}
+
+// requireOnlyReset reads from peer and requires that the first datagram there
+// is the Reset of the message ID mid. A datagram sent before it, such as a
+// Reset for a datagram that was to get none, would arrive first, as it was
+// written on the loopback interface before the one expected.
+func requireOnlyReset(t *testing.T, peer *net.UDPConn, mid uint16, msgAndArgs ...interface{}) {
+	t.Helper()
+	require.Equal(t, []byte{0x70, 0x00, byte(mid >> 8), byte(mid)}, readDatagram(t, peer, msgAndArgs...), msgAndArgs...)
 }
 
 // joinAnyGroup makes l join a multicast group on an interface that can, or
-// skips the test.
+// skips the (sub)test.
 func joinAnyGroup(t *testing.T, l *coapNet.UDPConn) {
 	t.Helper()
 	ifaces, err := net.Interfaces()
@@ -420,16 +433,71 @@ func joinAnyGroup(t *testing.T, l *coapNet.UDPConn) {
 	t.Skip("cannot join a multicast group")
 }
 
-// groupDestinations are control messages of datagrams sent to a group: a
-// multicast address, IPv4 or IPv6, or a broadcast address, which the server
-// marks as Group when it is the broadcast address of a local network.
-var groupDestinations = []*coapNet.ControlMessage{
-	{Dst: net.IPv4(224, 0, 1, 187)},
-	{Dst: net.ParseIP("ff02::fd")},
-	{Dst: net.ParseIP("ff05::fd")},
-	{Dst: net.IPv4bcast},
-	{Dst: net.IPv4(169, 254, 255, 255)},
-	{Dst: net.IPv4(127, 0, 0, 1), Group: true},
+// loopbackIndex returns the index of a loopback interface, or 0 if there is
+// none: the arrival interface of a control message without a destination.
+func loopbackIndex(t *testing.T) int {
+	t.Helper()
+	ifaces, err := net.Interfaces()
+	require.NoError(t, err)
+	for _, iface := range ifaces {
+		if iface.Flags&net.FlagLoopback != 0 {
+			return iface.Index
+		}
+	}
+	return 0
+}
+
+// localSubnetBroadcast returns the directed broadcast address of a local IPv4
+// network, or skips the (sub)test if there is none.
+func localSubnetBroadcast(t *testing.T) net.IP {
+	t.Helper()
+	addrs, err := net.InterfaceAddrs()
+	require.NoError(t, err)
+	for _, a := range addrs {
+		ipNet, ok := a.(*net.IPNet)
+		if !ok || ipNet.IP.To4() == nil {
+			continue
+		}
+		ones, bits := ipNet.Mask.Size()
+		if bits != 8*net.IPv4len || ones >= 8*net.IPv4len-1 {
+			continue
+		}
+		ip4, mask := ipNet.IP.To4(), net.IP(ipNet.Mask).To4()
+		bcast := make(net.IP, net.IPv4len)
+		for i := range bcast {
+			bcast[i] = ip4[i] | ^mask[i]
+		}
+		if !bcast.Equal(net.IPv4bcast) {
+			return bcast
+		}
+	}
+	t.Skip("no local IPv4 network with a broadcast address")
+	return nil
+}
+
+// groupDestinations returns fresh control messages of datagrams sent to a
+// group, as the read path gives them: a multicast address, IPv4 or IPv6, or a
+// broadcast address known without the local networks. A directed broadcast
+// address of a local network is marked by the read path (see
+// TestSessionMarksSubnetBroadcastAsGroup).
+func groupDestinations() []*coapNet.ControlMessage {
+	return []*coapNet.ControlMessage{
+		{Dst: net.IPv4(224, 0, 1, 187)},
+		{Dst: net.ParseIP("ff02::fd")},
+		{Dst: net.ParseIP("ff05::fd")},
+		{Dst: net.IPv4bcast},
+		{Dst: net.IPv4(169, 254, 255, 255)},
+	}
+}
+
+func unicastDestination() *coapNet.ControlMessage {
+	return &coapNet.ControlMessage{Dst: net.IPv4(127, 0, 0, 1)}
+}
+
+// noDestinations returns fresh control messages that carry no destination: none
+// at all, as on Windows, or only the arrival interface.
+func noDestinations(t *testing.T) []*coapNet.ControlMessage {
+	return []*coapNet.ControlMessage{nil, {IfIndex: loopbackIndex(t)}}
 }
 
 // A malformed Confirmable datagram that may have been sent to a group gets no
@@ -438,7 +506,9 @@ var groupDestinations = []*coapNet.ControlMessage{
 // every member of the group would multiply the traffic sent to a possibly
 // forged source. One sent to the server's own address is rejected with a
 // Reset (section 4.2), as is one without a destination on a listener that has
-// joined no group (as on Windows, which gives no control messages).
+// joined no group (as on Windows, which gives no control messages). The
+// datagram goes through the steps of handleDatagram after its screening by
+// dropGroupConfirmable, which would drop or demote it earlier.
 func TestServerSendsNoResetForMalformedGroupConfirmable(t *testing.T) {
 	listener, _ := newEvictionListener(t)
 	s := New()
@@ -460,82 +530,223 @@ func TestServerSendsNoResetForMalformedGroupConfirmable(t *testing.T) {
 		require.True(t, isMalformedMessageError(errProcess), "%v", errProcess)
 		s.handlePacketError(listener, cc, false, cm, errProcess)
 	}
-	unicast := func() *coapNet.ControlMessage {
-		return &coapNet.ControlMessage{Dst: net.IPv4(127, 0, 0, 1)}
-	}
 
 	mid := uint16(0x1100)
-	for _, cm := range groupDestinations {
+	for _, cm := range append(groupDestinations(), &coapNet.ControlMessage{Dst: net.IPv4(127, 0, 0, 1), Group: true}) {
 		mid++
 		deliver(cm, mid)
 		// A Reset for the datagram sent to the group would be read first.
 		mid++
-		deliver(unicast(), mid)
+		deliver(unicastDestination(), mid)
 		requireOnlyReset(t, peer, mid, "a Reset was sent for the destination %v", cm.Dst)
 	}
 	// Without a destination, a listener that has joined no group answers.
-	for _, cm := range []*coapNet.ControlMessage{nil, {IfIndex: 1}} {
+	for _, cm := range noDestinations(t) {
 		mid++
 		deliver(cm, mid)
 		requireOnlyReset(t, peer, mid, "no Reset without a destination (%v)", cm)
 	}
-	// One that has joined a group may have received group traffic.
-	joinAnyGroup(t, listener)
-	for _, cm := range []*coapNet.ControlMessage{nil, {IfIndex: 1}} {
+	t.Run("joined group", func(t *testing.T) {
+		// One that has joined a group may have received group traffic.
+		joinAnyGroup(t, listener)
+		for _, cm := range noDestinations(t) {
+			mid++
+			deliver(cm, mid)
+			mid++
+			deliver(unicastDestination(), mid)
+			requireOnlyReset(t, peer, mid, "a Reset was sent by a listener that joined a group (%v)", cm)
+		}
+	})
+}
+
+// groupConfirmableHarness drives the handling of datagrams from peer by deliver
+// for TestServerScreensGroupConfirmable and TestSessionScreensGroupConfirmable.
+type groupConfirmableHarness struct {
+	peer    *net.UDPConn
+	deliver func(cm *coapNet.ControlMessage, datagram []byte)
+	// requests receives the type of each request that reaches the handler.
+	requests chan message.Type
+}
+
+// newGroupConfirmableServer returns a server whose handler reports the type of
+// each request to requests and answers it with 2.05 Content.
+func newGroupConfirmableServer(t *testing.T, requests chan message.Type) *Server {
+	s := New(configOption(func(cfg *Config) {
+		cfg.Handler = func(w *responsewriter.ResponseWriter[*client.Conn], r *pool.Message) {
+			requests <- r.Type()
+			assert.NoError(t, w.SetResponse(codes.Content, message.TextPlain, nil))
+		}
+	}))
+	t.Cleanup(s.Stop)
+	return s
+}
+
+// run checks that a Confirmable message sent to a group gets no Reset and no
+// Acknowledgement from a peer that has a connection: a ping and a response
+// nothing waits for are dropped, and a request is processed as a
+// Non-confirmable one. The same messages sent to a unicast address are
+// answered as before (RFC 7252 section 4.2).
+func (h *groupConfirmableHarness) run(t *testing.T) {
+	// A Non-confirmable request from the peer gives it a connection.
+	h.deliver(unicastDestination(), []byte{0x51, 0x01, 0x10, 0x00, 0x01})
+	require.Equal(t, message.NonConfirmable, <-h.requests)
+	require.Equal(t, byte(message.NonConfirmable), readDatagram(t, h.peer)[0]>>4&0x03)
+
+	mid := uint16(0x3300)
+	for _, cm := range groupDestinations() {
+		// A ping and a Confirmable response nothing waits for: dropped.
 		mid++
-		deliver(cm, mid)
+		h.deliver(cm, confirmablePing(mid))
 		mid++
-		deliver(unicast(), mid)
-		requireOnlyReset(t, peer, mid, "a Reset was sent by a listener that joined a group (%v)", cm)
+		h.deliver(cm, []byte{0x41, 0x45, byte(mid >> 8), byte(mid), 0xbb})
+		mid++
+		h.deliver(unicastDestination(), confirmablePing(mid))
+		requireOnlyReset(t, h.peer, mid, "a ping or a response to %v was answered", cm.Dst)
+
+		// A Confirmable request: processed as Non-confirmable, so the
+		// response is not piggybacked on an Acknowledgement.
+		mid++
+		h.deliver(cm, []byte{0x41, 0x01, byte(mid >> 8), byte(mid), 0x02})
+		require.Equal(t, message.NonConfirmable, <-h.requests, "the request to %v", cm.Dst)
+		resp := readDatagram(t, h.peer)
+		require.Equal(t, byte(message.NonConfirmable), resp[0]>>4&0x03, "the response to the request to %v: %x", cm.Dst, resp)
+		require.Equal(t, byte(codes.Content), resp[1])
+	}
+
+	// The same messages sent to a unicast address are answered.
+	mid++
+	h.deliver(unicastDestination(), []byte{0x41, 0x45, byte(mid >> 8), byte(mid), 0xbb})
+	requireOnlyReset(t, h.peer, mid, "an unmatched Confirmable response was not reset")
+	mid++
+	h.deliver(unicastDestination(), []byte{0x41, 0x01, byte(mid >> 8), byte(mid), 0x03})
+	require.Equal(t, message.Confirmable, <-h.requests)
+	resp := readDatagram(t, h.peer)
+	require.Equal(t, []byte{0x61, byte(codes.Content), byte(mid >> 8), byte(mid), 0x03}, resp[:5], "%x", resp)
+
+	// Without a destination, as on Windows, an established connection keeps
+	// answering a ping, which cannot be told apart from a unicast one, even
+	// when the listener has joined a group.
+	for _, cm := range noDestinations(t) {
+		mid++
+		h.deliver(cm, confirmablePing(mid))
+		requireOnlyReset(t, h.peer, mid, "a ping without a destination (%v) was not answered", cm)
 	}
 }
 
-// The session of a client (Session.Run) rejects a malformed Confirmable
-// datagram as the server does: one that may have been sent to a group gets no
-// Reset.
-func TestSessionSendsNoResetForMalformedGroupConfirmable(t *testing.T) {
-	listener, _ := newEvictionListener(t)
-	s := New()
-	t.Cleanup(s.Stop)
+func newGroupConfirmablePeer(t *testing.T) (*net.UDPConn, *net.UDPAddr) {
 	peer, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	require.NoError(t, err)
-	defer peer.Close()
-	raddr := peer.LocalAddr().(*net.UDPAddr)
+	t.Cleanup(func() { _ = peer.Close() })
+	return peer, peer.LocalAddr().(*net.UDPAddr)
+}
+
+// The server screens a Confirmable message sent to a group before its
+// connection sees it (dropGroupConfirmable).
+func TestServerScreensGroupConfirmable(t *testing.T) {
+	listener, _ := newEvictionListener(t)
+	requests := make(chan message.Type, 16)
+	s := newGroupConfirmableServer(t, requests)
+	peer, raddr := newGroupConfirmablePeer(t)
+	h := &groupConfirmableHarness{
+		peer: peer,
+		deliver: func(cm *coapNet.ControlMessage, datagram []byte) {
+			require.NoError(t, s.handleDatagram(listener, incomingDatagram{buf: datagram, raddr: raddr, cm: cm}))
+		},
+		requests: requests,
+	}
+	h.run(t)
+}
+
+// The session of a client (Session.processDatagram, which Session.Run calls)
+// screens a Confirmable message sent to a group as the server does. A
+// connection of the server, which has the same Session, stands in for it.
+func TestSessionScreensGroupConfirmable(t *testing.T) {
+	listener, _ := newEvictionListener(t)
+	requests := make(chan message.Type, 16)
+	s := newGroupConfirmableServer(t, requests)
+	peer, raddr := newGroupConfirmablePeer(t)
+	session, cc := newPeerSession(t, s, listener, raddr)
+	h := &groupConfirmableHarness{
+		peer: peer,
+		deliver: func(cm *coapNet.ControlMessage, datagram []byte) {
+			require.NoError(t, session.processDatagram(cc, cm, datagram))
+		},
+		requests: requests,
+	}
+	h.run(t)
+}
+
+// newPeerSession returns a connection of s for the peer raddr and its Session.
+func newPeerSession(t *testing.T, s *Server, listener *coapNet.UDPConn, raddr *net.UDPAddr) (*Session, *client.Conn) {
+	t.Helper()
 	laddr, err := s.resolvePacketLocalAddr(listener, nil)
 	require.NoError(t, err)
 	cc, _, err := s.getConnOn(listener, raddr, laddr, 0, testLookup, true)
 	require.NoError(t, err)
 	session, ok := cc.Session().(*Session)
 	require.True(t, ok)
+	return session, cc
+}
+
+// The session of a client rejects a malformed Confirmable datagram as the
+// server does: one that may have been sent to a group gets no Reset. The
+// datagram is passed to rejectMalformedConfirmable directly, as processDatagram
+// would demote or drop it before.
+func TestSessionSendsNoResetForMalformedGroupConfirmable(t *testing.T) {
+	listener, _ := newEvictionListener(t)
+	s := New()
+	t.Cleanup(s.Stop)
+	peer, raddr := newGroupConfirmablePeer(t)
+	session, cc := newPeerSession(t, s, listener, raddr)
 	reject := func(cm *coapNet.ControlMessage, mid uint16) {
 		errProcess := cc.ProcessNonBlocking(cm, malformedConfirmable(mid))
 		var malformedErr *client.MalformedMessageError
 		require.ErrorAs(t, errProcess, &malformedErr)
 		session.rejectMalformedConfirmable(cc, cm, malformedErr)
 	}
-	unicast := func() *coapNet.ControlMessage {
-		return &coapNet.ControlMessage{Dst: net.IPv4(127, 0, 0, 1)}
-	}
 
 	mid := uint16(0x2200)
-	for _, cm := range groupDestinations {
+	for _, cm := range groupDestinations() {
 		mid++
 		reject(cm, mid)
 		mid++
-		reject(unicast(), mid)
+		reject(unicastDestination(), mid)
 		requireOnlyReset(t, peer, mid, "a Reset was sent for the destination %v", cm.Dst)
 	}
-	for _, cm := range []*coapNet.ControlMessage{nil, {IfIndex: 1}} {
+	for _, cm := range noDestinations(t) {
 		mid++
 		reject(cm, mid)
 		requireOnlyReset(t, peer, mid, "no Reset without a destination (%v)", cm)
 	}
-	joinAnyGroup(t, listener)
-	for _, cm := range []*coapNet.ControlMessage{nil, {IfIndex: 1}} {
-		mid++
-		reject(cm, mid)
-		mid++
-		reject(unicast(), mid)
-		requireOnlyReset(t, peer, mid, "a Reset was sent by a session that joined a group (%v)", cm)
-	}
+	t.Run("joined group", func(t *testing.T) {
+		joinAnyGroup(t, listener)
+		for _, cm := range noDestinations(t) {
+			mid++
+			reject(cm, mid)
+			mid++
+			reject(unicastDestination(), mid)
+			requireOnlyReset(t, peer, mid, "a Reset was sent by a session that joined a group (%v)", cm)
+		}
+	})
+}
+
+// A datagram that the session of a client reads with the directed broadcast
+// address of a local network as its destination, which the control message
+// does not mark as Group, is marked as sent to a group, as the server marks
+// it, so a ping or a malformed Confirmable message sent there gets no Reset.
+func TestSessionMarksSubnetBroadcastAsGroup(t *testing.T) {
+	bcast := localSubnetBroadcast(t)
+	listener, _ := newEvictionListener(t)
+	s := New()
+	t.Cleanup(s.Stop)
+	peer, raddr := newGroupConfirmablePeer(t)
+	session, cc := newPeerSession(t, s, listener, raddr)
+
+	broadcast := &coapNet.ControlMessage{Dst: bcast}
+	require.False(t, broadcast.IsGroup())
+	require.NoError(t, session.processDatagram(cc, broadcast, confirmablePing(0x4401)))
+	require.True(t, broadcast.Group)
+	require.NoError(t, session.processDatagram(cc, &coapNet.ControlMessage{Dst: bcast}, malformedConfirmable(0x4402)))
+	require.NoError(t, session.processDatagram(cc, unicastDestination(), confirmablePing(0x4403)))
+	requireOnlyReset(t, peer, 0x4403, "a Reset was sent for the broadcast destination %v", bcast)
 }

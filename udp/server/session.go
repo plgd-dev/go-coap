@@ -316,7 +316,8 @@ func (s *Session) rejectMalformedConfirmable(cc *client.Conn, cm *coapNet.Contro
 	}
 	if mayBeGroupDestination(s.connection, cm, listenerLocalAddr(s.connection)) {
 		// As on the server (see Server.maybeRejectMalformedConfirmable), a
-		// datagram that may have been sent to a group gets no Reset.
+		// datagram that may have been sent to a group gets no Reset: a
+		// deliberate departure from section 4.2, see dropGroupConfirmable.
 		return
 	}
 	rst, err := makeResetDatagram(malformedErr.MessageID)
@@ -374,17 +375,39 @@ func (s *Session) Run(cc *client.Conn) (err error) {
 			s.errors(fmt.Errorf("max message size(%v) was exceeded %v", s.maxMessageSize, n))
 			continue
 		}
-		buf = buf[:n]
-		err = cc.Process(cm, buf)
-		if err != nil {
-			var malformedErr *client.MalformedMessageError
-			if !errors.As(err, &malformedErr) {
-				return err
-			}
-			// Malformed datagram must not tear down the session.
-			s.rejectMalformedConfirmable(cc, cm, malformedErr)
+		if err := s.processDatagram(cc, cm, buf[:n]); err != nil {
+			return err
 		}
 	}
+}
+
+// clientBroadcastAddrs caches the directed broadcast addresses of the local
+// IPv4 networks for the sessions that read their own socket (Run), as
+// Server.broadcastAddrs does for a server.
+var clientBroadcastAddrs = newBroadcastAddrs()
+
+// processDatagram processes a datagram that Run read with cm. A datagram sent
+// to a broadcast address is marked as sent to a group, as the server marks it
+// (see Server.resolvePacketLocalAddr), and a Confirmable message sent to a
+// group is screened as on the server (see dropGroupConfirmable). It returns an
+// error that ends Run; a malformed datagram does not.
+func (s *Session) processDatagram(cc *client.Conn, cm *coapNet.ControlMessage, datagram []byte) error {
+	if cm != nil && clientBroadcastAddrs.isBroadcast(cm.Dst) {
+		cm.Group = true
+	}
+	if dropGroupConfirmable(cm, datagram) {
+		return nil
+	}
+	err := cc.Process(cm, datagram)
+	if err != nil {
+		var malformedErr *client.MalformedMessageError
+		if !errors.As(err, &malformedErr) {
+			return err
+		}
+		// Malformed datagram must not tear down the session.
+		s.rejectMalformedConfirmable(cc, cm, malformedErr)
+	}
+	return nil
 }
 
 func (s *Session) MaxMessageSize() uint32 {
