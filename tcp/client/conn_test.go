@@ -500,7 +500,7 @@ func TestProcessReceivedMessageCoversApplicationMessagesOnly(t *testing.T) {
 	require.False(t, loaded)
 	pingToken := message.Token{0x02}
 	var pongs atomic.Int32
-	_, loaded = cc.tokenHandlerContainer.LoadOrStore(string(pingToken), func(_ *responsewriter.ResponseWriter[*Conn], r *pool.Message) {
+	_, loaded = cc.pongHandlerContainer.LoadOrStore(string(pingToken), func(_ *responsewriter.ResponseWriter[*Conn], r *pool.Message) {
 		if r.Code() == codes.Pong {
 			pongs.Add(1)
 		}

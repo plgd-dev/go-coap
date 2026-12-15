@@ -132,7 +132,7 @@ func (cc *Conn) protectOutgoingRequest(req *pool.Message) (*pool.Message, func(b
 	if cc.isOuterBlockwiseContinuation(req) {
 		return req, nil, nil
 	}
-	if req.Code() >= codes.Created && req.Code() < 192 {
+	if codes.IsResponseClassCode(req.Code()) {
 		if err := cc.protectObservationResponse(req); err != nil {
 			return nil, nil, err
 		}
@@ -475,25 +475,11 @@ func oscoreExchangeRecordReachable(head, target *udpOSCOREExchangeRecord) bool {
 func (cc *Conn) unprotectIncomingResponse(resp *pool.Message) error {
 	key := oscore.ExchangeTrackerKey(resp.Token())
 	exchange, ok := cc.oscoreExchangeForResponse(key)
-	if !ok {
-		if !resp.HasOption(message.OSCORE) {
-			if cc.requiresOSCOREResponse(resp.Token()) {
-				return oscore.ErrOSCORERequired
-			}
-			return nil
-		}
-		return oscore.ErrNoSecurityContext
-	}
 	if !resp.HasOption(message.OSCORE) {
-		if exchange.proxied && oscore.IsUnprotectedProxyErrorCode(resp.Code()) {
-			resp.SetContext(oscore.ContextWithUnprotectedProxyError(resp.Context()))
-			return nil
-		}
-		if oscore.IsUnprotectedProcessingErrorCode(resp.Code()) {
-			resp.SetContext(oscore.ContextWithUnprotectedProcessingError(resp.Context()))
-			return nil
-		}
-		return oscore.ErrOSCORERequired
+		return cc.acceptUnprotectedResponse(resp, exchange, ok)
+	}
+	if !ok {
+		return oscore.ErrNoSecurityContext
 	}
 	outer, err := udpPoolMessageToOSCOREMessage(resp)
 	if err != nil {
@@ -520,6 +506,29 @@ func (cc *Conn) unprotectIncomingResponse(resp *pool.Message) error {
 	setMessagePreservingControlMessage(resp, plaintext)
 	resp.SetContext(context.WithValue(resp.Context(), oscoreResponseAlreadyProcessedContextKey{}, true))
 	return nil
+}
+
+// acceptUnprotectedResponse decides whether resp, which carries no OSCORE
+// option, may be handled. Without an exchange it is accepted unless its token
+// still requires a protected response. For an exchange only the unprotected
+// error responses RFC 8613 section 8.3 allows (and, for a proxied exchange,
+// proxy errors) are accepted; their context records that.
+func (cc *Conn) acceptUnprotectedResponse(resp *pool.Message, exchange udpOSCOREExchange, hasExchange bool) error {
+	if !hasExchange {
+		if cc.requiresOSCOREResponse(resp.Token()) {
+			return oscore.ErrOSCORERequired
+		}
+		return nil
+	}
+	if exchange.proxied && oscore.IsUnprotectedProxyErrorCode(resp.Code()) {
+		resp.SetContext(oscore.ContextWithUnprotectedProxyError(resp.Context()))
+		return nil
+	}
+	if oscore.IsUnprotectedProcessingErrorCode(resp.Code()) {
+		resp.SetContext(oscore.ContextWithUnprotectedProcessingError(resp.Context()))
+		return nil
+	}
+	return oscore.ErrOSCORERequired
 }
 
 func (cc *Conn) oscoreExchangeForResponse(key string) (udpOSCOREExchange, bool) {
@@ -853,7 +862,7 @@ func (cc *Conn) protectResponseForRequestData(
 		return nil
 	}
 	binding, ok := reqContext.Value(udpOSCORERequestContextKey{}).(udpOSCORERequestContext)
-	if !ok || resp.Code() < codes.Created || resp.Code() >= 192 {
+	if !ok || !codes.IsResponseClassCode(resp.Code()) {
 		return nil
 	}
 	response, err := udpPoolMessageToOSCOREMessage(resp)
@@ -996,7 +1005,7 @@ func (cc *Conn) withObservationRequestInfo(resp *pool.Message) func() {
 
 func (cc *Conn) protectObservationResponse(resp *pool.Message) error {
 	if cc.oscoreProcessor == nil || resp.HasOption(message.OSCORE) ||
-		resp.Code() < codes.Created || resp.Code() >= 192 {
+		!codes.IsResponseClassCode(resp.Code()) {
 		return nil
 	}
 	key := oscore.ExchangeTrackerKey(resp.Token())

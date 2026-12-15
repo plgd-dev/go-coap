@@ -279,6 +279,9 @@ func NewConnWithOpts(connection *coapNet.Conn, cfg *Config, opts ...Option) *Con
 		cc.processReceivedMessage = processReceivedMessage
 	}
 	cc.receivedMessageReader = client.NewReceivedMessageReader(&cc, cfg.ReceivedMessageQueueSize)
+	// No Pong can arrive once the connection is closed: drop the handlers of
+	// the pending Pings, which a caller of AsyncPing may never cancel.
+	session.AddOnClose(func() { cc.pongHandlerContainer.LoadAndDeleteAll() })
 	return &cc
 }
 
@@ -287,7 +290,10 @@ func processReceivedMessage(req *pool.Message, cc *Conn, handler HandlerFunc) {
 }
 
 func (cc *Conn) ProcessReceivedMessage(req *pool.Message) {
-	if cc.oscoreProcessor != nil && req.Code() >= codes.Created && req.Code() < 192 {
+	// Every code of a response class is checked, 2.00 included: handleResponse
+	// gives any of them to the handler of the request with that token, so a
+	// response that skipped this check would reach it unauthenticated.
+	if cc.oscoreProcessor != nil && codes.IsResponseClassCode(req.Code()) {
 		if err := cc.unprotectResponse(req); err != nil {
 			cc.session.errors(fmt.Errorf("cannot unprotect OSCORE response: %w", err))
 			cc.session.messagePool.ReleaseMessage(req)
@@ -385,7 +391,7 @@ func (cc *Conn) writeMessage(req *pool.Message) error {
 	if cc.oscoreProcessor != nil && req.Code() >= codes.GET && req.Code() <= codes.IPATCH {
 		return cc.writeProtectedRequest(req)
 	}
-	if cc.oscoreProcessor != nil && req.Code() >= codes.Created && req.Code() < 192 {
+	if cc.oscoreProcessor != nil && codes.IsResponseClassCode(req.Code()) {
 		if err := cc.protectObservationResponse(req); err != nil {
 			return err
 		}

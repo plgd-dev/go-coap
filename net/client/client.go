@@ -347,7 +347,8 @@ func (c *Client[C]) IPatch(ctx context.Context, path string, contentFormat messa
 
 // Ping issues a PING to the client and waits for PONG response.
 //
-// Use ctx to set timeout.
+// Use ctx to set timeout. Ping also ends, with an error, when the connection
+// closes before the PONG arrives.
 func (c *Client[C]) Ping(ctx context.Context) error {
 	resp := make(chan bool, 1)
 	receivedPong := func() {
@@ -366,5 +367,13 @@ func (c *Client[C]) Ping(ctx context.Context) error {
 		return nil
 	case <-ctx.Done():
 		return ctx.Err()
+	case <-c.cc.Context().Done():
+		// A PONG received just before the connection closed still counts.
+		select {
+		case <-resp:
+			return nil
+		default:
+		}
+		return fmt.Errorf("connection was closed: %w", c.cc.Context().Err())
 	}
 }
