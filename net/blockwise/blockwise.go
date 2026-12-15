@@ -5277,35 +5277,87 @@ func getSzx(szx, maxSzx SZX) SZX {
 	return szx
 }
 
-func (b *BlockWise[C]) getPayloadFromCachedReceivedMessage(r, cachedReceivedMessage *pool.Message) (*memfile.File, int64, error) {
+func getPayloadFromCachedReceivedMessage(cachedReceivedMessage *pool.Message) (*memfile.File, int64, error) {
 	payloadFile, ok := cachedReceivedMessage.Body().(*memfile.File)
 	if !ok {
 		return nil, 0, fmt.Errorf("invalid body type(%T) stored in receivingMessagesCache", cachedReceivedMessage.Body())
 	}
-	rETAG, errETAG := r.GetOptionBytes(message.ETag)
-	cachedReceivedMessageETAG, errCachedReceivedMessageETAG := cachedReceivedMessage.GetOptionBytes(message.ETag)
-	switch {
-	case errETAG == nil && errCachedReceivedMessageETAG != nil:
-		if len(cachedReceivedMessageETAG) > 0 { // make sure there is an etag there
-			return nil, 0, fmt.Errorf("received message doesn't contains ETAG but cached received message contains it(%v)", cachedReceivedMessageETAG)
-		}
-	case errETAG != nil && errCachedReceivedMessageETAG == nil:
-		if len(rETAG) > 0 { // make sure there is an etag there
-			return nil, 0, fmt.Errorf("received message contains ETAG(%v) but cached received message doesn't", rETAG)
-		}
-	case !bytes.Equal(rETAG, cachedReceivedMessageETAG):
-		// ETAG was changed - drop data and set new ETAG
-		cachedReceivedMessage.SetOptionBytes(message.ETag, rETAG)
-		if err := payloadFile.Truncate(0); err != nil {
-			return nil, 0, fmt.Errorf("cannot truncate cached request: %w", err)
-		}
-	}
-
 	payloadSize, err := cachedReceivedMessage.BodySize()
 	if err != nil {
 		return nil, 0, payloadSizeError(err)
 	}
 	return payloadFile, payloadSize, nil
+}
+
+// checkReceivedBlock2Match checks that Block2 block r, whose code is not of
+// the response class and which checkBlock2Representation therefore does not
+// check, belongs to the response of the blocks received before it, held in
+// cached: it must have its code and its ETag (see checkReceivedBlock2ETag).
+// checkBlock2Representation checks a block of a response-class code, also
+// one that follows blocks of another code, and rejects a change of the code
+// after block 0 the same way. The exchange key of a response is its token, so it
+// does not separate responses with different codes. A mismatch wraps
+// ErrBlock2ETagMismatch.
+func checkReceivedBlock2Match(r, cached *pool.Message) error {
+	if r.Code() != cached.Code() {
+		return fmt.Errorf("%w: response code changed from %v to %v", ErrBlock2ETagMismatch, cached.Code(), r.Code())
+	}
+	return checkReceivedBlock2ETag(r, cached)
+}
+
+// checkReceivedBlock2ETag checks that Block2 block r, which
+// checkBlock2Representation did not check, has the ETag of the blocks
+// received before it, held in cached: both have none, or both have the same
+// one, compared as checkBlock2Representation compares them (see block2ETag).
+// Blocks of different representations must not be combined (RFC 7959 section
+// 2.4), and a mismatch ends the transfer with ErrBlock2ETagMismatch rather
+// than starting it again: only checkBlock2Representation restarts a
+// transfer, and only within its bounds. A block with the OSCORE option is not
+// checked: its ETag is protected inside it, and OSCORE verifies the
+// reassembled message.
+func checkReceivedBlock2ETag(r, cached *pool.Message) error {
+	if r.HasOption(message.OSCORE) {
+		return nil
+	}
+	etag, has := block2ETag(r)
+	cachedETag, cachedHas := block2ETag(cached)
+	if has == cachedHas && bytes.Equal(etag, cachedETag) {
+		return nil
+	}
+	switch {
+	case !cachedHas:
+		return fmt.Errorf("%w: block has ETag %x, previous blocks have none", ErrBlock2ETagMismatch, etag)
+	case !has:
+		return fmt.Errorf("%w: block has no ETag, previous blocks have ETag %x", ErrBlock2ETagMismatch, cachedETag)
+	default:
+		return fmt.Errorf("%w: block has ETag %x, previous blocks have ETag %x", ErrBlock2ETagMismatch, etag, cachedETag)
+	}
+}
+
+// checkReceivedBlock1Match checks that Block1 block r may be appended to the
+// blocks received before it, held in cached. It must be matchable with them
+// (RFC 9175 section 1.1): the same code and the same options, such as
+// Uri-Path and ETag, but for Observe, the block-wise options, the OSCORE
+// option and the elective NoCacheKey options. It must also have the same
+// Request-Tag options, as messages with different lists of them never belong
+// to the same operation (RFC 9175 section 3.3). They are compared as the
+// exchange key of a Block1 transfer compares them (see
+// getRequestExchangeMatchingKey). A mismatch ends the transfer with
+// ErrRequestEntityIncomplete. The exchange key of a transfer with a remote
+// address already separates such requests, so this matters only for a
+// transfer keyed by its token alone.
+func checkReceivedBlock1Match(r, cached *pool.Message) error {
+	if block1MatchKey(r) == block1MatchKey(cached) {
+		return nil
+	}
+	return fmt.Errorf("%w: block is not matchable with the blocks before it", ErrRequestEntityIncomplete)
+}
+
+// block1MatchKey returns the key of the code and options of the Block1 block
+// r that getRequestExchangeMatchingKey derives the exchange key from, without
+// the remote address.
+func block1MatchKey(r *pool.Message) blockwiseKey {
+	return getRequestKeyForOptions(r.Code(), r.Options(), "", false, true)
 }
 
 // receiveBodySize returns the body size after appending r at off, or Size1 if larger.
@@ -6401,22 +6453,14 @@ func (b *BlockWise[C]) processCachedReceivedBlock(w *responsewriter.ResponseWrit
 			b.deleteReceivedMessageIfCurrent(block.exchangeKey, mg)
 		}
 	}()
-	if block.blockType == message.Block2 && codes.IsResponseClassCode(r.Code()) {
-		if err = b.checkBlock2Representation(r, mg, block, sentRequest); err != nil {
-			b.rejectBlock2Transfer(block, sentRequest, err)
-			return err
-		}
+	if err = b.checkReceivedBlockRepresentation(r, mg, block, sentRequest); err != nil {
+		return err
 	}
-	payloadFile, payloadSize, err := b.getPayloadFromCachedReceivedMessage(r, mg.Message)
+	payloadFile, payloadSize, err := getPayloadFromCachedReceivedMessage(mg.Message)
 	if err != nil {
 		return fmt.Errorf("cannot get payload: %w", err)
 	}
 	off := block.num * block.szx.Size()
-	if block.blockType == message.Block1 {
-		if err = validateBlock1ProtectionIdentity(mg, block); err != nil {
-			return err
-		}
-	}
 	// The first block that started this transfer passed these checks in
 	// handleUncachedReceivedBlock already; they run again for every later
 	// block, and for a first block that reaches the transfer again, which is
@@ -6433,6 +6477,31 @@ func (b *BlockWise[C]) processCachedReceivedBlock(w *responsewriter.ResponseWrit
 		return err
 	}
 	return b.appendReceivedBlock(w, r, mg, next, block, sentRequest, payloadFile, payloadSize, off)
+}
+
+// checkReceivedBlockRepresentation checks that block r may be appended to the
+// transfer in mg: that it has the protection and identity of the transfer,
+// and that it comes from the same representation. A Block1 block of another
+// identity is rejected first, so that it cannot end the transfer. A rejected
+// Block2 block ends the wait of the request it answers (see
+// rejectBlock2Transfer).
+func (b *BlockWise[C]) checkReceivedBlockRepresentation(r *pool.Message, mg *messageGuard, block receivedBlock, sentRequest *pool.Message) error {
+	if block.blockType == message.Block1 {
+		if err := validateBlock1ProtectionIdentity(mg, block); err != nil {
+			return err
+		}
+		return checkReceivedBlock1Match(r, mg.Message)
+	}
+	var err error
+	if codes.IsResponseClassCode(r.Code()) {
+		err = b.checkBlock2Representation(r, mg, block, sentRequest)
+	} else if err = checkBlock2Protection(mg, block); err == nil {
+		err = checkReceivedBlock2Match(r, mg.Message)
+	}
+	if err != nil {
+		b.rejectBlock2Transfer(block, sentRequest, err)
+	}
+	return err
 }
 
 // maxBlock2RepresentationRestarts bounds how often a Block2 transfer starts
