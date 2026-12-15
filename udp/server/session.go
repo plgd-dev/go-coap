@@ -392,7 +392,8 @@ var clientBroadcastAddrs = newBroadcastAddrs()
 // to a broadcast address is marked as sent to a group, as the server marks it
 // (see Server.resolvePacketLocalAddr), and a Confirmable message sent to a
 // group is screened as on the server (see dropGroupConfirmable). It returns an
-// error that ends Run; a malformed datagram does not.
+// error that ends Run; a malformed datagram, or a group request that OSCORE
+// cannot protect (isUnprotectableGroupRequest), does not.
 func (s *Session) processDatagram(cc *client.Conn, cm *coapNet.ControlMessage, datagram []byte) error {
 	if cm != nil && clientBroadcastAddrs.isBroadcast(cm.Dst) {
 		cm.Group = true
@@ -401,14 +402,22 @@ func (s *Session) processDatagram(cc *client.Conn, cm *coapNet.ControlMessage, d
 		return nil
 	}
 	err := cc.Process(cm, datagram)
-	if err != nil {
-		var malformedErr *client.MalformedMessageError
-		if !errors.As(err, &malformedErr) {
-			return err
-		}
-		// Malformed datagram must not tear down the session.
-		s.rejectMalformedConfirmable(cc, cm, malformedErr)
+	if err == nil {
+		return nil
 	}
+	if isUnprotectableGroupRequest(cm, err) {
+		// Like a malformed datagram, a group request that OSCORE cannot
+		// protect may come from anyone, so it is dropped, as the server
+		// drops it, and does not tear down the session.
+		s.errors(fmt.Errorf("%v: dropping group packet: %w", s.raddr, err))
+		return nil
+	}
+	var malformedErr *client.MalformedMessageError
+	if !errors.As(err, &malformedErr) {
+		return err
+	}
+	// Malformed datagram must not tear down the session.
+	s.rejectMalformedConfirmable(cc, cm, malformedErr)
 	return nil
 }
 

@@ -10,8 +10,10 @@ import (
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
 	coapNet "github.com/plgd-dev/go-coap/v3/net"
+	"github.com/plgd-dev/go-coap/v3/net/oscore"
 	"github.com/plgd-dev/go-coap/v3/net/responsewriter"
 	"github.com/plgd-dev/go-coap/v3/udp/client"
+	"github.com/plgd-dev/go-coap/v3/udp/coder"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -448,11 +450,23 @@ func loopbackIndex(t *testing.T) int {
 }
 
 // localSubnetBroadcast returns the directed broadcast address of a local IPv4
-// network, or skips the (sub)test if there is none.
+// network (see subnetBroadcast), or skips the (sub)test if there is none.
 func localSubnetBroadcast(t *testing.T) net.IP {
 	t.Helper()
 	addrs, err := net.InterfaceAddrs()
 	require.NoError(t, err)
+	bcast := subnetBroadcast(addrs)
+	if bcast == nil {
+		t.Skip("no local IPv4 network with a broadcast address")
+	}
+	return bcast
+}
+
+// subnetBroadcast returns the directed broadcast address of the first IPv4
+// network of addrs that has one which a control message does not already take
+// for a group address (unlike 169.254.255.255, see ControlMessage.IsGroup), or
+// nil if there is none.
+func subnetBroadcast(addrs []net.Addr) net.IP {
 	for _, a := range addrs {
 		ipNet, ok := a.(*net.IPNet)
 		if !ok || ipNet.IP.To4() == nil {
@@ -467,12 +481,24 @@ func localSubnetBroadcast(t *testing.T) net.IP {
 		for i := range bcast {
 			bcast[i] = ip4[i] | ^mask[i]
 		}
-		if !bcast.Equal(net.IPv4bcast) {
+		if !(&coapNet.ControlMessage{Dst: bcast}).IsGroup() {
 			return bcast
 		}
 	}
-	t.Skip("no local IPv4 network with a broadcast address")
 	return nil
+}
+
+// The broadcast address that TestSessionMarksSubnetBroadcastAsGroup sends to
+// is one that only the marking makes a group address.
+func TestSubnetBroadcastSkipsKnownGroupAddresses(t *testing.T) {
+	ipNet := func(cidr string) net.Addr {
+		ip, n, err := net.ParseCIDR(cidr)
+		require.NoError(t, err)
+		n.IP = ip
+		return n
+	}
+	require.Nil(t, subnetBroadcast([]net.Addr{ipNet("169.254.10.1/16"), ipNet("0.0.0.1/0"), ipNet("10.0.0.1/31"), ipNet("fe80::1/64")}))
+	require.Equal(t, net.IPv4(10, 0, 0, 255).To4(), subnetBroadcast([]net.Addr{ipNet("169.254.10.1/16"), ipNet("10.0.0.1/24")}))
 }
 
 // groupDestinations returns fresh control messages of datagrams sent to a
@@ -781,4 +807,55 @@ func TestSessionMarksSubnetBroadcastAsGroup(t *testing.T) {
 	require.NoError(t, session.processDatagram(cc, &coapNet.ControlMessage{Dst: bcast}, malformedConfirmable(0x4402)))
 	require.NoError(t, session.processDatagram(cc, unicastDestination(), confirmablePing(0x4403)))
 	requireOnlyReset(t, peer, 0x4403, "a Reset was sent for the broadcast destination %v", bcast)
+}
+
+// A Q-Block2 request sent to a group, which OSCORE cannot protect (RFC 9177
+// section 4.8), is dropped by the session of a client that uses OSCORE as the
+// server drops it (isUnprotectableGroupRequest): it may come from anyone, so it
+// does not end the session. Other errors still do.
+func TestSessionDropsUnprotectableGroupRequest(t *testing.T) {
+	masterSecret := []byte("group request OSCORE test secret")
+	serverContext, err := oscore.NewContext(oscore.ContextConfig{
+		UnsafeVolatileSenderSequence: true,
+		AcceptReplayStateLoss:        true,
+		MasterSecret:                 masterSecret,
+		SenderID:                     []byte("server"),
+		RecipientID:                  []byte("client"),
+	})
+	require.NoError(t, err)
+	processor, err := oscore.NewProcessor(oscore.ProcessorConfig{
+		Contexts:        []*oscore.Context{serverContext},
+		PlaintextPolicy: oscore.PlaintextDisabled,
+	})
+	require.NoError(t, err)
+	listener, _ := newEvictionListener(t)
+	s := New(configOption(func(cfg *Config) { cfg.OSCORE = processor }))
+	t.Cleanup(s.Stop)
+	_, raddr := newGroupConfirmablePeer(t)
+	session, cc := newPeerSession(t, s, listener, raddr)
+	qBlock2Request := func(mid uint16) []byte {
+		m := pool.NewMessage(context.Background())
+		m.SetMessage(message.Message{
+			Code:      codes.GET,
+			Type:      message.NonConfirmable,
+			MessageID: int32(mid),
+			Token:     message.Token{0x05},
+			Options:   message.Options{{ID: message.QBlock2, Value: []byte{0x06}}},
+		})
+		datagram, errM := m.MarshalWithEncoder(coder.DefaultCoder)
+		require.NoError(t, errM)
+		return datagram
+	}
+
+	mid := uint16(0x5500)
+	for _, cm := range groupDestinations() {
+		mid++
+		require.NoError(t, session.processDatagram(cc, cm, qBlock2Request(mid)), "the request to %v", cm.Dst)
+	}
+	t.Run("subnet broadcast", func(t *testing.T) {
+		mid++
+		require.NoError(t, session.processDatagram(cc, &coapNet.ControlMessage{Dst: localSubnetBroadcast(t)}, qBlock2Request(mid)))
+	})
+	// Other errors end the session, as before.
+	require.Error(t, session.processDatagram(cc, unicastDestination(), make([]byte, session.MaxMessageSize()+1)))
 }
