@@ -31,7 +31,7 @@ func TestPongWithTokenSharingHashKeepsRequestHandler(t *testing.T) {
 	})
 	require.False(t, loaded)
 	pongs := 0
-	_, loaded = cc.tokenHandlerContainer.LoadOrStore(string(pingToken), func(_ *responsewriter.ResponseWriter[*Conn], r *pool.Message) {
+	_, loaded = cc.pongHandlerContainer.LoadOrStore(string(pingToken), func(_ *responsewriter.ResponseWriter[*Conn], r *pool.Message) {
 		if r.Code() == codes.Pong {
 			pongs++
 		}
@@ -46,7 +46,7 @@ func TestPongWithTokenSharingHashKeepsRequestHandler(t *testing.T) {
 
 	require.Equal(t, 1, pongs)
 	require.Zero(t, requestCalls, "the Pong reached the handler of the request")
-	_, ok := cc.tokenHandlerContainer.Load(string(pingToken))
+	_, ok := cc.pongHandlerContainer.Load(string(pingToken))
 	require.False(t, ok, "the Pong did not remove the handler of its Ping")
 	_, ok = cc.tokenHandlerContainer.Load(string(requestToken))
 	require.True(t, ok, "the Pong removed the handler of the request")

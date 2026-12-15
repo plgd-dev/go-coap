@@ -3763,3 +3763,56 @@ func TestOSCOREBadOptionProtectionFailureSendsNothing(t *testing.T) {
 	}
 	require.NoError(t, tc.session.ctx.Err())
 }
+
+// A 2.00 response (RFC 7252 section 12.1.2 leaves it unassigned) to an OSCORE
+// request is protected like any other response (RFC 8613 section 8.3). For an
+// Observe registration it registers the observation, and a later notification
+// with that code is protected with it (RFC 8613 section 4.1.3.5).
+func TestOSCOREObservationWithUnassignedSuccessCodeIsProtected(t *testing.T) {
+	token := message.Token{0x4b}
+	tc := newBadOptionTestConn(t, oscore.PlaintextDisabled)
+	key := oscore.ExchangeTrackerKey(token)
+
+	registerOptions, _, err := (message.Options{}).SetObserve(make([]byte, 4), 0)
+	require.NoError(t, err)
+	datagram, _ := tc.protectedDatagram(t, message.Message{
+		Code: codes.GET, Token: token, Type: message.Confirmable, MessageID: 0x432a,
+		Options: registerOptions,
+	})
+	request := tc.cc.AcquireMessage(context.Background())
+	defer tc.cc.ReleaseMessage(request)
+	_, err = request.UnmarshalWithDecoder(coder.DefaultCoder, datagram)
+	require.NoError(t, err)
+	drop, err := tc.cc.processIncomingOSCORERequest(request, datagram)
+	require.NoError(t, err)
+	require.False(t, drop)
+	responseOptions, _, err := (message.Options{}).SetObserve(make([]byte, 4), 1)
+	require.NoError(t, err)
+	response := tc.cc.AcquireMessage(context.Background())
+	defer tc.cc.ReleaseMessage(response)
+	response.SetCode(codes.ResponseClassMin)
+	response.SetToken(token)
+	response.ResetOptionsTo(responseOptions)
+	response.SetBody(bytes.NewReader([]byte("registered")))
+	require.NoError(t, tc.cc.protectResponseForRequest(request, response))
+	require.True(t, response.HasOption(message.OSCORE), "the response was not protected")
+	tc.cc.oscoreMu.Lock()
+	_, observed := tc.cc.oscoreObservations[key]
+	tc.cc.oscoreMu.Unlock()
+	require.True(t, observed, "the registration was not recorded")
+
+	notificationOptions, _, err := (message.Options{}).SetObserve(make([]byte, 4), 2)
+	require.NoError(t, err)
+	notification := tc.cc.AcquireMessage(context.Background())
+	defer tc.cc.ReleaseMessage(notification)
+	notification.SetCode(codes.ResponseClassMin)
+	notification.SetToken(token)
+	notification.ResetOptionsTo(notificationOptions)
+	notification.SetBody(bytes.NewReader([]byte("representation")))
+	protected, _, err := tc.cc.protectOutgoingRequest(notification)
+	require.NoError(t, err)
+	require.True(t, protected.HasOption(message.OSCORE), "the notification was not protected")
+	body, err := protected.ReadBody()
+	require.NoError(t, err)
+	require.NotContains(t, string(body), "representation")
+}

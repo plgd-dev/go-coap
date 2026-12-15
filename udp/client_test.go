@@ -742,6 +742,33 @@ func TestConnPing(t *testing.T) {
 	require.NoError(t, err)
 }
 
+// A Ping that waits for its reply ends with an error when the connection
+// closes, whatever its context.
+func TestConnPingEndsWhenConnectionCloses(t *testing.T) {
+	l, err := coapNet.NewListenUDP("udp", "")
+	require.NoError(t, err)
+	defer func() { require.NoError(t, l.Close()) }()
+
+	cc, err := Dial(l.LocalAddr().String())
+	require.NoError(t, err)
+	pinged := make(chan error, 1)
+	go func() { pinged <- cc.Ping(context.Background()) }()
+	// The peer receives the Ping and never answers it.
+	ctx, cancel := context.WithTimeout(context.Background(), Timeout)
+	defer cancel()
+	_, _, err = l.ReadWithContext(ctx, make([]byte, 1500))
+	require.NoError(t, err)
+
+	require.NoError(t, cc.Close())
+	select {
+	case err := <-pinged:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-time.After(Timeout):
+		require.FailNow(t, "the Ping did not end when the connection closed")
+	}
+	<-cc.Done()
+}
+
 func TestClientInactiveMonitor(t *testing.T) {
 	var inactivityDetected atomic.Bool
 
