@@ -670,19 +670,47 @@ func (s *Server) handleDatagram(l *coapNet.UDPConn, packet incomingDatagram) err
 // connection still answers it, so that unicast pings and requests keep working
 // on a listener that has joined a group; see mayBeGroupDestination for the
 // paths that stay silent then.
+//
+// datagram is the read buffer of this datagram alone: the read loop processes
+// it before it reads the next one, a held copy is cloned from it after the
+// rewrite, and the rewritten type is not protected by OSCORE (RFC 8613
+// section 5.4).
 func dropGroupConfirmable(cm *coapNet.ControlMessage, datagram []byte) bool {
-	const headerLen = 4
-	if !cm.IsGroup() || len(datagram) < headerLen || datagram[0]>>6 != coapVersion {
+	if !cm.IsGroup() || len(datagram) < coapHeaderLen || datagram[0]>>coapVersionShift != coapVersion {
 		return false
 	}
-	if message.Type((datagram[0]>>4)&0x03) != message.Confirmable {
+	if headerType(datagram) != message.Confirmable {
 		return false
 	}
-	if code := codes.Code(datagram[1]); code == codes.Empty || code >= 32 {
+	if code := codes.Code(datagram[1]); code == codes.Empty || code>>coapClassShift != 0 {
+		// Not a request (class 0 with a nonzero detail).
 		return true
 	}
-	datagram[0] = datagram[0]&^0x30 | byte(message.NonConfirmable)<<4
+	setHeaderNonConfirmable(datagram)
 	return false
+}
+
+// Layout of the first bytes of a CoAP message (RFC 7252 section 3): the
+// version in the two high bits and the type in the next two bits of the first
+// byte, then the code, whose three high bits are its class.
+const (
+	coapHeaderLen    = 4
+	coapVersionShift = 6
+	coapTypeShift    = 4
+	coapTypeMask     = 0x03
+	coapClassShift   = 5
+)
+
+// headerType returns the type of the CoAP message whose header datagram
+// starts with; datagram holds at least coapHeaderLen bytes.
+func headerType(datagram []byte) message.Type {
+	return message.Type((datagram[0] >> coapTypeShift) & coapTypeMask)
+}
+
+// setHeaderNonConfirmable makes the CoAP message whose header datagram starts
+// with Non-confirmable.
+func setHeaderNonConfirmable(datagram []byte) {
+	datagram[0] = datagram[0]&^(coapTypeMask<<coapTypeShift) | byte(message.NonConfirmable)<<coapTypeShift
 }
 
 func (s *Server) validateConfig() error {

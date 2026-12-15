@@ -383,7 +383,9 @@ func (s *Session) Run(cc *client.Conn) (err error) {
 
 // clientBroadcastAddrs caches the directed broadcast addresses of the local
 // IPv4 networks for the sessions that read their own socket (Run), as
-// Server.broadcastAddrs does for a server.
+// Server.broadcastAddrs does for a server. It reads the interfaces on its
+// first use and re-reads them when a lookup finds the cache older than
+// broadcastAddrsRefreshInterval, so it follows address changes.
 var clientBroadcastAddrs = newBroadcastAddrs()
 
 // processDatagram processes a datagram that Run read with cm. A datagram sent

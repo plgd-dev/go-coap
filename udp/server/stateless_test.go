@@ -581,6 +581,34 @@ func newGroupConfirmableServer(t *testing.T, requests chan message.Type) *Server
 	return s
 }
 
+// request returns the type of the next request that reaches the handler.
+func (h *groupConfirmableHarness) request(t *testing.T, msgAndArgs ...interface{}) message.Type {
+	t.Helper()
+	select {
+	case typ := <-h.requests:
+		return typ
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "no request reached the handler", msgAndArgs...)
+		return 0
+	}
+}
+
+// requireOnlyNonResponse delivers a Non-confirmable request with the token
+// token from a unicast address and requires that the first datagram the peer
+// reads is the Non-confirmable response to it. The request passes through the
+// received message queue of the connection after the datagrams delivered
+// before it, so a reply that one of them got from that queue, such as a Reset
+// for a response nothing waits for, would be read first.
+func (h *groupConfirmableHarness) requireOnlyNonResponse(t *testing.T, mid uint16, token byte, msgAndArgs ...interface{}) {
+	t.Helper()
+	h.deliver(unicastDestination(), []byte{0x51, 0x01, byte(mid >> 8), byte(mid), token})
+	require.Equal(t, message.NonConfirmable, h.request(t, msgAndArgs...), msgAndArgs...)
+	resp := readDatagram(t, h.peer, msgAndArgs...)
+	require.GreaterOrEqual(t, len(resp), 5, msgAndArgs...)
+	require.Equal(t, []byte{0x51, byte(codes.Content)}, resp[:2], msgAndArgs...)
+	require.Equal(t, token, resp[4], msgAndArgs...)
+}
+
 // run checks that a Confirmable message sent to a group gets no Reset and no
 // Acknowledgement from a peer that has a connection: a ping and a response
 // nothing waits for are dropped, and a request is processed as a
@@ -588,26 +616,30 @@ func newGroupConfirmableServer(t *testing.T, requests chan message.Type) *Server
 // answered as before (RFC 7252 section 4.2).
 func (h *groupConfirmableHarness) run(t *testing.T) {
 	// A Non-confirmable request from the peer gives it a connection.
-	h.deliver(unicastDestination(), []byte{0x51, 0x01, 0x10, 0x00, 0x01})
-	require.Equal(t, message.NonConfirmable, <-h.requests)
-	require.Equal(t, byte(message.NonConfirmable), readDatagram(t, h.peer)[0]>>4&0x03)
-
 	mid := uint16(0x3300)
+	h.requireOnlyNonResponse(t, mid, 0x01)
+
 	for _, cm := range groupDestinations() {
-		// A ping and a Confirmable response nothing waits for: dropped.
+		// A ping, which the connection answers as it processes the datagram:
+		// dropped.
 		mid++
 		h.deliver(cm, confirmablePing(mid))
 		mid++
+		h.deliver(unicastDestination(), confirmablePing(mid))
+		requireOnlyReset(t, h.peer, mid, "a ping to %v was answered", cm.Dst)
+
+		// A Confirmable response nothing waits for, which the connection
+		// rejects from its received message queue: dropped.
+		mid++
 		h.deliver(cm, []byte{0x41, 0x45, byte(mid >> 8), byte(mid), 0xbb})
 		mid++
-		h.deliver(unicastDestination(), confirmablePing(mid))
-		requireOnlyReset(t, h.peer, mid, "a ping or a response to %v was answered", cm.Dst)
+		h.requireOnlyNonResponse(t, mid, 0x04, "a response to %v was answered", cm.Dst)
 
 		// A Confirmable request: processed as Non-confirmable, so the
 		// response is not piggybacked on an Acknowledgement.
 		mid++
 		h.deliver(cm, []byte{0x41, 0x01, byte(mid >> 8), byte(mid), 0x02})
-		require.Equal(t, message.NonConfirmable, <-h.requests, "the request to %v", cm.Dst)
+		require.Equal(t, message.NonConfirmable, h.request(t, "the request to %v", cm.Dst), "the request to %v", cm.Dst)
 		resp := readDatagram(t, h.peer)
 		require.Equal(t, byte(message.NonConfirmable), resp[0]>>4&0x03, "the response to the request to %v: %x", cm.Dst, resp)
 		require.Equal(t, byte(codes.Content), resp[1])
@@ -619,7 +651,7 @@ func (h *groupConfirmableHarness) run(t *testing.T) {
 	requireOnlyReset(t, h.peer, mid, "an unmatched Confirmable response was not reset")
 	mid++
 	h.deliver(unicastDestination(), []byte{0x41, 0x01, byte(mid >> 8), byte(mid), 0x03})
-	require.Equal(t, message.Confirmable, <-h.requests)
+	require.Equal(t, message.Confirmable, h.request(t, "the unicast request"))
 	resp := readDatagram(t, h.peer)
 	require.Equal(t, []byte{0x61, byte(codes.Content), byte(mid >> 8), byte(mid), 0x03}, resp[:5], "%x", resp)
 
