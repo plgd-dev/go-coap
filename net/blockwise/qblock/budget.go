@@ -143,12 +143,7 @@ func (b *Engine[C]) CloseQBlockTransfers() {
 	b.q1ReceiveMu.Lock()
 	b.q1Closed = true
 	for key, transfer := range b.q1Receivers {
-		delete(b.q1Receivers, key)
-		b.qReleaseBytes(transfer.bytes)
-		b.qReleaseTransfer()
-		if transfer.response != nil {
-			b.cc.ReleaseMessage(transfer.response)
-		}
+		b.deleteQ1TransferLocked(key, transfer)
 	}
 	b.q1ReceiveBytes = 0
 	b.q1ReceiveMu.Unlock()

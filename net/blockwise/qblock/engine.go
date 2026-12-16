@@ -130,19 +130,7 @@ func (b *Engine[C]) SetReceivingMessagesCacheMaxEntries(maxEntries int) {
 
 // CheckExpirations releases expired retained bodies and completed-request state.
 func (b *Engine[C]) CheckExpirations(now time.Time) {
-	b.q1ReceiveMu.Lock()
-	for key, transfer := range b.q1Receivers {
-		if !transfer.expires.After(now) {
-			delete(b.q1Receivers, key)
-			b.q1ReceiveBytes -= transfer.bytes
-			b.qReleaseBytes(transfer.bytes)
-			b.qReleaseTransfer()
-			if transfer.response != nil {
-				b.cc.ReleaseMessage(transfer.response)
-			}
-		}
-	}
-	b.q1ReceiveMu.Unlock()
+	pending, owed := b.expireQ1Receivers(now)
 	b.q2SendMu.Lock()
 	for key, transfer := range b.q2Senders {
 		if !transfer.expires.After(now) {
@@ -155,6 +143,37 @@ func (b *Engine[C]) CheckExpirations(now time.Time) {
 		}
 	}
 	b.q2SendMu.Unlock()
+	// The Q-Block2 jobs of the bodies released above have freed their
+	// scheduler slots by now. An owed report has no later chance, while a
+	// live one may wait for the next pass, so the owed ones take free
+	// scheduler slots first.
+	b.scheduleOwedQ1Reports(owed)
+	b.retryQ1Missing(pending)
+}
+
+// expireQ1Receivers releases expired Q1 transfers. It returns the live ones
+// whose missing-payload report is not scheduled, and the expired ones that
+// still owe their report (owesQ1ReportLocked), which it keeps a little
+// longer for scheduleOwedQ1Reports (armOwedQ1ReportLocked).
+func (b *Engine[C]) expireQ1Receivers(now time.Time) (pending, owed []q1UnscheduledReport) {
+	b.q1ReceiveMu.Lock()
+	defer b.q1ReceiveMu.Unlock()
+	for key, transfer := range b.q1Receivers {
+		report := q1UnscheduledReport{key: key, transfer: transfer, err: transfer.unscheduledErr}
+		switch {
+		case transfer.expires.After(now):
+			if transfer.unscheduled {
+				pending = append(pending, report)
+			}
+		case b.owesQ1ReportLocked(transfer):
+			b.armOwedQ1ReportLocked(transfer, now)
+			report.expiresGen, report.sentGen = transfer.expiresGen, transfer.sentGen
+			owed = append(owed, report)
+		default:
+			b.deleteQ1TransferLocked(key, transfer)
+		}
+	}
+	return pending, owed
 }
 
 func (b *Engine[C]) cloneMessage(r *pool.Message) *pool.Message {

@@ -33,6 +33,29 @@ type qTestTransport struct {
 	// datagramLimit, if not 0, is the datagram budget ValidateQBlockDatagram
 	// checks a message against, as the UDP connection does.
 	datagramLimit int
+	// sentContexts holds the context of each message in sent.
+	sentContexts []context.Context
+	// scheduleHook, if set, runs after a job is scheduled, before
+	// ScheduleQBlockKept returns.
+	scheduleHook func(key string)
+	// beforeScheduleHook, if set, runs when ScheduleQBlockKept is called,
+	// before it schedules the job.
+	beforeScheduleHook func(key string)
+	// cancelHook, if set, runs when CancelQBlock is called, before it
+	// removes the job.
+	cancelHook func(key string)
+	// sendErr, if set, is the error SendQBlock fails with.
+	sendErr error
+	// scheduleCap, if set, is the number of jobs the scheduler holds.
+	scheduleCap int
+	// sendHook, if set, runs when SendQBlock is called, before it sends.
+	sendHook func()
+	// maxDatagramSize, if set, is the datagram limit QBlockMaxDatagramSize
+	// gives.
+	maxDatagramSize uint32
+	// maxDatagramSizeHook, if set, runs when QBlockMaxDatagramSize is
+	// called, as when a missing-payload report is encoded.
+	maxDatagramSizeHook func()
 }
 
 func (c *qTestTransport) ValidateQBlockDatagram(m *pool.Message) error {
@@ -54,6 +77,13 @@ func (c *qTestTransport) ReleaseMessage(m *pool.Message) {
 		c.releaseHook(m)
 	}
 	c.testClient.ReleaseMessage(m)
+}
+
+func (c *qTestTransport) QBlockMaxDatagramSize() uint32 {
+	if hook := c.maxDatagramSizeHook; hook != nil {
+		hook()
+	}
+	return c.maxDatagramSize
 }
 
 type testClient struct {
@@ -97,16 +127,32 @@ func (c *qTestTransport) ScheduleQBlock(key string, deadline time.Time, run func
 }
 
 func (c *qTestTransport) ScheduleQBlockKept(key string, deadline time.Time, run func() error) (bool, error) {
+	if hook := c.beforeScheduleHook; hook != nil {
+		hook(key)
+	}
 	if c.scheduleErr != nil {
 		return false, c.scheduleErr
+	}
+	if _, exists := c.jobs[key]; !exists && c.scheduleCap > 0 && len(c.jobs) >= c.scheduleCap {
+		return false, ErrQBlockScheduleFull
 	}
 	if old, ok := c.jobs[key]; ok && old.deadline.Before(deadline) {
 		return true, nil
 	}
 	c.jobs[key] = qBlockTestJob{deadline, run}
+	if hook := c.scheduleHook; hook != nil {
+		hook(key)
+	}
 	return false, nil
 }
-func (c *qTestTransport) CancelQBlock(key string) { delete(c.jobs, key) }
+
+func (c *qTestTransport) CancelQBlock(key string) {
+	if hook := c.cancelHook; hook != nil {
+		hook(key)
+	}
+	delete(c.jobs, key)
+}
+
 func (c *qTestTransport) DelayQBlock(key string, deadline time.Time) {
 	if c.delayQBlockHook != nil {
 		c.delayQBlockHook(key)
@@ -118,6 +164,12 @@ func (c *qTestTransport) DelayQBlock(key string, deadline time.Time) {
 }
 
 func (c *qTestTransport) SendQBlock(msg *pool.Message) error {
+	if hook := c.sendHook; hook != nil {
+		hook()
+	}
+	if c.sendErr != nil {
+		return c.sendErr
+	}
 	if msg.Context() == nil {
 		return errors.New("scheduled Q-Block response has nil context")
 	}
@@ -134,6 +186,7 @@ func (c *qTestTransport) SendQBlock(msg *pool.Message) error {
 		return err
 	}
 	c.sent = append(c.sent, cloned)
+	c.sentContexts = append(c.sentContexts, msg.Context())
 	if c.sendQBlockHook != nil {
 		c.sendQBlockHook(cloned)
 	}

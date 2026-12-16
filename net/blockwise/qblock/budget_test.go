@@ -114,9 +114,9 @@ func TestQBlockCombinedBudgetLifecycle(t *testing.T) {
 	transfer, err := b.q1TransferLocked(request, "incoming", p)
 	require.NoError(t, err)
 	transfer.expires = time.Now().Add(time.Hour)
-	_, _, err = b.addQ1PayloadLocked("incoming", transfer, transfer.assembly, p, make([]byte, 16))
+	_, _, err = b.addQ1PayloadLocked(request, "incoming", transfer, transfer.assembly, p, make([]byte, 16))
 	require.NoError(t, err)
-	_, duplicate, err := b.addQ1PayloadLocked("incoming", transfer, transfer.assembly, p, make([]byte, 16))
+	_, duplicate, err := b.addQ1PayloadLocked(request, "incoming", transfer, transfer.assembly, p, make([]byte, 16))
 	require.NoError(t, err)
 	require.True(t, duplicate)
 	require.Equal(t, qBlockCost(make([]byte, 16)), b.qRetainedBytes.Load())
@@ -154,14 +154,22 @@ func TestQBlockBudgetValidationFailureCleanup(t *testing.T) {
 	p := q1Parameters{szx: SZX16, bodySize: 32, num: 0, more: true}
 	transfer, err := b.q1TransferLocked(request, "incoming", p)
 	require.NoError(t, err)
-	_, _, err = b.addQ1PayloadLocked("incoming", transfer, transfer.assembly, p, make([]byte, 16))
+	_, _, err = b.addQ1PayloadLocked(request, "incoming", transfer, transfer.assembly, p, make([]byte, 16))
 	require.NoError(t, err)
 	p.num = 2
 	p.more = false
-	_, _, err = b.addQ1PayloadLocked("incoming", transfer, transfer.assembly, p, nil)
+	_, _, err = b.addQ1PayloadLocked(request, "incoming", transfer, transfer.assembly, p, nil)
 	require.ErrorIs(t, err, ErrQBlockInvalidNUM)
-	require.Empty(t, b.q1Receivers)
+	// The error ends the body: its payloads are released at once, and the
+	// ended transfer, kept to answer later payloads of the body, until it
+	// expires.
+	require.Len(t, b.q1Receivers, 1)
+	require.True(t, transfer.completed)
+	require.Nil(t, transfer.assembly)
 	require.Zero(t, b.qRetainedBytes.Load())
+	require.Equal(t, int64(1), b.qRetainedTransfers.Load())
+	b.CheckExpirations(time.Now().Add(b.q1EndedWindow()))
+	require.Empty(t, b.q1Receivers)
 	require.Zero(t, b.qRetainedTransfers.Load())
 
 	response := pool.NewMessage(context.Background())
@@ -225,10 +233,10 @@ func TestQBlockOSCOREReceiveLimitsAndRetransmission(t *testing.T) {
 	require.Same(t, transfer, originalTransfer, "the original identity's transfer must remain usable")
 
 	payload := bytes.Repeat([]byte{1}, 16)
-	_, duplicate, err := b.addQ1PayloadLocked(firstKey, transfer, transfer.assembly, p, payload)
+	_, duplicate, err := b.addQ1PayloadLocked(request, firstKey, transfer, transfer.assembly, p, payload)
 	require.NoError(t, err)
 	require.False(t, duplicate)
-	_, duplicate, err = b.addQ1PayloadLocked(firstKey, transfer, transfer.assembly, p, payload)
+	_, duplicate, err = b.addQ1PayloadLocked(request, firstKey, transfer, transfer.assembly, p, payload)
 	require.NoError(t, err)
 	require.True(t, duplicate)
 	require.Len(t, b.q1Receivers, 1)

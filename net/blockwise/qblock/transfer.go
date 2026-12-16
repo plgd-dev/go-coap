@@ -166,6 +166,14 @@ func (a *Assembly) Add(num int64, more bool, payload []byte) (complete, duplicat
 	return a.completeLocked(), false, nil
 }
 
+// has reports whether payload num is stored.
+func (a *Assembly) has(num int64) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	_, ok := a.blocks[num]
+	return ok
+}
+
 func (a *Assembly) hasBlockAfterLocked(num int64) bool {
 	for receivedNum := range a.blocks {
 		if receivedNum > num {
