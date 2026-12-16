@@ -289,6 +289,18 @@ func (s *Server) maybeRejectMalformedConfirmable(l *coapNet.UDPConn, cc *client.
 	if !message.ValidateMID(malformedErr.MessageID) {
 		return
 	}
+	if mayBeGroupDestination(l, cm, listenerLocalAddr(l)) {
+		// A datagram that may have been sent to a group gets no Reset, as it
+		// gets none from handleWithoutConn: messages to a group are
+		// Non-confirmable (RFC 7252 section 8.1), and a Reset from every
+		// member of the group would multiply the traffic sent to a possibly
+		// forged source (section 11.3). This deliberately departs from the
+		// rejection with a Reset of section 4.2 (see dropGroupConfirmable).
+		// Without a destination it is also skipped for a unicast datagram
+		// to a listener that is bound to a group address or has joined a
+		// group, which cannot be told apart from a group one then.
+		return
+	}
 
 	raddr, ok := cc.RemoteAddr().(*net.UDPAddr)
 	if !ok || raddr == nil {
@@ -322,15 +334,30 @@ func (s *Server) sendReset(l *coapNet.UDPConn, raddr *net.UDPAddr, rstCM *coapNe
 	}
 }
 
+// listenerLocalAddr returns the address l is bound to, which stands in for the
+// local address of a datagram whose destination is unknown: for such a
+// datagram resolvePacketLocalAddr keeps that address, so it is the one a reply
+// path that does not carry the resolved local address compares (see
+// mayBeGroupDestination).
+func listenerLocalAddr(l *coapNet.UDPConn) *net.UDPAddr {
+	if l == nil {
+		return nil
+	}
+	laddr, _ := l.LocalAddr().(*net.UDPAddr)
+	return laddr
+}
+
 // mayBeGroupDestination reports whether a datagram received on l with cm,
 // resolved to the local address laddr, may have been sent to a group. With its
 // destination in cm, the answer is cm.IsGroup, which covers the broadcast
 // addresses of the local networks that resolvePacketLocalAddr marks. Without
 // it, as on Windows, which gives no control messages, a datagram is taken as
 // sent to a group when l is bound to a group address or has joined a
-// multicast group; on a listener that has not, such as a plain unicast
-// server, the peer is answered as before, although a broadcast to a wildcard
-// listener cannot be told apart then.
+// multicast group, so such a listener sends no Reset for a unicast one
+// either; on a listener that has not, such as a plain unicast server, the
+// peer is answered as before, although a broadcast to a wildcard listener
+// cannot be told apart then (a known limitation: telling it apart would cost
+// every unicast peer its Reset).
 func mayBeGroupDestination(l *coapNet.UDPConn, cm *coapNet.ControlMessage, laddr *net.UDPAddr) bool {
 	if cm != nil && len(cm.Dst) > 0 {
 		return cm.IsGroup()
@@ -365,28 +392,27 @@ const (
 // 7252 §3). A datagram too short for a header creates no connection; an
 // existing connection reports it as malformed.
 func (s *Server) datagramAdmission(datagram []byte) (create, ignore bool) {
-	const headerLen = 4
-	if len(datagram) < headerLen {
+	if len(datagram) < coapHeaderLen {
 		return false, false
 	}
-	if datagram[0]>>6 != coapVersion {
+	if datagram[0]>>coapVersionShift != coapVersion {
 		return false, true
 	}
 	tkl := int(datagram[0] & 0x0f)
-	if tkl > message.MaxTokenSize || len(datagram) < headerLen+tkl {
+	if tkl > message.MaxTokenSize || len(datagram) < coapHeaderLen+tkl {
 		return false, false
 	}
 	code := codes.Code(datagram[1])
-	typ := message.Type((datagram[0] >> 4) & 0x03)
+	typ := headerType(datagram)
 	if typ != message.Confirmable && typ != message.NonConfirmable {
 		return false, false
 	}
-	if code != codes.Empty && code < 32 {
+	if code != codes.Empty && code>>coapClassShift == 0 {
 		// A request: class 0 with a nonzero detail.
 		return true, false
 	}
 	if code >= minResponseCode && code <= maxResponseCode {
-		if h, ok := s.multicastHandler.Load(string(datagram[headerLen : headerLen+tkl])); ok && h.accepting() {
+		if h, ok := s.multicastHandler.Load(string(datagram[coapHeaderLen : coapHeaderLen+tkl])); ok && h.accepting() {
 			return true, false
 		}
 	}
@@ -403,8 +429,7 @@ func (s *Server) datagramAdmission(datagram []byte) (create, ignore bool) {
 // the traffic sent to a possibly forged source. laddr is the local address the
 // datagram was resolved to (resolvePacketLocalAddr).
 func (s *Server) handleWithoutConn(l *coapNet.UDPConn, raddr, laddr *net.UDPAddr, cm *coapNet.ControlMessage, datagram []byte) {
-	const headerLen = 4
-	if len(datagram) < headerLen || message.Type((datagram[0]>>4)&0x03) != message.Confirmable || mayBeGroupDestination(l, cm, laddr) {
+	if len(datagram) < coapHeaderLen || headerType(datagram) != message.Confirmable || mayBeGroupDestination(l, cm, laddr) {
 		return
 	}
 	rstCM := resetControlMessage(cm, cm.ReplyIfIndex(raddr.IP))
@@ -587,33 +612,103 @@ func (s *Server) Serve(l *coapNet.UDPConn) error {
 			continue
 		}
 
-		laddr, err := s.resolvePacketLocalAddr(l, packet.cm)
-		if err != nil {
+		if err := s.handleDatagram(l, packet); err != nil {
 			return err
 		}
-
-		create, ignore := s.datagramAdmission(packet.buf)
-		if ignore {
-			continue
-		}
-		cc, created, err := s.getConnOn(l, packet.raddr, laddr, packet.cm.GetIfIndex(), connLookup{create: create, received: true}, true)
-		if err != nil {
-			s.reportGetConnError(packet.raddr, err)
-			continue
-		}
-		if cc == nil {
-			s.handleWithoutConn(l, packet.raddr, laddr, packet.cm, packet.buf)
-			continue
-		}
-		if s.holdForInit(cc, packet.cm, packet.buf) {
-			continue
-		}
-		err = cc.ProcessNonBlocking(packet.cm, packet.buf)
-		if err != nil {
-			s.handlePacketError(l, cc, created, packet.cm, err)
-			continue
-		}
 	}
+}
+
+// handleDatagram handles a datagram that Serve read from l. It returns an
+// error only when the local address of l cannot be read, which ends Serve.
+func (s *Server) handleDatagram(l *coapNet.UDPConn, packet incomingDatagram) error {
+	laddr, err := s.resolvePacketLocalAddr(l, packet.cm)
+	if err != nil {
+		return err
+	}
+	if dropGroupConfirmable(packet.cm, packet.buf) {
+		return nil
+	}
+
+	create, ignore := s.datagramAdmission(packet.buf)
+	if ignore {
+		return nil
+	}
+	cc, created, err := s.getConnOn(l, packet.raddr, laddr, packet.cm.GetIfIndex(), connLookup{create: create, received: true}, true)
+	if err != nil {
+		s.reportGetConnError(packet.raddr, err)
+		return nil
+	}
+	if cc == nil {
+		s.handleWithoutConn(l, packet.raddr, laddr, packet.cm, packet.buf)
+		return nil
+	}
+	if s.holdForInit(cc, packet.cm, packet.buf) {
+		return nil
+	}
+	if err := cc.ProcessNonBlocking(packet.cm, packet.buf); err != nil {
+		s.handlePacketError(l, cc, created, packet.cm, err)
+	}
+	return nil
+}
+
+// dropGroupConfirmable screens a datagram received with cm before any
+// connection sees it, and reports whether it is to be dropped. A Confirmable
+// message sent to a group (cm.IsGroup: a multicast address or a broadcast
+// address that resolvePacketLocalAddr or Session.Run marked) would otherwise be
+// acknowledged or rejected with a Reset, each member of the group sending its
+// own to a source that may be forged. Messages to a group are Non-confirmable
+// (RFC 7252 section 8.1), and an endpoint should not amplify traffic toward an
+// unverified source (section 11.3), so, as anti-reflection policy, a
+// Confirmable request sent to a group is processed as the Non-confirmable
+// request it was to be (its type is rewritten in datagram), so that it is
+// never acknowledged, and any other Confirmable message sent to a group, such
+// as a CoAP ping or a response, is dropped: this deliberately departs from the
+// rejection with a Reset of section 4.2. A datagram whose destination is
+// unknown (no control message, as on Windows) is passed on: an established
+// connection still answers it, so that unicast pings and requests keep working
+// on a listener that has joined a group; see mayBeGroupDestination for the
+// paths that stay silent then.
+//
+// datagram is the read buffer of this datagram alone: the read loop processes
+// it before it reads the next one, a held copy is cloned from it after the
+// rewrite, and the rewritten type is not protected by OSCORE (RFC 8613
+// section 5.4).
+func dropGroupConfirmable(cm *coapNet.ControlMessage, datagram []byte) bool {
+	if !cm.IsGroup() || len(datagram) < coapHeaderLen || datagram[0]>>coapVersionShift != coapVersion {
+		return false
+	}
+	if headerType(datagram) != message.Confirmable {
+		return false
+	}
+	if code := codes.Code(datagram[1]); code == codes.Empty || code>>coapClassShift != 0 {
+		// Not a request (class 0 with a nonzero detail).
+		return true
+	}
+	setHeaderNonConfirmable(datagram)
+	return false
+}
+
+// Layout of the first bytes of a CoAP message (RFC 7252 section 3): the
+// version in the two high bits and the type in the next two bits of the first
+// byte, then the code, whose three high bits are its class.
+const (
+	coapHeaderLen    = 4
+	coapVersionShift = 6
+	coapTypeShift    = 4
+	coapTypeMask     = 0x03
+	coapClassShift   = 5
+)
+
+// headerType returns the type of the CoAP message whose header datagram
+// starts with; datagram holds at least coapHeaderLen bytes.
+func headerType(datagram []byte) message.Type {
+	return message.Type((datagram[0] >> coapTypeShift) & coapTypeMask)
+}
+
+// setHeaderNonConfirmable makes the CoAP message whose header datagram starts
+// with Non-confirmable.
+func setHeaderNonConfirmable(datagram []byte) {
+	datagram[0] = datagram[0]&^(coapTypeMask<<coapTypeShift) | byte(message.NonConfirmable)<<coapTypeShift
 }
 
 func (s *Server) validateConfig() error {
@@ -1989,10 +2084,10 @@ func (s *Server) processHeld(l *coapNet.UDPConn, cc *client.Conn, init *connInit
 // header of a confirmable CoAP message (RFC 7252 §3): version 1, a token
 // length of at most 8 and the whole token present.
 func confirmableMID(datagram []byte) (uint16, bool) {
-	if len(datagram) < 4 || datagram[0]>>6 != 1 || message.Type((datagram[0]>>4)&0x3) != message.Confirmable {
+	if len(datagram) < coapHeaderLen || datagram[0]>>coapVersionShift != coapVersion || headerType(datagram) != message.Confirmable {
 		return 0, false
 	}
-	if tkl := int(datagram[0] & 0xf); tkl > 8 || len(datagram) < 4+tkl {
+	if tkl := int(datagram[0] & 0xf); tkl > message.MaxTokenSize || len(datagram) < coapHeaderLen+tkl {
 		return 0, false
 	}
 	return binary.BigEndian.Uint16(datagram[2:4]), true

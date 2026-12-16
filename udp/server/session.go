@@ -304,13 +304,20 @@ func resetControlMessage(cm *coapNet.ControlMessage, ifIndex int) *coapNet.Contr
 }
 
 // rejectMalformedConfirmable replies with RST to a malformed confirmable message
-// whose header could be parsed (RFC 7252 section 4.2). Unknown versions are silently ignored (section 3).
+// whose header could be parsed (RFC 7252 section 4.2), unless it may have been
+// sent to a group (section 8.1). Unknown versions are silently ignored (section 3).
 func (s *Session) rejectMalformedConfirmable(cc *client.Conn, cm *coapNet.ControlMessage, malformedErr *client.MalformedMessageError) {
 	if malformedErr.InvalidVersion {
 		return
 	}
 	s.errors(fmt.Errorf("%v: dropping malformed packet: %w", s.raddr, malformedErr))
 	if !malformedErr.HasHeader || malformedErr.Type != message.Confirmable {
+		return
+	}
+	if mayBeGroupDestination(s.connection, cm, listenerLocalAddr(s.connection)) {
+		// As on the server (see Server.maybeRejectMalformedConfirmable), a
+		// datagram that may have been sent to a group gets no Reset: a
+		// deliberate departure from section 4.2, see dropGroupConfirmable.
 		return
 	}
 	rst, err := makeResetDatagram(malformedErr.MessageID)
@@ -368,17 +375,50 @@ func (s *Session) Run(cc *client.Conn) (err error) {
 			s.errors(fmt.Errorf("max message size(%v) was exceeded %v", s.maxMessageSize, n))
 			continue
 		}
-		buf = buf[:n]
-		err = cc.Process(cm, buf)
-		if err != nil {
-			var malformedErr *client.MalformedMessageError
-			if !errors.As(err, &malformedErr) {
-				return err
-			}
-			// Malformed datagram must not tear down the session.
-			s.rejectMalformedConfirmable(cc, cm, malformedErr)
+		if err := s.processDatagram(cc, cm, buf[:n]); err != nil {
+			return err
 		}
 	}
+}
+
+// clientBroadcastAddrs caches the directed broadcast addresses of the local
+// IPv4 networks for the sessions that read their own socket (Run), as
+// Server.broadcastAddrs does for a server. It reads the interfaces on its
+// first use and re-reads them when a lookup finds the cache older than
+// broadcastAddrsRefreshInterval, so it follows address changes.
+var clientBroadcastAddrs = newBroadcastAddrs()
+
+// processDatagram processes a datagram that Run read with cm. A datagram sent
+// to a broadcast address is marked as sent to a group, as the server marks it
+// (see Server.resolvePacketLocalAddr), and a Confirmable message sent to a
+// group is screened as on the server (see dropGroupConfirmable). It returns an
+// error that ends Run; a malformed datagram, or a group request that OSCORE
+// cannot protect (isUnprotectableGroupRequest), does not.
+func (s *Session) processDatagram(cc *client.Conn, cm *coapNet.ControlMessage, datagram []byte) error {
+	if cm != nil && clientBroadcastAddrs.isBroadcast(cm.Dst) {
+		cm.Group = true
+	}
+	if dropGroupConfirmable(cm, datagram) {
+		return nil
+	}
+	err := cc.Process(cm, datagram)
+	if err == nil {
+		return nil
+	}
+	if isUnprotectableGroupRequest(cm, err) {
+		// Like a malformed datagram, a group request that OSCORE cannot
+		// protect may come from anyone, so it is dropped, as the server
+		// drops it, and does not tear down the session.
+		s.errors(fmt.Errorf("%v: dropping group packet: %w", s.raddr, err))
+		return nil
+	}
+	var malformedErr *client.MalformedMessageError
+	if !errors.As(err, &malformedErr) {
+		return err
+	}
+	// Malformed datagram must not tear down the session.
+	s.rejectMalformedConfirmable(cc, cm, malformedErr)
+	return nil
 }
 
 func (s *Session) MaxMessageSize() uint32 {
