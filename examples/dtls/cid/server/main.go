@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"net"
@@ -75,6 +76,9 @@ func main() {
 	// connection ID, only after a return routability check (RFC 9853).
 	l, err := coapNet.NewDTLSListener("udp", "127.0.0.1:5688", coapNet.NewDTLSv4ServerOptions(
 		piondtls.WithPSK(nil, func(identities [][]byte) (*piondtls.PSK, error) {
+			if len(identities) == 0 {
+				return nil, errors.New("no PSK identity offered")
+			}
 			fmt.Printf("Client's identity: %q\n", identities[0])
 			return &piondtls.PSK{Identity: identities[0], Key: []byte{0xAB, 0xC1, 0x23}}, nil
 		}),
