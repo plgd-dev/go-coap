@@ -343,6 +343,7 @@ func (s *q2SetJob[C]) sendAsync(ctx context.Context, transport AsyncSender) erro
 	}
 	sendCtx, cancelSend := writecontext.WithHeldCancel(sendParent)
 	if !s.b.bindQ2PendingSend(s.key, s.generation, cancelSend) {
+		cancelSend()
 		release(nil)
 		return nil
 	}
