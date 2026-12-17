@@ -227,7 +227,9 @@ type OutgoingContextSelector func(request message.Message, contexts []*Context) 
 // the Token and Payload share memory with the caller and must not be modified
 // in place. The context is then looked up by the returned request's OSCORE
 // option. A returned error stops processing and is returned by
-// ProcessIncomingRequest; wrap ErrInternalProcessing for local faults. As for
+// ProcessIncomingRequest; wrap ErrInternalProcessing for local faults, and use
+// WithErrorResponse when the protocol the hook implements specifies the
+// response, such as an EDHOC error message. As for
 // UnprotectRequest errors, ErrInvalidContext and ErrInvalidReplayState, such
 // as from AddContext, are treated as internal processing errors. A request
 // that carries the EDHOC option more than once, or still carries it after the

@@ -1,6 +1,7 @@
 package client
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -821,7 +822,31 @@ func (cc *Conn) unprotectIncomingRequest(req *pool.Message) error {
 	return nil
 }
 
+// sendHookErrorResponse sends the unprotected response an
+// IncomingRequestHook attached to its error with oscore.WithErrorResponse.
+func (cc *Conn) sendHookErrorResponse(req *pool.Message, response oscore.ErrorResponse) error {
+	resp := cc.AcquireMessage(req.Context())
+	defer cc.ReleaseMessage(resp)
+	resp.SetCode(response.Code)
+	resp.SetToken(req.Token())
+	resp.SetContentFormat(response.ContentFormat)
+	if len(response.Payload) > 0 {
+		resp.SetBody(bytes.NewReader(response.Payload))
+	}
+	if err := cc.session.WriteMessage(resp); err != nil {
+		return fmt.Errorf("send IncomingRequestHook error response: %w", err)
+	}
+	return nil
+}
+
 func (cc *Conn) respondToOSCOREProcessingError(req *pool.Message, processingErr error) error {
+	if response, ok := oscore.ErrorResponseFrom(processingErr); ok && req.HasOption(message.OSCORE) {
+		return cc.sendHookErrorResponse(req, response)
+	}
+	return cc.sendOSCOREProcessingErrorResponse(req, processingErr)
+}
+
+func (cc *Conn) sendOSCOREProcessingErrorResponse(req *pool.Message, processingErr error) error {
 	_, requiresEchoRecovery := oscore.ReplayRecoveryEcho(processingErr)
 	if oscore.IsInternalProcessingError(processingErr) ||
 		(!req.HasOption(message.OSCORE) && !errors.Is(processingErr, oscore.ErrEDHOCWithoutOSCORE)) ||

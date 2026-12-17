@@ -744,23 +744,28 @@ func (r *Responder) complete(
 // hook. With UDP Outer Blockwise, the monitor sees each protected outer
 // block before reassembly, and not the reassembled request, which reaches
 // the hook without the monitor.
+//
+// When the EDHOC part fails, the returned error carries an EDHOC error
+// message (oscore.WithErrorResponse), which the transport sends in a 4.00
+// (Bad Request), or 5.00 (Internal Server Error) response (RFC 9668, Section
+// 3.3.1); internal failures also wrap oscore.ErrInternalProcessing.
 func (r *Responder) IncomingRequestHook(processor *oscore.Processor, request message.Message) (message.Message, error) {
 	if !request.Options.HasOption(message.EDHOC) {
 		return request, nil
 	}
 	value, err := request.Options.GetBytes(message.OSCORE)
 	if err != nil {
-		return message.Message{}, fmt.Errorf("edhoc: combined request without an OSCORE option: %w", err)
+		return message.Message{}, hookError(codes.BadRequest, fmt.Errorf("edhoc: combined request without an OSCORE option: %w", err))
 	}
 	option, err := oscore.UnmarshalOption(value)
 	if err != nil {
-		return message.Message{}, err
+		return message.Message{}, hookError(codes.BadRequest, err)
 	}
 	if !option.SenderIDSet {
-		return message.Message{}, errors.New("edhoc: combined request without a KID")
+		return message.Message{}, hookError(codes.BadRequest, errors.New("edhoc: combined request without a KID"))
 	}
 	if option.IDContextSet {
-		return message.Message{}, errors.New("edhoc: combined request with a kid context")
+		return message.Message{}, hookError(codes.BadRequest, errors.New("edhoc: combined request with a kid context"))
 	}
 	if r.cfg.Message4 {
 		// The session cannot complete without message_4, so it ends here
@@ -768,16 +773,16 @@ func (r *Responder) IncomingRequestHook(processor *oscore.Processor, request mes
 		if r.take(option.SenderID, "") != nil {
 			r.release(option.SenderID)
 		}
-		return message.Message{}, errors.New("edhoc: combined request to a Responder that sends message_4")
+		return message.Message{}, hookError(codes.BadRequest, errMessage4Combined)
 	}
 	d := cbor.NewDecoder(request.Payload)
 	msg3, err := d.Raw()
 	if err != nil || d.Done() {
-		return message.Message{}, errors.New("edhoc: malformed combined request payload")
+		return message.Message{}, hookError(codes.BadRequest, errors.New("edhoc: malformed combined request payload"))
 	}
 	handshake := r.take(option.SenderID, "")
 	if handshake == nil {
-		return message.Message{}, errUnknownConnID
+		return message.Message{}, hookError(codes.BadRequest, errUnknownConnID)
 	}
 	defer r.release(option.SenderID)
 	ctx, cancel := context.WithTimeout(context.Background(), r.cfg.HandshakeTimeout)
@@ -785,12 +790,27 @@ func (r *Responder) IncomingRequestHook(processor *oscore.Processor, request mes
 	code, _, _, err := r.complete(ctx, processor, handshake, msg3, false)
 	r.debugf("edhoc responder: combined request with C_R=%x token=%x: %v %v", option.SenderID, request.Token, code, err)
 	if err != nil {
-		if code == codes.InternalServerError {
-			return message.Message{}, fmt.Errorf("%w: %w", oscore.ErrInternalProcessing, err)
-		}
-		return message.Message{}, err
+		return message.Message{}, hookError(code, err)
 	}
 	request.Options = request.Options.Remove(message.EDHOC)
 	request.Payload = d.Rest()
 	return request, nil
+}
+
+// errMessage4Combined is a combined request to a Responder that sends
+// message_4.
+var errMessage4Combined = errors.New("edhoc: combined request to a Responder that sends message_4")
+
+// hookError returns err carrying the EDHOC error message response with
+// code, wrapping oscore.ErrInternalProcessing for a 5.00 code.
+func hookError(code codes.Code, err error) error {
+	payload := errorMessage(err, "")
+	if code == codes.InternalServerError {
+		err = fmt.Errorf("%w: %w", oscore.ErrInternalProcessing, err)
+	}
+	return oscore.WithErrorResponse(err, oscore.ErrorResponse{
+		Code:          code,
+		ContentFormat: message.AppEDHOCCBORSeq,
+		Payload:       payload,
+	})
 }
