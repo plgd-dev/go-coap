@@ -326,6 +326,82 @@ func TestDTLSPeerAddressChangeKeepsQBlockTransfers(t *testing.T) {
 	})
 }
 
+// A Q-Block2 observation (RFC 9177) that a DTLS server serves keeps working
+// when the DTLS layer moves the client to a new address: a large notification
+// sent across the move is delivered whole, and the deregistration after the
+// move cancels the Q-Block observation, so the server cannot notify it again.
+func TestDTLSPeerAddressChangeKeepsQBlockObservation(t *testing.T) {
+	type registration struct {
+		token message.Token
+		sc    *client.Conn
+	}
+	registered := make(chan registration, 1)
+	deregistered := make(chan struct{}, 1)
+	env := newPeerAddressChangeEnv(t, peerAddressChangeConfig{
+		qBlock: true,
+		serverHandler: func(w *responsewriter.ResponseWriter[*client.Conn], r *pool.Message) {
+			if err := w.SetResponse(codes.Content, message.TextPlain, bytes.NewReader(qBlockBody)); err != nil {
+				t.Errorf("cannot set response: %v", err)
+				return
+			}
+			obs, err := r.Observe()
+			switch {
+			case err != nil:
+			case obs == 0:
+				w.Message().SetObserve(2)
+				registered <- registration{token: append(message.Token(nil), r.Token()...), sc: w.Conn()}
+			case obs == 1:
+				deregistered <- struct{}{}
+			}
+		},
+	})
+	cc, sc, conn := env.dial(t, nil)
+
+	notifications := make(chan string, 8)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	obs, err := cc.Observe(ctx, "/obs", func(n *pool.Message) {
+		notifications <- readBody(n)
+	})
+	require.NoError(t, err)
+	reg := <-registered
+	require.Equal(t, string(qBlockBody), <-notifications)
+
+	// The server moves while it sends the first set of blocks of the
+	// notification; the later blocks, and the client's requests for them,
+	// use the new address.
+	conn.moveBeforeWrite(2)
+	updated := bytes.Repeat([]byte("fedcba9876543210"), 40)
+	notify := func(observe uint32) error {
+		m := reg.sc.AcquireMessage(ctx)
+		defer reg.sc.ReleaseMessage(m)
+		m.SetCode(codes.Content)
+		m.SetType(message.NonConfirmable)
+		m.SetToken(reg.token)
+		m.SetObserve(observe)
+		m.SetContentFormat(message.TextPlain)
+		m.SetBody(bytes.NewReader(updated))
+		return reg.sc.WriteMessage(m)
+	}
+	require.NoError(t, notify(3))
+	select {
+	case n := <-notifications:
+		require.Equal(t, string(updated), n)
+	case <-ctx.Done():
+		t.Fatal("the notification transferred across the address change was dropped")
+	}
+	require.Equal(t, conn.moveTo.String(), sc.RemoteAddr().String())
+
+	require.NoError(t, obs.Cancel(ctx))
+	select {
+	case <-deregistered:
+	case <-ctx.Done():
+		t.Fatal("the deregistration did not reach the server")
+	}
+	require.ErrorIs(t, notify(4), blockwise.ErrQBlockObservationCanceled,
+		"the deregistration after the move must cancel the Q-Block observation")
+}
+
 // An Observe registration that a DTLS server makes at its client keeps
 // receiving notifications after the DTLS layer moves the client to a new
 // address.
