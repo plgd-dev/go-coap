@@ -295,9 +295,13 @@ func TestDialWithOwnPeerVerification(t *testing.T) {
 		o := opts(piondtls.WithVerifyPeerCertificate(verifyPeer(deviceCN, true)))
 		require.ErrorContains(t, ping(dtls.Dial(target, o, udp4, quiet)), "doesn't contain any IP SANs")
 	})
+	// A callback that is set and then replaced by nil skips the derived
+	// hostname: pion must then refuse the nil callback, not accept the peer.
 	t.Run("NilCallbackFailsClosed", func(t *testing.T) {
-		require.Error(t, ping(dtls.Dial(target, opts().WithVerifyPeerCertificate(nil), udp4, quiet)))
-		require.Error(t, ping(dtls.Dial(target, opts().WithVerifyConnection(nil), udp4, quiet)))
+		o := opts().WithVerifyPeerCertificate(verifyPeer(deviceCN, true)).WithVerifyPeerCertificate(nil)
+		require.ErrorContains(t, ping(dtls.Dial(target, o, udp4, quiet)), "non-nil callback")
+		o = opts().WithVerifyConnection(verifyConn(deviceCN)).WithVerifyConnection(nil)
+		require.ErrorContains(t, ping(dtls.Dial(target, o, udp4, quiet)), "non-nil callback")
 	})
 	t.Run("WithoutHostnameVerificationDropsExplicitServerName", func(t *testing.T) {
 		o := opts(piondtls.WithServerName("device.example")).
