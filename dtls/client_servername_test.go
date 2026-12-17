@@ -215,7 +215,7 @@ func TestDialWithOwnPeerVerification(t *testing.T) {
 		peer func([][]byte, [][]*x509.Certificate) error
 		conn func(*piondtls.State) error
 	}
-	dialOptions := func(roots *x509.CertPool, serverName string, insecure bool, cb callbacks) error {
+	dialOptions := func(_ *testing.T, roots *x509.CertPool, serverName string, insecure bool, cb callbacks) error {
 		pionOpts := []piondtls.ClientOption{piondtls.WithRootCAs(roots), piondtls.WithInsecureSkipVerify(insecure)}
 		if serverName != "" {
 			pionOpts = append(pionOpts, piondtls.WithServerName(serverName))
@@ -229,7 +229,7 @@ func TestDialWithOwnPeerVerification(t *testing.T) {
 		}
 		return ping(dtls.Dial(target, o, udp4, quiet))
 	}
-	dialLegacy := func(roots *x509.CertPool, serverName string, insecure bool, cb callbacks) error {
+	dialLegacy := func(t *testing.T, roots *x509.CertPool, serverName string, insecure bool, cb callbacks) error {
 		//nolint:staticcheck // Exercise the backward-compatible Dial config path.
 		cfg := &piondtls.Config{
 			RootCAs:               roots,
@@ -243,15 +243,16 @@ func TestDialWithOwnPeerVerification(t *testing.T) {
 		return err
 	}
 
-	paths := map[string]func(*x509.CertPool, string, bool, callbacks) error{
+	paths := map[string]func(*testing.T, *x509.CertPool, string, bool, callbacks) error{
 		"DTLSClientOptions": dialOptions,
 		"Config":            dialLegacy,
 	}
 	for pathName, dialWith := range paths {
-		dial := func(serverName string, insecure bool, cb callbacks) error {
-			return dialWith(rootCAs, serverName, insecure, cb)
-		}
 		t.Run(pathName, func(t *testing.T) {
+			dial := func(t *testing.T, serverName string, insecure bool, cb callbacks) error {
+				t.Helper()
+				return dialWith(t, rootCAs, serverName, insecure, cb)
+			}
 			kinds := map[string]func(want string) callbacks{
 				"VerifyPeerCertificate": func(want string) callbacks {
 					return callbacks{peer: verifyPeer(want, true)}
@@ -263,27 +264,45 @@ func TestDialWithOwnPeerVerification(t *testing.T) {
 			for kindName, cb := range kinds {
 				t.Run(kindName, func(t *testing.T) {
 					t.Run("AcceptsDeviceWithoutSAN", func(t *testing.T) {
-						require.NoError(t, dial("", false, cb(deviceCN)))
+						require.NoError(t, dial(t, "", false, cb(deviceCN)))
 					})
 					t.Run("RejectingCallbackFails", func(t *testing.T) {
-						require.ErrorContains(t, dial("", false, cb("uuid:other")), errRejected.Error())
+						require.ErrorContains(t, dial(t, "", false, cb("uuid:other")), errRejected.Error())
 					})
 					t.Run("ExplicitServerNameStillVerified", func(t *testing.T) {
-						require.ErrorContains(t, dial("device.example", false, cb(deviceCN)), "device.example")
+						require.ErrorContains(t, dial(t, "device.example", false, cb(deviceCN)), "device.example")
 					})
 				})
 			}
 			t.Run("WithoutCallbackFailsOnHostname", func(t *testing.T) {
-				require.ErrorContains(t, dial("", false, callbacks{}), "doesn't contain any IP SANs")
+				require.ErrorContains(t, dial(t, "", false, callbacks{}), "doesn't contain any IP SANs")
 			})
 			t.Run("UntrustedRootFails", func(t *testing.T) {
-				err := dialWith(x509.NewCertPool(), "", false, callbacks{peer: verifyPeer(deviceCN, false)})
+				err := dialWith(t, x509.NewCertPool(), "", false, callbacks{peer: verifyPeer(deviceCN, false)})
 				require.ErrorContains(t, err, "unknown authority")
 			})
 			t.Run("InsecureSkipVerifyWithCallback", func(t *testing.T) {
-				require.NoError(t, dial("", true, callbacks{peer: verifyPeer(deviceCN, false)}))
-				require.ErrorContains(t, dial("", true, callbacks{peer: verifyPeer("uuid:other", false)}), errRejected.Error())
+				require.NoError(t, dial(t, "", true, callbacks{peer: verifyPeer(deviceCN, false)}))
+				require.ErrorContains(t, dial(t, "", true, callbacks{peer: verifyPeer("uuid:other", false)}), errRejected.Error())
 			})
 		})
 	}
+
+	opts := func(extra ...piondtls.ClientOption) dtls.DTLSClientOptions {
+		return dtls.NewDTLSClientOptions(append([]piondtls.ClientOption{piondtls.WithRootCAs(rootCAs)}, extra...)...)
+	}
+	t.Run("OpaquePionCallbackStillDerivesHostname", func(t *testing.T) {
+		o := opts(piondtls.WithVerifyPeerCertificate(verifyPeer(deviceCN, true)))
+		require.ErrorContains(t, ping(dtls.Dial(target, o, udp4, quiet)), "doesn't contain any IP SANs")
+	})
+	t.Run("NilCallbackFailsClosed", func(t *testing.T) {
+		require.Error(t, ping(dtls.Dial(target, opts().WithVerifyPeerCertificate(nil), udp4, quiet)))
+		require.Error(t, ping(dtls.Dial(target, opts().WithVerifyConnection(nil), udp4, quiet)))
+	})
+	t.Run("WithoutHostnameVerificationDropsExplicitServerName", func(t *testing.T) {
+		o := opts(piondtls.WithServerName("device.example")).
+			WithVerifyPeerCertificate(verifyPeer(deviceCN, true)).
+			WithoutHostnameVerification()
+		require.NoError(t, ping(dtls.Dial(target, o, udp4, quiet)))
+	})
 }

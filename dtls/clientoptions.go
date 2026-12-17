@@ -45,11 +45,14 @@ func (o DTLSClientOptions) WithoutHostnameVerification() DTLSClientOptions {
 // WithVerifyPeerCertificate sets the peer certificate verification callback
 // (piondtls.WithVerifyPeerCertificate) and marks the peer identity as
 // checked by the caller: Dial then does not derive the ServerName from the
-// dial target. This suits certificates that carry no matching SAN, such as
-// OCF / iotivity-lite device certificates identified by CN
-// "uuid:<device-id>". Chain verification against the configured roots stays
-// enabled unless InsecureSkipVerify is set, and a ServerName set with
-// piondtls.WithServerName is still verified.
+// dial target, and sends no SNI unless piondtls.WithServerName is given.
+// The callback must verify the peer identity; otherwise any certificate that
+// chains to the configured roots is accepted. This suits certificates that
+// carry no matching SAN, such as OCF / iotivity-lite device certificates
+// identified by CN "uuid:<device-id>". Chain verification against the
+// configured roots stays enabled unless InsecureSkipVerify is set, and a
+// ServerName set with piondtls.WithServerName is still verified unless
+// InsecureSkipVerify or WithoutHostnameVerification is used.
 //
 // Passing piondtls.WithVerifyPeerCertificate directly to
 // NewDTLSClientOptions does not change the ServerName handling, because pion
@@ -62,8 +65,8 @@ func (o DTLSClientOptions) WithVerifyPeerCertificate(fn func(rawCerts [][]byte, 
 
 // WithVerifyConnection sets the connection verification callback
 // (piondtls.WithVerifyConnection) and marks the peer identity as checked by
-// the caller, with the same effect on the ServerName as
-// WithVerifyPeerCertificate.
+// the caller, with the same effect on the ServerName and SNI as
+// WithVerifyPeerCertificate. The callback must verify the peer identity.
 func (o DTLSClientOptions) WithVerifyConnection(fn func(*piondtls.State) error) DTLSClientOptions {
 	o.opts = append(slices.Clip(o.opts), piondtls.WithVerifyConnection(fn))
 	o.hasVerifyCallback = o.hasVerifyCallback || fn != nil

@@ -42,11 +42,13 @@ var DefaultConfig = func() udpClient.Config {
 // The host part of target is used as the ServerName, so the server
 // certificate is verified against it, unless cfg sets a ServerName,
 // sets InsecureSkipVerify, or supplies its own verification callback
-// (VerifyPeerCertificate or VerifyConnection). A caller with a callback
-// checks the peer identity itself; this keeps certificates without a
-// matching SAN, such as OCF / iotivity-lite device certificates that
-// identify the device by CN "uuid:<device-id>", working. An explicit
-// ServerName is always verified.
+// (VerifyPeerCertificate or VerifyConnection). Such a callback must verify
+// the peer identity itself; otherwise any certificate that chains to the
+// configured roots is accepted. This keeps certificates without a matching
+// SAN, such as OCF / iotivity-lite device certificates that identify the
+// device by CN "uuid:<device-id>", working. Without a ServerName, no SNI is
+// sent. An explicit ServerName is verified unless InsecureSkipVerify is set
+// or, with DTLSClientOptions, WithoutHostnameVerification is used.
 // For a target with an empty host, the server name defaults to "localhost".
 // With DTLSClientOptions, register the callback with
 // DTLSClientOptions.WithVerifyPeerCertificate or

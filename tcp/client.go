@@ -102,6 +102,11 @@ func tlsClientConfig(cfg *tls.Config, target string) *tls.Config {
 
 // Dial creates a client connection to the given target. With TLS, it runs
 // the handshake before it returns, bounded by HandshakeTimeout.
+// Unless the TLS config sets a ServerName, the host part of target is used,
+// as with tls.Dialer, even when the config has a verification callback. A
+// server certificate without a matching SAN, such as an OCF / iotivity-lite
+// device certificate, therefore needs InsecureSkipVerify with a
+// VerifyPeerCertificate callback that verifies the chain and the identity.
 func Dial(target string, opts ...Option) (*client.Conn, error) {
 	cfg := client.DefaultConfig
 	for _, o := range opts {
