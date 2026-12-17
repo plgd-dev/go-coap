@@ -116,7 +116,10 @@ func TestBroadcastRequestKeepsThePeerConnOpen(t *testing.T) {
 	for {
 		n, errR := peer.Read(buf)
 		require.NoError(t, errR, "the unicast request got no response")
-		require.False(t, n >= 4 && buf[2] == 0x12 && buf[3] == 0x34,
+		// Only an ACK (type 2) or Reset (type 3) echoes the request's MID; a
+		// NON response carries a server-generated MID that may match it.
+		isAckOrReset := n >= 4 && (buf[0]>>4)&0x3 >= 2
+		require.False(t, isAckOrReset && buf[2] == 0x12 && buf[3] == 0x34,
 			"a Confirmable request sent to a group must get no ACK or Reset")
 		if n >= 5 && buf[0]&0x0f == 1 && buf[4] == 0x02 {
 			break
