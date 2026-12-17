@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/asn1"
 	"errors"
 	"net"
 	"testing"
@@ -18,6 +19,8 @@ import (
 	"github.com/plgd-dev/go-coap/v3/udp/client"
 	"github.com/stretchr/testify/require"
 )
+
+var oidSubjectAltName = asn1.ObjectIdentifier{2, 5, 29, 17}
 
 func TestDialVerifiesDialledHost(t *testing.T) {
 	ca, rootBytes, _, caPriv, err := pki.GenerateCA()
@@ -144,6 +147,10 @@ func TestDialWithOwnPeerVerification(t *testing.T) {
 	require.Empty(t, leaf.DNSNames)
 	require.Empty(t, leaf.IPAddresses)
 	require.Empty(t, leaf.EmailAddresses)
+	require.Empty(t, leaf.URIs)
+	for _, ext := range leaf.Extensions {
+		require.False(t, ext.Id.Equal(oidSubjectAltName), "the device certificate must carry no SubjectAltName extension")
+	}
 	require.Equal(t, deviceCN, leaf.Subject.CommonName)
 	rootCAs, err := pki.LoadCertPool(rootBytes)
 	require.NoError(t, err)
@@ -253,16 +260,27 @@ func TestDialWithOwnPeerVerification(t *testing.T) {
 				t.Helper()
 				return dialWith(t, rootCAs, serverName, insecure, cb)
 			}
-			kinds := map[string]func(want string) callbacks{
-				"VerifyPeerCertificate": func(want string) callbacks {
-					return callbacks{peer: verifyPeer(want, true)}
+			// requireChain is false only with InsecureSkipVerify, where pion
+			// builds no verified chains.
+			kinds := map[string]func(want string, requireChain bool) callbacks{
+				"VerifyPeerCertificate": func(want string, requireChain bool) callbacks {
+					return callbacks{peer: verifyPeer(want, requireChain)}
 				},
-				"VerifyConnection": func(want string) callbacks {
+				"VerifyConnection": func(want string, _ bool) callbacks {
 					return callbacks{conn: verifyConn(want)}
 				},
 			}
-			for kindName, cb := range kinds {
+			for kindName, kind := range kinds {
 				t.Run(kindName, func(t *testing.T) {
+					cb := func(want string) callbacks {
+						return kind(want, true)
+					}
+					// The plgd device pattern: no chain verification in pion,
+					// the callback checks the identity.
+					t.Run("InsecureSkipVerifyWithCallback", func(t *testing.T) {
+						require.NoError(t, dial(t, "", true, kind(deviceCN, false)))
+						require.ErrorContains(t, dial(t, "", true, kind("uuid:other", false)), errRejected.Error())
+					})
 					if pathName == "Config" {
 						// A *dtls.Config callback is additive: the dialled
 						// host is still verified.
@@ -271,6 +289,11 @@ func TestDialWithOwnPeerVerification(t *testing.T) {
 						})
 						return
 					}
+					// With a delegating callback, the chain is still verified.
+					t.Run("UntrustedRootFails", func(t *testing.T) {
+						err := dialWith(t, x509.NewCertPool(), "", false, cb(deviceCN))
+						require.ErrorContains(t, err, "unknown authority")
+					})
 					t.Run("AcceptsDeviceWithoutSAN", func(t *testing.T) {
 						require.NoError(t, dial(t, "", false, cb(deviceCN)))
 					})
@@ -285,17 +308,6 @@ func TestDialWithOwnPeerVerification(t *testing.T) {
 			t.Run("WithoutCallbackFailsOnHostname", func(t *testing.T) {
 				require.ErrorContains(t, dial(t, "", false, callbacks{}), "doesn't contain any IP SANs")
 			})
-			// With a delegating callback, the chain is still verified.
-			if pathName == "DTLSClientOptions" {
-				t.Run("UntrustedRootFails", func(t *testing.T) {
-					err := dialWith(t, x509.NewCertPool(), "", false, callbacks{peer: verifyPeer(deviceCN, false)})
-					require.ErrorContains(t, err, "unknown authority")
-				})
-			}
-			t.Run("InsecureSkipVerifyWithCallback", func(t *testing.T) {
-				require.NoError(t, dial(t, "", true, callbacks{peer: verifyPeer(deviceCN, false)}))
-				require.ErrorContains(t, dial(t, "", true, callbacks{peer: verifyPeer("uuid:other", false)}), errRejected.Error())
-			})
 		})
 	}
 
@@ -306,13 +318,27 @@ func TestDialWithOwnPeerVerification(t *testing.T) {
 		o := opts(piondtls.WithVerifyPeerCertificate(verifyPeer(deviceCN, true)))
 		require.ErrorContains(t, ping(dtls.Dial(target, o, udp4, quiet)), "doesn't contain any IP SANs")
 	})
-	// A callback that is set and then replaced by nil skips the derived
-	// hostname: pion must then refuse the nil callback, not accept the peer.
+	// A nil callback, even after a real one, makes Dial fail in go-coap
+	// before any handshake, instead of accepting the peer without an
+	// identity check.
 	t.Run("NilCallbackFailsClosed", func(t *testing.T) {
-		o := opts().WithVerifyPeerCertificate(verifyPeer(deviceCN, true)).WithVerifyPeerCertificate(nil)
-		require.ErrorContains(t, ping(dtls.Dial(target, o, udp4, quiet)), "non-nil callback")
-		o = opts().WithVerifyConnection(verifyConn(deviceCN)).WithVerifyConnection(nil)
-		require.ErrorContains(t, ping(dtls.Dial(target, o, udp4, quiet)), "non-nil callback")
+		const peerErr = "DTLSClientOptions.WithVerifyPeerCertificate requires a non-nil callback"
+		const connErr = "DTLSClientOptions.WithVerifyConnection requires a non-nil callback"
+		for name, tc := range map[string]struct {
+			o    dtls.DTLSClientOptions
+			want string
+		}{
+			"PeerThenNil":     {opts().WithVerifyPeerCertificate(verifyPeer(deviceCN, true)).WithVerifyPeerCertificate(nil), peerErr},
+			"NilThenPeer":     {opts().WithVerifyPeerCertificate(nil).WithVerifyPeerCertificate(verifyPeer(deviceCN, true)), peerErr},
+			"ConnThenNil":     {opts().WithVerifyConnection(verifyConn(deviceCN)).WithVerifyConnection(nil), connErr},
+			"ConnThenNilPeer": {opts().WithVerifyConnection(verifyConn(deviceCN)).WithVerifyPeerCertificate(nil), peerErr},
+		} {
+			t.Run(name, func(t *testing.T) {
+				cc, err := dtls.Dial(target, tc.o, udp4, quiet)
+				require.ErrorContains(t, err, tc.want)
+				require.Nil(t, cc)
+			})
+		}
 	})
 	t.Run("WithoutHostnameVerificationDropsExplicitServerName", func(t *testing.T) {
 		o := opts(piondtls.WithServerName("device.example")).
