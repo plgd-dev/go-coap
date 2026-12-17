@@ -272,7 +272,16 @@ func TestDTLSPeerAssociationRejectsTokenOfAnotherAssociation(t *testing.T) {
 		body, err := resp.ReadBody()
 		got <- result{body: string(body), err: err}
 	}()
-	getToken := <-tokens
+	// Get may fail before it sends anything, for example when ctx expires,
+	// and then handler A never sees a token.
+	var getToken message.Token
+	select {
+	case getToken = <-tokens:
+	case r := <-got:
+		t.Fatalf("the request of A ended before it was sent: %+v", r)
+	case <-ctx.Done():
+		t.Fatalf("the request of A was not sent: %v", ctx.Err())
+	}
 	m := ccB.AcquireMessage(ctx)
 	m.SetCode(codes.Content)
 	m.SetType(message.NonConfirmable)

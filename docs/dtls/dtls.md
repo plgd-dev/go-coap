@@ -230,5 +230,6 @@ go-coap neither accepts nor validates a new address itself: the DTLS library
 decides. pion/dtls v3 moves the peer on the first authenticated, newest record
 with a Connection ID from a new address, without checking that the new path
 reaches the peer, and the connection then sends to that address. Connection IDs
-are off unless configured with `piondtls.WithConnectionIDGenerator`.
+are off by default; they are enabled with `piondtls.WithConnectionIDGenerator`
+in the options, or with `ConnectionIDGenerator` in a `*piondtls.Config`.
 
