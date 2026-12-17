@@ -1458,3 +1458,12 @@ func TestMessageSetOptionUint32LimitsObserveTo24Bits(t *testing.T) {
 		require.Equal(t, uint32(5), got)
 	})
 }
+
+func TestSetMessageKeepsSequence(t *testing.T) {
+	msg := pool.NewMessage(context.Background())
+	msg.SetSequence(7)
+	msg.SetMessage(message.Message{Code: codes.GET, Token: message.Token{1}, MessageID: 1, Type: message.Confirmable})
+	require.Equal(t, uint64(7), msg.Sequence())
+	msg.Reset()
+	require.Zero(t, msg.Sequence())
+}
