@@ -24,7 +24,7 @@ Go-CoAP provides CoAP servers and clients for UDP, DTLS, TCP and TLS.
 * Object Security for Constrained RESTful Environments (OSCORE) [RFC 8613][oscore]
 * CoAP Echo and Request-Tag options [RFC 9175][coap-echo-request-tag]
 * Experimental Q-Block datagram transfers [RFC 9177][coap-q-block-wise-transfers]
-* CoAP over DTLS [pion/dtls][pion-dtls] v4 (v3 is deprecated), including DTLS 1.3 and connection IDs
+* CoAP over DTLS [pion/dtls][pion-dtls] v4 (v3 is deprecated), adding DTLS 1.3, with connection IDs and their return routability check, to DTLS 1.2
 * request multiplexer
 * multicast
 

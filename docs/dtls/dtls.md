@@ -46,7 +46,12 @@ Invalid pion/dtls options are reported by `NewDTLSListener` and `Dial`.
 `DTLSv4ClientOptions.WithServerName`. `Dial` applies the server name after the
 pion options, so a `piondtls.WithServerName` among them has no effect. `DTLSv4ClientOptions.WithoutHostnameVerification`
 disables the hostname check and SNI, while the certificate chain is still
-verified against the configured roots. Devices whose certificates have no
+verified against the configured roots. It drops SNI even when a name is set
+with `WithServerName`: for a gateway that selects its certificate or tenant by
+SNI, keep `WithServerName` without `WithoutHostnameVerification` and use
+`piondtls.WithInsecureSkipVerify(true)` with an own
+`piondtls.WithVerifyPeerCertificate` or `piondtls.WithVerifyConnection` check
+instead. Devices whose certificates have no
 subject alternative name, as OCF devices (iotivity-lite) use, are reached
 either with `WithoutHostnameVerification`, or with
 `piondtls.WithInsecureSkipVerify(true)` together with an own
@@ -57,9 +62,10 @@ PSK cipher suites, and anonymous ones added with
 ### Connection IDs
 
 `piondtls.WithConnectionID(generator, policy)` enables connection IDs
-(RFC 9146, RFC 9147). The policy decides whether an authenticated record from a
-new address moves the session there: `piondtls.CIDPathMigrationReject` (the
-default) keeps the current address, `piondtls.CIDPathMigrationRRC` accepts the
+(RFC 9146 for DTLS 1.2, as pion/dtls v3 had them, and RFC 9147 for DTLS 1.3).
+The required policy argument decides whether an authenticated record from a
+new address moves the session there: `piondtls.CIDPathMigrationReject`, its
+zero value, keeps the current address, `piondtls.CIDPathMigrationRRC` accepts the
 new address after a return routability check
 ([RFC 9853](https://datatracker.ietf.org/doc/html/rfc9853)), and
 `piondtls.CIDPathMigrationUnsafe` accepts it at once, for transports that
