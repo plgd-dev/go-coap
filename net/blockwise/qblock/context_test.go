@@ -155,14 +155,14 @@ func TestQBlockResponseOfClosedExchangeIsAnError(t *testing.T) {
 }
 
 // poisonedReleaseTransport gives every message it releases a canceled
-// context, as if the pool had already handed it to another request.
+// context, as if the pool had already handed it to another request. It keeps
+// released messages out of the pool, so no other user can race on them.
 type poisonedReleaseTransport struct {
 	*qTestTransport
 	poisoned context.Context
 }
 
 func (c *poisonedReleaseTransport) ReleaseMessage(m *pool.Message) {
-	c.qTestTransport.ReleaseMessage(m)
 	m.SetContext(c.poisoned)
 }
 
