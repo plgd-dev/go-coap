@@ -157,20 +157,22 @@ func TestQBlockResponseOfClosedExchangeIsAnError(t *testing.T) {
 // poisonedReleaseTransport gives every message it releases a canceled
 // context, as if the pool had already handed it to another request. It keeps
 // released messages out of the pool, so no other user can race on them, and
-// records the token and code of the messages it released.
+// records the messages it handed out and released.
 type poisonedReleaseTransport struct {
 	*qTestTransport
 	poisoned context.Context
-	released []releasedMessage
+	acquired []*pool.Message
+	released map[*pool.Message]bool
 }
 
-type releasedMessage struct {
-	token string
-	code  codes.Code
+func (c *poisonedReleaseTransport) AcquireMessage(ctx context.Context) *pool.Message {
+	m := c.qTestTransport.AcquireMessage(ctx)
+	c.acquired = append(c.acquired, m)
+	return m
 }
 
 func (c *poisonedReleaseTransport) ReleaseMessage(m *pool.Message) {
-	c.released = append(c.released, releasedMessage{token: string(m.Token()), code: m.Code()})
+	c.released[m] = true
 	m.SetContext(c.poisoned)
 }
 
@@ -189,6 +191,7 @@ func TestQBlock2ContinuationKeepsRequestContextAfterRelease(t *testing.T) {
 	cc := &poisonedReleaseTransport{
 		qTestTransport: &qTestTransport{testClient: newTestClient(), jobs: make(map[string]qBlockTestJob)},
 		poisoned:       poisoned,
+		released:       make(map[*pool.Message]bool),
 	}
 	b := New(cc, func(err error) { t.Error(err) })
 	defer b.CloseQBlockTransfers()
@@ -219,17 +222,19 @@ func TestQBlock2ContinuationKeepsRequestContextAfterRelease(t *testing.T) {
 	require.Equal(t, int64(0), num)
 	require.True(t, more)
 	require.Empty(t, cc.jobs, "the rest is scheduled only after the response is written")
-	released := 0
-	for _, m := range cc.released {
-		// Responses share the request's token: count only the request clones.
-		if m.token == "context" && m.code == codes.GET {
-			released++
+	// Every clone of the request (two today: one per SZX) is released, its
+	// context poisoned, before the response is written; the continuation
+	// must not take its context from any of them.
+	clones := 0
+	for _, m := range cc.acquired {
+		// Responses share the request's token: only GETs are request clones.
+		if m == w.Message() || string(m.Token()) != "context" || m.Code() != codes.GET {
+			continue
 		}
+		clones++
+		require.True(t, cc.released[m], "a request clone must be released before the response is written")
 	}
-	// The handler request is released, its context poisoned, before the
-	// response is written. How many clones there are is up to the
-	// implementation (two today: one per SZX).
-	require.Positive(t, released, "the handler request must be released before the response is written")
+	require.Positive(t, clones, "the handler must get a clone of the request")
 
 	runPostWrite()
 	require.Len(t, cc.jobs, 1)
