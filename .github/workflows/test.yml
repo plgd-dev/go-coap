@@ -115,6 +115,59 @@ jobs:
           if-no-files-found: warn
           retention-days: 7
 
+  edhoc-interop:
+    if: github.event_name == 'push' ||
+      (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) ||
+      (github.event_name == 'pull_request' && github.event.pull_request.base.ref == 'feat/oscore-edhoc') ||
+      github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Go 1.27.4
+        uses: actions/setup-go@v7
+        with:
+          go-version: "1.27.4"
+
+      - name: Install peer build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build python3-venv
+        shell: bash
+
+      - name: Build EDHOC interoperability peers
+        working-directory: net/edhoc/testdata/interop
+        run: |
+          python3 -m venv .venv
+          .venv/bin/pip install -q --require-hashes -r lakers/requirements.txt
+          ./uoscore/build.sh
+          ./libedhoc/build.sh
+        shell: bash
+
+      - name: Run EDHOC interoperability tests
+        working-directory: net/edhoc
+        env:
+          LAKERS_PYTHON: ${{ github.workspace }}/net/edhoc/testdata/interop/.venv/bin/python
+          UOSCORE_PEER: ${{ github.workspace }}/net/edhoc/testdata/interop/.build/uoscore/peer
+          LIBEDHOC_PEER: ${{ github.workspace }}/net/edhoc/testdata/interop/.build/libedhoc/peer
+        run: |
+          set -o pipefail
+          go test . -run 'TestInterop' -count=1 -v 2>&1 | tee edhoc-interop.log
+          if grep -q -- '--- SKIP' edhoc-interop.log; then
+            echo "Required EDHOC interoperability tests must not skip"
+            exit 1
+          fi
+          for t in TestInteropLakers TestInteropUoscore TestInteropLibedhoc; do
+            if ! grep -q -- "^--- PASS: $t " edhoc-interop.log; then
+              echo "$t did not run"
+              exit 1
+            fi
+          done
+        shell: bash
+
   test:
     if: github.event_name == 'push' ||
       (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) ||

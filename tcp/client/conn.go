@@ -1,6 +1,7 @@
 package client
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -311,7 +312,7 @@ func (cc *Conn) do(req *pool.Message) (*pool.Message, error) {
 }
 
 func (cc *Conn) writeMessage(req *pool.Message) error {
-	if cc.oscoreProcessor != nil && req.Code() >= codes.GET && req.Code() <= codes.IPATCH {
+	if cc.oscoreProcessor != nil && codes.IsRequestClassCode(req.Code()) {
 		return cc.writeProtectedRequest(req)
 	}
 	if cc.oscoreProcessor != nil && req.Code() >= codes.Created && req.Code() < 192 {
@@ -345,6 +346,9 @@ func (cc *Conn) writeProtectedRequest(req *pool.Message) error {
 	protected, securityContext, exchange, err := cc.oscoreProcessor.ProtectRequestWithContext(original)
 	if err != nil {
 		return err
+	}
+	if securityContext == nil {
+		return cc.session.WriteMessage(req)
 	}
 	key := oscore.ExchangeTrackerKey(req.Token())
 	observeValue, observeErr := req.Options().Observe()
@@ -691,7 +695,31 @@ func (cc *Conn) unprotectIncomingRequest(req *pool.Message) error {
 	return nil
 }
 
+// sendHookErrorResponse sends the unprotected response an
+// IncomingRequestHook attached to its error with oscore.WithErrorResponse.
+func (cc *Conn) sendHookErrorResponse(req *pool.Message, response oscore.ErrorResponse) error {
+	resp := cc.AcquireMessage(req.Context())
+	defer cc.ReleaseMessage(resp)
+	resp.SetCode(response.Code)
+	resp.SetToken(req.Token())
+	resp.SetContentFormat(response.ContentFormat)
+	if len(response.Payload) > 0 {
+		resp.SetBody(bytes.NewReader(response.Payload))
+	}
+	if err := cc.session.WriteMessage(resp); err != nil {
+		return fmt.Errorf("send IncomingRequestHook error response: %w", err)
+	}
+	return nil
+}
+
 func (cc *Conn) respondToOSCOREProcessingError(req *pool.Message, processingErr error) error {
+	if response, ok := oscore.ErrorResponseFrom(processingErr); ok && req.HasOption(message.OSCORE) {
+		return cc.sendHookErrorResponse(req, response)
+	}
+	return cc.sendOSCOREProcessingErrorResponse(req, processingErr)
+}
+
+func (cc *Conn) sendOSCOREProcessingErrorResponse(req *pool.Message, processingErr error) error {
 	_, requiresEchoRecovery := oscore.ReplayRecoveryEcho(processingErr)
 	if oscore.IsInternalProcessingError(processingErr) ||
 		(!req.HasOption(message.OSCORE) && !errors.Is(processingErr, oscore.ErrEDHOCWithoutOSCORE)) ||
@@ -986,7 +1014,7 @@ func (cc *Conn) ProcessReceivedMessageWithHandler(req *pool.Message, handler Han
 	}
 	var err error
 	if cc.oscoreProcessor != nil && !hasRequestBinding &&
-		w.Message().Code() >= codes.GET && w.Message().Code() <= codes.IPATCH {
+		codes.IsRequestClassCode(w.Message().Code()) {
 		err = cc.writeMessage(w.Message())
 	} else {
 		err = cc.Session().WriteMessage(w.Message())

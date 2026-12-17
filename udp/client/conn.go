@@ -1219,7 +1219,7 @@ func (cc *Conn) writeQBlockMessage(req *pool.Message) (bool, error) {
 }
 
 func (cc *Conn) shouldUseOuterBlockwise(req *pool.Message) bool {
-	return cc.oscoreOuterBlockwise && req.Code() >= codes.GET && req.Code() <= codes.IPATCH
+	return cc.oscoreOuterBlockwise && codes.IsRequestClassCode(req.Code())
 }
 
 func (cc *Conn) checkOuterBlockwisePayloadSize(req *pool.Message) error {
@@ -2044,7 +2044,7 @@ func (cc *Conn) debugf(format string, args ...any) {
 }
 
 func isRequestCode(code codes.Code) bool {
-	return code >= codes.GET && code <= codes.IPATCH
+	return codes.IsRequestClassCode(code)
 }
 
 func (cc *Conn) protectRequestResponseOrFallback(requestContext context.Context, req handlerRequest, response *pool.Message) bool {
@@ -2431,7 +2431,16 @@ func (cc *Conn) processIncomingOSCOREMessage(req *pool.Message, datagram []byte)
 	if isControl, handled := cc.processIncomingOSCOREEmptyControl(req); isControl {
 		return handled
 	}
-	if cc.oscoreOuterBlockwise && (req.HasOption(message.Block1) || req.HasOption(message.Block2)) {
+	// An EDHOC option without the OSCORE option skips Outer Blockwise so the
+	// Processor handles the first block: with an IncomingRequestHook it fails
+	// with ErrEDHOCWithoutOSCORE, answered 4.00 where OSCORE processing errors
+	// get responses. Every block of an Outer Blockwise OSCORE request carries the
+	// OSCORE option, so the reassembled request would fail RFC 9668
+	// Section 3.3.1 step 1 with the same code.
+	edhocWithoutOSCORE := codes.IsRequestClassCode(req.Code()) &&
+		req.HasOption(message.EDHOC) && !req.HasOption(message.OSCORE)
+	if cc.oscoreOuterBlockwise && !edhocWithoutOSCORE &&
+		(req.HasOption(message.Block1) || req.HasOption(message.Block2)) {
 		cc.normalizeOuterBlockwiseCode(req)
 		return false
 	}
@@ -2465,18 +2474,18 @@ func (cc *Conn) isOSCORERequestMessage(req *pool.Message) bool {
 	if req.HasOption(message.OSCORE) {
 		start, end, err := req.Options().Find(message.OSCORE)
 		if err != nil || end-start != 1 {
-			return req.Code() >= codes.GET && req.Code() <= codes.IPATCH
+			return codes.IsRequestClassCode(req.Code())
 		}
 		option, err := oscore.UnmarshalOption(req.Options()[start].Value)
 		if err == nil {
 			return option.SenderIDSet
 		}
-		return req.Code() >= codes.GET && req.Code() <= codes.IPATCH
+		return codes.IsRequestClassCode(req.Code())
 	}
 	if cc.requiresOSCOREResponse(req.Token()) {
 		return false
 	}
-	return req.Code() >= codes.GET && req.Code() <= codes.IPATCH
+	return codes.IsRequestClassCode(req.Code())
 }
 
 func (cc *Conn) normalizeOuterBlockwiseCode(req *pool.Message) {
@@ -2491,12 +2500,12 @@ func (cc *Conn) normalizeOuterBlockwiseCode(req *pool.Message) {
 		}
 		if option.SenderIDSet && req.Code() >= codes.Created && req.Code() < 192 {
 			req.SetCode(codes.POST)
-		} else if !option.SenderIDSet && req.Code() >= codes.GET && req.Code() <= codes.IPATCH {
+		} else if !option.SenderIDSet && codes.IsRequestClassCode(req.Code()) {
 			req.SetCode(codes.Content)
 		}
 		return
 	}
-	if cc.requiresOSCOREResponse(req.Token()) && req.Code() >= codes.GET && req.Code() <= codes.IPATCH {
+	if cc.requiresOSCOREResponse(req.Token()) && codes.IsRequestClassCode(req.Code()) {
 		req.SetCode(codes.Content)
 	}
 }

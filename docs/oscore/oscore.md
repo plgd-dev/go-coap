@@ -132,6 +132,11 @@ with a newly constructed Context that has the same sender security context
 fails with `ErrInvalidContext` ("duplicate sender key and common IV") by
 design. Re-adding the exact same Context instance is allowed; restarting it
 with reset sender sequence state is not.
+Contexts added with `AddSessionContext`, for keys from a key exchange such as
+EDHOC, are the exception: their state is volatile, they expire after
+`SessionContextLifetime`, at most `SessionContextLimit` are held, and their
+fingerprints are kept only for the last `SessionContextLimit` removed ones, so
+their keys must never be added again.
 
 `Processor.UnprotectResponse(response, context, exchange)` accepts only the
 same Context instance that created the supplied Exchange. An Exchange remains
@@ -166,7 +171,9 @@ request is decrypted and applies only the RFC 8613 error handling when
 decryption fails. The hook owner is responsible for expiring or removing such
 contexts with `RemoveContext` if they are no longer useful.
 
-The Processor provides the hook point, not an RFC 9668 EDHOC implementation.
+The Processor provides the hook point, not an RFC 9668 EDHOC implementation;
+`net/edhoc/coap` provides one in `Responder.IncomingRequestHook`, together with
+the `/.well-known/edhoc` handler and the Initiator.
 For a combined request, the hook implementer must perform the RFC 9668
 Section 3.3.1 processing, in particular:
 
@@ -183,12 +190,16 @@ Section 3.3.1 processing, in particular:
    normal OSCORE processing: remove the EDHOC option, remove `message_3` from
    the payload, and preserve the OSCORE option and remaining request fields.
 
-The hook API returns an error, not a response: transports can map that error
-to a generic OSCORE processing-error response, but cannot use the hook to send
-the RFC 9668 EDHOC error message (code 1, with
-`application/edhoc+cbor-seq`, unprotected). Applications requiring that
-protocol-specific error response must provide that response path separately;
-the generic hook-error mapping does not satisfy this EDHOC requirement.
+When the EDHOC part of a combined request fails, RFC 9668 requires an
+unprotected EDHOC error message (`application/edhoc+cbor-seq`) in a 4.00 or
+5.00 response. The hook returns it with `WithErrorResponse(err,
+ErrorResponse{...})`: TCP and UDP send that response in place of the OSCORE
+processing-error response, also when OSCORE error responses are disabled. UDP
+answers a Non-confirmable request with a Non-confirmable response, and repeats
+the ACK to a Confirmable one for its retransmissions without running the hook
+again. Only a 4.xx or 5.xx code is sent. A go-coap client accepts only 4.00,
+4.01 and 4.02 unprotected in answer to an OSCORE request (RFC 8613), so it
+drops an unprotected 5.00.
 
 For incoming requests using UDP Outer Blockwise, the server reassembles the
 outer blocks before OSCORE processing. The hook therefore receives the

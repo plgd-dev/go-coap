@@ -1,6 +1,7 @@
 package client
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"errors"
@@ -110,7 +111,7 @@ func (cc *Conn) protectOutgoingRequest(req *pool.Message) (*pool.Message, func(b
 		}
 		return req, nil, nil
 	}
-	if req.Code() < codes.GET || req.Code() > codes.IPATCH {
+	if !codes.IsRequestClassCode(req.Code()) {
 		return req, nil, nil
 	}
 	return cc.protectRequestMessage(req)
@@ -135,6 +136,14 @@ func (cc *Conn) protectRequestMessage(req *pool.Message) (*pool.Message, func(bo
 	protected, context, exchange, err := cc.oscoreProcessor.ProtectRequestWithContext(original)
 	if err != nil {
 		return nil, nil, err
+	}
+	if context == nil {
+		// Send a copy so that transport state, such as the outer blockwise
+		// flag, is never set on the caller's message.
+		wireRequest := cc.AcquireMessage(req.Context())
+		wireRequest.SetMessage(protected)
+		wireRequest.SetControlMessage(req.ControlMessage())
+		return wireRequest, func(bool) { cc.ReleaseMessage(wireRequest) }, nil
 	}
 	if err = cc.validateQBlockObserveContext(req, context); err != nil {
 		return nil, nil, err
@@ -471,7 +480,7 @@ func qBlockResponseHasMore(options message.Options) bool {
 
 func (cc *Conn) processIncomingOSCORERequest(req *pool.Message, datagram []byte) (bool, error) {
 	if cc.oscoreProcessor == nil ||
-		!req.HasOption(message.OSCORE) && (req.Code() < codes.GET || req.Code() > codes.IPATCH) {
+		!req.HasOption(message.OSCORE) && !codes.IsRequestClassCode(req.Code()) {
 		return false, nil
 	}
 	digest := sha256.Sum256(datagram)
@@ -496,7 +505,8 @@ func (cc *Conn) processIncomingOSCORERequest(req *pool.Message, datagram []byte)
 		responded, responseErr := cc.respondToOSCOREProcessingError(req, err)
 		if responded {
 			_, isEchoChallenge := oscore.ReplayRecoveryEcho(err)
-			processed = responseErr == nil && isEchoChallenge &&
+			_, hasErrorResponse := oscore.ErrorResponseFrom(err)
+			processed = responseErr == nil && (isEchoChallenge || hasErrorResponse) &&
 				req.Type() == message.Confirmable
 			cc.errors(fmt.Errorf("cannot process incoming OSCORE request: %w", err))
 			return true, responseErr
@@ -564,6 +574,9 @@ func (cc *Conn) finishOSCORERequest(mid int32, digest [sha256.Size]byte, process
 }
 
 func (cc *Conn) respondToOSCOREProcessingError(req *pool.Message, processingErr error) (bool, error) {
+	if response, ok := oscore.ErrorResponseFrom(processingErr); ok {
+		return cc.sendHookErrorResponse(req, response)
+	}
 	_, requiresEchoRecovery := oscore.ReplayRecoveryEcho(processingErr)
 	if !shouldRespondToOSCOREProcessingError(req, processingErr, cc.oscoreErrorResponses, requiresEchoRecovery) {
 		return false, nil
@@ -576,7 +589,7 @@ func (cc *Conn) respondToOSCOREProcessingError(req *pool.Message, processingErr 
 		return true, err
 	}
 	if handled {
-		return true, cc.sendOSCOREProcessingErrorResponse(req, resp, true)
+		return true, cc.sendOSCOREProcessingErrorResponse(req, resp, true, true)
 	}
 	resp.SetCode(oscore.ProcessingErrorCode(processingErr))
 	resp.SetType(responseType)
@@ -585,10 +598,32 @@ func (cc *Conn) respondToOSCOREProcessingError(req *pool.Message, processingErr 
 	if err := setReplayRecoveryEcho(processingErr, resp); err != nil {
 		return true, err
 	}
-	if err := cc.sendOSCOREProcessingErrorResponse(req, resp, false); err != nil {
+	if err := cc.sendOSCOREProcessingErrorResponse(req, resp, false, false); err != nil {
 		return true, err
 	}
 	return true, nil
+}
+
+// sendHookErrorResponse sends the unprotected response an
+// IncomingRequestHook attached to its error with oscore.WithErrorResponse,
+// to a protected request: in an ACK to a Confirmable request, cached for its
+// retransmissions, and as a Non-confirmable message otherwise.
+func (cc *Conn) sendHookErrorResponse(req *pool.Message, response oscore.ErrorResponse) (bool, error) {
+	if !req.HasOption(message.OSCORE) {
+		return false, nil
+	}
+	responseType, responseMID := cc.oscoreProcessingErrorResponseType(req)
+	resp := cc.AcquireMessage(req.Context())
+	defer cc.ReleaseMessage(resp)
+	resp.SetCode(response.Code)
+	resp.SetType(responseType)
+	resp.SetMessageID(responseMID)
+	resp.SetToken(req.Token())
+	resp.SetContentFormat(response.ContentFormat)
+	if len(response.Payload) > 0 {
+		resp.SetBody(bytes.NewReader(response.Payload))
+	}
+	return true, cc.sendOSCOREProcessingErrorResponse(req, resp, false, true)
 }
 
 func shouldRespondToOSCOREProcessingError(
@@ -647,9 +682,9 @@ func setReplayRecoveryEcho(processingErr error, resp *pool.Message) error {
 	return nil
 }
 
-func (cc *Conn) sendOSCOREProcessingErrorResponse(req, resp *pool.Message, protected bool) error {
+func (cc *Conn) sendOSCOREProcessingErrorResponse(req, resp *pool.Message, protected, cache bool) error {
 	resp.SetControlMessage(responseControlMessage(req.ControlMessage()))
-	if protected && req.Type() == message.Confirmable {
+	if cache && req.Type() == message.Confirmable {
 		if err := cc.addResponseToCache(req.MessageID(), resp); err != nil {
 			return fmt.Errorf("cache OSCORE processing-error response: %w", err)
 		}
