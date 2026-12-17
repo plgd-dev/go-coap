@@ -315,6 +315,10 @@ func TestIncomingRequestHook(t *testing.T) {
 	require.Error(t, err)
 	_, err = f.responder.IncomingRequestHook(f.processor, combined([]byte{0x7f}, append(msg3, 0xaa)))
 	require.ErrorIs(t, err, errUnknownConnID)
+	response, ok := oscore.ErrorResponseFrom(err)
+	require.True(t, ok)
+	require.Equal(t, message.AppEDHOCCBORSeq, response.ContentFormat)
+	requireEDHOCError(t, response.Code, response.Payload)
 
 	got, err = f.responder.IncomingRequestHook(f.processor, combined(cR, append(msg3, 0xaa, 0xbb)))
 	require.NoError(t, err)

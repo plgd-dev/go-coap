@@ -190,12 +190,16 @@ Section 3.3.1 processing, in particular:
    normal OSCORE processing: remove the EDHOC option, remove `message_3` from
    the payload, and preserve the OSCORE option and remaining request fields.
 
-The hook API returns an error, not a response: transports can map that error
-to a generic OSCORE processing-error response, but cannot use the hook to send
-the RFC 9668 EDHOC error message (code 1, with
-`application/edhoc+cbor-seq`, unprotected). Applications requiring that
-protocol-specific error response must provide that response path separately;
-the generic hook-error mapping does not satisfy this EDHOC requirement.
+When the EDHOC part of a combined request fails, RFC 9668 requires an
+unprotected EDHOC error message (`application/edhoc+cbor-seq`) in a 4.00 or
+5.00 response. The hook returns it with `WithErrorResponse(err,
+ErrorResponse{...})`: TCP and UDP send that response in place of the OSCORE
+processing-error response, also when OSCORE error responses are disabled. UDP
+answers a Non-confirmable request with a Non-confirmable response, and repeats
+the ACK to a Confirmable one for its retransmissions without running the hook
+again. Only a 4.xx or 5.xx code is sent. A go-coap client accepts only 4.00,
+4.01 and 4.02 unprotected in answer to an OSCORE request (RFC 8613), so it
+drops an unprotected 5.00.
 
 For incoming requests using UDP Outer Blockwise, the server reassembles the
 outer blocks before OSCORE processing. The hook therefore receives the
