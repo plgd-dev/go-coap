@@ -239,7 +239,7 @@ none: it moves the peer to the source address of the newest authenticated
 record with a Connection ID, and the connection then sends to that address. An
 on-path attacker that rewrites source addresses can thereby redirect the
 traffic of a connection, or reflect it at a third party. Prefer pion/dtls v4
-(`net.NewDTLSv4ServerOptions`, `dtls.NewDTLSv4ClientOptions`) with
+(`net.NewDTLSv4ServerOptions`, `dtls.NewDTLSv4ClientOptions`, added by #905) with
 `piondtlsv4.WithConnectionID(generator, piondtlsv4.CIDPathMigrationRRC)`, which
 validates the new path with return routability checks (RFC 9853), or with
 `CIDPathMigrationReject`, pion's default, which keeps the address. Do not enable
