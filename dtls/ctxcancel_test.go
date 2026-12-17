@@ -67,6 +67,8 @@ func TestServerStopsWhenContextIsCancelled(t *testing.T) {
 
 // Cancelling the server context closes the connections the server serves, and
 // Serve returns only once their OnClose callbacks have finished.
+// Before Serve watched the context, a cancellation closed neither the
+// connections nor the listener, and Serve stayed in Accept.
 func TestServerClosesConnectionsWhenContextIsCancelled(t *testing.T) {
 	l, err := coapNet.NewDTLSListener("udp4", "127.0.0.1:0", newPSKConfig())
 	require.NoError(t, err)
@@ -109,4 +111,9 @@ func TestServerClosesConnectionsWhenContextIsCancelled(t *testing.T) {
 	}
 	release()
 	waitServe(t, served)
+	select {
+	case <-cc.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("the client did not see its connection closed")
+	}
 }

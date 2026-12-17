@@ -67,6 +67,8 @@ func TestServerStopsWhenContextIsCancelled(t *testing.T) {
 
 // Cancelling the server context closes the connections the server serves, and
 // Serve returns only once their OnClose callbacks have finished.
+// Before Serve watched the context, a cancellation closed neither the
+// connections nor the listener, and Serve stayed in Accept.
 func TestServerClosesConnectionsWhenContextIsCancelled(t *testing.T) {
 	l, err := coapNet.NewTCPListener("tcp4", "127.0.0.1:0")
 	require.NoError(t, err)
