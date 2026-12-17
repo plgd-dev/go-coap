@@ -263,6 +263,14 @@ func TestDialWithOwnPeerVerification(t *testing.T) {
 			}
 			for kindName, cb := range kinds {
 				t.Run(kindName, func(t *testing.T) {
+					if pathName == "Config" {
+						// A *dtls.Config callback is additive: the dialled
+						// host is still verified.
+						t.Run("CallbackKeepsHostnameCheck", func(t *testing.T) {
+							require.ErrorContains(t, dial(t, "", false, cb(deviceCN)), "doesn't contain any IP SANs")
+						})
+						return
+					}
 					t.Run("AcceptsDeviceWithoutSAN", func(t *testing.T) {
 						require.NoError(t, dial(t, "", false, cb(deviceCN)))
 					})
@@ -277,10 +285,13 @@ func TestDialWithOwnPeerVerification(t *testing.T) {
 			t.Run("WithoutCallbackFailsOnHostname", func(t *testing.T) {
 				require.ErrorContains(t, dial(t, "", false, callbacks{}), "doesn't contain any IP SANs")
 			})
-			t.Run("UntrustedRootFails", func(t *testing.T) {
-				err := dialWith(t, x509.NewCertPool(), "", false, callbacks{peer: verifyPeer(deviceCN, false)})
-				require.ErrorContains(t, err, "unknown authority")
-			})
+			// With a delegating callback, the chain is still verified.
+			if pathName == "DTLSClientOptions" {
+				t.Run("UntrustedRootFails", func(t *testing.T) {
+					err := dialWith(t, x509.NewCertPool(), "", false, callbacks{peer: verifyPeer(deviceCN, false)})
+					require.ErrorContains(t, err, "unknown authority")
+				})
+			}
 			t.Run("InsecureSkipVerifyWithCallback", func(t *testing.T) {
 				require.NoError(t, dial(t, "", true, callbacks{peer: verifyPeer(deviceCN, false)}))
 				require.ErrorContains(t, dial(t, "", true, callbacks{peer: verifyPeer("uuid:other", false)}), errRejected.Error())

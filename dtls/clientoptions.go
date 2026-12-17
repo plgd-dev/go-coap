@@ -54,6 +54,12 @@ func (o DTLSClientOptions) WithoutHostnameVerification() DTLSClientOptions {
 // ServerName set with piondtls.WithServerName is still verified unless
 // InsecureSkipVerify or WithoutHostnameVerification is used.
 //
+// A resumed session runs VerifyConnection but not VerifyPeerCertificate, and
+// the client session cache is keyed by the remote address and the
+// ServerName: with a SessionStore, check the identity with
+// WithVerifyConnection, and give targets that share an address but not an
+// identity their own ServerName or SessionStore.
+//
 // Passing piondtls.WithVerifyPeerCertificate directly to
 // NewDTLSClientOptions does not change the ServerName handling, because pion
 // options are opaque; combine it with WithoutHostnameVerification if needed.

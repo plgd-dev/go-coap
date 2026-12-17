@@ -39,26 +39,19 @@ var DefaultConfig = func() udpClient.Config {
 }()
 
 // Dial creates a client connection to the given target.
-// The host part of target is used as the ServerName, so the server
-// certificate is verified against it, unless cfg sets a ServerName,
-// sets InsecureSkipVerify, or supplies its own verification callback
-// (VerifyPeerCertificate or VerifyConnection). Such a callback must verify
-// the peer identity itself; otherwise any certificate that chains to the
-// configured roots is accepted. This keeps certificates without a matching
-// SAN, such as OCF / iotivity-lite device certificates that identify the
-// device by CN "uuid:<device-id>", working. Without a ServerName, no SNI is
-// sent. An explicit ServerName is verified unless InsecureSkipVerify is set
-// or, with DTLSClientOptions, WithoutHostnameVerification is used.
-// A resumed session runs VerifyConnection but not VerifyPeerCertificate, and
-// the client session cache is keyed by the remote address and the
-// ServerName: with a SessionStore, check the identity in VerifyConnection,
-// and give targets that share an address but not an identity their own
-// ServerName or SessionStore.
-// For a target with an empty host, the server name defaults to "localhost".
-// With DTLSClientOptions, register the callback with
-// DTLSClientOptions.WithVerifyPeerCertificate or
-// DTLSClientOptions.WithVerifyConnection; a callback passed directly as a
-// pion option is opaque to Dial, so the hostname is still derived.
+// Unless cfg sets a ServerName or InsecureSkipVerify, the host part of target
+// is used as the ServerName, so the server certificate is verified against
+// it. For a target with an empty host, the server name defaults to
+// "localhost".
+//
+// A *dtls.Config verification callback (VerifyPeerCertificate or
+// VerifyConnection) runs in addition to that check. To verify the peer
+// identity yourself instead, for certificates without a matching SAN such as
+// OCF / iotivity-lite device certificates that identify the device by CN
+// "uuid:<device-id>", use DTLSClientOptions.WithVerifyPeerCertificate or
+// DTLSClientOptions.WithVerifyConnection, or set InsecureSkipVerify and verify
+// the chain and the identity in the callback.
+//
 // DTLSClientOptions.WithoutHostnameVerification disables the hostname check
 // and SNI, while retaining certificate chain verification by default.
 // cfg accepts either a *dtls.Config (backward-compatible legacy path) or a
@@ -114,8 +107,7 @@ func serverNameFromTarget(target string) (string, error) {
 func newClientConn[T DTLSClientConfig](c net.Conn, cfg T, serverName string) (*dtls.Conn, error) {
 	switch v := any(cfg).(type) {
 	case *dtls.Config:
-		if v != nil && v.ServerName == "" && !v.InsecureSkipVerify &&
-			v.VerifyPeerCertificate == nil && v.VerifyConnection == nil {
+		if v != nil && v.ServerName == "" && !v.InsecureSkipVerify {
 			withServerName := *v
 			withServerName.ServerName = serverName
 			v = &withServerName
