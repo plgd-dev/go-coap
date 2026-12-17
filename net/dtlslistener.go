@@ -59,7 +59,7 @@ func newNetDTLSListenerWithOptions(network string, addr string, dtlsOpts DTLSSer
 	return l, nil
 }
 
-func newNetDTLSv4Listener(network string, addr string, dtlsOpts DTLSv4ServerOptions) (net.Listener, error) {
+func newNetDTLSv4Listener(network, addr string, dtlsOpts DTLSv4ServerOptions) (net.Listener, error) {
 	a, err := net.ResolveUDPAddr(network, addr)
 	if err != nil {
 		return nil, fmt.Errorf("cannot resolve address: %w", err)
