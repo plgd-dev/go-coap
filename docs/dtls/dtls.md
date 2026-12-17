@@ -74,7 +74,12 @@ validate paths themselves. A DTLS 1.3 client moves to another local socket with
   identity hint.
 * pion/dtls v4 negotiates DTLS 1.3 when both peers support it;
   `piondtls.WithMinVersion` / `piondtls.WithMaxVersion` pin a version. The
-  OCF PSK and ECDHE cipher suites of DTLS 1.2 remain available.
+  OCF PSK and ECDHE cipher suites of DTLS 1.2 remain available. Cipher suites
+  limited with `piondtls.WithCipherSuites` to DTLS 1.2 suites only, such as
+  `TLS_PSK_WITH_AES_128_CCM_8` above, make the peers negotiate DTLS 1.2, also
+  with a pion/dtls v3 peer or an OCF device (iotivity-lite). The default
+  minimum version stays DTLS 1.2, which OCF devices need;
+  `piondtls.WithMinVersion(protocol.Version1_3)` requires DTLS 1.3.
 * A connection rejected by `piondtls.WithOnConnectionAttempt` is skipped by
   the listener instead of being reported as an accept error.
 

@@ -144,8 +144,8 @@ func TestDTLSv4PSK(t *testing.T) {
 
 // createDTLSv4PKIOptions returns pion/dtls/v4 options of a server that
 // requires a client certificate and of a client with such a certificate,
-// both issued by one CA.
-func createDTLSv4PKIOptions(t *testing.T) (coapNet.DTLSv4ServerOptions, dtls.DTLSv4ClientOptions, *x509.Certificate) {
+// both issued by one CA. serverExtra is appended to the server options.
+func createDTLSv4PKIOptions(t *testing.T, serverExtra ...piondtlsv4.ServerOption) (coapNet.DTLSv4ServerOptions, dtls.DTLSv4ClientOptions, *x509.Certificate) {
 	t.Helper()
 	ca, rootBytes, _, caPriv, err := pki.GenerateCA()
 	require.NoError(t, err)
@@ -162,12 +162,12 @@ func createDTLSv4PKIOptions(t *testing.T) (coapNet.DTLSv4ServerOptions, dtls.DTL
 	clientInfo, err := x509.ParseCertificate(clientCert.Certificate[0])
 	require.NoError(t, err)
 
-	serverOpts := coapNet.NewDTLSv4ServerOptions(
+	serverOpts := coapNet.NewDTLSv4ServerOptions(append([]piondtlsv4.ServerOption{
 		piondtlsv4.WithCertificates(*serverCert),
 		piondtlsv4.WithExtendedMasterSecret(piondtlsv4.RequireExtendedMasterSecret),
 		piondtlsv4.WithClientCAs(certPool),
 		piondtlsv4.WithClientAuth(piondtlsv4.RequireAndVerifyClientCert),
-	)
+	}, serverExtra...)...)
 	clientOpts := dtls.NewDTLSv4ClientOptions(
 		piondtlsv4.WithCertificates(*clientCert),
 		piondtlsv4.WithExtendedMasterSecret(piondtlsv4.RequireExtendedMasterSecret),
