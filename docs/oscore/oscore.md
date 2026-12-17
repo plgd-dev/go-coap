@@ -171,7 +171,9 @@ request is decrypted and applies only the RFC 8613 error handling when
 decryption fails. The hook owner is responsible for expiring or removing such
 contexts with `RemoveContext` if they are no longer useful.
 
-The Processor provides the hook point, not an RFC 9668 EDHOC implementation.
+The Processor provides the hook point, not an RFC 9668 EDHOC implementation;
+`net/edhoc/coap` provides one in `Responder.IncomingRequestHook`, together with
+the `/.well-known/edhoc` handler and the Initiator.
 For a combined request, the hook implementer must perform the RFC 9668
 Section 3.3.1 processing, in particular:
 

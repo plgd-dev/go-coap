@@ -408,3 +408,50 @@ func TestProcessorSessionContextsConcurrentWithProcessing(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestHasRecipientID(t *testing.T) {
+	now := time.Unix(1000, 0)
+	processor, err := NewProcessor(ProcessorConfig{SessionContextLimit: 4, SessionContextLifetime: time.Minute})
+	if err != nil {
+		t.Fatal(err)
+	}
+	processor.now = func() time.Time { return now }
+	withIDContext := sessionConfig(2)
+	withIDContext.IDContext = []byte{9}
+	withIDContext.UnsafeVolatileSenderSequence = true
+	withIDContext.AcceptReplayStateLoss = true
+	static, err := NewContext(withIDContext)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = processor.AddContext(static); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = processor.AddSessionContext(sessionConfig(1)); err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		id   []byte
+		want bool
+	}{
+		{[]byte{1, 0xff}, true},
+		{[]byte{2, 0xff}, true}, // with an ID Context
+		{[]byte{1}, false},      // a Sender ID
+		{[]byte{3, 0xff}, false},
+		{nil, false},
+	} {
+		if got := processor.HasRecipientID(test.id); got != test.want {
+			t.Errorf("HasRecipientID(%x) = %t, want %t", test.id, got, test.want)
+		}
+	}
+	now = now.Add(time.Minute)
+	if processor.HasRecipientID([]byte{1, 0xff}) {
+		t.Error("HasRecipientID is true for an expired session context")
+	}
+	if err = processor.RemoveContext([]byte{2, 0xff}, []byte{9}); err != nil {
+		t.Fatal(err)
+	}
+	if processor.HasRecipientID([]byte{2, 0xff}) {
+		t.Error("HasRecipientID is true for a removed context")
+	}
+}
