@@ -32,7 +32,7 @@ func newRouterRequest(path string) *mux.Message {
 	msg := pool.NewMessage(context.Background())
 	msg.SetCode(codes.GET)
 	msg.SetType(message.NonConfirmable)
-	msg.AddOptionString(message.URIPath, path)
+	msg.AddOptionBytes(message.URIPath, []byte(path))
 	return &mux.Message{Message: msg, RouteParams: new(mux.RouteParams)}
 }
 
