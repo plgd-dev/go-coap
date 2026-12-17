@@ -9,6 +9,7 @@ import (
 	"time"
 
 	piondtls "github.com/pion/dtls/v3"
+	piondtlsv4 "github.com/pion/dtls/v4"
 	"github.com/plgd-dev/go-coap/v3/internal/connctx"
 	"github.com/plgd-dev/go-coap/v3/internal/handshake"
 	"github.com/plgd-dev/go-coap/v3/internal/onclose"
@@ -79,7 +80,12 @@ func newSession(
 	writeTimeout time.Duration,
 ) *Session {
 	ctx, cancel := context.WithCancel(ctx)
-	dtlsV4 := connection != nil && connection.IsDTLSv4()
+	dtlsV4 := false
+	if connection != nil {
+		_, dtlsV4 = connection.NetConn().(interface {
+			ConnectionState() (piondtlsv4.State, bool)
+		})
+	}
 	s := &Session{
 		ctx:            connctx.New(ctx),
 		cancel:         cancel,
