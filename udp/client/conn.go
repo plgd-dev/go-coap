@@ -787,8 +787,9 @@ func WithResponseMessageCache(cache MessageCache) Option {
 // association, such as one DTLS connection. Whether the new address is
 // accepted, and its return path validated, is up to the DTLS layer.
 // RemoteAddr still returns the current address. The DTLS client (dtls.Client,
-// dtls.Dial) and server enable it; a connection built over DTLS with
-// NewConn or NewConnWithOpts gets it only when this option is passed.
+// dtls.Dial) and server enable it. NewConn takes no options and never
+// enables it; to build such a connection over DTLS yourself, pass this option
+// to NewConnWithOpts.
 func WithAssociationPeerIdentity() Option {
 	return func(opts *ConnOptions) {
 		opts.associationIdentity = true
