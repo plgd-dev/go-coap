@@ -16,15 +16,17 @@ import (
 )
 
 // acceptSignalListener reports when Serve first waits in AcceptWithContext.
+// It accepts with a context that is never cancelled, so only closing the
+// listener can end a pending accept.
 type acceptSignalListener struct {
 	tcpServer.Listener
 	once     sync.Once
 	accepted chan struct{}
 }
 
-func (l *acceptSignalListener) AcceptWithContext(ctx context.Context) (net.Conn, error) {
+func (l *acceptSignalListener) AcceptWithContext(context.Context) (net.Conn, error) {
 	l.once.Do(func() { close(l.accepted) })
-	return l.Listener.AcceptWithContext(ctx)
+	return l.Listener.AcceptWithContext(context.Background())
 }
 
 func waitServe(t *testing.T, served <-chan error) {
