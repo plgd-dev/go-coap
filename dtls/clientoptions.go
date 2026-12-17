@@ -1,6 +1,7 @@
 package dtls
 
 import (
+	"crypto/x509"
 	"slices"
 
 	piondtls "github.com/pion/dtls/v3"
@@ -12,6 +13,7 @@ import (
 type DTLSClientOptions struct {
 	opts                     []piondtls.ClientOption
 	skipHostnameVerification bool
+	hasVerifyCallback        bool
 }
 
 // NewDTLSClientOptions creates a DTLSClientOptions from the provided pion/dtls
@@ -31,8 +33,40 @@ func NewDTLSClientOptions(opts ...piondtls.ClientOption) DTLSClientOptions {
 // server name was supplied with piondtls.WithServerName. Without hostname
 // verification, any certificate trusted by the configured roots can identify
 // the server.
+//
+// A caller that checks the peer identity itself does not need this: use
+// WithVerifyPeerCertificate or WithVerifyConnection instead, which keep an
+// explicit piondtls.WithServerName verified.
 func (o DTLSClientOptions) WithoutHostnameVerification() DTLSClientOptions {
 	o.skipHostnameVerification = true
+	return o
+}
+
+// WithVerifyPeerCertificate sets the peer certificate verification callback
+// (piondtls.WithVerifyPeerCertificate) and marks the peer identity as
+// checked by the caller: Dial then does not derive the ServerName from the
+// dial target. This suits certificates that carry no matching SAN, such as
+// OCF / iotivity-lite device certificates identified by CN
+// "uuid:<device-id>". Chain verification against the configured roots stays
+// enabled unless InsecureSkipVerify is set, and a ServerName set with
+// piondtls.WithServerName is still verified.
+//
+// Passing piondtls.WithVerifyPeerCertificate directly to
+// NewDTLSClientOptions does not change the ServerName handling, because pion
+// options are opaque; combine it with WithoutHostnameVerification if needed.
+func (o DTLSClientOptions) WithVerifyPeerCertificate(fn func(rawCerts [][]byte, verifiedChains [][]*x509.Certificate) error) DTLSClientOptions {
+	o.opts = append(slices.Clip(o.opts), piondtls.WithVerifyPeerCertificate(fn))
+	o.hasVerifyCallback = o.hasVerifyCallback || fn != nil
+	return o
+}
+
+// WithVerifyConnection sets the connection verification callback
+// (piondtls.WithVerifyConnection) and marks the peer identity as checked by
+// the caller, with the same effect on the ServerName as
+// WithVerifyPeerCertificate.
+func (o DTLSClientOptions) WithVerifyConnection(fn func(*piondtls.State) error) DTLSClientOptions {
+	o.opts = append(slices.Clip(o.opts), piondtls.WithVerifyConnection(fn))
+	o.hasVerifyCallback = o.hasVerifyCallback || fn != nil
 	return o
 }
 

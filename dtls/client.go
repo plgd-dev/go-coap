@@ -39,9 +39,19 @@ var DefaultConfig = func() udpClient.Config {
 }()
 
 // Dial creates a client connection to the given target.
-// Unless cfg sets a ServerName, the host part of target is used as the
-// ServerName, so the server certificate is verified against it.
+// The host part of target is used as the ServerName, so the server
+// certificate is verified against it, unless cfg sets a ServerName,
+// sets InsecureSkipVerify, or supplies its own verification callback
+// (VerifyPeerCertificate or VerifyConnection). A caller with a callback
+// checks the peer identity itself; this keeps certificates without a
+// matching SAN, such as OCF / iotivity-lite device certificates that
+// identify the device by CN "uuid:<device-id>", working. An explicit
+// ServerName is always verified.
 // For a target with an empty host, the server name defaults to "localhost".
+// With DTLSClientOptions, register the callback with
+// DTLSClientOptions.WithVerifyPeerCertificate or
+// DTLSClientOptions.WithVerifyConnection; a callback passed directly as a
+// pion option is opaque to Dial, so the hostname is still derived.
 // DTLSClientOptions.WithoutHostnameVerification disables the hostname check
 // and SNI, while retaining certificate chain verification by default.
 // cfg accepts either a *dtls.Config (backward-compatible legacy path) or a
@@ -97,7 +107,8 @@ func serverNameFromTarget(target string) (string, error) {
 func newClientConn[T DTLSClientConfig](c net.Conn, cfg T, serverName string) (*dtls.Conn, error) {
 	switch v := any(cfg).(type) {
 	case *dtls.Config:
-		if v != nil && v.ServerName == "" && !v.InsecureSkipVerify {
+		if v != nil && v.ServerName == "" && !v.InsecureSkipVerify &&
+			v.VerifyPeerCertificate == nil && v.VerifyConnection == nil {
 			withServerName := *v
 			withServerName.ServerName = serverName
 			v = &withServerName
@@ -105,7 +116,7 @@ func newClientConn[T DTLSClientConfig](c net.Conn, cfg T, serverName string) (*d
 		return dtls.Client(dtlsnet.PacketConnFromConn(c), c.RemoteAddr(), v) //nolint:staticcheck
 	case DTLSClientOptions:
 		clientOpts := make([]dtls.ClientOption, 0, len(v.opts)+1)
-		if !v.skipHostnameVerification {
+		if !v.skipHostnameVerification && !v.hasVerifyCallback {
 			clientOpts = append(clientOpts, dtls.WithServerName(serverName))
 		}
 		clientOpts = append(clientOpts, v.opts...)
