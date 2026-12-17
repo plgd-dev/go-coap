@@ -221,15 +221,29 @@ See the [Q-Blockwise](../qblockwise/qblockwise.md) and
 
 Block-wise transfers and Observe registrations match replies to the DTLS
 connection they were sent on, not to the peer's address. A reply on the same
-connection matches even when the DTLS layer has moved the peer to a new address,
-as a DTLS Connection ID peer address update does (RFC 9146, Section 6), and a
-reply on another connection never matches, whatever its token. `RemoteAddr`
-returns the current address.
+connection matches even when the DTLS layer has moved the peer to a new
+address, as a DTLS Connection ID peer address update does (RFC 9146, Section
+6). `RemoteAddr` returns the current address. A reply on another connection
+does not match, whatever its token; this was already so, as each connection
+keeps its own exchanges.
 
 go-coap neither accepts nor validates a new address itself: the DTLS library
-decides. pion/dtls v3 moves the peer on the first authenticated, newest record
-with a Connection ID from a new address, without checking that the new path
-reaches the peer, and the connection then sends to that address. Connection IDs
-are off by default; they are enabled with `piondtls.WithConnectionIDGenerator`
-in the options, or with `ConnectionIDGenerator` in a `*piondtls.Config`.
+decides. Connection IDs are off by default, and both ends must negotiate the
+extension: the server needs a generator that returns Connection IDs, and the
+client at least `OnlySendCIDGenerator()`, which sends the server's Connection
+ID without asking for one of its own.
 
+**Security.** RFC 9146, Section 6 requires a strategy that confirms the new
+address can receive DTLS records before the peer is moved. pion/dtls v3 has
+none: it moves the peer to the source address of the newest authenticated
+record with a Connection ID, and the connection then sends to that address. An
+on-path attacker that rewrites source addresses can thereby redirect the
+traffic of a connection, or reflect it at a third party. Prefer pion/dtls v4
+(`net.NewDTLSv4ServerOptions`, `dtls.NewDTLSv4ClientOptions`) with
+`piondtlsv4.WithConnectionID(generator, piondtlsv4.CIDPathMigrationRRC)`, which
+validates the new path with return routability checks (RFC 9853), or with
+`CIDPathMigrationReject`, pion's default, which keeps the address. Do not enable
+Connection IDs with pion/dtls v3 where source addresses can be spoofed or
+rewritten. With pion/dtls v3, Connection IDs are enabled with
+`piondtls.WithConnectionIDGenerator` in the options, or with
+`ConnectionIDGenerator` in a `*piondtls.Config`.

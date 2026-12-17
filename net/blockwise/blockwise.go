@@ -360,9 +360,10 @@ type sendingMessage struct {
 	// with the error that rejected the Block2 response to the request (see
 	// ResponseFailed).
 	fail func(error)
-	// peerEndpoint records the destination of a request tracked by Do. A reply
-	// arriving from another address (for example, through an asymmetric proxy)
-	// is not paired by token alone.
+	// peerEndpoint records the peer identity of a request tracked by Do: the
+	// remote address, or the identity of the connection's association. A reply
+	// from another peer (for example, through an asymmetric proxy) is not
+	// paired by token alone.
 	peerEndpoint string
 	// identity is the OSCORE protection identity of the request this response
 	// answers. A continuation must present the same identity to resume it.

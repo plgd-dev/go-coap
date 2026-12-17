@@ -784,11 +784,11 @@ func WithResponseMessageCache(cache MessageCache) Option {
 // the session reports a new remote address, as a DTLS connection does after a
 // DTLS Connection ID peer address update (RFC 9146, Section 6). Use it only
 // for a session that carries the messages of exactly one authenticated
-// association, such as one DTLS connection: messages of another connection
-// never match, as each connection has its own identity. Whether the new
-// address is accepted, and its return path validated, is up to the DTLS
-// layer. RemoteAddr still returns the current address. The DTLS client and
-// server enable it.
+// association, such as one DTLS connection. Whether the new address is
+// accepted, and its return path validated, is up to the DTLS layer.
+// RemoteAddr still returns the current address. The DTLS client (dtls.Client,
+// dtls.Dial) and server enable it; a connection built over DTLS with
+// NewConn or NewConnWithOpts gets it only when this option is passed.
 func WithAssociationPeerIdentity() Option {
 	return func(opts *ConnOptions) {
 		opts.associationIdentity = true

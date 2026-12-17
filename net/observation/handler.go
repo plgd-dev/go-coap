@@ -620,8 +620,9 @@ type Observation[C Client] struct {
 	// registration is the registration request as the caller made it: Cancel
 	// repeats it to deregister.
 	registration message.Message
-	// peerEndpoint is the remote address captured when the Observe request was
-	// sent. Notifications from a different source are not accepted on endpoint-
+	// peerEndpoint is the peer identity captured when the Observe request was
+	// sent: the remote address, or the identity set with SetPeerEndpoint.
+	// Notifications from a different peer are not accepted on endpoint-
 	// validated dispatch paths, even when their token matches.
 	peerEndpoint        string
 	observeFunc         func(req *pool.Message)
