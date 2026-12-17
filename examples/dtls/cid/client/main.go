@@ -47,7 +47,11 @@ func main() {
 		log.Fatalf("Error performing DTLS handshake: %v", err)
 	}
 	co := dtls.ClientV4(client, options.WithCloseSocket())
-	defer co.Close()
+	defer func() {
+		_ = co.Close()
+		// Wait until the connection, its DTLS association and sockets are closed.
+		<-co.Done()
+	}()
 	get(ctx, co, "/a")
 	get(ctx, co, "/b")
 
