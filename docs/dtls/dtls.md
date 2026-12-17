@@ -231,7 +231,9 @@ go-coap neither accepts nor validates a new address itself: the DTLS library
 decides. Connection IDs are off by default, and both ends must negotiate the
 extension: the server needs a generator that returns Connection IDs, and the
 client at least `OnlySendCIDGenerator()`, which sends the server's Connection
-ID without asking for one of its own.
+ID without asking for one of its own. This lets the server follow the client to
+a new address; for the client to follow the server, the client needs a
+generator that returns Connection IDs, and the server may use the send-only one.
 
 **Security.** RFC 9146, Section 6 requires a strategy that confirms the new
 address can receive DTLS records before the peer is moved. pion/dtls v3 has
@@ -239,7 +241,8 @@ none: it moves the peer to the source address of the newest authenticated
 record with a Connection ID, and the connection then sends to that address. An
 on-path attacker that rewrites source addresses can thereby redirect the
 traffic of a connection, or reflect it at a third party. Prefer pion/dtls v4
-(`net.NewDTLSv4ServerOptions`, `dtls.NewDTLSv4ClientOptions`, added by #905) with
+(supported once #905 is merged: `net.NewDTLSv4ServerOptions`,
+`dtls.NewDTLSv4ClientOptions`) with
 `piondtlsv4.WithConnectionID(generator, piondtlsv4.CIDPathMigrationRRC)`, which
 validates the new path with return routability checks (RFC 9853), or with
 `CIDPathMigrationReject`, pion's default, which keeps the address. Do not enable

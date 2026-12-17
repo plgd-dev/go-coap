@@ -242,7 +242,9 @@ func TestDTLSPeerAddressChangeKeepsBlock1Upload(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, codes.Changed, resp.Code())
 	require.Equal(t, string(largeBody), <-uploads)
-	require.Empty(t, uploads, "the upload must reach the handler once")
+	// A duplicate may reach the handler a little after the first upload.
+	require.Never(t, func() bool { return len(uploads) > 0 }, 150*time.Millisecond, 10*time.Millisecond,
+		"the upload must reach the handler once")
 	require.Equal(t, conn.moveTo.String(), sc.RemoteAddr().String())
 }
 
@@ -306,6 +308,7 @@ func TestDTLSPeerAddressChangeKeepsQBlockTransfers(t *testing.T) {
 	})
 
 	t.Run("Q-Block2", func(t *testing.T) {
+		gets.Store(0)
 		cc, sc, conn := env.dial(t, nil)
 		// The server moves while it sends the first set of blocks, and its
 		// third block is lost: the client requests it again from the new
@@ -551,7 +554,8 @@ func TestDTLSClientPeerAddressChangeKeepsBlock2Transfer(t *testing.T) {
 	require.NoError(t, err)
 	dtlsConn, err := piondtls.Client(pc, relay.front.LocalAddr(), clientCfg) //nolint:staticcheck // createDTLSConfig returns a *piondtls.Config
 	require.NoError(t, err)
-	cc := dtls.Client(dtlsConn, options.WithBlockwise(true, blockwise.SZX16, 10*time.Second))
+	// Closing dtlsConn closes pc too.
+	cc := dtls.Client(dtlsConn, options.WithBlockwise(true, blockwise.SZX16, 10*time.Second), options.WithCloseSocket())
 	t.Cleanup(func() { _ = cc.Close() })
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
