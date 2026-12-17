@@ -18,11 +18,13 @@ import (
 )
 
 // An OSCORE request and response are replaced by their plaintext on receipt;
-// they keep the sequence number the transport gave them.
+// they keep the sequence number the transport gave them, so two requests on
+// one connection reach the handler, and their responses reach the client,
+// with strictly increasing sequence numbers.
 func TestOSCOREUDPMessagesKeepSequence(t *testing.T) {
 	listener, err := coapNet.NewListenUDP("udp", "127.0.0.1:0")
 	require.NoError(t, err)
-	requestSequence := make(chan uint64, 1)
+	requestSequence := make(chan uint64, 2)
 	server := udp.NewServer(
 		options.WithOSCORE(newUDPOSCOREProcessor(t, "server", "client", false)),
 		options.WithHandlerFunc(func(w *responsewriter.ResponseWriter[*client.Conn], req *pool.Message) {
@@ -51,20 +53,33 @@ func TestOSCOREUDPMessagesKeepSequence(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, cc.Close()) })
 
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	req, err := cc.NewGetRequest(ctx, "/a")
-	require.NoError(t, err)
-	defer cc.ReleaseMessage(req)
-	resp, err := cc.Do(req)
-	require.NoError(t, err)
-	defer cc.ReleaseMessage(resp)
-	require.Equal(t, codes.Content, resp.Code())
-	require.Positive(t, resp.Sequence(), "the response keeps its sequence number")
-	select {
-	case seq := <-requestSequence:
-		require.Positive(t, seq, "the request keeps its sequence number")
-	case <-time.After(5 * time.Second):
-		require.Fail(t, "the handler did not run")
+	responseSequences := make([]uint64, 0, 2)
+	for range 2 {
+		func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			req, errR := cc.NewGetRequest(ctx, "/a")
+			require.NoError(t, errR)
+			defer cc.ReleaseMessage(req)
+			resp, errR := cc.Do(req)
+			require.NoError(t, errR)
+			defer cc.ReleaseMessage(resp)
+			require.Equal(t, codes.Content, resp.Code())
+			responseSequences = append(responseSequences, resp.Sequence())
+		}()
 	}
+	require.Positive(t, responseSequences[0], "the response keeps its sequence number")
+	require.Greater(t, responseSequences[1], responseSequences[0], "the responses keep increasing sequence numbers")
+
+	requestSequences := make([]uint64, 0, 2)
+	for range 2 {
+		select {
+		case seq := <-requestSequence:
+			requestSequences = append(requestSequences, seq)
+		case <-time.After(5 * time.Second):
+			require.Fail(t, "the handler did not run")
+		}
+	}
+	require.Positive(t, requestSequences[0], "the request keeps its sequence number")
+	require.Greater(t, requestSequences[1], requestSequences[0], "the requests keep increasing sequence numbers")
 }
