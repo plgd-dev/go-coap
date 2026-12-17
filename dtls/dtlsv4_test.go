@@ -274,19 +274,29 @@ func TestDialV4VerifiesDialledHost(t *testing.T) {
 		dtlsOpts = append(dtlsOpts, piondtlsv4.WithRootCAs(rootCAs), piondtlsv4.WithInsecureSkipVerify(false))
 		return dial(net.JoinHostPort(host, port), dtls.NewDTLSv4ClientOptions(dtlsOpts...))
 	}
+	withServerName := func(host, name string) error {
+		return dial(net.JoinHostPort(host, port),
+			dtls.NewDTLSv4ClientOptions(piondtlsv4.WithRootCAs(rootCAs)).WithServerName(name))
+	}
 	require.NoError(t, withOptions("127.0.0.1"))
 	require.Error(t, withOptions("localhost"))
-	require.NoError(t, withOptions("localhost", piondtlsv4.WithServerName("127.0.0.1")))
+	require.NoError(t, withServerName("localhost", "127.0.0.1"))
+	// A raw pion server name, empty or not, neither replaces the dialled host
+	// nor turns the hostname check off.
+	require.Error(t, withOptions("localhost", piondtlsv4.WithServerName("")))
+	require.Error(t, withOptions("localhost", piondtlsv4.WithServerName("127.0.0.1")))
+	require.NoError(t, withOptions("127.0.0.1", piondtlsv4.WithServerName("tenant.example")))
+	require.Error(t, withServerName("localhost", ""))
 	require.NoError(t, dial(net.JoinHostPort("localhost", port),
 		dtls.NewDTLSv4ClientOptions(piondtlsv4.WithRootCAs(rootCAs)).WithoutHostnameVerification()))
 	require.Error(t, dial(net.JoinHostPort("localhost", port),
 		dtls.NewDTLSv4ClientOptions(piondtlsv4.WithRootCAs(x509.NewCertPool())).WithoutHostnameVerification()))
 	require.Error(t, withOptions(""))
-	require.NoError(t, withOptions("", piondtlsv4.WithServerName("127.0.0.1")))
+	require.NoError(t, withServerName("", "127.0.0.1"))
 	require.NoError(t, dial(net.JoinHostPort("", port),
 		dtls.NewDTLSv4ClientOptions(piondtlsv4.WithRootCAs(rootCAs)).WithoutHostnameVerification()))
 	require.NoError(t, dial(net.JoinHostPort("localhost", port),
-		dtls.NewDTLSv4ClientOptions(piondtlsv4.WithRootCAs(rootCAs), piondtlsv4.WithServerName("tenant.example")).WithoutHostnameVerification()))
+		dtls.NewDTLSv4ClientOptions(piondtlsv4.WithRootCAs(rootCAs)).WithServerName("tenant.example").WithoutHostnameVerification()))
 	require.Error(t, dial(net.JoinHostPort("127.0.0.1", port),
 		dtls.NewDTLSv4ClientOptions(piondtlsv4.WithRootCAs(x509.NewCertPool()))))
 

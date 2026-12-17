@@ -131,6 +131,7 @@ func (o DTLSClientOptions) WithVerifyConnection(fn func(*piondtls.State) error) 
 // go-coap function signatures.
 type DTLSv4ClientOptions struct {
 	opts                     []piondtlsv4.ClientOption
+	serverName               string
 	skipHostnameVerification bool
 }
 
@@ -141,9 +142,23 @@ type DTLSv4ClientOptions struct {
 // Most pion/dtls options implement the shared piondtlsv4.Option interface,
 // which satisfies both ServerOption and ClientOption, so they can be passed
 // here directly. Invalid options are reported by Dial.
+//
+// Dial sets the server name itself, after these options: a
+// piondtlsv4.WithServerName passed here has no effect. Use WithServerName to
+// verify the server against another name than the dialled host, and
+// WithoutHostnameVerification to turn the hostname check off.
 // The opts slice is copied, so later changes to it do not affect the result.
 func NewDTLSv4ClientOptions(opts ...piondtlsv4.ClientOption) DTLSv4ClientOptions {
 	return DTLSv4ClientOptions{opts: slices.Clone(opts)}
+}
+
+// WithServerName sets the name that Dial sends as SNI and verifies the server
+// certificate against, in place of the host of the dialled address. An empty
+// name restores the default: the dialled host. It does not turn the hostname
+// check off; use WithoutHostnameVerification for that.
+func (o DTLSv4ClientOptions) WithServerName(name string) DTLSv4ClientOptions {
+	o.serverName = name
+	return o
 }
 
 // WithoutHostnameVerification disables server certificate hostname
@@ -152,7 +167,7 @@ func NewDTLSv4ClientOptions(opts ...piondtlsv4.ClientOption) DTLSv4ClientOptions
 // optionally with an own piondtlsv4.WithVerifyPeerCertificate or
 // piondtlsv4.WithVerifyConnection check, as for certificates without a
 // subject alternative name). This also disables SNI, even if a server name was
-// supplied with piondtlsv4.WithServerName. Without hostname verification, any
+// set with WithServerName. Without hostname verification, any
 // certificate trusted by the configured roots can identify the server.
 func (o DTLSv4ClientOptions) WithoutHostnameVerification() DTLSv4ClientOptions {
 	o.skipHostnameVerification = true

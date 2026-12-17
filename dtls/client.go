@@ -133,13 +133,18 @@ func clientConfigError[T DTLSClientConfig](cfg T) error {
 func newClientConn[T DTLSClientConfig](c net.Conn, cfg T, serverName string) (net.Conn, error) {
 	switch v := any(cfg).(type) {
 	case DTLSv4ClientOptions:
+		// The server name is applied after the caller's options, so a
+		// piondtlsv4.WithServerName among them, empty or not, can neither
+		// replace it nor turn the hostname check off.
 		clientOpts := make([]piondtlsv4.ClientOption, 0, len(v.opts)+1)
-		if !v.skipHostnameVerification {
-			clientOpts = append(clientOpts, piondtlsv4.WithServerName(serverName))
-		}
 		clientOpts = append(clientOpts, v.opts...)
-		if v.skipHostnameVerification {
+		switch {
+		case v.skipHostnameVerification:
 			clientOpts = append(clientOpts, piondtlsv4.WithServerName(""))
+		case v.serverName != "":
+			clientOpts = append(clientOpts, piondtlsv4.WithServerName(v.serverName))
+		default:
+			clientOpts = append(clientOpts, piondtlsv4.WithServerName(serverName))
 		}
 		return piondtlsv4.Client(packetconn.FromConn(c), c.RemoteAddr(), clientOpts...)
 	case *dtls.Config:

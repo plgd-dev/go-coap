@@ -41,9 +41,10 @@ Invalid pion/dtls options are reported by `NewDTLSListener` and `Dial`.
 
 ### Server certificate verification
 
-Unless the options set a server name with `piondtls.WithServerName`, `Dial`
-verifies the server certificate against the host of the dialled address (or
-`localhost` for an empty host). `DTLSv4ClientOptions.WithoutHostnameVerification`
+`Dial` verifies the server certificate against the host of the dialled address
+(or `localhost` for an empty host), or against the name set with
+`DTLSv4ClientOptions.WithServerName`. `Dial` applies the server name after the
+pion options, so a `piondtls.WithServerName` among them has no effect. `DTLSv4ClientOptions.WithoutHostnameVerification`
 disables the hostname check and SNI, while the certificate chain is still
 verified against the configured roots. Devices whose certificates have no
 subject alternative name, as OCF devices (iotivity-lite) use, are reached
