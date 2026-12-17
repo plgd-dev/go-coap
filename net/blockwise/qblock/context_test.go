@@ -157,17 +157,26 @@ func TestQBlockResponseOfClosedExchangeIsAnError(t *testing.T) {
 // poisonedReleaseTransport gives every message it releases a canceled
 // context, as if the pool had already handed it to another request. It keeps
 // released messages out of the pool, so no other user can race on them, and
-// records the tokens of the messages it released.
+// records the token and code of the messages it released.
 type poisonedReleaseTransport struct {
 	*qTestTransport
 	poisoned context.Context
-	released []string
+	released []releasedMessage
+}
+
+type releasedMessage struct {
+	token string
+	code  codes.Code
 }
 
 func (c *poisonedReleaseTransport) ReleaseMessage(m *pool.Message) {
-	c.released = append(c.released, string(m.Token()))
+	c.released = append(c.released, releasedMessage{token: string(m.Token()), code: m.Code()})
 	m.SetContext(c.poisoned)
 }
+
+// requestContextKey keys a sentinel value of the request context, so a sent
+// payload can be checked to carry that context rather than the poisoned one.
+type requestContextKey struct{}
 
 // TestQBlock2ContinuationKeepsRequestContextAfterRelease checks that the
 // payloads following the first response to a Q-Block2 request with M=1
@@ -184,7 +193,8 @@ func TestQBlock2ContinuationKeepsRequestContextAfterRelease(t *testing.T) {
 	b := New(cc, func(err error) { t.Error(err) })
 	defer b.CloseQBlockTransfers()
 
-	ctx, runPostWrite := responsewriter.WithPostWriteCallbacks(context.Background())
+	const sentinel = "Q-Block2 request"
+	ctx, runPostWrite := responsewriter.WithPostWriteCallbacks(context.WithValue(context.Background(), requestContextKey{}, sentinel))
 	req := pool.NewMessage(ctx)
 	req.SetCode(codes.GET)
 	req.SetType(message.NonConfirmable)
@@ -210,12 +220,16 @@ func TestQBlock2ContinuationKeepsRequestContextAfterRelease(t *testing.T) {
 	require.True(t, more)
 	require.Empty(t, cc.jobs, "the rest is scheduled only after the response is written")
 	released := 0
-	for _, token := range cc.released {
-		if token == "context" {
+	for _, m := range cc.released {
+		// Responses share the request's token: count only the request clones.
+		if m.token == "context" && m.code == codes.GET {
 			released++
 		}
 	}
-	require.GreaterOrEqual(t, released, 2, "both request clones must be released before the response is written")
+	// The handler request is released, its context poisoned, before the
+	// response is written. How many clones there are is up to the
+	// implementation (two today: one per SZX).
+	require.Positive(t, released, "the handler request must be released before the response is written")
 
 	runPostWrite()
 	require.Len(t, cc.jobs, 1)
@@ -225,6 +239,7 @@ func TestQBlock2ContinuationKeepsRequestContextAfterRelease(t *testing.T) {
 	}
 	require.Len(t, cc.sentContexts, 3)
 	for _, sent := range cc.sentContexts {
-		require.Same(t, ctx, sent)
+		require.Equal(t, sentinel, sent.Value(requestContextKey{}), "a payload must be sent with the request context")
+		require.NoError(t, sent.Err(), "a payload must not be sent with a released message's context")
 	}
 }

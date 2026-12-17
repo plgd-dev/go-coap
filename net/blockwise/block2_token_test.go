@@ -98,7 +98,7 @@ func TestBlock2CompletionUsesExchangeKeyWhenSendingKeyIsUnset(t *testing.T) {
 func TestTokenlessBlock2DoesNotResumeAnotherResource(t *testing.T) {
 	cc := newTestClient()
 	remote := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5683}
-	bw := New(cc, time.Minute, func(error) {}, nil)
+	bw := New(cc, time.Minute, func(err error) { t.Log(err) }, nil)
 	var delivered [][]byte
 	receive := func(num int64, more bool, body []byte) {
 		resp := cc.AcquireMessage(t.Context())
