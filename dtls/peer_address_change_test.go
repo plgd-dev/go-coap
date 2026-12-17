@@ -46,7 +46,8 @@ type addressChangingConn struct {
 }
 
 func (c *addressChangingConn) RemoteAddr() net.Addr {
-	if addr := c.moved.Load(); addr != nil {
+	addr := c.moved.Load()
+	if addr != nil {
 		return addr
 	}
 	return c.Conn.RemoteAddr()
