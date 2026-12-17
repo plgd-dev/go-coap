@@ -18,6 +18,7 @@ import (
 	"github.com/plgd-dev/go-coap/v3/dtls"
 	dtlsServer "github.com/plgd-dev/go-coap/v3/dtls/server"
 	"github.com/plgd-dev/go-coap/v3/examples/dtls/pki"
+	"github.com/plgd-dev/go-coap/v3/internal/handshake"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
@@ -327,8 +328,19 @@ func TestDialV4VerifiesDialledHost(t *testing.T) {
 	)))
 }
 
+// requireUDPSocketClosed checks that no socket is bound to addr anymore, by
+// binding a new one to it.
+func requireUDPSocketClosed(t *testing.T, addr net.Addr) {
+	t.Helper()
+	udpAddr, ok := addr.(*net.UDPAddr)
+	require.True(t, ok)
+	socket, err := net.ListenUDP("udp4", udpAddr)
+	require.NoError(t, err, "the UDP socket on %v is still open", addr)
+	require.NoError(t, socket.Close())
+}
+
 // TestDialV4ClosesSocket checks that closing a client that Dial created over
-// pion/dtls/v4 closes its DTLS connection.
+// pion/dtls/v4 closes its DTLS connection and the UDP socket under it.
 func TestDialV4ClosesSocket(t *testing.T) {
 	addr := serveDTLSv4(t, v4ServerOptions(v4PSK()))
 	for _, set := range []struct {
@@ -339,21 +351,34 @@ func TestDialV4ClosesSocket(t *testing.T) {
 		{name: "options", opts: []udp.Option{options.WithMTU(1024), options.WithMaxMessageSize(2048)}},
 	} {
 		t.Run(set.name, func(t *testing.T) {
-			cc, err := dtls.Dial(addr, v4ClientOptions(v4PSK()), set.opts...)
+			cc, err := dtls.Dial(addr, v4ClientOptions(v4PSK()), append([]udp.Option{options.WithNetwork("udp4")}, set.opts...)...)
 			require.NoError(t, err)
 			conn := cc.NetConn()
+			localAddr := conn.LocalAddr()
+			// The socket is bound while the client is open.
+			_, err = net.ListenUDP("udp4", localAddr.(*net.UDPAddr))
+			require.Error(t, err)
 			closeClient(t, cc)
 			_, err = conn.Write([]byte{0})
 			require.ErrorIs(t, err, piondtlsv4.ErrConnClosed, "Dial must close the connection it opened")
+			requireUDPSocketClosed(t, localAddr)
 		})
 	}
 }
 
 // TestDialV4InvalidOptions checks that Dial reports invalid pion/dtls/v4
-// options and closes its socket.
+// options and closes the socket it dialled, and that NewDTLSListener reports
+// invalid options.
 func TestDialV4InvalidOptions(t *testing.T) {
-	_, err := dtls.Dial("127.0.0.1:5684", dtls.NewDTLSv4ClientOptions(piondtlsv4.WithConnectionID(nil, piondtlsv4.CIDPathMigrationReject)))
+	reserved, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	require.NoError(t, err)
+	localAddr := reserved.LocalAddr()
+	require.NoError(t, reserved.Close())
+	_, err = dtls.Dial("127.0.0.1:5684", dtls.NewDTLSv4ClientOptions(piondtlsv4.WithConnectionID(nil, piondtlsv4.CIDPathMigrationReject)),
+		options.WithNetwork("udp4"), options.WithDialer(&net.Dialer{LocalAddr: localAddr}))
 	require.Error(t, err)
+	requireUDPSocketClosed(t, localAddr)
+
 	_, err = coapNet.NewDTLSListener("udp4", "127.0.0.1:0", coapNet.NewDTLSv4ServerOptions(piondtlsv4.WithCertificates()))
 	require.Error(t, err)
 }
@@ -614,4 +639,35 @@ func TestDTLSv4ClosedConnectionEndsSession(t *testing.T) {
 			require.False(t, serverErrors.contains("DTLS record larger than the read buffer"))
 		})
 	}
+}
+
+// TestClientV4FailedHandshake creates a client over a pion/dtls/v4
+// connection whose handshake has not run yet and fails for a wrong PSK: the
+// request returns the handshake error, which is not taken for a dropped record,
+// and the client connection ends.
+func TestClientV4FailedHandshake(t *testing.T) {
+	addr := serveDTLSv4(t, coapNet.NewDTLSv4ServerOptions(piondtlsv4.WithPSK(nil,
+		func(identities [][]byte) (*piondtlsv4.PSK, error) {
+			return &piondtlsv4.PSK{Identity: identities[0], Key: []byte{1, 2, 3}}, nil
+		})), options.WithErrors(func(error) {}))
+	raddr, err := net.ResolveUDPAddr("udp4", addr)
+	require.NoError(t, err)
+	conn, err := piondtlsv4.Dial("udp4", raddr, v4PSK())
+	require.NoError(t, err)
+	var clientErrors errorRecorder
+	cc := dtls.ClientV4(conn, options.WithCloseSocket(), options.WithErrors(clientErrors.record))
+	defer closeClient(t, cc)
+
+	ctx, cancel := context.WithTimeout(context.Background(), Timeout)
+	defer cancel()
+	err = cc.Ping(ctx)
+	var hsErr *handshake.Error
+	require.ErrorAs(t, err, &hsErr)
+	require.ErrorContains(t, err, "handshake failed")
+	select {
+	case <-cc.Done():
+	case <-time.After(Timeout):
+		t.Fatal("client connection did not end")
+	}
+	require.False(t, clientErrors.contains("DTLS record larger than the read buffer"))
 }
