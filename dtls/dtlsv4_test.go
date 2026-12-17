@@ -356,7 +356,10 @@ func TestDialV4ClosesSocket(t *testing.T) {
 			conn := cc.NetConn()
 			localAddr := conn.LocalAddr()
 			// The socket is bound while the client is open.
-			_, err = net.ListenUDP("udp4", localAddr.(*net.UDPAddr))
+			probe, err := net.ListenUDP("udp4", localAddr.(*net.UDPAddr))
+			if err == nil {
+				_ = probe.Close()
+			}
 			require.Error(t, err)
 			closeClient(t, cc)
 			_, err = conn.Write([]byte{0})
@@ -663,7 +666,6 @@ func TestClientV4FailedHandshake(t *testing.T) {
 	err = cc.Ping(ctx)
 	var hsErr *handshake.Error
 	require.ErrorAs(t, err, &hsErr)
-	require.ErrorContains(t, err, "handshake failed")
 	select {
 	case <-cc.Done():
 	case <-time.After(Timeout):

@@ -88,6 +88,10 @@ validate paths themselves. A DTLS 1.3 client moves to another local socket with
   `piondtls.WithMinVersion(protocol.Version1_3)` requires DTLS 1.3.
 * A connection rejected by `piondtls.WithOnConnectionAttempt` is skipped by
   the listener instead of being reported as an accept error.
+* An empty `piondtls.WithServerName("")` among the client's pion options no
+  longer turns the hostname check off, as it does with the deprecated v3
+  `NewDTLSClientOptions`: `Dial` applies the server name after the pion
+  options. Use `WithoutHostnameVerification` to turn the check off.
 
 See the [DTLS examples](../../examples/dtls/), and the options-based
 [server](../../examples/options/server/) and
