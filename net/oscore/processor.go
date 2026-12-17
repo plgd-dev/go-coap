@@ -466,6 +466,17 @@ func (p *Processor) RemoveContext(recipientID, idContext []byte) error {
 	return nil
 }
 
+// HasRecipientID reports whether a context of the processor that is still
+// selected has recipientID as its Recipient ID, with any ID Context. A key
+// exchange that chooses the Recipient ID of a new context uses it to avoid
+// one that would make the KID of incoming requests ambiguous.
+func (p *Processor) HasRecipientID(recipientID []byte) bool {
+	now := p.now()
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return len(p.liveLocked(p.contextsByRecipient[string(recipientID)], now)) > 0
+}
+
 func (p *Processor) removeLocked(key contextKey, context *Context) {
 	delete(p.contexts, key)
 	contexts := p.contextsByRecipient[key.recipientID]
