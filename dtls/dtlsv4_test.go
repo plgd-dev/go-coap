@@ -580,3 +580,38 @@ func TestDTLSv4ConnectionIDPathMigration(t *testing.T) {
 		return get() == nil && lastRemote() == newAddr
 	}, Timeout, 10*time.Millisecond)
 }
+
+// TestDTLSv4ClosedConnectionEndsSession closes the pion/dtls/v4 connection
+// under a client and checks that both the client and the server sessions end,
+// instead of reading on as after a dropped record.
+func TestDTLSv4ClosedConnectionEndsSession(t *testing.T) {
+	for _, version := range v4Versions {
+		t.Run(version.name, func(t *testing.T) {
+			opts := append([]piondtlsv4.Option{v4PSK()}, version.opts...)
+			var serverErrors, clientErrors errorRecorder
+			serverConns := make(chan *client.Conn, 1)
+			addr := serveDTLSv4(t, v4ServerOptions(opts...),
+				options.WithErrors(serverErrors.record),
+				options.WithOnNewConn(func(cc *client.Conn) { serverConns <- cc }),
+			)
+			cc, err := dtls.Dial(addr, v4ClientOptions(opts...), options.WithErrors(clientErrors.record))
+			require.NoError(t, err)
+			defer closeClient(t, cc)
+			ctx, cancel := context.WithTimeout(context.Background(), Timeout)
+			defer cancel()
+			require.NoError(t, cc.Ping(ctx))
+			serverConn := <-serverConns
+
+			require.NoError(t, cc.NetConn().Close())
+			for name, done := range map[string]<-chan struct{}{"client": cc.Done(), "server": serverConn.Done()} {
+				select {
+				case <-done:
+				case <-time.After(Timeout):
+					t.Fatalf("the %v session did not end after its connection was closed", name)
+				}
+			}
+			require.False(t, clientErrors.contains("DTLS record larger than the read buffer"))
+			require.False(t, serverErrors.contains("DTLS record larger than the read buffer"))
+		})
+	}
+}

@@ -354,6 +354,7 @@ func TestNewConnDetectsPionDTLS(t *testing.T) {
 			conn := NewConn(tt.conn)
 			require.Equal(t, tt.dtls, conn.dtlsDatagram)
 			require.Equal(t, tt.dtlsV4, conn.dtlsV4)
+			require.Equal(t, tt.dtlsV4, conn.IsDTLSv4())
 		})
 	}
 }

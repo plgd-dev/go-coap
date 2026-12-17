@@ -132,6 +132,12 @@ func (c *Conn) SetHandshakeTimeout(timeout time.Duration) {
 	c.handshakeTimeout.Store(timeout)
 }
 
+// IsDTLSv4 reports whether the connection runs over pion/dtls/v4, detected
+// once when the connection is created.
+func (c *Conn) IsDTLSv4() bool {
+	return c.dtlsV4
+}
+
 // LocalAddr returns the local network address. The Addr returned is shared by all invocations of LocalAddr, so do not modify it.
 func (c *Conn) LocalAddr() net.Addr {
 	return c.connection.LocalAddr()

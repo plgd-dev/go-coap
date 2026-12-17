@@ -9,7 +9,6 @@ import (
 	"time"
 
 	piondtls "github.com/pion/dtls/v3"
-	piondtlsv4 "github.com/pion/dtls/v4"
 	"github.com/plgd-dev/go-coap/v3/internal/connctx"
 	"github.com/plgd-dev/go-coap/v3/internal/handshake"
 	"github.com/plgd-dev/go-coap/v3/internal/onclose"
@@ -80,12 +79,7 @@ func newSession(
 	writeTimeout time.Duration,
 ) *Session {
 	ctx, cancel := context.WithCancel(ctx)
-	dtlsV4 := false
-	if connection != nil {
-		_, dtlsV4 = connection.NetConn().(interface {
-			ConnectionState() (piondtlsv4.State, bool)
-		})
-	}
+	dtlsV4 := connection != nil && connection.IsDTLSv4()
 	s := &Session{
 		ctx:            connctx.New(ctx),
 		cancel:         cancel,
@@ -265,6 +259,14 @@ func oversizedMessageError(datagram []byte, maxMessageSize uint32) *client.Malfo
 // as it did before. pion/dtls v3 wraps it in a TemporaryError; pion/dtls/v4
 // returns it as is.
 //
+// The pion/dtls/v4 match is broader than the pion/dtls v3 one: v4 uses the
+// same unexported sentinel for every short buffer, also when it parses or
+// unprotects a received record (for example the DTLS 1.3 sequence number mask
+// of a truncated record) and reports that from Read. Each such error is
+// reported for one record taken from the receive queue, which pion/dtls
+// dropped, so skipping it reads the next record; once the connection is
+// closed, Read returns io.EOF, so the session cannot loop on it.
+//
 // The other record-level temporary errors of pion/dtls v3 (application data of
 // epoch 0, an unhandled or invalid content type) come with a fatal alert that
 // pion/dtls sends to the peer, which then closes the connection (RFC 5246
@@ -302,7 +304,7 @@ func isDroppedRecordError(err error, dtlsV4 bool) bool {
 		for next := errors.Unwrap(cause); next != nil; next = errors.Unwrap(cause) {
 			cause = next
 		}
-		return cause.Error() == recordTooLargeMessage
+		return cause != nil && cause.Error() == recordTooLargeMessage
 	}
 	var temporaryErr *piondtls.TemporaryError
 	if !errors.As(err, &temporaryErr) || temporaryErr.Err == nil {
