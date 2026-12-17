@@ -3,7 +3,9 @@
 package server
 
 import (
+	"fmt"
 	"net"
+	"os"
 	"syscall"
 	"testing"
 	"time"
@@ -31,24 +33,46 @@ func newBroadcastPeer(t *testing.T) *net.UDPConn {
 	return peer
 }
 
-// requireLoopbackBroadcastDelivery checks that a datagram peer sends to the
-// broadcast address of the loopback network reaches a socket listening on
-// the wildcard address, and skips the test where it does not.
-func requireLoopbackBroadcastDelivery(t *testing.T, peer *net.UDPConn) {
+// requireBroadcastEnvVar names the environment variable that turns a missing
+// loopback broadcast into a test failure instead of a skip, for environments
+// that are known to support it.
+const requireBroadcastEnvVar = "GO_COAP_REQUIRE_BROADCAST"
+
+// skipWithoutBroadcastf skips the test, logging why, when the environment
+// cannot deliver loopback broadcast; it fails the test instead when
+// requireBroadcastEnvVar is set.
+func skipWithoutBroadcastf(t *testing.T, format string, args ...any) {
 	t.Helper()
+	reason := fmt.Sprintf(format, args...)
+	if os.Getenv(requireBroadcastEnvVar) != "" {
+		t.Fatalf("%s is set, but %s", requireBroadcastEnvVar, reason)
+	}
+	t.Log(reason)
+	t.Skipf("%s (set %s to fail instead)", reason, requireBroadcastEnvVar)
+}
+
+// requireLoopbackBroadcastDelivery checks that 127.255.255.255 is a local
+// broadcast address and that a datagram a peer sends to it reaches a socket
+// listening on the wildcard address, and skips the test where it does not.
+func requireLoopbackBroadcastDelivery(t *testing.T) {
+	t.Helper()
+	if !newBroadcastAddrs().isBroadcast(net.IPv4(127, 255, 255, 255)) {
+		skipWithoutBroadcastf(t, "127.255.255.255 is not a local broadcast address here")
+	}
+	peer := newBroadcastPeer(t)
 	probe, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero})
 	require.NoError(t, err)
 	defer func() { _ = probe.Close() }()
 	want := []byte("broadcast probe")
 	_, err = peer.WriteToUDP(want, &net.UDPAddr{IP: net.IPv4(127, 255, 255, 255), Port: probe.LocalAddr().(*net.UDPAddr).Port})
 	if err != nil {
-		t.Skipf("loopback broadcast unavailable: %v", err)
+		skipWithoutBroadcastf(t, "loopback broadcast unavailable: %v", err)
 	}
 	require.NoError(t, probe.SetReadDeadline(time.Now().Add(time.Second)))
 	buf := make([]byte, len(want)+1)
 	n, err := probe.Read(buf)
 	if err != nil {
-		t.Skipf("loopback broadcast not delivered: %v", err)
+		skipWithoutBroadcastf(t, "loopback broadcast not delivered: %v", err)
 	}
 	require.Equal(t, want, buf[:n])
 }
@@ -61,14 +85,42 @@ func (o requestMonitorOption) UDPServerApply(cfg *Config) {
 
 // A datagram sent to a broadcast address carries no proof of its source: it
 // must not close the connection the server has with the address it claims
-// to come from. The peer sends a Confirmable request with an unknown
-// critical option to the broadcast address of the loopback network, which
-// the server, listening on the wildcard address, receives on the
-// connection it opened to the peer. The request gets no ACK or Reset, and
-// the connection keeps serving the peer.
+// to come from. The peer sends a GET with an unknown critical option to the
+// broadcast address of the loopback network, which the server, listening on
+// the wildcard address, receives on the connection it opened to the peer.
+// The request gets no ACK or Reset, and the connection keeps serving the
+// peer.
+//
+// A request sent to a group is Non-confirmable (RFC 7252 section 8.1), so
+// the NON case is the conforming one: a NON request with an unrecognized
+// critical option is rejected (section 5.4.1), and the server must not send
+// a Reset for a NON received by multicast or broadcast (section 8.1), so it
+// drops it silently. The CON case is nonconforming traffic: the server
+// handles it defensively as the NON request it should have been, so it
+// neither acknowledges it nor sends a Reset or a 4.02 Bad Option, which
+// would multiply the traffic sent to a possibly forged source.
 func TestBroadcastRequestKeepsThePeerConnOpen(t *testing.T) {
+	requireLoopbackBroadcastDelivery(t)
+	tests := []struct {
+		name string
+		// typ is the first header byte: version 1, the type and TKL 1.
+		typ byte
+	}{
+		{name: "NON group request", typ: 0x51},
+		{name: "CON group request, nonconforming, handled defensively", typ: 0x41},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			testBroadcastRequestKeepsThePeerConnOpen(t, tc.typ)
+		})
+	}
+}
+
+func testBroadcastRequestKeepsThePeerConnOpen(t *testing.T, typ byte) {
 	l, err := coapNet.NewListenUDP("udp4", "0.0.0.0:0")
 	require.NoError(t, err)
+	// Serve closes l when it ends; this covers a test that fails before.
+	t.Cleanup(func() { _ = l.Close() })
 	port := l.LocalAddr().(*net.UDPAddr).Port
 	// The monitor runs before the check of critical options: it reports the
 	// connection that received the broadcast request.
@@ -91,16 +143,17 @@ func TestBroadcastRequestKeepsThePeerConnOpen(t *testing.T) {
 
 	require.Eventually(t, func() bool { return s.getListener() != nil }, 5*time.Second, time.Millisecond)
 
-	if !s.broadcastAddrs.isBroadcast(net.IPv4(127, 255, 255, 255)) {
-		t.Skip("127.255.255.255 is not a local broadcast address here")
-	}
 	peer := newBroadcastPeer(t)
-	requireLoopbackBroadcastDelivery(t, peer)
 	cc, err := s.NewConn(peer.LocalAddr().(*net.UDPAddr))
 	require.NoError(t, err)
 
-	// CON GET, token 0x01, option 25 (unassigned, odd so critical).
-	group := []byte{0x41, 0x01, 0x12, 0x34, 0x01, 0xd0, 0x0c}
+	group := []byte{
+		typ,        // version 1, type (CON 0x4_ or NON 0x5_), token length 1
+		0x01,       // code 0.01 GET
+		0x12, 0x34, // message ID 0x1234
+		0x01,       // token 0x01
+		0xd0, 0x0c, // option delta 13 (extended: 13+0x0c = 25), length 0: option 25, unassigned and odd, so critical
+	}
 	_, err = peer.WriteToUDP(group, &net.UDPAddr{IP: net.IPv4(127, 255, 255, 255), Port: port})
 	require.NoError(t, err)
 
@@ -120,7 +173,11 @@ func TestBroadcastRequestKeepsThePeerConnOpen(t *testing.T) {
 		// NON response carries a server-generated MID that may match it.
 		isAckOrReset := n >= 4 && (buf[0]>>4)&0x3 >= 2
 		require.False(t, isAckOrReset && buf[2] == 0x12 && buf[3] == 0x34,
-			"a Confirmable request sent to a group must get no ACK or Reset")
+			"a request sent to a group must get no ACK or Reset")
+		// The request is rejected for its unrecognized critical option and
+		// dropped silently: no response, such as a 4.02, carries its token.
+		require.False(t, n >= 5 && buf[0]&0x0f == 1 && buf[4] == 0x01,
+			"a request sent to a group with an unrecognized critical option must get no response")
 		if n >= 5 && buf[0]&0x0f == 1 && buf[4] == 0x02 {
 			break
 		}
