@@ -50,7 +50,6 @@ func skipWithoutBroadcastf(t *testing.T, format string, args ...any) {
 	if os.Getenv(requireBroadcastEnvVar) != "" {
 		t.Fatalf("%s is set, but %s", requireBroadcastEnvVar, reason)
 	}
-	t.Log(reason)
 	t.Skipf("%s (set %s to fail instead)", reason, requireBroadcastEnvVar)
 }
 
@@ -150,9 +149,10 @@ func testBroadcastRequestKeepsThePeerConnOpen(t *testing.T, typ byte, unknownCri
 	}), handlerOption(func(w *responsewriter.ResponseWriter[*client.Conn], _ *pool.Message) {
 		// A success response: error responses to a group request may be
 		// suppressed, so they are not what this test is about.
-		if errS := w.SetResponse(codes.Content, message.TextPlain, nil); errS != nil {
-			t.Log(errS)
-		}
+		// The error is not logged: the handler may still run on a connection
+		// goroutine after the subtest has ended, and a missing response
+		// fails the subtest anyway.
+		_ = w.SetResponse(codes.Content, message.TextPlain, nil)
 	}))
 	served := make(chan error, 1)
 	go func() { served <- s.Serve(l) }()
@@ -191,6 +191,8 @@ func testBroadcastRequestKeepsThePeerConnOpen(t *testing.T, typ byte, unknownCri
 	_, err = peer.WriteToUDP([]byte{0x51, 0x01, 0x12, 0x35, 0x02}, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: port})
 	require.NoError(t, err)
 	buf := make([]byte, 64)
+	// go-coap answers a group request without the Leisure delay of RFC 7252
+	// section 8.2; if one is added, this deadline must exceed it.
 	require.NoError(t, peer.SetReadDeadline(time.Now().Add(5*time.Second)))
 	unicastAnswered, groupAnswered := false, false
 	for !unicastAnswered || (!unknownCritical && !groupAnswered) {
