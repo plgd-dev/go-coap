@@ -6,7 +6,7 @@ import (
 	"os"
 	"time"
 
-	piondtls "github.com/pion/dtls/v3"
+	piondtls "github.com/pion/dtls/v4"
 	"github.com/plgd-dev/go-coap/v3/dtls"
 	"github.com/plgd-dev/go-coap/v3/examples/dtls/pki"
 )
@@ -35,28 +35,28 @@ func main() {
 	log.Printf("Response payload: %+v", resp)
 }
 
-func createClientConfig() (dtls.DTLSClientOptions, error) {
+func createClientConfig() (dtls.DTLSv4ClientOptions, error) {
 	// root cert
 	ca, rootBytes, _, caPriv, err := pki.GenerateCA()
 	if err != nil {
-		return dtls.DTLSClientOptions{}, err
+		return dtls.DTLSv4ClientOptions{}, err
 	}
 	// client cert
 	certBytes, keyBytes, err := pki.GenerateCertificate(ca, caPriv, "client@test.com")
 	if err != nil {
-		return dtls.DTLSClientOptions{}, err
+		return dtls.DTLSv4ClientOptions{}, err
 	}
 	certificate, err := pki.LoadKeyAndCertificate(keyBytes, certBytes)
 	if err != nil {
-		return dtls.DTLSClientOptions{}, err
+		return dtls.DTLSv4ClientOptions{}, err
 	}
 	// cert pool
 	certPool, err := pki.LoadCertPool(rootBytes)
 	if err != nil {
-		return dtls.DTLSClientOptions{}, err
+		return dtls.DTLSv4ClientOptions{}, err
 	}
 
-	return dtls.NewDTLSClientOptions(
+	return dtls.NewDTLSv4ClientOptions(
 		piondtls.WithCertificates(*certificate),
 		piondtls.WithExtendedMasterSecret(piondtls.RequireExtendedMasterSecret),
 		piondtls.WithRootCAs(certPool),
