@@ -336,7 +336,7 @@ func bindUDPPort(t *testing.T, addr net.Addr) (*net.UDPConn, error) {
 	t.Helper()
 	udpAddr, ok := addr.(*net.UDPAddr)
 	require.True(t, ok)
-	return net.ListenUDP("udp4", &net.UDPAddr{Port: udpAddr.Port})
+	return net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4zero, Port: udpAddr.Port})
 }
 
 // requireUDPSocketClosed checks that no socket holds the port of addr anymore,
@@ -679,11 +679,13 @@ func TestClientV4FailedHandshake(t *testing.T) {
 	case <-time.After(Timeout):
 		t.Fatal("client connection did not end")
 	}
-	// Either Ping or the reader runs the handshake. If the reader fails it
-	// first, Ping finds the connection closed and the reader reports the
-	// handshake error.
+	// Either Ping or the reader runs the handshake; Ping returns the handshake
+	// error or finds the connection closed. Either way the reader reports the
+	// handshake error, after the connection is done, so the check below sees
+	// what the reader reported. This relies on a read after a failed handshake
+	// returning the stored handshake error, not a plain closed error.
 	var hsErr *handshake.Error
-	require.True(t, errors.As(err, &hsErr) || clientErrors.as(&hsErr),
-		"neither Ping nor the reader reported the handshake error: %v", err)
+	require.Eventually(t, func() bool { return clientErrors.as(&hsErr) }, Timeout, 10*time.Millisecond,
+		"the reader did not report the handshake error (Ping: %v)", err)
 	require.False(t, clientErrors.contains("DTLS record larger than the read buffer"))
 }
