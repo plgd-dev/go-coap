@@ -108,7 +108,10 @@ type Server struct {
 	// initWaitWarning is how long NewConn waits for the OnNewConn of a
 	// connection that another goroutine is initializing before it reports
 	// the wait (see waitForInit); tests replace it.
-	initWaitWarning        time.Duration
+	initWaitWarning time.Duration
+	// beforeRead, if set, is called by the read loop right before it reads
+	// the listener; tests set it to see the read loop wait in the read.
+	beforeRead             func()
 	messageIDs             *endpointMessageIDs
 	nextMIDOverflowWarning time.Time
 	// nextClosingLimitWarning rate-limits ErrClosingConnectionsLimit reports.
@@ -454,6 +457,9 @@ type incomingDatagram struct {
 func (s *Server) readIncomingDatagram(l *coapNet.UDPConn, buf []byte) (incomingDatagram, error) {
 	var raddr *net.UDPAddr
 	var cm *coapNet.ControlMessage
+	if s.beforeRead != nil {
+		s.beforeRead()
+	}
 	n, err := l.ReadWithOptions(buf, coapNet.WithContext(s.ctx), coapNet.WithGetControlMessage(&cm), coapNet.WithGetRemoteAddr(&raddr))
 	if err != nil {
 		return incomingDatagram{}, err

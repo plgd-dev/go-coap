@@ -2,10 +2,7 @@ package server
 
 import (
 	"context"
-	"fmt"
 	"net"
-	"runtime"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -19,21 +16,34 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// readBlocked reports whether the read loop of s waits in the socket read, as
-// its goroutine's stack shows. The context check that precedes the read cannot
-// see a cancellation that comes later, so only a closed listener wakes it.
-func readBlocked(s *Server) bool {
-	buf := make([]byte, 1<<20)
-	buf = buf[:runtime.Stack(buf, true)]
-	frame := fmt.Sprintf("(*Server).readIncomingDatagram(%p", s)
-	for _, g := range strings.Split(string(buf), "\n\n") {
-		// pollDesc.wait is on the stack of a blocked socket read on every
-		// platform; waitRead, which calls it, is not used on Windows.
-		if strings.Contains(g, frame) && strings.Contains(g, "internal/poll.(*pollDesc).wait(") {
-			return true
+// signalReads makes s report, on the returned channel, each time its read loop
+// reads the listener. The read waits in the socket for a datagram, and the
+// context check that precedes it cannot see a cancellation that comes later,
+// so from then on only closing the listener ends it.
+func signalReads(s *Server) <-chan struct{} {
+	reads := make(chan struct{}, 16)
+	s.beforeRead = func() {
+		select {
+		case reads <- struct{}{}:
+		default:
 		}
 	}
-	return false
+	return reads
+}
+
+// waitRead waits until the read loop of the server reads the listener once
+// more. Then it gives the read time to pass its context check and wait in the
+// socket: a cancellation before that check would end the read without closing
+// the listener, which could only let the test pass without the fix, never make
+// it fail with the fix.
+func waitRead(t *testing.T, reads <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-reads:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Serve did not read the listener")
+	}
+	time.Sleep(20 * time.Millisecond)
 }
 
 func waitServeAfterCancel(t *testing.T, served <-chan error) {
@@ -56,12 +66,12 @@ func TestServerStopsWhenContextIsCancelled(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	s := New(configOption(func(cfg *Config) { cfg.Ctx = ctx }))
+	reads := signalReads(s)
 	served := make(chan error, 1)
 	go func() { served <- s.Serve(l) }()
 	// Serve has taken the listener, so the cancellation cannot make it return
 	// ErrServerClosed, and its read loop waits in the socket read.
-	<-s.serverStartedChan
-	require.Eventually(t, func() bool { return readBlocked(s) }, 5*time.Second, time.Millisecond)
+	waitRead(t, reads)
 
 	cancel()
 	waitServeAfterCancel(t, served)
@@ -73,7 +83,9 @@ func TestServerStopsWhenContextIsCancelled(t *testing.T) {
 }
 
 // Cancelling the server context closes the connections the server serves, and
-// Serve returns only once their OnClose callbacks have finished.
+// Serve returns only once their OnClose callbacks have finished. The
+// connections were closed on cancellation already before Serve watched the
+// context; the test fails without that only because Serve stays in the read.
 func TestServerClosesConnectionsWhenContextIsCancelled(t *testing.T) {
 	l, err := coapNet.NewListenUDP("udp4", "127.0.0.1:0")
 	require.NoError(t, err)
@@ -96,13 +108,14 @@ func TestServerClosesConnectionsWhenContextIsCancelled(t *testing.T) {
 			close(created)
 		}
 	}))
+	reads := signalReads(s)
 	served := make(chan error, 1)
 	go func() { served <- s.Serve(l) }()
-	<-s.serverStartedChan
+	waitRead(t, reads)
 
 	peer, err := net.Dial("udp4", l.LocalAddr().String())
 	require.NoError(t, err)
-	defer peer.Close()
+	defer func() { _ = peer.Close() }()
 	// A request, unlike a ping, makes the server create a connection.
 	get := pool.NewMessage(context.Background())
 	get.SetType(message.NonConfirmable)
@@ -117,7 +130,8 @@ func TestServerClosesConnectionsWhenContextIsCancelled(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("the server did not create a connection")
 	}
-	require.Eventually(t, func() bool { return readBlocked(s) }, 5*time.Second, time.Millisecond)
+	// The read loop has handled the request and waits in the next read.
+	waitRead(t, reads)
 
 	cancel()
 	select {
