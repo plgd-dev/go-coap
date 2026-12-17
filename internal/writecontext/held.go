@@ -1,0 +1,74 @@
+package writecontext
+
+import (
+	"context"
+	"sync"
+)
+
+type heldCancelKey struct{}
+
+// heldCancel is a cancellation that waits for the writes that hold it.
+type heldCancel struct {
+	mu        sync.Mutex
+	holds     int
+	requested bool
+	cancel    context.CancelFunc
+}
+
+func (h *heldCancel) request() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.requested = true
+	if h.holds == 0 {
+		h.cancel()
+	}
+}
+
+func (h *heldCancel) release() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.holds--
+	if h.holds == 0 && h.requested {
+		h.cancel()
+	}
+}
+
+// WithHeldCancel returns a copy of parent that ends with parent or once
+// cancel is called, but not while a write of a message with the context, or
+// one derived from it, holds it (see HoldCancel): cancel then takes effect
+// when the last such write ends. The end of an exchange can so stop the
+// exchange without interrupting a write that has already sent its message,
+// e.g. a DTLS 1.3 write of pion/dtls/v4, which returns only after its
+// handshake state machine has handled a record already on the wire; the
+// interrupted write would fail, and close a DTLS server connection.
+//
+// A held write that hangs is so not ended by cancel, only by parent, the
+// connection closing or a write timeout. This is intended: a write that is
+// slow to return is better than closing a healthy connection.
+func WithHeldCancel(parent context.Context) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(parent)
+	h := &heldCancel{cancel: cancel}
+	return context.WithValue(ctx, heldCancelKey{}, h), h.request
+}
+
+// HoldCancel holds the cancel function of the nearest WithHeldCancel of ctx,
+// if any, until the returned function is called; call it once the write that
+// holds it has ended. A cancel already in effect is not undone: the write
+// then sees the ended context and is not sent.
+func HoldCancel(ctx context.Context) func() {
+	if ctx == nil {
+		return func() {
+			// Nothing is held.
+		}
+	}
+	h, ok := ctx.Value(heldCancelKey{}).(*heldCancel)
+	if !ok {
+		return func() {
+			// Nothing is held.
+		}
+	}
+	h.mu.Lock()
+	h.holds++
+	h.mu.Unlock()
+	return sync.OnceFunc(h.release)
+}

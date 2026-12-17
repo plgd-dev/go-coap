@@ -1683,11 +1683,20 @@ func (cc *Conn) rememberAsyncQNotification(req *pool.Message, midCleanup func())
 // write of a confirmable message that is left to retransmission (see
 // leaveToRetransmission) counts as sent.
 func (cc *Conn) writeFirstTransmission(req *pool.Message) error {
-	err := cc.session.WriteMessage(req)
+	err := cc.writeSessionMessage(req)
 	if err == nil || req.Type() == message.Confirmable && cc.leaveToRetransmission(req, err) {
 		return nil
 	}
 	return fmt.Errorf(errFmtWriteRequest, err)
+}
+
+// writeSessionMessage writes a transmission of msg, a message of an exchange.
+// While it writes, a cancel bound to the end of that exchange (see
+// writecontext.WithHeldCancel) does not interrupt the write, which may have
+// already sent msg.
+func (cc *Conn) writeSessionMessage(msg *pool.Message) error {
+	defer writecontext.HoldCancel(msg.Context())()
+	return cc.session.WriteMessage(msg)
 }
 
 // joinCleanup returns a function that calls first, if any, and then second.
@@ -1765,7 +1774,7 @@ func (cc *Conn) writeMessage(req *pool.Message) error {
 		return &client.RequestNotSentError{Err: err}
 	}
 	defer closeFn()
-	if err := cc.session.WriteMessage(wireReq); err != nil && !cc.leaveToRetransmission(wireReq, err) {
+	if err := cc.writeSessionMessage(wireReq); err != nil && !cc.leaveToRetransmission(wireReq, err) {
 		return fmt.Errorf(errFmtWriteRequest, err)
 	}
 	firstWriteEnded()
@@ -3160,7 +3169,10 @@ func (cc *Conn) writeBlock2Continuation(response *pool.Message, afterWrite func(
 	// 1.3 write of pion/dtls/v4 returns only after its handshake state machine
 	// has handled the record that is already on the wire. Canceling the
 	// context then would fail a write that has sent the request, and that
-	// failure closes the connection.
+	// failure closes the connection. So a first write that hangs is no
+	// longer ended by the end of its exchange, only by the caller's context,
+	// the connection closing or a write timeout. This is intended: a write
+	// that is slow to return is better than closing a healthy connection.
 	pendingCleanups := atomic.NewInt32(2)
 	releaseContinuation := func() {
 		if pendingCleanups.Add(-1) == 0 {
@@ -4208,7 +4220,7 @@ func (cc *Conn) retransmitMidHandler(clock expirationClock, key int32, maxRetran
 		return
 	}
 	defer cc.ReleaseMessage(msg)
-	err = cc.session.WriteMessage(msg)
+	err = cc.writeSessionMessage(msg)
 	sentAt := clock.current()
 	if err == nil {
 		value.MarkRetransmitted(sentAt)

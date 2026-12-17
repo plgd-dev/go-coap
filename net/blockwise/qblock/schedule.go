@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/plgd-dev/go-coap/v3/internal/writecontext"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
 	"github.com/plgd-dev/go-coap/v3/net/blockwise/internal/blocks"
@@ -333,12 +334,14 @@ func (s *q2SetJob[C]) sendAsync(ctx context.Context, transport AsyncSender) erro
 	}
 	defer s.b.cc.ReleaseMessage(response)
 	// Keep the job's context values (e.g. the OSCORE exchange of the request
-	// being answered); only add cancellation when the transfer is retired.
+	// being answered); only add cancellation when the transfer is retired,
+	// which does not interrupt a write of the payload already in progress
+	// (see writecontext.WithHeldCancel).
 	sendParent := response.Context()
 	if sendParent == nil {
 		sendParent = ctx
 	}
-	sendCtx, cancelSend := context.WithCancel(sendParent)
+	sendCtx, cancelSend := writecontext.WithHeldCancel(sendParent)
 	if !s.b.bindQ2PendingSend(s.key, s.generation, cancelSend) {
 		release(nil)
 		return nil
