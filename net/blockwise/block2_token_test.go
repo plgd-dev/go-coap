@@ -133,6 +133,7 @@ func TestTokenlessBlock2DoesNotResumeAnotherResource(t *testing.T) {
 	// The request for /a ends after block 0 of its response.
 	get("/a", func() { receive(0, true, a) })
 	require.Empty(t, delivered)
+	require.Zero(t, bw.receivingMessagesCache.Length(), "Do must drop the partial Block2 response")
 	get("/b", func() {
 		receive(0, true, b[:16])
 		receive(1, false, b[16:])

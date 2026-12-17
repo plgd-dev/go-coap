@@ -156,13 +156,16 @@ func TestQBlockResponseOfClosedExchangeIsAnError(t *testing.T) {
 
 // poisonedReleaseTransport gives every message it releases a canceled
 // context, as if the pool had already handed it to another request. It keeps
-// released messages out of the pool, so no other user can race on them.
+// released messages out of the pool, so no other user can race on them, and
+// records the tokens of the messages it released.
 type poisonedReleaseTransport struct {
 	*qTestTransport
 	poisoned context.Context
+	released []string
 }
 
 func (c *poisonedReleaseTransport) ReleaseMessage(m *pool.Message) {
+	c.released = append(c.released, string(m.Token()))
 	m.SetContext(c.poisoned)
 }
 
@@ -206,6 +209,7 @@ func TestQBlock2ContinuationKeepsRequestContextAfterRelease(t *testing.T) {
 	require.Equal(t, int64(0), num)
 	require.True(t, more)
 	require.Empty(t, cc.jobs, "the rest is scheduled only after the response is written")
+	require.Contains(t, cc.released, "context", "the request clone must be released before the response is written")
 
 	runPostWrite()
 	require.Len(t, cc.jobs, 1)
