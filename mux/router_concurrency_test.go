@@ -28,12 +28,11 @@ func (w *failingResponseWriter) Conn() mux.Conn             { return nil }
 func (w *failingResponseWriter) SetMessage(m *pool.Message) { w.msg = m }
 func (w *failingResponseWriter) Message() *pool.Message     { return w.msg }
 
-func newRouterRequest(t *testing.T, path string) *mux.Message {
-	t.Helper()
+func newRouterRequest(path string) *mux.Message {
 	msg := pool.NewMessage(context.Background())
 	msg.SetCode(codes.GET)
 	msg.SetType(message.NonConfirmable)
-	require.NoError(t, msg.SetPath(path))
+	msg.AddOptionString(message.URIPath, path)
 	return &mux.Message{Message: msg, RouteParams: new(mux.RouteParams)}
 }
 
@@ -62,9 +61,9 @@ func TestRouterConfigurationWhileServing(t *testing.T) {
 	go func() {
 		defer wg.Done()
 		for range n {
-			r.ServeCOAP(nil, newRouterRequest(t, "/a"))
+			r.ServeCOAP(nil, newRouterRequest("a"))
 			w := &failingResponseWriter{msg: pool.NewMessage(context.Background())}
-			r.ServeCOAP(w, newRouterRequest(t, "/missing"))
+			r.ServeCOAP(w, newRouterRequest("missing"))
 		}
 	}()
 	wg.Wait()
@@ -76,13 +75,13 @@ func TestRouterUseAppliesToLaterRequests(t *testing.T) {
 	r := mux.NewRouter()
 	var calls []string
 	r.HandleFunc("/a", func(mux.ResponseWriter, *mux.Message) { calls = append(calls, "handler") })
-	r.ServeCOAP(nil, newRouterRequest(t, "/a"))
+	r.ServeCOAP(nil, newRouterRequest("a"))
 	r.Use(func(next mux.Handler) mux.Handler {
 		return mux.HandlerFunc(func(w mux.ResponseWriter, req *mux.Message) {
 			calls = append(calls, "middleware")
 			next.ServeCOAP(w, req)
 		})
 	})
-	r.ServeCOAP(nil, newRouterRequest(t, "/a"))
+	r.ServeCOAP(nil, newRouterRequest("a"))
 	require.Equal(t, []string{"handler", "middleware", "handler"}, calls)
 }
