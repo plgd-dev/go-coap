@@ -3,6 +3,7 @@ package tcp_test
 import (
 	"context"
 	"net"
+	"sync"
 	"testing"
 	"time"
 
@@ -10,8 +11,21 @@ import (
 	"github.com/plgd-dev/go-coap/v3/options"
 	"github.com/plgd-dev/go-coap/v3/tcp"
 	"github.com/plgd-dev/go-coap/v3/tcp/client"
+	tcpServer "github.com/plgd-dev/go-coap/v3/tcp/server"
 	"github.com/stretchr/testify/require"
 )
+
+// acceptSignalListener reports when Serve first waits in AcceptWithContext.
+type acceptSignalListener struct {
+	tcpServer.Listener
+	once     sync.Once
+	accepted chan struct{}
+}
+
+func (l *acceptSignalListener) AcceptWithContext(ctx context.Context) (net.Conn, error) {
+	l.once.Do(func() { close(l.accepted) })
+	return l.Listener.AcceptWithContext(ctx)
+}
 
 func waitServe(t *testing.T, served <-chan error) {
 	t.Helper()
@@ -34,9 +48,11 @@ func TestServerStopsWhenContextIsCancelled(t *testing.T) {
 	defer cancel()
 	s := tcp.NewServer(options.WithContext(ctx))
 	served := make(chan error, 1)
-	go func() { served <- s.Serve(l) }()
-	// Let Serve block in Accept before the cancellation.
-	time.Sleep(50 * time.Millisecond)
+	sl := &acceptSignalListener{Listener: l, accepted: make(chan struct{})}
+	go func() { served <- s.Serve(sl) }()
+	// Serve has taken the listener and waits in Accept: from now on only the
+	// cancellation can wake it.
+	<-sl.accepted
 
 	cancel()
 	waitServe(t, served)
@@ -48,16 +64,23 @@ func TestServerStopsWhenContextIsCancelled(t *testing.T) {
 }
 
 // Cancelling the server context closes the connections the server serves, and
-// Serve returns.
+// Serve returns only once their OnClose callbacks have finished.
 func TestServerClosesConnectionsWhenContextIsCancelled(t *testing.T) {
 	l, err := coapNet.NewTCPListener("tcp4", "127.0.0.1:0")
 	require.NoError(t, err)
 	defer func() { _ = l.Close() }()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	serverConnClosed := make(chan struct{})
+	onCloseStarted := make(chan struct{})
+	releaseOnClose := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseOnClose) }) }
+	defer release()
 	s := tcp.NewServer(options.WithContext(ctx), options.WithOnNewConn(func(cc *client.Conn) {
-		cc.AddOnClose(func() { close(serverConnClosed) })
+		cc.AddOnClose(func() {
+			close(onCloseStarted)
+			<-releaseOnClose
+		})
 	}))
 	served := make(chan error, 1)
 	go func() { served <- s.Serve(l) }()
@@ -70,12 +93,20 @@ func TestServerClosesConnectionsWhenContextIsCancelled(t *testing.T) {
 	require.NoError(t, cc.Ping(pingCtx))
 
 	cancel()
-	waitServe(t, served)
 	select {
-	case <-serverConnClosed:
+	case <-onCloseStarted:
 	case <-time.After(5 * time.Second):
 		t.Fatal("the server connection was not closed")
 	}
+	// Serve returns once the connections it accepted have finished, which
+	// includes their OnClose callbacks.
+	select {
+	case err := <-served:
+		t.Fatalf("Serve returned (%v) before the OnClose callback finished", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	release()
+	waitServe(t, served)
 	select {
 	case <-cc.Done():
 	case <-time.After(5 * time.Second):
