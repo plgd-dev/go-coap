@@ -3154,17 +3154,29 @@ func (cc *Conn) writeBlock2Continuation(response *pool.Message, afterWrite func(
 	continuationContext, cancel := context.WithCancel(requestContext)
 	stopConnectionCancellation := context.AfterFunc(cc.Context(), cancel)
 	continuation.SetContext(continuationContext)
-	var cleanupOnce sync.Once
-	cleanupContinuation := func() {
-		cleanupOnce.Do(func() {
+	// The context of the continuation is released only once both its
+	// exchange and the write of its first transmission have ended. The
+	// response can end the exchange before that write returns, e.g. a DTLS
+	// 1.3 write of pion/dtls/v4 returns only after its handshake state machine
+	// has handled the record that is already on the wire. Canceling the
+	// context then would fail a write that has sent the request, and that
+	// failure closes the connection.
+	pendingCleanups := atomic.NewInt32(2)
+	releaseContinuation := func() {
+		if pendingCleanups.Add(-1) == 0 {
 			cancel()
 			stopConnectionCancellation()
-		})
+		}
+	}
+	var cleanupOnce sync.Once
+	cleanupContinuation := func() {
+		cleanupOnce.Do(releaseContinuation)
 	}
 	// The goroutine owns only the cloned continuation and afterWrite's
 	// callback state; req and response are not accessed after this point.
 	go func() {
 		defer cc.ReleaseMessage(continuation)
+		defer releaseContinuation()
 		if err := cc.writeMessageAsyncWithCleanup(continuation, cleanupContinuation); err != nil {
 			if writecontext.ExchangeEnded(requestContext, err) {
 				// The application gave up on this transfer, which RFC 7252
