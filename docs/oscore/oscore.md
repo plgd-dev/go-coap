@@ -132,6 +132,11 @@ with a newly constructed Context that has the same sender security context
 fails with `ErrInvalidContext` ("duplicate sender key and common IV") by
 design. Re-adding the exact same Context instance is allowed; restarting it
 with reset sender sequence state is not.
+Contexts added with `AddSessionContext`, for keys from a key exchange such as
+EDHOC, are the exception: their state is volatile, they expire after
+`SessionContextLifetime`, at most `SessionContextLimit` are held, and their
+fingerprints are kept only for the last `SessionContextLimit` removed ones, so
+their keys must never be added again.
 
 `Processor.UnprotectResponse(response, context, exchange)` accepts only the
 same Context instance that created the supplied Exchange. An Exchange remains
@@ -166,7 +171,9 @@ request is decrypted and applies only the RFC 8613 error handling when
 decryption fails. The hook owner is responsible for expiring or removing such
 contexts with `RemoveContext` if they are no longer useful.
 
-The Processor provides the hook point, not an RFC 9668 EDHOC implementation.
+The Processor provides the hook point, not an RFC 9668 EDHOC implementation;
+`net/edhoc/coap` provides one in `Responder.IncomingRequestHook`, together with
+the `/.well-known/edhoc` handler and the Initiator.
 For a combined request, the hook implementer must perform the RFC 9668
 Section 3.3.1 processing, in particular:
 

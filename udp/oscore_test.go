@@ -1129,6 +1129,21 @@ func TestOSCOREUDPRejectsMalformedTransportMessages(t *testing.T) {
 			options: message.Options{{ID: message.OSCORE, Value: bytes.Repeat([]byte{0xff}, 256)}},
 			wantErr: oscore.ErrInvalidOSCOREMessage,
 		},
+		{
+			name:    "truncated OSCORE option, unassigned request code",
+			code:    8,
+			options: message.Options{{ID: message.OSCORE, Value: []byte{0x09}}},
+			wantErr: oscore.ErrInvalidOSCOREMessage,
+		},
+		{
+			name: "duplicate OSCORE options, unassigned request code",
+			code: 8,
+			options: message.Options{
+				{ID: message.OSCORE, Value: validOSCOREOption},
+				{ID: message.OSCORE, Value: validOSCOREOption},
+			},
+			wantErr: oscore.ErrInvalidOSCOREMessage,
+		},
 	}
 	for i, test := range malformedMessages {
 		t.Run(test.name, func(t *testing.T) {
