@@ -39,7 +39,12 @@ func TestOSCOREUDPMessagesKeepSequence(t *testing.T) {
 	go func() { serverDone <- server.Serve(listener) }()
 	t.Cleanup(func() {
 		server.Stop()
-		require.NoError(t, <-serverDone)
+		select {
+		case errS := <-serverDone:
+			require.NoError(t, errS)
+		case <-time.After(5 * time.Second):
+			require.Fail(t, "server did not stop")
+		}
 	})
 
 	cc, err := udp.Dial(listener.LocalAddr().String(), options.WithOSCORE(newUDPOSCOREProcessor(t, "client", "server", false)))
@@ -56,5 +61,10 @@ func TestOSCOREUDPMessagesKeepSequence(t *testing.T) {
 	defer cc.ReleaseMessage(resp)
 	require.Equal(t, codes.Content, resp.Code())
 	require.Positive(t, resp.Sequence(), "the response keeps its sequence number")
-	require.Positive(t, <-requestSequence, "the request keeps its sequence number")
+	select {
+	case seq := <-requestSequence:
+		require.Positive(t, seq, "the request keeps its sequence number")
+	case <-time.After(5 * time.Second):
+		require.Fail(t, "the handler did not run")
+	}
 }
