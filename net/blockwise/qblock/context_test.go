@@ -209,7 +209,13 @@ func TestQBlock2ContinuationKeepsRequestContextAfterRelease(t *testing.T) {
 	require.Equal(t, int64(0), num)
 	require.True(t, more)
 	require.Empty(t, cc.jobs, "the rest is scheduled only after the response is written")
-	require.Contains(t, cc.released, "context", "the request clone must be released before the response is written")
+	released := 0
+	for _, token := range cc.released {
+		if token == "context" {
+			released++
+		}
+	}
+	require.GreaterOrEqual(t, released, 2, "both request clones must be released before the response is written")
 
 	runPostWrite()
 	require.Len(t, cc.jobs, 1)
