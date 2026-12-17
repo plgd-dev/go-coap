@@ -1,5 +1,7 @@
 package mux
 
+import "slices"
+
 // MiddlewareFunc is a function which receives an Handler and returns another Handler.
 // Typically, the returned handler is a closure which does something with the ResponseWriter and Message passed
 // to it, and then calls the handler passed as parameter to the MiddlewareFunc.
@@ -11,6 +13,12 @@ func (mw MiddlewareFunc) Middleware(handler Handler) Handler {
 }
 
 // Use appends a MiddlewareFunc to the chain. Middleware can be used to intercept or otherwise modify requests and/or responses, and are executed in the order that they are applied to the Router.
+// Use is safe to call while the router serves requests; a request already
+// being dispatched keeps the chain it started with.
 func (r *Router) Use(mwf ...MiddlewareFunc) {
-	r.middlewares = append(r.middlewares, mwf...)
+	r.m.Lock()
+	defer r.m.Unlock()
+	// Never append into spare capacity: a request being dispatched may hold
+	// the previous slice.
+	r.middlewares = append(slices.Clip(r.middlewares), mwf...)
 }

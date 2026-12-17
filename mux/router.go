@@ -45,10 +45,9 @@ func (f HandlerFunc) ServeCOAP(w ResponseWriter, r *Message) {
 // patterns "/a" and "/a/b".
 // Router is also safe for concurrent access from multiple goroutines.
 type Router struct {
-	middlewares []MiddlewareFunc
-	errors      ErrorFunc
-
 	m              *sync.RWMutex
+	middlewares    []MiddlewareFunc // guarded by m
+	errors         ErrorFunc        // guarded by m
 	defaultHandler Handler          // guarded by m
 	z              map[string]Route // guarded by m
 }
@@ -83,7 +82,10 @@ func NewRouter() *Router {
 			return
 		}
 		if err := w.SetResponse(codes.NotFound, message.TextPlain, nil); err != nil {
-			router.errors(fmt.Errorf("router handler: cannot set response: %w", err))
+			router.m.RLock()
+			errorHandler := router.errors
+			router.m.RUnlock()
+			errorHandler(fmt.Errorf("router handler: cannot set response: %w", err))
 		}
 	})
 	return router
@@ -222,6 +224,7 @@ func (r *Router) ServeCOAP(w ResponseWriter, req *Message) {
 	path, err := req.Options().Path()
 	r.m.RLock()
 	defaultHandler := r.defaultHandler
+	middlewares := r.middlewares
 	r.m.RUnlock()
 	h := defaultHandler
 	if err == nil || errors.Is(err, message.ErrOptionNotFound) {
@@ -233,8 +236,8 @@ func (r *Router) ServeCOAP(w ResponseWriter, req *Message) {
 		return
 	}
 
-	for i := len(r.middlewares) - 1; i >= 0; i-- {
-		h = r.middlewares[i].Middleware(h)
+	for i := len(middlewares) - 1; i >= 0; i-- {
+		h = middlewares[i].Middleware(h)
 	}
 	h.ServeCOAP(w, req)
 }
