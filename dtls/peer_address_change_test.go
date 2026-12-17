@@ -351,7 +351,10 @@ func TestDTLSPeerAddressChangeKeepsQBlockObservation(t *testing.T) {
 				w.Message().SetObserve(2)
 				registered <- registration{token: append(message.Token(nil), r.Token()...), sc: w.Conn()}
 			case obs == 1:
-				deregistered <- struct{}{}
+				select {
+				case deregistered <- struct{}{}:
+				default: // a repeated deregistration must not block the handler
+				}
 			}
 		},
 	})
