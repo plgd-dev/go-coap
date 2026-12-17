@@ -98,9 +98,10 @@ func TestRouterUseAppliesToLaterRequests(t *testing.T) {
 	require.Equal(t, []string{handlerCall, middlewareCall, handlerCall}, calls)
 }
 
-// Handlers, middleware and the error handler may configure the router while
-// a request is dispatched: no lock is held while they run, and a middleware
-// added during a request applies from the next request on.
+// Handlers and middleware may configure the router while a request is
+// dispatched: no lock is held while they run, and a middleware added during a
+// request applies from the next request on. The error handler case is covered
+// by TestRouterErrorHandlerMayReconfigure.
 func TestRouterReconfigureDuringDispatch(t *testing.T) {
 	r := mux.NewRouter()
 	var calls []string
@@ -145,7 +146,7 @@ func TestRouterReconfigureDuringDispatch(t *testing.T) {
 	select {
 	case <-done:
 	case <-time.After(5 * time.Second):
-		require.FailNow(t, "reconfiguring the router from a handler deadlocked")
+		require.FailNow(t, "reconfiguring the router from a handler or middleware deadlocked")
 	}
 	require.Equal(t, []string{handlerCall, middlewareCall, handlerCall}, calls)
 }
@@ -179,7 +180,10 @@ func TestRouterErrorHandlerMayReconfigure(t *testing.T) {
 
 // A request takes its route and its middleware chain from the same
 // configuration: once a route added after a middleware serves a request, that
-// middleware runs for it too. Run with -race.
+// middleware runs for it too. The test counts requests served without the
+// middleware, so it does not need the race detector; it catches a split
+// snapshot only when the configuration changes between two lock acquisitions,
+// so it fails often but not on every run without the fix.
 func TestRouterRouteAndMiddlewareFromOneSnapshot(t *testing.T) {
 	const authVar = "auth"
 	for range 2000 {
@@ -206,7 +210,11 @@ func TestRouterRouteAndMiddlewareFromOneSnapshot(t *testing.T) {
 				}
 			})
 		}()
+		deadline := time.Now().Add(5 * time.Second)
 		for served.Load() == 0 {
+			if time.Now().After(deadline) {
+				require.FailNow(t, "the route added during dispatch never served a request")
+			}
 			// Until /admin exists the default handler answers, and its
 			// response is refused.
 			w := &failingResponseWriter{msg: pool.NewMessage(context.Background())}
