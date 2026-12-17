@@ -120,6 +120,15 @@ func FilterPath(unfiltered string) string {
 func (r *Router) Match(path string, routeParams *RouteParams) (matchedRoute *Route, matchedPattern string) {
 	path = FilterPath(path)
 	r.m.RLock()
+	matchedRoute, matchedPattern = r.matchLocked(path)
+	r.m.RUnlock()
+	setRouteParams(path, matchedRoute, matchedPattern, routeParams)
+	return matchedRoute, matchedPattern
+}
+
+// matchLocked returns the route whose pattern matches the filtered path most
+// closely. The caller holds r.m.
+func (r *Router) matchLocked(path string) (matchedRoute *Route, matchedPattern string) {
 	n := 0
 	for pattern, route := range r.z {
 		if !pathMatch(route, path) {
@@ -132,20 +141,21 @@ func (r *Router) Match(path string, routeParams *RouteParams) (matchedRoute *Rou
 			matchedPattern = pattern
 		}
 	}
-	r.m.RUnlock()
+	return matchedRoute, matchedPattern
+}
 
+// setRouteParams fills routeParams for a matched route; it does nothing when
+// no route matched.
+func setRouteParams(path string, matchedRoute *Route, matchedPattern string, routeParams *RouteParams) {
 	if matchedRoute == nil {
-		return matchedRoute, matchedPattern
+		return
 	}
-
 	routeParams.Path = path
 	if routeParams.Vars == nil {
 		routeParams.Vars = make(map[string]string)
 	}
 	routeParams.PathTemplate = matchedPattern
 	matchedRoute.regexMatcher.extractRouteParams(path, routeParams)
-
-	return matchedRoute, matchedPattern
 }
 
 // Handle adds a handler to the Router for pattern.
@@ -225,15 +235,23 @@ func (r *Router) GetRoutes() map[string]Route {
 // is used. Middleware is applied to the selected handler.
 func (r *Router) ServeCOAP(w ResponseWriter, req *Message) {
 	path, err := req.Options().Path()
+	validPath := err == nil || errors.Is(err, message.ErrOptionNotFound)
+	path = FilterPath(path)
+	// The route, the default handler and the middleware chain come from one
+	// snapshot, so a request never pairs a route with a chain from another
+	// configuration (e.g. a new route without the middleware added before it).
+	var matchedRoute *Route
+	var matchedPattern string
 	r.m.RLock()
-	defaultHandler := r.defaultHandler
+	h := r.defaultHandler
 	middlewares := r.middlewares
+	if validPath {
+		matchedRoute, matchedPattern = r.matchLocked(path)
+	}
 	r.m.RUnlock()
-	h := defaultHandler
-	if err == nil || errors.Is(err, message.ErrOptionNotFound) {
-		if matchedMuxEntry, _ := r.Match(path, req.RouteParams); matchedMuxEntry != nil {
-			h = matchedMuxEntry.h
-		}
+	if matchedRoute != nil {
+		setRouteParams(path, matchedRoute, matchedPattern, req.RouteParams)
+		h = matchedRoute.h
 	}
 	if h == nil {
 		return

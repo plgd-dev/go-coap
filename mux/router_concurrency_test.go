@@ -58,10 +58,13 @@ func TestRouterConfigurationWhileServing(t *testing.T) {
 			r.Use(func(next mux.Handler) mux.Handler { return next })
 		}
 	}()
+	var reported atomic.Int64
+	report := func(error) { reported.Add(1) }
+	r.SetErrorHandler(report)
 	go func() {
 		defer wg.Done()
 		for range n {
-			r.SetErrorHandler(func(error) {})
+			r.SetErrorHandler(report)
 		}
 	}()
 	go func() {
@@ -74,6 +77,9 @@ func TestRouterConfigurationWhileServing(t *testing.T) {
 	}()
 	wg.Wait()
 	require.Equal(t, int64(n), routed.Load())
+	// Every request to a missing path took the error path that reads the
+	// error handler.
+	require.Equal(t, int64(n), reported.Load())
 }
 
 // A middleware added by Use applies to requests dispatched after it.
@@ -115,9 +121,19 @@ func TestRouterReconfigureDuringDispatch(t *testing.T) {
 		r.DefaultHandleFunc(func(mux.ResponseWriter, *mux.Message) {})
 		r.SetErrorHandler(nil)
 	})
-	r.SetErrorHandler(func(error) {
-		r.SetErrorHandler(func(error) {})
+	// A middleware that reconfigures the router both while the chain is
+	// built and while the request passes through it.
+	reconfigure := func() {
 		r.Use(func(next mux.Handler) mux.Handler { return next })
+		r.HandleFunc("/c", func(mux.ResponseWriter, *mux.Message) {})
+		r.SetErrorHandler(func(error) {})
+	}
+	r.Use(func(next mux.Handler) mux.Handler {
+		reconfigure()
+		return mux.HandlerFunc(func(w mux.ResponseWriter, req *mux.Message) {
+			reconfigure()
+			next.ServeCOAP(w, req)
+		})
 	})
 
 	done := make(chan struct{})
@@ -143,6 +159,7 @@ func TestRouterErrorHandlerMayReconfigure(t *testing.T) {
 		reported.Add(1)
 		r.SetErrorHandler(nil)
 		r.Use(func(next mux.Handler) mux.Handler { return next })
+		r.HandleFunc("/b", func(mux.ResponseWriter, *mux.Message) {})
 	})
 	done := make(chan struct{})
 	go func() {
@@ -158,4 +175,44 @@ func TestRouterErrorHandlerMayReconfigure(t *testing.T) {
 		require.FailNow(t, "reconfiguring the router from the error handler deadlocked")
 	}
 	require.Equal(t, int64(1), reported.Load())
+}
+
+// A request takes its route and its middleware chain from the same
+// configuration: once a route added after a middleware serves a request, that
+// middleware runs for it too. Run with -race.
+func TestRouterRouteAndMiddlewareFromOneSnapshot(t *testing.T) {
+	const authVar = "auth"
+	for range 2000 {
+		r := mux.NewRouter()
+		r.SetErrorHandler(nil)
+		var served, unauthenticated atomic.Int64
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			r.Use(func(next mux.Handler) mux.Handler {
+				return mux.HandlerFunc(func(w mux.ResponseWriter, req *mux.Message) {
+					if req.RouteParams.Vars == nil {
+						req.RouteParams.Vars = make(map[string]string)
+					}
+					req.RouteParams.Vars[authVar] = "ok"
+					next.ServeCOAP(w, req)
+				})
+			})
+			r.HandleFunc("/admin", func(_ mux.ResponseWriter, req *mux.Message) {
+				served.Add(1)
+				if req.RouteParams.Vars[authVar] != "ok" {
+					unauthenticated.Add(1)
+				}
+			})
+		}()
+		for served.Load() == 0 {
+			// Until /admin exists the default handler answers, and its
+			// response is refused.
+			w := &failingResponseWriter{msg: pool.NewMessage(context.Background())}
+			r.ServeCOAP(w, newRouterRequest("admin"))
+		}
+		wg.Wait()
+		require.Zero(t, unauthenticated.Load(), "a route was served without the middleware added before it")
+	}
 }
