@@ -49,6 +49,11 @@ var DefaultConfig = func() udpClient.Config {
 // device by CN "uuid:<device-id>", working. Without a ServerName, no SNI is
 // sent. An explicit ServerName is verified unless InsecureSkipVerify is set
 // or, with DTLSClientOptions, WithoutHostnameVerification is used.
+// A resumed session runs VerifyConnection but not VerifyPeerCertificate, and
+// the client session cache is keyed by the remote address and the
+// ServerName: with a SessionStore, check the identity in VerifyConnection,
+// and give targets that share an address but not an identity their own
+// ServerName or SessionStore.
 // For a target with an empty host, the server name defaults to "localhost".
 // With DTLSClientOptions, register the callback with
 // DTLSClientOptions.WithVerifyPeerCertificate or
