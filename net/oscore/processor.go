@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"time"
 
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
@@ -204,7 +205,8 @@ type OutgoingContextSelector func(request message.Message, contexts []*Context) 
 // A context the hook adds stays in the Processor when the later OSCORE
 // processing fails, as RFC 9668 Section 3.3.1 keeps the context established
 // before the request is decrypted; the hook owner expires or removes such
-// contexts with RemoveContext when appropriate. The Processor cannot tell that
+// contexts with RemoveContext when appropriate, or adds them with
+// AddSessionContext, which bounds and expires them. The Processor cannot tell that
 // a new session replaces one of the same peer's, so a context from a peer's
 // earlier session also stays, with its keys still accepted, until the hook
 // owner removes it once a request under the new context has been verified:
@@ -257,6 +259,25 @@ type ProcessorConfig struct {
 	// incoming OSCORE-protected requests. With a hook, PlaintextDisabled
 	// does not require pre-established contexts.
 	IncomingRequestHook IncomingRequestHook
+	// PlaintextAllowlist optionally selects requests that are exchanged
+	// without OSCORE whatever the plaintext policy, such as EDHOC messages
+	// sent to /.well-known/edhoc (see IsWellKnownEDHOC). An incoming request
+	// without the OSCORE option that it accepts is returned unchanged under
+	// PlaintextDisabled, unless it carries the EDHOC option and an
+	// IncomingRequestHook is set. An outgoing request that it accepts is
+	// not protected: ProtectRequestWithContext returns it with a nil Context.
+	// It must not modify the message and must be safe for concurrent use.
+	PlaintextAllowlist func(request message.Message) bool
+	// SessionContextLimit bounds the number of contexts added with
+	// AddSessionContext, across all peers: at the limit, a new session
+	// context replaces the oldest one, so peers that keep completing key
+	// exchanges push out the sessions of others. Zero disables
+	// AddSessionContext.
+	SessionContextLimit int
+	// SessionContextLifetime is how long a context added with
+	// AddSessionContext is selected after it is added. It is required when
+	// SessionContextLimit is set.
+	SessionContextLifetime time.Duration
 }
 
 type contextKey struct {
@@ -278,6 +299,16 @@ type Processor struct {
 	outgoingSelector OutgoingContextSelector
 	plaintextPolicy  PlaintextPolicy
 	incomingHook     IncomingRequestHook
+	plaintextAllowed func(message.Message) bool
+	sessionLimit     int
+	sessionLifetime  time.Duration
+	// sessionExpiry holds the contexts added with AddSessionContext.
+	sessionExpiry map[*Context]time.Time
+	// retiredSessions holds the sender keys of the last removed session
+	// contexts, oldest first in retiredOrder.
+	retiredSessions map[[32]byte]struct{}
+	retiredOrder    [][32]byte
+	now             func() time.Time
 }
 
 // NewProcessor validates the configured contexts and plaintext policy.
@@ -288,6 +319,10 @@ func NewProcessor(cfg ProcessorConfig) (*Processor, error) {
 	default:
 		return nil, fmt.Errorf("%w: invalid plaintext policy %d", ErrInvalidContext, policy)
 	}
+	if cfg.SessionContextLimit < 0 || cfg.SessionContextLifetime < 0 ||
+		(cfg.SessionContextLimit > 0) != (cfg.SessionContextLifetime > 0) {
+		return nil, fmt.Errorf("%w: session contexts need both a positive limit and a positive lifetime", ErrInvalidContext)
+	}
 	processor := &Processor{
 		contexts:            make(map[contextKey]*Context, len(cfg.Contexts)),
 		contextsByRecipient: make(map[string][]*Context, len(cfg.Contexts)),
@@ -295,6 +330,12 @@ func NewProcessor(cfg ProcessorConfig) (*Processor, error) {
 		outgoingSelector:    cfg.OutgoingContextSelector,
 		plaintextPolicy:     policy,
 		incomingHook:        cfg.IncomingRequestHook,
+		plaintextAllowed:    cfg.PlaintextAllowlist,
+		sessionLimit:        cfg.SessionContextLimit,
+		sessionLifetime:     cfg.SessionContextLifetime,
+		sessionExpiry:       make(map[*Context]time.Time),
+		retiredSessions:     make(map[[32]byte]struct{}),
+		now:                 time.Now,
 	}
 	for _, context := range cfg.Contexts {
 		if context == nil {
@@ -313,7 +354,8 @@ func NewProcessor(cfg ProcessorConfig) (*Processor, error) {
 		processor.senderContexts[context.senderContextFingerprint] = context.senderSequence
 		processor.outgoingContexts = append(processor.outgoingContexts, context)
 	}
-	if policy == PlaintextDisabled && len(cfg.Contexts) == 0 && cfg.IncomingRequestHook == nil {
+	if policy == PlaintextDisabled && len(cfg.Contexts) == 0 && cfg.IncomingRequestHook == nil &&
+		cfg.SessionContextLimit == 0 {
 		return nil, fmt.Errorf("%w: required OSCORE has no security contexts", ErrInvalidContext)
 	}
 	return processor, nil
@@ -342,14 +384,22 @@ func (p *Processor) AddContext(context *Context) error {
 	if context == nil {
 		return fmt.Errorf("%w: nil security context", ErrInvalidContext)
 	}
-	key := keyForContext(context)
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	p.removeExpiredLocked(p.now())
+	return p.addLocked(context)
+}
+
+func (p *Processor) addLocked(context *Context) error {
+	key := keyForContext(context)
 	if _, exists := p.contexts[key]; exists {
 		return fmt.Errorf("%w: duplicate recipient ID and ID Context", ErrInvalidContext)
 	}
 	if previous, exists := p.senderContexts[context.senderContextFingerprint]; exists && previous != context.senderSequence {
 		return fmt.Errorf("%w: duplicate sender key and common IV", ErrInvalidContext)
+	}
+	if _, retired := p.retiredSessions[context.senderContextFingerprint]; retired {
+		return fmt.Errorf("%w: sender key of a removed session context", ErrInvalidContext)
 	}
 	p.contexts[key] = context
 	p.contextsByRecipient[key.recipientID] = append(p.contextsByRecipient[key.recipientID], context)
@@ -377,6 +427,8 @@ func (p *Processor) ValidateQBlock2ObserveWindow(required uint64) error {
 // exchanges, may complete; subsequent selection does not include it. Operations
 // holding a pre-removal context snapshot may also complete. Key material is not
 // modified or zeroed while existing Exchanges may still reference the Context.
+// Removing a context added with AddSessionContext also forgets its sender key,
+// as described there.
 func (p *Processor) RemoveContext(recipientID, idContext []byte) error {
 	key := contextKey{
 		recipientID:  string(recipientID),
@@ -385,10 +437,16 @@ func (p *Processor) RemoveContext(recipientID, idContext []byte) error {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	p.removeExpiredLocked(p.now())
 	context, exists := p.contexts[key]
 	if !exists {
 		return ErrNoSecurityContext
 	}
+	p.removeLocked(key, context)
+	return nil
+}
+
+func (p *Processor) removeLocked(key contextKey, context *Context) {
 	delete(p.contexts, key)
 	contexts := p.contextsByRecipient[key.recipientID]
 	for i, candidate := range contexts {
@@ -413,7 +471,9 @@ func (p *Processor) RemoveContext(recipientID, idContext []byte) error {
 			break
 		}
 	}
-	return nil
+	if _, session := p.sessionExpiry[context]; session {
+		p.retireSessionLocked(context)
+	}
 }
 
 func (p *Processor) contextForRequest(options message.Options) (*Context, error) {
@@ -424,16 +484,20 @@ func (p *Processor) contextForRequest(options message.Options) (*Context, error)
 	if !option.SenderIDSet {
 		return nil, fmt.Errorf("%w: request has no KID", ErrInvalidOSCOREMessage)
 	}
+	now := p.now()
 	p.mu.RLock()
 	if option.IDContextSet {
 		context := p.contexts[keyForOption(option)]
+		if context != nil && p.expiredLocked(context, now) {
+			context = nil
+		}
 		p.mu.RUnlock()
 		if context == nil {
 			return nil, ErrNoSecurityContext
 		}
 		return context, nil
 	}
-	contexts := append([]*Context(nil), p.contextsByRecipient[string(option.SenderID)]...)
+	contexts := p.liveLocked(p.contextsByRecipient[string(option.SenderID)], now)
 	p.mu.RUnlock()
 	if len(contexts) == 0 {
 		return nil, ErrNoSecurityContext
@@ -446,7 +510,8 @@ func (p *Processor) contextForRequest(options message.Options) (*Context, error)
 
 // ProtectRequest protects an outgoing request using the sole configured
 // context, or the configured OutgoingContextSelector when multiple contexts
-// are available.
+// are available. A request that the PlaintextAllowlist accepts is returned
+// unchanged with a zero Exchange; see ProtectRequestWithContext.
 func (p *Processor) ProtectRequest(request message.Message) (message.Message, Exchange, error) {
 	protected, _, exchange, err := p.ProtectRequestWithContext(request)
 	return protected, exchange, err
@@ -454,11 +519,17 @@ func (p *Processor) ProtectRequest(request message.Message) (message.Message, Ex
 
 // ProtectRequestWithContext protects an outgoing request and returns the
 // context needed to open its response. Multiple configured contexts require
-// an OutgoingContextSelector.
+// an OutgoingContextSelector. A request that the PlaintextAllowlist accepts is
+// returned unchanged with a nil Context and a zero Exchange, and the caller
+// sends it, and accepts its response, without OSCORE.
 func (p *Processor) ProtectRequestWithContext(request message.Message) (message.Message, *Context, Exchange, error) {
+	if p.plaintextAllowed != nil && !request.Options.HasOption(message.OSCORE) && p.plaintextAllowed(request) {
+		return request, nil, Exchange{}, nil
+	}
+	now := p.now()
 	p.mu.RLock()
 	// Keep a stable selection snapshot after releasing the lock.
-	contexts := append([]*Context(nil), p.outgoingContexts...)
+	contexts := p.liveLocked(p.outgoingContexts, now)
 	selector := p.outgoingSelector
 	p.mu.RUnlock()
 	if len(contexts) == 0 {
@@ -545,8 +616,9 @@ func containsContext(contexts []*Context, selected *Context) bool {
 }
 
 // ProcessIncomingRequest returns plaintext requests unchanged only when the
-// configured policy allows them and, with an IncomingRequestHook and a policy
-// other than PlaintextOnly, they do not carry the EDHOC option. Once an OSCORE
+// configured policy or the PlaintextAllowlist allows them and, with an
+// IncomingRequestHook and a policy other than PlaintextOnly, they do not carry
+// the EDHOC option. Once an OSCORE
 // option is present, all parse, context, replay, and authentication failures
 // are returned without fallback.
 // For protected requests, the returned context and Exchange must be retained
@@ -561,6 +633,9 @@ func (p *Processor) ProcessIncomingRequest(request message.Message) (message.Mes
 		}
 		switch p.plaintextPolicy {
 		case PlaintextDisabled:
+			if p.plaintextAllowed != nil && p.plaintextAllowed(request) {
+				return request, nil, Exchange{}, nil
+			}
 			return message.Message{}, nil, Exchange{}, ErrPlaintextDisabled
 		case PlaintextOnly, PlaintextAllowed:
 			return request, nil, Exchange{}, nil

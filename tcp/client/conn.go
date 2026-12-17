@@ -423,6 +423,9 @@ func (cc *Conn) writeProtectedRequest(req *pool.Message) error {
 	if err != nil {
 		return err
 	}
+	if securityContext == nil {
+		return cc.session.WriteMessage(req)
+	}
 	key := oscore.ExchangeTrackerKey(req.Token())
 	observeValue, observeErr := req.Options().Observe()
 	isObserveRequest := observeErr == nil

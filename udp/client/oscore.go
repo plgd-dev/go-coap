@@ -165,6 +165,14 @@ func (cc *Conn) protectRequestMessage(req *pool.Message) (*pool.Message, func(bo
 	if err != nil {
 		return nil, nil, err
 	}
+	if context == nil {
+		// Send a copy so that transport state, such as the outer blockwise
+		// flag, is never set on the caller's message.
+		wireRequest := cc.AcquireMessage(req.Context())
+		wireRequest.SetMessage(protected)
+		wireRequest.SetControlMessage(req.ControlMessage())
+		return wireRequest, func(bool) { cc.ReleaseMessage(wireRequest) }, nil
+	}
 	if err = cc.validateQBlockObserveContext(req, context); err != nil {
 		return nil, nil, err
 	}
