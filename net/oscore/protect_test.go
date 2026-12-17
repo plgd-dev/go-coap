@@ -93,7 +93,7 @@ func TestUnprotectRequestRejectsAlgorithmAndHKDFMismatchWithoutAdvancingReplay(t
 				mismatchHash = tt.mismatchHash
 			}
 			mismatchServer := newContext(mismatchAlgo, mismatchHash, []byte{1}, []byte{0})
-			if _, _, err := mismatchServer.UnprotectRequest(protected); err == nil {
+			if _, _, err = mismatchServer.UnprotectRequest(protected); err == nil {
 				t.Fatal("request with mismatched algorithm or HKDF hash was accepted")
 			}
 
