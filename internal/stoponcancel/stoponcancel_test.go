@@ -111,5 +111,6 @@ func TestStartReleaseTwice(t *testing.T) {
 	release = stoponcancel.Start(ctx, func() { called.Store(true) })
 	release()
 	release()
+	cancel()
 	require.False(t, called.Load())
 }
