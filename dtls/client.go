@@ -193,6 +193,9 @@ func Client(conn *dtls.Conn, opts ...udp.Option) *udpClient.Conn {
 		udpClient.WithBlockWise(createBlockWise),
 		udpClient.WithInactivityMonitor(monitor),
 		udpClient.WithRequestMonitor(cfg.RequestMonitor),
+		// One connection is one DTLS association, which keeps its exchanges
+		// when the DTLS layer moves the peer to a new address.
+		udpClient.WithAssociationPeerIdentity(),
 	)
 
 	cfg.PeriodicRunner(func(now time.Time) bool {

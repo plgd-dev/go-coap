@@ -216,3 +216,19 @@ help OSCORE peers, whose Block2 option is protected. See the
 
 See the [Q-Blockwise](../qblockwise/qblockwise.md) and
 [OSCORE](../oscore/oscore.md) guides for configuration and limitations.
+
+## Peer address changes
+
+Block-wise transfers and Observe registrations match replies to the DTLS
+connection they were sent on, not to the peer's address. A reply on the same
+connection matches even when the DTLS layer has moved the peer to a new address,
+as a DTLS Connection ID peer address update does (RFC 9146, Section 6), and a
+reply on another connection never matches, whatever its token. `RemoteAddr`
+returns the current address.
+
+go-coap neither accepts nor validates a new address itself: the DTLS library
+decides. pion/dtls v3 moves the peer on the first authenticated, newest record
+with a Connection ID from a new address, without checking that the new path
+reaches the peer, and the connection then sends to that address. Connection IDs
+are off unless configured with `piondtls.WithConnectionIDGenerator`.
+

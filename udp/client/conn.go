@@ -518,8 +518,10 @@ type Conn struct {
 
 	blockWise          *blockwise.BlockWise[*Conn]
 	observationHandler *observation.Handler[*Conn]
-	transmission       *Transmission
-	messagePool        *pool.Pool
+	// association, when set, is the peer identity of matching; see peerEndpoint.
+	association  *associationAddr
+	transmission *Transmission
+	messagePool  *pool.Pool
 
 	processReceivedMessage   config.ProcessReceivedMessageFunc[*Conn]
 	unmatchedResponseHandler func(*responsewriter.ResponseWriter[*Conn], *pool.Message) bool
@@ -686,6 +688,8 @@ type ConnOptions struct {
 	requestMonitor    RequestMonitorFunc
 	responseMsgCache  MessageCache
 	messageIDCounter  *atomic.Uint32
+	// associationIdentity: see WithAssociationPeerIdentity.
+	associationIdentity bool
 }
 
 type Option = func(opts *ConnOptions)
@@ -771,6 +775,23 @@ func WithRequestMonitor(requestMonitor RequestMonitorFunc) Option {
 func WithResponseMessageCache(cache MessageCache) Option {
 	return func(opts *ConnOptions) {
 		opts.responseMsgCache = cache
+	}
+}
+
+// WithAssociationPeerIdentity makes BlockWise and Observe matching identify
+// the peer by the connection's security association instead of its
+// RemoteAddr: a reply then matches an exchange of the connection even when
+// the session reports a new remote address, as a DTLS connection does after a
+// DTLS Connection ID peer address update (RFC 9146, Section 6). Use it only
+// for a session that carries the messages of exactly one authenticated
+// association, such as one DTLS connection: messages of another connection
+// never match, as each connection has its own identity. Whether the new
+// address is accepted, and its return path validated, is up to the DTLS
+// layer. RemoteAddr still returns the current address. The DTLS client and
+// server enable it.
+func WithAssociationPeerIdentity() Option {
+	return func(opts *ConnOptions) {
+		opts.associationIdentity = true
 	}
 }
 
@@ -883,6 +904,9 @@ func newConn(session Session, cfg *Config, cfgOpts ConnOptions) *Conn {
 	}
 	cc.deregistrations = deregistration.NewTracker()
 	cc.legacyACKBlock2Continuation = cfg.LegacyACKBlock2Continuation
+	if cfgOpts.associationIdentity {
+		cc.association = newAssociationAddr()
+	}
 	cc.msgID = cfgOpts.messageIDCounter
 	if cc.msgID == nil {
 		cc.msgID = atomic.NewUint32(pkgMath.CastTo[uint32](cfg.GetMID() - 0xffff/2))
@@ -921,6 +945,7 @@ func (cc *Conn) initializeQBlockwise(cfg *Config) {
 		limitparallelrequests.WithBeforeWait(cc.handOffBeforeWait))
 	cc.observationHandler = observation.NewHandler(cc, cfg.Handler, limitParallelRequests.Do)
 	cc.observationHandler.SetDebug(cc.debug)
+	cc.observationHandler.SetPeerEndpoint(cc.peerEndpoint)
 	cc.Client = client.New(cc, cc.observationHandler, cfg.GetToken, limitParallelRequests)
 	if cc.processReceivedMessage == nil {
 		cc.processReceivedMessage = processReceivedMessage
@@ -1170,7 +1195,7 @@ func (cc *Conn) doOuterBlockwise(req *pool.Message) (*pool.Message, error) {
 	if finish != nil {
 		defer func() { finish(sent) }()
 	}
-	resp, blockwiseErr := cc.blockWise.Do(wireReq, cc.blockwiseSZX, cc.session.MaxMessageSize(), cc.RemoteAddr(), func(bwReq *pool.Message) (*pool.Message, error) {
+	resp, blockwiseErr := cc.blockWise.Do(wireReq, cc.blockwiseSZX, cc.session.MaxMessageSize(), cc.peerEndpoint(), func(bwReq *pool.Message) (*pool.Message, error) {
 		if bwReq.Options().HasOption(message.Block1) || bwReq.Options().HasOption(message.Block2) {
 			bwReq.SetMessageID(cc.GetMessageID())
 		}
@@ -1192,7 +1217,7 @@ func (cc *Conn) doOuterBlockwise(req *pool.Message) (*pool.Message, error) {
 }
 
 func (cc *Conn) doBlockwise(req *pool.Message) (*pool.Message, error) {
-	resp, err := cc.blockWise.Do(req, cc.blockwiseSZX, cc.session.MaxMessageSize(), cc.RemoteAddr(), func(bwReq *pool.Message) (*pool.Message, error) {
+	resp, err := cc.blockWise.Do(req, cc.blockwiseSZX, cc.session.MaxMessageSize(), cc.peerEndpoint(), func(bwReq *pool.Message) (*pool.Message, error) {
 		if bwReq.Options().HasOption(message.Block1) || bwReq.Options().HasOption(message.Block2) {
 			bwReq.SetMessageID(cc.GetMessageID())
 		}
@@ -1833,7 +1858,7 @@ func (cc *Conn) writeOuterBlockwise(req *pool.Message) error {
 	if finish != nil {
 		defer func() { finish(sent) }()
 	}
-	err = cc.blockWise.WriteMessage(wireReq, cc.blockwiseSZX, cc.session.MaxMessageSize(), cc.RemoteAddr(), func(bwReq *pool.Message) error {
+	err = cc.blockWise.WriteMessage(wireReq, cc.blockwiseSZX, cc.session.MaxMessageSize(), cc.peerEndpoint(), func(bwReq *pool.Message) error {
 		if bwReq.Options().HasOption(message.Block1) || bwReq.Options().HasOption(message.Block2) {
 			bwReq.SetMessageID(cc.GetMessageID())
 		}
@@ -1846,7 +1871,7 @@ func (cc *Conn) writeOuterBlockwise(req *pool.Message) error {
 
 func (cc *Conn) writeBlockwise(req *pool.Message) error {
 	defer cc.withObservationRequestInfo(req)()
-	return cc.blockWise.WriteMessage(req, cc.blockwiseSZX, cc.session.MaxMessageSize(), cc.RemoteAddr(), func(bwReq *pool.Message) error {
+	return cc.blockWise.WriteMessage(req, cc.blockwiseSZX, cc.session.MaxMessageSize(), cc.peerEndpoint(), func(bwReq *pool.Message) error {
 		if bwReq.Options().HasOption(message.Block1) || bwReq.Options().HasOption(message.Block2) {
 			bwReq.SetMessageID(cc.GetMessageID())
 		}
@@ -2144,7 +2169,7 @@ func (cc *Conn) handleUnmatchedResponse(
 	}
 	var matched bool
 	if checkObservationPeer {
-		matched = cc.observationHandler.HandleNotificationFrom(rm, cc.RemoteAddr())
+		matched = cc.observationHandler.HandleNotificationFrom(rm, cc.peerEndpoint())
 	} else if allowObservation {
 		matched = cc.observationHandler.HandleNotification(rm)
 	}
@@ -2191,7 +2216,7 @@ func (cc *Conn) handleBlockwise(w *responsewriter.ResponseWriter[*Conn], m *pool
 	next = cc.withConnectionResponseContext(cc.outerBlockwiseRequestHandler(m, next))
 	unpairedResponseHandled := false
 	blockwiseResponseHandled := cc.blockWise.HandleWithResultAndUnpairedResponse(
-		w, m, maxSZX, cc.session.MaxMessageSize(), cc.RemoteAddr(), next,
+		w, m, maxSZX, cc.session.MaxMessageSize(), cc.peerEndpoint(), next,
 		func(w *responsewriter.ResponseWriter[*Conn], m *pool.Message) {
 			unpairedResponseHandled = cc.handleUnpairedBlock2Response(w, m)
 		},

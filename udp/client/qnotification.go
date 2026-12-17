@@ -389,6 +389,6 @@ func (cc *Conn) cancelQNotificationObservation(record qNotificationRecord) bool 
 	if !record.observation.IsZero() {
 		return cc.blockWise.CancelQBlockObservationOf(record.observation)
 	}
-	cc.blockWise.CancelQBlockObservation(record.token, cc.RemoteAddr())
+	cc.blockWise.CancelQBlockObservation(record.token, cc.peerEndpoint())
 	return true
 }
