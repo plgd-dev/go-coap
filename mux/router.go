@@ -68,7 +68,6 @@ func (route *Route) GetRouteRegexp() (string, error) {
 // NewRouter allocates and returns a new Router.
 func NewRouter() *Router {
 	router := &Router{
-		middlewares: make([]MiddlewareFunc, 0, 2),
 		errors: func(err error) {
 			fmt.Println(err)
 		},
@@ -92,7 +91,11 @@ func NewRouter() *Router {
 }
 
 // SetErrorHandler sets a custom error handler for the default mux handler set in the constructor.
+// A nil handler discards the errors.
 func (r *Router) SetErrorHandler(h func(error)) {
+	if h == nil {
+		h = func(error) {}
+	}
 	r.m.Lock()
 	defer r.m.Unlock()
 	r.errors = h

@@ -18,7 +18,7 @@ func (mw MiddlewareFunc) Middleware(handler Handler) Handler {
 func (r *Router) Use(mwf ...MiddlewareFunc) {
 	r.m.Lock()
 	defer r.m.Unlock()
-	// Never append into spare capacity: a request being dispatched may hold
-	// the previous slice.
+	// Defensive: a request being dispatched holds the previous slice; keep it
+	// immutable even if the chain is ever shortened.
 	r.middlewares = append(slices.Clip(r.middlewares), mwf...)
 }
