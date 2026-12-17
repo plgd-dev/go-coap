@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/pion/dtls/v3"
+	piondtlsv4 "github.com/pion/dtls/v4"
 	"github.com/plgd-dev/go-coap/v3/internal/handshake"
 	"github.com/plgd-dev/go-coap/v3/internal/requestnotsent"
 	"github.com/stretchr/testify/assert"
@@ -320,6 +321,59 @@ func TestDTLSServerLateCancellationDoesNotCloseAfterTransportError(t *testing.T)
 
 	err = conn.WriteWithContext(context.Background(), []byte("next"))
 	require.ErrorIs(t, err, writeErr)
+	require.Equal(t, []byte("n"), <-underlying.datagrams)
+	require.Equal(t, 2, underlying.writes)
+}
+
+type datagramDTLSv4Conn struct {
+	net.Conn
+}
+
+func (c *datagramDTLSv4Conn) ConnectionState() (piondtlsv4.State, bool) {
+	return piondtlsv4.State{}, true
+}
+
+// NewConn detects a pion/dtls connection of either supported major version
+// by its ConnectionState method.
+func TestNewConnDetectsPionDTLS(t *testing.T) {
+	raw, peer := net.Pipe()
+	defer peer.Close()
+	defer raw.Close()
+	for _, tt := range []struct {
+		name   string
+		conn   net.Conn
+		dtls   bool
+		dtlsV4 bool
+	}{
+		{name: "plain", conn: raw},
+		{name: "pion/dtls v3", conn: &partialDatagramDTLSConn{Conn: raw}, dtls: true},
+		{name: "pion/dtls v4", conn: &datagramDTLSv4Conn{Conn: raw}, dtls: true, dtlsV4: true},
+		{name: "real pion/dtls v4", conn: &piondtlsv4.Conn{}, dtls: true, dtlsV4: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			conn := NewConn(tt.conn)
+			require.Equal(t, tt.dtls, conn.dtlsDatagram)
+			require.Equal(t, tt.dtlsV4, conn.dtlsV4)
+		})
+	}
+}
+
+// A pion/dtls/v4 connection uses the datagram write semantics, as one of
+// pion/dtls v3 does.
+func TestGenericDTLSv4ConnectionUsesDatagramWriteSemantics(t *testing.T) {
+	writeErr := errors.New("datagram send failed")
+	raw, peer := net.Pipe()
+	defer peer.Close()
+	underlying := &partialDatagramDTLSConn{
+		Conn: raw, writeErr: writeErr, written: len("frame"),
+		datagrams: make(chan []byte, 2),
+	}
+	conn := NewConn(&datagramDTLSv4Conn{Conn: underlying})
+	defer conn.Close()
+
+	require.ErrorIs(t, conn.WriteWithContext(context.Background(), []byte("frame")), writeErr)
+	require.Equal(t, []byte("f"), <-underlying.datagrams)
+	require.ErrorIs(t, conn.WriteWithContext(context.Background(), []byte("next")), writeErr)
 	require.Equal(t, []byte("n"), <-underlying.datagrams)
 	require.Equal(t, 2, underlying.writes)
 }

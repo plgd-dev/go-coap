@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	piondtls "github.com/pion/dtls/v3"
+	piondtlsv4 "github.com/pion/dtls/v4"
 	"github.com/stretchr/testify/require"
 )
 
@@ -71,4 +72,39 @@ func TestDTLSClientOptionsNilVerifyCallback(t *testing.T) {
 	o = NewDTLSClientOptions().WithVerifyConnection(nil).WithVerifyConnection(conn)
 	require.True(t, o.hasVerifyCallback())
 	require.ErrorIs(t, o.err, errNilVerifyConnection)
+}
+
+func TestNewDTLSv4ClientOptionsCopiesOptions(t *testing.T) {
+	mtu := piondtlsv4.WithMTU(1200)
+	serverName := piondtlsv4.WithServerName("example")
+	skip := piondtlsv4.WithInsecureSkipVerify(true)
+
+	tests := []struct {
+		name string
+		opts []piondtlsv4.ClientOption
+	}{
+		{name: "nilSlice", opts: nil},
+		{name: "emptySlice", opts: []piondtlsv4.ClientOption{}},
+		{name: "one", opts: []piondtlsv4.ClientOption{mtu}},
+		{name: "many", opts: []piondtlsv4.ClientOption{mtu, serverName, skip}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			want := append([]piondtlsv4.ClientOption(nil), tt.opts...)
+			o := NewDTLSv4ClientOptions(tt.opts...)
+			for i := range tt.opts {
+				tt.opts[i] = nil
+			}
+
+			require.Len(t, o.opts, len(want))
+			for i := range want {
+				// The options are funcs, so compare their identity.
+				require.Equal(t, fmt.Sprintf("%p", want[i]), fmt.Sprintf("%p", o.opts[i]),
+					"changing the caller's slice must not change the stored options")
+			}
+			require.False(t, o.skipHostnameVerification)
+			require.True(t, o.WithoutHostnameVerification().skipHostnameVerification)
+			require.False(t, o.skipHostnameVerification, "WithoutHostnameVerification must not change its receiver")
+		})
+	}
 }

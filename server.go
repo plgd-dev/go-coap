@@ -67,8 +67,10 @@ func ListenAndServeTCPTLS(network, addr string, config *tls.Config, handler mux.
 }
 
 // ListenAndServeDTLS starts a server on address and network over DTLS.
-// cfg accepts either a *piondtls.Config (backward-compatible legacy path) or a
-// net.DTLSServerOptions value built with net.NewDTLSServerOptions (recommended).
+// cfg accepts a net.DTLSv4ServerOptions value built with
+// net.NewDTLSv4ServerOptions (recommended, pion/dtls/v4), or the deprecated
+// pion/dtls v3 configurations: a *piondtls.Config or a net.DTLSServerOptions
+// value built with net.NewDTLSServerOptions.
 func ListenAndServeDTLS[T net.DTLSServerConfig](network string, addr string, cfg T, handler mux.Handler) (err error) {
 	l, err := net.NewDTLSListener(network, addr, cfg)
 	if err != nil {
@@ -152,8 +154,10 @@ func ListenAndServeTCPTLSWithOptions(network, addr string, config *tls.Config, o
 
 // ListenAndServeDTLSWithOptions starts a server on address and network over DTLS
 // with go-coap server options.
-// cfg accepts either a *piondtls.Config (backward-compatible legacy path) or a
-// net.DTLSServerOptions value built with net.NewDTLSServerOptions (recommended).
+// cfg accepts a net.DTLSv4ServerOptions value built with
+// net.NewDTLSv4ServerOptions (recommended, pion/dtls/v4), or the deprecated
+// pion/dtls v3 configurations: a *piondtls.Config or a net.DTLSServerOptions
+// value built with net.NewDTLSServerOptions.
 func ListenAndServeDTLSWithOptions[T net.DTLSServerConfig](network string, addr string, cfg T, opts ...dtlsServer.Option) (err error) {
 	l, err := net.NewDTLSListener(network, addr, cfg)
 	if err != nil {

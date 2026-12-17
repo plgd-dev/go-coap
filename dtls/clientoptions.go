@@ -6,11 +6,15 @@ import (
 	"slices"
 
 	piondtls "github.com/pion/dtls/v3"
+	piondtlsv4 "github.com/pion/dtls/v4"
 )
 
 // DTLSClientOptions holds DTLS client-side configuration options for use with
-// Dial. It wraps the options-based API of pion/dtls, keeping
+// Dial. It wraps the options-based API of pion/dtls v3, keeping
 // pion/dtls option types out of go-coap function signatures.
+//
+// Deprecated: pion/dtls v3 support will be removed in a future major version;
+// use DTLSv4ClientOptions (NewDTLSv4ClientOptions) with pion/dtls/v4.
 type DTLSClientOptions struct {
 	opts                     []piondtls.ClientOption
 	skipHostnameVerification bool
@@ -34,12 +38,15 @@ func (o DTLSClientOptions) hasVerifyCallback() bool {
 }
 
 // NewDTLSClientOptions creates a DTLSClientOptions from the provided pion/dtls
-// ClientOption values (e.g. piondtls.WithPSK, piondtls.WithCertificates, …).
+// v3 ClientOption values (e.g. piondtls.WithPSK, piondtls.WithCertificates, …).
 //
 // Most pion/dtls options implement the shared piondtls.Option interface, which
 // satisfies both ServerOption and ClientOption, so they can be passed here
 // directly.
 // The opts slice is copied, so later changes to it do not affect the result.
+//
+// Deprecated: pion/dtls v3 support will be removed in a future major version;
+// use NewDTLSv4ClientOptions with pion/dtls/v4.
 func NewDTLSClientOptions(opts ...piondtls.ClientOption) DTLSClientOptions {
 	return DTLSClientOptions{opts: slices.Clone(opts)}
 }
@@ -119,10 +126,45 @@ func (o DTLSClientOptions) WithVerifyConnection(fn func(*piondtls.State) error) 
 	return o
 }
 
+// DTLSv4ClientOptions holds DTLS client-side configuration options of
+// pion/dtls/v4 for use with Dial. It keeps pion/dtls option types out of
+// go-coap function signatures.
+type DTLSv4ClientOptions struct {
+	opts                     []piondtlsv4.ClientOption
+	skipHostnameVerification bool
+}
+
+// NewDTLSv4ClientOptions creates a DTLSv4ClientOptions from the provided
+// pion/dtls/v4 ClientOption values (e.g. piondtlsv4.WithPSK,
+// piondtlsv4.WithCertificates, piondtlsv4.WithConnectionID, …).
+//
+// Most pion/dtls options implement the shared piondtlsv4.Option interface,
+// which satisfies both ServerOption and ClientOption, so they can be passed
+// here directly. Invalid options are reported by Dial.
+// The opts slice is copied, so later changes to it do not affect the result.
+func NewDTLSv4ClientOptions(opts ...piondtlsv4.ClientOption) DTLSv4ClientOptions {
+	return DTLSv4ClientOptions{opts: slices.Clone(opts)}
+}
+
+// WithoutHostnameVerification disables server certificate hostname
+// verification in Dial. Certificate chain verification remains enabled unless
+// disabled separately in the Pion options (piondtlsv4.WithInsecureSkipVerify,
+// optionally with an own piondtlsv4.WithVerifyPeerCertificate or
+// piondtlsv4.WithVerifyConnection check, as for certificates without a
+// subject alternative name). This also disables SNI, even if a server name was
+// supplied with piondtlsv4.WithServerName. Without hostname verification, any
+// certificate trusted by the configured roots can identify the server.
+func (o DTLSv4ClientOptions) WithoutHostnameVerification() DTLSv4ClientOptions {
+	o.skipHostnameVerification = true
+	return o
+}
+
 // DTLSClientConfig is a type constraint accepted by Dial.
-// It allows callers to pass either the legacy *piondtls.Config
-// (backward-compatible) or the recommended DTLSClientOptions wrapper
-// (built via NewDTLSClientOptions).
+// It allows callers to pass DTLSv4ClientOptions (built via
+// NewDTLSv4ClientOptions, recommended), or, for backward compatibility, the
+// deprecated pion/dtls v3 configurations: *piondtls.Config or
+// DTLSClientOptions (built via NewDTLSClientOptions). The pion/dtls v3 members
+// will be removed in a future major version.
 type DTLSClientConfig interface {
-	*piondtls.Config | DTLSClientOptions
+	*piondtls.Config | DTLSClientOptions | DTLSv4ClientOptions
 }
