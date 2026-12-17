@@ -94,7 +94,9 @@ func NewRouter() *Router {
 // A nil handler discards the errors.
 func (r *Router) SetErrorHandler(h func(error)) {
 	if h == nil {
-		h = func(error) {}
+		h = func(error) {
+			// Discard the error: the caller asked for no error handler.
+		}
 	}
 	r.m.Lock()
 	defer r.m.Unlock()
