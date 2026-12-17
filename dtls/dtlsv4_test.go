@@ -328,13 +328,22 @@ func TestDialV4VerifiesDialledHost(t *testing.T) {
 	)))
 }
 
-// requireUDPSocketClosed checks that no socket is bound to addr anymore, by
-// binding a new one to it.
-func requireUDPSocketClosed(t *testing.T, addr net.Addr) {
+// bindUDPPort binds a new socket to the port of addr on all interfaces. A
+// socket that still holds the port makes it fail on every platform: Windows
+// lets a socket bind a more specific address than the one a connected socket
+// was bound to implicitly, but not the same wildcard address.
+func bindUDPPort(t *testing.T, addr net.Addr) (*net.UDPConn, error) {
 	t.Helper()
 	udpAddr, ok := addr.(*net.UDPAddr)
 	require.True(t, ok)
-	socket, err := net.ListenUDP("udp4", udpAddr)
+	return net.ListenUDP("udp4", &net.UDPAddr{Port: udpAddr.Port})
+}
+
+// requireUDPSocketClosed checks that no socket holds the port of addr anymore,
+// by binding a new one to it.
+func requireUDPSocketClosed(t *testing.T, addr net.Addr) {
+	t.Helper()
+	socket, err := bindUDPPort(t, addr)
 	require.NoError(t, err, "the UDP socket on %v is still open", addr)
 	require.NoError(t, socket.Close())
 }
@@ -356,7 +365,7 @@ func TestDialV4ClosesSocket(t *testing.T) {
 			conn := cc.NetConn()
 			localAddr := conn.LocalAddr()
 			// The socket is bound while the client is open.
-			probe, err := net.ListenUDP("udp4", localAddr.(*net.UDPAddr))
+			probe, err := bindUDPPort(t, localAddr)
 			if err == nil {
 				_ = probe.Close()
 			}
@@ -664,12 +673,17 @@ func TestClientV4FailedHandshake(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), Timeout)
 	defer cancel()
 	err = cc.Ping(ctx)
-	var hsErr *handshake.Error
-	require.ErrorAs(t, err, &hsErr)
+	require.Error(t, err)
 	select {
 	case <-cc.Done():
 	case <-time.After(Timeout):
 		t.Fatal("client connection did not end")
 	}
+	// Either Ping or the reader runs the handshake. If the reader fails it
+	// first, Ping finds the connection closed and the reader reports the
+	// handshake error.
+	var hsErr *handshake.Error
+	require.True(t, errors.As(err, &hsErr) || clientErrors.as(&hsErr),
+		"neither Ping nor the reader reported the handshake error: %v", err)
 	require.False(t, clientErrors.contains("DTLS record larger than the read buffer"))
 }
