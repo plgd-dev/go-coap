@@ -3192,8 +3192,13 @@ func (cc *Conn) writeBlock2Continuation(response *pool.Message, afterWrite func(
 	// callback state; req and response are not accessed after this point.
 	go func() {
 		defer cc.ReleaseMessage(continuation)
-		defer releaseContinuation()
-		if err := cc.writeMessageAsyncWithCleanup(continuation, cleanupContinuation); err != nil {
+		// The share of the first write is released once the write has
+		// ended, not after afterWrite, whose callbacks may block.
+		releaseFirstWrite := sync.OnceFunc(releaseContinuation)
+		defer releaseFirstWrite()
+		err := cc.writeMessageAsyncWithCleanup(continuation, cleanupContinuation)
+		releaseFirstWrite()
+		if err != nil {
 			if writecontext.ExchangeEnded(requestContext, err) {
 				// The application gave up on this transfer, which RFC 7252
 				// §4.2 permits for a confirmable request. Ending only this

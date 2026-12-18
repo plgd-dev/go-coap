@@ -328,6 +328,60 @@ func TestBlock2ContinuationContextLivesUntilMIDCleanup(t *testing.T) {
 	}
 }
 
+// The context of a Block2 continuation ends with its exchange once its first
+// write has ended, even while the post-write callbacks of the handler block:
+// they are not part of the write.
+func TestBlock2ContinuationContextEndsWhileAfterWriteBlocks(t *testing.T) {
+	cc, session := newTestConnWithSession(t)
+	t.Cleanup(func() {
+		require.NoError(t, cc.Close())
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	req := cc.AcquireMessage(ctx)
+	defer cc.ReleaseMessage(req)
+	req.SetCode(codes.Content)
+	req.SetType(message.Acknowledgement)
+
+	response := cc.AcquireMessage(ctx)
+	defer cc.ReleaseMessage(response)
+	response.SetCode(codes.GET)
+	response.SetOptionUint32(message.Block2, 1)
+
+	afterWriteStarted := make(chan struct{})
+	unblock := make(chan struct{})
+	t.Cleanup(func() { close(unblock) })
+	require.NoError(t, cc.writeHandlerResponse(req, response, func() {
+		close(afterWriteStarted)
+		<-unblock
+	}))
+	select {
+	case <-afterWriteStarted:
+	case <-time.After(time.Second):
+		require.FailNow(t, "Block2 continuation was not sent")
+	}
+
+	firstSend := session.lastWritten()
+	require.NotNil(t, firstSend)
+	element, ok := cc.midHandlerContainer.Load(firstSend.MessageID())
+	require.True(t, ok)
+	continuationContext := element.private.msg.Context()
+
+	ack := cc.AcquireMessage(context.Background())
+	ack.SetType(message.Acknowledgement)
+	ack.SetCode(codes.Empty)
+	ack.SetMessageID(firstSend.MessageID())
+	handled := cc.handleSpecialMessages(ack)
+	cc.ReleaseMessage(ack)
+	require.False(t, handled)
+	select {
+	case <-continuationContext.Done():
+	case <-time.After(time.Second):
+		require.FailNow(t, "the continuation context outlived its exchange while afterWrite blocked")
+	}
+}
+
 func TestBlock2ContinuationDoesNotRetainReleasedHandlerMessages(t *testing.T) {
 	cc, session := newTestConnWithSession(t)
 	t.Cleanup(func() {
