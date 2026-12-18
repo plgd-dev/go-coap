@@ -30,7 +30,8 @@ func readEAD(d *cbor.Decoder) ([]EAD, []byte, error) {
 		if err != nil {
 			return nil, nil, err
 		}
-		if label < math.MinInt || label > math.MaxInt {
+		// MinInt is rejected too: acceptEAD negates a critical label.
+		if label <= math.MinInt || label > math.MaxInt {
 			return nil, nil, cbor.ErrUnsupported
 		}
 		e := EAD{Label: int(label)}

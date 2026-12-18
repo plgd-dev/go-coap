@@ -14,7 +14,8 @@ import (
 // from C_I, Message1Info.PeerConnID. It is also this side's OSCORE Recipient
 // ID, and over CoAP the Initiator puts it in front of message_3 so that a
 // server can find the Responder, so it must differ from that of any other
-// active session.
+// active session. Session.OSCORE fails if it is longer than the suite's AEAD
+// nonce length minus 6 bytes (RFC 8613, Section 3.3).
 //
 // If connID equals C_I, WriteMessage2 returns an error and can be called
 // again with another connID. Any other error ends the session.
