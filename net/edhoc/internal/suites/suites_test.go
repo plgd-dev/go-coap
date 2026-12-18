@@ -2,13 +2,17 @@ package suites
 
 import (
 	"bytes"
+	"crypto"
 	"crypto/ecdh"
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/rand"
+	"encoding/asn1"
 	"encoding/hex"
 	"encoding/json"
+	"io"
+	"math/big"
 	"os"
 	"strings"
 	"testing"
@@ -239,6 +243,34 @@ func TestSignVerify(t *testing.T) {
 	other, _ := ecdh.P256().GenerateKey(rand.Reader)
 	if s.Verify(other.PublicKey(), msg, sig) {
 		t.Fatal("Verify accepted a non-ECDSA public key")
+	}
+}
+
+func TestByIDReturnsACopy(t *testing.T) {
+	s, _ := ByID(2)
+	s.TagSize = 16
+	if again, _ := ByID(2); again.TagSize != 8 {
+		t.Fatalf("changing a suite from ByID changed the suite: tag size %d, want 8", again.TagSize)
+	}
+}
+
+// orderSigner returns a DER signature whose R is the order of the curve.
+type orderSigner struct{ key *ecdsa.PrivateKey }
+
+func (o orderSigner) Public() crypto.PublicKey { return &o.key.PublicKey }
+
+func (o orderSigner) Sign(io.Reader, []byte, crypto.SignerOpts) ([]byte, error) {
+	return asn1.Marshal(struct{ R, S *big.Int }{o.key.Curve.Params().N, big.NewInt(1)})
+}
+
+func TestSignRejectsAScalarOutOfRange(t *testing.T) {
+	s, _ := ByID(2)
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Sign(orderSigner{key}, []byte("Signature1")); err == nil {
+		t.Fatal("Sign accepted a signature whose R is the order of the curve")
 	}
 }
 

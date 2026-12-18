@@ -195,28 +195,33 @@ var suite5 = &Suite{
 	AppKeySize: chacha20poly1305.KeySize,
 }
 
-// ByID returns the cipher suite with the given label, or false if it is not
-// supported.
+// ByID returns a copy of the cipher suite with the given label, or false if
+// it is not supported. A caller that changes the copy does not change the
+// suite for anyone else.
 func ByID(id int) (*Suite, bool) {
+	var s *Suite
 	switch id {
 	case 0:
-		return suite0, true
+		s = suite0
 	case 1:
-		return suite1, true
+		s = suite1
 	case 2:
-		return suite2, true
+		s = suite2
 	case 3:
-		return suite3, true
+		s = suite3
 	case 4:
-		return suite4, true
+		s = suite4
 	case 5:
-		return suite5, true
+		s = suite5
 	case 6:
-		return suite6, true
+		s = suite6
 	case 24:
-		return suite24, true
+		s = suite24
+	default:
+		return nil, false
 	}
-	return nil, false
+	c := *s
+	return &c, true
 }
 
 func newAESCCM(tagSize int) func([]byte) (cipher.AEAD, error) {
@@ -339,10 +344,12 @@ func (s *Suite) Sign(key crypto.Signer, msg []byte) ([]byte, error) {
 	if rest, err := asn1.Unmarshal(der, &sig); err != nil || len(rest) != 0 {
 		return nil, errors.New("suites: signer returned a malformed ECDSA signature")
 	}
-	n := e.size()
-	if sig.R.Sign() <= 0 || sig.S.Sign() <= 0 || sig.R.BitLen() > 8*n || sig.S.BitLen() > 8*n {
+	// R and S are in 1..N-1 (SEC 1, Section 4.1.3), so they fit in n bytes.
+	order := e.curve.Params().N
+	if sig.R.Sign() <= 0 || sig.S.Sign() <= 0 || sig.R.Cmp(order) >= 0 || sig.S.Cmp(order) >= 0 {
 		return nil, errors.New("suites: signer returned a malformed ECDSA signature")
 	}
+	n := e.size()
 	out := make([]byte, 2*n)
 	sig.R.FillBytes(out[:n])
 	sig.S.FillBytes(out[n:])

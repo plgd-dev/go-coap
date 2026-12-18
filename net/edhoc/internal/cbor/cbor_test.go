@@ -210,7 +210,7 @@ func TestRaw(t *testing.T) {
 }
 
 func TestRawHeaderMap(t *testing.T) {
-	for _, in := range []string{"a1044132", "a2044132011818", "a2011818044132", "a0"} {
+	for _, in := range []string{"a1044132", "a2044132011818", "a2011818044132"} {
 		data := unhex(t, in)
 		got, err := NewDecoder(data).RawHeaderMap()
 		if err != nil || !bytes.Equal(got, data) {
@@ -226,6 +226,7 @@ func TestRawHeaderMap(t *testing.T) {
 		{"a1 1900 04 41 32", ErrNotDeterministic},
 		{"8104", ErrType},
 		{"a1 04", ErrMalformed},
+		{"a0", ErrMalformed},
 	}
 	for _, tt := range tests {
 		d := NewDecoder(unhex(t, removeSpaces(tt.in)))

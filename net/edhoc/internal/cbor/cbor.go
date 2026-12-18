@@ -344,13 +344,18 @@ const maxHeaderMapSize = 32
 
 // RawHeaderMap reads a map and returns its encoding. Unlike Raw, it accepts
 // the keys in any order, as RFC 9528, Section 3.5.3 allows for ID_CRED fields,
-// but still rejects repeated keys. Keys and values must be deterministically
+// but still rejects repeated keys and an empty map: an ID_CRED field contains
+// one or more header parameters. Keys and values must be deterministically
 // encoded.
 func (d *Decoder) RawHeaderMap() ([]byte, error) {
 	start := d.off
 	n, err := d.Map()
 	if err != nil {
 		return nil, err
+	}
+	if n == 0 {
+		d.off = start
+		return nil, ErrMalformed
 	}
 	if n > maxHeaderMapSize {
 		d.off = start
