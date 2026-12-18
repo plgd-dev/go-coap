@@ -3160,7 +3160,10 @@ func (cc *Conn) writeBlock2Continuation(response *pool.Message, afterWrite func(
 	if requestContext == nil {
 		requestContext = cc.Context()
 	}
-	continuationContext, cancel := context.WithCancel(requestContext)
+	// The cancel is held by every write of a transmission of the
+	// continuation (see writeSessionMessage), so that the end of its exchange
+	// interrupts no retransmission being written either.
+	continuationContext, cancel := writecontext.WithHeldCancel(requestContext)
 	stopConnectionCancellation := context.AfterFunc(cc.Context(), cancel)
 	continuation.SetContext(continuationContext)
 	// The context of the continuation is released only once both its

@@ -3,6 +3,8 @@ package client
 import (
 	"bytes"
 	"context"
+	"runtime"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -123,4 +125,69 @@ func TestBlock2ContinuationAnsweredDuringWriteKeepsConnection(t *testing.T) {
 	injectBlock2Ack(t, h, next, 0, false, []byte("b"))
 	require.NoError(t, <-getErr)
 	require.NoError(t, h.session.Context().Err(), "the answered continuation closed the connection: %v", h.errors())
+}
+
+// continuationWriteRunning reports whether the goroutine that writes the first
+// transmission of a Block2 continuation request is still running.
+func continuationWriteRunning() bool {
+	buf := make([]byte, 1<<20)
+	n := runtime.Stack(buf, true)
+	for n == len(buf) {
+		// The dump was cut off: retry with a larger buffer.
+		buf = make([]byte, 2*len(buf))
+		n = runtime.Stack(buf, true)
+	}
+	return strings.Contains(string(buf[:n]), "(*Conn).writeBlock2Continuation.func")
+}
+
+// The ACK of a Block2 continuation request can end its exchange while a
+// retransmission of that request is being written. The end of the exchange
+// must not interrupt that write, which has already sent the request: the
+// failed write would be reported as an error of an acknowledged exchange.
+func TestBlock2ContinuationAnsweredDuringRetransmissionReportsNoError(t *testing.T) {
+	h := newInterruptibleWriteHarness(t)
+	gate := make(chan struct{})
+	release := sync.OnceFunc(func() { close(gate) })
+	t.Cleanup(release)
+	h.session.holdWrite(2, gate) // hold the retransmission of the continuation request
+	// Only the retransmission below is sent: the retransmission timer stays out.
+	h.cc.transmission.SetTransmissionAcknowledgeTimeout(time.Minute)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	getErr := make(chan error, 1)
+	go func() {
+		resp, err := h.cc.Get(ctx, "/a")
+		if err == nil {
+			h.cc.ReleaseMessage(resp)
+		}
+		getErr <- err
+	}()
+
+	want := bytes.Repeat([]byte("x"), 24)
+	block0 := receiveWrite(t, h)
+	injectBlock2Ack(t, h, block0, 0, true, want[:16])
+	block1 := receiveWrite(t, h) // the first transmission of the continuation request
+	require.True(t, block1.HasOption(message.Block2))
+	// The first transmission has released its share of the continuation context.
+	require.Eventually(t, func() bool { return !continuationWriteRunning() }, 5*time.Second, time.Millisecond)
+
+	element, ok := h.cc.midHandlerContainer.Load(block1.MessageID())
+	require.True(t, ok)
+	retransmitted := make(chan struct{})
+	go func() {
+		defer close(retransmitted)
+		h.cc.retransmitMidHandler(newExpirationClock(time.Now()), block1.MessageID(), h.cc.transmission.maxRetransmit.Load(), element)
+	}()
+	retransmission := receiveWrite(t, h) // its write is held after it was "sent"
+	require.Equal(t, block1.MessageID(), retransmission.MessageID())
+	injectBlock2Ack(t, h, block1, 1, false, want[16:])
+	release()
+	<-retransmitted
+
+	require.NoError(t, <-getErr)
+	for _, err := range h.errors() {
+		require.NotErrorIs(t, err, context.Canceled, "the acknowledged retransmission reported it")
+	}
+	require.NoError(t, h.session.Context().Err())
 }

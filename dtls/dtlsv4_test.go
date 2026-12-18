@@ -92,7 +92,11 @@ func serveDTLSv4(t *testing.T, serverOpts coapNet.DTLSv4ServerOptions, opts ...d
 	serveDone := make(chan struct{})
 	go func() {
 		defer close(serveDone)
-		assert.NoError(t, sd.Serve(l))
+		// The cleanup can stop the server before Serve starts, as when the
+		// test ends without a handshake; Serve then returns ErrServerClosed.
+		if err := sd.Serve(l); !errors.Is(err, dtlsServer.ErrServerClosed) {
+			assert.NoError(t, err)
+		}
 	}()
 	t.Cleanup(func() {
 		sd.Stop()
