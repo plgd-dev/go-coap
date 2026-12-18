@@ -105,6 +105,8 @@ func TestNewDTLSv4ClientOptionsCopiesOptions(t *testing.T) {
 			require.False(t, o.skipHostnameVerification)
 			require.True(t, o.WithoutHostnameVerification().skipHostnameVerification)
 			require.False(t, o.skipHostnameVerification, "WithoutHostnameVerification must not change its receiver")
+			require.Equal(t, "named", o.WithServerName("named").serverName)
+			require.Empty(t, o.serverName, "WithServerName must not change its receiver")
 		})
 	}
 }

@@ -45,31 +45,36 @@ var DefaultConfig = func() udpClient.Config {
 // (recommended, pion/dtls/v4), or the deprecated pion/dtls v3 configurations:
 // a *dtls.Config or a DTLSClientOptions value built with NewDTLSClientOptions.
 //
-// With a *dtls.Config that sets neither ServerName nor InsecureSkipVerify,
-// Dial verifies the server certificate against the host part of target
-// ("localhost" for an empty host) on a copy of cfg; cfg itself is not
-// modified. A VerifyPeerCertificate or VerifyConnection callback in a
-// *dtls.Config runs in addition to that check.
+// With DTLSv4ClientOptions, Dial verifies the server certificate against the
+// host part of target ("localhost" for an empty host), or against the name set
+// with DTLSv4ClientOptions.WithServerName; a piondtlsv4.WithServerName among
+// the pion options has no effect. DTLSv4ClientOptions.WithoutHostnameVerification
+// disables the hostname check and SNI; the chain is still verified unless
+// piondtlsv4.WithInsecureSkipVerify(true) is set.
 //
-// With DTLSv4ClientOptions or DTLSClientOptions, Dial verifies the server
-// certificate against the host part of target unless hostname verification
-// was disabled with WithoutHostnameVerification or, for DTLSClientOptions, a
-// verification callback was set with DTLSClientOptions.WithVerifyPeerCertificate
-// or DTLSClientOptions.WithVerifyConnection (the callback then checks the peer
-// identity). WithoutHostnameVerification also disables SNI, while retaining
-// certificate chain verification by default. A ServerName given with
-// WithServerName replaces the host of target. Dial cannot see other opaque
-// pion options, such as WithInsecureSkipVerify or WithVerifyPeerCertificate,
-// so it still passes the host of target as the ServerName; with
-// WithInsecureSkipVerify(true), pion then skips its verification together
-// with the chain.
+// With a *dtls.Config that sets neither ServerName nor InsecureSkipVerify,
+// Dial verifies the server certificate against the host part of target on a
+// copy of cfg; cfg itself is not modified. A VerifyPeerCertificate or
+// VerifyConnection callback in a *dtls.Config runs in addition to that check.
+//
+// With DTLSClientOptions, Dial passes the host part of target as the
+// ServerName before the pion options, so a piondtls.WithServerName among them
+// replaces it. Dial does not pass the host when hostname verification was
+// disabled with DTLSClientOptions.WithoutHostnameVerification, or when a
+// callback was set with DTLSClientOptions.WithVerifyPeerCertificate or
+// DTLSClientOptions.WithVerifyConnection (the callback then checks the peer
+// identity). Dial cannot see a callback passed as a pion option
+// (piondtls.WithVerifyPeerCertificate), so it still passes the host then.
 //
 // For certificates without a matching SAN, such as OCF / iotivity-lite
-// device certificates that identify the device by CN "uuid:<device-id>",
-// use DTLSClientOptions.WithVerifyPeerCertificate or
-// DTLSClientOptions.WithVerifyConnection, or WithoutHostnameVerification
-// with a verification callback, or set InsecureSkipVerify and verify the
-// chain and the identity in the callback.
+// device certificates that identify the device by CN "uuid:<device-id>", use
+// DTLSv4ClientOptions.WithoutHostnameVerification, optionally with
+// piondtlsv4.WithVerifyPeerCertificate or piondtlsv4.WithVerifyConnection to
+// check the identity; with the deprecated v3 options,
+// DTLSClientOptions.WithVerifyPeerCertificate or
+// DTLSClientOptions.WithVerifyConnection. A certificate whose extended key
+// usage does not allow server authentication needs InsecureSkipVerify with a
+// callback that verifies the chain and the identity.
 func Dial[T DTLSClientConfig](target string, cfg T, opts ...udp.Option) (*udpClient.Conn, error) {
 	defaultCfg := DefaultConfig
 	for _, o := range opts {

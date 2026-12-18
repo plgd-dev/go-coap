@@ -126,6 +126,17 @@ clientOpts := coapdtls.NewDTLSClientOptions(
 )
 ```
 
+`DTLSClientOptions.WithVerifyPeerCertificate(fn)` and
+`DTLSClientOptions.WithVerifyConnection(fn)` have no method of the same name
+on `DTLSv4ClientOptions`. Pass the callback as a pion option and disable the
+hostname check instead:
+`NewDTLSv4ClientOptions(..., piondtls.WithVerifyPeerCertificate(fn)).WithoutHostnameVerification()`
+(pion/dtls v4), and the same with `piondtls.WithVerifyConnection`. The chain is
+still verified against the configured roots with pion's default extended key
+usage (server authentication); a device certificate without it needs
+`piondtls.WithInsecureSkipVerify(true)` with a callback that verifies the chain
+and the identity.
+
 ## Server handshake limits
 
 DTLS servers allow at most 1,024 concurrent handshakes by default, with a
@@ -329,7 +340,8 @@ traffic of a connection, or reflect it at a third party. Prefer pion/dtls v4
 (`net.NewDTLSv4ServerOptions`, `dtls.NewDTLSv4ClientOptions`) with
 `piondtlsv4.WithConnectionID(generator, piondtlsv4.CIDPathMigrationRRC)`, which
 validates the new path with return routability checks (RFC 9853), or with
-`CIDPathMigrationReject`, pion's default, which keeps the address. Do not enable
+`CIDPathMigrationReject`, the zero value of the policy argument, which keeps
+the address. Do not enable
 Connection IDs with pion/dtls v3 where source addresses can be spoofed or
 rewritten. With pion/dtls v3, Connection IDs are enabled with
 `piondtls.WithConnectionIDGenerator` in the options, or with
