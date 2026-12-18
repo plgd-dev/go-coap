@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"strconv"
 	"testing"
 	"time"
 
@@ -17,6 +18,7 @@ import (
 	"github.com/plgd-dev/go-coap/v3/net/observation"
 	"github.com/plgd-dev/go-coap/v3/net/oscore"
 	"github.com/plgd-dev/go-coap/v3/net/responsewriter"
+	"github.com/plgd-dev/go-coap/v3/options/config"
 	"github.com/plgd-dev/go-coap/v3/pkg/sync/atomic"
 	"github.com/plgd-dev/go-coap/v3/udp/coder"
 	"github.com/stretchr/testify/require"
@@ -612,7 +614,7 @@ func TestOSCOREOuterBlockwiseResponseRequiresProtection(t *testing.T) {
 
 			delivered := false
 			processingError := false
-			cc.tokenHandlerContainer.Store(request.Token().Hash(), func(_ *responsewriter.ResponseWriter[*Conn], response *pool.Message) {
+			cc.tokenHandlerContainer.Store(string(request.Token()), func(_ *responsewriter.ResponseWriter[*Conn], response *pool.Message) {
 				delivered = true
 				processingError = oscore.IsUnprotectedProcessingError(response.Context())
 			})
@@ -660,7 +662,7 @@ func TestOSCOREOuterBlockwiseRequiresProtectionAfterExchangeExpiry(t *testing.T)
 	}
 	cc.oscoreRequiredResponses.Add(token, oscore.Exchange{}, time.Time{})
 	delivered := false
-	cc.tokenHandlerContainer.Store(message.Token(token).Hash(), func(*responsewriter.ResponseWriter[*Conn], *pool.Message) {
+	cc.tokenHandlerContainer.Store(string(message.Token(token)), func(*responsewriter.ResponseWriter[*Conn], *pool.Message) {
 		delivered = true
 	})
 	var reported error
@@ -783,7 +785,7 @@ func TestOSCOREPendingObservationRetainsExchangeAfterExchangeLifetime(t *testing
 		observationResult <- observeErr
 	}()
 	require.Eventually(t, func() bool {
-		_, exists := cc.observationHandler.GetObservation(message.Token(token).Hash())
+		_, exists := cc.observationHandler.GetObservationByToken(message.Token(token))
 		cc.oscoreMu.Lock()
 		_, hasExchange := cc.oscoreExchanges[token]
 		cc.oscoreMu.Unlock()
@@ -855,7 +857,7 @@ func TestOSCOREPendingObservationRetainsExchangeAfterExchangeLifetime(t *testing
 		t.Fatal("authenticated delayed initial response was not delivered")
 	}
 
-	activeObservation, exists := cc.observationHandler.GetObservation(message.Token(token).Hash())
+	activeObservation, exists := cc.observationHandler.GetObservationByToken(message.Token(token))
 	require.True(t, exists, "successful initial Observe response should keep the registration active")
 
 	processingError := cc.AcquireMessage(context.Background())
@@ -868,15 +870,14 @@ func TestOSCOREPendingObservationRetainsExchangeAfterExchangeLifetime(t *testing
 		"an unprotected processing error must preserve the active Observe exchange")
 	require.True(t, cc.oscoreRequiredResponses.HasToken(token),
 		"an unprotected processing error must preserve the active Observe response requirement")
+	// handleResponse runs the callback of the observation before it returns.
 	cc.handleResponse(writer, processingError)
 	select {
 	case got := <-callback:
-		require.Equal(t, codes.Unauthorized, got.code)
-		require.NoError(t, got.err)
-	case <-time.After(time.Second):
-		t.Fatal("unprotected processing error was not delivered to the active observation")
+		t.Fatalf("unprotected processing error was delivered to the active observation: %v", got.code)
+	default:
 	}
-	_, observationStillActive := cc.observationHandler.GetObservation(message.Token(token).Hash())
+	_, observationStillActive := cc.observationHandler.GetObservationByToken(message.Token(token))
 	require.True(t, observationStillActive, "an unprotected processing error must not cancel the observation")
 
 	nextNotification, err := serverContext.ProtectResponseWithPartialIV(message.Message{
@@ -1111,7 +1112,7 @@ func TestOSCOREOuterBlockwiseObserveResponseIsUnprotectedOnce(t *testing.T) {
 	require.True(t, isOSCOREResponseAlreadyProcessed(response))
 
 	delivered := false
-	cc.tokenHandlerContainer.Store(request.Token().Hash(), func(_ *responsewriter.ResponseWriter[*Conn], got *pool.Message) {
+	cc.tokenHandlerContainer.Store(string(request.Token()), func(_ *responsewriter.ResponseWriter[*Conn], got *pool.Message) {
 		delivered = true
 		observe, observeErr := got.Observe()
 		require.NoError(t, observeErr)
@@ -1245,7 +1246,7 @@ func TestOSCOREOuterBlockwiseProxyResponseDoesNotUnprotectWithoutProcessor(t *te
 		response.SetCode(codes.Content)
 		response.SetToken(req.Token())
 		response.SetOptionBytes(message.OSCORE, nil)
-		handler, ok := cc.tokenHandlerContainer.Load(req.Token().Hash())
+		handler, ok := cc.tokenHandlerContainer.Load(string(req.Token()))
 		if !ok {
 			return fmt.Errorf("response handler is not registered")
 		}
@@ -1998,7 +1999,7 @@ func TestRetransmitCachedOSCOREResponse(t *testing.T) {
 	retransmittedRequest.SetMessage(outerRequest)
 	localAddress := net.ParseIP("203.0.113.42").To4()
 	retransmittedRequest.SetControlMessage(&coapNet.ControlMessage{Dst: localAddress, IfIndex: 9})
-	require.NoError(t, cc.retransmitOSCOREResponse(retransmittedRequest))
+	require.NoError(t, cc.retransmitOSCOREResponse(retransmittedRequest, false))
 	cc.ReleaseMessage(retransmittedRequest)
 
 	got := session.lastWritten()
@@ -2007,7 +2008,7 @@ func TestRetransmitCachedOSCOREResponse(t *testing.T) {
 	require.Equal(t, message.Acknowledgement, got.Type())
 	require.Equal(t, int32(mid), got.MessageID())
 	require.True(t, got.ControlMessage().Src.Equal(localAddress))
-	require.Equal(t, 9, got.ControlMessage().IfIndex)
+	require.Zero(t, got.ControlMessage().IfIndex, "a cached response to a routable peer follows routing, not the arrival interface")
 	require.True(t, got.HasOption(message.OSCORE))
 	body, err := got.ReadBody()
 	require.NoError(t, err)
@@ -2315,7 +2316,7 @@ func TestDuplicateOSCOREConfirmableResponseIsAcknowledged(t *testing.T) {
 	controlMessage := written.ControlMessage()
 	require.NotNil(t, controlMessage)
 	require.True(t, controlMessage.Src.Equal(localAddress))
-	require.Equal(t, 6, controlMessage.IfIndex)
+	require.Zero(t, controlMessage.IfIndex, "routing picks the interface of a reply to a routable peer")
 	cc.ReleaseMessage(duplicate)
 
 	changedOptions, _, err := (message.Options{}).SetObserve(make([]byte, 4), 2)
@@ -2506,6 +2507,110 @@ func TestProtectedRequestCachesEmptyAcknowledgementForRetransmission(t *testing.
 	require.EqualValues(t, 1, handlerCalls.Load(), "duplicate protected request must not invoke the handler again")
 }
 
+// TestProtectedRequestAcknowledgedAfterEmptyAckEviction checks that a
+// retransmitted protected CON request, whose handler sent no response, is
+// acknowledged again after the response cache no longer holds its Empty ACK,
+// and that the handler is not invoked again (RFC 7252 §4.5).
+func TestProtectedRequestAcknowledgedAfterEmptyAckEviction(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		opts []Option
+		// evict removes the Empty ACK of the request from the response cache.
+		evict bool
+	}{
+		{name: "bounded-cache-evicts", evict: true},
+		{name: "response-not-kept", opts: []Option{WithResponseMessageCache(discardingResponseCache{})}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			testProtectedRequestAcknowledgedAfterEmptyAckEviction(t, test.opts, test.evict)
+		})
+	}
+}
+
+func testProtectedRequestAcknowledgedAfterEmptyAckEviction(t *testing.T, opts []Option, evict bool) {
+	const mid = 3457
+	masterSecret := []byte("protected empty ACK eviction test secret")
+	clientContext, err := oscore.NewContext(oscore.ContextConfig{
+		UnsafeVolatileSenderSequence: true,
+		AcceptReplayStateLoss:        true,
+		MasterSecret:                 masterSecret,
+		SenderID:                     []byte("client"),
+		RecipientID:                  []byte("server"),
+	})
+	require.NoError(t, err)
+	serverContext, err := oscore.NewContext(oscore.ContextConfig{
+		UnsafeVolatileSenderSequence: true,
+		AcceptReplayStateLoss:        true,
+		MasterSecret:                 masterSecret,
+		SenderID:                     []byte("server"),
+		RecipientID:                  []byte("client"),
+	})
+	require.NoError(t, err)
+	processor, err := oscore.NewProcessor(oscore.ProcessorConfig{
+		Contexts:        []*oscore.Context{serverContext},
+		PlaintextPolicy: oscore.PlaintextDisabled,
+	})
+	require.NoError(t, err)
+
+	var handlerCalls atomic.Int32
+	callbackErrors := make(chan error, 4)
+	session := newRecordingSession()
+	defer session.Close()
+	cfg := DefaultConfig
+	cfg.OSCORE = processor
+	cfg.Errors = func(err error) { callbackErrors <- err }
+	cfg.ResponseMessageCacheMaxEntries = 1
+	cfg.Handler = func(_ *responsewriter.ResponseWriter[*Conn], _ *pool.Message) {
+		handlerCalls.Add(1)
+	}
+	cc := NewConnWithOpts(session, &cfg, opts...)
+	defer cc.Close()
+
+	protectedRequest, _, err := clientContext.ProtectRequest(message.Message{
+		Code:      codes.GET,
+		Token:     message.Token{0x44},
+		Type:      message.Confirmable,
+		MessageID: mid,
+	})
+	require.NoError(t, err)
+	wireRequest := pool.NewMessage(context.Background())
+	wireRequest.SetMessage(protectedRequest)
+	datagram, err := wireRequest.MarshalWithEncoder(coder.DefaultCoder)
+	require.NoError(t, err)
+
+	require.NoError(t, cc.Process(nil, datagram))
+	require.Eventually(t, func() bool { return session.writtenCount() == 1 }, time.Second, time.Millisecond)
+	firstAck := session.lastWritten()
+	require.NotNil(t, firstAck)
+	require.Equal(t, codes.Empty, firstAck.Code())
+	require.Equal(t, message.Acknowledgement, firstAck.Type())
+
+	if evict {
+		// Another response evicts the Empty ACK from the cache of one entry.
+		other := cc.AcquireMessage(context.Background())
+		other.SetCode(codes.Changed)
+		other.SetType(message.Acknowledgement)
+		other.SetMessageID(7)
+		require.NoError(t, cc.addResponseToCache(7, other))
+		cc.ReleaseMessage(other)
+	}
+	hit, err := cc.getResponseFromCache(mid, pool.NewMessage(context.Background()))
+	require.NoError(t, err)
+	require.False(t, hit, "the Empty ACK is still cached")
+
+	require.NoError(t, cc.Process(nil, datagram))
+	require.Eventually(t, func() bool { return session.writtenCount() == 2 }, time.Second, time.Millisecond)
+	assertNoCallbackErrors(t, callbackErrors)
+	retransmittedAck := session.lastWritten()
+	require.NotNil(t, retransmittedAck)
+	require.Equal(t, codes.Empty, retransmittedAck.Code())
+	require.Equal(t, message.Acknowledgement, retransmittedAck.Type())
+	require.Equal(t, int32(mid), retransmittedAck.MessageID())
+	require.Empty(t, retransmittedAck.Token())
+	require.Empty(t, retransmittedAck.Options())
+	require.EqualValues(t, 1, handlerCalls.Load(), "duplicate protected request must not invoke the handler again")
+}
+
 func TestOSCOREEmptyControlMessagesWithTokenlessExchange(t *testing.T) {
 	for _, test := range []struct {
 		name  string
@@ -2555,7 +2660,7 @@ func TestOSCOREEmptyControlMessagesWithTokenlessExchange(t *testing.T) {
 			require.False(t, handled,
 				"Empty ACK must be matched by Message ID in the transport layer")
 			require.True(t, ack.MatchedByMessageID(),
-				"the matched state must travel with the ACK message into the receive queue")
+				"the matched state must be recorded on the ACK message")
 			cc.ReleaseMessage(ack)
 			require.EqualValues(t, 1, ackHandlerCalled.Load())
 			require.True(t, cc.requiresOSCOREResponse(token),
@@ -2592,7 +2697,7 @@ func TestOSCOREEmptyControlMessagesWithTokenlessExchange(t *testing.T) {
 				cleanup, err = cc.tokenlessHandler.Register(handler)
 				require.NoError(t, err)
 			} else {
-				cc.tokenHandlerContainer.Store(token.Hash(), handler)
+				cc.tokenHandlerContainer.Store(string(token), handler)
 			}
 			responseWriterMessage := cc.AcquireMessage(context.Background())
 			cc.handleResponse(responsewriter.New(responseWriterMessage, cc), response)
@@ -2645,9 +2750,11 @@ func TestOSCOREEmptyResetUsesNormalControlMessagePath(t *testing.T) {
 }
 
 func TestOSCORERejectsMalformedEmptyControlAndUnexpectedPlaintextResponse(t *testing.T) {
-	_, cc, _ := newOSCOREControlMessageTestConn(t)
+	_, cc, session := newOSCOREControlMessageTestConn(t)
 	var reported []error
 	cc.errors = func(err error) { reported = append(reported, err) }
+	// An ACK with code 0.00 and a token is not Empty (RFC 7252 §4.1): it is
+	// silently ignored before OSCORE processing (RFC 7252 §4.2).
 	malformedACK := cc.AcquireMessage(context.Background())
 	malformedACK.SetCode(codes.Empty)
 	malformedACK.SetType(message.Acknowledgement)
@@ -2655,8 +2762,10 @@ func TestOSCORERejectsMalformedEmptyControlAndUnexpectedPlaintextResponse(t *tes
 	malformedACK.SetToken(message.Token{1})
 	malformedDatagram, err := malformedACK.MarshalWithEncoder(coder.DefaultCoder)
 	require.NoError(t, err)
-	require.True(t, cc.processIncomingOSCOREMessage(malformedACK, malformedDatagram))
-	require.ErrorIs(t, reported[len(reported)-1], oscore.ErrInvalidOSCOREMessage)
+	cc.ReleaseMessage(malformedACK)
+	require.NoError(t, cc.Process(nil, malformedDatagram))
+	require.Empty(t, reported)
+	require.Zero(t, session.writtenCount())
 
 	request := cc.AcquireMessage(context.Background())
 	request.SetCode(codes.GET)
@@ -2767,7 +2876,61 @@ func TestOSCOREProcessingErrorResponseUsesRequestControlMessage(t *testing.T) {
 	responseControl := response.ControlMessage()
 	require.NotNil(t, responseControl)
 	require.True(t, responseControl.Src.Equal(requestControl.Dst))
-	require.Equal(t, requestControl.IfIndex, responseControl.IfIndex)
+	require.Zero(t, responseControl.IfIndex, "routing picks the interface of a reply to a routable peer")
+}
+
+// TestOSCORERepliesToLinkLocalPeerUseThePinnedInterface checks that the conn of a link-local peer is
+// pinned by the first datagram it processes, before any handler runs, and that the replies OSCORE
+// builds from a single later datagram, which may be forged on another link, leave through that pin.
+func TestOSCORERepliesToLinkLocalPeerUseThePinnedInterface(t *testing.T) {
+	cc, session := newTestConnWithSession(t)
+	session.raddr = &net.UDPAddr{IP: net.IPv4(169, 254, 10, 20).To4(), Port: 5683}
+	cc.oscoreErrorResponses = true
+	local := net.IPv4(169, 254, 1, 1).To4()
+
+	// An empty ACK for an unknown message ID reaches no handler.
+	require.NoError(t, cc.ProcessNonBlocking(&coapNet.ControlMessage{Dst: local, IfIndex: 2}, []byte{0x60, 0x00, 0x12, 0x34}))
+	require.Equal(t, int64(2), cc.interfaceIndex.Load())
+	forged := &coapNet.ControlMessage{Dst: local, IfIndex: 3}
+	requireLastWrittenOn := func(msg string) {
+		t.Helper()
+		written := session.lastWritten()
+		require.NotNil(t, written, msg)
+		require.Equal(t, 2, written.ControlMessage().GetIfIndex(), msg)
+	}
+
+	request := cc.AcquireMessage(context.Background())
+	defer cc.ReleaseMessage(request)
+	request.SetCode(codes.GET)
+	request.SetType(message.Confirmable)
+	request.SetMessageID(42)
+	request.ResetOptionsTo(message.Options{{ID: message.OSCORE}})
+	request.SetControlMessage(forged)
+	responded, err := cc.respondToOSCOREProcessingError(request, oscore.ErrNoSecurityContext)
+	require.NoError(t, err)
+	require.True(t, responded)
+	requireLastWrittenOn("processing-error response")
+
+	ack := cc.AcquireMessage(context.Background())
+	ack.SetCode(codes.Empty)
+	ack.SetType(message.Acknowledgement)
+	ack.SetMessageID(43)
+	require.NoError(t, cc.addResponseToCache(43, ack))
+	cc.ReleaseMessage(ack)
+	request.SetMessageID(43)
+	require.NoError(t, cc.retransmitCachedOSCOREAcknowledgment(request, false))
+	requireLastWrittenOn("cached acknowledgement")
+
+	response := cc.AcquireMessage(context.Background())
+	response.SetCode(codes.Changed)
+	response.SetType(message.Acknowledgement)
+	response.SetMessageID(44)
+	require.NoError(t, cc.addResponseToCache(44, response))
+	cc.ReleaseMessage(response)
+	request.SetMessageID(44)
+	require.NoError(t, cc.retransmitOSCOREResponse(request, false))
+	requireLastWrittenOn("cached response")
+	require.Equal(t, codes.Changed, session.lastWritten().Code())
 }
 
 func TestInternalOSCOREReplayStoreFailureIsDropped(t *testing.T) {
@@ -2865,4 +3028,791 @@ func assertNoCallbackErrors(t *testing.T, callbackErrors <-chan error) {
 			return
 		}
 	}
+}
+
+// TestUnprotectedResponseKeepsMatchedByMessageID checks that replacing an
+// OSCORE response by its plaintext keeps what the transport recorded on
+// receipt, so that a piggybacked response stays matched to its request.
+func TestUnprotectedResponseKeepsMatchedByMessageID(t *testing.T) {
+	resp := pool.NewMessage(context.Background())
+	resp.SetType(message.Acknowledgement)
+	resp.SetCode(codes.Changed)
+	resp.SetMatchedByMessageID(true)
+	cm := &coapNet.ControlMessage{IfIndex: 3}
+	resp.SetControlMessage(cm)
+
+	setMessagePreservingControlMessage(resp, message.Message{
+		Code:      codes.Content,
+		Type:      message.Acknowledgement,
+		MessageID: resp.MessageID(),
+	})
+
+	require.Equal(t, codes.Content, resp.Code())
+	require.True(t, resp.MatchedByMessageID())
+	require.Same(t, cm, resp.ControlMessage())
+}
+
+func TestOSCOREObservationNotificationCarriesObserverIdentity(t *testing.T) {
+	securityContext, err := oscore.NewContext(oscore.ContextConfig{
+		UnsafeVolatileSenderSequence: true,
+		AcceptReplayStateLoss:        true,
+		MasterSecret:                 []byte("observation notification identity"),
+		SenderID:                     []byte("server"),
+		RecipientID:                  []byte("client"),
+	})
+	require.NoError(t, err)
+	processor, err := oscore.NewProcessor(oscore.ProcessorConfig{Contexts: []*oscore.Context{securityContext}})
+	require.NoError(t, err)
+	cfg := DefaultConfig
+	cfg.OSCORE = processor
+	cc := NewConnWithOpts(newRecordingSession(), &cfg)
+	defer cc.Close()
+	const token = "\x7a"
+	cc.oscoreObservations[token] = udpOSCORERequestContext{context: securityContext}
+
+	notification := func(tok string, code codes.Code, observe bool) *pool.Message {
+		msg := cc.AcquireMessage(context.Background())
+		t.Cleanup(func() { cc.ReleaseMessage(msg) })
+		msg.SetCode(code)
+		msg.SetToken(message.Token(tok))
+		if observe {
+			msg.SetObserve(2)
+		}
+		return msg
+	}
+
+	// A notification, and a response without Observe that ends the
+	// observation, get the identity of the observer.
+	for _, msg := range []*pool.Message{notification(token, codes.Content, true), notification(token, codes.NotFound, false)} {
+		ctx := msg.Context()
+		restore := cc.withObservationRequestInfo(msg)
+		info, ok := oscore.RequestInfoFromContext(msg.Context())
+		require.True(t, ok)
+		require.True(t, info.Protected)
+		require.Equal(t, []byte("client"), info.RecipientID)
+		restore()
+		require.Equal(t, ctx, msg.Context())
+	}
+
+	for name, msg := range map[string]*pool.Message{
+		"no observation": notification("\x7b", codes.Content, true),
+		"request":        notification(token, codes.FETCH, true),
+		"request info set": func() *pool.Message {
+			m := notification(token, codes.Content, true)
+			m.SetContext(oscore.ContextWithRequestInfo(m.Context(), oscore.RequestInfo{}))
+			return m
+		}(),
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := msg.Context()
+			cc.withObservationRequestInfo(msg)()
+			require.Equal(t, ctx, msg.Context())
+			info, _ := oscore.RequestInfoFromContext(msg.Context())
+			require.False(t, info.Protected)
+		})
+	}
+}
+
+// A retransmitted protected confirmable response is acknowledged again also
+// after the bounded response cache evicted its Empty ACK, whether the ACK was
+// cached before or after the response was recorded.
+func TestDuplicateOSCOREConfirmableResponseAcknowledgedAfterEviction(t *testing.T) {
+	for _, order := range []oscoreAckOrder{ackBeforeRecord, ackAfterRecord, ackEvictedBeforeRecord} {
+		t.Run(string(order), func(t *testing.T) {
+			testDuplicateOSCOREResponseAcknowledgedAfterEviction(t, order)
+		})
+	}
+}
+
+type oscoreAckOrder string
+
+const (
+	ackBeforeRecord        oscoreAckOrder = "ack-before-record"
+	ackAfterRecord         oscoreAckOrder = "ack-after-record"
+	ackEvictedBeforeRecord oscoreAckOrder = "ack-evicted-before-record"
+)
+
+func testDuplicateOSCOREResponseAcknowledgedAfterEviction(t *testing.T, order oscoreAckOrder) {
+	const mid = 1234
+	masterSecret := []byte("duplicate OSCORE response test secret")
+	clientContext, err := oscore.NewContext(oscore.ContextConfig{
+		UnsafeVolatileSenderSequence: true,
+		AcceptReplayStateLoss:        true,
+		MasterSecret:                 masterSecret,
+		SenderID:                     []byte("client"),
+		RecipientID:                  []byte("server"),
+	})
+	require.NoError(t, err)
+	serverContext, err := oscore.NewContext(oscore.ContextConfig{
+		UnsafeVolatileSenderSequence: true,
+		AcceptReplayStateLoss:        true,
+		MasterSecret:                 masterSecret,
+		SenderID:                     []byte("server"),
+		RecipientID:                  []byte("client"),
+	})
+	require.NoError(t, err)
+	processor, err := oscore.NewProcessor(oscore.ProcessorConfig{Contexts: []*oscore.Context{clientContext}})
+	require.NoError(t, err)
+	observeOptions, _, err := (message.Options{}).SetObserve(nil, 0)
+	require.NoError(t, err)
+	outerRequest, exchange, err := clientContext.ProtectRequest(message.Message{
+		Code:      codes.GET,
+		Token:     message.Token{1},
+		Options:   observeOptions,
+		Type:      message.Confirmable,
+		MessageID: 1,
+	})
+	require.NoError(t, err)
+	_, serverExchange, err := serverContext.UnprotectRequest(outerRequest)
+	require.NoError(t, err)
+	notificationOptions, _, err := (message.Options{}).SetObserve(make([]byte, 4), 1)
+	require.NoError(t, err)
+	notification, err := serverContext.ProtectResponseWithPartialIV(message.Message{
+		Code:      codes.Content,
+		Token:     outerRequest.Token,
+		Options:   notificationOptions,
+		Type:      message.Confirmable,
+		MessageID: mid,
+	}, serverExchange)
+	require.NoError(t, err)
+	wireMessage := pool.NewMessage(context.Background())
+	wireMessage.SetMessage(notification)
+	datagram, err := wireMessage.MarshalWithEncoder(coder.DefaultCoder)
+	require.NoError(t, err)
+
+	session := newRecordingSession()
+	defer session.Close()
+	cfg := DefaultConfig
+	cfg.OSCORE = processor
+	cfg.Errors = func(error) {}
+	cfg.ResponseMessageCacheMaxEntries = 1
+	cc := NewConnWithOpts(session, &cfg)
+	cc.oscoreExchanges[string(outerRequest.Token)] = udpOSCOREExchange{
+		context:  clientContext,
+		exchange: exchange,
+		observe:  true,
+	}
+	cacheAck := func() {
+		ack := cc.AcquireMessage(context.Background())
+		ack.SetCode(codes.Empty)
+		ack.SetType(message.Acknowledgement)
+		ack.SetMessageID(mid)
+		require.NoError(t, cc.addResponseToCache(mid, ack))
+		cc.ReleaseMessage(ack)
+	}
+	// Another response evicts the Empty ACK from the cache of one entry.
+	evictAck := func() {
+		other := cc.AcquireMessage(context.Background())
+		other.SetCode(codes.Changed)
+		other.SetType(message.Acknowledgement)
+		other.SetMessageID(7)
+		require.NoError(t, cc.addResponseToCache(7, other))
+		cc.ReleaseMessage(other)
+	}
+	record := func() {
+		first := cc.AcquireMessage(context.Background())
+		first.SetMessage(notification)
+		require.False(t, cc.processIncomingOSCOREMessage(first, datagram))
+		cc.ReleaseMessage(first)
+	}
+	switch order {
+	case ackBeforeRecord:
+		cacheAck()
+		record()
+		evictAck()
+	case ackAfterRecord:
+		record()
+		cacheAck()
+		evictAck()
+	case ackEvictedBeforeRecord:
+		cacheAck()
+		evictAck()
+		record()
+	}
+	hit, err := cc.getResponseFromCache(mid, pool.NewMessage(context.Background()))
+	require.NoError(t, err)
+	require.False(t, hit, "the Empty ACK was not evicted")
+
+	duplicate := cc.AcquireMessage(context.Background())
+	duplicate.SetMessage(notification)
+	localAddress := net.ParseIP("203.0.113.12").To4()
+	duplicate.SetControlMessage(&coapNet.ControlMessage{Dst: localAddress, IfIndex: 6})
+	require.True(t, cc.processIncomingOSCOREMessage(duplicate, datagram))
+	cc.ReleaseMessage(duplicate)
+	require.Equal(t, 1, session.writtenCount())
+	written := session.lastWritten()
+	require.Equal(t, codes.Empty, written.Code())
+	require.Equal(t, message.Acknowledgement, written.Type())
+	require.Equal(t, int32(mid), written.MessageID())
+	require.Empty(t, written.Token())
+	controlMessage := written.ControlMessage()
+	require.NotNil(t, controlMessage)
+	require.True(t, controlMessage.Src.Equal(localAddress))
+	require.Zero(t, controlMessage.IfIndex, "routing picks the interface of a reply to a routable peer")
+	require.NoError(t, cc.Close())
+}
+
+// A protected CON response that reuses the Message ID of a peer's request whose
+// response is cached, or was evicted from the cache, is a duplicate of that
+// request: its first copy and its retransmission both get an Empty ACK, never
+// the cached response (RFC 7252 §4.5, §5.2.1).
+func TestOSCOREConfirmableResponseReusingRequestMessageIDIsAcknowledged(t *testing.T) {
+	for _, variant := range []reusedMIDCache{
+		reusedMIDCached, reusedMIDEvicted, reusedMIDCustomCache, reusedMIDNone,
+		reusedMIDExpiredAfterFirst, reusedMIDEvictedExpiredAfterFirst, reusedMIDDroppedAfterFirst,
+	} {
+		t.Run(string(variant), func(t *testing.T) {
+			testOSCOREConfirmableResponseReusingRequestMessageID(t, variant)
+		})
+	}
+}
+
+// reusedMIDCache is how the response to the request whose Message ID is reused
+// is kept.
+type reusedMIDCache string
+
+const (
+	reusedMIDCached      reusedMIDCache = "cached"
+	reusedMIDEvicted     reusedMIDCache = "evicted"
+	reusedMIDCustomCache reusedMIDCache = "custom"
+	// reusedMIDNone: no request used the Message ID, so the response is not a
+	// duplicate and is processed.
+	reusedMIDNone reusedMIDCache = "none"
+	// reusedMIDExpiredAfterFirst: the cached response expires after the first
+	// copy got its Empty ACK.
+	reusedMIDExpiredAfterFirst reusedMIDCache = "expired-after-first"
+	// reusedMIDEvictedExpiredAfterFirst: the cached response was evicted, and
+	// the record of its eviction expires after the first copy got its Empty
+	// ACK.
+	reusedMIDEvictedExpiredAfterFirst reusedMIDCache = "evicted-expired-after-first"
+	// reusedMIDDroppedAfterFirst: a custom cache drops the response once the
+	// first copy has looked it up.
+	reusedMIDDroppedAfterFirst reusedMIDCache = "dropped-after-first"
+)
+
+func testOSCOREConfirmableResponseReusingRequestMessageID(t *testing.T, variant reusedMIDCache) {
+	const mid = 1234
+	masterSecret := []byte("duplicate OSCORE response test secret")
+	clientContext, err := oscore.NewContext(oscore.ContextConfig{
+		UnsafeVolatileSenderSequence: true,
+		AcceptReplayStateLoss:        true,
+		MasterSecret:                 masterSecret,
+		SenderID:                     []byte("client"),
+		RecipientID:                  []byte("server"),
+	})
+	require.NoError(t, err)
+	serverContext, err := oscore.NewContext(oscore.ContextConfig{
+		UnsafeVolatileSenderSequence: true,
+		AcceptReplayStateLoss:        true,
+		MasterSecret:                 masterSecret,
+		SenderID:                     []byte("server"),
+		RecipientID:                  []byte("client"),
+	})
+	require.NoError(t, err)
+	processor, err := oscore.NewProcessor(oscore.ProcessorConfig{Contexts: []*oscore.Context{clientContext}})
+	require.NoError(t, err)
+	observeOptions, _, err := (message.Options{}).SetObserve(nil, 0)
+	require.NoError(t, err)
+	outerRequest, exchange, err := clientContext.ProtectRequest(message.Message{
+		Code:      codes.GET,
+		Token:     message.Token{1},
+		Options:   observeOptions,
+		Type:      message.Confirmable,
+		MessageID: 1,
+	})
+	require.NoError(t, err)
+	_, serverExchange, err := serverContext.UnprotectRequest(outerRequest)
+	require.NoError(t, err)
+	notificationOptions, _, err := (message.Options{}).SetObserve(make([]byte, 4), 1)
+	require.NoError(t, err)
+	notification, err := serverContext.ProtectResponseWithPartialIV(message.Message{
+		Code:      codes.Content,
+		Token:     outerRequest.Token,
+		Options:   notificationOptions,
+		Type:      message.Confirmable,
+		MessageID: mid,
+	}, serverExchange)
+	require.NoError(t, err)
+	wireMessage := pool.NewMessage(context.Background())
+	wireMessage.SetMessage(notification)
+	datagram, err := wireMessage.MarshalWithEncoder(coder.DefaultCoder)
+	require.NoError(t, err)
+
+	session := newRecordingSession()
+	defer session.Close()
+	completed := make(chan struct{}, 1)
+	cfg := DefaultConfig
+	cfg.OSCORE = processor
+	cfg.Errors = func(error) {}
+	cfg.ProcessReceivedMessage = func(req *pool.Message, cc *Conn, handler config.HandlerFunc[*Conn]) {
+		cc.ProcessReceivedMessageWithHandler(req, handler)
+		completed <- struct{}{}
+	}
+	var opts []Option
+	switch variant {
+	case reusedMIDEvicted, reusedMIDEvictedExpiredAfterFirst:
+		cfg.ResponseMessageCacheMaxEntries = 1
+	case reusedMIDCustomCache:
+		opts = append(opts, WithResponseMessageCache(newMapResponseCache()))
+	case reusedMIDDroppedAfterFirst:
+		opts = append(opts, WithResponseMessageCache(&evictingResponseCache{responses: make(map[string][]byte)}))
+	}
+	cc := NewConnWithOpts(session, &cfg, opts...)
+	defer func() { require.NoError(t, cc.Close()) }()
+	cc.oscoreExchanges[string(outerRequest.Token)] = udpOSCOREExchange{
+		context:  clientContext,
+		exchange: exchange,
+		observe:  true,
+	}
+	if variant == reusedMIDNone {
+		// The response matches no observation, so it is processed and rejected.
+		processAndWait(t, cc, completed, datagram)
+		require.Equal(t, 1, session.writtenCount())
+		require.Equal(t, message.Reset, session.lastWritten().Type())
+		// Nothing tells that the first copy was acknowledged, so its
+		// retransmission is not.
+		require.NoError(t, cc.Process(nil, datagram))
+		require.Equal(t, 1, session.writtenCount())
+		return
+	}
+	// The peer's request mid was answered with a piggybacked response.
+	cachePiggybackedResponse(t, cc, mid)
+	if variant == reusedMIDEvicted || variant == reusedMIDEvictedExpiredAfterFirst {
+		cachePiggybackedResponse(t, cc, mid+1)
+		require.Equal(t, responseEvicted, cc.responseStateOf(mid, time.Now()))
+	}
+
+	// The first copy is a duplicate of the request.
+	processAndWait(t, cc, completed, datagram)
+	require.Equal(t, 1, session.writtenCount())
+	requireEmptyAck(t, session.lastWritten(), mid)
+
+	switch variant {
+	case reusedMIDExpiredAfterFirst, reusedMIDEvictedExpiredAfterFirst:
+		cc.responseMsgCache.CheckExpirations(time.Now().Add(ExchangeLifetime + time.Second))
+		require.Equal(t, responseUnknown, cc.responseStateOf(mid, time.Now()))
+		fallthrough
+	case reusedMIDDroppedAfterFirst:
+		hit, errL := cc.getResponseFromCache(mid, pool.NewMessage(context.Background()))
+		require.NoError(t, errL)
+		require.False(t, hit, "the cached response is still held")
+	}
+
+	// Its retransmission, after the first Empty ACK was lost.
+	require.NoError(t, cc.Process(nil, datagram))
+	require.Equal(t, 2, session.writtenCount())
+	requireEmptyAck(t, session.lastWritten(), mid)
+}
+
+// unknownInnerCriticalOptions are critical options that no layer knows. OSCORE
+// treats unknown options as Class E, so they travel encrypted.
+var unknownInnerCriticalOptions = []message.OptionID{65001, 65003, 65005}
+
+type badOptionTestConn struct {
+	client         *oscore.Context
+	cc             *Conn
+	session        *recordingSession
+	handlerCalls   *atomic.Int32
+	callbackErrors chan error
+}
+
+func newBadOptionTestConn(t *testing.T, plaintextPolicy oscore.PlaintextPolicy, opts ...Option) badOptionTestConn {
+	t.Helper()
+	masterSecret := []byte("protected bad option response test")
+	clientContext, err := oscore.NewContext(oscore.ContextConfig{
+		UnsafeVolatileSenderSequence: true,
+		AcceptReplayStateLoss:        true,
+		MasterSecret:                 masterSecret,
+		SenderID:                     []byte("client"),
+		RecipientID:                  []byte("server"),
+	})
+	require.NoError(t, err)
+	serverContext, err := oscore.NewContext(oscore.ContextConfig{
+		UnsafeVolatileSenderSequence: true,
+		AcceptReplayStateLoss:        true,
+		MasterSecret:                 masterSecret,
+		SenderID:                     []byte("server"),
+		RecipientID:                  []byte("client"),
+	})
+	require.NoError(t, err)
+	processor, err := oscore.NewProcessor(oscore.ProcessorConfig{
+		Contexts:        []*oscore.Context{serverContext},
+		PlaintextPolicy: plaintextPolicy,
+	})
+	require.NoError(t, err)
+	tc := badOptionTestConn{
+		client:         clientContext,
+		session:        newRecordingSession(),
+		handlerCalls:   new(atomic.Int32),
+		callbackErrors: make(chan error, 8),
+	}
+	cfg := DefaultConfig
+	cfg.OSCORE = processor
+	cfg.Errors = func(err error) { tc.callbackErrors <- err }
+	cfg.Handler = func(*responsewriter.ResponseWriter[*Conn], *pool.Message) {
+		tc.handlerCalls.Add(1)
+	}
+	tc.cc = NewConnWithOpts(tc.session, &cfg, opts...)
+	t.Cleanup(func() {
+		_ = tc.cc.Close()
+		tc.session.Close()
+	})
+	return tc
+}
+
+func unknownCriticalOptions(t *testing.T, observe *uint32) message.Options {
+	t.Helper()
+	options := make(message.Options, 0, len(unknownInnerCriticalOptions)+1)
+	if observe != nil {
+		var err error
+		options, _, err = options.SetObserve(make([]byte, 4), *observe)
+		require.NoError(t, err)
+	}
+	for _, id := range unknownInnerCriticalOptions {
+		options = append(options, message.Option{ID: id, Value: []byte{1}})
+	}
+	return options
+}
+
+func (tc badOptionTestConn) protectedDatagram(t *testing.T, request message.Message) ([]byte, oscore.Exchange) {
+	t.Helper()
+	protectedRequest, exchange, err := tc.client.ProtectRequest(request)
+	require.NoError(t, err)
+	for _, id := range unknownInnerCriticalOptions {
+		require.False(t, protectedRequest.Options.HasOption(id), "option %d must be an inner option", id)
+	}
+	wireRequest := pool.NewMessage(context.Background())
+	wireRequest.SetMessage(protectedRequest)
+	datagram, err := wireRequest.MarshalWithEncoder(coder.DefaultCoder)
+	require.NoError(t, err)
+	return datagram, exchange
+}
+
+// requireProtectedBadOption checks that response is a protected 4.02 that
+// tells nothing about the inner options, and returns its wire form.
+func (tc badOptionTestConn) requireProtectedBadOption(t *testing.T, response *pool.Message, exchange oscore.Exchange) []byte {
+	t.Helper()
+	require.NotNil(t, response)
+	require.True(t, response.HasOption(message.OSCORE), "the Bad Option reply must be protected")
+	responseWire, err := response.MarshalWithEncoder(coder.DefaultCoder)
+	require.NoError(t, err)
+	require.NotContains(t, string(responseWire), "unknown critical option")
+	for _, id := range unknownInnerCriticalOptions {
+		require.False(t, response.HasOption(id))
+		require.NotContains(t, string(responseWire), strconv.Itoa(int(id)))
+	}
+	outer, err := udpPoolMessageToOSCOREMessage(response)
+	require.NoError(t, err)
+	plaintext, err := tc.client.UnprotectResponse(outer, exchange)
+	require.NoError(t, err)
+	require.Equal(t, codes.BadOption, plaintext.Code)
+	require.Empty(t, plaintext.Payload)
+	return responseWire
+}
+
+func TestOSCORERequestWithUnknownInnerCriticalOptionGetsProtectedBadOption(t *testing.T) {
+	const mid = 0x4325
+	tc := newBadOptionTestConn(t, oscore.PlaintextDisabled)
+	datagram, exchange := tc.protectedDatagram(t, message.Message{
+		Code:      codes.GET,
+		Token:     message.Token{0x47},
+		Type:      message.Confirmable,
+		MessageID: mid,
+		Options:   unknownCriticalOptions(t, nil),
+	})
+
+	require.NoError(t, tc.cc.Process(nil, datagram))
+	require.Equal(t, 1, tc.session.writtenCount())
+	response := tc.session.lastWritten()
+	responseWire := tc.requireProtectedBadOption(t, response, exchange)
+	require.Equal(t, message.Acknowledgement, response.Type())
+	require.Equal(t, int32(mid), response.MessageID())
+	require.Equal(t, message.Token{0x47}, response.Token())
+	// Without Observe, the reply uses the request's nonce and has no inner
+	// options and no payload, so it is no larger than the request.
+	require.LessOrEqual(t, len(responseWire), len(datagram))
+
+	// A retransmission of the request gets the same protected reply.
+	require.NoError(t, tc.cc.Process(nil, datagram))
+	require.Equal(t, 2, tc.session.writtenCount())
+	retransmittedWire, err := tc.session.lastWritten().MarshalWithEncoder(coder.DefaultCoder)
+	require.NoError(t, err)
+	require.Equal(t, responseWire, retransmittedWire)
+	require.Zero(t, tc.handlerCalls.Load())
+	assertNoCallbackErrors(t, tc.callbackErrors)
+}
+
+func TestOSCORENonConfirmableRequestWithUnknownInnerCriticalOptionIsDropped(t *testing.T) {
+	tc := newBadOptionTestConn(t, oscore.PlaintextDisabled)
+	datagram, _ := tc.protectedDatagram(t, message.Message{
+		Code:      codes.GET,
+		Token:     message.Token{0x48},
+		Type:      message.NonConfirmable,
+		MessageID: 0x4326,
+		Options:   unknownCriticalOptions(t, nil),
+	})
+
+	// RFC 7252 section 5.4.1: a NON message with an unrecognized critical
+	// option is rejected silently, as for a plaintext request.
+	require.NoError(t, tc.cc.Process(nil, datagram))
+	require.Zero(t, tc.session.writtenCount())
+	require.Zero(t, tc.handlerCalls.Load())
+	assertNoCallbackErrors(t, tc.callbackErrors)
+}
+
+// The request monitor runs before the unrecognized critical option check and
+// sees the decrypted request, with its inner options.
+func TestRequestMonitorSeesProtectedRequestWithUnknownInnerCriticalOption(t *testing.T) {
+	for _, drop := range []bool{true, false} {
+		t.Run(fmt.Sprintf("drop=%v", drop), func(t *testing.T) {
+			var monitorCalls atomic.Int32
+			tc := newBadOptionTestConn(t, oscore.PlaintextDisabled, WithRequestMonitor(func(_ *Conn, req *pool.Message) (bool, error) {
+				for _, id := range unknownInnerCriticalOptions {
+					if !req.HasOption(id) {
+						return false, fmt.Errorf("the monitor does not see inner option %d", id)
+					}
+				}
+				monitorCalls.Add(1)
+				return drop, nil
+			}))
+			datagram, exchange := tc.protectedDatagram(t, message.Message{
+				Code:      codes.GET,
+				Token:     message.Token{0x4b},
+				Type:      message.Confirmable,
+				MessageID: 0x4328,
+				Options:   unknownCriticalOptions(t, nil),
+			})
+
+			require.NoError(t, tc.cc.Process(nil, datagram))
+			require.Equal(t, int32(1), monitorCalls.Load())
+			if drop {
+				require.Zero(t, tc.session.writtenCount(), "a dropped request gets no 4.02")
+			} else {
+				require.Equal(t, 1, tc.session.writtenCount())
+				tc.requireProtectedBadOption(t, tc.session.lastWritten(), exchange)
+			}
+			require.Zero(t, tc.handlerCalls.Load())
+			assertNoCallbackErrors(t, tc.callbackErrors)
+		})
+	}
+}
+
+func TestPlaintextRequestWithUnknownCriticalOptionGetsDiagnostic(t *testing.T) {
+	tc := newBadOptionTestConn(t, oscore.PlaintextAllowed)
+	request := pool.NewMessage(context.Background())
+	request.SetMessage(message.Message{
+		Code:      codes.GET,
+		Token:     message.Token{0x49},
+		Type:      message.Confirmable,
+		MessageID: 0x4327,
+		// The Uri-Path leaves room in the size-bounded reply for the full
+		// diagnostic.
+		Options: message.Options{
+			{ID: message.URIPath, Value: []byte("a-path-long-enough-for-the-diagnostic")},
+			{ID: 65001, Value: []byte{1}},
+		},
+	})
+	datagram, err := request.MarshalWithEncoder(coder.DefaultCoder)
+	require.NoError(t, err)
+
+	require.NoError(t, tc.cc.Process(nil, datagram))
+	require.Equal(t, 1, tc.session.writtenCount())
+	response := tc.session.lastWritten()
+	require.Equal(t, codes.BadOption, response.Code())
+	require.False(t, response.HasOption(message.OSCORE))
+	responseWire, err := response.MarshalWithEncoder(coder.DefaultCoder)
+	require.NoError(t, err)
+	require.LessOrEqual(t, len(responseWire), len(datagram))
+	body, err := response.ReadBody()
+	require.NoError(t, err)
+	require.Equal(t, "unknown critical option(s): 65001", string(body))
+	require.Zero(t, tc.handlerCalls.Load())
+}
+
+func TestOSCOREBadOptionReregistrationKeepsObservation(t *testing.T) {
+	token := message.Token{0x4a}
+	tc := newBadOptionTestConn(t, oscore.PlaintextDisabled)
+	key := oscore.ExchangeTrackerKey(token)
+
+	// Register the observation.
+	observeRegister := uint32(0)
+	registerOptions, _, err := (message.Options{}).SetObserve(make([]byte, 4), observeRegister)
+	require.NoError(t, err)
+	datagram, _ := tc.protectedDatagram(t, message.Message{
+		Code: codes.GET, Token: token, Type: message.Confirmable, MessageID: 0x4328,
+		Options: registerOptions,
+	})
+	request := tc.cc.AcquireMessage(context.Background())
+	_, err = request.UnmarshalWithDecoder(coder.DefaultCoder, datagram)
+	require.NoError(t, err)
+	drop, err := tc.cc.processIncomingOSCORERequest(request, datagram)
+	require.NoError(t, err)
+	require.False(t, drop)
+	responseOptions, _, err := (message.Options{}).SetObserve(make([]byte, 4), 1)
+	require.NoError(t, err)
+	response := tc.cc.AcquireMessage(context.Background())
+	response.SetCode(codes.Content)
+	response.SetToken(token)
+	response.ResetOptionsTo(responseOptions)
+	require.NoError(t, tc.cc.protectResponseForRequest(request, response))
+	tc.cc.ReleaseMessage(response)
+	tc.cc.ReleaseMessage(request)
+	tc.cc.oscoreMu.Lock()
+	_, observed := tc.cc.oscoreObservations[key]
+	tc.cc.oscoreMu.Unlock()
+	require.True(t, observed)
+
+	// A re-registration with the same token and an unknown critical option is
+	// rejected before the handler, so it must not end the observation.
+	datagram, exchange := tc.protectedDatagram(t, message.Message{
+		Code: codes.GET, Token: token, Type: message.Confirmable, MessageID: 0x4329,
+		Options: unknownCriticalOptions(t, &observeRegister),
+	})
+	require.NoError(t, tc.cc.Process(nil, datagram))
+	require.Equal(t, 1, tc.session.writtenCount())
+	tc.requireProtectedBadOption(t, tc.session.lastWritten(), exchange)
+	tc.cc.oscoreMu.Lock()
+	_, observed = tc.cc.oscoreObservations[key]
+	tc.cc.oscoreMu.Unlock()
+	require.True(t, observed, "the rejected re-registration must keep the observation")
+
+	// The next notification is still protected.
+	notificationOptions, _, err := (message.Options{}).SetObserve(make([]byte, 4), 2)
+	require.NoError(t, err)
+	notification := tc.cc.AcquireMessage(context.Background())
+	defer tc.cc.ReleaseMessage(notification)
+	notification.SetCode(codes.Content)
+	notification.SetToken(token)
+	notification.ResetOptionsTo(notificationOptions)
+	notification.SetBody(bytes.NewReader([]byte("representation")))
+	protected, _, err := tc.cc.protectOutgoingRequest(notification)
+	require.NoError(t, err)
+	require.True(t, protected.HasOption(message.OSCORE), "the notification must stay protected")
+	body, err := protected.ReadBody()
+	require.NoError(t, err)
+	require.NotContains(t, string(body), "representation")
+	require.Zero(t, tc.handlerCalls.Load())
+	assertNoCallbackErrors(t, tc.callbackErrors)
+}
+
+type storeFailingResponseCache struct {
+	MessageCache
+	err error
+}
+
+func (c storeFailingResponseCache) Store(string, *pool.Message) error {
+	return c.err
+}
+
+func TestOSCOREBadOptionReplyIsSentWhenCachingFails(t *testing.T) {
+	tc := newBadOptionTestConn(t, oscore.PlaintextDisabled)
+	cacheErr := errors.New("response cache unavailable")
+	tc.cc.responseMsgCache = storeFailingResponseCache{MessageCache: newMessageCache(), err: cacheErr}
+	datagram, exchange := tc.protectedDatagram(t, message.Message{
+		Code:      codes.GET,
+		Token:     message.Token{0x4b},
+		Type:      message.Confirmable,
+		MessageID: 0x432a,
+		Options:   unknownCriticalOptions(t, nil),
+	})
+
+	require.NoError(t, tc.cc.Process(nil, datagram))
+	require.Equal(t, 1, tc.session.writtenCount())
+	tc.requireProtectedBadOption(t, tc.session.lastWritten(), exchange)
+	select {
+	case err := <-tc.callbackErrors:
+		require.ErrorIs(t, err, cacheErr)
+	default:
+		require.FailNow(t, "the cache error was not reported")
+	}
+	require.NoError(t, tc.session.ctx.Err())
+}
+
+func TestOSCOREBadOptionProtectionFailureSendsNothing(t *testing.T) {
+	tc := newBadOptionTestConn(t, oscore.PlaintextDisabled)
+	datagram, _ := tc.protectedDatagram(t, message.Message{
+		Code:      codes.GET,
+		Token:     message.Token{0x4c},
+		Type:      message.Confirmable,
+		MessageID: 0x432b,
+		Options:   unknownCriticalOptions(t, nil),
+	})
+	request := tc.cc.AcquireMessage(context.Background())
+	_, err := request.UnmarshalWithDecoder(coder.DefaultCoder, datagram)
+	require.NoError(t, err)
+	drop, err := tc.cc.processIncomingOSCORERequest(request, datagram)
+	require.NoError(t, err)
+	require.False(t, drop)
+	// Use up the single response the exchange allows, so that protecting the
+	// 4.02 fails.
+	consumed := tc.cc.AcquireMessage(context.Background())
+	defer tc.cc.ReleaseMessage(consumed)
+	consumed.SetCode(codes.Content)
+	consumed.SetToken(request.Token())
+	require.NoError(t, tc.cc.protectResponseForRequest(request, consumed))
+
+	handled, err := tc.cc.processUnknownCriticalOptions(request, len(datagram))
+	require.True(t, handled)
+	require.NoError(t, err, "a protection failure must not end the session")
+	require.Zero(t, tc.session.writtenCount(), "nothing may be sent unprotected")
+	select {
+	case err := <-tc.callbackErrors:
+		require.ErrorIs(t, err, oscore.ErrReplay)
+	default:
+		require.FailNow(t, "the protection error was not reported")
+	}
+	require.NoError(t, tc.session.ctx.Err())
+}
+
+// A 2.00 response (RFC 7252 section 12.1.2 leaves it unassigned) to an OSCORE
+// request is protected like any other response (RFC 8613 section 8.3). For an
+// Observe registration it registers the observation, and a later notification
+// with that code is protected with it (RFC 8613 section 4.1.3.5).
+func TestOSCOREObservationWithUnassignedSuccessCodeIsProtected(t *testing.T) {
+	token := message.Token{0x4b}
+	tc := newBadOptionTestConn(t, oscore.PlaintextDisabled)
+	key := oscore.ExchangeTrackerKey(token)
+
+	registerOptions, _, err := (message.Options{}).SetObserve(make([]byte, 4), 0)
+	require.NoError(t, err)
+	datagram, _ := tc.protectedDatagram(t, message.Message{
+		Code: codes.GET, Token: token, Type: message.Confirmable, MessageID: 0x432a,
+		Options: registerOptions,
+	})
+	request := tc.cc.AcquireMessage(context.Background())
+	defer tc.cc.ReleaseMessage(request)
+	_, err = request.UnmarshalWithDecoder(coder.DefaultCoder, datagram)
+	require.NoError(t, err)
+	drop, err := tc.cc.processIncomingOSCORERequest(request, datagram)
+	require.NoError(t, err)
+	require.False(t, drop)
+	responseOptions, _, err := (message.Options{}).SetObserve(make([]byte, 4), 1)
+	require.NoError(t, err)
+	response := tc.cc.AcquireMessage(context.Background())
+	defer tc.cc.ReleaseMessage(response)
+	response.SetCode(codes.ResponseClassMin)
+	response.SetToken(token)
+	response.ResetOptionsTo(responseOptions)
+	response.SetBody(bytes.NewReader([]byte("registered")))
+	require.NoError(t, tc.cc.protectResponseForRequest(request, response))
+	require.True(t, response.HasOption(message.OSCORE), "the response was not protected")
+	tc.cc.oscoreMu.Lock()
+	_, observed := tc.cc.oscoreObservations[key]
+	tc.cc.oscoreMu.Unlock()
+	require.True(t, observed, "the registration was not recorded")
+
+	notificationOptions, _, err := (message.Options{}).SetObserve(make([]byte, 4), 2)
+	require.NoError(t, err)
+	notification := tc.cc.AcquireMessage(context.Background())
+	defer tc.cc.ReleaseMessage(notification)
+	notification.SetCode(codes.ResponseClassMin)
+	notification.SetToken(token)
+	notification.ResetOptionsTo(notificationOptions)
+	notification.SetBody(bytes.NewReader([]byte("representation")))
+	protected, _, err := tc.cc.protectOutgoingRequest(notification)
+	require.NoError(t, err)
+	require.True(t, protected.HasOption(message.OSCORE), "the notification was not protected")
+	body, err := protected.ReadBody()
+	require.NoError(t, err)
+	require.NotContains(t, string(body), "representation")
 }

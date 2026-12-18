@@ -16,7 +16,7 @@ func TestOSCOREProxyAllowsOSCOREOptionToReachHandler(t *testing.T) {
 	})
 	conn := &Conn{oscoreProxy: true}
 
-	handled, err := conn.processUnknownCriticalOptions(request)
+	handled, err := conn.processUnknownCriticalOptions(request, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -47,7 +47,7 @@ func TestOSCOREProxyAndOuterBlockwiseAllowEDHOCOption(t *testing.T) {
 					{ID: message.Block1, Value: []byte{0x0e}},
 				},
 			})
-			handled, err := conn.processUnknownCriticalOptions(request)
+			handled, err := conn.processUnknownCriticalOptions(request, 0)
 			if err != nil {
 				t.Fatal(err)
 			}

@@ -4,6 +4,7 @@ package blockwise
 // and its transfer state live in the independent qblock package.
 
 import (
+	"context"
 	"io"
 	"net"
 
@@ -43,17 +44,25 @@ type QBlockTransport = qblock.Transport
 
 // Q-Block errors are shared with the dedicated qblock package.
 var (
-	ErrInvalidMissingBlocks = qblock.ErrInvalidMissingBlocks
-	ErrQBlockInvalidSize    = qblock.ErrQBlockInvalidSize
-	ErrQBlockInvalidNUM     = qblock.ErrQBlockInvalidNUM
-	ErrQBlockIncomplete     = qblock.ErrQBlockIncomplete
-	ErrQBlockConflict       = qblock.ErrQBlockConflict
-	ErrQBlockTooLarge       = qblock.ErrQBlockTooLarge
-	ErrQBlockScheduleFull   = qblock.ErrQBlockScheduleFull
-	ErrQBlockInvalidMode    = qblock.ErrQBlockInvalidMode
-	ErrQBlockNeedsBlockwise = qblock.ErrQBlockNeedsBlockwise
-	ErrQBlockDisabled       = qblock.ErrQBlockDisabled
-	ErrQBlockUnsupported    = qblock.ErrQBlockUnsupported
+	ErrInvalidMissingBlocks    = qblock.ErrInvalidMissingBlocks
+	ErrQBlockInvalidSize       = qblock.ErrQBlockInvalidSize
+	ErrQBlockInvalidNUM        = qblock.ErrQBlockInvalidNUM
+	ErrQBlockIncomplete        = qblock.ErrQBlockIncomplete
+	ErrQBlockRecoveryExhausted = qblock.ErrQBlockRecoveryExhausted
+	ErrQBlockConflict          = qblock.ErrQBlockConflict
+	ErrQBlockTooLarge          = qblock.ErrQBlockTooLarge
+	ErrQBlockScheduleFull      = qblock.ErrQBlockScheduleFull
+	ErrQBlockInvalidMode       = qblock.ErrQBlockInvalidMode
+	ErrQBlockNeedsBlockwise    = qblock.ErrQBlockNeedsBlockwise
+	ErrQBlockDisabled          = qblock.ErrQBlockDisabled
+	ErrQBlockUnsupported       = qblock.ErrQBlockUnsupported
+	// ErrQBlockNotificationSuperseded wraps context.Canceled.
+	ErrQBlockNotificationSuperseded = qblock.ErrQBlockNotificationSuperseded
+	// ErrQBlockObservationCanceled wraps context.Canceled.
+	ErrQBlockObservationCanceled = qblock.ErrQBlockObservationCanceled
+	// ErrMessageNotAcknowledged wraps context.DeadlineExceeded.
+	ErrMessageNotAcknowledged = qblock.ErrMessageNotAcknowledged
+	ErrMessageReset           = qblock.ErrMessageReset
 )
 
 // ValidateQBlockwiseConfig checks Q mode and blockwise support.
@@ -99,6 +108,25 @@ func (b *BlockWise[C]) CloseQBlockTransfers() {
 // CancelQBlockObservation drops a Q registration and its partial outgoing body.
 func (b *BlockWise[C]) CancelQBlockObservation(token message.Token, remote net.Addr) {
 	b.qblock.CancelQBlockObservation(token, remote)
+}
+
+// QBlockObservation identifies the Q-Block registration that a notification
+// payload was sent for; see QBlockObservationOf. It is opaque and comparable,
+// and its zero value identifies no registration.
+type QBlockObservation = qblock.Observation
+
+// QBlockObservationOf returns the Q-Block registration that the notification
+// payload with context ctx was sent for, or the zero QBlockObservation; see
+// CancelQBlockObservationOf.
+func QBlockObservationOf(ctx context.Context) QBlockObservation {
+	return qblock.ObservationOf(ctx)
+}
+
+// CancelQBlockObservationOf drops the Q registration returned by
+// QBlockObservationOf while it is still the registration of its token, and
+// reports whether it did.
+func (b *BlockWise[C]) CancelQBlockObservationOf(observation QBlockObservation) bool {
+	return b.qblock.CancelQBlockObservationOf(observation)
 }
 
 // DoQBlock1 sends a request body using Q-Block1.

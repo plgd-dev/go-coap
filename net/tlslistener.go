@@ -14,6 +14,7 @@ type TLSListener struct {
 	listener net.Listener
 	tcp      *net.TCPListener
 	closed   atomic.Bool
+	done     closeSignal
 }
 
 // NewTLSListener creates tcp listener.
@@ -53,7 +54,15 @@ func (l *TLSListener) Close() error {
 	if !l.closed.CompareAndSwap(false, true) {
 		return nil
 	}
+	l.done.fire()
 	return l.listener.Close()
+}
+
+// Done returns a channel that is closed when the listener is closed. A server
+// that stops accepting while it is full watches it, so that it notices that
+// the listener was closed.
+func (l *TLSListener) Done() <-chan struct{} {
+	return l.done.done()
 }
 
 // Addr represents a network end point address.

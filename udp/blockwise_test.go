@@ -5,10 +5,12 @@ import (
 	"context"
 	"io"
 	"net"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/plgd-dev/go-coap/v3/internal/testutil/legacyack"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
@@ -19,6 +21,8 @@ import (
 	"github.com/plgd-dev/go-coap/v3/pkg/sync/atomic"
 	"github.com/plgd-dev/go-coap/v3/udp"
 	"github.com/plgd-dev/go-coap/v3/udp/client"
+	"github.com/plgd-dev/go-coap/v3/udp/coder"
+	"github.com/plgd-dev/go-coap/v3/udp/server"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -176,6 +180,63 @@ func TestServerBlockwiseLargeResponse(t *testing.T) {
 	require.LessOrEqual(t, calls, int32(3))
 }
 
+func TestBlockwiseDoWithoutDeadlineOutlastsTransferTimeout(t *testing.T) {
+	body := bytes.Repeat([]byte("0123456789"), 300)
+	listener, err := coapNet.NewListenUDP("udp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer listener.Close()
+
+	var handlerCalls atomic.Int32
+	server := udp.NewServer(
+		options.WithBlockwise(true, blockwise.SZX1024, 5*time.Second),
+		options.WithHandlerFunc(func(w *responsewriter.ResponseWriter[*client.Conn], req *pool.Message) {
+			handlerCalls.Add(1)
+			if req.Code() == codes.GET {
+				assert.NoError(t, w.SetResponse(codes.Content, message.TextPlain, bytes.NewReader(body)))
+				return
+			}
+			assert.NoError(t, w.SetResponse(codes.Changed, message.TextPlain, nil))
+		}),
+		options.WithRequestMonitor(func(*client.Conn, *pool.Message) (bool, error) {
+			time.Sleep(150 * time.Millisecond)
+			return false, nil
+		}),
+	)
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		assert.NoError(t, server.Serve(listener))
+	}()
+	defer func() {
+		server.Stop()
+		wg.Wait()
+	}()
+
+	conn, err := udp.Dial(listener.LocalAddr().String(),
+		options.WithBlockwise(true, blockwise.SZX1024, 100*time.Millisecond))
+	require.NoError(t, err)
+	defer conn.Close()
+
+	// This watchdog cancels only a stalled test; it does not set a request deadline.
+	ctx, cancel := context.WithCancel(context.Background())
+	timeout := time.AfterFunc(5*time.Second, cancel)
+	defer func() {
+		timeout.Stop()
+		cancel()
+	}()
+	get, err := conn.Get(ctx, "/config")
+	require.NoErrorf(t, err, "handler calls: %d", handlerCalls.Load())
+	post, err := conn.Post(ctx, "/config", message.TextPlain, bytes.NewReader(body))
+	require.NoError(t, err)
+	require.Equal(t, codes.Content, get.Code())
+	require.Equal(t, codes.Changed, post.Code())
+	got, err := get.ReadBody()
+	require.NoError(t, err)
+	require.Equal(t, body, got)
+	require.Equal(t, int32(2), handlerCalls.Load())
+}
+
 func TestServerBlockwiseMissingPreviousBlockReturnsRequestEntityIncomplete(t *testing.T) {
 	listener, err := coapNet.NewListenUDP("udp4", "127.0.0.1:0")
 	require.NoError(t, err)
@@ -261,6 +322,123 @@ func TestServerBlockwiseMissingPreviousBlockReturnsRequestEntityIncomplete(t *te
 			require.Equal(t, byte(codes.Continue), sendBlock(0, true)[1])
 			require.Equal(t, byte(codes.Changed), sendBlock(1, false)[1])
 			require.Equal(t, before+1, handlerCalls.Load())
+		})
+	}
+}
+
+// A handler may install a response that carries a context from elsewhere,
+// whose deadline has already passed. Block-wise must store the transfer with
+// the context of this connection, so the later blocks of the response to a
+// POST, which cannot be regenerated, are still served.
+func TestServerBlockwiseResponseWithExpiredForeignContext(t *testing.T) {
+	payload := bytes.Repeat([]byte{0x5a}, 4*1024)
+	var handlerCalls atomic.Int32
+	expired, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+
+	ld, err := coapNet.NewListenUDP("udp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer func() { require.NoError(t, ld.Close()) }()
+	sd := udp.NewServer(
+		options.WithBlockwise(true, blockwise.SZX1024, time.Second*5),
+		options.WithHandlerFunc(func(w *responsewriter.ResponseWriter[*client.Conn], r *pool.Message) {
+			handlerCalls.Add(1)
+			response := pool.NewMessage(expired)
+			response.SetCode(codes.Content)
+			response.SetToken(r.Token())
+			response.SetContentFormat(message.TextPlain)
+			response.SetBody(bytes.NewReader(payload))
+			w.SetMessage(response)
+		}),
+	)
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		assert.NoError(t, sd.Serve(ld))
+	}()
+	defer func() {
+		sd.Stop()
+		wg.Wait()
+	}()
+
+	cc, err := udp.Dial(ld.LocalAddr().String(), options.WithBlockwise(true, blockwise.SZX1024, time.Second*5))
+	require.NoError(t, err)
+	defer func() {
+		require.NoError(t, cc.Close())
+		<-cc.Done()
+	}()
+	ctx, cancelReq := context.WithTimeout(context.Background(), time.Second*10)
+	defer cancelReq()
+	resp, err := cc.Post(ctx, "/test", message.TextPlain, bytes.NewReader([]byte("q")))
+	require.NoError(t, err)
+	require.Equal(t, codes.Content, resp.Code())
+	body, err := io.ReadAll(resp.Body())
+	require.NoError(t, err)
+	require.Equal(t, payload, body)
+	require.Equal(t, int32(1), handlerCalls.Load())
+}
+
+// An ACK that carries the next Block2 request, as go-coap v3.9.1 and older
+// send it in the ACK of a Confirmable Block2 block, is silently ignored by
+// default (RFC 7252 §4.2) and served only when WithLegacyACKBlock2Continuation
+// is enabled and the ACK confirms that block.
+func TestServerLegacyACKBlock2Continuation(t *testing.T) {
+	for _, legacy := range []bool{false, true} {
+		t.Run("legacy="+strconv.FormatBool(legacy), func(t *testing.T) {
+			ld, err := coapNet.NewListenUDP("udp4", "127.0.0.1:0")
+			require.NoError(t, err)
+			defer func() {
+				errC := ld.Close()
+				require.NoError(t, errC)
+			}()
+			opts := []server.Option{
+				options.WithBlockwise(true, blockwise.SZX1024, legacyack.TransferTimeout),
+				options.WithTransmission(1, legacyack.AckTimeout, legacyack.MaxRetransmit),
+				options.WithHandlerFunc(legacyack.Handler),
+			}
+			if legacy {
+				opts = append(opts, options.WithLegacyACKBlock2Continuation())
+			}
+			sd := udp.NewServer(opts...)
+			var wg sync.WaitGroup
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				assert.NoError(t, sd.Serve(ld))
+			}()
+			defer func() {
+				sd.Stop()
+				wg.Wait()
+			}()
+
+			serverAddr, ok := ld.LocalAddr().(*net.UDPAddr)
+			require.True(t, ok)
+			peer, err := net.DialUDP("udp4", nil, serverAddr)
+			require.NoError(t, err)
+			defer func() {
+				errC := peer.Close()
+				require.NoError(t, errC)
+			}()
+			legacyack.Run(t, legacyack.Peer{
+				Send: func(data []byte) {
+					_, errW := peer.Write(data)
+					require.NoError(t, errW)
+				},
+				Read: func(timeout time.Duration) (*pool.Message, error) {
+					buf := make([]byte, 1500)
+					if errD := peer.SetReadDeadline(time.Now().Add(timeout)); errD != nil {
+						return nil, errD
+					}
+					n, errR := peer.Read(buf)
+					if errR != nil {
+						return nil, errR
+					}
+					m := pool.NewMessage(context.Background())
+					_, errU := m.UnmarshalWithDecoder(coder.DefaultCoder, buf[:n])
+					return m, errU
+				},
+			}, legacy)
 		})
 	}
 }

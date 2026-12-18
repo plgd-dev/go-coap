@@ -70,3 +70,24 @@ func TestMutexMap(t *testing.T) {
 		t.Logf("Failed, outLists: %#v", outLists)
 	}
 }
+
+func TestMutexMapRefCountExceedsUint16(t *testing.T) {
+	m := NewMutexMap()
+	const key = "test"
+	entry := &mutexMapEntry{m: m, key: key, cnt: 1<<16 - 1}
+	m.ma[key] = entry
+
+	unlocker := m.Lock(key)
+	if got, want := entry.cnt, 1<<16; got != want {
+		t.Fatalf("unexpected ref count: got %d, want %d", got, want)
+	}
+
+	m.ml.Lock()
+	entry.cnt = 1
+	m.ml.Unlock()
+	unlocker.Unlock()
+
+	if got := len(m.ma); got != 0 {
+		t.Fatalf("unexpected map length after unlock: got %d, want 0", got)
+	}
+}

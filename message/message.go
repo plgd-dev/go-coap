@@ -1,6 +1,7 @@
 package message
 
 import (
+	"errors"
 	"fmt"
 
 	"github.com/plgd-dev/go-coap/v3/message/codes"
@@ -26,8 +27,13 @@ func (r *Message) String() string {
 	}
 	buf := fmt.Sprintf("Code: %v, Token: %v", r.Code, r.Token)
 	path, err := r.Options.Path()
-	if err == nil {
-		buf = fmt.Sprintf("%s, Path: %v", buf, path)
+	switch {
+	case err == nil:
+		buf = fmt.Sprintf("%s, Path: %q", buf, path)
+	case !errors.Is(err, ErrOptionNotFound):
+		// A path that is not valid UTF-8 or has a segment with "/" is logged
+		// by its segments, so its presence is not hidden.
+		buf = fmt.Sprintf("%s, PathSegments(invalid): %q", buf, r.Options.uriPathSegments())
 	}
 	cf, err := r.Options.ContentFormat()
 	if err == nil {
@@ -35,7 +41,7 @@ func (r *Message) String() string {
 	}
 	queries, err := r.Options.Queries()
 	if err == nil {
-		buf = fmt.Sprintf("%s, Queries: %+v", buf, queries)
+		buf = fmt.Sprintf("%s, Queries: %q", buf, queries)
 	}
 	if ValidateType(r.Type) {
 		buf = fmt.Sprintf("%s, Type: %v", buf, r.Type)
@@ -47,6 +53,16 @@ func (r *Message) String() string {
 		buf = fmt.Sprintf("%s, PayloadLen: %v", buf, len(r.Payload))
 	}
 	return buf
+}
+
+func (options Options) uriPathSegments() []string {
+	var segments []string
+	for _, o := range options {
+		if o.ID == URIPath {
+			segments = append(segments, string(o.Value))
+		}
+	}
+	return segments
 }
 
 // IsPing returns true if the message is a ping.

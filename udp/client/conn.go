@@ -13,6 +13,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/plgd-dev/go-coap/v3/internal/deregistration"
+	"github.com/plgd-dev/go-coap/v3/internal/observationinstance"
+	"github.com/plgd-dev/go-coap/v3/internal/writecontext"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
@@ -25,7 +28,6 @@ import (
 	"github.com/plgd-dev/go-coap/v3/net/oscore"
 	"github.com/plgd-dev/go-coap/v3/net/responsewriter"
 	"github.com/plgd-dev/go-coap/v3/options/config"
-	"github.com/plgd-dev/go-coap/v3/pkg/cache"
 	coapErrors "github.com/plgd-dev/go-coap/v3/pkg/errors"
 	"github.com/plgd-dev/go-coap/v3/pkg/fn"
 	pkgMath "github.com/plgd-dev/go-coap/v3/pkg/math"
@@ -57,24 +59,170 @@ type InactivityMonitor interface {
 
 type pendingConfirmableInactivityMonitor struct {
 	InactivityMonitor
+	// clock returns the time against which the window is measured. It must
+	// match time.Now, which stamps midElement.created; tests replace it.
+	clock func() time.Time
+
+	mu sync.Mutex
+	// since is when the deferral window opened; zero when it is closed.
+	since time.Time
+	// length is MAX_TRANSMIT_WAIT when the window opened.
+	length time.Duration
 }
 
 // DeferInactivityWhileConfirmableMessagesPending postpones inactivity checks
-// until all outstanding Confirmable messages have completed.
+// of monitor while Confirmable messages are outstanding, within a bound, as
+// long as the peer sends nothing.
+//
+// The deferral window opens at the first check that sees an outstanding
+// Confirmable message and lasts MAX_TRANSMIT_WAIT (RFC 7252 §4.8.2) of the
+// transmission settings at that check; changing the settings later does not
+// move its end. After it, checks stay deferred only while a Confirmable
+// message registered no later than the end of the window is outstanding, so
+// an exchange started within the window runs its whole retransmission
+// schedule and ends by its own expiration (RFC 7252 §4.2). A message
+// registered after the window does not extend the deferral. A message from
+// the peer (Notify), a check that sees no outstanding Confirmable message or
+// a nonpositive MAX_TRANSMIT_WAIT closes the window.
+//
+// Whatever messages stay outstanding and however the settings change, checks
+// are never deferred for 3 × MAX_TRANSMIT_WAIT or more after the window
+// opened (see deferralCap), so the deferral since the last message from the
+// peer is bounded by that.
+//
+// The window, its cap and the registration of messages are measured on the
+// wall clock (time.Now), whatever time the caller passes to CheckInactivity;
+// the given time is passed on to monitor. A periodic runner whose time lags
+// can delay the expiration of messages, but not beyond the cap.
+//
+// The returned monitor is stateful and belongs to one connection: create one
+// per connection.
 func DeferInactivityWhileConfirmableMessagesPending(monitor InactivityMonitor) InactivityMonitor {
-	return pendingConfirmableInactivityMonitor{InactivityMonitor: monitor}
+	return &pendingConfirmableInactivityMonitor{InactivityMonitor: monitor, clock: time.Now}
 }
 
-func (m pendingConfirmableInactivityMonitor) CheckInactivity(now time.Time, cc *Conn) {
-	if cc.midHandlerContainer.Length() > 0 {
+// Idle reports whether the connection has no work in flight: no active
+// handler, no received message waiting to be dispatched, no confirmable
+// message waiting for its acknowledgement, no request waiting for its
+// response and no observation. A blockwise transfer between its blocks is not
+// counted. The answer may be stale as soon as it is returned.
+//
+// Idle only takes the internal locks of the connection's handler containers
+// briefly and calls out to nothing, so a server may call it while holding its
+// own locks; nothing that holds those internal locks calls back into the
+// server.
+func (cc *Conn) Idle() bool {
+	if cc.midHandlerContainer.Length() > 0 || cc.tokenHandlerContainer.Length() > 0 ||
+		cc.tokenlessHandler.Pending() || cc.observationHandler.Observing() {
+		return false
+	}
+	return cc.receivedMessageReader == nil || cc.receivedMessageReader.Idle()
+}
+
+func (m *pendingConfirmableInactivityMonitor) Notify() {
+	// Record the activity first, so a concurrent check that sees the window
+	// closed also sees the activity.
+	m.InactivityMonitor.Notify()
+	m.closeWindow()
+}
+
+func (m *pendingConfirmableInactivityMonitor) CheckInactivity(now time.Time, cc *Conn) {
+	if m.deferCheck(cc) {
 		return
 	}
 	m.InactivityMonitor.CheckInactivity(now, cc)
 }
 
+func (m *pendingConfirmableInactivityMonitor) closeWindow() {
+	m.mu.Lock()
+	m.since = time.Time{}
+	m.length = 0
+	m.mu.Unlock()
+}
+
+// deferCheck reports whether the inactivity check is deferred.
+func (m *pendingConfirmableInactivityMonitor) deferCheck(cc *Conn) bool {
+	if cc.midHandlerContainer.Length() == 0 {
+		m.closeWindow()
+		return false
+	}
+	maxTransmitWait := cc.transmission.maxTransmitWait()
+	if maxTransmitWait <= 0 {
+		m.closeWindow()
+		return false
+	}
+	now := m.clock()
+	m.mu.Lock()
+	if m.since.IsZero() {
+		m.since = now
+		m.length = maxTransmitWait
+		m.mu.Unlock()
+		return true
+	}
+	since, length := m.since, m.length
+	m.mu.Unlock()
+	elapsed := now.Sub(since)
+	if elapsed < length {
+		return true
+	}
+	if elapsed >= deferralCap(length) {
+		return false
+	}
+	return cc.hasConfirmableRegisteredBy(since.Add(length))
+}
+
+// deferralCap returns how long after the window opened checks may be
+// deferred at most, for a window of length MAX_TRANSMIT_WAIT: 3 × length,
+// saturated. A message registered by the end of the window, at length, waits
+// for its acknowledgements at most MAX_TRANSMIT_WAIT more, as its randomized
+// ACK timeout is at most ACK_TIMEOUT × ACK_RANDOM_FACTOR. Each of its
+// MAX_RETRANSMIT + 1 waits can end up to one expiration check interval plus
+// one write late, as the next wait counts from the end of the write of the
+// retransmission, which can block up to the write timeout. The third length
+// covers that while the check interval plus the write timeout stays under
+// length / (MAX_RETRANSMIT + 1), about 18.6 s with the default settings:
+// with the default 4 s interval and 5 s write timeout, the delay is at most
+// 5 × (4 s + 5 s) = 45 s of the 93 s. The cap also ends the deferral when
+// messages do not expire in time, as when the time given to the expiration
+// checks lags or MAX_RETRANSMIT is raised during an exchange.
+func deferralCap(length time.Duration) time.Duration {
+	if length > math.MaxInt64/3 {
+		return time.Duration(math.MaxInt64)
+	}
+	return 3 * length
+}
+
+// hasConfirmableRegisteredBy reports whether a Confirmable message registered
+// no later than deadline is still outstanding.
+func (cc *Conn) hasConfirmableRegisteredBy(deadline time.Time) bool {
+	found := false
+	cc.midHandlerContainer.Range(func(_ int32, value *midElement) bool {
+		if !value.created.After(deadline) {
+			found = true
+			return false
+		}
+		return true
+	})
+	return found
+}
+
 // ErrMessageReset is returned by WriteMessage when the peer rejects a confirmable
 // message with a Reset message (RFC 7252 section 4.2).
-var ErrMessageReset = errors.New("message rejected by peer with Reset")
+var ErrMessageReset = coapNet.ErrMessageReset
+
+// ErrMessageNotAcknowledged is returned by WriteMessage when a confirmable
+// message gets neither an ACK nor a Reset after its last retransmission (RFC
+// 7252 section 4.2). It wraps context.DeadlineExceeded.
+var ErrMessageNotAcknowledged = coapNet.ErrMessageNotAcknowledged
+
+// ErrReceivedMessageQueueFull is returned when a non-blocking receive queue
+// enqueue cannot accept a message.
+var ErrReceivedMessageQueueFull = errors.New("received message queue is full")
+
+// ErrMalformedEmptyMessage is wrapped by the MalformedMessageError that
+// Process returns for a Confirmable message with code 0.00 that carries a
+// token, options or a payload, which is not an Empty message (RFC 7252 §4.1).
+var ErrMalformedEmptyMessage = errors.New("message with code 0.00 is not Empty")
 
 // MalformedMessageError contains best-effort CoAP header metadata extracted
 // during decode failure. HasHeader indicates whether Type and MessageID are
@@ -110,10 +258,16 @@ type Session interface {
 	WriteMulticastMessage(req *pool.Message, address *net.UDPAddr, opts ...coapNet.MulticastOption) error
 	Run(cc *Conn) error
 	AddOnClose(f EventFunc)
+	// SetContextValue stores the value associated with key to context of connection.
+	// Setting a key again replaces its value.
 	SetContextValue(key interface{}, val interface{})
 	Done() <-chan struct{}
 }
 
+// RequestsMap maps a Token.Hash to a request.
+//
+// Deprecated: distinct tokens can share a Token.Hash; key requests by the
+// token bytes instead. RequestsMap will be removed in the next major version.
 type RequestsMap = coapSync.Map[uint64, *pool.Message]
 
 const (
@@ -122,7 +276,10 @@ const (
 )
 
 type midElement struct {
-	handler            HandlerFunc
+	handler HandlerFunc
+	// created is when the message was registered; start, unlike it, moves
+	// with each transmission.
+	created            time.Time
 	start              time.Time
 	deadline           time.Time
 	acknowledgeTimeout time.Duration
@@ -169,6 +326,52 @@ func (m *midElement) runCleanup() {
 	}
 }
 
+// carriesTokenOf reports whether r, matched to the request of m by message
+// ID, is an Empty ACK or RST or carries the token of that request. An Empty
+// message has no token: process ignores an ACK or RST with code 0.00 that
+// carries anything after its Message ID (RFC 7252 sections 4.1 and 4.2). A
+// piggybacked response with another token, or with none where the request had
+// one, does not answer the request (RFC 7252 section 5.3.2).
+func (m *midElement) carriesTokenOf(r *pool.Message) bool {
+	if r.Code() == codes.Empty {
+		return true
+	}
+	m.private.Lock()
+	defer m.private.Unlock()
+	return m.private.msg != nil && bytes.Equal(m.private.msg.Token(), r.Token())
+}
+
+// answeredByPiggybackedResponse reports whether r, an ACK with a response
+// code matched to m by message ID, is a piggybacked response to the message of
+// m: that message is a request (RFC 7252 section 5.2.1), not a confirmable
+// response such as a notification or a separate response, and r carries its
+// token.
+func (m *midElement) answeredByPiggybackedResponse(r *pool.Message) bool {
+	m.private.Lock()
+	defer m.private.Unlock()
+	msg := m.private.msg
+	return msg != nil && msg.Code() != codes.Empty && isRequestClassCode(msg.Code()) &&
+		bytes.Equal(msg.Token(), r.Token())
+}
+
+// sentBlock2WithMore reports whether the message of m is a response, such as
+// a notification, with a Block2 option announcing more blocks.
+func (m *midElement) sentBlock2WithMore() bool {
+	m.private.Lock()
+	defer m.private.Unlock()
+	msg := m.private.msg
+	// Request (0.xx) and Empty codes are below 2.01.
+	if msg == nil || msg.Code() < codes.Created {
+		return false
+	}
+	block, err := msg.GetOptionUint32(message.Block2)
+	if err != nil {
+		return false
+	}
+	_, _, more, err := blockwise.DecodeBlockOption(block)
+	return err == nil && more
+}
+
 func (m *midElement) ReleaseMessage(cc *Conn) {
 	m.private.Lock()
 	defer m.private.Unlock()
@@ -183,13 +386,51 @@ func (m *midElement) IsExpired(now time.Time, maxRetransmit uint32) bool {
 		// remove element if deadline is exceeded
 		return true
 	}
+	return m.retransmissionsExhausted(now, maxRetransmit)
+}
+
+// notAcknowledged reports whether an expired message ended because it got no
+// ACK within the timeout of its last retransmission (RFC 7252 Section 4.2),
+// and not because its context deadline passed before that timeout. The times
+// themselves are compared, so a late expiration check that finds both passed
+// still tells which came first.
+func (m *midElement) notAcknowledged(now time.Time, maxRetransmit uint32) bool {
 	m.retransmitMu.Lock()
 	defer m.retransmitMu.Unlock()
+	if !m.retransmissionsExhaustedLocked(now, maxRetransmit) {
+		return false
+	}
+	if m.deadline.IsZero() {
+		return true
+	}
+	// With more retransmissions than maxRetransmit, possible only after
+	// maxRetransmit was lowered, the last one already ended the exchange.
+	exhaustedAt := m.start
+	if m.retransmit.Load() == maxRetransmit {
+		exhaustedAt = m.start.Add(retransmissionDelay(m.acknowledgeTimeout, maxRetransmit))
+	}
+	return !m.deadline.Before(exhaustedAt)
+}
+
+// retransmissionsExhausted reports whether the message got no ACK within the
+// timeout of its last retransmission (RFC 7252 Section 4.2). The timeout
+// counts from the end of the write of that transmission, so a first
+// transmission still being written, the last one when maxRetransmit is 0, has
+// not timed out yet.
+func (m *midElement) retransmissionsExhausted(now time.Time, maxRetransmit uint32) bool {
+	m.retransmitMu.Lock()
+	defer m.retransmitMu.Unlock()
+	return m.retransmissionsExhaustedLocked(now, maxRetransmit)
+}
+
+// retransmissionsExhaustedLocked is retransmissionsExhausted with
+// retransmitMu held.
+func (m *midElement) retransmissionsExhaustedLocked(now time.Time, maxRetransmit uint32) bool {
 	retransmit := m.retransmit.Load()
 	if retransmit > maxRetransmit {
 		return true
 	}
-	return retransmit == maxRetransmit &&
+	return retransmit == maxRetransmit && !m.retransmitting &&
 		now.After(m.start.Add(retransmissionDelay(m.acknowledgeTimeout, retransmit)))
 }
 
@@ -207,6 +448,16 @@ func (m *midElement) MarkRetransmitted(now time.Time) {
 	m.retransmitMu.Lock()
 	m.start = now
 	m.retransmit.Add(1)
+	m.retransmitting = false
+	m.retransmitMu.Unlock()
+}
+
+// firstTransmissionWritten starts the first ACK timeout at now, when the
+// write of the first transmission has ended, and lets expiration checks
+// retransmit the message from then on. It does not count a retransmission.
+func (m *midElement) firstTransmissionWritten(now time.Time) {
+	m.retransmitMu.Lock()
+	m.start = now
 	m.retransmitting = false
 	m.retransmitMu.Unlock()
 }
@@ -248,60 +499,6 @@ func (m *midElement) GetMessage(cc *Conn) (*pool.Message, bool, error) {
 	return msg, true, nil
 }
 
-// MessageCache is a cache of CoAP messages.
-type MessageCache interface {
-	Load(key string, msg *pool.Message) (bool, error)
-	// Store must retain an independent representation; the message may be released
-	// or reused as soon as Store returns.
-	Store(key string, msg *pool.Message) error
-	CheckExpirations(time.Time)
-}
-
-// messageCache is a CoAP message cache backed by an in-memory cache.
-type messageCache struct {
-	c *cache.Cache[string, []byte]
-}
-
-// newMessageCache constructs a new CoAP message cache.
-func newMessageCache() *messageCache {
-	return &messageCache{
-		c: cache.NewCache[string, []byte](),
-	}
-}
-
-// Load loads a message from the cache if one exists with key.
-func (m *messageCache) Load(key string, msg *pool.Message) (bool, error) {
-	cachedResp := m.c.Load(key)
-	if cachedResp == nil {
-		return false, nil
-	}
-	if rawMsg := cachedResp.Data(); len(rawMsg) > 0 {
-		_, err := msg.UnmarshalWithDecoder(coder.DefaultCoder, rawMsg)
-		if err != nil {
-			return false, err
-		}
-		return true, nil
-	}
-	return false, nil
-}
-
-// Store stores a message in the cache.
-func (m *messageCache) Store(key string, msg *pool.Message) error {
-	marshaledResp, err := msg.MarshalWithEncoder(coder.DefaultCoder)
-	if err != nil {
-		return err
-	}
-	cacheMsg := make([]byte, len(marshaledResp))
-	copy(cacheMsg, marshaledResp)
-	m.c.LoadOrStore(key, cache.NewElement(cacheMsg, time.Now().Add(ExchangeLifetime), nil))
-	return nil
-}
-
-// CheckExpirations checks the cache for any expirations.
-func (m *messageCache) CheckExpirations(now time.Time) {
-	m.c.CheckExpirations(now)
-}
-
 type pendingMessage struct {
 	sequence uint64
 	expires  time.Time
@@ -321,8 +518,10 @@ type Conn struct {
 
 	blockWise          *blockwise.BlockWise[*Conn]
 	observationHandler *observation.Handler[*Conn]
-	transmission       *Transmission
-	messagePool        *pool.Pool
+	// association, when set, is the peer identity of matching; see peerEndpoint.
+	association  *associationAddr
+	transmission *Transmission
+	messagePool  *pool.Pool
 
 	processReceivedMessage   config.ProcessReceivedMessageFunc[*Conn]
 	unmatchedResponseHandler func(*responsewriter.ResponseWriter[*Conn], *pool.Message) bool
@@ -331,42 +530,47 @@ type Conn struct {
 	responseMsgCache         MessageCache
 	msgIDMutex               *MutexMap
 
-	tokenHandlerContainer *coapSync.Map[uint64, HandlerFunc]
+	// deregistrations holds the tokens of deregistrations in flight.
+	deregistrations *deregistration.Tracker
+
+	tokenHandlerContainer *coapSync.Map[string, HandlerFunc]
 	midHandlerContainer   *coapSync.Map[int32, *midElement]
-	pendingMessagesMutex  sync.Mutex
-	pendingMessages       map[int32]pendingMessage
-	maxPendingMessages    uint32
-	tokenlessHandler      client.TokenlessHandler[HandlerFunc]
-	msgID                 *atomic.Uint32
-	sharedMessageID       bool
-	blockwiseSZX          blockwise.SZX
-	qBlockwiseMode        blockwise.QBlockwiseMode
-	qParameters           blockwise.QBlockwiseConfig
-	qProbeMu              sync.Mutex
-	qProbeWait            chan struct{}
-	qProbeSupported       bool
-	qProbeExpires         time.Time
-	qProbeRetry           time.Time
-	qProbeRoute           string
-	qProbeResult          *qCapabilityResult
-	qConfigErr            error
-	qDatagramLimit        uint32
-	qRateMu               sync.Mutex
-	qRateWake             chan struct{}
-	qPeerActivity         time.Time
-	qLastControl          time.Time
-	qControlNotBefore     time.Time
-	qLastBody             time.Time
-	qBodyNotBefore        time.Time
-	qBodyTag              string
-	qRoutesMu             sync.Mutex
-	qRoutes               map[string]*qBlockRoute
-	qNotificationMIDs     map[int32]qNotificationMID
-	qActiveRoutes         int
-	qJobsMu               sync.Mutex
-	qJobs                 map[string]qBlockJob
-	qJobsWake             chan struct{}
-	qAsyncSends           int
+	// fullQueueBypasses counts the piggybacked responses handled outside a
+	// full received message queue (see reserveFullQueueBypass).
+	fullQueueBypasses    atomic.Int32
+	pendingMessagesMutex sync.Mutex
+	pendingMessages      map[int32]pendingMessage
+	maxPendingMessages   uint32
+	tokenlessHandler     client.TokenlessHandler[HandlerFunc]
+	msgID                *atomic.Uint32
+	sharedMessageID      bool
+	blockwiseSZX         blockwise.SZX
+	qBlockwiseMode       blockwise.QBlockwiseMode
+	qParameters          blockwise.QBlockwiseConfig
+	qProbeMu             sync.Mutex
+	qProbeWait           chan struct{}
+	qProbeSupported      bool
+	qProbeExpires        time.Time
+	qProbeRetry          time.Time
+	qProbeRoute          string
+	qProbeResult         *qCapabilityResult
+	qConfigErr           error
+	qDatagramLimit       uint32
+	qRateMu              sync.Mutex
+	qRateWake            chan struct{}
+	qPeerActivity        time.Time
+	qLastControl         time.Time
+	qControlNotBefore    time.Time
+	qLastBody            time.Time
+	qBodyNotBefore       time.Time
+	qRoutesMu            sync.Mutex
+	qRoutes              map[string]*qBlockRoute
+	qNotifications       qNotificationRecords
+	qActiveRoutes        int
+	qJobsMu              sync.Mutex
+	qJobs                map[string]qBlockJob
+	qJobsWake            chan struct{}
+	qAsyncSends          int
 
 	oscoreProcessor                               *oscore.Processor
 	oscoreProxy                                   bool
@@ -380,8 +584,21 @@ type Conn struct {
 	oscoreRequests                                map[int32]udpOSCORERequest
 	oscoreResponses                               map[int32]udpOSCOREResponse
 	oscoreObservations                            map[string]udpOSCORERequestContext
+	// oscoreManagedRegistrations marks the tokens of the registrations that
+	// doObserve is sending.
+	oscoreManagedRegistrations oscoreRegistrationMarks
+	// beforeOSCORERegistrationOwnerLookup and
+	// afterOSCORERegistrationOwnerLookup, when set, run before and after the
+	// owner of a registration is looked up, before the registration is
+	// published. Tests only.
+	beforeOSCORERegistrationOwnerLookup func()
+	afterOSCORERegistrationOwnerLookup  func()
 
 	localAddr atomic.Pointer[net.IP]
+
+	// legacyACKBlock2Continuation enables processing of next-block requests
+	// carried by an ACK; see Config.LegacyACKBlock2Continuation.
+	legacyACKBlock2Continuation bool
 
 	/*
 		An outstanding interaction is either a CON for which an ACK has not
@@ -440,12 +657,39 @@ func (t *Transmission) nextAcknowledgeTimeout() time.Duration {
 	return time.Duration(randomizedTimeout)
 }
 
+// maxTransmitWait returns MAX_TRANSMIT_WAIT from RFC 7252 section 4.8.2.
+func (t *Transmission) maxTransmitWait() time.Duration {
+	timeout := t.acknowledgeTimeout.Load()
+	if timeout <= 0 {
+		return 0
+	}
+	factor := t.acknowledgeRandomFactor.Load()
+	if factor > 1 && !math.IsInf(factor, 0) {
+		randomizedTimeout := float64(timeout) * factor
+		if randomizedTimeout >= float64(math.MaxInt64) {
+			return time.Duration(math.MaxInt64)
+		}
+		timeout = time.Duration(randomizedTimeout)
+	}
+	maxRetransmit := t.maxRetransmit.Load()
+	if maxRetransmit >= 62 {
+		return time.Duration(math.MaxInt64)
+	}
+	spans := (int64(1) << (maxRetransmit + 1)) - 1
+	if int64(timeout) > math.MaxInt64/spans {
+		return time.Duration(math.MaxInt64)
+	}
+	return time.Duration(int64(timeout) * spans)
+}
+
 type ConnOptions struct {
 	createBlockWise   func(cc *Conn) *blockwise.BlockWise[*Conn]
 	inactivityMonitor InactivityMonitor
 	requestMonitor    RequestMonitorFunc
 	responseMsgCache  MessageCache
 	messageIDCounter  *atomic.Uint32
+	// associationIdentity: see WithAssociationPeerIdentity.
+	associationIdentity bool
 }
 
 type Option = func(opts *ConnOptions)
@@ -465,9 +709,39 @@ func WithInactivityMonitor(inactivityMonitor InactivityMonitor) Option {
 }
 
 // WithRequestMonitor enables request monitoring for the connection.
-// It is called for each CoAP message received from the peer before it is processed.
-// If it returns an error, the connection is closed.
-// If it returns true, the message is dropped.
+//
+// It is called for each CoAP message received from the peer before it is
+// processed, once the message has been parsed and, if it is protected, OSCORE
+// has unprotected it, so the monitor sees the decrypted message. In OSCORE
+// proxy mode, and for a block of an OSCORE Outer Block-wise transfer, which is
+// unprotected only once the whole message is reassembled, the monitor sees the
+// protected outer message instead. This includes
+// a request that is then rejected because it carries an unrecognized critical
+// option (RFC 7252, section 5.4.1): the monitor runs before the 4.02 Bad Option
+// response is produced, so its verdict applies to that request too. Earlier
+// versions rejected such a request without calling the monitor.
+//
+// It is not called for a message that the connection disposes of before that
+// point: a malformed or otherwise invalid message, a request carried in an
+// Acknowledgement or Reset that is ignored, a Q-Block request sent to a
+// multicast address, a message dropped because the received message queue is
+// full, and a protected message that OSCORE processing rejects or handles
+// itself, such as a retransmission of a protected request answered from the
+// OSCORE response cache. So a retransmission of a dropped request that is not
+// protected reaches the monitor each time, while one of a protected request
+// may not.
+//
+// If it returns an error, the connection is closed; this also applies to a
+// request with an unrecognized critical option, which was answered with 4.02
+// before. If it returns true, the message is dropped and no response is sent
+// for it, not even the 4.02 Bad Option that RFC 7252, section 5.4.1 requires for a
+// Confirmable request with an unrecognized critical option.
+//
+// The request is borrowed: the monitor must not modify it, and must not keep
+// it, or anything that refers to its data, after it returns.
+//
+// It runs as an active handler (see Conn.StopReceivedMessageProcessing). A nil
+// function, the default, means no monitor.
 func WithRequestMonitor(requestMonitor RequestMonitorFunc) Option {
 	return func(opts *ConnOptions) {
 		opts.requestMonitor = requestMonitor
@@ -481,13 +755,44 @@ func WithRequestMonitor(requestMonitor RequestMonitorFunc) Option {
 // confirmable messages within an EXCHANGE_LIFETIME. It may be desirable to
 // relax this behavior in some scenarios.
 // https://datatracker.ietf.org/doc/html/rfc7252#section-4.5
-// The default response message cache stores all responses with an expiration of
+// The default response message cache stores responses with an expiration of
 // 247 seconds, which is EXCHANGE_LIFETIME when using default CoAP transmission
-// parameters.
+// parameters, and holds at most Config.ResponseMessageCacheMaxEntries of them.
+// When it evicts a response before it expires, it remembers the message ID
+// for most of the remaining lifetime, so that a duplicate is still ignored
+// instead of processed again. A cache set by this option replaces the default
+// cache and must bound its own memory. With it, a duplicate that arrives while
+// the original is still being processed is ignored unless the cache already
+// holds its response, and a duplicate admitted for its cached response is
+// ignored if the cache drops the response before the duplicate is dispatched.
+// Any other message whose response the cache does not hold is processed as a
+// new message. A message that is not a request but reuses the Message ID of a
+// request whose response the cache holds is not processed: a NON one is
+// ignored, and a CON one gets an Empty ACK. To tell, the cache is looked up for
+// every NON message that is not a request, such as every NON notification and
+// Q-Block2 block, and a hit unmarshals the cached response.
 // https://datatracker.ietf.org/doc/html/rfc7252#section-4.8.2
 func WithResponseMessageCache(cache MessageCache) Option {
 	return func(opts *ConnOptions) {
 		opts.responseMsgCache = cache
+	}
+}
+
+// WithAssociationPeerIdentity makes BlockWise and Observe matching identify
+// the peer by the connection's security association instead of its
+// RemoteAddr: a reply then matches an exchange of the connection even when
+// the session reports a new remote address, as a DTLS connection does after a
+// DTLS Connection ID peer address update (RFC 9146, Section 6). Use it only
+// for a session that carries the messages of exactly one authenticated
+// association, such as one DTLS connection. Whether the new address is
+// accepted, and its return path validated, is up to the DTLS layer.
+// RemoteAddr still returns the current address. The DTLS client (dtls.Client,
+// dtls.Dial) and server enable it. NewConn takes no options and never
+// enables it; to build such a connection over DTLS yourself, pass this option
+// to NewConnWithOpts.
+func WithAssociationPeerIdentity() Option {
+	return func(opts *ConnOptions) {
+		opts.associationIdentity = true
 	}
 }
 
@@ -504,7 +809,7 @@ func WithMessageIDCounter(counter *atomic.Uint32) Option {
 
 func NewConnWithOpts(session Session, cfg *Config, opts ...Option) *Conn {
 	normalizeConnConfig(cfg)
-	cfgOpts := resolveConnOptions(opts)
+	cfgOpts := resolveConnOptions(opts, cfg.ResponseMessageCacheMaxEntries)
 	cc := newConn(session, cfg, cfgOpts)
 	cc.initializeBlockwise()
 	cc.initializeQBlockwise(cfg)
@@ -535,27 +840,29 @@ func normalizeConnConfig(cfg *Config) {
 	if cfg.GetToken == nil {
 		cfg.GetToken = message.GetToken
 	}
-	if cfg.ReceivedMessageQueueSize < 0 {
-		cfg.ReceivedMessageQueueSize = 0
+	if cfg.ReceivedMessageQueueSize < 1 {
+		// ProcessNonBlocking checks for free queue capacity before it commits
+		// receive state (OSCORE records, message ID handlers); an unbuffered
+		// queue cannot report that, so keep room for at least one message.
+		// This applies to every UDP and DTLS connection, also to one that
+		// uses only the blocking Process.
+		cfg.ReceivedMessageQueueSize = 1
 	}
 }
 
-func resolveConnOptions(opts []Option) ConnOptions {
+func resolveConnOptions(opts []Option, responseMessageCacheMaxEntries uint32) ConnOptions {
 	cfgOpts := ConnOptions{
 		createBlockWise: func(*Conn) *blockwise.BlockWise[*Conn] {
 			return nil
 		},
 		inactivityMonitor: inactivity.NewNilMonitor[*Conn](),
-		requestMonitor: func(*Conn, *pool.Message) (bool, error) {
-			return false, nil
-		},
 	}
 	for _, o := range opts {
 		o(&cfgOpts)
 	}
 	// Only construct cache if one was not set via options.
 	if cfgOpts.responseMsgCache == nil {
-		cfgOpts.responseMsgCache = newMessageCache()
+		cfgOpts.responseMsgCache = newMessageCacheWithLimit(responseMessageCacheMaxEntries)
 	}
 	return cfgOpts
 }
@@ -572,7 +879,7 @@ func newConn(session Session, cfg *Config, cfgOpts ConnOptions) *Conn {
 		blockwiseSZX:   cfg.BlockwiseSZX,
 		qBlockwiseMode: cfg.QBlockwiseMode,
 
-		tokenHandlerContainer:                         coapSync.NewMap[uint64, HandlerFunc](),
+		tokenHandlerContainer:                         coapSync.NewMap[string, HandlerFunc](),
 		midHandlerContainer:                           coapSync.NewMap[int32, *midElement](),
 		processReceivedMessage:                        cfg.ProcessReceivedMessage,
 		unmatchedResponseHandler:                      cfg.UnmatchedResponseHandler,
@@ -595,6 +902,11 @@ func newConn(session Session, cfg *Config, cfgOpts ConnOptions) *Conn {
 		messagePool:                                   cfg.MessagePool,
 		maxPendingMessages:                            cfg.MaxPendingMessages,
 		numOutstandingInteraction:                     semaphore.NewWeighted(math.MaxInt64),
+	}
+	cc.deregistrations = deregistration.NewTracker()
+	cc.legacyACKBlock2Continuation = cfg.LegacyACKBlock2Continuation
+	if cfgOpts.associationIdentity {
+		cc.association = newAssociationAddr()
 	}
 	cc.msgID = cfgOpts.messageIDCounter
 	if cc.msgID == nil {
@@ -629,9 +941,12 @@ func (cc *Conn) initializeBlockwise() {
 }
 
 func (cc *Conn) initializeQBlockwise(cfg *Config) {
-	limitParallelRequests := limitparallelrequests.New(cfg.LimitClientParallelRequests, cfg.LimitClientEndpointParallelRequests, cc.do, cc.doObserve)
+	limitParallelRequests := limitparallelrequests.New(cfg.LimitClientParallelRequests, cfg.LimitClientEndpointParallelRequests, cc.do, cc.doObserve,
+		limitparallelrequests.WithDestination(cc.RemoteAddr),
+		limitparallelrequests.WithBeforeWait(cc.handOffBeforeWait))
 	cc.observationHandler = observation.NewHandler(cc, cfg.Handler, limitParallelRequests.Do)
 	cc.observationHandler.SetDebug(cc.debug)
+	cc.observationHandler.SetPeerEndpoint(cc.peerEndpoint)
 	cc.Client = client.New(cc, cc.observationHandler, cfg.GetToken, limitParallelRequests)
 	if cc.processReceivedMessage == nil {
 		cc.processReceivedMessage = processReceivedMessage
@@ -666,10 +981,86 @@ func processReceivedMessage(req *pool.Message, cc *Conn, handler config.HandlerF
 // ProcessReceivedMessage tracks in-flight duplicates until the configured
 // processor returns. Processors dispatching asynchronous work must either wait
 // for completion before returning or manage subsequent deduplication themselves.
+// They must also run the handler through ProcessReceivedMessageWithHandler, so
+// that connection shutdown waits for it before running OnClose callbacks;
+// shutdown does not wait for other work that a processor starts.
 func (cc *Conn) ProcessReceivedMessage(req *pool.Message) {
 	mid, sequence := req.MessageID(), req.Sequence()
 	defer cc.deletePendingMessage(mid, sequence)
-	cc.processReceivedMessage(req, cc, cc.handleReq)
+	handler := cc.handleReq
+	if mark, ok := takeDuplicateMark(req); ok {
+		// Decided, and the mark removed, before the processor runs: it may
+		// replace the context of req or derive other contexts from it.
+		handler = func(w *responsewriter.ResponseWriter[*Conn], r *pool.Message) {
+			cc.handleRequest(w, r, mark)
+		}
+	}
+	cc.processReceivedMessage(req, cc, handler)
+}
+
+// StopReceivedMessageProcessing stops dispatching received messages and waits
+// for any active handler to return. Active handlers are the reader loop's
+// dispatch of a received message (the processor and the handlers it runs),
+// handlers run by ProcessReceivedMessageWithHandler from another goroutine,
+// Observe notification callbacks, callbacks registered with
+// responsewriter.AfterWrite, a request monitor set with WithRequestMonitor and
+// AsyncPing callbacks. Once processing has stopped, the reader loop passes no
+// further message to the processor, even if an active handler waits for one:
+// messages received but not dispatched yet are released without processing
+// once the active handlers have returned. The other active handlers are
+// skipped if none was active when processing stopped; otherwise they still run
+// while another one runs, because it may be waiting for them. None of them
+// runs after StopReceivedMessageProcessing returns. It waits for the active
+// handlers, so it must not be called from one (it would wait for itself): use
+// StopReceivedMessageProcessingAndThen there.
+func (cc *Conn) StopReceivedMessageProcessing() {
+	if cc.receivedMessageReader != nil {
+		cc.receivedMessageReader.StopAndWait()
+	}
+}
+
+// StopReceivedMessageProcessingAndThen stops dispatching received messages and
+// calls f once active handlers (see StopReceivedMessageProcessing) have
+// returned. It does not block while a handler is active, so it may be called
+// from a handler. f may run before it returns, in the calling goroutine, so f
+// must not wait for anything the caller holds.
+func (cc *Conn) StopReceivedMessageProcessingAndThen(f func()) {
+	if cc.receivedMessageReader == nil {
+		f()
+		return
+	}
+	cc.receivedMessageReader.StopAndThen(f)
+}
+
+// runReceivedMessageHandler calls f as an active handler, unless received
+// message processing has stopped (see client.ReceivedMessageReader.RunHandler),
+// and reports whether it called f. Stopping received message processing waits
+// for f, and OnClose callbacks run only after that, so f does not run
+// concurrently with them.
+func (cc *Conn) runReceivedMessageHandler(f func()) bool {
+	if cc.receivedMessageReader == nil {
+		f()
+		return true
+	}
+	return cc.receivedMessageReader.RunHandler(f)
+}
+
+// GoReceivedMessageHandler starts f in a new goroutine as an active handler,
+// unless received message processing has stopped (see
+// client.ReceivedMessageReader.GoHandler), and reports whether it started f.
+// A handler for a received message can hand work over to f and return:
+// stopping received message processing waits for f as it waits for the
+// handler. The Observe handler uses it to deliver notifications kept while a
+// callback ran, so that the acknowledgement of the message that started the
+// callback is not delayed by the callbacks that follow it.
+func (cc *Conn) GoReceivedMessageHandler(f func()) bool {
+	if cc.receivedMessageReader == nil {
+		// Only a zero Conn has no reader (NewConn always sets one): nothing
+		// stops its dispatch, so there is nothing to wait for f.
+		go f()
+		return true
+	}
+	return cc.receivedMessageReader.GoHandler(f)
 }
 
 func (cc *Conn) Session() Session {
@@ -711,11 +1102,19 @@ func (cc *Conn) Close() error {
 }
 
 func (cc *Conn) doInternal(req *pool.Message) (_ *pool.Message, err error) {
-	respChan, removeHandler, err := client.RegisterRequestHandler(req.Token(), cc.tokenHandlerContainer, &cc.tokenlessHandler)
+	// A deregistration is recorded before its response handler is registered
+	// and until that handler is removed (see
+	// deregistration.LoadResponseHandler).
+	defer cc.deregistrations.Start(req)()
+	respChan, removeHandler, err := client.RegisterResponseHandler(req.Token(), cc.tokenHandlerContainer, &cc.tokenlessHandler)
 	if err != nil {
 		return nil, err
 	}
 	defer func() {
+		// The rest of the response that a block-wise continuation fetches
+		// is not delivered by the token once the handler is removed (see
+		// blockwise.EndResponseWait).
+		blockwise.EndResponseWait(req.Context())
 		err = removeHandler(err)
 	}()
 
@@ -731,6 +1130,8 @@ func (cc *Conn) doInternal(req *pool.Message) (_ *pool.Message, err error) {
 		return nil, fmt.Errorf("connection was closed: %w", cc.session.Context().Err())
 	case resp := <-respChan:
 		return resp, nil
+	case <-blockwise.ResponseFailed(req.Context()):
+		return nil, blockwise.ResponseError(req.Context())
 	}
 }
 
@@ -795,7 +1196,7 @@ func (cc *Conn) doOuterBlockwise(req *pool.Message) (*pool.Message, error) {
 	if finish != nil {
 		defer func() { finish(sent) }()
 	}
-	resp, blockwiseErr := cc.blockWise.Do(wireReq, cc.blockwiseSZX, cc.session.MaxMessageSize(), cc.RemoteAddr(), func(bwReq *pool.Message) (*pool.Message, error) {
+	resp, blockwiseErr := cc.blockWise.Do(wireReq, cc.blockwiseSZX, cc.session.MaxMessageSize(), cc.peerEndpoint(), func(bwReq *pool.Message) (*pool.Message, error) {
 		if bwReq.Options().HasOption(message.Block1) || bwReq.Options().HasOption(message.Block2) {
 			bwReq.SetMessageID(cc.GetMessageID())
 		}
@@ -817,7 +1218,7 @@ func (cc *Conn) doOuterBlockwise(req *pool.Message) (*pool.Message, error) {
 }
 
 func (cc *Conn) doBlockwise(req *pool.Message) (*pool.Message, error) {
-	resp, err := cc.blockWise.Do(req, cc.blockwiseSZX, cc.session.MaxMessageSize(), cc.RemoteAddr(), func(bwReq *pool.Message) (*pool.Message, error) {
+	resp, err := cc.blockWise.Do(req, cc.blockwiseSZX, cc.session.MaxMessageSize(), cc.peerEndpoint(), func(bwReq *pool.Message) (*pool.Message, error) {
 		if bwReq.Options().HasOption(message.Block1) || bwReq.Options().HasOption(message.Block2) {
 			bwReq.SetMessageID(cc.GetMessageID())
 		}
@@ -948,7 +1349,8 @@ func qProbeBadOptionRelevant(response *pool.Message) bool {
 	if strings.Contains(text, "q-block2") {
 		return true
 	}
-	if !strings.Contains(text, "option") {
+	// A size-bounded diagnostic may carry only the option numbers.
+	if !strings.Contains(text, "option") && !isBareOptionList(text) {
 		return false
 	}
 	for _, number := range strings.FieldsFunc(text, func(r rune) bool { return r < '0' || r > '9' }) {
@@ -957,6 +1359,21 @@ func qProbeBadOptionRelevant(response *pool.Message) bool {
 		}
 	}
 	return false
+}
+
+// isBareOptionList reports whether text is a comma-separated list of option
+// numbers, optionally ending with the ",..." truncation marker.
+func isBareOptionList(text string) bool {
+	text = strings.TrimSuffix(text, ",...")
+	if text == "" {
+		return false
+	}
+	for _, number := range strings.Split(text, ",") {
+		if number == "" || strings.Trim(number, "0123456789") != "" {
+			return false
+		}
+	}
+	return true
 }
 
 func qOptionCount(msg *pool.Message, id message.OptionID) int {
@@ -978,12 +1395,29 @@ func (cc *Conn) doObserve(req *pool.Message, observeFunc func(req *pool.Message)
 	if err != nil {
 		return nil, err
 	}
-	if useQ {
-		if prepareErr := cc.prepareQObservation(req); prepareErr != nil {
-			return nil, prepareErr
-		}
+	if !useQ {
+		return cc.observeManaged(req, func() (client.Observation, error) {
+			return observationOrNil(cc.observationHandler.NewObservation(req, observeFunc))
+		})
 	}
-	return cc.observationHandler.NewObservation(req, observeFunc)
+	// Reject a body Q-Block1 would not send before the observation copies it.
+	if err = checkQBlockRequestBodySize(req); err != nil {
+		return nil, err
+	}
+	// Cancel repeats the registration as the caller made it, without the
+	// Q-Block2 option and the Request-Tag that Q-Block adds.
+	return cc.observeManaged(req, func() (client.Observation, error) {
+		return observationOrNil(cc.observationHandler.NewObservationWithPrepare(req, cc.prepareQObservation, observeFunc))
+	})
+}
+
+// observationOrNil returns a nil interface, not a typed nil, when the
+// observation was not created.
+func observationOrNil(obs *observation.Observation[*Conn], err error) (client.Observation, error) {
+	if err != nil {
+		return nil, err
+	}
+	return obs, nil
 }
 
 func (cc *Conn) releaseOutstandingInteraction() {
@@ -996,9 +1430,22 @@ func (cc *Conn) acquireOutstandingInteraction(ctx context.Context) error {
 		return fmt.Errorf("invalid NStart value %v", nStart)
 	}
 	n := math.MaxInt64 - int64(cc.Transmission().nStart.Load()) + 1
-	err := cc.numOutstandingInteraction.Acquire(ctx, n)
-	if err != nil {
+	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if !cc.numOutstandingInteraction.TryAcquire(n) {
+		// The ACK that ends an outstanding interaction (RFC 7252 §4.7) is
+		// handled by the receive path, but that path blocks while the queue
+		// of received messages is full. A handler or callback that waits here
+		// on the reader would keep the queue full, so hand the reader over.
+		// A server connection does not block: it drops the datagram when the
+		// queue is full, and the interaction recovers by retransmission.
+		afterWait := cc.handOffBeforeWait()
+		err := cc.numOutstandingInteraction.Acquire(ctx, n)
+		afterWait()
+		if err != nil {
+			return err
+		}
 	}
 	cc.numOutstandingInteraction.Release(n - 1)
 	return nil
@@ -1020,56 +1467,115 @@ func (cc *Conn) waitForAcknowledge(req *pool.Message, waitForResponseChan chan e
 	case err := <-waitForResponseChan:
 		return err
 	case <-req.Context().Done():
+		// select chooses randomly among ready cases: an ACK delivered before
+		// this goroutine reached the select must win over a later cancellation.
+		select {
+		case err := <-waitForResponseChan:
+			return err
+		default:
+		}
+		if cc.confirmableNotAcknowledged(req, waitForResponseChan) {
+			// The last retransmission timed out before the context ended,
+			// but the expiration pass has not reported it yet.
+			return ErrMessageNotAcknowledged
+		}
 		return req.Context().Err()
 	case <-cc.Context().Done():
 		return fmt.Errorf("connection was closed: %w", cc.Context().Err())
+	case <-blockwise.ResponseFailed(req.Context()):
+		// A rejected separate response ends the request even when its ACK
+		// was lost (RFC 7252 section 5.2.2).
+		return blockwise.ResponseError(req.Context())
 	}
 }
 
-func (cc *Conn) prepareWriteMessage(req *pool.Message, handler HandlerFunc, waitForAcknowledge chan error, midCleanup func()) (func(), error) {
+// confirmableNotAcknowledged reports whether the exchange of req, still
+// registered with waitForResponseChan, got no ACK after its last
+// retransmission before its context ended (midElement.notAcknowledged): the
+// last ACK timeout must have passed by now and not after the context
+// deadline, if there is one. This holds for a canceled context too, which
+// has no time of its own, so an exchange whose last ACK timeout passed
+// before the cancellation is reported as not acknowledged rather than
+// canceled (RFC 7641 Section 4.5.2). For a cancellation the reference is the
+// time it is observed here, not when it happened: if the last ACK timeout
+// passes between the two (only the waiter's wake-up latency, against ACK
+// timeouts of seconds), the exchange is reported as not acknowledged.
+func (cc *Conn) confirmableNotAcknowledged(req *pool.Message, waitForResponseChan chan error) bool {
+	if req.Type() != message.Confirmable {
+		return false
+	}
+	element, ok := cc.midHandlerContainer.Load(req.MessageID())
+	if !ok || element.waitForAcknowledge != waitForResponseChan {
+		return false
+	}
+	return element.notAcknowledged(time.Now(), cc.transmission.maxRetransmit.Load())
+}
+
+// registerConfirmableMessage stores the message ID handler for a confirmable
+// req and returns it with the functions that undo the registration.
+func (cc *Conn) registerConfirmableMessage(req *pool.Message, handler HandlerFunc, waitForAcknowledge chan error, midCleanup func()) (*midElement, fn.FuncList, error) {
+	var closeFns fn.FuncList
+	messageID := req.MessageID()
+	msg := cc.AcquireMessage(req.Context())
+	if err := req.Clone(msg); err != nil {
+		cc.ReleaseMessage(msg)
+		return nil, nil, fmt.Errorf("cannot clone message: %w", err)
+	}
+	if req.Code() >= codes.GET && req.Code() < 32 || req.HasOption(message.QBlock1) || req.HasOption(message.QBlock2) {
+		if err := cc.acquireOutstandingInteraction(req.Context()); err != nil {
+			cc.ReleaseMessage(msg)
+			return nil, nil, err
+		}
+		closeFns = append(closeFns, func() {
+			cc.releaseOutstandingInteraction()
+		})
+	}
+	deadline, _ := req.Context().Deadline()
+	created := time.Now()
+	element := &midElement{
+		handler:            handler,
+		created:            created,
+		start:              created,
+		deadline:           deadline,
+		acknowledgeTimeout: cc.transmission.nextAcknowledgeTimeout(),
+		waitForAcknowledge: waitForAcknowledge,
+		// The first transmission is in progress.
+		retransmitting: true,
+		private: struct {
+			sync.Mutex
+			msg *pool.Message
+		}{msg: msg},
+	}
+	if _, loaded := cc.midHandlerContainer.LoadOrStore(messageID, element); loaded {
+		closeFns.Execute()
+		return nil, nil, fmt.Errorf("cannot insert mid(%v) handler: %w", messageID, coapErrors.ErrKeyAlreadyExists)
+	}
+	if midCleanup != nil {
+		closeFns = append(closeFns, midCleanup)
+	}
+	closeFns = append(closeFns, func() {
+		cc.removeMidHandlerIfCurrent(messageID, element)
+	})
+	return element, closeFns, nil
+}
+
+// prepareWriteMessage registers req for its acknowledgement and returns the
+// function that removes it again and the function to call once the write of
+// its first transmission has ended, with or without a transient error. Until
+// then, expiration checks do not retransmit it; the first ACK timeout counts
+// from then (RFC 7252 §4.2), so a write that blocks does not shorten it.
+func (cc *Conn) prepareWriteMessage(req *pool.Message, handler HandlerFunc, waitForAcknowledge chan error, midCleanup func()) (func(), func(), error) {
 	var closeFns fn.FuncList
 	var element *midElement
 
 	// Only confirmable messages ever match an message ID
 	switch req.Type() {
 	case message.Confirmable:
-		messageID := req.MessageID()
-		msg := cc.AcquireMessage(req.Context())
-		if err := req.Clone(msg); err != nil {
-			cc.ReleaseMessage(msg)
-			return nil, fmt.Errorf("cannot clone message: %w", err)
+		var err error
+		element, closeFns, err = cc.registerConfirmableMessage(req, handler, waitForAcknowledge, midCleanup)
+		if err != nil {
+			return nil, nil, err
 		}
-		if req.Code() >= codes.GET && req.Code() < 32 || req.HasOption(message.QBlock1) || req.HasOption(message.QBlock2) {
-			if err := cc.acquireOutstandingInteraction(req.Context()); err != nil {
-				cc.ReleaseMessage(msg)
-				return nil, err
-			}
-			closeFns = append(closeFns, func() {
-				cc.releaseOutstandingInteraction()
-			})
-		}
-		deadline, _ := req.Context().Deadline()
-		element = &midElement{
-			handler:            handler,
-			start:              time.Now(),
-			deadline:           deadline,
-			acknowledgeTimeout: cc.transmission.nextAcknowledgeTimeout(),
-			waitForAcknowledge: waitForAcknowledge,
-			private: struct {
-				sync.Mutex
-				msg *pool.Message
-			}{msg: msg},
-		}
-		if _, loaded := cc.midHandlerContainer.LoadOrStore(messageID, element); loaded {
-			closeFns.Execute()
-			return nil, fmt.Errorf("cannot insert mid(%v) handler: %w", messageID, coapErrors.ErrKeyAlreadyExists)
-		}
-		if midCleanup != nil {
-			closeFns = append(closeFns, midCleanup)
-		}
-		closeFns = append(closeFns, func() {
-			cc.removeMidHandlerIfCurrent(messageID, element)
-		})
 	case message.NonConfirmable:
 		/* TODO need to acquireOutstandingInteraction
 		if req.Code() >= codes.GET && req.Code() <= codes.DELETE {
@@ -1081,21 +1587,22 @@ func (cc *Conn) prepareWriteMessage(req *pool.Message, handler HandlerFunc, wait
 	closeFn := func() {
 		closeOnce.Do(executeCloseFns)
 	}
+	firstWriteEnded := func() {}
 	if element != nil {
 		element.setCleanup(closeFn)
+		firstWriteEnded = func() { element.firstTransmissionWritten(time.Now()) }
 	}
-	return closeFn, nil
+	return closeFn, firstWriteEnded, nil
 }
 
+// writeMessageAsync writes req without waiting for its acknowledgement. A
+// confirmable message stays in the retransmission queue until it is
+// acknowledged or reset, or its retransmission ends (RFC 7252 §4.2).
 func (cc *Conn) writeMessageAsync(req *pool.Message) error {
-	return cc.writeMessageAsyncWithPendingResponse(req, false)
+	return cc.writeMessageAsyncWithCleanup(req, nil)
 }
 
-func (cc *Conn) writeMessageAsyncWithPendingResponse(req *pool.Message, keepHandler bool) error {
-	return cc.writeMessageAsyncWithPendingResponseAndCleanup(req, keepHandler, nil)
-}
-
-func (cc *Conn) writeMessageAsyncWithPendingResponseAndCleanup(req *pool.Message, keepHandler bool, midCleanup func()) error {
+func (cc *Conn) writeMessageAsyncWithCleanup(req *pool.Message, midCleanup func()) error {
 	cleanupTransferred := false
 	defer func() {
 		if midCleanup != nil && !cleanupTransferred {
@@ -1104,38 +1611,120 @@ func (cc *Conn) writeMessageAsyncWithPendingResponseAndCleanup(req *pool.Message
 	}()
 	req.UpsertType(message.Confirmable)
 	cc.upsertMessageID(req)
-	if err := cc.rememberQNotification(req); err != nil {
+	midCleanup, forgetUnsentQNotification, err := cc.rememberAsyncQNotification(req, midCleanup)
+	if err != nil {
 		return err
 	}
+	sent := false
+	defer func() {
+		if !sent {
+			forgetUnsentQNotification()
+		}
+	}()
 	wireReq, releaseWireReq, err := cc.protectOutgoingRequest(req)
 	if err != nil {
 		return &client.RequestNotSentError{Err: err}
 	}
-	sent := false
 	if releaseWireReq != nil {
 		defer func() { releaseWireReq(sent) }()
 	}
-	closeFn, err := cc.prepareWriteMessage(wireReq, func(*responsewriter.ResponseWriter[*Conn], *pool.Message) {
+	sent, err = cc.writeProtectedMessageAsync(wireReq, midCleanup, &cleanupTransferred)
+	return err
+}
+
+// writeProtectedMessageAsync registers and writes the protected wireReq and
+// reports whether it was sent. It sets cleanupTransferred, as soon as that is
+// so, when the exchange of wireReq has taken over midCleanup. Only the
+// exchange of a confirmable message takes it over; a non-confirmable message
+// has none (RFC 7252 section 4.3), so the caller runs its cleanup once the
+// write has ended.
+func (cc *Conn) writeProtectedMessageAsync(wireReq *pool.Message, midCleanup func(), cleanupTransferred *bool) (bool, error) {
+	closeFn, firstWriteEnded, err := cc.prepareWriteMessage(wireReq, func(*responsewriter.ResponseWriter[*Conn], *pool.Message) {
 		// do nothing
 	}, nil, midCleanup)
 	if err != nil {
-		return &client.RequestNotSentError{Err: err}
+		return false, &client.RequestNotSentError{Err: err}
 	}
-	cleanupTransferred = midCleanup != nil
-	if keepHandler {
-		defer func() {
-			if !sent {
-				closeFn()
-			}
-		}()
-	} else {
-		defer closeFn()
+	*cleanupTransferred = midCleanup != nil && wireReq.Type() == message.Confirmable
+	sent := false
+	defer func() {
+		// Also on a panic, so that the exchange is not left registered.
+		if !sent {
+			closeFn()
+		}
+	}()
+	if err := cc.writeFirstTransmission(wireReq); err != nil {
+		return false, err
 	}
-	if err := cc.session.WriteMessage(wireReq); err != nil {
-		return fmt.Errorf(errFmtWriteRequest, err)
-	}
+	firstWriteEnded()
 	sent = true
-	return nil
+	return true, nil
+}
+
+// rememberAsyncQNotification remembers req if it is a Q-Block notification.
+// The record of a confirmable notification lives as long as its exchange, so
+// it is joined to midCleanup, which runs when the exchange ends or is not
+// started. The record of a non-confirmable one is forgotten by the returned
+// function if req is not sent.
+func (cc *Conn) rememberAsyncQNotification(req *pool.Message, midCleanup func()) (func(), func(), error) {
+	forgetQNotification, err := cc.rememberQNotification(req)
+	if err != nil {
+		return midCleanup, nil, err
+	}
+	if req.Type() == message.Confirmable {
+		return joinCleanup(midCleanup, forgetQNotification), func() {
+			// forgotten by midCleanup
+		}, nil
+	}
+	return midCleanup, forgetQNotification, nil
+}
+
+// writeFirstTransmission writes the first transmission of req. A failed
+// write of a confirmable message that is left to retransmission (see
+// leaveToRetransmission) counts as sent.
+func (cc *Conn) writeFirstTransmission(req *pool.Message) error {
+	err := cc.session.WriteMessage(req)
+	if err == nil || req.Type() == message.Confirmable && cc.leaveToRetransmission(req, err) {
+		return nil
+	}
+	return fmt.Errorf(errFmtWriteRequest, err)
+}
+
+// joinCleanup returns a function that calls first, if any, and then second.
+func joinCleanup(first, second func()) func() {
+	if first == nil {
+		return second
+	}
+	return func() {
+		first()
+		second()
+	}
+}
+
+// leaveToRetransmission reports whether the failed first transmission of a
+// confirmable message is left to retransmission. A transient local send
+// error, or a peer-unreachable error that the write retry did not clear (see
+// coapNet.IsLostDatagramError), is the same as a lost datagram (RFC 7252
+// §4.2), so the message counts
+// as sent: it is sent again after ACK_TIMEOUT, and the exchange fails only
+// after MAX_RETRANSMIT, as for a loss. A retransmission that fails the same
+// way also counts as sent (see retransmitMidHandler), so the back-off is that
+// of a loss throughout. The error is reported to Errors.
+func (cc *Conn) leaveToRetransmission(msg *pool.Message, err error) bool {
+	if !coapNet.IsLostDatagramError(err) {
+		return false
+	}
+	cc.errors(fmt.Errorf(errFmtWrite(msg), err))
+	return true
+}
+
+// errFmtWrite returns the format of a write error of msg: a request, or a
+// response such as a confirmable notification.
+func errFmtWrite(msg *pool.Message) string {
+	if isRequestClassCode(msg.Code()) {
+		return errFmtWriteRequest
+	}
+	return errFmtWriteResponse
 }
 
 func (cc *Conn) writeMessage(req *pool.Message) error {
@@ -1147,9 +1736,13 @@ func (cc *Conn) writeMessage(req *pool.Message) error {
 		return cc.writeMessageAsync(req)
 	}
 	respChan := make(chan error, 1)
-	if err := cc.rememberQNotification(req); err != nil {
+	forgetQNotification, err := cc.rememberQNotification(req)
+	if err != nil {
 		return err
 	}
+	// The exchange ends when this returns, unless the notification is not
+	// sent at all; either way its record is no longer needed.
+	defer forgetQNotification()
 	wireReq, releaseWireReq, err := cc.protectOutgoingRequest(req)
 	if err != nil {
 		return &client.RequestNotSentError{Err: err}
@@ -1158,7 +1751,7 @@ func (cc *Conn) writeMessage(req *pool.Message) error {
 	if releaseWireReq != nil {
 		defer func() { releaseWireReq(sent) }()
 	}
-	closeFn, err := cc.prepareWriteMessage(wireReq, func(_ *responsewriter.ResponseWriter[*Conn], response *pool.Message) {
+	closeFn, firstWriteEnded, err := cc.prepareWriteMessage(wireReq, func(_ *responsewriter.ResponseWriter[*Conn], response *pool.Message) {
 		var responseErr error
 		if response.Type() == message.Reset {
 			// RFC 7252 section 4.2: a Reset cancels the transmission and the application
@@ -1172,9 +1765,10 @@ func (cc *Conn) writeMessage(req *pool.Message) error {
 		return &client.RequestNotSentError{Err: err}
 	}
 	defer closeFn()
-	if err := cc.session.WriteMessage(wireReq); err != nil {
+	if err := cc.session.WriteMessage(wireReq); err != nil && !cc.leaveToRetransmission(wireReq, err) {
 		return fmt.Errorf(errFmtWriteRequest, err)
 	}
+	firstWriteEnded()
 	sent = true
 	if err := cc.waitForAcknowledge(req, respChan); err != nil {
 		return fmt.Errorf(errFmtWriteRequest, err)
@@ -1182,8 +1776,21 @@ func (cc *Conn) writeMessage(req *pool.Message) error {
 	return nil
 }
 
-// WriteMessage sends an coap message.
+// WriteMessage sends an coap message. A tokenless request cannot register an
+// observation (limitparallelrequests.ErrTokenlessObserve).
+//
+// A request whose body does not fit in one block is sent in Block1 blocks
+// after WriteMessage returns, each once the peer acknowledged the one before,
+// only while the context of req is not done: cancel it only once the request
+// is no longer needed, e.g. when the observation it registers ends.
+// Its body is read again for each block, so do not change, read or close it
+// until the final response came or the context is done.
 func (cc *Conn) WriteMessage(req *pool.Message) error {
+	if codes.IsRequestClassCode(req.Code()) {
+		if err := limitparallelrequests.ValidateTokenlessObserve(req); err != nil {
+			return err
+		}
+	}
 	if cc.oscoreOuterBlockwiseErr != nil {
 		return cc.oscoreOuterBlockwiseErr
 	}
@@ -1252,7 +1859,7 @@ func (cc *Conn) writeOuterBlockwise(req *pool.Message) error {
 	if finish != nil {
 		defer func() { finish(sent) }()
 	}
-	err = cc.blockWise.WriteMessage(wireReq, cc.blockwiseSZX, cc.session.MaxMessageSize(), cc.RemoteAddr(), func(bwReq *pool.Message) error {
+	err = cc.blockWise.WriteMessage(wireReq, cc.blockwiseSZX, cc.session.MaxMessageSize(), cc.peerEndpoint(), func(bwReq *pool.Message) error {
 		if bwReq.Options().HasOption(message.Block1) || bwReq.Options().HasOption(message.Block2) {
 			bwReq.SetMessageID(cc.GetMessageID())
 		}
@@ -1264,7 +1871,8 @@ func (cc *Conn) writeOuterBlockwise(req *pool.Message) error {
 }
 
 func (cc *Conn) writeBlockwise(req *pool.Message) error {
-	return cc.blockWise.WriteMessage(req, cc.blockwiseSZX, cc.session.MaxMessageSize(), cc.RemoteAddr(), func(bwReq *pool.Message) error {
+	defer cc.withObservationRequestInfo(req)()
+	return cc.blockWise.WriteMessage(req, cc.blockwiseSZX, cc.session.MaxMessageSize(), cc.peerEndpoint(), func(bwReq *pool.Message) error {
 		if bwReq.Options().HasOption(message.Block1) || bwReq.Options().HasOption(message.Block2) {
 			bwReq.SetMessageID(cc.GetMessageID())
 		}
@@ -1287,12 +1895,18 @@ func (cc *Conn) writeQBlockFetchObserve(req *pool.Message) (bool, error) {
 	if err != nil {
 		return true, err
 	}
-	response, err := cc.blockWise.DoQBlock1(req, szx, 16<<20, cc.doInternal)
+	response, err := cc.blockWise.DoQBlock1(req, szx, qBlockMaxRequestBodySize, cc.doInternal)
 	if err != nil {
 		return true, err
 	}
-	defer cc.ReleaseMessage(response)
-	if !cc.observationHandler.HandleNotification(response) {
+	// The callback may take the response over with Hijack.
+	generation := response.Generation()
+	defer cc.messagePool.ReleaseMessageIfNotHijacked(response, generation)
+	var active bool
+	if !cc.runReceivedMessageHandler(func() { active = cc.observationHandler.HandleNotification(response) }) {
+		return true, fmt.Errorf("cannot handle Q-Block FETCH Observe response: %w", net.ErrClosed)
+	}
+	if !active {
 		return true, errors.New("Q-Block FETCH Observe response has no active observation")
 	}
 	return true, nil
@@ -1321,13 +1935,16 @@ func (cc *Conn) AsyncPing(receivedPong func()) (func(), error) {
 		cc.ReleaseMessage(retained)
 		return nil, fmt.Errorf("cannot clone ping: %w", err)
 	}
+	created := time.Now()
 	element := &midElement{
 		handler: func(_ *responsewriter.ResponseWriter[*Conn], r *pool.Message) {
 			if r.Type() == message.Reset || r.Type() == message.Acknowledgement {
-				receivedPong()
+				// The callback runs on the read path; shutdown waits for it.
+				cc.runReceivedMessageHandler(receivedPong)
 			}
 		},
-		start:              time.Now(),
+		created:            created,
+		start:              created,
 		deadline:           time.Time{}, // no deadline
 		acknowledgeTimeout: cc.transmission.nextAcknowledgeTimeout(),
 		private: struct {
@@ -1351,13 +1968,26 @@ func (cc *Conn) AsyncPing(receivedPong func()) (func(), error) {
 	return removeMidHandler, nil
 }
 
+// Ping sends a PING and waits for PONG. Called from a handler, it first hands
+// the received message queue to a new loop, so messages that the peer sends
+// while it waits cannot fill the queue and stall the shared UDP reader, which
+// also reads the pong. Called elsewhere while a handler runs, it does the same,
+// so later messages of the connection are handled alongside that handler.
+func (cc *Conn) Ping(ctx context.Context) error {
+	cc.receivedMessageReader.TryToReplaceLoop()
+	return cc.Client.Ping(ctx)
+}
+
 // Run reads and process requests from a connection, until the connection is closed.
 func (cc *Conn) Run() error {
 	return cc.session.Run(cc)
 }
 
-// AddOnClose calls f when connection processing ends. If shutdown has already
-// started, f is called immediately.
+// AddOnClose calls f when connection processing ends. If close callbacks have
+// already run, f is called immediately. For UDP server connections, callbacks
+// registered before shutdown run asynchronously, after active handlers have
+// returned, so they cannot block the server's shared read and periodic loops; a
+// new connection for the same peer may be created before they finish.
 func (cc *Conn) AddOnClose(f EventFunc) {
 	cc.session.AddOnClose(f)
 }
@@ -1388,7 +2018,7 @@ func (cc *Conn) sendPong(w *responsewriter.ResponseWriter[*Conn], r *pool.Messag
 }
 
 func (cc *Conn) handle(w *responsewriter.ResponseWriter[*Conn], m *pool.Message) bool {
-	cc.checkQObservationCancellation(m)
+	cc.forgetQNotificationsOnObserveRequest(m)
 	if m.IsSeparateMessage() {
 		// msg was processed by token handler - just drop it.
 		return true
@@ -1406,10 +2036,23 @@ func (cc *Conn) handle(w *responsewriter.ResponseWriter[*Conn], m *pool.Message)
 	var responseHandled bool
 	if handled, blockwiseResponseHandled := cc.handleBlockwise(w, m, func(w *responsewriter.ResponseWriter[*Conn], m *pool.Message) {
 		responseHandled = cc.handleResponse(w, m)
+		discardEmptyResponseBody(w)
 	}); handled {
 		return responseHandled || blockwiseResponseHandled
 	}
 	return cc.handleResponse(w, m)
+}
+
+// discardEmptyResponseBody drops the body of a response with code 0.00 that
+// a handler set. On UDP and DTLS such a response is sent as an Empty ACK or
+// not at all (RFC 7252 §4.1, §4.3; see processPongOrResetResponse), so
+// blockwise processing must neither read the body nor split it into blocks:
+// a body that cannot be read would turn the answer into an error, and a
+// large one would start a Block2 transfer that is never used.
+func discardEmptyResponseBody(w *responsewriter.ResponseWriter[*Conn]) {
+	if w.Message().IsModified() && w.Message().Code() == codes.Empty && w.Message().Body() != nil {
+		w.Message().SetBody(nil)
+	}
 }
 
 func (cc *Conn) handleQDiscovery(w *responsewriter.ResponseWriter[*Conn], probeSZX blockwise.SZX) {
@@ -1480,7 +2123,9 @@ func (cc *Conn) handleTokenlessResponse(rw *responsewriter.ResponseWriter[*Conn]
 	if len(rm.Token()) != 0 {
 		return false
 	}
-	h, ok := cc.tokenlessHandler.Load(true)
+	// The rest of the response to a tokenless Do that returned is not
+	// delivered to a later tokenless Do.
+	h, ok := cc.tokenlessHandler.LoadForResponse(rm, true)
 	if !ok {
 		return false
 	}
@@ -1492,11 +2137,20 @@ func (cc *Conn) handleTokenlessResponse(rw *responsewriter.ResponseWriter[*Conn]
 }
 
 func (cc *Conn) handleTokenResponse(rw *responsewriter.ResponseWriter[*Conn], rm *pool.Message) bool {
-	h, ok := cc.tokenHandlerContainer.LoadAndDelete(rm.Token().Hash())
+	if _, bound := observationinstance.From(rm.Context()); bound {
+		// A notification that a block-wise continuation fetched answers
+		// no request with its token: only its observation takes it.
+		return false
+	}
+	// A late notification on the token of a deregistration is not its
+	// response: it is handled as unmatched.
+	h, ok := deregistration.LoadResponseHandler(cc.deregistrations, cc.tokenHandlerContainer, rm, true)
 	if !ok {
 		return false
 	}
 	if cc.debug != nil {
+		// TestOSCOREUDPUnprotectedResponseWithCollidingTokenIsRejected waits for this
+		// line (its text and the token=%x format) before it sends its control response.
 		cc.debugf("udp receive: response matched token handler: code=%v type=%v mid=%d token=%x", rm.Code(), rm.Type(), rm.MessageID(), rm.Token())
 	}
 	h(rw, rm)
@@ -1510,11 +2164,13 @@ func (cc *Conn) handleUnmatchedResponse(
 ) bool {
 	code, typ, messageID, token := rm.Code(), rm.Type(), rm.MessageID(), rm.Token()
 	if cc.debug != nil {
+		// TestOSCOREUDPUnprotectedResponseWithCollidingTokenIsRejected waits for this
+		// line (its text and the token=%x format) before it sends its control response.
 		cc.debugf("udp receive: response observation dispatch: code=%v type=%v mid=%d token=%x", code, typ, messageID, token)
 	}
 	var matched bool
 	if checkObservationPeer {
-		matched = cc.observationHandler.HandleNotificationFrom(rm, cc.RemoteAddr())
+		matched = cc.observationHandler.HandleNotificationFrom(rm, cc.peerEndpoint())
 	} else if allowObservation {
 		matched = cc.observationHandler.HandleNotification(rm)
 	}
@@ -1558,10 +2214,10 @@ func (cc *Conn) handleBlockwise(w *responsewriter.ResponseWriter[*Conn], m *pool
 		}
 		return true, false
 	}
-	next = cc.outerBlockwiseRequestHandler(m, next)
+	next = cc.withConnectionResponseContext(cc.outerBlockwiseRequestHandler(m, next))
 	unpairedResponseHandled := false
 	blockwiseResponseHandled := cc.blockWise.HandleWithResultAndUnpairedResponse(
-		w, m, maxSZX, cc.session.MaxMessageSize(), cc.RemoteAddr(), next,
+		w, m, maxSZX, cc.session.MaxMessageSize(), cc.peerEndpoint(), next,
 		func(w *responsewriter.ResponseWriter[*Conn], m *pool.Message) {
 			unpairedResponseHandled = cc.handleUnpairedBlock2Response(w, m)
 		},
@@ -1571,6 +2227,21 @@ func (cc *Conn) handleBlockwise(w *responsewriter.ResponseWriter[*Conn], m *pool
 		cc.debugf("udp blockwise: handled=true response_matched=%t code=%v type=%v mid=%d token=%x", responseHandled, code, typ, messageID, token)
 	}
 	return true, responseHandled
+}
+
+// withConnectionResponseContext returns next followed by giving a response
+// the handler set the context of this connection, as processHandlerResponse
+// does, before block-wise splits it: the blocks and the stored transfer, which
+// expires with the deadline of that context, must not depend on a context
+// the message brought from elsewhere. A request continuation keeps the
+// context of its exchange.
+func (cc *Conn) withConnectionResponseContext(next HandlerFunc) HandlerFunc {
+	return func(w *responsewriter.ResponseWriter[*Conn], m *pool.Message) {
+		next(w, m)
+		if !isRequestClassCode(w.Message().Code()) {
+			w.Message().SetContext(cc.Context())
+		}
+	}
 }
 
 func (cc *Conn) messageBlockwiseSZX(m *pool.Message) (blockwise.SZX, error) {
@@ -1717,26 +2388,184 @@ func (cc *Conn) getResponseFromCache(mid int32, resp *pool.Message) (bool, error
 	return cc.responseMsgCache.Load(strconv.Itoa(int(mid)), resp)
 }
 
-// addResponseToCache adds a message to the response message cache under the request's message ID.
+// addResponseToCache adds a message to the response message cache under the
+// request's message ID. The default cache keeps it for ExchangeLifetime after
+// the request was received, not after it was handled.
 func (cc *Conn) addResponseToCache(reqMessageID int32, resp *pool.Message) error {
-	return cc.responseMsgCache.Store(strconv.Itoa(int(reqMessageID)), resp)
+	key := strconv.Itoa(int(reqMessageID))
+	emptyAck := resp.Code() == codes.Empty && resp.Type() == message.Acknowledgement
+	var err error
+	if tracker, ok := cc.responseMsgCache.(responseTracker); ok {
+		err = tracker.storeReceived(key, resp, cc.pendingReceivedAt(reqMessageID, time.Now()))
+	} else {
+		err = cc.responseMsgCache.Store(key, resp)
+	}
+	if err == nil && emptyAck {
+		// After the store: recordIncomingOSCOREResponse checks the cache under
+		// oscoreMu, so either it sees the Empty ACK or this sees its record.
+		// A protected request is recorded on receipt, before its handler runs,
+		// so its record exists whenever its Empty ACK is stored.
+		cc.acknowledgeIncomingOSCOREMessage(reqMessageID)
+	}
+	return err
+}
+
+// pendingReceivedAt returns when the message mid still being processed was
+// received, or zero if it is not tracked, as with in-flight tracking disabled
+// (MaxPendingMessages zero): the response then expires ExchangeLifetime after
+// it is stored.
+func (cc *Conn) pendingReceivedAt(mid int32, now time.Time) time.Time {
+	cc.pendingMessagesMutex.Lock()
+	defer cc.pendingMessagesMutex.Unlock()
+	pending, ok := cc.pendingMessages[mid]
+	if !ok || !now.Before(pending.expires) {
+		return time.Time{}
+	}
+	return pending.expires.Add(-ExchangeLifetime)
+}
+
+// hasCachedResponse reports whether the response cache holds a response to the
+// peer's message mid. A cache may choose not to keep a response it was given
+// (see WithResponseMessageCache), so only a lookup can tell. The lookup
+// unmarshals the cached response only to discard it: MessageCache has no
+// cheaper membership check, and adding one would change a public interface.
+func (cc *Conn) hasCachedResponse(mid int32) bool {
+	resp := cc.AcquireMessage(cc.Context())
+	defer cc.ReleaseMessage(resp)
+	ok, err := cc.getResponseFromCache(mid, resp)
+	return ok && err == nil
+}
+
+// tracksResponses reports whether the response cache is the default one.
+func (cc *Conn) tracksResponses() bool {
+	_, ok := cc.responseMsgCache.(responseTracker)
+	return ok
+}
+
+// responseStateOf reports what the default response cache knows of a
+// response to the peer's message mid; a custom cache reports
+// responseUnknown.
+func (cc *Conn) responseStateOf(mid int32, now time.Time) responseState {
+	tracker, ok := cc.responseMsgCache.(responseTracker)
+	if !ok {
+		return responseUnknown
+	}
+	return tracker.responseState(strconv.Itoa(int(mid)), now)
+}
+
+// duplicateMark is the decision, taken when a message is received, that it
+// is a duplicate of a message already processed or being processed: it is
+// only answered from the response cache, or with an Empty ACK if that was
+// the evicted response, and never processed again (RFC 7252 §4.5).
+type duplicateMark struct {
+	// duplicate is set for a message marked as a duplicate.
+	duplicate bool
+	// emptyAck is set if its evicted response was an Empty ACK.
+	emptyAck bool
+}
+
+// duplicateMarkKey marks a duplicate: the context of the request carries,
+// under this key, a duplicateMarkValue that gives back the context the
+// request had before. ProcessReceivedMessage takes the mark off before the
+// processor runs, so no context that a processor sees or derives carries it.
+type duplicateMarkKey struct{}
+
+type duplicateMarkValue struct {
+	mark duplicateMark
+	// unmarked returns the context the request had before it was marked.
+	unmarked func() context.Context
+}
+
+func markDuplicate(req *pool.Message, emptyAck bool) {
+	ctx := req.Context()
+	req.SetContext(context.WithValue(ctx, duplicateMarkKey{}, duplicateMarkValue{
+		mark:     duplicateMark{duplicate: true, emptyAck: emptyAck},
+		unmarked: func() context.Context { return ctx },
+	}))
+}
+
+// takeDuplicateMark returns the mark set by markDuplicate, if any, and gives
+// req back the context it had before.
+func takeDuplicateMark(req *pool.Message) (duplicateMark, bool) {
+	value, ok := req.Context().Value(duplicateMarkKey{}).(duplicateMarkValue)
+	if !ok {
+		return duplicateMark{}, false
+	}
+	req.SetContext(value.unmarked())
+	return value.mark, true
 }
 
 func (cc *Conn) checkResponseCache(req *pool.Message, w *responsewriter.ResponseWriter[*Conn]) (bool, error) {
-	if req.Type() == message.Confirmable || req.Type() == message.NonConfirmable {
-		if ok, err := cc.getResponseFromCache(req.MessageID(), w.Message()); ok {
-			w.Message().SetMessageID(req.MessageID())
-			w.Message().SetType(message.NonConfirmable)
-			if req.Type() == message.Confirmable {
-				// req could be changed from NonConfirmation to confirmation message.
-				w.Message().SetType(message.Acknowledgement)
-			}
-			return true, nil
-		} else if err != nil {
-			return false, fmt.Errorf("cannot unmarshal response from cache: %w", err)
-		}
+	if req.Type() != message.Confirmable && req.Type() != message.NonConfirmable {
+		return false, nil
 	}
-	return false, nil
+	if req.Type() == message.NonConfirmable && !isRequestClassCode(req.Code()) {
+		// A NON response or Empty message that reuses the Message ID of a
+		// request is a duplicate of it (RFC 7252 §4.5), but the cached response
+		// is not repeated: it would answer a message that is not a request
+		// (RFC 7252 §4.3).
+		return cc.dropNonConfirmableNonRequestDuplicate(req, w), nil
+	}
+	ok, err := cc.getResponseFromCache(req.MessageID(), w.Message())
+	if err != nil {
+		return false, fmt.Errorf("cannot unmarshal response from cache: %w", err)
+	}
+	if !ok {
+		return false, nil
+	}
+	cc.repeatCachedResponse(req, w.Message())
+	return true, nil
+}
+
+// dropNonConfirmableNonRequestDuplicate reports whether req, a NON message
+// that is not a request, is a duplicate to ignore without a reply. The
+// default cache marks such a duplicate when it is received (see
+// admitDuplicate), and handleUncachedDuplicate ignores it. A custom cache
+// tells only by a lookup; a failed lookup is not a duplicate, and does not
+// close the connection, as nothing would be sent anyway. A CON message, request
+// or not, is looked up to be answered from the cache, so a failed lookup for
+// it closes the connection (see checkResponseCache).
+func (cc *Conn) dropNonConfirmableNonRequestDuplicate(req *pool.Message, w *responsewriter.ResponseWriter[*Conn]) bool {
+	if cc.tracksResponses() || !cc.hasCachedResponse(req.MessageID()) {
+		return false
+	}
+	w.Message().SetModified(false)
+	return true
+}
+
+// repeatCachedResponse prepares resp, the cached response to req, to be sent
+// again for the duplicate req, or marks it unmodified if nothing is to be
+// sent.
+func (cc *Conn) repeatCachedResponse(req, resp *pool.Message) {
+	if req.Type() == message.Confirmable && !isRequestClassCode(req.Code()) {
+		// A CON response reusing the Message ID of a request is acknowledged
+		// with an Empty ACK (RFC 7252 §4.5): a response is piggybacked only
+		// on the ACK of a CON request (RFC 7252 §5.2.1).
+		setEmptyAcknowledgementMessage(resp, req.MessageID())
+		cc.acknowledgeIncomingOSCOREResponse(req.MessageID())
+		return
+	}
+	if req.Type() == message.Confirmable {
+		// req could be changed from NonConfirmation to confirmation message.
+		// An ACK carries the message ID of the request it acknowledges.
+		resp.SetType(message.Acknowledgement)
+		resp.SetMessageID(req.MessageID())
+		return
+	}
+	if resp.Type() == message.Acknowledgement && resp.Code() == codes.Empty {
+		// The original CON got an empty ACK. A NON message must not be
+		// Empty (RFC 7252 §4.3), so there is nothing to repeat.
+		resp.SetModified(false)
+		return
+	}
+	// A NON response carries a message ID of this endpoint (RFC 7252 §4.4):
+	// repeat the one it was first sent with, so the peer can detect the
+	// repetition as a duplicate (RFC 7252 §4.5). A cached ACK carries the
+	// peer's message ID, so it gets a new one.
+	if resp.Type() == message.Acknowledgement {
+		resp.SetMessageID(cc.GetMessageID())
+	}
+	resp.SetType(message.NonConfirmable)
 }
 
 func isPongOrResetResponse(w *responsewriter.ResponseWriter[*Conn]) bool {
@@ -1794,6 +2623,8 @@ type responseContext struct {
 	responseHandled bool
 	qResponse       bool
 	cacheResponse   bool
+	// reqControlMessage is the control message of the datagram that carried the request.
+	reqControlMessage *coapNet.ControlMessage
 }
 
 const cannotCacheResponseError = "cannot cache response"
@@ -1813,7 +2644,7 @@ func (cc *Conn) processResponse(ctx responseContext, w *responsewriter.ResponseW
 		return nil
 	}
 	if isPongOrResetResponse(w) {
-		return cc.processPongOrResetResponse(ctx.reqType, ctx.reqMessageID, w)
+		return cc.processPongOrResetResponse(ctx.reqType, ctx.reqMessageID, ctx.cacheResponse, w)
 	}
 	if sendJustAcknowledgeMessage(ctx.reqType, w) {
 		setEmptyAcknowledgement(ctx.reqMessageID, w)
@@ -1837,7 +2668,7 @@ func (cc *Conn) processMatchedNonRequestResponse(ctx responseContext, w *respons
 		cc.debugf("udp response: matched response disposition: req_type=%v req_code=%v mid=%d", ctx.reqType, ctx.reqCode, ctx.reqMessageID)
 	}
 	if w.Message().IsModified() && w.Message().Type() == message.Reset {
-		return cc.processPongOrResetResponse(ctx.reqType, ctx.reqMessageID, w)
+		return cc.processPongOrResetResponse(ctx.reqType, ctx.reqMessageID, ctx.cacheResponse, w)
 	}
 	if ctx.reqType != message.Confirmable {
 		w.Message().SetModified(false)
@@ -1851,7 +2682,7 @@ func (cc *Conn) processRequestClassResponse(ctx responseContext, w *responsewrit
 	if ctx.reqIsRequest {
 		w.Message().SetModified(false)
 		if ctx.reqType == message.Confirmable {
-			return cc.writeEmptyAcknowledgement(ctx.reqMessageID, ctx.cacheResponse)
+			return cc.writeEmptyAcknowledgement(ctx.reqMessageID, ctx.cacheResponse, ctx.reqControlMessage)
 		}
 		return nil
 	}
@@ -1863,23 +2694,25 @@ func (cc *Conn) processRequestClassResponse(ctx responseContext, w *responsewrit
 		return nil
 	}
 	if ctx.reqType == message.Confirmable {
-		return cc.sendEmptyAcknowledgement(ctx.reqMessageID, w, ctx.cacheResponse)
+		return cc.sendEmptyAcknowledgement(ctx, w)
 	}
 	w.Message().SetType(message.Confirmable)
 	w.Message().SetMessageID(cc.GetMessageID())
 	return nil
 }
 
-func (cc *Conn) sendEmptyAcknowledgement(reqMessageID int32, w *responsewriter.ResponseWriter[*Conn], cacheResponse bool) error {
-	if err := cc.writeEmptyAcknowledgement(reqMessageID, cacheResponse); err != nil {
-		return err
-	}
+func (cc *Conn) sendEmptyAcknowledgement(ctx responseContext, w *responsewriter.ResponseWriter[*Conn]) error {
+	// The request the handler made is sent as a new confirmable message even
+	// if the ACK cannot be written: a transient send error keeps the
+	// connection, and the cached ACK answers the peer's retransmission.
 	w.Message().SetType(message.Confirmable)
 	w.Message().SetMessageID(cc.GetMessageID())
-	return nil
+	return cc.writeEmptyAcknowledgement(ctx.reqMessageID, ctx.cacheResponse, ctx.reqControlMessage)
 }
 
-func (cc *Conn) writeEmptyAcknowledgement(reqMessageID int32, cacheResponse bool) error {
+// writeEmptyAcknowledgement acknowledges the request reqMessageID, which a datagram with the control
+// message request carried.
+func (cc *Conn) writeEmptyAcknowledgement(reqMessageID int32, cacheResponse bool, request *coapNet.ControlMessage) error {
 	ack := cc.AcquireMessage(cc.Context())
 	defer cc.ReleaseMessage(ack)
 	ack.SetCode(codes.Empty)
@@ -1891,7 +2724,7 @@ func (cc *Conn) writeEmptyAcknowledgement(reqMessageID int32, cacheResponse bool
 	if err := cc.cacheResponseIfRequested(cacheResponse, reqMessageID, cannotCacheResponseError, ack); err != nil {
 		return err
 	}
-	cc.upsertControlInformation(ack)
+	cc.upsertReplyControlInformation(ack, request)
 	if err := cc.session.WriteMessage(ack); err != nil {
 		return fmt.Errorf(errFmtWriteResponse, err)
 	}
@@ -1899,15 +2732,21 @@ func (cc *Conn) writeEmptyAcknowledgement(reqMessageID int32, cacheResponse bool
 }
 
 func setEmptyAcknowledgement(reqMessageID int32, w *responsewriter.ResponseWriter[*Conn]) {
-	w.Message().SetCode(codes.Empty)
-	w.Message().SetType(message.Acknowledgement)
-	w.Message().SetMessageID(reqMessageID)
-	w.Message().SetToken(nil)
-	w.Message().ResetOptionsTo(nil)
-	w.Message().SetBody(nil)
+	setEmptyAcknowledgementMessage(w.Message(), reqMessageID)
 }
 
-func (cc *Conn) processPongOrResetResponse(reqType message.Type, reqMessageID int32, w *responsewriter.ResponseWriter[*Conn]) error {
+// setEmptyAcknowledgementMessage turns msg into an Empty ACK of the message
+// reqMessageID.
+func setEmptyAcknowledgementMessage(msg *pool.Message, reqMessageID int32) {
+	msg.SetCode(codes.Empty)
+	msg.SetType(message.Acknowledgement)
+	msg.SetMessageID(reqMessageID)
+	msg.SetToken(nil)
+	msg.ResetOptionsTo(nil)
+	msg.SetBody(nil)
+}
+
+func (cc *Conn) processPongOrResetResponse(reqType message.Type, reqMessageID int32, cacheResponse bool, w *responsewriter.ResponseWriter[*Conn]) error {
 	if w.Message().Type() == message.Reset {
 		if reqType != message.Confirmable && reqType != message.NonConfirmable {
 			w.Message().SetModified(false)
@@ -1920,23 +2759,43 @@ func (cc *Conn) processPongOrResetResponse(reqType message.Type, reqMessageID in
 		w.Message().SetMessageID(reqMessageID)
 		return nil
 	}
-	if reqType == message.Confirmable {
-		w.Message().SetType(message.Acknowledgement)
-		w.Message().SetMessageID(reqMessageID)
-	} else {
-		w.Message().SetType(message.NonConfirmable)
-		w.Message().SetMessageID(cc.GetMessageID())
+	if reqType != message.Confirmable {
+		// A Non-confirmable message must not be Empty (RFC 7252 §4.3), so a
+		// response with code 0.00 to anything but a CON sends nothing.
+		w.Message().SetModified(false)
+		return nil
 	}
-	return nil
+	// An Empty ACK carries nothing after its Message ID (RFC 7252 §4.1), so
+	// drop the token, options and payload the handler may have left: the peer
+	// silently ignores any other ACK with code 0.00 (RFC 7252 §4.2). Cache it
+	// so a retransmission of the CON request gets it again without invoking
+	// the handler (RFC 7252 §4.5).
+	setEmptyAcknowledgement(reqMessageID, w)
+	return cc.cacheResponseIfRequested(cacheResponse, reqMessageID, cannotCacheResponseError, w.Message())
 }
 
 func (cc *Conn) sendRegularResponse(reqType message.Type, reqMessageID int32, cacheResponse bool, w *responsewriter.ResponseWriter[*Conn]) error {
-	if reqType == message.Confirmable {
+	switch reqType {
+	case message.Confirmable:
 		w.Message().SetType(message.Acknowledgement)
 		w.Message().SetMessageID(reqMessageID)
-	} else {
-		// A response to NON is sent as a separate CON message with a fresh MID.
+	case message.Acknowledgement:
+		// A legacy ACK Block2 continuation (claimLegacyACKBlock2Continuation)
+		// acknowledged a Confirmable block; the next block is Confirmable as
+		// well, as go-coap v3.9.1 sends it, so that a lost block is
+		// retransmitted instead of stalling the transfer. Its ACK carries the
+		// following request. The message ID of the ACK is the peer's
+		// acknowledgement of ours, so the response is not cached under it.
 		w.Message().SetType(message.Confirmable)
+		w.Message().SetMessageID(cc.GetMessageID())
+	default:
+		// A response to NON is sent as NON with a fresh MID (RFC 7252
+		// §5.2.3). As NON it is not retransmitted: a lost response is
+		// recovered only if the client repeats its request (RFC 7252 §4.3),
+		// and a request from a spoofed address costs one datagram and no
+		// state, instead of up to 1 + MAX_RETRANSMIT datagrams over
+		// MAX_TRANSMIT_SPAN (RFC 7252 §11.3).
+		w.Message().SetType(message.NonConfirmable)
 		w.Message().SetMessageID(cc.GetMessageID())
 	}
 	if reqType == message.Confirmable || reqType == message.NonConfirmable {
@@ -1986,10 +2845,43 @@ func isQNonResponse(reqType message.Type, qResponse bool, response *pool.Message
 }
 
 func (cc *Conn) handleReq(w *responsewriter.ResponseWriter[*Conn], req *pool.Message) {
+	cc.handleRequest(w, req, duplicateMark{})
+}
+
+// handleUncachedDuplicate handles req, whose response is not cached, if it is
+// a duplicate: marked as one when received (see enqueueIncomingRequest), or
+// one whose response was evicted since. The original was processed, so the
+// duplicate is not processed again (RFC 7252 §4.5). A confirmable duplicate
+// whose evicted response was an Empty ACK gets an Empty ACK again, as does a
+// confirmable duplicate that is not a request, such as a CON response reusing
+// the Message ID of a request: an Empty ACK is all it can get, and without one
+// the peer would retransmit it until it gives up. Any other duplicate is
+// ignored: its response may have been piggybacked, and an Empty ACK would make
+// the peer wait for a separate response that never comes, instead of its
+// retransmissions timing out.
+func (cc *Conn) handleUncachedDuplicate(w *responsewriter.ResponseWriter[*Conn], req *pool.Message, mark duplicateMark) bool {
+	if req.Type() != message.Confirmable && req.Type() != message.NonConfirmable {
+		return mark.duplicate
+	}
+	state := cc.responseStateOf(req.MessageID(), time.Now())
+	if !mark.duplicate && state != responseEvicted && state != responseEvictedEmptyAck {
+		return false
+	}
+	if req.Type() == message.Confirmable && (mark.emptyAck || state == responseEvictedEmptyAck || !isRequestClassCode(req.Code())) {
+		setEmptyAcknowledgement(req.MessageID(), w)
+		if !isRequestClassCode(req.Code()) {
+			cc.acknowledgeIncomingOSCOREResponse(req.MessageID())
+		}
+	}
+	return true
+}
+
+func (cc *Conn) handleRequest(w *responsewriter.ResponseWriter[*Conn], req *pool.Message, mark duplicateMark) {
 	defer cc.inactivityMonitor.Notify()
 	reqMid := req.MessageID()
+	// The flag stays set: deregistration.IsLateNotification reads it while
+	// the message is handled. Reset clears it when the message is reused.
 	matchedMessageID := req.MatchedByMessageID()
-	req.SetMatchedByMessageID(false)
 
 	// The same message ID can not be handled concurrently
 	// for deduplication to work
@@ -2005,6 +2897,9 @@ func (cc *Conn) handleReq(w *responsewriter.ResponseWriter[*Conn], req *pool.Mes
 	}
 
 	w.Message().SetModified(false)
+	if cc.handleUncachedDuplicate(w, req, mark) {
+		return
+	}
 	reqCode := req.Code()
 	reqType := req.Type()
 	reqIsRequest := isRequestClassCode(reqCode)
@@ -2014,6 +2909,7 @@ func (cc *Conn) handleReq(w *responsewriter.ResponseWriter[*Conn], req *pool.Mes
 	}
 	qResponse := req.HasOption(message.QBlock1) || req.HasOption(message.QBlock2)
 	cacheResponse := !hasOSCOREContext(req.Context())
+	reqControlMessage := req.ControlMessage()
 	responseHandled := cc.handle(w, req) || matchedMessageID
 
 	err := cc.processResponse(responseContext{
@@ -2024,11 +2920,35 @@ func (cc *Conn) handleReq(w *responsewriter.ResponseWriter[*Conn], req *pool.Mes
 		responseHandled: responseHandled,
 		qResponse:       qResponse,
 		cacheResponse:   cacheResponse,
+
+		reqControlMessage: reqControlMessage,
 	}, w)
 	if err != nil {
-		cc.closeConnection()
-		cc.errors(fmt.Errorf(errFmtWriteResponse, err))
+		cc.handleResponseWriteError(err)
 	}
+}
+
+// handleResponseWriteError reports a failed response write and closes the
+// connection unless the failure is a transient local send error (e.g. ENOBUFS)
+// or a peer-unreachable error (see coapNet.IsLostDatagramError): an
+// unauthenticated ICMP error must not end the session (RFC 8085 §5.2). Nor
+// does a message size error (see coapNet.IsDroppedResponseError): the write
+// retry clears one that an ICMP error left pending, and a response that is
+// itself too large fails only its exchange.
+// Over UDP such a failure is equivalent to a lost datagram (RFC 7252 §4.2),
+// and the loss is recovered as one: a response to a confirmable request is
+// already in the deduplication cache (RFC 7252 §4.5), so the peer's
+// retransmission is answered from it, and a confirmable message this side
+// sends stays in its retransmission queue (see leaveToRetransmission). The
+// response to a non-confirmable request is non-confirmable and is lost, as
+// a lost datagram would be (RFC 7252 §4.3). Closing the connection would
+// instead discard the deduplication cache and any Block1/Block2 transfer
+// state (RFC 7959 §2.5), turning a recoverable loss into a failed transfer.
+func (cc *Conn) handleResponseWriteError(err error) {
+	if !coapNet.IsDroppedResponseError(err) {
+		cc.closeConnection()
+	}
+	cc.errors(fmt.Errorf(errFmtWriteResponse, err))
 }
 
 func (cc *Conn) closeConnection() {
@@ -2068,7 +2988,19 @@ func (cc *Conn) protectRequestResponseOrFallback(requestContext context.Context,
 	return true
 }
 
+// ProcessReceivedMessageWithHandler calls handler for req and writes the
+// response. StopReceivedMessageProcessing waits for it to return, also when it
+// runs in another goroutine than the reader loop. Once received message
+// processing has stopped, it releases req without calling handler, unless
+// another handler is still running, as it may be waiting for this call (see
+// StopReceivedMessageProcessing).
 func (cc *Conn) ProcessReceivedMessageWithHandler(req *pool.Message, handler config.HandlerFunc[*Conn]) {
+	if !cc.runReceivedMessageHandler(func() { cc.processReceivedMessageWithHandler(req, handler) }) {
+		cc.ReleaseMessage(req)
+	}
+}
+
+func (cc *Conn) processReceivedMessageWithHandler(req *pool.Message, handler config.HandlerFunc[*Conn]) {
 	generation := req.Generation()
 	reqCode := req.Code()
 	reqType, reqMessageID := req.Type(), req.MessageID()
@@ -2088,6 +3020,8 @@ func (cc *Conn) ProcessReceivedMessageWithHandler(req *pool.Message, handler con
 		qResponse:  qResponse,
 		observe:    reqObserve,
 		hasObserve: reqObserveErr == nil,
+		// The control message belongs to the datagram, not to the pooled message, so it outlives req.
+		controlMessage: req.ControlMessage(),
 	}
 	resp := cc.AcquireMessage(cc.Context())
 	resp.SetToken(reqToken)
@@ -2109,6 +3043,8 @@ type handlerRequest struct {
 	qResponse  bool
 	observe    uint32
 	hasObserve bool
+	// controlMessage is the control message of the datagram that carried the request.
+	controlMessage *coapNet.ControlMessage
 }
 
 func (cc *Conn) processHandlerResponse(
@@ -2148,10 +3084,23 @@ func (cc *Conn) processHandlerResponse(
 			return
 		}
 	}
-	cc.upsertControlInformation(w.Message())
+	if !isRequestClassCode(w.Message().Code()) {
+		// Only this connection's context may interrupt the write of a
+		// response, whatever message the handler set. A request continuation
+		// keeps the context of its exchange: ending that exchange abandons
+		// only it.
+		w.Message().SetContext(cc.Context())
+	}
+	if w.MessageReplaced() {
+		// The message may come from another connection: send it from the
+		// endpoint the received message was sent to (RFC 7252 §5.3.2 for a
+		// response), not with the control message of that connection.
+		w.Message().SetControlMessage(nil)
+	}
+	// Keep a control message the handler set on its own message.
+	cc.upsertReplyControlInformation(w.Message(), req.controlMessage)
 	if errW := cc.writeHandlerResponseForCode(req.code, w.Message(), afterWrite); errW != nil {
-		cc.closeConnection()
-		cc.errors(fmt.Errorf(errFmtWriteResponse, errW))
+		cc.handleResponseWriteError(errW)
 	}
 }
 
@@ -2168,41 +3117,10 @@ func (cc *Conn) writeHandlerResponseForCode(reqCode codes.Code, response *pool.M
 		return err
 	}
 	if response.HasOption(message.Block2) && !isRequestClassCode(reqCode) {
-		continuation := cc.AcquireMessage(response.Context())
-		if err := response.Clone(continuation); err != nil {
-			cc.ReleaseMessage(continuation)
-			return fmt.Errorf("cannot clone Block2 continuation request: %w", err)
-		}
-		// Acquiring an outstanding slot can wait for an ACK handled by this receive loop.
-		requestContext := continuation.Context()
-		if requestContext == nil {
-			requestContext = cc.Context()
-		}
-		continuationContext, cancel := context.WithCancel(requestContext)
-		stopConnectionCancellation := context.AfterFunc(cc.Context(), cancel)
-		continuation.SetContext(continuationContext)
-		var cleanupOnce sync.Once
-		cleanupContinuation := func() {
-			cleanupOnce.Do(func() {
-				cancel()
-				stopConnectionCancellation()
-			})
-		}
-		// The goroutine owns only the cloned continuation and afterWrite's
-		// callback state; req and response are not accessed after this point.
-		go func() {
-			defer cc.ReleaseMessage(continuation)
-			if err := cc.writeMessageAsyncWithPendingResponseAndCleanup(continuation, true, cleanupContinuation); err != nil {
-				cc.closeConnection()
-				cc.errors(fmt.Errorf("cannot write Block2 continuation request: %w", err))
-				return
-			}
-			afterWrite()
-		}()
-		return nil
+		return cc.writeBlock2Continuation(response, afterWrite)
 	}
 	if response.HasOption(message.Block2) {
-		err := cc.writeMessageAsyncWithPendingResponse(response, true)
+		err := cc.writeMessageAsync(response)
 		if err == nil {
 			afterWrite()
 		}
@@ -2211,30 +3129,133 @@ func (cc *Conn) writeHandlerResponseForCode(reqCode codes.Code, response *pool.M
 	err := cc.writeMessage(response)
 	if err == nil {
 		afterWrite()
+		return nil
+	}
+	if continuationAbandoned(response, err) {
+		cc.debugf("udp: request continuation abandoned, its exchange ended: token=%v err=%v", response.Token(), err)
+		return nil
 	}
 	return err
+}
+
+// writeBlock2Continuation sends the request for the next Block2 block from a
+// goroutine, so that acquiring an outstanding slot does not block this receive loop.
+func (cc *Conn) writeBlock2Continuation(response *pool.Message, afterWrite func()) error {
+	continuation := cc.AcquireMessage(response.Context())
+	if err := response.Clone(continuation); err != nil {
+		cc.ReleaseMessage(continuation)
+		return fmt.Errorf("cannot clone Block2 continuation request: %w", err)
+	}
+	// Acquiring an outstanding slot can wait for an ACK handled by this receive loop.
+	requestContext := continuation.Context()
+	if requestContext == nil {
+		requestContext = cc.Context()
+	}
+	continuationContext, cancel := context.WithCancel(requestContext)
+	stopConnectionCancellation := context.AfterFunc(cc.Context(), cancel)
+	continuation.SetContext(continuationContext)
+	var cleanupOnce sync.Once
+	cleanupContinuation := func() {
+		cleanupOnce.Do(func() {
+			cancel()
+			stopConnectionCancellation()
+		})
+	}
+	// The goroutine owns only the cloned continuation and afterWrite's
+	// callback state; req and response are not accessed after this point.
+	go func() {
+		defer cc.ReleaseMessage(continuation)
+		if err := cc.writeMessageAsyncWithCleanup(continuation, cleanupContinuation); err != nil {
+			if writecontext.ExchangeEnded(requestContext, err) {
+				// The application gave up on this transfer, which RFC 7252
+				// §4.2 permits for a confirmable request. Ending only this
+				// exchange and keeping the connection is our choice.
+				cc.debugf("udp: Block2 continuation abandoned, its transfer ended: token=%v err=%v", continuation.Token(), err)
+				return
+			}
+			cc.closeConnection()
+			cc.errors(fmt.Errorf("cannot write Block2 continuation request: %w", err))
+			return
+		}
+		// The handler has returned, so track the post-write callbacks on their own.
+		cc.runReceivedMessageHandler(afterWrite)
+	}()
+	return nil
+}
+
+// continuationAbandoned reports whether the synchronous request-class write at
+// the end of writeHandlerResponseForCode (the next Block1 block) failed only
+// because the context of the exchange it continues has ended, see
+// writecontext.ExchangeEnded. A server write timeout never counts. The Block2
+// continuation request is written by writeBlock2Continuation, which checks its
+// transfer context the same way.
+func continuationAbandoned(continuation *pool.Message, err error) bool {
+	return writecontext.ExchangeEnded(continuation.Context(), err)
 }
 
 func (cc *Conn) handlePong(w *responsewriter.ResponseWriter[*Conn], r *pool.Message) {
 	cc.sendPong(w, r)
 }
 
+// setControlInformation takes in the control message of a datagram that reached the connection: it pins
+// the connection to the interface of a link-local exchange (pinInterface), and the destination of its
+// first unicast datagram becomes the source of the connection's later messages, such as notifications.
+//
+// A connection sends from one local address, the destination of the requests it answers (RFC 7252,
+// Section 5.3.2), as a notification must come from the destination of its registration (RFC 7641,
+// Section 3.2). The server gives a request sent to another local address a connection of its own, so a
+// later datagram never changes the source; a datagram sent to a group, which identifies no source, and
+// a datagram without a control message leave it as it is.
 func (cc *Conn) setControlInformation(cm *coapNet.ControlMessage) {
-	if cm == nil {
-		cc.interfaceIndex.Store(0)
-		cc.localAddr.Store(nil)
+	cc.pinInterface(cm)
+	// The source of a pinned connection is an address of its interface: a datagram that arrived on
+	// another one, which the server does not give such a connection, never provides it.
+	if pinned := int(cc.interfaceIndex.Load()); pinned != 0 && cm.GetIfIndex() != 0 && cm.GetIfIndex() != pinned {
 		return
 	}
+	if src := cm.ReplySource(); src != nil {
+		cc.localAddr.CompareAndSwap(nil, &src)
+	}
+}
 
-	cc.interfaceIndex.Store(int64(cm.GetIfIndex()))
-	if len(cm.Dst) == 0 || cm.Dst.IsMulticast() {
-		cc.localAddr.Store(nil)
+// pinInterface pins a connection whose exchanges are link-local to the interface its first datagram
+// arrived on, which then carries every message of the connection. An exchange is link-local when the
+// peer, or the local address it is sent to, is a link-local address: such an address is reachable only
+// on its own link, so routing cannot pick the interface. The server keys these connections by interface
+// (or by the zone of an IPv6 peer), so only datagrams from that interface reach them, except a
+// connection created by NewConn, which takes them only until it is pinned. Any datagram pins, well-formed
+// or not, as it may get a reply. Messages of any other exchange follow routing, as the sender of a
+// datagram chooses the interface it arrives on (see ControlMessage.ReplyIfIndex).
+func (cc *Conn) pinInterface(cm *coapNet.ControlMessage) {
+	if cm.GetIfIndex() == 0 {
 		return
 	}
+	if ifIndex := cm.ReplyIfIndex(cc.remoteIP()); ifIndex != 0 {
+		cc.interfaceIndex.CompareAndSwap(0, int64(ifIndex))
+	}
+}
 
-	dst := make(net.IP, len(cm.Dst))
-	copy(dst, cm.Dst)
-	cc.localAddr.Store(&dst)
+// ReplyInterface returns the index of the interface a reply to a datagram received with cm leaves
+// through, or 0 when routing chooses it: the interface the connection is pinned to, otherwise the
+// arrival interface of a link-local exchange (see ControlMessage.ReplyIfIndex), otherwise 0. With a nil
+// cm it returns the pinned interface, which carries the messages that answer no datagram.
+func (cc *Conn) ReplyInterface(cm *coapNet.ControlMessage) int {
+	if pinned := int(cc.interfaceIndex.Load()); pinned != 0 {
+		return pinned
+	}
+	return cm.ReplyIfIndex(cc.remoteIP())
+}
+
+// remoteIP returns the IP address of the peer, or nil when it is unknown.
+func (cc *Conn) remoteIP() net.IP {
+	if cc.session == nil {
+		return nil
+	}
+	raddr, ok := cc.session.RemoteAddr().(*net.UDPAddr)
+	if !ok || raddr == nil {
+		return nil
+	}
+	return raddr.IP
 }
 
 func (cc *Conn) upsertControlInformation(msg *pool.Message) {
@@ -2256,7 +3277,12 @@ func (cc *Conn) handleSpecialMessages(r *pool.Message) bool {
 	cc.handleQNotificationAcknowledgement(r)
 	// ping request
 	if r.IsPing(false) {
-		cc.ProcessReceivedMessageWithHandler(r, cc.handlePong)
+		// The reply is library work on the read path, which UDP server
+		// connections share, so it does not run as an active handler: counted
+		// as one, a reply in progress when the connection closes would defer
+		// the connection's OnClose callbacks although no handler of the user
+		// runs.
+		cc.processReceivedMessageWithHandler(r, cc.handlePong)
 		return true
 	}
 
@@ -2265,16 +3291,7 @@ func (cc *Conn) handleSpecialMessages(r *pool.Message) bool {
 		return false
 	}
 	if elem, ok := cc.midHandlerContainer.LoadAndDelete(r.MessageID()); ok {
-		r.SetMatchedByMessageID(true)
-		elem.runCleanup()
-		elem.ReleaseMessage(cc)
-		resp := cc.AcquireMessage(cc.Context())
-		resp.SetToken(r.Token())
-		w := responsewriter.New(resp, cc, r.Options()...)
-		defer func() {
-			cc.ReleaseMessage(w.Message())
-		}()
-		elem.handler(w, r)
+		cc.acknowledgeMidElement(elem, r, elem.carriesTokenOf(r))
 		// we just confirmed that message was processed for cc.writeMessage
 		// the body of the message is need to be processed by the loopOverReceivedMessageQueue goroutine
 		return false
@@ -2291,6 +3308,57 @@ func (cc *Conn) handleSpecialMessages(r *pool.Message) bool {
 	return false
 }
 
+// acknowledgeMidElement completes elem, already removed from
+// midHandlerContainer, with r, which acknowledges or resets it.
+func (cc *Conn) acknowledgeMidElement(elem *midElement, r *pool.Message, matched bool) {
+	r.SetMatchedByMessageID(matched)
+	elem.runCleanup()
+	elem.ReleaseMessage(cc)
+	resp := cc.AcquireMessage(cc.Context())
+	resp.SetToken(r.Token())
+	w := responsewriter.New(resp, cc, r.Options()...)
+	defer func() {
+		cc.ReleaseMessage(w.Message())
+	}()
+	elem.handler(w, r)
+}
+
+// claimLegacyACKBlock2Continuation accepts req, an ACK carrying a request that
+// passed isLegacyACKBlock2Continuation, only if it acknowledges a pending
+// Confirmable Block2 response or notification this endpoint sent: same message
+// ID, same token, and a Block2 option with more blocks to come. That is the
+// only message go-coap v3.9.1 and older answer with a next-block request in
+// the ACK. The pending message is removed atomically, so the ACK confirms it
+// and the request is processed at most once: a duplicate or a spoofed ACK
+// without such a pending message is ignored and gets no response.
+func (cc *Conn) claimLegacyACKBlock2Continuation(req *pool.Message) bool {
+	mid := req.MessageID()
+	elem, ok := cc.pendingLegacyACKBlock2(req)
+	if !ok {
+		return false
+	}
+	if !cc.removeMidHandlerIfCurrent(mid, elem) {
+		return false
+	}
+	cc.acknowledgeMidElement(elem, req, true)
+	return true
+}
+
+// pendingLegacyACKBlock2 returns the pending Confirmable Block2 block with more
+// to come that req, an ACK, acknowledges by message ID and token.
+func (cc *Conn) pendingLegacyACKBlock2(req *pool.Message) (*midElement, bool) {
+	elem, ok := cc.midHandlerContainer.Load(req.MessageID())
+	if !ok || !elem.carriesTokenOf(req) || !elem.sentBlock2WithMore() {
+		return nil, false
+	}
+	return elem, true
+}
+
+func (cc *Conn) hasPendingLegacyACKBlock2(req *pool.Message) bool {
+	_, ok := cc.pendingLegacyACKBlock2(req)
+	return ok
+}
+
 func newMalformedMessageError(err error, datagram []byte, req *pool.Message) *MalformedMessageError {
 	malformedErr := &MalformedMessageError{Err: err}
 	if len(datagram) >= 1 && datagram[0]>>6 != 1 {
@@ -2305,7 +3373,7 @@ func newMalformedMessageError(err error, datagram []byte, req *pool.Message) *Ma
 	return malformedErr
 }
 
-func (cc *Conn) processUnknownCriticalOptions(req *pool.Message) (bool, error) {
+func (cc *Conn) processUnknownCriticalOptions(req *pool.Message, requestSize int) (bool, error) {
 	if (req.Type() != message.Confirmable && req.Type() != message.NonConfirmable) || req.Code() < codes.GET || req.Code() >= 32 {
 		return false, nil
 	}
@@ -2327,7 +3395,7 @@ func (cc *Conn) processUnknownCriticalOptions(req *pool.Message) (bool, error) {
 	if req.Type() == message.Confirmable {
 		// RFC 7252 section 5.4.1: a NON message with an unrecognized critical
 		// option must be rejected (section 4.3), so it is dropped without a reply.
-		err = cc.respondUnknownCriticalOptions(req, unknownCriticalOpts)
+		err = cc.respondUnknownCriticalOptions(req, unknownCriticalOpts, requestSize)
 	}
 	cc.ReleaseMessage(req)
 	return true, err
@@ -2348,9 +3416,25 @@ func qBlockCanUseUnknownCriticalOption(req *pool.Message) bool {
 }
 
 func (cc *Conn) Process(cm *coapNet.ControlMessage, datagram []byte) error {
+	return cc.process(cm, datagram, false)
+}
+
+// ProcessNonBlocking processes a datagram without blocking when the received
+// message queue is full. In that case the message is dropped and
+// ErrReceivedMessageQueueFull is returned. It must not be called concurrently
+// with itself or with Process on the same connection: it checks the queue
+// before it commits receive state, which relies on being its only producer.
+func (cc *Conn) ProcessNonBlocking(cm *coapNet.ControlMessage, datagram []byte) error {
+	return cc.process(cm, datagram, true)
+}
+
+func (cc *Conn) process(cm *coapNet.ControlMessage, datagram []byte, nonBlocking bool) error {
 	if cc.oscoreOuterBlockwiseErr != nil {
 		return cc.oscoreOuterBlockwiseErr
 	}
+	// Pinned before any path answers the datagram, such as an RST to a malformed message or a reply to
+	// an OSCORE request that cannot be processed.
+	cc.pinInterface(cm)
 	if pkgMath.CastTo[uint32](len(datagram)) > cc.session.MaxMessageSize() {
 		return fmt.Errorf("max message size(%v) was exceeded %v", cc.session.MaxMessageSize(), len(datagram))
 	}
@@ -2371,56 +3455,269 @@ func (cc *Conn) Process(cm *coapNet.ControlMessage, datagram []byte) error {
 		cc.ReleaseMessage(req)
 		return nil
 	}
+	if cc.ignoresRequestInAcknowledgement(req) {
+		cc.ReleaseMessage(req)
+		return nil
+	}
 	if isQRequestInAckOrReset(req) {
 		cc.ReleaseMessage(req)
 		return nil
 	}
+	if rejected, rejectErr := cc.rejectInvalidMessage(req); rejected {
+		return rejectErr
+	}
+	bypass, dropped := cc.dropForFullQueue(req, nonBlocking)
+	if dropped {
+		return ErrReceivedMessageQueueFull
+	}
+	// A reservation that the message does not take is returned on any path.
+	defer bypass.release()
 	if cc.processIncomingOSCOREMessage(req, datagram) {
 		return nil
 	}
-	if handled, processErr := cc.processUnknownCriticalOptions(req); handled {
+	// The monitor runs before the unrecognized critical option check, so its
+	// drop or error verdict also applies to a request that would get a 4.02
+	// Bad Option (CON) or be dropped silently (NON). A message that ends
+	// above never reaches it (see WithRequestMonitor).
+	if accepted, err := cc.monitorRequest(req); !accepted {
+		return err
+	}
+	if handled, processErr := cc.processUnknownCriticalOptions(req, len(datagram)); handled {
 		return processErr
 	}
-	drop, monitorErr := cc.requestMonitor(cc, req)
+	return cc.enqueueIncomingRequest(req, nonBlocking, bypass)
+}
+
+// monitorRequest runs the request monitor, if one is set, and reports whether
+// req is to be processed; if not, it has released req.
+func (cc *Conn) monitorRequest(req *pool.Message) (bool, error) {
+	if cc.requestMonitor == nil {
+		// Nothing runs here, so the read path, which UDP server connections
+		// share, does not count as an active handler.
+		return true, nil
+	}
+	// A monitor is application code, so it runs as an active handler.
+	var drop bool
+	var monitorErr error
+	if !cc.runReceivedMessageHandler(func() { drop, monitorErr = cc.requestMonitor(cc, req) }) {
+		cc.ReleaseMessage(req)
+		return false, nil
+	}
 	if monitorErr != nil {
 		cc.ReleaseMessage(req)
-		return fmt.Errorf("request monitor: %w", monitorErr)
+		return false, fmt.Errorf("request monitor: %w", monitorErr)
 	}
 	if drop {
 		cc.ReleaseMessage(req)
-		return nil
+		return false, nil
 	}
-	return cc.enqueueIncomingRequest(req)
+	return true, nil
 }
 
-func (cc *Conn) enqueueIncomingRequest(req *pool.Message) error {
+// dropForFullQueue drops req, if it is processed without blocking and the
+// received message queue is full, and reports whether it did. It drops before
+// OSCORE replay and response state, message ID handlers or pending message
+// records are updated, so that a retransmission of the dropped message is
+// processed as new once the queue drains. An empty message (a ping, an ACK or
+// a Reset) is handled on the read path, by handleSpecialMessages or its
+// message ID handler, so it is never dropped here: otherwise a peer would get
+// no answer to its ping and its ACKs of our confirmable messages would be
+// lost.
+//
+// Nor is a piggybacked response to a confirmable request of ours (see
+// answersPendingRequest) while a reservation to handle it outside the queue
+// is available: dropForFullQueue returns that reservation. Without one, the
+// response is dropped too, before its message ID handler is removed, so the
+// request is still retransmitted.
+func (cc *Conn) dropForFullQueue(req *pool.Message, nonBlocking bool) (*fullQueueBypass, bool) {
+	if !nonBlocking || req.Code() == codes.Empty || !cc.receivedMessageQueueFull() {
+		return nil, false
+	}
+	if cc.answersPendingRequest(req) {
+		if bypass := cc.reserveFullQueueBypass(); bypass != nil {
+			return bypass, false
+		}
+	}
+	cc.ReleaseMessage(req)
+	return nil, true
+}
+
+// maxFullQueueBypasses bounds the piggybacked responses of a connection that
+// are handled outside its full received message queue at once. A response
+// beyond it is dropped with its request still pending, so the request is
+// retransmitted and its response comes again.
+const maxFullQueueBypasses = 8
+
+// fullQueueBypass is a reservation to handle one piggybacked response in a
+// goroutine of its own while the received message queue is full.
+type fullQueueBypass struct {
+	cc   *Conn
+	held bool
+}
+
+// reserveFullQueueBypass returns a reservation, or nil when
+// maxFullQueueBypasses responses are being handled.
+func (cc *Conn) reserveFullQueueBypass() *fullQueueBypass {
+	if cc.fullQueueBypasses.Add(1) > maxFullQueueBypasses {
+		cc.fullQueueBypasses.Add(-1)
+		return nil
+	}
+	return &fullQueueBypass{cc: cc, held: true}
+}
+
+// release returns the reservation unless it was taken by takeOver. It may be
+// called on a nil reservation and more than once.
+func (b *fullQueueBypass) release() {
+	if b == nil || !b.held {
+		return
+	}
+	b.held = false
+	b.cc.fullQueueBypasses.Add(-1)
+}
+
+// takeOver hands the reservation over to the goroutine handling the
+// response, which calls the returned function when it is done.
+func (b *fullQueueBypass) takeOver() func() {
+	b.held = false
+	return func() { b.cc.fullQueueBypasses.Add(-1) }
+}
+
+// receivedMessageQueueFull reports whether a non-blocking enqueue would fail.
+// The connection's receive path is the only producer of the queue, so a queue
+// with free capacity cannot become full before the message is enqueued. The
+// queue always has a buffer (see ReceivedMessageQueueSize defaults).
+func (cc *Conn) receivedMessageQueueFull() bool {
+	return cc.receivedMessageReader.QueueFull()
+}
+
+// answersPendingRequest reports whether req is a piggybacked response (RFC
+// 7252 §5.2.1) to a confirmable request this endpoint sent and still waits
+// for: an ACK with a response code, the message ID of that request and its
+// token. The peer does not retransmit an ACK, so the response should not be
+// dropped for a full received message queue: the peer may have changed state
+// and would then have to answer the retransmitted request from its
+// deduplication state (RFC 7252 §4.5), which it may not keep, or it may have
+// closed the session meanwhile, as a device does after a factory reset. An
+// ACK of a confirmable response of ours, such as a notification, carries no
+// response, so it does not qualify.
+func (cc *Conn) answersPendingRequest(req *pool.Message) bool {
+	if req.Type() != message.Acknowledgement || req.Code() == codes.Empty || isRequestClassCode(req.Code()) {
+		return false
+	}
+	elem, ok := cc.midHandlerContainer.Load(req.MessageID())
+	return ok && elem.answeredByPiggybackedResponse(req)
+}
+
+func (cc *Conn) enqueueIncomingRequest(req *pool.Message, nonBlocking bool, bypass *fullQueueBypass) error {
 	if hasQBlock(req) {
 		cc.qBlockPeerProgress()
+	}
+	if isRequestInAcknowledgement(req) && !cc.claimLegacyACKBlock2Continuation(req) {
+		if cc.debug != nil {
+			cc.debugf("udp receive: ignoring legacy ACK Block2 continuation whose pending Block2 block is gone: code=%v mid=%d token=%x", req.Code(), req.MessageID(), req.Token())
+		}
+		cc.ReleaseMessage(req)
+		return nil
 	}
 	cc.inactivityMonitor.Notify()
 	if cc.handleSpecialMessages(req) {
 		return nil
 	}
+	if req.MatchedByMessageID() && req.IsSeparateMessage() {
+		// Its message ID handler has handled the empty ACK and the reader loop
+		// would only drop it. Queuing it would count that library work as an
+		// active handler: if the connection closed meanwhile, its OnClose
+		// callbacks would wait for it, although no handler of the user runs.
+		cc.ReleaseMessage(req)
+		return nil
+	}
 	if req.Type() == message.Confirmable || req.Type() == message.NonConfirmable {
-		// Retransmissions received before the response is sent need no queued reply.
 		duplicate, err := cc.addPendingMessage(req.MessageID(), req.Sequence(), time.Now())
 		if err != nil {
 			cc.ReleaseMessage(req)
 			cc.errors(err)
 			return nil
 		}
-		if duplicate {
+		if !cc.admitDuplicate(req, duplicate) {
 			cc.ReleaseMessage(req)
 			return nil
 		}
 	}
-	reqMessageID, sequence := req.MessageID(), req.Sequence()
-	select {
-	case cc.receivedMessageReader.C() <- req:
-	case <-cc.Context().Done():
-		cc.deletePendingMessage(reqMessageID, sequence)
-		cc.ReleaseMessage(req)
+	return cc.pushReceivedMessage(req, nonBlocking, bypass)
+}
+
+// admitDuplicate decides, when req is received, whether it is a duplicate
+// (RFC 7252 §4.5), and reports whether to queue it. A duplicate is marked, so
+// that it is never processed again, however long it waits in the queue.
+//
+// A duplicate of a message still being processed (pending) is ignored, unless
+// its response is already cached: then it is answered from the cache, as a
+// peer that got the response may repeat the request before processing of the
+// original returned. With the default cache, a message whose response is
+// cached, or was evicted and its tombstone is live, is a duplicate too.
+func (cc *Conn) admitDuplicate(req *pool.Message, pending bool) bool {
+	state := cc.responseStateOf(req.MessageID(), time.Now())
+	if state == responseUnknown && pending && !cc.tracksResponses() && cc.hasCachedResponse(req.MessageID()) {
+		// A custom cache tells only by a lookup.
+		state = responseCached
 	}
+	if state != responseUnknown {
+		markDuplicate(req, isEmptyAckState(state))
+		return true
+	}
+	return !pending
+}
+
+// pushReceivedMessage queues req for the handlers. Without blocking, it
+// returns ErrReceivedMessageQueueFull when the queue is full. A message that
+// is not queued is released and its pending record removed, so that its
+// retransmission is processed as new.
+//
+// With a bypass reservation (see dropForFullQueue), a piggybacked response
+// that its message ID handler matched to our request is handled in a
+// goroutine of its own instead, so that the read path still does not wait for
+// busy handlers. It may therefore be handled before messages queued earlier.
+// Whether it matched is decided by handleSpecialMessages, which removed that
+// handler: a response whose handler expired meanwhile is dropped as before.
+func (cc *Conn) pushReceivedMessage(req *pool.Message, nonBlocking bool, bypass *fullQueueBypass) error {
+	reqMessageID, sequence := req.MessageID(), req.Sequence()
+	var full bool
+	if nonBlocking {
+		var queued bool
+		if queued, full = cc.receivedMessageReader.TryPush(cc.Context(), req); queued {
+			return nil
+		}
+		if full && bypass != nil && req.MatchedByMessageID() {
+			return cc.handleOutsideQueue(req, bypass)
+		}
+	} else if cc.receivedMessageReader.Push(cc.Context(), req) {
+		return nil
+	}
+	// An empty message, such as a Reset its message ID handler has already
+	// handled, only notifies the handlers: losing it is not a dropped message.
+	empty := req.Code() == codes.Empty
+	cc.deletePendingMessage(reqMessageID, sequence)
+	cc.ReleaseMessage(req)
+	if full && !empty {
+		return ErrReceivedMessageQueueFull
+	}
+	return nil
+}
+
+// handleOutsideQueue handles req, a piggybacked response matched to our
+// request, in a goroutine of its own. Its request is already acknowledged, so
+// when dispatch has stopped, as the connection closes, req is released
+// without an error: it is not a dropped message that the peer would repeat.
+func (cc *Conn) handleOutsideQueue(req *pool.Message, bypass *fullQueueBypass) error {
+	done := bypass.takeOver()
+	if cc.receivedMessageReader.GoHandler(func() {
+		defer done()
+		cc.ProcessReceivedMessage(req)
+	}) {
+		return nil
+	}
+	done()
+	cc.ReleaseMessage(req)
 	return nil
 }
 
@@ -2428,8 +3725,10 @@ func (cc *Conn) processIncomingOSCOREMessage(req *pool.Message, datagram []byte)
 	if cc.oscoreProcessor == nil {
 		return false
 	}
-	if isControl, handled := cc.processIncomingOSCOREEmptyControl(req); isControl {
-		return handled
+	if req.Code() == codes.Empty && (req.Type() == message.Acknowledgement || req.Type() == message.Reset) {
+		// An Empty ACK or RST is never protected. One with code 0.00 that is
+		// not Empty has already been ignored in process.
+		return false
 	}
 	if cc.oscoreOuterBlockwise && (req.HasOption(message.Block1) || req.HasOption(message.Block2)) {
 		cc.normalizeOuterBlockwiseCode(req)
@@ -2442,18 +3741,6 @@ func (cc *Conn) processIncomingOSCOREMessage(req *pool.Message, datagram []byte)
 		return cc.processIncomingOSCOREResponse(req, datagram)
 	}
 	return false
-}
-
-func (cc *Conn) processIncomingOSCOREEmptyControl(req *pool.Message) (bool, bool) {
-	if req.Code() != codes.Empty || req.Type() != message.Acknowledgement && req.Type() != message.Reset {
-		return false, false
-	}
-	if len(req.Token()) == 0 && len(req.Options()) == 0 && req.Body() == nil {
-		return true, false
-	}
-	cc.ReleaseMessage(req)
-	cc.errors(fmt.Errorf("%w: malformed Empty ACK or RST", oscore.ErrInvalidOSCOREMessage))
-	return true, true
 }
 
 func (cc *Conn) isOSCOREResponseMessage(req *pool.Message) bool {
@@ -2553,37 +3840,59 @@ func (cc *Conn) processIncomingOSCOREResponseRetransmission(req *pool.Message, d
 		return false, nil
 	}
 	if cached.digest != digest {
-		ackErr := cc.retransmitCachedOSCOREAcknowledgment(req)
+		ackErr := cc.retransmitCachedOSCOREAcknowledgment(req, cached.acknowledged)
 		protocolErr := fmt.Errorf("%w: Message ID reused for different protected response", oscore.ErrInvalidOSCOREMessage)
 		return true, errors.Join(protocolErr, ackErr)
 	}
-	return true, cc.retransmitCachedOSCOREAcknowledgment(req)
+	return true, cc.retransmitCachedOSCOREAcknowledgment(req, cached.acknowledged)
 }
 
-func (cc *Conn) retransmitCachedOSCOREAcknowledgment(req *pool.Message) error {
+// retransmitCachedOSCOREAcknowledgment sends the Empty ACK to a retransmitted
+// protected CON response req again, if the first copy got one. It did if the
+// response cache holds the Empty ACK, or, when the cache no longer holds it,
+// if acknowledged reports that it was sent: the bounded cache can evict it
+// while the response is still tracked. A response is cached under the Message
+// ID of req also when req reuses the Message ID of a peer's request: the first
+// copy of req was then a duplicate of that request and got an Empty ACK (see
+// repeatCachedResponse and handleUncachedDuplicate), so the cached response, or
+// the record that it was evicted, means an Empty ACK too. Only an Empty ACK or
+// a response that is not a Reset is ever cached (see shouldCacheResponse).
+func (cc *Conn) retransmitCachedOSCOREAcknowledgment(req *pool.Message, acknowledged bool) error {
 	resp := cc.AcquireMessage(req.Context())
 	defer cc.ReleaseMessage(resp)
 	ok, err := cc.getResponseFromCache(req.MessageID(), resp)
 	if err != nil {
 		return fmt.Errorf("load cached acknowledgment: %w", err)
 	}
-	if !ok || resp.Code() != codes.Empty || resp.Type() != message.Acknowledgement {
+	if !ok && !acknowledged && cc.responseStateOf(req.MessageID(), time.Now()) == responseUnknown {
 		return nil
 	}
-	resp.SetMessageID(req.MessageID())
-	resp.SetControlMessage(responseControlMessage(req.ControlMessage()))
+	setEmptyAcknowledgementMessage(resp, req.MessageID())
+	resp.SetControlMessage(cc.responseControlMessage(req.ControlMessage()))
 	return cc.session.WriteMessage(resp)
 }
 
-func responseControlMessage(request *coapNet.ControlMessage) *coapNet.ControlMessage {
+// responseControlMessage returns the control message of a direct reply to a datagram received with request.
+func (cc *Conn) responseControlMessage(request *coapNet.ControlMessage) *coapNet.ControlMessage {
 	if request == nil {
 		return nil
 	}
-	response := &coapNet.ControlMessage{IfIndex: request.GetIfIndex()}
-	if len(request.Dst) > 0 && !request.Dst.IsMulticast() {
-		response.Src = append(net.IP(nil), request.Dst...)
+	return &coapNet.ControlMessage{IfIndex: cc.ReplyInterface(request), Src: request.ReplySource()}
+}
+
+// upsertReplyControlInformation sets the control message of a direct reply to a datagram received with
+// request, unless msg has one. Unlike upsertControlInformation, it leaves through the arrival interface
+// of a datagram sent to a link-local address, without pinning the connection to it.
+func (cc *Conn) upsertReplyControlInformation(msg *pool.Message, request *coapNet.ControlMessage) {
+	if request == nil {
+		cc.upsertControlInformation(msg)
+		return
 	}
-	return response
+	reply := cc.responseControlMessage(request)
+	if reply.IfIndex < 1 && reply.Src == nil {
+		return
+	}
+	msg.UpsertControlMessage(reply)
 }
 
 func (cc *Conn) recordIncomingOSCOREResponse(mid int32, datagram []byte) {
@@ -2594,12 +3903,120 @@ func (cc *Conn) recordIncomingOSCOREResponse(mid int32, datagram []byte) {
 	cc.oscoreResponses[mid] = udpOSCOREResponse{
 		digest:  sha256.Sum256(datagram),
 		expires: time.Now().Add(ExchangeLifetime),
+		// An Empty ACK cached, and maybe already evicted, before the response
+		// was recorded. A custom cache (WithResponseMessageCache) reports
+		// responseUnknown, so there only an Empty ACK cached after the
+		// response was recorded is known (see acknowledgeIncomingOSCOREMessage).
+		acknowledged: isEmptyAckState(cc.responseStateOf(mid, time.Now())),
 	}
 	cc.oscoreMu.Unlock()
 }
 
+// acknowledgeIncomingOSCOREMessage records that the protected confirmable
+// request or response mid, if it is tracked, was answered with an Empty ACK.
+func (cc *Conn) acknowledgeIncomingOSCOREMessage(mid int32) {
+	if cc.oscoreProcessor == nil {
+		// Without OSCORE no request or response is recorded.
+		return
+	}
+	cc.oscoreMu.Lock()
+	defer cc.oscoreMu.Unlock()
+	if response, ok := cc.oscoreResponses[mid]; ok {
+		response.acknowledged = true
+		cc.oscoreResponses[mid] = response
+	}
+	if request, ok := cc.oscoreRequests[mid]; ok {
+		request.acknowledged = true
+		cc.oscoreRequests[mid] = request
+	}
+}
+
+// acknowledgeIncomingOSCOREResponse records that the protected confirmable
+// response mid, if it is tracked, was answered with an Empty ACK that is not
+// cached: one sent because the response reuses the Message ID of a request
+// whose response is cached under it (see repeatCachedResponse and
+// handleUncachedDuplicate). Its retransmission then gets an Empty ACK, also
+// once the cache no longer holds that response. A protected request with the
+// same Message ID is left as it is: its response was not an Empty ACK.
+func (cc *Conn) acknowledgeIncomingOSCOREResponse(mid int32) {
+	if cc.oscoreProcessor == nil {
+		return
+	}
+	cc.oscoreMu.Lock()
+	defer cc.oscoreMu.Unlock()
+	if response, ok := cc.oscoreResponses[mid]; ok {
+		response.acknowledged = true
+		cc.oscoreResponses[mid] = response
+	}
+}
+
+// isQMulticastRequest reports a request with Q-Block2 sent to a group, which
+// RFC 9177 section 4.8 requires to ignore for a multicast group. A request
+// sent to a broadcast address is treated the same: it reaches a group of
+// servers as well, and RFC 7252 section 8 carries multicast requests over
+// IPv4 broadcast too.
 func isQMulticastRequest(req *pool.Message, cm *coapNet.ControlMessage) bool {
-	return req.Code() >= codes.GET && req.Code() < 32 && req.HasOption(message.QBlock2) && cm != nil && cm.Dst.IsMulticast()
+	return req.Code() >= codes.GET && req.Code() < 32 && req.HasOption(message.QBlock2) && cm.IsGroup()
+}
+
+// ignoresRequestInAcknowledgement reports whether req is an ACK that carries
+// a request and is silently ignored (RFC 7252 §4.2). Only when
+// LegacyACKBlock2Continuation is enabled is the next-block request that
+// go-coap v3.9.1 and older send in an ACK processed as a request; it must also
+// acknowledge a pending Block2 block (see claimLegacyACKBlock2Continuation).
+func (cc *Conn) ignoresRequestInAcknowledgement(req *pool.Message) bool {
+	if !isRequestInAcknowledgement(req) {
+		return false
+	}
+	if cc.legacyACKBlock2Continuation {
+		// The pending block is only looked up here, so that an ACK that
+		// cannot be claimed never reaches the request monitor; it is claimed
+		// after the monitor, in enqueueIncomingRequest, so that an ACK the
+		// monitor drops leaves the block pending.
+		if isLegacyACKBlock2Continuation(req) && cc.hasPendingLegacyACKBlock2(req) {
+			return false
+		}
+		if cc.debug != nil {
+			cc.debugf("udp receive: ignoring ACK carrying a request that is not a legacy Block2 continuation of a pending Block2 block (RFC 7252 §4.2): code=%v mid=%d token=%x", req.Code(), req.MessageID(), req.Token())
+		}
+		return true
+	}
+	if cc.debug != nil && req.HasOption(message.Block2) {
+		cc.debugf("udp receive: ignoring ACK carrying a request with Block2 (RFC 7252 §4.2); peers such as go-coap v3.9.1 and older need options.WithLegacyACKBlock2Continuation: code=%v mid=%d token=%x", req.Code(), req.MessageID(), req.Token())
+	}
+	return true
+}
+
+// isRequestInAcknowledgement reports an ACK that carries a request.
+func isRequestInAcknowledgement(req *pool.Message) bool {
+	return req.Type() == message.Acknowledgement && codes.IsRequestClassCode(req.Code())
+}
+
+// isLegacyACKBlock2Continuation reports whether req, an Acknowledgement that
+// carries a request, has the shape of the next-block request that go-coap
+// v3.9.1 and older send in the ACK of a Confirmable Block2 response or
+// notification: a Block2 option that asks for a later block (NUM > 0), no
+// Block1 option, no payload and no unknown critical option, which also
+// rejects a repeated Block2 option (RFC 7252 §5.4.5). It is consulted only
+// when Config.LegacyACKBlock2Continuation is enabled;
+// claimLegacyACKBlock2Continuation then checks that it acknowledges a pending
+// Block2 block.
+func isLegacyACKBlock2Continuation(req *pool.Message) bool {
+	if req.HasOption(message.Block1) {
+		// go-coap v3.9.1 removes Block1 from the next-block request.
+		return false
+	}
+	block, err := req.GetOptionUint32(message.Block2)
+	if err != nil {
+		return false
+	}
+	if _, num, _, err := blockwise.DecodeBlockOption(block); err != nil || num == 0 {
+		return false
+	}
+	if size, err := req.BodySize(); err != nil || size > 0 {
+		return false
+	}
+	return len(client.GetUnknownCriticalOptions(req.Options())) == 0
 }
 
 // isQRequestInAckOrReset reports a Q-Block request that is neither CON nor NON.
@@ -2611,7 +4028,86 @@ func isQRequestInAckOrReset(req *pool.Message) bool {
 		req.Type() != message.Confirmable && req.Type() != message.NonConfirmable
 }
 
-func (cc *Conn) respondUnknownCriticalOptions(req *pool.Message, unknownCriticalOpts []message.OptionID) error {
+// rejectInvalidMessage releases req and reports true if RFC 7252 requires it
+// to be rejected before any processing. A Confirmable message with code 0.00
+// that is not Empty is returned as a MalformedMessageError, so that the
+// session rejects it with an Empty RST, as it does a Confirmable message that
+// cannot be decoded (RFC 7252 §4.1, §4.2). The messages of
+// isSilentlyIgnoredMessage are dropped without an error.
+func (cc *Conn) rejectInvalidMessage(req *pool.Message) (bool, error) {
+	if isMalformedEmptyConfirmable(req) {
+		malformedErr := &MalformedMessageError{
+			Err:       ErrMalformedEmptyMessage,
+			Type:      message.Confirmable,
+			MessageID: req.MessageID(),
+			HasHeader: true,
+		}
+		cc.ReleaseMessage(req)
+		return true, malformedErr
+	}
+	if isSilentlyIgnoredMessage(req) {
+		cc.ReleaseMessage(req)
+		return true, nil
+	}
+	return false, nil
+}
+
+// isSilentlyIgnoredMessage reports whether req is a message that RFC 7252
+// requires to be rejected by silently ignoring it (§4.2, §4.3):
+//   - an Acknowledgement carrying a code with a reserved class: 1.xx, 6.xx or
+//     7.xx (§12.1);
+//   - a Reset that is not Empty;
+//   - an Acknowledgement with code 0.00 that is not Empty;
+//   - a Non-confirmable message with code 0.00, as a Non-confirmable message
+//     must not be Empty (§4.3).
+//
+// An Empty message is the 4-byte header alone (§4.1): one with code 0.00 that
+// has a token, options or a payload is a message format error. Such messages
+// must not complete a pending Confirmable message, reach any handler or
+// request monitor, or provoke an Acknowledgement or Reset. Acknowledgements
+// carrying request-class codes are handled separately in process.
+func isSilentlyIgnoredMessage(req *pool.Message) bool {
+	code := req.Code()
+	switch req.Type() {
+	case message.Acknowledgement:
+		if code == codes.Empty {
+			return !isEmptyMessage(req)
+		}
+		return !codes.IsRequestClassCode(code) && !codes.IsResponseClassCode(code)
+	case message.Reset:
+		return code != codes.Empty || !isEmptyMessage(req)
+	case message.NonConfirmable:
+		return code == codes.Empty
+	default:
+		return false
+	}
+}
+
+// isMalformedEmptyConfirmable reports whether req is a Confirmable message
+// with code 0.00 that is not Empty. It is not a CoAP ping, and RFC 7252 §4.1
+// requires it to be rejected as a message format error, which for a
+// Confirmable message is a Reset (§4.2).
+func isMalformedEmptyConfirmable(req *pool.Message) bool {
+	return req.Type() == message.Confirmable && req.Code() == codes.Empty && !isEmptyMessage(req)
+}
+
+// isEmptyMessage reports whether req carries nothing after its Message ID: no
+// token, no options and no payload. It is meant for decoded messages: the
+// decoder rejects a payload marker that is followed by no payload (RFC 7252
+// §3), and a decoded message with no payload has a nil body. A message built
+// in memory with a non-nil body of length zero is not reported as Empty.
+func isEmptyMessage(req *pool.Message) bool {
+	return len(req.Token()) == 0 && len(req.Options()) == 0 && req.Body() == nil
+}
+
+// maxBadOptionDiagnosticSize returns the largest diagnostic payload that keeps
+// a 4.02 Bad Option reply no larger than its requestSize-byte request.
+func maxBadOptionDiagnosticSize(requestSize, tokenLen int) int {
+	// Header + Token, then a one-byte Content-Format option and payload marker.
+	return requestSize - (4 + tokenLen + 1 + 1)
+}
+
+func (cc *Conn) respondUnknownCriticalOptions(req *pool.Message, unknownCriticalOpts []message.OptionID, requestSize int) error {
 	resp := cc.AcquireMessage(req.Context())
 	defer cc.ReleaseMessage(resp)
 
@@ -2619,19 +4115,45 @@ func (cc *Conn) respondUnknownCriticalOptions(req *pool.Message, unknownCritical
 	resp.SetToken(req.Token())
 	resp.SetType(message.Acknowledgement)
 	resp.SetMessageID(req.MessageID())
-	resp.SetContentFormat(message.TextPlain)
-	resp.SetBody(bytes.NewReader([]byte(client.FormatUnknownCriticalOptionsDiagnostic(unknownCriticalOpts))))
+	protected, err := cc.protectBadOptionResponse(req, resp)
+	if err != nil {
+		// The response to a protected request must not be sent unprotected, so
+		// no reply is sent. The error is only reported: it does not end the
+		// session. The request stays marked as processed, so a retransmission
+		// gets no reply either; processing it again would only fail as a replay.
+		cc.errors(fmt.Errorf("cannot protect bad option response: %w", err))
+		return nil
+	}
+	if !protected {
+		// Keep the diagnostic within the triggering datagram to avoid an
+		// oversized reply that can exceed the peer's accepted MTU.
+		maxDiagnosticSize := maxBadOptionDiagnosticSize(requestSize, len(req.Token()))
+		if diagnostic := client.FormatBoundedUnknownCriticalOptionsDiagnostic(unknownCriticalOpts, maxDiagnosticSize); len(diagnostic) > 0 {
+			resp.SetContentFormat(message.TextPlain)
+			resp.SetBody(bytes.NewReader(diagnostic))
+		}
+	}
 
 	cc.setControlInformation(req.ControlMessage())
-	cc.upsertControlInformation(resp)
+	cc.upsertReplyControlInformation(resp, req.ControlMessage())
 
-	if err := cc.session.WriteMessage(resp); err != nil {
+	if protected {
+		// The request is marked as processed, so a duplicate is answered from the
+		// response cache. Store keeps a serialized copy, so resp can be released.
+		// Without the cached copy, the reply is still sent once.
+		if cacheErr := cc.addResponseToCache(req.MessageID(), resp); cacheErr != nil {
+			cc.errors(fmt.Errorf("cannot cache bad option response: %w", cacheErr))
+		}
+	}
+	if err = cc.session.WriteMessage(resp); err != nil {
 		return fmt.Errorf(errFmtWriteResponse, err)
 	}
 	return nil
 }
 
 // SetContextValue stores the value associated with key to context of connection.
+// Setting a key again replaces its value. Each call copies the stored values,
+// so the number of distinct keys is meant to stay small.
 func (cc *Conn) SetContextValue(key interface{}, val interface{}) {
 	cc.session.SetContextValue(key, val)
 }
@@ -2642,45 +4164,77 @@ func (cc *Conn) Done() <-chan struct{} {
 }
 
 func (cc *Conn) checkMidHandlerContainer(now time.Time, maxRetransmit uint32, key int32, value *midElement) {
+	cc.checkMidHandlerInPass(newExpirationClock(now), maxRetransmit, key, value)
+}
+
+func (cc *Conn) checkMidHandlerInPass(clock expirationClock, maxRetransmit uint32, key int32, value *midElement) {
+	now := clock.now
 	if value.IsExpired(now, maxRetransmit) {
-		cc.expireMidHandler(key, value)
+		cc.expireMidHandler(key, value, value.notAcknowledged(now, maxRetransmit))
 		return
 	}
 	if !value.Retransmit(now) {
 		return
 	}
-	cc.retransmitMidHandler(key, maxRetransmit, value)
+	cc.retransmitMidHandler(clock, key, maxRetransmit, value)
 }
 
-func (cc *Conn) retransmitMidHandler(key int32, maxRetransmit uint32, value *midElement) {
+// retransmitMidHandler retransmits value's message in the expiration pass of
+// clock. The next timeout counts from the end of the write, on the clock of
+// the pass: the time given to the pass plus the time spent in it up to the
+// end of the write, so a write that blocks, such as one waiting for a DTLS
+// write, does not shorten the back-off of this or a later message of the
+// pass.
+func (cc *Conn) retransmitMidHandler(clock expirationClock, key int32, maxRetransmit uint32, value *midElement) {
 	msg, ok, err := value.GetMessage(cc)
 	if err != nil {
 		cc.reportMidHandlerMessageError(key, value, err)
 		return
 	}
 	if !ok {
-		value.MarkRetransmitted(time.Now())
+		value.MarkRetransmitted(clock.current())
 		return
 	}
 	defer cc.ReleaseMessage(msg)
 	err = cc.session.WriteMessage(msg)
+	sentAt := clock.current()
 	if err == nil {
-		value.MarkRetransmitted(time.Now())
+		value.MarkRetransmitted(sentAt)
+		return
+	}
+	if coapNet.IsLostDatagramError(err) {
+		// The datagram is lost as if it had been sent: back off as after a
+		// transmission (RFC 7252 §4.2), so the exchange ends after
+		// MAX_RETRANSMIT with exponential back-off instead of a retry on
+		// every check.
+		value.MarkRetransmitted(sentAt)
+		cc.errors(fmt.Errorf(errFmtWrite(msg), err))
 		return
 	}
 	if value.MarkRetransmissionFailed(maxRetransmit) {
+		// These write failures never reached the peer, so they are not
+		// reported as ErrMessageNotAcknowledged; a lost datagram is handled
+		// above as transmitted and expires as not acknowledged.
 		cc.removeFailedMidHandler(key, value, err)
 	}
-	cc.errors(fmt.Errorf(errFmtWriteRequest, err))
+	cc.errors(fmt.Errorf(errFmtWrite(msg), err))
 }
 
-func (cc *Conn) expireMidHandler(key int32, value *midElement) {
+// expireMidHandler ends the exchange of value. exhausted tells a message that
+// was not acknowledged after its last retransmission, reported with
+// ErrMessageNotAcknowledged, from one whose context deadline passed first.
+// Both wrap context.DeadlineExceeded.
+func (cc *Conn) expireMidHandler(key int32, value *midElement, exhausted bool) {
 	if !cc.removeMidHandlerIfCurrent(key, value) {
 		return
 	}
 	value.runCleanup()
 	value.ReleaseMessage(cc)
-	expired := fmt.Errorf(errFmtWriteRequest, context.DeadlineExceeded)
+	reason := context.DeadlineExceeded
+	if exhausted {
+		reason = ErrMessageNotAcknowledged
+	}
+	expired := fmt.Errorf(errFmtWriteRequest, reason)
 	notifyWaitForAcknowledge(value.waitForAcknowledge, expired)
 	cc.errors(expired)
 }
@@ -2721,23 +4275,33 @@ func (cc *Conn) CheckExpirations(now time.Time) {
 	cc.expireOSCORERequests(now)
 	cc.inactivityMonitor.CheckInactivity(now, cc)
 	cc.responseMsgCache.CheckExpirations(now)
+	cc.sweepQNotifications(now)
 	if cc.blockWise != nil {
 		cc.blockWise.CheckExpirations(now)
 	}
 	maxRetransmit := cc.transmission.maxRetransmit.Load()
-	x := struct {
-		now           time.Time
-		maxRetransmit uint32
-		cc            *Conn
-	}{
-		now:           now,
-		maxRetransmit: maxRetransmit,
-		cc:            cc,
-	}
+	clock := newExpirationClock(now)
 	cc.midHandlerContainer.Range(func(key int32, value *midElement) bool {
-		x.cc.checkMidHandlerContainer(x.now, x.maxRetransmit, key, value)
+		cc.checkMidHandlerInPass(clock, maxRetransmit, key, value)
 		return true
 	})
+}
+
+// expirationClock is the clock of one expiration pass: the time the pass was
+// given, advanced by the wall-clock time spent in the pass, so a write that
+// blocks also delays what the pass does after it.
+type expirationClock struct {
+	now   time.Time
+	start time.Time
+}
+
+func newExpirationClock(now time.Time) expirationClock {
+	return expirationClock{now: now, start: time.Now()}
+}
+
+// current returns the time given to the pass plus the time spent in it.
+func (c expirationClock) current() time.Time {
+	return c.now.Add(time.Since(c.start))
 }
 
 func (cc *Conn) AcquireMessage(ctx context.Context) *pool.Message {
@@ -2800,6 +4364,8 @@ func (cc *Conn) deletePendingMessage(mid int32, sequence uint64) {
 }
 
 // WriteMulticastMessage sends multicast to the remote multicast address.
+// A tokenless request cannot register an observation
+// (limitparallelrequests.ErrTokenlessObserve).
 // By default it is sent over all network interfaces and all compatible source IP addresses with hop limit 1.
 // Via opts you can specify the network interface, source IP address, and hop limit.
 func (cc *Conn) WriteMulticastMessage(req *pool.Message, address *net.UDPAddr, options ...coapNet.MulticastOption) error {
@@ -2808,6 +4374,11 @@ func (cc *Conn) WriteMulticastMessage(req *pool.Message, address *net.UDPAddr, o
 	}
 	if req.Type() == message.Confirmable {
 		return errors.New("multicast messages cannot be confirmable")
+	}
+	if codes.IsRequestClassCode(req.Code()) {
+		if err := limitparallelrequests.ValidateTokenlessObserve(req); err != nil {
+			return err
+		}
 	}
 	cc.upsertMessageID(req)
 
@@ -2825,4 +4396,16 @@ func (cc *Conn) InactivityMonitor() InactivityMonitor {
 // NetConn returns the underlying connection that is wrapped by cc. The Conn returned is shared by all invocations of NetConn, so do not modify it.
 func (cc *Conn) NetConn() net.Conn {
 	return cc.session.NetConn()
+}
+
+// handOffBeforeWait hands the reader of received messages over before
+// a request waits for a slot (see client.ReceivedMessageReader.HandOffBeforeWait).
+// The reader is set after the request limiter is created, so it may be nil.
+func (cc *Conn) handOffBeforeWait() (afterWait func()) {
+	if cc.receivedMessageReader == nil {
+		return func() {
+			// There is no reader to hand over, so there is nothing to undo.
+		}
+	}
+	return cc.receivedMessageReader.HandOffBeforeWait()
 }

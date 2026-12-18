@@ -13,7 +13,7 @@ import (
 const (
 	// DefaultLimit is the default maximum number of pending handshakes.
 	DefaultLimit = 1024
-	// DefaultTimeout is the default server-side handshake timeout.
+	// DefaultTimeout is the default TLS/DTLS handshake timeout.
 	DefaultTimeout = 30 * time.Second
 )
 

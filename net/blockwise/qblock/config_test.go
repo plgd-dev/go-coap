@@ -3,6 +3,8 @@ package qblock
 import (
 	"context"
 	"errors"
+	"fmt"
+	"io"
 	"testing"
 	"time"
 
@@ -117,13 +119,138 @@ func TestConfiguredSetBoundariesAndMissingReports(t *testing.T) {
 	}
 }
 
-type deadlineExchange struct {
-	deadline time.Time
+type q2Control = struct {
+	num  int64
+	more bool
 }
 
-func (*deadlineExchange) NewToken() (message.Token, error) { return []byte("retry"), nil }
-func (*deadlineExchange) Send(*pool.Message) error         { return nil }
-func (*deadlineExchange) Close()                           {}
+func q2MaxPayloadsEngine(t *testing.T) *Engine[*testClient] {
+	t.Helper()
+	engine := New(newTestClient(), nil)
+	config := DefaultConfig()
+	config.MaxPayloads = maxQBlockPayloads
+	require.NoError(t, engine.SetConfig(config))
+	return engine
+}
+
+func q2Range(first, last int64) []int64 {
+	nums := make([]int64, 0, last-first+1)
+	for num := first; num <= last; num++ {
+		nums = append(nums, num)
+	}
+	return nums
+}
+
+func TestQBlock2RequestedBlocksAreBounded(t *testing.T) {
+	engine := q2MaxPayloadsEngine(t)
+	const setSize = maxQBlockPayloads
+
+	// Option i asks for block i*256+1 and, with the M bit, for the rest of its
+	// set. Option 0 implies blocks 2..255 (254 blocks) and option 1 implies
+	// 258..259, which reaches the bound of 256 implied blocks. The NUM of every
+	// option is still included.
+	options := make([]q2Control, maxQBlockPayloads)
+	want := q2Range(1, setSize-1)
+	want = append(want, q2Range(setSize+1, setSize+3)...)
+	for i := range options {
+		options[i] = q2Control{num: int64(i)*setSize + 1, more: true}
+		if i >= 2 {
+			want = append(want, options[i].num)
+		}
+	}
+	request := qTestRequest(t, "a", options...)
+
+	_, num, _, err := engine.parseQBlock2(request)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), num)
+	numbers, whole, err := engine.q2RequestedBlocks(request, SZX16, qBlockMaxNUM+1)
+	require.NoError(t, err)
+	require.False(t, whole)
+	require.Equal(t, want, numbers)
+	require.Len(t, numbers, maxQBlockPayloads+q2MaxImpliedBlocks)
+
+	// Options past the bound are still validated: a block number that does
+	// not increase is rejected (RFC 9177 Section 4.4), not silently dropped.
+	options[len(options)-1].num = options[len(options)-2].num
+	_, _, err = engine.q2RequestedBlocks(qTestRequest(t, "b", options...), SZX16, qBlockMaxNUM+1)
+	require.ErrorIs(t, err, ErrInvalidOptionBlock2)
+}
+
+func TestQBlock2ExplicitBlocksAfterBoundAreRequested(t *testing.T) {
+	engine := q2MaxPayloadsEngine(t)
+	// 1/M implies 2..255 and 257/M implies 258..259, which uses up the bound;
+	// the explicit block 600 is still requested.
+	numbers, _, err := engine.q2RequestedBlocks(qTestRequest(t, "a",
+		q2Control{1, true}, q2Control{257, true}, q2Control{600, false}), SZX16, 1000)
+	require.NoError(t, err)
+	want := append(q2Range(1, 255), 257, 258, 259, 600)
+	require.Equal(t, want, numbers)
+}
+
+func TestQBlock2WholeBodyAndContinueAreNotBounded(t *testing.T) {
+	engine := q2MaxPayloadsEngine(t)
+	for _, tc := range []struct {
+		name  string
+		first int64
+	}{
+		{name: "whole body", first: 0},
+		{name: "continue", first: maxQBlockPayloads},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			numbers, whole, err := engine.q2RequestedBlocks(qTestRequest(t, "a", q2Control{tc.first, true}), SZX16, 1000)
+			require.NoError(t, err)
+			require.True(t, whole)
+			require.Equal(t, q2Range(tc.first, tc.first+maxQBlockPayloads-1), numbers)
+		})
+	}
+}
+
+// sentRequest records what a request carried when it was sent.
+type sentRequest struct {
+	code    codes.Code
+	token   message.Token
+	body    []byte
+	observe bool
+}
+
+// deadlineExchange records the requests sent and never receives a response.
+type deadlineExchange struct {
+	deadline time.Time
+	sent     []sentRequest
+	tokens   int
+}
+
+func (e *deadlineExchange) NewToken() (message.Token, error) {
+	e.tokens++
+	return []byte(fmt.Sprintf("retry%d", e.tokens)), nil
+}
+
+func (e *deadlineExchange) Send(req *pool.Message) error {
+	sent := sentRequest{
+		code:    req.Code(),
+		token:   append(message.Token(nil), req.Token()...),
+		observe: req.HasOption(message.Observe),
+	}
+	if body := req.Body(); body != nil {
+		// Read a copy of the whole body and restore the reader position.
+		position, err := body.Seek(0, io.SeekCurrent)
+		if err != nil {
+			return err
+		}
+		if _, err = body.Seek(0, io.SeekStart); err != nil {
+			return err
+		}
+		if sent.body, err = io.ReadAll(body); err != nil {
+			return err
+		}
+		if _, err = body.Seek(position, io.SeekStart); err != nil {
+			return err
+		}
+	}
+	e.sent = append(e.sent, sent)
+	return nil
+}
+func (*deadlineExchange) Close() {}
 func (e *deadlineExchange) Receive(ctx context.Context) (*pool.Message, error) {
 	e.deadline, _ = ctx.Deadline()
 	return nil, context.DeadlineExceeded

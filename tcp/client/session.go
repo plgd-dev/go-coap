@@ -5,9 +5,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"time"
 
+	"github.com/plgd-dev/go-coap/v3/internal/connctx"
 	"github.com/plgd-dev/go-coap/v3/internal/onclose"
 	"github.com/plgd-dev/go-coap/v3/internal/writecontext"
 	"github.com/plgd-dev/go-coap/v3/message"
@@ -33,13 +35,16 @@ type Session struct {
 	errors                     ErrorFunc
 	connection                 *coapNet.Conn
 	messagePool                *pool.Pool
-	ctx                        atomic.Pointer[context.Context]
+	ctx                        *connctx.Context
 	maxMessageSize             uint32
 	onClose                    onclose.Callbacks
 	connectionCacheSize        uint16
 	disableTCPSignalMessageCSM bool
 	closeSocket                bool
 	writeTimeout               time.Duration
+	// abortTimeout bounds each step of rejecting a malformed message; zero
+	// means defaultAbortTimeout.
+	abortTimeout time.Duration
 }
 
 func NewSession(
@@ -92,6 +97,7 @@ func newSession(cfg sessionConfig) *Session {
 	}
 
 	s := &Session{
+		ctx:                        connctx.New(ctx),
 		cancel:                     cancel,
 		connection:                 cfg.connection,
 		maxMessageSize:             cfg.maxMessageSize,
@@ -105,7 +111,6 @@ func newSession(cfg sessionConfig) *Session {
 		messagePool:                cfg.messagePool,
 		writeTimeout:               cfg.writeTimeout,
 	}
-	s.ctx.Store(&ctx)
 
 	if !cfg.disableTCPSignalMessageCSM {
 		err := s.sendCSM()
@@ -118,12 +123,13 @@ func newSession(cfg sessionConfig) *Session {
 }
 
 // SetContextValue stores the value associated with key to context of connection.
+// Setting a key again replaces its value. Each call copies the stored values,
+// so the number of distinct keys is meant to stay small.
 func (s *Session) SetContextValue(key interface{}, val interface{}) {
-	ctx := context.WithValue(s.Context(), key, val)
-	s.ctx.Store(&ctx)
+	s.ctx.Set(key, val)
 }
 
-// Done signalizes that connection is not more processed.
+// Done signals that connection shutdown has started.
 func (s *Session) Done() <-chan struct{} {
 	return s.done
 }
@@ -132,8 +138,11 @@ func (s *Session) AddOnClose(f EventFunc) {
 	s.onClose.Add(f)
 }
 
-func (s *Session) shutdown() {
-	defer close(s.done)
+func (s *Session) shutdown(stopReceivedMessages func()) {
+	close(s.done)
+	if stopReceivedMessages != nil {
+		stopReceivedMessages()
+	}
 	s.onClose.Close()
 }
 
@@ -150,7 +159,7 @@ func (s *Session) Sequence() uint64 {
 }
 
 func (s *Session) Context() context.Context {
-	return *s.ctx.Load()
+	return s.ctx.Context()
 }
 
 func seekBufferToNextMessage(buffer *bytes.Buffer, msgSize int) *bytes.Buffer {
@@ -173,35 +182,222 @@ func seekBufferToNextMessage(buffer *bytes.Buffer, msgSize int) *bytes.Buffer {
 	return buffer
 }
 
-func (s *Session) decodeMessageFromBuffer(buffer *bytes.Buffer) (*pool.Message, bool, error) {
+const (
+	// defaultAbortTimeout bounds each step of rejecting a malformed message:
+	// waiting for the code byte of an invalid header, writing the Abort, and
+	// draining the connection after it. On TLS, shutting down writing sends a
+	// close_notify alert, which crypto/tls bounds by a write deadline of its
+	// own of 5 seconds, so a peer that does not read can delay the close by
+	// that much more.
+	defaultAbortTimeout = time.Second
+	// abortDrainLimit bounds the bytes discarded after an Abort.
+	abortDrainLimit = 1 << 20
+)
+
+// incompleteHeaderError reports an invalid header whose code byte has not been
+// received yet; until it arrives, it is unknown whether it is an Abort.
+type incompleteHeaderError struct {
+	err error
+}
+
+func (e *incompleteHeaderError) Error() string {
+	return e.err.Error()
+}
+
+func (e *incompleteHeaderError) Unwrap() error {
+	return e.err
+}
+
+// malformedMessageError reports a received message that cannot be decoded.
+// RFC 8323 section 5.6 requires such messages to be rejected with an Abort.
+type malformedMessageError struct {
+	err error
+	// code of the malformed message.
+	code codes.Code
+	// diagnostic is sent as the payload of the Abort.
+	diagnostic string
+}
+
+func (e *malformedMessageError) Error() string {
+	return e.err.Error()
+}
+
+func (e *malformedMessageError) Unwrap() error {
+	return e.err
+}
+
+// peekMessageCode returns the code of the message at the start of data when
+// its byte has been received, even when the header is invalid, so that a
+// malformed Abort is not answered with an Abort. The code byte follows the
+// Len/TKL byte and the extended length, so it comes before any token.
+func peekMessageCode(data []byte) (codes.Code, bool) {
+	if len(data) == 0 {
+		return 0, false
+	}
+	// The Len nibble selects 0, 1, 2 or 4 extended length bytes.
+	extLen := [16]int{13: 1, 14: 2, 15: 4}[data[0]>>4]
+	if len(data) <= 1+extLen {
+		return 0, false
+	}
+	return codes.Code(data[1+extLen]), true
+}
+
+func (s *Session) decodeMessageFromBuffer(buffer *bytes.Buffer) (*pool.Message, int, bool, error) {
 	var header coder.MessageHeader
 	_, err := coder.DefaultCoder.DecodeHeader(buffer.Bytes(), &header)
 	if errors.Is(err, message.ErrShortRead) {
-		return nil, false, nil
+		return nil, 0, false, nil
 	}
 	if err != nil {
-		return nil, false, fmt.Errorf("cannot decode header: %w", err)
+		diagnostic := "message format error"
+		if errors.Is(err, coder.ErrMessageTooLong) {
+			diagnostic = "message too large"
+		}
+		err = fmt.Errorf("cannot decode header: %w", err)
+		code, hasCode := peekMessageCode(buffer.Bytes())
+		if !hasCode {
+			// Run waits for the code byte, at most 5 more bytes, so that an
+			// Abort split across reads is not answered with an Abort either.
+			return nil, 0, false, &incompleteHeaderError{err: err}
+		}
+		return nil, 0, false, &malformedMessageError{
+			err:        err,
+			code:       code,
+			diagnostic: diagnostic,
+		}
 	}
 	if header.MessageLength > s.maxMessageSize {
-		return nil, false, fmt.Errorf("max message size(%v) was exceeded %v", s.maxMessageSize, header.MessageLength)
+		return nil, 0, false, &malformedMessageError{
+			err:        fmt.Errorf("max message size(%v) was exceeded %v", s.maxMessageSize, header.MessageLength),
+			code:       header.Code,
+			diagnostic: "message too large",
+		}
 	}
 	if math.CastTo[uint32](buffer.Len()) < header.MessageLength {
-		return nil, false, nil
+		return nil, 0, false, nil
 	}
 
 	req := s.messagePool.AcquireMessage(s.Context())
 	read, err := req.UnmarshalWithDecoder(coder.DefaultCoder, buffer.Bytes()[:header.MessageLength])
 	if err != nil {
 		s.messagePool.ReleaseMessage(req)
-		return nil, false, fmt.Errorf("cannot unmarshal with header: %w", err)
+		return nil, 0, false, &malformedMessageError{
+			err:        fmt.Errorf("cannot unmarshal with header: %w", err),
+			code:       header.Code,
+			diagnostic: "message format error",
+		}
 	}
 
 	seekBufferToNextMessage(buffer, read)
 	req.SetSequence(s.Sequence())
-	return req, true, nil
+	return req, read, true, nil
 }
 
-func (s *Session) shouldDropRequest(req *pool.Message) (bool, error) {
+// abortTimeoutOrDefault returns the bound of each step of rejecting a
+// malformed message.
+func (s *Session) abortTimeoutOrDefault() time.Duration {
+	if s.abortTimeout > 0 {
+		return s.abortTimeout
+	}
+	return defaultAbortTimeout
+}
+
+// sendAbort writes an Abort (7.05) with a diagnostic payload on a best-effort
+// basis, as the last frame of the connection: no write follows it. The write
+// is bounded by the shorter of the write timeout and the abort timeout, so a
+// peer that stops reading cannot stall the close. The bound is passed as the
+// write timeout, which, unlike a request deadline, also ends a frame whose
+// write has started, so neither a TLS write nor a partial TCP write runs on for
+// the frame completion timeout. As for any write, it bounds waiting for the
+// connection and writing the frame each, so the attempt takes at most twice
+// the bound.
+func (s *Session) sendAbort(diagnostic string) error {
+	timeout := s.abortTimeoutOrDefault()
+	if s.writeTimeout > 0 && s.writeTimeout < timeout {
+		timeout = s.writeTimeout
+	}
+	req := s.messagePool.AcquireMessage(s.Context())
+	defer s.messagePool.ReleaseMessage(req)
+	req.SetCode(codes.Abort)
+	if diagnostic != "" {
+		req.SetBody(bytes.NewReader([]byte(diagnostic)))
+	}
+	return s.writeMessageWith(req, timeout, s.connection.WriteFinalWithContext)
+}
+
+// abortMalformedMessage rejects a malformed message with an Abort before the
+// connection is closed (RFC 8323 section 5.6) and reports whether the Abort was
+// sent. No Abort answers an Abort. A failure is reported only while the
+// connection is still open and not reset by the peer.
+func (s *Session) abortMalformedMessage(err error) bool {
+	var malformed *malformedMessageError
+	if !errors.As(err, &malformed) {
+		return false
+	}
+	if malformed.code == codes.Abort {
+		return false
+	}
+	if s.Context().Err() != nil {
+		return false
+	}
+	abortErr := s.sendAbort(malformed.diagnostic)
+	if abortErr == nil {
+		return true
+	}
+	if s.Context().Err() == nil && !coapNet.IsConnectionBrokenError(abortErr) && !errors.Is(abortErr, coapNet.ErrConnectionIsClosed) {
+		s.errors(fmt.Errorf("cannot send abort: %w", abortErr))
+	}
+	return false
+}
+
+// closeWriteAndDrain ends the CoAP transport after a sent Abort (RFC 8323
+// section 5.6) by shutting down writing, when the connection supports it: a
+// TCP connection sends FIN, and a TLS connection sends a close_notify alert and
+// leaves the TCP connection open. Writing is shut down also on a socket that
+// the session does not close, because the caller owns the socket, but the
+// Abort ends the transport over it.
+//
+// On a socket that the session closes, it then discards what the peer still
+// sends, bounded in time and bytes, until the peer closes. Closing a TCP
+// connection with unread data resets it, and a reset can discard the Abort
+// before the peer reads it. A socket that the session does not close is left
+// to its owner without draining it.
+func (s *Session) closeWriteAndDrain() {
+	nc := s.connection.NetConn()
+	closeWriter, ok := nc.(interface{ CloseWrite() error })
+	if !ok || closeWriter.CloseWrite() != nil || !s.closeSocket {
+		return
+	}
+	if nc.SetReadDeadline(time.Now().Add(s.abortTimeoutOrDefault())) != nil {
+		return
+	}
+	_, _ = io.CopyN(io.Discard, nc, abortDrainLimit)
+}
+
+// handleBufferError handles an error of processBuffer and returns the error
+// that ends Run, or nil to read on. An invalid header without its code byte is
+// kept in pending, and the wait for that byte is bounded by the abort timeout,
+// counted once from when the header is first found invalid, so neither a
+// silent peer nor one sending byte by byte holds the connection longer. Any
+// other malformed message is rejected with an Abort.
+func (s *Session) handleBufferError(err error, pending *error) error {
+	var incomplete *incompleteHeaderError
+	if !errors.As(err, &incomplete) {
+		if s.abortMalformedMessage(err) {
+			s.closeWriteAndDrain()
+		}
+		return err
+	}
+	if *pending == nil {
+		if errD := s.connection.NetConn().SetReadDeadline(time.Now().Add(s.abortTimeoutOrDefault())); errD != nil {
+			return errors.Join(err, fmt.Errorf("cannot bound the wait for the message code: %w", errD))
+		}
+		*pending = err
+	}
+	return nil
+}
+
+func (s *Session) shouldDropRequest(cc *Conn, req *pool.Message, requestSize int) (bool, error) {
 	if req.Code() < codes.GET || req.Code() >= 32 {
 		return false, nil
 	}
@@ -209,13 +405,13 @@ func (s *Session) shouldDropRequest(req *pool.Message) (bool, error) {
 	if len(unknownCriticalOpts) == 0 {
 		return false, nil
 	}
-	if err := s.respondUnknownCriticalOptions(req, unknownCriticalOpts); err != nil {
+	if err := s.respondUnknownCriticalOptions(cc, req, unknownCriticalOpts, requestSize); err != nil {
 		return false, err
 	}
 	return true, nil
 }
 
-func (s *Session) handleReceivedRequest(cc *Conn, req *pool.Message) (bool, error) {
+func (s *Session) handleReceivedRequest(cc *Conn, req *pool.Message, requestSize int) (bool, error) {
 	if req.Code() >= codes.GET && req.Code() <= codes.IPATCH {
 		if err := cc.unprotectIncomingRequest(req); err != nil {
 			if responseErr := cc.respondToOSCOREProcessingError(req, err); responseErr != nil {
@@ -225,17 +421,21 @@ func (s *Session) handleReceivedRequest(cc *Conn, req *pool.Message) (bool, erro
 			return true, nil
 		}
 	}
-	drop, err := s.shouldDropRequest(req)
+	// The monitor runs before the unrecognized critical option check, so its
+	// drop or error verdict also applies to a request that would get a 4.02
+	// Bad Option. A request that fails OSCORE processing above never reaches
+	// it (see WithRequestMonitor).
+	drop, err := s.requestMonitor(cc, req)
 	if err != nil {
-		return false, err
+		return false, fmt.Errorf("request monitor: %w", err)
 	}
 	if drop {
 		return true, nil
 	}
 
-	drop, err = s.requestMonitor(cc, req)
+	drop, err = s.shouldDropRequest(cc, req, requestSize)
 	if err != nil {
-		return false, fmt.Errorf("request monitor: %w", err)
+		return false, err
 	}
 	if drop {
 		return true, nil
@@ -248,7 +448,7 @@ func (s *Session) handleReceivedRequest(cc *Conn, req *pool.Message) (bool, erro
 
 func (s *Session) processBuffer(buffer *bytes.Buffer, cc *Conn) error {
 	for buffer.Len() > 0 {
-		req, ready, err := s.decodeMessageFromBuffer(buffer)
+		req, requestSize, ready, err := s.decodeMessageFromBuffer(buffer)
 		if err != nil {
 			return err
 		}
@@ -256,7 +456,7 @@ func (s *Session) processBuffer(buffer *bytes.Buffer, cc *Conn) error {
 			return nil
 		}
 
-		drop, err := s.handleReceivedRequest(cc, req)
+		drop, err := s.handleReceivedRequest(cc, req, requestSize)
 		if err != nil {
 			s.messagePool.ReleaseMessage(req)
 			return err
@@ -268,14 +468,50 @@ func (s *Session) processBuffer(buffer *bytes.Buffer, cc *Conn) error {
 	return nil
 }
 
-func (s *Session) respondUnknownCriticalOptions(req *pool.Message, unknownCriticalOpts []message.OptionID) error {
+// maxBadOptionDiagnosticSize returns the largest diagnostic payload that keeps
+// a 4.02 Bad Option reply no larger than its requestSize-byte request.
+func maxBadOptionDiagnosticSize(requestSize, tokenLen int) int {
+	// Len/TKL byte + Code + Token, then Content-Format option and payload marker.
+	const contentFormatAndMarkerLen = 2
+	fixed := 2 + tokenLen + contentFormatAndMarkerLen
+	for _, extLen := range []struct {
+		size  int
+		limit int
+	}{
+		{0, coder.MessageLength13Base},
+		{1, coder.MessageLength14Base},
+		{2, coder.MessageLength15Base},
+	} {
+		diagnosticSize := requestSize - fixed - extLen.size
+		if diagnosticSize+contentFormatAndMarkerLen < extLen.limit {
+			return diagnosticSize
+		}
+	}
+	return requestSize - fixed - 4
+}
+
+func (s *Session) respondUnknownCriticalOptions(cc *Conn, req *pool.Message, unknownCriticalOpts []message.OptionID, requestSize int) error {
 	resp := s.messagePool.AcquireMessage(req.Context())
 	defer s.messagePool.ReleaseMessage(resp)
 
 	resp.SetCode(codes.BadOption)
 	resp.SetToken(req.Token())
-	resp.SetContentFormat(message.TextPlain)
-	resp.SetBody(bytes.NewReader([]byte(netClient.FormatUnknownCriticalOptionsDiagnostic(unknownCriticalOpts))))
+	protected, err := cc.protectBadOptionResponse(req, resp)
+	if err != nil {
+		// The response to a protected request must not be sent unprotected, so
+		// no reply is sent. Only a write failure closes the connection.
+		s.errors(fmt.Errorf("cannot protect bad option response: %w", err))
+		return nil
+	}
+	if !protected {
+		// Keep the reply within the size of the triggering request so a request
+		// full of unknown critical options cannot produce a larger reply.
+		maxDiagnosticSize := maxBadOptionDiagnosticSize(requestSize, len(req.Token()))
+		if diagnostic := netClient.FormatBoundedUnknownCriticalOptionsDiagnostic(unknownCriticalOpts, maxDiagnosticSize); len(diagnostic) > 0 {
+			resp.SetContentFormat(message.TextPlain)
+			resp.SetBody(bytes.NewReader(diagnostic))
+		}
+	}
 
 	if err := s.WriteMessage(resp); err != nil {
 		return fmt.Errorf("cannot write bad option response: %w", err)
@@ -283,18 +519,39 @@ func (s *Session) respondUnknownCriticalOptions(req *pool.Message, unknownCritic
 	return nil
 }
 
+// WriteMessage writes req. When the request context ends before any byte of
+// the frame is written, the error is a RequestNotSentError and the connection
+// stays open. When it ends after the frame has started, the frame is still
+// completed, so the peer processes the request, and WriteMessage returns nil
+// once the whole frame is written. A frame that cannot complete within the
+// write timeout, or within the frame completion timeout (5 seconds) after the
+// request context ended, closes the connection. On TLS, a started write cannot
+// be interrupted without closing the connection, so a request whose context
+// ends while its write is blocked by a peer that does not read returns only
+// when one of those bounds ends the write.
 func (s *Session) WriteMessage(req *pool.Message) error {
+	return s.writeMessage(req, s.writeTimeout)
+}
+
+// writeMessage writes req bounded by writeTimeout, which, unlike the request
+// context, also bounds a frame whose write has started.
+func (s *Session) writeMessage(req *pool.Message, writeTimeout time.Duration) error {
+	return s.writeMessageWith(req, writeTimeout, s.connection.WriteWithContext)
+}
+
+// writeMessageWith is writeMessage that writes the frame with write.
+func (s *Session) writeMessageWith(req *pool.Message, writeTimeout time.Duration, write func(context.Context, []byte) error) error {
 	data, err := req.MarshalWithEncoder(coder.DefaultCoder)
 	if err != nil {
 		return &netClient.RequestNotSentError{Err: fmt.Errorf("cannot marshal: %w", err)}
 	}
 	closeCtx := req.Context()
-	if sessionCtx := s.ctx.Load(); sessionCtx != nil {
-		closeCtx = *sessionCtx
+	if sessionCtx := s.ctx.Context(); sessionCtx != nil {
+		closeCtx = sessionCtx
 	}
-	ctx, cancel := writecontext.New(req.Context(), closeCtx, s.writeTimeout)
+	ctx, cancel := writecontext.New(req.Context(), closeCtx, writeTimeout)
 	defer cancel()
-	err = s.connection.WriteWithContext(ctx, data)
+	err = write(ctx, data)
 	if err != nil {
 		return fmt.Errorf("cannot write to connection: %w", err)
 	}
@@ -322,12 +579,19 @@ func shrinkBufferIfNecessary(buffer *bytes.Buffer, maxCap uint16) *bytes.Buffer 
 
 // Run reads and process requests from a connection, until the connection is not closed.
 func (s *Session) Run(cc *Conn) (err error) {
+	// pending is an invalid header still waiting for its code byte.
+	var pending error
 	defer func() {
+		if pending != nil && !s.closeSocket {
+			// The wait for the code byte set a read deadline; the socket is
+			// left to its owner without it.
+			_ = s.connection.NetConn().SetReadDeadline(time.Time{})
+		}
 		err1 := s.Close()
 		if err == nil {
 			err = err1
 		}
-		s.shutdown()
+		s.shutdown(cc.receivedMessageReader.StopAndWait)
 	}()
 	if s.errSendCSM != nil {
 		return s.errSendCSM
@@ -337,11 +601,19 @@ func (s *Session) Run(cc *Conn) (err error) {
 	for {
 		err = s.processBuffer(buffer, cc)
 		if err != nil {
-			return err
+			if err = s.handleBufferError(err, &pending); err != nil {
+				return err
+			}
 		}
 		buffer = shrinkBufferIfNecessary(buffer, s.connectionCacheSize)
 		readLen, err := s.connection.ReadWithContext(s.Context(), readBuf)
 		if err != nil {
+			if pending != nil {
+				// The code byte did not arrive in time, or the peer closed
+				// first; it is unknown whether the message was an Abort, so
+				// none is sent.
+				return pending
+			}
 			if coapNet.IsConnectionBrokenError(err) { // other side closed the connection, ignore the error and return
 				return nil
 			}

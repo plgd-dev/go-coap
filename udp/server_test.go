@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"log"
 	"net"
 	"runtime"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -31,6 +33,76 @@ import (
 	"golang.org/x/sync/semaphore"
 )
 
+func TestServerReceiveLoopDoesNotBlockOnFullPeerQueue(t *testing.T) {
+	listener, err := coapNet.NewListenUDP("udp4", "")
+	require.NoError(t, err)
+	serverAddr, ok := listener.LocalAddr().(*net.UDPAddr)
+	require.True(t, ok)
+	slowPeer, err := net.DialUDP("udp4", nil, serverAddr)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, slowPeer.Close()) }()
+	slowPeerAddr := slowPeer.LocalAddr().String()
+	fastPeer, err := net.DialUDP("udp4", nil, serverAddr)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, fastPeer.Close()) }()
+
+	slowStarted := make(chan struct{}, 1)
+	releaseSlowHandler := make(chan struct{})
+	queueFull := make(chan error, 1)
+	server := udp.NewServer(
+		options.WithReceivedMessageQueueSize(1),
+		options.WithErrors(func(err error) {
+			if errors.Is(err, client.ErrReceivedMessageQueueFull) {
+				queueFull <- err
+			}
+		}),
+		options.WithHandlerFunc(func(w *responsewriter.ResponseWriter[*client.Conn], _ *pool.Message) {
+			if w.Conn().RemoteAddr().String() == slowPeerAddr {
+				select {
+				case slowStarted <- struct{}{}:
+				default:
+				}
+				<-releaseSlowHandler
+			}
+			assert.NoError(t, w.SetResponse(codes.Content, message.TextPlain, nil))
+		}),
+	)
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		assert.NoError(t, server.Serve(listener))
+	}()
+	defer func() {
+		close(releaseSlowHandler)
+		server.Stop()
+		wg.Wait()
+	}()
+
+	writeRequest := func(peer *net.UDPConn, mid uint16) {
+		_, writeErr := peer.Write([]byte{0x40, byte(codes.GET), byte(mid >> 8), byte(mid)})
+		require.NoError(t, writeErr)
+	}
+	writeRequest(slowPeer, 0x1001)
+	select {
+	case <-slowStarted:
+	case <-time.After(time.Second):
+		t.Fatal("slow peer handler did not start")
+	}
+	writeRequest(slowPeer, 0x1002)
+	writeRequest(slowPeer, 0x1003)
+	select {
+	case err := <-queueFull:
+		require.ErrorIs(t, err, client.ErrReceivedMessageQueueFull)
+	case <-time.After(time.Second):
+		t.Fatal("full peer queue was not reported")
+	}
+
+	response := sendAndReadUDPDatagram(t, fastPeer, []byte{0x40, byte(codes.GET), 0x20, 0x01})
+	require.GreaterOrEqual(t, len(response), 2)
+	require.Equal(t, byte(codes.Content), response[1], "unrelated peer must be served while the slow peer queue is full")
+}
+
 func sendAndReadUDPDatagram(t *testing.T, c *net.UDPConn, req []byte) []byte {
 	t.Helper()
 	err := c.SetDeadline(time.Now().Add(time.Second))
@@ -42,6 +114,88 @@ func sendAndReadUDPDatagram(t *testing.T, c *net.UDPConn, req []byte) []byte {
 	n, err := c.Read(buf)
 	require.NoError(t, err)
 	return buf[:n]
+}
+
+type block1LimitServer struct {
+	peer         *net.UDPConn
+	handlerCalls *atomic.Int32
+}
+
+func startBlock1LimitServer(t *testing.T, opts ...server.Option) block1LimitServer {
+	t.Helper()
+	listener, err := coapNet.NewListenUDP("udp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	handlerCalls := new(atomic.Int32)
+	opts = append([]server.Option{
+		options.WithBlockwise(true, blockwise.SZX16, time.Second),
+		options.WithHandlerFunc(func(w *responsewriter.ResponseWriter[*client.Conn], _ *pool.Message) {
+			handlerCalls.Add(1)
+			assert.NoError(t, w.SetResponse(codes.Changed, message.TextPlain, nil))
+		}),
+	}, opts...)
+	s := udp.NewServer(opts...)
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		assert.NoError(t, s.Serve(listener))
+	}()
+	t.Cleanup(func() {
+		s.Stop()
+		wg.Wait()
+	})
+
+	serverAddr, ok := listener.LocalAddr().(*net.UDPAddr)
+	require.True(t, ok)
+	peer, err := net.DialUDP("udp4", nil, serverAddr)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, peer.Close()) })
+	return block1LimitServer{peer: peer, handlerCalls: handlerCalls}
+}
+
+func (s block1LimitServer) sendBlock1(t *testing.T, mid int32, block int64, more bool, size1 uint32, payload []byte) *pool.Message {
+	t.Helper()
+	blockValue, err := blockwise.EncodeBlockOption(blockwise.SZX16, block, more)
+	require.NoError(t, err)
+	req := pool.NewMessage(context.Background())
+	req.SetCode(codes.POST)
+	req.SetType(message.Confirmable)
+	req.SetMessageID(mid)
+	req.SetToken([]byte{0x01})
+	require.NoError(t, req.SetPath("/upload"))
+	req.SetOptionUint32(message.Block1, blockValue)
+	if size1 > 0 {
+		req.SetOptionUint32(message.Size1, size1)
+	}
+	req.SetBody(bytes.NewReader(payload))
+	datagram, err := req.MarshalWithEncoder(coder.DefaultCoder)
+	require.NoError(t, err)
+	responseDatagram := sendAndReadUDPDatagram(t, s.peer, datagram)
+	response := pool.NewMessage(context.Background())
+	_, err = response.UnmarshalWithDecoder(coder.DefaultCoder, responseDatagram)
+	require.NoError(t, err)
+	return response
+}
+
+func TestServerRejectsBlock1BodyAboveConfiguredLimit(t *testing.T) {
+	s := startBlock1LimitServer(t, options.WithBlockwiseMaxReceiveBodySize(16))
+
+	require.Equal(t, codes.Continue, s.sendBlock1(t, 0x3001, 0, true, 0, bytes.Repeat([]byte{1}, 16)).Code())
+	require.Equal(t, codes.RequestEntityTooLarge, s.sendBlock1(t, 0x3002, 1, false, 0, []byte{2}).Code())
+	require.Zero(t, s.handlerCalls.Load(), "oversized Block1 body must not reach the application")
+}
+
+func TestServerRejectsBlock1BodyAboveDefaultLimit(t *testing.T) {
+	s := startBlock1LimitServer(t)
+
+	// RFC 7959 section 4: Size1 announces the total size; a server may reject
+	// early with 4.13 and indicate its limit in Size1.
+	resp := s.sendBlock1(t, 0x3101, 0, true, uint32(config.DefaultBlockwiseMaxReceiveBodySize)+1, bytes.Repeat([]byte{1}, 16))
+	require.Equal(t, codes.RequestEntityTooLarge, resp.Code())
+	size1, err := resp.GetOptionUint32(message.Size1)
+	require.NoError(t, err)
+	require.Equal(t, uint32(config.DefaultBlockwiseMaxReceiveBodySize), size1)
+	require.Zero(t, s.handlerCalls.Load(), "oversized Block1 body must not reach the application")
 }
 
 func requireResetWithMID(t *testing.T, datagram []byte, mid uint16) {
@@ -322,9 +476,10 @@ func TestServerRejectsMalformedConfirmableWithoutTearingDownConnection(t *testin
 		require.NoError(t, errC)
 	}()
 
-	// Create the per-peer connection with a valid ping and verify RST response.
-	pong := sendAndReadUDPDatagram(t, cli, []byte{0x40, 0x00, 0x11, 0x11})
-	requireResetWithMID(t, pong, 0x1111)
+	// Create the per-peer connection with a request (a ping from a peer without
+	// a connection is answered without creating one).
+	resp := sendAndReadUDPDatagram(t, cli, []byte{0x50, 0x01, 0x11, 0x11})
+	require.Equal(t, byte(codes.NotFound), resp[1])
 	require.Eventually(t, func() bool {
 		return newConnCount.Load() == 1
 	}, time.Second, 10*time.Millisecond)
@@ -333,10 +488,191 @@ func TestServerRejectsMalformedConfirmableWithoutTearingDownConnection(t *testin
 	rst := sendAndReadUDPDatagram(t, cli, []byte{0x49, 0x01, 0x22, 0x22})
 	requireResetWithMID(t, rst, 0x2222)
 
-	// Verify the same per-peer connection remains alive and is reused.
-	pong = sendAndReadUDPDatagram(t, cli, []byte{0x40, 0x00, 0x33, 0x33})
-	requireResetWithMID(t, pong, 0x3333)
+	// Verify the same per-peer connection remains alive and is reused: a
+	// request, unlike a ping, would create a new connection if it had closed.
+	resp = sendAndReadUDPDatagram(t, cli, []byte{0x50, 0x01, 0x33, 0x33})
+	require.Equal(t, byte(codes.NotFound), resp[1])
 	require.Equal(t, int32(1), newConnCount.Load(), "malformed datagram must not recreate per-peer connection")
+}
+
+func TestServerBoundsUnknownCriticalOptionDiagnostic(t *testing.T) {
+	ld, err := coapNet.NewListenUDP("udp4", "")
+	require.NoError(t, err)
+	defer func() {
+		errC := ld.Close()
+		require.NoError(t, errC)
+	}()
+
+	var newConnCount atomic.Int32
+	s := udp.NewServer(options.WithOnNewConn(func(*client.Conn) {
+		newConnCount.Add(1)
+	}))
+	t.Cleanup(func() {
+		s.Stop()
+	})
+
+	var wg sync.WaitGroup
+	t.Cleanup(func() {
+		wg.Wait()
+	})
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		assert.NoError(t, s.Serve(ld))
+	}()
+
+	serverAddr, ok := ld.LocalAddr().(*net.UDPAddr)
+	require.True(t, ok)
+	cli, err := net.DialUDP("udp4", nil, serverAddr)
+	require.NoError(t, err)
+	defer func() {
+		errC := cli.Close()
+		require.NoError(t, errC)
+	}()
+
+	req := pool.NewMessage(context.Background())
+	req.SetType(message.Confirmable)
+	req.SetCode(codes.GET)
+	req.SetMessageID(0x4444)
+	req.SetToken([]byte{1})
+	for optionID := message.OptionID(1001); optionID < 2000; optionID += 2 {
+		req.AddOptionBytes(optionID, nil)
+	}
+	request, err := req.MarshalWithEncoder(coder.DefaultCoder)
+	require.NoError(t, err)
+	require.Less(t, len(request), int(server.DefaultConfig.MaxMessageSize))
+
+	response := sendAndReadUDPDatagram(t, cli, request)
+	require.LessOrEqual(t, len(response), len(request), "Bad Option reply must not amplify its request")
+	responseMessage := pool.NewMessage(context.Background())
+	_, err = responseMessage.UnmarshalWithDecoder(coder.DefaultCoder, response)
+	require.NoError(t, err)
+	require.Equal(t, codes.BadOption, responseMessage.Code())
+	require.Equal(t, []byte{1}, []byte(responseMessage.Token()))
+	diagnostic, err := responseMessage.ReadBody()
+	require.NoError(t, err)
+	require.True(t, strings.HasPrefix(string(diagnostic), "unknown critical option(s): 1001,"), "diagnostic=%q", diagnostic)
+	require.True(t, strings.HasSuffix(string(diagnostic), ",..."), "diagnostic=%q", diagnostic)
+	require.Eventually(t, func() bool {
+		return newConnCount.Load() == 1
+	}, time.Second, 10*time.Millisecond)
+
+	validRequest := pool.NewMessage(context.Background())
+	validRequest.SetType(message.Confirmable)
+	validRequest.SetCode(codes.GET)
+	validRequest.SetMessageID(0x4445)
+	validRequest.SetToken([]byte{2})
+	request, err = validRequest.MarshalWithEncoder(coder.DefaultCoder)
+	require.NoError(t, err)
+	response = sendAndReadUDPDatagram(t, cli, request)
+	responseMessage = pool.NewMessage(context.Background())
+	_, err = responseMessage.UnmarshalWithDecoder(coder.DefaultCoder, response)
+	require.NoError(t, err)
+	require.Equal(t, codes.NotFound, responseMessage.Code())
+	require.Equal(t, int32(1), newConnCount.Load(), "rejected option must not tear down the peer connection")
+}
+
+func marshalOCFContentFormatVersionRequest(t *testing.T, mid int32, token byte, version []byte) []byte {
+	t.Helper()
+	// An OCF 1.0 device sends both options with every request.
+	req := pool.NewMessage(context.Background())
+	req.SetType(message.NonConfirmable)
+	req.SetCode(codes.POST)
+	req.SetMessageID(mid)
+	req.SetToken([]byte{token})
+	require.NoError(t, req.SetPath("/oic/res"))
+	req.AddOptionBytes(message.OCFAcceptContentFormatVersion, version)
+	req.AddOptionBytes(message.OCFContentFormatVersion, version)
+	request, err := req.MarshalWithEncoder(coder.DefaultCoder)
+	require.NoError(t, err)
+	return request
+}
+
+func TestServerAcceptsOCFContentFormatVersionOptions(t *testing.T) {
+	ld, err := coapNet.NewListenUDP("udp4", "")
+	require.NoError(t, err)
+	defer func() {
+		errC := ld.Close()
+		require.NoError(t, errC)
+	}()
+
+	ocfVersion := []byte{0x08, 0x00}
+	type received struct {
+		token           []byte
+		accept, content []byte
+		acceptErr       error
+		contentErr      error
+	}
+	handled := make(chan received, 2)
+	m := mux.NewRouter()
+	err = m.Handle("/oic/res", mux.HandlerFunc(func(w mux.ResponseWriter, r *mux.Message) {
+		var got received
+		got.token = append([]byte(nil), r.Token()...)
+		got.accept, got.acceptErr = r.Options().GetBytes(message.OCFAcceptContentFormatVersion)
+		got.content, got.contentErr = r.Options().GetBytes(message.OCFContentFormatVersion)
+		got.accept = append([]byte(nil), got.accept...)
+		got.content = append([]byte(nil), got.content...)
+		handled <- got
+		assert.NoError(t, w.SetResponse(codes.Changed, message.TextPlain, nil))
+	}))
+	require.NoError(t, err)
+
+	s := udp.NewServer(options.WithMux(m))
+	t.Cleanup(func() {
+		s.Stop()
+	})
+
+	var wg sync.WaitGroup
+	t.Cleanup(func() {
+		wg.Wait()
+	})
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		assert.NoError(t, s.Serve(ld))
+	}()
+
+	serverAddr, ok := ld.LocalAddr().(*net.UDPAddr)
+	require.True(t, ok)
+	cli, err := net.DialUDP("udp4", nil, serverAddr)
+	require.NoError(t, err)
+	defer func() {
+		errC := cli.Close()
+		require.NoError(t, errC)
+	}()
+
+	// A value of any other length than 2 bytes is still an unrecognized
+	// critical option. go-coap drops such a NON request silently; rejecting
+	// it (RFC 7252 sections 5.4.1 and 4.3) may also mean a Reset, so this test
+	// pins that choice.
+	invalid := marshalOCFContentFormatVersionRequest(t, 0x5554, 2, []byte{0x00, 0x08, 0x00})
+	require.NoError(t, cli.SetDeadline(time.Now().Add(200*time.Millisecond)))
+	_, err = cli.Write(invalid)
+	require.NoError(t, err)
+	_, err = cli.Read(make([]byte, 1500))
+	var netErr net.Error
+	require.ErrorAs(t, err, &netErr, "a NON request with an invalid OCF option must get no response")
+	require.True(t, netErr.Timeout(), "err=%v", err)
+
+	// The same socket is still served and a valid request reaches the handler.
+	request := marshalOCFContentFormatVersionRequest(t, 0x5555, 3, ocfVersion)
+	response := sendAndReadUDPDatagram(t, cli, request)
+	responseMessage := pool.NewMessage(context.Background())
+	_, err = responseMessage.UnmarshalWithDecoder(coder.DefaultCoder, response)
+	require.NoError(t, err)
+	require.Equal(t, codes.Changed, responseMessage.Code())
+	require.Equal(t, []byte{3}, []byte(responseMessage.Token()))
+	select {
+	case got := <-handled:
+		require.Equal(t, []byte{3}, got.token, "the invalid request must not reach the handler")
+		require.NoError(t, got.acceptErr)
+		require.NoError(t, got.contentErr)
+		require.Equal(t, ocfVersion, got.accept)
+		require.Equal(t, ocfVersion, got.content)
+	default:
+		require.Fail(t, "the request did not reach the handler")
+	}
+	require.Empty(t, handled, "the invalid request must not reach the handler")
 }
 
 func TestServerDoesNotRetainConnectionForMalformedFirstPacket(t *testing.T) {
@@ -375,15 +711,93 @@ func TestServerDoesNotRetainConnectionForMalformedFirstPacket(t *testing.T) {
 		require.NoError(t, errC)
 	}()
 
-	// Malformed CON: version=1, type=CON, TKL=9 (invalid), MID=0x4444.
-	rst := sendAndReadUDPDatagram(t, cli, []byte{0x49, 0x01, 0x44, 0x44})
+	// A CON with a malformed header (TKL=9) is rejected without a connection.
+	rst := sendAndReadUDPDatagram(t, cli, []byte{0x49, 0x01, 0x33, 0x33})
+	requireResetWithMID(t, rst, 0x3333)
+	require.Zero(t, newConnCount.Load())
+
+	// Malformed CON request whose header is valid: an option with the
+	// reserved delta 15 that is not the payload marker. It creates a
+	// connection, which rejects it and is closed.
+	rst = sendAndReadUDPDatagram(t, cli, []byte{0x40, 0x01, 0x44, 0x44, 0xf0})
 	requireResetWithMID(t, rst, 0x4444)
 	require.Equal(t, int32(1), newConnCount.Load())
 
-	// A valid packet from the same peer must create a new connection.
+	// A ping from the same peer is answered without creating a connection.
 	rst = sendAndReadUDPDatagram(t, cli, []byte{0x40, 0x00, 0x55, 0x55})
 	requireResetWithMID(t, rst, 0x5555)
+	require.Equal(t, int32(1), newConnCount.Load())
+
+	// A valid request from the same peer must create a new connection.
+	resp := sendAndReadUDPDatagram(t, cli, []byte{0x50, 0x01, 0x66, 0x66})
+	require.Equal(t, byte(codes.NotFound), resp[1])
 	require.Equal(t, int32(2), newConnCount.Load())
+}
+
+func TestServerOnCloseCanWaitForResponseFromAnotherPeer(t *testing.T) {
+	serveUDP := func(l *coapNet.UDPConn, opts ...server.Option) *server.Server {
+		s := udp.NewServer(opts...)
+		done := make(chan error, 1)
+		go func() { done <- s.Serve(l) }()
+		t.Cleanup(func() {
+			s.Stop()
+			assert.NoError(t, <-done)
+		})
+		return s
+	}
+	peerListener, err := coapNet.NewListenUDP("udp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = peerListener.Close() })
+	serveUDP(peerListener)
+	peerAddr, ok := peerListener.LocalAddr().(*net.UDPAddr)
+	require.True(t, ok)
+
+	ld, err := coapNet.NewListenUDP("udp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = ld.Close() })
+	cli, err := net.DialUDP("udp4", nil, ld.LocalAddr().(*net.UDPAddr))
+	require.NoError(t, err)
+	defer func() { require.NoError(t, cli.Close()) }()
+	cliAddr := cli.LocalAddr().String()
+
+	srvCh := make(chan *server.Server, 1)
+	var once sync.Once
+	pingResult := make(chan error, 1)
+	// The read loop starts the close of the connection it created for a
+	// malformed message; the callback needs the read loop to receive the reply.
+	srvCh <- serveUDP(ld, options.WithPeriodicRunner(func(func(time.Time) bool) {}),
+		options.WithOnNewConn(func(cc *client.Conn) {
+			if cc.RemoteAddr().String() != cliAddr {
+				return
+			}
+			cc.AddOnClose(func() {
+				once.Do(func() {
+					ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+					defer cancel()
+					peer, errN := (<-srvCh).NewConn(peerAddr)
+					if errN != nil {
+						pingResult <- errN
+						return
+					}
+					pingResult <- peer.Ping(ctx)
+				})
+			})
+		}))
+
+	// Malformed CON request with a valid header (an option with the reserved
+	// delta 15): the server answers with RST and closes the new connection.
+	rst := sendAndReadUDPDatagram(t, cli, []byte{0x40, 0x01, 0x44, 0x44, 0xf0})
+	requireResetWithMID(t, rst, 0x4444)
+	// The close started right away; the read loop is not held up by the
+	// OnClose callback and still answers the peer, here a ping with a Reset.
+	rst = sendAndReadUDPDatagram(t, cli, []byte{0x40, 0x00, 0x55, 0x55})
+	requireResetWithMID(t, rst, 0x5555)
+	select {
+	case err = <-pingResult:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("OnClose callback did not finish")
+	}
 }
 
 func TestServerCleanUpConns(t *testing.T) {
@@ -429,8 +843,97 @@ func TestServerCleanUpConns(t *testing.T) {
 		require.NoError(t, errC)
 		<-cc.Done()
 	}()
-	err = cc.Ping(ctx)
+	// A request creates the server-side connection; a ping would not.
+	_, err = cc.Get(ctx, "/")
 	require.NoError(t, err)
+}
+
+// Handlers of a peer that send requests to it, which it never answers, wait
+// for the slot of the parallel request limit. They hand the reader of the
+// peer's connection over, so a later request of the same peer is still
+// answered.
+func TestServerHandlersWaitingForRequestLimitDoNotBlockPeer(t *testing.T) {
+	l, err := coapNet.NewListenUDP("udp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer func() {
+		require.NoError(t, l.Close())
+	}()
+
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	const numTriggers = 3
+	triggerStarted := make(chan struct{}, numTriggers)
+	s := udp.NewServer(options.WithHandlerFunc(func(w *responsewriter.ResponseWriter[*client.Conn], req *pool.Message) {
+		path, errP := req.Path()
+		if errP != nil {
+			return
+		}
+		switch path {
+		case "/status":
+			if errS := w.SetResponse(codes.Content, message.TextPlain, bytes.NewReader([]byte("ok"))); errS != nil {
+				t.Error(errS)
+			}
+		case "/trigger":
+			triggerStarted <- struct{}{}
+			ctx, cancel := context.WithTimeout(w.Conn().Context(), 5*time.Second)
+			defer cancel()
+			resp, errG := w.Conn().Get(ctx, "/status")
+			if errG == nil {
+				w.Conn().ReleaseMessage(resp)
+			}
+		}
+	}))
+	defer s.Stop()
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		assert.NoError(t, s.Serve(l))
+	}()
+
+	peer, err := net.Dial("udp", l.LocalAddr().String())
+	require.NoError(t, err)
+	defer func() {
+		require.NoError(t, peer.Close())
+	}()
+	send := func(mid int32, path string) {
+		req := pool.NewMessage(context.Background())
+		req.SetType(message.Confirmable)
+		req.SetCode(codes.GET)
+		req.SetMessageID(mid)
+		req.SetToken([]byte{byte(mid)})
+		require.NoError(t, req.SetPath(path))
+		data, errM := req.MarshalWithEncoder(coder.DefaultCoder)
+		require.NoError(t, errM)
+		_, err = peer.Write(data)
+		require.NoError(t, err)
+	}
+	// The first handler holds the slot; the others wait for it.
+	for i := int32(1); i <= numTriggers; i++ {
+		send(i, "/trigger")
+		select {
+		case <-triggerStarted:
+		case <-time.After(2 * time.Second):
+			t.Fatal("server did not start processing a trigger request")
+		}
+	}
+	const statusMID = 0x100
+	send(statusMID, "/status")
+
+	deadline := time.Now().Add(2 * time.Second)
+	buf := make([]byte, 1500)
+	for {
+		require.NoError(t, peer.SetReadDeadline(deadline))
+		n, errR := peer.Read(buf)
+		require.NoError(t, errR, "the request of the peer was not answered")
+		m := pool.NewMessage(context.Background())
+		_, errU := m.UnmarshalWithDecoder(coder.DefaultCoder, buf[:n])
+		require.NoError(t, errU)
+		// skip the requests of the handlers, which the peer never answers
+		if m.Type() == message.Acknowledgement && m.MessageID() == statusMID {
+			require.Equal(t, codes.Content, m.Code())
+			return
+		}
+	}
 }
 
 func TestServerInactiveMonitor(t *testing.T) {
@@ -488,10 +991,10 @@ func TestServerInactiveMonitor(t *testing.T) {
 		checkClose.Release(1)
 	})
 
-	// send ping to create serverside connection
+	// A request creates the server-side connection; a ping would not.
 	ctxPing, cancel := context.WithTimeout(ctx, time.Second)
 	defer cancel()
-	err = cc.Ping(ctxPing)
+	_, err = cc.Get(ctxPing, "/")
 	require.NoError(t, err)
 
 	err = cc.Ping(ctxPing)
@@ -566,10 +1069,10 @@ func TestServerKeepAliveMonitor(t *testing.T) {
 		checkClose.Release(1)
 	})
 
-	// send ping to create serverside connection
+	// A request creates the server-side connection; a ping would not.
 	ctx, cancel = context.WithTimeout(ctx, time.Second)
 	defer cancel()
-	err = cc.Ping(ctx)
+	_, err = cc.Get(ctx, "/")
 	require.NoError(t, err)
 
 	err = checkClose.Acquire(ctx, 2)
@@ -1204,5 +1707,152 @@ func TestConnGetResponseLargerThanMTU(t *testing.T) {
 		body, errR := resp.ReadBody()
 		require.NoError(t, errR)
 		require.Equal(t, payload, body)
+	}
+}
+
+func TestServerHandlerPingDoesNotStallOtherPeers(t *testing.T) {
+	ld, err := coapNet.NewListenUDP("udp4", "")
+	require.NoError(t, err)
+	defer func() {
+		errC := ld.Close()
+		require.NoError(t, errC)
+	}()
+
+	pingStarted := make(chan struct{}, 1)
+	s := udp.NewServer(
+		options.WithReceivedMessageQueueSize(1),
+		options.WithHandlerFunc(func(w *responsewriter.ResponseWriter[*client.Conn], r *pool.Message) {
+			if path, errP := r.Path(); errP == nil && path == "/ping" {
+				ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+				defer cancel()
+				pingStarted <- struct{}{}
+				// The peer never answers the ping, so this blocks until ctx expires.
+				_ = w.Conn().Ping(ctx)
+			}
+			errS := w.SetResponse(codes.Content, message.TextPlain, bytes.NewReader([]byte("ok")))
+			assert.NoError(t, errS)
+		}),
+	)
+	var wg sync.WaitGroup
+	t.Cleanup(func() {
+		s.Stop()
+		wg.Wait()
+	})
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		errS := s.Serve(ld)
+		assert.NoError(t, errS)
+	}()
+
+	serverAddr, ok := ld.LocalAddr().(*net.UDPAddr)
+	require.True(t, ok)
+	peer, err := net.DialUDP("udp4", nil, serverAddr)
+	require.NoError(t, err)
+	defer func() {
+		errC := peer.Close()
+		require.NoError(t, errC)
+	}()
+
+	// CON GET /ping, MID=0x0100, token=0x01: makes the handler call Ping back to a peer that never answers.
+	_, err = peer.Write([]byte{0x41, 0x01, 0x01, 0x00, 0x01, 0xb4, 'p', 'i', 'n', 'g'})
+	require.NoError(t, err)
+	select {
+	case <-pingStarted:
+	case <-time.After(time.Second):
+		require.FailNow(t, "handler did not start ping")
+	}
+	// Fill the peer's received message queue while its handler waits for the pong.
+	for i := range 8 {
+		_, err = peer.Write([]byte{0x51, 0x01, 0x02, byte(i), byte(i + 2), 0xb5, 'o', 't', 'h', 'e', 'r'})
+		require.NoError(t, err)
+	}
+
+	// Another peer must still be served by the shared UDP reader.
+	cc, err := udp.Dial(serverAddr.String())
+	require.NoError(t, err)
+	defer func() {
+		errC := cc.Close()
+		require.NoError(t, errC)
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	resp, err := cc.Get(ctx, "/other")
+	require.NoError(t, err)
+	require.Equal(t, codes.Content, resp.Code())
+}
+
+func TestServerHandlerPingReceivesPongWhileQueueIsFull(t *testing.T) {
+	ld, err := coapNet.NewListenUDP("udp4", "")
+	require.NoError(t, err)
+	defer func() {
+		errC := ld.Close()
+		require.NoError(t, errC)
+	}()
+
+	pingStarted := make(chan struct{}, 1)
+	pingResult := make(chan error, 1)
+	s := udp.NewServer(
+		options.WithReceivedMessageQueueSize(1),
+		options.WithHandlerFunc(func(w *responsewriter.ResponseWriter[*client.Conn], r *pool.Message) {
+			if path, errP := r.Path(); errP == nil && path == "/ping" {
+				ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+				defer cancel()
+				pingStarted <- struct{}{}
+				pingResult <- w.Conn().Ping(ctx)
+			}
+		}),
+	)
+	var wg sync.WaitGroup
+	t.Cleanup(func() {
+		s.Stop()
+		wg.Wait()
+	})
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		errS := s.Serve(ld)
+		assert.NoError(t, errS)
+	}()
+
+	serverAddr, ok := ld.LocalAddr().(*net.UDPAddr)
+	require.True(t, ok)
+	peer, err := net.DialUDP("udp4", nil, serverAddr)
+	require.NoError(t, err)
+	defer func() {
+		errC := peer.Close()
+		require.NoError(t, errC)
+	}()
+
+	// CON GET /ping, MID=0x0100, token=0x01.
+	_, err = peer.Write([]byte{0x41, 0x01, 0x01, 0x00, 0x01, 0xb4, 'p', 'i', 'n', 'g'})
+	require.NoError(t, err)
+	select {
+	case <-pingStarted:
+	case <-time.After(time.Second):
+		require.FailNow(t, "handler did not start ping")
+	}
+	// Fill the received message queue before answering the ping.
+	for i := range 8 {
+		_, err = peer.Write([]byte{0x51, 0x01, 0x02, byte(i), byte(i + 2), 0xb5, 'o', 't', 'h', 'e', 'r'})
+		require.NoError(t, err)
+	}
+	buf := make([]byte, 1500)
+	for {
+		require.NoError(t, peer.SetReadDeadline(time.Now().Add(2*time.Second)))
+		n, errR := peer.Read(buf)
+		require.NoError(t, errR, "the server did not send a ping")
+		// An empty CON is a ping (RFC 7252 section 4.3): answer it with a RST.
+		if n == 4 && buf[0] == 0x40 && buf[1] == 0 {
+			_, err = peer.Write([]byte{0x70, 0x00, buf[2], buf[3]})
+			require.NoError(t, err)
+			break
+		}
+	}
+	select {
+	case err = <-pingResult:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "ping did not return")
 	}
 }

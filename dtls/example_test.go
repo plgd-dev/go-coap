@@ -15,7 +15,7 @@ import (
 func ExampleConn_Get() {
 	dtlsCfg := &piondtls.Config{
 		PSK: func(hint []byte) ([]byte, error) {
-			fmt.Printf("Hint: %s \n", hint)
+			fmt.Printf("Hint: %q\n", hint)
 			return []byte{0xAB, 0xC1, 0x23}, nil
 		},
 		PSKIdentityHint: []byte("Pion DTLS Server"),
@@ -42,7 +42,7 @@ func ExampleConn_Get() {
 func ExampleDial_withOptions() {
 	conn, err := dtls.Dial("pluggedin.cloud:5684", dtls.NewDTLSClientOptions(
 		piondtls.WithPSK(func(hint []byte) ([]byte, error) {
-			fmt.Printf("Hint: %s \n", hint)
+			fmt.Printf("Hint: %q\n", hint)
 			return []byte{0xAB, 0xC1, 0x23}, nil
 		}),
 		piondtls.WithPSKIdentityHint([]byte("Pion DTLS Server")),
@@ -68,7 +68,7 @@ func ExampleDial_withOptions() {
 func ExampleServer() {
 	dtlsCfg := &piondtls.Config{
 		PSK: func(hint []byte) ([]byte, error) {
-			fmt.Printf("Hint: %s \n", hint)
+			fmt.Printf("Hint: %q\n", hint)
 			return []byte{0xAB, 0xC1, 0x23}, nil
 		},
 		PSKIdentityHint: []byte("Pion DTLS Server"),
@@ -87,7 +87,7 @@ func ExampleServer() {
 func ExampleNewDTLSListener_withOptions() {
 	l, err := net.NewDTLSListener("udp", "0.0.0.0:5683", net.NewDTLSServerOptions(
 		piondtls.WithPSK(func(hint []byte) ([]byte, error) {
-			fmt.Printf("Hint: %s \n", hint)
+			fmt.Printf("Hint: %q\n", hint)
 			return []byte{0xAB, 0xC1, 0x23}, nil
 		}),
 		piondtls.WithPSKIdentityHint([]byte("Pion DTLS Server")),

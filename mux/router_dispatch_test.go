@@ -22,6 +22,9 @@ func TestRouterDispatchMiddlewareForInvalidPaths(t *testing.T) {
 		{name: "valid matching route", path: [][]byte{[]byte("route"), []byte("child")}, wantHandler: "route"},
 		{name: "valid missing route", path: [][]byte{[]byte("unknown")}, wantHandler: defaultHandler},
 		{name: "empty path", wantHandler: "root"},
+		{name: "single empty segment", path: [][]byte{{}}, wantHandler: "root"},
+		{name: "trailing empty segment", path: [][]byte{[]byte("route"), []byte("child"), {}}, wantHandler: defaultHandler},
+		{name: "repeated empty segment", path: [][]byte{[]byte("route"), {}, []byte("child")}, wantHandler: defaultHandler},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -51,6 +54,27 @@ func TestRouterDispatchMiddlewareForInvalidPaths(t *testing.T) {
 			if tt.wantHandler == defaultHandler {
 				require.Empty(t, req.RouteParams.PathTemplate)
 			}
+		})
+	}
+}
+
+func TestRouterDoesNotMatchDotPathSegments(t *testing.T) {
+	for _, segment := range []string{".", ".."} {
+		t.Run(segment, func(t *testing.T) {
+			r := mux.NewRouter()
+			var matched, defaulted bool
+			r.DefaultHandleFunc(func(mux.ResponseWriter, *mux.Message) { defaulted = true })
+			r.HandleFunc("/fw/{model}/{file}", func(mux.ResponseWriter, *mux.Message) {
+				matched = true
+			})
+
+			msg := pool.NewMessage(context.Background())
+			msg.AddOptionBytes(message.URIPath, []byte("fw"))
+			msg.AddOptionBytes(message.URIPath, []byte(segment))
+			msg.AddOptionBytes(message.URIPath, []byte("psk"))
+			r.ServeCOAP(nil, &mux.Message{Message: msg, RouteParams: new(mux.RouteParams)})
+			require.False(t, matched)
+			require.True(t, defaulted)
 		})
 	}
 }

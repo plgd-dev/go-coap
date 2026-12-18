@@ -62,6 +62,22 @@ cc, err := udp.Dial(addr,
 | `MaxLatency` | 100 s | Positive, at most 24 hours; used in derived lifetimes. |
 
 These bounds are local resource/overflow policies, not RFC-specified maxima.
+A Q-Block2 request is also bounded: the block numbers named in its first
+`MaxPayloads` Q-Block2 options are served (an option naming a block that an
+earlier M bit already implied does not count), and the blocks implied by M bits
+(the rest of each `MAX_PAYLOADS_SET`) are limited to 256 per request, so one
+request selects at most `MaxPayloads + 256` blocks. RFC 9177 does not limit the
+Q-Block2 options of a request, so more options are not an error; every option
+is still validated, and an invalid one is answered with 4.00 before the handler
+runs. Requested blocks beyond the body are left out rather than discarding the
+response the handler produced. A first option asking for the whole body (NUM 0,
+M set) or a Continue covers every option after it: their blocks belong to the
+rest of the body and are each sent once, with the later sets paced by
+`NonTimeout`.
+A whole-body or Continue request implies at most one set, so the bound matters
+only for recovery requests with several M-bit options and `MaxPayloads` of 17
+or more. Implied blocks past the bound are left out silently; the client asks
+for them in a later recovery request.
 The entire zero `qblock.Config{}` selects defaults. Other configurations are
 complete values, not partial overrides: start from `qblock.DefaultConfig()`.
 Validation runs even when Q is disabled. `Dial` and server `Serve` return errors
@@ -155,6 +171,29 @@ Observe is also supported: the registration body is uploaded with Q-Block1, and
 the initial response and subsequent notifications use Q-Block2. The registration
 token is preserved across the FETCH upload. Original notification payloads carry
 Observe; recovery traffic does not re-register.
+To let a Reset to a Q-Block2 notification cancel the observation (RFC 7641
+section 4.5), the server records the message ID of each notification payload.
+The record of a confirmable payload is always kept and lives as long as its
+exchange, however long the configured retransmissions take, rather than expiring
+by time: a Reset to a confirmable notification MUST remove the observer, so a
+confirmable notification that cannot be recorded (more than 4,096 in flight on a
+connection) is not sent. These records are neither counted in nor limited by the
+process budget of the non-confirmable ones: each belongs to a live exchange,
+which already holds far more state (the sending goroutine and the retransmission
+entry with a copy of the message), so they are bounded by the exchanges a
+connection can have, and a peer with many connections can neither starve the
+confirmable notifications of others nor use up the room for their
+non-confirmable records. The records of non-confirmable payloads expire after
+EXCHANGE_LIFETIME and are bounded to 4,096 per connection and 262,144 per
+process, apart from the Q-Block exchange tokens; when a body with a new Observe
+value is sent, the records of the earlier bodies on that token are dropped
+(Observe values compare by the serial arithmetic of RFC 7641 section 3.4, so a
+late payload of an older body drops nothing). When no record can be kept for a
+non-confirmable payload, it is still sent, and a Reset to it does not cancel the
+Q-Block observation: RFC 7641 section 4.5 lets a server treat such a Reset as
+lost. The client can still deregister with Observe 1. Applications that want
+cancellation to be prompt should send some notifications as confirmable, at
+least one every 24 hours (RFC 7641 section 4.5).
 
 Block2 response transfers are scoped by the authenticated OSCORE identity, so
 requests from different identities can safely share an endpoint and token.
@@ -173,11 +212,70 @@ replayed by a continuation.
 
 Experimental limits are 16 MiB and 65,536 blocks per body, with separate
 per-peer and process-wide body, transfer, and token budgets. A connection has
-a combined 32 MiB retained-body budget and 128 transfer/observation slots across
-both directions; process-wide limits are 256 MiB and 8,192 slots. Failed
-reservations roll back both counters. Q transfer state
-uses its own recovery/retention lifetime, not the legacy `WithBlockwise`
-timeout. Congestion and recovery defaults can be customized as described above.
+a combined 40 MiB retained-body budget and 128 transfer slots across
+both directions; process-wide limits are 256 MiB and 8,192 slots. Observe
+registrations have slots of their own, 128 per connection and 8,192 per
+process, so that idle subscriptions cannot take the transfer slots that bodies
+of this or other peers need. Retained terminal notification bodies that hold
+an observation slot count towards these limits too. A registration (Observe 0)
+claims its observation slot before the handler runs; a registration that
+refreshes one with the same token, or follows a terminal notification of that
+token, takes over that slot instead of competing for a new one. The token and
+the remote alone identify the observation, so this holds for a registration of
+another resource and for a Q-Block1 registration with a new Request-Tag too;
+the terminal body is then retired. A registration response that carries
+Observe is retained with the claimed observation slot, so it needs no free
+transfer slot; a response the handler sends without Observe is retained like
+any other response and needs one. The upload of a Q-Block1 registration
+still takes one while its body is received, like any other body. When no
+observation slot is left, the registration falls back to a normal request (RFC
+7641 section 4.1): the handler gets the request without the Observe option, so
+the application adds no observer, and the response is sent without it. Partial
+assemblies charge each retained block's payload plus 96 bytes for bookkeeping.
+Failed reservations roll back both counters. Each client body (route) keeps its own
+token and its newest request tokens: those of the current and the previous
+set of payloads and one more, 2 × MaxPayloads + 1, or at least 255. A 2.31
+(Continue) or 4.08 (Request Entity Incomplete) response must carry the token
+of a request of the latest set (RFC 9177 Section 4.3). A newer request token
+takes the place of the oldest one, so a body that already has a request token
+never runs out of them, and a late response to a retired token is not routed.
+A body that has none yet is refused one only when the process-wide budget is
+exhausted. With at most 128 bodies, a connection holds at most 32,768 tokens up to
+MaxPayloads 127 (65,792 at the largest, 256), and the process at most 262,144.
+Replacing a partial observation representation releases that body's recovery
+tokens. An active observation, its retained
+registration response, and its latest Q-Block2 notification share one
+observation slot. If a replacement notification cannot reserve its full body alongside the
+old one, it borrows the old body's byte quota and requires budget only for
+growth; one replacement at a time can borrow a given body's quota. A newer
+notification that arrives while a replacement is copied keeps that older
+replacement from being retained, so the newest state is never overtaken by a
+stale one; the newer one is retained if it can reserve its full body, and
+otherwise returns `qblock.ErrQBlockTooLarge`. While such a
+replacement copies its body, the old and the new body are both in memory but
+only the larger is charged, so transiently a connection's notification bodies
+can use up to about twice the retained-body budget. The bodies are supplied by
+the application, which controls their size and how many observations it
+notifies at once. A terminal notification (one without Observe) keeps the
+observation slot until its retained body expires, is replaced, is dropped or taken over by a new registration
+with its token, or the connection closes. When a notification still cannot be
+retained, `WriteMessage` returns `qblock.ErrQBlockTooLarge` and the observation
+stays registered, but the client may not have its current state (RFC 7641
+section 1.3 aims at eventual consistency). The application should soon send
+a notification with the current state again, or end the observation with a
+non-2.xx notification, which carries no Observe option (RFC 7641 section
+3.2). A notification overtaken by a newer one returns
+`qblock.ErrQBlockNotificationSuperseded`. Q transfer state uses its own
+recovery/retention lifetime, not the legacy `WithBlockwise` timeout.
+`options.WithBlockwiseMaxReceiveBodySize` lowers the Q-Block1 body limit as
+well as the classic Block1 limit; a nonpositive value keeps the 16 MiB Q-Block1
+default. Q-Block1 bodies are also bounded by the 40 MiB
+retained-body budget, which charges 96 bytes of bookkeeping per block: a Q-Block1
+body is admitted only up to 34 MiB (40 MiB less the bookkeeping of 65,536
+blocks), and the Size1 of a 4.13 response advertises at most 34 MiB, or the
+configured limit if it is lower. With a limit above 16 MiB, a large upload and a
+16 MiB response may not fit in the budget at the same time.
+Congestion and recovery defaults can be customized as described above.
 Proxy and tokenless Q operations are unsupported. Reliable-transport Q is
 outside this implementation. UDP Q-Block1 uploads and Q-Block2 downloads can
 be protected end to end with OSCORE; Q-Block options remain encrypted as

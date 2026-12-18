@@ -14,7 +14,7 @@ import (
 func main() {
 	co, err := dtls.Dial("localhost:5688", dtls.NewDTLSClientOptions(
 		piondtls.WithPSK(func(hint []byte) ([]byte, error) {
-			fmt.Printf("Server's hint: %s \n", hint)
+			fmt.Printf("Server's hint: %q\n", hint)
 			return []byte{0xAB, 0xC1, 0x23}, nil
 		}),
 		piondtls.WithPSKIdentityHint([]byte("Pion DTLS Client")),

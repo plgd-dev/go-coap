@@ -7,10 +7,14 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"slices"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/plgd-dev/go-coap/v3/internal/testutil"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/noresponse"
@@ -1374,13 +1378,20 @@ func TestOSCOREUDPObserveNotificationsAndCancellation(t *testing.T) {
 		received <- string(body)
 	})
 	require.NoError(t, err)
-	waitForBody := func(expected string) {
+	// waitForBody waits for expected, the last of bodies; the bodies before
+	// it may be delivered first, in order, or be skipped.
+	waitForBody := func(bodies ...string) {
 		t.Helper()
+		expected := bodies[len(bodies)-1]
 		for {
 			select {
 			case body := <-received:
-				require.Equal(t, expected, body)
-				return
+				require.Contains(t, bodies, body)
+				if body == expected {
+					return
+				}
+				i := slices.Index(bodies, body)
+				bodies = bodies[i+1:]
 			case sendErr := <-notificationsSent:
 				if sendErr != nil {
 					require.NoError(t, sendErr)
@@ -1400,8 +1411,10 @@ func TestOSCOREUDPObserveNotificationsAndCancellation(t *testing.T) {
 	}
 	waitForBody("initial")
 	close(sendNotifications)
-	waitForBody("notification-1")
-	waitForBody("notification-2")
+	// A notification that arrives while a callback still runs is kept, and
+	// a newer one supersedes it (RFC 7641 section 3.4), so notification-1
+	// may not be delivered: only the newest notification must be.
+	waitForBody("notification-1", "notification-2")
 	if notificationsSent != nil {
 		select {
 		case sendErr := <-notificationsSent:
@@ -1501,8 +1514,14 @@ func TestOSCOREOuterBlockwiseRejectsAuthenticationFailureDuringTransfer(t *testi
 			default:
 			}
 		}),
-		options.WithHandlerFunc(func(*responsewriter.ResponseWriter[*client.Conn], *pool.Message) {
-			handled.Add(1)
+		options.WithHandlerFunc(func(_ *responsewriter.ResponseWriter[*client.Conn], r *pool.Message) {
+			// The blocks are written directly to the session, so the client has
+			// no exchange for the server's 2.31 (Continue) responses and may
+			// reject them with Reset (RFC 7252 §4.3). Those Resets are passed to
+			// the handler as well; only a request reaching it is a failure.
+			if codes.IsRequestClassCode(r.Code()) {
+				handled.Add(1)
+			}
 		}),
 	)
 	serverDone := make(chan error, 1)
@@ -1784,6 +1803,186 @@ func TestOSCOREQBlock2ObserveReordersRecoversAndRejectsDuplicate(t *testing.T) {
 	require.Zero(t, relay.dropOSCOREObserve, "the relay must drop one protected notification fragment")
 }
 
+// An active OSCORE Q-Block2 observation ignores an unprotected OSCORE error,
+// which anyone on the path could have sent: it is not delivered, does not end
+// the observation and does not change the order of later notifications.
+func TestOSCOREQBlock2ObserveIgnoresUnprotectedError(t *testing.T) {
+	for _, during := range []bool{false, true} {
+		for _, withObserve := range []bool{false, true} {
+			t.Run(fmt.Sprintf("during=%t/observe=%t", during, withObserve), func(t *testing.T) {
+				testOSCOREQBlock2ObserveIgnoresUnprotectedError(t, withObserve, during)
+			})
+		}
+	}
+}
+
+// testOSCOREQBlock2ObserveIgnoresUnprotectedError sends the unprotected error
+// between notifications or, when during is set, right after the first payload
+// of a notification of several payloads, with a Q-Block2 option of a later one.
+func testOSCOREQBlock2ObserveIgnoresUnprotectedError(t *testing.T, withObserve, during bool) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	listener, err := coapNet.NewListenUDP("udp", "127.0.0.1:0")
+	require.NoError(t, err)
+	clientContext, serverContext := newUDPOSCOREContextPair(t, "client", "server")
+	serverProcessor, err := oscore.NewProcessor(oscore.ProcessorConfig{Contexts: []*oscore.Context{serverContext}})
+	require.NoError(t, err)
+	initialBody := bytes.Repeat([]byte("initial-"), 40)
+	notify := make(chan func([]byte) error, 1)
+	server := udp.NewServer(
+		options.WithOSCORE(serverProcessor),
+		options.WithQBlockwise(options.QBlockwiseAuto),
+		options.WithBlockwise(true, blockwise.SZX128, time.Second),
+		options.WithHandlerFunc(func(w *responsewriter.ResponseWriter[*client.Conn], req *pool.Message) {
+			observe, observeErr := req.Observe()
+			if observeErr != nil {
+				return
+			}
+			if observe == 1 {
+				if responseErr := w.SetResponse(codes.Content, message.AppOctets, nil); responseErr != nil {
+					t.Errorf("set Observe cancellation response: %v", responseErr)
+				}
+				return
+			}
+			if responseErr := w.SetResponse(codes.Content, message.AppOctets, bytes.NewReader(initialBody)); responseErr != nil {
+				t.Errorf("set initial response: %v", responseErr)
+				return
+			}
+			w.Message().SetObserve(0)
+			conn, token := w.Conn(), bytes.Clone(req.Token())
+			notify <- func(body []byte) error {
+				response := conn.AcquireMessage(conn.Context())
+				defer conn.ReleaseMessage(response)
+				response.SetCode(codes.Content)
+				response.SetToken(token)
+				response.SetType(message.NonConfirmable)
+				response.SetObserve(1)
+				response.SetContentFormat(message.AppOctets)
+				response.SetBody(bytes.NewReader(body))
+				return conn.WriteMessage(response)
+			}
+		}),
+	)
+	serverDone := make(chan error, 1)
+	go func() { serverDone <- server.Serve(listener) }()
+	defer func() {
+		server.Stop()
+		require.NoError(t, listener.Close())
+		select {
+		case serverErr := <-serverDone:
+			require.NoError(t, serverErr)
+		case <-time.After(5 * time.Second):
+			require.Fail(t, "OSCORE Q-Block2 Observe server did not stop")
+		}
+	}()
+
+	relayAddr, relay := newQDropRelay(t, listener.LocalAddr().String(), message.QBlock2, -1)
+	processor, err := oscore.NewProcessor(oscore.ProcessorConfig{Contexts: []*oscore.Context{clientContext}})
+	require.NoError(t, err)
+	cc, err := udp.Dial(relayAddr,
+		options.WithOSCORE(processor),
+		options.WithQBlockwise(options.QBlockwiseOnly),
+		options.WithBlockwise(true, blockwise.SZX128, time.Second))
+	require.NoError(t, err)
+	defer func() { require.NoError(t, cc.Close()) }()
+
+	type notification struct {
+		code codes.Code
+		body []byte
+		seq  uint64
+	}
+	received := make(chan notification, 4)
+	req, err := cc.NewObserveRequest(ctx, "/oscore-qblock-observe")
+	require.NoError(t, err)
+	token := bytes.Clone(req.Token())
+	obs, err := cc.DoObserve(req, func(response *pool.Message) {
+		body, readErr := response.ReadBody()
+		if readErr != nil {
+			t.Errorf("read Observe body: %v", readErr)
+			return
+		}
+		sequence, _ := observation.AuthenticatedSequenceNumber(response.Context())
+		received <- notification{code: response.Code(), body: body, seq: sequence}
+	})
+	cc.ReleaseMessage(req)
+	require.NoError(t, err)
+	defer func() {
+		cancelCtx, cancelObservation := context.WithTimeout(context.Background(), time.Second)
+		defer cancelObservation()
+		require.NoError(t, obs.Cancel(cancelCtx))
+	}()
+	waitFor := func(want []byte) notification {
+		t.Helper()
+		select {
+		case got := <-received:
+			require.Equal(t, codes.Content, got.code, "only authenticated notifications are delivered")
+			require.Equal(t, want, got.body)
+			return got
+		case <-ctx.Done():
+			t.Fatalf("timed out waiting for Q-Block2 Observe body: %v", ctx.Err())
+			return notification{}
+		}
+	}
+	first := waitFor(initialBody)
+
+	// An unprotected 4.01 sent to the client on the token of the observation.
+	spoofed := pool.NewMessage(context.Background())
+	spoofed.SetCode(codes.Unauthorized)
+	spoofed.SetType(message.NonConfirmable)
+	spoofed.SetMessageID(0x7abc)
+	spoofed.SetToken(token)
+	if withObserve {
+		// Newer than any Observe value of the server for the next 128 s.
+		spoofed.SetObserve(1<<23 - 1)
+	}
+	if during {
+		option, encodeErr := blockwise.EncodeQBlockOption(blockwise.SZX128, 1, true)
+		require.NoError(t, encodeErr)
+		spoofed.SetOptionUint32(message.QBlock2, option)
+	}
+	datagram, err := spoofed.MarshalWithEncoder(coder.DefaultCoder)
+	require.NoError(t, err)
+	relay.mu.Lock()
+	peer := relay.peer
+	if during {
+		relay.injectOSCOREObserve = datagram
+	}
+	relay.mu.Unlock()
+	require.NotNil(t, peer)
+	if !during {
+		_, err = relay.local.WriteToUDP(datagram, peer)
+		require.NoError(t, err)
+	}
+
+	relay.mu.Lock()
+	requests := relay.requests
+	relay.mu.Unlock()
+	body := bytes.Repeat([]byte("next-notification-"), 30)
+	write := <-notify
+	require.NoError(t, write(body))
+	next := waitFor(body)
+	if during {
+		relay.mu.Lock()
+		injected := relay.injectOSCOREObserve == nil
+		relay.mu.Unlock()
+		require.True(t, injected, "the relay must inject the error during the notification")
+	}
+	relay.mu.Lock()
+	requestsAfter := relay.requests
+	relay.mu.Unlock()
+	require.Equal(t, requests, requestsAfter,
+		"the notification must be received without recovering a payload the error disturbed")
+	// Each payload of a Q-Block2 body takes a Partial IV of its own.
+	require.Greater(t, next.seq, first.seq, "the next protected notification is delivered")
+	require.False(t, obs.Canceled(), "an unprotected error must not end the observation")
+	select {
+	case got := <-received:
+		require.Failf(t, "unexpected delivery", "code=%v", got.code)
+	default:
+	}
+}
+
 func newUDPOSCOREProcessor(t *testing.T, senderID, recipientID string, allowPlaintext bool) *oscore.Processor {
 	t.Helper()
 	securityContext, err := oscore.NewContext(oscore.ContextConfig{
@@ -1826,4 +2025,241 @@ func newUDPOSCOREContextPair(t *testing.T, clientID, serverID string) (*oscore.C
 	})
 	require.NoError(t, err)
 	return clientContext, serverContext
+}
+
+// TestOSCOREUDPClassicBlock2RequiresETag reads a 2.05 response and Observe
+// notifications sent in Block2 blocks inside OSCORE, with the ETag required:
+// every block keeps the protection and identity of block 0, and the server
+// tags every block.
+func TestOSCOREUDPClassicBlock2RequiresETag(t *testing.T) {
+	listener, err := coapNet.NewListenUDP("udp", "127.0.0.1:0")
+	require.NoError(t, err)
+	body := func(name string) []byte { return bytes.Repeat([]byte(name+"-block-"), 200) }
+	notificationSent := make(chan error, 1)
+	sendNotification := make(chan struct{})
+	// The observed resource answers every GET with its current
+	// representation, as the client may ask for the blocks of a notification
+	// without Observe (RFC 7959 section 2.6).
+	var current atomic.Pointer[[]byte]
+	initial := body("initial")
+	current.Store(&initial)
+	server := udp.NewServer(
+		options.WithOSCORE(newUDPOSCOREProcessor(t, "server", "client", false)),
+		options.WithBlockwise(true, blockwise.SZX256, 5*time.Second),
+		options.WithBlockwiseRequireBlock2ETag(true),
+		options.WithHandlerFunc(func(w *responsewriter.ResponseWriter[*client.Conn], req *pool.Message) {
+			path, pathErr := req.Path()
+			if pathErr != nil || path != "/oscore-block2-observe" {
+				if responseErr := w.SetResponse(codes.Content, message.AppOctets, bytes.NewReader(body("get"))); responseErr != nil {
+					t.Errorf("set response: %v", responseErr)
+				}
+				return
+			}
+			observe, observeErr := req.Observe()
+			if observeErr != nil || observe != 0 {
+				if responseErr := w.SetResponse(codes.Content, message.AppOctets, bytes.NewReader(*current.Load())); responseErr != nil {
+					t.Errorf("set response: %v", responseErr)
+				}
+				return
+			}
+			if responseErr := w.SetResponse(codes.Content, message.AppOctets, bytes.NewReader(*current.Load())); responseErr != nil {
+				t.Errorf("set initial response: %v", responseErr)
+				return
+			}
+			w.Message().SetObserve(0)
+			cc, token := w.Conn(), append(message.Token(nil), req.Token()...)
+			go func() {
+				<-sendNotification
+				next := body("notification")
+				current.Store(&next)
+				notification := cc.AcquireMessage(cc.Context())
+				defer cc.ReleaseMessage(notification)
+				notification.SetCode(codes.Content)
+				notification.SetToken(token)
+				notification.SetObserve(1)
+				notification.SetContentFormat(message.AppOctets)
+				notification.SetBody(bytes.NewReader(next))
+				notificationSent <- cc.WriteMessage(notification)
+			}()
+		}),
+	)
+	serverDone := make(chan error, 1)
+	go func() { serverDone <- server.Serve(listener) }()
+	defer func() {
+		server.Stop()
+		select {
+		case serverErr := <-serverDone:
+			require.NoError(t, serverErr)
+		case <-time.After(5 * time.Second):
+			require.Fail(t, "UDP blockwise server did not stop")
+		}
+	}()
+
+	cc, err := udp.Dial(listener.LocalAddr().String(),
+		options.WithOSCORE(newUDPOSCOREProcessor(t, "client", "server", false)),
+		options.WithBlockwise(true, blockwise.SZX256, 5*time.Second),
+		options.WithBlockwiseRequireBlock2ETag(true),
+	)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, cc.Close()) }()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	response, err := cc.Get(ctx, "/oscore-block2")
+	require.NoError(t, err)
+	got, err := response.ReadBody()
+	cc.ReleaseMessage(response)
+	require.NoError(t, err)
+	require.Equal(t, body("get"), got)
+
+	received := make(chan []byte, 4)
+	observation, err := cc.Observe(ctx, "/oscore-block2-observe", func(notification *pool.Message) {
+		b, readErr := notification.ReadBody()
+		if readErr != nil {
+			t.Errorf("read notification: %v", readErr)
+			return
+		}
+		received <- b
+	})
+	require.NoError(t, err)
+	for i, want := range [][]byte{body("initial"), body("notification")} {
+		select {
+		case b := <-received:
+			require.Equal(t, want, b)
+		case <-ctx.Done():
+			t.Fatalf("notification %d not received: %v", i, ctx.Err())
+		}
+		if i == 0 {
+			close(sendNotification)
+		}
+	}
+	require.NoError(t, <-notificationSent)
+	require.NoError(t, observation.Cancel(ctx))
+}
+
+// A peer sees the token of a protected request in the clear, so an unprotected
+// response carrying a different token must not answer that request (RFC 7252
+// section 5.3.2), even when both tokens share the deprecated Token.Hash.
+func TestOSCOREUDPUnprotectedResponseWithCollidingTokenIsRejected(t *testing.T) {
+	peer, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1")})
+	require.NoError(t, err)
+	defer func() { require.NoError(t, peer.Close()) }()
+
+	requestToken := message.Token{0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07}
+	forgedToken := message.Token{0x42, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0xf7}
+	require.Equal(t, testutil.TokenHash(requestToken), testutil.TokenHash(forgedToken), "the tokens must share a hash")
+
+	// The client may handle received messages in more than one goroutine, so
+	// sending the forged response first does not make it reach token matching
+	// first. The diagnostics report when the forged response was matched to a
+	// request handler or, having matched none, passed on as unmatched; the
+	// peer sends the positive control only then.
+	// Which of the two the diagnostics reported is recorded as well: the
+	// forged response must have matched no request handler, whatever order
+	// the two responses reach the request in.
+	forgedDispatched := make(chan struct{})
+	var forgedDispatchedOnce sync.Once
+	var forgedMatched atomic.Bool
+	forgedTokenField := fmt.Sprintf("token=%x", forgedToken)
+	debug := func(format string, args ...any) {
+		line := fmt.Sprintf(format, args...)
+		if !strings.Contains(line, forgedTokenField) {
+			return
+		}
+		matched := strings.Contains(line, "response matched token handler")
+		if matched || strings.Contains(line, "response observation dispatch") {
+			if matched {
+				forgedMatched.Store(true)
+			}
+			forgedDispatchedOnce.Do(func() { close(forgedDispatched) })
+		}
+	}
+
+	cc, err := udp.Dial(peer.LocalAddr().String(),
+		options.WithOSCORE(newUDPOSCOREProcessor(t, "client", "server", false)),
+		options.WithDebug(debug))
+	require.NoError(t, err)
+	defer func() { require.NoError(t, cc.Close()) }()
+
+	peerDone := make(chan error, 1)
+	require.NoError(t, peer.SetReadDeadline(time.Now().Add(5*time.Second)))
+	go func() {
+		peerDone <- func() error {
+			buffer := make([]byte, 1500)
+			read, addr, readErr := peer.ReadFromUDP(buffer)
+			if readErr != nil {
+				return readErr
+			}
+			protected := message.Message{Options: make(message.Options, 0, 16)}
+			if _, decodeErr := coder.DefaultCoder.Decode(buffer[:read], &protected); decodeErr != nil {
+				return decodeErr
+			}
+			if !protected.Options.HasOption(message.OSCORE) {
+				return errors.New("request was not protected")
+			}
+			if !bytes.Equal(protected.Token, requestToken) {
+				return fmt.Errorf("request carried token %v", protected.Token)
+			}
+			send := func(response message.Message) error {
+				size, sizeErr := coder.DefaultCoder.Size(response)
+				if sizeErr != nil {
+					return sizeErr
+				}
+				datagram := make([]byte, size)
+				written, encodeErr := coder.DefaultCoder.Encode(response, datagram)
+				if encodeErr != nil {
+					return encodeErr
+				}
+				_, writeErr := peer.WriteToUDP(datagram[:written], addr)
+				return writeErr
+			}
+			if sendErr := send(message.Message{
+				Code:      codes.Content,
+				Type:      message.NonConfirmable,
+				MessageID: 1,
+				Token:     forgedToken,
+				Payload:   []byte("forged"),
+			}); sendErr != nil {
+				return sendErr
+			}
+			select {
+			case <-forgedDispatched:
+			case <-time.After(5 * time.Second):
+				return errors.New("the forged response did not reach token matching")
+			}
+			// Positive control: an unprotected OSCORE processing error with
+			// the request token answers the request (RFC 8613 section 8.3),
+			// so the forged response above, which reached token matching
+			// first, was skipped by it and not dropped for another reason.
+			return send(message.Message{
+				Code:      codes.Unauthorized,
+				Type:      message.NonConfirmable,
+				MessageID: 2,
+				Token:     requestToken,
+				Payload:   []byte("unprotected error"),
+			})
+		}()
+	}()
+
+	// A safety net only: the peer answers the request right away.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	req, err := cc.NewGetRequest(ctx, "/secret")
+	require.NoError(t, err)
+	defer cc.ReleaseMessage(req)
+	req.SetToken(requestToken)
+	req.SetType(message.NonConfirmable)
+
+	response, err := cc.Do(req)
+	require.NoError(t, <-peerDone)
+	require.NoError(t, err)
+	defer cc.ReleaseMessage(response)
+	body, err := response.ReadBody()
+	require.NoError(t, err)
+	require.False(t, forgedMatched.Load(), "unprotected response with another token was matched to a protected request")
+	require.NotEqual(t, []byte("forged"), body, "unprotected response with another token answered a protected request")
+	require.Equal(t, codes.Unauthorized, response.Code())
+	require.Equal(t, requestToken, response.Token())
+	require.Equal(t, []byte("unprotected error"), body)
+	require.True(t, oscore.IsUnprotectedProcessingError(response.Context()))
 }

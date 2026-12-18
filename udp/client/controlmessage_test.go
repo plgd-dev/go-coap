@@ -2,7 +2,9 @@ package client
 
 import (
 	"context"
+	"fmt"
 	"net"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -12,6 +14,7 @@ import (
 	"github.com/plgd-dev/go-coap/v3/message/pool"
 	coapNet "github.com/plgd-dev/go-coap/v3/net"
 	"github.com/plgd-dev/go-coap/v3/net/responsewriter"
+	"github.com/plgd-dev/go-coap/v3/pkg/sync/atomic"
 	"github.com/plgd-dev/go-coap/v3/udp/coder"
 	"github.com/stretchr/testify/require"
 )
@@ -24,8 +27,8 @@ func TestSetControlInformationNil(t *testing.T) {
 
 	cc.setControlInformation(nil)
 
-	require.Equal(t, int64(0), cc.interfaceIndex.Load())
-	require.Nil(t, cc.localAddr.Load())
+	require.Equal(t, int64(7), cc.interfaceIndex.Load(), "a datagram without control information keeps the pinned interface")
+	require.True(t, cc.localAddr.Load().Equal(addr), "a datagram without control information keeps the source")
 }
 
 func TestSetControlInformationUnicastCopiesAddress(t *testing.T) {
@@ -35,7 +38,7 @@ func TestSetControlInformationUnicastCopiesAddress(t *testing.T) {
 
 	cc.setControlInformation(cm)
 
-	require.Equal(t, int64(9), cc.interfaceIndex.Load())
+	require.Zero(t, cc.interfaceIndex.Load())
 	stored := cc.localAddr.Load()
 	require.NotNil(t, stored)
 	expected := append(net.IP(nil), dst...)
@@ -45,15 +48,275 @@ func TestSetControlInformationUnicastCopiesAddress(t *testing.T) {
 	require.True(t, stored.Equal(expected))
 }
 
-func TestSetControlInformationMulticastClearsAddress(t *testing.T) {
-	var cc Conn
+func TestSetControlInformationMulticastKeepsAddress(t *testing.T) {
+	cc, session := newTestConnWithSession(t)
+	// The zone of an IPv6 link-local peer is the interface its datagrams arrive on.
+	session.raddr = &net.UDPAddr{IP: net.ParseIP("fe80::50"), Port: 5683, Zone: "11"}
 	addr := net.ParseIP("192.0.2.1").To4()
 	cc.localAddr.Store(&addr)
 
 	cc.setControlInformation(&coapNet.ControlMessage{Dst: net.ParseIP("ff02::1"), IfIndex: 11})
 
 	require.Equal(t, int64(11), cc.interfaceIndex.Load())
+	require.True(t, cc.localAddr.Load().Equal(addr), "a group destination identifies no source and keeps the conn's")
+}
+
+func TestSetControlInformationBroadcastKeepsAddress(t *testing.T) {
+	var cc Conn
+	addr := net.ParseIP("192.0.2.1").To4()
+	cc.localAddr.Store(&addr)
+
+	// The server marks a broadcast destination as a group one.
+	cm := &coapNet.ControlMessage{Dst: net.IPv4(192, 0, 2, 255).To4(), IfIndex: 7, Group: true}
+	cc.setControlInformation(cm)
+
+	// The response is unicast to the peer (RFC 7252, Section 8.2), so routing picks its interface.
+	require.Zero(t, cc.interfaceIndex.Load())
+	require.True(t, cc.localAddr.Load().Equal(addr))
+	require.Nil(t, cc.responseControlMessage(cm).Src, "a reply never comes from a broadcast address")
+	require.Zero(t, cc.responseControlMessage(cm).IfIndex)
+
+	linkLocal, linkLocalSession := newTestConnWithSession(t)
+	linkLocalSession.raddr = &net.UDPAddr{IP: net.IPv4(169, 254, 0, 5).To4(), Port: 5683}
+	require.Equal(t, 7, linkLocal.responseControlMessage(cm).IfIndex)
+}
+
+// TestSetControlInformationIPv4LinkLocalPeerKeepsFirstInterface checks that a datagram carrying the
+// source address of an IPv4 link-local peer but arriving on another interface does not move the
+// peer's traffic: unlike an IPv6 one, an IPv4 link-local address has no zone that would give it a
+// connection of its own on each link.
+func TestSetControlInformationIPv4LinkLocalPeerKeepsFirstInterface(t *testing.T) {
+	cc, session := newTestConnWithSession(t)
+	session.raddr = &net.UDPAddr{IP: net.IPv4(169, 254, 10, 20).To4(), Port: 5683}
+	dst := net.IPv4(169, 254, 1, 1).To4()
+
+	cc.setControlInformation(&coapNet.ControlMessage{Dst: dst, IfIndex: 2})
+	require.Equal(t, int64(2), cc.interfaceIndex.Load())
+
+	forged := &coapNet.ControlMessage{Dst: dst, IfIndex: 3}
+	cc.setControlInformation(forged)
+	require.Equal(t, int64(2), cc.interfaceIndex.Load(), "a datagram from another interface must not move the peer")
+	require.Equal(t, 2, cc.responseControlMessage(forged).IfIndex, "a direct reply leaves through the pinned interface")
+
+	req := cc.AcquireMessage(context.Background())
+	req.SetType(message.NonConfirmable)
+	req.SetCode(codes.Content)
+	token, err := message.GetToken()
+	require.NoError(t, err)
+	req.SetToken(token)
+	req.SetMessageID(7)
+	require.NoError(t, cc.WriteMessage(req))
+
+	written := session.lastWritten()
+	require.NotNil(t, written)
+	require.Equal(t, 2, written.ControlMessage().GetIfIndex())
+}
+
+func TestSetControlInformationMulticastDoesNotPinGlobalPeerInterface(t *testing.T) {
+	cc, session := newTestConnWithSession(t)
+
+	publicIP := net.ParseIP("203.0.113.10").To4()
+	cc.setControlInformation(&coapNet.ControlMessage{Dst: publicIP, IfIndex: 2})
+	// A multicast datagram from the same peer address arriving on another interface
+	// must not redirect later traffic for the peer to that interface.
+	cc.setControlInformation(&coapNet.ControlMessage{Dst: net.ParseIP("224.0.1.187").To4(), IfIndex: 3})
+	require.Zero(t, cc.interfaceIndex.Load())
+
+	req := cc.AcquireMessage(context.Background())
+	req.SetType(message.NonConfirmable)
+	req.SetCode(codes.Content)
+	token, err := message.GetToken()
+	require.NoError(t, err)
+	req.SetToken(token)
+	req.SetMessageID(7)
+	require.NoError(t, cc.WriteMessage(req))
+
+	written := session.lastWritten()
+	require.NotNil(t, written)
+	require.Zero(t, written.ControlMessage().GetIfIndex())
+}
+
+func TestSetControlInformationLinkLocalPeerKeepsInterfaceIndexForUnicast(t *testing.T) {
+	tests := []struct {
+		name  string
+		raddr *net.UDPAddr
+		dst   net.IP
+	}{
+		{
+			name:  "ipv4",
+			raddr: &net.UDPAddr{IP: net.ParseIP("169.254.10.20").To4(), Port: 5683},
+			dst:   net.ParseIP("203.0.113.10").To4(),
+		},
+		{
+			name:  "ipv6",
+			raddr: &net.UDPAddr{IP: net.ParseIP("fe80::50"), Port: 5683, Zone: "6"},
+			dst:   net.ParseIP("2001:db8::1"),
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cc, session := newTestConnWithSession(t)
+			session.raddr = tt.raddr
+
+			cc.setControlInformation(&coapNet.ControlMessage{Dst: tt.dst, IfIndex: 6})
+			require.Equal(t, int64(6), cc.interfaceIndex.Load())
+
+			req := cc.AcquireMessage(context.Background())
+			req.SetType(message.NonConfirmable)
+			req.SetCode(codes.Content)
+			token, err := message.GetToken()
+			require.NoError(t, err)
+			req.SetToken(token)
+			req.SetMessageID(7)
+			require.NoError(t, cc.WriteMessage(req))
+
+			written := session.lastWritten()
+			require.NotNil(t, written)
+			cm := written.ControlMessage()
+			require.NotNil(t, cm)
+			require.Equal(t, 6, cm.IfIndex)
+			require.True(t, cm.Src.Equal(tt.dst), "Src=%v want %v", cm.Src, tt.dst)
+		})
+	}
+}
+
+// TestLinkLocalDestinationPinsConn checks a conn whose requests a routable peer sends to a link-local
+// address of the server, which the server keys by that address and interface: the direct reply and
+// the later messages, such as notifications of an observation registered there, leave through that
+// interface from that address (RFC 7641, Section 3.2), and never off the link (RFC 3927, Section 2.6.2).
+func TestLinkLocalDestinationPinsConn(t *testing.T) {
+	cc, session := newTestConnWithSession(t)
+	linkLocal := net.ParseIP("169.254.1.1").To4()
+
+	req := cc.AcquireMessage(context.Background())
+	req.SetType(message.Confirmable)
+	req.SetCode(codes.GET)
+	token, err := message.GetToken()
+	require.NoError(t, err)
+	req.SetToken(token)
+	req.SetMessageID(42)
+	req.SetControlMessage(&coapNet.ControlMessage{Dst: linkLocal, IfIndex: 3})
+	done := make(chan struct{})
+	cc.ProcessReceivedMessageWithHandler(req, func(w *responsewriter.ResponseWriter[*Conn], _ *pool.Message) {
+		require.NoError(t, w.SetResponse(codes.Content, message.TextPlain, nil))
+		close(done)
+	})
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("handler was not invoked")
+	}
+	require.Eventually(t, func() bool { return session.writtenCount() >= 1 }, time.Second, 5*time.Millisecond)
+	reply := session.lastWritten().ControlMessage()
+	require.NotNil(t, reply)
+	require.Equal(t, 3, reply.IfIndex, "the direct reply leaves the link the request came from")
+	require.True(t, reply.Src.Equal(linkLocal))
+	require.Equal(t, int64(3), cc.interfaceIndex.Load())
+
+	notification := cc.AcquireMessage(context.Background())
+	notification.SetType(message.NonConfirmable)
+	notification.SetCode(codes.Content)
+	notification.SetToken(token)
+	notification.SetMessageID(7)
+	require.NoError(t, cc.WriteMessage(notification))
+	written := session.lastWritten()
+	require.NotNil(t, written)
+	cm := written.ControlMessage()
+	require.NotNil(t, cm)
+	require.Equal(t, 3, cm.IfIndex, "a notification stays on the link of its registration")
+	require.True(t, cm.Src.Equal(linkLocal), "a notification comes from the destination of its registration")
+}
+
+// TestSetControlInformationTakesSourceOnlyFromPinnedInterface checks that a pinned conn never pairs its
+// interface with a source taken from a datagram that arrived on another interface.
+func TestSetControlInformationTakesSourceOnlyFromPinnedInterface(t *testing.T) {
+	cc, session := newTestConnWithSession(t)
+	session.raddr = &net.UDPAddr{IP: net.IPv4(169, 254, 10, 20).To4(), Port: 5683}
+
+	// A group datagram pins the conn but names no source.
+	cc.setControlInformation(&coapNet.ControlMessage{Dst: net.IPv4(224, 0, 1, 187).To4(), IfIndex: 2})
+	require.Equal(t, int64(2), cc.interfaceIndex.Load())
 	require.Nil(t, cc.localAddr.Load())
+
+	cc.setControlInformation(&coapNet.ControlMessage{Dst: net.IPv4(192, 0, 2, 3).To4(), IfIndex: 3})
+	require.Nil(t, cc.localAddr.Load(), "a destination of another interface is not the conn's source")
+
+	onLink := net.IPv4(169, 254, 1, 1).To4()
+	cc.setControlInformation(&coapNet.ControlMessage{Dst: onLink, IfIndex: 2})
+	require.True(t, cc.localAddr.Load().Equal(onLink))
+	require.Equal(t, int64(2), cc.interfaceIndex.Load())
+}
+
+// TestSetControlInformationKeepsFirstSource checks the source of the later messages of a conn that gets
+// requests sent to two local addresses: the destination of the first one. The server gives a request
+// sent to another local address a conn of its own, so this conn answers only requests sent to the first.
+func TestSetControlInformationKeepsFirstSource(t *testing.T) {
+	cc, session := newTestConnWithSession(t)
+	first := net.IPv4(203, 0, 113, 10).To4()
+	cc.setControlInformation(&coapNet.ControlMessage{Dst: first, IfIndex: 2})
+	cc.setControlInformation(&coapNet.ControlMessage{Dst: net.IPv4(203, 0, 113, 11).To4(), IfIndex: 2})
+
+	notification := cc.AcquireMessage(context.Background())
+	notification.SetType(message.NonConfirmable)
+	notification.SetCode(codes.Content)
+	notification.SetMessageID(7)
+	require.NoError(t, cc.WriteMessage(notification))
+	cm := session.lastWritten().ControlMessage()
+	require.NotNil(t, cm)
+	require.True(t, cm.Src.Equal(first), "Src=%v want %v", cm.Src, first)
+	require.Zero(t, cm.IfIndex)
+}
+
+func TestWriteEmptyAcknowledgementRepliesThroughRequestInterface(t *testing.T) {
+	cc, session := newTestConnWithSession(t)
+	linkLocal := net.IPv4(169, 254, 1, 1).To4()
+
+	// A routable peer: the ACK leaves the link of a request sent to a link-local address.
+	require.NoError(t, cc.writeEmptyAcknowledgement(41, false, &coapNet.ControlMessage{Dst: linkLocal, IfIndex: 3}))
+	ack := session.lastWritten().ControlMessage()
+	require.NotNil(t, ack)
+	require.Equal(t, 3, ack.IfIndex)
+	require.True(t, ack.Src.Equal(linkLocal))
+	require.Zero(t, cc.interfaceIndex.Load())
+
+	// A pinned link-local peer: the ACK to a datagram from another interface leaves through the pin.
+	session.raddr = &net.UDPAddr{IP: net.IPv4(169, 254, 10, 20).To4(), Port: 5683}
+	cc.setControlInformation(&coapNet.ControlMessage{Dst: linkLocal, IfIndex: 2})
+	require.NoError(t, cc.writeEmptyAcknowledgement(42, false, &coapNet.ControlMessage{Dst: linkLocal, IfIndex: 3}))
+	require.Equal(t, 2, session.lastWritten().ControlMessage().GetIfIndex())
+}
+
+func TestMalformedFirstDatagramPinsLinkLocalPeer(t *testing.T) {
+	cc, session := newTestConnWithSession(t)
+	session.raddr = &net.UDPAddr{IP: net.IPv4(169, 254, 10, 20).To4(), Port: 5683}
+	linkLocal := net.IPv4(169, 254, 1, 1).To4()
+
+	err := cc.ProcessNonBlocking(&coapNet.ControlMessage{Dst: linkLocal, IfIndex: 2}, []byte{0x40})
+	var malformed *MalformedMessageError
+	require.ErrorAs(t, err, &malformed)
+	require.Equal(t, int64(2), cc.interfaceIndex.Load())
+	require.Equal(t, 2, cc.ReplyInterface(&coapNet.ControlMessage{Dst: linkLocal, IfIndex: 3}))
+}
+
+func TestSetControlInformationUnknownDestinationDoesNotPinGlobalPeer(t *testing.T) {
+	cc, _ := newTestConnWithSession(t)
+	cm := &coapNet.ControlMessage{IfIndex: 9}
+
+	cc.setControlInformation(cm)
+
+	require.Zero(t, cc.interfaceIndex.Load())
+	require.Zero(t, cc.ReplyInterface(cm))
+}
+
+func TestSetControlInformationLinkLocalBroadcastDoesNotPinGlobalPeer(t *testing.T) {
+	cc, _ := newTestConnWithSession(t)
+	cm := &coapNet.ControlMessage{Dst: net.IPv4(169, 254, 255, 255).To4(), IfIndex: 4}
+
+	cc.setControlInformation(cm)
+
+	require.Zero(t, cc.interfaceIndex.Load())
+	require.Nil(t, cc.localAddr.Load(), "a reply never comes from a broadcast address")
+	require.Zero(t, cc.ReplyInterface(cm))
 }
 
 func TestUpsertControlInformationUsesOriginalDestinationAsSrc(t *testing.T) {
@@ -69,7 +332,7 @@ func TestUpsertControlInformationUsesOriginalDestinationAsSrc(t *testing.T) {
 
 	cm := msg.ControlMessage()
 	require.NotNil(t, cm)
-	require.Equal(t, 3, cm.IfIndex)
+	require.Zero(t, cm.IfIndex)
 	require.True(t, cm.Src.Equal(publicIP))
 }
 
@@ -184,6 +447,10 @@ func (s *recordingSession) lastWritten() *pool.Message {
 	return s.written[len(s.written)-1]
 }
 
+func (s *recordingSession) firstWritten() *pool.Message {
+	return s.writtenAt(0)
+}
+
 func (s *recordingSession) writtenAt(index int) *pool.Message {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -211,6 +478,101 @@ func newTestConnWithSession(t *testing.T) (*Conn, *recordingSession) {
 		_ = session.Close()
 	})
 	return cc, session
+}
+
+func TestSetMessageWritesWithClientConnectionContext(t *testing.T) {
+	cc, session := newTestConnWithSession(t)
+	defer func() { require.NoError(t, cc.Close()) }()
+
+	sourceCtx, cancelSource := context.WithCancel(context.Background())
+	cancelSource()
+	req := cc.AcquireMessage(cc.Context())
+	req.SetType(message.Confirmable)
+	req.SetCode(codes.GET)
+	req.SetToken(message.Token{1})
+	cc.ProcessReceivedMessageWithHandler(req, func(w *responsewriter.ResponseWriter[*Conn], _ *pool.Message) {
+		response := pool.NewMessage(sourceCtx)
+		response.SetCode(codes.Content)
+		response.SetToken(message.Token{1})
+		w.SetMessage(response)
+	})
+
+	require.Eventually(t, func() bool {
+		return session.writtenCount() == 1
+	}, time.Second, 5*time.Millisecond)
+	require.NoError(t, session.firstWritten().Context().Err())
+	require.NoError(t, cc.Context().Err(), "a canceled source context must not close this connection")
+}
+
+func TestBlock2ContinuationKeepsTransferContext(t *testing.T) {
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	for _, test := range []struct {
+		name        string
+		transferCtx context.Context
+		// writeErr is what the transport reports, as a real UDP session does
+		// for a context whose deadline has passed before its timer fired.
+		writeErr    error
+		wantWritten bool
+	}{
+		{name: "live transfer is continued", transferCtx: context.Background(), wantWritten: true},
+		// The application gave up on the transfer; only this exchange ends.
+		{name: "canceled transfer is abandoned", transferCtx: canceled},
+		{name: "expired transfer is abandoned", transferCtx: deadlineOnlyContext{
+			Context: context.Background(), deadline: atomic.NewTime(time.Now().Add(-time.Second)),
+		}, writeErr: fmt.Errorf("cannot write: %w", context.DeadlineExceeded)},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			session := newRecordingSession()
+			cfg := DefaultConfig
+			cfg.Errors = func(error) {}
+			cfg.BlockwiseEnable = false
+			// The continuation is written by a goroutine; it reports through
+			// the debug log when it has abandoned the exchange.
+			abandoned := make(chan struct{}, 1)
+			cfg.Debug = func(format string, _ ...any) {
+				if strings.HasPrefix(format, "udp: Block2 continuation abandoned") {
+					select {
+					case abandoned <- struct{}{}:
+					default:
+					}
+				}
+			}
+			cc := NewConnWithOpts(session, &cfg)
+			t.Cleanup(func() { _ = session.Close() })
+			defer func() { require.NoError(t, cc.Close()) }()
+			session.setWriteError(test.writeErr)
+
+			// A received Block2 response carries the context of the request
+			// that started the transfer.
+			resp := cc.AcquireMessage(test.transferCtx)
+			resp.SetType(message.Acknowledgement)
+			resp.SetCode(codes.Content)
+			resp.SetToken(message.Token{1})
+			cc.ProcessReceivedMessageWithHandler(resp, func(w *responsewriter.ResponseWriter[*Conn], r *pool.Message) {
+				continuation := pool.NewMessage(r.Context())
+				continuation.SetCode(codes.GET)
+				continuation.SetToken(message.Token{2})
+				continuation.SetOptionUint32(message.Block2, 0x16)
+				w.SetMessage(continuation)
+			})
+
+			if test.wantWritten {
+				require.Eventually(t, func() bool {
+					return session.writtenCount() == 1
+				}, time.Second, 5*time.Millisecond)
+				require.Equal(t, codes.GET, session.firstWritten().Code())
+			} else {
+				select {
+				case <-abandoned:
+				case <-time.After(5 * time.Second):
+					require.FailNow(t, "the continuation of an ended transfer was not abandoned")
+				}
+				require.Zero(t, session.writtenCount(), "the continuation of an ended transfer must not be sent")
+			}
+			require.NoError(t, cc.Context().Err(), "the transfer context must not close this connection")
+		})
+	}
 }
 
 func TestProcessReceivedMessageRepliesFromOriginalDestinationIP(t *testing.T) {
@@ -251,15 +613,185 @@ func TestProcessReceivedMessageRepliesFromOriginalDestinationIP(t *testing.T) {
 	cm := written.ControlMessage()
 	require.NotNil(t, cm, "response must carry a control message with Src set")
 	require.True(t, cm.Src.Equal(publicIP), "Src=%v want %v", cm.Src, publicIP)
-	require.Equal(t, 5, cm.IfIndex)
+	require.Zero(t, cm.IfIndex)
+}
+
+func TestSetMessageRepliesFromOriginalDestinationIP(t *testing.T) {
+	// A handler may reply with a message taken from another connection, which
+	// carries that connection's control message. The response must still be
+	// sent from the endpoint the request was sent to (RFC 7252 §5.3.2).
+	cc, session := newTestConnWithSession(t)
+
+	publicIP := net.ParseIP("203.0.113.10").To4()
+	foreignIP := net.ParseIP("198.51.100.7").To4()
+	req := cc.AcquireMessage(context.Background())
+	req.SetType(message.Confirmable)
+	req.SetCode(codes.GET)
+	req.SetToken(message.Token{1})
+	req.SetMessageID(42)
+	req.SetControlMessage(&coapNet.ControlMessage{Dst: publicIP, IfIndex: 5})
+
+	cc.ProcessReceivedMessageWithHandler(req, func(w *responsewriter.ResponseWriter[*Conn], _ *pool.Message) {
+		response := pool.NewMessage(context.Background())
+		response.SetCode(codes.Content)
+		response.SetToken(message.Token{1})
+		response.SetControlMessage(&coapNet.ControlMessage{Src: foreignIP, IfIndex: 9})
+		w.SetMessage(response)
+	})
+
+	require.Eventually(t, func() bool {
+		return session.writtenCount() >= 1
+	}, time.Second, 5*time.Millisecond)
+	cm := session.lastWritten().ControlMessage()
+	require.NotNil(t, cm)
+	require.True(t, cm.Src.Equal(publicIP), "Src=%v want %v", cm.Src, publicIP)
+	// The peer is routable, so routing picks the interface.
+	require.Zero(t, cm.IfIndex)
+}
+
+func TestResponseKeepsHandlerControlMessage(t *testing.T) {
+	// A handler may choose the control message of its own response, for
+	// example the interface of the reply to a multicast request.
+	cc, session := newTestConnWithSession(t)
+
+	publicIP := net.ParseIP("203.0.113.10").To4()
+	chosenIP := net.ParseIP("192.0.2.33").To4()
+	req := cc.AcquireMessage(context.Background())
+	req.SetType(message.Confirmable)
+	req.SetCode(codes.GET)
+	req.SetToken(message.Token{1})
+	req.SetMessageID(42)
+	req.SetControlMessage(&coapNet.ControlMessage{Dst: publicIP, IfIndex: 5})
+
+	cc.ProcessReceivedMessageWithHandler(req, func(w *responsewriter.ResponseWriter[*Conn], _ *pool.Message) {
+		require.NoError(t, w.SetResponse(codes.Content, message.TextPlain, nil))
+		w.Message().SetControlMessage(&coapNet.ControlMessage{Src: chosenIP, IfIndex: 7})
+	})
+
+	require.Eventually(t, func() bool {
+		return session.writtenCount() >= 1
+	}, time.Second, 5*time.Millisecond)
+	cm := session.lastWritten().ControlMessage()
+	require.NotNil(t, cm)
+	require.True(t, cm.Src.Equal(chosenIP), "Src=%v want %v", cm.Src, chosenIP)
+	require.Equal(t, 7, cm.IfIndex)
+}
+
+func TestReplyUsesControlMessageOfItsRequest(t *testing.T) {
+	// Handlers of one connection may run concurrently, so the control
+	// information stored on the connection may come from another request by
+	// the time a reply is written. The reply uses that of its own request.
+	publicIP := net.ParseIP("203.0.113.10").To4()
+	otherIP := net.ParseIP("203.0.113.99").To4()
+	for _, test := range []struct {
+		name  string
+		reply func(*responsewriter.ResponseWriter[*Conn])
+		want  codes.Code
+	}{
+		{name: "response", want: codes.Content, reply: func(w *responsewriter.ResponseWriter[*Conn]) {
+			require.NoError(t, w.SetResponse(codes.Content, message.TextPlain, nil))
+		}},
+		// A request code is no response: only an empty ACK is sent.
+		{name: "empty acknowledgement", want: codes.Empty, reply: func(w *responsewriter.ResponseWriter[*Conn]) {
+			w.Message().SetCode(codes.GET)
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			session := newRecordingSession()
+			cfg := DefaultConfig
+			cfg.Errors = func(error) {}
+			cfg.BlockwiseEnable = false
+			var cc *Conn
+			cfg.Handler = func(w *responsewriter.ResponseWriter[*Conn], _ *pool.Message) {
+				// Another request of this connection is received meanwhile.
+				cc.setControlInformation(&coapNet.ControlMessage{Dst: otherIP, IfIndex: 6})
+				test.reply(w)
+			}
+			cc = NewConnWithOpts(session, &cfg)
+			t.Cleanup(func() { _ = session.Close() })
+
+			req := cc.AcquireMessage(context.Background())
+			req.SetType(message.Confirmable)
+			req.SetCode(codes.GET)
+			req.SetToken(message.Token{1})
+			req.SetMessageID(42)
+			req.SetControlMessage(&coapNet.ControlMessage{Dst: publicIP, IfIndex: 5})
+			cc.ProcessReceivedMessage(req)
+
+			require.Eventually(t, func() bool {
+				return session.writtenCount() >= 1
+			}, time.Second, 5*time.Millisecond)
+			written := session.firstWritten()
+			require.Equal(t, test.want, written.Code())
+			cm := written.ControlMessage()
+			require.NotNil(t, cm)
+			require.True(t, cm.Src.Equal(publicIP), "Src=%v want %v", cm.Src, publicIP)
+			// The peer is routable, so routing picks the interface.
+			require.Zero(t, cm.IfIndex)
+		})
+	}
+}
+
+func TestContinuationUsesControlMessageOfItsResponse(t *testing.T) {
+	// The request for the next block is sent from the endpoint the received
+	// response was sent to, even when another exchange of this connection
+	// changed the stored control information meanwhile, and even when the
+	// handler installed a message carrying another connection's control
+	// message.
+	publicIP := net.ParseIP("203.0.113.10").To4()
+	otherIP := net.ParseIP("203.0.113.99").To4()
+	foreignIP := net.ParseIP("198.51.100.7").To4()
+	for _, test := range []struct {
+		name       string
+		setMessage bool
+	}{
+		{name: "modified in place"},
+		{name: "installed with SetMessage", setMessage: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			cc, session := newTestConnWithSession(t)
+			defer func() { require.NoError(t, cc.Close()) }()
+
+			resp := cc.AcquireMessage(context.Background())
+			resp.SetType(message.Acknowledgement)
+			resp.SetCode(codes.Content)
+			resp.SetToken(message.Token{1})
+			resp.SetControlMessage(&coapNet.ControlMessage{Dst: publicIP, IfIndex: 5})
+			cc.ProcessReceivedMessageWithHandler(resp, func(w *responsewriter.ResponseWriter[*Conn], r *pool.Message) {
+				// Another exchange of this connection is handled meanwhile.
+				cc.setControlInformation(&coapNet.ControlMessage{Dst: otherIP, IfIndex: 6})
+				continuation := w.Message()
+				if test.setMessage {
+					continuation = pool.NewMessage(r.Context())
+					continuation.SetControlMessage(&coapNet.ControlMessage{Src: foreignIP, IfIndex: 9})
+					w.SetMessage(continuation)
+				}
+				continuation.SetCode(codes.GET)
+				continuation.SetToken(message.Token{2})
+				continuation.SetOptionUint32(message.Block2, 0x16)
+			})
+
+			require.Eventually(t, func() bool {
+				return session.writtenCount() >= 1
+			}, time.Second, 5*time.Millisecond)
+			written := session.firstWritten()
+			require.Equal(t, codes.GET, written.Code())
+			cm := written.ControlMessage()
+			require.NotNil(t, cm)
+			require.True(t, cm.Src.Equal(publicIP), "Src=%v want %v", cm.Src, publicIP)
+			// The peer is routable, so routing picks the interface.
+			require.Zero(t, cm.IfIndex)
+		})
+	}
 }
 
 func TestWriteMessageUsesStoredOriginalDestinationIP(t *testing.T) {
 	cc, session := newTestConnWithSession(t)
 
 	publicIP := net.ParseIP("203.0.113.10").To4()
-	// Simulate a previously received request that taught the conn its public local IP.
+	// A later datagram from another interface must not redirect this connection.
 	cc.setControlInformation(&coapNet.ControlMessage{Dst: publicIP, IfIndex: 2})
+	cc.setControlInformation(&coapNet.ControlMessage{Dst: publicIP, IfIndex: 3})
 
 	req := cc.AcquireMessage(context.Background())
 	req.SetType(message.NonConfirmable)
@@ -276,7 +808,7 @@ func TestWriteMessageUsesStoredOriginalDestinationIP(t *testing.T) {
 	cm := written.ControlMessage()
 	require.NotNil(t, cm)
 	require.True(t, cm.Src.Equal(publicIP), "Src=%v want %v", cm.Src, publicIP)
-	require.Equal(t, 2, cm.IfIndex)
+	require.Zero(t, cm.IfIndex)
 }
 
 func TestAsyncPingUsesStoredOriginalDestinationIP(t *testing.T) {
@@ -294,9 +826,17 @@ func TestAsyncPingUsesStoredOriginalDestinationIP(t *testing.T) {
 	cm := written.ControlMessage()
 	require.NotNil(t, cm, "keepalive ping must carry control message with Src set")
 	require.True(t, cm.Src.Equal(publicIP), "Src=%v want %v", cm.Src, publicIP)
-	require.Equal(t, 4, cm.IfIndex)
+	require.Zero(t, cm.IfIndex)
 	require.Equal(t, codes.Empty, written.Code())
 	require.Equal(t, message.Confirmable, written.Type())
+}
+
+// tooManyOptionsDatagram returns a confirmable GET with message ID 0x1111 and
+// one more empty If-Match option than the decoder stores.
+func tooManyOptionsDatagram() []byte {
+	datagram := make([]byte, 5+message.MaxDecodedOptions)
+	copy(datagram, []byte{0x40, 0x01, 0x11, 0x11, byte(message.IfMatch) << 4})
+	return datagram
 }
 
 func TestProcessReturnsMalformedMessageErrorForDecodeFailures(t *testing.T) {
@@ -315,6 +855,7 @@ func TestProcessReturnsMalformedMessageErrorForDecodeFailures(t *testing.T) {
 		{name: "option extended delta truncated", datagram: []byte{0x40, 0x01, 0x11, 0x11, 0xD0}, wantErr: message.ErrOptionTruncated, hasHeader: true},
 		{name: "option unexpected extend marker", datagram: []byte{0x40, 0x01, 0x11, 0x11, 0xF0}, wantErr: message.ErrOptionUnexpectedExtendMarker, hasHeader: true},
 		{name: "option id overflow", datagram: []byte{0x40, 0x01, 0x11, 0x11, 0xE0, 0xFF, 0xFF}, wantErr: message.ErrOptionNotFound, hasHeader: true},
+		{name: "too many options", datagram: tooManyOptionsDatagram(), wantErr: message.ErrTooManyOptions, hasHeader: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -340,4 +881,14 @@ func TestProcessNonDecodeErrorsAreNotMalformedMessageError(t *testing.T) {
 	require.Error(t, err)
 	var malformedErr *MalformedMessageError
 	require.NotErrorAs(t, err, &malformedErr)
+}
+
+func TestIsQMulticastRequestCoversBroadcast(t *testing.T) {
+	req := pool.NewMessage(context.Background())
+	req.SetCode(codes.GET)
+	req.SetOptionUint32(message.QBlock2, 0)
+	require.True(t, isQMulticastRequest(req, &coapNet.ControlMessage{Dst: net.ParseIP("ff02::fd")}))
+	require.True(t, isQMulticastRequest(req, &coapNet.ControlMessage{Dst: net.IPv4(192, 0, 2, 255).To4(), Group: true}))
+	require.False(t, isQMulticastRequest(req, &coapNet.ControlMessage{Dst: net.IPv4(192, 0, 2, 1).To4()}))
+	require.False(t, isQMulticastRequest(req, nil))
 }

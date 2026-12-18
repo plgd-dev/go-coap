@@ -35,28 +35,34 @@ func (c *Coder) Size(m message.Message) (int, error) {
 	return size, err
 }
 
-func getHeader(messageLength int) (uint8, []byte) {
+// getHeader returns the Len nibble and the Extended Length bytes for a message
+// with messageLength bytes of options and payload. Lengths that cannot be
+// represented are rejected instead of encoding a different frame length.
+func getHeader(messageLength int) (uint8, []byte, error) {
+	if messageLength < 0 {
+		return 0, nil, ErrMessageTooLong
+	}
 	if messageLength < MessageLength13Base {
-		return math.CastTo[uint8](messageLength), nil
+		return math.CastTo[uint8](messageLength), nil, nil
 	}
 	if messageLength < MessageLength14Base {
 		extLen := messageLength - MessageLength13Base
 		extLenBytes := []byte{math.CastTo[uint8](extLen)}
-		return 13, extLenBytes
+		return 13, extLenBytes, nil
 	}
 	if messageLength < MessageLength15Base {
 		extLen := messageLength - MessageLength14Base
 		extLenBytes := make([]byte, 2)
 		binary.BigEndian.PutUint16(extLenBytes, math.CastTo[uint16](extLen))
-		return 14, extLenBytes
+		return 14, extLenBytes, nil
 	}
 	if messageLength < messageMaxLen {
 		extLen := messageLength - MessageLength15Base
 		extLenBytes := make([]byte, 4)
 		binary.BigEndian.PutUint32(extLenBytes, math.CastTo[uint32](extLen))
-		return 15, extLenBytes
+		return 15, extLenBytes, nil
 	}
-	return 0, nil
+	return 0, nil, ErrMessageTooLong
 }
 
 func (c *Coder) Encode(m message.Message, buf []byte) (int, error) {
@@ -100,7 +106,10 @@ func (c *Coder) Encode(m message.Message, buf []byte) (int, error) {
 		return -1, err
 	}
 	bufLen := payloadLen + optionsLen
-	lenNib, extLenBytes := getHeader(bufLen)
+	lenNib, extLenBytes, err := getHeader(bufLen)
+	if err != nil {
+		return -1, err
+	}
 
 	var hdr [1 + 4 + message.MaxTokenSize + 1]byte
 	hdrLen := 1 + len(extLenBytes) + len(m.Token) + 1
@@ -151,6 +160,8 @@ func (c *Coder) Encode(m message.Message, buf []byte) (int, error) {
 }
 
 func (c *Coder) DecodeHeader(data []byte, h *MessageHeader) (int, error) {
+	// A reused header must not keep fields, such as the token, of an earlier frame.
+	*h = MessageHeader{}
 	hdrOff := uint32(0)
 	if len(data) == 0 {
 		return -1, message.ErrShortRead
@@ -215,16 +226,32 @@ func (c *Coder) DecodeHeader(data []byte, h *MessageHeader) (int, error) {
 		return -1, message.ErrShortRead
 	}
 	if tkl > 0 {
-		h.Token = data[:tkl]
+		h.Token = data[:tkl:tkl]
 	}
 	hdrOff += uint32(tkl)
 	h.Length = hdrOff
 	return int(h.Length), nil
 }
 
+// resetDecoded clears what an earlier frame left in a reused message, so that
+// neither a frame without options or payload (RFC 8323 section 3.2) nor a
+// decode error leaves stale fields behind.
+func resetDecoded(m *message.Message) {
+	m.Code = codes.Empty
+	m.Token = nil
+	m.Options = m.Options[:0]
+	m.Payload = nil
+}
+
 // DecodeWithHeader decodes options and payload from data containing only the
-// current frame's bytes after the header.
+// current frame's bytes after the header. Every byte of data after the options
+// becomes the payload.
+//
+// It replaces the code, token, options and payload of m, so m may be reused for
+// several frames. The token, option values and payload alias data and the
+// header token rather than copy them.
 func (c *Coder) DecodeWithHeader(data []byte, header MessageHeader, m *message.Message) (int, error) {
+	resetDecoded(m)
 	optionDefs := message.CoapOptionDefs
 	processed := header.Length
 	switch header.Code {
@@ -246,7 +273,7 @@ func (c *Coder) DecodeWithHeader(data []byte, header MessageHeader, m *message.M
 	processed += math.CastTo[uint32](proc)
 
 	if len(data) > 0 {
-		m.Payload = data
+		m.Payload = data[:len(data):len(data)]
 	}
 	processed += math.CastTo[uint32](len(data))
 	m.Code = header.Code
@@ -255,8 +282,13 @@ func (c *Coder) DecodeWithHeader(data []byte, header MessageHeader, m *message.M
 	return int(processed), nil
 }
 
-// Decode decodes the first frame in data and returns the number of consumed bytes.
+// Decode decodes the first frame in data into m and returns the number of
+// consumed bytes. As with DecodeWithHeader, m may be reused, and the token,
+// option values and payload alias data.
 func (c *Coder) Decode(data []byte, m *message.Message) (int, error) {
+	// Clear m before the header too, so that a header error or an incomplete
+	// frame leaves no stale fields either.
+	resetDecoded(m)
 	var header MessageHeader
 	_, err := c.DecodeHeader(data, &header)
 	if err != nil {

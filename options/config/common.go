@@ -8,6 +8,7 @@ import (
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
 	"github.com/plgd-dev/go-coap/v3/net/blockwise"
+	"github.com/plgd-dev/go-coap/v3/net/blockwise/qblock"
 	"github.com/plgd-dev/go-coap/v3/net/client"
 	"github.com/plgd-dev/go-coap/v3/net/oscore"
 	"github.com/plgd-dev/go-coap/v3/net/responsewriter"
@@ -24,17 +25,34 @@ type (
 )
 
 type Common[C responsewriter.Client] struct {
-	LimitClientParallelRequests                   int64
-	LimitClientEndpointParallelRequests           int64
-	Ctx                                           context.Context
-	Errors                                        ErrorFunc
-	Debug                                         DebugFunc
-	PeriodicRunner                                periodic.Func
-	MessagePool                                   *pool.Pool
-	GetToken                                      client.GetTokenFunc
-	MaxMessageSize                                uint32
-	BlockwiseTransferTimeout                      time.Duration
-	BlockwiseReceivingMessagesCacheMaxEntries     int
+	LimitClientParallelRequests               int64
+	LimitClientEndpointParallelRequests       int64
+	Ctx                                       context.Context
+	Errors                                    ErrorFunc
+	Debug                                     DebugFunc
+	PeriodicRunner                            periodic.Func
+	MessagePool                               *pool.Pool
+	GetToken                                  client.GetTokenFunc
+	MaxMessageSize                            uint32
+	BlockwiseTransferTimeout                  time.Duration
+	BlockwiseReceivingMessagesCacheMaxEntries int
+	// BlockwiseSendingMessagesCacheMaxEntries limits the outgoing block-wise
+	// transfers per connection that a peer can make it keep: responses whose
+	// remaining blocks the peer may still request, FETCH notifications and
+	// requests that retrieve the rest of a notification. It bounds their
+	// number, not their size. NewCommon sets
+	// blockwise.DefaultSendingMessagesCacheMaxEntries; zero or negative means
+	// unlimited. See options.WithBlockwiseSendingMessagesCacheMaxEntries.
+	BlockwiseSendingMessagesCacheMaxEntries int
+	// BlockwiseMaxReceiveBodySize limits the total incoming Block1 body size.
+	// A nonpositive value disables the classic Block1 limit; Q-Block1 retains
+	// its own default.
+	BlockwiseMaxReceiveBodySize int64
+	// BlockwiseRequireBlock2ETag makes a 2.05 response received in Block2
+	// blocks carry an ETag in every block but the last. Without it, blocks
+	// that consistently carry no ETag are accepted. See
+	// options.WithBlockwiseRequireBlock2ETag.
+	BlockwiseRequireBlock2ETag                    bool
 	BlockwiseSZX                                  blockwise.SZX
 	BlockwiseEnable                               bool
 	ProcessReceivedMessage                        ProcessReceivedMessageFunc[C]
@@ -45,6 +63,10 @@ type Common[C responsewriter.Client] struct {
 	OSCOREOuterBlockwise                          bool
 	OSCOREOuterBlockwiseMaxReassembledPayloadSize uint32
 }
+
+// DefaultBlockwiseMaxReceiveBodySize is the default maximum incoming Block1
+// body size, the same as the Q-Block default.
+const DefaultBlockwiseMaxReceiveBodySize int64 = qblock.DefaultMaxBodySize
 
 func NewCommon[C responsewriter.Client]() Common[C] {
 	return Common[C]{
@@ -58,6 +80,8 @@ func NewCommon[C responsewriter.Client]() Common[C] {
 		BlockwiseEnable:          true,
 		BlockwiseTransferTimeout: time.Second * 3,
 		BlockwiseReceivingMessagesCacheMaxEntries: blockwise.DefaultReceivingMessagesCacheMaxEntries,
+		BlockwiseMaxReceiveBodySize:               DefaultBlockwiseMaxReceiveBodySize,
+		BlockwiseSendingMessagesCacheMaxEntries:   blockwise.DefaultSendingMessagesCacheMaxEntries,
 		PeriodicRunner: func(f func(now time.Time) bool) {
 			go func() {
 				for f(time.Now()) {

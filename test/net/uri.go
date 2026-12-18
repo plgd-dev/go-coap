@@ -2,8 +2,6 @@
 package net
 
 import (
-	"regexp"
-	"strings"
 	"time"
 
 	pkgRand "github.com/plgd-dev/go-coap/v3/pkg/rand"
@@ -63,15 +61,26 @@ func RandomValidURLString(n, maxSegmentLen int) string {
 		}
 		b[index] = '/'
 	}
+	replaceDotSegments(b)
 	return string(b)
 }
 
-// NormalizeURLPath replace repeated '/' characters with a single '/' character
-// and remove ending '/'.
-func NormalizeURLPath(s string) string {
-	if len(s) == 0 {
-		return s
+// replaceDotSegments rewrites "." and ".." path segments in b. They are resolved
+// by SetPath and rejected by Path (RFC 7252, Section 5.10.1), so they must not
+// be generated.
+func replaceDotSegments(b []byte) {
+	for i := range b {
+		if isDotSegmentStart(b, i) {
+			b[i] = 'a'
+		}
 	}
-	space := regexp.MustCompile("/+")
-	return strings.TrimSuffix(space.ReplaceAllString(s, "/"), "/")
+}
+
+// isDotSegmentStart reports whether a "." or ".." segment starts at b[i].
+func isDotSegmentStart(b []byte, i int) bool {
+	n := len(b)
+	if b[i] != '.' || i > 0 && b[i-1] != '/' {
+		return false
+	}
+	return i+1 == n || b[i+1] == '/' || b[i+1] == '.' && (i+2 == n || b[i+2] == '/')
 }

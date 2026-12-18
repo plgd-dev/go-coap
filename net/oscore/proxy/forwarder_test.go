@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"strings"
 	"testing"
 
 	"github.com/plgd-dev/go-coap/v3/message"
@@ -163,6 +164,28 @@ func TestForwarderRejectsInvalidDiagnosticConfiguration(t *testing.T) {
 }
 
 func TestForwarderRejectsDisallowedTargetBeforeDial(t *testing.T) {
+	err := forwardToDisallowedTarget(t, "coap://blocked.example/resource")
+	if !errors.Is(err, ErrTargetNotAllowed) {
+		t.Fatalf("Forward error = %v", err)
+	}
+}
+
+func TestForwarderErrorEscapesTheTargetHost(t *testing.T) {
+	// url.Parse accepts percent-encoded bytes above 0x7f in the host, such as
+	// a line separator; errors quote it, as they are reported to OnError.
+	err := forwardToDisallowedTarget(t, "coap://a%E2%80%A8b")
+	if !errors.Is(err, ErrTargetNotAllowed) {
+		t.Fatalf("Forward error = %v", err)
+	}
+	if !strings.Contains(err.Error(), `\u2028`) || strings.ContainsRune(err.Error(), '\u2028') {
+		t.Fatalf("Forward error = %q, want the host escaped", err.Error())
+	}
+}
+
+// forwardToDisallowedTarget forwards an OSCORE request to proxyURI, which the
+// forwarder does not allow, and checks that the origin is not dialed.
+func forwardToDisallowedTarget(t *testing.T, proxyURI string) error {
+	t.Helper()
 	secret := []byte("0123456789abcdef")
 	clientContext, err := oscore.NewContext(oscore.ContextConfig{
 		UnsafeVolatileSenderSequence: true,
@@ -178,7 +201,7 @@ func TestForwarderRejectsDisallowedTargetBeforeDial(t *testing.T) {
 		Code: codes.GET,
 		Options: message.Options{{
 			ID:    message.ProxyURI,
-			Value: []byte("coap://blocked.example/resource"),
+			Value: []byte(proxyURI),
 		}},
 	})
 	if err != nil {
@@ -190,11 +213,63 @@ func TestForwarderRejectsDisallowedTargetBeforeDial(t *testing.T) {
 		AllowTarget:  func(context.Context, oscore.ProxyTarget) bool { return false },
 	}
 	_, err = forwarder.Forward(context.Background(), request)
-	if !errors.Is(err, ErrTargetNotAllowed) {
-		t.Fatalf("Forward error = %v", err)
-	}
 	if origin.called {
 		t.Fatal("round trip attempted for a denied target")
+	}
+	return err
+}
+
+func TestForwarderRejectsProxyURIPathResolvedAway(t *testing.T) {
+	for _, proxyURI := range []string{"coap://origin.example/a/..", "coap://origin.example/.", "coap://origin.example/%2E%2E"} {
+		t.Run(proxyURI, func(t *testing.T) {
+			clientContext, err := oscore.NewContext(oscore.ContextConfig{
+				UnsafeVolatileSenderSequence: true,
+				AcceptReplayStateLoss:        true,
+				MasterSecret:                 []byte("0123456789abcdef"),
+				SenderID:                     []byte{0},
+				RecipientID:                  []byte{1},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			request, _, err := clientContext.ProtectRequest(message.Message{
+				Code:    codes.GET,
+				Options: message.Options{{ID: message.ProxyURI, Value: []byte("coap://origin.example")}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			// A correct client sends only the authority; put the path back outside.
+			request.Options, _, err = request.Options.SetString(make([]byte, len(proxyURI)), message.ProxyURI, proxyURI)
+			if err != nil {
+				t.Fatal(err)
+			}
+			origin := &testOrigin{}
+			forwarder := Forwarder{
+				RoundTripper: origin,
+				AllowTarget:  func(context.Context, oscore.ProxyTarget) bool { return true },
+			}
+			_, err = forwarder.Forward(context.Background(), request)
+			if !errors.Is(err, ErrInvalidRequest) || !strings.Contains(err.Error(), "only an authority") {
+				t.Fatalf("Forward error = %v", err)
+			}
+			if origin.called {
+				t.Fatal("round trip attempted for a Proxy-Uri with a path")
+			}
+		})
+	}
+}
+
+func TestParseAuthorityProxyURI(t *testing.T) {
+	for _, proxyURI := range []string{"coap://origin.example", "coap://origin.example/"} {
+		if _, err := parseAuthorityProxyURI(proxyURI); err != nil {
+			t.Fatalf("parseAuthorityProxyURI(%q) = %v", proxyURI, err)
+		}
+	}
+	for _, proxyURI := range []string{"coap://origin.example/a", "coap://origin.example/a/..", "coap://origin.example/%2E", "coap://origin.example?q", "coap://origin.example?", "coap://origin.example/?"} {
+		if _, err := parseAuthorityProxyURI(proxyURI); !errors.Is(err, ErrInvalidRequest) {
+			t.Fatalf("parseAuthorityProxyURI(%q) = %v", proxyURI, err)
+		}
 	}
 }
 

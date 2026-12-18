@@ -88,8 +88,9 @@ Links below are relative to this document.
   wire-option range support. Application delivery still needs body-sized storage;
   this is not a streaming API.
 
-Review regressions additionally cover combined per-engine quotas (32 MiB and
-128 transfer/observation slots, below the process-wide 256 MiB/8,192 limits),
+Review regressions additionally cover combined per-engine quotas (40 MiB,
+including per-block bookkeeping, and 128 transfer/observation slots, below the
+process-wide 256 MiB/8,192 limits),
 atomic reservation rollback and cleanup, empty-body missing lists, rejection of
 NUM at the end of a nonempty body, terminal Observe delivery/cleanup,
 single-payload CON sets without recovery, and Q1 timer overflow guards.
@@ -112,6 +113,38 @@ must still match the exact registration generation. An absent Observe option on
 the registration token in an unblocked response or Q-Block2 NUM=0 terminates
 reception; later payloads can omit Observe even on that token. Omission on a recovery token
 does not itself terminate a notification or turn 4.02 into a terminal response.
+An error response other than 4.02 without Q-Block2 on a recovery token, whatever
+its code (4.00, 4.08, 4.13, 4.29, 5.00, 5.03, a proxy error, ...), only refuses
+that request for further blocks, for example after a newer notification
+replaced the body. A notification of a live observation is then given up
+(Section 4.4 lets the client ignore a partial body): no further requests are
+sent for it, its payloads and recovery tokens are released, its late payloads
+are ignored, and the receiver waits for a newer notification until the partial
+body would have expired; the observation stays registered. A late payload has
+the Observe value of the notification given up (Section 4.5); a payload with a
+newer Observe value starts a new notification even with the same ETag, which a
+server may derive from unchanged content. Under OSCORE, where each payload has
+an Observe value and sequence of its own, the ETag alone tells a late payload
+of the notification given up; only when the notification given up had its
+NUM 0, which is then never requested again, does a NUM 0 with that ETag and a
+newer sequence start a new notification. A newer notification without Q-Block2
+on the registration token replaces a notification being received or given up,
+unless it carries Block2, which makes it one block of a body only and fails the
+transfer as before. Under OSCORE, giving a notification up or replacing it
+retires the replay state of its payloads, as completing it does, so that
+notifications given up or replaced one after another do not fill the replay
+window of the observation;
+once a body ends the observation, a notification with Observe on the
+registration token is ignored. A
+response without Q-Block2 on a token other than the registration token and
+the newest request tokens of the body (a late refusal for a notification
+already replaced or given up, or for a payload of a Q-Block1 request body) is
+ignored. When the body ends the
+observation, or the server did not accept the registration, the refusal is the
+final response on the registration token, which ends the observation locally.
+Any other request, including a deregistration, fails with
+`ErrQBlockIncomplete` instead of reporting the refusal as the response to the
+original request.
 
 Additional [receiver regressions](../../net/blockwise/qblock/review_regression_test.go)
 cover request monitors consuming upload bodies, effective default/custom Size1

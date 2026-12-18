@@ -2,6 +2,7 @@ package qblock
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -77,8 +78,11 @@ func (b *Engine[C]) DoQBlock1(r *pool.Message, szx SZX, maxBodySize int64,
 }
 
 func (s *q1BodySender[C]) sendBlock(num int64) error {
-	if num < 0 || num >= s.blockCount || s.attempts[num] > s.b.config.NonMaxRetransmit {
-		return fmt.Errorf("Q-Block1 invalid or exhausted recovery NUM %d", num)
+	if num < 0 || num >= s.blockCount {
+		return fmt.Errorf("Q-Block1 recovery NUM %d: %w", num, ErrQBlockInvalidNUM)
+	}
+	if s.attempts[num] > s.b.config.NonMaxRetransmit {
+		return fmt.Errorf("Q-Block1 NUM %d: %w", num, ErrQBlockRecoveryExhausted)
 	}
 	s.attempts[num]++
 	payload, more, err := s.sender.Block(num)
@@ -88,7 +92,11 @@ func (s *q1BodySender[C]) sendBlock(num int64) error {
 	value, _ := EncodeQBlockOption(s.szx, num, more)
 	part := s.b.cloneMessage(s.request)
 	defer s.b.cc.ReleaseMessage(part)
-	if s.sentRequests > 0 {
+	// For an Observe registration or deregistration, a server of this library
+	// takes the token of the payload with NUM 0 for the token of the
+	// observation, a convention RFC 9177 does not set: a retransmitted first
+	// payload keeps it.
+	if s.sentRequests > 0 && (num != 0 || !s.request.HasOption(message.Observe)) {
 		token, tokenErr := s.exchange.NewToken()
 		if tokenErr != nil {
 			return tokenErr
@@ -128,22 +136,42 @@ func (s *q1BodySender[C]) sendSet() error {
 	return s.send(nums)
 }
 
+// timeout recovers after receiveErr: only an expired receive deadline sends
+// payloads again, at most NON_MAX_RETRANSMIT times (RFC 9177 section 7.2);
+// any other error, such as a closed exchange, ends the transfer, as for
+// Q-Block2.
 func (s *q1BodySender[C]) timeout(receiveErr error) error {
 	if s.request.Context().Err() != nil {
 		return s.request.Context().Err()
 	}
+	if !errors.Is(receiveErr, context.DeadlineExceeded) {
+		return receiveErr
+	}
 	switch {
 	case len(s.pendingRecovery) > 0:
+		if s.retries >= s.b.config.NonMaxRetransmit {
+			return fmt.Errorf("Q-Block1 missing payload: %w: %w", ErrQBlockRecoveryExhausted, receiveErr)
+		}
 		s.retries++
-		return s.send(s.pendingRecovery)
+		return timeoutSendError("Q-Block1 missing payload", s.send(s.pendingRecovery), receiveErr)
 	case s.next < s.blockCount:
 		return s.sendSet()
 	case s.retries >= s.b.config.NonMaxRetransmit:
-		return fmt.Errorf("Q-Block1 final response recovery exhausted: %w", receiveErr)
+		return fmt.Errorf("Q-Block1 final response: %w: %w", ErrQBlockRecoveryExhausted, receiveErr)
 	default:
 		s.retries++
-		return s.send([]int64{s.blockCount - 1})
+		return timeoutSendError("Q-Block1 final response", s.send([]int64{s.blockCount - 1}), receiveErr)
 	}
+}
+
+// timeoutSendError keeps receiveErr in the error of a send after a timeout
+// that stops on the payload limit, so that the error wraps the deadline as
+// the other limits reached by a timeout do.
+func timeoutSendError(step string, err, receiveErr error) error {
+	if errors.Is(err, ErrQBlockRecoveryExhausted) {
+		return fmt.Errorf("%s: %w: %w", step, err, receiveErr)
+	}
+	return err
 }
 
 func (s *q1BodySender[C]) continuation(response *pool.Message) (bool, error) {
@@ -187,7 +215,10 @@ func (s *q1BodySender[C]) missing(response *pool.Message) error {
 	if err != nil {
 		return err
 	}
+	// A new report is progress: the recovery of its payloads has its own
+	// NON_MAX_RETRANSMIT tries.
 	s.pendingRecovery = missing
+	s.retries = 0
 	return s.send(s.pendingRecovery)
 }
 
@@ -207,11 +238,16 @@ func parseQBlock1MissingReport(report []byte, blockCount int64) ([]int64, error)
 }
 
 func (s *q1BodySender[C]) final(response *pool.Message) (*pool.Message, error) {
-	if response.Code() == codes.BadOption && !response.HasOption(message.QBlock2) {
-		s.b.cc.ReleaseMessage(response)
-		return nil, ErrQBlockUnsupported
-	}
 	if !response.HasOption(message.QBlock2) {
+		code := response.Code()
+		switch {
+		case partialBlock2(response):
+			s.b.cc.ReleaseMessage(response)
+			return nil, partialBlock2Error(code, true)
+		case code == codes.BadOption:
+			s.b.cc.ReleaseMessage(response)
+			return nil, ErrQBlockUnsupported
+		}
 		response.SetToken(s.request.Token())
 		return response, nil
 	}
@@ -226,7 +262,8 @@ func (s *q1BodySender[C]) final(response *pool.Message) (*pool.Message, error) {
 }
 
 func (s *q1BodySender[C]) receive() (*pool.Message, error) {
-	return receiveQBlockResponse(s.request.Context(), s.exchange, s.deadline)
+	return receiveQBlockResponseTo(s.request, s.exchange, s.deadline, s.b.cc.ReleaseMessage,
+		isLateNotificationTo(s.request))
 }
 
 func (s *q1BodySender[C]) run() (*pool.Message, error) {

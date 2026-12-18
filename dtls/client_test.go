@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"sync"
 	"testing"
 	"time"
@@ -22,6 +23,7 @@ import (
 	"github.com/plgd-dev/go-coap/v3/options"
 	"github.com/plgd-dev/go-coap/v3/pkg/runner/periodic"
 	"github.com/plgd-dev/go-coap/v3/pkg/sync/atomic"
+	"github.com/plgd-dev/go-coap/v3/udp"
 	"github.com/plgd-dev/go-coap/v3/udp/client"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -35,6 +37,122 @@ const (
 	testNameOKB      = "ok-b"
 	testNameNotFound = "notfound"
 )
+
+func testDialPSK([]byte) ([]byte, error) {
+	return []byte{0xAB, 0xC1, 0x23}, nil
+}
+
+// startDialTestServer starts a PSK DTLS server and returns its address and
+// the legacy config that a client dials it with. The cleanup stops the
+// server before it waits for Serve to return, and closes the listener last.
+func startDialTestServer(t *testing.T) (string, *piondtls.Config) {
+	t.Helper()
+	dtlsCfg := &piondtls.Config{
+		PSK:             testDialPSK,
+		PSKIdentityHint: []byte("Pion DTLS Server"),
+		CipherSuites:    []piondtls.CipherSuiteID{piondtls.TLS_PSK_WITH_AES_128_CCM_8},
+	}
+	l, err := coapNet.NewDTLSListener("udp", "127.0.0.1:0", dtlsCfg)
+	require.NoError(t, err)
+
+	s := dtls.NewServer()
+	served := make(chan struct{})
+	go func() {
+		defer close(served)
+		errS := s.Serve(l)
+		// The test may end and stop the server before Serve starts.
+		if !errors.Is(errS, coapNet.ErrServerClosed) {
+			assert.NoError(t, errS)
+		}
+	}()
+	t.Cleanup(func() {
+		s.Stop()
+		select {
+		case <-served:
+		case <-time.After(10 * time.Second):
+			require.FailNow(t, "the DTLS server did not return from Serve after Stop")
+		}
+		// Serve closes l when it returns, so l may already be closed.
+		if errC := l.Close(); !errors.Is(errC, net.ErrClosed) {
+			require.NoError(t, errC)
+		}
+	})
+	return l.Addr().String(), dtlsCfg
+}
+
+// TestDialDoesNotModifyOptionSlice dials concurrently with one shared option
+// slice that has spare capacity. Dial must not write past the end of the
+// slice into the caller's backing array, and so must not race with itself.
+func TestDialDoesNotModifyOptionSlice(t *testing.T) {
+	addr, dtlsCfg := startDialTestServer(t)
+
+	backing := []udp.Option{options.WithMTU(1024), options.WithMaxMessageSize(2048)}
+	opts := backing[:1]
+	const dials = 8
+	var dialWg sync.WaitGroup
+	for range dials {
+		dialWg.Add(1)
+		go func() {
+			defer dialWg.Done()
+			cc, errD := dtls.Dial(addr, dtlsCfg, opts...)
+			if !assert.NoError(t, errD) {
+				return
+			}
+			assert.NoError(t, cc.Close())
+			<-cc.Done()
+		}()
+	}
+	dialWg.Wait()
+
+	require.IsType(t, options.MTUOpt{}, backing[0])
+	require.IsType(t, options.MaxMessageSizeOpt{}, backing[1], "Dial must not overwrite the caller's option backing array")
+}
+
+// TestDialClosesSocket checks that Dial still applies WithCloseSocket, so
+// closing the client closes the DTLS connection that Dial opened, whose
+// Close also closes the UDP socket under it. It covers nil, empty and
+// non-empty options and both kinds of DTLS configuration.
+func TestDialClosesSocket(t *testing.T) {
+	addr, dtlsCfg := startDialTestServer(t)
+	clientOptions := dtls.NewDTLSClientOptions(
+		piondtls.WithPSK(testDialPSK),
+		piondtls.WithPSKIdentityHint([]byte("Pion DTLS Server")),
+		piondtls.WithCipherSuites(piondtls.TLS_PSK_WITH_AES_128_CCM_8),
+	)
+
+	tests := []struct {
+		name string
+		dial func(opts ...udp.Option) (*client.Conn, error)
+	}{
+		{name: "config", dial: func(opts ...udp.Option) (*client.Conn, error) {
+			return dtls.Dial(addr, dtlsCfg, opts...)
+		}},
+		{name: "clientOptions", dial: func(opts ...udp.Option) (*client.Conn, error) {
+			return dtls.Dial(addr, clientOptions, opts...)
+		}},
+	}
+	optionSets := []struct {
+		name string
+		opts []udp.Option
+	}{
+		{name: "nil", opts: nil},
+		{name: "empty", opts: []udp.Option{}},
+		{name: "options", opts: []udp.Option{options.WithMTU(1024), options.WithMaxMessageSize(2048)}},
+	}
+	for _, tt := range tests {
+		for _, set := range optionSets {
+			t.Run(tt.name+"/"+set.name, func(t *testing.T) {
+				cc, errD := tt.dial(set.opts...)
+				require.NoError(t, errD)
+				conn := cc.NetConn()
+				require.NoError(t, cc.Close())
+				<-cc.Done()
+				_, errW := conn.Write([]byte{0})
+				require.ErrorIs(t, errW, piondtls.ErrConnClosed, "Dial must close the connection it opened")
+			})
+		}
+	}
+}
 
 func TestConnGet(t *testing.T) {
 	type args struct {
@@ -78,7 +196,7 @@ func TestConnGet(t *testing.T) {
 
 	dtlsCfg := &piondtls.Config{
 		PSK: func(hint []byte) ([]byte, error) {
-			fmt.Printf("Hint: %s \n", hint)
+			fmt.Printf("Hint: %q\n", hint)
 			return []byte{0xAB, 0xC1, 0x23}, nil
 		},
 		PSKIdentityHint: []byte("Pion DTLS Server"),
@@ -153,7 +271,7 @@ func TestConnGet(t *testing.T) {
 func TestConnGetSeparateMessage(t *testing.T) {
 	dtlsCfg := &piondtls.Config{
 		PSK: func(hint []byte) ([]byte, error) {
-			fmt.Printf("Hint: %s \n", hint)
+			fmt.Printf("Hint: %q\n", hint)
 			return []byte{0xAB, 0xC1, 0x23}, nil
 		},
 		PSKIdentityHint: []byte("Pion DTLS Server"),
@@ -285,7 +403,7 @@ func TestConnPost(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			dtlsCfg := &piondtls.Config{
 				PSK: func(hint []byte) ([]byte, error) {
-					fmt.Printf("Hint: %s \n", hint)
+					fmt.Printf("Hint: %q\n", hint)
 					return []byte{0xAB, 0xC1, 0x23}, nil
 				},
 				PSKIdentityHint: []byte("Pion DTLS Server"),
@@ -419,7 +537,7 @@ func TestConnPut(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			dtlsCfg := &piondtls.Config{
 				PSK: func(hint []byte) ([]byte, error) {
-					fmt.Printf("Hint: %s \n", hint)
+					fmt.Printf("Hint: %q\n", hint)
 					return []byte{0xAB, 0xC1, 0x23}, nil
 				},
 				PSKIdentityHint: []byte("Pion DTLS Server"),
@@ -544,7 +662,7 @@ func TestConnDelete(t *testing.T) {
 
 	dtlsCfg := &piondtls.Config{
 		PSK: func(hint []byte) ([]byte, error) {
-			fmt.Printf("Hint: %s \n", hint)
+			fmt.Printf("Hint: %q\n", hint)
 			return []byte{0xAB, 0xC1, 0x23}, nil
 		},
 		PSKIdentityHint: []byte("Pion DTLS Server"),
@@ -620,7 +738,7 @@ func TestConnDelete(t *testing.T) {
 func TestConnPing(t *testing.T) {
 	dtlsCfg := &piondtls.Config{
 		PSK: func(hint []byte) ([]byte, error) {
-			fmt.Printf("Hint: %s \n", hint)
+			fmt.Printf("Hint: %q\n", hint)
 			return []byte{0xAB, 0xC1, 0x23}, nil
 		},
 		PSKIdentityHint: []byte("Pion DTLS Server"),
@@ -841,7 +959,7 @@ func TestConnGetWithOptions(t *testing.T) {
 	}
 
 	pskCallback := func(hint []byte) ([]byte, error) {
-		fmt.Printf("Hint: %s \n", hint)
+		fmt.Printf("Hint: %q\n", hint)
 		return []byte{0xAB, 0xC1, 0x23}, nil
 	}
 	serverOpts := coapNet.NewDTLSServerOptions(
@@ -941,4 +1059,73 @@ func TestDialConnectRefused(t *testing.T) {
 		piondtls.WithCipherSuites(piondtls.TLS_PSK_WITH_AES_128_CCM_8),
 	))
 	require.Error(t, err)
+}
+
+// TestClientGetHonorsContextDuringSilentHandshake dials a peer that never
+// answers the DTLS handshake. The client session reader starts the handshake
+// under the connection context; a request issued meanwhile must still return
+// when its own context ends instead of waiting for that handshake.
+func TestClientGetHonorsContextDuringSilentHandshake(t *testing.T) {
+	silentPeer, err := net.ListenPacket("udp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer silentPeer.Close()
+
+	cc, err := dtls.Dial(silentPeer.LocalAddr().String(), dtls.NewDTLSClientOptions(
+		piondtls.WithPSK(func([]byte) ([]byte, error) { return []byte{0x01}, nil }),
+		piondtls.WithPSKIdentityHint([]byte("test")),
+		piondtls.WithCipherSuites(piondtls.TLS_PSK_WITH_AES_128_CCM_8),
+	))
+	require.NoError(t, err)
+	defer cc.Close()
+
+	require.NoError(t, silentPeer.SetReadDeadline(time.Now().Add(time.Second)))
+	packet := make([]byte, 2048)
+	_, _, err = silentPeer.ReadFrom(packet)
+	require.NoError(t, err, "client did not start its DTLS handshake")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	result := make(chan error, 1)
+	go func() {
+		_, getErr := cc.Get(ctx, "/")
+		result <- getErr
+	}()
+
+	select {
+	case err = <-result:
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+	case <-time.After(time.Second):
+		_ = cc.Close()
+		err = <-result
+		t.Fatalf("Get did not honor its context while the DTLS handshake was pending: %v", err)
+	}
+}
+
+// TestClientHandshakeTimeoutClosesConnection checks that the lazy DTLS
+// handshake of a client stops after the configured timeout when the peer
+// stays silent, and closes the connection.
+func TestClientHandshakeTimeoutClosesConnection(t *testing.T) {
+	silentPeer, err := net.ListenPacket("udp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer silentPeer.Close()
+
+	cc, err := dtls.Dial(silentPeer.LocalAddr().String(), dtls.NewDTLSClientOptions(
+		piondtls.WithPSK(func([]byte) ([]byte, error) { return []byte{0x01}, nil }),
+		piondtls.WithPSKIdentityHint([]byte("test")),
+		piondtls.WithCipherSuites(piondtls.TLS_PSK_WITH_AES_128_CCM_8),
+	), options.WithHandshakeTimeout(100*time.Millisecond))
+	require.NoError(t, err)
+	defer cc.Close()
+
+	start := time.Now()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, err = cc.Get(ctx, "/")
+	require.Error(t, err)
+	select {
+	case <-cc.Done():
+	case <-time.After(3 * time.Second):
+		t.Fatal("the handshake timeout did not close the connection")
+	}
+	require.Less(t, time.Since(start), 3*time.Second)
 }

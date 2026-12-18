@@ -7,6 +7,7 @@ import (
 	"net"
 	"strings"
 	"sync"
+	stdatomic "sync/atomic"
 	"time"
 
 	"github.com/plgd-dev/go-coap/v3/internal/requestnotsent"
@@ -27,8 +28,16 @@ type UDPConn struct {
 	connection *net.UDPConn
 	errors     func(err error)
 	closed     atomic.Bool
-	writeOnce  sync.Once
-	writeGate  chan struct{}
+	// joinedGroups counts the memberships in joined, so that HasJoinedGroups
+	// does not take groupsMu.
+	joinedGroups stdatomic.Int32
+	groupsMu     sync.Mutex
+	// joined holds the memberships joined by JoinGroup and not left, so that
+	// leaving a group joined otherwise, for example through NetConn, does not
+	// cancel one of them.
+	joined    map[groupMembership]struct{}
+	writeOnce sync.Once
+	writeGate chan struct{}
 }
 
 type ControlMessage struct {
@@ -37,6 +46,39 @@ type ControlMessage struct {
 	Dst     net.IP // destination address of the packet
 	Src     net.IP // source address of the packet
 	IfIndex int    // interface index, 0 means any interface
+	// Group is set by the receiver when Dst is a broadcast address, which,
+	// like a multicast one, addresses a group of endpoints (RFC 7252 section 8).
+	// The udp/server package sets it; UDPConn.ReadWithOptions does not, as it
+	// does not know the broadcast addresses of the local networks.
+	Group bool
+}
+
+// IsGroup reports whether the packet was sent to a group: to a multicast
+// address, to the broadcast address 255.255.255.255 or 169.254.255.255, or to
+// a broadcast address that the receiver marked with Group.
+func (c *ControlMessage) IsGroup() bool {
+	return c != nil && (c.Group || c.Dst.IsMulticast() || isBroadcast(c.Dst))
+}
+
+// isBroadcast reports whether ip is a broadcast address known without the local networks: the limited
+// broadcast address 255.255.255.255, or 169.254.255.255, the broadcast address of the IPv4 link-local
+// network (RFC 3927, Section 2.1), which net.IP.IsLinkLocalUnicast reports as unicast.
+func isBroadcast(ip net.IP) bool {
+	ip4 := ip.To4()
+	if ip4 == nil {
+		return false
+	}
+	return ip4.Equal(net.IPv4bcast) || (ip4[0] == 169 && ip4[1] == 254 && ip4[2] == 255 && ip4[3] == 255)
+}
+
+// ReplySource returns the address a reply to the packet is sent from: its
+// destination, unless that addresses a group, which identifies no endpoint
+// and must not be a source address (RFC 1122 section 3.2.1.3).
+func (c *ControlMessage) ReplySource() net.IP {
+	if c == nil || len(c.Dst) == 0 || c.IsGroup() {
+		return nil
+	}
+	return append(net.IP(nil), c.Dst...)
 }
 
 func (c *ControlMessage) String() string {
@@ -53,7 +95,28 @@ func (c *ControlMessage) String() string {
 	if c.IfIndex >= 1 {
 		fmt.Fprintf(&sb, "IfIndex: %d, ", c.IfIndex)
 	}
+	if c.Group {
+		sb.WriteString("Group, ")
+	}
 	return sb.String()
+}
+
+// ReplyIfIndex returns the interface a reply to the packet, sent back to peer, must leave through: the
+// interface the packet arrived on when the exchange is link-local, otherwise 0, which leaves the choice
+// to the routing table. The sender of a packet chooses the interface it arrives on, and a packet that
+// carries a forged source address and arrives on another interface must not redirect the traffic for
+// that address. A response to a multicast or broadcast request is unicast to the peer (RFC 7252,
+// Section 8.2), so a group destination does not pin the reply either, nor does an unknown one. A
+// link-local peer, or a link-local unicast destination, is reachable only on its own link, so the
+// arrival interface is kept for it.
+func (c *ControlMessage) ReplyIfIndex(peer net.IP) int {
+	if c == nil {
+		return 0
+	}
+	if peer.IsLinkLocalUnicast() || (c.Dst.IsLinkLocalUnicast() && !c.IsGroup()) {
+		return c.IfIndex
+	}
+	return 0
 }
 
 // GetIfIndex returns the interface index of the network interface. 0 means no interface index specified.
@@ -790,14 +853,30 @@ func (c *UDPConn) writeWithCfg(buffer []byte, cfg UDPWriteCfg) error {
 		return ErrConnectionIsClosed
 	}
 	return c.withWriteContext(cfg.Ctx, func() error {
-		n, err := udpConnWriteTo(c, cfg.RemoteAddr, cfg.ControlMessage, buffer)
-		if err != nil {
+		write := func() error {
+			n, err := udpConnWriteTo(c, cfg.RemoteAddr, cfg.ControlMessage, buffer)
+			if err != nil {
+				return err
+			}
+			if n != len(buffer) {
+				return ErrWriteInterrupted
+			}
+			return nil
+		}
+		err := write()
+		if !isRetriableDatagramWriteError(err) {
 			return err
 		}
-		if n != len(buffer) {
-			return ErrWriteInterrupted
+		// A write on a connected socket that has an ICMP error pending fails
+		// with it and sends nothing; the error is cleared (Linux and the BSDs
+		// consume the pending socket error), so the retry sends the datagram
+		// once. Without a pending error, as for a missing route or a datagram
+		// that is too large, the retry fails the same way and nothing was
+		// sent either.
+		if ctxErr := udpWriteContextError(cfg.Ctx); ctxErr != nil {
+			return &requestnotsent.Error{Err: errors.Join(ctxErr, err)}
 		}
-		return nil
+		return write()
 	})
 }
 
@@ -927,13 +1006,64 @@ func (c *UDPConn) SetMulticastLoopback(on bool) error {
 // depends on platforms and sometimes it might require routing
 // configuration.
 func (c *UDPConn) JoinGroup(ifi *net.Interface, group net.Addr) error {
-	return c.packetConn.JoinGroup(ifi, group)
+	c.groupsMu.Lock()
+	defer c.groupsMu.Unlock()
+	if err := c.packetConn.JoinGroup(ifi, group); err != nil {
+		return err
+	}
+	m := newGroupMembership(ifi, group)
+	if _, ok := c.joined[m]; !ok {
+		if c.joined == nil {
+			c.joined = make(map[groupMembership]struct{})
+		}
+		c.joined[m] = struct{}{}
+		c.joinedGroups.Store(int32(len(c.joined))) //nolint:gosec // bounded by the memberships the system allows
+	}
+	return nil
 }
 
 // LeaveGroup leaves the group address group on the interface ifi
 // regardless of whether the group is any-source group or source-specific group.
 func (c *UDPConn) LeaveGroup(ifi *net.Interface, group net.Addr) error {
-	return c.packetConn.LeaveGroup(ifi, group)
+	c.groupsMu.Lock()
+	defer c.groupsMu.Unlock()
+	if err := c.packetConn.LeaveGroup(ifi, group); err != nil {
+		return err
+	}
+	delete(c.joined, newGroupMembership(ifi, group))
+	c.joinedGroups.Store(int32(len(c.joined))) //nolint:gosec // bounded by the memberships the system allows
+	return nil
+}
+
+// groupMembership identifies a group joined on an interface.
+type groupMembership struct {
+	ifIndex int
+	group   string
+}
+
+func newGroupMembership(ifi *net.Interface, group net.Addr) groupMembership {
+	m := groupMembership{group: group.String()}
+	if ifi != nil {
+		m.ifIndex = ifi.Index
+	}
+	switch g := group.(type) {
+	case *net.UDPAddr:
+		m.group = g.IP.String()
+	case *net.IPAddr:
+		m.group = g.IP.String()
+	}
+	return m
+}
+
+// HasJoinedGroups reports whether c has joined a multicast group by JoinGroup
+// that it has not left. It counts only JoinGroup and LeaveGroup called on c,
+// not groups joined through NetConn or another wrapper of the socket. A
+// membership is counted by the group and the index of ifi (0 for a nil ifi),
+// so a group joined by JoinGroup(nil, g) keeps counting until
+// LeaveGroup(nil, g), even after LeaveGroup(ifi, g) with the interface the
+// system chose has left it.
+func (c *UDPConn) HasJoinedGroups() bool {
+	return c.joinedGroups.Load() > 0
 }
 
 // NetConn returns the underlying connection that is wrapped by c. The Conn returned is shared by all invocations of NetConn, so do not modify it.

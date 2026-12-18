@@ -57,6 +57,49 @@ errors are reported through the configured error callback with
 `handshake failed`. A sustained flood can still prevent slow handshakes from
 completing; large fleets may need a higher limit for simultaneous reconnects.
 
+## Server connection limit
+
+DTLS servers serve at most 4,096 connections at once by default.
+`options.WithMaxConnections` changes the limit; zero disables it. Existing
+connections remain served at the limit.
+
+While the server is full, it stops accepting connections and starts no
+handshake. Datagrams from new peers wait in the listener's accept queue, which
+pion/dtls bounds to 128 peers and beyond which it drops them; clients
+retransmit their handshake and are accepted once a connection closes and frees
+a slot. A client that needs to fail fast must bound its handshake or first
+request with a timeout.
+
+A connection takes a slot only once its handshake has completed, so pending
+handshakes, which `options.WithMaxPendingHandshakes` bounds, cannot use up the
+slots. Several connections may start their handshakes while a slot is free;
+one that completes its handshake after the slots have been taken is closed
+then.
+
+That the server is full is reported through the error callback with
+`ErrMaxConnectionsReached`, at most once per minute.
+
+Deployments that serve more than 4,096 clients at once must raise the limit.
+A connection keeps its slot until it closes, so an inactivity monitor or
+keepalive whose callback does not close the connection keeps it counted.
+
+## Incoming option limit
+
+DTLS uses the same incoming option limit as UDP: at most 1,024 stored options
+per message. A confirmable message over the limit gets a Reset and a
+non-confirmable one is dropped. See the
+[UDP guide](../udp/udp.md#incoming-option-limit).
+
+## Empty, Acknowledgement and Reset messages
+
+DTLS follows the same RFC 7252 rules as UDP. It silently ignores invalid
+Acknowledgements and Resets and Non-confirmable messages with code 0.00. A
+Confirmable message with code 0.00 that is not Empty gets an Empty Reset.
+When a handler answers 0.00, a Confirmable request gets an Empty
+Acknowledgement without a token, and a Non-confirmable request gets nothing.
+That changes how older go-coap peers interoperate. See the
+[UDP guide](../udp/udp.md#empty-acknowledgement-and-reset-messages).
+
 ## Write deadlines
 
 Server writes use a five-second timeout by default, configurable with
@@ -81,9 +124,11 @@ through the configured
 `options.WithErrors` callback.
 
 For DTLS clients, a write timeout or cancellation does not itself close the
-connection. Pion-classified temporary errors and definite datagram-size errors
-also leave it usable: they do not indicate that the DTLS association became
-invalid, and an oversized datagram was not sent. Other errors after the
+connection. Pion-classified temporary errors, definite datagram-size errors,
+transient local send errors and peer-unreachable (ICMP/ICMPv6) errors also
+leave it usable, even when the retry of a peer-unreachable write fails: they do
+not indicate that the DTLS association became invalid, and the datagram was
+not sent. Other errors after the
 underlying write starts make the client connection unusable because Pion treats
 unclassified write failures as potentially fatal to its DTLS state. The server
 keeps ordinary transport errors open because its shared-socket send path does
@@ -105,6 +150,36 @@ detected before transmission, `Conn.WriteWithContext` can return a
 to check for `context.Canceled` or `context.DeadlineExceeded` rather than
 comparing errors directly.
 
+ICMP errors associated with earlier datagrams (port, host or network
+unreachable and similar) are not authenticated, so they do not by themselves
+close DTLS client sessions. Those received while reading are reported through
+the configured error callback, at most once a second per session with a
+count (errors after a report are counted into the next one or into a final
+report when the session ends). A
+peer-unreachable error encountered during a datagram write is retried once: if
+the retry succeeds, the first error is not reported; if it fails, for example
+because there is no route to the peer, the write is handled as a lost datagram,
+like a transient local send error: a confirmable message stays queued for
+retransmission, a request fails only after `MAX_RETRANSMIT`, and a failed
+response write does not close the session. A write whose context ends between
+the two attempts returns a `*net/client.RequestNotSentError`. A message size
+error on a datagram write, which a connected socket also reports for an ICMP
+"fragmentation needed" or "packet too big" left pending by an earlier
+datagram, is retried once as well; if the retry fails, the datagram itself is
+too large: a request fails at once, and a failed response write does not close
+the session.
+
+A client therefore no longer closes when its peer goes away. `udp.Dial` and
+`dtls.Dial` use no inactivity monitor by default, so a client that talks to a
+peer that is gone stays open until the application closes it. To detect a dead
+peer, configure `options.WithInactivityMonitor` or `options.WithKeepAlive`
+with a callback that closes the connection, or close the client when its
+requests keep failing.
+
+DTLS sessions also report and discard DTLS records larger than the read
+buffer (`MTU`) and CoAP messages that exceed the configured `MaxMessageSize`;
+these conditions do not close the session.
+
 ## Protocol diagnostics
 
 DTLS servers and clients emit protocol diagnostics when configured with
@@ -124,5 +199,54 @@ establishes a new DTLS session and CoAP connection, so the prior connection's
 duplicate-response cache is not retained; this does not imply MID reuse is
 generally harmless.
 
+Completed responses retained for duplicate requests are bounded to 1024 entries
+per DTLS connection by default. Use
+`options.WithResponseMessageCacheMaxEntries` to configure the limit; zero
+selects the default limit. A duplicate whose response was evicted is not
+processed again while its message ID is remembered. See the
+[UDP guide](../udp/udp.md#duplicate-response-cache) for details.
+
+An Acknowledgement that carries a request is ignored, as over UDP. Enable
+`options.WithLegacyACKBlock2Continuation` on DTLS clients and servers for peers,
+such as go-coap v3.9.1 and older, that send the next Block2 request inside the
+Acknowledgement of a Confirmable Block2 block; only an Acknowledgement that
+matches such a pending block by message ID and token is processed. It does not
+help OSCORE peers, whose Block2 option is protected. See the
+[UDP guide](../udp/udp.md#requests-carried-by-an-acknowledgement).
+
 See the [Q-Blockwise](../qblockwise/qblockwise.md) and
 [OSCORE](../oscore/oscore.md) guides for configuration and limitations.
+
+## Peer address changes
+
+Block-wise transfers and Observe registrations match replies to the DTLS
+connection they were sent on, not to the peer's address. A reply on the same
+connection matches even when the DTLS layer has moved the peer to a new
+address, as a DTLS Connection ID peer address update does (RFC 9146, Section
+6). `RemoteAddr` returns the current address. A reply on another connection
+does not match, whatever its token; this was already so, as each connection
+keeps its own exchanges.
+
+go-coap neither accepts nor validates a new address itself: the DTLS library
+decides. Connection IDs are off by default, and both ends must negotiate the
+extension: the server needs a generator that returns Connection IDs, and the
+client at least `OnlySendCIDGenerator()`, which sends the server's Connection
+ID without asking for one of its own. This lets the server follow the client to
+a new address; for the client to follow the server, the client needs a
+generator that returns Connection IDs, and the server may use the send-only one.
+
+**Security.** RFC 9146, Section 6 requires a strategy that confirms the new
+address can receive DTLS records before the peer is moved. pion/dtls v3 has
+none: it moves the peer to the source address of the newest authenticated
+record with a Connection ID, and the connection then sends to that address. An
+on-path attacker that rewrites source addresses can thereby redirect the
+traffic of a connection, or reflect it at a third party. Prefer pion/dtls v4
+(supported once #905 is merged: `net.NewDTLSv4ServerOptions`,
+`dtls.NewDTLSv4ClientOptions`) with
+`piondtlsv4.WithConnectionID(generator, piondtlsv4.CIDPathMigrationRRC)`, which
+validates the new path with return routability checks (RFC 9853), or with
+`CIDPathMigrationReject`, pion's default, which keeps the address. Do not enable
+Connection IDs with pion/dtls v3 where source addresses can be spoofed or
+rewritten. With pion/dtls v3, Connection IDs are enabled with
+`piondtls.WithConnectionIDGenerator` in the options, or with
+`ConnectionIDGenerator` in a `*piondtls.Config`.

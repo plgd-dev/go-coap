@@ -5,12 +5,15 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
+	"github.com/plgd-dev/go-coap/v3/internal/observationidentity"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
 	"github.com/plgd-dev/go-coap/v3/net/blockwise"
+	"github.com/plgd-dev/go-coap/v3/net/client"
 	"github.com/plgd-dev/go-coap/v3/net/observation"
 	"github.com/plgd-dev/go-coap/v3/net/oscore"
 )
@@ -26,6 +29,20 @@ type udpOSCOREExchange struct {
 	cancelContext  *oscore.Context
 	cancelExchange oscore.Exchange
 	cancelExpires  time.Time
+	// owner is the observation that the exchange registers, as the
+	// observation handler knows it, or nil.
+	owner any
+}
+
+// releasedWith reports whether e is released with observation, an ended
+// observation with the token of e: when e is the exchange of a registration
+// that observation owns, or of a registration that has no owner. Every
+// registration of the observation handler has an owner (see
+// oscoreRegistrationOwner), so a registration without one was sent with Do:
+// the release goes by the token for it, as it did before owners were
+// recorded.
+func (e udpOSCOREExchange) releasedWith(observation any) bool {
+	return e.observe && (e.owner == observation || e.owner == nil && e.exchange.IsObserve())
 }
 
 type udpOSCOREExchangeRecord struct {
@@ -57,11 +74,17 @@ type udpOSCORERequest struct {
 	digest   [sha256.Size]byte
 	expires  time.Time
 	inFlight bool
+	// acknowledged is set once an Empty ACK to the request was cached, so
+	// that a retransmission is acknowledged also after the cache evicted it.
+	acknowledged bool
 }
 
 type udpOSCOREResponse struct {
 	digest  [sha256.Size]byte
 	expires time.Time
+	// acknowledged is set once an Empty ACK to the response was cached, so
+	// that a retransmission is acknowledged also after the cache evicted it.
+	acknowledged bool
 }
 
 func udpPoolMessageToOSCOREMessage(msg *pool.Message) (message.Message, error) {
@@ -79,10 +102,16 @@ func udpPoolMessageToOSCOREMessage(msg *pool.Message) (message.Message, error) {
 	}, nil
 }
 
+// setMessagePreservingControlMessage replaces the message of msg and keeps
+// what the transport recorded on receipt. pool.Message.SetMessage keeps the
+// sequence number; this helper restores the control message and whether the
+// message was matched to a request by message ID.
 func setMessagePreservingControlMessage(msg *pool.Message, replacement message.Message) {
 	controlMessage := msg.ControlMessage()
+	matched := msg.MatchedByMessageID()
 	msg.SetMessage(replacement)
 	msg.SetControlMessage(controlMessage)
+	msg.SetMatchedByMessageID(matched)
 }
 
 type oscoreOuterBlockwiseContextKey struct{}
@@ -104,7 +133,7 @@ func (cc *Conn) protectOutgoingRequest(req *pool.Message) (*pool.Message, func(b
 	if cc.isOuterBlockwiseContinuation(req) {
 		return req, nil, nil
 	}
-	if req.Code() >= codes.Created && req.Code() < 192 {
+	if codes.IsResponseClassCode(req.Code()) {
 		if err := cc.protectObservationResponse(req); err != nil {
 			return nil, nil, err
 		}
@@ -174,11 +203,129 @@ func (cc *Conn) requiresOSCOREResponse(token message.Token) bool {
 		cc.hasPendingOSCOREObservation(key, exchange))
 }
 
+// oscoreRegistrationOwner returns the observation that req
+// registers, when registration is set: the active observation of the
+// observation handler with the token, which it stores before it sends the
+// registration. When no such observation is active, it returns
+// endedOSCORERegistrationOwner for a registration of the observation handler,
+// whose observation has ended, and nil for one that a caller sends with Do.
+// It returns nil for another request.
+func (cc *Conn) oscoreRegistrationOwner(req *pool.Message, registration bool) any {
+	if !registration || cc.observationHandler == nil {
+		return nil
+	}
+	if cc.beforeOSCORERegistrationOwnerLookup != nil {
+		cc.beforeOSCORERegistrationOwnerLookup()
+	}
+	o, ok := cc.observationHandler.GetObservationByToken(req.Token())
+	if cc.afterOSCORERegistrationOwnerLookup != nil {
+		cc.afterOSCORERegistrationOwnerLookup()
+	}
+	if ok {
+		return o
+	}
+	if cc.isManagedOSCORERegistration(req) {
+		return endedOSCORERegistrationOwner
+	}
+	return nil
+}
+
+// endedOSCOREObservation stands for an observation that has ended.
+type endedOSCOREObservation struct{ _ byte }
+
+// endedOSCORERegistrationOwner is the owner of a registration of the
+// observation handler whose observation has ended before its owner was looked
+// up. Its release may have run already and found nothing, so the
+// registration must not wait for it: no observation is ever this owner, so
+// the registration is released, or its exchange expires, as one whose owner
+// has ended.
+var endedOSCORERegistrationOwner any = &endedOSCOREObservation{}
+
+// isManagedOSCORERegistration reports whether req is a registration that the
+// observation handler sends for an observation (see doObserve), not one that
+// a caller sends with Do, also with a message that it passed to DoObserve
+// before. The registration is found by its token, as its body may be sent in
+// blocks, each a message of its own.
+func (cc *Conn) isManagedOSCORERegistration(req *pool.Message) bool {
+	return cc.oscoreManagedRegistrations.marked(string(req.Token()))
+}
+
+// observeManaged runs register, which sends req as the registration of an
+// observation, with the token of req marked as such (see
+// isManagedOSCORERegistration). The mark is kept by the connection, not in
+// req, which belongs to the caller and may be sent again with Do once the
+// registration is answered or given up. Each registration with the token
+// holds the mark until it returns, so one that gives up, e.g. as another one
+// took the token, does not remove the mark of the other. A request that
+// reuses the token while a registration is sent is marked as well: a token is
+// not used by two requests at once.
+func (cc *Conn) observeManaged(req *pool.Message, register func() (client.Observation, error)) (client.Observation, error) {
+	token := string(req.Token())
+	cc.oscoreManagedRegistrations.add(token)
+	defer cc.oscoreManagedRegistrations.remove(token)
+	return register()
+}
+
+// oscoreRegistrationMarks counts, by token, the registrations that doObserve
+// is sending.
+type oscoreRegistrationMarks struct {
+	mu     sync.Mutex
+	counts map[string]int
+}
+
+func (m *oscoreRegistrationMarks) add(token string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.counts == nil {
+		m.counts = make(map[string]int)
+	}
+	m.counts[token]++
+}
+
+func (m *oscoreRegistrationMarks) remove(token string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.counts[token] <= 1 {
+		delete(m.counts, token)
+		return
+	}
+	m.counts[token]--
+}
+
+func (m *oscoreRegistrationMarks) marked(token string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.counts[token] > 0
+}
+
+// isOSCOREObservationExchangeActive reports whether a notification may keep
+// exchange, the OSCORE exchange with key, from expiring: when it is the
+// exchange of a registration that has no owner, or whose owner is still the
+// active observation of the observation handler. The owner can end before or
+// while its registration is sent, and its release then lets the exchange
+// expire, or finds nothing, as the exchange is not published yet. A
+// registration is published with an expiry, and a notification must not lift
+// it once the owner has ended. The observation handler makes an observation
+// inactive before it lets the connection release it under oscoreMu: when the
+// owner is active here, that release runs after this and lets the exchange
+// expire. The handler does not call the connection while it looks the
+// observation up, so oscoreMu may be held.
+func (cc *Conn) isOSCOREObservationExchangeActive(key string, exchange udpOSCOREExchange) bool {
+	if !exchange.observe {
+		return false
+	}
+	if exchange.owner == nil {
+		return true
+	}
+	o, ok := cc.observationHandler.GetObservationByToken(message.Token(key))
+	return ok && any(o) == exchange.owner
+}
+
 func (cc *Conn) hasPendingOSCOREObservation(token string, exchange udpOSCOREExchange) bool {
 	if !exchange.observe || cc.observationHandler == nil {
 		return false
 	}
-	_, exists := cc.observationHandler.GetObservation(message.Token(token).Hash())
+	_, exists := cc.observationHandler.GetObservationByToken(message.Token(token))
 	return exists
 }
 
@@ -188,6 +335,7 @@ func (cc *Conn) trackOSCOREExchange(
 	key := oscore.ExchangeTrackerKey(req.Token())
 	observeValue, observeErr := req.Options().Observe()
 	isObserveRequest := observeErr == nil
+	owner := cc.oscoreRegistrationOwner(req, isObserveRequest && observeValue == 0)
 	expires := time.Now().Add(ExchangeLifetime)
 	cc.oscoreMu.Lock()
 	previous, hadPrevious := cc.oscoreExchanges[key]
@@ -220,6 +368,7 @@ func (cc *Conn) trackOSCOREExchange(
 		qBlock2:  req.HasOption(message.QBlock2),
 		proxied:  req.HasOption(message.ProxyURI),
 		expires:  expires,
+		owner:    owner,
 	}
 	if isObserveRequest && observeValue == 1 && hadPrevious && previous.observe {
 		next = previous
@@ -327,25 +476,11 @@ func oscoreExchangeRecordReachable(head, target *udpOSCOREExchangeRecord) bool {
 func (cc *Conn) unprotectIncomingResponse(resp *pool.Message) error {
 	key := oscore.ExchangeTrackerKey(resp.Token())
 	exchange, ok := cc.oscoreExchangeForResponse(key)
-	if !ok {
-		if !resp.HasOption(message.OSCORE) {
-			if cc.requiresOSCOREResponse(resp.Token()) {
-				return oscore.ErrOSCORERequired
-			}
-			return nil
-		}
-		return oscore.ErrNoSecurityContext
-	}
 	if !resp.HasOption(message.OSCORE) {
-		if exchange.proxied && oscore.IsUnprotectedProxyErrorCode(resp.Code()) {
-			resp.SetContext(oscore.ContextWithUnprotectedProxyError(resp.Context()))
-			return nil
-		}
-		if oscore.IsUnprotectedProcessingErrorCode(resp.Code()) {
-			resp.SetContext(oscore.ContextWithUnprotectedProcessingError(resp.Context()))
-			return nil
-		}
-		return oscore.ErrOSCORERequired
+		return cc.acceptUnprotectedResponse(resp, exchange, ok)
+	}
+	if !ok {
+		return oscore.ErrNoSecurityContext
 	}
 	outer, err := udpPoolMessageToOSCOREMessage(resp)
 	if err != nil {
@@ -372,6 +507,29 @@ func (cc *Conn) unprotectIncomingResponse(resp *pool.Message) error {
 	setMessagePreservingControlMessage(resp, plaintext)
 	resp.SetContext(context.WithValue(resp.Context(), oscoreResponseAlreadyProcessedContextKey{}, true))
 	return nil
+}
+
+// acceptUnprotectedResponse decides whether resp, which carries no OSCORE
+// option, may be handled. Without an exchange it is accepted unless its token
+// still requires a protected response. For an exchange only the unprotected
+// error responses RFC 8613 section 8.3 allows (and, for a proxied exchange,
+// proxy errors) are accepted; their context records that.
+func (cc *Conn) acceptUnprotectedResponse(resp *pool.Message, exchange udpOSCOREExchange, hasExchange bool) error {
+	if !hasExchange {
+		if cc.requiresOSCOREResponse(resp.Token()) {
+			return oscore.ErrOSCORERequired
+		}
+		return nil
+	}
+	if exchange.proxied && oscore.IsUnprotectedProxyErrorCode(resp.Code()) {
+		resp.SetContext(oscore.ContextWithUnprotectedProxyError(resp.Context()))
+		return nil
+	}
+	if oscore.IsUnprotectedProcessingErrorCode(resp.Code()) {
+		resp.SetContext(oscore.ContextWithUnprotectedProcessingError(resp.Context()))
+		return nil
+	}
+	return oscore.ErrOSCORERequired
 }
 
 func (cc *Conn) oscoreExchangeForResponse(key string) (udpOSCOREExchange, bool) {
@@ -430,7 +588,7 @@ func (cc *Conn) updateOSCOREExchangeResponse(
 	if usedCancelExchange && current.cancelExchange != exchange.cancelExchange {
 		return oscore.ErrInvalidOSCOREMessage
 	}
-	if current.observe && !usedCancelExchange && hasObserve {
+	if !usedCancelExchange && hasObserve && cc.isOSCOREObservationExchangeActive(key, current) {
 		current.expires = time.Time{}
 	}
 	qBlock2More := !usedCancelExchange && !hasObserve && qBlockResponseHasMore(options)
@@ -506,11 +664,7 @@ func (cc *Conn) processIncomingOSCORERequest(req *pool.Message, datagram []byte)
 	requestInfo := oscore.RequestInfo{}
 	if securityContext != nil {
 		processed = protected
-		requestInfo = oscore.RequestInfo{
-			RecipientID: securityContext.RecipientID(),
-			Protected:   true,
-		}
-		requestInfo.IDContext, requestInfo.IDContextSet = securityContext.IDContext()
+		requestInfo = securityContext.RequestInfo()
 		req.SetContext(context.WithValue(req.Context(), udpOSCORERequestContextKey{}, udpOSCORERequestContext{
 			context:  securityContext,
 			exchange: exchange,
@@ -546,7 +700,7 @@ func (cc *Conn) beginOSCORERequest(req *pool.Message, digest [sha256.Size]byte) 
 	if cached.inFlight {
 		return true, nil
 	}
-	return true, cc.retransmitOSCOREResponse(req)
+	return true, cc.retransmitOSCOREResponse(req, cached.acknowledged)
 }
 
 func (cc *Conn) finishOSCORERequest(mid int32, digest [sha256.Size]byte, processed bool) {
@@ -648,7 +802,7 @@ func setReplayRecoveryEcho(processingErr error, resp *pool.Message) error {
 }
 
 func (cc *Conn) sendOSCOREProcessingErrorResponse(req, resp *pool.Message, protected bool) error {
-	resp.SetControlMessage(responseControlMessage(req.ControlMessage()))
+	resp.SetControlMessage(cc.responseControlMessage(req.ControlMessage()))
 	if protected && req.Type() == message.Confirmable {
 		if err := cc.addResponseToCache(req.MessageID(), resp); err != nil {
 			return fmt.Errorf("cache OSCORE processing-error response: %w", err)
@@ -663,7 +817,11 @@ func (cc *Conn) sendOSCOREProcessingErrorResponse(req, resp *pool.Message, prote
 	return nil
 }
 
-func (cc *Conn) retransmitOSCOREResponse(req *pool.Message) error {
+// retransmitOSCOREResponse answers a retransmitted protected request with its
+// cached response. If the bounded cache has evicted it, a confirmable request
+// whose Empty ACK was cached (acknowledged) is acknowledged again with an Empty
+// ACK built anew (RFC 7252 §4.5); the handler is not invoked again.
+func (cc *Conn) retransmitOSCOREResponse(req *pool.Message, acknowledged bool) error {
 	resp := cc.AcquireMessage(req.Context())
 	defer cc.ReleaseMessage(resp)
 	ok, err := cc.getResponseFromCache(req.MessageID(), resp)
@@ -671,7 +829,10 @@ func (cc *Conn) retransmitOSCOREResponse(req *pool.Message) error {
 		return fmt.Errorf("load cached OSCORE response: %w", err)
 	}
 	if !ok {
-		return nil
+		if !acknowledged || req.Type() != message.Confirmable {
+			return nil
+		}
+		resp.SetCode(codes.Empty)
 	}
 	resp.SetMessageID(req.MessageID())
 	if req.Type() == message.Confirmable {
@@ -679,7 +840,7 @@ func (cc *Conn) retransmitOSCOREResponse(req *pool.Message) error {
 	} else {
 		resp.SetType(message.NonConfirmable)
 	}
-	resp.SetControlMessage(responseControlMessage(req.ControlMessage()))
+	resp.SetControlMessage(cc.responseControlMessage(req.ControlMessage()))
 	return cc.session.WriteMessage(resp)
 }
 
@@ -702,7 +863,7 @@ func (cc *Conn) protectResponseForRequestData(
 		return nil
 	}
 	binding, ok := reqContext.Value(udpOSCORERequestContextKey{}).(udpOSCORERequestContext)
-	if !ok || resp.Code() < codes.Created || resp.Code() >= 192 {
+	if !ok || !codes.IsResponseClassCode(resp.Code()) {
 		return nil
 	}
 	response, err := udpPoolMessageToOSCOREMessage(resp)
@@ -715,6 +876,43 @@ func (cc *Conn) protectResponseForRequestData(
 	}
 	setMessagePreservingControlMessage(resp, protected)
 	return cc.updateOSCOREObservationForResponseData(reqToken, reqObserve, hasObserve, resp, binding)
+}
+
+// protectBadOptionResponse protects resp, a 4.02 Bad Option reply, when req
+// was an OSCORE-protected request that was unprotected successfully: its
+// response must be protected (RFC 8613 section 8.3). Only OSCORE processing
+// errors may be sent unprotected (sections 7.4 and 8.2). The reply carries no
+// diagnostic payload, as the options it would list were encrypted; this also
+// keeps the reply about the size of the request.
+//
+// The request never reached the handler, so the reply deliberately leaves the
+// observation state of its token as it is: an Observe registration that is
+// rejected does not remove the binding of an earlier registration with the
+// same token. Removing it without the application knowing would let its next
+// notifications go out in plaintext. The client will likely take the 4.02 on
+// the token as the end of the observation (RFC 7641), and drop
+// the notifications that follow.
+//
+// It reports whether req was protected. On an error, resp is left unchanged
+// and must not be sent.
+func (cc *Conn) protectBadOptionResponse(req, resp *pool.Message) (bool, error) {
+	if cc.oscoreProcessor == nil || req.Context() == nil {
+		return false, nil
+	}
+	binding, ok := req.Context().Value(udpOSCORERequestContextKey{}).(udpOSCORERequestContext)
+	if !ok {
+		return false, nil
+	}
+	response, err := udpPoolMessageToOSCOREMessage(resp)
+	if err != nil {
+		return true, fmt.Errorf("read response for OSCORE: %w", err)
+	}
+	protected, err := protectOSCOREResponse(binding, response)
+	if err != nil {
+		return true, fmt.Errorf("protect OSCORE response: %w", err)
+	}
+	setMessagePreservingControlMessage(resp, protected)
+	return true, nil
 }
 
 func (cc *Conn) oscoreResponseExceedsOuterBlockwiseLimit(req, resp *pool.Message) (bool, error) {
@@ -790,9 +988,25 @@ func (cc *Conn) updateOSCOREObservationForResponseData(
 	return nil
 }
 
+// withObservationRequestInfo gives an Observe notification the OSCORE request
+// metadata of its registration (see observationidentity.WithRequestInfo). It
+// returns a function that restores the context of resp.
+func (cc *Conn) withObservationRequestInfo(resp *pool.Message) func() {
+	return observationidentity.WithRequestInfo(resp, func(token message.Token) (*oscore.Context, bool) {
+		if cc.oscoreProcessor == nil {
+			// Without OSCORE there is no metadata to set.
+			return nil, false
+		}
+		cc.oscoreMu.Lock()
+		defer cc.oscoreMu.Unlock()
+		binding, ok := cc.oscoreObservations[oscore.ExchangeTrackerKey(token)]
+		return binding.context, ok
+	})
+}
+
 func (cc *Conn) protectObservationResponse(resp *pool.Message) error {
 	if cc.oscoreProcessor == nil || resp.HasOption(message.OSCORE) ||
-		resp.Code() < codes.Created || resp.Code() >= 192 {
+		!codes.IsResponseClassCode(resp.Code()) {
 		return nil
 	}
 	key := oscore.ExchangeTrackerKey(resp.Token())
@@ -889,11 +1103,11 @@ func (cc *Conn) expireOSCORERequiredResponses() {
 
 func (cc *Conn) hasOSCOREResponseConsumer(token string) bool {
 	tokenValue := message.Token(token)
-	_, hasHandler := cc.tokenHandlerContainer.Load(tokenValue.Hash())
+	_, hasHandler := cc.tokenHandlerContainer.Load(string(tokenValue))
 	_, hasObservation := cc.oscoreObservations[token]
 	hasObservationConsumer := false
 	if cc.observationHandler != nil {
-		_, hasObservationConsumer = cc.observationHandler.GetObservation(tokenValue.Hash())
+		_, hasObservationConsumer = cc.observationHandler.GetObservationByToken(tokenValue)
 	}
 	hasTokenlessHandler := false
 	if token == "" {

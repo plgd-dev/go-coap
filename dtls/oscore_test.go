@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -731,6 +732,7 @@ func TestOSCOREDTLSObserveNotificationsAndCancellation(t *testing.T) {
 	)
 	require.NoError(t, err)
 	defer func() { require.NoError(t, cc.Close()) }()
+	waitForDTLSHandshake(t, cc)
 
 	received := make(chan string, 3)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -747,13 +749,20 @@ func TestOSCOREDTLSObserveNotificationsAndCancellation(t *testing.T) {
 		received <- string(body)
 	})
 	require.NoError(t, err)
-	waitForBody := func(expected string) {
+	// waitForBody waits for expected, the last of bodies; the bodies before
+	// it may be delivered first, in order, or be skipped.
+	waitForBody := func(bodies ...string) {
 		t.Helper()
+		expected := bodies[len(bodies)-1]
 		for {
 			select {
 			case body := <-received:
-				require.Equal(t, expected, body)
-				return
+				require.Contains(t, bodies, body)
+				if body == expected {
+					return
+				}
+				i := slices.Index(bodies, body)
+				bodies = bodies[i+1:]
 			case sendErr := <-notificationsSent:
 				if sendErr != nil {
 					require.NoError(t, sendErr)
@@ -773,8 +782,10 @@ func TestOSCOREDTLSObserveNotificationsAndCancellation(t *testing.T) {
 	}
 	waitForBody("initial")
 	close(sendNotifications)
-	waitForBody("notification-1")
-	waitForBody("notification-2")
+	// A notification that arrives while a callback still runs is kept, and
+	// a newer one supersedes it (RFC 7641 section 3.4), so notification-1
+	// may not be delivered: only the newest notification must be.
+	waitForBody("notification-1", "notification-2")
 	if notificationsSent != nil {
 		select {
 		case err := <-notificationsSent:
@@ -866,6 +877,28 @@ func TestOSCOREDTLSQBlock(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, responseBody, got)
 	cc.ReleaseMessage(getResponse)
+}
+
+// waitForDTLSHandshake establishes the DTLS session before a test starts the
+// time budget of its CoAP exchanges. dtls.Dial does not handshake; the client
+// session reader starts it lazily. On a loaded runner a lost loopback datagram
+// delays the handshake by the RFC 6347 section 4.2.4.1 retransmission timer
+// (1 s, doubled for each further loss), which must not be charged to the CoAP
+// exchanges under test. The budget tolerates three consecutive lost flights.
+func waitForDTLSHandshake(t *testing.T, cc *client.Conn) {
+	t.Helper()
+	dtlsConn, ok := cc.NetConn().(*piondtls.Conn)
+	require.True(t, ok, "unexpected DTLS client connection %T", cc.NetConn())
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	handshake := make(chan error, 1)
+	go func() { handshake <- dtlsConn.HandshakeContext(ctx) }()
+	select {
+	case err := <-handshake:
+		require.NoError(t, err)
+	case <-ctx.Done():
+		require.Fail(t, "DTLS handshake did not complete", "%v", ctx.Err())
+	}
 }
 
 func testOSCOREDTLSServerOptions() coapNet.DTLSServerOptions {

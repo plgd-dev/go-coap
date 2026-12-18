@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"unicode/utf8"
@@ -16,10 +17,25 @@ type Options []Option
 
 const maxPathValue = 255
 
+// MaxDecodedOptions is the maximum number of options that go-coap stores when
+// it decodes an incoming message (pool.Message decoding, used by the UDP, DTLS,
+// TCP and TLS connections, and OSCORE inner messages). Only stored options are
+// counted: elective options with an invalid value length (RFC 7252 section
+// 5.4.3) and option number 0 are skipped. Unrecognized option numbers are
+// stored, so they count toward the limit. A message that would store more
+// options is rejected with ErrTooManyOptions.
+//
+// This is a resource limit of this library, not a protocol maximum: RFC 7252
+// and RFC 8323 do not limit the number of options, so such a message is not
+// malformed per the RFCs.
+const MaxDecodedOptions = 1024
+
 // GetPathBufferSize gets the size of the buffer required to store path in URI-Path options.
+// Dot segments are resolved first, as SetPath does.
 //
 // If the path cannot be stored an error is returned.
 func GetPathBufferSize(path string) (int, error) {
+	path = removeDotSegments(path)
 	size := 0
 	for start := 0; start < len(path); {
 		subPath := path[start:]
@@ -42,10 +58,16 @@ func GetPathBufferSize(path string) (int, error) {
 
 func setPath(options Options, optionID OptionID, buf []byte, path string) (Options, int, error) {
 	if len(path) == 0 {
+		// "" leaves the path options unchanged, so callers such as
+		// pool.Message.SetupGet keep a path passed in the options.
 		return options, 0, nil
 	}
 	if path[0] == '/' {
 		path = path[1:]
+	}
+	if len(path) == 0 {
+		// "/" is the root path: it is encoded without any path option (RFC 7252, Section 6.4, step 8).
+		return options.Remove(optionID), 0, nil
 	}
 	requiredSize, err := GetPathBufferSize(path)
 	if err != nil {
@@ -56,49 +78,101 @@ func setPath(options Options, optionID OptionID, buf []byte, path string) (Optio
 	}
 	o := options.Remove(optionID)
 	encoded := 0
-	for start := 0; start < len(path); {
-		subPath := path[start:]
-		end := strings.Index(subPath, "/")
-		if end == 0 {
-			start++
-			continue
-		}
-		if end < 0 {
-			end = len(subPath)
-		}
+	// Keep every segment, including empty segments, so SetPath re-encodes
+	// the path returned by Path to the same options. The one exception is a
+	// single empty option: Path returns "/", which SetPath encodes as no
+	// option. Both forms address the root (RFC 7252, Section 6.5, steps 6-7).
+	for _, segment := range strings.Split(path, "/") {
 		data := buf[encoded:]
 		var enc int
 		var err error
-		o, enc, err = o.AddString(data, optionID, subPath[:end])
+		o, enc, err = o.AddString(data, optionID, segment)
 		if err != nil {
 			return o, -1, err
 		}
 		encoded += enc
-		start += end + 1
 	}
 	return o, encoded, nil
 }
 
 // SetPath splits path by '/' to URIPath options and copies it to buffer.
+// Empty segments are kept, so "/a/b", "/a//b", and "/a/b/" are distinct paths:
+// "/a/" encodes as the options "a" and "", and "/a//b" as "a", "", "b".
+// Normalize the path before calling SetPath if repeated or trailing slashes
+// should not be significant.
+// "/" removes all URIPath options (RFC 7252, Section 6.4, step 8), while ""
+// leaves the options unchanged.
 //
 // Returns modified options, number of used buf bytes and error if occurs.
 // On error, the original options remain unchanged.
 //
 // @note the url encoded into URIHost, URIPort, URIPath is expected to be
 // absolute (https://www.rfc-editor.org/rfc/rfc7252.txt)
+// Dot segments are resolved (RFC 7252, Section 6.4, step 2), so "." and ".."
+// are never encoded as option values (RFC 7252, Section 5.10.1).
+// The path is not percent-decoded: each segment is stored as it is, so
+// "%2E%2E" is the option value "%2E%2E", not "..". Decode a URI path
+// before passing it, as RFC 7252, Section 6.4, step 8 does.
 func (options Options) SetPath(buf []byte, path string) (Options, int, error) {
-	return setPath(options, URIPath, buf, path)
+	return setPath(options, URIPath, buf, removeDotSegments(path))
 }
 
 // SetLocationPath splits path by '/' to LocationPath options and copies it to buffer.
+// Empty segments are kept, "/" removes all LocationPath options and "" leaves
+// the options unchanged, as in SetPath.
 //
 // Returns modified options, number of used buf bytes and error if occurs.
 // On error, the original options remain unchanged.
 //
 // @note the url encoded into LocationPath is expected to be
 // absolute (https://www.rfc-editor.org/rfc/rfc7252.txt)
+// Dot segments are resolved as in SetPath (RFC 7252, Section 5.10.7).
 func (options Options) SetLocationPath(buf []byte, path string) (Options, int, error) {
-	return setPath(options, LocationPath, buf, path)
+	return setPath(options, LocationPath, buf, removeDotSegments(path))
+}
+
+func isDotSegment(segment string) bool {
+	return segment == "." || segment == ".."
+}
+
+// verifyStringOptValue reports whether data may be the value of option id:
+// a Uri-Path or Location-Path value must not be "." or ".." (RFC 7252,
+// Sections 5.10.1 and 5.10.7).
+func verifyStringOptValue(id OptionID, data []byte) bool {
+	if id != URIPath && id != LocationPath {
+		return true
+	}
+	return string(data) != "." && string(data) != ".."
+}
+
+// removeDotSegments resolves "." and ".." segments of an absolute path as
+// described in RFC 3986, Section 5.2.4. A relative path is resolved as if it
+// started with "/", so ".." never climbs above the root. Empty segments are
+// kept, as setPath keeps them. A path without dot segments is returned
+// unchanged.
+func removeDotSegments(path string) string {
+	segments := strings.Split(strings.TrimPrefix(path, "/"), "/")
+	if !slices.ContainsFunc(segments, isDotSegment) {
+		return path
+	}
+	resolved := make([]string, 0, len(segments))
+	for i, segment := range segments {
+		switch segment {
+		case ".":
+		case "..":
+			if len(resolved) > 0 {
+				resolved = resolved[:len(resolved)-1]
+			}
+		default:
+			resolved = append(resolved, segment)
+			continue
+		}
+		// a trailing dot segment leaves a trailing slash: "/a/b/.." -> "/a/"
+		if i == len(segments)-1 {
+			resolved = append(resolved, "")
+		}
+	}
+	return "/" + strings.Join(resolved, "/")
 }
 
 func (options Options) path(buf []byte, id OptionID) (int, error) {
@@ -109,10 +183,13 @@ func (options Options) path(buf []byte, id OptionID) (int, error) {
 	var needed int
 	for i := firstIdx; i < lastIdx; i++ {
 		// A '/' inside a segment would be indistinguishable from a segment separator once joined.
-		if bytes.IndexByte(options[i].Value, '/') >= 0 {
+		value := options[i].Value
+		if bytes.IndexByte(value, '/') >= 0 ||
+			len(value) == 1 && value[0] == '.' ||
+			len(value) == 2 && value[0] == '.' && value[1] == '.' {
 			return -1, ErrInvalidEncoding
 		}
-		needed += len(options[i].Value)
+		needed += len(value)
 		needed++
 	}
 
@@ -129,9 +206,12 @@ func (options Options) path(buf []byte, id OptionID) (int, error) {
 	return needed, nil
 }
 
-// Path joins URIPath options by '/' to the buf.
+// Path returns URIPath options joined by '/'. Invalid UTF-8, slash-containing
+// segments, and dot segments return ErrInvalidEncoding.
 //
-// Returns number of used buf bytes or error when occurs.
+// Path returns only the joined option values, not the path composed by
+// RFC 7252, Section 6.5: without URIPath options it returns "" and
+// ErrOptionNotFound, not "/". A single empty URIPath option returns "/".
 func (options Options) Path() (string, error) {
 	buf := make([]byte, 32)
 	m, err := options.path(buf, URIPath)
@@ -149,9 +229,11 @@ func (options Options) Path() (string, error) {
 	return string(buf), nil
 }
 
-// LocationPath joins Location-Path options by '/' to the buf.
+// LocationPath returns Location-Path options joined by '/'. Slash-containing
+// segments and dot segments return ErrInvalidEncoding.
 //
-// Returns number of used buf bytes or error when occurs.
+// As with Path, without Location-Path options it returns "" and
+// ErrOptionNotFound, not "/".
 func (options Options) LocationPath() (string, error) {
 	buf := make([]byte, 32)
 	m, err := options.path(buf, LocationPath)
@@ -266,32 +348,57 @@ func (options Options) Queries() ([]string, error) {
 	return q[:n], nil
 }
 
+// verifyStringOptLen reports whether a value of valueLen bytes fits the length
+// range of the option when it is a known string option (RFC 7252 section 5.10,
+// Table 4). The value of any other option is not checked.
+func verifyStringOptLen(id OptionID, valueLen int) bool {
+	def, ok := CoapOptionDefs[id]
+	if !ok || def.ValueFormat != ValueString {
+		return true
+	}
+	return valueLen >= int(def.MinLen) && valueLen <= int(def.MaxLen)
+}
+
 // SetBytes replaces/stores bytes of a option to options.
 //
 // Returns modified options, number of used buf bytes and error if occurs.
+// A known string option whose value length is outside its range is rejected
+// with ErrInvalidValueLength.
+// A Uri-Path or Location-Path value of "." or ".." is rejected with
+// ErrInvalidEncoding.
 func (options Options) SetBytes(buf []byte, id OptionID, data []byte) (Options, int, error) {
+	if !verifyStringOptLen(id, len(data)) {
+		return options, -1, ErrInvalidValueLength
+	}
+	if !verifyStringOptValue(id, data) {
+		return options, -1, ErrInvalidEncoding
+	}
 	if len(buf) < len(data) {
 		return options, len(data), ErrTooSmall
 	}
-	if id == URIPath && len(data) > maxPathValue {
-		return options, -1, ErrInvalidValueLength
-	}
 	copy(buf, data)
-	return options.Set(Option{ID: id, Value: buf[:len(data)]}), len(data), nil
+	return options.Set(Option{ID: id, Value: buf[:len(data):len(data)]}), len(data), nil
 }
 
 // AddBytes appends bytes of a option to options.
 //
 // Returns modified options, number of used buf bytes and error if occurs.
+// A known string option whose value length is outside its range is rejected
+// with ErrInvalidValueLength.
+// A Uri-Path or Location-Path value of "." or ".." is rejected with
+// ErrInvalidEncoding.
 func (options Options) AddBytes(buf []byte, id OptionID, data []byte) (Options, int, error) {
+	if !verifyStringOptLen(id, len(data)) {
+		return options, -1, ErrInvalidValueLength
+	}
+	if !verifyStringOptValue(id, data) {
+		return options, -1, ErrInvalidEncoding
+	}
 	if len(buf) < len(data) {
 		return options, len(data), ErrTooSmall
 	}
-	if id == URIPath && len(data) > maxPathValue {
-		return options, -1, ErrInvalidValueLength
-	}
 	copy(buf, data)
-	return options.Add(Option{ID: id, Value: buf[:len(data)]}), len(data), nil
+	return options.Add(Option{ID: id, Value: buf[:len(data):len(data)]}), len(data), nil
 }
 
 // GetBytes gets bytes of the first option with given id.
@@ -321,27 +428,39 @@ func (options Options) GetBytess(id OptionID, r [][]byte) (int, error) {
 	return idx, nil
 }
 
+// uint32OptionValue returns the value to encode for the uint option id. Only
+// the 24 least significant bits of an Observe value are kept, so the option
+// never exceeds its 3 bytes (RFC 7641 section 2).
+func uint32OptionValue(id OptionID, value uint32) uint32 {
+	if id == Observe {
+		return value & MaxObserve
+	}
+	return value
+}
+
 // AddUint32 appends uint32 option to options.
 //
 // Returns modified options, number of used buf bytes and error if occurs.
+// Only the 24 least significant bits of an Observe value are used.
 func (options Options) AddUint32(buf []byte, id OptionID, value uint32) (Options, int, error) {
-	enc, err := EncodeUint32(buf, value)
+	enc, err := EncodeUint32(buf, uint32OptionValue(id, value))
 	if err != nil {
 		return options, enc, err
 	}
-	o := options.Add(Option{ID: id, Value: buf[:enc]})
+	o := options.Add(Option{ID: id, Value: buf[:enc:enc]})
 	return o, enc, err
 }
 
 // SetUint32  replaces/stores uint32 option to options.
 //
 // Returns modified options, number of used buf bytes and error if occurs.
+// Only the 24 least significant bits of an Observe value are used.
 func (options Options) SetUint32(buf []byte, id OptionID, value uint32) (Options, int, error) {
-	enc, err := EncodeUint32(buf, value)
+	enc, err := EncodeUint32(buf, uint32OptionValue(id, value))
 	if err != nil {
 		return options, enc, err
 	}
-	o := options.Set(Option{ID: id, Value: buf[:enc]})
+	o := options.Set(Option{ID: id, Value: buf[:enc:enc]})
 	return o, enc, err
 }
 
@@ -350,7 +469,17 @@ func (options Options) SetContentFormat(buf []byte, contentFormat MediaType) (Op
 	return options.SetUint32(buf, ContentFormat, uint32(contentFormat))
 }
 
+// MaxObserve is the maximum value of the Observe option. The option value is
+// limited to 3 bytes (RFC 7641 section 2).
+const MaxObserve = max3ByteNumber
+
 // SetObserve sets Observe option.
+//
+// Only the 24 least significant bits of observe are used, so a notification
+// built from a strictly increasing counter wraps as the freshness comparison
+// of RFC 7641 section 3.4 expects; section 4.4 limits how fast that counter
+// may advance. The masking is meant for the sequence number of a
+// notification: a request carries only 0 (register) or 1 (deregister).
 func (options Options) SetObserve(buf []byte, observe uint32) (Options, int, error) {
 	return options.SetUint32(buf, Observe, observe)
 }
@@ -540,6 +669,11 @@ func (options Options) Marshal(buf []byte) (int, error) {
 }
 
 // Unmarshal unmarshals data bytes to options and returns the number of consumed bytes.
+// Skipped options are not stored: options whose definition has the
+// ValueUnknown format, elective options with an invalid value length and
+// option number 0. Option numbers missing from optionDefs are stored. It
+// returns ErrOptionsTooSmall when the capacity of options is too small for the
+// stored options.
 func (options *Options) Unmarshal(data []byte, optionDefs map[OptionID]OptionDef) (int, error) {
 	prev := 0
 	processed := 0
@@ -586,15 +720,17 @@ func (options *Options) Unmarshal(data []byte, optionDefs map[OptionID]OptionDef
 		if err != nil {
 			return -1, fmt.Errorf("%w: %w", ErrOptionNotFound, err)
 		}
-		proc, err = option.Unmarshal(data[:length], optionDefs, oid)
+		proc, err = option.Unmarshal(data[:length:length], optionDefs, oid)
 		if err != nil {
 			return -1, err
 		}
 
-		if cap(*options) == len(*options) {
-			return -1, ErrOptionsTooSmall
-		}
+		// Options skipped by Option.Unmarshal (left with ID 0) are not
+		// stored, so they do not need room in the buffer.
 		if option.ID != 0 {
+			if cap(*options) == len(*options) {
+				return -1, ErrOptionsTooSmall
+			}
 			(*options) = append(*options, option)
 		}
 
@@ -626,7 +762,7 @@ func (options Options) ResetOptionsTo(buf []byte, in Options) (Options, int, err
 		used += len(o.Value)
 		opts = opts.Add(Option{
 			ID:    o.ID,
-			Value: buf[:len(o.Value)],
+			Value: buf[:len(o.Value):len(o.Value)],
 		})
 		buf = buf[len(o.Value):]
 	}

@@ -73,7 +73,7 @@ func TestQBlockFreshObserveRegistrationInvalidatesTerminalBody(t *testing.T) {
 	request.SetObserve(0)
 	require.NoError(t, request.SetPath("/observe"))
 	require.NoError(t, request.SetRequestTag([]byte("same-tag")))
-	require.NoError(t, b.registerQObservation(request, nil, SZX16))
+	require.NoError(t, b.registerQObservation(request, nil, SZX16, nil))
 
 	terminal := pool.NewMessage(context.Background())
 	terminal.SetCode(codes.NotFound)
@@ -131,7 +131,7 @@ func TestQBlockObserveCancellationDuringNotificationSnapshot(t *testing.T) {
 			request.SetCode(codes.GET)
 			request.SetToken([]byte("observe"))
 			request.SetObserve(0)
-			require.NoError(t, b.registerQObservation(request, nil, SZX16))
+			require.NoError(t, b.registerQObservation(request, nil, SZX16, nil))
 
 			notification := pool.NewMessage(context.Background())
 			notification.SetCode(codes.Content)
@@ -142,7 +142,7 @@ func TestQBlockObserveCancellationDuringNotificationSnapshot(t *testing.T) {
 				beforeRead: func() {
 					b.CancelQBlockObservation(request.Token(), nil)
 					if replace {
-						require.NoError(t, b.registerQObservation(request, nil, SZX16))
+						require.NoError(t, b.registerQObservation(request, nil, SZX16, nil))
 						replacement := pool.NewMessage(context.Background())
 						replacement.SetCode(codes.Content)
 						replacement.SetType(message.NonConfirmable)
@@ -192,7 +192,7 @@ func TestQBlockSupersededNotificationCannotScheduleOldContinuation(t *testing.T)
 	request.SetCode(codes.GET)
 	request.SetToken([]byte("observe-race"))
 	request.SetObserve(0)
-	require.NoError(t, b.registerQObservation(request, nil, SZX16))
+	require.NoError(t, b.registerQObservation(request, nil, SZX16, nil))
 
 	makeNotification := func(value byte, mode message.Type, size int) *pool.Message {
 		response := pool.NewMessage(context.Background())
@@ -240,7 +240,7 @@ func TestQBlockObservationCancellationAndReplacementSchedulingAreOrdered(t *test
 	request.SetCode(codes.GET)
 	request.SetToken([]byte("observe-cancel-race"))
 	request.SetObserve(0)
-	require.NoError(t, b.registerQObservation(request, nil, SZX16))
+	require.NoError(t, b.registerQObservation(request, nil, SZX16, nil))
 
 	notification := func(value byte) *pool.Message {
 		response := pool.NewMessage(context.Background())
@@ -259,7 +259,7 @@ func TestQBlockObservationCancellationAndReplacementSchedulingAreOrdered(t *test
 
 	b.CancelQBlockObservation(request.Token(), nil)
 	require.False(t, <-cc.lockWasFree, "job cancellation must run under the sender lock")
-	require.NoError(t, b.registerQObservation(request, nil, SZX16))
+	require.NoError(t, b.registerQObservation(request, nil, SZX16, nil))
 	handled, err = b.WriteNotification(notification(2), nil)
 	require.NoError(t, err)
 	require.True(t, handled)
@@ -311,8 +311,9 @@ func TestQBlockObserveRecoveryIsNotRegistrationTerminal(t *testing.T) {
 			sequence := uint32(10)
 			response := pool.NewMessage(context.Background())
 			response.SetCode(code)
-			response.SetToken([]byte("recovery"))
-			exchange := &qObserveExchange{messages: []*pool.Message{response}}
+			response.SetToken([]byte("r1"))
+			// The response answers the request for the missing payloads, r1.
+			exchange := &qRefusalExchange{t: t, steps: []qRefusalStep{{timeout: true}, {msg: response}}}
 			got, err := b.ReceiveQBlock2(request, SZX16, exchange,
 				qObservePayload(t, SZX16, 0, 48, 1, &sequence))
 			require.Nil(t, got)

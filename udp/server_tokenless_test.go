@@ -252,12 +252,17 @@ func TestServerBlock1HandlerUsesFinalToken(t *testing.T) {
 	})))
 	c := newTokenlessTestServer(t, m)
 
+	// Blocks with different tokens are tied to one body only by the Request-Tag (RFC 9175 §3.5.1).
+	requestTag := message.Option{ID: message.RequestTag, Value: []byte("upload1")}
 	first := c.doWithToken(codes.PUT, "put", firstToken, bytes.Repeat([]byte{1}, 1024),
-		blockOption(t, message.Block1, 0, true))
+		blockOption(t, message.Block1, 0, true), requestTag)
 	require.Equal(t, codes.Continue, first.Code)
 	require.Equal(t, firstToken, first.Token)
-	last := c.doWithToken(codes.PUT, "put", finalToken, []byte("last"),
+	untagged := c.doWithToken(codes.PUT, "put", message.Token{3}, []byte("stray"),
 		blockOption(t, message.Block1, 1, false))
+	require.Equal(t, codes.RequestEntityIncomplete, untagged.Code)
+	last := c.doWithToken(codes.PUT, "put", finalToken, []byte("last"),
+		blockOption(t, message.Block1, 1, false), requestTag)
 	require.Equal(t, codes.Changed, last.Code)
 	require.Equal(t, finalToken, last.Token)
 	require.Equal(t, finalToken, <-tokens)

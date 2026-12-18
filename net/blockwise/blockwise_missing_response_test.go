@@ -84,7 +84,7 @@ func TestBlock2BodyMethodContinuationRequiresStoredResponse(t *testing.T) {
 						require.Equal(t, body[:testBlock1Size], payload)
 					}
 					if scenario.kind == expired {
-						r.bw.sendingMessagesCache.Range(func(_ uint64, el *cache.Element[*sendingMessage]) bool {
+						r.bw.sendingMessagesCache.Range(func(_ blockwiseKey, el *cache.Element[*sendingMessage]) bool {
 							el.ValidUntil.Store(time.Now().Add(-time.Second))
 							return true
 						})

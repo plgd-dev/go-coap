@@ -3,8 +3,10 @@ package blockwise
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"sync"
 	"testing"
 	"time"
@@ -53,9 +55,18 @@ func fromPoolMessage(m *pool.Message) *testmessage {
 	if len(opts) == 0 {
 		opts = nil
 	}
+	ctx := m.Context()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Value(responseFailureKey{}) != nil {
+		// The context Do gives the request while it waits for the response;
+		// the requests of these tests have the background context.
+		ctx = context.Background()
+	}
 	return &testmessage{
 		code:     m.Code(),
-		ctx:      m.Context(),
+		ctx:      ctx,
 		token:    m.Token(),
 		options:  opts,
 		payload:  m.Body(),
@@ -65,6 +76,8 @@ func fromPoolMessage(m *pool.Message) *testmessage {
 
 type testClient struct {
 	p *pool.Pool
+	// acquired holds the messages acquired and not released yet.
+	acquired sync.Map
 }
 
 func newTestClient() *testClient {
@@ -74,20 +87,42 @@ func newTestClient() *testClient {
 }
 
 func (c *testClient) AcquireMessage(ctx context.Context) *pool.Message {
-	return c.p.AcquireMessage(ctx)
+	m := c.p.AcquireMessage(ctx)
+	c.acquired.Store(m, struct{}{})
+	return m
 }
 
 func (c *testClient) ReleaseMessage(m *pool.Message) {
+	c.acquired.Delete(m)
 	c.p.ReleaseMessage(m)
+}
+
+// acquiredMessages counts the messages acquired and not released yet.
+func (c *testClient) acquiredMessages() int {
+	n := 0
+	c.acquired.Range(func(any, any) bool {
+		n++
+		return true
+	})
+	return n
 }
 
 func makeDo[C Client](t *testing.T, sender, receiver *BlockWise[C], senderMaxSZX SZX, senderMaxMessageSize uint32, receiverMaxSZX SZX, receiverMaxMessageSize uint32, next func(*responsewriter.ResponseWriter[C], *pool.Message)) func(*pool.Message) (*pool.Message, error) {
 	return func(req *pool.Message) (*pool.Message, error) {
 		c := make(chan *pool.Message)
+		var requestTag []byte
 		go func() {
 			var roReq *pool.Message
 			roReq = req
 			for {
+				if roReq.HasOption(message.RequestTag) {
+					tag, err := roReq.RequestTag()
+					assert.NoError(t, err)
+					if requestTag == nil {
+						requestTag = append([]byte(nil), tag...)
+					}
+					assert.Equal(t, requestTag, tag)
+				}
 				var resp *pool.Message
 				receiverResp := responsewriter.New(receiver.cc.AcquireMessage(roReq.Context()), receiver.cc)
 				receiver.Handle(receiverResp, roReq, senderMaxSZX, senderMaxMessageSize, nil, next)
@@ -112,6 +147,11 @@ func makeDo[C Client](t *testing.T, sender, receiver *BlockWise[C], senderMaxSZX
 func TestBlockWiseDo(t *testing.T) {
 	sender := New(newTestClient(), time.Second*3600, func(err error) { t.Log(err) }, nil)
 	receiver := New(newTestClient(), time.Second*3600, func(err error) { t.Log(err) }, nil)
+	getETag := func(size int) []byte {
+		etag, err := message.GetETag(bytes.NewReader(make([]byte, size)))
+		require.NoError(t, err)
+		return etag
+	}
 	type args struct {
 		r              *testmessage
 		szx            SZX
@@ -304,6 +344,7 @@ func TestBlockWiseDo(t *testing.T) {
 			want: &testmessage{
 				ctx:     context.Background(),
 				token:   []byte{2},
+				options: message.Options{{ID: message.ETag, Value: getETag(399)}},
 				code:    codes.Content,
 				payload: memfile.New(make([]byte, 399)),
 			},
@@ -312,7 +353,10 @@ func TestBlockWiseDo(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := sender.Do(toPoolMessage(tt.args.r), tt.args.szx, uint32(tt.args.maxMessageSize), nil, tt.args.do)
+			req := toPoolMessage(tt.args.r)
+			got, err := sender.Do(req, tt.args.szx, uint32(tt.args.maxMessageSize), nil, tt.args.do)
+			require.False(t, req.HasOption(message.RequestTag),
+				"generated Request-Tag must not leak into the caller's message")
 			if tt.wantErr {
 				require.Error(t, err)
 				return
@@ -323,6 +367,71 @@ func TestBlockWiseDo(t *testing.T) {
 			require.Empty(t, sendingMessagesCache)
 			require.NoError(t, err)
 			assert.Equal(t, tt.want, fromPoolMessage(got))
+		})
+	}
+}
+
+// Only the first Block2 block of a notification is a notification (RFC 7959
+// §2.6), also when the server repeats Observe in the later blocks.
+func TestBlockWiseFetchObserveDoKeepsObservationToken(t *testing.T) {
+	for _, observeInEveryBlock := range []bool{false, true} {
+		t.Run(fmt.Sprintf("observeInEveryBlock=%t", observeInEveryBlock), func(t *testing.T) {
+			sender := New(newTestClient(), time.Hour, func(err error) { t.Error(err) }, nil)
+			receiver := New(newTestClient(), time.Hour, func(err error) { t.Error(err) }, nil)
+			token := message.Token{0x42}
+			responseBody := bytes.Repeat([]byte("fetch-observe"), 32)
+			handlerCalls := 0
+			req := pool.NewMessage(context.Background())
+			req.SetCode(codes.FETCH)
+			req.SetToken(token)
+			require.NoError(t, req.SetPath("/resource"))
+			req.SetContentFormat(message.AppJSON)
+			req.SetObserve(0)
+			req.SetBody(bytes.NewReader([]byte("query")))
+
+			remote := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5683}
+			do := func(req *pool.Message) (*pool.Message, error) {
+				for {
+					receiverResponse := responsewriter.New(receiver.cc.AcquireMessage(req.Context()), receiver.cc)
+					receiver.Handle(receiverResponse, req, SZX128, 1024, remote,
+						func(w *responsewriter.ResponseWriter[*testClient], r *pool.Message) {
+							handlerCalls++
+							require.Equal(t, codes.FETCH, r.Code())
+							body, readErr := r.ReadBody()
+							require.NoError(t, readErr)
+							require.Equal(t, []byte("query"), body)
+							require.NoError(t, w.SetResponse(codes.Content, message.AppOctets, bytes.NewReader(responseBody)))
+							w.Message().SetToken(r.Token())
+							w.Message().SetObserve(1)
+						})
+					if observeInEveryBlock {
+						// Some servers repeat Observe in every Block2 response.
+						receiverResponse.Message().SetObserve(1)
+					}
+					clientResponse := responsewriter.New(sender.cc.AcquireMessage(req.Context()), sender.cc)
+					var response *pool.Message
+					sender.Handle(clientResponse, receiverResponse.Message(), SZX128, 1024, remote,
+						func(_ *responsewriter.ResponseWriter[*testClient], r *pool.Message) {
+							response = r
+						})
+					if response != nil {
+						return response, nil
+					}
+					req = clientResponse.Message()
+					// RFC 7252 §5.3.1: the observation token stays in use, so continuations need their own.
+					require.NotEqual(t, token, req.Token(), "Block2 continuation must not reuse the observation token")
+				}
+			}
+
+			got, err := sender.Do(req, SZX128, 1024, remote, do)
+			require.NoError(t, err)
+			defer sender.cc.ReleaseMessage(got)
+			require.Equal(t, token, got.Token(), "reassembled FETCH Observe notification must carry the observation token")
+			require.Equal(t, codes.Content, got.Code())
+			body, err := got.ReadBody()
+			require.NoError(t, err)
+			require.Equal(t, responseBody, body)
+			require.Equal(t, 1, handlerCalls, "Block2 continuations must use the cached FETCH response")
 		})
 	}
 }
@@ -556,13 +665,36 @@ func TestDecodeBlockOption(t *testing.T) {
 	}
 }
 
-func makeWriteReq[C Client](sender, receiver *BlockWise[C], senderMaxSZX SZX, senderMaxMessageSize uint32, receiverMaxSZX SZX, receiverMaxMessageSize uint32, next func(*responsewriter.ResponseWriter[C], *pool.Message)) func(*pool.Message) error {
+// writeReqLimits holds the block size and message size limits of both peers used by makeWriteReq.
+type writeReqLimits struct {
+	senderMaxSZX           SZX
+	senderMaxMessageSize   uint32
+	receiverMaxSZX         SZX
+	receiverMaxMessageSize uint32
+}
+
+func makeWriteReq[C Client](t *testing.T, sender, receiver *BlockWise[C], limits writeReqLimits, next func(*responsewriter.ResponseWriter[C], *pool.Message)) func(*pool.Message) error {
+	senderMaxSZX, senderMaxMessageSize := limits.senderMaxSZX, limits.senderMaxMessageSize
+	receiverMaxSZX, receiverMaxMessageSize := limits.receiverMaxSZX, limits.receiverMaxMessageSize
 	return func(req *pool.Message) error {
 		c := make(chan bool, 1)
+		// done is closed when the goroutine returns, so it does not log
+		// through t after the test ended.
+		done := make(chan struct{})
+		var requestTag []byte
 		go func() {
+			defer close(done)
 			var roReq *pool.Message
 			roReq = req
 			for {
+				if roReq.HasOption(message.RequestTag) {
+					tag, err := roReq.RequestTag()
+					assert.NoError(t, err)
+					if requestTag == nil {
+						requestTag = append([]byte(nil), tag...)
+					}
+					assert.Equal(t, requestTag, tag)
+				}
 				receiverResp := responsewriter.New(receiver.cc.AcquireMessage(roReq.Context()), receiver.cc)
 				receiver.Handle(receiverResp, roReq, senderMaxSZX, senderMaxMessageSize, nil, func(w *responsewriter.ResponseWriter[C], r *pool.Message) {
 					defer close(c)
@@ -589,6 +721,7 @@ func makeWriteReq[C Client](sender, receiver *BlockWise[C], senderMaxSZX SZX, se
 			}
 		}()
 		<-c
+		<-done
 		return nil
 	}
 }
@@ -619,7 +752,7 @@ func TestBlockWiseWriteTestMessage(t *testing.T) {
 				},
 				szx:            SZX16,
 				maxMessageSize: SZX16.Size(),
-				writetestmessage: makeWriteReq(sender, receiver, SZX16, uint32(SZX16.Size()), SZX16, uint32(SZX16.Size()), func(_ *responsewriter.ResponseWriter[*testClient], r *pool.Message) {
+				writetestmessage: makeWriteReq(t, sender, receiver, writeReqLimits{SZX16, uint32(SZX16.Size()), SZX16, uint32(SZX16.Size())}, func(_ *responsewriter.ResponseWriter[*testClient], r *pool.Message) {
 					require.Failf(t, "Unexpected msg", "Received unexpected message: %+v", r)
 				}),
 			},
@@ -636,7 +769,7 @@ func TestBlockWiseWriteTestMessage(t *testing.T) {
 				},
 				szx:            SZX16,
 				maxMessageSize: SZX16.Size(),
-				writetestmessage: makeWriteReq(sender, receiver, SZX16, uint32(SZX16.Size()), SZX1024, uint32(SZX1024.Size()), func(_ *responsewriter.ResponseWriter[*testClient], r *pool.Message) {
+				writetestmessage: makeWriteReq(t, sender, receiver, writeReqLimits{SZX16, uint32(SZX16.Size()), SZX1024, uint32(SZX1024.Size())}, func(_ *responsewriter.ResponseWriter[*testClient], r *pool.Message) {
 					require.Equal(t, &testmessage{
 						ctx:     context.Background(),
 						token:   []byte{2},
@@ -659,7 +792,7 @@ func TestBlockWiseWriteTestMessage(t *testing.T) {
 				},
 				szx:            SZXBERT,
 				maxMessageSize: SZXBERT.Size() * 2,
-				writetestmessage: makeWriteReq(sender, receiver, SZXBERT, uint32(SZXBERT.Size()*2), SZXBERT, uint32(SZXBERT.Size()*5), func(_ *responsewriter.ResponseWriter[*testClient], r *pool.Message) {
+				writetestmessage: makeWriteReq(t, sender, receiver, writeReqLimits{SZXBERT, uint32(SZXBERT.Size() * 2), SZXBERT, uint32(SZXBERT.Size() * 5)}, func(_ *responsewriter.ResponseWriter[*testClient], r *pool.Message) {
 					require.Equal(t, &testmessage{
 						ctx:     context.Background(),
 						token:   []byte{'B', 'E', 'R', 'T'},
@@ -674,7 +807,10 @@ func TestBlockWiseWriteTestMessage(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			err := sender.WriteMessage(toPoolMessage(tt.args.r), tt.args.szx, uint32(tt.args.maxMessageSize), nil, tt.args.writetestmessage)
+			req := toPoolMessage(tt.args.r)
+			err := sender.WriteMessage(req, tt.args.szx, uint32(tt.args.maxMessageSize), nil, tt.args.writetestmessage)
+			require.False(t, req.HasOption(message.RequestTag),
+				"generated Request-Tag must not leak into the caller's message")
 			if tt.wantErr {
 				require.Error(t, err)
 				return
@@ -795,7 +931,7 @@ func testReceivingMessagesCacheConcurrentLimit(t *testing.T, limit int) {
 			defer bw.cc.ReleaseMessage(req)
 			req.SetToken(message.Token{byte(i)})
 			<-start
-			_, closeFn, err := bw.getCachedReceivedMessage(nil, req, receivedBlock{exchangeKey: req.Token().Hash()}, time.Now().Add(time.Hour))
+			_, closeFn, err := bw.getCachedReceivedMessage(nil, req, receivedBlock{exchangeKey: tokenExchangeKey(req.Token())}, time.Now().Add(time.Hour))
 			if err == nil {
 				closeFn()
 			}
@@ -827,7 +963,7 @@ func TestReceivingMessagesCacheReusesExistingAndExpiredEntries(t *testing.T) {
 	req := bw.cc.AcquireMessage(context.Background())
 	defer bw.cc.ReleaseMessage(req)
 	req.SetToken(message.Token{1})
-	key := req.Token().Hash()
+	key := tokenExchangeKey(req.Token())
 	msg, closeFn, err := bw.getCachedReceivedMessage(nil, req, receivedBlock{exchangeKey: key}, time.Now().Add(time.Hour))
 	require.NoError(t, err)
 	closeFn()
@@ -839,10 +975,41 @@ func TestReceivingMessagesCacheReusesExistingAndExpiredEntries(t *testing.T) {
 
 	bw.receivingMessagesCache.Load(key).ValidUntil.Store(time.Now().Add(-time.Second))
 	req.SetToken(message.Token{2})
-	_, closeFn, err = bw.getCachedReceivedMessage(nil, req, receivedBlock{exchangeKey: req.Token().Hash()}, time.Now().Add(time.Hour))
+	_, closeFn, err = bw.getCachedReceivedMessage(nil, req, receivedBlock{exchangeKey: tokenExchangeKey(req.Token())}, time.Now().Add(time.Hour))
 	require.NoError(t, err)
 	closeFn()
 	require.Equal(t, 1, bw.receivingMessagesCache.Length())
+}
+
+func TestDoKeepsPartialBlock2UntilReturn(t *testing.T) {
+	cc := newTestClient()
+	bw := New(cc, time.Millisecond, func(error) {}, nil)
+	req := cc.AcquireMessage(context.Background())
+	defer cc.ReleaseMessage(req)
+	req.SetCode(codes.GET)
+	req.SetToken(message.Token{1})
+	require.NoError(t, req.SetPath("/resource"))
+	block := receivedBlock{exchangeKey: tokenExchangeKey(req.Token()), blockType: message.Block2}
+
+	_, err := bw.Do(req, SZX16, uint32(SZX16.Size()), nil, func(r *pool.Message) (*pool.Message, error) {
+		validUntil := bw.getValidUntil(block, r)
+		require.True(t, validUntil.IsZero())
+		_, closeFn, err := bw.getCachedReceivedMessage(nil, r, block, validUntil)
+		require.NoError(t, err)
+		closeFn()
+
+		bw.CheckExpirations(time.Now().Add(time.Hour))
+		require.NotNil(t, bw.sendingMessagesCache.Load(block.exchangeKey))
+		require.NotNil(t, bw.receivingMessagesCache.Load(block.exchangeKey))
+		return nil, context.Canceled
+	})
+	require.ErrorIs(t, err, context.Canceled)
+	require.Zero(t, bw.sendingMessagesCache.Length())
+	require.Zero(t, bw.receivingMessagesCache.Length())
+
+	_, _, err = bw.getCachedReceivedMessage(nil, req, block, time.Time{})
+	require.ErrorIs(t, err, errNoPairedRequest)
+	require.Zero(t, bw.receivingMessagesCache.Length())
 }
 
 func TestBlock1MissingBlocksAndRetransmission(t *testing.T) {
@@ -905,4 +1072,131 @@ func TestBlock1MissingBlocksAndRetransmission(t *testing.T) {
 			require.Zero(t, bw.receivingMessagesCache.Length())
 		})
 	}
+}
+
+// failingSeeker is a body whose size cannot be determined.
+type failingSeeker struct{}
+
+var errFailingSeek = errors.New("seek failed")
+
+func (failingSeeker) Read([]byte) (int, error) { return 0, io.EOF }
+
+func (failingSeeker) Seek(int64, int) (int64, error) { return 0, errFailingSeek }
+
+func TestAddBlock1RequestTagIfRequired(t *testing.T) {
+	newReq := func(code codes.Code, payloadSize int64) *pool.Message {
+		req := pool.NewMessage(context.Background())
+		req.SetCode(code)
+		if payloadSize > 0 {
+			req.SetBody(bytes.NewReader(make([]byte, payloadSize)))
+		}
+		return req
+	}
+	tests := []struct {
+		name    string
+		req     *pool.Message
+		wantTag bool
+	}{
+		{name: "GET", req: newReq(codes.GET, 2*SZX16.Size())},
+		{name: "response code", req: newReq(codes.Content, 2*SZX16.Size())},
+		{name: "single block PUT", req: newReq(codes.PUT, SZX16.Size())},
+		{name: "multi block PUT", req: newReq(codes.PUT, SZX16.Size()+1), wantTag: true},
+		{name: "multi block POST", req: newReq(codes.POST, 2*SZX16.Size()), wantTag: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cleanup, err := addBlock1RequestTagIfRequired(tt.req, SZX16, uint32(SZX1024.Size()))
+			require.NoError(t, err)
+			require.Equal(t, tt.wantTag, tt.req.HasOption(message.RequestTag))
+			if tt.wantTag {
+				tag, err := tt.req.RequestTag()
+				require.NoError(t, err)
+				require.NotEmpty(t, tag)
+			}
+			cleanup()
+			require.False(t, tt.req.HasOption(message.RequestTag))
+		})
+	}
+
+	t.Run("one BERT block", func(t *testing.T) {
+		for _, tt := range []struct {
+			size    int64
+			wantTag bool
+		}{{size: 1500}, {size: 3000, wantTag: true}} {
+			req := newReq(codes.PUT, tt.size)
+			cleanup, err := addBlock1RequestTagIfRequired(req, SZXBERT, 2048)
+			require.NoError(t, err)
+			require.Equal(t, tt.wantTag, req.HasOption(message.RequestTag))
+			cleanup()
+		}
+	})
+
+	t.Run("existing tag is kept", func(t *testing.T) {
+		req := newReq(codes.PUT, 2*SZX16.Size())
+		require.NoError(t, req.SetRequestTag([]byte("app")))
+		cleanup, err := addBlock1RequestTagIfRequired(req, SZX16, uint32(SZX1024.Size()))
+		require.NoError(t, err)
+		cleanup()
+		tag, err := req.RequestTag()
+		require.NoError(t, err)
+		require.Equal(t, []byte("app"), tag)
+	})
+
+	t.Run("body size error", func(t *testing.T) {
+		req := newReq(codes.PUT, 0)
+		req.SetBody(failingSeeker{})
+		cleanup, err := addBlock1RequestTagIfRequired(req, SZX16, uint32(SZX1024.Size()))
+		require.ErrorIs(t, err, errFailingSeek)
+		require.Nil(t, cleanup)
+		require.False(t, req.HasOption(message.RequestTag))
+	})
+}
+
+func TestBlockWiseRequestTagBodySizeError(t *testing.T) {
+	bw := New(newTestClient(), time.Hour, func(err error) { t.Log(err) }, nil)
+	newReq := func() *pool.Message {
+		req := pool.NewMessage(context.Background())
+		req.SetCode(codes.PUT)
+		req.SetToken(message.Token{1})
+		req.SetBody(failingSeeker{})
+		return req
+	}
+
+	_, err := bw.Do(newReq(), SZX16, uint32(SZX16.Size()), nil, func(*pool.Message) (*pool.Message, error) {
+		require.Fail(t, "request must not be sent")
+		return nil, nil //nolint:nilnil
+	})
+	require.ErrorIs(t, err, errFailingSeek)
+
+	err = bw.WriteMessage(newReq(), SZX16, uint32(SZX16.Size()), nil, func(*pool.Message) error {
+		require.Fail(t, "request must not be sent")
+		return nil
+	})
+	require.ErrorIs(t, err, errFailingSeek)
+}
+
+func TestBlockWiseDoTagsMultiBlockBody(t *testing.T) {
+	sender := New(newTestClient(), time.Hour, func(err error) { t.Log(err) }, nil)
+	receiver := New(newTestClient(), time.Hour, func(err error) { t.Log(err) }, nil)
+	inner := makeDo(t, sender, receiver, SZX16, uint32(SZX16.Size()), SZX16, uint32(SZX16.Size()),
+		func(w *responsewriter.ResponseWriter[*testClient], r *pool.Message) {
+			w.SetMessage(toPoolMessage(&testmessage{ctx: context.Background(), token: r.Token(), code: codes.Changed}))
+		})
+	var tag []byte
+	do := func(req *pool.Message) (*pool.Message, error) {
+		tag, _ = req.RequestTag()
+		tag = append([]byte(nil), tag...)
+		return inner(req)
+	}
+
+	req := pool.NewMessage(context.Background())
+	req.SetCode(codes.PUT)
+	req.SetToken(message.Token{0x01})
+	req.MustSetPath("/resource")
+	req.SetBody(bytes.NewReader(make([]byte, 3*SZX16.Size())))
+	resp, err := sender.Do(req, SZX16, uint32(SZX16.Size()), nil, do)
+	require.NoError(t, err)
+	require.Equal(t, codes.Changed, resp.Code())
+	require.NotEmpty(t, tag, "a multi-block body must carry a Request-Tag (RFC 9175 section 3.5.1)")
+	require.False(t, req.HasOption(message.RequestTag), "the generated tag must be removed from the caller's message")
 }

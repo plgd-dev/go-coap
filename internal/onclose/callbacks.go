@@ -2,8 +2,8 @@ package onclose
 
 import "sync"
 
-// Callbacks invokes each registered callback once when shutdown begins.
-// Callbacks registered after shutdown begins run immediately.
+// Callbacks invokes each registered callback once when Close is called.
+// Callbacks registered after Close is called run immediately.
 type Callbacks struct {
 	mu        sync.Mutex
 	closed    bool

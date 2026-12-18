@@ -35,6 +35,7 @@ type OptionID uint16
    |     |    |   |   |   |                |        |        | below)  |
    |   4 |    |   |   | x | ETag           | opaque | 1-8    | (none)  |
    |   5 | x  |   |   |   | If-None-Match  | empty  | 0      | (none)  |
+   |   6 |    | x | - |   | Observe        | uint   | 0-3    | (none)  |
    |   7 | x  | x | - |   | Uri-Port       | uint   | 0-2    | (see    |
    |     |    |   |   |   |                |        |        | below)  |
    |   8 |    |   |   | x | Location-Path  | string | 0-255  | (none)  |
@@ -56,7 +57,13 @@ type OptionID uint16
    |  39 | x  | x | - |   | Proxy-Scheme   | string | 1-255  | (none)  |
    |  60 |    |   | x |   | Size1          | uint   | 0-4    | (none)  |
    | 252 |    |   | x |   | Echo           | opaque | 1-40   | (none)  |
+   | 258 |    | x | - |   | No-Response    | uint   | 0-1    | 0       |
    | 292 |    |   |   | x | Request-Tag    | opaque | 0-8    | (none)  |
+   |2049 | x  |   |   |   | OCF-Accept-    | uint   | 2      | (none)  |
+   |     |    |   |   |   | Content-Format-|        |        |         |
+   |     |    |   |   |   | Version        |        |        |         |
+   |2053 | x  |   |   |   | OCF-Content-   | uint   | 2      | (none)  |
+   |     |    |   |   |   | Format-Version |        |        |         |
    +-----+----+---+---+---+----------------+--------+--------+---------+
    C=Critical, U=Unsafe, N=NoCacheKey, R=Repeatable
 */
@@ -92,6 +99,21 @@ const (
 	Echo          OptionID = 252
 	NoResponse    OptionID = 258
 	RequestTag    OptionID = 292
+
+	// OCFAcceptContentFormatVersion and OCFContentFormatVersion are the
+	// critical options OCF devices (e.g. IoTivity-Lite) send with every
+	// request. Their numbers come from the IANA CoAP Option Numbers registry
+	// (reference Michael_Koster, for OCF); their format, a uint of exactly
+	// 2 bytes (e.g. 0x0800 for OCF 1.0), comes from the OCF Core
+	// Specification section 12.2.5. They must be recognized to not be
+	// rejected as unknown critical options (RFC 7252 section 5.4.1).
+	//
+	// go-coap only parses them and validates their length: a value that is
+	// not exactly 2 bytes long makes the option unrecognized (RFC 7252
+	// section 5.4.3). Choosing and acting on the content format version
+	// (OCF Core Specification section 12.2.6) is up to the application.
+	OCFAcceptContentFormatVersion OptionID = 2049
+	OCFContentFormatVersion       OptionID = 2053
 )
 
 var optionIDToString = map[OptionID]string{
@@ -122,6 +144,10 @@ var optionIDToString = map[OptionID]string{
 	Echo:          "Echo",
 	NoResponse:    "NoResponse",
 	RequestTag:    "RequestTag",
+
+	// OCF options (IANA CoAP Option Numbers registry).
+	OCFAcceptContentFormatVersion: "OCFAcceptContentFormatVersion",
+	OCFContentFormatVersion:       "OCFContentFormatVersion",
 }
 
 func (o OptionID) String() string {
@@ -184,6 +210,11 @@ var CoapOptionDefs = map[OptionID]OptionDef{
 	Echo:          {ValueFormat: ValueOpaque, MinLen: 1, MaxLen: 40},
 	NoResponse:    {ValueFormat: ValueUint, MinLen: 0, MaxLen: 1},
 	RequestTag:    {ValueFormat: ValueOpaque, MinLen: 0, MaxLen: 8},
+
+	// OCF options: numbers from the IANA CoAP Option Numbers registry, a uint
+	// of exactly 2 bytes per the OCF Core Specification section 12.2.5.
+	OCFAcceptContentFormatVersion: {ValueFormat: ValueUint, MinLen: 2, MaxLen: 2},
+	OCFContentFormatVersion:       {ValueFormat: ValueUint, MinLen: 2, MaxLen: 2},
 }
 
 // MediaType specifies the content format of a message.
@@ -213,6 +244,12 @@ var (
 	AppSenmlCbor            MediaType = 112   // application/senml+cbor
 	AppCoapGroup            MediaType = 256   // coap-group+json (RFC 7390)
 	AppMissingBlocksCBORSeq MediaType = 272   // application/missing-blocks+cbor-seq (RFC 9177)
+	AppPkcs7Skg             MediaType = 280   // application/pkcs7-mime; smime-type=server-generated-key (RFC 9148)
+	AppPkcs7Certs           MediaType = 281   // application/pkcs7-mime; smime-type=certs-only (RFC 9148)
+	AppPkcs8                MediaType = 284   // application/pkcs8 (RFC 9148)
+	AppCsrattrs             MediaType = 285   // application/csrattrs (RFC 9148)
+	AppPkcs10               MediaType = 286   // application/pkcs10 (RFC 9148)
+	AppPkixCert             MediaType = 287   // application/pkix-cert (RFC 9148)
 	AppSenmlEtchJSON        MediaType = 320   // application/senml-etch+json
 	AppSenmlEtchCbor        MediaType = 322   // application/senml-etch+cbor
 	AppOcfCbor              MediaType = 10000 // application/vnd.ocf+cbor
@@ -244,6 +281,12 @@ var mediaTypeToString = map[MediaType]string{
 	AppSenmlCbor:            "application/senml+cbor",
 	AppCoapGroup:            "coap-group+json",
 	AppMissingBlocksCBORSeq: "application/missing-blocks+cbor-seq",
+	AppPkcs7Skg:             "application/pkcs7-mime; smime-type=server-generated-key",
+	AppPkcs7Certs:           "application/pkcs7-mime; smime-type=certs-only",
+	AppPkcs8:                "application/pkcs8",
+	AppCsrattrs:             "application/csrattrs",
+	AppPkcs10:               "application/pkcs10",
+	AppPkixCert:             "application/pkix-cert",
 	AppSenmlEtchJSON:        "application/senml-etch+json",
 	AppSenmlEtchCbor:        "application/senml-etch+cbor",
 	AppOcfCbor:              "application/vnd.ocf+cbor",
@@ -313,8 +356,12 @@ func marshalOptionHeaderExt(buf []byte, opt, ext int) (int, error) {
 		}
 		return 1, ErrTooSmall
 	case ExtendOptionWordCode:
+		v, err := math.SafeCastTo[uint16](ext)
+		if err != nil {
+			return 0, ErrInvalidValueLength
+		}
 		if len(buf) > 1 {
-			binary.BigEndian.PutUint16(buf, math.CastTo[uint16](ext))
+			binary.BigEndian.PutUint16(buf, v)
 			return 2, nil
 		}
 		return 2, ErrTooSmall

@@ -63,6 +63,13 @@ func (b *Engine[C]) q1ResponseContinuation(w *responsewriter.ResponseWriter[C], 
 }
 
 func (b *Engine[C]) respondQ1Error(w *responsewriter.ResponseWriter[C], r *pool.Message, remoteAddr net.Addr, err error) {
+	b.setQ1ErrorResponse(w, r, err)
+	b.cacheQ1FinalError(r, remoteAddr, w.Message())
+	b.errors(fmt.Errorf("handle Q-Block1 request(%v): %w", r, err))
+}
+
+// setQ1ErrorResponse answers r, a Q-Block1 payload, with the response for err.
+func (b *Engine[C]) setQ1ErrorResponse(w *responsewriter.ResponseWriter[C], r *pool.Message, err error) {
 	w.Message().SetBody(nil)
 	code := codes.BadRequest
 	switch {
@@ -78,6 +85,4 @@ func (b *Engine[C]) respondQ1Error(w *responsewriter.ResponseWriter[C], r *pool.
 			b.errors(fmt.Errorf("cannot send invalid Q-Block1 response: %w", setErr))
 		}
 	}
-	b.cacheQ1FinalError(r, remoteAddr, w.Message())
-	b.errors(fmt.Errorf("handle Q-Block1 request(%v): %w", r, err))
 }

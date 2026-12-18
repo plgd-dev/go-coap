@@ -296,7 +296,7 @@ func TestWindowsStoreDirectoryGuardBlocksAncestorReplacement(t *testing.T) {
 	if err := os.Mkdir(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	guard, err := newStoreDirectoryGuard(dir)
+	guard, err := newStoreDirectoryGuard(dir, validatedStoreDirectory{path: dir})
 	if err != nil {
 		t.Fatalf("create directory guard: %v", err)
 	}
@@ -322,3 +322,7 @@ func TestWindowsStoreDirectoryGuardBlocksAncestorReplacement(t *testing.T) {
 		t.Fatalf("guarded operation: %v", err)
 	}
 }
+
+// requireTrustedTempDir has nothing to check on this platform: the OSCORE
+// file store does not apply the Unix trust rule to the ancestors of dir.
+func requireTrustedTempDir(testing.TB, string) {}

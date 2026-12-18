@@ -8,7 +8,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/plgd-dev/go-coap/v3/internal/handshake"
+	"github.com/plgd-dev/go-coap/v3/internal/acceptloop"
+	"github.com/plgd-dev/go-coap/v3/internal/queuefull"
+	"github.com/plgd-dev/go-coap/v3/internal/stoponcancel"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
 	coapNet "github.com/plgd-dev/go-coap/v3/net"
@@ -19,10 +21,25 @@ import (
 )
 
 // Listener defined used by coap
+//
+// While the server is full (MaxConnections), Serve does not call
+// AcceptWithContext. A listener that also has a method
+// Done() <-chan struct{}, closed when the listener is closed, as the coapNet
+// listeners do, lets Serve return when the listener is closed then; with any
+// other listener Serve returns only once a connection frees a slot or Stop is
+// called.
 type Listener interface {
 	Close() error
 	AcceptWithContext(ctx context.Context) (net.Conn, error)
 }
+
+// ErrServerClosed is returned by Serve once the server has served or was
+// stopped: a server serves only once.
+var ErrServerClosed = coapNet.ErrServerClosed
+
+// ErrMaxConnectionsReached is reported when the server refuses a connection
+// because it serves MaxConnections connections already.
+var ErrMaxConnectionsReached = coapNet.ErrMaxConnectionsReached
 
 type Server struct {
 	ctx    context.Context
@@ -32,6 +49,8 @@ type Server struct {
 	reportCloseError func(error)
 	listenMutex      sync.Mutex
 	listen           Listener
+	// served is set by the first Serve: a server serves once (ErrServerClosed).
+	served bool
 }
 
 // A Option sets options such as credentials, codec and keepalive parameters, etc.
@@ -92,9 +111,11 @@ func New(opt ...Option) *Server {
 func (s *Server) checkAndSetListener(l Listener) error {
 	s.listenMutex.Lock()
 	defer s.listenMutex.Unlock()
-	if s.listen != nil {
-		return errors.New("server already serves listener")
+	// A server serves once: the end of Serve stops it for good.
+	if s.served || s.ctx.Err() != nil {
+		return ErrServerClosed
 	}
+	s.served = true
 	s.listen = l
 	return nil
 }
@@ -132,14 +153,7 @@ func (s *Server) checkAcceptError(err error) bool {
 	}
 }
 
-func (s *Server) serveConnection(connections *connections.Connections, rw net.Conn, attempt *handshake.Attempt) {
-	if attempt != nil {
-		if err := attempt.Run(s.cfg.HandshakeTimeout); err != nil {
-			s.cfg.Errors(fmt.Errorf("%v: handshake failed: %w", rw.RemoteAddr(), err))
-			return
-		}
-	}
-
+func (s *Server) serveConnection(connections *connections.Connections, rw net.Conn) {
 	inactivityMonitor := s.cfg.CreateInactivityMonitor()
 	requestMonitor := s.cfg.RequestMonitor
 	dtlsConn := coapNet.NewDTLSServerConn(rw, func(err error) {
@@ -157,6 +171,13 @@ func (s *Server) serveConnection(connections *connections.Connections, rw net.Co
 	}
 }
 
+// Serve accepts connections from l and serves them until Stop is called, the
+// server context (options.WithContext) is cancelled, or accepting fails. A
+// server serves once: a later Serve returns ErrServerClosed. Cancelling the
+// server context stops the server as Stop does: it closes l, also while Serve
+// waits in Accept, and closes the connections. However Serve ends, it stops the
+// server, which closes l, and it returns once the connections it accepted have
+// finished.
 func (s *Server) Serve(l Listener) error {
 	if _, err := s.cfg.QBlockwiseConfig.Resolve(); err != nil {
 		return err
@@ -175,42 +196,31 @@ func (s *Server) Serve(l Listener) error {
 	defer func() {
 		s.Stop()
 	}()
+	// A cancelled server context stops the server as Stop does: Accept does
+	// not watch the context while it waits, so the listener must be closed to
+	// wake it. Serve waits for that Stop, so it reports nothing once Serve has
+	// returned.
+	defer stoponcancel.Start(s.ctx, s.Stop)()
 	var wg sync.WaitGroup
 	defer wg.Wait()
 
 	connections := connections.New()
-	pending := handshake.NewPending(s.cfg.MaxPendingHandshakes)
 	s.cfg.PeriodicRunner(func(now time.Time) bool {
 		connections.CheckExpirations(now)
 		return s.ctx.Err() == nil
 	})
 	defer connections.Close()
 
-	for {
-		rw, err := l.AcceptWithContext(s.ctx)
-		if ok := s.checkAcceptError(err); !ok {
-			return nil
-		}
-		if err != nil || rw == nil {
-			continue
-		}
-		var attempt *handshake.Attempt
-		if h, ok := rw.(handshake.Conn); ok {
-			attempt = pending.Admit(s.ctx, h)
-			if attempt == nil {
-				_ = rw.Close()
-				return nil
-			}
-		}
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			s.serveConnection(connections, rw, attempt)
-		}()
-	}
+	serve := func(rw net.Conn) { s.serveConnection(connections, rw) }
+	acceptloop.Run(s.ctx, l, &wg, acceptloop.Config{Limits: s.cfg.acceptLimits(), CheckAcceptError: s.checkAcceptError, Errors: s.cfg.Errors, Serve: serve})
+	return nil
 }
 
-// Stop stops server without wait of ends Serve function.
+// Stop stops the server without waiting for Serve to return: it cancels the
+// server context, which refuses a later Serve (ErrServerClosed), and closes the
+// listener. Stop may be called repeatedly and concurrently. Only the first call
+// closes the listener, and unlike the UDP server's Stop, the other calls do not
+// wait for that close to finish.
 func (s *Server) Stop() {
 	s.cancel()
 	l := s.popListener()
@@ -220,6 +230,12 @@ func (s *Server) Stop() {
 	if err := l.Close(); err != nil {
 		s.cfg.Errors(fmt.Errorf("cannot close listener: %w", err))
 	}
+}
+
+// receivedMessageQueueSize is the size of the received message queue of a
+// connection (see queuefull.ReceivedMessageQueueSize).
+func (s *Server) receivedMessageQueueSize() int {
+	return queuefull.ReceivedMessageQueueSize(s.cfg.ReceivedMessageQueueSize, s.cfg.QBlockwiseMode, s.cfg.QBlockwiseConfig)
 }
 
 func (s *Server) createConn(connection *coapNet.Conn, inactivityMonitor udpClient.InactivityMonitor, requestMonitor udpClient.RequestMonitorFunc) *udpClient.Conn {
@@ -238,16 +254,19 @@ func (s *Server) createConn(connection *coapNet.Conn, inactivityMonitor udpClien
 				},
 			)
 			bw.SetReceivingMessagesCacheMaxEntries(s.cfg.BlockwiseReceivingMessagesCacheMaxEntries)
+			bw.SetMaxReceiveBodySize(s.cfg.BlockwiseMaxReceiveBodySize)
+			bw.SetRequireBlock2ETag(s.cfg.BlockwiseRequireBlock2ETag)
+			bw.SetSendingMessagesCacheMaxEntries(s.cfg.BlockwiseSendingMessagesCacheMaxEntries)
 			return bw
 		}
 	}
-	session := newSession(
+	session := newServerSession(
 		s.ctx,
 		connection,
 		s.cfg.MaxMessageSize,
 		s.cfg.MTU,
-		true,
 		s.cfg.WriteTimeout,
+		s.cfg.Errors,
 	)
 	cfg := udpClient.DefaultConfig
 	cfg.TransmissionNStart = s.cfg.TransmissionNStart
@@ -255,6 +274,8 @@ func (s *Server) createConn(connection *coapNet.Conn, inactivityMonitor udpClien
 	cfg.TransmissionAcknowledgeRandomFactor = s.cfg.TransmissionAcknowledgeRandomFactor
 	cfg.TransmissionMaxRetransmit = s.cfg.TransmissionMaxRetransmit
 	cfg.MaxPendingMessages = s.cfg.MaxPendingMessages
+	cfg.ResponseMessageCacheMaxEntries = s.cfg.ResponseMessageCacheMaxEntries
+	cfg.LegacyACKBlock2Continuation = s.cfg.LegacyACKBlock2Continuation
 	cfg.QBlockwiseMode = s.cfg.QBlockwiseMode
 	cfg.QBlockwiseConfig = s.cfg.QBlockwiseConfig
 	cfg.QBlockwiseSecure = true
@@ -271,7 +292,7 @@ func (s *Server) createConn(connection *coapNet.Conn, inactivityMonitor udpClien
 	cfg.OSCOREErrorResponses = s.cfg.OSCOREErrorResponses
 	cfg.OSCOREOuterBlockwise = s.cfg.OSCOREOuterBlockwise
 	cfg.OSCOREOuterBlockwiseMaxReassembledPayloadSize = s.cfg.OSCOREOuterBlockwiseMaxReassembledPayloadSize
-	cfg.ReceivedMessageQueueSize = s.cfg.ReceivedMessageQueueSize
+	cfg.ReceivedMessageQueueSize = s.receivedMessageQueueSize()
 	cfg.ProcessReceivedMessage = s.cfg.ProcessReceivedMessage
 
 	cc := udpClient.NewConnWithOpts(
@@ -280,6 +301,9 @@ func (s *Server) createConn(connection *coapNet.Conn, inactivityMonitor udpClien
 		udpClient.WithBlockWise(createBlockWise),
 		udpClient.WithInactivityMonitor(inactivityMonitor),
 		udpClient.WithRequestMonitor(requestMonitor),
+		// One connection is one DTLS association, which keeps its exchanges
+		// when the DTLS layer moves the peer to a new address.
+		udpClient.WithAssociationPeerIdentity(),
 	)
 
 	return cc

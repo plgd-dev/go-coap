@@ -5,6 +5,7 @@ import (
 	"net"
 	"time"
 
+	"github.com/plgd-dev/go-coap/v3/internal/handshake"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
@@ -17,6 +18,11 @@ import (
 const DefaultMTU = 1472
 
 const DefaultMaxPendingMessages uint32 = 1024
+
+// DefaultResponseMessageCacheMaxEntries is the default limit of responses a
+// connection retains to answer duplicate requests; see
+// Config.ResponseMessageCacheMaxEntries.
+const DefaultResponseMessageCacheMaxEntries uint32 = 1024
 
 var DefaultConfig = func() Config {
 	opts := Config{
@@ -36,6 +42,8 @@ var DefaultConfig = func() Config {
 		GetMID:                              message.GetMID,
 		MTU:                                 DefaultMTU,
 		MaxPendingMessages:                  DefaultMaxPendingMessages,
+		HandshakeTimeout:                    handshake.DefaultTimeout,
+		ResponseMessageCacheMaxEntries:      DefaultResponseMessageCacheMaxEntries,
 	}
 	opts.Handler = func(w *responsewriter.ResponseWriter[*Conn], r *pool.Message) {
 		if r.Type() == message.Confirmable && codes.IsResponseClassCode(r.Code()) {
@@ -75,9 +83,23 @@ type Config struct {
 	// MaxPendingMessages limits in-flight duplicate suppression per connection.
 	// Zero disables in-flight tracking.
 	MaxPendingMessages uint32
+	// ResponseMessageCacheMaxEntries limits the responses retained per
+	// connection to answer duplicate requests (RFC 7252 §4.5). Zero selects
+	// DefaultResponseMessageCacheMaxEntries (1024): unlike MaxPendingMessages,
+	// zero neither disables the cache nor removes the limit. The cache is keyed by 16-bit message ID, so 65536 or more never
+	// evicts. When full, the response that expires first is evicted and its
+	// message ID remembered for most of its lifetime, so a late duplicate
+	// is not processed again. The limit counts responses, not bytes; see docs/udp/udp.md.
+	ResponseMessageCacheMaxEntries uint32
+	// LegacyACKBlock2Continuation is off by default; see
+	// options.WithLegacyACKBlock2Continuation.
+	LegacyACKBlock2Continuation bool
 	// QBlockwiseMode is Disabled by default. QBlockwiseSecure is set by the DTLS
 	// client integration and must not be set for a plain UDP transport.
 	QBlockwiseMode   blockwise.QBlockwiseMode
 	QBlockwiseConfig blockwise.QBlockwiseConfig
 	QBlockwiseSecure bool
+	// HandshakeTimeout bounds the lazy DTLS handshake of a client connection;
+	// nonpositive values disable it. A plain UDP connection ignores it.
+	HandshakeTimeout time.Duration
 }

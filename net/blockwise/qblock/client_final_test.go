@@ -99,6 +99,50 @@ func TestQBlockObserveUsesAuthenticatedFullSequence(t *testing.T) {
 	require.False(t, receiver.isNewerSequence(response, sequence, err))
 }
 
+func TestQBlockObserveOrdersANotificationWithoutPartialIVOldest(t *testing.T) {
+	// RFC 8613 §4.1.3.5.2: an OSCORE notification without a Partial IV is
+	// older than any with one, whatever their Observe values.
+	receiver := q2BodyReceiver[Client]{
+		observePresent:           true,
+		observeSequence:          5,
+		observeTime:              time.Now(),
+		authenticatedSequence:    5,
+		hasAuthenticatedSequence: true,
+	}
+	response := pool.NewMessage(context.Background())
+	response.SetObserve(6)
+	sequence, err := response.Observe()
+	require.NoError(t, err)
+	require.False(t, receiver.isNewerSequence(response, sequence, err))
+
+	receiver.hasAuthenticatedSequence, receiver.observeSequence = false, 0
+	response.SetObserve(0x900000)
+	observation.SetAuthenticatedSequenceNumber(response, 0x900000)
+	sequence, err = response.Observe()
+	require.NoError(t, err)
+	require.True(t, receiver.isNewerSequence(response, sequence, err))
+}
+
+func TestQBlockObserveRejectsAPlainNotificationAfterAnAuthenticatedOne(t *testing.T) {
+	// A plain notification is not authenticated (RFC 8613 §8.4): after an
+	// OSCORE notification with Partial IV 9 it is not newer, although its
+	// Observe value is newer in serial arithmetic (RFC 7641 §3.4).
+	now := time.Now()
+	receiver := q2BodyReceiver[Client]{
+		observePresent:           true,
+		observeSequence:          9,
+		observeTime:              now,
+		authenticatedSequence:    9,
+		hasAuthenticatedSequence: true,
+	}
+	response := pool.NewMessage(context.Background())
+	response.SetObserve(0x800001)
+	sequence, err := response.Observe()
+	require.NoError(t, err)
+	require.True(t, observation.ValidSequenceNumber(9, sequence, now, now))
+	require.False(t, receiver.isNewerSequence(response, sequence, err))
+}
+
 func TestReceiveQBlockResponsePreservesAuthenticatedSequence(t *testing.T) {
 	response := pool.NewMessage(context.Background())
 	observation.SetAuthenticatedSequenceNumber(response, 0x1000000)
@@ -149,6 +193,71 @@ type q1IncompleteTestTransport struct {
 
 func (c *q1IncompleteTestTransport) OpenQBlockExchange(context.Context, message.Token) (Exchange, error) {
 	return c.exchange, nil
+}
+
+func TestQBlockFinalRejectsPartialBlock2(t *testing.T) {
+	tests := []struct {
+		name     string
+		code     codes.Code
+		block2   [][]byte
+		complete bool
+		// wantErr is the error of an incomplete response,
+		// ErrInvalidOptionBlock2 by default.
+		wantErr error
+	}{
+		{name: "first of many", block2: [][]byte{{0x0e}}},
+		{name: "last of many", block2: [][]byte{{0x16}}},
+		{name: "reserved SZX", block2: [][]byte{{0x07}}},
+		{name: "too large", block2: [][]byte{{0x01, 0x00, 0x00, 0x00}}},
+		{name: "longer than 4 bytes", block2: [][]byte{{0, 0, 0, 0, 0x08}}},
+		{name: "repeated", block2: [][]byte{{0x06}, {0x16}}},
+		{name: "only block", block2: [][]byte{{0x06}}, complete: true},
+		{name: "bad option first of many", code: codes.BadOption, block2: [][]byte{{0x0e}}},
+		{name: "bad option only block", code: codes.BadOption, block2: [][]byte{{0x06}}, wantErr: ErrQBlockUnsupported},
+		{name: "bad option without Block2", code: codes.BadOption, wantErr: ErrQBlockUnsupported},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cc := &qTestTransport{testClient: newTestClient(), jobs: make(map[string]qBlockTestJob)}
+			b := New(cc, nil)
+			defer b.CloseQBlockTransfers()
+			request := pool.NewMessage(context.Background())
+			request.SetCode(codes.FETCH)
+			request.SetToken([]byte("upload"))
+			sender := &q1BodySender[*qTestTransport]{b: b, request: request}
+			response := cc.AcquireMessage(context.Background())
+			code := tt.code
+			if code == codes.Empty {
+				code = codes.Content
+			}
+			response.SetCode(code)
+			response.SetToken(request.Token())
+			for _, value := range tt.block2 {
+				response.AddOptionBytes(message.Block2, value)
+			}
+			response.SetBody(bytes.NewReader(make([]byte, 1024)))
+			got, err := sender.final(response)
+			if tt.complete {
+				require.NoError(t, err)
+				cc.ReleaseMessage(got)
+				return
+			}
+			require.Nil(t, got)
+			if tt.wantErr != nil {
+				require.ErrorIs(t, err, tt.wantErr)
+				return
+			}
+			require.ErrorIs(t, err, ErrInvalidOptionBlock2)
+			require.ErrorContains(t, err, code.String())
+			// A 4.02 (Bad Option) also tells that the peer does not
+			// support Q-Block.
+			if code == codes.BadOption {
+				require.ErrorIs(t, err, ErrQBlockUnsupported)
+			} else {
+				require.NotErrorIs(t, err, ErrQBlockUnsupported)
+			}
+		})
+	}
 }
 
 func TestQBlock1MissingReportRecoversEveryReportedSet(t *testing.T) {

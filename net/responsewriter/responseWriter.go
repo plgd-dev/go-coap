@@ -40,7 +40,15 @@ func WithPostWriteCallbacks(ctx context.Context) (context.Context, func()) {
 }
 
 // AfterWrite registers callback to run after the response is written. It
-// returns false when ctx was not created by WithPostWriteCallbacks.
+// returns false when ctx was not created by WithPostWriteCallbacks. Once the
+// response is written, the connection runs the callbacks registered so far as
+// an active handler (see the StopReceivedMessageProcessing method of the UDP
+// client Conn): shutdown waits for them while they run, and once received
+// message processing has stopped, they may be skipped if they have not started
+// yet. A callback registered after they have run is called at once, in the
+// calling goroutine; shutdown does not wait for one that AfterWrite calls so
+// from a goroutine the handler started, as for other work in such goroutines.
+// A callback registered after they were skipped never runs.
 func AfterWrite(ctx context.Context, callback func()) bool {
 	if ctx == nil {
 		return false
@@ -69,6 +77,7 @@ type ResponseWriter[C Client] struct {
 	noResponseValue *uint32
 	response        *pool.Message
 	cc              C
+	replaced        bool
 }
 
 func New[C Client](response *pool.Message, cc C, requestOptions ...message.Option) *ResponseWriter[C] {
@@ -89,10 +98,30 @@ func New[C Client](response *pool.Message, cc C, requestOptions ...message.Optio
 }
 
 // SetResponse simplifies the setup of the response for the request. ETags must be set via options. For advanced setup, use Message().
+//
+// Over UDP and DTLS, code codes.Empty answers a Confirmable request with an
+// Empty Acknowledgement, which carries no token, options or payload (RFC 7252
+// §4.1). The same code answers a Non-confirmable request with nothing (RFC 7252
+// §4.3). go-coap v3.9.x and earlier send the token, options and payload in that
+// Acknowledgement, and newer versions ignore it (RFC 7252 §4.2), so a newer
+// sender retransmits to an older peer whose handler answers codes.Empty until
+// it times out. Leaving the response unset sends a clean Empty Acknowledgement
+// in every version. See the UDP guide.
+//
+// If the No-Response option suppresses the code, no response is sent and an
+// earlier response is discarded. Over UDP and DTLS, a Confirmable request is
+// then answered with an Empty Acknowledgement.
+//
+// A nil d sends no payload: it also drops a body set earlier through Message(),
+// which would otherwise be sent without a Content-Format.
 func (r *ResponseWriter[C]) SetResponse(code codes.Code, contentFormat message.MediaType, d io.ReadSeeker, opts ...message.Option) error {
 	if r.noResponseValue != nil {
 		err := noresponse.IsNoResponseCode(code, *r.noResponseValue)
 		if err != nil {
+			r.response.SetCode(codes.Empty)
+			r.response.ResetOptionsTo(nil)
+			r.response.SetBody(nil)
+			r.response.SetModified(false)
 			return err
 		}
 	}
@@ -101,23 +130,57 @@ func (r *ResponseWriter[C]) SetResponse(code codes.Code, contentFormat message.M
 	r.response.ResetOptionsTo(opts)
 	if d != nil {
 		r.response.SetContentFormat(contentFormat)
-		r.response.SetBody(d)
 	}
+	r.response.SetBody(d)
 	return nil
 }
 
 // SetMessage replaces the response message. The original message was released to the message pool, so don't use it any more. Ensure that Token, MessageID(udp), and Type(udp) messages are paired correctly.
+//
+// m may come from another connection, so the connection writes it as for a
+// message it did not allocate: a response (any code except a request code)
+// is written with the context of the connection that received the request,
+// replacing the context of m with its deadline and cancellation, and over UDP
+// it is sent from the endpoint the request was sent to, replacing the control
+// message of m. A request set while handling a received response (the next
+// block of a block-wise transfer) keeps the context of m, and canceling that
+// context abandons only its exchange. See Message for a response modified in
+// place.
+//
+// Setting the current response again changes nothing: it is not released.
 func (r *ResponseWriter[C]) SetMessage(m *pool.Message) {
+	if m == r.response {
+		return
+	}
 	r.cc.ReleaseMessage(r.response)
 	r.response = m
+	r.replaced = true
 }
 
-// Message direct access to the response.
+// MessageReplaced reports whether SetMessage has installed a message other
+// than the one the connection allocated for the response.
+func (r *ResponseWriter[C]) MessageReplaced() bool {
+	return r.replaced
+}
+
+// Message direct access to the response. A response modified in place is
+// still written with the context of the connection that received the request.
+// Over UDP, a control message set on it is kept, for example to choose the
+// interface of the reply to a multicast request; without one, the response is
+// sent from the endpoint the request was sent to. A response split into
+// Block2 blocks keeps it on its first block; later blocks answer other
+// requests and are sent from their endpoints, and so are Q-Block2 responses.
 func (r *ResponseWriter[C]) Message() *pool.Message {
 	return r.response
 }
 
-// Swap message in response without releasing.
+// Swap message in response without releasing. Swap does not change whether
+// the response counts as replaced (see MessageReplaced): after a direct Swap,
+// m is written as the connection's own response message (see Message) and
+// keeps a control message set on it, but after SetMessage it is written as a
+// replaced one and its control message is replaced. Block-wise swaps in the
+// blocks of a split response this way, so a response installed with
+// SetMessage never sends control information it brought from elsewhere.
 func (r *ResponseWriter[C]) Swap(m *pool.Message) *pool.Message {
 	tmp := r.response
 	r.response = m

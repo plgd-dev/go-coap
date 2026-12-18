@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"sync"
 
+	"github.com/plgd-dev/go-coap/v3/internal/observationinstance"
+	"github.com/plgd-dev/go-coap/v3/message/pool"
 	coapErrors "github.com/plgd-dev/go-coap/v3/pkg/errors"
 )
 
@@ -45,12 +47,40 @@ func (h *TokenlessHandler[H]) Register(handler H) (func(bool), error) {
 	}, nil
 }
 
+// Pending reports whether a tokenless request is registered and waits for its
+// response or cleanup. It holds the handler's lock only to read the state and
+// calls out to nothing, so it may be called while holding other locks, such as
+// a server's lock around client.Conn.Idle; nothing may call back into such a
+// caller while holding the handler's lock.
+func (h *TokenlessHandler[H]) Pending() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.handler != nil
+}
+
 // Load returns the current handler, optionally consuming it. The registration
 // remains reserved until cleanup determines whether the request completed.
 func (h *TokenlessHandler[H]) Load(remove bool) (H, bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if h.handler == nil || h.consumed {
+	return h.loadLocked(remove, false)
+}
+
+// LoadForResponse is Load for response, unless response answers a request of
+// a Do that returned (see observationinstance.ReturnedDo): the check is made
+// under the lock that Register and the cleanup take, so the handler of a later
+// tokenless Do, registered once the earlier Do removed its own, is never taken
+// by the rest of the response to the earlier Do. The earlier Do reports that
+// it returned before it removes its handler.
+func (h *TokenlessHandler[H]) LoadForResponse(response *pool.Message, remove bool) (H, bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.loadLocked(remove, observationinstance.ReturnedDo(response.Context()))
+}
+
+// loadLocked is Load with h.mu held; it returns no handler when skip is set.
+func (h *TokenlessHandler[H]) loadLocked(remove, skip bool) (H, bool) {
+	if skip || h.handler == nil || h.consumed {
 		var zero H
 		return zero, false
 	}

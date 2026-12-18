@@ -1,7 +1,10 @@
 package message
 
 import (
-	"sort"
+	"fmt"
+	"math"
+	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -68,6 +71,7 @@ func TestResetOptionsToManyOptionsWithSameID(t *testing.T) {
 
 		out := make(Options, 0, count+1)
 		buf := make([]byte, 16)
+		runtime.GC()
 		start := time.Now()
 		out, used, err := out.ResetOptionsTo(buf, in)
 		elapsed := time.Since(start)
@@ -77,16 +81,22 @@ func TestResetOptionsToManyOptionsWithSameID(t *testing.T) {
 		return elapsed
 	}
 
-	const samples = 5
-	smallTimes := make([]time.Duration, samples)
-	largeTimes := make([]time.Duration, samples)
-	for i := range samples {
-		smallTimes[i] = resetTime(16000)
-		largeTimes[i] = resetTime(64000)
+	// The input grows 16 times. Copying is O(n log n) (about 21 times
+	// slower), a quadratic regression would be about 256 times slower. The
+	// fastest of several samples filters out scheduler and GC noise of a
+	// loaded CI runner, which only ever makes a sample slower.
+	const (
+		smallCount = 4000
+		largeCount = 16 * smallCount
+		samples    = 7
+		maxRatio   = 64
+	)
+	minSmall, minLarge := time.Duration(math.MaxInt64), time.Duration(math.MaxInt64)
+	for range samples {
+		minSmall = min(minSmall, resetTime(smallCount))
+		minLarge = min(minLarge, resetTime(largeCount))
 	}
-	sort.Slice(smallTimes, func(i, j int) bool { return smallTimes[i] < smallTimes[j] })
-	sort.Slice(largeTimes, func(i, j int) bool { return largeTimes[i] < largeTimes[j] })
-	require.Less(t, largeTimes[samples/2], 12*smallTimes[samples/2])
+	require.Less(t, minLarge, maxRatio*minSmall, "small=%v large=%v", minSmall, minLarge)
 }
 
 func testFindPositionBytesOption(t *testing.T, options Options, id OptionID, prepend bool, expectedIdx int) int {
@@ -256,6 +266,167 @@ func TestSetPath(t *testing.T) {
 	require.Equal(t, options, uoptions)
 }
 
+func TestSetPathKeepsEmptySegments(t *testing.T) {
+	const (
+		a = "a"
+		b = "b"
+	)
+	tests := []struct {
+		path     string
+		segments []string
+	}{
+		{path: "/a", segments: []string{a}},
+		{path: "/a/", segments: []string{a, ""}},
+		{path: "/a/b", segments: []string{a, b}},
+		{path: "//a/b", segments: []string{"", a, b}},
+		{path: "/a//b", segments: []string{a, "", b}},
+		{path: "/a/b/", segments: []string{a, b, ""}},
+		{path: "//", segments: []string{"", ""}},
+		{path: "///", segments: []string{"", "", ""}},
+	}
+	for _, tt := range tests {
+		for _, id := range []OptionID{URIPath, LocationPath} {
+			received := make(Options, 0, 10)
+			for _, segment := range tt.segments {
+				received = received.Add(Option{ID: id, Value: []byte(segment)})
+			}
+			var path string
+			var err error
+			if id == LocationPath {
+				path, err = received.LocationPath()
+			} else {
+				path, err = received.Path()
+			}
+			require.NoError(t, err)
+			require.Equal(t, tt.path, path)
+
+			// a buffer of exactly GetPathBufferSize bytes is enough
+			size, err := GetPathBufferSize(path)
+			require.NoError(t, err)
+			require.Equal(t, len(strings.Join(tt.segments, "")), size)
+			setPath := Options.SetPath
+			if id == LocationPath {
+				setPath = Options.SetLocationPath
+			}
+			forwarded, used, err := setPath(make(Options, 0, 10), make([]byte, size), path)
+			require.NoError(t, err)
+			require.Equal(t, size, used)
+			require.Equal(t, received, forwarded)
+			if size > 0 {
+				_, _, err = setPath(make(Options, 0, 10), make([]byte, size-1), path)
+				require.ErrorIs(t, err, ErrTooSmall)
+			}
+		}
+	}
+	for _, id := range []OptionID{URIPath, LocationPath} {
+		// A single empty option reads as "/", which encodes as no option.
+		// Both forms address the root (RFC 7252, Section 6.5, steps 6-7).
+		received := Options{{ID: id, Value: []byte{}}}
+		var path string
+		var err error
+		if id == LocationPath {
+			path, err = received.LocationPath()
+		} else {
+			path, err = received.Path()
+		}
+		require.NoError(t, err)
+		require.Equal(t, "/", path)
+		setPath := Options.SetPath
+		if id == LocationPath {
+			setPath = Options.SetLocationPath
+		}
+		forwarded, used, err := setPath(received, make([]byte, 32), path)
+		require.NoError(t, err)
+		require.Zero(t, used)
+		require.Empty(t, forwarded)
+
+		// without path options the getters return "" and ErrOptionNotFound, not "/"
+		if id == LocationPath {
+			path, err = Options{}.LocationPath()
+		} else {
+			path, err = Options{}.Path()
+		}
+		require.ErrorIs(t, err, ErrOptionNotFound)
+		require.Empty(t, path)
+	}
+	for _, path := range []string{"", "/"} {
+		options, used, err := make(Options, 0, 10).SetPath(make([]byte, 32), path)
+		require.NoError(t, err)
+		require.Zero(t, used)
+		require.Empty(t, options)
+	}
+}
+
+func TestSetPathKeepsEmptySegmentsWithDotSegments(t *testing.T) {
+	tests := []struct {
+		path     string
+		segments []string
+	}{
+		{path: "/a/./b/", segments: []string{"a", "b", ""}},
+		{path: "/a/.//b", segments: []string{"a", "", "b"}},
+		{path: "/a/b/..", segments: []string{"a", ""}},
+		{path: "a//b", segments: []string{"a", "", "b"}},
+	}
+	for _, tt := range tests {
+		want := make(Options, 0, len(tt.segments))
+		for _, segment := range tt.segments {
+			want = want.Add(Option{ID: URIPath, Value: []byte(segment)})
+		}
+		// a buffer of the exact size is enough, as empty segments use no bytes
+		size, err := GetPathBufferSize(tt.path)
+		require.NoError(t, err)
+		options, used, err := make(Options, 0, 10).SetPath(make([]byte, size), tt.path)
+		require.NoError(t, err)
+		require.Equal(t, size, used)
+		require.Equal(t, want, options)
+	}
+	for _, path := range []string{"/a/..", "/a/../", "/./"} {
+		options, used, err := make(Options, 0, 10).SetPath(make([]byte, 32), path)
+		require.NoError(t, err)
+		require.Zero(t, used)
+		require.Empty(t, options)
+	}
+}
+
+func TestSetPathEmptyKeepsPath(t *testing.T) {
+	for _, id := range []OptionID{URIPath, LocationPath} {
+		options := Options{
+			{ID: id, Value: []byte("x")},
+			{ID: URIQuery, Value: []byte("a=b")},
+		}
+		want := slices.Clone(options)
+		var err error
+		var used int
+		if id == LocationPath {
+			options, used, err = options.SetLocationPath(make([]byte, 32), "")
+		} else {
+			options, used, err = options.SetPath(make([]byte, 32), "")
+		}
+		require.NoError(t, err)
+		require.Zero(t, used)
+		require.Equal(t, want, options)
+	}
+}
+
+func TestSetPathRootRemovesPath(t *testing.T) {
+	for _, id := range []OptionID{URIPath, LocationPath} {
+		options := Options{
+			{ID: id, Value: []byte("admin")},
+			{ID: URIQuery, Value: []byte("a=b")},
+		}
+		var err error
+		var used int
+		if id == LocationPath {
+			options, used, err = options.SetLocationPath(make([]byte, 32), "/")
+		} else {
+			options, used, err = options.SetPath(make([]byte, 32), "/")
+		}
+		require.NoError(t, err)
+		require.Zero(t, used)
+		require.Equal(t, Options{{ID: URIQuery, Value: []byte("a=b")}}, options)
+	}
+}
+
 func TestLocationPath(t *testing.T) {
 	options := Options{
 		{ID: LocationPath, Value: []byte("foo")},
@@ -282,6 +453,89 @@ func TestPathRejectsSlashInSegment(t *testing.T) {
 	options = Options{{ID: LocationPath, Value: []byte("a/b")}}
 	_, err = options.LocationPath()
 	require.ErrorIs(t, err, ErrInvalidEncoding)
+}
+
+func TestPathRejectsDotSegments(t *testing.T) {
+	for _, segment := range []string{".", ".."} {
+		t.Run(segment, func(t *testing.T) {
+			options := Options{{ID: URIPath, Value: []byte(segment)}}
+			_, err := options.Path()
+			require.ErrorIs(t, err, ErrInvalidEncoding)
+
+			options = Options{{ID: LocationPath, Value: []byte(segment)}}
+			_, err = options.LocationPath()
+			require.ErrorIs(t, err, ErrInvalidEncoding)
+		})
+	}
+}
+
+func TestStringSettersRejectDotSegments(t *testing.T) {
+	for _, id := range []OptionID{URIPath, LocationPath} {
+		for _, segment := range []string{".", ".."} {
+			options := Options{{ID: id, Value: []byte("old")}}
+			got, _, err := options.SetString(make([]byte, 8), id, segment)
+			require.ErrorIs(t, err, ErrInvalidEncoding)
+			require.Equal(t, options, got)
+			got, _, err = options.AddString(make([]byte, 8), id, segment)
+			require.ErrorIs(t, err, ErrInvalidEncoding)
+			require.Equal(t, options, got)
+		}
+	}
+	// other options may carry the value
+	_, _, err := Options{}.AddString(make([]byte, 8), URIQuery, "..")
+	require.NoError(t, err)
+}
+
+func TestGetPathBufferSizeResolvesDotSegments(t *testing.T) {
+	size, err := GetPathBufferSize("/" + strings.Repeat("x", 300) + "/../a")
+	require.NoError(t, err)
+	require.Equal(t, 1, size)
+	size, err = GetPathBufferSize("/a/./b/..")
+	require.NoError(t, err)
+	require.Equal(t, 1, size)
+}
+
+func TestSetPathResolvesDotSegments(t *testing.T) {
+	tests := []struct {
+		path     string
+		segments []string
+	}{
+		{path: "/a/b/c/./../../g", segments: []string{"a", "g"}},
+		{path: "/fw/../key", segments: []string{"key"}},
+		{path: "fw/./cfg", segments: []string{"fw", "cfg"}},
+		{path: "/../../psk", segments: []string{"psk"}},
+		{path: "/a/..", segments: nil},
+		{path: "..", segments: nil},
+		{path: "/a/.../b", segments: []string{"a", "...", "b"}},
+		{path: "/a/b/..", segments: []string{"a", ""}},
+		{path: "/a/.", segments: []string{"a", ""}},
+		{path: "/a//b/../c", segments: []string{"a", "", "c"}},
+		{path: "//a/../b", segments: []string{"", "b"}},
+		{path: "./a", segments: []string{"a"}},
+		{path: "/a/..b/.c", segments: []string{"a", "..b", ".c"}},
+		// SetPath does not decode percent-encoding
+		{path: "/a/%2E%2E/b", segments: []string{"a", "%2E%2E", "b"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.path, func(t *testing.T) {
+			for _, id := range []OptionID{URIPath, LocationPath} {
+				options := Options{{ID: id, Value: []byte("old")}}
+				var err error
+				if id == LocationPath {
+					options, _, err = options.SetLocationPath(make([]byte, 32), tt.path)
+				} else {
+					options, _, err = options.SetPath(make([]byte, 32), tt.path)
+				}
+				require.NoError(t, err)
+				var segments []string
+				for _, o := range options {
+					require.Equal(t, id, o.ID)
+					segments = append(segments, string(o.Value))
+				}
+				require.Equal(t, tt.segments, segments)
+			}
+		})
+	}
 }
 
 func TestSetLocationPath(t *testing.T) {
@@ -583,9 +837,98 @@ func TestMarshalRejectsOverlongOptionValue(t *testing.T) {
 	require.ErrorIs(t, err, ErrInvalidValueLength)
 }
 
+func TestOptionHeaderExtendedLengthBounds(t *testing.T) {
+	for _, length := range []int{65804, 65805} {
+		t.Run(fmt.Sprintf("length-%d", length), func(t *testing.T) {
+			options := Options{{ID: URIQuery, Value: make([]byte, length)}}
+			_, err := options.Marshal(nil)
+			if length == 65804 {
+				require.ErrorIs(t, err, ErrTooSmall)
+			} else {
+				require.ErrorIs(t, err, ErrInvalidValueLength)
+			}
+		})
+	}
+	_, err := marshalOptionHeaderExt(nil, ExtendOptionWordCode, 1<<16)
+	require.ErrorIs(t, err, ErrInvalidValueLength)
+	_, err = marshalOptionHeaderExt(nil, ExtendOptionWordCode, -1)
+	require.ErrorIs(t, err, ErrInvalidValueLength)
+}
+
+func TestOptionsSetObserveUses24Bits(t *testing.T) {
+	tests := []struct {
+		name    string
+		observe uint32
+		want    uint32
+	}{
+		{name: "zero", observe: 0, want: 0},
+		{name: "one-byte-max", observe: 0xFF, want: 0xFF},
+		{name: "two-byte-min", observe: 0x100, want: 0x100},
+		{name: "two-byte-max", observe: 0xFFFF, want: 0xFFFF},
+		{name: "three-byte-min", observe: 0x10000, want: 0x10000},
+		{name: "max", observe: MaxObserve, want: MaxObserve},
+		{name: "wrap", observe: MaxObserve + 1, want: 0},
+		{name: "after-wrap", observe: MaxObserve + 6, want: 5},
+		{name: "max-uint32", observe: ^uint32(0), want: MaxObserve},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			options, _, err := make(Options, 0, 1).SetObserve(make([]byte, 4), tt.observe)
+			require.NoError(t, err)
+			require.Len(t, options, 1)
+			require.True(t, VerifyOptLen(Observe, len(options[0].Value)))
+			got, err := options.Observe()
+			require.NoError(t, err)
+			require.Equal(t, tt.want, got)
+		})
+	}
+}
+
+func TestOptionsUint32SettersLimitObserveTo24Bits(t *testing.T) {
+	options, _, err := make(Options, 0, 2).SetUint32(make([]byte, 4), Observe, MaxObserve+6)
+	require.NoError(t, err)
+	require.Len(t, options, 1)
+	require.True(t, VerifyOptLen(Observe, len(options[0].Value)))
+	got, err := options.Observe()
+	require.NoError(t, err)
+	require.Equal(t, uint32(5), got)
+
+	options, _, err = make(Options, 0, 2).AddUint32(make([]byte, 4), Observe, ^uint32(0))
+	require.NoError(t, err)
+	require.Len(t, options, 1)
+	require.True(t, VerifyOptLen(Observe, len(options[0].Value)))
+	got, err = options.Observe()
+	require.NoError(t, err)
+	require.Equal(t, MaxObserve, got)
+
+	// Other uint options keep all 32 bits.
+	options, _, err = make(Options, 0, 2).SetUint32(make([]byte, 4), MaxAge, ^uint32(0))
+	require.NoError(t, err)
+	got, err = options.GetUint32(MaxAge)
+	require.NoError(t, err)
+	require.Equal(t, ^uint32(0), got)
+}
+
 func FuzzUnmarshalData(f *testing.F) {
 	f.Fuzz(func(_ *testing.T, input_data []byte) {
 		uoptions := make(Options, 0, 10)
 		_, _ = uoptions.Unmarshal(input_data, CoapOptionDefs)
 	})
+}
+
+func TestStringOptionLengthIsCheckedBeforeBufferSize(t *testing.T) {
+	overlong := []byte(strings.Repeat("q", 256))
+	for name, store := range map[string]func(Options, []byte, OptionID, []byte) (Options, int, error){
+		"SetBytes": Options.SetBytes,
+		"AddBytes": Options.AddBytes,
+	} {
+		t.Run(name, func(t *testing.T) {
+			// An empty buffer would ask for len(overlong) bytes first; the
+			// value must be rejected before the caller grows the buffer.
+			opts, used, err := store(Options{}, nil, URIQuery, overlong)
+			require.ErrorIs(t, err, ErrInvalidValueLength)
+			require.Equal(t, -1, used)
+			require.Empty(t, opts)
+		})
+	}
 }

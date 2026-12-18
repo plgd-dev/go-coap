@@ -2,12 +2,15 @@ package qblock
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"math"
 	"sort"
 	"sync"
+
+	coapNet "github.com/plgd-dev/go-coap/v3/net"
 )
 
 // ValidateQBlockwiseConfig checks mode and blockwise support before a connection
@@ -46,15 +49,42 @@ var (
 	ErrQBlockInvalidSize = errors.New("invalid Q-Block body size")
 	// ErrQBlockInvalidNUM is also returned when a nonzero Q-Block2 NUM cannot
 	// be recovered for the requesting OSCORE identity.
-	ErrQBlockInvalidNUM     = errors.New("invalid Q-Block number")
-	ErrQBlockIncomplete     = errors.New("Q-Block body is incomplete")
-	ErrQBlockConflict       = errors.New("conflicting duplicate Q-Block")
-	ErrQBlockTooLarge       = errors.New("Q-Block body exceeds configured limit")
-	ErrQBlockScheduleFull   = errors.New("Q-Block deadline scheduler is full")
-	ErrQBlockInvalidMode    = errors.New("invalid Q-Block mode")
-	ErrQBlockNeedsBlockwise = errors.New("Q-Block requires blockwise to be enabled")
-	ErrQBlockDisabled       = errors.New("Q-Block is disabled by policy")
-	ErrQBlockUnsupported    = errors.New("peer does not support Q-Block")
+	ErrQBlockInvalidNUM = errors.New("invalid Q-Block number")
+	ErrQBlockIncomplete = errors.New("Q-Block body is incomplete")
+	// ErrQBlockRecoveryExhausted is returned when a Q-Block transfer stops
+	// recovering missing payloads. For Q-Block2 the limit is
+	// NON_MAX_RETRANSMIT requests for missing blocks (RFC 9177 section 7.2);
+	// for Q-Block1 it is a library limit with the same value, applied to
+	// the tries for one NUM and to waiting for the missing payloads or the
+	// final response. When the limit is reached by a timeout, the error
+	// also wraps context.DeadlineExceeded. A Q-Block2 body can also be
+	// abandoned with ErrQBlockIncomplete, after NON_PARTIAL_TIMEOUT or
+	// when no missing block can be requested: check for both.
+	ErrQBlockRecoveryExhausted = errors.New("Q-Block recovery exhausted")
+	ErrQBlockConflict          = errors.New("conflicting duplicate Q-Block")
+	ErrQBlockTooLarge          = errors.New("Q-Block body exceeds configured limit")
+	ErrQBlockScheduleFull      = errors.New("Q-Block deadline scheduler is full")
+	ErrQBlockInvalidMode       = errors.New("invalid Q-Block mode")
+	ErrQBlockNeedsBlockwise    = errors.New("Q-Block requires blockwise to be enabled")
+	ErrQBlockDisabled          = errors.New("Q-Block is disabled by policy")
+	ErrQBlockUnsupported       = errors.New("peer does not support Q-Block")
+	// ErrQBlockNotificationSuperseded is returned when a newer notification of
+	// the same observation replaced a notification before its first CON
+	// payload was acknowledged (RFC 7641 Section 4.5.2). It wraps
+	// context.Canceled.
+	ErrQBlockNotificationSuperseded = fmt.Errorf("Q-Block notification superseded by a newer one: %w", context.Canceled)
+	// ErrQBlockObservationCanceled is returned by WriteNotification for an
+	// observation that was canceled: by the client, by a Reset, or because a
+	// CON notification was not acknowledged (RFC 7641 Section 4.5). It wraps
+	// context.Canceled.
+	ErrQBlockObservationCanceled = fmt.Errorf("Q-Block observation canceled: %w", context.Canceled)
+	// ErrMessageNotAcknowledged is net.ErrMessageNotAcknowledged: a Transport
+	// returns it for a Confirmable message that got neither an ACK nor a Reset
+	// after its last retransmission. It wraps context.DeadlineExceeded.
+	ErrMessageNotAcknowledged = coapNet.ErrMessageNotAcknowledged
+	// ErrMessageReset is net.ErrMessageReset: a Transport returns it for a
+	// Confirmable message that the peer rejected with a Reset.
+	ErrMessageReset = coapNet.ErrMessageReset
 )
 
 // Assembly stores out-of-order datagram blocks without allocating the
@@ -134,6 +164,14 @@ func (a *Assembly) Add(num int64, more bool, payload []byte) (complete, duplicat
 		a.firstMissing++
 	}
 	return a.completeLocked(), false, nil
+}
+
+// has reports whether payload num is stored.
+func (a *Assembly) has(num int64) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	_, ok := a.blocks[num]
+	return ok
 }
 
 func (a *Assembly) hasBlockAfterLocked(num int64) bool {

@@ -124,6 +124,36 @@ func TestCommonTCPServerApply(t *testing.T) {
 	require.NotNil(t, cfg.CreateInactivityMonitor)
 }
 
+func TestBlockwiseSendingMessagesCacheMaxEntriesOption(t *testing.T) {
+	const maxEntries = 17
+	opt := options.WithBlockwiseSendingMessagesCacheMaxEntries(maxEntries)
+	require.Equal(
+		t,
+		blockwise.DefaultSendingMessagesCacheMaxEntries,
+		config.NewCommon[*client.Conn]().BlockwiseSendingMessagesCacheMaxEntries,
+	)
+
+	tcpServerCfg := server.Config{}
+	opt.TCPServerApply(&tcpServerCfg)
+	require.Equal(t, maxEntries, tcpServerCfg.BlockwiseSendingMessagesCacheMaxEntries)
+
+	tcpClientCfg := client.Config{}
+	opt.TCPClientApply(&tcpClientCfg)
+	require.Equal(t, maxEntries, tcpClientCfg.BlockwiseSendingMessagesCacheMaxEntries)
+
+	udpServerCfg := udpServer.Config{}
+	opt.UDPServerApply(&udpServerCfg)
+	require.Equal(t, maxEntries, udpServerCfg.BlockwiseSendingMessagesCacheMaxEntries)
+
+	dtlsServerCfg := dtlsServer.Config{}
+	opt.DTLSServerApply(&dtlsServerCfg)
+	require.Equal(t, maxEntries, dtlsServerCfg.BlockwiseSendingMessagesCacheMaxEntries)
+
+	udpClientCfg := udpClient.Config{}
+	opt.UDPClientApply(&udpClientCfg)
+	require.Equal(t, maxEntries, udpClientCfg.BlockwiseSendingMessagesCacheMaxEntries)
+}
+
 func TestCommonTCPClientApply(t *testing.T) {
 	cfg := client.Config{}
 	handler := func(*responsewriter.ResponseWriter[*client.Conn], *pool.Message) {
@@ -545,4 +575,57 @@ func TestOSCOREOuterBlockwiseMaxReassembledPayloadSizeDefault(t *testing.T) {
 	require.Equal(t, uint32(65536), udpClient.DefaultConfig.OSCOREOuterBlockwiseMaxReassembledPayloadSize)
 	require.Equal(t, uint32(65536), udpServer.DefaultConfig.OSCOREOuterBlockwiseMaxReassembledPayloadSize)
 	require.Equal(t, uint32(65536), dtlsServer.DefaultConfig.OSCOREOuterBlockwiseMaxReassembledPayloadSize)
+}
+
+func TestBlockwiseRequireBlock2ETagOption(t *testing.T) {
+	opt := options.WithBlockwiseRequireBlock2ETag(true)
+
+	tcpServerCfg := server.Config{}
+	opt.TCPServerApply(&tcpServerCfg)
+	require.True(t, tcpServerCfg.BlockwiseRequireBlock2ETag)
+
+	dtlsServerCfg := dtlsServer.Config{}
+	opt.DTLSServerApply(&dtlsServerCfg)
+	require.True(t, dtlsServerCfg.BlockwiseRequireBlock2ETag)
+
+	udpServerCfg := udpServer.Config{}
+	opt.UDPServerApply(&udpServerCfg)
+	require.True(t, udpServerCfg.BlockwiseRequireBlock2ETag)
+
+	tcpClientCfg := client.Config{}
+	opt.TCPClientApply(&tcpClientCfg)
+	require.True(t, tcpClientCfg.BlockwiseRequireBlock2ETag)
+
+	udpClientCfg := udpClient.Config{}
+	opt.UDPClientApply(&udpClientCfg)
+	require.True(t, udpClientCfg.BlockwiseRequireBlock2ETag)
+
+	require.False(t, config.NewCommon[*udpClient.Conn]().BlockwiseRequireBlock2ETag, "lenient by default")
+}
+
+func TestBlockwiseMaxReceiveBodySizeOption(t *testing.T) {
+	const maxSize int64 = 1234
+	opt := options.WithBlockwiseMaxReceiveBodySize(maxSize)
+
+	tcpServerCfg := server.Config{}
+	opt.TCPServerApply(&tcpServerCfg)
+	require.Equal(t, maxSize, tcpServerCfg.BlockwiseMaxReceiveBodySize)
+
+	dtlsServerCfg := dtlsServer.Config{}
+	opt.DTLSServerApply(&dtlsServerCfg)
+	require.Equal(t, maxSize, dtlsServerCfg.BlockwiseMaxReceiveBodySize)
+
+	udpServerCfg := udpServer.Config{}
+	opt.UDPServerApply(&udpServerCfg)
+	require.Equal(t, maxSize, udpServerCfg.BlockwiseMaxReceiveBodySize)
+
+	tcpClientCfg := client.Config{}
+	opt.TCPClientApply(&tcpClientCfg)
+	require.Equal(t, maxSize, tcpClientCfg.BlockwiseMaxReceiveBodySize)
+
+	udpClientCfg := udpClient.Config{}
+	opt.UDPClientApply(&udpClientCfg)
+	require.Equal(t, maxSize, udpClientCfg.BlockwiseMaxReceiveBodySize)
+
+	require.Equal(t, config.DefaultBlockwiseMaxReceiveBodySize, config.NewCommon[*udpClient.Conn]().BlockwiseMaxReceiveBodySize)
 }

@@ -7,6 +7,8 @@ import (
 	"time"
 )
 
+const maxQBlockPayloads = 256
+
 // Config contains RFC 9177 Section 7.2 congestion and recovery parameters.
 // The zero value selects DefaultConfig. For customization, start with
 // DefaultConfig and change individual fields. Both peers must use MaxPayloads.
@@ -37,8 +39,8 @@ func (c Config) Resolve() (Config, error) {
 		c = DefaultConfig()
 	}
 	switch {
-	case c.MaxPayloads < 1 || c.MaxPayloads > 256:
-		return c, fmt.Errorf("%w: MaxPayloads must be between 1 and 256", ErrInvalidConfig)
+	case c.MaxPayloads < 1 || c.MaxPayloads > maxQBlockPayloads:
+		return c, fmt.Errorf("%w: MaxPayloads must be between 1 and %d", ErrInvalidConfig, maxQBlockPayloads)
 	case c.NonTimeout <= 0 || c.NonTimeout > time.Hour:
 		return c, fmt.Errorf("%w: NonTimeout must be positive and at most one hour", ErrInvalidConfig)
 	case c.NonMaxRetransmit < 0 || c.NonMaxRetransmit > 20:

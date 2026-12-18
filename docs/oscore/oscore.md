@@ -402,6 +402,30 @@ They are not authenticated origin responses and may be spoofed by an on-path
 attacker. Direct OSCORE exchanges continue to reject unprotected application
 errors.
 
+An observation treats both kinds of unprotected error alike. An unprotected
+error answering the registration makes `Observe` fail and sends a
+deregistration, because the server may have registered the observation. Once
+the observation is active, an unprotected error is not delivered to the
+callback, does not end the observation and does not change the Observe
+sequence or the ETag sent in the deregistration (RFC 8613 Appendix D.5.3).
+
+RFC 8613 Appendix D.5.3 says this of unprotected OSCORE processing errors;
+ignoring an unprotected proxy error during an observation as well is a
+deliberate extension of that principle. Its cost is that the client is not
+told when the proxy loses the origin server or its upstream connection. An
+application that needs to notice it watches the Max-Age of the notifications
+and registers again when it passes without a fresh notification (RFC 7641
+section 3.3.1).
+
+The same holds for a Q-Block2 response body (RFC 9177), also for a plain
+request: once its first payload has arrived, an unprotected error received
+before the body is complete is ignored, even a genuine one, such as a 4.01
+(Unauthorized) of a server that lost its security context. The caller gets
+no 4.01: the transfer ends only when the recovery of the missing payloads
+gives up. Ignoring it is consistent with RFC 8613 Appendix D.5.3, which does
+not let a client act on an unprotected error. Before the first payload, an
+unprotected error answers the request as usual.
+
 Server endpoints can opt into sending ordinary OSCORE processing-error
 responses with `options.WithOSCOREErrorResponses()`. It is disabled by default;
 when enabled, UDP/DTLS replies only to Confirmable requests, while TCP responds
@@ -651,6 +675,14 @@ timeouts, and response-size limits.
   ChaCha20-Poly1305 algorithms listed above. The defaults remain HKDF-SHA-256
   and AES-CCM-16-64-128.
 - UDP, DTLS, TCP, and TLS transports.
+- Decrypted inner messages store at most 1,024 options
+  (`message.MaxDecodedOptions`), the same library limit as for outer messages.
+  The limit applies per decode: after unprotecting, the outer Class U options
+  are merged with the inner options, so the handler can see up to twice that
+  many options. An inner message over the limit fails with
+  `ErrInvalidInnerMessage` wrapping `message.ErrTooManyOptions`; like other
+  OSCORE processing failures of a request it maps to 4.00, sent unprotected
+  only when `options.WithOSCOREErrorResponses()` is enabled.
 - TCP non-Observe OSCORE exchanges are removed when their request consumer
   (`Do`) returns, is canceled, or times out. Standalone protected writes expire
   after 247 seconds by default; configure `options.WithOSCOREExchangeTimeout`

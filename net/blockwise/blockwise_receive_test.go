@@ -2,16 +2,25 @@ package blockwise
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"fmt"
 	"net"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/plgd-dev/go-coap/v3/internal/testutil"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
+	coapNet "github.com/plgd-dev/go-coap/v3/net"
+	"github.com/plgd-dev/go-coap/v3/net/observation"
 	"github.com/plgd-dev/go-coap/v3/net/oscore"
 	"github.com/plgd-dev/go-coap/v3/net/responsewriter"
+	"github.com/plgd-dev/go-coap/v3/pkg/cache"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -23,10 +32,19 @@ type block1Receiver struct {
 	cc         *testClient
 	bw         *BlockWise[*testClient]
 	token      message.Token
+	requestTag []byte
 	remote     net.Addr
 	delivered  [][]byte
-	protected  []bool
-	identities []oscore.RequestInfo
+	// deliveredTagged records whether a delivered request had a Request-Tag.
+	deliveredTagged []bool
+	protected       []bool
+	identities      []oscore.RequestInfo
+	contexts        []context.Context
+	controlMessages []*coapNet.ControlMessage
+	messageIDs      []int32
+	sequences       []uint64
+	// onRequest, when set, is called with every request delivered to the handler.
+	onRequest func(*pool.Message)
 }
 
 func newBlock1Receiver(t *testing.T, expiration time.Duration) *block1Receiver {
@@ -40,15 +58,16 @@ func newBlock1Receiver(t *testing.T, expiration time.Duration) *block1Receiver {
 	}
 }
 
-func (b *block1Receiver) exchangeKey() uint64 {
+func (b *block1Receiver) exchangeKey() blockwiseKey {
 	return b.exchangeKeyWithPath("")
 }
 
-func (b *block1Receiver) exchangeKeyWithPath(path string) uint64 {
+func (b *block1Receiver) exchangeKeyWithPath(path string) blockwiseKey {
 	req := b.cc.AcquireMessage(b.t.Context())
 	defer b.cc.ReleaseMessage(req)
 	req.SetCode(codes.PUT)
 	req.SetToken(b.token)
+	b.setRequestTag(req)
 	if path != "" {
 		require.NoError(b.t, req.SetPath(path))
 	}
@@ -62,6 +81,7 @@ type block1Response struct {
 	code   codes.Code
 	size1  uint32
 	block1 *uint32
+	maxAge *uint32
 }
 
 func (b *block1Receiver) send(num int64, more bool, size1 ...uint32) block1Response {
@@ -77,39 +97,108 @@ func (b *block1Receiver) sendPayloadWithPath(num int64, more bool, payload []byt
 }
 
 func (b *block1Receiver) sendPayloadWithPathAndOSCORE(num int64, more bool, payload []byte, path string, protected bool, size1 ...uint32) block1Response {
-	req := b.cc.AcquireMessage(b.t.Context())
+	return b.sendPayloadWithMetadata(b.t.Context(), block1Request{
+		num: num, more: more, payload: payload, path: path, protected: protected, size1: size1,
+	}, nil)
+}
+
+// block1Request describes a single Block1 request sent by sendPayloadWithMetadata.
+type block1Request struct {
+	num       int64
+	more      bool
+	payload   []byte
+	path      string
+	protected bool
+	size1     []uint32
+	messageID int32
+	sequence  uint64
+	// bert sends the block with SZX 7 (RFC 8323 section 6) and lets the
+	// receiver accept it.
+	bert bool
+}
+
+func (b *block1Receiver) sendPayloadWithMetadata(
+	ctx context.Context,
+	blockReq block1Request,
+	controlMessage *coapNet.ControlMessage,
+) block1Response {
+	resp, err := b.trySendPayloadWithMetadata(ctx, blockReq, controlMessage)
+	require.NoError(b.t, err)
+	return resp
+}
+
+// trySendPayloadWithMetadata is sendPayloadWithMetadata for a goroutine other
+// than the test's: it reports failures instead of stopping the test.
+func (b *block1Receiver) trySendPayloadWithMetadata(
+	ctx context.Context,
+	blockReq block1Request,
+	controlMessage *coapNet.ControlMessage,
+) (block1Response, error) {
+	req := b.cc.AcquireMessage(ctx)
 	defer b.cc.ReleaseMessage(req)
 	req.SetCode(codes.PUT)
 	req.SetToken(b.token)
+	b.setRequestTag(req)
 	req.SetType(message.Confirmable)
-	if protected {
+	req.SetControlMessage(controlMessage)
+	if blockReq.messageID != 0 {
+		req.SetMessageID(blockReq.messageID)
+	}
+	req.SetSequence(blockReq.sequence)
+	if blockReq.protected {
 		req.SetOptionBytes(message.OSCORE, []byte{0})
 	}
-	if path != "" {
-		require.NoError(b.t, req.SetPath(path))
+	if blockReq.path != "" {
+		if err := req.SetPath(blockReq.path); err != nil {
+			return block1Response{}, err
+		}
 	}
-	block, err := EncodeBlockOption(SZX1024, num, more)
-	require.NoError(b.t, err)
+	szx := SZX1024
+	if blockReq.bert {
+		szx = SZXBERT
+	}
+	block, err := EncodeBlockOption(szx, blockReq.num, blockReq.more)
+	if err != nil {
+		return block1Response{}, err
+	}
 	req.SetOptionUint32(message.Block1, block)
-	for _, v := range size1 {
+	for _, v := range blockReq.size1 {
 		req.SetOptionUint32(message.Size1, v)
 	}
-	req.SetBody(bytes.NewReader(payload))
+	req.SetBody(bytes.NewReader(blockReq.payload))
 
 	w := responsewriter.New(b.cc.AcquireMessage(b.t.Context()), b.cc)
 	defer func() { b.cc.ReleaseMessage(w.Message()) }()
-	b.bw.Handle(w, req, SZX1024, 64*1024, b.remote, func(w *responsewriter.ResponseWriter[*testClient], r *pool.Message) {
+	var handlerErr error
+	b.bw.Handle(w, req, szx, 64*1024, b.remote, func(w *responsewriter.ResponseWriter[*testClient], r *pool.Message) {
 		body, errR := r.ReadBody()
-		require.NoError(b.t, errR)
+		if errR != nil {
+			handlerErr = errR
+			return
+		}
 		b.delivered = append(b.delivered, body)
-		require.NoError(b.t, w.SetResponse(codes.Changed, message.TextPlain, nil))
+		b.deliveredTagged = append(b.deliveredTagged, r.HasOption(message.RequestTag))
+		b.contexts = append(b.contexts, r.Context())
+		b.controlMessages = append(b.controlMessages, r.ControlMessage())
+		b.messageIDs = append(b.messageIDs, r.MessageID())
+		b.sequences = append(b.sequences, r.Sequence())
+		if b.onRequest != nil {
+			b.onRequest(r)
+		}
+		handlerErr = w.SetResponse(codes.Changed, message.TextPlain, nil)
 	})
+	if handlerErr != nil {
+		return block1Response{}, handlerErr
+	}
 	respSize1, _ := w.Message().GetOptionUint32(message.Size1)
 	resp := block1Response{code: w.Message().Code(), size1: respSize1}
 	if v, err := w.Message().GetOptionUint32(message.Block1); err == nil {
 		resp.block1 = &v
 	}
-	return resp
+	if v, err := w.Message().GetOptionUint32(message.MaxAge); err == nil {
+		resp.maxAge = &v
+	}
+	return resp, nil
 }
 
 // sendBlocks sends blocks 0..n-1, all with the M bit set.
@@ -143,6 +232,92 @@ func TestBlockWiseReceiveExpiredTransfer(t *testing.T) {
 			require.Equal(t, codes.Changed, r.send(2, false).code)
 			require.Len(t, r.delivered, 1)
 			require.Len(t, r.delivered[0], 3*testBlock1Size)
+		})
+	}
+}
+
+func TestBlockWiseReceiveBlock1ExpirationIgnoresPairedRequestDeadline(t *testing.T) {
+	cc := newTestClient()
+	token := message.Token{0x42}
+	discoverDeadline := time.Now().Add(time.Hour)
+	discoverCtx, cancel := context.WithDeadline(t.Context(), discoverDeadline)
+	defer cancel()
+	discoverRequest := cc.AcquireMessage(discoverCtx)
+	defer cc.ReleaseMessage(discoverRequest)
+	discoverRequest.SetCode(codes.GET)
+	discoverRequest.SetToken(token)
+
+	var lookups atomic.Int32
+	bw := New(cc, time.Minute, func(err error) { t.Error(err) }, func(gotToken message.Token) (*pool.Message, bool) {
+		lookups.Add(1)
+		if !bytes.Equal(gotToken, token) {
+			return nil, false
+		}
+		request := cc.AcquireMessage(discoverCtx)
+		require.NoError(t, discoverRequest.Clone(request))
+		return request, true
+	})
+	remote := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5683}
+	request := cc.AcquireMessage(t.Context())
+	defer cc.ReleaseMessage(request)
+	request.SetCode(codes.PUT)
+	request.SetToken(token)
+	require.NoError(t, request.SetPath("/resource"))
+	block, err := EncodeBlockOption(SZX1024, 0, true)
+	require.NoError(t, err)
+	request.SetOptionUint32(message.Block1, block)
+	request.SetBody(bytes.NewReader(make([]byte, testBlock1Size)))
+
+	writer := responsewriter.New(cc.AcquireMessage(t.Context()), cc)
+	defer cc.ReleaseMessage(writer.Message())
+	bw.Handle(writer, request, SZX1024, 64*1024, remote, func(*responsewriter.ResponseWriter[*testClient], *pool.Message) {
+		t.Fatal("incomplete Block1 request must not be delivered")
+	})
+	require.Equal(t, codes.Continue, writer.Message().Code())
+
+	exchangeKey, err := getMessageExchangeKey(request, remote)
+	require.NoError(t, err)
+	entry := bw.receivingMessagesCache.Load(exchangeKey)
+	require.NotNil(t, entry)
+	require.True(t, entry.ValidUntil.Load().Before(discoverDeadline),
+		"an unrelated Discover request deadline must not extend Block1 transfer lifetime")
+	require.WithinDuration(t, time.Now().Add(time.Minute), entry.ValidUntil.Load(), time.Second)
+	require.Zero(t, lookups.Load(), "a Block1 block of the peer must not be paired with a request of ours")
+}
+
+func TestBlockWiseGetValidUntilBlock1IgnoresPairedRequestDeadline(t *testing.T) {
+	const expiration = time.Minute
+	for _, test := range []struct {
+		name      string
+		blockType message.OptionID
+		deadline  time.Duration
+		wantOwn   bool
+	}{
+		{name: "Block1 later deadline", blockType: message.Block1, deadline: time.Hour},
+		{name: "Block1 earlier deadline", blockType: message.Block1, deadline: time.Second},
+		{name: "Block2 keeps request deadline", blockType: message.Block2, deadline: time.Hour, wantOwn: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			cc := newTestClient()
+			bw := New(cc, expiration, func(error) {}, nil)
+			deadline := time.Now().Add(test.deadline)
+			ctx, cancel := context.WithDeadline(t.Context(), deadline)
+			defer cancel()
+			sentRequest := cc.AcquireMessage(ctx)
+			defer cc.ReleaseMessage(sentRequest)
+			sentRequest.SetCode(codes.GET)
+			sentRequest.SetToken(message.Token{0x42})
+
+			// The retry of a block that waited for an ended transfer computes
+			// the lifetime again with getValidUntil, so it is checked directly.
+			got := bw.getValidUntil(receivedBlock{
+				exchangeKey: tokenExchangeKey(sentRequest.Token()), blockType: test.blockType,
+			}, sentRequest)
+			if test.wantOwn {
+				require.Equal(t, deadline, got)
+				return
+			}
+			require.WithinDuration(t, time.Now().Add(expiration), got, time.Second)
 		})
 	}
 }
@@ -369,6 +544,7 @@ func TestBlockWiseReceiveOuterOSCOREFragmentsIgnorePartialIV(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			r := newBlock1Receiver(t, time.Minute)
+			r.requestTag = []byte("oscore1")
 			require.Equal(t, codes.Continue,
 				r.sendPostBlockWithOSCOREOption(0, true, test.firstToken, test.firstOption, 0xa0).code)
 			if test.wantDelivered {
@@ -417,6 +593,7 @@ func TestBlockWiseReceiveOversizedForeignBlockPreservesTransfer(t *testing.T) {
 
 func TestBlockWiseReceiveBlock1ChangedTokenMatchesSameOSCOREIdentity(t *testing.T) {
 	r := newBlock1Receiver(t, time.Minute)
+	r.requestTag = []byte("upload1")
 	info := oscore.RequestInfo{
 		Protected: true, RecipientID: []byte("client"), IDContext: []byte("context"), IDContextSet: true,
 	}
@@ -430,6 +607,7 @@ func TestBlockWiseReceiveBlock1ChangedTokenMatchesSameOSCOREIdentity(t *testing.
 
 func TestBlockWiseReceiveBlock1ChangedTokenDoesNotMatchDifferentOSCOREIdentity(t *testing.T) {
 	r := newBlock1Receiver(t, time.Minute)
+	r.requestTag = []byte("upload1")
 	firstIdentity := oscore.RequestInfo{Protected: true, RecipientID: []byte("client-a")}
 	otherIdentity := oscore.RequestInfo{Protected: true, RecipientID: []byte("client-b")}
 	require.Equal(t, codes.Continue, r.sendPostBlockWithIdentity(0, true, message.Token{0x41}, firstIdentity).code)
@@ -443,6 +621,7 @@ func TestBlockWiseReceiveBlock1ChangedTokenDoesNotMatchDifferentOSCOREIdentity(t
 
 func TestBlockWiseReceiveForeignBlockWithDifferentOffsetPreservesTransfer(t *testing.T) {
 	r := newBlock1Receiver(t, time.Minute)
+	r.requestTag = []byte("upload1")
 	tokenA := message.Token{0x49}
 	tokenB := message.Token{0x4a}
 	clientA := oscore.RequestInfo{Protected: true, RecipientID: []byte("client-a")}
@@ -465,6 +644,12 @@ func (b *block1Receiver) sendPostUnprotectedBlock(num int64, more, protected boo
 	return b.sendPostBlockWithIdentity(num, more, b.token, oscore.RequestInfo{Protected: protected})
 }
 
+func (b *block1Receiver) setRequestTag(req *pool.Message) {
+	if b.requestTag != nil {
+		require.NoError(b.t, req.SetRequestTag(b.requestTag))
+	}
+}
+
 func (b *block1Receiver) sendPostBlockWithIdentity(
 	num int64,
 	more bool,
@@ -476,6 +661,7 @@ func (b *block1Receiver) sendPostBlockWithIdentity(
 	defer b.cc.ReleaseMessage(req)
 	req.SetCode(codes.PUT)
 	req.SetToken(token)
+	b.setRequestTag(req)
 	req.SetType(message.Confirmable)
 	req.SetContext(oscore.ContextWithRequestInfo(req.Context(), info))
 	block, err := EncodeBlockOption(SZX1024, num, more)
@@ -511,6 +697,7 @@ func (b *block1Receiver) sendPostBlockWithOSCOREOption(
 	defer b.cc.ReleaseMessage(req)
 	req.SetCode(codes.PUT)
 	req.SetToken(token)
+	b.setRequestTag(req)
 	req.SetType(message.Confirmable)
 	req.SetOptionBytes(message.OSCORE, oscoreOption)
 	block, err := EncodeBlockOption(SZX1024, num, more)
@@ -674,6 +861,39 @@ func TestBlockWiseReceiveOSCOREPayloadLimitDoesNotAffectPlaintext(t *testing.T) 
 	require.Empty(t, protected.delivered)
 }
 
+func TestBlockWiseReceiveOSCOREPayloadLimitDoesNotLowerPlaintextSize1(t *testing.T) {
+	const oscoreLimit = testBlock1Size
+	const bodyLimit = 4 * testBlock1Size
+	newReceiver := func(t *testing.T) *block1Receiver {
+		r := newBlock1Receiver(t, time.Minute)
+		r.bw.SetMaxOSCOREReassembledPayloadSize(oscoreLimit)
+		r.bw.SetMaxReceiveBodySize(bodyLimit)
+		return r
+	}
+
+	t.Run("size1 exceeds limit", func(t *testing.T) {
+		r := newReceiver(t)
+		resp := r.send(0, true, bodyLimit+1)
+		require.Equal(t, codes.RequestEntityTooLarge, resp.code)
+		require.Equal(t, uint32(bodyLimit), resp.size1)
+	})
+	t.Run("payload exceeds limit", func(t *testing.T) {
+		r := newReceiver(t)
+		r.sendBlocks(bodyLimit / testBlock1Size)
+		resp := r.send(bodyLimit/testBlock1Size, true)
+		require.Equal(t, codes.RequestEntityTooLarge, resp.code)
+		require.Equal(t, uint32(bodyLimit), resp.size1)
+	})
+	t.Run("OSCORE request", func(t *testing.T) {
+		r := newReceiver(t)
+		resp := r.sendPayloadWithPathAndOSCORE(0, true, bytes.Repeat([]byte{0xff}, testBlock1Size), "", true)
+		require.Equal(t, codes.Continue, resp.code)
+		resp = r.sendPayloadWithPathAndOSCORE(1, true, bytes.Repeat([]byte{0xff}, testBlock1Size), "", true)
+		require.Equal(t, codes.RequestEntityTooLarge, resp.code)
+		require.Equal(t, uint32(oscoreLimit), resp.size1)
+	})
+}
+
 func TestBlockWiseReceiveMaxReassembledPayloadSizeClearsTransfer(t *testing.T) {
 	const limit = 2 * testBlock1Size
 	r := newBlock1Receiver(t, time.Minute)
@@ -740,6 +960,174 @@ func TestBlockWiseReceiveMaxBodySize(t *testing.T) {
 		require.Equal(t, codes.Continue, r.send(0, true, limit).code)
 		require.Equal(t, codes.Changed, r.send(1, false).code)
 		require.Len(t, r.delivered, 1)
+	})
+}
+
+func TestBlockWiseReceiveNonpositiveMaxBodySizeDisablesLimit(t *testing.T) {
+	for _, size := range []int64{0, -1} {
+		r := newBlock1Receiver(t, time.Minute)
+		r.bw.SetMaxReceiveBodySize(testBlock1Size)
+		r.bw.SetMaxReceiveBodySize(size)
+		require.Equal(t, codes.Continue, r.send(0, true, 4*testBlock1Size).code, "size %d", size)
+		require.Equal(t, codes.Continue, r.send(1, true).code, "size %d", size)
+		require.Equal(t, codes.Continue, r.send(2, true).code, "size %d", size)
+		require.Equal(t, codes.Changed, r.send(3, false).code, "size %d", size)
+		require.Len(t, r.delivered, 1, "size %d", size)
+	}
+}
+
+// TestBlockWiseReceiveRefusedFirstBlockDoesNotUseCache checks that a Block1
+// block that is refused without a transfer to belong to (RFC 7959 sections
+// 2.2, 2.9.2, 2.9.3 and 4) is refused before it takes an entry of the receive
+// cache: a full cache holding an expired entry keeps it, as no entry was
+// needed. An accepted first block of a transfer takes the entry instead.
+func TestBlockWiseReceiveRefusedFirstBlockDoesNotUseCache(t *testing.T) {
+	const limit = 2 * testBlock1Size
+	tests := []struct {
+		name    string
+		num     int64
+		more    bool
+		bert    bool
+		payload int
+		size1   []uint32
+		code    codes.Code
+		// cached reports whether the block takes the entry of the expired
+		// one: it is the accepted first block of a transfer.
+		cached bool
+	}{
+		{name: "payload over limit", more: true, payload: 3 * testBlock1Size, bert: true, code: codes.RequestEntityTooLarge},
+		{name: "Size1 over limit", more: true, payload: testBlock1Size, size1: []uint32{2 * limit}, code: codes.RequestEntityTooLarge},
+		{name: "Size1 over limit, single block", payload: testBlock1Size / 2, size1: []uint32{2 * limit}, code: codes.RequestEntityTooLarge},
+		{name: "non-full block", more: true, payload: testBlock1Size / 2, code: codes.RequestEntityIncomplete},
+		{name: "BERT non-full block", more: true, bert: true, payload: testBlock1Size + testBlock1Size/2, code: codes.RequestEntityIncomplete},
+		{name: "later block without transfer", num: 1, more: true, payload: testBlock1Size, code: codes.RequestEntityIncomplete},
+		{name: "single short block", payload: testBlock1Size / 2, code: codes.Changed},
+		{name: "full first block", more: true, payload: testBlock1Size, code: codes.Continue, cached: true},
+		{name: "BERT first block", more: true, bert: true, payload: limit, code: codes.Continue, cached: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r := newBlock1Receiver(t, time.Minute)
+			expiredKey := testKey(0xdead)
+			r.bw.SetMaxReceiveBodySize(limit)
+			r.bw.SetReceivingMessagesCacheMaxEntries(1)
+			r.bw.receivingMessagesCache.Store(expiredKey, cache.NewElement[*messageGuard](nil, time.Now().Add(-time.Second), nil))
+
+			resp := r.sendPayloadWithMetadata(t.Context(), block1Request{
+				num: tt.num, more: tt.more, bert: tt.bert, payload: make([]byte, tt.payload), size1: tt.size1,
+			}, nil)
+			require.Equal(t, tt.code, resp.code)
+			if tt.code == codes.RequestEntityTooLarge {
+				require.Equal(t, uint32(limit), resp.size1)
+			}
+			_, expiredEntryPresent := r.bw.receivingMessagesCache.Map.Load(expiredKey)
+			require.Equal(t, !tt.cached, expiredEntryPresent, "only an accepted first block of a transfer may sweep the full cache")
+			if tt.code == codes.Changed {
+				require.Len(t, r.delivered, 1)
+			} else {
+				require.Empty(t, r.delivered)
+			}
+		})
+	}
+}
+
+// TestBlockWiseReceiveRepeatedFirstBlockRefusedAsTooLarge checks that a first
+// block that reaches a transfer which already has data is refused as one that
+// starts a transfer: 4.13 with Size1 when it is too large, though it is also
+// not a full block (RFC 7959 sections 2.9.3 and 4). The refusal ends the
+// transfer.
+func TestBlockWiseReceiveRepeatedFirstBlockRefusedAsTooLarge(t *testing.T) {
+	const limit = 2 * testBlock1Size
+	tests := []struct {
+		name    string
+		bert    bool
+		payload int
+	}{
+		{name: "SZX 1024", payload: testBlock1Size / 2},
+		{name: "BERT", bert: true, payload: testBlock1Size + testBlock1Size/2},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			r := newBlock1Receiver(t, time.Minute)
+			r.bw.SetMaxReceiveBodySize(limit)
+			first := r.sendPayloadWithMetadata(t.Context(), block1Request{
+				more: true, bert: tt.bert, payload: make([]byte, testBlock1Size),
+			}, nil)
+			require.Equal(t, codes.Continue, first.code)
+			require.NotNil(t, r.bw.receivingMessagesCache.Load(r.exchangeKey()))
+
+			resp := r.sendPayloadWithMetadata(t.Context(), block1Request{
+				more: true, bert: tt.bert, payload: make([]byte, tt.payload), size1: []uint32{2 * limit},
+			}, nil)
+			require.Equal(t, codes.RequestEntityTooLarge, resp.code)
+			require.Equal(t, uint32(limit), resp.size1)
+			require.Nil(t, r.bw.receivingMessagesCache.Load(r.exchangeKey()))
+			require.Empty(t, r.delivered)
+		})
+	}
+}
+
+// TestBlockWiseReceiveLaterBlockRefusedAsTooLarge checks that a later block
+// that is too large is refused with 4.13 and Size1 (RFC 7959 sections 2.9.3
+// and 4) even when it is out of order, and that the refusal ends the transfer.
+func TestBlockWiseReceiveLaterBlockRefusedAsTooLarge(t *testing.T) {
+	const limit = 2 * testBlock1Size
+	r := newBlock1Receiver(t, time.Minute)
+	r.bw.SetMaxReceiveBodySize(limit)
+	require.Equal(t, codes.Continue, r.send(0, true).code)
+
+	resp := r.send(3, true)
+	require.Equal(t, codes.RequestEntityTooLarge, resp.code)
+	require.Equal(t, uint32(limit), resp.size1)
+	require.Nil(t, r.bw.receivingMessagesCache.Load(r.exchangeKey()))
+	require.Empty(t, r.delivered)
+}
+
+// TestBlockWiseReceiveTooLargeBlockOfOtherIdentityKeepsTransfer checks that a
+// block of another OSCORE identity is refused for its identity even when it
+// is too large, so that it cannot end the transfer of the first identity.
+func TestBlockWiseReceiveTooLargeBlockOfOtherIdentityKeepsTransfer(t *testing.T) {
+	const limit = 2 * testBlock1Size
+	r := newBlock1Receiver(t, time.Minute)
+	var errs []error
+	r.bw = New(r.cc, time.Minute, func(err error) { errs = append(errs, err) }, nil)
+	r.bw.SetMaxReceiveBodySize(limit)
+	token := message.Token{0x21}
+	owner := oscore.RequestInfo{Protected: true, RecipientID: []byte("client-a")}
+	other := oscore.RequestInfo{Protected: true, RecipientID: []byte("client-b")}
+	require.Equal(t, codes.Continue, r.sendPostBlockWithIdentity(0, true, token, owner).code)
+
+	require.Equal(t, codes.RequestEntityIncomplete, r.sendPostBlockWithIdentity(1, true, token, other, 2*limit).code)
+	require.Len(t, errs, 1)
+	require.ErrorIs(t, errs[0], ErrBlock1TransferIdentityMismatch)
+	require.Empty(t, r.delivered)
+
+	require.Equal(t, codes.Changed, r.sendPostBlockWithIdentity(1, false, token, owner).code,
+		"a refused block of another identity must not end the transfer")
+	require.Len(t, r.delivered, 1)
+	require.Len(t, r.delivered[0], 2*testBlock1Size)
+}
+
+// TestBlockWiseReceiveBodySizeLimitIgnoresBlock2 checks that the Block1 body
+// size limit does not apply to a Block2 response that is forwarded without a
+// transfer, its only block, while the reassembled payload limit does.
+func TestBlockWiseReceiveBodySizeLimitIgnoresBlock2(t *testing.T) {
+	body := bytes.Repeat([]byte{1}, 16)
+	t.Run("body size limit", func(t *testing.T) {
+		s := newStaleGuardTransfer(t, codes.Content, message.Block2)
+		s.bw.SetMaxReceiveBodySize(8)
+		s.handle(t.Context(), 0, false, bytes.NewReader(body), 64)
+		require.Equal(t, [][]byte{body}, s.delivered)
+		require.Empty(t, s.errs)
+	})
+	t.Run("reassembled payload limit", func(t *testing.T) {
+		s := newStaleGuardTransfer(t, codes.Content, message.Block2)
+		s.bw.SetMaxReassembledPayloadSize(8)
+		s.handle(t.Context(), 0, false, bytes.NewReader(body), 0)
+		require.Empty(t, s.delivered)
+		require.Len(t, s.errs, 1)
+		require.ErrorIs(t, s.errs[0], ErrRequestEntityTooLarge)
+		require.Zero(t, s.bw.receivingMessagesCache.Length())
 	})
 }
 
@@ -810,6 +1198,7 @@ func TestBlockWiseReceiveTokenless(t *testing.T) {
 
 func TestBlockWiseReceiveBlock1ContinuationWithoutPath(t *testing.T) {
 	r := newBlock1Receiver(t, time.Minute)
+	r.requestTag = []byte("upload1")
 	r.token = message.Token{0x01}
 	require.Equal(t, codes.Continue, r.send(0, true).code)
 
@@ -822,6 +1211,81 @@ func TestBlockWiseReceiveBlock1ContinuationWithoutPath(t *testing.T) {
 	require.Equal(t, wantBlock1, *resp.block1)
 	require.Len(t, r.delivered, 1)
 	require.Len(t, r.delivered[0], 2*testBlock1Size)
+}
+
+func TestBlockWiseReceiveBlock1DeliversRequestWithoutRequestTag(t *testing.T) {
+	r := newBlock1Receiver(t, time.Minute)
+	r.requestTag = []byte("upload1")
+	require.Equal(t, codes.Continue, r.send(0, true).code)
+	require.Equal(t, codes.Changed, r.send(1, false).code)
+	require.Equal(t, []bool{false}, r.deliveredTagged)
+}
+
+func TestBlockWiseReceiveSingleBlock1DeliversRequestWithoutRequestTag(t *testing.T) {
+	r := newBlock1Receiver(t, time.Minute)
+	r.requestTag = []byte("upload1")
+	require.Equal(t, codes.Changed, r.send(0, false).code)
+	require.Equal(t, []bool{false}, r.deliveredTagged)
+}
+
+func TestBlockWiseReceiveBlock1OtherRequestTagDoesNotJoinTransfer(t *testing.T) {
+	for _, otherToken := range []message.Token{{0x01}, {0x02}} {
+		r := newBlock1Receiver(t, time.Minute)
+		r.requestTag = []byte("upload1")
+		r.token = message.Token{0x01}
+		require.Equal(t, codes.Continue, r.send(0, true).code)
+
+		r.token = otherToken
+		r.requestTag = []byte("upload2")
+		require.Equal(t, codes.RequestEntityIncomplete, r.send(1, false).code,
+			"token %v: a block of another Request-Tag must not join the transfer", otherToken)
+		r.requestTag = nil
+		require.Equal(t, codes.RequestEntityIncomplete, r.send(1, false).code,
+			"token %v: an untagged block must not join a tagged transfer", otherToken)
+		require.Empty(t, r.delivered)
+
+		r.token = message.Token{0x01}
+		r.requestTag = []byte("upload1")
+		require.Equal(t, codes.Changed, r.send(1, false).code)
+		require.Len(t, r.delivered, 1)
+		require.Len(t, r.delivered[0], 2*testBlock1Size)
+	}
+}
+
+func TestBlockWiseReceiveBlock1DoesNotSpliceAbandonedTransfer(t *testing.T) {
+	r := newBlock1Receiver(t, time.Minute)
+	r.token = message.Token{0x01}
+	require.Equal(t, codes.Continue, r.send(0, true).code)
+	r.bw.receivingMessagesCache.Delete(r.exchangeKey())
+
+	r.token = message.Token{0x02}
+	require.Equal(t, codes.Continue, r.send(0, true).code)
+
+	r.token = message.Token{0x01}
+	require.Equal(t, codes.RequestEntityIncomplete, r.send(1, false).code,
+		"an untagged continuation for the abandoned token must not join another upload")
+	require.Empty(t, r.delivered)
+
+	r.token = message.Token{0x02}
+	require.Equal(t, codes.Changed, r.send(1, false).code)
+	require.Len(t, r.delivered, 1)
+	require.Len(t, r.delivered[0], 2*testBlock1Size)
+	require.Equal(t, byte(0), r.delivered[0][0])
+	require.Equal(t, byte(1), r.delivered[0][testBlock1Size])
+}
+
+func TestBlockWiseReceiveBlock1AmbiguousRequestTagContinuationIsRejected(t *testing.T) {
+	r := newBlock1Receiver(t, time.Minute)
+	r.requestTag = []byte("upload1")
+	r.token = message.Token{0x01}
+	require.Equal(t, codes.Continue, r.send(0, true).code)
+	r.token = message.Token{0x02}
+	require.Equal(t, codes.Continue, r.send(0, true).code)
+
+	r.token = message.Token{0x03}
+	require.Equal(t, codes.RequestEntityIncomplete, r.send(1, false).code,
+		"a continuation matching two transfers with the same Request-Tag must not be delivered")
+	require.Empty(t, r.delivered)
 }
 
 func TestBlockWiseReceiveBlock1DifferentPath(t *testing.T) {
@@ -921,6 +1385,7 @@ func (b *block1Receiver) post(token message.Token, block1, block2 *uint32, paylo
 	defer b.cc.ReleaseMessage(req)
 	req.SetCode(codes.POST)
 	req.SetToken(token)
+	b.setRequestTag(req)
 	req.SetType(message.Confirmable)
 	require.NoError(b.t, req.SetPath("/big"))
 	if block1 != nil {
@@ -955,6 +1420,265 @@ func (b *block1Receiver) post(token message.Token, block1, block2 *uint32, paylo
 		resp.payload = body
 	}
 	return resp
+}
+
+// TestBlockWiseReceiveBlock1UsesFinalRequestMetadata checks that the handler of
+// a reassembled Block1 request sees the context, control message, message ID
+// and sequence of the block that completed the transfer (RFC 7959 section 2.5),
+// not those of an earlier block.
+func TestBlockWiseReceiveBlock1UsesFinalRequestMetadata(t *testing.T) {
+	type contextKey struct{}
+	r := newBlock1Receiver(t, time.Minute)
+	blocks := []struct {
+		name    string
+		control *coapNet.ControlMessage
+	}{
+		{name: "first", control: &coapNet.ControlMessage{IfIndex: 1}},
+		{name: "middle"},
+		{name: "final", control: &coapNet.ControlMessage{IfIndex: 3}},
+	}
+	var want []byte
+	for i, blk := range blocks {
+		more := i < len(blocks)-1
+		payload := bytes.Repeat([]byte{byte(i)}, testBlock1Size)
+		want = append(want, payload...)
+		ctx := context.WithValue(context.Background(), contextKey{}, blk.name)
+		resp := r.sendPayloadWithMetadata(ctx, block1Request{
+			num: int64(i), more: more, payload: payload,
+			messageID: int32(100 + i), sequence: uint64(10 + i),
+		}, blk.control)
+		if more {
+			require.Equal(t, codes.Continue, resp.code, "block %v", i)
+		} else {
+			require.Equal(t, codes.Changed, resp.code)
+		}
+	}
+	require.Equal(t, [][]byte{want}, r.delivered)
+	require.Len(t, r.contexts, 1)
+	require.Equal(t, "final", r.contexts[0].Value(contextKey{}))
+	require.Len(t, r.controlMessages, 1)
+	require.Same(t, blocks[2].control, r.controlMessages[0])
+	require.Equal(t, []int32{102}, r.messageIDs)
+	require.Equal(t, []uint64{12}, r.sequences)
+}
+
+// TestBlockWiseReceiveBlock1AfterWriteRunsAfterFinalResponse checks that a
+// callback the handler of a reassembled Block1 request registers with
+// responsewriter.AfterWrite runs after the response to the final block is
+// written, not at once because the first block's response was written long ago.
+func TestBlockWiseReceiveBlock1AfterWriteRunsAfterFinalResponse(t *testing.T) {
+	r := newBlock1Receiver(t, time.Minute)
+	firstCtx, firstWritten := responsewriter.WithPostWriteCallbacks(t.Context())
+	resp := r.sendPayloadWithMetadata(firstCtx, block1Request{
+		num: 0, more: true, payload: bytes.Repeat([]byte{0}, testBlock1Size),
+	}, nil)
+	require.Equal(t, codes.Continue, resp.code)
+	firstWritten()
+
+	called := false
+	r.onRequest = func(req *pool.Message) {
+		require.True(t, responsewriter.AfterWrite(req.Context(), func() { called = true }))
+	}
+	finalCtx, finalWritten := responsewriter.WithPostWriteCallbacks(t.Context())
+	resp = r.sendPayloadWithMetadata(finalCtx, block1Request{
+		num: 1, payload: bytes.Repeat([]byte{1}, testBlock1Size),
+	}, nil)
+	require.Equal(t, codes.Changed, resp.code)
+	require.False(t, called, "callback ran before the final response was written")
+	finalWritten()
+	require.True(t, called)
+}
+
+// TestBlockWiseReceiveBlock1AfterFirstExchangeContextCanceled checks that the
+// blocks of a transfer do not depend on the context of the block that started
+// it: that exchange ended with 2.31 (Continue), and a transport may cancel its
+// context.
+func TestBlockWiseReceiveBlock1AfterFirstExchangeContextCanceled(t *testing.T) {
+	r := newBlock1Receiver(t, time.Minute)
+	firstCtx, cancelFirst := context.WithCancel(t.Context())
+	resp := r.sendPayloadWithMetadata(firstCtx, block1Request{
+		num: 0, more: true, payload: bytes.Repeat([]byte{0}, testBlock1Size),
+	}, nil)
+	require.Equal(t, codes.Continue, resp.code)
+	cancelFirst()
+
+	require.Equal(t, codes.Continue, r.send(1, true).code)
+	require.Equal(t, codes.Changed, r.send(2, false).code)
+	require.Len(t, r.delivered, 1)
+	require.Len(t, r.delivered[0], 3*testBlock1Size)
+}
+
+// TestBlockWiseReceiveBlock1WaitEndsWithOwnContext checks that a block waiting
+// for its transfer, which another block holds, stops waiting when its own
+// context is canceled. The transfer is intact, so the block is answered with
+// 5.03 and Max-Age, not 4.08 (RFC 7959 section 2.9.2), and then continues.
+func TestBlockWiseReceiveBlock1WaitEndsWithOwnContext(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := newBlock1Receiver(t, time.Minute)
+		var errs []error
+		var errsMu sync.Mutex
+		r.bw = New(r.cc, time.Minute, func(err error) {
+			errsMu.Lock()
+			defer errsMu.Unlock()
+			errs = append(errs, err)
+		}, nil)
+		require.Equal(t, codes.Continue, r.send(0, true).code)
+		e := r.bw.receivingMessagesCache.Load(r.exchangeKey())
+		require.NotNil(t, e)
+		mg := e.Data()
+		require.NoError(t, acquireMessageGuard(t.Context(), mg))
+
+		type result struct {
+			resp block1Response
+			err  error
+		}
+		waitCtx, cancelWait := context.WithCancel(t.Context())
+		done := make(chan result, 1)
+		go func() {
+			resp, err := r.trySendPayloadWithMetadata(waitCtx, block1Request{
+				num: 1, more: true, payload: bytes.Repeat([]byte{1}, testBlock1Size),
+			}, nil)
+			done <- result{resp: resp, err: err}
+		}()
+		// Wait returns once the block is durably blocked waiting for the guard.
+		synctest.Wait()
+		select {
+		case <-done:
+			require.FailNow(t, "block did not wait for the transfer")
+		default:
+		}
+		cancelWait()
+		synctest.Wait()
+		var res result
+		select {
+		case res = <-done:
+			mg.Release(1)
+		default:
+			mg.Release(1)
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+			}
+			require.FailNow(t, "block kept waiting after its context was canceled")
+		}
+		require.NoError(t, res.err)
+		require.Equal(t, codes.ServiceUnavailable, res.resp.code)
+		require.NotNil(t, res.resp.maxAge)
+		require.Equal(t, uint32(receivedBlockRetryAfter), *res.resp.maxAge)
+		require.Nil(t, res.resp.block1)
+		require.Empty(t, r.delivered)
+		errsMu.Lock()
+		require.Len(t, errs, 1)
+		require.ErrorIs(t, errs[0], context.Canceled)
+		errsMu.Unlock()
+
+		require.Equal(t, codes.Continue, r.send(1, true).code)
+		require.Equal(t, codes.Changed, r.send(2, false).code)
+		require.Len(t, r.delivered, 1)
+		require.Len(t, r.delivered[0], 3*testBlock1Size)
+	})
+}
+
+// TestBlockWiseReceiveBlock1FirstBlockWithCanceledContext checks that a first
+// block whose context has already ended is answered with 5.03 and Max-Age,
+// creates no transfer, and does not keep a later first block from starting one.
+func TestBlockWiseReceiveBlock1FirstBlockWithCanceledContext(t *testing.T) {
+	r := newBlock1Receiver(t, time.Minute)
+	var errs []error
+	r.bw = New(r.cc, time.Minute, func(err error) { errs = append(errs, err) }, nil)
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	resp := r.sendPayloadWithMetadata(canceled, block1Request{
+		num: 0, more: true, payload: bytes.Repeat([]byte{0}, testBlock1Size),
+	}, nil)
+	require.Equal(t, codes.ServiceUnavailable, resp.code)
+	require.NotNil(t, resp.maxAge)
+	require.Equal(t, uint32(receivedBlockRetryAfter), *resp.maxAge)
+	require.Nil(t, r.bw.receivingMessagesCache.Load(r.exchangeKey()))
+	require.Len(t, errs, 1)
+	require.ErrorIs(t, errs[0], context.Canceled)
+
+	require.Equal(t, codes.Continue, r.send(0, true).code)
+	require.NotNil(t, r.bw.receivingMessagesCache.Load(r.exchangeKey()))
+	require.Equal(t, codes.Changed, r.send(1, false).code)
+	require.Len(t, r.delivered, 1)
+	require.Len(t, r.delivered[0], 2*testBlock1Size)
+}
+
+// TestBlockWiseBlock2NotificationKeepsFirstBlockContext checks that a
+// notification reassembled from Block2 responses keeps the context of its
+// first block. Only that block carries Observe (RFC 7959 section 2.6), so only
+// its context has the authenticated sequence number that orders OSCORE
+// notifications (RFC 8613 section 7.4.1).
+func TestBlockWiseBlock2NotificationKeepsFirstBlockContext(t *testing.T) {
+	const authenticatedSequence = 7
+	sender := New(newTestClient(), time.Minute, func(error) {}, nil)
+	receiver := New(newTestClient(), time.Minute, func(error) {}, nil)
+	body := bytes.Repeat([]byte{0xab}, 3*int(SZX64.Size())+10)
+	handler := func(w *responsewriter.ResponseWriter[*testClient], r *pool.Message) {
+		require.NoError(t, w.SetResponse(codes.Content, message.TextPlain, bytes.NewReader(body)))
+		if r.HasOption(message.Observe) {
+			w.Message().SetObserve(2)
+		}
+	}
+
+	req := sender.cc.AcquireMessage(t.Context())
+	defer sender.cc.ReleaseMessage(req)
+	req.SetCode(codes.GET)
+	req.SetToken(message.Token{0x07})
+	require.NoError(t, req.SetPath("/obs"))
+	req.SetObserve(0)
+
+	blocks := 0
+	resp, err := sender.Do(req, SZX64, 1024, nil, func(msg *pool.Message) (*pool.Message, error) {
+		// release returns a continuation request this loop created; the
+		// first request belongs to the caller of Do.
+		release := func(m *pool.Message) {
+			if m != req {
+				sender.cc.ReleaseMessage(m)
+			}
+		}
+		for {
+			blocks++
+			if blocks > 20 {
+				release(msg)
+				return nil, errors.New("no reassembled notification")
+			}
+			receiverResp := responsewriter.New(receiver.cc.AcquireMessage(msg.Context()), receiver.cc)
+			receiverResp.Message().SetToken(msg.Token())
+			receiver.Handle(receiverResp, msg, SZX64, 1024, nil, handler)
+			senderResp := responsewriter.New(sender.cc.AcquireMessage(msg.Context()), sender.cc)
+			release(msg)
+			incoming := receiverResp.Message()
+			// Every block arrives with a context of its own; the transport
+			// marks only the block that carries Observe.
+			incoming.SetContext(context.Background())
+			if incoming.HasOption(message.Observe) {
+				observation.SetAuthenticatedSequenceNumber(incoming, authenticatedSequence)
+			}
+			var reassembled *pool.Message
+			sender.Handle(senderResp, incoming, SZX64, 1024, nil, func(_ *responsewriter.ResponseWriter[*testClient], r *pool.Message) {
+				reassembled = r
+			})
+			if reassembled != incoming {
+				receiver.cc.ReleaseMessage(incoming)
+			}
+			if reassembled != nil {
+				sender.cc.ReleaseMessage(senderResp.Message())
+				return reassembled, nil
+			}
+			msg = senderResp.Message()
+		}
+	})
+	require.NoError(t, err)
+	require.Greater(t, blocks, 1)
+	got, err := resp.ReadBody()
+	require.NoError(t, err)
+	require.Equal(t, body, got)
+	require.True(t, resp.HasOption(message.Observe))
+	sequence, ok := observation.AuthenticatedSequenceNumber(resp.Context())
+	require.True(t, ok, "reassembled notification lost its authenticated sequence number")
+	require.Equal(t, uint64(authenticatedSequence), sequence)
 }
 
 // TestBlockWiseReceivePostBlock1ThenBlock2 covers RFC 7959 section 2.7 (combined
@@ -999,6 +1723,7 @@ func TestBlockWiseReceivePostBlock1ThenBlock2(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			r := newBlock1Receiver(t, time.Minute)
+			r.requestTag = []byte("upload1")
 			handlerCalls := 0
 			h := func(w *responsewriter.ResponseWriter[*testClient], req *pool.Message) {
 				handlerCalls++
@@ -1250,6 +1975,94 @@ func TestGetRequestMatchingKey(t *testing.T) {
 	require.NotEqual(t, base, getRequestMatchingKey(newRequest(codes.GET, "/a"), &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5684}), "remote")
 }
 
+func TestGetMessageExchangeKeyAvoidsTokenHashCollisions(t *testing.T) {
+	tokenA := message.Token{0x01}
+	tokenB := message.Token{0x42, 0x2f, 0xf4, 0x42, 0x2f, 0xf4, 0x42, 0xf1}
+	require.Equal(t, testutil.TokenHash(tokenA), testutil.TokenHash(tokenB), "the tokens collide under the legacy CRC64 hash")
+
+	cc := newTestClient()
+	remote := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5683}
+	makeRequest := func(code codes.Code, token message.Token, path string) *pool.Message {
+		req := cc.AcquireMessage(t.Context())
+		t.Cleanup(func() { cc.ReleaseMessage(req) })
+		req.SetCode(code)
+		req.SetToken(token)
+		require.NoError(t, req.SetPath(path))
+		return req
+	}
+
+	for _, code := range []codes.Code{codes.GET, codes.PUT} {
+		reqA := makeRequest(code, tokenA, "/resource")
+		reqB := makeRequest(code, tokenB, "/resource")
+		keyA, err := getMessageExchangeKey(reqA, remote)
+		require.NoError(t, err)
+		keyB, err := getMessageExchangeKey(reqB, remote)
+		require.NoError(t, err)
+		require.NotEqual(t, keyA, keyB, "different tokens must never alias a transfer")
+	}
+
+	requestA := makeRequest(codes.PUT, tokenA, "/first")
+	requestB := makeRequest(codes.PUT, tokenA, "/second")
+	keyA, err := getMessageExchangeKey(requestA, remote)
+	require.NoError(t, err)
+	keyB, err := getMessageExchangeKey(requestB, remote)
+	require.NoError(t, err)
+	require.NotEqual(t, keyA, keyB, "different request identities must produce independent transfer keys")
+}
+
+// A Block2 request whose token differs from that of a stored response must not
+// be served from it (RFC 7252 §5.3.1), even when the tokens collide under a
+// non-cryptographic hash.
+func TestBlockWiseBlock2DoesNotServeResponseOfCollidingToken(t *testing.T) {
+	tokenA := message.Token{0x01}
+	tokenB := message.Token{0x42, 0x2f, 0xf4, 0x42, 0x2f, 0xf4, 0x42, 0xf1}
+	require.Equal(t, testutil.TokenHash(tokenA), testutil.TokenHash(tokenB))
+
+	r := newBlock1Receiver(t, time.Minute)
+	secret := bytes.Repeat([]byte("S"), 3*testBlock1Size)
+	public := bytes.Repeat([]byte("P"), 3*testBlock1Size)
+	get := func(token message.Token, path string, block2 *uint32) ([]byte, codes.Code) {
+		req := r.cc.AcquireMessage(t.Context())
+		defer r.cc.ReleaseMessage(req)
+		req.SetCode(codes.GET)
+		req.SetToken(token)
+		req.SetType(message.Confirmable)
+		require.NoError(t, req.SetPath(path))
+		if block2 != nil {
+			req.SetOptionUint32(message.Block2, *block2)
+		}
+		respMsg := r.cc.AcquireMessage(t.Context())
+		respMsg.SetToken(token)
+		w := responsewriter.New(respMsg, r.cc)
+		defer func() { r.cc.ReleaseMessage(w.Message()) }()
+		r.bw.Handle(w, req, SZX1024, 64*1024, r.remote, func(w *responsewriter.ResponseWriter[*testClient], req *pool.Message) {
+			body := public
+			if p, _ := req.Path(); p == "/secret" {
+				body = secret
+			}
+			require.NoError(t, w.SetResponse(codes.Content, message.TextPlain, bytes.NewReader(body)))
+		})
+		var payload []byte
+		if w.Message().Body() != nil {
+			var err error
+			payload, err = w.Message().ReadBody()
+			require.NoError(t, err)
+		}
+		return payload, w.Message().Code()
+	}
+
+	first, code := get(tokenA, "/secret", nil)
+	require.Equal(t, codes.Content, code)
+	require.Equal(t, secret[:testBlock1Size], first)
+
+	block, err := EncodeBlockOption(SZX1024, 1, false)
+	require.NoError(t, err)
+	next, code := get(tokenB, "/public", &block)
+	require.Equal(t, codes.Content, code)
+	require.Equal(t, public[testBlock1Size:2*testBlock1Size], next,
+		"a request with another token must not read a stored response")
+}
+
 func (b *block1Receiver) get(token message.Token, block2 *uint32, h func(*responsewriter.ResponseWriter[*testClient], *pool.Message)) block1Block2Exchange {
 	return b.getWithObserve(token, block2, false, h)
 }
@@ -1462,6 +2275,7 @@ func TestBlockWiseReceivePostBlock2ZeroIsNewRequest(t *testing.T) {
 // cannot stall message processing, while a busy matching transfer is still found.
 func TestBlockWiseReceiveBlock1ContinuationDoesNotWaitForBusyTransfer(t *testing.T) {
 	r := newBlock1Receiver(t, time.Minute)
+	r.requestTag = []byte("upload1")
 	r.token = message.Token{0x01}
 	require.Equal(t, codes.Continue, r.sendPayloadWithPath(0, true, bytes.Repeat([]byte{0}, testBlock1Size), "/busy").code)
 	busyKey := r.exchangeKeyWithPath("/busy")
@@ -1470,25 +2284,26 @@ func TestBlockWiseReceiveBlock1ContinuationDoesNotWaitForBusyTransfer(t *testing
 	nextKey := r.exchangeKeyWithPath("/next")
 
 	busy := r.bw.receivingMessagesCache.Load(busyKey).Data()
-	require.NoError(t, acquireMessageGuard(busy))
+	require.NoError(t, acquireMessageGuard(t.Context(), busy))
 	defer busy.Release(1)
 	next := r.bw.receivingMessagesCache.Load(nextKey).Data()
-	require.NoError(t, acquireMessageGuard(next))
+	require.NoError(t, acquireMessageGuard(t.Context(), next))
 
-	resolve := func(path string) uint64 {
+	resolve := func(path string) blockwiseKey {
 		req := r.cc.AcquireMessage(t.Context())
 		defer r.cc.ReleaseMessage(req)
 		req.SetCode(codes.PUT)
 		req.SetToken(message.Token{0x03})
+		r.setRequestTag(req)
 		require.NoError(t, req.SetPath(path))
 		block, err := EncodeBlockOption(SZX1024, 1, false)
 		require.NoError(t, err)
 		req.SetOptionUint32(message.Block1, block)
 		key, err := getMessageExchangeKey(req, r.remote)
 		require.NoError(t, err)
-		done := make(chan uint64, 1)
+		done := make(chan blockwiseKey, 1)
 		go func() {
-			resolved, errR := r.bw.resolveBlock1ExchangeKey(req, r.remote, key)
+			resolved, errR := r.bw.resolveBlock1ExchangeKey(req, r.remote, key, newRequestKeysFor(req, r.remote))
 			assert.NoError(t, errR)
 			done <- resolved
 		}()
@@ -1497,7 +2312,7 @@ func TestBlockWiseReceiveBlock1ContinuationDoesNotWaitForBusyTransfer(t *testing
 			return resolved
 		case <-time.After(time.Second):
 			require.FailNow(t, "resolveBlock1ExchangeKey waits for a busy transfer")
-			return 0
+			return blockwiseKey{}
 		}
 	}
 	// the matching transfer is busy, e.g. still processing a retransmission

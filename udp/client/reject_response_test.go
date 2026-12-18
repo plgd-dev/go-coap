@@ -177,7 +177,7 @@ func TestMatchedResponseDoesNotGenerateAnotherResponse(t *testing.T) {
 
 			token := message.Token{0xa1}
 			handlerCalled := false
-			cc.tokenHandlerContainer.Store(token.Hash(), func(w *responsewriter.ResponseWriter[*Conn], _ *pool.Message) {
+			cc.tokenHandlerContainer.Store(string(token), func(w *responsewriter.ResponseWriter[*Conn], _ *pool.Message) {
 				handlerCalled = true
 				if test.handlerCode != codes.Empty {
 					require.NoError(t, w.SetResponse(test.handlerCode, message.TextPlain, bytes.NewReader([]byte("handler payload"))))
@@ -236,7 +236,7 @@ func TestConfirmableObserveNotificationAfterForgetIsReset(t *testing.T) {
 
 	deadline := time.Now().Add(time.Second)
 	for {
-		if _, ok := cc.observationHandler.GetObservation(token.Hash()); ok {
+		if _, ok := cc.observationHandler.GetObservationByToken(token); ok {
 			break
 		}
 		if time.Now().After(deadline) {
@@ -297,7 +297,7 @@ func TestEmptyAcknowledgementCacheOwnsResponse(t *testing.T) {
 	defer func() { require.NoError(t, cc.Close()) }()
 
 	const mid = int32(0x5679)
-	require.NoError(t, cc.writeEmptyAcknowledgement(mid, true))
+	require.NoError(t, cc.writeEmptyAcknowledgement(mid, true, nil))
 	request := cc.AcquireMessage(context.Background())
 	defer cc.ReleaseMessage(request)
 	request.SetMessageID(mid)
@@ -389,7 +389,7 @@ func TestMatchedBlockwiseContinuationIsWritten(t *testing.T) {
 			})
 
 			token := message.Token{0xaa}
-			cc.tokenHandlerContainer.Store(token.Hash(), func(w *responsewriter.ResponseWriter[*Conn], _ *pool.Message) {
+			cc.tokenHandlerContainer.Store(string(token), func(w *responsewriter.ResponseWriter[*Conn], _ *pool.Message) {
 				w.Message().SetCode(codes.GET)
 				w.Message().SetOptionUint32(message.Block2, 1)
 			})
@@ -406,7 +406,7 @@ func TestMatchedBlockwiseContinuationIsWritten(t *testing.T) {
 			}, time.Second, time.Millisecond)
 
 			if test.requestType == message.Confirmable {
-				ack := session.writtenAt(0)
+				ack := session.firstWritten()
 				require.Equal(t, []byte{0x60, 0x00, 0x67, 0x89}, mustMarshal(t, ack))
 			}
 			continuation := session.lastWritten()
@@ -446,7 +446,7 @@ func TestClaimedConfirmableResponseStillAcknowledged(t *testing.T) {
 	defer func() { require.NoError(t, cc.Close()) }()
 	token := message.Token{0xaa}
 	called := false
-	cc.tokenHandlerContainer.Store(token.Hash(), func(w *responsewriter.ResponseWriter[*Conn], _ *pool.Message) {
+	cc.tokenHandlerContainer.Store(string(token), func(w *responsewriter.ResponseWriter[*Conn], _ *pool.Message) {
 		called = true
 		require.NoError(t, w.SetResponse(codes.NotFound, message.TextPlain, bytes.NewReader([]byte("handler payload"))))
 		w.Message().SetObserve(7)
@@ -546,20 +546,63 @@ func TestMatchedMIDResponseCarriesMatchResultToRequestHandler(t *testing.T) {
 
 	const mid = int32(0x789a)
 	handlerCalled := false
-	cc.midHandlerContainer.Store(mid, &midElement{
+	element := &midElement{
 		handler: func(*responsewriter.ResponseWriter[*Conn], *pool.Message) {
 			handlerCalled = true
 		},
-	})
+	}
+	request := cc.AcquireMessage(context.Background())
+	request.SetToken([]byte("request"))
+	element.private.msg = request
+	cc.midHandlerContainer.Store(mid, element)
 	response := cc.AcquireMessage(context.Background())
 	defer cc.ReleaseMessage(response)
 	response.SetType(message.Acknowledgement)
 	response.SetCode(codes.Content)
 	response.SetMessageID(mid)
+	response.SetToken([]byte("request"))
 	handled := cc.handleSpecialMessages(response)
 	require.False(t, handled)
 	require.True(t, handlerCalled)
 	require.True(t, response.MatchedByMessageID())
 	response.Reset()
 	require.False(t, response.MatchedByMessageID(), "reused messages must not retain MID match state")
+}
+
+func TestMatchedMIDResponseMustCarryTokenOfRequest(t *testing.T) {
+	for _, tt := range []struct {
+		name         string
+		requestToken []byte
+		token        []byte
+		code         codes.Code
+		matched      bool
+	}{
+		{name: "token of the request", requestToken: []byte("observe"), token: []byte("observe"), code: codes.Content, matched: true},
+		{name: "empty acknowledgement", requestToken: []byte("observe"), code: codes.Empty, matched: true},
+		{name: "another token", requestToken: []byte("observe"), token: []byte("other"), code: codes.Content},
+		{name: "response without the token of the request", requestToken: []byte("observe"), code: codes.Content},
+		{name: "request and response without token", code: codes.Content, matched: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			session := newRecordingSession()
+			cfg := DefaultConfig
+			cc := NewConnWithOpts(session, &cfg)
+			defer func() { require.NoError(t, cc.Close()) }()
+
+			const mid = int32(0x789a)
+			request := cc.AcquireMessage(context.Background())
+			request.SetToken(tt.requestToken)
+			element := &midElement{handler: func(*responsewriter.ResponseWriter[*Conn], *pool.Message) {}}
+			element.private.msg = request
+			cc.midHandlerContainer.Store(mid, element)
+			response := cc.AcquireMessage(context.Background())
+			defer cc.ReleaseMessage(response)
+			response.SetType(message.Acknowledgement)
+			response.SetMessageID(mid)
+			response.SetToken(tt.token)
+			response.SetCode(tt.code)
+			cc.handleSpecialMessages(response)
+			require.Equal(t, tt.matched, response.MatchedByMessageID())
+		})
+	}
 }

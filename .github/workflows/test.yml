@@ -196,6 +196,10 @@ jobs:
 
       # Runs a single command using the runners shell, -p1 for `race: limit on 8128 simultaneously alive goroutines is exceeded, dying` at macos
       - name: Run a test
+        env:
+          # Fail, instead of skipping, the tests that need loopback broadcast
+          # (built only on Linux, where the runner delivers it).
+          GO_COAP_REQUIRE_BROADCAST: "1"
         run: go test -v -race ./... -coverpkg=./... -covermode=atomic -coverprofile=./coverage.txt -json > ./report.json
         shell: bash
       

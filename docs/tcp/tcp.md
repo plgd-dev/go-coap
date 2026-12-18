@@ -8,6 +8,29 @@ See the [simple server](../../examples/simple/server/main.go) and
 TCP and TLS clients and servers accept `options.WithDebug` for API consistency,
 but currently ignore it and do not emit protocol diagnostics.
 
+## Incoming option limit
+
+go-coap stores at most 1,024 options (`message.MaxDecodedOptions`) when it
+decodes an incoming message. Only stored options count: elective options with
+an invalid value length (and option number 0) are skipped. Unrecognized option
+numbers are stored and count toward the limit. This is a resource limit of
+this library, not an RFC 7252 or RFC 8323 maximum, so a message with more
+options is valid CoAP but is not accepted. The limit is enforced by
+`pool.Message` decoding, which the connections use; the `udp/coder` and
+`tcp/coder` packages decode into the buffer you give them and do not enforce
+it.
+
+On TCP and TLS a message over the limit is rejected with
+`message.ErrTooManyOptions` and handled like any other decode failure: the
+connection is closed. The limit also applies to UDP and DTLS; see the
+[UDP guide](../udp/udp.md#incoming-option-limit).
+
+## Unknown critical options
+
+The 4.02 Bad Option diagnostic for a request is limited so the reply is no
+larger than the triggering message. The diagnostic option list may therefore
+be truncated (marked with `,...`) or omitted.
+
 ## Server handshake limits
 
 TCP-TLS servers allow at most 1,024 concurrent handshakes by default, with a
@@ -28,6 +51,32 @@ TCP-TLS completes the handshake before creating the CoAP session and calling
 handshakes from completing; large fleets may need a higher limit for
 simultaneous reconnects.
 
+## Server connection limit
+
+TCP and TCP-TLS servers serve at most 4,096 connections at once by default.
+`options.WithMaxConnections` changes the limit; zero disables it. Existing
+connections remain served at the limit.
+
+While the server is full, it stops accepting connections. New connections wait
+in the kernel's listen backlog, which bounds them, and are accepted once a
+connection closes and frees a slot; the server reads nothing from them and
+starts no TLS handshake until then. Connections beyond the backlog are refused
+by the kernel. A client that needs to fail fast must bound its dial or first
+request with a timeout.
+
+With TLS, a connection takes a slot only once its handshake has completed, so
+pending handshakes, which `options.WithMaxPendingHandshakes` bounds, cannot use
+up the slots. Several connections may start their handshakes while a slot is
+free; one that completes its handshake after the slots have been taken is
+closed then.
+
+That the server is full is reported through the error callback with
+`ErrMaxConnectionsReached`, at most once per minute.
+
+Deployments that serve more than 4,096 clients at once must raise the limit.
+A connection keeps its slot until it closes, so an inactivity monitor or
+keepalive whose callback does not close the connection keeps it counted.
+
 ## Write deadlines
 
 Server writes use a five-second timeout by default, configurable with
@@ -46,3 +95,37 @@ detected before transmission, `Conn.WriteWithContext` can return a
 `*net/client.RequestNotSentError` wrapping the context error. Use `errors.Is`
 to check for `context.Canceled` or `context.DeadlineExceeded` rather than
 comparing errors directly.
+
+## Observe
+
+A request without a token cannot register an observation, because its
+response could not be told apart from a later notification. `DoObserve`
+always requires a token. `Do` and `WriteMessage` return
+`limitparallelrequests.ErrTokenlessObserve` for a tokenless request of any
+method that carries an Observe option other than a single deregistration
+(`Observe: 1`). Set a token, or use `Observe`, which generates one.
+
+Over OSCORE, an unprotected error response received while an observation is
+active is not delivered to the callback and does not end the observation; see
+the [OSCORE guide](../oscore/oscore.md).
+
+## Observe callbacks
+
+An Observe callback runs for one notification at a time, in the order the
+notifications were accepted. It may send requests on the same connection and
+wait for their responses. A notification that arrives meanwhile is delivered
+after the callback returns; if several arrive, only the newest is delivered,
+because it supersedes the others (RFC 7641, Section 3.4). A response that ends
+the observation is delivered last. Once the observation is canceled, no
+notification or response accepted afterwards is delivered; a callback for a
+notification accepted before may still run.
+
+The message passed to the callback must not be used after the callback
+returns, unless the callback hijacks it. A notification delivered after
+another callback returned is a copy of the received message that carries its
+context. TCP does not attach post-write callbacks to a notification's
+context, so `responsewriter.AfterWrite` returns false for it and registers
+nothing.
+
+Registering another observation from a callback is not supported yet: the
+callback waits until the request context ends or the connection closes.

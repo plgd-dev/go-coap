@@ -56,6 +56,7 @@ type Engine[C Client] struct {
 	receivingMessagesCacheMaxEntries atomic.Int64
 	qRetainedBytes                   atomic.Int64
 	qRetainedTransfers               atomic.Int64
+	qRetainedObservations            atomic.Int64
 
 	config                Config
 	cc                    C
@@ -70,7 +71,25 @@ type Engine[C Client] struct {
 	qObservations         map[string]*qObservation
 	qCanceledObservations map[string]time.Time
 	q2SendBytes           int64
-	q2Closed              bool
+	// q2AsyncRecoveryWaiters counts the recovery jobs parked behind a pending
+	// CON payload in all transfers.
+	q2AsyncRecoveryWaiters int
+	q2Closed               bool
+	// q2Loans holds, by key, the retained body whose byte quota a replacement
+	// notification borrows while it copies its body, even after that body
+	// was retired. It has an entry only while such a copy runs.
+	q2Loans map[string]*q2SendTransfer
+	// qTerminalObservations holds, by observation key, the retained terminal
+	// notification body that keeps the observation slot of its token
+	// (heldObservationSlot), so that a new registration with that token takes
+	// the slot over whatever resource or Request-Tag it carries.
+	qTerminalObservations map[string]qTerminalObservation
+}
+
+// qTerminalObservation is a terminal notification body retained under key.
+type qTerminalObservation struct {
+	key      string
+	transfer *q2SendTransfer
 }
 
 // New creates an engine. reportError must be non-nil when using server request
@@ -111,30 +130,50 @@ func (b *Engine[C]) SetReceivingMessagesCacheMaxEntries(maxEntries int) {
 
 // CheckExpirations releases expired retained bodies and completed-request state.
 func (b *Engine[C]) CheckExpirations(now time.Time) {
-	b.q1ReceiveMu.Lock()
-	for key, transfer := range b.q1Receivers {
-		if !transfer.expires.After(now) {
-			delete(b.q1Receivers, key)
-			b.q1ReceiveBytes -= transfer.bytes
-			b.qReleaseBytes(transfer.bytes)
-			b.qReleaseTransfer()
-			if transfer.response != nil {
-				b.cc.ReleaseMessage(transfer.response)
-			}
-		}
-	}
-	b.q1ReceiveMu.Unlock()
+	pending, owed := b.expireQ1Receivers(now)
 	b.q2SendMu.Lock()
 	for key, transfer := range b.q2Senders {
 		if !transfer.expires.After(now) {
 			delete(b.q2Senders, key)
+			b.cancelQ2PendingSendsLocked(transfer)
+			b.cancelQ2JobLocked(key)
 			b.q2SendBytes -= transfer.size
-			b.qReleaseBytes(transfer.size)
-			b.qReleaseTransfer()
+			b.qReleaseResponse(transfer)
 			b.cc.ReleaseMessage(transfer.message)
 		}
 	}
 	b.q2SendMu.Unlock()
+	// The Q-Block2 jobs of the bodies released above have freed their
+	// scheduler slots by now. An owed report has no later chance, while a
+	// live one may wait for the next pass, so the owed ones take free
+	// scheduler slots first.
+	b.scheduleOwedQ1Reports(owed)
+	b.retryQ1Missing(pending)
+}
+
+// expireQ1Receivers releases expired Q1 transfers. It returns the live ones
+// whose missing-payload report is not scheduled, and the expired ones that
+// still owe their report (owesQ1ReportLocked), which it keeps a little
+// longer for scheduleOwedQ1Reports (armOwedQ1ReportLocked).
+func (b *Engine[C]) expireQ1Receivers(now time.Time) (pending, owed []q1UnscheduledReport) {
+	b.q1ReceiveMu.Lock()
+	defer b.q1ReceiveMu.Unlock()
+	for key, transfer := range b.q1Receivers {
+		report := q1UnscheduledReport{key: key, transfer: transfer, err: transfer.unscheduledErr}
+		switch {
+		case transfer.expires.After(now):
+			if transfer.unscheduled {
+				pending = append(pending, report)
+			}
+		case b.owesQ1ReportLocked(transfer):
+			b.armOwedQ1ReportLocked(transfer, now)
+			report.expiresGen, report.sentGen = transfer.expiresGen, transfer.sentGen
+			owed = append(owed, report)
+		default:
+			b.deleteQ1TransferLocked(key, transfer)
+		}
+	}
+	return pending, owed
 }
 
 func (b *Engine[C]) cloneMessage(r *pool.Message) *pool.Message {
@@ -168,9 +207,15 @@ func (b *Engine[C]) sendServiceUnavailable(w *responsewriter.ResponseWriter[C], 
 }
 
 func (b *Engine[C]) sendEntityTooLarge(w *responsewriter.ResponseWriter[C], token message.Token) {
+	blocks.SendEntityTooLarge(b.cc, w, token, b.q1MaxBodySize())
+}
+
+// q1MaxBodySize is the largest Q-Block1 body the engine admits: the configured
+// limit (or the default), but never more than the engine budget can retain.
+func (b *Engine[C]) q1MaxBodySize() int64 {
 	limit := b.maxReceiveBodySize
 	if limit <= 0 {
 		limit = q1DefaultMaxBodySize
 	}
-	blocks.SendEntityTooLarge(b.cc, w, token, limit)
+	return min(limit, qEngineMaxQ1BodySize)
 }

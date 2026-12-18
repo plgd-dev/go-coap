@@ -282,6 +282,13 @@ func TestConnDeduplicationNonConfirmable(t *testing.T) {
 		require.NoError(t, errH)
 	}))
 	require.NoError(t, err)
+	// Messages without a matching route, such as an Empty message, are counted
+	// here. A response never reaches the router: whether one is processed is
+	// covered by TestConnNonRequestDuplicateNotAnsweredWithCachedResponse.
+	var unrouted atomic.Int32
+	m.DefaultHandle(mux.HandlerFunc(func(mux.ResponseWriter, *mux.Message) {
+		unrouted.Add(1)
+	}))
 
 	s := udp.NewServer(options.WithMux(m))
 	defer s.Stop()
@@ -338,6 +345,56 @@ func TestConnDeduplicationNonConfirmable(t *testing.T) {
 	require.Equal(t, message.Token{0x0b}, got.Token())
 	require.Equal(t, []byte{2}, bodyToBytes(t, got.Body()))
 	require.Equal(t, int32(2), cnt.Load())
+
+	for _, code := range []codes.Code{codes.Content, codes.Empty} {
+		nonRequest := pool.NewMessage(context.Background())
+		nonRequest.SetType(message.NonConfirmable)
+		nonRequest.SetMessageID(0x1000)
+		nonRequest.SetCode(code)
+		if code == codes.Content {
+			nonRequest.SetToken(message.Token{0x0a})
+		}
+		data, errM := nonRequest.MarshalWithEncoder(coder.DefaultCoder)
+		require.NoError(t, errM)
+		_, errW := conn.Write(data)
+		require.NoError(t, errW)
+		require.NoError(t, conn.SetReadDeadline(time.Now().Add(300*time.Millisecond)))
+
+		_, errR := conn.Read(make([]byte, 4096))
+		require.Error(t, errR, "non-request code %v must not receive the cached response", code)
+		var netErr net.Error
+		require.ErrorAs(t, errR, &netErr)
+		require.True(t, netErr.Timeout())
+	}
+
+	// A CON response reusing the request's Message ID is a duplicate too: it
+	// gets an Empty ACK, not the cached response (RFC 7252 §4.5, §5.2.1).
+	conResponse := pool.NewMessage(context.Background())
+	conResponse.SetType(message.Confirmable)
+	conResponse.SetMessageID(0x1000)
+	conResponse.SetCode(codes.Content)
+	conResponse.SetToken(message.Token{0x0a})
+	data, err := conResponse.MarshalWithEncoder(coder.DefaultCoder)
+	require.NoError(t, err)
+	_, err = conn.Write(data)
+	require.NoError(t, err)
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(2*time.Second)))
+	buf := make([]byte, 4096)
+	n, err := conn.Read(buf)
+	require.NoError(t, err)
+	ack := pool.NewMessage(context.Background())
+	_, err = ack.UnmarshalWithDecoder(coder.DefaultCoder, buf[:n])
+	require.NoError(t, err)
+	require.Equal(t, message.Acknowledgement, ack.Type())
+	require.Equal(t, codes.Empty, ack.Code())
+	require.Equal(t, int32(0x1000), ack.MessageID())
+	require.Empty(t, ack.Token())
+	require.Nil(t, ack.Body())
+
+	// The messages reuse a request's Message ID: they are duplicates (RFC 7252
+	// §4.5), and the Empty message does not reach the router.
+	require.Equal(t, int32(2), cnt.Load())
+	require.Zero(t, unrouted.Load())
 }
 
 func testParallelConnGet(t *testing.T, numParallel int) {
@@ -439,11 +496,16 @@ func testParallelConnGet(t *testing.T, numParallel int) {
 					if !assert.NoError(t, err) {
 						return
 					}
-					assert.Equal(t, tt.wantCode, got.Code())
+					if !assert.Equal(t, tt.wantCode, got.Code()) {
+						return
+					}
 					if tt.wantContentFormat != nil {
 						ct, err := got.ContentFormat()
 						assert.NoError(t, err)
 						assert.Equal(t, *tt.wantContentFormat, ct)
+						if !assert.NotNil(t, got.Body()) {
+							return
+						}
 						buf := bytes.NewBuffer(nil)
 						_, err = buf.ReadFrom(got.Body())
 						assert.NoError(t, err)
@@ -706,12 +768,19 @@ func testConnPost(t *testing.T, numParallel int) {
 						assert.Error(t, err)
 						return
 					}
-					assert.NoError(t, err)
-					assert.Equal(t, tt.wantCode, got.Code())
+					if !assert.NoError(t, err) {
+						return
+					}
+					if !assert.Equal(t, tt.wantCode, got.Code()) {
+						return
+					}
 					if tt.wantContentFormat != nil {
 						ct, err := got.ContentFormat()
 						assert.NoError(t, err)
 						assert.Equal(t, *tt.wantContentFormat, ct)
+						if !assert.NotNil(t, got.Body()) {
+							return
+						}
 						buf := bytes.NewBuffer(nil)
 						_, err = buf.ReadFrom(got.Body())
 						assert.NoError(t, err)
@@ -848,12 +917,19 @@ func testConnPut(t *testing.T, numParallel int) {
 						assert.Error(t, err)
 						return
 					}
-					assert.NoError(t, err)
-					assert.Equal(t, tt.wantCode, got.Code())
+					if !assert.NoError(t, err) {
+						return
+					}
+					if !assert.Equal(t, tt.wantCode, got.Code()) {
+						return
+					}
 					if tt.wantContentFormat != nil {
 						ct, err := got.ContentFormat()
 						assert.NoError(t, err)
 						assert.Equal(t, *tt.wantContentFormat, ct)
+						if !assert.NotNil(t, got.Body()) {
+							return
+						}
 						buf := bytes.NewBuffer(nil)
 						_, err = buf.ReadFrom(got.Body())
 						assert.NoError(t, err)
@@ -970,12 +1046,19 @@ func testConnDelete(t *testing.T, numParallel int) {
 						assert.Error(t, err)
 						return
 					}
-					assert.NoError(t, err)
-					assert.Equal(t, tt.wantCode, got.Code())
+					if !assert.NoError(t, err) {
+						return
+					}
+					if !assert.Equal(t, tt.wantCode, got.Code()) {
+						return
+					}
 					if tt.wantContentFormat != nil {
 						ct, err := got.ContentFormat()
 						assert.NoError(t, err)
 						assert.Equal(t, *tt.wantContentFormat, ct)
+						if !assert.NotNil(t, got.Body()) {
+							return
+						}
 						buf := bytes.NewBuffer(nil)
 						_, err = buf.ReadFrom(got.Body())
 						assert.NoError(t, err)
@@ -1188,6 +1271,153 @@ func TestConnRejectUnknownCriticalOptions(t *testing.T) {
 			require.Equal(t, []byte("atlas-critical-A"), bodyToBytes(t, getResp.Body()))
 		})
 	}
+}
+
+// unknownCriticalOption is a critical option that no layer knows.
+const unknownCriticalOption = 99
+
+// rawRequestWithUnknownCriticalOption returns a GET of type typ, with Message
+// ID mid, token 0xab and an empty unknownCriticalOption.
+func rawRequestWithUnknownCriticalOption(typ message.Type, mid uint16) []byte {
+	return []byte{
+		0x41 | byte(typ)<<4, byte(codes.GET), byte(mid >> 8), byte(mid), 0xab,
+		0xd0, unknownCriticalOption - 13,
+	}
+}
+
+// monitorCalls records the Message IDs of the requests a request monitor
+// sees, without ever blocking the connection's read loop.
+type monitorCalls chan int32
+
+func (c monitorCalls) record(t *testing.T, req *pool.Message) {
+	select {
+	case c <- req.MessageID():
+	default:
+		t.Errorf("request monitor called more often than expected, for Message ID %d", req.MessageID())
+	}
+}
+
+// requireOnce checks that the monitor saw the request with Message ID mid and
+// no other request.
+func (c monitorCalls) requireOnce(t *testing.T, mid uint16) {
+	t.Helper()
+	select {
+	case got := <-c:
+		require.Equal(t, int32(mid), got)
+	case <-time.After(time.Second):
+		require.FailNow(t, "request monitor was not called")
+	}
+	select {
+	case got := <-c:
+		require.FailNow(t, "request monitor called again", "Message ID %d", got)
+	default:
+	}
+}
+
+// startRequestMonitorServer serves UDP with the request monitor and returns a
+// socket connected to the server and a channel closed when the server closes
+// the connection of that socket.
+func startRequestMonitorServer(t *testing.T, monitor client.RequestMonitorFunc) (net.Conn, <-chan struct{}) {
+	t.Helper()
+	l, err := coapNet.NewListenUDP("udp", "")
+	require.NoError(t, err)
+	closed := make(chan struct{})
+	var closeOnce sync.Once
+	s := udp.NewServer(
+		options.WithRequestMonitor(monitor),
+		options.WithErrors(func(err error) { t.Log(err) }),
+		options.WithOnNewConn(func(cc *client.Conn) {
+			cc.AddOnClose(func() { closeOnce.Do(func() { close(closed) }) })
+		}),
+	)
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		assert.NoError(t, s.Serve(l))
+	}()
+	t.Cleanup(func() {
+		s.Stop()
+		wg.Wait()
+		_ = l.Close()
+	})
+	conn, err := net.Dial("udp", l.LocalAddr().String())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+	return conn, closed
+}
+
+func requireNoDatagram(t *testing.T, conn net.Conn) {
+	t.Helper()
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(200*time.Millisecond)))
+	n, err := conn.Read(make([]byte, 64))
+	var netErr net.Error
+	require.ErrorAs(t, err, &netErr, "unexpected datagram of %d bytes", n)
+	require.True(t, netErr.Timeout())
+}
+
+func TestConnRequestMonitorDropsRequestWithUnknownCriticalOption(t *testing.T) {
+	calls := make(monitorCalls, 4)
+	conn, _ := startRequestMonitorServer(t, func(_ *client.Conn, req *pool.Message) (bool, error) {
+		calls.record(t, req)
+		return true, nil
+	})
+	for _, typ := range []message.Type{message.Confirmable, message.NonConfirmable} {
+		mid := uint16(0x1234) + uint16(typ)
+		_, err := conn.Write(rawRequestWithUnknownCriticalOption(typ, mid))
+		require.NoError(t, err)
+		calls.requireOnce(t, mid)
+	}
+	// The monitor dropped both requests, so not even the CON one gets 4.02.
+	requireNoDatagram(t, conn)
+}
+
+func TestConnRequestMonitorAcceptsRequestWithUnknownCriticalOption(t *testing.T) {
+	calls := make(monitorCalls, 4)
+	conn, _ := startRequestMonitorServer(t, func(_ *client.Conn, req *pool.Message) (bool, error) {
+		calls.record(t, req)
+		return false, nil
+	})
+
+	_, err := conn.Write(rawRequestWithUnknownCriticalOption(message.Confirmable, 0x2345))
+	require.NoError(t, err)
+	calls.requireOnce(t, 0x2345)
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(time.Second)))
+	buf := make([]byte, 256)
+	n, err := conn.Read(buf)
+	require.NoError(t, err)
+	resp := pool.NewMessage(context.Background())
+	_, err = resp.UnmarshalWithDecoder(coder.DefaultCoder, buf[:n])
+	require.NoError(t, err)
+	require.Equal(t, message.Acknowledgement, resp.Type())
+	require.Equal(t, codes.BadOption, resp.Code())
+	require.Equal(t, int32(0x2345), resp.MessageID())
+	require.Equal(t, message.Token{0xab}, resp.Token())
+
+	// RFC 7252 section 5.4.1: a NON request is rejected silently.
+	_, err = conn.Write(rawRequestWithUnknownCriticalOption(message.NonConfirmable, 0x2346))
+	require.NoError(t, err)
+	calls.requireOnce(t, 0x2346)
+	requireNoDatagram(t, conn)
+}
+
+func TestConnRequestMonitorErrorForRequestWithUnknownCriticalOptionClosesConnection(t *testing.T) {
+	calls := make(monitorCalls, 4)
+	errMonitor := errors.New("monitor refuses the request")
+	conn, closed := startRequestMonitorServer(t, func(_ *client.Conn, req *pool.Message) (bool, error) {
+		calls.record(t, req)
+		return false, errMonitor
+	})
+
+	_, err := conn.Write(rawRequestWithUnknownCriticalOption(message.Confirmable, 0x3456))
+	require.NoError(t, err)
+	calls.requireOnce(t, 0x3456)
+	select {
+	case <-closed:
+	case <-time.After(time.Second):
+		require.FailNow(t, "the connection was not closed")
+	}
+	requireNoDatagram(t, conn)
 }
 
 func TestConnDropNonConfirmableWithUnknownCriticalOptions(t *testing.T) {

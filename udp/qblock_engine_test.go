@@ -122,7 +122,7 @@ func TestGoQBlockProbeWaitersCancelIndependently(t *testing.T) {
 	for _, host := range []string{"origin-a", "origin-b", "origin-b"} {
 		request, err := cc.NewGetRequest(ctx, "/q")
 		require.NoError(t, err)
-		request.SetOptionString(message.URIHost, host)
+		require.NoError(t, request.SetOptionString(message.URIHost, host))
 		result, requestErr := cc.Do(request)
 		cc.ReleaseMessage(request)
 		require.NoError(t, requestErr)

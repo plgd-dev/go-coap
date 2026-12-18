@@ -13,3 +13,9 @@ func IsConnectionBrokenError(err error) bool {
 func IsMessageSizeError(err error) bool {
 	return false
 }
+
+// IsTransientSendError reports whether a datagram write failed because of a
+// transient local resource shortage.
+func IsTransientSendError(err error) bool {
+	return false
+}

@@ -53,8 +53,8 @@ func toHexInt(n *big.Int) string {
 func handleA(w mux.ResponseWriter, r *mux.Message) {
 	clientCert := r.Context().Value("client-cert").(*x509.Certificate)
 	log.Println("Serial number:", toHexInt(clientCert.SerialNumber))
-	log.Println("Subject:", clientCert.Subject)
-	log.Println("Email:", clientCert.EmailAddresses)
+	log.Printf("Subject: %q", clientCert.Subject.String())
+	log.Printf("Email: %q", clientCert.EmailAddresses)
 
 	log.Printf("got message in handleA:  %+v from %v\n", r, w.Conn().RemoteAddr())
 	err := w.SetResponse(codes.GET, message.TextPlain, bytes.NewReader([]byte("A hello world")))

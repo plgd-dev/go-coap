@@ -72,6 +72,6 @@ func logResponse(cc interface {
 	if err != nil {
 		return fmt.Errorf("read %s response: %w", method, err)
 	}
-	log.Printf("%s response: %s", method, body)
+	log.Printf("%s response: %q", method, body)
 	return nil
 }

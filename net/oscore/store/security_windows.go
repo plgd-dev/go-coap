@@ -13,7 +13,22 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-func validateStoreDirectory(path string) error {
+// validateStoreDirectory checks the owner and ACL of the store directory and
+// returns path unchanged: Windows rejects every reparse point in the path.
+func validateStoreDirectory(path string) (validatedStoreDirectory, error) {
+	if err := validateWindowsStoreDirectory(path); err != nil {
+		return validatedStoreDirectory{}, err
+	}
+	return validatedStoreDirectory{path: path}, nil
+}
+
+// validateStoreDirectoryParent returns path unchanged: the Windows guard
+// opens and checks the whole directory chain itself.
+func validateStoreDirectoryParent(path string) (validatedStoreDirectory, error) {
+	return validatedStoreDirectory{path: path}, nil
+}
+
+func validateWindowsStoreDirectory(path string) error {
 	handle, err := openWindowsPathNoFollow(path, true, windows.READ_CONTROL|windows.FILE_READ_ATTRIBUTES)
 	if err != nil {
 		return err
@@ -40,12 +55,24 @@ type windowsStoreDirectoryGuard struct {
 	path string
 }
 
-func newStoreDirectoryGuard(path string) (storeDirectoryGuard, error) {
+func newStoreDirectoryGuard(path string, _ validatedStoreDirectory) (storeDirectoryGuard, error) {
 	guard := &windowsStoreDirectoryGuard{path: path}
 	if err := guard.withOperation(func() error { return nil }); err != nil {
 		return nil, err
 	}
 	return guard, nil
+}
+
+// validateOpenedStoreDirectory and validateOpenedStoreDirectoryParent have
+// nothing to add on Windows: the guard opens
+// and validates the whole directory chain without reparse points on every
+// operation.
+func validateOpenedStoreDirectory(storeDirectoryGuard, validatedStoreDirectory) error {
+	return nil
+}
+
+func validateOpenedStoreDirectoryParent(storeDirectoryGuard, validatedStoreDirectory) error {
+	return nil
 }
 
 func (g *windowsStoreDirectoryGuard) withOperation(action func() error) error {
@@ -171,15 +198,19 @@ func closeWindowsHandles(handles []windows.Handle) {
 // every component. os.Lstat alone is useful for the final component; opening
 // the directory by handle below also verifies that no reparse point was raced
 // in while the path was being resolved.
-func validateStoreDirectoryPath(path string, allowedSymlinks []string) error {
+// It returns the absolute path.
+func validateStoreDirectoryPath(path string, allowedSymlinks []string) (string, error) {
 	if len(allowedSymlinks) > 0 {
-		return errors.New("allowed OSCORE store symlinks are unsupported on Windows")
+		return "", errors.New("allowed OSCORE store symlinks are unsupported on Windows")
 	}
 	absolute, err := filepath.Abs(filepath.Clean(path))
 	if err != nil {
-		return fmt.Errorf("make OSCORE store directory absolute: %w", err)
+		return "", fmt.Errorf("make OSCORE store directory absolute: %w", err)
 	}
-	return validateWindowsStoreDirectoryComponents(absolute)
+	if err = validateWindowsStoreDirectoryComponents(absolute); err != nil {
+		return "", err
+	}
+	return absolute, nil
 }
 
 func validateWindowsStoreDirectoryComponents(absolute string) error {
@@ -485,4 +516,10 @@ func replaceFileAtomicallyAt(root *os.Root, dir, source, destination string) err
 		return replaceFileAtomically(source, destination)
 	}
 	return replaceFileAtomically(filepath.Join(dir, source), filepath.Join(dir, destination))
+}
+
+// checkCreatedStoreDirectoryInfo has nothing to check: directories are
+// created in a rooted guard only on Unix-like systems.
+func checkCreatedStoreDirectoryInfo(string, os.FileInfo, bool) error {
+	return nil
 }

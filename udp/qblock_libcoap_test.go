@@ -293,8 +293,8 @@ func waitQLibcoapServer(t *testing.T, addr string, done <-chan error, exited *bo
 			t.Fatalf("libcoap server exited before readiness: %v\n%s", err, log.String())
 		default:
 		}
-		// An ICMP port-unreachable before libcoap binds closes a Go connection;
-		// each readiness attempt therefore needs a fresh connection.
+		// An ICMP port-unreachable before libcoap binds fails the probe; each
+		// readiness attempt uses a fresh connection.
 		cc, err := udp.Dial(addr, options.WithErrors(func(err error) {
 			_, _ = fmt.Fprintf(log, "readiness probe: %v\n", err)
 		}))

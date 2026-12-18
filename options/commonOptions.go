@@ -80,7 +80,9 @@ func (o ServerWriteTimeoutOpt) DTLSServerApply(cfg *dtlsServer.Config) {
 // WithServerWriteTimeout sets the maximum duration of a server network write.
 // Nonpositive values disable the timeout; the default is five seconds.
 // For DTLS, it bounds waiting for the write gate but cannot interrupt a write
-// already in progress on the shared UDP socket.
+// already in progress on the shared UDP socket. For TCP and TLS, it bounds
+// waiting for the write gate and the handshake, and then the write itself from
+// its start, so one message may take up to twice the timeout in all.
 func WithServerWriteTimeout(timeout time.Duration) ServerWriteTimeoutOpt {
 	return ServerWriteTimeoutOpt{timeout: timeout}
 }
@@ -343,7 +345,9 @@ func (o ContextOpt) UDPClientApply(cfg *udpClient.Config) {
 	cfg.Ctx = o.ctx
 }
 
-// WithContext sets parent context of server.
+// WithContext sets parent context of server. Cancelling it while the server
+// serves stops the server as its Stop does: Serve closes the listener and the
+// connections and returns.
 func WithContext(ctx context.Context) ContextOpt {
 	return ContextOpt{ctx: ctx}
 }
@@ -374,6 +378,12 @@ func (o MaxMessageSizeOpt) UDPClientApply(cfg *udpClient.Config) {
 }
 
 // WithMaxMessageSize limit size of processed message.
+//
+// A DTLS connection, like a UDP client connection, reads at most MTU bytes of a
+// datagram (see WithMTU) and drops and reports a larger one, so a limit above
+// the MTU does not apply to the datagrams it receives. A received datagram
+// over the limit is dropped and reported to the errors callback; a DTLS
+// connection rejects a confirmable one with a Reset and goes on.
 func WithMaxMessageSize(maxMessageSize uint32) MaxMessageSizeOpt {
 	return MaxMessageSizeOpt{maxMessageSize: maxMessageSize}
 }
@@ -403,7 +413,12 @@ func (o ErrorsOpt) UDPClientApply(cfg *udpClient.Config) {
 	cfg.Errors = o.errors
 }
 
-// WithErrors set function for logging error.
+// WithErrors set function for logging error. Servers and connections call it
+// from their own goroutines, including those that Serve and connection
+// shutdown wait for, so it must not block on Serve returning, on Stop or on
+// OnClose callbacks. UDP and DTLS servers call it synchronously from the loop
+// that reads datagrams, for example to report dropped ones, so it should
+// return quickly.
 func WithErrors(errors ErrorFunc) ErrorsOpt {
 	return ErrorsOpt{errors: errors}
 }
@@ -467,6 +482,26 @@ func (o ProcessReceivedMessageOpt[C]) UDPClientApply(cfg *udpClient.Config) {
 	}
 }
 
+// WithProcessReceivedMessageFunc sets the function that dispatches received
+// messages to the handler. A function that hands a message to another goroutine
+// must call the connection's ProcessReceivedMessageWithHandler there: connection
+// shutdown waits for handlers run that way before running OnClose callbacks.
+// Shutdown stops received message processing after Done is closed; from then on
+// ProcessReceivedMessageWithHandler releases the message without calling the
+// handler, unless a call of this function or another handler is still running,
+// as it may be waiting for it. So a handler may still run after Done is closed,
+// but none starts once OnClose callbacks have started. Messages not passed to
+// this function yet when processing stops are released without calling it.
+// Shutdown does not wait for other work that the function starts.
+//
+// UDP, DTLS, TCP and TLS connections all apply the function to the messages of
+// the application: requests, responses, Observe notifications and block-wise
+// transfers, after OSCORE has unprotected them. Transport messages bypass it:
+// on UDP and DTLS a CoAP ping and its reply, and on TCP and TLS the signals of
+// RFC 8323 section 5 (CSM, Ping, Pong, Release and Abort). On TCP and TLS the
+// function runs on a goroutine that takes messages from the queue of
+// received messages (see WithReceivedMessageQueueSize): a function that blocks
+// fills the queue, and then the socket is not read, signals included.
 func WithProcessReceivedMessageFunc[C responsewriter.Client](processReceivedMessageFunc config.ProcessReceivedMessageFunc[C]) ProcessReceivedMessageOpt[C] {
 	return ProcessReceivedMessageOpt[C]{ProcessReceivedMessageFunc: processReceivedMessageFunc}
 }
@@ -731,13 +766,94 @@ func (o BlockwiseOpt) TCPClientApply(cfg *tcpClient.Config) {
 	cfg.BlockwiseTransferTimeout = o.transferTimeout
 }
 
-// WithBlockwise configure's blockwise transfer.
+// WithBlockwise configures blockwise transfer behavior. The transferTimeout applies
+// to cached transfer state; client-side partial Block2 responses for requests
+// without a context deadline are retained until the request call returns.
 func WithBlockwise(enable bool, szx blockwise.SZX, transferTimeout time.Duration) BlockwiseOpt {
 	return BlockwiseOpt{
 		enable:          enable,
 		szx:             szx,
 		transferTimeout: transferTimeout,
 	}
+}
+
+// BlockwiseMaxReceiveBodySizeOpt sets the maximum total size of an incoming Block1 body.
+type BlockwiseMaxReceiveBodySizeOpt struct {
+	size int64
+}
+
+func (o BlockwiseMaxReceiveBodySizeOpt) UDPServerApply(cfg *udpServer.Config) {
+	cfg.BlockwiseMaxReceiveBodySize = o.size
+}
+
+func (o BlockwiseMaxReceiveBodySizeOpt) DTLSServerApply(cfg *dtlsServer.Config) {
+	cfg.BlockwiseMaxReceiveBodySize = o.size
+}
+
+func (o BlockwiseMaxReceiveBodySizeOpt) UDPClientApply(cfg *udpClient.Config) {
+	cfg.BlockwiseMaxReceiveBodySize = o.size
+}
+
+func (o BlockwiseMaxReceiveBodySizeOpt) TCPServerApply(cfg *tcpServer.Config) {
+	cfg.BlockwiseMaxReceiveBodySize = o.size
+}
+
+func (o BlockwiseMaxReceiveBodySizeOpt) TCPClientApply(cfg *tcpClient.Config) {
+	cfg.BlockwiseMaxReceiveBodySize = o.size
+}
+
+// WithBlockwiseMaxReceiveBodySize configures the maximum total body size of an
+// incoming Block1 transfer. The default configuration (DefaultConfig) uses
+// 16 MiB. A nonpositive value disables the classic Block1 limit; Q-Block1
+// retains its existing default limit. Q-Block1 bodies are also bounded by the
+// per-connection Q-Block retained-body budget (40 MiB, which also charges 96
+// bytes of bookkeeping per retained block): a Q-Block1 body is admitted only up
+// to 34 MiB, and a 4.13 response advertises a Size1 of at most 34 MiB, or the
+// configured limit if it is lower. With a limit above 16 MiB, a large Q-Block1
+// upload and a 16 MiB response may not fit in the budget at the same time. The
+// limit applies to Block1 requests only;
+// Block2 responses are not limited by it.
+func WithBlockwiseMaxReceiveBodySize(size int64) BlockwiseMaxReceiveBodySizeOpt {
+	return BlockwiseMaxReceiveBodySizeOpt{size: size}
+}
+
+// BlockwiseRequireBlock2ETagOpt makes Block2 responses carry an ETag.
+type BlockwiseRequireBlock2ETagOpt struct {
+	require bool
+}
+
+func (o BlockwiseRequireBlock2ETagOpt) UDPServerApply(cfg *udpServer.Config) {
+	cfg.BlockwiseRequireBlock2ETag = o.require
+}
+
+func (o BlockwiseRequireBlock2ETagOpt) DTLSServerApply(cfg *dtlsServer.Config) {
+	cfg.BlockwiseRequireBlock2ETag = o.require
+}
+
+func (o BlockwiseRequireBlock2ETagOpt) UDPClientApply(cfg *udpClient.Config) {
+	cfg.BlockwiseRequireBlock2ETag = o.require
+}
+
+func (o BlockwiseRequireBlock2ETagOpt) TCPServerApply(cfg *tcpServer.Config) {
+	cfg.BlockwiseRequireBlock2ETag = o.require
+}
+
+func (o BlockwiseRequireBlock2ETagOpt) TCPClientApply(cfg *tcpClient.Config) {
+	cfg.BlockwiseRequireBlock2ETag = o.require
+}
+
+// WithBlockwiseRequireBlock2ETag configures whether a 2.05 (Content) response
+// received in Block2 blocks must carry an ETag in every block but the last.
+// By default it need not, as RFC 7959 section 2.4 only recommends the ETag:
+// blocks that consistently carry no ETag are assembled, while an ETag that is
+// added, removed or changed between blocks is detected either way. Without an
+// ETag, blocks of different representations of the resource cannot be told
+// apart, so a transfer during which the representation changes may assemble
+// parts of both. Requiring the ETag closes that case, at the cost of not
+// reading such responses from peers that send no ETag. go-coap peers always
+// send one. Q-Block2 requires the ETag regardless (RFC 9177 section 4.4).
+func WithBlockwiseRequireBlock2ETag(require bool) BlockwiseRequireBlock2ETagOpt {
+	return BlockwiseRequireBlock2ETagOpt{require: require}
 }
 
 // BlockwiseReceivingMessagesCacheMaxEntriesOpt network option.
@@ -770,6 +886,70 @@ func (o BlockwiseReceivingMessagesCacheMaxEntriesOpt) TCPClientApply(cfg *tcpCli
 // transfers. Value 0 means unlimited.
 func WithBlockwiseReceivingMessagesCacheMaxEntries(maxEntries int) BlockwiseReceivingMessagesCacheMaxEntriesOpt {
 	return BlockwiseReceivingMessagesCacheMaxEntriesOpt{maxEntries: maxEntries}
+}
+
+// BlockwiseSendingMessagesCacheMaxEntriesOpt network option.
+type BlockwiseSendingMessagesCacheMaxEntriesOpt struct {
+	maxEntries int
+}
+
+func (o BlockwiseSendingMessagesCacheMaxEntriesOpt) UDPServerApply(cfg *udpServer.Config) {
+	cfg.BlockwiseSendingMessagesCacheMaxEntries = o.maxEntries
+}
+
+func (o BlockwiseSendingMessagesCacheMaxEntriesOpt) DTLSServerApply(cfg *dtlsServer.Config) {
+	cfg.BlockwiseSendingMessagesCacheMaxEntries = o.maxEntries
+}
+
+func (o BlockwiseSendingMessagesCacheMaxEntriesOpt) UDPClientApply(cfg *udpClient.Config) {
+	cfg.BlockwiseSendingMessagesCacheMaxEntries = o.maxEntries
+}
+
+func (o BlockwiseSendingMessagesCacheMaxEntriesOpt) TCPServerApply(cfg *tcpServer.Config) {
+	cfg.BlockwiseSendingMessagesCacheMaxEntries = o.maxEntries
+}
+
+func (o BlockwiseSendingMessagesCacheMaxEntriesOpt) TCPClientApply(cfg *tcpClient.Config) {
+	cfg.BlockwiseSendingMessagesCacheMaxEntries = o.maxEntries
+}
+
+// WithBlockwiseSendingMessagesCacheMaxEntries configures max entries for
+// outgoing block-wise transfers per connection that a peer can make it keep:
+// responses whose remaining blocks the peer may still request, including FETCH
+// Observe registrations and notifications, and requests that retrieve the rest
+// of a notification sent in blocks. A zero or negative value means unlimited;
+// the default is blockwise.DefaultSendingMessagesCacheMaxEntries. Requests
+// that the application sends, with Do or WriteMessage, are neither limited nor
+// counted, and Q-Block transfers have their own limits.
+//
+// When no entry is free, a POST, a PATCH, a DELETE or a FETCH Observe
+// registration gets 5.03 Service Unavailable before its handler runs, even if
+// its response would fit in one block; for one sent in Block1 blocks, its last
+// block is refused and the received blocks are kept, so the client can repeat
+// it. Another request is handled: a GET 2.05 response is sent without storing
+// its transfer, and any other response that needs more than one block gets
+// 5.03 after the handler ran, e.g. after a PUT applied the change.
+// WriteMessage fails with blockwise.ErrSendingMessagesCacheFull, sending
+// nothing, for a response in more than one block that needs a new entry,
+// including a FETCH notification whose observation has no transfer to
+// replace, or a final response that would end it, which then goes on; the
+// application should send the current state again later. A separate response
+// that a handler of such a request writes with the token of the request
+// before it returns is stored against the entry reserved for the request; one
+// written after the handler returned is limited like any WriteMessage
+// response, and the application decides whether to retry it or drop it on
+// blockwise.ErrSendingMessagesCacheFull; for a POST or a PATCH, which the
+// handler applied, retry it rather than drop it. Write a separate response
+// that must not be refused before the handler returns, with the context of
+// the request under OSCORE, and size the limit for the separate responses
+// expected to be outstanding at once. See
+// blockwise.BlockWise.SetSendingMessagesCacheMaxEntries.
+//
+// The limit bounds the number of transfers, not the memory they take: each
+// keeps the whole response, so it is no complete protection against memory
+// exhaustion by peers that request large responses.
+func WithBlockwiseSendingMessagesCacheMaxEntries(maxEntries int) BlockwiseSendingMessagesCacheMaxEntriesOpt {
+	return BlockwiseSendingMessagesCacheMaxEntriesOpt{maxEntries: maxEntries}
 }
 
 type OnNewConnFunc interface {
@@ -877,9 +1057,28 @@ func (o WithRequestMonitorOpt[F]) UDPClientApply(cfg *udpClient.Config) {
 }
 
 // WithRequestMonitor enables request monitoring for the connection.
-// It is called for each CoAP message received from the peer before it is processed.
-// If it returns an error, the connection is closed.
-// If it returns true, the message is dropped.
+//
+// It is called for each CoAP message received from the peer before it is
+// processed, after the message has been parsed and, if it is a protected
+// request, OSCORE has unprotected it. In OSCORE proxy mode, and for a block of
+// an OSCORE Outer Block-wise transfer, the monitor sees the protected outer
+// message instead. This includes a request that is then rejected because it
+// carries an unrecognized critical option (RFC 7252, section 5.4.1): the
+// monitor runs before the 4.02 Bad Option response is produced. Earlier
+// versions rejected such a request without calling the monitor. Messages that
+// the connection disposes of earlier, such as malformed messages or protected
+// messages that OSCORE processing rejects, never reach it; see
+// udp/client.WithRequestMonitor and tcp/client.WithRequestMonitor for the full
+// list.
+//
+// If it returns an error, the connection is closed, also for a request with an
+// unrecognized critical option, which was answered with 4.02 before. If it
+// returns true, the message is dropped and no response is sent for it, not
+// even the 4.02 Bad Option that RFC 7252, section 5.4.1 requires for a Confirmable request
+// with an unrecognized critical option.
+//
+// The request is borrowed: the monitor must not modify it, and must not keep
+// it, or anything that refers to its data, after it returns.
 func WithRequestMonitor[F WithRequestMonitorFunc](requestMonitor F) WithRequestMonitorOpt[F] {
 	return WithRequestMonitorOpt[F]{
 		f: requestMonitor,
@@ -951,7 +1150,9 @@ func (o MessagePoolOpt) UDPClientApply(cfg *udpClient.Config) {
 	cfg.MessagePool = o.messagePool
 }
 
-// WithMessagePool configure's message pool for acquire/releasing coap messages
+// WithMessagePool configure's message pool for acquire/releasing coap messages.
+// The pool keeps up to its maxNumMessages released messages until they are
+// acquired again; see pool.New.
 func WithMessagePool(messagePool *pool.Pool) MessagePoolOpt {
 	return MessagePoolOpt{
 		messagePool: messagePool,
@@ -1043,7 +1244,9 @@ func (o LimitClientEndpointParallelRequestOpt) UDPClientApply(cfg *udpClient.Con
 	cfg.LimitClientEndpointParallelRequests = o.limitClientEndpointParallelRequests
 }
 
-// WithLimitClientEndpointParallelRequest limits number of parallel requests to endpoint from client. (default: 1)
+// WithLimitClientEndpointParallelRequest limits parallel requests to the same CoAP target
+// (Uri-Host, Uri-Port, Uri-Path, Proxy-Uri, and Proxy-Scheme; Uri-Query is excluded).
+// The default limit is 1.
 func WithLimitClientEndpointParallelRequest(limitClientEndpointParallelRequests int64) LimitClientEndpointParallelRequestOpt {
 	return LimitClientEndpointParallelRequestOpt{limitClientEndpointParallelRequests: limitClientEndpointParallelRequests}
 }
@@ -1074,6 +1277,22 @@ func (o ReceivedMessageQueueSizeOpt) UDPClientApply(cfg *udpClient.Config) {
 }
 
 // WithReceivedMessageQueueSize limit's message queue size for received messages. (default: 16)
+//
+// A UDP or DTLS connection keeps room for at least one message. A UDP or DTLS
+// server drops a message for a peer whose queue is full instead of waiting, so
+// that it keeps reading (the UDP server its other peers, the DTLS server the
+// connection, DTLS alerts included) and reports the drops to the errors
+// callback; with Q-Block enabled, it keeps room for twice MAX_PAYLOADS
+// messages (RFC 9177 section 7.2), so a burst of payloads fits.
+//
+// The size also bounds how many requests of a connection that wait for a slot
+// of the parallel request limits (or, over UDP, for NSTART) may have handed the
+// reading of received messages over to another goroutine at once. A request
+// sent from a handler beyond that bound waits on the reader, so received
+// messages, responses included, wait until one of those waits ends: if their
+// slots are never freed, until the context of one of them ends or the
+// connection closes. Send requests from handlers with a context that has
+// a deadline, not with the connection's context alone.
 func WithReceivedMessageQueueSize(receivedMessageQueueSize int) ReceivedMessageQueueSizeOpt {
 	return ReceivedMessageQueueSizeOpt{receivedMessageQueueSize: receivedMessageQueueSize}
 }

@@ -3,7 +3,9 @@ package udp_test
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"os/exec"
 	"strings"
 	"sync"
@@ -176,6 +178,16 @@ func testQLibcoapObserveGoServer(t *testing.T, binary string, secure bool, typ m
 	require.Zero(t, counts.legacy.Load())
 }
 
+// requireServed checks the result of Serve. A test that ends quickly may stop
+// the server before Serve starts, and Serve then reports the server closed.
+func requireServed(t *testing.T, err error) {
+	t.Helper()
+	if errors.Is(err, coapNet.ErrServerClosed) {
+		return
+	}
+	require.NoError(t, err)
+}
+
 func startQObserveEndpoint(t *testing.T, secure bool, router *mux.Router, monitor func(*client.Conn, *pool.Message) (bool, error)) string {
 	t.Helper()
 	done := make(chan error, 1)
@@ -187,7 +199,7 @@ func startQObserveEndpoint(t *testing.T, secure bool, router *mux.Router, monito
 		server := dtls.NewServer(options.WithMux(router), options.WithQBlockwise(options.QBlockwiseAuto),
 			options.WithBlockwise(true, blockwise.SZX128, time.Second), options.WithRequestMonitor(monitor))
 		go func() { done <- server.Serve(listener) }()
-		t.Cleanup(func() { server.Stop(); require.NoError(t, listener.Close()); require.NoError(t, <-done) })
+		t.Cleanup(func() { server.Stop(); require.NoError(t, listener.Close()); requireServed(t, <-done) })
 		return "coaps://" + listener.Addr().String()
 	}
 	listener, err := coapNet.NewListenUDP("udp4", "127.0.0.1:0")
@@ -196,7 +208,7 @@ func startQObserveEndpoint(t *testing.T, secure bool, router *mux.Router, monito
 		options.WithBlockwise(true, blockwise.SZX128, time.Second),
 		options.WithRequestMonitor(monitor))
 	go func() { done <- server.Serve(listener) }()
-	t.Cleanup(func() { server.Stop(); require.NoError(t, listener.Close()); require.NoError(t, <-done) })
+	t.Cleanup(func() { server.Stop(); require.NoError(t, listener.Close()); requireServed(t, <-done) })
 	return "coap://" + listener.LocalAddr().String()
 }
 
@@ -358,6 +370,16 @@ func testQBlockFETCHObserveLifecycle(t *testing.T, initialSize int) {
 			}
 		case observe == 1:
 			cancellations.Add(1)
+			// The deregistration is sent with Q-Block1 in several payloads,
+			// each with a token of its own: the handler must see the token
+			// of the observation.
+			if !bytes.Equal(r.Token(), []byte("fetchobs")) {
+				t.Errorf("deregistration token: got %q, want %q", r.Token(), "fetchobs")
+			}
+			body, readErr := r.ReadBody()
+			if readErr != nil || !bytes.Equal(body, requestBody) {
+				t.Errorf("deregistration body: got %d bytes (%v), want %d", len(body), readErr, len(requestBody))
+			}
 			require.NoError(t, w.SetResponse(codes.Content, message.AppOctets, bytes.NewReader(nil)))
 		default:
 			t.Errorf("unexpected request method/Observe: %v/%v", r.Code(), observe)
@@ -416,6 +438,53 @@ func testQBlockFETCHObserveLifecycle(t *testing.T, initialSize int) {
 	require.NoError(t, observation.Cancel(ctx))
 	require.Equal(t, int32(1), registrations.Load())
 	require.Equal(t, int32(1), cancellations.Load())
+}
+
+// The first response of a Q-Block FETCH Observe is delivered to the callback
+// in the DoObserve caller; a callback that hijacks it keeps it.
+func TestQBlockFETCHObserveCallbackHijacksInitialResponse(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	requestBody := bytes.Repeat([]byte{1, 2, 3}, 901)
+	router := mux.NewRouter()
+	require.NoError(t, router.Handle("/fetch-observe", mux.HandlerFunc(func(w mux.ResponseWriter, r *mux.Message) {
+		if observe, err := r.Observe(); err != nil || r.Code() != codes.FETCH || observe != 0 {
+			return
+		}
+		if err := w.SetResponse(codes.Content, message.AppOctets, bytes.NewReader([]byte("initial"))); err != nil {
+			t.Errorf("cannot set response: %v", err)
+			return
+		}
+		w.Message().SetObserve(10)
+	})))
+	uri := startQObserveEndpoint(t, false, router, func(*client.Conn, *pool.Message) (bool, error) {
+		return false, nil
+	})
+	cc := qDialWithOptions(t, strings.TrimPrefix(uri, "coap://"), false, options.WithQBlockwise(options.QBlockwiseOnly),
+		options.WithBlockwise(true, blockwise.SZX128, time.Second))
+	defer func() { require.NoError(t, cc.Close()) }()
+
+	req := cc.AcquireMessage(ctx)
+	defer cc.ReleaseMessage(req)
+	req.SetCode(codes.FETCH)
+	req.SetType(message.Confirmable)
+	req.SetToken([]byte("fetchobs"))
+	require.NoError(t, req.SetPath("/fetch-observe"))
+	req.SetObserve(0)
+	req.SetContentFormat(message.AppOctets)
+	req.SetBody(bytes.NewReader(requestBody))
+	var hijacked *pool.Message
+	_, err := cc.DoObserve(req, func(response *pool.Message) {
+		response.Hijack()
+		hijacked = response
+	})
+	require.NoError(t, err)
+	require.NotNil(t, hijacked)
+	require.Equal(t, codes.Content, hijacked.Code(), "a hijacked response must not be released")
+	body, err := hijacked.ReadBody()
+	require.NoError(t, err)
+	require.Equal(t, []byte("initial"), body)
+	cc.ReleaseMessage(hijacked)
 }
 
 type qObserveLifecycleMonitor struct {
@@ -499,4 +568,620 @@ func (s *qObserveLifecycleMonitor) response(_ *client.Conn, response *pool.Messa
 		}
 	}
 	return false, nil
+}
+
+// Q-Block Observe callbacks run outside the reader loop: the first response of
+// a Q-Block FETCH Observe in the DoObserve caller and later notifications in
+// the observation goroutine. OnClose callbacks must run only after such a
+// callback returns.
+func TestQBlockObserveCallbackReturnsBeforeOnClose(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		sequence uint32
+	}{
+		{name: "initial-response", sequence: 10},
+		{name: "notification", sequence: 11},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testQBlockObserveCallbackReturnsBeforeOnClose(t, tc.sequence)
+		})
+	}
+}
+
+func testQBlockObserveCallbackReturnsBeforeOnClose(t *testing.T, blockedSequence uint32) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	requestBody := bytes.Repeat([]byte{1, 2, 3}, 901)
+	updatedBody := bytes.Repeat([]byte{7, 8, 9}, 801)
+	notifications := make(chan func() error, 1)
+	router := mux.NewRouter()
+	require.NoError(t, router.Handle("/fetch-observe", mux.HandlerFunc(func(w mux.ResponseWriter, r *mux.Message) {
+		if observe, err := r.Observe(); err != nil || r.Code() != codes.FETCH || observe != 0 {
+			return
+		}
+		if err := w.SetResponse(codes.Content, message.AppOctets, bytes.NewReader([]byte("initial"))); err != nil {
+			t.Errorf("cannot set response: %v", err)
+			return
+		}
+		w.Message().SetObserve(10)
+		token := bytes.Clone(r.Token())
+		serverConn := w.Conn()
+		notifications <- func() error {
+			response := serverConn.AcquireMessage(ctx)
+			defer serverConn.ReleaseMessage(response)
+			response.SetCode(codes.Content)
+			response.SetToken(token)
+			response.SetObserve(11)
+			response.SetContentFormat(message.AppOctets)
+			response.SetBody(bytes.NewReader(updatedBody))
+			return serverConn.WriteMessage(response)
+		}
+	})))
+	uri := startQObserveEndpoint(t, false, router, func(*client.Conn, *pool.Message) (bool, error) {
+		return false, nil
+	})
+	cc := qDialWithOptions(t, strings.TrimPrefix(uri, "coap://"), false, options.WithQBlockwise(options.QBlockwiseOnly),
+		options.WithBlockwise(true, blockwise.SZX128, time.Second))
+	callbackDone := make(chan struct{})
+	onClose := make(chan struct{})
+	cc.AddOnClose(func() {
+		select {
+		case <-callbackDone:
+		default:
+			t.Error("OnClose ran before the Observe callback returned")
+		}
+		close(onClose)
+	})
+
+	req := cc.AcquireMessage(ctx)
+	req.SetCode(codes.FETCH)
+	req.SetType(message.Confirmable)
+	req.SetToken([]byte("fetchobs"))
+	require.NoError(t, req.SetPath("/fetch-observe"))
+	req.SetObserve(0)
+	req.SetContentFormat(message.AppOctets)
+	req.SetBody(bytes.NewReader(requestBody))
+	blocked := make(chan struct{})
+	releaseCallback := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseCallback) }) }
+	defer release()
+	initial := make(chan struct{})
+	observed := make(chan error, 1)
+	go func() {
+		defer cc.ReleaseMessage(req)
+		_, err := cc.DoObserve(req, func(response *pool.Message) {
+			sequence, _ := response.Observe()
+			switch sequence {
+			case blockedSequence:
+				close(blocked)
+				<-releaseCallback
+				close(callbackDone)
+			case 10:
+				close(initial)
+			}
+		})
+		observed <- err
+	}()
+	if blockedSequence != 10 {
+		select {
+		case <-initial:
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+		require.NoError(t, <-observed)
+		select {
+		case notify := <-notifications:
+			require.NoError(t, notify())
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+	}
+	select {
+	case <-blocked:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	require.NoError(t, cc.Close())
+	select {
+	case <-onClose:
+		t.Fatal("OnClose ran before the Observe callback returned")
+	case <-time.After(50 * time.Millisecond):
+	}
+	release()
+	select {
+	case <-onClose:
+	case <-ctx.Done():
+		t.Fatal("OnClose was not called after the Observe callback returned")
+	}
+	if blockedSequence == 10 {
+		// The connection closed while DoObserve was delivering the response,
+		// so it may report either outcome.
+		if err := <-observed; err != nil {
+			t.Logf("DoObserve: %v", err)
+		}
+	}
+}
+
+// TestQBlockObserveCancelRepeatsCallerRequestTag checks that Cancel repeats the
+// registration as the caller made it: with the caller's Request-Tag, and
+// without the Request-Tag the transport generated for the registration.
+// The deregistration is a request of its own: in QBlockwiseOnly mode Do asks
+// for a Q-Block2 response to it, as to any GET, with a Request-Tag of its own
+// unless the request has one.
+func TestQBlockObserveCancelRepeatsCallerRequestTag(t *testing.T) {
+	for _, requestTag := range [][]byte{nil, []byte("user-tag")} {
+		t.Run(fmt.Sprintf("request-tag=%q", requestTag), func(t *testing.T) {
+			testQBlockObserveCancelRepeatsCallerRequestTag(t, requestTag)
+		})
+	}
+}
+
+func testQBlockObserveCancelRepeatsCallerRequestTag(t *testing.T, requestTag []byte) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	router := mux.NewRouter()
+	require.NoError(t, router.Handle("/observe", mux.HandlerFunc(func(w mux.ResponseWriter, r *mux.Message) {
+		observe, err := r.Observe()
+		if err != nil {
+			t.Errorf("cannot read Observe: %v", err)
+			return
+		}
+		if err = w.SetResponse(codes.Content, message.TextPlain, bytes.NewReader([]byte("ok"))); err != nil {
+			t.Errorf("cannot set response: %v", err)
+			return
+		}
+		if observe == 0 {
+			w.Message().SetObserve(2)
+		}
+	})))
+	// The monitor sees each request as it came in, before the server handles
+	// the Q-Block options.
+	requests := make(chan message.Options, 2)
+	uri := startQObserveEndpoint(t, false, router, func(_ *client.Conn, req *pool.Message) (bool, error) {
+		if !req.HasOption(message.Observe) {
+			return false, nil
+		}
+		opts, err := req.Options().Clone()
+		if err != nil {
+			return false, err
+		}
+		select {
+		case requests <- opts:
+		default:
+			t.Errorf("unexpected request: %v", opts)
+		}
+		return false, nil
+	})
+	addr := strings.TrimPrefix(uri, "coap://")
+	cc := qDialWithOptions(t, addr, false, options.WithQBlockwise(options.QBlockwiseOnly),
+		options.WithBlockwise(true, blockwise.SZX128, time.Second))
+	defer func() { require.NoError(t, cc.Close()) }()
+
+	req, err := cc.NewObserveRequest(ctx, "/observe")
+	require.NoError(t, err)
+	defer cc.ReleaseMessage(req)
+	if requestTag != nil {
+		require.NoError(t, req.SetRequestTag(requestTag))
+	}
+	observation, err := cc.DoObserve(req, func(*pool.Message) {
+		// no-op
+	})
+	require.NoError(t, err)
+	receive := func() message.Options {
+		t.Helper()
+		select {
+		case got := <-requests:
+			return got
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+			return nil
+		}
+	}
+	registration := receive()
+	require.True(t, registration.HasOption(message.QBlock2))
+	registrationTag, err := registration.GetBytes(message.RequestTag)
+	require.NoError(t, err)
+	if requestTag != nil {
+		require.Equal(t, requestTag, registrationTag)
+	}
+
+	require.NoError(t, observation.Cancel(ctx))
+	deregistration := receive()
+	observe, err := deregistration.Observe()
+	require.NoError(t, err)
+	require.Equal(t, uint32(1), observe)
+	deregistrationTag, err := deregistration.GetBytes(message.RequestTag)
+	require.NoError(t, err)
+	if requestTag == nil {
+		require.NotEqual(t, registrationTag, deregistrationTag)
+		return
+	}
+	require.Equal(t, requestTag, deregistrationTag)
+}
+
+// unreadableBody has a size but fails the test when read.
+type unreadableBody struct {
+	t      *testing.T
+	size   int64
+	offset int64
+}
+
+func (b *unreadableBody) Read([]byte) (int, error) {
+	b.t.Error("the body was read")
+	return 0, io.EOF
+}
+
+func (b *unreadableBody) Seek(offset int64, whence int) (int64, error) {
+	switch whence {
+	case io.SeekStart:
+		b.offset = offset
+	case io.SeekCurrent:
+		b.offset += offset
+	case io.SeekEnd:
+		b.offset = b.size + offset
+	}
+	return b.offset, nil
+}
+
+// TestQBlockFETCHObserveRejectsOversizedBodyWithoutReadingIt checks that a
+// FETCH Observe body Q-Block1 would not send is rejected before Cancel's copy
+// of the registration reads it.
+func TestQBlockFETCHObserveRejectsOversizedBodyWithoutReadingIt(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	uri := startQObserveEndpoint(t, false, mux.NewRouter(), func(*client.Conn, *pool.Message) (bool, error) {
+		return false, nil
+	})
+	addr := strings.TrimPrefix(uri, "coap://")
+	cc := qDialWithOptions(t, addr, false, options.WithQBlockwise(options.QBlockwiseOnly),
+		options.WithBlockwise(true, blockwise.SZX128, time.Second))
+	defer func() { require.NoError(t, cc.Close()) }()
+
+	req, err := cc.NewObserveRequest(ctx, "/fetch-observe")
+	require.NoError(t, err)
+	defer cc.ReleaseMessage(req)
+	req.SetCode(codes.FETCH)
+	req.SetContentFormat(message.AppOctets)
+	req.SetBody(&unreadableBody{t: t, size: 16<<20 + 1})
+	_, err = cc.DoObserve(req, func(*pool.Message) {
+		// no-op
+	})
+	require.ErrorIs(t, err, blockwise.ErrQBlockTooLarge)
+}
+
+// TestQBlockFETCHObserveRecoveryOmitsPayload checks that a request for
+// further blocks of a FETCH notification carries no payload (RFC 9177 section
+// 10.3.3), and that the notification is still completed.
+func TestQBlockFETCHObserveRecoveryOmitsPayload(t *testing.T) {
+	// Recovery waits for the Q-Block timers: about 12 seconds.
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	requestBody := []byte(`{"filter":"temperature"}`)
+	updatedBody := bytes.Repeat([]byte{7, 8, 9}, 801)
+	notifications := make(chan func() error, 1)
+	router := mux.NewRouter()
+	require.NoError(t, router.Handle("/fetch-observe", mux.HandlerFunc(func(w mux.ResponseWriter, r *mux.Message) {
+		observe, err := r.Observe()
+		if err != nil || observe != 0 {
+			if err = w.SetResponse(codes.Content, message.AppOctets, bytes.NewReader(nil)); err != nil {
+				t.Errorf("cannot set response: %v", err)
+			}
+			return
+		}
+		if err = w.SetResponse(codes.Content, message.AppOctets, bytes.NewReader([]byte{4})); err != nil {
+			t.Errorf("cannot set response: %v", err)
+			return
+		}
+		w.Message().SetObserve(10)
+		token := bytes.Clone(r.Token())
+		serverConn := w.Conn()
+		notifications <- func() error {
+			response := serverConn.AcquireMessage(ctx)
+			defer serverConn.ReleaseMessage(response)
+			response.SetCode(codes.Content)
+			response.SetToken(token)
+			response.SetObserve(11)
+			response.SetContentFormat(message.AppOctets)
+			response.SetBody(bytes.NewReader(updatedBody))
+			return serverConn.WriteMessage(response)
+		}
+	})))
+	// The server monitor reports the payload of each request for further
+	// blocks of the notification: for missing blocks, and for the next set of
+	// blocks of a body longer than one burst.
+	recoveries := make(chan []byte, 8)
+	var requested atomic.Bool
+	uri := startQObserveEndpoint(t, false, router, func(_ *client.Conn, req *pool.Message) (bool, error) {
+		if req.Code() != codes.FETCH || !req.HasOption(message.QBlock2) || req.HasOption(message.Observe) {
+			return false, nil
+		}
+		requested.Store(true)
+		body, err := req.ReadBody()
+		if err != nil {
+			return false, err
+		}
+		select {
+		case recoveries <- bytes.Clone(body):
+		default:
+		}
+		return false, nil
+	})
+	// The client drops every copy of one block of the notification until it
+	// asks the server for further blocks, so it cannot complete the body
+	// without such a request.
+	var dropped atomic.Bool
+	addr := strings.TrimPrefix(uri, "coap://")
+	cc := qDialWithOptions(t, addr, false, options.WithQBlockwise(options.QBlockwiseOnly),
+		options.WithBlockwise(true, blockwise.SZX128, time.Second),
+		options.WithRequestMonitor(func(_ *client.Conn, response *pool.Message) (bool, error) {
+			seq, _ := response.Observe()
+			if !response.HasOption(message.Observe) || seq != 11 || !response.HasOption(message.QBlock2) {
+				return false, nil
+			}
+			value, err := response.GetOptionUint32(message.QBlock2)
+			if err != nil {
+				return false, err
+			}
+			_, num, _, err := blockwise.DecodeQBlockOption(value)
+			if err != nil || num != 3 || requested.Load() {
+				return false, err
+			}
+			dropped.Store(true)
+			return true, nil
+		}))
+	defer func() { require.NoError(t, cc.Close()) }()
+
+	req, err := cc.NewObserveRequest(ctx, "/fetch-observe")
+	require.NoError(t, err)
+	defer cc.ReleaseMessage(req)
+	req.SetCode(codes.FETCH)
+	req.SetType(message.Confirmable)
+	req.SetContentFormat(message.AppJSON)
+	req.SetBody(bytes.NewReader(requestBody))
+	bodies := make(chan []byte, 4)
+	observation, err := cc.DoObserve(req, func(response *pool.Message) {
+		body, readErr := response.ReadBody()
+		if readErr != nil {
+			t.Errorf("cannot read Observe body: %v", readErr)
+			return
+		}
+		bodies <- bytes.Clone(body)
+	})
+	require.NoError(t, err)
+	receive := func() []byte {
+		t.Helper()
+		select {
+		case body := <-bodies:
+			return body
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+			return nil
+		}
+	}
+	require.Equal(t, []byte{4}, receive())
+	select {
+	case notify := <-notifications:
+		require.NoError(t, notify())
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	require.Equal(t, updatedBody, receive())
+	require.True(t, dropped.Load())
+	select {
+	case body := <-recoveries:
+		require.Empty(t, body)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	// The server may still send blocks of the notification on the token of
+	// the observation: they are not the response to the deregistration.
+	require.NoError(t, observation.Cancel(ctx))
+}
+
+// TestQBlockFETCHObserveLostFirstPayloadKeepsObservationToken checks that a
+// registration or deregistration sent in several CON Q-Block1 payloads
+// reaches the handler with the token of the observation, and that Cancel
+// succeeds, when the first payload is lost: the server takes the token of the
+// payload with NUM 0. TestQBlock1RetransmittedFirstPayloadKeepsObservationToken
+// covers a first payload the client sends again on a report of missing
+// payloads.
+func TestQBlockFETCHObserveLostFirstPayloadKeepsObservationToken(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		observe uint32
+	}{
+		{name: "registration", observe: 0},
+		{name: "deregistration", observe: 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			testQBlockFETCHObserveLostFirstPayload(t, tt.observe)
+		})
+	}
+}
+
+func testQBlockFETCHObserveLostFirstPayload(t *testing.T, dropObserve uint32) {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	requestBody := bytes.Repeat([]byte{1, 2, 3}, 901)
+	tokens := make(chan []byte, 4)
+	router := mux.NewRouter()
+	require.NoError(t, router.Handle("/fetch-observe", mux.HandlerFunc(func(w mux.ResponseWriter, r *mux.Message) {
+		observe, err := r.Observe()
+		if err != nil {
+			t.Errorf("cannot read Observe: %v", err)
+			return
+		}
+		select {
+		case tokens <- bytes.Clone(r.Token()):
+		default:
+		}
+		if err = w.SetResponse(codes.Content, message.AppOctets, bytes.NewReader([]byte{4})); err != nil {
+			t.Errorf("cannot set response: %v", err)
+			return
+		}
+		if observe == 0 {
+			w.Message().SetObserve(10)
+		}
+	})))
+	// The server drops the first copy of the payload with NUM 0.
+	var dropped atomic.Bool
+	uri := startQObserveEndpoint(t, false, router, func(_ *client.Conn, req *pool.Message) (bool, error) {
+		if !req.HasOption(message.Observe) || !req.HasOption(message.QBlock1) {
+			return false, nil
+		}
+		if observe, _ := req.Observe(); observe != dropObserve {
+			return false, nil
+		}
+		value, err := req.GetOptionUint32(message.QBlock1)
+		if err != nil {
+			return false, err
+		}
+		_, num, _, err := blockwise.DecodeQBlockOption(value)
+		if err != nil || num != 0 {
+			return false, err
+		}
+		return dropped.CompareAndSwap(false, true), nil
+	})
+	addr := strings.TrimPrefix(uri, "coap://")
+	cc := qDialWithOptions(t, addr, false, options.WithQBlockwise(options.QBlockwiseOnly),
+		options.WithBlockwise(true, blockwise.SZX128, time.Second))
+	defer func() { require.NoError(t, cc.Close()) }()
+
+	req := cc.AcquireMessage(ctx)
+	defer cc.ReleaseMessage(req)
+	req.SetCode(codes.FETCH)
+	req.SetType(message.Confirmable)
+	req.SetToken([]byte("fetchobs"))
+	require.NoError(t, req.SetPath("/fetch-observe"))
+	req.SetObserve(0)
+	req.SetContentFormat(message.AppOctets)
+	req.SetBody(bytes.NewReader(requestBody))
+	observation, err := cc.DoObserve(req, func(*pool.Message) {
+		// no-op
+	})
+	require.NoError(t, err)
+	require.NoError(t, observation.Cancel(ctx))
+	require.True(t, dropped.Load())
+	for _, want := range []string{"registration", "deregistration"} {
+		select {
+		case token := <-tokens:
+			require.Equal(t, []byte("fetchobs"), token, want)
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+	}
+}
+
+// TestQBlockFETCHObserveCancelAcceptsPiggybackedResponseWithObserve covers a
+// server that keeps the Observe option in its piggybacked Q-Block2 response
+// to a deregistration, against RFC 7641 section 4.1: the response answers
+// the deregistration, so Cancel succeeds.
+func TestQBlockFETCHObserveCancelAcceptsPiggybackedResponseWithObserve(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	router := mux.NewRouter()
+	require.NoError(t, router.Handle("/fetch-observe", mux.HandlerFunc(func(w mux.ResponseWriter, _ *mux.Message) {
+		// Sent in several Q-Block2 payloads.
+		if err := w.SetResponse(codes.Content, message.AppOctets, bytes.NewReader(bytes.Repeat([]byte{4}, 3000))); err != nil {
+			t.Errorf("cannot set response: %v", err)
+			return
+		}
+		// Also in the response to the deregistration.
+		w.Message().SetObserve(10)
+	})))
+	uri := startQObserveEndpoint(t, false, router, func(*client.Conn, *pool.Message) (bool, error) {
+		return false, nil
+	})
+	cc := qDialWithOptions(t, strings.TrimPrefix(uri, "coap://"), false, options.WithQBlockwise(options.QBlockwiseOnly),
+		options.WithBlockwise(true, blockwise.SZX128, time.Second))
+	defer func() { require.NoError(t, cc.Close()) }()
+
+	req := cc.AcquireMessage(ctx)
+	defer cc.ReleaseMessage(req)
+	req.SetCode(codes.FETCH)
+	req.SetType(message.Confirmable)
+	req.SetToken([]byte("fetchobs"))
+	require.NoError(t, req.SetPath("/fetch-observe"))
+	req.SetObserve(0)
+	req.SetContentFormat(message.AppJSON)
+	req.SetBody(bytes.NewReader([]byte(`{"filter":"temperature"}`)))
+	observation, err := cc.DoObserve(req, func(*pool.Message) {
+		// no-op
+	})
+	require.NoError(t, err)
+	require.NoError(t, observation.Cancel(ctx))
+}
+
+// TestQBlockNONFetchBodyCompletes checks that a NON FETCH whose body is sent
+// in several Q-Block1 payloads completes, with and without Observe. Each
+// payload carries Q-Block2, so a payload counted as a request for Q-Block2
+// blocks waited for the probing rate, and the server reported the next
+// payloads missing before the client sent them.
+func TestQBlockNONFetchBodyCompletes(t *testing.T) {
+	for _, observe := range []bool{false, true} {
+		t.Run(fmt.Sprintf("observe=%v", observe), func(t *testing.T) {
+			testQBlockNONFetchBodyCompletes(t, observe)
+		})
+	}
+}
+
+func testQBlockNONFetchBodyCompletes(t *testing.T, observe bool) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	requestBody := bytes.Repeat([]byte{1, 2, 3}, 901)
+	bodies := make(chan []byte, 1)
+	router := mux.NewRouter()
+	require.NoError(t, router.Handle("/fetch", mux.HandlerFunc(func(w mux.ResponseWriter, r *mux.Message) {
+		body, err := r.ReadBody()
+		if err != nil {
+			t.Errorf("cannot read FETCH body: %v", err)
+			return
+		}
+		select {
+		case bodies <- body:
+		default:
+		}
+		if err = w.SetResponse(codes.Content, message.AppOctets, bytes.NewReader([]byte{4})); err != nil {
+			t.Errorf("cannot set response: %v", err)
+			return
+		}
+		if observe {
+			w.Message().SetObserve(10)
+		}
+	})))
+	uri := startQObserveEndpoint(t, false, router, func(*client.Conn, *pool.Message) (bool, error) {
+		return false, nil
+	})
+	cc := qDialWithOptions(t, strings.TrimPrefix(uri, "coap://"), false, options.WithQBlockwise(options.QBlockwiseOnly),
+		options.WithBlockwise(true, blockwise.SZX128, time.Second))
+	defer func() { require.NoError(t, cc.Close()) }()
+
+	req := cc.AcquireMessage(ctx)
+	defer cc.ReleaseMessage(req)
+	req.SetCode(codes.FETCH)
+	req.SetType(message.NonConfirmable)
+	req.SetToken([]byte("fetchnon"))
+	require.NoError(t, req.SetPath("/fetch"))
+	req.SetContentFormat(message.AppOctets)
+	req.SetBody(bytes.NewReader(requestBody))
+	if observe {
+		req.SetObserve(0)
+		observation, err := cc.DoObserve(req, func(*pool.Message) {
+			// no-op
+		})
+		require.NoError(t, err)
+		defer func() { _ = observation.Cancel(ctx) }()
+	} else {
+		resp, err := cc.Do(req)
+		require.NoError(t, err)
+		defer cc.ReleaseMessage(resp)
+		require.Equal(t, codes.Content, resp.Code())
+	}
+	select {
+	case body := <-bodies:
+		require.Equal(t, requestBody, body)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
 }

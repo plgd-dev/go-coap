@@ -42,8 +42,8 @@ func ClassifyOption(id message.OptionID) OptionClass {
 	case message.URIHost, message.URIPort, message.OSCORE, message.ProxyURI, message.ProxyScheme, message.HopLimit,
 		message.EDHOC:
 		return ClassU
-	// Echo may be Inner or Outer, with independent values (RFC 9175).
-	case message.Echo, message.Observe, message.MaxAge, message.Block1, message.Block2, message.Size1, message.Size2,
+	// Echo and Request-Tag may be Inner or Outer, with independent values (RFC 9175 §2.2.1, §3.2.1).
+	case message.Echo, message.RequestTag, message.Observe, message.MaxAge, message.Block1, message.Block2, message.Size1, message.Size2,
 		message.NoResponse:
 		return ClassBoth
 	default:
@@ -108,12 +108,14 @@ func SplitOptions(options message.Options) (OptionSplit, error) {
 }
 
 // MatchesObserveRegistration reports whether options describe the same
-// Observe registration, ignoring Observe and ETag as required for cancellation.
+// Observe registration, ignoring Observe and ETag as required for cancellation,
+// and Request-Tag, which a block-wise transfer of the request body chooses
+// anew for each request (RFC 9175 section 3.3).
 func MatchesObserveRegistration(registration, cancellation message.Options) bool {
 	filter := func(options message.Options) message.Options {
 		result := make(message.Options, 0, len(options))
 		for _, option := range options {
-			if option.ID != message.Observe && option.ID != message.ETag {
+			if option.ID != message.Observe && option.ID != message.ETag && option.ID != message.RequestTag {
 				result = append(result, option)
 			}
 		}
@@ -177,8 +179,14 @@ func DecodeInner(plaintext []byte) (message.Message, error) {
 		Type:      message.Unset,
 	}
 	optionsData := plaintext[1:]
-	decoded.Options = make(message.Options, 0, innerOptionCount(optionsData))
+	decoded.Options = make(message.Options, 0, min(innerOptionCount(optionsData), message.MaxDecodedOptions))
 	processed, err := decoded.Options.Unmarshal(optionsData, message.CoapOptionDefs)
+	if errors.Is(err, message.ErrOptionsTooSmall) {
+		// The buffer has room for every option header unless it was capped at
+		// MaxDecodedOptions, so running out of room means the stored-options
+		// limit was exceeded.
+		err = message.ErrTooManyOptions
+	}
 	if err != nil {
 		return message.Message{}, fmt.Errorf("%w: decode options: %w", ErrInvalidInnerMessage, err)
 	}
