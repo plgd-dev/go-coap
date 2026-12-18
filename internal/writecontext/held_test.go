@@ -37,3 +37,15 @@ func TestHeldCancelParentEndsHeldWrite(t *testing.T) {
 	cancelParent()
 	require.ErrorIs(t, ctx.Err(), context.Canceled, "the parent still ends a held write")
 }
+
+func TestHeldCancelRequested(t *testing.T) {
+	ctx, cancel := writecontext.WithHeldCancel(context.Background())
+	require.NoError(t, writecontext.CancelRequested(ctx))
+	release := writecontext.HoldCancel(ctx)
+	cancel()
+	require.NoError(t, ctx.Err(), "a held write is not interrupted")
+	require.ErrorIs(t, writecontext.CancelRequested(ctx), context.Canceled, "a write that has not started is not sent")
+	release()
+	require.ErrorIs(t, writecontext.CancelRequested(ctx), context.Canceled)
+	require.NoError(t, writecontext.CancelRequested(context.Background()))
+}

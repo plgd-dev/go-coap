@@ -45,8 +45,9 @@ func (h *heldCancel) release() {
 // A held write that hangs is so not ended by cancel, only by parent, the
 // connection closing or a write timeout. This is intended: a write that is
 // slow to return is better than closing a healthy connection.
-// A hold is taken before the write waits for its turn to be sent, so a
-// message whose cancel comes while it waits is still sent, once.
+// A hold is taken before the write waits for its turn to be sent; a write
+// that gets its turn after cancel was called is not sent (see
+// CancelRequested).
 func WithHeldCancel(parent context.Context) (context.Context, context.CancelFunc) {
 	ctx, cancel := context.WithCancel(parent)
 	h := &heldCancel{cancel: cancel}
@@ -75,4 +76,25 @@ func HoldCancel(ctx context.Context) func() {
 	h.holds++
 	h.mu.Unlock()
 	return sync.OnceFunc(h.release)
+}
+
+// CancelRequested returns context.Canceled once the cancel function of the
+// nearest WithHeldCancel of ctx was called, also while a held write keeps ctx
+// alive, and nil otherwise. A write checks it when its turn to be sent comes:
+// a message whose exchange ended while the write waited for its turn is then
+// not sent, and a write already sending it is not interrupted.
+func CancelRequested(ctx context.Context) error {
+	if ctx == nil {
+		return nil
+	}
+	h, ok := ctx.Value(heldCancelKey{}).(*heldCancel)
+	if !ok {
+		return nil
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.requested {
+		return context.Canceled
+	}
+	return nil
 }

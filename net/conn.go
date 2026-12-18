@@ -299,6 +299,10 @@ func (c *Conn) writeGated(ctx context.Context, data []byte) error {
 	if err := writecontext.Error(ctx); err != nil {
 		return &requestnotsent.Error{Err: err}
 	}
+	if err := writecontext.CancelRequested(ctx); err != nil {
+		// The exchange ended while the write waited for its turn.
+		return &requestnotsent.Error{Err: err}
+	}
 	if c.closed.Load() {
 		return ErrConnectionIsClosed
 	}

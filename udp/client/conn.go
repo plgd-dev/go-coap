@@ -15,6 +15,7 @@ import (
 
 	"github.com/plgd-dev/go-coap/v3/internal/deregistration"
 	"github.com/plgd-dev/go-coap/v3/internal/observationinstance"
+	"github.com/plgd-dev/go-coap/v3/internal/requestnotsent"
 	"github.com/plgd-dev/go-coap/v3/internal/writecontext"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
@@ -4227,6 +4228,13 @@ func (cc *Conn) retransmitMidHandler(clock expirationClock, key int32, maxRetran
 	sentAt := clock.current()
 	if err == nil {
 		value.MarkRetransmitted(sentAt)
+		return
+	}
+	if notSent := new(requestnotsent.Error); writecontext.CancelRequested(msg.Context()) != nil &&
+		errors.As(err, &notSent) && errors.Is(err, context.Canceled) {
+		// The exchange ended, e.g. by its ACK, while the retransmission
+		// waited for its turn, so it was not sent: nothing failed.
+		cc.debugf("udp: retransmission not sent, its exchange ended: mid=%d err=%v", key, err)
 		return
 	}
 	if coapNet.IsLostDatagramError(err) {

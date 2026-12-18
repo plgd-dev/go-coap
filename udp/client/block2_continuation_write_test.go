@@ -9,11 +9,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/plgd-dev/go-coap/v3/internal/requestnotsent"
+	"github.com/plgd-dev/go-coap/v3/internal/writecontext"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
 	"github.com/plgd-dev/go-coap/v3/net/blockwise"
 	"github.com/plgd-dev/go-coap/v3/options/config"
+	"github.com/plgd-dev/go-coap/v3/pkg/sync/atomic"
 	"github.com/plgd-dev/go-coap/v3/udp/coder"
 	"github.com/stretchr/testify/require"
 )
@@ -34,6 +37,11 @@ func (s interruptibleWriteSession) WriteMessage(req *pool.Message) error {
 
 func newInterruptibleWriteHarness(t *testing.T) *exchangeHarness {
 	t.Helper()
+	return newWrappedWriteHarness(t, func(s *gatedSession) Session { return interruptibleWriteSession{s} })
+}
+
+func newWrappedWriteHarness(t *testing.T, wrap func(*gatedSession) Session) *exchangeHarness {
+	t.Helper()
 	h := &exchangeHarness{session: newGatedSession(), processed: make(chan struct{}, 64)}
 	cfg := DefaultConfig
 	cfg.BlockwiseEnable = true
@@ -47,7 +55,7 @@ func newInterruptibleWriteHarness(t *testing.T) *exchangeHarness {
 		cc.ProcessReceivedMessageWithHandler(req, handler)
 		h.processed <- struct{}{}
 	}
-	h.cc = NewConnWithOpts(interruptibleWriteSession{h.session}, &cfg, WithBlockWise(func(cc *Conn) *blockwise.BlockWise[*Conn] {
+	h.cc = NewConnWithOpts(wrap(h.session), &cfg, WithBlockWise(func(cc *Conn) *blockwise.BlockWise[*Conn] {
 		return blockwise.New(cc, time.Minute, cfg.Errors, func(token message.Token) (*pool.Message, bool) {
 			return cc.GetObservationRequest(token)
 		})
@@ -190,4 +198,90 @@ func TestBlock2ContinuationAnsweredDuringRetransmissionReportsNoError(t *testing
 		require.NotErrorIs(t, err, context.Canceled, "the acknowledged retransmission reported it")
 	}
 	require.NoError(t, h.session.Context().Err())
+}
+
+// turnSession is an interruptibleWriteSession whose write with index turnAt
+// first waits for its turn, as a transport write waits for the write gate, and
+// is not sent when the exchange of its message ended meanwhile.
+type turnSession struct {
+	interruptibleWriteSession
+	turnAt  int32
+	writes  *atomic.Int32
+	waiting chan struct{}
+	turn    chan struct{}
+}
+
+func (s turnSession) WriteMessage(req *pool.Message) error {
+	if s.writes.Add(1)-1 == s.turnAt {
+		close(s.waiting)
+		<-s.turn
+		if err := writecontext.CancelRequested(req.Context()); err != nil {
+			return &requestnotsent.Error{Err: err}
+		}
+	}
+	return s.interruptibleWriteSession.WriteMessage(req)
+}
+
+// A retransmission of a Block2 continuation request whose exchange the ACK
+// ended while the retransmission waited for its turn is not sent, and nothing
+// is reported: the exchange did not fail. turnSession stands in for the write
+// gate; TestWriteNotSentAfterHeldCancelRequested in package net covers the
+// check of the real gates.
+func TestBlock2ContinuationRetransmissionAfterAckReportsNoError(t *testing.T) {
+	waiting := make(chan struct{})
+	turn := make(chan struct{})
+	release := sync.OnceFunc(func() { close(turn) })
+	t.Cleanup(release)
+	h := newWrappedWriteHarness(t, func(s *gatedSession) Session {
+		return turnSession{
+			interruptibleWriteSession: interruptibleWriteSession{s},
+			turnAt:                    2, // the retransmission of the continuation request
+			writes:                    atomic.NewInt32(0),
+			waiting:                   waiting,
+			turn:                      turn,
+		}
+	})
+	// Only the retransmission below is sent: the retransmission timer stays out.
+	h.cc.transmission.SetTransmissionAcknowledgeTimeout(time.Minute)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	getErr := make(chan error, 1)
+	go func() {
+		resp, err := h.cc.Get(ctx, "/a")
+		if err == nil {
+			h.cc.ReleaseMessage(resp)
+		}
+		getErr <- err
+	}()
+
+	want := bytes.Repeat([]byte("x"), 24)
+	block0 := receiveWrite(t, h)
+	injectBlock2Ack(t, h, block0, 0, true, want[:16])
+	block1 := receiveWrite(t, h)
+	require.True(t, block1.HasOption(message.Block2))
+	require.Eventually(t, func() bool { return !continuationWriteRunning() }, 5*time.Second, time.Millisecond)
+
+	element, ok := h.cc.midHandlerContainer.Load(block1.MessageID())
+	require.True(t, ok)
+	retransmitted := make(chan struct{})
+	go func() {
+		defer close(retransmitted)
+		h.cc.retransmitMidHandler(newExpirationClock(time.Now()), block1.MessageID(), h.cc.transmission.maxRetransmit.Load(), element)
+	}()
+	<-waiting // the retransmission waits for its turn
+	injectBlock2Ack(t, h, block1, 1, false, want[16:])
+	release()
+	<-retransmitted
+
+	require.NoError(t, <-getErr)
+	for _, err := range h.errors() {
+		require.NotErrorIs(t, err, context.Canceled, "the retransmission of an ended exchange reported it")
+	}
+	require.NoError(t, h.session.Context().Err())
+	select {
+	case m := <-h.session.writes:
+		require.FailNow(t, "the retransmission was sent after its exchange ended", "mid=%d", m.MessageID())
+	default:
+	}
 }
