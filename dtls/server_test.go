@@ -1111,6 +1111,17 @@ func (r *errorRecorder) is(target error) bool {
 	return false
 }
 
+func (r *errorRecorder) as(target any) bool {
+	r.mutex.Lock()
+	defer r.mutex.Unlock()
+	for _, err := range r.errors {
+		if errors.As(err, target) {
+			return true
+		}
+	}
+	return false
+}
+
 func (r *errorRecorder) contains(text string) bool {
 	r.mutex.Lock()
 	defer r.mutex.Unlock()

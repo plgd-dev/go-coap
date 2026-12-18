@@ -1,9 +1,11 @@
 package net_test
 
 import (
+	"errors"
 	"testing"
 
 	piondtls "github.com/pion/dtls/v3"
+	piondtlsv4 "github.com/pion/dtls/v4"
 	coapNet "github.com/plgd-dev/go-coap/v3/net"
 	"github.com/stretchr/testify/require"
 )
@@ -29,6 +31,14 @@ func TestListenerDone(t *testing.T) {
 			opts := coapNet.NewDTLSServerOptions(
 				piondtls.WithPSK(func([]byte) ([]byte, error) { return []byte{1}, nil }),
 				piondtls.WithCipherSuites(piondtls.TLS_PSK_WITH_AES_128_GCM_SHA256),
+			)
+			l, err := coapNet.NewDTLSListener("udp4", "127.0.0.1:0", opts)
+			require.NoError(t, err)
+			return l
+		},
+		"dtls v4": func(t *testing.T) listener {
+			opts := coapNet.NewDTLSv4ServerOptions(
+				piondtlsv4.WithPSK(nil, func([][]byte) (*piondtlsv4.PSK, error) { return nil, errors.New("unknown identity") }),
 			)
 			l, err := coapNet.NewDTLSListener("udp4", "127.0.0.1:0", opts)
 			require.NoError(t, err)

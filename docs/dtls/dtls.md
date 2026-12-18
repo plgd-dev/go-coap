@@ -1,45 +1,141 @@
 # CoAP over DTLS
 
-## Options-based API (pion/dtls v3)
+## pion/dtls v4 (recommended)
 
-> **Deprecation notice:** `*dtls.Config` is [deprecated in pion/dtls v3](https://github.com/pion/dtls) in favour of immutable options-based configurations. Its use in go-coap is consequently deprecated as well and may be removed in a future major version. Migrate to `net.NewDTLSServerOptions` / `dtls.NewDTLSClientOptions` as shown below.
-
-In addition to the legacy `*dtls.Config`, go-coap supports the options-based API
-introduced in pion/dtls v3. Both approaches are accepted by the same generic
-functions (`ListenAndServeDTLS`, `Dial`, `NewDTLSListener`).
-
-Use `net.NewDTLSServerOptions(...)` / `dtls.NewDTLSClientOptions(...)` to
-compose DTLS configurations from individual options:
+go-coap supports [pion/dtls/v4](https://github.com/pion/dtls), which is
+options-only: there is no `dtls.Config`. Compose a configuration with
+`net.NewDTLSv4ServerOptions(...)` / `dtls.NewDTLSv4ClientOptions(...)`; the
+same generic functions (`ListenAndServeDTLS`, `ListenAndServeDTLSWithOptions`,
+`NewDTLSListener`, `Dial`) accept them. `dtls.ClientV4` creates a client over a
+`*piondtls.Conn` of pion/dtls/v4 that the application dialled itself.
 
 ```go
 import (
-    coap   "github.com/plgd-dev/go-coap/v3"
-    coapnet "github.com/plgd-dev/go-coap/v3/net"
+    coap     "github.com/plgd-dev/go-coap/v3"
+    coapnet  "github.com/plgd-dev/go-coap/v3/net"
     coapdtls "github.com/plgd-dev/go-coap/v3/dtls"
-    piondtls "github.com/pion/dtls/v3"
+    piondtls "github.com/pion/dtls/v4"
+    "github.com/pion/dtls/v4/pkg/crypto/ciphersuite"
 )
 
 // Server
+serverOpts := coapnet.NewDTLSv4ServerOptions(
+    piondtls.WithPSK(nil, func(identities [][]byte) (*piondtls.PSK, error) {
+        return &piondtls.PSK{Identity: identities[0], Key: []byte{0xAB, 0xC1, 0x23}}, nil
+    }),
+    piondtls.WithCipherSuites(ciphersuite.TLS_PSK_WITH_AES_128_CCM_8),
+)
+log.Fatal(coap.ListenAndServeDTLS("udp", ":5688", serverOpts, r))
+
+// Client
+clientOpts := coapdtls.NewDTLSv4ClientOptions(
+    piondtls.WithPSK(func() ([]piondtls.PSK, error) {
+        return []piondtls.PSK{{Identity: []byte("client"), Key: []byte{0xAB, 0xC1, 0x23}}}, nil
+    }, nil),
+    piondtls.WithCipherSuites(ciphersuite.TLS_PSK_WITH_AES_128_CCM_8),
+)
+co, err := coapdtls.Dial("localhost:5688", clientOpts)
+```
+
+Invalid pion/dtls options are reported by `NewDTLSListener` and `Dial`.
+
+### Server certificate verification
+
+`Dial` verifies the server certificate against the host of the dialled address
+(or `localhost` for an empty host), or against the name set with
+`DTLSv4ClientOptions.WithServerName`. `Dial` applies the server name after the
+pion options, so a `piondtls.WithServerName` among them has no effect. `DTLSv4ClientOptions.WithoutHostnameVerification`
+disables the hostname check and SNI, while the certificate chain is still
+verified against the configured roots. It drops SNI even when a name is set
+with `WithServerName`: for a gateway that selects its certificate or tenant by
+SNI, keep `WithServerName` without `WithoutHostnameVerification` and use
+`piondtls.WithInsecureSkipVerify(true)` with an own
+`piondtls.WithVerifyPeerCertificate` or `piondtls.WithVerifyConnection` check
+instead. Devices whose certificates have no
+subject alternative name, as OCF devices (iotivity-lite) use, are reached
+either with `WithoutHostnameVerification`, or with
+`piondtls.WithInsecureSkipVerify(true)` together with an own
+`piondtls.WithVerifyPeerCertificate` or `piondtls.WithVerifyConnection` check;
+PSK cipher suites, and anonymous ones added with
+`piondtls.WithCustomCipherSuites`, need no certificate at all.
+
+### Connection IDs
+
+`piondtls.WithConnectionID(generator, policy)` enables connection IDs
+(RFC 9146 for DTLS 1.2, as pion/dtls v3 had them, and RFC 9147 for DTLS 1.3).
+The required policy argument decides whether an authenticated record from a
+new address moves the session there: `piondtls.CIDPathMigrationReject`, its
+zero value, keeps the current address, `piondtls.CIDPathMigrationRRC` accepts the
+new address after a return routability check
+([RFC 9853](https://datatracker.ietf.org/doc/html/rfc9853)), and
+`piondtls.CIDPathMigrationUnsafe` accepts it at once, for transports that
+validate paths themselves. A DTLS 1.3 client moves to another local socket with
+`Conn.AddPath`, `Path.Probe` and `Path.Switch`; see the
+[CID example](../../examples/dtls/cid/).
+
+### Differences from pion/dtls v3
+
+* PSK callbacks differ: a client supplies its PSKs with their identities, and
+  the server selects one by the identities the client offers; there is no
+  identity hint.
+* pion/dtls v4 negotiates DTLS 1.3 when both peers support it;
+  `piondtls.WithMinVersion` / `piondtls.WithMaxVersion` pin a version. The
+  OCF PSK and ECDHE cipher suites of DTLS 1.2 remain available. Cipher suites
+  limited with `piondtls.WithCipherSuites` to DTLS 1.2 suites only, such as
+  `TLS_PSK_WITH_AES_128_CCM_8` above, make the peers negotiate DTLS 1.2, also
+  with a pion/dtls v3 peer or an OCF device (iotivity-lite). The default
+  minimum version stays DTLS 1.2, which OCF devices need;
+  `piondtls.WithMinVersion(protocol.Version1_3)` requires DTLS 1.3.
+* A connection rejected by `piondtls.WithOnConnectionAttempt` is skipped by
+  the listener instead of being reported as an accept error.
+* An empty `piondtls.WithServerName("")` among the client's pion options no
+  longer turns the hostname check off, as it does with the deprecated v3
+  `NewDTLSClientOptions`: `Dial` applies the server name after the pion
+  options. Use `WithoutHostnameVerification` to turn the check off.
+
+See the [DTLS examples](../../examples/dtls/), and the options-based
+[server](../../examples/options/server/) and
+[client](../../examples/options/client/).
+
+## pion/dtls v3 (deprecated)
+
+> **Deprecation notice:** the pion/dtls v3 API of go-coap is deprecated and
+> will be removed in a future major version: `*dtls.Config` of pion/dtls v3
+> (itself deprecated there), `net.DTLSServerOptions` /
+> `net.NewDTLSServerOptions`, `dtls.DTLSClientOptions` /
+> `dtls.NewDTLSClientOptions` and `dtls.Client`. Migrate to the pion/dtls v4
+> API above.
+
+The deprecated configurations are still accepted by the same generic
+functions:
+
+```go
+import piondtls "github.com/pion/dtls/v3"
+
 serverOpts := coapnet.NewDTLSServerOptions(
     piondtls.WithPSK(func(hint []byte) ([]byte, error) {
         return []byte{0xAB, 0xC1, 0x23}, nil
     }),
     piondtls.WithCipherSuites(piondtls.TLS_PSK_WITH_AES_128_CCM_8),
 )
-log.Fatal(coap.ListenAndServeDTLS("udp", ":5688", serverOpts, r))
-
-// Client
 clientOpts := coapdtls.NewDTLSClientOptions(
     piondtls.WithPSK(func(hint []byte) ([]byte, error) {
         return []byte{0xAB, 0xC1, 0x23}, nil
     }),
     piondtls.WithCipherSuites(piondtls.TLS_PSK_WITH_AES_128_CCM_8),
 )
-co, err := coapdtls.Dial("localhost:5688", clientOpts)
 ```
 
-See the [options-based server](../../examples/options/server/) and
-[client](../../examples/options/client/) for complete working examples.
+`DTLSClientOptions.WithVerifyPeerCertificate(fn)` and
+`DTLSClientOptions.WithVerifyConnection(fn)` have no method of the same name
+on `DTLSv4ClientOptions`. Pass the callback as a pion option and disable the
+hostname check instead:
+`NewDTLSv4ClientOptions(..., piondtlsv4.WithVerifyPeerCertificate(fn)).WithoutHostnameVerification()`,
+and the same with `piondtlsv4.WithVerifyConnection`. The chain is still
+verified against the configured roots with pion's default extended key usage
+(server authentication); a device certificate without it needs
+`piondtlsv4.WithInsecureSkipVerify(true)` with a callback that verifies the
+chain and the identity.
 
 ## Server handshake limits
 
@@ -241,11 +337,11 @@ none: it moves the peer to the source address of the newest authenticated
 record with a Connection ID, and the connection then sends to that address. An
 on-path attacker that rewrites source addresses can thereby redirect the
 traffic of a connection, or reflect it at a third party. Prefer pion/dtls v4
-(supported once #905 is merged: `net.NewDTLSv4ServerOptions`,
-`dtls.NewDTLSv4ClientOptions`) with
+(`net.NewDTLSv4ServerOptions`, `dtls.NewDTLSv4ClientOptions`) with
 `piondtlsv4.WithConnectionID(generator, piondtlsv4.CIDPathMigrationRRC)`, which
 validates the new path with return routability checks (RFC 9853), or with
-`CIDPathMigrationReject`, pion's default, which keeps the address. Do not enable
+`CIDPathMigrationReject`, the zero value of the policy argument, which keeps
+the address. Do not enable
 Connection IDs with pion/dtls v3 where source addresses can be spoofed or
 rewritten. With pion/dtls v3, Connection IDs are enabled with
 `piondtls.WithConnectionIDGenerator` in the options, or with

@@ -14,7 +14,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/pion/dtls/v3/pkg/crypto/ccm"
+	"github.com/pion/dtls/v4/pkg/crypto/ccm"
 	"golang.org/x/crypto/hkdf"
 )
 

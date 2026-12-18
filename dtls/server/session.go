@@ -9,7 +9,9 @@ import (
 	"time"
 
 	piondtls "github.com/pion/dtls/v3"
+	piondtlsv4 "github.com/pion/dtls/v4"
 	"github.com/plgd-dev/go-coap/v3/internal/connctx"
+	"github.com/plgd-dev/go-coap/v3/internal/handshake"
 	"github.com/plgd-dev/go-coap/v3/internal/onclose"
 	"github.com/plgd-dev/go-coap/v3/internal/queuefull"
 	"github.com/plgd-dev/go-coap/v3/internal/writecontext"
@@ -31,6 +33,9 @@ type Session struct {
 
 	cancel     context.CancelFunc
 	connection *coapNet.Conn
+	// dtlsV4 marks a session over a pion/dtls/v4 connection, whose read
+	// errors are not wrapped in exported types (see isDroppedRecordError).
+	dtlsV4 bool
 
 	done chan struct{}
 
@@ -75,10 +80,17 @@ func newSession(
 	writeTimeout time.Duration,
 ) *Session {
 	ctx, cancel := context.WithCancel(ctx)
+	dtlsV4 := false
+	if connection != nil {
+		_, dtlsV4 = connection.NetConn().(interface {
+			ConnectionState() (piondtlsv4.State, bool)
+		})
+	}
 	s := &Session{
 		ctx:            connctx.New(ctx),
 		cancel:         cancel,
 		connection:     connection,
+		dtlsV4:         dtlsV4,
 		maxMessageSize: maxMessageSize,
 		closeSocket:    closeSocket,
 		mtu:            mtu,
@@ -245,36 +257,65 @@ func oversizedMessageError(datagram []byte, maxMessageSize uint32) *client.Malfo
 	return malformedErr
 }
 
-// recordTooLargeMessage is the message of the temporary error that pion/dtls
-// returns from Read, once the handshake has completed, for a record larger than
-// the read buffer: it has consumed the record and sent nothing to the peer, so
-// the connection stays usable. The error is not exported, so it is matched by
+// recordTooLargeMessage is the message of the error that pion/dtls returns
+// from Read, once the handshake has completed, for a record larger than the
+// read buffer: it has consumed the record and sent nothing to the peer, so the
+// connection stays usable. The error is not exported, so it is matched by
 // message; should a pion/dtls update change it, such a record ends the session,
-// as it did before.
+// as it did before. pion/dtls v3 wraps it in a TemporaryError; pion/dtls/v4
+// returns it as is.
 //
-// Its other record-level temporary errors (application data of epoch 0, an
-// unhandled or invalid content type) come with a fatal alert that pion/dtls
-// sends to the peer, which then closes the connection (RFC 5246 section 7.2.2,
-// RFC 6347), so they end the session.
+// The pion/dtls/v4 match is broader than the pion/dtls v3 one: v4 uses the
+// same unexported sentinel for every short buffer, also when it parses or
+// unprotects a received record (for example the DTLS 1.3 sequence number mask
+// of a truncated record) and reports that from Read. Each such error is
+// reported for one record taken from the receive queue, which pion/dtls
+// dropped, so skipping it reads the next record; once the connection is
+// closed, Read returns io.EOF, so the session cannot loop on it.
+//
+// The other record-level temporary errors of pion/dtls v3 (application data of
+// epoch 0, an unhandled or invalid content type) come with a fatal alert that
+// pion/dtls sends to the peer, which then closes the connection (RFC 5246
+// section 7.2.2, RFC 6347), so they end the session.
 const recordTooLargeMessage = "buffer is too small"
 
 // isDroppedRecordError reports whether a read failed for a DTLS record larger
 // than the read buffer, which pion/dtls dropped. Other temporary errors, such
 // as those of the handshake (run by the first read), end the session; an ICMP
 // error for an earlier datagram, reported as a refused connection, is handled
-// by isRecoverableNetworkError.
-func isDroppedRecordError(err error) bool {
-	var temporaryErr *piondtls.TemporaryError
-	if !errors.As(err, &temporaryErr) || temporaryErr.Err == nil {
+// by isRecoverableNetworkError. dtlsV4 selects the rules of pion/dtls/v4.
+func isDroppedRecordError(err error, dtlsV4 bool) bool {
+	if err == nil {
 		return false
 	}
-	// pion/dtls wraps every handshake error in a HandshakeError, so a message
-	// it might reuse on the handshake path is not taken for a dropped record.
+	// coapNet.Conn wraps the handshake error of a pion/dtls/v4 connection in a
+	// handshake.Error, and pion/dtls v3 wraps every handshake error in a
+	// HandshakeError, so a message it might reuse on the handshake path is not
+	// taken for a dropped record.
+	var hsErr *handshake.Error
+	if errors.As(err, &hsErr) {
+		return false
+	}
 	var handshakeErr *piondtls.HandshakeError
 	if errors.As(err, &handshakeErr) {
 		return false
 	}
 	var opErr *net.OpError
+	if dtlsV4 {
+		// pion/dtls/v4 returns its unexported sentinel error as is.
+		if errors.As(err, &opErr) {
+			return false
+		}
+		cause := err
+		for next := errors.Unwrap(cause); next != nil; next = errors.Unwrap(cause) {
+			cause = next
+		}
+		return cause != nil && cause.Error() == recordTooLargeMessage
+	}
+	var temporaryErr *piondtls.TemporaryError
+	if !errors.As(err, &temporaryErr) || temporaryErr.Err == nil {
+		return false
+	}
 	if errors.As(temporaryErr.Err, &opErr) {
 		return false
 	}
@@ -296,14 +337,19 @@ func isDroppedRecordError(err error) bool {
 // exchange or the session.
 //
 // After the handshake, pion/dtls reports such an error of its socket read to
-// Read and keeps its read loop running (an ICMP port unreachable as a
-// TemporaryError, others as a FatalError). Its own alert writes cannot put a
-// network error there: each fatal alert it sends comes with the error that
-// caused it, which it returns instead of an error of the alert write.
+// Read and keeps its read loop running (pion/dtls v3 reports an ICMP port
+// unreachable as a TemporaryError, others as a FatalError). Its own alert
+// writes cannot put a network error there: each fatal alert it sends comes
+// with the error that caused it, which it returns instead of an error of the
+// alert write.
 //
 // A handshake error is not recoverable: pion/dtls returns it for every later
 // read, and coapNet.Conn closes the connection after a failed handshake.
 func isRecoverableNetworkError(err error) bool {
+	var hsErr *handshake.Error
+	if errors.As(err, &hsErr) {
+		return false
+	}
 	var handshakeErr *piondtls.HandshakeError
 	if errors.As(err, &handshakeErr) {
 		return false
@@ -340,7 +386,7 @@ func (s *Session) Run(cc *client.Conn) (err error) {
 		readBuf := m
 		readLen, err := s.connection.ReadWithContext(s.Context(), readBuf)
 		if err != nil {
-			if s.Context().Err() == nil && isDroppedRecordError(err) {
+			if s.Context().Err() == nil && isDroppedRecordError(err, s.dtlsV4) {
 				s.droppedRecords.Report(s.errors, s.RemoteAddr(), fmt.Errorf("DTLS record larger than the read buffer MTU(%v): %w", s.mtu, err))
 				continue
 			}

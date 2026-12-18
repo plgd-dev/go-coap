@@ -8,6 +8,7 @@ import (
 	"net"
 	"time"
 
+	"github.com/plgd-dev/go-coap/v3/internal/writecontext"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
 	"github.com/plgd-dev/go-coap/v3/net/blockwise/internal/blocks"
@@ -457,7 +458,9 @@ func (b *Engine[C]) sendQ2FirstNotificationPayload(transport Transport, key stri
 	if parent == nil {
 		parent = context.Background()
 	}
-	sendCtx, cancelSend := context.WithCancel(parent)
+	// Retiring the transfer stops the payload, but does not interrupt a write
+	// of it already in progress (see writecontext.WithHeldCancel).
+	sendCtx, cancelSend := writecontext.WithHeldCancel(parent)
 	defer cancelSend()
 	if !b.bindQ2PendingSend(key, transfer, cancelSend) {
 		return context.Canceled

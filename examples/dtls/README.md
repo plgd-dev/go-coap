@@ -1,6 +1,6 @@
 # DTLS Examples
 
-This directory contains examples of how to use go-coap with DTLS.
+This directory contains examples of how to use go-coap with DTLS, based on [pion/dtls/v4](https://github.com/pion/dtls).
 
 ## PKI
 
@@ -36,7 +36,7 @@ go run examples/dtls/psk/client/main.go
 
 ## CID
 
-The `cid` example demonstrates how to use DTLS with Connection ID (CID). The client and server use a connection ID to identify the connection, which allows the connection to be resumed on a different address.
+The `cid` example demonstrates how to use DTLS 1.3 with Connection ID (CID) of pion/dtls/v4. The client and server use a connection ID to identify the connection, which allows the client to move to a different local address without a new handshake. The server accepts the new address only after a return routability check (`piondtls.CIDPathMigrationRRC`, [RFC 9853](https://datatracker.ietf.org/doc/html/rfc9853)); the client validates the new path with `Path.Probe` before it switches to it with `Path.Switch`.
 
 To run the example:
 

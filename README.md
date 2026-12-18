@@ -24,7 +24,7 @@ Go-CoAP provides CoAP servers and clients for UDP, DTLS, TCP and TLS.
 * Object Security for Constrained RESTful Environments (OSCORE) [RFC 8613][oscore]
 * CoAP Echo and Request-Tag options [RFC 9175][coap-echo-request-tag]
 * Experimental Q-Block datagram transfers [RFC 9177][coap-q-block-wise-transfers]
-* CoAP over DTLS [pion/dtls][pion-dtls]
+* CoAP over DTLS [pion/dtls][pion-dtls] v4 (v3 is deprecated), adding DTLS 1.3, with connection IDs and their return routability check, to DTLS 1.2
 * request multiplexer
 * multicast
 
@@ -116,12 +116,12 @@ go run ./examples/qblockwise/client
         // for tcp-tls
         // log.Fatal(coap.ListenAndServeTLS("tcp", ":5688", &tls.Config{...}, r))
 
-        // for udp-dtls (deprecated: *dtls.Config is deprecated in pion/dtls v3, prefer options-based API)
-        // log.Fatal(coap.ListenAndServeDTLS("udp", ":5688", &dtls.Config{...}, r))
-
-        // for udp-dtls (options-based API — pion/dtls v3)
+        // for udp-dtls (pion/dtls/v4)
         // log.Fatal(coap.ListenAndServeDTLS("udp", ":5688",
-        //     net.NewDTLSServerOptions(dtls.WithPSK(...), dtls.WithCertificates(...)), r))
+        //     net.NewDTLSv4ServerOptions(piondtls.WithPSK(...), piondtls.WithCertificates(...)), r))
+
+        // for udp-dtls (deprecated: pion/dtls v3, *dtls.Config or net.NewDTLSServerOptions)
+        // log.Fatal(coap.ListenAndServeDTLS("udp", ":5688", &dtls.Config{...}, r))
     }
 ```
 
@@ -139,12 +139,12 @@ go run ./examples/qblockwise/client
         // for tcp-tls
         // co, err := tcp.Dial("localhost:5688", tcp.WithTLS(&tls.Config{...}))
 
-        // for dtls (deprecated: *dtls.Config is deprecated in pion/dtls v3, prefer options-based API)
-        // co, err := dtls.Dial("localhost:5688", &dtls.Config{...})
-
-        // for dtls (options-based API — pion/dtls v3)
+        // for dtls (pion/dtls/v4)
         // co, err := dtls.Dial("localhost:5688",
-        //     dtlscoap.NewDTLSClientOptions(piondtls.WithPSK(...), piondtls.WithCertificates(...)))
+        //     dtls.NewDTLSv4ClientOptions(piondtls.WithPSK(...), piondtls.WithCertificates(...)))
+
+        // for dtls (deprecated: pion/dtls v3, *dtls.Config or dtls.NewDTLSClientOptions)
+        // co, err := dtls.Dial("localhost:5688", &dtls.Config{...})
 
         if err != nil {
             log.Fatalf("Error dialing: %v", err)

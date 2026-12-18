@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/pion/dtls/v3"
+	piondtlsv4 "github.com/pion/dtls/v4"
 	"github.com/plgd-dev/go-coap/v3/internal/handshake"
 	"github.com/plgd-dev/go-coap/v3/internal/requestnotsent"
 	"github.com/plgd-dev/go-coap/v3/internal/writecontext"
@@ -36,8 +37,11 @@ type Conn struct {
 	onError       func(error)
 	writeGate     chan struct{}
 	dtlsDatagram  bool
-	dtlsClient    bool
-	dtlsServer    bool
+	// dtlsV4 marks a pion/dtls/v4 connection, whose handshake error is
+	// wrapped in handshake.Error.
+	dtlsV4     bool
+	dtlsClient bool
+	dtlsServer bool
 	// tlsStream marks a TLS connection, also when wrapped, detected by the
 	// ConnectionState method of tls.Conn. An interrupted TLS write leaves the
 	// connection unusable.
@@ -73,9 +77,7 @@ func NewConnWithErrors(c net.Conn, onError func(error)) *Conn {
 		writeGate:  make(chan struct{}, 1),
 	}
 	connection.handshakeTimeout.Store(handshake.DefaultTimeout)
-	_, connection.dtlsDatagram = c.(interface {
-		ConnectionState() (dtls.State, bool)
-	})
+	connection.dtlsDatagram, connection.dtlsV4 = pionDTLSConn(c)
 	_, connection.tlsStream = c.(interface {
 		ConnectionState() tls.ConnectionState
 	})
@@ -88,6 +90,23 @@ func NewConnWithErrors(c net.Conn, onError func(error)) *Conn {
 	}
 
 	return &connection
+}
+
+// pionDTLSConn reports whether c is a pion/dtls connection of a supported
+// major version, detected by its ConnectionState method, and whether it is
+// one of pion/dtls/v4.
+func pionDTLSConn(c net.Conn) (isDTLS, isV4 bool) {
+	switch c.(type) {
+	case interface {
+		ConnectionState() (dtls.State, bool)
+	}:
+		return true, false
+	case interface {
+		ConnectionState() (piondtlsv4.State, bool)
+	}:
+		return true, true
+	}
+	return false, false
 }
 
 // NewDTLSClientConn creates a connection that keeps the DTLS client open when
@@ -180,6 +199,9 @@ func (c *Conn) runHandshake(ctx context.Context, done chan struct{}) {
 	}
 	err := c.handshakeContext(handshakeCtx)
 	cancel()
+	if err != nil && c.dtlsV4 {
+		err = &handshake.Error{Err: err}
+	}
 	if err != nil {
 		// A failed TLS handshake may have closed the transport already; that
 		// close error would hide the cause, so that callers dropping close
@@ -275,6 +297,10 @@ func (c *Conn) writeWithContext(ctx context.Context, data []byte, final bool) er
 // writeGated writes data while holding the write gate.
 func (c *Conn) writeGated(ctx context.Context, data []byte) error {
 	if err := writecontext.Error(ctx); err != nil {
+		return &requestnotsent.Error{Err: err}
+	}
+	if err := writecontext.CancelRequested(ctx); err != nil {
+		// The exchange ended while the write waited for its turn.
 		return &requestnotsent.Error{Err: err}
 	}
 	if c.closed.Load() {
