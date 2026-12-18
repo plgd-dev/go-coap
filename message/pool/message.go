@@ -151,6 +151,9 @@ func (r *Message) SetContext(ctx context.Context) {
 // the option values, the token or the payload: the message refers to the
 // caller's bytes, which must not change while the message uses them. Each
 // option value is capped at its length, so appending to it allocates.
+// The sequence number the transport gave the message on receipt is kept, so
+// a message that is replaced in place, such as an OSCORE request or response
+// replaced by its plaintext, keeps its place in the order of receipt.
 func (r *Message) SetMessage(msg message.Message) {
 	// copy options to avoid sharing the same underlying array
 	msg.Options = append([]message.Option(nil), msg.Options...)
@@ -159,7 +162,9 @@ func (r *Message) SetMessage(msg message.Message) {
 	for i, opt := range msg.Options {
 		msg.Options[i].Value = opt.Value[:len(opt.Value):len(opt.Value)]
 	}
+	sequence := r.sequence
 	r.Reset()
+	r.sequence = sequence
 	r.msg = msg
 	if len(msg.Payload) > 0 {
 		r.body = bytes.NewReader(msg.Payload)

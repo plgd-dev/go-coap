@@ -103,8 +103,9 @@ func udpPoolMessageToOSCOREMessage(msg *pool.Message) (message.Message, error) {
 }
 
 // setMessagePreservingControlMessage replaces the message of msg and keeps
-// what the transport recorded on receipt: the control message, and whether
-// the message was matched to a request by message ID.
+// what the transport recorded on receipt. pool.Message.SetMessage keeps the
+// sequence number; this helper restores the control message and whether the
+// message was matched to a request by message ID.
 func setMessagePreservingControlMessage(msg *pool.Message, replacement message.Message) {
 	controlMessage := msg.ControlMessage()
 	matched := msg.MatchedByMessageID()
