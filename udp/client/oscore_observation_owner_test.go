@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -15,6 +16,7 @@ import (
 	netClient "github.com/plgd-dev/go-coap/v3/net/client"
 	"github.com/plgd-dev/go-coap/v3/net/oscore"
 	"github.com/plgd-dev/go-coap/v3/udp/coder"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -297,13 +299,57 @@ func TestOSCOREEndOfObservationExpiresExchangeThatUnsentRequestRestores(t *testi
 	p.cc.oscoreMu.Unlock()
 
 	session := p.cc.session.(*responseRecordingSession)
+	// A deregistration would be sent, with the token, by a goroutine of its
+	// own; it is held here until the test ends, so that the test fails
+	// whenever one is started rather than only when it is still pending.
+	// The cleanup waits for the held writes to return. The hold is bounded,
+	// so a later write on the test's own goroutine fails the test instead of
+	// hanging it.
+	release := make(chan struct{})
+	var heldMu sync.Mutex // orders heldWrites.Add before heldWrites.Wait
+	var heldWrites sync.WaitGroup
+	var heldTooLong atomic.Bool
+	t.Cleanup(func() {
+		heldMu.Lock()
+		close(release)
+		heldMu.Unlock()
+		heldWrites.Wait()
+		assert.False(t, heldTooLong.Load(), "a later write was held until its timeout")
+	})
+	var writes atomic.Int32
 	session.onWrite = func(*pool.Message) error {
+		if writes.Add(1) > 1 {
+			heldMu.Lock()
+			select {
+			case <-release:
+				heldMu.Unlock()
+				return errors.New("not sent")
+			default:
+			}
+			heldWrites.Add(1)
+			heldMu.Unlock()
+			defer heldWrites.Done()
+			select {
+			case <-release:
+			case <-time.After(10 * time.Second):
+				heldTooLong.Store(true)
+			}
+			return errors.New("not sent")
+		}
 		// The release runs while the later registration is pending.
 		p.cc.CancelObservationInstance(p.token, earlier)
-		return errors.New("not sent")
+		// The registration is not sent: an error that does not say so
+		// would leave it possibly sent, and the observation handler would
+		// deregister it with the token in a goroutine of its own, racing
+		// with the checks below.
+		return &netClient.RequestNotSentError{Err: errors.New("not sent")}
 	}
 	_, err := p.cc.Observe(context.Background(), "/owned", func(*pool.Message) {})
 	require.Error(t, err)
+	// A registration that was not sent ends at once: no deregistration with
+	// the token may be pending while the state of the token is checked.
+	require.False(t, p.cc.observationHandler.Observing(),
+		"the registration that was not sent started a deregistration")
 
 	restored, ok := p.exchange(t)
 	require.True(t, ok)
