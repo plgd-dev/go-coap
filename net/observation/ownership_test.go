@@ -880,3 +880,46 @@ func TestConcurrentFailedCancelsStayRepeatable(t *testing.T) {
 		require.Equal(t, before+1, sent.Load(), "the failed deregistration must be repeated")
 	}
 }
+
+type associationAddr struct{}
+
+func (associationAddr) Network() string { return "dtls" }
+func (associationAddr) String() string  { return "association" }
+
+// With SetPeerEndpoint, an observation records the identity it returns, not
+// the RemoteAddr of the connection, and accepts a notification only from that
+// identity: a DTLS connection keeps its observations when its peer address
+// changes.
+func TestHandleNotificationFromUsesPeerEndpoint(t *testing.T) {
+	peer := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 1), Port: 5683}
+	cc := &endpointOwnershipClient{ownershipClient: new(ownershipClient), remoteAddr: peer}
+	handler := NewHandler[*endpointOwnershipClient](cc, nil, nil)
+	require.Equal(t, peer, handler.registrationPeer(), "without SetPeerEndpoint the identity is RemoteAddr")
+	handler.SetPeerEndpoint(func() net.Addr { return associationAddr{} })
+	require.Equal(t, associationAddr{}, handler.registrationPeer())
+
+	token := message.Token("association")
+	callbacks := 0
+	observation := newObservation(message.Message{Code: codes.GET, Token: token}, handler,
+		func(response *pool.Message) {
+			callbacks++
+			cc.ReleaseMessage(response)
+		}, make(chan respObservationMessage, 1))
+	observation.peerEndpoint = handler.registrationPeer().String()
+	_, loaded := handler.observations.LoadOrStore(string(token), observation)
+	require.False(t, loaded)
+
+	notification := func() *pool.Message {
+		response := pool.NewMessage(context.Background())
+		response.SetCode(codes.Content)
+		response.SetType(message.NonConfirmable)
+		response.SetToken(token)
+		response.SetObserve(2)
+		return response
+	}
+	// The address of the connection is not the identity of its observations.
+	require.False(t, handler.HandleNotificationFrom(notification(), peer))
+	require.Zero(t, callbacks)
+	require.True(t, handler.HandleNotificationFrom(notification(), associationAddr{}))
+	require.Equal(t, 1, callbacks)
+}

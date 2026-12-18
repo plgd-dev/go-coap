@@ -50,6 +50,9 @@ type Handler[C Client] struct {
 	next         HandlerFunc[C]
 	do           DoFunc
 	debug        func(format string, args ...any)
+	// peerEndpoint, when set, returns the peer identity an observation
+	// records; see SetPeerEndpoint.
+	peerEndpoint func() net.Addr
 	// beforeCanceledLookup, when set by a test, runs in Canceled between
 	// its first check of the active flag and its lookup.
 	beforeCanceledLookup func()
@@ -393,10 +396,8 @@ func (h *Handler[C]) newObservation(req *pool.Message, sent, registration messag
 	respObservationChan := make(chan respObservationMessage, 1)
 	o := newObservation(sent, h, observeFunc, respObservationChan)
 	o.registration = registration
-	if peerClient, ok := any(h.cc).(interface{ RemoteAddr() net.Addr }); ok {
-		if remoteAddr := peerClient.RemoteAddr(); remoteAddr != nil {
-			o.peerEndpoint = remoteAddr.String()
-		}
+	if remoteAddr := h.registrationPeer(); remoteAddr != nil {
+		o.peerEndpoint = remoteAddr.String()
 	}
 	defer func(err *error) {
 		if *err != nil {
@@ -563,6 +564,25 @@ func (h *Handler[C]) removeObservation(key string, expected *Observation[C]) boo
 	return removed
 }
 
+// SetPeerEndpoint sets the function that returns the peer identity an
+// observation records when it is registered; HandleNotificationFrom accepts a
+// notification only from that identity. Without it, the identity is the
+// RemoteAddr of the connection. It must be called before the handler is used.
+func (h *Handler[C]) SetPeerEndpoint(peerEndpoint func() net.Addr) {
+	h.peerEndpoint = peerEndpoint
+}
+
+// registrationPeer returns the peer identity a new observation records, or nil.
+func (h *Handler[C]) registrationPeer() net.Addr {
+	if h.peerEndpoint != nil {
+		return h.peerEndpoint()
+	}
+	if peerClient, ok := any(h.cc).(interface{ RemoteAddr() net.Addr }); ok {
+		return peerClient.RemoteAddr()
+	}
+	return nil
+}
+
 func NewHandler[C Client](cc C, next HandlerFunc[C], do DoFunc) *Handler[C] {
 	return &Handler[C]{
 		cc:           cc,
@@ -600,8 +620,9 @@ type Observation[C Client] struct {
 	// registration is the registration request as the caller made it: Cancel
 	// repeats it to deregister.
 	registration message.Message
-	// peerEndpoint is the remote address captured when the Observe request was
-	// sent. Notifications from a different source are not accepted on endpoint-
+	// peerEndpoint is the peer identity captured when the Observe request was
+	// sent: the remote address, or the identity set with SetPeerEndpoint.
+	// Notifications from a different peer are not accepted on endpoint-
 	// validated dispatch paths, even when their token matches.
 	peerEndpoint        string
 	observeFunc         func(req *pool.Message)

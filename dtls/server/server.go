@@ -292,6 +292,9 @@ func (s *Server) createConn(connection *coapNet.Conn, inactivityMonitor udpClien
 		udpClient.WithBlockWise(createBlockWise),
 		udpClient.WithInactivityMonitor(inactivityMonitor),
 		udpClient.WithRequestMonitor(requestMonitor),
+		// One connection is one DTLS association, which keeps its exchanges
+		// when the DTLS layer moves the peer to a new address.
+		udpClient.WithAssociationPeerIdentity(),
 	)
 
 	return cc
