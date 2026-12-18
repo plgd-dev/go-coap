@@ -1,6 +1,7 @@
 package dtls
 
 import (
+	"crypto/x509"
 	"fmt"
 	"testing"
 
@@ -42,4 +43,32 @@ func TestNewDTLSClientOptionsCopiesOptions(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestDTLSClientOptionsNilVerifyCallback(t *testing.T) {
+	peer := func([][]byte, [][]*x509.Certificate) error { return nil }
+	conn := func(*piondtls.State) error { return nil }
+
+	o := NewDTLSClientOptions().WithVerifyPeerCertificate(peer)
+	require.True(t, o.hasVerifyCallback())
+	require.NoError(t, o.err)
+
+	// A nil callback clears its own kind and records an error that Dial
+	// returns, so failing closed does not depend on pion.
+	o = o.WithVerifyPeerCertificate(nil)
+	require.False(t, o.hasVerifyCallback())
+	require.ErrorIs(t, o.err, errNilVerifyPeerCertificate)
+	require.ErrorIs(t, clientConfigError(o), errNilVerifyPeerCertificate)
+	_, err := newClientConn(nil, o, "localhost")
+	require.ErrorIs(t, err, errNilVerifyPeerCertificate)
+
+	// The other kind keeps the delegation, but the error stays.
+	o = NewDTLSClientOptions().WithVerifyConnection(conn).WithVerifyPeerCertificate(nil)
+	require.True(t, o.hasVerifyCallback())
+	require.ErrorIs(t, o.err, errNilVerifyPeerCertificate)
+
+	// A later non-nil callback does not clear the error.
+	o = NewDTLSClientOptions().WithVerifyConnection(nil).WithVerifyConnection(conn)
+	require.True(t, o.hasVerifyCallback())
+	require.ErrorIs(t, o.err, errNilVerifyConnection)
 }
