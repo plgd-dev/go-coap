@@ -3647,20 +3647,30 @@ func wantsToBeReceived(r *pool.Message) bool {
 // GET, is treated as missing, so the request is handled as a new one. method
 // is codes.Empty for responses.
 func (b *BlockWise[C]) getSendingMessageCode(exchangeKey blockwiseKey, identity blockProtectionIdentity, method codes.Code) (codes.Code, bool) {
+	_, code, ok := b.findSendingTransfer(exchangeKey, identity, method)
+	return code, ok
+}
+
+// findSendingTransfer is getSendingMessageCode, and also returns the transfer
+// whose code it reports. A continuation reads that transfer, so one stored
+// under the same key after it was found is not read in its place, except a
+// newer notification of the same FETCH observation (see
+// selectedTransfer.replacedBy).
+func (b *BlockWise[C]) findSendingTransfer(exchangeKey blockwiseKey, identity blockProtectionIdentity, method codes.Code) (*sendingMessage, codes.Code, bool) {
 	v := b.sendingMessagesCache.Load(exchangeKey)
 	if v == nil {
-		return codes.Empty, false
+		return nil, codes.Empty, false
 	}
 	sending := v.Data()
 	if sending.answersAnotherRequest(method) {
-		return codes.Empty, false
+		return nil, codes.Empty, false
 	}
 	sending.mutex.Lock()
 	defer sending.mutex.Unlock()
 	if sending.Message == nil || sending.identity != identity {
-		return codes.Empty, false
+		return nil, codes.Empty, false
 	}
-	return sending.Code(), true
+	return sending, sending.Code(), true
 }
 
 // receivedMessageSnapshot preserves metadata needed after next may transfer ownership.
@@ -3687,6 +3697,10 @@ type incomingMessageContext[C Client] struct {
 	// ownSendingExchangeKey is the key of the request's own transfer, which
 	// differs from sendingExchangeKey when a lookup selected another one.
 	ownSendingExchangeKey blockwiseKey
+	// found is the transfer that was matched under sendingExchangeKey, when
+	// one was: a continuation reads it and not another one stored under the
+	// same key since.
+	found *sendingMessage
 	// requestKeys computes the keys of the request; handleReceivedMessage
 	// fills it when it is not valid.
 	requestKeys      requestKeys
@@ -3702,7 +3716,9 @@ type incomingExchangeKeys struct {
 	lookup *block2Lookup
 	// ownSendingExchange is the key of the request's own transfer.
 	ownSendingExchange blockwiseKey
-	request            requestKeys
+	// found is the transfer matched under sendingExchange, if one was.
+	found   *sendingMessage
+	request requestKeys
 }
 
 func newIncomingMessageContext[C Client](
@@ -3721,6 +3737,7 @@ func newIncomingMessageContext[C Client](
 		sendingExchangeKey:    keys.sendingExchange,
 		lookup:                keys.lookup,
 		ownSendingExchangeKey: keys.ownSendingExchange,
+		found:                 keys.found,
 		requestKeys:           keys.request,
 		identity:              identity,
 		next:                  next,
@@ -3836,9 +3853,9 @@ func (b *BlockWise[C]) HandleWithResultAndUnpairedResponse(
 	if isRequestCode(r.Code()) {
 		continuedMethod = r.Code()
 	}
-	sendingMessageCode, sendingMessageExist := b.getSendingMessageCode(sendingExchangeKey, identity, continuedMethod)
+	sendingTransfer, sendingMessageCode, sendingMessageExist := b.findSendingTransfer(sendingExchangeKey, identity, continuedMethod)
 	if initialSkipsStored {
-		sendingMessageExist = false
+		sendingTransfer, sendingMessageExist = nil, false
 	}
 	continuesUpload := b.continuesUpload(received, sendingExchangeKey, identity)
 	if !sendingMessageExist || (wantsToBeReceived(r) && !continuesUpload) {
@@ -3851,7 +3868,7 @@ func (b *BlockWise[C]) HandleWithResultAndUnpairedResponse(
 	more, element, continued, matched := b.continueSendingMessageOrRegenerate(
 		w, r, received, newIncomingMessageContext(
 			maxSZX, maxMessageSize, remoteAddr,
-			incomingExchangeKeys{exchange: exchangeKey, sendingExchange: sendingExchangeKey, lookup: lookup, ownSendingExchange: ownSendingExchangeKey, request: keys},
+			incomingExchangeKeys{exchange: exchangeKey, sendingExchange: sendingExchangeKey, lookup: lookup, ownSendingExchange: ownSendingExchangeKey, found: sendingTransfer, request: keys},
 			identity, next, unpairedResponse,
 		), sendingMessageCode, continuedMethod,
 	)
@@ -4035,7 +4052,7 @@ func (b *BlockWise[C]) continueSendingMessageOrRegenerate(
 	sendingMessageCode, continuedMethod codes.Code,
 ) (bool, *cache.Element[*sendingMessage], bool, bool) {
 	more, element, err := b.continueSelectedSendingMessage(w, r, ctx.maxSZX, ctx.maxMessageSize,
-		sendingMessageCode, selectedTransfer{exchangeKey: ctx.sendingExchangeKey, identity: ctx.identity, lookup: ctx.lookup, method: continuedMethod})
+		sendingMessageCode, selectedTransfer{exchangeKey: ctx.sendingExchangeKey, identity: ctx.identity, lookup: ctx.lookup, method: continuedMethod, found: ctx.found})
 	if err == nil {
 		return more, element, true, false
 	}
@@ -4495,6 +4512,26 @@ type selectedTransfer struct {
 	// method is the method of a request, which continues only a transfer
 	// answering that method; codes.Empty for responses.
 	method codes.Code
+	// found is the transfer that handleReceivedMessage matched, when it
+	// matched one: the continuation reads that transfer and not another one
+	// stored under the same key since.
+	found *sendingMessage
+}
+
+// replacedBy reports whether sending, now stored under the key, replaced the
+// transfer that handleReceivedMessage matched. The matched transfer may have
+// completed and another request of the same peer stored its own response under
+// the key since: that response answers another request, so the continuation
+// must not read it. A newer notification of the same FETCH observation is the
+// exception: storeFetchNotification stores it in place of the older one, so
+// that the client never gets blocks of an older representation.
+//
+// It compares only fields that are set before a transfer is stored and do not
+// change afterwards, so it needs neither transfer's mutex, and found may have
+// completed since. A transfer is a new allocation each time it is stored, so
+// one stored later never has the address of found.
+func (s selectedTransfer) replacedBy(sending *sendingMessage) bool {
+	return s.found != nil && sending != s.found && !sameFetchObservation(sending, s.found)
 }
 
 // missing reports that the transfer is gone. One that a lookup selected was
@@ -4518,9 +4555,10 @@ var errBlockOutOfRange = errors.New("the block is not in the message")
 // replaced before the continuation read it.
 var errBlock2TransferReplaced = errors.New("the selected Block2 transfer was replaced")
 
-// continueSelectedSendingMessage continues the transfer under exchangeKey. When
-// a lookup selected it, the transfer must still be one the lookup selects: a
-// request run concurrently may have stored another under the same key.
+// continueSelectedSendingMessage continues the transfer under exchangeKey. It
+// must still be the transfer that was found there: a request run concurrently
+// may have stored another under the same key, and when a lookup selected the
+// transfer, that one must still be one the lookup selects.
 func (b *BlockWise[C]) continueSelectedSendingMessage(w *responsewriter.ResponseWriter[C], r *pool.Message, maxSZX SZX, maxMessageSize uint32, sendingMessageCode codes.Code, selected selectedTransfer) (bool, *cache.Element[*sendingMessage], error) {
 	blockType := message.Block2
 	if isBodyMethod(sendingMessageCode) {
@@ -4536,6 +4574,19 @@ func (b *BlockWise[C]) continueSelectedSendingMessage(w *responsewriter.Response
 		return false, nil, selected.missing(r)
 	}
 	sending := value.Data()
+	if selected.replacedBy(sending) {
+		if selected.lookup != nil {
+			// As when the lookup no longer selects the transfer: the request
+			// is handled as a new one, under its own key.
+			return false, nil, fmt.Errorf("handleSendingMessage: cannot continue sending message for token(%v): %w", r.Token(), errBlock2TransferReplaced)
+		}
+		// The matched transfer is gone: answered as one that is missing,
+		// with 4.08, and not handled again. The regenerated representation
+		// could not be stored under the key that the other transfer holds,
+		// and a continuation of a request with a body need not repeat the
+		// body, so the handler could repeat the request without it.
+		return false, nil, fmt.Errorf("handleSendingMessage: cannot continue replaced sending message for token(%v): %w", r.Token(), errBlock2TransferMissing)
+	}
 	// Do not hold the cache lock while waiting for or reading a body.
 	sending.mutex.Lock()
 	defer sending.mutex.Unlock()
