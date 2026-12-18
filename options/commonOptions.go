@@ -345,7 +345,9 @@ func (o ContextOpt) UDPClientApply(cfg *udpClient.Config) {
 	cfg.Ctx = o.ctx
 }
 
-// WithContext sets parent context of server.
+// WithContext sets parent context of server. Cancelling it while the server
+// serves stops the server as its Stop does: Serve closes the listener and the
+// connections and returns.
 func WithContext(ctx context.Context) ContextOpt {
 	return ContextOpt{ctx: ctx}
 }

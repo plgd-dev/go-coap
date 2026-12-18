@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/plgd-dev/go-coap/v3/internal/acceptloop"
+	"github.com/plgd-dev/go-coap/v3/internal/stoponcancel"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
 	coapNet "github.com/plgd-dev/go-coap/v3/net"
@@ -160,10 +161,13 @@ func (s *Server) serveConnection(connections *connections.Connections, rw net.Co
 	}
 }
 
-// Serve accepts connections from l and serves them until Stop is called or
-// accepting fails. A server serves once: a later Serve returns
-// ErrServerClosed. However Serve ends, it stops the server, which closes l, and
-// it returns once the connections it accepted have finished.
+// Serve accepts connections from l and serves them until Stop is called, the
+// server context (options.WithContext) is cancelled, or accepting fails. A
+// server serves once: a later Serve returns ErrServerClosed. Cancelling the
+// server context stops the server as Stop does: it closes l, also while Serve
+// waits in Accept, and closes the connections. However Serve ends, it stops the
+// server, which closes l, and it returns once the connections it accepted have
+// finished.
 func (s *Server) Serve(l Listener) error {
 	if s.cfg.BlockwiseSZX > blockwise.SZXBERT {
 		return errors.New("invalid blockwiseSZX")
@@ -176,6 +180,11 @@ func (s *Server) Serve(l Listener) error {
 	defer func() {
 		s.Stop()
 	}()
+	// A cancelled server context stops the server as Stop does: Accept does
+	// not watch the context while it waits, so the listener must be closed to
+	// wake it. Serve waits for that Stop, so it reports nothing once Serve has
+	// returned.
+	defer stoponcancel.Start(s.ctx, s.Stop)()
 	var wg sync.WaitGroup
 	defer wg.Wait()
 

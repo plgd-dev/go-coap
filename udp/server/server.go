@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/plgd-dev/go-coap/v3/internal/queuefull"
+	"github.com/plgd-dev/go-coap/v3/internal/stoponcancel"
 	"github.com/plgd-dev/go-coap/v3/internal/writecontext"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
@@ -107,7 +108,10 @@ type Server struct {
 	// initWaitWarning is how long NewConn waits for the OnNewConn of a
 	// connection that another goroutine is initializing before it reports
 	// the wait (see waitForInit); tests replace it.
-	initWaitWarning        time.Duration
+	initWaitWarning time.Duration
+	// beforeRead, if set, is called by the read loop right before it reads
+	// the listener; tests set it to see the read loop wait in the read.
+	beforeRead             func()
 	messageIDs             *endpointMessageIDs
 	nextMIDOverflowWarning time.Time
 	// nextClosingLimitWarning rate-limits ErrClosingConnectionsLimit reports.
@@ -453,6 +457,9 @@ type incomingDatagram struct {
 func (s *Server) readIncomingDatagram(l *coapNet.UDPConn, buf []byte) (incomingDatagram, error) {
 	var raddr *net.UDPAddr
 	var cm *coapNet.ControlMessage
+	if s.beforeRead != nil {
+		s.beforeRead()
+	}
 	n, err := l.ReadWithOptions(buf, coapNet.WithContext(s.ctx), coapNet.WithGetControlMessage(&cm), coapNet.WithGetRemoteAddr(&raddr))
 	if err != nil {
 		return incomingDatagram{}, err
@@ -551,11 +558,14 @@ func (s *Server) handleProcessError(l *coapNet.UDPConn, cc *client.Conn, cm *coa
 	s.cfg.Errors(fmt.Errorf("%v: cannot process packet: %w", cc.RemoteAddr(), err))
 }
 
-// Serve reads datagrams from l and serves its peers until Stop is called or a
-// read fails. A server serves once: a later Serve returns ErrServerClosed.
-// However Serve ends, it stops the server, which closes l, and it returns only
-// once the OnClose callbacks that the server runs have finished (see Stop). The
-// TCP and DTLS servers likewise close their listener when Serve returns.
+// Serve reads datagrams from l and serves its peers until Stop is called, the
+// server context (options.WithContext) is cancelled, or a read fails. A server
+// serves once: a later Serve returns ErrServerClosed. Cancelling the server
+// context stops the server as Stop does: it closes l, also while Serve waits
+// for a datagram, and closes the connections. However Serve ends, it stops the
+// server, which closes l, and it returns only once the OnClose callbacks that
+// the server runs have finished (see Stop). The TCP and DTLS servers likewise
+// close their listener when Serve returns.
 func (s *Server) Serve(l *coapNet.UDPConn) error {
 	if err := s.validateConfig(); err != nil {
 		return err
@@ -583,6 +593,11 @@ func (s *Server) Serve(l *coapNet.UDPConn) error {
 		defer s.listenMutex.Unlock()
 		s.listen = nil
 	}()
+	// A cancelled server context stops the server as Stop does: a read does
+	// not watch the context while it waits, so the listener must be closed to
+	// wake it. Serve waits for that Stop, so it reports nothing once Serve has
+	// returned.
+	defer stoponcancel.Start(s.ctx, s.Stop)()
 
 	// One extra byte so that an oversized datagram is not silently truncated to
 	// MaxMessageSize and is rejected before selecting a peer connection.
