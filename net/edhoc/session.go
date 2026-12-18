@@ -161,7 +161,10 @@ func (s *Session) ConnIDs() (cI, cR []byte) {
 	return bytes.Clone(s.cI), bytes.Clone(s.cR)
 }
 
-// PeerCredential returns the credential the peer authenticated with.
+// PeerCredential returns a copy of the credential the peer authenticated
+// with. Its PublicKey is shared with the session and must not be changed.
 func (s *Session) PeerCredential() Credential {
-	return s.peer
+	c := s.peer
+	c.Raw = bytes.Clone(c.Raw)
+	return c
 }

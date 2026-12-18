@@ -35,7 +35,8 @@ type Initiator struct {
 // NewInitiator returns an Initiator for a new session. connID is C_I, this
 // side's connection identifier. It is also this side's OSCORE Recipient ID, so
 // it must differ from that of any other active session using the same OSCORE
-// endpoint.
+// endpoint, and Session.OSCORE fails if it is longer than the suite's AEAD
+// nonce length minus 6 bytes (RFC 8613, Section 3.3).
 //
 // The Initiator offers its most preferred suite from cfg.Suites. To start
 // again after the Responder rejected that choice, pass the suites from the

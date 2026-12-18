@@ -34,10 +34,19 @@ func (i *Initiator) WriteMessage1(ead ...EAD) ([]byte, error) {
 // what it carries. If Config.GetConfig is set, it is called with ctx. If the
 // Initiator selected a cipher suite this side will not use, the error is an
 // *Error with code ErrCodeWrongSelectedSuite; send ErrorMessage(err) back so
-// the Initiator can try again.
+// the Initiator can try again. If the peer sent an error message instead, the
+// error is a *PeerError.
 func (r *Responder) ReadMessage1(ctx context.Context, msg []byte) (*Message1Info, error) {
 	if r.state != responderStart {
 		return nil, ErrWrongState
+	}
+	if isErrorMessage(msg) {
+		// An error message is never answered with one (RFC 9528, Section 6),
+		// and a message_1 never parses as an error message.
+		var pe *PeerError
+		if err := parseErrorMessage(msg); errors.As(err, &pe) {
+			return nil, r.fail(pe)
+		}
 	}
 	m, err := r.readMessage1(ctx, msg)
 	if err != nil {
@@ -71,7 +80,13 @@ func (h *handshake) selectSuite(suitesI []Suite) (Suite, error) {
 
 // useGetConfig asks get for the Config that answers m and switches to it.
 func (h *handshake) useGetConfig(ctx context.Context, get func(context.Context, *Message1Info) (*Config, error), m *Message1Info, method int64) error {
-	cfg, err := get(ctx, m)
+	// get receives a copy, so that it cannot change what is checked here or
+	// what ReadMessage1 returns.
+	arg := *m
+	arg.Suites = slices.Clone(m.Suites)
+	arg.EAD = slices.Clone(m.EAD)
+	arg.PeerConnID = bytes.Clone(m.PeerConnID)
+	cfg, err := get(ctx, &arg)
 	var appErr *Error
 	if errors.As(err, &appErr) {
 		return appErr

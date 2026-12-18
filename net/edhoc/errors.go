@@ -1,6 +1,7 @@
 package edhoc
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"math"
@@ -165,6 +166,12 @@ func parseErrorMessage(msg []byte) error {
 		pe.Info, err = d.Text()
 	case ErrCodeWrongSelectedSuite:
 		pe.Suites, err = readSuites(d)
+	case ErrCodeUnknownCredential:
+		// ERR_INFO is true (RFC 9528, Section 6.4).
+		var info []byte
+		if info, err = d.Raw(); err == nil && !bytes.Equal(info, []byte{0xf5}) {
+			err = errors.New("ERR_INFO is not true")
+		}
 	default:
 		_, err = d.Raw()
 	}

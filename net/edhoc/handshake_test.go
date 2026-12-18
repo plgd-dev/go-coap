@@ -1135,3 +1135,46 @@ func TestErrorMessageWithoutCode(t *testing.T) {
 		t.Fatalf("ErrorMessage gave %x, parsed as %v", msg, err)
 	}
 }
+
+func TestParseErrorMessageUnknownCredentialInfo(t *testing.T) {
+	var pe *PeerError
+	if err := parseErrorMessage([]byte{0x03, 0xf5}); !errors.As(err, &pe) || pe.Code != ErrCodeUnknownCredential {
+		t.Errorf("code 3 with ERR_INFO true: %v", err)
+	}
+	for _, msg := range [][]byte{{0x03, 0xf4}, {0x03, 0x01}, {0x03}} {
+		if err := parseErrorMessage(msg); errors.As(err, &pe) {
+			t.Errorf("parseErrorMessage(%x) accepted ERR_INFO that is not true", msg)
+		}
+	}
+}
+
+func TestReadEADRejectsMinIntLabel(t *testing.T) {
+	// -1 - 0x7fffffffffffffff is math.MinInt64, which acceptEAD cannot negate.
+	d := cbor.NewDecoder([]byte{0x3b, 0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff})
+	if _, _, err := readEAD(d); err == nil {
+		t.Error("readEAD accepted the label math.MinInt64")
+	}
+}
+
+func TestReadMessage1DoesNotAnswerAnErrorMessage(t *testing.T) {
+	ts := newTrace2(t)
+	for _, msg := range [][]byte{
+		{0x01, 0x61, 0x78}, // ERR_CODE 1, "x"
+		{0x02, 0x06},       // ERR_CODE 2, SUITES_R 6
+	} {
+		r, err := NewResponder(ts.cfgR)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = r.ReadMessage1(t.Context(), msg)
+		if err == nil {
+			t.Fatalf("ReadMessage1(%x) succeeded", msg)
+		}
+		if pe := (*PeerError)(nil); !errors.As(err, &pe) {
+			t.Errorf("ReadMessage1(%x) = %v, want a *PeerError", msg, err)
+		}
+		if reply := ErrorMessage(err); reply != nil {
+			t.Errorf("ReadMessage1(%x) answers an error message with %x", msg, reply)
+		}
+	}
+}

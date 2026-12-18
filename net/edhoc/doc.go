@@ -12,7 +12,10 @@
 // The package only turns messages into bytes and back; carrying them is up
 // to the application. Each Read method returns the EAD items of the message.
 // When a Read method fails, send the peer the bytes from ErrorMessage, if
-// any, and drop the session.
+// any, and drop the session. EAD items the application cannot process are
+// best rejected from Config.PeerCredential, which sees them in PeerInfo.EAD
+// before the handshake completes; an application that rejects EAD_3 after
+// ReadMessage3 must also call Session.Close.
 //
 // After message_3, both sides have a Session, from which application keys are
 // derived with Session.Exporter, or the parameters of an OSCORE context with
