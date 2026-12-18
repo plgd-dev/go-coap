@@ -3,6 +3,8 @@ package server
 import (
 	"context"
 	"net"
+	"runtime"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -32,10 +34,11 @@ func signalReads(s *Server) <-chan struct{} {
 }
 
 // waitRead waits until the read loop of the server reads the listener once
-// more. Then it gives the read time to pass its context check and wait in the
-// socket: a cancellation before that check would end the read without closing
-// the listener, which could only let the test pass without the fix, never make
-// it fail with the fix.
+// more and that read waits in the socket for a datagram. A goroutine waiting
+// in the socket has passed the context check that precedes the read, so from
+// then on only closing the listener ends the read: a cancellation before that
+// check would end the read without closing the listener and could let the
+// test pass without the fix.
 func waitRead(t *testing.T, reads <-chan struct{}) {
 	t.Helper()
 	select {
@@ -43,7 +46,35 @@ func waitRead(t *testing.T, reads <-chan struct{}) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("Serve did not read the listener")
 	}
-	time.Sleep(20 * time.Millisecond)
+	require.Eventually(t, readWaitsInSocket, 5*time.Second, time.Millisecond,
+		"the read loop did not wait in the socket read")
+}
+
+var (
+	stacksMu sync.Mutex
+	// stacks is reused by readWaitsInSocket, which polls every millisecond.
+	stacks = make([]byte, 64<<10)
+)
+
+// readWaitsInSocket reports whether the read loop of a server waits in a UDP
+// socket read. A client connection's reads do not count. Each test in the
+// package stops its own server, so the test's server is the only one.
+func readWaitsInSocket() bool {
+	stacksMu.Lock()
+	defer stacksMu.Unlock()
+	n := runtime.Stack(stacks, true)
+	for n == len(stacks) {
+		// The stacks were cut short: grow the buffer and take them again.
+		stacks = make([]byte, 2*len(stacks))
+		n = runtime.Stack(stacks, true)
+	}
+	for _, g := range strings.Split(string(stacks[:n]), "\n\n") {
+		header, _, _ := strings.Cut(g, "\n")
+		if strings.Contains(header, "[IO wait") && strings.Contains(g, "(*Server).readIncomingDatagram") {
+			return true
+		}
+	}
+	return false
 }
 
 func waitServeAfterCancel(t *testing.T, served <-chan error) {
