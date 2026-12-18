@@ -653,7 +653,8 @@ func TestDTLSClientHandshakeTransportTimeoutClosesConnection(t *testing.T) {
 	defer conn.Close()
 
 	require.ErrorIs(t, conn.WriteWithContext(context.Background(), []byte("frame")), os.ErrDeadlineExceeded)
-	require.ErrorIs(t, conn.WriteWithContext(context.Background(), []byte("next")), ErrConnectionIsClosed)
+	// A later write finds the connection closed and gets the handshake error.
+	require.ErrorIs(t, conn.WriteWithContext(context.Background(), []byte("next")), os.ErrDeadlineExceeded)
 }
 
 // lockedHandshakeDTLSConn models pion/dtls: HandshakeContext serializes callers
@@ -1158,4 +1159,94 @@ func TestConnWriteFinalShutsDownWriting(t *testing.T) {
 		err := c.WriteWithContext(context.Background(), []byte("later"))
 		require.ErrorIs(t, err, ErrWriteShutdown)
 	})
+}
+
+// closingHandshakeConn fails its handshake with err and holds Close until
+// release is closed, so the connection is closed before its handshake ends.
+type closingHandshakeConn struct {
+	net.Conn
+	err     error
+	closing chan struct{}
+	release chan struct{}
+}
+
+func (c *closingHandshakeConn) HandshakeContext(context.Context) error {
+	return c.err
+}
+
+func (c *closingHandshakeConn) Close() error {
+	close(c.closing)
+	<-c.release
+	return c.Conn.Close()
+}
+
+// TestFailedHandshakeReportedToLaterCallers checks that a caller that finds the
+// connection closed by its failed handshake gets the handshake error, not
+// ErrConnectionIsClosed, also while the handshake is still closing the
+// connection.
+func TestFailedHandshakeReportedToLaterCallers(t *testing.T) {
+	raw, peer := net.Pipe()
+	defer peer.Close()
+	errHandshake := errors.New("certificate is not valid")
+	underlying := &closingHandshakeConn{Conn: raw, err: errHandshake, closing: make(chan struct{}), release: make(chan struct{})}
+	release := sync.OnceFunc(func() { close(underlying.release) })
+	// A failed assertion must not leave the handshake blocked in Close.
+	t.Cleanup(release)
+	conn := NewDTLSClientConn(underlying, nil)
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	readDone := make(chan error, 1)
+	go func() {
+		_, err := conn.ReadWithContext(ctx, make([]byte, 16))
+		readDone <- err
+	}()
+	select {
+	case <-underlying.closing:
+	case <-time.After(time.Second):
+		t.Fatal("the failed handshake did not close the connection")
+	}
+
+	err := conn.WriteWithContext(ctx, []byte{1})
+	require.ErrorIs(t, err, errHandshake)
+	var notSent *requestnotsent.Error
+	require.ErrorAs(t, err, &notSent)
+	_, err = conn.ReadWithContext(ctx, make([]byte, 16))
+	require.ErrorIs(t, err, errHandshake)
+	// A read loop must not take it for an error it can read past.
+	var hsErr *handshake.Error
+	require.ErrorAs(t, err, &hsErr)
+
+	release()
+	require.ErrorIs(t, <-readDone, errHandshake)
+	err = conn.WriteWithContext(ctx, []byte{1})
+	require.ErrorIs(t, err, errHandshake)
+}
+
+// TestClosedDuringHandshakeReportsClosedConnection checks that a connection
+// closed by its owner during the handshake still reports
+// ErrConnectionIsClosed, not the handshake error that the close caused.
+func TestClosedDuringHandshakeReportsClosedConnection(t *testing.T) {
+	raw, peer := net.Pipe()
+	defer peer.Close()
+	underlying := newPendingHandshakeDTLSConn(raw, nil)
+	conn := NewDTLSClientConn(underlying, nil)
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	handshakeDone := make(chan error, 1)
+	go func() {
+		handshakeDone <- conn.handshake(ctx)
+	}()
+	select {
+	case <-underlying.started:
+	case <-time.After(time.Second):
+		t.Fatal("handshake did not start")
+	}
+	require.NoError(t, conn.Close())
+	require.ErrorIs(t, <-handshakeDone, net.ErrClosed)
+
+	require.ErrorIs(t, conn.WriteWithContext(ctx, []byte{1}), ErrConnectionIsClosed)
+	_, err := conn.ReadWithContext(ctx, make([]byte, 16))
+	require.ErrorIs(t, err, ErrConnectionIsClosed)
 }

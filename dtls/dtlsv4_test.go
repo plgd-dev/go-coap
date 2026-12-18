@@ -683,16 +683,9 @@ func TestClientV4FailedHandshake(t *testing.T) {
 	case <-time.After(Timeout):
 		t.Fatal("client connection did not end")
 	}
-	// Either Ping or the reader runs the handshake. If Ping runs it, Ping
-	// returns the handshake error; a reader that waited for that handshake
-	// reports it too, but a reader that starts after it finds the connection
-	// closed and reports nothing. If the reader runs it first, Ping finds the
-	// connection closed and the reader reports the handshake error after the
-	// connection is done.
+	// Either Ping or the reader runs the handshake. Ping returns its error
+	// either way: also when the reader ran it and closed the connection.
 	var hsErr *handshake.Error
-	if !errors.As(err, &hsErr) {
-		require.Eventually(t, func() bool { return clientErrors.as(&hsErr) }, Timeout, 10*time.Millisecond,
-			"neither Ping nor the reader reported the handshake error: %v", err)
-	}
+	require.ErrorAs(t, err, &hsErr)
 	require.False(t, clientErrors.contains("DTLS record larger than the read buffer"))
 }
