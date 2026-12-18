@@ -1088,6 +1088,8 @@ func TestBlock2ContinuationRechecksTheSelectedTransfer(t *testing.T) {
 		require.NoError(t, errR)
 		require.Equal(t, key, resolved)
 		require.NotNil(t, lookup)
+		found, _, ok := bw.findSendingTransfer(resolved, blockProtectionIdentityFor(continuation), codes.FETCH)
+		require.True(t, ok)
 		// A request run concurrently stores another transfer under the key,
 		// or removes the transfer.
 		if replacement == nil {
@@ -1098,7 +1100,7 @@ func TestBlock2ContinuationRechecksTheSelectedTransfer(t *testing.T) {
 		w := responsewriter.New(cc.AcquireMessage(t.Context()), cc)
 		defer func() { cc.ReleaseMessage(w.Message()) }()
 		_, _, errC := bw.continueSelectedSendingMessage(w, continuation, SZX1024, 64*1024, codes.Content,
-			selectedTransfer{exchangeKey: resolved, identity: blockProtectionIdentityFor(continuation), lookup: lookup})
+			selectedTransfer{exchangeKey: resolved, identity: blockProtectionIdentityFor(continuation), lookup: lookup, found: found})
 		if errC != nil {
 			return nil, errC
 		}
@@ -1119,6 +1121,14 @@ func TestBlock2ContinuationRechecksTheSelectedTransfer(t *testing.T) {
 	_, err = continueWith(transfer("second", 'B'))
 	require.ErrorIs(t, err, errBlock2TransferReplaced)
 	_, err = continueWith(nil)
+	require.ErrorIs(t, err, errBlock2TransferReplaced)
+
+	// A notification of another observation with the same payload replaces
+	// the matched transfer: the request is handled as a new one under its own
+	// key, as when the lookup no longer selects the transfer.
+	otherObservation := transfer("first", 'O')
+	otherObservation.Data().observationToken = string(message.Token{0x03})
+	_, err = continueWith(otherObservation)
 	require.ErrorIs(t, err, errBlock2TransferReplaced)
 
 	// A newer notification of the same observation is still continued.

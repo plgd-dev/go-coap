@@ -3653,7 +3653,9 @@ func (b *BlockWise[C]) getSendingMessageCode(exchangeKey blockwiseKey, identity 
 
 // findSendingTransfer is getSendingMessageCode, and also returns the transfer
 // whose code it reports. A continuation reads that transfer, so one stored
-// under the same key after it was found is not read in its place.
+// under the same key after it was found is not read in its place, except a
+// newer notification of the same FETCH observation (see
+// selectedTransfer.replacedBy).
 func (b *BlockWise[C]) findSendingTransfer(exchangeKey blockwiseKey, identity blockProtectionIdentity, method codes.Code) (*sendingMessage, codes.Code, bool) {
 	v := b.sendingMessagesCache.Load(exchangeKey)
 	if v == nil {
@@ -4516,6 +4518,22 @@ type selectedTransfer struct {
 	found *sendingMessage
 }
 
+// replacedBy reports whether sending, now stored under the key, replaced the
+// transfer that handleReceivedMessage matched. The matched transfer may have
+// completed and another request of the same peer stored its own response under
+// the key since: that response answers another request, so the continuation
+// must not read it. A newer notification of the same FETCH observation is the
+// exception: storeFetchNotification stores it in place of the older one, so
+// that the client never gets blocks of an older representation.
+//
+// It compares only fields that are set before a transfer is stored and do not
+// change afterwards, so it needs neither transfer's mutex, and found may have
+// completed since. A transfer is a new allocation each time it is stored, so
+// one stored later never has the address of found.
+func (s selectedTransfer) replacedBy(sending *sendingMessage) bool {
+	return s.found != nil && sending != s.found && !sameFetchObservation(sending, s.found)
+}
+
 // missing reports that the transfer is gone. One that a lookup selected was
 // replaced, so the request is handled as one that selects no transfer.
 func (s selectedTransfer) missing(r *pool.Message) error {
@@ -4533,8 +4551,8 @@ var errBlock2TransferMissing = errors.New("the Block2 transfer is gone")
 // the stored message: one that cannot be decoded, or one past its end.
 var errBlockOutOfRange = errors.New("the block is not in the message")
 
-// errBlock2TransferReplaced reports that the transfer the continuation was
-// matched against was replaced before it read it.
+// errBlock2TransferReplaced reports that the transfer a lookup selected was
+// replaced before the continuation read it.
 var errBlock2TransferReplaced = errors.New("the selected Block2 transfer was replaced")
 
 // continueSelectedSendingMessage continues the transfer under exchangeKey. It
@@ -4556,12 +4574,18 @@ func (b *BlockWise[C]) continueSelectedSendingMessage(w *responsewriter.Response
 		return false, nil, selected.missing(r)
 	}
 	sending := value.Data()
-	// The transfer may have completed and another request of the same peer
-	// stored its own response under the key since handleReceivedMessage
-	// matched one: it answers another request, so the continuation does not
-	// read it but regenerates the representation (RFC 7959 section 2.4).
-	if selected.found != nil && sending != selected.found {
-		return false, nil, fmt.Errorf("handleSendingMessage: cannot continue sending message for token(%v): %w", r.Token(), errBlock2TransferReplaced)
+	if selected.replacedBy(sending) {
+		if selected.lookup != nil {
+			// As when the lookup no longer selects the transfer: the request
+			// is handled as a new one, under its own key.
+			return false, nil, fmt.Errorf("handleSendingMessage: cannot continue sending message for token(%v): %w", r.Token(), errBlock2TransferReplaced)
+		}
+		// The matched transfer is gone: answered as one that is missing,
+		// with 4.08, and not handled again. The regenerated representation
+		// could not be stored under the key that the other transfer holds,
+		// and a continuation of a request with a body need not repeat the
+		// body, so the handler could repeat the request without it.
+		return false, nil, fmt.Errorf("handleSendingMessage: cannot continue replaced sending message for token(%v): %w", r.Token(), errBlock2TransferMissing)
 	}
 	// Do not hold the cache lock while waiting for or reading a body.
 	sending.mutex.Lock()
