@@ -8,10 +8,14 @@ import (
 	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/rsa"
 	"crypto/subtle"
+	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"math/big"
 	"os"
 	"strings"
 	"testing"
@@ -188,6 +192,8 @@ func TestNewCCSRejects(t *testing.T) {
 		{"", p521.PublicKey()},
 		{"", "key"},
 		{"", ed25519.PublicKey{1, 2, 3}},
+		{"", (*ecdh.PublicKey)(nil)},
+		{"", (*ecdsa.PublicKey)(nil)},
 	} {
 		if _, err = NewCCS(tc.subject, nil, tc.pub); err == nil {
 			t.Errorf("NewCCS(%q, nil, %T) succeeded", tc.subject, tc.pub)
@@ -207,9 +213,13 @@ func TestIDCredByValue(t *testing.T) {
 			t.Error("KeyID accepted an x5chain")
 		}
 	}
-	one, _ := ParseIDCred([]byte{0xa1, 0x18, 0x21, 0x81, 0x42, 0x30, 0x01})
-	if got, ok := one.X5Chain(); !ok || len(got) != 1 || !bytes.Equal(got[0], a) {
-		t.Errorf("X5Chain of a one-element array: %x, %v", got, ok)
+	// RFC 9360 sends one certificate as a byte string, not in an array.
+	one, err := ParseIDCred([]byte{0xa1, 0x18, 0x21, 0x81, 0x42, 0x30, 0x01})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := one.X5Chain(); ok {
+		t.Errorf("X5Chain accepted a one-element array: %x", got)
 	}
 	if got := X5Chain(a).Bytes(); !bytes.Equal(got, []byte{0xa1, 0x18, 0x21, 0x42, 0x30, 0x01}) {
 		t.Errorf("X5Chain(a) = %x", got)
@@ -301,4 +311,75 @@ func seedKeys(t testing.TB) []crypto.PublicKey {
 func keyEqual(a, b crypto.PublicKey) bool {
 	k, ok := a.(interface{ Equal(crypto.PublicKey) bool })
 	return ok && k.Equal(b)
+}
+
+func TestNewCCSKeepsACopyOfTheKey(t *testing.T) {
+	for _, pub := range seedKeys(t) {
+		cred, err := NewCCS("", []byte{0x07}, pub)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !keyEqual(cred.PublicKey, pub) {
+			t.Fatalf("NewCCS changed the %T key", pub)
+		}
+		if got, want := fmt.Sprintf("%T", cred.PublicKey), fmt.Sprintf("%T", pub); got != want {
+			t.Errorf("NewCCS returned a %s key for a %s key", got, want)
+		}
+		if k, ok := pub.(ed25519.PublicKey); ok {
+			k[0] ^= 0xff
+			if keyEqual(cred.PublicKey, pub) {
+				t.Error("NewCCS kept the caller's Ed25519 key")
+			}
+		}
+	}
+}
+
+func TestNewX509RejectsUnsupportedKeys(t *testing.T) {
+	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p521, err := ecdsa.GenerateKey(elliptic.P521(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		pub  crypto.PublicKey
+		priv crypto.Signer
+	}{
+		{"RSA", &rsaKey.PublicKey, rsaKey},
+		{"P-521", &p521.PublicKey, p521},
+	} {
+		tmpl := &x509.Certificate{SerialNumber: big.NewInt(1)}
+		der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, tc.pub, tc.priv)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := NewX509(der); err == nil {
+			t.Errorf("NewX509 accepted a certificate with a %s key", tc.name)
+		}
+	}
+}
+
+func TestNewX509AcceptsECDSAP256(t *testing.T) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{SerialNumber: big.NewInt(1)}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cred, err := NewX509(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !keyEqual(cred.PublicKey, &key.PublicKey) {
+		t.Errorf("NewX509 returned the key %T, not the certificate's", cred.PublicKey)
+	}
+	if !bytes.Equal(cred.ID.Bytes(), X5T(der).Bytes()) {
+		t.Errorf("NewX509 ID = %x, want the x5t of the certificate", cred.ID.Bytes())
+	}
 }

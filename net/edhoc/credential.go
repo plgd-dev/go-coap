@@ -9,6 +9,7 @@ import (
 	"crypto/sha256"
 	"crypto/x509"
 	"errors"
+	"fmt"
 	"unicode/utf8"
 
 	"github.com/plgd-dev/go-coap/v3/net/edhoc/internal/cbor"
@@ -86,7 +87,8 @@ func X5Chain(cert []byte, intermediates ...[]byte) IDCred {
 }
 
 // KCCS returns the ID_CRED { 14 : ccs } that carries an encoded CWT Claims Set
-// by value (RFC 9528, Section 3.5.3).
+// by value (RFC 9528, Section 3.5.3). ccs must be a deterministically encoded
+// CBOR map, such as the Raw of a credential from NewCCS; it is not checked.
 func KCCS(ccs []byte) IDCred {
 	b := cbor.AppendMap(nil, 1)
 	b = cbor.AppendInt(b, headerKCCS)
@@ -95,12 +97,16 @@ func KCCS(ccs []byte) IDCred {
 }
 
 // ParseIDCred returns the IDCred for an encoded COSE header map, for ID_CRED
-// forms this package has no constructor for.
+// forms this package has no constructor for. The map must be deterministically
+// encoded (RFC 9528, Section 3.1).
 func ParseIDCred(raw []byte) (IDCred, error) {
 	d := cbor.NewDecoder(raw)
 	m, err := d.RawHeaderMap()
-	if err != nil || !d.Done() {
-		return IDCred{}, errors.New("edhoc: ID_CRED is not a single COSE header map")
+	if err == nil && !d.Done() {
+		err = errors.New("trailing data")
+	}
+	if err != nil {
+		return IDCred{}, fmt.Errorf("edhoc: ID_CRED is not a single COSE header map: %w", err)
 	}
 	return IDCred{raw: string(m)}, nil
 }
@@ -129,7 +135,8 @@ func (id IDCred) KeyID() ([]byte, bool) {
 }
 
 // X5Chain returns the DER-encoded certificates if the header map is exactly
-// { 33 : x5chain }. The certificates are not parsed or verified.
+// { 33 : x5chain }: a byte string for one certificate, or an array of two or
+// more (RFC 9360, Section 2). The certificates are not parsed or verified.
 func (id IDCred) X5Chain() ([][]byte, bool) {
 	d, ok := id.single(headerX5Chain)
 	if !ok {
@@ -143,7 +150,7 @@ func (id IDCred) X5Chain() ([][]byte, bool) {
 		return [][]byte{bytes.Clone(c)}, true
 	}
 	n, err := d.Array()
-	if err != nil || n == 0 {
+	if err != nil || n < 2 {
 		return nil, false
 	}
 	certs := make([][]byte, 0, n)
@@ -207,11 +214,15 @@ type Credential struct {
 // identified by X5T. To send the certificate by value instead, set ID to
 // X5Chain(der, intermediates...). CRED is the certificate as a CBOR byte
 // string (RFC 9528, Section 3.5.2). The certificate is parsed for its public
-// key but not verified; that is up to the application.
+// key but not verified; that is up to the application. The key must be one of
+// the kinds Credential.PublicKey lists.
 func NewX509(der []byte) (Credential, error) {
 	cert, err := x509.ParseCertificate(der)
 	if err != nil {
 		return Credential{}, err
+	}
+	if _, _, _, _, err := coseKeyParams(cert.PublicKey); err != nil {
+		return Credential{}, fmt.Errorf("edhoc: certificate key: %w", err)
 	}
 	return Credential{
 		ID:        X5T(der),
@@ -225,7 +236,12 @@ var errCCS = errors.New("edhoc: malformed CWT Claims Set")
 // ParseCCS returns the credential for a CWT Claims Set holding a COSE_Key in
 // a 'cnf' claim, the way EDHOC carries raw public keys. If the COSE_Key has a
 // kid, the credential's ID is { 4 : kid }; otherwise the caller sets ID. To
-// send the claims set by value, set ID to KCCS(ccs).
+// send the claims set by value, set ID to KCCS(ccs). The claims set must be
+// deterministically encoded (RFC 9528, Section 3.1).
+//
+// For a claims set a peer sent by value, the kid in it is chosen by the peer
+// and does not identify a trusted key: decide whether to trust the credential
+// by its public key or the whole claims set, not by its ID.
 //
 // Supported keys are P-256 and P-384 (EC2 with both coordinates), X25519 and
 // Ed25519. P-256, P-384 and X25519 keys come back as *ecdh.PublicKey, Ed25519
@@ -269,12 +285,17 @@ func ParseCCS(ccs []byte) (Credential, error) {
 // optional subject claim and a COSE_Key in a 'cnf' claim (RFC 9528, Section
 // 3.5.2). The credential's ID is { 4 : kid }. pub may be a P-256 or P-384 key
 // (*ecdh.PublicKey or *ecdsa.PublicKey), an X25519 key (*ecdh.PublicKey) or
-// an ed25519.PublicKey.
+// an ed25519.PublicKey; the credential keeps a copy of it, of the same type.
+// ParseCCS returns P-256 and P-384 keys as *ecdh.PublicKey.
 func NewCCS(subject string, kid []byte, pub crypto.PublicKey) (Credential, error) {
 	if !utf8.ValidString(subject) {
 		return Credential{}, errors.New("edhoc: subject is not valid UTF-8")
 	}
-	key, err := appendCOSEKey(nil, kid, pub)
+	own, err := clonePublicKey(pub)
+	if err != nil {
+		return Credential{}, err
+	}
+	key, err := appendCOSEKey(nil, kid, own)
 	if err != nil {
 		return Credential{}, err
 	}
@@ -290,22 +311,54 @@ func NewCCS(subject string, kid []byte, pub crypto.PublicKey) (Credential, error
 	b = cbor.AppendMap(b, 1)
 	b = cbor.AppendInt(b, cnfCOSEKey)
 	b = append(b, key...)
-	return Credential{ID: KeyID(kid), Raw: b, PublicKey: pub}, nil
+	return Credential{ID: KeyID(kid), Raw: b, PublicKey: own}, nil
 }
 
-// appendCOSEKey appends a COSE_Key with deterministically ordered labels.
-func appendCOSEKey(b, kid []byte, pub crypto.PublicKey) ([]byte, error) {
-	if k, ok := pub.(*ecdsa.PublicKey); ok {
-		e, err := k.ECDH()
+var errUnsupportedKey = errors.New("edhoc: unsupported public key type for a COSE_Key")
+
+// clonePublicKey returns a copy of pub, of the same type, so that a caller
+// changing its key afterwards does not change the credential.
+func clonePublicKey(pub crypto.PublicKey) (crypto.PublicKey, error) {
+	switch k := pub.(type) {
+	case ed25519.PublicKey:
+		return ed25519.PublicKey(bytes.Clone(k)), nil
+	case *ecdh.PublicKey:
+		if k == nil {
+			return nil, errUnsupportedKey
+		}
+		return k.Curve().NewPublicKey(k.Bytes())
+	case *ecdsa.PublicKey:
+		if k == nil {
+			return nil, errUnsupportedKey
+		}
+		b, err := k.Bytes()
 		if err != nil {
 			return nil, err
 		}
+		return ecdsa.ParseUncompressedPublicKey(k.Curve, b)
+	default:
+		return nil, errUnsupportedKey
+	}
+}
+
+// coseKeyParams returns the COSE_Key key type, curve and coordinates of a
+// supported public key.
+func coseKeyParams(pub crypto.PublicKey) (kty, crv int64, x, y []byte, err error) {
+	if k, ok := pub.(*ecdsa.PublicKey); ok {
+		if k == nil {
+			return 0, 0, nil, nil, errUnsupportedKey
+		}
+		e, errE := k.ECDH()
+		if errE != nil {
+			return 0, 0, nil, nil, errE
+		}
 		pub = e
 	}
-	var kty, crv int64
-	var x, y []byte
 	switch k := pub.(type) {
 	case *ecdh.PublicKey:
+		if k == nil {
+			return 0, 0, nil, nil, errUnsupportedKey
+		}
 		switch k.Curve() {
 		case ecdh.P256():
 			p := k.Bytes()
@@ -316,15 +369,24 @@ func appendCOSEKey(b, kid []byte, pub crypto.PublicKey) ([]byte, error) {
 		case ecdh.X25519():
 			kty, crv, x = ktyOKP, crvX25519, k.Bytes()
 		default:
-			return nil, errors.New("edhoc: unsupported curve for a COSE_Key")
+			return 0, 0, nil, nil, errors.New("edhoc: unsupported curve for a COSE_Key")
 		}
 	case ed25519.PublicKey:
 		if len(k) != ed25519.PublicKeySize {
-			return nil, errors.New("edhoc: Ed25519 public key has the wrong length")
+			return 0, 0, nil, nil, errors.New("edhoc: Ed25519 public key has the wrong length")
 		}
 		kty, crv, x = ktyOKP, crvEd25519, k
 	default:
-		return nil, errors.New("edhoc: unsupported public key type for a COSE_Key")
+		return 0, 0, nil, nil, errUnsupportedKey
+	}
+	return kty, crv, x, y, nil
+}
+
+// appendCOSEKey appends a COSE_Key with deterministically ordered labels.
+func appendCOSEKey(b, kid []byte, pub crypto.PublicKey) ([]byte, error) {
+	kty, crv, x, y, err := coseKeyParams(pub)
+	if err != nil {
+		return nil, err
 	}
 	n := 4
 	if y != nil {
