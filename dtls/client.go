@@ -53,13 +53,15 @@ var DefaultConfig = func() udpClient.Config {
 // piondtlsv4.WithInsecureSkipVerify(true) is set.
 //
 // With a *dtls.Config that sets neither ServerName nor InsecureSkipVerify,
-// Dial verifies the server certificate against the host part of target on a
-// copy of cfg; cfg itself is not modified. A VerifyPeerCertificate or
+// Dial verifies the server certificate against the host part of target
+// ("localhost" for an empty host) on a copy of cfg; cfg itself is not
+// modified. A VerifyPeerCertificate or
 // VerifyConnection callback in a *dtls.Config runs in addition to that check.
 //
 // With DTLSClientOptions, Dial passes the host part of target as the
 // ServerName before the pion options, so a piondtls.WithServerName among them
-// replaces it. Dial does not pass the host when hostname verification was
+// replaces it, and an empty piondtls.WithServerName("") turns the hostname
+// check off. Dial does not pass the host when hostname verification was
 // disabled with DTLSClientOptions.WithoutHostnameVerification, or when a
 // callback was set with DTLSClientOptions.WithVerifyPeerCertificate or
 // DTLSClientOptions.WithVerifyConnection (the callback then checks the peer
@@ -68,9 +70,10 @@ var DefaultConfig = func() udpClient.Config {
 //
 // For certificates without a matching SAN, such as OCF / iotivity-lite
 // device certificates that identify the device by CN "uuid:<device-id>", use
-// DTLSv4ClientOptions.WithoutHostnameVerification, optionally with
+// DTLSv4ClientOptions.WithoutHostnameVerification with
 // piondtlsv4.WithVerifyPeerCertificate or piondtlsv4.WithVerifyConnection to
-// check the identity; with the deprecated v3 options,
+// check the device identity, as without a callback any certificate from the
+// configured roots is accepted; with the deprecated v3 options,
 // DTLSClientOptions.WithVerifyPeerCertificate or
 // DTLSClientOptions.WithVerifyConnection. A certificate whose extended key
 // usage does not allow server authentication needs InsecureSkipVerify with a

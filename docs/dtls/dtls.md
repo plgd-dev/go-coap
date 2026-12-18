@@ -130,12 +130,12 @@ clientOpts := coapdtls.NewDTLSClientOptions(
 `DTLSClientOptions.WithVerifyConnection(fn)` have no method of the same name
 on `DTLSv4ClientOptions`. Pass the callback as a pion option and disable the
 hostname check instead:
-`NewDTLSv4ClientOptions(..., piondtls.WithVerifyPeerCertificate(fn)).WithoutHostnameVerification()`
-(pion/dtls v4), and the same with `piondtls.WithVerifyConnection`. The chain is
-still verified against the configured roots with pion's default extended key
-usage (server authentication); a device certificate without it needs
-`piondtls.WithInsecureSkipVerify(true)` with a callback that verifies the chain
-and the identity.
+`NewDTLSv4ClientOptions(..., piondtlsv4.WithVerifyPeerCertificate(fn)).WithoutHostnameVerification()`,
+and the same with `piondtlsv4.WithVerifyConnection`. The chain is still
+verified against the configured roots with pion's default extended key usage
+(server authentication); a device certificate without it needs
+`piondtlsv4.WithInsecureSkipVerify(true)` with a callback that verifies the
+chain and the identity.
 
 ## Server handshake limits
 
