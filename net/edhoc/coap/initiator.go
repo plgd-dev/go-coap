@@ -67,7 +67,10 @@ type InitiatorConfig struct {
 // answer, which it ignores. It cannot when message_2 fails before C_R is
 // decrypted; the server then drops the handshake after its
 // HandshakeTimeout. A message_4 from a server that is not expected to send
-// one (InitiatorConfig.Message4) is still checked.
+// one (InitiatorConfig.Message4) is still checked. An answer to message_3
+// with neither message_4 nor an error message, such as the empty 5.00 of a
+// Responder whose context could not be added, also gets an error message;
+// the Responder has no handshake left and ignores it.
 func Initiate(ctx context.Context, client Client, cfg InitiatorConfig) (*oscore.Context, error) {
 	if client == nil || cfg.Config == nil || cfg.Processor == nil {
 		return nil, errors.New("edhoc: client, InitiatorConfig.Config and Processor are required")
@@ -77,7 +80,7 @@ func Initiate(ctx context.Context, client Client, cfg InitiatorConfig) (*oscore.
 		return nil, err
 	}
 	securityContext, retry, err := initiate(ctx, client, cfg, connID)
-	if retry != nil {
+	if len(retry) > 0 {
 		securityContext, _, err = initiate(ctx, client, cfg, connID, retry...)
 	}
 	return securityContext, err

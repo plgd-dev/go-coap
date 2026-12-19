@@ -160,6 +160,9 @@ func ParseErrorMessage(msg []byte) (*PeerError, error) {
 	if pe, ok := err.(*PeerError); ok { //nolint:errorlint // parseErrorMessage returns it unwrapped.
 		return pe, nil
 	}
+	if err == nil {
+		return nil, errors.New("edhoc: malformed error message")
+	}
 	return nil, err
 }
 

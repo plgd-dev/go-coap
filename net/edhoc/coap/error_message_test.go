@@ -460,10 +460,15 @@ func TestInitiateErrorMessageRules(t *testing.T) {
 				return
 			}
 			require.Len(t, requests, 3)
-			_, rest := splitConnID(t, requests[2])
+			cR, rest := splitConnID(t, requests[2])
 			code, err := cbor.NewDecoder(rest).Int()
 			require.NoError(t, err)
 			require.Equal(t, int64(edhoc.ErrCodeUnspecified), code)
+			// The Responder had sent message_4 and added its context: the
+			// error message removes it.
+			id, err := cbor.NewDecoder(cR).ID()
+			require.NoError(t, err)
+			require.False(t, f.processor.HasRecipientID(id))
 		})
 	}
 }

@@ -31,7 +31,9 @@ const connIDAttempts = 8
 // MaxMessageSize is the largest request body the Handler accepts. EDHOC
 // messages are a few hundred bytes, or a few KiB with a certificate chain in
 // ID_CRED; larger requests are answered with 4.13 (Request Entity Too
-// Large) before any parsing.
+// Large) before any parsing. It does not bound the memory of a body the
+// transport reassembles from blocks before the Handler runs: that is the
+// transport's blockwise limit.
 const MaxMessageSize = 16 * 1024
 
 // errTooManyHandshakes is a message_1 while MaxHandshakes handshakes are
@@ -77,7 +79,10 @@ type ResponderConfig struct {
 	// *Message4Error to Errors, so that the application can drop what it
 	// recorded in Established. Only an error message from the address that
 	// sent message_3 does so, but as with a forged message_3, anyone who sees
-	// C_R and can send from that address can send one.
+	// C_R and can send from that address can send one. An Initiator whose
+	// address changes within HandshakeTimeout, after a NAT rebinding or with
+	// a DTLS Connection ID, cannot end the session this way; its context
+	// then stays until it expires or is evicted.
 	Message4 bool
 
 	// ConnID, if set, returns C_R for a new session, which is also the
@@ -242,6 +247,11 @@ func (r *Responder) serve(req *mux.Message, processor *oscore.Processor, peer st
 
 // message1 processes message_1 and returns message_2.
 func (r *Responder) message1(ctx context.Context, processor *oscore.Processor, msg []byte) (codes.Code, []byte, error) {
+	// Refuse before the Diffie-Hellman computations when no handshake can
+	// be stored; store checks again.
+	if r.full() {
+		return codes.InternalServerError, errorMessage(nil, ""), errTooManyHandshakes
+	}
 	handshake, err := edhoc.NewResponder(r.cfg.Config)
 	if err != nil {
 		return codes.InternalServerError, errorMessage(nil, ""), err
@@ -314,6 +324,23 @@ func (r *Responder) usedLocked(connID []byte) bool {
 	_, pending := r.pending[string(connID)]
 	_, sent := r.sentMessage4[string(connID)]
 	return pending || sent
+}
+
+// full reports whether MaxHandshakes handshakes are processing message_3,
+// so that no new one can be stored.
+func (r *Responder) full() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.dropExpiredLocked(r.now())
+	if len(r.pending) < r.cfg.MaxHandshakes {
+		return false
+	}
+	for _, p := range r.pending {
+		if !p.inUse {
+			return false
+		}
+	}
+	return true
 }
 
 // store adds a handshake waiting for message_3, replacing the oldest at
@@ -449,7 +476,9 @@ func (r *Responder) message3(ctx context.Context, processor *oscore.Processor, c
 // A Message4Error is passed to ResponderConfig.Errors when the Initiator
 // answers message_4 with an error message (RFC 9528, Section 5.5.3): the
 // session has ended, and the Responder has removed the OSCORE context it
-// added for it.
+// added for it. It unwraps to the *edhoc.PeerError, so errors.As finds that
+// too; check for a *Message4Error first to tell a session that was
+// established and then ended from a handshake that failed.
 type Message4Error struct {
 	// ConnID is C_R, the Recipient ID of the removed context.
 	ConnID []byte
