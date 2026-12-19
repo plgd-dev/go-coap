@@ -10,29 +10,54 @@ The core `net/edhoc` handshake conforms to RFC 9528: deterministic CBOR, identif
 
 One MUST is violated, in the CoAP adapter (#910): the Responder answers a received EDHOC error message with another one (B-1). The other findings are partial implementations, ordering issues, and API or documentation gaps.
 
-| ID | Severity | RFC | Finding | Belongs to |
-|---|---|---|---|---|
-| B-1 | high | 9528 §6, §6.1 | CoAP Responder answers a received error message (also ERR_CODE 0) with ERR_CODE 1 | #910 |
-| B-2 | medium | 9528 §5.3.3, §5.5.3; 9668 §4.1.3 | CoAP Initiator never sends an error message (message_2/message_4 failure, C_R == C_I) | #910 |
-| C-1 | low–medium | 9668 §3.3.1 step 1 | EDHOC option without OSCORE gets no 4.00 under PlaintextDisabled without OSCORE error responses, or for NON | #824/#911 |
-| D-1 | low–medium | 9528 §9.8 | Ephemeral keys and PRK_2e kept after their last use | #862 |
-| D-2 | low–medium | RFC 9052 §7.1; 9528 §9.2 | COSE_Key `alg`/`key_ops` ignored; a key declared for ECDH is accepted for signatures and vice versa | #861 |
-| C-3 | low | 9528 §3.3, A.2.3; 9668 §4.1.1 | Peer connection ID length checked only after the handshake (5.00 instead of 4.00) | #910 |
-| B-3 | low | 9528 §6.3, Table 3 | Application error codes passed through unrestricted (code 2 after message_1, code 3 at message_1, reserved codes) | #862 |
-| B-4 | low | 9528 §5.2.3, §9.2 | X25519 low-order G_X detected only when writing message_2 | #862 |
-| B-5 | low | 9528 §5.1 | Error message after a completed session when the OSCORE context cannot be added | #910 |
-| B-6 | low | 9528 §6.4 | ERR_CODE 3 not excluded for unsupported ID_CRED types; the example does it | #862 |
-| C-4 | low | 9668 §3.3.1 step 4 | Combined request with message_4 configured does not abort the pending session | #910 |
-| C-5 | low | 9668 §3.3.1 | Combined request failure may carry ERR_CODE 3 or an application code instead of 1 | #910 |
-| D-3 | low | 9360 §2; 9528 §9.3 | x5t always SHA-256/64; no parser for a received x5t | #861 |
-| D-4 | low (MAY) | 9528 §3.7 | Compressed EC2 COSE_Key (y = bool) rejected | #861 |
-| D-5 | low | — (robustness) | Typed-nil key from PeerCredential panics | #862 |
-| D-6 | low | 9528 §9.7 | No built-in Echo/address check before the Responder spends ECDH on message_1 | #910 |
-| A-1 | low | 9528 §3.5.3 | One credential per ID_CRED lookup; non-unique kids cannot be tried | #862 |
-| A-2 | low (info) | 9528 App. G | PLAINTEXT_2 longer than 255·hash_length unsupported | #862 (doc) |
-| A-3 | low | 9528 §3.1 | KCCS does not check its argument | #861 |
+| ID | Severity | RFC | Finding | Belongs to | Status |
+|---|---|---|---|---|---|
+| B-1 | high | 9528 §6, §6.1 | CoAP Responder answers a received error message (also ERR_CODE 0) with ERR_CODE 1 | #910 | open |
+| B-2 | medium | 9528 §5.3.3, §5.5.3; 9668 §4.1.3 | CoAP Initiator never sends an error message (message_2/message_4 failure, C_R == C_I) | #910 | open |
+| C-1 | low–medium | 9668 §3.3.1 step 1 | EDHOC option without OSCORE gets no 4.00 under PlaintextDisabled without OSCORE error responses, or for NON | #824/#911 | open |
+| D-1 | low–medium | 9528 §9.8 | Ephemeral keys and PRK_2e kept after their last use | #862 | open |
+| D-2 | low–medium | RFC 9052 §7.1; 9528 §9.2 | COSE_Key `alg`/`key_ops` ignored; a key declared for ECDH is accepted for signatures and vice versa | #861 | open |
+| C-3 | low | 9528 §3.3, A.2.3; 9668 §4.1.1 | Peer connection ID length checked only after the handshake (5.00 instead of 4.00) | #910 | open |
+| B-3 | low | 9528 §6.3, Table 3 | Application error codes passed through unrestricted (code 2 after message_1, code 3 at message_1, reserved codes) | #862 | open |
+| B-4 | low | 9528 §5.2.3, §9.2 | X25519 low-order G_X detected only when writing message_2 | #862 | open |
+| B-5 | low | 9528 §5.1 | Error message after a completed session when the OSCORE context cannot be added | #910 | open |
+| B-6 | low | 9528 §6.4 | ERR_CODE 3 not excluded for unsupported ID_CRED types; the example does it | #862 | open |
+| C-4 | low | 9668 §3.3.1 step 4 | Combined request with message_4 configured does not abort the pending session | #910 | open |
+| C-5 | low | 9668 §3.3.1 | Combined request failure may carry ERR_CODE 3 or an application code instead of 1 | #910 | open |
+| D-3 | low | 9360 §2; 9528 §9.3 | x5t always SHA-256/64; no parser for a received x5t | #861 | open |
+| D-4 | low (MAY) | 9528 §3.7 | Compressed EC2 COSE_Key (y = bool) rejected | #861 | open |
+| D-5 | low | — (robustness) | Typed-nil key from PeerCredential panics | #862 | open |
+| D-6 | low | 9528 §9.7 | No built-in Echo/address check before the Responder spends ECDH on message_1 | #910 | open |
+| A-1 | low | 9528 §3.5.3 | One credential per ID_CRED lookup; non-unique kids cannot be tried | #862 | open |
+| A-2 | low (info) | 9528 App. G | PLAINTEXT_2 longer than 255·hash_length unsupported | #862 (doc) | open |
+| A-3 | low | 9528 §3.1 | KCCS does not check its argument | #861 | open |
 
-Not implemented, not counted as findings: client side of the RFC 9668 combined request, reverse message flow (A.2.2), 4.01 + Echo (MAY), web linking (RFC 9668 §6), CWT and C509 credentials, SHAKE suites, suite 25.
+The Status column says where a finding is fixed. A pull request that fixes one changes its row to "fixed in #NNN".
+
+## Feature support
+
+| Feature | RFC | Support | PR |
+|---|---|---|---|
+| Methods 0–3 (signature and static DH, both sides) | 9528 §3.2 | yes | #862 |
+| Cipher suites 0–6 and 24 (MTI 2 and 3) | 9528 §3.6, §7 | yes | #823 |
+| Suite 25 and the SHAKE suites | 9528 §10.2 | no | — |
+| Credentials: X.509 (x5chain, x5t) and CCS (kid) | 9528 §3.5; 9360 | yes; x5t only SHA-256/64 (D-3) | #861 |
+| Credentials: CWT, C509 | 9528 §3.5 | no | — |
+| Compressed EC2 COSE_Key (y = bool) | 9528 §3.7 (MAY) | no (D-4) | — |
+| EAD items, padding, critical unknown EAD | 9528 §3.8 | yes | #862 |
+| message_4 | 9528 §5.5 | yes, optional on both sides | #862, #910 |
+| Error messages: sending | 9528 §6 | core yes; CoAP Initiator no (B-2) | #862, #910 |
+| Wrong selected cipher suite and one retry | 9528 §6.3 | yes | #862, #910 |
+| PLAINTEXT_2 longer than 255·hash_length | 9528 App. G | no (A-2) | — |
+| EDHOC-Exporter and EDHOC-KeyUpdate | 9528 §4.2 | yes | #862 |
+| OSCORE context from a session | 9528 App. A.1 | yes, added as a session context | #862, #908, #910 |
+| CoAP transport, forward message flow (Initiator is the client) | 9528 App. A.2.1 | yes, UDP, DTLS, TCP, TLS | #910 |
+| CoAP transport, reverse message flow | 9528 App. A.2.2 | no | — |
+| Combined EDHOC + OSCORE request: server | 9668 §3.3 | yes | #824, #908, #910, #911 |
+| Combined EDHOC + OSCORE request: client | 9668 §3.2 | no, planned after #911 | — |
+| EDHOC option without OSCORE answered with 4.00 | 9668 §3.3.1 | yes, partly (C-1) | #824, #911 |
+| 4.01 with Echo before message_1 is processed | 9528 §9.7 (MAY) | no (D-6) | — |
+| Web linking of the EDHOC resource | 9668 §6 | no | — |
 
 ## RFC 9528 §3–§4 (protocol elements, key derivation)
 
