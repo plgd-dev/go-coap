@@ -4,6 +4,8 @@ Scope: the EDHOC stack as it will land on `feat/oscore-edhoc` — #823 (CBOR, ci
 
 Method: every normative statement (MUST, MUST NOT, SHALL, SHOULD, SHOULD NOT, RECOMMENDED) of RFC 9528 that applies to an implementation, RFC 9668, the RFC 9360 and COSE_Key rules for credentials, and the RFC 8613 identifier rules, was traced to code and tests. Behaviour that was unclear was checked with temporary probe tests. `go test ./net/edhoc/... ./net/oscore/... ./udp/... ./tcp/...` passes on the audited tree.
 
+The OSCORE side of RFC 9668 that is already on the branch (the EDHOC option, the incoming request hook, the 4.00 and 4.02 answers) is in the [OSCORE audit](../oscore/oscore-rfc-audit.md), next to the RFC 8613 requirements.
+
 ## Summary
 
 The core `net/edhoc` handshake conforms to RFC 9528: deterministic CBOR, identifier encoding, the key schedule (every Figure 6 value against RFC 9529 trace 2, full trace 1 and trace 2 handshakes), message processing and error messages, MTI suites 2 and 3, public key validation, and interop with lakers, uoscore and libedhoc. No requirement of RFC 9528 §3–§4 is broken.

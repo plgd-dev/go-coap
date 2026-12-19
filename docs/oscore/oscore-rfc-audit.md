@@ -39,6 +39,22 @@ Status meanings:
 | UDP/DTLS/TCP/TLS integration and mixed plaintext operation. | Implemented for tested flows; negative-case coverage incomplete | [UDP](../../udp/oscore_test.go), [DTLS](../../dtls/oscore_test.go), and [TCP/TLS](../../tcp/oscore_test.go) contain loopback coverage; mixed protected/plaintext acceptance, strict plaintext rejection, Observe, and No-Response are tested across transports. Focused malformed-request tests on every transport reject a truncated OSCORE option, duplicate OSCORE options, and an invalid outer request code. Class E options found outside the ciphertext are discarded as required. Response-side malformed transport cases and exhaustive malformed-datagram/fuzz coverage remain incomplete; core response validation is tested in [protect_test.go](../../net/oscore/protect_test.go). |
 | Interoperability with an independent implementation. | Implemented for pinned libcoap over UDP and DTLS; TLS request/response tested, TLS Observe unverified | [libcoap tests](../../udp/client/libcoap_oscore_test.go) and [TLS interop tests](../../udp/client/libcoap_oscore_tls_test.go) exercise go-coap client/server roles over UDP, DTLS, and TLS, plus UDP Observe, invalid contexts, authentication failure, tampering, and replay rejection (including a repeated request over a new DTLS session). The TLS cases use `coaps+tcp` with certificate verification. The pinned interoperability job is defined in [test.yml](../../.github/workflows/test.yml); it fails on skipped interop tests and stores the JSON test report as an artifact. |
 
+## RFC 9668: EDHOC combined with OSCORE
+
+This section covers the OSCORE side of RFC 9668. EDHOC itself (RFC 9528), the
+CoAP Responder and Initiator, and the open findings of the whole EDHOC stack
+are in the [EDHOC audit](../edhoc/edhoc-rfc-audit.md).
+
+| RFC section / requirement | Status | Implementation and test evidence / qualification |
+|---|---|---|
+| 3.1: the EDHOC option is critical, safe to forward, Class U, and has no value; a value is ignored. | Implemented | [Option number and format](../../message/option.go); it is kept out of the registered option definitions, so it stays an unrecognized critical option unless OSCORE processing consumes it. [Empty-value test](../../message/options_test.go) (`TestUnmarshalEDHOCIgnoresNonEmptyValue`). |
+| 3.3.1: the server processes message_3 of a combined request before OSCORE verification and removes the EDHOC option. | Implemented as a hook; EDHOC processing in the EDHOC stack | `IncomingRequestHook` in the [processor](../../net/oscore/processor.go) runs after outer option validation and before the context lookup. A request that still carries the EDHOC option after the hook is rejected with 4.02 (Bad Option) ([hook tests](../../net/oscore/incoming_request_hook_test.go), `TestProcessorRejectsUnprocessedEDHOCOption`). |
+| 3.3.1 step 1: a request with the EDHOC option but without the OSCORE option is answered with 4.00 (Bad Request). | Partial | [Processor](../../net/oscore/processor.go) and the transports reject it with 4.00 ([hook tests](../../net/oscore/incoming_request_hook_test.go), [UDP](../../udp/oscore_edhoc_test.go), [TCP](../../tcp/oscore_test.go)). Not sent under PlaintextDisabled without OSCORE error responses, or for NON requests (EDHOC audit C-1). |
+| 3.1: an EDHOC option inside the protected (Inner) message is not processed. | Implemented | Inner EDHOC is an unprocessed critical option and gets 4.02 (Bad Option) ([message tests](../../net/oscore/message_test.go), `TestDecodeInnerRejectsEDHOCAsUnprocessedCriticalOption`; [UDP](../../udp/oscore_edhoc_test.go)). |
+| 3.1: the EDHOC option is used only in requests. | Implemented | An outer EDHOC option on a response is dropped ([hook tests](../../net/oscore/incoming_request_hook_test.go), `TestUnprotectResponseDropsOuterEDHOCOption`). |
+| 3.1: a proxy forwards the EDHOC option unchanged. | Implemented for the minimal forwarder | [Forwarder test](../../net/oscore/proxy/forwarder_test.go) (`TestForwarderRelaysEDHOCCombinedRequest`); Outer Blockwise and proxy paths keep the option ([UDP proxy test](../../udp/client/oscore_proxy_test.go)). |
+| 3.2: the client sends message_3 combined with the first OSCORE request. | Outside scope | Planned after the EDHOC CoAP adapter; see the EDHOC audit, Feature support. |
+
 ## RFC strictness verification
 
 The following checks were verified against RFC 8613 and RFC 7252. The
