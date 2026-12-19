@@ -204,9 +204,10 @@ retained by option decoding, so a hook must ignore its contents as required by
 RFC 9668.
 With a hook and a plaintext policy other than `PlaintextOnly`, a request
 that carries it without the OSCORE option fails with `ErrEDHOCWithoutOSCORE`
-(4.00 Bad Request). TCP and, for Confirmable requests, UDP send that response
-under `PlaintextAllowed`, and under `PlaintextDisabled` only when OSCORE error
-responses are enabled, otherwise dropping the request as for other plaintext.
+(4.00 Bad Request). RFC 9668 Section 3.3.1 requires that response, so TCP
+and UDP send it under every such policy, even when OSCORE error responses are
+disabled, and UDP sends it for a Non-confirmable request as a Non-confirmable
+response.
 With UDP Outer Blockwise, such a request carrying a Block option is instead
 rejected as an unrecognized critical option. Without a hook, the option is not in
 `message.CoapOptionDefs`, so under `PlaintextAllowed` a plaintext request

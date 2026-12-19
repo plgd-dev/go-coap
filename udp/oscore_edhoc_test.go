@@ -178,12 +178,13 @@ func TestOSCOREUDPEDHOCWithoutOSCORE(t *testing.T) {
 		{oscore.PlaintextAllowed, false, message.Confirmable, false, codes.BadRequest},
 		{oscore.PlaintextAllowed, false, message.Confirmable, true, codes.BadRequest},
 		{oscore.PlaintextAllowed, true, message.Confirmable, false, codes.BadRequest},
-		{oscore.PlaintextDisabled, false, message.Confirmable, false, codes.Empty},
+		{oscore.PlaintextDisabled, false, message.Confirmable, false, codes.BadRequest},
 		{oscore.PlaintextDisabled, true, message.Confirmable, false, codes.BadRequest},
 		{oscore.PlaintextOnly, false, message.Confirmable, false, codes.BadOption},
 		{oscore.PlaintextOnly, true, message.Confirmable, false, codes.BadOption},
-		{oscore.PlaintextAllowed, false, message.NonConfirmable, false, codes.Empty},
-		{oscore.PlaintextAllowed, true, message.NonConfirmable, false, codes.Empty},
+		{oscore.PlaintextAllowed, false, message.NonConfirmable, false, codes.BadRequest},
+		{oscore.PlaintextAllowed, true, message.NonConfirmable, false, codes.BadRequest},
+		{oscore.PlaintextDisabled, false, message.NonConfirmable, false, codes.BadRequest},
 	} {
 		errorResponses := test.errorResponses
 		name := fmt.Sprintf("policy %d error responses %v %v registered %v", test.policy, errorResponses, test.requestType, test.registered)
@@ -245,6 +246,9 @@ func TestOSCOREUDPEDHOCWithoutOSCORE(t *testing.T) {
 			require.NoError(t, err)
 			defer cc.ReleaseMessage(response)
 			require.Equal(t, test.want, response.Code())
+			if test.requestType == message.NonConfirmable {
+				require.Equal(t, message.NonConfirmable, response.Type())
+			}
 		})
 	}
 }

@@ -778,7 +778,7 @@ func (cc *Conn) respondToOSCOREProcessingError(req *pool.Message, processingErr 
 	_, requiresEchoRecovery := oscore.ReplayRecoveryEcho(processingErr)
 	if oscore.IsInternalProcessingError(processingErr) ||
 		(!req.HasOption(message.OSCORE) && !errors.Is(processingErr, oscore.ErrEDHOCWithoutOSCORE)) ||
-		(!cc.oscoreErrorResponses && !requiresEchoRecovery && !oscore.IsPlaintextEDHOCError(processingErr)) {
+		(!cc.oscoreErrorResponses && !requiresEchoRecovery && !errors.Is(processingErr, oscore.ErrEDHOCWithoutOSCORE)) {
 		return nil
 	}
 	resp := cc.AcquireMessage(req.Context())

@@ -1110,7 +1110,7 @@ func TestOSCORETCPEDHOCWithoutOSCORE(t *testing.T) {
 		{oscore.PlaintextAllowed, false, false, codes.BadRequest},
 		{oscore.PlaintextAllowed, false, true, codes.BadRequest},
 		{oscore.PlaintextAllowed, true, false, codes.BadRequest},
-		{oscore.PlaintextDisabled, false, false, codes.Empty},
+		{oscore.PlaintextDisabled, false, false, codes.BadRequest},
 		{oscore.PlaintextDisabled, true, false, codes.BadRequest},
 		{oscore.PlaintextOnly, false, false, codes.BadOption},
 		{oscore.PlaintextOnly, true, false, codes.BadOption},

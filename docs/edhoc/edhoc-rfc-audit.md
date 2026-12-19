@@ -16,7 +16,7 @@ One MUST is violated, in the CoAP adapter (#910): the Responder answers a receiv
 |---|---|---|---|---|---|
 | B-1 | high | 9528 §6, §6.1 | CoAP Responder answers a received error message (also ERR_CODE 0) with ERR_CODE 1 | #910 | open |
 | B-2 | medium | 9528 §5.3.3, §5.5.3; 9668 §4.1.3 | CoAP Initiator never sends an error message (message_2/message_4 failure, C_R == C_I) | #910 | open |
-| C-1 | low–medium | 9668 §3.3.1 step 1 | EDHOC option without OSCORE gets no 4.00 under PlaintextDisabled without OSCORE error responses, or for NON | #824/#911 | open |
+| C-1 | low–medium | 9668 §3.3.1 step 1 | EDHOC option without OSCORE gets no 4.00 under PlaintextDisabled without OSCORE error responses, or for NON | #824 | fixed in #824 |
 | D-1 | low–medium | 9528 §9.8 | Ephemeral keys and PRK_2e kept after their last use | #862 | open |
 | D-2 | low–medium | RFC 9052 §7.1; 9528 §9.2 | COSE_Key `alg`/`key_ops` ignored; a key declared for ECDH is accepted for signatures and vice versa | #861 | open |
 | C-3 | low | 9528 §3.3, A.2.3; 9668 §4.1.1 | Peer connection ID length checked only after the handshake (5.00 instead of 4.00) | #910 | open |
@@ -57,7 +57,7 @@ The Status column says where a finding is fixed. A pull request that fixes one c
 | CoAP transport, reverse message flow | 9528 App. A.2.2 | no | — |
 | Combined EDHOC + OSCORE request: server | 9668 §3.3 | yes | #824, #908, #910, #911 |
 | Combined EDHOC + OSCORE request: client | 9668 §3.2 | no, planned after #911 | — |
-| EDHOC option without OSCORE answered with 4.00 | 9668 §3.3.1 | yes, partly (C-1) | #824, #911 |
+| EDHOC option without OSCORE answered with 4.00 | 9668 §3.3.1 | yes | #824 |
 | 4.01 with Echo before message_1 is processed | 9528 §9.7 (MAY) | no (D-6) | — |
 | Web linking of the EDHOC resource | 9668 §6 | no | — |
 
@@ -104,7 +104,7 @@ OK: OSCORE Master Secret/Salt from the Exporter (labels 0/1, empty context, AEAD
 Not implemented (N/A): client side of the combined request (Initiate sends message_3 as its own request), reverse message flow (A.2.2), 4.01 + Echo (MAY), web linking (RFC 9668 §6).
 
 Findings:
-- C-1 (low–medium, RFC 9668 §3.3.1 step 1 MUST 4.00): with a hook, an EDHOC option without OSCORE gets no response under PlaintextDisabled when OSCORE error responses are off, and none for a NON request over UDP (pinned by udp/oscore_edhoc_test.go:181,185-186). Fix: always answer ErrEDHOCWithoutOSCORE with 4.00 (NON 4.00 for NON), or document the deviation.
+- C-1 (low–medium, RFC 9668 §3.3.1 step 1 MUST 4.00): with a hook, an EDHOC option without OSCORE gets no response under PlaintextDisabled when OSCORE error responses are off, and none for a NON request over UDP (pinned by udp/oscore_edhoc_test.go:181,185-186). Fix: always answer ErrEDHOCWithoutOSCORE with 4.00 (NON 4.00 for NON), or document the deviation. Fixed in #824: the transports always answer ErrEDHOCWithoutOSCORE with 4.00, and with a NON 4.00 for a NON request.
 - C-2 (low–medium, RFC 9528 §5.3.3/§5.5.3, RFC 9668 §4.1.3 MUST): Initiate never sends an EDHOC error message (documented, coap/initiator.go:58-61), also not when C_R == C_I (the abort happens, message2.go:168-170). Fix: best-effort POST of C_R || error message (Content-Format 65) when message_2/message_4 processing fails and C_R is known.
 - C-3 (low, §3.3.1 / RFC 9668 §4.1.1, A.2.3): the peer's connection ID is checked against the OSCORE ID length only in Session.OSCORE (session.go:119), after the whole handshake, and fails as 5.00 instead of a 4.00 client error; on the Initiator only after message_3 was sent. C_I is not checked against other in-progress Initiate calls or pending Responder C_Rs (collision is caught later by addLocked). Fix: reject an over-long C_I right after message_1 with 4.00/ERR_CODE 1 and check C_R before sending message_3.
 - C-4 (low, RFC 9668 §3.3.1 step 4): with Message4 set, a combined request gets 4.00 but the pending EDHOC session is not aborted (coap/responder.go:351-353). Fix: take/release the session for that C_R, or document.

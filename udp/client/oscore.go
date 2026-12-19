@@ -753,11 +753,13 @@ func shouldRespondToOSCOREProcessingError(
 ) bool {
 	if oscore.IsInternalProcessingError(processingErr) ||
 		(!req.HasOption(message.OSCORE) && !errors.Is(processingErr, oscore.ErrEDHOCWithoutOSCORE)) ||
-		(!sendProcessingErrors && !requiresEchoRecovery && !oscore.IsPlaintextEDHOCError(processingErr)) {
+		(!sendProcessingErrors && !requiresEchoRecovery && !errors.Is(processingErr, oscore.ErrEDHOCWithoutOSCORE)) {
 		return false
 	}
+	// RFC 9668 Section 3.3.1 requires 4.00 for EDHOC without OSCORE, also for
+	// a Non-confirmable request.
 	return req.Type() == message.Confirmable ||
-		requiresEchoRecovery && req.Type() == message.NonConfirmable
+		(requiresEchoRecovery || errors.Is(processingErr, oscore.ErrEDHOCWithoutOSCORE)) && req.Type() == message.NonConfirmable
 }
 
 func (cc *Conn) oscoreProcessingErrorResponseType(req *pool.Message) (message.Type, int32) {

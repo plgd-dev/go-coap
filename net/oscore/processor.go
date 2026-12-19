@@ -227,7 +227,9 @@ type OutgoingContextSelector func(request message.Message, contexts []*Context) 
 // the plaintext policy is not PlaintextOnly, a request that carries the EDHOC
 // option without the OSCORE option is rejected with ErrEDHOCWithoutOSCORE
 // (4.00 Bad Request), which also wraps ErrPlaintextDisabled under
-// PlaintextDisabled; see IsPlaintextEDHOCError.
+// PlaintextDisabled. RFC 9668 Section 3.3.1 requires that response, so TCP
+// and UDP send it even when OSCORE error responses are disabled, also for a
+// Non-confirmable request.
 type IncomingRequestHook func(processor *Processor, request message.Message) (message.Message, error)
 
 // PlaintextPolicy defines which incoming message protection modes a Processor
@@ -630,15 +632,6 @@ func (p *Processor) runIncomingHook(request message.Message) (message.Message, e
 func hasValidOuterKID(options message.Options) bool {
 	option, _, err := parseOSCOREOuter(options)
 	return err == nil && option.SenderIDSet
-}
-
-// IsPlaintextEDHOCError reports whether err rejects a request that carries the
-// EDHOC option without the OSCORE option on an endpoint that accepts
-// plaintext. RFC 9668 Section 3.3.1 requires a 4.00 Bad Request response, so
-// TCP, and UDP for Confirmable requests, send it even when OSCORE error
-// responses are disabled.
-func IsPlaintextEDHOCError(err error) bool {
-	return errors.Is(err, ErrEDHOCWithoutOSCORE) && !errors.Is(err, ErrPlaintextDisabled)
 }
 
 // IsInternalProcessingError reports whether processing failed because of a
