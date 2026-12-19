@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"time"
 
 	"github.com/plgd-dev/go-coap/v3/message"
@@ -52,32 +53,45 @@ type InitiatorConfig struct {
 // Initiate runs an EDHOC handshake as the EDHOC Initiator with the server
 // behind client, sending message_1 and message_3 to Path, and adds the
 // session's OSCORE context to cfg.Processor. When the server rejects the
-// selected cipher suite, Initiate starts again once with a suite the server
-// supports.
+// selected cipher suite in its answer to message_1, Initiate starts again
+// once with a suite the server supports. C_I must fit the OSCORE IDs of the
+// selected suite.
 //
 // Every context of the processor is also an outgoing one: once it holds
 // more than one, outgoing requests need an OutgoingContextSelector, which
 // can pick the returned context, or the caller removes a context the new one
-// replaces with RemoveContext. When Initiate rejects message_2 or message_4,
-// or a C_R that cannot be an OSCORE ID, it sends an EDHOC error message with
-// C_R to Path (RFC 9528, Sections 5.3.3, 5.5.3 and Appendix A.2.1) and
-// waits at most 5 seconds for the answer, which it ignores. It cannot when
-// message_2 fails before C_R is decrypted;
-// the server then drops the handshake after its HandshakeTimeout.
+// replaces with RemoveContext. When Initiate rejects message_2, the answer
+// to message_3 or a C_R that cannot be an OSCORE ID, it sends an EDHOC error
+// message with C_R to Path (RFC 9528, Sections 5.3.3, 5.5.3 and Appendix
+// A.2.1), unless the server sent one, and waits at most 5 seconds for the
+// answer, which it ignores. It cannot when message_2 fails before C_R is
+// decrypted; the server then drops the handshake after its
+// HandshakeTimeout. A message_4 from a server that is not expected to send
+// one (InitiatorConfig.Message4) is still checked.
 func Initiate(ctx context.Context, client Client, cfg InitiatorConfig) (*oscore.Context, error) {
-	if cfg.Config == nil || cfg.Processor == nil {
-		return nil, errors.New("edhoc: InitiatorConfig.Config and Processor are required")
+	if client == nil || cfg.Config == nil || cfg.Processor == nil {
+		return nil, errors.New("edhoc: client, InitiatorConfig.Config and Processor are required")
 	}
 	connID, err := freeInitiatorConnID(cfg)
 	if err != nil {
 		return nil, err
 	}
-	securityContext, err := initiate(ctx, client, cfg, connID)
-	var peerErr *edhoc.PeerError
-	if errors.As(err, &peerErr) && peerErr.Code == edhoc.ErrCodeWrongSelectedSuite {
-		securityContext, err = initiate(ctx, client, cfg, connID, peerErr.Suites...)
+	securityContext, retry, err := initiate(ctx, client, cfg, connID)
+	if retry != nil {
+		securityContext, _, err = initiate(ctx, client, cfg, connID, retry...)
 	}
 	return securityContext, err
+}
+
+// initiatorSuite returns the suite edhoc.NewInitiator selects from
+// cfg.Suites, given the suites the peer supports, if known.
+func initiatorSuite(cfg *edhoc.Config, peerSuites []edhoc.Suite) edhoc.Suite {
+	for _, s := range cfg.Suites {
+		if len(peerSuites) == 0 || slices.Contains(peerSuites, s) {
+			return s
+		}
+	}
+	return 0
 }
 
 // freeInitiatorConnID returns a C_I that is not the Recipient ID of a
@@ -99,13 +113,66 @@ func freeInitiatorConnID(cfg InitiatorConfig) ([]byte, error) {
 	return nil, errors.New("edhoc: no free connection identifier")
 }
 
-func initiate(ctx context.Context, client Client, cfg InitiatorConfig, connID []byte, peerSuites ...edhoc.Suite) (*oscore.Context, error) {
+// initiate runs one handshake. When the server rejects the selected suite in
+// its answer to message_1, it returns the suites the server supports.
+func initiate(
+	ctx context.Context,
+	client Client,
+	cfg InitiatorConfig,
+	connID []byte,
+	peerSuites ...edhoc.Suite,
+) (*oscore.Context, []edhoc.Suite, error) {
 	initiator, err := edhoc.NewInitiator(cfg.Config, connID, peerSuites...)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer initiator.Close()
+	// C_I becomes the Recipient ID of the OSCORE context.
+	if err = checkOSCOREIDLength(initiatorSuite(cfg.Config, peerSuites), connID, "C_I"); err != nil {
+		return nil, nil, err
+	}
 
+	retry, err := exchangeMessage1(ctx, client, initiator, len(peerSuites) == 0)
+	if err != nil {
+		return nil, retry, err
+	}
+
+	msg3, err := initiator.WriteMessage3()
+	if err != nil {
+		return nil, nil, err
+	}
+	session, err := initiator.Session()
+	if err != nil {
+		return nil, nil, err
+	}
+	_, peerConnID := session.ConnIDs()
+	// C_R becomes the Sender ID of the OSCORE context.
+	if err = checkOSCOREIDLength(session.Suite(), peerConnID, "C_R"); err != nil {
+		session.Close()
+		sendErrorMessage(ctx, client, peerConnID, err, nil)
+		return nil, nil, err
+	}
+	code, msg4, edhocPayload, err := post(ctx, client, append(cbor.AppendID(nil, peerConnID), msg3...))
+	if err != nil {
+		session.Close()
+		return nil, nil, fmt.Errorf("edhoc: send message_3: %w", err)
+	}
+	if !edhocPayload {
+		msg4 = nil
+	}
+	if err = readResponse3(initiator, code, msg4, cfg.Message4); err != nil {
+		session.Close()
+		sendErrorMessage(ctx, client, peerConnID, err, msg4)
+		return nil, nil, err
+	}
+	securityContext, err := addSessionContext(ctx, cfg.Processor, session, cfg.Established)
+	return securityContext, nil, err
+}
+
+// exchangeMessage1 sends message_1 and reads message_2. When the server
+// rejects the selected suite and canRetry is set, it returns the suites the
+// server supports.
+func exchangeMessage1(ctx context.Context, client Client, initiator *edhoc.Initiator, canRetry bool) ([]edhoc.Suite, error) {
 	msg1, err := initiator.WriteMessage1()
 	if err != nil {
 		return nil, err
@@ -120,51 +187,27 @@ func initiate(ctx context.Context, client Client, cfg InitiatorConfig, connID []
 	// An EDHOC error message is passed to ReadMessage2, which returns it as
 	// a *PeerError.
 	if _, err = initiator.ReadMessage2(ctx, msg2); err != nil {
-		sendErrorMessage(ctx, client, initiator.PeerConnID(), err)
+		sendErrorMessage(ctx, client, initiator.PeerConnID(), err, msg2)
+		var peerErr *edhoc.PeerError
+		if canRetry && errors.As(err, &peerErr) && peerErr.Code == edhoc.ErrCodeWrongSelectedSuite {
+			return peerErr.Suites, err
+		}
 		return nil, err
 	}
 	if code != codes.Changed {
 		return nil, fmt.Errorf("edhoc: server answered message_1 with %v", code)
 	}
-
-	msg3, err := initiator.WriteMessage3()
-	if err != nil {
-		return nil, err
-	}
-	session, err := initiator.Session()
-	if err != nil {
-		return nil, err
-	}
-	_, peerConnID := session.ConnIDs()
-	// C_R becomes the Sender ID of the OSCORE context.
-	if err = checkOSCOREIDLength(session.Suite(), peerConnID, "C_R"); err != nil {
-		session.Close()
-		sendErrorMessage(ctx, client, peerConnID, err)
-		return nil, err
-	}
-	code, msg4, edhocPayload, err := post(ctx, client, append(cbor.AppendID(nil, peerConnID), msg3...))
-	if err != nil {
-		session.Close()
-		return nil, fmt.Errorf("edhoc: send message_3: %w", err)
-	}
-	if !edhocPayload {
-		msg4 = nil
-	}
-	if err := readResponse3(initiator, code, msg4, cfg.Message4); err != nil {
-		session.Close()
-		sendErrorMessage(ctx, client, peerConnID, err)
-		return nil, err
-	}
-	return addSessionContext(ctx, cfg.Processor, session, cfg.Established)
+	return nil, nil
 }
 
 // readResponse3 checks the response to message_3: message_4 if message4 is
-// set, otherwise an empty 2.04 (Changed), or an EDHOC error message.
+// set, otherwise an empty 2.04 (Changed), or an EDHOC error message. A
+// message_4 that is not expected is checked too.
 func readResponse3(initiator *edhoc.Initiator, code codes.Code, payload []byte, message4 bool) error {
-	if code == codes.Changed && !message4 {
-		return nil
-	}
 	if len(payload) == 0 {
+		if code == codes.Changed && !message4 {
+			return nil
+		}
 		return fmt.Errorf("edhoc: server answered message_3 with %v", code)
 	}
 	// ReadMessage4 also returns an EDHOC error message as a *PeerError.
@@ -183,12 +226,16 @@ func readResponse3(initiator *edhoc.Initiator, code codes.Code, payload []byte, 
 const errorMessageTimeout = 5 * time.Second
 
 // sendErrorMessage sends the EDHOC error message for err with C_R peerConnID
-// to Path, if err calls for one and C_R is known, and ignores the answer.
-// Only an *edhoc.Error calls for one: an error message received from the
-// server does not (RFC 9528, Section 6).
-func sendErrorMessage(ctx context.Context, client Client, peerConnID []byte, err error) {
-	msg := edhoc.ErrorMessage(err)
-	if peerConnID == nil || msg == nil {
+// to Path, if C_R is known, and ignores the answer. An error that is not an
+// *edhoc.Error gets ERR_CODE 1. received is the message that failed: an
+// error message from the server, also a malformed one or one with ERR_CODE
+// 0, is never answered with one (RFC 9528, Section 6).
+func sendErrorMessage(ctx context.Context, client Client, peerConnID []byte, err error, received []byte) {
+	if peerConnID == nil || isErrorMessage(received) {
+		return
+	}
+	msg := errorMessage(err, "")
+	if msg == nil {
 		return
 	}
 	ctx, cancel := context.WithTimeout(ctx, errorMessageTimeout)

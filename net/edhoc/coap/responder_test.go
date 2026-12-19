@@ -89,8 +89,11 @@ func request(code codes.Code, format message.MediaType, payload []byte) *mux.Mes
 	return &mux.Message{Message: m, RouteParams: new(mux.RouteParams)}
 }
 
+// testPeer is the address of the peer that sends the fixture's requests.
+const testPeer = "192.0.2.1:5683"
+
 func (f *fixture) serve(payload []byte) (codes.Code, []byte) {
-	code, resp, _ := f.responder.serve(request(codes.POST, message.AppCIDEDHOCCBORSeq, payload), f.processor)
+	code, resp, _ := f.responder.serve(request(codes.POST, message.AppCIDEDHOCCBORSeq, payload), f.processor, testPeer)
 	return code, resp
 }
 
@@ -143,12 +146,12 @@ func TestNewResponderChecksConfig(t *testing.T) {
 
 func TestResponderRejectsRequest(t *testing.T) {
 	f := newFixture(t, ResponderConfig{})
-	code, payload, err := f.responder.serve(request(codes.GET, 0, nil), f.processor)
+	code, payload, err := f.responder.serve(request(codes.GET, 0, nil), f.processor, testPeer)
 	require.Equal(t, codes.MethodNotAllowed, code)
 	require.Nil(t, payload)
 	require.NoError(t, err)
 
-	code, payload, err = f.responder.serve(request(codes.POST, message.AppCBOR, []byte{cborTrue}), f.processor)
+	code, payload, err = f.responder.serve(request(codes.POST, message.AppCBOR, []byte{cborTrue}), f.processor, testPeer)
 	require.Equal(t, codes.UnsupportedMediaType, code)
 	require.Nil(t, payload)
 	require.NoError(t, err)
@@ -156,7 +159,7 @@ func TestResponderRejectsRequest(t *testing.T) {
 	// A one-byte C_R that should have been sent as an integer, an empty
 	// payload, and a C_R no handshake has.
 	for _, body := range [][]byte{{0x41, 0x05, 0x40}, {}, {0x44, 1, 2, 3, 4, 0x40}} {
-		code, payload, err = f.responder.serve(request(codes.POST, message.AppCIDEDHOCCBORSeq, body), f.processor)
+		code, payload, err = f.responder.serve(request(codes.POST, message.AppCIDEDHOCCBORSeq, body), f.processor, testPeer)
 		require.Error(t, err)
 		requireEDHOCError(t, code, payload)
 	}
@@ -166,7 +169,7 @@ func TestResponderRejectsRequest(t *testing.T) {
 	require.NoError(t, err)
 	msg1, err := initiator.WriteMessage1()
 	require.NoError(t, err)
-	code, _, err = f.responder.serve(request(codes.POST, 0, append([]byte{cborTrue}, msg1...)), f.processor)
+	code, _, err = f.responder.serve(request(codes.POST, 0, append([]byte{cborTrue}, msg1...)), f.processor, testPeer)
 	require.NoError(t, err)
 	require.Equal(t, codes.Changed, code)
 }
@@ -278,7 +281,7 @@ func TestResponderConnID(t *testing.T) {
 	require.NoError(t, err)
 	msg1, err := initiator.WriteMessage1()
 	require.NoError(t, err)
-	code, payload, err := f.responder.serve(request(codes.POST, message.AppCIDEDHOCCBORSeq, append([]byte{cborTrue}, msg1...)), f.processor)
+	code, payload, err := f.responder.serve(request(codes.POST, message.AppCIDEDHOCCBORSeq, append([]byte{cborTrue}, msg1...)), f.processor, testPeer)
 	require.Error(t, err)
 	require.Equal(t, codes.InternalServerError, code)
 	require.NotEmpty(t, payload)

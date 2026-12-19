@@ -89,7 +89,7 @@ func TestResponderConnIDLength(t *testing.T) {
 	require.NoError(t, err)
 	msg1, err := initiator.WriteMessage1()
 	require.NoError(t, err)
-	code, payload, err := long.responder.serve(request(codes.POST, message.AppCIDEDHOCCBORSeq, append([]byte{cborTrue}, msg1...)), long.processor)
+	code, payload, err := long.responder.serve(request(codes.POST, message.AppCIDEDHOCCBORSeq, append([]byte{cborTrue}, msg1...)), long.processor, testPeer)
 	require.Error(t, err)
 	require.Equal(t, codes.InternalServerError, code)
 	require.NotEmpty(t, payload)
@@ -120,7 +120,7 @@ func TestResponderContextNotAdded(t *testing.T) {
 		}})
 		req3 := f.start(0x01)
 		occupyRecipientID(t, f.processor, []byte{0x0a})
-		code, payload, err := f.responder.serve(request(codes.POST, message.AppCIDEDHOCCBORSeq, req3), f.processor)
+		code, payload, err := f.responder.serve(request(codes.POST, message.AppCIDEDHOCCBORSeq, req3), f.processor, testPeer)
 		require.Error(t, err)
 		require.Equal(t, codes.InternalServerError, code)
 		if message4 {
@@ -285,4 +285,248 @@ func TestInitiateRejectsLongConnID(t *testing.T) {
 	code, err := cbor.NewDecoder(rest).Int()
 	require.NoError(t, err)
 	require.Equal(t, int64(edhoc.ErrCodeUnspecified), code)
+}
+
+// serveFrom passes payload to the Responder as a request from the peer at
+// address peer.
+func (f *fixture) serveFrom(payload []byte, peer string) (codes.Code, []byte, error) {
+	return f.responder.serve(request(codes.POST, message.AppCIDEDHOCCBORSeq, payload), f.processor, peer)
+}
+
+// finishWithMessage4 runs a handshake with a Responder that sends message_4
+// and returns C_R, the Recipient ID of the Responder's new context.
+func (f *fixture) finishWithMessage4(connID byte) []byte {
+	f.t.Helper()
+	req3 := f.start(connID)
+	code, msg4 := f.serve(req3)
+	require.Equal(f.t, codes.Changed, code)
+	require.NotEmpty(f.t, msg4)
+	cR, err := cbor.NewDecoder(req3).ID()
+	require.NoError(f.t, err)
+	require.True(f.t, f.processor.HasRecipientID(cR))
+	return cR
+}
+
+// TestMessage4ErrorMessage: only a well-formed error message with an error
+// code, from the peer that sent message_3 and within HandshakeTimeout, ends
+// a session after message_4. It removes the context and is reported with
+// C_R.
+func TestMessage4ErrorMessage(t *testing.T) {
+	errMsg := edhoc.ErrorMessage(&edhoc.Error{Code: edhoc.ErrCodeUnspecified, Info: "bad message_4"})
+	t.Run("ignored", func(t *testing.T) {
+		f := newFixture(t, ResponderConfig{Message4: true})
+		cR := f.finishWithMessage4(0x01)
+		for name, msg := range map[string][]byte{
+			"success code":   {0x00, 0xf6},
+			"truncated":      {0x01},
+			"trailing bytes": append(bytes.Clone(errMsg), 0x00),
+		} {
+			code, payload, err := f.serveFrom(append(cbor.AppendID(nil, cR), msg...), testPeer)
+			require.Equal(t, codes.BadRequest, code, name)
+			require.Empty(t, payload, name)
+			require.Error(t, err, name)
+			var m4Err *Message4Error
+			require.NotErrorAs(t, err, &m4Err, name)
+			require.True(t, f.processor.HasRecipientID(cR), name)
+		}
+		// From another address.
+		_, payload, err := f.serveFrom(append(cbor.AppendID(nil, cR), errMsg...), "198.51.100.7:5683")
+		require.ErrorIs(t, err, errUnknownConnID)
+		require.Empty(t, payload)
+		require.True(t, f.processor.HasRecipientID(cR))
+
+		// The session still accepts the error message from its peer.
+		code, payload, err := f.serveFrom(append(cbor.AppendID(nil, cR), errMsg...), testPeer)
+		require.Equal(t, codes.BadRequest, code)
+		require.Empty(t, payload)
+		var m4Err *Message4Error
+		require.ErrorAs(t, err, &m4Err)
+		require.Equal(t, cR, m4Err.ConnID)
+		require.Equal(t, edhoc.ErrCodeUnspecified, m4Err.Peer.Code)
+		require.Equal(t, "bad message_4", m4Err.Peer.Info)
+		require.False(t, f.processor.HasRecipientID(cR))
+	})
+	t.Run("expired", func(t *testing.T) {
+		f := newFixture(t, ResponderConfig{Message4: true})
+		cR := f.finishWithMessage4(0x01)
+		f.now = f.now.Add(f.responder.cfg.HandshakeTimeout)
+		_, _, err := f.serveFrom(append(cbor.AppendID(nil, cR), errMsg...), testPeer)
+		require.ErrorIs(t, err, errUnknownConnID)
+		require.True(t, f.processor.HasRecipientID(cR))
+	})
+	t.Run("evicted", func(t *testing.T) {
+		f := newFixture(t, ResponderConfig{Message4: true, MaxHandshakes: 2})
+		first := f.finishWithMessage4(0x01)
+		f.now = f.now.Add(time.Second)
+		second := f.finishWithMessage4(0x02)
+		f.now = f.now.Add(time.Second)
+		third := f.finishWithMessage4(0x03)
+		// The oldest record was dropped at MaxHandshakes.
+		_, _, err := f.serveFrom(append(cbor.AppendID(nil, first), errMsg...), testPeer)
+		require.ErrorIs(t, err, errUnknownConnID)
+		require.True(t, f.processor.HasRecipientID(first))
+		for _, cR := range [][]byte{second, third} {
+			_, _, err = f.serveFrom(append(cbor.AppendID(nil, cR), errMsg...), testPeer)
+			var m4Err *Message4Error
+			require.ErrorAs(t, err, &m4Err)
+			require.False(t, f.processor.HasRecipientID(cR))
+		}
+	})
+}
+
+// TestSentMessage4EvictsEmptyConnID: an empty C_R, which is valid, is
+// evicted like any other when it is the oldest record.
+func TestSentMessage4EvictsEmptyConnID(t *testing.T) {
+	f := newFixture(t, ResponderConfig{Message4: true, MaxHandshakes: 2})
+	f.responder.storeSentMessage4([]byte{}, testPeer)
+	f.now = f.now.Add(time.Second)
+	f.responder.storeSentMessage4([]byte{0x01}, testPeer)
+	f.now = f.now.Add(time.Second)
+	f.responder.storeSentMessage4([]byte{0x02}, testPeer)
+	require.Len(t, f.responder.sentMessage4, 2)
+	require.NotContains(t, f.responder.sentMessage4, "")
+}
+
+// TestConnIDNotReusedAfterMessage4: a C_R that may still get an error
+// message for its message_4 is not given to a new session, even once its
+// context is gone, so that the error message cannot end the new session.
+func TestConnIDNotReusedAfterMessage4(t *testing.T) {
+	f := newFixture(t, ResponderConfig{Message4: true, ConnID: func() ([]byte, error) {
+		return []byte{0x0a}, nil
+	}})
+	cR := f.finishWithMessage4(0x01)
+	require.NoError(t, f.processor.RemoveContext(cR, nil))
+	initiator, err := edhoc.NewInitiator(f.initiator, []byte{0x02})
+	require.NoError(t, err)
+	msg1, err := initiator.WriteMessage1()
+	require.NoError(t, err)
+	code, _, err := f.serveFrom(append([]byte{cborTrue}, msg1...), testPeer)
+	require.Equal(t, codes.InternalServerError, code)
+	require.ErrorContains(t, err, "no free connection identifier")
+
+	// Once the record expires, C_R is free again.
+	f.now = f.now.Add(f.responder.cfg.HandshakeTimeout)
+	code, _, err = f.serveFrom(append([]byte{cborTrue}, msg1...), testPeer)
+	require.NoError(t, err)
+	require.Equal(t, codes.Changed, code)
+}
+
+// initiateThrough runs Initiate with a Responder that sends message_4 behind
+// a client that passes the answer to message_3 through answer3. It returns
+// the requests Initiate sent.
+func initiateThrough(t *testing.T, f *fixture, cfg InitiatorConfig, answer3 func(codes.Code, []byte) (codes.Code, []byte)) ([][]byte, error) {
+	t.Helper()
+	var requests [][]byte
+	client := clientFunc(func(payload []byte) (codes.Code, []byte) {
+		requests = append(requests, payload)
+		code, resp := f.serve(payload)
+		if len(requests) == 2 {
+			return answer3(code, resp)
+		}
+		return code, resp
+	})
+	cfg.Config = f.initiator
+	cfg.Processor = newInitiatorProcessor(t)
+	_, err := Initiate(t.Context(), client, cfg)
+	return requests, err
+}
+
+// TestInitiateErrorMessageRules: Initiate never answers an error message
+// with one, also a malformed one or one with ERR_CODE 0, and sends ERR_CODE
+// 1 for a failure that is not an *edhoc.Error. An error message in the
+// answer to message_3 does not start the handshake again, whatever its
+// ERR_CODE.
+func TestInitiateErrorMessageRules(t *testing.T) {
+	wrongSuite := edhoc.ErrorMessage(&edhoc.Error{Code: edhoc.ErrCodeWrongSelectedSuite, Suites: []edhoc.Suite{edhoc.Suite2}})
+	for _, test := range []struct {
+		name      string
+		code      codes.Code
+		payload   []byte
+		wantError bool // Initiate sends an error message
+	}{
+		{name: "success code", code: codes.BadRequest, payload: []byte{0x00, 0xf6}},
+		{name: "truncated", code: codes.BadRequest, payload: []byte{0x01}},
+		{name: "wrong selected suite", code: codes.BadRequest, payload: wrongSuite},
+		{name: "no message_4", code: codes.NotFound, wantError: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			f := newFixture(t, ResponderConfig{Message4: true})
+			requests, err := initiateThrough(t, f, InitiatorConfig{Message4: true}, func(codes.Code, []byte) (codes.Code, []byte) {
+				return test.code, test.payload
+			})
+			require.Error(t, err)
+			if !test.wantError {
+				require.Len(t, requests, 2)
+				return
+			}
+			require.Len(t, requests, 3)
+			_, rest := splitConnID(t, requests[2])
+			code, err := cbor.NewDecoder(rest).Int()
+			require.NoError(t, err)
+			require.Equal(t, int64(edhoc.ErrCodeUnspecified), code)
+		})
+	}
+}
+
+// TestInitiateUnexpectedMessage4: a message_4 that the Initiator does not
+// expect is still checked, and a corrupted one fails the handshake with an
+// error message, which ends the session on the server too.
+func TestInitiateUnexpectedMessage4(t *testing.T) {
+	for _, corrupt := range []bool{false, true} {
+		f := newFixture(t, ResponderConfig{Message4: true})
+		requests, err := initiateThrough(t, f, InitiatorConfig{}, func(code codes.Code, resp []byte) (codes.Code, []byte) {
+			if corrupt {
+				resp = bytes.Clone(resp)
+				resp[len(resp)-1] ^= 1
+			}
+			return code, resp
+		})
+		cR, _ := splitConnID(t, requests[1])
+		id, idErr := cbor.NewDecoder(cR).ID()
+		require.NoError(t, idErr)
+		if !corrupt {
+			require.NoError(t, err)
+			require.Len(t, requests, 2)
+			require.True(t, f.processor.HasRecipientID(id))
+			continue
+		}
+		require.Error(t, err)
+		require.Len(t, requests, 3)
+		require.False(t, f.processor.HasRecipientID(id))
+	}
+}
+
+// TestInitiateEmptyConnID: an empty C_R is a valid C_R, so a failed
+// message_4 is still reported to the server with it.
+func TestInitiateEmptyConnID(t *testing.T) {
+	f := newFixture(t, ResponderConfig{Message4: true, ConnID: func() ([]byte, error) { return []byte{}, nil }})
+	requests, err := initiateThrough(t, f, InitiatorConfig{Message4: true}, func(code codes.Code, resp []byte) (codes.Code, []byte) {
+		resp = bytes.Clone(resp)
+		resp[len(resp)-1] ^= 1
+		return code, resp
+	})
+	require.Error(t, err)
+	require.Len(t, requests, 3)
+	cR, _ := splitConnID(t, requests[2])
+	require.Equal(t, []byte{0x40}, cR)
+	require.False(t, f.processor.HasRecipientID([]byte{}))
+}
+
+// TestInitiateLongInitiatorConnID: a C_I too long to be an OSCORE Recipient
+// ID with the selected suite fails before message_1 is sent.
+func TestInitiateLongInitiatorConnID(t *testing.T) {
+	f := newFixture(t, ResponderConfig{})
+	n := edhoc.Suite2.MaxOSCOREIDLength() + 1
+	requests, err := initiateThrough(t, f, InitiatorConfig{ConnID: func() ([]byte, error) {
+		return bytes.Repeat([]byte{0x11}, n), nil
+	}}, func(code codes.Code, resp []byte) (codes.Code, []byte) { return code, resp })
+	require.ErrorContains(t, err, "C_I is longer")
+	require.Empty(t, requests)
+}
+
+// TestInitiateNilClient: Initiate needs a client.
+func TestInitiateNilClient(t *testing.T) {
+	f := newFixture(t, ResponderConfig{})
+	_, err := Initiate(t.Context(), nil, InitiatorConfig{Config: f.initiator, Processor: newInitiatorProcessor(t)})
+	require.Error(t, err)
 }

@@ -6,6 +6,7 @@ import (
 	"crypto/ecdh"
 	"crypto/rand"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -102,7 +103,13 @@ func newServer(t *testing.T, cfg edhoccoap.ResponderConfig) (*server, *mux.Route
 	t.Helper()
 	s := &server{sessions: &established{}, errs: make(chan error, 16)}
 	cfg.Established = s.sessions.record
-	cfg.Errors = func(err error) { s.errs <- err }
+	cfg.Errors = func(err error) {
+		select {
+		case s.errs <- err:
+		default:
+			t.Errorf("unexpected handshake failure: %v", err)
+		}
+	}
 	if cfg.MaxHandshakes == 0 {
 		cfg.MaxHandshakes = 4
 	}
@@ -261,7 +268,7 @@ func TestInitiateRetriesSuite(t *testing.T) {
 		Processor: clientProcessor,
 	})
 	require.NoError(t, err)
-	require.Equal(t, "protected=true", getResource(ctx, t, cc)[:len("protected=true")])
+	require.True(t, strings.HasPrefix(getResource(ctx, t, cc), "protected=true"))
 	// The first message_1 was rejected with the server's suites.
 	var peerErr *edhoc.Error
 	require.ErrorAs(t, <-srv.errs, &peerErr)
@@ -304,6 +311,11 @@ func TestInitiateRejected(t *testing.T) {
 			} else {
 				require.ErrorIs(t, err, edhoc.ErrUnknownCredential)
 				require.NotErrorAs(t, err, &peerErr)
+				// The server got the client's error message in place of
+				// message_3.
+				var serverErr *edhoc.PeerError
+				require.ErrorAs(t, <-srv.errs, &serverErr)
+				require.Equal(t, edhoc.ErrCodeUnknownCredential, serverErr.Code)
 			}
 			serverContexts, _ := srv.sessions.get()
 			require.Empty(t, serverContexts)
