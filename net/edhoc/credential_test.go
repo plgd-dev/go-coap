@@ -426,3 +426,12 @@ func TestNewX509AcceptsECDSAP256(t *testing.T) {
 		t.Errorf("NewX509 ID = %x, want the x5t of the certificate", cred.ID.Bytes())
 	}
 }
+
+// A zero-value public key is rejected, not a panic.
+func TestNewCCSZeroKey(t *testing.T) {
+	for _, pub := range []crypto.PublicKey{&ecdh.PublicKey{}, &ecdsa.PublicKey{}} {
+		if _, err := NewCCS("", []byte{1}, pub); err == nil {
+			t.Fatalf("NewCCS accepted a zero-value %T", pub)
+		}
+	}
+}

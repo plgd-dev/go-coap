@@ -12,6 +12,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"io"
+	"math"
 	"math/big"
 	"os"
 	"strings"
@@ -422,5 +423,22 @@ func TestX25519LowOrderPoint(t *testing.T) {
 	k, _ := s.GenerateKey()
 	if _, err := k.ECDH(pub); err == nil {
 		t.Fatal("ECDH with a low-order X25519 point succeeded")
+	}
+}
+
+// The plaintext limit leaves room for the tag in an int.
+func TestMaxPlaintextSize(t *testing.T) {
+	for _, id := range []int{0, 1, 2, 3, 4, 5, 6, 24, 25} {
+		s, ok := ByID(id)
+		if !ok {
+			continue
+		}
+		n := s.MaxPlaintextSize()
+		if n <= 0 || n > math.MaxInt-s.TagSize {
+			t.Fatalf("suite %d: MaxPlaintextSize = %d leaves no room for a %d-byte tag", id, n, s.TagSize)
+		}
+		if s.NonceSize == 13 && n != 1<<16-1 {
+			t.Fatalf("suite %d: MaxPlaintextSize = %d, want 65535", id, n)
+		}
 	}
 }

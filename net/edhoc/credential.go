@@ -353,12 +353,13 @@ func clonePublicKey(pub crypto.PublicKey) (crypto.PublicKey, error) {
 	case ed25519.PublicKey:
 		return ed25519.PublicKey(bytes.Clone(k)), nil
 	case *ecdh.PublicKey:
-		if k == nil {
+		// A zero value has no curve.
+		if k == nil || k.Curve() == nil {
 			return nil, errUnsupportedKey
 		}
 		return k.Curve().NewPublicKey(k.Bytes())
 	case *ecdsa.PublicKey:
-		if k == nil {
+		if k == nil || k.Curve == nil {
 			return nil, errUnsupportedKey
 		}
 		b, err := k.Bytes()
