@@ -22,12 +22,12 @@ import (
 // SessionContextLimit session contexts are held: at the limit,
 // AddSessionContext removes the oldest one, whose peer then has to run a new
 // key exchange. Once a session context is removed, the processor keeps its
-// sender key only among the last SessionContextLimit removed ones, and
-// AddContext and AddSessionContext reject those; past that, cfg must never be
-// added again: its keys would reuse AEAD nonces. Contexts added with NewProcessor or AddContext are not counted and
-// never expire. As with AddContext, every session context is also an outgoing
-// context, so with more than one context outgoing requests need an
-// OutgoingContextSelector.
+// sender key among the last 1024 removed ones, or SessionContextLimit if that
+// is more, and AddContext and AddSessionContext reject those. Past that, cfg
+// must never be added again: its keys would reuse AEAD nonces. Contexts added
+// with NewProcessor or AddContext are not counted and never expire. As with
+// AddContext, every session context is also an outgoing context, so with more
+// than one context outgoing requests need an OutgoingContextSelector.
 func (p *Processor) AddSessionContext(cfg ContextConfig) (*Context, error) {
 	if p.sessionLimit == 0 {
 		return nil, fmt.Errorf("%w: session contexts are not enabled", ErrInvalidContext)
@@ -52,27 +52,41 @@ func (p *Processor) AddSessionContext(cfg ContextConfig) (*Context, error) {
 		p.removeOldestSessionLocked()
 	}
 	p.sessionExpiry[context] = now.Add(p.sessionLifetime)
+	p.sessionOrder = append(p.sessionOrder, context)
 	return context, nil
 }
 
+// minRetiredSessionKeys is the least number of removed session contexts whose
+// sender keys the processor keeps rejecting.
+const minRetiredSessionKeys = 1024
+
 func (p *Processor) removeOldestSessionLocked() {
-	var oldest *Context
-	for context, expiry := range p.sessionExpiry {
-		if oldest == nil || expiry.Before(p.sessionExpiry[oldest]) {
-			oldest = context
-		}
-	}
+	oldest := p.sessionOrder[0]
 	p.removeLocked(keyForContext(oldest), oldest)
 }
 
 // retireSessionLocked forgets a removed session context's sender key, keeping
-// its fingerprint among the last sessionLimit retired ones.
+// its fingerprint among the last retiredLimit retired ones.
 func (p *Processor) retireSessionLocked(context *Context) {
 	delete(p.sessionExpiry, context)
+	if len(p.sessionOrder) > 0 && p.sessionOrder[0] == context {
+		p.sessionOrder[0] = nil
+		p.sessionOrder = p.sessionOrder[1:]
+	} else {
+		for i, session := range p.sessionOrder {
+			if session == context {
+				last := len(p.sessionOrder) - 1
+				copy(p.sessionOrder[i:], p.sessionOrder[i+1:])
+				p.sessionOrder[last] = nil
+				p.sessionOrder = p.sessionOrder[:last]
+				break
+			}
+		}
+	}
 	delete(p.senderContexts, context.senderContextFingerprint)
 	p.retiredSessions[context.senderContextFingerprint] = struct{}{}
 	p.retiredOrder = append(p.retiredOrder, context.senderContextFingerprint)
-	if len(p.retiredOrder) > p.sessionLimit {
+	if len(p.retiredOrder) > p.retiredLimit {
 		delete(p.retiredSessions, p.retiredOrder[0])
 		p.retiredOrder = p.retiredOrder[1:]
 	}
@@ -94,11 +108,12 @@ func (p *Processor) liveLocked(contexts []*Context, now time.Time) []*Context {
 	return live
 }
 
+// removeExpiredLocked removes the expired session contexts. They all have the
+// same lifetime, so sessionOrder is also ordered by expiry.
 func (p *Processor) removeExpiredLocked(now time.Time) {
-	for context := range p.sessionExpiry {
-		if p.expiredLocked(context, now) {
-			p.removeLocked(keyForContext(context), context)
-		}
+	for len(p.sessionOrder) > 0 && p.expiredLocked(p.sessionOrder[0], now) {
+		oldest := p.sessionOrder[0]
+		p.removeLocked(keyForContext(oldest), oldest)
 	}
 }
 

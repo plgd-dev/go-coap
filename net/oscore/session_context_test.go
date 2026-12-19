@@ -140,6 +140,11 @@ func TestProcessorSessionContextConfiguration(t *testing.T) {
 	if _, err := NewProcessor(ProcessorConfig{SessionContextLimit: 1, SessionContextLifetime: time.Minute}); err != nil {
 		t.Fatalf("PlaintextDisabled with session contexts only: %v", err)
 	}
+	// A processor that exchanges EDHOC through the allowlist gets its contexts
+	// later.
+	if _, err := NewProcessor(ProcessorConfig{PlaintextAllowlist: IsWellKnownEDHOC}); err != nil {
+		t.Fatalf("PlaintextDisabled with an allowlist only: %v", err)
+	}
 
 	_, server := pairedContexts(t, 0, 0)
 	disabled, err := NewProcessor(ProcessorConfig{Contexts: []*Context{server}})
@@ -285,16 +290,35 @@ func TestProcessorSessionContextRemovalForgetsSenderKey(t *testing.T) {
 	if err = processor.AddContext(sameKeysContext); !errors.Is(err, ErrInvalidContext) {
 		t.Fatalf("AddContext with a removed session context's keys error = %v, want ErrInvalidContext", err)
 	}
-	// The limit is 1, so one later removal pushes cfg's sender key out.
-	second, err := processor.AddSessionContext(sessionConfig(3))
+	// The session limit is 1, but later removals do not push cfg's sender key
+	// out: removed keys are kept up to minRetiredSessionKeys.
+	for i := byte(3); i < 6; i++ {
+		later, addErr := processor.AddSessionContext(sessionConfig(i))
+		if addErr != nil {
+			t.Fatal(addErr)
+		}
+		if err = processor.RemoveContext(later.RecipientID(), nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err = processor.AddSessionContext(cfg); !errors.Is(err, ErrInvalidContext) {
+		t.Fatalf("re-adding keys after later removals error = %v, want ErrInvalidContext", err)
+	}
+	if len(processor.retiredSessions) != 4 || len(processor.retiredOrder) != 4 {
+		t.Fatalf("retired sender keys = %d (%d ordered), want 4", len(processor.retiredSessions), len(processor.retiredOrder))
+	}
+	// Past retiredLimit removals, the oldest retired key is dropped.
+	processor.retiredLimit = 4
+	extra, err := processor.AddSessionContext(sessionConfig(6))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = processor.RemoveContext(second.RecipientID(), nil); err != nil {
+	if err = processor.RemoveContext(extra.RecipientID(), nil); err != nil {
 		t.Fatal(err)
 	}
-	if len(processor.retiredSessions) != 1 || len(processor.retiredOrder) != 1 {
-		t.Fatalf("retired sender keys = %d (%d ordered), want 1", len(processor.retiredSessions), len(processor.retiredOrder))
+	if _, retired := processor.retiredSessions[sameKeysContext.senderContextFingerprint]; retired ||
+		len(processor.retiredOrder) != 4 {
+		t.Fatalf("oldest retired sender key kept: %d ordered, want 4", len(processor.retiredOrder))
 	}
 
 	// An application context keeps its sender key after removal.
@@ -311,6 +335,16 @@ func TestProcessorSessionContextRemovalForgetsSenderKey(t *testing.T) {
 }
 
 func TestProcessorSessionContextLimitRemovesOldest(t *testing.T) {
+	// With a clock that does not move, the order of the AddSessionContext
+	// calls still decides which session context is the oldest.
+	for _, step := range []time.Duration{time.Second, 0} {
+		t.Run(step.String(), func(t *testing.T) {
+			testSessionContextLimitRemovesOldest(t, step)
+		})
+	}
+}
+
+func testSessionContextLimitRemovesOldest(t *testing.T, step time.Duration) {
 	processor, err := NewProcessor(ProcessorConfig{
 		SessionContextLimit:     2,
 		SessionContextLifetime:  time.Minute,
@@ -328,7 +362,7 @@ func TestProcessorSessionContextLimitRemovesOldest(t *testing.T) {
 			t.Fatal(addErr)
 		}
 		added = append(added, context)
-		now = now.Add(time.Second)
+		now = now.Add(step)
 	}
 	if len(processor.sessionExpiry) != 2 || len(processor.senderContexts) != 2 {
 		t.Fatalf("at the limit: %d session contexts, %d sender keys; want 2 and 2",
@@ -381,19 +415,24 @@ func TestProcessorSessionContextsConcurrentWithProcessing(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The peers are made here: t.Fatal must not be called from a worker.
+	peers := make([]*Context, 200)
+	for id := range peers {
+		peers[id] = peerOf(t, sessionConfig(byte(id)))
+	}
 	var wg sync.WaitGroup
 	for worker := byte(0); worker < 4; worker++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			for i := byte(0); i < 50; i++ {
-				cfg := sessionConfig(worker*50 + i)
-				context, err := processor.AddSessionContext(cfg)
+				id := worker*50 + i
+				context, err := processor.AddSessionContext(sessionConfig(id))
 				if err != nil {
 					t.Errorf("AddSessionContext: %v", err)
 					return
 				}
-				request, _, err := peerOf(t, cfg).ProtectRequest(message.Message{Code: codes.GET, Token: message.Token{i}})
+				request, _, err := peers[id].ProtectRequest(message.Message{Code: codes.GET, Token: message.Token{i}})
 				if err != nil {
 					t.Errorf("protect: %v", err)
 					return
@@ -407,4 +446,34 @@ func TestProcessorSessionContextsConcurrentWithProcessing(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+	processor.mu.RLock()
+	defer processor.mu.RUnlock()
+	if len(processor.sessionExpiry) > 4 || len(processor.sessionOrder) != len(processor.sessionExpiry) ||
+		len(processor.retiredOrder) != len(processor.retiredSessions) {
+		t.Fatalf("%d session contexts (%d ordered), %d retired sender keys (%d ordered); want at most 4 and matching orders",
+			len(processor.sessionExpiry), len(processor.sessionOrder), len(processor.retiredSessions), len(processor.retiredOrder))
+	}
+}
+
+// A session context is removed when it expires, so RemoveContext then reports
+// ErrNoSecurityContext and the context is gone.
+func TestProcessorRemoveExpiredSessionContext(t *testing.T) {
+	processor, err := NewProcessor(ProcessorConfig{SessionContextLimit: 2, SessionContextLifetime: time.Minute})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(1000, 0)
+	processor.now = func() time.Time { return now }
+	context, err := processor.AddSessionContext(sessionConfig(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(time.Minute)
+	if err = processor.RemoveContext(context.RecipientID(), nil); !errors.Is(err, ErrNoSecurityContext) {
+		t.Fatalf("RemoveContext of an expired session context error = %v, want ErrNoSecurityContext", err)
+	}
+	if len(processor.sessionExpiry) != 0 || len(processor.sessionOrder) != 0 || len(processor.contexts) != 0 ||
+		len(processor.senderContexts) != 0 || len(processor.retiredOrder) != 1 {
+		t.Fatalf("expired session context kept")
+	}
 }
