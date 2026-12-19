@@ -137,6 +137,9 @@ func (h *handshake) lookupPeer(ctx context.Context, id IDCred, ead []EAD, ownCon
 		ConnID:     bytes.Clone(ownConnID),
 		PeerConnID: bytes.Clone(peerConnID),
 	})
+	if h.closed {
+		return nil, ErrWrongState
+	}
 	if errors.Is(err, ErrUnknownCredential) {
 		return nil, &Error{Code: ErrCodeUnknownCredential, Info: "looking up the peer credential", err: err}
 	}
@@ -147,11 +150,11 @@ func (h *handshake) lookupPeer(ctx context.Context, id IDCred, ead []EAD, ownCon
 	if err != nil {
 		return nil, wrapf(err, "looking up the peer credential")
 	}
-	if h.closed {
-		return nil, ErrWrongState
-	}
-	// The application may reuse its buffer once the callback has returned.
+	// The application may reuse its buffers once the callback has returned.
 	cred.Raw = bytes.Clone(cred.Raw)
+	if pub, err := clonePublicKey(cred.PublicKey); err == nil {
+		cred.PublicKey = pub
+	}
 	if len(cred.Raw) == 0 {
 		return nil, failf("peer credential is empty")
 	}

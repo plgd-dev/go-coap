@@ -3,6 +3,7 @@ package edhoc
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/rand"
 	"errors"
@@ -134,18 +135,17 @@ func TestCallbacksGetCopies(t *testing.T) {
 	}
 }
 
-// A writer fails on an EAD label the peer cannot read.
+// A write given an EAD label the peer cannot read fails without ending the
+// handshake: it can be called again.
 func TestWriteUnreadableEADLabel(t *testing.T) {
 	bad := EAD{Label: math.MinInt}
-	i, _, _, _ := newPair(t) //nolint:dogsled // Only the Initiator is needed.
+	i, r, _, _ := newPair(t)
 	if _, err := i.WriteMessage1(bad); err == nil {
 		t.Fatal("WriteMessage1 accepted EAD label math.MinInt")
 	}
-
-	i, r, _, _ := newPair(t)
 	msg1, err := i.WriteMessage1()
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("WriteMessage1 after a rejected EAD label: %v", err)
 	}
 	if _, err = r.ReadMessage1(t.Context(), msg1); err != nil {
 		t.Fatal(err)
@@ -153,16 +153,19 @@ func TestWriteUnreadableEADLabel(t *testing.T) {
 	if _, err = r.WriteMessage2(pairCR, bad); err == nil {
 		t.Fatal("WriteMessage2 accepted EAD label math.MinInt")
 	}
-
-	i, _ = throughMessage2(t)
+	msg2, err := r.WriteMessage2(pairCR)
+	if err != nil {
+		t.Fatalf("WriteMessage2 after a rejected EAD label: %v", err)
+	}
+	if _, err = i.ReadMessage2(t.Context(), msg2); err != nil {
+		t.Fatal(err)
+	}
 	if _, err = i.WriteMessage3(bad); err == nil {
 		t.Fatal("WriteMessage3 accepted EAD label math.MinInt")
 	}
-
-	i, r = throughMessage2(t)
 	msg3, err := i.WriteMessage3()
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("WriteMessage3 after a rejected EAD label: %v", err)
 	}
 	if _, err = r.ReadMessage3(t.Context(), msg3); err != nil {
 		t.Fatal(err)
@@ -170,15 +173,21 @@ func TestWriteUnreadableEADLabel(t *testing.T) {
 	if _, err = r.WriteMessage4(bad); err == nil {
 		t.Fatal("WriteMessage4 accepted EAD label math.MinInt")
 	}
-	if _, err = r.Session(); !errors.Is(err, ErrWrongState) {
-		t.Fatalf("Session after WriteMessage4 failed: %v, want ErrWrongState", err)
+	if _, err = r.Session(); err != nil {
+		t.Fatalf("Session after a rejected EAD label: %v", err)
+	}
+	msg4, err := r.WriteMessage4()
+	if err != nil {
+		t.Fatalf("WriteMessage4 after a rejected EAD label: %v", err)
+	}
+	if _, err = i.ReadMessage4(msg4); err != nil {
+		t.Fatal(err)
 	}
 }
 
-// throughMessage2 returns an Initiator and a Responder that have exchanged
-// message_1 and message_2.
-func throughMessage2(t *testing.T) (*Initiator, *Responder) {
-	t.Helper()
+// OSCORE on a closed session returns ErrWrongState, even if a connection
+// identifier is too long to be an OSCORE ID.
+func TestOSCOREClosedSession(t *testing.T) {
 	i, r, _, _ := newPair(t)
 	msg1, err := i.WriteMessage1()
 	if err != nil {
@@ -187,28 +196,32 @@ func throughMessage2(t *testing.T) (*Initiator, *Responder) {
 	if _, err = r.ReadMessage1(t.Context(), msg1); err != nil {
 		t.Fatal(err)
 	}
-	msg2, err := r.WriteMessage2(pairCR)
+	// Suite 2 uses AES-CCM: OSCORE IDs are at most 7 bytes.
+	msg2, err := r.WriteMessage2(make([]byte, 8))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err = i.ReadMessage2(t.Context(), msg2); err != nil {
 		t.Fatal(err)
 	}
-	return i, r
-}
-
-// OSCORE on a closed session returns ErrWrongState, even if a connection
-// identifier is too long to be an OSCORE ID.
-func TestOSCOREClosedSession(t *testing.T) {
-	suite, _ := suiteByID(Suite2)
-	s := &Session{suite: suite, cI: make([]byte, 8), cR: []byte{1}}
-	if _, err := s.OSCORE(); !errors.Is(err, ErrWrongState) {
+	if _, err = i.WriteMessage3(); err != nil {
+		t.Fatal(err)
+	}
+	s, err := i.Session()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.OSCORE(); err == nil || errors.Is(err, ErrWrongState) {
+		t.Fatalf("OSCORE with an 8-byte C_R: %v, want the ID length error", err)
+	}
+	s.Close()
+	if _, err = s.OSCORE(); !errors.Is(err, ErrWrongState) {
 		t.Fatalf("OSCORE on a closed session: %v, want ErrWrongState", err)
 	}
 }
 
-// A malformed Ed25519 key is rejected, not a panic.
-func TestShortEd25519Key(t *testing.T) {
+// A malformed Ed25519 or a nil private key is rejected, not a panic.
+func TestMalformedSignatureKey(t *testing.T) {
 	pub, _, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -217,14 +230,57 @@ func TestShortEd25519Key(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = NewInitiator(&Config{
-		Method:         MethodSignSign,
-		Suites:         []Suite{Suite0},
-		Credential:     cred,
-		Key:            ed25519.PrivateKey(make([]byte, 10)),
-		PeerCredential: lookup(cred),
-	}, []byte{1})
-	if err == nil {
-		t.Fatal("NewInitiator accepted a 10-byte Ed25519 key")
+	short := ed25519.PrivateKey(make([]byte, 10))
+	for _, key := range []any{short, &short, (*ed25519.PrivateKey)(nil), (*ecdsa.PrivateKey)(nil)} {
+		_, err = NewInitiator(&Config{
+			Method:         MethodSignSign,
+			Suites:         []Suite{Suite0},
+			Credential:     cred,
+			Key:            key,
+			PeerCredential: lookup(cred),
+		}, []byte{1})
+		if err == nil {
+			t.Fatalf("NewInitiator accepted key %T", key)
+		}
+	}
+}
+
+// Close called from the Responder's PeerCredential ends the handshake, and
+// ErrWrongState wins over an error the callback then returns.
+func TestCloseInResponderPeerCredential(t *testing.T) {
+	for _, fail := range []bool{false, true} {
+		i, r, _, cfgR := newPair(t)
+		peer := cfgR.PeerCredential
+		cfgR.PeerCredential = func(ctx context.Context, p *PeerInfo) (Credential, error) {
+			r.Close()
+			if fail {
+				return Credential{}, errors.New("lookup failed")
+			}
+			return peer(ctx, p)
+		}
+		msg1, err := i.WriteMessage1()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = r.ReadMessage1(t.Context(), msg1); err != nil {
+			t.Fatal(err)
+		}
+		msg2, err := r.WriteMessage2(pairCR)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = i.ReadMessage2(t.Context(), msg2); err != nil {
+			t.Fatal(err)
+		}
+		msg3, err := i.WriteMessage3()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = r.ReadMessage3(t.Context(), msg3); !errors.Is(err, ErrWrongState) {
+			t.Fatalf("ReadMessage3 after Close in PeerCredential (callback error %v): %v, want ErrWrongState", fail, err)
+		}
+		if _, err = r.Session(); err == nil {
+			t.Fatal("Session after Close in PeerCredential succeeded")
+		}
 	}
 }

@@ -2,6 +2,7 @@ package edhoc
 
 import (
 	"bytes"
+	"fmt"
 	"math"
 	"slices"
 
@@ -22,11 +23,12 @@ func cloneEAD(items []EAD) []EAD {
 }
 
 // checkEAD fails if an item has a label the peer cannot read: readEAD
-// rejects math.MinInt.
+// rejects math.MinInt. The error is the caller's: it does not end the
+// handshake, and no error message is sent for it.
 func checkEAD(items []EAD) error {
 	for _, e := range items {
 		if e.Label == math.MinInt {
-			return failf("EAD label %d is not supported", e.Label)
+			return fmt.Errorf("edhoc: EAD label %d is not supported", e.Label)
 		}
 	}
 	return nil

@@ -359,7 +359,8 @@ func clonePublicKey(pub crypto.PublicKey) (crypto.PublicKey, error) {
 		}
 		return k.Curve().NewPublicKey(k.Bytes())
 	case *ecdsa.PublicKey:
-		if k == nil || k.Curve == nil {
+		// Bytes panics when X or Y is nil.
+		if k == nil || k.Curve == nil || k.X == nil || k.Y == nil { //nolint:staticcheck // SA1019: only checked for nil.
 			return nil, errUnsupportedKey
 		}
 		b, err := k.Bytes()

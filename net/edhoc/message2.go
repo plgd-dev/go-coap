@@ -17,8 +17,8 @@ import (
 // active session. Session.OSCORE fails if it is longer than the suite's AEAD
 // nonce length minus 6 bytes (RFC 8613, Section 3.3).
 //
-// If connID equals C_I, WriteMessage2 returns an error and can be called
-// again with another connID. Any other error ends the session.
+// If connID equals C_I or an EAD label is not valid, WriteMessage2 returns an
+// error and can be called again. Any other error ends the session.
 func (r *Responder) WriteMessage2(connID []byte, ead ...EAD) ([]byte, error) {
 	if r.state != responderReadMessage1 {
 		return nil, ErrWrongState
@@ -27,7 +27,7 @@ func (r *Responder) WriteMessage2(connID []byte, ead ...EAD) ([]byte, error) {
 		return nil, errors.New("edhoc: C_R must differ from C_I")
 	}
 	if err := checkEAD(ead); err != nil {
-		return nil, r.fail(err)
+		return nil, err
 	}
 	r.h.cR = bytes.Clone(connID)
 	msg, err := r.writeMessage2(ead)

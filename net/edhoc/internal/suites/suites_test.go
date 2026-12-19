@@ -426,7 +426,7 @@ func TestX25519LowOrderPoint(t *testing.T) {
 	}
 }
 
-// The plaintext limit leaves room for the tag in an int.
+// The plaintext limit leaves room for the tag in an int32.
 func TestMaxPlaintextSize(t *testing.T) {
 	for _, id := range []int{0, 1, 2, 3, 4, 5, 6, 24, 25} {
 		s, ok := ByID(id)
@@ -434,7 +434,7 @@ func TestMaxPlaintextSize(t *testing.T) {
 			continue
 		}
 		n := s.MaxPlaintextSize()
-		if n <= 0 || n > math.MaxInt-s.TagSize {
+		if n <= 0 || n > math.MaxInt32-s.TagSize {
 			t.Fatalf("suite %d: MaxPlaintextSize = %d leaves no room for a %d-byte tag", id, n, s.TagSize)
 		}
 		if s.NonceSize == 13 && n != 1<<16-1 {

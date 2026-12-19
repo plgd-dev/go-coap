@@ -16,7 +16,7 @@ func (i *Initiator) WriteMessage1(ead ...EAD) ([]byte, error) {
 		return nil, ErrWrongState
 	}
 	if err := checkEAD(ead); err != nil {
-		return nil, i.fail(err)
+		return nil, err
 	}
 	h := &i.h
 	x, err := h.ephemeral()

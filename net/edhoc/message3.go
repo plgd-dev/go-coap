@@ -13,7 +13,7 @@ func (i *Initiator) WriteMessage3(ead ...EAD) ([]byte, error) {
 		return nil, ErrWrongState
 	}
 	if err := checkEAD(ead); err != nil {
-		return nil, i.fail(err)
+		return nil, err
 	}
 	msg, err := i.writeMessage3(ead)
 	if err != nil {

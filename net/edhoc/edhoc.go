@@ -90,8 +90,9 @@ type DHKey interface {
 }
 
 // An EAD is an external authorization data item (RFC 9528, Section 3.8). A
-// negative Label marks the item as critical. Value is nil when the item has
-// no ead_value.
+// negative Label marks the item as critical; Label 0 is padding. Value is
+// nil when the item has no ead_value. math.MinInt is not a valid Label: a
+// write that is given it returns an error without ending the handshake.
 type EAD struct {
 	Label int
 	Value []byte
@@ -271,9 +272,21 @@ func (c *Config) keyFits(id Suite, signs bool) bool {
 // kind the method needs.
 func (c *Config) signerOrDHPublic(signs bool) crypto.PublicKey {
 	if signs {
-		// ed25519.PrivateKey.Public panics on a key of the wrong length.
-		if k, ok := c.Key.(ed25519.PrivateKey); ok && len(k) != ed25519.PrivateKeySize {
-			return nil
+		// Public panics on an Ed25519 key of the wrong length and on a nil
+		// pointer.
+		switch k := c.Key.(type) {
+		case ed25519.PrivateKey:
+			if len(k) != ed25519.PrivateKeySize {
+				return nil
+			}
+		case *ed25519.PrivateKey:
+			if k == nil || len(*k) != ed25519.PrivateKeySize {
+				return nil
+			}
+		case *ecdsa.PrivateKey:
+			if k == nil {
+				return nil
+			}
 		}
 		if k, ok := c.Key.(crypto.Signer); ok {
 			return k.Public()
