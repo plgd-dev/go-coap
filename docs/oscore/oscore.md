@@ -1,8 +1,8 @@
 # OSCORE (RFC 8613)
 
 OSCORE protects CoAP request and response messages end to end using
-application-provisioned security contexts. It supports the four AES-CCM
-algorithm suites with a 13-byte nonce described below. Contexts are
+application-provisioned security contexts. It supports the AES-CCM, AES-GCM
+and ChaCha20-Poly1305 algorithms described below. Contexts are
 pre-established; OSCORE does not perform key establishment or identity
 provisioning.
 
@@ -16,25 +16,46 @@ boundaries and test scope.
 Set `ContextConfig.Algorithm` to the same COSE algorithm on both peers. Its
 zero value preserves the existing AES-CCM-16-64-128 default:
 
-| Go constant | COSE ID | Key | Tag |
-|---|---:|---:|---:|
-| `AEADAlgorithmAESCCM16_64_128` | 10 | 128 bits | 64 bits |
-| `AEADAlgorithmAESCCM16_64_256` | 11 | 256 bits | 64 bits |
-| `AEADAlgorithmAESCCM16_128_128` | 30 | 128 bits | 128 bits |
-| `AEADAlgorithmAESCCM16_128_256` | 31 | 256 bits | 128 bits |
+| Go constant | COSE ID | Key | Tag | Nonce | Max ID |
+|---|---:|---:|---:|---:|---:|
+| `AEADAlgorithmA128GCM` | 1 | 128 bits | 128 bits | 12 bytes | 6 bytes |
+| `AEADAlgorithmA192GCM` | 2 | 192 bits | 128 bits | 12 bytes | 6 bytes |
+| `AEADAlgorithmA256GCM` | 3 | 256 bits | 128 bits | 12 bytes | 6 bytes |
+| `AEADAlgorithmAESCCM16_64_128` | 10 | 128 bits | 64 bits | 13 bytes | 7 bytes |
+| `AEADAlgorithmAESCCM16_64_256` | 11 | 256 bits | 64 bits | 13 bytes | 7 bytes |
+| `AEADAlgorithmAESCCM64_64_128` | 12 | 128 bits | 64 bits | 7 bytes | 1 byte |
+| `AEADAlgorithmAESCCM64_64_256` | 13 | 256 bits | 64 bits | 7 bytes | 1 byte |
+| `AEADAlgorithmChaCha20Poly1305` | 24 | 256 bits | 128 bits | 12 bytes | 6 bytes |
+| `AEADAlgorithmAESCCM16_128_128` | 30 | 128 bits | 128 bits | 13 bytes | 7 bytes |
+| `AEADAlgorithmAESCCM16_128_256` | 31 | 256 bits | 128 bits | 13 bytes | 7 bytes |
+| `AEADAlgorithmAESCCM64_128_128` | 32 | 128 bits | 128 bits | 7 bytes | 1 byte |
+| `AEADAlgorithmAESCCM64_128_256` | 33 | 256 bits | 128 bits | 7 bytes | 1 byte |
+
+The Common IV and AEAD nonce have the algorithm's nonce length, and Sender and
+Recipient IDs are at most the nonce length minus 6 bytes (RFC 8613 Section
+3.3).
 
 For example, select `oscore.AEADAlgorithmAESCCM16_128_256` in both peers'
-`ContextConfig` values. Algorithm 10 is the default. Algorithm 11 has a
-64-bit authentication tag and therefore
-offers less forgery resistance than the 128-bit-tag variants. Peers must use
-matching algorithms; mismatches fail authentication. Other COSE AEAD suites
-and AES-CCM variants that require a nonce other than 13 bytes are unsupported.
+`ContextConfig` values. Algorithm 10 is the default. Algorithms with a
+64-bit authentication tag offer less forgery resistance than the 128-bit-tag
+variants. Peers must use matching algorithms; mismatches fail authentication.
+Other COSE AEAD algorithms are unsupported.
 
-AES-256 with a 128-bit CCM tag (algorithm 31) is the strongest supported
-choice against generic quantum search over the symmetric key: Grover's
-algorithm is commonly estimated to reduce AES-256's effective key-search
-strength to about 128 bits. This is not a claim that the complete OSCORE
-deployment is post-quantum secure. OSCORE here uses HKDF-SHA-256 and
+Set `ContextConfig.HKDFHash` to the same `crypto.SHA256`, `crypto.SHA384` or
+`crypto.SHA512` on both peers to select the HKDF hash; the zero value selects SHA-256, the
+RFC 8613 default. Other hashes are rejected with `ErrUnsupportedHKDFHash`.
+SHAKE256, which EDHOC cipher suite 25 uses, is not supported.
+
+As part of the added algorithm support, `ErrPlaintextTooLarge` now describes
+an exceedance of the selected AEAD plaintext limit, rather than only an
+"AES-CCM limit". Existing code should compare the exported error with
+`errors.Is`; the human-readable string changed.
+
+Algorithms with a 256-bit key and a 128-bit tag (3, 24, 31 and 33) are the
+strongest supported choices against generic quantum search over the symmetric
+key: Grover's algorithm is commonly estimated to reduce a 256-bit key's
+effective search strength to about 128 bits. This is not a claim that the
+complete OSCORE deployment is post-quantum secure. OSCORE here uses HKDF and
 application-provisioned master secrets, not a post-quantum key-establishment
 protocol; the security of provisioning and any external key exchange remains
 separate.
@@ -116,6 +137,82 @@ with reset sender sequence state is not.
 same Context instance that created the supplied Exchange. An Exchange remains
 usable for an in-flight response after that Context is removed from the
 Processor.
+
+`ProcessorConfig.IncomingRequestHook` runs for each incoming OSCORE-protected
+request before the context lookup, so a key establishment mechanism outside
+this package can create the context from the request itself, such as the
+RFC 9668 EDHOC + OSCORE request. The hook receives the Processor, adds any new
+context with `AddContext`, and returns the request to unprotect. Only the
+returned options and payload are used; the options passed in are a copy owned
+by the hook, while the token and payload share memory with the caller and must
+not be modified in place. The context is then looked up by the returned
+request's OSCORE option. The hook runs for every request whose OSCORE option and
+outer options are valid and whose OSCORE option carries a KID, whether or not
+it carries the EDHOC option. This is before authentication: a peer can invoke
+the hook with an unauthenticated request and arbitrary payload. An
+EDHOC-specific hook should return immediately when EDHOC is absent and bound
+the work it performs on untrusted input. Hooks must be safe for concurrent
+use; a panic in the hook is not recovered. `AddContext` rejects a context whose
+recipient ID and ID Context already exist; it does not replace the existing
+context. Hook errors are returned from `ProcessIncomingRequest` and classified
+by `ProcessingErrorCode`; `ErrInvalidContext` and `ErrInvalidReplayState`, such
+as from `AddContext`, are treated as internal processing errors.
+
+The hook runs before the OSCORE replay and integrity checks, so replay
+protection for the data it acts on, such as EDHOC message_3, is the hook's
+job. A context the hook adds stays in the Processor when the later OSCORE
+processing fails: RFC 9668 Section 3.3.1 establishes the context before the
+request is decrypted and applies only the RFC 8613 error handling when
+decryption fails. The hook owner is responsible for expiring or removing such
+contexts with `RemoveContext` if they are no longer useful.
+
+The Processor provides the hook point, not an RFC 9668 EDHOC implementation.
+For a combined request, the hook implementer must perform the RFC 9668
+Section 3.3.1 processing, in particular:
+
+1. Validate and parse the `COMB_PAYLOAD` structure. Reject malformed payloads
+   with the required 4.00 Bad Request behavior.
+2. Use the OSCORE option's KID to identify the EDHOC connection identifier
+   (`C_R`) according to the negotiated profile.
+3. Extract `message_3`, authenticate and process it, and enforce freshness and
+   one-time processing. Reject profiles that require `message_4` when the
+   combined exchange does not support it.
+4. On successful EDHOC authentication, derive the OSCORE context and add it
+   using `AddContext`. Do not add a context for unauthenticated EDHOC input.
+5. Extract the OSCORE ciphertext and return the reconstructed CoAP request for
+   normal OSCORE processing: remove the EDHOC option, remove `message_3` from
+   the payload, and preserve the OSCORE option and remaining request fields.
+
+The hook API returns an error, not a response: transports can map that error
+to a generic OSCORE processing-error response, but cannot use the hook to send
+the RFC 9668 EDHOC error message (code 1, with
+`application/edhoc+cbor-seq`, unprotected). Applications requiring that
+protocol-specific error response must provide that response path separately;
+the generic hook-error mapping does not satisfy this EDHOC requirement.
+
+For incoming requests using UDP Outer Blockwise, the server reassembles the
+outer blocks before OSCORE processing. The hook therefore receives the
+reassembled combined payload once, with message_3 and the OSCORE ciphertext
+together.
+
+The EDHOC option (21) is Class U. A protected request that carries it more than
+once, or still carries it after the hook, fails with
+`ErrUnprocessedEDHOCOption`, which `ProcessingErrorCode` maps to 4.02 Bad
+Option. The same 4.02 response applies if EDHOC is incorrectly encoded as an
+inner option in the encrypted request. A non-empty EDHOC option value is
+retained by option decoding, so a hook must ignore its contents as required by
+RFC 9668.
+With a hook and a plaintext policy other than `PlaintextOnly`, a request
+that carries it without the OSCORE option fails with `ErrEDHOCWithoutOSCORE`
+(4.00 Bad Request). TCP and, for Confirmable requests, UDP send that response
+under `PlaintextAllowed`, and under `PlaintextDisabled` only when OSCORE error
+responses are enabled, otherwise dropping the request as for other plaintext.
+With UDP Outer Blockwise, such a request carrying a Block option is instead
+rejected as an unrecognized critical option. Without a hook, the option is not in
+`message.CoapOptionDefs`, so under `PlaintextAllowed` a plaintext request
+carrying it is rejected as an unrecognized critical option. An outer EDHOC
+option on a protected response is discarded. With a hook, `PlaintextDisabled`
+does not require pre-established contexts.
 
 Low-level primitives such as `SealResponseWithRequestNonce`,
 `OpenResponseForExchange`, `BuildAAD`, and `EncodeInner` remain exported for
@@ -353,6 +450,12 @@ persists a unique value before returning it. Coordinate reservations across all
 processes and `Context` instances that share a sender key. A reserved value
 remains consumed even if protection or transmission later fails.
 
+Nonce reuse is particularly severe for AES-GCM and ChaCha20-Poly1305: AES-GCM
+nonce reuse can expose authentication-key information and enable forgery,
+while both designs can undermine confidentiality and should never reuse
+`(key, nonce)` pairs. AES-CCM also requires nonce uniqueness. Never treat
+`UnsafeVolatileSenderSequence: true` as suitable for production restart behavior.
+
 The file store reserves sender values in windows, so file locking prevents
 reuse but does not guarantee that independently active stores transmit in
 sequence order. For example, one instance may send sequence 256 before another
@@ -568,9 +671,9 @@ timeouts, and response-size limits.
 
 ## Supported scope and limitations
 
-- HKDF-SHA-256 and AES-CCM-16-64-128, AES-CCM-16-64-256,
-  AES-CCM-16-128-128, and AES-CCM-16-128-256. The default remains
-  AES-CCM-16-64-128.
+- HKDF with SHA-256, SHA-384 or SHA-512, and the AES-CCM, AES-GCM and
+  ChaCha20-Poly1305 algorithms listed above. The defaults remain HKDF-SHA-256
+  and AES-CCM-16-64-128.
 - UDP, DTLS, TCP, and TLS transports.
 - Decrypted inner messages store at most 1,024 options
   (`message.MaxDecodedOptions`), the same library limit as for outer messages.
@@ -634,7 +737,9 @@ timeouts, and response-size limits.
   UDP integration tests cover protected Q-Block2 Observe fragment loss,
   recovery, reordering, and duplication.
 - Pre-established unicast contexts only. Group OSCORE, automatic context
-  establishment (including EDHOC), and multicast OSCORE are unsupported. The
+  establishment (including EDHOC), and multicast OSCORE are unsupported;
+  `ProcessorConfig.IncomingRequestHook` lets an external mechanism establish
+  contexts from incoming requests. The
   `net/oscore/proxy` package provides only the minimal forwarding scope above;
   the surrounding UDP/DTLS Blockwise transport handles Outer Blockwise
   fragments. A `RoundTripper` forwarding large envelopes must likewise use a
