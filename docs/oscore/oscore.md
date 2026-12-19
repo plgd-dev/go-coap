@@ -132,6 +132,13 @@ with a newly constructed Context that has the same sender security context
 fails with `ErrInvalidContext` ("duplicate sender key and common IV") by
 design. Re-adding the exact same Context instance is allowed; restarting it
 with reset sender sequence state is not.
+Contexts added with `AddSessionContext`, for keys from a key exchange such as
+EDHOC, are the exception: their state is volatile, they expire after
+`SessionContextLifetime`, at most `SessionContextLimit` are held, the oldest
+is removed at the limit, and their fingerprints are kept only for the last
+1024 removed ones (or `SessionContextLimit` if that is more), so their keys
+must never be added again. A session context is removed when it expires, so
+`RemoveContext` then returns `ErrNoSecurityContext`: the context is gone.
 
 `Processor.UnprotectResponse(response, context, exchange)` accepts only the
 same Context instance that created the supplied Exchange. An Exchange remains

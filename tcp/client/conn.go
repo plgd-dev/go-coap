@@ -388,7 +388,7 @@ func (cc *Conn) do(req *pool.Message) (*pool.Message, error) {
 }
 
 func (cc *Conn) writeMessage(req *pool.Message) error {
-	if cc.oscoreProcessor != nil && req.Code() >= codes.GET && req.Code() <= codes.IPATCH {
+	if cc.oscoreProcessor != nil && codes.IsRequestClassCode(req.Code()) {
 		return cc.writeProtectedRequest(req)
 	}
 	if cc.oscoreProcessor != nil && codes.IsResponseClassCode(req.Code()) {
@@ -422,6 +422,9 @@ func (cc *Conn) writeProtectedRequest(req *pool.Message) error {
 	protected, securityContext, exchange, err := cc.oscoreProcessor.ProtectRequestWithContext(original)
 	if err != nil {
 		return err
+	}
+	if securityContext == nil {
+		return cc.session.WriteMessage(req)
 	}
 	key := oscore.ExchangeTrackerKey(req.Token())
 	observeValue, observeErr := req.Options().Observe()
@@ -1382,7 +1385,7 @@ func (cc *Conn) writeHandlerMessage(msg *pool.Message, reqIsRequest, hasRequestB
 	exchangeContext := msg.Context()
 	var err error
 	if cc.oscoreProcessor != nil && !hasRequestBinding &&
-		msg.Code() >= codes.GET && msg.Code() <= codes.IPATCH {
+		codes.IsRequestClassCode(msg.Code()) {
 		err = cc.writeMessage(msg)
 	} else {
 		err = cc.Session().WriteMessage(msg)
