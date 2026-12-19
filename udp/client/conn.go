@@ -3776,7 +3776,10 @@ func (cc *Conn) processIncomingOSCOREMessage(req *pool.Message, datagram []byte)
 		cc.normalizeOuterBlockwiseCode(req)
 		return false
 	}
-	if cc.isOSCORERequestMessage(req) {
+	// The EDHOC option is only sent in requests, so an EDHOC request without
+	// OSCORE is a request even when its token matches an exchange of this
+	// side, which would otherwise take it for an unprotected response.
+	if edhocWithoutOSCORE || cc.isOSCORERequestMessage(req) {
 		return cc.processIncomingOSCORERequestMessage(req, datagram)
 	}
 	if cc.isOSCOREResponseMessage(req) {
