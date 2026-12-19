@@ -15,7 +15,9 @@ const (
 // A Responder runs the Responder side of one EDHOC session. Call
 // ReadMessage1, WriteMessage2, ReadMessage3 and, if the application uses it,
 // WriteMessage4, in that order. After any error the session is over and every
-// later call fails.
+// later call fails. An EAD item with a label that cannot be encoded
+// is the exception: the Write method that rejects it changes nothing and can
+// be called again.
 //
 // A Responder keeps state between message_1 and message_3. A server that
 // accepts sessions from untrusted peers should limit how many it keeps (RFC

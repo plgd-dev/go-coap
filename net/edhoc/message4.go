@@ -7,7 +7,9 @@ import (
 // WriteMessage4 returns message_4 (RFC 9528, Section 5.5.2), carrying ead as
 // EAD_4. message_4 is optional; send it when the Responder will not send the
 // Initiator any application data protected with the new keys. If it fails,
-// the Session from ReadMessage3 is closed.
+// the Session from ReadMessage3 is closed, except for an EAD item with a label
+// that cannot be encoded, which leaves the Responder unchanged so that
+// WriteMessage4 can be called again with other EAD items.
 func (r *Responder) WriteMessage4(ead ...EAD) ([]byte, error) {
 	if r.state != responderReadMessage3 {
 		return nil, ErrWrongState

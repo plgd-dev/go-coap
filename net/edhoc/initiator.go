@@ -22,7 +22,9 @@ const (
 // An Initiator runs the Initiator side of one EDHOC session. Call
 // WriteMessage1, ReadMessage2, WriteMessage3 and, if the application uses
 // it, ReadMessage4, in that order. After any error the session is over and
-// every later call fails.
+// every later call fails. An EAD item with a label that cannot be encoded
+// is the exception: the Write method that rejects it changes nothing and can
+// be called again.
 //
 // An Initiator is not safe for concurrent use.
 type Initiator struct {

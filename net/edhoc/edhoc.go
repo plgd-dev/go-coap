@@ -272,23 +272,7 @@ func (c *Config) keyFits(id Suite, signs bool) bool {
 // kind the method needs.
 func (c *Config) signerOrDHPublic(signs bool) crypto.PublicKey {
 	if signs {
-		// Public panics on an Ed25519 key of the wrong length and on a nil
-		// pointer.
-		switch k := c.Key.(type) {
-		case ed25519.PrivateKey:
-			if len(k) != ed25519.PrivateKeySize {
-				return nil
-			}
-		case *ed25519.PrivateKey:
-			if k == nil || len(*k) != ed25519.PrivateKeySize {
-				return nil
-			}
-		case *ecdsa.PrivateKey:
-			if k == nil {
-				return nil
-			}
-		}
-		if k, ok := c.Key.(crypto.Signer); ok {
+		if k, ok := c.Key.(crypto.Signer); ok && usableSigner(c.Key) {
 			return k.Public()
 		}
 		return nil
@@ -298,9 +282,30 @@ func (c *Config) signerOrDHPublic(signs bool) crypto.PublicKey {
 		return nil
 	}
 	if k, ok := c.Key.(DHKey); ok {
-		return k.PublicKey()
+		// A zero-value *ecdh.PrivateKey has no public key: do not let a nil
+		// *ecdh.PublicKey become a non-nil crypto.PublicKey.
+		if pub := k.PublicKey(); pub != nil {
+			return pub
+		}
 	}
 	return nil
+}
+
+// usableSigner reports whether the public half of a signing key can be taken
+// and compared. Public panics on an Ed25519 key of the wrong length and on a
+// nil pointer, and an ECDSA key without its curve, scalar or point panics
+// when compared with the credential's key. Other signers are left to the
+// application.
+func usableSigner(key any) bool {
+	switch k := key.(type) {
+	case ed25519.PrivateKey:
+		return len(k) == ed25519.PrivateKeySize
+	case *ed25519.PrivateKey:
+		return k != nil && len(*k) == ed25519.PrivateKeySize
+	case *ecdsa.PrivateKey:
+		return k != nil && k.Curve != nil && k.D != nil && k.X != nil && k.Y != nil //nolint:staticcheck // SA1019: only checked for nil.
+	}
+	return true
 }
 
 // dhPublicKey returns pub as an ECDH public key on curve.

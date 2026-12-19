@@ -233,27 +233,45 @@ func TestMalformedSignatureKey(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// A P-256 credential, so that a zero-value key reaches the comparison
+	// with the credential's key.
+	p256, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cred256, err := NewCCS("", []byte{2}, &p256.PublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
 	short := ed25519.PrivateKey(make([]byte, 10))
 	for _, test := range []struct {
 		method Method
 		suite  Suite
+		cred   Credential
 		key    any
 	}{
-		{MethodSignSign, Suite0, short},
-		{MethodSignSign, Suite0, &short},
-		{MethodSignSign, Suite0, (*ed25519.PrivateKey)(nil)},
-		{MethodSignSign, Suite2, (*ecdsa.PrivateKey)(nil)},
-		{MethodStaticStatic, Suite2, (*ecdh.PrivateKey)(nil)},
+		{MethodSignSign, Suite0, cred, short},
+		{MethodSignSign, Suite0, cred, &short},
+		{MethodSignSign, Suite0, cred, (*ed25519.PrivateKey)(nil)},
+		{MethodSignSign, Suite2, cred, (*ecdsa.PrivateKey)(nil)},
+		{MethodStaticStatic, Suite2, cred, (*ecdh.PrivateKey)(nil)},
+		{MethodSignSign, Suite2, cred256, &ecdsa.PrivateKey{}},
+		{MethodSignSign, Suite2, cred256, &ecdsa.PrivateKey{PublicKey: ecdsa.PublicKey{Curve: elliptic.P256()}}},
+		{MethodSignSign, Suite2, cred256, &ecdsa.PrivateKey{PublicKey: ecdsa.PublicKey{Curve: elliptic.P256()}, D: p256.D}}, //nolint:staticcheck // SA1019: a key without its point.
+		{MethodStaticStatic, Suite2, cred256, &ecdh.PrivateKey{}},
 	} {
-		_, err = NewInitiator(&Config{
+		cfg := &Config{
 			Method:         test.method,
 			Suites:         []Suite{test.suite},
-			Credential:     cred,
+			Credential:     test.cred,
 			Key:            test.key,
-			PeerCredential: lookup(cred),
-		}, []byte{1})
-		if err == nil {
-			t.Fatalf("NewInitiator accepted key %T", test.key)
+			PeerCredential: lookup(test.cred),
+		}
+		if _, err = NewInitiator(cfg, []byte{1}); err == nil {
+			t.Fatalf("NewInitiator accepted key %#v", test.key)
+		}
+		if _, err = NewResponder(cfg); err == nil {
+			t.Fatalf("NewResponder accepted key %#v", test.key)
 		}
 	}
 }
