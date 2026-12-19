@@ -154,26 +154,12 @@ func TestWriteUnreadableEADLabel(t *testing.T) {
 		t.Fatal("WriteMessage2 accepted EAD label math.MinInt")
 	}
 
-	i, r, _, _ = newPair(t)
-	if err = run(t, i, r, nil, nil, []EAD{bad}); err == nil {
+	i, _ = throughMessage2(t)
+	if _, err = i.WriteMessage3(bad); err == nil {
 		t.Fatal("WriteMessage3 accepted EAD label math.MinInt")
 	}
 
-	i, r, _, _ = newPair(t)
-	msg1, err = i.WriteMessage1()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err = r.ReadMessage1(t.Context(), msg1); err != nil {
-		t.Fatal(err)
-	}
-	msg2, err := r.WriteMessage2(pairCR)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err = i.ReadMessage2(t.Context(), msg2); err != nil {
-		t.Fatal(err)
-	}
+	i, r = throughMessage2(t)
 	msg3, err := i.WriteMessage3()
 	if err != nil {
 		t.Fatal(err)
@@ -187,6 +173,28 @@ func TestWriteUnreadableEADLabel(t *testing.T) {
 	if _, err = r.Session(); !errors.Is(err, ErrWrongState) {
 		t.Fatalf("Session after WriteMessage4 failed: %v, want ErrWrongState", err)
 	}
+}
+
+// throughMessage2 returns an Initiator and a Responder that have exchanged
+// message_1 and message_2.
+func throughMessage2(t *testing.T) (*Initiator, *Responder) {
+	t.Helper()
+	i, r, _, _ := newPair(t)
+	msg1, err := i.WriteMessage1()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = r.ReadMessage1(t.Context(), msg1); err != nil {
+		t.Fatal(err)
+	}
+	msg2, err := r.WriteMessage2(pairCR)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = i.ReadMessage2(t.Context(), msg2); err != nil {
+		t.Fatal(err)
+	}
+	return i, r
 }
 
 // OSCORE on a closed session returns ErrWrongState, even if a connection
