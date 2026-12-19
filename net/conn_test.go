@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/pion/dtls/v3"
+	piondtlsv4 "github.com/pion/dtls/v4"
 	"github.com/plgd-dev/go-coap/v3/internal/handshake"
 	"github.com/plgd-dev/go-coap/v3/internal/requestnotsent"
 	"github.com/stretchr/testify/assert"
@@ -324,6 +325,59 @@ func TestDTLSServerLateCancellationDoesNotCloseAfterTransportError(t *testing.T)
 	require.Equal(t, 2, underlying.writes)
 }
 
+type datagramDTLSv4Conn struct {
+	net.Conn
+}
+
+func (c *datagramDTLSv4Conn) ConnectionState() (piondtlsv4.State, bool) {
+	return piondtlsv4.State{}, true
+}
+
+// NewConn detects a pion/dtls connection of either supported major version
+// by its ConnectionState method.
+func TestNewConnDetectsPionDTLS(t *testing.T) {
+	raw, peer := net.Pipe()
+	defer peer.Close()
+	defer raw.Close()
+	for _, tt := range []struct {
+		name   string
+		conn   net.Conn
+		dtls   bool
+		dtlsV4 bool
+	}{
+		{name: "plain", conn: raw},
+		{name: "pion/dtls v3", conn: &partialDatagramDTLSConn{Conn: raw}, dtls: true},
+		{name: "pion/dtls v4", conn: &datagramDTLSv4Conn{Conn: raw}, dtls: true, dtlsV4: true},
+		{name: "real pion/dtls v4", conn: &piondtlsv4.Conn{}, dtls: true, dtlsV4: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			conn := NewConn(tt.conn)
+			require.Equal(t, tt.dtls, conn.dtlsDatagram)
+			require.Equal(t, tt.dtlsV4, conn.dtlsV4)
+		})
+	}
+}
+
+// A pion/dtls/v4 connection uses the datagram write semantics, as one of
+// pion/dtls v3 does.
+func TestGenericDTLSv4ConnectionUsesDatagramWriteSemantics(t *testing.T) {
+	writeErr := errors.New("datagram send failed")
+	raw, peer := net.Pipe()
+	defer peer.Close()
+	underlying := &partialDatagramDTLSConn{
+		Conn: raw, writeErr: writeErr, written: len("frame"),
+		datagrams: make(chan []byte, 2),
+	}
+	conn := NewConn(&datagramDTLSv4Conn{Conn: underlying})
+	defer conn.Close()
+
+	require.ErrorIs(t, conn.WriteWithContext(context.Background(), []byte("frame")), writeErr)
+	require.Equal(t, []byte("f"), <-underlying.datagrams)
+	require.ErrorIs(t, conn.WriteWithContext(context.Background(), []byte("next")), writeErr)
+	require.Equal(t, []byte("n"), <-underlying.datagrams)
+	require.Equal(t, 2, underlying.writes)
+}
+
 func TestGenericDTLSConnectionUsesDatagramWriteSemantics(t *testing.T) {
 	writeErr := errors.New("datagram send failed")
 	raw, peer := net.Pipe()
@@ -599,7 +653,8 @@ func TestDTLSClientHandshakeTransportTimeoutClosesConnection(t *testing.T) {
 	defer conn.Close()
 
 	require.ErrorIs(t, conn.WriteWithContext(context.Background(), []byte("frame")), os.ErrDeadlineExceeded)
-	require.ErrorIs(t, conn.WriteWithContext(context.Background(), []byte("next")), ErrConnectionIsClosed)
+	// A later write finds the connection closed and gets the handshake error.
+	require.ErrorIs(t, conn.WriteWithContext(context.Background(), []byte("next")), os.ErrDeadlineExceeded)
 }
 
 // lockedHandshakeDTLSConn models pion/dtls: HandshakeContext serializes callers
@@ -1104,4 +1159,94 @@ func TestConnWriteFinalShutsDownWriting(t *testing.T) {
 		err := c.WriteWithContext(context.Background(), []byte("later"))
 		require.ErrorIs(t, err, ErrWriteShutdown)
 	})
+}
+
+// closingHandshakeConn fails its handshake with err and holds Close until
+// release is closed, so the connection is closed before its handshake ends.
+type closingHandshakeConn struct {
+	net.Conn
+	err     error
+	closing chan struct{}
+	release chan struct{}
+}
+
+func (c *closingHandshakeConn) HandshakeContext(context.Context) error {
+	return c.err
+}
+
+func (c *closingHandshakeConn) Close() error {
+	close(c.closing)
+	<-c.release
+	return c.Conn.Close()
+}
+
+// TestFailedHandshakeReportedToLaterCallers checks that a caller that finds the
+// connection closed by its failed handshake gets the handshake error, not
+// ErrConnectionIsClosed, also while the handshake is still closing the
+// connection.
+func TestFailedHandshakeReportedToLaterCallers(t *testing.T) {
+	raw, peer := net.Pipe()
+	defer peer.Close()
+	errHandshake := errors.New("certificate is not valid")
+	underlying := &closingHandshakeConn{Conn: raw, err: errHandshake, closing: make(chan struct{}), release: make(chan struct{})}
+	release := sync.OnceFunc(func() { close(underlying.release) })
+	// A failed assertion must not leave the handshake blocked in Close.
+	t.Cleanup(release)
+	conn := NewDTLSClientConn(underlying, nil)
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	readDone := make(chan error, 1)
+	go func() {
+		_, err := conn.ReadWithContext(ctx, make([]byte, 16))
+		readDone <- err
+	}()
+	select {
+	case <-underlying.closing:
+	case <-time.After(time.Second):
+		t.Fatal("the failed handshake did not close the connection")
+	}
+
+	err := conn.WriteWithContext(ctx, []byte{1})
+	require.ErrorIs(t, err, errHandshake)
+	var notSent *requestnotsent.Error
+	require.ErrorAs(t, err, &notSent)
+	_, err = conn.ReadWithContext(ctx, make([]byte, 16))
+	require.ErrorIs(t, err, errHandshake)
+	// A read loop must not take it for an error it can read past.
+	var hsErr *handshake.Error
+	require.ErrorAs(t, err, &hsErr)
+
+	release()
+	require.ErrorIs(t, <-readDone, errHandshake)
+	err = conn.WriteWithContext(ctx, []byte{1})
+	require.ErrorIs(t, err, errHandshake)
+}
+
+// TestClosedDuringHandshakeReportsClosedConnection checks that a connection
+// closed by its owner during the handshake still reports
+// ErrConnectionIsClosed, not the handshake error that the close caused.
+func TestClosedDuringHandshakeReportsClosedConnection(t *testing.T) {
+	raw, peer := net.Pipe()
+	defer peer.Close()
+	underlying := newPendingHandshakeDTLSConn(raw, nil)
+	conn := NewDTLSClientConn(underlying, nil)
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	handshakeDone := make(chan error, 1)
+	go func() {
+		handshakeDone <- conn.handshake(ctx)
+	}()
+	select {
+	case <-underlying.started:
+	case <-time.After(time.Second):
+		t.Fatal("handshake did not start")
+	}
+	require.NoError(t, conn.Close())
+	require.ErrorIs(t, <-handshakeDone, net.ErrClosed)
+
+	require.ErrorIs(t, conn.WriteWithContext(ctx, []byte{1}), ErrConnectionIsClosed)
+	_, err := conn.ReadWithContext(ctx, make([]byte, 16))
+	require.ErrorIs(t, err, ErrConnectionIsClosed)
 }

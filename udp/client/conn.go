@@ -15,6 +15,7 @@ import (
 
 	"github.com/plgd-dev/go-coap/v3/internal/deregistration"
 	"github.com/plgd-dev/go-coap/v3/internal/observationinstance"
+	"github.com/plgd-dev/go-coap/v3/internal/requestnotsent"
 	"github.com/plgd-dev/go-coap/v3/internal/writecontext"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
@@ -1683,11 +1684,20 @@ func (cc *Conn) rememberAsyncQNotification(req *pool.Message, midCleanup func())
 // write of a confirmable message that is left to retransmission (see
 // leaveToRetransmission) counts as sent.
 func (cc *Conn) writeFirstTransmission(req *pool.Message) error {
-	err := cc.session.WriteMessage(req)
+	err := cc.writeSessionMessage(req)
 	if err == nil || req.Type() == message.Confirmable && cc.leaveToRetransmission(req, err) {
 		return nil
 	}
 	return fmt.Errorf(errFmtWriteRequest, err)
+}
+
+// writeSessionMessage writes a transmission of msg, a message of an exchange.
+// While it writes, a cancel bound to the end of that exchange (see
+// writecontext.WithHeldCancel) does not interrupt the write, which may have
+// already sent msg.
+func (cc *Conn) writeSessionMessage(msg *pool.Message) error {
+	defer writecontext.HoldCancel(msg.Context())()
+	return cc.session.WriteMessage(msg)
 }
 
 // joinCleanup returns a function that calls first, if any, and then second.
@@ -1765,7 +1775,7 @@ func (cc *Conn) writeMessage(req *pool.Message) error {
 		return &client.RequestNotSentError{Err: err}
 	}
 	defer closeFn()
-	if err := cc.session.WriteMessage(wireReq); err != nil && !cc.leaveToRetransmission(wireReq, err) {
+	if err := cc.writeSessionMessage(wireReq); err != nil && !cc.leaveToRetransmission(wireReq, err) {
 		return fmt.Errorf(errFmtWriteRequest, err)
 	}
 	firstWriteEnded()
@@ -3151,21 +3161,44 @@ func (cc *Conn) writeBlock2Continuation(response *pool.Message, afterWrite func(
 	if requestContext == nil {
 		requestContext = cc.Context()
 	}
-	continuationContext, cancel := context.WithCancel(requestContext)
+	// The cancel is held by every write of a transmission of the
+	// continuation (see writeSessionMessage), so that the end of its exchange
+	// interrupts no retransmission being written either.
+	continuationContext, cancel := writecontext.WithHeldCancel(requestContext)
 	stopConnectionCancellation := context.AfterFunc(cc.Context(), cancel)
 	continuation.SetContext(continuationContext)
-	var cleanupOnce sync.Once
-	cleanupContinuation := func() {
-		cleanupOnce.Do(func() {
+	// The context of the continuation is released only once both its
+	// exchange and the write of its first transmission have ended. The
+	// response can end the exchange before that write returns, e.g. a DTLS
+	// 1.3 write of pion/dtls/v4 returns only after its handshake state machine
+	// has handled the record that is already on the wire. Canceling the
+	// context then would fail a write that has sent the request, and that
+	// failure closes the connection. So a first write that hangs is no
+	// longer ended by the end of its exchange, only by the caller's context,
+	// the connection closing or a write timeout. This is intended: a write
+	// that is slow to return is better than closing a healthy connection.
+	pendingCleanups := atomic.NewInt32(2)
+	releaseContinuation := func() {
+		if pendingCleanups.Add(-1) == 0 {
 			cancel()
 			stopConnectionCancellation()
-		})
+		}
+	}
+	var cleanupOnce sync.Once
+	cleanupContinuation := func() {
+		cleanupOnce.Do(releaseContinuation)
 	}
 	// The goroutine owns only the cloned continuation and afterWrite's
 	// callback state; req and response are not accessed after this point.
 	go func() {
 		defer cc.ReleaseMessage(continuation)
-		if err := cc.writeMessageAsyncWithCleanup(continuation, cleanupContinuation); err != nil {
+		// The share of the first write is released once the write has
+		// ended, not after afterWrite, whose callbacks may block.
+		releaseFirstWrite := sync.OnceFunc(releaseContinuation)
+		defer releaseFirstWrite()
+		err := cc.writeMessageAsyncWithCleanup(continuation, cleanupContinuation)
+		releaseFirstWrite()
+		if err != nil {
 			if writecontext.ExchangeEnded(requestContext, err) {
 				// The application gave up on this transfer, which RFC 7252
 				// §4.2 permits for a confirmable request. Ending only this
@@ -4196,10 +4229,17 @@ func (cc *Conn) retransmitMidHandler(clock expirationClock, key int32, maxRetran
 		return
 	}
 	defer cc.ReleaseMessage(msg)
-	err = cc.session.WriteMessage(msg)
+	err = cc.writeSessionMessage(msg)
 	sentAt := clock.current()
 	if err == nil {
 		value.MarkRetransmitted(sentAt)
+		return
+	}
+	if notSent := new(requestnotsent.Error); writecontext.CancelRequested(msg.Context()) != nil &&
+		errors.As(err, &notSent) && errors.Is(err, context.Canceled) {
+		// The exchange ended, e.g. by its ACK, while the retransmission
+		// waited for its turn, so it was not sent: nothing failed.
+		cc.debugf("udp: retransmission not sent, its exchange ended: mid=%d err=%v", key, err)
 		return
 	}
 	if coapNet.IsLostDatagramError(err) {

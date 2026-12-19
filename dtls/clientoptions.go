@@ -6,11 +6,17 @@ import (
 	"slices"
 
 	piondtls "github.com/pion/dtls/v3"
+	piondtlsv4 "github.com/pion/dtls/v4"
 )
 
 // DTLSClientOptions holds DTLS client-side configuration options for use with
-// Dial. It wraps the options-based API of pion/dtls, keeping
-// pion/dtls option types out of go-coap function signatures.
+// Dial. It wraps the options-based API of pion/dtls v3, keeping
+// pion/dtls option types out of go-coap function signatures. Unlike
+// DTLSv4ClientOptions, it lets an empty piondtls.WithServerName("") turn the
+// hostname check off; see NewDTLSClientOptions.
+//
+// Deprecated: pion/dtls v3 support will be removed in a future major version;
+// use DTLSv4ClientOptions (NewDTLSv4ClientOptions) with pion/dtls/v4.
 type DTLSClientOptions struct {
 	opts                     []piondtls.ClientOption
 	skipHostnameVerification bool
@@ -34,12 +40,21 @@ func (o DTLSClientOptions) hasVerifyCallback() bool {
 }
 
 // NewDTLSClientOptions creates a DTLSClientOptions from the provided pion/dtls
-// ClientOption values (e.g. piondtls.WithPSK, piondtls.WithCertificates, …).
+// v3 ClientOption values (e.g. piondtls.WithPSK, piondtls.WithCertificates, …).
 //
 // Most pion/dtls options implement the shared piondtls.Option interface, which
 // satisfies both ServerOption and ClientOption, so they can be passed here
 // directly.
 // The opts slice is copied, so later changes to it do not affect the result.
+//
+// Dial sets the dialled host as the server name before these options, so a
+// piondtls.WithServerName among them replaces it, and an empty
+// piondtls.WithServerName("") turns the hostname check off. The pion/dtls/v4
+// options (NewDTLSv4ClientOptions) do not allow this; use their
+// WithServerName and WithoutHostnameVerification.
+//
+// Deprecated: pion/dtls v3 support will be removed in a future major version;
+// use NewDTLSv4ClientOptions with pion/dtls/v4.
 func NewDTLSClientOptions(opts ...piondtls.ClientOption) DTLSClientOptions {
 	return DTLSClientOptions{opts: slices.Clone(opts)}
 }
@@ -119,10 +134,62 @@ func (o DTLSClientOptions) WithVerifyConnection(fn func(*piondtls.State) error) 
 	return o
 }
 
+// DTLSv4ClientOptions holds DTLS client-side configuration options of
+// pion/dtls/v4 for use with Dial. It keeps pion/dtls option types out of
+// go-coap function signatures.
+type DTLSv4ClientOptions struct {
+	opts                     []piondtlsv4.ClientOption
+	serverName               string
+	skipHostnameVerification bool
+}
+
+// NewDTLSv4ClientOptions creates a DTLSv4ClientOptions from the provided
+// pion/dtls/v4 ClientOption values (e.g. piondtlsv4.WithPSK,
+// piondtlsv4.WithCertificates, piondtlsv4.WithConnectionID, …).
+//
+// Most pion/dtls options implement the shared piondtlsv4.Option interface,
+// which satisfies both ServerOption and ClientOption, so they can be passed
+// here directly. Invalid options are reported by Dial.
+//
+// Dial sets the server name itself, after these options: a
+// piondtlsv4.WithServerName passed here has no effect. Use WithServerName to
+// verify the server against another name than the dialled host, and
+// WithoutHostnameVerification to turn the hostname check off.
+// The opts slice is copied, so later changes to it do not affect the result.
+func NewDTLSv4ClientOptions(opts ...piondtlsv4.ClientOption) DTLSv4ClientOptions {
+	return DTLSv4ClientOptions{opts: slices.Clone(opts)}
+}
+
+// WithServerName sets the name that Dial sends as SNI and verifies the server
+// certificate against, in place of the host of the dialled address. An empty
+// name restores the default: the dialled host. It does not turn the hostname
+// check off; use WithoutHostnameVerification for that.
+func (o DTLSv4ClientOptions) WithServerName(name string) DTLSv4ClientOptions {
+	o.serverName = name
+	return o
+}
+
+// WithoutHostnameVerification disables server certificate hostname
+// verification in Dial. Certificate chain verification remains enabled unless
+// disabled separately in the Pion options (piondtlsv4.WithInsecureSkipVerify,
+// optionally with an own piondtlsv4.WithVerifyPeerCertificate or
+// piondtlsv4.WithVerifyConnection check, as for certificates without a
+// subject alternative name). This also disables SNI, even if a server name was
+// set with WithServerName; for a server that needs SNI, keep WithServerName and
+// use piondtlsv4.WithInsecureSkipVerify with an own verification callback
+// instead. Without hostname verification, any certificate trusted by the
+// configured roots can identify the server.
+func (o DTLSv4ClientOptions) WithoutHostnameVerification() DTLSv4ClientOptions {
+	o.skipHostnameVerification = true
+	return o
+}
+
 // DTLSClientConfig is a type constraint accepted by Dial.
-// It allows callers to pass either the legacy *piondtls.Config
-// (backward-compatible) or the recommended DTLSClientOptions wrapper
-// (built via NewDTLSClientOptions).
+// It allows callers to pass DTLSv4ClientOptions (built via
+// NewDTLSv4ClientOptions, recommended), or, for backward compatibility, the
+// deprecated pion/dtls v3 configurations: *piondtls.Config or
+// DTLSClientOptions (built via NewDTLSClientOptions). The pion/dtls v3 members
+// will be removed in a future major version.
 type DTLSClientConfig interface {
-	*piondtls.Config | DTLSClientOptions
+	*piondtls.Config | DTLSClientOptions | DTLSv4ClientOptions
 }

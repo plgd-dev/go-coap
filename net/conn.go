@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/pion/dtls/v3"
+	piondtlsv4 "github.com/pion/dtls/v4"
 	"github.com/plgd-dev/go-coap/v3/internal/handshake"
 	"github.com/plgd-dev/go-coap/v3/internal/requestnotsent"
 	"github.com/plgd-dev/go-coap/v3/internal/writecontext"
@@ -33,11 +34,23 @@ type Conn struct {
 	handshakeMu   sync.Mutex
 	handshakeDone chan struct{}
 	handshakeErr  error
-	onError       func(error)
-	writeGate     chan struct{}
-	dtlsDatagram  bool
-	dtlsClient    bool
-	dtlsServer    bool
+	// handshakeFailure is the error of a failed handshake for the callers
+	// that find the connection closed. It is set before the handshake closes
+	// the connection, and stays nil when its owner closed the connection
+	// before the handshake failed; Close sets closed under handshakeMu, so
+	// the two are ordered. The other paths that set closed run only after a
+	// successful handshake. Unlike handshakeErr, it leaves out the error of that
+	// close, and it is always a handshake.Error, so a read loop never takes it
+	// for an error it can read past.
+	handshakeFailure error
+	onError          func(error)
+	writeGate        chan struct{}
+	dtlsDatagram     bool
+	// dtlsV4 marks a pion/dtls/v4 connection, whose handshake error is
+	// wrapped in handshake.Error.
+	dtlsV4     bool
+	dtlsClient bool
+	dtlsServer bool
 	// tlsStream marks a TLS connection, also when wrapped, detected by the
 	// ConnectionState method of tls.Conn. An interrupted TLS write leaves the
 	// connection unusable.
@@ -73,9 +86,7 @@ func NewConnWithErrors(c net.Conn, onError func(error)) *Conn {
 		writeGate:  make(chan struct{}, 1),
 	}
 	connection.handshakeTimeout.Store(handshake.DefaultTimeout)
-	_, connection.dtlsDatagram = c.(interface {
-		ConnectionState() (dtls.State, bool)
-	})
+	connection.dtlsDatagram, connection.dtlsV4 = pionDTLSConn(c)
 	_, connection.tlsStream = c.(interface {
 		ConnectionState() tls.ConnectionState
 	})
@@ -88,6 +99,23 @@ func NewConnWithErrors(c net.Conn, onError func(error)) *Conn {
 	}
 
 	return &connection
+}
+
+// pionDTLSConn reports whether c is a pion/dtls connection of a supported
+// major version, detected by its ConnectionState method, and whether it is
+// one of pion/dtls/v4.
+func pionDTLSConn(c net.Conn) (isDTLS, isV4 bool) {
+	switch c.(type) {
+	case interface {
+		ConnectionState() (dtls.State, bool)
+	}:
+		return true, false
+	case interface {
+		ConnectionState() (piondtlsv4.State, bool)
+	}:
+		return true, true
+	}
+	return false, false
 }
 
 // NewDTLSClientConn creates a connection that keeps the DTLS client open when
@@ -130,7 +158,12 @@ func (c *Conn) RemoteAddr() net.Addr {
 
 // Close closes the connection.
 func (c *Conn) Close() error {
-	if !c.closed.CompareAndSwap(false, true) {
+	// closed is set under handshakeMu, so a failed handshake either finds the
+	// connection closed by its owner or records its error before that close.
+	c.handshakeMu.Lock()
+	closing := c.closed.CompareAndSwap(false, true)
+	c.handshakeMu.Unlock()
+	if !closing {
 		return nil
 	}
 	return c.connection.Close()
@@ -180,7 +213,19 @@ func (c *Conn) runHandshake(ctx context.Context, done chan struct{}) {
 	}
 	err := c.handshakeContext(handshakeCtx)
 	cancel()
+	if err != nil && c.dtlsV4 {
+		err = &handshake.Error{Err: err}
+	}
 	if err != nil {
+		failure := err
+		if _, ok := errors.AsType[*handshake.Error](err); !ok {
+			failure = &handshake.Error{Err: err}
+		}
+		c.handshakeMu.Lock()
+		if !c.closed.Load() {
+			c.handshakeFailure = failure
+		}
+		c.handshakeMu.Unlock()
 		// A failed TLS handshake may have closed the transport already; that
 		// close error would hide the cause, so that callers dropping close
 		// errors would drop the handshake failure too.
@@ -194,6 +239,14 @@ func (c *Conn) runHandshake(ctx context.Context, done chan struct{}) {
 	c.handshakeOK.Store(err == nil)
 	close(done)
 	c.handshakeMu.Unlock()
+}
+
+// failedHandshake returns the error of the handshake that failed and closed the
+// connection, or nil.
+func (c *Conn) failedHandshake() error {
+	c.handshakeMu.Lock()
+	defer c.handshakeMu.Unlock()
+	return c.handshakeFailure
 }
 
 // WriteWithContext writes data with context. Writes are synchronous:
@@ -218,6 +271,11 @@ func (c *Conn) runHandshake(ctx context.Context, done chan struct{}) {
 // A started DTLS server write that fails with a timeout or cancellation also
 // closes the connection; DTLS client connections created with
 // NewDTLSClientConn remain open on cancellation or timeout.
+//
+// A failed TLS/DTLS handshake closes the connection. Every later write, also
+// one that finds the connection closed while the handshake is still closing
+// it, returns the handshake error as requestnotsent.Error, and every later
+// read returns it, instead of ErrConnectionIsClosed.
 func (c *Conn) WriteWithContext(ctx context.Context, data []byte) error {
 	return c.writeWithContext(ctx, data, false)
 }
@@ -235,6 +293,10 @@ func (c *Conn) WriteFinalWithContext(ctx context.Context, data []byte) error {
 
 func (c *Conn) writeWithContext(ctx context.Context, data []byte, final bool) error {
 	if c.closed.Load() {
+		if err := c.failedHandshake(); err != nil {
+			// No data is written after a failed handshake.
+			return &requestnotsent.Error{Err: err}
+		}
 		return ErrConnectionIsClosed
 	}
 	if c.writeShut.Load() {
@@ -275,6 +337,10 @@ func (c *Conn) writeWithContext(ctx context.Context, data []byte, final bool) er
 // writeGated writes data while holding the write gate.
 func (c *Conn) writeGated(ctx context.Context, data []byte) error {
 	if err := writecontext.Error(ctx); err != nil {
+		return &requestnotsent.Error{Err: err}
+	}
+	if err := writecontext.CancelRequested(ctx); err != nil {
+		// The exchange ended while the write waited for its turn.
 		return &requestnotsent.Error{Err: err}
 	}
 	if c.closed.Load() {
@@ -562,7 +628,9 @@ func (c *Conn) ReadFullWithContext(ctx context.Context, buffer []byte) error {
 	return nil
 }
 
-// ReadWithContext reads stream with context.
+// ReadWithContext reads stream with context. After a failed TLS/DTLS handshake
+// closed the connection, every later read returns the handshake error instead
+// of ErrConnectionIsClosed.
 func (c *Conn) ReadWithContext(ctx context.Context, buffer []byte) (int, error) {
 	select {
 	case <-ctx.Done():
@@ -570,6 +638,9 @@ func (c *Conn) ReadWithContext(ctx context.Context, buffer []byte) (int, error) 
 	default:
 	}
 	if c.closed.Load() {
+		if err := c.failedHandshake(); err != nil {
+			return -1, err
+		}
 		return -1, ErrConnectionIsClosed
 	}
 	if err := c.handshake(ctx); err != nil {
