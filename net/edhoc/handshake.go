@@ -152,9 +152,11 @@ func (h *handshake) lookupPeer(ctx context.Context, id IDCred, ead []EAD, ownCon
 	}
 	// The application may reuse its buffers once the callback has returned.
 	cred.Raw = bytes.Clone(cred.Raw)
-	if pub, err := clonePublicKey(cred.PublicKey); err == nil {
-		cred.PublicKey = pub
+	own, err := clonePublicKey(cred.PublicKey)
+	if err != nil {
+		return nil, wrapf(err, "peer credential has an unusable key")
 	}
+	cred.PublicKey = own
 	if len(cred.Raw) == 0 {
 		return nil, failf("peer credential is empty")
 	}

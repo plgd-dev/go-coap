@@ -427,11 +427,15 @@ func TestNewX509AcceptsECDSAP256(t *testing.T) {
 	}
 }
 
-// A zero-value or partly set public key is rejected, not a panic.
+// A zero-value, partly set or wrong-length public key is rejected, not a
+// panic.
 func TestNewCCSZeroKey(t *testing.T) {
-	for _, pub := range []crypto.PublicKey{&ecdh.PublicKey{}, &ecdsa.PublicKey{}, &ecdsa.PublicKey{Curve: elliptic.P256()}} {
+	for _, pub := range []crypto.PublicKey{
+		&ecdh.PublicKey{}, &ecdsa.PublicKey{}, &ecdsa.PublicKey{Curve: elliptic.P256()},
+		ed25519.PublicKey(make([]byte, 10)),
+	} {
 		if _, err := NewCCS("", []byte{1}, pub); err == nil {
-			t.Fatalf("NewCCS accepted a zero-value %T", pub)
+			t.Fatalf("NewCCS accepted an invalid %T", pub)
 		}
 	}
 }

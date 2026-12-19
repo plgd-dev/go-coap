@@ -351,6 +351,9 @@ var errUnsupportedKey = errors.New("edhoc: unsupported public key type for a COS
 func clonePublicKey(pub crypto.PublicKey) (crypto.PublicKey, error) {
 	switch k := pub.(type) {
 	case ed25519.PublicKey:
+		if len(k) != ed25519.PublicKeySize {
+			return nil, errUnsupportedKey
+		}
 		return ed25519.PublicKey(bytes.Clone(k)), nil
 	case *ecdh.PublicKey:
 		// A zero value has no curve.

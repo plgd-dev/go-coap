@@ -293,6 +293,10 @@ func (c *Config) signerOrDHPublic(signs bool) crypto.PublicKey {
 		}
 		return nil
 	}
+	if k, ok := c.Key.(*ecdh.PrivateKey); ok && k == nil {
+		// PublicKey panics on a nil key.
+		return nil
+	}
 	if k, ok := c.Key.(DHKey); ok {
 		return k.PublicKey()
 	}

@@ -3,8 +3,11 @@ package edhoc
 import (
 	"bytes"
 	"context"
+	"crypto"
+	"crypto/ecdh"
 	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/elliptic"
 	"crypto/rand"
 	"errors"
 	"math"
@@ -231,16 +234,57 @@ func TestMalformedSignatureKey(t *testing.T) {
 		t.Fatal(err)
 	}
 	short := ed25519.PrivateKey(make([]byte, 10))
-	for _, key := range []any{short, &short, (*ed25519.PrivateKey)(nil), (*ecdsa.PrivateKey)(nil)} {
+	for _, test := range []struct {
+		method Method
+		suite  Suite
+		key    any
+	}{
+		{MethodSignSign, Suite0, short},
+		{MethodSignSign, Suite0, &short},
+		{MethodSignSign, Suite0, (*ed25519.PrivateKey)(nil)},
+		{MethodSignSign, Suite2, (*ecdsa.PrivateKey)(nil)},
+		{MethodStaticStatic, Suite2, (*ecdh.PrivateKey)(nil)},
+	} {
 		_, err = NewInitiator(&Config{
-			Method:         MethodSignSign,
-			Suites:         []Suite{Suite0},
+			Method:         test.method,
+			Suites:         []Suite{test.suite},
 			Credential:     cred,
-			Key:            key,
+			Key:            test.key,
 			PeerCredential: lookup(cred),
 		}, []byte{1})
 		if err == nil {
-			t.Fatalf("NewInitiator accepted key %T", key)
+			t.Fatalf("NewInitiator accepted key %T", test.key)
+		}
+	}
+}
+
+// A peer credential with a key that cannot be used fails the handshake
+// instead of panicking later.
+func TestPeerCredentialUnusableKey(t *testing.T) {
+	for _, pub := range []crypto.PublicKey{
+		&ecdsa.PublicKey{Curve: elliptic.P256()},
+		ed25519.PublicKey(make([]byte, 10)),
+	} {
+		i, r, cfgI, _ := newPair(t)
+		peer := cfgI.PeerCredential
+		cfgI.PeerCredential = func(ctx context.Context, p *PeerInfo) (Credential, error) {
+			c, err := peer(ctx, p)
+			c.PublicKey = pub
+			return c, err
+		}
+		msg1, err := i.WriteMessage1()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = r.ReadMessage1(t.Context(), msg1); err != nil {
+			t.Fatal(err)
+		}
+		msg2, err := r.WriteMessage2(pairCR)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = i.ReadMessage2(t.Context(), msg2); err == nil {
+			t.Fatalf("ReadMessage2 accepted a peer credential with an unusable %T", pub)
 		}
 	}
 }
@@ -279,8 +323,8 @@ func TestCloseInResponderPeerCredential(t *testing.T) {
 		if _, err = r.ReadMessage3(t.Context(), msg3); !errors.Is(err, ErrWrongState) {
 			t.Fatalf("ReadMessage3 after Close in PeerCredential (callback error %v): %v, want ErrWrongState", fail, err)
 		}
-		if _, err = r.Session(); err == nil {
-			t.Fatal("Session after Close in PeerCredential succeeded")
+		if _, err = r.Session(); !errors.Is(err, ErrWrongState) {
+			t.Fatalf("Session after Close in PeerCredential: %v, want ErrWrongState", err)
 		}
 	}
 }
