@@ -459,6 +459,13 @@ func (o Option) Marshal(buf []byte, previousID OptionID) (int, error) {
 	   +-------------------------------+
 	*/
 	delta := int(o.ID) - int(previousID)
+	// The delta is the difference from the previous option ID (RFC 7252 section
+	// 3.1). A table that is not in ascending order would be written with a
+	// wrapped delta: the peer would read another option number, or read the
+	// value of the option as further options.
+	if delta < 0 {
+		return -1, ErrOptionsNotSorted
+	}
 
 	lenBuf, err := o.MarshalValue(nil)
 	switch {

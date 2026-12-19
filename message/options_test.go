@@ -818,6 +818,42 @@ func TestMarshalRejectsOverlongOptionValue(t *testing.T) {
 	require.ErrorIs(t, err, ErrInvalidValueLength)
 }
 
+func TestMarshalRejectsUnsortedOptions(t *testing.T) {
+	// Uri-Path(11) before ETag(4) gives the ETag option a negative delta, which
+	// was written as 9, so the peer read a Location-Query(20) option instead.
+	options := Options{
+		{ID: URIPath, Value: []byte("a")},
+		{ID: ETag, Value: []byte{1, 2}},
+	}
+	_, err := options.Marshal(nil)
+	require.ErrorIs(t, err, ErrOptionsNotSorted)
+	_, err = options.Marshal(make([]byte, 16))
+	require.ErrorIs(t, err, ErrOptionsNotSorted)
+
+	// Accept(17) before Uri-Path(11) gave the Uri-Path option delta 10, so its
+	// value was read as the value of a Block1(27) option.
+	options = Options{
+		{ID: Accept, Value: []byte{40}},
+		{ID: URIPath, Value: []byte("abc")},
+	}
+	_, err = options.Marshal(nil)
+	require.ErrorIs(t, err, ErrOptionsNotSorted)
+	_, err = options.Marshal(make([]byte, 16))
+	require.ErrorIs(t, err, ErrOptionsNotSorted)
+
+	_, err = Option{ID: ETag, Value: []byte{1}}.Marshal(make([]byte, 8), URIPath)
+	require.ErrorIs(t, err, ErrOptionsNotSorted)
+
+	// A repeated option has a delta of zero and is still marshaled.
+	options = Options{
+		{ID: URIPath, Value: []byte("a")},
+		{ID: URIPath, Value: []byte("b")},
+	}
+	n, err := options.Marshal(make([]byte, 16))
+	require.NoError(t, err)
+	require.Equal(t, 4, n)
+}
+
 func TestOptionHeaderExtendedLengthBounds(t *testing.T) {
 	for _, length := range []int{65804, 65805} {
 		t.Run(fmt.Sprintf("length-%d", length), func(t *testing.T) {
