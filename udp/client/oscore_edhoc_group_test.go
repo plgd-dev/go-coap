@@ -23,6 +23,7 @@ func TestShouldRespondToEDHOCWithoutOSCORE(t *testing.T) {
 	}{
 		{"unicast CON", message.Confirmable, net.IPv4(127, 0, 0, 1), true},
 		{"unicast NON", message.NonConfirmable, net.IPv4(127, 0, 0, 1), true},
+		{"no control message", message.NonConfirmable, nil, true},
 		{"multicast NON", message.NonConfirmable, net.IPv4(224, 0, 1, 187), false},
 		{"broadcast NON", message.NonConfirmable, net.IPv4(255, 255, 255, 255), false},
 	} {
@@ -31,7 +32,9 @@ func TestShouldRespondToEDHOCWithoutOSCORE(t *testing.T) {
 			req.SetCode(codes.POST)
 			req.SetType(test.typ)
 			req.ResetOptionsTo(message.Options{{ID: message.EDHOC}})
-			req.SetControlMessage(&coapNet.ControlMessage{Dst: test.dst})
+			if test.dst != nil {
+				req.SetControlMessage(&coapNet.ControlMessage{Dst: test.dst})
+			}
 			for _, sendErrors := range []bool{false, true} {
 				got := shouldRespondToOSCOREProcessingError(req, oscore.ErrEDHOCWithoutOSCORE, sendErrors, false)
 				require.Equal(t, test.want, got, "OSCORE error responses %v", sendErrors)
