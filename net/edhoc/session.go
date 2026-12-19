@@ -116,6 +116,9 @@ type OSCOREParams struct {
 func (s *Session) OSCORE() (*OSCOREParams, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	if s.prkExporter == nil {
+		return nil, ErrWrongState
+	}
 	if n := s.suite.AppNonceSize() - 6; len(s.cI) > n || len(s.cR) > n {
 		return nil, fmt.Errorf("edhoc: a connection identifier is longer than %d bytes and cannot be an OSCORE ID", n)
 	}

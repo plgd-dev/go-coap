@@ -26,6 +26,9 @@ func (r *Responder) WriteMessage2(connID []byte, ead ...EAD) ([]byte, error) {
 	if bytes.Equal(connID, r.h.cI) {
 		return nil, errors.New("edhoc: C_R must differ from C_I")
 	}
+	if err := checkEAD(ead); err != nil {
+		return nil, r.fail(err)
+	}
 	r.h.cR = bytes.Clone(connID)
 	msg, err := r.writeMessage2(ead)
 	if err != nil {

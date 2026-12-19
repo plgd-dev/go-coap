@@ -271,6 +271,10 @@ func (c *Config) keyFits(id Suite, signs bool) bool {
 // kind the method needs.
 func (c *Config) signerOrDHPublic(signs bool) crypto.PublicKey {
 	if signs {
+		// ed25519.PrivateKey.Public panics on a key of the wrong length.
+		if k, ok := c.Key.(ed25519.PrivateKey); ok && len(k) != ed25519.PrivateKeySize {
+			return nil
+		}
 		if k, ok := c.Key.(crypto.Signer); ok {
 			return k.Public()
 		}

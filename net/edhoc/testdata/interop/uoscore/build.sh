@@ -21,7 +21,10 @@ git -C "$src" submodule update -q --init --depth 1 \
 
 ext="$src/externals"
 # crypto_p256.c is only used with mbedTLS.
-common=$(ls "$src"/src/common/*.c | grep -v /crypto_p256.c)
+set --
+for f in "$src"/src/common/*.c; do
+	case $f in */crypto_p256.c) ;; *) set -- "$@" "$f" ;; esac
+done
 ${CC:-cc} -std=c11 -O1 -w \
 	-DZCBOR -DZCBOR_CANONICAL -DTINYCRYPT -DCOMPACT25519 -DMESSAGE_4 \
 	-DEAD_SIZE=0 -DC_I_SIZE=1 -DC_R_SIZE=1 -DSUITES_I_SIZE=2 \
@@ -29,7 +32,7 @@ ${CC:-cc} -std=c11 -O1 -w \
 	-DOSCORE_MAX_PLAINTEXT_LEN=1024 -DE_OPTIONS_BUFF_MAX_LEN=100 -DI_OPTIONS_BUFF_MAX_LEN=100 \
 	-I"$src/inc" -I"$ext/tinycrypt/lib/include" -I"$ext/zcbor/include" \
 	-I"$ext/compact25519/src" -I"$ext/compact25519/src/c25519" \
-	"$src"/src/edhoc/*.c $common "$src"/src/cbor/*.c \
+	"$src"/src/edhoc/*.c "$@" "$src"/src/cbor/*.c \
 	"$ext"/tinycrypt/lib/source/*.c \
 	"$ext"/compact25519/src/*.c "$ext"/compact25519/src/c25519/*.c \
 	"$ext"/zcbor/src/zcbor_common.c "$ext"/zcbor/src/zcbor_decode.c "$ext"/zcbor/src/zcbor_encode.c \

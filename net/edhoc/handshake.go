@@ -30,6 +30,9 @@ type handshake struct {
 	prk4e3m  []byte
 
 	peer Credential
+
+	// closed is set by Close, which a callback may call.
+	closed bool
 }
 
 // erase drops all keying material, once the session has failed, message_4
@@ -130,7 +133,7 @@ func (h *handshake) checkSigOrMAC(signs bool, peerKey crypto.PublicKey, p plaint
 func (h *handshake) lookupPeer(ctx context.Context, id IDCred, ead []EAD, ownConnID, peerConnID []byte, peerSigns bool) (crypto.PublicKey, error) {
 	cred, err := h.cfg.PeerCredential(ctx, &PeerInfo{
 		ID:         id,
-		EAD:        ead,
+		EAD:        cloneEAD(ead),
 		ConnID:     bytes.Clone(ownConnID),
 		PeerConnID: bytes.Clone(peerConnID),
 	})
@@ -144,6 +147,11 @@ func (h *handshake) lookupPeer(ctx context.Context, id IDCred, ead []EAD, ownCon
 	if err != nil {
 		return nil, wrapf(err, "looking up the peer credential")
 	}
+	if h.closed {
+		return nil, ErrWrongState
+	}
+	// The application may reuse its buffer once the callback has returned.
+	cred.Raw = bytes.Clone(cred.Raw)
 	if len(cred.Raw) == 0 {
 		return nil, failf("peer credential is empty")
 	}

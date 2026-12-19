@@ -85,6 +85,7 @@ func (i *Initiator) fail(err error) error {
 // before Close. An application that does not use message_4 calls Close once
 // it has the session; Close has no effect on the Session.
 func (i *Initiator) Close() {
+	i.h.closed = true
 	i.h.erase()
 	if i.state != initiatorFailed {
 		i.state = initiatorClosed

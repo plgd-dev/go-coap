@@ -55,6 +55,7 @@ func (r *Responder) fail(err error) error {
 // before Close. An application that does not use message_4 calls Close once
 // it has the session; Close has no effect on the Session.
 func (r *Responder) Close() {
+	r.h.closed = true
 	r.h.erase()
 	if r.state != responderFailed {
 		r.state = responderClosed

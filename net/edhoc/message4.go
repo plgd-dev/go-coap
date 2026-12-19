@@ -12,6 +12,9 @@ func (r *Responder) WriteMessage4(ead ...EAD) ([]byte, error) {
 	if r.state != responderReadMessage3 {
 		return nil, ErrWrongState
 	}
+	if err := checkEAD(ead); err != nil {
+		return nil, r.fail(err)
+	}
 	h := &r.h
 	ct, err := h.encrypt0(true, h.prk4e3m, labelK4, labelIV4, h.th4, appendEAD(nil, ead))
 	if err != nil {

@@ -8,6 +8,30 @@ import (
 	"github.com/plgd-dev/go-coap/v3/net/edhoc/internal/cbor"
 )
 
+// cloneEAD returns a copy of items that shares no memory with it. A nil
+// Value stays nil.
+func cloneEAD(items []EAD) []EAD {
+	if items == nil {
+		return nil
+	}
+	out := make([]EAD, len(items))
+	for i, e := range items {
+		out[i] = EAD{Label: e.Label, Value: bytes.Clone(e.Value)}
+	}
+	return out
+}
+
+// checkEAD fails if an item has a label the peer cannot read: readEAD
+// rejects math.MinInt.
+func checkEAD(items []EAD) error {
+	for _, e := range items {
+		if e.Label == math.MinInt {
+			return failf("EAD label %d is not supported", e.Label)
+		}
+	}
+	return nil
+}
+
 // appendEAD appends an EAD field: a sequence of ead_label and optional
 // ead_value pairs (RFC 9528, Section 3.8).
 func appendEAD(b []byte, items []EAD) []byte {

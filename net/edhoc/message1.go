@@ -15,6 +15,9 @@ func (i *Initiator) WriteMessage1(ead ...EAD) ([]byte, error) {
 	if i.state != initiatorStart {
 		return nil, ErrWrongState
 	}
+	if err := checkEAD(ead); err != nil {
+		return nil, i.fail(err)
+	}
 	h := &i.h
 	x, err := h.ephemeral()
 	if err != nil {
@@ -84,9 +87,12 @@ func (h *handshake) useGetConfig(ctx context.Context, get func(context.Context, 
 	// what ReadMessage1 returns.
 	arg := *m
 	arg.Suites = slices.Clone(m.Suites)
-	arg.EAD = slices.Clone(m.EAD)
+	arg.EAD = cloneEAD(m.EAD)
 	arg.PeerConnID = bytes.Clone(m.PeerConnID)
 	cfg, err := get(ctx, &arg)
+	if h.closed {
+		return ErrWrongState
+	}
 	var appErr *Error
 	if errors.As(err, &appErr) {
 		return appErr
