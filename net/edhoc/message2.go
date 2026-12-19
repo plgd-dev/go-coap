@@ -168,10 +168,12 @@ func (i *Initiator) readMessage2(ctx context.Context, msg []byte) ([]EAD, error)
 	if err != nil {
 		return nil, err
 	}
+	// C_R is kept even when message_2 fails from here on, so that the
+	// error message can be sent to the Responder's C_R (PeerConnID).
+	h.cR = bytes.Clone(cR)
 	if bytes.Equal(cR, h.cI) {
 		return nil, failf("C_R is the same as C_I")
 	}
-	h.cR = bytes.Clone(cR)
 
 	signs := h.cfg.Method.responderSigns()
 	accepted, err := h.acceptEAD(p.ead)

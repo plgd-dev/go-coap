@@ -22,6 +22,7 @@ import (
 	"fmt"
 
 	"github.com/plgd-dev/go-coap/v3/net/edhoc"
+	"github.com/plgd-dev/go-coap/v3/net/edhoc/internal/cbor"
 	"github.com/plgd-dev/go-coap/v3/net/oscore"
 )
 
@@ -89,11 +90,38 @@ func addSessionContext(
 }
 
 // errorMessage returns the EDHOC error message for err, or one with ERR_CODE
-// 1 and info when err is not an *edhoc.Error.
+// 1 and info when err is not an *edhoc.Error. It returns nil when err is an
+// error message received from the peer, which is never answered with one
+// (RFC 9528, Section 6).
 func errorMessage(err error, info string) []byte {
+	var peerErr *edhoc.PeerError
+	if errors.As(err, &peerErr) {
+		return nil
+	}
 	var e *edhoc.Error
 	if errors.As(err, &e) {
 		return edhoc.ErrorMessage(e)
 	}
 	return edhoc.ErrorMessage(&edhoc.Error{Code: edhoc.ErrCodeUnspecified, Info: info})
+}
+
+// isErrorMessage reports whether msg, received in place of message_2,
+// message_3 or message_4, is an EDHOC error message: those messages start
+// with a byte string and an error message with an integer (RFC 9528, Section
+// 6). A malformed error message is one too.
+func isErrorMessage(msg []byte) bool {
+	major, ok := cbor.NewDecoder(msg).Major()
+	return ok && (major == 0 || major == 1)
+}
+
+// checkOSCOREIDLength fails if a connection identifier that suite would turn
+// into an OSCORE ID is too long for it.
+func checkOSCOREIDLength(suite edhoc.Suite, connID []byte, name string) error {
+	if n := suite.MaxOSCOREIDLength(); len(connID) > n {
+		return &edhoc.Error{
+			Code: edhoc.ErrCodeUnspecified,
+			Info: fmt.Sprintf("%s is longer than %d bytes and cannot be an OSCORE ID", name, n),
+		}
+	}
+	return nil
 }

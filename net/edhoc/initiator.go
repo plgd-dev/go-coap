@@ -94,6 +94,14 @@ func (i *Initiator) Close() {
 	}
 }
 
+// PeerConnID returns C_R, the Responder's connection identifier, once
+// ReadMessage2 has decrypted it, also when ReadMessage2 then failed, or nil.
+// A transport that identifies the session by C_R, such as CoAP (RFC 9528,
+// Appendix A.2.1), sends an error message for message_2 or message_4 with it.
+func (i *Initiator) PeerConnID() []byte {
+	return bytes.Clone(i.h.cR)
+}
+
 // Session returns the session once WriteMessage3 has succeeded.
 func (i *Initiator) Session() (*Session, error) {
 	if i.session == nil || i.state == initiatorFailed {

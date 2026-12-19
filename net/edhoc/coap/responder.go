@@ -125,7 +125,11 @@ func NewResponder(cfg ResponderConfig) (*Responder, error) {
 // and is answered with message_2. Any other request carries C_R and message_3
 // and is answered with message_4 or an empty payload. A failed message is
 // answered with an EDHOC error message in a 4.00 (Bad Request), or 5.00
-// (Internal Server Error) response.
+// (Internal Server Error) response. A received EDHOC error message ends the
+// handshake and is answered with an empty 4.00, as an error message is never
+// answered with one (RFC 9528, Section 6). When the OSCORE context of a
+// session completed without message_4 cannot be added, the Initiator already
+// has the session, so the 5.00 carries no error message either.
 func (r *Responder) Handler(processor *oscore.Processor) mux.Handler {
 	return mux.HandlerFunc(func(w mux.ResponseWriter, req *mux.Message) {
 		code, payload, err := r.serve(req, processor)
@@ -177,7 +181,13 @@ func (r *Responder) message1(ctx context.Context, processor *oscore.Processor, m
 	if err != nil {
 		return codes.BadRequest, errorMessage(err, ""), err
 	}
-	connID, err := r.freeConnID(processor, info.PeerConnID)
+	// C_I becomes the Sender ID of the OSCORE context, so a C_I that cannot
+	// be one fails the handshake now, not after message_3.
+	if err = checkOSCOREIDLength(info.Suite, info.PeerConnID, "C_I"); err != nil {
+		handshake.Close()
+		return codes.BadRequest, errorMessage(err, ""), err
+	}
+	connID, err := r.freeConnID(processor, info.Suite, info.PeerConnID)
 	if err != nil {
 		handshake.Close()
 		return codes.InternalServerError, errorMessage(nil, ""), err
@@ -195,7 +205,9 @@ func (r *Responder) message1(ctx context.Context, processor *oscore.Processor, m
 
 // freeConnID returns a C_R that differs from C_I, from the C_R of every
 // pending handshake and from the Recipient ID of every context of processor.
-func (r *Responder) freeConnID(processor *oscore.Processor, peerConnID []byte) ([]byte, error) {
+// It fails if ResponderConfig.ConnID returns a C_R too long to be an OSCORE
+// ID with suite.
+func (r *Responder) freeConnID(processor *oscore.Processor, suite edhoc.Suite, peerConnID []byte) ([]byte, error) {
 	generate := r.cfg.ConnID
 	if generate == nil {
 		generate = newConnID
@@ -203,6 +215,9 @@ func (r *Responder) freeConnID(processor *oscore.Processor, peerConnID []byte) (
 	for range connIDAttempts {
 		connID, err := generate()
 		if err != nil {
+			return nil, err
+		}
+		if err = checkOSCOREIDLength(suite, connID, "C_R"); err != nil {
 			return nil, err
 		}
 		if bytes.Equal(connID, peerConnID) || processor.HasRecipientID(connID) {
@@ -286,17 +301,41 @@ func (r *Responder) release(connID []byte) {
 // message3 processes message_3 of the handshake with C_R connID, adds the
 // session's OSCORE context and returns message_4, or nil.
 func (r *Responder) message3(ctx context.Context, processor *oscore.Processor, connID, msg []byte) (codes.Code, []byte, error) {
+	// An error message in place of message_3, or for message_4, ends the
+	// handshake and is not answered with one (RFC 9528, Section 6).
+	received := isErrorMessage(msg)
 	handshake := r.take(connID)
 	if handshake == nil {
+		if received {
+			return codes.BadRequest, nil, errUnknownConnID
+		}
 		return codes.BadRequest, errorMessage(nil, "unknown C_R"), errUnknownConnID
 	}
 	defer r.release(connID)
 	code, msg4, err := r.complete(ctx, processor, handshake, msg, r.cfg.Message4)
 	if err != nil {
+		if received {
+			return codes.BadRequest, nil, err
+		}
+		var notAdded *contextNotAddedError
+		if errors.As(err, &notAdded) && !r.cfg.Message4 {
+			// The Initiator has the session once it has sent message_3
+			// (RFC 9528, Section 5.1), so no error message follows.
+			return code, nil, err
+		}
 		return code, errorMessage(err, ""), err
 	}
 	return codes.Changed, msg4, nil
 }
+
+// contextNotAddedError is a session whose OSCORE context could not be added.
+type contextNotAddedError struct{ err error }
+
+func (e *contextNotAddedError) Error() string {
+	return "edhoc: add the OSCORE context: " + e.err.Error()
+}
+
+func (e *contextNotAddedError) Unwrap() error { return e.err }
 
 // complete processes message_3, writes message_4 if message4 is set and adds
 // the session's OSCORE context. On error it returns the response code.
@@ -322,7 +361,7 @@ func (r *Responder) complete(
 		return codes.InternalServerError, nil, err
 	}
 	if _, err := addSessionContext(ctx, processor, session, r.cfg.Established); err != nil {
-		return codes.InternalServerError, nil, fmt.Errorf("add the OSCORE context: %w", err)
+		return codes.InternalServerError, nil, &contextNotAddedError{err: err}
 	}
 	return codes.Changed, msg4, nil
 }
@@ -343,13 +382,18 @@ func (r *Responder) IncomingRequestHook(processor *oscore.Processor, request mes
 	if !request.Options.HasOption(message.EDHOC) {
 		return request, nil
 	}
-	if r.cfg.Message4 {
-		return message.Message{}, errors.New("edhoc: combined request to a Responder that sends message_4")
-	}
 	value, _ := request.Options.GetBytes(message.OSCORE)
 	option, err := oscore.UnmarshalOption(value)
 	if err != nil {
 		return message.Message{}, err
+	}
+	if r.cfg.Message4 {
+		// The session cannot complete without message_4, so it ends here
+		// (RFC 9668, Section 3.3.1).
+		if r.take(option.SenderID) != nil {
+			r.release(option.SenderID)
+		}
+		return message.Message{}, errors.New("edhoc: combined request to a Responder that sends message_4")
 	}
 	d := cbor.NewDecoder(request.Payload)
 	msg3, err := d.Raw()

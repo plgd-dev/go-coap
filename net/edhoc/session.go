@@ -119,7 +119,7 @@ func (s *Session) OSCORE() (*OSCOREParams, error) {
 	if s.prkExporter == nil {
 		return nil, ErrWrongState
 	}
-	if n := s.suite.AppNonceSize() - 6; len(s.cI) > n || len(s.cR) > n {
+	if n := Suite(s.suite.ID).MaxOSCOREIDLength(); len(s.cI) > n || len(s.cR) > n {
 		return nil, fmt.Errorf("edhoc: a connection identifier is longer than %d bytes and cannot be an OSCORE ID", n)
 	}
 	secret, err := s.exporter(exporterOSCOREMasterSecret, nil, s.suite.AppKeySize)

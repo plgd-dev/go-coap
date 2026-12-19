@@ -57,9 +57,11 @@ type InitiatorConfig struct {
 // Every context of the processor is also an outgoing one: once it holds
 // more than one, outgoing requests need an OutgoingContextSelector, which
 // can pick the returned context, or the caller removes a context the new one
-// replaces with RemoveContext. Initiate sends no EDHOC error message when it
-// rejects message_2 or message_4; the server drops the handshake after its
-// HandshakeTimeout.
+// replaces with RemoveContext. When Initiate rejects message_2 or message_4,
+// or a C_R that cannot be an OSCORE ID, it sends an EDHOC error message with
+// C_R to Path (RFC 9528, Sections 5.3.3, 5.5.3 and Appendix A.2.1) and
+// ignores the answer. It cannot when message_2 fails before C_R is decrypted;
+// the server then drops the handshake after its HandshakeTimeout.
 func Initiate(ctx context.Context, client Client, cfg InitiatorConfig) (*oscore.Context, error) {
 	if cfg.Config == nil || cfg.Processor == nil {
 		return nil, errors.New("edhoc: InitiatorConfig.Config and Processor are required")
@@ -116,6 +118,7 @@ func initiate(ctx context.Context, client Client, cfg InitiatorConfig, connID []
 	// An EDHOC error message is passed to ReadMessage2, which returns it as
 	// a *PeerError.
 	if _, err = initiator.ReadMessage2(ctx, msg2); err != nil {
+		sendErrorMessage(ctx, client, initiator.PeerConnID(), err)
 		return nil, err
 	}
 	if code != codes.Changed {
@@ -131,6 +134,12 @@ func initiate(ctx context.Context, client Client, cfg InitiatorConfig, connID []
 		return nil, err
 	}
 	_, peerConnID := session.ConnIDs()
+	// C_R becomes the Sender ID of the OSCORE context.
+	if err = checkOSCOREIDLength(session.Suite(), peerConnID, "C_R"); err != nil {
+		session.Close()
+		sendErrorMessage(ctx, client, peerConnID, err)
+		return nil, err
+	}
 	code, msg4, edhocPayload, err := post(ctx, client, append(cbor.AppendID(nil, peerConnID), msg3...))
 	if err != nil {
 		session.Close()
@@ -141,6 +150,7 @@ func initiate(ctx context.Context, client Client, cfg InitiatorConfig, connID []
 	}
 	if err := readResponse3(initiator, code, msg4, cfg.Message4); err != nil {
 		session.Close()
+		sendErrorMessage(ctx, client, peerConnID, err)
 		return nil, err
 	}
 	return addSessionContext(ctx, cfg.Processor, session, cfg.Established)
@@ -163,6 +173,17 @@ func readResponse3(initiator *edhoc.Initiator, code codes.Code, payload []byte, 
 		return fmt.Errorf("edhoc: server answered message_3 with %v", code)
 	}
 	return nil
+}
+
+// sendErrorMessage sends the EDHOC error message for err with C_R peerConnID
+// to Path, if err calls for one and C_R is known, and ignores the answer.
+// The error message of a received error message is nil (RFC 9528, Section 6).
+func sendErrorMessage(ctx context.Context, client Client, peerConnID []byte, err error) {
+	msg := edhoc.ErrorMessage(err)
+	if peerConnID == nil || msg == nil {
+		return
+	}
+	_, _ = client.Post(ctx, Path, message.AppCIDEDHOCCBORSeq, bytes.NewReader(append(cbor.AppendID(nil, peerConnID), msg...)))
 }
 
 // post sends payload to Path and returns the response code and payload, and
