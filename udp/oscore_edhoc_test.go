@@ -510,11 +510,16 @@ func TestOSCOREEDHOCWithoutOSCOREOuterBlockwise(t *testing.T) {
 			request.SetType(message.Confirmable)
 			request.SetMessageID(cc.GetMessageID())
 			opts := message.Options{{ID: message.EDHOC}}
+			body := udpTestEDHOCMessage3
 			if test.block1 != nil {
 				opts = opts.Add(message.Option{ID: message.Block1, Value: test.block1})
+				if test.block1[0]&0x08 != 0 {
+					// A block with M set carries the full block size.
+					body = bytes.Repeat([]byte{0x5a}, 64)
+				}
 			}
 			request.ResetOptionsTo(opts)
-			request.SetBody(bytes.NewReader(udpTestEDHOCMessage3))
+			request.SetBody(bytes.NewReader(body))
 			response, err := cc.Do(request)
 			require.NoError(t, err)
 			defer cc.ReleaseMessage(response)
