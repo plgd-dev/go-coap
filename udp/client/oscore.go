@@ -167,6 +167,7 @@ func (cc *Conn) protectRequestMessage(req *pool.Message) (*pool.Message, func(bo
 		return nil, nil, err
 	}
 	if context == nil {
+		cc.supersedeOSCOREExchanges(oscore.ExchangeTrackerKey(req.Token()))
 		// Send a copy so that transport state, such as the outer blockwise
 		// flag, is never set on the caller's message.
 		wireRequest := cc.AcquireMessage(req.Context())
@@ -189,6 +190,39 @@ func (cc *Conn) protectRequestMessage(req *pool.Message) (*pool.Message, func(bo
 		cc.ReleaseMessage(wireRequest)
 	}
 	return wireRequest, finish, nil
+}
+
+// supersedeOSCOREExchanges drops the OSCORE state that earlier protected
+// requests with token key left, such as one completed by an unprotected
+// error response, when a plaintext request reuses the token: a token is not
+// reused while a request with it is outstanding (RFC 7252, Section 5.3.1),
+// so the earlier requests are over and the plaintext response must not be
+// required to be protected. An active observation with the token, or a
+// protected request with it that is still being sent, keeps its state.
+// Nothing marks a protected request as answered, so a caller that reuses a
+// token, including the empty one, while a protected request with it is
+// still outstanding loses the protection of that request's response, as it
+// breaks the rule. The state is not restored if the plaintext request then
+// fails to be sent: it is dropped before the send, so that the plaintext
+// response cannot arrive first.
+func (cc *Conn) supersedeOSCOREExchanges(key string) {
+	cc.oscoreMu.Lock()
+	defer cc.oscoreMu.Unlock()
+	if _, observed := cc.oscoreObservations[key]; observed {
+		return
+	}
+	if current, ok := cc.oscoreExchanges[key]; ok {
+		if cc.isOSCOREObservationExchangeActive(key, current) {
+			return
+		}
+		for record := current.record; record != nil; record = record.previous {
+			if record.state == udpOSCOREExchangePending {
+				return
+			}
+		}
+		delete(cc.oscoreExchanges, key)
+	}
+	cc.oscoreRequiredResponses.RemoveToken(key)
 }
 
 func (cc *Conn) hasOSCOREExchange(token message.Token) bool {
