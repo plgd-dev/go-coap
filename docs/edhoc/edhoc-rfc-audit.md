@@ -28,7 +28,7 @@ One MUST is violated, in the CoAP adapter (#910): the Responder answers a receiv
 | C-5 | low | 9668 §3.3.1 | Combined request failure may carry ERR_CODE 3 or an application code instead of 1 | #910 | open |
 | D-3 | low | 9360 §2; 9528 §9.3 | x5t always SHA-256/64; no parser for a received x5t | #861 | open |
 | D-4 | low (MAY) | 9528 §3.7 | Compressed EC2 COSE_Key (y = bool) rejected | #861 | open |
-| D-5 | low | — (robustness) | Typed-nil key from PeerCredential panics | #862 | open |
+| D-5 | low | — (robustness) | Typed-nil key from PeerCredential panics | #862 | fixed in #862 |
 | D-6 | low | 9528 §9.7 | No built-in Echo/address check before the Responder spends ECDH on message_1 | #910 | open |
 | A-1 | low | 9528 §3.5.3 | One credential per ID_CRED lookup; non-unique kids cannot be tried | #862 | open |
 | A-2 | low (info) | 9528 App. G | PLAINTEXT_2 longer than 255·hash_length unsupported | #862 (doc) | open |
@@ -93,7 +93,7 @@ Findings:
 - D-2 (low–medium, RFC 9052 §7.1; RFC 9528 §9.2 advice): COSE_Key alg (3) and key_ops (4) in a CCS are ignored (credential.go:476-477); a P-256 key declared for ECDH-ES is accepted for ES256 (signaturePublicKey, edhoc.go:298-313) and vice versa. Fix: parse alg/key_ops and reject a key whose declared use does not match (signature alg when the peer signs, ECDH when it uses static DH).
 - D-3 (low, RFC 9360 §2 / RFC 9528 §9.3): X5T always uses SHA-256/64 (credential.go:61-69), also for suite 24; no parser/matcher for a received x5t with alg -16/-43. Fix: X5T with an alg parameter and an IDCred.X5T() accessor.
 - D-4 (low, MAY, §3.7): a CCS with a compressed EC2 key (y = bool) is rejected (credential.go:474-475,514). Fix: accept bool y and decompress, keeping CRED_x as received.
-- D-5 (low, robustness): a typed-nil key returned by PeerCredential panics in dhPublicKey/signaturePublicKey (edhoc.go:286-313; k.Curve() on a nil *ecdh.PublicKey). Fix: nil checks, as clonePublicKey already does.
+- D-5 (low, robustness): a typed-nil key returned by PeerCredential panics in dhPublicKey/signaturePublicKey (edhoc.go:286-313; k.Curve() on a nil *ecdh.PublicKey). Fix: nil checks, as clonePublicKey already does. Fixed in #862: lookupPeer copies the key with clonePublicKey and fails the handshake on a nil, zero-value or malformed key.
 - D-6 (low, §9.7 SHOULD): DoS mitigation is bounded (MaxHandshakes, HandshakeTimeout) and documented, but there is no built-in Echo / address check before the Responder spends a key generation and ECDH per message_1. Fix: optional RequireEcho or a pre-ReadMessage1 hook in ResponderConfig.
 - (same as A-1) one credential per ID_CRED lookup, §3.5.3.
 

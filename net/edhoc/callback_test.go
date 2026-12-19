@@ -264,6 +264,8 @@ func TestPeerCredentialUnusableKey(t *testing.T) {
 	for _, pub := range []crypto.PublicKey{
 		&ecdsa.PublicKey{Curve: elliptic.P256()},
 		ed25519.PublicKey(make([]byte, 10)),
+		(*ecdh.PublicKey)(nil),
+		(*ecdsa.PublicKey)(nil),
 	} {
 		i, r, cfgI, _ := newPair(t)
 		peer := cfgI.PeerCredential
