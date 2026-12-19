@@ -105,10 +105,10 @@ func errorMessage(err error, info string) []byte {
 	return edhoc.ErrorMessage(&edhoc.Error{Code: edhoc.ErrCodeUnspecified, Info: info})
 }
 
-// isErrorMessage reports whether msg, received in place of message_2,
-// message_3 or message_4, is an EDHOC error message: those messages start
-// with a byte string and an error message with an integer (RFC 9528, Section
-// 6). A malformed error message is one too.
+// isErrorMessage reports whether msg, received in place of message_3 or
+// message_4, is an EDHOC error message: those messages start with a byte
+// string and an error message with an integer (RFC 9528, Section 6). A
+// malformed error message is one too.
 func isErrorMessage(msg []byte) bool {
 	major, ok := cbor.NewDecoder(msg).Major()
 	return ok && (major == 0 || major == 1)

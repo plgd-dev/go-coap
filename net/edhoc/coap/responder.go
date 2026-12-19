@@ -35,7 +35,8 @@ type ResponderConfig struct {
 	Config *edhoc.Config
 
 	// MaxHandshakes bounds the handshakes that have sent message_2 and wait
-	// for message_3 (RFC 9528, Section 9.7). At the limit, a new message_1
+	// for message_3 (RFC 9528, Section 9.7), other than those whose message_3
+	// is being processed. At the limit, a new message_1
 	// replaces the oldest of them, so anyone who sends MaxHandshakes
 	// message_1 within a HandshakeTimeout pushes out the handshakes of
 	// others, and each message_1 costs the Responder its Diffie-Hellman
@@ -53,7 +54,14 @@ type ResponderConfig struct {
 
 	// Message4 sends message_4 in the response to message_3. Without it the
 	// response is an empty 2.04 (Changed). A Responder that sends message_4
-	// rejects message_3 combined with an OSCORE request.
+	// rejects message_3 combined with an OSCORE request. Both sides must
+	// agree on it (InitiatorConfig.Message4).
+	//
+	// With Message4, the session's OSCORE context is added before message_4
+	// is sent. An error message for its C_R within HandshakeTimeout, which
+	// the Initiator sends when message_4 fails (RFC 9528, Section 5.5.3),
+	// removes the context again. As with a forged message_3, anyone who sees
+	// C_R can send one.
 	Message4 bool
 
 	// ConnID, if set, returns C_R for a new session, which is also the
@@ -73,7 +81,7 @@ type ResponderConfig struct {
 
 	// Errors, if set, is called with each failure of a handshake the
 	// Handler answers. Failures in IncomingRequestHook are returned to the
-	// processor instead.
+	// processor instead. It must not block, as the request waits for it.
 	Errors func(error)
 }
 
@@ -85,7 +93,10 @@ type Responder struct {
 	mu sync.Mutex
 	// pending holds the handshakes waiting for message_3, by C_R.
 	pending map[string]*pendingHandshake
-	now     func() time.Time
+	// sentMessage4 holds when the sessions that sent message_4 stop
+	// accepting an error message for it, by C_R.
+	sentMessage4 map[string]time.Time
+	now          func() time.Time
 }
 
 type pendingHandshake struct {
@@ -111,9 +122,10 @@ func NewResponder(cfg ResponderConfig) (*Responder, error) {
 	}
 	r.Close()
 	return &Responder{
-		cfg:     cfg,
-		pending: make(map[string]*pendingHandshake),
-		now:     time.Now,
+		cfg:          cfg,
+		pending:      make(map[string]*pendingHandshake),
+		sentMessage4: make(map[string]time.Time),
+		now:          time.Now,
 	}, nil
 }
 
@@ -179,6 +191,7 @@ func (r *Responder) message1(ctx context.Context, processor *oscore.Processor, m
 	}
 	info, err := handshake.ReadMessage1(ctx, msg)
 	if err != nil {
+		handshake.Close()
 		return codes.BadRequest, errorMessage(err, ""), err
 	}
 	// C_I becomes the Sender ID of the OSCORE context, so a C_I that cannot
@@ -194,6 +207,7 @@ func (r *Responder) message1(ctx context.Context, processor *oscore.Processor, m
 	}
 	msg2, err := handshake.WriteMessage2(connID)
 	if err != nil {
+		handshake.Close()
 		return codes.InternalServerError, errorMessage(err, ""), err
 	}
 	if !r.store(connID, handshake) {
@@ -262,8 +276,14 @@ func (r *Responder) store(connID []byte, handshake *edhoc.Responder) bool {
 }
 
 // dropExpiredLocked erases and removes the handshakes past their timeout,
-// other than those in use.
+// other than those in use, and forgets the sessions that sent message_4
+// longer than HandshakeTimeout ago.
 func (r *Responder) dropExpiredLocked(now time.Time) {
+	for id, expires := range r.sentMessage4 {
+		if !now.Before(expires) {
+			delete(r.sentMessage4, id)
+		}
+	}
 	for id, p := range r.pending {
 		if !p.inUse && !now.Before(p.expires) {
 			p.responder.Close()
@@ -298,6 +318,23 @@ func (r *Responder) release(connID []byte) {
 	}
 }
 
+// noHandshake answers a message for C_R connID that has no pending
+// handshake. An error message after message_4 removes the session's context:
+// message_4 failed, so the session ends on this side too (RFC 9528, Section
+// 5.5.3). No error message answers an error message.
+func (r *Responder) noHandshake(processor *oscore.Processor, connID []byte, received bool) (codes.Code, []byte, error) {
+	if !received {
+		return codes.BadRequest, errorMessage(nil, "unknown C_R"), errUnknownConnID
+	}
+	if !r.takeSentMessage4(connID) {
+		return codes.BadRequest, nil, errUnknownConnID
+	}
+	if err := processor.RemoveContext(connID, nil); err != nil && !errors.Is(err, oscore.ErrNoSecurityContext) {
+		return codes.BadRequest, nil, err
+	}
+	return codes.BadRequest, nil, errMessage4Failed
+}
+
 // message3 processes message_3 of the handshake with C_R connID, adds the
 // session's OSCORE context and returns message_4, or nil.
 func (r *Responder) message3(ctx context.Context, processor *oscore.Processor, connID, msg []byte) (codes.Code, []byte, error) {
@@ -306,26 +343,64 @@ func (r *Responder) message3(ctx context.Context, processor *oscore.Processor, c
 	received := isErrorMessage(msg)
 	handshake := r.take(connID)
 	if handshake == nil {
-		if received {
-			return codes.BadRequest, nil, errUnknownConnID
-		}
-		return codes.BadRequest, errorMessage(nil, "unknown C_R"), errUnknownConnID
+		return r.noHandshake(processor, connID, received)
 	}
 	defer r.release(connID)
 	code, msg4, err := r.complete(ctx, processor, handshake, msg, r.cfg.Message4)
+	if err == nil && r.cfg.Message4 {
+		r.storeSentMessage4(connID)
+	}
 	if err != nil {
 		if received {
 			return codes.BadRequest, nil, err
 		}
 		var notAdded *contextNotAddedError
 		if errors.As(err, &notAdded) && !r.cfg.Message4 {
-			// The Initiator has the session once it has sent message_3
-			// (RFC 9528, Section 5.1), so no error message follows.
+			// Without message_4 the EDHOC session is complete for the
+			// Initiator once it has sent message_3 (RFC 9528, Section
+			// 5.1); only the OSCORE context failed, so no error message
+			// follows.
 			return code, nil, err
 		}
 		return code, errorMessage(err, ""), err
 	}
 	return codes.Changed, msg4, nil
+}
+
+// errMessage4Failed is an error message received for message_4.
+var errMessage4Failed = errors.New("edhoc: the Initiator rejected message_4")
+
+// storeSentMessage4 records that the session with C_R connID sent message_4.
+// At MaxHandshakes records the oldest is dropped.
+func (r *Responder) storeSentMessage4(connID []byte) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	now := r.now()
+	r.dropExpiredLocked(now)
+	if len(r.sentMessage4) >= r.cfg.MaxHandshakes {
+		var oldestID string
+		var oldest time.Time
+		for id, expires := range r.sentMessage4 {
+			if oldestID == "" || expires.Before(oldest) {
+				oldestID, oldest = id, expires
+			}
+		}
+		delete(r.sentMessage4, oldestID)
+	}
+	r.sentMessage4[string(connID)] = now.Add(r.cfg.HandshakeTimeout)
+}
+
+// takeSentMessage4 reports whether the session with C_R connID sent
+// message_4 within HandshakeTimeout, and forgets it.
+func (r *Responder) takeSentMessage4(connID []byte) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.dropExpiredLocked(r.now())
+	if _, ok := r.sentMessage4[string(connID)]; !ok {
+		return false
+	}
+	delete(r.sentMessage4, string(connID))
+	return true
 }
 
 // contextNotAddedError is a session whose OSCORE context could not be added.
@@ -372,7 +447,8 @@ func (r *Responder) complete(
 // payload, adds the session's OSCORE context to processor and returns the
 // request without message_3 and the EDHOC option. Requests without the
 // EDHOC option are returned unchanged. PeerCredential is called with a
-// background context.
+// context that ends after HandshakeTimeout. A request whose OSCORE option
+// has no KID is rejected.
 //
 // The hook runs where the transport processes OSCORE: for UDP, on the
 // server's loop that reads every peer's datagrams. Config.PeerCredential and
@@ -386,6 +462,9 @@ func (r *Responder) IncomingRequestHook(processor *oscore.Processor, request mes
 	option, err := oscore.UnmarshalOption(value)
 	if err != nil {
 		return message.Message{}, err
+	}
+	if !option.SenderIDSet {
+		return message.Message{}, errors.New("edhoc: combined request without a KID")
 	}
 	if r.cfg.Message4 {
 		// The session cannot complete without message_4, so it ends here
@@ -405,7 +484,9 @@ func (r *Responder) IncomingRequestHook(processor *oscore.Processor, request mes
 		return message.Message{}, errUnknownConnID
 	}
 	defer r.release(option.SenderID)
-	code, _, err := r.complete(context.Background(), processor, handshake, msg3, false)
+	ctx, cancel := context.WithTimeout(context.Background(), r.cfg.HandshakeTimeout)
+	defer cancel()
+	code, _, err := r.complete(ctx, processor, handshake, msg3, false)
 	if err != nil {
 		if code == codes.InternalServerError {
 			return message.Message{}, fmt.Errorf("%w: %w", oscore.ErrInternalProcessing, err)

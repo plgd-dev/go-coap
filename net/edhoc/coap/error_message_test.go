@@ -31,12 +31,14 @@ func splitConnID(t *testing.T, req3 []byte) ([]byte, []byte) {
 // (RFC 9528, Section 6), also when it is malformed or has ERR_CODE 0, and
 // also when its C_R has no handshake.
 func TestResponderDoesNotAnswerErrorMessage(t *testing.T) {
-	f := newFixture(t, ResponderConfig{})
 	errMsg := edhoc.ErrorMessage(&edhoc.Error{Code: edhoc.ErrCodeUnspecified, Info: "no"})
-	code, payload := f.serve(append([]byte{cborTrue}, errMsg...))
-	require.Equal(t, codes.BadRequest, code)
-	require.Empty(t, payload)
-	require.Empty(t, f.responder.pending)
+	t.Run("message_1", func(t *testing.T) {
+		f := newFixture(t, ResponderConfig{})
+		code, payload := f.serve(append([]byte{cborTrue}, errMsg...))
+		require.Equal(t, codes.BadRequest, code)
+		require.Empty(t, payload)
+		require.Empty(t, f.responder.pending)
+	})
 
 	for name, msg := range map[string][]byte{
 		"ERR_CODE 1": errMsg,
@@ -44,6 +46,7 @@ func TestResponderDoesNotAnswerErrorMessage(t *testing.T) {
 		"malformed":  {0x01},
 	} {
 		t.Run(name, func(t *testing.T) {
+			f := newFixture(t, ResponderConfig{})
 			req3 := f.start(0x01)
 			cR, _ := splitConnID(t, req3)
 			code, payload := f.serve(append(cR, msg...))
@@ -121,7 +124,10 @@ func TestResponderContextNotAdded(t *testing.T) {
 		require.Error(t, err)
 		require.Equal(t, codes.InternalServerError, code)
 		if message4 {
-			require.NotEmpty(t, payload)
+			// An error message with ERR_CODE 1 in place of message_4.
+			errCode, err := cbor.NewDecoder(payload).Int()
+			require.NoError(t, err)
+			require.Equal(t, int64(edhoc.ErrCodeUnspecified), errCode)
 		} else {
 			require.Empty(t, payload)
 		}
@@ -145,6 +151,25 @@ func TestIncomingRequestHookMessage4(t *testing.T) {
 	})
 	require.Error(t, err)
 	require.Empty(t, f.responder.pending)
+}
+
+// TestIncomingRequestHookWithoutKID: a combined request without a KID is
+// rejected and leaves the pending handshake alone.
+func TestIncomingRequestHookWithoutKID(t *testing.T) {
+	f := newFixture(t, ResponderConfig{Message4: true})
+	req3 := f.start(0x01)
+	d := cbor.NewDecoder(req3)
+	_, err := d.ID()
+	require.NoError(t, err)
+	value, err := oscore.OptionValue{PartialIV: []byte{1}}.MarshalBinary()
+	require.NoError(t, err)
+	_, err = f.responder.IncomingRequestHook(f.processor, message.Message{
+		Code:    codes.POST,
+		Options: message.Options{{ID: message.OSCORE, Value: value}, {ID: message.EDHOC}},
+		Payload: append(d.Rest(), 0xaa),
+	})
+	require.ErrorContains(t, err, "without a KID")
+	require.Len(t, f.responder.pending, 1)
 }
 
 // clientFunc is a Client that passes each request payload to a function.
@@ -185,6 +210,7 @@ func TestInitiateSendsErrorMessage(t *testing.T) {
 	}{
 		{name: "message_2", corrupt: 1},
 		{name: "message_4", message4: true, corrupt: 2},
+		{name: "message_4 not corrupted", message4: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			f := newFixture(t, ResponderConfig{Message4: test.message4})
@@ -202,6 +228,15 @@ func TestInitiateSendsErrorMessage(t *testing.T) {
 			_, err := Initiate(t.Context(), client, InitiatorConfig{
 				Config: f.initiator, Processor: newInitiatorProcessor(t), Message4: test.message4,
 			})
+			if test.corrupt == 0 {
+				// Without an error message the Responder keeps its context.
+				require.NoError(t, err)
+				cR, _ := splitConnID(t, requests[1])
+				id, idErr := cbor.NewDecoder(cR).ID()
+				require.NoError(t, idErr)
+				require.True(t, f.processor.HasRecipientID(id))
+				return
+			}
 			require.Error(t, err)
 			var peerErr *edhoc.PeerError
 			require.NotErrorAs(t, err, &peerErr)
@@ -213,6 +248,11 @@ func TestInitiateSendsErrorMessage(t *testing.T) {
 			require.Equal(t, int64(edhoc.ErrCodeUnspecified), code)
 			require.Empty(t, responses[test.corrupt], "the error message is not answered with one")
 			require.Empty(t, f.responder.pending)
+			// After message_4 the Responder has added its context: the error
+			// message removes it.
+			id, err := cbor.NewDecoder(cR).ID()
+			require.NoError(t, err)
+			require.False(t, f.processor.HasRecipientID(id))
 		})
 	}
 }

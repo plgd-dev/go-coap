@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"time"
 
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
@@ -32,7 +33,7 @@ type InitiatorConfig struct {
 	Processor *oscore.Processor
 
 	// Message4 expects message_4 in the response to message_3, as sent by a
-	// Responder with ResponderConfig.Message4.
+	// Responder with ResponderConfig.Message4. Both sides must agree on it.
 	Message4 bool
 
 	// ConnID, if set, returns C_I, which is also the OSCORE Recipient ID of
@@ -60,7 +61,8 @@ type InitiatorConfig struct {
 // replaces with RemoveContext. When Initiate rejects message_2 or message_4,
 // or a C_R that cannot be an OSCORE ID, it sends an EDHOC error message with
 // C_R to Path (RFC 9528, Sections 5.3.3, 5.5.3 and Appendix A.2.1) and
-// ignores the answer. It cannot when message_2 fails before C_R is decrypted;
+// waits at most 5 seconds for the answer, which it ignores. It cannot when
+// message_2 fails before C_R is decrypted;
 // the server then drops the handshake after its HandshakeTimeout.
 func Initiate(ctx context.Context, client Client, cfg InitiatorConfig) (*oscore.Context, error) {
 	if cfg.Config == nil || cfg.Processor == nil {
@@ -122,7 +124,7 @@ func initiate(ctx context.Context, client Client, cfg InitiatorConfig, connID []
 		return nil, err
 	}
 	if code != codes.Changed {
-		return nil, fmt.Errorf("edhoc: server answered message_2 with %v", code)
+		return nil, fmt.Errorf("edhoc: server answered message_1 with %v", code)
 	}
 
 	msg3, err := initiator.WriteMessage3()
@@ -175,14 +177,22 @@ func readResponse3(initiator *edhoc.Initiator, code codes.Code, payload []byte, 
 	return nil
 }
 
+// errorMessageTimeout bounds how long Initiate waits for the answer to an
+// error message it sends, such as the retransmissions of a confirmable
+// request to a server that does not answer.
+const errorMessageTimeout = 5 * time.Second
+
 // sendErrorMessage sends the EDHOC error message for err with C_R peerConnID
 // to Path, if err calls for one and C_R is known, and ignores the answer.
-// The error message of a received error message is nil (RFC 9528, Section 6).
+// Only an *edhoc.Error calls for one: an error message received from the
+// server does not (RFC 9528, Section 6).
 func sendErrorMessage(ctx context.Context, client Client, peerConnID []byte, err error) {
 	msg := edhoc.ErrorMessage(err)
 	if peerConnID == nil || msg == nil {
 		return
 	}
+	ctx, cancel := context.WithTimeout(ctx, errorMessageTimeout)
+	defer cancel()
 	_, _ = client.Post(ctx, Path, message.AppCIDEDHOCCBORSeq, bytes.NewReader(append(cbor.AppendID(nil, peerConnID), msg...)))
 }
 

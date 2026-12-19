@@ -10,7 +10,7 @@ The OSCORE side of RFC 9668 that is already on the branch (the EDHOC option, the
 
 The core `net/edhoc` handshake conforms to RFC 9528: deterministic CBOR, identifier encoding, the key schedule (every Figure 6 value against RFC 9529 trace 2, full trace 1 and trace 2 handshakes), message processing and error messages, MTI suites 2 and 3, public key validation, and interop with lakers, uoscore and libedhoc. No requirement of RFC 9528 §3–§4 is broken.
 
-One MUST is violated, in the CoAP adapter (#910): the Responder answers a received EDHOC error message with another one (B-1). The other findings are partial implementations, ordering issues, and API or documentation gaps.
+One MUST was violated, in the CoAP adapter: the Responder answered a received EDHOC error message with another one (B-1, fixed in #910). The other findings are partial implementations, ordering issues, and API or documentation gaps.
 
 | ID | Severity | RFC | Finding | Belongs to | Status |
 |---|---|---|---|---|---|
