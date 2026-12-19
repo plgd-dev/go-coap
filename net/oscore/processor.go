@@ -302,12 +302,15 @@ type Processor struct {
 	plaintextAllowed func(message.Message) bool
 	sessionLimit     int
 	sessionLifetime  time.Duration
-	// sessionExpiry holds the contexts added with AddSessionContext.
+	// sessionExpiry holds the contexts added with AddSessionContext, oldest
+	// first in sessionOrder.
 	sessionExpiry map[*Context]time.Time
-	// retiredSessions holds the sender keys of the last removed session
-	// contexts, oldest first in retiredOrder.
+	sessionOrder  []*Context
+	// retiredSessions holds the sender keys of the last retiredLimit removed
+	// session contexts, oldest first in retiredOrder.
 	retiredSessions map[[32]byte]struct{}
 	retiredOrder    [][32]byte
+	retiredLimit    int
 	now             func() time.Time
 }
 
@@ -334,6 +337,7 @@ func NewProcessor(cfg ProcessorConfig) (*Processor, error) {
 		sessionLimit:        cfg.SessionContextLimit,
 		sessionLifetime:     cfg.SessionContextLifetime,
 		sessionExpiry:       make(map[*Context]time.Time),
+		retiredLimit:        max(cfg.SessionContextLimit, minRetiredSessionKeys),
 		retiredSessions:     make(map[[32]byte]struct{}),
 		now:                 time.Now,
 	}
@@ -355,7 +359,7 @@ func NewProcessor(cfg ProcessorConfig) (*Processor, error) {
 		processor.outgoingContexts = append(processor.outgoingContexts, context)
 	}
 	if policy == PlaintextDisabled && len(cfg.Contexts) == 0 && cfg.IncomingRequestHook == nil &&
-		cfg.SessionContextLimit == 0 {
+		cfg.SessionContextLimit == 0 && cfg.PlaintextAllowlist == nil {
 		return nil, fmt.Errorf("%w: required OSCORE has no security contexts", ErrInvalidContext)
 	}
 	return processor, nil
@@ -428,7 +432,8 @@ func (p *Processor) ValidateQBlock2ObserveWindow(required uint64) error {
 // holding a pre-removal context snapshot may also complete. Key material is not
 // modified or zeroed while existing Exchanges may still reference the Context.
 // Removing a context added with AddSessionContext also forgets its sender key,
-// as described there.
+// as described there. Such a context is removed when it expires, so for it
+// ErrNoSecurityContext also means that it is gone.
 func (p *Processor) RemoveContext(recipientID, idContext []byte) error {
 	key := contextKey{
 		recipientID:  string(recipientID),
@@ -511,7 +516,9 @@ func (p *Processor) contextForRequest(options message.Options) (*Context, error)
 // ProtectRequest protects an outgoing request using the sole configured
 // context, or the configured OutgoingContextSelector when multiple contexts
 // are available. A request that the PlaintextAllowlist accepts is returned
-// unchanged with a zero Exchange; see ProtectRequestWithContext.
+// unchanged with a zero Exchange: it carries no OSCORE option, and its
+// response is not opened with UnprotectResponse, which rejects a zero
+// Exchange. See ProtectRequestWithContext.
 func (p *Processor) ProtectRequest(request message.Message) (message.Message, Exchange, error) {
 	protected, _, exchange, err := p.ProtectRequestWithContext(request)
 	return protected, exchange, err

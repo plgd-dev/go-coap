@@ -455,15 +455,31 @@ func TestOSCOREUDPOuterBlockwiseEDHOCOnlyInFirstBlock(t *testing.T) {
 
 // RFC 9668 Section 3.3.1 Step 1: an EDHOC option without the OSCORE option is
 // answered with 4.00, with or without a Block1 option under Outer
-// Blockwise.
+// Blockwise, already for the first of several blocks. Without an
+// IncomingRequestHook nothing processes the critical EDHOC option, so the
+// first block gets 4.02 (RFC 7252 Section 5.4.1).
 func TestOSCOREEDHOCWithoutOSCOREOuterBlockwise(t *testing.T) {
-	for _, withBlock1 := range []bool{false, true} {
-		t.Run(fmt.Sprintf("Block1=%v", withBlock1), func(t *testing.T) {
+	hook := func(_ *oscore.Processor, request message.Message) (message.Message, error) {
+		return request, nil
+	}
+	for _, tc := range []struct {
+		name   string
+		block1 []byte
+		hook   oscore.IncomingRequestHook
+		policy oscore.PlaintextPolicy
+		want   codes.Code
+	}{
+		{name: "no Block1", hook: hook, policy: oscore.PlaintextDisabled, want: codes.BadRequest},
+		// Block1 NUM 0, M 0, SZX 2 (64 bytes): a single-block request.
+		{name: "last Block1", block1: []byte{0x02}, hook: hook, policy: oscore.PlaintextDisabled, want: codes.BadRequest},
+		// Block1 NUM 0, M 1, SZX 2: the first of several blocks.
+		{name: "first of several Block1", block1: []byte{0x0a}, hook: hook, policy: oscore.PlaintextDisabled, want: codes.BadRequest},
+		{name: "no hook", block1: []byte{0x0a}, policy: oscore.PlaintextAllowed, want: codes.BadOption},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			processor, err := oscore.NewProcessor(oscore.ProcessorConfig{
-				PlaintextPolicy: oscore.PlaintextDisabled,
-				IncomingRequestHook: func(_ *oscore.Processor, request message.Message) (message.Message, error) {
-					return request, nil
-				},
+				PlaintextPolicy:     tc.policy,
+				IncomingRequestHook: tc.hook,
 			})
 			require.NoError(t, err)
 			listener, err := coapNet.NewListenUDP("udp", "127.0.0.1:0")
@@ -493,16 +509,19 @@ func TestOSCOREEDHOCWithoutOSCOREOuterBlockwise(t *testing.T) {
 			request.SetType(message.Confirmable)
 			request.SetMessageID(cc.GetMessageID())
 			opts := message.Options{{ID: message.EDHOC}}
-			if withBlock1 {
-				// Block1 NUM 0, M 0, SZX 2 (64 bytes): a single-block request.
-				opts = opts.Add(message.Option{ID: message.Block1, Value: []byte{0x02}})
+			body := udpTestEDHOCMessage3
+			if tc.block1 != nil {
+				opts = opts.Add(message.Option{ID: message.Block1, Value: tc.block1})
+				if tc.block1[0]&0x08 != 0 {
+					body = bytes.Repeat([]byte{0x5a}, 64)
+				}
 			}
 			request.ResetOptionsTo(opts)
-			request.SetBody(bytes.NewReader(udpTestEDHOCMessage3))
+			request.SetBody(bytes.NewReader(body))
 			response, err := cc.Do(request)
 			require.NoError(t, err)
 			defer cc.ReleaseMessage(response)
-			require.Equal(t, codes.BadRequest, response.Code(), "EDHOC without OSCORE")
+			require.Equal(t, tc.want, response.Code(), "EDHOC without OSCORE")
 		})
 	}
 }
