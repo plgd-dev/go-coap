@@ -20,7 +20,7 @@ git -C "$src" submodule update -q --init --recursive --depth 1 externals/mbedtls
 # mbedTLS generates part of its source with Python scripts.
 if [ ! -x "$out/venv/bin/python" ]; then
 	python3 -m venv "$out/venv"
-	"$out/venv/bin/pip" install -q -r "$src/externals/mbedtls/tf-psa-crypto/scripts/basic.requirements.txt"
+	"$out/venv/bin/pip" install -q --require-hashes --only-binary=:all: -r "$here/requirements.txt"
 fi
 
 cmake -S "$here" -B "$out/build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
