@@ -208,8 +208,10 @@ that carries it without the OSCORE option fails with `ErrEDHOCWithoutOSCORE`
 and UDP send it under every such policy, even when OSCORE error responses are
 disabled, and UDP sends it for a Non-confirmable request as a Non-confirmable
 response.
-With UDP Outer Blockwise, such a request carrying a Block option is instead
-rejected as an unrecognized critical option. Without a hook, the option is not in
+With UDP Outer Blockwise, such a request carrying a Block option gets the same
+4.00 for its first block, without reassembly: every block of an OSCORE request
+carries the OSCORE option. A request sent to a multicast or broadcast address
+gets no response. Without a hook, the option is not in
 `message.CoapOptionDefs`, so under `PlaintextAllowed` a plaintext request
 carrying it is rejected as an unrecognized critical option. An outer EDHOC
 option on a protected response is discarded. With a hook, `PlaintextDisabled`

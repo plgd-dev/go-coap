@@ -185,6 +185,7 @@ func TestOSCOREUDPEDHOCWithoutOSCORE(t *testing.T) {
 		{oscore.PlaintextAllowed, false, message.NonConfirmable, false, codes.BadRequest},
 		{oscore.PlaintextAllowed, true, message.NonConfirmable, false, codes.BadRequest},
 		{oscore.PlaintextDisabled, false, message.NonConfirmable, false, codes.BadRequest},
+		{oscore.PlaintextDisabled, true, message.NonConfirmable, false, codes.BadRequest},
 	} {
 		errorResponses := test.errorResponses
 		name := fmt.Sprintf("policy %d error responses %v %v registered %v", test.policy, errorResponses, test.requestType, test.registered)
@@ -246,9 +247,11 @@ func TestOSCOREUDPEDHOCWithoutOSCORE(t *testing.T) {
 			require.NoError(t, err)
 			defer cc.ReleaseMessage(response)
 			require.Equal(t, test.want, response.Code())
+			wantType := message.Acknowledgement
 			if test.requestType == message.NonConfirmable {
-				require.Equal(t, message.NonConfirmable, response.Type())
+				wantType = message.NonConfirmable
 			}
+			require.Equal(t, wantType, response.Type())
 		})
 	}
 }
@@ -461,8 +464,18 @@ func TestOSCOREUDPOuterBlockwiseEDHOCOnlyInFirstBlock(t *testing.T) {
 // answered with 4.00, with or without a Block1 option under Outer
 // Blockwise.
 func TestOSCOREEDHOCWithoutOSCOREOuterBlockwise(t *testing.T) {
-	for _, withBlock1 := range []bool{false, true} {
-		t.Run(fmt.Sprintf("Block1=%v", withBlock1), func(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		block1 []byte // nil: no Block1 option
+	}{
+		{"no Block1", nil},
+		// NUM 0, M 0, SZX 2 (64 bytes): a single-block request.
+		{"single block", []byte{0x02}},
+		// NUM 0, M 1, SZX 2: the first block of a longer request, answered
+		// without reassembly.
+		{"first of more blocks", []byte{0x0a}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
 			processor, err := oscore.NewProcessor(oscore.ProcessorConfig{
 				PlaintextPolicy: oscore.PlaintextDisabled,
 				IncomingRequestHook: func(_ *oscore.Processor, request message.Message) (message.Message, error) {
@@ -497,9 +510,8 @@ func TestOSCOREEDHOCWithoutOSCOREOuterBlockwise(t *testing.T) {
 			request.SetType(message.Confirmable)
 			request.SetMessageID(cc.GetMessageID())
 			opts := message.Options{{ID: message.EDHOC}}
-			if withBlock1 {
-				// Block1 NUM 0, M 0, SZX 2 (64 bytes): a single-block request.
-				opts = opts.Add(message.Option{ID: message.Block1, Value: []byte{0x02}})
+			if test.block1 != nil {
+				opts = opts.Add(message.Option{ID: message.Block1, Value: test.block1})
 			}
 			request.ResetOptionsTo(opts)
 			request.SetBody(bytes.NewReader(udpTestEDHOCMessage3))

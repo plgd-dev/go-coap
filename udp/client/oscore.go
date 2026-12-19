@@ -751,15 +751,21 @@ func shouldRespondToOSCOREProcessingError(
 	sendProcessingErrors,
 	requiresEchoRecovery bool,
 ) bool {
-	if oscore.IsInternalProcessingError(processingErr) ||
-		(!req.HasOption(message.OSCORE) && !errors.Is(processingErr, oscore.ErrEDHOCWithoutOSCORE)) ||
-		(!sendProcessingErrors && !requiresEchoRecovery && !errors.Is(processingErr, oscore.ErrEDHOCWithoutOSCORE)) {
+	// RFC 9668 Section 3.3.1 requires 4.00 for EDHOC without OSCORE, also for
+	// a Non-confirmable request. An EDHOC + OSCORE request is never sent to a
+	// group, and a server may ignore a group request (RFC 7252, Section 8.2),
+	// so a group request gets no response for it.
+	edhocWithoutOSCORE := errors.Is(processingErr, oscore.ErrEDHOCWithoutOSCORE)
+	if edhocWithoutOSCORE && req.ControlMessage().IsGroup() {
 		return false
 	}
-	// RFC 9668 Section 3.3.1 requires 4.00 for EDHOC without OSCORE, also for
-	// a Non-confirmable request.
+	if oscore.IsInternalProcessingError(processingErr) ||
+		(!req.HasOption(message.OSCORE) && !edhocWithoutOSCORE) ||
+		(!sendProcessingErrors && !requiresEchoRecovery && !edhocWithoutOSCORE) {
+		return false
+	}
 	return req.Type() == message.Confirmable ||
-		(requiresEchoRecovery || errors.Is(processingErr, oscore.ErrEDHOCWithoutOSCORE)) && req.Type() == message.NonConfirmable
+		(requiresEchoRecovery || edhocWithoutOSCORE) && req.Type() == message.NonConfirmable
 }
 
 func (cc *Conn) oscoreProcessingErrorResponseType(req *pool.Message) (message.Type, int32) {
