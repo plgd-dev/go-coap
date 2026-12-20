@@ -27,8 +27,8 @@ func TestOSCOREProxyAllowsOSCOREOptionToReachHandler(t *testing.T) {
 
 func TestOSCOREProxyAndOuterBlockwiseAllowEDHOCOption(t *testing.T) {
 	for name, setMode := range map[string]func(*Conn){
-		"proxy":           func(cc *Conn) { cc.oscoreProxy = true },
-		"outer blockwise": func(cc *Conn) { cc.oscoreOuterBlockwise = true },
+		"proxy":               func(cc *Conn) { cc.oscoreProxy = true },
+		outerBlockwiseSubtest: func(cc *Conn) { cc.oscoreOuterBlockwise = true },
 	} {
 		t.Run(name, func(t *testing.T) {
 			session := newRecordingSession()

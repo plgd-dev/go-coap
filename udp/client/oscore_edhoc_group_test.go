@@ -3,7 +3,9 @@ package client
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"net"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -19,6 +21,18 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+// outerBlockwiseSubtest names the subtests that run with OSCORE Outer Block-wise.
+const outerBlockwiseSubtest = "outer blockwise"
+
+// outerBlockwiseSubtestName names a subtest that runs with or without OSCORE
+// Outer Block-wise.
+func outerBlockwiseSubtestName(outerBlockwise bool) string {
+	if outerBlockwise {
+		return outerBlockwiseSubtest
+	}
+	return "single"
+}
 
 // groupListenerSession is a session of a listener that may receive group
 // messages, such as one that joined a multicast group.
@@ -123,7 +137,7 @@ func TestEDHOCWithoutOSCOREMatchingOwnToken(t *testing.T) {
 // taken for an unprotected response and dropped.
 func TestPlaintextRequestMatchingOwnToken(t *testing.T) {
 	for _, outerBlockwise := range []bool{false, true} {
-		t.Run(map[bool]string{false: "single", true: "outer blockwise"}[outerBlockwise], func(t *testing.T) {
+		t.Run(outerBlockwiseSubtestName(outerBlockwise), func(t *testing.T) {
 			session := newRecordingSession()
 			t.Cleanup(func() { _ = session.Close() })
 			processor, err := oscore.NewProcessor(oscore.ProcessorConfig{PlaintextPolicy: oscore.PlaintextAllowed})
@@ -171,7 +185,7 @@ func TestPlaintextRequestMatchingOwnToken(t *testing.T) {
 // that should have been protected.
 func TestPlaintextRequestMatchingOwnTokenReachesHandler(t *testing.T) {
 	for _, outerBlockwise := range []bool{false, true} {
-		t.Run(map[bool]string{false: "single", true: "outer blockwise"}[outerBlockwise], func(t *testing.T) {
+		t.Run(outerBlockwiseSubtestName(outerBlockwise), func(t *testing.T) {
 			processor, err := oscore.NewProcessor(oscore.ProcessorConfig{PlaintextPolicy: oscore.PlaintextAllowed})
 			require.NoError(t, err)
 			handled := make(chan codes.Code, 1)
@@ -179,15 +193,18 @@ func TestPlaintextRequestMatchingOwnTokenReachesHandler(t *testing.T) {
 			cfg := DefaultConfig
 			cfg.Errors = func(error) { processingErrors.Add(1) }
 			cfg.OSCORE = processor
+			cfg.OSCOREOuterBlockwise = outerBlockwise
 			cfg.Handler = func(w *responsewriter.ResponseWriter[*Conn], r *pool.Message) {
 				handled <- r.Code()
 				assert.NoError(t, w.SetResponse(codes.Changed, message.TextPlain, nil))
 			}
 			session := newRecordingSession()
 			defer func() { require.NoError(t, session.Close()) }()
-			cc := NewConnWithOpts(session, &cfg)
+			cc := NewConnWithOpts(session, &cfg, WithBlockWise(func(cc *Conn) *blockwise.BlockWise[*Conn] {
+				return blockwise.New(cc, time.Minute, func(error) {}, nil)
+			}))
 			defer func() { require.NoError(t, cc.Close()) }()
-			cc.oscoreOuterBlockwise = outerBlockwise
+			require.NoError(t, cc.oscoreOuterBlockwiseErr)
 
 			token := message.Token{0x24}
 			cc.oscoreMu.Lock()
@@ -204,8 +221,8 @@ func TestPlaintextRequestMatchingOwnTokenReachesHandler(t *testing.T) {
 			req.SetMessageID(0x1236)
 			req.SetToken(token)
 			if outerBlockwise {
-				block, err := blockwise.EncodeBlockOption(blockwise.SZX16, 0, false)
-				require.NoError(t, err)
+				block, encodeErr := blockwise.EncodeBlockOption(blockwise.SZX16, 0, false)
+				require.NoError(t, encodeErr)
 				req.SetOptionUint32(message.Block1, block)
 				req.SetBody(bytes.NewReader(make([]byte, 16)))
 			}
@@ -226,6 +243,101 @@ func TestPlaintextRequestMatchingOwnTokenReachesHandler(t *testing.T) {
 			_, stillWaiting := cc.tokenHandlerContainer.Load(string(token))
 			require.True(t, stillWaiting)
 			require.Zero(t, processingErrors.Load())
+		})
+	}
+}
+
+// TestPlaintextRequestMatchingOwnTokenRejectedWhenPlaintextDisabled checks
+// that a plaintext request is still subject to the plaintext policy when its
+// token matches an own exchange: under PlaintextDisabled it reaches neither
+// the request handler nor the response handler of that exchange, with or
+// without Outer Block-wise.
+func TestPlaintextRequestMatchingOwnTokenRejectedWhenPlaintextDisabled(t *testing.T) {
+	for _, outerBlockwise := range []bool{false, true} {
+		t.Run(outerBlockwiseSubtestName(outerBlockwise), func(t *testing.T) {
+			serverContext, err := oscore.NewContext(oscore.ContextConfig{
+				UnsafeVolatileSenderSequence: true,
+				AcceptReplayStateLoss:        true,
+				MasterSecret:                 []byte("0123456789abcdef"),
+				SenderID:                     []byte("server"),
+				RecipientID:                  []byte("client"),
+			})
+			require.NoError(t, err)
+			processor, err := oscore.NewProcessor(oscore.ProcessorConfig{
+				Contexts:        []*oscore.Context{serverContext},
+				PlaintextPolicy: oscore.PlaintextDisabled,
+			})
+			require.NoError(t, err)
+			handled := make(chan codes.Code, 1)
+			var debugMu sync.Mutex
+			var debugLines []string
+			t.Cleanup(func() {
+				if t.Failed() {
+					debugMu.Lock()
+					defer debugMu.Unlock()
+					for _, line := range debugLines {
+						t.Log(line)
+					}
+				}
+			})
+			cfg := DefaultConfig
+			cfg.Debug = func(format string, args ...any) {
+				debugMu.Lock()
+				defer debugMu.Unlock()
+				debugLines = append(debugLines, fmt.Sprintf(format, args...))
+			}
+			cfg.Errors = func(error) {}
+			cfg.OSCORE = processor
+			cfg.OSCOREOuterBlockwise = outerBlockwise
+			cfg.Handler = func(w *responsewriter.ResponseWriter[*Conn], r *pool.Message) {
+				handled <- r.Code()
+				assert.NoError(t, w.SetResponse(codes.Changed, message.TextPlain, nil))
+			}
+			session := newRecordingSession()
+			defer func() { require.NoError(t, session.Close()) }()
+			cc := NewConnWithOpts(session, &cfg, WithBlockWise(func(cc *Conn) *blockwise.BlockWise[*Conn] {
+				return blockwise.New(cc, time.Minute, func(error) {}, nil)
+			}))
+			defer func() { require.NoError(t, cc.Close()) }()
+			require.NoError(t, cc.oscoreOuterBlockwiseErr)
+
+			token := message.Token{0x25}
+			cc.oscoreMu.Lock()
+			cc.oscoreExchanges[string(token)] = udpOSCOREExchange{}
+			cc.oscoreMu.Unlock()
+			responses := make(chan struct{}, 1)
+			cc.tokenHandlerContainer.Store(string(token), func(*responsewriter.ResponseWriter[*Conn], *pool.Message) {
+				responses <- struct{}{}
+			})
+
+			req := pool.NewMessage(context.Background())
+			req.SetType(message.Confirmable)
+			req.SetCode(codes.PUT)
+			req.SetMessageID(0x1237)
+			req.SetToken(token)
+			if outerBlockwise {
+				block, encodeErr := blockwise.EncodeBlockOption(blockwise.SZX16, 0, false)
+				require.NoError(t, encodeErr)
+				req.SetOptionUint32(message.Block1, block)
+				req.SetBody(bytes.NewReader(make([]byte, 16)))
+			}
+			data, err := req.MarshalWithEncoder(coder.DefaultCoder)
+			require.NoError(t, err)
+			require.NoError(t, cc.Process(nil, data))
+			select {
+			case <-handled:
+				require.FailNow(t, "a plaintext request reached the handler under PlaintextDisabled")
+			case <-responses:
+				require.FailNow(t, "a plaintext request was taken for the response to an own request")
+			case <-time.After(200 * time.Millisecond):
+			}
+			_, stillWaiting := cc.tokenHandlerContainer.Load(string(token))
+			require.True(t, stillWaiting)
+			session.mu.Lock()
+			defer session.mu.Unlock()
+			for _, written := range session.written {
+				require.Equal(t, codes.Empty, written.Code(), "only an empty ACK may answer the rejected request")
+			}
 		})
 	}
 }
