@@ -30,11 +30,18 @@ var udpHookErrorPayload = []byte{0x01, 0x60}
 // counts the hook calls. OSCORE error responses are disabled.
 func startUDPHookErrorServer(t *testing.T, code codes.Code) (string, *atomic.Int32) {
 	t.Helper()
+	return startUDPHookErrorResponseServer(t, oscore.ErrorResponse{Code: code, ContentFormat: message.AppEDHOCCBORSeq, Payload: udpHookErrorPayload})
+}
+
+// startUDPHookErrorResponseServer is startUDPHookErrorServer with the whole
+// response given.
+func startUDPHookErrorResponseServer(t *testing.T, response oscore.ErrorResponse) (string, *atomic.Int32) {
+	t.Helper()
 	var calls atomic.Int32
 	processor, err := oscore.NewProcessor(oscore.ProcessorConfig{
 		IncomingRequestHook: func(*oscore.Processor, message.Message) (message.Message, error) {
 			calls.Add(1)
-			return message.Message{}, oscore.WithErrorResponse(errors.New("rejected"), oscore.ErrorResponse{Code: code, ContentFormat: message.AppEDHOCCBORSeq, Payload: udpHookErrorPayload})
+			return message.Message{}, oscore.WithErrorResponse(errors.New("rejected"), response)
 		},
 	})
 	require.NoError(t, err)
@@ -120,6 +127,40 @@ func TestOSCOREUDPHookErrorResponse(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, message.AppEDHOCCBORSeq, format)
 	require.Equal(t, udpHookErrorPayload, resp.Payload)
+}
+
+// TestOSCOREUDPHookErrorResponseWithoutPayload: a response without a payload,
+// such as the 5.00 to a combined request whose OSCORE context could not be
+// added, is sent without a Content-Format, and a retransmission gets the same
+// response without running the hook again.
+func TestOSCOREUDPHookErrorResponseWithoutPayload(t *testing.T) {
+	addr, calls := startUDPHookErrorResponseServer(t, oscore.ErrorResponse{Code: codes.InternalServerError})
+	conn, err := net.Dial("udp", addr)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, conn.Close()) })
+	udpConn := conn.(*net.UDPConn)
+
+	datagram := udpProtectedDatagram(t, message.Confirmable, 0x1235)
+	responses := make([][]byte, 0, 2)
+	for range 2 {
+		_, err = udpConn.Write(datagram)
+		require.NoError(t, err)
+		resp := readUDPResponse(t, udpConn, 2*time.Second)
+		require.NotNil(t, resp)
+		responses = append(responses, resp)
+	}
+	require.Equal(t, responses[0], responses[1])
+	require.EqualValues(t, 1, calls.Load())
+
+	resp := message.Message{Options: make(message.Options, 0, 8)}
+	_, err = coder.DefaultCoder.Decode(responses[0], &resp)
+	require.NoError(t, err)
+	require.Equal(t, message.Acknowledgement, resp.Type)
+	require.Equal(t, int32(0x1235), resp.MessageID)
+	require.Equal(t, codes.InternalServerError, resp.Code)
+	require.False(t, resp.Options.HasOption(message.OSCORE))
+	require.False(t, resp.Options.HasOption(message.ContentFormat))
+	require.Empty(t, resp.Payload)
 }
 
 // TestOSCOREUDPHookErrorResponseNonConfirmable: a Non-confirmable request
