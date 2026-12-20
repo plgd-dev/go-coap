@@ -201,10 +201,11 @@ func WithInactivityMonitor(inactivityMonitor InactivityMonitor) Option {
 // that request too. Earlier versions rejected such a request without calling
 // the monitor. It is not called for a malformed message, which closes the
 // connection, nor for a request that OSCORE processing rejects: a protected
-// one, or, with an IncomingRequestHook, a request of any request code that
-// carries the EDHOC option without the OSCORE option, which gets the 4.00
-// (Bad Request) that RFC 9668, Section 3.3.1 requires whatever the monitor
-// would decide.
+// one, or, with an IncomingRequestHook and a plaintext policy other than
+// PlaintextOnly, a request of any request code that carries the EDHOC option
+// without the OSCORE option, which gets the 4.00 (Bad Request) that RFC 9668,
+// Section 3.3.1 requires whatever the monitor would decide. With PlaintextOnly
+// such a request is plaintext and reaches the monitor.
 //
 // If it returns an error, the connection is closed; this also applies to a
 // request with an unrecognized critical option, which was answered with 4.02
