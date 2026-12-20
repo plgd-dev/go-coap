@@ -923,9 +923,27 @@ func TestQBlockSelectiveRecovery(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			calls := new(atomic.Int32)
-			uri := startQGoServer(t, false, szx, payload, new(qWireCounts), calls)
+			// The diagnostics of both sides and what the relay saw are
+			// logged if the test fails, which it has done only in CI.
+			uri := startQGoServerWithMTU(t, false, szx, payload, new(qWireCounts), calls,
+				qGoServerOptions{mtu: client.DefaultConfig.MTU, debug: qDebugLog(t, "server")})
 			addr, relay := newQDropRelay(t, strings.TrimPrefix(uri, "coap://"), tt.option, tt.block)
-			cc := qDial(t, addr, false, szx, options.QBlockwiseOnly, new(qWireCounts))
+			t.Cleanup(func() {
+				if t.Failed() {
+					relay.mu.Lock()
+					defer relay.mu.Unlock()
+					t.Logf("relay: dropped=%v observed=%v", relay.dropped, relay.observed)
+				}
+			})
+			counts := new(qWireCounts)
+			cc := qDialWithOptions(t, addr, false,
+				options.WithBlockwise(true, szx, 30*time.Second),
+				options.WithQBlockwise(options.QBlockwiseOnly),
+				options.WithQBlockwiseConfig(options.QBlockwiseConfig{}),
+				options.WithRequestMonitor(counts.monitor),
+				options.WithDebug(qDebugLog(t, "client")),
+			)
+			t.Cleanup(func() { require.NoError(t, cc.Close()) })
 			method := codes.GET
 			var body []byte
 			if tt.option == message.QBlock1 {
