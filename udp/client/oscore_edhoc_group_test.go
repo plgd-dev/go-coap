@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"net"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -165,51 +166,66 @@ func TestPlaintextRequestMatchingOwnToken(t *testing.T) {
 // TestPlaintextRequestMatchingOwnTokenReachesHandler: a plaintext request
 // whose token matches a request this side has outstanding reaches the
 // request handler, not the response handler of that request, which only
-// takes response-class codes.
+// takes response-class codes. Under Outer Block-wise, a request in one Block1
+// block reaches it too, rather than being taken for a reassembled response
+// that should have been protected.
 func TestPlaintextRequestMatchingOwnTokenReachesHandler(t *testing.T) {
-	processor, err := oscore.NewProcessor(oscore.ProcessorConfig{PlaintextPolicy: oscore.PlaintextAllowed})
-	require.NoError(t, err)
-	handled := make(chan codes.Code, 1)
-	cfg := DefaultConfig
-	cfg.Errors = func(error) {}
-	cfg.OSCORE = processor
-	cfg.Handler = func(w *responsewriter.ResponseWriter[*Conn], r *pool.Message) {
-		handled <- r.Code()
-		assert.NoError(t, w.SetResponse(codes.Changed, message.TextPlain, nil))
-	}
-	session := newRecordingSession()
-	defer func() { require.NoError(t, session.Close()) }()
-	cc := NewConnWithOpts(session, &cfg)
-	defer func() { require.NoError(t, cc.Close()) }()
+	for _, outerBlockwise := range []bool{false, true} {
+		t.Run(map[bool]string{false: "single", true: "outer blockwise"}[outerBlockwise], func(t *testing.T) {
+			processor, err := oscore.NewProcessor(oscore.ProcessorConfig{PlaintextPolicy: oscore.PlaintextAllowed})
+			require.NoError(t, err)
+			handled := make(chan codes.Code, 1)
+			var processingErrors atomic.Int32
+			cfg := DefaultConfig
+			cfg.Errors = func(error) { processingErrors.Add(1) }
+			cfg.OSCORE = processor
+			cfg.Handler = func(w *responsewriter.ResponseWriter[*Conn], r *pool.Message) {
+				handled <- r.Code()
+				assert.NoError(t, w.SetResponse(codes.Changed, message.TextPlain, nil))
+			}
+			session := newRecordingSession()
+			defer func() { require.NoError(t, session.Close()) }()
+			cc := NewConnWithOpts(session, &cfg)
+			defer func() { require.NoError(t, cc.Close()) }()
+			cc.oscoreOuterBlockwise = outerBlockwise
 
-	token := message.Token{0x24}
-	cc.oscoreMu.Lock()
-	cc.oscoreExchanges[string(token)] = udpOSCOREExchange{}
-	cc.oscoreMu.Unlock()
-	responses := make(chan struct{}, 1)
-	cc.tokenHandlerContainer.Store(string(token), func(*responsewriter.ResponseWriter[*Conn], *pool.Message) {
-		responses <- struct{}{}
-	})
+			token := message.Token{0x24}
+			cc.oscoreMu.Lock()
+			cc.oscoreExchanges[string(token)] = udpOSCOREExchange{}
+			cc.oscoreMu.Unlock()
+			responses := make(chan struct{}, 1)
+			cc.tokenHandlerContainer.Store(string(token), func(*responsewriter.ResponseWriter[*Conn], *pool.Message) {
+				responses <- struct{}{}
+			})
 
-	req := pool.NewMessage(context.Background())
-	req.SetType(message.Confirmable)
-	req.SetCode(codes.PUT)
-	req.SetMessageID(0x1236)
-	req.SetToken(token)
-	data, err := req.MarshalWithEncoder(coder.DefaultCoder)
-	require.NoError(t, err)
-	require.NoError(t, cc.Process(nil, data))
-	select {
-	case code := <-handled:
-		require.Equal(t, codes.PUT, code)
-	case <-time.After(time.Second):
-		require.FailNow(t, "the request did not reach the handler")
+			req := pool.NewMessage(context.Background())
+			req.SetType(message.Confirmable)
+			req.SetCode(codes.PUT)
+			req.SetMessageID(0x1236)
+			req.SetToken(token)
+			if outerBlockwise {
+				block, err := blockwise.EncodeBlockOption(blockwise.SZX16, 0, false)
+				require.NoError(t, err)
+				req.SetOptionUint32(message.Block1, block)
+				req.SetBody(bytes.NewReader(make([]byte, 16)))
+			}
+			data, err := req.MarshalWithEncoder(coder.DefaultCoder)
+			require.NoError(t, err)
+			require.NoError(t, cc.Process(nil, data))
+			select {
+			case code := <-handled:
+				require.Equal(t, codes.PUT, code)
+			case <-time.After(time.Second):
+				require.FailNow(t, "the request did not reach the handler")
+			}
+			select {
+			case <-responses:
+				require.FailNow(t, "the request was taken for the response to an own request")
+			default:
+			}
+			_, stillWaiting := cc.tokenHandlerContainer.Load(string(token))
+			require.True(t, stillWaiting)
+			require.Zero(t, processingErrors.Load())
+		})
 	}
-	select {
-	case <-responses:
-		require.FailNow(t, "the request was taken for the response to an own request")
-	default:
-	}
-	_, stillWaiting := cc.tokenHandlerContainer.Load(string(token))
-	require.True(t, stillWaiting)
 }

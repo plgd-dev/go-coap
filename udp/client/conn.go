@@ -2202,8 +2202,14 @@ func (cc *Conn) handleUnmatchedResponse(
 }
 
 func (cc *Conn) unprotectIncomingOSCOREResponse(rm *pool.Message) bool {
-	if !cc.oscoreOuterBlockwise || cc.oscoreProcessor == nil || isOSCOREResponseAlreadyProcessed(rm) ||
-		(!rm.HasOption(message.OSCORE) && !cc.requiresOSCOREResponse(rm.Token())) {
+	if !cc.oscoreOuterBlockwise || cc.oscoreProcessor == nil || isOSCOREResponseAlreadyProcessed(rm) {
+		return true
+	}
+	// A message without the OSCORE option is a request when its code is a
+	// request code, even when its token matches an exchange of this side
+	// (see isOSCORERequestMessage): it was already processed as a request.
+	if !rm.HasOption(message.OSCORE) &&
+		(codes.IsRequestClassCode(rm.Code()) || !cc.requiresOSCOREResponse(rm.Token())) {
 		return true
 	}
 	if err := cc.unprotectIncomingResponse(rm); err != nil {
