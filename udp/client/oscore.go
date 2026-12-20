@@ -1030,8 +1030,8 @@ func (cc *Conn) sendHookErrorResponse(req *pool.Message, response oscore.ErrorRe
 	resp.SetType(responseType)
 	resp.SetMessageID(responseMID)
 	resp.SetToken(req.Token())
-	resp.SetContentFormat(response.ContentFormat)
 	if len(response.Payload) > 0 {
+		resp.SetContentFormat(response.ContentFormat)
 		resp.SetBody(bytes.NewReader(response.Payload))
 	}
 	return true, cc.sendOSCOREProcessingErrorResponse(req, resp, false, true)

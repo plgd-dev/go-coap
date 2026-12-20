@@ -761,6 +761,15 @@ func (r *Responder) IncomingRequestHook(processor *oscore.Processor, request mes
 	if err != nil {
 		return message.Message{}, hookError(codes.BadRequest, err)
 	}
+	if isErrorMessage(request.Payload) {
+		// An error message in place of message_3 ends the handshake and is
+		// not answered with one (RFC 9528, Section 6), also in a request
+		// that is malformed otherwise.
+		if option.SenderIDSet && r.take(option.SenderID, "") != nil {
+			r.release(option.SenderID)
+		}
+		return message.Message{}, errCombinedErrorMessage
+	}
 	if !option.SenderIDSet {
 		return message.Message{}, hookError(codes.BadRequest, errors.New("edhoc: combined request without a KID"))
 	}
@@ -812,6 +821,10 @@ func combinedErrorMessage(err error) []byte {
 	}
 	return errorMessage(nil, info)
 }
+
+// errCombinedErrorMessage is a combined request that carries an EDHOC error
+// message in place of message_3.
+var errCombinedErrorMessage = errors.New("edhoc: combined request with an error message in place of message_3")
 
 // errMessage4Combined is a combined request to a Responder that sends
 // message_4.

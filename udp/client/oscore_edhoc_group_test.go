@@ -387,3 +387,33 @@ func TestHookErrorResponseNotSentToGroup(t *testing.T) {
 		})
 	}
 }
+
+// TestHookErrorResponseContentFormat: the hook's response has a
+// Content-Format option only when it has a payload.
+func TestHookErrorResponseContentFormat(t *testing.T) {
+	for _, payload := range [][]byte{nil, {0x01}} {
+		recording := newRecordingSession()
+		t.Cleanup(func() { _ = recording.Close() })
+		cfg := DefaultConfig
+		cfg.Errors = func(error) {}
+		cc := NewConnWithOpts(recording, &cfg)
+		req := cc.AcquireMessage(cc.Context())
+		req.SetCode(codes.POST)
+		req.SetType(message.NonConfirmable)
+		req.SetMessageID(0x4322)
+		req.ResetOptionsTo(message.Options{{ID: message.OSCORE, Value: []byte{0x09, 0x00, 0x01}}})
+		err := oscore.WithErrorResponse(errors.New("rejected"), oscore.ErrorResponse{
+			Code: codes.BadRequest, ContentFormat: message.AppEDHOCCBORSeq, Payload: payload,
+		})
+		sent, err := cc.respondToOSCOREProcessingError(req, err)
+		require.NoError(t, err)
+		require.True(t, sent)
+		cc.ReleaseMessage(req)
+		require.Equal(t, 1, recording.writtenCount())
+		recording.mu.Lock()
+		written := recording.written[0]
+		recording.mu.Unlock()
+		require.Equal(t, len(payload) > 0, written.HasOption(message.ContentFormat), "payload %x", payload)
+		require.NoError(t, cc.Close())
+	}
+}

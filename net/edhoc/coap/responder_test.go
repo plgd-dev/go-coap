@@ -508,3 +508,46 @@ func TestHookErrorCode(t *testing.T) {
 	_, ok := oscore.ErrorResponseFrom(got)
 	require.False(t, ok)
 }
+
+// TestIncomingRequestHookErrorMessage: an EDHOC error message in place of
+// message_3 ends the handshake and gets no error message in return (RFC 9528,
+// Section 6), also with ERR_CODE 0 or when it is malformed.
+func TestIncomingRequestHookErrorMessage(t *testing.T) {
+	for _, payload := range [][]byte{
+		append(edhoc.ErrorMessage(&edhoc.Error{Code: edhoc.ErrCodeUnspecified, Info: "x"}), 0xaa),
+		{0x00, 0xf6},
+		{0x01},
+	} {
+		f := newFixture(t, ResponderConfig{})
+		cR, err := cbor.NewDecoder(f.start(0x01)).ID()
+		require.NoError(t, err)
+		value, err := oscore.OptionValue{PartialIV: []byte{1}, SenderID: cR, SenderIDSet: true}.MarshalBinary()
+		require.NoError(t, err)
+		_, err = f.responder.IncomingRequestHook(f.processor, message.Message{
+			Code:    codes.POST,
+			Options: message.Options{{ID: message.OSCORE, Value: value}, {ID: message.EDHOC}},
+			Payload: payload,
+		})
+		require.ErrorIs(t, err, errCombinedErrorMessage, "%x", payload)
+		_, ok := oscore.ErrorResponseFrom(err)
+		require.False(t, ok, "an error message is not answered with one: %x", payload)
+		require.Empty(t, f.responder.pending, "the handshake ends")
+	}
+	// Also without a KID, or with a kid context.
+	f := newFixture(t, ResponderConfig{})
+	for _, option := range []oscore.OptionValue{
+		{PartialIV: []byte{1}},
+		{PartialIV: []byte{1}, SenderID: []byte{1}, SenderIDSet: true, IDContext: []byte{2}, IDContextSet: true},
+	} {
+		value, err := option.MarshalBinary()
+		require.NoError(t, err)
+		_, err = f.responder.IncomingRequestHook(f.processor, message.Message{
+			Code:    codes.POST,
+			Options: message.Options{{ID: message.OSCORE, Value: value}, {ID: message.EDHOC}},
+			Payload: []byte{0x01},
+		})
+		require.ErrorIs(t, err, errCombinedErrorMessage)
+		_, ok := oscore.ErrorResponseFrom(err)
+		require.False(t, ok)
+	}
+}

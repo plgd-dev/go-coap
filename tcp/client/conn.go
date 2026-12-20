@@ -829,8 +829,8 @@ func (cc *Conn) sendHookErrorResponse(req *pool.Message, response oscore.ErrorRe
 	defer cc.ReleaseMessage(resp)
 	resp.SetCode(response.Code)
 	resp.SetToken(req.Token())
-	resp.SetContentFormat(response.ContentFormat)
 	if len(response.Payload) > 0 {
+		resp.SetContentFormat(response.ContentFormat)
 		resp.SetBody(bytes.NewReader(response.Payload))
 	}
 	if err := cc.session.WriteMessage(resp); err != nil {
