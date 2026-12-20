@@ -298,15 +298,16 @@ func NewContext(cfg ContextConfig) (*Context, error) {
 	recipientID := append([]byte{}, cfg.RecipientID...)
 	algorithm := algorithmParameters(cfg.Algorithm)
 
-	senderKey, err := deriveKey(cfg.HKDFHash, cfg.MasterSecret, cfg.MasterSalt, senderID, idContext, "Key", algorithm.keySize, cfg.Algorithm)
+	derivation := keyDerivation{hash: cfg.HKDFHash, secret: cfg.MasterSecret, salt: cfg.MasterSalt, idContext: idContext, algorithm: cfg.Algorithm}
+	senderKey, err := derivation.derive(senderID, "Key", algorithm.keySize)
 	if err != nil {
 		return nil, err
 	}
-	recipientKey, err := deriveKey(cfg.HKDFHash, cfg.MasterSecret, cfg.MasterSalt, recipientID, idContext, "Key", algorithm.keySize, cfg.Algorithm)
+	recipientKey, err := derivation.derive(recipientID, "Key", algorithm.keySize)
 	if err != nil {
 		return nil, err
 	}
-	commonIV, err := deriveKey(cfg.HKDFHash, cfg.MasterSecret, cfg.MasterSalt, []byte{}, idContext, "IV", algorithm.nonceSize, cfg.Algorithm)
+	commonIV, err := derivation.derive([]byte{}, "IV", algorithm.nonceSize)
 	if err != nil {
 		return nil, err
 	}
@@ -602,22 +603,33 @@ func (c *Context) IDContext() ([]byte, bool) {
 	return append([]byte{}, c.idContext...), true
 }
 
-func deriveKey(hash crypto.Hash, secret, salt, id, idContext []byte, label string, length int, algorithm AEADAlgorithm) ([]byte, error) {
-	info := make([]byte, 0, 32+len(id)+len(idContext))
+// keyDerivation holds the inputs of the OSCORE key derivation (RFC 8613,
+// Section 3.2.1) that are common to a security context.
+type keyDerivation struct {
+	hash      crypto.Hash
+	secret    []byte
+	salt      []byte
+	idContext []byte
+	algorithm AEADAlgorithm
+}
+
+// derive returns the length bytes derived for id and label ("Key" or "IV").
+func (d keyDerivation) derive(id []byte, label string, length int) ([]byte, error) {
+	info := make([]byte, 0, 32+len(id)+len(d.idContext))
 	info = appendCBORHead(info, 4, 5)
 	info = appendCBORBytes(info, id)
-	if idContext == nil {
+	if d.idContext == nil {
 		info = append(info, 0xf6)
 	} else {
-		info = appendCBORBytes(info, idContext)
+		info = appendCBORBytes(info, d.idContext)
 	}
-	info = appendCBORHead(info, 0, uint64(algorithm))
+	info = appendCBORHead(info, 0, uint64(d.algorithm))
 	info = appendCBORHead(info, 3, uint64(len(label)))
 	info = append(info, label...)
 	info = appendCBORHead(info, 0, uint64(uint(length)))
 
 	key := make([]byte, length)
-	if _, err := io.ReadFull(hkdf.New(hash.New, secret, salt, info), key); err != nil {
+	if _, err := io.ReadFull(hkdf.New(d.hash.New, d.secret, d.salt, info), key); err != nil {
 		return nil, fmt.Errorf("derive OSCORE %s: %w", label, err)
 	}
 	return key, nil
