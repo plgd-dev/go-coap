@@ -81,6 +81,10 @@ func (h *handshake) selectSuite(suitesI []Suite) (Suite, error) {
 	return suitesI[first], nil
 }
 
+// noConfigInfo is the diagnostic of an error message when GetConfig gives no
+// usable Config for message_1.
+const noConfigInfo = "no configuration for this message_1"
+
 // useGetConfig asks get for the Config that answers m and switches to it.
 func (h *handshake) useGetConfig(ctx context.Context, get func(context.Context, *Message1Info) (*Config, error), m *Message1Info, method int64) error {
 	// get receives a copy, so that it cannot change what is checked here or
@@ -98,13 +102,13 @@ func (h *handshake) useGetConfig(ctx context.Context, get func(context.Context, 
 		return appErr
 	}
 	if err != nil {
-		return wrapf(err, "no configuration for this message_1")
+		return wrapf(err, noConfigInfo)
 	}
 	if cfg == nil {
-		return failf("no configuration for this message_1")
+		return failf(noConfigInfo)
 	}
 	if err := cfg.check(false); err != nil {
-		return wrapf(err, "no configuration for this message_1")
+		return wrapf(err, noConfigInfo)
 	}
 	if cfg.Method != m.Method {
 		return failf("method %d is not supported", method)

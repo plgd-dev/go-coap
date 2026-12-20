@@ -176,9 +176,12 @@ func TestMethodsAndSuites(t *testing.T) {
 				}
 				si, _ := i.Session()
 				sr, _ := r.Session()
-				a, _ := si.Exporter(0, nil, 16)
-				b, _ := sr.Exporter(0, nil, 16)
-				if hex.EncodeToString(a) != hex.EncodeToString(b) {
+				a, errA := si.Exporter(0, nil, 16)
+				b, errB := sr.Exporter(0, nil, 16)
+				if errA != nil || errB != nil {
+					t.Fatalf("export: %v, %v", errA, errB)
+				}
+				if len(a) != 16 || hex.EncodeToString(a) != hex.EncodeToString(b) {
 					t.Fatal("the two sides derived different keys")
 				}
 
@@ -253,7 +256,9 @@ func TestCredentialsByValue(t *testing.T) {
 	keyI := ed25519.NewKeyFromSeed(tr("SK_I (Raw Value)"))
 	keyR := ed25519.NewKeyFromSeed(tr("SK_R (Raw Value)"))
 	t.Run("x5chain", func(t *testing.T) {
-		testByValue(t, Suite0, MethodSignSign, credI, keyI, credR, keyR, fromX5Chain)
+		testByValue(t,
+			&Config{Method: MethodSignSign, Suites: []Suite{Suite0}, Credential: credI, Key: keyI, PeerCredential: fromX5Chain},
+			&Config{Method: MethodSignSign, Suites: []Suite{Suite0}, Credential: credR, Key: keyR, PeerCredential: fromX5Chain})
 	})
 
 	for m := MethodSignSign; m <= MethodStaticStatic; m++ {
@@ -261,25 +266,21 @@ func TestCredentialsByValue(t *testing.T) {
 		keyR, credR := party(t, m.responderSigns(), Suite2, 0x02)
 		credI.ID, credR.ID = KCCS(credI.Raw), KCCS(credR.Raw)
 		t.Run(fmt.Sprintf("kccs method %d", m), func(t *testing.T) {
-			testByValue(t, Suite2, m, credI, keyI, credR, keyR, fromKCCS)
+			testByValue(t,
+				&Config{Method: m, Suites: []Suite{Suite2}, Credential: credI, Key: keyI, PeerCredential: fromKCCS},
+				&Config{Method: m, Suites: []Suite{Suite2}, Credential: credR, Key: keyR, PeerCredential: fromKCCS})
 		})
 	}
 }
 
-func testByValue(t *testing.T, suite Suite, m Method, credI Credential, keyI any, credR Credential, keyR any,
-	peer func(context.Context, *PeerInfo) (Credential, error),
-) {
-	i, err := NewInitiator(&Config{
-		Method: m, Suites: []Suite{suite},
-		Credential: credI, Key: keyI, PeerCredential: peer,
-	}, pairCI)
+// testByValue runs a handshake between an Initiator with cfgI and a
+// Responder with cfgR and checks that each side got the other's credential.
+func testByValue(t *testing.T, cfgI, cfgR *Config) {
+	i, err := NewInitiator(cfgI, pairCI)
 	if err != nil {
 		t.Fatal(err)
 	}
-	r, err := NewResponder(&Config{
-		Method: m, Suites: []Suite{suite},
-		Credential: credR, Key: keyR, PeerCredential: peer,
-	})
+	r, err := NewResponder(cfgR)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -288,7 +289,7 @@ func testByValue(t *testing.T, suite Suite, m Method, credI Credential, keyI any
 	}
 	si, _ := i.Session()
 	sr, _ := r.Session()
-	if !bytes.Equal(si.PeerCredential().Raw, credR.Raw) || !bytes.Equal(sr.PeerCredential().Raw, credI.Raw) {
+	if !bytes.Equal(si.PeerCredential().Raw, cfgR.Credential.Raw) || !bytes.Equal(sr.PeerCredential().Raw, cfgI.Credential.Raw) {
 		t.Fatal("peer credential does not match what was sent")
 	}
 }
