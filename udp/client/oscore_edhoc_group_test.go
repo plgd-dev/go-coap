@@ -2,6 +2,7 @@ package client
 
 import (
 	"bytes"
+	"context"
 	"net"
 	"testing"
 	"time"
@@ -12,6 +13,9 @@ import (
 	coapNet "github.com/plgd-dev/go-coap/v3/net"
 	"github.com/plgd-dev/go-coap/v3/net/blockwise"
 	"github.com/plgd-dev/go-coap/v3/net/oscore"
+	"github.com/plgd-dev/go-coap/v3/net/responsewriter"
+	"github.com/plgd-dev/go-coap/v3/udp/coder"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -156,4 +160,56 @@ func TestPlaintextRequestMatchingOwnToken(t *testing.T) {
 			require.Zero(t, session.writtenCount())
 		})
 	}
+}
+
+// TestPlaintextRequestMatchingOwnTokenReachesHandler: a plaintext request
+// whose token matches a request this side has outstanding reaches the
+// request handler, not the response handler of that request, which only
+// takes response-class codes.
+func TestPlaintextRequestMatchingOwnTokenReachesHandler(t *testing.T) {
+	processor, err := oscore.NewProcessor(oscore.ProcessorConfig{PlaintextPolicy: oscore.PlaintextAllowed})
+	require.NoError(t, err)
+	handled := make(chan codes.Code, 1)
+	cfg := DefaultConfig
+	cfg.Errors = func(error) {}
+	cfg.OSCORE = processor
+	cfg.Handler = func(w *responsewriter.ResponseWriter[*Conn], r *pool.Message) {
+		handled <- r.Code()
+		assert.NoError(t, w.SetResponse(codes.Changed, message.TextPlain, nil))
+	}
+	session := newRecordingSession()
+	defer func() { require.NoError(t, session.Close()) }()
+	cc := NewConnWithOpts(session, &cfg)
+	defer func() { require.NoError(t, cc.Close()) }()
+
+	token := message.Token{0x24}
+	cc.oscoreMu.Lock()
+	cc.oscoreExchanges[string(token)] = udpOSCOREExchange{}
+	cc.oscoreMu.Unlock()
+	responses := make(chan struct{}, 1)
+	cc.tokenHandlerContainer.Store(string(token), func(*responsewriter.ResponseWriter[*Conn], *pool.Message) {
+		responses <- struct{}{}
+	})
+
+	req := pool.NewMessage(context.Background())
+	req.SetType(message.Confirmable)
+	req.SetCode(codes.PUT)
+	req.SetMessageID(0x1236)
+	req.SetToken(token)
+	data, err := req.MarshalWithEncoder(coder.DefaultCoder)
+	require.NoError(t, err)
+	require.NoError(t, cc.Process(nil, data))
+	select {
+	case code := <-handled:
+		require.Equal(t, codes.PUT, code)
+	case <-time.After(time.Second):
+		require.FailNow(t, "the request did not reach the handler")
+	}
+	select {
+	case <-responses:
+		require.FailNow(t, "the request was taken for the response to an own request")
+	default:
+	}
+	_, stillWaiting := cc.tokenHandlerContainer.Load(string(token))
+	require.True(t, stillWaiting)
 }
