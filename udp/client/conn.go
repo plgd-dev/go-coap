@@ -726,9 +726,13 @@ func WithInactivityMonitor(inactivityMonitor InactivityMonitor) Option {
 // point: a malformed or otherwise invalid message, a request carried in an
 // Acknowledgement or Reset that is ignored, a Q-Block request sent to a
 // multicast address, a message dropped because the received message queue is
-// full, and a protected message that OSCORE processing rejects or handles
+// full, a protected message that OSCORE processing rejects or handles
 // itself, such as a retransmission of a protected request answered from the
-// OSCORE response cache. So a retransmission of a dropped request that is not
+// OSCORE response cache, and, with an IncomingRequestHook, a request of any
+// request code that carries the EDHOC option without the OSCORE option, also
+// a block of one under Outer Block-wise: it gets the 4.00 (Bad Request) that
+// RFC 9668, Section 3.3.1 requires whatever the monitor would decide, unless
+// it may have been sent to a group. So a retransmission of a dropped request that is not
 // protected reaches the monitor each time, while one of a protected request
 // may not.
 //

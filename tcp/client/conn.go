@@ -200,7 +200,11 @@ func WithInactivityMonitor(inactivityMonitor InactivityMonitor) Option {
 // before the 4.02 Bad Option response is produced, so its verdict applies to
 // that request too. Earlier versions rejected such a request without calling
 // the monitor. It is not called for a malformed message, which closes the
-// connection, nor for a protected request that OSCORE processing rejects.
+// connection, nor for a request that OSCORE processing rejects: a protected
+// one, or, with an IncomingRequestHook, a request of any request code that
+// carries the EDHOC option without the OSCORE option, which gets the 4.00
+// (Bad Request) that RFC 9668, Section 3.3.1 requires whatever the monitor
+// would decide.
 //
 // If it returns an error, the connection is closed; this also applies to a
 // request with an unrecognized critical option, which was answered with 4.02

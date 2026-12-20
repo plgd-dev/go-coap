@@ -12,6 +12,7 @@ import (
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
+	coapNet "github.com/plgd-dev/go-coap/v3/net"
 	"github.com/plgd-dev/go-coap/v3/net/blockwise"
 	"github.com/plgd-dev/go-coap/v3/net/client"
 	"github.com/plgd-dev/go-coap/v3/net/observation"
@@ -719,7 +720,7 @@ func (cc *Conn) finishOSCORERequest(mid int32, digest [sha256.Size]byte, process
 
 func (cc *Conn) respondToOSCOREProcessingError(req *pool.Message, processingErr error) (bool, error) {
 	_, requiresEchoRecovery := oscore.ReplayRecoveryEcho(processingErr)
-	if !shouldRespondToOSCOREProcessingError(req, processingErr, cc.oscoreErrorResponses, requiresEchoRecovery) {
+	if !shouldRespondToOSCOREProcessingError(req, processingErr, cc.oscoreErrorResponses, requiresEchoRecovery, cc.mayBeGroupRequest) {
 		return false, nil
 	}
 	responseType, responseMID := cc.oscoreProcessingErrorResponseType(req)
@@ -745,18 +746,42 @@ func (cc *Conn) respondToOSCOREProcessingError(req *pool.Message, processingErr 
 	return true, nil
 }
 
+// groupDestinationSession is implemented by a Session that can tell whether
+// a message without a destination in its control message may have been sent
+// to a group, such as the session of a server listener that joined a
+// multicast group.
+type groupDestinationSession interface {
+	MayBeGroupDestination(cm *coapNet.ControlMessage) bool
+}
+
+// mayBeGroupRequest reports whether req may have been sent to a group: its
+// destination is a group, or it is unknown and the session cannot rule out a
+// group.
+func (cc *Conn) mayBeGroupRequest(req *pool.Message) bool {
+	cm := req.ControlMessage()
+	if cm.IsGroup() {
+		return true
+	}
+	if cm != nil && len(cm.Dst) > 0 {
+		return false
+	}
+	s, ok := cc.session.(groupDestinationSession)
+	return ok && s.MayBeGroupDestination(cm)
+}
+
 func shouldRespondToOSCOREProcessingError(
 	req *pool.Message,
 	processingErr error,
 	sendProcessingErrors,
 	requiresEchoRecovery bool,
+	mayBeGroupRequest func(*pool.Message) bool,
 ) bool {
 	// RFC 9668 Section 3.3.1 requires 4.00 for EDHOC without OSCORE, also for
 	// a Non-confirmable request. An EDHOC + OSCORE request is never sent to a
 	// group, and a server may ignore a group request (RFC 7252, Section 8.2),
-	// so a group request gets no response for it.
+	// so a request that may have been sent to a group gets no response for it.
 	edhocWithoutOSCORE := errors.Is(processingErr, oscore.ErrEDHOCWithoutOSCORE)
-	if edhocWithoutOSCORE && req.ControlMessage().IsGroup() {
+	if edhocWithoutOSCORE && mayBeGroupRequest(req) {
 		return false
 	}
 	if oscore.IsInternalProcessingError(processingErr) ||

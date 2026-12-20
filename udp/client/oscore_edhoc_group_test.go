@@ -14,22 +14,44 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// groupListenerSession is a session of a listener that may receive group
+// messages, such as one that joined a multicast group.
+type groupListenerSession struct {
+	*recordingSession
+}
+
+func (groupListenerSession) MayBeGroupDestination(cm *coapNet.ControlMessage) bool {
+	return cm == nil || len(cm.Dst) == 0 || cm.IsGroup()
+}
+
 // EDHOC without OSCORE gets a 4.00 for a unicast request, Confirmable or not,
-// and no response for a request sent to a group.
+// and no response for a request that may have been sent to a group.
 func TestShouldRespondToEDHOCWithoutOSCORE(t *testing.T) {
 	for _, test := range []struct {
-		name string
-		typ  message.Type
-		dst  net.IP
-		want bool
+		name          string
+		typ           message.Type
+		dst           net.IP
+		groupListener bool
+		want          bool
 	}{
-		{"unicast CON", message.Confirmable, net.IPv4(127, 0, 0, 1), true},
-		{"unicast NON", message.NonConfirmable, net.IPv4(127, 0, 0, 1), true},
-		{"no control message", message.NonConfirmable, nil, true},
-		{"multicast NON", message.NonConfirmable, net.IPv4(224, 0, 1, 187), false},
-		{"broadcast NON", message.NonConfirmable, net.IPv4(255, 255, 255, 255), false},
+		{"unicast CON", message.Confirmable, net.IPv4(127, 0, 0, 1), false, true},
+		{"unicast NON", message.NonConfirmable, net.IPv4(127, 0, 0, 1), false, true},
+		{"no control message", message.NonConfirmable, nil, false, true},
+		{"multicast NON", message.NonConfirmable, net.IPv4(224, 0, 1, 187), false, false},
+		{"broadcast NON", message.NonConfirmable, net.IPv4(255, 255, 255, 255), false, false},
+		{"unicast NON on a group listener", message.NonConfirmable, net.IPv4(127, 0, 0, 1), true, true},
+		{"no control message on a group listener", message.NonConfirmable, nil, true, false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			var session Session = newRecordingSession()
+			if test.groupListener {
+				session = groupListenerSession{session.(*recordingSession)}
+			}
+			t.Cleanup(func() { _ = session.Close() })
+			cfg := DefaultConfig
+			cfg.Errors = func(error) {}
+			cc := NewConnWithOpts(session, &cfg)
+			defer func() { require.NoError(t, cc.Close()) }()
 			req := pool.NewMessage(t.Context())
 			req.SetCode(codes.POST)
 			req.SetType(test.typ)
@@ -38,7 +60,7 @@ func TestShouldRespondToEDHOCWithoutOSCORE(t *testing.T) {
 				req.SetControlMessage(&coapNet.ControlMessage{Dst: test.dst})
 			}
 			for _, sendErrors := range []bool{false, true} {
-				got := shouldRespondToOSCOREProcessingError(req, oscore.ErrEDHOCWithoutOSCORE, sendErrors, false)
+				got := shouldRespondToOSCOREProcessingError(req, oscore.ErrEDHOCWithoutOSCORE, sendErrors, false, cc.mayBeGroupRequest)
 				require.Equal(t, test.want, got, "OSCORE error responses %v", sendErrors)
 			}
 		})
