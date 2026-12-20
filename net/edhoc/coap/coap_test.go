@@ -116,6 +116,9 @@ func newServer(t *testing.T, cfg edhoccoap.ResponderConfig) (*server, *mux.Route
 	if cfg.HandshakeTimeout == 0 {
 		cfg.HandshakeTimeout = time.Minute
 	}
+	if cfg.Debug == nil {
+		cfg.Debug = edhoccoap.DebugLog(t, "responder")
+	}
 	var err error
 	s.responder, err = edhoccoap.NewResponder(cfg)
 	require.NoError(t, err)
@@ -232,6 +235,7 @@ func TestInitiate(t *testing.T) {
 				cc := dial(clientProcessor)
 				clientSessions := &established{}
 				clientContext, err := edhoccoap.Initiate(ctx, cc, edhoccoap.InitiatorConfig{
+					Debug:       edhoccoap.DebugLog(t, "initiator"),
 					Config:      config(initiatorPeer, responderPeer, test.suite),
 					Processor:   clientProcessor,
 					Message4:    test.message4,
@@ -264,6 +268,7 @@ func TestInitiateRetriesSuite(t *testing.T) {
 	clientProcessor := newProcessor(t, nil)
 	cc := startUDP(t, router, srv.processor)(clientProcessor)
 	_, err := edhoccoap.Initiate(ctx, cc, edhoccoap.InitiatorConfig{
+		Debug:     edhoccoap.DebugLog(t, "initiator"),
 		Config:    config(initiatorPeer, responderPeer, edhoc.Suite3, edhoc.Suite2),
 		Processor: clientProcessor,
 	})
@@ -302,7 +307,7 @@ func TestInitiateRejected(t *testing.T) {
 			srv, router := newServer(t, edhoccoap.ResponderConfig{Config: test.responder})
 			clientProcessor := newProcessor(t, nil)
 			cc := startUDP(t, router, srv.processor)(clientProcessor)
-			_, err := edhoccoap.Initiate(ctx, cc, edhoccoap.InitiatorConfig{Config: test.initiator, Processor: clientProcessor})
+			_, err := edhoccoap.Initiate(ctx, cc, edhoccoap.InitiatorConfig{Debug: edhoccoap.DebugLog(t, "initiator"), Config: test.initiator, Processor: clientProcessor})
 			require.Error(t, err)
 			var peerErr *edhoc.PeerError
 			if test.wantPeerErr {
@@ -440,6 +445,7 @@ func TestInitiateNotEDHOCResponse(t *testing.T) {
 	cc := startUDP(t, router, serverProcessor)(clientProcessor)
 	initiatorPeer, responderPeer := newPeer(t, ecdh.P256(), 1), newPeer(t, ecdh.P256(), 2)
 	_, err := edhoccoap.Initiate(ctx, cc, edhoccoap.InitiatorConfig{
+		Debug:     edhoccoap.DebugLog(t, "initiator"),
 		Config:    config(initiatorPeer, responderPeer, edhoc.Suite2),
 		Processor: clientProcessor,
 	})

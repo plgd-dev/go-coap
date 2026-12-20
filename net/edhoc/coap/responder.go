@@ -119,6 +119,14 @@ type ResponderConfig struct {
 	// requests, so possibly concurrently, and must not block, as the request
 	// waits for it.
 	Errors func(error)
+
+	// Debug, if set, receives printf-style diagnostics: each request the
+	// Handler or IncomingRequestHook processes and how it was answered,
+	// and the handshakes and sessions stored, evicted or removed. Like
+	// Errors, it may be called concurrently and must not block. It may be
+	// called while the Responder holds its lock, so it must not call the
+	// Responder.
+	Debug func(format string, args ...any)
 }
 
 // A Responder answers EDHOC handshakes as the EDHOC Responder and the CoAP
@@ -199,7 +207,10 @@ func (r *Responder) Handler(processor *oscore.Processor) mux.Handler {
 		panic("edhoc: Responder.Handler needs a processor")
 	}
 	return mux.HandlerFunc(func(w mux.ResponseWriter, req *mux.Message) {
-		code, payload, err := r.serve(req, processor, remoteAddr(w))
+		peer := remoteAddr(w)
+		code, payload, err := r.serve(req, processor, peer)
+		r.debugf("edhoc responder: request from %q token=%x answered %v with %d bytes, error message=%v: %v",
+			peer, req.Token(), code, len(payload), isErrorMessage(payload), err)
 		if err != nil && r.cfg.Errors != nil {
 			r.cfg.Errors(err)
 		}
@@ -218,6 +229,12 @@ func (r *Responder) Handler(processor *oscore.Processor) mux.Handler {
 			r.cfg.Errors(fmt.Errorf("edhoc: set the response: %w", err))
 		}
 	})
+}
+
+func (r *Responder) debugf(format string, args ...any) {
+	if r.cfg.Debug != nil {
+		r.cfg.Debug(format, args...)
+	}
 }
 
 // remoteAddr returns the address of the peer that sent the request, or ""
@@ -284,6 +301,7 @@ func (r *Responder) message1(ctx context.Context, processor *oscore.Processor, m
 		handshake.Close()
 		return codes.BadRequest, errorMessage(err, ""), err
 	}
+	r.debugf("edhoc responder: message_1 method=%v suite=%v C_I=%x", info.Method, info.Suite, info.PeerConnID)
 	if err = ctx.Err(); err != nil {
 		// GetConfig returned after HandshakeTimeout.
 		handshake.Close()
@@ -311,6 +329,7 @@ func (r *Responder) message1(ctx context.Context, processor *oscore.Processor, m
 		handshake.Close()
 		return codes.InternalServerError, errorMessage(nil, ""), fmt.Errorf("edhoc: message_1: %w", err)
 	}
+	r.debugf("edhoc responder: message_2 written with C_R=%x for C_I=%x", connID, info.PeerConnID)
 	if err = r.store(connID, handshake); err != nil {
 		handshake.Close()
 		if errors.Is(err, errTooManyHandshakes) {
@@ -400,8 +419,10 @@ func (r *Responder) store(connID []byte, handshake *edhoc.Responder) error {
 			}
 		}
 		if oldest == nil {
+			r.debugf("edhoc responder: all %d handshakes busy, C_R=%x refused", r.cfg.MaxHandshakes, connID)
 			return errTooManyHandshakes
 		}
+		r.debugf("edhoc responder: handshake with C_R=%x evicted for C_R=%x", oldestID, connID)
 		oldest.responder.Close()
 		delete(r.pending, oldestID)
 	}
@@ -420,6 +441,7 @@ func (r *Responder) dropExpiredLocked(now time.Time) {
 	}
 	for id, p := range r.pending {
 		if !p.inUse && !now.Before(p.expires) {
+			r.debugf("edhoc responder: handshake with C_R=%x expired", id)
 			p.responder.Close()
 			delete(r.pending, id)
 		}
@@ -486,10 +508,12 @@ func (r *Responder) message3(ctx context.Context, processor *oscore.Processor, c
 	received := isErrorMessage(msg)
 	handshake := r.take(connID)
 	if handshake == nil {
+		r.debugf("edhoc responder: no handshake for C_R=%x from %q, error message=%v", connID, peer, received)
 		return r.noHandshake(processor, connID, msg, peer)
 	}
 	defer r.release(connID)
 	code, msg4, err := r.complete(ctx, processor, handshake, msg, r.cfg.Message4)
+	r.debugf("edhoc responder: message_3 for C_R=%x from %q, error message=%v: %v", connID, peer, received, err)
 	if err == nil && r.cfg.Message4 {
 		r.storeSentMessage4(connID, peer)
 	}
@@ -546,6 +570,7 @@ func (r *Responder) storeSentMessage4(connID []byte, peer string) {
 				oldestID, oldest, found = id, sent.expires, true
 			}
 		}
+		r.debugf("edhoc responder: session with C_R=%x no longer waits for an error message, for C_R=%x", oldestID, connID)
 		delete(r.sentMessage4, oldestID)
 	}
 	r.sentMessage4[string(connID)] = sentMessage4{expires: now.Add(r.cfg.HandshakeTimeout), peer: peer}
@@ -560,6 +585,7 @@ func (r *Responder) takeSentMessage4(connID []byte, peer string) bool {
 	r.dropExpiredLocked(r.now())
 	sent, ok := r.sentMessage4[string(connID)]
 	if !ok || sent.peer != peer {
+		r.debugf("edhoc responder: error message for message_4 with C_R=%x from %q ignored: recorded=%v peer=%q", connID, peer, ok, sent.peer)
 		return false
 	}
 	delete(r.sentMessage4, string(connID))
@@ -662,6 +688,7 @@ func (r *Responder) IncomingRequestHook(processor *oscore.Processor, request mes
 	ctx, cancel := context.WithTimeout(context.Background(), r.cfg.HandshakeTimeout)
 	defer cancel()
 	code, _, err := r.complete(ctx, processor, handshake, msg3, false)
+	r.debugf("edhoc responder: combined request with C_R=%x token=%x: %v %v", option.SenderID, request.Token, code, err)
 	if err != nil {
 		if code == codes.InternalServerError {
 			return message.Message{}, fmt.Errorf("%w: %w", oscore.ErrInternalProcessing, err)

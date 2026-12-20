@@ -6,6 +6,8 @@ import (
 	"crypto"
 	"crypto/ecdh"
 	"crypto/rand"
+	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -53,6 +55,32 @@ type fixture struct {
 	now       time.Time
 }
 
+// debugLog returns a Debug function that records the diagnostics of side
+// and logs them if t fails, so that a failure seen only in CI explains
+// itself.
+func debugLog(t *testing.T, side string) func(format string, args ...any) {
+	t.Helper()
+	var mu sync.Mutex
+	var lines []string
+	start := time.Now()
+	t.Cleanup(func() {
+		if !t.Failed() {
+			return
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		for _, line := range lines {
+			t.Log(line)
+		}
+	})
+	return func(format string, args ...any) {
+		line := fmt.Sprintf("%s +%v: ", side, time.Since(start).Round(time.Microsecond)) + fmt.Sprintf(format, args...)
+		mu.Lock()
+		defer mu.Unlock()
+		lines = append(lines, line)
+	}
+}
+
 func newFixture(t *testing.T, cfg ResponderConfig) *fixture {
 	t.Helper()
 	i, r := newParty(t, ecdh.P256(), 1), newParty(t, ecdh.P256(), 2)
@@ -62,6 +90,9 @@ func newFixture(t *testing.T, cfg ResponderConfig) *fixture {
 	}
 	if cfg.HandshakeTimeout == 0 {
 		cfg.HandshakeTimeout = time.Minute
+	}
+	if cfg.Debug == nil {
+		cfg.Debug = debugLog(t, "responder")
 	}
 	responder, err := NewResponder(cfg)
 	require.NoError(t, err)
