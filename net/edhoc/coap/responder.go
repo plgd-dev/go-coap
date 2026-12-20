@@ -89,6 +89,12 @@ type ResponderConfig struct {
 	// address changes within HandshakeTimeout, after a NAT rebinding or with
 	// a DTLS Connection ID, cannot end the session this way; its context
 	// then stays until it expires or is evicted.
+	//
+	// At most MaxHandshakes sessions wait for such an error message; a new
+	// one drops the session that sent message_4 the longest ago, whose
+	// context then also stays. Refusing a new session instead would let
+	// completed sessions cap how many handshakes complete per
+	// HandshakeTimeout.
 	Message4 bool
 
 	// ConnID, if set, returns C_R for a new session, which is also the
@@ -179,14 +185,15 @@ func NewResponder(cfg ResponderConfig) (*Responder, error) {
 // answered with an EDHOC error message in a 4.00 (Bad Request), or 5.00
 // (Internal Server Error) response, a message_1 while all MaxHandshakes
 // handshakes are busy with 5.03 (Service Unavailable) with Max-Age and no
-// payload, and a request larger than
-// MaxMessageSize with 4.13 (Request Entity Too Large). Config.GetConfig and
-// Config.PeerCredential are called with a context that ends after
-// HandshakeTimeout. A received EDHOC error message ends the
-// handshake and is answered with an empty 4.00, as an error message is never
-// answered with one (RFC 9528, Section 6). When the OSCORE context of a
-// session completed without message_4 cannot be added, the Initiator already
-// has the session, so the 5.00 carries no error message either.
+// payload, and a request larger than MaxMessageSize with 4.13 (Request Entity
+// Too Large). Config.GetConfig and Config.PeerCredential are called with a
+// context that ends after HandshakeTimeout; a message that they finish later
+// fails with 5.00, and neither a handshake nor a context is kept for it. A
+// received EDHOC error message ends the handshake and is answered with an
+// empty 4.00, as an error message is never answered with one (RFC 9528,
+// Section 6). When the OSCORE context of a session completed without
+// message_4 cannot be added, the Initiator already has the session, so the
+// 5.00 carries no error message either.
 func (r *Responder) Handler(processor *oscore.Processor) mux.Handler {
 	if processor == nil {
 		panic("edhoc: Responder.Handler needs a processor")
@@ -277,6 +284,11 @@ func (r *Responder) message1(ctx context.Context, processor *oscore.Processor, m
 		handshake.Close()
 		return codes.BadRequest, errorMessage(err, ""), err
 	}
+	if err = ctx.Err(); err != nil {
+		// GetConfig returned after HandshakeTimeout.
+		handshake.Close()
+		return codes.InternalServerError, errorMessage(nil, ""), fmt.Errorf("edhoc: message_1: %w", err)
+	}
 	// C_I becomes the Sender ID of the OSCORE context, so a C_I that cannot
 	// be one fails the handshake now, not after message_3.
 	if err = checkOSCOREIDLength(info.Suite, info.PeerConnID, "C_I"); err != nil {
@@ -292,6 +304,12 @@ func (r *Responder) message1(ctx context.Context, processor *oscore.Processor, m
 	if err != nil {
 		handshake.Close()
 		return codes.InternalServerError, errorMessage(err, ""), err
+	}
+	// A message_2 written after HandshakeTimeout, by a slow signer, is not
+	// stored either: the Initiator has given up on it.
+	if err = ctx.Err(); err != nil {
+		handshake.Close()
+		return codes.InternalServerError, errorMessage(nil, ""), fmt.Errorf("edhoc: message_1: %w", err)
 	}
 	if err = r.store(connID, handshake); err != nil {
 		handshake.Close()
@@ -568,6 +586,11 @@ func (r *Responder) complete(
 ) (codes.Code, []byte, error) {
 	if _, err := handshake.ReadMessage3(ctx, msg); err != nil {
 		return codes.BadRequest, nil, err
+	}
+	// A PeerCredential that returned after HandshakeTimeout completes no
+	// session.
+	if err := ctx.Err(); err != nil {
+		return codes.InternalServerError, nil, fmt.Errorf("edhoc: message_3: %w", err)
 	}
 	var msg4 []byte
 	if message4 {

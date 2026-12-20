@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"sync"
 	"testing"
 	"time"
 
@@ -361,7 +362,8 @@ func TestMessage4ErrorMessage(t *testing.T) {
 		second := f.finishWithMessage4(0x02)
 		f.now = f.now.Add(time.Second)
 		third := f.finishWithMessage4(0x03)
-		// The oldest record was dropped at MaxHandshakes.
+		// The record of the session that sent message_4 the longest ago
+		// was dropped at MaxHandshakes.
 		_, _, err := f.serveFrom(append(cbor.AppendID(nil, first), errMsg...), testPeer)
 		require.ErrorIs(t, err, errUnknownConnID)
 		require.True(t, f.processor.HasRecipientID(first))
@@ -385,6 +387,35 @@ func TestSentMessage4EvictsEmptyConnID(t *testing.T) {
 	f.responder.storeSentMessage4([]byte{0x02}, testPeer)
 	require.Len(t, f.responder.sentMessage4, 2)
 	require.NotContains(t, f.responder.sentMessage4, "")
+}
+
+// TestMessage4DuplicateMessage3: of two copies of message_3 processed at the
+// same time, the one that completes the session also keeps its record, so
+// that an error message for message_4 still ends it.
+func TestMessage4DuplicateMessage3(t *testing.T) {
+	errMsg := edhoc.ErrorMessage(&edhoc.Error{Code: edhoc.ErrCodeUnspecified})
+	for range 20 {
+		f := newFixture(t, ResponderConfig{Message4: true})
+		req3 := f.start(0x01)
+		cR, err := cbor.NewDecoder(req3).ID()
+		require.NoError(t, err)
+		var wg sync.WaitGroup
+		codesSeen := make([]codes.Code, 2)
+		for i := range codesSeen {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				codesSeen[i], _, _ = f.serveFrom(req3, testPeer)
+			}()
+		}
+		wg.Wait()
+		require.Contains(t, codesSeen, codes.Changed)
+		require.True(t, f.processor.HasRecipientID(cR))
+		_, _, err = f.serveFrom(append(cbor.AppendID(nil, cR), errMsg...), testPeer)
+		var m4Err *Message4Error
+		require.ErrorAs(t, err, &m4Err)
+		require.False(t, f.processor.HasRecipientID(cR))
+	}
 }
 
 // TestConnIDNotReusedAfterMessage4: a C_R that may still get an error
