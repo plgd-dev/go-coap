@@ -21,8 +21,10 @@ type formatClient struct {
 	f        *fixture
 	noFormat bool
 	// errBody, if set, is sent in a 4.00 without Content-Format.
-	errBody  []byte
-	requests [][]byte
+	errBody []byte
+	// emptyCode, if set, is sent without a payload.
+	emptyCode codes.Code
+	requests  [][]byte
 }
 
 func (c *formatClient) Post(ctx context.Context, _ string, _ message.MediaType, payload io.ReadSeeker, _ ...message.Option) (*pool.Message, error) {
@@ -34,6 +36,10 @@ func (c *formatClient) Post(ctx context.Context, _ string, _ message.MediaType, 
 	code, resp := c.f.serve(body)
 	m := pool.NewMessage(ctx)
 	m.SetCode(code)
+	if len(c.requests) == 2 && c.emptyCode != 0 {
+		m.SetCode(c.emptyCode)
+		return m, nil
+	}
 	if len(c.requests) == 2 && c.errBody != nil {
 		m.SetCode(codes.BadRequest)
 		m.SetBody(bytes.NewReader(c.errBody))
@@ -63,16 +69,18 @@ func TestInitiateNonEDHOCResponse3(t *testing.T) {
 	f := newFixture(t, ResponderConfig{})
 	client := &formatClient{f: f}
 	processor := newInitiatorProcessor(t)
-	_, err := Initiate(t.Context(), client, InitiatorConfig{Config: f.initiator, Processor: processor})
+	cI := []byte{0x2a}
+	_, err := Initiate(t.Context(), client, InitiatorConfig{
+		Config: f.initiator, Processor: processor,
+		ConnID: func() ([]byte, error) { return cI, nil },
+	})
 	require.Error(t, err)
 	require.Len(t, client.requests, 3)
-	cR, rest := splitConnID(t, client.requests[2])
+	_, rest := splitConnID(t, client.requests[2])
 	code, err := cbor.NewDecoder(rest).Int()
 	require.NoError(t, err)
 	require.Equal(t, int64(1), code)
-	id, err := cbor.NewDecoder(cR).ID()
-	require.NoError(t, err)
-	require.False(t, processor.HasRecipientID(id))
+	require.False(t, processor.HasRecipientID(cI))
 }
 
 // TestInitiateMessage4WithoutContentFormat: a 2.04 that carries message_4
@@ -95,4 +103,24 @@ func TestInitiateErrorMessageWithoutContentFormat(t *testing.T) {
 	_, err := Initiate(t.Context(), client, InitiatorConfig{Config: f.initiator, Processor: newInitiatorProcessor(t)})
 	require.Error(t, err)
 	require.Len(t, client.requests, 2)
+}
+
+// TestInitiateEmptyErrorResponse3: without message_4, an error response to
+// message_3 without EDHOC data, such as the 5.00 of a server that processed
+// message_3 but could not add its OSCORE context, fails the handshake and adds
+// no context, but is not answered with an error message: the session is
+// complete for the Initiator once it has sent message_3 (RFC 9528, Section
+// 5.1). With message_4 it is, see TestInitiateErrorMessageRules.
+func TestInitiateEmptyErrorResponse3(t *testing.T) {
+	f := newFixture(t, ResponderConfig{})
+	client := &formatClient{f: f, emptyCode: codes.InternalServerError}
+	processor := newInitiatorProcessor(t)
+	cI := []byte{0x2b}
+	_, err := Initiate(t.Context(), client, InitiatorConfig{
+		Config: f.initiator, Processor: processor,
+		ConnID: func() ([]byte, error) { return cI, nil },
+	})
+	require.Error(t, err)
+	require.Len(t, client.requests, 2)
+	require.False(t, processor.HasRecipientID(cI))
 }

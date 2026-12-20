@@ -80,13 +80,19 @@ type InitiatorConfig struct {
 // answer, which it ignores. It cannot when message_2 fails before C_R is
 // decrypted; the server then drops the handshake after its
 // HandshakeTimeout. A message_4 from a server that is not expected to send
-// one (InitiatorConfig.Message4) is still checked. An answer to message_3
-// with neither message_4 nor an error message, such as the empty 5.00 of a
-// Responder whose context could not be added, also gets an error message;
-// the Responder has no handshake left and ignores it. So does a 2.04 with a
-// body that is neither, with a Content-Format other than
-// application/edhoc+cbor-seq; a Responder that sends no message_4 then
-// keeps the context it added, as the error message finds no handshake.
+// one (InitiatorConfig.Message4) is still checked. An error response to
+// message_3 with neither message_4 nor an error message also gets an error
+// message when message_4 is expected, as the Responder may have sent message_4
+// and added its context. Without message_4 it does not: the session is
+// complete for the Initiator once it has sent message_3 (RFC 9528, Section
+// 5.1). Such a response, like the empty 5.00 of a Responder whose context
+// could not be added, means that the Responder has ended its side, or never
+// processed message_3, such as a proxy's 5.04, in which case its pending
+// handshake expires after its HandshakeTimeout. A 2.04 with
+// a body that is neither, with a Content-Format other than
+// application/edhoc+cbor-seq, gets an error message too; a Responder that
+// sends no message_4 then keeps the context it added, as the error message
+// finds no handshake.
 func Initiate(ctx context.Context, client Client, cfg InitiatorConfig) (*oscore.Context, error) {
 	if client == nil || cfg.Config == nil || cfg.Processor == nil {
 		return nil, errors.New("edhoc: client, InitiatorConfig.Config and Processor are required")
@@ -180,7 +186,16 @@ func initiate(
 	}
 	if err = readResponse3(initiator, code, msg4, cfg.Message4); err != nil {
 		session.Close()
-		sendErrorMessage(ctx, client, peerConnID, err, received)
+		// Without message_4 the session is complete for the Initiator once
+		// it has sent message_3 (RFC 9528, Section 5.1), so an error response
+		// without EDHOC data, such as the 5.00 of a server that processed
+		// message_3 but could not add its OSCORE context, is not answered
+		// with an error message. With message_4 it is, as the server may
+		// have sent message_4 and added its context. A 2.04 without EDHOC
+		// data has either succeeded or returned above.
+		if cfg.Message4 || len(msg4) > 0 {
+			sendErrorMessage(ctx, client, peerConnID, err, received)
+		}
 		return nil, nil, err
 	}
 	securityContext, err := addSessionContext(ctx, cfg.Processor, session, cfg.Established)
