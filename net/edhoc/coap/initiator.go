@@ -83,7 +83,10 @@ type InitiatorConfig struct {
 // one (InitiatorConfig.Message4) is still checked. An answer to message_3
 // with neither message_4 nor an error message, such as the empty 5.00 of a
 // Responder whose context could not be added, also gets an error message;
-// the Responder has no handshake left and ignores it.
+// the Responder has no handshake left and ignores it. So does a 2.04 with a
+// body that is neither, with a Content-Format other than
+// application/edhoc+cbor-seq; a Responder that sends no message_4 then
+// keeps the context it added, as the error message finds no handshake.
 func Initiate(ctx context.Context, client Client, cfg InitiatorConfig) (*oscore.Context, error) {
 	if client == nil || cfg.Config == nil || cfg.Processor == nil {
 		return nil, errors.New("edhoc: client, InitiatorConfig.Config and Processor are required")
@@ -162,12 +165,22 @@ func initiate(
 		session.Close()
 		return nil, nil, fmt.Errorf("edhoc: send message_3: %w", err)
 	}
+	// The body as received, so that an error message sent without
+	// Content-Format is not answered with one either.
+	received := msg4
 	if !edhocPayload {
+		if len(msg4) > 0 && code == codes.Changed {
+			// A 2.04 with a body that is not EDHOC confirms nothing: it is
+			// neither the empty response nor message_4.
+			session.Close()
+			sendErrorMessage(ctx, client, peerConnID, errors.New("edhoc: response to message_3 is not EDHOC"), received)
+			return nil, nil, fmt.Errorf("edhoc: server answered message_3 with %v and a body that is not EDHOC", code)
+		}
 		msg4 = nil
 	}
 	if err = readResponse3(initiator, code, msg4, cfg.Message4); err != nil {
 		session.Close()
-		sendErrorMessage(ctx, client, peerConnID, err, msg4)
+		sendErrorMessage(ctx, client, peerConnID, err, received)
 		return nil, nil, err
 	}
 	securityContext, err := addSessionContext(ctx, cfg.Processor, session, cfg.Established)
@@ -253,7 +266,8 @@ func sendErrorMessage(ctx context.Context, client Client, peerConnID []byte, err
 
 // post sends payload to Path and returns the response code and payload, and
 // whether the payload is EDHOC data: not empty and with Content-Format
-// application/edhoc+cbor-seq.
+// application/edhoc+cbor-seq, or in a 2.04 (Changed) without Content-Format,
+// as some Responders leave the option out.
 func post(ctx context.Context, client Client, payload []byte) (codes.Code, []byte, bool, error) {
 	resp, err := client.Post(ctx, Path, message.AppCIDEDHOCCBORSeq, bytes.NewReader(payload))
 	if err != nil {
@@ -265,5 +279,7 @@ func post(ctx context.Context, client Client, payload []byte) (codes.Code, []byt
 		return 0, nil, false, err
 	}
 	format, err := resp.ContentFormat()
-	return resp.Code(), body, err == nil && format == message.AppEDHOCCBORSeq && len(body) > 0, nil
+	edhocData := len(body) > 0 && (err == nil && format == message.AppEDHOCCBORSeq ||
+		errors.Is(err, message.ErrOptionNotFound) && resp.Code() == codes.Changed)
+	return resp.Code(), body, edhocData, nil
 }
