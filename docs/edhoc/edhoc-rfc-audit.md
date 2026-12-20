@@ -25,7 +25,7 @@ One MUST was violated, in the CoAP adapter: the Responder answered a received ED
 | B-5 | low | 9528 §5.1 | Error message after a completed session when the OSCORE context cannot be added | #910 | fixed in #910 |
 | B-6 | low | 9528 §6.4 | ERR_CODE 3 not excluded for unsupported ID_CRED types; the example does it | #862 | open |
 | C-4 | low | 9668 §3.3.1 step 4 | Combined request with message_4 configured does not abort the pending session | #910 | fixed in #910 |
-| C-5 | low | 9668 §3.3.1 | Combined request failure may carry ERR_CODE 3 or an application code instead of 1 | #911 | open |
+| C-5 | low | 9668 §3.3.1 | Combined request failure may carry ERR_CODE 3 or an application code instead of 1 | #911 | fixed in #911 |
 | D-3 | low | 9360 §2; 9528 §9.3 | x5t always SHA-256/64; no parser for a received x5t | #861 | open |
 | D-4 | low (MAY) | 9528 §3.7 | Compressed EC2 COSE_Key (y = bool) rejected | #861 | open |
 | D-5 | low | — (robustness) | Typed-nil key from PeerCredential panics | #862 | fixed in #862 |
@@ -108,5 +108,5 @@ Findings:
 - C-2 (low–medium, RFC 9528 §5.3.3/§5.5.3, RFC 9668 §4.1.3 MUST): Initiate never sends an EDHOC error message (documented, coap/initiator.go:58-61), also not when C_R == C_I (the abort happens, message2.go:168-170). Fix: best-effort POST of C_R || error message (Content-Format 65) when message_2/message_4 processing fails and C_R is known.
 - C-3 (low, §3.3.1 / RFC 9668 §4.1.1, A.2.3): the peer's connection ID is checked against the OSCORE ID length only in Session.OSCORE (session.go:119), after the whole handshake, and fails as 5.00 instead of a 4.00 client error; on the Initiator only after message_3 was sent. C_I is not checked against other in-progress Initiate calls or pending Responder C_Rs (collision is caught later by addLocked). Fix: reject an over-long C_I right after message_1 with 4.00/ERR_CODE 1 and check C_R before sending message_3.
 - C-4 (low, RFC 9668 §3.3.1 step 4): with Message4 set, a combined request gets 4.00 but the pending EDHOC session is not aborted (coap/responder.go:351-353). Fix: take/release the session for that C_R, or document.
-- C-5 (low, RFC 9668 §3.3.1 "error code 1"): a failing combined request can carry ERR_CODE 3 or an application error code (coap/responder.go:385 via errorMessage). Fix: use ERR_CODE 1 there, or document that §6 codes are allowed.
+- C-5 (low, RFC 9668 §3.3.1 "error code 1"): a failing combined request can carry ERR_CODE 3 or an application error code (coap/responder.go:385 via errorMessage). Fix: use ERR_CODE 1 there, or document that §6 codes are allowed. Fixed: the hook answers every failure with an unprotected EDHOC error message with ERR_CODE 1 (oscore.WithErrorResponse), except a message_3 that is itself an error message.
 

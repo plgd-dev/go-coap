@@ -797,16 +797,38 @@ func (r *Responder) IncomingRequestHook(processor *oscore.Processor, request mes
 	return request, nil
 }
 
+// combinedErrorMessage returns the EDHOC error message for err, which
+// failed a combined request: ERR_CODE 1, with the diagnostic of err if it
+// already has that code, or nil if err is an error message from the peer.
+func combinedErrorMessage(err error) []byte {
+	var peerErr *edhoc.PeerError
+	if errors.As(err, &peerErr) {
+		return nil
+	}
+	info := ""
+	var e *edhoc.Error
+	if errors.As(err, &e) && e.Code == edhoc.ErrCodeUnspecified {
+		info = e.Info
+	}
+	return errorMessage(nil, info)
+}
+
 // errMessage4Combined is a combined request to a Responder that sends
 // message_4.
 var errMessage4Combined = errors.New("edhoc: combined request to a Responder that sends message_4")
 
 // hookError returns err carrying the EDHOC error message response with
-// code, wrapping oscore.ErrInternalProcessing for a 5.00 code.
+// code, wrapping oscore.ErrInternalProcessing for a 5.00 code. The error
+// message has ERR_CODE 1 whatever err carries (RFC 9668, Section 3.3.1).
+// When message_3 was an error message, which is never answered with one
+// (RFC 9528, Section 6), err carries no response.
 func hookError(code codes.Code, err error) error {
-	payload := errorMessage(err, "")
 	if code == codes.InternalServerError {
 		err = fmt.Errorf("%w: %w", oscore.ErrInternalProcessing, err)
+	}
+	payload := combinedErrorMessage(err)
+	if payload == nil {
+		return err
 	}
 	return oscore.WithErrorResponse(err, oscore.ErrorResponse{
 		Code:          code,

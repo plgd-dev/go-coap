@@ -6,6 +6,7 @@ import (
 	"crypto"
 	"crypto/ecdh"
 	"crypto/rand"
+	"errors"
 	"fmt"
 	"sync"
 	"testing"
@@ -484,4 +485,26 @@ func TestResponderConnIDReservedInUse(t *testing.T) {
 	require.Equal(t, []byte{0x0b}, req3[:1])
 	f.responder.release([]byte{0x0a})
 	require.NotContains(t, f.responder.pending, string([]byte{0x0a}))
+}
+
+// TestHookErrorCode: a failed combined request is answered with ERR_CODE 1
+// whatever code its error has (RFC 9668, Section 3.3.1), and an error
+// message from the peer with no error message.
+func TestHookErrorCode(t *testing.T) {
+	for _, err := range []error{
+		errors.New("failed"),
+		&edhoc.Error{Code: edhoc.ErrCodeUnspecified, Info: "bad"},
+		&edhoc.Error{Code: edhoc.ErrCodeUnknownCredential},
+		&edhoc.Error{Code: 100},
+	} {
+		response, ok := oscore.ErrorResponseFrom(hookError(codes.BadRequest, err))
+		require.True(t, ok, "%v", err)
+		requireEDHOCError(t, response.Code, response.Payload)
+	}
+	peerErr, err := edhoc.ParseErrorMessage(edhoc.ErrorMessage(&edhoc.Error{Code: edhoc.ErrCodeUnspecified}))
+	require.NoError(t, err)
+	got := hookError(codes.BadRequest, peerErr)
+	require.ErrorIs(t, got, peerErr)
+	_, ok := oscore.ErrorResponseFrom(got)
+	require.False(t, ok)
 }
