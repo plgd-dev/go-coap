@@ -2,18 +2,26 @@ package client
 
 import (
 	"context"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
 	"github.com/plgd-dev/go-coap/v3/net/oscore"
+	"github.com/plgd-dev/go-coap/v3/net/responsewriter"
 	"github.com/stretchr/testify/require"
 )
 
 const plaintextTokenSecret = "plaintext request reuses a token"
 
 func newPlaintextTokenConn(t *testing.T) *Conn {
+	t.Helper()
+	return newPlaintextTokenConnWithErrors(t, func(error) {})
+}
+
+func newPlaintextTokenConnWithErrors(t *testing.T, errorsFunc func(error)) *Conn {
 	t.Helper()
 	clientContext, err := oscore.NewContext(oscore.ContextConfig{
 		UnsafeVolatileSenderSequence: true,
@@ -31,7 +39,7 @@ func newPlaintextTokenConn(t *testing.T) *Conn {
 	session := newRecordingSession()
 	t.Cleanup(func() { _ = session.Close() })
 	cfg := DefaultConfig
-	cfg.Errors = func(error) {}
+	cfg.Errors = errorsFunc
 	cfg.BlockwiseEnable = false
 	cfg.OSCORE = processor
 	cc := NewConnWithOpts(session, &cfg)
@@ -75,7 +83,15 @@ func unprotectedResponse(cc *Conn, code codes.Code, token message.Token) error {
 // reuses its token ends it: the plaintext response is accepted instead of
 // being dropped as one that must be protected.
 func TestPlaintextRequestSupersedesCompletedExchange(t *testing.T) {
-	cc := newPlaintextTokenConn(t)
+	var (
+		mu       sync.Mutex
+		reported []error
+	)
+	cc := newPlaintextTokenConnWithErrors(t, func(err error) {
+		mu.Lock()
+		defer mu.Unlock()
+		reported = append(reported, err)
+	})
 	token := message.Token{0x51}
 	protected, finish := sendWireRequest(t, cc, codes.GET, "/resource", token)
 	finish(true)
@@ -87,7 +103,8 @@ func TestPlaintextRequestSupersedesCompletedExchange(t *testing.T) {
 	require.NoError(t, unprotectedResponse(cc, codes.Changed, token))
 
 	// A late authenticated response to the superseded protected request
-	// is not delivered as the answer to the plaintext one.
+	// is dropped where the connection receives it, not delivered as the
+	// answer to the plaintext one.
 	serverContext, err := oscore.NewContext(oscore.ContextConfig{
 		UnsafeVolatileSenderSequence: true,
 		AcceptReplayStateLoss:        true,
@@ -102,9 +119,38 @@ func TestPlaintextRequestSupersedesCompletedExchange(t *testing.T) {
 		Code: codes.Content, Token: token, Payload: []byte("late"),
 	}, serverExchange)
 	require.NoError(t, err)
-	resp := pool.NewMessage(context.Background())
-	resp.SetMessage(late)
-	require.ErrorIs(t, cc.unprotectIncomingResponse(resp), oscore.ErrNoSecurityContext)
+	delivered := make(chan struct{}, 1)
+	cc.tokenHandlerContainer.Store(string(token), func(*responsewriter.ResponseWriter[*Conn], *pool.Message) {
+		delivered <- struct{}{}
+	})
+	require.NoError(t, cc.Process(nil, marshalWithMID(t, message.NonConfirmable, late.Code, 0x5151, late.Token, late.Options, late.Payload)))
+	mu.Lock()
+	require.Len(t, reported, 1)
+	require.ErrorIs(t, reported[0], oscore.ErrNoSecurityContext)
+	mu.Unlock()
+	select {
+	case <-delivered:
+		require.FailNow(t, "the late response reached the handler of the token")
+	case <-time.After(100 * time.Millisecond):
+	}
+}
+
+// TestPlaintextRequestKeepsObservationExchange: the exchange of an active
+// observation keeps its requirement, also before the observation is
+// registered with the connection.
+func TestPlaintextRequestKeepsObservationExchange(t *testing.T) {
+	cc := newPlaintextTokenConn(t)
+	token := message.Token{0x54}
+	sendRequest(t, cc, codes.GET, "/resource", token)(true)
+	key := string(token)
+	cc.oscoreMu.Lock()
+	exchange := cc.oscoreExchanges[key]
+	exchange.observe = true
+	exchange.owner = nil
+	cc.oscoreExchanges[key] = exchange
+	cc.oscoreMu.Unlock()
+	sendRequest(t, cc, codes.POST, "/.well-known/edhoc", token)(true)
+	require.True(t, cc.requiresOSCOREResponse(token))
 }
 
 // TestPlaintextRequestKeepsObservation: an active observation with the
