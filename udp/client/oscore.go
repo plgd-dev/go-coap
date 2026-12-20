@@ -478,9 +478,18 @@ func (cc *Conn) unprotectIncomingResponse(resp *pool.Message) error {
 	key := oscore.ExchangeTrackerKey(resp.Token())
 	exchange, ok := cc.oscoreExchangeForResponse(key)
 	if !resp.HasOption(message.OSCORE) {
-		return cc.acceptUnprotectedResponse(resp, exchange, ok)
+		err := cc.acceptUnprotectedResponse(resp, exchange, ok)
+		if cc.debug != nil {
+			cc.debugf("udp oscore: unprotected response: code=%v type=%v mid=%d token=%x exchange=%v err=%v",
+				resp.Code(), resp.Type(), resp.MessageID(), resp.Token(), ok, err)
+		}
+		return err
 	}
 	if !ok {
+		if cc.debug != nil {
+			cc.debugf("udp oscore: protected response without exchange: code=%v type=%v mid=%d token=%x",
+				resp.Code(), resp.Type(), resp.MessageID(), resp.Token())
+		}
 		return oscore.ErrNoSecurityContext
 	}
 	outer, err := udpPoolMessageToOSCOREMessage(resp)
@@ -488,6 +497,10 @@ func (cc *Conn) unprotectIncomingResponse(resp *pool.Message) error {
 		return fmt.Errorf("read OSCORE response: %w", err)
 	}
 	plaintext, usedCancelExchange, err := cc.unprotectResponseWithExchange(outer, exchange)
+	if cc.debug != nil {
+		cc.debugf("udp oscore: protected response: code=%v type=%v mid=%d token=%x err=%v",
+			resp.Code(), resp.Type(), resp.MessageID(), resp.Token(), err)
+	}
 	if err != nil {
 		if errors.Is(err, oscore.ErrReplayTrackingLimit) {
 			cc.failQBlockRoute(resp.Token(), err)
@@ -628,6 +641,15 @@ func qBlockResponseHasMore(options message.Options) bool {
 	return false
 }
 
+// debugOSCORERequestf reports how an incoming OSCORE request is processed,
+// after its code, type, Message ID and token.
+func (cc *Conn) debugOSCORERequestf(req *pool.Message, format string, args ...any) {
+	if cc.debug != nil {
+		cc.debugf("udp oscore: "+format+" (code=%v type=%v mid=%d token=%x)",
+			append(args, req.Code(), req.Type(), req.MessageID(), req.Token())...)
+	}
+}
+
 func (cc *Conn) processIncomingOSCORERequest(req *pool.Message, datagram []byte) (bool, error) {
 	if cc.oscoreProcessor == nil ||
 		!req.HasOption(message.OSCORE) && !codes.IsRequestClassCode(req.Code()) {
@@ -653,6 +675,8 @@ func (cc *Conn) processIncomingOSCORERequest(req *pool.Message, datagram []byte)
 	plaintext, securityContext, exchange, err := cc.oscoreProcessor.ProcessIncomingRequest(outer)
 	if err != nil {
 		responded, responseErr := cc.respondToOSCOREProcessingError(req, err)
+		cc.debugOSCORERequestf(req, "request rejected: protected=%v responded=%v err=%v responseErr=%v",
+			protected, responded, err, responseErr)
 		if responded {
 			_, isEchoChallenge := oscore.ReplayRecoveryEcho(err)
 			processed = responseErr == nil && isEchoChallenge &&
@@ -673,6 +697,7 @@ func (cc *Conn) processIncomingOSCORERequest(req *pool.Message, datagram []byte)
 		}))
 	}
 	req.SetContext(oscore.ContextWithRequestInfo(req.Context(), requestInfo))
+	cc.debugOSCORERequestf(req, "request accepted: protected=%v", securityContext != nil)
 	setMessagePreservingControlMessage(req, plaintext)
 	return false, nil
 }
@@ -721,6 +746,10 @@ func (cc *Conn) finishOSCORERequest(mid int32, digest [sha256.Size]byte, process
 func (cc *Conn) respondToOSCOREProcessingError(req *pool.Message, processingErr error) (bool, error) {
 	_, requiresEchoRecovery := oscore.ReplayRecoveryEcho(processingErr)
 	if !shouldRespondToOSCOREProcessingError(req, processingErr, cc.oscoreErrorResponses, requiresEchoRecovery, cc.mayBeGroupRequest) {
+		if cc.debug != nil {
+			cc.debugf("udp oscore: no response to rejected request: code=%v type=%v mid=%d token=%x errorResponses=%v group=%v",
+				req.Code(), req.Type(), req.MessageID(), req.Token(), cc.oscoreErrorResponses, cc.mayBeGroupRequest(req))
+		}
 		return false, nil
 	}
 	responseType, responseMID := cc.oscoreProcessingErrorResponseType(req)

@@ -697,6 +697,7 @@ func New[C Client](
 // SetDebug enables protocol diagnostics for BlockWise processing.
 func (b *BlockWise[C]) SetDebug(debug func(format string, args ...any)) {
 	b.debug = debug
+	b.qblock.SetDebug(debug)
 }
 
 func (b *BlockWise[C]) debugf(format string, args ...any) {

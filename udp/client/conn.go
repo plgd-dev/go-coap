@@ -2213,6 +2213,10 @@ func (cc *Conn) unprotectIncomingOSCOREResponse(rm *pool.Message) bool {
 		return true
 	}
 	if err := cc.unprotectIncomingResponse(rm); err != nil {
+		if cc.debug != nil {
+			cc.debugf("udp oscore: reassembled response rejected: code=%v type=%v mid=%d token=%x err=%v",
+				rm.Code(), rm.Type(), rm.MessageID(), rm.Token(), err)
+		}
 		// An unauthenticated response is treated as unmatched rather than
 		// accepted as a request/Observe response; unmatched-CON handling
 		// rejects it with RST as required by RFC 7252 §5.3.2.
@@ -3765,6 +3769,16 @@ func (cc *Conn) handleOutsideQueue(req *pool.Message, bypass *fullQueueBypass) e
 	return nil
 }
 
+// debugIncomingOSCOREMessage reports how an incoming message is routed for
+// OSCORE; wireCode is its code as received.
+func (cc *Conn) debugIncomingOSCOREMessage(event string, wireCode codes.Code, req *pool.Message) {
+	if cc.debug != nil {
+		cc.debugf("udp oscore: %s: code=%v->%v type=%v mid=%d token=%x oscore=%v edhoc=%v",
+			event, wireCode, req.Code(), req.Type(), req.MessageID(), req.Token(),
+			req.HasOption(message.OSCORE), req.HasOption(message.EDHOC))
+	}
+}
+
 func (cc *Conn) processIncomingOSCOREMessage(req *pool.Message, datagram []byte) bool {
 	if cc.oscoreProcessor == nil {
 		return false
@@ -3784,16 +3798,20 @@ func (cc *Conn) processIncomingOSCOREMessage(req *pool.Message, datagram []byte)
 		req.HasOption(message.EDHOC) && !req.HasOption(message.OSCORE)
 	if cc.oscoreOuterBlockwise && !edhocWithoutOSCORE &&
 		(req.HasOption(message.Block1) || req.HasOption(message.Block2)) {
+		code := req.Code()
 		cc.normalizeOuterBlockwiseCode(req)
+		cc.debugIncomingOSCOREMessage("outer block-wise message left to reassembly", code, req)
 		return false
 	}
 	// The EDHOC option is only sent in requests, so an EDHOC request without
 	// OSCORE is a request even when its token matches an exchange of this
 	// side, which would otherwise take it for an unprotected response.
 	if edhocWithoutOSCORE || cc.isOSCORERequestMessage(req) {
+		cc.debugIncomingOSCOREMessage("incoming request", req.Code(), req)
 		return cc.processIncomingOSCORERequestMessage(req, datagram)
 	}
 	if cc.isOSCOREResponseMessage(req) {
+		cc.debugIncomingOSCOREMessage("incoming response", req.Code(), req)
 		return cc.processIncomingOSCOREResponse(req, datagram)
 	}
 	return false
