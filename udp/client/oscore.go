@@ -1015,9 +1015,12 @@ func (cc *Conn) mayBeGroupRequest(req *pool.Message) bool {
 // sendHookErrorResponse sends the unprotected response an
 // IncomingRequestHook attached to its error with oscore.WithErrorResponse,
 // to a protected request: in an ACK to a Confirmable request, cached for its
-// retransmissions, and as a Non-confirmable message otherwise.
+// retransmissions, and as a Non-confirmable message otherwise. A request
+// that may have been sent to a group gets none: a protected request with
+// the EDHOC option is never sent to one, and a server may ignore a group
+// request (RFC 7252, Section 8.2).
 func (cc *Conn) sendHookErrorResponse(req *pool.Message, response oscore.ErrorResponse) (bool, error) {
-	if !req.HasOption(message.OSCORE) {
+	if !req.HasOption(message.OSCORE) || cc.mayBeGroupRequest(req) {
 		return false, nil
 	}
 	responseType, responseMID := cc.oscoreProcessingErrorResponseType(req)
