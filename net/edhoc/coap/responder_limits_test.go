@@ -191,6 +191,12 @@ func TestIncomingRequestHookInternalError(t *testing.T) {
 	require.ErrorIs(t, err, oscore.ErrInternalProcessing)
 	var notAdded *contextNotAddedError
 	require.ErrorAs(t, err, &notAdded)
+	// message_3 was processed, so the session is complete for the
+	// Initiator: no EDHOC error message follows (RFC 9528, Section 5.1).
+	response, ok := oscore.ErrorResponseFrom(err)
+	require.True(t, ok)
+	require.Equal(t, codes.InternalServerError, response.Code)
+	require.Empty(t, response.Payload)
 	require.Empty(t, f.responder.pending)
 }
 

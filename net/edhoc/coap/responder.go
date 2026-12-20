@@ -748,7 +748,11 @@ func (r *Responder) complete(
 // When the EDHOC part fails, the returned error carries an EDHOC error
 // message (oscore.WithErrorResponse), which the transport sends in a 4.00
 // (Bad Request), or 5.00 (Internal Server Error) response (RFC 9668, Section
-// 3.3.1); internal failures also wrap oscore.ErrInternalProcessing.
+// 3.3.1); internal failures also wrap oscore.ErrInternalProcessing. When
+// message_3 was processed and only the OSCORE context could not be added, the
+// session is complete for the Initiator (RFC 9528, Section 5.1): the error
+// wraps oscore.ErrInternalProcessing and carries a 5.00 response without an
+// error message.
 func (r *Responder) IncomingRequestHook(processor *oscore.Processor, request message.Message) (message.Message, error) {
 	if !request.Options.HasOption(message.EDHOC) {
 		return request, nil
@@ -834,10 +838,19 @@ var errMessage4Combined = errors.New("edhoc: combined request to a Responder tha
 // code, wrapping oscore.ErrInternalProcessing for a 5.00 code. The error
 // message has ERR_CODE 1 whatever err carries (RFC 9668, Section 3.3.1).
 // When message_3 was an error message, which is never answered with one
-// (RFC 9528, Section 6), err carries no response.
+// (RFC 9528, Section 6), err carries no response. When message_3 was
+// processed and only the OSCORE context could not be added, the session is
+// complete for the Initiator (RFC 9528, Section 5.1), so no error message
+// follows, as for message_3 without message_4 in a request of its own: err
+// carries a response with code and no payload. Without one, a retransmission
+// of the request would find no handshake and get an error message.
 func hookError(code codes.Code, err error) error {
 	if code == codes.InternalServerError {
 		err = fmt.Errorf("%w: %w", oscore.ErrInternalProcessing, err)
+	}
+	var notAdded *contextNotAddedError
+	if errors.As(err, &notAdded) {
+		return oscore.WithErrorResponse(err, oscore.ErrorResponse{Code: code})
 	}
 	payload := combinedErrorMessage(err)
 	if payload == nil {

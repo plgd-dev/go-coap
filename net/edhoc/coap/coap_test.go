@@ -464,6 +464,16 @@ func TestCombinedRequest(t *testing.T) {
 			if test.want == "" {
 				require.Equal(t, test.wantCode, resp.Code())
 				require.False(t, resp.HasOption(message.OSCORE))
+				require.Empty(t, serverContexts)
+				if test.occupy {
+					// message_3 was processed: no error message follows
+					// (RFC 9528, Section 5.1).
+					require.False(t, resp.HasOption(message.ContentFormat))
+					body, bodyErr := resp.ReadBody()
+					require.NoError(t, bodyErr)
+					require.Empty(t, body)
+					return
+				}
 				format, formatErr := resp.ContentFormat()
 				require.NoError(t, formatErr)
 				require.Equal(t, message.AppEDHOCCBORSeq, format)
