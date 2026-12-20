@@ -728,13 +728,14 @@ func WithInactivityMonitor(inactivityMonitor InactivityMonitor) Option {
 // multicast address, a message dropped because the received message queue is
 // full, a protected message that OSCORE processing rejects or handles
 // itself, such as a retransmission of a protected request answered from the
-// OSCORE response cache, and, with an IncomingRequestHook, a request of any
-// request code that carries the EDHOC option without the OSCORE option, also
-// a block of one under Outer Block-wise: it gets the 4.00 (Bad Request) that
-// RFC 9668, Section 3.3.1 requires whatever the monitor would decide, unless
-// it may have been sent to a group. So a retransmission of a dropped request that is not
-// protected reaches the monitor each time, while one of a protected request
-// may not.
+// OSCORE response cache, and, with an IncomingRequestHook and a plaintext
+// policy other than PlaintextOnly, a request of any request code that carries
+// the EDHOC option without the OSCORE option, also a block of one under Outer
+// Block-wise: it gets the 4.00 (Bad Request) that RFC 9668, Section 3.3.1
+// requires whatever the monitor would decide, unless it may have been sent to
+// a group. With PlaintextOnly such a request is plaintext and reaches the
+// monitor. So a retransmission of a dropped request that is not protected
+// reaches the monitor each time, while one of a protected request may not.
 //
 // If it returns an error, the connection is closed; this also applies to a
 // request with an unrecognized critical option, which was answered with 4.02
@@ -3809,30 +3810,29 @@ func (cc *Conn) isOSCORERequestMessage(req *pool.Message) bool {
 		}
 		return codes.IsRequestClassCode(req.Code())
 	}
-	if cc.requiresOSCOREResponse(req.Token()) {
-		return false
-	}
+	// A message without the OSCORE option is classified by its code alone:
+	// the peer chooses the tokens of its requests, so one may match an
+	// exchange of this side and still be a request.
 	return codes.IsRequestClassCode(req.Code())
 }
 
 func (cc *Conn) normalizeOuterBlockwiseCode(req *pool.Message) {
-	if req.HasOption(message.OSCORE) {
-		start, end, err := req.Options().Find(message.OSCORE)
-		if err != nil || end-start != 1 {
-			return
-		}
-		option, err := oscore.UnmarshalOption(req.Options()[start].Value)
-		if err != nil {
-			return
-		}
-		if option.SenderIDSet && req.Code() >= codes.Created && req.Code() < 192 {
-			req.SetCode(codes.POST)
-		} else if !option.SenderIDSet && codes.IsRequestClassCode(req.Code()) {
-			req.SetCode(codes.Content)
-		}
+	if !req.HasOption(message.OSCORE) {
+		// A block without the OSCORE option keeps its code, even when its
+		// token matches an exchange of this side (see isOSCORERequestMessage).
 		return
 	}
-	if cc.requiresOSCOREResponse(req.Token()) && codes.IsRequestClassCode(req.Code()) {
+	start, end, err := req.Options().Find(message.OSCORE)
+	if err != nil || end-start != 1 {
+		return
+	}
+	option, err := oscore.UnmarshalOption(req.Options()[start].Value)
+	if err != nil {
+		return
+	}
+	if option.SenderIDSet && req.Code() >= codes.Created && req.Code() < 192 {
+		req.SetCode(codes.POST)
+	} else if !option.SenderIDSet && codes.IsRequestClassCode(req.Code()) {
 		req.SetCode(codes.Content)
 	}
 }

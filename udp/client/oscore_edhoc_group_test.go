@@ -10,6 +10,7 @@ import (
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
 	coapNet "github.com/plgd-dev/go-coap/v3/net"
+	"github.com/plgd-dev/go-coap/v3/net/blockwise"
 	"github.com/plgd-dev/go-coap/v3/net/oscore"
 	"github.com/stretchr/testify/require"
 )
@@ -108,4 +109,51 @@ func TestEDHOCWithoutOSCOREMatchingOwnToken(t *testing.T) {
 	// Piggybacked on the ACK of the request.
 	require.Equal(t, message.Acknowledgement, resp.Type())
 	require.Equal(t, int32(0x1234), resp.MessageID())
+}
+
+// TestPlaintextRequestMatchingOwnToken: a plaintext request is a request even
+// when its token matches an exchange this side has outstanding, since the peer
+// chooses the tokens of its requests. Under PlaintextAllowed it is passed on
+// to the handlers, also as a block under Outer Block-wise, instead of being
+// taken for an unprotected response and dropped.
+func TestPlaintextRequestMatchingOwnToken(t *testing.T) {
+	for _, outerBlockwise := range []bool{false, true} {
+		t.Run(map[bool]string{false: "single", true: "outer blockwise"}[outerBlockwise], func(t *testing.T) {
+			session := newRecordingSession()
+			t.Cleanup(func() { _ = session.Close() })
+			processor, err := oscore.NewProcessor(oscore.ProcessorConfig{PlaintextPolicy: oscore.PlaintextAllowed})
+			require.NoError(t, err)
+			var processingErrors []error
+			cfg := DefaultConfig
+			cfg.Errors = func(err error) { processingErrors = append(processingErrors, err) }
+			cfg.BlockwiseEnable = false
+			cfg.OSCORE = processor
+			cc := NewConnWithOpts(session, &cfg)
+			defer func() { require.NoError(t, cc.Close()) }()
+			cc.oscoreOuterBlockwise = outerBlockwise
+
+			token := message.Token{0x23}
+			cc.oscoreMu.Lock()
+			cc.oscoreExchanges[string(token)] = udpOSCOREExchange{}
+			cc.oscoreMu.Unlock()
+			require.True(t, cc.requiresOSCOREResponse(token))
+
+			req := cc.AcquireMessage(cc.Context())
+			defer cc.ReleaseMessage(req)
+			req.SetType(message.Confirmable)
+			req.SetCode(codes.PUT)
+			req.SetToken(token)
+			req.SetMessageID(0x1235)
+			if outerBlockwise {
+				block, err := blockwise.EncodeBlockOption(blockwise.SZX16, 0, true)
+				require.NoError(t, err)
+				req.SetOptionUint32(message.Block1, block)
+				req.SetBody(bytes.NewReader(make([]byte, 16)))
+			}
+			require.False(t, cc.processIncomingOSCOREMessage(req, nil))
+			require.Equal(t, codes.PUT, req.Code())
+			require.Empty(t, processingErrors)
+			require.Zero(t, session.writtenCount())
+		})
+	}
 }
