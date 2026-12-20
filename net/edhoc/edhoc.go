@@ -239,8 +239,14 @@ func (c *Config) checkKey(initiator bool) error {
 	if pub == nil {
 		return errors.New("edhoc: static DH authentication needs a Key that implements DHKey")
 	}
-	if c.Credential.PublicKey != nil && !samePublicKey(pub, c.Credential.PublicKey) {
-		return errors.New("edhoc: Key does not match the public key in Credential")
+	if c.Credential.PublicKey != nil {
+		// A typed nil or incomplete key would make the comparison panic.
+		if _, err := clonePublicKey(c.Credential.PublicKey); err != nil {
+			return fmt.Errorf("edhoc: unusable public key in Credential: %w", err)
+		}
+		if !samePublicKey(pub, c.Credential.PublicKey) {
+			return errors.New("edhoc: Key does not match the public key in Credential")
+		}
 	}
 	if !initiator {
 		for _, s := range c.Suites {

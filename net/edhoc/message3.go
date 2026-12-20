@@ -29,8 +29,7 @@ func (i *Initiator) writeMessage3(ead []EAD) ([]byte, error) {
 	if signs {
 		h.prk4e3m = h.prk3e2m
 	} else {
-		key := h.staticKey()
-		gIY, err := key.ECDH(h.peerEph)
+		gIY, err := h.staticDH()
 		if err != nil {
 			return nil, wrapf(err, "computing G_IY")
 		}
@@ -47,7 +46,7 @@ func (i *Initiator) writeMessage3(ead []EAD) ([]byte, error) {
 	}
 	sigOrMAC := mac3
 	if signs {
-		sigOrMAC, err = h.suite.Sign(h.signer(), toBeSigned(cred.ID, h.th3, cred.Raw, eadRaw, mac3))
+		sigOrMAC, err = h.sign(toBeSigned(cred.ID, h.th3, cred.Raw, eadRaw, mac3))
 		if err != nil {
 			return nil, wrapf(err, "signing message_3")
 		}
