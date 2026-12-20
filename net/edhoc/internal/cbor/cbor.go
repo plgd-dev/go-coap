@@ -13,6 +13,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"math"
+	"slices"
 	"unicode/utf8"
 
 	pkgMath "github.com/plgd-dev/go-coap/v3/pkg/math"
@@ -74,9 +75,17 @@ func AppendInt(b []byte, v int64) []byte {
 	return appendHead(b, majorUint, uint64(v))
 }
 
-// AppendBytes appends the encoding of a byte string.
+// AppendBytes appends the encoding of a byte string. v may share memory
+// with the spare capacity of b.
 func AppendBytes(b, v []byte) []byte {
-	return append(appendHead(b, majorBytes, pkgMath.CastTo[uint64](len(v))), v...)
+	var buf [9]byte
+	head := appendHead(buf[:0], majorBytes, pkgMath.CastTo[uint64](len(v)))
+	n := len(b)
+	b = slices.Grow(b, len(head)+len(v))[:n+len(head)+len(v)]
+	// Move v before writing the header, which may overwrite its start.
+	copy(b[n+len(head):], v)
+	copy(b[n:], head)
+	return b
 }
 
 // AppendText appends the encoding of a text string. The caller must make sure

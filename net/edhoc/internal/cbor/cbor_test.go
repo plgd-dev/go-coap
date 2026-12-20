@@ -313,3 +313,21 @@ func readRaw(d *Decoder) error   { _, err := d.Raw(); return err }
 func removeSpaces(s string) string {
 	return string(bytes.ReplaceAll([]byte(s), []byte(" "), nil))
 }
+
+// AppendBytes keeps v when it shares memory with the spare capacity of b.
+func TestAppendBytesOverlap(t *testing.T) {
+	for _, n := range []int{1, 23, 24, 300} {
+		buf := make([]byte, n, n+3)
+		for i := range buf {
+			buf[i] = byte(i + 1)
+		}
+		want := AppendBytes(nil, bytes.Clone(buf))
+		if got := AppendBytes(buf[:0], buf); !bytes.Equal(got, want) {
+			t.Fatalf("AppendBytes(buf[:0], buf) with %d bytes = %x, want %x", n, got, want)
+		}
+	}
+	id := []byte{0x18}
+	if got := AppendID(id[:0:1], id); !bytes.Equal(got, []byte{0x41, 0x18}) {
+		t.Fatalf("AppendID(id[:0], id) = %x, want 4118", got)
+	}
+}

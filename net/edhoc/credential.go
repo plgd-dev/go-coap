@@ -194,6 +194,36 @@ func (id IDCred) single(label int64) (*cbor.Decoder, bool) {
 	return d, true
 }
 
+// appendCompact appends the ID_CRED field as it appears in PLAINTEXT_2 and
+// PLAINTEXT_3: just the kid when the map holds a single kid (RFC 9528,
+// Section 3.5.3.2), otherwise the map.
+func (id IDCred) appendCompact(b []byte) []byte {
+	if kid, ok := id.KeyID(); ok {
+		return cbor.AppendID(b, kid)
+	}
+	return append(b, id.raw...)
+}
+
+// readIDCred reads an ID_CRED field from a plaintext.
+func readIDCred(d *cbor.Decoder) (IDCred, error) {
+	if m, _ := d.Major(); m == 5 {
+		raw, err := d.RawHeaderMap()
+		if err != nil {
+			return IDCred{}, err
+		}
+		id := IDCred{raw: string(raw)}
+		if _, ok := id.KeyID(); ok {
+			return IDCred{}, cbor.ErrNotDeterministic
+		}
+		return id, nil
+	}
+	kid, err := d.ID()
+	if err != nil {
+		return IDCred{}, err
+	}
+	return KeyID(kid), nil
+}
+
 // A Credential is an authentication credential, CRED_I or CRED_R (RFC 9528,
 // Section 3.5.2).
 type Credential struct {
@@ -321,14 +351,19 @@ var errUnsupportedKey = errors.New("edhoc: unsupported public key type for a COS
 func clonePublicKey(pub crypto.PublicKey) (crypto.PublicKey, error) {
 	switch k := pub.(type) {
 	case ed25519.PublicKey:
+		if len(k) != ed25519.PublicKeySize {
+			return nil, errUnsupportedKey
+		}
 		return ed25519.PublicKey(bytes.Clone(k)), nil
 	case *ecdh.PublicKey:
-		if k == nil {
+		// A zero value has no curve.
+		if k == nil || k.Curve() == nil {
 			return nil, errUnsupportedKey
 		}
 		return k.Curve().NewPublicKey(k.Bytes())
 	case *ecdsa.PublicKey:
-		if k == nil {
+		// Bytes panics when X or Y is nil.
+		if k == nil || k.Curve == nil || k.X == nil || k.Y == nil { //nolint:staticcheck // SA1019: only checked for nil.
 			return nil, errUnsupportedKey
 		}
 		b, err := k.Bytes()

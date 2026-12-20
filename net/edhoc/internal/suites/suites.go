@@ -252,11 +252,13 @@ func (s *Suite) AEAD(key []byte) (cipher.AEAD, error) {
 
 // MaxPlaintextSize returns the longest plaintext the EDHOC AEAD algorithm
 // can encrypt. AES-CCM with a 13-byte nonce encodes the length in 2 bytes.
+// Other algorithms are capped so that the plaintext and the tag together fit
+// in an int32, on every platform.
 func (s *Suite) MaxPlaintextSize() int {
 	if s.NonceSize == 13 {
 		return 1<<16 - 1
 	}
-	return math.MaxInt32
+	return math.MaxInt32 - s.TagSize
 }
 
 // AppNonceSize returns the nonce length of the application AEAD algorithm.
