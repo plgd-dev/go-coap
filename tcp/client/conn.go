@@ -429,6 +429,7 @@ func (cc *Conn) writeProtectedRequest(req *pool.Message) error {
 		return err
 	}
 	if securityContext == nil {
+		cc.supersedeTCPOSCOREExchanges(oscore.ExchangeTrackerKey(req.Token()))
 		return cc.session.WriteMessage(req)
 	}
 	key := oscore.ExchangeTrackerKey(req.Token())
@@ -678,6 +679,27 @@ func (cc *Conn) requiresTCPOSCOREResponse(key string) bool {
 
 func (cc *Conn) clearTCPOSCOREResponseRequirementLocked(key string, exchange oscore.Exchange) {
 	cc.oscoreRequiredResponses.Remove(key, exchange)
+}
+
+// supersedeTCPOSCOREExchanges drops the OSCORE state that earlier protected
+// requests with the token of a plaintext request left, so that the plaintext
+// response is not rejected as one that must be protected, and a late
+// protected response to an earlier request is not accepted. An active
+// observation with the token keeps its state. Reusing the token of a request
+// that still awaits its response is a misuse (RFC 7252, Section 5.3.1).
+func (cc *Conn) supersedeTCPOSCOREExchanges(key string) {
+	cc.oscoreMu.Lock()
+	defer cc.oscoreMu.Unlock()
+	if _, observed := cc.oscoreObservations[key]; observed {
+		return
+	}
+	if current, ok := cc.oscoreExchanges[key]; ok {
+		if current.activeObservation() {
+			return
+		}
+		delete(cc.oscoreExchanges, key)
+	}
+	cc.oscoreRequiredResponses.RemoveToken(key)
 }
 
 func (cc *Conn) clearAllTCPOSCOREResponseRequirements(key string) {
