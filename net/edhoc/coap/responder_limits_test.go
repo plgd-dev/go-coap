@@ -39,8 +39,8 @@ func TestStoreAllInUse(t *testing.T) {
 	require.ErrorIs(t, err, errTooManyHandshakes)
 	// Refused before message_2 is computed.
 	require.Equal(t, 2, drawn)
-	require.Equal(t, codes.InternalServerError, code)
-	require.NotEmpty(t, payload)
+	require.Equal(t, codes.ServiceUnavailable, code)
+	require.Empty(t, payload, "back-off, not an EDHOC error message")
 	require.Len(t, f.responder.pending, 2)
 	// store checks again, for a handshake that was refused no earlier.
 	responder, err := edhoc.NewResponder(f.responder.cfg.Config)
@@ -205,12 +205,14 @@ type connWriter struct {
 	mux.ResponseWriter
 	conn mux.Conn
 	code codes.Code
+	opts []message.Option
 }
 
 func (w connWriter) Conn() mux.Conn { return w.conn }
 
-func (w *connWriter) SetResponse(code codes.Code, _ message.MediaType, _ io.ReadSeeker, _ ...message.Option) error {
+func (w *connWriter) SetResponse(code codes.Code, _ message.MediaType, _ io.ReadSeeker, opts ...message.Option) error {
 	w.code = code
+	w.opts = opts
 	return nil
 }
 
@@ -234,4 +236,23 @@ func TestHandlerRecordsPeerAddress(t *testing.T) {
 	f.responder.Handler(f.processor).ServeCOAP(w, request(codes.POST, message.AppCIDEDHOCCBORSeq, req3))
 	require.Equal(t, codes.Changed, w.code)
 	require.Equal(t, "198.51.100.7:61616", f.responder.sentMessage4[string(cR)].peer)
+}
+
+// TestHandlerBusy: a message_1 while all handshakes are processing message_3
+// gets 5.03 with a Max-Age, so the client can try again.
+func TestHandlerBusy(t *testing.T) {
+	f := newFixture(t, ResponderConfig{MaxHandshakes: 1})
+	req3 := f.start(0x01)
+	cR, err := cbor.NewDecoder(req3).ID()
+	require.NoError(t, err)
+	require.NotNil(t, f.responder.take(cR))
+	initiator, err := edhoc.NewInitiator(f.initiator, []byte{0x02})
+	require.NoError(t, err)
+	defer initiator.Close()
+	msg1, err := initiator.WriteMessage1()
+	require.NoError(t, err)
+	w := &connWriter{conn: addrConn{addr: &net.UDPAddr{IP: net.IPv4(198, 51, 100, 7), Port: 61616}}}
+	f.responder.Handler(f.processor).ServeCOAP(w, request(codes.POST, message.AppCIDEDHOCCBORSeq, append([]byte{cborTrue}, msg1...)))
+	require.Equal(t, codes.ServiceUnavailable, w.code)
+	require.Equal(t, []message.Option{{ID: message.MaxAge, Value: []byte{busyRetryAfter}}}, w.opts)
 }

@@ -1178,3 +1178,30 @@ func TestReadMessage1DoesNotAnswerAnErrorMessage(t *testing.T) {
 		}
 	}
 }
+
+// TestInitiatorSuite: Suite is the most preferred suite of the Initiator,
+// among the peer's suites when they are given.
+func TestInitiatorSuite(t *testing.T) {
+	key, cred := party(t, false, Suite0, 0x01)
+	cfg := &Config{
+		Method: MethodStaticStatic, Suites: []Suite{Suite0, Suite1, Suite4},
+		Credential: cred, Key: key, PeerCredential: lookup(cred),
+	}
+	for _, test := range []struct {
+		peer []Suite
+		want Suite
+	}{
+		{nil, Suite0},
+		{[]Suite{Suite4, Suite1}, Suite1},
+		{[]Suite{Suite4}, Suite4},
+	} {
+		i, err := NewInitiator(cfg, pairCI, test.peer...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := i.Suite(); got != test.want {
+			t.Errorf("peer suites %v: Suite() = %v, want %v", test.peer, got, test.want)
+		}
+		i.Close()
+	}
+}

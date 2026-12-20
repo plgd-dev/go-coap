@@ -94,6 +94,12 @@ func (i *Initiator) Close() {
 	}
 }
 
+// Suite returns the cipher suite the Initiator selected and offers in
+// message_1.
+func (i *Initiator) Suite() Suite {
+	return i.suitesI[len(i.suitesI)-1]
+}
+
 // PeerConnID returns C_R, the Responder's connection identifier, once
 // ReadMessage2 has decrypted it, also when ReadMessage2 then failed, or nil.
 // When ReadMessage2 failed, C_R may not be authentic.

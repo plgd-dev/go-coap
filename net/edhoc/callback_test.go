@@ -258,6 +258,7 @@ func TestMalformedSignatureKey(t *testing.T) {
 		{MethodSignSign, Suite2, cred256, &ecdsa.PrivateKey{}},
 		{MethodSignSign, Suite2, cred256, &ecdsa.PrivateKey{PublicKey: ecdsa.PublicKey{Curve: elliptic.P256()}}},
 		{MethodSignSign, Suite2, cred256, &ecdsa.PrivateKey{PublicKey: ecdsa.PublicKey{Curve: elliptic.P256()}, D: p256.D}}, //nolint:staticcheck // SA1019: a key without its point.
+		{MethodSignSign, Suite2, cred256, &ecdsa.PrivateKey{PublicKey: p256.PublicKey}},                                     // the credential's point without D
 		{MethodStaticStatic, Suite2, cred256, &ecdh.PrivateKey{}},
 	} {
 		cfg := &Config{

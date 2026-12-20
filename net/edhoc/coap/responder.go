@@ -36,6 +36,11 @@ const connIDAttempts = 8
 // transport's blockwise limit.
 const MaxMessageSize = 16 * 1024
 
+// busyRetryAfter is the Max-Age, in seconds, of the 5.03 (Service
+// Unavailable) response to a message_1 while MaxHandshakes handshakes are
+// processing message_3.
+const busyRetryAfter = 1
+
 // errTooManyHandshakes is a message_1 while MaxHandshakes handshakes are
 // processing their message_3, so none can be replaced.
 var errTooManyHandshakes = errors.New("edhoc: MaxHandshakes handshakes are processing message_3")
@@ -51,8 +56,9 @@ type ResponderConfig struct {
 
 	// MaxHandshakes bounds the handshakes that have sent message_2 and wait
 	// for message_3 or are processing it (RFC 9528, Section 9.7). At the
-	// limit, a new message_1 replaces the oldest of those that wait, or fails
-	// when all of them are processing message_3, so anyone who sends MaxHandshakes
+	// limit, a new message_1 replaces the oldest of those that wait, or gets
+	// 5.03 (Service Unavailable) with Max-Age when all of them are processing
+	// message_3, so anyone who sends MaxHandshakes
 	// message_1 within a HandshakeTimeout pushes out the handshakes of
 	// others, and each message_1 costs the Responder its Diffie-Hellman
 	// computations before any limit applies. A server exposed to untrusted
@@ -171,7 +177,9 @@ func NewResponder(cfg ResponderConfig) (*Responder, error) {
 // and is answered with message_2. Any other request carries C_R and message_3
 // and is answered with message_4 or an empty payload. A failed message is
 // answered with an EDHOC error message in a 4.00 (Bad Request), or 5.00
-// (Internal Server Error) response, and a request larger than
+// (Internal Server Error) response, a message_1 while all MaxHandshakes
+// handshakes are busy with 5.03 (Service Unavailable) with Max-Age and no
+// payload, and a request larger than
 // MaxMessageSize with 4.13 (Request Entity Too Large). Config.GetConfig and
 // Config.PeerCredential are called with a context that ends after
 // HandshakeTimeout. A received EDHOC error message ends the
@@ -188,10 +196,16 @@ func (r *Responder) Handler(processor *oscore.Processor) mux.Handler {
 		if err != nil && r.cfg.Errors != nil {
 			r.cfg.Errors(err)
 		}
+		var opts []message.Option
+		if code == codes.ServiceUnavailable {
+			// All handshakes are busy: the client may try again once one
+			// ended (RFC 7252, Section 5.9.3.4).
+			opts = append(opts, message.Option{ID: message.MaxAge, Value: []byte{busyRetryAfter}})
+		}
 		if len(payload) == 0 {
-			err = w.SetResponse(code, 0, nil)
+			err = w.SetResponse(code, 0, nil, opts...)
 		} else {
-			err = w.SetResponse(code, message.AppEDHOCCBORSeq, bytes.NewReader(payload))
+			err = w.SetResponse(code, message.AppEDHOCCBORSeq, bytes.NewReader(payload), opts...)
 		}
 		if err != nil && r.cfg.Errors != nil {
 			r.cfg.Errors(fmt.Errorf("edhoc: set the response: %w", err))
@@ -250,7 +264,9 @@ func (r *Responder) message1(ctx context.Context, processor *oscore.Processor, m
 	// Refuse before the Diffie-Hellman computations when no handshake can
 	// be stored; store checks again.
 	if r.full() {
-		return codes.InternalServerError, errorMessage(nil, ""), errTooManyHandshakes
+		// Transport back-off, not an EDHOC error: an error message would end
+		// the Initiator's session (RFC 9528, Appendix A.2.3).
+		return codes.ServiceUnavailable, nil, errTooManyHandshakes
 	}
 	handshake, err := edhoc.NewResponder(r.cfg.Config)
 	if err != nil {
@@ -279,6 +295,9 @@ func (r *Responder) message1(ctx context.Context, processor *oscore.Processor, m
 	}
 	if err = r.store(connID, handshake); err != nil {
 		handshake.Close()
+		if errors.Is(err, errTooManyHandshakes) {
+			return codes.ServiceUnavailable, nil, err
+		}
 		return codes.InternalServerError, errorMessage(nil, ""), err
 	}
 	return codes.Changed, msg2, nil

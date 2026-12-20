@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"slices"
 	"time"
 
 	"github.com/plgd-dev/go-coap/v3/message"
@@ -22,6 +21,20 @@ import (
 // implement it.
 type Client interface {
 	Post(ctx context.Context, path string, contentFormat message.MediaType, payload io.ReadSeeker, opts ...message.Option) (*pool.Message, error)
+}
+
+// messageReleaser is implemented by a Client whose responses come from a
+// message pool, such as the UDP and TCP client connections, which the caller
+// returns them to.
+type messageReleaser interface {
+	ReleaseMessage(m *pool.Message)
+}
+
+// releaseResponse returns resp to the pool of client, if it has one.
+func releaseResponse(client Client, resp *pool.Message) {
+	if r, ok := client.(messageReleaser); ok && resp != nil {
+		r.ReleaseMessage(resp)
+	}
 }
 
 // InitiatorConfig configures Initiate.
@@ -86,17 +99,6 @@ func Initiate(ctx context.Context, client Client, cfg InitiatorConfig) (*oscore.
 	return securityContext, err
 }
 
-// initiatorSuite returns the suite edhoc.NewInitiator selects from
-// cfg.Suites, given the suites the peer supports, if known.
-func initiatorSuite(cfg *edhoc.Config, peerSuites []edhoc.Suite) edhoc.Suite {
-	for _, s := range cfg.Suites {
-		if len(peerSuites) == 0 || slices.Contains(peerSuites, s) {
-			return s
-		}
-	}
-	return 0
-}
-
 // freeInitiatorConnID returns a C_I that is not the Recipient ID of a
 // context of cfg.Processor.
 func freeInitiatorConnID(cfg InitiatorConfig) ([]byte, error) {
@@ -131,7 +133,7 @@ func initiate(
 	}
 	defer initiator.Close()
 	// C_I becomes the Recipient ID of the OSCORE context.
-	if err = checkOSCOREIDLength(initiatorSuite(cfg.Config, peerSuites), connID, "C_I"); err != nil {
+	if err = checkOSCOREIDLength(initiator.Suite(), connID, "C_I"); err != nil {
 		return nil, nil, err
 	}
 
@@ -243,7 +245,10 @@ func sendErrorMessage(ctx context.Context, client Client, peerConnID []byte, err
 	}
 	ctx, cancel := context.WithTimeout(ctx, errorMessageTimeout)
 	defer cancel()
-	_, _ = client.Post(ctx, Path, message.AppCIDEDHOCCBORSeq, bytes.NewReader(append(cbor.AppendID(nil, peerConnID), msg...)))
+	resp, err := client.Post(ctx, Path, message.AppCIDEDHOCCBORSeq, bytes.NewReader(append(cbor.AppendID(nil, peerConnID), msg...)))
+	if err == nil {
+		releaseResponse(client, resp)
+	}
 }
 
 // post sends payload to Path and returns the response code and payload, and
@@ -254,6 +259,7 @@ func post(ctx context.Context, client Client, payload []byte) (codes.Code, []byt
 	if err != nil {
 		return 0, nil, false, err
 	}
+	defer releaseResponse(client, resp)
 	body, err := resp.ReadBody()
 	if err != nil {
 		return 0, nil, false, err
