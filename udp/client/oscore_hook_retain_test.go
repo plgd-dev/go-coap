@@ -3,6 +3,7 @@ package client
 import (
 	"context"
 	"errors"
+	"net"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -11,6 +12,7 @@ import (
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
+	coapNet "github.com/plgd-dev/go-coap/v3/net"
 	"github.com/plgd-dev/go-coap/v3/net/oscore"
 	"github.com/plgd-dev/go-coap/v3/udp/coder"
 	"github.com/stretchr/testify/require"
@@ -37,7 +39,9 @@ func TestOSCOREHookErrorResponseRetain(t *testing.T) {
 		// under the Message ID of the request after the cache dropped its
 		// response, before the copy arrives.
 		replacedResponse bool
-		wantCalls        int32
+		// groupCopy sends the copy of the request to a multicast address.
+		groupCopy bool
+		wantCalls int32
 		// wantWritten is the number of responses written, the last of them
 		// to the second request.
 		wantWritten int
@@ -48,6 +52,7 @@ func TestOSCOREHookErrorResponseRetain(t *testing.T) {
 		{name: "retain not kept by the cache", retain: true, typ: message.Confirmable, cache: discardingResponseCache{}, wantCalls: 1, wantWritten: 1},
 		{name: "retain with a response replaced in the cache", retain: true, typ: message.Confirmable, cache: newReplacingCache(), replacedResponse: true, wantCalls: 1, wantWritten: 1},
 		{name: "retain with a cache that fails to load once", retain: true, typ: message.Confirmable, cache: newLoadFailingOnceCache(), wantCalls: 1, wantWritten: 2},
+		{name: "retain with a copy sent to a group", retain: true, typ: message.Confirmable, groupCopy: true, wantCalls: 1, wantWritten: 1},
 		{name: "retain with a stale cached response", retain: true, typ: message.Confirmable, staleResponse: true, wantCalls: 1, wantWritten: 1},
 		{name: "retain with a cache that fails to store", retain: true, typ: message.Confirmable, cache: storeFailingCache{}, wantCalls: 1, wantWritten: 1},
 		{name: "retain not kept by the cache after a failed write", retain: true, typ: message.Confirmable, writeErr: errors.New("cannot write"), cache: discardingResponseCache{}, wantCalls: 1, wantWritten: 0},
@@ -94,22 +99,29 @@ func TestOSCOREHookErrorResponseRetain(t *testing.T) {
 			wire.SetMessage(request)
 			datagram, err := wire.MarshalWithEncoder(coder.DefaultCoder)
 			require.NoError(t, err)
-			process := func() {
+			process := func(dst net.IP) {
 				t.Helper()
 				req := cc.AcquireMessage(context.Background())
 				req.SetMessage(request)
+				if dst != nil {
+					req.SetControlMessage(&coapNet.ControlMessage{Dst: dst})
+				}
 				handled, _ := cc.processIncomingOSCORERequest(req, datagram)
 				cc.ReleaseMessage(req)
 				require.True(t, handled)
 			}
 
 			session.setWriteError(test.writeErr)
-			process()
+			process(nil)
 			session.setWriteError(nil)
 			if test.replacedResponse {
 				storeStaleResponse(t, cc, 0x2345)
 			}
-			process()
+			var copyDst net.IP
+			if test.groupCopy {
+				copyDst = net.IPv4(224, 0, 1, 187)
+			}
+			process(copyDst)
 			require.Equal(t, test.wantCalls, calls.Load())
 			require.Equal(t, test.wantWritten, session.writtenCount())
 			if test.wantWritten == 0 {

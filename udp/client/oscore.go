@@ -1212,8 +1212,12 @@ func (cc *Conn) responseCached(mid int32, resp *pool.Message) bool {
 // retransmitRejectedOSCOREResponse answers a copy of a rejected protected
 // request with the response cached for it, whose digest is response. It
 // sends nothing when the cache no longer holds that response, also when it
-// holds one that another exchange stored under the same Message ID.
+// holds one that another exchange stored under the same Message ID, and to a
+// copy that may have been sent to a group, as for the first response.
 func (cc *Conn) retransmitRejectedOSCOREResponse(req *pool.Message, response [sha256.Size]byte) error {
+	if cc.mayBeGroupRequest(req) {
+		return nil
+	}
 	resp := cc.AcquireMessage(req.Context())
 	defer cc.ReleaseMessage(resp)
 	ok, err := cc.getResponseFromCache(req.MessageID(), resp)
