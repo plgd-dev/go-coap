@@ -433,6 +433,11 @@ func (o *Option) UnmarshalValue(buf []byte) (int, error) {
 	return len(buf), nil
 }
 
+// Marshal marshals the option to buf with its delta from previousID, the ID
+// of the option before it, and returns the number of bytes it takes. With a
+// buf that is too short it returns that number and ErrTooSmall. An option
+// whose ID is lower than previousID cannot be encoded (RFC 7252 section 3.1)
+// and gets ErrOptionsNotSorted.
 func (o Option) Marshal(buf []byte, previousID OptionID) (int, error) {
 	/*
 	     0   1   2   3   4   5   6   7
@@ -459,6 +464,13 @@ func (o Option) Marshal(buf []byte, previousID OptionID) (int, error) {
 	   +-------------------------------+
 	*/
 	delta := int(o.ID) - int(previousID)
+	// The delta is the difference from the previous option ID (RFC 7252 section
+	// 3.1). A table that is not in ascending order would be written with a
+	// wrapped delta: the peer would read another option number, or read the
+	// value of the option as further options.
+	if delta < 0 {
+		return -1, ErrOptionsNotSorted
+	}
 
 	lenBuf, err := o.MarshalValue(nil)
 	switch {

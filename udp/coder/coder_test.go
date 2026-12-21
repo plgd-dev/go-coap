@@ -232,3 +232,23 @@ func TestDecodeIntoReusedMessage(t *testing.T) {
 	require.Empty(t, msg.Options)
 	require.Nil(t, msg.Payload)
 }
+
+// An options table that is not sorted cannot be encoded: both the size and
+// the encoding fail instead of writing a wrapped option delta.
+func TestEncodeRejectsUnsortedOptions(t *testing.T) {
+	msg := message.Message{
+		Code:      codes.GET,
+		Type:      message.Confirmable,
+		MessageID: 1,
+		Options: message.Options{
+			{ID: message.URIPath, Value: []byte("a")},
+			{ID: message.ETag, Value: []byte{1, 2}},
+		},
+	}
+	_, err := DefaultCoder.Size(msg)
+	require.ErrorIs(t, err, message.ErrOptionsNotSorted)
+	_, err = DefaultCoder.Encode(msg, make([]byte, 64))
+	require.ErrorIs(t, err, message.ErrOptionsNotSorted)
+	_, err = DefaultCoder.Encode(msg, nil)
+	require.ErrorIs(t, err, message.ErrOptionsNotSorted)
+}

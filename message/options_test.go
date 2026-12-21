@@ -818,6 +818,81 @@ func TestMarshalRejectsOverlongOptionValue(t *testing.T) {
 	require.ErrorIs(t, err, ErrInvalidValueLength)
 }
 
+func TestMarshalRejectsUnsortedOptions(t *testing.T) {
+	// Uri-Path(11) before ETag(4) gives the ETag option a negative delta, which
+	// was written as 9, so the peer read a Location-Query(20) option instead.
+	options := Options{
+		{ID: URIPath, Value: []byte("a")},
+		{ID: ETag, Value: []byte{1, 2}},
+	}
+	_, err := options.Marshal(nil)
+	require.ErrorIs(t, err, ErrOptionsNotSorted)
+	_, err = options.Marshal(make([]byte, 16))
+	require.ErrorIs(t, err, ErrOptionsNotSorted)
+
+	// Accept(17) before Uri-Path(11) gave the Uri-Path option delta 10, so its
+	// value was read as the value of a Block1(27) option.
+	options = Options{
+		{ID: Accept, Value: []byte{40}},
+		{ID: URIPath, Value: []byte("abc")},
+	}
+	_, err = options.Marshal(nil)
+	require.ErrorIs(t, err, ErrOptionsNotSorted)
+	_, err = options.Marshal(make([]byte, 16))
+	require.ErrorIs(t, err, ErrOptionsNotSorted)
+
+	_, err = Option{ID: ETag, Value: []byte{1}}.Marshal(make([]byte, 8), URIPath)
+	require.ErrorIs(t, err, ErrOptionsNotSorted)
+
+	// A repeated option has a delta of zero and is still marshaled.
+	options = Options{
+		{ID: URIPath, Value: []byte("a")},
+		{ID: URIPath, Value: []byte("b")},
+	}
+	n, err := options.Marshal(make([]byte, 16))
+	require.NoError(t, err)
+	require.Equal(t, 4, n)
+}
+
+func TestMarshalRejectsNegativeDeltaBoundaries(t *testing.T) {
+	// Deltas -1, -2 and -3 used to be written as the nibbles 15, 14 and 13:
+	// the reserved value 15 and the extended delta markers 14 and 13.
+	for _, back := range []OptionID{1, 2, 3} {
+		_, err := Option{ID: ETag, Value: []byte{1}}.Marshal(make([]byte, 8), ETag+back)
+		require.ErrorIs(t, err, ErrOptionsNotSorted, "previous ID %d", ETag+back)
+		_, err = Option{ID: ETag, Value: []byte{1}}.Marshal(nil, ETag+back)
+		require.ErrorIs(t, err, ErrOptionsNotSorted, "previous ID %d", ETag+back)
+	}
+}
+
+func TestMarshalRejectsUnsortedOptionsAfterShortBuffer(t *testing.T) {
+	// The buffer is too short for the first option, so the second one is
+	// only measured; its order is still checked.
+	options := Options{
+		{ID: URIPath, Value: []byte("abcdef")},
+		{ID: ETag, Value: []byte{1, 2}},
+	}
+	_, err := options.Marshal(make([]byte, 2))
+	require.ErrorIs(t, err, ErrOptionsNotSorted)
+}
+
+func TestMarshalSortedOptionsWithRepeatedIDsRoundTrip(t *testing.T) {
+	options := Options{
+		{ID: ETag, Value: []byte{1}},
+		{ID: URIPath, Value: []byte("a")},
+		{ID: URIPath, Value: []byte("b")},
+		{ID: URIQuery, Value: []byte("q")},
+	}
+	buf := make([]byte, 32)
+	n, err := options.Marshal(buf)
+	require.NoError(t, err)
+	got := make(Options, 0, len(options))
+	m, err := got.Unmarshal(buf[:n], CoapOptionDefs)
+	require.NoError(t, err)
+	require.Equal(t, n, m)
+	require.Equal(t, options, got)
+}
+
 func TestOptionHeaderExtendedLengthBounds(t *testing.T) {
 	for _, length := range []int{65804, 65805} {
 		t.Run(fmt.Sprintf("length-%d", length), func(t *testing.T) {
