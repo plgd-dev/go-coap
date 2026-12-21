@@ -816,3 +816,60 @@ func TestHasRecipientID(t *testing.T) {
 		t.Error("HasRecipientID is true for a removed context")
 	}
 }
+
+// RemoveContextInstance removes a context only while it is the one
+// configured for its Recipient ID and ID Context.
+func TestProcessorRemoveContextInstance(t *testing.T) {
+	processor, err := NewProcessor(ProcessorConfig{SessionContextLimit: 4, SessionContextLifetime: time.Minute})
+	if err != nil {
+		t.Fatal(err)
+	}
+	added, err := processor.AddSessionContext(sessionConfig(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = processor.RemoveContext(added.RecipientID(), nil); err != nil {
+		t.Fatal(err)
+	}
+	replacementConfig := sessionConfig(2)
+	replacementConfig.RecipientID = added.RecipientID()
+	replacementConfig.UnsafeVolatileSenderSequence = true
+	replacementConfig.AcceptReplayStateLoss = true
+	replacement, err := NewContext(replacementConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = processor.AddContext(replacement); err != nil {
+		t.Fatal(err)
+	}
+	if err = processor.RemoveContextInstance(added); !errors.Is(err, ErrNoSecurityContext) {
+		t.Fatalf("RemoveContextInstance of a replaced context error = %v, want ErrNoSecurityContext", err)
+	}
+	if !processor.HasRecipientID(replacement.RecipientID()) {
+		t.Fatal("RemoveContextInstance removed the context that replaced it")
+	}
+	if err = processor.RemoveContextInstance(replacement); err != nil {
+		t.Fatal(err)
+	}
+	if processor.HasRecipientID(replacement.RecipientID()) {
+		t.Fatal("RemoveContextInstance kept the configured context")
+	}
+	// A session context it removes is retired like one RemoveContext
+	// removes: its keys cannot be added again.
+	session, err := processor.AddSessionContext(sessionConfig(3))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = processor.RemoveContextInstance(session); err != nil {
+		t.Fatal(err)
+	}
+	if _, retired := processor.retiredSessions[session.senderContextFingerprint]; !retired {
+		t.Fatal("RemoveContextInstance did not retire the session context's sender key")
+	}
+	if _, err = processor.AddSessionContext(sessionConfig(3)); err == nil {
+		t.Fatal("AddSessionContext accepted the keys of a retired session context")
+	}
+	if err = processor.RemoveContextInstance(nil); !errors.Is(err, ErrNoSecurityContext) {
+		t.Fatalf("RemoveContextInstance(nil) error = %v, want ErrNoSecurityContext", err)
+	}
+}

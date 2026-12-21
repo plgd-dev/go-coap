@@ -3,6 +3,8 @@ package coap
 import (
 	"bytes"
 	"context"
+	"crypto/ecdh"
+	"errors"
 	"io"
 	"sync"
 	"testing"
@@ -355,6 +357,27 @@ func TestMessage4ErrorMessage(t *testing.T) {
 		require.ErrorIs(t, err, errUnknownConnID)
 		require.True(t, f.processor.HasRecipientID(cR))
 	})
+	t.Run("replaced", func(t *testing.T) {
+		// The application removed the session's context and added another
+		// one with the same Recipient ID: the error message ends the session
+		// but keeps the context that replaced it.
+		f := newFixture(t, ResponderConfig{Message4: true})
+		cR := f.finishWithMessage4(0x01)
+		require.NoError(t, f.processor.RemoveContext(cR, nil))
+		replacement, err := oscore.NewContext(oscore.ContextConfig{
+			UnsafeVolatileSenderSequence: true,
+			AcceptReplayStateLoss:        true,
+			MasterSecret:                 []byte("a context the application added"),
+			SenderID:                     []byte{0x77},
+			RecipientID:                  cR,
+		})
+		require.NoError(t, err)
+		require.NoError(t, f.processor.AddContext(replacement))
+		_, _, err = f.serveFrom(append(cbor.AppendID(nil, cR), errMsg...), testPeer)
+		var m4Err *Message4Error
+		require.ErrorAs(t, err, &m4Err)
+		require.True(t, f.processor.HasRecipientID(cR))
+	})
 	t.Run("evicted", func(t *testing.T) {
 		f := newFixture(t, ResponderConfig{Message4: true, MaxHandshakes: 2})
 		first := f.finishWithMessage4(0x01)
@@ -380,11 +403,11 @@ func TestMessage4ErrorMessage(t *testing.T) {
 // evicted like any other when it is the oldest record.
 func TestSentMessage4EvictsEmptyConnID(t *testing.T) {
 	f := newFixture(t, ResponderConfig{Message4: true, MaxHandshakes: 2})
-	f.responder.storeSentMessage4([]byte{}, testPeer)
+	f.responder.storeSentMessage4([]byte{}, testPeer, nil)
 	f.now = f.now.Add(time.Second)
-	f.responder.storeSentMessage4([]byte{0x01}, testPeer)
+	f.responder.storeSentMessage4([]byte{0x01}, testPeer, nil)
 	f.now = f.now.Add(time.Second)
-	f.responder.storeSentMessage4([]byte{0x02}, testPeer)
+	f.responder.storeSentMessage4([]byte{0x02}, testPeer, nil)
 	require.Len(t, f.responder.sentMessage4, 2)
 	require.NotContains(t, f.responder.sentMessage4, "")
 }
@@ -565,4 +588,48 @@ func TestInitiateNilClient(t *testing.T) {
 	f := newFixture(t, ResponderConfig{})
 	_, err := Initiate(t.Context(), nil, InitiatorConfig{Config: f.initiator, Processor: newInitiatorProcessor(t)})
 	require.Error(t, err)
+}
+
+// failingDH is a DHKey whose computation fails, such as one held by a
+// hardware module that is not available.
+type failingDH struct{ *ecdh.PrivateKey }
+
+var errDHUnavailable = errors.New("key unavailable")
+
+func (failingDH) ECDH(*ecdh.PublicKey) ([]byte, error) { return nil, errDHUnavailable }
+
+// TestInitiateSendsErrorMessageWhenMessage3Fails: when message_3 cannot be
+// written after message_2 was read, such as when the Initiator's key fails,
+// Initiate sends an error message with C_R, so that the Responder releases
+// the handshake at once instead of keeping it until HandshakeTimeout.
+func TestInitiateSendsErrorMessageWhenMessage3Fails(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		connID func() ([]byte, error) // the Responder's C_R; nil: random
+	}{
+		{name: "random C_R"},
+		{name: "empty C_R", connID: func() ([]byte, error) { return []byte{}, nil }},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			f := newFixture(t, ResponderConfig{ConnID: test.connID})
+			cfg := *f.initiator
+			cfg.Key = failingDH{PrivateKey: f.initiator.Key.(*ecdh.PrivateKey)}
+			var requests [][]byte
+			client := clientFunc(func(payload []byte) (codes.Code, []byte) {
+				requests = append(requests, payload)
+				return f.serve(payload)
+			})
+			_, err := Initiate(t.Context(), client, InitiatorConfig{Config: &cfg, Processor: newInitiatorProcessor(t)})
+			require.ErrorIs(t, err, errDHUnavailable)
+			require.Len(t, requests, 2)
+			cR, rest := splitConnID(t, requests[1])
+			if test.connID != nil {
+				require.Equal(t, cbor.AppendID(nil, []byte{}), cR)
+			}
+			code, err := cbor.NewDecoder(rest).Int()
+			require.NoError(t, err)
+			require.Equal(t, int64(edhoc.ErrCodeUnspecified), code)
+			require.Empty(t, f.responder.pending)
+		})
+	}
 }

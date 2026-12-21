@@ -185,15 +185,21 @@ func (cc *Conn) protectRequestMessage(req *pool.Message) (*pool.Message, func(bo
 		return nil, nil, err
 	}
 	if context == nil {
-		if err = cc.supersedeOSCOREExchanges(oscore.ExchangeTrackerKey(req.Token()), cc.hasOwnResponseHandler(req)); err != nil {
-			return nil, nil, err
+		restore, supersedeErr := cc.supersedeOSCOREExchanges(oscore.ExchangeTrackerKey(req.Token()), cc.hasOwnResponseHandler(req))
+		if supersedeErr != nil {
+			return nil, nil, supersedeErr
 		}
 		// Send a copy so that transport state, such as the outer blockwise
 		// flag, is never set on the caller's message.
 		wireRequest := cc.AcquireMessage(req.Context())
 		wireRequest.SetMessage(protected)
 		wireRequest.SetControlMessage(req.ControlMessage())
-		return wireRequest, func(bool) { cc.ReleaseMessage(wireRequest) }, nil
+		return wireRequest, func(sent bool) {
+			if !sent {
+				restore()
+			}
+			cc.ReleaseMessage(wireRequest)
+		}, nil
 	}
 	if err = cc.validateQBlockObserveContext(req, context); err != nil {
 		return nil, nil, err
@@ -220,27 +226,42 @@ func (cc *Conn) protectRequestMessage(req *pool.Message) (*pool.Message, func(bo
 // a request with it is outstanding (RFC 7252, Section 5.3.1): when a protected
 // request with the token is still being sent or awaits its response, or an
 // observation with it is active, ErrTokenInUse is returned and the state is
-// kept. The state is not restored if the plaintext request then fails to be
-// sent: it is dropped before the send, so that the plaintext response cannot
-// arrive first.
+// kept. The state is dropped before the send, so that the plaintext response
+// cannot arrive first; the returned function restores it once the plaintext
+// request is not sent after all, unless the token has new state by then, so
+// that a late protected response to the earlier request can still be verified.
 // ownHandler reports that the response handler of the token is the
 // plaintext request's own (see markOwnResponseHandler).
-func (cc *Conn) supersedeOSCOREExchanges(key string, ownHandler bool) error {
+func (cc *Conn) supersedeOSCOREExchanges(key string, ownHandler bool) (func(), error) {
 	cc.oscoreMu.Lock()
 	defer cc.oscoreMu.Unlock()
-	if current, ok := cc.oscoreExchanges[key]; ok {
+	current, hadExchange := cc.oscoreExchanges[key]
+	if hadExchange {
 		if cc.isOSCOREExchangeOutstanding(key, current, time.Now(), ownHandler) {
-			return oscore.ErrTokenInUse
+			return nil, oscore.ErrTokenInUse
 		}
 		delete(cc.oscoreExchanges, key)
 	} else if cc.oscoreRequiredResponses.HasToken(key) && cc.hasOSCOREClientResponseConsumer(key, ownHandler) {
 		// The requirement outlived its exchange, which expired, because a
 		// consumer of the response is still waiting (see
 		// expireOSCORERequiredResponses).
-		return oscore.ErrTokenInUse
+		return nil, oscore.ErrTokenInUse
 	}
+	requirements := cc.oscoreRequiredResponses[key]
 	cc.oscoreRequiredResponses.RemoveToken(key)
-	return nil
+	return func() {
+		cc.oscoreMu.Lock()
+		defer cc.oscoreMu.Unlock()
+		if _, ok := cc.oscoreExchanges[key]; ok || cc.oscoreRequiredResponses.HasToken(key) {
+			return
+		}
+		if hadExchange {
+			cc.oscoreExchanges[key] = current
+		}
+		if len(requirements) > 0 {
+			cc.oscoreRequiredResponses[key] = requirements
+		}
+	}, nil
 }
 
 // hasOSCOREClientResponseConsumer reports whether a response to a request

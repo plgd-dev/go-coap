@@ -466,6 +466,25 @@ func (p *Processor) RemoveContext(recipientID, idContext []byte) error {
 	return nil
 }
 
+// RemoveContextInstance removes context, such as one AddSessionContext
+// returned, only while it is the context configured for its Recipient ID and
+// ID Context: a context that has replaced it since is kept, and
+// ErrNoSecurityContext is returned. Otherwise it is RemoveContext.
+func (p *Processor) RemoveContextInstance(context *Context) error {
+	if context == nil {
+		return ErrNoSecurityContext
+	}
+	key := keyForContext(context)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.removeExpiredLocked(p.now())
+	if p.contexts[key] != context {
+		return ErrNoSecurityContext
+	}
+	p.removeLocked(key, context)
+	return nil
+}
+
 // HasRecipientID reports whether a context of the processor that is still
 // selected has recipientID as its Recipient ID, with any ID Context. A key
 // exchange that chooses the Recipient ID of a new context uses it to avoid

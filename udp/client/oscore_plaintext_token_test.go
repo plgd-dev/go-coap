@@ -637,3 +637,95 @@ func TestPlaintextRequestRejectedWhileMonitorDroppedError(t *testing.T) {
 	require.ErrorIs(t, <-done, context.Canceled)
 	require.NoError(t, protectPlaintextRequest(t, cc, token))
 }
+
+// TestPlaintextRequestNotSentRestoresExchange: a plaintext request that
+// reuses the token of a protected request answered with an unprotected 4.01,
+// and is then not sent, leaves the state of that request as it was: a late
+// authenticated response to it is still delivered, and an unprotected one is
+// still refused.
+func TestPlaintextRequestNotSentRestoresExchange(t *testing.T) {
+	var (
+		mu       sync.Mutex
+		reported []error
+	)
+	cc := newPlaintextTokenConnWithErrors(t, func(err error) {
+		mu.Lock()
+		defer mu.Unlock()
+		reported = append(reported, err)
+	})
+	token := message.Token{0x5d}
+	protected, finish := sendWireRequest(t, cc, token)
+	finish(true)
+	require.NoError(t, unprotectedResponse(cc, codes.Unauthorized, token))
+
+	req := cc.AcquireMessage(context.Background())
+	defer cc.ReleaseMessage(req)
+	req.SetCode(codes.POST)
+	req.SetToken(token)
+	require.NoError(t, req.SetPath("/.well-known/edhoc"))
+	wire, finishPlaintext, err := cc.protectRequestMessage(req)
+	require.NoError(t, err)
+	require.False(t, wire.HasOption(message.OSCORE))
+	require.False(t, cc.requiresOSCOREResponse(token))
+	finishPlaintext(false)
+	require.True(t, cc.requiresOSCOREResponse(token))
+	require.ErrorIs(t, unprotectedResponse(cc, codes.Changed, token), oscore.ErrOSCORERequired)
+
+	serverContext, err := oscore.NewContext(oscore.ContextConfig{
+		UnsafeVolatileSenderSequence: true,
+		AcceptReplayStateLoss:        true,
+		MasterSecret:                 []byte(plaintextTokenSecret),
+		SenderID:                     []byte("server"),
+		RecipientID:                  []byte("client"),
+	})
+	require.NoError(t, err)
+	_, serverExchange, err := serverContext.UnprotectRequest(protected)
+	require.NoError(t, err)
+	late, err := serverContext.ProtectResponse(message.Message{
+		Code: codes.Content, Token: token, Payload: []byte("late"),
+	}, serverExchange)
+	require.NoError(t, err)
+	delivered := make(chan struct{}, 1)
+	cc.tokenHandlerContainer.Store(string(token), func(*responsewriter.ResponseWriter[*Conn], *pool.Message) {
+		delivered <- struct{}{}
+	})
+	require.NoError(t, cc.Process(nil, marshalWithMID(t, message.NonConfirmable, late.Code, 0x5d5d, late.Token, late.Options, late.Payload)))
+	select {
+	case <-delivered:
+	case <-time.After(5 * time.Second):
+		mu.Lock()
+		defer mu.Unlock()
+		require.FailNow(t, "the late response was not delivered", "%v", reported)
+	}
+}
+
+// TestPlaintextRequestNotSentKeepsNewerState: the state of the earlier
+// request is not restored over state that a later request with the token
+// added in the meantime.
+func TestPlaintextRequestNotSentKeepsNewerState(t *testing.T) {
+	cc := newPlaintextTokenConn(t)
+	token := message.Token{0x5e}
+	sendRequest(t, cc, token)(true)
+	require.NoError(t, unprotectedResponse(cc, codes.Unauthorized, token))
+
+	req := cc.AcquireMessage(context.Background())
+	defer cc.ReleaseMessage(req)
+	req.SetCode(codes.POST)
+	req.SetToken(token)
+	require.NoError(t, req.SetPath("/.well-known/edhoc"))
+	_, finishPlaintext, err := cc.protectRequestMessage(req)
+	require.NoError(t, err)
+	_, finishNewer := sendWireRequest(t, cc, token)
+	finishNewer(true)
+	cc.oscoreMu.Lock()
+	newer := cc.oscoreExchanges[string(token)]
+	cc.oscoreMu.Unlock()
+	require.False(t, newer.answered)
+
+	finishPlaintext(false)
+	cc.oscoreMu.Lock()
+	current := cc.oscoreExchanges[string(token)]
+	cc.oscoreMu.Unlock()
+	require.Equal(t, newer.exchange, current.exchange)
+	require.False(t, current.answered)
+}

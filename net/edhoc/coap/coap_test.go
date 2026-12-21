@@ -259,6 +259,39 @@ func TestInitiate(t *testing.T) {
 	}
 }
 
+// TestInitiateRekey: a second handshake on a client whose processor
+// already holds a context from the first succeeds, as EDHOC requests are
+// sent in plaintext without picking a context, and once the caller removes
+// the old context requests use the new one.
+func TestInitiateRekey(t *testing.T) {
+	for _, tr := range transports {
+		t.Run(tr.name, func(t *testing.T) {
+			ctx := testContext(t)
+			initiatorPeer, responderPeer := newPeer(t, ecdh.P256(), 1), newPeer(t, ecdh.P256(), 2)
+			srv, router := newServer(t, edhoccoap.ResponderConfig{Config: config(responderPeer, initiatorPeer, edhoc.Suite2)})
+			clientProcessor := newProcessor(t, nil)
+			cc := tr.start(t, router, srv.processor)(clientProcessor)
+			cfg := edhoccoap.InitiatorConfig{
+				Debug:     edhoccoap.DebugLog(t, "initiator"),
+				Config:    config(initiatorPeer, responderPeer, edhoc.Suite2),
+				Processor: clientProcessor,
+			}
+			first, err := edhoccoap.Initiate(ctx, cc, cfg)
+			require.NoError(t, err)
+			require.Equal(t, fmt.Sprintf("protected=true kid=%x", first.SenderID()), getResource(ctx, t, cc))
+
+			second, err := edhoccoap.Initiate(ctx, cc, cfg)
+			require.NoError(t, err)
+			require.NotEqual(t, first.SenderID(), second.SenderID())
+			require.NoError(t, clientProcessor.RemoveContext(first.RecipientID(), nil))
+			require.Equal(t, fmt.Sprintf("protected=true kid=%x", second.SenderID()), getResource(ctx, t, cc))
+			serverContexts, _ := srv.sessions.get()
+			require.Len(t, serverContexts, 2)
+			require.Empty(t, srv.errs)
+		})
+	}
+}
+
 // TestInitiateRetriesSuite: the server rejects the Initiator's preferred
 // suite and the Initiator starts again with the one the server supports.
 func TestInitiateRetriesSuite(t *testing.T) {
@@ -330,104 +363,157 @@ func TestInitiateRejected(t *testing.T) {
 	}
 }
 
-// TestCombinedRequest sends message_3 combined with the first OSCORE request
-// (RFC 9668) over a connection without OSCORE, so the test builds the
-// combined request itself.
-func TestCombinedRequest(t *testing.T) {
-	initiatorPeer, responderPeer := newPeer(t, ecdh.P256(), 1), newPeer(t, ecdh.P256(), 2)
-	for _, test := range []struct {
-		name     string
-		message4 bool   // the Responder sends message_4, so it rejects combined requests
-		corrupt  bool   // flip a bit of message_3
-		want     string // empty: the request fails
-	}{
-		{name: "accepted", want: "protected=true"},
-		{name: "message_3 fails", corrupt: true},
-		{name: "responder sends message_4", message4: true},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			ctx := testContext(t)
-			srv, router := newServer(t, edhoccoap.ResponderConfig{
-				Config:   config(responderPeer, initiatorPeer, edhoc.Suite2),
-				Message4: test.message4,
-			})
-			listener, err := coapNet.NewListenUDP("udp", "127.0.0.1:0")
-			require.NoError(t, err)
-			s := udp.NewServer(options.WithMux(router), options.WithOSCORE(srv.processor), options.WithOSCOREErrorResponses())
-			done := make(chan error, 1)
-			go func() { done <- s.Serve(listener) }()
-			t.Cleanup(func() {
-				s.Stop()
-				require.NoError(t, <-done)
-			})
-			cc, err := udp.Dial(listener.LocalAddr().String())
-			require.NoError(t, err)
-			t.Cleanup(func() { require.NoError(t, cc.Close()) })
+// combinedClient is a client connection without OSCORE, on which the test
+// builds a combined request itself.
+type combinedClient interface {
+	testClient
+	AcquireMessage(ctx context.Context) *pool.Message
+	ReleaseMessage(m *pool.Message)
+	Do(req *pool.Message) (*pool.Message, error)
+}
 
-			initiator, err := edhoc.NewInitiator(config(initiatorPeer, responderPeer, edhoc.Suite2), []byte{0x37})
-			require.NoError(t, err)
-			defer initiator.Close()
-			msg1, err := initiator.WriteMessage1()
-			require.NoError(t, err)
-			resp, err := cc.Post(ctx, edhoccoap.Path, message.AppCIDEDHOCCBORSeq, bytes.NewReader(append([]byte{0xf5}, msg1...)))
-			require.NoError(t, err)
-			require.Equal(t, codes.Changed, resp.Code())
-			msg2, err := resp.ReadBody()
-			require.NoError(t, err)
-			_, err = initiator.ReadMessage2(ctx, msg2)
-			require.NoError(t, err)
-			msg3, err := initiator.WriteMessage3()
-			require.NoError(t, err)
-			session, err := initiator.Session()
-			require.NoError(t, err)
-			params, err := session.OSCORE()
-			require.NoError(t, err)
-			clientContext, err := oscore.NewContext(oscore.ContextConfig{
-				MasterSecret:                 params.MasterSecret,
-				MasterSalt:                   params.MasterSalt,
-				SenderID:                     params.SenderID,
-				RecipientID:                  params.RecipientID,
-				UnsafeVolatileSenderSequence: true,
-				AcceptReplayStateLoss:        true,
-			})
-			require.NoError(t, err)
-			if test.corrupt {
-				msg3[len(msg3)-1] ^= 1
-			}
-
-			protected, exchange, err := clientContext.ProtectRequest(message.Message{
-				Code:    codes.GET,
-				Token:   message.Token{0x21},
-				Options: message.Options{{ID: message.URIPath, Value: []byte("resource")}},
-			})
-			require.NoError(t, err)
-			req := cc.AcquireMessage(ctx)
-			defer cc.ReleaseMessage(req)
-			req.SetCode(protected.Code)
-			req.SetToken(protected.Token)
+// combinedTransports start a server with OSCORE error responses and dial it
+// without OSCORE. prepare sets what the transport needs on a request.
+var combinedTransports = []struct {
+	name  string
+	start func(t *testing.T, router *mux.Router, processor *oscore.Processor) (cc combinedClient, prepare func(*pool.Message))
+}{
+	{name: "udp", start: func(t *testing.T, router *mux.Router, processor *oscore.Processor) (combinedClient, func(*pool.Message)) {
+		listener, err := coapNet.NewListenUDP("udp", "127.0.0.1:0")
+		require.NoError(t, err)
+		s := udp.NewServer(options.WithMux(router), options.WithOSCORE(processor), options.WithOSCOREErrorResponses())
+		done := make(chan error, 1)
+		go func() { done <- s.Serve(listener) }()
+		t.Cleanup(func() {
+			s.Stop()
+			require.NoError(t, <-done)
+		})
+		cc, err := udp.Dial(listener.LocalAddr().String())
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, cc.Close()) })
+		return cc, func(req *pool.Message) {
 			req.SetType(message.Confirmable)
 			req.SetMessageID(cc.GetMessageID())
-			req.ResetOptionsTo(protected.Options.Add(message.Option{ID: message.EDHOC}))
-			req.SetBody(bytes.NewReader(append(append([]byte(nil), msg3...), protected.Payload...)))
-			resp, err = cc.Do(req)
-			require.NoError(t, err)
-			serverContexts, _ := srv.sessions.get()
-			if test.want == "" {
-				require.Equal(t, codes.BadRequest, resp.Code())
-				require.False(t, resp.HasOption(message.OSCORE))
-				require.Empty(t, serverContexts)
-				return
-			}
-			require.Len(t, serverContexts, 1)
-			body, err := resp.ReadBody()
-			require.NoError(t, err)
-			plaintext, err := clientContext.UnprotectResponse(message.Message{
-				Code: resp.Code(), Token: resp.Token(), Options: resp.Options(), Payload: body,
-			}, exchange)
-			require.NoError(t, err)
-			require.Equal(t, codes.Content, plaintext.Code)
-			require.Equal(t, fmt.Sprintf("%s kid=%x", test.want, clientContext.SenderID()), string(plaintext.Payload))
+		}
+	}},
+	{name: "tcp", start: func(t *testing.T, router *mux.Router, processor *oscore.Processor) (combinedClient, func(*pool.Message)) {
+		listener, err := coapNet.NewTCPListener("tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		s := tcp.NewServer(options.WithMux(router), options.WithOSCORE(processor), options.WithOSCOREErrorResponses())
+		done := make(chan error, 1)
+		go func() { done <- s.Serve(listener) }()
+		t.Cleanup(func() {
+			s.Stop()
+			require.NoError(t, <-done)
 		})
+		cc, err := tcp.Dial(listener.Addr().String())
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, cc.Close()) })
+		return cc, func(*pool.Message) {}
+	}},
+}
+
+// TestCombinedRequest sends message_3 combined with the first OSCORE request
+// (RFC 9668) over UDP and TCP connections without OSCORE, so the test builds
+// the combined request itself.
+func TestCombinedRequest(t *testing.T) {
+	initiatorPeer, responderPeer := newPeer(t, ecdh.P256(), 1), newPeer(t, ecdh.P256(), 2)
+	for _, tr := range combinedTransports {
+		for _, test := range []struct {
+			name     string
+			message4 bool // the Responder sends message_4, so it rejects combined requests
+			corrupt  bool // flip a bit of message_3
+			// flip a bit of the OSCORE ciphertext: the session completes,
+			// but the request fails (RFC 9668, Section 3.3.1)
+			corruptOSCORE bool
+			want          string // empty: the request fails
+		}{
+			{name: "accepted", want: "protected=true"},
+			{name: "message_3 fails", corrupt: true},
+			{name: "OSCORE fails", corruptOSCORE: true},
+			{name: "responder sends message_4", message4: true},
+		} {
+			t.Run(tr.name+" "+test.name, func(t *testing.T) {
+				ctx := testContext(t)
+				srv, router := newServer(t, edhoccoap.ResponderConfig{
+					Config:   config(responderPeer, initiatorPeer, edhoc.Suite2),
+					Message4: test.message4,
+				})
+				cc, prepare := tr.start(t, router, srv.processor)
+
+				initiator, err := edhoc.NewInitiator(config(initiatorPeer, responderPeer, edhoc.Suite2), []byte{0x37})
+				require.NoError(t, err)
+				defer initiator.Close()
+				msg1, err := initiator.WriteMessage1()
+				require.NoError(t, err)
+				resp, err := cc.Post(ctx, edhoccoap.Path, message.AppCIDEDHOCCBORSeq, bytes.NewReader(append([]byte{0xf5}, msg1...)))
+				require.NoError(t, err)
+				require.Equal(t, codes.Changed, resp.Code())
+				msg2, err := resp.ReadBody()
+				require.NoError(t, err)
+				_, err = initiator.ReadMessage2(ctx, msg2)
+				require.NoError(t, err)
+				msg3, err := initiator.WriteMessage3()
+				require.NoError(t, err)
+				session, err := initiator.Session()
+				require.NoError(t, err)
+				params, err := session.OSCORE()
+				require.NoError(t, err)
+				clientContext, err := oscore.NewContext(oscore.ContextConfig{
+					MasterSecret:                 params.MasterSecret,
+					MasterSalt:                   params.MasterSalt,
+					SenderID:                     params.SenderID,
+					RecipientID:                  params.RecipientID,
+					UnsafeVolatileSenderSequence: true,
+					AcceptReplayStateLoss:        true,
+				})
+				require.NoError(t, err)
+				if test.corrupt {
+					msg3[len(msg3)-1] ^= 1
+				}
+
+				protected, exchange, err := clientContext.ProtectRequest(message.Message{
+					Code:    codes.GET,
+					Token:   message.Token{0x21},
+					Options: message.Options{{ID: message.URIPath, Value: []byte("resource")}},
+				})
+				require.NoError(t, err)
+				if test.corruptOSCORE {
+					protected.Payload[len(protected.Payload)-1] ^= 1
+				}
+				req := cc.AcquireMessage(ctx)
+				defer cc.ReleaseMessage(req)
+				req.SetCode(protected.Code)
+				req.SetToken(protected.Token)
+				prepare(req)
+				req.ResetOptionsTo(protected.Options.Add(message.Option{ID: message.EDHOC}))
+				req.SetBody(bytes.NewReader(append(append([]byte(nil), msg3...), protected.Payload...)))
+				resp, err = cc.Do(req)
+				require.NoError(t, err)
+				serverContexts, _ := srv.sessions.get()
+				if test.want == "" {
+					require.Equal(t, codes.BadRequest, resp.Code())
+					require.False(t, resp.HasOption(message.OSCORE))
+					if test.corruptOSCORE {
+						// The context stays for the next request.
+						require.Len(t, serverContexts, 1)
+						require.True(t, srv.processor.HasRecipientID(clientContext.SenderID()))
+					} else {
+						require.Empty(t, serverContexts)
+					}
+					return
+				}
+				require.Len(t, serverContexts, 1)
+				body, err := resp.ReadBody()
+				require.NoError(t, err)
+				plaintext, err := clientContext.UnprotectResponse(message.Message{
+					Code: resp.Code(), Token: resp.Token(), Options: resp.Options(), Payload: body,
+				}, exchange)
+				require.NoError(t, err)
+				require.Equal(t, codes.Content, plaintext.Code)
+				require.Equal(t, fmt.Sprintf("%s kid=%x", test.want, clientContext.SenderID()), string(plaintext.Payload))
+			})
+		}
 	}
 }
 

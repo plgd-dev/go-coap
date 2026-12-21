@@ -88,13 +88,18 @@ func (d debugFunc) printf(format string, args ...any) {
 // Every context of the processor is also an outgoing one: once it holds
 // more than one, outgoing requests need an OutgoingContextSelector, which
 // can pick the returned context, or the caller removes a context the new one
-// replaces with RemoveContext. When Initiate rejects message_2, the answer
-// to message_3 or a C_R that cannot be an OSCORE ID, it sends an EDHOC error
-// message with C_R to Path (RFC 9528, Sections 5.3.3, 5.5.3 and Appendix
-// A.2.1), unless the server sent one, and waits at most 5 seconds for the
-// answer, which it ignores. It cannot when message_2 fails before C_R is
-// decrypted; the server then drops the handshake after its
-// HandshakeTimeout. A message_4 from a server that is not expected to send
+// replaces with RemoveContext.
+//
+// When Initiate rejects message_2, the answer to message_3 or a C_R that
+// cannot be an OSCORE ID, it sends an EDHOC error message with C_R to Path
+// (RFC 9528, Sections 5.3.3, 5.5.3 and Appendix A.2.1), unless the server
+// sent one, and waits at most 5 seconds for the answer, which it ignores.
+// It cannot when message_2 fails before C_R is decrypted; the server then
+// drops the handshake after its HandshakeTimeout. When message_2 fails
+// after, C_R is not authenticated: the error message may go to a handshake
+// other than the one that sent message_2.
+//
+// A message_4 from a server that is not expected to send
 // one (InitiatorConfig.Message4) is still checked. An error response to
 // message_3 with neither message_4 nor an error message also gets an error
 // message when message_4 is expected, as the Responder may have sent message_4
@@ -170,8 +175,18 @@ func initiate(
 		return nil, retry, err
 	}
 
+	// C_R becomes the Sender ID of the OSCORE context; checked before
+	// message_3 costs a signature or MAC.
+	if err = checkOSCOREIDLength(initiator.Suite(), initiator.PeerConnID(), "C_R"); err != nil {
+		sendErrorMessage(ctx, client, initiator.PeerConnID(), err, nil)
+		return nil, nil, err
+	}
 	msg3, err := initiator.WriteMessage3()
 	if err != nil {
+		// C_R is known from message_2: an error message ends the
+		// handshake on the Responder too, which then releases it at once
+		// (RFC 9528, Section 6).
+		sendErrorMessage(ctx, client, initiator.PeerConnID(), err, nil)
 		return nil, nil, err
 	}
 	session, err := initiator.Session()
@@ -179,12 +194,6 @@ func initiate(
 		return nil, nil, err
 	}
 	_, peerConnID := session.ConnIDs()
-	// C_R becomes the Sender ID of the OSCORE context.
-	if err = checkOSCOREIDLength(session.Suite(), peerConnID, "C_R"); err != nil {
-		session.Close()
-		sendErrorMessage(ctx, client, peerConnID, err, nil)
-		return nil, nil, err
-	}
 	code, msg4, edhocPayload, err := post(ctx, client, append(cbor.AppendID(nil, peerConnID), msg3...))
 	debug.printf("edhoc initiator: message_3 with C_R=%x answered %v with %d bytes, EDHOC=%v, error message=%v: %v",
 		peerConnID, code, len(msg4), edhocPayload, isErrorMessage(msg4), err)
