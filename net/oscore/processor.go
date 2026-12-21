@@ -28,6 +28,16 @@ var (
 	// protected request whose response a consumer, such as Do, still waits
 	// for keeps its token until the consumer is done, however long it waits.
 	ErrTokenInUse = errors.New("token of an outstanding OSCORE request")
+	// ErrCombinedRequestFailed marks the failure of the OSCORE processing of
+	// a request whose EDHOC option an IncomingRequestHook processed and
+	// removed, such as an RFC 9668 combined request whose EDHOC part
+	// completed a session. A hook that leaves the option in place fails the
+	// request with ErrUnprocessedEDHOCOption instead.
+	// The hook changed its state for the request, so UDP treats the failure
+	// as a hook error response with ErrorResponse.Retain: it repeats its
+	// response, if any, to the retransmissions instead of running the hook
+	// again, which would find no handshake.
+	ErrCombinedRequestFailed = errors.New("OSCORE processing failed after the EDHOC option was processed")
 )
 
 type replayRecoveryRequiredError struct {
@@ -678,7 +688,8 @@ func containsContext(contexts []*Context, selected *Context) bool {
 // IncomingRequestHook and a policy other than PlaintextOnly, they do not carry
 // the EDHOC option. Once an OSCORE
 // option is present, all parse, context, replay, and authentication failures
-// are returned without fallback.
+// are returned without fallback. A failure after an IncomingRequestHook
+// processed the EDHOC option also wraps ErrCombinedRequestFailed.
 // For protected requests, the returned context and Exchange must be retained
 // to protect any corresponding response.
 func (p *Processor) ProcessIncomingRequest(request message.Message) (message.Message, *Context, Exchange, error) {
@@ -705,19 +716,29 @@ func (p *Processor) ProcessIncomingRequest(request message.Message) (message.Mes
 	if p.plaintextPolicy == PlaintextOnly {
 		return message.Message{}, nil, Exchange{}, ErrOSCOREDisabled
 	}
+	combined := p.incomingHook != nil && request.Options.HasOption(message.EDHOC)
 	request, err := p.runIncomingHook(request)
 	if err != nil {
 		return message.Message{}, nil, Exchange{}, err
 	}
 	context, err := p.contextForRequest(request.Options)
 	if err != nil {
-		return message.Message{}, nil, Exchange{}, err
+		return message.Message{}, nil, Exchange{}, combinedRequestError(combined, err)
 	}
 	plaintext, exchange, err := context.UnprotectRequest(request)
 	if err != nil {
-		return message.Message{}, nil, Exchange{}, classifyLocalFault(err)
+		return message.Message{}, nil, Exchange{}, combinedRequestError(combined, classifyLocalFault(err))
 	}
 	return plaintext, context, exchange, nil
+}
+
+// combinedRequestError returns err, wrapping ErrCombinedRequestFailed when
+// the IncomingRequestHook processed the EDHOC option of the request.
+func combinedRequestError(combined bool, err error) error {
+	if !combined {
+		return err
+	}
+	return fmt.Errorf("%w: %w", ErrCombinedRequestFailed, err)
 }
 
 func classifyLocalFault(err error) error {

@@ -71,3 +71,28 @@ func TestErrorResponseFromHook(t *testing.T) {
 		require.Equal(t, []byte{1}, response.Payload)
 	}
 }
+
+// TestCombinedRequestFailed: a failure after an IncomingRequestHook processed
+// the EDHOC option of a request wraps ErrCombinedRequestFailed, and one of a
+// request without the EDHOC option does not.
+func TestCombinedRequestFailed(t *testing.T) {
+	processor, err := NewProcessor(ProcessorConfig{
+		IncomingRequestHook: func(_ *Processor, request message.Message) (message.Message, error) {
+			request.Options = request.Options.Remove(message.EDHOC)
+			return request, nil
+		},
+	})
+	require.NoError(t, err)
+	value, err := OptionValue{PartialIV: []byte{1}, SenderID: []byte{1}, SenderIDSet: true}.MarshalBinary()
+	require.NoError(t, err)
+	for _, edhocOption := range []bool{true, false} {
+		options := message.Options{{ID: message.OSCORE, Value: value}}
+		if edhocOption {
+			options = append(options, message.Option{ID: message.EDHOC})
+		}
+		_, _, _, err = processor.ProcessIncomingRequest(message.Message{Code: codes.POST, Options: options, Payload: []byte{0xaa}})
+		require.ErrorIs(t, err, ErrNoSecurityContext)
+		require.Equal(t, edhocOption, errors.Is(err, ErrCombinedRequestFailed))
+		require.Equal(t, codes.Unauthorized, ProcessingErrorCode(err))
+	}
+}
