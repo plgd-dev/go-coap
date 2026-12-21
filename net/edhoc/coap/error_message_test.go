@@ -779,3 +779,55 @@ func TestErrorMessageAfterMessage4Recorded(t *testing.T) {
 	f.responder.release(id)
 	require.Empty(t, f.responder.sentMessage4)
 }
+
+// TestInitiateSendsErrorMessageWhenContextNotAdded: when another context
+// takes C_I before the Initiator adds its own, an Initiator that received
+// message_4 sends an error message, which removes the Responder's context.
+// Without message_4 the Responder keeps it.
+func TestInitiateSendsErrorMessageWhenContextNotAdded(t *testing.T) {
+	cI := []byte{0x37}
+	for _, message4 := range []bool{false, true} {
+		t.Run(fmt.Sprintf("message4 %v", message4), func(t *testing.T) {
+			f := newFixture(t, ResponderConfig{Message4: message4})
+			processor := newInitiatorProcessor(t)
+			var requests [][]byte
+			client := clientFunc(func(payload []byte) (codes.Code, []byte) {
+				requests = append(requests, payload)
+				if len(requests) == 2 {
+					occupant, err := oscore.NewContext(oscore.ContextConfig{
+						MasterSecret:                 []byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16},
+						SenderID:                     []byte{0x01},
+						RecipientID:                  cI,
+						UnsafeVolatileSenderSequence: true,
+						AcceptReplayStateLoss:        true,
+					})
+					require.NoError(t, err)
+					require.NoError(t, processor.AddContext(occupant))
+				}
+				return f.serve(payload)
+			})
+			_, err := Initiate(t.Context(), client, InitiatorConfig{
+				Config:    f.initiator,
+				Processor: processor,
+				Message4:  message4,
+				ConnID:    func() ([]byte, error) { return bytes.Clone(cI), nil },
+			})
+			require.Error(t, err)
+			cR, _ := splitConnID(t, requests[1])
+			id, err := cbor.NewDecoder(cR).ID()
+			require.NoError(t, err)
+			if !message4 {
+				require.Len(t, requests, 2)
+				require.True(t, f.processor.HasRecipientID(id))
+				return
+			}
+			require.Len(t, requests, 3)
+			errCR, rest := splitConnID(t, requests[2])
+			require.Equal(t, cR, errCR)
+			code, err := cbor.NewDecoder(rest).Int()
+			require.NoError(t, err)
+			require.Equal(t, int64(edhoc.ErrCodeUnspecified), code)
+			require.False(t, f.processor.HasRecipientID(id))
+		})
+	}
+}

@@ -114,6 +114,13 @@ func (d debugFunc) printf(format string, args ...any) {
 // sends no message_4 then keeps the context it added, as the error message
 // finds no handshake.
 //
+// C_I is checked to be free in cfg.Processor before message_1 but not
+// reserved: if another context takes it as its Recipient ID before the
+// handshake completes, Initiate fails to add its context. If it received
+// message_4, it then sends an error message, so that the Responder removes its
+// context too; without message_4 the Responder keeps it until it expires
+// or is evicted.
+//
 // A request with message_3 that gets no response at all, with or without
 // message_4, also gets an error message, as whether message_3 arrived is
 // unknown. It is sent even when ctx is done, so Initiate may then return up
@@ -246,9 +253,25 @@ func initiate(
 			peerConnID, sent, err)
 		return nil, nil, err
 	}
+	securityContext, err := addInitiatorContext(ctx, client, cfg, session, peerConnID, len(msg4) > 0, debug)
+	return securityContext, nil, err
+}
+
+// addInitiatorContext adds the OSCORE context of the completed session with
+// C_R peerConnID to cfg.Processor. If that fails once message_4 was
+// received, the Responder, which has added its context, is sent an error
+// message, as when message_4 fails (RFC 9528, Section 5.5.3); without
+// message_4 it keeps its context, as the session is complete for it.
+func addInitiatorContext(
+	ctx context.Context, client Client, cfg InitiatorConfig, session *edhoc.Session, peerConnID []byte, message4 bool, debug debugFunc,
+) (*oscore.Context, error) {
 	securityContext, err := addSessionContext(ctx, cfg.Processor, session, cfg.Established)
 	debug.printf("edhoc initiator: context for C_R=%x added: %v", peerConnID, err)
-	return securityContext, nil, err
+	if err != nil && message4 {
+		sent := sendErrorMessage(context.WithoutCancel(ctx), client, peerConnID, err, nil)
+		debug.printf("edhoc initiator: context for C_R=%x not added, error message sent=%v", peerConnID, sent)
+	}
+	return securityContext, err
 }
 
 // exchangeMessage1 sends message_1 and reads message_2. When the server
