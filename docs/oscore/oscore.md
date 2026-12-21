@@ -243,8 +243,12 @@ disabled, and UDP sends it for a Non-confirmable request as a Non-confirmable
 response.
 With UDP Outer Blockwise, such a request carrying a Block option gets the same
 4.00 for its first block, without reassembly: every block of an OSCORE request
-carries the OSCORE option. A request sent to a multicast or broadcast address
-gets no response. Without a hook, the option is not in
+carries the OSCORE option. A request that may have been sent to a group gets
+no response: one sent to a multicast or broadcast address and, when the
+destination of a datagram is not known (as on Windows, which gives no control
+messages), any request to a listener bound to a group address or that has
+joined a multicast group. A broadcast to a wildcard listener that has joined
+no group cannot be told apart then, so it gets the 4.00. Without a hook, the option is not in
 `message.CoapOptionDefs`, so under `PlaintextAllowed` a plaintext request
 carrying it is rejected as an unrecognized critical option. An outer EDHOC
 option on a protected response is discarded. With a hook, `PlaintextDisabled`
