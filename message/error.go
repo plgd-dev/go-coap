@@ -19,6 +19,6 @@ var (
 	ErrOptionDuplicate             = errors.New("duplicated option")
 	ErrPayloadMarkerWithoutPayload = errors.New("payload marker followed by zero-length payload")
 	// ErrOptionsNotSorted is returned when options are marshaled in an order
-	// that is not ascending by option ID. See Option.Marshal.
+	// that is not ascending by option ID. See Options.Marshal.
 	ErrOptionsNotSorted = errors.New("options are not sorted")
 )

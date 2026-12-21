@@ -632,7 +632,11 @@ func (options Options) Remove(id OptionID) Options {
 
 // Marshal marshals options to buf.
 //
-// Returns the number of used buf bytes.
+// Returns the number of used buf bytes. With a buf that is too short it
+// returns the number of bytes needed and ErrTooSmall. The options must be
+// sorted by ID, as Add and Set keep them; otherwise Marshal returns
+// ErrOptionsNotSorted. A value longer than an option can carry gets
+// ErrInvalidValueLength.
 func (options Options) Marshal(buf []byte) (int, error) {
 	previousID := OptionID(0)
 	length := 0
