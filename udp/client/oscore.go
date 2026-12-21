@@ -18,6 +18,7 @@ import (
 	"github.com/plgd-dev/go-coap/v3/net/client"
 	"github.com/plgd-dev/go-coap/v3/net/observation"
 	"github.com/plgd-dev/go-coap/v3/net/oscore"
+	"github.com/plgd-dev/go-coap/v3/udp/coder"
 )
 
 type udpOSCOREExchange struct {
@@ -1154,8 +1155,9 @@ func (cc *Conn) sendOSCOREProcessingErrorResponse(req, resp *pool.Message, prote
 			cacheErr = fmt.Errorf("cache OSCORE processing-error response: %w", err)
 		} else {
 			// A cache may choose not to keep a response it stores (see
-			// WithResponseMessageCache).
-			cached = cc.responseCached(req.MessageID())
+			// WithResponseMessageCache), and the default cache keeps a
+			// response that another exchange left under the Message ID.
+			cached = cc.responseCached(req.MessageID(), resp)
 		}
 	}
 	if err := cc.session.WriteMessage(resp); err != nil {
@@ -1167,13 +1169,21 @@ func (cc *Conn) sendOSCOREProcessingErrorResponse(req, resp *pool.Message, prote
 	return cached, cacheErr
 }
 
-// responseCached reports whether the response cache holds a response to the
-// peer's message ID mid.
-func (cc *Conn) responseCached(mid int32) bool {
-	resp := cc.AcquireMessage(cc.Context())
-	defer cc.ReleaseMessage(resp)
-	ok, err := cc.getResponseFromCache(mid, resp)
-	return err == nil && ok
+// responseCached reports whether the response cache holds resp as the
+// response to the peer's message ID mid.
+func (cc *Conn) responseCached(mid int32, resp *pool.Message) bool {
+	want, err := resp.MarshalWithEncoder(coder.DefaultCoder)
+	if err != nil {
+		return false
+	}
+	held := cc.AcquireMessage(cc.Context())
+	defer cc.ReleaseMessage(held)
+	ok, err := cc.getResponseFromCache(mid, held)
+	if err != nil || !ok {
+		return false
+	}
+	got, err := held.MarshalWithEncoder(coder.DefaultCoder)
+	return err == nil && bytes.Equal(got, want)
 }
 
 // retransmitOSCOREResponse answers a retransmitted protected request with its

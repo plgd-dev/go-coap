@@ -24,12 +24,15 @@ import (
 // the hook again.
 func TestOSCOREHookErrorResponseRetain(t *testing.T) {
 	for _, test := range []struct {
-		name      string
-		retain    bool
-		typ       message.Type
-		writeErr  error
-		cache     MessageCache
-		wantCalls int32
+		name     string
+		retain   bool
+		typ      message.Type
+		writeErr error
+		cache    MessageCache
+		// staleResponse is a response that another exchange left in the
+		// cache under the Message ID of the request.
+		staleResponse bool
+		wantCalls     int32
 		// wantWritten is the number of responses written, the last of them
 		// to the second request.
 		wantWritten int
@@ -38,6 +41,7 @@ func TestOSCOREHookErrorResponseRetain(t *testing.T) {
 		{name: "retain after a failed write", retain: true, typ: message.Confirmable, writeErr: errors.New("cannot write"), wantCalls: 1, wantWritten: 1},
 		{name: "retain non-confirmable", retain: true, typ: message.NonConfirmable, wantCalls: 1, wantWritten: 1},
 		{name: "retain not kept by the cache", retain: true, typ: message.Confirmable, cache: discardingResponseCache{}, wantCalls: 1, wantWritten: 1},
+		{name: "retain with a stale cached response", retain: true, typ: message.Confirmable, staleResponse: true, wantCalls: 1, wantWritten: 1},
 		{name: "retain with a cache that fails to store", retain: true, typ: message.Confirmable, cache: storeFailingCache{}, wantCalls: 1, wantWritten: 1},
 		{name: "retain not kept by the cache after a failed write", retain: true, typ: message.Confirmable, writeErr: errors.New("cannot write"), cache: discardingResponseCache{}, wantCalls: 1, wantWritten: 0},
 		{name: "no retain", typ: message.Confirmable, wantCalls: 2, wantWritten: 2},
@@ -68,6 +72,9 @@ func TestOSCOREHookErrorResponseRetain(t *testing.T) {
 			}
 			cc := NewConnWithOpts(session, &cfg, opts...)
 			defer cc.Close()
+			if test.staleResponse {
+				storeStaleResponse(t, cc, 0x2345)
+			}
 
 			value, err := oscore.OptionValue{PartialIV: []byte{1}, SenderID: []byte{1}, SenderIDSet: true}.MarshalBinary()
 			require.NoError(t, err)
@@ -160,13 +167,7 @@ func TestOSCORECombinedRequestFailureRetained(t *testing.T) {
 			cc := NewConnWithOpts(session, &cfg, opts...)
 			defer cc.Close()
 			if test.staleResponse {
-				stale := cc.AcquireMessage(context.Background())
-				stale.SetCode(codes.Content)
-				stale.SetType(message.Acknowledgement)
-				stale.SetMessageID(0x2346)
-				stale.SetToken(message.Token{0x01})
-				require.NoError(t, cc.addResponseToCache(0x2346, stale))
-				cc.ReleaseMessage(stale)
+				storeStaleResponse(t, cc, 0x2346)
 			}
 
 			value, err := oscore.OptionValue{PartialIV: []byte{1}, SenderID: []byte{1}, SenderIDSet: true}.MarshalBinary()
@@ -206,3 +207,16 @@ func (storeFailingCache) Load(string, *pool.Message) (bool, error) { return fals
 func (storeFailingCache) Store(string, *pool.Message) error { return errors.New("cannot store") }
 
 func (storeFailingCache) CheckExpirations(time.Time) {}
+
+// storeStaleResponse stores in the response cache of cc a response that
+// another exchange left under the Message ID mid.
+func storeStaleResponse(t *testing.T, cc *Conn, mid int32) {
+	t.Helper()
+	stale := cc.AcquireMessage(context.Background())
+	defer cc.ReleaseMessage(stale)
+	stale.SetCode(codes.Content)
+	stale.SetType(message.Acknowledgement)
+	stale.SetMessageID(mid)
+	stale.SetToken(message.Token{0x01})
+	require.NoError(t, cc.addResponseToCache(mid, stale))
+}
