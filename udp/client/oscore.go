@@ -1179,9 +1179,10 @@ func (cc *Conn) sendOSCOREProcessingErrorResponse(req, resp *pool.Message, prote
 }
 
 // responseCached reports whether the response cache holds resp as the
-// response to the peer's message ID mid. If it does, it records the digest of
-// resp for the protected request mid being processed, so that its copies get
-// only that response.
+// response to the peer's message ID mid, after it stored resp. If it does, it
+// records the digest of resp for the protected request mid being processed,
+// so that its copies get only that response. When the cache cannot be read,
+// it reports resp as held, so that a copy loads and checks it later.
 func (cc *Conn) responseCached(mid int32, resp *pool.Message) bool {
 	want, err := resp.MarshalWithEncoder(coder.DefaultCoder)
 	if err != nil {
@@ -1190,12 +1191,14 @@ func (cc *Conn) responseCached(mid int32, resp *pool.Message) bool {
 	held := cc.AcquireMessage(cc.Context())
 	defer cc.ReleaseMessage(held)
 	ok, err := cc.getResponseFromCache(mid, held)
-	if err != nil || !ok {
-		return false
-	}
-	got, err := held.MarshalWithEncoder(coder.DefaultCoder)
-	if err != nil || !bytes.Equal(got, want) {
-		return false
+	if err == nil {
+		if !ok {
+			return false
+		}
+		got, errM := held.MarshalWithEncoder(coder.DefaultCoder)
+		if errM != nil || !bytes.Equal(got, want) {
+			return false
+		}
 	}
 	cc.oscoreMu.Lock()
 	if request, exists := cc.oscoreRequests[mid]; exists && request.inFlight {

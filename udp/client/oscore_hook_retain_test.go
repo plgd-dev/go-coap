@@ -47,6 +47,7 @@ func TestOSCOREHookErrorResponseRetain(t *testing.T) {
 		{name: "retain non-confirmable", retain: true, typ: message.NonConfirmable, wantCalls: 1, wantWritten: 1},
 		{name: "retain not kept by the cache", retain: true, typ: message.Confirmable, cache: discardingResponseCache{}, wantCalls: 1, wantWritten: 1},
 		{name: "retain with a response replaced in the cache", retain: true, typ: message.Confirmable, cache: newReplacingCache(), replacedResponse: true, wantCalls: 1, wantWritten: 1},
+		{name: "retain with a cache that fails to load once", retain: true, typ: message.Confirmable, cache: newLoadFailingOnceCache(), wantCalls: 1, wantWritten: 2},
 		{name: "retain with a stale cached response", retain: true, typ: message.Confirmable, staleResponse: true, wantCalls: 1, wantWritten: 1},
 		{name: "retain with a cache that fails to store", retain: true, typ: message.Confirmable, cache: storeFailingCache{}, wantCalls: 1, wantWritten: 1},
 		{name: "retain not kept by the cache after a failed write", retain: true, typ: message.Confirmable, writeErr: errors.New("cannot write"), cache: discardingResponseCache{}, wantCalls: 1, wantWritten: 0},
@@ -216,6 +217,24 @@ func (storeFailingCache) Load(string, *pool.Message) (bool, error) { return fals
 func (storeFailingCache) Store(string, *pool.Message) error { return errors.New("cannot store") }
 
 func (storeFailingCache) CheckExpirations(time.Time) {}
+
+// loadFailingOnceCache fails to read its first response back, as a cache
+// that cannot be reached for a moment does.
+type loadFailingOnceCache struct {
+	*replacingCache
+	failed atomic.Bool
+}
+
+func newLoadFailingOnceCache() *loadFailingOnceCache {
+	return &loadFailingOnceCache{replacingCache: newReplacingCache()}
+}
+
+func (c *loadFailingOnceCache) Load(key string, msg *pool.Message) (bool, error) {
+	if !c.failed.Swap(true) {
+		return false, errors.New("cannot load")
+	}
+	return c.replacingCache.Load(key, msg)
+}
 
 // storeStaleResponse stores in the response cache of cc a response that
 // another exchange left under the Message ID mid.
