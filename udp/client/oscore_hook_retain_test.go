@@ -17,9 +17,10 @@ import (
 // TestOSCOREHookErrorResponseRetain: the response an IncomingRequestHook
 // attaches with Retain is repeated to a retransmission of a Confirmable
 // request without running the hook again, also when its first write failed,
-// and a duplicate of a Non-confirmable request is ignored. A response
-// without Retain, or one the response cache does not keep, is not repeated,
-// so a retransmission runs the hook again.
+// and a duplicate of a Non-confirmable request is ignored. When the response
+// cache does not keep it, a retransmission gets none, and the hook does not
+// run again. A response without Retain is not kept, so a retransmission runs
+// the hook again.
 func TestOSCOREHookErrorResponseRetain(t *testing.T) {
 	for _, test := range []struct {
 		name      string
@@ -35,8 +36,8 @@ func TestOSCOREHookErrorResponseRetain(t *testing.T) {
 		{name: "retain", retain: true, typ: message.Confirmable, wantCalls: 1, wantWritten: 2},
 		{name: "retain after a failed write", retain: true, typ: message.Confirmable, writeErr: errors.New("cannot write"), wantCalls: 1, wantWritten: 1},
 		{name: "retain non-confirmable", retain: true, typ: message.NonConfirmable, wantCalls: 1, wantWritten: 1},
-		{name: "retain not kept by the cache", retain: true, typ: message.Confirmable, cache: discardingResponseCache{}, wantCalls: 2, wantWritten: 2},
-		{name: "retain not kept by the cache after a failed write", retain: true, typ: message.Confirmable, writeErr: errors.New("cannot write"), cache: discardingResponseCache{}, wantCalls: 2, wantWritten: 1},
+		{name: "retain not kept by the cache", retain: true, typ: message.Confirmable, cache: discardingResponseCache{}, wantCalls: 1, wantWritten: 1},
+		{name: "retain not kept by the cache after a failed write", retain: true, typ: message.Confirmable, writeErr: errors.New("cannot write"), cache: discardingResponseCache{}, wantCalls: 1, wantWritten: 0},
 		{name: "no retain", typ: message.Confirmable, wantCalls: 2, wantWritten: 2},
 		{name: "no retain after a failed write", typ: message.Confirmable, writeErr: errors.New("cannot write"), wantCalls: 2, wantWritten: 1},
 		{name: "no retain non-confirmable", typ: message.NonConfirmable, wantCalls: 2, wantWritten: 2},
@@ -92,6 +93,9 @@ func TestOSCOREHookErrorResponseRetain(t *testing.T) {
 			process()
 			require.Equal(t, test.wantCalls, calls.Load())
 			require.Equal(t, test.wantWritten, session.writtenCount())
+			if test.wantWritten == 0 {
+				return
+			}
 			response := session.lastWritten()
 			require.NotNil(t, response)
 			require.Equal(t, codes.BadRequest, response.Code())
@@ -107,20 +111,22 @@ func TestOSCOREHookErrorResponseRetain(t *testing.T) {
 
 // TestOSCORECombinedRequestFailureRetained: when the OSCORE processing of a
 // request fails after the IncomingRequestHook processed its EDHOC option, a
-// retransmission of a Confirmable request gets the same response, or none
-// as the first, and a duplicate of a Non-confirmable request is ignored,
-// without running the hook again. A request without the EDHOC option runs
-// it again.
+// retransmission of a Confirmable request gets the same response, or none as
+// the first or when the response cache does not keep it, and a duplicate of a
+// Non-confirmable request is ignored, without running the hook again. A
+// request without the EDHOC option runs it again.
 func TestOSCORECombinedRequestFailureRetained(t *testing.T) {
 	for _, test := range []struct {
 		name           string
 		typ            message.Type
 		edhocOption    bool
 		errorResponses bool
+		cache          MessageCache
 		wantCalls      int32
 		wantWritten    int
 	}{
 		{name: "confirmable", typ: message.Confirmable, edhocOption: true, errorResponses: true, wantCalls: 1, wantWritten: 2},
+		{name: "confirmable not kept by the cache", typ: message.Confirmable, edhocOption: true, errorResponses: true, cache: discardingResponseCache{}, wantCalls: 1, wantWritten: 1},
 		{name: "confirmable without a response", typ: message.Confirmable, edhocOption: true, wantCalls: 1, wantWritten: 0},
 		{name: "non-confirmable", typ: message.NonConfirmable, edhocOption: true, errorResponses: true, wantCalls: 1, wantWritten: 0},
 		{name: "without the EDHOC option", typ: message.Confirmable, errorResponses: true, wantCalls: 2, wantWritten: 2},
@@ -141,7 +147,11 @@ func TestOSCORECombinedRequestFailureRetained(t *testing.T) {
 			cfg.OSCORE = processor
 			cfg.OSCOREErrorResponses = test.errorResponses
 			cfg.Errors = func(error) {}
-			cc := NewConnWithOpts(session, &cfg)
+			var opts []Option
+			if test.cache != nil {
+				opts = append(opts, WithResponseMessageCache(test.cache))
+			}
+			cc := NewConnWithOpts(session, &cfg, opts...)
 			defer cc.Close()
 
 			value, err := oscore.OptionValue{PartialIV: []byte{1}, SenderID: []byte{1}, SenderIDSet: true}.MarshalBinary()

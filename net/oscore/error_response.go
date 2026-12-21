@@ -16,10 +16,10 @@ type ErrorResponse struct {
 	Payload       []byte
 	// Retain is set by a hook that changed its state for the request, such
 	// as by ending an EDHOC handshake, so that running it again for a
-	// retransmission would answer differently. UDP then keeps the response
-	// for the retransmissions of a Confirmable request and repeats it
-	// without running the hook again, as long as its bounded response cache
-	// could store it and still holds it, and ignores a duplicate of a
+	// retransmission would answer differently. UDP then does not run the
+	// hook again for a copy of the request: it repeats the response to a
+	// retransmission of a Confirmable request while its bounded response
+	// cache holds it, and sends none otherwise, and ignores a duplicate of a
 	// Non-confirmable request. Without Retain, a retransmission runs the hook
 	// again, and a rejection that changed nothing, such as of a request
 	// before any authentication, is not cached.

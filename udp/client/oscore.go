@@ -914,15 +914,14 @@ func (cc *Conn) processIncomingOSCORERequest(req *pool.Message, datagram []byte)
 // that failed with processingErr stays recorded, so that its retransmissions
 // and duplicates do not run OSCORE processing and the IncomingRequestHook
 // again. A cached response is repeated to a retransmission even when its
-// first write failed. When the failure is retained, as the hook changed its
-// state for the request, a duplicate of a Non-confirmable request, and any
-// copy of a request that got no response, is ignored (RFC 7252, Section 4.5).
+// first write failed. A failure that is retained, as the hook changed its
+// state for the request, always stays recorded: a retransmission gets the
+// cached response, or none if the cache does not hold it, and a duplicate of
+// a Non-confirmable request is ignored (RFC 7252, Section 4.5), since the
+// hook would answer differently.
 func rejectedRequestProcessed(typ message.Type, processingErr error, responded, cached bool, responseErr error) bool {
-	if cached {
+	if cached || retainedProcessingError(processingErr) {
 		return true
-	}
-	if retainedProcessingError(processingErr) {
-		return typ == message.NonConfirmable || !responded
 	}
 	_, isEchoChallenge := oscore.ReplayRecoveryEcho(processingErr)
 	return responded && responseErr == nil && isEchoChallenge && typ == message.Confirmable
