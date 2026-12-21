@@ -696,8 +696,8 @@ func (cc *Conn) clearTCPOSCOREResponseRequirementLocked(key string, exchange osc
 func (cc *Conn) supersedeTCPOSCOREExchanges(key string) error {
 	cc.oscoreMu.Lock()
 	defer cc.oscoreMu.Unlock()
+	now := cc.now()
 	if current, ok := cc.oscoreExchanges[key]; ok {
-		now := cc.now()
 		if current.expires.IsZero() || !now.After(current.expires) ||
 			cc.hasUnexpiredTCPOSCOREResponseRequirementLocked(key, current.exchange, now) ||
 			cc.hasUnexpiredTCPOSCOREResponseRequirementLocked(key, current.cancelExchange, now) {
@@ -707,7 +707,7 @@ func (cc *Conn) supersedeTCPOSCOREExchanges(key string) error {
 	// A requirement of another exchange, or one left without its exchange,
 	// such as one that a live Do consumer retains with no time limit until
 	// it is released, still awaits a protected response.
-	if cc.oscoreRequiredResponses.Has(key, cc.now()) {
+	if cc.oscoreRequiredResponses.Has(key, now) {
 		return oscore.ErrTokenInUse
 	}
 	delete(cc.oscoreExchanges, key)
