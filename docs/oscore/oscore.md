@@ -143,7 +143,11 @@ is removed when it expires, so `RemoveContext` then returns
 removed by the next `AddContext`, `AddSessionContext` or `RemoveContext` call,
 or by `RemoveExpiredSessionContexts`. The lifetime limits only the selection of
 the context: an Exchange that already uses it, such as an active observation,
-still verifies its responses with it after it expires.
+still verifies its responses with it after it expires. Every block of an Inner
+Blockwise transfer is a new request, though, so once its session context
+expires or is removed at the limit, the next block can no longer be protected
+or verified with it and the transfer is not finished; new keys must be
+established, such as by a new EDHOC exchange, and the transfer started again.
 
 `Processor.UnprotectResponse(response, context, exchange)` accepts only the
 same Context instance that created the supplied Exchange. An Exchange remains
@@ -403,9 +407,15 @@ outgoing request it accepts is sent unprotected, unless it carries the EDHOC
 option, which is sent only together with the OSCORE option (RFC 9668). The
 UDP and TCP clients send such a request with the token of an earlier
 protected request only once that request is over: answered, also with an
-unprotected error, or expired. While it is still outstanding, or while an
-observation with the token is active, the request fails with
-`oscore.ErrTokenInUse` (RFC 7252, Section 5.3.1).
+unprotected error that its consumer takes, or expired. While it is still
+outstanding, while a consumer of its response still waits, or while an
+observation with the token is active (an Observe registration refused with an
+unprotected 4.01 is deregistered with a protected request with its token
+first), the request fails with `oscore.ErrTokenInUse` (RFC 7252, Section
+5.3.1). The check does not cover a protected response that has been verified
+but not yet handed to its handler: a plaintext request that reuses the token
+of a request sent with `WriteMessage` in that moment may get that response.
+Use a token that no request in progress has, as RFC 7252 requires.
 
 Once an OSCORE option is present, malformed messages, unknown contexts,
 authentication failures, and replays are rejected; they are never retried as

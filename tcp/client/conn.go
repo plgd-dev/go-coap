@@ -419,18 +419,21 @@ func poolMessageToOSCOREMessage(msg *pool.Message) (message.Message, error) {
 	}, nil
 }
 
+// writeProtectedRequest protects req and writes it. An error before the write,
+// such as oscore.ErrTokenInUse, is a client.RequestNotSentError, so a
+// tokenless Do that gets it does not block later tokenless requests.
 func (cc *Conn) writeProtectedRequest(req *pool.Message) error {
 	original, err := poolMessageToOSCOREMessage(req)
 	if err != nil {
-		return fmt.Errorf("read request for OSCORE: %w", err)
+		return &client.RequestNotSentError{Err: fmt.Errorf("read request for OSCORE: %w", err)}
 	}
 	protected, securityContext, exchange, err := cc.oscoreProcessor.ProtectRequestWithContext(original)
 	if err != nil {
-		return err
+		return &client.RequestNotSentError{Err: err}
 	}
 	if securityContext == nil {
 		if err = cc.supersedeTCPOSCOREExchanges(oscore.ExchangeTrackerKey(req.Token())); err != nil {
-			return err
+			return &client.RequestNotSentError{Err: err}
 		}
 		return cc.session.WriteMessage(req)
 	}

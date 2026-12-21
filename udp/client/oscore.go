@@ -286,7 +286,10 @@ func (cc *Conn) isOSCOREExchangeOutstanding(key string, exchange udpOSCOREExchan
 		return true
 	}
 	if exchange.answered {
-		return false
+		// An accepted unprotected error answers the request only once its
+		// consumer takes it: one that drops it, such as a RequestMonitor or a
+		// Q-Block2 transfer that already has a body, still waits.
+		return cc.hasOSCOREClientResponseConsumer(key, ownHandler)
 	}
 	// An expired exchange is still in progress while a consumer of its
 	// response waits, as its requirement then outlives it (see

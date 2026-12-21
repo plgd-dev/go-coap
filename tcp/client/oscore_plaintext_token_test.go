@@ -12,6 +12,7 @@ import (
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
 	coapNet "github.com/plgd-dev/go-coap/v3/net"
+	"github.com/plgd-dev/go-coap/v3/net/client"
 	"github.com/plgd-dev/go-coap/v3/net/oscore"
 	"github.com/plgd-dev/go-coap/v3/net/responsewriter"
 	"github.com/plgd-dev/go-coap/v3/tcp/coder"
@@ -70,9 +71,10 @@ func newTCPRequest(t *testing.T, cc *Conn, code codes.Code, path string, token m
 	return req
 }
 
-func writeTCPRequest(t *testing.T, cc *Conn, code codes.Code, path string, token message.Token) {
+// writeTCPRequest protects a GET of /resource with token and writes it.
+func writeTCPRequest(t *testing.T, cc *Conn, token message.Token) {
 	t.Helper()
-	require.NoError(t, cc.writeMessage(newTCPRequest(t, cc, code, path, token)))
+	require.NoError(t, cc.writeMessage(newTCPRequest(t, cc, codes.GET, "/resource", token)))
 }
 
 func writeTCPPlaintextRequest(t *testing.T, cc *Conn, token message.Token) error {
@@ -103,7 +105,7 @@ func TestTCPPlaintextRequestSupersedesAnsweredExchange(t *testing.T) {
 		reported = append(reported, err)
 	})
 	token := message.Token{0x61}
-	writeTCPRequest(t, cc, codes.GET, "/resource", token)
+	writeTCPRequest(t, cc, token)
 	require.ErrorIs(t, tcpUnprotectedResponse(cc, codes.Changed, token), oscore.ErrOSCORERequired)
 	require.NoError(t, tcpUnprotectedResponse(cc, codes.Unauthorized, token))
 	require.NoError(t, writeTCPPlaintextRequest(t, cc, token))
@@ -138,7 +140,7 @@ func TestTCPPlaintextRequestSupersedesAnsweredExchange(t *testing.T) {
 func TestTCPPlaintextRequestRejectedWhileProtectedRequestOutstanding(t *testing.T) {
 	cc := newTCPPlaintextTokenConn(t)
 	token := message.Token{0x63}
-	writeTCPRequest(t, cc, codes.GET, "/resource", token)
+	writeTCPRequest(t, cc, token)
 	require.ErrorIs(t, writeTCPPlaintextRequest(t, cc, token), oscore.ErrTokenInUse)
 	require.ErrorIs(t, tcpUnprotectedResponse(cc, codes.Changed, token), oscore.ErrOSCORERequired)
 }
@@ -150,7 +152,7 @@ func TestTCPPlaintextRequestSupersedesExpiredExchange(t *testing.T) {
 	now := time.Now()
 	cc.oscoreNow = func() time.Time { return now }
 	token := message.Token{0x64}
-	writeTCPRequest(t, cc, codes.GET, "/resource", token)
+	writeTCPRequest(t, cc, token)
 	now = now.Add(time.Hour)
 	require.NoError(t, writeTCPPlaintextRequest(t, cc, token))
 	require.NoError(t, tcpUnprotectedResponse(cc, codes.Changed, token))
@@ -278,4 +280,35 @@ func readTCPFrame(t *testing.T, frames chan []byte) message.Message {
 		require.FailNow(t, "no frame was written")
 		return message.Message{}
 	}
+}
+
+// TestTCPPlaintextTokenlessDoRejectedKeepsTokenlessRequests: a plaintext
+// tokenless Do rejected with oscore.ErrTokenInUse while a protected tokenless
+// request is outstanding sent nothing, so it does not block later tokenless
+// requests; once the protected request is answered, one is sent.
+func TestTCPPlaintextTokenlessDoRejectedKeepsTokenlessRequests(t *testing.T) {
+	cc := newTCPPlaintextTokenConn(t)
+	writeTCPRequest(t, cc, nil)
+	doPlaintext := func(timeout time.Duration) error {
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		defer cancel()
+		req := cc.AcquireMessage(ctx)
+		defer cc.ReleaseMessage(req)
+		req.SetCode(codes.POST)
+		require.NoError(t, req.SetPath("/.well-known/edhoc"))
+		req.SetBody(bytes.NewReader([]byte{0xf5}))
+		resp, err := cc.Do(req)
+		if resp != nil {
+			cc.ReleaseMessage(resp)
+		}
+		return err
+	}
+	for range 2 {
+		err := doPlaintext(time.Second)
+		require.ErrorIs(t, err, oscore.ErrTokenInUse)
+		require.NotErrorIs(t, err, client.ErrTokenlessRequestsBlocked)
+	}
+	require.NoError(t, tcpUnprotectedResponse(cc, codes.Unauthorized, nil))
+	// Sent, it waits for its response.
+	require.ErrorIs(t, doPlaintext(50*time.Millisecond), context.DeadlineExceeded)
 }

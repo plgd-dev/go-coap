@@ -508,3 +508,66 @@ func TestPlaintextDoBlock1NotRejectedByOwnHandler(t *testing.T) {
 		require.NotErrorIs(t, err, oscore.ErrTokenInUse)
 	}
 }
+
+// TestPlaintextRequestRejectedWhileAnsweredConsumerWaits: an unprotected
+// 4.01 accepted for a protected request answers it only once its consumer
+// takes it. While the response handler of the token is still registered, as
+// when a RequestMonitor dropped the 4.01, the token stays in use.
+func TestPlaintextRequestRejectedWhileAnsweredConsumerWaits(t *testing.T) {
+	cc := newPlaintextTokenConn(t)
+	token := message.Token{0x5b}
+	key := string(token)
+	sendRequest(t, cc, token)(true)
+	cc.tokenHandlerContainer.Store(key, func(*responsewriter.ResponseWriter[*Conn], *pool.Message) {})
+	require.NoError(t, unprotectedResponse(cc, codes.Unauthorized, token))
+	require.ErrorIs(t, protectPlaintextRequest(t, cc, token), oscore.ErrTokenInUse)
+	require.True(t, cc.requiresOSCOREResponse(token))
+
+	cc.tokenHandlerContainer.Delete(key)
+	require.NoError(t, protectPlaintextRequest(t, cc, token))
+	require.False(t, cc.requiresOSCOREResponse(token))
+}
+
+// TestPlaintextRequestAfterRefusedObservation: an Observe registration made
+// with Observe and refused with an unprotected 4.01, which anyone on the path
+// could send, is deregistered with a protected request with its token. A
+// plaintext request may reuse the token only once that deregistration is
+// over.
+func TestPlaintextRequestAfterRefusedObservation(t *testing.T) {
+	session := newGatedSession()
+	t.Cleanup(func() { _ = session.Close() })
+	cc := newPlaintextTokenConnOnSession(t, session, func(*Config) {})
+	h := &exchangeHarness{cc: cc, session: session}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		obs, err := cc.Observe(ctx, "/resource", func(*pool.Message) {})
+		if err == nil {
+			_ = obs.Cancel(ctx)
+		}
+		done <- err
+	}()
+	registration := receiveWrite(t, h)
+	require.True(t, registration.HasOption(message.OSCORE))
+	token := registration.Token()
+	require.NoError(t, cc.Process(nil, marshalWithMID(t, message.Acknowledgement, codes.Unauthorized,
+		registration.MessageID(), token, nil, nil)))
+	select {
+	case err := <-done:
+		require.Error(t, err)
+	case <-ctx.Done():
+		require.FailNow(t, "Observe did not return after the 4.01")
+	}
+	deregistration := receiveWrite(t, h)
+	require.True(t, deregistration.HasOption(message.OSCORE))
+	require.Equal(t, token, deregistration.Token())
+	require.ErrorIs(t, protectPlaintextRequest(t, cc, token), oscore.ErrTokenInUse)
+
+	require.NoError(t, cc.Process(nil, marshalWithMID(t, message.Acknowledgement, codes.Unauthorized,
+		deregistration.MessageID(), token, nil, nil)))
+	require.Eventually(t, func() bool {
+		return protectPlaintextRequest(t, cc, token) == nil
+	}, 5*time.Second, 10*time.Millisecond)
+	require.False(t, cc.requiresOSCOREResponse(token))
+}
