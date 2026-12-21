@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/ecdh"
 	"errors"
+	"fmt"
 	"io"
 	"sync"
 	"testing"
@@ -632,4 +633,63 @@ func TestInitiateSendsErrorMessageWhenMessage3Fails(t *testing.T) {
 			require.Empty(t, f.responder.pending)
 		})
 	}
+}
+
+// TestInitiateSendsErrorMessageWhenMessage3Lost: when the request with
+// message_3 fails after the Responder has processed it, the Initiator sends
+// an error message even though its context is done. With message_4 it
+// removes the context the Responder added; without message_4 the session
+// is complete (RFC 9528, Section 5.1) and the context stays.
+func TestInitiateSendsErrorMessageWhenMessage3Lost(t *testing.T) {
+	for _, message4 := range []bool{false, true} {
+		t.Run(fmt.Sprintf("message4 %v", message4), func(t *testing.T) {
+			f := newFixture(t, ResponderConfig{Message4: message4})
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var requests [][]byte
+			errLost := errors.New("response to message_3 lost")
+			client := clientErrFunc(func(payload []byte) (codes.Code, []byte, error) {
+				requests = append(requests, payload)
+				code, resp := f.serve(payload)
+				if len(requests) == 2 {
+					cancel()
+					return 0, nil, errLost
+				}
+				return code, resp, nil
+			})
+			_, err := Initiate(ctx, client, InitiatorConfig{Config: f.initiator, Processor: newInitiatorProcessor(t), Message4: message4})
+			require.ErrorIs(t, err, errLost)
+			cR, _ := splitConnID(t, requests[1])
+			id, err := cbor.NewDecoder(cR).ID()
+			require.NoError(t, err)
+			require.Len(t, requests, 3)
+			errCR, rest := splitConnID(t, requests[2])
+			require.Equal(t, cR, errCR)
+			code, err := cbor.NewDecoder(rest).Int()
+			require.NoError(t, err)
+			require.Equal(t, int64(edhoc.ErrCodeUnspecified), code)
+			require.Equal(t, !message4, f.processor.HasRecipientID(id))
+		})
+	}
+}
+
+// clientErrFunc is a Client whose Post can fail.
+type clientErrFunc func(payload []byte) (codes.Code, []byte, error)
+
+func (c clientErrFunc) Post(ctx context.Context, _ string, _ message.MediaType, payload io.ReadSeeker, _ ...message.Option) (*pool.Message, error) {
+	body, err := io.ReadAll(payload)
+	if err != nil {
+		return nil, err
+	}
+	code, resp, err := c(body)
+	if err != nil {
+		return nil, err
+	}
+	m := pool.NewMessage(ctx)
+	m.SetCode(code)
+	if len(resp) > 0 {
+		m.SetContentFormat(message.AppEDHOCCBORSeq)
+		m.SetBody(bytes.NewReader(resp))
+	}
+	return m, nil
 }

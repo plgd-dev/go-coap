@@ -91,7 +91,12 @@ type ResponderConfig struct {
 	// C_R and can send from that address can send one. An Initiator whose
 	// address changes within HandshakeTimeout, after a NAT rebinding or with
 	// a DTLS Connection ID, cannot end the session this way; its context
-	// then stays until it expires or is evicted.
+	// then stays until it expires or is evicted. Ending the session removes
+	// only its own context: a context that was evicted at
+	// SessionContextLimit when this one was added is not restored. An error message is matched by C_R
+	// and address alone, so a ConnID that hands out a C_R again soon after
+	// its session ended lets a late error message for the earlier session
+	// end the later one.
 	//
 	// At most MaxHandshakes sessions wait for such an error message; a new
 	// one drops the session that sent message_4 the longest ago, whose

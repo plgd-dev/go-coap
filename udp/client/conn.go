@@ -586,13 +586,13 @@ type Conn struct {
 	oscoreMu                                      sync.Mutex
 	oscoreExchanges                               oscore.ExchangeTracker[udpOSCOREExchange]
 	oscoreRequiredResponses                       oscore.ResponseRequirements
-	// oscorePlaintextSupersedes holds, for each token, the generation of
-	// the latest plaintext request that dropped its OSCORE state and is
-	// not finished yet (see supersedeOSCOREExchanges). Every caller of
-	// protectOutgoingRequest must call its finish function, also when the
-	// request fails before it is written, or entries are left behind.
-	oscorePlaintextSupersedes map[string]uint64
-	oscoreSupersedeGeneration uint64
+	// oscorePlaintextSupersedes holds, for each token, the OSCORE state that
+	// plaintext requests that are not finished yet dropped (see
+	// supersedeOSCOREExchanges). Every caller of protectOutgoingRequest
+	// must call its finish function exactly once, also when the request
+	// fails before it is written, or entries are left behind or restored
+	// early.
+	oscorePlaintextSupersedes map[string]*udpOSCOREPlaintextSupersede
 	oscoreRequests            map[int32]udpOSCORERequest
 	oscoreResponses           map[int32]udpOSCOREResponse
 	oscoreObservations        map[string]udpOSCORERequestContext

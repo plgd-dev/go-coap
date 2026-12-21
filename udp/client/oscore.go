@@ -216,6 +216,18 @@ func (cc *Conn) protectRequestMessage(req *pool.Message) (*pool.Message, func(bo
 	return wireRequest, finish, nil
 }
 
+// udpOSCOREPlaintextSupersede is the OSCORE state of a token that plaintext
+// requests with the token dropped, kept until the last of them finishes.
+type udpOSCOREPlaintextSupersede struct {
+	exchange     udpOSCOREExchange
+	hadExchange  bool
+	requirements map[oscore.Exchange]time.Time
+	// unfinished counts the plaintext requests that have not finished.
+	unfinished int
+	// sent is set once one of them was sent.
+	sent bool
+}
+
 // supersedeOSCOREExchanges drops the OSCORE state that earlier protected
 // requests with token key left, such as one completed by an unprotected
 // error response, when a plaintext request reuses the token, so that the
@@ -226,11 +238,11 @@ func (cc *Conn) protectRequestMessage(req *pool.Message) (*pool.Message, func(bo
 // observation with it is active, ErrTokenInUse is returned and the state is
 // kept. The state is dropped before the send, so that the plaintext response
 // cannot arrive first. The returned function is called once the plaintext
-// request is sent or not: if it was not sent, it restores the state, so
-// that a late protected response to the earlier request can still be
-// verified, unless the token has new state by then or a newer plaintext
-// request with the token has dropped it too. When neither of two such
-// plaintext requests is sent, the state is not restored.
+// request is sent or not. When the last of the plaintext requests that
+// dropped the state finishes and none of them was sent, the state is
+// restored, so that a late protected response to the earlier request can
+// still be verified, unless a protected request with the token has
+// installed state since.
 // ownHandler reports that the response handler of the token is the
 // plaintext request's own (see markOwnResponseHandler).
 func (cc *Conn) supersedeOSCOREExchanges(key string, ownHandler bool) (func(sent bool), error) {
@@ -250,35 +262,53 @@ func (cc *Conn) supersedeOSCOREExchanges(key string, ownHandler bool) (func(sent
 	}
 	requirements := cc.oscoreRequiredResponses[key]
 	cc.oscoreRequiredResponses.RemoveToken(key)
-	cc.oscoreSupersedeGeneration++
-	generation := cc.oscoreSupersedeGeneration
 	if cc.oscorePlaintextSupersedes == nil {
-		cc.oscorePlaintextSupersedes = make(map[string]uint64)
+		cc.oscorePlaintextSupersedes = make(map[string]*udpOSCOREPlaintextSupersede)
 	}
-	cc.oscorePlaintextSupersedes[key] = generation
-	return func(sent bool) {
-		cc.oscoreMu.Lock()
-		defer cc.oscoreMu.Unlock()
-		if cc.oscorePlaintextSupersedes[key] != generation {
-			// A newer plaintext request with the token dropped the state
-			// after this one; its response must not be required to be
-			// protected.
-			return
-		}
-		delete(cc.oscorePlaintextSupersedes, key)
-		if sent {
-			return
-		}
-		if _, ok := cc.oscoreExchanges[key]; ok || cc.oscoreRequiredResponses.HasToken(key) {
-			return
-		}
-		if hadExchange {
-			cc.oscoreExchanges[key] = current
-		}
-		if len(requirements) > 0 {
-			cc.oscoreRequiredResponses[key] = requirements
-		}
-	}, nil
+	dropped := cc.oscorePlaintextSupersedes[key]
+	if dropped == nil {
+		dropped = &udpOSCOREPlaintextSupersede{}
+		cc.oscorePlaintextSupersedes[key] = dropped
+	}
+	if hadExchange || len(requirements) > 0 {
+		// State left since an earlier plaintext request dropped it, such
+		// as a requirement that outlived its exchange.
+		dropped.exchange, dropped.hadExchange, dropped.requirements = current, hadExchange, requirements
+	}
+	dropped.unfinished++
+	return func(sent bool) { cc.finishPlaintextSupersede(key, dropped, sent) }, nil
+}
+
+// finishPlaintextSupersede ends one of the plaintext requests that dropped
+// the OSCORE state of token key into dropped, and restores the state once
+// the last of them has finished and none was sent.
+func (cc *Conn) finishPlaintextSupersede(key string, dropped *udpOSCOREPlaintextSupersede, sent bool) {
+	cc.oscoreMu.Lock()
+	defer cc.oscoreMu.Unlock()
+	if cc.oscorePlaintextSupersedes[key] != dropped {
+		// A protected request with the token installed state since.
+		return
+	}
+	dropped.unfinished--
+	dropped.sent = dropped.sent || sent
+	if dropped.unfinished > 0 {
+		return
+	}
+	delete(cc.oscorePlaintextSupersedes, key)
+	if dropped.sent {
+		// A plaintext request with the token was sent: its response must
+		// not be required to be protected.
+		return
+	}
+	if _, ok := cc.oscoreExchanges[key]; ok || cc.oscoreRequiredResponses.HasToken(key) {
+		return
+	}
+	if dropped.hadExchange {
+		cc.oscoreExchanges[key] = dropped.exchange
+	}
+	if len(dropped.requirements) > 0 {
+		cc.oscoreRequiredResponses[key] = dropped.requirements
+	}
 }
 
 // hasOSCOREClientResponseConsumer reports whether a response to a request
@@ -542,6 +572,10 @@ func (cc *Conn) trackOSCOREExchange(
 	record.exchange = next
 	cc.oscoreExchanges[key] = next
 	cc.oscoreRequiredResponses.Add(key, exchange, time.Time{})
+	// The plaintext requests with the token that are not finished yet must
+	// not restore the state this request replaces, even once this
+	// request's own state is gone (see supersedeOSCOREExchanges).
+	delete(cc.oscorePlaintextSupersedes, key)
 	cc.oscoreMu.Unlock()
 	return func(sent bool) {
 		cc.finishOSCOREExchange(key, record, sent)

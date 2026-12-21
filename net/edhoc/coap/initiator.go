@@ -99,20 +99,28 @@ func (d debugFunc) printf(format string, args ...any) {
 // after, C_R is not authenticated: the error message may go to a handshake
 // other than the one that sent message_2.
 //
-// A message_4 from a server that is not expected to send
-// one (InitiatorConfig.Message4) is still checked. An error response to
+// A message_4 from a server that is not expected to send one
+// (InitiatorConfig.Message4) is still checked. An error response to
 // message_3 with neither message_4 nor an error message also gets an error
-// message when message_4 is expected, as the Responder may have sent message_4
-// and added its context. Without message_4 it does not: the session is
-// complete for the Initiator once it has sent message_3 (RFC 9528, Section
-// 5.1). Such a response, like the empty 5.00 of a Responder whose context
-// could not be added, means that the Responder has ended its side, or never
-// processed message_3, such as a proxy's 5.04, in which case its pending
-// handshake expires after its HandshakeTimeout. A 2.04 with
-// a body that is neither, with a Content-Format other than
+// message when message_4 is expected, as the Responder may have sent
+// message_4 and added its context. Without message_4 it does not: the
+// session is complete for the Initiator once it has sent message_3 (RFC
+// 9528, Section 5.1). Such a response, like the empty 5.00 of a Responder
+// whose context could not be added, means that the Responder has ended its
+// side, or never processed message_3, such as a proxy's 5.04, in which case
+// its pending handshake expires after its HandshakeTimeout. A 2.04 with a
+// body that is neither, with a Content-Format other than
 // application/edhoc+cbor-seq, gets an error message too; a Responder that
 // sends no message_4 then keeps the context it added, as the error message
 // finds no handshake.
+//
+// A request with message_3 that gets no response at all, with or without
+// message_4, also gets an error message, as whether message_3 arrived is
+// unknown. It is sent even when ctx is done, so Initiate may then return up
+// to 5 seconds later. Over UDP such a request fails only once its
+// retransmissions have run out, by which time the Responder may no longer
+// match the error message to its session (HandshakeTimeout) and keeps its
+// context.
 func Initiate(ctx context.Context, client Client, cfg InitiatorConfig) (*oscore.Context, error) {
 	if client == nil || cfg.Config == nil || cfg.Processor == nil {
 		return nil, errors.New("edhoc: client, InitiatorConfig.Config and Processor are required")
@@ -199,7 +207,17 @@ func initiate(
 		peerConnID, code, len(msg4), edhocPayload, isErrorMessage(msg4), err)
 	if err != nil {
 		session.Close()
-		return nil, nil, fmt.Errorf("edhoc: send message_3: %w", err)
+		err = fmt.Errorf("edhoc: send message_3: %w", err)
+		// Whether message_3 arrived is unknown. If it did not, an error
+		// message releases the Responder's handshake at once. If it did
+		// and the Responder sent message_4 that was lost, it ends that
+		// session too (RFC 9528, Section 5.5.3); without message_4 the
+		// session is complete and the error message finds no handshake.
+		// It is sent even once ctx is done, within the error message
+		// timeout.
+		sent := sendErrorMessage(context.WithoutCancel(ctx), client, peerConnID, err, nil)
+		debug.printf("edhoc initiator: message_3 with C_R=%x not answered, error message sent=%v", peerConnID, sent)
+		return nil, nil, err
 	}
 	// The body as received, so that an error message sent without
 	// Content-Format is not answered with one either.

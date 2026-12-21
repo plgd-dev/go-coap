@@ -731,24 +731,29 @@ func TestPlaintextRequestNotSentKeepsNewerState(t *testing.T) {
 	require.False(t, current.answered)
 }
 
-// A plaintext request that is not sent restores nothing once a newer
-// plaintext request with the same token has dropped the OSCORE state too:
-// the newer request's response must not be required to be protected. The
-// newer request, which dropped nothing, restores nothing either, whichever
-// finishes first.
-func TestPlaintextRequestNotSentKeepsNewerPlaintextRequest(t *testing.T) {
-	for _, order := range []struct {
-		newerFirst, newerSent bool
+// Two plaintext requests with the same token drop the OSCORE state of the
+// token together: it is restored once both have finished, in either order,
+// if neither was sent. If one was, its response must not be required to be
+// protected, so nothing is restored.
+func TestPlaintextRequestsWithSameTokenRestoreOnlyIfNoneSent(t *testing.T) {
+	for _, test := range []struct {
+		newerFirst, olderSent, newerSent bool
 	}{
-		{newerFirst: false, newerSent: true},
-		{newerFirst: true, newerSent: true},
-		{newerFirst: true, newerSent: false},
+		{newerFirst: false, olderSent: false, newerSent: true},
+		{newerFirst: true, olderSent: false, newerSent: true},
+		{newerFirst: false, olderSent: true, newerSent: false},
+		{newerFirst: true, olderSent: true, newerSent: false},
+		{newerFirst: false, olderSent: false, newerSent: false},
+		{newerFirst: true, olderSent: false, newerSent: false},
 	} {
-		t.Run(fmt.Sprintf("newer first %v sent %v", order.newerFirst, order.newerSent), func(t *testing.T) {
+		t.Run(fmt.Sprintf("newer first %v older sent %v newer sent %v", test.newerFirst, test.olderSent, test.newerSent), func(t *testing.T) {
 			cc := newPlaintextTokenConn(t)
 			token := message.Token{0x5f}
 			sendRequest(t, cc, token)(true)
 			require.NoError(t, unprotectedResponse(cc, codes.Unauthorized, token))
+			cc.oscoreMu.Lock()
+			original := cc.oscoreExchanges[string(token)]
+			cc.oscoreMu.Unlock()
 
 			plaintextRequest := func() func(bool) {
 				req := cc.AcquireMessage(context.Background())
@@ -762,19 +767,56 @@ func TestPlaintextRequestNotSentKeepsNewerPlaintextRequest(t *testing.T) {
 			}
 			finishOlder := plaintextRequest()
 			finishNewer := plaintextRequest()
-			if order.newerFirst {
-				finishNewer(order.newerSent)
-				finishOlder(false)
+			if test.newerFirst {
+				finishNewer(test.newerSent)
+				finishOlder(test.olderSent)
 			} else {
-				finishOlder(false)
-				finishNewer(order.newerSent)
+				finishOlder(test.olderSent)
+				finishNewer(test.newerSent)
 			}
 			cc.oscoreMu.Lock()
 			defer cc.oscoreMu.Unlock()
-			_, hasExchange := cc.oscoreExchanges[string(token)]
-			require.False(t, hasExchange)
-			require.False(t, cc.oscoreRequiredResponses.HasToken(string(token)))
+			current, hasExchange := cc.oscoreExchanges[string(token)]
+			restored := !test.olderSent && !test.newerSent
+			require.Equal(t, restored, hasExchange)
+			require.Equal(t, restored, cc.oscoreRequiredResponses.HasToken(string(token)))
+			if restored {
+				require.Equal(t, original.exchange, current.exchange)
+			}
 			require.Empty(t, cc.oscorePlaintextSupersedes)
 		})
 	}
+}
+
+// A plaintext request that is not sent restores nothing once a protected
+// request with the same token has installed its state since, even when that
+// request has completed and its state is gone.
+func TestPlaintextRequestNotSentAfterCompletedProtectedRequest(t *testing.T) {
+	cc := newPlaintextTokenConn(t)
+	token := message.Token{0x60}
+	sendRequest(t, cc, token)(true)
+	require.NoError(t, unprotectedResponse(cc, codes.Unauthorized, token))
+
+	req := cc.AcquireMessage(context.Background())
+	defer cc.ReleaseMessage(req)
+	req.SetCode(codes.POST)
+	req.SetToken(token)
+	require.NoError(t, req.SetPath("/.well-known/edhoc"))
+	_, finishPlaintext, err := cc.protectRequestMessage(req)
+	require.NoError(t, err)
+
+	sendRequest(t, cc, token)(true)
+	// The protected request completes and its state is dropped.
+	cc.oscoreMu.Lock()
+	delete(cc.oscoreExchanges, string(token))
+	cc.oscoreRequiredResponses.RemoveToken(string(token))
+	cc.oscoreMu.Unlock()
+
+	finishPlaintext(false)
+	cc.oscoreMu.Lock()
+	defer cc.oscoreMu.Unlock()
+	_, hasExchange := cc.oscoreExchanges[string(token)]
+	require.False(t, hasExchange, "the state the protected request replaced was restored")
+	require.False(t, cc.oscoreRequiredResponses.HasToken(string(token)))
+	require.Empty(t, cc.oscorePlaintextSupersedes)
 }
