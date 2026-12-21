@@ -86,17 +86,19 @@ type ResponderConfig struct {
 	// HandshakeTimeout, which the Initiator sends when message_4 fails (RFC
 	// 9528, Section 5.5.3), removes the context again and passes a
 	// *Message4Error to Errors, so that the application can drop what it
-	// recorded in Established. Only an error message from the address that
-	// sent message_3 does so, but as with a forged message_3, anyone who sees
-	// C_R and can send from that address can send one. An Initiator whose
-	// address changes within HandshakeTimeout, after a NAT rebinding or with
-	// a DTLS Connection ID, cannot end the session this way; its context
-	// then stays until it expires or is evicted. Ending the session removes
-	// only its own context: a context that was evicted at
-	// SessionContextLimit when this one was added is not restored. An error message is matched by C_R
-	// and address alone, so a ConnID that hands out a C_R again soon after
-	// its session ended lets a late error message for the earlier session
-	// end the later one.
+	// recorded in Established. So does one that arrives while message_3 is
+	// still being processed, such as after the Initiator's request timed out,
+	// once the session is complete. Only an error message from the address
+	// that sent message_3 does so, but as with a forged message_3, anyone who
+	// sees C_R and can send from that address can send one. An Initiator whose
+	// address changes within HandshakeTimeout, after a NAT rebinding or with a
+	// DTLS Connection ID, cannot end the session this way; its context then
+	// stays until it expires or is evicted. Ending the session removes only
+	// its own context: a context that was evicted at SessionContextLimit when
+	// this one was added is not restored. An error message is matched by C_R
+	// and address alone, so a ConnID that hands out a C_R again soon after its
+	// session ended lets a late error message for the earlier session end the
+	// later one.
 	//
 	// At most MaxHandshakes sessions wait for such an error message; a new
 	// one drops the session that sent message_4 the longest ago, whose
@@ -172,6 +174,13 @@ type pendingHandshake struct {
 	// inUse marks a handshake whose message_3 is being processed: its C_R
 	// stays taken until release.
 	inUse bool
+	// peer is the address that sent the message_3 being processed.
+	peer string
+	// peerErr is an error message from peer that arrived while message_3
+	// was being processed: with message_4, the session it completes ends
+	// at once (see storeSentMessage4). If message_3 fails, the handshake
+	// ends anyway and it is dropped.
+	peerErr *edhoc.PeerError
 }
 
 // NewResponder returns a Responder.
@@ -466,11 +475,12 @@ func (r *Responder) dropExpiredLocked(now time.Time) {
 	}
 }
 
-// take marks the pending handshake with C_R connID in use and returns it, or
-// nil if there is none, it has expired or it is in use. It also drops the
-// other expired ones. The caller calls release once the session's context is
-// added or the handshake has failed.
-func (r *Responder) take(connID []byte) *edhoc.Responder {
+// take marks the pending handshake with C_R connID in use by message_3 from
+// the peer at address peer, and returns it, or nil if there is none, it has
+// expired or it is in use. It also drops the other expired ones. The caller
+// calls release once the session's context is added or the handshake has
+// failed.
+func (r *Responder) take(connID []byte, peer string) *edhoc.Responder {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.dropExpiredLocked(r.now())
@@ -479,6 +489,7 @@ func (r *Responder) take(connID []byte) *edhoc.Responder {
 		return nil
 	}
 	p.inUse = true
+	p.peer = peer
 	return p.responder
 }
 
@@ -509,8 +520,13 @@ func (r *Responder) noHandshake(processor *oscore.Processor, connID, msg []byte,
 	if peerErr.Code == 0 {
 		return codes.BadRequest, nil, errors.New("edhoc: error message with ERR_CODE 0, which is not an error")
 	}
-	added, ok := r.takeSentMessage4(connID, peer)
-	if !ok {
+	added, outcome := r.takeErrorMessage(connID, peer, peerErr)
+	switch outcome {
+	case errorMessageNoted:
+		// message3 ends the session once it is complete; the error is
+		// reported there.
+		return codes.BadRequest, nil, nil
+	case errorMessageUnmatched:
 		return codes.BadRequest, nil, errUnknownConnID
 	}
 	// Only the context the session added is removed, not one that the
@@ -527,7 +543,7 @@ func (r *Responder) message3(ctx context.Context, processor *oscore.Processor, c
 	// An error message in place of message_3, or for message_4, ends the
 	// handshake and is not answered with one (RFC 9528, Section 6).
 	received := isErrorMessage(msg)
-	handshake := r.take(connID)
+	handshake := r.take(connID, peer)
 	if handshake == nil {
 		r.debugf("edhoc responder: no handshake for C_R=%x from %q, error message=%v", connID, peer, received)
 		return r.noHandshake(processor, connID, msg, peer)
@@ -536,7 +552,15 @@ func (r *Responder) message3(ctx context.Context, processor *oscore.Processor, c
 	code, msg4, added, err := r.complete(ctx, processor, handshake, msg, r.cfg.Message4)
 	r.debugf("edhoc responder: message_3 for C_R=%x from %q, error message=%v: %v", connID, peer, received, err)
 	if err == nil && r.cfg.Message4 {
-		r.storeSentMessage4(connID, peer, added)
+		if peerErr := r.storeSentMessage4(connID, peer, added); peerErr != nil {
+			// The Initiator gave up on message_3 while it was processed
+			// and sent an error message: message_4 is not read.
+			message4Err := &Message4Error{ConnID: bytes.Clone(connID), Peer: peerErr}
+			if removeErr := processor.RemoveContextInstance(added); removeErr != nil && !errors.Is(removeErr, oscore.ErrNoSecurityContext) {
+				return codes.InternalServerError, nil, errors.Join(message4Err, fmt.Errorf("edhoc: remove the session's context: %w", removeErr))
+			}
+			return codes.BadRequest, nil, message4Err
+		}
 	}
 	if err != nil {
 		if received {
@@ -580,11 +604,18 @@ func (e *Message4Error) Error() string {
 func (e *Message4Error) Unwrap() error { return e.Peer }
 
 // storeSentMessage4 records that the session with C_R connID, which added
-// context, sent message_4 to the peer at address peer. At MaxHandshakes
-// records the oldest is dropped.
-func (r *Responder) storeSentMessage4(connID []byte, peer string, context *oscore.Context) {
+// context, sends message_4 to the peer at address peer. At MaxHandshakes
+// records the oldest is dropped. If an error message for the session has
+// arrived while its message_3 was processed (takeErrorMessage), it
+// records nothing and returns that error message instead. Both are decided
+// under one lock, so that an error message is either noted on the
+// handshake or finds the record.
+func (r *Responder) storeSentMessage4(connID []byte, peer string, context *oscore.Context) *edhoc.PeerError {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if p, ok := r.pending[string(connID)]; ok && p.peerErr != nil {
+		return p.peerErr
+	}
 	now := r.now()
 	r.dropExpiredLocked(now)
 	if len(r.sentMessage4) >= r.cfg.MaxHandshakes {
@@ -600,22 +631,48 @@ func (r *Responder) storeSentMessage4(connID []byte, peer string, context *oscor
 		delete(r.sentMessage4, oldestID)
 	}
 	r.sentMessage4[string(connID)] = sentMessage4{expires: now.Add(r.cfg.HandshakeTimeout), peer: peer, context: context}
+	return nil
 }
 
-// takeSentMessage4 reports whether the session with C_R connID sent
-// message_4 to the peer at address peer within HandshakeTimeout, returns the
-// OSCORE context the session added, and forgets the session.
-func (r *Responder) takeSentMessage4(connID []byte, peer string) (*oscore.Context, bool) {
+// errorMessageOutcome is what an error message for C_R that has no
+// pending handshake to take ends.
+type errorMessageOutcome int
+
+const (
+	// errorMessageUnmatched: neither a session that sent message_4 nor a
+	// handshake processing message_3 from the same peer.
+	errorMessageUnmatched errorMessageOutcome = iota
+	// errorMessageEndsSession: the session sent message_4 to the peer; it
+	// is forgotten and its context is to be removed.
+	errorMessageEndsSession
+	// errorMessageNoted: the handshake is processing message_3 from the
+	// peer; the session ends once it is complete (see storeSentMessage4).
+	errorMessageNoted
+)
+
+// takeErrorMessage matches peerErr, an error message from the peer at
+// address peer for C_R connID, under one lock: to a session that sent
+// message_4 to the peer within HandshakeTimeout, which it forgets and whose
+// context it returns, or else, with message_4, to the handshake whose
+// message_3 from the peer is being processed, on which it notes peerErr.
+// Together with storeSentMessage4, which also decides under the lock, an
+// error message is never lost between the two.
+func (r *Responder) takeErrorMessage(connID []byte, peer string, peerErr *edhoc.PeerError) (*oscore.Context, errorMessageOutcome) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.dropExpiredLocked(r.now())
 	sent, ok := r.sentMessage4[string(connID)]
-	if !ok || sent.peer != peer {
-		r.debugf("edhoc responder: error message for message_4 with C_R=%x from %q ignored: recorded=%v peer=%q", connID, peer, ok, sent.peer)
-		return nil, false
+	if ok && sent.peer == peer {
+		delete(r.sentMessage4, string(connID))
+		return sent.context, errorMessageEndsSession
 	}
-	delete(r.sentMessage4, string(connID))
-	return sent.context, true
+	if p, found := r.pending[string(connID)]; r.cfg.Message4 && found && p.inUse && p.peer == peer {
+		r.debugf("edhoc responder: error message for C_R=%x from %q while its message_3 is processed", connID, peer)
+		p.peerErr = peerErr
+		return nil, errorMessageNoted
+	}
+	r.debugf("edhoc responder: error message for message_4 with C_R=%x from %q ignored: recorded=%v peer=%q", connID, peer, ok, sent.peer)
+	return nil, errorMessageUnmatched
 }
 
 // contextNotAddedError is a session whose OSCORE context could not be added.
@@ -702,7 +759,7 @@ func (r *Responder) IncomingRequestHook(processor *oscore.Processor, request mes
 	if r.cfg.Message4 {
 		// The session cannot complete without message_4, so it ends here
 		// (RFC 9668, Section 3.3.1).
-		if r.take(option.SenderID) != nil {
+		if r.take(option.SenderID, "") != nil {
 			r.release(option.SenderID)
 		}
 		return message.Message{}, errors.New("edhoc: combined request to a Responder that sends message_4")
@@ -712,7 +769,7 @@ func (r *Responder) IncomingRequestHook(processor *oscore.Processor, request mes
 	if err != nil || d.Done() {
 		return message.Message{}, errors.New("edhoc: malformed combined request payload")
 	}
-	handshake := r.take(option.SenderID)
+	handshake := r.take(option.SenderID, "")
 	if handshake == nil {
 		return message.Message{}, errUnknownConnID
 	}

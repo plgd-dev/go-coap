@@ -29,7 +29,7 @@ func TestStoreAllInUse(t *testing.T) {
 		req3 := f.start(id)
 		cR, err := cbor.NewDecoder(req3).ID()
 		require.NoError(t, err)
-		require.NotNil(t, f.responder.take(cR))
+		require.NotNil(t, f.responder.take(cR, testPeer))
 	}
 	initiator, err := edhoc.NewInitiator(f.initiator, []byte{0x03})
 	require.NoError(t, err)
@@ -245,7 +245,7 @@ func TestHandlerBusy(t *testing.T) {
 	req3 := f.start(0x01)
 	cR, err := cbor.NewDecoder(req3).ID()
 	require.NoError(t, err)
-	require.NotNil(t, f.responder.take(cR))
+	require.NotNil(t, f.responder.take(cR, testPeer))
 	initiator, err := edhoc.NewInitiator(f.initiator, []byte{0x02})
 	require.NoError(t, err)
 	defer initiator.Close()

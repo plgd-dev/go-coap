@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -404,11 +405,11 @@ func TestMessage4ErrorMessage(t *testing.T) {
 // evicted like any other when it is the oldest record.
 func TestSentMessage4EvictsEmptyConnID(t *testing.T) {
 	f := newFixture(t, ResponderConfig{Message4: true, MaxHandshakes: 2})
-	f.responder.storeSentMessage4([]byte{}, testPeer, nil)
+	require.Nil(t, f.responder.storeSentMessage4([]byte{}, testPeer, nil))
 	f.now = f.now.Add(time.Second)
-	f.responder.storeSentMessage4([]byte{0x01}, testPeer, nil)
+	require.Nil(t, f.responder.storeSentMessage4([]byte{0x01}, testPeer, nil))
 	f.now = f.now.Add(time.Second)
-	f.responder.storeSentMessage4([]byte{0x02}, testPeer, nil)
+	require.Nil(t, f.responder.storeSentMessage4([]byte{0x02}, testPeer, nil))
 	require.Len(t, f.responder.sentMessage4, 2)
 	require.NotContains(t, f.responder.sentMessage4, "")
 }
@@ -692,4 +693,89 @@ func (c clientErrFunc) Post(ctx context.Context, _ string, _ message.MediaType, 
 		m.SetBody(bytes.NewReader(resp))
 	}
 	return m, nil
+}
+
+// TestErrorMessageWhileMessage3Processed: with message_4, an error message
+// from the peer that sent message_3, while message_3 is still processed,
+// ends the session once it is complete: its context is removed and a
+// *Message4Error is returned. One from another address does not.
+func TestErrorMessageWhileMessage3Processed(t *testing.T) {
+	errMsg := edhoc.ErrorMessage(&edhoc.Error{Code: edhoc.ErrCodeUnspecified, Info: "message_3 not answered"})
+	for _, test := range []struct {
+		name  string
+		peer  string
+		ended bool
+	}{
+		{name: "same peer", peer: testPeer, ended: true},
+		{name: "other peer", peer: "192.0.2.2:5683"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			f := newFixture(t, ResponderConfig{Message4: true})
+			var blocking atomic.Bool
+			entered, proceed := make(chan struct{}), make(chan struct{})
+			peerCredential := f.responder.cfg.Config.PeerCredential
+			f.responder.cfg.Config.PeerCredential = func(ctx context.Context, p *edhoc.PeerInfo) (edhoc.Credential, error) {
+				if blocking.Load() {
+					close(entered)
+					<-proceed
+				}
+				return peerCredential(ctx, p)
+			}
+			req3 := f.start(0x01)
+			blocking.Store(true)
+			type result struct {
+				code codes.Code
+				err  error
+			}
+			done := make(chan result, 1)
+			go func() {
+				code, _, err := f.serveFrom(req3, testPeer)
+				done <- result{code, err}
+			}()
+			<-entered
+			cR, _ := splitConnID(t, req3)
+			code, resp, err := f.serveFrom(append(bytes.Clone(cR), errMsg...), test.peer)
+			require.Equal(t, codes.BadRequest, code)
+			require.Empty(t, resp)
+			close(proceed)
+			res := <-done
+			id, idErr := cbor.NewDecoder(cR).ID()
+			require.NoError(t, idErr)
+			if !test.ended {
+				require.ErrorIs(t, err, errUnknownConnID)
+				require.NoError(t, res.err)
+				require.Equal(t, codes.Changed, res.code)
+				require.True(t, f.processor.HasRecipientID(id))
+				return
+			}
+			require.NoError(t, err)
+			var message4Err *Message4Error
+			require.ErrorAs(t, res.err, &message4Err)
+			require.Equal(t, codes.BadRequest, res.code)
+			require.False(t, f.processor.HasRecipientID(id))
+			require.Empty(t, f.responder.sentMessage4)
+		})
+	}
+}
+
+// TestErrorMessageAfterMessage4Recorded: an error message that arrives once
+// the session has recorded message_4, while its handshake is not released
+// yet, finds the record and ends the session at once.
+func TestErrorMessageAfterMessage4Recorded(t *testing.T) {
+	errMsg := edhoc.ErrorMessage(&edhoc.Error{Code: edhoc.ErrCodeUnspecified, Info: "message_4 lost"})
+	f := newFixture(t, ResponderConfig{Message4: true})
+	req3 := f.start(0x01)
+	cR, _ := splitConnID(t, req3)
+	id, err := cbor.NewDecoder(cR).ID()
+	require.NoError(t, err)
+	require.NotNil(t, f.responder.take(id, testPeer))
+	require.Nil(t, f.responder.storeSentMessage4(id, testPeer, nil))
+
+	code, resp, err := f.serveFrom(append(bytes.Clone(cR), errMsg...), testPeer)
+	require.Equal(t, codes.BadRequest, code)
+	require.Empty(t, resp)
+	var message4Err *Message4Error
+	require.ErrorAs(t, err, &message4Err)
+	f.responder.release(id)
+	require.Empty(t, f.responder.sentMessage4)
 }

@@ -472,8 +472,8 @@ func TestResponderConnIDReservedInUse(t *testing.T) {
 	}})
 	ids = [][]byte{{0x0a}}
 	f.start(0x01)
-	require.NotNil(t, f.responder.take([]byte{0x0a}))
-	require.Nil(t, f.responder.take([]byte{0x0a}), "a handshake in use is not taken twice")
+	require.NotNil(t, f.responder.take([]byte{0x0a}, testPeer))
+	require.Nil(t, f.responder.take([]byte{0x0a}, testPeer), "a handshake in use is not taken twice")
 	f.now = f.now.Add(time.Hour)
 	ids = [][]byte{{0x0a}, {0x0b}}
 	req3 := f.start(0x01)
