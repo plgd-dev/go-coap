@@ -759,11 +759,11 @@ func (r *Responder) IncomingRequestHook(processor *oscore.Processor, request mes
 	}
 	value, err := request.Options.GetBytes(message.OSCORE)
 	if err != nil {
-		return message.Message{}, hookError(codes.BadRequest, fmt.Errorf("edhoc: combined request without an OSCORE option: %w", err))
+		return message.Message{}, hookError(fmt.Errorf("edhoc: combined request without an OSCORE option: %w", err))
 	}
 	option, err := oscore.UnmarshalOption(value)
 	if err != nil {
-		return message.Message{}, hookError(codes.BadRequest, err)
+		return message.Message{}, hookError(err)
 	}
 	if isErrorMessage(request.Payload) {
 		// An error message in place of message_3 ends the handshake and is
@@ -775,27 +775,28 @@ func (r *Responder) IncomingRequestHook(processor *oscore.Processor, request mes
 		return message.Message{}, errCombinedErrorMessage
 	}
 	if !option.SenderIDSet {
-		return message.Message{}, hookError(codes.BadRequest, errors.New("edhoc: combined request without a KID"))
+		return message.Message{}, hookError(errors.New("edhoc: combined request without a KID"))
 	}
 	if option.IDContextSet {
-		return message.Message{}, hookError(codes.BadRequest, errors.New("edhoc: combined request with a kid context"))
+		return message.Message{}, hookError(errors.New("edhoc: combined request with a kid context"))
 	}
 	if r.cfg.Message4 {
 		// The session cannot complete without message_4, so it ends here
 		// (RFC 9668, Section 3.3.1).
-		if r.take(option.SenderID, "") != nil {
-			r.release(option.SenderID)
+		if r.take(option.SenderID, "") == nil {
+			return message.Message{}, hookError(errMessage4Combined)
 		}
-		return message.Message{}, hookError(codes.BadRequest, errMessage4Combined)
+		r.release(option.SenderID)
+		return message.Message{}, endedHookError(codes.BadRequest, errMessage4Combined)
 	}
 	d := cbor.NewDecoder(request.Payload)
 	msg3, err := d.Raw()
 	if err != nil || d.Done() {
-		return message.Message{}, hookError(codes.BadRequest, errors.New("edhoc: malformed combined request payload"))
+		return message.Message{}, hookError(errors.New("edhoc: malformed combined request payload"))
 	}
 	handshake := r.take(option.SenderID, "")
 	if handshake == nil {
-		return message.Message{}, hookError(codes.BadRequest, errUnknownConnID)
+		return message.Message{}, hookError(errUnknownConnID)
 	}
 	defer r.release(option.SenderID)
 	ctx, cancel := context.WithTimeout(context.Background(), r.cfg.HandshakeTimeout)
@@ -803,7 +804,7 @@ func (r *Responder) IncomingRequestHook(processor *oscore.Processor, request mes
 	code, _, _, err := r.complete(ctx, processor, handshake, msg3, false)
 	r.debugf("edhoc responder: combined request with C_R=%x token=%x: %v %v", option.SenderID, request.Token, code, err)
 	if err != nil {
-		return message.Message{}, hookError(code, err)
+		return message.Message{}, endedHookError(code, err)
 	}
 	request.Options = request.Options.Remove(message.EDHOC)
 	request.Payload = d.Rest()
@@ -835,7 +836,23 @@ var errCombinedErrorMessage = errors.New("edhoc: combined request with an error 
 var errMessage4Combined = errors.New("edhoc: combined request to a Responder that sends message_4")
 
 // hookError returns err carrying the EDHOC error message response with
-// code, wrapping oscore.ErrInternalProcessing for a 5.00 code. The error
+// 4.00 (Bad Request) for a combined request that changed no state, such as
+// by naming no pending handshake: a retransmission gets the same answer from
+// the hook again, so the response is not kept for it
+// (oscore.ErrorResponse.Retain).
+func hookError(err error) error {
+	return hookErrorResponse(codes.BadRequest, err, false)
+}
+
+// endedHookError is hookError with code for a combined request that ended
+// its handshake: a retransmission would find none, so the response is kept
+// for it (oscore.ErrorResponse.Retain).
+func endedHookError(code codes.Code, err error) error {
+	return hookErrorResponse(code, err, true)
+}
+
+// hookErrorResponse returns err carrying the EDHOC error message response
+// with code, wrapping oscore.ErrInternalProcessing for a 5.00 code. The error
 // message has ERR_CODE 1 whatever err carries (RFC 9668, Section 3.3.1).
 // When message_3 was an error message, which is never answered with one
 // (RFC 9528, Section 6), err carries no response. When message_3 was
@@ -844,13 +861,13 @@ var errMessage4Combined = errors.New("edhoc: combined request to a Responder tha
 // follows, as for message_3 without message_4 in a request of its own: err
 // carries a response with code and no payload. Without one, a retransmission
 // of the request would find no handshake and get an error message.
-func hookError(code codes.Code, err error) error {
+func hookErrorResponse(code codes.Code, err error, retain bool) error {
 	if code == codes.InternalServerError {
 		err = fmt.Errorf("%w: %w", oscore.ErrInternalProcessing, err)
 	}
 	var notAdded *contextNotAddedError
 	if errors.As(err, &notAdded) {
-		return oscore.WithErrorResponse(err, oscore.ErrorResponse{Code: code})
+		return oscore.WithErrorResponse(err, oscore.ErrorResponse{Code: code, Retain: retain})
 	}
 	payload := combinedErrorMessage(err)
 	if payload == nil {
@@ -860,5 +877,6 @@ func hookError(code codes.Code, err error) error {
 		Code:          code,
 		ContentFormat: message.AppEDHOCCBORSeq,
 		Payload:       payload,
+		Retain:        retain,
 	})
 }

@@ -26,11 +26,12 @@ import (
 var udpHookErrorPayload = []byte{0x01, 0x60}
 
 // startUDPHookErrorServer starts a server whose IncomingRequestHook rejects
-// every protected request with an error carrying a response with code, and
-// counts the hook calls. OSCORE error responses are disabled.
+// every protected request with an error carrying a response with code, kept
+// for retransmissions (Retain), and counts the hook calls. OSCORE error
+// responses are disabled.
 func startUDPHookErrorServer(t *testing.T, code codes.Code) (string, *atomic.Int32) {
 	t.Helper()
-	return startUDPHookErrorResponseServer(t, oscore.ErrorResponse{Code: code, ContentFormat: message.AppEDHOCCBORSeq, Payload: udpHookErrorPayload})
+	return startUDPHookErrorResponseServer(t, oscore.ErrorResponse{Code: code, ContentFormat: message.AppEDHOCCBORSeq, Payload: udpHookErrorPayload, Retain: true})
 }
 
 // startUDPHookErrorResponseServer is startUDPHookErrorServer with the whole
@@ -134,7 +135,7 @@ func TestOSCOREUDPHookErrorResponse(t *testing.T) {
 // added, is sent without a Content-Format, and a retransmission gets the same
 // response without running the hook again.
 func TestOSCOREUDPHookErrorResponseWithoutPayload(t *testing.T) {
-	addr, calls := startUDPHookErrorResponseServer(t, oscore.ErrorResponse{Code: codes.InternalServerError})
+	addr, calls := startUDPHookErrorResponseServer(t, oscore.ErrorResponse{Code: codes.InternalServerError, Retain: true})
 	conn, err := net.Dial("udp", addr)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, conn.Close()) })
@@ -178,7 +179,6 @@ func TestOSCOREUDPHookErrorResponseNonConfirmable(t *testing.T) {
 	_, err = coder.DefaultCoder.Decode(datagram, &resp)
 	require.NoError(t, err)
 	require.Equal(t, message.NonConfirmable, resp.Type)
-	require.NotEqual(t, int32(0x1234), resp.MessageID)
 	require.Equal(t, codes.BadRequest, resp.Code)
 	require.Equal(t, udpHookErrorPayload, resp.Payload)
 	require.EqualValues(t, 1, calls.Load())

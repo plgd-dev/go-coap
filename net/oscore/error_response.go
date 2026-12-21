@@ -14,6 +14,16 @@ type ErrorResponse struct {
 	Code          codes.Code
 	ContentFormat message.MediaType
 	Payload       []byte
+	// Retain is set by a hook that changed its state for the request, such
+	// as by ending an EDHOC handshake, so that running it again for a
+	// retransmission would answer differently. UDP then keeps the response
+	// for the retransmissions of a Confirmable request and repeats it
+	// without running the hook again, as long as its bounded response cache
+	// could store it and still holds it, and ignores a duplicate of a
+	// Non-confirmable request. Without Retain, a retransmission runs the hook
+	// again, and a rejection that changed nothing, such as of a request
+	// before any authentication, is not cached.
+	Retain bool
 }
 
 // responseError is an IncomingRequestHook error that carries an
@@ -34,11 +44,12 @@ func (e *responseError) Unwrap() error { return e.err }
 // send response unprotected, with its Content-Format option only when it has
 // a payload, in place of the OSCORE processing-error response, also when
 // OSCORE error responses are disabled: over TCP, and over UDP in an ACK to a
-// Confirmable request, which is repeated for its retransmissions, or as a
-// Non-confirmable message to a Non-confirmable one; over UDP not to a request
-// that may have been sent to a group. A response whose Code is not a 4.xx or
-// 5.xx code is not sent, and err is handled as if returned alone. Only errors
-// returned by an IncomingRequestHook are answered this way.
+// Confirmable request, which is repeated for its retransmissions when
+// response.Retain is set, or as a Non-confirmable message to a
+// Non-confirmable one; over UDP not to a request that may have been sent to
+// a group. A response whose Code is not a 4.xx or 5.xx code is not sent, and
+// err is handled as if returned alone. Only errors returned by an
+// IncomingRequestHook are answered this way.
 func WithErrorResponse(err error, response ErrorResponse) error {
 	if err == nil {
 		err = errors.New("request rejected")

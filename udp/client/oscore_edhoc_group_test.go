@@ -380,7 +380,7 @@ func TestHookErrorResponseNotSentToGroup(t *testing.T) {
 			err := oscore.WithErrorResponse(errors.New("message_3 failed"), oscore.ErrorResponse{
 				Code: codes.BadRequest, ContentFormat: message.AppEDHOCCBORSeq, Payload: []byte{0x01},
 			})
-			sent, err := cc.respondToOSCOREProcessingError(req, err)
+			sent, _, err := cc.respondToOSCOREProcessingError(req, err)
 			require.NoError(t, err)
 			require.Equal(t, test.want, sent)
 			require.Equal(t, test.want, recording.writtenCount() == 1)
@@ -405,7 +405,7 @@ func TestHookErrorResponseContentFormat(t *testing.T) {
 		err := oscore.WithErrorResponse(errors.New("rejected"), oscore.ErrorResponse{
 			Code: codes.BadRequest, ContentFormat: message.AppEDHOCCBORSeq, Payload: payload,
 		})
-		sent, err := cc.respondToOSCOREProcessingError(req, err)
+		sent, _, err := cc.respondToOSCOREProcessingError(req, err)
 		require.NoError(t, err)
 		require.True(t, sent)
 		cc.ReleaseMessage(req)

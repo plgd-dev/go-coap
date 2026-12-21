@@ -197,6 +197,7 @@ func TestIncomingRequestHookInternalError(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, codes.InternalServerError, response.Code)
 	require.Empty(t, response.Payload)
+	require.True(t, response.Retain, "a retransmission would find no handshake")
 	require.Empty(t, f.responder.pending)
 }
 

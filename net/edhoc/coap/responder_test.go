@@ -354,6 +354,7 @@ func TestIncomingRequestHook(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, message.AppEDHOCCBORSeq, response.ContentFormat)
 	requireEDHOCError(t, response.Code, response.Payload)
+	require.False(t, response.Retain, "a KID no handshake has changes nothing")
 
 	got, err = f.responder.IncomingRequestHook(f.processor, combined(cR, append(msg3, 0xaa, 0xbb)))
 	require.NoError(t, err)
@@ -497,13 +498,13 @@ func TestHookErrorCode(t *testing.T) {
 		&edhoc.Error{Code: edhoc.ErrCodeUnknownCredential},
 		&edhoc.Error{Code: 100},
 	} {
-		response, ok := oscore.ErrorResponseFrom(hookError(codes.BadRequest, err))
+		response, ok := oscore.ErrorResponseFrom(hookError(err))
 		require.True(t, ok, "%v", err)
 		requireEDHOCError(t, response.Code, response.Payload)
 	}
 	peerErr, err := edhoc.ParseErrorMessage(edhoc.ErrorMessage(&edhoc.Error{Code: edhoc.ErrCodeUnspecified}))
 	require.NoError(t, err)
-	got := hookError(codes.BadRequest, peerErr)
+	got := hookError(peerErr)
 	require.ErrorIs(t, got, peerErr)
 	_, ok := oscore.ErrorResponseFrom(got)
 	require.False(t, ok)
@@ -550,4 +551,32 @@ func TestIncomingRequestHookErrorMessage(t *testing.T) {
 		_, ok := oscore.ErrorResponseFrom(err)
 		require.False(t, ok)
 	}
+}
+
+// TestIncomingRequestHookRetain: the response to a combined request is kept
+// for its retransmissions (oscore.ErrorResponse.Retain) only when the request
+// ended a handshake, as a retransmission would then find none.
+func TestIncomingRequestHookRetain(t *testing.T) {
+	f := newFixture(t, ResponderConfig{Message4: true})
+	cR, err := cbor.NewDecoder(f.start(0x01)).ID()
+	require.NoError(t, err)
+	hook := func(kid []byte) oscore.ErrorResponse {
+		t.Helper()
+		value, err := oscore.OptionValue{PartialIV: []byte{1}, SenderID: kid, SenderIDSet: true}.MarshalBinary()
+		require.NoError(t, err)
+		_, err = f.responder.IncomingRequestHook(f.processor, message.Message{
+			Code:    codes.POST,
+			Options: message.Options{{ID: message.OSCORE, Value: value}, {ID: message.EDHOC}},
+			Payload: []byte{0x41, 0x00, 0xaa},
+		})
+		require.ErrorIs(t, err, errMessage4Combined)
+		response, ok := oscore.ErrorResponseFrom(err)
+		require.True(t, ok)
+		return response
+	}
+	require.False(t, hook([]byte{0x7f}).Retain, "no handshake ends")
+	require.Len(t, f.responder.pending, 1)
+	require.True(t, hook(cR).Retain, "the handshake ends")
+	require.Empty(t, f.responder.pending)
+	require.False(t, hook(cR).Retain, "a retransmission finds no handshake")
 }

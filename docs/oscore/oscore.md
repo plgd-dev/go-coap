@@ -206,11 +206,18 @@ unprotected EDHOC error message (`application/edhoc+cbor-seq`) in a 4.00 or
 5.00 response. The hook returns it with `WithErrorResponse(err,
 ErrorResponse{...})`: TCP and UDP send that response in place of the OSCORE
 processing-error response, also when OSCORE error responses are disabled. UDP
-answers a Non-confirmable request with a Non-confirmable response, and repeats
-the ACK to a Confirmable one for its retransmissions without running the hook
-again. Only a 4.xx or 5.xx code is sent. A go-coap client accepts only 4.00,
-4.01 and 4.02 unprotected in answer to an OSCORE request (RFC 8613), so it
-drops an unprotected 5.00.
+answers a Non-confirmable request with a Non-confirmable response, and a
+Confirmable one with an ACK. When the hook changed its state for the request,
+such as by ending an EDHOC handshake, it sets `ErrorResponse.Retain`: UDP then
+keeps the ACK in its bounded response cache and repeats it for the
+retransmissions without running the hook again, also when its first write
+failed, and ignores a duplicate of a Non-confirmable request. A retransmission
+whose response the cache could not store runs the hook again, and one whose
+response the cache has evicted gets none. Without `Retain`, such as for a
+request that names no pending handshake, a retransmission runs the hook again,
+and the rejection is not cached. Only a 4.xx or 5.xx code is sent. A go-coap
+client accepts only 4.00, 4.01 and 4.02 unprotected in answer to an OSCORE
+request (RFC 8613), so it drops an unprotected 5.00.
 
 The hook runs before a server's `RequestMonitor` sees the request. For a
 combined request, the EDHOC session and its OSCORE context therefore exist
@@ -243,16 +250,20 @@ disabled, and UDP sends it for a Non-confirmable request as a Non-confirmable
 response.
 With UDP Outer Blockwise, such a request carrying a Block option gets the same
 4.00 for its first block, without reassembly: every block of an OSCORE request
-carries the OSCORE option. A request that may have been sent to a group gets
-no response: one sent to a multicast or broadcast address and, when the
-destination of a datagram is not known (as on Windows, which gives no control
-messages), any request to a listener bound to a group address or that has
-joined a multicast group. A broadcast to a wildcard listener that has joined
-no group cannot be told apart then, so it gets the 4.00. Without a hook, the option is not in
-`message.CoapOptionDefs`, so under `PlaintextAllowed` a plaintext request
-carrying it is rejected as an unrecognized critical option. An outer EDHOC
-option on a protected response is discarded. With a hook, `PlaintextDisabled`
-does not require pre-established contexts.
+carries the OSCORE option.
+
+A request that may have been sent to a group gets no response. That is any
+request to a multicast or broadcast address and, when the destination of the
+datagram is not known (on Windows, which gives no control messages), any
+request to a listener that is bound to a group address or has joined a
+multicast group. A broadcast to a wildcard listener that has joined no group
+cannot be told apart then, so it gets the 4.00.
+
+Without a hook, the option is not in `message.CoapOptionDefs`, so under
+`PlaintextAllowed` a plaintext request carrying it is rejected as an
+unrecognized critical option. An outer EDHOC option on a protected response is
+discarded. With a hook, `PlaintextDisabled` does not require pre-established
+contexts.
 
 Low-level primitives such as `SealResponseWithRequestNonce`,
 `OpenResponseForExchange`, `BuildAAD`, and `EncodeInner` remain exported for
