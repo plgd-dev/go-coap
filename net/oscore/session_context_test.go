@@ -39,6 +39,10 @@ func TestIsWellKnownEDHOC(t *testing.T) {
 			message.ProxyURI, "coap://other/secret")},
 		{name: "Proxy-Scheme", request: withOption(wellKnownEDHOCRequest(codes.POST, ".well-known", "edhoc"),
 			message.ProxyScheme, "coap")},
+		{name: "EDHOC option", request: withOption(wellKnownEDHOCRequest(codes.POST, ".well-known", "edhoc"),
+			message.EDHOC, "")},
+		{name: "Uri-Query", request: withOption(wellKnownEDHOCRequest(codes.POST, ".well-known", "edhoc"),
+			message.URIQuery, "x"), want: true},
 	} {
 		if got := IsWellKnownEDHOC(test.request); got != test.want {
 			t.Errorf("%s: IsWellKnownEDHOC = %t, want %t", test.name, got, test.want)
@@ -453,6 +457,62 @@ func TestProcessorSessionContextsConcurrentWithProcessing(t *testing.T) {
 		t.Fatalf("%d session contexts (%d ordered), %d retired sender keys (%d ordered); want at most 4 and matching orders",
 			len(processor.sessionExpiry), len(processor.sessionOrder), len(processor.retiredSessions), len(processor.retiredOrder))
 	}
+	checkSessionContextsConsistent(t, processor)
+	// Every one of the 200 session contexts was removed, by RemoveContext,
+	// at the limit or as expired, and its sender key retired.
+	if len(processor.sessionExpiry) != 0 || len(processor.retiredOrder) != 200 {
+		t.Fatalf("%d session contexts kept, %d sender keys retired; want 0 and 200",
+			len(processor.sessionExpiry), len(processor.retiredOrder))
+	}
+}
+
+// checkSessionContextsConsistent fails unless every session context of
+// processor is selectable, counted and ordered once, every context is
+// indexed once by recipient and as outgoing, and no sender key is both held
+// and retired. It is for processors whose contexts were never removed with
+// their sender key kept, as RemoveContext keeps it for an application
+// context. The caller holds processor.mu.
+func checkSessionContextsConsistent(t *testing.T, processor *Processor) {
+	t.Helper()
+	if len(processor.outgoingContexts) != len(processor.contexts) {
+		t.Fatalf("%d outgoing contexts for %d contexts", len(processor.outgoingContexts), len(processor.contexts))
+	}
+	indexed := 0
+	for recipientID, contexts := range processor.contextsByRecipient {
+		if len(contexts) == 0 {
+			t.Fatalf("empty recipient index for %x", recipientID)
+		}
+		for _, context := range contexts {
+			if processor.contexts[keyForContext(context)] != context {
+				t.Fatalf("indexed context %p is not selectable", context)
+			}
+		}
+		indexed += len(contexts)
+	}
+	if indexed != len(processor.contexts) {
+		t.Fatalf("%d contexts indexed by recipient for %d contexts", indexed, len(processor.contexts))
+	}
+	seen := make(map[*Context]bool, len(processor.sessionOrder))
+	for _, session := range processor.sessionOrder {
+		if seen[session] {
+			t.Fatalf("session context %p ordered twice", session)
+		}
+		seen[session] = true
+		if _, ok := processor.sessionExpiry[session]; !ok {
+			t.Fatalf("ordered session context %p has no expiry", session)
+		}
+		if processor.contexts[keyForContext(session)] != session {
+			t.Fatalf("ordered session context %p is not selectable", session)
+		}
+	}
+	if len(processor.senderContexts) != len(processor.contexts) {
+		t.Fatalf("%d sender keys for %d contexts", len(processor.senderContexts), len(processor.contexts))
+	}
+	for fingerprint := range processor.senderContexts {
+		if _, retired := processor.retiredSessions[fingerprint]; retired {
+			t.Fatal("a held sender key is also retired")
+		}
+	}
 }
 
 // A session context is removed when it expires, so RemoveContext then reports
@@ -475,5 +535,237 @@ func TestProcessorRemoveExpiredSessionContext(t *testing.T) {
 	if len(processor.sessionExpiry) != 0 || len(processor.sessionOrder) != 0 || len(processor.contexts) != 0 ||
 		len(processor.senderContexts) != 0 || len(processor.retiredOrder) != 1 {
 		t.Fatalf("expired session context kept")
+	}
+}
+
+// Removing a session context that is not the oldest keeps the order of the
+// others, so the limit still removes the oldest one.
+func TestProcessorRemoveSessionContextKeepsOrder(t *testing.T) {
+	processor, err := NewProcessor(ProcessorConfig{
+		SessionContextLimit:     3,
+		SessionContextLifetime:  time.Minute,
+		OutgoingContextSelector: func(_ message.Message, contexts []*Context) (*Context, error) { return contexts[0], nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	added := make([]*Context, 0, 4)
+	for id := byte(1); id <= 3; id++ {
+		context, addErr := processor.AddSessionContext(sessionConfig(id))
+		if addErr != nil {
+			t.Fatal(addErr)
+		}
+		added = append(added, context)
+	}
+	if err = processor.RemoveContext(added[1].RecipientID(), nil); err != nil {
+		t.Fatal(err)
+	}
+	for id := byte(4); id <= 5; id++ {
+		context, addErr := processor.AddSessionContext(sessionConfig(id))
+		if addErr != nil {
+			t.Fatal(addErr)
+		}
+		added = append(added, context)
+	}
+	processor.mu.RLock()
+	defer processor.mu.RUnlock()
+	want := []*Context{added[2], added[3], added[4]}
+	if len(processor.sessionOrder) != len(want) {
+		t.Fatalf("%d session contexts ordered, want %d", len(processor.sessionOrder), len(want))
+	}
+	for i, session := range processor.sessionOrder {
+		if session != want[i] {
+			t.Fatalf("session context %d is %p, want %p", i, session, want[i])
+		}
+	}
+	checkSessionContextsConsistent(t, processor)
+	if len(processor.retiredOrder) != 2 {
+		t.Fatalf("%d sender keys retired, want 2", len(processor.retiredOrder))
+	}
+}
+
+// RemoveExpiredSessionContexts removes the expired session contexts and
+// keeps the others.
+func TestProcessorRemoveExpiredSessionContexts(t *testing.T) {
+	processor, err := NewProcessor(ProcessorConfig{
+		SessionContextLimit:     2,
+		SessionContextLifetime:  time.Minute,
+		OutgoingContextSelector: func(_ message.Message, contexts []*Context) (*Context, error) { return contexts[0], nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(1000, 0)
+	processor.now = func() time.Time { return now }
+	if _, err = processor.AddSessionContext(sessionConfig(1)); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(30 * time.Second)
+	kept, err := processor.AddSessionContext(sessionConfig(2))
+	if err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(30 * time.Second)
+	processor.RemoveExpiredSessionContexts()
+	processor.mu.RLock()
+	defer processor.mu.RUnlock()
+	if len(processor.sessionOrder) != 1 || processor.sessionOrder[0] != kept || len(processor.retiredOrder) != 1 {
+		t.Fatalf("%d session contexts, %d retired; want only the unexpired one kept",
+			len(processor.sessionOrder), len(processor.retiredOrder))
+	}
+	checkSessionContextsConsistent(t, processor)
+}
+
+// An expired session context, which is never selected, no longer counts in
+// the request overhead.
+func TestProcessorMaxRequestOverheadSkipsExpiredSessionContexts(t *testing.T) {
+	client, _ := pairedContexts(t, 0, 0)
+	processor, err := NewProcessor(ProcessorConfig{
+		Contexts:                []*Context{client},
+		SessionContextLimit:     1,
+		SessionContextLifetime:  time.Minute,
+		OutgoingContextSelector: func(_ message.Message, contexts []*Context) (*Context, error) { return contexts[0], nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(1000, 0)
+	processor.now = func() time.Time { return now }
+	base := processor.MaxRequestOverhead(4, false)
+	cfg := sessionConfig(1)
+	cfg.SenderID = bytes.Repeat([]byte{1}, 7)
+	if _, err = processor.AddSessionContext(cfg); err != nil {
+		t.Fatal(err)
+	}
+	if got := processor.MaxRequestOverhead(4, false); got <= base {
+		t.Fatalf("overhead with a longer sender ID = %d, want more than %d", got, base)
+	}
+	now = now.Add(time.Minute)
+	if got := processor.MaxRequestOverhead(4, false); got != base {
+		t.Fatalf("overhead after the session context expired = %d, want %d", got, base)
+	}
+}
+
+// An outgoing request with the EDHOC option or the OSCORE option is never
+// sent as plaintext by the allowlist: the EDHOC option goes only together
+// with the OSCORE option (RFC 9668, Section 3.2).
+func TestProcessorPlaintextAllowlistOutgoingSkipsEDHOCAndOSCOREOptions(t *testing.T) {
+	client, _ := pairedContexts(t, 0, 0)
+	consulted := 0
+	processor, err := NewProcessor(ProcessorConfig{
+		Contexts: []*Context{client},
+		PlaintextAllowlist: func(message.Message) bool {
+			consulted++
+			return true
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := withOption(wellKnownEDHOCRequest(codes.POST, "resource"), message.EDHOC, "")
+	protected, context, _, err := processor.ProtectRequestWithContext(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if context != client || !protected.Options.HasOption(message.OSCORE) {
+		t.Fatalf("request with the EDHOC option = %+v, context %p; want it protected", protected, context)
+	}
+	withOSCORE := wellKnownEDHOCRequest(codes.POST, ".well-known", "edhoc")
+	// The OSCORE option (9) goes before Uri-Path (11).
+	withOSCORE.Options = append(message.Options{{ID: message.OSCORE}}, withOSCORE.Options...)
+	if _, context, _, err = processor.ProtectRequestWithContext(withOSCORE); err == nil && context == nil {
+		t.Fatal("request with the OSCORE option was sent as plaintext")
+	}
+	if consulted != 0 {
+		t.Fatalf("allowlist consulted %d times, want 0", consulted)
+	}
+}
+
+// A request to /.well-known/edhoc with the OSCORE option is not let through
+// as plaintext when its context is unknown: the error is returned.
+func TestProcessorPlaintextAllowlistIncomingOSCOREUnknownContext(t *testing.T) {
+	_, server := pairedContexts(t, 0, 0)
+	processor, err := NewProcessor(ProcessorConfig{
+		Contexts:           []*Context{server},
+		PlaintextAllowlist: IsWellKnownEDHOC,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	request, _, err := peerOf(t, sessionConfig(9)).ProtectRequest(wellKnownEDHOCRequest(codes.POST, ".well-known", "edhoc"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err = processor.ProcessIncomingRequest(request); !errors.Is(err, ErrNoSecurityContext) {
+		t.Fatalf("request with an unknown kid error = %v, want ErrNoSecurityContext", err)
+	}
+}
+
+// A session context with an ID Context is not selected by a request that
+// names its ID Context once it expires.
+func TestProcessorSessionContextWithIDContextExpires(t *testing.T) {
+	processor, err := NewProcessor(ProcessorConfig{SessionContextLimit: 2, SessionContextLifetime: time.Minute})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(1000, 0)
+	processor.now = func() time.Time { return now }
+	for _, idContext := range [][]byte{{0x37, 0xcb}, {}} {
+		cfg := sessionConfig(byte(len(idContext) + 1))
+		cfg.IDContext = idContext
+		added, addErr := processor.AddSessionContext(cfg)
+		if addErr != nil {
+			t.Fatal(addErr)
+		}
+		peer := peerOf(t, cfg)
+		request, _, protectErr := peer.ProtectRequest(message.Message{Code: codes.GET, Token: message.Token{1}})
+		if protectErr != nil {
+			t.Fatal(protectErr)
+		}
+		if _, context, _, processErr := processor.ProcessIncomingRequest(request); processErr != nil || context != added {
+			t.Fatalf("ID Context %x: context %p, error %v; want %p", idContext, context, processErr, added)
+		}
+		now = now.Add(time.Minute)
+		request, _, protectErr = peer.ProtectRequest(message.Message{Code: codes.GET, Token: message.Token{2}})
+		if protectErr != nil {
+			t.Fatal(protectErr)
+		}
+		if _, _, _, processErr := processor.ProcessIncomingRequest(request); !errors.Is(processErr, ErrNoSecurityContext) {
+			t.Fatalf("ID Context %x after expiry: error %v, want ErrNoSecurityContext", idContext, processErr)
+		}
+	}
+}
+
+// The sender keys of removed session contexts are kept up to the retired
+// limit only: past it, the processor no longer recognizes the oldest one, so
+// avoiding its reuse is up to the caller, as AddSessionContext documents.
+func TestProcessorRetiredSessionKeysAreBounded(t *testing.T) {
+	processor, err := NewProcessor(ProcessorConfig{SessionContextLimit: 1, SessionContextLifetime: time.Minute})
+	if err != nil {
+		t.Fatal(err)
+	}
+	retiredConfig := func(i int) ContextConfig {
+		return ContextConfig{
+			MasterSecret: []byte{0xee, byte(i >> 8), byte(i), 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16},
+			SenderID:     []byte{byte(i >> 8), byte(i)},
+			RecipientID:  []byte{byte(i >> 8), byte(i), 0xff},
+		}
+	}
+	if _, err = processor.AddSessionContext(retiredConfig(0)); err != nil {
+		t.Fatal(err)
+	}
+	// Each one replaces the previous, so the first sender key is retired
+	// first, and forgotten once minRetiredSessionKeys others are retired
+	// after it.
+	for i := 1; i <= minRetiredSessionKeys+1; i++ {
+		if _, err = processor.AddSessionContext(retiredConfig(i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err = processor.AddSessionContext(retiredConfig(1)); !errors.Is(err, ErrInvalidContext) {
+		t.Fatalf("re-adding a retired sender key within the limit: error %v, want ErrInvalidContext", err)
+	}
+	if _, err = processor.AddSessionContext(retiredConfig(0)); err != nil {
+		t.Fatalf("re-adding a sender key past the retired limit: error %v, want it no longer recognized", err)
 	}
 }

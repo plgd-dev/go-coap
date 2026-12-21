@@ -16,15 +16,19 @@ import (
 // RequireEchoRecovery. No key material of a session context may outlive the
 // process, and after a restart the peers run a new key exchange.
 //
-// The context is selected for SessionContextLifetime after it is added. An
-// expired session context is removed, as by RemoveContext, by the next
-// AddContext, AddSessionContext or RemoveContext call. At most
+// The context is selected for SessionContextLifetime after it is added; an
+// Exchange that already uses it is not ended when it expires (see
+// ProcessorConfig.SessionContextLifetime). An expired session context is
+// removed, as by RemoveContext, by the next AddContext, AddSessionContext,
+// RemoveContext or RemoveExpiredSessionContexts call. At most
 // SessionContextLimit session contexts are held: at the limit,
 // AddSessionContext removes the oldest one, whose peer then has to run a new
-// key exchange. Once a session context is removed, the processor keeps its
-// sender key among the last 1024 removed ones, or SessionContextLimit if that
-// is more, and AddContext and AddSessionContext reject those. Past that, cfg
-// must never be added again: its keys would reuse AEAD nonces. Contexts added
+// key exchange. Once a session context is removed, the processor keeps a
+// SHA-256 fingerprint of its sender key among the last 1024 removed ones, or
+// SessionContextLimit if that is more (about 100 bytes each), and AddContext
+// and AddSessionContext reject those. That protection is bounded and kept by
+// this Processor only: cfg must never be added again, to this or any other
+// Processor, as its keys would reuse AEAD nonces. Contexts added
 // with NewProcessor or AddContext are not counted and never expire. As with
 // AddContext, every session context is also an outgoing context, so with more
 // than one context outgoing requests need an OutgoingContextSelector.
@@ -108,6 +112,16 @@ func (p *Processor) liveLocked(contexts []*Context, now time.Time) []*Context {
 	return live
 }
 
+// RemoveExpiredSessionContexts removes the session contexts whose
+// SessionContextLifetime has passed, as RemoveContext does. Expired session
+// contexts are never selected, so calling it only releases them sooner than
+// the next AddContext, AddSessionContext or RemoveContext call would.
+func (p *Processor) RemoveExpiredSessionContexts() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.removeExpiredLocked(p.now())
+}
+
 // removeExpiredLocked removes the expired session contexts. They all have the
 // same lifetime, so sessionOrder is also ordered by expiry.
 func (p *Processor) removeExpiredLocked(now time.Time) {
@@ -119,11 +133,13 @@ func (p *Processor) removeExpiredLocked(now time.Time) {
 
 // IsWellKnownEDHOC reports whether request is a POST to /.well-known/edhoc,
 // the resource that carries EDHOC messages over CoAP (RFC 9528 Appendix
-// A.2), without Proxy-Uri or Proxy-Scheme. It can be used as the
-// ProcessorConfig PlaintextAllowlist; EDHOC through a forward proxy or at
+// A.2), without Proxy-Uri or Proxy-Scheme and without the EDHOC option,
+// which is sent only together with the OSCORE option (RFC 9668, Section
+// 3.2). Other options, such as Uri-Query, are not checked. It can be used as
+// the ProcessorConfig PlaintextAllowlist; EDHOC through a forward proxy or at
 // another resource needs an allowlist of its own.
 func IsWellKnownEDHOC(request message.Message) bool {
-	if request.Code != codes.POST {
+	if request.Code != codes.POST || request.Options.HasOption(message.EDHOC) {
 		return false
 	}
 	var path []string

@@ -137,8 +137,13 @@ EDHOC, are the exception: their state is volatile, they expire after
 `SessionContextLifetime`, at most `SessionContextLimit` are held, the oldest
 is removed at the limit, and their fingerprints are kept only for the last
 1024 removed ones (or `SessionContextLimit` if that is more), so their keys
-must never be added again. A session context is removed when it expires, so
-`RemoveContext` then returns `ErrNoSecurityContext`: the context is gone.
+must never be added again, to this or any other Processor. A session context
+is removed when it expires, so `RemoveContext` then returns
+`ErrNoSecurityContext`: the context is gone. Expired session contexts are
+removed by the next `AddContext`, `AddSessionContext` or `RemoveContext` call,
+or by `RemoveExpiredSessionContexts`. The lifetime limits only the selection of
+the context: an Exchange that already uses it, such as an active observation,
+still verifies its responses with it after it expires.
 
 `Processor.UnprotectResponse(response, context, exchange)` accepts only the
 same Context instance that created the supplied Exchange. An Exchange remains
@@ -391,6 +396,16 @@ endpoint, call `Processor.ProcessIncomingRequest` directly and check the
 returned context before dispatching: it is non-nil for a successfully
 authenticated OSCORE request and nil for a plaintext request. Otherwise, use
 separate endpoints when some resources must not accept plaintext.
+
+`ProcessorConfig.PlaintextAllowlist`, such as `oscore.IsWellKnownEDHOC`,
+selects requests that are exchanged without OSCORE whatever the policy: an
+outgoing request it accepts is sent unprotected, unless it carries the EDHOC
+option, which is sent only together with the OSCORE option (RFC 9668). The
+UDP and TCP clients send such a request with the token of an earlier
+protected request only once that request is over: answered, also with an
+unprotected error, or expired. While it is still outstanding, or while an
+observation with the token is active, the request fails with
+`oscore.ErrTokenInUse` (RFC 7252, Section 5.3.1).
 
 Once an OSCORE option is present, malformed messages, unknown contexts,
 authentication failures, and replays are rejected; they are never retried as

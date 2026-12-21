@@ -3,6 +3,8 @@ package client
 import (
 	"bytes"
 	"context"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -11,15 +13,28 @@ import (
 	"github.com/plgd-dev/go-coap/v3/message/pool"
 	coapNet "github.com/plgd-dev/go-coap/v3/net"
 	"github.com/plgd-dev/go-coap/v3/net/oscore"
+	"github.com/plgd-dev/go-coap/v3/net/responsewriter"
+	"github.com/plgd-dev/go-coap/v3/tcp/coder"
 	"github.com/stretchr/testify/require"
 )
 
+const tcpPlaintextTokenSecret = "TCP plaintext request reuses a token"
+
 func newTCPPlaintextTokenConn(t *testing.T) *Conn {
+	t.Helper()
+	cc, _ := newTCPPlaintextTokenConnWithFrames(t, func(error) {})
+	return cc
+}
+
+// newTCPPlaintextTokenConnWithFrames returns a connection whose written
+// frames are handed to the returned channel, and that reports its errors to
+// errorsFunc.
+func newTCPPlaintextTokenConnWithFrames(t *testing.T, errorsFunc func(error)) (*Conn, chan []byte) {
 	t.Helper()
 	clientContext, err := oscore.NewContext(oscore.ContextConfig{
 		UnsafeVolatileSenderSequence: true,
 		AcceptReplayStateLoss:        true,
-		MasterSecret:                 []byte("TCP plaintext request reuses a token"),
+		MasterSecret:                 []byte(tcpPlaintextTokenSecret),
 		SenderID:                     []byte("client"),
 		RecipientID:                  []byte("server"),
 	})
@@ -30,61 +45,237 @@ func newTCPPlaintextTokenConn(t *testing.T) *Conn {
 	})
 	require.NoError(t, err)
 	cfg := DefaultConfig
+	cfg.Errors = errorsFunc
 	cfg.OSCORE = processor
 	cfg.DisableTCPSignalMessageCSM = true
+	frames := make(chan []byte, 16)
 	cc := NewConnWithOpts(coapNet.NewConn(&tcpFrameConn{
 		tcpClientWriteRecorder: &tcpClientWriteRecorder{},
-		frames:                 make(chan []byte, 16),
+		frames:                 frames,
 	}), &cfg)
 	t.Cleanup(func() { _ = cc.Close() })
-	return cc
+	return cc, frames
 }
 
-func writeTCPRequest(t *testing.T, cc *Conn, code codes.Code, path string, token message.Token) {
+func newTCPRequest(t *testing.T, cc *Conn, code codes.Code, path string, token message.Token) *pool.Message {
 	t.Helper()
 	req := cc.AcquireMessage(context.Background())
-	defer cc.ReleaseMessage(req)
+	t.Cleanup(func() { cc.ReleaseMessage(req) })
 	req.SetCode(code)
 	req.SetToken(token)
 	require.NoError(t, req.SetPath(path))
 	if code == codes.POST {
 		req.SetBody(bytes.NewReader([]byte{0xf5}))
 	}
-	require.NoError(t, cc.writeMessage(req))
+	return req
 }
 
-func tcpPlaintextResponse(cc *Conn, token message.Token) error {
+func writeTCPRequest(t *testing.T, cc *Conn, code codes.Code, path string, token message.Token) {
+	t.Helper()
+	require.NoError(t, cc.writeMessage(newTCPRequest(t, cc, code, path, token)))
+}
+
+func writeTCPPlaintextRequest(t *testing.T, cc *Conn, token message.Token) error {
+	t.Helper()
+	return cc.writeMessage(newTCPRequest(t, cc, codes.POST, "/.well-known/edhoc", token))
+}
+
+func tcpUnprotectedResponse(cc *Conn, code codes.Code, token message.Token) error {
 	resp := pool.NewMessage(context.Background())
-	resp.SetCode(codes.Changed)
+	resp.SetCode(code)
 	resp.SetToken(token)
 	return cc.unprotectResponse(resp)
 }
 
-// TestTCPPlaintextRequestSupersedesProtectedExchange: a plaintext request
-// that reuses the token of an earlier protected request gets its plaintext
-// response, instead of having it rejected until the earlier exchange expires.
-func TestTCPPlaintextRequestSupersedesProtectedExchange(t *testing.T) {
-	cc := newTCPPlaintextTokenConn(t)
+// TestTCPPlaintextRequestSupersedesAnsweredExchange: a plaintext request
+// that reuses the token of an earlier protected request, answered with an
+// unprotected 4.01, gets its plaintext response, and a late protected
+// response to the earlier request is dropped where the connection receives
+// it, not delivered as the answer to the plaintext one.
+func TestTCPPlaintextRequestSupersedesAnsweredExchange(t *testing.T) {
+	var (
+		mu       sync.Mutex
+		reported []error
+	)
+	cc, frames := newTCPPlaintextTokenConnWithFrames(t, func(err error) {
+		mu.Lock()
+		defer mu.Unlock()
+		reported = append(reported, err)
+	})
 	token := message.Token{0x61}
 	writeTCPRequest(t, cc, codes.GET, "/resource", token)
-	require.ErrorIs(t, tcpPlaintextResponse(cc, token), oscore.ErrOSCORERequired)
-	writeTCPRequest(t, cc, codes.POST, "/.well-known/edhoc", token)
-	require.NoError(t, tcpPlaintextResponse(cc, token))
+	require.ErrorIs(t, tcpUnprotectedResponse(cc, codes.Changed, token), oscore.ErrOSCORERequired)
+	require.NoError(t, tcpUnprotectedResponse(cc, codes.Unauthorized, token))
+	require.NoError(t, writeTCPPlaintextRequest(t, cc, token))
+	require.NoError(t, tcpUnprotectedResponse(cc, codes.Changed, token))
+
+	serverContext := newTCPPlaintextTokenServer(t)
+	protected := readTCPFrame(t, frames)
+	require.True(t, protected.Options.HasOption(message.OSCORE))
+	_, serverExchange, err := serverContext.UnprotectRequest(protected)
+	require.NoError(t, err)
+	late, err := serverContext.ProtectResponse(message.Message{
+		Code: codes.Content, Token: token, Payload: []byte("late"),
+	}, serverExchange)
+	require.NoError(t, err)
+	var delivered atomic.Bool
+	cc.tokenHandlerContainer.Store(string(token), func(*responsewriter.ResponseWriter[*Conn], *pool.Message) {
+		delivered.Store(true)
+	})
+	msg := cc.AcquireMessage(context.Background())
+	msg.SetMessage(late)
+	cc.ProcessReceivedMessage(msg)
+	require.False(t, delivered.Load(), "the late response reached the handler of the token")
+	mu.Lock()
+	defer mu.Unlock()
+	require.Len(t, reported, 1)
+	require.ErrorIs(t, reported[0], oscore.ErrNoSecurityContext)
 }
 
-// TestTCPPlaintextRequestKeepsObservationExchange: the exchange of an active
-// observation with the token keeps its requirement.
-func TestTCPPlaintextRequestKeepsObservationExchange(t *testing.T) {
+// TestTCPPlaintextRequestRejectedWhileProtectedRequestOutstanding: a
+// plaintext request with the token of a protected request that awaits its
+// response is not sent, and the protected response is still required.
+func TestTCPPlaintextRequestRejectedWhileProtectedRequestOutstanding(t *testing.T) {
+	cc := newTCPPlaintextTokenConn(t)
+	token := message.Token{0x63}
+	writeTCPRequest(t, cc, codes.GET, "/resource", token)
+	require.ErrorIs(t, writeTCPPlaintextRequest(t, cc, token), oscore.ErrTokenInUse)
+	require.ErrorIs(t, tcpUnprotectedResponse(cc, codes.Changed, token), oscore.ErrOSCORERequired)
+}
+
+// TestTCPPlaintextRequestSupersedesExpiredExchange: the token of a protected
+// request whose exchange has expired may be reused.
+func TestTCPPlaintextRequestSupersedesExpiredExchange(t *testing.T) {
+	cc := newTCPPlaintextTokenConn(t)
+	now := time.Now()
+	cc.oscoreNow = func() time.Time { return now }
+	token := message.Token{0x64}
+	writeTCPRequest(t, cc, codes.GET, "/resource", token)
+	now = now.Add(time.Hour)
+	require.NoError(t, writeTCPPlaintextRequest(t, cc, token))
+	require.NoError(t, tcpUnprotectedResponse(cc, codes.Changed, token))
+}
+
+// TestTCPPlaintextRequestKeepsObservationRegistration: an Observe
+// registration that has received no notification yet keeps its token.
+func TestTCPPlaintextRequestKeepsObservationRegistration(t *testing.T) {
 	cc := newTCPPlaintextTokenConn(t)
 	token := message.Token{0x62}
-	writeTCPRequest(t, cc, codes.GET, "/resource", token)
+	req := newTCPRequest(t, cc, codes.GET, "/resource", token)
+	req.SetObserve(0)
+	require.NoError(t, cc.writeMessage(req))
+	require.ErrorIs(t, writeTCPPlaintextRequest(t, cc, token), oscore.ErrTokenInUse)
+	require.ErrorIs(t, tcpUnprotectedResponse(cc, codes.Changed, token), oscore.ErrOSCORERequired)
+}
+
+// TestTCPPlaintextRequestSupersedesRefusedObservationRegistration: an
+// Observe registration answered with an unprotected 4.01 before any
+// notification is over, so a plaintext request may reuse its token.
+func TestTCPPlaintextRequestSupersedesRefusedObservationRegistration(t *testing.T) {
+	cc := newTCPPlaintextTokenConn(t)
+	token := message.Token{0x66}
+	req := newTCPRequest(t, cc, codes.GET, "/resource", token)
+	req.SetObserve(0)
+	require.NoError(t, cc.writeMessage(req))
+	require.NoError(t, tcpUnprotectedResponse(cc, codes.Unauthorized, token))
+	require.NoError(t, writeTCPPlaintextRequest(t, cc, token))
+	require.NoError(t, tcpUnprotectedResponse(cc, codes.Changed, token))
+}
+
+// TestTCPPlaintextRequestRejectedWhileRequirementRetained: a requirement of
+// a protected response that a live consumer retains keeps the token, also
+// when its exchange is gone.
+func TestTCPPlaintextRequestRejectedWhileRequirementRetained(t *testing.T) {
+	cc := newTCPPlaintextTokenConn(t)
+	now := time.Now()
+	cc.oscoreNow = func() time.Time { return now }
+	token := message.Token{0x67}
+	req := newTCPRequest(t, cc, codes.GET, "/resource", token)
+	require.NoError(t, cc.writeMessage(req))
+	cc.retainTCPOSCOREResponseRequirement(req)
 	key := string(token)
 	cc.oscoreMu.Lock()
-	exchange := cc.oscoreExchanges[key]
-	exchange.observe = true
-	exchange.expires = time.Time{}
-	cc.oscoreExchanges[key] = exchange
+	delete(cc.oscoreExchanges, key)
 	cc.oscoreMu.Unlock()
-	writeTCPRequest(t, cc, codes.POST, "/.well-known/edhoc", token)
-	require.ErrorIs(t, tcpPlaintextResponse(cc, token), oscore.ErrOSCORERequired)
+	// A retained requirement has no time limit: it keeps the token until
+	// its consumer releases it.
+	now = now.Add(time.Hour)
+	require.ErrorIs(t, writeTCPPlaintextRequest(t, cc, token), oscore.ErrTokenInUse)
+}
+
+// TestTCPPlaintextRequestRejectedWhileExpiredExchangeRequirementRetained: an
+// expired exchange whose requirement a consumer retains is kept, and keeps
+// the token.
+func TestTCPPlaintextRequestRejectedWhileExpiredExchangeRequirementRetained(t *testing.T) {
+	cc := newTCPPlaintextTokenConn(t)
+	now := time.Now()
+	cc.oscoreNow = func() time.Time { return now }
+	token := message.Token{0x68}
+	req := newTCPRequest(t, cc, codes.GET, "/resource", token)
+	require.NoError(t, cc.writeMessage(req))
+	cc.retainTCPOSCOREResponseRequirement(req)
+	now = now.Add(time.Hour)
+	require.ErrorIs(t, writeTCPPlaintextRequest(t, cc, token), oscore.ErrTokenInUse)
+	cc.oscoreMu.Lock()
+	_, hasExchange := cc.oscoreExchanges[string(token)]
+	cc.oscoreMu.Unlock()
+	require.True(t, hasExchange, "the exchange was dropped")
+}
+
+// TestTCPPlaintextRequestKeepsActiveObservation: an observation that has
+// received a protected notification keeps its token, also after an
+// unprotected 4.01, which anyone on the path could send (RFC 8613, Appendix
+// D.5.3).
+func TestTCPPlaintextRequestKeepsActiveObservation(t *testing.T) {
+	cc, frames := newTCPPlaintextTokenConnWithFrames(t, func(error) {})
+	token := message.Token{0x65}
+	req := newTCPRequest(t, cc, codes.GET, "/resource", token)
+	req.SetObserve(0)
+	require.NoError(t, cc.writeMessage(req))
+	server := newTCPPlaintextTokenServer(t)
+	_, exchange, err := server.UnprotectRequest(readTCPFrame(t, frames))
+	require.NoError(t, err)
+	options, _, err := message.Options{}.SetObserve(make([]byte, 4), 1)
+	require.NoError(t, err)
+	notification, err := server.ProtectResponseWithPartialIV(message.Message{
+		Code: codes.Content, Token: token, Options: options, Payload: []byte("state"),
+	}, exchange)
+	require.NoError(t, err)
+	msg := cc.AcquireMessage(context.Background())
+	msg.SetMessage(notification)
+	cc.ProcessReceivedMessage(msg)
+	cc.oscoreMu.Lock()
+	require.True(t, cc.oscoreExchanges[string(token)].activeObservation())
+	cc.oscoreMu.Unlock()
+
+	require.NoError(t, tcpUnprotectedResponse(cc, codes.Unauthorized, token))
+	require.ErrorIs(t, writeTCPPlaintextRequest(t, cc, token), oscore.ErrTokenInUse)
+}
+
+func newTCPPlaintextTokenServer(t *testing.T) *oscore.Context {
+	t.Helper()
+	server, err := oscore.NewContext(oscore.ContextConfig{
+		UnsafeVolatileSenderSequence: true,
+		AcceptReplayStateLoss:        true,
+		MasterSecret:                 []byte(tcpPlaintextTokenSecret),
+		SenderID:                     []byte("server"),
+		RecipientID:                  []byte("client"),
+	})
+	require.NoError(t, err)
+	return server
+}
+
+// readTCPFrame returns the message of the frame that was written first.
+func readTCPFrame(t *testing.T, frames chan []byte) message.Message {
+	t.Helper()
+	select {
+	case frame := <-frames:
+		msg := message.Message{Options: make(message.Options, 0, 16)}
+		_, err := coder.DefaultCoder.Decode(frame, &msg)
+		require.NoError(t, err)
+		return msg
+	default:
+		require.FailNow(t, "no frame was written")
+		return message.Message{}
+	}
 }

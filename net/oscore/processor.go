@@ -22,6 +22,12 @@ var (
 	ErrReplayRecoveryRateLimited = errors.New("OSCORE replay recovery challenge rate limited")
 	ErrUnprocessedEDHOCOption    = errors.New("EDHOC option was not processed")
 	ErrEDHOCWithoutOSCORE        = errors.New("EDHOC option without OSCORE option")
+	// ErrTokenInUse reports a plaintext request with the token of a
+	// protected request that still awaits its response, or of an
+	// observation that is still active (RFC 7252, Section 5.3.1). A
+	// protected request whose response a consumer, such as Do, still waits
+	// for keeps its token until the consumer is done, however long it waits.
+	ErrTokenInUse = errors.New("token of an outstanding OSCORE request")
 )
 
 type replayRecoveryRequiredError struct {
@@ -267,7 +273,9 @@ type ProcessorConfig struct {
 	// without the OSCORE option that it accepts is returned unchanged under
 	// PlaintextDisabled, unless it carries the EDHOC option and an
 	// IncomingRequestHook is set. An outgoing request that it accepts is
-	// not protected: ProtectRequestWithContext returns it with a nil Context.
+	// not protected: ProtectRequestWithContext returns it with a nil Context,
+	// unless it carries the EDHOC option, which is sent only together with
+	// the OSCORE option (RFC 9668, Section 3.2).
 	// It must not modify the message and must be safe for concurrent use.
 	PlaintextAllowlist func(request message.Message) bool
 	// SessionContextLimit bounds the number of contexts added with
@@ -278,7 +286,11 @@ type ProcessorConfig struct {
 	SessionContextLimit int
 	// SessionContextLifetime is how long a context added with
 	// AddSessionContext is selected after it is added. It is required when
-	// SessionContextLimit is set.
+	// SessionContextLimit is set. It limits the selection of the context for
+	// new requests and for incoming protected requests; an Exchange that a
+	// request already got keeps the context, so the response to it, and the
+	// notifications of an observation it registered, are still verified or
+	// protected with it after the context expires.
 	SessionContextLifetime time.Duration
 }
 
@@ -417,9 +429,10 @@ func (p *Processor) addLocked(context *Context) error {
 // ValidateQBlock2ObserveWindow rejects a processor whose outgoing contexts
 // cannot retain the requested number of authenticated Q-Block2 fragment IDs.
 func (p *Processor) ValidateQBlock2ObserveWindow(required uint64) error {
+	now := p.now()
 	p.mu.RLock()
 	defer p.mu.RUnlock()
-	for _, context := range p.outgoingContexts {
+	for _, context := range p.liveLocked(p.outgoingContexts, now) {
 		if err := context.ValidateQBlock2ObserveWindow(required); err != nil {
 			return err
 		}
@@ -530,9 +543,12 @@ func (p *Processor) ProtectRequest(request message.Message) (message.Message, Ex
 // context needed to open its response. Multiple configured contexts require
 // an OutgoingContextSelector. A request that the PlaintextAllowlist accepts is
 // returned unchanged with a nil Context and a zero Exchange, and the caller
-// sends it, and accepts its response, without OSCORE.
+// sends it, and accepts its response, without OSCORE. The allowlist is not
+// consulted for a request with the OSCORE or the EDHOC option: the EDHOC
+// option is sent only in an OSCORE-protected request (RFC 9668, Section 3.2).
 func (p *Processor) ProtectRequestWithContext(request message.Message) (message.Message, *Context, Exchange, error) {
-	if p.plaintextAllowed != nil && !request.Options.HasOption(message.OSCORE) && p.plaintextAllowed(request) {
+	if p.plaintextAllowed != nil && !request.Options.HasOption(message.OSCORE) &&
+		!request.Options.HasOption(message.EDHOC) && p.plaintextAllowed(request) {
 		return request, nil, Exchange{}, nil
 	}
 	now := p.now()
@@ -576,8 +592,9 @@ func (p *Processor) ProtectRequestWithContext(request message.Message) (message.
 // the largest configured request option (including ID Context and KID), the
 // inner code, AEAD tag, and option delta growth after class splitting.
 func (p *Processor) MaxRequestOverhead(optionCount int, observes bool) uint32 {
+	now := p.now()
 	p.mu.RLock()
-	contexts := append([]*Context(nil), p.outgoingContexts...)
+	contexts := p.liveLocked(p.outgoingContexts, now)
 	p.mu.RUnlock()
 
 	if optionCount < 0 {
