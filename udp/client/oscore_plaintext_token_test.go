@@ -3,6 +3,7 @@ package client
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -728,4 +729,52 @@ func TestPlaintextRequestNotSentKeepsNewerState(t *testing.T) {
 	cc.oscoreMu.Unlock()
 	require.Equal(t, newer.exchange, current.exchange)
 	require.False(t, current.answered)
+}
+
+// A plaintext request that is not sent restores nothing once a newer
+// plaintext request with the same token has dropped the OSCORE state too:
+// the newer request's response must not be required to be protected. The
+// newer request, which dropped nothing, restores nothing either, whichever
+// finishes first.
+func TestPlaintextRequestNotSentKeepsNewerPlaintextRequest(t *testing.T) {
+	for _, order := range []struct {
+		newerFirst, newerSent bool
+	}{
+		{newerFirst: false, newerSent: true},
+		{newerFirst: true, newerSent: true},
+		{newerFirst: true, newerSent: false},
+	} {
+		t.Run(fmt.Sprintf("newer first %v sent %v", order.newerFirst, order.newerSent), func(t *testing.T) {
+			cc := newPlaintextTokenConn(t)
+			token := message.Token{0x5f}
+			sendRequest(t, cc, token)(true)
+			require.NoError(t, unprotectedResponse(cc, codes.Unauthorized, token))
+
+			plaintextRequest := func() func(bool) {
+				req := cc.AcquireMessage(context.Background())
+				t.Cleanup(func() { cc.ReleaseMessage(req) })
+				req.SetCode(codes.POST)
+				req.SetToken(token)
+				require.NoError(t, req.SetPath("/.well-known/edhoc"))
+				_, finish, err := cc.protectRequestMessage(req)
+				require.NoError(t, err)
+				return finish
+			}
+			finishOlder := plaintextRequest()
+			finishNewer := plaintextRequest()
+			if order.newerFirst {
+				finishNewer(order.newerSent)
+				finishOlder(false)
+			} else {
+				finishOlder(false)
+				finishNewer(order.newerSent)
+			}
+			cc.oscoreMu.Lock()
+			defer cc.oscoreMu.Unlock()
+			_, hasExchange := cc.oscoreExchanges[string(token)]
+			require.False(t, hasExchange)
+			require.False(t, cc.oscoreRequiredResponses.HasToken(string(token)))
+			require.Empty(t, cc.oscorePlaintextSupersedes)
+		})
+	}
 }

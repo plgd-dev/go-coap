@@ -185,7 +185,7 @@ func (cc *Conn) protectRequestMessage(req *pool.Message) (*pool.Message, func(bo
 		return nil, nil, err
 	}
 	if context == nil {
-		restore, supersedeErr := cc.supersedeOSCOREExchanges(oscore.ExchangeTrackerKey(req.Token()), cc.hasOwnResponseHandler(req))
+		finishSupersede, supersedeErr := cc.supersedeOSCOREExchanges(oscore.ExchangeTrackerKey(req.Token()), cc.hasOwnResponseHandler(req))
 		if supersedeErr != nil {
 			return nil, nil, supersedeErr
 		}
@@ -195,9 +195,7 @@ func (cc *Conn) protectRequestMessage(req *pool.Message) (*pool.Message, func(bo
 		wireRequest.SetMessage(protected)
 		wireRequest.SetControlMessage(req.ControlMessage())
 		return wireRequest, func(sent bool) {
-			if !sent {
-				restore()
-			}
+			finishSupersede(sent)
 			cc.ReleaseMessage(wireRequest)
 		}, nil
 	}
@@ -227,12 +225,15 @@ func (cc *Conn) protectRequestMessage(req *pool.Message) (*pool.Message, func(bo
 // request with the token is still being sent or awaits its response, or an
 // observation with it is active, ErrTokenInUse is returned and the state is
 // kept. The state is dropped before the send, so that the plaintext response
-// cannot arrive first; the returned function restores it once the plaintext
-// request is not sent after all, unless the token has new state by then, so
-// that a late protected response to the earlier request can still be verified.
+// cannot arrive first. The returned function is called once the plaintext
+// request is sent or not: if it was not sent, it restores the state, so
+// that a late protected response to the earlier request can still be
+// verified, unless the token has new state by then or a newer plaintext
+// request with the token has dropped it too. When neither of two such
+// plaintext requests is sent, the state is not restored.
 // ownHandler reports that the response handler of the token is the
 // plaintext request's own (see markOwnResponseHandler).
-func (cc *Conn) supersedeOSCOREExchanges(key string, ownHandler bool) (func(), error) {
+func (cc *Conn) supersedeOSCOREExchanges(key string, ownHandler bool) (func(sent bool), error) {
 	cc.oscoreMu.Lock()
 	defer cc.oscoreMu.Unlock()
 	current, hadExchange := cc.oscoreExchanges[key]
@@ -249,9 +250,25 @@ func (cc *Conn) supersedeOSCOREExchanges(key string, ownHandler bool) (func(), e
 	}
 	requirements := cc.oscoreRequiredResponses[key]
 	cc.oscoreRequiredResponses.RemoveToken(key)
-	return func() {
+	cc.oscoreSupersedeGeneration++
+	generation := cc.oscoreSupersedeGeneration
+	if cc.oscorePlaintextSupersedes == nil {
+		cc.oscorePlaintextSupersedes = make(map[string]uint64)
+	}
+	cc.oscorePlaintextSupersedes[key] = generation
+	return func(sent bool) {
 		cc.oscoreMu.Lock()
 		defer cc.oscoreMu.Unlock()
+		if cc.oscorePlaintextSupersedes[key] != generation {
+			// A newer plaintext request with the token dropped the state
+			// after this one; its response must not be required to be
+			// protected.
+			return
+		}
+		delete(cc.oscorePlaintextSupersedes, key)
+		if sent {
+			return
+		}
 		if _, ok := cc.oscoreExchanges[key]; ok || cc.oscoreRequiredResponses.HasToken(key) {
 			return
 		}
