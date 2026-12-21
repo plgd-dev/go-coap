@@ -333,6 +333,14 @@ func (b *Engine[C]) handleQBlock2(
 	return b.respondQBlock2(w, request, ctx, response, built, single)
 }
 
+// debugQ2Request reports the payloads a Q-Block2 request asks for.
+func (b *Engine[C]) debugQ2Request(request *pool.Message, nums []int64, count int64, wholeBody bool, err error) {
+	if b.debug != nil {
+		b.debugf("qblock: Q-Block2 request token=%x mid=%d asks for %v of %d (whole body %v) err=%v",
+			request.Token(), request.MessageID(), nums, count, wholeBody, err)
+	}
+}
+
 // respondQBlock2 answers a Q-Block2 request with response, its first
 // payload, and schedules the rest from built, the transfer response was built
 // from, or nil for a response not built from a retained transfer, which gets
@@ -347,6 +355,7 @@ func (b *Engine[C]) respondQBlock2(w *responsewriter.ResponseWriter[C], request 
 	size, _ := response.GetOptionUint32(message.Size2)
 	count := max(int64(1), (int64(size)+szx.Size()-1)/szx.Size())
 	nums, wholeBody, err := b.q2RequestedBlocks(request, szx, count)
+	b.debugQ2Request(request, nums, count, wholeBody, err)
 	if err != nil || !validQ2First(nums, load.num) {
 		b.cc.ReleaseMessage(response)
 		return ErrInvalidOptionBlock2

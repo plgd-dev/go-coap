@@ -200,7 +200,12 @@ func WithInactivityMonitor(inactivityMonitor InactivityMonitor) Option {
 // before the 4.02 Bad Option response is produced, so its verdict applies to
 // that request too. Earlier versions rejected such a request without calling
 // the monitor. It is not called for a malformed message, which closes the
-// connection, nor for a protected request that OSCORE processing rejects.
+// connection, nor for a request that OSCORE processing rejects: a protected
+// one, or, with an IncomingRequestHook and a plaintext policy other than
+// PlaintextOnly, a request of any request code that carries the EDHOC option
+// without the OSCORE option, which gets the 4.00 (Bad Request) that RFC 9668,
+// Section 3.3.1 requires whatever the monitor would decide. With PlaintextOnly
+// such a request is plaintext and reaches the monitor.
 //
 // If it returns an error, the connection is closed; this also applies to a
 // request with an unrecognized critical option, which was answered with 4.02
@@ -388,7 +393,7 @@ func (cc *Conn) do(req *pool.Message) (*pool.Message, error) {
 }
 
 func (cc *Conn) writeMessage(req *pool.Message) error {
-	if cc.oscoreProcessor != nil && req.Code() >= codes.GET && req.Code() <= codes.IPATCH {
+	if cc.oscoreProcessor != nil && codes.IsRequestClassCode(req.Code()) {
 		return cc.writeProtectedRequest(req)
 	}
 	if cc.oscoreProcessor != nil && codes.IsResponseClassCode(req.Code()) {
@@ -778,7 +783,7 @@ func (cc *Conn) respondToOSCOREProcessingError(req *pool.Message, processingErr 
 	_, requiresEchoRecovery := oscore.ReplayRecoveryEcho(processingErr)
 	if oscore.IsInternalProcessingError(processingErr) ||
 		(!req.HasOption(message.OSCORE) && !errors.Is(processingErr, oscore.ErrEDHOCWithoutOSCORE)) ||
-		(!cc.oscoreErrorResponses && !requiresEchoRecovery && !oscore.IsPlaintextEDHOCError(processingErr)) {
+		(!cc.oscoreErrorResponses && !requiresEchoRecovery && !errors.Is(processingErr, oscore.ErrEDHOCWithoutOSCORE)) {
 		return nil
 	}
 	resp := cc.AcquireMessage(req.Context())
@@ -1382,7 +1387,7 @@ func (cc *Conn) writeHandlerMessage(msg *pool.Message, reqIsRequest, hasRequestB
 	exchangeContext := msg.Context()
 	var err error
 	if cc.oscoreProcessor != nil && !hasRequestBinding &&
-		msg.Code() >= codes.GET && msg.Code() <= codes.IPATCH {
+		codes.IsRequestClassCode(msg.Code()) {
 		err = cc.writeMessage(msg)
 	} else {
 		err = cc.Session().WriteMessage(msg)

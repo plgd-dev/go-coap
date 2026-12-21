@@ -12,6 +12,7 @@ import (
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
+	coapNet "github.com/plgd-dev/go-coap/v3/net"
 	"github.com/plgd-dev/go-coap/v3/net/blockwise"
 	"github.com/plgd-dev/go-coap/v3/net/client"
 	"github.com/plgd-dev/go-coap/v3/net/observation"
@@ -139,7 +140,7 @@ func (cc *Conn) protectOutgoingRequest(req *pool.Message) (*pool.Message, func(b
 		}
 		return req, nil, nil
 	}
-	if req.Code() < codes.GET || req.Code() > codes.IPATCH {
+	if !codes.IsRequestClassCode(req.Code()) {
 		return req, nil, nil
 	}
 	return cc.protectRequestMessage(req)
@@ -477,9 +478,18 @@ func (cc *Conn) unprotectIncomingResponse(resp *pool.Message) error {
 	key := oscore.ExchangeTrackerKey(resp.Token())
 	exchange, ok := cc.oscoreExchangeForResponse(key)
 	if !resp.HasOption(message.OSCORE) {
-		return cc.acceptUnprotectedResponse(resp, exchange, ok)
+		err := cc.acceptUnprotectedResponse(resp, exchange, ok)
+		if cc.debug != nil {
+			cc.debugf("udp oscore: unprotected response: code=%v type=%v mid=%d token=%x exchange=%v err=%v",
+				resp.Code(), resp.Type(), resp.MessageID(), resp.Token(), ok, err)
+		}
+		return err
 	}
 	if !ok {
+		if cc.debug != nil {
+			cc.debugf("udp oscore: protected response without exchange: code=%v type=%v mid=%d token=%x",
+				resp.Code(), resp.Type(), resp.MessageID(), resp.Token())
+		}
 		return oscore.ErrNoSecurityContext
 	}
 	outer, err := udpPoolMessageToOSCOREMessage(resp)
@@ -487,6 +497,10 @@ func (cc *Conn) unprotectIncomingResponse(resp *pool.Message) error {
 		return fmt.Errorf("read OSCORE response: %w", err)
 	}
 	plaintext, usedCancelExchange, err := cc.unprotectResponseWithExchange(outer, exchange)
+	if cc.debug != nil {
+		cc.debugf("udp oscore: protected response: code=%v type=%v mid=%d token=%x err=%v",
+			resp.Code(), resp.Type(), resp.MessageID(), resp.Token(), err)
+	}
 	if err != nil {
 		if errors.Is(err, oscore.ErrReplayTrackingLimit) {
 			cc.failQBlockRoute(resp.Token(), err)
@@ -627,9 +641,18 @@ func qBlockResponseHasMore(options message.Options) bool {
 	return false
 }
 
+// debugOSCORERequestf reports how an incoming OSCORE request is processed,
+// after its code, type, Message ID and token.
+func (cc *Conn) debugOSCORERequestf(req *pool.Message, format string, args ...any) {
+	if cc.debug != nil {
+		cc.debugf("udp oscore: "+format+" (code=%v type=%v mid=%d token=%x)",
+			append(args, req.Code(), req.Type(), req.MessageID(), req.Token())...)
+	}
+}
+
 func (cc *Conn) processIncomingOSCORERequest(req *pool.Message, datagram []byte) (bool, error) {
 	if cc.oscoreProcessor == nil ||
-		!req.HasOption(message.OSCORE) && (req.Code() < codes.GET || req.Code() > codes.IPATCH) {
+		!req.HasOption(message.OSCORE) && !codes.IsRequestClassCode(req.Code()) {
 		return false, nil
 	}
 	digest := sha256.Sum256(datagram)
@@ -652,6 +675,8 @@ func (cc *Conn) processIncomingOSCORERequest(req *pool.Message, datagram []byte)
 	plaintext, securityContext, exchange, err := cc.oscoreProcessor.ProcessIncomingRequest(outer)
 	if err != nil {
 		responded, responseErr := cc.respondToOSCOREProcessingError(req, err)
+		cc.debugOSCORERequestf(req, "request rejected: protected=%v responded=%v err=%v responseErr=%v",
+			protected, responded, err, responseErr)
 		if responded {
 			_, isEchoChallenge := oscore.ReplayRecoveryEcho(err)
 			processed = responseErr == nil && isEchoChallenge &&
@@ -672,6 +697,7 @@ func (cc *Conn) processIncomingOSCORERequest(req *pool.Message, datagram []byte)
 		}))
 	}
 	req.SetContext(oscore.ContextWithRequestInfo(req.Context(), requestInfo))
+	cc.debugOSCORERequestf(req, "request accepted: protected=%v", securityContext != nil)
 	setMessagePreservingControlMessage(req, plaintext)
 	return false, nil
 }
@@ -719,7 +745,11 @@ func (cc *Conn) finishOSCORERequest(mid int32, digest [sha256.Size]byte, process
 
 func (cc *Conn) respondToOSCOREProcessingError(req *pool.Message, processingErr error) (bool, error) {
 	_, requiresEchoRecovery := oscore.ReplayRecoveryEcho(processingErr)
-	if !shouldRespondToOSCOREProcessingError(req, processingErr, cc.oscoreErrorResponses, requiresEchoRecovery) {
+	if !shouldRespondToOSCOREProcessingError(req, processingErr, cc.oscoreErrorResponses, requiresEchoRecovery, cc.mayBeGroupRequest) {
+		if cc.debug != nil {
+			cc.debugf("udp oscore: no response to rejected request: code=%v type=%v mid=%d token=%x errorResponses=%v group=%v",
+				req.Code(), req.Type(), req.MessageID(), req.Token(), cc.oscoreErrorResponses, cc.mayBeGroupRequest(req))
+		}
 		return false, nil
 	}
 	responseType, responseMID := cc.oscoreProcessingErrorResponseType(req)
@@ -745,19 +775,51 @@ func (cc *Conn) respondToOSCOREProcessingError(req *pool.Message, processingErr 
 	return true, nil
 }
 
+// groupDestinationSession is implemented by a Session that can tell whether
+// a message without a destination in its control message may have been sent
+// to a group, such as the session of a server listener that joined a
+// multicast group.
+type groupDestinationSession interface {
+	MayBeGroupDestination(cm *coapNet.ControlMessage) bool
+}
+
+// mayBeGroupRequest reports whether req may have been sent to a group: its
+// destination is a group, or it is unknown and the session cannot rule out a
+// group.
+func (cc *Conn) mayBeGroupRequest(req *pool.Message) bool {
+	cm := req.ControlMessage()
+	if cm.IsGroup() {
+		return true
+	}
+	if cm != nil && len(cm.Dst) > 0 {
+		return false
+	}
+	s, ok := cc.session.(groupDestinationSession)
+	return ok && s.MayBeGroupDestination(cm)
+}
+
 func shouldRespondToOSCOREProcessingError(
 	req *pool.Message,
 	processingErr error,
 	sendProcessingErrors,
 	requiresEchoRecovery bool,
+	mayBeGroupRequest func(*pool.Message) bool,
 ) bool {
+	// RFC 9668 Section 3.3.1 requires 4.00 for EDHOC without OSCORE, also for
+	// a Non-confirmable request. An EDHOC + OSCORE request is never sent to a
+	// group, and a server may ignore a group request (RFC 7252, Section 8.2),
+	// so a request that may have been sent to a group gets no response for it.
+	edhocWithoutOSCORE := errors.Is(processingErr, oscore.ErrEDHOCWithoutOSCORE)
+	if edhocWithoutOSCORE && mayBeGroupRequest(req) {
+		return false
+	}
 	if oscore.IsInternalProcessingError(processingErr) ||
-		(!req.HasOption(message.OSCORE) && !errors.Is(processingErr, oscore.ErrEDHOCWithoutOSCORE)) ||
-		(!sendProcessingErrors && !requiresEchoRecovery && !oscore.IsPlaintextEDHOCError(processingErr)) {
+		(!req.HasOption(message.OSCORE) && !edhocWithoutOSCORE) ||
+		(!sendProcessingErrors && !requiresEchoRecovery && !edhocWithoutOSCORE) {
 		return false
 	}
 	return req.Type() == message.Confirmable ||
-		requiresEchoRecovery && req.Type() == message.NonConfirmable
+		(requiresEchoRecovery || edhocWithoutOSCORE) && req.Type() == message.NonConfirmable
 }
 
 func (cc *Conn) oscoreProcessingErrorResponseType(req *pool.Message) (message.Type, int32) {

@@ -61,6 +61,7 @@ type Engine[C Client] struct {
 	config                Config
 	cc                    C
 	errors                func(error)
+	debug                 func(format string, args ...any)
 	maxReceiveBodySize    int64
 	q1ReceiveMu           sync.Mutex
 	q1Receivers           map[string]*q1ReceiveTransfer
@@ -104,6 +105,19 @@ func New[C Client](cc C, reportError func(error)) *Engine[C] {
 	}
 	b.receivingMessagesCacheMaxEntries.Store(4096)
 	return b
+}
+
+// SetDebug sets the printf-style callback that receives Q-Block
+// diagnostics, such as recovery decisions. Like SetConfig, it must not run
+// concurrently with transfers.
+func (b *Engine[C]) SetDebug(debug func(format string, args ...any)) {
+	b.debug = debug
+}
+
+func (b *Engine[C]) debugf(format string, args ...any) {
+	if b.debug != nil {
+		b.debug(format, args...)
+	}
 }
 
 // SetConfig configures RFC 9177 parameters before any transfer is started.

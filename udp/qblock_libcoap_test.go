@@ -438,6 +438,33 @@ type qGoServerOptions struct {
 	mtu       uint16
 	blockwise options.QBlockwiseConfig
 	path      string
+	debug     options.DebugFunc
+}
+
+// qDebugLog returns a DebugFunc that records the diagnostics of a
+// connection, prefixed with side, and logs them all if t fails, so that a
+// failure that happens only in CI can be explained.
+func qDebugLog(t *testing.T, side string) options.DebugFunc {
+	t.Helper()
+	var mu sync.Mutex
+	var lines []string
+	start := time.Now()
+	t.Cleanup(func() {
+		if !t.Failed() {
+			return
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		for _, line := range lines {
+			t.Log(line)
+		}
+	})
+	return func(format string, args ...any) {
+		line := fmt.Sprintf("%s +%v: ", side, time.Since(start).Round(time.Microsecond)) + fmt.Sprintf(format, args...)
+		mu.Lock()
+		defer mu.Unlock()
+		lines = append(lines, line)
+	}
 }
 
 func startQGoServerWithMTU(t *testing.T, secure bool, szx blockwise.SZX, payload []byte, counts *qWireCounts, calls *atomic.Int32, config qGoServerOptions) string {
@@ -486,6 +513,7 @@ func startQGoServerWithMTU(t *testing.T, secure bool, szx blockwise.SZX, payload
 			options.WithQBlockwise(options.QBlockwiseAuto),
 			options.WithQBlockwiseConfig(config.blockwise),
 			options.WithRequestMonitor(counts.monitor),
+			options.WithDebug(config.debug),
 		)
 		go func() { served <- s.Serve(l) }()
 		t.Cleanup(func() {
@@ -501,6 +529,7 @@ func startQGoServerWithMTU(t *testing.T, secure bool, szx blockwise.SZX, payload
 		options.WithMTU(config.mtu),
 		options.WithBlockwise(true, szx, 30*time.Second),
 		options.WithQBlockwise(options.QBlockwiseAuto), options.WithQBlockwiseConfig(config.blockwise), options.WithRequestMonitor(counts.monitor),
+		options.WithDebug(config.debug),
 	)
 	go func() { served <- s.Serve(l) }()
 	t.Cleanup(func() {

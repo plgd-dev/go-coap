@@ -726,11 +726,16 @@ func WithInactivityMonitor(inactivityMonitor InactivityMonitor) Option {
 // point: a malformed or otherwise invalid message, a request carried in an
 // Acknowledgement or Reset that is ignored, a Q-Block request sent to a
 // multicast address, a message dropped because the received message queue is
-// full, and a protected message that OSCORE processing rejects or handles
+// full, a protected message that OSCORE processing rejects or handles
 // itself, such as a retransmission of a protected request answered from the
-// OSCORE response cache. So a retransmission of a dropped request that is not
-// protected reaches the monitor each time, while one of a protected request
-// may not.
+// OSCORE response cache, and, with an IncomingRequestHook and a plaintext
+// policy other than PlaintextOnly, a request of any request code that carries
+// the EDHOC option without the OSCORE option, also a block of one under Outer
+// Block-wise: it gets the 4.00 (Bad Request) that RFC 9668, Section 3.3.1
+// requires whatever the monitor would decide, unless it may have been sent to
+// a group. With PlaintextOnly such a request is plaintext and reaches the
+// monitor. So a retransmission of a dropped request that is not protected
+// reaches the monitor each time, while one of a protected request may not.
 //
 // If it returns an error, the connection is closed; this also applies to a
 // request with an unrecognized critical option, which was answered with 4.02
@@ -1836,7 +1841,7 @@ func (cc *Conn) writeQBlockMessage(req *pool.Message) (bool, error) {
 }
 
 func (cc *Conn) shouldUseOuterBlockwise(req *pool.Message) bool {
-	return cc.oscoreOuterBlockwise && req.Code() >= codes.GET && req.Code() <= codes.IPATCH
+	return cc.oscoreOuterBlockwise && codes.IsRequestClassCode(req.Code())
 }
 
 func (cc *Conn) checkOuterBlockwisePayloadSize(req *pool.Message) error {
@@ -2197,11 +2202,21 @@ func (cc *Conn) handleUnmatchedResponse(
 }
 
 func (cc *Conn) unprotectIncomingOSCOREResponse(rm *pool.Message) bool {
-	if !cc.oscoreOuterBlockwise || cc.oscoreProcessor == nil || isOSCOREResponseAlreadyProcessed(rm) ||
-		(!rm.HasOption(message.OSCORE) && !cc.requiresOSCOREResponse(rm.Token())) {
+	if !cc.oscoreOuterBlockwise || cc.oscoreProcessor == nil || isOSCOREResponseAlreadyProcessed(rm) {
+		return true
+	}
+	// A message without the OSCORE option is a request when its code is a
+	// request code, even when its token matches an exchange of this side
+	// (see isOSCORERequestMessage): it was already processed as a request.
+	if !rm.HasOption(message.OSCORE) &&
+		(codes.IsRequestClassCode(rm.Code()) || !cc.requiresOSCOREResponse(rm.Token())) {
 		return true
 	}
 	if err := cc.unprotectIncomingResponse(rm); err != nil {
+		if cc.debug != nil {
+			cc.debugf("udp oscore: reassembled response rejected: code=%v type=%v mid=%d token=%x err=%v",
+				rm.Code(), rm.Type(), rm.MessageID(), rm.Token(), err)
+		}
 		// An unauthenticated response is treated as unmatched rather than
 		// accepted as a request/Observe response; unmatched-CON handling
 		// rejects it with RST as required by RFC 7252 §5.3.2.
@@ -2974,7 +2989,7 @@ func (cc *Conn) debugf(format string, args ...any) {
 }
 
 func isRequestCode(code codes.Code) bool {
-	return code >= codes.GET && code <= codes.IPATCH
+	return codes.IsRequestClassCode(code)
 }
 
 func (cc *Conn) protectRequestResponseOrFallback(requestContext context.Context, req handlerRequest, response *pool.Message) bool {
@@ -3754,6 +3769,16 @@ func (cc *Conn) handleOutsideQueue(req *pool.Message, bypass *fullQueueBypass) e
 	return nil
 }
 
+// debugIncomingOSCOREMessage reports how an incoming message is routed for
+// OSCORE; wireCode is its code as received.
+func (cc *Conn) debugIncomingOSCOREMessage(event string, wireCode codes.Code, req *pool.Message) {
+	if cc.debug != nil {
+		cc.debugf("udp oscore: %s: code=%v->%v type=%v mid=%d token=%x oscore=%v edhoc=%v",
+			event, wireCode, req.Code(), req.Type(), req.MessageID(), req.Token(),
+			req.HasOption(message.OSCORE), req.HasOption(message.EDHOC))
+	}
+}
+
 func (cc *Conn) processIncomingOSCOREMessage(req *pool.Message, datagram []byte) bool {
 	if cc.oscoreProcessor == nil {
 		return false
@@ -3763,14 +3788,30 @@ func (cc *Conn) processIncomingOSCOREMessage(req *pool.Message, datagram []byte)
 		// not Empty has already been ignored in process.
 		return false
 	}
-	if cc.oscoreOuterBlockwise && (req.HasOption(message.Block1) || req.HasOption(message.Block2)) {
+	// An EDHOC option without the OSCORE option skips Outer Blockwise so the
+	// Processor handles the first block: with an IncomingRequestHook it fails
+	// with ErrEDHOCWithoutOSCORE, answered 4.00 where OSCORE processing errors
+	// get responses. Every block of an Outer Blockwise OSCORE request carries the
+	// OSCORE option, so the reassembled request would fail RFC 9668
+	// Section 3.3.1 step 1 with the same code.
+	edhocWithoutOSCORE := codes.IsRequestClassCode(req.Code()) &&
+		req.HasOption(message.EDHOC) && !req.HasOption(message.OSCORE)
+	if cc.oscoreOuterBlockwise && !edhocWithoutOSCORE &&
+		(req.HasOption(message.Block1) || req.HasOption(message.Block2)) {
+		code := req.Code()
 		cc.normalizeOuterBlockwiseCode(req)
+		cc.debugIncomingOSCOREMessage("outer block-wise message left to reassembly", code, req)
 		return false
 	}
-	if cc.isOSCORERequestMessage(req) {
+	// The EDHOC option is only sent in requests, so an EDHOC request without
+	// OSCORE is a request even when its token matches an exchange of this
+	// side, which would otherwise take it for an unprotected response.
+	if edhocWithoutOSCORE || cc.isOSCORERequestMessage(req) {
+		cc.debugIncomingOSCOREMessage("incoming request", req.Code(), req)
 		return cc.processIncomingOSCORERequestMessage(req, datagram)
 	}
 	if cc.isOSCOREResponseMessage(req) {
+		cc.debugIncomingOSCOREMessage("incoming response", req.Code(), req)
 		return cc.processIncomingOSCOREResponse(req, datagram)
 	}
 	return false
@@ -3785,38 +3826,37 @@ func (cc *Conn) isOSCORERequestMessage(req *pool.Message) bool {
 	if req.HasOption(message.OSCORE) {
 		start, end, err := req.Options().Find(message.OSCORE)
 		if err != nil || end-start != 1 {
-			return req.Code() >= codes.GET && req.Code() <= codes.IPATCH
+			return codes.IsRequestClassCode(req.Code())
 		}
 		option, err := oscore.UnmarshalOption(req.Options()[start].Value)
 		if err == nil {
 			return option.SenderIDSet
 		}
-		return req.Code() >= codes.GET && req.Code() <= codes.IPATCH
+		return codes.IsRequestClassCode(req.Code())
 	}
-	if cc.requiresOSCOREResponse(req.Token()) {
-		return false
-	}
-	return req.Code() >= codes.GET && req.Code() <= codes.IPATCH
+	// A message without the OSCORE option is classified by its code alone:
+	// the peer chooses the tokens of its requests, so one may match an
+	// exchange of this side and still be a request.
+	return codes.IsRequestClassCode(req.Code())
 }
 
 func (cc *Conn) normalizeOuterBlockwiseCode(req *pool.Message) {
-	if req.HasOption(message.OSCORE) {
-		start, end, err := req.Options().Find(message.OSCORE)
-		if err != nil || end-start != 1 {
-			return
-		}
-		option, err := oscore.UnmarshalOption(req.Options()[start].Value)
-		if err != nil {
-			return
-		}
-		if option.SenderIDSet && req.Code() >= codes.Created && req.Code() < 192 {
-			req.SetCode(codes.POST)
-		} else if !option.SenderIDSet && req.Code() >= codes.GET && req.Code() <= codes.IPATCH {
-			req.SetCode(codes.Content)
-		}
+	if !req.HasOption(message.OSCORE) {
+		// A block without the OSCORE option keeps its code, even when its
+		// token matches an exchange of this side (see isOSCORERequestMessage).
 		return
 	}
-	if cc.requiresOSCOREResponse(req.Token()) && req.Code() >= codes.GET && req.Code() <= codes.IPATCH {
+	start, end, err := req.Options().Find(message.OSCORE)
+	if err != nil || end-start != 1 {
+		return
+	}
+	option, err := oscore.UnmarshalOption(req.Options()[start].Value)
+	if err != nil {
+		return
+	}
+	if option.SenderIDSet && req.Code() >= codes.Created && req.Code() < 192 {
+		req.SetCode(codes.POST)
+	} else if !option.SenderIDSet && codes.IsRequestClassCode(req.Code()) {
 		req.SetCode(codes.Content)
 	}
 }

@@ -204,7 +204,15 @@ type OutgoingContextSelector func(request message.Message, contexts []*Context) 
 // A context the hook adds stays in the Processor when the later OSCORE
 // processing fails, as RFC 9668 Section 3.3.1 keeps the context established
 // before the request is decrypted; the hook owner expires or removes such
-// contexts with RemoveContext when appropriate.
+// contexts with RemoveContext when appropriate. The Processor cannot tell that
+// a new session replaces one of the same peer's, so a context from a peer's
+// earlier session also stays, with its keys still accepted, until the hook
+// owner removes it once a request under the new context has been verified:
+// after ProcessIncomingRequest returns that request's context, or in the
+// handler, not in the hook, which runs before verification.
+// Every added context is also an outgoing context: with more than one,
+// outgoing requests fail with ErrAmbiguousContext unless an
+// OutgoingContextSelector is set.
 //
 // The hook returns the request to unprotect. Only the returned Options and
 // Payload are used: the options passed in are a copy owned by the hook, while
@@ -219,7 +227,9 @@ type OutgoingContextSelector func(request message.Message, contexts []*Context) 
 // the plaintext policy is not PlaintextOnly, a request that carries the EDHOC
 // option without the OSCORE option is rejected with ErrEDHOCWithoutOSCORE
 // (4.00 Bad Request), which also wraps ErrPlaintextDisabled under
-// PlaintextDisabled; see IsPlaintextEDHOCError.
+// PlaintextDisabled. RFC 9668 Section 3.3.1 requires that response, so TCP
+// and UDP send it even when OSCORE error responses are disabled, also for a
+// Non-confirmable request.
 type IncomingRequestHook func(processor *Processor, request message.Message) (message.Message, error)
 
 // PlaintextPolicy defines which incoming message protection modes a Processor
@@ -350,12 +360,6 @@ func (p *Processor) AddContext(context *Context) error {
 	return nil
 }
 
-// RemoveContext removes the configured context identified by recipientID and
-// ID Context. A nil ID Context means absent; a non-nil empty slice means
-// present but empty. Operations that selected the context before removal, and
-// exchanges, may complete; subsequent selection does not include it. Operations
-// holding a pre-removal context snapshot may also complete. Key material is not
-// modified or zeroed while existing Exchanges may still reference the Context.
 // ValidateQBlock2ObserveWindow rejects a processor whose outgoing contexts
 // cannot retain the requested number of authenticated Q-Block2 fragment IDs.
 func (p *Processor) ValidateQBlock2ObserveWindow(required uint64) error {
@@ -369,6 +373,12 @@ func (p *Processor) ValidateQBlock2ObserveWindow(required uint64) error {
 	return nil
 }
 
+// RemoveContext removes the configured context identified by recipientID and
+// ID Context. A nil ID Context means absent; a non-nil empty slice means
+// present but empty. Operations that selected the context before removal, and
+// exchanges, may complete; subsequent selection does not include it. Operations
+// holding a pre-removal context snapshot may also complete. Key material is not
+// modified or zeroed while existing Exchanges may still reference the Context.
 func (p *Processor) RemoveContext(recipientID, idContext []byte) error {
 	key := contextKey{
 		recipientID:  string(recipientID),
@@ -622,15 +632,6 @@ func (p *Processor) runIncomingHook(request message.Message) (message.Message, e
 func hasValidOuterKID(options message.Options) bool {
 	option, _, err := parseOSCOREOuter(options)
 	return err == nil && option.SenderIDSet
-}
-
-// IsPlaintextEDHOCError reports whether err rejects a request that carries the
-// EDHOC option without the OSCORE option on an endpoint that accepts
-// plaintext. RFC 9668 Section 3.3.1 requires a 4.00 Bad Request response, so
-// TCP, and UDP for Confirmable requests, send it even when OSCORE error
-// responses are disabled.
-func IsPlaintextEDHOCError(err error) bool {
-	return errors.Is(err, ErrEDHOCWithoutOSCORE) && !errors.Is(err, ErrPlaintextDisabled)
 }
 
 // IsInternalProcessingError reports whether processing failed because of a

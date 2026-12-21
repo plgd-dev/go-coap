@@ -178,12 +178,14 @@ func TestOSCOREUDPEDHOCWithoutOSCORE(t *testing.T) {
 		{oscore.PlaintextAllowed, false, message.Confirmable, false, codes.BadRequest},
 		{oscore.PlaintextAllowed, false, message.Confirmable, true, codes.BadRequest},
 		{oscore.PlaintextAllowed, true, message.Confirmable, false, codes.BadRequest},
-		{oscore.PlaintextDisabled, false, message.Confirmable, false, codes.Empty},
+		{oscore.PlaintextDisabled, false, message.Confirmable, false, codes.BadRequest},
 		{oscore.PlaintextDisabled, true, message.Confirmable, false, codes.BadRequest},
 		{oscore.PlaintextOnly, false, message.Confirmable, false, codes.BadOption},
 		{oscore.PlaintextOnly, true, message.Confirmable, false, codes.BadOption},
-		{oscore.PlaintextAllowed, false, message.NonConfirmable, false, codes.Empty},
-		{oscore.PlaintextAllowed, true, message.NonConfirmable, false, codes.Empty},
+		{oscore.PlaintextAllowed, false, message.NonConfirmable, false, codes.BadRequest},
+		{oscore.PlaintextAllowed, true, message.NonConfirmable, false, codes.BadRequest},
+		{oscore.PlaintextDisabled, false, message.NonConfirmable, false, codes.BadRequest},
+		{oscore.PlaintextDisabled, true, message.NonConfirmable, false, codes.BadRequest},
 	} {
 		errorResponses := test.errorResponses
 		name := fmt.Sprintf("policy %d error responses %v %v registered %v", test.policy, errorResponses, test.requestType, test.registered)
@@ -245,6 +247,11 @@ func TestOSCOREUDPEDHOCWithoutOSCORE(t *testing.T) {
 			require.NoError(t, err)
 			defer cc.ReleaseMessage(response)
 			require.Equal(t, test.want, response.Code())
+			wantType := message.Acknowledgement
+			if test.requestType == message.NonConfirmable {
+				wantType = message.NonConfirmable
+			}
+			require.Equal(t, wantType, response.Type())
 		})
 	}
 }
@@ -451,4 +458,72 @@ func TestOSCOREUDPOuterBlockwiseEDHOCOnlyInFirstBlock(t *testing.T) {
 	}
 	require.Equal(t, []codes.Code{codes.Continue, codes.RequestEntityIncomplete, codes.RequestEntityIncomplete}, codesReceived)
 	require.Never(t, func() bool { return len(hookCalls) != 0 || len(handled) != 0 }, 200*time.Millisecond, 10*time.Millisecond)
+}
+
+// RFC 9668 Section 3.3.1 Step 1: an EDHOC option without the OSCORE option is
+// answered with 4.00, with or without a Block1 option under Outer
+// Blockwise.
+func TestOSCOREEDHOCWithoutOSCOREOuterBlockwise(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		block1 []byte // nil: no Block1 option
+	}{
+		{"no Block1", nil},
+		// NUM 0, M 0, SZX 2 (64 bytes): a single-block request.
+		{"single block", []byte{0x02}},
+		// NUM 0, M 1, SZX 2: the first block of a longer request, answered
+		// without reassembly.
+		{"first of more blocks", []byte{0x0a}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			processor, err := oscore.NewProcessor(oscore.ProcessorConfig{
+				PlaintextPolicy: oscore.PlaintextDisabled,
+				IncomingRequestHook: func(_ *oscore.Processor, request message.Message) (message.Message, error) {
+					return request, nil
+				},
+			})
+			require.NoError(t, err)
+			listener, err := coapNet.NewListenUDP("udp", "127.0.0.1:0")
+			require.NoError(t, err)
+			server := udp.NewServer(
+				options.WithOSCORE(processor),
+				options.WithOSCOREErrorResponses(),
+				options.WithOSCOREOuterBlockwise(),
+				options.WithHandlerFunc(func(*responsewriter.ResponseWriter[*client.Conn], *pool.Message) {}),
+			)
+			serverDone := make(chan error, 1)
+			go func() { serverDone <- server.Serve(listener) }()
+			defer func() {
+				server.Stop()
+				require.NoError(t, <-serverDone)
+			}()
+
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			cc, err := udp.Dial(listener.LocalAddr().String())
+			require.NoError(t, err)
+			defer func() { _ = cc.Close() }()
+			request := cc.AcquireMessage(ctx)
+			defer cc.ReleaseMessage(request)
+			request.SetCode(codes.POST)
+			request.SetToken(message.Token{0x23})
+			request.SetType(message.Confirmable)
+			request.SetMessageID(cc.GetMessageID())
+			opts := message.Options{{ID: message.EDHOC}}
+			body := udpTestEDHOCMessage3
+			if test.block1 != nil {
+				opts = opts.Add(message.Option{ID: message.Block1, Value: test.block1})
+				if test.block1[0]&0x08 != 0 {
+					// A block with M set carries the full block size.
+					body = bytes.Repeat([]byte{0x5a}, 64)
+				}
+			}
+			request.ResetOptionsTo(opts)
+			request.SetBody(bytes.NewReader(body))
+			response, err := cc.Do(request)
+			require.NoError(t, err)
+			defer cc.ReleaseMessage(response)
+			require.Equal(t, codes.BadRequest, response.Code(), "EDHOC without OSCORE")
+		})
+	}
 }
