@@ -3,6 +3,7 @@ package client
 import (
 	"context"
 	"errors"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -32,7 +33,11 @@ func TestOSCOREHookErrorResponseRetain(t *testing.T) {
 		// staleResponse is a response that another exchange left in the
 		// cache under the Message ID of the request.
 		staleResponse bool
-		wantCalls     int32
+		// replacedResponse is a response that another exchange stores
+		// under the Message ID of the request after the cache dropped its
+		// response, before the copy arrives.
+		replacedResponse bool
+		wantCalls        int32
 		// wantWritten is the number of responses written, the last of them
 		// to the second request.
 		wantWritten int
@@ -41,6 +46,7 @@ func TestOSCOREHookErrorResponseRetain(t *testing.T) {
 		{name: "retain after a failed write", retain: true, typ: message.Confirmable, writeErr: errors.New("cannot write"), wantCalls: 1, wantWritten: 1},
 		{name: "retain non-confirmable", retain: true, typ: message.NonConfirmable, wantCalls: 1, wantWritten: 1},
 		{name: "retain not kept by the cache", retain: true, typ: message.Confirmable, cache: discardingResponseCache{}, wantCalls: 1, wantWritten: 1},
+		{name: "retain with a response replaced in the cache", retain: true, typ: message.Confirmable, cache: newReplacingCache(), replacedResponse: true, wantCalls: 1, wantWritten: 1},
 		{name: "retain with a stale cached response", retain: true, typ: message.Confirmable, staleResponse: true, wantCalls: 1, wantWritten: 1},
 		{name: "retain with a cache that fails to store", retain: true, typ: message.Confirmable, cache: storeFailingCache{}, wantCalls: 1, wantWritten: 1},
 		{name: "retain not kept by the cache after a failed write", retain: true, typ: message.Confirmable, writeErr: errors.New("cannot write"), cache: discardingResponseCache{}, wantCalls: 1, wantWritten: 0},
@@ -99,6 +105,9 @@ func TestOSCOREHookErrorResponseRetain(t *testing.T) {
 			session.setWriteError(test.writeErr)
 			process()
 			session.setWriteError(nil)
+			if test.replacedResponse {
+				storeStaleResponse(t, cc, 0x2345)
+			}
 			process()
 			require.Equal(t, test.wantCalls, calls.Load())
 			require.Equal(t, test.wantWritten, session.writtenCount())
@@ -220,3 +229,38 @@ func storeStaleResponse(t *testing.T, cc *Conn, mid int32) {
 	stale.SetToken(message.Token{0x01})
 	require.NoError(t, cc.addResponseToCache(mid, stale))
 }
+
+// replacingCache keeps the last response stored under a key, as a cache
+// whose entry expired and was stored again does.
+type replacingCache struct {
+	mu      sync.Mutex
+	entries map[string][]byte
+}
+
+func newReplacingCache() *replacingCache {
+	return &replacingCache{entries: make(map[string][]byte)}
+}
+
+func (c *replacingCache) Load(key string, msg *pool.Message) (bool, error) {
+	c.mu.Lock()
+	data, ok := c.entries[key]
+	c.mu.Unlock()
+	if !ok {
+		return false, nil
+	}
+	_, err := msg.UnmarshalWithDecoder(coder.DefaultCoder, data)
+	return err == nil, err
+}
+
+func (c *replacingCache) Store(key string, msg *pool.Message) error {
+	data, err := msg.MarshalWithEncoder(coder.DefaultCoder)
+	if err != nil {
+		return err
+	}
+	c.mu.Lock()
+	c.entries[key] = data
+	c.mu.Unlock()
+	return nil
+}
+
+func (c *replacingCache) CheckExpirations(time.Time) {}

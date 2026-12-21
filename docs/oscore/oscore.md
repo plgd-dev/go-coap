@@ -212,19 +212,21 @@ such as by ending an EDHOC handshake, it sets `ErrorResponse.Retain`: UDP then
 keeps the ACK in its bounded response cache and repeats it for the
 retransmissions without running the hook again, also when its first write
 failed, and ignores a duplicate of a Non-confirmable request. A retransmission
-whose response the cache did not keep, or has evicted, gets none, and the hook
-does not run again. Without `Retain`, such as for a request that names no
-pending handshake, a retransmission runs the hook again, and the rejection is
-not cached. When the OSCORE processing of a request fails after the hook
-processed its EDHOC option, as for a combined request whose EDHOC part
-completed a session and whose OSCORE ciphertext is invalid, the error wraps
-`ErrCombinedRequestFailed`, and UDP treats it as a response with `Retain`: a
-retransmission gets the same OSCORE error response, or none if the first got
-none. The EDHOC hook also wraps it around its error for an EDHOC error message
-in place of `message_3` that ended a handshake, so that a delayed copy cannot
-end a later handshake that reuses its `C_R`. Only a 4.xx or 5.xx code is sent.
-A go-coap client accepts only 4.00, 4.01 and 4.02 unprotected in answer to an
-OSCORE request (RFC 8613), so it drops an unprotected 5.00.
+whose response the cache did not keep, has evicted or has replaced with that of
+another exchange, gets none, and the hook does not run again. Without `Retain`,
+such as for a request that names no pending handshake, a retransmission runs
+the hook again, and the rejection is not cached. When the OSCORE processing of
+a request fails after the hook processed its EDHOC option, as for a combined
+request whose EDHOC part completed a session and whose OSCORE ciphertext is
+invalid, the error wraps `ErrCombinedRequestFailed`, and UDP treats it as a
+response with `Retain`: a retransmission gets the same OSCORE error response,
+or none if the first got none. The EDHOC hook also wraps it around its error
+for an EDHOC error message in place of `message_3` that ended a handshake, so
+that a copy cannot end a later handshake that reuses its `C_R`. UDP keeps such
+a request recorded for `EXCHANGE_LIFETIME` (247 seconds, RFC 7252) after it was
+handled; a copy that arrives later runs the hook again. Only a 4.xx or 5.xx
+code is sent. A go-coap client accepts only 4.00, 4.01 and 4.02 unprotected in
+answer to an OSCORE request (RFC 8613), so it drops an unprotected 5.00.
 
 The hook runs before a server's `RequestMonitor` sees the request. For a
 combined request, the EDHOC session and its OSCORE context therefore exist

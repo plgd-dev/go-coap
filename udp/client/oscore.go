@@ -88,6 +88,12 @@ type udpOSCORERequest struct {
 	// from the response cache, which can hold a response that another
 	// exchange left under the same Message ID.
 	silent bool
+	// response is the digest of the response cached for a rejected request,
+	// when hasResponse is set. A copy of the request gets the cached
+	// response only while it is that one, not one that another exchange
+	// stored under the same Message ID after the cache dropped it.
+	response    [sha256.Size]byte
+	hasResponse bool
 }
 
 type udpOSCOREResponse struct {
@@ -970,6 +976,9 @@ func (cc *Conn) beginOSCORERequest(req *pool.Message, digest [sha256.Size]byte) 
 	if cached.inFlight || cached.silent {
 		return true, nil
 	}
+	if cached.hasResponse {
+		return true, cc.retransmitRejectedOSCOREResponse(req, cached.response)
+	}
 	return true, cc.retransmitOSCOREResponse(req, cached.acknowledged)
 }
 
@@ -1170,7 +1179,9 @@ func (cc *Conn) sendOSCOREProcessingErrorResponse(req, resp *pool.Message, prote
 }
 
 // responseCached reports whether the response cache holds resp as the
-// response to the peer's message ID mid.
+// response to the peer's message ID mid. If it does, it records the digest of
+// resp for the protected request mid being processed, so that its copies get
+// only that response.
 func (cc *Conn) responseCached(mid int32, resp *pool.Message) bool {
 	want, err := resp.MarshalWithEncoder(coder.DefaultCoder)
 	if err != nil {
@@ -1183,7 +1194,41 @@ func (cc *Conn) responseCached(mid int32, resp *pool.Message) bool {
 		return false
 	}
 	got, err := held.MarshalWithEncoder(coder.DefaultCoder)
-	return err == nil && bytes.Equal(got, want)
+	if err != nil || !bytes.Equal(got, want) {
+		return false
+	}
+	cc.oscoreMu.Lock()
+	if request, exists := cc.oscoreRequests[mid]; exists && request.inFlight {
+		request.response, request.hasResponse = sha256.Sum256(want), true
+		cc.oscoreRequests[mid] = request
+	}
+	cc.oscoreMu.Unlock()
+	return true
+}
+
+// retransmitRejectedOSCOREResponse answers a copy of a rejected protected
+// request with the response cached for it, whose digest is response. It
+// sends nothing when the cache no longer holds that response, also when it
+// holds one that another exchange stored under the same Message ID.
+func (cc *Conn) retransmitRejectedOSCOREResponse(req *pool.Message, response [sha256.Size]byte) error {
+	resp := cc.AcquireMessage(req.Context())
+	defer cc.ReleaseMessage(resp)
+	ok, err := cc.getResponseFromCache(req.MessageID(), resp)
+	if err != nil {
+		return fmt.Errorf("load cached OSCORE response: %w", err)
+	}
+	if !ok {
+		return nil
+	}
+	data, err := resp.MarshalWithEncoder(coder.DefaultCoder)
+	if err != nil {
+		return fmt.Errorf("marshal cached OSCORE response: %w", err)
+	}
+	if sha256.Sum256(data) != response {
+		return nil
+	}
+	resp.SetControlMessage(cc.responseControlMessage(req.ControlMessage()))
+	return cc.session.WriteMessage(resp)
 }
 
 // retransmitOSCOREResponse answers a retransmitted protected request with its
