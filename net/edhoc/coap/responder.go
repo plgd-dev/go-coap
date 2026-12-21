@@ -741,7 +741,9 @@ func (r *Responder) complete(
 // a monitor that refuses the request cannot undo the session, its context
 // or Established, so a server that admits sessions in a monitor must decide
 // in Config.GetConfig or Config.PeerCredential instead, or not install the
-// hook.
+// hook. With UDP Outer Blockwise, the monitor sees each protected outer
+// block before reassembly, and not the reassembled request, which reaches
+// the hook without the monitor.
 func (r *Responder) IncomingRequestHook(processor *oscore.Processor, request message.Message) (message.Message, error) {
 	if !request.Options.HasOption(message.EDHOC) {
 		return request, nil

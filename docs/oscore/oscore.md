@@ -214,6 +214,10 @@ before the monitor runs, and a monitor that refuses the request cannot undo
 them. A server that admits EDHOC sessions selectively must decide in
 `Config.GetConfig` or `Config.PeerCredential`, or not install the hook. A
 separate `message_3` POST to `/.well-known/edhoc` is seen by the monitor first.
+With UDP Outer Blockwise, the monitor sees each protected outer block first,
+before reassembly and the hook, so it can refuse a block by its peer or outer
+options before a session exists, but not by the decrypted request. The
+reassembled request then reaches the hook without the monitor.
 
 For incoming requests using UDP Outer Blockwise, the server reassembles the
 outer blocks before OSCORE processing. The hook therefore receives the
