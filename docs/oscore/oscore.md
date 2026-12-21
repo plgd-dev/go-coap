@@ -182,7 +182,9 @@ request is decrypted and applies only the RFC 8613 error handling when
 decryption fails. The hook owner is responsible for expiring or removing such
 contexts with `RemoveContext` if they are no longer useful.
 
-The Processor provides the hook point, not an RFC 9668 EDHOC implementation.
+The Processor provides the hook point, not an RFC 9668 EDHOC implementation;
+`net/edhoc/coap` provides one in `Responder.IncomingRequestHook`, together with
+the `/.well-known/edhoc` handler and the Initiator.
 For a combined request, the hook implementer must perform the RFC 9668
 Section 3.3.1 processing, in particular:
 
@@ -205,6 +207,17 @@ the RFC 9668 EDHOC error message (code 1, with
 `application/edhoc+cbor-seq`, unprotected). Applications requiring that
 protocol-specific error response must provide that response path separately;
 the generic hook-error mapping does not satisfy this EDHOC requirement.
+
+The hook runs before a server's `RequestMonitor` sees the request. For a
+combined request, the EDHOC session and its OSCORE context therefore exist
+before the monitor runs, and a monitor that refuses the request cannot undo
+them. A server that admits EDHOC sessions selectively must decide in
+`Config.GetConfig` or `Config.PeerCredential`, or not install the hook. A
+separate `message_3` POST to `/.well-known/edhoc` is seen by the monitor first.
+With UDP Outer Blockwise, the monitor sees each protected outer block first,
+before reassembly and the hook, so it can refuse a block by its peer or outer
+options before a session exists, but not by the decrypted request. The
+reassembled request then reaches the hook without the monitor.
 
 For incoming requests using UDP Outer Blockwise, the server reassembles the
 outer blocks before OSCORE processing. The hook therefore receives the

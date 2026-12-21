@@ -235,6 +235,8 @@ var (
 	AppJSONMergePatch       MediaType = 52    // application/merge-patch+json (RFC7396)
 	AppCBOR                 MediaType = 60    // application/cbor (RFC 7049)
 	AppCWT                  MediaType = 61    // application/cwt
+	AppEDHOCCBORSeq         MediaType = 64    // application/edhoc+cbor-seq (RFC 9528)
+	AppCIDEDHOCCBORSeq      MediaType = 65    // application/cid-edhoc+cbor-seq (RFC 9528)
 	AppCoseEncrypt          MediaType = 96    // application/cose; cose-type="cose-encrypt" (RFC 8152)
 	AppCoseMac              MediaType = 97    // application/cose; cose-type="cose-mac" (RFC 8152)
 	AppCoseSign             MediaType = 98    // application/cose; cose-type="cose-sign" (RFC 8152)
@@ -272,6 +274,8 @@ var mediaTypeToString = map[MediaType]string{
 	AppJSONMergePatch:       "application/merge-patch+json",
 	AppCBOR:                 "application/cbor",
 	AppCWT:                  "application/cwt",
+	AppEDHOCCBORSeq:         "application/edhoc+cbor-seq",
+	AppCIDEDHOCCBORSeq:      "application/cid-edhoc+cbor-seq",
 	AppCoseEncrypt:          "application/cose; cose-type=\"cose-encrypt\"",
 	AppCoseMac:              "application/cose; cose-type=\"cose-mac\"",
 	AppCoseSign:             "application/cose; cose-type=\"cose-sign\"",

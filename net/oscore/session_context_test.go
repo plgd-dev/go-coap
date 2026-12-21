@@ -769,3 +769,107 @@ func TestProcessorRetiredSessionKeysAreBounded(t *testing.T) {
 		t.Fatalf("re-adding a sender key past the retired limit: error %v, want it no longer recognized", err)
 	}
 }
+
+func TestHasRecipientID(t *testing.T) {
+	now := time.Unix(1000, 0)
+	processor, err := NewProcessor(ProcessorConfig{SessionContextLimit: 4, SessionContextLifetime: time.Minute})
+	if err != nil {
+		t.Fatal(err)
+	}
+	processor.now = func() time.Time { return now }
+	withIDContext := sessionConfig(2)
+	withIDContext.IDContext = []byte{9}
+	withIDContext.UnsafeVolatileSenderSequence = true
+	withIDContext.AcceptReplayStateLoss = true
+	static, err := NewContext(withIDContext)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = processor.AddContext(static); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = processor.AddSessionContext(sessionConfig(1)); err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		id   []byte
+		want bool
+	}{
+		{[]byte{1, 0xff}, true},
+		{[]byte{2, 0xff}, true}, // with an ID Context
+		{[]byte{1}, false},      // a Sender ID
+		{[]byte{3, 0xff}, false},
+		{nil, false},
+	} {
+		if got := processor.HasRecipientID(test.id); got != test.want {
+			t.Errorf("HasRecipientID(%x) = %t, want %t", test.id, got, test.want)
+		}
+	}
+	now = now.Add(time.Minute)
+	if processor.HasRecipientID([]byte{1, 0xff}) {
+		t.Error("HasRecipientID is true for an expired session context")
+	}
+	if err = processor.RemoveContext([]byte{2, 0xff}, []byte{9}); err != nil {
+		t.Fatal(err)
+	}
+	if processor.HasRecipientID([]byte{2, 0xff}) {
+		t.Error("HasRecipientID is true for a removed context")
+	}
+}
+
+// RemoveContextInstance removes a context only while it is the one
+// configured for its Recipient ID and ID Context.
+func TestProcessorRemoveContextInstance(t *testing.T) {
+	processor, err := NewProcessor(ProcessorConfig{SessionContextLimit: 4, SessionContextLifetime: time.Minute})
+	if err != nil {
+		t.Fatal(err)
+	}
+	added, err := processor.AddSessionContext(sessionConfig(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = processor.RemoveContext(added.RecipientID(), nil); err != nil {
+		t.Fatal(err)
+	}
+	replacementConfig := sessionConfig(2)
+	replacementConfig.RecipientID = added.RecipientID()
+	replacementConfig.UnsafeVolatileSenderSequence = true
+	replacementConfig.AcceptReplayStateLoss = true
+	replacement, err := NewContext(replacementConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = processor.AddContext(replacement); err != nil {
+		t.Fatal(err)
+	}
+	if err = processor.RemoveContextInstance(added); !errors.Is(err, ErrNoSecurityContext) {
+		t.Fatalf("RemoveContextInstance of a replaced context error = %v, want ErrNoSecurityContext", err)
+	}
+	if !processor.HasRecipientID(replacement.RecipientID()) {
+		t.Fatal("RemoveContextInstance removed the context that replaced it")
+	}
+	if err = processor.RemoveContextInstance(replacement); err != nil {
+		t.Fatal(err)
+	}
+	if processor.HasRecipientID(replacement.RecipientID()) {
+		t.Fatal("RemoveContextInstance kept the configured context")
+	}
+	// A session context it removes is retired like one RemoveContext
+	// removes: its keys cannot be added again.
+	session, err := processor.AddSessionContext(sessionConfig(3))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = processor.RemoveContextInstance(session); err != nil {
+		t.Fatal(err)
+	}
+	if _, retired := processor.retiredSessions[session.senderContextFingerprint]; !retired {
+		t.Fatal("RemoveContextInstance did not retire the session context's sender key")
+	}
+	if _, err = processor.AddSessionContext(sessionConfig(3)); err == nil {
+		t.Fatal("AddSessionContext accepted the keys of a retired session context")
+	}
+	if err = processor.RemoveContextInstance(nil); !errors.Is(err, ErrNoSecurityContext) {
+		t.Fatalf("RemoveContextInstance(nil) error = %v, want ErrNoSecurityContext", err)
+	}
+}

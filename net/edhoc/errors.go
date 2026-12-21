@@ -150,6 +150,22 @@ func isErrorMessage(msg []byte) bool {
 	return ok && (m == 0 || m == 1)
 }
 
+// ParseErrorMessage decodes an EDHOC error message (RFC 9528, Section 6),
+// such as one a CoAP server receives with a C_R after the handshake is over.
+// It fails if msg is not a well-formed error message. A PeerError with Code
+// 0, which RFC 9528 reserves for success and forbids in the exchange, is
+// returned as it was received.
+func ParseErrorMessage(msg []byte) (*PeerError, error) {
+	err := parseErrorMessage(msg)
+	if pe, ok := err.(*PeerError); ok { //nolint:errorlint // parseErrorMessage returns it unwrapped.
+		return pe, nil
+	}
+	if err == nil {
+		return nil, errors.New("edhoc: malformed error message")
+	}
+	return nil, err
+}
+
 // parseErrorMessage decodes an error message.
 func parseErrorMessage(msg []byte) error {
 	d := cbor.NewDecoder(msg)

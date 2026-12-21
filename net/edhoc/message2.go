@@ -52,9 +52,8 @@ func (r *Responder) writeMessage2(ead []EAD) ([]byte, error) {
 	if signs {
 		h.prk3e2m = h.prk2e
 	} else {
-		key := h.staticKey()
 		var gRX []byte
-		gRX, err = key.ECDH(h.peerEph)
+		gRX, err = h.staticDH()
 		if err != nil {
 			return nil, wrapf(err, "computing G_RX")
 		}
@@ -71,7 +70,7 @@ func (r *Responder) writeMessage2(ead []EAD) ([]byte, error) {
 	}
 	sigOrMAC := mac2
 	if signs {
-		sigOrMAC, err = h.suite.Sign(h.signer(), toBeSigned(cred.ID, h.th2, cred.Raw, eadRaw, mac2))
+		sigOrMAC, err = h.sign(toBeSigned(cred.ID, h.th2, cred.Raw, eadRaw, mac2))
 		if err != nil {
 			return nil, wrapf(err, "signing message_2")
 		}
@@ -164,6 +163,9 @@ func (i *Initiator) readMessage2(ctx context.Context, msg []byte) ([]EAD, error)
 	if err != nil {
 		return nil, wrapf(err, "malformed PLAINTEXT_2: C_R")
 	}
+	// C_R is kept even when message_2 fails from here on, so that the
+	// error message can be sent to the Responder's C_R (PeerConnID).
+	h.cR = bytes.Clone(cR)
 	p, err := readPlaintext(d, "2", "R")
 	if err != nil {
 		return nil, err
@@ -171,7 +173,6 @@ func (i *Initiator) readMessage2(ctx context.Context, msg []byte) ([]EAD, error)
 	if bytes.Equal(cR, h.cI) {
 		return nil, failf("C_R is the same as C_I")
 	}
-	h.cR = bytes.Clone(cR)
 
 	signs := h.cfg.Method.responderSigns()
 	accepted, err := h.acceptEAD(p.ead)

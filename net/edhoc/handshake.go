@@ -127,6 +127,28 @@ func (h *handshake) checkSigOrMAC(signs bool, peerKey crypto.PublicKey, p plaint
 	return nil
 }
 
+// staticDH computes the static Diffie-Hellman secret with the application's
+// DHKey, which may call Close: the handshake then ends with ErrWrongState
+// and the secret is erased.
+func (h *handshake) staticDH() ([]byte, error) {
+	secret, err := h.staticKey().ECDH(h.peerEph)
+	if h.closed {
+		clear(secret)
+		return nil, ErrWrongState
+	}
+	return secret, err
+}
+
+// sign signs msg with the application's key, which may call Close: the
+// handshake then ends with ErrWrongState.
+func (h *handshake) sign(msg []byte) ([]byte, error) {
+	sig, err := h.suite.Sign(h.signer(), msg)
+	if h.closed {
+		return nil, ErrWrongState
+	}
+	return sig, err
+}
+
 // lookupPeer asks the application for the peer's credential and returns the
 // authentication key in it: a signature key if the peer signs, otherwise a
 // static DH key.

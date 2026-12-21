@@ -72,6 +72,18 @@ var suiteNames = map[Suite]string{
 	Suite24: "A256GCM, SHA-384, 16, P-384, ES384",
 }
 
+// MaxOSCOREIDLength returns the length of the longest connection identifier
+// that can be an OSCORE Sender ID with the application AEAD algorithm of s:
+// its nonce length minus 6 bytes (RFC 8613, Section 3.3). It is 0 for a
+// suite this package does not implement.
+func (s Suite) MaxOSCOREIDLength() int {
+	suite, ok := suiteByID(s)
+	if !ok {
+		return 0
+	}
+	return suite.AppNonceSize() - 6
+}
+
 // String returns the suite's label and, for a suite this package implements,
 // its algorithms, such as "suite 2 (AES-CCM-16-64-128, SHA-256, 8, P-256,
 // ES256)".
@@ -227,8 +239,14 @@ func (c *Config) checkKey(initiator bool) error {
 	if pub == nil {
 		return errors.New("edhoc: static DH authentication needs a Key that implements DHKey")
 	}
-	if c.Credential.PublicKey != nil && !samePublicKey(pub, c.Credential.PublicKey) {
-		return errors.New("edhoc: Key does not match the public key in Credential")
+	if c.Credential.PublicKey != nil {
+		// A typed nil or incomplete key would make the comparison panic.
+		if _, err := clonePublicKey(c.Credential.PublicKey); err != nil {
+			return fmt.Errorf("edhoc: unusable public key in Credential: %w", err)
+		}
+		if !samePublicKey(pub, c.Credential.PublicKey) {
+			return errors.New("edhoc: Key does not match the public key in Credential")
+		}
 	}
 	if !initiator {
 		for _, s := range c.Suites {

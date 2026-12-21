@@ -932,3 +932,23 @@ func TestStringOptionLengthIsCheckedBeforeBufferSize(t *testing.T) {
 		})
 	}
 }
+
+func TestEDHOCMediaTypes(t *testing.T) {
+	for _, test := range []struct {
+		mt   MediaType
+		num  int32
+		name string
+	}{
+		{AppEDHOCCBORSeq, 64, "application/edhoc+cbor-seq"},
+		{AppCIDEDHOCCBORSeq, 65, "application/cid-edhoc+cbor-seq"},
+	} {
+		require.Equal(t, MediaType(test.num), test.mt)
+		require.Equal(t, test.name, test.mt.String())
+		mt, err := ToMediaType(test.name)
+		require.NoError(t, err)
+		require.Equal(t, test.mt, mt)
+		mt, err = MediaTypeFromNumber(test.num)
+		require.NoError(t, err)
+		require.Equal(t, test.mt, mt)
+	}
+}

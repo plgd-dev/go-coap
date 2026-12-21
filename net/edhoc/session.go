@@ -20,9 +20,12 @@ const labelKeyUpdate = 11
 // A Session is the result of a completed EDHOC handshake. Keys for the
 // application are derived from it with Exporter or OSCORE.
 //
-// The Initiator should not store the session or its keys, or send protected
-// application data, until it has received message_4 or a message protected
-// with a derived key from the Responder (RFC 9528, Section 5.4.2).
+// The Initiator has authenticated the Responder once WriteMessage3
+// succeeds, and may then send protected application data, as the combined
+// request does (RFC 9668). It should not store the session or its keys
+// persistently until it has received message_4 or a message protected with
+// a derived key from the Responder, which confirms that the Responder has
+// the keys (RFC 9528, Section 5.4.2).
 //
 // Call Close once the application no longer needs to derive keys from the
 // session. A Session is safe for concurrent use.
@@ -119,7 +122,7 @@ func (s *Session) OSCORE() (*OSCOREParams, error) {
 	if s.prkExporter == nil {
 		return nil, ErrWrongState
 	}
-	if n := s.suite.AppNonceSize() - 6; len(s.cI) > n || len(s.cR) > n {
+	if n := Suite(s.suite.ID).MaxOSCOREIDLength(); len(s.cI) > n || len(s.cR) > n {
 		return nil, fmt.Errorf("edhoc: a connection identifier is longer than %d bytes and cannot be an OSCORE ID", n)
 	}
 	secret, err := s.exporter(exporterOSCOREMasterSecret, nil, s.suite.AppKeySize)
