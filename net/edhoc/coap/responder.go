@@ -769,8 +769,12 @@ func (r *Responder) IncomingRequestHook(processor *oscore.Processor, request mes
 		// An error message in place of message_3 ends the handshake and is
 		// not answered with one (RFC 9528, Section 6), also in a request
 		// that is malformed otherwise.
+		// When it ends one, a copy of the request must not end a later
+		// handshake that reuses its C_R, so the error is retained
+		// (oscore.ErrCombinedRequestFailed).
 		if option.SenderIDSet && r.take(option.SenderID, "") != nil {
 			r.release(option.SenderID)
+			return message.Message{}, fmt.Errorf("%w: %w", oscore.ErrCombinedRequestFailed, errCombinedErrorMessage)
 		}
 		return message.Message{}, errCombinedErrorMessage
 	}

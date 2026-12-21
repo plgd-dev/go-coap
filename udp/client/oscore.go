@@ -82,6 +82,11 @@ type udpOSCORERequest struct {
 	// acknowledged is set once an Empty ACK to the request was cached, so
 	// that a retransmission is acknowledged also after the cache evicted it.
 	acknowledged bool
+	// silent is set for a rejected request that stays recorded without a
+	// cached response, so that a copy of it is ignored instead of answered
+	// from the response cache, which can hold a response that another
+	// exchange left under the same Message ID.
+	silent bool
 }
 
 type udpOSCOREResponse struct {
@@ -867,14 +872,14 @@ func (cc *Conn) processIncomingOSCORERequest(req *pool.Message, datagram []byte)
 	}
 	digest := sha256.Sum256(datagram)
 	protected := req.HasOption(message.OSCORE)
-	processed := false
+	processed, silent := false, false
 	if protected {
 		handled, err := cc.beginOSCORERequest(req, digest)
 		if handled || err != nil {
 			return handled, err
 		}
 		defer func() {
-			cc.finishOSCORERequest(req.MessageID(), digest, processed)
+			cc.finishOSCORERequest(req.MessageID(), digest, processed, silent)
 		}()
 	}
 
@@ -888,6 +893,7 @@ func (cc *Conn) processIncomingOSCORERequest(req *pool.Message, datagram []byte)
 		cc.debugOSCORERequestf(req, "request rejected: protected=%v responded=%v cached=%v err=%v responseErr=%v",
 			protected, responded, cached, err, responseErr)
 		processed = rejectedRequestProcessed(req.Type(), err, responded, cached, responseErr)
+		silent = processed && !cached
 		if responded {
 			cc.errors(fmt.Errorf("cannot process incoming OSCORE request: %w", err))
 			return true, responseErr
@@ -960,13 +966,16 @@ func (cc *Conn) beginOSCORERequest(req *pool.Message, digest [sha256.Size]byte) 
 		return false, fmt.Errorf("%w: Message ID reused for different protected request",
 			oscore.ErrInvalidOSCOREMessage)
 	}
-	if cached.inFlight {
+	if cached.inFlight || cached.silent {
 		return true, nil
 	}
 	return true, cc.retransmitOSCOREResponse(req, cached.acknowledged)
 }
 
-func (cc *Conn) finishOSCORERequest(mid int32, digest [sha256.Size]byte, processed bool) {
+// finishOSCORERequest ends the processing of the protected request mid: it
+// stays recorded for its copies if processed, without being answered from
+// the response cache if silent, and is forgotten otherwise.
+func (cc *Conn) finishOSCORERequest(mid int32, digest [sha256.Size]byte, processed, silent bool) {
 	cc.oscoreMu.Lock()
 	defer cc.oscoreMu.Unlock()
 	if request, exists := cc.oscoreRequests[mid]; exists && request.digest == digest {
@@ -975,6 +984,7 @@ func (cc *Conn) finishOSCORERequest(mid int32, digest [sha256.Size]byte, process
 			return
 		}
 		request.inFlight = false
+		request.silent = silent
 		request.expires = time.Now().Add(ExchangeLifetime)
 		cc.oscoreRequests[mid] = request
 	}
@@ -1136,21 +1146,25 @@ func setReplayRecoveryEcho(processingErr error, resp *pool.Message) error {
 func (cc *Conn) sendOSCOREProcessingErrorResponse(req, resp *pool.Message, protected, cache bool) (bool, error) {
 	resp.SetControlMessage(cc.responseControlMessage(req.ControlMessage()))
 	cached := false
+	var cacheErr error
 	if cache && req.Type() == message.Confirmable {
 		if err := cc.addResponseToCache(req.MessageID(), resp); err != nil {
-			return false, fmt.Errorf("cache OSCORE processing-error response: %w", err)
+			// The response is still sent once: a retained failure keeps
+			// its request recorded, and its retransmissions get nothing.
+			cacheErr = fmt.Errorf("cache OSCORE processing-error response: %w", err)
+		} else {
+			// A cache may choose not to keep a response it stores (see
+			// WithResponseMessageCache).
+			cached = cc.responseCached(req.MessageID())
 		}
-		// A cache may choose not to keep a response it stores (see
-		// WithResponseMessageCache).
-		cached = cc.responseCached(req.MessageID())
 	}
 	if err := cc.session.WriteMessage(resp); err != nil {
 		if protected {
-			return cached, fmt.Errorf("send protected replay recovery response: %w", err)
+			return cached, errors.Join(cacheErr, fmt.Errorf("send protected replay recovery response: %w", err))
 		}
-		return cached, fmt.Errorf("send OSCORE processing-error response: %w", err)
+		return cached, errors.Join(cacheErr, fmt.Errorf("send OSCORE processing-error response: %w", err))
 	}
-	return cached, nil
+	return cached, cacheErr
 }
 
 // responseCached reports whether the response cache holds a response to the

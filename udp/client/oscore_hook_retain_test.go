@@ -5,6 +5,7 @@ import (
 	"errors"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
@@ -37,6 +38,7 @@ func TestOSCOREHookErrorResponseRetain(t *testing.T) {
 		{name: "retain after a failed write", retain: true, typ: message.Confirmable, writeErr: errors.New("cannot write"), wantCalls: 1, wantWritten: 1},
 		{name: "retain non-confirmable", retain: true, typ: message.NonConfirmable, wantCalls: 1, wantWritten: 1},
 		{name: "retain not kept by the cache", retain: true, typ: message.Confirmable, cache: discardingResponseCache{}, wantCalls: 1, wantWritten: 1},
+		{name: "retain with a cache that fails to store", retain: true, typ: message.Confirmable, cache: storeFailingCache{}, wantCalls: 1, wantWritten: 1},
 		{name: "retain not kept by the cache after a failed write", retain: true, typ: message.Confirmable, writeErr: errors.New("cannot write"), cache: discardingResponseCache{}, wantCalls: 1, wantWritten: 0},
 		{name: "no retain", typ: message.Confirmable, wantCalls: 2, wantWritten: 2},
 		{name: "no retain after a failed write", typ: message.Confirmable, writeErr: errors.New("cannot write"), wantCalls: 2, wantWritten: 1},
@@ -122,9 +124,13 @@ func TestOSCORECombinedRequestFailureRetained(t *testing.T) {
 		edhocOption    bool
 		errorResponses bool
 		cache          MessageCache
-		wantCalls      int32
-		wantWritten    int
+		// staleResponse is a response that another exchange left in the
+		// cache under the Message ID of the request.
+		staleResponse bool
+		wantCalls     int32
+		wantWritten   int
 	}{
+		{name: "confirmable without a response and a stale cached one", typ: message.Confirmable, edhocOption: true, staleResponse: true, wantCalls: 1, wantWritten: 0},
 		{name: "confirmable", typ: message.Confirmable, edhocOption: true, errorResponses: true, wantCalls: 1, wantWritten: 2},
 		{name: "confirmable not kept by the cache", typ: message.Confirmable, edhocOption: true, errorResponses: true, cache: discardingResponseCache{}, wantCalls: 1, wantWritten: 1},
 		{name: "confirmable without a response", typ: message.Confirmable, edhocOption: true, wantCalls: 1, wantWritten: 0},
@@ -153,6 +159,15 @@ func TestOSCORECombinedRequestFailureRetained(t *testing.T) {
 			}
 			cc := NewConnWithOpts(session, &cfg, opts...)
 			defer cc.Close()
+			if test.staleResponse {
+				stale := cc.AcquireMessage(context.Background())
+				stale.SetCode(codes.Content)
+				stale.SetType(message.Acknowledgement)
+				stale.SetMessageID(0x2346)
+				stale.SetToken(message.Token{0x01})
+				require.NoError(t, cc.addResponseToCache(0x2346, stale))
+				cc.ReleaseMessage(stale)
+			}
 
 			value, err := oscore.OptionValue{PartialIV: []byte{1}, SenderID: []byte{1}, SenderIDSet: true}.MarshalBinary()
 			require.NoError(t, err)
@@ -182,3 +197,12 @@ func TestOSCORECombinedRequestFailureRetained(t *testing.T) {
 		})
 	}
 }
+
+// storeFailingCache fails to store any response.
+type storeFailingCache struct{}
+
+func (storeFailingCache) Load(string, *pool.Message) (bool, error) { return false, nil }
+
+func (storeFailingCache) Store(string, *pool.Message) error { return errors.New("cannot store") }
+
+func (storeFailingCache) CheckExpirations(time.Time) {}

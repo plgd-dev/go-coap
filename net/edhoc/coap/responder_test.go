@@ -530,6 +530,7 @@ func TestIncomingRequestHookErrorMessage(t *testing.T) {
 			Payload: payload,
 		})
 		require.ErrorIs(t, err, errCombinedErrorMessage, "%x", payload)
+		require.ErrorIs(t, err, oscore.ErrCombinedRequestFailed, "the handshake ends, so a copy must not end another: %x", payload)
 		_, ok := oscore.ErrorResponseFrom(err)
 		require.False(t, ok, "an error message is not answered with one: %x", payload)
 		require.Empty(t, f.responder.pending, "the handshake ends")
@@ -548,6 +549,7 @@ func TestIncomingRequestHookErrorMessage(t *testing.T) {
 			Payload: []byte{0x01},
 		})
 		require.ErrorIs(t, err, errCombinedErrorMessage)
+		require.NotErrorIs(t, err, oscore.ErrCombinedRequestFailed, "no handshake ends")
 		_, ok := oscore.ErrorResponseFrom(err)
 		require.False(t, ok)
 	}

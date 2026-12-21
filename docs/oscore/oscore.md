@@ -220,9 +220,11 @@ processed its EDHOC option, as for a combined request whose EDHOC part
 completed a session and whose OSCORE ciphertext is invalid, the error wraps
 `ErrCombinedRequestFailed`, and UDP treats it as a response with `Retain`: a
 retransmission gets the same OSCORE error response, or none if the first got
-none. Only a 4.xx or 5.xx code is sent. A go-coap client accepts only 4.00,
-4.01 and 4.02 unprotected in answer to an OSCORE request (RFC 8613), so it
-drops an unprotected 5.00.
+none. The EDHOC hook also wraps it around its error for an EDHOC error message
+in place of `message_3` that ended a handshake, so that a delayed copy cannot
+end a later handshake that reuses its `C_R`. Only a 4.xx or 5.xx code is sent.
+A go-coap client accepts only 4.00, 4.01 and 4.02 unprotected in answer to an
+OSCORE request (RFC 8613), so it drops an unprotected 5.00.
 
 The hook runs before a server's `RequestMonitor` sees the request. For a
 combined request, the EDHOC session and its OSCORE context therefore exist
@@ -262,7 +264,8 @@ request to a multicast or broadcast address and, when the destination of the
 datagram is not known (on Windows, which gives no control messages), any
 request to a listener that is bound to a group address or has joined a
 multicast group. A broadcast to a wildcard listener that has joined no group
-cannot be told apart then, so it gets the 4.00.
+cannot be told apart then, so it gets the 4.00, or the error response of an
+`IncomingRequestHook` to a protected request, such as an EDHOC error message.
 
 Without a hook, the option is not in `message.CoapOptionDefs`, so under
 `PlaintextAllowed` a plaintext request carrying it is rejected as an

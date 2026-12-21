@@ -28,16 +28,20 @@ var (
 	// protected request whose response a consumer, such as Do, still waits
 	// for keeps its token until the consumer is done, however long it waits.
 	ErrTokenInUse = errors.New("token of an outstanding OSCORE request")
-	// ErrCombinedRequestFailed marks the failure of the OSCORE processing of
-	// a request whose EDHOC option an IncomingRequestHook processed and
-	// removed, such as an RFC 9668 combined request whose EDHOC part
-	// completed a session. A hook that leaves the option in place fails the
-	// request with ErrUnprocessedEDHOCOption instead.
-	// The hook changed its state for the request, so UDP treats the failure
-	// as a hook error response with ErrorResponse.Retain: it repeats its
-	// response, if any, to the retransmissions instead of running the hook
-	// again, which would find no handshake.
-	ErrCombinedRequestFailed = errors.New("OSCORE processing failed after the EDHOC option was processed")
+	// ErrCombinedRequestFailed marks the failure of a request whose EDHOC
+	// part changed the state of the IncomingRequestHook, such as by ending
+	// an EDHOC handshake. The Processor wraps it around a failure of the
+	// OSCORE processing after the hook processed and removed the EDHOC
+	// option, as for an RFC 9668 combined request whose EDHOC part completed
+	// a session; a hook that leaves the option in place fails the request
+	// with ErrUnprocessedEDHOCOption instead. A hook wraps it in its own
+	// error when it changed its state for a request it rejects without a
+	// response, such as on an EDHOC error message in place of message_3.
+	// Running the hook again for a copy of the request would answer
+	// differently, so UDP treats the failure as a hook error response with
+	// ErrorResponse.Retain: a retransmission gets the cached response, or
+	// none, and the hook does not run again.
+	ErrCombinedRequestFailed = errors.New("combined request failed after its EDHOC part changed the hook state")
 )
 
 type replayRecoveryRequiredError struct {
