@@ -571,3 +571,69 @@ func TestPlaintextRequestAfterRefusedObservation(t *testing.T) {
 	}, 5*time.Second, 10*time.Millisecond)
 	require.False(t, cc.requiresOSCOREResponse(token))
 }
+
+// TestPlaintextRequestRejectedWhileMonitorDroppedError: a RequestMonitor runs
+// after a response is unprotected, so it can drop an accepted unprotected
+// 4.01, sent as a separate response, to a protected request that Do still
+// waits for. The token of that request stays in use until Do returns.
+func TestPlaintextRequestRejectedWhileMonitorDroppedError(t *testing.T) {
+	session := newGatedSession()
+	t.Cleanup(func() { _ = session.Close() })
+	cc := newPlaintextTokenConnOnSession(t, session, func(*Config) {},
+		WithRequestMonitor(func(_ *Conn, msg *pool.Message) (bool, error) {
+			return msg.Code() == codes.Unauthorized, nil
+		}))
+	h := &exchangeHarness{cc: cc, session: session}
+	token := message.Token{0x5c}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		req := cc.AcquireMessage(ctx)
+		defer cc.ReleaseMessage(req)
+		req.SetCode(codes.GET)
+		req.SetToken(token)
+		if err := req.SetPath("/resource"); err != nil {
+			done <- err
+			return
+		}
+		resp, err := cc.Do(req)
+		if resp != nil {
+			cc.ReleaseMessage(resp)
+		}
+		done <- err
+	}()
+	request := receiveWrite(t, h)
+	require.True(t, request.HasOption(message.OSCORE))
+	// A separate response: the empty ACK ends the retransmission of the
+	// request, then the 4.01 comes as a Confirmable message of its own.
+	require.NoError(t, cc.Process(nil, marshalWithMID(t, message.Acknowledgement, codes.Empty,
+		request.MessageID(), nil, nil, nil)))
+	require.Eventually(t, func() bool {
+		cc.oscoreMu.Lock()
+		defer cc.oscoreMu.Unlock()
+		for record := cc.oscoreExchanges[string(token)].record; record != nil; record = record.previous {
+			if record.state == udpOSCOREExchangePending {
+				return false
+			}
+		}
+		return true
+	}, 5*time.Second, time.Millisecond, "the request was not recorded as sent")
+	require.NoError(t, cc.Process(nil, marshalWithMID(t, message.Confirmable, codes.Unauthorized,
+		0x5c5c, token, nil, nil)))
+	cc.oscoreMu.Lock()
+	exchange := cc.oscoreExchanges[string(token)]
+	cc.oscoreMu.Unlock()
+	require.True(t, exchange.answered)
+	select {
+	case err := <-done:
+		require.FailNow(t, "Do returned after the dropped 4.01", "%v", err)
+	default:
+	}
+	require.ErrorIs(t, protectPlaintextRequest(t, cc, token), oscore.ErrTokenInUse)
+	require.True(t, cc.requiresOSCOREResponse(token))
+
+	cancel()
+	require.ErrorIs(t, <-done, context.Canceled)
+	require.NoError(t, protectPlaintextRequest(t, cc, token))
+}
