@@ -419,14 +419,23 @@ func poolMessageToOSCOREMessage(msg *pool.Message) (message.Message, error) {
 	}, nil
 }
 
+// writeProtectedRequest protects req and writes it. An error before the write,
+// such as oscore.ErrTokenInUse, is a client.RequestNotSentError, so a
+// tokenless Do that gets it does not block later tokenless requests.
 func (cc *Conn) writeProtectedRequest(req *pool.Message) error {
 	original, err := poolMessageToOSCOREMessage(req)
 	if err != nil {
-		return fmt.Errorf("read request for OSCORE: %w", err)
+		return &client.RequestNotSentError{Err: fmt.Errorf("read request for OSCORE: %w", err)}
 	}
 	protected, securityContext, exchange, err := cc.oscoreProcessor.ProtectRequestWithContext(original)
 	if err != nil {
-		return err
+		return &client.RequestNotSentError{Err: err}
+	}
+	if securityContext == nil {
+		if err = cc.supersedeTCPOSCOREExchanges(oscore.ExchangeTrackerKey(req.Token())); err != nil {
+			return &client.RequestNotSentError{Err: err}
+		}
+		return cc.session.WriteMessage(req)
 	}
 	key := oscore.ExchangeTrackerKey(req.Token())
 	observeValue, observeErr := req.Options().Observe()
@@ -675,6 +684,39 @@ func (cc *Conn) requiresTCPOSCOREResponse(key string) bool {
 
 func (cc *Conn) clearTCPOSCOREResponseRequirementLocked(key string, exchange oscore.Exchange) {
 	cc.oscoreRequiredResponses.Remove(key, exchange)
+}
+
+// supersedeTCPOSCOREExchanges drops the OSCORE state that earlier protected
+// requests with the token of a plaintext request left, so that the plaintext
+// response is not rejected as one that must be protected, and a late
+// protected response to an earlier request is not accepted. A protected
+// response that ends an exchange, and an unprotected processing error that
+// answers it, remove the exchange, so an exchange that has not expired
+// belongs to a request that is still being written or awaits its response,
+// or to an observation that is being registered or is active. A token is not
+// reused while a request with it is outstanding (RFC 7252, Section 5.3.1):
+// ErrTokenInUse is returned for it, and the state is kept.
+func (cc *Conn) supersedeTCPOSCOREExchanges(key string) error {
+	cc.oscoreMu.Lock()
+	defer cc.oscoreMu.Unlock()
+	now := cc.now()
+	if current, ok := cc.oscoreExchanges[key]; ok {
+		if current.expires.IsZero() || !now.After(current.expires) ||
+			cc.hasUnexpiredTCPOSCOREResponseRequirementLocked(key, current.exchange, now) ||
+			cc.hasUnexpiredTCPOSCOREResponseRequirementLocked(key, current.cancelExchange, now) {
+			return oscore.ErrTokenInUse
+		}
+	}
+	// A requirement of another exchange, or one left without its exchange,
+	// such as one that a live Do consumer retains with no time limit until
+	// it is released, still awaits a protected response.
+	if cc.oscoreRequiredResponses.Has(key, now) {
+		return oscore.ErrTokenInUse
+	}
+	delete(cc.oscoreExchanges, key)
+	cc.oscoreRequiredResponses.RemoveToken(key)
+	delete(cc.oscoreRegistrationOwners, key)
+	return nil
 }
 
 func (cc *Conn) clearAllTCPOSCOREResponseRequirements(key string) {

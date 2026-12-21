@@ -132,6 +132,22 @@ with a newly constructed Context that has the same sender security context
 fails with `ErrInvalidContext` ("duplicate sender key and common IV") by
 design. Re-adding the exact same Context instance is allowed; restarting it
 with reset sender sequence state is not.
+Contexts added with `AddSessionContext`, for keys from a key exchange such as
+EDHOC, are the exception: their state is volatile, they expire after
+`SessionContextLifetime`, at most `SessionContextLimit` are held, the oldest
+is removed at the limit, and their fingerprints are kept only for the last
+1024 removed ones (or `SessionContextLimit` if that is more), so their keys
+must never be added again, to this or any other Processor. A session context
+is removed when it expires, so `RemoveContext` then returns
+`ErrNoSecurityContext`: the context is gone. Expired session contexts are
+removed by the next `AddContext`, `AddSessionContext` or `RemoveContext` call,
+or by `RemoveExpiredSessionContexts`. The lifetime limits only the selection of
+the context: an Exchange that already uses it, such as an active observation,
+still verifies its responses with it after it expires. Every block of an Inner
+Blockwise transfer is a new request, though, so once its session context
+expires or is removed at the limit, the next block can no longer be protected
+or verified with it and the transfer is not finished; new keys must be
+established, such as by a new EDHOC exchange, and the transfer started again.
 
 `Processor.UnprotectResponse(response, context, exchange)` accepts only the
 same Context instance that created the supplied Exchange. An Exchange remains
@@ -384,6 +400,22 @@ endpoint, call `Processor.ProcessIncomingRequest` directly and check the
 returned context before dispatching: it is non-nil for a successfully
 authenticated OSCORE request and nil for a plaintext request. Otherwise, use
 separate endpoints when some resources must not accept plaintext.
+
+`ProcessorConfig.PlaintextAllowlist`, such as `oscore.IsWellKnownEDHOC`,
+selects requests that are exchanged without OSCORE whatever the policy: an
+outgoing request it accepts is sent unprotected, unless it carries the EDHOC
+option, which is sent only together with the OSCORE option (RFC 9668). The
+UDP and TCP clients send such a request with the token of an earlier
+protected request only once that request is over: answered, also with an
+unprotected error that its consumer takes, or expired. While it is still
+outstanding, while a consumer of its response still waits, or while an
+observation with the token is active (an Observe registration refused with an
+unprotected 4.01 is deregistered with a protected request with its token
+first), the request fails with `oscore.ErrTokenInUse` (RFC 7252, Section
+5.3.1). The check does not cover a protected response that has been verified
+but not yet handed to its handler: a plaintext request that reuses the token
+of a request sent with `WriteMessage` in that moment may get that response.
+Use a token that no request in progress has, as RFC 7252 requires.
 
 Once an OSCORE option is present, malformed messages, unknown contexts,
 authentication failures, and replays are rejected; they are never retried as

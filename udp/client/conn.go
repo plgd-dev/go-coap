@@ -533,6 +533,10 @@ type Conn struct {
 
 	// deregistrations holds the tokens of deregistrations in flight.
 	deregistrations *deregistration.Tracker
+	// oscoreOwnResponseHandlers holds the requests that Do is sending after
+	// it registered the response handler of their token (see
+	// markOwnResponseHandler).
+	oscoreOwnResponseHandlers sync.Map
 
 	tokenHandlerContainer *coapSync.Map[string, HandlerFunc]
 	midHandlerContainer   *coapSync.Map[int32, *midElement]
@@ -1116,6 +1120,7 @@ func (cc *Conn) doInternal(req *pool.Message) (_ *pool.Message, err error) {
 	if err != nil {
 		return nil, err
 	}
+	defer cc.markOwnResponseHandler(req)()
 	defer func() {
 		// The rest of the response that a block-wise continuation fetches
 		// is not delivered by the token once the handler is removed (see

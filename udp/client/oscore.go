@@ -33,6 +33,9 @@ type udpOSCOREExchange struct {
 	// owner is the observation that the exchange registers, as the
 	// observation handler knows it, or nil.
 	owner any
+	// answered reports that an unprotected error response, which leaves
+	// the exchange in place, was accepted for the exchange.
+	answered bool
 }
 
 // releasedWith reports whether e is released with observation, an ended
@@ -119,6 +122,21 @@ type oscoreOuterBlockwiseContextKey struct{}
 
 type oscoreResponseAlreadyProcessedContextKey struct{}
 
+// markOwnResponseHandler records that req is sent by Do, which has
+// registered the response handler of its token, until the returned function
+// is called. Registering it fails while another handler holds the token, so
+// the handler that is found then is the request's own. The request itself is
+// not changed: block-wise transfer still reads its context after Do returns.
+func (cc *Conn) markOwnResponseHandler(req *pool.Message) func() {
+	cc.oscoreOwnResponseHandlers.Store(req, struct{}{})
+	return func() { cc.oscoreOwnResponseHandlers.Delete(req) }
+}
+
+func (cc *Conn) hasOwnResponseHandler(req *pool.Message) bool {
+	_, ok := cc.oscoreOwnResponseHandlers.Load(req)
+	return ok
+}
+
 func isOSCOREResponseAlreadyProcessed(resp *pool.Message) bool {
 	if resp.Context() == nil {
 		return false
@@ -166,6 +184,17 @@ func (cc *Conn) protectRequestMessage(req *pool.Message) (*pool.Message, func(bo
 	if err != nil {
 		return nil, nil, err
 	}
+	if context == nil {
+		if err = cc.supersedeOSCOREExchanges(oscore.ExchangeTrackerKey(req.Token()), cc.hasOwnResponseHandler(req)); err != nil {
+			return nil, nil, err
+		}
+		// Send a copy so that transport state, such as the outer blockwise
+		// flag, is never set on the caller's message.
+		wireRequest := cc.AcquireMessage(req.Context())
+		wireRequest.SetMessage(protected)
+		wireRequest.SetControlMessage(req.ControlMessage())
+		return wireRequest, func(bool) { cc.ReleaseMessage(wireRequest) }, nil
+	}
 	if err = cc.validateQBlockObserveContext(req, context); err != nil {
 		return nil, nil, err
 	}
@@ -181,6 +210,93 @@ func (cc *Conn) protectRequestMessage(req *pool.Message) (*pool.Message, func(bo
 		cc.ReleaseMessage(wireRequest)
 	}
 	return wireRequest, finish, nil
+}
+
+// supersedeOSCOREExchanges drops the OSCORE state that earlier protected
+// requests with token key left, such as one completed by an unprotected
+// error response, when a plaintext request reuses the token, so that the
+// plaintext response is not required to be protected and a late protected
+// response to an earlier request is not accepted. A token is not reused while
+// a request with it is outstanding (RFC 7252, Section 5.3.1): when a protected
+// request with the token is still being sent or awaits its response, or an
+// observation with it is active, ErrTokenInUse is returned and the state is
+// kept. The state is not restored if the plaintext request then fails to be
+// sent: it is dropped before the send, so that the plaintext response cannot
+// arrive first.
+// ownHandler reports that the response handler of the token is the
+// plaintext request's own (see markOwnResponseHandler).
+func (cc *Conn) supersedeOSCOREExchanges(key string, ownHandler bool) error {
+	cc.oscoreMu.Lock()
+	defer cc.oscoreMu.Unlock()
+	if current, ok := cc.oscoreExchanges[key]; ok {
+		if cc.isOSCOREExchangeOutstanding(key, current, time.Now(), ownHandler) {
+			return oscore.ErrTokenInUse
+		}
+		delete(cc.oscoreExchanges, key)
+	} else if cc.oscoreRequiredResponses.HasToken(key) && cc.hasOSCOREClientResponseConsumer(key, ownHandler) {
+		// The requirement outlived its exchange, which expired, because a
+		// consumer of the response is still waiting (see
+		// expireOSCORERequiredResponses).
+		return oscore.ErrTokenInUse
+	}
+	cc.oscoreRequiredResponses.RemoveToken(key)
+	return nil
+}
+
+// hasOSCOREClientResponseConsumer reports whether a response to a request
+// this side sent with token key still has a consumer: a response handler of
+// the token or an observation with it. Unlike hasOSCOREResponseConsumer, the
+// observations that the peer registered with this side are not counted, as
+// their tokens are the peer's. With ownHandler, the response handler of the
+// token belongs to the request being sent, so it is not counted.
+func (cc *Conn) hasOSCOREClientResponseConsumer(key string, ownHandler bool) bool {
+	if !ownHandler {
+		if _, ok := cc.tokenHandlerContainer.Load(key); ok {
+			return true
+		}
+		if key == "" {
+			if _, ok := cc.tokenlessHandler.Load(false); ok {
+				return true
+			}
+		}
+	}
+	if cc.observationHandler == nil {
+		return false
+	}
+	_, ok := cc.observationHandler.GetObservationByToken(message.Token(key))
+	return ok
+}
+
+// isOSCOREExchangeOutstanding reports whether exchange, the OSCORE exchange
+// with key, still belongs to a request in progress: a request with the token
+// is still being sent, the observation of the exchange has received a
+// notification and is active, or the exchange has not expired and has not
+// been answered, or has expired while a consumer of its response still
+// waits. A protected response that ends the exchange removes it, and
+// an accepted unprotected error response marks it answered. A registration
+// answered so is not kept for its observation: the error ends it, unless a
+// notification has already made it active.
+func (cc *Conn) isOSCOREExchangeOutstanding(key string, exchange udpOSCOREExchange, now time.Time, ownHandler bool) bool {
+	for record := exchange.record; record != nil; record = record.previous {
+		if record.state == udpOSCOREExchangePending {
+			return true
+		}
+	}
+	if exchange.observe && exchange.expires.IsZero() && cc.isOSCOREObservationExchangeActive(key, exchange) {
+		return true
+	}
+	if exchange.answered {
+		// An accepted unprotected error answers the request only once its
+		// consumer takes it: one that drops it, such as a RequestMonitor or a
+		// Q-Block2 transfer that already has a body, still waits.
+		return cc.hasOSCOREClientResponseConsumer(key, ownHandler)
+	}
+	// An expired exchange is still in progress while a consumer of its
+	// response waits, as its requirement then outlives it (see
+	// expireOSCORERequiredResponses).
+	return exchange.expires.IsZero() || now.Before(exchange.expires) ||
+		cc.hasPendingOSCOREObservation(key, exchange) ||
+		cc.oscoreRequiredResponses.HasToken(key) && cc.hasOSCOREClientResponseConsumer(key, ownHandler)
 }
 
 func (cc *Conn) hasOSCOREExchange(token message.Token) bool {
@@ -376,6 +492,7 @@ func (cc *Conn) trackOSCOREExchange(
 		next.cancelContext = context
 		next.cancelExchange = exchange
 		next.cancelExpires = expires
+		next.answered = false
 	}
 	record := &udpOSCOREExchangeRecord{
 		exchange:        next,
@@ -536,14 +653,34 @@ func (cc *Conn) acceptUnprotectedResponse(resp *pool.Message, exchange udpOSCORE
 		return nil
 	}
 	if exchange.proxied && oscore.IsUnprotectedProxyErrorCode(resp.Code()) {
+		cc.markOSCOREExchangeAnswered(oscore.ExchangeTrackerKey(resp.Token()), exchange.exchange)
 		resp.SetContext(oscore.ContextWithUnprotectedProxyError(resp.Context()))
 		return nil
 	}
 	if oscore.IsUnprotectedProcessingErrorCode(resp.Code()) {
+		cc.markOSCOREExchangeAnswered(oscore.ExchangeTrackerKey(resp.Token()), exchange.exchange)
 		resp.SetContext(oscore.ContextWithUnprotectedProcessingError(resp.Context()))
 		return nil
 	}
 	return oscore.ErrOSCORERequired
+}
+
+// markOSCOREExchangeAnswered records that the exchange with key, when it is
+// still exchange, was answered with an unprotected error response. The
+// exchange is kept, so that a late protected response can still be verified,
+// but a plaintext request may then reuse its token.
+func (cc *Conn) markOSCOREExchangeAnswered(key string, exchange oscore.Exchange) {
+	cc.oscoreMu.Lock()
+	defer cc.oscoreMu.Unlock()
+	current, ok := cc.oscoreExchanges[key]
+	if !ok || current.exchange != exchange {
+		return
+	}
+	current.answered = true
+	cc.oscoreExchanges[key] = current
+	if current.record != nil {
+		current.record.exchange = current
+	}
 }
 
 func (cc *Conn) oscoreExchangeForResponse(key string) (udpOSCOREExchange, bool) {
