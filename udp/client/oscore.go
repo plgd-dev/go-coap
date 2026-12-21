@@ -94,6 +94,10 @@ type udpOSCORERequest struct {
 	// stored under the same Message ID after the cache dropped it.
 	response    [sha256.Size]byte
 	hasResponse bool
+	// hookResponse is set when the cached response is one that an
+	// IncomingRequestHook attached to its error, which a request that may
+	// have been sent to a group does not get.
+	hookResponse bool
 }
 
 type udpOSCOREResponse struct {
@@ -977,7 +981,7 @@ func (cc *Conn) beginOSCORERequest(req *pool.Message, digest [sha256.Size]byte) 
 		return true, nil
 	}
 	if cached.hasResponse {
-		return true, cc.retransmitRejectedOSCOREResponse(req, cached.response)
+		return true, cc.retransmitRejectedOSCOREResponse(req, cached.response, cached.hookResponse)
 	}
 	return true, cc.retransmitOSCOREResponse(req, cached.acknowledged)
 }
@@ -1082,6 +1086,14 @@ func (cc *Conn) sendHookErrorResponse(req *pool.Message, response oscore.ErrorRe
 		resp.SetBody(bytes.NewReader(response.Payload))
 	}
 	cached, err = cc.sendOSCOREProcessingErrorResponse(req, resp, false, response.Retain)
+	if cached {
+		cc.oscoreMu.Lock()
+		if request, exists := cc.oscoreRequests[req.MessageID()]; exists && request.inFlight {
+			request.hookResponse = true
+			cc.oscoreRequests[req.MessageID()] = request
+		}
+		cc.oscoreMu.Unlock()
+	}
 	return true, cached, err
 }
 
@@ -1212,10 +1224,11 @@ func (cc *Conn) responseCached(mid int32, resp *pool.Message) bool {
 // retransmitRejectedOSCOREResponse answers a copy of a rejected protected
 // request with the response cached for it, whose digest is response. It
 // sends nothing when the cache no longer holds that response, also when it
-// holds one that another exchange stored under the same Message ID, and to a
-// copy that may have been sent to a group, as for the first response.
-func (cc *Conn) retransmitRejectedOSCOREResponse(req *pool.Message, response [sha256.Size]byte) error {
-	if cc.mayBeGroupRequest(req) {
+// holds one that another exchange stored under the same Message ID. As for
+// the first response, a hook response is not sent to a copy that may have
+// been sent to a group.
+func (cc *Conn) retransmitRejectedOSCOREResponse(req *pool.Message, response [sha256.Size]byte, hookResponse bool) error {
+	if hookResponse && cc.mayBeGroupRequest(req) {
 		return nil
 	}
 	resp := cc.AcquireMessage(req.Context())

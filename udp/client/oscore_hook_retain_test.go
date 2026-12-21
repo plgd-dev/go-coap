@@ -156,9 +156,12 @@ func TestOSCORECombinedRequestFailureRetained(t *testing.T) {
 		// staleResponse is a response that another exchange left in the
 		// cache under the Message ID of the request.
 		staleResponse bool
-		wantCalls     int32
-		wantWritten   int
+		// groupCopy sends the copy of the request to a multicast address.
+		groupCopy   bool
+		wantCalls   int32
+		wantWritten int
 	}{
+		{name: "confirmable with a copy sent to a group", typ: message.Confirmable, edhocOption: true, errorResponses: true, groupCopy: true, wantCalls: 1, wantWritten: 2},
 		{name: "confirmable without a response and a stale cached one", typ: message.Confirmable, edhocOption: true, staleResponse: true, wantCalls: 1, wantWritten: 0},
 		{name: "confirmable", typ: message.Confirmable, edhocOption: true, errorResponses: true, wantCalls: 1, wantWritten: 2},
 		{name: "confirmable not kept by the cache", typ: message.Confirmable, edhocOption: true, errorResponses: true, cache: discardingResponseCache{}, wantCalls: 1, wantWritten: 1},
@@ -206,9 +209,12 @@ func TestOSCORECombinedRequestFailureRetained(t *testing.T) {
 			wire.SetMessage(request)
 			datagram, err := wire.MarshalWithEncoder(coder.DefaultCoder)
 			require.NoError(t, err)
-			for range 2 {
+			for i := range 2 {
 				req := cc.AcquireMessage(context.Background())
 				req.SetMessage(request)
+				if i == 1 && test.groupCopy {
+					req.SetControlMessage(&coapNet.ControlMessage{Dst: net.IPv4(224, 0, 1, 187)})
+				}
 				_, _ = cc.processIncomingOSCORERequest(req, datagram)
 				cc.ReleaseMessage(req)
 			}
