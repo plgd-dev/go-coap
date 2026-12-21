@@ -769,13 +769,23 @@ func TestErrorMessageAfterMessage4Recorded(t *testing.T) {
 	id, err := cbor.NewDecoder(cR).ID()
 	require.NoError(t, err)
 	require.NotNil(t, f.responder.take(id, testPeer))
-	require.Nil(t, f.responder.storeSentMessage4(id, testPeer, nil))
+	added, err := oscore.NewContext(oscore.ContextConfig{
+		MasterSecret:                 []byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16},
+		SenderID:                     []byte{0x01},
+		RecipientID:                  bytes.Clone(id),
+		UnsafeVolatileSenderSequence: true,
+		AcceptReplayStateLoss:        true,
+	})
+	require.NoError(t, err)
+	require.NoError(t, f.processor.AddContext(added))
+	require.Nil(t, f.responder.storeSentMessage4(id, testPeer, added))
 
 	code, resp, err := f.serveFrom(append(bytes.Clone(cR), errMsg...), testPeer)
 	require.Equal(t, codes.BadRequest, code)
 	require.Empty(t, resp)
 	var message4Err *Message4Error
 	require.ErrorAs(t, err, &message4Err)
+	require.False(t, f.processor.HasRecipientID(id))
 	f.responder.release(id)
 	require.Empty(t, f.responder.sentMessage4)
 }

@@ -737,7 +737,11 @@ func (r *Responder) complete(
 // The hook runs where the transport processes OSCORE: for UDP, on the
 // server's loop that reads every peer's datagrams. Config.PeerCredential and
 // Established must then return quickly, as the server reads nothing else
-// while they run.
+// while they run. It also runs before a RequestMonitor sees the request:
+// a monitor that refuses the request cannot undo the session, its context
+// or Established, so a server that admits sessions in a monitor must decide
+// in Config.GetConfig or Config.PeerCredential instead, or not install the
+// hook.
 func (r *Responder) IncomingRequestHook(processor *oscore.Processor, request message.Message) (message.Message, error) {
 	if !request.Options.HasOption(message.EDHOC) {
 		return request, nil
