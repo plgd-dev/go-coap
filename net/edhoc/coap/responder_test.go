@@ -517,7 +517,7 @@ func TestIncomingRequestHookErrorMessage(t *testing.T) {
 	for _, payload := range [][]byte{
 		append(edhoc.ErrorMessage(&edhoc.Error{Code: edhoc.ErrCodeUnspecified, Info: "x"}), 0xaa),
 		{0x00, 0xf6},
-		{0x01},
+		{0x01, 0xf6},
 	} {
 		f := newFixture(t, ResponderConfig{})
 		cR, err := cbor.NewDecoder(f.start(0x01)).ID()
@@ -535,23 +535,31 @@ func TestIncomingRequestHookErrorMessage(t *testing.T) {
 		require.False(t, ok, "an error message is not answered with one: %x", payload)
 		require.Empty(t, f.responder.pending, "the handshake ends")
 	}
-	// Also without a KID, or with a kid context.
+	// Also without a KID, with a kid context, or without the OSCORE part,
+	// but then the request, which the handshake would never see, ends none.
 	f := newFixture(t, ResponderConfig{})
-	for _, option := range []oscore.OptionValue{
-		{PartialIV: []byte{1}},
-		{PartialIV: []byte{1}, SenderID: []byte{1}, SenderIDSet: true, IDContext: []byte{2}, IDContextSet: true},
+	cR, err := cbor.NewDecoder(f.start(0x01)).ID()
+	require.NoError(t, err)
+	for _, test := range []struct {
+		option  oscore.OptionValue
+		payload []byte
+	}{
+		{option: oscore.OptionValue{PartialIV: []byte{1}}, payload: []byte{0x01, 0xf6}},
+		{option: oscore.OptionValue{PartialIV: []byte{1}, SenderID: cR, SenderIDSet: true, IDContext: []byte{2}, IDContextSet: true}, payload: []byte{0x01, 0xf6}},
+		{option: oscore.OptionValue{PartialIV: []byte{1}, SenderID: cR, SenderIDSet: true}, payload: []byte{0x01}},
 	} {
-		value, err := option.MarshalBinary()
+		value, err := test.option.MarshalBinary()
 		require.NoError(t, err)
 		_, err = f.responder.IncomingRequestHook(f.processor, message.Message{
 			Code:    codes.POST,
 			Options: message.Options{{ID: message.OSCORE, Value: value}, {ID: message.EDHOC}},
-			Payload: []byte{0x01},
+			Payload: test.payload,
 		})
 		require.ErrorIs(t, err, errCombinedErrorMessage)
 		require.NotErrorIs(t, err, oscore.ErrCombinedRequestFailed, "no handshake ends")
 		_, ok := oscore.ErrorResponseFrom(err)
 		require.False(t, ok)
+		require.Len(t, f.responder.pending, 1, "the handshake stays pending: %+v %x", test.option, test.payload)
 	}
 }
 

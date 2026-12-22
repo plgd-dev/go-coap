@@ -766,17 +766,7 @@ func (r *Responder) IncomingRequestHook(processor *oscore.Processor, request mes
 		return message.Message{}, hookError(err)
 	}
 	if isErrorMessage(request.Payload) {
-		// An error message in place of message_3 ends the handshake and is
-		// not answered with one (RFC 9528, Section 6), also in a request
-		// that is malformed otherwise.
-		// When it ends one, a copy of the request must not end a later
-		// handshake that reuses its C_R, so the error is retained
-		// (oscore.ErrCombinedRequestFailed).
-		if option.SenderIDSet && r.take(option.SenderID, "") != nil {
-			r.release(option.SenderID)
-			return message.Message{}, fmt.Errorf("%w: %w", oscore.ErrCombinedRequestFailed, errCombinedErrorMessage)
-		}
-		return message.Message{}, errCombinedErrorMessage
+		return message.Message{}, r.endOnErrorMessage(option, request.Payload)
 	}
 	if !option.SenderIDSet {
 		return message.Message{}, hookError(errors.New("edhoc: combined request without a KID"))
@@ -796,7 +786,7 @@ func (r *Responder) IncomingRequestHook(processor *oscore.Processor, request mes
 	d := cbor.NewDecoder(request.Payload)
 	msg3, err := d.Raw()
 	if err != nil || d.Done() {
-		return message.Message{}, hookError(errors.New("edhoc: malformed combined request payload"))
+		return message.Message{}, hookError(errMalformedCombinedPayload)
 	}
 	handshake := r.take(option.SenderID, "")
 	if handshake == nil {
@@ -834,6 +824,38 @@ func combinedErrorMessage(err error) []byte {
 // errCombinedErrorMessage is a combined request that carries an EDHOC error
 // message in place of message_3.
 var errCombinedErrorMessage = errors.New("edhoc: combined request with an error message in place of message_3")
+
+// endOnErrorMessage handles a combined request whose payload has an
+// error message in place of message_3. It is not answered with one (RFC
+// 9528, Section 6), also in a request that is malformed otherwise. It ends
+// the handshake only in a combined request that would reach the handshake
+// with message_3, so a malformed request or one with a kid context cannot
+// end it. When it ends one, a copy of the request must not end a later
+// handshake that reuses its C_R, so the error is retained
+// (oscore.ErrCombinedRequestFailed).
+func (r *Responder) endOnErrorMessage(option oscore.OptionValue, payload []byte) error {
+	if option.SenderIDSet && !option.IDContextSet && hasOSCOREPart(payload) &&
+		r.take(option.SenderID, "") != nil {
+		r.release(option.SenderID)
+		return fmt.Errorf("%w: %w", oscore.ErrCombinedRequestFailed, errCombinedErrorMessage)
+	}
+	return errCombinedErrorMessage
+}
+
+// errMalformedCombinedPayload is a combined request whose payload is not
+// message_3 followed by the OSCORE ciphertext.
+var errMalformedCombinedPayload = errors.New("edhoc: malformed combined request payload")
+
+// hasOSCOREPart reports whether the payload of a combined request has a
+// first CBOR item, in place of message_3, followed by more bytes, the OSCORE
+// ciphertext. Like the malformed-payload check of IncomingRequestHook, it
+// tells only whether the request would reach the handshake: for an error
+// message, the rest may be its ERR_INFO.
+func hasOSCOREPart(payload []byte) bool {
+	d := cbor.NewDecoder(payload)
+	_, err := d.Raw()
+	return err == nil && !d.Done()
+}
 
 // errMessage4Combined is a combined request to a Responder that sends
 // message_4.
