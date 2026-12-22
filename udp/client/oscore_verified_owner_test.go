@@ -168,6 +168,15 @@ func TestAnswersOwnRequestBeforeSend(t *testing.T) {
 	require.False(t, answers(owner, verified(own)))
 	unmarkLater()
 
+	// A request without a token has its record too.
+	tokenless := cc.AcquireMessage(context.Background())
+	defer cc.ReleaseMessage(tokenless)
+	tokenlessOwner := newResponseOwner(tokenless)
+	unmarkTokenless := cc.markOwnResponseHandler(tokenless, tokenlessOwner)
+	cc.recordOwnRequestProtection(tokenless, &oscore.Context{}, own)
+	require.True(t, answers(tokenlessOwner, verified(own)), "a protected request without a token")
+	unmarkTokenless()
+
 	// The exchange of a wire request is taken only from Outer Blockwise.
 	derived := cc.AcquireMessage(withProtectedExchange(context.Background(), earlier))
 	defer cc.ReleaseMessage(derived)

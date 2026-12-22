@@ -183,18 +183,16 @@ func newResponseOwner(req *pool.Message) *udpOSCOREResponseOwner {
 // transfer still reads its context after Do returns.
 func (cc *Conn) markOwnResponseHandler(req *pool.Message, owner *udpOSCOREResponseOwner) func() {
 	cc.oscoreOwnResponseHandlers.Store(req, struct{}{})
+	// A request without a token has its record under "": only one
+	// tokenless response handler is registered at a time.
 	key := string(req.Token())
-	if key != "" {
-		cc.oscoreResponseOwners.Store(key, owner)
-	}
+	cc.oscoreResponseOwners.Store(key, owner)
 	return func() {
 		owner.mu.Lock()
 		owner.ended = true
 		owner.mu.Unlock()
 		cc.oscoreOwnResponseHandlers.Delete(req)
-		if key != "" {
-			cc.oscoreResponseOwners.CompareAndDelete(key, owner)
-		}
+		cc.oscoreResponseOwners.CompareAndDelete(key, owner)
 	}
 }
 
@@ -227,9 +225,6 @@ func withProtectedExchange(ctx context.Context, exchange oscore.Exchange) contex
 // responseOwner returns what the Do that holds the response handler of
 // token has recorded about how the requests with it were sent.
 func (cc *Conn) responseOwner(token message.Token) (*udpOSCOREResponseOwner, bool) {
-	if len(token) == 0 {
-		return nil, false
-	}
 	value, ok := cc.oscoreResponseOwners.Load(string(token))
 	if !ok {
 		return nil, false
