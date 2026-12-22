@@ -116,19 +116,21 @@ func TestDoIgnoresVerifiedResponseToEarlierRequest(t *testing.T) {
 				owner, ok := cc.responseOwner(token)
 				require.True(t, ok)
 				owner.mu.Lock()
-				require.Len(t, owner.exchanges, 1)
-				own = owner.exchanges[0]
+				exchanges := append([]oscore.Exchange(nil), owner.exchanges...)
 				owner.mu.Unlock()
+				require.Len(t, exchanges, 1)
+				own = exchanges[0]
 			}
 
 			// The verified response to an earlier request with the token.
 			earlier := cc.AcquireMessage(context.WithValue(context.Background(), oscoreVerifiedExchangeContextKey{}, oscore.Exchange{}))
 			earlier.SetCode(codes.Content)
 			earlier.SetToken(token)
-			// The receive path drops it before the lookup that consumes the
-			// handler of Do.
+			// The receive path leaves it to the paths for a response no Do
+			// matched, such as an observation with the token, before the
+			// lookup that would consume the handler of Do.
 			require.True(t, cc.dropsResponseToEarlierRequest(earlier))
-			require.True(t, dispatch(earlier))
+			require.False(t, dispatch(earlier))
 
 			response := context.Background()
 			if test.protected {
@@ -144,8 +146,7 @@ func TestDoIgnoresVerifiedResponseToEarlierRequest(t *testing.T) {
 			got := <-done
 			require.NoError(t, got.err)
 			require.Equal(t, codes.Changed, got.code, "Do did not return its own response")
-			// The handler dropped the earlier response without releasing it,
-			// as the receive path passes no writer here.
+			// No handler took the earlier response.
 			cc.ReleaseMessage(earlier)
 		})
 	}
@@ -216,6 +217,10 @@ func TestAnswersOwnRequestBeforeSend(t *testing.T) {
 	other.SetToken(token)
 	cc.recordOwnRequestProtection(other, &oscore.Context{}, foreign)
 	require.False(t, answers(doOwner, verified(foreign)), "another request with the token")
+	otherDo := protectedExchange(t)
+	markDoRequest(other)
+	cc.recordOwnRequestProtection(other, &oscore.Context{}, otherDo)
+	require.False(t, answers(doOwner, verified(otherDo)), "a request with the mark of another Do")
 	block1 := protectedExchange(t)
 	block := cc.AcquireMessage(doReq.Context())
 	defer cc.ReleaseMessage(block)
@@ -266,4 +271,22 @@ func protectedExchange(t *testing.T) oscore.Exchange {
 	require.NoError(t, err)
 	require.NotEqual(t, oscore.Exchange{}, exchange)
 	return exchange
+}
+
+// TestMarkDoRequestReplacesEarlierMark: a request used by several Do calls
+// carries only the mark of the last one, without a context layer for each.
+func TestMarkDoRequestReplacesEarlierMark(t *testing.T) {
+	cc := newPlaintextTokenConn(t)
+	req := cc.AcquireMessage(context.Background())
+	defer cc.ReleaseMessage(req)
+	markDoRequest(req)
+	first := doMarkOf(req)
+	markDoRequest(req)
+	second := doMarkOf(req)
+	require.NotNil(t, first)
+	require.NotSame(t, first, second)
+	marked, ok := req.Context().(*doMarkContext)
+	require.True(t, ok)
+	_, nested := marked.Context.(*doMarkContext)
+	require.False(t, nested)
 }

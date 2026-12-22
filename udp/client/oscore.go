@@ -173,9 +173,29 @@ type udpOSCOREResponseOwner struct {
 // udpDoMark marks the requests of one Do call: the request itself and the
 // blocks that block-wise transfer sends from a copy of it, whose contexts
 // derive from its context.
-type udpDoMark struct{}
+type udpDoMark struct {
+	// Distinct marks must not compare equal, as pointers to zero-sized
+	// values may.
+	_ byte
+}
 
 type udpDoMarkContextKey struct{}
+
+// doMarkContext is a context with the mark of a Do call. A later Do with
+// the same request replaces it instead of adding another layer, unless the
+// caller has wrapped the context of the request since: then the new mark is
+// a layer over it, and the nearest mark wins.
+type doMarkContext struct {
+	context.Context
+	mark *udpDoMark
+}
+
+func (c *doMarkContext) Value(key any) any {
+	if key == (udpDoMarkContextKey{}) {
+		return c.mark
+	}
+	return c.Context.Value(key)
+}
 
 // markDoRequest puts a new mark in the context of req. The context is not
 // restored when Do returns: block-wise transfer may still read it then, and
@@ -185,7 +205,10 @@ func markDoRequest(req *pool.Message) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	req.SetContext(context.WithValue(ctx, udpDoMarkContextKey{}, &udpDoMark{}))
+	if marked, ok := ctx.(*doMarkContext); ok {
+		ctx = marked.Context
+	}
+	req.SetContext(&doMarkContext{Context: ctx, mark: &udpDoMark{}})
 }
 
 // doMarkOf returns the mark of the Do call req belongs to, or nil.
@@ -332,7 +355,8 @@ func (cc *Conn) answersOwnRequest(owner *udpOSCOREResponseOwner, resp *pool.Mess
 // that the Do holding the response handler of its token does not accept (see
 // answersOwnRequest). The receive path checks it before the lookup that
 // consumes the handler, so that the handler stays registered for the Do's
-// own response; the handler checks it again (see
+// own response, and handles rm as one no Do matched, e.g. as a notification
+// of an observation with the token; the handler checks it again (see
 // client.RegisterAcceptingResponseHandler) in case a later Do with the token
 // registered its handler before publishing its record.
 func (cc *Conn) dropsResponseToEarlierRequest(rm *pool.Message) bool {
