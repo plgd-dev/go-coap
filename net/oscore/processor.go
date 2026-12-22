@@ -231,7 +231,11 @@ type OutgoingContextSelector func(request message.Message, contexts []*Context) 
 // earlier session also stays, with its keys still accepted, until the hook
 // owner removes it once a request under the new context has been verified:
 // after ProcessIncomingRequest returns that request's context, or in the
-// handler, not in the hook, which runs before verification.
+// handler, not in the hook, which runs before verification. At
+// SessionContextLimit, though, AddSessionContext removes the oldest session
+// context at once, which may be that earlier one: the peer then has only the
+// new context, which it still holds, as the hook added it once EDHOC
+// authentication succeeded.
 // Every added context is also an outgoing context: with more than one,
 // outgoing requests fail with ErrAmbiguousContext unless an
 // OutgoingContextSelector is set.
