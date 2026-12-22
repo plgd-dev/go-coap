@@ -537,6 +537,10 @@ type Conn struct {
 	// it registered the response handler of their token (see
 	// markOwnResponseHandler).
 	oscoreOwnResponseHandlers sync.Map
+	// oscoreResponseOwners holds, by token, how the requests of the Do that
+	// holds the response handler of the token were sent (see
+	// answersOwnRequest).
+	oscoreResponseOwners sync.Map
 
 	tokenHandlerContainer *coapSync.Map[string, HandlerFunc]
 	midHandlerContainer   *coapSync.Map[int32, *midElement]
@@ -1141,15 +1145,26 @@ func (cc *Conn) doInternal(req *pool.Message) (_ *pool.Message, err error) {
 		return nil, fmt.Errorf(errFmtWriteRequest, err)
 	}
 	cc.receivedMessageReader.TryToReplaceLoop()
-	select {
-	case <-req.Context().Done():
-		return nil, req.Context().Err()
-	case <-cc.Context().Done():
-		return nil, fmt.Errorf("connection was closed: %w", cc.session.Context().Err())
-	case resp := <-respChan:
-		return resp, nil
-	case <-blockwise.ResponseFailed(req.Context()):
-		return nil, blockwise.ResponseError(req.Context())
+	for {
+		select {
+		case <-req.Context().Done():
+			return nil, req.Context().Err()
+		case <-cc.Context().Done():
+			return nil, fmt.Errorf("connection was closed: %w", cc.session.Context().Err())
+		case resp := <-respChan:
+			if cc.answersOwnRequest(req, resp) {
+				return resp, nil
+			}
+			// A protected response verified for an earlier request with
+			// the token, which ended before the handler was looked up.
+			if cc.debug != nil {
+				cc.debugf("udp do: dropped a verified response to an earlier request: code=%v mid=%d token=%x",
+					resp.Code(), resp.MessageID(), resp.Token())
+			}
+			cc.ReleaseMessage(resp)
+		case <-blockwise.ResponseFailed(req.Context()):
+			return nil, blockwise.ResponseError(req.Context())
+		}
 	}
 }
 

@@ -820,3 +820,85 @@ func TestPlaintextRequestNotSentAfterCompletedProtectedRequest(t *testing.T) {
 	require.False(t, cc.oscoreRequiredResponses.HasToken(string(token)))
 	require.Empty(t, cc.oscorePlaintextSupersedes)
 }
+
+// TestDoIgnoresVerifiedResponseToEarlierRequest: the handler of a token is
+// looked up after a protected response was verified for an earlier request
+// with the token, which can end in between, so the handler found may be that
+// of a later request with the token. That request, plaintext or protected
+// with another exchange, does not take the verified response, and gets its
+// own.
+func TestDoIgnoresVerifiedResponseToEarlierRequest(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		path      string
+		protected bool
+	}{
+		{name: "plaintext request", path: "/.well-known/edhoc"},
+		{name: "protected request", path: "/resource", protected: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			session := newRecordingSession()
+			t.Cleanup(func() { _ = session.Close() })
+			cc := newPlaintextTokenConnOnSession(t, session, func(*Config) {})
+			token := message.Token{0x5a}
+
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			req := cc.AcquireMessage(ctx)
+			defer cc.ReleaseMessage(req)
+			req.SetCode(codes.POST)
+			req.SetType(message.NonConfirmable)
+			req.SetToken(token)
+			require.NoError(t, req.SetPath(test.path))
+			type result struct {
+				code codes.Code
+				err  error
+			}
+			done := make(chan result, 1)
+			go func() {
+				resp, err := cc.Do(req)
+				if err != nil {
+					done <- result{err: err}
+					return
+				}
+				done <- result{code: resp.Code()}
+				cc.ReleaseMessage(resp)
+			}()
+
+			var handler func(*responsewriter.ResponseWriter[*Conn], *pool.Message)
+			require.Eventually(t, func() bool {
+				h, ok := cc.tokenHandlerContainer.Load(string(token))
+				handler = h
+				return ok && session.writtenCount() > 0
+			}, 5*time.Second, time.Millisecond)
+			var own oscore.Exchange
+			if test.protected {
+				owner, ok := cc.responseOwner(token)
+				require.True(t, ok)
+				owner.mu.Lock()
+				require.Len(t, owner.exchanges, 1)
+				own = owner.exchanges[0]
+				owner.mu.Unlock()
+			}
+
+			// The verified response to an earlier request with the token.
+			earlier := cc.AcquireMessage(context.WithValue(context.Background(), oscoreVerifiedExchangeContextKey{}, oscore.Exchange{}))
+			earlier.SetCode(codes.Content)
+			earlier.SetToken(token)
+			handler(nil, earlier)
+
+			response := context.Background()
+			if test.protected {
+				response = context.WithValue(response, oscoreVerifiedExchangeContextKey{}, own)
+			}
+			resp := cc.AcquireMessage(response)
+			resp.SetCode(codes.Changed)
+			resp.SetToken(token)
+			handler(nil, resp)
+
+			got := <-done
+			require.NoError(t, got.err)
+			require.Equal(t, codes.Changed, got.code, "Do returned the response to the earlier request")
+		})
+	}
+}

@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -139,6 +140,21 @@ type oscoreOuterBlockwiseContextKey struct{}
 
 type oscoreResponseAlreadyProcessedContextKey struct{}
 
+// oscoreVerifiedExchangeContextKey holds the oscore.Exchange that a protected
+// response was verified for.
+type oscoreVerifiedExchangeContextKey struct{}
+
+// udpOSCOREResponseOwner is what the Do that holds the response handler of
+// a token learns about how the requests with the token were sent while it
+// holds it: as plaintext requests, or protected with the exchanges in
+// exchanges. Besides the request of Do, these are the blocks of a block-wise
+// transfer that the receive path sends with the token.
+type udpOSCOREResponseOwner struct {
+	mu        sync.Mutex
+	plaintext bool
+	exchanges []oscore.Exchange
+}
+
 // markOwnResponseHandler records that req is sent by Do, which has
 // registered the response handler of its token, until the returned function
 // is called. Registering it fails while another handler holds the token, so
@@ -146,7 +162,75 @@ type oscoreResponseAlreadyProcessedContextKey struct{}
 // not changed: block-wise transfer still reads its context after Do returns.
 func (cc *Conn) markOwnResponseHandler(req *pool.Message) func() {
 	cc.oscoreOwnResponseHandlers.Store(req, struct{}{})
-	return func() { cc.oscoreOwnResponseHandlers.Delete(req) }
+	key := string(req.Token())
+	owner := &udpOSCOREResponseOwner{}
+	if key != "" {
+		cc.oscoreResponseOwners.Store(key, owner)
+	}
+	return func() {
+		cc.oscoreOwnResponseHandlers.Delete(req)
+		if key != "" {
+			cc.oscoreResponseOwners.CompareAndDelete(key, owner)
+		}
+	}
+}
+
+// responseOwner returns what the Do that holds the response handler of
+// token has recorded about how the requests with it were sent.
+func (cc *Conn) responseOwner(token message.Token) (*udpOSCOREResponseOwner, bool) {
+	if len(token) == 0 {
+		return nil, false
+	}
+	value, ok := cc.oscoreResponseOwners.Load(string(token))
+	if !ok {
+		return nil, false
+	}
+	owner, ok := value.(*udpOSCOREResponseOwner)
+	return owner, ok
+}
+
+// recordOwnRequestProtection records, for the Do that holds the response
+// handler of the token of req, that req was sent as a plaintext request,
+// when context is nil, or protected with exchange.
+func (cc *Conn) recordOwnRequestProtection(req *pool.Message, context *oscore.Context, exchange oscore.Exchange) {
+	owner, ok := cc.responseOwner(req.Token())
+	if !ok {
+		return
+	}
+	owner.mu.Lock()
+	defer owner.mu.Unlock()
+	if context == nil {
+		owner.plaintext = true
+		return
+	}
+	owner.exchanges = append(owner.exchanges, exchange)
+}
+
+// answersOwnRequest reports whether resp, which the response handler of the
+// Do sending req received, answers a request of that Do. The handler of a
+// token is looked up after a protected response was verified for the
+// exchange of an earlier request with the token, which may be over by then,
+// and a later Do with the token may have registered its handler in between.
+// A verified response answers only a request that was protected with that
+// exchange.
+func (cc *Conn) answersOwnRequest(req, resp *pool.Message) bool {
+	if resp.Context() == nil {
+		return true
+	}
+	verified, ok := resp.Context().Value(oscoreVerifiedExchangeContextKey{}).(oscore.Exchange)
+	if !ok {
+		return true
+	}
+	owner, ok := cc.responseOwner(req.Token())
+	if !ok {
+		return true
+	}
+	owner.mu.Lock()
+	defer owner.mu.Unlock()
+	if owner.plaintext {
+		return false
+	}
+	return len(owner.exchanges) == 0 || slices.Contains(owner.exchanges, verified)
 }
 
 func (cc *Conn) hasOwnResponseHandler(req *pool.Message) bool {
@@ -206,6 +290,7 @@ func (cc *Conn) protectRequestMessage(req *pool.Message) (*pool.Message, func(bo
 		if supersedeErr != nil {
 			return nil, nil, supersedeErr
 		}
+		cc.recordOwnRequestProtection(req, nil, exchange)
 		// Send a copy so that transport state, such as the outer blockwise
 		// flag, is never set on the caller's message.
 		wireRequest := cc.AcquireMessage(req.Context())
@@ -223,6 +308,7 @@ func (cc *Conn) protectRequestMessage(req *pool.Message) (*pool.Message, func(bo
 	if err != nil {
 		return nil, nil, err
 	}
+	cc.recordOwnRequestProtection(req, context, exchange)
 	wireRequest := cc.AcquireMessage(req.Context())
 	wireRequest.SetMessage(protected)
 	wireRequest.SetControlMessage(req.ControlMessage())
@@ -724,8 +810,13 @@ func (cc *Conn) unprotectIncomingResponse(resp *pool.Message) error {
 	if hasObserve && len(responseOption.PartialIV) > 0 {
 		observation.SetAuthenticatedSequenceNumber(resp, oscore.PartialIVNumber(responseOption.PartialIV))
 	}
+	verified := exchange.exchange
+	if usedCancelExchange {
+		verified = exchange.cancelExchange
+	}
 	setMessagePreservingControlMessage(resp, plaintext)
-	resp.SetContext(context.WithValue(resp.Context(), oscoreResponseAlreadyProcessedContextKey{}, true))
+	ctx := context.WithValue(resp.Context(), oscoreResponseAlreadyProcessedContextKey{}, true)
+	resp.SetContext(context.WithValue(ctx, oscoreVerifiedExchangeContextKey{}, verified))
 	return nil
 }
 
