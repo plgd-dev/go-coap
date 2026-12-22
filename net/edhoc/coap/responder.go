@@ -494,9 +494,14 @@ func (r *Responder) quarantineLocked(connID string, ended, now time.Time) {
 	// len/quarantinedPerHandshake >= MaxHandshakes is len >= the product,
 	// which a large MaxHandshakes could overflow.
 	if _, ok := r.quarantined[connID]; !ok && len(r.quarantined)/quarantinedPerHandshake >= r.cfg.MaxHandshakes {
-		if firstID, ok := r.popQuarantineLocked(func(time.Time) bool { return true }); ok {
-			r.debugf("edhoc responder: C_R=%x released early for C_R=%x", firstID, connID)
+		// Of the kept C_R and connID, the one whose quarantine ends first
+		// is not kept.
+		firstID, ok := r.popQuarantineLocked(func(first time.Time) bool { return !until.Before(first) })
+		if !ok {
+			r.debugf("edhoc responder: C_R=%x not quarantined, its quarantine ends first", connID)
+			return
 		}
+		r.debugf("edhoc responder: C_R=%x released early for C_R=%x", firstID, connID)
 	}
 	r.quarantined[connID] = until
 	heap.Push(&r.quarantineEnds, quarantineEnd{id: connID, until: until})

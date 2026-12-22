@@ -731,10 +731,16 @@ func TestConnIDQuarantineOrder(t *testing.T) {
 		for i := range quarantinedPerHandshake {
 			r.quarantineLocked(fmt.Sprint(i), now.Add(time.Duration(quarantinedPerHandshake-i)*time.Second), now)
 		}
-		r.quarantineLocked("new", now, now)
+		r.quarantineLocked("new", now.Add(time.Second), now)
 		require.Len(t, r.quarantined, quarantinedPerHandshake)
 		// The last one quarantined ends first.
 		require.NotContains(t, r.quarantined, fmt.Sprint(quarantinedPerHandshake-1))
+		require.Contains(t, r.quarantined, "new")
+		// A C_R whose quarantine ends before that of every kept one is the
+		// one not kept.
+		r.quarantineLocked("earliest", now, now)
+		require.Len(t, r.quarantined, quarantinedPerHandshake)
+		require.NotContains(t, r.quarantined, "earliest")
 		require.Contains(t, r.quarantined, "new")
 	})
 
