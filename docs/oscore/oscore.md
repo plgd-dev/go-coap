@@ -228,7 +228,13 @@ handled; a copy that arrives later runs the hook again. The `net/edhoc/coap`
 Responder does not hand out again, for `ResponderConfig.ConnIDQuarantine` (by
 default also 247 seconds), the `C_R` of a handshake or session that has ended,
 so such a copy, or one that reaches a new UDP connection after the first was
-closed, finds no later handshake to end. Only a 4.xx or 5.xx
+closed, finds no later handshake to end. This is not a minimum: the Responder
+keeps at most four quarantined `C_R` per `MaxHandshakes` and, when full, stops
+keeping the one whose quarantine ends first, and a new Responder starts with
+none. A `ConnID` generator with few IDs to draw from needs room for running
+handshakes, sessions that may still get an error message for `message_4`, the
+Recipient IDs of the processor's contexts and quarantined `C_R`, or new
+handshakes are refused with 5.00 until one is free. Only a 4.xx or 5.xx
 code is sent. A go-coap client accepts only 4.00, 4.01 and 4.02 unprotected in
 answer to an OSCORE request (RFC 8613), so it drops an unprotected 5.00.
 
