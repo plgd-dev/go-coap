@@ -156,6 +156,10 @@ func TestAnswersOwnRequestBeforeSend(t *testing.T) {
 	cc.recordOwnRequestProtection(req, &oscore.Context{}, own)
 	require.True(t, answers(owner, verified(own)))
 	require.False(t, answers(owner, verified(earlier)))
+	// A plaintext request with the token, which another caller may write
+	// once the exchange of Do is answered, does not drop Do's own response.
+	cc.recordOwnRequestProtection(req, nil, oscore.Exchange{})
+	require.True(t, answers(owner, verified(own)), "after a plaintext request with the token")
 	unmark()
 	require.False(t, answers(owner, verified(own)), "Do has ended")
 

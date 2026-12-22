@@ -152,15 +152,17 @@ type oscoreProtectedExchangeContextKey struct{}
 
 // udpOSCOREResponseOwner is what the Do that holds the response handler of
 // a token learns about how the requests with the token were sent while it
-// holds it: as plaintext requests, or protected with the exchanges in
-// exchanges. Besides the request of Do, these are the blocks of a block-wise
+// holds it: the exchanges they were protected with. A plaintext request adds
+// none, so a Do that sent only plaintext requests accepts no verified
+// response, and a plaintext request with the token that another caller
+// writes once Do's exchange is answered does not make Do drop its own
+// response. Besides the request of Do, these are the blocks of a block-wise
 // transfer that the receive path sends with the token. Its response
 // handler is bound to it, not to the token, so that a handler found before
 // Do ended does not read the record of a later Do with the token; ended is
 // set once Do no longer reads responses.
 type udpOSCOREResponseOwner struct {
 	mu        sync.Mutex
-	plaintext bool
 	exchanges []oscore.Exchange
 	ended     bool
 }
@@ -234,19 +236,18 @@ func (cc *Conn) responseOwner(token message.Token) (*udpOSCOREResponseOwner, boo
 }
 
 // recordOwnRequestProtection records, for the Do that holds the response
-// handler of the token of req, that req was sent as a plaintext request,
-// when context is nil, or protected with exchange.
+// handler of the token of req, that req was protected with exchange. A
+// plaintext request, whose context is nil, is not recorded.
 func (cc *Conn) recordOwnRequestProtection(req *pool.Message, context *oscore.Context, exchange oscore.Exchange) {
+	if context == nil {
+		return
+	}
 	owner, ok := cc.responseOwner(req.Token())
 	if !ok {
 		return
 	}
 	owner.mu.Lock()
 	defer owner.mu.Unlock()
-	if context == nil {
-		owner.plaintext = true
-		return
-	}
 	owner.exchanges = append(owner.exchanges, exchange)
 }
 
@@ -268,7 +269,7 @@ func (cc *Conn) answersOwnRequest(owner *udpOSCOREResponseOwner, resp *pool.Mess
 	}
 	owner.mu.Lock()
 	defer owner.mu.Unlock()
-	answers := !owner.ended && !owner.plaintext && slices.Contains(owner.exchanges, verified)
+	answers := !owner.ended && slices.Contains(owner.exchanges, verified)
 	if !answers && cc.debug != nil {
 		cc.debugf("udp do: dropped a verified response to an earlier request: code=%v mid=%d token=%x",
 			resp.Code(), resp.MessageID(), resp.Token())
