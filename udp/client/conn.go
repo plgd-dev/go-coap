@@ -2166,7 +2166,7 @@ func (cc *Conn) handleTokenlessResponse(rw *responsewriter.ResponseWriter[*Conn]
 		return false
 	}
 	if cc.dropsResponseToEarlierRequest(rm) {
-		return true
+		return false
 	}
 	// The rest of the response to a tokenless Do that returned is not
 	// delivered to a later tokenless Do.
@@ -2188,7 +2188,7 @@ func (cc *Conn) handleTokenResponse(rw *responsewriter.ResponseWriter[*Conn], rm
 		return false
 	}
 	if cc.dropsResponseToEarlierRequest(rm) {
-		return true
+		return false
 	}
 	// A late notification on the token of a deregistration is not its
 	// response: it is handled as unmatched.
