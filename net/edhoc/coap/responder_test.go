@@ -6,6 +6,7 @@ import (
 	"crypto"
 	"crypto/ecdh"
 	"crypto/rand"
+	"errors"
 	"fmt"
 	"sync"
 	"testing"
@@ -349,6 +350,11 @@ func TestIncomingRequestHook(t *testing.T) {
 	require.Error(t, err)
 	_, err = f.responder.IncomingRequestHook(f.processor, combined([]byte{0x7f}, append(msg3, 0xaa)))
 	require.ErrorIs(t, err, errUnknownConnID)
+	response, ok := oscore.ErrorResponseFrom(err)
+	require.True(t, ok)
+	require.Equal(t, message.AppEDHOCCBORSeq, response.ContentFormat)
+	requireEDHOCError(t, response.Code, response.Payload)
+	require.False(t, response.Retain, "a KID no handshake has changes nothing")
 
 	got, err = f.responder.IncomingRequestHook(f.processor, combined(cR, append(msg3, 0xaa, 0xbb)))
 	require.NoError(t, err)
@@ -480,4 +486,107 @@ func TestResponderConnIDReservedInUse(t *testing.T) {
 	require.Equal(t, []byte{0x0b}, req3[:1])
 	f.responder.release([]byte{0x0a})
 	require.NotContains(t, f.responder.pending, string([]byte{0x0a}))
+}
+
+// TestHookErrorCode: a failed combined request is answered with ERR_CODE 1
+// whatever code its error has (RFC 9668, Section 3.3.1), and an error
+// message from the peer with no error message.
+func TestHookErrorCode(t *testing.T) {
+	for _, err := range []error{
+		errors.New("failed"),
+		&edhoc.Error{Code: edhoc.ErrCodeUnspecified, Info: "bad"},
+		&edhoc.Error{Code: edhoc.ErrCodeUnknownCredential},
+		&edhoc.Error{Code: 100},
+	} {
+		response, ok := oscore.ErrorResponseFrom(hookError(err))
+		require.True(t, ok, "%v", err)
+		requireEDHOCError(t, response.Code, response.Payload)
+	}
+	peerErr, err := edhoc.ParseErrorMessage(edhoc.ErrorMessage(&edhoc.Error{Code: edhoc.ErrCodeUnspecified}))
+	require.NoError(t, err)
+	got := hookError(peerErr)
+	require.ErrorIs(t, got, peerErr)
+	_, ok := oscore.ErrorResponseFrom(got)
+	require.False(t, ok)
+}
+
+// TestIncomingRequestHookErrorMessage: an EDHOC error message in place of
+// message_3 ends the handshake and gets no error message in return (RFC 9528,
+// Section 6), also with ERR_CODE 0 or when it is malformed.
+func TestIncomingRequestHookErrorMessage(t *testing.T) {
+	for _, payload := range [][]byte{
+		append(edhoc.ErrorMessage(&edhoc.Error{Code: edhoc.ErrCodeUnspecified, Info: "x"}), 0xaa),
+		{0x00, 0xf6},
+		{0x01, 0xf6},
+	} {
+		f := newFixture(t, ResponderConfig{})
+		cR, err := cbor.NewDecoder(f.start(0x01)).ID()
+		require.NoError(t, err)
+		value, err := oscore.OptionValue{PartialIV: []byte{1}, SenderID: cR, SenderIDSet: true}.MarshalBinary()
+		require.NoError(t, err)
+		_, err = f.responder.IncomingRequestHook(f.processor, message.Message{
+			Code:    codes.POST,
+			Options: message.Options{{ID: message.OSCORE, Value: value}, {ID: message.EDHOC}},
+			Payload: payload,
+		})
+		require.ErrorIs(t, err, errCombinedErrorMessage, "%x", payload)
+		require.ErrorIs(t, err, oscore.ErrCombinedRequestFailed, "the handshake ends, so a copy must not end another: %x", payload)
+		_, ok := oscore.ErrorResponseFrom(err)
+		require.False(t, ok, "an error message is not answered with one: %x", payload)
+		require.Empty(t, f.responder.pending, "the handshake ends")
+	}
+	// Also without a KID, with a kid context, or without the OSCORE part,
+	// but then the request, which the handshake would never see, ends none.
+	f := newFixture(t, ResponderConfig{})
+	cR, err := cbor.NewDecoder(f.start(0x01)).ID()
+	require.NoError(t, err)
+	for _, test := range []struct {
+		option  oscore.OptionValue
+		payload []byte
+	}{
+		{option: oscore.OptionValue{PartialIV: []byte{1}}, payload: []byte{0x01, 0xf6}},
+		{option: oscore.OptionValue{PartialIV: []byte{1}, SenderID: cR, SenderIDSet: true, IDContext: []byte{2}, IDContextSet: true}, payload: []byte{0x01, 0xf6}},
+		{option: oscore.OptionValue{PartialIV: []byte{1}, SenderID: cR, SenderIDSet: true}, payload: []byte{0x01}},
+	} {
+		value, err := test.option.MarshalBinary()
+		require.NoError(t, err)
+		_, err = f.responder.IncomingRequestHook(f.processor, message.Message{
+			Code:    codes.POST,
+			Options: message.Options{{ID: message.OSCORE, Value: value}, {ID: message.EDHOC}},
+			Payload: test.payload,
+		})
+		require.ErrorIs(t, err, errCombinedErrorMessage)
+		require.NotErrorIs(t, err, oscore.ErrCombinedRequestFailed, "no handshake ends")
+		_, ok := oscore.ErrorResponseFrom(err)
+		require.False(t, ok)
+		require.Len(t, f.responder.pending, 1, "the handshake stays pending: %+v %x", test.option, test.payload)
+	}
+}
+
+// TestIncomingRequestHookRetain: the response to a combined request is kept
+// for its retransmissions (oscore.ErrorResponse.Retain) only when the request
+// ended a handshake, as a retransmission would then find none.
+func TestIncomingRequestHookRetain(t *testing.T) {
+	f := newFixture(t, ResponderConfig{Message4: true})
+	cR, err := cbor.NewDecoder(f.start(0x01)).ID()
+	require.NoError(t, err)
+	hook := func(kid []byte) oscore.ErrorResponse {
+		t.Helper()
+		value, err := oscore.OptionValue{PartialIV: []byte{1}, SenderID: kid, SenderIDSet: true}.MarshalBinary()
+		require.NoError(t, err)
+		_, err = f.responder.IncomingRequestHook(f.processor, message.Message{
+			Code:    codes.POST,
+			Options: message.Options{{ID: message.OSCORE, Value: value}, {ID: message.EDHOC}},
+			Payload: []byte{0x41, 0x00, 0xaa},
+		})
+		require.ErrorIs(t, err, errMessage4Combined)
+		response, ok := oscore.ErrorResponseFrom(err)
+		require.True(t, ok)
+		return response
+	}
+	require.False(t, hook([]byte{0x7f}).Retain, "no handshake ends")
+	require.Len(t, f.responder.pending, 1)
+	require.True(t, hook(cR).Retain, "the handshake ends")
+	require.Empty(t, f.responder.pending)
+	require.False(t, hook(cR).Retain, "a retransmission finds no handshake")
 }

@@ -3,6 +3,7 @@ package client
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"sync"
@@ -339,5 +340,80 @@ func TestPlaintextRequestMatchingOwnTokenRejectedWhenPlaintextDisabled(t *testin
 				require.Equal(t, codes.Empty, written.Code(), "only an empty ACK may answer the rejected request")
 			}
 		})
+	}
+}
+
+// TestHookErrorResponseNotSentToGroup: the response an IncomingRequestHook
+// attaches to its error is not sent for a request that may have been sent to
+// a group.
+func TestHookErrorResponseNotSentToGroup(t *testing.T) {
+	for _, test := range []struct {
+		name          string
+		dst           net.IP
+		groupListener bool
+		want          bool
+	}{
+		{"unicast", net.IPv4(127, 0, 0, 1), false, true},
+		{"multicast", net.IPv4(224, 0, 1, 187), false, false},
+		{"no destination on a group listener", nil, true, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			recording := newRecordingSession()
+			var session Session = recording
+			if test.groupListener {
+				session = groupListenerSession{recording}
+			}
+			t.Cleanup(func() { _ = session.Close() })
+			cfg := DefaultConfig
+			cfg.Errors = func(error) {}
+			cc := NewConnWithOpts(session, &cfg)
+			defer func() { require.NoError(t, cc.Close()) }()
+			req := cc.AcquireMessage(cc.Context())
+			defer cc.ReleaseMessage(req)
+			req.SetCode(codes.POST)
+			req.SetType(message.NonConfirmable)
+			req.SetMessageID(0x4321)
+			req.ResetOptionsTo(message.Options{{ID: message.OSCORE, Value: []byte{0x09, 0x00, 0x01}}, {ID: message.EDHOC}})
+			if test.dst != nil {
+				req.SetControlMessage(&coapNet.ControlMessage{Dst: test.dst})
+			}
+			err := oscore.WithErrorResponse(errors.New("message_3 failed"), oscore.ErrorResponse{
+				Code: codes.BadRequest, ContentFormat: message.AppEDHOCCBORSeq, Payload: []byte{0x01},
+			})
+			sent, _, err := cc.respondToOSCOREProcessingError(req, err)
+			require.NoError(t, err)
+			require.Equal(t, test.want, sent)
+			require.Equal(t, test.want, recording.writtenCount() == 1)
+		})
+	}
+}
+
+// TestHookErrorResponseContentFormat: the hook's response has a
+// Content-Format option only when it has a payload.
+func TestHookErrorResponseContentFormat(t *testing.T) {
+	for _, payload := range [][]byte{nil, {0x01}} {
+		recording := newRecordingSession()
+		t.Cleanup(func() { _ = recording.Close() })
+		cfg := DefaultConfig
+		cfg.Errors = func(error) {}
+		cc := NewConnWithOpts(recording, &cfg)
+		req := cc.AcquireMessage(cc.Context())
+		req.SetCode(codes.POST)
+		req.SetType(message.NonConfirmable)
+		req.SetMessageID(0x4322)
+		req.ResetOptionsTo(message.Options{{ID: message.OSCORE, Value: []byte{0x09, 0x00, 0x01}}})
+		err := oscore.WithErrorResponse(errors.New("rejected"), oscore.ErrorResponse{
+			Code: codes.BadRequest, ContentFormat: message.AppEDHOCCBORSeq, Payload: payload,
+		})
+		sent, _, err := cc.respondToOSCOREProcessingError(req, err)
+		require.NoError(t, err)
+		require.True(t, sent)
+		cc.ReleaseMessage(req)
+		require.Equal(t, 1, recording.writtenCount())
+		recording.mu.Lock()
+		written := recording.written[0]
+		recording.mu.Unlock()
+		require.Equal(t, len(payload) > 0, written.HasOption(message.ContentFormat), "payload %x", payload)
+		require.NoError(t, cc.Close())
 	}
 }

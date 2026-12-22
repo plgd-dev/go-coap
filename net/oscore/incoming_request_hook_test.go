@@ -580,7 +580,7 @@ func TestProcessorIncomingRequestHookConcurrent(t *testing.T) {
 // the peer's new context is verified leaves one context: the old session's
 // keys no longer authenticate, and outgoing requests still find a context.
 func TestIncomingRequestHookReplacesPeerContext(t *testing.T) {
-	newPair := func(cR, cI byte, secret byte) (*Context, *Context) {
+	newPair := func(cR, cI, secret byte) (*Context, *Context) {
 		t.Helper()
 		master := []byte{secret, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}
 		c, err := NewContext(ContextConfig{

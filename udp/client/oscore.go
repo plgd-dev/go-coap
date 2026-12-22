@@ -1,6 +1,7 @@
 package client
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"errors"
@@ -17,6 +18,7 @@ import (
 	"github.com/plgd-dev/go-coap/v3/net/client"
 	"github.com/plgd-dev/go-coap/v3/net/observation"
 	"github.com/plgd-dev/go-coap/v3/net/oscore"
+	"github.com/plgd-dev/go-coap/v3/udp/coder"
 )
 
 type udpOSCOREExchange struct {
@@ -81,6 +83,21 @@ type udpOSCORERequest struct {
 	// acknowledged is set once an Empty ACK to the request was cached, so
 	// that a retransmission is acknowledged also after the cache evicted it.
 	acknowledged bool
+	// silent is set for a rejected request that stays recorded without a
+	// cached response, so that a copy of it is ignored instead of answered
+	// from the response cache, which can hold a response that another
+	// exchange left under the same Message ID.
+	silent bool
+	// response is the digest of the response cached for a rejected request,
+	// when hasResponse is set. A copy of the request gets the cached
+	// response only while it is that one, not one that another exchange
+	// stored under the same Message ID after the cache dropped it.
+	response    [sha256.Size]byte
+	hasResponse bool
+	// hookResponse is set when the cached response is one that an
+	// IncomingRequestHook attached to its error, which a request that may
+	// have been sent to a group does not get.
+	hookResponse bool
 }
 
 type udpOSCOREResponse struct {
@@ -866,14 +883,14 @@ func (cc *Conn) processIncomingOSCORERequest(req *pool.Message, datagram []byte)
 	}
 	digest := sha256.Sum256(datagram)
 	protected := req.HasOption(message.OSCORE)
-	processed := false
+	processed, silent := false, false
 	if protected {
 		handled, err := cc.beginOSCORERequest(req, digest)
 		if handled || err != nil {
 			return handled, err
 		}
 		defer func() {
-			cc.finishOSCORERequest(req.MessageID(), digest, processed)
+			cc.finishOSCORERequest(req.MessageID(), digest, processed, silent)
 		}()
 	}
 
@@ -883,13 +900,12 @@ func (cc *Conn) processIncomingOSCORERequest(req *pool.Message, datagram []byte)
 	}
 	plaintext, securityContext, exchange, err := cc.oscoreProcessor.ProcessIncomingRequest(outer)
 	if err != nil {
-		responded, responseErr := cc.respondToOSCOREProcessingError(req, err)
-		cc.debugOSCORERequestf(req, "request rejected: protected=%v responded=%v err=%v responseErr=%v",
-			protected, responded, err, responseErr)
+		responded, cached, responseErr := cc.respondToOSCOREProcessingError(req, err)
+		cc.debugOSCORERequestf(req, "request rejected: protected=%v responded=%v cached=%v err=%v responseErr=%v",
+			protected, responded, cached, err, responseErr)
+		processed = rejectedRequestProcessed(req.Type(), err, responded, cached, responseErr)
+		silent = processed && !cached
 		if responded {
-			_, isEchoChallenge := oscore.ReplayRecoveryEcho(err)
-			processed = responseErr == nil && isEchoChallenge &&
-				req.Type() == message.Confirmable
 			cc.errors(fmt.Errorf("cannot process incoming OSCORE request: %w", err))
 			return true, responseErr
 		}
@@ -909,6 +925,35 @@ func (cc *Conn) processIncomingOSCORERequest(req *pool.Message, datagram []byte)
 	cc.debugOSCORERequestf(req, "request accepted: protected=%v", securityContext != nil)
 	setMessagePreservingControlMessage(req, plaintext)
 	return false, nil
+}
+
+// rejectedRequestProcessed reports whether a protected request of type typ
+// that failed with processingErr stays recorded, so that its retransmissions
+// and duplicates do not run OSCORE processing and the IncomingRequestHook
+// again. A cached response is repeated to a retransmission even when its
+// first write failed. A failure that is retained, as the hook changed its
+// state for the request, always stays recorded: a retransmission gets the
+// cached response, or none if the cache does not hold it, and a duplicate of
+// a Non-confirmable request is ignored (RFC 7252, Section 4.5), since the
+// hook would answer differently.
+func rejectedRequestProcessed(typ message.Type, processingErr error, responded, cached bool, responseErr error) bool {
+	if cached || retainedProcessingError(processingErr) {
+		return true
+	}
+	_, isEchoChallenge := oscore.ReplayRecoveryEcho(processingErr)
+	return responded && responseErr == nil && isEchoChallenge && typ == message.Confirmable
+}
+
+// retainedProcessingError reports whether processingErr follows a change of
+// the IncomingRequestHook's state for the request: it carries a hook error
+// response with Retain, or the OSCORE processing failed after the hook
+// processed the EDHOC option. Running the hook again for a retransmission
+// would then answer differently.
+func retainedProcessingError(processingErr error) bool {
+	if response, ok := oscore.ErrorResponseFrom(processingErr); ok {
+		return response.Retain
+	}
+	return errors.Is(processingErr, oscore.ErrCombinedRequestFailed)
 }
 
 func (cc *Conn) beginOSCORERequest(req *pool.Message, digest [sha256.Size]byte) (bool, error) {
@@ -932,13 +977,19 @@ func (cc *Conn) beginOSCORERequest(req *pool.Message, digest [sha256.Size]byte) 
 		return false, fmt.Errorf("%w: Message ID reused for different protected request",
 			oscore.ErrInvalidOSCOREMessage)
 	}
-	if cached.inFlight {
+	if cached.inFlight || cached.silent {
 		return true, nil
+	}
+	if cached.hasResponse {
+		return true, cc.retransmitRejectedOSCOREResponse(req, cached.response, cached.hookResponse)
 	}
 	return true, cc.retransmitOSCOREResponse(req, cached.acknowledged)
 }
 
-func (cc *Conn) finishOSCORERequest(mid int32, digest [sha256.Size]byte, processed bool) {
+// finishOSCORERequest ends the processing of the protected request mid: it
+// stays recorded for its copies if processed, without being answered from
+// the response cache if silent, and is forgotten otherwise.
+func (cc *Conn) finishOSCORERequest(mid int32, digest [sha256.Size]byte, processed, silent bool) {
 	cc.oscoreMu.Lock()
 	defer cc.oscoreMu.Unlock()
 	if request, exists := cc.oscoreRequests[mid]; exists && request.digest == digest {
@@ -947,41 +998,46 @@ func (cc *Conn) finishOSCORERequest(mid int32, digest [sha256.Size]byte, process
 			return
 		}
 		request.inFlight = false
+		request.silent = silent
 		request.expires = time.Now().Add(ExchangeLifetime)
 		cc.oscoreRequests[mid] = request
 	}
 }
 
-func (cc *Conn) respondToOSCOREProcessingError(req *pool.Message, processingErr error) (bool, error) {
+// respondToOSCOREProcessingError reports whether it answered req, and
+// whether it cached the response for the retransmissions of req.
+func (cc *Conn) respondToOSCOREProcessingError(req *pool.Message, processingErr error) (responded, cached bool, err error) {
+	if response, ok := oscore.ErrorResponseFrom(processingErr); ok {
+		return cc.sendHookErrorResponse(req, response)
+	}
 	_, requiresEchoRecovery := oscore.ReplayRecoveryEcho(processingErr)
 	if !shouldRespondToOSCOREProcessingError(req, processingErr, cc.oscoreErrorResponses, requiresEchoRecovery, cc.mayBeGroupRequest) {
 		if cc.debug != nil {
 			cc.debugf("udp oscore: no response to rejected request: code=%v type=%v mid=%d token=%x errorResponses=%v group=%v",
 				req.Code(), req.Type(), req.MessageID(), req.Token(), cc.oscoreErrorResponses, cc.mayBeGroupRequest(req))
 		}
-		return false, nil
+		return false, false, nil
 	}
 	responseType, responseMID := cc.oscoreProcessingErrorResponseType(req)
 	resp := cc.AcquireMessage(req.Context())
 	defer cc.ReleaseMessage(resp)
 	handled, err := cc.setProtectedReplayRecoveryResponse(req, processingErr, resp, responseType, responseMID)
 	if err != nil {
-		return true, err
+		return true, false, err
 	}
 	if handled {
-		return true, cc.sendOSCOREProcessingErrorResponse(req, resp, true)
+		cached, err = cc.sendOSCOREProcessingErrorResponse(req, resp, true, true)
+		return true, cached, err
 	}
 	resp.SetCode(oscore.ProcessingErrorCode(processingErr))
 	resp.SetType(responseType)
 	resp.SetMessageID(responseMID)
 	resp.SetToken(req.Token())
-	if err := setReplayRecoveryEcho(processingErr, resp); err != nil {
-		return true, err
+	if err = setReplayRecoveryEcho(processingErr, resp); err != nil {
+		return true, false, err
 	}
-	if err := cc.sendOSCOREProcessingErrorResponse(req, resp, false); err != nil {
-		return true, err
-	}
-	return true, nil
+	cached, err = cc.sendOSCOREProcessingErrorResponse(req, resp, false, retainedProcessingError(processingErr))
+	return true, cached, err
 }
 
 // groupDestinationSession is implemented by a Session that can tell whether
@@ -1005,6 +1061,40 @@ func (cc *Conn) mayBeGroupRequest(req *pool.Message) bool {
 	}
 	s, ok := cc.session.(groupDestinationSession)
 	return ok && s.MayBeGroupDestination(cm)
+}
+
+// sendHookErrorResponse sends the unprotected response an
+// IncomingRequestHook attached to its error with oscore.WithErrorResponse,
+// to a protected request: in an ACK to a Confirmable request, cached for its
+// retransmissions only when response.Retain is set, and as a Non-confirmable
+// message otherwise. A request that may have been sent to a group gets none:
+// a protected request with the EDHOC option is never sent to one, and a
+// server may ignore a group request (RFC 7252, Section 8.2).
+func (cc *Conn) sendHookErrorResponse(req *pool.Message, response oscore.ErrorResponse) (responded, cached bool, err error) {
+	if !req.HasOption(message.OSCORE) || cc.mayBeGroupRequest(req) {
+		return false, false, nil
+	}
+	responseType, responseMID := cc.oscoreProcessingErrorResponseType(req)
+	resp := cc.AcquireMessage(req.Context())
+	defer cc.ReleaseMessage(resp)
+	resp.SetCode(response.Code)
+	resp.SetType(responseType)
+	resp.SetMessageID(responseMID)
+	resp.SetToken(req.Token())
+	if len(response.Payload) > 0 {
+		resp.SetContentFormat(response.ContentFormat)
+		resp.SetBody(bytes.NewReader(response.Payload))
+	}
+	cached, err = cc.sendOSCOREProcessingErrorResponse(req, resp, false, response.Retain)
+	if cached {
+		cc.oscoreMu.Lock()
+		if request, exists := cc.oscoreRequests[req.MessageID()]; exists && request.inFlight {
+			request.hookResponse = true
+			cc.oscoreRequests[req.MessageID()] = request
+		}
+		cc.oscoreMu.Unlock()
+	}
+	return true, cached, err
 }
 
 func shouldRespondToOSCOREProcessingError(
@@ -1072,20 +1162,93 @@ func setReplayRecoveryEcho(processingErr error, resp *pool.Message) error {
 	return nil
 }
 
-func (cc *Conn) sendOSCOREProcessingErrorResponse(req, resp *pool.Message, protected bool) error {
+// sendOSCOREProcessingErrorResponse sends resp and reports whether the
+// response cache holds resp for the retransmissions of req, also when the
+// write fails.
+func (cc *Conn) sendOSCOREProcessingErrorResponse(req, resp *pool.Message, protected, cache bool) (bool, error) {
 	resp.SetControlMessage(cc.responseControlMessage(req.ControlMessage()))
-	if protected && req.Type() == message.Confirmable {
+	cached := false
+	var cacheErr error
+	if cache && req.Type() == message.Confirmable {
 		if err := cc.addResponseToCache(req.MessageID(), resp); err != nil {
-			return fmt.Errorf("cache OSCORE processing-error response: %w", err)
+			// The response is still sent once: a retained failure keeps
+			// its request recorded, and its retransmissions get nothing.
+			cacheErr = fmt.Errorf("cache OSCORE processing-error response: %w", err)
+		} else {
+			// A cache may choose not to keep a response it stores (see
+			// WithResponseMessageCache), and the default cache keeps a
+			// response that another exchange left under the Message ID.
+			cached = cc.responseCached(req.MessageID(), resp)
 		}
 	}
 	if err := cc.session.WriteMessage(resp); err != nil {
 		if protected {
-			return fmt.Errorf("send protected replay recovery response: %w", err)
+			return cached, errors.Join(cacheErr, fmt.Errorf("send protected replay recovery response: %w", err))
 		}
-		return fmt.Errorf("send OSCORE processing-error response: %w", err)
+		return cached, errors.Join(cacheErr, fmt.Errorf("send OSCORE processing-error response: %w", err))
 	}
-	return nil
+	return cached, cacheErr
+}
+
+// responseCached reports whether the response cache holds resp as the
+// response to the peer's message ID mid, after it stored resp. If it does, it
+// records the digest of resp for the protected request mid being processed,
+// so that its copies get only that response. When the cache cannot be read,
+// it reports resp as held, so that a copy loads and checks it later.
+func (cc *Conn) responseCached(mid int32, resp *pool.Message) bool {
+	want, err := resp.MarshalWithEncoder(coder.DefaultCoder)
+	if err != nil {
+		return false
+	}
+	held := cc.AcquireMessage(cc.Context())
+	defer cc.ReleaseMessage(held)
+	ok, err := cc.getResponseFromCache(mid, held)
+	if err == nil {
+		if !ok {
+			return false
+		}
+		got, errM := held.MarshalWithEncoder(coder.DefaultCoder)
+		if errM != nil || !bytes.Equal(got, want) {
+			return false
+		}
+	}
+	cc.oscoreMu.Lock()
+	if request, exists := cc.oscoreRequests[mid]; exists && request.inFlight {
+		request.response, request.hasResponse = sha256.Sum256(want), true
+		cc.oscoreRequests[mid] = request
+	}
+	cc.oscoreMu.Unlock()
+	return true
+}
+
+// retransmitRejectedOSCOREResponse answers a copy of a rejected protected
+// request with the response cached for it, whose digest is response. It
+// sends nothing when the cache no longer holds that response, also when it
+// holds one that another exchange stored under the same Message ID. As for
+// the first response, a hook response is not sent to a copy that may have
+// been sent to a group.
+func (cc *Conn) retransmitRejectedOSCOREResponse(req *pool.Message, response [sha256.Size]byte, hookResponse bool) error {
+	if hookResponse && cc.mayBeGroupRequest(req) {
+		return nil
+	}
+	resp := cc.AcquireMessage(req.Context())
+	defer cc.ReleaseMessage(resp)
+	ok, err := cc.getResponseFromCache(req.MessageID(), resp)
+	if err != nil {
+		return fmt.Errorf("load cached OSCORE response: %w", err)
+	}
+	if !ok {
+		return nil
+	}
+	data, err := resp.MarshalWithEncoder(coder.DefaultCoder)
+	if err != nil {
+		return fmt.Errorf("marshal cached OSCORE response: %w", err)
+	}
+	if sha256.Sum256(data) != response {
+		return nil
+	}
+	resp.SetControlMessage(cc.responseControlMessage(req.ControlMessage()))
+	return cc.session.WriteMessage(resp)
 }
 
 // retransmitOSCOREResponse answers a retransmitted protected request with its

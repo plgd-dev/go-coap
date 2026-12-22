@@ -28,6 +28,20 @@ var (
 	// protected request whose response a consumer, such as Do, still waits
 	// for keeps its token until the consumer is done, however long it waits.
 	ErrTokenInUse = errors.New("token of an outstanding OSCORE request")
+	// ErrCombinedRequestFailed marks the failure of a request whose EDHOC
+	// part changed the state of the IncomingRequestHook, such as by ending
+	// an EDHOC handshake. The Processor wraps it around a failure of the
+	// OSCORE processing after the hook processed and removed the EDHOC
+	// option, as for an RFC 9668 combined request whose EDHOC part completed
+	// a session; a hook that leaves the option in place fails the request
+	// with ErrUnprocessedEDHOCOption instead. A hook wraps it in its own
+	// error when it changed its state for a request it rejects without a
+	// response, such as on an EDHOC error message in place of message_3.
+	// Running the hook again for a copy of the request would answer
+	// differently, so UDP treats the failure as a hook error response with
+	// ErrorResponse.Retain: a retransmission gets the cached response, or
+	// none, and the hook does not run again.
+	ErrCombinedRequestFailed = errors.New("combined request failed after its EDHOC part changed the hook state")
 )
 
 type replayRecoveryRequiredError struct {
@@ -227,7 +241,9 @@ type OutgoingContextSelector func(request message.Message, contexts []*Context) 
 // the Token and Payload share memory with the caller and must not be modified
 // in place. The context is then looked up by the returned request's OSCORE
 // option. A returned error stops processing and is returned by
-// ProcessIncomingRequest; wrap ErrInternalProcessing for local faults. As for
+// ProcessIncomingRequest; wrap ErrInternalProcessing for local faults, and use
+// WithErrorResponse when the protocol the hook implements specifies the
+// response, such as an EDHOC error message. As for
 // UnprotectRequest errors, ErrInvalidContext and ErrInvalidReplayState, such
 // as from AddContext, are treated as internal processing errors. A request
 // that carries the EDHOC option more than once, or still carries it after the
@@ -676,7 +692,8 @@ func containsContext(contexts []*Context, selected *Context) bool {
 // IncomingRequestHook and a policy other than PlaintextOnly, they do not carry
 // the EDHOC option. Once an OSCORE
 // option is present, all parse, context, replay, and authentication failures
-// are returned without fallback.
+// are returned without fallback. A failure after an IncomingRequestHook
+// processed the EDHOC option also wraps ErrCombinedRequestFailed.
 // For protected requests, the returned context and Exchange must be retained
 // to protect any corresponding response.
 func (p *Processor) ProcessIncomingRequest(request message.Message) (message.Message, *Context, Exchange, error) {
@@ -703,19 +720,29 @@ func (p *Processor) ProcessIncomingRequest(request message.Message) (message.Mes
 	if p.plaintextPolicy == PlaintextOnly {
 		return message.Message{}, nil, Exchange{}, ErrOSCOREDisabled
 	}
+	combined := p.incomingHook != nil && request.Options.HasOption(message.EDHOC)
 	request, err := p.runIncomingHook(request)
 	if err != nil {
 		return message.Message{}, nil, Exchange{}, err
 	}
 	context, err := p.contextForRequest(request.Options)
 	if err != nil {
-		return message.Message{}, nil, Exchange{}, err
+		return message.Message{}, nil, Exchange{}, combinedRequestError(combined, err)
 	}
 	plaintext, exchange, err := context.UnprotectRequest(request)
 	if err != nil {
-		return message.Message{}, nil, Exchange{}, classifyLocalFault(err)
+		return message.Message{}, nil, Exchange{}, combinedRequestError(combined, classifyLocalFault(err))
 	}
 	return plaintext, context, exchange, nil
+}
+
+// combinedRequestError returns err, wrapping ErrCombinedRequestFailed when
+// the IncomingRequestHook processed the EDHOC option of the request.
+func combinedRequestError(combined bool, err error) error {
+	if !combined {
+		return err
+	}
+	return fmt.Errorf("%w: %w", ErrCombinedRequestFailed, err)
 }
 
 func classifyLocalFault(err error) error {

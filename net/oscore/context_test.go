@@ -144,17 +144,16 @@ func TestRFC8613AppendixC2DerivationAndNonce(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	senderKey, err := deriveKey(crypto.SHA256,
-		mustHex(t, "0102030405060708090a0b0c0d0e0f10"),
-		nil, mustHex(t, "00"), nil, "Key", 16, AEADAlgorithmAESCCM16_64_128,
-	)
+	derivation := keyDerivation{
+		hash:      crypto.SHA256,
+		secret:    mustHex(t, "0102030405060708090a0b0c0d0e0f10"),
+		algorithm: AEADAlgorithmAESCCM16_64_128,
+	}
+	senderKey, err := derivation.derive(mustHex(t, "00"), "Key", 16)
 	if err != nil {
 		t.Fatal(err)
 	}
-	recipientKey, err := deriveKey(crypto.SHA256,
-		mustHex(t, "0102030405060708090a0b0c0d0e0f10"),
-		nil, mustHex(t, "01"), nil, "Key", 16, AEADAlgorithmAESCCM16_64_128,
-	)
+	recipientKey, err := derivation.derive(mustHex(t, "01"), "Key", 16)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -197,17 +196,17 @@ func TestRFC8613AppendixC1DerivationWithMasterSalt(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	senderKey, err := deriveKey(crypto.SHA256,
-		mustHex(t, "0102030405060708090a0b0c0d0e0f10"),
-		mustHex(t, "9e7ca92223786340"), []byte{}, nil, "Key", 16, AEADAlgorithmAESCCM16_64_128,
-	)
+	derivation := keyDerivation{
+		hash:      crypto.SHA256,
+		secret:    mustHex(t, "0102030405060708090a0b0c0d0e0f10"),
+		salt:      mustHex(t, "9e7ca92223786340"),
+		algorithm: AEADAlgorithmAESCCM16_64_128,
+	}
+	senderKey, err := derivation.derive([]byte{}, "Key", 16)
 	if err != nil {
 		t.Fatal(err)
 	}
-	recipientKey, err := deriveKey(crypto.SHA256,
-		mustHex(t, "0102030405060708090a0b0c0d0e0f10"),
-		mustHex(t, "9e7ca92223786340"), mustHex(t, "01"), nil, "Key", 16, AEADAlgorithmAESCCM16_64_128,
-	)
+	recipientKey, err := derivation.derive(mustHex(t, "01"), "Key", 16)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -236,19 +235,18 @@ func TestRFC8613AppendixC3DerivationWithIDContext(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	senderKey, err := deriveKey(crypto.SHA256,
-		mustHex(t, "0102030405060708090a0b0c0d0e0f10"),
-		mustHex(t, "9e7ca92223786340"), []byte{},
-		mustHex(t, "37cbf3210017a2d3"), "Key", 16, AEADAlgorithmAESCCM16_64_128,
-	)
+	derivation := keyDerivation{
+		hash:      crypto.SHA256,
+		secret:    mustHex(t, "0102030405060708090a0b0c0d0e0f10"),
+		salt:      mustHex(t, "9e7ca92223786340"),
+		idContext: mustHex(t, "37cbf3210017a2d3"),
+		algorithm: AEADAlgorithmAESCCM16_64_128,
+	}
+	senderKey, err := derivation.derive([]byte{}, "Key", 16)
 	if err != nil {
 		t.Fatal(err)
 	}
-	recipientKey, err := deriveKey(crypto.SHA256,
-		mustHex(t, "0102030405060708090a0b0c0d0e0f10"),
-		mustHex(t, "9e7ca92223786340"), mustHex(t, "01"),
-		mustHex(t, "37cbf3210017a2d3"), "Key", 16, AEADAlgorithmAESCCM16_64_128,
-	)
+	recipientKey, err := derivation.derive(mustHex(t, "01"), "Key", 16)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -311,7 +309,7 @@ func TestSupportedAEADAlgorithms(t *testing.T) {
 			if client.Algorithm() != tt.id || client.senderAEAD.Overhead() != tt.tagSize {
 				t.Fatalf("algorithm parameters = %d/%d", client.Algorithm(), client.senderAEAD.Overhead())
 			}
-			derivedKey, err := deriveKey(crypto.SHA256, secret, nil, []byte{0}, nil, "Key", tt.keySize, tt.id)
+			derivedKey, err := keyDerivation{hash: crypto.SHA256, secret: secret, salt: nil, idContext: nil, algorithm: tt.id}.derive([]byte{0}, "Key", tt.keySize)
 			if err != nil {
 				t.Fatal(err)
 			}

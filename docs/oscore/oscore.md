@@ -201,12 +201,32 @@ Section 3.3.1 processing, in particular:
    normal OSCORE processing: remove the EDHOC option, remove `message_3` from
    the payload, and preserve the OSCORE option and remaining request fields.
 
-The hook API returns an error, not a response: transports can map that error
-to a generic OSCORE processing-error response, but cannot use the hook to send
-the RFC 9668 EDHOC error message (code 1, with
-`application/edhoc+cbor-seq`, unprotected). Applications requiring that
-protocol-specific error response must provide that response path separately;
-the generic hook-error mapping does not satisfy this EDHOC requirement.
+When the EDHOC part of a combined request fails, RFC 9668 requires an
+unprotected EDHOC error message (`application/edhoc+cbor-seq`) in a 4.00 or
+5.00 response. The hook returns it with `WithErrorResponse(err,
+ErrorResponse{...})`: TCP and UDP send that response in place of the OSCORE
+processing-error response, also when OSCORE error responses are disabled. UDP
+answers a Non-confirmable request with a Non-confirmable response, and a
+Confirmable one with an ACK. When the hook changed its state for the request,
+such as by ending an EDHOC handshake, it sets `ErrorResponse.Retain`: UDP then
+keeps the ACK in its bounded response cache and repeats it for the
+retransmissions without running the hook again, also when its first write
+failed, and ignores a duplicate of a Non-confirmable request. A retransmission
+whose response the cache did not keep, has evicted or has replaced with that of
+another exchange, gets none, and the hook does not run again. Without `Retain`,
+such as for a request that names no pending handshake, a retransmission runs
+the hook again, and the rejection is not cached. When the OSCORE processing of
+a request fails after the hook processed its EDHOC option, as for a combined
+request whose EDHOC part completed a session and whose OSCORE ciphertext is
+invalid, the error wraps `ErrCombinedRequestFailed`, and UDP treats it as a
+response with `Retain`: a retransmission gets the same OSCORE error response,
+or none if the first got none. The EDHOC hook also wraps it around its error
+for an EDHOC error message in place of `message_3` that ended a handshake, so
+that a copy cannot end a later handshake that reuses its `C_R`. UDP keeps such
+a request recorded for `EXCHANGE_LIFETIME` (247 seconds, RFC 7252) after it was
+handled; a copy that arrives later runs the hook again. Only a 4.xx or 5.xx
+code is sent. A go-coap client accepts only 4.00, 4.01 and 4.02 unprotected in
+answer to an OSCORE request (RFC 8613), so it drops an unprotected 5.00.
 
 The hook runs before a server's `RequestMonitor` sees the request. For a
 combined request, the EDHOC session and its OSCORE context therefore exist
@@ -239,12 +259,21 @@ disabled, and UDP sends it for a Non-confirmable request as a Non-confirmable
 response.
 With UDP Outer Blockwise, such a request carrying a Block option gets the same
 4.00 for its first block, without reassembly: every block of an OSCORE request
-carries the OSCORE option. A request sent to a multicast or broadcast address
-gets no response. Without a hook, the option is not in
-`message.CoapOptionDefs`, so under `PlaintextAllowed` a plaintext request
-carrying it is rejected as an unrecognized critical option. An outer EDHOC
-option on a protected response is discarded. With a hook, `PlaintextDisabled`
-does not require pre-established contexts.
+carries the OSCORE option.
+
+A request that may have been sent to a group gets no response. That is any
+request to a multicast or broadcast address and, when the destination of the
+datagram is not known (on Windows, which gives no control messages), any
+request to a listener that is bound to a group address or has joined a
+multicast group. A broadcast to a wildcard listener that has joined no group
+cannot be told apart then, so it gets the 4.00, or the error response of an
+`IncomingRequestHook` to a protected request, such as an EDHOC error message.
+
+Without a hook, the option is not in `message.CoapOptionDefs`, so under
+`PlaintextAllowed` a plaintext request carrying it is rejected as an
+unrecognized critical option. An outer EDHOC option on a protected response is
+discarded. With a hook, `PlaintextDisabled` does not require pre-established
+contexts.
 
 Low-level primitives such as `SealResponseWithRequestNonce`,
 `OpenResponseForExchange`, `BuildAAD`, and `EncodeInner` remain exported for

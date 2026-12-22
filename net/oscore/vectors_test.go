@@ -162,7 +162,7 @@ func assertAiocoapVectorDerivation(t *testing.T, vector aiocoapVector, hash cryp
 		{"client recipient key", serverID, "Key", parameters.keySize, vector.ClientRecipientKey},
 		{"Common IV", []byte{}, "IV", parameters.nonceSize, vector.CommonIV},
 	} {
-		got, err := deriveKey(hash, secret, salt, derivation.id, idContext, derivation.typ, derivation.size, vector.Algorithm)
+		got, err := keyDerivation{hash: hash, secret: secret, salt: salt, idContext: idContext, algorithm: vector.Algorithm}.derive(derivation.id, derivation.typ, derivation.size)
 		if err != nil {
 			t.Fatal(err)
 		}

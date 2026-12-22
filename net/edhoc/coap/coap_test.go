@@ -21,7 +21,9 @@ import (
 	"github.com/plgd-dev/go-coap/v3/net/oscore"
 	"github.com/plgd-dev/go-coap/v3/options"
 	"github.com/plgd-dev/go-coap/v3/tcp"
+	tcpServer "github.com/plgd-dev/go-coap/v3/tcp/server"
 	"github.com/plgd-dev/go-coap/v3/udp"
+	udpServer "github.com/plgd-dev/go-coap/v3/udp/server"
 	"github.com/stretchr/testify/require"
 )
 
@@ -372,16 +374,21 @@ type combinedClient interface {
 	Do(req *pool.Message) (*pool.Message, error)
 }
 
-// combinedTransports start a server with OSCORE error responses and dial it
-// without OSCORE. prepare sets what the transport needs on a request.
+// combinedTransports start a server, with OSCORE error responses if
+// errorResponses is set, and dial it without OSCORE. prepare sets what the
+// transport needs on a request.
 var combinedTransports = []struct {
 	name  string
-	start func(t *testing.T, router *mux.Router, processor *oscore.Processor) (cc combinedClient, prepare func(*pool.Message))
+	start func(t *testing.T, router *mux.Router, processor *oscore.Processor, errorResponses bool) (cc combinedClient, prepare func(*pool.Message))
 }{
-	{name: "udp", start: func(t *testing.T, router *mux.Router, processor *oscore.Processor) (combinedClient, func(*pool.Message)) {
+	{name: "udp", start: func(t *testing.T, router *mux.Router, processor *oscore.Processor, errorResponses bool) (combinedClient, func(*pool.Message)) {
 		listener, err := coapNet.NewListenUDP("udp", "127.0.0.1:0")
 		require.NoError(t, err)
-		s := udp.NewServer(options.WithMux(router), options.WithOSCORE(processor), options.WithOSCOREErrorResponses())
+		opts := []udpServer.Option{options.WithMux(router), options.WithOSCORE(processor)}
+		if errorResponses {
+			opts = append(opts, options.WithOSCOREErrorResponses())
+		}
+		s := udp.NewServer(opts...)
 		done := make(chan error, 1)
 		go func() { done <- s.Serve(listener) }()
 		t.Cleanup(func() {
@@ -396,10 +403,14 @@ var combinedTransports = []struct {
 			req.SetMessageID(cc.GetMessageID())
 		}
 	}},
-	{name: "tcp", start: func(t *testing.T, router *mux.Router, processor *oscore.Processor) (combinedClient, func(*pool.Message)) {
+	{name: "tcp", start: func(t *testing.T, router *mux.Router, processor *oscore.Processor, errorResponses bool) (combinedClient, func(*pool.Message)) {
 		listener, err := coapNet.NewTCPListener("tcp", "127.0.0.1:0")
 		require.NoError(t, err)
-		s := tcp.NewServer(options.WithMux(router), options.WithOSCORE(processor), options.WithOSCOREErrorResponses())
+		opts := []tcpServer.Option{options.WithMux(router), options.WithOSCORE(processor)}
+		if errorResponses {
+			opts = append(opts, options.WithOSCOREErrorResponses())
+		}
+		s := tcp.NewServer(opts...)
 		done := make(chan error, 1)
 		go func() { done <- s.Serve(listener) }()
 		t.Cleanup(func() {
@@ -423,15 +434,19 @@ func TestCombinedRequest(t *testing.T) {
 			name     string
 			message4 bool // the Responder sends message_4, so it rejects combined requests
 			corrupt  bool // flip a bit of message_3
-			// flip a bit of the OSCORE ciphertext: the session completes,
-			// but the request fails (RFC 9668, Section 3.3.1)
+			occupy   bool // another context of the processor takes C_R first
+			// flip a bit of the OSCORE ciphertext: the session completes, but
+			// the request fails with an OSCORE error response, which the server
+			// sends only with WithOSCOREErrorResponses
 			corruptOSCORE bool
 			want          string // empty: the request fails
+			wantCode      codes.Code
 		}{
 			{name: "accepted", want: "protected=true"},
-			{name: "message_3 fails", corrupt: true},
-			{name: "OSCORE fails", corruptOSCORE: true},
-			{name: "responder sends message_4", message4: true},
+			{name: "message_3 fails", corrupt: true, wantCode: codes.BadRequest},
+			{name: "responder sends message_4", message4: true, wantCode: codes.BadRequest},
+			{name: "context not added", occupy: true, wantCode: codes.InternalServerError},
+			{name: "OSCORE fails", corruptOSCORE: true, wantCode: codes.BadRequest},
 		} {
 			t.Run(tr.name+" "+test.name, func(t *testing.T) {
 				ctx := testContext(t)
@@ -439,7 +454,10 @@ func TestCombinedRequest(t *testing.T) {
 					Config:   config(responderPeer, initiatorPeer, edhoc.Suite2),
 					Message4: test.message4,
 				})
-				cc, prepare := tr.start(t, router, srv.processor)
+				// OSCORE error responses are off unless the OSCORE request is
+				// to fail: the EDHOC error message is sent anyway (RFC 9668,
+				// Section 3.3.1).
+				cc, prepare := tr.start(t, router, srv.processor, test.corruptOSCORE)
 
 				initiator, err := edhoc.NewInitiator(config(initiatorPeer, responderPeer, edhoc.Suite2), []byte{0x37})
 				require.NoError(t, err)
@@ -471,6 +489,17 @@ func TestCombinedRequest(t *testing.T) {
 				if test.corrupt {
 					msg3[len(msg3)-1] ^= 1
 				}
+				if test.occupy {
+					occupant, occupantErr := oscore.NewContext(oscore.ContextConfig{
+						MasterSecret:                 []byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16},
+						SenderID:                     []byte{0x01},
+						RecipientID:                  params.SenderID,
+						UnsafeVolatileSenderSequence: true,
+						AcceptReplayStateLoss:        true,
+					})
+					require.NoError(t, occupantErr)
+					require.NoError(t, srv.processor.AddContext(occupant))
+				}
 
 				protected, exchange, err := clientContext.ProtectRequest(message.Message{
 					Code:    codes.GET,
@@ -492,15 +521,32 @@ func TestCombinedRequest(t *testing.T) {
 				require.NoError(t, err)
 				serverContexts, _ := srv.sessions.get()
 				if test.want == "" {
-					require.Equal(t, codes.BadRequest, resp.Code())
+					require.Equal(t, test.wantCode, resp.Code())
 					require.False(t, resp.HasOption(message.OSCORE))
 					if test.corruptOSCORE {
-						// The context stays for the next request.
+						// The session completed: its context stays for the
+						// next request.
 						require.Len(t, serverContexts, 1)
 						require.True(t, srv.processor.HasRecipientID(clientContext.SenderID()))
-					} else {
-						require.Empty(t, serverContexts)
+						return
 					}
+					require.Empty(t, serverContexts)
+					if test.occupy {
+						// message_3 was processed: no error message follows
+						// (RFC 9528, Section 5.1).
+						require.False(t, resp.HasOption(message.ContentFormat))
+						body, bodyErr := resp.ReadBody()
+						require.NoError(t, bodyErr)
+						require.Empty(t, body)
+						return
+					}
+					format, formatErr := resp.ContentFormat()
+					require.NoError(t, formatErr)
+					require.Equal(t, message.AppEDHOCCBORSeq, format)
+					body, bodyErr := resp.ReadBody()
+					require.NoError(t, bodyErr)
+					require.Equal(t, byte(edhoc.ErrCodeUnspecified), body[0], "EDHOC error message with ERR_CODE 1")
+					require.Empty(t, serverContexts)
 					return
 				}
 				require.Len(t, serverContexts, 1)

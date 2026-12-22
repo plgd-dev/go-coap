@@ -744,40 +744,53 @@ func (r *Responder) complete(
 // hook. With UDP Outer Blockwise, the monitor sees each protected outer
 // block before reassembly, and not the reassembled request, which reaches
 // the hook without the monitor.
+//
+// When the EDHOC part fails, the returned error carries an EDHOC error
+// message (oscore.WithErrorResponse), which the transport sends in a 4.00
+// (Bad Request), or 5.00 (Internal Server Error) response (RFC 9668, Section
+// 3.3.1); internal failures also wrap oscore.ErrInternalProcessing. When
+// message_3 was processed and only the OSCORE context could not be added, the
+// session is complete for the Initiator (RFC 9528, Section 5.1): the error
+// wraps oscore.ErrInternalProcessing and carries a 5.00 response without an
+// error message.
 func (r *Responder) IncomingRequestHook(processor *oscore.Processor, request message.Message) (message.Message, error) {
 	if !request.Options.HasOption(message.EDHOC) {
 		return request, nil
 	}
 	value, err := request.Options.GetBytes(message.OSCORE)
 	if err != nil {
-		return message.Message{}, fmt.Errorf("edhoc: combined request without an OSCORE option: %w", err)
+		return message.Message{}, hookError(fmt.Errorf("edhoc: combined request without an OSCORE option: %w", err))
 	}
 	option, err := oscore.UnmarshalOption(value)
 	if err != nil {
-		return message.Message{}, err
+		return message.Message{}, hookError(err)
+	}
+	if isErrorMessage(request.Payload) {
+		return message.Message{}, r.endOnErrorMessage(option, request.Payload)
 	}
 	if !option.SenderIDSet {
-		return message.Message{}, errors.New("edhoc: combined request without a KID")
+		return message.Message{}, hookError(errors.New("edhoc: combined request without a KID"))
 	}
 	if option.IDContextSet {
-		return message.Message{}, errors.New("edhoc: combined request with a kid context")
+		return message.Message{}, hookError(errors.New("edhoc: combined request with a kid context"))
 	}
 	if r.cfg.Message4 {
 		// The session cannot complete without message_4, so it ends here
 		// (RFC 9668, Section 3.3.1).
-		if r.take(option.SenderID, "") != nil {
-			r.release(option.SenderID)
+		if r.take(option.SenderID, "") == nil {
+			return message.Message{}, hookError(errMessage4Combined)
 		}
-		return message.Message{}, errors.New("edhoc: combined request to a Responder that sends message_4")
+		r.release(option.SenderID)
+		return message.Message{}, endedHookError(codes.BadRequest, errMessage4Combined)
 	}
 	d := cbor.NewDecoder(request.Payload)
 	msg3, err := d.Raw()
 	if err != nil || d.Done() {
-		return message.Message{}, errors.New("edhoc: malformed combined request payload")
+		return message.Message{}, hookError(errMalformedCombinedPayload)
 	}
 	handshake := r.take(option.SenderID, "")
 	if handshake == nil {
-		return message.Message{}, errUnknownConnID
+		return message.Message{}, hookError(errUnknownConnID)
 	}
 	defer r.release(option.SenderID)
 	ctx, cancel := context.WithTimeout(context.Background(), r.cfg.HandshakeTimeout)
@@ -785,12 +798,111 @@ func (r *Responder) IncomingRequestHook(processor *oscore.Processor, request mes
 	code, _, _, err := r.complete(ctx, processor, handshake, msg3, false)
 	r.debugf("edhoc responder: combined request with C_R=%x token=%x: %v %v", option.SenderID, request.Token, code, err)
 	if err != nil {
-		if code == codes.InternalServerError {
-			return message.Message{}, fmt.Errorf("%w: %w", oscore.ErrInternalProcessing, err)
-		}
-		return message.Message{}, err
+		return message.Message{}, endedHookError(code, err)
 	}
 	request.Options = request.Options.Remove(message.EDHOC)
 	request.Payload = d.Rest()
 	return request, nil
+}
+
+// combinedErrorMessage returns the EDHOC error message for err, which
+// failed a combined request: ERR_CODE 1, with the diagnostic of err if it
+// already has that code, or nil if err is an error message from the peer.
+func combinedErrorMessage(err error) []byte {
+	var peerErr *edhoc.PeerError
+	if errors.As(err, &peerErr) {
+		return nil
+	}
+	info := ""
+	var e *edhoc.Error
+	if errors.As(err, &e) && e.Code == edhoc.ErrCodeUnspecified {
+		info = e.Info
+	}
+	return errorMessage(nil, info)
+}
+
+// errCombinedErrorMessage is a combined request that carries an EDHOC error
+// message in place of message_3.
+var errCombinedErrorMessage = errors.New("edhoc: combined request with an error message in place of message_3")
+
+// endOnErrorMessage handles a combined request whose payload has an
+// error message in place of message_3. It is not answered with one (RFC
+// 9528, Section 6), also in a request that is malformed otherwise. It ends
+// the handshake only in a combined request that would reach the handshake
+// with message_3, so a malformed request or one with a kid context cannot
+// end it. When it ends one, a copy of the request must not end a later
+// handshake that reuses its C_R, so the error is retained
+// (oscore.ErrCombinedRequestFailed).
+func (r *Responder) endOnErrorMessage(option oscore.OptionValue, payload []byte) error {
+	if option.SenderIDSet && !option.IDContextSet && hasOSCOREPart(payload) &&
+		r.take(option.SenderID, "") != nil {
+		r.release(option.SenderID)
+		return fmt.Errorf("%w: %w", oscore.ErrCombinedRequestFailed, errCombinedErrorMessage)
+	}
+	return errCombinedErrorMessage
+}
+
+// errMalformedCombinedPayload is a combined request whose payload is not
+// message_3 followed by the OSCORE ciphertext.
+var errMalformedCombinedPayload = errors.New("edhoc: malformed combined request payload")
+
+// hasOSCOREPart reports whether the payload of a combined request has a
+// first CBOR item, in place of message_3, followed by more bytes, the OSCORE
+// ciphertext. Like the malformed-payload check of IncomingRequestHook, it
+// tells only whether the request would reach the handshake: for an error
+// message, the rest may be its ERR_INFO.
+func hasOSCOREPart(payload []byte) bool {
+	d := cbor.NewDecoder(payload)
+	_, err := d.Raw()
+	return err == nil && !d.Done()
+}
+
+// errMessage4Combined is a combined request to a Responder that sends
+// message_4.
+var errMessage4Combined = errors.New("edhoc: combined request to a Responder that sends message_4")
+
+// hookError returns err carrying the EDHOC error message response with
+// 4.00 (Bad Request) for a combined request that changed no state, such as
+// by naming no pending handshake: a retransmission gets the same answer from
+// the hook again, so the response is not kept for it
+// (oscore.ErrorResponse.Retain).
+func hookError(err error) error {
+	return hookErrorResponse(codes.BadRequest, err, false)
+}
+
+// endedHookError is hookError with code for a combined request that ended
+// its handshake: a retransmission would find none, so the response is kept
+// for it (oscore.ErrorResponse.Retain).
+func endedHookError(code codes.Code, err error) error {
+	return hookErrorResponse(code, err, true)
+}
+
+// hookErrorResponse returns err carrying the EDHOC error message response
+// with code, wrapping oscore.ErrInternalProcessing for a 5.00 code. The error
+// message has ERR_CODE 1 whatever err carries (RFC 9668, Section 3.3.1).
+// When message_3 was an error message, which is never answered with one
+// (RFC 9528, Section 6), err carries no response. When message_3 was
+// processed and only the OSCORE context could not be added, the session is
+// complete for the Initiator (RFC 9528, Section 5.1), so no error message
+// follows, as for message_3 without message_4 in a request of its own: err
+// carries a response with code and no payload. Without one, a retransmission
+// of the request would find no handshake and get an error message.
+func hookErrorResponse(code codes.Code, err error, retain bool) error {
+	if code == codes.InternalServerError {
+		err = fmt.Errorf("%w: %w", oscore.ErrInternalProcessing, err)
+	}
+	var notAdded *contextNotAddedError
+	if errors.As(err, &notAdded) {
+		return oscore.WithErrorResponse(err, oscore.ErrorResponse{Code: code, Retain: retain})
+	}
+	payload := combinedErrorMessage(err)
+	if payload == nil {
+		return err
+	}
+	return oscore.WithErrorResponse(err, oscore.ErrorResponse{
+		Code:          code,
+		ContentFormat: message.AppEDHOCCBORSeq,
+		Payload:       payload,
+		Retain:        retain,
+	})
 }
