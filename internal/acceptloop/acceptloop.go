@@ -56,12 +56,36 @@ type Limits struct {
 	MaxConnections uint32
 }
 
+// Action is what Run does after an accept.
+type Action int
+
+const (
+	// Stop ends Run.
+	Stop Action = iota
+	// Continue accepts again at once. It is the action after a successful
+	// accept, and after an error that one connection attempt caused: the next
+	// Accept waits for the next attempt, so retrying at once does not spin.
+	Continue
+	// Backoff accepts again after a delay that grows with every consecutive
+	// Backoff, from MinBackoff to MaxBackoff, and is reset by a successful
+	// accept. It is the action after an error that may persist, such as
+	// running out of file descriptors, which would otherwise make every Accept
+	// fail at once.
+	Backoff
+)
+
+// The delays between accepts that keep failing, as net/http uses them.
+const (
+	MinBackoff = 5 * time.Millisecond
+	MaxBackoff = time.Second
+)
+
 // Config configures Run.
 type Config struct {
 	Limits
-	// CheckAcceptError reports whether to keep accepting after an accept that
-	// returned err, which may be nil.
-	CheckAcceptError func(err error) bool
+	// CheckAcceptError returns what to do after an accept that returned err,
+	// which may be nil. It reports the error if it should be reported.
+	CheckAcceptError func(err error) Action
 	// Errors receives failed handshakes and refused connections.
 	Errors func(error)
 	// Serve serves a connection whose handshake, if any, has completed. It
@@ -70,7 +94,11 @@ type Config struct {
 }
 
 // Run accepts connections from l until ctx ends or CheckAcceptError returns
-// false. While the server serves MaxConnections connections it accepts none,
+// Stop. After an error for which CheckAcceptError returns Backoff, it waits
+// before the next Accept: MinBackoff at first, doubling up to MaxBackoff, and
+// back to none after a successful Accept. The wait ends early when ctx ends or
+// l, if it has a Done method, is closed. While the server serves
+// MaxConnections connections it accepts none,
 // so new connections wait in the listener's backlog; one accepted just as the
 // last slot was taken waits, not yet handshaken, until a slot is freed. A
 // connection without a handshake takes its slot when accepted. One with a
@@ -91,24 +119,63 @@ func Run(ctx context.Context, l Listener, wg *sync.WaitGroup, cfg Config) {
 		pending: handshake.NewPending(cfg.MaxPendingHandshakes),
 		limit:   connlimit.New(cfg.MaxConnections, cfg.Errors),
 	}
-	for {
-		// While the server is full, accept nothing: new connections wait in
-		// the listener's backlog, which bounds them, instead of being
-		// accepted, handshaken and closed.
-		if !state.limit.WaitFree(waitCtx) {
-			state.waitEnded(ctx)
-			return
+	for state.acceptOne(ctx, waitCtx, l) {
+		// acceptOne does the work; it returns false once the loop must end.
+	}
+}
+
+// acceptOne waits for a free slot, accepts one connection from listener and
+// starts serving it, or handles the error of Accept as CheckAcceptError
+// decides. It reports whether Run goes on.
+func (l *loop) acceptOne(ctx, waitCtx context.Context, listener Listener) bool {
+	// While the server is full, accept nothing: new connections wait in the
+	// listener's backlog, which bounds them, instead of being accepted,
+	// handshaken and closed.
+	if !l.limit.WaitFree(waitCtx) {
+		l.waitEnded(ctx)
+		return false
+	}
+	rw, err := listener.AcceptWithContext(ctx)
+	switch l.cfg.CheckAcceptError(err) {
+	case Stop:
+		return false
+	case Backoff:
+		l.delay = nextBackoff(l.delay)
+		if !wait(waitCtx, l.delay) {
+			l.waitEnded(ctx)
+			return false
 		}
-		rw, err := l.AcceptWithContext(ctx)
-		if !cfg.CheckAcceptError(err) {
-			return
+		return true
+	case Continue:
+		if err != nil && ctx.Err() != nil {
+			// A listener that does not see ctx may go on failing.
+			return false
 		}
-		if err != nil || rw == nil {
-			continue
-		}
-		if !state.start(ctx, waitCtx, rw) {
-			return
-		}
+	}
+	if err != nil || rw == nil {
+		return true
+	}
+	l.delay = 0
+	return l.start(ctx, waitCtx, rw)
+}
+
+// nextBackoff returns the delay that follows delay.
+func nextBackoff(delay time.Duration) time.Duration {
+	if delay == 0 {
+		return MinBackoff
+	}
+	return min(2*delay, MaxBackoff)
+}
+
+// wait waits for d and reports whether it did so before ctx ended.
+func wait(ctx context.Context, d time.Duration) bool {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return true
+	case <-ctx.Done():
+		return false
 	}
 }
 
@@ -118,6 +185,9 @@ type loop struct {
 	cfg     Config
 	pending *handshake.Pending
 	limit   *connlimit.Limiter
+	// delay is the backoff before the next Accept, zero after a successful
+	// one.
+	delay time.Duration
 }
 
 // waitEnded handles the end of a wait for a free slot. If ctx has not ended,

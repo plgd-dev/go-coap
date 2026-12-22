@@ -7,6 +7,7 @@ import (
 	"net"
 	"testing"
 
+	"github.com/plgd-dev/go-coap/v3/internal/acceptloop"
 	coapNet "github.com/plgd-dev/go-coap/v3/net"
 	"github.com/stretchr/testify/require"
 )
@@ -22,7 +23,7 @@ func (closedTestListener) AcceptWithContext(context.Context) (net.Conn, error) {
 func TestCheckAcceptErrorClosedListener(t *testing.T) {
 	for _, err := range []error{io.EOF, fmt.Errorf("listener: %w", io.EOF)} {
 		s := New()
-		require.False(t, s.checkAcceptError(err))
+		require.Equal(t, acceptloop.Stop, s.checkAcceptError(err))
 		require.ErrorIs(t, s.ctx.Err(), context.Canceled)
 	}
 }
