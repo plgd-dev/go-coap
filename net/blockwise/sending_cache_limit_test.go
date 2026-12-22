@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/plgd-dev/go-coap/v3/internal/requestnotsent"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
@@ -241,7 +242,7 @@ func TestFetchNotificationWithoutTransferFailsWhenSendingMessagesCacheIsFull(t *
 		defer bw.cc.ReleaseMessage(w.Message())
 		block, err := EncodeBlockOption(SZX16, 0, true)
 		require.NoError(t, err)
-		_, err = bw.startSendingTransfer(w, SZX16, 1024, block, tokenExchangeKey(token), sendingMatch{code: codes.FETCH, endpoint: testSendingEndpoint})
+		_, _, err = bw.startSendingTransfer(w, SZX16, 1024, block, tokenExchangeKey(token), sendingMatch{code: codes.FETCH, endpoint: testSendingEndpoint})
 		return err
 	}
 	// The observation has no transfer to replace, and its blocks could not
@@ -923,8 +924,10 @@ func TestFetchNotificationReplacedUnderItsSecondKeyIsContinuedWithItsToken(t *te
 }
 
 // TestWriteMessageRequestNotWrittenStartsNoTransfer: a request upload whose
-// first block is not written, e.g. because its token is in use, leaves no
-// transfer, so the same upload can be written again with the token.
+// first block was not sent, e.g. because its token is in use, leaves no
+// transfer, so the same upload can be written again with the token. After
+// another error, such as a missing acknowledgement, the first block may have
+// reached the peer, so the transfer stays for a late continuation.
 func TestWriteMessageRequestNotWrittenStartsNoTransfer(t *testing.T) {
 	bw := newLimitedSendingBlockWise(t, 1)
 	token := message.Token{0x04}
@@ -939,11 +942,17 @@ func TestWriteMessageRequestNotWrittenStartsNoTransfer(t *testing.T) {
 			return writeErr
 		})
 	}
-	refused := errors.New("token in use")
+	refused := &requestnotsent.Error{Err: errors.New("token in use")}
 	require.ErrorIs(t, write(refused), refused)
 	require.Nil(t, bw.sendingMessagesCache.Load(tokenExchangeKey(token)))
 	require.Zero(t, bw.sendingTracked.Load())
 
 	require.NoError(t, write(nil))
 	require.NotNil(t, bw.sendingMessagesCache.Load(tokenExchangeKey(token)))
+	bw.deleteSendingMessage(tokenExchangeKey(token))
+
+	notAcknowledged := errors.New("not acknowledged")
+	require.ErrorIs(t, write(notAcknowledged), notAcknowledged)
+	require.NotNil(t, bw.sendingMessagesCache.Load(tokenExchangeKey(token)),
+		"a block that may have been sent keeps its transfer")
 }

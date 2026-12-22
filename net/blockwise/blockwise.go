@@ -18,6 +18,7 @@ import (
 	"github.com/dsnet/golib/memfile"
 	"github.com/plgd-dev/go-coap/v3/internal/deregistration"
 	"github.com/plgd-dev/go-coap/v3/internal/observationinstance"
+	"github.com/plgd-dev/go-coap/v3/internal/requestnotsent"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
@@ -2655,9 +2656,7 @@ func (b *BlockWise[C]) WriteMessage(request *pool.Message, maxSZX SZX, maxMessag
 		}
 	}
 	w := newWriteRequestResponse(b.cc, request)
-	// A stored transfer keeps the message in w before its first block.
-	whole := w.Message()
-	err = b.startSendingMessage(w, maxSZX, maxMessageSize, startSendingMessageBlock, exchangeKey, match)
+	stored, err := b.startSendingMessage(w, maxSZX, maxMessageSize, startSendingMessageBlock, exchangeKey, match)
 	// The transfer is stored, or not: the reservation is released before
 	// writeMessage, which may wait for the peer, e.g. for an ACK.
 	release()
@@ -2666,24 +2665,18 @@ func (b *BlockWise[C]) WriteMessage(request *pool.Message, maxSZX SZX, maxMessag
 		b.cc.ReleaseMessage(w.Message())
 		return fmt.Errorf("cannot start writing message: %w", err)
 	}
-	stored := b.sendingTransferOf(exchangeKey, whole)
-	if err = writeMessage(w.Message()); err != nil && stored != nil && isRequestCode(request.Code()) {
-		// A request whose first block was not written, e.g. refused because
-		// its token is in use, starts no transfer: a later request with the
-		// token is not taken for a collision with it. Only the transfer this
-		// call stored is removed.
-		b.deleteSendingMessageIfCurrent(exchangeKey, stored)
+	err = writeMessage(w.Message())
+	var notSent *requestnotsent.Error
+	if stored != nil && isRequestCode(request.Code()) && errors.As(err, &notSent) {
+		// A request whose first block was not sent, e.g. refused because its
+		// token is in use, starts no transfer: a later request with the token
+		// is not taken for a collision with it. Another error, such as a
+		// missing acknowledgement, does not show that no block reached the
+		// peer, so the transfer stays for a late continuation. Only the
+		// transfer this call stored is removed.
+		b.dropWrittenRequest(exchangeKey, stored)
 	}
 	return err
-}
-
-// sendingTransferOf returns the transfer stored under exchangeKey if it
-// sends msg, or nil.
-func (b *BlockWise[C]) sendingTransferOf(exchangeKey blockwiseKey, msg *pool.Message) *cache.Element[*sendingMessage] {
-	if el := b.sendingMessagesCache.Load(exchangeKey); el != nil && el.Data().Message == msg {
-		return el
-	}
-	return nil
 }
 
 // writtenResponseMatch returns the match to store the transfer of response,
@@ -4353,7 +4346,7 @@ func (b *BlockWise[C]) requestHandler(code codes.Code, reservation *sendingReser
 // passes to the handler, regenerates the representation from the block it
 // asks for (RFC 7959 section 2.4).
 func (b *BlockWise[C]) startSendingResponse(w *responsewriter.ResponseWriter[C], ctx incomingMessageContext[C], block uint32, match sendingMatch, requestCode codes.Code) error {
-	err := b.startSendingMessage(w, ctx.maxSZX, ctx.maxMessageSize, block, ctx.sendingExchangeKey, match)
+	_, err := b.startSendingMessage(w, ctx.maxSZX, ctx.maxMessageSize, block, ctx.sendingExchangeKey, match)
 	if errors.Is(err, ErrSendingMessagesCacheFull) && requestCode == codes.GET && w.Message().Code() == codes.Content {
 		return nil
 	}
@@ -4959,13 +4952,13 @@ func isObserveResponse(msg *pool.Message) bool {
 	return msg.Code() >= codes.Created
 }
 
-func (b *BlockWise[C]) startSendingMessage(w *responsewriter.ResponseWriter[C], maxSZX SZX, maxMessageSize, block uint32, exchangeKey blockwiseKey, match sendingMatch) error {
+func (b *BlockWise[C]) startSendingMessage(w *responsewriter.ResponseWriter[C], maxSZX SZX, maxMessageSize, block uint32, exchangeKey blockwiseKey, match sendingMatch) (*cache.Element[*sendingMessage], error) {
 	if !match.supersedesObservation {
-		_, err := b.startSendingTransfer(w, maxSZX, maxMessageSize, block, exchangeKey, match)
-		return err
+		_, stored, err := b.startSendingTransfer(w, maxSZX, maxMessageSize, block, exchangeKey, match)
+		return stored, err
 	}
 	token := append(message.Token(nil), w.Message().Token()...)
-	attempted, err := b.startSendingTransfer(w, maxSZX, maxMessageSize, block, exchangeKey, match)
+	attempted, stored, err := b.startSendingTransfer(w, maxSZX, maxMessageSize, block, exchangeKey, match)
 	if !attempted {
 		// The response is sent without a transfer, e.g. in one message, so
 		// the transfers it supersedes go now: those of its registration and
@@ -4973,7 +4966,7 @@ func (b *BlockWise[C]) startSendingMessage(w *responsewriter.ResponseWriter[C], 
 		// it is stored.
 		b.invalidateFetchObservationTransfersUpTo(newFetchObservation(match.endpoint, token, match.identity), match.generation)
 	}
-	return err
+	return stored, err
 }
 
 // storedTransferCollision returns the error of a response whose transfer
@@ -5097,10 +5090,10 @@ func (b *BlockWise[C]) createFirstResponseBlock(msg *pool.Message, maxSZX SZX, m
 
 // startSendingTransfer is startSendingMessage. It reports whether it tried to
 // store the response as a transfer of a FETCH observation.
-func (b *BlockWise[C]) startSendingTransfer(w *responsewriter.ResponseWriter[C], maxSZX SZX, maxMessageSize, block uint32, exchangeKey blockwiseKey, match sendingMatch) (bool, error) {
+func (b *BlockWise[C]) startSendingTransfer(w *responsewriter.ResponseWriter[C], maxSZX SZX, maxMessageSize, block uint32, exchangeKey blockwiseKey, match sendingMatch) (bool, *cache.Element[*sendingMessage], error) {
 	sendingMessage, more, err := b.createFirstSendingMessage(w.Message(), maxSZX, maxMessageSize, block)
 	if err != nil || sendingMessage == nil {
-		return false, err
+		return false, nil, err
 	}
 	// The first block answers the same request as the response, so it keeps a
 	// control message the handler set; later blocks answer other requests.
@@ -5108,7 +5101,7 @@ func (b *BlockWise[C]) startSendingTransfer(w *responsewriter.ResponseWriter[C],
 	originalSendingMessage := w.Swap(sendingMessage)
 	if sentWithoutTransfer(w.Message(), more, match) {
 		b.cc.ReleaseMessage(originalSendingMessage)
-		return false, nil
+		return false, nil, nil
 	}
 	expire, ok := sendingMessage.Context().Deadline()
 	if !ok {
@@ -5135,20 +5128,20 @@ func (b *BlockWise[C]) startSendingTransfer(w *responsewriter.ResponseWriter[C],
 		sending.observation = true
 		sending.observationToken = string(w.Message().Token())
 		sending.generation = match.generation
-		return true, b.storeNotificationTransfer(exchangeKey, sending, expire, match, more)
+		return true, nil, b.storeNotificationTransfer(exchangeKey, sending, expire, match, more)
 	}
 	el, loaded, err := b.storeSendingTransfer(exchangeKey, sending, expire, match)
 	if err != nil {
 		b.cc.ReleaseMessage(originalSendingMessage)
 		if !more && errors.Is(err, ErrSendingMessagesCacheFull) {
 			// The block in w is the last one: there is nothing to resume.
-			return false, nil
+			return false, nil, nil
 		}
-		return false, fmt.Errorf("cannot store sending message: %w", err)
+		return false, nil, fmt.Errorf("cannot store sending message: %w", err)
 	}
 	if loaded {
 		defer b.cc.ReleaseMessage(originalSendingMessage)
-		return false, storedTransferCollision(el.Data(), match, originalSendingMessage, sendingMessage)
+		return false, nil, storedTransferCollision(el.Data(), match, originalSendingMessage, sendingMessage)
 	}
 	sending.mutex.Lock()
 	if !sending.matchingKey.Load().isZero() {
@@ -5156,7 +5149,7 @@ func (b *BlockWise[C]) startSendingTransfer(w *responsewriter.ResponseWriter[C],
 	}
 	sending.mutex.Unlock()
 	b.bindWrittenRequest(exchangeKey, el)
-	return false, nil
+	return false, el, nil
 }
 
 // storeSendingTransfer stores sending under exchangeKey; see
