@@ -481,16 +481,14 @@ func (cc *Conn) writeProtectedRequest(req *pool.Message) error {
 	cc.oscoreRequiredResponses.Add(key, exchange, time.Time{})
 	cc.addOSCORERegistrationOwnerLocked(key, exchange, owner)
 	cc.releaseOSCORERegistrationOfEndedOwnerLocked(key, owner)
-	if consumer := tcpOSCOREDoConsumerOf(req); consumer != nil {
-		cc.addTCPOSCOREDoConsumerLocked(key, consumer)
-	}
+	consumer := cc.recordTCPOSCOREDoConsumerLocked(req, key)
 	cc.oscoreMu.Unlock()
 
 	wireMessage := cc.AcquireMessage(req.Context())
 	wireMessage.SetMessage(protected)
 	defer cc.ReleaseMessage(wireMessage)
 	if err := cc.session.WriteMessage(wireMessage); err != nil {
-		cc.rollbackTCPOSCOREWrite(key, exchange, previous, hadPrevious, isObserveRequest && observeValue == 1)
+		cc.rollbackTCPOSCOREWrite(key, exchange, previous, hadPrevious, isObserveRequest && observeValue == 1, consumer)
 		return err
 	}
 	requirementExpiry := expires
@@ -509,7 +507,9 @@ type tcpOSCOREDoConsumer struct {
 	// another connection with a context derived from the call's is not
 	// recorded: nothing would release it there.
 	conn *Conn
-	keys map[string]struct{}
+	// keys counts, by token, the requests the call has written, so that a
+	// write that fails gives up only its own use of the token.
+	keys map[string]int
 	// released is set when the call has ended, so that a request derived
 	// from its context and written later does not keep a token in use.
 	released bool
@@ -526,9 +526,21 @@ func tcpOSCOREDoConsumerOf(req *pool.Message) *tcpOSCOREDoConsumer {
 	return consumer
 }
 
-func (cc *Conn) addTCPOSCOREDoConsumerLocked(key string, consumer *tcpOSCOREDoConsumer) {
+// recordTCPOSCOREDoConsumerLocked records that the doInternal call that
+// writes req, if any, uses key, and returns that call if it was recorded.
+func (cc *Conn) recordTCPOSCOREDoConsumerLocked(req *pool.Message, key string) *tcpOSCOREDoConsumer {
+	consumer := tcpOSCOREDoConsumerOf(req)
+	if consumer == nil || !cc.addTCPOSCOREDoConsumerLocked(key, consumer) {
+		return nil
+	}
+	return consumer
+}
+
+// addTCPOSCOREDoConsumerLocked records that consumer writes a protected
+// request with key, and reports whether it did.
+func (cc *Conn) addTCPOSCOREDoConsumerLocked(key string, consumer *tcpOSCOREDoConsumer) bool {
 	if consumer.conn != cc || consumer.released {
-		return
+		return false
 	}
 	if cc.oscoreDoConsumers == nil {
 		cc.oscoreDoConsumers = make(map[string]map[*tcpOSCOREDoConsumer]struct{})
@@ -538,9 +550,29 @@ func (cc *Conn) addTCPOSCOREDoConsumerLocked(key string, consumer *tcpOSCOREDoCo
 	}
 	cc.oscoreDoConsumers[key][consumer] = struct{}{}
 	if consumer.keys == nil {
-		consumer.keys = make(map[string]struct{})
+		consumer.keys = make(map[string]int)
 	}
-	consumer.keys[key] = struct{}{}
+	consumer.keys[key]++
+	return true
+}
+
+// removeTCPOSCOREDoConsumerWriteLocked undoes one addTCPOSCOREDoConsumerLocked
+// of key by consumer, for a request that was not sent. The call keeps the
+// token in use while another request it wrote with key awaits a response.
+func (cc *Conn) removeTCPOSCOREDoConsumerWriteLocked(key string, consumer *tcpOSCOREDoConsumer) {
+	if consumer.released || consumer.keys[key] == 0 {
+		return
+	}
+	consumer.keys[key]--
+	if consumer.keys[key] > 0 {
+		return
+	}
+	delete(consumer.keys, key)
+	consumers := cc.oscoreDoConsumers[key]
+	delete(consumers, consumer)
+	if len(consumers) == 0 {
+		delete(cc.oscoreDoConsumers, key)
+	}
 }
 
 // releaseTCPOSCOREDoConsumer ends the use of the tokens that the doInternal
@@ -605,6 +637,7 @@ func (cc *Conn) rollbackTCPOSCOREWrite(
 	previous tcpOSCOREExchange,
 	hadPrevious,
 	observeCancellation bool,
+	consumer *tcpOSCOREDoConsumer,
 ) {
 	cc.oscoreMu.Lock()
 	defer cc.oscoreMu.Unlock()
@@ -617,6 +650,11 @@ func (cc *Conn) rollbackTCPOSCOREWrite(
 		}
 	}
 	cc.clearTCPOSCOREResponseRequirementLocked(key, exchange)
+	if consumer != nil {
+		// No response to the request is awaited, so the token stays in use
+		// only for the other requests of the call.
+		cc.removeTCPOSCOREDoConsumerWriteLocked(key, consumer)
+	}
 }
 
 func (cc *Conn) unprotectResponse(response *pool.Message) error {

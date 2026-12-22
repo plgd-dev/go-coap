@@ -220,6 +220,37 @@ func TestTCPOSCOREDoConsumerReleasesEveryWrite(t *testing.T) {
 	require.Empty(t, cc.oscoreDoConsumers)
 }
 
+// TestTCPOSCOREDoConsumerReleasesWriteNotSent: a protected request with the
+// context of a live Do that is not sent keeps its token in use only while
+// another request of that Do with the token awaits a response.
+func TestTCPOSCOREDoConsumerReleasesWriteNotSent(t *testing.T) {
+	cc, _ := newTCPPlaintextTokenConnWithFrames(t, func(error) {})
+	token := message.Token{0x68}
+	key := oscore.ExchangeTrackerKey(token)
+	do := &tcpOSCOREDoConsumer{conn: cc}
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	writeNotSent := func() {
+		req := newTCPRequest(t, cc, codes.GET, "/resource", token)
+		req.SetContext(context.WithValue(canceled, tcpOSCOREDoConsumerKey{}, do))
+		require.Error(t, cc.writeMessage(req))
+	}
+
+	writeNotSent()
+	require.Empty(t, do.keys)
+	require.NoError(t, writeTCPPlaintextRequest(t, cc, token))
+
+	// Another request of the Do with the token keeps it in use.
+	cc.oscoreMu.Lock()
+	cc.addTCPOSCOREDoConsumerLocked(key, do)
+	cc.oscoreMu.Unlock()
+	writeNotSent()
+	require.Equal(t, map[string]int{key: 1}, do.keys)
+	require.ErrorIs(t, writeTCPPlaintextRequest(t, cc, token), oscore.ErrTokenInUse)
+	cc.releaseTCPOSCOREDoConsumer(do)
+	require.NoError(t, writeTCPPlaintextRequest(t, cc, token))
+}
+
 // TestTCPPlaintextRequestSupersedesExpiredExchange: the token of a protected
 // request whose exchange has expired may be reused.
 func TestTCPPlaintextRequestSupersedesExpiredExchange(t *testing.T) {
