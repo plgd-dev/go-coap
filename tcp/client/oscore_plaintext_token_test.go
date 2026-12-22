@@ -145,6 +145,143 @@ func TestTCPPlaintextRequestRejectedWhileProtectedRequestOutstanding(t *testing.
 	require.ErrorIs(t, tcpUnprotectedResponse(cc, codes.Changed, token), oscore.ErrOSCORERequired)
 }
 
+// TestTCPPlaintextRequestRejectedWhileDoAwaitsResponse: the token of a
+// protected request stays in use while its Do still awaits the response,
+// also after an unprotected 4.01 removed its exchange and requirement before
+// reaching the Do, and is free once the Do has ended.
+func TestTCPPlaintextRequestRejectedWhileDoAwaitsResponse(t *testing.T) {
+	cc, frames := newTCPPlaintextTokenConnWithFrames(t, func(error) {})
+	token := message.Token{0x65}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	req := newTCPRequest(t, cc, codes.GET, "/resource", token)
+	req.SetContext(ctx)
+	done := make(chan error, 1)
+	go func() {
+		_, err := cc.doInternal(req)
+		done <- err
+	}()
+	select {
+	case <-frames:
+	case err := <-done:
+		require.FailNow(t, "the Do ended before writing its request", "%v", err)
+	case <-time.After(10 * time.Second):
+		require.FailNow(t, "the Do did not write its request")
+	}
+	require.NoError(t, tcpUnprotectedResponse(cc, codes.Unauthorized, token))
+	require.ErrorIs(t, writeTCPPlaintextRequest(t, cc, token), oscore.ErrTokenInUse,
+		"the Do still awaits the response")
+	cancel()
+	require.ErrorIs(t, <-done, context.Canceled)
+	require.NoError(t, writeTCPPlaintextRequest(t, cc, token))
+}
+
+// TestTCPOSCOREDoConsumerReleasesEveryWrite: a Do that wrote several protected
+// requests, or whose derived requests wrote them, releases all of their
+// tokens when it ends, and only its own; a Do on another connection keeps no
+// token of this one in use.
+func TestTCPOSCOREDoConsumerReleasesEveryWrite(t *testing.T) {
+	cc, _ := newTCPPlaintextTokenConnWithFrames(t, func(error) {})
+	first, second := message.Token{0x66}, message.Token{0x67}
+	do, other := &tcpOSCOREDoConsumer{conn: cc}, &tcpOSCOREDoConsumer{conn: cc}
+	cc.oscoreMu.Lock()
+	cc.addTCPOSCOREDoConsumerLocked(oscore.ExchangeTrackerKey(first), do)
+	cc.addTCPOSCOREDoConsumerLocked(oscore.ExchangeTrackerKey(first), do)
+	cc.addTCPOSCOREDoConsumerLocked(oscore.ExchangeTrackerKey(second), do)
+	cc.addTCPOSCOREDoConsumerLocked(oscore.ExchangeTrackerKey(second), other)
+	cc.oscoreMu.Unlock()
+	require.ErrorIs(t, writeTCPPlaintextRequest(t, cc, first), oscore.ErrTokenInUse)
+
+	cc.releaseTCPOSCOREDoConsumer(do)
+	require.NoError(t, writeTCPPlaintextRequest(t, cc, first))
+	require.ErrorIs(t, writeTCPPlaintextRequest(t, cc, second), oscore.ErrTokenInUse,
+		"another Do still awaits a response with the token")
+	cc.releaseTCPOSCOREDoConsumer(other)
+	require.NoError(t, writeTCPPlaintextRequest(t, cc, second))
+
+	// A request derived from an ended Do and written later keeps no token
+	// in use.
+	cc.oscoreMu.Lock()
+	cc.addTCPOSCOREDoConsumerLocked(oscore.ExchangeTrackerKey(first), do)
+	cc.oscoreMu.Unlock()
+	require.NoError(t, writeTCPPlaintextRequest(t, cc, first))
+
+	// A request written on this connection with the context of a Do on
+	// another connection keeps no token in use: that Do releases only its
+	// own connection's tokens.
+	elsewhere := &tcpOSCOREDoConsumer{conn: &Conn{}}
+	cc.oscoreMu.Lock()
+	cc.addTCPOSCOREDoConsumerLocked(oscore.ExchangeTrackerKey(first), elsewhere)
+	cc.oscoreMu.Unlock()
+	require.NoError(t, writeTCPPlaintextRequest(t, cc, first))
+	require.Nil(t, elsewhere.keys)
+	cc.oscoreMu.Lock()
+	defer cc.oscoreMu.Unlock()
+	require.Empty(t, cc.oscoreDoConsumers)
+}
+
+// TestTCPOSCOREDoConsumerReleasesWriteNotSent: a protected request with the
+// context of a live Do that is not sent keeps its token in use only while
+// another request of that Do with the token awaits a response.
+func TestTCPOSCOREDoConsumerReleasesWriteNotSent(t *testing.T) {
+	cc, _ := newTCPPlaintextTokenConnWithFrames(t, func(error) {})
+	token := message.Token{0x68}
+	key := oscore.ExchangeTrackerKey(token)
+	do := &tcpOSCOREDoConsumer{conn: cc}
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	writeNotSent := func() {
+		req := newTCPRequest(t, cc, codes.GET, "/resource", token)
+		req.SetContext(context.WithValue(canceled, tcpOSCOREDoConsumerKey{}, do))
+		require.Error(t, cc.writeMessage(req))
+	}
+
+	writeNotSent()
+	require.Empty(t, do.keys)
+	require.NoError(t, writeTCPPlaintextRequest(t, cc, token))
+
+	// Another request of the Do with the token keeps it in use.
+	cc.oscoreMu.Lock()
+	cc.addTCPOSCOREDoConsumerLocked(key, do)
+	cc.oscoreMu.Unlock()
+	writeNotSent()
+	require.Equal(t, map[string]int{key: 1}, do.keys)
+	require.ErrorIs(t, writeTCPPlaintextRequest(t, cc, token), oscore.ErrTokenInUse)
+	cc.releaseTCPOSCOREDoConsumer(do)
+	require.NoError(t, writeTCPPlaintextRequest(t, cc, token))
+}
+
+// TestTCPProtectedRequestWaitsForPlaintextWrite: while a plaintext request
+// that passed the token check is being written, a protected request with
+// its token is refused, so that it cannot reach the wire first.
+func TestTCPProtectedRequestWaitsForPlaintextWrite(t *testing.T) {
+	cc, _ := newTCPPlaintextTokenConnWithFrames(t, func(error) {})
+	token := message.Token{0x69}
+	key := oscore.ExchangeTrackerKey(token)
+	require.NoError(t, writeTCPPlaintextRequest(t, cc, token))
+	cc.oscoreMu.Lock()
+	require.Empty(t, cc.oscorePlaintextWrites, "a plaintext write that returned is not counted")
+	// A plaintext request with the token is being written.
+	cc.oscorePlaintextWrites = map[string]int{key: 1}
+	cc.oscoreMu.Unlock()
+
+	err := cc.writeMessage(newTCPRequest(t, cc, codes.GET, "/resource", token))
+	require.ErrorIs(t, err, oscore.ErrTokenInUse)
+	var notSent *client.RequestNotSentError
+	require.ErrorAs(t, err, &notSent)
+	cc.oscoreMu.Lock()
+	_, published := cc.oscoreExchanges[key]
+	cc.oscoreMu.Unlock()
+	require.False(t, published)
+	require.NoError(t, cc.writeMessage(newTCPRequest(t, cc, codes.GET, "/resource", message.Token{0x6a})),
+		"another token is not affected")
+
+	cc.oscoreMu.Lock()
+	delete(cc.oscorePlaintextWrites, key)
+	cc.oscoreMu.Unlock()
+	writeTCPRequest(t, cc, token)
+}
+
 // TestTCPPlaintextRequestSupersedesExpiredExchange: the token of a protected
 // request whose exchange has expired may be reused.
 func TestTCPPlaintextRequestSupersedesExpiredExchange(t *testing.T) {
