@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math"
 	"net"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -1127,7 +1128,14 @@ func (cc *Conn) doInternal(req *pool.Message) (_ *pool.Message, err error) {
 	// and until that handler is removed (see
 	// deregistration.LoadResponseHandler).
 	defer cc.deregistrations.Start(req)()
-	respChan, removeHandler, err := client.RegisterResponseHandler(req.Token(), cc.tokenHandlerContainer, &cc.tokenlessHandler)
+	// A verified response to an earlier request with the token, which ended
+	// before the handler was looked up, is not one of its responses (see
+	// answersOwnRequest).
+	// The handler can still run after Do returns, so it keeps a copy of the
+	// token rather than req, which the caller may then release.
+	token := slices.Clone(req.Token())
+	respChan, removeHandler, err := client.RegisterAcceptingResponseHandler(req.Token(), cc.tokenHandlerContainer, &cc.tokenlessHandler,
+		func(resp *pool.Message) bool { return cc.answersOwnRequest(token, resp) })
 	if err != nil {
 		return nil, err
 	}
@@ -1145,26 +1153,15 @@ func (cc *Conn) doInternal(req *pool.Message) (_ *pool.Message, err error) {
 		return nil, fmt.Errorf(errFmtWriteRequest, err)
 	}
 	cc.receivedMessageReader.TryToReplaceLoop()
-	for {
-		select {
-		case <-req.Context().Done():
-			return nil, req.Context().Err()
-		case <-cc.Context().Done():
-			return nil, fmt.Errorf("connection was closed: %w", cc.session.Context().Err())
-		case resp := <-respChan:
-			if cc.answersOwnRequest(req, resp) {
-				return resp, nil
-			}
-			// A protected response verified for an earlier request with
-			// the token, which ended before the handler was looked up.
-			if cc.debug != nil {
-				cc.debugf("udp do: dropped a verified response to an earlier request: code=%v mid=%d token=%x",
-					resp.Code(), resp.MessageID(), resp.Token())
-			}
-			cc.ReleaseMessage(resp)
-		case <-blockwise.ResponseFailed(req.Context()):
-			return nil, blockwise.ResponseError(req.Context())
-		}
+	select {
+	case <-req.Context().Done():
+		return nil, req.Context().Err()
+	case <-cc.Context().Done():
+		return nil, fmt.Errorf("connection was closed: %w", cc.session.Context().Err())
+	case resp := <-respChan:
+		return resp, nil
+	case <-blockwise.ResponseFailed(req.Context()):
+		return nil, blockwise.ResponseError(req.Context())
 	}
 }
 

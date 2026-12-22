@@ -144,6 +144,11 @@ type oscoreResponseAlreadyProcessedContextKey struct{}
 // response was verified for.
 type oscoreVerifiedExchangeContextKey struct{}
 
+// oscoreProtectedExchangeContextKey holds the oscore.Exchange that a request
+// sent on the wire was protected with, for a request that Outer Blockwise
+// protects before Do registers the response handler of its token.
+type oscoreProtectedExchangeContextKey struct{}
+
 // udpOSCOREResponseOwner is what the Do that holds the response handler of
 // a token learns about how the requests with the token were sent while it
 // holds it: as plaintext requests, or protected with the exchanges in
@@ -164,6 +169,11 @@ func (cc *Conn) markOwnResponseHandler(req *pool.Message) func() {
 	cc.oscoreOwnResponseHandlers.Store(req, struct{}{})
 	key := string(req.Token())
 	owner := &udpOSCOREResponseOwner{}
+	if req.Context() != nil {
+		if exchange, ok := req.Context().Value(oscoreProtectedExchangeContextKey{}).(oscore.Exchange); ok {
+			owner.exchanges = append(owner.exchanges, exchange)
+		}
+	}
 	if key != "" {
 		cc.oscoreResponseOwners.Store(key, owner)
 	}
@@ -173,6 +183,15 @@ func (cc *Conn) markOwnResponseHandler(req *pool.Message) func() {
 			cc.oscoreResponseOwners.CompareAndDelete(key, owner)
 		}
 	}
+}
+
+// withProtectedExchange returns ctx with the exchange a request sent on the
+// wire was protected with (see oscoreProtectedExchangeContextKey).
+func withProtectedExchange(ctx context.Context, exchange oscore.Exchange) context.Context {
+	if ctx == nil {
+		return nil
+	}
+	return context.WithValue(ctx, oscoreProtectedExchangeContextKey{}, exchange)
 }
 
 // responseOwner returns what the Do that holds the response handler of
@@ -207,13 +226,13 @@ func (cc *Conn) recordOwnRequestProtection(req *pool.Message, context *oscore.Co
 }
 
 // answersOwnRequest reports whether resp, which the response handler of the
-// Do sending req received, answers a request of that Do. The handler of a
-// token is looked up after a protected response was verified for the
-// exchange of an earlier request with the token, which may be over by then,
-// and a later Do with the token may have registered its handler in between.
-// A verified response answers only a request that was protected with that
-// exchange.
-func (cc *Conn) answersOwnRequest(req, resp *pool.Message) bool {
+// Do sending a request with token received, answers a request of that Do.
+// The handler of a token is looked up after a protected response was
+// verified for the exchange of an earlier request with the token, which may
+// be over by then, and a later Do with the token may have registered its
+// handler in between. A verified response answers only a request that was
+// protected with that exchange; before the Do has sent any, it answers none.
+func (cc *Conn) answersOwnRequest(token message.Token, resp *pool.Message) bool {
 	if resp.Context() == nil {
 		return true
 	}
@@ -221,16 +240,18 @@ func (cc *Conn) answersOwnRequest(req, resp *pool.Message) bool {
 	if !ok {
 		return true
 	}
-	owner, ok := cc.responseOwner(req.Token())
+	owner, ok := cc.responseOwner(token)
 	if !ok {
 		return true
 	}
 	owner.mu.Lock()
 	defer owner.mu.Unlock()
-	if owner.plaintext {
-		return false
+	answers := !owner.plaintext && slices.Contains(owner.exchanges, verified)
+	if !answers && cc.debug != nil {
+		cc.debugf("udp do: dropped a verified response to an earlier request: code=%v mid=%d token=%x",
+			resp.Code(), resp.MessageID(), resp.Token())
 	}
-	return len(owner.exchanges) == 0 || slices.Contains(owner.exchanges, verified)
+	return answers
 }
 
 func (cc *Conn) hasOwnResponseHandler(req *pool.Message) bool {
@@ -309,7 +330,7 @@ func (cc *Conn) protectRequestMessage(req *pool.Message) (*pool.Message, func(bo
 		return nil, nil, err
 	}
 	cc.recordOwnRequestProtection(req, context, exchange)
-	wireRequest := cc.AcquireMessage(req.Context())
+	wireRequest := cc.AcquireMessage(withProtectedExchange(req.Context(), exchange))
 	wireRequest.SetMessage(protected)
 	wireRequest.SetControlMessage(req.ControlMessage())
 	finish := func(sent bool) {
