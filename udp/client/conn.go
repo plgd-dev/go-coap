@@ -1176,6 +1176,10 @@ func requestMayHaveBeenSent(err error) bool {
 //
 // Caller is responsible to release request and response.
 func (cc *Conn) do(req *pool.Message) (*pool.Message, error) {
+	// The requests of this Do, including the blocks that block-wise transfer
+	// sends from a copy of req, carry its mark (see
+	// recordOwnRequestProtection).
+	markDoRequest(req)
 	if cc.oscoreOuterBlockwiseErr != nil {
 		return nil, cc.oscoreOuterBlockwiseErr
 	}
