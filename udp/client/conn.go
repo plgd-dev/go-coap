@@ -2161,6 +2161,9 @@ func (cc *Conn) handleTokenlessResponse(rw *responsewriter.ResponseWriter[*Conn]
 	if len(rm.Token()) != 0 {
 		return false
 	}
+	if cc.dropsResponseToEarlierRequest(rm) {
+		return true
+	}
 	// The rest of the response to a tokenless Do that returned is not
 	// delivered to a later tokenless Do.
 	h, ok := cc.tokenlessHandler.LoadForResponse(rm, true)
@@ -2179,6 +2182,9 @@ func (cc *Conn) handleTokenResponse(rw *responsewriter.ResponseWriter[*Conn], rm
 		// A notification that a block-wise continuation fetched answers
 		// no request with its token: only its observation takes it.
 		return false
+	}
+	if cc.dropsResponseToEarlierRequest(rm) {
+		return true
 	}
 	// A late notification on the token of a deregistration is not its
 	// response: it is handled as unmatched.
