@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -139,14 +140,233 @@ type oscoreOuterBlockwiseContextKey struct{}
 
 type oscoreResponseAlreadyProcessedContextKey struct{}
 
+// oscoreVerifiedExchangeContextKey holds the oscore.Exchange that a protected
+// response was verified for.
+type oscoreVerifiedExchangeContextKey struct{}
+
+// oscoreProtectedExchangeContextKey holds the oscore.Exchange that a request
+// sent on the wire was protected with. Do reads it only from a request that
+// Outer Blockwise protected before Do registered the response handler of its
+// token (see outerBlockwiseExchange).
+type oscoreProtectedExchangeContextKey struct{}
+
+// udpOSCOREResponseOwner is what the Do that holds the response handler of
+// a token learns about how the requests with the token were sent while it
+// holds it: the exchanges they were protected with. A plaintext request adds
+// none, so a Do that sent only plaintext requests accepts no verified
+// response, and a plaintext request with the token that another caller
+// writes once Do's exchange is answered does not make Do drop its own
+// response. Besides the request of Do, these are the blocks of a block-wise
+// transfer that the receive path sends with the token. Its response
+// handler is bound to it, not to the token, so that a handler found before
+// Do ended does not read the record of a later Do with the token; ended is
+// set once Do no longer reads responses.
+type udpOSCOREResponseOwner struct {
+	mu        sync.Mutex
+	exchanges []oscore.Exchange
+	ended     bool
+	// do is the mark of the Do call whose request the owner's Do sends, if
+	// any (see markDoRequest).
+	do *udpDoMark
+}
+
+// udpDoMark marks the requests of one Do call: the request itself and the
+// blocks that block-wise transfer sends from a copy of it, whose contexts
+// derive from its context.
+type udpDoMark struct {
+	// Distinct marks must not compare equal, as pointers to zero-sized
+	// values may.
+	_ byte
+}
+
+type udpDoMarkContextKey struct{}
+
+// doMarkContext is a context with the mark of a Do call. A later Do with
+// the same request replaces it instead of adding another layer, unless the
+// caller has wrapped the context of the request since: then the new mark is
+// a layer over it, and the nearest mark wins.
+type doMarkContext struct {
+	context.Context
+	mark *udpDoMark
+}
+
+func (c *doMarkContext) Value(key any) any {
+	if key == (udpDoMarkContextKey{}) {
+		return c.mark
+	}
+	return c.Context.Value(key)
+}
+
+// markDoRequest puts a new mark in the context of req. The context is not
+// restored when Do returns: block-wise transfer may still read it then, and
+// a later Do with req puts its own mark over this one.
+func markDoRequest(req *pool.Message) {
+	ctx := req.Context()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if marked, ok := ctx.(*doMarkContext); ok {
+		ctx = marked.Context
+	}
+	req.SetContext(&doMarkContext{Context: ctx, mark: &udpDoMark{}})
+}
+
+// doMarkOf returns the mark of the Do call req belongs to, or nil.
+func doMarkOf(req *pool.Message) *udpDoMark {
+	if req.Context() == nil {
+		return nil
+	}
+	mark, _ := req.Context().Value(udpDoMarkContextKey{}).(*udpDoMark)
+	return mark
+}
+
+// newResponseOwner returns the record of the Do sending req, which starts
+// with the exchange Outer Blockwise protected req with, if any.
+func newResponseOwner(req *pool.Message) *udpOSCOREResponseOwner {
+	owner := &udpOSCOREResponseOwner{do: doMarkOf(req)}
+	if exchange, ok := outerBlockwiseExchange(req); ok {
+		owner.exchanges = append(owner.exchanges, exchange)
+	}
+	return owner
+}
+
 // markOwnResponseHandler records that req is sent by Do, which has
-// registered the response handler of its token, until the returned function
-// is called. Registering it fails while another handler holds the token, so
-// the handler that is found then is the request's own. The request itself is
-// not changed: block-wise transfer still reads its context after Do returns.
-func (cc *Conn) markOwnResponseHandler(req *pool.Message) func() {
+// registered the response handler of its token bound to owner, until the
+// returned function is called, which also ends owner. Registering it fails
+// while another handler holds the token, so the handler that is found then
+// is the request's own. The request itself is not changed: block-wise
+// transfer still reads its context after Do returns.
+func (cc *Conn) markOwnResponseHandler(req *pool.Message, owner *udpOSCOREResponseOwner) func() {
 	cc.oscoreOwnResponseHandlers.Store(req, struct{}{})
-	return func() { cc.oscoreOwnResponseHandlers.Delete(req) }
+	// A request without a token has its record under "": only one
+	// tokenless response handler is registered at a time.
+	key := string(req.Token())
+	cc.oscoreResponseOwners.Store(key, owner)
+	return func() {
+		owner.mu.Lock()
+		owner.ended = true
+		owner.mu.Unlock()
+		cc.oscoreOwnResponseHandlers.Delete(req)
+		cc.oscoreResponseOwners.CompareAndDelete(key, owner)
+	}
+}
+
+// outerBlockwiseExchange returns the exchange that Outer Blockwise protected
+// req with before Do registered the response handler of its token. The
+// exchange of any other request, such as one whose context derives from a
+// wire request, is not taken, so that a record starts only with the exchange
+// of the transfer the request belongs to.
+func outerBlockwiseExchange(req *pool.Message) (oscore.Exchange, bool) {
+	ctx := req.Context()
+	if ctx == nil {
+		return oscore.Exchange{}, false
+	}
+	if outerBlockwise, _ := ctx.Value(oscoreOuterBlockwiseContextKey{}).(bool); !outerBlockwise {
+		return oscore.Exchange{}, false
+	}
+	exchange, ok := ctx.Value(oscoreProtectedExchangeContextKey{}).(oscore.Exchange)
+	return exchange, ok
+}
+
+// withProtectedExchange returns ctx with the exchange a request sent on the
+// wire was protected with (see oscoreProtectedExchangeContextKey).
+func withProtectedExchange(ctx context.Context, exchange oscore.Exchange) context.Context {
+	if ctx == nil {
+		return nil
+	}
+	return context.WithValue(ctx, oscoreProtectedExchangeContextKey{}, exchange)
+}
+
+// responseOwner returns what the Do that holds the response handler of
+// token has recorded about how the requests with it were sent.
+func (cc *Conn) responseOwner(token message.Token) (*udpOSCOREResponseOwner, bool) {
+	value, ok := cc.oscoreResponseOwners.Load(string(token))
+	if !ok {
+		return nil, false
+	}
+	owner, ok := value.(*udpOSCOREResponseOwner)
+	return owner, ok
+}
+
+// recordOwnRequestProtection records, for the Do that holds the response
+// handler of the token of req, that req was protected with exchange, when
+// req belongs to that Do: it is the Do's own request (see
+// markOwnResponseHandler), it carries the mark of the Do call (see
+// markDoRequest), as the Block1 blocks that the receive path sends from the
+// stored request do, or it continues a response that was verified for an
+// exchange the Do already records, as Block2 continuations do. Another request with the token, such as
+// one an application writes with WriteMessage while the Do waits, is not
+// recorded, so its response is not taken for the Do's. A plaintext request,
+// whose context is nil, is not recorded.
+func (cc *Conn) recordOwnRequestProtection(req *pool.Message, context *oscore.Context, exchange oscore.Exchange) {
+	if context == nil {
+		return
+	}
+	owner, ok := cc.responseOwner(req.Token())
+	if !ok {
+		return
+	}
+	own := cc.hasOwnResponseHandler(req)
+	owner.mu.Lock()
+	defer owner.mu.Unlock()
+	if !own && (owner.do == nil || doMarkOf(req) != owner.do) && !continuesOwnExchange(req, owner.exchanges) {
+		return
+	}
+	owner.exchanges = append(owner.exchanges, exchange)
+}
+
+// continuesOwnExchange reports whether req was made from a response that
+// was verified for one of exchanges.
+func continuesOwnExchange(req *pool.Message, exchanges []oscore.Exchange) bool {
+	if req.Context() == nil {
+		return false
+	}
+	verified, ok := req.Context().Value(oscoreVerifiedExchangeContextKey{}).(oscore.Exchange)
+	return ok && slices.Contains(exchanges, verified)
+}
+
+// answersOwnRequest reports whether resp, which the response handler bound
+// to owner received, answers a request of the Do that owner records.
+// The handler of a token is looked up after a protected response was
+// verified for the exchange of an earlier request with the token, which may
+// be over by then, and a later Do with the token may have registered its
+// handler in between. A verified response answers only a request that was
+// protected with that exchange; before the Do has sent any, or once it has
+// ended, it answers none.
+func (cc *Conn) answersOwnRequest(owner *udpOSCOREResponseOwner, resp *pool.Message) bool {
+	if resp.Context() == nil {
+		return true
+	}
+	verified, ok := resp.Context().Value(oscoreVerifiedExchangeContextKey{}).(oscore.Exchange)
+	if !ok {
+		return true
+	}
+	owner.mu.Lock()
+	defer owner.mu.Unlock()
+	answers := !owner.ended && slices.Contains(owner.exchanges, verified)
+	if !answers && cc.debug != nil {
+		cc.debugf("udp do: dropped a verified response to an earlier request: code=%v mid=%d token=%x",
+			resp.Code(), resp.MessageID(), resp.Token())
+	}
+	return answers
+}
+
+// dropsResponseToEarlierRequest reports whether rm is a verified response
+// that the Do holding the response handler of its token does not accept (see
+// answersOwnRequest). The receive path checks it before the lookup that
+// consumes the handler, so that the handler stays registered for the Do's
+// own response; the handler checks it again (see
+// client.RegisterAcceptingResponseHandler) in case a later Do with the token
+// registered its handler before publishing its record.
+func (cc *Conn) dropsResponseToEarlierRequest(rm *pool.Message) bool {
+	if rm.Context() == nil {
+		return false
+	}
+	if _, ok := rm.Context().Value(oscoreVerifiedExchangeContextKey{}).(oscore.Exchange); !ok {
+		return false
+	}
+	owner, ok := cc.responseOwner(rm.Token())
+	return ok && !cc.answersOwnRequest(owner, rm)
 }
 
 func (cc *Conn) hasOwnResponseHandler(req *pool.Message) bool {
@@ -206,6 +426,7 @@ func (cc *Conn) protectRequestMessage(req *pool.Message) (*pool.Message, func(bo
 		if supersedeErr != nil {
 			return nil, nil, supersedeErr
 		}
+		cc.recordOwnRequestProtection(req, nil, exchange)
 		// Send a copy so that transport state, such as the outer blockwise
 		// flag, is never set on the caller's message.
 		wireRequest := cc.AcquireMessage(req.Context())
@@ -223,7 +444,8 @@ func (cc *Conn) protectRequestMessage(req *pool.Message) (*pool.Message, func(bo
 	if err != nil {
 		return nil, nil, err
 	}
-	wireRequest := cc.AcquireMessage(req.Context())
+	cc.recordOwnRequestProtection(req, context, exchange)
+	wireRequest := cc.AcquireMessage(withProtectedExchange(req.Context(), exchange))
 	wireRequest.SetMessage(protected)
 	wireRequest.SetControlMessage(req.ControlMessage())
 	finish := func(sent bool) {
@@ -724,8 +946,13 @@ func (cc *Conn) unprotectIncomingResponse(resp *pool.Message) error {
 	if hasObserve && len(responseOption.PartialIV) > 0 {
 		observation.SetAuthenticatedSequenceNumber(resp, oscore.PartialIVNumber(responseOption.PartialIV))
 	}
+	verified := exchange.exchange
+	if usedCancelExchange {
+		verified = exchange.cancelExchange
+	}
 	setMessagePreservingControlMessage(resp, plaintext)
-	resp.SetContext(context.WithValue(resp.Context(), oscoreResponseAlreadyProcessedContextKey{}, true))
+	ctx := context.WithValue(resp.Context(), oscoreResponseAlreadyProcessedContextKey{}, true)
+	resp.SetContext(context.WithValue(ctx, oscoreVerifiedExchangeContextKey{}, verified))
 	return nil
 }
 
