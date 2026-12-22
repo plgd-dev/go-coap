@@ -623,10 +623,9 @@ func (f *fixture) message1(connID byte) (codes.Code, error) {
 // ended it cannot end a later handshake.
 func TestConnIDQuarantine(t *testing.T) {
 	cR := []byte{0x0a}
-	connID := func() ([]byte, error) { return cR, nil }
 
 	t.Run("default", func(t *testing.T) {
-		f := newFixture(t, ResponderConfig{ConnID: connID})
+		f := newFixture(t, ResponderConfig{ConnID: func() ([]byte, error) { return cR, nil }})
 		f.start(0x01)
 		require.True(t, f.abortCombined(cR))
 		code, err := f.message1(0x02)
@@ -645,7 +644,7 @@ func TestConnIDQuarantine(t *testing.T) {
 	})
 
 	t.Run("configured", func(t *testing.T) {
-		f := newFixture(t, ResponderConfig{ConnID: connID, ConnIDQuarantine: 10 * time.Second})
+		f := newFixture(t, ResponderConfig{ConnID: func() ([]byte, error) { return cR, nil }, ConnIDQuarantine: 10 * time.Second})
 		f.start(0x01)
 		require.True(t, f.abortCombined(cR))
 		code, _ := f.message1(0x02)
@@ -657,7 +656,7 @@ func TestConnIDQuarantine(t *testing.T) {
 	})
 
 	t.Run("disabled", func(t *testing.T) {
-		f := newFixture(t, ResponderConfig{ConnID: connID, ConnIDQuarantine: -1})
+		f := newFixture(t, ResponderConfig{ConnID: func() ([]byte, error) { return cR, nil }, ConnIDQuarantine: -1})
 		f.start(0x01)
 		require.True(t, f.abortCombined(cR))
 		code, err := f.message1(0x02)
@@ -666,7 +665,7 @@ func TestConnIDQuarantine(t *testing.T) {
 	})
 
 	t.Run("expired handshake", func(t *testing.T) {
-		f := newFixture(t, ResponderConfig{ConnID: connID})
+		f := newFixture(t, ResponderConfig{ConnID: func() ([]byte, error) { return cR, nil }})
 		f.start(0x01)
 		// The quarantine starts when the handshake expired, not when the
 		// Responder noticed it.
