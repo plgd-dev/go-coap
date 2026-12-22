@@ -8,6 +8,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"math"
 	"sync"
 	"testing"
 	"time"
@@ -698,5 +699,57 @@ func TestConnIDQuarantine(t *testing.T) {
 		next = 1
 		code, _ = f.message1(0x51)
 		require.Equal(t, codes.InternalServerError, code)
+	})
+}
+
+// TestConnIDQuarantineOrder: quarantined C_R are released by when their
+// quarantine ends, not by when they were quarantined, and the bound holds
+// for a MaxHandshakes whose product with quarantinedPerHandshake overflows.
+func TestConnIDQuarantineOrder(t *testing.T) {
+	now := time.Unix(1000, 0)
+	newResponder := func(maxHandshakes int) *Responder {
+		return &Responder{
+			cfg:         ResponderConfig{MaxHandshakes: maxHandshakes, ConnIDQuarantine: 10 * time.Second},
+			quarantined: make(map[string]time.Time),
+		}
+	}
+
+	t.Run("expiry", func(t *testing.T) {
+		r := newResponder(1)
+		r.quarantineLocked("late", now.Add(5*time.Second), now)
+		r.quarantineLocked("early", now, now)
+		r.quarantineLocked("middle", now.Add(2*time.Second), now)
+		r.dropExpiredLocked(now.Add(12 * time.Second))
+		require.Equal(t, map[string]time.Time{"late": now.Add(15 * time.Second)}, r.quarantined)
+		r.dropExpiredLocked(now.Add(15 * time.Second))
+		require.Empty(t, r.quarantined)
+		require.Zero(t, r.quarantineEnds.Len())
+	})
+
+	t.Run("early release", func(t *testing.T) {
+		r := newResponder(1)
+		for i := range quarantinedPerHandshake {
+			r.quarantineLocked(fmt.Sprint(i), now.Add(time.Duration(quarantinedPerHandshake-i)*time.Second), now)
+		}
+		r.quarantineLocked("new", now, now)
+		require.Len(t, r.quarantined, quarantinedPerHandshake)
+		// The last one quarantined ends first.
+		require.NotContains(t, r.quarantined, fmt.Sprint(quarantinedPerHandshake-1))
+		require.Contains(t, r.quarantined, "new")
+	})
+
+	t.Run("not shortened", func(t *testing.T) {
+		r := newResponder(1)
+		r.quarantineLocked("a", now.Add(5*time.Second), now)
+		r.quarantineLocked("a", now, now)
+		require.Equal(t, map[string]time.Time{"a": now.Add(15 * time.Second)}, r.quarantined)
+		require.Equal(t, 1, r.quarantineEnds.Len())
+	})
+
+	t.Run("large MaxHandshakes", func(t *testing.T) {
+		r := newResponder(math.MaxInt)
+		r.quarantineLocked("a", now, now)
+		r.quarantineLocked("b", now, now)
+		require.Len(t, r.quarantined, 2)
 	})
 }

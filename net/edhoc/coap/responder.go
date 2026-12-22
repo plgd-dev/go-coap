@@ -2,6 +2,7 @@ package coap
 
 import (
 	"bytes"
+	"container/heap"
 	"context"
 	"errors"
 	"fmt"
@@ -182,7 +183,38 @@ type Responder struct {
 	// quarantined holds the C_R of handshakes and sessions that ended, with
 	// when each may be handed out again (ResponderConfig.ConnIDQuarantine).
 	quarantined map[string]time.Time
-	now         func() time.Time
+	// quarantineEnds orders quarantined by when each quarantine ends, so
+	// that expiry and early release need no scan of quarantined. An entry
+	// whose time no longer matches quarantined is stale and skipped.
+	quarantineEnds quarantineHeap
+	now            func() time.Time
+}
+
+// quarantineEnd is when the quarantine of the C_R id ends.
+type quarantineEnd struct {
+	id    string
+	until time.Time
+}
+
+// quarantineHeap is a min-heap of quarantineEnd by until (container/heap).
+type quarantineHeap []quarantineEnd
+
+func (h quarantineHeap) Len() int           { return len(h) }
+func (h quarantineHeap) Less(i, j int) bool { return h[i].until.Before(h[j].until) }
+func (h quarantineHeap) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
+
+func (h *quarantineHeap) Push(x any) {
+	if end, ok := x.(quarantineEnd); ok {
+		*h = append(*h, end)
+	}
+}
+
+func (h *quarantineHeap) Pop() any {
+	old := *h
+	n := len(old)
+	end := old[n-1]
+	*h = old[:n-1]
+	return end
 }
 
 // sentMessage4 is a session that sent message_4.
@@ -455,19 +487,39 @@ func (r *Responder) quarantineLocked(connID string, ended, now time.Time) {
 	if quarantine < 0 || !now.Before(until) {
 		return
 	}
-	if _, ok := r.quarantined[connID]; !ok && len(r.quarantined) >= quarantinedPerHandshake*r.cfg.MaxHandshakes {
-		var firstID string
-		var first time.Time
-		found := false
-		for id, until := range r.quarantined {
-			if !found || until.Before(first) {
-				firstID, first, found = id, until, true
-			}
+	// A running quarantine is never shortened.
+	if prev, ok := r.quarantined[connID]; ok && !until.After(prev) {
+		return
+	}
+	// len/quarantinedPerHandshake >= MaxHandshakes is len >= the product,
+	// which a large MaxHandshakes could overflow.
+	if _, ok := r.quarantined[connID]; !ok && len(r.quarantined)/quarantinedPerHandshake >= r.cfg.MaxHandshakes {
+		if firstID, ok := r.popQuarantineLocked(func(time.Time) bool { return true }); ok {
+			r.debugf("edhoc responder: C_R=%x released early for C_R=%x", firstID, connID)
 		}
-		r.debugf("edhoc responder: C_R=%x released early for C_R=%x", firstID, connID)
-		delete(r.quarantined, firstID)
 	}
 	r.quarantined[connID] = until
+	heap.Push(&r.quarantineEnds, quarantineEnd{id: connID, until: until})
+}
+
+// popQuarantineLocked releases the quarantined C_R whose quarantine ends
+// first, if ends reports true for when it ends, and returns it. It drops
+// the stale entries of quarantineEnds it passes.
+func (r *Responder) popQuarantineLocked(ends func(until time.Time) bool) (string, bool) {
+	for r.quarantineEnds.Len() > 0 {
+		first := r.quarantineEnds[0]
+		if until, ok := r.quarantined[first.id]; !ok || !until.Equal(first.until) {
+			heap.Pop(&r.quarantineEnds)
+			continue
+		}
+		if !ends(first.until) {
+			return "", false
+		}
+		heap.Pop(&r.quarantineEnds)
+		delete(r.quarantined, first.id)
+		return first.id, true
+	}
+	return "", false
 }
 
 // full reports whether MaxHandshakes handshakes are processing message_3,
@@ -524,9 +576,9 @@ func (r *Responder) store(connID []byte, handshake *edhoc.Responder) error {
 // longer than HandshakeTimeout ago, quarantining their C_R, and ends the
 // quarantines that are over.
 func (r *Responder) dropExpiredLocked(now time.Time) {
-	for id, until := range r.quarantined {
-		if !now.Before(until) {
-			delete(r.quarantined, id)
+	for {
+		if _, ok := r.popQuarantineLocked(func(until time.Time) bool { return !now.Before(until) }); !ok {
+			break
 		}
 	}
 	for id, sent := range r.sentMessage4 {
