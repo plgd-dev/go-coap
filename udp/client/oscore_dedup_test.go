@@ -124,9 +124,11 @@ func TestOSCOREPendingDuplicateKeepsPendingRecord(t *testing.T) {
 	require.Eventually(t, func() bool { return session.writtenCount() == 2 }, 10*time.Second, 10*time.Millisecond,
 		"a retransmission gets the cached response")
 	require.Equal(t, int32(1), calls.Load(), "a retransmission does not run the handler again")
-	first, last := session.writtenAt(0), session.lastWritten()
-	require.Equal(t, first.Code(), last.Code())
-	require.Equal(t, first.Type(), last.Type())
-	require.Equal(t, first.MessageID(), last.MessageID())
-	require.Equal(t, first.Token(), last.Token())
+	// The cached response is sent again as it was, OSCORE option and
+	// protected payload included.
+	first, err := session.writtenAt(0).MarshalWithEncoder(coder.DefaultCoder)
+	require.NoError(t, err)
+	last, err := session.lastWritten().MarshalWithEncoder(coder.DefaultCoder)
+	require.NoError(t, err)
+	require.Equal(t, first, last)
 }
