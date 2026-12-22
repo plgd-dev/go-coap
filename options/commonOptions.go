@@ -417,8 +417,9 @@ func (o ErrorsOpt) UDPClientApply(cfg *udpClient.Config) {
 // from their own goroutines, including those that Serve and connection
 // shutdown wait for, so it must not block on Serve returning, on Stop or on
 // OnClose callbacks. UDP and DTLS servers call it synchronously from the loop
-// that reads datagrams, for example to report dropped ones, so it should
-// return quickly.
+// that reads datagrams, for example to report dropped ones, and TCP and DTLS
+// servers from the loop that accepts connections, to report accept errors, so
+// it should return quickly.
 func WithErrors(errors ErrorFunc) ErrorsOpt {
 	return ErrorsOpt{errors: errors}
 }

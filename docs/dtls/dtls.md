@@ -137,6 +137,50 @@ verified against the configured roots with pion's default extended key usage
 `piondtlsv4.WithInsecureSkipVerify(true)` with a callback that verifies the
 chain and the identity.
 
+## Server accept errors
+
+When the listener of a DTLS server fails, for example because its UDP socket
+failed, the server reports the error and waits before the next accept: 5 ms,
+doubling up to 1 s, reset by a successful accept. pion/dtls serves all peers
+over that one socket, and once it fails, its read loop ends for good: retrying
+does not recover it, so the server must be restarted with a new listener.
+An error that matches `coapnet.ErrListenerIsClosed` means that the listener is
+closed and ends `Serve`, unless it is a `coapnet.DTLSAcceptError` or a
+`coapnet.DTLSConnectionAttemptError`.
+
+An error that one connection attempt caused, such as an attempt refused by the
+`OnConnectionAttempt` callback of pion/dtls v3, is a
+`coapnet.DTLSConnectionAttemptError`: whatever error it wraps, the server
+retries without a wait, and reports such refusals at most 10 times in a fixed
+window of a second (so up to 20 within a second that spans two windows), with
+the number not reported. The error callback runs in the accept loop, so a slow
+callback delays accepting the connections of all peers. The listeners of
+`coapnet.NewDTLSListener` mark these errors themselves. They tell a failure of
+the socket apart as a `*net.OpError` of a read from the listener's address, so
+an `OnConnectionAttempt` callback should wrap such an error before it returns
+it, or the refusal is taken for a failure of the listener.
+
+A custom `server.Listener` of the `dtls/server` package, for example one that
+wraps pion/dtls v3 directly, must mark them too, also an `io.EOF` of one peer,
+since `coapnet.ErrListenerIsClosed` is `io.EOF`:
+
+```go
+conn, err := pionListener.Accept()
+// refusedByOnePeer is the listener's own test, e.g. for the error its
+// OnConnectionAttempt callback returns.
+if err != nil && refusedByOnePeer(err) {
+    return nil, &coapnet.DTLSConnectionAttemptError{Err: err}
+}
+```
+
+Earlier versions stopped on an error that matched
+`coapnet.ErrListenerIsClosed`, unless it was a `coapnet.DTLSAcceptError`, and
+retried every other accept error at once. An unmarked refusal is now taken for
+a failure of the listener: the next accept waits, and peers that keep being
+refused stretch the wait to 1 s between the accepts of all peers of the
+listener. An unmarked refusal that matches `coapnet.ErrListenerIsClosed`, such
+as one that wraps `io.EOF`, still ends `Serve`.
+
 ## Server handshake limits
 
 DTLS servers allow at most 1,024 concurrent handshakes by default, with a
