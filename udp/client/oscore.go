@@ -154,29 +154,43 @@ type oscoreProtectedExchangeContextKey struct{}
 // a token learns about how the requests with the token were sent while it
 // holds it: as plaintext requests, or protected with the exchanges in
 // exchanges. Besides the request of Do, these are the blocks of a block-wise
-// transfer that the receive path sends with the token.
+// transfer that the receive path sends with the token. Its response
+// handler is bound to it, not to the token, so that a handler found before
+// Do ended does not read the record of a later Do with the token; ended is
+// set once Do no longer reads responses.
 type udpOSCOREResponseOwner struct {
 	mu        sync.Mutex
 	plaintext bool
 	exchanges []oscore.Exchange
+	ended     bool
 }
 
-// markOwnResponseHandler records that req is sent by Do, which has
-// registered the response handler of its token, until the returned function
-// is called. Registering it fails while another handler holds the token, so
-// the handler that is found then is the request's own. The request itself is
-// not changed: block-wise transfer still reads its context after Do returns.
-func (cc *Conn) markOwnResponseHandler(req *pool.Message) func() {
-	cc.oscoreOwnResponseHandlers.Store(req, struct{}{})
-	key := string(req.Token())
+// newResponseOwner returns the record of the Do sending req, which starts
+// with the exchange Outer Blockwise protected req with, if any.
+func newResponseOwner(req *pool.Message) *udpOSCOREResponseOwner {
 	owner := &udpOSCOREResponseOwner{}
 	if exchange, ok := outerBlockwiseExchange(req); ok {
 		owner.exchanges = append(owner.exchanges, exchange)
 	}
+	return owner
+}
+
+// markOwnResponseHandler records that req is sent by Do, which has
+// registered the response handler of its token bound to owner, until the
+// returned function is called, which also ends owner. Registering it fails
+// while another handler holds the token, so the handler that is found then
+// is the request's own. The request itself is not changed: block-wise
+// transfer still reads its context after Do returns.
+func (cc *Conn) markOwnResponseHandler(req *pool.Message, owner *udpOSCOREResponseOwner) func() {
+	cc.oscoreOwnResponseHandlers.Store(req, struct{}{})
+	key := string(req.Token())
 	if key != "" {
 		cc.oscoreResponseOwners.Store(key, owner)
 	}
 	return func() {
+		owner.mu.Lock()
+		owner.ended = true
+		owner.mu.Unlock()
 		cc.oscoreOwnResponseHandlers.Delete(req)
 		if key != "" {
 			cc.oscoreResponseOwners.CompareAndDelete(key, owner)
@@ -241,14 +255,15 @@ func (cc *Conn) recordOwnRequestProtection(req *pool.Message, context *oscore.Co
 	owner.exchanges = append(owner.exchanges, exchange)
 }
 
-// answersOwnRequest reports whether resp, which the response handler of the
-// Do sending a request with token received, answers a request of that Do.
+// answersOwnRequest reports whether resp, which the response handler bound
+// to owner received, answers a request of the Do that owner records.
 // The handler of a token is looked up after a protected response was
 // verified for the exchange of an earlier request with the token, which may
 // be over by then, and a later Do with the token may have registered its
 // handler in between. A verified response answers only a request that was
-// protected with that exchange; before the Do has sent any, it answers none.
-func (cc *Conn) answersOwnRequest(token message.Token, resp *pool.Message) bool {
+// protected with that exchange; before the Do has sent any, or once it has
+// ended, it answers none.
+func (cc *Conn) answersOwnRequest(owner *udpOSCOREResponseOwner, resp *pool.Message) bool {
 	if resp.Context() == nil {
 		return true
 	}
@@ -256,13 +271,9 @@ func (cc *Conn) answersOwnRequest(token message.Token, resp *pool.Message) bool 
 	if !ok {
 		return true
 	}
-	owner, ok := cc.responseOwner(token)
-	if !ok {
-		return true
-	}
 	owner.mu.Lock()
 	defer owner.mu.Unlock()
-	answers := !owner.plaintext && slices.Contains(owner.exchanges, verified)
+	answers := !owner.ended && !owner.plaintext && slices.Contains(owner.exchanges, verified)
 	if !answers && cc.debug != nil {
 		cc.debugf("udp do: dropped a verified response to an earlier request: code=%v mid=%d token=%x",
 			resp.Code(), resp.MessageID(), resp.Token())

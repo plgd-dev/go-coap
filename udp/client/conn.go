@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"math"
 	"net"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -1130,16 +1129,16 @@ func (cc *Conn) doInternal(req *pool.Message) (_ *pool.Message, err error) {
 	defer cc.deregistrations.Start(req)()
 	// A verified response to an earlier request with the token, which ended
 	// before the handler was looked up, is not one of its responses (see
-	// answersOwnRequest).
-	// The handler can still run after Do returns, so it keeps a copy of the
-	// token rather than req, which the caller may then release.
-	token := slices.Clone(req.Token())
+	// answersOwnRequest). The handler is bound to the record of this Do
+	// from the start, so it accepts no verified response before a request
+	// is sent and none once Do has ended, even if it runs after Do returns.
+	owner := newResponseOwner(req)
 	respChan, removeHandler, err := client.RegisterAcceptingResponseHandler(req.Token(), cc.tokenHandlerContainer, &cc.tokenlessHandler,
-		func(resp *pool.Message) bool { return cc.answersOwnRequest(token, resp) })
+		func(resp *pool.Message) bool { return cc.answersOwnRequest(owner, resp) })
 	if err != nil {
 		return nil, err
 	}
-	defer cc.markOwnResponseHandler(req)()
+	defer cc.markOwnResponseHandler(req, owner)()
 	defer func() {
 		// The rest of the response that a block-wise continuation fetches
 		// is not delivered by the token once the handler is removed (see
