@@ -631,6 +631,71 @@ func TestOSCOREOuterBlockwiseProtectsApplicationErrorResponses(t *testing.T) {
 	}
 }
 
+// TestOSCOREOuterBlockwiseReservedClassReplyIsProtected checks that a reply
+// with a code of a reserved class to a reassembled OSCORE request is replaced
+// with a protected 5.00, not sent as a plaintext 5.00 the client rejects.
+func TestOSCOREOuterBlockwiseReservedClassReplyIsProtected(t *testing.T) {
+	listener, err := coapNet.NewListenUDP("udp", "127.0.0.1:0")
+	require.NoError(t, err)
+	payload := bytes.Repeat([]byte("outer-blockwise-"), 192)
+	serverErrors := make(chan error, 8)
+	server := udp.NewServer(
+		options.WithOSCORE(newUDPOSCOREProcessor(t, "server", "client", false)),
+		options.WithOSCOREOuterBlockwise(),
+		options.WithErrors(func(err error) {
+			select {
+			case serverErrors <- err:
+			default:
+			}
+		}),
+		options.WithHandlerFunc(func(w *responsewriter.ResponseWriter[*client.Conn], _ *pool.Message) {
+			if responseErr := w.SetResponse(codes.Code(32), message.TextPlain, bytes.NewReader([]byte("reserved"))); responseErr != nil {
+				t.Errorf("set reserved-class reply: %v", responseErr)
+			}
+		}),
+	)
+	serverDone := make(chan error, 1)
+	go func() { serverDone <- server.Serve(listener) }()
+	defer func() {
+		server.Stop()
+		select {
+		case serverErr := <-serverDone:
+			require.NoError(t, serverErr)
+		case <-time.After(5 * time.Second):
+			require.Fail(t, "UDP Outer Blockwise server did not stop")
+		}
+	}()
+
+	cc, err := udp.Dial(listener.LocalAddr().String(),
+		options.WithOSCORE(newUDPOSCOREProcessor(t, "client", "server", false)),
+		options.WithOSCOREOuterBlockwise(),
+	)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, cc.Close()) }()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	request, err := cc.NewPostRequest(ctx, "/reserved", message.AppOctets, bytes.NewReader(payload))
+	require.NoError(t, err)
+	defer cc.ReleaseMessage(request)
+	response, err := cc.Do(request)
+	require.NoError(t, err, "the client must get the replacement at once")
+	defer cc.ReleaseMessage(response)
+	require.Equal(t, codes.InternalServerError, response.Code())
+	require.False(t, response.HasOption(message.OSCORE), "client should return decrypted response")
+	require.False(t, oscore.IsUnprotectedProcessingError(response.Context()),
+		"the replacement must be protected")
+	body, err := response.ReadBody()
+	require.NoError(t, err)
+	require.Empty(t, body)
+	select {
+	case serverErr := <-serverErrors:
+		require.ErrorContains(t, serverErr, "a response needs a response code")
+	case <-time.After(2 * time.Second):
+		require.Fail(t, "the reserved-class reply was not reported")
+	}
+}
+
 func TestOSCOREOuterBlockwiseRejectsOversizedProtectedResponse(t *testing.T) {
 	listener, err := coapNet.NewListenUDP("udp", "127.0.0.1:0")
 	require.NoError(t, err)
@@ -2262,4 +2327,340 @@ func TestOSCOREUDPUnprotectedResponseWithCollidingTokenIsRejected(t *testing.T) 
 	require.Equal(t, requestToken, response.Token())
 	require.Equal(t, []byte("unprotected error"), body)
 	require.True(t, oscore.IsUnprotectedProcessingError(response.Context()))
+}
+
+// TestOSCOREStrictPolicyRejectsPlaintextRequestOfAnyMethodCode checks that a
+// plaintext request with an unassigned method code (RFC 7252 §12.1.1) is
+// subject to oscore.PlaintextDisabled like GET..iPATCH and never reaches the
+// handler.
+func TestOSCOREStrictPolicyRejectsPlaintextRequestOfAnyMethodCode(t *testing.T) {
+	listener, err := coapNet.NewListenUDP("udp", "127.0.0.1:0")
+	require.NoError(t, err)
+	var handled atomic.Int32
+	serverErrors := make(chan error, 8)
+	server := udp.NewServer(
+		options.WithOSCORE(newUDPOSCOREProcessor(t, "server", "client", false)),
+		options.WithErrors(func(err error) {
+			select {
+			case serverErrors <- err:
+			default:
+			}
+		}),
+		options.WithHandlerFunc(func(w *responsewriter.ResponseWriter[*client.Conn], _ *pool.Message) {
+			handled.Add(1)
+			if errS := w.SetResponse(codes.Content, message.TextPlain, bytes.NewReader([]byte("secret"))); errS != nil {
+				t.Errorf("cannot set response: %v", errS)
+			}
+		}),
+	)
+	serverDone := make(chan error, 1)
+	go func() { serverDone <- server.Serve(listener) }()
+	defer func() {
+		server.Stop()
+		select {
+		case serverErr := <-serverDone:
+			require.NoError(t, serverErr)
+		case <-time.After(5 * time.Second):
+			require.Fail(t, "strict OSCORE server did not stop")
+		}
+	}()
+
+	rawClient, err := udp.Dial(listener.LocalAddr().String())
+	require.NoError(t, err)
+	defer func() { require.NoError(t, rawClient.Close()) }()
+	tokenID := byte(0)
+	for _, code := range []codes.Code{codes.GET, codes.IPATCH + 1, 31} {
+		for _, typ := range []message.Type{message.Confirmable, message.NonConfirmable} {
+			tokenID++
+			t.Run(fmt.Sprintf("%v/%v", code, typ), func(t *testing.T) {
+				// The server sends no acknowledgement for a rejected
+				// request, so a confirmable write ends with its context.
+				ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+				defer cancel()
+				request := rawClient.AcquireMessage(ctx)
+				defer rawClient.ReleaseMessage(request)
+				request.SetCode(code)
+				request.SetType(typ)
+				request.SetToken(message.Token{tokenID})
+				require.NoError(t, request.SetPath("/secret"))
+				writeErr := rawClient.WriteMessage(request)
+				if typ == message.NonConfirmable {
+					require.NoError(t, writeErr)
+				} else {
+					require.ErrorIs(t, writeErr, context.DeadlineExceeded)
+				}
+
+				select {
+				case serverErr := <-serverErrors:
+					require.ErrorIs(t, serverErr, oscore.ErrPlaintextDisabled)
+				case <-time.After(2 * time.Second):
+					require.Fail(t, "strict OSCORE policy did not reject the plaintext request")
+				}
+				require.Zero(t, handled.Load(), "plaintext request reached the application")
+			})
+		}
+	}
+}
+
+// TestOSCOREPlaintextAllowedStillHandlesUnassignedMethodCode checks that an
+// endpoint whose plaintext policy allows plaintext still hands a plaintext
+// request with an unassigned method code to its handler.
+func TestOSCOREPlaintextAllowedStillHandlesUnassignedMethodCode(t *testing.T) {
+	listener, err := coapNet.NewListenUDP("udp", "127.0.0.1:0")
+	require.NoError(t, err)
+	handled := make(chan codes.Code, 1)
+	server := udp.NewServer(
+		options.WithOSCORE(newUDPOSCOREProcessor(t, "server", "client", true)),
+		options.WithHandlerFunc(func(_ *responsewriter.ResponseWriter[*client.Conn], r *pool.Message) {
+			select {
+			case handled <- r.Code():
+			default:
+			}
+		}),
+	)
+	serverDone := make(chan error, 1)
+	go func() { serverDone <- server.Serve(listener) }()
+	defer func() {
+		server.Stop()
+		select {
+		case serverErr := <-serverDone:
+			require.NoError(t, serverErr)
+		case <-time.After(5 * time.Second):
+			require.Fail(t, "OSCORE server did not stop")
+		}
+	}()
+	rawClient, err := udp.Dial(listener.LocalAddr().String())
+	require.NoError(t, err)
+	defer func() { require.NoError(t, rawClient.Close()) }()
+	request := rawClient.AcquireMessage(context.Background())
+	defer rawClient.ReleaseMessage(request)
+	request.SetCode(codes.IPATCH + 1)
+	request.SetType(message.NonConfirmable)
+	request.SetToken(message.Token{0x08})
+	require.NoError(t, request.SetPath("/plain"))
+	require.NoError(t, rawClient.WriteMessage(request))
+	select {
+	case code := <-handled:
+		require.Equal(t, codes.IPATCH+1, code)
+	case <-time.After(2 * time.Second):
+		require.Fail(t, "the plaintext request was not handled")
+	}
+}
+
+// TestOSCOREStrictPolicyNeverDeliversReservedClassToHandler checks that over
+// UDP a plaintext message of the reserved classes (1.xx, 6.xx, 7.xx), which is
+// neither a request nor a response, does not reach the handler either, also on
+// a connection that exists: it is rejected as a message format error.
+func TestOSCOREStrictPolicyNeverDeliversReservedClassToHandler(t *testing.T) {
+	listener, err := coapNet.NewListenUDP("udp", "127.0.0.1:0")
+	require.NoError(t, err)
+	var handled atomic.Int32
+	server := udp.NewServer(
+		options.WithOSCORE(newUDPOSCOREProcessor(t, "server", "client", false)),
+		options.WithHandlerFunc(func(_ *responsewriter.ResponseWriter[*client.Conn], _ *pool.Message) {
+			handled.Add(1)
+		}),
+	)
+	serverDone := make(chan error, 1)
+	go func() { serverDone <- server.Serve(listener) }()
+	defer func() {
+		server.Stop()
+		select {
+		case serverErr := <-serverDone:
+			require.NoError(t, serverErr)
+		case <-time.After(5 * time.Second):
+			require.Fail(t, "strict OSCORE server did not stop")
+		}
+	}()
+
+	rawClient, err := udp.Dial(listener.LocalAddr().String())
+	require.NoError(t, err)
+	defer func() { require.NoError(t, rawClient.Close()) }()
+	// The server creates a connection for the first request, which it then
+	// rejects; the messages that follow reach that connection.
+	first := rawClient.AcquireMessage(context.Background())
+	first.SetCode(codes.GET)
+	first.SetType(message.NonConfirmable)
+	first.SetToken(message.Token{0xff})
+	require.NoError(t, first.SetPath("/secret"))
+	require.NoError(t, rawClient.WriteMessage(first))
+	rawClient.ReleaseMessage(first)
+	for i, code := range []codes.Code{32, 63, 192, 224, 234} {
+		t.Run(code.String(), func(t *testing.T) {
+			// The non-confirmable message is sent first and is dropped
+			// silently; the confirmable one that follows is answered with a
+			// Reset.
+			for _, typ := range []message.Type{message.NonConfirmable, message.Confirmable} {
+				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				request := rawClient.AcquireMessage(ctx)
+				request.SetCode(code)
+				request.SetType(typ)
+				request.SetToken(message.Token{byte(i), byte(typ)})
+				require.NoError(t, request.SetPath("/secret"))
+				writeErr := rawClient.WriteMessage(request)
+				rawClient.ReleaseMessage(request)
+				cancel()
+				if typ == message.Confirmable {
+					require.ErrorIs(t, writeErr, client.ErrMessageReset, "the server must reset the message")
+				} else {
+					require.NoError(t, writeErr)
+				}
+			}
+			require.Zero(t, handled.Load(), "a message of a reserved class reached the application")
+		})
+	}
+	// A handler started for any of the messages would run by now.
+	require.Never(t, func() bool { return handled.Load() != 0 }, 200*time.Millisecond, 10*time.Millisecond,
+		"a message of a reserved class reached the application")
+}
+
+// TestOSCORERefusesToSendRequestOfUnassignedMethodCode checks that a request
+// with an unassigned method code is not sent in plaintext by an endpoint with
+// OSCORE: OSCORE protects only GET..iPATCH, so such a request fails, as does
+// a message whose code has a reserved class.
+func TestOSCORERefusesToSendRequestOfUnassignedMethodCode(t *testing.T) {
+	listener, err := coapNet.NewListenUDP("udp", "127.0.0.1:0")
+	require.NoError(t, err)
+	var handled atomic.Int32
+	server := udp.NewServer(
+		options.WithOSCORE(newUDPOSCOREProcessor(t, "server", "client", true)),
+		options.WithHandlerFunc(func(w *responsewriter.ResponseWriter[*client.Conn], _ *pool.Message) {
+			handled.Add(1)
+			if errS := w.SetResponse(codes.Content, message.TextPlain, nil); errS != nil {
+				t.Errorf("cannot set response: %v", errS)
+			}
+		}),
+	)
+	serverDone := make(chan error, 1)
+	go func() { serverDone <- server.Serve(listener) }()
+	defer func() {
+		server.Stop()
+		select {
+		case serverErr := <-serverDone:
+			require.NoError(t, serverErr)
+		case <-time.After(5 * time.Second):
+			require.Fail(t, "OSCORE server did not stop")
+		}
+	}()
+
+	cc, err := udp.Dial(listener.LocalAddr().String(),
+		options.WithOSCORE(newUDPOSCOREProcessor(t, "client", "server", false)))
+	require.NoError(t, err)
+	defer func() { require.NoError(t, cc.Close()) }()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	// A protected request that is answered shows that the server runs.
+	_, err = cc.Get(ctx, "/ready")
+	require.NoError(t, err)
+	for _, code := range []codes.Code{
+		codes.IPATCH + 1, // 0.08, unassigned method
+		32,               // 1.00, reserved class
+		192,              // 6.00, reserved class
+	} {
+		request, errR := cc.NewGetRequest(ctx, "/secret")
+		require.NoError(t, errR)
+		request.SetCode(code)
+		require.ErrorIs(t, cc.WriteMessage(request), oscore.ErrInvalidOSCOREMessage)
+		cc.ReleaseMessage(request)
+	}
+	// The server handles the requests of the connection in order, so none of
+	// the refused messages arrived if only the next one is handled.
+	_, err = cc.Get(ctx, "/sync")
+	require.NoError(t, err)
+	require.EqualValues(t, 2, handled.Load(), "a refused message was sent in plaintext")
+}
+
+// TestReservedClassReplyIsReplacedAndConnectionGoesOn checks that a handler
+// reply with a code of a reserved class, which is not a response, is reported
+// and replaced with 5.00, and that the connection keeps serving requests.
+func TestReservedClassReplyIsReplacedAndConnectionGoesOn(t *testing.T) {
+	listener, err := coapNet.NewListenUDP("udp", "127.0.0.1:0")
+	require.NoError(t, err)
+	serverErrors := make(chan error, 8)
+	var reservedCalls atomic.Int32
+	server := udp.NewServer(
+		options.WithErrors(func(err error) {
+			select {
+			case serverErrors <- err:
+			default:
+			}
+		}),
+		options.WithHandlerFunc(func(w *responsewriter.ResponseWriter[*client.Conn], r *pool.Message) {
+			path, errP := r.Path()
+			if errP != nil {
+				t.Errorf("cannot get path: %v", errP)
+				return
+			}
+			code := codes.Content
+			var body io.ReadSeeker
+			if path == "/reserved" {
+				// Large enough for a block-wise transfer, which must not
+				// start: the 5.00 that replaces it has no payload.
+				reservedCalls.Add(1)
+				code = codes.Code(32)
+				body = bytes.NewReader(bytes.Repeat([]byte("r"), 4096))
+			}
+			if errS := w.SetResponse(code, message.TextPlain, body); errS != nil {
+				t.Errorf("cannot set response: %v", errS)
+			}
+		}),
+	)
+	serverDone := make(chan error, 1)
+	go func() { serverDone <- server.Serve(listener) }()
+	defer func() {
+		server.Stop()
+		select {
+		case serverErr := <-serverDone:
+			require.NoError(t, serverErr)
+		case <-time.After(5 * time.Second):
+			require.Fail(t, "server did not stop")
+		}
+	}()
+	cc, err := udp.Dial(listener.LocalAddr().String())
+	require.NoError(t, err)
+	defer func() { require.NoError(t, cc.Close()) }()
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	resp, err := cc.Get(ctx, "/ok")
+	require.NoError(t, err)
+	require.Equal(t, codes.Content, resp.Code())
+	cc.ReleaseMessage(resp)
+
+	ctxReserved, cancelReserved := context.WithTimeout(context.Background(), time.Second)
+	defer cancelReserved()
+	resp, err = cc.Get(ctxReserved, "/reserved")
+	require.NoError(t, err)
+	require.Equal(t, codes.InternalServerError, resp.Code())
+	cc.ReleaseMessage(resp)
+	select {
+	case serverErr := <-serverErrors:
+		require.ErrorContains(t, serverErr, "a response needs a response code")
+	case <-time.After(2 * time.Second):
+		require.Fail(t, "the reserved-class reply was not reported")
+	}
+
+	// No block-wise transfer of the replaced reply was kept: a request for
+	// its second block reaches the handler again.
+	ctxBlock, cancelBlock := context.WithTimeout(context.Background(), time.Second)
+	defer cancelBlock()
+	blockReq, err := cc.NewGetRequest(ctxBlock, "/reserved")
+	require.NoError(t, err)
+	block, err := blockwise.EncodeBlockOption(blockwise.SZX1024, 1, false)
+	require.NoError(t, err)
+	blockReq.SetOptionUint32(message.Block2, block)
+	resp, err = cc.Do(blockReq)
+	cc.ReleaseMessage(blockReq)
+	require.NoError(t, err)
+	require.Equal(t, codes.InternalServerError, resp.Code())
+	cc.ReleaseMessage(resp)
+	require.EqualValues(t, 2, reservedCalls.Load(), "the second block was served from a kept transfer")
+
+	// The connection goes on.
+	ctx2, cancel2 := context.WithTimeout(context.Background(), time.Second)
+	defer cancel2()
+	resp, err = cc.Get(ctx2, "/ok")
+	require.NoError(t, err)
+	require.Equal(t, codes.Content, resp.Code())
+	cc.ReleaseMessage(resp)
 }

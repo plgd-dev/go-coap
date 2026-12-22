@@ -264,7 +264,7 @@ func NewConnWithOpts(connection *coapNet.Conn, cfg *Config, opts ...Option) *Con
 	limitParallelRequests := limitparallelrequests.New(cfg.LimitClientParallelRequests, cfg.LimitClientEndpointParallelRequests, cc.do, cc.doObserve,
 		limitparallelrequests.WithDestination(cc.RemoteAddr),
 		limitparallelrequests.WithBeforeWait(cc.handOffBeforeWait))
-	cc.observationHandler = observation.NewHandler(&cc, cfg.Handler, limitParallelRequests.Do)
+	cc.observationHandler = observation.NewHandler(&cc, cc.replacingReservedClassReplies(cfg.Handler), limitParallelRequests.Do)
 	cc.Client = client.New(&cc, cc.observationHandler, cfg.GetToken, limitParallelRequests)
 	cc.blockWise = cfgOpts.CreateBlockWise(&cc)
 	session := newSession(sessionConfig{
@@ -388,7 +388,10 @@ func (cc *Conn) do(req *pool.Message) (*pool.Message, error) {
 }
 
 func (cc *Conn) writeMessage(req *pool.Message) error {
-	if cc.oscoreProcessor != nil && req.Code() >= codes.GET && req.Code() <= codes.IPATCH {
+	if cc.oscoreProcessor != nil && requiresOSCORERequestProcessing(req.Code()) {
+		// OSCORE protects only GET to iPATCH: a request with another method
+		// code, or a message whose code has a reserved class, fails rather
+		// than being sent in plaintext.
 		return cc.writeProtectedRequest(req)
 	}
 	if cc.oscoreProcessor != nil && codes.IsResponseClassCode(req.Code()) {
@@ -534,22 +537,35 @@ func (cc *Conn) rollbackTCPOSCOREWrite(
 	cc.clearTCPOSCOREResponseRequirementLocked(key, exchange)
 }
 
+// acceptResponseWithoutExchange decides whether response, which matches no
+// OSCORE exchange of key, may be handled.
+func (cc *Conn) acceptResponseWithoutExchange(response *pool.Message, key string) error {
+	if response.HasOption(message.OSCORE) {
+		return oscore.ErrNoSecurityContext
+	}
+	if !cc.requiresTCPOSCOREResponse(key) {
+		if cc.oscoreProcessor.PlaintextPolicy() == oscore.PlaintextDisabled {
+			// It answers no request of this endpoint, all of which are
+			// protected, so it would only reach the handler of requests,
+			// which accepts no plaintext. A Do whose protected request is
+			// not yet written does not take it either.
+			return fmt.Errorf("%w: plaintext response to no request", oscore.ErrOSCORERequired)
+		}
+		return nil
+	}
+	if !oscore.IsUnprotectedProcessingErrorCode(response.Code()) {
+		return oscore.ErrOSCORERequired
+	}
+	cc.clearAllTCPOSCOREResponseRequirements(key)
+	response.SetContext(oscore.ContextWithUnprotectedProcessingError(response.Context()))
+	return nil
+}
+
 func (cc *Conn) unprotectResponse(response *pool.Message) error {
 	key := oscore.ExchangeTrackerKey(response.Token())
 	exchange, ok := cc.oscoreExchangeForResponse(key)
 	if !ok {
-		if response.HasOption(message.OSCORE) {
-			return oscore.ErrNoSecurityContext
-		}
-		if !cc.requiresTCPOSCOREResponse(key) {
-			return nil
-		}
-		if !oscore.IsUnprotectedProcessingErrorCode(response.Code()) {
-			return oscore.ErrOSCORERequired
-		}
-		cc.clearAllTCPOSCOREResponseRequirements(key)
-		response.SetContext(oscore.ContextWithUnprotectedProcessingError(response.Context()))
-		return nil
+		return cc.acceptResponseWithoutExchange(response, key)
 	}
 	if !response.HasOption(message.OSCORE) {
 		if oscore.IsUnprotectedProcessingErrorCode(response.Code()) {
@@ -1307,7 +1323,9 @@ func (cc *Conn) ProcessReceivedMessageWithHandler(req *pool.Message, handler Han
 
 func (cc *Conn) processReceivedMessageWithHandler(req *pool.Message, handler HandlerFunc) {
 	generation := req.Generation()
-	reqIsRequest := codes.IsRequestClassCode(req.Code())
+	// As the session classified it: a message of a reserved class is
+	// handled as a request, see requiresOSCORERequestProcessing.
+	reqIsRequest := requiresOSCORERequestProcessing(req.Code())
 	requestObserve, requestObserveErr := req.Observe()
 	requestToken := oscore.ExchangeTrackerKey(req.Token())
 	reqContext := req.Context()
@@ -1344,11 +1362,12 @@ func (cc *Conn) processReceivedMessageWithHandler(req *pool.Message, handler Han
 // shouldWriteHandlerMessage reports whether the message with code that a
 // handler set is written. Handling a received response, only a request (the
 // next block of a block-wise transfer) or a signal is. Handling a request, a
-// message with a request code is not a response (RFC 7252 §5.2), so, as over
-// UDP, it is reported and not sent. Nor is a message with code 0.00: over TCP
-// there is no acknowledgement for it to be (RFC 8323 §2), and the peer ignores
-// it (RFC 8323 §3.4), so a response the No-Response option suppressed sends
-// nothing even if the handler modified the message afterwards.
+// message with a request code is not a response (RFC 7252 §5.2), so it is
+// reported and not sent; a reply with a code of a reserved class is replaced
+// with 5.00 before. Nor is a message with code 0.00: over TCP there is no
+// acknowledgement for it to be (RFC 8323 §2), and the peer ignores it (RFC
+// 8323 §3.4), so a response the No-Response option suppressed sends nothing
+// even if the handler modified the message afterwards.
 func (cc *Conn) shouldWriteHandlerMessage(reqIsRequest bool, code codes.Code) bool {
 	if !reqIsRequest {
 		return codes.IsRequestClassCode(code) || isTCPSignalCode(code)
@@ -1356,11 +1375,56 @@ func (cc *Conn) shouldWriteHandlerMessage(reqIsRequest bool, code codes.Code) bo
 	if code == codes.Empty {
 		return false
 	}
-	if codes.IsRequestClassCode(code) {
+	if !codes.IsResponseClassCode(code) && !isTCPSignalCode(code) {
+		// A request code, or a code of a reserved class, is not a response
+		// code.
 		cc.Session().errors(fmt.Errorf("cannot reply to %v with %v: a response needs a response code", cc.RemoteAddr(), code))
 		return false
 	}
 	return true
+}
+
+// isReservedCodeClass reports whether code has a reserved class, 1.xx, 6.xx
+// or 7.xx (RFC 7252 §12.1), and is not an assigned signal (RFC 8323 §5).
+func isReservedCodeClass(code codes.Code) bool {
+	return code != codes.Empty && !codes.IsRequestClassCode(code) && !codes.IsResponseClassCode(code) && !isTCPSignalCode(code)
+}
+
+// replacingReservedClassReplies returns handler, wrapped so that a reply to a
+// request with a code of a reserved class, which is not a response (RFC 7252
+// §12.1), is reported and replaced with 5.00 (Internal Server Error) without
+// options or payload, as the handler had set it with SetResponse. It is
+// replaced before block-wise and OSCORE process the reply, so the peer gets an
+// answer, protected as any response to an OSCORE request, unless its
+// No-Response option suppresses 5.xx; the connection goes on. Only the
+// handler of the configuration is wrapped: a handler passed to
+// ProcessReceivedMessageWithHandler gets no replacement.
+func (cc *Conn) replacingReservedClassReplies(handler HandlerFunc) HandlerFunc {
+	if handler == nil {
+		return nil
+	}
+	return func(w *responsewriter.ResponseWriter[*Conn], r *pool.Message) {
+		reqIsRequest := requiresOSCORERequestProcessing(r.Code())
+		handler(w, r)
+		replaceReservedClassReply(w, reqIsRequest, cc.RemoteAddr(), func(err error) { cc.Session().errors(err) })
+	}
+}
+
+// replaceReservedClassReply replaces the reply in w; see
+// replacingReservedClassReplies.
+func replaceReservedClassReply(w *responsewriter.ResponseWriter[*Conn], reqIsRequest bool, peer net.Addr, report func(error)) {
+	msg := w.Message()
+	if !reqIsRequest || !msg.IsModified() || !isReservedCodeClass(msg.Code()) {
+		return
+	}
+	code := msg.Code()
+	// An error only reports that No-Response suppresses the 5.00, which
+	// SetResponse then discards.
+	if err := w.SetResponse(codes.InternalServerError, message.TextPlain, nil); err != nil {
+		report(fmt.Errorf("cannot reply to %v with %v: a response needs a response code, and No-Response suppresses %v: nothing is sent", peer, code, codes.InternalServerError))
+		return
+	}
+	report(fmt.Errorf("cannot reply to %v with %v: a response needs a response code, %v is sent instead", peer, code, codes.InternalServerError))
 }
 
 // writeHandlerMessage writes the message a handler set and closes the
@@ -1381,7 +1445,7 @@ func (cc *Conn) writeHandlerMessage(msg *pool.Message, reqIsRequest, hasRequestB
 	exchangeContext := msg.Context()
 	var err error
 	if cc.oscoreProcessor != nil && !hasRequestBinding &&
-		msg.Code() >= codes.GET && msg.Code() <= codes.IPATCH {
+		requiresOSCORERequestProcessing(msg.Code()) {
 		err = cc.writeMessage(msg)
 	} else {
 		err = cc.Session().WriteMessage(msg)

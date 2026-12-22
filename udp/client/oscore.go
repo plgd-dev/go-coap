@@ -139,9 +139,12 @@ func (cc *Conn) protectOutgoingRequest(req *pool.Message) (*pool.Message, func(b
 		}
 		return req, nil, nil
 	}
-	if req.Code() < codes.GET || req.Code() > codes.IPATCH {
+	if req.Code() == codes.Empty {
 		return req, nil, nil
 	}
+	// Any other code is protected as a request: OSCORE protects only GET to
+	// iPATCH, so a request with another method code, or a message whose code
+	// has a reserved class, fails rather than being sent in plaintext.
 	return cc.protectRequestMessage(req)
 }
 
@@ -629,7 +632,7 @@ func qBlockResponseHasMore(options message.Options) bool {
 
 func (cc *Conn) processIncomingOSCORERequest(req *pool.Message, datagram []byte) (bool, error) {
 	if cc.oscoreProcessor == nil ||
-		!req.HasOption(message.OSCORE) && (req.Code() < codes.GET || req.Code() > codes.IPATCH) {
+		!req.HasOption(message.OSCORE) && !codes.IsRequestClassCode(req.Code()) {
 		return false, nil
 	}
 	digest := sha256.Sum256(datagram)
