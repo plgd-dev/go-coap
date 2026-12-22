@@ -125,44 +125,74 @@ func TestDoIgnoresVerifiedResponseToEarlierRequest(t *testing.T) {
 	}
 }
 
-// TestAnswersOwnRequestBeforeSend: once Do holds the response handler of a
-// token, a verified response answers none of its requests until one of them
-// was protected with the exchange it was verified for: the response handler
-// is registered before the request is protected, and a verified response to
-// an earlier request with the token can arrive in between.
+// TestAnswersOwnRequestBeforeSend: the response handler of Do is bound to
+// its record from before the handler is registered, so a verified response
+// answers none of its requests until one of them was protected with the
+// exchange it was verified for, and none once Do has ended, even when the
+// handler runs after that or a later Do holds the token.
 func TestAnswersOwnRequestBeforeSend(t *testing.T) {
 	cc := newPlaintextTokenConn(t)
 	token := message.Token{0x5b}
-	verified := func(exchange oscore.Exchange) bool {
-		resp := cc.AcquireMessage(context.WithValue(context.Background(), oscoreVerifiedExchangeContextKey{}, exchange))
+	answers := func(owner *udpOSCOREResponseOwner, ctx context.Context) bool {
+		resp := cc.AcquireMessage(ctx)
 		defer cc.ReleaseMessage(resp)
 		resp.SetToken(token)
-		return cc.answersOwnRequest(token, resp)
+		return cc.answersOwnRequest(owner, resp)
+	}
+	verified := func(exchange oscore.Exchange) context.Context {
+		return context.WithValue(context.Background(), oscoreVerifiedExchangeContextKey{}, exchange)
 	}
 	earlier := oscore.Exchange{}
-
-	require.True(t, verified(earlier), "without a Do on the token the response is not checked")
+	own := protectedExchange(t)
 
 	req := cc.AcquireMessage(context.Background())
 	defer cc.ReleaseMessage(req)
 	req.SetToken(token)
-	unmark := cc.markOwnResponseHandler(req)
-	require.False(t, verified(earlier), "Do has sent no request yet")
+	owner := newResponseOwner(req)
+	require.False(t, answers(owner, verified(earlier)), "the handler is registered, Do has not marked it yet")
+	require.True(t, answers(owner, context.Background()), "a response without the mark is not checked")
+	unmark := cc.markOwnResponseHandler(req, owner)
+	require.False(t, answers(owner, verified(earlier)), "Do has sent no request yet")
+	cc.recordOwnRequestProtection(req, &oscore.Context{}, own)
+	require.True(t, answers(owner, verified(own)))
+	require.False(t, answers(owner, verified(earlier)))
+	unmark()
+	require.False(t, answers(owner, verified(own)), "Do has ended")
+
+	// A later Do with the token does not change what the earlier handler
+	// accepts.
+	later := newResponseOwner(req)
+	unmarkLater := cc.markOwnResponseHandler(req, later)
+	cc.recordOwnRequestProtection(req, &oscore.Context{}, own)
+	require.True(t, answers(later, verified(own)))
+	require.False(t, answers(owner, verified(own)))
+	unmarkLater()
 
 	// The exchange of a wire request is taken only from Outer Blockwise.
 	derived := cc.AcquireMessage(withProtectedExchange(context.Background(), earlier))
 	defer cc.ReleaseMessage(derived)
-	derived.SetToken(token)
-	unmark()
-	unmarkDerived := cc.markOwnResponseHandler(derived)
-	require.False(t, verified(earlier), "a request that Outer Blockwise did not protect")
-	unmarkDerived()
-
-	// Outer Blockwise protects the request before Do registers its handler.
+	require.False(t, answers(newResponseOwner(derived), verified(earlier)), "a request that Outer Blockwise did not protect")
 	wire := cc.AcquireMessage(context.WithValue(withProtectedExchange(context.Background(), earlier), oscoreOuterBlockwiseContextKey{}, true))
 	defer cc.ReleaseMessage(wire)
-	wire.SetToken(token)
-	unmarkWire := cc.markOwnResponseHandler(wire)
-	require.True(t, verified(earlier), "the exchange the request was protected with before Do")
-	unmarkWire()
+	require.True(t, answers(newResponseOwner(wire), verified(earlier)), "the exchange the request was protected with before Do")
+}
+
+// protectedExchange returns the exchange of a request protected with a new
+// security context.
+func protectedExchange(t *testing.T) oscore.Exchange {
+	t.Helper()
+	securityContext, err := oscore.NewContext(oscore.ContextConfig{
+		UnsafeVolatileSenderSequence: true,
+		AcceptReplayStateLoss:        true,
+		MasterSecret:                 []byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16},
+		SenderID:                     []byte{0x01},
+		RecipientID:                  []byte{0x02},
+	})
+	require.NoError(t, err)
+	processor, err := oscore.NewProcessor(oscore.ProcessorConfig{Contexts: []*oscore.Context{securityContext}})
+	require.NoError(t, err)
+	_, _, exchange, err := processor.ProtectRequestWithContext(message.Message{Code: codes.POST, Token: message.Token{0x5b}})
+	require.NoError(t, err)
+	require.NotEqual(t, oscore.Exchange{}, exchange)
+	return exchange
 }
