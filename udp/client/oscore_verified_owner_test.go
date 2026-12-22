@@ -126,11 +126,10 @@ func TestDoIgnoresVerifiedResponseToEarlierRequest(t *testing.T) {
 			earlier := cc.AcquireMessage(context.WithValue(context.Background(), oscoreVerifiedExchangeContextKey{}, oscore.Exchange{}))
 			earlier.SetCode(codes.Content)
 			earlier.SetToken(token)
-			// The receive path leaves it to the paths for a response no Do
-			// matched, such as an observation with the token, before the
-			// lookup that would consume the handler of Do.
+			// The receive path drops it before the lookup that consumes the
+			// handler of Do.
 			require.True(t, cc.dropsResponseToEarlierRequest(earlier))
-			require.False(t, dispatch(earlier))
+			require.True(t, dispatch(earlier))
 
 			response := context.Background()
 			if test.protected {
@@ -146,7 +145,8 @@ func TestDoIgnoresVerifiedResponseToEarlierRequest(t *testing.T) {
 			got := <-done
 			require.NoError(t, got.err)
 			require.Equal(t, codes.Changed, got.code, "Do did not return its own response")
-			// No handler took the earlier response.
+			// The receive path dropped the earlier response; with no writer
+			// here, the test releases it.
 			cc.ReleaseMessage(earlier)
 		})
 	}

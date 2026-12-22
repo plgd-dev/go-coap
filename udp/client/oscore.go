@@ -355,8 +355,7 @@ func (cc *Conn) answersOwnRequest(owner *udpOSCOREResponseOwner, resp *pool.Mess
 // that the Do holding the response handler of its token does not accept (see
 // answersOwnRequest). The receive path checks it before the lookup that
 // consumes the handler, so that the handler stays registered for the Do's
-// own response, and handles rm as one no Do matched, e.g. as a notification
-// of an observation with the token; the handler checks it again (see
+// own response; the handler checks it again (see
 // client.RegisterAcceptingResponseHandler) in case a later Do with the token
 // registered its handler before publishing its record.
 func (cc *Conn) dropsResponseToEarlierRequest(rm *pool.Message) bool {
