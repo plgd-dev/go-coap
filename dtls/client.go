@@ -245,6 +245,7 @@ func newClient(conn net.Conn, opts ...udp.Option) *udpClient.Conn {
 			)
 			bw.SetReceivingMessagesCacheMaxEntries(cfg.BlockwiseReceivingMessagesCacheMaxEntries)
 			bw.SetMaxReceiveBodySize(cfg.BlockwiseMaxReceiveBodySize)
+			bw.SetMaxReceiveResponseBodySize(cfg.BlockwiseMaxReceiveResponseBodySize)
 			bw.SetRequireBlock2ETag(cfg.BlockwiseRequireBlock2ETag)
 			bw.SetSendingMessagesCacheMaxEntries(cfg.BlockwiseSendingMessagesCacheMaxEntries)
 			return bw

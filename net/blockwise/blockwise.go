@@ -185,6 +185,7 @@ type BlockWise[C Client] struct {
 	expiration                      time.Duration
 	rollingExpiration               bool
 	maxReceiveBodySize              int64
+	maxReceiveResponseBodySize      int64
 	maxReassembledPayloadSize       int64
 	maxReassembledPayloadSizeOSCORE bool
 	qblock                          *qblock.Engine[C]
@@ -305,10 +306,32 @@ func (b *BlockWise[C]) SetRollingExpiration(enabled bool) {
 
 // SetMaxReceiveBodySize limits incoming Block1 body size. A nonpositive size
 // disables the classic Block1 limit; Q-Block1 then retains its built-in default
-// limit. The limit applies to Block1 requests only, not to Block2 responses.
+// limit. The limit applies to Block1 requests only; SetMaxReceiveResponseBodySize
+// limits Block2 responses.
 func (b *BlockWise[C]) SetMaxReceiveBodySize(size int64) {
 	b.maxReceiveBodySize = max(size, 0)
 	b.qblock.SetMaxReceiveBodySize(size)
+}
+
+// SetMaxReceiveResponseBodySize limits the total size of a response or a
+// notification received in Block2 blocks, including the reply without Block2
+// that the server sends to the continuation of a notification (RFC 7959
+// section 2.6), which is refused as a block is. A block whose payload, at its
+// offset, or whose Size2 exceeds size is rejected before the next block is
+// requested: a Do waiting for the response returns ErrRequestEntityTooLarge
+// (with OSCORE Outer Block-wise, whose blocks are verified only once
+// reassembled, the block is dropped and the Do waits until its context ends),
+// and a notification is reported and dropped, but acknowledged, so the
+// observation goes on; a Do that sent an Observe registration also returns
+// ErrRequestEntityTooLarge. The wait of a registration that the observation
+// handler of a connection (Observe) sent, for its first response, does not see
+// the rejection and ends with its context. The limit
+// bounds each transfer, not the sum of the transfers of a connection, and it
+// also applies to a single block that the application requests with its own
+// Block2 option. A nonpositive size disables the limit. Q-Block2 responses
+// keep their own limit.
+func (b *BlockWise[C]) SetMaxReceiveResponseBodySize(size int64) {
+	b.maxReceiveResponseBodySize = max(size, 0)
 }
 
 // SetRequireBlock2ETag makes a 2.05 (Content) response received in Block2
@@ -5683,11 +5706,7 @@ func (b *BlockWise[C]) processReceivedMessage(
 	block, err := r.GetOptionUint32(options.block)
 	if err != nil {
 		if errors.Is(err, message.ErrOptionNotFound) {
-			if options.block == message.Block2 && b.handleContinuationReplyWithoutBlock2(w, r, next, keys.exchange, remoteAddr) {
-				return true, nil
-			}
-			next(w, r)
-			return false, nil
+			return b.handleMessageWithoutBlockOption(w, r, next, keys.exchange, remoteAddr, options.block)
 		}
 		err = fmt.Errorf("cannot get Block(optionID=%d) option: %w", options.block, err)
 		b.endContinuationOfUndecodableReply(r, keys, remoteAddr, options.block, err)
@@ -5732,6 +5751,22 @@ func (b *BlockWise[C]) endContinuationOfUndecodableReply(
 	}
 }
 
+// handleMessageWithoutBlockOption handles r, which has no blockType option:
+// a reply to the continuation of a notification, see
+// handleContinuationReplyWithoutBlock2, or a message that next handles.
+func (b *BlockWise[C]) handleMessageWithoutBlockOption(
+	w *responsewriter.ResponseWriter[C], r *pool.Message, next func(w *responsewriter.ResponseWriter[C], r *pool.Message),
+	exchangeKey blockwiseKey, remoteAddr net.Addr, blockType message.OptionID,
+) (bool, error) {
+	if blockType == message.Block2 {
+		if answered, err := b.handleContinuationReplyWithoutBlock2(w, r, next, exchangeKey, remoteAddr); answered {
+			return true, err
+		}
+	}
+	next(w, r)
+	return false, nil
+}
+
 // handleContinuationReplyWithoutBlock2 handles r, a response without Block2,
 // when it answers the continuation of a notification (RFC 7959 section 2.6),
 // as when the server answers it with an error or answers a restarted one in a
@@ -5742,22 +5777,34 @@ func (b *BlockWise[C]) endContinuationOfUndecodableReply(
 // Observe it would end the observation (RFC 7641 section 3.2); a Do that waits
 // for the first notification returns an error at once instead, as the
 // representation will not come. A success response is dropped too when it
-// answers a request of a Do that returned (see answersReturnedDo). It reports
+// answers a request of a Do that returned (see answersReturnedDo). A success
+// response over the size limit of received responses is refused as a block
+// of the representation is (see SetMaxReceiveResponseBodySize): it returns
+// ErrRequestEntityTooLarge, and a Do that waits for the first notification
+// returns it, unless OSCORE has not verified r yet (see
+// refusesUnverifiedSize), which leaves the continuation as it is. It reports
 // whether r answered a continuation.
 func (b *BlockWise[C]) handleContinuationReplyWithoutBlock2(
 	w *responsewriter.ResponseWriter[C], r *pool.Message, next func(w *responsewriter.ResponseWriter[C], r *pool.Message),
 	exchangeKey blockwiseKey, remoteAddr net.Addr,
-) bool {
+) (bool, error) {
 	if !codes.IsResponseClassCode(r.Code()) {
-		return false
+		return false, nil
 	}
 	element := b.sendingMessagesCache.Load(exchangeKey)
 	if element == nil {
-		return false
+		return false, nil
+	}
+	unverified, sizeErr := b.checkContinuationReplySize(r, element.Data())
+	if unverified {
+		if !element.Data().continuationReplyFrom(remoteAddr) {
+			return false, nil
+		}
+		return true, sizeErr
 	}
 	continuation, first := element.Data().claimContinuationReply(remoteAddr)
 	if continuation == nil {
-		return false
+		return false, nil
 	}
 	if !first {
 		// Another reply to the continuation, handled at the same time,
@@ -5765,24 +5812,61 @@ func (b *BlockWise[C]) handleContinuationReplyWithoutBlock2(
 		if b.debug != nil {
 			b.debugf("blockwise: drop reply code=%v to continuation token=%x of observation token=%x: answered already", r.Code(), r.Token(), continuation.token)
 		}
-		return true
+		return true, nil
 	}
 	b.deleteSendingMessageIfCurrent(exchangeKey, element)
 	b.deleteReceivedMessage(exchangeKey)
 	if isSuccessResponse(r.Code()) {
 		if continuation.answersReturnedDo() {
 			b.debugReturnedDo(r.Token(), continuation)
-			return true
+			return true, nil
+		}
+		if sizeErr != nil {
+			element.Data().failWait(sizeErr)
+			return true, sizeErr
 		}
 		continuation.markNotification(r)
 		next(w, r)
-		return true
+		return true, nil
 	}
 	element.Data().failWait(continuationReplyError(r.Code()))
 	if b.debug != nil {
 		b.debugf("blockwise: drop reply code=%v to continuation token=%x of observation token=%x", r.Code(), r.Token(), continuation.token)
 	}
-	return true
+	return true, nil
+}
+
+// checkContinuationReplySize checks r, a success response without Block2 to
+// s, the continuation of a notification, against the size limit of received
+// responses. It reports whether a refusal concerns a response that OSCORE has
+// not verified yet, see refusesUnverifiedSize.
+func (b *BlockWise[C]) checkContinuationReplySize(r *pool.Message, s *sendingMessage) (bool, error) {
+	if !isSuccessResponse(r.Code()) {
+		return false, nil
+	}
+	err := b.checkReassembledPayloadSize(r, 0, message.Size2)
+	if err == nil {
+		return false, nil
+	}
+	return r.HasOption(message.OSCORE) || s.continuationSentProtected(), err
+}
+
+// continuationSentProtected reports whether s is the continuation of a
+// notification and its request is protected with OSCORE.
+func (s *sendingMessage) continuationSentProtected() bool {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	return s.continuationOf != nil && s.Message != nil && s.HasOption(message.OSCORE)
+}
+
+// continuationReplyFrom reports whether a reply from remoteAddr would answer
+// s, the continuation of a notification, see claimContinuationReply, without
+// claiming it.
+func (s *sendingMessage) continuationReplyFrom(remoteAddr net.Addr) bool {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	return s.continuationOf != nil && s.Message != nil && s.trackedRequest &&
+		(s.peerEndpoint == "" || remoteAddr != nil && s.peerEndpoint == remoteAddr.String())
 }
 
 // claimContinuationReply returns the notification whose continuation sending
@@ -5963,15 +6047,16 @@ func (b *BlockWise[C]) processReceivedBlock(w *responsewriter.ResponseWriter[C],
 		return matchedRequest, nil
 	}
 	if completesInOneBlock(notification, block) {
-		return matchedRequest, b.handleSingleBlockRepresentation(w, r, next, block, sentRequest)
+		err := b.handleSingleBlockRepresentation(w, r, next, block, sentRequest)
+		return b.dropOversizedNotification(notification, matchedRequest, r, err)
 	}
 	// A notification in one block has no rest to fetch, so it needs no
 	// continuation.
 	startsTransfer := notification && block.more
 	if startsTransfer {
-		started, err := b.startNotificationContinuation(r, &block, sentRequest, &validUntil)
+		started, err := b.startNotificationTransfer(r, &block, sentRequest, &validUntil)
 		if !started || err != nil {
-			return matchedRequest, err
+			return b.dropOversizedNotification(notification, matchedRequest, r, err)
 		}
 	}
 
@@ -5983,7 +6068,25 @@ func (b *BlockWise[C]) processReceivedBlock(w *responsewriter.ResponseWriter[C],
 		// expires, and a Do waiting for the first notification gets err.
 		b.endRejectedContinuation(block, err)
 	}
-	return matchedRequest, err
+	return b.dropOversizedNotification(notification, matchedRequest, r, err)
+}
+
+// dropOversizedNotification returns the result of processing a block of a
+// notification, or of another response when notification is false. A
+// notification over the size limit of received responses is reported and
+// dropped as handled, so a confirmable one is acknowledged, not reset, which
+// would cancel the observation at the server (RFC 7641 section 3.6) while the
+// client still observes: the next notification brings the representation
+// again, and is delivered if it fits. A later block of a notification is the
+// response to the request of a continuation, which fails as any response.
+func (b *BlockWise[C]) dropOversizedNotification(notification, matchedRequest bool, r *pool.Message, err error) (bool, error) {
+	if !notification || !errors.Is(err, ErrRequestEntityTooLarge) {
+		return matchedRequest, err
+	}
+	// block.token is already the token of a continuation that fetches the
+	// rest, so the token of the observation is taken from r.
+	b.errors(fmt.Errorf("drop notification token=%x: %w", []byte(r.Token()), err))
+	return matchedRequest, nil
 }
 
 // completesInOneBlock reports whether block, block 0 of a Block2 response
@@ -6006,11 +6109,15 @@ func (b *BlockWise[C]) handleSingleBlockRepresentation(
 	w *responsewriter.ResponseWriter[C], r *pool.Message, next func(w *responsewriter.ResponseWriter[C], r *pool.Message),
 	block receivedBlock, sentRequest *pool.Message,
 ) error {
-	if err := b.validateReceivedBlockBeforeProcessing(r, nil, block); err != nil {
+	if err := b.validateReceivedBlockBeforeProcessing(r, nil, block, sentRequest); err != nil {
 		// A rejected reply to a continuation ends it, and the transfer it
 		// restarted, as when it is rejected within that transfer: no later
-		// block of the old representation may complete it.
-		b.endRejectedContinuation(block, err)
+		// block of the old representation may complete it. A Do waiting for
+		// a rejected response gets err, see rejectBlock2Transfer. A response
+		// that is not yet verified changes nothing (see refusesUnverifiedSize).
+		if !refusesUnverifiedSize(r, sentRequest, err) {
+			b.rejectBlock2Transfer(block, sentRequest, err)
+		}
 		return err
 	}
 	if block.continuation == nil {
@@ -6031,6 +6138,38 @@ func bindToObservation(r, sentRequest *pool.Message) {
 	if observation, bound := observationinstance.From(sentRequest.Context()); bound {
 		r.SetContext(observationinstance.With(r.Context(), observation))
 	}
+}
+
+// startNotificationTransfer starts the continuation of the notification whose
+// first block is r, see startNotificationContinuation. A first block over the
+// size limit starts none, also when the sending cache could not store one: it
+// returns ErrRequestEntityTooLarge, so the notification is reported and
+// dropped, and a Do waiting for it gets the error, as when the reply to the
+// continuation is rejected.
+func (b *BlockWise[C]) startNotificationTransfer(r *pool.Message, block *receivedBlock, sentRequest *pool.Message, validUntil *time.Time) (bool, error) {
+	if err := b.checkReassembledPayloadSize(r, block.num*block.szx.Size(), block.sizeType); err != nil {
+		if fail := responseFailureCallback(sentRequest.Context()); fail != nil && !refusesUnverifiedSize(r, sentRequest, err) {
+			fail(err)
+		}
+		return false, err
+	}
+	return b.startNotificationContinuation(r, block, sentRequest, validUntil)
+}
+
+// refusesUnverifiedSize reports whether err refuses r for its size before
+// OSCORE has verified who sent it: r is still protected, as a block of an
+// OSCORE Outer Block-wise transfer is, or it answers a protected request
+// unprotected. Anyone who can send to the client with the token of the
+// request could have sent such a block, so it is dropped and reported, but it
+// changes nothing else: the Do that waits for the response, its transfer and a
+// continuation go on, and authentic blocks can still complete the response.
+// An authentic response over the limit is refused in the same way, so that Do
+// then waits until its context ends.
+func refusesUnverifiedSize(r, sentRequest *pool.Message, err error) bool {
+	if !errors.Is(err, ErrRequestEntityTooLarge) {
+		return false
+	}
+	return r.HasOption(message.OSCORE) || sentRequest != nil && sentRequest.HasOption(message.OSCORE)
 }
 
 // startNotificationContinuation stores the continuation that fetches the rest
@@ -6361,11 +6500,21 @@ func (b *BlockWise[C]) processReceivedBlockOfTransfer(
 		}
 		return nil
 	}
-	if err := b.validateReceivedBlockBeforeProcessing(r, cachedReceivedMessageGuard, block); err != nil {
+	if err := b.validateReceivedBlockBeforeProcessing(r, cachedReceivedMessageGuard, block, sentRequest); err != nil {
 		// A rejected block of a continuation ends it, as in
 		// handleSingleBlockRepresentation: the client asks for no more
-		// blocks, and a Do waiting for the first notification gets err.
-		b.endRejectedContinuation(block, err)
+		// blocks, and a Do waiting for the first notification gets err. A
+		// rejected Block2 block of another response ends the request that
+		// waits for it with err, for no more blocks are asked for. A Block2
+		// block that is not yet verified changes nothing: it is dropped, and
+		// the transfer goes on with the authentic blocks (see
+		// refusesUnverifiedSize).
+		switch {
+		case block.blockType != message.Block2:
+			b.endRejectedContinuation(block, err)
+		case !refusesUnverifiedSize(r, sentRequest, err):
+			b.rejectBlock2Transfer(block, sentRequest, err)
+		}
 		return err
 	}
 	if cachedReceivedMessageGuard == nil {
@@ -6476,11 +6625,14 @@ func requestedBlock2(request *pool.Message, block receivedBlock) (bool, error) {
 
 // validateReceivedBlockBeforeProcessing validates block against
 // cachedReceivedMessageGuard, the transfer found under its key, if any. A
-// block whose reassembled payload would be too large drops that transfer.
+// block whose reassembled payload would be too large drops that transfer,
+// unless it is a Block2 block that is not yet verified (see
+// refusesUnverifiedSize): sentRequest is the request it answers.
 func (b *BlockWise[C]) validateReceivedBlockBeforeProcessing(
 	r *pool.Message,
 	cachedReceivedMessageGuard *messageGuard,
 	block receivedBlock,
+	sentRequest *pool.Message,
 ) error {
 	if cachedReceivedMessageGuard != nil && block.blockType == message.Block1 {
 		if err := validateBlock1ProtectionIdentity(cachedReceivedMessageGuard, block); err != nil {
@@ -6488,7 +6640,8 @@ func (b *BlockWise[C]) validateReceivedBlockBeforeProcessing(
 		}
 	}
 	if err := b.checkReassembledPayloadSize(r, block.num*block.szx.Size(), block.sizeType); err != nil {
-		if cachedReceivedMessageGuard != nil {
+		if cachedReceivedMessageGuard != nil &&
+			(block.blockType != message.Block2 || !refusesUnverifiedSize(r, sentRequest, err)) {
 			b.deleteReceivedMessageIfCurrent(block.exchangeKey, cachedReceivedMessageGuard)
 		}
 		return err
@@ -6864,9 +7017,25 @@ func validateCachedBlock1(
 	return nil
 }
 
+// reassembledPayloadLimit returns the largest payload that a message
+// reassembled from r and the blocks that come with it may have, zero for no
+// limit. sizeOption is Size2 for a Block2 transfer, which the limit of
+// received responses also bounds.
+func (b *BlockWise[C]) reassembledPayloadLimit(r *pool.Message, sizeOption message.OptionID) int64 {
+	limit := b.maxReassembledPayloadSize
+	if b.maxReassembledPayloadSizeOSCORE && !r.HasOption(message.OSCORE) {
+		limit = 0
+	}
+	if sizeOption == message.Size2 && b.maxReceiveResponseBodySize > 0 &&
+		(limit <= 0 || b.maxReceiveResponseBodySize < limit) {
+		limit = b.maxReceiveResponseBodySize
+	}
+	return limit
+}
+
 func (b *BlockWise[C]) checkReassembledPayloadSize(r *pool.Message, off int64, sizeOption message.OptionID) error {
-	if b.maxReassembledPayloadSize <= 0 ||
-		b.maxReassembledPayloadSizeOSCORE && !r.HasOption(message.OSCORE) {
+	limit := b.reassembledPayloadLimit(r, sizeOption)
+	if limit <= 0 {
 		return nil
 	}
 	size := off
@@ -6880,9 +7049,9 @@ func (b *BlockWise[C]) checkReassembledPayloadSize(r *pool.Message, off int64, s
 	if expectedSize, err := r.GetOptionUint32(sizeOption); err == nil {
 		size = max(size, int64(expectedSize))
 	}
-	if size > b.maxReassembledPayloadSize {
+	if size > limit {
 		return fmt.Errorf("%w: reassembled payload size %d exceeds limit %d",
-			ErrRequestEntityTooLarge, size, b.maxReassembledPayloadSize)
+			ErrRequestEntityTooLarge, size, limit)
 	}
 	return nil
 }

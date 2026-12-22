@@ -200,7 +200,8 @@ func (o OSCOREOuterBlockwiseMaxReassembledPayloadSizeOpt) DTLSServerApply(cfg *d
 // WithOSCOREOuterBlockwiseMaxReassembledPayloadSize sets the maximum reassembled
 // payload size for Outer Blockwise messages carrying the OSCORE option over UDP
 // and DTLS. Plaintext Blockwise transfers are unaffected. A size of 0 uses the
-// default of 65,536 bytes. Enable Outer Blockwise separately with
+// default of 65,536 bytes. For a response, WithBlockwiseMaxReceiveResponseBodySize
+// applies too, and the lower limit wins. Enable Outer Blockwise separately with
 // WithOSCOREOuterBlockwise.
 func WithOSCOREOuterBlockwiseMaxReassembledPayloadSize(size uint32) OSCOREOuterBlockwiseMaxReassembledPayloadSizeOpt {
 	return OSCOREOuterBlockwiseMaxReassembledPayloadSizeOpt{size: size}
@@ -811,10 +812,60 @@ func (o BlockwiseMaxReceiveBodySizeOpt) TCPClientApply(cfg *tcpClient.Config) {
 // to 34 MiB, and a 4.13 response advertises a Size1 of at most 34 MiB, or the
 // configured limit if it is lower. With a limit above 16 MiB, a large Q-Block1
 // upload and a 16 MiB response may not fit in the budget at the same time. The
-// limit applies to Block1 requests only;
-// Block2 responses are not limited by it.
+// limit applies to Block1 requests only; WithBlockwiseMaxReceiveResponseBodySize
+// limits Block2 responses.
 func WithBlockwiseMaxReceiveBodySize(size int64) BlockwiseMaxReceiveBodySizeOpt {
 	return BlockwiseMaxReceiveBodySizeOpt{size: size}
+}
+
+// BlockwiseMaxReceiveResponseBodySizeOpt sets the maximum total size of a
+// response received in Block2 blocks.
+type BlockwiseMaxReceiveResponseBodySizeOpt struct {
+	size int64
+}
+
+func (o BlockwiseMaxReceiveResponseBodySizeOpt) UDPServerApply(cfg *udpServer.Config) {
+	cfg.BlockwiseMaxReceiveResponseBodySize = o.size
+}
+
+func (o BlockwiseMaxReceiveResponseBodySizeOpt) DTLSServerApply(cfg *dtlsServer.Config) {
+	cfg.BlockwiseMaxReceiveResponseBodySize = o.size
+}
+
+func (o BlockwiseMaxReceiveResponseBodySizeOpt) UDPClientApply(cfg *udpClient.Config) {
+	cfg.BlockwiseMaxReceiveResponseBodySize = o.size
+}
+
+func (o BlockwiseMaxReceiveResponseBodySizeOpt) TCPServerApply(cfg *tcpServer.Config) {
+	cfg.BlockwiseMaxReceiveResponseBodySize = o.size
+}
+
+func (o BlockwiseMaxReceiveResponseBodySizeOpt) TCPClientApply(cfg *tcpClient.Config) {
+	cfg.BlockwiseMaxReceiveResponseBodySize = o.size
+}
+
+// WithBlockwiseMaxReceiveResponseBodySize configures the maximum total size of
+// a response or a notification received in classic Block2 blocks, for a
+// request this endpoint sent, whether it is a client or a server. The default
+// configuration (DefaultConfig) uses 16 MiB. A block whose payload, at its
+// offset, or whose Size2 exceeds the limit is rejected before the next block is
+// requested: a request waiting for the response fails with
+// blockwise.ErrRequestEntityTooLarge, and a notification is reported to the
+// error handler and dropped, but acknowledged, so the observation goes on. A
+// Do that sent an Observe registration fails as any request does, but the
+// Observe method of a connection, whose first response is rejected, waits
+// until its context ends. The limit bounds each transfer, not the sum of the transfers
+// of a connection, and it also applies to a single block requested with an
+// explicit Block2 option. With OSCORE Outer Blockwise, the lower of this limit
+// and WithOSCOREOuterBlockwiseMaxReassembledPayloadSize applies to responses;
+// as their blocks are verified only once reassembled, a refused block is
+// reported to the error handler and dropped, and the request goes on waiting,
+// until its context ends when no authentic response fits.
+// A nonpositive value disables the limit. Q-Block2 responses keep their own
+// limit. Use WithBlockwiseMaxReceiveBodySize to limit received Block1
+// requests.
+func WithBlockwiseMaxReceiveResponseBodySize(size int64) BlockwiseMaxReceiveResponseBodySizeOpt {
+	return BlockwiseMaxReceiveResponseBodySizeOpt{size: size}
 }
 
 // BlockwiseRequireBlock2ETagOpt makes Block2 responses carry an ETag.
