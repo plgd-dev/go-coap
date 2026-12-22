@@ -25,7 +25,7 @@ func RegisterRequestHandler[C responsewriter.Client](
 	tokenHandlers *coapSync.Map[uint64, func(*responsewriter.ResponseWriter[C], *pool.Message)],
 	tokenlessHandler *TokenlessHandler[func(*responsewriter.ResponseWriter[C], *pool.Message)],
 ) (<-chan *pool.Message, func(error) error, error) {
-	return registerRequestHandler(token, token.Hash(), tokenHandlers, tokenlessHandler)
+	return registerRequestHandler(token, token.Hash(), tokenHandlers, tokenlessHandler, nil)
 }
 
 // RegisterResponseHandler registers a response handler and returns its
@@ -40,7 +40,21 @@ func RegisterResponseHandler[C responsewriter.Client](
 	tokenHandlers *coapSync.Map[string, func(*responsewriter.ResponseWriter[C], *pool.Message)],
 	tokenlessHandler *TokenlessHandler[func(*responsewriter.ResponseWriter[C], *pool.Message)],
 ) (<-chan *pool.Message, func(error) error, error) {
-	return registerRequestHandler(token, string(token), tokenHandlers, tokenlessHandler)
+	return registerRequestHandler(token, string(token), tokenHandlers, tokenlessHandler, nil)
+}
+
+// RegisterAcceptingResponseHandler is RegisterResponseHandler whose handler
+// passes a response to the channel only when accept returns true for it. A
+// response it does not accept is dropped, and released when the handler is
+// given a ResponseWriter, so that it does not take the place of a later
+// response that is accepted.
+func RegisterAcceptingResponseHandler[C responsewriter.Client](
+	token message.Token,
+	tokenHandlers *coapSync.Map[string, func(*responsewriter.ResponseWriter[C], *pool.Message)],
+	tokenlessHandler *TokenlessHandler[func(*responsewriter.ResponseWriter[C], *pool.Message)],
+	accept func(*pool.Message) bool,
+) (<-chan *pool.Message, func(error) error, error) {
+	return registerRequestHandler(token, string(token), tokenHandlers, tokenlessHandler, accept)
 }
 
 func registerRequestHandler[C responsewriter.Client, K comparable](
@@ -48,10 +62,17 @@ func registerRequestHandler[C responsewriter.Client, K comparable](
 	key K,
 	tokenHandlers *coapSync.Map[K, func(*responsewriter.ResponseWriter[C], *pool.Message)],
 	tokenlessHandler *TokenlessHandler[func(*responsewriter.ResponseWriter[C], *pool.Message)],
+	accept func(*pool.Message) bool,
 ) (<-chan *pool.Message, func(error) error, error) {
 	responses := make(chan *pool.Message, 1)
 	handler := func(w *responsewriter.ResponseWriter[C], response *pool.Message) {
 		response.Hijack()
+		if accept != nil && !accept(response) {
+			if w != nil {
+				w.Conn().ReleaseMessage(response)
+			}
+			return
+		}
 		select {
 		case responses <- response:
 		default:
