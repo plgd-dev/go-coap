@@ -415,7 +415,7 @@ func TestSessionContextAlgorithms(t *testing.T) {
 			require.NoError(t, err)
 			processor, err := oscore.NewProcessor(oscore.ProcessorConfig{SessionContextLimit: 1, SessionContextLifetime: time.Hour})
 			require.NoError(t, err)
-			added, err := addSessionContext(ctx, processor, si, nil)
+			added, err := addSessionContext(ctx, processor, si, nil, nil)
 			require.NoError(t, err)
 			_, err = si.Exporter(0, nil, 16)
 			require.ErrorIs(t, err, edhoc.ErrWrongState, "the session is closed")

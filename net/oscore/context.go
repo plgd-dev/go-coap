@@ -16,6 +16,7 @@ import (
 	"io"
 	"math"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/pion/dtls/v4/pkg/crypto/ccm"
@@ -131,6 +132,18 @@ type ContextConfig struct {
 	// it when replay state was not persisted; it cannot be combined with
 	// ReplayWindowStore.
 	RequireEchoRecovery bool
+	// EDHOCMessage3, if set, is the EDHOC message_3 that this endpoint, as
+	// the EDHOC Initiator, has not sent yet for the session the context comes
+	// from. The first request protected with the context, unless it is a
+	// later Block1 block (NUM > 0), is then an EDHOC + OSCORE request (RFC
+	// 9668, Section 3.2.1): it carries the EDHOC option, and message_3 before
+	// the OSCORE ciphertext in its payload, which makes it larger than the
+	// transport sized it for. Later requests are protected as usual. While
+	// message_3 is pending, a Q-Block1 request is rejected with
+	// ErrEDHOCMessage3QBlock1. For a session context, an unprotected response
+	// to the request that carried it removes the context (see
+	// Exchange.UnprotectedResponse).
+	EDHOCMessage3 []byte
 }
 
 // SenderSequenceReserver returns sender sequence numbers from durably reserved
@@ -190,6 +203,11 @@ type Context struct {
 	replayRecoveryPeers      map[string]*replayRecoveryPeerState
 	qBlock2ObserveWindowSize uint64
 	replayRecoveryNow        func() time.Time
+	// edhocMessage3 is ContextConfig.EDHOCMessage3 until a request takes it.
+	edhocMessage3 atomic.Pointer[[]byte]
+	// sessionProcessor is the processor that AddSessionContext added the
+	// context to, which Exchange.UnprotectedResponse removes it from.
+	sessionProcessor *Processor
 }
 
 // ValidateQBlock2ObserveWindow verifies that this context can track every
@@ -357,6 +375,10 @@ func NewContext(cfg ContextConfig) (*Context, error) {
 		replayRecoveryEcho:       replayRecoveryEcho,
 		replayRecoveryPending:    cfg.RequireEchoRecovery,
 		qBlock2ObserveWindowSize: cfg.QBlock2ObserveWindowSize,
+	}
+	if len(cfg.EDHOCMessage3) > 0 {
+		message3 := append([]byte(nil), cfg.EDHOCMessage3...)
+		context.edhocMessage3.Store(&message3)
 	}
 	return context, nil
 }

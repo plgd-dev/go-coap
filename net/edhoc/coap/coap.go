@@ -6,7 +6,8 @@
 // IncomingRequestHook accepts message_3 combined with the first OSCORE
 // request (RFC 9668). The Initiator side is Initiate, which runs a handshake
 // over any client that can send a POST, such as a UDP or TCP client
-// connection.
+// connection, and with InitiatorConfig.Combined leaves message_3 to the first
+// OSCORE request.
 //
 // Both sides add the context with oscore.Processor.AddSessionContext, so the
 // processor needs SessionContextLimit and SessionContextLifetime, and
@@ -53,12 +54,13 @@ var hkdfHashes = map[int]crypto.Hash{
 }
 
 // addSessionContext derives the OSCORE context of session, adds it to
-// processor as a session context and passes it to established, if set. It
-// closes session.
+// processor as a session context, with message3 as its pending EDHOC
+// message_3 if set, and passes it to established, if set. It closes session.
 func addSessionContext(
 	ctx context.Context,
 	processor *oscore.Processor,
 	session *edhoc.Session,
+	message3 []byte,
 	established func(context.Context, *edhoc.Session, *oscore.Context),
 ) (*oscore.Context, error) {
 	defer session.Close()
@@ -73,12 +75,13 @@ func addSessionContext(
 		return nil, fmt.Errorf("edhoc: %v has no OSCORE algorithms", session.Suite())
 	}
 	securityContext, err := processor.AddSessionContext(oscore.ContextConfig{
-		Algorithm:    oscore.AEADAlgorithm(params.AEADAlg),
-		HKDFHash:     hash,
-		MasterSecret: params.MasterSecret,
-		MasterSalt:   params.MasterSalt,
-		SenderID:     params.SenderID,
-		RecipientID:  params.RecipientID,
+		Algorithm:     oscore.AEADAlgorithm(params.AEADAlg),
+		HKDFHash:      hash,
+		MasterSecret:  params.MasterSecret,
+		MasterSalt:    params.MasterSalt,
+		SenderID:      params.SenderID,
+		RecipientID:   params.RecipientID,
+		EDHOCMessage3: message3,
 	})
 	if err != nil {
 		return nil, err

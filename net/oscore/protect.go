@@ -5,6 +5,7 @@ import (
 	"crypto/subtle"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"sync"
 
@@ -17,6 +18,11 @@ var (
 	ErrInvalidOSCOREOption  = errors.New("invalid OSCORE option")
 	ErrUnsupportedOption    = errors.New("unsupported OSCORE option processing")
 	ErrReplayTrackingLimit  = errors.New("OSCORE response replay tracking limit exceeded")
+	// ErrEDHOCMessage3QBlock1 rejects a Q-Block1 request protected with a
+	// context whose EDHOC message_3 is pending: Q-Block1 sends the following
+	// blocks before block 0, which carries message_3, has its response, so they
+	// can reach the server before its context exists.
+	ErrEDHOCMessage3QBlock1 = errors.New("OSCORE: a Q-Block1 request cannot carry the pending EDHOC message_3")
 )
 
 const outerResponseCode = codes.Changed
@@ -52,6 +58,9 @@ type exchangeResponseState struct {
 	hasCompletedQBlock2       bool
 	completedQBlock2HighWater uint64
 	seenResponsePartialIVs    map[uint64]struct{}
+	// edhocMessage3 is the pending EDHOC message_3 of context that the
+	// request took, which Unsent gives back.
+	edhocMessage3 []byte
 }
 
 // PartialIVNumber converts a big-endian Partial IV into its sequence number.
@@ -61,6 +70,42 @@ func PartialIVNumber(partialIV []byte) uint64 {
 		number = number<<8 | uint64(b)
 	}
 	return number
+}
+
+// Unsent records that the protected request of e was not sent. If it took
+// the pending EDHOC message_3 of its context (ContextConfig.EDHOCMessage3),
+// the context gets it back for the next request it protects, unless another
+// request has taken it since.
+func (e Exchange) Unsent() {
+	if e.responseState == nil || e.responseState.context == nil {
+		return
+	}
+	e.responseState.mu.Lock()
+	message3 := e.responseState.edhocMessage3
+	e.responseState.edhocMessage3 = nil
+	e.responseState.mu.Unlock()
+	if message3 != nil {
+		e.responseState.context.edhocMessage3.CompareAndSwap(nil, &message3)
+	}
+}
+
+// UnprotectedResponse records that the request of e was answered without
+// OSCORE with code. If code is a client or server error (4.xx or 5.xx), the
+// request carried the EDHOC message_3 of its session context and no
+// response protected with the context has verified, the server did not
+// complete the EDHOC session or could not use it, such as with an EDHOC
+// error message (RFC 9668, Section 3.3.1), so the context is removed from
+// the processor AddSessionContext added it to, as RemoveContextInstance does.
+func (e Exchange) UnprotectedResponse(code codes.Code) {
+	if class := code >> 5; class != 4 && class != 5 || e.responseState == nil || e.responseState.context == nil {
+		return
+	}
+	e.responseState.mu.Lock()
+	carried := e.responseState.edhocMessage3 != nil
+	e.responseState.mu.Unlock()
+	if context := e.responseState.context; carried && context.sessionProcessor != nil {
+		_ = context.sessionProcessor.RemoveContextInstance(context)
+	}
 }
 
 // RequestIdentifier returns a copy of the request identifier bound to the
@@ -302,6 +347,9 @@ func (c *Context) ProtectRequest(request message.Message) (message.Message, Exch
 	if !isRequestCode(request.Code) {
 		return message.Message{}, Exchange{}, fmt.Errorf("%w: code %d is not a request", ErrInvalidOSCOREMessage, request.Code)
 	}
+	if c.edhocMessage3.Load() != nil && request.Options.HasOption(message.QBlock1) {
+		return message.Message{}, Exchange{}, ErrEDHOCMessage3QBlock1
+	}
 	observeOption, observes, observeRegistration, split, plaintext, err := prepareInnerRequest(request)
 	if err != nil {
 		return message.Message{}, Exchange{}, err
@@ -327,9 +375,53 @@ func (c *Context) ProtectRequest(request message.Message) (message.Message, Exch
 		protected.Code = codes.FETCH
 		outerOptions = mergeOptions(outerOptions, message.Options{observeOption})
 	}
-	protected.Options = appendOSCOREOptions(outerOptions, encodedOption)
 	protected.Payload = ciphertext
+	message3, err := c.takeEDHOCMessage3(request.Options)
+	if err != nil {
+		return message.Message{}, Exchange{}, err
+	}
+	if message3 != nil {
+		// RFC 9668, Section 3.2.1: COMB_PAYLOAD = EDHOC_MSG_3 | OSCORE_PAYLOAD.
+		outerOptions = mergeOptions(removeOption(outerOptions, message.EDHOC), message.Options{{ID: message.EDHOC}})
+		protected.Payload = slices.Concat(message3, ciphertext)
+		exchange.responseState.edhocMessage3 = message3
+	}
+	protected.Options = appendOSCOREOptions(outerOptions, encodedOption)
 	return protected, exchange, nil
+}
+
+// takeEDHOCMessage3 returns the pending EDHOC message_3 of the context and
+// clears it, unless options carry a later Block1 block, which RFC 9668,
+// Section 3.2.2 sends without it. It returns nil once a request has taken it.
+// A Q-Block1 request never takes it, and gets ErrEDHOCMessage3QBlock1 while
+// it is pending.
+func (c *Context) takeEDHOCMessage3(options message.Options) ([]byte, error) {
+	if c.edhocMessage3.Load() == nil || laterBlock(options, message.Block1) {
+		return nil, nil
+	}
+	if options.HasOption(message.QBlock1) {
+		return nil, ErrEDHOCMessage3QBlock1
+	}
+	if message3 := c.edhocMessage3.Swap(nil); message3 != nil {
+		return *message3, nil
+	}
+	return nil, nil
+}
+
+// laterBlock reports whether options carry the block option id with a block
+// number other than 0 (RFC 7959, Section 2.2).
+func laterBlock(options message.Options, id message.OptionID) bool {
+	value, err := options.GetUint32(id)
+	return err == nil && value>>4 != 0
+}
+
+// pendingEDHOCMessage3Size returns the size of the EDHOC message_3 that the
+// next request protected with the context carries, or 0.
+func (c *Context) pendingEDHOCMessage3Size() int {
+	if message3 := c.edhocMessage3.Load(); message3 != nil {
+		return len(*message3)
+	}
+	return 0
 }
 
 func prepareInnerRequest(
@@ -819,6 +911,9 @@ func (state *exchangeResponseState) recordResponse(
 	response message.Message,
 ) {
 	state.started = true
+	// A verified response confirms the EDHOC session whose message_3 the request
+	// carried, so a later unprotected response no longer ends its context.
+	state.edhocMessage3 = nil
 	if exchange.IsObserve() {
 		state.recordObserveResponse(option, responseSequence, response)
 	} else if state.multipleResponses && len(option.PartialIV) > 0 {

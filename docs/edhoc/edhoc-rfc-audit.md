@@ -56,7 +56,7 @@ The Status column says where a finding is fixed. A pull request that fixes one c
 | CoAP transport, forward message flow (Initiator is the client) | 9528 App. A.2.1 | yes, UDP, DTLS, TCP, TLS | #910 |
 | CoAP transport, reverse message flow | 9528 App. A.2.2 | no | — |
 | Combined EDHOC + OSCORE request: server | 9668 §3.3 | yes | #824, #908, #910, #911 |
-| Combined EDHOC + OSCORE request: client | 9668 §3.2 | no, planned after #911 | — |
+| Combined EDHOC + OSCORE request: client | 9668 §3.2 | yes, without the §3.2.2 Step 3.1 fallback (the client does not know MAX_UNFRAGMENTED_SIZE) | — |
 | EDHOC option without OSCORE answered with 4.00 | 9668 §3.3.1 | yes | #824 |
 | 4.01 with Echo before message_1 is processed | 9528 §9.7 (MAY) | no (D-6) | — |
 | Web linking of the EDHOC resource | 9668 §6 | no | — |
@@ -101,7 +101,7 @@ Findings:
 
 OK: OSCORE Master Secret/Salt from the Exporter (labels 0/1, empty context, AEAD key length / 8 bytes), application AEAD and hash of the suite, Sender/Recipient ID mapping per Table 14 (net/edhoc/session.go:14-140; net/edhoc/coap/coap.go:48-84), context added only after a successful message_3 (coap/responder.go:310-325); CoAP transport: POST /.well-known/edhoc answered 2.04, C_x prepended, `true` before message_1, Content-Format 65 for requests and 64 for responses, the same on TCP (coap/initiator.go:109-172; coap/responder.go:138-226); EDHOC error messages in 4.00/5.00 with application/edhoc+cbor-seq (coap/responder.go:157-312, udp/client/oscore.go:776, tcp/client/conn.go:787); EDHOC option 21, at most once (4.02 on repeat), value ignored (message/option.go:91; net/oscore/message.go:41-43,205); combined request steps 2–8 (coap/responder.go:355-374), unprotected EDHOC error response when message_3 fails, normal RFC 8613 handling when OSCORE fails after EDHOC; Outer Block-wise reassembly before EDHOC processing over UDP; C_R not in use, not C_I, not an existing Recipient ID (coap/responder.go:196-222); profiles with message_4 refuse combined requests; ID length ≤ nonce length − 6 and (Recipient ID, ID Context) uniqueness (net/oscore/context.go:382, processor.go:399-403).
 
-Not implemented (N/A): client side of the combined request (Initiate sends message_3 as its own request), reverse message flow (A.2.2), 4.01 + Echo (MAY), web linking (RFC 9668 §6).
+Not implemented (N/A): reverse message flow (A.2.2), 4.01 + Echo (MAY), web linking (RFC 9668 §6).
 
 Findings:
 - C-1 (low–medium, RFC 9668 §3.3.1 step 1 MUST 4.00): with a hook, an EDHOC option without OSCORE gets no response under PlaintextDisabled when OSCORE error responses are off, and none for a NON request over UDP (pinned by udp/oscore_edhoc_test.go:181,185-186). Fix: always answer ErrEDHOCWithoutOSCORE with 4.00 (NON 4.00 for NON), or document the deviation. Fixed in #824: the transports always answer ErrEDHOCWithoutOSCORE with 4.00, and with a NON 4.00 for a NON request.

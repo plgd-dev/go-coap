@@ -479,6 +479,7 @@ func (cc *Conn) writeProtectedRequest(req *pool.Message) error {
 	defer cc.ReleaseMessage(wireMessage)
 	if err := cc.session.WriteMessage(wireMessage); err != nil {
 		cc.rollbackTCPOSCOREWrite(key, exchange, previous, hadPrevious, isObserveRequest && observeValue == 1)
+		exchange.Unsent()
 		return err
 	}
 	requirementExpiry := expires
@@ -567,6 +568,9 @@ func (cc *Conn) unprotectResponse(response *pool.Message) error {
 		return nil
 	}
 	if !response.HasOption(message.OSCORE) {
+		// An error response, also a 5.00 that is not accepted below, ends
+		// a session context whose EDHOC message_3 the request carried.
+		exchange.exchange.UnprotectedResponse(response.Code())
 		if oscore.IsUnprotectedProcessingErrorCode(response.Code()) {
 			cc.removeTCPOSCOREExchangeForProcessingError(key, exchange.exchange)
 			response.SetContext(oscore.ContextWithUnprotectedProcessingError(response.Context()))

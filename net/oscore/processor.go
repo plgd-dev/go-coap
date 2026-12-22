@@ -658,7 +658,14 @@ func (p *Processor) MaxRequestOverhead(optionCount int, observes bool) uint32 {
 		if idContextSet {
 			optionValueSize += 1 + len(idContext)
 		}
-		fixedOverhead, err := pkgMath.SafeCastTo[uint64](3 + optionValueSize + 1 + algorithmParameters(context.algorithm).tagSize)
+		// A pending EDHOC message_3 adds itself and the EDHOC option (at
+		// most 2 bytes: an empty option with a delta up to 21) to the next
+		// request.
+		edhocSize := 0
+		if size := context.pendingEDHOCMessage3Size(); size > 0 {
+			edhocSize = size + 2
+		}
+		fixedOverhead, err := pkgMath.SafeCastTo[uint64](3 + optionValueSize + 1 + algorithmParameters(context.algorithm).tagSize + edhocSize)
 		if err != nil {
 			return ^uint32(0)
 		}

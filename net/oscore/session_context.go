@@ -45,6 +45,7 @@ func (p *Processor) AddSessionContext(cfg ContextConfig) (*Context, error) {
 	if err != nil {
 		return nil, err
 	}
+	context.sessionProcessor = p
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	now := p.now()

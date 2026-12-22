@@ -217,10 +217,12 @@ func (cc *Conn) protectRequestMessage(req *pool.Message) (*pool.Message, func(bo
 		}, nil
 	}
 	if err = cc.validateQBlockObserveContext(req, context); err != nil {
+		exchange.Unsent()
 		return nil, nil, err
 	}
 	cleanupExchange, err := cc.trackOSCOREExchange(req, context, exchange)
 	if err != nil {
+		exchange.Unsent()
 		return nil, nil, err
 	}
 	wireRequest := cc.AcquireMessage(req.Context())
@@ -228,6 +230,9 @@ func (cc *Conn) protectRequestMessage(req *pool.Message) (*pool.Message, func(bo
 	wireRequest.SetControlMessage(req.ControlMessage())
 	finish := func(sent bool) {
 		cleanupExchange(sent)
+		if !sent {
+			exchange.Unsent()
+		}
 		cc.ReleaseMessage(wireRequest)
 	}
 	return wireRequest, finish, nil
@@ -741,6 +746,9 @@ func (cc *Conn) acceptUnprotectedResponse(resp *pool.Message, exchange udpOSCORE
 		}
 		return nil
 	}
+	// An error response, also a 5.00 that is not accepted below, ends a
+	// session context whose EDHOC message_3 the request carried.
+	exchange.exchange.UnprotectedResponse(resp.Code())
 	if exchange.proxied && oscore.IsUnprotectedProxyErrorCode(resp.Code()) {
 		cc.markOSCOREExchangeAnswered(oscore.ExchangeTrackerKey(resp.Token()), exchange.exchange)
 		resp.SetContext(oscore.ContextWithUnprotectedProxyError(resp.Context()))
