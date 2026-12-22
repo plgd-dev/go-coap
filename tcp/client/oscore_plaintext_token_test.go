@@ -178,11 +178,12 @@ func TestTCPPlaintextRequestRejectedWhileDoAwaitsResponse(t *testing.T) {
 
 // TestTCPOSCOREDoConsumerReleasesEveryWrite: a Do that wrote several protected
 // requests, or whose derived requests wrote them, releases all of their
-// tokens when it ends, and only its own.
+// tokens when it ends, and only its own; a Do on another connection keeps no
+// token of this one in use.
 func TestTCPOSCOREDoConsumerReleasesEveryWrite(t *testing.T) {
 	cc, _ := newTCPPlaintextTokenConnWithFrames(t, func(error) {})
 	first, second := message.Token{0x66}, message.Token{0x67}
-	do, other := &tcpOSCOREDoConsumer{}, &tcpOSCOREDoConsumer{}
+	do, other := &tcpOSCOREDoConsumer{conn: cc}, &tcpOSCOREDoConsumer{conn: cc}
 	cc.oscoreMu.Lock()
 	cc.addTCPOSCOREDoConsumerLocked(oscore.ExchangeTrackerKey(first), do)
 	cc.addTCPOSCOREDoConsumerLocked(oscore.ExchangeTrackerKey(first), do)
@@ -204,6 +205,16 @@ func TestTCPOSCOREDoConsumerReleasesEveryWrite(t *testing.T) {
 	cc.addTCPOSCOREDoConsumerLocked(oscore.ExchangeTrackerKey(first), do)
 	cc.oscoreMu.Unlock()
 	require.NoError(t, writeTCPPlaintextRequest(t, cc, first))
+
+	// A request written on this connection with the context of a Do on
+	// another connection keeps no token in use: that Do releases only its
+	// own connection's tokens.
+	elsewhere := &tcpOSCOREDoConsumer{conn: &Conn{}}
+	cc.oscoreMu.Lock()
+	cc.addTCPOSCOREDoConsumerLocked(oscore.ExchangeTrackerKey(first), elsewhere)
+	cc.oscoreMu.Unlock()
+	require.NoError(t, writeTCPPlaintextRequest(t, cc, first))
+	require.Nil(t, elsewhere.keys)
 	cc.oscoreMu.Lock()
 	defer cc.oscoreMu.Unlock()
 	require.Empty(t, cc.oscoreDoConsumers)

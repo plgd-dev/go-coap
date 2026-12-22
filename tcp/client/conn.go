@@ -341,7 +341,7 @@ func (cc *Conn) doInternal(req *pool.Message) (_ *pool.Message, err error) {
 	if requestContext == nil {
 		requestContext = context.Background()
 	}
-	consumer := &tcpOSCOREDoConsumer{}
+	consumer := &tcpOSCOREDoConsumer{conn: cc}
 	requestContext = context.WithValue(requestContext, tcpOSCORERequestConsumerKey{}, true)
 	req.SetContext(context.WithValue(requestContext, tcpOSCOREDoConsumerKey{}, consumer))
 	defer func() {
@@ -505,6 +505,10 @@ func (cc *Conn) writeProtectedRequest(req *pool.Message) error {
 // tcpOSCOREDoConsumer marks one doInternal call, which awaits the response
 // to the protected requests it writes. It records the tokens they used.
 type tcpOSCOREDoConsumer struct {
+	// conn runs the call and releases its tokens. A request written on
+	// another connection with a context derived from the call's is not
+	// recorded: nothing would release it there.
+	conn *Conn
 	keys map[string]struct{}
 	// released is set when the call has ended, so that a request derived
 	// from its context and written later does not keep a token in use.
@@ -523,7 +527,7 @@ func tcpOSCOREDoConsumerOf(req *pool.Message) *tcpOSCOREDoConsumer {
 }
 
 func (cc *Conn) addTCPOSCOREDoConsumerLocked(key string, consumer *tcpOSCOREDoConsumer) {
-	if consumer.released {
+	if consumer.conn != cc || consumer.released {
 		return
 	}
 	if cc.oscoreDoConsumers == nil {
