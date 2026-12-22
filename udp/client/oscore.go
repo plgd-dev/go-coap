@@ -145,8 +145,9 @@ type oscoreResponseAlreadyProcessedContextKey struct{}
 type oscoreVerifiedExchangeContextKey struct{}
 
 // oscoreProtectedExchangeContextKey holds the oscore.Exchange that a request
-// sent on the wire was protected with, for a request that Outer Blockwise
-// protects before Do registers the response handler of its token.
+// sent on the wire was protected with. Do reads it only from a request that
+// Outer Blockwise protected before Do registered the response handler of its
+// token (see outerBlockwiseExchange).
 type oscoreProtectedExchangeContextKey struct{}
 
 // udpOSCOREResponseOwner is what the Do that holds the response handler of
@@ -169,10 +170,8 @@ func (cc *Conn) markOwnResponseHandler(req *pool.Message) func() {
 	cc.oscoreOwnResponseHandlers.Store(req, struct{}{})
 	key := string(req.Token())
 	owner := &udpOSCOREResponseOwner{}
-	if req.Context() != nil {
-		if exchange, ok := req.Context().Value(oscoreProtectedExchangeContextKey{}).(oscore.Exchange); ok {
-			owner.exchanges = append(owner.exchanges, exchange)
-		}
+	if exchange, ok := outerBlockwiseExchange(req); ok {
+		owner.exchanges = append(owner.exchanges, exchange)
 	}
 	if key != "" {
 		cc.oscoreResponseOwners.Store(key, owner)
@@ -183,6 +182,23 @@ func (cc *Conn) markOwnResponseHandler(req *pool.Message) func() {
 			cc.oscoreResponseOwners.CompareAndDelete(key, owner)
 		}
 	}
+}
+
+// outerBlockwiseExchange returns the exchange that Outer Blockwise protected
+// req with before Do registered the response handler of its token. The
+// exchange of any other request, such as one whose context derives from a
+// wire request, is not taken, so that a record starts only with the exchange
+// of the transfer the request belongs to.
+func outerBlockwiseExchange(req *pool.Message) (oscore.Exchange, bool) {
+	ctx := req.Context()
+	if ctx == nil {
+		return oscore.Exchange{}, false
+	}
+	if outerBlockwise, _ := ctx.Value(oscoreOuterBlockwiseContextKey{}).(bool); !outerBlockwise {
+		return oscore.Exchange{}, false
+	}
+	exchange, ok := ctx.Value(oscoreProtectedExchangeContextKey{}).(oscore.Exchange)
+	return exchange, ok
 }
 
 // withProtectedExchange returns ctx with the exchange a request sent on the

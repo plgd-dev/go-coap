@@ -2,6 +2,7 @@ package client
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"time"
 
@@ -52,6 +53,10 @@ func TestDoIgnoresVerifiedResponseToEarlierRequest(t *testing.T) {
 				release:          make(chan struct{}),
 			}
 			t.Cleanup(func() { _ = session.Close() })
+			// A failing run does not leave Do waiting in its write.
+			var releaseOnce sync.Once
+			releaseWrite := func() { releaseOnce.Do(func() { close(session.release) }) }
+			t.Cleanup(releaseWrite)
 			cc := newPlaintextTokenConnOnSession(t, session, func(*Config) {})
 			token := message.Token{0x5a}
 
@@ -111,7 +116,7 @@ func TestDoIgnoresVerifiedResponseToEarlierRequest(t *testing.T) {
 			resp.SetCode(codes.Changed)
 			resp.SetToken(token)
 			handler(nil, resp)
-			close(session.release)
+			releaseWrite()
 
 			got := <-done
 			require.NoError(t, got.err)
@@ -144,11 +149,19 @@ func TestAnswersOwnRequestBeforeSend(t *testing.T) {
 	unmark := cc.markOwnResponseHandler(req)
 	require.False(t, verified(earlier), "Do has sent no request yet")
 
+	// The exchange of a wire request is taken only from Outer Blockwise.
+	derived := cc.AcquireMessage(withProtectedExchange(context.Background(), earlier))
+	defer cc.ReleaseMessage(derived)
+	derived.SetToken(token)
+	unmark()
+	unmarkDerived := cc.markOwnResponseHandler(derived)
+	require.False(t, verified(earlier), "a request that Outer Blockwise did not protect")
+	unmarkDerived()
+
 	// Outer Blockwise protects the request before Do registers its handler.
-	wire := cc.AcquireMessage(withProtectedExchange(context.Background(), earlier))
+	wire := cc.AcquireMessage(context.WithValue(withProtectedExchange(context.Background(), earlier), oscoreOuterBlockwiseContextKey{}, true))
 	defer cc.ReleaseMessage(wire)
 	wire.SetToken(token)
-	unmark()
 	unmarkWire := cc.markOwnResponseHandler(wire)
 	require.True(t, verified(earlier), "the exchange the request was protected with before Do")
 	unmarkWire()
