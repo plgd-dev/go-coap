@@ -120,8 +120,10 @@ func TestOSCOREPendingDuplicateKeepsPendingRecord(t *testing.T) {
 	require.Equal(t, 1, session.writtenCount())
 
 	require.NoError(t, cc.Process(nil, datagram))
+	// The cached response may be written after Process returns.
+	require.Eventually(t, func() bool { return session.writtenCount() == 2 }, 10*time.Second, 10*time.Millisecond,
+		"a retransmission gets the cached response")
 	require.Equal(t, int32(1), calls.Load(), "a retransmission does not run the handler again")
-	require.Equal(t, 2, session.writtenCount(), "a retransmission gets the cached response")
 	first, last := session.writtenAt(0), session.lastWritten()
 	require.Equal(t, first.Code(), last.Code())
 	require.Equal(t, first.Type(), last.Type())
