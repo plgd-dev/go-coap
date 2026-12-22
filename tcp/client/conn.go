@@ -87,8 +87,13 @@ type Conn struct {
 	// protected request with the token and still await its response. The
 	// token stays in use until each of them ends, also after an unprotected
 	// error response has removed the exchange and its response requirement.
-	oscoreDoConsumers  map[string]map[*tcpOSCOREDoConsumer]struct{}
-	oscoreObservations map[string]tcpOSCORERequestContext
+	oscoreDoConsumers map[string]map[*tcpOSCOREDoConsumer]struct{}
+	// oscorePlaintextWrites counts, by token, the plaintext requests that
+	// passed the token check and are being written. A protected request
+	// with the token is not written meanwhile, so that it cannot reach the
+	// wire before them and await its response while they are sent.
+	oscorePlaintextWrites map[string]int
+	oscoreObservations    map[string]tcpOSCORERequestContext
 	// oscoreManagedRegistrations marks the tokens of the registrations that
 	// doObserve is sending.
 	oscoreManagedRegistrations oscoreRegistrationMarks
@@ -441,13 +446,10 @@ func (cc *Conn) writeProtectedRequest(req *pool.Message) error {
 	if err != nil {
 		return &client.RequestNotSentError{Err: err}
 	}
-	if securityContext == nil {
-		if err = cc.supersedeTCPOSCOREExchanges(oscore.ExchangeTrackerKey(req.Token())); err != nil {
-			return &client.RequestNotSentError{Err: err}
-		}
-		return cc.session.WriteMessage(req)
-	}
 	key := oscore.ExchangeTrackerKey(req.Token())
+	if securityContext == nil {
+		return cc.writePlaintextRequest(req, key)
+	}
 	observeValue, observeErr := req.Options().Observe()
 	isObserveRequest := observeErr == nil
 	observe := isObserveRequest && observeValue == 0
@@ -459,6 +461,10 @@ func (cc *Conn) writeProtectedRequest(req *pool.Message) error {
 	}
 	req.SetContext(context.WithValue(requestContext, tcpOSCOREResponseRequirementKey{}, exchange))
 	cc.oscoreMu.Lock()
+	if cc.oscorePlaintextWrites[key] > 0 {
+		cc.oscoreMu.Unlock()
+		return &client.RequestNotSentError{Err: oscore.ErrTokenInUse}
+	}
 	previous, hadPrevious := cc.oscoreExchanges[key]
 	next := tcpOSCOREExchange{
 		context:  securityContext,
@@ -795,6 +801,25 @@ func (cc *Conn) clearTCPOSCOREResponseRequirementLocked(key string, exchange osc
 	cc.oscoreRequiredResponses.Remove(key, exchange)
 }
 
+// writePlaintextRequest writes req, which the processor left unprotected,
+// once its token is free (see supersedeTCPOSCOREExchanges). Until the write
+// returns, a protected request with the token is refused, so that it cannot
+// be written after the check and before req.
+func (cc *Conn) writePlaintextRequest(req *pool.Message, key string) error {
+	if err := cc.supersedeTCPOSCOREExchanges(key); err != nil {
+		return &client.RequestNotSentError{Err: err}
+	}
+	defer func() {
+		cc.oscoreMu.Lock()
+		defer cc.oscoreMu.Unlock()
+		cc.oscorePlaintextWrites[key]--
+		if cc.oscorePlaintextWrites[key] == 0 {
+			delete(cc.oscorePlaintextWrites, key)
+		}
+	}()
+	return cc.session.WriteMessage(req)
+}
+
 // supersedeTCPOSCOREExchanges drops the OSCORE state that earlier protected
 // requests with the token of a plaintext request left, so that the plaintext
 // response is not rejected as one that must be protected, and a late
@@ -804,7 +829,9 @@ func (cc *Conn) clearTCPOSCOREResponseRequirementLocked(key string, exchange osc
 // belongs to a request that is still being written or awaits its response,
 // or to an observation that is being registered or is active. A token is not
 // reused while a request with it is outstanding (RFC 7252, Section 5.3.1):
-// ErrTokenInUse is returned for it, and the state is kept.
+// ErrTokenInUse is returned for it, and the state is kept. Otherwise the
+// plaintext request is counted in oscorePlaintextWrites, under the same
+// lock, until its write returns.
 func (cc *Conn) supersedeTCPOSCOREExchanges(key string) error {
 	cc.oscoreMu.Lock()
 	defer cc.oscoreMu.Unlock()
@@ -831,6 +858,10 @@ func (cc *Conn) supersedeTCPOSCOREExchanges(key string) error {
 	delete(cc.oscoreExchanges, key)
 	cc.oscoreRequiredResponses.RemoveToken(key)
 	delete(cc.oscoreRegistrationOwners, key)
+	if cc.oscorePlaintextWrites == nil {
+		cc.oscorePlaintextWrites = make(map[string]int)
+	}
+	cc.oscorePlaintextWrites[key]++
 	return nil
 }
 

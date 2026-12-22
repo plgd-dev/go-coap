@@ -2,6 +2,7 @@ package blockwise
 
 import (
 	"bytes"
+	"errors"
 	"net"
 	"sync"
 	"testing"
@@ -919,4 +920,30 @@ func TestFetchNotificationReplacedUnderItsSecondKeyIsContinuedWithItsToken(t *te
 	body, err := resp.ReadBody()
 	require.NoError(t, err)
 	require.Equal(t, notification[16:32], body)
+}
+
+// TestWriteMessageRequestNotWrittenStartsNoTransfer: a request upload whose
+// first block is not written, e.g. because its token is in use, leaves no
+// transfer, so the same upload can be written again with the token.
+func TestWriteMessageRequestNotWrittenStartsNoTransfer(t *testing.T) {
+	bw := newLimitedSendingBlockWise(t, 1)
+	token := message.Token{0x04}
+	write := func(writeErr error) error {
+		req := bw.cc.AcquireMessage(t.Context())
+		defer bw.cc.ReleaseMessage(req)
+		req.SetCode(codes.POST)
+		req.SetToken(token)
+		req.SetBody(bytes.NewReader(make([]byte, 2*SZX16.Size())))
+		return bw.WriteMessage(req, SZX16, 1024, nil, func(m *pool.Message) error {
+			bw.cc.ReleaseMessage(m)
+			return writeErr
+		})
+	}
+	refused := errors.New("token in use")
+	require.ErrorIs(t, write(refused), refused)
+	require.Nil(t, bw.sendingMessagesCache.Load(tokenExchangeKey(token)))
+	require.Zero(t, bw.sendingTracked.Load())
+
+	require.NoError(t, write(nil))
+	require.NotNil(t, bw.sendingMessagesCache.Load(tokenExchangeKey(token)))
 }

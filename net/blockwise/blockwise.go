@@ -2655,6 +2655,8 @@ func (b *BlockWise[C]) WriteMessage(request *pool.Message, maxSZX SZX, maxMessag
 		}
 	}
 	w := newWriteRequestResponse(b.cc, request)
+	// A stored transfer keeps the message in w before its first block.
+	whole := w.Message()
 	err = b.startSendingMessage(w, maxSZX, maxMessageSize, startSendingMessageBlock, exchangeKey, match)
 	// The transfer is stored, or not: the reservation is released before
 	// writeMessage, which may wait for the peer, e.g. for an ACK.
@@ -2664,7 +2666,24 @@ func (b *BlockWise[C]) WriteMessage(request *pool.Message, maxSZX SZX, maxMessag
 		b.cc.ReleaseMessage(w.Message())
 		return fmt.Errorf("cannot start writing message: %w", err)
 	}
-	return writeMessage(w.Message())
+	stored := b.sendingTransferOf(exchangeKey, whole)
+	if err = writeMessage(w.Message()); err != nil && stored != nil && isRequestCode(request.Code()) {
+		// A request whose first block was not written, e.g. refused because
+		// its token is in use, starts no transfer: a later request with the
+		// token is not taken for a collision with it. Only the transfer this
+		// call stored is removed.
+		b.deleteSendingMessageIfCurrent(exchangeKey, stored)
+	}
+	return err
+}
+
+// sendingTransferOf returns the transfer stored under exchangeKey if it
+// sends msg, or nil.
+func (b *BlockWise[C]) sendingTransferOf(exchangeKey blockwiseKey, msg *pool.Message) *cache.Element[*sendingMessage] {
+	if el := b.sendingMessagesCache.Load(exchangeKey); el != nil && el.Data().Message == msg {
+		return el
+	}
+	return nil
 }
 
 // writtenResponseMatch returns the match to store the transfer of response,

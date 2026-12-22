@@ -251,6 +251,37 @@ func TestTCPOSCOREDoConsumerReleasesWriteNotSent(t *testing.T) {
 	require.NoError(t, writeTCPPlaintextRequest(t, cc, token))
 }
 
+// TestTCPProtectedRequestWaitsForPlaintextWrite: while a plaintext request
+// that passed the token check is being written, a protected request with
+// its token is refused, so that it cannot reach the wire first.
+func TestTCPProtectedRequestWaitsForPlaintextWrite(t *testing.T) {
+	cc, _ := newTCPPlaintextTokenConnWithFrames(t, func(error) {})
+	token := message.Token{0x69}
+	key := oscore.ExchangeTrackerKey(token)
+	require.NoError(t, writeTCPPlaintextRequest(t, cc, token))
+	cc.oscoreMu.Lock()
+	require.Empty(t, cc.oscorePlaintextWrites, "a plaintext write that returned is not counted")
+	// A plaintext request with the token is being written.
+	cc.oscorePlaintextWrites = map[string]int{key: 1}
+	cc.oscoreMu.Unlock()
+
+	err := cc.writeMessage(newTCPRequest(t, cc, codes.GET, "/resource", token))
+	require.ErrorIs(t, err, oscore.ErrTokenInUse)
+	var notSent *client.RequestNotSentError
+	require.ErrorAs(t, err, &notSent)
+	cc.oscoreMu.Lock()
+	_, published := cc.oscoreExchanges[key]
+	cc.oscoreMu.Unlock()
+	require.False(t, published)
+	require.NoError(t, cc.writeMessage(newTCPRequest(t, cc, codes.GET, "/resource", message.Token{0x6a})),
+		"another token is not affected")
+
+	cc.oscoreMu.Lock()
+	delete(cc.oscorePlaintextWrites, key)
+	cc.oscoreMu.Unlock()
+	writeTCPRequest(t, cc, token)
+}
+
 // TestTCPPlaintextRequestSupersedesExpiredExchange: the token of a protected
 // request whose exchange has expired may be reused.
 func TestTCPPlaintextRequestSupersedesExpiredExchange(t *testing.T) {
