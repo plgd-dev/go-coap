@@ -1183,6 +1183,10 @@ func (cc *Conn) do(req *pool.Message) (*pool.Message, error) {
 	// Once the whole request, all its blocks included, is done, requests
 	// held back while it carried EDHOC message_3 unanswered can go.
 	defer cc.abandonEDHOCMessage3(req.Token())
+	// The requests of this Do, including the blocks that block-wise transfer
+	// sends from a copy of req, carry its mark (see
+	// recordOwnRequestProtection).
+	markDoRequest(req)
 	if cc.oscoreOuterBlockwiseErr != nil {
 		return nil, cc.oscoreOuterBlockwiseErr
 	}

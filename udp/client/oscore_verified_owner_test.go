@@ -198,6 +198,38 @@ func TestAnswersOwnRequestBeforeSend(t *testing.T) {
 	require.False(t, answers(owner, verified(own)))
 	unmarkLater()
 
+	// Only the requests of the Do are recorded: another request with the
+	// token, such as one written with WriteMessage while the Do waits, is
+	// not, but a block sent from a copy of the Do's request, and one that
+	// continues a response verified for the Do's exchange, as the receive
+	// path sends them, are.
+	doReq := cc.AcquireMessage(context.Background())
+	defer cc.ReleaseMessage(doReq)
+	doReq.SetToken(token)
+	markDoRequest(doReq)
+	doOwner := newResponseOwner(doReq)
+	unmarkDo := cc.markOwnResponseHandler(doReq, doOwner)
+	cc.recordOwnRequestProtection(doReq, &oscore.Context{}, own)
+	foreign := protectedExchange(t)
+	other := cc.AcquireMessage(context.Background())
+	defer cc.ReleaseMessage(other)
+	other.SetToken(token)
+	cc.recordOwnRequestProtection(other, &oscore.Context{}, foreign)
+	require.False(t, answers(doOwner, verified(foreign)), "another request with the token")
+	block1 := protectedExchange(t)
+	block := cc.AcquireMessage(doReq.Context())
+	defer cc.ReleaseMessage(block)
+	block.SetToken(token)
+	cc.recordOwnRequestProtection(block, &oscore.Context{}, block1)
+	require.True(t, answers(doOwner, verified(block1)), "a block sent from a copy of the Do's request")
+	next := protectedExchange(t)
+	continuation := cc.AcquireMessage(verified(own))
+	defer cc.ReleaseMessage(continuation)
+	continuation.SetToken(token)
+	cc.recordOwnRequestProtection(continuation, &oscore.Context{}, next)
+	require.True(t, answers(doOwner, verified(next)), "a block that continues the Do's response")
+	unmarkDo()
+
 	// A request without a token has its record too.
 	tokenless := cc.AcquireMessage(context.Background())
 	defer cc.ReleaseMessage(tokenless)
