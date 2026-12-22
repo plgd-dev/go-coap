@@ -36,15 +36,17 @@ func (s *blockingWriteSession) WriteMessage(req *pool.Message) error {
 // of a later request with the token. That request, plaintext or protected
 // with another exchange, does not take the verified response, which also
 // does not take the place of its own response that follows it before Do
-// reads either.
+// reads either, nor does it use up the handler of Do on the receive path.
 func TestDoIgnoresVerifiedResponseToEarlierRequest(t *testing.T) {
 	for _, test := range []struct {
 		name      string
 		path      string
 		protected bool
+		tokenless bool
 	}{
 		{name: "plaintext request", path: "/.well-known/edhoc"},
 		{name: "protected request", path: "/resource", protected: true},
+		{name: "protected request without a token", path: "/resource", protected: true, tokenless: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			session := &blockingWriteSession{
@@ -59,6 +61,17 @@ func TestDoIgnoresVerifiedResponseToEarlierRequest(t *testing.T) {
 			t.Cleanup(releaseWrite)
 			cc := newPlaintextTokenConnOnSession(t, session, func(*Config) {})
 			token := message.Token{0x5a}
+			if test.tokenless {
+				token = nil
+			}
+			// dispatch delivers a response as the receive path does, which
+			// consumes the handler it finds.
+			dispatch := func(resp *pool.Message) bool {
+				if test.tokenless {
+					return cc.handleTokenlessResponse(nil, resp)
+				}
+				return cc.handleTokenResponse(nil, resp)
+			}
 
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
@@ -90,8 +103,6 @@ func TestDoIgnoresVerifiedResponseToEarlierRequest(t *testing.T) {
 			case <-ctx.Done():
 				require.FailNow(t, "Do did not write its request")
 			}
-			handler, ok := cc.tokenHandlerContainer.Load(string(token))
-			require.True(t, ok)
 			var own oscore.Exchange
 			if test.protected {
 				owner, ok := cc.responseOwner(token)
@@ -106,7 +117,7 @@ func TestDoIgnoresVerifiedResponseToEarlierRequest(t *testing.T) {
 			earlier := cc.AcquireMessage(context.WithValue(context.Background(), oscoreVerifiedExchangeContextKey{}, oscore.Exchange{}))
 			earlier.SetCode(codes.Content)
 			earlier.SetToken(token)
-			handler(nil, earlier)
+			require.True(t, dispatch(earlier))
 
 			response := context.Background()
 			if test.protected {
@@ -115,7 +126,7 @@ func TestDoIgnoresVerifiedResponseToEarlierRequest(t *testing.T) {
 			resp := cc.AcquireMessage(response)
 			resp.SetCode(codes.Changed)
 			resp.SetToken(token)
-			handler(nil, resp)
+			require.True(t, dispatch(resp), "the handler of Do is still registered for its own response")
 			releaseWrite()
 
 			got := <-done
