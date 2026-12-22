@@ -28,6 +28,16 @@ var errUnknownConnID = errors.New("edhoc: no handshake waits for message_3 with 
 // it drew is in use.
 const connIDAttempts = 8
 
+// DefaultConnIDQuarantine is how long a C_R stays unused after its handshake
+// or session ended, unless ResponderConfig.ConnIDQuarantine says otherwise:
+// EXCHANGE_LIFETIME of CoAP over UDP (RFC 7252, Section 4.8.2), within which
+// a delayed copy of a request for the ended handshake may still arrive.
+const DefaultConnIDQuarantine = 247 * time.Second
+
+// quarantinedPerHandshake is how many quarantined C_R the Responder keeps per
+// MaxHandshakes.
+const quarantinedPerHandshake = 4
+
 // MaxMessageSize is the largest request body the Handler accepts. EDHOC
 // messages are a few hundred bytes, or a few KiB with a certificate chain in
 // ID_CRED; larger requests are answered with 4.13 (Request Entity Too
@@ -96,9 +106,9 @@ type ResponderConfig struct {
 	// stays until it expires or is evicted. Ending the session removes only
 	// its own context: a context that was evicted at SessionContextLimit when
 	// this one was added is not restored. An error message is matched by C_R
-	// and address alone, so a ConnID that hands out a C_R again soon after its
-	// session ended lets a late error message for the earlier session end the
-	// later one.
+	// and address alone, so a C_R handed out again after its session ended
+	// would let a late error message for the earlier session end the later
+	// one; ConnIDQuarantine keeps it from being handed out for a while.
 	//
 	// At most MaxHandshakes sessions wait for such an error message; a new
 	// one drops the session that sent message_4 the longest ago, whose
@@ -115,7 +125,24 @@ type ResponderConfig struct {
 	// of a context of the processor is drawn again. The Responder cannot see
 	// the IDs that other key exchanges on the same processor have handed out
 	// but not yet added, so a ConnID must not draw from the same IDs as theirs.
+	// So is a C_R whose handshake or session ended within ConnIDQuarantine.
 	ConnID func() ([]byte, error)
+
+	// ConnIDQuarantine is how long the C_R of a handshake or session that
+	// ended, by completing, failing, expiring, being evicted or by an
+	// error message, is not handed out again, so that a delayed copy of a
+	// request for it, such as a combined request or an error message in
+	// place of message_3, cannot end a later handshake with the same C_R.
+	// Zero means DefaultConnIDQuarantine, and a negative value none.
+	// At most 4 × MaxHandshakes C_R are kept; beyond that the one whose
+	// quarantine ends first is dropped early, so under a load that ends
+	// more handshakes within ConnIDQuarantine the quarantine is shorter.
+	// A ConnID with fewer IDs than that can run out of them: while every
+	// C_R it draws is quarantined, a message_1 gets 5.00 (Internal Server
+	// Error). With the default ConnID, a
+	// random 4-byte C_R, a C_R is unlikely to be drawn again anyway; the
+	// quarantine matters for a ConnID with few or predictable IDs.
+	ConnIDQuarantine time.Duration
 
 	// Established, if set, is called with each completed session and the
 	// OSCORE context added for it, for example to record which peer
@@ -152,7 +179,10 @@ type Responder struct {
 	// sentMessage4 holds the sessions that sent message_4 and accept an
 	// error message for it, by C_R.
 	sentMessage4 map[string]sentMessage4
-	now          func() time.Time
+	// quarantined holds the C_R of handshakes and sessions that ended, with
+	// when each may be handed out again (ResponderConfig.ConnIDQuarantine).
+	quarantined map[string]time.Time
+	now         func() time.Time
 }
 
 // sentMessage4 is a session that sent message_4.
@@ -201,6 +231,7 @@ func NewResponder(cfg ResponderConfig) (*Responder, error) {
 		cfg:          cfg,
 		pending:      make(map[string]*pendingHandshake),
 		sentMessage4: make(map[string]sentMessage4),
+		quarantined:  make(map[string]time.Time),
 		now:          time.Now,
 	}, nil
 }
@@ -400,13 +431,43 @@ func (r *Responder) freeConnID(processor *oscore.Processor, suite edhoc.Suite, p
 	return nil, errors.New("edhoc: no free connection identifier")
 }
 
-// usedLocked reports whether connID is the C_R of a pending handshake or of
-// a session that may still get an error message for its message_4. An error
-// message for that session must not reach a new one with the same C_R.
+// usedLocked reports whether connID is the C_R of a pending handshake, of
+// a session that may still get an error message for its message_4, or of a
+// handshake or session that ended within ConnIDQuarantine. An error message
+// or a combined request for those must not reach a new one with the same C_R.
 func (r *Responder) usedLocked(connID []byte) bool {
 	_, pending := r.pending[string(connID)]
 	_, sent := r.sentMessage4[string(connID)]
-	return pending || sent
+	_, quarantined := r.quarantined[string(connID)]
+	return pending || sent || quarantined
+}
+
+// quarantineLocked keeps connID, the C_R of a handshake or session that
+// ended at ended, from being handed out again until ConnIDQuarantine after
+// that. At quarantinedPerHandshake × MaxHandshakes C_R it drops the one
+// whose quarantine ends first.
+func (r *Responder) quarantineLocked(connID string, ended, now time.Time) {
+	quarantine := r.cfg.ConnIDQuarantine
+	if quarantine == 0 {
+		quarantine = DefaultConnIDQuarantine
+	}
+	until := ended.Add(quarantine)
+	if quarantine < 0 || !now.Before(until) {
+		return
+	}
+	if _, ok := r.quarantined[connID]; !ok && len(r.quarantined) >= quarantinedPerHandshake*r.cfg.MaxHandshakes {
+		var firstID string
+		var first time.Time
+		found := false
+		for id, until := range r.quarantined {
+			if !found || until.Before(first) {
+				firstID, first, found = id, until, true
+			}
+		}
+		r.debugf("edhoc responder: C_R=%x released early for C_R=%x", firstID, connID)
+		delete(r.quarantined, firstID)
+	}
+	r.quarantined[connID] = until
 }
 
 // full reports whether MaxHandshakes handshakes are processing message_3,
@@ -452,18 +513,26 @@ func (r *Responder) store(connID []byte, handshake *edhoc.Responder) error {
 		r.debugf("edhoc responder: handshake with C_R=%x evicted for C_R=%x", oldestID, connID)
 		oldest.responder.Close()
 		delete(r.pending, oldestID)
+		r.quarantineLocked(oldestID, now, now)
 	}
 	r.pending[string(connID)] = &pendingHandshake{responder: handshake, expires: now.Add(r.cfg.HandshakeTimeout)}
 	return nil
 }
 
 // dropExpiredLocked erases and removes the handshakes past their timeout,
-// other than those in use, and forgets the sessions that sent message_4
-// longer than HandshakeTimeout ago.
+// other than those in use, forgets the sessions that sent message_4
+// longer than HandshakeTimeout ago, quarantining their C_R, and ends the
+// quarantines that are over.
 func (r *Responder) dropExpiredLocked(now time.Time) {
+	for id, until := range r.quarantined {
+		if !now.Before(until) {
+			delete(r.quarantined, id)
+		}
+	}
 	for id, sent := range r.sentMessage4 {
 		if !now.Before(sent.expires) {
 			delete(r.sentMessage4, id)
+			r.quarantineLocked(id, sent.expires, now)
 		}
 	}
 	for id, p := range r.pending {
@@ -471,6 +540,7 @@ func (r *Responder) dropExpiredLocked(now time.Time) {
 			r.debugf("edhoc responder: handshake with C_R=%x expired", id)
 			p.responder.Close()
 			delete(r.pending, id)
+			r.quarantineLocked(id, p.expires, now)
 		}
 	}
 }
@@ -493,13 +563,16 @@ func (r *Responder) take(connID []byte, peer string) *edhoc.Responder {
 	return p.responder
 }
 
-// release closes and removes the handshake take returned.
+// release closes and removes the handshake take returned, and quarantines
+// its C_R.
 func (r *Responder) release(connID []byte) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if p, ok := r.pending[string(connID)]; ok && p.inUse {
 		p.responder.Close()
 		delete(r.pending, string(connID))
+		now := r.now()
+		r.quarantineLocked(string(connID), now, now)
 	}
 }
 
@@ -629,6 +702,7 @@ func (r *Responder) storeSentMessage4(connID []byte, peer string, context *oscor
 		}
 		r.debugf("edhoc responder: session with C_R=%x no longer waits for an error message, for C_R=%x", oldestID, connID)
 		delete(r.sentMessage4, oldestID)
+		r.quarantineLocked(oldestID, now, now)
 	}
 	r.sentMessage4[string(connID)] = sentMessage4{expires: now.Add(r.cfg.HandshakeTimeout), peer: peer, context: context}
 	return nil
@@ -664,6 +738,8 @@ func (r *Responder) takeErrorMessage(connID []byte, peer string, peerErr *edhoc.
 	sent, ok := r.sentMessage4[string(connID)]
 	if ok && sent.peer == peer {
 		delete(r.sentMessage4, string(connID))
+		now := r.now()
+		r.quarantineLocked(string(connID), now, now)
 		return sent.context, errorMessageEndsSession
 	}
 	if p, found := r.pending[string(connID)]; r.cfg.Message4 && found && p.inUse && p.peer == peer {

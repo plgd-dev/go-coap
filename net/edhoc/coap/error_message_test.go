@@ -460,8 +460,12 @@ func TestConnIDNotReusedAfterMessage4(t *testing.T) {
 	require.Equal(t, codes.InternalServerError, code)
 	require.ErrorContains(t, err, "no free connection identifier")
 
-	// Once the record expires, C_R is free again.
+	// Once the record expires, C_R stays quarantined, and then is free again.
 	f.now = f.now.Add(f.responder.cfg.HandshakeTimeout)
+	code, _, err = f.serveFrom(append([]byte{cborTrue}, msg1...), testPeer)
+	require.Equal(t, codes.InternalServerError, code)
+	require.ErrorContains(t, err, "no free connection identifier")
+	f.now = f.now.Add(DefaultConnIDQuarantine)
 	code, _, err = f.serveFrom(append([]byte{cborTrue}, msg1...), testPeer)
 	require.NoError(t, err)
 	require.Equal(t, codes.Changed, code)

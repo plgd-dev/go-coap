@@ -590,3 +590,114 @@ func TestIncomingRequestHookRetain(t *testing.T) {
 	require.Empty(t, f.responder.pending)
 	require.False(t, hook(cR).Retain, "a retransmission finds no handshake")
 }
+
+// abortCombined sends a combined request with an error message in place of
+// message_3 for C_R cR, which ends its handshake, and reports whether it
+// ended one.
+func (f *fixture) abortCombined(cR []byte) bool {
+	f.t.Helper()
+	value, err := oscore.OptionValue{PartialIV: []byte{1}, SenderID: cR, SenderIDSet: true}.MarshalBinary()
+	require.NoError(f.t, err)
+	_, err = f.responder.IncomingRequestHook(f.processor, message.Message{
+		Code:    codes.POST,
+		Options: message.Options{{ID: message.OSCORE, Value: value}, {ID: message.EDHOC}},
+		Payload: []byte{0x01, 0xf6},
+	})
+	require.ErrorIs(f.t, err, errCombinedErrorMessage)
+	return errors.Is(err, oscore.ErrCombinedRequestFailed)
+}
+
+// message1 sends a new message_1 and returns the answer.
+func (f *fixture) message1(connID byte) (codes.Code, error) {
+	f.t.Helper()
+	initiator, err := edhoc.NewInitiator(f.initiator, []byte{connID})
+	require.NoError(f.t, err)
+	msg1, err := initiator.WriteMessage1()
+	require.NoError(f.t, err)
+	code, _, err := f.responder.serve(request(codes.POST, message.AppCIDEDHOCCBORSeq, append([]byte{cborTrue}, msg1...)), f.processor, testPeer)
+	return code, err
+}
+
+// TestConnIDQuarantine: the C_R of a handshake that ended is not handed out
+// again within ConnIDQuarantine, so that a delayed copy of the request that
+// ended it cannot end a later handshake.
+func TestConnIDQuarantine(t *testing.T) {
+	cR := []byte{0x0a}
+	connID := func() ([]byte, error) { return cR, nil }
+
+	t.Run("default", func(t *testing.T) {
+		f := newFixture(t, ResponderConfig{ConnID: connID})
+		f.start(0x01)
+		require.True(t, f.abortCombined(cR))
+		code, err := f.message1(0x02)
+		require.Equal(t, codes.InternalServerError, code)
+		require.ErrorContains(t, err, "no free connection identifier")
+		// A delayed copy of the abort finds no handshake to end.
+		require.False(t, f.abortCombined(cR))
+
+		f.now = f.now.Add(DefaultConnIDQuarantine - time.Second)
+		code, _ = f.message1(0x02)
+		require.Equal(t, codes.InternalServerError, code)
+		f.now = f.now.Add(time.Second)
+		code, err = f.message1(0x02)
+		require.NoError(t, err)
+		require.Equal(t, codes.Changed, code)
+	})
+
+	t.Run("configured", func(t *testing.T) {
+		f := newFixture(t, ResponderConfig{ConnID: connID, ConnIDQuarantine: 10 * time.Second})
+		f.start(0x01)
+		require.True(t, f.abortCombined(cR))
+		code, _ := f.message1(0x02)
+		require.Equal(t, codes.InternalServerError, code)
+		f.now = f.now.Add(10 * time.Second)
+		code, err := f.message1(0x02)
+		require.NoError(t, err)
+		require.Equal(t, codes.Changed, code)
+	})
+
+	t.Run("disabled", func(t *testing.T) {
+		f := newFixture(t, ResponderConfig{ConnID: connID, ConnIDQuarantine: -1})
+		f.start(0x01)
+		require.True(t, f.abortCombined(cR))
+		code, err := f.message1(0x02)
+		require.NoError(t, err)
+		require.Equal(t, codes.Changed, code)
+	})
+
+	t.Run("expired handshake", func(t *testing.T) {
+		f := newFixture(t, ResponderConfig{ConnID: connID})
+		f.start(0x01)
+		// The quarantine starts when the handshake expired, not when the
+		// Responder noticed it.
+		f.now = f.now.Add(f.responder.cfg.HandshakeTimeout + DefaultConnIDQuarantine - time.Second)
+		code, _ := f.message1(0x02)
+		require.Equal(t, codes.InternalServerError, code)
+		f.now = f.now.Add(time.Second)
+		code, err := f.message1(0x02)
+		require.NoError(t, err)
+		require.Equal(t, codes.Changed, code)
+	})
+
+	t.Run("bounded", func(t *testing.T) {
+		var next byte
+		f := newFixture(t, ResponderConfig{MaxHandshakes: 1, ConnID: func() ([]byte, error) {
+			return []byte{next}, nil
+		}})
+		for id := range byte(quarantinedPerHandshake + 1) {
+			next = id
+			f.start(0x40 + id)
+			require.True(t, f.abortCombined([]byte{id}))
+			f.now = f.now.Add(time.Second)
+		}
+		require.Len(t, f.responder.quarantined, quarantinedPerHandshake)
+		// The C_R whose quarantine ends first was dropped early.
+		next = 0
+		code, err := f.message1(0x50)
+		require.NoError(t, err)
+		require.Equal(t, codes.Changed, code)
+		next = 1
+		code, _ = f.message1(0x51)
+		require.Equal(t, codes.InternalServerError, code)
+	})
+}
