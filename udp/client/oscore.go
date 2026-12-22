@@ -277,6 +277,24 @@ func (cc *Conn) answersOwnRequest(owner *udpOSCOREResponseOwner, resp *pool.Mess
 	return answers
 }
 
+// dropsResponseToEarlierRequest reports whether rm is a verified response
+// that the Do holding the response handler of its token does not accept (see
+// answersOwnRequest). The receive path checks it before the lookup that
+// consumes the handler, so that the handler stays registered for the Do's
+// own response; the handler checks it again (see
+// client.RegisterAcceptingResponseHandler) in case a later Do with the token
+// registered its handler before publishing its record.
+func (cc *Conn) dropsResponseToEarlierRequest(rm *pool.Message) bool {
+	if rm.Context() == nil {
+		return false
+	}
+	if _, ok := rm.Context().Value(oscoreVerifiedExchangeContextKey{}).(oscore.Exchange); !ok {
+		return false
+	}
+	owner, ok := cc.responseOwner(rm.Token())
+	return ok && !cc.answersOwnRequest(owner, rm)
+}
+
 func (cc *Conn) hasOwnResponseHandler(req *pool.Message) bool {
 	_, ok := cc.oscoreOwnResponseHandlers.Load(req)
 	return ok

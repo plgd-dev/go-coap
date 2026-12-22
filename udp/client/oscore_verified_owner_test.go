@@ -76,7 +76,6 @@ func TestDoIgnoresVerifiedResponseToEarlierRequest(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			req := cc.AcquireMessage(ctx)
-			defer cc.ReleaseMessage(req)
 			req.SetCode(codes.POST)
 			req.SetType(message.NonConfirmable)
 			req.SetToken(token)
@@ -86,7 +85,9 @@ func TestDoIgnoresVerifiedResponseToEarlierRequest(t *testing.T) {
 				err  error
 			}
 			done := make(chan result, 1)
+			finished := make(chan struct{})
 			go func() {
+				defer close(finished)
 				resp, err := cc.Do(req)
 				if err != nil {
 					done <- result{err: err}
@@ -95,6 +96,13 @@ func TestDoIgnoresVerifiedResponseToEarlierRequest(t *testing.T) {
 				done <- result{code: resp.Code()}
 				cc.ReleaseMessage(resp)
 			}()
+			// req is released once Do has returned, also after a failing
+			// require (the deferred cancel ends Do first).
+			t.Cleanup(func() {
+				releaseWrite()
+				<-finished
+				cc.ReleaseMessage(req)
+			})
 
 			// Do waits in its write, so both responses below reach its
 			// handler before it reads any.
@@ -117,6 +125,9 @@ func TestDoIgnoresVerifiedResponseToEarlierRequest(t *testing.T) {
 			earlier := cc.AcquireMessage(context.WithValue(context.Background(), oscoreVerifiedExchangeContextKey{}, oscore.Exchange{}))
 			earlier.SetCode(codes.Content)
 			earlier.SetToken(token)
+			// The receive path drops it before the lookup that consumes the
+			// handler of Do.
+			require.True(t, cc.dropsResponseToEarlierRequest(earlier))
 			require.True(t, dispatch(earlier))
 
 			response := context.Background()
@@ -126,12 +137,16 @@ func TestDoIgnoresVerifiedResponseToEarlierRequest(t *testing.T) {
 			resp := cc.AcquireMessage(response)
 			resp.SetCode(codes.Changed)
 			resp.SetToken(token)
+			require.False(t, cc.dropsResponseToEarlierRequest(resp))
 			require.True(t, dispatch(resp), "the handler of Do is still registered for its own response")
 			releaseWrite()
 
 			got := <-done
 			require.NoError(t, got.err)
 			require.Equal(t, codes.Changed, got.code, "Do did not return its own response")
+			// The handler dropped the earlier response without releasing it,
+			// as the receive path passes no writer here.
+			cc.ReleaseMessage(earlier)
 		})
 	}
 }
