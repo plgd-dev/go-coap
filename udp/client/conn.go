@@ -1798,9 +1798,37 @@ func (cc *Conn) writeMessage(req *pool.Message) error {
 	firstWriteEnded()
 	sent = true
 	if err := cc.waitForAcknowledge(req, respChan); err != nil {
-		return fmt.Errorf(errFmtWriteRequest, err)
+		return fmt.Errorf(errFmtWriteRequest, mayHaveBeenSent(err))
 	}
 	return nil
+}
+
+// mayHaveBeenSentError is the error of a request whose first datagram was
+// sent. A client.RequestNotSentError in its chain, e.g. from a
+// retransmission, is skipped, so that the error does not say that nothing
+// reached the peer; its cause stays in the chain.
+type mayHaveBeenSentError struct {
+	err error
+}
+
+func mayHaveBeenSent(err error) error {
+	var notSent *client.RequestNotSentError
+	if !errors.As(err, &notSent) {
+		return err
+	}
+	return &mayHaveBeenSentError{err: err}
+}
+
+func (e *mayHaveBeenSentError) Error() string {
+	return e.err.Error()
+}
+
+func (e *mayHaveBeenSentError) Unwrap() error {
+	var notSent *client.RequestNotSentError
+	if errors.As(e.err, &notSent) {
+		return mayHaveBeenSent(notSent.Err)
+	}
+	return e.err
 }
 
 // WriteMessage sends an coap message. A tokenless request cannot register an
