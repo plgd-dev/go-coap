@@ -142,10 +142,15 @@ type ContextConfig struct {
 	// message_3 is pending, a Q-Block1 request is rejected with
 	// ErrEDHOCMessage3QBlock1, and a request whose combined payload would
 	// exceed MaxUnfragmentedSize with ErrEDHOCCombinedPayloadTooLarge (RFC
-	// 9668, Section 3.2.2, Step 3.1); neither takes message_3. For a session
-	// context, an unprotected 4.xx or 5.xx to the request that carried it
-	// removes the context, unless a message the peer protected with the
-	// context has verified (see Exchange.UnprotectedResponse).
+	// 9668, Section 3.2.2, Step 3.1); neither takes message_3. Until the
+	// request that carried message_3 is answered, not sent, or abandoned,
+	// other requests protected with the context get
+	// EDHOCMessage3InFlightError, as they could reach the server before the
+	// server has the context (Processor.ProtectRequestWithContextWhenReady
+	// waits instead). For a session context, an EDHOC error message or an
+	// unprotected 4.xx or 5.xx other than 4.00, 4.01 and 4.02 to the request
+	// that carried it removes the context, unless a message the peer protected with the context has verified (see
+	// Exchange.UnprotectedResponse).
 	EDHOCMessage3 []byte
 }
 
@@ -208,6 +213,13 @@ type Context struct {
 	replayRecoveryNow        func() time.Time
 	// edhocMessage3 is ContextConfig.EDHOCMessage3 until a request takes it.
 	edhocMessage3 atomic.Pointer[[]byte]
+	// edhocMessage3Mu guards taking message_3 and edhocMessage3Done.
+	edhocMessage3Mu sync.Mutex
+	// edhocMessage3Done is closed, and edhocMessage3Busy cleared, once the
+	// request that took message_3 is answered, not sent, or abandoned; until
+	// then other requests are held back (EDHOCMessage3InFlightError).
+	edhocMessage3Done chan struct{}
+	edhocMessage3Busy atomic.Pointer[<-chan struct{}]
 	// sessionProcessor is the processor that AddSessionContext added the
 	// context to, which Exchange.UnprotectedResponse removes it from.
 	sessionProcessor *Processor
@@ -228,6 +240,9 @@ const (
 // confirmPeer records that a message the peer protected with c verified.
 func (c *Context) confirmPeer() {
 	c.peerState.CompareAndSwap(peerUnconfirmed, peerConfirmed)
+	// The server has the context, so a request held back for message_3 can
+	// go.
+	c.endEDHOCMessage3Wait()
 }
 
 // ValidateQBlock2ObserveWindow verifies that this context can track every

@@ -59,10 +59,17 @@ func config(self, other peer, suites ...edhoc.Suite) *edhoc.Config {
 	}
 }
 
-func newProcessor(t *testing.T, hook oscore.IncomingRequestHook) *oscore.Processor {
+func newProcessor(t *testing.T) *oscore.Processor {
+	t.Helper()
+	return newProcessorAllowing(t, nil, oscore.IsWellKnownEDHOC)
+}
+
+// newProcessorAllowing is newProcessor with hook as the IncomingRequestHook
+// and plaintextAllowlist as the PlaintextAllowlist.
+func newProcessorAllowing(t *testing.T, hook oscore.IncomingRequestHook, plaintextAllowlist func(message.Message) bool) *oscore.Processor {
 	t.Helper()
 	processor, err := oscore.NewProcessor(oscore.ProcessorConfig{
-		PlaintextAllowlist:     oscore.IsWellKnownEDHOC,
+		PlaintextAllowlist:     plaintextAllowlist,
 		IncomingRequestHook:    hook,
 		SessionContextLimit:    8,
 		SessionContextLifetime: time.Hour,
@@ -103,6 +110,13 @@ type server struct {
 // OSCORE-protected and its Recipient ID.
 func newServer(t *testing.T, cfg edhoccoap.ResponderConfig) (*server, *mux.Router) {
 	t.Helper()
+	return newServerAllowing(t, cfg, oscore.IsWellKnownEDHOC)
+}
+
+// newServerAllowing is newServer whose processor has plaintextAllowlist as
+// the PlaintextAllowlist.
+func newServerAllowing(t *testing.T, cfg edhoccoap.ResponderConfig, plaintextAllowlist func(message.Message) bool) (*server, *mux.Router) {
+	t.Helper()
 	s := &server{sessions: &established{}, errs: make(chan error, 16)}
 	cfg.Established = s.sessions.record
 	cfg.Errors = func(err error) {
@@ -124,7 +138,7 @@ func newServer(t *testing.T, cfg edhoccoap.ResponderConfig) (*server, *mux.Route
 	var err error
 	s.responder, err = edhoccoap.NewResponder(cfg)
 	require.NoError(t, err)
-	s.processor = newProcessor(t, s.responder.IncomingRequestHook)
+	s.processor = newProcessorAllowing(t, s.responder.IncomingRequestHook, plaintextAllowlist)
 	router := mux.NewRouter()
 	require.NoError(t, router.Handle(edhoccoap.Path, s.responder.Handler(s.processor)))
 	router.HandleFunc("/resource", func(w mux.ResponseWriter, r *mux.Message) {
@@ -149,9 +163,30 @@ type transport struct {
 	start func(t *testing.T, router *mux.Router, processor *oscore.Processor) func(*oscore.Processor) testClient
 }
 
+const (
+	udpName = "udp"
+	tcpName = "tcp"
+)
+
 var transports = []transport{
-	{name: "udp", start: startUDP},
-	{name: "tcp", start: startTCP},
+	{name: udpName, start: startUDP},
+	{name: tcpName, start: startTCP},
+}
+
+// parallelTransports are transports whose clients send several requests at
+// once: by default a client has one request in flight.
+var parallelTransports = []transport{
+	{name: udpName, start: func(t *testing.T, router *mux.Router, processor *oscore.Processor) func(*oscore.Processor) testClient {
+		t.Helper()
+		return startUDPWith(t, router, processor, false,
+			options.WithLimitClientParallelRequest(4), options.WithLimitClientEndpointParallelRequest(4),
+			options.WithTransmission(4, 2*time.Second, 4))
+	}},
+	{name: tcpName, start: func(t *testing.T, router *mux.Router, processor *oscore.Processor) func(*oscore.Processor) testClient {
+		t.Helper()
+		return startTCPWith(t, router, processor,
+			options.WithLimitClientParallelRequest(4), options.WithLimitClientEndpointParallelRequest(4))
+	}},
 }
 
 func startUDP(t *testing.T, router *mux.Router, processor *oscore.Processor) func(*oscore.Processor) testClient {
@@ -165,12 +200,12 @@ func startUDPOuterBlockwise(t *testing.T, router *mux.Router, processor *oscore.
 	return startUDPWith(t, router, processor, true)
 }
 
-func startUDPWith(t *testing.T, router *mux.Router, processor *oscore.Processor, outerBlockwise bool) func(*oscore.Processor) testClient {
+func startUDPWith(t *testing.T, router *mux.Router, processor *oscore.Processor, outerBlockwise bool, clientOpts ...udp.Option) func(*oscore.Processor) testClient {
 	t.Helper()
 	listener, err := coapNet.NewListenUDP("udp", "127.0.0.1:0")
 	require.NoError(t, err)
 	serverOptions := []udpServer.Option{options.WithMux(router), options.WithOSCORE(processor)}
-	clientOptions := []udp.Option{}
+	clientOptions := append([]udp.Option{}, clientOpts...)
 	if outerBlockwise {
 		serverOptions = append(serverOptions, options.WithOSCOREOuterBlockwise())
 		clientOptions = append(clientOptions, options.WithOSCOREOuterBlockwise())
@@ -192,6 +227,11 @@ func startUDPWith(t *testing.T, router *mux.Router, processor *oscore.Processor,
 
 func startTCP(t *testing.T, router *mux.Router, processor *oscore.Processor) func(*oscore.Processor) testClient {
 	t.Helper()
+	return startTCPWith(t, router, processor)
+}
+
+func startTCPWith(t *testing.T, router *mux.Router, processor *oscore.Processor, clientOpts ...tcp.Option) func(*oscore.Processor) testClient {
+	t.Helper()
 	listener, err := coapNet.NewTCPListener("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	s := tcp.NewServer(options.WithMux(router), options.WithOSCORE(processor))
@@ -202,7 +242,7 @@ func startTCP(t *testing.T, router *mux.Router, processor *oscore.Processor) fun
 		require.NoError(t, <-done)
 	})
 	return func(clientProcessor *oscore.Processor) testClient {
-		cc, err := tcp.Dial(listener.Addr().String(), options.WithOSCORE(clientProcessor))
+		cc, err := tcp.Dial(listener.Addr().String(), append(append([]tcp.Option{}, clientOpts...), options.WithOSCORE(clientProcessor))...)
 		require.NoError(t, err)
 		t.Cleanup(func() { require.NoError(t, cc.Close()) })
 		return cc
@@ -250,7 +290,7 @@ func TestInitiate(t *testing.T) {
 					Message4: test.message4,
 				})
 				dial := tr.start(t, router, srv.processor)
-				clientProcessor := newProcessor(t, nil)
+				clientProcessor := newProcessor(t)
 				cc := dial(clientProcessor)
 				clientSessions := &established{}
 				clientContext, err := edhoccoap.Initiate(ctx, cc, edhoccoap.InitiatorConfig{
@@ -288,7 +328,7 @@ func TestInitiateRekey(t *testing.T) {
 			ctx := testContext(t)
 			initiatorPeer, responderPeer := newPeer(t, ecdh.P256(), 1), newPeer(t, ecdh.P256(), 2)
 			srv, router := newServer(t, edhoccoap.ResponderConfig{Config: config(responderPeer, initiatorPeer, edhoc.Suite2)})
-			clientProcessor := newProcessor(t, nil)
+			clientProcessor := newProcessor(t)
 			cc := tr.start(t, router, srv.processor)(clientProcessor)
 			cfg := edhoccoap.InitiatorConfig{
 				Debug:     edhoccoap.DebugLog(t, "initiator"),
@@ -317,7 +357,7 @@ func TestInitiateRetriesSuite(t *testing.T) {
 	ctx := testContext(t)
 	initiatorPeer, responderPeer := newPeer(t, ecdh.P256(), 1), newPeer(t, ecdh.P256(), 2)
 	srv, router := newServer(t, edhoccoap.ResponderConfig{Config: config(responderPeer, initiatorPeer, edhoc.Suite2)})
-	clientProcessor := newProcessor(t, nil)
+	clientProcessor := newProcessor(t)
 	cc := startUDP(t, router, srv.processor)(clientProcessor)
 	_, err := edhoccoap.Initiate(ctx, cc, edhoccoap.InitiatorConfig{
 		Debug:     edhoccoap.DebugLog(t, "initiator"),
@@ -357,7 +397,7 @@ func TestInitiateRejected(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			ctx := testContext(t)
 			srv, router := newServer(t, edhoccoap.ResponderConfig{Config: test.responder})
-			clientProcessor := newProcessor(t, nil)
+			clientProcessor := newProcessor(t)
 			cc := startUDP(t, router, srv.processor)(clientProcessor)
 			_, err := edhoccoap.Initiate(ctx, cc, edhoccoap.InitiatorConfig{Debug: edhoccoap.DebugLog(t, "initiator"), Config: test.initiator, Processor: clientProcessor})
 			require.Error(t, err)
@@ -398,7 +438,7 @@ var combinedTransports = []struct {
 	name  string
 	start func(t *testing.T, router *mux.Router, processor *oscore.Processor, errorResponses bool) (cc combinedClient, prepare func(*pool.Message))
 }{
-	{name: "udp", start: func(t *testing.T, router *mux.Router, processor *oscore.Processor, errorResponses bool) (combinedClient, func(*pool.Message)) {
+	{name: udpName, start: func(t *testing.T, router *mux.Router, processor *oscore.Processor, errorResponses bool) (combinedClient, func(*pool.Message)) {
 		listener, err := coapNet.NewListenUDP("udp", "127.0.0.1:0")
 		require.NoError(t, err)
 		opts := []udpServer.Option{options.WithMux(router), options.WithOSCORE(processor)}
@@ -420,7 +460,7 @@ var combinedTransports = []struct {
 			req.SetMessageID(cc.GetMessageID())
 		}
 	}},
-	{name: "tcp", start: func(t *testing.T, router *mux.Router, processor *oscore.Processor, errorResponses bool) (combinedClient, func(*pool.Message)) {
+	{name: tcpName, start: func(t *testing.T, router *mux.Router, processor *oscore.Processor, errorResponses bool) (combinedClient, func(*pool.Message)) {
 		listener, err := coapNet.NewTCPListener("tcp", "127.0.0.1:0")
 		require.NoError(t, err)
 		opts := []tcpServer.Option{options.WithMux(router), options.WithOSCORE(processor)}
@@ -590,7 +630,7 @@ func TestInitiateNotEDHOCResponse(t *testing.T) {
 			t.Errorf("set response: %v", err)
 		}
 	})))
-	serverProcessor, clientProcessor := newProcessor(t, nil), newProcessor(t, nil)
+	serverProcessor, clientProcessor := newProcessor(t), newProcessor(t)
 	cc := startUDP(t, router, serverProcessor)(clientProcessor)
 	initiatorPeer, responderPeer := newPeer(t, ecdh.P256(), 1), newPeer(t, ecdh.P256(), 2)
 	_, err := edhoccoap.Initiate(ctx, cc, edhoccoap.InitiatorConfig{

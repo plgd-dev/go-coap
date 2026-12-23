@@ -2,8 +2,10 @@ package oscore
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -81,12 +83,18 @@ func TestProtectRequestEDHOCMessage3(t *testing.T) {
 	if got, want := processor.MaxRequestOverhead(2, false), pendingOverhead-uint32(len(message3)+2); got != want {
 		t.Fatalf("MaxRequestOverhead after message_3 was taken = %d, want %d", got, want)
 	}
+	if _, _, err := client.ProtectRequest(request()); !errors.Is(err, ErrEDHOCMessage3InFlight) {
+		t.Fatalf("second request while message_3 is in flight: %v, want ErrEDHOCMessage3InFlight", err)
+	}
+	// A message of the server verified: it has the context.
+	client.confirmPeer()
 	protect("second request", request(), false)
 }
 
 // TestExchangeUnsentEDHOCMessage3: a request that took the pending message_3
 // but was not sent gives it back, so the next request carries it; a second
-// Unsent, or one after another request has taken it, changes nothing.
+// Unsent, or one after another request has taken it, changes nothing, and
+// another request is held back while message_3 is in flight.
 func TestExchangeUnsentEDHOCMessage3(t *testing.T) {
 	client, err := NewContext(ContextConfig{
 		UnsafeVolatileSenderSequence: true,
@@ -111,23 +119,36 @@ func TestExchangeUnsentEDHOCMessage3(t *testing.T) {
 		}
 		return exchange
 	}
+	held := func(name string) {
+		t.Helper()
+		if _, _, err := client.ProtectRequest(request); !errors.Is(err, ErrEDHOCMessage3InFlight) {
+			t.Fatalf("%s: %v, want ErrEDHOCMessage3InFlight", name, err)
+		}
+	}
 	unsent := protect("first", true)
 	unsent.Unsent()
 	sent := protect("after Unsent", true)
 	unsent.Unsent()
-	protect("after a second Unsent", false)
+	held("after a second Unsent")
 	sent.Unsent()
 	taken := protect("given back again", true)
 	sent.Unsent()
-	protect("Unsent after another request took it", false)
+	held("Unsent after another request took it")
 	taken.Unsent()
 	protect("given back by the last taker", true)
 	Exchange{}.Unsent()
 }
 
-// TestExchangeUnprotectedResponseEDHOCMessage3: an unprotected 4.xx or 5.xx
-// to the request that carried message_3 removes its session context, but
-// neither another code nor an error after a verified protected response does.
+// edhocErrorOptions are the options of a response that carries an EDHOC
+// error message (RFC 9668, Section 3.3.1).
+var edhocErrorOptions = message.Options{{ID: message.ContentFormat, Value: []byte{byte(message.AppEDHOCCBORSeq)}}}
+
+// TestExchangeUnprotectedResponseEDHOCMessage3: an unprotected 5.xx, or a
+// 4.xx with an EDHOC error message, to the request that carried message_3
+// removes its session context, but neither another code, a 4.xx without an
+// EDHOC error message, which a server sends when only OSCORE processing
+// failed and it holds the context, nor an error after a verified protected
+// response does.
 func TestExchangeUnprotectedResponseEDHOCMessage3(t *testing.T) {
 	_, server := pairedContexts(t, 0, 0)
 	newSession := func(t *testing.T) (*Processor, *Context) {
@@ -155,14 +176,42 @@ func TestExchangeUnprotectedResponseEDHOCMessage3(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if exchange.UnprotectedResponse(codes.Changed) || !processor.HasRecipientID([]byte{1}) {
+		if exchange.UnprotectedResponse(codes.Changed, nil) || !processor.HasRecipientID([]byte{1}) {
 			t.Fatal("an unprotected 2.04 removed the context")
 		}
-		if !exchange.UnprotectedResponse(codes.InternalServerError) || processor.HasRecipientID([]byte{1}) {
+		if !exchange.UnprotectedResponse(codes.InternalServerError, nil) || processor.HasRecipientID([]byte{1}) {
 			t.Fatal("an unprotected 5.00 did not remove the context")
 		}
-		if exchange.UnprotectedResponse(codes.InternalServerError) {
+		if exchange.UnprotectedResponse(codes.InternalServerError, nil) {
 			t.Fatal("a second unprotected 5.00 reported that it ended the context")
+		}
+	})
+	t.Run("4.xx removes only with an EDHOC error message", func(t *testing.T) {
+		processor, client := newSession(t)
+		_, exchange, err := client.ProtectRequest(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cbor := message.Options{{ID: message.ContentFormat, Value: []byte{byte(message.AppCBOR)}}}
+		for _, code := range []codes.Code{codes.BadRequest, codes.Unauthorized, codes.BadOption} {
+			if exchange.UnprotectedResponse(code, nil) || exchange.UnprotectedResponse(code, cbor) || !processor.HasRecipientID([]byte{1}) {
+				t.Fatalf("an unprotected %v without an EDHOC error message removed the context", code)
+			}
+		}
+		if !exchange.UnprotectedResponse(codes.BadRequest, edhocErrorOptions) || processor.HasRecipientID([]byte{1}) {
+			t.Fatal("an unprotected 4.00 with an EDHOC error message did not remove the context")
+		}
+	})
+	// A 4.13 refuses an Outer Block-wise upload before the server has
+	// reassembled message_3, so the server never made the context.
+	t.Run("other 4.xx removes", func(t *testing.T) {
+		processor, client := newSession(t)
+		_, exchange, err := client.ProtectRequest(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !exchange.UnprotectedResponse(codes.RequestEntityTooLarge, nil) || processor.HasRecipientID([]byte{1}) {
+			t.Fatal("an unprotected 4.13 did not remove the context")
 		}
 	})
 	t.Run("after a verified response", func(t *testing.T) {
@@ -184,41 +233,83 @@ func TestExchangeUnprotectedResponseEDHOCMessage3(t *testing.T) {
 		if _, err = client.UnprotectResponse(response, exchange); err != nil {
 			t.Fatal(err)
 		}
-		if exchange.UnprotectedResponse(codes.BadRequest) || !processor.HasRecipientID([]byte{1}) {
+		if exchange.UnprotectedResponse(codes.BadRequest, edhocErrorOptions) || !processor.HasRecipientID([]byte{1}) {
 			t.Fatal("an unprotected 4.00 after a verified response removed the context")
 		}
 	})
-	// The request that carried message_3 is still open when another request
-	// with the context gets a verified response: the server has the context,
-	// so an unprotected error, which may be spoofed or come from a proxy,
-	// does not remove it.
-	t.Run("after a verified response to another request", func(t *testing.T) {
+	// While the request that carried message_3 is open, another request is
+	// held back: sent before it, it could reach the server before the server
+	// has the context. An unprotected 4.01, which a server sends when only
+	// OSCORE processing failed, answers the request: the other request can
+	// go, and the context stays.
+	t.Run("another request is held back until an answer", func(t *testing.T) {
 		processor, client := newSession(t)
 		_, carrying, err := client.ProtectRequest(request)
 		if err != nil {
 			t.Fatal(err)
 		}
 		other := message.Message{Code: codes.GET, Token: message.Token{2}}
-		protected, exchange, err := client.ProtectRequest(other)
+		_, _, err = client.ProtectRequest(other)
+		var inFlight *EDHOCMessage3InFlightError
+		if !errors.As(err, &inFlight) {
+			t.Fatalf("the other request: %v, want EDHOCMessage3InFlightError", err)
+		}
+		select {
+		case <-inFlight.Done():
+			t.Fatal("Done is closed before the request is answered")
+		default:
+		}
+		if carrying.UnprotectedResponse(codes.Unauthorized, nil) || !processor.HasRecipientID([]byte{1}) {
+			t.Fatal("an unprotected 4.01 removed the context")
+		}
+		select {
+		case <-inFlight.Done():
+		default:
+			t.Fatal("Done is not closed after the request was answered")
+		}
+		protected, _, err := client.ProtectRequest(other)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if protected.Options.HasOption(message.EDHOC) {
-			t.Fatal("the second request carries message_3")
+			t.Fatal("the other request carries message_3")
 		}
-		_, serverExchange, err := server.UnprotectRequest(protected)
+	})
+	t.Run("another request is held back until the request is abandoned", func(t *testing.T) {
+		_, client := newSession(t)
+		_, carrying, err := client.ProtectRequest(request)
 		if err != nil {
 			t.Fatal(err)
 		}
-		response, err := server.ProtectResponse(message.Message{Code: codes.Content, Token: other.Token}, serverExchange)
+		other := message.Message{Code: codes.GET, Token: message.Token{2}}
+		ctx, cancel := context.WithCancel(context.Background())
+		carrying.AbandonWhenDone(ctx)
+		if _, _, err = client.ProtectRequest(other); !errors.Is(err, ErrEDHOCMessage3InFlight) {
+			t.Fatalf("the other request: %v, want ErrEDHOCMessage3InFlight", err)
+		}
+		processor := client.sessionProcessor
+		done := make(chan error, 1)
+		go func() {
+			waitCtx, waitCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer waitCancel()
+			_, _, _, waitErr := processor.ProtectRequestWithContextWhenReady(waitCtx, other, EDHOCMessage3Wait{})
+			done <- waitErr
+		}()
+		select {
+		case err = <-done:
+			t.Fatalf("the other request was not held back: %v", err)
+		case <-time.After(50 * time.Millisecond):
+		}
+		cancel()
+		if err = <-done; err != nil {
+			t.Fatal(err)
+		}
+		protected, _, err := client.ProtectRequest(message.Message{Code: codes.GET, Token: message.Token{3}})
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err = client.UnprotectResponse(response, exchange); err != nil {
-			t.Fatal(err)
-		}
-		if carrying.UnprotectedResponse(codes.GatewayTimeout) || !processor.HasRecipientID([]byte{1}) {
-			t.Fatal("an unprotected 5.04 removed a context the server has confirmed")
+		if protected.Options.HasOption(message.EDHOC) {
+			t.Fatal("the other request carries message_3")
 		}
 	})
 	// A request of the peer that verifies with the context also shows that
@@ -236,16 +327,16 @@ func TestExchangeUnprotectedResponseEDHOCMessage3(t *testing.T) {
 		if _, _, err = client.UnprotectRequest(protected); err != nil {
 			t.Fatal(err)
 		}
-		if carrying.UnprotectedResponse(codes.BadRequest) || !processor.HasRecipientID([]byte{1}) {
+		if carrying.UnprotectedResponse(codes.BadRequest, edhocErrorOptions) || !processor.HasRecipientID([]byte{1}) {
 			t.Fatal("an unprotected 4.00 removed a context the peer used")
 		}
 	})
 }
 
-// TestExchangeUnprotectedResponseRacesVerifiedResponse: an unprotected error
-// to the request that carried message_3 and a verified response to another
-// request race; the context is removed only if the error came first, and a
-// response that verifies after that does not count.
+// TestExchangeUnprotectedResponseRacesVerifiedResponse: an EDHOC error
+// message to the request that carried message_3 and a verified request of
+// the peer race; the context is removed only if the error came first, and a
+// request that verifies after that does not count.
 func TestExchangeUnprotectedResponseRacesVerifiedResponse(t *testing.T) {
 	for range 50 {
 		_, server := pairedContexts(t, 0, 0)
@@ -266,16 +357,7 @@ func TestExchangeUnprotectedResponseRacesVerifiedResponse(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		other := message.Message{Code: codes.GET, Token: message.Token{2}}
-		protected, exchange, err := client.ProtectRequest(other)
-		if err != nil {
-			t.Fatal(err)
-		}
-		_, serverExchange, err := server.UnprotectRequest(protected)
-		if err != nil {
-			t.Fatal(err)
-		}
-		response, err := server.ProtectResponse(message.Message{Code: codes.Content, Token: other.Token}, serverExchange)
+		peerRequest, _, err := server.ProtectRequest(message.Message{Code: codes.GET, Token: message.Token{2}})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -284,11 +366,11 @@ func TestExchangeUnprotectedResponseRacesVerifiedResponse(t *testing.T) {
 		wg.Add(2)
 		go func() {
 			defer wg.Done()
-			ended = carrying.UnprotectedResponse(codes.BadRequest)
+			ended = carrying.UnprotectedResponse(codes.BadRequest, edhocErrorOptions)
 		}()
 		go func() {
 			defer wg.Done()
-			_, _ = client.UnprotectResponse(response, exchange)
+			_, _, _ = client.UnprotectRequest(peerRequest)
 		}()
 		wg.Wait()
 		if ended == processor.HasRecipientID([]byte{1}) {
@@ -296,6 +378,9 @@ func TestExchangeUnprotectedResponseRacesVerifiedResponse(t *testing.T) {
 		}
 		if ended && client.peerState.Load() != peerEnded || !ended && client.peerState.Load() != peerConfirmed {
 			t.Fatalf("ended %t, peer state %d", ended, client.peerState.Load())
+		}
+		if client.edhocMessage3Busy.Load() != nil {
+			t.Fatal("requests are still held back after the request was answered")
 		}
 	}
 }
@@ -336,6 +421,7 @@ func TestProtectRequestEDHOCCombinedPayloadTooLarge(t *testing.T) {
 	if !protected.Options.HasOption(message.EDHOC) || !bytes.HasPrefix(protected.Payload, message3) {
 		t.Fatal("the next request does not carry message_3")
 	}
+	client.confirmPeer()
 	if _, _, err = client.ProtectRequest(large); err != nil {
 		t.Fatalf("a large request without message_3: %v", err)
 	}
@@ -368,5 +454,113 @@ func TestProcessorHasPendingEDHOCMessage3(t *testing.T) {
 	}
 	if processor.HasPendingEDHOCMessage3() {
 		t.Fatal("message_3 is reported after a request took it")
+	}
+}
+
+// TestEDHOCMessage3TakeAndGiveBackRace: while no message of the peer has
+// verified, a request either carries message_3 or is held back, also when it
+// races with the request that took message_3 giving it back (Unsent); none is
+// sent without message_3 before the server can have the context.
+func TestEDHOCMessage3TakeAndGiveBackRace(t *testing.T) {
+	request := message.Message{Code: codes.GET, Token: message.Token{1}}
+	for range 2000 {
+		client, err := NewContext(ContextConfig{
+			UnsafeVolatileSenderSequence: true,
+			AcceptReplayStateLoss:        true,
+			MasterSecret:                 mustHex(t, "0102030405060708090a0b0c0d0e0f10"),
+			SenderID:                     []byte{0},
+			RecipientID:                  []byte{1},
+			EDHOCMessage3:                []byte{0x41, 3},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		results := make(chan error, 3)
+		var carried atomic.Int32
+		var wg sync.WaitGroup
+		var taken Exchange
+		takenSet := make(chan struct{})
+		protect := func() {
+			defer wg.Done()
+			protected, exchange, err := client.ProtectRequest(request)
+			if err == nil && protected.Options.HasOption(message.EDHOC) {
+				if carried.Add(1) == 1 {
+					taken = exchange
+					close(takenSet)
+				}
+				return
+			}
+			if err == nil {
+				err = errors.New("a request was sent without message_3 and not held back")
+			}
+			if !errors.Is(err, ErrEDHOCMessage3InFlight) {
+				results <- err
+			}
+		}
+		wg.Add(3)
+		go protect()
+		go protect()
+		go func() {
+			defer wg.Done()
+			<-takenSet
+			taken.Unsent()
+			wg.Add(1)
+			protect()
+		}()
+		wg.Wait()
+		close(results)
+		for err := range results {
+			t.Fatal(err)
+		}
+	}
+}
+
+// TestEDHOCMessage3WaitHooks: ProtectRequestWithContextWhenReady calls
+// BeforeWait before it waits and the function it returns after, and ends the
+// wait when Done is closed.
+func TestEDHOCMessage3WaitHooks(t *testing.T) {
+	processor, err := NewProcessor(ProcessorConfig{SessionContextLimit: 4, SessionContextLifetime: time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, err := processor.AddSessionContext(ContextConfig{
+		MasterSecret:  mustHex(t, "0102030405060708090a0b0c0d0e0f10"),
+		SenderID:      []byte{0},
+		RecipientID:   []byte{1},
+		EDHOCMessage3: []byte{0x41, 3},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err = client.ProtectRequest(message.Message{Code: codes.GET, Token: message.Token{1}}); err != nil {
+		t.Fatal(err)
+	}
+	var before, after atomic.Int32
+	done := make(chan struct{})
+	result := make(chan error, 1)
+	go func() {
+		_, _, _, waitErr := processor.ProtectRequestWithContextWhenReady(context.Background(), message.Message{Code: codes.GET, Token: message.Token{2}}, EDHOCMessage3Wait{
+			Done: done,
+			BeforeWait: func() func() {
+				before.Add(1)
+				return func() { after.Add(1) }
+			},
+		})
+		result <- waitErr
+	}()
+	select {
+	case err = <-result:
+		t.Fatalf("the request was not held back: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	if before.Load() != 1 || after.Load() != 0 {
+		t.Fatalf("BeforeWait called %d times, afterWait %d times, while waiting", before.Load(), after.Load())
+	}
+	close(done)
+	if err = <-result; !errors.Is(err, ErrEDHOCMessage3InFlight) {
+		t.Fatalf("the wait ended by Done: %v, want ErrEDHOCMessage3InFlight", err)
+	}
+	if after.Load() != 1 {
+		t.Fatalf("afterWait called %d times after the wait", after.Load())
 	}
 }

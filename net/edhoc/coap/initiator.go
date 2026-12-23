@@ -139,10 +139,10 @@ func (d debugFunc) printf(format string, args ...any) {
 // With InitiatorConfig.Combined, Initiate sends no message_3: the first
 // request protected with the returned context carries it, and should be sent
 // within the Responder's HandshakeTimeout. Only that request carries it:
-// other requests sent with the context before its response arrives may reach
-// the Responder first, or instead of it, and are then answered without OSCORE
-// as the Responder has no context yet (RFC 9668, Section 3.2.1). A caller that
-// needs them processed sends them after the first request has its response.
+// other requests with the context wait, on their own context, until it is
+// answered, as sent before it they could reach the Responder first and be
+// answered without OSCORE (RFC 9668, Section 3.2.1). They also go once the
+// context of the first request ends.
 // A request whose write certainly did not send it gives message_3 back, and
 // the next request carries it. The first request cannot use Q-Block1 (in
 // Q-Block Auto mode a request with a body uses Block1 instead), and message_3
@@ -150,13 +150,21 @@ func (d debugFunc) printf(format string, args ...any) {
 // not count; a request whose combined payload would exceed
 // oscore.MaxUnfragmentedSize fails with oscore.ErrEDHOCCombinedPayloadTooLarge
 // and leaves message_3 pending (RFC 9668, Section 3.2.2, Step 3.1).
-// If the Responder answers it without OSCORE with a 4.xx or 5.xx, such as an
-// EDHOC error message or a 5.00, the response is delivered, the processor
-// removes the context, and the caller runs Initiate again. The context is not
-// removed once a message from the Responder protected with it has been
-// verified, which shows that the Responder has the session. As such a
-// response is not authenticated (RFC 8613, Appendix D.5.3), an on-path
-// attacker can make the Initiator drop a context before that. If the first
+// If the Responder answers it with an EDHOC error message (a 4.xx or 5.xx
+// with Content-Format application/edhoc+cbor-seq, RFC 9668, Section 3.3.1) or
+// any other unprotected 4.xx or 5.xx, the response is delivered, the
+// processor removes the context, and the caller runs Initiate again. An
+// unprotected 4.00, 4.01 or 4.02 without an EDHOC error message, which the
+// Responder sends when the EDHOC part succeeded and only OSCORE processing of
+// the request failed (RFC 8613, Section 8.2), is delivered and leaves the
+// context, which the Responder most likely holds. If later requests with the
+// context also get an unprotected 4.01, the Responder does not have it: the
+// caller removes the context with RemoveContextInstance and runs Initiate
+// again. The context is not removed once a message from the
+// Responder protected with it has been verified, which shows that the
+// Responder has the session. As EDHOC error messages are not authenticated
+// (RFC 9528, Section 6), an on-path attacker can make the Initiator drop a
+// context before that. If the first
 // request gets no response at all, whether the Responder has the session is
 // unknown: the caller removes the context with RemoveContextInstance and runs
 // Initiate again.
