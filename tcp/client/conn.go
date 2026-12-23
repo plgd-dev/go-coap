@@ -479,7 +479,13 @@ func (cc *Conn) writeProtectedRequest(req *pool.Message) error {
 	defer cc.ReleaseMessage(wireMessage)
 	if err := cc.session.WriteMessage(wireMessage); err != nil {
 		cc.rollbackTCPOSCOREWrite(key, exchange, previous, hadPrevious, isObserveRequest && observeValue == 1)
-		exchange.Unsent()
+		var notSent *client.RequestNotSentError
+		if errors.As(err, &notSent) {
+			// Only a request that was certainly not sent gives its EDHOC
+			// message_3 back: a TLS write can fail after the frame was
+			// delivered, and the Responder then has the session.
+			exchange.Unsent()
+		}
 		return err
 	}
 	requirementExpiry := expires
@@ -568,10 +574,13 @@ func (cc *Conn) unprotectResponse(response *pool.Message) error {
 		return nil
 	}
 	if !response.HasOption(message.OSCORE) {
-		// An error response, also a 5.00 that is not accepted below, ends
-		// a session context whose EDHOC message_3 the request carried.
-		exchange.exchange.UnprotectedResponse(response.Code())
-		if oscore.IsUnprotectedProcessingErrorCode(response.Code()) {
+		// An error response ends a session context whose EDHOC message_3
+		// the request carried, also that of an Observe cancellation. A
+		// response that ended it, such as a 5.00 with an EDHOC error
+		// message, answers the request: no protected one can follow.
+		ended := exchange.exchange.UnprotectedResponse(response.Code())
+		ended = exchange.cancelExchange.UnprotectedResponse(response.Code()) || ended
+		if ended || oscore.IsUnprotectedProcessingErrorCode(response.Code()) {
 			cc.removeTCPOSCOREExchangeForProcessingError(key, exchange.exchange)
 			response.SetContext(oscore.ContextWithUnprotectedProcessingError(response.Context()))
 			return nil

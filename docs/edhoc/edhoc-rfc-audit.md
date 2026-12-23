@@ -56,7 +56,7 @@ The Status column says where a finding is fixed. A pull request that fixes one c
 | CoAP transport, forward message flow (Initiator is the client) | 9528 App. A.2.1 | yes, UDP, DTLS, TCP, TLS | #910 |
 | CoAP transport, reverse message flow | 9528 App. A.2.2 | no | — |
 | Combined EDHOC + OSCORE request: server | 9668 §3.3 | yes | #824, #908, #910, #911 |
-| Combined EDHOC + OSCORE request: client | 9668 §3.2 | yes, without the §3.2.2 Step 3.1 fallback (the client does not know MAX_UNFRAGMENTED_SIZE) | — |
+| Combined EDHOC + OSCORE request: client | 9668 §3.2 | yes; §3.2.2 Step 3.1 abort implemented (`ErrEDHOCCombinedPayloadTooLarge`, `MaxUnfragmentedSize`), the sequential fallback (MAY) is not | — |
 | EDHOC option without OSCORE answered with 4.00 | 9668 §3.3.1 | yes | #824 |
 | 4.01 with Echo before message_1 is processed | 9528 §9.7 (MAY) | no (D-6) | — |
 | Web linking of the EDHOC resource | 9668 §6 | no | — |

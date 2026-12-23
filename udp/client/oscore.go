@@ -746,20 +746,36 @@ func (cc *Conn) acceptUnprotectedResponse(resp *pool.Message, exchange udpOSCORE
 		}
 		return nil
 	}
-	// An error response, also a 5.00 that is not accepted below, ends a
-	// session context whose EDHOC message_3 the request carried.
-	exchange.exchange.UnprotectedResponse(resp.Code())
+	if oscore.IsUnprotectedProcessingError(resp.Context()) {
+		// Accepted already: with Outer Block-wise the response passes here
+		// again once reassembled, and the context it ended is gone by then.
+		return nil
+	}
+	// An error response ends a session context whose EDHOC message_3 the
+	// request carried, also that of an Observe cancellation.
+	ended := endsEDHOCSession(exchange.exchange, exchange.cancelExchange, resp.Code())
 	if exchange.proxied && oscore.IsUnprotectedProxyErrorCode(resp.Code()) {
 		cc.markOSCOREExchangeAnswered(oscore.ExchangeTrackerKey(resp.Token()), exchange.exchange)
 		resp.SetContext(oscore.ContextWithUnprotectedProxyError(resp.Context()))
 		return nil
 	}
-	if oscore.IsUnprotectedProcessingErrorCode(resp.Code()) {
+	if ended || oscore.IsUnprotectedProcessingErrorCode(resp.Code()) {
+		// A response that ended the context, such as a 5.00 with an EDHOC
+		// error message, answers the request: no protected one can follow.
 		cc.markOSCOREExchangeAnswered(oscore.ExchangeTrackerKey(resp.Token()), exchange.exchange)
 		resp.SetContext(oscore.ContextWithUnprotectedProcessingError(resp.Context()))
 		return nil
 	}
 	return oscore.ErrOSCORERequired
+}
+
+// endsEDHOCSession passes code, an unprotected response, to the exchange of
+// the request and to that of its Observe cancellation, either of which may
+// have carried the EDHOC message_3 of its context, and reports whether that
+// ended the context.
+func endsEDHOCSession(exchange, cancelExchange oscore.Exchange, code codes.Code) bool {
+	ended := exchange.UnprotectedResponse(code)
+	return cancelExchange.UnprotectedResponse(code) || ended
 }
 
 // markOSCOREExchangeAnswered records that the exchange with key, when it is

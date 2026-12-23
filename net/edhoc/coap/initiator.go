@@ -138,15 +138,28 @@ func (d debugFunc) printf(format string, args ...any) {
 //
 // With InitiatorConfig.Combined, Initiate sends no message_3: the first
 // request protected with the returned context carries it, and should be sent
-// within the Responder's HandshakeTimeout. Requests sent with the context
-// before that one has its response may reach the Responder before its
-// context exists (RFC 9668, Section 3.2.1). The first request cannot use
-// Q-Block1, and message_3 makes it larger than the transport sized it for,
-// which Block1 sizing does not count. If the Responder answers it without
-// OSCORE, such as with an EDHOC error message or a 5.00, the processor
-// removes the context, and the caller runs Initiate again. If it gets no response at
-// all, whether the Responder has the session is unknown: the caller removes
-// the context with RemoveContextInstance and runs Initiate again.
+// within the Responder's HandshakeTimeout. Only that request carries it:
+// other requests sent with the context before its response arrives may reach
+// the Responder first, or instead of it, and are then answered without OSCORE
+// as the Responder has no context yet (RFC 9668, Section 3.2.1). A caller that
+// needs them processed sends them after the first request has its response.
+// A request whose write certainly did not send it gives message_3 back, and
+// the next request carries it. The first request cannot use Q-Block1 (in
+// Q-Block Auto mode a request with a body uses Block1 instead), and message_3
+// makes it larger than the transport sized it for, which Block1 sizing does
+// not count; a request whose combined payload would exceed
+// oscore.MaxUnfragmentedSize fails with oscore.ErrEDHOCCombinedPayloadTooLarge
+// and leaves message_3 pending (RFC 9668, Section 3.2.2, Step 3.1).
+// If the Responder answers it without OSCORE with a 4.xx or 5.xx, such as an
+// EDHOC error message or a 5.00, the response is delivered, the processor
+// removes the context, and the caller runs Initiate again. The context is not
+// removed once a message from the Responder protected with it has been
+// verified, which shows that the Responder has the session. As such a
+// response is not authenticated (RFC 8613, Appendix D.5.3), an on-path
+// attacker can make the Initiator drop a context before that. If the first
+// request gets no response at all, whether the Responder has the session is
+// unknown: the caller removes the context with RemoveContextInstance and runs
+// Initiate again.
 func Initiate(ctx context.Context, client Client, cfg InitiatorConfig) (*oscore.Context, error) {
 	if client == nil || cfg.Config == nil || cfg.Processor == nil {
 		return nil, errors.New("edhoc: client, InitiatorConfig.Config and Processor are required")
@@ -311,7 +324,8 @@ func addCombinedContext(
 	securityContext, err := addSessionContext(ctx, cfg.Processor, session, msg3, cfg.Established)
 	debug.printf("edhoc initiator: context for C_R=%x added with message_3 pending: %v", peerConnID, err)
 	if err != nil {
-		sendErrorMessage(ctx, client, peerConnID, err, nil)
+		// The error message also releases the Responder when ctx has ended.
+		sendErrorMessage(context.WithoutCancel(ctx), client, peerConnID, err, nil)
 	}
 	return securityContext, err
 }

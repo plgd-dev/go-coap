@@ -23,6 +23,12 @@ var (
 	// blocks before block 0, which carries message_3, has its response, so they
 	// can reach the server before its context exists.
 	ErrEDHOCMessage3QBlock1 = errors.New("OSCORE: a Q-Block1 request cannot carry the pending EDHOC message_3")
+	// ErrEDHOCCombinedPayloadTooLarge rejects the request that would carry
+	// the pending EDHOC message_3 when message_3 and its OSCORE payload
+	// together exceed MaxUnfragmentedSize: RFC 9668, Section 3.2.2, Step 3.1
+	// requires the client to stop processing the request and abandon its
+	// block-wise transfer. message_3 stays pending.
+	ErrEDHOCCombinedPayloadTooLarge = errors.New("OSCORE: EDHOC message_3 and the OSCORE payload exceed the maximum unfragmented size")
 )
 
 const outerResponseCode = codes.Changed
@@ -90,22 +96,30 @@ func (e Exchange) Unsent() {
 }
 
 // UnprotectedResponse records that the request of e was answered without
-// OSCORE with code. If code is a client or server error (4.xx or 5.xx), the
-// request carried the EDHOC message_3 of its session context and no
-// response protected with the context has verified, the server did not
-// complete the EDHOC session or could not use it, such as with an EDHOC
-// error message (RFC 9668, Section 3.3.1), so the context is removed from
-// the processor AddSessionContext added it to, as RemoveContextInstance does.
-func (e Exchange) UnprotectedResponse(code codes.Code) {
+// OSCORE with code, and reports whether that ended its context. If code is a
+// client or server error (4.xx or 5.xx), the request carried the EDHOC
+// message_3 of its session context and no message the peer protected with
+// the context has verified (a response to any request, or a request), the
+// server did not complete the EDHOC session or could not use it, such as with
+// an EDHOC error message (RFC 9668, Section 3.3.1), so the context is removed
+// from the processor AddSessionContext added it to, as RemoveContextInstance
+// does. Once a message of the peer has verified, an unprotected response
+// changes nothing: it may be spoofed (RFC 8613, Appendix D.5.3). Before that,
+// a spoofed error still removes the context; that costs a new handshake,
+// since the client cannot tell it from a real EDHOC failure.
+func (e Exchange) UnprotectedResponse(code codes.Code) bool {
 	if class := code >> 5; class != 4 && class != 5 || e.responseState == nil || e.responseState.context == nil {
-		return
+		return false
 	}
 	e.responseState.mu.Lock()
 	carried := e.responseState.edhocMessage3 != nil
 	e.responseState.mu.Unlock()
-	if context := e.responseState.context; carried && context.sessionProcessor != nil {
-		_ = context.sessionProcessor.RemoveContextInstance(context)
+	context := e.responseState.context
+	if !carried || context.sessionProcessor == nil ||
+		!context.peerState.CompareAndSwap(peerUnconfirmed, peerEnded) {
+		return false
 	}
+	return context.sessionProcessor.RemoveContextInstance(context) == nil
 }
 
 // RequestIdentifier returns a copy of the request identifier bound to the
@@ -380,6 +394,12 @@ func (c *Context) ProtectRequest(request message.Message) (message.Message, Exch
 	if err != nil {
 		return message.Message{}, Exchange{}, err
 	}
+	if message3 != nil && len(message3)+len(ciphertext) > MaxUnfragmentedSize {
+		// RFC 9668, Section 3.2.2, Step 3.1: the request is not sent, and
+		// message_3 stays pending for the next request.
+		c.edhocMessage3.CompareAndSwap(nil, &message3)
+		return message.Message{}, Exchange{}, ErrEDHOCCombinedPayloadTooLarge
+	}
 	if message3 != nil {
 		// RFC 9668, Section 3.2.1: COMB_PAYLOAD = EDHOC_MSG_3 | OSCORE_PAYLOAD.
 		outerOptions = mergeOptions(removeOption(outerOptions, message.EDHOC), message.Options{{ID: message.EDHOC}})
@@ -413,6 +433,28 @@ func (c *Context) takeEDHOCMessage3(options message.Options) ([]byte, error) {
 func laterBlock(options message.Options, id message.OptionID) bool {
 	value, err := options.GetUint32(id)
 	return err == nil && value>>4 != 0
+}
+
+// HasPendingEDHOCMessage3 reports whether an outgoing context of p still has
+// an EDHOC message_3 for its first request (ContextConfig.EDHOCMessage3). A
+// transport that may choose Q-Block1 by itself uses Block1 then, since a
+// Q-Block1 request cannot carry message_3. It looks at every outgoing context,
+// as the one that protects a request is chosen only when the request is
+// protected: with a processor shared by several peers, one unused combined
+// context makes such a transport use Block1 for all of them until its
+// message_3 is sent or the context expires. That is safe, as Block1 works with
+// every peer.
+func (p *Processor) HasPendingEDHOCMessage3() bool {
+	now := p.now()
+	p.mu.RLock()
+	contexts := p.liveLocked(p.outgoingContexts, now)
+	p.mu.RUnlock()
+	for _, context := range contexts {
+		if context.pendingEDHOCMessage3Size() > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // pendingEDHOCMessage3Size returns the size of the EDHOC message_3 that the
@@ -500,6 +542,8 @@ func (c *Context) UnprotectRequest(request message.Message) (message.Message, Ex
 	if err != nil {
 		return message.Message{}, Exchange{}, err
 	}
+	// A request of the peer that verifies shows that it holds the context.
+	c.confirmPeer()
 	if hasInnerObserve {
 		observeValue, _ := inner.Options.Observe()
 		exchange.responseState.observe = observeValue == 0
@@ -852,6 +896,7 @@ func (c *Context) UnprotectResponse(response message.Message, exchange Exchange)
 		return message.Message{}, err
 	}
 	state.recordResponse(exchange, option, responseSequence, plaintext)
+	c.confirmPeer()
 	return plaintext, nil
 }
 

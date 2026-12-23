@@ -3,6 +3,7 @@ package oscore
 import (
 	"bytes"
 	"errors"
+	"sync"
 	"testing"
 	"time"
 
@@ -154,13 +155,14 @@ func TestExchangeUnprotectedResponseEDHOCMessage3(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		exchange.UnprotectedResponse(codes.Changed)
-		if !processor.HasRecipientID([]byte{1}) {
+		if exchange.UnprotectedResponse(codes.Changed) || !processor.HasRecipientID([]byte{1}) {
 			t.Fatal("an unprotected 2.04 removed the context")
 		}
-		exchange.UnprotectedResponse(codes.InternalServerError)
-		if processor.HasRecipientID([]byte{1}) {
+		if !exchange.UnprotectedResponse(codes.InternalServerError) || processor.HasRecipientID([]byte{1}) {
 			t.Fatal("an unprotected 5.00 did not remove the context")
+		}
+		if exchange.UnprotectedResponse(codes.InternalServerError) {
+			t.Fatal("a second unprotected 5.00 reported that it ended the context")
 		}
 	})
 	t.Run("after a verified response", func(t *testing.T) {
@@ -182,9 +184,189 @@ func TestExchangeUnprotectedResponseEDHOCMessage3(t *testing.T) {
 		if _, err = client.UnprotectResponse(response, exchange); err != nil {
 			t.Fatal(err)
 		}
-		exchange.UnprotectedResponse(codes.BadRequest)
-		if !processor.HasRecipientID([]byte{1}) {
+		if exchange.UnprotectedResponse(codes.BadRequest) || !processor.HasRecipientID([]byte{1}) {
 			t.Fatal("an unprotected 4.00 after a verified response removed the context")
 		}
 	})
+	// The request that carried message_3 is still open when another request
+	// with the context gets a verified response: the server has the context,
+	// so an unprotected error, which may be spoofed or come from a proxy,
+	// does not remove it.
+	t.Run("after a verified response to another request", func(t *testing.T) {
+		processor, client := newSession(t)
+		_, carrying, err := client.ProtectRequest(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		other := message.Message{Code: codes.GET, Token: message.Token{2}}
+		protected, exchange, err := client.ProtectRequest(other)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if protected.Options.HasOption(message.EDHOC) {
+			t.Fatal("the second request carries message_3")
+		}
+		_, serverExchange, err := server.UnprotectRequest(protected)
+		if err != nil {
+			t.Fatal(err)
+		}
+		response, err := server.ProtectResponse(message.Message{Code: codes.Content, Token: other.Token}, serverExchange)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = client.UnprotectResponse(response, exchange); err != nil {
+			t.Fatal(err)
+		}
+		if carrying.UnprotectedResponse(codes.GatewayTimeout) || !processor.HasRecipientID([]byte{1}) {
+			t.Fatal("an unprotected 5.04 removed a context the server has confirmed")
+		}
+	})
+	// A request of the peer that verifies with the context also shows that
+	// the peer holds it.
+	t.Run("after a verified request of the peer", func(t *testing.T) {
+		processor, client := newSession(t)
+		_, carrying, err := client.ProtectRequest(request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		protected, _, err := server.ProtectRequest(message.Message{Code: codes.GET, Token: message.Token{3}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err = client.UnprotectRequest(protected); err != nil {
+			t.Fatal(err)
+		}
+		if carrying.UnprotectedResponse(codes.BadRequest) || !processor.HasRecipientID([]byte{1}) {
+			t.Fatal("an unprotected 4.00 removed a context the peer used")
+		}
+	})
+}
+
+// TestExchangeUnprotectedResponseRacesVerifiedResponse: an unprotected error
+// to the request that carried message_3 and a verified response to another
+// request race; the context is removed only if the error came first, and a
+// response that verifies after that does not count.
+func TestExchangeUnprotectedResponseRacesVerifiedResponse(t *testing.T) {
+	for range 50 {
+		_, server := pairedContexts(t, 0, 0)
+		processor, err := NewProcessor(ProcessorConfig{SessionContextLimit: 4, SessionContextLifetime: time.Hour})
+		if err != nil {
+			t.Fatal(err)
+		}
+		client, err := processor.AddSessionContext(ContextConfig{
+			MasterSecret:  mustHex(t, "0102030405060708090a0b0c0d0e0f10"),
+			SenderID:      []byte{0},
+			RecipientID:   []byte{1},
+			EDHOCMessage3: []byte{0x41, 3},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, carrying, err := client.ProtectRequest(message.Message{Code: codes.GET, Token: message.Token{1}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		other := message.Message{Code: codes.GET, Token: message.Token{2}}
+		protected, exchange, err := client.ProtectRequest(other)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, serverExchange, err := server.UnprotectRequest(protected)
+		if err != nil {
+			t.Fatal(err)
+		}
+		response, err := server.ProtectResponse(message.Message{Code: codes.Content, Token: other.Token}, serverExchange)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var wg sync.WaitGroup
+		var ended bool
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			ended = carrying.UnprotectedResponse(codes.BadRequest)
+		}()
+		go func() {
+			defer wg.Done()
+			_, _ = client.UnprotectResponse(response, exchange)
+		}()
+		wg.Wait()
+		if ended == processor.HasRecipientID([]byte{1}) {
+			t.Fatalf("ended %t, but the context is still in the processor: %t", ended, !ended)
+		}
+		if ended && client.peerState.Load() != peerEnded || !ended && client.peerState.Load() != peerConfirmed {
+			t.Fatalf("ended %t, peer state %d", ended, client.peerState.Load())
+		}
+	}
+}
+
+// TestProtectRequestEDHOCCombinedPayloadTooLarge: a request whose combined
+// payload, message_3 and the OSCORE payload, would exceed MaxUnfragmentedSize
+// fails without taking message_3 (RFC 9668, Section 3.2.2, Step 3.1), and the
+// next request carries it.
+func TestProtectRequestEDHOCCombinedPayloadTooLarge(t *testing.T) {
+	message3 := bytes.Repeat([]byte{3}, 64)
+	client, err := NewContext(ContextConfig{
+		UnsafeVolatileSenderSequence: true,
+		AcceptReplayStateLoss:        true,
+		MasterSecret:                 mustHex(t, "0102030405060708090a0b0c0d0e0f10"),
+		SenderID:                     []byte{0},
+		RecipientID:                  []byte{1},
+		EDHOCMessage3:                message3,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	large := message.Message{
+		Code:    codes.POST,
+		Token:   message.Token{1},
+		Payload: make([]byte, MaxUnfragmentedSize-len(message3)),
+	}
+	if _, _, err = client.ProtectRequest(large); !errors.Is(err, ErrEDHOCCombinedPayloadTooLarge) {
+		t.Fatalf("combined payload over the limit: %v, want ErrEDHOCCombinedPayloadTooLarge", err)
+	}
+	if got := client.pendingEDHOCMessage3Size(); got != len(message3) {
+		t.Fatalf("pending message_3 size %d, want %d", got, len(message3))
+	}
+	// The same payload without message_3 is not limited here.
+	protected, _, err := client.ProtectRequest(message.Message{Code: codes.POST, Token: message.Token{2}, Payload: []byte("small")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !protected.Options.HasOption(message.EDHOC) || !bytes.HasPrefix(protected.Payload, message3) {
+		t.Fatal("the next request does not carry message_3")
+	}
+	if _, _, err = client.ProtectRequest(large); err != nil {
+		t.Fatalf("a large request without message_3: %v", err)
+	}
+}
+
+// TestProcessorHasPendingEDHOCMessage3 reports a pending message_3 of an
+// outgoing context until a request takes it.
+func TestProcessorHasPendingEDHOCMessage3(t *testing.T) {
+	processor, err := NewProcessor(ProcessorConfig{SessionContextLimit: 4, SessionContextLifetime: time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if processor.HasPendingEDHOCMessage3() {
+		t.Fatal("an empty processor has a pending message_3")
+	}
+	client, err := processor.AddSessionContext(ContextConfig{
+		MasterSecret:  mustHex(t, "0102030405060708090a0b0c0d0e0f10"),
+		SenderID:      []byte{0},
+		RecipientID:   []byte{1},
+		EDHOCMessage3: []byte{0x41, 3},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !processor.HasPendingEDHOCMessage3() {
+		t.Fatal("the pending message_3 is not reported")
+	}
+	if _, _, err = client.ProtectRequest(message.Message{Code: codes.GET, Token: message.Token{1}}); err != nil {
+		t.Fatal(err)
+	}
+	if processor.HasPendingEDHOCMessage3() {
+		t.Fatal("message_3 is reported after a request took it")
+	}
 }

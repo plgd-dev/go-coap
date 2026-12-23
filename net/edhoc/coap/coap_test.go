@@ -156,9 +156,26 @@ var transports = []transport{
 
 func startUDP(t *testing.T, router *mux.Router, processor *oscore.Processor) func(*oscore.Processor) testClient {
 	t.Helper()
+	return startUDPWith(t, router, processor, false)
+}
+
+// startUDPOuterBlockwise is startUDP with Outer Block-wise on both ends.
+func startUDPOuterBlockwise(t *testing.T, router *mux.Router, processor *oscore.Processor) func(*oscore.Processor) testClient {
+	t.Helper()
+	return startUDPWith(t, router, processor, true)
+}
+
+func startUDPWith(t *testing.T, router *mux.Router, processor *oscore.Processor, outerBlockwise bool) func(*oscore.Processor) testClient {
+	t.Helper()
 	listener, err := coapNet.NewListenUDP("udp", "127.0.0.1:0")
 	require.NoError(t, err)
-	s := udp.NewServer(options.WithMux(router), options.WithOSCORE(processor))
+	serverOptions := []udpServer.Option{options.WithMux(router), options.WithOSCORE(processor)}
+	clientOptions := []udp.Option{}
+	if outerBlockwise {
+		serverOptions = append(serverOptions, options.WithOSCOREOuterBlockwise())
+		clientOptions = append(clientOptions, options.WithOSCOREOuterBlockwise())
+	}
+	s := udp.NewServer(serverOptions...)
 	done := make(chan error, 1)
 	go func() { done <- s.Serve(listener) }()
 	t.Cleanup(func() {
@@ -166,7 +183,7 @@ func startUDP(t *testing.T, router *mux.Router, processor *oscore.Processor) fun
 		require.NoError(t, <-done)
 	})
 	return func(clientProcessor *oscore.Processor) testClient {
-		cc, err := udp.Dial(listener.LocalAddr().String(), options.WithOSCORE(clientProcessor))
+		cc, err := udp.Dial(listener.LocalAddr().String(), append(clientOptions, options.WithOSCORE(clientProcessor))...)
 		require.NoError(t, err)
 		t.Cleanup(func() { require.NoError(t, cc.Close()) })
 		return cc

@@ -140,9 +140,12 @@ type ContextConfig struct {
 	// the OSCORE ciphertext in its payload, which makes it larger than the
 	// transport sized it for. Later requests are protected as usual. While
 	// message_3 is pending, a Q-Block1 request is rejected with
-	// ErrEDHOCMessage3QBlock1. For a session context, an unprotected response
-	// to the request that carried it removes the context (see
-	// Exchange.UnprotectedResponse).
+	// ErrEDHOCMessage3QBlock1, and a request whose combined payload would
+	// exceed MaxUnfragmentedSize with ErrEDHOCCombinedPayloadTooLarge (RFC
+	// 9668, Section 3.2.2, Step 3.1); neither takes message_3. For a session
+	// context, an unprotected 4.xx or 5.xx to the request that carried it
+	// removes the context, unless a message the peer protected with the
+	// context has verified (see Exchange.UnprotectedResponse).
 	EDHOCMessage3 []byte
 }
 
@@ -208,6 +211,23 @@ type Context struct {
 	// sessionProcessor is the processor that AddSessionContext added the
 	// context to, which Exchange.UnprotectedResponse removes it from.
 	sessionProcessor *Processor
+	// peerState is peerUnconfirmed until a message protected by the peer with
+	// the context verifies (peerConfirmed), or until an unprotected error to
+	// the request that carried message_3 ends the context (peerEnded). Only
+	// one of the two transitions happens, so a context that the peer has
+	// shown it holds is never removed because of an unprotected response.
+	peerState atomic.Int32
+}
+
+const (
+	peerUnconfirmed int32 = iota
+	peerConfirmed
+	peerEnded
+)
+
+// confirmPeer records that a message the peer protected with c verified.
+func (c *Context) confirmPeer() {
+	c.peerState.CompareAndSwap(peerUnconfirmed, peerConfirmed)
 }
 
 // ValidateQBlock2ObserveWindow verifies that this context can track every

@@ -60,6 +60,11 @@ func (cc *Conn) selectQBlock(req *pool.Message) (bool, error) {
 	if cc.qBlockwiseMode != blockwise.QBlockwiseAuto || !cc.qBlockAllowed() || !eligible {
 		return false, nil
 	}
+	if req.Body() != nil && cc.oscoreProcessor != nil && cc.oscoreProcessor.HasPendingEDHOCMessage3() {
+		// A Q-Block1 request cannot carry a pending EDHOC message_3
+		// (oscore.ErrEDHOCMessage3QBlock1): Block1 is used instead.
+		return false, nil
+	}
 	supported, err := cc.qBlockCapability(req)
 	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, blockwise.ErrQBlockUnsupported) {
 		cc.errors(fmt.Errorf("Q-Block capability probe was inconclusive: %w", err))
