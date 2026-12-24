@@ -33,7 +33,7 @@ type perHostServer struct {
 func newPerHostServer(t *testing.T, opts ...server.Option) *perHostServer {
 	t.Helper()
 	s := &perHostServer{
-		listener: &queueListener{conns: make(chan net.Conn, 16), closed: make(chan struct{})},
+		listener: &queueListener{conns: make(chan net.Conn, 16), closed: make(chan struct{}), accepting: make(chan struct{}, 1)},
 		served:   make(chan string, 16),
 		refused:  make(chan error, 16),
 	}
@@ -211,6 +211,24 @@ func TestServerMaxConnectionsPerHostCountsHandshakedConnections(t *testing.T) {
 	otherPeer, other := s.connectHandshaking(t, hostB, 1)
 	close(other.finish)
 	s.requireServed(t, otherPeer)
+}
+
+// A connection of a host at its limit is refused at once also if the server
+// became full while it was waiting for that connection.
+func TestServerMaxConnectionsPerHostRefusesWhileServerIsFull(t *testing.T) {
+	s := newPerHostServer(t, options.WithMaxConnections(2), options.WithMaxConnectionsPerHost(1))
+	const notAccepting = "the server does not accept connections"
+	waitFor(t, s.listener.accepting, notAccepting)
+	s.requireServed(t, s.connect(t, hostA, 1))
+	waitFor(t, s.listener.accepting, notAccepting)
+	otherPeer, other := s.connectHandshaking(t, hostB, 1)
+	waitFor(t, other.started, "the handshake did not start")
+	waitFor(t, s.listener.accepting, notAccepting)
+
+	// The other host takes the last slot of the server, which is accepting.
+	close(other.finish)
+	s.requireServed(t, otherPeer)
+	s.requireRefused(t, s.connect(t, hostA, 2))
 }
 
 // A connection that the server-wide limit refuses after its handshake gives the

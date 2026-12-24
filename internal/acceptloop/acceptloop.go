@@ -142,6 +142,12 @@ func (l *loop) waitEnded(ctx context.Context) {
 // accepting. Its handshake, if any, is bound to ctx; waitCtx bounds the wait
 // for a free slot.
 func (l *loop) start(ctx, waitCtx context.Context, rw net.Conn) bool {
+	// Refused before the wait below, which would keep it open while the server
+	// is full, and before it is admitted to the handshakes, where it could
+	// evict the pending one of another host.
+	if !l.hosts.Admit(rw) {
+		return true
+	}
 	// The free slot seen before Accept may have been taken while Accept was
 	// blocked: hold this one connection, not yet handshaken, until a slot
 	// frees up.
@@ -161,11 +167,6 @@ func (l *loop) start(ctx, waitCtx context.Context, rw net.Conn) bool {
 				l.cfg.Serve(rw)
 			}()
 		}
-		return true
-	}
-	// Refused before it is admitted to the handshakes, where it could evict
-	// the pending one of another host.
-	if !l.hosts.Admit(rw) {
 		return true
 	}
 	attempt := l.pending.Admit(ctx, h)
