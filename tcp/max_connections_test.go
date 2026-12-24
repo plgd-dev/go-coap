@@ -137,6 +137,65 @@ func TestTLSServerMaxConnectionsCountsHandshakedConnections(t *testing.T) {
 	}
 }
 
+// A TLS connection takes the slot of its host only once its handshake has
+// completed, and a host at its limit gets no handshake until one of its
+// connections has closed.
+func TestTLSServerMaxConnectionsPerHost(t *testing.T) {
+	serverCfg, clientCfg, _, err := createTLSConfig()
+	require.NoError(t, err)
+	listener, err := coapNet.NewTLSListener("tcp4", "127.0.0.1:0", serverCfg)
+	require.NoError(t, err)
+	refused := make(chan error, 16)
+	s := tcp.NewServer(
+		options.WithMaxConnectionsPerHost(1),
+		options.WithErrors(func(err error) {
+			if errors.Is(err, server.ErrMaxConnectionsPerHostReached) {
+				refused <- err
+			}
+		}),
+	)
+	served := make(chan error, 1)
+	go func() { served <- s.Serve(listener) }()
+	t.Cleanup(func() {
+		s.Stop()
+		require.NoError(t, <-served)
+	})
+	addr := listener.Addr().String()
+
+	// Never starts its handshake.
+	idle, err := net.Dial("tcp4", addr)
+	require.NoError(t, err)
+	defer idle.Close()
+
+	first, err := tcp.Dial(addr, options.WithTLS(clientCfg))
+	require.NoError(t, err)
+	defer first.Close()
+	require.NoError(t, ping(t, first, 5*time.Second))
+
+	second, err := tcp.Dial(addr, options.WithTLS(clientCfg))
+	if err == nil {
+		_ = second.Close()
+	}
+	require.Error(t, err, "a host at its limit completed a TLS handshake")
+	select {
+	case refusal := <-refused:
+		require.ErrorIs(t, refusal, server.ErrMaxConnectionsPerHostReached)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the refusal was not reported")
+	}
+
+	// A closed connection frees its slot once the server has noticed it.
+	require.NoError(t, first.Close())
+	require.Eventually(t, func() bool {
+		cc, dialErr := tcp.Dial(addr, options.WithTLS(clientCfg))
+		if dialErr != nil {
+			return false
+		}
+		defer cc.Close()
+		return ping(t, cc, time.Second) == nil
+	}, 10*time.Second, 10*time.Millisecond)
+}
+
 // Closing the listener ends Serve also while the server is full and calls no
 // Accept.
 func TestServerMaxConnectionsListenerClosedWhileFull(t *testing.T) {

@@ -1,0 +1,112 @@
+package server
+
+import (
+	"net"
+	"testing"
+	"time"
+
+	coapNet "github.com/plgd-dev/go-coap/v3/net"
+	"github.com/plgd-dev/go-coap/v3/udp/client"
+	"github.com/stretchr/testify/require"
+)
+
+type maxConnectionsPerHostOption uint32
+
+func (o maxConnectionsPerHostOption) UDPServerApply(cfg *Config) {
+	cfg.MaxConnectionsPerHost = uint32(o)
+}
+
+// hostPeerAddr returns the address of a peer on one of the hosts 192.0.2.0/24.
+func hostPeerAddr(host byte, port int) *net.UDPAddr {
+	return &net.UDPAddr{IP: net.IPv4(192, 0, 2, host), Port: port}
+}
+
+func requireNewConn(t *testing.T, s *Server, listener *coapNet.UDPConn, raddr, laddr *net.UDPAddr) *client.Conn {
+	t.Helper()
+	cc, created, err := s.getConn(listener, raddr, laddr)
+	require.NoError(t, err)
+	require.True(t, created)
+	return cc
+}
+
+// A host at its limit gets no further connection, whatever port it uses, while
+// its connections and other hosts are served, until one of them closes.
+func TestServerMaxConnectionsPerHost(t *testing.T) {
+	s := New(maxConnectionsPerHostOption(2))
+	t.Cleanup(s.Stop)
+	listener, local := newEvictionListener(t)
+
+	first := requireNewConn(t, s, listener, hostPeerAddr(1, 1), local)
+	requireNewConn(t, s, listener, hostPeerAddr(1, 2), local)
+	rejected, created, err := s.getConn(listener, hostPeerAddr(1, 3), local)
+	require.ErrorIs(t, err, ErrMaxConnectionsPerHostReached)
+	require.False(t, created)
+	require.Nil(t, rejected)
+
+	reused, created, err := s.getConn(listener, hostPeerAddr(1, 1), local)
+	require.NoError(t, err)
+	require.False(t, created)
+	require.Same(t, first, reused)
+
+	requireNewConn(t, s, listener, hostPeerAddr(2, 1), local)
+	require.NoError(t, connInvariantsErr(s, 3))
+
+	// A connection frees its slot as soon as its close starts.
+	getClose(first)()
+	requireNewConn(t, s, listener, hostPeerAddr(1, 3), local)
+	_, _, err = s.getConn(listener, hostPeerAddr(1, 1), local)
+	require.ErrorIs(t, err, ErrMaxConnectionsPerHostReached)
+	require.NoError(t, connInvariantsErr(s, 3))
+}
+
+// Without the option a host is only bound by the server-wide limit.
+func TestServerMaxConnectionsPerHostIsOffByDefault(t *testing.T) {
+	const peers = 64
+	s := New()
+	t.Cleanup(s.Stop)
+	listener, local := newEvictionListener(t)
+	for i := range peers {
+		requireNewConn(t, s, listener, hostPeerAddr(1, i+1), local)
+	}
+	require.Equal(t, peers, connCount(s))
+}
+
+// NewConn, a server-initiated connection, counts against the limit as well.
+func TestServerNewConnRespectsMaxConnectionsPerHost(t *testing.T) {
+	s := New(maxConnectionsPerHostOption(1))
+	t.Cleanup(s.Stop)
+	listener, _ := newEvictionListener(t)
+	// What Serve sets; NewConn needs a listener.
+	s.listenMutex.Lock()
+	s.listen = listener
+	s.listenMutex.Unlock()
+	_, err := s.NewConn(hostPeerAddr(1, 1))
+	require.NoError(t, err)
+	_, err = s.NewConn(hostPeerAddr(1, 2))
+	require.ErrorIs(t, err, ErrMaxConnectionsPerHostReached)
+	_, err = s.NewConn(hostPeerAddr(2, 1))
+	require.NoError(t, err)
+}
+
+// A full server evicts no idle connection for a peer whose host is at its
+// limit, only for one that it then admits.
+func TestServerDoesNotEvictForHostAtItsLimit(t *testing.T) {
+	const idle = time.Minute
+	s := New(maxConnectionsOption(2), maxConnectionsPerHostOption(1), evictIdleConnectionsOption(idle))
+	t.Cleanup(s.Stop)
+	listener, local := newEvictionListener(t)
+	clock := useTestClock(s)
+
+	oldest := requireNewConn(t, s, listener, hostPeerAddr(1, 1), local)
+	requireNewConn(t, s, listener, hostPeerAddr(2, 1), local)
+	clock.Advance(2 * idle)
+
+	_, _, err := s.getConn(listener, hostPeerAddr(2, 2), local)
+	require.ErrorIs(t, err, ErrMaxConnectionsPerHostReached)
+	require.NoError(t, oldest.Context().Err(), "a connection was evicted for a refused peer")
+	require.Equal(t, 2, connCount(s))
+
+	requireNewConn(t, s, listener, hostPeerAddr(3, 1), local)
+	requireClosing(t, oldest)
+	require.NoError(t, connInvariantsErr(s, 2))
+}

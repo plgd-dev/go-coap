@@ -29,6 +29,10 @@ var (
 	// serves as many connections as its MaxConnections allows, when it refuses
 	// a new connection or stops accepting them.
 	ErrMaxConnectionsReached = errors.New("coap: maximum connections reached")
+	// ErrMaxConnectionsPerHostReached is reported by a UDP, TCP or DTLS server
+	// that refuses a new connection of a remote host, because it serves as many
+	// connections of that host as its MaxConnectionsPerHost allows.
+	ErrMaxConnectionsPerHostReached = errors.New("coap: maximum connections per host reached")
 	// ErrMessageNotAcknowledged reports a Confirmable message that got neither
 	// an ACK nor a Reset after its last retransmission (RFC 7252 Section 4.2).
 	// It wraps context.DeadlineExceeded.

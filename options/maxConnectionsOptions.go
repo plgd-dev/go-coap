@@ -39,3 +39,43 @@ func (o MaxConnectionsOpt) DTLSServerApply(cfg *dtlsServer.Config) {
 func WithMaxConnections(maxConnections uint32) MaxConnectionsOpt {
 	return MaxConnectionsOpt{maxConnections: maxConnections}
 }
+
+// MaxConnectionsPerHostOpt configures the number of connections of one remote
+// host a UDP, TCP or DTLS server serves at once.
+type MaxConnectionsPerHostOpt struct {
+	maxConnectionsPerHost uint32
+}
+
+func (o MaxConnectionsPerHostOpt) UDPServerApply(cfg *udpServer.Config) {
+	cfg.MaxConnectionsPerHost = o.maxConnectionsPerHost
+}
+
+func (o MaxConnectionsPerHostOpt) TCPServerApply(cfg *tcpServer.Config) {
+	cfg.MaxConnectionsPerHost = o.maxConnectionsPerHost
+}
+
+func (o MaxConnectionsPerHostOpt) DTLSServerApply(cfg *dtlsServer.Config) {
+	cfg.MaxConnectionsPerHost = o.maxConnectionsPerHost
+}
+
+// WithMaxConnectionsPerHost limits the connections of one remote host a UDP,
+// TCP or DTLS server serves at once, in addition to WithMaxConnections. Zero,
+// the default, means no limit. A host is an IP address, whatever its ports, so
+// clients behind one NAT or proxy share the limit. The connections a host has
+// continue to be served at the limit, as do those of other hosts.
+//
+// At the limit, a UDP server drops the datagrams of the host that would need a
+// new connection, without evicting an idle one, and its NewConn returns
+// ErrMaxConnectionsPerHostReached. TCP and DTLS servers close a new connection
+// of the host as soon as it is accepted, before its TLS or DTLS handshake. With
+// TLS or DTLS a connection counts only after its handshake, so one whose host
+// reaches the limit meanwhile is closed after it. Pending handshakes are limited
+// for the whole server only, by WithMaxPendingHandshakes. A connection keeps its
+// slot until it closes, so leave room for clients that reconnect.
+//
+// Plain UDP does not verify source addresses: a sender that forges the address
+// of a host can use up the slots of that host, and one that forges many
+// addresses can still fill the server.
+func WithMaxConnectionsPerHost(maxConnectionsPerHost uint32) MaxConnectionsPerHostOpt {
+	return MaxConnectionsPerHostOpt{maxConnectionsPerHost: maxConnectionsPerHost}
+}

@@ -1,4 +1,6 @@
-// Package connlimit bounds the connections a TCP or DTLS server serves at once.
+// Package connlimit bounds the connections a TCP or DTLS server serves at once,
+// in all and per remote host. A UDP server counts its connections itself and
+// uses only HostOf.
 package connlimit
 
 import (
