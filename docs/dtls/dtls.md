@@ -179,6 +179,30 @@ Deployments that serve more than 4,096 clients at once must raise the limit.
 A connection keeps its slot until it closes, so an inactivity monitor or
 keepalive whose callback does not close the connection keeps it counted.
 
+## Server connection limit per host
+
+`options.WithMaxConnectionsPerHost` limits the connections of one remote host, an
+IP address, in addition to the limit above, so that one address cannot take
+every slot of the server. It is off by default.
+
+While a host is at its limit, the server closes its new connections before their
+handshake and goes on serving other hosts. The client gets no answer: it
+retransmits its handshake and is served once a connection of the host has closed.
+A connection takes a slot of its host only once its handshake has completed,
+which verifies the address, so forged addresses take no slots; one that completes
+its handshake after the slots of its host have been taken is closed then.
+Pending handshakes are limited for the whole server only, not per host. A
+connection whose peer moves to another address (see [Peer address
+changes](#peer-address-changes)) stays counted for the host it had after its
+handshake. Refusals are reported through the error callback with
+`ErrMaxConnectionsPerHostReached`, at most once per minute for all hosts
+together.
+
+Clients behind one NAT or proxy share an address, and so the limit. A client that
+reconnects before the server has closed its previous connection needs a second
+slot, so leave room for that. An IPv6 host can use many addresses of its network,
+and each has a limit of its own.
+
 ## Incoming option limit
 
 DTLS uses the same incoming option limit as UDP: at most 1,024 stored options

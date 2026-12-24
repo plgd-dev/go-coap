@@ -128,11 +128,43 @@ detection, as described above. The cost also falls on idle peers: at the
 limit, a peer silent for longer than the idle time loses its connection and
 is served by a new connection when it sends again. The limit is not per
 address: a single host, or one that can spoof addresses, can take every slot
-with requests from many addresses or source ports. Limiting connections per
-address is out of scope of this limit.
+with requests from many addresses or source ports. The
+[limit per host](#connection-limit-per-host) bounds what one address can take,
+but not what many spoofed addresses can.
 
 An inactivity monitor or keepalive whose callback does not close the
 connection keeps it, and its slot, in place until it is evicted.
+
+## Connection limit per host
+
+`options.WithMaxConnectionsPerHost` limits the connections of one remote host in
+addition to the limit above, so that one address cannot take every slot of the
+server. It is off by default.
+
+```go
+server := udp.NewServer(options.WithMaxConnectionsPerHost(16))
+```
+
+A host is an IP address, whatever ports it uses. While a host is at its limit,
+its datagrams that would need a new connection are dropped and `Server.NewConn`
+returns `ErrMaxConnectionsPerHostReached` for its new peers. The connections it
+has remain served, as do other hosts. No idle connection is evicted to make
+room: the host gets a slot back when one of its connections closes. Refusals are
+reported through the error handler with `ErrMaxConnectionsPerHostReached`, at
+most once per minute for all hosts together.
+
+Before choosing a limit, consider that:
+
+- clients behind one NAT or proxy share an address, and so the limit;
+- a client that restarts usually sends from a new port, while its previous
+  connection keeps its slot until it closes (with the default inactivity monitor
+  after 16 seconds without a datagram), so leave room for that;
+- an IPv6 host can use many addresses of its network, and each has a limit of
+  its own;
+- plain UDP does not verify source addresses: a sender that forges the address
+  of a host can use up the slots of that host, whose new peers are then refused,
+  and one that forges many addresses can still fill the server. With DTLS a
+  connection counts only after its handshake, which verifies the address.
 
 ## Closing connections
 
