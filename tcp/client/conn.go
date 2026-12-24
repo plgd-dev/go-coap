@@ -102,15 +102,34 @@ type tcpOSCOREExchange struct {
 	cancelContext  *oscore.Context
 	cancelExchange oscore.Exchange
 	cancelExpires  time.Time
+	// answered reports that exchange got its final response while an Observe
+	// cancellation was pending: the entry is kept only for the response to
+	// the cancellation, and responses are no longer verified with exchange.
+	answered bool
+	// released reports that the observation that exchange registers has
+	// ended at the client: the entry is kept only until it expires, for the
+	// responses that are still in flight and for an Observe cancellation that
+	// may follow, and a notification does not make it active again.
+	released bool
 	// owner is the observation that the exchange registers, as the
 	// observation handler knows it, or nil.
 	owner any
 }
 
+// errTCPOSCOREExchangeAnswered is returned for a response that only the
+// answered exchange of an entry could verify.
+var errTCPOSCOREExchangeAnswered = fmt.Errorf("%w: OSCORE exchange already answered", oscore.ErrNoSecurityContext)
+
 // activeObservation reports whether e belongs to an observation that has
 // received a protected notification and has not been canceled.
 func (e tcpOSCOREExchange) activeObservation() bool {
 	return e.observe && e.expires.IsZero()
+}
+
+// pendingCancellation reports whether e has an Observe cancellation whose
+// response may still arrive at now.
+func (e tcpOSCOREExchange) pendingCancellation(now time.Time) bool {
+	return e.cancelContext != nil && (e.cancelExpires.IsZero() || now.Before(e.cancelExpires))
 }
 
 type (
@@ -325,11 +344,8 @@ func (cc *Conn) doInternal(req *pool.Message) (_ *pool.Message, err error) {
 	if err != nil {
 		return nil, err
 	}
-	requestContext := req.Context()
-	if requestContext == nil {
-		requestContext = context.Background()
-	}
-	req.SetContext(context.WithValue(requestContext, tcpOSCORERequestConsumerKey{}, true))
+	originalContext := req.Context()
+	req.SetContext(context.WithValue(requestContextOrBackground(req), tcpOSCORERequestConsumerKey{}, true))
 	defer func() {
 		// The rest of the response that a block-wise continuation fetches
 		// is not delivered by the token once the handler is removed (see
@@ -339,6 +355,9 @@ func (cc *Conn) doInternal(req *pool.Message) (_ *pool.Message, err error) {
 		if !hasTCPOSCOREBlockwiseConsumer(req) {
 			cc.releaseTCPOSCOREResponseRequirement(req)
 		}
+		// req belongs to the caller, who may send it again: it must not
+		// stay marked as a request that a Do waits for.
+		req.SetContext(originalContext)
 	}()
 
 	if err = cc.writeMessage(req); err != nil {
@@ -449,6 +468,12 @@ func (cc *Conn) writeProtectedRequest(req *pool.Message) error {
 			next.cancelContext = securityContext
 			next.cancelExchange = exchange
 			next.cancelExpires = cc.oscoreObserveCancelExpiry()
+			if hasTCPOSCORERequestConsumer(req) {
+				// The cancellation does not expire while a Do waits for its
+				// response: its expiry starts when the Do ends (see
+				// startTCPOSCORECancellationExpiryLocked).
+				next.cancelExpires = time.Time{}
+			}
 		}
 	}
 	cc.oscoreExchanges[key] = next
@@ -525,13 +550,68 @@ func (cc *Conn) rollbackTCPOSCOREWrite(
 	defer cc.oscoreMu.Unlock()
 	if current, exists := cc.oscoreExchanges[key]; exists &&
 		(current.exchange == exchange || current.cancelExchange == exchange) {
-		if observeCancellation && hadPrevious {
-			cc.oscoreExchanges[key] = previous
+		previous = withLaterTCPOSCOREState(previous, current)
+		if observeCancellation && hadPrevious &&
+			(!previous.answered || previous.pendingCancellation(cc.now())) {
+			cc.restoreTCPOSCOREExchangeLocked(key, previous)
 		} else {
 			delete(cc.oscoreExchanges, key)
 		}
 	}
 	cc.clearTCPOSCOREResponseRequirementLocked(key, exchange)
+}
+
+// withLaterTCPOSCOREState returns previous, the entry taken before a write,
+// with what happened to its exchange since then, as current shows it.
+func withLaterTCPOSCOREState(previous, current tcpOSCOREExchange) tcpOSCOREExchange {
+	if previous.exchange != current.exchange {
+		return previous
+	}
+	if current.answered {
+		// The final response arrived after previous was taken: an earlier
+		// pending cancellation alone may keep the entry.
+		previous.answered = true
+	}
+	if current.released {
+		// The observation was released after previous was taken: it must not
+		// become active again.
+		previous.released = true
+		previous.expires = current.expires
+	}
+	return previous
+}
+
+// restoreTCPOSCOREExchangeLocked stores previous again for key after a failed
+// write of an Observe cancellation.
+func (cc *Conn) restoreTCPOSCOREExchangeLocked(key string, previous tcpOSCOREExchange) {
+	cc.oscoreExchanges[key] = previous
+	if !cc.isTCPOSCOREResponseAwaitedLocked(key, previous.cancelExchange) {
+		// The Do of the earlier cancellation may have ended already.
+		cc.startTCPOSCORECancellationExpiryLocked(key, previous.cancelExchange)
+	}
+}
+
+// isTCPOSCOREResponseAwaitedLocked reports whether a Do waits for the
+// response to exchange: its requirement does not expire while the Do waits
+// (see completeTCPOSCOREWrite).
+func (cc *Conn) isTCPOSCOREResponseAwaitedLocked(key string, exchange oscore.Exchange) bool {
+	if exchange == (oscore.Exchange{}) {
+		return false
+	}
+	expires, exists := cc.oscoreRequiredResponses[key][exchange]
+	return exists && expires.IsZero()
+}
+
+// startTCPOSCORECancellationExpiryLocked starts the expiry of the Observe
+// cancellation exchange of the entry with key, which a Do kept from expiring
+// while it waited for the response (see writeProtectedRequest).
+func (cc *Conn) startTCPOSCORECancellationExpiryLocked(key string, exchange oscore.Exchange) {
+	current, ok := cc.oscoreExchanges[key]
+	if !ok || current.cancelContext == nil || current.cancelExchange != exchange || !current.cancelExpires.IsZero() {
+		return
+	}
+	current.cancelExpires = cc.oscoreObserveCancelExpiry()
+	cc.oscoreExchanges[key] = current
 }
 
 func (cc *Conn) unprotectResponse(response *pool.Message) error {
@@ -587,7 +667,7 @@ func (cc *Conn) oscoreExchangeForResponse(key string) (tcpOSCOREExchange, bool) 
 	exchange, ok := cc.oscoreExchanges[key]
 	if ok {
 		now := cc.now()
-		if !exchange.expires.IsZero() && now.After(exchange.expires) &&
+		if !exchange.expires.IsZero() && now.After(exchange.expires) && !exchange.pendingCancellation(now) &&
 			!cc.hasUnexpiredTCPOSCOREResponseRequirementLocked(key, exchange.exchange, now) &&
 			!cc.hasUnexpiredTCPOSCOREResponseRequirementLocked(key, exchange.cancelExchange, now) {
 			delete(cc.oscoreExchanges, key)
@@ -602,10 +682,13 @@ func (cc *Conn) unprotectTCPResponseWithExchange(
 	outer message.Message,
 	exchange tcpOSCOREExchange,
 ) (message.Message, bool, error) {
-	plaintext, err := cc.oscoreProcessor.UnprotectResponse(outer, exchange.context, exchange.exchange)
+	var plaintext message.Message
+	err := errTCPOSCOREExchangeAnswered
+	if !exchange.answered {
+		plaintext, err = cc.oscoreProcessor.UnprotectResponse(outer, exchange.context, exchange.exchange)
+	}
 	usedCancelExchange := false
-	if err != nil && exchange.cancelContext != nil &&
-		(exchange.cancelExpires.IsZero() || cc.now().Before(exchange.cancelExpires)) {
+	if err != nil && exchange.pendingCancellation(cc.now()) {
 		plaintext, err = cc.oscoreProcessor.UnprotectResponse(outer, exchange.cancelContext, exchange.cancelExchange)
 		usedCancelExchange = err == nil
 	}
@@ -619,12 +702,15 @@ func (cc *Conn) unprotectTCPResponseWithExchange(
 // unprotected OSCORE processing error answered. The exchange of an active
 // observation is kept: anyone on the path could have sent the error (RFC 8613
 // Appendix D.5.3), which does not end the observation, so the protected
-// notifications that follow must still be verified with it.
+// notifications that follow must still be verified with it. So is an
+// answered exchange, and any exchange with a pending Observe cancellation:
+// the entry waits for the response to the cancellation, which must be
+// protected.
 func (cc *Conn) removeTCPOSCOREExchangeForProcessingError(key string, exchange oscore.Exchange) {
 	cc.oscoreMu.Lock()
 	defer cc.oscoreMu.Unlock()
 	if current, exists := cc.oscoreExchanges[key]; exists && current.exchange == exchange &&
-		!current.activeObservation() {
+		!current.activeObservation() && !current.answered && !current.pendingCancellation(cc.now()) {
 		delete(cc.oscoreExchanges, key)
 		cc.clearTCPOSCOREResponseRequirementLocked(key, current.exchange)
 		cc.clearTCPOSCOREResponseRequirementLocked(key, current.cancelExchange)
@@ -647,8 +733,21 @@ func (cc *Conn) updateTCPOSCOREExchangeResponse(
 	if err != nil {
 		return err
 	}
-	if current.observe && !usedCancelExchange && hasObserve {
+	if current.observe && !current.released && !usedCancelExchange && hasObserve {
 		current.expires = time.Time{}
+	}
+	if !usedCancelExchange && !hasObserve && current.pendingCancellation(cc.now()) {
+		// The final response of the exchange: the entry stays for the
+		// response to the pending Observe cancellation, which must still be
+		// verified, together with its requirement.
+		current.answered = true
+		cc.oscoreExchanges[key] = current
+		cc.clearTCPOSCOREResponseRequirementLocked(key, current.exchange)
+		return nil
+	}
+	if usedCancelExchange && current.cancelExchange != exchange.cancelExchange {
+		// A newer cancellation replaced the one that verified the response.
+		return oscore.ErrInvalidOSCOREMessage
 	}
 	if usedCancelExchange || !hasObserve {
 		delete(cc.oscoreExchanges, key)
@@ -705,6 +804,7 @@ func (cc *Conn) releaseTCPOSCOREBlockwiseConsumer(consumer *tcpOSCOREBlockwiseCo
 	for token, exchanges := range consumer.snapshot() {
 		for exchange := range exchanges {
 			cc.clearTCPOSCOREResponseRequirementLocked(token, exchange)
+			cc.startTCPOSCORECancellationExpiryLocked(token, exchange)
 		}
 		if current, exists := cc.oscoreExchanges[token]; exists {
 			if _, isConsumerExchange := exchanges[current.exchange]; isConsumerExchange && !current.observe {
@@ -741,6 +841,7 @@ func (cc *Conn) releaseTCPOSCOREResponseRequirement(req *pool.Message) {
 	key := oscore.ExchangeTrackerKey(req.Token())
 	cc.oscoreMu.Lock()
 	cc.clearTCPOSCOREResponseRequirementLocked(key, exchange)
+	cc.startTCPOSCORECancellationExpiryLocked(key, exchange)
 	if current, exists := cc.oscoreExchanges[key]; exists &&
 		current.exchange == exchange && !current.observe {
 		delete(cc.oscoreExchanges, key)
@@ -1003,9 +1104,14 @@ func (cc *Conn) expireTCPOSCOREExchangesLocked(now time.Time) {
 			exchange.cancelContext = nil
 			exchange.cancelExchange = oscore.Exchange{}
 			exchange.cancelExpires = time.Time{}
+			if exchange.answered {
+				// Only the cancellation kept the entry.
+				delete(cc.oscoreExchanges, token)
+				continue
+			}
 			cc.oscoreExchanges[token] = exchange
 		}
-		if !exchange.expires.IsZero() && !now.Before(exchange.expires) &&
+		if !exchange.expires.IsZero() && !now.Before(exchange.expires) && !exchange.pendingCancellation(now) &&
 			!cc.hasUnexpiredTCPOSCOREResponseRequirementLocked(token, exchange.exchange, now) &&
 			!cc.hasUnexpiredTCPOSCOREResponseRequirementLocked(token, exchange.cancelExchange, now) {
 			delete(cc.oscoreExchanges, token)
@@ -1049,13 +1155,23 @@ func (cc *Conn) NetConn() net.Conn {
 	return cc.session.NetConn()
 }
 
+// requestContextOrBackground returns the context of req, or
+// context.Background when req has none.
+func requestContextOrBackground(req *pool.Message) context.Context {
+	if ctx := req.Context(); ctx != nil {
+		return ctx
+	}
+	return context.Background()
+}
+
 // DoObserve subscribes for every change with request.
 func (cc *Conn) doObserve(req *pool.Message, observeFunc func(req *pool.Message)) (client.Observation, error) {
-	requestContext := req.Context()
-	if requestContext == nil {
-		requestContext = context.Background()
-	}
-	req.SetContext(context.WithValue(requestContext, tcpOSCORERequestConsumerKey{}, true))
+	originalContext := req.Context()
+	req.SetContext(context.WithValue(requestContextOrBackground(req), tcpOSCORERequestConsumerKey{}, true))
+	// The observation does not keep req, which belongs to the caller, who
+	// may send it again: it must not stay marked as a request that a
+	// consumer waits for.
+	defer req.SetContext(originalContext)
 	return cc.observeManaged(req, func() (client.Observation, error) {
 		obs, err := cc.observationHandler.NewObservation(req, observeFunc)
 		if err != nil {
@@ -1111,14 +1227,24 @@ func (cc *Conn) releaseOSCOREObservationLocked(key string, observation any) {
 	if !ok || !exchange.observe || observation != nil && !releasedWithOSCOREObservation(exchange.owner, observation) {
 		return
 	}
-	if exchange.cancelContext == nil {
-		delete(cc.oscoreExchanges, key)
-		cc.oscoreRequiredResponses.Remove(key, exchange.exchange)
-		return
-	}
+	// The entry is kept until it expires, not deleted: Observation.Cancel
+	// releases the observation before it sends the Observe cancellation,
+	// which must find the registration (see writeProtectedRequest), so that
+	// the final response of the registration that may still arrive before the
+	// response to the cancellation is verified, and leaves the entry for that
+	// response (see updateTCPOSCOREExchangeResponse).
 	expires := cc.oscoreObserveCancelExpiry()
+	exchange.released = true
 	exchange.expires = expires
-	exchange.cancelExpires = expires
+	if exchange.cancelContext != nil {
+		// A cancellation that a Do still waits for does not expire before the
+		// Do ends (see startTCPOSCORECancellationExpiryLocked).
+		if !exchange.cancelExpires.IsZero() || !cc.isTCPOSCOREResponseAwaitedLocked(key, exchange.cancelExchange) {
+			exchange.cancelExpires = expires
+		}
+	} else {
+		cc.oscoreRequiredResponses.Remove(key, exchange.exchange)
+	}
 	cc.oscoreExchanges[key] = exchange
 }
 

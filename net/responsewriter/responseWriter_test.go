@@ -98,3 +98,46 @@ func TestSetResponseWithoutBodyDiscardsEarlierBody(t *testing.T) {
 	require.Empty(t, w.Message().Options())
 	require.Nil(t, w.Message().Body())
 }
+
+func TestSetRequestOptionsReplacesNoResponse(t *testing.T) {
+	noResponse4xx := message.Option{ID: message.NoResponse, Value: []byte{8}}
+	noResponse2xx := message.Option{ID: message.NoResponse, Value: []byte{2}}
+
+	t.Run("adds No-Response missing from New", func(t *testing.T) {
+		w := responsewriter.New(pool.NewMessage(context.Background()), testClient{})
+		w.SetRequestOptions(message.Option{ID: message.URIPath, Value: []byte("a")}, noResponse4xx)
+
+		err := w.SetResponse(codes.NotFound, message.TextPlain, nil)
+		require.ErrorIs(t, err, noresponse.ErrMessageNotInterested)
+		require.False(t, w.Message().IsModified())
+		require.Equal(t, codes.Empty, w.Message().Code())
+		require.NoError(t, w.SetResponse(codes.Content, message.TextPlain, nil))
+		require.Equal(t, codes.Content, w.Message().Code())
+	})
+
+	t.Run("replaces No-Response from New", func(t *testing.T) {
+		w := responsewriter.New(pool.NewMessage(context.Background()), testClient{}, noResponse4xx)
+		w.SetRequestOptions(noResponse2xx)
+
+		require.NoError(t, w.SetResponse(codes.NotFound, message.TextPlain, nil))
+		require.Equal(t, codes.NotFound, w.Message().Code())
+		require.ErrorIs(t, w.SetResponse(codes.Content, message.TextPlain, nil), noresponse.ErrMessageNotInterested)
+	})
+
+	t.Run("options without No-Response remove it", func(t *testing.T) {
+		w := responsewriter.New(pool.NewMessage(context.Background()), testClient{}, noResponse4xx)
+		w.SetRequestOptions()
+
+		require.NoError(t, w.SetResponse(codes.NotFound, message.TextPlain, nil))
+		require.Equal(t, codes.NotFound, w.Message().Code())
+	})
+
+	t.Run("keeps response set earlier", func(t *testing.T) {
+		w := responsewriter.New(pool.NewMessage(context.Background()), testClient{})
+		require.NoError(t, w.SetResponse(codes.NotFound, message.TextPlain, bytes.NewReader([]byte("missing"))))
+		w.SetRequestOptions(noResponse4xx)
+
+		require.True(t, w.Message().IsModified())
+		require.Equal(t, codes.NotFound, w.Message().Code())
+	})
+}
