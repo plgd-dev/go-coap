@@ -41,14 +41,28 @@ func NewHosts(limit uint32, errors func(error)) *Hosts {
 	return &Hosts{limit: limit, errors: errors, active: make(map[string]uint32)}
 }
 
-// Admit reports whether the remote host of conn has a free slot, without taking
-// it. If it has none, Admit closes conn and reports the refusal. A server calls
-// it before the handshake of conn, so that a host at its limit costs none.
-func (h *Hosts) Admit(conn net.Conn) bool {
+// RemoteHost returns the host to count conn for, which is empty without a limit.
+// A server calls it before the handshake of conn, which verifies the address
+// conn has then: a DTLS connection ID allows the peer to move to another one as
+// soon as the handshake has completed.
+func (h *Hosts) RemoteHost(conn net.Conn) string {
+	if h.limit == 0 {
+		return ""
+	}
+	addr := conn.RemoteAddr()
+	if addr == nil {
+		return ""
+	}
+	return HostOf(addr.String())
+}
+
+// Admit reports whether host, the RemoteHost of conn, has a free slot, without
+// taking it. If it has none, Admit closes conn and reports the refusal. A server
+// calls it before the handshake of conn, so that a host at its limit costs none.
+func (h *Hosts) Admit(conn net.Conn, host string) bool {
 	if h.limit == 0 {
 		return true
 	}
-	host := remoteHost(conn)
 	h.mu.Lock()
 	full := h.active[host] >= h.limit
 	h.mu.Unlock()
@@ -58,19 +72,17 @@ func (h *Hosts) Admit(conn net.Conn) bool {
 	return !full
 }
 
-// Acquire takes a slot of the remote host of conn and one of server, both or
-// neither, and returns the function that frees them, to be called once. If one
-// of them is not free, Acquire closes conn, reports the refusal and returns
-// nil. The slot stays with the host conn has now, also if the remote address of
-// conn changes, as a DTLS connection ID allows.
-func (h *Hosts) Acquire(conn net.Conn, server *Limiter) (release func()) {
+// Acquire takes a slot of host, the RemoteHost of conn, and one of server, both
+// or neither, and returns the function that frees them, to be called once. If
+// one of them is not free, Acquire closes conn, reports the refusal and returns
+// nil.
+func (h *Hosts) Acquire(conn net.Conn, host string, server *Limiter) (release func()) {
 	if h.limit == 0 {
 		if !server.Acquire(conn) {
 			return nil
 		}
 		return server.Release
 	}
-	host := remoteHost(conn)
 	h.mu.Lock()
 	if h.active[host] >= h.limit {
 		h.mu.Unlock()
@@ -122,12 +134,4 @@ func (h *Hosts) shouldReport(now time.Time) bool {
 	}
 	h.nextWarning = now.Add(warningInterval)
 	return true
-}
-
-func remoteHost(conn net.Conn) string {
-	addr := conn.RemoteAddr()
-	if addr == nil {
-		return ""
-	}
-	return HostOf(addr.String())
 }
