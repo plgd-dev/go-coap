@@ -142,12 +142,14 @@ func TestServerMaxConnectionsPerHostCountsLinkLocalPeersPerLink(t *testing.T) {
 	require.ErrorIs(t, receive(v6(2, "eth0"), 0), ErrMaxConnectionsPerHostReached)
 	require.NoError(t, receive(v6(3, "eth1"), 0))
 	require.NoError(t, connInvariantsErr(s, 5))
+	require.Equal(t, 5, connCount(s))
 
 	// Each close frees the slot it took.
 	for _, cc := range s.getConns() {
 		getClose(cc)()
 	}
 	require.NoError(t, connInvariantsErr(s, 0))
+	require.Zero(t, connCount(s))
 }
 
 // The refusals of one limit do not silence the reports of the other.
