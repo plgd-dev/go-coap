@@ -145,20 +145,34 @@ server. It is off by default.
 server := udp.NewServer(options.WithMaxConnectionsPerHost(16))
 ```
 
-A host is an IP address, whatever ports it uses. While a host is at its limit,
-its datagrams that would need a new connection are dropped and `Server.NewConn`
-returns `ErrMaxConnectionsPerHostReached` for its new peers. The connections it
-has remain served, as do other hosts. No idle connection is evicted to make
-room: the host gets a slot back when one of its connections closes. Refusals are
-reported through the error handler with `ErrMaxConnectionsPerHostReached`, at
-most once per minute for all hosts together.
+A host is an IP address, whatever ports it uses. A link-local address is unique
+only on its own link, so it is counted per interface: an IPv6 one by its zone, an
+IPv4 one by the interface its datagrams arrive on. Where that interface is
+unknown, an IPv4 one is counted by the address alone: in `Server.NewConn`, and
+on a listener that receives no control messages, as on Windows.
+
+While a host is at its limit, its datagrams that would need a new connection are
+dropped, and `Server.NewConn` returns `ErrMaxConnectionsPerHostReached` instead
+of creating one. The connections it has remain served, as do other hosts. No
+idle connection is evicted to make room: the host gets a slot back when one of
+its connections starts to close, which may be just after `Conn.Close` returns.
+Refusals are reported through the error handler with
+`ErrMaxConnectionsPerHostReached`, at most once per minute for all hosts
+together.
 
 Before choosing a limit, consider that:
 
 - clients behind one NAT or proxy share an address, and so the limit;
 - a client that restarts usually sends from a new port, while its previous
   connection keeps its slot until it closes (with the default inactivity monitor
-  after 16 seconds without a datagram), so leave room for that;
+  after at least 16 seconds without a datagram), so leave room for that;
+- a [closing connection](#closing-connections) no longer counts against its
+  host, so a host that keeps opening connections from new ports while handlers
+  or `OnClose` callbacks are slow can still use up the server-wide limit of
+  closing connections;
+- the server remembers the message ID sequence of a closed connection for
+  `client.ExchangeLifetime`, so such a host can also fill the
+  [cache](#server-message-ids) that holds these;
 - an IPv6 host can use many addresses of its network, and each has a limit of
   its own;
 - plain UDP does not verify source addresses: a sender that forges the address
@@ -568,7 +582,7 @@ also stop waiting for the server to start serving when the context ends.
 
 Responses are received like any other datagram: a response from a peer
 without a connection is dropped while the server is at its connection limit or
-its closing-connection limits. The discovery then gets fewer responses and
+its closing-connection limits, or its host at the limit per host. The discovery then gets fewer responses and
 still returns nil; the refusals are reported to the server error handler like
 other refused datagrams.
 

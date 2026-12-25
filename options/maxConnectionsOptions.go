@@ -61,8 +61,10 @@ func (o MaxConnectionsPerHostOpt) DTLSServerApply(cfg *dtlsServer.Config) {
 // WithMaxConnectionsPerHost limits the connections of one remote host a UDP,
 // TCP or DTLS server serves at once, in addition to WithMaxConnections. Zero,
 // the default, means no limit. A host is an IP address, whatever its ports, so
-// clients behind one NAT or proxy share the limit. The connections a host has
-// continue to be served at the limit, as do those of other hosts.
+// clients behind one NAT or proxy share the limit; a UDP server counts a
+// link-local address per interface where it knows the interface, see
+// docs/udp/udp.md. The connections a host has continue to be served at the
+// limit, as do those of other hosts.
 //
 // At the limit, a UDP server drops the datagrams of the host that would need a
 // new connection, without evicting an idle one, and its NewConn returns
@@ -71,7 +73,8 @@ func (o MaxConnectionsPerHostOpt) DTLSServerApply(cfg *dtlsServer.Config) {
 // TLS or DTLS a connection counts only after its handshake, so one whose host
 // reaches the limit meanwhile is closed after it. Pending handshakes are limited
 // for the whole server only, by WithMaxPendingHandshakes. A connection keeps its
-// slot until it closes, so leave room for clients that reconnect.
+// slot until it closes, and with TCP and DTLS until its handlers and OnClose
+// callbacks have returned, so leave room for clients that reconnect.
 //
 // Plain UDP does not verify source addresses: a sender that forges the address
 // of a host can use up the slots of that host, and one that forges many

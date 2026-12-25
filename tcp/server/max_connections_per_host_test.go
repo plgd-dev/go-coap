@@ -231,8 +231,8 @@ func TestServerMaxConnectionsPerHostRefusesWhileServerIsFull(t *testing.T) {
 	s.requireRefused(t, s.connect(t, hostA, 2))
 }
 
-// A connection that the server-wide limit refuses after its handshake gives the
-// slot of its host back.
+// A connection that the server-wide limit refuses after its handshake takes no
+// slot of its host.
 func TestServerMaxConnectionsPerHostFreesSlotWhenServerIsFull(t *testing.T) {
 	s := newPerHostServer(t, options.WithMaxConnections(1), options.WithMaxConnectionsPerHost(1))
 

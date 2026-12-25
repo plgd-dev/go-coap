@@ -2237,7 +2237,8 @@ func (s *Server) closeInactivePeerConns(endpoint string) {
 // connection counts against MaxConnections: at the limit NewConn evicts an
 // idle connection like a new peer does, or returns ErrMaxConnectionsReached.
 // It counts against MaxConnectionsPerHost as well: NewConn returns
-// ErrMaxConnectionsPerHostReached for a new peer of a host at its limit.
+// ErrMaxConnectionsPerHostReached instead of creating a connection of a host
+// at its limit.
 // It is also refused while too many closed connections are still closing
 // (see ClosingConnectionsLimitConfig): NewConn returns
 // ErrClosingConnectionsLimit at the server-wide limit and

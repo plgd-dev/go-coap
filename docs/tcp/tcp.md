@@ -90,18 +90,20 @@ server := tcp.NewServer(options.WithMaxConnectionsPerHost(16))
 While a host is at its limit, the server closes its new connections as soon as it
 has accepted them, with TLS before their handshake, and goes on serving other
 hosts. Unlike at the server-wide limit, a refused client does not wait for a
-slot: its connection is closed and it has to connect again later. With TLS, a
-connection takes a slot of its host only once its handshake has completed; one
-that completes its handshake after the slots of its host have been taken is
-closed then. Pending handshakes are limited for the whole server only, not per
-host. Refusals are reported through the error callback with
-`ErrMaxConnectionsPerHostReached`, at most once per minute for all hosts
-together.
+slot: its connection is closed and it has to connect again later. Only while the
+server is full too, and so accepts nothing, does it wait in the backlog like any
+other, to be closed once the server accepts again. With TLS, a connection takes
+a slot of its host only once its handshake has completed; one that completes its
+handshake after the slots of its host have been taken is closed then. Pending
+handshakes are limited for the whole server only, not per host. Refusals are
+reported through the error callback with `ErrMaxConnectionsPerHostReached`, at
+most once per minute for all hosts together.
 
-Clients behind one NAT or proxy share an address, and so the limit. A client that
-reconnects before the server has closed its previous connection needs a second
-slot, so leave room for that. An IPv6 host can use many addresses of its network,
-and each has a limit of its own.
+Clients behind one NAT or proxy share an address, and so the limit. A connection
+keeps its slot until it has closed and its running handlers, its `OnClose`
+callbacks and the report of its error have returned. A client that reconnects
+before that needs a second slot, so leave room for it. An IPv6 host can use many
+addresses of its network, and each has a limit of its own.
 
 ## Write deadlines
 

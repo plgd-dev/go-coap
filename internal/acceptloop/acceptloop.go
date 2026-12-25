@@ -80,12 +80,13 @@ type Config struct {
 // handshake takes a slot only once the handshake has completed, so handshakes,
 // which MaxPendingHandshakes bounds, cannot use up the slots; it is closed if
 // no slot is free by then. A connection of a remote host that is served
-// MaxConnectionsPerHost connections is closed, before its handshake or, if the
-// last slot of the host was taken meanwhile, after it: it cannot wait in the
-// backlog, which other hosts share. Each connection is handled in its own
-// goroutine, which wg counts. If l has a Done method, as the coapNet listeners
-// do, Run also returns when l is closed while it waits for a free slot;
-// otherwise it notices the closure only once a slot is freed and Accept fails.
+// MaxConnectionsPerHost connections is closed once accepted, before its
+// handshake or, if the last slot of the host was taken meanwhile, after it:
+// waiting for a slot of its host, it would hold up the other hosts. Each
+// connection is handled in its own goroutine, which wg counts. If l has a Done
+// method, as the coapNet listeners do, Run also returns when l is closed while
+// it waits for a free slot; otherwise it notices the closure only once a slot
+// is freed and Accept fails.
 func Run(ctx context.Context, l Listener, wg *sync.WaitGroup, cfg Config) {
 	// Waiting for a free slot ends when the listener is closed too, since no
 	// Accept is pending to report it.
@@ -169,6 +170,12 @@ func (l *loop) start(ctx, waitCtx context.Context, rw net.Conn) bool {
 		}
 		return true
 	}
+	// The wait can be long, and the host may have reached its limit meanwhile:
+	// checked again, which avoids a handshake that would be thrown away and
+	// could evict a pending one of another host.
+	if !l.hosts.Admit(rw) {
+		return true
+	}
 	attempt := l.pending.Admit(ctx, h)
 	if attempt == nil {
 		_ = rw.Close()
@@ -199,18 +206,5 @@ func (l *loop) serve(rw net.Conn, attempt *handshake.Attempt) {
 // returns the function that frees both. If one of them is not free, it closes
 // rw, reports the refusal and returns nil.
 func (l *loop) acquire(rw net.Conn) (release func()) {
-	releaseHost := l.hosts.Acquire(rw)
-	if releaseHost == nil {
-		return nil
-	}
-	if !l.limit.Acquire(rw) {
-		releaseHost()
-		return nil
-	}
-	return func() {
-		// The host first: freeing the slot of the server may let the next
-		// connection of the same host in.
-		releaseHost()
-		l.limit.Release()
-	}
+	return l.hosts.Acquire(rw, l.limit)
 }

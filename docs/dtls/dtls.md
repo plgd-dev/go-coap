@@ -186,8 +186,9 @@ IP address, in addition to the limit above, so that one address cannot take
 every slot of the server. It is off by default.
 
 While a host is at its limit, the server closes its new connections before their
-handshake and goes on serving other hosts. The client gets no answer: it
-retransmits its handshake and is served once a connection of the host has closed.
+handshake and goes on serving other hosts. The client gets no answer. It
+retransmits its handshake and is served by the first retransmission that finds a
+free slot; if none does, its handshake times out and it has to connect again.
 A connection takes a slot of its host only once its handshake has completed,
 which verifies the address, so forged addresses take no slots; one that completes
 its handshake after the slots of its host have been taken is closed then.
@@ -198,10 +199,13 @@ handshake. Refusals are reported through the error callback with
 `ErrMaxConnectionsPerHostReached`, at most once per minute for all hosts
 together.
 
-Clients behind one NAT or proxy share an address, and so the limit. A client that
-reconnects before the server has closed its previous connection needs a second
-slot, so leave room for that. An IPv6 host can use many addresses of its network,
-and each has a limit of its own.
+Clients behind one NAT or proxy share an address, and so the limit. A connection
+keeps its slot until it has closed and its running handlers, its `OnClose`
+callbacks and the report of its error have returned; one whose client has
+disappeared is closed by the inactivity monitor, by default after at least 16
+seconds. A client that reconnects before that needs a second slot, so leave room
+for it. An IPv6 host can use many addresses of its network, and each has a limit
+of its own.
 
 ## Incoming option limit
 
