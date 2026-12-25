@@ -48,8 +48,9 @@ func (h *Hosts) Admit(conn net.Conn) bool {
 	if h.limit == 0 {
 		return true
 	}
+	host := remoteHost(conn)
 	h.mu.Lock()
-	full := h.active[remoteHost(conn)] >= h.limit
+	full := h.active[host] >= h.limit
 	h.mu.Unlock()
 	if full {
 		h.refuse(conn)
@@ -57,29 +58,43 @@ func (h *Hosts) Admit(conn net.Conn) bool {
 	return !full
 }
 
-// Acquire takes a slot of the remote host of conn and returns the function that
-// frees it, to be called once. If the host has none free, Acquire closes conn,
-// reports the refusal and returns nil. The slot stays with the host conn has
-// now, also if the remote address of conn changes, as a DTLS connection ID
-// allows.
-func (h *Hosts) Acquire(conn net.Conn) (release func()) {
+// Acquire takes a slot of the remote host of conn and one of server, both or
+// neither, and returns the function that frees them, to be called once. If one
+// of them is not free, Acquire closes conn, reports the refusal and returns
+// nil. The slot stays with the host conn has now, also if the remote address of
+// conn changes, as a DTLS connection ID allows.
+func (h *Hosts) Acquire(conn net.Conn, server *Limiter) (release func()) {
 	if h.limit == 0 {
-		return func() {
-			// Nothing is counted without a limit.
+		if !server.Acquire(conn) {
+			return nil
 		}
+		return server.Release
 	}
 	host := remoteHost(conn)
 	h.mu.Lock()
-	full := h.active[host] >= h.limit
-	if !full {
-		h.active[host]++
-	}
-	h.mu.Unlock()
-	if full {
+	if h.active[host] >= h.limit {
+		h.mu.Unlock()
 		h.refuse(conn)
 		return nil
 	}
-	return func() { h.release(host) }
+	// h.mu is held while the slot of the server is taken, so the host is never
+	// counted for a connection the server refuses. Nothing takes the two locks
+	// in the other order.
+	acquired, report := server.acquire(time.Now())
+	if acquired {
+		h.active[host]++
+	}
+	h.mu.Unlock()
+	if !acquired {
+		server.refuse(conn, report)
+		return nil
+	}
+	return func() {
+		// The host first: freeing the slot of the server may let the next
+		// connection of the same host in.
+		h.release(host)
+		server.Release()
+	}
 }
 
 func (h *Hosts) release(host string) {

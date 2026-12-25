@@ -3,6 +3,8 @@ package connlimit
 import (
 	"io"
 	"net"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -59,9 +61,10 @@ func requireClosed(t *testing.T, peer net.Conn) {
 func TestHosts(t *testing.T) {
 	var reported reports
 	h := NewHosts(1, reported.add)
+	server := New(0, reported.add)
 	first, _ := newRemoteConn(t, "192.0.2.1", 1)
 	require.True(t, h.Admit(first))
-	release := h.Acquire(first)
+	release := h.Acquire(first, server)
 	require.NotNil(t, release)
 
 	// The host is full, whatever the port.
@@ -69,7 +72,7 @@ func TestHosts(t *testing.T) {
 	require.False(t, h.Admit(second))
 	requireClosed(t, secondPeer)
 	third, thirdPeer := newRemoteConn(t, "192.0.2.1", 3)
-	require.Nil(t, h.Acquire(third))
+	require.Nil(t, h.Acquire(third, server))
 	requireClosed(t, thirdPeer)
 	errs := reported.get()
 	require.Len(t, errs, 1, "refusals are reported at most once a minute")
@@ -78,15 +81,17 @@ func TestHosts(t *testing.T) {
 	// Another host is not.
 	other, _ := newRemoteConn(t, "192.0.2.2", 1)
 	require.True(t, h.Admit(other))
-	releaseOther := h.Acquire(other)
+	releaseOther := h.Acquire(other, server)
 	require.NotNil(t, releaseOther)
+	require.False(t, h.Admit(hostAddrConn("192.0.2.2")))
+	require.Len(t, reported.get(), 1, "refusals of all hosts together are reported at most once a minute")
 
 	// The slot is freed for the host that took it, although the connection has
 	// moved to another address since.
 	first.remote = &net.UDPAddr{IP: net.ParseIP("192.0.2.3"), Port: 1}
 	release()
 	fourth, _ := newRemoteConn(t, "192.0.2.1", 4)
-	releaseFourth := h.Acquire(fourth)
+	releaseFourth := h.Acquire(fourth, server)
 	require.NotNil(t, releaseFourth)
 
 	releaseFourth()
@@ -98,16 +103,88 @@ func TestHostsReportsAgainAfterAMinute(t *testing.T) {
 	h := NewHosts(1, nil)
 	now := time.Now()
 	require.True(t, h.shouldReport(now))
-	require.False(t, h.shouldReport(now.Add(time.Second)))
+	require.False(t, h.shouldReport(now.Add(time.Minute-time.Nanosecond)))
 	require.True(t, h.shouldReport(now.Add(time.Minute)))
 }
 
 func TestHostsZeroDisablesLimit(t *testing.T) {
 	h := NewHosts(0, nil)
+	server := New(0, nil)
 	for i := range 10 {
 		conn, _ := newRemoteConn(t, "192.0.2.1", i+1)
 		require.True(t, h.Admit(conn))
-		require.NotNil(t, h.Acquire(conn))
+		require.NotNil(t, h.Acquire(conn, server))
 	}
+	require.Empty(t, h.active)
+}
+
+// addrConn is a connection of a remote address that reads and writes nothing.
+type addrConn struct {
+	net.Conn
+	remote net.Addr
+}
+
+func (c addrConn) RemoteAddr() net.Addr { return c.remote }
+func (c addrConn) Close() error         { return nil }
+
+func hostAddrConn(ip string) addrConn {
+	return addrConn{remote: &net.TCPAddr{IP: net.ParseIP(ip), Port: 1}}
+}
+
+func activeConns(l *Limiter) uint64 {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.active
+}
+
+// Handshakes of one host that complete at once take no more slots of it, and of
+// the server, than its limit.
+func TestHostsAcquireAtOnceTakesNoMoreThanTheLimit(t *testing.T) {
+	const limit, parallel, rounds = 2, 16, 500
+	for range rounds {
+		h := NewHosts(limit, func(error) {})
+		server := New(0, func(error) {})
+		var taken atomic.Uint32
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+		for range parallel {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				if h.Acquire(hostAddrConn("192.0.2.1"), server) != nil {
+					taken.Add(1)
+				}
+			}()
+		}
+		close(start)
+		wg.Wait()
+		require.EqualValues(t, limit, taken.Load())
+		require.EqualValues(t, limit, activeConns(server))
+	}
+}
+
+// Freeing the slot of the server may let the next connection of the same host
+// in, so the slot of the host is freed first.
+func TestHostsReleaseFreesTheHostFirst(t *testing.T) {
+	h := NewHosts(1, func(error) {})
+	server := New(1, func(error) {})
+	release := h.Acquire(hostAddrConn("192.0.2.1"), server)
+	require.NotNil(t, release)
+
+	// While this is held the slot of the server cannot be freed.
+	server.mu.Lock()
+	unlock := sync.OnceFunc(server.mu.Unlock)
+	defer unlock()
+	released := make(chan struct{})
+	go func() {
+		defer close(released)
+		release()
+	}()
+	require.Eventually(t, func() bool { return h.Admit(hostAddrConn("192.0.2.1")) }, 5*time.Second, time.Millisecond,
+		"the slot of the host was not freed before the one of the server")
+	unlock()
+	<-released
+	require.Zero(t, activeConns(server))
 	require.Empty(t, h.active)
 }

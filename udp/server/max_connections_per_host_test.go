@@ -110,3 +110,57 @@ func TestServerDoesNotEvictForHostAtItsLimit(t *testing.T) {
 	requireClosing(t, oldest)
 	require.NoError(t, connInvariantsErr(s, 2))
 }
+
+// An address that is unique only on its own link is counted per link: a
+// link-local IPv6 one by its zone, a link-local IPv4 one by the interface its
+// datagrams arrive on. NewConn is told no interface and counts apart.
+func TestServerMaxConnectionsPerHostCountsLinkLocalPeersPerLink(t *testing.T) {
+	s := New(maxConnectionsPerHostOption(1))
+	t.Cleanup(s.Stop)
+	listener, local := newEvictionListener(t)
+	s.listenMutex.Lock()
+	s.listen = listener
+	s.listenMutex.Unlock()
+	receive := func(raddr *net.UDPAddr, ifIndex int) error {
+		_, _, err := s.getConnOn(listener, raddr, local, ifIndex, connLookup{create: true, received: true}, true)
+		return err
+	}
+
+	v4 := func(port int) *net.UDPAddr { return &net.UDPAddr{IP: net.IPv4(169, 254, 1, 1), Port: port} }
+	require.NoError(t, receive(v4(1), 2))
+	require.ErrorIs(t, receive(v4(2), 2), ErrMaxConnectionsPerHostReached)
+	require.NoError(t, receive(v4(3), 3))
+	_, err := s.NewConn(v4(4))
+	require.NoError(t, err)
+	_, err = s.NewConn(v4(5))
+	require.ErrorIs(t, err, ErrMaxConnectionsPerHostReached)
+
+	v6 := func(port int, zone string) *net.UDPAddr {
+		return &net.UDPAddr{IP: net.ParseIP("fe80::1"), Port: port, Zone: zone}
+	}
+	require.NoError(t, receive(v6(1, "eth0"), 0))
+	require.ErrorIs(t, receive(v6(2, "eth0"), 0), ErrMaxConnectionsPerHostReached)
+	require.NoError(t, receive(v6(3, "eth1"), 0))
+	require.NoError(t, connInvariantsErr(s, 5))
+
+	// Each close frees the slot it took.
+	for _, cc := range s.getConns() {
+		getClose(cc)()
+	}
+	require.NoError(t, connInvariantsErr(s, 0))
+}
+
+// The refusals of one limit do not silence the reports of the other.
+func TestServerReportsEachConnectionLimit(t *testing.T) {
+	s := New()
+	t.Cleanup(s.Stop)
+	var reported []error
+	s.cfg.Errors = func(err error) { reported = append(reported, err) }
+	for range 2 {
+		s.reportGetConnError(hostPeerAddr(1, 1), ErrMaxConnectionsReached)
+		s.reportGetConnError(hostPeerAddr(1, 1), ErrMaxConnectionsPerHostReached)
+	}
+	require.Len(t, reported, 2)
+	require.ErrorIs(t, reported[0], ErrMaxConnectionsReached)
+	require.ErrorIs(t, reported[1], ErrMaxConnectionsPerHostReached)
+}
