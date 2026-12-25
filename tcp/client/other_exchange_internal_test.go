@@ -1,0 +1,728 @@
+package client
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"testing"
+	"time"
+
+	"github.com/plgd-dev/go-coap/v3/internal/responseadmission"
+	"github.com/plgd-dev/go-coap/v3/message"
+	"github.com/plgd-dev/go-coap/v3/message/codes"
+	"github.com/plgd-dev/go-coap/v3/message/pool"
+	coapNet "github.com/plgd-dev/go-coap/v3/net"
+	"github.com/plgd-dev/go-coap/v3/net/blockwise"
+	"github.com/plgd-dev/go-coap/v3/net/client"
+	"github.com/plgd-dev/go-coap/v3/net/oscore"
+	"github.com/plgd-dev/go-coap/v3/net/responsewriter"
+	"github.com/plgd-dev/go-coap/v3/tcp/coder"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// otherExchangeScope is a connection to a peer that may observe a resource with
+// the token otherExchangeObserveToken, and whose requests with
+// otherExchangeRequestToken are handled by setting the message set returns.
+type otherExchangeScope struct {
+	t         *testing.T
+	cc        *Conn
+	peer      *oscore.Context
+	transport *tcpClientWriteRecorder
+	reported  int
+	err       error
+	handled   int
+	set       func() *pool.Message
+	// unanswered tells the handler not to answer other requests, and setAlways
+	// to answer every request with set.
+	unanswered, setAlways bool
+	// hijack tells the handler to take over the request and release it.
+	hijack         bool
+	requestContext context.Context
+}
+
+const (
+	otherExchangeRequestToken = "x"
+	otherExchangeObserveToken = "t"
+	// otherExchangeUnknownToken is that of no exchange, and
+	// otherExchangePlaintextToken that of a plaintext request.
+	otherExchangeUnknownToken   = "n"
+	otherExchangePlaintextToken = "p"
+)
+
+func newOtherExchangeScope(t *testing.T, protect, withBlockwise bool) *otherExchangeScope {
+	t.Helper()
+	peer, server, _ := newNotSentTestContexts(t)
+	s := &otherExchangeScope{t: t, peer: peer, transport: &tcpClientWriteRecorder{}}
+	cfg := DefaultConfig
+	if protect {
+		processor, err := oscore.NewProcessor(oscore.ProcessorConfig{
+			Contexts: []*oscore.Context{server}, PlaintextPolicy: oscore.PlaintextAllowed,
+		})
+		require.NoError(t, err)
+		cfg.OSCORE = processor
+	}
+	cfg.Errors = func(err error) { s.reported, s.err = s.reported+1, err }
+	var opts []Option
+	if withBlockwise {
+		opts = append(opts, WithBlockWise(func(cc *Conn) *blockwise.BlockWise[*Conn] {
+			return blockwise.New(cc, time.Minute, func(error) {}, nil)
+		}))
+	}
+	cfg.Handler = func(w *responsewriter.ResponseWriter[*Conn], r *pool.Message) {
+		s.handled++
+		if s.setAlways || string(r.Token()) == otherExchangeRequestToken {
+			s.requestContext = context.WithoutCancel(r.Context())
+			if s.hijack {
+				// As the message pool does once the application released it.
+				r.Hijack()
+				r.Reset()
+				r.SetContext(context.Background())
+			}
+			w.SetMessage(s.set())
+			return
+		}
+		if s.unanswered {
+			return
+		}
+		var options message.Options
+		if observe, err := r.Observe(); err == nil && observe == 0 {
+			options = message.Options{{ID: message.Observe, Value: []byte{1}}}
+		}
+		assert.NoError(t, w.SetResponse(codes.Content, message.TextPlain, bytes.NewReader([]byte("initial")), options...))
+	}
+	s.cc = NewConnWithOpts(coapNet.NewConn(s.transport), &cfg, opts...)
+	t.Cleanup(func() { require.NoError(t, s.cc.Close()) })
+	s.cc.peerBlockWiseTranferEnabled.Store(true)
+	s.transport.writes = nil
+	return s
+}
+
+func (s *otherExchangeScope) written() []*pool.Message {
+	s.t.Helper()
+	frames := make([]*pool.Message, 0, len(s.transport.writes))
+	for _, data := range s.transport.writes {
+		frame := pool.NewMessage(context.Background())
+		_, err := frame.UnmarshalWithDecoder(coder.DefaultCoder, data)
+		require.NoError(s.t, err)
+		frames = append(frames, frame)
+	}
+	return frames
+}
+
+func (s *otherExchangeScope) receive(req message.Message, protect bool) oscore.Exchange {
+	s.t.Helper()
+	var exchange oscore.Exchange
+	if protect {
+		var err error
+		req, exchange, err = s.peer.ProtectRequest(req)
+		require.NoError(s.t, err)
+	}
+	received := s.cc.AcquireMessage(context.Background())
+	received.SetMessage(req)
+	if s.cc.oscoreProcessor != nil {
+		require.NoError(s.t, s.cc.unprotectIncomingRequest(received))
+	}
+	s.cc.ProcessReceivedMessage(received)
+	return exchange
+}
+
+// observe sends a protected FETCH request with the Observe value.
+func (s *otherExchangeScope) observe(value byte) oscore.Exchange {
+	s.t.Helper()
+	option := message.Option{ID: message.Observe}
+	if value > 0 {
+		option.Value = []byte{value}
+	}
+	return s.receive(message.Message{
+		Code: codes.FETCH, Token: message.Token(otherExchangeObserveToken),
+		Options: message.Options{option}, Payload: []byte("query"),
+	}, true)
+}
+
+func (s *otherExchangeScope) newMessage(token string, observe int, body []byte) *pool.Message {
+	msg := s.cc.AcquireMessage(context.Background())
+	msg.SetCode(codes.Content)
+	msg.SetToken(message.Token(token))
+	if observe >= 0 {
+		msg.SetObserve(uint32(observe))
+	}
+	msg.SetBody(bytes.NewReader(body))
+	return msg
+}
+
+func (s *otherExchangeScope) unprotect(msg *pool.Message, exchange oscore.Exchange, protected bool) message.Message {
+	s.t.Helper()
+	require.Equal(s.t, protected, msg.HasOption(message.OSCORE))
+	plain, err := poolMessageToOSCOREMessage(msg)
+	require.NoError(s.t, err)
+	if protected {
+		plain, err = s.peer.UnprotectResponse(plain, exchange)
+		require.NoError(s.t, err)
+	}
+	return plain
+}
+
+// secondBlock returns the option of a request for the second Block2 block.
+func secondBlock(t *testing.T) message.Option {
+	t.Helper()
+	block, err := blockwise.EncodeBlockOption(blockwise.SZX1024, 1, false)
+	require.NoError(t, err)
+	value := make([]byte, 4)
+	n, err := message.EncodeUint32(value, block)
+	require.NoError(t, err)
+	return message.Option{ID: message.Block2, Value: value[:n]}
+}
+
+// A notification that the handler of another request sets reaches its
+// observer, protected as with WriteMessage, and the observer can fetch the rest
+// of it. The request gets no response and may still be answered.
+func TestHandlerMessageOfAnotherExchangeReachesIt(t *testing.T) {
+	for _, protectRequest := range []bool{false, true} {
+		for _, observe := range []int{2, -1} {
+			for _, size := range []int{10, 3000} {
+				t.Run(fmt.Sprintf("protected=%t observe=%d size=%d", protectRequest, observe, size), func(t *testing.T) {
+					s := newOtherExchangeScope(t, true, true)
+					body := bytes.Repeat([]byte{7}, size)
+					registration := s.observe(0)
+					require.Len(t, s.written(), 1)
+					s.set = func() *pool.Message { return s.newMessage(otherExchangeObserveToken, observe, body) }
+					exchange := s.receive(message.Message{Code: codes.GET, Token: message.Token(otherExchangeRequestToken)}, protectRequest)
+					require.Len(t, s.written(), 2)
+					notification := s.written()[1]
+					require.Equal(t, message.Token(otherExchangeObserveToken), notification.Token())
+					plain := s.unprotect(notification, registration, true)
+					require.Equal(t, body[:min(size, 1024)], plain.Payload)
+					require.Equal(t, observe >= 0, plain.Options.HasOption(message.Observe))
+
+					if size > 1024 {
+						continuation := message.Message{
+							Code: codes.FETCH, Token: message.Token("u"), Options: message.Options{secondBlock(t)},
+						}
+						// A plaintext request does not get the rest.
+						handled := s.handled
+						s.receive(continuation, false)
+						refused := s.unprotect(s.written()[2], oscore.Exchange{}, false)
+						require.Equal(t, codes.RequestEntityIncomplete, refused.Code)
+						continuation.Token = message.Token("v")
+						rest := s.receive(continuation, true)
+						served := s.unprotect(s.written()[3], rest, true)
+						require.Equal(t, codes.Content, served.Code)
+						require.Equal(t, body[1024:2048], served.Payload)
+						require.Equal(t, handled, s.handled)
+					}
+
+					// The request still waits for its answer.
+					answer := s.newMessage(otherExchangeRequestToken, -1, []byte("answer"))
+					defer s.cc.ReleaseMessage(answer)
+					answer.SetContext(s.requestContext)
+					require.NoError(t, s.cc.WriteMessage(answer))
+					last := s.written()[len(s.written())-1]
+					require.Equal(t, []byte("answer"), s.unprotect(last, exchange, protectRequest).Payload)
+					require.Zero(t, s.reported)
+				})
+			}
+		}
+	}
+}
+
+// A message for an exchange that has ended is refused and reported, and the
+// connection goes on.
+func TestHandlerMessageOfEndedExchangeRefused(t *testing.T) {
+	for _, protectRequest := range []bool{false, true} {
+		for _, size := range []int{10, 3000} {
+			t.Run(fmt.Sprintf("protected=%t size=%d", protectRequest, size), func(t *testing.T) {
+				s := newOtherExchangeScope(t, true, true)
+				s.observe(0)
+				s.observe(1)
+				require.Len(t, s.written(), 2)
+				s.set = func() *pool.Message {
+					return s.newMessage(otherExchangeObserveToken, 2, bytes.Repeat([]byte{7}, size))
+				}
+				s.receive(message.Message{Code: codes.GET, Token: message.Token(otherExchangeRequestToken)}, protectRequest)
+				require.Len(t, s.written(), 2)
+				require.Equal(t, 1, s.reported)
+				require.NoError(t, s.cc.Context().Err())
+			})
+		}
+	}
+}
+
+// The reply with the token of the request is sent as before. Without OSCORE, so
+// is one with another token.
+func TestHandlerMessageOfOwnExchangeUnchanged(t *testing.T) {
+	for _, test := range []struct {
+		name            string
+		oscore, protect bool
+		token           string
+	}{
+		{name: "protected request", oscore: true, protect: true, token: otherExchangeRequestToken},
+		{name: "request in plaintext", oscore: true, token: otherExchangeRequestToken},
+		{name: "without OSCORE", token: otherExchangeRequestToken},
+		{name: "without OSCORE, another token", token: otherExchangeObserveToken},
+	} {
+		for _, withBlockwise := range []bool{false, true} {
+			for _, size := range []int{10, 3000} {
+				t.Run(fmt.Sprintf("%s blockwise=%t size=%d", test.name, withBlockwise, size), func(t *testing.T) {
+					s := newOtherExchangeScope(t, test.oscore, withBlockwise)
+					body := bytes.Repeat([]byte{7}, size)
+					s.set = func() *pool.Message { return s.newMessage(test.token, -1, body) }
+					req := message.Message{Code: codes.POST, Token: message.Token(otherExchangeRequestToken)}
+					exchange := s.receive(req, test.protect)
+					require.Len(t, s.written(), 1)
+					reply := s.written()[0]
+					require.Equal(t, message.Token(test.token), reply.Token())
+					want := body
+					if withBlockwise {
+						want = body[:min(size, 1024)]
+					}
+					require.Equal(t, want, s.unprotect(reply, exchange, test.protect).Payload)
+					if !withBlockwise || size <= 1024 {
+						return
+					}
+					req.Options = message.Options{secondBlock(t)}
+					exchange = s.receive(req, test.protect)
+					require.Len(t, s.written(), 2)
+					require.Equal(t, 1, s.handled)
+					require.Equal(t, body[1024:2048], s.unprotect(s.written()[1], exchange, test.protect).Payload)
+				})
+			}
+		}
+	}
+}
+
+// The same holds for a handler that is not that of the configuration.
+func TestMessageOfAnotherExchangeFromPassedHandler(t *testing.T) {
+	for _, protectRequest := range []bool{false, true} {
+		for _, ended := range []bool{false, true} {
+			t.Run(fmt.Sprintf("protected=%t ended=%t", protectRequest, ended), func(t *testing.T) {
+				s := newOtherExchangeScope(t, true, true)
+				registration := s.observe(0)
+				if ended {
+					s.observe(1)
+				}
+				before := len(s.written())
+				req := message.Message{Code: codes.POST, Token: message.Token(otherExchangeRequestToken)}
+				if protectRequest {
+					var err error
+					req, _, err = s.peer.ProtectRequest(req)
+					require.NoError(t, err)
+				}
+				request := s.cc.AcquireMessage(context.Background())
+				request.SetMessage(req)
+				require.NoError(t, s.cc.unprotectIncomingRequest(request))
+				s.cc.processReceivedMessageWithHandler(request, func(w *responsewriter.ResponseWriter[*Conn], _ *pool.Message) {
+					w.SetMessage(s.newMessage(otherExchangeObserveToken, 2, []byte("notification")))
+				})
+				require.NoError(t, s.cc.Context().Err())
+				if ended {
+					require.Len(t, s.written(), before)
+					require.Equal(t, 1, s.reported)
+					return
+				}
+				require.Len(t, s.written(), before+1)
+				require.Equal(t, []byte("notification"), s.unprotect(s.written()[before], registration, true).Payload)
+			})
+		}
+	}
+}
+
+// The answer to a request whose token the handler did not set is the reply to
+// the request: protected for a protected one, and its blocks are served only to
+// protected requests.
+func TestHandlerAnswerWithoutToken(t *testing.T) {
+	for _, protectRequest := range []bool{false, true} {
+		for _, requestToken := range []string{otherExchangeRequestToken, ""} {
+			for _, withBlockwise := range []bool{false, true} {
+				for _, size := range []int{10, 3000} {
+					t.Run(fmt.Sprintf("protected=%t token=%q blockwise=%t size=%d", protectRequest, requestToken, withBlockwise, size), func(t *testing.T) {
+						testHandlerAnswerWithoutToken(t, protectRequest, requestToken, withBlockwise, size)
+					})
+				}
+			}
+		}
+	}
+}
+
+func testHandlerAnswerWithoutToken(t *testing.T, protectRequest bool, requestToken string, withBlockwise bool, size int) {
+	t.Helper()
+	s := newOtherExchangeScope(t, true, withBlockwise)
+	s.setAlways = true
+	body := bytes.Repeat([]byte{7}, size)
+	s.set = func() *pool.Message { return s.newMessage("", -1, body) }
+	req := message.Message{Code: codes.GET, Token: message.Token(requestToken)}
+	exchange := s.receive(req, protectRequest)
+	require.Len(t, s.written(), 1)
+	reply := s.written()[0]
+	require.Empty(t, reply.Token())
+	want := body
+	if withBlockwise {
+		want = body[:min(size, 1024)]
+	}
+	// Protected for the request, although the reply has not its token.
+	reply.SetToken(message.Token(requestToken))
+	require.Equal(t, want, s.unprotect(reply, exchange, protectRequest).Payload)
+	require.Zero(t, s.reported)
+	if !withBlockwise || size <= 1024 {
+		return
+	}
+	req.Options = message.Options{secondBlock(t)}
+	if protectRequest {
+		// Handled again, not served from the transfer.
+		answer := s.set
+		s.set = func() *pool.Message { return s.newMessage("", -1, []byte("other")) }
+		s.receive(req, false)
+		for _, msg := range s.written()[1:] {
+			require.NotContains(t, string(s.unprotect(msg, oscore.Exchange{}, false).Payload), string(body[:10]))
+		}
+		s.set = answer
+	}
+	before := len(s.written())
+	exchange = s.receive(req, protectRequest)
+	require.Len(t, s.written(), before+1)
+	require.Equal(t, body[1024:2048], s.unprotect(s.written()[before], exchange, protectRequest).Payload)
+}
+
+// The answer to a protected request with a token that no protected exchange
+// has, also that of a plaintext request which waits for its answer or
+// observes, is refused, not sent in plaintext. The request may come in blocks.
+func TestHandlerAnswerWithWrongTokenRefused(t *testing.T) {
+	for _, token := range []string{otherExchangeUnknownToken, otherExchangePlaintextToken, "observer"} {
+		for _, withBlockwise := range []bool{false, true} {
+			for _, block1 := range []bool{false, true} {
+				for _, observe := range []int{-1, 2} {
+					for _, size := range []int{10, 3000} {
+						if block1 && !withBlockwise {
+							continue
+						}
+						t.Run(fmt.Sprintf("token=%s blockwise=%t block1=%t observe=%d size=%d", token, withBlockwise, block1, observe, size), func(t *testing.T) {
+							testHandlerAnswerWithWrongToken(t, token, withBlockwise, block1, observe, size)
+						})
+					}
+				}
+			}
+		}
+	}
+}
+
+func testHandlerAnswerWithWrongToken(t *testing.T, token string, withBlockwise, block1 bool, observe, size int) {
+	t.Helper()
+	s := newOtherExchangeScope(t, true, withBlockwise)
+	s.receive(message.Message{Code: codes.GET, Token: message.Token("observer"), Options: message.Options{{ID: message.Observe}}}, false)
+	require.Len(t, s.written(), 1)
+	s.unanswered = true
+	s.receive(message.Message{Code: codes.GET, Token: message.Token(otherExchangePlaintextToken)}, false)
+	require.Len(t, s.written(), 1)
+	body := bytes.Repeat([]byte{7}, size)
+	s.set = func() *pool.Message { return s.newMessage(token, observe, body) }
+	req := message.Message{Code: codes.GET, Token: message.Token(otherExchangeRequestToken)}
+	if block1 {
+		req.Code = codes.PUT
+		req.Payload = bytes.Repeat([]byte{1}, 1024)
+		req.Options = message.Options{{ID: message.Block1, Value: []byte{byte(blockwise.SZX1024) | 0x8}}}
+		s.receive(req, true)
+		req.Payload = []byte{1}
+		req.Options[0].Value = []byte{0x10 | byte(blockwise.SZX1024)}
+	}
+	before := len(s.written())
+	s.receive(req, true)
+	require.Equal(t, 3, s.handled)
+	require.Len(t, s.written(), before)
+	require.Equal(t, 1, s.reported)
+	require.ErrorIs(t, s.err, oscore.ErrOSCORERequired)
+	require.NoError(t, s.cc.Context().Err())
+	// Nor is it stored for a later plaintext request.
+	for _, continued := range []string{token, "later"} {
+		s.receive(message.Message{Code: codes.GET, Token: message.Token(continued), Options: message.Options{secondBlock(t)}}, false)
+	}
+	for _, msg := range s.written()[before:] {
+		payload, err := msg.ReadBody()
+		require.NoError(t, err)
+		require.NotContains(t, string(payload), string(body[:10]))
+	}
+}
+
+// A response of a protected request's handler is refused where it is protected
+// too, not only before: the exchange of its token may end in between.
+func TestProtectionRequiredWhereResponseIsProtected(t *testing.T) {
+	s := newOtherExchangeScope(t, true, true)
+	s.unanswered = true
+	s.receive(message.Message{Code: codes.GET, Token: message.Token(otherExchangePlaintextToken)}, false)
+	for _, token := range []string{otherExchangeUnknownToken, otherExchangePlaintextToken} {
+		msg := s.newMessage(token, -1, []byte("answer"))
+		msg.SetContext(responseadmission.WithProtection(context.Background()))
+		require.ErrorIs(t, s.cc.writeMessage(msg), oscore.ErrOSCORERequired)
+		s.cc.ReleaseMessage(msg)
+	}
+	require.Empty(t, s.written())
+}
+
+// A response with the OSCORE option that the handler of a protected request
+// passes on is not taken for one that is protected already.
+func TestHandlerAnswerWithOSCOREOption(t *testing.T) {
+	for _, token := range []string{"", otherExchangeRequestToken, otherExchangeObserveToken, otherExchangeUnknownToken} {
+		t.Run(fmt.Sprintf("token=%q", token), func(t *testing.T) {
+			s := newOtherExchangeScope(t, true, true)
+			s.observe(0)
+			s.set = func() *pool.Message {
+				msg := s.newMessage(token, -1, []byte("upstream"))
+				msg.SetOptionBytes(message.OSCORE, nil)
+				return msg
+			}
+			exchange := s.receive(message.Message{Code: codes.GET, Token: message.Token(otherExchangeRequestToken)}, true)
+			require.Equal(t, 1, s.reported)
+			if token != "" && token != otherExchangeRequestToken {
+				require.Len(t, s.written(), 1)
+				require.ErrorIs(t, s.err, oscore.ErrOSCORERequired)
+				return
+			}
+			require.Len(t, s.written(), 2)
+			plain := s.unprotect(s.written()[1], exchange, true)
+			require.Equal(t, codes.InternalServerError, plain.Code)
+			require.Empty(t, plain.Payload)
+		})
+	}
+}
+
+// What the handler sets for a received response is no reply to a request, so
+// a response is not sent for it, also with the token of an observation.
+func TestHandlerMessageForReceivedResponseUnchanged(t *testing.T) {
+	for _, token := range []string{otherExchangeObserveToken, otherExchangeUnknownToken, ""} {
+		t.Run(fmt.Sprintf("token=%q", token), func(t *testing.T) {
+			s := newOtherExchangeScope(t, true, true)
+			s.observe(0)
+			s.set = func() *pool.Message { return s.newMessage(token, -1, []byte("set")) }
+			s.cc.ProcessReceivedMessage(s.newMessage(otherExchangeRequestToken, -1, nil))
+			require.Equal(t, 2, s.handled)
+			require.Len(t, s.written(), 1)
+			require.Zero(t, s.reported)
+		})
+	}
+}
+
+// While a protected request without a token waits for its answer, a message
+// without a token that the handler of a plaintext request sets may be that
+// answer, so it is protected for it, and its blocks are not served to
+// plaintext requests.
+func TestHandlerMessageWithoutTokenForProtectedExchange(t *testing.T) {
+	s := newOtherExchangeScope(t, true, true)
+	s.unanswered = true
+	exchange := s.receive(message.Message{Code: codes.GET}, true)
+	require.Empty(t, s.written())
+	body := bytes.Repeat([]byte{7}, 3000)
+	s.set = func() *pool.Message { return s.newMessage("", -1, body) }
+	req := message.Message{Code: codes.GET, Token: message.Token(otherExchangeRequestToken)}
+	s.receive(req, false)
+	require.Len(t, s.written(), 1)
+	require.Equal(t, body[:1024], s.unprotect(s.written()[0], exchange, true).Payload)
+	s.set = func() *pool.Message { return s.newMessage("", -1, []byte("other")) }
+	req.Options = message.Options{secondBlock(t)}
+	s.receive(req, false)
+	for _, msg := range s.written()[1:] {
+		payload, err := msg.ReadBody()
+		require.NoError(t, err)
+		require.NotContains(t, string(payload), string(body[:10]))
+	}
+}
+
+// A refused message leaves the FETCH observation of its token, and the blocks of
+// the notification that the observer retrieves, as they are.
+func TestRefusedHandlerMessageKeepsPlaintextObservation(t *testing.T) {
+	for _, observe := range []int{-1, 2} {
+		t.Run(fmt.Sprintf("observe=%d", observe), func(t *testing.T) {
+			s := newOtherExchangeScope(t, true, true)
+			s.receive(message.Message{
+				Code: codes.FETCH, Token: message.Token(otherExchangeObserveToken),
+				Options: message.Options{{ID: message.Observe}}, Payload: []byte("query"),
+			}, false)
+			body := bytes.Repeat([]byte{7}, 3000)
+			notification := s.newMessage(otherExchangeObserveToken, 2, body)
+			defer s.cc.ReleaseMessage(notification)
+			require.NoError(t, s.cc.WriteMessage(notification))
+			require.Len(t, s.written(), 2)
+			s.set = func() *pool.Message {
+				return s.newMessage(otherExchangeObserveToken, observe, bytes.Repeat([]byte{8}, 3000))
+			}
+			s.receive(message.Message{Code: codes.GET, Token: message.Token(otherExchangeRequestToken)}, true)
+			require.Len(t, s.written(), 2)
+			require.ErrorIs(t, s.err, oscore.ErrOSCORERequired)
+			s.receive(message.Message{
+				Code: codes.FETCH, Token: message.Token("later"), Options: message.Options{secondBlock(t)},
+			}, false)
+			require.Len(t, s.written(), 3)
+			require.Equal(t, body[1024:2048], s.unprotect(s.written()[2], oscore.Exchange{}, false).Payload)
+		})
+	}
+}
+
+// The blocks of an answer to a protected request are served only to protected
+// requests also when the handler takes over the request and releases it.
+func TestHandlerReleasesRequest(t *testing.T) {
+	for _, token := range []string{"", otherExchangeRequestToken, otherExchangeUnknownToken} {
+		t.Run(fmt.Sprintf("token=%q", token), func(t *testing.T) {
+			s := newOtherExchangeScope(t, true, true)
+			s.hijack = true
+			body := bytes.Repeat([]byte{7}, 3000)
+			s.set = func() *pool.Message { return s.newMessage(token, -1, body) }
+			req := message.Message{Code: codes.GET, Token: message.Token(otherExchangeRequestToken)}
+			exchange := s.receive(req, true)
+			if token == otherExchangeUnknownToken {
+				require.Empty(t, s.written())
+				require.ErrorIs(t, s.err, oscore.ErrOSCORERequired)
+				return
+			}
+			require.Len(t, s.written(), 1)
+			reply := s.written()[0]
+			reply.SetToken(req.Token)
+			require.Equal(t, body[:1024], s.unprotect(reply, exchange, true).Payload)
+			s.set = func() *pool.Message { return s.newMessage(token, -1, []byte("other")) }
+			req.Options = message.Options{secondBlock(t)}
+			s.receive(req, false)
+			for _, msg := range s.written()[1:] {
+				payload, err := msg.ReadBody()
+				require.NoError(t, err)
+				require.NotContains(t, string(payload), string(body[:10]))
+			}
+			before := len(s.written())
+			exchange = s.receive(req, true)
+			require.Len(t, s.written(), before+1)
+			require.Equal(t, body[1024:2048], s.unprotect(s.written()[before], exchange, true).Payload)
+		})
+	}
+}
+
+// A notification whose observation the peer registers again before
+// it is protected has lost its later blocks, so it is not sent for the renewed
+// registration, and the application can write it again.
+func TestNotificationNotSentWhenRegisteredAgainMeanwhile(t *testing.T) {
+	for _, observe := range []int{2, -1} {
+		t.Run(fmt.Sprintf("observe=%d", observe), func(t *testing.T) {
+			s := newOtherExchangeScope(t, true, true)
+			s.observe(0)
+			body := bytes.Repeat([]byte{7}, 3000)
+			var renewed oscore.Exchange
+			notification := s.newMessage(otherExchangeObserveToken, observe, body)
+			defer s.cc.ReleaseMessage(notification)
+			restore := s.cc.withObservationRequestInfo(notification)
+			withdraw := responseadmission.Announce(notification, func() error { return s.cc.checkAnsweredRequest(notification) })
+			err := s.cc.blockWise.WriteMessage(notification, s.cc.blockwiseSZX, s.cc.Session().maxMessageSize, s.cc.RemoteAddr(), func(first *pool.Message) error {
+				renewed = s.observe(0)
+				return s.cc.writeMessage(first)
+			})
+			withdraw()
+			restore()
+			var notSent *client.RequestNotSentError
+			require.ErrorAs(t, err, &notSent)
+			require.Len(t, s.written(), 2, "only the two registrations are answered")
+
+			again := s.newMessage(otherExchangeObserveToken, 3, body)
+			defer s.cc.ReleaseMessage(again)
+			require.NoError(t, s.cc.WriteMessage(again))
+			require.Len(t, s.written(), 3)
+			require.Equal(t, body[:1024], s.unprotect(s.written()[2], renewed, true).Payload)
+			rest := s.receive(message.Message{
+				Code: codes.FETCH, Token: message.Token("v"), Options: message.Options{secondBlock(t)}, Payload: []byte("query"),
+			}, true)
+			require.Equal(t, body[1024:2048], s.unprotect(s.written()[3], rest, true).Payload)
+		})
+	}
+}
+
+// The handler of a protected registration answers it with a separate response
+// without Observe, and then returns a reply with Observe. When a plaintext
+// request reused the token in between, the token is that of this request: the
+// reply registers no observation, which would block its answer and later
+// plaintext requests.
+func TestLateRegistrationReplyAfterPlaintextRequest(t *testing.T) {
+	for _, ended := range []bool{false, true} {
+		t.Run(fmt.Sprintf("ended=%t", ended), func(t *testing.T) {
+			s := newOtherExchangeScope(t, true, true)
+			var plaintext context.Context
+			s.set = func() *pool.Message {
+				registration := context.WithoutCancel(s.requestContext)
+				answer := s.newMessage(otherExchangeRequestToken, -1, []byte("answer"))
+				defer s.cc.ReleaseMessage(answer)
+				if ended {
+					answer.SetObserve(1)
+				}
+				answer.SetContext(registration)
+				require.NoError(t, s.cc.WriteMessage(answer))
+				if ended {
+					s.cc.CancelObservation(message.Token(otherExchangeRequestToken))
+				}
+				received := s.cc.AcquireMessage(context.Background())
+				received.SetMessage(message.Message{Code: codes.GET, Token: message.Token(otherExchangeRequestToken)})
+				require.NoError(t, s.cc.unprotectIncomingRequest(received))
+				s.cc.processReceivedMessageWithHandler(received, func(_ *responsewriter.ResponseWriter[*Conn], r *pool.Message) {
+					plaintext = context.WithoutCancel(r.Context())
+				})
+				return s.newMessage(otherExchangeRequestToken, 2, []byte("late"))
+			}
+			exchange := s.receive(message.Message{
+				Code: codes.GET, Token: message.Token(otherExchangeRequestToken), Options: message.Options{{ID: message.Observe}},
+			}, true)
+			require.NotNil(t, plaintext, "the plaintext request is handled")
+			require.Len(t, s.written(), 2)
+			require.Equal(t, []byte("late"), s.unprotect(s.written()[1], exchange, true).Payload)
+			require.Empty(t, s.cc.oscoreObservations)
+
+			if !ended {
+				answer := s.newMessage(otherExchangeRequestToken, -1, []byte("deferred"))
+				defer s.cc.ReleaseMessage(answer)
+				answer.SetContext(plaintext)
+				require.NoError(t, s.cc.WriteMessage(answer))
+				require.Equal(t, []byte("deferred"), s.unprotect(s.written()[2], oscore.Exchange{}, false).Payload)
+			}
+			handled := s.handled
+			s.set = func() *pool.Message { return s.newMessage(otherExchangeRequestToken, -1, []byte("plain")) }
+			s.receive(message.Message{Code: codes.GET, Token: message.Token(otherExchangeRequestToken)}, false)
+			require.Equal(t, handled+1, s.handled, "later plaintext requests are handled")
+		})
+	}
+}
+
+// unseekableBody fails when its size is determined.
+type unseekableBody struct{ *bytes.Reader }
+
+func (unseekableBody) Seek(int64, int) (int64, error) { return 0, errUnseekable }
+
+var errUnseekable = errors.New("cannot seek")
+
+// A separate response whose blocks cannot be prepared was not sent: the request
+// still waits for its answer.
+func TestSeparateResponseNotPrepared(t *testing.T) {
+	s := newOtherExchangeScope(t, true, true)
+	s.unanswered = true
+	exchange := s.receive(message.Message{Code: codes.GET, Token: message.Token("a")}, true)
+	response := s.newMessage("a", -1, nil)
+	defer s.cc.ReleaseMessage(response)
+	response.SetBody(unseekableBody{bytes.NewReader(make([]byte, 3000))})
+	err := s.cc.WriteMessage(response)
+	var notSent *client.RequestNotSentError
+	require.ErrorAs(t, err, &notSent)
+	require.ErrorIs(t, err, errUnseekable)
+	require.Empty(t, s.written())
+	again := s.newMessage("a", -1, []byte("again"))
+	defer s.cc.ReleaseMessage(again)
+	require.NoError(t, s.cc.WriteMessage(again))
+	require.Equal(t, []byte("again"), s.unprotect(s.written()[0], exchange, true).Payload)
+}
+
+// The handler of a plaintext request may pass on a protected response, as a
+// proxy does.
+func TestHandlerPassesOnProtectedResponse(t *testing.T) {
+	s := newOtherExchangeScope(t, true, true)
+	s.set = func() *pool.Message {
+		msg := s.newMessage(otherExchangeRequestToken, -1, []byte("ciphertext"))
+		msg.SetOptionBytes(message.OSCORE, nil)
+		return msg
+	}
+	s.receive(message.Message{Code: codes.GET, Token: message.Token(otherExchangeRequestToken)}, false)
+	require.Len(t, s.written(), 1)
+	require.True(t, s.written()[0].HasOption(message.OSCORE))
+	payload, err := s.written()[0].ReadBody()
+	require.NoError(t, err)
+	require.Equal(t, []byte("ciphertext"), payload)
+	require.Zero(t, s.reported)
+}

@@ -20,7 +20,7 @@ func (b *Engine[C]) Handle(w *responsewriter.ResponseWriter[C], r *pool.Message,
 		return false
 	}
 	if observe, err := r.Observe(); err == nil && observe == 1 {
-		b.CancelQBlockObservation(r.Token(), remoteAddr)
+		b.cancelQObservationOf(r, remoteAddr, true)
 	}
 	if b.q1ResponseContinuation(w, r, maxSZX, remoteAddr) {
 		return true

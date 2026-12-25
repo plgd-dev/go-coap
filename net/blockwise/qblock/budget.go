@@ -150,6 +150,7 @@ func (b *Engine[C]) CloseQBlockTransfers() {
 	b.q2SendMu.Lock()
 	b.q2Closed = true
 	clear(b.qCanceledObservations)
+	clear(b.qRenewals)
 	for key := range b.qObservations {
 		b.qReleaseObservation()
 		delete(b.qObservations, key)

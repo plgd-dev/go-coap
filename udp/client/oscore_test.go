@@ -69,7 +69,7 @@ func TestObserveCancellationRequiresMatchingRegistrationOptions(t *testing.T) {
 	require.NoError(t, err)
 	cc := &Conn{
 		oscoreObservations: map[string]udpOSCORERequestContext{
-			token: {options: registrationOptions, exchange: observeExchange},
+			token: {options: registrationOptions, exchange: observeExchange, arrival: 1},
 		},
 	}
 	req := pool.NewMessage(context.Background())
@@ -80,7 +80,8 @@ func TestObserveCancellationRequiresMatchingRegistrationOptions(t *testing.T) {
 	}
 	req.SetMessage(message.Message{Code: codes.GET, Token: message.Token(token), Options: cancellationOptions})
 	resp.SetCode(codes.Content)
-	binding := udpOSCORERequestContext{options: cancellationOptions}
+	// The cancellation arrives after the registration.
+	binding := udpOSCORERequestContext{options: cancellationOptions, arrival: 2}
 	require.NoError(t, cc.updateOSCOREObservationForResponse(req, resp, binding))
 	if _, exists := cc.oscoreObservations[token]; !exists {
 		t.Fatal("cancellation with different request options removed the Observe registration")
@@ -1880,7 +1881,8 @@ func TestOSCOREMessageTransformsPreserveControlMessage(t *testing.T) {
 		IfIndex: 7,
 	}
 	notification.SetControlMessage(notificationControl)
-	require.NoError(t, cc.protectObservationResponse(notification))
+	_, err = cc.protectObservationResponse(notification)
+	require.NoError(t, err)
 	require.Same(t, notificationControl, notification.ControlMessage(), "notification protection must preserve selected egress metadata")
 }
 

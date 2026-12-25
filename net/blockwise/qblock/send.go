@@ -43,6 +43,11 @@ type q2SendTransfer struct {
 	// registration claimed until the registration takes the slot over.
 	// Retiring the transfer releases that slot.
 	heldObservationSlot bool
+	// finalPending marks the transfer of a final notification until its first
+	// payload was sent or found not sent, which lets the observation go on. It
+	// is kept with its observation slot until then, but without its body once
+	// expired (expireQ2SenderLocked).
+	finalPending bool
 	// observation is the registration whose notification, with an Observe
 	// option, the transfer carries, or nil.
 	observation *qObservation
@@ -506,7 +511,7 @@ func (b *Engine[C]) prepareQ2ObservationRequest(r *pool.Message, remoteAddr net.
 		return
 	}
 	if observe != 0 {
-		b.CancelQBlockObservation(r.Token(), remoteAddr)
+		b.cancelQObservationOf(r, remoteAddr, true)
 		return
 	}
 	b.q2SendMu.Lock()
@@ -744,6 +749,25 @@ func (b *Engine[C]) removeQ2SenderLocked(key string) {
 	b.q2SendBytes -= transfer.size
 	b.qReleaseResponse(transfer)
 	b.cc.ReleaseMessage(transfer.message)
+}
+
+// expireQ2SenderLocked removes transfer, the expired one of key. That of a final
+// notification whose first payload is still being sent only loses its body: the
+// observation goes on, in the slot that transfer holds, if that payload is not
+// sent. q2SendMu must be held.
+func (b *Engine[C]) expireQ2SenderLocked(key string, transfer *q2SendTransfer) {
+	if !transfer.finalPending {
+		b.removeQ2SenderLocked(key)
+		return
+	}
+	if transfer.quotaLent {
+		// A replacement took over the bytes.
+		return
+	}
+	transfer.message.SetBody(nil)
+	b.q2SendBytes -= transfer.size
+	b.qReleaseBytes(transfer.size)
+	transfer.size = 0
 }
 
 // loadQ2Response returns the response to a Q-Block2 request, built from the
@@ -1333,7 +1357,7 @@ func (b *Engine[C]) buildQBlock2ResponseFrom(ctx context.Context, key string, to
 		return nil, nil, errQBlock2ResponseNotFound
 	}
 	if !transfer.expires.After(time.Now()) {
-		b.removeQ2SenderLocked(key)
+		b.expireQ2SenderLocked(key, transfer)
 		return nil, nil, errQBlock2ResponseNotFound
 	}
 	// A payload of a notification carries its registration, so that a Reset

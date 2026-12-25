@@ -13,11 +13,13 @@ import (
 	"time"
 
 	"github.com/plgd-dev/go-coap/v3/internal/observationinstance"
+	"github.com/plgd-dev/go-coap/v3/internal/protectedtokens"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
 	"github.com/plgd-dev/go-coap/v3/net/blockwise"
 	"github.com/plgd-dev/go-coap/v3/net/blockwise/qblock"
+	"github.com/plgd-dev/go-coap/v3/net/client"
 	"github.com/plgd-dev/go-coap/v3/net/observation"
 	"github.com/plgd-dev/go-coap/v3/net/oscore"
 	"github.com/plgd-dev/go-coap/v3/udp/coder"
@@ -911,7 +913,7 @@ func (cc *Conn) CancelObservationInstance(token message.Token, observation any) 
 	defer cc.oscoreMu.Unlock()
 	key := string(token)
 	if observation == nil {
-		delete(cc.oscoreObservations, key)
+		cc.cancelPeerObservationLocked(key)
 		if exchange, ok := cc.oscoreExchanges[key]; ok && exchange.observe {
 			exchange.expires = time.Now().Add(ExchangeLifetime)
 			cc.oscoreExchanges[key] = exchange
@@ -919,6 +921,33 @@ func (cc *Conn) CancelObservationInstance(token message.Token, observation any) 
 		return
 	}
 	cc.expireOSCOREObservationExchangesLocked(key, observation)
+}
+
+// cancelPeerObservationLocked ends the protected observation of key that the
+// peer registered, as CancelObservation does. oscoreMu must be held.
+func (cc *Conn) cancelPeerObservationLocked(key string) {
+	state, record := cc.protectedTokensLocked().Get(key, time.Now())
+	if observation, observed := cc.oscoreObservations[key]; observed {
+		delete(cc.oscoreObservations, key)
+		// A notification written afterwards is refused, not sent in
+		// plaintext. A request that waits for its answer, such as a
+		// deregistration or another registration, keeps its record.
+		cc.setObservationEndedLocked(key, observation)
+		return
+	}
+	// A final notification may be being written: the record is set again,
+	// so that the observation is not put back if that notification is not
+	// sent (see answerLocked). The record of a deregistration that waits
+	// for its answer, e.g. as it came while the final notification was
+	// protected, is put back as it is, binding and expiry included: put back,
+	// it is still a record set since.
+	switch state {
+	case protectedtokens.Ended:
+		cc.protectedTokensLocked().SetEnded(key, record, time.Now())
+	case protectedtokens.Pending:
+		now := time.Now()
+		cc.protectedTokensLocked().Restore(key, cc.protectedTokensLocked().Snapshot(key, now), now)
+	}
 }
 
 // expireOSCOREObservationExchangesLocked lets the OSCORE exchanges of the
@@ -1289,7 +1318,17 @@ func (cc *Conn) SendQBlockAsync(msg *pool.Message, done func(error)) error {
 }
 
 // SendQBlock uses normal CON retransmission and NSTART handling. NON stays NON.
+// An error that comes before msg is written wraps client.RequestNotSentError. It
+// tells of msg only: earlier messages of its body may have been sent.
 func (cc *Conn) SendQBlock(msg *pool.Message) error {
+	if err := cc.prepareQBlock(msg); err != nil {
+		return &client.RequestNotSentError{Err: err}
+	}
+	return cc.writeMessage(msg)
+}
+
+// prepareQBlock checks that msg can be sent, and waits until its rate allows it.
+func (cc *Conn) prepareQBlock(msg *pool.Message) error {
 	if !cc.qBlockAllowed() {
 		return blockwise.ErrQBlockDisabled
 	}
@@ -1299,11 +1338,9 @@ func (cc *Conn) SendQBlock(msg *pool.Message) error {
 		return err
 	}
 	if msg.Type() == message.NonConfirmable {
-		if err := cc.qBlockProbeRate(msg); err != nil {
-			return err
-		}
+		return cc.qBlockProbeRate(msg)
 	}
-	return cc.writeMessage(msg)
+	return nil
 }
 
 func (cc *Conn) validateQBlockDatagram(msg *pool.Message) error {
@@ -1577,8 +1614,9 @@ func (cc *Conn) closeQBlocks() {
 // engine does for a confirmable notification that fails: a record bound to
 // its registration cancels only that registration (see
 // cancelQNotificationObservation), so forgetting the records here mainly
-// frees them early, and covers the records that do not know their
-// registration. The records are forgotten before the request is handled,
+// covers the records that do not know their registration. Those that do are
+// kept: a request of another OSCORE identity ends the observation only once it is
+// registered. The records are forgotten before the request is handled,
 // even if it then fails; a Reset to a non-confirmable notification may be
 // treated as lost anyway (RFC 7641 section 4.5), and the Reset to a
 // confirmable one still reaches its own exchange. Of a request sent in
@@ -1596,7 +1634,9 @@ func (cc *Conn) forgetQNotificationsOnObserveRequest(msg *pool.Message) {
 			return
 		}
 	}
-	cc.forgetQNotificationToken(msg.Token())
+	cc.qRoutesMu.Lock()
+	defer cc.qRoutesMu.Unlock()
+	cc.qNotifications.removeObservation(msg.Token(), blockwise.QBlockObservation{})
 }
 
 // ScheduleQBlock adds or replaces a bounded per-body deadline. One worker and
