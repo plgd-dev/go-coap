@@ -194,7 +194,7 @@ which verifies the address, so forged addresses take no slots; one that complete
 its handshake after the slots of its host have been taken is closed then.
 Pending handshakes are limited for the whole server only, not per host. A
 connection whose peer moves to another address (see [Peer address
-changes](#peer-address-changes)) stays counted for the host it had after its
+changes](#peer-address-changes)) stays counted for the host that made its
 handshake. Refusals are reported through the error callback with
 `ErrMaxConnectionsPerHostReached`, at most once per minute for all hosts
 together.

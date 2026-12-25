@@ -58,21 +58,29 @@ func requireClosed(t *testing.T, peer net.Conn) {
 	require.ErrorIs(t, err, io.EOF, "the refused connection was not closed")
 }
 
+func admit(h *Hosts, conn net.Conn) bool {
+	return h.Admit(conn, h.RemoteHost(conn))
+}
+
+func acquire(h *Hosts, conn net.Conn, server *Limiter) (release func()) {
+	return h.Acquire(conn, h.RemoteHost(conn), server)
+}
+
 func TestHosts(t *testing.T) {
 	var reported reports
 	h := NewHosts(1, reported.add)
 	server := New(0, reported.add)
 	first, _ := newRemoteConn(t, "192.0.2.1", 1)
-	require.True(t, h.Admit(first))
-	release := h.Acquire(first, server)
+	require.True(t, admit(h, first))
+	release := acquire(h, first, server)
 	require.NotNil(t, release)
 
 	// The host is full, whatever the port.
 	second, secondPeer := newRemoteConn(t, "192.0.2.1", 2)
-	require.False(t, h.Admit(second))
+	require.False(t, admit(h, second))
 	requireClosed(t, secondPeer)
 	third, thirdPeer := newRemoteConn(t, "192.0.2.1", 3)
-	require.Nil(t, h.Acquire(third, server))
+	require.Nil(t, acquire(h, third, server))
 	requireClosed(t, thirdPeer)
 	errs := reported.get()
 	require.Len(t, errs, 1, "refusals are reported at most once a minute")
@@ -80,10 +88,10 @@ func TestHosts(t *testing.T) {
 
 	// Another host is not.
 	other, _ := newRemoteConn(t, "192.0.2.2", 1)
-	require.True(t, h.Admit(other))
-	releaseOther := h.Acquire(other, server)
+	require.True(t, admit(h, other))
+	releaseOther := acquire(h, other, server)
 	require.NotNil(t, releaseOther)
-	require.False(t, h.Admit(hostAddrConn("192.0.2.2")))
+	require.False(t, admit(h, hostAddrConn("192.0.2.2")))
 	require.Len(t, reported.get(), 1, "refusals of all hosts together are reported at most once a minute")
 
 	// The slot is freed for the host that took it, although the connection has
@@ -91,12 +99,15 @@ func TestHosts(t *testing.T) {
 	first.remote = &net.UDPAddr{IP: net.ParseIP("192.0.2.3"), Port: 1}
 	release()
 	fourth, _ := newRemoteConn(t, "192.0.2.1", 4)
-	releaseFourth := h.Acquire(fourth, server)
+	releaseFourth := acquire(h, fourth, server)
 	require.NotNil(t, releaseFourth)
 
 	releaseFourth()
 	releaseOther()
 	require.Empty(t, h.active, "a host without connections is still tracked")
+
+	// A connection without a remote address is no exception.
+	require.True(t, admit(h, addrConn{}))
 }
 
 func TestHostsReportsAgainAfterAMinute(t *testing.T) {
@@ -112,8 +123,8 @@ func TestHostsZeroDisablesLimit(t *testing.T) {
 	server := New(0, nil)
 	for i := range 10 {
 		conn, _ := newRemoteConn(t, "192.0.2.1", i+1)
-		require.True(t, h.Admit(conn))
-		require.NotNil(t, h.Acquire(conn, server))
+		require.True(t, admit(h, conn))
+		require.NotNil(t, acquire(h, conn, server))
 	}
 	require.Empty(t, h.active)
 }
@@ -152,7 +163,7 @@ func TestHostsAcquireAtOnceTakesNoMoreThanTheLimit(t *testing.T) {
 			go func() {
 				defer wg.Done()
 				<-start
-				if h.Acquire(hostAddrConn("192.0.2.1"), server) != nil {
+				if acquire(h, hostAddrConn("192.0.2.1"), server) != nil {
 					taken.Add(1)
 				}
 			}()
@@ -169,7 +180,7 @@ func TestHostsAcquireAtOnceTakesNoMoreThanTheLimit(t *testing.T) {
 func TestHostsReleaseFreesTheHostFirst(t *testing.T) {
 	h := NewHosts(1, func(error) {})
 	server := New(1, func(error) {})
-	release := h.Acquire(hostAddrConn("192.0.2.1"), server)
+	release := acquire(h, hostAddrConn("192.0.2.1"), server)
 	require.NotNil(t, release)
 
 	// While this is held the slot of the server cannot be freed.
@@ -181,7 +192,7 @@ func TestHostsReleaseFreesTheHostFirst(t *testing.T) {
 		defer close(released)
 		release()
 	}()
-	require.Eventually(t, func() bool { return h.Admit(hostAddrConn("192.0.2.1")) }, 5*time.Second, time.Millisecond,
+	require.Eventually(t, func() bool { return admit(h, hostAddrConn("192.0.2.1")) }, 5*time.Second, time.Millisecond,
 		"the slot of the host was not freed before the one of the server")
 	unlock()
 	<-released

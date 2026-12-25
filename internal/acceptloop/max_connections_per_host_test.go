@@ -43,15 +43,20 @@ func (c *hostConn) Close() error {
 }
 
 // handshakingConn is a hostConn that has a handshake, which it counts and which
-// lasts until finish, if set, is closed.
+// lasts until finish, if set, is closed. If movesTo is set, its peer has moved
+// there when the handshake returns.
 type handshakingConn struct {
 	*hostConn
 	handshakes atomic.Uint32
 	finish     chan struct{}
+	movesTo    net.Addr
 }
 
 func (c *handshakingConn) HandshakeContext(ctx context.Context) error {
 	c.handshakes.Add(1)
+	if c.movesTo != nil {
+		c.remote = c.movesTo
+	}
 	if c.finish == nil {
 		return nil
 	}
@@ -76,12 +81,14 @@ func newTestLoop(limits Limits, errs func(error)) *loop {
 
 // hasFreeSlot reports whether a new connection of the host would be admitted.
 func hasFreeSlot(l *loop, ip string) bool {
-	return l.hosts.Admit(newHostConn(ip))
+	conn := newHostConn(ip)
+	return l.hosts.Admit(conn, l.hosts.RemoteHost(conn))
 }
 
 // take takes the slots of a new connection of the host.
 func take(l *loop, ip string) (release func()) {
-	return l.acquire(newHostConn(ip))
+	conn := newHostConn(ip)
+	return l.acquire(conn, l.hosts.RemoteHost(conn))
 }
 
 func receive[T any](t *testing.T, ch <-chan T) T {
@@ -113,7 +120,7 @@ func TestRefusalAtServerLimitHoldsNoHostSlot(t *testing.T) {
 	refused.onClose = func() {
 		require.True(t, hasFreeSlot(l, refusedHost), "held a slot of its host while it was closed")
 	}
-	require.Nil(t, l.acquire(refused))
+	require.Nil(t, l.acquire(refused, l.hosts.RemoteHost(refused)))
 	require.True(t, refused.closed.Load())
 	require.Len(t, reported, 1)
 	require.ErrorIs(t, reported[0], coapNet.ErrMaxConnectionsReached)
@@ -162,4 +169,25 @@ func TestHostLimitCheckedAgainAfterWaitingForSlot(t *testing.T) {
 	close(pending.finish)
 	l.wg.Wait()
 	require.Zero(t, conn.handshakes.Load(), "a host at its limit cost a handshake")
+}
+
+// With a DTLS connection ID a peer may move to another address as soon as its
+// handshake has completed. Its connection counts for the host that made the
+// handshake, not for one whose address was never verified.
+func TestConnectionCountsForHostOfItsHandshake(t *testing.T) {
+	const host, movedTo = "192.0.2.1", "192.0.2.2"
+	l := newTestLoop(Limits{MaxConnectionsPerHost: 1}, func(error) {})
+	serving, finish := make(chan struct{}), make(chan struct{})
+	l.cfg.Serve = func(net.Conn) {
+		close(serving)
+		<-finish
+	}
+	conn := &handshakingConn{hostConn: newHostConn(host), movesTo: hostAddr(movedTo)}
+	require.True(t, l.start(context.Background(), context.Background(), conn))
+	receive(t, serving)
+	require.True(t, hasFreeSlot(l, movedTo), "counted for the address the peer moved to")
+	require.False(t, hasFreeSlot(l, host), "not counted for the host of the handshake")
+	close(finish)
+	l.wg.Wait()
+	require.True(t, hasFreeSlot(l, host))
 }

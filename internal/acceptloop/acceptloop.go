@@ -146,7 +146,8 @@ func (l *loop) start(ctx, waitCtx context.Context, rw net.Conn) bool {
 	// Refused before the wait below, which would keep it open while the server
 	// is full, and before it is admitted to the handshakes, where it could
 	// evict the pending one of another host.
-	if !l.hosts.Admit(rw) {
+	host := l.hosts.RemoteHost(rw)
+	if !l.hosts.Admit(rw, host) {
 		return true
 	}
 	// The free slot seen before Accept may have been taken while Accept was
@@ -160,7 +161,7 @@ func (l *loop) start(ctx, waitCtx context.Context, rw net.Conn) bool {
 	h, ok := rw.(handshake.Conn)
 	if !ok {
 		// No handshake: take the slot here, so that the next WaitFree sees it.
-		if release := l.acquire(rw); release != nil {
+		if release := l.acquire(rw, host); release != nil {
 			l.wg.Add(1)
 			go func() {
 				defer l.wg.Done()
@@ -173,7 +174,7 @@ func (l *loop) start(ctx, waitCtx context.Context, rw net.Conn) bool {
 	// The wait can be long, and the host may have reached its limit meanwhile:
 	// checked again, which avoids a handshake that would be thrown away and
 	// could evict a pending one of another host.
-	if !l.hosts.Admit(rw) {
+	if !l.hosts.Admit(rw, host) {
 		return true
 	}
 	attempt := l.pending.Admit(ctx, h)
@@ -184,17 +185,17 @@ func (l *loop) start(ctx, waitCtx context.Context, rw net.Conn) bool {
 	l.wg.Add(1)
 	go func() {
 		defer l.wg.Done()
-		l.serve(rw, attempt)
+		l.serve(rw, host, attempt)
 	}()
 	return true
 }
 
-func (l *loop) serve(rw net.Conn, attempt *handshake.Attempt) {
+func (l *loop) serve(rw net.Conn, host string, attempt *handshake.Attempt) {
 	if err := attempt.Run(l.cfg.HandshakeTimeout); err != nil {
 		l.cfg.Errors(fmt.Errorf("%v: handshake failed: %w", rw.RemoteAddr(), err))
 		return
 	}
-	release := l.acquire(rw)
+	release := l.acquire(rw, host)
 	if release == nil {
 		return
 	}
@@ -202,9 +203,9 @@ func (l *loop) serve(rw net.Conn, attempt *handshake.Attempt) {
 	l.cfg.Serve(rw)
 }
 
-// acquire takes a slot of the server and one of the remote host of rw, and
+// acquire takes a slot of the server and one of host, the remote host of rw, and
 // returns the function that frees both. If one of them is not free, it closes
 // rw, reports the refusal and returns nil.
-func (l *loop) acquire(rw net.Conn) (release func()) {
-	return l.hosts.Acquire(rw, l.limit)
+func (l *loop) acquire(rw net.Conn, host string) (release func()) {
+	return l.hosts.Acquire(rw, host, l.limit)
 }
