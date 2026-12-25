@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/plgd-dev/go-coap/v3/internal/observationinstance"
+	"github.com/plgd-dev/go-coap/v3/internal/protectedtokens"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
@@ -911,7 +912,15 @@ func (cc *Conn) CancelObservationInstance(token message.Token, observation any) 
 	defer cc.oscoreMu.Unlock()
 	key := string(token)
 	if observation == nil {
-		delete(cc.oscoreObservations, key)
+		if _, observed := cc.oscoreObservations[key]; observed {
+			delete(cc.oscoreObservations, key)
+			// A notification written afterwards is refused, not sent in
+			// plaintext. A deregistration that waits for its answer keeps
+			// its record.
+			if state, _ := cc.protectedTokensLocked().Get(key, time.Now()); state != protectedtokens.Pending {
+				cc.protectedTokensLocked().SetEnded(key, time.Now())
+			}
+		}
 		if exchange, ok := cc.oscoreExchanges[key]; ok && exchange.observe {
 			exchange.expires = time.Now().Add(ExchangeLifetime)
 			cc.oscoreExchanges[key] = exchange

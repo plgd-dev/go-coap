@@ -370,6 +370,8 @@ type recordingSession struct {
 	done           chan struct{}
 	writeErr       error
 	writeErrorHook func()
+	// writeHook, if set, is called with each message before it is recorded.
+	writeHook func(*pool.Message)
 }
 
 func newRecordingSession() *recordingSession {
@@ -400,6 +402,11 @@ func (s *recordingSession) LocalAddr() net.Addr {
 func (s *recordingSession) NetConn() net.Conn { return nil }
 func (s *recordingSession) WriteMessage(req *pool.Message) error {
 	s.mu.Lock()
+	if hook := s.writeHook; hook != nil {
+		s.mu.Unlock()
+		hook(req)
+		s.mu.Lock()
+	}
 	if s.writeErr != nil {
 		err := s.writeErr
 		hook := s.writeErrorHook

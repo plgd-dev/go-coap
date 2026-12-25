@@ -297,6 +297,33 @@ returned context before dispatching: it is non-nil for a successfully
 authenticated OSCORE request and nil for a plaintext request. Otherwise, use
 separate endpoints when some resources must not accept plaintext.
 
+A response that the application writes with `WriteMessage` outside the
+handler, such as a separate response (RFC 7252 section 5.2.2) or an Observe
+notification, is protected for the protected request it answers. The
+connection remembers, for EXCHANGE_LIFETIME, the tokens of requests whose
+handler has not answered them, of protected requests that were answered, and
+of protected observations that ended: deregistered, canceled with
+`CancelObservation` or ended by a final notification. It keeps up to
+`MaxOSCOREProtectedTokens` of each kind per connection, the oldest being
+forgotten first. Such a response is never sent in plaintext: `WriteMessage`
+returns an error wrapping `oscore.ErrOSCORERequired` when the protected
+exchange of its token has ended, and, with `PlaintextDisabled`, when it
+answers no protected request the connection knows. With `PlaintextAllowed`, a
+response whose token the connection no longer remembers is sent as it is.
+
+As `WriteMessage` knows a request only by its token, a separate response
+answers the latest protected request with that token, so a peer must not reuse
+a token while an earlier request with it waits for its answer. With
+`PlaintextAllowed` this also covers plaintext requests that someone injects
+from the address of the peer: use `PlaintextDisabled` where that is possible. A plaintext
+request with the token of a protected request that waits for its answer, or of
+a protected observation, is dropped and reported to the error callback, and when a
+plaintext and then a protected request with the same token both wait for their
+answers, a response written for the token is refused. After a protected
+exchange has ended, a plaintext request that reuses its token is answered by
+its handler, but a separate response to it is refused until the token is
+forgotten.
+
 Once an OSCORE option is present, malformed messages, unknown contexts,
 authentication failures, and replays are rejected; they are never retried as
 plaintext. Outgoing requests with multiple configured contexts require an
