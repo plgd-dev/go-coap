@@ -49,7 +49,9 @@ func (e *responseError) Unwrap() error { return e.err }
 // Non-confirmable one; over UDP not to a request that may have been sent to
 // a group. A response whose Code is not a 4.xx or 5.xx code is not sent, and
 // err is handled as if returned alone. Only errors returned by an
-// IncomingRequestHook are answered this way.
+// IncomingRequestHook are answered this way: a response carried by an error
+// of an application adapter, such as a ReplayWindowStore, is ignored, and the
+// error is handled like any other processing error.
 func WithErrorResponse(err error, response ErrorResponse) error {
 	if err == nil {
 		err = errors.New("request rejected")
@@ -60,6 +62,8 @@ func WithErrorResponse(err error, response ErrorResponse) error {
 
 // ErrorResponseFrom returns a copy of the response carried by an error from
 // WithErrorResponse, if err carries one with a 4.xx or 5.xx code.
+// It inspects all of err, whatever returned it; the transports apply it only
+// to the error of an IncomingRequestHook.
 func ErrorResponseFrom(err error) (ErrorResponse, bool) {
 	var e *responseError
 	if !errors.As(err, &e) || e.response.Code < codes.BadRequest || e.response.Code >= 192 {

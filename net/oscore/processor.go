@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/plgd-dev/go-coap/v3/internal/oscoreorigin"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	pkgMath "github.com/plgd-dev/go-coap/v3/pkg/math"
@@ -40,7 +41,9 @@ var (
 	// Running the hook again for a copy of the request would answer
 	// differently, so UDP treats the failure as a hook error response with
 	// ErrorResponse.Retain: a retransmission gets the cached response, or
-	// none, and the hook does not run again.
+	// none, and the hook does not run again. UDP honours it only when it
+	// is wrapped by the hook or the Processor, not by an application
+	// adapter, such as a ReplayWindowStore.
 	ErrCombinedRequestFailed = errors.New("combined request failed after its EDHOC part changed the hook state")
 )
 
@@ -744,12 +747,16 @@ func (p *Processor) ProcessIncomingRequest(request message.Message) (message.Mes
 }
 
 // combinedRequestError returns err, wrapping ErrCombinedRequestFailed when
-// the IncomingRequestHook processed the EDHOC option of the request.
+// the IncomingRequestHook processed the EDHOC option of the request. Only
+// ErrCombinedRequestFailed is marked as trusted, so that the transports keep
+// the request recorded, while err, which may come from an application
+// adapter such as a replay window store, is not trusted to carry a hook
+// error response.
 func combinedRequestError(combined bool, err error) error {
 	if !combined {
 		return err
 	}
-	return fmt.Errorf("%w: %w", ErrCombinedRequestFailed, err)
+	return fmt.Errorf("%w: %w", oscoreorigin.Mark(ErrCombinedRequestFailed), err)
 }
 
 func classifyLocalFault(err error) error {
@@ -775,7 +782,11 @@ func (p *Processor) runIncomingHook(request message.Message) (message.Message, e
 		hooked.Options = CloneOptions(request.Options)
 		hooked, err := p.incomingHook(p, hooked)
 		if err != nil {
-			return message.Message{}, classifyLocalFault(err)
+			// The mark lets the transports trust an error response or
+			// ErrCombinedRequestFailed in the error the hook returns,
+			// including one from an adapter the hook itself called, and not
+			// ones in errors that application adapters return elsewhere.
+			return message.Message{}, oscoreorigin.Mark(classifyLocalFault(err))
 		}
 		request.Options, request.Payload = hooked.Options, hooked.Payload
 	}

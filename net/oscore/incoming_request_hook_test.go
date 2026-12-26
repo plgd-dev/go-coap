@@ -3,10 +3,12 @@ package oscore
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
 
+	"github.com/plgd-dev/go-coap/v3/internal/oscoreorigin"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 )
@@ -655,4 +657,102 @@ func TestIncomingRequestHookReplacesPeerContext(t *testing.T) {
 	if _, _, err := processor.ProtectRequest(message.Message{Code: codes.GET, Token: message.Token{8}}); err != nil {
 		t.Errorf("outgoing request after two handshakes: %v", err)
 	}
+}
+
+type errorReplayStore struct {
+	saveErr error
+}
+
+func (s errorReplayStore) Load() (ReplayWindowState, error) { return ReplayWindowState{}, nil }
+
+func (s errorReplayStore) Save(ReplayWindowState) error { return s.saveErr }
+
+// The transports trust only an error response attached by the hook, and the
+// Processor's own ErrCombinedRequestFailed, not ones carried by an error of
+// an application adapter such as a replay window store.
+func TestProcessorMarksOnlyHookErrorsAsTrusted(t *testing.T) {
+	response := ErrorResponse{Code: codes.Forbidden}
+	t.Run("hook error", func(t *testing.T) {
+		client, _ := pairedContexts(t, 0, 0)
+		processor, err := NewProcessor(ProcessorConfig{
+			PlaintextPolicy: PlaintextDisabled,
+			IncomingRequestHook: func(*Processor, message.Message) (message.Message, error) {
+				return message.Message{}, WithErrorResponse(errors.New("x"), response)
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		request, _ := combinedRequest(t, client, message.Message{Code: codes.GET, Token: message.Token{1}})
+		_, _, _, err = processor.ProcessIncomingRequest(request)
+		trusted := oscoreorigin.Trusted(err)
+		if trusted == nil {
+			t.Fatalf("hook error %v is not trusted", err)
+		}
+		if got, ok := ErrorResponseFrom(trusted); !ok || got.Code != response.Code {
+			t.Fatalf("ErrorResponseFrom(trusted) = %v, %v, want %v", got, ok, response.Code)
+		}
+	})
+	t.Run("replay store error in a combined request", func(t *testing.T) {
+		client, _ := pairedContexts(t, 0, 0)
+		established, err := NewContext(ContextConfig{
+			UnsafeVolatileSenderSequence: true,
+			MasterSecret:                 mustHex(t, "0102030405060708090a0b0c0d0e0f10"),
+			SenderID:                     []byte{1},
+			RecipientID:                  []byte{0},
+			ReplayWindowStore: errorReplayStore{saveErr: WithErrorResponse(
+				fmt.Errorf("%w", ErrCombinedRequestFailed), response)},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		processor, err := NewProcessor(ProcessorConfig{
+			PlaintextPolicy:     PlaintextDisabled,
+			IncomingRequestHook: edhocHook(established),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		request, _ := combinedRequest(t, client, message.Message{Code: codes.GET, Token: message.Token{1}})
+		_, _, _, err = processor.ProcessIncomingRequest(request)
+		if !IsInternalProcessingError(err) {
+			t.Fatalf("ProcessIncomingRequest error %v is not an internal fault", err)
+		}
+		trusted := oscoreorigin.Trusted(err)
+		if !errors.Is(trusted, ErrCombinedRequestFailed) {
+			t.Fatalf("Trusted(%v) = %v, want ErrCombinedRequestFailed", err, trusted)
+		}
+		if _, ok := ErrorResponseFrom(trusted); ok {
+			t.Fatalf("replay store error response of %v is trusted", err)
+		}
+	})
+	t.Run("replay store error", func(t *testing.T) {
+		client, _ := pairedContexts(t, 0, 0)
+		server, err := NewContext(ContextConfig{
+			UnsafeVolatileSenderSequence: true,
+			MasterSecret:                 mustHex(t, "0102030405060708090a0b0c0d0e0f10"),
+			SenderID:                     []byte{1},
+			RecipientID:                  []byte{0},
+			ReplayWindowStore: errorReplayStore{saveErr: WithErrorResponse(
+				fmt.Errorf("%w", ErrCombinedRequestFailed), response)},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		processor, err := NewProcessor(ProcessorConfig{PlaintextPolicy: PlaintextDisabled, Contexts: []*Context{server}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		request, _, err := client.ProtectRequest(message.Message{Code: codes.GET, Token: message.Token{1}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _, _, err = processor.ProcessIncomingRequest(request)
+		if err == nil {
+			t.Fatal("ProcessIncomingRequest succeeded with a failing replay store")
+		}
+		if trusted := oscoreorigin.Trusted(err); trusted != nil {
+			t.Fatalf("replay store error %v is trusted as %v", err, trusted)
+		}
+	})
 }

@@ -901,6 +901,69 @@ func TestInternalTCPOSCOREReplayStoreFailureIsDropped(t *testing.T) {
 	}
 }
 
+// An error response attached to a replay store error is not one of an
+// IncomingRequestHook, so it is not sent, as OSCORE error responses are
+// disabled.
+func TestTCPOSCOREReplayStoreErrorResponseIsNotSent(t *testing.T) {
+	const masterSecret = "TCP replay store fault origin"
+	clientContext, err := oscore.NewContext(oscore.ContextConfig{
+		UnsafeVolatileSenderSequence: true,
+		AcceptReplayStateLoss:        true,
+		MasterSecret:                 []byte(masterSecret),
+		SenderID:                     []byte("client"),
+		RecipientID:                  []byte("server"),
+	})
+	require.NoError(t, err)
+	storeErr := oscore.WithErrorResponse(errors.New("x"), oscore.ErrorResponse{Code: codes.Forbidden})
+	serverContext, err := oscore.NewContext(oscore.ContextConfig{
+		UnsafeVolatileSenderSequence: true,
+		MasterSecret:                 []byte(masterSecret),
+		SenderID:                     []byte("server"),
+		RecipientID:                  []byte("client"),
+		ReplayWindowStore:            failingTCPOSCOREReplayStore{saveErr: storeErr},
+	})
+	require.NoError(t, err)
+	processor, err := oscore.NewProcessor(oscore.ProcessorConfig{Contexts: []*oscore.Context{serverContext}})
+	require.NoError(t, err)
+
+	serverConn, peerConn := net.Pipe()
+	defer serverConn.Close()
+	defer peerConn.Close()
+	session := &Session{
+		connection:  coapNet.NewConn(serverConn),
+		messagePool: pool.New(0, 0),
+		errors:      func(error) {},
+	}
+	cc := &Conn{oscoreProcessor: processor, oscoreErrorResponses: false, session: session}
+	protected, _, err := clientContext.ProtectRequest(message.Message{
+		Code: codes.GET, Token: message.Token{0x42},
+	})
+	require.NoError(t, err)
+	request := pool.NewMessage(context.Background())
+	request.SetMessage(protected)
+
+	type result struct {
+		drop bool
+		err  error
+	}
+	handled := make(chan result, 1)
+	go func() {
+		drop, handleErr := session.handleReceivedRequest(cc, request, 0)
+		handled <- result{drop: drop, err: handleErr}
+	}()
+	require.NoError(t, peerConn.SetReadDeadline(time.Now().Add(250*time.Millisecond)))
+	var responseByte [1]byte
+	_, readErr := peerConn.Read(responseByte[:])
+	require.Error(t, readErr, "an error response from a replay store must not be sent")
+	select {
+	case r := <-handled:
+		require.NoError(t, r.err)
+		require.True(t, r.drop)
+	case <-time.After(time.Second):
+		require.FailNow(t, "TCP request processing did not finish")
+	}
+}
+
 func TestFailedTCPOSCOREWriteDoesNotRollbackReplacement(t *testing.T) {
 	makeExchange := func(secret string) (*oscore.Context, oscore.Exchange) {
 		securityContext, err := oscore.NewContext(oscore.ContextConfig{
