@@ -5,11 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"sync"
-	"time"
 
 	"github.com/plgd-dev/go-coap/v3/internal/acceptloop"
-	"github.com/plgd-dev/go-coap/v3/internal/stoponcancel"
+	"github.com/plgd-dev/go-coap/v3/internal/connserver"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
 	coapNet "github.com/plgd-dev/go-coap/v3/net"
@@ -33,6 +31,10 @@ import (
 // Serve returns. Any other error is reported, and the next accept waits (5 ms,
 // doubling up to 1 s). Done, if the listener has it, also ends that wait;
 // otherwise a listener closed during it is noticed only at the next accept.
+//
+// Close must not call Stop of the server, nor wait for the connections or
+// handlers of the server: Stop waits for that Close, so both would deadlock
+// (see Server.Stop).
 type Listener interface {
 	Close() error
 	AcceptWithContext(ctx context.Context) (net.Conn, error)
@@ -47,10 +49,8 @@ var ErrServerClosed = coapNet.ErrServerClosed
 var ErrMaxConnectionsReached = coapNet.ErrMaxConnectionsReached
 
 type Server struct {
-	listenMutex sync.Mutex
-	listen      Listener
-	// served is set by the first Serve: a server serves once (ErrServerClosed).
-	served bool
+	// core serves the listener once and closes it.
+	core   connserver.Server
 	ctx    context.Context
 	cancel context.CancelFunc
 	cfg    *Config
@@ -109,26 +109,6 @@ func New(opt ...Option) *Server {
 	}
 }
 
-func (s *Server) checkAndSetListener(l Listener) error {
-	s.listenMutex.Lock()
-	defer s.listenMutex.Unlock()
-	// A server serves once: the end of Serve stops it for good.
-	if s.served || s.ctx.Err() != nil {
-		return ErrServerClosed
-	}
-	s.served = true
-	s.listen = l
-	return nil
-}
-
-func (s *Server) popListener() Listener {
-	s.listenMutex.Lock()
-	defer s.listenMutex.Unlock()
-	l := s.listen
-	s.listen = nil
-	return l
-}
-
 // checkAcceptError returns what the accept loop does after an accept that
 // returned err. An error of an open listener is reported, and the next accept
 // waits (acceptloop.Backoff): a TCP or TLS listener fails because of the
@@ -157,20 +137,9 @@ func (s *Server) checkAcceptError(err error) acceptloop.Action {
 
 func (s *Server) serveConnection(connections *connections.Connections, rw net.Conn) {
 	inactivityMonitor := s.cfg.CreateInactivityMonitor()
-	requestMonitor := s.cfg.RequestMonitor
-	conn := coapNet.NewConnWithErrors(rw, func(err error) {
-		s.reportCloseError(fmt.Errorf("tcp: %v: %w", rw.RemoteAddr(), err))
-	})
-	cc := s.createConn(conn, inactivityMonitor, requestMonitor)
-	if s.cfg.OnNewConn != nil {
-		s.cfg.OnNewConn(cc)
-	}
-	connections.Store(cc)
-	defer connections.Delete(cc)
-
-	if err := cc.Run(); err != nil {
-		s.cfg.Errors(fmt.Errorf("%v: %w", cc.RemoteAddr(), err))
-	}
+	conn := coapNet.NewConnWithErrors(rw, connserver.CloseErrors(s.reportCloseError, "tcp", rw))
+	cc := s.createConn(conn, inactivityMonitor, s.cfg.RequestMonitor)
+	connserver.ServeConn(connections, cc, s.cfg.OnNewConn, s.cfg.Errors)
 }
 
 // Serve accepts connections from l and serves them until Stop is called, the
@@ -185,47 +154,31 @@ func (s *Server) Serve(l Listener) error {
 		return errors.New("invalid blockwiseSZX")
 	}
 
-	err := s.checkAndSetListener(l)
-	if err != nil {
-		return err
-	}
-	defer func() {
-		s.Stop()
-	}()
-	// A cancelled server context stops the server as Stop does: Accept does
-	// not watch the context while it waits, so the listener must be closed to
-	// wake it. Serve waits for that Stop, so it reports nothing once Serve has
-	// returned.
-	defer stoponcancel.Start(s.ctx, s.Stop)()
-	var wg sync.WaitGroup
-	defer wg.Wait()
-
-	connections := connections.New()
-	s.cfg.PeriodicRunner(func(now time.Time) bool {
-		connections.CheckExpirations(now)
-		return s.ctx.Err() == nil
-	})
-	defer connections.Close()
-
-	serve := func(rw net.Conn) { s.serveConnection(connections, rw) }
-	acceptloop.Run(s.ctx, l, &wg, acceptloop.Config{Limits: s.cfg.acceptLimits(), CheckAcceptError: s.checkAcceptError, Errors: s.cfg.Errors, Serve: serve})
-	return nil
+	cfg := s.cfg.serveConfig()
+	cfg.Stop = s.Stop
+	cfg.CheckAcceptError = s.checkAcceptError
+	cfg.ServeConn = s.serveConnection
+	return s.core.Serve(s.ctx, l, cfg)
 }
 
 // Stop stops the server without waiting for Serve to return: it cancels the
 // server context, which refuses a later Serve (ErrServerClosed), and closes the
 // listener. Stop may be called repeatedly and concurrently. Only the first call
-// closes the listener, and unlike the UDP server's Stop, the other calls do not
-// wait for that close to finish.
+// closes the listener, and every call returns only once that close has
+// finished, so the port is free once any of them returns. Stop does not wait
+// for a close of the listener that the application started itself. The Close
+// of the listener passed to Serve must not call Stop: that Stop would wait
+// for the close it runs in and deadlock. Nor may that Close wait for the
+// connections or handlers of this server: a handler that calls Stop while
+// another Stop is closing the listener waits for that Close, which would wait
+// for the handler.
 func (s *Server) Stop() {
+	// Cancelling the context starts the Stop of the stoponcancel watcher of
+	// Serve, which may win the race for the listener. Every Stop therefore
+	// waits here for the first close; nothing in the close calls back into
+	// Stop, so a Stop called from Serve cannot deadlock on it.
 	s.cancel()
-	l := s.popListener()
-	if l == nil {
-		return
-	}
-	if err := l.Close(); err != nil {
-		s.cfg.Errors(fmt.Errorf("cannot close listener: %w", err))
-	}
+	s.core.CloseListener()
 }
 
 func (s *Server) createConn(connection *coapNet.Conn, inactivityMonitor client.InactivityMonitor, requestMonitor client.RequestMonitorFunc) *client.Conn {

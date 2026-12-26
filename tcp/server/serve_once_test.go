@@ -42,11 +42,7 @@ func TestServerServesOnce(t *testing.T) {
 		t.Helper()
 		served := make(chan error, 1)
 		go func() { served <- s.Serve(l) }()
-		require.Eventually(t, func() bool {
-			s.listenMutex.Lock()
-			defer s.listenMutex.Unlock()
-			return s.served
-		}, time.Second, time.Millisecond)
+		require.Eventually(t, s.core.Served, time.Second, time.Millisecond)
 		return served
 	}
 	t.Run("second Serve while serving", func(t *testing.T) {
@@ -55,9 +51,7 @@ func TestServerServesOnce(t *testing.T) {
 		require.ErrorIs(t, s.Serve(newBlockingListener()), ErrServerClosed)
 		// The refused Serve must leave the running one untouched.
 		require.NoError(t, s.ctx.Err())
-		s.listenMutex.Lock()
-		require.NotNil(t, s.listen)
-		s.listenMutex.Unlock()
+		require.NotNil(t, s.core.Listener())
 		select {
 		case err := <-served:
 			t.Fatalf("the running Serve returned %v", err)
