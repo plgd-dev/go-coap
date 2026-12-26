@@ -59,6 +59,8 @@ func TestTCPEDHOCCombinedRequestNotSentKeepsMessage3(t *testing.T) {
 	require.True(t, processor.HasPendingEDHOCMessage3(), "a request that was not sent must give message_3 back")
 
 	require.NoError(t, writeTCPEDHOCRequest(context.Background(), t, cc, message.Token{2}))
+	require.True(t, processor.HasPendingEDHOCMessage3(), "an unanswered request may still give message_3 back")
+	cc.abandonEDHOCMessage3(message.Token{2})
 	require.False(t, processor.HasPendingEDHOCMessage3())
 	require.Len(t, transport.writes, 1)
 	written := message.Message{Options: make(message.Options, 0, 16)}

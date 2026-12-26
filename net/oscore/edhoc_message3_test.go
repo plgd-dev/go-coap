@@ -428,7 +428,8 @@ func TestProtectRequestEDHOCCombinedPayloadTooLarge(t *testing.T) {
 }
 
 // TestProcessorHasPendingEDHOCMessage3 reports a pending message_3 of an
-// outgoing context until a request takes it.
+// outgoing context until the request that took it is answered: until then it
+// can be given back.
 func TestProcessorHasPendingEDHOCMessage3(t *testing.T) {
 	processor, err := NewProcessor(ProcessorConfig{SessionContextLimit: 4, SessionContextLifetime: time.Hour})
 	if err != nil {
@@ -449,11 +450,16 @@ func TestProcessorHasPendingEDHOCMessage3(t *testing.T) {
 	if !processor.HasPendingEDHOCMessage3() {
 		t.Fatal("the pending message_3 is not reported")
 	}
-	if _, _, err = client.ProtectRequest(message.Message{Code: codes.GET, Token: message.Token{1}}); err != nil {
+	_, exchange, err := client.ProtectRequest(message.Message{Code: codes.GET, Token: message.Token{1}})
+	if err != nil {
 		t.Fatal(err)
 	}
+	if !processor.HasPendingEDHOCMessage3() {
+		t.Fatal("message_3 is not reported while the request that took it may give it back")
+	}
+	exchange.Abandoned()
 	if processor.HasPendingEDHOCMessage3() {
-		t.Fatal("message_3 is reported after a request took it")
+		t.Fatal("message_3 is reported after the request that took it was abandoned")
 	}
 }
 
@@ -562,5 +568,107 @@ func TestEDHOCMessage3WaitHooks(t *testing.T) {
 	}
 	if after.Load() != 1 {
 		t.Fatalf("afterWait called %d times after the wait", after.Load())
+	}
+}
+
+// newEDHOCMessage3TestContext returns a context with a pending EDHOC
+// message_3.
+func newEDHOCMessage3TestContext(t *testing.T) *Context {
+	t.Helper()
+	client, err := NewContext(ContextConfig{
+		UnsafeVolatileSenderSequence: true,
+		AcceptReplayStateLoss:        true,
+		MasterSecret:                 mustHex(t, "0102030405060708090a0b0c0d0e0f10"),
+		SenderID:                     []byte{0},
+		RecipientID:                  []byte{1},
+		EDHOCMessage3:                []byte{0x41, 3},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return client
+}
+
+// TestEDHOCMessage3LateEndKeepsLaterWait: the end of the wait for a request
+// that carried message_3, such as its abandonment that read the request as a
+// carrier before Unsent gave message_3 back, does not end the wait for a
+// later request that took message_3 since.
+func TestEDHOCMessage3LateEndKeepsLaterWait(t *testing.T) {
+	client := newEDHOCMessage3TestContext(t)
+	request := message.Message{Code: codes.GET, Token: message.Token{1}}
+	_, first, err := client.ProtectRequest(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstWait, carried := first.edhocMessage3Wait()
+	if !carried {
+		t.Fatal("the first request did not carry message_3")
+	}
+	first.Unsent()
+	if protected, _, err := client.ProtectRequest(request); err != nil || !protected.Options.HasOption(message.EDHOC) {
+		t.Fatalf("the request after Unsent did not carry message_3: %v", err)
+	}
+	client.endEDHOCMessage3Wait(firstWait)
+	if _, _, err := client.ProtectRequest(request); !errors.Is(err, ErrEDHOCMessage3InFlight) {
+		t.Fatalf("%v, want ErrEDHOCMessage3InFlight: the late end released the wait for the later request", err)
+	}
+}
+
+// afterFuncRecordingContext records the callbacks context.AfterFunc
+// registers with it and unregisters, and never ends.
+type afterFuncRecordingContext struct {
+	context.Context
+	done       chan struct{}
+	registered atomic.Int32
+	stopped    atomic.Int32
+}
+
+func newAfterFuncRecordingContext() *afterFuncRecordingContext {
+	return &afterFuncRecordingContext{Context: context.Background(), done: make(chan struct{})}
+}
+
+func (c *afterFuncRecordingContext) Done() <-chan struct{} { return c.done }
+
+func (c *afterFuncRecordingContext) AfterFunc(func()) func() bool {
+	c.registered.Add(1)
+	return func() bool { return c.stopped.Add(1) == 1 }
+}
+
+// TestAbandonWhenDoneUnregistersOnceWaitEnds: the callback AbandonWhenDone
+// registers with a context that outlives the request, such as that of a
+// connection, is unregistered once the wait for the request ends, however it
+// ends, and none is registered after that.
+func TestAbandonWhenDoneUnregistersOnceWaitEnds(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		end  func(client *Context, exchange Exchange)
+	}{
+		{name: "not sent", end: func(_ *Context, exchange Exchange) { exchange.Unsent() }},
+		{name: "abandoned", end: func(_ *Context, exchange Exchange) { exchange.Abandoned() }},
+		{name: "answered", end: func(_ *Context, exchange Exchange) {
+			exchange.UnprotectedResponse(codes.BadRequest, nil)
+		}},
+		{name: "peer confirmed", end: func(client *Context, _ Exchange) { client.confirmPeer() }},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			client := newEDHOCMessage3TestContext(t)
+			_, exchange, err := client.ProtectRequest(message.Message{Code: codes.GET, Token: message.Token{1}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			connection := newAfterFuncRecordingContext()
+			exchange.AbandonWhenDone(connection)
+			if connection.registered.Load() != 1 || connection.stopped.Load() != 0 {
+				t.Fatalf("registered %d, stopped %d before the wait ended", connection.registered.Load(), connection.stopped.Load())
+			}
+			test.end(client, exchange)
+			if connection.stopped.Load() != 1 {
+				t.Fatalf("stopped %d times after the wait ended, want 1", connection.stopped.Load())
+			}
+			exchange.AbandonWhenDone(connection)
+			if connection.registered.Load() != 1 {
+				t.Fatalf("registered %d times after the wait ended, want 1", connection.registered.Load())
+			}
+		})
 	}
 }
