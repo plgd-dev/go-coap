@@ -81,20 +81,32 @@ type ResponseWriter[C Client] struct {
 }
 
 func New[C Client](response *pool.Message, cc C, requestOptions ...message.Option) *ResponseWriter[C] {
-	var noResponseValue *uint32
-	if len(requestOptions) > 0 {
-		reqOpts := message.Options(requestOptions)
-		v, err := reqOpts.GetUint32(message.NoResponse)
-		if err == nil {
-			noResponseValue = &v
-		}
-	}
-
 	return &ResponseWriter[C]{
 		response:        response,
 		cc:              cc,
-		noResponseValue: noResponseValue,
+		noResponseValue: noResponseValueOf(requestOptions),
 	}
+}
+
+func noResponseValueOf(requestOptions message.Options) *uint32 {
+	if len(requestOptions) == 0 {
+		return nil
+	}
+	v, err := requestOptions.GetUint32(message.NoResponse)
+	if err != nil {
+		return nil
+	}
+	return &v
+}
+
+// SetRequestOptions takes the No-Response option, which decides the
+// responses SetResponse suppresses, from requestOptions instead of from the
+// options New got. A connection uses it when the request it answers is
+// decrypted after the writer was created, as with OSCORE Outer Block-wise,
+// where No-Response is in the encrypted part of the request (RFC 8613,
+// Section 4.1). It does not change a response set earlier.
+func (r *ResponseWriter[C]) SetRequestOptions(requestOptions ...message.Option) {
+	r.noResponseValue = noResponseValueOf(requestOptions)
 }
 
 // SetResponse simplifies the setup of the response for the request. ETags must be set via options. For advanced setup, use Message().

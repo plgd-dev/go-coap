@@ -168,7 +168,12 @@ func (p *tcpOSCOREObservePeer) requireNoOSCOREState(t *testing.T) {
 	key := string(p.token)
 	p.cc.oscoreMu.Lock()
 	defer p.cc.oscoreMu.Unlock()
-	require.NotContains(t, p.cc.oscoreExchanges, key)
+	// The release keeps the exchange only until it expires, for an Observe
+	// cancellation that may follow (see releaseOSCOREObservationLocked).
+	if exchange, ok := p.cc.oscoreExchanges[key]; ok {
+		require.True(t, exchange.released, "the exchange of the ended observation must be released")
+		require.False(t, exchange.expires.IsZero(), "the released exchange must expire")
+	}
 	require.NotContains(t, p.cc.oscoreRequiredResponses, key)
 	require.NotContains(t, p.cc.oscoreRegistrationOwners, key)
 }
@@ -512,4 +517,153 @@ func TestTCPOSCOREObservationEndedBeforeOwnerLookupAfterOtherRegistrationGaveUp(
 	require.Zero(t, observe)
 	require.True(t, <-ended, "the observation did not end before its registration was sent")
 	p.requireNoOSCOREState(t)
+}
+
+// Observation.Cancel attaches its cancellation to the released registration.
+// The cancellation must not expire while Cancel waits for its response, even
+// past the OSCORE exchange timeout, and only start to expire once Cancel
+// ends.
+func TestTCPOSCOREObservationCancelKeepsCancellationWhileWaiting(t *testing.T) {
+	const exchangeTimeout = 200 * time.Millisecond
+	var clockMu sync.Mutex
+	clock := time.Now()
+	now := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return clock
+	}
+	advance := func(d time.Duration) time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		clock = clock.Add(d)
+		return clock
+	}
+	p := newTCPOSCOREObservePeer(t, func(cfg *Config) { cfg.OSCOREExchangeTimeout = exchangeTimeout })
+	p.cc.oscoreNow = now
+	key := string(p.token)
+	obs := p.observe(t)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	canceled := make(chan error, 1)
+	go func() { canceled <- obs.Cancel(ctx) }()
+	request, cancelExchange := p.request(t)
+	observe, err := request.Options.Observe()
+	require.NoError(t, err)
+	require.Equal(t, uint32(1), observe)
+
+	// Cancel waits past the exchange timeout, and the expiration check runs.
+	p.cc.CheckExpirations(advance(3 * exchangeTimeout))
+	exchange, ok := p.exchange(t)
+	require.True(t, ok, "the registration must be kept while Cancel waits")
+	require.True(t, exchange.pendingCancellation(now()),
+		"the cancellation must not expire while Cancel waits for its response")
+
+	p.respond(t, cancelExchange, codes.Content, false)
+	select {
+	case err := <-canceled:
+		require.NoError(t, err, "the protected response to the cancellation must complete Cancel")
+	case <-ctx.Done():
+		require.FailNow(t, "the protected response to the cancellation was refused")
+	}
+	p.cc.CheckExpirations(advance(3 * exchangeTimeout))
+	p.cc.oscoreMu.Lock()
+	defer p.cc.oscoreMu.Unlock()
+	require.NotContains(t, p.cc.oscoreExchanges, key)
+}
+
+// When Cancel ends without a response, the expiry of its cancellation starts,
+// so the entry does not stay forever.
+func TestTCPOSCOREObservationCancelStartsCancellationExpiryWhenItEnds(t *testing.T) {
+	const exchangeTimeout = 200 * time.Millisecond
+	var clockMu sync.Mutex
+	clock := time.Now()
+	advance := func(d time.Duration) time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		clock = clock.Add(d)
+		return clock
+	}
+	p := newTCPOSCOREObservePeer(t, func(cfg *Config) { cfg.OSCOREExchangeTimeout = exchangeTimeout })
+	p.cc.oscoreNow = func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return clock
+	}
+	key := string(p.token)
+	obs := p.observe(t)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	canceled := make(chan error, 1)
+	go func() { canceled <- obs.Cancel(ctx) }()
+	p.request(t)
+	cancel()
+	require.Error(t, <-canceled)
+	exchange, ok := p.exchange(t)
+	require.True(t, ok)
+	require.False(t, exchange.cancelExpires.IsZero(), "the cancellation must start to expire once Cancel ends")
+
+	p.cc.CheckExpirations(advance(3 * exchangeTimeout))
+	p.cc.oscoreMu.Lock()
+	defer p.cc.oscoreMu.Unlock()
+	require.NotContains(t, p.cc.oscoreExchanges, key)
+}
+
+// Do leaves req as the caller passed it: a later write of req, e.g. as an
+// Observe cancellation with WriteMessage, is not one that a Do waits for.
+func TestTCPOSCOREDoDoesNotLeaveRequestMarkedAsAwaited(t *testing.T) {
+	p := newTCPOSCOREObservePeer(t)
+	req := p.cc.AcquireMessage(context.Background())
+	defer p.cc.ReleaseMessage(req)
+	req.SetCode(codes.GET)
+	req.SetToken(p.token)
+	require.NoError(t, req.SetPath("/owned"))
+	done := make(chan error, 1)
+	go func() {
+		resp, err := p.cc.Do(req)
+		if err == nil {
+			p.cc.ReleaseMessage(resp)
+		}
+		done <- err
+	}()
+	_, exchange := p.request(t)
+	p.respond(t, exchange, codes.Content, false)
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(time.Second):
+		require.FailNow(t, "Do did not return")
+	}
+	require.False(t, hasTCPOSCORERequestConsumer(req),
+		"req must not stay marked as a request that a Do waits for")
+}
+
+// DoObserve leaves req as the caller passed it, like Do.
+func TestTCPOSCOREDoObserveDoesNotLeaveRequestMarkedAsAwaited(t *testing.T) {
+	p := newTCPOSCOREObservePeer(t)
+	req := p.cc.AcquireMessage(context.Background())
+	defer p.cc.ReleaseMessage(req)
+	req.SetCode(codes.GET)
+	req.SetToken(p.token)
+	require.NoError(t, req.SetPath("/owned"))
+	req.SetObserve(0)
+	type result struct {
+		obs netClient.Observation
+		err error
+	}
+	registered := make(chan result, 1)
+	go func() {
+		obs, err := p.cc.doObserve(req, func(*pool.Message) {})
+		registered <- result{obs: obs, err: err}
+	}()
+	_, exchange := p.request(t)
+	p.respond(t, exchange, codes.Content, true)
+	select {
+	case r := <-registered:
+		require.NoError(t, r.err)
+	case <-time.After(time.Second):
+		require.FailNow(t, "the observation was not registered")
+	}
+	require.False(t, hasTCPOSCORERequestConsumer(req),
+		"req must not stay marked as a request that a consumer waits for")
 }

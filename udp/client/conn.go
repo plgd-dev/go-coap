@@ -2304,6 +2304,9 @@ func (cc *Conn) outerBlockwiseOSCORERequestHandler(m *pool.Message, next Handler
 				return
 			}
 			m.SetContext(rm.Context())
+			// The writer was created with the options of the outer request,
+			// which cannot carry No-Response: it is in the decrypted request.
+			rw.SetRequestOptions(rm.Options()...)
 		}
 		next(rw, rm)
 		if hasOSCORERequestContext(rm) {
