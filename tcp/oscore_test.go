@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -1098,4 +1099,335 @@ func newTCPOSCOREContextPair(t *testing.T, clientID, serverID string) (*oscore.C
 	})
 	require.NoError(t, err)
 	return clientContext, serverContext
+}
+
+// TestOSCOREStrictPolicyRejectsPlaintextOfAnyNonResponseCode checks that over
+// TCP every received message that is not a response, an assigned signal or
+// Empty is subject to oscore.PlaintextDisabled: requests with an unassigned
+// method code and messages of the reserved classes reach the handler, so they
+// must not get there in plaintext.
+func TestOSCOREStrictPolicyRejectsPlaintextOfAnyNonResponseCode(t *testing.T) {
+	listener, err := coapNet.NewTCPListener("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	var handled atomic.Int32
+	serverErrors := make(chan error, 8)
+	server := tcp.NewServer(
+		options.WithOSCORE(newTCPOSCOREProcessor(t, "server", "client", false)),
+		options.WithErrors(func(err error) {
+			select {
+			case serverErrors <- err:
+			default:
+			}
+		}),
+		options.WithHandlerFunc(func(w *responsewriter.ResponseWriter[*client.Conn], _ *pool.Message) {
+			handled.Add(1)
+			if errS := w.SetResponse(codes.Content, message.TextPlain, bytes.NewReader([]byte("secret"))); errS != nil {
+				t.Errorf("cannot set response: %v", errS)
+			}
+		}),
+	)
+	serverDone := make(chan error, 1)
+	go func() { serverDone <- server.Serve(listener) }()
+	defer func() {
+		server.Stop()
+		select {
+		case serverErr := <-serverDone:
+			require.NoError(t, serverErr)
+		case <-time.After(5 * time.Second):
+			require.Fail(t, "strict OSCORE server did not stop")
+		}
+	}()
+
+	rawClient, err := tcp.Dial(listener.Addr().String())
+	require.NoError(t, err)
+	defer func() { require.NoError(t, rawClient.Close()) }()
+	for i, code := range []codes.Code{
+		codes.GET,
+		codes.IPATCH + 1, // 0.08, unassigned method
+		31,               // 0.31
+		32,               // 1.00, reserved class
+		192,              // 6.00, reserved class
+		234,              // 7.10, unassigned signal
+	} {
+		t.Run(code.String(), func(t *testing.T) {
+			request := rawClient.AcquireMessage(context.Background())
+			defer rawClient.ReleaseMessage(request)
+			request.SetCode(code)
+			request.SetToken(message.Token{byte(i + 1)})
+			require.NoError(t, request.SetPath("/secret"))
+			require.NoError(t, rawClient.WriteMessage(request))
+
+			select {
+			case serverErr := <-serverErrors:
+				require.ErrorIs(t, serverErr, oscore.ErrPlaintextDisabled)
+			case <-time.After(2 * time.Second):
+				require.Fail(t, "strict OSCORE policy did not reject the plaintext message")
+			}
+			require.Zero(t, handled.Load(), "plaintext message reached the application")
+		})
+	}
+	t.Run("Empty with content", func(t *testing.T) {
+		// An Empty message is ignored (RFC 8323 section 3.4), whatever it
+		// carries.
+		msg := rawClient.AcquireMessage(context.Background())
+		defer rawClient.ReleaseMessage(msg)
+		msg.SetCode(codes.Empty)
+		require.NoError(t, msg.SetPath("/secret"))
+		msg.SetBody(bytes.NewReader([]byte("payload")))
+		require.NoError(t, rawClient.WriteMessage(msg))
+		// A handler started for the message would run by now.
+		require.Never(t, func() bool { return handled.Load() != 0 }, 200*time.Millisecond, 10*time.Millisecond,
+			"an Empty message reached the application")
+	})
+	t.Run("unsolicited response", func(t *testing.T) {
+		// A plaintext response to no request of the server would reach the
+		// handler of requests.
+		msg := rawClient.AcquireMessage(context.Background())
+		defer rawClient.ReleaseMessage(msg)
+		msg.SetCode(codes.Content)
+		msg.SetToken(message.Token{0x77})
+		require.NoError(t, msg.SetPath("/secret"))
+		require.NoError(t, rawClient.WriteMessage(msg))
+		select {
+		case serverErr := <-serverErrors:
+			require.ErrorIs(t, serverErr, oscore.ErrOSCORERequired)
+		case <-time.After(2 * time.Second):
+			require.Fail(t, "the unsolicited plaintext response was not rejected")
+		}
+		require.Zero(t, handled.Load(), "a plaintext response reached the application")
+	})
+	t.Run("signals", func(t *testing.T) {
+		// Signals are not requests: a Ping is answered.
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		require.NoError(t, rawClient.Ping(ctx))
+		select {
+		case serverErr := <-serverErrors:
+			require.Fail(t, "unexpected server error", "%v", serverErr)
+		default:
+		}
+		require.Zero(t, handled.Load())
+	})
+}
+
+// TestOSCOREPlaintextPolicyAcceptsUnsolicitedResponse checks that only an
+// endpoint with PlaintextDisabled refuses a plaintext response that answers no
+// request: one that allows plaintext takes it as before.
+func TestOSCOREPlaintextPolicyAcceptsUnsolicitedResponse(t *testing.T) {
+	listener, err := coapNet.NewTCPListener("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	serverErrors := make(chan error, 8)
+	handled := make(chan codes.Code, 1)
+	server := tcp.NewServer(
+		options.WithOSCORE(newTCPOSCOREProcessor(t, "server", "client", true)),
+		options.WithErrors(func(err error) {
+			select {
+			case serverErrors <- err:
+			default:
+			}
+		}),
+		options.WithHandlerFunc(func(_ *responsewriter.ResponseWriter[*client.Conn], r *pool.Message) {
+			select {
+			case handled <- r.Code():
+			default:
+			}
+		}),
+	)
+	serverDone := make(chan error, 1)
+	go func() { serverDone <- server.Serve(listener) }()
+	defer func() {
+		server.Stop()
+		select {
+		case serverErr := <-serverDone:
+			require.NoError(t, serverErr)
+		case <-time.After(5 * time.Second):
+			require.Fail(t, "OSCORE server did not stop")
+		}
+	}()
+	rawClient, err := tcp.Dial(listener.Addr().String())
+	require.NoError(t, err)
+	defer func() { require.NoError(t, rawClient.Close()) }()
+
+	msg := rawClient.AcquireMessage(context.Background())
+	defer rawClient.ReleaseMessage(msg)
+	msg.SetCode(codes.Content)
+	msg.SetToken(message.Token{0x77})
+	require.NoError(t, rawClient.WriteMessage(msg))
+	select {
+	case code := <-handled:
+		require.Equal(t, codes.Content, code)
+	case serverErr := <-serverErrors:
+		require.Fail(t, "the plaintext response was rejected", "%v", serverErr)
+	case <-time.After(2 * time.Second):
+		require.Fail(t, "the plaintext response was not handled")
+	}
+}
+
+// TestOSCORERefusesToSendRequestOfUnassignedMethodCode checks that a request
+// with an unassigned method code is not sent in plaintext by an endpoint with
+// OSCORE: OSCORE protects only GET..iPATCH, so such a request fails, as does
+// a message whose code has a reserved class.
+func TestOSCORERefusesToSendRequestOfUnassignedMethodCode(t *testing.T) {
+	listener, err := coapNet.NewTCPListener("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	var handled atomic.Int32
+	server := tcp.NewServer(
+		options.WithOSCORE(newTCPOSCOREProcessor(t, "server", "client", true)),
+		options.WithHandlerFunc(func(w *responsewriter.ResponseWriter[*client.Conn], _ *pool.Message) {
+			handled.Add(1)
+			if errS := w.SetResponse(codes.Content, message.TextPlain, nil); errS != nil {
+				t.Errorf("cannot set response: %v", errS)
+			}
+		}),
+	)
+	serverDone := make(chan error, 1)
+	go func() { serverDone <- server.Serve(listener) }()
+	defer func() {
+		server.Stop()
+		select {
+		case serverErr := <-serverDone:
+			require.NoError(t, serverErr)
+		case <-time.After(5 * time.Second):
+			require.Fail(t, "OSCORE server did not stop")
+		}
+	}()
+
+	cc, err := tcp.Dial(listener.Addr().String(),
+		options.WithOSCORE(newTCPOSCOREProcessor(t, "client", "server", false)))
+	require.NoError(t, err)
+	defer func() { require.NoError(t, cc.Close()) }()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	// A protected request that is answered shows that the server runs.
+	_, err = cc.Get(ctx, "/ready")
+	require.NoError(t, err)
+	for _, code := range []codes.Code{
+		codes.IPATCH + 1, // 0.08, unassigned method
+		32,               // 1.00, reserved class
+		192,              // 6.00, reserved class
+	} {
+		request, errR := cc.NewGetRequest(ctx, "/secret")
+		require.NoError(t, errR)
+		request.SetCode(code)
+		require.ErrorIs(t, cc.WriteMessage(request), oscore.ErrInvalidOSCOREMessage)
+		cc.ReleaseMessage(request)
+	}
+	// The server handles the requests of the connection in order, so none of
+	// the refused messages arrived if only the next one is handled.
+	_, err = cc.Get(ctx, "/sync")
+	require.NoError(t, err)
+	require.EqualValues(t, 2, handled.Load(), "a refused message was sent in plaintext")
+}
+
+// TestReservedClassReplyIsReplacedAndConnectionGoesOn checks over TCP that a
+// handler reply with a code of a reserved class, which is not a response, is
+// reported and replaced with 5.00, and that the connection keeps serving
+// requests.
+func TestReservedClassReplyIsReplacedAndConnectionGoesOn(t *testing.T) {
+	listener, err := coapNet.NewTCPListener("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	serverErrors := make(chan error, 8)
+	server := tcp.NewServer(
+		options.WithErrors(func(err error) {
+			select {
+			case serverErrors <- err:
+			default:
+			}
+		}),
+		options.WithHandlerFunc(func(w *responsewriter.ResponseWriter[*client.Conn], r *pool.Message) {
+			path, errP := r.Path()
+			if errP != nil {
+				t.Errorf("cannot get path: %v", errP)
+				return
+			}
+			code := codes.Content
+			var body io.ReadSeeker
+			if path == "/reserved" {
+				// Large enough for a block-wise transfer, which must not
+				// start: the 5.00 that replaces it has no payload.
+				code = codes.Code(32)
+				body = bytes.NewReader(bytes.Repeat([]byte("r"), 4096))
+			}
+			if errS := w.SetResponse(code, message.TextPlain, body); errS != nil {
+				t.Errorf("cannot set response: %v", errS)
+			}
+		}),
+	)
+	serverDone := make(chan error, 1)
+	go func() { serverDone <- server.Serve(listener) }()
+	defer func() {
+		server.Stop()
+		select {
+		case serverErr := <-serverDone:
+			require.NoError(t, serverErr)
+		case <-time.After(5 * time.Second):
+			require.Fail(t, "server did not stop")
+		}
+	}()
+	cc, err := tcp.Dial(listener.Addr().String())
+	require.NoError(t, err)
+	defer func() { require.NoError(t, cc.Close()) }()
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	resp, err := cc.Get(ctx, "/ok")
+	require.NoError(t, err)
+	require.Equal(t, codes.Content, resp.Code())
+	cc.ReleaseMessage(resp)
+
+	ctxReserved, cancelReserved := context.WithTimeout(context.Background(), time.Second)
+	defer cancelReserved()
+	resp, err = cc.Get(ctxReserved, "/reserved")
+	require.NoError(t, err)
+	require.Equal(t, codes.InternalServerError, resp.Code())
+	cc.ReleaseMessage(resp)
+	select {
+	case serverErr := <-serverErrors:
+		require.ErrorContains(t, serverErr, "a response needs a response code")
+	case <-time.After(2 * time.Second):
+		require.Fail(t, "the reserved-class reply was not reported")
+	}
+
+	// A message of a reserved class reaches the handler as a request, as the
+	// session classifies it: the handler answers it as any request.
+	for _, tc := range []struct {
+		path string
+		want codes.Code
+	}{
+		{path: "/ok", want: codes.Content},
+		{path: "/reserved", want: codes.InternalServerError},
+	} {
+		ctxR, cancelR := context.WithTimeout(context.Background(), time.Second)
+		req, errR := cc.NewGetRequest(ctxR, tc.path)
+		require.NoError(t, errR)
+		req.SetCode(codes.Code(32))
+		resp, err = cc.Do(req)
+		cc.ReleaseMessage(req)
+		cancelR()
+		require.NoError(t, err, tc.path)
+		require.Equal(t, tc.want, resp.Code(), tc.path)
+		cc.ReleaseMessage(resp)
+	}
+
+	// Like a GET, a message of a reserved class with an unrecognized critical
+	// option gets 4.02 Bad Option and does not reach the handler.
+	ctxB, cancelB := context.WithTimeout(context.Background(), time.Second)
+	defer cancelB()
+	req, err := cc.NewGetRequest(ctxB, "/ok")
+	require.NoError(t, err)
+	req.SetCode(codes.Code(32))
+	req.SetOptionBytes(99, []byte{0x01})
+	resp, err = cc.Do(req)
+	cc.ReleaseMessage(req)
+	require.NoError(t, err)
+	require.Equal(t, codes.BadOption, resp.Code())
+	cc.ReleaseMessage(resp)
+
+	// The connection goes on.
+	ctx2, cancel2 := context.WithTimeout(context.Background(), time.Second)
+	defer cancel2()
+	resp, err = cc.Get(ctx2, "/ok")
+	require.NoError(t, err)
+	require.Equal(t, codes.Content, resp.Code())
+	cc.ReleaseMessage(resp)
 }

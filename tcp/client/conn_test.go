@@ -2529,3 +2529,30 @@ func TestInvalidHeaderLeavesNoReadDeadlineOnAnOwnedSocket(t *testing.T) {
 	_, err = local.Read(b)
 	require.NoError(t, err)
 }
+
+// TestShouldWriteHandlerMessageRefusesNonResponseReply checks that a reply to
+// a request is written only with a response code or as a signal: a request
+// code or a code of a reserved class is reported and not sent.
+func TestShouldWriteHandlerMessageRefusesNonResponseReply(t *testing.T) {
+	var reported []error
+	local, peer := net.Pipe()
+	defer local.Close()
+	defer peer.Close()
+	cc := &Conn{session: &Session{
+		connection: coapNet.NewConn(local),
+		errors:     func(err error) { reported = append(reported, err) },
+	}}
+	for code := 0; code <= 255; code++ {
+		c := codes.Code(code)
+		reported = reported[:0]
+		want := codes.IsResponseClassCode(c) || isTCPSignalCode(c)
+		require.Equal(t, want, cc.shouldWriteHandlerMessage(true, c), "code %v", c)
+		if want || c == codes.Empty {
+			require.Empty(t, reported, "code %v", c)
+		} else {
+			require.Len(t, reported, 1, "code %v", c)
+		}
+		// Handling a received response, only a request or a signal is written.
+		require.Equal(t, codes.IsRequestClassCode(c) || isTCPSignalCode(c), cc.shouldWriteHandlerMessage(false, c), "code %v", c)
+	}
+}

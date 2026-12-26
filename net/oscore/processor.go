@@ -227,6 +227,11 @@ type Processor struct {
 	plaintextPolicy  PlaintextPolicy
 }
 
+// PlaintextPolicy returns the plaintext policy of the processor.
+func (p *Processor) PlaintextPolicy() PlaintextPolicy {
+	return p.plaintextPolicy
+}
+
 // NewProcessor validates the configured contexts and plaintext policy.
 func NewProcessor(cfg ProcessorConfig) (*Processor, error) {
 	policy := cfg.PlaintextPolicy

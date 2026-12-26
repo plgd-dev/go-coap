@@ -225,6 +225,11 @@ var ErrReceivedMessageQueueFull = errors.New("received message queue is full")
 // token, options or a payload, which is not an Empty message (RFC 7252 §4.1).
 var ErrMalformedEmptyMessage = errors.New("message with code 0.00 is not Empty")
 
+// ErrReservedCodeClass is the error of the MalformedMessageError that
+// Process returns for a Confirmable message whose code has a reserved class,
+// 1.xx, 6.xx or 7.xx (RFC 7252 §12.1): it is neither a request nor a response.
+var ErrReservedCodeClass = errors.New("message code has a reserved class")
+
 // MalformedMessageError contains best-effort CoAP header metadata extracted
 // during decode failure. HasHeader indicates whether Type and MessageID are
 // valid and can be used by callers for protocol-level decisions.
@@ -945,7 +950,7 @@ func (cc *Conn) initializeQBlockwise(cfg *Config) {
 	limitParallelRequests := limitparallelrequests.New(cfg.LimitClientParallelRequests, cfg.LimitClientEndpointParallelRequests, cc.do, cc.doObserve,
 		limitparallelrequests.WithDestination(cc.RemoteAddr),
 		limitparallelrequests.WithBeforeWait(cc.handOffBeforeWait))
-	cc.observationHandler = observation.NewHandler(cc, cfg.Handler, limitParallelRequests.Do)
+	cc.observationHandler = observation.NewHandler(cc, cc.replacingReservedClassReplies(cfg.Handler), limitParallelRequests.Do)
 	cc.observationHandler.SetDebug(cc.debug)
 	cc.observationHandler.SetPeerEndpoint(cc.peerEndpoint)
 	cc.Client = client.New(cc, cc.observationHandler, cfg.GetToken, limitParallelRequests)
@@ -1836,7 +1841,7 @@ func (cc *Conn) writeQBlockMessage(req *pool.Message) (bool, error) {
 }
 
 func (cc *Conn) shouldUseOuterBlockwise(req *pool.Message) bool {
-	return cc.oscoreOuterBlockwise && req.Code() >= codes.GET && req.Code() <= codes.IPATCH
+	return cc.oscoreOuterBlockwise && codes.IsRequestClassCode(req.Code())
 }
 
 func (cc *Conn) checkOuterBlockwisePayloadSize(req *pool.Message) error {
@@ -2311,6 +2316,43 @@ func (cc *Conn) outerBlockwiseOSCORERequestHandler(m *pool.Message, next Handler
 		}
 		m.SetContext(rm.Context())
 	}
+}
+
+// replacingReservedClassReplies returns handler, wrapped so that a reply to a
+// request with a code of a reserved class, which is not a response (RFC 7252
+// §12.1), is reported and replaced with 5.00 (Internal Server Error) without
+// options or payload, as the handler had set it with SetResponse. It is
+// replaced before block-wise and OSCORE process the reply, so the peer gets an
+// answer, protected as any response to an OSCORE request, unless its
+// No-Response option suppresses 5.xx; the connection goes on. Only the
+// handler of the configuration is wrapped: a handler passed to
+// ProcessReceivedMessageWithHandler gets no replacement.
+func (cc *Conn) replacingReservedClassReplies(handler HandlerFunc) HandlerFunc {
+	if handler == nil {
+		return nil
+	}
+	return func(w *responsewriter.ResponseWriter[*Conn], r *pool.Message) {
+		reqIsRequest := codes.IsRequestClassCode(r.Code())
+		handler(w, r)
+		replaceReservedClassReply(w, reqIsRequest, cc.RemoteAddr(), cc.errors)
+	}
+}
+
+// replaceReservedClassReply replaces the reply in w; see
+// replacingReservedClassReplies.
+func replaceReservedClassReply(w *responsewriter.ResponseWriter[*Conn], reqIsRequest bool, peer net.Addr, report func(error)) {
+	msg := w.Message()
+	if !reqIsRequest || !msg.IsModified() || !isReservedCodeClass(msg.Code()) {
+		return
+	}
+	code := msg.Code()
+	// An error only reports that No-Response suppresses the 5.00, which
+	// SetResponse then discards.
+	if err := w.SetResponse(codes.InternalServerError, message.TextPlain, nil); err != nil {
+		report(fmt.Errorf("cannot reply to %v with %v: a response needs a response code, and No-Response suppresses %v: nothing is sent", peer, code, codes.InternalServerError))
+		return
+	}
+	report(fmt.Errorf("cannot reply to %v with %v: a response needs a response code, %v is sent instead", peer, code, codes.InternalServerError))
 }
 
 func (cc *Conn) protectOuterBlockwiseResponse(rw *responsewriter.ResponseWriter[*Conn], req *pool.Message) {
@@ -2974,7 +3016,7 @@ func (cc *Conn) debugf(format string, args ...any) {
 }
 
 func isRequestCode(code codes.Code) bool {
-	return code >= codes.GET && code <= codes.IPATCH
+	return codes.IsRequestClassCode(code)
 }
 
 func (cc *Conn) protectRequestResponseOrFallback(requestContext context.Context, req handlerRequest, response *pool.Message) bool {
@@ -3785,18 +3827,18 @@ func (cc *Conn) isOSCORERequestMessage(req *pool.Message) bool {
 	if req.HasOption(message.OSCORE) {
 		start, end, err := req.Options().Find(message.OSCORE)
 		if err != nil || end-start != 1 {
-			return req.Code() >= codes.GET && req.Code() <= codes.IPATCH
+			return codes.IsRequestClassCode(req.Code())
 		}
 		option, err := oscore.UnmarshalOption(req.Options()[start].Value)
 		if err == nil {
 			return option.SenderIDSet
 		}
-		return req.Code() >= codes.GET && req.Code() <= codes.IPATCH
+		return codes.IsRequestClassCode(req.Code())
 	}
 	if cc.requiresOSCOREResponse(req.Token()) {
 		return false
 	}
-	return req.Code() >= codes.GET && req.Code() <= codes.IPATCH
+	return codes.IsRequestClassCode(req.Code())
 }
 
 func (cc *Conn) normalizeOuterBlockwiseCode(req *pool.Message) {
@@ -4068,9 +4110,13 @@ func isQRequestInAckOrReset(req *pool.Message) bool {
 // cannot be decoded (RFC 7252 §4.1, §4.2). The messages of
 // isSilentlyIgnoredMessage are dropped without an error.
 func (cc *Conn) rejectInvalidMessage(req *pool.Message) (bool, error) {
-	if isMalformedEmptyConfirmable(req) {
+	if isMalformedEmptyConfirmable(req) || isReservedClassConfirmable(req) {
+		err := ErrMalformedEmptyMessage
+		if req.Code() != codes.Empty {
+			err = ErrReservedCodeClass
+		}
 		malformedErr := &MalformedMessageError{
-			Err:       ErrMalformedEmptyMessage,
+			Err:       err,
 			Type:      message.Confirmable,
 			MessageID: req.MessageID(),
 			HasHeader: true,
@@ -4092,7 +4138,8 @@ func (cc *Conn) rejectInvalidMessage(req *pool.Message) (bool, error) {
 //   - a Reset that is not Empty;
 //   - an Acknowledgement with code 0.00 that is not Empty;
 //   - a Non-confirmable message with code 0.00, as a Non-confirmable message
-//     must not be Empty (§4.3).
+//     must not be Empty (§4.3);
+//   - a Non-confirmable message whose code has a reserved class.
 //
 // An Empty message is the 4-byte header alone (§4.1): one with code 0.00 that
 // has a token, options or a payload is a message format error. Such messages
@@ -4110,10 +4157,25 @@ func isSilentlyIgnoredMessage(req *pool.Message) bool {
 	case message.Reset:
 		return code != codes.Empty || !isEmptyMessage(req)
 	case message.NonConfirmable:
-		return code == codes.Empty
+		return code == codes.Empty || isReservedCodeClass(code)
 	default:
 		return false
 	}
+}
+
+// isReservedCodeClass reports whether code has a reserved class, 1.xx, 6.xx or
+// 7.xx (RFC 7252 §12.1): a message with it is neither a request, a response
+// nor Empty, so it is a message format error (§4.2, §4.3). Such a message
+// never reaches a handler, so it cannot bypass the OSCORE plaintext policy,
+// which applies to requests.
+func isReservedCodeClass(code codes.Code) bool {
+	return code != codes.Empty && !codes.IsRequestClassCode(code) && !codes.IsResponseClassCode(code)
+}
+
+// isReservedClassConfirmable reports whether req is a Confirmable message
+// whose code has a reserved class. It is rejected with a Reset (RFC 7252 §4.2).
+func isReservedClassConfirmable(req *pool.Message) bool {
+	return req.Type() == message.Confirmable && isReservedCodeClass(req.Code())
 }
 
 // isMalformedEmptyConfirmable reports whether req is a Confirmable message

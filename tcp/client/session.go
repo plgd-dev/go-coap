@@ -397,8 +397,12 @@ func (s *Session) handleBufferError(err error, pending *error) error {
 	return nil
 }
 
+// shouldDropRequest answers a request with an unrecognized critical option
+// with 4.02 Bad Option. It covers every message handled as a request, see
+// requiresOSCORERequestProcessing, so a message of a reserved class does not
+// reach the handler with an option the request check would refuse.
 func (s *Session) shouldDropRequest(cc *Conn, req *pool.Message, requestSize int) (bool, error) {
-	if req.Code() < codes.GET || req.Code() >= 32 {
+	if !requiresOSCORERequestProcessing(req.Code()) {
 		return false, nil
 	}
 	unknownCriticalOpts := netClient.GetUnknownCriticalOptions(req.Options())
@@ -411,8 +415,19 @@ func (s *Session) shouldDropRequest(cc *Conn, req *pool.Message, requestSize int
 	return true, nil
 }
 
+// requiresOSCORERequestProcessing reports whether a message with code goes
+// through OSCORE request processing. It fails closed: everything that is not
+// a response, an assigned signal or an Empty message, which is dropped, is
+// processed as a request. A request with an unassigned method code
+// (0.08-0.31), or a message of a reserved class (1.xx, 6.xx) or with an
+// unassigned 7.xx code, which reaches the handler when the plaintext policy
+// allows it, is thus subject to that policy.
+func requiresOSCORERequestProcessing(code codes.Code) bool {
+	return code != codes.Empty && !codes.IsResponseClassCode(code) && !isTCPSignalCode(code)
+}
+
 func (s *Session) handleReceivedRequest(cc *Conn, req *pool.Message, requestSize int) (bool, error) {
-	if req.Code() >= codes.GET && req.Code() <= codes.IPATCH {
+	if requiresOSCORERequestProcessing(req.Code()) {
 		if err := cc.unprotectIncomingRequest(req); err != nil {
 			if responseErr := cc.respondToOSCOREProcessingError(req, err); responseErr != nil {
 				s.errors(responseErr)
@@ -430,6 +445,13 @@ func (s *Session) handleReceivedRequest(cc *Conn, req *pool.Message, requestSize
 		return false, fmt.Errorf("request monitor: %w", err)
 	}
 	if drop {
+		return true, nil
+	}
+	if req.Code() == codes.Empty {
+		// The recipient ignores an Empty message (RFC 8323 §3.4), whatever it
+		// carries. Once the monitor accepted it, it still shows that the
+		// peer is alive.
+		s.inactivityMonitor.Notify()
 		return true, nil
 	}
 

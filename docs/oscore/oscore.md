@@ -273,7 +273,19 @@ behavior. `ProcessorConfig.PlaintextPolicy` controls incoming requests only:
 its zero value, `PlaintextDisabled`, rejects plaintext requests with
 `oscore.ErrPlaintextDisabled`; `PlaintextAllowed` accepts both plaintext and
 OSCORE-protected requests; and `PlaintextOnly` accepts only plaintext requests,
-rejecting protected requests with `oscore.ErrOSCOREDisabled`. Incoming
+rejecting protected requests with `oscore.ErrOSCOREDisabled`. Every message
+with a request code (0.01-0.31) is a request for this policy, including the
+codes no method is assigned to; over TCP, so is a message of the reserved
+classes 1.xx and 6.xx or with a 7.xx code that is not a signal. When the
+policy lets such a message through, it is handled and answered as any request,
+including with 4.02 Bad Option for an unrecognized critical option. Over UDP and
+DTLS a message of a reserved class is a message format error: a Confirmable one
+is answered with a Reset and a Non-confirmable one is ignored. Over TCP an
+Empty message (0.00) is ignored, and with `PlaintextDisabled` a plaintext
+response that answers no request of the endpoint is rejected rather than given
+to the handler. OSCORE protects only GET to iPATCH, so a request with another
+code is rejected when it arrives protected, and an endpoint with OSCORE does
+not send one, nor a message of a reserved class: `WriteMessage` fails. Incoming
 responses are handled according to their originating exchange, not this
 policy; for example, a plaintext response to an outgoing request that requires
 OSCORE is rejected with `oscore.ErrOSCORERequired`. This is an endpoint-wide
