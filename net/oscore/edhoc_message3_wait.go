@@ -1,0 +1,155 @@
+package oscore
+
+import (
+	"context"
+	"errors"
+	"fmt"
+
+	"github.com/plgd-dev/go-coap/v3/message"
+)
+
+// ErrEDHOCMessage3InFlight is wrapped by EDHOCMessage3InFlightError.
+var ErrEDHOCMessage3InFlight = errors.New("OSCORE: the request that carries the EDHOC message_3 of the context is not answered yet")
+
+// EDHOCMessage3InFlightError rejects a request protected with a context whose
+// EDHOC message_3 another request carries, until that request is answered:
+// sent before it, the request could reach the server before the server has
+// the context (RFC 9668, Section 3.2.1). Done is closed once the request
+// that carries message_3 is answered, not sent, or abandoned; the request can
+// then be protected again. ProtectRequestWithContextWhenReady waits for it.
+type EDHOCMessage3InFlightError struct {
+	done <-chan struct{}
+}
+
+func (e *EDHOCMessage3InFlightError) Error() string { return ErrEDHOCMessage3InFlight.Error() }
+
+func (e *EDHOCMessage3InFlightError) Unwrap() error { return ErrEDHOCMessage3InFlight }
+
+// Done is closed once the request that carries message_3 is answered, not
+// sent, or abandoned.
+func (e *EDHOCMessage3InFlightError) Done() <-chan struct{} { return e.done }
+
+// EDHOCMessage3Wait configures how ProtectRequestWithContextWhenReady waits
+// for the request that carries the EDHOC message_3 of a context.
+type EDHOCMessage3Wait struct {
+	// Done, when closed, ends the wait, as the end of its ctx does, such as
+	// when the connection that would send the request closes.
+	Done <-chan struct{}
+	// BeforeWait, if set, is called before the request waits, and the
+	// function it returns once the wait ends. A transport hands over the loop
+	// that reads its received messages there, as the answer the request
+	// waits for may be read by it.
+	BeforeWait func() (afterWait func())
+}
+
+// ProtectRequestWithContextWhenReady is ProtectRequestWithContext that, while
+// another request carries the EDHOC message_3 of the selected context and is
+// not answered (EDHOCMessage3InFlightError), waits for it, or until ctx ends
+// or wait.Done is closed. A nil ctx waits until the request is answered.
+func (p *Processor) ProtectRequestWithContextWhenReady(ctx context.Context, request message.Message, wait EDHOCMessage3Wait) (message.Message, *Context, Exchange, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	for {
+		protected, selected, exchange, err := p.ProtectRequestWithContext(request)
+		var inFlight *EDHOCMessage3InFlightError
+		if !errors.As(err, &inFlight) {
+			return protected, selected, exchange, err
+		}
+		if err = waitEDHOCMessage3(ctx, inFlight, wait); err != nil {
+			return message.Message{}, nil, Exchange{}, err
+		}
+	}
+}
+
+// waitEDHOCMessage3 waits until the request inFlight waits for is answered,
+// ctx ends or wait.Done is closed; it returns an error in the last two cases.
+func waitEDHOCMessage3(ctx context.Context, inFlight *EDHOCMessage3InFlightError, wait EDHOCMessage3Wait) error {
+	if wait.BeforeWait != nil {
+		afterWait := wait.BeforeWait()
+		defer afterWait()
+	}
+	select {
+	case <-inFlight.done:
+		return nil
+	case <-ctx.Done():
+		return fmt.Errorf("%w: %w", inFlight, ctx.Err())
+	case <-wait.Done:
+		return fmt.Errorf("%w: the wait ended", inFlight)
+	}
+}
+
+// edhocMessage3InFlight returns the error for a request protected with c
+// while the request that took its EDHOC message_3 is not answered, or nil.
+func (c *Context) edhocMessage3InFlight() error {
+	if done := c.edhocMessage3Busy.Load(); done != nil {
+		return &EDHOCMessage3InFlightError{done: *done}
+	}
+	return nil
+}
+
+// takeEDHOCMessage3Locked takes the pending message_3 of c and marks it in
+// flight until endEDHOCMessage3Wait. c.edhocMessage3Mu must be held.
+func (c *Context) takeEDHOCMessage3Locked() []byte {
+	message3 := c.edhocMessage3.Swap(nil)
+	if message3 == nil {
+		return nil
+	}
+	done := make(chan struct{})
+	c.edhocMessage3Done = done
+	var ro <-chan struct{} = done
+	c.edhocMessage3Busy.Store(&ro)
+	return *message3
+}
+
+// endEDHOCMessage3Wait records that the request that took the EDHOC
+// message_3 of c was answered, not sent, or abandoned: requests protected
+// with c are no longer held back.
+func (c *Context) endEDHOCMessage3Wait() {
+	if c.edhocMessage3Busy.Load() == nil {
+		// Busy is set only under edhocMessage3Mu by a request that took
+		// message_3, which happens before any answer to it.
+		return
+	}
+	c.edhocMessage3Mu.Lock()
+	defer c.edhocMessage3Mu.Unlock()
+	c.endEDHOCMessage3WaitLocked()
+}
+
+// endEDHOCMessage3WaitLocked is endEDHOCMessage3Wait with edhocMessage3Mu
+// held.
+func (c *Context) endEDHOCMessage3WaitLocked() {
+	if c.edhocMessage3Done != nil {
+		close(c.edhocMessage3Done)
+		c.edhocMessage3Done = nil
+		c.edhocMessage3Busy.Store(nil)
+	}
+}
+
+// giveBackEDHOCMessage3 makes message3, which a request took but did not
+// send, pending again for the next request, and ends the wait for it, in one
+// step under edhocMessage3Mu, so that no request sees neither.
+func (c *Context) giveBackEDHOCMessage3(message3 []byte) {
+	c.edhocMessage3Mu.Lock()
+	defer c.edhocMessage3Mu.Unlock()
+	c.edhocMessage3.CompareAndSwap(nil, &message3)
+	c.endEDHOCMessage3WaitLocked()
+}
+
+// AbandonWhenDone calls Abandoned once ctx ends, if the request of e carried
+// the EDHOC message_3 of its context, so that requests held back until it is
+// answered do not wait longer than the request does. A transport calls it with
+// the context of the request it sends.
+func (e Exchange) AbandonWhenDone(ctx context.Context) {
+	if ctx == nil || ctx.Done() == nil || !e.carriedEDHOCMessage3() {
+		return
+	}
+	context.AfterFunc(ctx, e.Abandoned)
+}
+
+// CarriesEDHOCMessage3 reports whether the request of e carried the EDHOC
+// message_3 of its context, and so holds back other requests until it is
+// answered, not sent, or abandoned.
+func (e Exchange) CarriesEDHOCMessage3() bool {
+	return e.carriedEDHOCMessage3()
+}

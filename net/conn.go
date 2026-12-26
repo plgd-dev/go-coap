@@ -272,6 +272,9 @@ func (c *Conn) failedHandshake() error {
 // closes the connection; DTLS client connections created with
 // NewDTLSClientConn remain open on cancellation or timeout.
 //
+// A write that finds the connection closed before it starts sends nothing and
+// returns ErrConnectionIsClosed as requestnotsent.Error.
+//
 // A failed TLS/DTLS handshake closes the connection. Every later write, also
 // one that finds the connection closed while the handshake is still closing
 // it, returns the handshake error as requestnotsent.Error, and every later
@@ -297,7 +300,8 @@ func (c *Conn) writeWithContext(ctx context.Context, data []byte, final bool) er
 			// No data is written after a failed handshake.
 			return &requestnotsent.Error{Err: err}
 		}
-		return ErrConnectionIsClosed
+		// Nothing of data was written.
+		return &requestnotsent.Error{Err: ErrConnectionIsClosed}
 	}
 	if c.writeShut.Load() {
 		return &requestnotsent.Error{Err: ErrWriteShutdown}
@@ -344,7 +348,7 @@ func (c *Conn) writeGated(ctx context.Context, data []byte) error {
 		return &requestnotsent.Error{Err: err}
 	}
 	if c.closed.Load() {
-		return ErrConnectionIsClosed
+		return &requestnotsent.Error{Err: ErrConnectionIsClosed}
 	}
 	if c.writeShut.Load() {
 		return &requestnotsent.Error{Err: ErrWriteShutdown}

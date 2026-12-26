@@ -192,6 +192,7 @@ func TestClassifyOption(t *testing.T) {
 		{name: "OSCORE", id: message.OSCORE, want: ClassU},
 		{name: "Proxy-URI", id: message.ProxyURI, want: ClassU},
 		{name: "Proxy-Scheme", id: message.ProxyScheme, want: ClassU},
+		{name: "EDHOC (RFC 9668)", id: message.EDHOC, want: ClassU},
 		{name: "Observe", id: message.Observe, want: ClassBoth},
 		{name: "Max-Age", id: message.MaxAge, want: ClassBoth},
 		{name: "Block1", id: message.Block1, want: ClassBoth},
@@ -294,6 +295,22 @@ func TestDecodeInnerRejectsOuterOptionsAndEmptyPayloadMarker(t *testing.T) {
 			t.Errorf("DecodeInner(%x) error = %v, want ErrInvalidInnerMessage", input, err)
 		} else if !errors.Is(err, message.ErrPayloadMarkerWithoutPayload) {
 			t.Errorf("DecodeInner(%x) error = %v, want wrapped ErrPayloadMarkerWithoutPayload", input, err)
+		}
+	}
+}
+
+func TestDecodeInnerRejectsEDHOCAsUnprocessedCriticalOption(t *testing.T) {
+	for _, plaintext := range [][]byte{
+		{byte(codes.GET), 0xd0, 0x08},       // one empty EDHOC option
+		{byte(codes.GET), 0xd1, 0x08, 1},    // EDHOC with a value is still ignored, not malformed
+		{byte(codes.GET), 0xd0, 0x08, 0x00}, // repeated EDHOC option
+	} {
+		_, err := DecodeInner(plaintext)
+		if !errors.Is(err, ErrUnprocessedEDHOCOption) {
+			t.Errorf("DecodeInner(%x) error = %v, want ErrUnprocessedEDHOCOption", plaintext, err)
+		}
+		if got := ProcessingErrorCode(err); got != codes.BadOption {
+			t.Errorf("ProcessingErrorCode(%v) = %v, want %v", err, got, codes.BadOption)
 		}
 	}
 }

@@ -5,6 +5,7 @@ on:
   push:
     branches:
       - master
+      - feat/oscore-edhoc
   workflow_dispatch:
 
 jobs:

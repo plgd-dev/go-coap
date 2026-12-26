@@ -1,6 +1,7 @@
 package client
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -50,6 +51,10 @@ type Notifier interface {
 
 // Conn represents a virtual connection to a conceptual endpoint, to perform COAPs commands.
 type Conn struct {
+	// edhocMessage3Carriers holds, by token, the exchanges of requests that
+	// carried the EDHOC message_3 of their context until their Do returns
+	// (see abandonEDHOCMessage3).
+	edhocMessage3Carriers sync.Map
 	// deregistrations holds the tokens of deregistrations in flight.
 	deregistrations *deregistration.Tracker
 
@@ -200,7 +205,12 @@ func WithInactivityMonitor(inactivityMonitor InactivityMonitor) Option {
 // before the 4.02 Bad Option response is produced, so its verdict applies to
 // that request too. Earlier versions rejected such a request without calling
 // the monitor. It is not called for a malformed message, which closes the
-// connection, nor for a protected request that OSCORE processing rejects.
+// connection, nor for a request that OSCORE processing rejects: a protected
+// one, or, with an IncomingRequestHook and a plaintext policy other than
+// PlaintextOnly, a request of any request code that carries the EDHOC option
+// without the OSCORE option, which gets the 4.00 (Bad Request) that RFC 9668,
+// Section 3.3.1 requires whatever the monitor would decide. With PlaintextOnly
+// such a request is plaintext and reaches the monitor.
 //
 // If it returns an error, the connection is closed; this also applies to a
 // request with an unrecognized critical option, which was answered with 4.02
@@ -367,6 +377,9 @@ func (cc *Conn) doInternal(req *pool.Message) (_ *pool.Message, err error) {
 //
 // Caller is responsible to release request and response.
 func (cc *Conn) do(req *pool.Message) (*pool.Message, error) {
+	// Once the whole request, all its blocks included, is done, requests
+	// held back while it carried EDHOC message_3 unanswered can go.
+	defer cc.abandonEDHOCMessage3(req.Token())
 	if !cc.peerBlockWiseTranferEnabled.Load() || cc.blockWise == nil {
 		return cc.doInternal(req)
 	}
@@ -388,7 +401,7 @@ func (cc *Conn) do(req *pool.Message) (*pool.Message, error) {
 }
 
 func (cc *Conn) writeMessage(req *pool.Message) error {
-	if cc.oscoreProcessor != nil && req.Code() >= codes.GET && req.Code() <= codes.IPATCH {
+	if cc.oscoreProcessor != nil && codes.IsRequestClassCode(req.Code()) {
 		return cc.writeProtectedRequest(req)
 	}
 	if cc.oscoreProcessor != nil && codes.IsResponseClassCode(req.Code()) {
@@ -414,14 +427,23 @@ func poolMessageToOSCOREMessage(msg *pool.Message) (message.Message, error) {
 	}, nil
 }
 
+// writeProtectedRequest protects req and writes it. An error before the write,
+// such as oscore.ErrTokenInUse, is a client.RequestNotSentError, so a
+// tokenless Do that gets it does not block later tokenless requests.
 func (cc *Conn) writeProtectedRequest(req *pool.Message) error {
 	original, err := poolMessageToOSCOREMessage(req)
 	if err != nil {
-		return fmt.Errorf("read request for OSCORE: %w", err)
+		return &client.RequestNotSentError{Err: fmt.Errorf("read request for OSCORE: %w", err)}
 	}
-	protected, securityContext, exchange, err := cc.oscoreProcessor.ProtectRequestWithContext(original)
+	protected, securityContext, exchange, err := cc.protectTCPRequest(req, original)
 	if err != nil {
-		return err
+		return &client.RequestNotSentError{Err: err}
+	}
+	if securityContext == nil {
+		if err = cc.supersedeTCPOSCOREExchanges(oscore.ExchangeTrackerKey(req.Token())); err != nil {
+			return &client.RequestNotSentError{Err: err}
+		}
+		return cc.session.WriteMessage(req)
 	}
 	key := oscore.ExchangeTrackerKey(req.Token())
 	observeValue, observeErr := req.Options().Observe()
@@ -464,6 +486,17 @@ func (cc *Conn) writeProtectedRequest(req *pool.Message) error {
 	defer cc.ReleaseMessage(wireMessage)
 	if err := cc.session.WriteMessage(wireMessage); err != nil {
 		cc.rollbackTCPOSCOREWrite(key, exchange, previous, hadPrevious, isObserveRequest && observeValue == 1)
+		var notSent *client.RequestNotSentError
+		if errors.As(err, &notSent) {
+			// Only a request that was certainly not sent gives its EDHOC
+			// message_3 back: a TLS write can fail after the frame was
+			// delivered, and the Responder then has the session.
+			exchange.Unsent()
+		} else {
+			// No answer can follow on a connection whose write failed.
+			exchange.Abandoned()
+		}
+		cc.forgetEDHOCMessage3Carrier(req.Token(), exchange)
 		return err
 	}
 	requirementExpiry := expires
@@ -552,7 +585,13 @@ func (cc *Conn) unprotectResponse(response *pool.Message) error {
 		return nil
 	}
 	if !response.HasOption(message.OSCORE) {
-		if oscore.IsUnprotectedProcessingErrorCode(response.Code()) {
+		// An EDHOC error message or a 5.xx ends a session context whose
+		// EDHOC message_3 the request carried, also that of an Observe
+		// cancellation (see oscore.Exchange.UnprotectedResponse). A response
+		// that ended it answers the request: no protected one can follow.
+		ended := exchange.exchange.UnprotectedResponse(response.Code(), response.Options())
+		ended = exchange.cancelExchange.UnprotectedResponse(response.Code(), response.Options()) || ended
+		if ended || oscore.IsUnprotectedProcessingErrorCode(response.Code()) {
 			cc.removeTCPOSCOREExchangeForProcessingError(key, exchange.exchange)
 			response.SetContext(oscore.ContextWithUnprotectedProcessingError(response.Context()))
 			return nil
@@ -672,6 +711,39 @@ func (cc *Conn) clearTCPOSCOREResponseRequirementLocked(key string, exchange osc
 	cc.oscoreRequiredResponses.Remove(key, exchange)
 }
 
+// supersedeTCPOSCOREExchanges drops the OSCORE state that earlier protected
+// requests with the token of a plaintext request left, so that the plaintext
+// response is not rejected as one that must be protected, and a late
+// protected response to an earlier request is not accepted. A protected
+// response that ends an exchange, and an unprotected processing error that
+// answers it, remove the exchange, so an exchange that has not expired
+// belongs to a request that is still being written or awaits its response,
+// or to an observation that is being registered or is active. A token is not
+// reused while a request with it is outstanding (RFC 7252, Section 5.3.1):
+// ErrTokenInUse is returned for it, and the state is kept.
+func (cc *Conn) supersedeTCPOSCOREExchanges(key string) error {
+	cc.oscoreMu.Lock()
+	defer cc.oscoreMu.Unlock()
+	now := cc.now()
+	if current, ok := cc.oscoreExchanges[key]; ok {
+		if current.expires.IsZero() || !now.After(current.expires) ||
+			cc.hasUnexpiredTCPOSCOREResponseRequirementLocked(key, current.exchange, now) ||
+			cc.hasUnexpiredTCPOSCOREResponseRequirementLocked(key, current.cancelExchange, now) {
+			return oscore.ErrTokenInUse
+		}
+	}
+	// A requirement of another exchange, or one left without its exchange,
+	// such as one that a live Do consumer retains with no time limit until
+	// it is released, still awaits a protected response.
+	if cc.oscoreRequiredResponses.Has(key, now) {
+		return oscore.ErrTokenInUse
+	}
+	delete(cc.oscoreExchanges, key)
+	cc.oscoreRequiredResponses.RemoveToken(key)
+	delete(cc.oscoreRegistrationOwners, key)
+	return nil
+}
+
 func (cc *Conn) clearAllTCPOSCOREResponseRequirements(key string) {
 	cc.oscoreMu.Lock()
 	cc.oscoreRequiredResponses.RemoveToken(key)
@@ -774,10 +846,35 @@ func (cc *Conn) unprotectIncomingRequest(req *pool.Message) error {
 	return nil
 }
 
+// sendHookErrorResponse sends the unprotected response an
+// IncomingRequestHook attached to its error with oscore.WithErrorResponse.
+func (cc *Conn) sendHookErrorResponse(req *pool.Message, response oscore.ErrorResponse) error {
+	resp := cc.AcquireMessage(req.Context())
+	defer cc.ReleaseMessage(resp)
+	resp.SetCode(response.Code)
+	resp.SetToken(req.Token())
+	if len(response.Payload) > 0 {
+		resp.SetContentFormat(response.ContentFormat)
+		resp.SetBody(bytes.NewReader(response.Payload))
+	}
+	if err := cc.session.WriteMessage(resp); err != nil {
+		return fmt.Errorf("send IncomingRequestHook error response: %w", err)
+	}
+	return nil
+}
+
 func (cc *Conn) respondToOSCOREProcessingError(req *pool.Message, processingErr error) error {
+	if response, ok := oscore.ErrorResponseFrom(processingErr); ok && req.HasOption(message.OSCORE) {
+		return cc.sendHookErrorResponse(req, response)
+	}
+	return cc.sendOSCOREProcessingErrorResponse(req, processingErr)
+}
+
+func (cc *Conn) sendOSCOREProcessingErrorResponse(req *pool.Message, processingErr error) error {
 	_, requiresEchoRecovery := oscore.ReplayRecoveryEcho(processingErr)
-	if oscore.IsInternalProcessingError(processingErr) || !req.HasOption(message.OSCORE) ||
-		!cc.oscoreErrorResponses && !requiresEchoRecovery {
+	if oscore.IsInternalProcessingError(processingErr) ||
+		(!req.HasOption(message.OSCORE) && !errors.Is(processingErr, oscore.ErrEDHOCWithoutOSCORE)) ||
+		(!cc.oscoreErrorResponses && !requiresEchoRecovery && !errors.Is(processingErr, oscore.ErrEDHOCWithoutOSCORE)) {
 		return nil
 	}
 	resp := cc.AcquireMessage(req.Context())
@@ -1000,6 +1097,8 @@ func (cc *Conn) expireTCPOSCOREExchangesLocked(now time.Time) {
 		if exchange.cancelContext != nil && !exchange.cancelExpires.IsZero() &&
 			!now.Before(exchange.cancelExpires) {
 			cc.oscoreRequiredResponses.Remove(token, exchange.cancelExchange)
+			exchange.cancelExchange.Abandoned()
+			cc.forgetEDHOCMessage3Carrier(message.Token(token), exchange.cancelExchange)
 			exchange.cancelContext = nil
 			exchange.cancelExchange = oscore.Exchange{}
 			exchange.cancelExpires = time.Time{}
@@ -1008,6 +1107,9 @@ func (cc *Conn) expireTCPOSCOREExchangesLocked(now time.Time) {
 		if !exchange.expires.IsZero() && !now.Before(exchange.expires) &&
 			!cc.hasUnexpiredTCPOSCOREResponseRequirementLocked(token, exchange.exchange, now) &&
 			!cc.hasUnexpiredTCPOSCOREResponseRequirementLocked(token, exchange.cancelExchange, now) {
+			exchange.exchange.Abandoned()
+			exchange.cancelExchange.Abandoned()
+			cc.edhocMessage3Carriers.Delete(token)
 			delete(cc.oscoreExchanges, token)
 		}
 	}
@@ -1051,6 +1153,8 @@ func (cc *Conn) NetConn() net.Conn {
 
 // DoObserve subscribes for every change with request.
 func (cc *Conn) doObserve(req *pool.Message, observeFunc func(req *pool.Message)) (client.Observation, error) {
+	// The registration is answered, or failed, once this returns: see do.
+	defer cc.abandonEDHOCMessage3(req.Token())
 	requestContext := req.Context()
 	if requestContext == nil {
 		requestContext = context.Background()
@@ -1381,7 +1485,7 @@ func (cc *Conn) writeHandlerMessage(msg *pool.Message, reqIsRequest, hasRequestB
 	exchangeContext := msg.Context()
 	var err error
 	if cc.oscoreProcessor != nil && !hasRequestBinding &&
-		msg.Code() >= codes.GET && msg.Code() <= codes.IPATCH {
+		codes.IsRequestClassCode(msg.Code()) {
 		err = cc.writeMessage(msg)
 	} else {
 		err = cc.Session().WriteMessage(msg)
@@ -1661,4 +1765,66 @@ func (cc *Conn) handOffBeforeWait() (afterWait func()) {
 		}
 	}
 	return cc.receivedMessageReader.HandOffBeforeWait()
+}
+
+// abandonEDHOCMessage3 records that the Do of a request with token returned:
+// if the request carried the EDHOC message_3 of its context and is not
+// answered, requests held back until it is answered can go (see
+// oscore.Exchange.Abandoned).
+func (cc *Conn) abandonEDHOCMessage3(token message.Token) {
+	if cc.oscoreProcessor == nil {
+		return
+	}
+	if value, ok := cc.edhocMessage3Carriers.LoadAndDelete(oscore.ExchangeTrackerKey(token)); ok {
+		if exchange, isExchange := value.(oscore.Exchange); isExchange {
+			exchange.Abandoned()
+		}
+	}
+}
+
+// trackEDHOCMessage3Carrier records exchange, of a request with token, if it
+// carried the EDHOC message_3 of its context, for abandonEDHOCMessage3.
+func (cc *Conn) trackEDHOCMessage3Carrier(token message.Token, exchange oscore.Exchange) {
+	if exchange.CarriesEDHOCMessage3() {
+		cc.edhocMessage3Carriers.Store(oscore.ExchangeTrackerKey(token), exchange)
+	}
+}
+
+// forgetEDHOCMessage3Carrier removes the record of exchange, of a request
+// with token, that trackEDHOCMessage3Carrier made, if it is still the record
+// for token.
+func (cc *Conn) forgetEDHOCMessage3Carrier(token message.Token, exchange oscore.Exchange) {
+	cc.edhocMessage3Carriers.CompareAndDelete(oscore.ExchangeTrackerKey(token), exchange)
+}
+
+// sessionDone returns the Done channel of the context of session, nil when
+// there is none.
+func sessionDone(session *Session) <-chan struct{} {
+	if session == nil || session.ctx == nil {
+		return nil
+	}
+	return session.Context().Done()
+}
+
+// protectTCPRequest protects original, the message of req. A request held
+// back while another one carries the EDHOC message_3 of the context waits as
+// long as req may: written before it, it could reach the server before the
+// server has the context. Requests held back until a request that carries
+// EDHOC message_3 is answered wait no longer than it can be: until its context
+// ends, the connection closes, its Do returns (abandonEDHOCMessage3), its
+// write fails or its exchange expires.
+func (cc *Conn) protectTCPRequest(req *pool.Message, original message.Message) (message.Message, *oscore.Context, oscore.Exchange, error) {
+	protected, securityContext, exchange, err := cc.oscoreProcessor.ProtectRequestWithContextWhenReady(req.Context(), original, oscore.EDHOCMessage3Wait{
+		Done:       sessionDone(cc.session),
+		BeforeWait: cc.handOffBeforeWait,
+	})
+	if err != nil {
+		return message.Message{}, nil, oscore.Exchange{}, err
+	}
+	exchange.AbandonWhenDone(req.Context())
+	cc.trackEDHOCMessage3Carrier(req.Token(), exchange)
+	if cc.session != nil && cc.session.ctx != nil {
+		exchange.AbandonWhenDone(cc.session.Context())
+	}
+	return protected, securityContext, exchange, nil
 }

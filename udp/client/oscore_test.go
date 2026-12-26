@@ -2866,7 +2866,7 @@ func TestOSCOREProcessingErrorResponseUsesRequestControlMessage(t *testing.T) {
 	}
 	request.SetControlMessage(requestControl)
 
-	responded, err := cc.respondToOSCOREProcessingError(request, oscore.ErrNoSecurityContext)
+	responded, _, err := cc.respondToOSCOREProcessingError(request, oscore.ErrNoSecurityContext)
 	require.NoError(t, err)
 	require.True(t, responded)
 
@@ -2906,7 +2906,7 @@ func TestOSCORERepliesToLinkLocalPeerUseThePinnedInterface(t *testing.T) {
 	request.SetMessageID(42)
 	request.ResetOptionsTo(message.Options{{ID: message.OSCORE}})
 	request.SetControlMessage(forged)
-	responded, err := cc.respondToOSCOREProcessingError(request, oscore.ErrNoSecurityContext)
+	responded, _, err := cc.respondToOSCOREProcessingError(request, oscore.ErrNoSecurityContext)
 	require.NoError(t, err)
 	require.True(t, responded)
 	requireLastWrittenOn("processing-error response")

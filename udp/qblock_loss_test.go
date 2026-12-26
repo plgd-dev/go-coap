@@ -905,6 +905,36 @@ func (r *qDropRelay) replayStaleQ1AfterCompletion(data []byte) []byte {
 	return bytes.Clone(r.staleQ1Packet)
 }
 
+// startQDebugLoss starts a Go server behind a relay that drops the payloads
+// first and more of option once, and dials the relay with Q-Block only. The
+// diagnostics of both sides and what the relay saw are logged if the test
+// fails, which loss tests have done only in CI.
+func startQDebugLoss(t *testing.T, szx blockwise.SZX, payload []byte, calls *atomic.Int32,
+	option message.OptionID, first int64, more ...int64,
+) (*client.Conn, *qDropRelay) {
+	t.Helper()
+	uri := startQGoServerWithMTU(t, false, szx, payload, new(qWireCounts), calls,
+		qGoServerOptions{mtu: client.DefaultConfig.MTU, debug: qDebugLog(t, "server")})
+	addr, relay := newQDropRelay(t, strings.TrimPrefix(uri, "coap://"), option, first, more...)
+	t.Cleanup(func() {
+		if t.Failed() {
+			relay.mu.Lock()
+			defer relay.mu.Unlock()
+			t.Logf("relay: dropped=%v not dropped=%v observed=%v", relay.dropped, relay.drops, relay.observed)
+		}
+	})
+	counts := new(qWireCounts)
+	cc := qDialWithOptions(t, addr, false,
+		options.WithBlockwise(true, szx, 30*time.Second),
+		options.WithQBlockwise(options.QBlockwiseOnly),
+		options.WithQBlockwiseConfig(options.QBlockwiseConfig{}),
+		options.WithRequestMonitor(counts.monitor),
+		options.WithDebug(qDebugLog(t, "client")),
+	)
+	t.Cleanup(func() { require.NoError(t, cc.Close()) })
+	return cc, relay
+}
+
 func TestQBlockSelectiveRecovery(t *testing.T) {
 	payload := qPayload()
 	const szx = blockwise.SZX128
@@ -923,9 +953,7 @@ func TestQBlockSelectiveRecovery(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			calls := new(atomic.Int32)
-			uri := startQGoServer(t, false, szx, payload, new(qWireCounts), calls)
-			addr, relay := newQDropRelay(t, strings.TrimPrefix(uri, "coap://"), tt.option, tt.block)
-			cc := qDial(t, addr, false, szx, options.QBlockwiseOnly, new(qWireCounts))
+			cc, relay := startQDebugLoss(t, szx, payload, calls, tt.option, tt.block)
 			method := codes.GET
 			var body []byte
 			if tt.option == message.QBlock1 {
