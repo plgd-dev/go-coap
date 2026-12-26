@@ -175,7 +175,9 @@ type Config struct {
 	// ReadMessage3 on the Responder, with the context passed to them, before
 	// the peer has been authenticated, so nothing in p is proof of anything.
 	// The returned credential is the one the peer must then prove it holds
-	// the key for.
+	// the key for. Its Raw and PublicKey are copied after the callback
+	// returns, so they must not be modified until the ReadMessage2 or
+	// ReadMessage3 call that asked for them returns.
 	// An *Error returned here is the one ErrorMessage sends to the peer.
 	PeerCredential func(ctx context.Context, p *PeerInfo) (Credential, error)
 

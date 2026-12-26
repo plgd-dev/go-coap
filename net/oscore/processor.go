@@ -228,8 +228,10 @@ type OutgoingContextSelector func(request message.Message, contexts []*Context) 
 // A context the hook adds stays in the Processor when the later OSCORE
 // processing fails, as RFC 9668 Section 3.3.1 keeps the context established
 // before the request is decrypted; the hook owner expires or removes such
-// contexts with RemoveContext when appropriate, or adds them with
-// AddSessionContext, which bounds and expires them. The Processor cannot tell that
+// contexts with RemoveContextInstance when appropriate, or adds them with
+// AddSessionContext, which bounds and expires them. Unlike RemoveContext,
+// RemoveContextInstance keeps a context that has replaced the removed one
+// since. The Processor cannot tell that
 // a new session replaces one of the same peer's, so a context from a peer's
 // earlier session also stays, with its keys still accepted, until the hook
 // owner removes it once a request under the new context has been verified:

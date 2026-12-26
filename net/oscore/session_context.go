@@ -32,6 +32,13 @@ import (
 // with NewProcessor or AddContext are not counted and never expire. As with
 // AddContext, every session context is also an outgoing context, so with more
 // than one context outgoing requests need an OutgoingContextSelector.
+// Block-wise transfer state is keyed by the Recipient ID and ID Context, so a
+// context that reuses them can take over an unfinished Block-wise transfer of
+// the context that had them before; do not reuse them until
+// BlockwiseTransferTimeout, or with Q-Block the longer
+// qblock.Config.NonPartialTimeout of a retained partial body (247 s by
+// default), after the earlier context was removed or expired and its last
+// exchange ended, as removal does not end an exchange already using it.
 func (p *Processor) AddSessionContext(cfg ContextConfig) (*Context, error) {
 	if p.sessionLimit == 0 {
 		return nil, fmt.Errorf("%w: session contexts are not enabled", ErrInvalidContext)

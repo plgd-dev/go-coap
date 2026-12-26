@@ -180,7 +180,8 @@ job. A context the hook adds stays in the Processor when the later OSCORE
 processing fails: RFC 9668 Section 3.3.1 establishes the context before the
 request is decrypted and applies only the RFC 8613 error handling when
 decryption fails. The hook owner is responsible for expiring or removing such
-contexts with `RemoveContext` if they are no longer useful.
+contexts with `RemoveContextInstance` if they are no longer useful; unlike
+`RemoveContext`, it keeps a context that has replaced it since.
 
 The Processor provides the hook point, not an RFC 9668 EDHOC implementation;
 `net/edhoc/coap` provides one in `Responder.IncomingRequestHook`, together with
@@ -222,7 +223,10 @@ invalid, the error wraps `ErrCombinedRequestFailed`, and UDP treats it as a
 response with `Retain`: a retransmission gets the same OSCORE error response,
 or none if the first got none. The EDHOC hook also wraps it around its error
 for an EDHOC error message in place of `message_3` that ended a handshake, so
-that a copy cannot end a later handshake that reuses its `C_R`. UDP keeps such
+that a copy cannot end a later handshake that reuses its `C_R`. A peer that
+knows the `C_R` of a pending handshake can end it this way with a request
+spoofed from the victim's address, and the retained 4.00 then takes space in
+that connection's bounded response cache. UDP keeps such
 a request recorded for `EXCHANGE_LIFETIME` (247 seconds, RFC 7252) after it was
 handled; a copy that arrives later runs the hook again. The `net/edhoc/coap`
 Responder does not hand out again, for `ResponderConfig.ConnIDQuarantine` (by
