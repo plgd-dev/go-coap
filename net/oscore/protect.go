@@ -67,6 +67,10 @@ type exchangeResponseState struct {
 	// edhocMessage3 is the pending EDHOC message_3 of context that the
 	// request took, which Unsent gives back.
 	edhocMessage3 []byte
+	// edhocMessage3Wait is the wait of the context for the request, while it
+	// carries message_3: only the request ends it, not a later one that took
+	// message_3 after it was given back.
+	edhocMessage3Wait chan struct{}
 }
 
 // PartialIVNumber converts a big-endian Partial IV into its sequence number.
@@ -87,11 +91,11 @@ func (e Exchange) Unsent() {
 		return
 	}
 	e.responseState.mu.Lock()
-	message3 := e.responseState.edhocMessage3
+	message3, wait := e.responseState.edhocMessage3, e.responseState.edhocMessage3Wait
 	e.responseState.edhocMessage3 = nil
 	e.responseState.mu.Unlock()
 	if message3 != nil {
-		e.responseState.context.giveBackEDHOCMessage3(message3)
+		e.responseState.context.giveBackEDHOCMessage3(message3, wait)
 	}
 }
 
@@ -101,20 +105,27 @@ func (e Exchange) Unsent() {
 // answered (EDHOCMessage3InFlightError) can go; message_3 is not given back,
 // as the request may have reached the server.
 func (e Exchange) Abandoned() {
-	if e.carriedEDHOCMessage3() {
-		e.responseState.context.endEDHOCMessage3Wait()
+	if wait, carried := e.edhocMessage3Wait(); carried {
+		e.responseState.context.endEDHOCMessage3Wait(wait)
 	}
 }
 
 // carriedEDHOCMessage3 reports whether the request of e carried the EDHOC
 // message_3 of its context.
 func (e Exchange) carriedEDHOCMessage3() bool {
+	_, carried := e.edhocMessage3Wait()
+	return carried
+}
+
+// edhocMessage3Wait returns the wait of the context for the request of e,
+// and whether the request carried the EDHOC message_3 of its context.
+func (e Exchange) edhocMessage3Wait() (chan struct{}, bool) {
 	if e.responseState == nil || e.responseState.context == nil {
-		return false
+		return nil, false
 	}
 	e.responseState.mu.Lock()
 	defer e.responseState.mu.Unlock()
-	return e.responseState.edhocMessage3 != nil
+	return e.responseState.edhocMessage3Wait, e.responseState.edhocMessage3 != nil
 }
 
 // UnprotectedResponse records that the request of e was answered without
@@ -139,12 +150,13 @@ func (e Exchange) carriedEDHOCMessage3() bool {
 // spoofed one still removes the context, which costs a new handshake, as
 // EDHOC error messages are not authenticated.
 func (e Exchange) UnprotectedResponse(code codes.Code, options message.Options) bool {
-	if class := code >> 5; class != 4 && class != 5 || !e.carriedEDHOCMessage3() {
+	wait, carried := e.edhocMessage3Wait()
+	if class := code >> 5; class != 4 && class != 5 || !carried {
 		return false
 	}
 	context := e.responseState.context
 	// The request is answered: requests held back for it can go.
-	defer context.endEDHOCMessage3Wait()
+	defer context.endEDHOCMessage3Wait(wait)
 	if !endsEDHOCSession(code, options) || context.sessionProcessor == nil ||
 		!context.peerState.CompareAndSwap(peerUnconfirmed, peerEnded) {
 		return false
@@ -449,14 +461,14 @@ func (c *Context) ProtectRequest(request message.Message) (message.Message, Exch
 		outerOptions = mergeOptions(outerOptions, message.Options{observeOption})
 	}
 	protected.Payload = ciphertext
-	message3, err := c.takeEDHOCMessage3(request.Options)
+	message3, wait, err := c.takeEDHOCMessage3(request.Options)
 	if err != nil {
 		return message.Message{}, Exchange{}, err
 	}
 	if message3 != nil && len(message3)+len(ciphertext) > MaxUnfragmentedSize {
 		// RFC 9668, Section 3.2.2, Step 3.1: the request is not sent, and
 		// message_3 stays pending for the next request.
-		c.giveBackEDHOCMessage3(message3)
+		c.giveBackEDHOCMessage3(message3, wait)
 		return message.Message{}, Exchange{}, ErrEDHOCCombinedPayloadTooLarge
 	}
 	if message3 != nil {
@@ -464,6 +476,7 @@ func (c *Context) ProtectRequest(request message.Message) (message.Message, Exch
 		outerOptions = mergeOptions(removeOption(outerOptions, message.EDHOC), message.Options{{ID: message.EDHOC}})
 		protected.Payload = slices.Concat(message3, ciphertext)
 		exchange.responseState.edhocMessage3 = message3
+		exchange.responseState.edhocMessage3Wait = wait
 	}
 	protected.Options = appendOSCOREOptions(outerOptions, encodedOption)
 	return protected, exchange, nil
@@ -476,24 +489,25 @@ func (c *Context) ProtectRequest(request message.Message) (message.Message, Exch
 // it is pending. While the request that took it is not answered, any other
 // request gets EDHOCMessage3InFlightError: it could reach the server before
 // that request, and so before the server has the context.
-func (c *Context) takeEDHOCMessage3(options message.Options) ([]byte, error) {
+func (c *Context) takeEDHOCMessage3(options message.Options) ([]byte, chan struct{}, error) {
 	if laterBlock(options, message.Block1) {
-		return nil, nil
+		return nil, nil, nil
 	}
 	// Always under the lock: the take and the give back change both
 	// edhocMessage3 and edhocMessage3Busy, which must be read together.
 	c.edhocMessage3Mu.Lock()
 	defer c.edhocMessage3Mu.Unlock()
 	if err := c.edhocMessage3InFlight(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if c.edhocMessage3.Load() == nil {
-		return nil, nil
+		return nil, nil, nil
 	}
 	if options.HasOption(message.QBlock1) {
-		return nil, ErrEDHOCMessage3QBlock1
+		return nil, nil, ErrEDHOCMessage3QBlock1
 	}
-	return c.takeEDHOCMessage3Locked(), nil
+	message3, wait := c.takeEDHOCMessage3Locked()
+	return message3, wait, nil
 }
 
 // laterBlock reports whether options carry the block option id with a block
@@ -504,25 +518,39 @@ func laterBlock(options message.Options, id message.OptionID) bool {
 }
 
 // HasPendingEDHOCMessage3 reports whether an outgoing context of p still has
-// an EDHOC message_3 for its first request (ContextConfig.EDHOCMessage3). A
-// transport that may choose Q-Block1 by itself uses Block1 then, since a
-// Q-Block1 request cannot carry message_3. It looks at every outgoing context,
-// as the one that protects a request is chosen only when the request is
-// protected: with a processor shared by several peers, one unused combined
-// context makes such a transport use Block1 for all of them until its
-// message_3 is sent or the context expires. That is safe, as Block1 works with
-// every peer.
+// an EDHOC message_3 for its first request (ContextConfig.EDHOCMessage3), or
+// may get it back: while the request that took it is not answered nor
+// abandoned, it can still be given back as not sent (Exchange.Unsent). A
+// transport that may choose Q-Block1 by itself uses Block1 while this reports
+// true, since a Q-Block1 request cannot carry message_3. A request abandoned
+// before its write fails can still give message_3 back, so a request that a
+// transport sends with Q-Block1 meanwhile can fail with
+// ErrEDHOCMessage3QBlock1; the next request uses Block1. It looks at every
+// outgoing context, as the one that protects a request is chosen only when
+// the request is protected: with a processor shared by several peers, one
+// unused combined context makes such a transport use Block1 for all of them
+// until its message_3 is sent or the context expires. That is safe, as Block1
+// works with every peer.
 func (p *Processor) HasPendingEDHOCMessage3() bool {
 	now := p.now()
 	p.mu.RLock()
 	contexts := p.liveLocked(p.outgoingContexts, now)
 	p.mu.RUnlock()
 	for _, context := range contexts {
-		if context.pendingEDHOCMessage3Size() > 0 {
+		if context.mayCarryEDHOCMessage3() {
 			return true
 		}
 	}
 	return false
+}
+
+// mayCarryEDHOCMessage3 reports whether the context has a pending EDHOC
+// message_3, or a request took it and is not answered. Both are read under
+// edhocMessage3Mu, as a take or a give back changes both in one step.
+func (c *Context) mayCarryEDHOCMessage3() bool {
+	c.edhocMessage3Mu.Lock()
+	defer c.edhocMessage3Mu.Unlock()
+	return c.edhocMessage3.Load() != nil || c.edhocMessage3Done != nil
 }
 
 // pendingEDHOCMessage3Size returns the size of the EDHOC message_3 that the

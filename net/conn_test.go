@@ -1250,3 +1250,48 @@ func TestClosedDuringHandshakeReportsClosedConnection(t *testing.T) {
 	_, err := conn.ReadWithContext(ctx, make([]byte, 16))
 	require.ErrorIs(t, err, ErrConnectionIsClosed)
 }
+
+// A stream that closes after the write passed the closed check of writeGated
+// but before the frame reaches the connection was certainly not sent, also
+// when the context of the write is live, so that a request gives back what it
+// took for its first send. A write that already handed bytes of the frame to
+// the connection was not.
+func TestStreamWriteClosedBeforeStartIsNotSent(t *testing.T) {
+	live, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	for _, test := range []struct {
+		name  string
+		ctx   context.Context
+		close func(conn *Conn, raw net.Conn)
+	}{
+		{name: "marked closed", ctx: context.Background(), close: func(conn *Conn, _ net.Conn) { conn.closed.Store(true) }},
+		{name: "marked closed, live context", ctx: live, close: func(conn *Conn, _ net.Conn) { conn.closed.Store(true) }},
+		// Setting the write deadline fails on the closed socket before
+		// anything is written.
+		{name: "socket closed, live context", ctx: live, close: func(_ *Conn, raw net.Conn) { require.NoError(t, raw.Close()) }},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			raw, peer := net.Pipe()
+			defer peer.Close()
+			conn := NewConn(raw)
+			defer conn.Close()
+			test.close(conn, raw)
+			err := conn.writeStreamWithContext(test.ctx, []byte("frame"))
+			var notSent *requestnotsent.Error
+			require.ErrorAs(t, err, &notSent)
+		})
+	}
+	t.Run("partly written", func(t *testing.T) {
+		raw, peer := net.Pipe()
+		defer peer.Close()
+		conn := NewConn(raw)
+		defer conn.Close()
+		// The exchange ended after 2 bytes, and the connection closed
+		// before the rest of the frame was written.
+		conn.closed.Store(true)
+		written, err := conn.completeFrame(live, []byte("frame"), 2, context.Canceled, context.Canceled)
+		err = conn.streamWriteResult(live, true, written, true, err)
+		var notSent *requestnotsent.Error
+		require.NotErrorAs(t, err, &notSent)
+	})
+}

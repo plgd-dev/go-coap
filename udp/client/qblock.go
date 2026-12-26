@@ -62,7 +62,9 @@ func (cc *Conn) selectQBlock(req *pool.Message) (bool, error) {
 	}
 	if req.Body() != nil && cc.oscoreProcessor != nil && cc.oscoreProcessor.HasPendingEDHOCMessage3() {
 		// A Q-Block1 request cannot carry a pending EDHOC message_3
-		// (oscore.ErrEDHOCMessage3QBlock1): Block1 is used instead.
+		// (oscore.ErrEDHOCMessage3QBlock1), also one that the request that
+		// took it gives back once this one is protected: Block1 is used
+		// instead.
 		return false, nil
 	}
 	supported, err := cc.qBlockCapability(req)

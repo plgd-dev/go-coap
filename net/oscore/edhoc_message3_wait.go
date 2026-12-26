@@ -89,23 +89,27 @@ func (c *Context) edhocMessage3InFlight() error {
 }
 
 // takeEDHOCMessage3Locked takes the pending message_3 of c and marks it in
-// flight until endEDHOCMessage3Wait. c.edhocMessage3Mu must be held.
-func (c *Context) takeEDHOCMessage3Locked() []byte {
+// flight until endEDHOCMessage3Wait ends the wait it returns.
+// c.edhocMessage3Mu must be held.
+func (c *Context) takeEDHOCMessage3Locked() ([]byte, chan struct{}) {
 	message3 := c.edhocMessage3.Swap(nil)
 	if message3 == nil {
-		return nil
+		return nil, nil
 	}
 	done := make(chan struct{})
 	c.edhocMessage3Done = done
 	var ro <-chan struct{} = done
 	c.edhocMessage3Busy.Store(&ro)
-	return *message3
+	return *message3, done
 }
 
 // endEDHOCMessage3Wait records that the request that took the EDHOC
-// message_3 of c was answered, not sent, or abandoned: requests protected
-// with c are no longer held back.
-func (c *Context) endEDHOCMessage3Wait() {
+// message_3 of c with wait was answered, not sent, or abandoned: requests
+// protected with c are no longer held back. A wait that has already ended is
+// left alone, so that a late call does not end the wait for a request that
+// took message_3 after it was given back. A nil wait ends any, as the peer
+// has shown that it holds the context.
+func (c *Context) endEDHOCMessage3Wait(wait chan struct{}) {
 	if c.edhocMessage3Busy.Load() == nil {
 		// Busy is set only under edhocMessage3Mu by a request that took
 		// message_3, which happens before any answer to it.
@@ -113,38 +117,60 @@ func (c *Context) endEDHOCMessage3Wait() {
 	}
 	c.edhocMessage3Mu.Lock()
 	defer c.edhocMessage3Mu.Unlock()
-	c.endEDHOCMessage3WaitLocked()
+	c.endEDHOCMessage3WaitLocked(wait)
 }
 
 // endEDHOCMessage3WaitLocked is endEDHOCMessage3Wait with edhocMessage3Mu
 // held.
-func (c *Context) endEDHOCMessage3WaitLocked() {
-	if c.edhocMessage3Done != nil {
-		close(c.edhocMessage3Done)
-		c.edhocMessage3Done = nil
-		c.edhocMessage3Busy.Store(nil)
+func (c *Context) endEDHOCMessage3WaitLocked(wait chan struct{}) {
+	if c.edhocMessage3Done == nil || wait != nil && wait != c.edhocMessage3Done {
+		return
 	}
+	close(c.edhocMessage3Done)
+	c.edhocMessage3Done = nil
+	c.edhocMessage3Busy.Store(nil)
+	for _, stop := range c.edhocMessage3Stops {
+		stop()
+	}
+	c.edhocMessage3Stops = nil
 }
 
-// giveBackEDHOCMessage3 makes message3, which a request took but did not
-// send, pending again for the next request, and ends the wait for it, in one
-// step under edhocMessage3Mu, so that no request sees neither.
-func (c *Context) giveBackEDHOCMessage3(message3 []byte) {
+// giveBackEDHOCMessage3 makes message3, which a request took with wait but
+// did not send, pending again for the next request, and ends the wait for
+// it, in one step under edhocMessage3Mu, so that no request sees neither.
+func (c *Context) giveBackEDHOCMessage3(message3 []byte, wait chan struct{}) {
 	c.edhocMessage3Mu.Lock()
 	defer c.edhocMessage3Mu.Unlock()
 	c.edhocMessage3.CompareAndSwap(nil, &message3)
-	c.endEDHOCMessage3WaitLocked()
+	c.endEDHOCMessage3WaitLocked(wait)
 }
 
 // AbandonWhenDone calls Abandoned once ctx ends, if the request of e carried
 // the EDHOC message_3 of its context, so that requests held back until it is
 // answered do not wait longer than the request does. A transport calls it with
 // the context of the request it sends.
+//
+// The callback is unregistered once the wait for the request ends, so a
+// long-lived ctx, such as that of a connection, keeps no request that has
+// ended.
 func (e Exchange) AbandonWhenDone(ctx context.Context) {
-	if ctx == nil || ctx.Done() == nil || !e.carriedEDHOCMessage3() {
+	if ctx == nil || ctx.Done() == nil {
 		return
 	}
-	context.AfterFunc(ctx, e.Abandoned)
+	wait, carried := e.edhocMessage3Wait()
+	if !carried {
+		return
+	}
+	c := e.responseState.context
+	c.edhocMessage3Mu.Lock()
+	defer c.edhocMessage3Mu.Unlock()
+	if c.edhocMessage3Done != wait {
+		// The wait has already ended.
+		return
+	}
+	// AfterFunc runs the callback in a goroutine of its own, also when ctx
+	// has already ended, so it does not take edhocMessage3Mu here.
+	c.edhocMessage3Stops = append(c.edhocMessage3Stops, context.AfterFunc(ctx, e.Abandoned))
 }
 
 // CarriesEDHOCMessage3 reports whether the request of e carried the EDHOC

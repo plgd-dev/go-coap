@@ -111,4 +111,17 @@ func TestQBlockAutoUsesBlock1WhilePendingEDHOCMessage3(t *testing.T) {
 	useQ, err = cc.selectQBlock(newRequest(codes.GET, false))
 	require.NoError(t, err)
 	require.True(t, useQ, "a request without a body may still use Q-Block2")
+
+	// The request that takes message_3 may still give it back as not sent,
+	// and a Q-Block1 request protected after that would fail.
+	_, _, exchange, err := processor.ProtectRequestWithContext(message.Message{Code: codes.GET, Token: message.Token{4}})
+	require.NoError(t, err)
+	require.True(t, exchange.CarriesEDHOCMessage3())
+	useQ, err = cc.selectQBlock(put)
+	require.NoError(t, err)
+	require.False(t, useQ, "a request with a body must not use Q-Block1 while message_3 may be given back")
+	exchange.Abandoned()
+	useQ, err = cc.selectQBlock(put)
+	require.NoError(t, err)
+	require.True(t, useQ, "once the request that took message_3 is abandoned, Q-Block1 is used again")
 }
