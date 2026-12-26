@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/plgd-dev/go-coap/v3/internal/connlimit"
 	"github.com/plgd-dev/go-coap/v3/internal/queuefull"
 	"github.com/plgd-dev/go-coap/v3/internal/stoponcancel"
 	"github.com/plgd-dev/go-coap/v3/internal/writecontext"
@@ -87,6 +88,9 @@ type Server struct {
 	// whatever local address (wildcard or concrete) they were keyed by.
 	openPeers    map[string]int
 	closingPeers map[string]int
+	// openHosts counts, per remote host (connlimit.HostOf of the endpoint), the
+	// connections openPeers counts.
+	openHosts map[string]int
 	// closingTotal counts connections whose close (waiting for active handlers,
 	// then OnClose callbacks) is still running; at maxClosingConns only a
 	// replacement for a peer with one closing connection and no open one is
@@ -118,6 +122,9 @@ type Server struct {
 	nextClosingLimitWarning time.Time
 	// nextMaxConnectionsWarning rate-limits ErrMaxConnectionsReached reports.
 	nextMaxConnectionsWarning time.Time
+	// nextMaxConnectionsPerHostWarning rate-limits
+	// ErrMaxConnectionsPerHostReached reports.
+	nextMaxConnectionsPerHostWarning time.Time
 	// nextPeerClosingWarning rate-limits ErrPeerClosingConnectionsLimit reports.
 	nextPeerClosingWarning time.Time
 
@@ -205,6 +212,7 @@ func New(opt ...Option) *Server {
 		broadcastAddrs:         newBroadcastAddrs(),
 		openPeers:              make(map[string]int),
 		closingPeers:           make(map[string]int),
+		openHosts:              make(map[string]int),
 		maxClosingConns:        closingLimit.MaxTotal,
 		maxClosingConnsPerPeer: closingLimit.MaxPerPeer,
 		pendingCloses:          make(map[<-chan struct{}]struct{}),
@@ -756,6 +764,8 @@ func (s *Server) reportGetConnError(addr *net.UDPAddr, err error) {
 		report = s.shouldReport(&s.nextClosingLimitWarning, time.Now())
 	case errors.Is(err, ErrMaxConnectionsReached):
 		report = s.shouldReport(&s.nextMaxConnectionsWarning, time.Now())
+	case errors.Is(err, ErrMaxConnectionsPerHostReached):
+		report = s.shouldReport(&s.nextMaxConnectionsPerHostWarning, time.Now())
 	}
 	if report {
 		s.cfg.Errors(fmt.Errorf("%v: cannot get client connection: %w", addr, err))
@@ -971,6 +981,11 @@ var ErrClosingConnectionsLimit = errors.New("too many closed connections are sti
 // ErrMaxConnectionsReached means that no new connection is created because the
 // server holds MaxConnections connections already.
 var ErrMaxConnectionsReached = coapNet.ErrMaxConnectionsReached
+
+// ErrMaxConnectionsPerHostReached means that no new connection is created for
+// a peer because the server holds MaxConnectionsPerHost connections of its host
+// already.
+var ErrMaxConnectionsPerHostReached = coapNet.ErrMaxConnectionsPerHostReached
 
 func (s *Server) getConns() []*client.Conn {
 	s.connsMutex.Lock()
@@ -1344,6 +1359,11 @@ func (s *Server) admitNewConnLocked(raddr *net.UDPAddr, endpoint string, now tim
 	if admitErr := s.closingAdmissionErr(endpoint); admitErr != nil {
 		return nil, admitErr
 	}
+	// Checked before eviction as well: a peer refused for its host does not
+	// cost another host an idle connection.
+	if limit := s.cfg.MaxConnectionsPerHost; limit != 0 && int64(s.openHosts[connlimit.HostOf(endpoint)]) >= int64(limit) {
+		return nil, ErrMaxConnectionsPerHostReached
+	}
 	// Closed connections leave s.conns as soon as their close starts; those
 	// still closing are bounded by the closing-connection limits instead.
 	if s.cfg.MaxConnections == 0 || uint64(len(s.conns)) < uint64(s.cfg.MaxConnections) {
@@ -1454,6 +1474,7 @@ func (s *Server) getOrCreateConnOn(udpConn *coapNet.UDPConn, raddr, laddr *net.U
 		s.peerConns[midEndpoint] = append(s.peerConns[midEndpoint], pc)
 	}
 	s.openPeers[endpoint]++
+	s.openHosts[connlimit.HostOf(endpoint)]++
 	if lookup.received {
 		closer.lastReceived = now
 		s.evictionElems[cc] = s.evictionOrder.PushFront(closer)
@@ -1578,6 +1599,7 @@ func (c *connCloser) startLocked() bool {
 	c.started = true
 	s := c.s
 	decrementPeer(s.openPeers, c.endpoint)
+	decrementPeer(s.openHosts, connlimit.HostOf(c.endpoint))
 	s.closingPeers[c.endpoint]++
 	s.closingTotal++
 	s.pendingCloses[c.closeDone] = struct{}{}
@@ -1781,11 +1803,12 @@ func (s *Server) finishConnClose(endpoint string, cc *client.Conn, session *Sess
 	close(closeDone)
 }
 
-// decrementPeer decrements the count of endpoint and drops it at zero, so the
-// map holds only peers that have such connections. Caller holds connsMutex.
-func decrementPeer(counts map[string]int, endpoint string) {
-	if counts[endpoint]--; counts[endpoint] <= 0 {
-		delete(counts, endpoint)
+// decrementPeer decrements the count of peer, an endpoint or a host, and drops
+// it at zero, so the map holds only peers that have such connections. Caller
+// holds connsMutex.
+func decrementPeer(counts map[string]int, peer string) {
+	if counts[peer]--; counts[peer] <= 0 {
+		delete(counts, peer)
 	}
 }
 
@@ -2213,6 +2236,9 @@ func (s *Server) closeInactivePeerConns(endpoint string) {
 // NewConn creates or gets a connection for the provided remote address. A new
 // connection counts against MaxConnections: at the limit NewConn evicts an
 // idle connection like a new peer does, or returns ErrMaxConnectionsReached.
+// It counts against MaxConnectionsPerHost as well: NewConn returns
+// ErrMaxConnectionsPerHostReached instead of creating a connection of a host
+// at its limit.
 // It is also refused while too many closed connections are still closing
 // (see ClosingConnectionsLimitConfig): NewConn returns
 // ErrClosingConnectionsLimit at the server-wide limit and

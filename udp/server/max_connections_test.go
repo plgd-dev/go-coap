@@ -46,6 +46,16 @@ func connInvariantsErr(s *Server, limit int) error {
 	if open != len(s.conns) {
 		return fmt.Errorf("open counts sum to %d for %d connections", open, len(s.conns))
 	}
+	openOfHosts := 0
+	for host, n := range s.openHosts {
+		if n <= 0 {
+			return fmt.Errorf("open count %d kept for host %v", n, host)
+		}
+		openOfHosts += n
+	}
+	if openOfHosts != open {
+		return fmt.Errorf("open counts per host sum to %d, per peer to %d", openOfHosts, open)
+	}
 	closing := 0
 	for endpoint, n := range s.closingPeers {
 		if n <= 0 {
@@ -394,7 +404,7 @@ func TestServerConcurrentCloseAndNewConnWithSlowOnClose(t *testing.T) {
 	require.Eventually(t, func() bool {
 		s.connsMutex.Lock()
 		defer s.connsMutex.Unlock()
-		return len(s.conns) == 0 && s.closingTotal == 0 && len(s.openPeers) == 0 && len(s.closingPeers) == 0
+		return len(s.conns) == 0 && s.closingTotal == 0 && len(s.openPeers) == 0 && len(s.openHosts) == 0 && len(s.closingPeers) == 0
 	}, 10*time.Second, time.Millisecond)
 	require.NoError(t, connInvariantsErr(s, limit))
 }

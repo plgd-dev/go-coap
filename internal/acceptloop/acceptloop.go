@@ -54,6 +54,9 @@ type Limits struct {
 	// MaxConnections bounds the connections served at once; zero means no
 	// limit.
 	MaxConnections uint32
+	// MaxConnectionsPerHost bounds the connections of one remote host served at
+	// once; zero means no limit.
+	MaxConnectionsPerHost uint32
 }
 
 // Config configures Run.
@@ -76,10 +79,14 @@ type Config struct {
 // connection without a handshake takes its slot when accepted. One with a
 // handshake takes a slot only once the handshake has completed, so handshakes,
 // which MaxPendingHandshakes bounds, cannot use up the slots; it is closed if
-// no slot is free by then. Each connection is handled in its own goroutine,
-// which wg counts. If l has a Done method, as the coapNet listeners do, Run also
-// returns when l is closed while it waits for a free slot; otherwise it notices
-// the closure only once a slot is freed and Accept fails.
+// no slot is free by then. A connection of a remote host that is served
+// MaxConnectionsPerHost connections is closed once accepted, before its
+// handshake or, if the last slot of the host was taken meanwhile, after it:
+// waiting for a slot of its host, it would hold up the other hosts. Each
+// connection is handled in its own goroutine, which wg counts. If l has a Done
+// method, as the coapNet listeners do, Run also returns when l is closed while
+// it waits for a free slot; otherwise it notices the closure only once a slot
+// is freed and Accept fails.
 func Run(ctx context.Context, l Listener, wg *sync.WaitGroup, cfg Config) {
 	// Waiting for a free slot ends when the listener is closed too, since no
 	// Accept is pending to report it.
@@ -89,6 +96,7 @@ func Run(ctx context.Context, l Listener, wg *sync.WaitGroup, cfg Config) {
 		wg:      wg,
 		cfg:     cfg,
 		pending: handshake.NewPending(cfg.MaxPendingHandshakes),
+		hosts:   connlimit.NewHosts(cfg.MaxConnectionsPerHost, cfg.Errors),
 		limit:   connlimit.New(cfg.MaxConnections, cfg.Errors),
 	}
 	for {
@@ -117,6 +125,7 @@ type loop struct {
 	wg      *sync.WaitGroup
 	cfg     Config
 	pending *handshake.Pending
+	hosts   *connlimit.Hosts
 	limit   *connlimit.Limiter
 }
 
@@ -134,6 +143,13 @@ func (l *loop) waitEnded(ctx context.Context) {
 // accepting. Its handshake, if any, is bound to ctx; waitCtx bounds the wait
 // for a free slot.
 func (l *loop) start(ctx, waitCtx context.Context, rw net.Conn) bool {
+	// Refused before the wait below, which would keep it open while the server
+	// is full, and before it is admitted to the handshakes, where it could
+	// evict the pending one of another host.
+	host := l.hosts.RemoteHost(rw)
+	if !l.hosts.Admit(rw, host) {
+		return true
+	}
 	// The free slot seen before Accept may have been taken while Accept was
 	// blocked: hold this one connection, not yet handshaken, until a slot
 	// frees up.
@@ -145,14 +161,20 @@ func (l *loop) start(ctx, waitCtx context.Context, rw net.Conn) bool {
 	h, ok := rw.(handshake.Conn)
 	if !ok {
 		// No handshake: take the slot here, so that the next WaitFree sees it.
-		if l.limit.Acquire(rw) {
+		if release := l.acquire(rw, host); release != nil {
 			l.wg.Add(1)
 			go func() {
 				defer l.wg.Done()
-				defer l.limit.Release()
+				defer release()
 				l.cfg.Serve(rw)
 			}()
 		}
+		return true
+	}
+	// The wait can be long, and the host may have reached its limit meanwhile:
+	// checked again, which avoids a handshake that would be thrown away and
+	// could evict a pending one of another host.
+	if !l.hosts.Admit(rw, host) {
 		return true
 	}
 	attempt := l.pending.Admit(ctx, h)
@@ -163,19 +185,27 @@ func (l *loop) start(ctx, waitCtx context.Context, rw net.Conn) bool {
 	l.wg.Add(1)
 	go func() {
 		defer l.wg.Done()
-		serve(rw, attempt, l.limit, l.cfg)
+		l.serve(rw, host, attempt)
 	}()
 	return true
 }
 
-func serve(rw net.Conn, attempt *handshake.Attempt, limit *connlimit.Limiter, cfg Config) {
-	if err := attempt.Run(cfg.HandshakeTimeout); err != nil {
-		cfg.Errors(fmt.Errorf("%v: handshake failed: %w", rw.RemoteAddr(), err))
+func (l *loop) serve(rw net.Conn, host string, attempt *handshake.Attempt) {
+	if err := attempt.Run(l.cfg.HandshakeTimeout); err != nil {
+		l.cfg.Errors(fmt.Errorf("%v: handshake failed: %w", rw.RemoteAddr(), err))
 		return
 	}
-	if !limit.Acquire(rw) {
+	release := l.acquire(rw, host)
+	if release == nil {
 		return
 	}
-	defer limit.Release()
-	cfg.Serve(rw)
+	defer release()
+	l.cfg.Serve(rw)
+}
+
+// acquire takes a slot of the server and one of host, the remote host of rw, and
+// returns the function that frees both. If one of them is not free, it closes
+// rw, reports the refusal and returns nil.
+func (l *loop) acquire(rw net.Conn, host string) (release func()) {
+	return l.hosts.Acquire(rw, host, l.limit)
 }

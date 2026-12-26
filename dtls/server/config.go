@@ -91,6 +91,12 @@ type Config struct {
 	// limit. At the limit the server accepts no connection until one closes,
 	// and a connection counts only after its handshake.
 	MaxConnections uint32
+	// MaxConnectionsPerHost limits the connections of one remote host, that is
+	// one IP address, served at once; zero, the default, means no limit. A new
+	// connection of a host at its limit is closed before its handshake. A
+	// connection counts only after its handshake, so one whose host reaches
+	// the limit meanwhile is closed after it.
+	MaxConnectionsPerHost uint32
 	// MaxPendingMessages limits in-flight duplicate suppression per connection.
 	// Zero disables in-flight tracking.
 	MaxPendingMessages uint32
@@ -114,5 +120,10 @@ type Config struct {
 }
 
 func (cfg *Config) acceptLimits() acceptloop.Limits {
-	return acceptloop.Limits{MaxPendingHandshakes: cfg.MaxPendingHandshakes, HandshakeTimeout: cfg.HandshakeTimeout, MaxConnections: cfg.MaxConnections}
+	return acceptloop.Limits{
+		MaxPendingHandshakes:  cfg.MaxPendingHandshakes,
+		HandshakeTimeout:      cfg.HandshakeTimeout,
+		MaxConnections:        cfg.MaxConnections,
+		MaxConnectionsPerHost: cfg.MaxConnectionsPerHost,
+	}
 }

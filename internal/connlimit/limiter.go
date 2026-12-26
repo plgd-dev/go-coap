@@ -1,4 +1,6 @@
-// Package connlimit bounds the connections a TCP or DTLS server serves at once.
+// Package connlimit bounds the connections a TCP or DTLS server serves at once,
+// in all and per remote host. A UDP server counts its connections itself and
+// uses only HostOf.
 package connlimit
 
 import (
@@ -61,12 +63,18 @@ func (l *Limiter) WaitFree(ctx context.Context) bool {
 func (l *Limiter) Acquire(conn net.Conn) bool {
 	acquired, report := l.acquire(time.Now())
 	if !acquired {
-		_ = conn.Close()
-		if report {
-			l.errors(fmt.Errorf("%v: cannot accept connection: %w", conn.RemoteAddr(), coapNet.ErrMaxConnectionsReached))
-		}
+		l.refuse(conn, report)
 	}
 	return acquired
+}
+
+// refuse closes conn, which found no slot free, and reports it if report is
+// set.
+func (l *Limiter) refuse(conn net.Conn, report bool) {
+	_ = conn.Close()
+	if report {
+		l.errors(fmt.Errorf("%v: cannot accept connection: %w", conn.RemoteAddr(), coapNet.ErrMaxConnectionsReached))
+	}
 }
 
 // Release frees a slot taken by Acquire.

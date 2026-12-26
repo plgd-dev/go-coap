@@ -77,6 +77,34 @@ Deployments that serve more than 4,096 clients at once must raise the limit.
 A connection keeps its slot until it closes, so an inactivity monitor or
 keepalive whose callback does not close the connection keeps it counted.
 
+## Server connection limit per host
+
+`options.WithMaxConnectionsPerHost` limits the connections of one remote host, an
+IP address, in addition to the limit above, so that one address cannot take
+every slot of the server. It is off by default.
+
+```go
+server := tcp.NewServer(options.WithMaxConnectionsPerHost(16))
+```
+
+While a host is at its limit, the server closes its new connections as soon as it
+has accepted them, with TLS before their handshake, and goes on serving other
+hosts. Unlike at the server-wide limit, a refused client does not wait for a
+slot: its connection is closed and it has to connect again later. Only while the
+server is full too, and so accepts nothing, does it wait in the backlog like any
+other, to be closed once the server accepts again. With TLS, a connection takes
+a slot of its host only once its handshake has completed; one that completes its
+handshake after the slots of its host have been taken is closed then. Pending
+handshakes are limited for the whole server only, not per host. Refusals are
+reported through the error callback with `ErrMaxConnectionsPerHostReached`, at
+most once per minute for all hosts together.
+
+Clients behind one NAT or proxy share an address, and so the limit. A connection
+keeps its slot until it has closed and its running handlers, its `OnClose`
+callbacks and the report of its error have returned. A client that reconnects
+before that needs a second slot, so leave room for it. An IPv6 host can use many
+addresses of its network, and each has a limit of its own.
+
 ## Write deadlines
 
 Server writes use a five-second timeout by default, configurable with
