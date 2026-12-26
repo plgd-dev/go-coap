@@ -15,6 +15,7 @@ import (
 
 	"github.com/plgd-dev/go-coap/v3/internal/deregistration"
 	"github.com/plgd-dev/go-coap/v3/internal/observationinstance"
+	"github.com/plgd-dev/go-coap/v3/internal/protectedtokens"
 	"github.com/plgd-dev/go-coap/v3/internal/requestnotsent"
 	"github.com/plgd-dev/go-coap/v3/internal/writecontext"
 	"github.com/plgd-dev/go-coap/v3/message"
@@ -41,6 +42,16 @@ import (
 
 // https://datatracker.ietf.org/doc/html/rfc7252#section-4.8.2
 const ExchangeLifetime = 247 * time.Second
+
+// MaxOSCOREProtectedTokens bounds the tokens of protected requests that a
+// connection remembers so that a response sent outside the handler's own
+// response, such as a separate response or a late notification, is protected
+// or refused rather than sent in plaintext (see WriteMessage): up to this many
+// requests that wait for a separate response, and as many whose exchange
+// ended. When more are needed, the oldest of that kind is forgotten; with
+// oscore.PlaintextDisabled, a response whose token is not remembered is
+// refused.
+const MaxOSCOREProtectedTokens = 1024
 
 var retransmissionRNG = pkgRand.NewRand(time.Now().UnixNano())
 
@@ -590,6 +601,10 @@ type Conn struct {
 	oscoreRequests                                map[int32]udpOSCORERequest
 	oscoreResponses                               map[int32]udpOSCOREResponse
 	oscoreObservations                            map[string]udpOSCORERequestContext
+	// oscoreProtectedTokens remembers the tokens of protected requests
+	// whose responses may still be sent outside the handler's response (see
+	// protectObservationResponse).
+	oscoreProtectedTokens *protectedtokens.Records[udpPendingOSCOREResponse]
 	// oscoreManagedRegistrations marks the tokens of the registrations that
 	// doObserve is sending.
 	oscoreManagedRegistrations oscoreRegistrationMarks
@@ -899,6 +914,7 @@ func newConn(session Session, cfg *Config, cfgOpts ConnOptions) *Conn {
 		oscoreRequests:                                make(map[int32]udpOSCORERequest),
 		oscoreResponses:                               make(map[int32]udpOSCOREResponse),
 		oscoreObservations:                            make(map[string]udpOSCORERequestContext),
+		oscoreProtectedTokens:                         protectedtokens.New[udpPendingOSCOREResponse](MaxOSCOREProtectedTokens, ExchangeLifetime),
 		errors:                                        cfg.Errors,
 		debug:                                         cfg.Debug,
 		msgIDMutex:                                    NewMutexMap(),
@@ -2300,15 +2316,11 @@ func (cc *Conn) outerBlockwiseProxyRequestHandler(next HandlerFunc) HandlerFunc 
 func (cc *Conn) outerBlockwiseOSCORERequestHandler(m *pool.Message, next HandlerFunc) HandlerFunc {
 	return func(rw *responsewriter.ResponseWriter[*Conn], rm *pool.Message) {
 		if !hasOSCORERequestContext(rm) {
-			processed, err := cc.processReassembledOuterOSCORERequest(rm, m.MessageID())
-			if err != nil {
-				cc.errors(err)
+			answered, ok := cc.unprotectReassembledOuterOSCORERequest(m, rm)
+			if !ok {
 				return
 			}
-			if !processed {
-				return
-			}
-			m.SetContext(rm.Context())
+			defer func() { answered(rw) }()
 		}
 		next(rw, rm)
 		if hasOSCORERequestContext(rm) {
@@ -2353,6 +2365,38 @@ func replaceReservedClassReply(w *responsewriter.ResponseWriter[*Conn], reqIsReq
 		return
 	}
 	report(fmt.Errorf("cannot reply to %v with %v: a response needs a response code, %v is sent instead", peer, code, codes.InternalServerError))
+}
+
+// unprotectReassembledOuterOSCORERequest unprotects rm, the request that the
+// Outer Block-wise blocks starting with m reassembled, and records it (see
+// rememberOSCORERequest). It reports whether rm is handled, and returns the
+// function to call with the response writer once the handler has run.
+func (cc *Conn) unprotectReassembledOuterOSCORERequest(m, rm *pool.Message) (answered func(*responsewriter.ResponseWriter[*Conn]), ok bool) {
+	processed, err := cc.processReassembledOuterOSCORERequest(rm, m.MessageID())
+	if err != nil {
+		cc.errors(err)
+		return nil, false
+	}
+	if !processed {
+		return nil, false
+	}
+	m.SetContext(rm.Context())
+	exchange, protected, dispatch := cc.rememberOSCORERequest(rm.Context(), handlerRequestOf(rm), false)
+	if !dispatch {
+		cc.errors(fmt.Errorf("%v: dropped a plaintext request with the token of a protected exchange", cc.RemoteAddr()))
+		return nil, false
+	}
+	return func(rw *responsewriter.ResponseWriter[*Conn]) {
+		if protected && rw.Message().IsModified() && rw.Message().Code() != codes.Empty {
+			cc.endPendingOSCOREResponse(rm.Token(), exchange, true)
+		}
+	}, true
+}
+
+// handlerRequestOf returns what rememberOSCORERequest needs of req.
+func handlerRequestOf(req *pool.Message) handlerRequest {
+	observe, err := req.Observe()
+	return handlerRequest{code: req.Code(), token: req.Token(), observe: observe, hasObserve: err == nil}
 }
 
 func (cc *Conn) protectOuterBlockwiseResponse(rw *responsewriter.ResponseWriter[*Conn], req *pool.Message) {
@@ -3083,8 +3127,39 @@ func (cc *Conn) processReceivedMessageWithHandler(req *pool.Message, handler con
 	defer func() {
 		cc.ReleaseMessage(w.Message())
 	}()
+	// Before the handler runs, so that a separate response that it starts is
+	// protected also when it is sent before the handler returns.
+	isRequest := isRequestCode(reqCode)
+	var (
+		requestExchange  oscore.Exchange
+		protectedRequest bool
+	)
+	if isRequest {
+		var dispatch bool
+		requestExchange, protectedRequest, dispatch = cc.rememberOSCORERequest(ctx, request, req.HasOption(message.OSCORE))
+		if !dispatch {
+			cc.errors(fmt.Errorf("%v: dropped a plaintext request with the token of a protected exchange", cc.RemoteAddr()))
+			return
+		}
+	}
 	handler(w, req)
-	cc.processHandlerResponse(ctx, request, afterWrite, w)
+	// A response with code Empty is no response: a Confirmable request is
+	// then acknowledged with an Empty ACK, and the response may follow.
+	answered := w.Message().IsModified() && w.Message().Code() != codes.Empty
+	// The request stays pending until its response is protected and the
+	// observation that the response registers, ends or keeps is updated, so
+	// that a notification written meanwhile never finds the request answered
+	// without its observation. It ends before the response is written, as
+	// the peer may reuse the token once it has the response.
+	ended := !isRequest || !answered
+	endPending := func() {
+		if !ended {
+			ended = true
+			cc.endPendingOSCOREResponse(reqToken, requestExchange, protectedRequest)
+		}
+	}
+	cc.processHandlerResponse(ctx, request, afterWrite, w, endPending)
+	endPending()
 }
 
 type handlerRequest struct {
@@ -3104,6 +3179,7 @@ func (cc *Conn) processHandlerResponse(
 	req handlerRequest,
 	afterWrite func(),
 	w *responsewriter.ResponseWriter[*Conn],
+	beforeWrite func(),
 ) {
 	select {
 	case <-cc.Context().Done():
@@ -3151,6 +3227,7 @@ func (cc *Conn) processHandlerResponse(
 	}
 	// Keep a control message the handler set on its own message.
 	cc.upsertReplyControlInformation(w.Message(), req.controlMessage)
+	beforeWrite()
 	if errW := cc.writeHandlerResponseForCode(req.code, w.Message(), afterWrite); errW != nil {
 		cc.handleResponseWriteError(errW)
 	}
@@ -3162,6 +3239,7 @@ func (cc *Conn) writeHandlerResponse(req, response *pool.Message, afterWrite fun
 
 func (cc *Conn) writeHandlerResponseForCode(reqCode codes.Code, response *pool.Message, afterWrite func()) error {
 	if !isRequestClassCode(response.Code()) {
+		response.SetContext(context.WithValue(response.Context(), handlerResponseContextKey{}, true))
 		err := cc.writeMessageAsync(response)
 		if err == nil {
 			afterWrite()

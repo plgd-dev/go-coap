@@ -11,6 +11,7 @@ import (
 	"github.com/plgd-dev/go-coap/v3/internal/deregistration"
 	"github.com/plgd-dev/go-coap/v3/internal/observationidentity"
 	"github.com/plgd-dev/go-coap/v3/internal/observationinstance"
+	"github.com/plgd-dev/go-coap/v3/internal/protectedtokens"
 	"github.com/plgd-dev/go-coap/v3/internal/writecontext"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
@@ -83,6 +84,10 @@ type Conn struct {
 	// end of an observation releases only its own requirements.
 	oscoreRegistrationOwners map[string]map[oscore.Exchange]any
 	oscoreObservations       map[string]tcpOSCORERequestContext
+	// oscoreProtectedTokens remembers the tokens of protected requests
+	// whose responses may still be sent outside the handler's response (see
+	// protectObservationResponse).
+	oscoreProtectedTokens *protectedtokens.Records[tcpPendingOSCOREResponse]
 	// oscoreManagedRegistrations marks the tokens of the registrations that
 	// doObserve is sending.
 	oscoreManagedRegistrations oscoreRegistrationMarks
@@ -253,6 +258,7 @@ func NewConnWithOpts(connection *coapNet.Conn, cfg *Config, opts ...Option) *Con
 		oscoreExchanges:                 oscore.NewExchangeTracker[tcpOSCOREExchange](),
 		oscoreRequiredResponses:         oscore.NewResponseRequirements(),
 		oscoreObservations:              make(map[string]tcpOSCORERequestContext),
+		oscoreProtectedTokens:           protectedtokens.New[tcpPendingOSCOREResponse](MaxOSCOREProtectedTokens, tcpOSCOREProtectedTokenLifetime),
 	}
 	// Copy the processor once: the connection must not follow later changes
 	// of cfg, which NewConnWithOpts does not own.
@@ -838,7 +844,11 @@ func (cc *Conn) withObservationRequestInfo(resp *pool.Message) func() {
 		}
 		cc.oscoreMu.Lock()
 		defer cc.oscoreMu.Unlock()
-		binding, ok := cc.oscoreObservations[oscore.ExchangeTrackerKey(token)]
+		key := oscore.ExchangeTrackerKey(token)
+		if state, pending := cc.protectedTokensLocked().Get(key, time.Now()); pending.answers(resp, state) {
+			return pending.binding.context, true
+		}
+		binding, ok := cc.oscoreObservations[key]
 		return binding.context, ok
 	})
 }
@@ -850,9 +860,10 @@ func (cc *Conn) protectObservationResponse(resp *pool.Message) error {
 	key := oscore.ExchangeTrackerKey(resp.Token())
 	cc.oscoreMu.Lock()
 	binding, ok := cc.oscoreObservations[key]
+	state, pending := cc.protectedTokensLocked().Get(key, time.Now())
 	cc.oscoreMu.Unlock()
-	if !ok {
-		return nil
+	if !ok || pending.answers(resp, state) {
+		return cc.protectSeparateResponse(resp, key, state, pending)
 	}
 	response, err := poolMessageToOSCOREMessage(resp)
 	if err != nil {
@@ -865,10 +876,25 @@ func (cc *Conn) protectObservationResponse(resp *pool.Message) error {
 	resp.SetMessage(protected)
 	if !resp.HasOption(message.Observe) {
 		cc.oscoreMu.Lock()
-		delete(cc.oscoreObservations, key)
+		cc.endObservationLocked(key, binding)
 		cc.oscoreMu.Unlock()
 	}
 	return nil
+}
+
+// endObservationLocked ends the observation of key with binding, after its
+// final notification was protected. The token may have changed hands
+// meanwhile: an observation that another request registered stays, and a
+// request that waits for its answer keeps its record, so that its answer is
+// still protected (see CancelObservation). oscoreMu must be held.
+func (cc *Conn) endObservationLocked(key string, binding tcpOSCORERequestContext) {
+	if current, observed := cc.oscoreObservations[key]; !observed || current.exchange != binding.exchange {
+		return
+	}
+	delete(cc.oscoreObservations, key)
+	if state, _ := cc.protectedTokensLocked().Get(key, time.Now()); state != protectedtokens.Pending {
+		cc.protectedTokensLocked().SetEnded(key, time.Now())
+	}
 }
 
 func findTCPOSCOREOption(options message.Options) []byte {
@@ -1007,6 +1033,7 @@ func (cc *Conn) CheckExpirations(now time.Time) {
 	}
 	cc.oscoreMu.Lock()
 	cc.expireTCPOSCOREExchangesLocked(now)
+	cc.protectedTokensLocked().Expire(now)
 	cc.expireTCPOSCOREResponseRequirementsLocked(now)
 	cc.oscoreMu.Unlock()
 }
@@ -1115,7 +1142,15 @@ func (cc *Conn) CancelObservationInstance(token message.Token, observation any) 
 // observation with key keeps, as CancelObservationInstance describes it.
 func (cc *Conn) releaseOSCOREObservationLocked(key string, observation any) {
 	if observation == nil {
-		delete(cc.oscoreObservations, key)
+		if _, observed := cc.oscoreObservations[key]; observed {
+			delete(cc.oscoreObservations, key)
+			// A notification written afterwards is refused, not sent in
+			// plaintext. A deregistration that waits for its answer keeps
+			// its record.
+			if state, _ := cc.protectedTokensLocked().Get(key, time.Now()); state != protectedtokens.Pending {
+				cc.protectedTokensLocked().SetEnded(key, time.Now())
+			}
+		}
 		cc.oscoreRequiredResponses.RemoveMatching(key, func(exchange oscore.Exchange) bool {
 			return exchange.IsObserve()
 		})
@@ -1332,8 +1367,6 @@ func (cc *Conn) processReceivedMessageWithHandler(req *pool.Message, handler Han
 	origResp := cc.AcquireMessage(cc.Context())
 	origResp.SetToken(req.Token())
 	w := responsewriter.New(origResp, cc, req.Options()...)
-	handler(w, req)
-	defer cc.ReleaseMessage(w.Message())
 	var (
 		requestBinding    tcpOSCORERequestContext
 		hasRequestBinding bool
@@ -1341,7 +1374,32 @@ func (cc *Conn) processReceivedMessageWithHandler(req *pool.Message, handler Han
 	if reqContext != nil {
 		requestBinding, hasRequestBinding = reqContext.Value(tcpOSCORERequestContextKey{}).(tcpOSCORERequestContext)
 	}
+	// Before the handler runs, so that a separate response that it starts is
+	// protected also when it is sent before the handler returns.
+	if reqIsRequest && !cc.rememberOSCORERequest(requestToken, requestBinding, hasRequestBinding, requestObserve, requestObserveErr) {
+		cc.Session().errors(fmt.Errorf("%v: dropped a plaintext request with the token of a protected exchange", cc.RemoteAddr()))
+		cc.ReleaseMessage(origResp)
+		cc.session.messagePool.ReleaseMessageIfNotHijacked(req, generation)
+		return
+	}
+	handler(w, req)
+	defer cc.ReleaseMessage(w.Message())
 	cc.session.messagePool.ReleaseMessageIfNotHijacked(req, generation)
+	// A response with code Empty is no response: over TCP nothing is sent,
+	// and a separate response may follow.
+	// The request stays pending until its response is protected and the
+	// observation that the response registers, ends or keeps is updated, so
+	// that a notification written meanwhile never finds the request answered
+	// without its observation. It ends before the response is written, as
+	// the peer may reuse the token once it has the response.
+	ended := !reqIsRequest || !w.Message().IsModified() || w.Message().Code() == codes.Empty
+	endPending := func() {
+		if !ended {
+			ended = true
+			cc.endPendingOSCOREResponse(requestToken, requestBinding.exchange, hasRequestBinding)
+		}
+	}
+	defer endPending()
 	if !w.Message().IsModified() {
 		return
 	}
@@ -1356,6 +1414,7 @@ func (cc *Conn) processReceivedMessageWithHandler(req *pool.Message, handler Han
 			return
 		}
 	}
+	endPending()
 	cc.writeHandlerMessage(w.Message(), reqIsRequest, hasRequestBinding)
 }
 
@@ -1547,19 +1606,225 @@ func (cc *Conn) protectTCPResponseForRequest(
 	}
 	cc.oscoreMu.Lock()
 	defer cc.oscoreMu.Unlock()
+	cc.updateTCPOSCOREObservationLocked(response, binding, token, observeValue, observeErr)
+	return nil
+}
+
+// updateTCPOSCOREObservationLocked updates the observation of token after
+// response, protected for the request binding, which had the Observe value
+// observeValue unless observeErr, was written. An observation that ends is
+// remembered as ended, so that a later notification is refused.
+func (cc *Conn) updateTCPOSCOREObservationLocked(
+	response *pool.Message,
+	binding tcpOSCORERequestContext,
+	token string,
+	observeValue uint32,
+	observeErr error,
+) {
 	switch {
 	case observeErr == nil && observeValue == 1:
 		if current, exists := cc.oscoreObservations[token]; exists &&
 			oscore.MatchesObserveRegistration(current.options, binding.options) {
 			delete(cc.oscoreObservations, token)
+			cc.protectedTokensLocked().SetEnded(token, time.Now())
 		}
 	case observeErr == nil && observeValue == 0 &&
 		response.Code() >= codes.Created && response.Code() < codes.BadRequest &&
 		response.HasOption(message.Observe):
 		cc.oscoreObservations[token] = binding
+		cc.protectedTokensLocked().Remove(token)
 	case binding.exchange.IsObserve() && !response.HasOption(message.Observe):
-		delete(cc.oscoreObservations, token)
+		if _, exists := cc.oscoreObservations[token]; exists {
+			delete(cc.oscoreObservations, token)
+			cc.protectedTokensLocked().SetEnded(token, time.Now())
+		}
 	}
+}
+
+// protectedTokensLocked returns the tokens of protected requests that the
+// connection remembers. oscoreMu must be held.
+func (cc *Conn) protectedTokensLocked() *protectedtokens.Records[tcpPendingOSCOREResponse] {
+	if cc.oscoreProtectedTokens == nil {
+		cc.oscoreProtectedTokens = protectedtokens.New[tcpPendingOSCOREResponse](MaxOSCOREProtectedTokens, tcpOSCOREProtectedTokenLifetime)
+	}
+	return cc.oscoreProtectedTokens
+}
+
+// tcpPendingOSCOREResponse is a protected request whose handler may answer
+// it with a separate response.
+type tcpPendingOSCOREResponse struct {
+	binding      tcpOSCORERequestContext
+	observeValue uint32
+	observeErr   error
+}
+
+// answers reports whether resp, written with the token of p, a record in
+// state, answers the protected request of p rather than being a notification
+// of an observation with the token: a request that waits for its answer, such
+// as a deregistration, gets a response without Observe, and a registration
+// any response.
+// setAnsweredLocked records that pending, the request of token, is answered:
+// a deregistration ends its observation, also one that was already canceled,
+// so that answered requests do not push the token out and a late notification
+// is still refused. oscoreMu must be held.
+func (cc *Conn) setAnsweredLocked(token string, pending tcpPendingOSCOREResponse) {
+	if pending.observeErr == nil && pending.observeValue == 1 {
+		cc.protectedTokensLocked().SetEnded(token, time.Now())
+		return
+	}
+	cc.protectedTokensLocked().SetAnswered(token, time.Now())
+}
+
+func (p tcpPendingOSCOREResponse) answers(resp *pool.Message, state protectedtokens.State) bool {
+	return state == protectedtokens.Pending &&
+		(!resp.HasOption(message.Observe) || p.observeErr == nil && p.observeValue == 0)
+}
+
+// MaxOSCOREProtectedTokens bounds the tokens of protected requests that a
+// connection remembers so that a response sent outside the handler's own
+// response, such as a separate response or a late notification, is protected
+// or refused rather than sent in plaintext (see WriteMessage): up to this many
+// requests that wait for a separate response, and as many whose exchange
+// ended. When more are needed, the oldest of that kind is forgotten; with
+// oscore.PlaintextDisabled, a response whose token is not remembered is
+// refused.
+const MaxOSCOREProtectedTokens = 1024
+
+// tcpOSCOREProtectedTokenLifetime is how long a token is remembered, the
+// EXCHANGE_LIFETIME of RFC 7252 section 4.8.2.
+const tcpOSCOREProtectedTokenLifetime = 247 * time.Second
+
+// rememberOSCORERequest records a request about to be handled, so that a
+// separate response to it is protected if it was, and sent as it is if not.
+// It reports whether the request is handled. A plaintext request with the
+// token of a protected request that waits for its answer, or of a protected
+// observation, is not: a response written for the token would be taken for
+// the answer to the protected request. When a protected and a plaintext request
+// with the token wait for their answers at once, a separate response is
+// refused.
+func (cc *Conn) rememberOSCORERequest(token string, binding tcpOSCORERequestContext, protected bool, observeValue uint32, observeErr error) bool {
+	if cc.oscoreProcessor == nil {
+		return true
+	}
+	now := time.Now()
+	cc.oscoreMu.Lock()
+	defer cc.oscoreMu.Unlock()
+	state, _ := cc.protectedTokensLocked().Get(token, now)
+	if !protected {
+		if _, observed := cc.oscoreObservations[token]; observed || state == protectedtokens.Pending {
+			return false
+		}
+		if state == protectedtokens.Unknown || state == protectedtokens.PlaintextPending {
+			cc.protectedTokensLocked().SetPlaintextPending(token, now)
+		}
+		return true
+	}
+	if state == protectedtokens.PlaintextPending {
+		cc.protectedTokensLocked().SetAnswered(token, now)
+		return true
+	}
+	cc.protectedTokensLocked().SetPending(token, tcpPendingOSCOREResponse{
+		binding: binding, observeValue: observeValue, observeErr: observeErr,
+	}, now)
+	return true
+}
+
+// endPendingOSCOREResponse records that the handler answered the request with
+// token, protected with exchange if protected: a later response with the
+// token is refused, unless the answer makes the request an observation (see
+// updateTCPOSCOREObservationLocked). A record of a later request with the
+// token is kept.
+func (cc *Conn) endPendingOSCOREResponse(token string, exchange oscore.Exchange, protected bool) {
+	if cc.oscoreProcessor == nil {
+		return
+	}
+	cc.oscoreMu.Lock()
+	defer cc.oscoreMu.Unlock()
+	state, pending := cc.protectedTokensLocked().Get(token, time.Now())
+	if !protected {
+		if state == protectedtokens.PlaintextPending {
+			cc.protectedTokensLocked().Remove(token)
+		}
+		return
+	}
+	if state != protectedtokens.Pending || pending.binding.exchange != exchange {
+		return
+	}
+	cc.setAnsweredLocked(token, pending)
+}
+
+// protectSeparateResponse protects resp, a response written outside a handler
+// whose token has no observation or belongs to a protected request that waits
+// for its answer, with the binding of the protected request it answers (RFC
+// 8613 section 8.3). It is never sent in plaintext when that
+// request was protected: when the exchange of the request has ended, as an
+// observation that was deregistered, or when the endpoint accepts no plaintext
+// requests and the request is not known, resp is refused with
+// oscore.ErrOSCORERequired.
+//
+// state and pending are the record of key read together with its observation:
+// reading the record again could find it removed because the response of the
+// handler has just made the request an observation.
+func (cc *Conn) protectSeparateResponse(resp *pool.Message, key string, state protectedtokens.State, pending tcpPendingOSCOREResponse) error {
+	switch {
+	case state == protectedtokens.Pending && !pending.answers(resp, state):
+		// A notification whose observation has ended, while a request that
+		// is not a registration, such as its deregistration, waits for its
+		// answer: it must not take the place of that answer.
+		return fmt.Errorf("%w: the observation of token %v has ended", oscore.ErrOSCORERequired, resp.Token())
+	case state == protectedtokens.Pending:
+	case state.Refused():
+		return fmt.Errorf("%w: the protected exchange of token %v has ended", oscore.ErrOSCORERequired, resp.Token())
+	case state == protectedtokens.PlaintextPending && cc.oscoreProcessor.PlaintextPolicy() != oscore.PlaintextDisabled:
+		// It answers a plaintext request, unless a protected request with
+		// the token has come since (see rememberOSCORERequest).
+		cc.oscoreMu.Lock()
+		defer cc.oscoreMu.Unlock()
+		current, _ := cc.protectedTokensLocked().Get(key, time.Now())
+		if _, observed := cc.oscoreObservations[key]; observed || current == protectedtokens.Pending || current.Refused() {
+			return fmt.Errorf("%w: a protected request with token %v came while its plaintext request waited for an answer", oscore.ErrOSCORERequired, resp.Token())
+		}
+		if current == protectedtokens.PlaintextPending {
+			cc.protectedTokensLocked().Remove(key)
+		}
+		return nil
+	default:
+		if cc.oscoreProcessor.PlaintextPolicy() == oscore.PlaintextDisabled {
+			return fmt.Errorf("%w: no protected request with token %v to answer", oscore.ErrOSCORERequired, resp.Token())
+		}
+		return nil
+	}
+	response, err := poolMessageToOSCOREMessage(resp)
+	if err != nil {
+		return fmt.Errorf("read separate response for OSCORE: %w", err)
+	}
+	// The nonce of the request may already have protected another response
+	// (RFC 8613 section 7.3), so the response gets its own.
+	protected, err := pending.binding.context.ProtectResponseWithPartialIV(response, pending.binding.exchange)
+	if err != nil {
+		return fmt.Errorf("protect OSCORE separate response: %w", err)
+	}
+	return cc.commitSeparateResponse(resp, protected, key, pending)
+}
+
+// commitSeparateResponse replaces resp with protected, its form protected for
+// pending, and records that pending is answered, unless the token of key no
+// longer allows that (see separateResponseOwnsTokenLocked).
+func (cc *Conn) commitSeparateResponse(resp *pool.Message, protected message.Message, key string, pending tcpPendingOSCOREResponse) error {
+	cc.oscoreMu.Lock()
+	defer cc.oscoreMu.Unlock()
+	commit, err := cc.separateResponseOwnsTokenLocked(resp, key, pending, pending.observeErr == nil && pending.observeValue == 0)
+	if err != nil {
+		return err
+	}
+	resp.SetMessage(protected)
+	if !commit {
+		return nil
+	}
+	// The request is answered: a later response with the token is refused,
+	// unless this one makes the request an observation below.
+	cc.setAnsweredLocked(key, pending)
+	cc.updateTCPOSCOREObservationLocked(resp, pending.binding, key, pending.observeValue, pending.observeErr)
 	return nil
 }
 
@@ -1725,4 +1990,41 @@ func (cc *Conn) handOffBeforeWait() (afterWait func()) {
 		}
 	}
 	return cc.receivedMessageReader.HandOffBeforeWait()
+}
+
+// separateResponseOwnsTokenLocked reports whether resp, protected for
+// pending outside oscoreMu, may still be sent, and whether it then changes the
+// state of key as the answer of pending. registration tells whether pending is
+// an Observe registration. oscoreMu must be held.
+//
+// Meanwhile, the request may have been answered by its handler, and the peer
+// may then have reused the token for another request, whose record must stay.
+// When the handler's response made the request an observation, resp is sent
+// as one of its notifications: one without Observe ends the observation.
+// Otherwise, unless the request was a registration, resp is its answer: the
+// exchange of the request let resp be protected, so the handler's own answer
+// was not, and resp is committed, which for a deregistration ends the
+// observation it deregisters.
+func (cc *Conn) separateResponseOwnsTokenLocked(resp *pool.Message, key string, pending tcpPendingOSCOREResponse, registration bool) (bool, error) {
+	current, currentPending := cc.protectedTokensLocked().Get(key, time.Now())
+	if current == protectedtokens.Pending && currentPending.binding.exchange == pending.binding.exchange {
+		return true, nil
+	}
+	if observation, observed := cc.oscoreObservations[key]; observed && observation.exchange == pending.binding.exchange {
+		if !resp.HasOption(message.Observe) {
+			cc.endObservationLocked(key, observation)
+		}
+		return false, nil
+	}
+	if current == protectedtokens.PlaintextPending && !registration {
+		// The record of the request expired or was pushed out meanwhile, and
+		// a plaintext request came with the token: resp is still the answer
+		// of the protected request, but the record stays. A registration is
+		// refused: its observation could not be recorded.
+		return false, nil
+	}
+	if current != protectedtokens.Pending && !registration {
+		return true, nil
+	}
+	return false, fmt.Errorf("%w: the protected exchange of token %v has ended", oscore.ErrOSCORERequired, resp.Token())
 }
