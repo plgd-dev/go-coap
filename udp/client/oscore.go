@@ -345,7 +345,9 @@ func (cc *Conn) answersOwnRequest(owner *udpOSCOREResponseOwner, resp *pool.Mess
 	defer owner.mu.Unlock()
 	answers := !owner.ended && slices.Contains(owner.exchanges, verified)
 	if !answers && cc.debug != nil {
-		cc.debugf("udp do: dropped a verified response to an earlier request: code=%v mid=%d token=%x",
+		// TestLateNotificationWhenDeregistrationStartsDuringCheck matches
+		// the start of this text.
+		cc.debugf("udp do: not accepted a verified response to an earlier request: code=%v mid=%d token=%x",
 			resp.Code(), resp.MessageID(), resp.Token())
 	}
 	return answers

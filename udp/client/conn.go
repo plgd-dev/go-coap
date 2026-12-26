@@ -2199,11 +2199,24 @@ func (cc *Conn) handleTokenResponse(rw *responsewriter.ResponseWriter[*Conn], rm
 		// no request with its token: only its observation takes it.
 		return false
 	}
-	if cc.dropsResponseToEarlierRequest(rm) {
-		return true
-	}
 	// A late notification on the token of a deregistration is not its
-	// response: it is handled as unmatched.
+	// response: it is handled as unmatched, so that its observation, or the
+	// unmatched handler, takes it, or a Confirmable one gets a Reset. It is
+	// checked before the drop below, because a late notification verified
+	// for the exchange of the registration answers none of the requests of
+	// the deregistration Do and would otherwise be dropped and acknowledged.
+	// Handling it as unmatched gives it to no Do (LoadResponseHandler skips
+	// it too).
+	if cc.deregistrations.IsLateNotification(rm) {
+		return false
+	}
+	if cc.dropsResponseToEarlierRequest(rm) {
+		// A deregistration Do may have started after the check above. It
+		// is recorded before the record that the drop found (see
+		// doInternal), so checking again sees it, and the late
+		// notification is still handled as unmatched.
+		return !cc.deregistrations.IsLateNotification(rm)
+	}
 	h, ok := deregistration.LoadResponseHandler(cc.deregistrations, cc.tokenHandlerContainer, rm, true)
 	if !ok {
 		return false

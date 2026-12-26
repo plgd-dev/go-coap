@@ -2,6 +2,7 @@ package client
 
 import (
 	"context"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -150,6 +151,167 @@ func TestDoIgnoresVerifiedResponseToEarlierRequest(t *testing.T) {
 			cc.ReleaseMessage(earlier)
 		})
 	}
+}
+
+// TestLateNotificationDuringDeregistrationIsUnmatched: a notification that
+// the server sent before it processed a deregistration is verified for the
+// exchange of the registration, which none of the requests of the
+// deregistration Do was protected with. It is still a late notification, not
+// a response to an earlier request: it is handled as unmatched, so a
+// Confirmable one without an observation or an unmatched handler gets a
+// Reset, and the deregistration Do still gets its own response.
+func TestLateNotificationDuringDeregistrationIsUnmatched(t *testing.T) {
+	session := &blockingWriteSession{
+		recordingSession: newRecordingSession(),
+		entered:          make(chan struct{}, 1),
+		release:          make(chan struct{}),
+	}
+	t.Cleanup(func() { _ = session.Close() })
+	// A failing run does not leave Do waiting in its write.
+	var releaseOnce sync.Once
+	releaseWrite := func() { releaseOnce.Do(func() { close(session.release) }) }
+	t.Cleanup(releaseWrite)
+	cc := newPlaintextTokenConnOnSession(t, session, func(*Config) {})
+	token := message.Token{0x5c}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	req := cc.AcquireMessage(ctx)
+	req.SetCode(codes.GET)
+	req.SetType(message.NonConfirmable)
+	req.SetToken(token)
+	req.SetObserve(1)
+	require.NoError(t, req.SetPath("/resource"))
+	type result struct {
+		code    codes.Code
+		observe bool
+		err     error
+	}
+	done := make(chan result, 1)
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		resp, err := cc.Do(req)
+		if err != nil {
+			done <- result{err: err}
+			return
+		}
+		done <- result{code: resp.Code(), observe: resp.HasOption(message.Observe)}
+		cc.ReleaseMessage(resp)
+	}()
+	t.Cleanup(func() {
+		releaseWrite()
+		<-finished
+		cc.ReleaseMessage(req)
+	})
+
+	// The deregistration Do waits in its write, with its handler registered.
+	select {
+	case <-session.entered:
+	case <-ctx.Done():
+		require.FailNow(t, "Do did not write its request")
+	}
+	owner, ok := cc.responseOwner(token)
+	require.True(t, ok)
+	owner.mu.Lock()
+	exchanges := append([]oscore.Exchange(nil), owner.exchanges...)
+	owner.mu.Unlock()
+	require.Len(t, exchanges, 1)
+	own := exchanges[0]
+
+	// The late notification, verified for the exchange of the registration.
+	const lateMID = 77
+	late := cc.AcquireMessage(context.WithValue(context.Background(), oscoreVerifiedExchangeContextKey{}, protectedExchange(t)))
+	late.SetCode(codes.Content)
+	late.SetType(message.Confirmable)
+	late.SetMessageID(lateMID)
+	late.SetToken(token)
+	late.SetObserve(7)
+	require.True(t, cc.deregistrations.IsLateNotification(late))
+	processed := make(chan struct{})
+	go func() {
+		defer close(processed)
+		cc.ProcessReceivedMessage(late)
+	}()
+	// The answer to the late notification waits in its write too, so it was
+	// handled before the response of Do is.
+	select {
+	case <-session.entered:
+	case <-ctx.Done():
+		require.FailNow(t, "the late notification was not answered")
+	}
+
+	resp := cc.AcquireMessage(context.WithValue(context.Background(), oscoreVerifiedExchangeContextKey{}, own))
+	defer cc.ReleaseMessage(resp)
+	resp.SetCode(codes.Content)
+	resp.SetToken(token)
+	require.True(t, cc.handleTokenResponse(nil, resp), "the handler of Do is still registered for its own response")
+	releaseWrite()
+
+	got := <-done
+	require.NoError(t, got.err)
+	require.Equal(t, codes.Content, got.code)
+	require.False(t, got.observe, "Do did not return its own response")
+	<-processed
+
+	var answer *pool.Message
+	session.mu.Lock()
+	for _, written := range session.written {
+		if written.MessageID() == lateMID && written.Code() == codes.Empty {
+			answer = written
+		}
+	}
+	session.mu.Unlock()
+	require.NotNil(t, answer, "the late notification got no answer")
+	require.Equal(t, message.Reset, answer.Type(), "the late notification was not handled as unmatched")
+}
+
+// TestLateNotificationWhenDeregistrationStartsDuringCheck: a deregistration
+// Do that starts after the late notification check, and before the drop of a
+// verified response to an earlier request, still makes the notification a
+// late one, handled as unmatched instead of being dropped.
+func TestLateNotificationWhenDeregistrationStartsDuringCheck(t *testing.T) {
+	session := newRecordingSession()
+	t.Cleanup(func() { _ = session.Close() })
+	cc := newPlaintextTokenConnOnSession(t, session, func(*Config) {})
+	token := message.Token{0x5d}
+
+	// The record of a Do with the token, which sent no request protected
+	// with the exchange of the notification.
+	ownerReq := cc.AcquireMessage(context.Background())
+	defer cc.ReleaseMessage(ownerReq)
+	ownerReq.SetCode(codes.GET)
+	ownerReq.SetToken(token)
+	defer cc.markOwnResponseHandler(ownerReq, newResponseOwner(ownerReq))()
+
+	dereg := cc.AcquireMessage(context.Background())
+	defer cc.ReleaseMessage(dereg)
+	dereg.SetCode(codes.GET)
+	dereg.SetToken(token)
+	dereg.SetObserve(1)
+	// The deregistration starts while the drop is decided, after the late
+	// notification check.
+	endDeregistration := func() {}
+	defer func() { endDeregistration() }()
+	var started bool
+	cc.debug = func(format string, _ ...any) {
+		if !started && strings.HasPrefix(format, "udp do: not accepted a verified response to an earlier request") {
+			started = true
+			endDeregistration = cc.deregistrations.Start(dereg)
+		}
+	}
+
+	late := cc.AcquireMessage(context.WithValue(context.Background(), oscoreVerifiedExchangeContextKey{}, protectedExchange(t)))
+	defer cc.ReleaseMessage(late)
+	late.SetCode(codes.Content)
+	late.SetType(message.Confirmable)
+	late.SetToken(token)
+	late.SetObserve(7)
+	require.False(t, cc.deregistrations.IsLateNotification(late))
+
+	require.False(t, cc.handleTokenResponse(nil, late), "the late notification was dropped")
+	require.True(t, started, "the deregistration did not start during the drop")
+	require.True(t, cc.deregistrations.IsLateNotification(late))
 }
 
 // TestAnswersOwnRequestBeforeSend: the response handler of Do is bound to
