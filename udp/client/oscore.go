@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/plgd-dev/go-coap/v3/internal/observationidentity"
+	"github.com/plgd-dev/go-coap/v3/internal/oscoreorigin"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
@@ -987,10 +988,18 @@ func rejectedRequestProcessed(typ message.Type, processingErr error, responded, 
 // processed the EDHOC option. Running the hook again for a retransmission
 // would then answer differently.
 func retainedProcessingError(processingErr error) bool {
-	if response, ok := oscore.ErrorResponseFrom(processingErr); ok {
+	if response, ok := hookErrorResponse(processingErr); ok {
 		return response.Retain
 	}
-	return errors.Is(processingErr, oscore.ErrCombinedRequestFailed)
+	return errors.Is(oscoreorigin.Trusted(processingErr), oscore.ErrCombinedRequestFailed)
+}
+
+// hookErrorResponse returns the response an IncomingRequestHook attached to
+// processingErr. One attached to an error of an application adapter, such as
+// a replay window store, that the Processor wrapped is ignored: such an
+// error is handled as an internal fault.
+func hookErrorResponse(processingErr error) (oscore.ErrorResponse, bool) {
+	return oscore.ErrorResponseFrom(oscoreorigin.Trusted(processingErr))
 }
 
 func (cc *Conn) beginOSCORERequest(req *pool.Message, digest [sha256.Size]byte) (bool, error) {
@@ -1044,7 +1053,7 @@ func (cc *Conn) finishOSCORERequest(mid int32, digest [sha256.Size]byte, process
 // respondToOSCOREProcessingError reports whether it answered req, and
 // whether it cached the response for the retransmissions of req.
 func (cc *Conn) respondToOSCOREProcessingError(req *pool.Message, processingErr error) (responded, cached bool, err error) {
-	if response, ok := oscore.ErrorResponseFrom(processingErr); ok {
+	if response, ok := hookErrorResponse(processingErr); ok {
 		return cc.sendHookErrorResponse(req, response)
 	}
 	_, requiresEchoRecovery := oscore.ReplayRecoveryEcho(processingErr)

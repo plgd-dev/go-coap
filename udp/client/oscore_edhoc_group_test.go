@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/plgd-dev/go-coap/v3/internal/oscoreorigin"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
@@ -377,9 +378,10 @@ func TestHookErrorResponseNotSentToGroup(t *testing.T) {
 			if test.dst != nil {
 				req.SetControlMessage(&coapNet.ControlMessage{Dst: test.dst})
 			}
-			err := oscore.WithErrorResponse(errors.New("message_3 failed"), oscore.ErrorResponse{
+			// The Processor marks the error of an IncomingRequestHook.
+			err := oscoreorigin.Mark(oscore.WithErrorResponse(errors.New("message_3 failed"), oscore.ErrorResponse{
 				Code: codes.BadRequest, ContentFormat: message.AppEDHOCCBORSeq, Payload: []byte{0x01},
-			})
+			}))
 			sent, _, err := cc.respondToOSCOREProcessingError(req, err)
 			require.NoError(t, err)
 			require.Equal(t, test.want, sent)
@@ -402,9 +404,10 @@ func TestHookErrorResponseContentFormat(t *testing.T) {
 		req.SetType(message.NonConfirmable)
 		req.SetMessageID(0x4322)
 		req.ResetOptionsTo(message.Options{{ID: message.OSCORE, Value: []byte{0x09, 0x00, 0x01}}})
-		err := oscore.WithErrorResponse(errors.New("rejected"), oscore.ErrorResponse{
+		// The Processor marks the error of an IncomingRequestHook.
+		err := oscoreorigin.Mark(oscore.WithErrorResponse(errors.New("rejected"), oscore.ErrorResponse{
 			Code: codes.BadRequest, ContentFormat: message.AppEDHOCCBORSeq, Payload: payload,
-		})
+		}))
 		sent, _, err := cc.respondToOSCOREProcessingError(req, err)
 		require.NoError(t, err)
 		require.True(t, sent)
