@@ -507,6 +507,10 @@ type pendingMessage struct {
 
 // Conn represents a virtual connection to a conceptual endpoint, to perform COAPs commands.
 type Conn struct {
+	// edhocMessage3Carriers holds, by token, the exchanges of requests that
+	// carried the EDHOC message_3 of their context until their Do returns
+	// (see abandonEDHOCMessage3).
+	edhocMessage3Carriers sync.Map
 	// This field needs to be the first in the struct to ensure proper word alignment on 32-bit platforms.
 	// See: https://golang.org/pkg/sync/atomic/#pkg-note-BUG
 	sequence       atomic.Uint64
@@ -1165,6 +1169,9 @@ func requestMayHaveBeenSent(err error) bool {
 //
 // Caller is responsible to release request and response.
 func (cc *Conn) do(req *pool.Message) (*pool.Message, error) {
+	// Once the whole request, all its blocks included, is done, requests
+	// held back while it carried EDHOC message_3 unanswered can go.
+	defer cc.abandonEDHOCMessage3(req.Token())
 	if cc.oscoreOuterBlockwiseErr != nil {
 		return nil, cc.oscoreOuterBlockwiseErr
 	}
@@ -1406,6 +1413,8 @@ func qOptionCount(msg *pool.Message, id message.OptionID) int {
 
 // DoObserve subscribes for every change with request.
 func (cc *Conn) doObserve(req *pool.Message, observeFunc func(req *pool.Message)) (client.Observation, error) {
+	// The registration is answered, or failed, once this returns: see do.
+	defer cc.abandonEDHOCMessage3(req.Token())
 	if cc.qConfigErr != nil {
 		return nil, cc.qConfigErr
 	}
@@ -1798,6 +1807,9 @@ func (cc *Conn) writeMessage(req *pool.Message) error {
 	firstWriteEnded()
 	sent = true
 	if err := cc.waitForAcknowledge(req, respChan); err != nil {
+		// Unacknowledged, it gets no answer that would end the wait of
+		// requests held back until it is answered.
+		cc.abandonEDHOCMessage3(req.Token())
 		return fmt.Errorf(errFmtWriteRequest, err)
 	}
 	return nil

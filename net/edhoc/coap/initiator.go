@@ -50,6 +50,13 @@ type InitiatorConfig struct {
 	// Responder with ResponderConfig.Message4. Both sides must agree on it.
 	Message4 bool
 
+	// Combined sends message_3 in the first OSCORE request instead of in its
+	// own POST (RFC 9668, Section 3): Initiate returns after message_2 with
+	// the context added, and the first request protected with it is the
+	// EDHOC + OSCORE request. Established is then called before the Responder
+	// has the session. It cannot be used with Message4.
+	Combined bool
+
 	// ConnID, if set, returns C_I, which is also the OSCORE Recipient ID of
 	// the context. Without it, C_I is 4 random bytes. A C_I that is the
 	// Recipient ID of a context of Processor is drawn again; as for
@@ -128,9 +135,45 @@ func (d debugFunc) printf(format string, args ...any) {
 // retransmissions have run out, by which time the Responder may no longer
 // match the error message to its session (HandshakeTimeout) and keeps its
 // context.
+//
+// With InitiatorConfig.Combined, Initiate sends no message_3: the first
+// request protected with the returned context carries it, and should be sent
+// within the Responder's HandshakeTimeout. Only that request carries it:
+// other requests with the context wait, on their own context, until it is
+// answered, as sent before it they could reach the Responder first and be
+// answered without OSCORE (RFC 9668, Section 3.2.1). They also go once the
+// context of the first request ends.
+// A request whose write certainly did not send it gives message_3 back, and
+// the next request carries it. The first request cannot use Q-Block1 (in
+// Q-Block Auto mode a request with a body uses Block1 instead), and message_3
+// makes it larger than the transport sized it for, which Block1 sizing does
+// not count; a request whose combined payload would exceed
+// oscore.MaxUnfragmentedSize fails with oscore.ErrEDHOCCombinedPayloadTooLarge
+// and leaves message_3 pending (RFC 9668, Section 3.2.2, Step 3.1).
+// If the Responder answers it with an EDHOC error message (a 4.xx or 5.xx
+// with Content-Format application/edhoc+cbor-seq, RFC 9668, Section 3.3.1) or
+// any other unprotected 4.xx or 5.xx, the response is delivered, the
+// processor removes the context, and the caller runs Initiate again. An
+// unprotected 4.00, 4.01 or 4.02 without an EDHOC error message, which the
+// Responder sends when the EDHOC part succeeded and only OSCORE processing of
+// the request failed (RFC 8613, Section 8.2), is delivered and leaves the
+// context, which the Responder most likely holds. If later requests with the
+// context also get an unprotected 4.01, the Responder does not have it: the
+// caller removes the context with RemoveContextInstance and runs Initiate
+// again. The context is not removed once a message from the
+// Responder protected with it has been verified, which shows that the
+// Responder has the session. As EDHOC error messages are not authenticated
+// (RFC 9528, Section 6), an on-path attacker can make the Initiator drop a
+// context before that. If the first
+// request gets no response at all, whether the Responder has the session is
+// unknown: the caller removes the context with RemoveContextInstance and runs
+// Initiate again.
 func Initiate(ctx context.Context, client Client, cfg InitiatorConfig) (*oscore.Context, error) {
 	if client == nil || cfg.Config == nil || cfg.Processor == nil {
 		return nil, errors.New("edhoc: client, InitiatorConfig.Config and Processor are required")
+	}
+	if cfg.Combined && cfg.Message4 {
+		return nil, errors.New("edhoc: InitiatorConfig.Combined cannot be used with Message4")
 	}
 	connID, err := freeInitiatorConnID(cfg)
 	if err != nil {
@@ -209,6 +252,10 @@ func initiate(
 		return nil, nil, err
 	}
 	_, peerConnID := session.ConnIDs()
+	if cfg.Combined {
+		securityContext, combinedErr := addCombinedContext(ctx, client, cfg, session, msg3, peerConnID, debug)
+		return securityContext, nil, combinedErr
+	}
 	code, msg4, edhocPayload, err := post(ctx, client, append(cbor.AppendID(nil, peerConnID), msg3...))
 	debug.printf("edhoc initiator: message_3 with C_R=%x answered %v with %d bytes, EDHOC=%v, error message=%v: %v",
 		peerConnID, code, len(msg4), edhocPayload, isErrorMessage(msg4), err)
@@ -265,11 +312,28 @@ func initiate(
 func addInitiatorContext(
 	ctx context.Context, client Client, cfg InitiatorConfig, session *edhoc.Session, peerConnID []byte, message4 bool, debug debugFunc,
 ) (*oscore.Context, error) {
-	securityContext, err := addSessionContext(ctx, cfg.Processor, session, cfg.Established)
+	securityContext, err := addSessionContext(ctx, cfg.Processor, session, nil, cfg.Established)
 	debug.printf("edhoc initiator: context for C_R=%x added: %v", peerConnID, err)
 	if err != nil && message4 {
 		sent := sendErrorMessage(context.WithoutCancel(ctx), client, peerConnID, err, nil)
 		debug.printf("edhoc initiator: context for C_R=%x not added, error message sent=%v", peerConnID, sent)
+	}
+	return securityContext, err
+}
+
+// addCombinedContext adds the OSCORE context of the session with C_R
+// peerConnID to cfg.Processor, with message_3 pending for the first request
+// protected with it (RFC 9668, Section 3.2.1). If that fails, the Responder,
+// which still holds the handshake, is sent an error message, which releases
+// it at once.
+func addCombinedContext(
+	ctx context.Context, client Client, cfg InitiatorConfig, session *edhoc.Session, msg3, peerConnID []byte, debug debugFunc,
+) (*oscore.Context, error) {
+	securityContext, err := addSessionContext(ctx, cfg.Processor, session, msg3, cfg.Established)
+	debug.printf("edhoc initiator: context for C_R=%x added with message_3 pending: %v", peerConnID, err)
+	if err != nil {
+		// The error message also releases the Responder when ctx has ended.
+		sendErrorMessage(context.WithoutCancel(ctx), client, peerConnID, err, nil)
 	}
 	return securityContext, err
 }

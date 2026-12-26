@@ -51,6 +51,10 @@ type Notifier interface {
 
 // Conn represents a virtual connection to a conceptual endpoint, to perform COAPs commands.
 type Conn struct {
+	// edhocMessage3Carriers holds, by token, the exchanges of requests that
+	// carried the EDHOC message_3 of their context until their Do returns
+	// (see abandonEDHOCMessage3).
+	edhocMessage3Carriers sync.Map
 	// deregistrations holds the tokens of deregistrations in flight.
 	deregistrations *deregistration.Tracker
 
@@ -373,6 +377,9 @@ func (cc *Conn) doInternal(req *pool.Message) (_ *pool.Message, err error) {
 //
 // Caller is responsible to release request and response.
 func (cc *Conn) do(req *pool.Message) (*pool.Message, error) {
+	// Once the whole request, all its blocks included, is done, requests
+	// held back while it carried EDHOC message_3 unanswered can go.
+	defer cc.abandonEDHOCMessage3(req.Token())
 	if !cc.peerBlockWiseTranferEnabled.Load() || cc.blockWise == nil {
 		return cc.doInternal(req)
 	}
@@ -428,7 +435,7 @@ func (cc *Conn) writeProtectedRequest(req *pool.Message) error {
 	if err != nil {
 		return &client.RequestNotSentError{Err: fmt.Errorf("read request for OSCORE: %w", err)}
 	}
-	protected, securityContext, exchange, err := cc.oscoreProcessor.ProtectRequestWithContext(original)
+	protected, securityContext, exchange, err := cc.protectTCPRequest(req, original)
 	if err != nil {
 		return &client.RequestNotSentError{Err: err}
 	}
@@ -479,6 +486,17 @@ func (cc *Conn) writeProtectedRequest(req *pool.Message) error {
 	defer cc.ReleaseMessage(wireMessage)
 	if err := cc.session.WriteMessage(wireMessage); err != nil {
 		cc.rollbackTCPOSCOREWrite(key, exchange, previous, hadPrevious, isObserveRequest && observeValue == 1)
+		var notSent *client.RequestNotSentError
+		if errors.As(err, &notSent) {
+			// Only a request that was certainly not sent gives its EDHOC
+			// message_3 back: a TLS write can fail after the frame was
+			// delivered, and the Responder then has the session.
+			exchange.Unsent()
+		} else {
+			// No answer can follow on a connection whose write failed.
+			exchange.Abandoned()
+		}
+		cc.forgetEDHOCMessage3Carrier(req.Token(), exchange)
 		return err
 	}
 	requirementExpiry := expires
@@ -567,7 +585,13 @@ func (cc *Conn) unprotectResponse(response *pool.Message) error {
 		return nil
 	}
 	if !response.HasOption(message.OSCORE) {
-		if oscore.IsUnprotectedProcessingErrorCode(response.Code()) {
+		// An EDHOC error message or a 5.xx ends a session context whose
+		// EDHOC message_3 the request carried, also that of an Observe
+		// cancellation (see oscore.Exchange.UnprotectedResponse). A response
+		// that ended it answers the request: no protected one can follow.
+		ended := exchange.exchange.UnprotectedResponse(response.Code(), response.Options())
+		ended = exchange.cancelExchange.UnprotectedResponse(response.Code(), response.Options()) || ended
+		if ended || oscore.IsUnprotectedProcessingErrorCode(response.Code()) {
 			cc.removeTCPOSCOREExchangeForProcessingError(key, exchange.exchange)
 			response.SetContext(oscore.ContextWithUnprotectedProcessingError(response.Context()))
 			return nil
@@ -1073,6 +1097,8 @@ func (cc *Conn) expireTCPOSCOREExchangesLocked(now time.Time) {
 		if exchange.cancelContext != nil && !exchange.cancelExpires.IsZero() &&
 			!now.Before(exchange.cancelExpires) {
 			cc.oscoreRequiredResponses.Remove(token, exchange.cancelExchange)
+			exchange.cancelExchange.Abandoned()
+			cc.forgetEDHOCMessage3Carrier(message.Token(token), exchange.cancelExchange)
 			exchange.cancelContext = nil
 			exchange.cancelExchange = oscore.Exchange{}
 			exchange.cancelExpires = time.Time{}
@@ -1081,6 +1107,9 @@ func (cc *Conn) expireTCPOSCOREExchangesLocked(now time.Time) {
 		if !exchange.expires.IsZero() && !now.Before(exchange.expires) &&
 			!cc.hasUnexpiredTCPOSCOREResponseRequirementLocked(token, exchange.exchange, now) &&
 			!cc.hasUnexpiredTCPOSCOREResponseRequirementLocked(token, exchange.cancelExchange, now) {
+			exchange.exchange.Abandoned()
+			exchange.cancelExchange.Abandoned()
+			cc.edhocMessage3Carriers.Delete(token)
 			delete(cc.oscoreExchanges, token)
 		}
 	}
@@ -1124,6 +1153,8 @@ func (cc *Conn) NetConn() net.Conn {
 
 // DoObserve subscribes for every change with request.
 func (cc *Conn) doObserve(req *pool.Message, observeFunc func(req *pool.Message)) (client.Observation, error) {
+	// The registration is answered, or failed, once this returns: see do.
+	defer cc.abandonEDHOCMessage3(req.Token())
 	requestContext := req.Context()
 	if requestContext == nil {
 		requestContext = context.Background()
@@ -1734,4 +1765,66 @@ func (cc *Conn) handOffBeforeWait() (afterWait func()) {
 		}
 	}
 	return cc.receivedMessageReader.HandOffBeforeWait()
+}
+
+// abandonEDHOCMessage3 records that the Do of a request with token returned:
+// if the request carried the EDHOC message_3 of its context and is not
+// answered, requests held back until it is answered can go (see
+// oscore.Exchange.Abandoned).
+func (cc *Conn) abandonEDHOCMessage3(token message.Token) {
+	if cc.oscoreProcessor == nil {
+		return
+	}
+	if value, ok := cc.edhocMessage3Carriers.LoadAndDelete(oscore.ExchangeTrackerKey(token)); ok {
+		if exchange, isExchange := value.(oscore.Exchange); isExchange {
+			exchange.Abandoned()
+		}
+	}
+}
+
+// trackEDHOCMessage3Carrier records exchange, of a request with token, if it
+// carried the EDHOC message_3 of its context, for abandonEDHOCMessage3.
+func (cc *Conn) trackEDHOCMessage3Carrier(token message.Token, exchange oscore.Exchange) {
+	if exchange.CarriesEDHOCMessage3() {
+		cc.edhocMessage3Carriers.Store(oscore.ExchangeTrackerKey(token), exchange)
+	}
+}
+
+// forgetEDHOCMessage3Carrier removes the record of exchange, of a request
+// with token, that trackEDHOCMessage3Carrier made, if it is still the record
+// for token.
+func (cc *Conn) forgetEDHOCMessage3Carrier(token message.Token, exchange oscore.Exchange) {
+	cc.edhocMessage3Carriers.CompareAndDelete(oscore.ExchangeTrackerKey(token), exchange)
+}
+
+// sessionDone returns the Done channel of the context of session, nil when
+// there is none.
+func sessionDone(session *Session) <-chan struct{} {
+	if session == nil || session.ctx == nil {
+		return nil
+	}
+	return session.Context().Done()
+}
+
+// protectTCPRequest protects original, the message of req. A request held
+// back while another one carries the EDHOC message_3 of the context waits as
+// long as req may: written before it, it could reach the server before the
+// server has the context. Requests held back until a request that carries
+// EDHOC message_3 is answered wait no longer than it can be: until its context
+// ends, the connection closes, its Do returns (abandonEDHOCMessage3), its
+// write fails or its exchange expires.
+func (cc *Conn) protectTCPRequest(req *pool.Message, original message.Message) (message.Message, *oscore.Context, oscore.Exchange, error) {
+	protected, securityContext, exchange, err := cc.oscoreProcessor.ProtectRequestWithContextWhenReady(req.Context(), original, oscore.EDHOCMessage3Wait{
+		Done:       sessionDone(cc.session),
+		BeforeWait: cc.handOffBeforeWait,
+	})
+	if err != nil {
+		return message.Message{}, nil, oscore.Exchange{}, err
+	}
+	exchange.AbandonWhenDone(req.Context())
+	cc.trackEDHOCMessage3Carrier(req.Token(), exchange)
+	if cc.session != nil && cc.session.ctx != nil {
+		exchange.AbandonWhenDone(cc.session.Context())
+	}
+	return protected, securityContext, exchange, nil
 }

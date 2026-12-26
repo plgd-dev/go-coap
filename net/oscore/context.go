@@ -16,6 +16,7 @@ import (
 	"io"
 	"math"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/pion/dtls/v4/pkg/crypto/ccm"
@@ -131,6 +132,26 @@ type ContextConfig struct {
 	// it when replay state was not persisted; it cannot be combined with
 	// ReplayWindowStore.
 	RequireEchoRecovery bool
+	// EDHOCMessage3, if set, is the EDHOC message_3 that this endpoint, as
+	// the EDHOC Initiator, has not sent yet for the session the context comes
+	// from. The first request protected with the context, unless it is a
+	// later Block1 block (NUM > 0), is then an EDHOC + OSCORE request (RFC
+	// 9668, Section 3.2.1): it carries the EDHOC option, and message_3 before
+	// the OSCORE ciphertext in its payload, which makes it larger than the
+	// transport sized it for. Later requests are protected as usual. While
+	// message_3 is pending, a Q-Block1 request is rejected with
+	// ErrEDHOCMessage3QBlock1, and a request whose combined payload would
+	// exceed MaxUnfragmentedSize with ErrEDHOCCombinedPayloadTooLarge (RFC
+	// 9668, Section 3.2.2, Step 3.1); neither takes message_3. Until the
+	// request that carried message_3 is answered, not sent, or abandoned,
+	// other requests protected with the context get
+	// EDHOCMessage3InFlightError, as they could reach the server before the
+	// server has the context (Processor.ProtectRequestWithContextWhenReady
+	// waits instead). For a session context, an EDHOC error message or an
+	// unprotected 4.xx or 5.xx other than 4.00, 4.01 and 4.02 to the request
+	// that carried it removes the context, unless a message the peer protected with the context has verified (see
+	// Exchange.UnprotectedResponse).
+	EDHOCMessage3 []byte
 }
 
 // SenderSequenceReserver returns sender sequence numbers from durably reserved
@@ -190,6 +211,38 @@ type Context struct {
 	replayRecoveryPeers      map[string]*replayRecoveryPeerState
 	qBlock2ObserveWindowSize uint64
 	replayRecoveryNow        func() time.Time
+	// edhocMessage3 is ContextConfig.EDHOCMessage3 until a request takes it.
+	edhocMessage3 atomic.Pointer[[]byte]
+	// edhocMessage3Mu guards taking message_3 and edhocMessage3Done.
+	edhocMessage3Mu sync.Mutex
+	// edhocMessage3Done is closed, and edhocMessage3Busy cleared, once the
+	// request that took message_3 is answered, not sent, or abandoned; until
+	// then other requests are held back (EDHOCMessage3InFlightError).
+	edhocMessage3Done chan struct{}
+	edhocMessage3Busy atomic.Pointer[<-chan struct{}]
+	// sessionProcessor is the processor that AddSessionContext added the
+	// context to, which Exchange.UnprotectedResponse removes it from.
+	sessionProcessor *Processor
+	// peerState is peerUnconfirmed until a message protected by the peer with
+	// the context verifies (peerConfirmed), or until an unprotected error to
+	// the request that carried message_3 ends the context (peerEnded). Only
+	// one of the two transitions happens, so a context that the peer has
+	// shown it holds is never removed because of an unprotected response.
+	peerState atomic.Int32
+}
+
+const (
+	peerUnconfirmed int32 = iota
+	peerConfirmed
+	peerEnded
+)
+
+// confirmPeer records that a message the peer protected with c verified.
+func (c *Context) confirmPeer() {
+	c.peerState.CompareAndSwap(peerUnconfirmed, peerConfirmed)
+	// The server has the context, so a request held back for message_3 can
+	// go.
+	c.endEDHOCMessage3Wait()
 }
 
 // ValidateQBlock2ObserveWindow verifies that this context can track every
@@ -357,6 +410,10 @@ func NewContext(cfg ContextConfig) (*Context, error) {
 		replayRecoveryEcho:       replayRecoveryEcho,
 		replayRecoveryPending:    cfg.RequireEchoRecovery,
 		qBlock2ObserveWindowSize: cfg.QBlock2ObserveWindowSize,
+	}
+	if len(cfg.EDHOCMessage3) > 0 {
+		message3 := append([]byte(nil), cfg.EDHOCMessage3...)
+		context.edhocMessage3.Store(&message3)
 	}
 	return context, nil
 }

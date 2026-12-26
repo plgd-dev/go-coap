@@ -717,7 +717,7 @@ func (r *Responder) complete(
 	if err != nil {
 		return codes.InternalServerError, nil, nil, err
 	}
-	added, err := addSessionContext(ctx, processor, session, r.cfg.Established)
+	added, err := addSessionContext(ctx, processor, session, nil, r.cfg.Established)
 	if err != nil {
 		return codes.InternalServerError, nil, nil, &contextNotAddedError{err: err}
 	}
