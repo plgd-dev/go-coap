@@ -803,9 +803,20 @@ timeouts, and response-size limits.
   representation freshness remains ordered by authenticated sequence. Once a
   representation is assembled, its fragment replay entries are released and
   its highest authenticated Partial IV remains as a high-water mark. The
-  number of fragments tracked before completion defaults to 1024 and can be
-  configured with `ContextConfig.QBlock2ObserveWindowSize` (maximum 1<<20);
-  exceeding the limit fails closed.
+  number of fragments tracked before completion defaults to 327680 (5<<16),
+  sized for the default Q-Block retry configuration and maximum tracked body,
+  and can be configured with `ContextConfig.QBlock2ObserveWindowSize`
+  (maximum 1<<20); exceeding the limit fails closed. A registration protected
+  with a context whose window is too small for the Q-Block configuration fails
+  with `oscore.ErrInvalidContext`. The context of each message is checked
+  before the message is protected, so a refused one uses no sender sequence
+  number, and with a single context, a registration that needs protection from
+  its first message sends nothing. The body of a FETCH registration can be
+  split into several messages, though: if the `OutgoingContextSelector` returns
+  a context with a too small window only for a later one, or the
+  `PlaintextAllowlist` lets only the earlier ones go without OSCORE, the
+  registration fails after the earlier ones were sent. Decide the same for all
+  messages of a body.
 - No-Response suppression is preserved for protected requests over UDP, DTLS,
   TCP, and TLS; the application processes each request while the suppressed
   response is not sent.

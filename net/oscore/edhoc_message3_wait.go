@@ -30,7 +30,8 @@ func (e *EDHOCMessage3InFlightError) Unwrap() error { return ErrEDHOCMessage3InF
 func (e *EDHOCMessage3InFlightError) Done() <-chan struct{} { return e.done }
 
 // EDHOCMessage3Wait configures how ProtectRequestWithContextWhenReady waits
-// for the request that carries the EDHOC message_3 of a context.
+// for the request that carries the EDHOC message_3 of a context, and how it
+// checks the context it selected.
 type EDHOCMessage3Wait struct {
 	// Done, when closed, ends the wait, as the end of its ctx does, such as
 	// when the connection that would send the request closes.
@@ -40,18 +41,25 @@ type EDHOCMessage3Wait struct {
 	// that reads its received messages there, as the answer the request
 	// waits for may be read by it.
 	BeforeWait func() (afterWait func())
+	// CheckContext, if set, is called with the context selected for the
+	// request before the request is protected with it, again after each wait.
+	// Its error refuses the request, which then uses no sender sequence number
+	// of the context and does not take its EDHOC message_3. It is not called
+	// for a request that is sent without OSCORE.
+	CheckContext func(selected *Context) error
 }
 
 // ProtectRequestWithContextWhenReady is ProtectRequestWithContext that, while
 // another request carries the EDHOC message_3 of the selected context and is
 // not answered (EDHOCMessage3InFlightError), waits for it, or until ctx ends
 // or wait.Done is closed. A nil ctx waits until the request is answered.
+// wait.CheckContext can refuse the selected context.
 func (p *Processor) ProtectRequestWithContextWhenReady(ctx context.Context, request message.Message, wait EDHOCMessage3Wait) (message.Message, *Context, Exchange, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	for {
-		protected, selected, exchange, err := p.ProtectRequestWithContext(request)
+		protected, selected, exchange, err := p.protectRequestWithContext(request, wait.CheckContext)
 		var inFlight *EDHOCMessage3InFlightError
 		if !errors.As(err, &inFlight) {
 			return protected, selected, exchange, err

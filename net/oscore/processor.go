@@ -205,6 +205,16 @@ func IsUnprotectedProxyErrorCode(code codes.Code) bool {
 // The contexts slice is a snapshot of the processor's configured contexts.
 // Return one of those contexts or an error; returning nil without an error is
 // treated as ErrNoSecurityContext.
+//
+// The context is chosen separately for each message that is protected, so also
+// for each payload of a request body split into blocks. When the selector is
+// called for several payloads of a body, it should return the same context for
+// all of them, and the PlaintextAllowlist, which is asked first, should decide
+// the same for all of them. Otherwise a payload can be refused after earlier
+// ones were sent: a Q-Block FETCH Observe registration fails with
+// ErrInvalidContext when the context of a later payload has a
+// QBlock2ObserveWindowSize that is too small. The error then does not mean
+// that nothing was sent.
 type OutgoingContextSelector func(request message.Message, contexts []*Context) (*Context, error)
 
 // IncomingRequestHook runs for each incoming OSCORE-protected request whose
@@ -444,6 +454,10 @@ func (p *Processor) addLocked(context *Context) error {
 
 // ValidateQBlock2ObserveWindow rejects a processor whose outgoing contexts
 // cannot retain the requested number of authenticated Q-Block2 fragment IDs.
+//
+// Deprecated: a request is protected with one context, so check only that
+// one with Context.ValidateQBlock2ObserveWindow. This method checks every
+// live outgoing context, also ones that protect no Q-Block2 Observe.
 func (p *Processor) ValidateQBlock2ObserveWindow(required uint64) error {
 	now := p.now()
 	p.mu.RLock()
@@ -593,6 +607,13 @@ func (p *Processor) ProtectRequest(request message.Message) (message.Message, Ex
 // consulted for a request with the OSCORE or the EDHOC option: the EDHOC
 // option is sent only in an OSCORE-protected request (RFC 9668, Section 3.2).
 func (p *Processor) ProtectRequestWithContext(request message.Message) (message.Message, *Context, Exchange, error) {
+	return p.protectRequestWithContext(request, nil)
+}
+
+// protectRequestWithContext is ProtectRequestWithContext that, unless
+// checkContext is nil, first calls it with the selected context, see
+// EDHOCMessage3Wait.CheckContext.
+func (p *Processor) protectRequestWithContext(request message.Message, checkContext func(*Context) error) (message.Message, *Context, Exchange, error) {
 	if p.plaintextAllowed != nil && !request.Options.HasOption(message.OSCORE) &&
 		!request.Options.HasOption(message.EDHOC) && p.plaintextAllowed(request) {
 		return request, nil, Exchange{}, nil
@@ -625,6 +646,11 @@ func (p *Processor) ProtectRequestWithContext(request message.Message) (message.
 			return message.Message{}, nil, Exchange{}, ErrNoSecurityContext
 		}
 		context = selected
+	}
+	if checkContext != nil {
+		if err := checkContext(context); err != nil {
+			return message.Message{}, nil, Exchange{}, err
+		}
 	}
 	protected, exchange, err := context.ProtectRequest(request)
 	if err != nil {

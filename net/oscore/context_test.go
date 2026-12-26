@@ -121,14 +121,10 @@ func TestQBlock2ObserveWindowConfiguration(t *testing.T) {
 	if !errors.Is(err, ErrInvalidContext) {
 		t.Fatalf("oversized Q-Block2 Observe window error = %v, want ErrInvalidContext", err)
 	}
-	processor, err := NewProcessor(ProcessorConfig{Contexts: []*Context{ctx}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := processor.ValidateQBlock2ObserveWindow(64); err != nil {
+	if err := ctx.ValidateQBlock2ObserveWindow(64); err != nil {
 		t.Fatalf("window validation rejected exact configured capacity: %v", err)
 	}
-	if err := processor.ValidateQBlock2ObserveWindow(65); !errors.Is(err, ErrInvalidContext) {
+	if err := ctx.ValidateQBlock2ObserveWindow(65); !errors.Is(err, ErrInvalidContext) {
 		t.Fatalf("undersized Q-Block2 Observe window error = %v, want ErrInvalidContext", err)
 	}
 }
