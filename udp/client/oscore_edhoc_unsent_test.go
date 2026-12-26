@@ -125,3 +125,333 @@ func TestQBlockAutoUsesBlock1WhilePendingEDHOCMessage3(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, useQ, "once the request that took message_3 is abandoned, Q-Block1 is used again")
 }
+
+func edhocMessage3Carriers(cc *Conn) int {
+	n := 0
+	cc.edhocMessage3Carriers.Range(func(any, any) bool {
+		n++
+		return true
+	})
+	return n
+}
+
+// TestEDHOCCombinedWriteMessageCarrierReleasedWithExchange: a combined
+// request written with WriteMessage has no Do to drop its EDHOC message_3
+// carrier record, so the record goes with its exchange once a verified
+// response ends the exchange. Otherwise it would keep the exchange and its
+// context until the connection closes.
+func TestEDHOCCombinedWriteMessageCarrierReleasedWithExchange(t *testing.T) {
+	cc, _, _ := newEDHOCMessage3Conn(t)
+	token := message.Token{2}
+	req := cc.AcquireMessage(context.Background())
+	defer cc.ReleaseMessage(req)
+	req.SetType(message.Confirmable)
+	req.SetCode(codes.GET)
+	req.SetToken(token)
+	require.NoError(t, req.SetPath("/a"))
+	wire, finish, err := cc.protectRequestMessage(req)
+	require.NoError(t, err)
+	request, err := udpPoolMessageToOSCOREMessage(wire)
+	require.NoError(t, err)
+	finish(true)
+	require.True(t, request.Options.HasOption(message.EDHOC))
+	require.Equal(t, 1, edhocMessage3Carriers(cc))
+
+	serverContext, err := oscore.NewContext(oscore.ContextConfig{
+		UnsafeVolatileSenderSequence: true,
+		AcceptReplayStateLoss:        true,
+		MasterSecret:                 []byte("combined request not sent"),
+		SenderID:                     []byte("server"),
+		RecipientID:                  []byte("client"),
+	})
+	require.NoError(t, err)
+	// Strip message_3 (a 3-byte CBOR byte string) to get the OSCORE request
+	// the server processes (RFC 9668 §3.3.1).
+	request.Options = request.Options.Remove(message.EDHOC)
+	request.Payload = request.Payload[3:]
+	_, serverExchange, err := serverContext.UnprotectRequest(request)
+	require.NoError(t, err)
+	protected, err := serverContext.ProtectResponse(message.Message{
+		Code:  codes.Content,
+		Token: token,
+	}, serverExchange)
+	require.NoError(t, err)
+	response := pool.NewMessage(context.Background())
+	response.SetMessage(protected)
+	response.SetType(message.Acknowledgement)
+	require.NoError(t, cc.unprotectIncomingResponse(response))
+	cc.oscoreMu.Lock()
+	_, exists := cc.oscoreExchanges[oscore.ExchangeTrackerKey(token)]
+	cc.oscoreMu.Unlock()
+	require.False(t, exists)
+	require.Zero(t, edhocMessage3Carriers(cc), "the carrier record must go with its exchange")
+}
+
+// protectEDHOCTestRequest protects a GET with token and ctx as WriteMessage
+// does, an Observe registration (0) or cancellation (1) when observe is not
+// negative, and returns the OSCORE request on the wire and the function that
+// records whether it was sent.
+func protectEDHOCTestRequest(
+	ctx context.Context, t *testing.T, cc *Conn, token message.Token, observe int,
+) (message.Message, func(sent bool)) {
+	t.Helper()
+	req := cc.AcquireMessage(ctx)
+	defer cc.ReleaseMessage(req)
+	req.SetType(message.Confirmable)
+	req.SetCode(codes.GET)
+	req.SetToken(token)
+	require.NoError(t, req.SetPath("/a"))
+	if observe >= 0 {
+		req.SetObserve(uint32(observe))
+	}
+	wire, finish, err := cc.protectRequestMessage(req)
+	require.NoError(t, err)
+	request, err := udpPoolMessageToOSCOREMessage(wire)
+	require.NoError(t, err)
+	return request, finish
+}
+
+// sendEDHOCTestRequest protects a GET with token as WriteMessage does,
+// records it as sent and returns the OSCORE request on the wire.
+func sendEDHOCTestRequest(t *testing.T, cc *Conn, token message.Token) message.Message {
+	t.Helper()
+	request, finish := protectEDHOCTestRequest(context.Background(), t, cc, token, -1)
+	finish(true)
+	return request
+}
+
+// sendAbandonedEDHOCCarrier sends a combined request with token whose ctx
+// then ends: requests held back by it can go, while its carrier record and
+// exchange stay.
+func sendAbandonedEDHOCCarrier(t *testing.T, cc *Conn, processor *oscore.Processor, token message.Token) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	request, finish := protectEDHOCTestRequest(ctx, t, cc, token, -1)
+	finish(true)
+	require.True(t, request.Options.HasOption(message.EDHOC))
+	cancel()
+	require.Eventually(t, func() bool { return !processor.HasPendingEDHOCMessage3() }, time.Second, time.Millisecond)
+	require.Equal(t, 1, edhocMessage3Carriers(cc))
+}
+
+// expireOSCOREExchangeRecords makes each record of the exchange with token
+// expired, also those of requests it superseded.
+func expireOSCOREExchangeRecords(cc *Conn, token message.Token, entry bool) {
+	key := oscore.ExchangeTrackerKey(token)
+	past := time.Now().Add(-time.Second)
+	cc.oscoreMu.Lock()
+	defer cc.oscoreMu.Unlock()
+	current := cc.oscoreExchanges[key]
+	records := current.record
+	if !entry {
+		// Leave the entry itself, the newest record, unexpired.
+		records = records.previous
+	}
+	for record := records; record != nil; record = record.previous {
+		record.exchange.expires = past
+	}
+	if entry {
+		current.expires = past
+		cc.oscoreExchanges[key] = current
+	}
+}
+
+func unauthorizedEDHOCResponse(token message.Token) *pool.Message {
+	response := pool.NewMessage(context.Background())
+	response.SetMessage(message.Message{Code: codes.Unauthorized, Token: token})
+	response.SetType(message.Acknowledgement)
+	return response
+}
+
+func hasOSCOREExchange(cc *Conn, token message.Token) bool {
+	cc.oscoreMu.Lock()
+	defer cc.oscoreMu.Unlock()
+	_, exists := cc.oscoreExchanges[oscore.ExchangeTrackerKey(token)]
+	return exists
+}
+
+// TestEDHOCCombinedWriteMessageCarrierReleasedWhenSuperseded: an unprotected
+// 4.01 answers a combined request written with WriteMessage, and its exchange
+// stays for a late protected response. A protected request that then reuses
+// the token supersedes that exchange without deleting it, so its EDHOC
+// message_3 carrier record goes once the request is sent, rather than stay
+// after the exchange is gone, where no expiry finds it.
+func TestEDHOCCombinedWriteMessageCarrierReleasedWhenSuperseded(t *testing.T) {
+	cc, _, _ := newEDHOCMessage3Conn(t)
+	token := message.Token{2}
+	request := sendEDHOCTestRequest(t, cc, token)
+	require.True(t, request.Options.HasOption(message.EDHOC))
+	require.Equal(t, 1, edhocMessage3Carriers(cc))
+
+	unauthorized := pool.NewMessage(context.Background())
+	unauthorized.SetMessage(message.Message{Code: codes.Unauthorized, Token: token})
+	unauthorized.SetType(message.Acknowledgement)
+	require.NoError(t, cc.unprotectIncomingResponse(unauthorized))
+	require.True(t, hasOSCOREExchange(cc, token), "an answered exchange stays for a late protected response")
+
+	request = sendEDHOCTestRequest(t, cc, token)
+	require.False(t, request.Options.HasOption(message.EDHOC))
+	require.Zero(t, edhocMessage3Carriers(cc), "the carrier record must go with its superseded exchange")
+
+	serverContext, err := oscore.NewContext(oscore.ContextConfig{
+		UnsafeVolatileSenderSequence: true,
+		AcceptReplayStateLoss:        true,
+		MasterSecret:                 []byte("combined request not sent"),
+		SenderID:                     []byte("server"),
+		RecipientID:                  []byte("client"),
+	})
+	require.NoError(t, err)
+	_, serverExchange, err := serverContext.UnprotectRequest(request)
+	require.NoError(t, err)
+	protected, err := serverContext.ProtectResponse(message.Message{
+		Code:  codes.Content,
+		Token: token,
+	}, serverExchange)
+	require.NoError(t, err)
+	response := pool.NewMessage(context.Background())
+	response.SetMessage(protected)
+	response.SetType(message.Acknowledgement)
+	require.NoError(t, cc.unprotectIncomingResponse(response))
+	require.False(t, hasOSCOREExchange(cc, token))
+	require.Zero(t, edhocMessage3Carriers(cc))
+}
+
+// TestEDHOCCombinedWriteMessageCarrierReleasedOnExpiryLookup: a response
+// that finds the exchange of a combined request written with WriteMessage
+// expired removes it together with its EDHOC message_3 carrier record.
+func TestEDHOCCombinedWriteMessageCarrierReleasedOnExpiryLookup(t *testing.T) {
+	cc, _, _ := newEDHOCMessage3Conn(t)
+	token := message.Token{2}
+	key := oscore.ExchangeTrackerKey(token)
+	require.True(t, sendEDHOCTestRequest(t, cc, token).Options.HasOption(message.EDHOC))
+	require.Equal(t, 1, edhocMessage3Carriers(cc))
+	cc.oscoreMu.Lock()
+	exchange := cc.oscoreExchanges[key]
+	exchange.expires = time.Now().Add(-time.Second)
+	cc.oscoreExchanges[key] = exchange
+	cc.oscoreMu.Unlock()
+
+	response := pool.NewMessage(context.Background())
+	response.SetMessage(message.Message{Code: codes.Unauthorized, Token: token})
+	response.SetType(message.Acknowledgement)
+	_ = cc.unprotectIncomingResponse(response)
+	require.False(t, hasOSCOREExchange(cc, token))
+	require.Zero(t, edhocMessage3Carriers(cc), "the carrier record must go with its expired exchange")
+}
+
+// TestEDHOCCombinedWriteMessageCarrierReleasedByPlaintextSupersede: a
+// plaintext request that reuses the token of an answered combined request
+// written with WriteMessage drops its exchange together with its EDHOC
+// message_3 carrier record.
+func TestEDHOCCombinedWriteMessageCarrierReleasedByPlaintextSupersede(t *testing.T) {
+	cc, _, _ := newEDHOCMessage3Conn(t)
+	token := message.Token{2}
+	require.True(t, sendEDHOCTestRequest(t, cc, token).Options.HasOption(message.EDHOC))
+	unauthorized := pool.NewMessage(context.Background())
+	unauthorized.SetMessage(message.Message{Code: codes.Unauthorized, Token: token})
+	unauthorized.SetType(message.Acknowledgement)
+	require.NoError(t, cc.unprotectIncomingResponse(unauthorized))
+	require.Equal(t, 1, edhocMessage3Carriers(cc))
+
+	finish, err := cc.supersedeOSCOREExchanges(oscore.ExchangeTrackerKey(token), false)
+	require.NoError(t, err)
+	finish(true)
+	require.False(t, hasOSCOREExchange(cc, token))
+	require.Zero(t, edhocMessage3Carriers(cc), "the carrier record must go with its dropped exchange")
+}
+
+// TestEDHOCCombinedWriteMessageCarrierReleaseLetsHeldRequestGo: removing the
+// exchange of an unanswered combined request written with WriteMessage also
+// lets the requests it holds back go, not only drops its carrier record.
+func TestEDHOCCombinedWriteMessageCarrierReleaseLetsHeldRequestGo(t *testing.T) {
+	cc, processor, _ := newEDHOCMessage3Conn(t)
+	token := message.Token{2}
+	require.True(t, sendEDHOCTestRequest(t, cc, token).Options.HasOption(message.EDHOC))
+	require.True(t, processor.HasPendingEDHOCMessage3(), "an unanswered carrier holds requests back")
+	expireOSCOREExchangeRecords(cc, token, true)
+	_ = cc.unprotectIncomingResponse(unauthorizedEDHOCResponse(token))
+	require.False(t, hasOSCOREExchange(cc, token))
+	require.Zero(t, edhocMessage3Carriers(cc))
+	require.False(t, processor.HasPendingEDHOCMessage3(), "requests held back by the removed carrier must go")
+}
+
+// TestEDHOCCombinedWriteMessageCarrierKeptByObserveCancellation: an Observe
+// cancellation keeps the registration it cancels, so the carrier record of a
+// combined registration stays while the cancellation is sent.
+func TestEDHOCCombinedWriteMessageCarrierKeptByObserveCancellation(t *testing.T) {
+	cc, _, _ := newEDHOCMessage3Conn(t)
+	token := message.Token{2}
+	request, finish := protectEDHOCTestRequest(context.Background(), t, cc, token, 0)
+	finish(true)
+	require.True(t, request.Options.HasOption(message.EDHOC))
+	require.NoError(t, cc.unprotectIncomingResponse(unauthorizedEDHOCResponse(token)))
+	require.Equal(t, 1, edhocMessage3Carriers(cc))
+
+	request, finish = protectEDHOCTestRequest(context.Background(), t, cc, token, 1)
+	finish(true)
+	require.False(t, request.Options.HasOption(message.EDHOC))
+	require.True(t, hasOSCOREExchange(cc, token))
+	require.Equal(t, 1, edhocMessage3Carriers(cc), "the cancelled registration is still reachable")
+}
+
+// TestEDHOCCombinedWriteMessageCarrierReleasedWithDroppedRecords: the record
+// of a combined request written with WriteMessage that a later protected
+// request with the token drops from its chain without a delete, as expired or
+// once the later request fails unsent, goes with its carrier record.
+func TestEDHOCCombinedWriteMessageCarrierReleasedWithDroppedRecords(t *testing.T) {
+	token := message.Token{2}
+	tests := []struct {
+		name string
+		run  func(t *testing.T, cc *Conn, processor *oscore.Processor)
+	}{
+		{
+			name: "pruned when the next request is tracked",
+			run: func(t *testing.T, cc *Conn, processor *oscore.Processor) {
+				sendAbandonedEDHOCCarrier(t, cc, processor, token)
+				expireOSCOREExchangeRecords(cc, token, true)
+				_, finish := protectEDHOCTestRequest(context.Background(), t, cc, token, -1)
+				require.Zero(t, edhocMessage3Carriers(cc))
+				finish(true)
+			},
+		},
+		{
+			name: "skipped when the next request fails unsent",
+			run: func(t *testing.T, cc *Conn, processor *oscore.Processor) {
+				sendAbandonedEDHOCCarrier(t, cc, processor, token)
+				_, finish := protectEDHOCTestRequest(context.Background(), t, cc, token, -1)
+				expireOSCOREExchangeRecords(cc, token, false)
+				require.Equal(t, 1, edhocMessage3Carriers(cc))
+				finish(false)
+				require.False(t, hasOSCOREExchange(cc, token))
+				require.Zero(t, edhocMessage3Carriers(cc))
+			},
+		},
+		{
+			name: "superseded by a request whose entry is gone when it fails unsent",
+			run: func(t *testing.T, cc *Conn, _ *oscore.Processor) {
+				require.True(t, sendEDHOCTestRequest(t, cc, token).Options.HasOption(message.EDHOC))
+				require.NoError(t, cc.unprotectIncomingResponse(unauthorizedEDHOCResponse(token)))
+				_, finish := protectEDHOCTestRequest(context.Background(), t, cc, token, -1)
+				// The entry of the later request expires and a lookup
+				// removes it before it fails.
+				cc.oscoreMu.Lock()
+				key := oscore.ExchangeTrackerKey(token)
+				current := cc.oscoreExchanges[key]
+				current.expires = time.Now().Add(-time.Second)
+				cc.oscoreExchanges[key] = current
+				cc.oscoreMu.Unlock()
+				_ = cc.unprotectIncomingResponse(unauthorizedEDHOCResponse(token))
+				require.False(t, hasOSCOREExchange(cc, token))
+				require.Equal(t, 1, edhocMessage3Carriers(cc))
+				finish(false)
+				require.Zero(t, edhocMessage3Carriers(cc))
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cc, processor, _ := newEDHOCMessage3Conn(t)
+			tt.run(t, cc, processor)
+		})
+	}
+}

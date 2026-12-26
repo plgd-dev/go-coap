@@ -104,6 +104,14 @@ func (e Exchange) Unsent() {
 // pending EDHOC message_3 of its context, requests held back until it is
 // answered (EDHOCMessage3InFlightError) can go; message_3 is not given back,
 // as the request may have reached the server.
+//
+// When the request is abandoned because its ctx ended (AbandonWhenDone), this
+// can run before a write that then fails unsent gives message_3 back
+// (Unsent). A request released here meanwhile is protected without
+// message_3 and may reach the server before it has the context; it is then
+// rejected and can be retried, and the next request carries message_3 again.
+// That is accepted: waiters must not outlast the request that holds them back
+// and its context, and at worst one waiting request is rejected and retried.
 func (e Exchange) Abandoned() {
 	if wait, carried := e.edhocMessage3Wait(); carried {
 		e.responseState.context.endEDHOCMessage3Wait(wait)

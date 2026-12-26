@@ -88,6 +88,10 @@ type Conn struct {
 	// end of an observation releases only its own requirements.
 	oscoreRegistrationOwners map[string]map[oscore.Exchange]any
 	oscoreObservations       map[string]tcpOSCORERequestContext
+	// oscoreWritingCarriers holds the exchanges of requests that carry EDHOC
+	// message_3 and are being written, each with whether its exchange was
+	// released meanwhile (see releaseEDHOCMessage3CarriersLocked).
+	oscoreWritingCarriers map[oscore.Exchange]bool
 	// oscoreManagedRegistrations marks the tokens of the registrations that
 	// doObserve is sending.
 	oscoreManagedRegistrations oscoreRegistrationMarks
@@ -474,6 +478,7 @@ func (cc *Conn) writeProtectedRequest(req *pool.Message) error {
 		}
 	}
 	cc.oscoreExchanges[key] = next
+	cc.startTCPOSCORECarrierWriteLocked(exchange)
 	// Protect responses from the moment the exchange is published, including
 	// while WriteMessage is blocked. The expiry is applied only after the write.
 	cc.oscoreRequiredResponses.Add(key, exchange, time.Time{})
@@ -484,7 +489,9 @@ func (cc *Conn) writeProtectedRequest(req *pool.Message) error {
 	wireMessage := cc.AcquireMessage(req.Context())
 	wireMessage.SetMessage(protected)
 	defer cc.ReleaseMessage(wireMessage)
-	if err := cc.session.WriteMessage(wireMessage); err != nil {
+	err = cc.session.WriteMessage(wireMessage)
+	cc.endTCPOSCORECarrierWrite(req.Token(), exchange, err == nil)
+	if err != nil {
 		cc.rollbackTCPOSCOREWrite(key, exchange, previous, hadPrevious, isObserveRequest && observeValue == 1)
 		var notSent *client.RequestNotSentError
 		if errors.As(err, &notSent) {
@@ -503,7 +510,7 @@ func (cc *Conn) writeProtectedRequest(req *pool.Message) error {
 	if hasTCPOSCORERequestConsumer(req) {
 		requirementExpiry = time.Time{}
 	}
-	cc.completeTCPOSCOREWrite(key, exchange, requirementExpiry)
+	cc.completeTCPOSCOREWrite(key, exchange, requirementExpiry, previous, hadPrevious)
 	cc.retainTCPOSCOREBlockwiseExchange(req, key, exchange)
 	return nil
 }
@@ -516,12 +523,33 @@ func hasTCPOSCORERequestConsumer(req *pool.Message) bool {
 	return consumer || hasTCPOSCOREBlockwiseConsumer(req)
 }
 
-func (cc *Conn) completeTCPOSCOREWrite(key string, exchange oscore.Exchange, expires time.Time) {
+func (cc *Conn) completeTCPOSCOREWrite(
+	key string, exchange oscore.Exchange, expires time.Time, previous tcpOSCOREExchange, hadPrevious bool,
+) {
 	cc.oscoreMu.Lock()
 	defer cc.oscoreMu.Unlock()
 	if requirements := cc.oscoreRequiredResponses[key]; requirements != nil {
 		if _, exists := requirements[exchange]; exists {
 			requirements[exchange] = expires
+		}
+	}
+	if hadPrevious {
+		cc.releaseReplacedEDHOCMessage3CarriersLocked(key, previous)
+	}
+}
+
+// releaseReplacedEDHOCMessage3CarriersLocked is called with oscoreMu held for
+// previous, the entry with key that a protected request with the token
+// replaced, once it is not restored: an entry replaced so, such as one that
+// expired and was not removed yet, is gone with no delete of its exchanges.
+// Those that the entry with key no longer holds are released as by
+// releaseEDHOCMessage3CarriersLocked; an Observe cancellation keeps the
+// registration it cancels.
+func (cc *Conn) releaseReplacedEDHOCMessage3CarriersLocked(key string, previous tcpOSCOREExchange) {
+	current, exists := cc.oscoreExchanges[key]
+	for _, exchange := range [...]oscore.Exchange{previous.exchange, previous.cancelExchange} {
+		if !exists || exchange != current.exchange && exchange != current.cancelExchange {
+			cc.releaseEDHOCMessage3CarriersLocked(key, exchange)
 		}
 	}
 }
@@ -560,11 +588,15 @@ func (cc *Conn) rollbackTCPOSCOREWrite(
 		(current.exchange == exchange || current.cancelExchange == exchange) {
 		if observeCancellation && hadPrevious {
 			cc.oscoreExchanges[key] = previous
-		} else {
-			delete(cc.oscoreExchanges, key)
+			cc.clearTCPOSCOREResponseRequirementLocked(key, exchange)
+			return
 		}
+		delete(cc.oscoreExchanges, key)
 	}
 	cc.clearTCPOSCOREResponseRequirementLocked(key, exchange)
+	if hadPrevious {
+		cc.releaseReplacedEDHOCMessage3CarriersLocked(key, previous)
+	}
 }
 
 func (cc *Conn) unprotectResponse(response *pool.Message) error {
@@ -630,6 +662,7 @@ func (cc *Conn) oscoreExchangeForResponse(key string) (tcpOSCOREExchange, bool) 
 			!cc.hasUnexpiredTCPOSCOREResponseRequirementLocked(key, exchange.exchange, now) &&
 			!cc.hasUnexpiredTCPOSCOREResponseRequirementLocked(key, exchange.cancelExchange, now) {
 			delete(cc.oscoreExchanges, key)
+			cc.releaseEDHOCMessage3CarriersLocked(key, exchange.exchange, exchange.cancelExchange)
 			ok = false
 		}
 	}
@@ -665,6 +698,7 @@ func (cc *Conn) removeTCPOSCOREExchangeForProcessingError(key string, exchange o
 	if current, exists := cc.oscoreExchanges[key]; exists && current.exchange == exchange &&
 		!current.activeObservation() {
 		delete(cc.oscoreExchanges, key)
+		cc.releaseEDHOCMessage3CarriersLocked(key, current.exchange, current.cancelExchange)
 		cc.clearTCPOSCOREResponseRequirementLocked(key, current.exchange)
 		cc.clearTCPOSCOREResponseRequirementLocked(key, current.cancelExchange)
 	}
@@ -691,6 +725,7 @@ func (cc *Conn) updateTCPOSCOREExchangeResponse(
 	}
 	if usedCancelExchange || !hasObserve {
 		delete(cc.oscoreExchanges, key)
+		cc.releaseEDHOCMessage3CarriersLocked(key, current.exchange, current.cancelExchange)
 		cc.clearTCPOSCOREResponseRequirementLocked(key, current.exchange)
 		if usedCancelExchange {
 			cc.clearTCPOSCOREResponseRequirementLocked(key, current.cancelExchange)
@@ -738,7 +773,10 @@ func (cc *Conn) supersedeTCPOSCOREExchanges(key string) error {
 	if cc.oscoreRequiredResponses.Has(key, now) {
 		return oscore.ErrTokenInUse
 	}
-	delete(cc.oscoreExchanges, key)
+	if current, ok := cc.oscoreExchanges[key]; ok {
+		delete(cc.oscoreExchanges, key)
+		cc.releaseEDHOCMessage3CarriersLocked(key, current.exchange, current.cancelExchange)
+	}
 	cc.oscoreRequiredResponses.RemoveToken(key)
 	delete(cc.oscoreRegistrationOwners, key)
 	return nil
@@ -781,6 +819,7 @@ func (cc *Conn) releaseTCPOSCOREBlockwiseConsumer(consumer *tcpOSCOREBlockwiseCo
 		if current, exists := cc.oscoreExchanges[token]; exists {
 			if _, isConsumerExchange := exchanges[current.exchange]; isConsumerExchange && !current.observe {
 				delete(cc.oscoreExchanges, token)
+				cc.releaseEDHOCMessage3CarriersLocked(token, current.exchange, current.cancelExchange)
 				cc.clearTCPOSCOREResponseRequirementLocked(token, current.cancelExchange)
 			}
 		}
@@ -816,6 +855,7 @@ func (cc *Conn) releaseTCPOSCOREResponseRequirement(req *pool.Message) {
 	if current, exists := cc.oscoreExchanges[key]; exists &&
 		current.exchange == exchange && !current.observe {
 		delete(cc.oscoreExchanges, key)
+		cc.releaseEDHOCMessage3CarriersLocked(key, current.exchange, current.cancelExchange)
 	}
 	cc.oscoreMu.Unlock()
 }
@@ -1097,8 +1137,8 @@ func (cc *Conn) expireTCPOSCOREExchangesLocked(now time.Time) {
 		if exchange.cancelContext != nil && !exchange.cancelExpires.IsZero() &&
 			!now.Before(exchange.cancelExpires) {
 			cc.oscoreRequiredResponses.Remove(token, exchange.cancelExchange)
-			exchange.cancelExchange.Abandoned()
-			cc.forgetEDHOCMessage3Carrier(message.Token(token), exchange.cancelExchange)
+			// The cancellation may still be written.
+			cc.releaseEDHOCMessage3CarriersLocked(token, exchange.cancelExchange)
 			exchange.cancelContext = nil
 			exchange.cancelExchange = oscore.Exchange{}
 			exchange.cancelExpires = time.Time{}
@@ -1217,6 +1257,7 @@ func (cc *Conn) releaseOSCOREObservationLocked(key string, observation any) {
 	}
 	if exchange.cancelContext == nil {
 		delete(cc.oscoreExchanges, key)
+		cc.releaseEDHOCMessage3CarriersLocked(key, exchange.exchange)
 		cc.oscoreRequiredResponses.Remove(key, exchange.exchange)
 		return
 	}
@@ -1795,6 +1836,63 @@ func (cc *Conn) trackEDHOCMessage3Carrier(token message.Token, exchange oscore.E
 // for token.
 func (cc *Conn) forgetEDHOCMessage3Carrier(token message.Token, exchange oscore.Exchange) {
 	cc.edhocMessage3Carriers.CompareAndDelete(oscore.ExchangeTrackerKey(token), exchange)
+}
+
+// releaseEDHOCMessage3CarriersLocked is called with oscoreMu held for the
+// exchanges of the entry with key that was removed from oscoreExchanges: no
+// response is handled for them any more, so requests held back while one of
+// them carries EDHOC message_3 can go (a wait that already ended, as for an
+// answered exchange, is left alone), and its carrier record is removed. A
+// request written with WriteMessage has no Do to remove the record, and the
+// expiry walks oscoreExchanges only, so a record left behind would keep the
+// exchange and its context until the connection closes.
+//
+// A carrier that is still being written keeps its wait and record until the
+// write ends (endTCPOSCORECarrierWrite), such as when the owner of its
+// Observe registration ended before or while it was written: a request
+// released earlier could be written before message_3 and be rejected.
+func (cc *Conn) releaseEDHOCMessage3CarriersLocked(key string, exchanges ...oscore.Exchange) {
+	for _, exchange := range exchanges {
+		if _, writing := cc.oscoreWritingCarriers[exchange]; writing {
+			cc.oscoreWritingCarriers[exchange] = true
+			continue
+		}
+		exchange.Abandoned()
+		cc.forgetEDHOCMessage3Carrier(message.Token(key), exchange)
+	}
+}
+
+// startTCPOSCORECarrierWriteLocked is called with oscoreMu held when the
+// exchange of a request is published before the request is written: if the
+// request carries EDHOC message_3, its release is held back until the write
+// ends (see releaseEDHOCMessage3CarriersLocked).
+func (cc *Conn) startTCPOSCORECarrierWriteLocked(exchange oscore.Exchange) {
+	if !exchange.CarriesEDHOCMessage3() {
+		return
+	}
+	if cc.oscoreWritingCarriers == nil {
+		cc.oscoreWritingCarriers = make(map[oscore.Exchange]bool)
+	}
+	cc.oscoreWritingCarriers[exchange] = false
+}
+
+// endTCPOSCORECarrierWrite records that the write of a request with token,
+// whose exchange is exchange, ended. If the request carries EDHOC message_3
+// and its exchange was released while it was written, the release that
+// releaseEDHOCMessage3CarriersLocked held back is done once the request was
+// written; a failed write releases the exchange itself.
+func (cc *Conn) endTCPOSCORECarrierWrite(token message.Token, exchange oscore.Exchange, written bool) {
+	cc.oscoreMu.Lock()
+	defer cc.oscoreMu.Unlock()
+	released, writing := cc.oscoreWritingCarriers[exchange]
+	if !writing {
+		return
+	}
+	delete(cc.oscoreWritingCarriers, exchange)
+	if released && written {
+		exchange.Abandoned()
+		cc.forgetEDHOCMessage3Carrier(token, exchange)
+	}
 }
 
 // sessionDone returns the Done channel of the context of session, nil when

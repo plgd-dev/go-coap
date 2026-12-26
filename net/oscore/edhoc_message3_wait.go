@@ -150,6 +150,10 @@ func (c *Context) giveBackEDHOCMessage3(message3 []byte, wait chan struct{}) {
 // answered do not wait longer than the request does. A transport calls it with
 // the context of the request it sends.
 //
+// The callback may run before a write of the request that fails unsent gives
+// message_3 back, and so release waiters early; see Abandoned for why that is
+// accepted.
+//
 // The callback is unregistered once the wait for the request ends, so a
 // long-lived ctx, such as that of a connection, keeps no request that has
 // ended.
