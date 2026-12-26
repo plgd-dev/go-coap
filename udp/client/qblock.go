@@ -136,12 +136,6 @@ func (cc *Conn) prepareQObservation(req *pool.Message) error {
 	if err != nil {
 		return err
 	}
-	if cc.oscoreProcessor != nil {
-		err = cc.oscoreProcessor.ValidateQBlock2ObserveWindow(cc.qBlockObserveWindowRequired(szx))
-		if err != nil {
-			return err
-		}
-	}
 	value, err := blockwise.EncodeQBlockOption(szx, 0, true)
 	if err != nil {
 		return err

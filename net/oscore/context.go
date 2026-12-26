@@ -116,7 +116,11 @@ type ContextConfig struct {
 	ReplayWindowStore    ReplayWindowStore
 	// QBlock2ObserveWindowSize bounds authenticated PIVs retained for
 	// out-of-order Q-Block2 Observe fragments. Zero selects a window sized for
-	// the default Q-Block retry configuration and maximum tracked body.
+	// the default Q-Block retry configuration and maximum tracked body. A
+	// Q-Block2 Observe registration that this context is to protect fails
+	// with ErrInvalidContext when the window is too small for the Q-Block
+	// configuration. That is checked for each message sent: see
+	// OutgoingContextSelector for a registration whose body is split.
 	QBlock2ObserveWindowSize uint64
 	// UnsafeVolatileSenderSequence explicitly accepts in-memory sender sequence
 	// state when SenderSequenceStore is not configured. Restarting with the

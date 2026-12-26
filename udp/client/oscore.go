@@ -425,6 +425,9 @@ func (cc *Conn) protectRequestMessage(req *pool.Message) (*pool.Message, func(bo
 	protected, context, exchange, err := cc.oscoreProcessor.ProtectRequestWithContextWhenReady(req.Context(), original, oscore.EDHOCMessage3Wait{
 		Done:       cc.Context().Done(),
 		BeforeWait: cc.handOffBeforeWait,
+		CheckContext: func(selected *oscore.Context) error {
+			return cc.validateQBlockObserveContext(req, selected)
+		},
 	})
 	if err != nil {
 		return nil, nil, err
@@ -444,10 +447,6 @@ func (cc *Conn) protectRequestMessage(req *pool.Message) (*pool.Message, func(bo
 			finishSupersede(sent)
 			cc.ReleaseMessage(wireRequest)
 		}, nil
-	}
-	if err = cc.validateQBlockObserveContext(req, context); err != nil {
-		exchange.Unsent()
-		return nil, nil, err
 	}
 	cleanupExchange, err := cc.trackOSCOREExchange(req, context, exchange)
 	if err != nil {
