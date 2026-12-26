@@ -10,6 +10,7 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"slices"
 	"unicode/utf8"
 
 	"github.com/plgd-dev/go-coap/v3/net/edhoc/internal/cbor"
@@ -26,6 +27,8 @@ const (
 
 	keyKty     = 1
 	keyKID     = 2
+	keyAlg     = 3
+	keyOps     = 4
 	keyCrv     = -1
 	keyX       = -2
 	keyY       = -3
@@ -35,6 +38,12 @@ const (
 	crvP384    = 2
 	crvX25519  = 4
 	crvEd25519 = 6
+
+	// key_ops values (RFC 9052, Table 5).
+	opSign       = 1
+	opVerify     = 2
+	opDeriveKey  = 7
+	opDeriveBits = 8
 
 	claimSub   = 2
 	claimCnf   = 8
@@ -231,7 +240,12 @@ type Credential struct {
 	ID IDCred
 
 	// Raw is the credential exactly as both sides use it in the transcript,
-	// for example the encoded CWT Claims Set of a raw public key.
+	// for example the encoded CWT Claims Set of a raw public key. A CBOR map
+	// is always taken for a CWT Claims Set: it must be well-formed and nested
+	// at most 1024 levels deep, and a COSE_Key in its 'cnf' claim must allow
+	// the use that the method makes of the key. An application-defined format
+	// must therefore not be a bare map that has such a claim, for example wrap
+	// it in a byte string.
 	Raw []byte
 
 	// PublicKey is the authentication key in the credential: an
@@ -277,9 +291,26 @@ var errCCS = errors.New("edhoc: malformed CWT Claims Set")
 // Ed25519. P-256, P-384 and X25519 keys come back as *ecdh.PublicKey, Ed25519
 // keys as ed25519.PublicKey.
 func ParseCCS(ccs []byte) (Credential, error) {
+	key, err := ccsCOSEKey(ccs)
+	if err != nil {
+		return Credential{}, err
+	}
+	pub, kid, err := parseCOSEKey(key)
+	if err != nil {
+		return Credential{}, err
+	}
+	cred := Credential{Raw: bytes.Clone(ccs), PublicKey: pub}
+	if kid != nil {
+		cred.ID = KeyID(kid)
+	}
+	return cred, nil
+}
+
+// ccsCOSEKey returns the COSE_Key in the 'cnf' claim of a CWT Claims Set.
+func ccsCOSEKey(ccs []byte) ([]byte, error) {
 	d := cbor.NewDecoder(ccs)
 	if _, err := cbor.NewDecoder(ccs).Raw(); err != nil {
-		return Credential{}, errCCS
+		return nil, errCCS
 	}
 	var key []byte
 	err := readMap(d, func(label int64, d *cbor.Decoder) error {
@@ -298,17 +329,9 @@ func ParseCCS(ccs []byte) (Credential, error) {
 		})
 	})
 	if err != nil || !d.Done() || key == nil {
-		return Credential{}, errCCS
+		return nil, errCCS
 	}
-	pub, kid, err := parseCOSEKey(key)
-	if err != nil {
-		return Credential{}, err
-	}
-	cred := Credential{Raw: bytes.Clone(ccs), PublicKey: pub}
-	if kid != nil {
-		cred.ID = KeyID(kid)
-	}
-	return cred, nil
+	return key, nil
 }
 
 // NewCCS returns a credential for a raw public key: a CWT Claims Set with an
@@ -447,6 +470,56 @@ func appendCOSEKey(b, kid []byte, pub crypto.PublicKey) ([]byte, error) {
 type coseKey struct {
 	kty, crv  int64
 	kid, x, y []byte
+
+	usage keyUsage
+}
+
+// keyUsage holds the COSE_Key parameters that restrict how the key may be
+// used (RFC 9052, Section 7.1), and the curve to hold the alg against.
+type keyUsage struct {
+	// crv is the integer 'crv' parameter, if hasCrv.
+	crv    int64
+	hasCrv bool
+	// alg is the integer 'alg' parameter, if hasAlg. A text alg, or an
+	// integer outside int64, names no registered algorithm and is ignored
+	// like any other unknown one.
+	alg    int64
+	hasAlg bool
+	// ops holds the integer values of 'key_ops' and nOps the number of all
+	// its values, if hasOps. Text values and integers outside int64 name no
+	// registered operation, so they permit none of the ones EDHOC needs.
+	ops    []int64
+	nOps   int
+	hasOps bool
+}
+
+// read reads the value of the COSE_Key parameter label if it is one of the
+// usage parameters 'alg' or 'key_ops', and reports whether it was.
+func (u *keyUsage) read(label int64, d *cbor.Decoder) (bool, error) {
+	var err error
+	switch label {
+	case keyAlg:
+		u.alg, u.hasAlg, err = readOptionalInt(d)
+	case keyOps:
+		u.ops, u.nOps, err = readKeyOps(d)
+		u.hasOps = err == nil
+	default:
+		return false, nil
+	}
+	return true, err
+}
+
+// readOptionalInt reads an integer, or skips a value of another type or an
+// integer that does not fit in an int64 and returns false.
+func readOptionalInt(d *cbor.Decoder) (int64, bool, error) {
+	if m, _ := d.Major(); m == 0 || m == 1 {
+		v, err := d.Int()
+		if !errors.Is(err, cbor.ErrUnsupported) {
+			return v, err == nil, err
+		}
+	}
+	_, err := d.Raw()
+	return 0, false, err
 }
 
 // parseCOSEKey returns the public key and kid of a COSE_Key.
@@ -466,6 +539,9 @@ func parseCOSEKey(b []byte) (crypto.PublicKey, []byte, error) {
 func readCOSEKey(b []byte) (coseKey, error) {
 	var k coseKey
 	err := readMap(cbor.NewDecoder(b), func(label int64, d *cbor.Decoder) error {
+		if ok, err := k.usage.read(label, d); ok {
+			return err
+		}
 		var err error
 		switch label {
 		case keyKty:
@@ -484,6 +560,231 @@ func readCOSEKey(b []byte) (coseKey, error) {
 		return err
 	})
 	return k, err
+}
+
+// itemKeyUsage returns the usage parameters and the curve of key, a COSE_Key.
+// The key material is not looked at, so a key that ParseCCS cannot decode,
+// such as an EC2 key with a compressed y, can still be checked.
+func itemKeyUsage(key cbor.Item) (keyUsage, error) {
+	var u keyUsage
+	alg, found, err := key.Lookup(keyAlg)
+	if err != nil {
+		return u, err
+	}
+	if found {
+		u.alg, u.hasAlg = alg.Int()
+	}
+	crv, found, err := key.Lookup(keyCrv)
+	if err != nil {
+		return u, err
+	}
+	if found {
+		u.crv, u.hasCrv = crv.Int()
+	}
+	keyOpsItem, found, err := key.Lookup(keyOps)
+	if err != nil || !found {
+		return u, err
+	}
+	ops, isArray := keyOpsItem.Array()
+	if !isArray {
+		return u, errCCS
+	}
+	u.hasOps, u.nOps = true, len(ops)
+	for _, op := range ops {
+		if v, ok := op.Int(); ok {
+			u.ops = append(u.ops, v)
+		}
+	}
+	return u, nil
+}
+
+// readKeyOps reads a 'key_ops' array and returns its integer values that fit
+// in an int64 and the number of all its values.
+func readKeyOps(d *cbor.Decoder) ([]int64, int, error) {
+	n, err := d.Array()
+	if err != nil {
+		return nil, 0, err
+	}
+	ops := make([]int64, 0, n)
+	for range n {
+		op, ok, err := readOptionalInt(d)
+		if err != nil {
+			return nil, 0, err
+		}
+		if ok {
+			ops = append(ops, op)
+		}
+	}
+	return ops, n, nil
+}
+
+// COSE curves (IANA COSE Elliptic Curves registry) that signature algorithms
+// are bound to.
+const (
+	crvP521      = 3
+	crvEd448     = 7
+	crvSecp256k1 = 8
+)
+
+// COSE algorithms (IANA COSE Algorithms registry) that tell whether a key is
+// for signatures or for ECDH. Other algorithms are not judged.
+var (
+	// signatureAlgCurves maps signature algorithms to the curves their keys
+	// may be on; the ones it leaves out are in otherSignatureAlgs. ES256,
+	// ES384 and ES512 bind the curve by convention (RFC 9053, Section 2.1),
+	// the fully specified algorithms by definition (RFC 9864), EdDSA to the
+	// Edwards curves (RFC 9053, Section 2.2). EDHOC cipher suites pair each
+	// signature algorithm with the same curve.
+	signatureAlgCurves = map[int64][]int64{
+		-7:  {crvP256},              // ES256
+		-8:  {crvEd25519, crvEd448}, // EdDSA
+		-9:  {crvP256},              // ESP256
+		-19: {crvEd25519},           // Ed25519
+		-35: {crvP384},              // ES384
+		-36: {crvP521},              // ES512
+		-47: {crvSecp256k1},         // ES256K
+		-51: {crvP384},              // ESP384
+		-52: {crvP521},              // ESP512
+		-53: {crvEd448},             // Ed448
+	}
+	// otherSignatureAlgs are the registered signature algorithms that are not
+	// in signatureAlgCurves.
+	otherSignatureAlgs = []int64{
+		-37,    // PS256
+		-38,    // PS384
+		-39,    // PS512
+		-46,    // HSS-LMS
+		-48,    // ML-DSA-44
+		-49,    // ML-DSA-65
+		-50,    // ML-DSA-87
+		-257,   // RS256
+		-258,   // RS384
+		-259,   // RS512
+		-260,   // WalnutDSA
+		-265,   // ESB256
+		-266,   // ESB320
+		-267,   // ESB384
+		-268,   // ESB512
+		-65535, // RS1
+	}
+	// ecdhAlgs are the ECDH algorithms. None of them is bound to a curve
+	// (RFC 9053, Section 6.3.1), so their alg is not held against the crv.
+	ecdhAlgs = []int64{
+		-25, // ECDH-ES + HKDF-256
+		-26, // ECDH-ES + HKDF-512
+		-27, // ECDH-SS + HKDF-256
+		-28, // ECDH-SS + HKDF-512
+		-29, // ECDH-ES + A128KW
+		-30, // ECDH-ES + A192KW
+		-31, // ECDH-ES + A256KW
+		-32, // ECDH-SS + A128KW
+		-33, // ECDH-SS + A192KW
+		-34, // ECDH-SS + A256KW
+	}
+)
+
+// check reports an error if the 'alg' or 'key_ops' of the COSE_Key forbid
+// its use for EDHOC signatures (signs) or static DH (RFC 9052, Section 7.1:
+// when present, they restrict how the key may be used). peer tells whether
+// the key is the peer's, which this side uses to verify signatures, rather
+// than the own one. A key without alg and key_ops may be used either way.
+//
+// A credential holds a public key. For signatures, RFC 9053, Section 2.1
+// requires key_ops, when present, to include "verify" for verifying; this
+// is required of the peer's key, while the own key may also say "sign" for
+// the private key it stands for. For ECDH, RFC 9053, Section 6.3.1 requires
+// key_ops of a public key, when present, to be empty, and reserves "derive
+// key" and "derive bits" for the private key; both are accepted, as a
+// credential may carry the usage of the private key. RFC 9052's CDDL
+// ("[+ (tstr / int)]") does not allow an empty key_ops, yet RFC 9053 calls
+// for one, so an empty array is accepted.
+//
+// An alg is held against the key when it is known to be of the other kind,
+// or, for signatures, when it is a signature algorithm that no EDHOC cipher
+// suite can use or that is bound to another curve than crv.
+func (u keyUsage) check(signs, peer bool) error {
+	if signs {
+		return u.checkSignature(peer)
+	}
+	return u.checkStaticDH()
+}
+
+// checkSignature is check for a signature key.
+func (u keyUsage) checkSignature(peer bool) error {
+	want := []int64{opSign, opVerify}
+	if peer {
+		want = []int64{opVerify}
+	}
+	if u.hasOps && !slices.ContainsFunc(u.ops, func(op int64) bool { return slices.Contains(want, op) }) {
+		return fmt.Errorf("edhoc: COSE_Key key_ops %v (%d values) do not allow signature authentication", u.ops, u.nOps)
+	}
+	// EDHOC cipher suites sign only with algorithms of signatureAlgCurves.
+	if u.hasAlg && (slices.Contains(ecdhAlgs, u.alg) || slices.Contains(otherSignatureAlgs, u.alg)) {
+		return fmt.Errorf("edhoc: COSE_Key alg %d does not allow signature authentication", u.alg)
+	}
+	if curves, ok := signatureAlgCurves[u.alg]; u.hasAlg && ok && u.hasCrv && !slices.Contains(curves, u.crv) {
+		return fmt.Errorf("edhoc: COSE_Key alg %d does not match its curve %d", u.alg, u.crv)
+	}
+	return nil
+}
+
+// isSignatureAlg reports whether alg is a known signature algorithm.
+func isSignatureAlg(alg int64) bool {
+	_, ok := signatureAlgCurves[alg]
+	return ok || slices.Contains(otherSignatureAlgs, alg)
+}
+
+// checkStaticDH is check for a static DH key.
+func (u keyUsage) checkStaticDH() error {
+	want := []int64{opDeriveKey, opDeriveBits}
+	if u.hasOps && u.nOps > 0 && !slices.ContainsFunc(u.ops, func(op int64) bool { return slices.Contains(want, op) }) {
+		return fmt.Errorf("edhoc: COSE_Key key_ops %v (%d values) do not allow static DH authentication", u.ops, u.nOps)
+	}
+	if u.hasAlg && isSignatureAlg(u.alg) {
+		return fmt.Errorf("edhoc: COSE_Key alg %d does not allow static DH authentication", u.alg)
+	}
+	return nil
+}
+
+// checkCredentialUsage checks the COSE_Key of a CWT Claims Set credential
+// against the way EDHOC uses it: for signatures if signs, otherwise for
+// static DH; peer tells whether it is the peer's credential. Only the
+// usage parameters and the curve are read, not the key material.
+// Credentials that are not claims sets, such as X.509 certificates, are not
+// checked here. A CBOR map is taken for a claims set, see Credential.Raw. It
+// is provisioned and used as is (RFC 9528, Section 3.5.2), so it need not be
+// deterministically encoded, but one that is not well-formed, is followed by
+// other bytes, repeats a key that leads to the parameters, or has a COSE_Key
+// that is not a map is an error, so that this does not hide them from the
+// check.
+func checkCredentialUsage(raw []byte, signs, peer bool) error {
+	if m, _ := cbor.NewDecoder(raw).Major(); m != 5 {
+		return nil
+	}
+	claims, err := cbor.ParseItem(raw)
+	if err != nil {
+		return errCCS
+	}
+	cnf, _, err := claims.Lookup(claimCnf)
+	if err != nil {
+		return errCCS
+	}
+	key, found, err := cnf.Lookup(cnfCOSEKey)
+	if err != nil {
+		return errCCS
+	}
+	if !found {
+		// No COSE_Key to check.
+		return nil
+	}
+	if !key.IsMap() {
+		return errCCS
+	}
+	u, err := itemKeyUsage(key)
+	if err != nil {
+		return errCCS
+	}
+	return u.check(signs, peer)
 }
 
 var (

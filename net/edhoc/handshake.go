@@ -193,6 +193,10 @@ func (h *handshake) lookupPeer(ctx context.Context, id IDCred, ead []EAD, ownCon
 		return nil, failf("peer credential has no key usable with method %d and cipher suite %d",
 			h.cfg.Method, h.suite.ID)
 	}
+	// The COSE_Key may restrict the key to signatures or to key derivation.
+	if err := checkCredentialUsage(cred.Raw, peerSigns, true); err != nil {
+		return nil, wrapf(err, "peer credential cannot be used with method %d", h.cfg.Method)
+	}
 	h.peer = cred
 	return pub, nil
 }

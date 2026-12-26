@@ -248,6 +248,9 @@ func (c *Config) checkKey(initiator bool) error {
 			return errors.New("edhoc: Key does not match the public key in Credential")
 		}
 	}
+	if err := checkCredentialUsage(c.Credential.Raw, signs, false); err != nil {
+		return fmt.Errorf("edhoc: Credential: %w", err)
+	}
 	if !initiator {
 		for _, s := range c.Suites {
 			if !c.keyFits(s, signs) {
