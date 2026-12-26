@@ -127,6 +127,10 @@ type ResponderConfig struct {
 	// the IDs that other key exchanges on the same processor have handed out
 	// but not yet added, so a ConnID must not draw from the same IDs as theirs.
 	// So is a C_R whose handshake or session ended within ConnIDQuarantine.
+	// Removing a context starts no quarantine, so a ConnID must not return
+	// the ID of a removed or expired context again until
+	// BlockwiseTransferTimeout after its last exchange ended (see
+	// ConnIDQuarantine).
 	ConnID func() ([]byte, error)
 
 	// ConnIDQuarantine is how long the C_R of a handshake or session that
@@ -143,6 +147,19 @@ type ResponderConfig struct {
 	// Error). With the default ConnID, a
 	// random 4-byte C_R, a C_R is unlikely to be drawn again anyway; the
 	// quarantine matters for a ConnID with few or predictable IDs.
+	// Block-wise transfer state is keyed by the Recipient ID and ID Context,
+	// so a session that reuses a C_R can take over an unfinished Block-wise
+	// transfer of the session that had it before. The quarantine does not
+	// prevent that: for a completed session it starts when the handshake
+	// ends, or when the wait for an error message for message_4 ends, and
+	// after that only the session's live OSCORE context keeps its C_R from
+	// being drawn again. Removing that context (RemoveContext, expiry or
+	// eviction) starts no quarantine, so its C_R can be handed out at once.
+	// A ConnID must not return an ID again until BlockwiseTransferTimeout,
+	// or with Q-Block the longer qblock.Config.NonPartialTimeout of a
+	// retained partial body (247 s by default), after the context that had
+	// it was removed or expired and its last exchange ended: removal does
+	// not end an exchange already using it.
 	ConnIDQuarantine time.Duration
 
 	// Established, if set, is called with each completed session and the

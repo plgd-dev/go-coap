@@ -95,7 +95,8 @@ func (d debugFunc) printf(format string, args ...any) {
 // Every context of the processor is also an outgoing one: once it holds
 // more than one, outgoing requests need an OutgoingContextSelector, which
 // can pick the returned context, or the caller removes a context the new one
-// replaces with RemoveContext.
+// replaces with RemoveContextInstance, which, unlike RemoveContext, keeps a
+// context that has replaced the removed one since.
 //
 // When Initiate rejects message_2, the answer to message_3 or a C_R that
 // cannot be an OSCORE ID, it sends an EDHOC error message with C_R to Path

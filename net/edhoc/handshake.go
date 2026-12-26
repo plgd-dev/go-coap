@@ -172,7 +172,10 @@ func (h *handshake) lookupPeer(ctx context.Context, id IDCred, ead []EAD, ownCon
 	if err != nil {
 		return nil, wrapf(err, "looking up the peer credential")
 	}
-	// The application may reuse its buffers once the callback has returned.
+	// Copy the credential so that the application may reuse its buffers once
+	// ReadMessage2 or ReadMessage3 has returned. The copies are made here,
+	// after the callback, so Config.PeerCredential asks the application to
+	// keep them unchanged until then.
 	cred.Raw = bytes.Clone(cred.Raw)
 	own, err := clonePublicKey(cred.PublicKey)
 	if err != nil {
