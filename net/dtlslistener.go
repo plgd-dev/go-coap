@@ -2,7 +2,6 @@ package net
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"net"
 
@@ -16,20 +15,48 @@ type DTLSListener struct {
 	listener net.Listener
 	closed   atomic.Bool
 	done     closeSignal
+	// attemptErrors is set for a pion/dtls v3 listener, whose Accept also
+	// returns the error of one connection attempt, such as one refused by
+	// the OnConnectionAttempt callback. A pion/dtls v4 listener skips those.
+	attemptErrors bool
 }
 
 // DTLSAcceptError identifies an accept error returned while the DTLS listener
-// was open. Its cause is available through Unwrap.
+// was open that is not the error of one connection attempt: the listener has
+// failed, for example because its socket did, and every later accept may fail
+// the same way. Its cause is available through Unwrap.
 type DTLSAcceptError struct {
 	err error
 }
 
 func (e *DTLSAcceptError) Error() string {
+	if e.err == nil {
+		return "dtls: accept failed"
+	}
 	return e.err.Error()
 }
 
 func (e *DTLSAcceptError) Unwrap() error {
 	return e.err
+}
+
+// DTLSConnectionAttemptError identifies an accept error of a pion/dtls v3
+// listener that one connection attempt caused, such as one refused by the
+// OnConnectionAttempt callback. The listener goes on: the next accept waits
+// for another attempt.
+type DTLSConnectionAttemptError struct {
+	Err error
+}
+
+func (e *DTLSConnectionAttemptError) Error() string {
+	if e.Err == nil {
+		return "dtls: connection attempt failed"
+	}
+	return e.Err.Error()
+}
+
+func (e *DTLSConnectionAttemptError) Unwrap() error {
+	return e.Err
 }
 
 // newNetDTLSListener is the internal helper for the legacy *dtls.Config-based path.
@@ -89,21 +116,22 @@ func NewDTLSListener[T DTLSServerConfig](network, addr string, cfg T) (*DTLSList
 		if err != nil {
 			return nil, fmt.Errorf("cannot create new dtls listener: %w", err)
 		}
-		return &DTLSListener{listener: l}, nil
+		return &DTLSListener{listener: l, attemptErrors: true}, nil
 	case DTLSServerOptions:
 		l, err := newNetDTLSListenerWithOptions(network, addr, v)
 		if err != nil {
 			return nil, fmt.Errorf("cannot create new dtls listener: %w", err)
 		}
-		return &DTLSListener{listener: l}, nil
+		return &DTLSListener{listener: l, attemptErrors: true}, nil
 	default:
 		panic("unreachable: unexpected type in DTLSServerConfig constraint")
 	}
 }
 
-// AcceptWithContext waits with context for a generic Conn. An error that
-// matches ErrListenerIsClosed while the listener is open is returned as a
-// DTLSAcceptError, preserving its original error chain.
+// AcceptWithContext waits with context for a generic Conn. An error returned
+// while the listener is open is returned as a DTLSConnectionAttemptError when
+// one connection attempt caused it, and as a DTLSAcceptError otherwise, such as
+// one that matches ErrListenerIsClosed, preserving its original error chain.
 func (l *DTLSListener) AcceptWithContext(ctx context.Context) (net.Conn, error) {
 	select {
 	case <-ctx.Done():
@@ -114,10 +142,33 @@ func (l *DTLSListener) AcceptWithContext(ctx context.Context) (net.Conn, error) 
 		return nil, ErrListenerIsClosed
 	}
 	conn, err := l.listener.Accept()
-	if err != nil && errors.Is(err, ErrListenerIsClosed) && !l.closed.Load() {
-		return conn, &DTLSAcceptError{err: err}
+	if err == nil {
+		return conn, nil
 	}
-	return conn, err
+	if l.closed.Load() {
+		// The listener was closed while Accept waited: pion reports it with
+		// an error of its own, such as "udp: listener closed".
+		return conn, ErrListenerIsClosed
+	}
+	if l.isConnectionAttemptError(err) {
+		return conn, &DTLSConnectionAttemptError{Err: err}
+	}
+	return conn, &DTLSAcceptError{err: err}
+}
+
+// isConnectionAttemptError reports whether err, returned by Accept of the
+// open listener, was caused by one connection attempt. Accept of a pion/dtls
+// v3 listener returns the error of one attempt, such as the error that the
+// OnConnectionAttempt callback refused it with, which may wrap any error, or
+// the error of its socket unchanged: a *net.OpError of a read whose Source is
+// the address of the listener. That error ends the read loop of the listener
+// for good, also when the socket was closed.
+func (l *DTLSListener) isConnectionAttemptError(err error) bool {
+	if !l.attemptErrors {
+		return false
+	}
+	opErr, ok := err.(*net.OpError) //nolint:errorlint // pion returns the error of its socket unwrapped
+	return !ok || opErr.Op != "read" || opErr.Source == nil || opErr.Source.String() != l.Addr().String()
 }
 
 // Accept waits for a generic Conn.

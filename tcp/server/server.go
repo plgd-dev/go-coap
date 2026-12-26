@@ -48,8 +48,9 @@ type Server struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 	cfg    *Config
-	// reportCloseError reports a connection close that runs in the
-	// background, unfiltered, as the DTLS server does.
+	// reportCloseError reports, unfiltered, as the DTLS server does, a
+	// connection close that runs in the background and an accept error of
+	// an open listener.
 	reportCloseError func(error)
 }
 
@@ -122,25 +123,30 @@ func (s *Server) popListener() Listener {
 	return l
 }
 
-func (s *Server) checkAcceptError(err error) bool {
+// checkAcceptError returns what the accept loop does after an accept that
+// returned err. An error of an open listener is reported, and the next accept
+// waits (acceptloop.Backoff): a TCP or TLS listener fails because of the
+// listener or the system, for example when no file descriptor is free, and
+// accepting again at once would fail again, at full speed, until that ends.
+// The delay also bounds how often such an error is reported.
+func (s *Server) checkAcceptError(err error) acceptloop.Action {
 	if err == nil {
-		return true
+		return acceptloop.Continue
 	}
-	switch {
-	case errors.Is(err, coapNet.ErrListenerIsClosed):
+	// Unlike DTLS, where pion/dtls v3 may return the error of one refused
+	// attempt, net.ErrClosed from a TCP listener means it is closed.
+	if errors.Is(err, coapNet.ErrListenerIsClosed) || errors.Is(err, net.ErrClosed) {
 		s.Stop()
-		return false
-	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
-		select {
-		case <-s.ctx.Done():
-		default:
-			s.cfg.Errors(fmt.Errorf("cannot accept connection: %w", err))
-			return true
-		}
-		return false
-	default:
-		return true
+		return acceptloop.Stop
 	}
+	if s.ctx.Err() != nil {
+		return acceptloop.Stop
+	}
+	// Reported unfiltered, as the DTLS server does: an open listener may
+	// fail with an error that wraps a cancellation, which the filter of
+	// s.cfg.Errors would drop.
+	s.reportCloseError(fmt.Errorf("tcp: cannot accept connection: %w", err))
+	return acceptloop.Backoff
 }
 
 func (s *Server) serveConnection(connections *connections.Connections, rw net.Conn) {

@@ -28,6 +28,14 @@ import (
 // listeners do, lets Serve return when the listener is closed then; with any
 // other listener Serve returns only once a connection frees a slot or Stop is
 // called.
+//
+// An error of AcceptWithContext is reported, and the next accept waits (5 ms,
+// doubling up to 1 s), unless it is a coapNet.DTLSConnectionAttemptError: one
+// connection attempt caused it, so it is reported and the next accept follows
+// at once. The
+// coapNet DTLS listeners return that error for an attempt that pion/dtls v3
+// refused; a listener that wraps pion/dtls v3 itself returns it the same way,
+// or a refused peer delays the accepts of others.
 type Listener interface {
 	Close() error
 	AcceptWithContext(ctx context.Context) (net.Conn, error)
@@ -93,7 +101,8 @@ func New(opt ...Option) *Server {
 	// assign updated func to cfg.errors so cfg.handler also uses the updated error handler
 	cfg.Errors = func(err error) {
 		var acceptErr *coapNet.DTLSAcceptError
-		if !errors.As(err, &acceptErr) && coapNet.IsCancelOrCloseError(err) {
+		var attemptErr *coapNet.DTLSConnectionAttemptError
+		if !errors.As(err, &acceptErr) && !errors.As(err, &attemptErr) && coapNet.IsCancelOrCloseError(err) {
 			// this error was produced by cancellation context or closing connection.
 			return
 		}
@@ -128,29 +137,50 @@ func (s *Server) popListener() Listener {
 	return l
 }
 
-func (s *Server) checkAcceptError(err error) bool {
+// checkAcceptError returns what the accept loop does after an accept that
+// returned err. An error that one connection attempt caused, such as one
+// refused by the OnConnectionAttempt callback of pion/dtls v3, is reported,
+// as a failed handshake is, and retried at once (acceptloop.Continue): the
+// next Accept waits for another attempt, and the peer cannot slow down
+// accepting the connections of others. Any other
+// error of an open listener, such as a DTLSAcceptError after its socket
+// failed, may persist: it is reported, and the next accept waits
+// (acceptloop.Backoff), which also bounds how often it is reported.
+func (s *Server) checkAcceptError(err error) acceptloop.Action {
 	if err == nil {
-		return true
+		return acceptloop.Continue
 	}
+	var attemptErr *coapNet.DTLSConnectionAttemptError
 	var acceptErr *coapNet.DTLSAcceptError
 	switch {
-	case errors.As(err, &acceptErr):
+	case s.ctx.Err() != nil:
+		// The server stops: the error that ends Accept is not reported.
+		return s.stopAccepting()
+	case errors.As(err, &attemptErr):
+		// Checked first: the error of a refused attempt may wrap any error,
+		// also a closed connection or a DTLSAcceptError of another
+		// operation. Reported as a failed handshake is: once per attempt.
 		s.cfg.Errors(fmt.Errorf("cannot accept connection: %w", err))
-		return true
+		return acceptloop.Continue
+	case errors.As(err, &acceptErr):
+		// The listener is still open, even if the error wraps io.EOF or
+		// net.ErrClosed: reported, and retried after a backoff below.
 	case errors.Is(err, coapNet.ErrListenerIsClosed):
-		s.Stop()
-		return false
-	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
-		select {
-		case <-s.ctx.Done():
-		default:
-			s.cfg.Errors(fmt.Errorf("cannot accept connection: %w", err))
-			return true
-		}
-		return false
-	default:
-		return true
+		// Only ErrListenerIsClosed: an error that merely wraps net.ErrClosed
+		// may come from one attempt of a listener that does not mark it.
+		return s.stopAccepting()
 	}
+	// A DTLSAcceptError, or another error of the listener. Reported without
+	// the filter of close errors: an unmarked error that wraps net.ErrClosed
+	// is retried, so it must not be retried silently.
+	s.reportCloseError(fmt.Errorf("dtls: cannot accept connection: %w", err))
+	return acceptloop.Backoff
+}
+
+// stopAccepting stops the server, and so the accept loop.
+func (s *Server) stopAccepting() acceptloop.Action {
+	s.Stop()
+	return acceptloop.Stop
 }
 
 func (s *Server) serveConnection(connections *connections.Connections, rw net.Conn) {
