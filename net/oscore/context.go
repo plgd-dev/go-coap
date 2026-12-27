@@ -220,6 +220,9 @@ type Context struct {
 	// then other requests are held back (EDHOCMessage3InFlightError).
 	edhocMessage3Done chan struct{}
 	edhocMessage3Busy atomic.Pointer[<-chan struct{}]
+	// edhocMessage3Stops unregisters the callbacks of AbandonWhenDone for
+	// the request that took message_3, once the wait for it ends.
+	edhocMessage3Stops []func() bool
 	// sessionProcessor is the processor that AddSessionContext added the
 	// context to, which Exchange.UnprotectedResponse removes it from.
 	sessionProcessor *Processor
@@ -242,7 +245,7 @@ func (c *Context) confirmPeer() {
 	c.peerState.CompareAndSwap(peerUnconfirmed, peerConfirmed)
 	// The server has the context, so a request held back for message_3 can
 	// go.
-	c.endEDHOCMessage3Wait()
+	c.endEDHOCMessage3Wait(nil)
 }
 
 // ValidateQBlock2ObserveWindow verifies that this context can track every

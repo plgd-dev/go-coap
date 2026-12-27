@@ -233,18 +233,30 @@ func (cc *Conn) protectRequestMessage(req *pool.Message) (*pool.Message, func(bo
 	// Requests held back until a request that carries EDHOC message_3 is
 	// answered wait no longer than it can be: until its context ends, the
 	// connection closes, its Do returns (abandonEDHOCMessage3) or its
-	// exchange expires.
+	// exchange expires, also once its exchange was released while it is sent
+	// (see expireOSCOREExchanges).
 	exchange.AbandonWhenDone(req.Context())
 	cc.trackEDHOCMessage3Carrier(req.Token(), exchange)
 	exchange.AbandonWhenDone(cc.Context())
 	wireRequest := cc.AcquireMessage(req.Context())
 	wireRequest.SetMessage(protected)
 	wireRequest.SetControlMessage(req.ControlMessage())
+	// req may be released before finish runs.
+	token := message.Token(oscore.ExchangeTrackerKey(req.Token()))
 	finish := func(sent bool) {
 		cleanupExchange(sent)
 		if !sent {
+			if cc.beforeOSCORERequestUnsent != nil {
+				cc.beforeOSCORERequestUnsent(exchange)
+			}
 			exchange.Unsent()
-			cc.forgetEDHOCMessage3Carrier(req.Token(), exchange)
+		}
+		// The carrier stays marked as being sent until Unsent ran: a release
+		// meanwhile would let held requests go before message_3 is given
+		// back.
+		cc.endOSCORECarrierWrite(token, exchange, sent)
+		if !sent {
+			cc.forgetEDHOCMessage3Carrier(token, exchange)
 		}
 		cc.ReleaseMessage(wireRequest)
 	}
@@ -289,6 +301,7 @@ func (cc *Conn) supersedeOSCOREExchanges(key string, ownHandler bool) (func(sent
 			return nil, oscore.ErrTokenInUse
 		}
 		delete(cc.oscoreExchanges, key)
+		cc.releaseEDHOCMessage3CarriersLocked(key, current.exchange, current.cancelExchange)
 	} else if cc.oscoreRequiredResponses.HasToken(key) && cc.hasOSCOREClientResponseConsumer(key, ownHandler) {
 		// The requirement outlived its exchange, which expired, because a
 		// consumer of the response is still waiting (see
@@ -569,9 +582,11 @@ func (cc *Conn) trackOSCOREExchange(
 			}
 		}
 	}
-	previousRecord, previousCount := pruneOSCOREExchangeRecords(previousRecord, time.Now())
+	previousRecord, previousCount, pruned := pruneOSCOREExchangeRecords(previousRecord, time.Now())
 	hadPrevious = previousRecord != nil
 	if previousCount >= maxOSCOREExchangeRecordsPerToken {
+		// Nothing was pruned: a chain holds at most the limit of
+		// records, so it reaches the limit only with none dropped.
 		cc.oscoreMu.Unlock()
 		return nil, fmt.Errorf(
 			"too many pending OSCORE exchanges for token: limit %d",
@@ -606,22 +621,28 @@ func (cc *Conn) trackOSCOREExchange(
 	next.record = record
 	record.exchange = next
 	cc.oscoreExchanges[key] = next
+	cc.startOSCORECarrierWriteLocked(key, exchange, expires)
 	cc.oscoreRequiredResponses.Add(key, exchange, time.Time{})
 	// The plaintext requests with the token that are not finished yet must
 	// not restore the state this request replaces, even once this
 	// request's own state is gone (see supersedeOSCOREExchanges).
 	delete(cc.oscorePlaintextSupersedes, key)
+	cc.releaseDroppedEDHOCMessage3CarriersLocked(key, pruned...)
 	cc.oscoreMu.Unlock()
 	return func(sent bool) {
 		cc.finishOSCOREExchange(key, record, sent)
 	}, nil
 }
 
+// pruneOSCOREExchangeRecords unlinks the records that failed or expired from
+// the chain that starts at record, and returns the remaining chain, its
+// length and the records it dropped.
 func pruneOSCOREExchangeRecords(
 	record *udpOSCOREExchangeRecord,
 	now time.Time,
-) (*udpOSCOREExchangeRecord, int) {
+) (*udpOSCOREExchangeRecord, int, []*udpOSCOREExchangeRecord) {
 	var head, tail *udpOSCOREExchangeRecord
+	var dropped []*udpOSCOREExchangeRecord
 	count := 0
 	for current := record; current != nil; {
 		next := current.previous
@@ -634,13 +655,15 @@ func pruneOSCOREExchangeRecords(
 			}
 			tail = current
 			count++
+		} else {
+			dropped = append(dropped, current)
 		}
 		current = next
 	}
 	if tail != nil {
 		tail.previous = nil
 	}
-	return head, count
+	return head, count, dropped
 }
 
 func (cc *Conn) finishOSCOREExchange(key string, record *udpOSCOREExchangeRecord, sent bool) {
@@ -653,6 +676,11 @@ func (cc *Conn) finishOSCOREExchange(key string, record *udpOSCOREExchangeRecord
 			record.previous = nil
 			for previous != nil {
 				cc.removeUnreachableOSCORERequirement(key, previous)
+				// A record superseded so, such as that of a request
+				// answered with an unprotected error whose token a
+				// protected request reused, is gone with no delete of
+				// its exchange.
+				cc.releaseDroppedEDHOCMessage3CarriersLocked(key, previous)
 				previous = previous.previous
 			}
 			cc.removeUnreachableOSCORERequirement(key, record)
@@ -663,20 +691,68 @@ func (cc *Conn) finishOSCOREExchange(key string, record *udpOSCOREExchangeRecord
 	current, exists := cc.oscoreExchanges[key]
 	if !exists || current.record != record {
 		cc.oscoreRequiredResponses.Remove(key, record.requestExchange)
+		// The records this one superseded are dropped with it, such as
+		// when its entry expired and was removed before it failed, unless
+		// the entry with key still reaches them.
+		for previous := record.previous; previous != nil; previous = previous.previous {
+			cc.releaseDroppedEDHOCMessage3CarriersLocked(key, previous)
+		}
 		return
 	}
 	cc.oscoreRequiredResponses.Remove(key, record.requestExchange)
 	previous := record.previous
 	now := time.Now()
+	var skipped []*udpOSCOREExchangeRecord
 	for previous != nil && (previous.state == udpOSCOREExchangeFailed ||
 		!previous.exchange.expires.IsZero() && now.After(previous.exchange.expires)) {
+		skipped = append(skipped, previous)
 		previous = previous.previous
 	}
 	if previous == nil {
 		delete(cc.oscoreExchanges, key)
-		return
+	} else {
+		cc.oscoreExchanges[key] = previous.exchange
 	}
-	cc.oscoreExchanges[key] = previous.exchange
+	cc.releaseDroppedEDHOCMessage3CarriersLocked(key, skipped...)
+}
+
+// releaseDroppedEDHOCMessage3CarriersLocked is called with oscoreMu held for
+// records with key that were dropped from the chain of the exchange without a
+// delete of it, so that no response is handled for them any more: the
+// exchanges of each record that no response can still reach (see
+// isOSCOREExchangeReachableLocked) are released as by
+// releaseEDHOCMessage3CarriersLocked.
+func (cc *Conn) releaseDroppedEDHOCMessage3CarriersLocked(key string, records ...*udpOSCOREExchangeRecord) {
+	for _, record := range records {
+		for _, exchange := range [...]oscore.Exchange{
+			record.requestExchange, record.exchange.exchange, record.exchange.cancelExchange,
+		} {
+			if !cc.isOSCOREExchangeReachableLocked(key, exchange) {
+				cc.releaseEDHOCMessage3CarriersLocked(key, exchange)
+			}
+		}
+	}
+}
+
+// isOSCOREExchangeReachableLocked reports whether a response with key can
+// still reach exchange: when it is the exchange, or the Observe cancellation,
+// of the entry with key or of a record in its chain. An Observe cancellation
+// keeps the registration it cancels.
+func (cc *Conn) isOSCOREExchangeReachableLocked(key string, exchange oscore.Exchange) bool {
+	current, exists := cc.oscoreExchanges[key]
+	if !exists {
+		return false
+	}
+	if current.exchange == exchange || current.cancelExchange == exchange {
+		return true
+	}
+	for record := current.record; record != nil; record = record.previous {
+		if record.requestExchange == exchange || record.exchange.exchange == exchange ||
+			record.exchange.cancelExchange == exchange {
+			return true
+		}
+	}
+	return false
 }
 
 func (cc *Conn) removeUnreachableOSCORERequirement(key string, record *udpOSCOREExchangeRecord) {
@@ -815,6 +891,7 @@ func (cc *Conn) oscoreExchangeForResponse(key string) (udpOSCOREExchange, bool) 
 	if ok && !exchange.expires.IsZero() && !time.Now().Before(exchange.expires) &&
 		!cc.hasPendingOSCOREObservation(key, exchange) {
 		delete(cc.oscoreExchanges, key)
+		cc.releaseEDHOCMessage3CarriersLocked(key, exchange.exchange, exchange.cancelExchange)
 		ok = false
 	}
 	cc.oscoreMu.Unlock()
@@ -871,6 +948,7 @@ func (cc *Conn) updateOSCOREExchangeResponse(
 	qBlock2More := !usedCancelExchange && !hasObserve && qBlockResponseHasMore(options)
 	if usedCancelExchange || !hasObserve && !current.qBlock2 && !qBlock2More {
 		delete(cc.oscoreExchanges, key)
+		cc.releaseEDHOCMessage3CarriersLocked(key, current.exchange, current.cancelExchange)
 		cc.oscoreRequiredResponses.Remove(key, current.exchange)
 		if usedCancelExchange {
 			cc.oscoreRequiredResponses.Remove(key, current.cancelExchange)
@@ -1564,6 +1642,26 @@ func (cc *Conn) expireOSCOREExchanges(now time.Time) {
 			cc.oscoreExchanges[token] = exchange
 		}
 	}
+	cc.expireReleasedOSCORECarriersLocked(now)
+}
+
+// expireReleasedOSCORECarriersLocked is called with oscoreMu held: a carrier
+// whose exchange was released while it is sent is no longer in
+// oscoreExchanges, and its finish function runs only once the request is
+// done, which for an outer block-wise Do is when the whole Do returns. Once
+// its exchange would have expired, its wait ends and its record is removed
+// here, so that the requests it holds back wait no longer than for an
+// exchange that was not released. Its mark stays for finish to remove.
+func (cc *Conn) expireReleasedOSCORECarriersLocked(now time.Time) {
+	for exchange, carrier := range cc.oscoreWritingCarriers {
+		if !carrier.released || now.Before(carrier.expires) {
+			continue
+		}
+		exchange.Abandoned()
+		cc.forgetEDHOCMessage3Carrier(message.Token(carrier.key), exchange)
+		carrier.released = false
+		cc.oscoreWritingCarriers[exchange] = carrier
+	}
 }
 
 func (cc *Conn) expireOSCORERequiredResponses() {
@@ -1636,4 +1734,80 @@ func (cc *Conn) trackEDHOCMessage3Carrier(token message.Token, exchange oscore.E
 // for token.
 func (cc *Conn) forgetEDHOCMessage3Carrier(token message.Token, exchange oscore.Exchange) {
 	cc.edhocMessage3Carriers.CompareAndDelete(oscore.ExchangeTrackerKey(token), exchange)
+}
+
+// releaseEDHOCMessage3CarriersLocked is called with oscoreMu held for the
+// exchanges of the entry with key that was removed from oscoreExchanges: no
+// response is handled for them any more, so requests held back while one of
+// them carries EDHOC message_3 can go (a wait that already ended, as for an
+// answered exchange, is left alone), and its carrier record is removed. A
+// request written with WriteMessage has no Do to remove the record, and the
+// expiry walks oscoreExchanges only, so a record left behind would keep the
+// exchange and its context until the connection closes.
+//
+// A carrier that is still being sent, whose finish function has not run,
+// keeps its wait and record until it runs (endOSCORECarrierWrite), such as an
+// Observe cancellation whose registration got its final response meanwhile: a
+// response verified for another exchange does not show that the peer has the
+// message_3 of the carrier, and a request released earlier could be sent
+// before message_3 and be rejected. Its wait still ends once its exchange
+// expires: expireOSCOREExchanges ends the wait of an expired exchange that
+// is still in oscoreExchanges regardless of the mark, and that of a released
+// one (expireReleasedOSCORECarriersLocked).
+func (cc *Conn) releaseEDHOCMessage3CarriersLocked(key string, exchanges ...oscore.Exchange) {
+	for _, exchange := range exchanges {
+		if carrier, writing := cc.oscoreWritingCarriers[exchange]; writing {
+			carrier.released = true
+			cc.oscoreWritingCarriers[exchange] = carrier
+			continue
+		}
+		exchange.Abandoned()
+		cc.forgetEDHOCMessage3Carrier(message.Token(key), exchange)
+	}
+}
+
+// udpOSCOREWritingCarrier marks a request that carries EDHOC message_3 and
+// whose finish function has not run yet.
+type udpOSCOREWritingCarrier struct {
+	// key is the exchange tracker key of the token of the request.
+	key string
+	// expires is when the exchange of the request expires.
+	expires time.Time
+	// released is set when the exchange was released meanwhile.
+	released bool
+}
+
+// startOSCORECarrierWriteLocked is called with oscoreMu held when the
+// exchange of a request with key, which expires at expires, is published
+// before the request is sent: if the request carries EDHOC message_3, its
+// release is held back until its finish function runs (see
+// releaseEDHOCMessage3CarriersLocked).
+func (cc *Conn) startOSCORECarrierWriteLocked(key string, exchange oscore.Exchange, expires time.Time) {
+	if !exchange.CarriesEDHOCMessage3() {
+		return
+	}
+	if cc.oscoreWritingCarriers == nil {
+		cc.oscoreWritingCarriers = make(map[oscore.Exchange]udpOSCOREWritingCarrier)
+	}
+	cc.oscoreWritingCarriers[exchange] = udpOSCOREWritingCarrier{key: key, expires: expires}
+}
+
+// endOSCORECarrierWrite records that the request with token, whose exchange
+// is exchange, was sent or not. If the request carries EDHOC message_3 and
+// its exchange was released meanwhile, the release that
+// releaseEDHOCMessage3CarriersLocked held back is done once the request was
+// sent; a request that was not sent gives message_3 back with Unsent before
+// this runs.
+func (cc *Conn) endOSCORECarrierWrite(token message.Token, exchange oscore.Exchange, sent bool) {
+	cc.oscoreMu.Lock()
+	defer cc.oscoreMu.Unlock()
+	carrier, writing := cc.oscoreWritingCarriers[exchange]
+	if !writing {
+		return
+	}
+	delete(cc.oscoreWritingCarriers, exchange)
+	if carrier.released && sent {
+		exchange.Abandoned()
+		cc.forgetEDHOCMessage3Carrier(token, exchange)
+	}
 }

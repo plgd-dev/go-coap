@@ -389,7 +389,7 @@ func (c *Conn) writeStreamWithContext(ctx context.Context, data []byte) error {
 	if err != nil && bounded && !c.atomicStream {
 		written, err = c.completeFrame(frame, data, written, transportErr, err)
 	}
-	return c.streamWriteResult(exchange, writeCtx, bounded, written, started, err)
+	return c.streamWriteResult(writeCtx, bounded, written, started, err)
 }
 
 // streamWriteResult classifies a stream write that ended with err after
@@ -397,21 +397,25 @@ func (c *Conn) writeStreamWithContext(ctx context.Context, data []byte) error {
 // stream is no longer usable. A write that ended with no byte written is not
 // sent only when it did not start, or when it ran within the bounds of
 // writecontext.Frame; a started write on another context keeps its own error.
-func (c *Conn) streamWriteResult(exchange, writeCtx context.Context, bounded bool, written int, started bool, err error) error {
+func (c *Conn) streamWriteResult(writeCtx context.Context, bounded bool, written int, started bool, err error) error {
 	if err == nil {
 		return nil
 	}
-	// A started atomic write may report 0 bytes even when part of it was
-	// sent, and any failure leaves the connection unusable. The error of the
-	// context that ended the write is already in err: withWriteContext joins
-	// the one of writeCtx, and writeAll returns the one of exchange.
-	if written == 0 && (!c.atomicStream || !started) {
-		if writecontext.Error(writeCtx) != nil && (bounded || !started) {
-			return &requestnotsent.Error{Err: err}
-		}
-		if !started && writecontext.Error(exchange) != nil {
-			return &requestnotsent.Error{Err: err}
-		}
+	if written == 0 && !started {
+		// Nothing was handed to the connection, such as when it closed
+		// before the write, also when setting the write deadline failed
+		// on the closed socket: the frame was certainly not sent,
+		// whichever context bounds the write.
+		return &requestnotsent.Error{Err: err}
+	}
+	// The write started here. With no byte written, it was not sent only
+	// when it ran within the bounds of writecontext.Frame; a started atomic
+	// write may report 0 bytes even when part of it was sent, and any
+	// failure leaves the connection unusable. The error of the context that
+	// ended the write is already in err: withWriteContext joins the one of
+	// writeCtx, and writeAll returns the one of the exchange.
+	if written == 0 && !c.atomicStream && bounded && writecontext.Error(writeCtx) != nil {
+		return &requestnotsent.Error{Err: err}
 	}
 	if written > 0 || (c.atomicStream && started) {
 		if closeErr := c.abortStream(); closeErr != nil {
