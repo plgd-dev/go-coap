@@ -570,6 +570,45 @@ func TestOSCOREOuterBlockwiseUDPExchange(t *testing.T) {
 		"the multi-fragment Outer Block1 upload must reassemble once; each OSCORE fragment advances the authenticated Partial IV")
 }
 
+// finalBlockAcks records the final Block1 block that a client sends and the
+// Empty ACKs of the server.
+type finalBlockAcks struct {
+	mutex sync.Mutex
+	sent  bool
+	final int32
+	empty map[int32]struct{}
+}
+
+func (a *finalBlockAcks) inspect(fromClient bool, datagram []byte) {
+	msg := message.Message{Options: make(message.Options, 0, 32)}
+	if _, err := coder.DefaultCoder.Decode(datagram, &msg); err != nil {
+		return
+	}
+	a.mutex.Lock()
+	defer a.mutex.Unlock()
+	if !fromClient {
+		if msg.Type == message.Acknowledgement && msg.Code == codes.Empty {
+			a.empty[msg.MessageID] = struct{}{}
+		}
+		return
+	}
+	block, err := msg.Options.GetUint32(message.Block1)
+	if err != nil || msg.Type != message.Confirmable {
+		return
+	}
+	if _, num, more, err := blockwise.DecodeBlockOption(block); err == nil && num > 0 && !more {
+		a.sent, a.final = true, msg.MessageID
+	}
+}
+
+// acknowledged reports whether an Empty ACK acknowledged the final block.
+func (a *finalBlockAcks) acknowledged() bool {
+	a.mutex.Lock()
+	defer a.mutex.Unlock()
+	_, ok := a.empty[a.final]
+	return a.sent && ok
+}
+
 // No-Response is carried in the encrypted part of an OSCORE request (RFC 8613
 // Section 4.1). A request sent in several Outer Block-wise blocks is decrypted
 // only once it is reassembled, after the response writer was created from the
@@ -613,7 +652,10 @@ func TestOSCOREOuterBlockwiseNoResponseSuppressesResponse(t *testing.T) {
 		}
 	}()
 
-	cc, err := udp.Dial(listener.LocalAddr().String(),
+	acks := &finalBlockAcks{empty: make(map[int32]struct{})}
+	relay := newContinuationRelay(t, listener.LocalAddr().String())
+	relay.setInspect(acks.inspect)
+	cc, err := udp.Dial(relay.addr(),
 		options.WithOSCORE(newUDPOSCOREProcessor(t, "client", "server", false)),
 		options.WithOSCOREOuterBlockwise(),
 	)
@@ -640,6 +682,8 @@ func TestOSCOREOuterBlockwiseNoResponseSuppressesResponse(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		require.Fail(t, "handler did not run")
 	}
+	require.Eventually(t, acks.acknowledged, 5*time.Second, 10*time.Millisecond,
+		"an Empty ACK must acknowledge the final block, whose response is suppressed")
 	require.Empty(t, handlerErrors, "the multi-block request must reach the handler once")
 }
 

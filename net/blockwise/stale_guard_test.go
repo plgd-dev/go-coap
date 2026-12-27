@@ -3,11 +3,14 @@ package blockwise
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/plgd-dev/go-coap/v3/internal/observationinstance"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
@@ -545,5 +548,194 @@ func TestBlockHoldingExpiredTransferInGoroutineKeepsNewerTransfer(t *testing.T) 
 	s.last()
 	require.Equal(t, [][]byte{staleGuardBody, staleGuardBody}, s.delivered)
 	require.Zero(t, s.bw.receivingMessagesCache.Length())
+	require.Empty(t, s.errs)
+}
+
+// releasableExchange is the wait for the response of an exchange that the
+// transport releases.
+type releasableExchange struct{ released atomic.Bool }
+
+func (e *releasableExchange) Returned() bool { return e.released.Load() }
+
+// A Block2 block that waited for a transfer which ended meanwhile, and whose
+// exchange the transport released meanwhile, does not start the transfer
+// again for the request found under its token, which may be of a later Do: it
+// goes on as received, and is not reported as an error.
+func TestBlock2RetryOfReleasedResponseGoesOnAsReceived(t *testing.T) {
+	s := newStaleGuardTransfer(t, codes.Content, message.Block2)
+	s.first()
+	exchange := &releasableExchange{}
+	waited := false
+	late := &onDoneContext{Context: t.Context(), onDone: func() {
+		require.Equal(t, 1, s.bw.receivingMessagesCache.Length())
+		s.bw.CheckExpirations(time.Now().Add(2 * time.Minute))
+		exchange.released.Store(true)
+		waited = true
+	}}
+	resp := s.handle(observationinstance.WithExchange(late, exchange), 1, true, bytes.NewReader(staleGuardFirst), 0)
+	require.True(t, waited)
+	require.Empty(t, s.errs)
+	require.Equal(t, [][]byte{staleGuardFirst}, s.delivered)
+	require.False(t, resp.answered, "a released response must not be continued")
+	require.Zero(t, s.bw.receivingMessagesCache.Length())
+}
+
+// As above, but the request ended meanwhile too and none is found: the block
+// goes on as received all the same.
+func TestBlock2RetryOfReleasedResponseWithoutRequestGoesOnAsReceived(t *testing.T) {
+	s := newStaleGuardTransfer(t, codes.Content, message.Block2)
+	s.first()
+	exchange := &releasableExchange{}
+	waited := false
+	late := &onDoneContext{Context: t.Context(), onDone: func() {
+		s.bw.CheckExpirations(time.Now().Add(2 * time.Minute))
+		exchange.released.Store(true)
+		s.onlyDo = true
+		waited = true
+	}}
+	resp := s.handle(observationinstance.WithExchange(late, exchange), 1, true, bytes.NewReader(staleGuardFirst), 0)
+	require.True(t, waited)
+	require.Empty(t, s.errs)
+	require.Zero(t, s.unpaired)
+	require.Equal(t, [][]byte{staleGuardFirst}, s.delivered)
+	require.False(t, resp.answered, "a released response must not be continued")
+	require.Zero(t, s.bw.receivingMessagesCache.Length())
+}
+
+// A Block2 block for which no request is found goes on as received when its
+// exchange was released, and is an error otherwise.
+func TestBlock2WithoutRequest(t *testing.T) {
+	for _, released := range []bool{true, false} {
+		t.Run(fmt.Sprintf("released=%t", released), func(t *testing.T) {
+			s := newStaleGuardTransfer(t, codes.Content, message.Block2)
+			s.onlyDo = true
+			exchange := &releasableExchange{}
+			exchange.released.Store(released)
+			resp := s.handle(observationinstance.WithExchange(t.Context(), exchange), 0, true, bytes.NewReader(staleGuardFirst), 0)
+			require.False(t, resp.answered)
+			require.Zero(t, s.bw.receivingMessagesCache.Length())
+			if released {
+				require.Empty(t, s.errs)
+				require.Zero(t, s.unpaired)
+				require.Equal(t, [][]byte{staleGuardFirst}, s.delivered)
+				return
+			}
+			require.Empty(t, s.delivered)
+			require.Equal(t, 1, s.unpaired)
+		})
+	}
+}
+
+// expiredExchange is the exchange of a Do whose deadline has passed, but which
+// has not returned yet.
+type expiredExchange struct{ releasableExchange }
+
+func (*expiredExchange) Expired() bool { return true }
+
+// A response to a Do that has expired goes on as answering no request in
+// flight when no request is found, and is paired with a request found.
+func TestResponseToExpiredDoIsReleasedOnlyWithoutRequest(t *testing.T) {
+	for _, found := range []bool{true, false} {
+		t.Run(fmt.Sprintf("found=%t", found), func(t *testing.T) {
+			s := newStaleGuardTransfer(t, codes.Content, message.Block2)
+			s.onlyDo = !found
+			r := s.cc.AcquireMessage(observationinstance.WithExchange(t.Context(), &expiredExchange{}))
+			defer s.cc.ReleaseMessage(r)
+			sent := s.bw.getSentRequestOfResponse(r, tokenExchangeKey(s.token), s.token, nil)
+			require.Equal(t, found, sent.request != nil)
+			require.Equal(t, !found, sent.released)
+			require.Equal(t, !found, observationinstance.ReturnedDo(r.Context()))
+			if found {
+				s.cc.ReleaseMessage(sent.request)
+			}
+		})
+	}
+}
+
+// The rest of a response that a continuation fetched is bound to its own Do
+// (see observationinstance.WithoutObservation), not to its exchange.
+func TestRestOfResponseToExpiredDoIsNotReleased(t *testing.T) {
+	s := newStaleGuardTransfer(t, codes.Content, message.Block2)
+	ctx := observationinstance.WithExchange(t.Context(), &expiredExchange{})
+	r := s.cc.AcquireMessage(observationinstance.WithoutObservation(ctx, &releasableExchange{}))
+	defer s.cc.ReleaseMessage(r)
+	require.False(t, releasedWithoutRequest(r))
+	require.False(t, observationinstance.ReturnedDo(r.Context()))
+}
+
+// The request found for a released response is given back to the pool.
+func TestRequestFoundForReleasedResponseIsReleased(t *testing.T) {
+	s := newStaleGuardTransfer(t, codes.Content, message.Block2)
+	exchange := &releasableExchange{}
+	exchange.released.Store(true)
+	r := s.cc.AcquireMessage(observationinstance.WithExchange(t.Context(), exchange))
+	defer s.cc.ReleaseMessage(r)
+	acquired := s.cc.acquiredMessages()
+	sent := s.bw.getSentRequestOfResponse(r, tokenExchangeKey(s.token), s.token, nil)
+	require.Nil(t, sent.request)
+	require.True(t, sent.released)
+	require.Equal(t, acquired, s.cc.acquiredMessages())
+}
+
+// releasedBlockInFlight runs meanwhile when block num of a response, verified
+// with an exchange that was not released yet, is about to store its transfer.
+// It releases the exchange first, so meanwhile handles blocks of a later
+// request that reuses the token, and calls store to let the block go on.
+func (s *staleGuardTransfer) releasedBlockInFlight(num int64, meanwhile func(store func())) {
+	exchange := &releasableExchange{}
+	storing := make(chan struct{})
+	goOn := make(chan struct{})
+	handled := make(chan struct{})
+	late := &onDoneContext{Context: s.t.Context(), onDone: func() {
+		close(storing)
+		<-goOn
+	}}
+	go func() {
+		defer close(handled)
+		s.handle(observationinstance.WithExchange(late, exchange), num, true, bytes.NewReader(bytes.Repeat([]byte{9}, 16)), 0)
+	}()
+	<-storing
+	exchange.released.Store(true)
+	var once sync.Once
+	store := func() {
+		once.Do(func() {
+			close(goOn)
+			<-handled
+		})
+	}
+	meanwhile(store)
+	store()
+}
+
+// A block that was about to start a transfer finds that a response whose
+// exchange was released since has just stored one under the token. The later
+// request that the block answers does not continue that transfer.
+func TestBlock2DoesNotAdoptTransferOfReleasedResponse(t *testing.T) {
+	s := newStaleGuardTransfer(t, codes.Content, message.Block2)
+	s.etag = func(int64) []byte { return nil }
+	s.releasedBlockInFlight(0, func(store func()) {
+		resp := s.handle(&onDoneContext{Context: t.Context(), onDone: store}, 0, true, bytes.NewReader(staleGuardFirst), 0)
+		require.True(t, resp.answered)
+		require.Equal(t, int64(1), resp.block2)
+	})
+	mg := cachedReceivedMessageGuardByToken(s.bw, tokenExchangeKey(s.token))
+	require.NotNil(t, mg)
+	require.False(t, mg.answersNoRequestInFlight(), "the block continued the transfer of a released response")
+	resp := s.handle(t.Context(), 1, false, bytes.NewReader(staleGuardLast), 0)
+	require.False(t, resp.answered, "the transfer started again")
+	require.Equal(t, [][]byte{staleGuardBody}, s.delivered)
+	require.Empty(t, s.errs)
+}
+
+// A block whose exchange was released while it was about to start a transfer
+// is not added to the transfer that a later request with the token started
+// meanwhile: it goes on as received.
+func TestReleasedBlock2IsNotAddedToTransferOfLaterRequest(t *testing.T) {
+	s := newStaleGuardTransfer(t, codes.Content, message.Block2)
+	s.etag = func(int64) []byte { return nil }
+	s.releasedBlockInFlight(1, func(func()) { s.first() })
+	require.Equal(t, [][]byte{bytes.Repeat([]byte{9}, 16)}, s.delivered, "the released block must go on as received")
+	s.last()
+	require.Equal(t, [][]byte{bytes.Repeat([]byte{9}, 16), staleGuardBody}, s.delivered)
 	require.Empty(t, s.errs)
 }

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/plgd-dev/go-coap/v3/internal/observationidentity"
+	"github.com/plgd-dev/go-coap/v3/internal/observationinstance"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
@@ -36,7 +37,42 @@ type udpOSCOREExchange struct {
 	// owner is the observation that the exchange registers, as the
 	// observation handler knows it, or nil.
 	owner any
+	// registration identifies the Observe registration that exchange belongs
+	// to: exchange is that of the registration itself, or of a block-wise
+	// continuation of a response to it. It is nil for any other request. A
+	// response verified with exchange, and not with cancelExchange, answers
+	// the registration (see observationinstance.WithRegistrationAnswer).
+	registration *udpOSCORERegistration
 }
+
+// udpOSCORERegistration identifies an Observe registration by its address, so
+// it must not be of size zero.
+type udpOSCORERegistration struct{ _ byte }
+
+// oscoreRegistrationContextKey is the key of the *udpOSCORERegistration that a
+// response answers, in the context of the response.
+type oscoreRegistrationContextKey struct{}
+
+// errOSCOREContinuationSuperseded is returned for a block-wise continuation of
+// a response to an Observe registration that is not sent, as a later request
+// with the token, such as the deregistration or the continuation of its
+// response, or a new registration once the deregistration returned, has
+// published its exchange, or as the response to the deregistration replaced
+// the response it continues (see blockwise.ContinuationReplaced): the
+// continuation would replace the exchange that verifies the response to that
+// request. The continuations of the two responses are written by goroutines of
+// their own (see writeBlock2Continuation), so they publish in either order; in
+// the other one, the later request replaces the exchange of the continuation.
+//
+// A late continuation can still be sent while neither tells: from the time a
+// response to the later request was verified, which removes its exchange, until
+// block-wise transfer has handled it, or, if that response is no Block2 block,
+// e.g. a 2.31 response to a block of the deregistration, until the next request
+// is published. So can one that asks for the response again from its first
+// block, as it belongs to no transfer. This is harmless: it costs one needless
+// request, and the next request with the token, if any, replaces its exchange,
+// so that the reply to it is refused.
+var errOSCOREContinuationSuperseded = errors.New("continuation of a superseded response to an Observe registration")
 
 // errOSCOREExchangeAnswered is returned for a response that only the
 // answered exchange of an entry could verify.
@@ -359,6 +395,10 @@ func (cc *Conn) trackOSCOREExchange(
 	isObserveRequest := observeErr == nil
 	owner := cc.oscoreRegistrationOwner(req, isObserveRequest && observeValue == 0)
 	expires := time.Now().Add(ExchangeLifetime)
+	registration := continuedOSCORERegistration(req)
+	if cc.beforeOSCOREExchangePublication != nil {
+		cc.beforeOSCOREExchangePublication()
+	}
 	cc.oscoreMu.Lock()
 	previous, hadPrevious := cc.oscoreExchanges[key]
 	var previousRecord *udpOSCOREExchangeRecord
@@ -383,6 +423,13 @@ func (cc *Conn) trackOSCOREExchange(
 	if hadPrevious {
 		previous = previousRecord.exchange
 	}
+	if registration != nil && isOSCOREContinuationSuperseded(req, registration, previous, hadPrevious) {
+		cc.oscoreMu.Unlock()
+		return nil, errOSCOREContinuationSuperseded
+	}
+	if isObserveRequest && observeValue == 0 {
+		registration = &udpOSCORERegistration{}
+	}
 	next := udpOSCOREExchange{
 		context:  context,
 		exchange: exchange,
@@ -391,6 +438,8 @@ func (cc *Conn) trackOSCOREExchange(
 		proxied:  req.HasOption(message.ProxyURI),
 		expires:  expires,
 		owner:    owner,
+
+		registration: registration,
 	}
 	if isObserveRequest && observeValue == 1 && hadPrevious && previous.observe {
 		next = previous
@@ -412,6 +461,29 @@ func (cc *Conn) trackOSCOREExchange(
 	return func(sent bool) {
 		cc.finishOSCOREExchange(key, record, sent)
 	}, nil
+}
+
+// isOSCOREContinuationSuperseded reports whether req, a continuation of a
+// response to registration, must not be sent (see
+// errOSCOREContinuationSuperseded). previous is the exchange stored for its
+// token, if hadPrevious. It alone does not tell: it is gone from the time a
+// response to the later request was verified until that is continued.
+// The caller holds oscoreMu.
+func isOSCOREContinuationSuperseded(
+	req *pool.Message, registration *udpOSCORERegistration, previous udpOSCOREExchange, hadPrevious bool,
+) bool {
+	return hadPrevious && previous.registration != registration || blockwise.ContinuationReplaced(req.Context())
+}
+
+// continuedOSCORERegistration returns the Observe registration whose response
+// req, a block-wise continuation, continues, or nil if there is none.
+func continuedOSCORERegistration(req *pool.Message) *udpOSCORERegistration {
+	response, ok := blockwise.ContinuationOf(req.Context())
+	if !ok {
+		return nil
+	}
+	registration, _ := response.Value(oscoreRegistrationContextKey{}).(*udpOSCORERegistration)
+	return registration
 }
 
 func pruneOSCOREExchangeRecords(
@@ -526,6 +598,12 @@ func (cc *Conn) unprotectIncomingResponse(resp *pool.Message) error {
 	}
 	setMessagePreservingControlMessage(resp, plaintext)
 	resp.SetContext(context.WithValue(resp.Context(), oscoreResponseAlreadyProcessedContextKey{}, true))
+	if exchange.registration != nil && !usedCancelExchange {
+		resp.SetContext(context.WithValue(
+			observationinstance.WithRegistrationAnswer(resp.Context()),
+			oscoreRegistrationContextKey{}, exchange.registration,
+		))
+	}
 	return nil
 }
 
