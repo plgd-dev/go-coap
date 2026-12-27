@@ -17,6 +17,11 @@ import (
 
 func newEDHOCMessage3Conn(t *testing.T) (*Conn, *oscore.Processor, *recordingSession) {
 	t.Helper()
+	return newEDHOCMessage3ConnWithConfig(t, func(cfg *Config) { cfg.BlockwiseEnable = false })
+}
+
+func newEDHOCMessage3ConnWithConfig(t *testing.T, configure func(cfg *Config), opts ...Option) (*Conn, *oscore.Processor, *recordingSession) {
+	t.Helper()
 	clientContext, err := oscore.NewContext(oscore.ContextConfig{
 		UnsafeVolatileSenderSequence: true,
 		AcceptReplayStateLoss:        true,
@@ -32,9 +37,9 @@ func newEDHOCMessage3Conn(t *testing.T) (*Conn, *oscore.Processor, *recordingSes
 	t.Cleanup(func() { _ = session.Close() })
 	cfg := DefaultConfig
 	cfg.Errors = func(error) {}
-	cfg.BlockwiseEnable = false
 	cfg.OSCORE = processor
-	cc := NewConnWithOpts(session, &cfg)
+	configure(&cfg)
+	cc := NewConnWithOpts(session, &cfg, opts...)
 	t.Cleanup(func() { _ = cc.Close() })
 
 	return cc, processor, session
@@ -563,4 +568,49 @@ func TestEDHOCCombinedCarrierReleasedBeforeUnsentHoldsRequestsBack(t *testing.T)
 	next, _, _, err := processor.ProtectRequestWithContext(message.Message{Code: codes.GET, Token: message.Token{3}})
 	require.NoError(t, err)
 	require.True(t, next.Options.HasOption(message.EDHOC), "the next request carries the message_3 given back")
+}
+
+// TestEDHOCCombinedOuterBlockwiseRetransmissionNotSentDropsMessage3: with
+// OSCORE outer block-wise, a combined request whose first datagram was sent
+// does not give its EDHOC message_3 back when its retransmissions are not
+// sent, since the Responder may already hold the session.
+func TestEDHOCCombinedOuterBlockwiseRetransmissionNotSentDropsMessage3(t *testing.T) {
+	cc, processor, session := newEDHOCMessage3ConnWithConfig(t, func(cfg *Config) {
+		cfg.BlockwiseEnable = true
+		cfg.BlockwiseSZX = blockwise.SZX64
+		cfg.OSCOREOuterBlockwise = true
+	}, WithBlockWise(func(cc *Conn) *blockwise.BlockWise[*Conn] {
+		return blockwise.New(cc, time.Minute, func(error) {}, cc.GetObservationRequest)
+	}))
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	req := cc.AcquireMessage(ctx)
+	defer cc.ReleaseMessage(req)
+	req.SetType(message.Confirmable)
+	req.SetCode(codes.POST)
+	req.SetToken(message.Token{1})
+	require.NoError(t, req.SetPath("/a"))
+	req.SetBody(bytes.NewReader(make([]byte, 200)))
+	written := make(chan error, 1)
+	go func() { written <- cc.WriteMessage(req) }()
+	require.Eventually(t, func() bool { return session.writtenCount() == 1 }, time.Second, time.Millisecond)
+	first := session.lastWritten()
+	require.True(t, first.Options().HasOption(message.OSCORE))
+	require.True(t, first.Options().HasOption(message.Block1))
+	waitFirstTransmissionEnded(t, cc, first.MessageID())
+
+	refused := &netclient.RequestNotSentError{Err: context.Canceled}
+	session.setWriteError(refused)
+	now := time.Now()
+	for range 100 {
+		now = now.Add(time.Minute)
+		cc.CheckExpirations(now)
+	}
+	select {
+	case err := <-written:
+		require.ErrorIs(t, err, refused)
+	case <-time.After(time.Second):
+		require.FailNow(t, "the write did not end")
+	}
+	require.False(t, processor.HasPendingEDHOCMessage3(), "message_3 was sent and must not be sent again")
 }

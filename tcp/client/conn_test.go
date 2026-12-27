@@ -997,7 +997,7 @@ func TestFailedTCPOSCOREWriteDoesNotRollbackReplacement(t *testing.T) {
 		},
 	}
 
-	cc.rollbackTCPOSCOREWrite(key, failedExchange, tcpOSCOREExchange{}, false, false)
+	cc.rollbackTCPOSCOREWrite(key, failedExchange, tcpOSCOREExchange{}, false, false, nil)
 
 	current, exists := cc.oscoreExchanges[key]
 	require.True(t, exists)
@@ -1043,7 +1043,10 @@ func TestFailedTCPOSCOREObserveCancellationRestoresOnlyOwnedExchange(t *testing.
 		},
 	}
 
-	cc.rollbackTCPOSCOREWrite(key, cancelExchange, previous, true, true)
+	do := &tcpOSCOREDoConsumer{conn: cc}
+	require.True(t, cc.addTCPOSCOREDoConsumerLocked(key, do))
+	cc.rollbackTCPOSCOREWrite(key, cancelExchange, previous, true, true, do)
+	require.Empty(t, cc.oscoreDoConsumers, "a cancellation that was not sent keeps no use of its token")
 
 	current, exists := cc.oscoreExchanges[key]
 	require.True(t, exists)

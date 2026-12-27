@@ -2,8 +2,10 @@ package client
 
 import (
 	"context"
+	"errors"
 	"testing"
 
+	"github.com/plgd-dev/go-coap/v3/internal/requestnotsent"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
@@ -56,6 +58,30 @@ func TestRegisterResponseHandler(t *testing.T) {
 			require.NoError(t, removeNext(nil))
 		})
 	}
+}
+
+// A tokenless request of which nothing was sent leaves tokenless requests
+// usable; one whose retransmission only was not sent blocks them, as a late
+// response to it could be taken for that of the next one.
+func TestRegisterResponseHandlerTokenlessNotSent(t *testing.T) {
+	type handlerFunc = func(*responsewriter.ResponseWriter[responsewriter.Client], *pool.Message)
+	refused := &RequestNotSentError{Err: errors.New("refused")}
+	register := func(tokenless *TokenlessHandler[handlerFunc]) (func(error) error, error) {
+		_, remove, err := RegisterResponseHandler(nil, coapSync.NewMap[string, handlerFunc](), tokenless)
+		return remove, err
+	}
+
+	var tokenless TokenlessHandler[handlerFunc]
+	remove, err := register(&tokenless)
+	require.NoError(t, err)
+	require.NotErrorIs(t, remove(refused), ErrTokenlessRequestsBlocked)
+	remove, err = register(&tokenless)
+	require.NoError(t, err)
+	err = remove(&requestnotsent.AfterSendError{Err: refused})
+	require.ErrorIs(t, err, refused)
+	require.ErrorIs(t, err, ErrTokenlessRequestsBlocked)
+	_, err = register(&tokenless)
+	require.ErrorIs(t, err, ErrTokenlessRequestsBlocked)
 }
 
 type requestHandlerClient struct {

@@ -1177,8 +1177,7 @@ func (cc *Conn) doInternal(req *pool.Message) (_ *pool.Message, err error) {
 }
 
 func requestMayHaveBeenSent(err error) bool {
-	var notSent *client.RequestNotSentError
-	return !errors.As(err, &notSent)
+	return !requestnotsent.NothingSent(err)
 }
 
 // Do sends an coap message and returns an coap response.
@@ -1833,7 +1832,8 @@ func (cc *Conn) writeMessage(req *pool.Message) error {
 		// Unacknowledged, it gets no answer that would end the wait of
 		// requests held back until it is answered.
 		cc.abandonEDHOCMessage3(req.Token())
-		return fmt.Errorf(errFmtWriteRequest, err)
+		// A retransmission that was not sent does not undo the first send.
+		return fmt.Errorf(errFmtWriteRequest, &requestnotsent.AfterSendError{Err: err})
 	}
 	return nil
 }

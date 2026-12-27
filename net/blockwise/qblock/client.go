@@ -8,22 +8,25 @@ import (
 	"io"
 	"time"
 
+	"github.com/plgd-dev/go-coap/v3/internal/requestnotsent"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
 )
 
 type q1BodySender[C Client] struct {
-	b               *Engine[C]
-	request         *pool.Message
-	sender          *Sender
-	exchange        Exchange
-	tag             []byte
-	size            uint32
-	szx             SZX
-	blockCount      int64
-	attempts        map[int64]int
-	sentRequests    int
+	b            *Engine[C]
+	request      *pool.Message
+	sender       *Sender
+	exchange     Exchange
+	tag          []byte
+	size         uint32
+	szx          SZX
+	blockCount   int64
+	attempts     map[int64]int
+	sentRequests int
+	// sent tells that a payload may have reached the peer.
+	sent            bool
 	next            int64
 	retries         int
 	pendingRecovery []int64
@@ -74,7 +77,13 @@ func (b *Engine[C]) DoQBlock1(r *pool.Message, szx SZX, maxBodySize int64,
 	if r.Type() == message.Confirmable {
 		s.delay = 0
 	}
-	return s.run()
+	response, err := s.run()
+	if s.sent && requestnotsent.NothingSent(err) {
+		// Only a later payload, or a request for the rest of the response,
+		// was not sent.
+		err = &requestnotsent.AfterSendError{Err: err}
+	}
+	return response, err
 }
 
 func (s *q1BodySender[C]) sendBlock(num int64) error {
@@ -114,7 +123,9 @@ func (s *q1BodySender[C]) sendBlock(num int64) error {
 		return tagErr
 	}
 	part.SetBody(bytes.NewReader(payload))
-	return s.exchange.Send(part)
+	err = s.exchange.Send(part)
+	s.sent = s.sent || !requestnotsent.NothingSent(err)
+	return err
 }
 
 func (s *q1BodySender[C]) send(nums []int64) error {

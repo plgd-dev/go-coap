@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/plgd-dev/go-coap/v3/internal/requestnotsent"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
@@ -775,5 +776,46 @@ func TestConfirmableNotSentWriteIsNotRetransmitted(t *testing.T) {
 				require.Zero(t, session.writtenCount())
 			})
 		}
+	}
+}
+
+// TestRetransmissionNotSentKeepsFirstSend checks that a confirmable message
+// whose first datagram was sent, and whose retransmissions then all fail
+// before they are sent, does not fail as a message of which nothing was sent.
+// The error of the last attempt stays in the chain.
+func TestRetransmissionNotSentKeepsFirstSend(t *testing.T) {
+	session := newRecordingSession()
+	defer func() { require.NoError(t, session.Close()) }()
+	cfg := DefaultConfig
+	cfg.Errors = func(error) {}
+	cc := NewConnWithOpts(session, &cfg)
+
+	const mid = int32(0x1241)
+	req := cc.AcquireMessage(context.Background())
+	defer cc.ReleaseMessage(req)
+	req.SetType(message.Confirmable)
+	req.SetCode(codes.GET)
+	req.SetMessageID(mid)
+	req.SetToken([]byte("token"))
+	require.NoError(t, req.SetPath("/a"))
+	written := make(chan error, 1)
+	go func() { written <- cc.writeMessage(req) }()
+	require.Eventually(t, func() bool { return session.writtenCount() == 1 }, time.Second, time.Millisecond)
+	waitFirstTransmissionEnded(t, cc, mid)
+
+	refused := &netclient.RequestNotSentError{Err: errors.New("refused before it was sent")}
+	session.setWriteError(refused)
+	now := time.Now()
+	for range 100 {
+		now = now.Add(time.Minute)
+		cc.CheckExpirations(now)
+	}
+	select {
+	case err := <-written:
+		require.Equal(t, 1, session.writtenCount())
+		require.ErrorIs(t, err, refused)
+		require.False(t, requestnotsent.NothingSent(err), "the first datagram was sent")
+	case <-time.After(time.Second):
+		require.FailNow(t, "the write did not end")
 	}
 }
