@@ -600,6 +600,10 @@ type Conn struct {
 	oscoreRequests            map[int32]udpOSCORERequest
 	oscoreResponses           map[int32]udpOSCOREResponse
 	oscoreObservations        map[string]udpOSCORERequestContext
+	// oscoreWritingCarriers holds the exchanges of requests that carry EDHOC
+	// message_3 and whose finish function has not run yet (see
+	// releaseEDHOCMessage3CarriersLocked).
+	oscoreWritingCarriers map[oscore.Exchange]udpOSCOREWritingCarrier
 	// oscoreManagedRegistrations marks the tokens of the registrations that
 	// doObserve is sending.
 	oscoreManagedRegistrations oscoreRegistrationMarks
@@ -609,6 +613,10 @@ type Conn struct {
 	// published. Tests only.
 	beforeOSCORERegistrationOwnerLookup func()
 	afterOSCORERegistrationOwnerLookup  func()
+	// beforeOSCORERequestUnsent, when set, runs before a protected request
+	// that was not sent, whose exchange is given, gives its EDHOC message_3
+	// back. Tests only.
+	beforeOSCORERequestUnsent func(exchange oscore.Exchange)
 
 	localAddr atomic.Pointer[net.IP]
 

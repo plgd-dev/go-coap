@@ -455,3 +455,112 @@ func TestEDHOCCombinedWriteMessageCarrierReleasedWithDroppedRecords(t *testing.T
 		})
 	}
 }
+
+// TestEDHOCCombinedObserveCancellationReleasedWhileSentHoldsRequestsBack: a
+// final response without Observe that verifies for the registration removes
+// it, with the Observe cancellation that carries EDHOC message_3 and is still
+// being sent. That response does not show that the peer has the message_3 of
+// the cancellation, so requests it holds back must not go before the
+// cancellation is sent, and, if it is not sent, before message_3 is given
+// back.
+func TestEDHOCCombinedObserveCancellationReleasedWhileSentHoldsRequestsBack(t *testing.T) {
+	token := message.Token{2}
+	key := oscore.ExchangeTrackerKey(token)
+	for _, sent := range []bool{true, false} {
+		name := "sent"
+		if !sent {
+			name = "not sent"
+		}
+		t.Run(name, func(t *testing.T) {
+			cc, processor, _ := newEDHOCMessage3Conn(t)
+			// The registration was protected with a context that had no
+			// message_3 to send, so the cancellation carries it.
+			cc.oscoreMu.Lock()
+			cc.oscoreExchanges[key] = udpOSCOREExchange{observe: true, expires: time.Now().Add(time.Hour)}
+			cc.oscoreMu.Unlock()
+			request, finish := protectEDHOCTestRequest(context.Background(), t, cc, token, 1)
+			require.True(t, request.Options.HasOption(message.EDHOC), "the cancellation must carry message_3")
+
+			// The final response of the registration, verified with its
+			// exchange, arrives while the cancellation is sent.
+			require.NoError(t, cc.updateOSCOREExchangeResponse(key, udpOSCOREExchange{}, false, false, nil))
+			require.False(t, hasOSCOREExchange(cc, token))
+			_, heldContext, _, err := processor.ProtectRequestWithContext(message.Message{Code: codes.GET, Token: message.Token{3}})
+			var inFlight *oscore.EDHOCMessage3InFlightError
+			require.ErrorAs(t, err, &inFlight, "a request must not overtake the cancellation being sent")
+			require.Nil(t, heldContext)
+			require.Equal(t, 1, edhocMessage3Carriers(cc))
+
+			finish(sent)
+			require.Zero(t, edhocMessage3Carriers(cc), "the carrier record must go once the cancellation finished")
+			next, _, _, err := processor.ProtectRequestWithContext(message.Message{Code: codes.GET, Token: message.Token{3}})
+			require.NoError(t, err)
+			require.Equal(t, !sent, next.Options.HasOption(message.EDHOC),
+				"only a cancellation that was not sent gives message_3 back")
+		})
+	}
+}
+
+// TestEDHOCCombinedCarrierReleasedWhileSentEndsWaitOnExpiry: the finish
+// function of an outer block-wise Do runs only once the whole Do returns. A
+// response that finds the exchange of such a combined request expired
+// removes it while the Do still waits, which only marks the carrier as
+// released. The periodic expiry walks oscoreExchanges, which no longer holds
+// it, so it must still end the wait once the exchange would have expired, or
+// requests held back by the carrier wait until the connection closes.
+func TestEDHOCCombinedCarrierReleasedWhileSentEndsWaitOnExpiry(t *testing.T) {
+	cc, processor, _ := newEDHOCMessage3Conn(t)
+	token := message.Token{2}
+	request, finish := protectEDHOCTestRequest(context.Background(), t, cc, token, -1)
+	require.True(t, request.Options.HasOption(message.EDHOC))
+	expireOSCOREExchangeRecords(cc, token, true)
+	_ = cc.unprotectIncomingResponse(unauthorizedEDHOCResponse(token))
+	require.False(t, hasOSCOREExchange(cc, token))
+	// A periodic cleanup before the carrier's exchange would have expired
+	// does not end its wait.
+	cc.expireOSCORERequests(time.Now())
+	_, heldContext, _, err := processor.ProtectRequestWithContext(message.Message{Code: codes.GET, Token: message.Token{3}})
+	var inFlight *oscore.EDHOCMessage3InFlightError
+	require.ErrorAs(t, err, &inFlight, "the carrier being sent still holds requests back")
+	require.Nil(t, heldContext)
+
+	cc.expireOSCORERequests(time.Now().Add(ExchangeLifetime + time.Hour))
+	require.False(t, processor.HasPendingEDHOCMessage3(), "the expiry must end the wait of the released carrier")
+	require.Zero(t, edhocMessage3Carriers(cc))
+	next, _, _, err := processor.ProtectRequestWithContext(message.Message{Code: codes.GET, Token: message.Token{3}})
+	require.NoError(t, err)
+	require.False(t, next.Options.HasOption(message.EDHOC))
+
+	finish(true)
+	cc.oscoreMu.Lock()
+	writing := len(cc.oscoreWritingCarriers)
+	cc.oscoreMu.Unlock()
+	require.Zero(t, writing, "finish removes the mark")
+	require.Zero(t, edhocMessage3Carriers(cc))
+}
+
+// TestEDHOCCombinedCarrierReleasedBeforeUnsentHoldsRequestsBack: a carrier
+// that was not sent stays marked until Unsent gave its message_3 back, so a
+// release meanwhile does not let a request it holds back go without
+// message_3.
+func TestEDHOCCombinedCarrierReleasedBeforeUnsentHoldsRequestsBack(t *testing.T) {
+	cc, processor, _ := newEDHOCMessage3Conn(t)
+	token := message.Token{2}
+	key := oscore.ExchangeTrackerKey(token)
+	var protectErr error
+	cc.beforeOSCORERequestUnsent = func(exchange oscore.Exchange) {
+		cc.oscoreMu.Lock()
+		cc.releaseEDHOCMessage3CarriersLocked(key, exchange)
+		cc.oscoreMu.Unlock()
+		_, _, _, protectErr = processor.ProtectRequestWithContext(message.Message{Code: codes.GET, Token: message.Token{3}})
+	}
+	request, finish := protectEDHOCTestRequest(context.Background(), t, cc, token, -1)
+	require.True(t, request.Options.HasOption(message.EDHOC))
+	finish(false)
+	var inFlight *oscore.EDHOCMessage3InFlightError
+	require.ErrorAs(t, protectErr, &inFlight, "a request must not go before message_3 is given back")
+	require.Zero(t, edhocMessage3Carriers(cc))
+	next, _, _, err := processor.ProtectRequestWithContext(message.Message{Code: codes.GET, Token: message.Token{3}})
+	require.NoError(t, err)
+	require.True(t, next.Options.HasOption(message.EDHOC), "the next request carries the message_3 given back")
+}

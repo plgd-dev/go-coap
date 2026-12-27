@@ -233,18 +233,30 @@ func (cc *Conn) protectRequestMessage(req *pool.Message) (*pool.Message, func(bo
 	// Requests held back until a request that carries EDHOC message_3 is
 	// answered wait no longer than it can be: until its context ends, the
 	// connection closes, its Do returns (abandonEDHOCMessage3) or its
-	// exchange expires.
+	// exchange expires, also once its exchange was released while it is sent
+	// (see expireOSCOREExchanges).
 	exchange.AbandonWhenDone(req.Context())
 	cc.trackEDHOCMessage3Carrier(req.Token(), exchange)
 	exchange.AbandonWhenDone(cc.Context())
 	wireRequest := cc.AcquireMessage(req.Context())
 	wireRequest.SetMessage(protected)
 	wireRequest.SetControlMessage(req.ControlMessage())
+	// req may be released before finish runs.
+	token := message.Token(oscore.ExchangeTrackerKey(req.Token()))
 	finish := func(sent bool) {
 		cleanupExchange(sent)
 		if !sent {
+			if cc.beforeOSCORERequestUnsent != nil {
+				cc.beforeOSCORERequestUnsent(exchange)
+			}
 			exchange.Unsent()
-			cc.forgetEDHOCMessage3Carrier(req.Token(), exchange)
+		}
+		// The carrier stays marked as being sent until Unsent ran: a release
+		// meanwhile would let held requests go before message_3 is given
+		// back.
+		cc.endOSCORECarrierWrite(token, exchange, sent)
+		if !sent {
+			cc.forgetEDHOCMessage3Carrier(token, exchange)
 		}
 		cc.ReleaseMessage(wireRequest)
 	}
@@ -609,6 +621,7 @@ func (cc *Conn) trackOSCOREExchange(
 	next.record = record
 	record.exchange = next
 	cc.oscoreExchanges[key] = next
+	cc.startOSCORECarrierWriteLocked(key, exchange, expires)
 	cc.oscoreRequiredResponses.Add(key, exchange, time.Time{})
 	// The plaintext requests with the token that are not finished yet must
 	// not restore the state this request replaces, even once this
@@ -1629,6 +1642,26 @@ func (cc *Conn) expireOSCOREExchanges(now time.Time) {
 			cc.oscoreExchanges[token] = exchange
 		}
 	}
+	cc.expireReleasedOSCORECarriersLocked(now)
+}
+
+// expireReleasedOSCORECarriersLocked is called with oscoreMu held: a carrier
+// whose exchange was released while it is sent is no longer in
+// oscoreExchanges, and its finish function runs only once the request is
+// done, which for an outer block-wise Do is when the whole Do returns. Once
+// its exchange would have expired, its wait ends and its record is removed
+// here, so that the requests it holds back wait no longer than for an
+// exchange that was not released. Its mark stays for finish to remove.
+func (cc *Conn) expireReleasedOSCORECarriersLocked(now time.Time) {
+	for exchange, carrier := range cc.oscoreWritingCarriers {
+		if !carrier.released || now.Before(carrier.expires) {
+			continue
+		}
+		exchange.Abandoned()
+		cc.forgetEDHOCMessage3Carrier(message.Token(carrier.key), exchange)
+		carrier.released = false
+		cc.oscoreWritingCarriers[exchange] = carrier
+	}
 }
 
 func (cc *Conn) expireOSCORERequiredResponses() {
@@ -1711,9 +1744,70 @@ func (cc *Conn) forgetEDHOCMessage3Carrier(token message.Token, exchange oscore.
 // request written with WriteMessage has no Do to remove the record, and the
 // expiry walks oscoreExchanges only, so a record left behind would keep the
 // exchange and its context until the connection closes.
+//
+// A carrier that is still being sent, whose finish function has not run,
+// keeps its wait and record until it runs (endOSCORECarrierWrite), such as an
+// Observe cancellation whose registration got its final response meanwhile: a
+// response verified for another exchange does not show that the peer has the
+// message_3 of the carrier, and a request released earlier could be sent
+// before message_3 and be rejected. Its wait still ends once its exchange
+// expires: expireOSCOREExchanges ends the wait of an expired exchange that
+// is still in oscoreExchanges regardless of the mark, and that of a released
+// one (expireReleasedOSCORECarriersLocked).
 func (cc *Conn) releaseEDHOCMessage3CarriersLocked(key string, exchanges ...oscore.Exchange) {
 	for _, exchange := range exchanges {
+		if carrier, writing := cc.oscoreWritingCarriers[exchange]; writing {
+			carrier.released = true
+			cc.oscoreWritingCarriers[exchange] = carrier
+			continue
+		}
 		exchange.Abandoned()
 		cc.forgetEDHOCMessage3Carrier(message.Token(key), exchange)
+	}
+}
+
+// udpOSCOREWritingCarrier marks a request that carries EDHOC message_3 and
+// whose finish function has not run yet.
+type udpOSCOREWritingCarrier struct {
+	// key is the exchange tracker key of the token of the request.
+	key string
+	// expires is when the exchange of the request expires.
+	expires time.Time
+	// released is set when the exchange was released meanwhile.
+	released bool
+}
+
+// startOSCORECarrierWriteLocked is called with oscoreMu held when the
+// exchange of a request with key, which expires at expires, is published
+// before the request is sent: if the request carries EDHOC message_3, its
+// release is held back until its finish function runs (see
+// releaseEDHOCMessage3CarriersLocked).
+func (cc *Conn) startOSCORECarrierWriteLocked(key string, exchange oscore.Exchange, expires time.Time) {
+	if !exchange.CarriesEDHOCMessage3() {
+		return
+	}
+	if cc.oscoreWritingCarriers == nil {
+		cc.oscoreWritingCarriers = make(map[oscore.Exchange]udpOSCOREWritingCarrier)
+	}
+	cc.oscoreWritingCarriers[exchange] = udpOSCOREWritingCarrier{key: key, expires: expires}
+}
+
+// endOSCORECarrierWrite records that the request with token, whose exchange
+// is exchange, was sent or not. If the request carries EDHOC message_3 and
+// its exchange was released meanwhile, the release that
+// releaseEDHOCMessage3CarriersLocked held back is done once the request was
+// sent; a request that was not sent gives message_3 back with Unsent before
+// this runs.
+func (cc *Conn) endOSCORECarrierWrite(token message.Token, exchange oscore.Exchange, sent bool) {
+	cc.oscoreMu.Lock()
+	defer cc.oscoreMu.Unlock()
+	carrier, writing := cc.oscoreWritingCarriers[exchange]
+	if !writing {
+		return
+	}
+	delete(cc.oscoreWritingCarriers, exchange)
+	if carrier.released && sent {
+		exchange.Abandoned()
+		cc.forgetEDHOCMessage3Carrier(token, exchange)
 	}
 }

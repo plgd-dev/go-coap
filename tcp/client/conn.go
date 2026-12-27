@@ -101,6 +101,13 @@ type Conn struct {
 	// published. Tests only.
 	beforeOSCORERegistrationOwnerLookup func()
 	afterOSCORERegistrationOwnerLookup  func()
+	// afterOSCORERequestWriteFailed, when set, runs once the write of a
+	// protected request failed, before the failure is handled. Tests only.
+	afterOSCORERequestWriteFailed func()
+	// beforeOSCORERequestUnsent, when set, runs once the failed write of a
+	// protected request, whose exchange is given, was rolled back, before
+	// the request gives its EDHOC message_3 back or is abandoned. Tests only.
+	beforeOSCORERequestUnsent func(exchange oscore.Exchange)
 }
 
 type tcpOSCOREExchange struct {
@@ -490,22 +497,11 @@ func (cc *Conn) writeProtectedRequest(req *pool.Message) error {
 	wireMessage.SetMessage(protected)
 	defer cc.ReleaseMessage(wireMessage)
 	err = cc.session.WriteMessage(wireMessage)
-	cc.endTCPOSCORECarrierWrite(req.Token(), exchange, err == nil)
 	if err != nil {
-		cc.rollbackTCPOSCOREWrite(key, exchange, previous, hadPrevious, isObserveRequest && observeValue == 1)
-		var notSent *client.RequestNotSentError
-		if errors.As(err, &notSent) {
-			// Only a request that was certainly not sent gives its EDHOC
-			// message_3 back: a TLS write can fail after the frame was
-			// delivered, and the Responder then has the session.
-			exchange.Unsent()
-		} else {
-			// No answer can follow on a connection whose write failed.
-			exchange.Abandoned()
-		}
-		cc.forgetEDHOCMessage3Carrier(req.Token(), exchange)
+		cc.failTCPOSCOREWrite(req.Token(), key, exchange, previous, hadPrevious, isObserveRequest && observeValue == 1, err)
 		return err
 	}
+	cc.endTCPOSCORECarrierWrite(req.Token(), exchange, true)
 	requirementExpiry := expires
 	if hasTCPOSCORERequestConsumer(req) {
 		requirementExpiry = time.Time{}
@@ -513,6 +509,41 @@ func (cc *Conn) writeProtectedRequest(req *pool.Message) error {
 	cc.completeTCPOSCOREWrite(key, exchange, requirementExpiry, previous, hadPrevious)
 	cc.retainTCPOSCOREBlockwiseExchange(req, key, exchange)
 	return nil
+}
+
+// failTCPOSCOREWrite handles err, the failed write of a protected request
+// with token, whose exchange is exchange.
+func (cc *Conn) failTCPOSCOREWrite(
+	token message.Token,
+	key string,
+	exchange oscore.Exchange,
+	previous tcpOSCOREExchange,
+	hadPrevious,
+	observeCancellation bool,
+	err error,
+) {
+	if cc.afterOSCORERequestWriteFailed != nil {
+		cc.afterOSCORERequestWriteFailed()
+	}
+	cc.rollbackTCPOSCOREWrite(key, exchange, previous, hadPrevious, observeCancellation)
+	if cc.beforeOSCORERequestUnsent != nil {
+		cc.beforeOSCORERequestUnsent(exchange)
+	}
+	var notSent *client.RequestNotSentError
+	if errors.As(err, &notSent) {
+		// Only a request that was certainly not sent gives its EDHOC
+		// message_3 back: a TLS write can fail after the frame was
+		// delivered, and the Responder then has the session.
+		exchange.Unsent()
+	} else {
+		// No answer can follow on a connection whose write failed.
+		exchange.Abandoned()
+	}
+	// The carrier stays marked as written until Unsent or Abandoned ran: a
+	// release meanwhile, such as by the end of its observation, would let
+	// held requests go before message_3 is given back.
+	cc.endTCPOSCORECarrierWrite(token, exchange, false)
+	cc.forgetEDHOCMessage3Carrier(token, exchange)
 }
 
 func hasTCPOSCORERequestConsumer(req *pool.Message) bool {
@@ -1880,7 +1911,8 @@ func (cc *Conn) startTCPOSCORECarrierWriteLocked(exchange oscore.Exchange) {
 // whose exchange is exchange, ended. If the request carries EDHOC message_3
 // and its exchange was released while it was written, the release that
 // releaseEDHOCMessage3CarriersLocked held back is done once the request was
-// written; a failed write releases the exchange itself.
+// written; a failed write releases the exchange itself, with Unsent or
+// Abandoned, before it ends the write.
 func (cc *Conn) endTCPOSCORECarrierWrite(token message.Token, exchange oscore.Exchange, written bool) {
 	cc.oscoreMu.Lock()
 	defer cc.oscoreMu.Unlock()

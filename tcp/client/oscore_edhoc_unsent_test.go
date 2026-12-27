@@ -447,3 +447,68 @@ func TestTCPEDHOCCarrierReleasedWhileWrittenFailedWriteKeepsWait(t *testing.T) {
 	require.True(t, next.Options.HasOption(message.EDHOC), "the next request carries the message_3 given back")
 	require.Zero(t, tcpEDHOCMessage3Carriers(cc))
 }
+
+// tcpClientWriteDeadlineRefused records writes like tcpClientWriteRecorder,
+// but refuses to set a write deadline, so a write with a cancellable ctx hands
+// no byte to the connection and is certainly not sent.
+type tcpClientWriteDeadlineRefused struct {
+	tcpClientWriteRecorder
+}
+
+func (c *tcpClientWriteDeadlineRefused) SetWriteDeadline(time.Time) error {
+	return errors.New("write deadline refused")
+}
+
+// TestTCPEDHOCCombinedRegistrationReleasedBeforeUnsentHoldsRequestsBack: the
+// observation of a combined registration can end after its write failed
+// unsent, before message_3 is given back. Requests it holds back must not go
+// until then, or they are protected without message_3 and rejected.
+func TestTCPEDHOCCombinedRegistrationReleasedBeforeUnsentHoldsRequestsBack(t *testing.T) {
+	token := message.Token{2}
+	cc, processor := newTCPEDHOCMessage3Conn(t, &tcpClientWriteDeadlineRefused{})
+	var protectErr error
+	cc.afterOSCORERequestWriteFailed = func() {
+		cc.CancelObservationInstance(token, nil)
+		_, _, _, protectErr = processor.ProtectRequestWithContext(message.Message{Code: codes.GET, Token: message.Token{3}})
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	_, err := writeTCPEDHOCTestRequest(ctx, t, cc, token, 0)
+	var notSent *netClient.RequestNotSentError
+	require.ErrorAs(t, err, &notSent)
+	var inFlight *oscore.EDHOCMessage3InFlightError
+	require.ErrorAs(t, protectErr, &inFlight, "a request must not go before message_3 is given back")
+	require.False(t, hasTCPOSCOREExchange(cc, token))
+	require.Zero(t, tcpEDHOCMessage3Carriers(cc))
+	next, _, _, err := processor.ProtectRequestWithContext(message.Message{Code: codes.GET, Token: message.Token{3}})
+	require.NoError(t, err)
+	require.True(t, next.Options.HasOption(message.EDHOC), "the next request carries the message_3 given back")
+}
+
+// TestTCPEDHOCCombinedCarrierReleasedAfterRollbackHoldsRequestsBack: the
+// failed write of a combined request stays marked also after its rollback,
+// until Unsent gave message_3 back, so that a release that still reaches its
+// exchange then does not let a request it holds back go without message_3.
+func TestTCPEDHOCCombinedCarrierReleasedAfterRollbackHoldsRequestsBack(t *testing.T) {
+	token := message.Token{2}
+	key := oscore.ExchangeTrackerKey(token)
+	cc, processor := newTCPEDHOCMessage3Conn(t, &tcpClientWriteDeadlineRefused{})
+	var protectErr error
+	cc.beforeOSCORERequestUnsent = func(exchange oscore.Exchange) {
+		cc.oscoreMu.Lock()
+		cc.releaseEDHOCMessage3CarriersLocked(key, exchange)
+		cc.oscoreMu.Unlock()
+		_, _, _, protectErr = processor.ProtectRequestWithContext(message.Message{Code: codes.GET, Token: message.Token{3}})
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	_, err := writeTCPEDHOCTestRequest(ctx, t, cc, token, -1)
+	var notSent *netClient.RequestNotSentError
+	require.ErrorAs(t, err, &notSent)
+	var inFlight *oscore.EDHOCMessage3InFlightError
+	require.ErrorAs(t, protectErr, &inFlight, "a request must not go before message_3 is given back")
+	require.Zero(t, tcpEDHOCMessage3Carriers(cc))
+	next, _, _, err := processor.ProtectRequestWithContext(message.Message{Code: codes.GET, Token: message.Token{3}})
+	require.NoError(t, err)
+	require.True(t, next.Options.HasOption(message.EDHOC), "the next request carries the message_3 given back")
+}
