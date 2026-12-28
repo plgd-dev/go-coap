@@ -35,6 +35,14 @@ type udpOSCOREExchange struct {
 	cancelContext  *oscore.Context
 	cancelExchange oscore.Exchange
 	cancelExpires  time.Time
+	// cancelDo is the mark of the Do call that sent the Observe cancellation,
+	// or nil (see markDoRequest).
+	cancelDo *udpDoMark
+	// endedBy is the exchange of the newest Observe cancellation for which a
+	// payload of a Q-Block2 response was verified, or zero. The registration
+	// has ended then, so neither a late notification nor the observation, which
+	// can still be active locally, keeps the exchange from expiring.
+	endedBy oscore.Exchange
 	// owner is the observation that the exchange registers, as the
 	// observation handler knows it, or nil.
 	owner any
@@ -779,8 +787,11 @@ func (cc *Conn) isOSCOREObservationExchangeActive(key string, exchange udpOSCORE
 	return ok && any(o) == exchange.owner
 }
 
+// hasPendingOSCOREObservation reports whether an observation with token keeps
+// exchange, the OSCORE exchange with token, past its expiry. None does once the
+// peer answered the cancellation of the registration (see endedBy).
 func (cc *Conn) hasPendingOSCOREObservation(token string, exchange udpOSCOREExchange) bool {
-	if !exchange.observe || cc.observationHandler == nil {
+	if !exchange.observe || exchange.endedBy != (oscore.Exchange{}) || cc.observationHandler == nil {
 		return false
 	}
 	_, exists := cc.observationHandler.GetObservationByToken(message.Token(token))
@@ -835,7 +846,12 @@ func (cc *Conn) trackOSCOREExchange(
 		next.cancelContext = context
 		next.cancelExchange = exchange
 		next.cancelExpires = expires
+		next.cancelDo = doMarkOf(req)
 		next.answered = false
+		if !next.expires.IsZero() && next.expires.Before(expires) {
+			// The entry lasts as long as the response may take.
+			next.expires = expires
+		}
 	}
 	record := &udpOSCOREExchangeRecord{
 		exchange:        next,
@@ -1175,24 +1191,59 @@ func (cc *Conn) updateOSCOREExchangeResponse(
 	if usedCancelExchange && current.cancelExchange != exchange.cancelExchange {
 		return oscore.ErrInvalidOSCOREMessage
 	}
-	if !usedCancelExchange && hasObserve && cc.isOSCOREObservationExchangeActive(key, current) {
+	if !usedCancelExchange && hasObserve && current.endedBy == (oscore.Exchange{}) && cc.isOSCOREObservationExchangeActive(key, current) {
 		current.expires = time.Time{}
 	}
-	qBlock2More := !usedCancelExchange && !hasObserve && qBlockResponseHasMore(options)
-	if usedCancelExchange || !hasObserve && !current.qBlock2 && !qBlock2More {
-		delete(cc.oscoreExchanges, key)
-		cc.releaseEDHOCMessage3CarriersLocked(key, current.exchange, current.cancelExchange)
-		cc.oscoreRequiredResponses.Remove(key, current.exchange)
-		if usedCancelExchange {
-			cc.oscoreRequiredResponses.Remove(key, current.cancelExchange)
-		}
+	answered := !hasObserve && !current.qBlock2 && !qBlockResponseHasMore(options)
+	if usedCancelExchange {
+		// The payloads of a Q-Block2 body can arrive in any order, so the one
+		// with the last block does not end the response: the exchange is kept
+		// until the Do of the cancellation has the whole body (see
+		// releaseAnsweredOSCORECancellation), or until it expires.
+		answered = !options.HasOption(message.QBlock2)
+	}
+	if answered {
+		cc.deleteAnsweredOSCOREExchangeLocked(key, current, usedCancelExchange)
 		return nil
+	}
+	if usedCancelExchange {
+		current.endedBy = current.cancelExchange
+		if current.expires.IsZero() {
+			current.expires = current.cancelExpires
+		}
 	}
 	cc.oscoreExchanges[key] = current
 	if current.record != nil {
 		current.record.exchange = current
 	}
 	return nil
+}
+
+// deleteAnsweredOSCOREExchangeLocked is called with oscoreMu held: it removes
+// current, the entry with key, once its request is answered, with the Observe
+// cancellation when that is what was answered.
+func (cc *Conn) deleteAnsweredOSCOREExchangeLocked(key string, current udpOSCOREExchange, canceled bool) {
+	delete(cc.oscoreExchanges, key)
+	cc.releaseEDHOCMessage3CarriersLocked(key, current.exchange, current.cancelExchange)
+	cc.oscoreRequiredResponses.Remove(key, current.exchange)
+	if canceled {
+		cc.oscoreRequiredResponses.Remove(key, current.cancelExchange)
+	}
+}
+
+// releaseAnsweredOSCORECancellation releases the exchange of req, an Observe
+// cancellation whose Do received the whole Q-Block2 response, and that of the
+// registration it ended. The exchange of a request that got no such response is
+// left alone, and so is that of a later cancellation with the token, which the
+// route of the Do no longer kept from being sent.
+func (cc *Conn) releaseAnsweredOSCORECancellation(req *pool.Message) {
+	key := oscore.ExchangeTrackerKey(req.Token())
+	cc.oscoreMu.Lock()
+	defer cc.oscoreMu.Unlock()
+	if current, ok := cc.oscoreExchanges[key]; ok && current.cancelDo == doMarkOf(req) &&
+		current.endedBy != (oscore.Exchange{}) && current.endedBy == current.cancelExchange {
+		cc.deleteAnsweredOSCOREExchangeLocked(key, current, true)
+	}
 }
 
 func qBlockResponseHasMore(options message.Options) bool {
@@ -1803,6 +1854,13 @@ func (cc *Conn) protectObservationResponse(resp *pool.Message) error {
 	if handled, err := cc.protectContextQBlockResponse(resp); handled {
 		return err
 	}
+	if resp.Code() == codes.Continue && resp.HasOption(message.Block1) && resp.Body() == nil {
+		// It acknowledges a block of a request with the token of the
+		// observation, such as one that carries a part of the protected
+		// deregistration with Outer Block-wise: it is no notification, and it
+		// does not end the observation.
+		return nil
+	}
 	cc.oscoreMu.Lock()
 	binding, ok := cc.oscoreObservations[key]
 	cc.oscoreMu.Unlock()
@@ -1871,6 +1929,7 @@ func (cc *Conn) expireOSCOREExchanges(now time.Time) {
 				exchange.cancelExchange.Abandoned()
 				cc.edhocMessage3Carriers.Delete(token)
 				delete(cc.oscoreExchanges, token)
+				continue
 			}
 		}
 		if exchange.cancelContext != nil && !exchange.cancelExpires.IsZero() &&
@@ -1880,6 +1939,7 @@ func (cc *Conn) expireOSCOREExchanges(now time.Time) {
 			exchange.cancelContext = nil
 			exchange.cancelExchange = oscore.Exchange{}
 			exchange.cancelExpires = time.Time{}
+			exchange.cancelDo = nil
 			cc.oscoreExchanges[token] = exchange
 		}
 	}
