@@ -124,7 +124,10 @@ temporary secret copies. `Processor.RemoveContext(recipientID, idContext)`
 prevents future context selection but is not immediate key zeroization or hard
 revocation: already-bound Exchanges and operations holding a pre-removal
 context snapshot may complete, and the original Context remains available to
-them. Removing a context does not make it safe to restart or reuse its sender
+them. A request is refused with `oscore.ErrNoSecurityContext`, though, when its
+context is no longer configured, or has expired, once the
+`OutgoingContextSelector` returned it; the same Context instance added again
+by then counts as configured. Removing a context does not make it safe to restart or reuse its sender
 sequence numbers.
 The Processor retains sender key/common-IV fingerprints after removal to
 prevent nonce reuse. Therefore, after `RemoveContext`, calling `AddContext`
@@ -477,7 +480,13 @@ Once an OSCORE option is present, malformed messages, unknown contexts,
 authentication failures, and replays are rejected; they are never retried as
 plaintext. Outgoing requests with multiple configured contexts require an
 `OutgoingContextSelector`; without one, protection returns
-`oscore.ErrAmbiguousContext`.
+`oscore.ErrAmbiguousContext`. A configured selector is called for every
+protected request, even when only one context is live, because expiry or
+eviction of session contexts can leave only an unrelated peer's context; it
+must refuse a context that does not fit the request's destination. Earlier
+versions called the selector only when more than one context was live; a
+selector written on that assumption must now also handle a snapshot with a
+single context.
 
 For an outstanding protected request, clients may receive the RFC 8613
 processing errors 4.00, 4.01, or 4.02 without OSCORE protection. Such responses

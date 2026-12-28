@@ -672,3 +672,89 @@ func TestAbandonWhenDoneUnregistersOnceWaitEnds(t *testing.T) {
 		})
 	}
 }
+
+// TestEDHOCMessage3WaitKeepsSelectedContext: a request held back behind the
+// EDHOC message_3 of context A is not protected with context B when A is
+// removed or expires while it waits and only B is left. Without a selector it fails
+// with ErrNoSecurityContext; with one, the selector decides again. When A is
+// kept and B is added during the wait, the request goes out with A instead
+// of failing with ErrAmbiguousContext.
+func TestEDHOCMessage3WaitKeepsSelectedContext(t *testing.T) {
+	selectorErr := errors.New("context A is gone")
+	tests := []struct {
+		name     string
+		remove   bool
+		expire   bool
+		addB     bool
+		selector bool
+		wantErr  error
+	}{
+		{name: "without selector, A kept", wantErr: nil},
+		{name: "without selector, A kept, B added", addB: true, wantErr: nil},
+		{name: "without selector, A removed", remove: true, addB: true, wantErr: ErrNoSecurityContext},
+		{name: "without selector, A expired", expire: true, addB: true, wantErr: ErrNoSecurityContext},
+		{name: "with selector, A removed", remove: true, addB: true, selector: true, wantErr: selectorErr},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var contextA *Context
+			cfg := ProcessorConfig{SessionContextLimit: 4, SessionContextLifetime: time.Hour}
+			if tt.selector {
+				cfg.OutgoingContextSelector = func(_ message.Message, contexts []*Context) (*Context, error) {
+					for _, context := range contexts {
+						if context == contextA {
+							return context, nil
+						}
+					}
+					return nil, selectorErr
+				}
+			}
+			processor, err := NewProcessor(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			now := time.Now()
+			processor.now = func() time.Time { return now }
+			configA := sessionConfig(1)
+			configA.EDHOCMessage3 = []byte{0x41, 3}
+			if contextA, err = processor.AddSessionContext(configA); err != nil {
+				t.Fatal(err)
+			}
+			// The first request takes message_3 of A.
+			if _, _, err = contextA.ProtectRequest(message.Message{Code: codes.GET, Token: message.Token{1}}); err != nil {
+				t.Fatal(err)
+			}
+			waits := 0
+			_, selected, _, err := processor.ProtectRequestWithContextWhenReady(context.Background(), message.Message{Code: codes.GET, Token: message.Token{2}}, EDHOCMessage3Wait{
+				BeforeWait: func() func() {
+					waits++
+					if tt.expire {
+						now = now.Add(2 * cfg.SessionContextLifetime)
+					}
+					if tt.remove {
+						if removeErr := processor.RemoveContextInstance(contextA); removeErr != nil {
+							t.Errorf("RemoveContextInstance: %v", removeErr)
+						}
+					}
+					if tt.addB {
+						if _, addErr := processor.AddSessionContext(sessionConfig(2)); addErr != nil {
+							t.Errorf("AddSessionContext: %v", addErr)
+						}
+					}
+					// The request that carried message_3 is answered.
+					contextA.endEDHOCMessage3Wait(nil)
+					return func() {}
+				},
+			})
+			if !errors.Is(err, tt.wantErr) {
+				t.Fatalf("ProtectRequestWithContextWhenReady error = %v, want %v", err, tt.wantErr)
+			}
+			if waits != 1 {
+				t.Fatalf("the request waited %d times, want 1", waits)
+			}
+			if tt.wantErr == nil && selected != contextA {
+				t.Fatalf("protected with context %p, want A %p", selected, contextA)
+			}
+		})
+	}
+}

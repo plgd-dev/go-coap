@@ -260,6 +260,46 @@ func TestProcessorSessionContextLimitAndExpiry(t *testing.T) {
 	}
 }
 
+func TestProcessorSelectorDecidesWithOneLiveContext(t *testing.T) {
+	selectorErr := errors.New("context A is gone")
+	var contextA *Context
+	var calls int
+	processor, err := NewProcessor(ProcessorConfig{
+		SessionContextLimit:    2,
+		SessionContextLifetime: time.Minute,
+		OutgoingContextSelector: func(_ message.Message, contexts []*Context) (*Context, error) {
+			calls++
+			for _, context := range contexts {
+				if context == contextA {
+					return context, nil
+				}
+			}
+			return nil, selectorErr
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(1000, 0)
+	processor.now = func() time.Time { return now }
+
+	if contextA, err = processor.AddSessionContext(sessionConfig(1)); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(30 * time.Second)
+	if _, err = processor.AddSessionContext(sessionConfig(2)); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(30 * time.Second) // A expires; only B is live
+
+	if _, _, err = processor.ProtectRequest(message.Message{Code: codes.GET, Token: message.Token{1}}); !errors.Is(err, selectorErr) {
+		t.Fatalf("ProtectRequest error = %v, want %v", err, selectorErr)
+	}
+	if calls != 1 {
+		t.Fatalf("selector called %d times, want 1", calls)
+	}
+}
+
 func TestProcessorSessionContextRemovalForgetsSenderKey(t *testing.T) {
 	processor, err := NewProcessor(ProcessorConfig{SessionContextLimit: 1, SessionContextLifetime: time.Minute})
 	if err != nil {
@@ -871,5 +911,60 @@ func TestProcessorRemoveContextInstance(t *testing.T) {
 	}
 	if err = processor.RemoveContextInstance(nil); !errors.Is(err, ErrNoSecurityContext) {
 		t.Fatalf("RemoveContextInstance(nil) error = %v, want ErrNoSecurityContext", err)
+	}
+}
+
+func TestProcessorRefusesContextGoneWhileSelectorRan(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		gone func(t *testing.T, processor *Processor, context *Context, now *time.Time)
+		want error
+	}{
+		{name: "still live", gone: func(*testing.T, *Processor, *Context, *time.Time) {}},
+		{
+			name: "removed",
+			gone: func(t *testing.T, processor *Processor, context *Context, _ *time.Time) {
+				if err := processor.RemoveContextInstance(context); err != nil {
+					t.Error(err)
+				}
+			},
+			want: ErrNoSecurityContext,
+		},
+		{
+			name: "expired",
+			gone: func(_ *testing.T, _ *Processor, _ *Context, now *time.Time) {
+				*now = now.Add(time.Minute)
+			},
+			want: ErrNoSecurityContext,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var processor *Processor
+			now := time.Unix(1000, 0)
+			processor, err := NewProcessor(ProcessorConfig{
+				SessionContextLimit:    1,
+				SessionContextLifetime: time.Minute,
+				OutgoingContextSelector: func(_ message.Message, contexts []*Context) (*Context, error) {
+					tt.gone(t, processor, contexts[0], &now)
+					return contexts[0], nil
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			processor.now = func() time.Time { return now }
+			context, err := processor.AddSessionContext(sessionConfig(1))
+			if err != nil {
+				t.Fatal(err)
+			}
+			before := context.senderSequence.next
+			_, _, err = processor.ProtectRequest(message.Message{Code: codes.GET, Token: message.Token{1}})
+			if !errors.Is(err, tt.want) {
+				t.Fatalf("ProtectRequest error = %v, want %v", err, tt.want)
+			}
+			if used := context.senderSequence.next != before; used != (tt.want == nil) {
+				t.Fatalf("sender sequence number used = %v", used)
+			}
+		})
 	}
 }

@@ -18,7 +18,8 @@ var ErrEDHOCMessage3InFlight = errors.New("OSCORE: the request that carries the 
 // that carries message_3 is answered, not sent, or abandoned; the request can
 // then be protected again. ProtectRequestWithContextWhenReady waits for it.
 type EDHOCMessage3InFlightError struct {
-	done <-chan struct{}
+	done    <-chan struct{}
+	context *Context
 }
 
 func (e *EDHOCMessage3InFlightError) Error() string { return ErrEDHOCMessage3InFlight.Error() }
@@ -54,12 +55,18 @@ type EDHOCMessage3Wait struct {
 // not answered (EDHOCMessage3InFlightError), waits for it, or until ctx ends
 // or wait.Done is closed. A nil ctx waits until the request is answered.
 // wait.CheckContext can refuse the selected context.
+//
+// After the wait, a configured OutgoingContextSelector chooses the context
+// again; without one, the request is protected only with the context
+// selected before the wait, and fails with ErrNoSecurityContext if that
+// context is no longer live.
 func (p *Processor) ProtectRequestWithContextWhenReady(ctx context.Context, request message.Message, wait EDHOCMessage3Wait) (message.Message, *Context, Exchange, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	var pinned *Context
 	for {
-		protected, selected, exchange, err := p.protectRequestWithContext(request, wait.CheckContext)
+		protected, selected, exchange, err := p.protectRequestWithContext(request, pinned, wait.CheckContext)
 		var inFlight *EDHOCMessage3InFlightError
 		if !errors.As(err, &inFlight) {
 			return protected, selected, exchange, err
@@ -67,6 +74,10 @@ func (p *Processor) ProtectRequestWithContextWhenReady(ctx context.Context, requ
 		if err = waitEDHOCMessage3(ctx, inFlight, wait); err != nil {
 			return message.Message{}, nil, Exchange{}, err
 		}
+		// The request was selected for this context. While it waited, the
+		// context may have been removed or expired, leaving only another
+		// peer's context, which must not protect it.
+		pinned = inFlight.context
 	}
 }
 
@@ -91,7 +102,7 @@ func waitEDHOCMessage3(ctx context.Context, inFlight *EDHOCMessage3InFlightError
 // while the request that took its EDHOC message_3 is not answered, or nil.
 func (c *Context) edhocMessage3InFlight() error {
 	if done := c.edhocMessage3Busy.Load(); done != nil {
-		return &EDHOCMessage3InFlightError{done: *done}
+		return &EDHOCMessage3InFlightError{done: *done, context: c}
 	}
 	return nil
 }

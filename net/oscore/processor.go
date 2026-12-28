@@ -205,9 +205,14 @@ func IsUnprotectedProxyErrorCode(code codes.Code) bool {
 }
 
 // OutgoingContextSelector chooses a security context for an outgoing request.
-// The contexts slice is a snapshot of the processor's configured contexts.
-// Return one of those contexts or an error; returning nil without an error is
-// treated as ErrNoSecurityContext.
+// The contexts slice is a snapshot of the processor's live contexts. The
+// selector is called for every protected request, even when the snapshot holds
+// a single context, so it must check that the context fits the request's
+// destination: expiry or eviction of session contexts can leave only an
+// unrelated peer's context. Return one of those contexts or an error;
+// returning nil without an error is treated as ErrNoSecurityContext. So is
+// returning a context that is no longer configured, or has expired, when the
+// selector returns it.
 //
 // The context is chosen separately for each message that is protected, so also
 // for each payload of a request body split into blocks. When the selector is
@@ -483,7 +488,10 @@ func (p *Processor) ValidateQBlock2ObserveWindow(required uint64) error {
 // ID Context. A nil ID Context means absent; a non-nil empty slice means
 // present but empty. Operations that selected the context before removal, and
 // exchanges, may complete; subsequent selection does not include it. Operations
-// holding a pre-removal context snapshot may also complete. Key material is not
+// holding a pre-removal context snapshot may also complete, except that a
+// request is refused with ErrNoSecurityContext when the context is no longer
+// configured once its OutgoingContextSelector returned it. The same Context
+// added again by then counts as configured. Key material is not
 // modified or zeroed while existing Exchanges may still reference the Context.
 // Removing a context added with AddSessionContext also forgets its sender key,
 // as described there. Such a context is removed when it expires, so for it
@@ -597,9 +605,9 @@ func (p *Processor) contextForRequest(options message.Options) (*Context, error)
 	return contexts[0], nil
 }
 
-// ProtectRequest protects an outgoing request using the sole configured
-// context, or the configured OutgoingContextSelector when multiple contexts
-// are available. A request that the PlaintextAllowlist accepts is returned
+// ProtectRequest protects an outgoing request using the context chosen by the
+// configured OutgoingContextSelector, or, without a selector, the sole live
+// context. A request that the PlaintextAllowlist accepts is returned
 // unchanged with a zero Exchange: it carries no OSCORE option, and its
 // response is not opened with UnprotectResponse, which rejects a zero
 // Exchange. See ProtectRequestWithContext.
@@ -609,20 +617,24 @@ func (p *Processor) ProtectRequest(request message.Message) (message.Message, Ex
 }
 
 // ProtectRequestWithContext protects an outgoing request and returns the
-// context needed to open its response. Multiple configured contexts require
-// an OutgoingContextSelector. A request that the PlaintextAllowlist accepts is
+// context needed to open its response. When an OutgoingContextSelector is
+// configured, it chooses the context for every request, even when only one
+// context is live; without one, more than one live context fails with
+// ErrAmbiguousContext. A request that the PlaintextAllowlist accepts is
 // returned unchanged with a nil Context and a zero Exchange, and the caller
 // sends it, and accepts its response, without OSCORE. The allowlist is not
 // consulted for a request with the OSCORE or the EDHOC option: the EDHOC
 // option is sent only in an OSCORE-protected request (RFC 9668, Section 3.2).
 func (p *Processor) ProtectRequestWithContext(request message.Message) (message.Message, *Context, Exchange, error) {
-	return p.protectRequestWithContext(request, nil)
+	return p.protectRequestWithContext(request, nil, nil)
 }
 
-// protectRequestWithContext is ProtectRequestWithContext that, unless
-// checkContext is nil, first calls it with the selected context, see
+// protectRequestWithContext is ProtectRequestWithContext. Without a selector,
+// a non-nil pinned restricts the choice to that context, and the request
+// fails with ErrNoSecurityContext when it is no longer live. Unless
+// checkContext is nil, it is first called with the selected context, see
 // EDHOCMessage3Wait.CheckContext.
-func (p *Processor) protectRequestWithContext(request message.Message, checkContext func(*Context) error) (message.Message, *Context, Exchange, error) {
+func (p *Processor) protectRequestWithContext(request message.Message, pinned *Context, checkContext func(*Context) error) (message.Message, *Context, Exchange, error) {
 	if p.plaintextAllowed != nil && !request.Options.HasOption(message.OSCORE) &&
 		!request.Options.HasOption(message.EDHOC) && p.plaintextAllowed(request) {
 		return request, nil, Exchange{}, nil
@@ -636,12 +648,52 @@ func (p *Processor) protectRequestWithContext(request message.Message, checkCont
 	if len(contexts) == 0 {
 		return message.Message{}, nil, Exchange{}, ErrNoSecurityContext
 	}
-	var context *Context
+	context, err := selectOutgoingContext(request, contexts, selector, pinned)
+	if err != nil {
+		return message.Message{}, nil, Exchange{}, err
+	}
+	if checkContext != nil {
+		if err = checkContext(context); err != nil {
+			return message.Message{}, nil, Exchange{}, err
+		}
+	}
+	// The context may have been removed or expired while the selector ran. One
+	// that was added again since is configured and may be used.
+	if selector != nil && !p.isLive(context) {
+		return message.Message{}, nil, Exchange{}, ErrNoSecurityContext
+	}
+	protected, exchange, err := context.ProtectRequest(request)
+	if err != nil {
+		return message.Message{}, nil, Exchange{}, err
+	}
+	return protected, context, exchange, nil
+}
+
+// isLive reports whether context is configured and not expired.
+func (p *Processor) isLive(context *Context) bool {
+	now := p.now()
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.contexts[keyForContext(context)] == context && !p.expiredLocked(context, now)
+}
+
+// selectOutgoingContext chooses the context of an outgoing request from the
+// live contexts, which must not be empty. Without a selector, a non-nil
+// pinned restricts the choice to that context.
+func selectOutgoingContext(request message.Message, contexts []*Context, selector OutgoingContextSelector, pinned *Context) (*Context, error) {
 	switch {
-	case len(contexts) == 1:
-		context = contexts[0]
+	case selector == nil && pinned != nil:
+		if !containsContext(contexts, pinned) {
+			return nil, ErrNoSecurityContext
+		}
+		return pinned, nil
+	// A configured selector decides even when only one context is live:
+	// expiry or eviction of session contexts can leave a single context of
+	// an unrelated peer, which must not protect a request meant for another.
+	case selector == nil && len(contexts) == 1:
+		return contexts[0], nil
 	case selector == nil:
-		return message.Message{}, nil, Exchange{}, ErrAmbiguousContext
+		return nil, ErrAmbiguousContext
 	default:
 		selectorRequest := request
 		selectorRequest.Token = append(message.Token(nil), request.Token...)
@@ -649,23 +701,13 @@ func (p *Processor) protectRequestWithContext(request message.Message, checkCont
 		selectorRequest.Payload = append([]byte(nil), request.Payload...)
 		selected, err := selector(selectorRequest, append([]*Context(nil), contexts...))
 		if err != nil {
-			return message.Message{}, nil, Exchange{}, fmt.Errorf("select outgoing OSCORE context: %w", err)
+			return nil, fmt.Errorf("select outgoing OSCORE context: %w", err)
 		}
 		if selected == nil || !containsContext(contexts, selected) {
-			return message.Message{}, nil, Exchange{}, ErrNoSecurityContext
+			return nil, ErrNoSecurityContext
 		}
-		context = selected
+		return selected, nil
 	}
-	if checkContext != nil {
-		if err := checkContext(context); err != nil {
-			return message.Message{}, nil, Exchange{}, err
-		}
-	}
-	protected, exchange, err := context.ProtectRequest(request)
-	if err != nil {
-		return message.Message{}, nil, Exchange{}, err
-	}
-	return protected, context, exchange, nil
 }
 
 // MaxRequestOverhead returns a conservative bound for the additional wire size
