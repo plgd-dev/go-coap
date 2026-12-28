@@ -27,6 +27,14 @@ type TokenlessHandler[H any] struct {
 // called with true only if the request completed successfully; otherwise future
 // registrations are permanently blocked.
 func (h *TokenlessHandler[H]) Register(handler H) (func(bool), error) {
+	return h.register(func(func()) H { return handler })
+}
+
+// register is Register for the handler that newHandler returns. newHandler is
+// given restore, which makes the handler loadable again after a Load
+// consumed it, as long as it is registered; restore exists before the
+// handler can be loaded.
+func (h *TokenlessHandler[H]) register(newHandler func(restore func()) H) (func(bool), error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.blocked {
@@ -35,12 +43,20 @@ func (h *TokenlessHandler[H]) Register(handler H) (func(bool), error) {
 	if h.handler != nil {
 		return nil, fmt.Errorf("cannot add tokenless request handler: %w", coapErrors.ErrKeyAlreadyExists)
 	}
-	h.handler = &handler
+	handler := new(H)
+	*handler = newHandler(func() {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		if h.handler == handler {
+			h.consumed = false
+		}
+	})
+	h.handler = handler
 	h.consumed = false
 	return func(completed bool) {
 		h.mu.Lock()
 		defer h.mu.Unlock()
-		if h.handler == &handler {
+		if h.handler == handler {
 			h.handler = nil
 			h.blocked = !completed
 		}

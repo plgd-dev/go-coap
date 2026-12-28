@@ -541,6 +541,10 @@ type Conn struct {
 	// it registered the response handler of their token (see
 	// markOwnResponseHandler).
 	oscoreOwnResponseHandlers sync.Map
+	// oscoreResponseOwners holds, by token, how the requests of the Do that
+	// holds the response handler of the token were sent (see
+	// answersOwnRequest).
+	oscoreResponseOwners sync.Map
 
 	tokenHandlerContainer *coapSync.Map[string, HandlerFunc]
 	midHandlerContainer   *coapSync.Map[int32, *midElement]
@@ -1135,11 +1139,18 @@ func (cc *Conn) doInternal(req *pool.Message) (_ *pool.Message, err error) {
 	// and until that handler is removed (see
 	// deregistration.LoadResponseHandler).
 	defer cc.deregistrations.Start(req)()
-	respChan, removeHandler, err := client.RegisterResponseHandler(req.Token(), cc.tokenHandlerContainer, &cc.tokenlessHandler)
+	// A verified response to an earlier request with the token, which ended
+	// before the handler was looked up, is not one of its responses (see
+	// answersOwnRequest). The handler is bound to the record of this Do
+	// from the start, so it accepts no verified response before a request
+	// is sent and none once Do has ended, even if it runs after Do returns.
+	owner := newResponseOwner(req)
+	respChan, removeHandler, err := client.RegisterAcceptingResponseHandler(req.Token(), cc.tokenHandlerContainer, &cc.tokenlessHandler,
+		func(resp *pool.Message) bool { return cc.answersOwnRequest(owner, resp) })
 	if err != nil {
 		return nil, err
 	}
-	defer cc.markOwnResponseHandler(req)()
+	defer cc.markOwnResponseHandler(req, owner)()
 	defer func() {
 		// The rest of the response that a block-wise continuation fetches
 		// is not delivered by the token once the handler is removed (see
@@ -1180,6 +1191,10 @@ func (cc *Conn) do(req *pool.Message) (*pool.Message, error) {
 	// Once the whole request, all its blocks included, is done, requests
 	// held back while it carried EDHOC message_3 unanswered can go.
 	defer cc.abandonEDHOCMessage3(req.Token())
+	// The requests of this Do, including the blocks that block-wise transfer
+	// sends from a copy of req, carry its mark (see
+	// recordOwnRequestProtection).
+	markDoRequest(req)
 	if cc.oscoreOuterBlockwiseErr != nil {
 		return nil, cc.oscoreOuterBlockwiseErr
 	}
@@ -2170,6 +2185,9 @@ func (cc *Conn) handleTokenlessResponse(rw *responsewriter.ResponseWriter[*Conn]
 	if len(rm.Token()) != 0 {
 		return false
 	}
+	if cc.dropsResponseToEarlierRequest(rm) {
+		return true
+	}
 	// The rest of the response to a tokenless Do that returned is not
 	// delivered to a later tokenless Do.
 	h, ok := cc.tokenlessHandler.LoadForResponse(rm, true)
@@ -2190,7 +2208,23 @@ func (cc *Conn) handleTokenResponse(rw *responsewriter.ResponseWriter[*Conn], rm
 		return false
 	}
 	// A late notification on the token of a deregistration is not its
-	// response: it is handled as unmatched.
+	// response: it is handled as unmatched, so that its observation, or the
+	// unmatched handler, takes it, or a Confirmable one gets a Reset. It is
+	// checked before the drop below, because a late notification verified
+	// for the exchange of the registration answers none of the requests of
+	// the deregistration Do and would otherwise be dropped and acknowledged.
+	// Handling it as unmatched gives it to no Do (LoadResponseHandler skips
+	// it too).
+	if cc.deregistrations.IsLateNotification(rm) {
+		return false
+	}
+	if cc.dropsResponseToEarlierRequest(rm) {
+		// A deregistration Do may have started after the check above. It
+		// is recorded before the record that the drop found (see
+		// doInternal), so checking again sees it, and the late
+		// notification is still handled as unmatched.
+		return !cc.deregistrations.IsLateNotification(rm)
+	}
 	h, ok := deregistration.LoadResponseHandler(cc.deregistrations, cc.tokenHandlerContainer, rm, true)
 	if !ok {
 		return false
