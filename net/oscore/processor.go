@@ -211,8 +211,8 @@ func IsUnprotectedProxyErrorCode(code codes.Code) bool {
 // destination: expiry or eviction of session contexts can leave only an
 // unrelated peer's context. Return one of those contexts or an error;
 // returning nil without an error is treated as ErrNoSecurityContext. So is
-// returning a context that is no longer configured, or has expired, when the
-// selector returns it.
+// returning a context that is not configured, or has expired, at the check
+// just before the request is protected with it.
 //
 // The context is chosen separately for each message that is protected, so also
 // for each payload of a request body split into blocks. When the selector is
@@ -223,6 +223,10 @@ func IsUnprotectedProxyErrorCode(code codes.Code) bool {
 // ErrInvalidContext when the context of a later payload has a
 // QBlock2ObserveWindowSize that is too small. The error then does not mean
 // that nothing was sent.
+//
+// It is not called for the deregistration of an observation whose registration
+// was protected: the UDP and TCP clients protect it with the context of the
+// registration (see ProtectRequestWithContextWhenReady).
 type OutgoingContextSelector func(request message.Message, contexts []*Context) (*Context, error)
 
 // IncomingRequestHook runs for each incoming OSCORE-protected request whose
@@ -315,7 +319,9 @@ type ProcessorConfig struct {
 	// IncomingRequestHook is set. An outgoing request that it accepts is
 	// not protected: ProtectRequestWithContext returns it with a nil Context,
 	// unless it carries the EDHOC option, which is sent only together with
-	// the OSCORE option (RFC 9668, Section 3.2).
+	// the OSCORE option (RFC 9668, Section 3.2). It is not asked for the
+	// deregistration of an observation whose registration was protected,
+	// which the UDP and TCP clients always protect.
 	// It must not modify the message and must be safe for concurrent use.
 	PlaintextAllowlist func(request message.Message) bool
 	// SessionContextLimit bounds the number of contexts added with
@@ -489,9 +495,10 @@ func (p *Processor) ValidateQBlock2ObserveWindow(required uint64) error {
 // present but empty. Operations that selected the context before removal, and
 // exchanges, may complete; subsequent selection does not include it. Operations
 // holding a pre-removal context snapshot may also complete, except that a
-// request is refused with ErrNoSecurityContext when the context is no longer
-// configured once its OutgoingContextSelector returned it. The same Context
-// added again by then counts as configured. Key material is not
+// request whose context an OutgoingContextSelector returned is refused with
+// ErrNoSecurityContext when the context is not configured at the check just
+// before the request is protected. The same Context added again by then counts
+// as configured. Key material is not
 // modified or zeroed while existing Exchanges may still reference the Context.
 // Removing a context added with AddSessionContext also forgets its sender key,
 // as described there. Such a context is removed when it expires, so for it
@@ -652,14 +659,30 @@ func (p *Processor) protectRequestWithContext(request message.Message, pinned *C
 	if err != nil {
 		return message.Message{}, nil, Exchange{}, err
 	}
+	if selector != nil {
+		// The context may have been removed or expired while the selector ran.
+		// One that was added again since is configured and may be used.
+		return p.protectRequestWithLiveContext(request, context, checkContext)
+	}
+	return protectRequestWith(request, context, checkContext, nil)
+}
+
+// protectRequestWithLiveContext protects request with context, or fails with
+// ErrNoSecurityContext when context is not live. Unless checkContext is nil, it
+// is called first, see EDHOCMessage3Wait.CheckContext.
+func (p *Processor) protectRequestWithLiveContext(request message.Message, context *Context, checkContext func(*Context) error) (message.Message, *Context, Exchange, error) {
+	return protectRequestWith(request, context, checkContext, p.isLive)
+}
+
+// protectRequestWith protects request with context once checkContext, unless
+// it is nil, returns no error for it and isLive, unless it is nil, reports it.
+func protectRequestWith(request message.Message, context *Context, checkContext func(*Context) error, isLive func(*Context) bool) (message.Message, *Context, Exchange, error) {
 	if checkContext != nil {
-		if err = checkContext(context); err != nil {
+		if err := checkContext(context); err != nil {
 			return message.Message{}, nil, Exchange{}, err
 		}
 	}
-	// The context may have been removed or expired while the selector ran. One
-	// that was added again since is configured and may be used.
-	if selector != nil && !p.isLive(context) {
+	if isLive != nil && !isLive(context) {
 		return message.Message{}, nil, Exchange{}, ErrNoSecurityContext
 	}
 	protected, exchange, err := context.ProtectRequest(request)

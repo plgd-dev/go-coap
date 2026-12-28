@@ -173,7 +173,9 @@ func observeSplitFETCH(ctx context.Context, t *testing.T, cc *client.Conn, path 
 // The context is selected for each payload of a split FETCH registration, so
 // a selector that picks a context with a too small window for a later payload
 // fails the registration after the earlier ones were sent, as
-// OutgoingContextSelector documents.
+// OutgoingContextSelector documents. The deregistration that follows uses the
+// context of the payload that was sent, without asking the selector or the
+// PlaintextAllowlist.
 func TestQBlockObserveSplitFETCHRefusedAfterPartialSend(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -202,6 +204,12 @@ func TestQBlockObserveSplitFETCHRefusedAfterPartialSend(t *testing.T) {
 			}
 			return small, nil
 		},
+		// It accepts only the deregistration, which has the body of the
+		// registration.
+		PlaintextAllowlist: func(request message.Message) bool {
+			observe, observeErr := request.Options.Observe()
+			return observeErr == nil && observe == 1
+		},
 	})
 	require.NoError(t, err)
 	cc, err := udp.Dial(addr,
@@ -213,9 +221,10 @@ func TestQBlockObserveSplitFETCHRefusedAfterPartialSend(t *testing.T) {
 	defer func() { require.NoError(t, cc.Close()) }()
 
 	require.ErrorIs(t, observeSplitFETCH(ctx, t, cc, "/protected"), oscore.ErrInvalidContext)
-	require.Eventually(t, func() bool { return protected.Load() == 1 }, 5*time.Second, 10*time.Millisecond,
-		"the first payload is sent")
-	requireNoMoreRequests(t, requests, 1)
+	require.Eventually(t, func() bool { return protected.Load() == 4 }, 5*time.Second, 10*time.Millisecond,
+		"the first payload and the three of the deregistration are sent")
+	requireNoMoreRequests(t, requests, 4)
+	require.Equal(t, int32(2), selected.Load(), "only the registration asks the selector")
 }
 
 // A protected Q-Block2 Observe registration needs a large enough replay

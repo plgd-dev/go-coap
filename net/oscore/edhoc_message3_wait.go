@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/plgd-dev/go-coap/v3/internal/oscoreregistration"
 	"github.com/plgd-dev/go-coap/v3/message"
 )
 
@@ -60,13 +61,22 @@ type EDHOCMessage3Wait struct {
 // again; without one, the request is protected only with the context
 // selected before the wait, and fails with ErrNoSecurityContext if that
 // context is no longer live.
+//
+// The deregistration of an observation, as the UDP and TCP clients send it, is
+// protected only with the context that protected the registration, and fails
+// with ErrNoSecurityContext if that context is no longer live. Neither the
+// OutgoingContextSelector nor the PlaintextAllowlist is asked for it.
 func (p *Processor) ProtectRequestWithContextWhenReady(ctx context.Context, request message.Message, wait EDHOCMessage3Wait) (message.Message, *Context, Exchange, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	var pinned *Context
+	protect := p.protectRequestWithContext
+	pinned, deregistration := oscoreregistration.SecurityContext(ctx).(*Context)
+	if deregistration {
+		protect = p.protectRequestWithLiveContext
+	}
 	for {
-		protected, selected, exchange, err := p.protectRequestWithContext(request, pinned, wait.CheckContext)
+		protected, selected, exchange, err := protect(request, pinned, wait.CheckContext)
 		var inFlight *EDHOCMessage3InFlightError
 		if !errors.As(err, &inFlight) {
 			return protected, selected, exchange, err

@@ -18,6 +18,7 @@ import (
 	"github.com/dsnet/golib/memfile"
 	"github.com/plgd-dev/go-coap/v3/internal/deregistration"
 	"github.com/plgd-dev/go-coap/v3/internal/observationinstance"
+	"github.com/plgd-dev/go-coap/v3/internal/oscoreregistration"
 	"github.com/plgd-dev/go-coap/v3/internal/requestnotsent"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
@@ -7082,6 +7083,9 @@ func (b *BlockWise[C]) sendReceivedBlockContinue(w *responsewriter.ResponseWrite
 	sendMessage.SetToken(block.token)
 	if block.blockType == message.Block2 {
 		num = payloadSize / szx.Size()
+		// The rest of the response to a deregistration is requested with the
+		// protection of the deregistration.
+		sendMessage.SetContext(oscoreregistration.Copy(sendMessage.Context(), sentRequest.Context()))
 		sendMessage.ResetOptionsTo(sentRequest.Options())
 		sendMessage.SetCode(sentRequest.Code())
 		sendMessage.Remove(message.Observe)

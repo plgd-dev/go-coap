@@ -216,7 +216,8 @@ func TestInitiateCombinedWithMessage4(t *testing.T) {
 // with a combined context is the cancellation of an observation registered
 // with an earlier context, an unprotected error to it ends the new context,
 // over UDP and TCP, so no request is left with a context whose message_3 is
-// spent.
+// spent. Only a cancellation that the application sends itself uses the new
+// context: Cancel uses that of the registration, and fails without it.
 func TestInitiateCombinedObserveCancelRejected(t *testing.T) {
 	for _, tr := range transports {
 		t.Run(tr.name, func(t *testing.T) {
@@ -248,6 +249,9 @@ func TestInitiateCombinedObserveCancelRejected(t *testing.T) {
 			require.NoError(t, err)
 			observer, ok := cc.(interface {
 				Observe(ctx context.Context, path string, observeFunc func(*pool.Message), opts ...message.Option) (client.Observation, error)
+				AcquireMessage(ctx context.Context) *pool.Message
+				ReleaseMessage(m *pool.Message)
+				Do(req *pool.Message) (*pool.Message, error)
 			})
 			require.True(t, ok)
 			notified := make(chan struct{}, 4)
@@ -265,7 +269,7 @@ func TestInitiateCombinedObserveCancelRejected(t *testing.T) {
 			}
 
 			// The client re-keys with a combined handshake; the cancellation
-			// is the first request of the new context.
+			// it sends itself is the first request of the new context.
 			require.NoError(t, clientProcessor.RemoveContextInstance(first))
 			combined, err := edhoccoap.Initiate(ctx, cc, edhoccoap.InitiatorConfig{
 				Debug:     edhoccoap.DebugLog(t, "initiator"),
@@ -277,9 +281,19 @@ func TestInitiateCombinedObserveCancelRejected(t *testing.T) {
 			require.True(t, clientProcessor.HasRecipientID(combined.RecipientID()))
 			cancelCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 			defer cancel()
-			_ = obs.Cancel(cancelCtx)
+			registration, ok := obs.(interface{ Request() message.Message })
+			require.True(t, ok)
+			cancellation := observer.AcquireMessage(cancelCtx)
+			defer observer.ReleaseMessage(cancellation)
+			cancellation.SetType(message.Confirmable)
+			cancellation.SetCode(codes.GET)
+			cancellation.SetToken(registration.Request().Token)
+			require.NoError(t, cancellation.SetPath("/obs"))
+			cancellation.SetObserve(1)
+			_, _ = observer.Do(cancellation)
 			require.Eventually(t, func() bool { return !clientProcessor.HasRecipientID(combined.RecipientID()) },
 				2*time.Second, 10*time.Millisecond, "the context whose message_3 the rejected cancellation carried is removed")
+			require.ErrorIs(t, obs.Cancel(ctx), oscore.ErrNoSecurityContext)
 		})
 	}
 }

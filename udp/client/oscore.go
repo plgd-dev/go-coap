@@ -12,6 +12,7 @@ import (
 
 	"github.com/plgd-dev/go-coap/v3/internal/observationidentity"
 	"github.com/plgd-dev/go-coap/v3/internal/oscoreorigin"
+	"github.com/plgd-dev/go-coap/v3/internal/oscoreregistration"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
@@ -852,8 +853,11 @@ func (cc *Conn) trackOSCOREExchange(
 	// request's own state is gone (see supersedeOSCOREExchanges).
 	delete(cc.oscorePlaintextSupersedes, key)
 	cc.releaseDroppedEDHOCMessage3CarriersLocked(key, pruned...)
+	// The deregistration of owner must use the context of its registration.
+	registrationSettled := oscoreregistration.Protected(owner, context)
 	cc.oscoreMu.Unlock()
 	return func(sent bool) {
+		registrationSettled(sent)
 		cc.finishOSCOREExchange(key, record, sent)
 	}, nil
 }

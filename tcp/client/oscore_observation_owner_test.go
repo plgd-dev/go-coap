@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -23,9 +24,14 @@ import (
 type tcpFrameConn struct {
 	*tcpClientWriteRecorder
 	frames chan []byte
+	// failWrite, when set, is the error of each write.
+	failWrite atomic.Pointer[error]
 }
 
 func (c *tcpFrameConn) Write(p []byte) (int, error) {
+	if err := c.failWrite.Load(); err != nil {
+		return 0, *err
+	}
 	c.frames <- append([]byte(nil), p...)
 	return len(p), nil
 }
@@ -41,6 +47,8 @@ type tcpOSCOREObservePeer struct {
 	// registration is the exchange of the last registration, as the peer
 	// knows it.
 	registration oscore.Exchange
+	// transport is the one of cc.
+	transport *tcpFrameConn
 }
 
 func newTCPOSCOREObservePeer(t *testing.T, configure ...func(*Config)) *tcpOSCOREObservePeer {
@@ -76,10 +84,11 @@ func newTCPOSCOREObservePeer(t *testing.T, configure ...func(*Config)) *tcpOSCOR
 	for _, c := range configure {
 		c(&cfg)
 	}
-	p.cc = NewConnWithOpts(coapNet.NewConn(&tcpFrameConn{
+	p.transport = &tcpFrameConn{
 		tcpClientWriteRecorder: &tcpClientWriteRecorder{},
 		frames:                 p.frames,
-	}), &cfg)
+	}
+	p.cc = NewConnWithOpts(coapNet.NewConn(p.transport), &cfg)
 	t.Cleanup(func() { _ = p.cc.Close() })
 	return p
 }
