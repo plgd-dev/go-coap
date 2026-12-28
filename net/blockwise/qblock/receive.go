@@ -16,6 +16,7 @@ import (
 	"github.com/plgd-dev/go-coap/v3/internal/writecontext"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
+	"github.com/plgd-dev/go-coap/v3/message/noresponse"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
 	"github.com/plgd-dev/go-coap/v3/net/blockwise/internal/blocks"
 	"github.com/plgd-dev/go-coap/v3/net/oscore"
@@ -1661,6 +1662,12 @@ func respondQBlock1[C responsewriter.Client](
 		body = bytes.NewReader(report)
 	}
 	if err := w.SetResponse(code, format, body); err != nil {
+		if errors.Is(err, noresponse.ErrMessageNotInterested) {
+			// The client is not interested in the class of code (RFC 7967,
+			// Section 2.1), so the payload is answered with nothing instead
+			// of failing its body.
+			return nil
+		}
 		return fmt.Errorf("set Q-Block1 response: %w", err)
 	}
 	w.Message().SetOptionUint32(message.QBlock1, block)
