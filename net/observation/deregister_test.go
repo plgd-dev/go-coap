@@ -185,6 +185,18 @@ func TestNewObservationDeregistersAfterWriteMayHaveBeenSent(t *testing.T) {
 	requireDeregistered(t, sent)
 }
 
+// A registration whose first datagram was sent is deregistered, also when only
+// a retransmission of it was not sent.
+func TestNewObservationDeregistersAfterUnsentRetransmission(t *testing.T) {
+	refused := &requestnotsent.Error{Err: errors.New("refused")}
+	cc := &deregisterClient{ctx: context.Background(), writeErr: &requestnotsent.AfterSendError{Err: refused}}
+	handler, sent := newDeregisterHandler(cc)
+
+	_, err := handler.NewObservation(newObserveRequest(context.Background(), t), func(*pool.Message) {})
+	require.ErrorIs(t, err, refused)
+	requireDeregistered(t, sent)
+}
+
 func TestNewObservationDoesNotDeregisterUnsentRequest(t *testing.T) {
 	cc := &deregisterClient{ctx: context.Background(), writeErr: &requestnotsent.Error{Err: errors.New("cannot marshal")}}
 	handler, sent := newDeregisterHandler(cc)

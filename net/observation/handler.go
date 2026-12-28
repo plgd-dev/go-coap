@@ -449,8 +449,7 @@ func (h *Handler[C]) sendRegistration(req *pool.Message, o *Observation[C], resp
 		// registration is reported as its response decided.
 		return <-respObservationChan, nil
 	}
-	var notSent *requestnotsent.Error
-	if !errors.As(err, &notSent) {
+	if !requestnotsent.NothingSent(err) {
 		o.deregister()
 	}
 	return respObservationMessage{}, err

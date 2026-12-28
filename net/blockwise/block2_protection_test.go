@@ -1724,7 +1724,7 @@ func TestBlock2StartSendingMessageRejectsUnregenerableIdentityCollision(t *testi
 			writer := responsewriter.New(response, cc)
 			defer cc.ReleaseMessage(writer.Message())
 
-			err := bw.startSendingMessage(writer, SZX1024, 64*1024, block, exchangeKey,
+			_, err := bw.startSendingMessage(writer, SZX1024, 64*1024, block, exchangeKey,
 				sendingMatch{
 					code: test.code, endpoint: remote.String(), identity: identityB,
 				})

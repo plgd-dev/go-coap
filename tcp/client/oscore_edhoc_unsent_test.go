@@ -74,6 +74,37 @@ func TestTCPEDHOCCombinedRequestNotSentKeepsMessage3(t *testing.T) {
 	require.True(t, written.Options.HasOption(message.EDHOC), "the next request must carry message_3")
 }
 
+// TestTCPEDHOCCombinedRequestTokenInUseKeepsMessage3: a combined request that
+// is refused because a plaintext request with its token is being written gives
+// its EDHOC message_3 back, and the next request on the context carries it.
+func TestTCPEDHOCCombinedRequestTokenInUseKeepsMessage3(t *testing.T) {
+	transport := &tcpClientWriteRecorder{}
+	cc, processor := newTCPEDHOCMessage3Conn(t, transport)
+	token := message.Token{1}
+	key := oscore.ExchangeTrackerKey(token)
+	cc.oscorePlaintextWrites = map[string]int{key: 1}
+
+	err := writeTCPEDHOCRequest(context.Background(), t, cc, token)
+	var notSent *netClient.RequestNotSentError
+	require.ErrorAs(t, err, &notSent)
+	require.ErrorIs(t, err, oscore.ErrTokenInUse)
+	require.Empty(t, transport.writes)
+	require.True(t, processor.HasPendingEDHOCMessage3(), "a refused request must give message_3 back")
+	_, tracked := cc.edhocMessage3Carriers.Load(key)
+	require.False(t, tracked, "a refused request must not stay recorded as the carrier")
+
+	delete(cc.oscorePlaintextWrites, key)
+	require.NoError(t, writeTCPEDHOCRequest(context.Background(), t, cc, token))
+	// Until the carrier is answered or abandoned, it may give message_3 back.
+	cc.abandonEDHOCMessage3(token)
+	require.False(t, processor.HasPendingEDHOCMessage3())
+	require.Len(t, transport.writes, 1)
+	written := message.Message{Options: make(message.Options, 0, 16)}
+	_, err = coder.DefaultCoder.Decode(transport.writes[0], &written)
+	require.NoError(t, err)
+	require.True(t, written.Options.HasOption(message.EDHOC), "the next request must carry message_3")
+}
+
 // TestTCPEDHOCCombinedRequestWriteFailedDropsMessage3: a write that may have
 // delivered the frame does not give message_3 back, since the Responder may
 // already hold the session.

@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/plgd-dev/go-coap/v3/internal/requestnotsent"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
@@ -367,4 +368,69 @@ func TestQBlock1FinalBadOptionWithoutQBlock2IsUnsupported(t *testing.T) {
 	got, err := sender.final(response)
 	require.Nil(t, got)
 	require.ErrorIs(t, err, ErrQBlockUnsupported)
+}
+
+// refusingExchange refuses the message with the index refused before it is
+// sent, and gets no response.
+type refusingExchange struct {
+	q1RecoveryTestExchange
+	refused int
+	err     error
+}
+
+func (e *refusingExchange) Send(msg *pool.Message) error {
+	if len(e.nums) == e.refused {
+		return e.err
+	}
+	return e.q1RecoveryTestExchange.Send(msg)
+}
+
+func (*refusingExchange) Receive(context.Context) (*pool.Message, error) {
+	return nil, context.DeadlineExceeded
+}
+
+type refusingTransport struct {
+	*qTestTransport
+	exchange Exchange
+}
+
+func (c *refusingTransport) OpenQBlockExchange(context.Context, message.Token) (Exchange, error) {
+	return c.exchange, nil
+}
+
+// A Q-Block1 request of which a payload was refused before it was sent tells
+// that nothing was sent only when no earlier payload was: the server may
+// otherwise have the whole body, e.g. of an Observe registration.
+func TestQBlock1PayloadNotSentAfterEarlierOne(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		refused     int
+		nothingSent bool
+	}{
+		{name: "first payload", refused: 0, nothingSent: true},
+		{name: "second payload", refused: 1},
+		{name: "last payload sent again", refused: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			refused := &requestnotsent.Error{Err: errors.New("refused")}
+			exchange := &refusingExchange{refused: tc.refused, err: refused}
+			cc := &refusingTransport{
+				qTestTransport: &qTestTransport{testClient: newTestClient(), jobs: make(map[string]qBlockTestJob)},
+				exchange:       exchange,
+			}
+			b := New(cc, nil)
+			defer b.CloseQBlockTransfers()
+			request := pool.NewMessage(context.Background())
+			request.SetCode(codes.FETCH)
+			request.SetType(message.Confirmable)
+			request.SetToken([]byte("upload"))
+			request.SetObserve(0)
+			request.SetBody(bytes.NewReader(make([]byte, 2*SZX16.Size())))
+
+			_, err := b.DoQBlock1(request, SZX16, 1024, nil)
+			require.ErrorIs(t, err, refused)
+			require.Len(t, exchange.nums, tc.refused)
+			require.Equal(t, tc.nothingSent, requestnotsent.NothingSent(err))
+		})
+	}
 }

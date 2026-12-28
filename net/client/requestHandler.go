@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"sync"
 
+	"github.com/plgd-dev/go-coap/v3/internal/requestnotsent"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
 	"github.com/plgd-dev/go-coap/v3/net/responsewriter"
@@ -14,8 +15,7 @@ import (
 
 // RegisterRequestHandler is RegisterResponseHandler with tokenHandlers keyed
 // by Token.Hash: it returns the response channel and the cleanup function
-// described there, and errors marked RequestNotSentError leave tokenless
-// requests usable as well.
+// described there.
 //
 // Deprecated: distinct tokens can share a Token.Hash, so a response could
 // reach the handler of another token. Use RegisterResponseHandler, which keys
@@ -34,8 +34,11 @@ func RegisterRequestHandler[C responsewriter.Client](
 // bytes (string(token)), so a response reaches the handler only when its
 // token equals the request token (RFC 7252 section 5.3.2). Cleanup takes the
 // request error and returns it with recovery instructions if tokenless
-// requests become blocked. Errors marked RequestNotSentError leave tokenless
-// requests usable.
+// requests become blocked. An error marked RequestNotSentError leaves
+// tokenless requests usable. The connections of this module mark that of a
+// retransmission, whose first datagram was sent, so that cleanup tells it
+// apart. Another caller must not pass a RequestNotSentError for a request of
+// which an earlier attempt was sent, but e.g. the error it wraps.
 func RegisterResponseHandler[C responsewriter.Client](
 	token message.Token,
 	tokenHandlers *coapSync.Map[string, func(*responsewriter.ResponseWriter[C], *pool.Message)],
@@ -60,6 +63,35 @@ func RegisterAcceptingResponseHandler[C responsewriter.Client](
 	return registerRequestHandler(token, string(token), tokenHandlers, tokenlessHandler, accept)
 }
 
+// newResponseHandler returns a handler that passes a response to responses.
+// restore registers the handler again after the lookup of a response that
+// accept refused consumed it. A response with the token that another receive
+// loop looks up in the short time between the two still finds no handler.
+func newResponseHandler[C responsewriter.Client](
+	responses chan<- *pool.Message,
+	accept func(*pool.Message) bool,
+	restore func(),
+) func(*responsewriter.ResponseWriter[C], *pool.Message) {
+	release := func(w *responsewriter.ResponseWriter[C], response *pool.Message) {
+		if w != nil {
+			w.Conn().ReleaseMessage(response)
+		}
+	}
+	return func(w *responsewriter.ResponseWriter[C], response *pool.Message) {
+		response.Hijack()
+		if accept != nil && !accept(response) {
+			release(w, response)
+			restore()
+			return
+		}
+		select {
+		case responses <- response:
+		default:
+			release(w, response)
+		}
+	}
+}
+
 func registerRequestHandler[C responsewriter.Client, K comparable](
 	token message.Token,
 	key K,
@@ -68,28 +100,8 @@ func registerRequestHandler[C responsewriter.Client, K comparable](
 	accept func(*pool.Message) bool,
 ) (<-chan *pool.Message, func(error) error, error) {
 	responses := make(chan *pool.Message, 1)
-	// newHandler returns the handler; restore registers it again after the
-	// lookup of a response it did not accept consumed it. A response with
-	// the token that another receive loop looks up in the short time between
-	// the two still finds no handler.
 	newHandler := func(restore func()) func(*responsewriter.ResponseWriter[C], *pool.Message) {
-		return func(w *responsewriter.ResponseWriter[C], response *pool.Message) {
-			response.Hijack()
-			if accept != nil && !accept(response) {
-				if w != nil {
-					w.Conn().ReleaseMessage(response)
-				}
-				restore()
-				return
-			}
-			select {
-			case responses <- response:
-			default:
-				if w != nil {
-					w.Conn().ReleaseMessage(response)
-				}
-			}
-		}
+		return newResponseHandler[C](responses, accept, restore)
 	}
 	if len(token) == 0 {
 		remove, err := tokenlessHandler.register(newHandler)
@@ -97,8 +109,7 @@ func registerRequestHandler[C responsewriter.Client, K comparable](
 			return nil, nil, err
 		}
 		return responses, func(requestErr error) error {
-			var notSent *RequestNotSentError
-			block := requestErr != nil && !errors.As(requestErr, &notSent)
+			block := requestErr != nil && !requestnotsent.NothingSent(requestErr)
 			remove(!block)
 			if block {
 				return errors.Join(requestErr, ErrTokenlessRequestsBlocked)
