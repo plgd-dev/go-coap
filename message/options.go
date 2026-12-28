@@ -438,12 +438,44 @@ func uint32OptionValue(id OptionID, value uint32) uint32 {
 	return value
 }
 
+// encodeUint32Option encodes value for the uint option id into buf. A value
+// that needs more bytes than the option allows is rejected with
+// ErrInvalidValueLength: the receiver would drop or reject such an option
+// as unrecognized (RFC 7252 section 5.4.3). Unknown options and options of
+// another format are not checked, as in verifyStringOptLen.
+func encodeUint32Option(buf []byte, id OptionID, value uint32) (int, error) {
+	value = uint32OptionValue(id, value)
+	if def, ok := CoapOptionDefs[id]; ok && def.ValueFormat == ValueUint {
+		// The encoded length is checked before the buffer size, as
+		// SetBytes checks the value length first.
+		var encLen uint32
+		switch {
+		case value == 0:
+			encLen = 0
+		case value <= max1ByteNumber:
+			encLen = 1
+		case value <= max2ByteNumber:
+			encLen = 2
+		case value <= max3ByteNumber:
+			encLen = 3
+		default:
+			encLen = 4
+		}
+		if encLen > def.MaxLen {
+			return -1, ErrInvalidValueLength
+		}
+	}
+	return EncodeUint32(buf, value)
+}
+
 // AddUint32 appends uint32 option to options.
 //
 // Returns modified options, number of used buf bytes and error if occurs.
 // Only the 24 least significant bits of an Observe value are used.
+// A value too long for a known uint option is rejected with
+// ErrInvalidValueLength.
 func (options Options) AddUint32(buf []byte, id OptionID, value uint32) (Options, int, error) {
-	enc, err := EncodeUint32(buf, uint32OptionValue(id, value))
+	enc, err := encodeUint32Option(buf, id, value)
 	if err != nil {
 		return options, enc, err
 	}
@@ -455,8 +487,10 @@ func (options Options) AddUint32(buf []byte, id OptionID, value uint32) (Options
 //
 // Returns modified options, number of used buf bytes and error if occurs.
 // Only the 24 least significant bits of an Observe value are used.
+// A value too long for a known uint option is rejected with
+// ErrInvalidValueLength.
 func (options Options) SetUint32(buf []byte, id OptionID, value uint32) (Options, int, error) {
-	enc, err := EncodeUint32(buf, uint32OptionValue(id, value))
+	enc, err := encodeUint32Option(buf, id, value)
 	if err != nil {
 		return options, enc, err
 	}
