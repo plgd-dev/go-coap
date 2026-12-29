@@ -989,12 +989,31 @@ func TestOptionsUint32SettersRejectTooLongValues(t *testing.T) {
 		require.Empty(t, options)
 	}
 
-	// The largest values that fit are still accepted.
-	options, _, err := make(Options, 0, 2).SetUint32(make([]byte, 4), URIPort, 65535)
-	require.NoError(t, err)
-	got, err := options.GetUint32(URIPort)
-	require.NoError(t, err)
-	require.Equal(t, uint32(65535), got)
+	// The largest values that fit are still accepted, and so is any value of
+	// an option that is unknown or not a uint.
+	const unknownOption = OptionID(65000)
+	for _, tt := range []struct {
+		id    OptionID
+		value uint32
+	}{
+		{URIPort, 65535},
+		{NoResponse, 255},
+		{Block2, 0xffffff},
+		{Size2, ^uint32(0)},
+		{unknownOption, ^uint32(0)},
+		{ETag, ^uint32(0)},
+	} {
+		for name, set := range map[string]func(Options, []byte, OptionID, uint32) (Options, int, error){
+			"SetUint32": Options.SetUint32,
+			"AddUint32": Options.AddUint32,
+		} {
+			options, _, err := set(make(Options, 0, 2), make([]byte, 4), tt.id, tt.value)
+			require.NoError(t, err, "%v(%v, %d)", name, tt.id, tt.value)
+			got, err := options.GetUint32(tt.id)
+			require.NoError(t, err)
+			require.Equal(t, tt.value, got)
+		}
+	}
 }
 
 func FuzzUnmarshalData(f *testing.F) {

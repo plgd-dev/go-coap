@@ -447,21 +447,9 @@ func encodeUint32Option(buf []byte, id OptionID, value uint32) (int, error) {
 	value = uint32OptionValue(id, value)
 	if def, ok := CoapOptionDefs[id]; ok && def.ValueFormat == ValueUint {
 		// The encoded length is checked before the buffer size, as
-		// SetBytes checks the value length first.
-		var encLen uint32
-		switch {
-		case value == 0:
-			encLen = 0
-		case value <= max1ByteNumber:
-			encLen = 1
-		case value <= max2ByteNumber:
-			encLen = 2
-		case value <= max3ByteNumber:
-			encLen = 3
-		default:
-			encLen = 4
-		}
-		if encLen > def.MaxLen {
+		// SetBytes checks the value length first: without a buffer,
+		// EncodeUint32 only returns the length that value needs.
+		if encLen, _ := EncodeUint32(nil, value); encLen > int(def.MaxLen) {
 			return -1, ErrInvalidValueLength
 		}
 	}

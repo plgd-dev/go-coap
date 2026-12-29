@@ -1467,3 +1467,17 @@ func TestSetMessageKeepsSequence(t *testing.T) {
 	msg.Reset()
 	require.Zero(t, msg.Sequence())
 }
+
+func TestOptionUint32SettersPanicOnTooLongValue(t *testing.T) {
+	for name, set := range map[string]func(*pool.Message, message.OptionID, uint32){
+		"SetOptionUint32": (*pool.Message).SetOptionUint32,
+		"AddOptionUint32": (*pool.Message).AddOptionUint32,
+	} {
+		t.Run(name, func(t *testing.T) {
+			msg := pool.NewMessage(context.Background())
+			require.Panics(t, func() { set(msg, message.HopLimit, 256) })
+			require.False(t, msg.HasOption(message.HopLimit))
+			require.NotPanics(t, func() { set(msg, message.HopLimit, 255) })
+		})
+	}
+}
