@@ -942,3 +942,61 @@ func newDTLSOSCOREProcessor(t *testing.T, senderID, recipientID string, allowPla
 	require.NoError(t, err)
 	return processor
 }
+
+// TestOSCOREDTLSStrictPolicyRejectsPlaintextOfReservedAndUnassignedCodes
+// checks over DTLS that a plaintext message with an unassigned method code or
+// a reserved class never reaches the handler of a strict endpoint: a request
+// fails the plaintext policy, and a message of a reserved class is a message
+// format error, reset when it is confirmable.
+func TestOSCOREDTLSStrictPolicyRejectsPlaintextOfReservedAndUnassignedCodes(t *testing.T) {
+	listener, listenerErr := coapNet.NewDTLSListener("udp", "127.0.0.1:0", testOSCOREDTLSServerOptions())
+	require.NoError(t, listenerErr)
+	var handled atomic.Int32
+	server := dtls.NewServer(
+		options.WithOSCORE(newDTLSOSCOREProcessor(t, "server", "client")),
+		options.WithHandlerFunc(func(*responsewriter.ResponseWriter[*client.Conn], *pool.Message) {
+			handled.Add(1)
+		}),
+	)
+	serverDone := make(chan error, 1)
+	go func() { serverDone <- server.Serve(listener) }()
+	defer func() {
+		server.Stop()
+		select {
+		case err := <-serverDone:
+			require.NoError(t, err)
+		case <-time.After(5 * time.Second):
+			require.Fail(t, "DTLS server did not stop")
+		}
+	}()
+	plaintextClient, err := dtls.Dial(listener.Addr().String(), testOSCOREDTLSClientOptions())
+	require.NoError(t, err)
+	defer func() { require.NoError(t, plaintextClient.Close()) }()
+	waitForDTLSHandshake(t, plaintextClient)
+
+	write := func(code codes.Code, typ message.Type, token byte) error {
+		ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		defer cancel()
+		request := plaintextClient.AcquireMessage(ctx)
+		defer plaintextClient.ReleaseMessage(request)
+		request.SetCode(code)
+		request.SetType(typ)
+		request.SetToken(message.Token{token})
+		if errP := request.SetPath("/secret"); errP != nil {
+			return errP
+		}
+		return plaintextClient.WriteMessage(request)
+	}
+	for i, code := range []codes.Code{8, 31, 32, 63, 192, 224, 234} {
+		require.NoError(t, write(code, message.NonConfirmable, byte(2*i)), "code %v", code)
+		errW := write(code, message.Confirmable, byte(2*i+1))
+		if code < 32 {
+			// A rejected request is not acknowledged.
+			require.ErrorIs(t, errW, context.DeadlineExceeded, "code %v", code)
+		} else {
+			require.ErrorIs(t, errW, client.ErrMessageReset, "code %v", code)
+		}
+	}
+	require.Never(t, func() bool { return handled.Load() != 0 }, 200*time.Millisecond, 10*time.Millisecond,
+		"a plaintext message reached the handler of a strict endpoint")
+}

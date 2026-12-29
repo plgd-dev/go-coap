@@ -266,6 +266,8 @@ type continuationRelay struct {
 	// heldIDs are the message IDs of the held continuations: a
 	// retransmission repeats one.
 	heldIDs map[int32]struct{}
+	// inspect, when set, gets every datagram before it is forwarded.
+	inspect func(fromClient bool, datagram []byte)
 }
 
 func newContinuationRelay(t *testing.T, server string) *continuationRelay {
@@ -299,6 +301,9 @@ func newContinuationRelay(t *testing.T, server string) *continuationRelay {
 			}
 			r.mutex.Lock()
 			client := r.client
+			if r.inspect != nil {
+				r.inspect(false, buf[:n])
+			}
 			r.mutex.Unlock()
 			if client != nil {
 				_, _ = conn.WriteTo(buf[:n], client)
@@ -321,12 +326,23 @@ func (r *continuationRelay) fromClient(from net.Addr, datagram []byte) {
 	r.mutex.Lock()
 	defer r.mutex.Unlock()
 	r.client = from
+	if r.inspect != nil {
+		r.inspect(true, datagram)
+	}
 	if id, ok := block2ContinuationID(datagram); r.holding && ok {
 		r.held = append(r.held, datagram)
 		r.heldIDs[id] = struct{}{}
 		return
 	}
 	_, _ = r.upstream.Write(datagram)
+}
+
+// setInspect sets the function that gets every datagram. Its calls do not
+// overlap.
+func (r *continuationRelay) setInspect(inspect func(fromClient bool, datagram []byte)) {
+	r.mutex.Lock()
+	defer r.mutex.Unlock()
+	r.inspect = inspect
 }
 
 func (r *continuationRelay) hold() {

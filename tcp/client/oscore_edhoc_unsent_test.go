@@ -266,7 +266,7 @@ func TestTCPEDHOCCombinedWriteMessageCarrierReleasedWithoutResponse(t *testing.T
 				*now = now.Add(time.Hour)
 				response := pool.NewMessage(context.Background())
 				response.SetMessage(message.Message{Code: codes.Content, Token: token})
-				require.NoError(t, cc.unprotectResponse(response))
+				require.ErrorIs(t, cc.unprotectResponse(response), oscore.ErrOSCORERequired)
 			},
 		},
 		{
@@ -316,8 +316,10 @@ func TestTCPEDHOCCombinedWriteMessageCarrierReleasedWithoutResponse(t *testing.T
 			},
 		},
 		{
-			name:    "observation release",
-			observe: true,
+			// The exchange stays for an Observe cancellation that may follow.
+			name:     "observation release",
+			observe:  true,
+			replaced: true,
 			end: func(_ *testing.T, cc *Conn, _ *pool.Message, _ *time.Time, _ *bool) {
 				cc.CancelObservationInstance(token, nil)
 			},
@@ -380,11 +382,19 @@ func TestTCPEDHOCCombinedWriteMessageCarrierKeptByObserveCancellation(t *testing
 	require.NoError(t, err)
 	require.True(t, hasTCPOSCOREExchange(cc, token))
 	require.Equal(t, 1, tcpEDHOCMessage3Carriers(cc), "the cancelled registration is still reachable")
+
+	// The final response of the registration ends that, not the cancellation.
+	key := oscore.ExchangeTrackerKey(token)
+	current, ok := cc.oscoreExchangeForResponse(key)
+	require.True(t, ok)
+	require.NoError(t, cc.updateTCPOSCOREExchangeResponse(key, current, false, false))
+	require.True(t, hasTCPOSCOREExchange(cc, token))
+	require.Zero(t, tcpEDHOCMessage3Carriers(cc))
 }
 
 // TestTCPEDHOCCombinedRegistrationReleasedWhileWrittenHoldsRequestsBack: the
 // observation of a combined registration can end while the registration is
-// written, which removes its exchange. Requests it holds back must not go
+// written; its exchange stays only for late responses. Requests it holds back must not go
 // before it is written, as they could reach the server before message_3; its
 // wait and carrier record end once the write does.
 func TestTCPEDHOCCombinedRegistrationReleasedWhileWrittenHoldsRequestsBack(t *testing.T) {
@@ -403,7 +413,7 @@ func TestTCPEDHOCCombinedRegistrationReleasedWhileWrittenHoldsRequestsBack(t *te
 	require.NoError(t, err)
 	var inFlight *oscore.EDHOCMessage3InFlightError
 	require.ErrorAs(t, protectErr, &inFlight, "a request must not overtake the carrier being written")
-	require.False(t, hasTCPOSCOREExchange(cc, token))
+	require.True(t, hasTCPOSCOREExchange(cc, token))
 	require.Zero(t, tcpEDHOCMessage3Carriers(cc))
 	require.False(t, processor.HasPendingEDHOCMessage3())
 }

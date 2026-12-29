@@ -186,6 +186,7 @@ func TestOSCOREAnsweredDeregistrationExpiresOnReceive(t *testing.T) {
 	exchange, ok := p.exchange(t)
 	require.True(t, ok)
 	exchange.expires = time.Now().Add(-time.Second)
+	exchange.cancelExpires = exchange.expires
 	p.cc.oscoreExchanges[string(p.token)] = exchange
 	require.False(t, p.cc.hasOSCOREExchange(p.token))
 	require.ErrorIs(t, receive(0), oscore.ErrNoSecurityContext)

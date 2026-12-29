@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/plgd-dev/go-coap/v3/internal/acceptloop"
+	"github.com/plgd-dev/go-coap/v3/internal/connserver"
 	"github.com/plgd-dev/go-coap/v3/internal/handshake"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
@@ -113,6 +114,9 @@ type Config struct {
 	QBlockwiseConfig blockwise.QBlockwiseConfig
 }
 
-func (cfg *Config) acceptLimits() acceptloop.Limits {
-	return acceptloop.Limits{MaxPendingHandshakes: cfg.MaxPendingHandshakes, HandshakeTimeout: cfg.HandshakeTimeout, MaxConnections: cfg.MaxConnections}
+// serveConfig configures the checks of the expirations of the connections
+// and the accept loop of Serve, which adds what the server itself provides.
+func (cfg *Config) serveConfig() connserver.ServeConfig {
+	limits := acceptloop.Limits{MaxPendingHandshakes: cfg.MaxPendingHandshakes, HandshakeTimeout: cfg.HandshakeTimeout, MaxConnections: cfg.MaxConnections}
+	return connserver.ServeConfig{PeriodicRunner: cfg.PeriodicRunner, Errors: cfg.Errors, Limits: limits}
 }

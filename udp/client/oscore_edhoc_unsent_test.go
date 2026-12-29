@@ -461,14 +461,13 @@ func TestEDHOCCombinedWriteMessageCarrierReleasedWithDroppedRecords(t *testing.T
 	}
 }
 
-// TestEDHOCCombinedObserveCancellationReleasedWhileSentHoldsRequestsBack: a
-// final response without Observe that verifies for the registration removes
-// it, with the Observe cancellation that carries EDHOC message_3 and is still
-// being sent. That response does not show that the peer has the message_3 of
-// the cancellation, so requests it holds back must not go before the
-// cancellation is sent, and, if it is not sent, before message_3 is given
-// back.
-func TestEDHOCCombinedObserveCancellationReleasedWhileSentHoldsRequestsBack(t *testing.T) {
+// TestEDHOCCombinedObserveCancellationHoldsRequestsBackAfterFinalResponse: a
+// final response without Observe that verifies for the registration leaves
+// the Observe cancellation that carries EDHOC message_3 and is still being
+// sent. That response does not show that the peer has the message_3 of the
+// cancellation, so requests it holds back must not go before the cancellation
+// is answered, or, if it is not sent, before message_3 is given back.
+func TestEDHOCCombinedObserveCancellationHoldsRequestsBackAfterFinalResponse(t *testing.T) {
 	token := message.Token{2}
 	key := oscore.ExchangeTrackerKey(token)
 	for _, sent := range []bool{true, false} {
@@ -489,7 +488,7 @@ func TestEDHOCCombinedObserveCancellationReleasedWhileSentHoldsRequestsBack(t *t
 			// The final response of the registration, verified with its
 			// exchange, arrives while the cancellation is sent.
 			require.NoError(t, cc.updateOSCOREExchangeResponse(key, udpOSCOREExchange{}, false, false, nil))
-			require.False(t, hasOSCOREExchange(cc, token))
+			require.True(t, hasOSCOREExchange(cc, token), "the cancellation awaits its response")
 			_, heldContext, _, err := processor.ProtectRequestWithContext(message.Message{Code: codes.GET, Token: message.Token{3}})
 			var inFlight *oscore.EDHOCMessage3InFlightError
 			require.ErrorAs(t, err, &inFlight, "a request must not overtake the cancellation being sent")
@@ -497,6 +496,14 @@ func TestEDHOCCombinedObserveCancellationReleasedWhileSentHoldsRequestsBack(t *t
 			require.Equal(t, 1, edhocMessage3Carriers(cc))
 
 			finish(sent)
+			if sent {
+				require.Equal(t, 1, edhocMessage3Carriers(cc))
+				require.True(t, processor.HasPendingEDHOCMessage3(), "the cancellation is not answered yet")
+				current, ok := cc.oscoreExchangeForResponse(key)
+				require.True(t, ok)
+				require.NoError(t, cc.updateOSCOREExchangeResponse(key, current, true, false, nil))
+			}
+			require.False(t, hasOSCOREExchange(cc, token))
 			require.Zero(t, edhocMessage3Carriers(cc), "the carrier record must go once the cancellation finished")
 			next, _, _, err := processor.ProtectRequestWithContext(message.Message{Code: codes.GET, Token: message.Token{3}})
 			require.NoError(t, err)

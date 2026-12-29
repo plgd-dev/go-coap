@@ -314,9 +314,10 @@ func TestIsSilentlyIgnoredMessage(t *testing.T) {
 			case message.Reset:
 				want = c != codes.Empty
 			case message.NonConfirmable:
-				want = c == codes.Empty
+				want = c == codes.Empty || reservedClass
 			}
 			require.Equal(t, want, isSilentlyIgnoredMessage(msg), "type %v code %d", typ, code)
+			require.Equal(t, typ == message.Confirmable && reservedClass, isReservedClassConfirmable(msg), "type %v code %d", typ, code)
 			require.False(t, isMalformedEmptyConfirmable(msg), "type %v code %d", typ, code)
 		}
 	}

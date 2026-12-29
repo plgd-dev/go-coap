@@ -48,6 +48,10 @@ type Common[C responsewriter.Client] struct {
 	// A nonpositive value disables the classic Block1 limit; Q-Block1 retains
 	// its own default.
 	BlockwiseMaxReceiveBodySize int64
+	// BlockwiseMaxReceiveResponseBodySize limits the total size of a response
+	// or a notification received in Block2 blocks. A nonpositive value
+	// disables the limit. See options.WithBlockwiseMaxReceiveResponseBodySize.
+	BlockwiseMaxReceiveResponseBodySize int64
 	// BlockwiseRequireBlock2ETag makes a 2.05 response received in Block2
 	// blocks carry an ETag in every block but the last. Without it, blocks
 	// that consistently carry no ETag are accepted. See
@@ -68,6 +72,10 @@ type Common[C responsewriter.Client] struct {
 // body size, the same as the Q-Block default.
 const DefaultBlockwiseMaxReceiveBodySize int64 = qblock.DefaultMaxBodySize
 
+// DefaultBlockwiseMaxReceiveResponseBodySize is the default maximum size of a
+// response received in Block2 blocks, the same as the Q-Block default.
+const DefaultBlockwiseMaxReceiveResponseBodySize int64 = qblock.DefaultMaxBodySize
+
 func NewCommon[C responsewriter.Client]() Common[C] {
 	return Common[C]{
 		Ctx:            context.Background(),
@@ -81,6 +89,7 @@ func NewCommon[C responsewriter.Client]() Common[C] {
 		BlockwiseTransferTimeout: time.Second * 3,
 		BlockwiseReceivingMessagesCacheMaxEntries: blockwise.DefaultReceivingMessagesCacheMaxEntries,
 		BlockwiseMaxReceiveBodySize:               DefaultBlockwiseMaxReceiveBodySize,
+		BlockwiseMaxReceiveResponseBodySize:       DefaultBlockwiseMaxReceiveResponseBodySize,
 		BlockwiseSendingMessagesCacheMaxEntries:   blockwise.DefaultSendingMessagesCacheMaxEntries,
 		PeriodicRunner: func(f func(now time.Time) bool) {
 			go func() {

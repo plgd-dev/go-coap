@@ -88,7 +88,8 @@ func TestTCPOSCOREDeregistrationAfterAmbiguousWriteUsesContextOfRefresh(t *testi
 
 	selected = refreshed
 	errWrite := errors.New("write failed")
-	p.transport.failWrite.Store(&errWrite)
+	failWrite := func() error { return errWrite }
+	p.conn.failWrite.Store(&failWrite)
 	refresh := p.cc.AcquireMessage(context.Background())
 	defer p.cc.ReleaseMessage(refresh)
 	refresh.SetCode(codes.GET)

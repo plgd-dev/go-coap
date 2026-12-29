@@ -964,3 +964,10 @@ func TestWriteMessageRequestNotWrittenStartsNoTransfer(t *testing.T) {
 	require.NotNil(t, bw.sendingMessagesCache.Load(tokenExchangeKey(token)),
 		"a retransmission that was not sent keeps the transfer of the sent block")
 }
+
+// deleteSendingMessage removes the entry under exchangeKey, whatever it is.
+func (b *BlockWise[C]) deleteSendingMessage(exchangeKey blockwiseKey) {
+	if element, loaded := b.sendingMessagesCache.LoadAndDelete(exchangeKey); loaded {
+		b.forgetSendingMessage(exchangeKey, element.Data())
+	}
+}

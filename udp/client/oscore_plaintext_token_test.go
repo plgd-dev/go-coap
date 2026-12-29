@@ -625,7 +625,7 @@ func TestPlaintextRequestRejectedWhileMonitorDroppedError(t *testing.T) {
 	cc.oscoreMu.Lock()
 	exchange := cc.oscoreExchanges[string(token)]
 	cc.oscoreMu.Unlock()
-	require.True(t, exchange.answered)
+	require.True(t, exchange.errorAnswered)
 	select {
 	case err := <-done:
 		require.FailNow(t, "Do returned after the dropped 4.01", "%v", err)
@@ -721,14 +721,14 @@ func TestPlaintextRequestNotSentKeepsNewerState(t *testing.T) {
 	cc.oscoreMu.Lock()
 	newer := cc.oscoreExchanges[string(token)]
 	cc.oscoreMu.Unlock()
-	require.False(t, newer.answered)
+	require.False(t, newer.errorAnswered)
 
 	finishPlaintext(false)
 	cc.oscoreMu.Lock()
 	current := cc.oscoreExchanges[string(token)]
 	cc.oscoreMu.Unlock()
 	require.Equal(t, newer.exchange, current.exchange)
-	require.False(t, current.answered)
+	require.False(t, current.errorAnswered)
 }
 
 // Two plaintext requests with the same token drop the OSCORE state of the
@@ -819,4 +819,116 @@ func TestPlaintextRequestNotSentAfterCompletedProtectedRequest(t *testing.T) {
 	require.False(t, hasExchange, "the state the protected request replaced was restored")
 	require.False(t, cc.oscoreRequiredResponses.HasToken(string(token)))
 	require.Empty(t, cc.oscorePlaintextSupersedes)
+}
+
+// TestPlaintextRequestSupersedesAnsweredRegistration: a registration that got
+// its final response is kept only for the response to its Observe
+// cancellation, so the token is free once that has expired, unless a consumer
+// of that response still waits. The Do of the cancellation returning frees it
+// too.
+func TestPlaintextRequestSupersedesAnsweredRegistration(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		notified bool
+		waiting  bool
+	}{
+		{name: "registration"},
+		{name: "observation that got a notification", notified: true},
+		{name: "consumer of the cancellation response waits", notified: true, waiting: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cc := newPlaintextTokenConn(t)
+			token := message.Token{0x77}
+			key := oscore.ExchangeTrackerKey(token)
+			_, finish := protectEDHOCTestRequest(context.Background(), t, cc, token, 0)
+			finish(true)
+			if tt.notified {
+				current, ok := cc.oscoreExchangeForResponse(key)
+				require.True(t, ok)
+				require.NoError(t, cc.updateOSCOREExchangeResponse(key, current, false, true, nil))
+				require.True(t, cc.oscoreExchanges[key].expires.IsZero())
+			}
+			_, finish = protectEDHOCTestRequest(context.Background(), t, cc, token, 1)
+			finish(true)
+			current, ok := cc.oscoreExchangeForResponse(key)
+			require.True(t, ok)
+			require.NoError(t, cc.updateOSCOREExchangeResponse(key, current, false, false, nil))
+			require.ErrorIs(t, protectPlaintextRequest(t, cc, token), oscore.ErrTokenInUse)
+
+			cc.oscoreMu.Lock()
+			current = cc.oscoreExchanges[key]
+			require.True(t, current.answered)
+			require.Equal(t, tt.notified, current.expires.IsZero())
+			current.cancelExpires = time.Now().Add(-time.Second)
+			cc.oscoreExchanges[key] = current
+			require.True(t, cc.oscoreRequiredResponses.HasToken(key))
+			cc.oscoreMu.Unlock()
+			if tt.waiting {
+				cc.tokenHandlerContainer.Store(key, func(*responsewriter.ResponseWriter[*Conn], *pool.Message) {})
+				require.ErrorIs(t, protectPlaintextRequest(t, cc, token), oscore.ErrTokenInUse)
+				cc.tokenHandlerContainer.Delete(key)
+			}
+			require.NoError(t, protectPlaintextRequest(t, cc, token))
+		})
+	}
+}
+
+// TestPlaintextRequestAfterCancelOfAnsweredRegistration: the response to an
+// Observe cancellation keeps the token of an answered registration only while
+// the Do that sent the cancellation waits for it.
+func TestPlaintextRequestAfterCancelOfAnsweredRegistration(t *testing.T) {
+	cc := newPlaintextTokenConn(t)
+	token := message.Token{0x79}
+	key := oscore.ExchangeTrackerKey(token)
+	_, finish := protectEDHOCTestRequest(context.Background(), t, cc, token, 0)
+	finish(true)
+	cc.tokenHandlerContainer.Store(key, func(*responsewriter.ResponseWriter[*Conn], *pool.Message) {})
+	do := &doMarkContext{Context: context.Background(), mark: &udpDoMark{}}
+	_, finish = protectEDHOCTestRequest(do, t, cc, token, 1)
+	finish(true)
+	current, ok := cc.oscoreExchangeForResponse(key)
+	require.True(t, ok)
+	require.NoError(t, cc.updateOSCOREExchangeResponse(key, current, false, false, nil))
+	require.True(t, cc.oscoreExchanges[key].pendingCancellation(time.Now()))
+	// An unprotected error may have ended the requirement before the Do.
+	cc.oscoreRequiredResponses.RemoveToken(key)
+	require.ErrorIs(t, protectPlaintextRequest(t, cc, token), oscore.ErrTokenInUse)
+	cc.tokenHandlerContainer.Delete(key)
+	require.NoError(t, protectPlaintextRequest(t, cc, token))
+}
+
+// TestUnsentOSCORECancellationIsNotRestored: an Observe cancellation that was
+// not sent is dropped from the entry of the continuation that kept it, and from
+// the one that a later failed continuation restores.
+func TestUnsentOSCORECancellationIsNotRestored(t *testing.T) {
+	cc := newPlaintextTokenConn(t)
+	token := message.Token{0x78}
+	key := oscore.ExchangeTrackerKey(token)
+	exchanges := make([]oscore.Exchange, 3)
+	var securityContext *oscore.Context
+	for i := range exchanges {
+		var err error
+		_, securityContext, exchanges[i], err = cc.oscoreProcessor.ProtectRequestWithContext(message.Message{Code: codes.GET, Token: token})
+		require.NoError(t, err)
+	}
+	cancellation := exchanges[0]
+	expires := time.Now().Add(time.Hour)
+	record := func(exchange oscore.Exchange, previous *udpOSCOREExchangeRecord, state udpOSCOREExchangeState) *udpOSCOREExchangeRecord {
+		r := &udpOSCOREExchangeRecord{requestExchange: exchange, previous: previous, state: state}
+		r.exchange = udpOSCOREExchange{
+			context: securityContext, exchange: exchange, record: r, expires: expires,
+			cancelContext: securityContext, cancelExchange: cancellation, cancelExpires: expires,
+		}
+		return r
+	}
+	first := record(exchanges[1], nil, udpOSCOREExchangeSent)
+	second := record(exchanges[2], first, udpOSCOREExchangePending)
+	cc.oscoreExchanges[key] = second.exchange
+
+	cc.finishOSCOREExchange(key, &udpOSCOREExchangeRecord{requestExchange: cancellation}, false)
+	require.Equal(t, exchanges[2], cc.oscoreExchanges[key].exchange)
+	require.Equal(t, oscore.Exchange{}, cc.oscoreExchanges[key].cancelExchange)
+	cc.finishOSCOREExchange(key, second, false)
+	require.Equal(t, exchanges[1], cc.oscoreExchanges[key].exchange)
+	require.Equal(t, oscore.Exchange{}, cc.oscoreExchanges[key].cancelExchange, "the unsent cancellation came back")
 }

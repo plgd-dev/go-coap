@@ -414,6 +414,15 @@ func (h *Handler[C]) newObservation(req *pool.Message, sent, registration messag
 	if err != nil {
 		return nil, err
 	}
+	if resp.err != nil {
+		// The first response was refused, as one over the size limit of
+		// received responses, or as a response without Observe whose
+		// blocks did not reassemble: the server may have registered the
+		// observation, which the client does not keep.
+		o.deregister()
+		err = resp.err
+		return nil, err
+	}
 	if !registrationAccepted(resp.code) {
 		if resp.unprotected {
 			// Anyone on the path could have sent it: the server may have
@@ -452,6 +461,11 @@ func (h *Handler[C]) sendRegistration(req *pool.Message, o *Observation[C], resp
 	}
 	if !requestnotsent.NothingSent(err) {
 		o.deregister()
+	}
+	if refusal := o.keptRefusal(); refusal != nil {
+		// The rest of another response did not arrive in time: tell also
+		// that a notification was refused.
+		err = errors.Join(refusal, err)
 	}
 	return respObservationMessage{}, err
 }
@@ -518,6 +532,38 @@ func (h *Handler[C]) GetObservationByToken(token message.Token) (*Observation[C]
 	return o, true
 }
 
+// HoldsToken reports whether instance, an observation as From of package
+// observationinstance returns it, holds token in h: it is active, or it has
+// ended and keeps its token while Cancel deregisters it.
+func (h *Handler[C]) HoldsToken(token message.Token, instance any) bool {
+	o, ok := h.observations.Load(string(token))
+	return ok && any(o) == instance
+}
+
+// HandleNotificationOfOrNext is HandleNotificationOrNext for r, which the
+// transport has verified as a message of the observation instance: only
+// instance takes it. When another observation holds its token, e.g. a later
+// one that took the token once instance ended, or none does, r is forwarded
+// to the next handler. The observation is looked up only once, so the check
+// and the delivery cannot see different observations.
+func (h *Handler[C]) HandleNotificationOfOrNext(w *responsewriter.ResponseWriter[C], r *pool.Message, instance any) bool {
+	if _, bound := observationinstance.From(r.Context()); bound {
+		return h.HandleNotificationOrNext(w, r)
+	}
+	if h.dropResponseOfRequest(r) {
+		return true
+	}
+	o, ok := h.observations.Load(string(r.Token()))
+	if ok && any(o) == instance && o.handleNotification(r) {
+		return true
+	}
+	if h.debug != nil {
+		h.debugf("observation: notification of another observation code=%v mid=%d token=%x; forwarding to next handler", r.Code(), r.MessageID(), r.Token())
+	}
+	h.next(w, r)
+	return false
+}
+
 // ForgetObservation removes a local observation without sending a cancellation request.
 func (h *Handler[C]) ForgetObservation(token message.Token) bool {
 	o, ok := h.GetObservationByToken(token)
@@ -545,7 +591,13 @@ func (h *Handler[C]) GetObservationRequest(token message.Token) (*pool.Message, 
 	// continuation of a notification then delivers the representation it
 	// fetches to this observation only, not to a later one that reuses the
 	// token.
-	msg := h.cc.AcquireMessage(observationinstance.With(h.cc.Context(), obs))
+	ctx := observationinstance.With(h.cc.Context(), obs)
+	if obs.registrationState.Load() == registrationPending {
+		// The block-wise layer that refuses the first response ends the
+		// wait of the registration for it, see failRegistration.
+		ctx = observationinstance.WithRegistration(ctx, registrationWait[C]{o: obs})
+	}
+	msg := h.cc.AcquireMessage(ctx)
 	msg.ResetOptionsTo(req.Options)
 	msg.SetCode(req.Code)
 	msg.SetToken(req.Token)
@@ -593,6 +645,9 @@ func NewHandler[C Client](cc C, next HandlerFunc[C], do DoFunc) *Handler[C] {
 }
 
 type respObservationMessage struct {
+	// err, when set, ends the registration with it: the first response was
+	// refused before it could be delivered, see failRegistration.
+	err          error
 	code         codes.Code
 	notSupported bool
 	// unprotected marks an OSCORE error response without OSCORE protection:
@@ -603,7 +658,8 @@ type respObservationMessage struct {
 
 // The state of an Observe registration. It leaves registrationPending once,
 // to the state decided by whichever comes first: the first response to the
-// registration (handle), or the end of the wait for it (sendRegistration). The
+// registration (handle), its refusal by the block-wise layer
+// (failRegistration), or the end of the wait for it (sendRegistration). The
 // callback of the observation runs only in registrationSucceeded.
 const (
 	registrationPending int32 = iota
@@ -636,8 +692,21 @@ type Observation[C Client] struct {
 	respObservationChan chan respObservationMessage
 	active              atomic.Bool
 	registrationState   atomic.Int32
-	cancelFailed        atomic.Bool
-	observationHandler  *Handler[C]
+	// refusal tells whether the refusal of a notification ends the
+	// registration (see registrationWait). A refusal fails the registration
+	// under its mutex, so that no fetch begins between the two; the mutex is
+	// not held while the failure is reported.
+	refusal struct {
+		mutex sync.Mutex
+		// fetching counts the responses to the registration whose rest is
+		// fetched, or that are delivered after that.
+		fetching int
+		// err is the first refusal. It ends the registration once fetching is
+		// zero, or is reported when the wait ends before that.
+		err error
+	}
+	cancelFailed       atomic.Bool
+	observationHandler *Handler[C]
 
 	// callbacks orders observeFunc calls; see enqueue.
 	callbacks struct {
@@ -807,6 +876,107 @@ func (o *Observation[C]) settleRegistration(r *pool.Message, hasObserve, unprote
 		o.respObservationChan = nil
 	}
 	return o.registrationState.Load() != registrationFailed
+}
+
+// failRegistration ends, with err, the wait of the registration for its first
+// response, if it still waits: the block-wise layer refused that response, as
+// one over the size limit of received responses, or a response without
+// Observe whose blocks did not reassemble, after which no notification comes,
+// so it will not be delivered and the wait would otherwise last until the
+// context of the request or the connection ends. The registration then fails,
+// and a later notification is not delivered. It does nothing once a response
+// or the end of the wait decided the registration, and a response that comes
+// after it is matched but not delivered (see settleRegistration).
+func (o *Observation[C]) failRegistration(err error) {
+	if o.claimFailure(err) {
+		o.reportFailure(err)
+	}
+}
+
+// claimFailure decides that the registration fails with err, if there is an
+// error and nothing decided the registration before. The caller then calls
+// reportFailure.
+func (o *Observation[C]) claimFailure(err error) bool {
+	return err != nil && o.registrationState.CompareAndSwap(registrationPending, registrationFailed)
+}
+
+// reportFailure ends the wait of a registration with err, see claimFailure.
+func (o *Observation[C]) reportFailure(err error) {
+	o.respObservationChan <- respObservationMessage{err: err}
+	o.respObservationChan = nil
+}
+
+// registrationWait is the wait of the registration of o for its first
+// response, as the block-wise layer reaches it (see
+// observationinstance.Registration).
+type registrationWait[C Client] struct {
+	o *Observation[C]
+}
+
+// Fail ends the wait with err, joined with the refusal kept by Refuse, if any,
+// see failRegistration.
+func (r registrationWait[C]) Fail(err error) {
+	if refusal := r.o.keptRefusal(); refusal != nil && err != nil {
+		err = errors.Join(refusal, err)
+	}
+	r.o.failRegistration(err)
+}
+
+// Refuse ends the wait with err, or keeps err while the rest of another
+// response is fetched. It reports whether it kept err.
+func (r registrationWait[C]) Refuse(err error) bool {
+	refusal := &r.o.refusal
+	refusal.mutex.Lock()
+	first := refusal.err == nil
+	if first {
+		refusal.err = err
+	}
+	fetching := refusal.fetching > 0
+	failed := !fetching && r.o.claimFailure(err)
+	kept := fetching && first && r.o.registrationState.Load() == registrationPending
+	refusal.mutex.Unlock()
+	if failed {
+		r.o.reportFailure(err)
+	}
+	return kept
+}
+
+// BeginFetch counts a response whose rest is fetched, unless it is unverified
+// and a refusal is kept, or the registration has failed: it reports whether it
+// did.
+func (r registrationWait[C]) BeginFetch(unverified bool) bool {
+	refusal := &r.o.refusal
+	refusal.mutex.Lock()
+	defer refusal.mutex.Unlock()
+	if unverified && refusal.err != nil || r.o.registrationState.Load() == registrationFailed {
+		return false
+	}
+	refusal.fetching++
+	return true
+}
+
+// EndFetch ends one counted BeginFetch; the last one ends the wait with the
+// refusal kept by Refuse, if any.
+func (r registrationWait[C]) EndFetch() {
+	refusal := &r.o.refusal
+	refusal.mutex.Lock()
+	refusal.fetching--
+	var err error
+	if refusal.fetching == 0 {
+		err = refusal.err
+	}
+	failed := r.o.claimFailure(err)
+	refusal.mutex.Unlock()
+	if failed {
+		r.o.reportFailure(err)
+	}
+}
+
+// keptRefusal returns the refusal that Refuse was called with first, if any.
+func (o *Observation[C]) keptRefusal() error {
+	o.refusal.mutex.Lock()
+	defer o.refusal.mutex.Unlock()
+	return o.refusal.err
 }
 
 // admit reports whether a response may be delivered, and if not, whether it

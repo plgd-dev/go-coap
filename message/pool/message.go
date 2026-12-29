@@ -536,6 +536,11 @@ func (r *Message) GetOptionAllBytes(id message.OptionID, b [][]byte) (int, error
 	return r.msg.Options.GetBytess(id, b)
 }
 
+// SetOptionUint32 sets option opt to value. It panics when value needs more bytes
+// than a known uint option allows, e.g. a Hop-Limit over 255. Check a value that
+// comes from a peer first: GetOptionUint32 may return one that is too long, from
+// a malformed option. Options.SetUint32 returns message.ErrInvalidValueLength
+// instead of panicking.
 func (r *Message) SetOptionUint32(opt message.OptionID, value uint32) {
 	r.prepareOptions()
 	opts, used, err := r.msg.Options.SetUint32(r.valueBuffer, opt, value)
@@ -551,6 +556,11 @@ func (r *Message) SetOptionUint32(opt message.OptionID, value uint32) {
 	r.isModified = true
 }
 
+// AddOptionUint32 adds option opt with value. It panics when value needs more bytes
+// than a known uint option allows, e.g. a Hop-Limit over 255. Check a value that
+// comes from a peer first: GetOptionUint32 may return one that is too long, from
+// a malformed option. Options.AddUint32 returns message.ErrInvalidValueLength
+// instead of panicking.
 func (r *Message) AddOptionUint32(opt message.OptionID, value uint32) {
 	r.prepareOptions()
 	opts, used, err := r.msg.Options.AddUint32(r.valueBuffer, opt, value)

@@ -105,6 +105,14 @@ type Conn struct {
 	// with the token is not written meanwhile, so that it cannot reach the
 	// wire before them and await its response while they are sent.
 	oscorePlaintextWrites map[string]int
+	// oscorePlaintextRequests holds, by token, the last plaintext request
+	// that an endpoint with PlaintextDisabled sent as its PlaintextAllowlist
+	// permits, until a protected request takes the token: only a response to
+	// such a request may come in plaintext.
+	oscorePlaintextRequests map[string]*tcpOSCOREPlaintextRequest
+	// unmatchedResponseHandler is the handler of the connection that the
+	// observation handler passes the responses it does not match to.
+	unmatchedResponseHandler HandlerFunc
 	// oscoreManagedRegistrations marks the tokens of the registrations that
 	// doObserve is sending.
 	oscoreManagedRegistrations oscoreRegistrationMarks
@@ -121,6 +129,15 @@ type Conn struct {
 	// protected request, whose exchange is given, was rolled back, before
 	// the request gives its EDHOC message_3 back or is abandoned. Tests only.
 	beforeOSCORERequestUnsent func(exchange oscore.Exchange)
+	// beforeOSCOREExchangePublication, when set, runs before a protected
+	// request publishes its exchange. Tests only.
+	beforeOSCOREExchangePublication func()
+	// afterDoCleanup, when set, runs at the end of the cleanup of a Do, as it
+	// stops waiting for its response. Tests only.
+	afterDoCleanup func()
+	// atDoStart, when set, runs as a Do starts, once block-wise transfer
+	// shares its request. Tests only.
+	atDoStart func()
 }
 
 type tcpOSCOREExchange struct {
@@ -131,10 +148,173 @@ type tcpOSCOREExchange struct {
 	cancelContext  *oscore.Context
 	cancelExchange oscore.Exchange
 	cancelExpires  time.Time
+	// answered reports that exchange got its final response while an Observe
+	// cancellation was pending: the entry is kept only for the response to
+	// the cancellation, and responses are no longer verified with exchange.
+	answered bool
+	// released reports that the observation that exchange registers has
+	// ended at the client: the entry is kept only until it expires, for the
+	// responses that are still in flight and for an Observe cancellation that
+	// may follow, and a notification does not make it active again.
+	released bool
+	// registration is shared by the copies of the entry of an Observe
+	// registration, also those taken before a response is verified, so that
+	// they see when the observation ends (see tcpOSCOREResponseWait).
+	registration *tcpOSCORERegistrationState
+	// cancelWait is the wait of the Do that sent the Observe cancellation
+	// exchange, or nil when it was sent without one.
+	cancelWait *tcpOSCOREDoWait
 	// owner is the observation that the exchange registers, as the
 	// observation handler knows it, or nil.
 	owner any
+	// wait is what a response verified with exchange is bound to when
+	// exchange registers no observation (see tcpOSCOREResponseWaitOf), or nil.
+	wait *tcpOSCOREResponseWait
 }
+
+// tcpOSCORERegistrationState is what the copies of the entry of an Observe
+// registration share.
+type tcpOSCORERegistrationState struct {
+	// released reports that the observation has ended at the client, as
+	// tcpOSCOREExchange.released does.
+	released atomic.Bool
+}
+
+// tcpOSCOREResponseWait tells when a response verified with the exchange of an
+// Observe registration, with its cancellation, or with the exchange of another
+// request that a Do sent, answers no request in flight (see
+// observationinstance.WithExchange). A block-wise continuation has the wait of
+// the response it continues. The connection keeps the first two verifiable
+// after the observation ended, and after Cancel returned, and the exchange of
+// a continuation after its Do returned, while the token is free for the
+// caller: a later Do or observation that reuses the token must not take such a
+// response. It is checked as the response is dispatched, not as it is
+// verified, since a response may wait between the two (see
+// WithProcessReceivedMessageFunc).
+type tcpOSCOREResponseWait struct {
+	// request is the wait of the Do that sent the request, when it neither
+	// registers nor cancels an observation, or nil; the fields below are for
+	// the others. A plaintext deregistration has owner too: it is the
+	// observation that the response ends when the Do has returned.
+	request observationinstance.Do
+	// deadline is the deadline of the request of that Do, or zero.
+	deadline time.Time
+	// registration is the state of the registration, or nil.
+	registration *tcpOSCORERegistrationState
+	// owner is the observation that the registration registers, as
+	// tcpOSCOREExchange.owner, or nil. It tells that the observation ended
+	// also once the entry is gone, e.g. after a final response, when its
+	// release finds nothing to mark.
+	owner any
+	// cancelWait is the wait of the Do that sent the cancellation, or nil.
+	cancelWait *tcpOSCOREDoWait
+	// observations is the observation handler of the connection, used to
+	// tell whether owner, an observation that has ended, still holds token
+	// while Cancel deregisters it, or nil. Cancel may start after the response
+	// was verified, so it is not known then.
+	observations *observation.Handler[*Conn]
+	// token is the token of owner, set with observations.
+	token message.Token
+	// usedCancelExchange reports that the response was verified with the
+	// cancellation.
+	usedCancelExchange bool
+}
+
+// Returned reports whether the response answers no request in flight. While
+// the Do of the cancellation waits, the response may answer it. Otherwise a
+// response verified with the registration answers none once the observation
+// has ended. One verified with the cancellation answers none once the Do that
+// waited for it has returned and the observation has ended. Until then it is
+// answered as usual: a cancellation sent without a Do, e.g. with
+// WriteMessage, gets its response at the handler of the connection, and a
+// late response to a cancellation of an observation that has not ended ends
+// it in the observation handler; the token is still in use then, so a later
+// Do that reuses it is the error of the caller. The same holds for a
+// registration without an owner, e.g. one sent with Do, whose deregistration
+// Do timed out: nothing ends at the client then, so a late response to it is
+// not counted as returned, and a later Do that reuses the token may take it,
+// as the token is still in use. A response verified with the registration
+// of an observation that still holds its token while Cancel deregisters it
+// may answer that Cancel, also when it was verified before Cancel sent the
+// cancellation: no other request may use the token then. Once the token is
+// released it reports true; only a repeated Cancel, which reserves the token
+// again for the same observation, makes it report false again.
+func (w tcpOSCOREResponseWait) Returned() bool {
+	if w.request != nil {
+		return w.request.Returned() && w.endsNoObservation()
+	}
+	if w.cancelWait != nil && !w.cancelWait.returned.Load() {
+		return false
+	}
+	if w.usedCancelExchange && w.cancelWait == nil {
+		return false
+	}
+	if !w.usedCancelExchange && w.observations != nil && w.observations.HoldsToken(w.token, w.owner) {
+		return false
+	}
+	return w.observationEnded()
+}
+
+// Expired reports whether the deadline of the Do that waits for the response
+// has passed, so that Returned reports true once that Do returns (see
+// observationinstance.ExpiringDo).
+func (w tcpOSCOREResponseWait) Expired() bool {
+	if w.request != nil {
+		return deadlinePassed(w.deadline) && w.endsNoObservation()
+	}
+	return w.cancelWait != nil && deadlinePassed(w.cancelWait.deadline) && w.observationEnded()
+}
+
+// endsNoObservation reports whether a response to request ends no observation
+// that is still active: request deregisters none, or it has ended.
+func (w tcpOSCOREResponseWait) endsNoObservation() bool {
+	return w.owner == nil || w.observationEnded()
+}
+
+// AnswersRegistration reports whether the response was verified with the
+// registration, or continues such a response, and not with its cancellation or
+// with another request that a Do sent (see
+// observationinstance.WithRegistrationAnswer).
+func (w tcpOSCOREResponseWait) AnswersRegistration() bool {
+	return w.request == nil && !w.usedCancelExchange
+}
+
+// deadlinePassed reports whether deadline, if there is one, has passed, as
+// the entry of a request in the block-wise layer tells it.
+func deadlinePassed(deadline time.Time) bool {
+	return !deadline.IsZero() && time.Now().After(deadline)
+}
+
+// deadlineOf returns the deadline of ctx, or zero when it has none.
+func deadlineOf(ctx context.Context) time.Time {
+	deadline, _ := ctx.Deadline()
+	return deadline
+}
+
+// tcpOSCOREVerifiedObservationKey is the key of the observation, in the
+// context of a response, whose registration verified the response.
+type tcpOSCOREVerifiedObservationKey struct{}
+
+// verifiedTCPOSCOREObservation returns the observation whose registration
+// verified r, if it is known.
+func verifiedTCPOSCOREObservation(r *pool.Message) (any, bool) {
+	if r.Context() == nil {
+		return nil, false
+	}
+	owner := r.Context().Value(tcpOSCOREVerifiedObservationKey{})
+	return owner, owner != nil
+}
+
+// observationEnded reports whether the observation of the registration has
+// ended at the client.
+func (w tcpOSCOREResponseWait) observationEnded() bool {
+	return w.registration != nil && w.registration.released.Load() ||
+		w.owner == endedOSCORERegistrationOwner || observationinstance.Ended(w.owner)
+}
+
+// errTCPOSCOREExchangeAnswered is returned for a response that only the
+// answered exchange of an entry could verify.
+var errTCPOSCOREExchangeAnswered = fmt.Errorf("%w: OSCORE exchange already answered", oscore.ErrNoSecurityContext)
 
 // activeObservation reports whether e belongs to an observation that has
 // received a protected notification and has not been canceled.
@@ -142,10 +322,32 @@ func (e tcpOSCOREExchange) activeObservation() bool {
 	return e.observe && e.expires.IsZero()
 }
 
+// answersLaterRequest reports whether e has neither the exchange of an Observe
+// registration nor that of a continuation of a response to one, but that of
+// another request, such as the deregistration, that a Do sent.
+func (e tcpOSCOREExchange) answersLaterRequest() bool {
+	return !e.observe && e.wait != nil && !e.wait.AnswersRegistration()
+}
+
+// pendingCancellation reports whether e has an Observe cancellation whose
+// response may still arrive at now.
+func (e tcpOSCOREExchange) pendingCancellation(now time.Time) bool {
+	return e.cancelContext != nil && (e.cancelExpires.IsZero() || now.Before(e.cancelExpires))
+}
+
 type (
-	tcpOSCORERequestContextKey      struct{}
-	tcpOSCORERequestConsumerKey     struct{}
-	tcpOSCOREDoConsumerKey          struct{}
+	// tcpOSCORECancellationWaitKey is the key of the wait of a Do for the
+	// response to its Observe cancellation in the context of its request.
+	tcpOSCORECancellationWaitKey struct{}
+	tcpOSCORERequestContextKey   struct{}
+	tcpOSCORERequestConsumerKey  struct{}
+	tcpOSCOREDoConsumerKey       struct{}
+	// tcpOSCOREDoWaitKey is the key of the *tcpOSCOREDoWait of the Do that
+	// sends a request in the context of the request.
+	tcpOSCOREDoWaitKey struct{}
+	// tcpOSCOREResponseWaitKey is the key of the tcpOSCOREResponseWait of a
+	// response in its context.
+	tcpOSCOREResponseWaitKey        struct{}
 	tcpOSCOREBlockwiseConsumerKey   struct{}
 	tcpOSCOREResponseRequirementKey struct{}
 )
@@ -299,7 +501,8 @@ func NewConnWithOpts(connection *coapNet.Conn, cfg *Config, opts ...Option) *Con
 	limitParallelRequests := limitparallelrequests.New(cfg.LimitClientParallelRequests, cfg.LimitClientEndpointParallelRequests, cc.do, cc.doObserve,
 		limitparallelrequests.WithDestination(cc.RemoteAddr),
 		limitparallelrequests.WithBeforeWait(cc.handOffBeforeWait))
-	cc.observationHandler = observation.NewHandler(&cc, cfg.Handler, limitParallelRequests.Do)
+	cc.unmatchedResponseHandler = cc.replacingReservedClassReplies(cfg.Handler)
+	cc.observationHandler = observation.NewHandler(&cc, cc.unmatchedResponseHandler, limitParallelRequests.Do)
 	cc.Client = client.New(&cc, cc.observationHandler, cfg.GetToken, limitParallelRequests)
 	cc.blockWise = cfgOpts.CreateBlockWise(&cc)
 	session := newSession(sessionConfig{
@@ -352,6 +555,9 @@ func (cc *Conn) Close() error {
 }
 
 func (cc *Conn) doInternal(req *pool.Message) (_ *pool.Message, err error) {
+	if cc.atDoStart != nil {
+		cc.atDoStart()
+	}
 	// A deregistration is recorded before its response handler is registered
 	// and until that handler is removed (see
 	// deregistration.LoadResponseHandler).
@@ -360,22 +566,40 @@ func (cc *Conn) doInternal(req *pool.Message) (_ *pool.Message, err error) {
 	if err != nil {
 		return nil, err
 	}
-	requestContext := req.Context()
-	if requestContext == nil {
-		requestContext = context.Background()
-	}
+	originalContext := req.Context()
 	consumer := &tcpOSCOREDoConsumer{conn: cc}
-	requestContext = context.WithValue(requestContext, tcpOSCORERequestConsumerKey{}, true)
-	req.SetContext(context.WithValue(requestContext, tcpOSCOREDoConsumerKey{}, consumer))
+	wait := &tcpOSCOREDoWait{}
+	doContext := context.WithValue(requestContextOrBackground(req), tcpOSCORERequestConsumerKey{}, true)
+	doContext = context.WithValue(doContext, tcpOSCOREDoConsumerKey{}, consumer)
+	req.SetContext(context.WithValue(doContext, tcpOSCOREDoWaitKey{}, wait))
 	defer func() {
+		// A response verified with the exchange of req is not delivered by
+		// the token once the handler is removed (see tcpOSCOREResponseWait).
+		wait.returned.Store(true)
+		consumer.returned.Store(true)
 		// The rest of the response that a block-wise continuation fetches
 		// is not delivered by the token once the handler is removed (see
 		// blockwise.EndResponseWait).
 		blockwise.EndResponseWait(req.Context())
+		// Likewise, a response verified with an Observe cancellation of req
+		// is not delivered by the token once the handler is removed (see
+		// tcpOSCOREResponseWait).
+		endTCPOSCORECancellationWait(req)
 		err = removeHandler(err)
 		cc.releaseTCPOSCOREDoConsumer(consumer)
 		if !hasTCPOSCOREBlockwiseConsumer(req) {
 			cc.releaseTCPOSCOREResponseRequirement(req)
+		}
+		// req belongs to the caller, who may send it again: it must not
+		// stay marked as a request that a Do waits for. Block-wise
+		// transfer gives a request it sends back with the context it had
+		// itself, once the transfer no longer shares it; changing it here
+		// would race with the transfer copying it for a response.
+		if !blockwise.SentByDo(originalContext) {
+			req.SetContext(originalContext)
+		}
+		if cc.afterDoCleanup != nil {
+			cc.afterDoCleanup()
 		}
 	}()
 
@@ -429,7 +653,9 @@ func (cc *Conn) do(req *pool.Message) (*pool.Message, error) {
 }
 
 func (cc *Conn) writeMessage(req *pool.Message) error {
-	if cc.oscoreProcessor != nil && codes.IsRequestClassCode(req.Code()) {
+	if cc.oscoreProcessor != nil && requiresOSCORERequestProcessing(req.Code()) {
+		// A message whose code has a reserved class, which OSCORE does not
+		// protect, fails rather than being sent in plaintext.
 		return cc.writeProtectedRequest(req)
 	}
 	if cc.oscoreProcessor != nil && codes.IsResponseClassCode(req.Code()) {
@@ -481,15 +707,15 @@ func (cc *Conn) writeProtectedRequest(req *pool.Message) error {
 		requestContext = context.Background()
 	}
 	req.SetContext(context.WithValue(requestContext, tcpOSCOREResponseRequirementKey{}, exchange))
-	cc.oscoreMu.Lock()
-	if cc.oscorePlaintextWrites[key] > 0 {
-		cc.oscoreMu.Unlock()
+	isContinuation, err := cc.lockOSCOREExchangesToPublish(req)
+	if err != nil {
 		// The request took the pending EDHOC message_3 of its context, if
 		// any: the next request must carry it.
 		exchange.Unsent()
 		cc.forgetEDHOCMessage3Carrier(req.Token(), exchange)
-		return &client.RequestNotSentError{Err: oscore.ErrTokenInUse}
+		return &client.RequestNotSentError{Err: err}
 	}
+	delete(cc.oscorePlaintextRequests, key)
 	previous, hadPrevious := cc.oscoreExchanges[key]
 	next := tcpOSCOREExchange{
 		context:  securityContext,
@@ -497,15 +723,15 @@ func (cc *Conn) writeProtectedRequest(req *pool.Message) error {
 		observe:  observe,
 		expires:  expires,
 		owner:    owner,
+		wait:     tcpOSCOREResponseWaitOf(req),
 	}
-	if isObserveRequest && observeValue == 1 {
-		if previousExchange, ok := cc.oscoreExchanges[key]; ok && previousExchange.observe {
-			next = previous
-			next.cancelContext = securityContext
-			next.cancelExchange = exchange
-			next.cancelExpires = cc.oscoreObserveCancelExpiry()
-		}
+	if observe {
+		next.registration = &tcpOSCORERegistrationState{}
 	}
+	cancellation := isObserveRequest && observeValue == 1
+	next, restorePrevious := cc.withTCPOSCORECancellationLocked(
+		req, next, previous, hadPrevious, cancellation, isContinuation && !isObserveRequest,
+	)
 	cc.oscoreExchanges[key] = next
 	cc.startTCPOSCORECarrierWriteLocked(exchange)
 	// Protect responses from the moment the exchange is published, including
@@ -524,7 +750,7 @@ func (cc *Conn) writeProtectedRequest(req *pool.Message) error {
 	err = cc.session.WriteMessage(wireMessage)
 	registrationSettled(!requestnotsent.NothingSent(err))
 	if err != nil {
-		cc.failTCPOSCOREWrite(req.Token(), exchange, previous, hadPrevious, isObserveRequest && observeValue == 1, consumer, err)
+		cc.failTCPOSCOREWrite(req.Token(), exchange, previous, hadPrevious, restorePrevious, consumer, err)
 		return err
 	}
 	cc.endTCPOSCORECarrierWrite(req.Token(), exchange, true)
@@ -544,14 +770,14 @@ func (cc *Conn) failTCPOSCOREWrite(
 	exchange oscore.Exchange,
 	previous tcpOSCOREExchange,
 	hadPrevious,
-	observeCancellation bool,
+	restorePrevious bool,
 	consumer *tcpOSCOREDoConsumer,
 	err error,
 ) {
 	if cc.afterOSCORERequestWriteFailed != nil {
 		cc.afterOSCORERequestWriteFailed()
 	}
-	cc.rollbackTCPOSCOREWrite(oscore.ExchangeTrackerKey(token), exchange, previous, hadPrevious, observeCancellation, consumer)
+	cc.rollbackTCPOSCOREWrite(oscore.ExchangeTrackerKey(token), exchange, previous, hadPrevious, restorePrevious, consumer)
 	if cc.beforeOSCORERequestUnsent != nil {
 		cc.beforeOSCORERequestUnsent(exchange)
 	}
@@ -585,6 +811,10 @@ type tcpOSCOREDoConsumer struct {
 	// released is set when the call has ended, so that a request derived
 	// from its context and written later does not keep a token in use.
 	released bool
+	// returned reports that the call no longer waits for a response. It is
+	// set before the response handler of the call is removed, so before
+	// another call can wait with the token, and released after it.
+	returned atomic.Bool
 }
 
 // tcpOSCOREDoConsumerOf returns the doInternal call that writes req, or nil.
@@ -665,6 +895,125 @@ func (cc *Conn) releaseTCPOSCOREDoConsumer(consumer *tcpOSCOREDoConsumer) {
 	}
 	consumer.keys = nil
 	consumer.released = true
+	consumer.returned.Store(true)
+}
+
+// withTCPOSCORECancellationLocked returns next, the entry that req, a
+// protected request, publishes over previous, with the Observe cancellation
+// it keeps, and whether a failed write of req restores previous. An Observe
+// cancellation of a registration is attached to it. A block-wise continuation
+// sent without Observe keeps the cancellation pending in previous, e.g. one
+// that fetches the rest of a Block2 final response to the registration while
+// Cancel waits: the response to the cancellation must still be verified.
+func (cc *Conn) withTCPOSCORECancellationLocked(
+	req *pool.Message, next, previous tcpOSCOREExchange, hadPrevious, cancellation, continuation bool,
+) (tcpOSCOREExchange, bool) {
+	if cancellation {
+		if !hadPrevious || !previous.observe {
+			return next, true
+		}
+		attached := previous
+		attached.cancelContext = next.context
+		attached.cancelExchange = next.exchange
+		attached.cancelExpires = cc.oscoreObserveCancelExpiry()
+		attached.cancelWait = nil
+		if hasTCPOSCORERequestConsumer(req) {
+			// The cancellation does not expire while a Do waits for its
+			// response: its expiry starts when the Do ends (see
+			// startTCPOSCORECancellationExpiryLocked).
+			attached.cancelExpires = time.Time{}
+			attached.cancelWait = &tcpOSCOREDoWait{deadline: deadlineOf(req.Context())}
+			req.SetContext(context.WithValue(req.Context(), tcpOSCORECancellationWaitKey{}, attached.cancelWait))
+		}
+		// Otherwise it is sent without a Do, e.g. with WriteMessage.
+		return attached, true
+	}
+	if continuation && hadPrevious && previous.pendingCancellation(cc.now()) {
+		next.cancelContext = previous.cancelContext
+		next.cancelExchange = previous.cancelExchange
+		next.cancelExpires = previous.cancelExpires
+		next.cancelWait = previous.cancelWait
+		// So is what tells when the response to the cancellation answers no
+		// request in flight (see tcpOSCOREResponseWait): the registration
+		// and the observation it registers. A response verified with next
+		// itself has the wait of the response that req continues.
+		next.registration = previous.registration
+		next.owner = previous.owner
+		return next, true
+	}
+	return next, false
+}
+
+// lockOSCOREExchangesToPublish takes oscoreMu for req, a protected request,
+// to publish its exchange, and reports whether req is a block-wise
+// continuation of a received response (see blockwise.ContinuationOf).
+// It fails, without oscoreMu held, while a plaintext request with the token is
+// written (see writePlaintextRequest), for a continuation of a response that
+// answers no request in flight anymore, and for the next block of a request
+// whose Do no longer waits for the response: a response to a block of a
+// registration sent with Do does not tell that the Do returned. That is checked under
+// oscoreMu, where a later request that reuses the token publishes its
+// exchange: once that request may have done so, the response has been released
+// and the wait has ended already, and the continuation would replace the
+// exchange of that request.
+// It fails likewise for a continuation of a response to the registration of an
+// observation once a request of the deregistration published its exchange as
+// the only one of the token, i.e. the rest of the response to the
+// deregistration or, once the peer answered the first block of its body, the
+// next block of that body. Both are sent with the same token while the Do of
+// the deregistration waits, maybe by two goroutines: the continuation would
+// replace the exchange that verifies the response the Do waits for, while
+// block-wise transfer drops the reply to the continuation. An entry that still
+// has the exchange of the registration keeps a pending cancellation beside the
+// one of the continuation (see withTCPOSCORECancellationLocked). There is no
+// entry from the time a response to the deregistration was verified until it is
+// continued: blockwise.ContinuationReplaced tells then, once block-wise
+// transfer has handled a Block2 response. Before that, and after a 2.31
+// response to a block of the deregistration, a late continuation can still be
+// sent, and so can one that asks for the response again from its first block,
+// as it belongs to no transfer. This is harmless: it costs one needless
+// request, and the next request of the deregistration, if any, replaces its
+// exchange, so that the reply to it is refused.
+func (cc *Conn) lockOSCOREExchangesToPublish(req *pool.Message) (bool, error) {
+	if cc.beforeOSCOREExchangePublication != nil {
+		cc.beforeOSCOREExchangePublication()
+	}
+	cc.oscoreMu.Lock()
+	if cc.oscorePlaintextWrites[oscore.ExchangeTrackerKey(req.Token())] > 0 {
+		cc.oscoreMu.Unlock()
+		return false, oscore.ErrTokenInUse
+	}
+	continuation, isContinuation := blockwise.ContinuationOf(req.Context())
+	wait := tcpOSCOREDoWaitOf(req.Context())
+	if isContinuation && (answersNoRequestInFlight(continuation) || wait != nil && wait.Returned()) {
+		cc.oscoreMu.Unlock()
+		return false, errTCPOSCOREContinuationOfReleasedExchange
+	}
+	if isContinuation && observationinstance.AnswersRegistration(continuation) &&
+		(cc.oscoreExchanges[oscore.ExchangeTrackerKey(req.Token())].answersLaterRequest() ||
+			blockwise.ContinuationReplaced(req.Context())) {
+		cc.oscoreMu.Unlock()
+		return false, errTCPOSCOREContinuationOfReleasedExchange
+	}
+	return isContinuation, nil
+}
+
+// errTCPOSCOREContinuationOfReleasedExchange is returned for a block-wise
+// continuation that is not sent, as the response it continues answers no
+// request in flight anymore, its Do no longer waits for the response, or the
+// response to the deregistration took the place of the response to the
+// registration that it continues (see lockOSCOREExchangesToPublish).
+var errTCPOSCOREContinuationOfReleasedExchange = errors.New("continuation of a released OSCORE exchange")
+
+// endTCPOSCORECancellationWait reports that the Do of req, if it sent an
+// Observe cancellation, has stopped waiting for its response.
+func endTCPOSCORECancellationWait(req *pool.Message) {
+	if req.Context() == nil {
+		return
+	}
+	if wait, ok := req.Context().Value(tcpOSCORECancellationWaitKey{}).(*tcpOSCOREDoWait); ok {
+		wait.returned.Store(true)
+	}
 }
 
 func hasTCPOSCORERequestConsumer(req *pool.Message) bool {
@@ -732,7 +1081,7 @@ func (cc *Conn) rollbackTCPOSCOREWrite(
 	exchange oscore.Exchange,
 	previous tcpOSCOREExchange,
 	hadPrevious,
-	observeCancellation bool,
+	restorePrevious bool,
 	consumer *tcpOSCOREDoConsumer,
 ) {
 	cc.oscoreMu.Lock()
@@ -744,8 +1093,10 @@ func (cc *Conn) rollbackTCPOSCOREWrite(
 	}
 	if current, exists := cc.oscoreExchanges[key]; exists &&
 		(current.exchange == exchange || current.cancelExchange == exchange) {
-		if observeCancellation && hadPrevious {
-			cc.oscoreExchanges[key] = previous
+		previous = withLaterTCPOSCOREState(previous, current)
+		if restorePrevious && hadPrevious &&
+			(!previous.answered || previous.pendingCancellation(cc.now())) {
+			cc.restoreTCPOSCOREExchangeLocked(key, previous)
 			cc.clearTCPOSCOREResponseRequirementLocked(key, exchange)
 			return
 		}
@@ -757,22 +1108,179 @@ func (cc *Conn) rollbackTCPOSCOREWrite(
 	}
 }
 
+// acceptResponseWithoutExchange decides whether response, which matches no
+// OSCORE exchange of key, may be handled.
+func (cc *Conn) acceptResponseWithoutExchange(response *pool.Message, key string) error {
+	if response.HasOption(message.OSCORE) {
+		return oscore.ErrNoSecurityContext
+	}
+	if !cc.requiresTCPOSCOREResponse(key) {
+		if cc.oscoreProcessor.PlaintextPolicy() == oscore.PlaintextDisabled && !cc.takeTCPPlaintextResponse(response, key) {
+			// It answers no request that this endpoint sent in plaintext, so
+			// it would only reach the handler of requests, which accepts no
+			// plaintext. A Do whose protected request is not yet written
+			// does not take it either.
+			return fmt.Errorf("%w: plaintext response to no request", oscore.ErrOSCORERequired)
+		}
+		return nil
+	}
+	if !oscore.IsUnprotectedProcessingErrorCode(response.Code()) {
+		return oscore.ErrOSCORERequired
+	}
+	cc.clearAllTCPOSCOREResponseRequirements(key)
+	response.SetContext(oscore.ContextWithUnprotectedProcessingError(response.Context()))
+	return nil
+}
+
+// withLaterTCPOSCOREState returns previous, the entry taken before a write,
+// with what happened to its exchange since then, as current shows it.
+func withLaterTCPOSCOREState(previous, current tcpOSCOREExchange) tcpOSCOREExchange {
+	if previous.exchange != current.exchange {
+		return previous
+	}
+	if current.answered {
+		// The final response arrived after previous was taken: an earlier
+		// pending cancellation alone may keep the entry.
+		previous.answered = true
+	}
+	if current.released {
+		// The observation was released after previous was taken: it must not
+		// become active again.
+		previous.released = true
+		previous.expires = current.expires
+	}
+	if current.observe && current.expires.IsZero() && !previous.released {
+		// A notification arrived after previous was taken: the observation
+		// is active, so its exchange must not expire again.
+		previous.expires = time.Time{}
+	}
+	return previous
+}
+
+// restoreTCPOSCOREExchangeLocked stores previous again for key after a failed
+// write of an Observe cancellation.
+func (cc *Conn) restoreTCPOSCOREExchangeLocked(key string, previous tcpOSCOREExchange) {
+	cc.oscoreExchanges[key] = previous
+	if !cc.isTCPOSCOREResponseAwaitedLocked(key, previous.cancelExchange) {
+		// The Do of the earlier cancellation may have ended already.
+		cc.startTCPOSCORECancellationExpiryLocked(key, previous.cancelExchange)
+	}
+}
+
+// isTCPOSCOREResponseAwaitedLocked reports whether a Do waits for the
+// response to exchange: its requirement does not expire while the Do waits
+// (see completeTCPOSCOREWrite).
+func (cc *Conn) isTCPOSCOREResponseAwaitedLocked(key string, exchange oscore.Exchange) bool {
+	if exchange == (oscore.Exchange{}) {
+		return false
+	}
+	expires, exists := cc.oscoreRequiredResponses[key][exchange]
+	return exists && expires.IsZero()
+}
+
+// startTCPOSCORECancellationExpiryLocked starts the expiry of the Observe
+// cancellation exchange of the entry with key, which a Do kept from expiring
+// while it waited for the response (see writeProtectedRequest).
+func (cc *Conn) startTCPOSCORECancellationExpiryLocked(key string, exchange oscore.Exchange) {
+	current, ok := cc.oscoreExchanges[key]
+	if !ok || current.cancelContext == nil || current.cancelExchange != exchange {
+		return
+	}
+	if current.cancelWait != nil {
+		// The Do has ended.
+		current.cancelWait.returned.Store(true)
+	}
+	if !current.cancelExpires.IsZero() {
+		return
+	}
+	current.cancelExpires = cc.oscoreObserveCancelExpiry()
+	cc.oscoreExchanges[key] = current
+}
+
+// withTCPOSCOREResponseWait returns ctx, of a response with key verified with
+// the registration of exchange or with its cancellation, marked with when it
+// answers no request in flight (see tcpOSCOREResponseWait), and with the
+// observation it was verified for, if known.
+func (cc *Conn) withTCPOSCOREResponseWait(
+	ctx context.Context, key string, exchange tcpOSCOREExchange, usedCancelExchange bool,
+) context.Context {
+	wait := tcpOSCOREResponseWait{
+		registration:       exchange.registration,
+		owner:              exchange.owner,
+		cancelWait:         exchange.cancelWait,
+		usedCancelExchange: usedCancelExchange,
+	}
+	if exchange.owner != nil && exchange.owner != endedOSCORERegistrationOwner {
+		wait.observations = cc.observationHandler
+		wait.token = message.Token(key)
+	}
+	return wait.bind(ctx)
+}
+
+// bind returns ctx, of a response, bound to w.
+func (w tcpOSCOREResponseWait) bind(ctx context.Context) context.Context {
+	ctx = observationinstance.WithExchange(ctx, w)
+	ctx = context.WithValue(ctx, tcpOSCOREResponseWaitKey{}, w)
+	if w.AnswersRegistration() {
+		ctx = observationinstance.WithRegistrationAnswer(ctx)
+	}
+	if w.observations != nil && !w.usedCancelExchange {
+		// Only the observation it was verified for takes it (see
+		// handleResponse).
+		ctx = context.WithValue(ctx, tcpOSCOREVerifiedObservationKey{}, w.owner)
+	}
+	return ctx
+}
+
+// tcpOSCOREDoWait is the wait of a Do for the response to its request.
+type tcpOSCOREDoWait struct {
+	// returned reports that the Do has stopped waiting. It is set before the
+	// Do removes its response handler.
+	returned atomic.Bool
+	// deadline is the deadline of an Observe cancellation, or zero; that of
+	// another request is in tcpOSCOREResponseWait.
+	deadline time.Time
+}
+
+func (w *tcpOSCOREDoWait) Returned() bool { return w.returned.Load() }
+
+// tcpOSCOREDoWaitOf returns the wait of the Do that sends the request with
+// ctx, or the next block of it, or nil.
+func tcpOSCOREDoWaitOf(ctx context.Context) observationinstance.Do {
+	if ctx == nil {
+		return nil
+	}
+	if wait, ok := ctx.Value(tcpOSCOREDoWaitKey{}).(*tcpOSCOREDoWait); ok {
+		return wait
+	}
+	// A later block of an upload has the context of the whole request.
+	return blockwise.ResponseWait(ctx)
+}
+
+// tcpOSCOREResponseWaitOf returns the wait of the responses to req, which
+// registers no observation: that of the Do that sends req or, for a block-wise
+// continuation of a response, that of the response. It returns nil when there
+// is none, e.g. for a request sent with WriteMessage.
+func tcpOSCOREResponseWaitOf(req *pool.Message) *tcpOSCOREResponseWait {
+	if do := tcpOSCOREDoWaitOf(req.Context()); do != nil {
+		return &tcpOSCOREResponseWait{request: do, deadline: deadlineOf(req.Context())}
+	}
+	response, ok := blockwise.ContinuationOf(req.Context())
+	if !ok {
+		return nil
+	}
+	wait, ok := response.Value(tcpOSCOREResponseWaitKey{}).(tcpOSCOREResponseWait)
+	if !ok {
+		return nil
+	}
+	return &wait
+}
+
 func (cc *Conn) unprotectResponse(response *pool.Message) error {
 	key := oscore.ExchangeTrackerKey(response.Token())
 	exchange, ok := cc.oscoreExchangeForResponse(key)
 	if !ok {
-		if response.HasOption(message.OSCORE) {
-			return oscore.ErrNoSecurityContext
-		}
-		if !cc.requiresTCPOSCOREResponse(key) {
-			return nil
-		}
-		if !oscore.IsUnprotectedProcessingErrorCode(response.Code()) {
-			return oscore.ErrOSCORERequired
-		}
-		cc.clearAllTCPOSCOREResponseRequirements(key)
-		response.SetContext(oscore.ContextWithUnprotectedProcessingError(response.Context()))
-		return nil
+		return cc.acceptResponseWithoutExchange(response, key)
 	}
 	if !response.HasOption(message.OSCORE) {
 		// An EDHOC error message or a 5.xx ends a session context whose
@@ -805,6 +1313,11 @@ func (cc *Conn) unprotectResponse(response *pool.Message) error {
 		return err
 	}
 	response.SetMessage(plaintext)
+	if exchange.observe || usedCancelExchange {
+		response.SetContext(cc.withTCPOSCOREResponseWait(response.Context(), key, exchange, usedCancelExchange))
+	} else if exchange.wait != nil {
+		response.SetContext(exchange.wait.bind(response.Context()))
+	}
 	if hasObserve && len(responseOption.PartialIV) > 0 {
 		observation.SetAuthenticatedSequenceNumber(response, oscore.PartialIVNumber(responseOption.PartialIV))
 	}
@@ -816,7 +1329,7 @@ func (cc *Conn) oscoreExchangeForResponse(key string) (tcpOSCOREExchange, bool) 
 	exchange, ok := cc.oscoreExchanges[key]
 	if ok {
 		now := cc.now()
-		if !exchange.expires.IsZero() && now.After(exchange.expires) &&
+		if !exchange.expires.IsZero() && now.After(exchange.expires) && !exchange.pendingCancellation(now) &&
 			!cc.hasUnexpiredTCPOSCOREResponseRequirementLocked(key, exchange.exchange, now) &&
 			!cc.hasUnexpiredTCPOSCOREResponseRequirementLocked(key, exchange.cancelExchange, now) {
 			delete(cc.oscoreExchanges, key)
@@ -832,10 +1345,13 @@ func (cc *Conn) unprotectTCPResponseWithExchange(
 	outer message.Message,
 	exchange tcpOSCOREExchange,
 ) (message.Message, bool, error) {
-	plaintext, err := cc.oscoreProcessor.UnprotectResponse(outer, exchange.context, exchange.exchange)
+	var plaintext message.Message
+	err := errTCPOSCOREExchangeAnswered
+	if !exchange.answered {
+		plaintext, err = cc.oscoreProcessor.UnprotectResponse(outer, exchange.context, exchange.exchange)
+	}
 	usedCancelExchange := false
-	if err != nil && exchange.cancelContext != nil &&
-		(exchange.cancelExpires.IsZero() || cc.now().Before(exchange.cancelExpires)) {
+	if err != nil && exchange.pendingCancellation(cc.now()) {
 		plaintext, err = cc.oscoreProcessor.UnprotectResponse(outer, exchange.cancelContext, exchange.cancelExchange)
 		usedCancelExchange = err == nil
 	}
@@ -849,12 +1365,15 @@ func (cc *Conn) unprotectTCPResponseWithExchange(
 // unprotected OSCORE processing error answered. The exchange of an active
 // observation is kept: anyone on the path could have sent the error (RFC 8613
 // Appendix D.5.3), which does not end the observation, so the protected
-// notifications that follow must still be verified with it.
+// notifications that follow must still be verified with it. So is an
+// answered exchange, and any exchange with a pending Observe cancellation:
+// the entry waits for the response to the cancellation, which must be
+// protected.
 func (cc *Conn) removeTCPOSCOREExchangeForProcessingError(key string, exchange oscore.Exchange) {
 	cc.oscoreMu.Lock()
 	defer cc.oscoreMu.Unlock()
 	if current, exists := cc.oscoreExchanges[key]; exists && current.exchange == exchange &&
-		!current.activeObservation() {
+		!current.activeObservation() && !current.answered && !current.pendingCancellation(cc.now()) {
 		delete(cc.oscoreExchanges, key)
 		cc.releaseEDHOCMessage3CarriersLocked(key, current.exchange, current.cancelExchange)
 		cc.clearTCPOSCOREResponseRequirementLocked(key, current.exchange)
@@ -870,16 +1389,30 @@ func (cc *Conn) updateTCPOSCOREExchangeResponse(
 ) error {
 	cc.oscoreMu.Lock()
 	defer cc.oscoreMu.Unlock()
-	current, err := cc.oscoreExchanges.Match(
-		key,
-		exchange.exchange,
-		func(current tcpOSCOREExchange) oscore.Exchange { return current.exchange },
-	)
+	// The entry must still have the exchange that verified the response. For
+	// the cancellation, a continuation of the final response to the
+	// registration may have replaced the other exchange of the entry since
+	// (see withTCPOSCORECancellationLocked).
+	verified, exchangeOf := exchange.exchange, func(current tcpOSCOREExchange) oscore.Exchange { return current.exchange }
+	if usedCancelExchange {
+		verified, exchangeOf = exchange.cancelExchange, func(current tcpOSCOREExchange) oscore.Exchange { return current.cancelExchange }
+	}
+	current, err := cc.oscoreExchanges.Match(key, verified, exchangeOf)
 	if err != nil {
 		return err
 	}
-	if current.observe && !usedCancelExchange && hasObserve {
+	if current.observe && !current.released && !usedCancelExchange && hasObserve {
 		current.expires = time.Time{}
+	}
+	if !usedCancelExchange && !hasObserve && current.pendingCancellation(cc.now()) {
+		// The final response of the exchange: the entry stays for the
+		// response to the pending Observe cancellation, which must still be
+		// verified, together with its requirement.
+		current.answered = true
+		cc.oscoreExchanges[key] = current
+		cc.releaseEDHOCMessage3CarriersLocked(key, current.exchange)
+		cc.clearTCPOSCOREResponseRequirementLocked(key, current.exchange)
+		return nil
 	}
 	if usedCancelExchange || !hasObserve {
 		delete(cc.oscoreExchanges, key)
@@ -908,10 +1441,12 @@ func (cc *Conn) clearTCPOSCOREResponseRequirementLocked(key string, exchange osc
 // once its token is free (see supersedeTCPOSCOREExchanges). Until the write
 // returns, a protected request with the token is refused, so that it cannot
 // be written after the check and before req.
-func (cc *Conn) writePlaintextRequest(req *pool.Message, key string) error {
-	if err := cc.supersedeTCPOSCOREExchanges(key); err != nil {
+func (cc *Conn) writePlaintextRequest(req *pool.Message, key string) (err error) {
+	if err = cc.supersedeTCPOSCOREExchanges(key); err != nil {
 		return &client.RequestNotSentError{Err: err}
 	}
+	_, continuation := blockwise.ContinuationOf(req.Context())
+	unsent := cc.recordTCPPlaintextRequest(req, key, continuation)
 	defer func() {
 		cc.oscoreMu.Lock()
 		defer cc.oscoreMu.Unlock()
@@ -919,8 +1454,178 @@ func (cc *Conn) writePlaintextRequest(req *pool.Message, key string) error {
 		if cc.oscorePlaintextWrites[key] == 0 {
 			delete(cc.oscorePlaintextWrites, key)
 		}
+		if err != nil {
+			unsent()
+		}
 	}()
 	return cc.session.WriteMessage(req)
+}
+
+// tcpOSCOREPlaintextRequest is what may still be received in plaintext for the
+// last plaintext request with a token.
+type tcpOSCOREPlaintextRequest struct {
+	// consumer is the doInternal call that awaits the response, or nil. A
+	// block-wise continuation has that of the request it continues.
+	consumer *tcpOSCOREDoConsumer
+	// owner is the observation that the request, or the one it continues,
+	// registers, as the observation handler knows it, or nil.
+	owner any
+	// wait is what the response is bound to, so that it does not answer a
+	// later call once the one that awaits it has returned, or nil. A
+	// response to a registration, which may come after that, is bound to
+	// owner instead (see bindTCPPlaintextResponse).
+	wait *tcpOSCOREResponseWait
+	// observe reports that the request, or the one it continues, registers
+	// an observation, and observed that a notification of it was accepted:
+	// one without an owner, e.g. registered with WriteMessage, then lasts
+	// until a final response or a later request with the token.
+	observe, observed bool
+	// deregistration reports that the request ends an observation, whose
+	// notifications may still come before the response.
+	deregistration bool
+	// continuation reports that the response to a block-wise continuation is
+	// awaited, whose missing Observe option does not end the observation.
+	continuation bool
+	// expires ends the wait for the response when no call awaits it. It is
+	// zero once the response came, and for a request of an observation with an
+	// owner, which is awaited as long as that observation is active.
+	expires time.Time
+}
+
+// follow takes over from previous, the request that r replaces, or nil, what
+// is still awaited: a continuation awaits the response for the same call, and
+// the notifications of the same observation.
+func (r *tcpOSCOREPlaintextRequest) follow(previous *tcpOSCOREPlaintextRequest) {
+	if r.continuation && previous != nil {
+		if r.consumer == nil {
+			r.consumer = previous.consumer
+		}
+		r.owner, r.observe, r.observed = previous.owner, previous.observe, previous.observed
+	}
+	if r.owner != nil {
+		r.expires = time.Time{}
+	}
+	if r.deregistration && previous != nil {
+		// The observation stays active when the deregistration fails, unless
+		// it ended before, as Observation.Cancel ends it.
+		r.owner = previous.owner
+	}
+}
+
+// recordTCPPlaintextRequest records req, which is about to be written in
+// plaintext, when the policy accepts no other plaintext response. continuation
+// tells that req is a block-wise continuation of a response. The returned
+// function, called with oscoreMu held, undoes that when req was not sent.
+func (cc *Conn) recordTCPPlaintextRequest(req *pool.Message, key string, continuation bool) (unsent func()) {
+	if cc.oscoreProcessor.PlaintextPolicy() != oscore.PlaintextDisabled {
+		return func() {}
+	}
+	observe, err := req.Options().Observe()
+	registration := err == nil && observe == 0
+	next := &tcpOSCOREPlaintextRequest{
+		consumer: tcpOSCOREDoConsumerOf(req),
+		owner:    cc.oscoreRegistrationOwner(req, registration),
+		observe:  registration,
+		// The next block of a registration registers the observation itself.
+		continuation:   continuation && !registration,
+		deregistration: err == nil && observe == 1,
+		wait:           tcpOSCOREResponseWaitOf(req),
+		expires:        cc.oscoreExpiry(),
+	}
+	cc.oscoreMu.Lock()
+	defer cc.oscoreMu.Unlock()
+	if next.consumer != nil && (next.consumer.conn != cc || next.consumer.returned.Load()) {
+		// The context derives from that of a call that does not await req.
+		next.consumer = nil
+	}
+	previous := cc.oscorePlaintextRequests[key]
+	next.follow(previous)
+	if cc.oscorePlaintextRequests == nil {
+		cc.oscorePlaintextRequests = make(map[string]*tcpOSCOREPlaintextRequest)
+	}
+	cc.oscorePlaintextRequests[key] = next
+	return func() {
+		if cc.oscorePlaintextRequests[key] != next {
+			return
+		}
+		if previous == nil {
+			delete(cc.oscorePlaintextRequests, key)
+			return
+		}
+		cc.oscorePlaintextRequests[key] = previous
+	}
+}
+
+// bindTCPPlaintextResponse returns ctx, of a response with key to request, bound
+// to what it answers: the observation of a registration, if it is known, or the
+// Do that sent request. notification tells that the response is a notification.
+func (cc *Conn) bindTCPPlaintextResponse(
+	ctx context.Context, key string, request *tcpOSCOREPlaintextRequest, notification bool,
+) context.Context {
+	if request.owner != nil && (notification || request.observe || request.wait == nil) {
+		return cc.withTCPOSCOREResponseWait(ctx, key, tcpOSCOREExchange{owner: request.owner}, false)
+	}
+	if notification || request.wait == nil {
+		return ctx
+	}
+	wait := *request.wait
+	if wait.request != nil && request.deregistration {
+		wait.owner = request.owner
+	}
+	return wait.bind(ctx)
+}
+
+// takeTCPPlaintextResponse reports whether response, received in plaintext,
+// may answer a plaintext request with key, and records that it does: once a
+// request that no call awaits got its final response, another plaintext
+// response is not accepted, as a later protected request may use the token.
+// The response to a request that a call awaits is bound to that call.
+func (cc *Conn) takeTCPPlaintextResponse(response *pool.Message, key string) bool {
+	cc.oscoreMu.Lock()
+	defer cc.oscoreMu.Unlock()
+	if !cc.awaitsTCPPlaintextResponseLocked(key, cc.now()) {
+		return false
+	}
+	request := cc.oscorePlaintextRequests[key]
+	notification := response.HasOption(message.Observe) && (request.observe || request.deregistration)
+	response.SetContext(cc.bindTCPPlaintextResponse(response.Context(), key, request, notification))
+	if notification {
+		request.observed = request.observed || request.observe
+		return true
+	}
+	if !request.continuation {
+		request.observe, request.observed = false, false
+	}
+	request.continuation = false
+	request.expires = time.Time{}
+	if !cc.awaitsTCPPlaintextResponseLocked(key, cc.now()) {
+		delete(cc.oscorePlaintextRequests, key)
+	}
+	return true
+}
+
+// awaitsTCPPlaintextResponseLocked reports whether a plaintext request with
+// key may still get a response, or a notification.
+func (cc *Conn) awaitsTCPPlaintextResponseLocked(key string, now time.Time) bool {
+	request, ok := cc.oscorePlaintextRequests[key]
+	if !ok {
+		return false
+	}
+	if request.owner == nil && request.observed || request.owner != nil && cc.isActiveObservation(key, request.owner) {
+		return true
+	}
+	if request.consumer != nil {
+		return !request.consumer.returned.Load()
+	}
+	return now.Before(request.expires)
+}
+
+func (cc *Conn) expireTCPPlaintextRequestsLocked(now time.Time) {
+	for key := range cc.oscorePlaintextRequests {
+		if !cc.awaitsTCPPlaintextResponseLocked(key, now) {
+			delete(cc.oscorePlaintextRequests, key)
+		}
+	}
 }
 
 // supersedeTCPOSCOREExchanges drops the OSCORE state that earlier protected
@@ -939,7 +1644,13 @@ func (cc *Conn) supersedeTCPOSCOREExchanges(key string) error {
 	cc.oscoreMu.Lock()
 	defer cc.oscoreMu.Unlock()
 	now := cc.now()
-	if current, ok := cc.oscoreExchanges[key]; ok {
+	// The entry of an ended observation is kept only for late responses, and
+	// one that got its final response only for that to an Observe
+	// cancellation. The checks below tell whether the latter is awaited: its
+	// requirement ends once the Do that sent it returns, or it expires.
+	current, hadExchange := cc.oscoreExchanges[key]
+	released := current.released || current.registration != nil && current.registration.released.Load()
+	if hadExchange && !released && !current.answered {
 		if current.expires.IsZero() || !now.After(current.expires) ||
 			cc.hasUnexpiredTCPOSCOREResponseRequirementLocked(key, current.exchange, now) ||
 			cc.hasUnexpiredTCPOSCOREResponseRequirementLocked(key, current.cancelExchange, now) {
@@ -949,7 +1660,9 @@ func (cc *Conn) supersedeTCPOSCOREExchanges(key string) error {
 	// A requirement of another exchange, or one left without its exchange,
 	// such as one that a live Do consumer retains with no time limit until
 	// it is released, still awaits a protected response.
-	if cc.oscoreRequiredResponses.Has(key, now) {
+	// That of the current exchange was checked above: when the observation
+	// has ended, nothing awaits the continuation of a response to it.
+	if cc.hasOtherTCPOSCOREResponseRequirementLocked(key, current.exchange, now) {
 		return oscore.ErrTokenInUse
 	}
 	// A Do consumer still awaits the response to a protected request with
@@ -958,7 +1671,7 @@ func (cc *Conn) supersedeTCPOSCOREExchanges(key string) error {
 	if len(cc.oscoreDoConsumers[key]) > 0 {
 		return oscore.ErrTokenInUse
 	}
-	if current, ok := cc.oscoreExchanges[key]; ok {
+	if hadExchange {
 		delete(cc.oscoreExchanges, key)
 		cc.releaseEDHOCMessage3CarriersLocked(key, current.exchange, current.cancelExchange)
 	}
@@ -1004,6 +1717,7 @@ func (cc *Conn) releaseTCPOSCOREBlockwiseConsumer(consumer *tcpOSCOREBlockwiseCo
 	for token, exchanges := range consumer.snapshot() {
 		for exchange := range exchanges {
 			cc.clearTCPOSCOREResponseRequirementLocked(token, exchange)
+			cc.startTCPOSCORECancellationExpiryLocked(token, exchange)
 		}
 		if current, exists := cc.oscoreExchanges[token]; exists {
 			if _, isConsumerExchange := exchanges[current.exchange]; isConsumerExchange && !current.observe {
@@ -1041,6 +1755,7 @@ func (cc *Conn) releaseTCPOSCOREResponseRequirement(req *pool.Message) {
 	key := oscore.ExchangeTrackerKey(req.Token())
 	cc.oscoreMu.Lock()
 	cc.clearTCPOSCOREResponseRequirementLocked(key, exchange)
+	cc.startTCPOSCORECancellationExpiryLocked(key, exchange)
 	if current, exists := cc.oscoreExchanges[key]; exists &&
 		current.exchange == exchange && !current.observe {
 		delete(cc.oscoreExchanges, key)
@@ -1326,6 +2041,7 @@ func (cc *Conn) CheckExpirations(now time.Time) {
 	cc.oscoreMu.Lock()
 	cc.expireTCPOSCOREExchangesLocked(now)
 	cc.expireTCPOSCOREResponseRequirementsLocked(now)
+	cc.expireTCPPlaintextRequestsLocked(now)
 	cc.oscoreMu.Unlock()
 }
 
@@ -1339,9 +2055,14 @@ func (cc *Conn) expireTCPOSCOREExchangesLocked(now time.Time) {
 			exchange.cancelContext = nil
 			exchange.cancelExchange = oscore.Exchange{}
 			exchange.cancelExpires = time.Time{}
+			if exchange.answered {
+				// Only the cancellation kept the entry.
+				delete(cc.oscoreExchanges, token)
+				continue
+			}
 			cc.oscoreExchanges[token] = exchange
 		}
-		if !exchange.expires.IsZero() && !now.Before(exchange.expires) &&
+		if !exchange.expires.IsZero() && !now.Before(exchange.expires) && !exchange.pendingCancellation(now) &&
 			!cc.hasUnexpiredTCPOSCOREResponseRequirementLocked(token, exchange.exchange, now) &&
 			!cc.hasUnexpiredTCPOSCOREResponseRequirementLocked(token, exchange.cancelExchange, now) {
 			exchange.exchange.Abandoned()
@@ -1350,6 +2071,16 @@ func (cc *Conn) expireTCPOSCOREExchangesLocked(now time.Time) {
 			delete(cc.oscoreExchanges, token)
 		}
 	}
+}
+
+// hasOtherTCPOSCOREResponseRequirementLocked reports whether a protected
+// response with key other than that to exchange is still required at now.
+func (cc *Conn) hasOtherTCPOSCOREResponseRequirementLocked(key string, exchange oscore.Exchange, now time.Time) bool {
+	if !cc.oscoreRequiredResponses.Has(key, now) {
+		return false
+	}
+	_, ok := cc.oscoreRequiredResponses[key][exchange]
+	return !ok || len(cc.oscoreRequiredResponses[key]) > 1
 }
 
 func (cc *Conn) hasUnexpiredTCPOSCOREResponseRequirementLocked(
@@ -1388,15 +2119,25 @@ func (cc *Conn) NetConn() net.Conn {
 	return cc.session.NetConn()
 }
 
+// requestContextOrBackground returns the context of req, or
+// context.Background when req has none.
+func requestContextOrBackground(req *pool.Message) context.Context {
+	if ctx := req.Context(); ctx != nil {
+		return ctx
+	}
+	return context.Background()
+}
+
 // DoObserve subscribes for every change with request.
 func (cc *Conn) doObserve(req *pool.Message, observeFunc func(req *pool.Message)) (client.Observation, error) {
 	// The registration is answered, or failed, once this returns: see do.
 	defer cc.abandonEDHOCMessage3(req.Token())
-	requestContext := req.Context()
-	if requestContext == nil {
-		requestContext = context.Background()
-	}
-	req.SetContext(context.WithValue(requestContext, tcpOSCORERequestConsumerKey{}, true))
+	originalContext := req.Context()
+	req.SetContext(context.WithValue(requestContextOrBackground(req), tcpOSCORERequestConsumerKey{}, true))
+	// The observation does not keep req, which belongs to the caller, who
+	// may send it again: it must not stay marked as a request that a
+	// consumer waits for.
+	defer req.SetContext(originalContext)
 	return cc.observeManaged(req, func() (client.Observation, error) {
 		obs, err := cc.observationHandler.NewObservation(req, observeFunc)
 		if err != nil {
@@ -1445,6 +2186,10 @@ func (cc *Conn) releaseOSCOREObservationLocked(key string, observation any) {
 			return exchange.IsObserve()
 		})
 		delete(cc.oscoreRegistrationOwners, key)
+		if request, ok := cc.oscorePlaintextRequests[key]; ok && request.observe && request.owner == nil {
+			// An observation registered in plaintext with WriteMessage.
+			delete(cc.oscorePlaintextRequests, key)
+		}
 	} else {
 		cc.removeOSCORERegistrationRequirementsLocked(key, observation)
 	}
@@ -1452,15 +2197,34 @@ func (cc *Conn) releaseOSCOREObservationLocked(key string, observation any) {
 	if !ok || !exchange.observe || observation != nil && !releasedWithOSCOREObservation(exchange.owner, observation) {
 		return
 	}
-	if exchange.cancelContext == nil {
-		delete(cc.oscoreExchanges, key)
-		cc.releaseEDHOCMessage3CarriersLocked(key, exchange.exchange)
-		cc.oscoreRequiredResponses.Remove(key, exchange.exchange)
-		return
-	}
+	// The entry is kept until it expires, not deleted: Observation.Cancel
+	// releases the observation before it sends the Observe cancellation,
+	// which must find the registration (see writeProtectedRequest), so that
+	// the final response of the registration that may still arrive before the
+	// response to the cancellation is verified, and leaves the entry for that
+	// response (see updateTCPOSCOREExchangeResponse).
+	// Requests held back while the registration carries EDHOC message_3 do
+	// not wait for that expiry.
+	cc.releaseEDHOCMessage3CarriersLocked(key, exchange.exchange)
 	expires := cc.oscoreObserveCancelExpiry()
+	exchange.released = true
+	if exchange.registration != nil && (exchange.owner != nil || observation == nil) {
+		// A registration without an owner, e.g. one sent with Do, is not
+		// marked for the release of a known observation, which may come late,
+		// after that registration took the token: the responses to it would
+		// be dropped, while its caller waits for them.
+		exchange.registration.released.Store(true)
+	}
 	exchange.expires = expires
-	exchange.cancelExpires = expires
+	if exchange.cancelContext != nil {
+		// A cancellation that a Do still waits for does not expire before the
+		// Do ends (see startTCPOSCORECancellationExpiryLocked).
+		if !exchange.cancelExpires.IsZero() || !cc.isTCPOSCOREResponseAwaitedLocked(key, exchange.cancelExchange) {
+			exchange.cancelExpires = expires
+		}
+	} else {
+		cc.oscoreRequiredResponses.Remove(key, exchange.exchange)
+	}
 	cc.oscoreExchanges[key] = exchange
 }
 
@@ -1649,7 +2413,9 @@ func (cc *Conn) ProcessReceivedMessageWithHandler(req *pool.Message, handler Han
 
 func (cc *Conn) processReceivedMessageWithHandler(req *pool.Message, handler HandlerFunc) {
 	generation := req.Generation()
-	reqIsRequest := codes.IsRequestClassCode(req.Code())
+	// As the session classified it: a message of a reserved class is
+	// handled as a request, see requiresOSCORERequestProcessing.
+	reqIsRequest := requiresOSCORERequestProcessing(req.Code())
 	requestObserve, requestObserveErr := req.Observe()
 	requestToken := oscore.ExchangeTrackerKey(req.Token())
 	reqContext := req.Context()
@@ -1686,11 +2452,12 @@ func (cc *Conn) processReceivedMessageWithHandler(req *pool.Message, handler Han
 // shouldWriteHandlerMessage reports whether the message with code that a
 // handler set is written. Handling a received response, only a request (the
 // next block of a block-wise transfer) or a signal is. Handling a request, a
-// message with a request code is not a response (RFC 7252 §5.2), so, as over
-// UDP, it is reported and not sent. Nor is a message with code 0.00: over TCP
-// there is no acknowledgement for it to be (RFC 8323 §2), and the peer ignores
-// it (RFC 8323 §3.4), so a response the No-Response option suppressed sends
-// nothing even if the handler modified the message afterwards.
+// message with a request code is not a response (RFC 7252 §5.2), so it is
+// reported and not sent; a reply with a code of a reserved class is replaced
+// with 5.00 before. Nor is a message with code 0.00: over TCP there is no
+// acknowledgement for it to be (RFC 8323 §2), and the peer ignores it (RFC
+// 8323 §3.4), so a response the No-Response option suppressed sends nothing
+// even if the handler modified the message afterwards.
 func (cc *Conn) shouldWriteHandlerMessage(reqIsRequest bool, code codes.Code) bool {
 	if !reqIsRequest {
 		return codes.IsRequestClassCode(code) || isTCPSignalCode(code)
@@ -1698,11 +2465,56 @@ func (cc *Conn) shouldWriteHandlerMessage(reqIsRequest bool, code codes.Code) bo
 	if code == codes.Empty {
 		return false
 	}
-	if codes.IsRequestClassCode(code) {
+	if !codes.IsResponseClassCode(code) && !isTCPSignalCode(code) {
+		// A request code, or a code of a reserved class, is not a response
+		// code.
 		cc.Session().errors(fmt.Errorf("cannot reply to %v with %v: a response needs a response code", cc.RemoteAddr(), code))
 		return false
 	}
 	return true
+}
+
+// isReservedCodeClass reports whether code has a reserved class, 1.xx, 6.xx
+// or 7.xx (RFC 7252 §12.1), and is not an assigned signal (RFC 8323 §5).
+func isReservedCodeClass(code codes.Code) bool {
+	return code != codes.Empty && !codes.IsRequestClassCode(code) && !codes.IsResponseClassCode(code) && !isTCPSignalCode(code)
+}
+
+// replacingReservedClassReplies returns handler, wrapped so that a reply to a
+// request with a code of a reserved class, which is not a response (RFC 7252
+// §12.1), is reported and replaced with 5.00 (Internal Server Error) without
+// options or payload, as the handler had set it with SetResponse. It is
+// replaced before block-wise and OSCORE process the reply, so the peer gets an
+// answer, protected as any response to an OSCORE request, unless its
+// No-Response option suppresses 5.xx; the connection goes on. Only the
+// handler of the configuration is wrapped: a handler passed to
+// ProcessReceivedMessageWithHandler gets no replacement.
+func (cc *Conn) replacingReservedClassReplies(handler HandlerFunc) HandlerFunc {
+	if handler == nil {
+		return nil
+	}
+	return func(w *responsewriter.ResponseWriter[*Conn], r *pool.Message) {
+		reqIsRequest := requiresOSCORERequestProcessing(r.Code())
+		handler(w, r)
+		replaceReservedClassReply(w, reqIsRequest, cc.RemoteAddr(), func(err error) { cc.Session().errors(err) })
+	}
+}
+
+// replaceReservedClassReply replaces the reply in w; see
+// replacingReservedClassReplies.
+func replaceReservedClassReply(w *responsewriter.ResponseWriter[*Conn], reqIsRequest bool, peer net.Addr, report func(error)) {
+	msg := w.Message()
+	if !reqIsRequest || !msg.IsModified() || !isReservedCodeClass(msg.Code()) {
+		return
+	}
+	code := msg.Code()
+	// An error only reports that No-Response suppresses the 5.00, which
+	// SetResponse then discards.
+	if err := w.SetResponse(codes.InternalServerError, message.TextPlain, nil); err != nil {
+		report(fmt.Errorf("cannot reply to %v with %v: a response needs a response code, and No-Response suppresses %v: nothing is sent", peer, code, codes.InternalServerError))
+		return
+	}
+	report(fmt.Errorf("cannot reply to %v with %v: a response needs a response code, %v is sent instead", peer, code, codes.InternalServerError))
 }
 
 // writeHandlerMessage writes the message a handler set and closes the
@@ -1723,13 +2535,17 @@ func (cc *Conn) writeHandlerMessage(msg *pool.Message, reqIsRequest, hasRequestB
 	exchangeContext := msg.Context()
 	var err error
 	if cc.oscoreProcessor != nil && !hasRequestBinding &&
-		codes.IsRequestClassCode(msg.Code()) {
+		requiresOSCORERequestProcessing(msg.Code()) {
 		err = cc.writeMessage(msg)
 	} else {
 		err = cc.Session().WriteMessage(msg)
 	}
 	if err != nil {
 		if continuesExchange && exchangeAbandonedBeforeWrite(exchangeContext, err) {
+			return
+		}
+		if continuesExchange && errors.Is(err, errTCPOSCOREContinuationOfReleasedExchange) {
+			// Nothing was written.
 			return
 		}
 		if errors.Is(err, coapNet.ErrWriteShutdown) {
@@ -1896,10 +2712,53 @@ func (cc *Conn) handleResponse(w *responsewriter.ResponseWriter[*Conn], r *pool.
 		h(w, r)
 		return
 	}
+	if answersNoRequestInFlight(r.Context()) {
+		// It answers no request in flight, and no observation (see
+		// tcpOSCOREResponseWait): a later observation that reuses the
+		// token must not take it either. The rest of a response to a Do
+		// that returned, which block-wise transfer fetched, is not passed
+		// on: the observation handler drops it.
+		cc.handleUnmatchedResponse(w, r)
+		return
+	}
+	if owner, ok := verifiedTCPOSCOREObservation(r); ok {
+		// A later observation that took the token since the check above
+		// does not take it either.
+		cc.observationHandler.HandleNotificationOfOrNext(w, r, owner)
+		return
+	}
 	cc.observationHandler.Handle(w, r)
 }
 
+// answersNoRequestInFlight reports whether ctx, the context of a received
+// response, marks it as answering no request in flight (see
+// tcpOSCOREResponseWait), excluding the rest of a response to a Do that
+// returned, as handle does.
+func answersNoRequestInFlight(ctx context.Context) bool {
+	return observationinstance.ReturnedDo(ctx) && !observationinstance.ForNoObservation(ctx)
+}
+
+// handleUnmatchedResponse passes r, a response that answers no request in
+// flight and no observation, to the handler of the connection, as the
+// observation handler passes on a response it does not match.
+func (cc *Conn) handleUnmatchedResponse(w *responsewriter.ResponseWriter[*Conn], r *pool.Message) {
+	if cc.unmatchedResponseHandler != nil {
+		cc.unmatchedResponseHandler(w, r)
+	}
+}
+
 func (cc *Conn) handle(w *responsewriter.ResponseWriter[*Conn], r *pool.Message) {
+	if codes.IsResponseClassCode(r.Code()) && answersNoRequestInFlight(r.Context()) {
+		// A response that answers no request in flight goes to the handler
+		// of the connection before block-wise transfer pairs it with the
+		// request of a later Do that reuses the token (see
+		// tcpOSCOREResponseWait). handleResponse checks again as it takes the
+		// handler, and block-wise transfer as it looks up the request. It is
+		// delivered as received, unassembled: a block of a Block2 response
+		// fetches no other block, as no request in flight owns the rest.
+		cc.handleUnmatchedResponse(w, r)
+		return
+	}
 	if cc.blockWise != nil && cc.peerBlockWiseTranferEnabled.Load() {
 		cc.blockWise.Handle(w, r, cc.blockwiseSZX, cc.Session().maxMessageSize, cc.RemoteAddr(), cc.blockwiseHandle)
 		return

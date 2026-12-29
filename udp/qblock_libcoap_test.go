@@ -228,7 +228,7 @@ func startQLibcoapServer(t *testing.T, binary string, enabled bool, sizes ...blo
 		stopQLibcoapServer(t, done, &exited, cancel, log)
 	})
 	addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
-	waitQLibcoapServer(t, addr, done, &exited, log)
+	waitQLibcoapServer(t, addr, cmd.Process.Pid, done, &exited, log)
 	return addr
 }
 
@@ -283,10 +283,17 @@ func stopQLibcoapServer(t *testing.T, done <-chan error, exited *bool, cancel co
 	}
 }
 
-func waitQLibcoapServer(t *testing.T, addr string, done <-chan error, exited *bool, log *boundedCommandLog) {
+// debugf adds a line with the time to the log, which is printed on failure. The
+// time has the format of libcoap's log.
+func (l *boundedCommandLog) debugf(format string, args ...any) {
+	_, _ = fmt.Fprintf(l, "%s TEST %s\n", time.Now().Format("Jan 02 15:04:05.000"), fmt.Sprintf(format, args...))
+}
+
+func waitQLibcoapServer(t *testing.T, addr string, pid int, done <-chan error, exited *bool, log *boundedCommandLog) {
 	t.Helper()
+	log.debugf("libcoap server started: pid=%d addr=%s", pid, addr)
 	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
+	for probe := 1; time.Now().Before(deadline); probe++ {
 		select {
 		case err := <-done:
 			*exited = true
@@ -296,9 +303,12 @@ func waitQLibcoapServer(t *testing.T, addr string, done <-chan error, exited *bo
 		// An ICMP port-unreachable before libcoap binds fails the probe; each
 		// readiness attempt uses a fresh connection.
 		cc, err := udp.Dial(addr, options.WithErrors(func(err error) {
-			_, _ = fmt.Fprintf(log, "readiness probe: %v\n", err)
+			log.debugf("readiness probe %d: %v", probe, err)
+		}), options.WithDebug(func(format string, args ...any) {
+			log.debugf("readiness probe %d: %s", probe, fmt.Sprintf(format, args...))
 		}))
 		require.NoError(t, err)
+		log.debugf("readiness probe %d: client address %v", probe, cc.LocalAddr())
 		probeCtx, cancelProbe := context.WithTimeout(context.Background(), 100*time.Millisecond)
 		resp, probeErr := cc.Get(probeCtx, "/.well-known/core")
 		cancelProbe()
@@ -307,10 +317,11 @@ func waitQLibcoapServer(t *testing.T, addr string, done <-chan error, exited *bo
 			require.NoError(t, cc.Close())
 			return
 		}
+		log.debugf("readiness probe %d: no response: %v", probe, probeErr)
 		require.NoError(t, cc.Close())
 		time.Sleep(10 * time.Millisecond)
 	}
-	t.Fatalf("libcoap server did not become ready:\n%s", log.String())
+	t.Fatalf("libcoap server did not become ready:\n%s\n%s", log.String(), describeQLibcoapServer(addr, pid))
 }
 
 func qSecureAddr(t *testing.T, addr string, secure bool) string {

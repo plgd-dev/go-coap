@@ -5,12 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"sync"
 	"time"
 
 	"github.com/plgd-dev/go-coap/v3/internal/acceptloop"
+	"github.com/plgd-dev/go-coap/v3/internal/connserver"
 	"github.com/plgd-dev/go-coap/v3/internal/queuefull"
-	"github.com/plgd-dev/go-coap/v3/internal/stoponcancel"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
 	coapNet "github.com/plgd-dev/go-coap/v3/net"
@@ -28,6 +27,38 @@ import (
 // listeners do, lets Serve return when the listener is closed then; with any
 // other listener Serve returns only once a connection frees a slot or Stop is
 // called.
+//
+// An error of AcceptWithContext that matches coapNet.ErrListenerIsClosed,
+// and is neither a DTLSAcceptError nor a DTLSConnectionAttemptError, means
+// that the listener is closed: Serve returns. Any other error is reported,
+// and the next accept waits (5 ms, doubling up to 1 s), unless it is a
+// coapNet.DTLSConnectionAttemptError, whatever it wraps: one connection
+// attempt caused it, so it is reported, at most 10 times in a fixed window of
+// a second (so up to 20 within a second that spans two windows), and the next
+// accept follows at once. The number of refusals not reported is reported
+// with the next refusal that is, or when Serve returns. The coapNet DTLS
+// listeners return that error for an attempt that pion/dtls v3 refused.
+//
+// A custom listener must mark the error of an attempt that one peer caused,
+// such as one that the OnConnectionAttempt callback of pion/dtls v3 refused,
+// by returning nil, &coapNet.DTLSConnectionAttemptError{Err: err}. Serve used
+// to retry every such error at once; an unmarked one is now taken for a
+// failure of the listener, so the next accept waits, and peers that keep
+// being refused stretch that wait to 1 s between the accepts of all peers of
+// the listener.
+//
+// coapNet.ErrListenerIsClosed is io.EOF: a custom listener that returns an
+// io.EOF of one peer unwrapped, or wrapped without
+// DTLSConnectionAttemptError, stops the server, so it returns
+// coapNet.DTLSConnectionAttemptError{Err: err} for it. A DTLSAcceptError is
+// only returned by the coapNet DTLS listeners themselves, for a failed
+// listener: it is reported and retried after the wait. Done, if the listener
+// has it, also ends that wait; otherwise a listener closed during it is
+// noticed only at the next accept.
+//
+// Close must not call Stop of the server, nor wait for the connections or
+// handlers of the server: Stop waits for that Close, so both would deadlock
+// (see Server.Stop).
 type Listener interface {
 	Close() error
 	AcceptWithContext(ctx context.Context) (net.Conn, error)
@@ -47,10 +78,14 @@ type Server struct {
 	cfg    *Config
 
 	reportCloseError func(error)
-	listenMutex      sync.Mutex
-	listen           Listener
-	// served is set by the first Serve: a server serves once (ErrServerClosed).
-	served bool
+	// refusals bounds how often refused connection attempts are reported.
+	// Only the accept loop uses it, and a server serves once.
+	refusals refusalReports
+	// connectionServed, when set by a test before Serve, is called last by
+	// serveConnection, as it returns.
+	connectionServed func()
+	// core serves the listener once and closes it.
+	core connserver.Server
 }
 
 // A Option sets options such as credentials, codec and keepalive parameters, etc.
@@ -93,7 +128,8 @@ func New(opt ...Option) *Server {
 	// assign updated func to cfg.errors so cfg.handler also uses the updated error handler
 	cfg.Errors = func(err error) {
 		var acceptErr *coapNet.DTLSAcceptError
-		if !errors.As(err, &acceptErr) && coapNet.IsCancelOrCloseError(err) {
+		var attemptErr *coapNet.DTLSConnectionAttemptError
+		if !errors.As(err, &acceptErr) && !errors.As(err, &attemptErr) && coapNet.IsCancelOrCloseError(err) {
 			// this error was produced by cancellation context or closing connection.
 			return
 		}
@@ -108,67 +144,127 @@ func New(opt ...Option) *Server {
 	}
 }
 
-func (s *Server) checkAndSetListener(l Listener) error {
-	s.listenMutex.Lock()
-	defer s.listenMutex.Unlock()
-	// A server serves once: the end of Serve stops it for good.
-	if s.served || s.ctx.Err() != nil {
-		return ErrServerClosed
-	}
-	s.served = true
-	s.listen = l
-	return nil
-}
-
-func (s *Server) popListener() Listener {
-	s.listenMutex.Lock()
-	defer s.listenMutex.Unlock()
-	l := s.listen
-	s.listen = nil
-	return l
-}
-
-func (s *Server) checkAcceptError(err error) bool {
+// checkAcceptError returns what the accept loop does after an accept that
+// returned err. An error that one connection attempt caused, such as one
+// refused by the OnConnectionAttempt callback of pion/dtls v3, is reported,
+// at most refusalReportBurst times per refusalReportInterval, and retried
+// without a wait (acceptloop.Continue): the next Accept waits for another
+// attempt. The error handler runs in the accept loop, so a slow one still
+// delays accepting the connections of all peers. Any other
+// error of an open listener, such as a DTLSAcceptError after its socket
+// failed, may persist: it is reported, and the next accept waits
+// (acceptloop.Backoff), which also bounds how often it is reported.
+func (s *Server) checkAcceptError(err error) acceptloop.Action {
 	if err == nil {
-		return true
+		return acceptloop.Continue
 	}
+	var attemptErr *coapNet.DTLSConnectionAttemptError
 	var acceptErr *coapNet.DTLSAcceptError
 	switch {
+	case s.ctx.Err() != nil:
+		// The server stops: the error that ends Accept is not reported.
+		return s.stopAccepting()
+	case errors.As(err, &attemptErr):
+		// Checked first: the error of a refused attempt may wrap any error,
+		// also a closed connection or a DTLSAcceptError of another
+		// operation. A refusal costs a peer one datagram, so the reports are
+		// rate-limited, unlike those of failed handshakes.
+		s.reportRefusal(time.Now(), err)
+		return acceptloop.Continue
 	case errors.As(err, &acceptErr):
-		s.cfg.Errors(fmt.Errorf("cannot accept connection: %w", err))
-		return true
+		// The listener is still open, even if the error wraps io.EOF or
+		// net.ErrClosed: reported, and retried after a backoff below.
 	case errors.Is(err, coapNet.ErrListenerIsClosed):
-		s.Stop()
-		return false
-	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
-		select {
-		case <-s.ctx.Done():
-		default:
-			s.cfg.Errors(fmt.Errorf("cannot accept connection: %w", err))
-			return true
-		}
-		return false
-	default:
-		return true
+		// Only ErrListenerIsClosed: an error that merely wraps net.ErrClosed
+		// may come from one attempt of a listener that does not mark it.
+		return s.stopAccepting()
 	}
+	// A DTLSAcceptError, or another error of the listener. Reported without
+	// the filter of close errors: an unmarked error that wraps net.ErrClosed
+	// is retried, so it must not be retried silently.
+	s.reportCloseError(fmt.Errorf("dtls: cannot accept connection: %w", err))
+	return acceptloop.Backoff
+}
+
+// The reports of refused connection attempts: at most refusalReportBurst
+// per refusalReportInterval. A policy that refuses attempts, for example to
+// protect against brute force, may refuse many of them, and each would
+// otherwise be reported.
+const (
+	refusalReportInterval = time.Second
+	refusalReportBurst    = 10
+)
+
+// refusalReports rate-limits the reports of refused connection attempts.
+type refusalReports struct {
+	// windowEnd ends the current interval; reported counts the refusals
+	// reported in it.
+	windowEnd time.Time
+	reported  int
+	// suppressed counts the refusals not reported since the last report.
+	suppressed uint64
+}
+
+// admit reports whether a refusal at now is reported, and if so how many
+// were not reported before it.
+func (r *refusalReports) admit(now time.Time) (report bool, suppressed uint64) {
+	if !now.Before(r.windowEnd) {
+		r.windowEnd = now.Add(refusalReportInterval)
+		r.reported = 0
+	}
+	if r.reported >= refusalReportBurst {
+		r.suppressed++
+		return false, 0
+	}
+	r.reported++
+	suppressed = r.suppressed
+	r.suppressed = 0
+	return true, suppressed
+}
+
+// reportRefusal reports err of a refused connection attempt, unless
+// refusalReportBurst have been reported in the current window of
+// refusalReportInterval. The windows are fixed, so the limit is approximate:
+// up to twice the burst can be reported within an interval that spans two of
+// them. The refusals not reported are counted, and the count is reported
+// only with the next refusal that is reported, or by flushRefusals when
+// Serve returns.
+func (s *Server) reportRefusal(now time.Time, err error) {
+	report, suppressed := s.refusals.admit(now)
+	if !report {
+		return
+	}
+	if suppressed > 0 {
+		s.cfg.Errors(fmt.Errorf("cannot accept connection: %w (%d more refused connection attempts not reported)", err, suppressed))
+		return
+	}
+	s.cfg.Errors(fmt.Errorf("cannot accept connection: %w", err))
+}
+
+// flushRefusals reports the number of refused connection attempts that were
+// not reported, if any. Serve calls it last, once the accept loop has
+// returned, the server has stopped and its connections have finished.
+func (s *Server) flushRefusals() {
+	if suppressed := s.refusals.suppressed; suppressed > 0 {
+		s.refusals.suppressed = 0
+		s.cfg.Errors(fmt.Errorf("cannot accept connection: %d more refused connection attempts not reported", suppressed))
+	}
+}
+
+// stopAccepting stops the server, and so the accept loop.
+func (s *Server) stopAccepting() acceptloop.Action {
+	s.Stop()
+	return acceptloop.Stop
 }
 
 func (s *Server) serveConnection(connections *connections.Connections, rw net.Conn) {
+	if s.connectionServed != nil {
+		defer s.connectionServed()
+	}
 	inactivityMonitor := s.cfg.CreateInactivityMonitor()
-	requestMonitor := s.cfg.RequestMonitor
-	dtlsConn := coapNet.NewDTLSServerConn(rw, func(err error) {
-		s.reportCloseError(fmt.Errorf("dtls: %v: %w", rw.RemoteAddr(), err))
-	})
-	cc := s.createConn(dtlsConn, inactivityMonitor, requestMonitor)
-	if s.cfg.OnNewConn != nil {
-		s.cfg.OnNewConn(cc)
-	}
-	connections.Store(cc)
-	defer connections.Delete(cc)
-
-	if err := cc.Run(); err != nil {
-		s.cfg.Errors(fmt.Errorf("%v: %w", cc.RemoteAddr(), err))
-	}
+	dtlsConn := coapNet.NewDTLSServerConn(rw, connserver.CloseErrors(s.reportCloseError, "dtls", rw))
+	cc := s.createConn(dtlsConn, inactivityMonitor, s.cfg.RequestMonitor)
+	connserver.ServeConn(connections, cc, s.cfg.OnNewConn, s.cfg.Errors)
 }
 
 // Serve accepts connections from l and serves them until Stop is called, the
@@ -189,47 +285,36 @@ func (s *Server) Serve(l Listener) error {
 		return errors.New("invalid blockwiseSZX")
 	}
 
-	err := s.checkAndSetListener(l)
-	if err != nil {
-		return err
-	}
-	defer func() {
-		s.Stop()
-	}()
-	// A cancelled server context stops the server as Stop does: Accept does
-	// not watch the context while it waits, so the listener must be closed to
-	// wake it. Serve waits for that Stop, so it reports nothing once Serve has
-	// returned.
-	defer stoponcancel.Start(s.ctx, s.Stop)()
-	var wg sync.WaitGroup
-	defer wg.Wait()
-
-	connections := connections.New()
-	s.cfg.PeriodicRunner(func(now time.Time) bool {
-		connections.CheckExpirations(now)
-		return s.ctx.Err() == nil
-	})
-	defer connections.Close()
-
-	serve := func(rw net.Conn) { s.serveConnection(connections, rw) }
-	acceptloop.Run(s.ctx, l, &wg, acceptloop.Config{Limits: s.cfg.acceptLimits(), CheckAcceptError: s.checkAcceptError, Errors: s.cfg.Errors, Serve: serve})
-	return nil
+	cfg := s.cfg.serveConfig()
+	cfg.Stop = s.Stop
+	cfg.CheckAcceptError = s.checkAcceptError
+	cfg.ServeConn = s.serveConnection
+	// The count of refusals not reported is reported last, once the server
+	// has stopped and its connections have finished, so an error handler
+	// that blocks on it holds up only the return of Serve.
+	cfg.Finished = s.flushRefusals
+	return s.core.Serve(s.ctx, l, cfg)
 }
 
 // Stop stops the server without waiting for Serve to return: it cancels the
 // server context, which refuses a later Serve (ErrServerClosed), and closes the
 // listener. Stop may be called repeatedly and concurrently. Only the first call
-// closes the listener, and unlike the UDP server's Stop, the other calls do not
-// wait for that close to finish.
+// closes the listener, and every call returns only once that close has
+// finished. Stop does not wait for a close of the listener that the
+// application started itself. For DTLS the UDP socket stays open until Serve
+// has also closed the accepted connections, so the port is free only once
+// Serve has returned. The Close of the listener passed to Serve must not call
+// Stop: that Stop would wait for the close it runs in and deadlock. Nor may
+// that Close wait for the connections or handlers of this server: a handler
+// that calls Stop while another Stop is closing the listener waits for that
+// Close, which would wait for the handler.
 func (s *Server) Stop() {
+	// Cancelling the context starts the Stop of the stoponcancel watcher of
+	// Serve, which may win the race for the listener. Every Stop therefore
+	// waits here for the first close; nothing in the close calls back into
+	// Stop, so a Stop called from Serve cannot deadlock on it.
 	s.cancel()
-	l := s.popListener()
-	if l == nil {
-		return
-	}
-	if err := l.Close(); err != nil {
-		s.cfg.Errors(fmt.Errorf("cannot close listener: %w", err))
-	}
+	s.core.CloseListener()
 }
 
 // receivedMessageQueueSize is the size of the received message queue of a
@@ -255,6 +340,7 @@ func (s *Server) createConn(connection *coapNet.Conn, inactivityMonitor udpClien
 			)
 			bw.SetReceivingMessagesCacheMaxEntries(s.cfg.BlockwiseReceivingMessagesCacheMaxEntries)
 			bw.SetMaxReceiveBodySize(s.cfg.BlockwiseMaxReceiveBodySize)
+			bw.SetMaxReceiveResponseBodySize(s.cfg.BlockwiseMaxReceiveResponseBodySize)
 			bw.SetRequireBlock2ETag(s.cfg.BlockwiseRequireBlock2ETag)
 			bw.SetSendingMessagesCacheMaxEntries(s.cfg.BlockwiseSendingMessagesCacheMaxEntries)
 			return bw

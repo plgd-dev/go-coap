@@ -438,12 +438,33 @@ func uint32OptionValue(id OptionID, value uint32) uint32 {
 	return value
 }
 
+// encodeUint32Option encodes value for the uint option id into buf. A value
+// that needs more bytes than the option allows is rejected with
+// ErrInvalidValueLength: the receiver would drop or reject such an option
+// as unrecognized (RFC 7252 section 5.4.3). A value shorter than the option
+// requires, e.g. a Hop-Limit of 0, is not rejected. Unknown options and options
+// of another format are not checked.
+func encodeUint32Option(buf []byte, id OptionID, value uint32) (int, error) {
+	value = uint32OptionValue(id, value)
+	if def, ok := CoapOptionDefs[id]; ok && def.ValueFormat == ValueUint {
+		// The encoded length is checked before the buffer size, as
+		// SetBytes checks the value length first: without a buffer,
+		// EncodeUint32 only returns the length that value needs.
+		if encLen, _ := EncodeUint32(nil, value); encLen > int(def.MaxLen) {
+			return -1, ErrInvalidValueLength
+		}
+	}
+	return EncodeUint32(buf, value)
+}
+
 // AddUint32 appends uint32 option to options.
 //
 // Returns modified options, number of used buf bytes and error if occurs.
 // Only the 24 least significant bits of an Observe value are used.
+// A value too long for a known uint option is rejected with
+// ErrInvalidValueLength.
 func (options Options) AddUint32(buf []byte, id OptionID, value uint32) (Options, int, error) {
-	enc, err := EncodeUint32(buf, uint32OptionValue(id, value))
+	enc, err := encodeUint32Option(buf, id, value)
 	if err != nil {
 		return options, enc, err
 	}
@@ -455,8 +476,10 @@ func (options Options) AddUint32(buf []byte, id OptionID, value uint32) (Options
 //
 // Returns modified options, number of used buf bytes and error if occurs.
 // Only the 24 least significant bits of an Observe value are used.
+// A value too long for a known uint option is rejected with
+// ErrInvalidValueLength.
 func (options Options) SetUint32(buf []byte, id OptionID, value uint32) (Options, int, error) {
-	enc, err := EncodeUint32(buf, uint32OptionValue(id, value))
+	enc, err := encodeUint32Option(buf, id, value)
 	if err != nil {
 		return options, enc, err
 	}
@@ -632,7 +655,11 @@ func (options Options) Remove(id OptionID) Options {
 
 // Marshal marshals options to buf.
 //
-// Returns the number of used buf bytes.
+// Returns the number of used buf bytes. With a buf that is too short it
+// returns the number of bytes needed and ErrTooSmall. The options must be
+// sorted by ID, as Add and Set keep them; otherwise Marshal returns
+// ErrOptionsNotSorted. A value longer than an option can carry gets
+// ErrInvalidValueLength.
 func (options Options) Marshal(buf []byte) (int, error) {
 	previousID := OptionID(0)
 	length := 0

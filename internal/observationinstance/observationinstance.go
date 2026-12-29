@@ -97,5 +97,132 @@ func ReturnedDo(ctx context.Context) bool {
 		return false
 	}
 	binding, _ := ctx.Value(noObservationKey{}).(doBinding)
-	return binding.do != nil && binding.do.Returned()
+	if binding.do != nil && binding.do.Returned() {
+		return true
+	}
+	exchange, _ := ctx.Value(exchangeKey{}).(doBinding)
+	return exchange.do != nil && exchange.do.Returned()
+}
+
+// ExpiringDo is a Do that may tell that the deadline of its request has
+// passed. Expired reports what Returned will once a Do whose deadline has
+// passed has returned as well: until the goroutine of the Do wakes up, it may
+// still take a response, although the block-wise layer no longer has its
+// request.
+type ExpiringDo interface {
+	Do
+	Expired() bool
+}
+
+// ExpiredDo reports whether the Do of the exchange that ctx is marked with by
+// WithExchange has expired (see ExpiringDo).
+func ExpiredDo(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	exchange, _ := ctx.Value(exchangeKey{}).(doBinding)
+	do, ok := exchange.do.(ExpiringDo)
+	return ok && do.Expired()
+}
+
+// registrationAnswerKey is the key of the value set by WithRegistrationAnswer.
+type registrationAnswerKey struct{}
+
+// WithRegistrationAnswer returns ctx marked as that of a response that the
+// transport verified as an answer to the registration of an observation, or to
+// a block-wise continuation of such an answer, and not to a later request with
+// its token, e.g. the deregistration that Cancel waits for. The mark only
+// tells the two apart: unlike WithExchange, it does not tell whether the
+// response still answers a request in flight.
+func WithRegistrationAnswer(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, registrationAnswerKey{}, true)
+}
+
+// AnswersRegistration reports whether ctx is marked by WithRegistrationAnswer.
+func AnswersRegistration(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	marked, _ := ctx.Value(registrationAnswerKey{}).(bool)
+	return marked
+}
+
+// returnedDo is a Do that has returned.
+type returnedDo struct{}
+
+func (returnedDo) Returned() bool { return true }
+
+// WithReturnedExchange returns ctx marked by WithExchange for a Do that has
+// returned: the response answers no request in flight, even if its Do, which
+// has expired, has not returned yet.
+func WithReturnedExchange(ctx context.Context) context.Context {
+	return WithExchange(ctx, returnedDo{})
+}
+
+// exchangeKey is the key of the value set by WithExchange.
+type exchangeKey struct{}
+
+// WithExchange returns ctx marked as that of a response verified with an
+// exchange that the transport keeps verifiable after the request or the
+// observation it belongs to ended at the client. do reports when that
+// happened: from then on ReturnedDo reports true, and the response answers no
+// request in flight, so a later Do or observation that reuses the token must
+// not take it. Unlike WithoutObservation, the response is delivered as usual
+// until then, also to an observation.
+func WithExchange(ctx context.Context, do Do) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, exchangeKey{}, doBinding{do: do})
+}
+
+type registrationKey struct{}
+
+// Registration is the wait of an Observe registration for its first
+// response, which the block-wise layer ends when it refuses that response.
+type Registration interface {
+	// Fail ends the wait with err, if it still waits.
+	Fail(err error)
+	// Refuse ends the wait with err, the refusal of a notification, unless
+	// the rest of another response is still fetched: that response may
+	// complete the registration, so err, unless one is kept already, is kept
+	// for the last EndFetch. It reports whether it kept err: false if the
+	// wait ended or an earlier refusal is kept.
+	Refuse(err error) bool
+	// BeginFetch tells that the rest of a response that may complete the
+	// registration is being fetched, and reports whether the wait counts it:
+	// one that is unverified, so that anyone may have sent it, is not counted
+	// once Refuse kept an error, or such responses could keep the
+	// registration waiting for good. None is counted once the wait failed.
+	BeginFetch(unverified bool) bool
+	// EndFetch ends one BeginFetch that was counted, once that response was
+	// delivered or will not be. The last one ends the wait with the refusal
+	// kept by Refuse, if any and if it still waits. It neither blocks nor
+	// calls the block-wise layer, so it may be called with a lock held.
+	EndFetch()
+}
+
+// WithRegistration returns ctx with registration, the wait of an Observe
+// registration for its first response. The observation handler of a
+// connection sends a registration itself, not with a Do, so the block-wise
+// layer that refuses the first response reaches the wait through the request
+// of the observation, as a Do through its own request.
+func WithRegistration(ctx context.Context, registration Registration) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, registrationKey{}, registration)
+}
+
+// RegistrationOf returns the registration given to WithRegistration, or nil
+// when ctx has none.
+func RegistrationOf(ctx context.Context) Registration {
+	if ctx == nil {
+		return nil
+	}
+	registration, _ := ctx.Value(registrationKey{}).(Registration)
+	return registration
 }

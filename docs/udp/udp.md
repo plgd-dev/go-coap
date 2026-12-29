@@ -226,6 +226,11 @@ RFC 7252 §4.1 defines an Empty message as the 4-byte header alone, with code
 - A Confirmable message with code 0.00 that is not Empty is not a ping. It is
   a message format error and gets an Empty Reset, like a Confirmable message
   that cannot be decoded.
+- A Confirmable or Non-confirmable message whose code has a reserved class
+  (1.xx, 6.xx or 7.xx) is neither a request nor a response, so it is a message
+  format error (RFC 7252 §4.2, §4.3): a Confirmable one gets an Empty Reset and
+  a Non-confirmable one is silently ignored. It never reaches a handler, with
+  or without OSCORE.
 
 A handler that answers with `codes.Empty` sends an Empty Acknowledgement to a
 Confirmable request. Any token, options or payload it set are dropped. The

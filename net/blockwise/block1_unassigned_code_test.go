@@ -23,7 +23,7 @@ func TestBlock1UnassignedRequestCode(t *testing.T) {
 		handled  bool
 	}{
 		{name: "first of more blocks", num: 0, more: true, wantCode: codes.BadOption},
-		{name: "later block", num: 1, more: false, wantCode: codes.BadOption},
+		{name: "block after the first", num: 1, more: false, wantCode: codes.BadOption},
 		{name: "single block", num: 0, more: false, wantCode: codes.Changed, handled: true},
 	}
 	for _, code := range []codes.Code{codes.Code(8), codes.Code(31)} {
