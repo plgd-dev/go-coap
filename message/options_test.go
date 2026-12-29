@@ -965,6 +965,57 @@ func TestOptionsUint32SettersLimitObserveTo24Bits(t *testing.T) {
 	require.Equal(t, ^uint32(0), got)
 }
 
+func TestOptionsUint32SettersRejectTooLongValues(t *testing.T) {
+	// Values that need more bytes than the option allows would be
+	// dropped or rejected as unrecognized by the receiver
+	// (RFC 7252 section 5.4.3), so the setters reject them up front,
+	// like SetBytes does for string options.
+	for _, tt := range []struct {
+		id    OptionID
+		value uint32
+	}{
+		{URIPort, 70000},
+		{ContentFormat, 70000},
+		{Accept, 70000},
+		{NoResponse, 256},
+		{Block2, 0x1000000},
+	} {
+		options, _, err := make(Options, 0, 2).SetUint32(make([]byte, 4), tt.id, tt.value)
+		require.ErrorIs(t, err, ErrInvalidValueLength, "SetUint32(%v, %d)", tt.id, tt.value)
+		require.Empty(t, options)
+
+		options, _, err = make(Options, 0, 2).AddUint32(make([]byte, 4), tt.id, tt.value)
+		require.ErrorIs(t, err, ErrInvalidValueLength, "AddUint32(%v, %d)", tt.id, tt.value)
+		require.Empty(t, options)
+	}
+
+	// The largest values that fit are still accepted, and so is any value of
+	// an option that is unknown or not a uint.
+	const unknownOption = OptionID(65000)
+	for _, tt := range []struct {
+		id    OptionID
+		value uint32
+	}{
+		{URIPort, 65535},
+		{NoResponse, 255},
+		{Block2, 0xffffff},
+		{Size2, ^uint32(0)},
+		{unknownOption, ^uint32(0)},
+		{ETag, ^uint32(0)},
+	} {
+		for name, set := range map[string]func(Options, []byte, OptionID, uint32) (Options, int, error){
+			"SetUint32": Options.SetUint32,
+			"AddUint32": Options.AddUint32,
+		} {
+			options, _, err := set(make(Options, 0, 2), make([]byte, 4), tt.id, tt.value)
+			require.NoError(t, err, "%v(%v, %d)", name, tt.id, tt.value)
+			got, err := options.GetUint32(tt.id)
+			require.NoError(t, err)
+			require.Equal(t, tt.value, got)
+		}
+	}
+}
+
 func FuzzUnmarshalData(f *testing.F) {
 	f.Fuzz(func(_ *testing.T, input_data []byte) {
 		uoptions := make(Options, 0, 10)

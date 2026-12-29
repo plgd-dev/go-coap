@@ -1048,8 +1048,10 @@ func TestObserveBlock2ContinuationReplyWithUndecodableBlock2(t *testing.T) {
 			block: func(r *pool.Message) { r.SetOptionUint32(message.Block2, 0xffff80) },
 		},
 		{
-			name:  "value past the limit",
-			block: func(r *pool.Message) { r.SetOptionUint32(message.Block2, 0x1000000) },
+			name: "value past the limit",
+			// SetOptionUint32 panics on a value too long for Block2, so write
+			// the raw bytes that a peer could still send.
+			block: func(r *pool.Message) { r.SetOptionBytes(message.Block2, []byte{0x01, 0x00, 0x00, 0x00}) },
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
