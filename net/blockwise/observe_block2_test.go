@@ -1049,9 +1049,8 @@ func TestObserveBlock2ContinuationReplyWithUndecodableBlock2(t *testing.T) {
 		},
 		{
 			name: "value past the limit",
-			// SetOptionUint32 now rejects a value too long for Block2 (and the
-			// pool wrapper panics), so write the raw 4-byte value directly:
-			// this is a malformed option a peer could still send.
+			// SetOptionUint32 panics on a value too long for Block2, so write
+			// the raw bytes that a peer could still send.
 			block: func(r *pool.Message) { r.SetOptionBytes(message.Block2, []byte{0x01, 0x00, 0x00, 0x00}) },
 		},
 	} {

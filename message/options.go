@@ -441,8 +441,9 @@ func uint32OptionValue(id OptionID, value uint32) uint32 {
 // encodeUint32Option encodes value for the uint option id into buf. A value
 // that needs more bytes than the option allows is rejected with
 // ErrInvalidValueLength: the receiver would drop or reject such an option
-// as unrecognized (RFC 7252 section 5.4.3). Unknown options and options of
-// another format are not checked, as in verifyStringOptLen.
+// as unrecognized (RFC 7252 section 5.4.3). A value shorter than the option
+// requires, e.g. a Hop-Limit of 0, is not rejected. Unknown options and options
+// of another format are not checked.
 func encodeUint32Option(buf []byte, id OptionID, value uint32) (int, error) {
 	value = uint32OptionValue(id, value)
 	if def, ok := CoapOptionDefs[id]; ok && def.ValueFormat == ValueUint {
