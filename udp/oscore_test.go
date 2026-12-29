@@ -27,6 +27,7 @@ import (
 	"github.com/plgd-dev/go-coap/v3/net/oscore/proxy"
 	"github.com/plgd-dev/go-coap/v3/net/responsewriter"
 	"github.com/plgd-dev/go-coap/v3/options"
+	"github.com/plgd-dev/go-coap/v3/options/config"
 	"github.com/plgd-dev/go-coap/v3/udp"
 	"github.com/plgd-dev/go-coap/v3/udp/client"
 	"github.com/plgd-dev/go-coap/v3/udp/coder"
@@ -2663,4 +2664,105 @@ func TestReservedClassReplyIsReplacedAndConnectionGoesOn(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, codes.Content, resp.Code())
 	cc.ReleaseMessage(resp)
+}
+
+// TestReservedClassReplyOfProcessorHandlerKeepsConnection checks that a reply
+// with a code of a reserved class, set by a handler that a processor passes to
+// ProcessReceivedMessageWithHandler in place of the configured one, is
+// replaced with 5.00 as well. On an endpoint with OSCORE that accepts a
+// plaintext request, sending it would fail as an unprotected request, and that
+// failure closed the connection with every exchange on it.
+func TestReservedClassReplyOfProcessorHandlerKeepsConnection(t *testing.T) {
+	listener, err := coapNet.NewListenUDP("udp", "127.0.0.1:0")
+	require.NoError(t, err)
+	serverErrors := make(chan error, 8)
+	var closed atomic.Bool
+	reservedHandler := func(w *responsewriter.ResponseWriter[*client.Conn], _ *pool.Message) {
+		if errS := w.SetResponse(codes.Code(32), message.TextPlain, bytes.NewReader([]byte("reserved"))); errS != nil {
+			t.Errorf("cannot set response: %v", errS)
+		}
+	}
+	server := udp.NewServer(
+		options.WithOSCORE(newUDPOSCOREProcessor(t, "server", "client", true)),
+		options.WithErrors(func(err error) {
+			select {
+			case serverErrors <- err:
+			default:
+			}
+		}),
+		options.WithOnNewConn(func(cc *client.Conn) {
+			cc.AddOnClose(func() { closed.Store(true) })
+		}),
+		options.WithHandlerFunc(func(w *responsewriter.ResponseWriter[*client.Conn], _ *pool.Message) {
+			if errS := w.SetResponse(codes.Content, message.TextPlain, bytes.NewReader([]byte("ok"))); errS != nil {
+				t.Errorf("cannot set response: %v", errS)
+			}
+		}),
+		options.WithProcessReceivedMessageFunc(func(req *pool.Message, cc *client.Conn, handler config.HandlerFunc[*client.Conn]) {
+			if path, errP := req.Path(); errP == nil && path == "/reserved" {
+				cc.ProcessReceivedMessageWithHandler(req, reservedHandler)
+				return
+			}
+			cc.ProcessReceivedMessageWithHandler(req, handler)
+		}),
+	)
+	serverDone := make(chan error, 1)
+	go func() { serverDone <- server.Serve(listener) }()
+	defer func() {
+		server.Stop()
+		select {
+		case serverErr := <-serverDone:
+			require.NoError(t, serverErr)
+		case <-time.After(5 * time.Second):
+			require.Fail(t, "server did not stop")
+		}
+	}()
+	cc, err := udp.Dial(listener.LocalAddr().String())
+	require.NoError(t, err)
+	defer func() { require.NoError(t, cc.Close()) }()
+
+	request, err := cc.NewGetRequest(context.Background(), "/reserved")
+	require.NoError(t, err)
+	request.SetType(message.NonConfirmable)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	request.SetContext(ctx)
+	resp, err := cc.Do(request)
+	cc.ReleaseMessage(request)
+	require.NoError(t, err)
+	require.Equal(t, codes.InternalServerError, resp.Code())
+	cc.ReleaseMessage(resp)
+	select {
+	case serverErr := <-serverErrors:
+		require.ErrorContains(t, serverErr, "a response needs a response code")
+	case <-time.After(2 * time.Second):
+		require.Fail(t, "the reserved-class reply was not reported")
+	}
+
+	// No-Response 16 suppresses 5.xx (RFC 7967 §2.1): the replacement 5.00 is
+	// not sent either, and the reply is still reported.
+	suppressed, err := cc.NewGetRequest(context.Background(), "/reserved")
+	require.NoError(t, err)
+	suppressed.SetType(message.NonConfirmable)
+	suppressed.SetOptionUint32(message.NoResponse, 16)
+	ctxSuppressed, cancelSuppressed := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancelSuppressed()
+	suppressed.SetContext(ctxSuppressed)
+	_, err = cc.Do(suppressed)
+	cc.ReleaseMessage(suppressed)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	select {
+	case serverErr := <-serverErrors:
+		require.ErrorContains(t, serverErr, "No-Response suppresses InternalServerError: nothing is sent")
+	case <-time.After(2 * time.Second):
+		require.Fail(t, "the suppressed reserved-class reply was not reported")
+	}
+
+	ctx2, cancel2 := context.WithTimeout(context.Background(), time.Second)
+	defer cancel2()
+	resp, err = cc.Get(ctx2, "/ok")
+	require.NoError(t, err)
+	require.Equal(t, codes.Content, resp.Code())
+	cc.ReleaseMessage(resp)
+	require.False(t, closed.Load(), "the server closed the connection")
 }
