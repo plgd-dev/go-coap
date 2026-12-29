@@ -532,6 +532,38 @@ func (h *Handler[C]) GetObservationByToken(token message.Token) (*Observation[C]
 	return o, true
 }
 
+// HoldsToken reports whether instance, an observation as From of package
+// observationinstance returns it, holds token in h: it is active, or it has
+// ended and keeps its token while Cancel deregisters it.
+func (h *Handler[C]) HoldsToken(token message.Token, instance any) bool {
+	o, ok := h.observations.Load(string(token))
+	return ok && any(o) == instance
+}
+
+// HandleNotificationOfOrNext is HandleNotificationOrNext for r, which the
+// transport has verified as a message of the observation instance: only
+// instance takes it. When another observation holds its token, e.g. a later
+// one that took the token once instance ended, or none does, r is forwarded
+// to the next handler. The observation is looked up only once, so the check
+// and the delivery cannot see different observations.
+func (h *Handler[C]) HandleNotificationOfOrNext(w *responsewriter.ResponseWriter[C], r *pool.Message, instance any) bool {
+	if _, bound := observationinstance.From(r.Context()); bound {
+		return h.HandleNotificationOrNext(w, r)
+	}
+	if h.dropResponseOfRequest(r) {
+		return true
+	}
+	o, ok := h.observations.Load(string(r.Token()))
+	if ok && any(o) == instance && o.handleNotification(r) {
+		return true
+	}
+	if h.debug != nil {
+		h.debugf("observation: notification of another observation code=%v mid=%d token=%x; forwarding to next handler", r.Code(), r.MessageID(), r.Token())
+	}
+	h.next(w, r)
+	return false
+}
+
 // ForgetObservation removes a local observation without sending a cancellation request.
 func (h *Handler[C]) ForgetObservation(token message.Token) bool {
 	o, ok := h.GetObservationByToken(token)

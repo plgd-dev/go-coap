@@ -920,3 +920,10 @@ func TestFetchNotificationReplacedUnderItsSecondKeyIsContinuedWithItsToken(t *te
 	require.NoError(t, err)
 	require.Equal(t, notification[16:32], body)
 }
+
+// deleteSendingMessage removes the entry under exchangeKey, whatever it is.
+func (b *BlockWise[C]) deleteSendingMessage(exchangeKey blockwiseKey) {
+	if element, loaded := b.sendingMessagesCache.LoadAndDelete(exchangeKey); loaded {
+		b.forgetSendingMessage(exchangeKey, element.Data())
+	}
+}

@@ -601,11 +601,42 @@ timeouts, and response-size limits.
   times out. This also applies to the first response to an Observe request.
   This is a local exchange-retention policy, not an RFC-defined TCP
   lifetime. Canceling an Observe registration with no deregistration request
-  in flight removes its exchange immediately. If deregistration is in flight,
-  the exchange is retained until its response arrives or the timeout expires.
-- Classic Block1/Block2 and Observe flows. Inner Blockwise remains the
-  default. UDP and DTLS also support opt-in Outer Blockwise fragmentation and
-  reassembly with `options.WithOSCOREOuterBlockwise()`; reassembled payloads
+  in flight removes the requirement of a protected response immediately, but
+  retains its exchange, for responses still in flight, until it expires after
+  247 seconds by default, or after `options.WithOSCOREExchangeTimeout`. If
+  deregistration is in flight, the exchange is retained until its response
+  arrives or the timeout expires.
+  A protected response that answers no request in flight anymore, e.g. one to
+  the deregistration after `Cancel` returned, or one to a `Do`, or to a
+  block-wise continuation for it, that is handled after that `Do` returned,
+  goes to the handler of the connection as received: block-wise transfer does
+  not pair it with a later request that reuses the token, so a Block2 block
+  arrives alone, and its remaining blocks are not fetched. The same holds for a
+  Block2 block that arrives once the deadline of the context of its `Do` has
+  passed, even if that `Do` is still to return. The exception is a response to
+  an Observe registration sent with `Do`. Its first Block2 block may be reported
+  as an error and dropped if it arrives once that deadline has passed. The rest
+  of a response with Observe is fetched by block-wise transfer with a token of
+  its own: once that `Do` returned, its remaining blocks may still be fetched,
+  but the response is dropped.
+- Classic Block1/Block2 and Observe flows. Inner Blockwise remains the default.
+  Blocks of the final response to an Observe registration and of the response to
+  its deregistration, which have the same token, are not combined: while the
+  deregistration is in flight, its Block2 response replaces a partly received
+  final response, whose later blocks are dropped, or refused if they can no
+  longer be verified. Over UDP and DTLS, a response to the deregistration that
+  arrives only after the next block of the final response was requested is
+  refused instead, and the final response completes the deregistration. If the
+  first block of the final response was handled before the deregistration is
+  sent, but the next one is not requested yet, it is not requested anymore. If
+  that deregistration was sent with `Do` and fails, the final response is lost
+  and the observation stays registered at the client, so cancel it again. UDP
+  and DTLS also support opt-in Outer Blockwise fragmentation and reassembly with
+  `options.WithOSCOREOuterBlockwise()`. Its blocks are verified only once they
+  are reassembled, so blocks of these two responses may still be combined: the
+  result then fails verification and is not delivered, and the deregistration
+  may fail.
+  Reassembled payloads
   default to a 65,536-byte limit. Configure a different cap with
   `options.WithOSCOREOuterBlockwiseMaxReassembledPayloadSize(size)`; a size
   of zero selects the default. For responses,

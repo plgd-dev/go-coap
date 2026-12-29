@@ -82,7 +82,7 @@ func TestBlock2CompletionUsesExchangeKeyWhenSendingKeyIsUnset(t *testing.T) {
 	err = r.bw.appendReceivedBlock(w, request, newRequestGuard(cached, blockwiseKey{}, blockwiseKey{}, blockProtectionIdentity{}),
 		func(*responsewriter.ResponseWriter[*testClient], *pool.Message) {},
 		receivedBlock{
-			exchangeKey: exchangeKey, token: finalToken,
+			exchangeKey: exchangeKey, sending: r.bw.sendingMessagesCache.Load(exchangeKey), token: finalToken,
 			blockType: message.Block2, sizeType: message.Size2,
 		}, nil, payload, testBlock1Size, testBlock1Size)
 	require.NoError(t, err)

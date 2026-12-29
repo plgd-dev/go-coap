@@ -570,6 +570,123 @@ func TestOSCOREOuterBlockwiseUDPExchange(t *testing.T) {
 		"the multi-fragment Outer Block1 upload must reassemble once; each OSCORE fragment advances the authenticated Partial IV")
 }
 
+// finalBlockAcks records the final Block1 block that a client sends and the
+// Empty ACKs of the server.
+type finalBlockAcks struct {
+	mutex sync.Mutex
+	sent  bool
+	final int32
+	empty map[int32]struct{}
+}
+
+func (a *finalBlockAcks) inspect(fromClient bool, datagram []byte) {
+	msg := message.Message{Options: make(message.Options, 0, 32)}
+	if _, err := coder.DefaultCoder.Decode(datagram, &msg); err != nil {
+		return
+	}
+	a.mutex.Lock()
+	defer a.mutex.Unlock()
+	if !fromClient {
+		if msg.Type == message.Acknowledgement && msg.Code == codes.Empty {
+			a.empty[msg.MessageID] = struct{}{}
+		}
+		return
+	}
+	block, err := msg.Options.GetUint32(message.Block1)
+	if err != nil || msg.Type != message.Confirmable {
+		return
+	}
+	if _, num, more, err := blockwise.DecodeBlockOption(block); err == nil && num > 0 && !more {
+		a.sent, a.final = true, msg.MessageID
+	}
+}
+
+// acknowledged reports whether an Empty ACK acknowledged the final block.
+func (a *finalBlockAcks) acknowledged() bool {
+	a.mutex.Lock()
+	defer a.mutex.Unlock()
+	_, ok := a.empty[a.final]
+	return a.sent && ok
+}
+
+// No-Response is carried in the encrypted part of an OSCORE request (RFC 8613
+// Section 4.1). A request sent in several Outer Block-wise blocks is decrypted
+// only once it is reassembled, after the response writer was created from the
+// outer request: the writer must still take No-Response from the decrypted
+// request and suppress the response class it names.
+func TestOSCOREOuterBlockwiseNoResponseSuppressesResponse(t *testing.T) {
+	listener, err := coapNet.NewListenUDP("udp", "127.0.0.1:0")
+	require.NoError(t, err)
+	payload := bytes.Repeat([]byte("outer-blockwise-no-response-"), 256)
+	const noResponse4xx = 8
+	handlerErrors := make(chan error, 4)
+	server := udp.NewServer(
+		options.WithOSCORE(newUDPOSCOREProcessor(t, "server", "client", false)),
+		options.WithOSCOREOuterBlockwise(),
+		options.WithHandlerFunc(func(w *responsewriter.ResponseWriter[*client.Conn], req *pool.Message) {
+			body, readErr := req.ReadBody()
+			if readErr != nil {
+				handlerErrors <- fmt.Errorf("read reassembled OSCORE request body: %w", readErr)
+				return
+			}
+			if !bytes.Equal(body, payload) {
+				handlerErrors <- fmt.Errorf("request body length %d, want %d", len(body), len(payload))
+				return
+			}
+			if v, optErr := req.Options().GetUint32(message.NoResponse); optErr != nil || v != noResponse4xx {
+				handlerErrors <- fmt.Errorf("decrypted request No-Response %v, %w", v, optErr)
+				return
+			}
+			handlerErrors <- w.SetResponse(codes.NotFound, message.TextPlain, bytes.NewReader([]byte("not found")))
+		}),
+	)
+	serverDone := make(chan error, 1)
+	go func() { serverDone <- server.Serve(listener) }()
+	defer func() {
+		server.Stop()
+		select {
+		case serverErr := <-serverDone:
+			require.NoError(t, serverErr)
+		case <-time.After(5 * time.Second):
+			require.Fail(t, "UDP Outer Blockwise server did not stop")
+		}
+	}()
+
+	acks := &finalBlockAcks{empty: make(map[int32]struct{})}
+	relay := newContinuationRelay(t, listener.LocalAddr().String())
+	relay.setInspect(acks.inspect)
+	cc, err := udp.Dial(relay.addr(),
+		options.WithOSCORE(newUDPOSCOREProcessor(t, "client", "server", false)),
+		options.WithOSCOREOuterBlockwise(),
+	)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, cc.Close()) }()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	request, err := cc.NewPostRequest(ctx, "/outer-blockwise-no-response", message.AppOctets, bytes.NewReader(payload))
+	require.NoError(t, err)
+	defer cc.ReleaseMessage(request)
+	request.SetOptionUint32(message.NoResponse, noResponse4xx)
+	response, err := cc.Do(request)
+	if err == nil {
+		defer cc.ReleaseMessage(response)
+		require.Failf(t, "suppressed response was delivered", "code %v", response.Code())
+	}
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+
+	select {
+	case handlerErr := <-handlerErrors:
+		require.ErrorIs(t, handlerErr, noresponse.ErrMessageNotInterested,
+			"No-Response of the decrypted request must suppress the 4.xx response")
+	case <-time.After(5 * time.Second):
+		require.Fail(t, "handler did not run")
+	}
+	require.Eventually(t, acks.acknowledged, 5*time.Second, 10*time.Millisecond,
+		"an Empty ACK must acknowledge the final block, whose response is suppressed")
+	require.Empty(t, handlerErrors, "the multi-block request must reach the handler once")
+}
+
 func TestOSCOREOuterBlockwiseProtectsApplicationErrorResponses(t *testing.T) {
 	for _, test := range []struct {
 		name string

@@ -594,6 +594,9 @@ type Conn struct {
 	// oscoreManagedRegistrations marks the tokens of the registrations that
 	// doObserve is sending.
 	oscoreManagedRegistrations oscoreRegistrationMarks
+	// beforeOSCOREExchangePublication, when set, runs before a protected
+	// request publishes its exchange. It is used by tests.
+	beforeOSCOREExchangePublication func()
 	// beforeOSCORERegistrationOwnerLookup and
 	// afterOSCORERegistrationOwnerLookup, when set, run before and after the
 	// owner of a registration is looked up, before the registration is
@@ -2335,6 +2338,9 @@ func (cc *Conn) outerBlockwiseOSCORERequestHandler(m *pool.Message, next Handler
 				return
 			}
 			m.SetContext(rm.Context())
+			// The writer was created with the options of the outer request,
+			// which cannot carry No-Response: it is in the decrypted request.
+			rw.SetRequestOptions(rm.Options()...)
 		}
 		next(rw, rm)
 		if hasOSCORERequestContext(rm) {
@@ -3280,6 +3286,11 @@ func (cc *Conn) writeBlock2Continuation(response *pool.Message, afterWrite func(
 				cc.debugf("udp: Block2 continuation abandoned, its transfer ended: token=%v err=%v", continuation.Token(), err)
 				return
 			}
+			if errors.Is(err, errOSCOREContinuationSuperseded) {
+				// Nothing was sent.
+				cc.debugf("udp: Block2 continuation dropped: token=%v err=%v", continuation.Token(), err)
+				return
+			}
 			cc.closeConnection()
 			cc.errors(fmt.Errorf("cannot write Block2 continuation request: %w", err))
 			return
@@ -3295,9 +3306,10 @@ func (cc *Conn) writeBlock2Continuation(response *pool.Message, afterWrite func(
 // because the context of the exchange it continues has ended, see
 // writecontext.ExchangeEnded. A server write timeout never counts. The Block2
 // continuation request is written by writeBlock2Continuation, which checks its
-// transfer context the same way.
+// transfer context the same way. A continuation that was not sent, as a later
+// request superseded it (see errOSCOREContinuationSuperseded), is abandoned too.
 func continuationAbandoned(continuation *pool.Message, err error) bool {
-	return writecontext.ExchangeEnded(continuation.Context(), err)
+	return errors.Is(err, errOSCOREContinuationSuperseded) || writecontext.ExchangeEnded(continuation.Context(), err)
 }
 
 func (cc *Conn) handlePong(w *responsewriter.ResponseWriter[*Conn], r *pool.Message) {

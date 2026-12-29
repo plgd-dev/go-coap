@@ -718,6 +718,16 @@ func makeWriteReq[C Client](t *testing.T, sender, receiver *BlockWise[C], limits
 				default:
 				}
 				roReq = senderResp.Message()
+				if roReq.HasOption(message.Block1) {
+					// The next block of the upload is marked as the
+					// continuation of the response it answers. The peer does
+					// not receive that context.
+					// Not assert.Equal, which would print the contexts, huge.
+					assert.True(t, assert.ObjectsAreEqual(
+						continuationContext(pool.NewMessage(context.Background()), receiverResp.Message()), roReq.Context(),
+					), "unexpected context of the next block")
+					roReq.SetContext(context.Background())
+				}
 			}
 		}()
 		<-c
