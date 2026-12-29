@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/plgd-dev/go-coap/v3/internal/closeonce"
 	"github.com/plgd-dev/go-coap/v3/internal/queuefull"
 	"github.com/plgd-dev/go-coap/v3/internal/stoponcancel"
 	"github.com/plgd-dev/go-coap/v3/internal/writecontext"
@@ -129,8 +130,7 @@ type Server struct {
 	stopped bool
 	// stopListener makes concurrent Stop calls return only once the listener
 	// is closed.
-	stopListener    sync.Once
-	stopListenerErr error
+	stopListener closeonce.Closer
 
 	cfg *Config
 }
@@ -852,8 +852,7 @@ func (s *Server) Stop() {
 	// Every Stop waits here until the first one has closed the listener, so the
 	// port is free once any of them returns. Nothing in it calls back into
 	// application code, which may call Stop.
-	s.stopListener.Do(s.closeListener)
-	if err := s.takeStopListenerErr(); err != nil {
+	if err := s.stopListener.Close(s.closeListener); err != nil {
 		s.cfg.Errors(fmt.Errorf("cannot close listener: %w", err))
 	}
 	s.shutdown()
@@ -865,7 +864,7 @@ func (s *Server) Stop() {
 // concurrently either has set its listener or returns ErrServerClosed. The
 // listener is closed before the connections: a Serve woken by the
 // cancellation may return at once, and its caller may bind the port again.
-func (s *Server) closeListener() {
+func (s *Server) closeListener() error {
 	s.listenMutex.Lock()
 	l := s.listen
 	s.listen = nil
@@ -876,21 +875,10 @@ func (s *Server) closeListener() {
 		// No Serve will run, so none ends the connections' done context.
 		s.doneCancel()
 	}
-	if l != nil {
-		err := l.Close()
-		s.listenMutex.Lock()
-		s.stopListenerErr = err
-		s.listenMutex.Unlock()
+	if l == nil {
+		return nil
 	}
-}
-
-// takeStopListenerErr returns the error of closing the listener, once.
-func (s *Server) takeStopListenerErr() error {
-	s.listenMutex.Lock()
-	defer s.listenMutex.Unlock()
-	err := s.stopListenerErr
-	s.stopListenerErr = nil
-	return err
+	return l.Close()
 }
 
 // shutdown cancels the server context and starts the close of every
