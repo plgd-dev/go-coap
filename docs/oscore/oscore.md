@@ -125,10 +125,10 @@ prevents future context selection but is not immediate key zeroization or hard
 revocation: already-bound Exchanges and operations holding a pre-removal
 context snapshot may complete, and the original Context remains available to
 them. A request is refused with `oscore.ErrNoSecurityContext`, though, when its
-context is no longer configured, or has expired, once the
-`OutgoingContextSelector` returned it; the same Context instance added again
-by then counts as configured. Removing a context does not make it safe to restart or reuse its sender
-sequence numbers.
+context, returned by the `OutgoingContextSelector`, is not configured or has
+expired at the check just before the request is protected; the same Context
+instance added again by then counts as configured. Removing a context does not
+make it safe to restart or reuse its sender sequence numbers.
 The Processor retains sender key/common-IV fingerprints after removal to
 prevent nonce reuse. Therefore, after `RemoveContext`, calling `AddContext`
 with a newly constructed Context that has the same sender security context
@@ -478,7 +478,7 @@ Use a token that no request in progress has, as RFC 7252 requires.
 
 Once an OSCORE option is present, malformed messages, unknown contexts,
 authentication failures, and replays are rejected; they are never retried as
-plaintext. Outgoing requests with multiple configured contexts require an
+plaintext. Outgoing requests with multiple live contexts require an
 `OutgoingContextSelector`; without one, protection returns
 `oscore.ErrAmbiguousContext`. A configured selector is called for every
 protected request, even when only one context is live, because expiry or
@@ -487,6 +487,22 @@ must refuse a context that does not fit the request's destination. Earlier
 versions called the selector only when more than one context was live; a
 selector written on that assumption must now also handle a snapshot with a
 single context.
+
+The deregistration of an observation (`Cancel`, or the one sent when a
+registration fails but may have reached the server) follows its registration.
+When the registration was protected, every message of the deregistration is
+protected with the same context, that of the newest registration sent with the
+token, and neither the `OutgoingContextSelector` nor the `PlaintextAllowlist`
+is asked. When that context was removed, replaced, or has expired, nothing is
+sent: `Cancel` ends the observation locally and returns
+`oscore.ErrNoSecurityContext`. After a refresh of the registration with another
+context, a server can have an observer for each of the two contexts; `Cancel`
+ends only the one of the newest registration. When the registration was sent as
+plaintext, the deregistration is handled as any other request: the allowlist is
+asked, and a deregistration it refuses is protected, so a server may not match
+it to the observation. Accept the deregistration too when you allow a
+registration. This applies to observations made with `Observe` and `DoObserve`,
+not to a request with Observe 1 that an application sends itself.
 
 For an outstanding protected request, clients may receive the RFC 8613
 processing errors 4.00, 4.01, or 4.02 without OSCORE protection. Such responses

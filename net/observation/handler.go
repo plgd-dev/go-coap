@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/plgd-dev/go-coap/v3/internal/observationinstance"
+	"github.com/plgd-dev/go-coap/v3/internal/oscoreregistration"
 	"github.com/plgd-dev/go-coap/v3/internal/requestnotsent"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
@@ -610,8 +611,15 @@ const (
 	registrationFailed
 )
 
+// registrationRecord is embedded in an Observation under an unexported name.
+type registrationRecord = oscoreregistration.Record
+
 // Observation represents subscription to resource on the server
 type Observation[C Client] struct {
+	// registrationRecord holds the OSCORE security context that protected
+	// the newest registration sent, which must protect the deregistration.
+	// The transport records it.
+	registrationRecord
 	// req is the registration request as sent, with the options the
 	// transport added: block-wise and Q-Block transfers of notifications
 	// continue with it.
@@ -788,6 +796,9 @@ func (o *Observation[C]) settleRegistration(r *pool.Message, hasObserve, unprote
 		registration = registrationSucceeded
 	}
 	if o.registrationState.CompareAndSwap(registrationPending, registration) {
+		if registration == registrationSucceeded {
+			oscoreregistration.Accepted(&o.registrationRecord)
+		}
 		o.respObservationChan <- respObservationMessage{
 			code:         r.Code(),
 			notSupported: !hasObserve,
@@ -1110,6 +1121,12 @@ func (o *Observation[C]) deregister() {
 // which the deregistration would end at the server instead. A call that runs
 // while another one deregisters does not wait for it: if that one fails, a
 // later call repeats it.
+//
+// The deregistration of a registration that was protected with OSCORE is
+// protected with the same security context, whatever an
+// OutgoingContextSelector or a PlaintextAllowlist decides. When that context
+// is no longer configured or has expired, nothing is sent and Cancel returns
+// oscore.ErrNoSecurityContext, also ending the observation locally.
 func (o *Observation[C]) Cancel(ctx context.Context, opts ...message.Option) error {
 	failed := false
 	// Deferred calls run last in, first out: this one runs last, after the
@@ -1202,8 +1219,10 @@ func (o *Observation[C]) releaseToken() {
 
 // setDeregistration makes req the registration repeated with Observe set to
 // 1 (RFC 7641 section 3.6), with the ETag of the last notification and opts
-// as Cancel describes.
+// as Cancel describes, and binds it to the OSCORE security context of the
+// registration, if any.
 func (o *Observation[C]) setDeregistration(req *pool.Message, opts ...message.Option) {
+	req.SetContext(oscoreregistration.ForDeregistration(req.Context(), &o.registrationRecord))
 	req.ResetOptionsTo(o.registration.Options)
 	req.Remove(message.ETag)
 	if etag := o.etag(); len(etag) > 0 {

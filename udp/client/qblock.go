@@ -95,6 +95,15 @@ func checkQBlockRequestBodySize(req *pool.Message) error {
 }
 
 func (cc *Conn) doQBlock(req *pool.Message) (*pool.Message, error) {
+	resp, err := cc.doQBlockBody(req)
+	if err != nil {
+		return nil, err
+	}
+	cc.releaseAnsweredOSCORECancellation(req)
+	return resp, nil
+}
+
+func (cc *Conn) doQBlockBody(req *pool.Message) (*pool.Message, error) {
 	req.UpsertType(message.Confirmable)
 	if req.Body() != nil {
 		szx, err := cc.qBlockRequestSZX(req)

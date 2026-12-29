@@ -13,6 +13,8 @@ import (
 	"github.com/plgd-dev/go-coap/v3/internal/observationidentity"
 	"github.com/plgd-dev/go-coap/v3/internal/observationinstance"
 	"github.com/plgd-dev/go-coap/v3/internal/oscoreorigin"
+	"github.com/plgd-dev/go-coap/v3/internal/oscoreregistration"
+	"github.com/plgd-dev/go-coap/v3/internal/requestnotsent"
 	"github.com/plgd-dev/go-coap/v3/internal/writecontext"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
@@ -510,6 +512,8 @@ func (cc *Conn) writeProtectedRequest(req *pool.Message) error {
 	// while WriteMessage is blocked. The expiry is applied only after the write.
 	cc.oscoreRequiredResponses.Add(key, exchange, time.Time{})
 	cc.addOSCORERegistrationOwnerLocked(key, exchange, owner)
+	// The deregistration of owner must use the context of its registration.
+	registrationSettled := oscoreregistration.Protected(owner, securityContext)
 	cc.releaseOSCORERegistrationOfEndedOwnerLocked(key, owner)
 	consumer := cc.recordTCPOSCOREDoConsumerLocked(req, key)
 	cc.oscoreMu.Unlock()
@@ -518,6 +522,7 @@ func (cc *Conn) writeProtectedRequest(req *pool.Message) error {
 	wireMessage.SetMessage(protected)
 	defer cc.ReleaseMessage(wireMessage)
 	err = cc.session.WriteMessage(wireMessage)
+	registrationSettled(!requestnotsent.NothingSent(err))
 	if err != nil {
 		cc.failTCPOSCOREWrite(req.Token(), exchange, previous, hadPrevious, isObserveRequest && observeValue == 1, consumer, err)
 		return err
