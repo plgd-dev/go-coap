@@ -608,8 +608,14 @@ timeouts, and response-size limits.
   reassembly with `options.WithOSCOREOuterBlockwise()`; reassembled payloads
   default to a 65,536-byte limit. Configure a different cap with
   `options.WithOSCOREOuterBlockwiseMaxReassembledPayloadSize(size)`; a size
-  of zero selects the default. The cap applies only to messages carrying the
-  OSCORE option; plaintext Blockwise transfers are unaffected. The existing
+  of zero selects the default. For responses,
+  `options.WithBlockwiseMaxReceiveResponseBodySize` (16 MiB by default)
+  applies too, and the lower limit wins, so raise both to receive larger
+  protected responses. A protected response block over the limit is
+  reported to the error handler and dropped, as it is verified only once
+  reassembled, and the request waits until its context ends. The cap applies
+  only to messages carrying the OSCORE option; plaintext Blockwise transfers
+  are unaffected. The existing
   Block1 body-size limit remains independent, and the stricter cap applies to
   Block1 uploads. Protected client requests exceeding the cap are rejected
   locally, and UDP/DTLS endpoints replace oversized protected responses with

@@ -1008,7 +1008,7 @@ func TestObserveBlock2ContinuationKeepsAuthenticatedSequence(t *testing.T) {
 		{name: contentWithoutBlock2, reply: func(_ *observeBlock2Client, continuation message.Token) *pool.Message {
 			return continuationReply(continuation, codes.Content, body)
 		}},
-		{name: "restarted in one block", reply: func(_ *observeBlock2Client, continuation message.Token) *pool.Message {
+		{name: restartedInOneBlock, reply: func(_ *observeBlock2Client, continuation message.Token) *pool.Message {
 			return blockOf(t, []byte(shortBody), continuation, 0)
 		}},
 		{name: lastBlockReply, reply: func(c *observeBlock2Client, continuation message.Token) *pool.Message {

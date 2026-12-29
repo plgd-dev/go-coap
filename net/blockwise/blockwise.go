@@ -18,6 +18,7 @@ import (
 	"github.com/dsnet/golib/memfile"
 	"github.com/plgd-dev/go-coap/v3/internal/deregistration"
 	"github.com/plgd-dev/go-coap/v3/internal/observationinstance"
+	"github.com/plgd-dev/go-coap/v3/internal/unverifiedresponse"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
@@ -185,6 +186,7 @@ type BlockWise[C Client] struct {
 	expiration                      time.Duration
 	rollingExpiration               bool
 	maxReceiveBodySize              int64
+	maxReceiveResponseBodySize      int64
 	maxReassembledPayloadSize       int64
 	maxReassembledPayloadSizeOSCORE bool
 	qblock                          *qblock.Engine[C]
@@ -305,10 +307,35 @@ func (b *BlockWise[C]) SetRollingExpiration(enabled bool) {
 
 // SetMaxReceiveBodySize limits incoming Block1 body size. A nonpositive size
 // disables the classic Block1 limit; Q-Block1 then retains its built-in default
-// limit. The limit applies to Block1 requests only, not to Block2 responses.
+// limit. The limit applies to Block1 requests only; SetMaxReceiveResponseBodySize
+// limits Block2 responses.
 func (b *BlockWise[C]) SetMaxReceiveBodySize(size int64) {
 	b.maxReceiveBodySize = max(size, 0)
 	b.qblock.SetMaxReceiveBodySize(size)
+}
+
+// SetMaxReceiveResponseBodySize limits the total size of a response or a
+// notification received in Block2 blocks, including the reply without Block2
+// that the server sends to the continuation of a notification (RFC 7959
+// section 2.6), which is refused as a block is. A block whose payload, at its
+// offset, or whose Size2 exceeds size is rejected before the next block is
+// requested: a Do waiting for the response returns ErrRequestEntityTooLarge
+// (with OSCORE Outer Block-wise, whose blocks are verified only once
+// reassembled, the block is dropped and the Do waits until its context ends),
+// and a notification is reported and dropped, but acknowledged, so the
+// observation goes on; a Do that sent an Observe registration also returns
+// ErrRequestEntityTooLarge, and so does the Observe of a connection whose
+// registration is answered with a response over the limit, which then ends
+// the observation at the server; a notification over the limit that comes
+// while the rest of an earlier response to the registration is still fetched
+// is dropped instead, and that response completes the registration, or, if
+// it fails or is not completed in time, the Observe returns the refusal.
+// The limit bounds each transfer, not the sum of the transfers of a
+// connection, and it also applies to a single block that the application
+// requests with its own Block2 option. A nonpositive size disables the limit. Q-Block2 responses
+// keep their own limit.
+func (b *BlockWise[C]) SetMaxReceiveResponseBodySize(size int64) {
+	b.maxReceiveResponseBodySize = max(size, 0)
 }
 
 // SetRequireBlock2ETag makes a 2.05 (Content) response received in Block2
@@ -575,6 +602,27 @@ type messageGuard struct {
 	// change only under the semaphore.
 	representationRestarts int
 	awaitingBlock0         bool
+	// fetchEnded is set, before the transfer is stored, when its response may
+	// complete the registration of an observation (see beginRegistrationFetch).
+	fetchEnded func()
+}
+
+// endFetch tells the registration that waits for the response in mg, if any,
+// that the response was delivered or will not be, see
+// observeContinuation.endFetch.
+func (mg *messageGuard) endFetch() {
+	if mg != nil && mg.fetchEnded != nil {
+		mg.fetchEnded()
+	}
+}
+
+// endRemovedFetch is endFetch for a transfer that was removed from the cache,
+// unless a block completed it: that block calls endFetch, once it delivered the
+// response.
+func (mg *messageGuard) endRemovedFetch() {
+	if mg != nil && !mg.completed.Load() {
+		mg.endFetch()
+	}
 }
 
 type block1Position struct {
@@ -1074,6 +1122,7 @@ func (b *BlockWise[C]) forgetSendingMessage(exchangeKey blockwiseKey, sending *s
 	b.uncountLocalSendingMessage(sending)
 	b.unindexBlock2Transfer(exchangeKey, sending)
 	b.untrackFetchObservationTransfer(exchangeKey, sending)
+	sending.endUnclaimedContinuation()
 }
 
 func (b *BlockWise[C]) deleteSendingMessage(exchangeKey blockwiseKey) {
@@ -1119,6 +1168,7 @@ func (b *BlockWise[C]) deleteReceivedMessage(exchangeKey blockwiseKey) {
 	if element, loaded := b.receivingMessagesCache.LoadAndDelete(exchangeKey); loaded {
 		b.block1Transfers.remove(exchangeKey, element.Data())
 		b.block1Positions.remove(exchangeKey, element.Data())
+		element.Data().endRemovedFetch()
 	}
 }
 
@@ -1133,6 +1183,7 @@ func (b *BlockWise[C]) deleteReceivedMessageIfCurrent(exchangeKey blockwiseKey, 
 	if removed {
 		b.block1Transfers.remove(exchangeKey, mg)
 		b.block1Positions.remove(exchangeKey, mg)
+		mg.endRemovedFetch()
 	}
 }
 
@@ -1354,6 +1405,75 @@ func responseFailureCallback(ctx context.Context) func(error) {
 		return f.fail
 	}
 	return nil
+}
+
+// rejectedResponse describes a rejected response for responseWaitFailer.
+type rejectedResponse struct {
+	// observed tells whether the response carries Observe.
+	observed bool
+	// unverified tells whether OSCORE has not verified who sent the rejected
+	// block yet (see isUnverifiedBlock).
+	unverified bool
+}
+
+// responseWaitFailer returns the function that ends, with an error, the wait
+// for the response to the request with ctx: the fail function of the Do that
+// sends it, see responseFailureCallback, or, for the request of an
+// observation whose registration the observation handler of a connection sent
+// and that still waits for its first response, a function that ends that
+// wait. It returns nil when nothing waits.
+//
+// A rejected response without Observe registered no observation (RFC 7641
+// section 3.1), and no notification follows, so any rejection ends the wait,
+// as it ends the wait of a Do, unless the rejected block is not verified yet:
+// anyone who can send to the client with the token of the request could have
+// sent it, as for a refusal for size (see refusesUnverifiedSize), and
+// authentic blocks may still answer the registration. Without OSCORE, a delayed
+// block of an earlier response cannot be told from one of the current response
+// when the application reuses the token, so it ends the wait too, as a delayed
+// response in one message does. An application that sets its own tokens avoids
+// that by not reusing one, also of a canceled observation, while a response to
+// its earlier use may still arrive; the tokens that the library generates are
+// random.
+//
+// A rejected response with Observe ends the wait only when refused for its
+// size (ErrRequestEntityTooLarge), and only once the rest of no other response
+// to the registration is fetched, by a continuation or, for a response without
+// Observe, with the token of the registration, or delivered: that response may
+// still complete the registration. The refusal is then kept (see
+// observationinstance.Registration.Refuse), and the last of these
+// transfers to end, also by its expiration, ends the wait with it unless
+// it delivered its response (see beginRegistrationFetch). Another
+// rejection of a notification otherwise leaves the wait for the next
+// notification, as when the server sends a notification that does not fit and
+// then one that does.
+func (b *BlockWise[C]) responseWaitFailer(ctx context.Context, rejected rejectedResponse) func(error) {
+	if fail := responseFailureCallback(ctx); fail != nil {
+		return fail
+	}
+	registration := observationinstance.RegistrationOf(ctx)
+	if registration == nil {
+		return nil
+	}
+	if !rejected.observed {
+		if rejected.unverified {
+			return nil
+		}
+		return registration.Fail
+	}
+	return func(err error) {
+		if errors.Is(err, ErrRequestEntityTooLarge) {
+			if !registration.Refuse(err) {
+				return
+			}
+			// A transfer or a continuation that expired, but that no cleanup
+			// removed yet, fetches nothing any longer: its removal ends the
+			// wait. A later refusal leaves that to the cleanup, so that the
+			// caches are searched once for a registration at most.
+			b.receivingMessagesCache.CheckExpirations(time.Now())
+			b.sendingMessagesCache.CheckExpirations(time.Now())
+		}
+	}
 }
 
 // ResponseFailed returns the channel that is closed when the Block2 response
@@ -4825,6 +4945,42 @@ type observeContinuation struct {
 	// of a notification of an observation: it is the wait of that Do, done
 	// once the Do returned.
 	ofRequest *responseFailure
+	// fetchEnded is set when the response may complete the registration of
+	// its observation: it tells the registration, at most once, that the
+	// response was delivered or will not be (see endFetch).
+	fetchEnded func()
+}
+
+// endFetch tells the registration that waits for the response whose rest the
+// continuation c, if any, fetches that the response was delivered or will not
+// be; a refusal kept meanwhile then ends the wait (see
+// observationinstance.Registration). Whoever claims the continuation calls
+// it, after it delivered the response, if it does.
+func (c *observeContinuation) endFetch() {
+	if c != nil && c.fetchEnded != nil {
+		c.fetchEnded()
+	}
+}
+
+// beginRegistrationFetch tells the registration that waits for the response to
+// sentRequest, if any, that the rest of the response whose first block is r is
+// fetched. It returns the function that tells it, at most once, that the
+// response was delivered or will not be, or nil when no registration counts
+// the response. It is called before the transfer is stored, so that a refusal
+// never misses a response that may still complete the registration. A block
+// that OSCORE has not verified yet counts too, as an authentic one of OSCORE
+// Outer Block-wise looks the same; its transfer expires, and one that starts
+// after a refusal does not count (see
+// observationinstance.Registration.BeginFetch).
+func beginRegistrationFetch(r, sentRequest *pool.Message) func() {
+	if sentRequest == nil {
+		return nil
+	}
+	registration := observationinstance.RegistrationOf(sentRequest.Context())
+	if registration == nil || !registration.BeginFetch(isUnverifiedBlock(r, sentRequest)) {
+		return nil
+	}
+	return sync.OnceFunc(registration.EndFetch)
 }
 
 // answersReturnedDo reports whether the continuation fetches the rest of the
@@ -5213,10 +5369,19 @@ func (b *BlockWise[C]) getSentRequest(exchangeKey blockwiseKey, token message.To
 // path or source address. When the request fetches the rest of a notification,
 // that notification is returned too.
 func (b *BlockWise[C]) getSentRequestWithEndpointStatus(exchangeKey blockwiseKey, token message.Token, remoteAddr net.Addr) (*pool.Message, bool, *observeContinuation) {
+	msg, mismatch, continuation, _ := b.getSentRequestEntry(exchangeKey, token, remoteAddr)
+	return msg, mismatch, continuation
+}
+
+// getSentRequestEntry is getSentRequestWithEndpointStatus, which also returns
+// the entry of the sending cache whose request it copied, nil for a request
+// found outside of it: it identifies that request, also once another request
+// reuses its exchange key (see currentRequestEntry).
+func (b *BlockWise[C]) getSentRequestEntry(exchangeKey blockwiseKey, token message.Token, remoteAddr net.Addr) (*pool.Message, bool, *observeContinuation, *sendingMessage) {
 	value := b.sendingMessagesCache.Load(exchangeKey)
 	if value == nil {
 		msg, mismatch := b.getSentRequestFromOutsideOrEmpty(token)
-		return msg, mismatch, nil
+		return msg, mismatch, nil, nil
 	}
 	sending := value.Data()
 	sending.mutex.Lock()
@@ -5225,16 +5390,28 @@ func (b *BlockWise[C]) getSentRequestWithEndpointStatus(exchangeKey blockwiseKey
 		// match incoming replies.
 		if sending.peerEndpoint != "" && (remoteAddr == nil || sending.peerEndpoint != remoteAddr.String()) {
 			sending.mutex.Unlock()
-			return nil, true, nil
+			return nil, true, nil, nil
 		}
 		msg := b.cloneMessage(sending.Message)
 		continuation := sending.continuationOf
 		sending.mutex.Unlock()
-		return msg, false, continuation
+		return msg, false, continuation, sending
 	}
 	sending.mutex.Unlock()
 	msg, mismatch := b.getSentRequestFromOutsideOrEmpty(token)
-	return msg, mismatch, nil
+	return msg, mismatch, nil, nil
+}
+
+// currentRequestEntry returns the entry of the request tracked under
+// exchangeKey now, nil when there is none. trackedRequest is set before the
+// entry is stored and never changes, so it is read without the mutex, which
+// a body read may hold.
+func (b *BlockWise[C]) currentRequestEntry(exchangeKey blockwiseKey) *sendingMessage {
+	value := b.sendingMessagesCache.Load(exchangeKey)
+	if value == nil || !value.Data().trackedRequest {
+		return nil
+	}
+	return value.Data()
 }
 
 func (b *BlockWise[C]) getSentRequestFromOutsideOrEmpty(token message.Token) (*pool.Message, bool) {
@@ -5268,9 +5445,9 @@ func (b *BlockWise[C]) handleObserveResponse(sentRequest, first *pool.Message, r
 	bwSentRequest.SetToken(token)
 	sending := newSendingMessage(bwSentRequest)
 	sending.trackedRequest = true
-	// A Do waiting for the first notification still learns of its rejection
-	// under the new token.
-	sending.fail = responseFailureCallback(bwSentRequest.Context())
+	// A Do, or the registration of an observation, waiting for the first
+	// notification still learns of its rejection under the new token.
+	sending.fail = b.responseWaitFailer(bwSentRequest.Context(), rejectedResponse{observed: true})
 	instance, _ := observationinstance.From(sentRequest.Context())
 	observe, _ := first.Observe()
 	sequence, authenticated := observation.AuthenticatedSequenceNumber(first.Context())
@@ -5285,15 +5462,18 @@ func (b *BlockWise[C]) handleObserveResponse(sentRequest, first *pool.Message, r
 	if instance == nil {
 		sending.continuationOf.ofRequest = responseFailureOf(bwSentRequest.Context())
 	}
+	sending.continuationOf.fetchEnded = beginRegistrationFetch(first, sentRequest)
 	if remoteAddr != nil {
 		sending.peerEndpoint = remoteAddr.String()
 	}
 	_, loaded, err := b.storeSendingMessage(tokenExchangeKey(token), sending, validUntil)
 	if err != nil {
+		sending.continuationOf.endFetch()
 		b.cc.ReleaseMessage(bwSentRequest)
 		return nil, time.Time{}, fmt.Errorf("cannot store observation request: %w", err)
 	}
 	if loaded {
+		sending.continuationOf.endFetch()
 		b.cc.ReleaseMessage(bwSentRequest)
 		return nil, time.Time{}, errors.New("cannot process message: message with token already exist")
 	}
@@ -5514,6 +5694,7 @@ func (b *BlockWise[C]) getOrCreateReceivedMessageGuard(
 	r *pool.Message,
 	exchangeKey, matchingKey, sendingKey blockwiseKey,
 	validUntil time.Time,
+	registrationRequest *pool.Message,
 ) (*messageGuard, bool, error) {
 	if mg := cachedReceivedMessageGuardByToken(b, exchangeKey); mg != nil {
 		return mg, false, nil
@@ -5540,6 +5721,7 @@ func (b *BlockWise[C]) getOrCreateReceivedMessageGuard(
 		b.cc.ReleaseMessage(msg)
 		return nil, false, err
 	}
+	mg.fetchEnded = beginRegistrationFetch(r, registrationRequest)
 	element, loaded, err := b.receivingMessagesCache.LoadOrStoreWithLimit(exchangeKey, cache.NewElement(mg, validUntil, func(d *messageGuard) {
 		if d == nil {
 			return
@@ -5547,8 +5729,10 @@ func (b *BlockWise[C]) getOrCreateReceivedMessageGuard(
 		b.block1Transfers.remove(exchangeKey, d)
 		b.block1Positions.remove(exchangeKey, d)
 		b.deleteSendingMessage(d.sendingKey)
+		d.endRemovedFetch()
 	}), int(b.receivingMessagesCacheMaxEntries.Load()))
 	if err != nil || loaded {
+		mg.endFetch()
 		mg.Release(1)
 		b.cc.ReleaseMessage(msg)
 		if errors.Is(err, cache.ErrCacheFull) {
@@ -5578,7 +5762,7 @@ func (b *BlockWise[C]) getCachedReceivedMessage(mg *messageGuard, r *pool.Messag
 	if mg == nil {
 		var err error
 		mg, locked, err = b.getOrCreateReceivedMessageGuard(
-			r, block.exchangeKey, block.matchingKey, block.sendingKey, validUntil,
+			r, block.exchangeKey, block.matchingKey, block.sendingKey, validUntil, block.registrationRequest,
 		)
 		if err != nil {
 			return nil, nil, err
@@ -5646,6 +5830,15 @@ type receivedBlock struct {
 	// when no transfer or a newer one is under the token, the block is
 	// dropped, as it would have been had it come once the transfer had ended.
 	onlyInTransfer *messageGuard
+	// requestEntry is the entry of the request of ours that this Block2
+	// block was found to answer, nil for none or for a request found outside
+	// of the sending cache.
+	requestEntry *sendingMessage
+	// registrationRequest is the request of ours that a Block2 transfer
+	// started by this block answers, whose registration, if any, waits for
+	// it; nil for the transfer of a continuation, which tells the
+	// registration itself (see beginRegistrationFetch).
+	registrationRequest *pool.Message
 }
 
 // transferKeys identify a received transfer: exchange is the cache key, matching
@@ -5680,14 +5873,16 @@ func (b *BlockWise[C]) processReceivedMessage(
 		next(w, r)
 		return false, nil
 	}
+	if options.block == message.Block2 && unverifiedresponse.Refused(r.Context()) {
+		// Anyone could have sent it: it starts, continues or ends no
+		// transfer and no continuation, of any size or code. next reports it.
+		next(w, r)
+		return false, nil
+	}
 	block, err := r.GetOptionUint32(options.block)
 	if err != nil {
 		if errors.Is(err, message.ErrOptionNotFound) {
-			if options.block == message.Block2 && b.handleContinuationReplyWithoutBlock2(w, r, next, keys.exchange, remoteAddr) {
-				return true, nil
-			}
-			next(w, r)
-			return false, nil
+			return b.handleMessageWithoutBlockOption(w, r, next, keys.exchange, remoteAddr, options.block)
 		}
 		err = fmt.Errorf("cannot get Block(optionID=%d) option: %w", options.block, err)
 		b.endContinuationOfUndecodableReply(r, keys, remoteAddr, options.block, err)
@@ -5732,6 +5927,22 @@ func (b *BlockWise[C]) endContinuationOfUndecodableReply(
 	}
 }
 
+// handleMessageWithoutBlockOption handles r, which has no blockType option:
+// a reply to the continuation of a notification, see
+// handleContinuationReplyWithoutBlock2, or a message that next handles.
+func (b *BlockWise[C]) handleMessageWithoutBlockOption(
+	w *responsewriter.ResponseWriter[C], r *pool.Message, next func(w *responsewriter.ResponseWriter[C], r *pool.Message),
+	exchangeKey blockwiseKey, remoteAddr net.Addr, blockType message.OptionID,
+) (bool, error) {
+	if blockType == message.Block2 {
+		if answered, err := b.handleContinuationReplyWithoutBlock2(w, r, next, exchangeKey, remoteAddr); answered {
+			return true, err
+		}
+	}
+	next(w, r)
+	return false, nil
+}
+
 // handleContinuationReplyWithoutBlock2 handles r, a response without Block2,
 // when it answers the continuation of a notification (RFC 7959 section 2.6),
 // as when the server answers it with an error or answers a restarted one in a
@@ -5742,22 +5953,34 @@ func (b *BlockWise[C]) endContinuationOfUndecodableReply(
 // Observe it would end the observation (RFC 7641 section 3.2); a Do that waits
 // for the first notification returns an error at once instead, as the
 // representation will not come. A success response is dropped too when it
-// answers a request of a Do that returned (see answersReturnedDo). It reports
+// answers a request of a Do that returned (see answersReturnedDo). A success
+// response over the size limit of received responses is refused as a block
+// of the representation is (see SetMaxReceiveResponseBodySize): it returns
+// ErrRequestEntityTooLarge, and a Do that waits for the first notification
+// returns it, unless OSCORE has not verified r yet (see
+// refusesUnverifiedSize), which leaves the continuation as it is. It reports
 // whether r answered a continuation.
 func (b *BlockWise[C]) handleContinuationReplyWithoutBlock2(
 	w *responsewriter.ResponseWriter[C], r *pool.Message, next func(w *responsewriter.ResponseWriter[C], r *pool.Message),
 	exchangeKey blockwiseKey, remoteAddr net.Addr,
-) bool {
+) (bool, error) {
 	if !codes.IsResponseClassCode(r.Code()) {
-		return false
+		return false, nil
 	}
 	element := b.sendingMessagesCache.Load(exchangeKey)
 	if element == nil {
-		return false
+		return false, nil
+	}
+	unverified, sizeErr := b.checkContinuationReplySize(r, element.Data())
+	if unverified {
+		if !element.Data().continuationReplyFrom(remoteAddr) {
+			return false, nil
+		}
+		return true, sizeErr
 	}
 	continuation, first := element.Data().claimContinuationReply(remoteAddr)
 	if continuation == nil {
-		return false
+		return false, nil
 	}
 	if !first {
 		// Another reply to the continuation, handled at the same time,
@@ -5765,24 +5988,62 @@ func (b *BlockWise[C]) handleContinuationReplyWithoutBlock2(
 		if b.debug != nil {
 			b.debugf("blockwise: drop reply code=%v to continuation token=%x of observation token=%x: answered already", r.Code(), r.Token(), continuation.token)
 		}
-		return true
+		return true, nil
 	}
 	b.deleteSendingMessageIfCurrent(exchangeKey, element)
 	b.deleteReceivedMessage(exchangeKey)
 	if isSuccessResponse(r.Code()) {
 		if continuation.answersReturnedDo() {
 			b.debugReturnedDo(r.Token(), continuation)
-			return true
+			return true, nil
 		}
+		if sizeErr != nil {
+			element.Data().failWait(sizeErr)
+			return true, sizeErr
+		}
+		defer continuation.endFetch()
 		continuation.markNotification(r)
 		next(w, r)
-		return true
+		return true, nil
 	}
 	element.Data().failWait(continuationReplyError(r.Code()))
 	if b.debug != nil {
 		b.debugf("blockwise: drop reply code=%v to continuation token=%x of observation token=%x", r.Code(), r.Token(), continuation.token)
 	}
-	return true
+	return true, nil
+}
+
+// checkContinuationReplySize checks r, a success response without Block2 to
+// s, the continuation of a notification, against the size limit of received
+// responses. It reports whether a refusal concerns a response that OSCORE has
+// not verified yet, see refusesUnverifiedSize.
+func (b *BlockWise[C]) checkContinuationReplySize(r *pool.Message, s *sendingMessage) (bool, error) {
+	if !isSuccessResponse(r.Code()) {
+		return false, nil
+	}
+	err := b.checkReassembledPayloadSize(r, 0, message.Size2)
+	if err == nil {
+		return false, nil
+	}
+	return r.HasOption(message.OSCORE) || s.continuationSentProtected() || unverifiedresponse.Is(r.Context()), err
+}
+
+// continuationSentProtected reports whether s is the continuation of a
+// notification and its request is protected with OSCORE.
+func (s *sendingMessage) continuationSentProtected() bool {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	return s.continuationOf != nil && s.Message != nil && s.HasOption(message.OSCORE)
+}
+
+// continuationReplyFrom reports whether a reply from remoteAddr would answer
+// s, the continuation of a notification, see claimContinuationReply, without
+// claiming it.
+func (s *sendingMessage) continuationReplyFrom(remoteAddr net.Addr) bool {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	return s.continuationOf != nil && s.Message != nil && s.trackedRequest &&
+		(s.peerEndpoint == "" || remoteAddr != nil && s.peerEndpoint == remoteAddr.String())
 }
 
 // claimContinuationReply returns the notification whose continuation sending
@@ -5828,10 +6089,31 @@ func (b *BlockWise[C]) endClaimedContinuation(key blockwiseKey, remoteAddr net.A
 }
 
 // failWait ends, with err, the wait of the Do, if any, for the response
-// whose rest the continuation s fetches, or whose request s is.
+// whose rest the continuation s fetches, or whose request s is. For the
+// registration of an observation, err is kept or dropped as responseWaitFailer
+// tells before the continuation counts as ended.
 func (s *sendingMessage) failWait(err error) {
 	if s.fail != nil {
 		s.fail(err)
+	}
+	s.continuationOf.endFetch()
+}
+
+// endUnclaimedContinuation ends s, which was removed from the cache, as when
+// it or its transfer expired, if it is a continuation that no reply claimed: a
+// later reply is dropped, and the registration, if any, no longer waits for
+// its response. A continuation claimed before is ended by the reply that
+// claimed it, which may still be delivering the response.
+func (s *sendingMessage) endUnclaimedContinuation() {
+	if s.continuationOf == nil {
+		return
+	}
+	s.mutex.Lock()
+	first := !s.continuationAnswered
+	s.continuationAnswered = true
+	s.mutex.Unlock()
+	if first {
+		s.continuationOf.endFetch()
 	}
 }
 
@@ -5913,22 +6195,22 @@ func rawOSCOREOptions(options message.Options) string {
 }
 
 // sentRequestOfBlock returns a copy of the request of ours that block r
-// answers, or nil, whether a request was found for another peer, and the
-// notification whose rest the request fetches; see
-// getSentRequestWithEndpointStatus.
-func (b *BlockWise[C]) sentRequestOfBlock(r *pool.Message, block receivedBlock) (*pool.Message, bool, *observeContinuation) {
+// answers, or nil, whether a request was found for another peer, the
+// notification whose rest the request fetches, and the entry of the request;
+// see getSentRequestEntry.
+func (b *BlockWise[C]) sentRequestOfBlock(r *pool.Message, block receivedBlock) (*pool.Message, bool, *observeContinuation, *sendingMessage) {
 	if block.blockType == message.Block1 {
 		// Block1 blocks come in a request of the peer, never in a response to
 		// a request of ours, even one that happens to use the same token.
-		return nil, false, nil
+		return nil, false, nil, nil
 	}
-	sentRequest, endpointMismatch, continuation := b.getSentRequestWithEndpointStatus(block.exchangeKey, block.token, block.remoteAddr)
+	sentRequest, endpointMismatch, continuation, entry := b.getSentRequestEntry(block.exchangeKey, block.token, block.remoteAddr)
 	if isLateNotification(sentRequest, continuation, r) {
 		// Not a block of the response to the deregistration.
 		b.cc.ReleaseMessage(sentRequest)
-		return nil, endpointMismatch, continuation
+		return nil, endpointMismatch, continuation, nil
 	}
-	return sentRequest, endpointMismatch, continuation
+	return sentRequest, endpointMismatch, continuation, entry
 }
 
 // isLateNotification reports whether r, a response to sentRequest, is a late
@@ -5943,10 +6225,11 @@ func isLateNotification(sentRequest *pool.Message, continuation *observeContinua
 }
 
 func (b *BlockWise[C]) processReceivedBlock(w *responsewriter.ResponseWriter[C], r *pool.Message, next func(w *responsewriter.ResponseWriter[C], r *pool.Message), block receivedBlock) (bool, error) {
-	sentRequest, endpointMismatch, continuation := b.sentRequestOfBlock(r, block)
+	sentRequest, endpointMismatch, continuation, requestEntry := b.sentRequestOfBlock(r, block)
 	if sentRequest != nil {
 		defer b.cc.ReleaseMessage(sentRequest)
 	}
+	block.requestEntry = requestEntry
 	matchedRequest := sentRequest != nil
 	if b.debug != nil {
 		b.debugf("blockwise: process block=%v block_type=%v num=%d more=%t matched_request=%t code=%v token=%x", r.MessageID(), block.blockType, block.num, block.more, matchedRequest, r.Code(), r.Token())
@@ -5963,15 +6246,16 @@ func (b *BlockWise[C]) processReceivedBlock(w *responsewriter.ResponseWriter[C],
 		return matchedRequest, nil
 	}
 	if completesInOneBlock(notification, block) {
-		return matchedRequest, b.handleSingleBlockRepresentation(w, r, next, block, sentRequest)
+		err := b.handleSingleBlockRepresentation(w, r, next, block, sentRequest)
+		return b.dropOversizedNotification(notification, matchedRequest, r, err)
 	}
 	// A notification in one block has no rest to fetch, so it needs no
 	// continuation.
 	startsTransfer := notification && block.more
 	if startsTransfer {
-		started, err := b.startNotificationContinuation(r, &block, sentRequest, &validUntil)
+		started, err := b.startNotificationTransfer(r, &block, sentRequest, &validUntil)
 		if !started || err != nil {
-			return matchedRequest, err
+			return b.dropOversizedNotification(notification, matchedRequest, r, err)
 		}
 	}
 
@@ -5983,7 +6267,25 @@ func (b *BlockWise[C]) processReceivedBlock(w *responsewriter.ResponseWriter[C],
 		// expires, and a Do waiting for the first notification gets err.
 		b.endRejectedContinuation(block, err)
 	}
-	return matchedRequest, err
+	return b.dropOversizedNotification(notification, matchedRequest, r, err)
+}
+
+// dropOversizedNotification returns the result of processing a block of a
+// notification, or of another response when notification is false. A
+// notification over the size limit of received responses is reported and
+// dropped as handled, so a confirmable one is acknowledged, not reset, which
+// would cancel the observation at the server (RFC 7641 section 3.6) while the
+// client still observes: the next notification brings the representation
+// again, and is delivered if it fits. A later block of a notification is the
+// response to the request of a continuation, which fails as any response.
+func (b *BlockWise[C]) dropOversizedNotification(notification, matchedRequest bool, r *pool.Message, err error) (bool, error) {
+	if !notification || !errors.Is(err, ErrRequestEntityTooLarge) {
+		return matchedRequest, err
+	}
+	// block.token is already the token of a continuation that fetches the
+	// rest, so the token of the observation is taken from r.
+	b.errors(fmt.Errorf("drop notification token=%x: %w", []byte(r.Token()), err))
+	return matchedRequest, nil
 }
 
 // completesInOneBlock reports whether block, block 0 of a Block2 response
@@ -6006,11 +6308,15 @@ func (b *BlockWise[C]) handleSingleBlockRepresentation(
 	w *responsewriter.ResponseWriter[C], r *pool.Message, next func(w *responsewriter.ResponseWriter[C], r *pool.Message),
 	block receivedBlock, sentRequest *pool.Message,
 ) error {
-	if err := b.validateReceivedBlockBeforeProcessing(r, nil, block); err != nil {
+	if err := b.validateReceivedBlockBeforeProcessing(r, nil, block, sentRequest); err != nil {
 		// A rejected reply to a continuation ends it, and the transfer it
 		// restarted, as when it is rejected within that transfer: no later
-		// block of the old representation may complete it.
-		b.endRejectedContinuation(block, err)
+		// block of the old representation may complete it. A Do waiting for
+		// a rejected response gets err, see rejectBlock2Transfer. A response
+		// that is not yet verified changes nothing (see refusesUnverifiedSize).
+		if !refusesUnverifiedSize(r, sentRequest, err) {
+			b.rejectBlock2Transfer(r, block, sentRequest, err)
+		}
 		return err
 	}
 	if block.continuation == nil {
@@ -6031,6 +6337,46 @@ func bindToObservation(r, sentRequest *pool.Message) {
 	if observation, bound := observationinstance.From(sentRequest.Context()); bound {
 		r.SetContext(observationinstance.With(r.Context(), observation))
 	}
+}
+
+// startNotificationTransfer starts the continuation of the notification whose
+// first block is r, see startNotificationContinuation. A first block over the
+// size limit starts none, also when the sending cache could not store one: it
+// returns ErrRequestEntityTooLarge, so the notification is reported and
+// dropped, and a Do waiting for it gets the error, as when the reply to the
+// continuation is rejected.
+func (b *BlockWise[C]) startNotificationTransfer(r *pool.Message, block *receivedBlock, sentRequest *pool.Message, validUntil *time.Time) (bool, error) {
+	if err := b.checkReassembledPayloadSize(r, block.num*block.szx.Size(), block.sizeType); err != nil {
+		if fail := b.responseWaitFailer(sentRequest.Context(), rejectedResponse{observed: true}); fail != nil && !refusesUnverifiedSize(r, sentRequest, err) {
+			fail(err)
+		}
+		return false, err
+	}
+	return b.startNotificationContinuation(r, block, sentRequest, validUntil)
+}
+
+// refusesUnverifiedSize reports whether err refuses r for its size before
+// OSCORE has verified who sent it: r is still protected, as a block of an
+// OSCORE Outer Block-wise transfer is, or it answers a protected request
+// unprotected. Anyone who can send to the client with the token of the
+// request could have sent such a block, so it is dropped and reported, but it
+// changes nothing else: the Do that waits for the response, its transfer and a
+// continuation go on, and authentic blocks can still complete the response.
+// An authentic response over the limit is refused in the same way, so that Do
+// then waits until its context ends.
+func refusesUnverifiedSize(r, sentRequest *pool.Message, err error) bool {
+	return errors.Is(err, ErrRequestEntityTooLarge) && isUnverifiedBlock(r, sentRequest)
+}
+
+// isUnverifiedBlock reports whether OSCORE has not verified who sent r, a
+// response to sentRequest, yet: r is still protected, as a block of an OSCORE
+// Outer Block-wise transfer is, or it answers a protected request
+// unprotected. The request of an observation is kept as it was before it was
+// protected, so for a response to it the transport tells the latter (see
+// unverifiedresponse.With).
+func isUnverifiedBlock(r, sentRequest *pool.Message) bool {
+	return r.HasOption(message.OSCORE) || sentRequest != nil && sentRequest.HasOption(message.OSCORE) ||
+		unverifiedresponse.Is(r.Context())
 }
 
 // startNotificationContinuation stores the continuation that fetches the rest
@@ -6116,6 +6462,16 @@ func (b *BlockWise[C]) CancelNotificationContinuations(token message.Token, obse
 	}
 }
 
+// FetchesNotification reports whether a request with token fetches the rest of
+// a notification (RFC 7959 section 2.6). With OSCORE Outer Block-wise, the
+// connection verifies a protected response without Block2 to it before Handle
+// gets it, as that response ends the request.
+func (b *BlockWise[C]) FetchesNotification(token message.Token) bool {
+	element := b.sendingMessagesCache.Load(tokenExchangeKey(token))
+	// continuationOf does not change once the entry is stored.
+	return element != nil && element.Data().continuationOf != nil
+}
+
 // endsWith reports whether the continuation ends with the observation
 // instance that ended, or, when that is nil, with whichever observation of
 // its token ended. The rest of the response to a request of a Do belongs to
@@ -6151,6 +6507,7 @@ func (b *BlockWise[C]) cancelNotificationContinuation(key blockwiseKey, element 
 	}
 	b.deleteSendingMessageIfCurrent(key, element)
 	b.deleteReceivedMessage(key)
+	s.continuationOf.endFetch()
 }
 
 // continuationEnded reports whether the continuation that block, a Block2
@@ -6282,12 +6639,13 @@ func (b *BlockWise[C]) processReceivedBlockRetryingEndedTransfer(
 			// the lookup in processReceivedBlock is: a request that ends
 			// right after it leaves a transfer that nobody completes, until
 			// it expires.
-			fresh, errS := b.getCurrentSentRequest(r, block)
+			fresh, freshEntry, errS := b.getCurrentSentRequest(r, block)
 			if errS != nil {
 				return dropIfContinuationEnded(errS)
 			}
 			defer b.cc.ReleaseMessage(fresh)
 			sentRequest = fresh
+			block.requestEntry = freshEntry
 		}
 		// The waiting may have taken longer than the expiration, so it is
 		// counted anew, except, for Block2 only, for an explicit deadline of
@@ -6314,34 +6672,35 @@ func dropIfContinuationEnded(err error) error {
 }
 
 // getCurrentSentRequest looks up the request that the Block2 response r
-// answers, as processReceivedBlock does. The caller releases it. Like there,
+// answers, and its entry, as processReceivedBlock does. The caller releases
+// it. Like there,
 // the context of the request does not matter: the request of an observation
 // may have ended while the observation, and so its transfers, go on. It
 // returns errContinuationEnded when a reply or the end of the observation
 // ended the continuation that r answers.
-func (b *BlockWise[C]) getCurrentSentRequest(r *pool.Message, block receivedBlock) (*pool.Message, error) {
+func (b *BlockWise[C]) getCurrentSentRequest(r *pool.Message, block receivedBlock) (*pool.Message, *sendingMessage, error) {
 	if b.continuationEnded(block) {
 		if b.debug != nil {
 			b.debugf("blockwise: drop block num=%d token=%x: its continuation ended", block.num, block.token)
 		}
-		return nil, errContinuationEnded
+		return nil, nil, errContinuationEnded
 	}
-	sentRequest, endpointMismatch, continuation := b.getSentRequestWithEndpointStatus(block.exchangeKey, block.token, block.remoteAddr)
+	sentRequest, endpointMismatch, continuation, entry := b.getSentRequestEntry(block.exchangeKey, block.token, block.remoteAddr)
 	if isLateNotification(sentRequest, continuation, r) {
 		b.cc.ReleaseMessage(sentRequest)
 		sentRequest = nil
 	}
 	if sentRequest != nil {
-		return sentRequest, nil
+		return sentRequest, entry, nil
 	}
 	if b.continuationEnded(block) {
 		// It ended since the check above.
-		return nil, errContinuationEnded
+		return nil, nil, errContinuationEnded
 	}
 	if endpointMismatch {
-		return nil, errBlock2PeerEndpointMismatch
+		return nil, nil, errBlock2PeerEndpointMismatch
 	}
-	return nil, errNoPairedRequest
+	return nil, nil, errNoPairedRequest
 }
 
 func (b *BlockWise[C]) processReceivedBlockOfTransfer(
@@ -6361,11 +6720,21 @@ func (b *BlockWise[C]) processReceivedBlockOfTransfer(
 		}
 		return nil
 	}
-	if err := b.validateReceivedBlockBeforeProcessing(r, cachedReceivedMessageGuard, block); err != nil {
+	if err := b.validateReceivedBlockBeforeProcessing(r, cachedReceivedMessageGuard, block, sentRequest); err != nil {
 		// A rejected block of a continuation ends it, as in
 		// handleSingleBlockRepresentation: the client asks for no more
-		// blocks, and a Do waiting for the first notification gets err.
-		b.endRejectedContinuation(block, err)
+		// blocks, and a Do waiting for the first notification gets err. A
+		// rejected Block2 block of another response ends the request that
+		// waits for it with err, for no more blocks are asked for. A Block2
+		// block that is not yet verified changes nothing: it is dropped, and
+		// the transfer goes on with the authentic blocks (see
+		// refusesUnverifiedSize).
+		switch {
+		case block.blockType != message.Block2:
+			b.endRejectedContinuation(block, err)
+		case !refusesUnverifiedSize(r, sentRequest, err):
+			b.rejectBlock2Transfer(r, block, sentRequest, err)
+		}
 		return err
 	}
 	if cachedReceivedMessageGuard == nil {
@@ -6374,6 +6743,9 @@ func (b *BlockWise[C]) processReceivedBlockOfTransfer(
 			return handleErr
 		}
 		block.szx = getSzx(block.szx, block.maxSzx)
+		if block.blockType == message.Block2 && block.continuation == nil {
+			block.registrationRequest = sentRequest
+		}
 	}
 	cachedReceivedMessageGuard, closeCachedReceivedMessage, err := b.getCachedReceivedMessage(cachedReceivedMessageGuard, r, block, validUntil)
 	if err != nil {
@@ -6414,6 +6786,8 @@ func (b *BlockWise[C]) handleUncachedReceivedBlock(
 		if block.continuation != nil && !b.endContinuationWithBlock(r, block) {
 			return true, nil
 		}
+		// Only once r is delivered: it may complete a registration.
+		defer block.continuation.endFetch()
 		next(w, r)
 		return true, nil
 	}
@@ -6476,11 +6850,18 @@ func requestedBlock2(request *pool.Message, block receivedBlock) (bool, error) {
 
 // validateReceivedBlockBeforeProcessing validates block against
 // cachedReceivedMessageGuard, the transfer found under its key, if any. A
-// block whose reassembled payload would be too large drops that transfer.
+// block whose reassembled payload would be too large drops that transfer,
+// unless it is a Block2 block that is not yet verified (see
+// refusesUnverifiedSize): sentRequest is the request it answers. A Block2
+// block also leaves the transfer alone when that request is no longer the one
+// tracked under its key: it ended, and the transfer found is the response to
+// another request that reuses the key since, which the size decision made
+// for the ended request must not drop (see refusesForCurrentRequest).
 func (b *BlockWise[C]) validateReceivedBlockBeforeProcessing(
 	r *pool.Message,
 	cachedReceivedMessageGuard *messageGuard,
 	block receivedBlock,
+	sentRequest *pool.Message,
 ) error {
 	if cachedReceivedMessageGuard != nil && block.blockType == message.Block1 {
 		if err := validateBlock1ProtectionIdentity(cachedReceivedMessageGuard, block); err != nil {
@@ -6488,12 +6869,49 @@ func (b *BlockWise[C]) validateReceivedBlockBeforeProcessing(
 		}
 	}
 	if err := b.checkReassembledPayloadSize(r, block.num*block.szx.Size(), block.sizeType); err != nil {
-		if cachedReceivedMessageGuard != nil {
+		if cachedReceivedMessageGuard != nil &&
+			(block.blockType != message.Block2 || b.refusesForCurrentRequest(r, block, sentRequest, err)) {
 			b.deleteReceivedMessageIfCurrent(block.exchangeKey, cachedReceivedMessageGuard)
 		}
 		return err
 	}
 	return nil
+}
+
+// refusesForCurrentRequest reports whether err, which refuses the Block2
+// block r for its size, may drop the transfer found under the key of block:
+// r is verified (see refusesUnverifiedSize), and sentRequest, the request it
+// was found to answer, is still the one tracked under the key. The transfer
+// is looked up after the request, so when the request ended in between and
+// another request reused the key, the transfer may be the partial response to
+// that one, which r was never checked against. A request is tracked before
+// it is sent, so its response can start a transfer only once it is tracked:
+// when the transfer, found before this check, belongs to a later request,
+// the check finds that request, or a still later one, tracked under the key.
+// A request found outside of the sending cache, that of an observation, has
+// no entry, so its observation tells instead: it ends before another one
+// reuses its token, so while it has not ended, the transfer found before is
+// not that of a later one.
+//
+// Only the size refusal is checked this way. A block of the ended request
+// rejected for another reason after the transfer was looked up, such as an
+// in-limit block 1 without the ETag of the transfer, still ends the transfer
+// of the request that reuses the key: processCachedReceivedBlock ends its
+// wait, and rejectBlock2Transfer drops it when it is a continuation. A block
+// of the ended request, oversized or not, that arrives once the later
+// request is tracked is found to answer that request and is handled as its
+// block; guarding
+// the rest needs the entry kept in step with the key, which
+// startNotificationContinuation moves to the token of a continuation.
+func (b *BlockWise[C]) refusesForCurrentRequest(r *pool.Message, block receivedBlock, sentRequest *pool.Message, err error) bool {
+	if refusesUnverifiedSize(r, sentRequest, err) || b.currentRequestEntry(block.exchangeKey) != block.requestEntry {
+		return false
+	}
+	if block.requestEntry != nil || sentRequest == nil {
+		return true
+	}
+	observation, _ := observationinstance.From(sentRequest.Context())
+	return !observationinstance.Ended(observation)
 }
 
 func (b *BlockWise[C]) processCachedReceivedBlock(w *responsewriter.ResponseWriter[C], r *pool.Message, mg *messageGuard, next func(w *responsewriter.ResponseWriter[C], r *pool.Message), block receivedBlock, sentRequest *pool.Message) (err error) {
@@ -6551,7 +6969,7 @@ func (b *BlockWise[C]) checkReceivedBlockRepresentation(r *pool.Message, mg *mes
 		err = checkReceivedBlock2Match(r, mg.Message)
 	}
 	if err != nil {
-		b.rejectBlock2Transfer(block, sentRequest, err)
+		b.rejectBlock2Transfer(r, block, sentRequest, err)
 	}
 	return err
 }
@@ -6786,9 +7204,13 @@ func (b *BlockWise[C]) restartBlock2Transfer(r *pool.Message, mg *messageGuard, 
 // rejected Block2 block answers, so it returns err rather than waiting for its
 // context. That is the Do that sent sentRequest, the request the block was
 // validated against, not one that took its token since it returned, and only
-// while it waits (see responseFailure.fail). A block that answers a
-// continuation ends it first, see endRejectedContinuation.
-func (b *BlockWise[C]) rejectBlock2Transfer(block receivedBlock, sentRequest *pool.Message, err error) {
+// while it waits (see responseFailure.fail). For the request of an
+// observation, the rejection ends the wait of its registration for the first
+// response as responseWaitFailer tells: a rejected response without Observe
+// ends it whatever the error, unless the block is not verified yet, one with
+// Observe only when refused for its size. A block that answers a continuation ends it first, see
+// endRejectedContinuation.
+func (b *BlockWise[C]) rejectBlock2Transfer(r *pool.Message, block receivedBlock, sentRequest *pool.Message, err error) {
 	if block.continuation != nil {
 		b.endRejectedContinuation(block, err)
 		return
@@ -6796,9 +7218,21 @@ func (b *BlockWise[C]) rejectBlock2Transfer(block receivedBlock, sentRequest *po
 	if sentRequest == nil {
 		return
 	}
-	if fail := responseFailureCallback(sentRequest.Context()); fail != nil {
+	if fail := b.responseWaitFailer(sentRequest.Context(), rejectedResponse{
+		observed:   rejectedResponseObserved(r, block),
+		unverified: isUnverifiedBlock(r, sentRequest),
+	}); fail != nil {
 		fail(err)
 	}
+}
+
+// rejectedResponseObserved reports whether the response that block r, a
+// Block2 block that answers no continuation, belongs to carries Observe. Only
+// its block 0 tells: a notification whose rest is fetched has a continuation,
+// so a later block on the token of the request belongs to a response whose
+// block 0 had no Observe, even if the server repeats Observe in it.
+func rejectedResponseObserved(r *pool.Message, block receivedBlock) bool {
+	return block.num == 0 && r.HasOption(message.Observe)
 }
 
 // endRejectedContinuation ends the continuation of a notification whose
@@ -6864,9 +7298,25 @@ func validateCachedBlock1(
 	return nil
 }
 
+// reassembledPayloadLimit returns the largest payload that a message
+// reassembled from r and the blocks that come with it may have, zero for no
+// limit. sizeOption is Size2 for a Block2 transfer, which the limit of
+// received responses also bounds.
+func (b *BlockWise[C]) reassembledPayloadLimit(r *pool.Message, sizeOption message.OptionID) int64 {
+	limit := b.maxReassembledPayloadSize
+	if b.maxReassembledPayloadSizeOSCORE && !r.HasOption(message.OSCORE) {
+		limit = 0
+	}
+	if sizeOption == message.Size2 && b.maxReceiveResponseBodySize > 0 &&
+		(limit <= 0 || b.maxReceiveResponseBodySize < limit) {
+		limit = b.maxReceiveResponseBodySize
+	}
+	return limit
+}
+
 func (b *BlockWise[C]) checkReassembledPayloadSize(r *pool.Message, off int64, sizeOption message.OptionID) error {
-	if b.maxReassembledPayloadSize <= 0 ||
-		b.maxReassembledPayloadSizeOSCORE && !r.HasOption(message.OSCORE) {
+	limit := b.reassembledPayloadLimit(r, sizeOption)
+	if limit <= 0 {
 		return nil
 	}
 	size := off
@@ -6880,9 +7330,9 @@ func (b *BlockWise[C]) checkReassembledPayloadSize(r *pool.Message, off int64, s
 	if expectedSize, err := r.GetOptionUint32(sizeOption); err == nil {
 		size = max(size, int64(expectedSize))
 	}
-	if size > b.maxReassembledPayloadSize {
+	if size > limit {
 		return fmt.Errorf("%w: reassembled payload size %d exceeds limit %d",
-			ErrRequestEntityTooLarge, size, b.maxReassembledPayloadSize)
+			ErrRequestEntityTooLarge, size, limit)
 	}
 	return nil
 }
@@ -6906,10 +7356,13 @@ func (b *BlockWise[C]) appendReceivedBlock(w *responsewriter.ResponseWriter[C], 
 		return b.sendReceivedBlockContinue(w, r, block, sentRequest, payloadSize)
 	}
 	mg.completed.Store(true)
+	// Only once the response is delivered: it may complete a registration.
+	defer mg.endFetch()
 	b.deleteReceivedMessageIfCurrent(block.exchangeKey, mg)
 	if !b.claimCompletedContinuation(block) {
 		return nil
 	}
+	defer block.continuation.endFetch()
 	if block.blockType == message.Block1 {
 		// Options excluded from the matching key can change between blocks.
 		// The handler must see those of the request that completes the transfer.

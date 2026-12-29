@@ -218,7 +218,7 @@ func TestObserveBlock2ContinuationOfReturnedDoIsDropped(t *testing.T) {
 		{name: withoutBlock2, reply: func(continuation message.Token) *pool.Message {
 			return continuationReply(continuation, codes.Content, body)
 		}},
-		{name: "restarted in one block", reply: func(continuation message.Token) *pool.Message {
+		{name: restartedInOneBlock, reply: func(continuation message.Token) *pool.Message {
 			return blockOf(t, []byte(shortBody), continuation, 0)
 		}},
 		{name: lastBlockReply, reply: func(continuation message.Token) *pool.Message {

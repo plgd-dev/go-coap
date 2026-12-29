@@ -81,6 +81,9 @@ type staleGuardTransfer struct {
 	// requestCode is the method of the request a Block2 response answers,
 	// GET when not set.
 	requestCode codes.Code
+	// protectedRequest gives the request a Block2 response answers an OSCORE
+	// option, as an OSCORE-protected request has.
+	protectedRequest bool
 	// decorate, when set, changes block num before it is handled.
 	decorate func(num int64, msg *pool.Message)
 	// deliveredOptions holds the options of each delivered message.
@@ -102,6 +105,9 @@ func newStaleGuardTransfer(t *testing.T, code codes.Code, blockType message.Opti
 			req.SetCode(s.requestCode)
 		}
 		req.SetToken(s.token)
+		if s.protectedRequest {
+			req.SetOptionBytes(message.OSCORE, []byte{0x09, 0x01})
+		}
 		return req, true
 	})
 	return s

@@ -99,3 +99,51 @@ func ReturnedDo(ctx context.Context) bool {
 	binding, _ := ctx.Value(noObservationKey{}).(doBinding)
 	return binding.do != nil && binding.do.Returned()
 }
+
+type registrationKey struct{}
+
+// Registration is the wait of an Observe registration for its first
+// response, which the block-wise layer ends when it refuses that response.
+type Registration interface {
+	// Fail ends the wait with err, if it still waits.
+	Fail(err error)
+	// Refuse ends the wait with err, the refusal of a notification, unless
+	// the rest of another response is still fetched: that response may
+	// complete the registration, so err, unless one is kept already, is kept
+	// for the last EndFetch. It reports whether it kept err: false if the
+	// wait ended or an earlier refusal is kept.
+	Refuse(err error) bool
+	// BeginFetch tells that the rest of a response that may complete the
+	// registration is being fetched, and reports whether the wait counts it:
+	// one that is unverified, so that anyone may have sent it, is not counted
+	// once Refuse kept an error, or such responses could keep the
+	// registration waiting for good. None is counted once the wait failed.
+	BeginFetch(unverified bool) bool
+	// EndFetch ends one BeginFetch that was counted, once that response was
+	// delivered or will not be. The last one ends the wait with the refusal
+	// kept by Refuse, if any and if it still waits. It neither blocks nor
+	// calls the block-wise layer, so it may be called with a lock held.
+	EndFetch()
+}
+
+// WithRegistration returns ctx with registration, the wait of an Observe
+// registration for its first response. The observation handler of a
+// connection sends a registration itself, not with a Do, so the block-wise
+// layer that refuses the first response reaches the wait through the request
+// of the observation, as a Do through its own request.
+func WithRegistration(ctx context.Context, registration Registration) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, registrationKey{}, registration)
+}
+
+// RegistrationOf returns the registration given to WithRegistration, or nil
+// when ctx has none.
+func RegistrationOf(ctx context.Context) Registration {
+	if ctx == nil {
+		return nil
+	}
+	registration, _ := ctx.Value(registrationKey{}).(Registration)
+	return registration
+}

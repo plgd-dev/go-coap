@@ -59,6 +59,9 @@ const (
 	// continuation with a reply without Block2.
 	withoutBlock2        = "without Block2"
 	contentWithoutBlock2 = "2.05 without Block2"
+	// restartedInOneBlock names the cases that end a continuation with a new
+	// representation in one block.
+	restartedInOneBlock = "restarted in one block"
 )
 
 type observedNotification struct {
@@ -89,6 +92,9 @@ type observationInstanceClient struct {
 	// beforeDelivery runs before a reassembled notification is delivered.
 	beforeLookup   func()
 	beforeDelivery func()
+	// refuseDelivery makes the connection refuse the messages it is given, as
+	// one that OSCORE does not verify.
+	refuseDelivery bool
 	// deregistration, when set, holds the deregistration of an
 	// observation given up on until it is closed.
 	deregistration chan struct{}
@@ -196,7 +202,9 @@ func (c *observationInstanceClient) observe(observe uint32) *observation.Observa
 // notifications received holds.
 func (c *observationInstanceClient) record(received *[]observedNotification, n *pool.Message) {
 	observe, err := n.Observe()
-	require.NoError(c.t, err)
+	if !errors.Is(err, message.ErrOptionNotFound) { // a response to the registration may have none
+		require.NoError(c.t, err)
+	}
 	body, err := n.ReadBody()
 	require.NoError(c.t, err)
 	c.mutex.Lock()
@@ -233,6 +241,9 @@ func (c *observationInstanceClient) receive(resp *pool.Message) *pool.Message {
 		if hook := c.beforeDelivery; hook != nil {
 			c.beforeDelivery = nil
 			hook()
+		}
+		if c.refuseDelivery {
+			return
 		}
 		// As the connection does, a message no observation takes is passed
 		// on, and counted in unmatched.

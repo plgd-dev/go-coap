@@ -16,6 +16,7 @@ import (
 	"github.com/plgd-dev/go-coap/v3/internal/deregistration"
 	"github.com/plgd-dev/go-coap/v3/internal/observationinstance"
 	"github.com/plgd-dev/go-coap/v3/internal/requestnotsent"
+	"github.com/plgd-dev/go-coap/v3/internal/unverifiedresponse"
 	"github.com/plgd-dev/go-coap/v3/internal/writecontext"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
@@ -2201,9 +2202,27 @@ func (cc *Conn) handleUnmatchedResponse(
 	return matched
 }
 
+// awaitsOSCOREVerification reports whether m, a response, is one that OSCORE
+// Outer Block-wise reassembles before it is verified: it is protected, or it
+// answers a protected request unprotected.
+func (cc *Conn) awaitsOSCOREVerification(m *pool.Message) bool {
+	return cc.oscoreOuterBlockwise && cc.oscoreProcessor != nil &&
+		!isOSCOREResponseAlreadyProcessed(m) && (m.HasOption(message.OSCORE) || cc.requiresOSCOREResponse(m.Token()))
+}
+
+// refusesUnprotectedOSCOREResponse reports whether m, a response that awaits
+// verification, is not protected and is not an error that may come so: then
+// unprotectIncomingOSCOREResponse refuses it.
+func (cc *Conn) refusesUnprotectedOSCOREResponse(m *pool.Message) bool {
+	if m.HasOption(message.OSCORE) {
+		return false
+	}
+	exchange, ok := cc.oscoreExchangeForResponse(oscore.ExchangeTrackerKey(m.Token()))
+	return cc.acceptUnprotectedResponse(m, exchange, ok) != nil
+}
+
 func (cc *Conn) unprotectIncomingOSCOREResponse(rm *pool.Message) bool {
-	if !cc.oscoreOuterBlockwise || cc.oscoreProcessor == nil || isOSCOREResponseAlreadyProcessed(rm) ||
-		(!rm.HasOption(message.OSCORE) && !cc.requiresOSCOREResponse(rm.Token())) {
+	if !cc.awaitsOSCOREVerification(rm) {
 		return true
 	}
 	if err := cc.unprotectIncomingResponse(rm); err != nil {
@@ -2228,6 +2247,13 @@ func (cc *Conn) handleBlockwise(w *responsewriter.ResponseWriter[*Conn], m *pool
 			cc.errors(responseErr)
 		}
 		return true, false
+	}
+	if codes.IsResponseClassCode(code) && cc.awaitsOSCOREVerification(m) {
+		mark := unverifiedresponse.With
+		if cc.refusesUnprotectedOSCOREResponse(m) {
+			mark = unverifiedresponse.WithRefused
+		}
+		m.SetContext(mark(m.Context()))
 	}
 	next = cc.withConnectionResponseContext(cc.outerBlockwiseRequestHandler(m, next))
 	unpairedResponseHandled := false
@@ -3813,6 +3839,9 @@ func (cc *Conn) processIncomingOSCOREMessage(req *pool.Message, datagram []byte)
 	}
 	if cc.oscoreOuterBlockwise && (req.HasOption(message.Block1) || req.HasOption(message.Block2)) {
 		cc.normalizeOuterBlockwiseCode(req)
+		if cc.isWholeContinuationReply(req) {
+			return cc.processIncomingOSCOREResponse(req, datagram)
+		}
 		return false
 	}
 	if cc.isOSCORERequestMessage(req) {
@@ -3822,6 +3851,15 @@ func (cc *Conn) processIncomingOSCOREMessage(req *pool.Message, datagram []byte)
 		return cc.processIncomingOSCOREResponse(req, datagram)
 	}
 	return false
+}
+
+// isWholeContinuationReply reports whether req is a protected response without
+// Block2 to a request that fetches the rest of a notification. It needs no
+// reassembly, as its Block1 option means nothing there, so OSCORE verifies it
+// before it ends that request.
+func (cc *Conn) isWholeContinuationReply(req *pool.Message) bool {
+	return codes.IsResponseClassCode(req.Code()) && req.HasOption(message.OSCORE) && !req.HasOption(message.Block2) &&
+		cc.blockWise != nil && cc.blockWise.FetchesNotification(req.Token())
 }
 
 func (cc *Conn) isOSCOREResponseMessage(req *pool.Message) bool {
