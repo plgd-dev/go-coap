@@ -179,6 +179,12 @@ func (o DTLSv4ClientOptions) WithServerName(name string) DTLSv4ClientOptions {
 // use piondtlsv4.WithInsecureSkipVerify with an own verification callback
 // instead. Without hostname verification, any certificate trusted by the
 // configured roots can identify the server.
+//
+// With a SessionStore (piondtlsv4.WithSessionStore), pion keys the client
+// session cache by the remote address and the ServerName (address + "_" +
+// ServerName). The ServerName is empty here, so the key depends only on the
+// address: give targets that share an address but not an identity their own
+// SessionStore.
 func (o DTLSv4ClientOptions) WithoutHostnameVerification() DTLSv4ClientOptions {
 	o.skipHostnameVerification = true
 	return o
