@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/plgd-dev/go-coap/v3/internal/observationidentity"
 	"github.com/plgd-dev/go-coap/v3/internal/protectedtokens"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/net/oscore"
@@ -12,9 +13,11 @@ import (
 )
 
 // receivePendingForTest records request, a protected request with token "t", as
-// the connection does before it is handled.
+// the connection does, and that the application got it.
 func receivePendingForTest(t *testing.T, cc *Conn, request tcpPendingOSCOREResponse) {
 	t.Helper()
+	request.binding.handled = &observationidentity.Handled{}
+	request.binding.handled.Set(request.binding.arrival)
 	require.True(t, cc.rememberOSCORERequest("t", request.binding, true, request.observeValue, request.observeErr))
 }
 

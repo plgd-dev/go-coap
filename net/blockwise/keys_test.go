@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/plgd-dev/go-coap/v3/internal/observationidentity"
 	"github.com/plgd-dev/go-coap/v3/internal/testutil"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
@@ -277,7 +278,7 @@ func TestMatchingKeyOmitsOnlyElectiveNoCacheKeyOptions(t *testing.T) {
 	for id := message.OptionID(0); id < 2048; id++ {
 		noCacheKey := id&0x1e == 0x1c
 		critical := id&0x01 != 0
-		require.Equal(t, noCacheKey && !critical, isElectiveNoCacheKey(id), "option %d", id)
+		require.Equal(t, noCacheKey && !critical, observationidentity.IsElectiveNoCacheKey(id), "option %d", id)
 	}
 	require.Equal(t, base, key(message.Option{ID: 28, Value: []byte{1}}))
 	require.Equal(t, base, key(message.Option{ID: message.Size1, Value: []byte{1}}))

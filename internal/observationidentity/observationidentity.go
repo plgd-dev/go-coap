@@ -90,11 +90,12 @@ func Same(a, b *oscore.Context) bool {
 	return a == b || sameRequestInfo(a.RequestInfo(), b.RequestInfo())
 }
 
-// ErrAmbiguousToken reports that a response is not sent as another OSCORE
-// identity registers an observation, or waits for the answer to a request, with
-// a token that already belongs to the observation or request of the first one,
-// and the context of the response does not tell for which of them it is.
-var ErrAmbiguousToken = errors.New("the token belongs to exchanges of two OSCORE identities: write the response with the context of its request")
+// ErrAmbiguousToken reports that a response is not sent as its token came to
+// belong to another request while it belonged to an observation or a waiting
+// request: one of another OSCORE identity or for another resource. The
+// application may still write responses for either, and the context of the
+// response does not tell for which of them it is.
+var ErrAmbiguousToken = errors.New("the token was used by different requests: write the response with the context of its request")
 
 // Recipient is what a response is for: the OSCORE identity whose observation or
 // waiting request had its token when the connection started to write it. The
@@ -105,6 +106,8 @@ type Recipient struct {
 	// Context is the security context of that request, or nil when the token
 	// belonged to no protected exchange.
 	Context *oscore.Context
+	// Request is that request.
+	Request Request
 	// Err is the error with which the response is refused, as it was for
 	// nobody then.
 	Err error
@@ -149,6 +152,18 @@ func (r Recipient) Check(current *oscore.Context) error {
 	return nil
 }
 
+// CheckRequest is Check that also refuses a response whose token belongs by now
+// to a request of the same identity for another resource.
+func (r Recipient) CheckRequest(current Request) error {
+	if err := r.Check(current.Context); err != nil {
+		return err
+	}
+	if r.Context != nil && !r.Request.Same(current) {
+		return ErrAmbiguousToken
+	}
+	return nil
+}
+
 // Identities is a set of OSCORE identities, to tell whether it has another one
 // than a given identity.
 type Identities struct {
@@ -163,6 +178,11 @@ func (i *Identities) Add(securityContext *oscore.Context) {
 		return
 	}
 	i.several = i.several || securityContext != nil && !Same(i.first, securityContext)
+}
+
+// Empty reports whether no identity was added.
+func (i Identities) Empty() bool {
+	return i.first == nil
 }
 
 // HasOther reports whether the set has another identity than that of

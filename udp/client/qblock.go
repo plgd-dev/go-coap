@@ -932,7 +932,7 @@ func (cc *Conn) cancelPeerObservationLocked(key string) {
 		// A notification written afterwards is refused, not sent in
 		// plaintext. A request that waits for its answer, such as a
 		// deregistration or another registration, keeps its record.
-		cc.setObservationEndedLocked(key, observation)
+		cc.setObservationEndedLocked(key, observation, observation.arrival)
 		return
 	}
 	// A final notification may be being written: the record is set again,
@@ -947,6 +947,9 @@ func (cc *Conn) cancelPeerObservationLocked(key string) {
 	case protectedtokens.Pending:
 		now := time.Now()
 		cc.protectedTokensLocked().Restore(key, cc.protectedTokensLocked().Snapshot(key, now), now)
+	}
+	if record.last != nil {
+		cc.forgetRegistrationLocked(key, *record.last)
 	}
 }
 

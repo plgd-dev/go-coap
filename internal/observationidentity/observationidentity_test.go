@@ -37,8 +37,10 @@ func TestSame(t *testing.T) {
 	var identities Identities
 	require.False(t, identities.HasOther(a))
 	identities.Add(nil)
+	require.True(t, identities.Empty())
 	require.False(t, identities.HasOther(a))
 	identities.Add(a)
+	require.False(t, identities.Empty())
 	identities.Add(a)
 	identities.Add(nil)
 	require.False(t, identities.HasOther(a))

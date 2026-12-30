@@ -172,6 +172,12 @@ See the [DTLS guide](docs/dtls/dtls.md) and the
 
 [Client](examples/observe/client/main.go) example.
 
+Write each notification with the context of the request that registered the
+observer, without its cancellation: `context.WithoutCancel(r.Context())`. With
+OSCORE this is required: it does not protect the token, so the token alone does
+not tell which registration a notification is for. See
+[OSCORE](docs/oscore/oscore.md).
+
 ### Multicast
 
 [Server](examples/mcast/server/main.go) example.

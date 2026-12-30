@@ -59,4 +59,8 @@ func TestAnswer(t *testing.T) {
 	require.False(t, IsAnswer(nil)) //nolint:staticcheck // A nil context tells nothing.
 	require.False(t, IsAnswer(t.Context()))
 	require.True(t, IsAnswer(WithAnswer(t.Context())))
+	require.False(t, AnswersOther(nil)) //nolint:staticcheck // A nil context tells nothing.
+	require.False(t, AnswersOther(WithAnswer(t.Context())))
+	require.True(t, AnswersOther(WithAnswerToOther(t.Context())))
+	require.True(t, IsAnswer(WithAnswerToOther(t.Context())))
 }

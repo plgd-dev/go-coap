@@ -349,7 +349,7 @@ func TestOSCOREFinalNotificationKeepsLaterRequestWithToken(t *testing.T) {
 			cc.oscoreMu.Lock()
 			defer cc.oscoreMu.Unlock()
 			test.set(cc, ended, later)
-			cc.endObservationLocked(key, ended)
+			cc.endObservationLocked(key, ended, ended.arrival)
 			state, _ := cc.protectedTokensLocked().Get(key, time.Now())
 			require.Equal(t, test.want, state)
 			_, observed := cc.oscoreObservations[key]
@@ -477,7 +477,7 @@ func notSentTestExchangeOf(t *testing.T, peer, server *oscore.Context, observe i
 	_, exchange, err := server.UnprotectRequest(protected)
 	require.NoError(t, err)
 	p := tcpPendingOSCOREResponse{
-		binding:      tcpOSCORERequestContext{context: server, exchange: exchange, options: observeResource},
+		binding:      tcpOSCORERequestContext{context: server, exchange: exchange, code: codes.GET, options: observeResource},
 		observeValue: uint32(max(observe, 0)),
 	}
 	if observe < 0 {

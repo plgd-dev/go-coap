@@ -53,6 +53,11 @@ type q1ReceiveTransfer struct {
 	continues          map[int64]uint32
 	completionSequence uint64
 	completionToken    string
+	// payload is what the connection keeps of the whole body for the request
+	// of the first payload that came: the requests of all payloads share it.
+	payload *observationidentity.Payload
+	// handled tells whether the application got the body, shared as payload is.
+	handled *observationidentity.Handled
 	// reportContext gives the context of the last payload received, set
 	// with token and lastValue: the missing-payload report answers that
 	// payload (RFC 9177 section 4.4), so an OSCORE report is protected for
@@ -383,6 +388,8 @@ func (b *Engine[C]) newQ1TransferLocked(r *pool.Message, key string, p q1Paramet
 	transfer := &q1ReceiveTransfer{
 		assembly: assembly, bodySize: int64(p.bodySize), szx: p.szx, mode: r.Type(),
 		initialToken: bytes.Clone(r.Token()), initialContext: newQ1ReportContext(r.Context()), continuedThrough: -1,
+		payload: observationidentity.ReceivedPayload(r.Context()),
+		handled: observationidentity.ReceivedHandled(r.Context()),
 	}
 	b.q1Receivers[key] = transfer
 	return transfer, nil
@@ -573,6 +580,8 @@ func (b *Engine[C]) handleQBlock1(
 		b.q1ReceiveMu.Unlock()
 		return err
 	}
+	observationidentity.SharePayload(r.Context(), transfer.payload)
+	observationidentity.ShareHandled(r.Context(), transfer.handled)
 	p.keptBody, transfer.keptBody = transfer.keptBody, false
 	if transfer.completed {
 		return b.replayQ1CompletedUnlock(w, r, transfer)

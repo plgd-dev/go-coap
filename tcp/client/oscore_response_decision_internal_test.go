@@ -119,7 +119,7 @@ func TestOSCOREResponseDecisionTable(t *testing.T) {
 							require.NoError(t, errP)
 							arrival++
 							return tcpOSCORERequestContext{
-								context: server, exchange: exchange, options: oscore.CloneOptions(unprotected.Options),
+								context: server, exchange: exchange, code: codes.GET, options: oscore.CloneOptions(unprotected.Options),
 								arrival: arrival, conn: cc, token: key,
 							}, clientExchange
 						}
