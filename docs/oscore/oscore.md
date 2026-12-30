@@ -557,7 +557,28 @@ replay window is independent of sender sequence persistence. To preserve it
 across receiver restarts, configure a `ReplayWindowStore` on `ContextConfig`.
 `NewContext` requires either this store or the explicit
 `AcceptReplayStateLoss: true` opt-in. The opt-in permits an in-memory replay
-window only; after a restart, recorded requests may be accepted again. Use it
+window only; after a restart, recorded requests may be accepted again. An
+ordinary response is protected with the nonce of its request, so answering such
+a request again with another response would reuse an AEAD nonce, which reveals
+the difference of the two responses. To prevent that, a response can have a
+sender Partial IV of its own, which costs one sender sequence number and a few
+bytes per response:
+
+- With a `SenderSequenceStore`, and neither a `ReplayWindowStore` nor
+  `RequireEchoRecovery`, every response has one.
+- An application that restores `SenderSequenceNumber` itself sets
+  `FreshResponsePartialIV: true`, also when no number was used yet and it
+  restores 0. The restored value has to be above every number used before:
+  otherwise the nonces of other responses are reused. Do not count the numbers
+  in the application, because the library also protects messages that the
+  application does not see, such as each block of a response. Instead, once the
+  `Context` is no longer used, call `NextPartialIV` and store the returned value
+  plus one, as the call uses up a number. This does not survive a crash; use a
+  `SenderSequenceStore` if one may happen. Do not set the field when the sender
+  sequence starts over after a restart.
+- Otherwise, the nonce of a request accepted again is reused.
+
+Use the opt-in
 only when that loss is an intentional deployment choice, such as a transient
 example. Production receivers should use a durable replay store or follow the
 RFC recovery procedure rather than silently accepting state loss.
@@ -845,7 +866,8 @@ timeouts, and response-size limits.
   response is not sent.
 - Receiver replay-state policy is explicit: use `ReplayWindowStore` for
   durable persistence or set `AcceptReplayStateLoss` to opt into volatile
-  replay state; storage durability and coordination are application
+  replay state, with a `SenderSequenceStore` or `FreshResponsePartialIV` so that
+  no response nonce is reused; storage durability and coordination are application
   responsibilities.
 - Sender sequence policy is explicit: use `SenderSequenceStore` for durable
   reservations or set `UnsafeVolatileSenderSequence` for development-only,
