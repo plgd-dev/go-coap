@@ -2,7 +2,9 @@ package oscore
 
 import (
 	"errors"
+	"net"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/plgd-dev/go-coap/v3/message"
@@ -95,6 +97,13 @@ func TestParseProxyURIRejectsInvalidTargets(t *testing.T) {
 		"coap://host/path#",
 		"https://host/path",
 		"/relative/path",
+		"coap://]",
+		"coap://a]b",
+		"coap://<origin.example>",
+		"coap://\"origin.example\"",
+		"coap://::1",
+		"coap://[origin.example]",
+		"coap://[2001:db8::1%25eth0]",
 	} {
 		t.Run(value, func(t *testing.T) {
 			_, err := ParseProxyURI(value)
@@ -177,5 +186,51 @@ func TestProtectProxyRequestKeepsAuthorityOutsideCiphertext(t *testing.T) {
 	}
 	if got := queries[:queryCount]; len(got) != 1 || got[0] != "q=one+two" {
 		t.Fatalf("decrypted Uri-Query values = %#v", got)
+	}
+}
+
+func TestParseProxyURIRejectsHostTooLongForURIHostOption(t *testing.T) {
+	// the maximum length of a Uri-Host option value (RFC 7252, Section 5.10.1)
+	host := strings.Repeat("a", 255)
+	if _, err := ParseProxyURI("coap://" + host); err != nil {
+		t.Fatalf("ParseProxyURI error = %v", err)
+	}
+	_, err := ParseProxyURI("coap://" + host + "a")
+	if !errors.Is(err, ErrInvalidOSCOREMessage) {
+		t.Fatalf("ParseProxyURI error = %v", err)
+	}
+}
+
+// TestParseProxyURIAuthorityRoundTrips checks that the authority a client
+// leaves in the outer Proxy-Uri is one the proxy parses back to the same
+// origin, and that the origin is a destination the proxy can address.
+func TestParseProxyURIAuthorityRoundTrips(t *testing.T) {
+	for _, value := range []string{
+		"coap://origin.example",
+		"coap://origin.example:1234/a",
+		"coap://127.0.0.1:5683",
+		"coaps://[2001:db8::1]",
+		"coaps://[2001:db8::1]:1234",
+	} {
+		t.Run(value, func(t *testing.T) {
+			target, err := ParseProxyURI(value)
+			if err != nil {
+				t.Fatal(err)
+			}
+			host, port, err := net.SplitHostPort(target.Address())
+			if err != nil {
+				t.Fatalf("target address %q: %v", target.Address(), err)
+			}
+			if strings.Trim(host, "[]") != target.Host || port != target.Port {
+				t.Fatalf("target address %q, want %q and %q", target.Address(), target.Host, target.Port)
+			}
+			again, err := ParseProxyURI(target.AuthorityURI())
+			if err != nil {
+				t.Fatalf("authority %q: %v", target.AuthorityURI(), err)
+			}
+			if again.Scheme != target.Scheme || again.Host != target.Host || again.Port != target.Port {
+				t.Fatalf("authority %q parses to %+v, want %+v", target.AuthorityURI(), again, target)
+			}
+		})
 	}
 }

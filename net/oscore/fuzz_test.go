@@ -75,11 +75,23 @@ func FuzzParseProxyURI(f *testing.F) {
 	f.Add("coap://[2001:db8::1]:5683/a%2Fb?q=1")
 	f.Add("coap://origin.example/")
 	f.Add("coap://user@host/")
-	f.Fuzz(func(_ *testing.T, uri string) {
+	f.Fuzz(func(t *testing.T, uri string) {
 		if len(uri) > maxFuzzInputSize {
 			return
 		}
-		_, _ = ParseProxyURI(uri)
+		target, err := ParseProxyURI(uri)
+		if err != nil {
+			return
+		}
+		// A proxy parses back the authority the client left in the outer
+		// Proxy-Uri, so both must name the same origin.
+		again, err := ParseProxyURI(target.AuthorityURI())
+		if err != nil {
+			t.Fatalf("authority %q of %q: %v", target.AuthorityURI(), uri, err)
+		}
+		if again.Scheme != target.Scheme || again.Host != target.Host || again.Port != target.Port {
+			t.Fatalf("authority %q of %q parses to %+v, want %+v", target.AuthorityURI(), uri, again, target)
+		}
 	})
 }
 
