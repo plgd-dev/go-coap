@@ -1,0 +1,358 @@
+package client
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/plgd-dev/go-coap/v3/internal/responseprotection"
+	"github.com/plgd-dev/go-coap/v3/message"
+	"github.com/plgd-dev/go-coap/v3/message/codes"
+	"github.com/plgd-dev/go-coap/v3/message/pool"
+	coapNet "github.com/plgd-dev/go-coap/v3/net"
+	"github.com/plgd-dev/go-coap/v3/net/blockwise"
+	"github.com/plgd-dev/go-coap/v3/net/oscore"
+	"github.com/plgd-dev/go-coap/v3/net/responsewriter"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func newPlaintextResponseConn(t *testing.T, policy oscore.PlaintextPolicy, outer bool, expected message.Token) (cc *Conn, unmatched, refused *atomic.Int32) {
+	t.Helper()
+	securityContext, err := oscore.NewContext(oscore.ContextConfig{
+		UnsafeVolatileSenderSequence: true,
+		AcceptReplayStateLoss:        true,
+		MasterSecret:                 []byte("plaintext response test"),
+		SenderID:                     []byte("client"),
+		RecipientID:                  []byte("server"),
+	})
+	require.NoError(t, err)
+	cfg := DefaultConfig
+	cfg.OSCORE, err = oscore.NewProcessor(oscore.ProcessorConfig{
+		Contexts: []*oscore.Context{securityContext}, PlaintextPolicy: policy,
+	})
+	require.NoError(t, err)
+	cfg.OSCOREOuterBlockwise = outer
+	unmatched, refused = new(atomic.Int32), new(atomic.Int32)
+	cfg.Errors = func(err error) {
+		if errors.Is(err, oscore.ErrOSCORERequired) {
+			refused.Add(1)
+		}
+	}
+	cfg.AwaitsPlaintextResponse = func(token message.Token) bool { return string(token) == string(expected) }
+	cfg.UnmatchedResponseHandler = func(*responsewriter.ResponseWriter[*Conn], *pool.Message) bool {
+		unmatched.Add(1)
+		return true
+	}
+	cc = NewConnWithOpts(newRecordingSession(), &cfg, WithBlockWise(func(cc *Conn) *blockwise.BlockWise[*Conn] {
+		return blockwise.New(cc, time.Minute, cfg.Errors, func(token message.Token) (*pool.Message, bool) {
+			return cc.GetObservationRequest(token)
+		})
+	}))
+	t.Cleanup(func() { require.NoError(t, cc.Close()) })
+	return cc, unmatched, refused
+}
+
+func newPlaintextResponse(cc *Conn, code codes.Code, token message.Token, options ...message.OptionID) *pool.Message {
+	resp := cc.AcquireMessage(cc.Context())
+	resp.SetCode(code)
+	resp.SetType(message.NonConfirmable)
+	resp.SetMessageID(cc.GetMessageID())
+	resp.SetToken(token)
+	resp.SetBody(strings.NewReader("plaintext"))
+	for _, id := range options {
+		resp.SetOptionUint32(id, 0)
+	}
+	return resp
+}
+
+// TestAcceptedPlaintextResponseIsGivenToNoRequest checks that a plaintext
+// response that is accepted reaches only the UnmatchedResponseHandler, although
+// a protected request, or its Q-Block transfer, waits with the same token.
+func TestAcceptedPlaintextResponseIsGivenToNoRequest(t *testing.T) {
+	token := message.Token{1, 2, 3}
+	for _, test := range []struct {
+		name     string
+		policy   oscore.PlaintextPolicy
+		expected message.Token
+		required bool
+		accepted bool
+	}{
+		{name: "expected", expected: token, accepted: true},
+		{name: "unsolicited", policy: oscore.PlaintextAllowed, accepted: true},
+		{name: "not expected"},
+		{name: "protected response required", policy: oscore.PlaintextAllowed, expected: token, required: true},
+	} {
+		for i := range 16 {
+			outer, route, block2, qBlock2 := i&1 != 0, i&2 != 0, i&4 != 0, i&8 != 0
+			t.Run(fmt.Sprintf("%v, outer %v, Q-Block transfer %v, Block2 %v, Q-Block2 %v", test.name, outer, route, block2, qBlock2), func(t *testing.T) {
+				cc, unmatched, refused := newPlaintextResponseConn(t, test.policy, outer, test.expected)
+				cc.tokenHandlerContainer.Store(string(token), func(*responsewriter.ResponseWriter[*Conn], *pool.Message) {
+					t.Error("the plaintext response answered a protected request")
+				})
+				if test.required {
+					cc.oscoreRequiredResponses.Add(string(token), oscore.Exchange{}, time.Time{})
+				}
+				if route {
+					_, err := cc.openQBlockExchange(context.Background(), token, nil, false)
+					require.NoError(t, err)
+				}
+				var options []message.OptionID
+				if block2 {
+					options = append(options, message.Block2)
+				}
+				if qBlock2 {
+					options = append(options, message.QBlock2)
+				}
+				resp := newPlaintextResponse(cc, codes.Content, token, options...)
+				released := cc.processIncomingOSCOREMessage(resp, nil)
+				// With Block2, Outer Block-wise gets it before OSCORE does.
+				require.Equal(t, !test.accepted && (!outer || !block2), released)
+				if !released {
+					cc.ProcessReceivedMessageWithHandler(resp, cc.handleReq)
+				}
+				if !test.accepted {
+					require.Zero(t, unmatched.Load())
+					require.Equal(t, int32(1), refused.Load())
+					return
+				}
+				require.Equal(t, int32(1), unmatched.Load())
+				require.Zero(t, refused.Load())
+			})
+		}
+	}
+}
+
+// startObservationWithoutExchange registers an observation with token, whose
+// exchange has ended although no response to it is delivered yet.
+func startObservationWithoutExchange(t *testing.T, cc *Conn, token message.Token) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	req := cc.AcquireMessage(ctx)
+	req.SetCode(codes.GET)
+	req.SetType(message.NonConfirmable)
+	req.SetToken(token)
+	req.SetObserve(0)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, err := cc.doObserve(req, func(*pool.Message) {
+			t.Error("the plaintext response notified a protected observation")
+		})
+		if err == nil {
+			t.Error("the plaintext response answered a protected registration")
+		}
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+	require.Eventually(t, func() bool { return cc.hasOSCOREExchange(token) }, 5*time.Second, time.Millisecond)
+	cc.oscoreMu.Lock()
+	delete(cc.oscoreExchanges, string(token))
+	cc.oscoreRequiredResponses.RemoveToken(string(token))
+	cc.oscoreMu.Unlock()
+}
+
+// TestAcceptedPlaintextResponseIsGivenToNoObservation checks that an accepted
+// plaintext response does not reach an observation with its token, also while
+// that has no exchange.
+func TestAcceptedPlaintextResponseIsGivenToNoObservation(t *testing.T) {
+	token := message.Token{1, 2, 3}
+	for _, policy := range []oscore.PlaintextPolicy{oscore.PlaintextDisabled, oscore.PlaintextAllowed} {
+		var expected message.Token
+		if policy == oscore.PlaintextDisabled {
+			expected = token
+		}
+		cc, unmatched, _ := newPlaintextResponseConn(t, policy, false, expected)
+		startObservationWithoutExchange(t, cc, token)
+		resp := newPlaintextResponse(cc, codes.Content, token, message.Observe)
+		require.False(t, cc.processIncomingOSCOREMessage(resp, nil))
+		cc.ProcessReceivedMessageWithHandler(resp, cc.handleReq)
+		require.Equal(t, int32(1), unmatched.Load())
+	}
+}
+
+// TestAcceptedUnprotectedErrorStaysAccepted checks that an unprotected error
+// that was accepted for its exchange is not refused in Outer Block-wise mode
+// once a protected response ended the exchange.
+func TestAcceptedUnprotectedErrorStaysAccepted(t *testing.T) {
+	cc, _, _ := newPlaintextResponseConn(t, oscore.PlaintextDisabled, true, nil)
+	resp := newPlaintextResponse(cc, codes.Unauthorized, message.Token{1}, message.Block2)
+	require.True(t, cc.refusesUnprotectedOSCOREResponse(resp))
+	require.False(t, cc.unprotectIncomingOSCOREResponse(resp))
+	resp.SetContext(oscore.ContextWithUnprotectedProcessingError(resp.Context()))
+	require.False(t, cc.refusesUnprotectedOSCOREResponse(resp))
+	require.True(t, cc.unprotectIncomingOSCOREResponse(resp))
+	require.True(t, cc.awaitsOSCOREVerification(resp), "it is not verified")
+}
+
+// TestAcceptedResponseKeepsProtection checks that how a response was accepted
+// is still known when a processor of received messages replaced its context, or
+// handles a copy of it, or replaced the message in place.
+func TestAcceptedResponseKeepsProtection(t *testing.T) {
+	for _, state := range []responseprotection.State{
+		responseprotection.Verified, responseprotection.UnprotectedError, responseprotection.UnprotectedProxyError,
+		responseprotection.UnsolicitedPlaintext, responseprotection.ExpectedPlaintext,
+	} {
+		cc, _, _ := newPlaintextResponseConn(t, oscore.PlaintextDisabled, true, nil)
+		resp := newPlaintextResponse(cc, codes.Unauthorized, message.Token{1})
+		setResponseProtection(resp, state)
+		requireState := func(r *pool.Message) {
+			t.Helper()
+			require.False(t, isOSCOREResponseDecided(r))
+			markResponseProtection(r)
+			require.True(t, isOSCOREResponseDecided(r))
+			require.Equal(t, state == responseprotection.Verified, isOSCOREResponseAlreadyProcessed(r))
+			require.Equal(t, state == responseprotection.UnprotectedError || state == responseprotection.UnprotectedProxyError,
+				oscore.IsUnprotectedError(r.Context()))
+			require.Equal(t, state == responseprotection.UnprotectedProxyError, oscore.IsUnprotectedProxyError(r.Context()))
+			require.Equal(t, state.Plaintext(), plaintextResponseOf(r) == state)
+			marked := r.Context()
+			markResponseProtection(r)
+			require.Equal(t, marked, r.Context(), "marked only once")
+		}
+		clone := cc.AcquireMessage(cc.Context())
+		require.NoError(t, resp.Clone(clone))
+		requireState(clone)
+		resp.SetMessage(message.Message{Code: codes.Unauthorized, Token: message.Token{1}})
+		resp.SetContext(cc.Context())
+		requireState(resp)
+		resp.SetContext(nil) //nolint:staticcheck
+		requireState(resp)
+	}
+}
+
+// TestRefusedPlaintextResponseIsRejected checks that a refused Confirmable
+// plaintext response gets a Reset, so that the peer stops retransmitting it and
+// notifying, unless the peer could take the Reset for that of a protected
+// exchange.
+func TestRefusedPlaintextResponseIsRejected(t *testing.T) {
+	const mid = 4242
+	token := message.Token{1, 2, 3}
+	for _, test := range []struct {
+		name  string
+		setup func(cc *Conn, resp *pool.Message)
+		reset bool
+	}{
+		{name: "matches nothing", reset: true},
+		{name: "notification that matches nothing", reset: true, setup: func(_ *Conn, resp *pool.Message) { resp.SetObserve(2) }},
+		{name: "Non-confirmable", setup: func(_ *Conn, resp *pool.Message) { resp.SetType(message.NonConfirmable) }},
+		{name: "with the OSCORE option", setup: func(_ *Conn, resp *pool.Message) { resp.SetOptionBytes(message.OSCORE, nil) }},
+		{name: "sent to a group", setup: func(_ *Conn, resp *pool.Message) {
+			resp.SetControlMessage(&coapNet.ControlMessage{Dst: net.IPv4(224, 0, 1, 187)})
+		}},
+		{name: "no token", setup: func(_ *Conn, resp *pool.Message) { resp.SetToken(nil) }},
+		{name: "protected response required", setup: func(cc *Conn, _ *pool.Message) {
+			cc.oscoreRequiredResponses.Add(string(token), oscore.Exchange{}, time.Time{})
+		}},
+		{name: "request waits", setup: func(cc *Conn, _ *pool.Message) {
+			cc.tokenHandlerContainer.Store(string(token), func(*responsewriter.ResponseWriter[*Conn], *pool.Message) {})
+		}},
+		{name: "Q-Block transfer", setup: func(cc *Conn, _ *pool.Message) {
+			_, err := cc.openQBlockExchange(context.Background(), token, nil, false)
+			require.NoError(t, err)
+		}},
+		{name: "block-wise transfer", setup: func(cc *Conn, _ *pool.Message) {
+			req := cc.AcquireMessage(cc.Context())
+			req.SetCode(codes.GET)
+			req.SetToken(token)
+			between, done := make(chan struct{}), make(chan struct{})
+			ctx, cancel := context.WithCancel(cc.Context())
+			go func() {
+				defer close(done)
+				_, err := cc.blockWise.Do(req, cc.blockwiseSZX, 1024, cc.peerEndpoint(), func(*pool.Message) (*pool.Message, error) {
+					close(between)
+					<-ctx.Done()
+					return nil, ctx.Err()
+				})
+				assert.Error(t, err)
+			}()
+			<-between
+			t.Cleanup(func() {
+				cancel()
+				<-done
+			})
+		}},
+		{name: "observation", setup: func(cc *Conn, _ *pool.Message) {
+			startObservationWithoutExchange(t, cc, token)
+			cc.tokenHandlerContainer.Delete(string(token))
+		}},
+		{name: "Message ID of a protected response", setup: func(cc *Conn, _ *pool.Message) {
+			cc.recordIncomingOSCOREResponse(mid, []byte("protected"))
+		}},
+		{name: "Message ID of a protected request", setup: func(cc *Conn, _ *pool.Message) {
+			cc.oscoreRequests = map[int32]udpOSCORERequest{mid: {expires: time.Now().Add(time.Minute)}}
+		}},
+		{name: "Message ID of a message being handled", setup: func(cc *Conn, _ *pool.Message) {
+			_, err := cc.addPendingMessage(mid, 1, time.Now())
+			require.NoError(t, err)
+		}},
+		{name: "Message ID of an answered message", setup: func(cc *Conn, _ *pool.Message) {
+			answer := cc.AcquireMessage(cc.Context())
+			setEmptyAcknowledgementMessage(answer, mid)
+			require.NoError(t, cc.addResponseToCache(mid, answer))
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			cc, unmatched, _ := newPlaintextResponseConn(t, oscore.PlaintextDisabled, false, message.Token{9})
+			resp := newPlaintextResponse(cc, codes.Content, token)
+			resp.SetType(message.Confirmable)
+			resp.SetMessageID(mid)
+			if test.setup != nil {
+				test.setup(cc, resp)
+			}
+			session, ok := cc.session.(*recordingSession)
+			require.True(t, ok)
+			before := session.writtenCount()
+			require.True(t, cc.processIncomingOSCOREMessage(resp, nil))
+			require.Zero(t, unmatched.Load())
+			if !test.reset {
+				require.Equal(t, before, session.writtenCount())
+				return
+			}
+			require.Equal(t, before+1, session.writtenCount())
+			reset := session.lastWritten()
+			require.Equal(t, message.Reset, reset.Type())
+			require.Equal(t, codes.Empty, reset.Code())
+			require.Equal(t, int32(mid), reset.MessageID())
+			require.Empty(t, reset.Token())
+		})
+	}
+}
+
+// TestOuterBlockwiseReturnsNoPlaintextResponse checks that a request sent with
+// Outer Block-wise is not answered by a plaintext response that the plaintext
+// policy accepts, once the request has no exchange.
+func TestOuterBlockwiseReturnsNoPlaintextResponse(t *testing.T) {
+	cc, _, _ := newPlaintextResponseConn(t, oscore.PlaintextAllowed, true, nil)
+	recording, ok := cc.session.(*recordingSession)
+	require.True(t, ok)
+	recording.mu.Lock()
+	recording.writeHook = func(req *pool.Message) {
+		cc.oscoreMu.Lock()
+		delete(cc.oscoreExchanges, string(req.Token()))
+		cc.oscoreRequiredResponses.RemoveToken(string(req.Token()))
+		cc.oscoreMu.Unlock()
+		handler, exists := cc.tokenHandlerContainer.Load(string(req.Token()))
+		if !exists {
+			t.Error("no request waits")
+			return
+		}
+		resp := newPlaintextResponse(cc, codes.Content, req.Token())
+		handler(responsewriter.New(resp, cc), resp)
+	}
+	recording.mu.Unlock()
+	req := cc.AcquireMessage(context.Background())
+	defer cc.ReleaseMessage(req)
+	req.SetType(message.NonConfirmable)
+	req.SetCode(codes.GET)
+	req.SetToken(message.Token{1})
+	_, err := cc.doOuterBlockwise(req)
+	require.ErrorIs(t, err, oscore.ErrOSCORERequired)
+}

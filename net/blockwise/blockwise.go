@@ -7150,6 +7150,12 @@ func (b *BlockWise[C]) FetchesNotification(token message.Token) bool {
 	return element != nil && element.Data().continuationOf != nil
 }
 
+// TokenInUse reports whether a transfer with token, which must not be empty, is
+// in progress, also between two of its blocks.
+func (b *BlockWise[C]) TokenInUse(token message.Token) bool {
+	return b.sendingMessagesCache.Load(tokenExchangeKey(token)) != nil
+}
+
 // endsWith reports whether the continuation ends with the observation
 // instance that ended, or, when that is nil, with whichever observation of
 // its token ended. The rest of the response to a request of a Do belongs to

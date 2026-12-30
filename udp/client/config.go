@@ -69,7 +69,16 @@ type Config struct {
 	// the message as handled (an unmatched CON response receives an Empty ACK);
 	// returning false leaves it unmatched (an unmatched CON response receives
 	// an Empty RST).
-	UnmatchedResponseHandler            func(*responsewriter.ResponseWriter[*Conn], *pool.Message) bool
+	UnmatchedResponseHandler func(*responsewriter.ResponseWriter[*Conn], *pool.Message) bool
+	// AwaitsPlaintextResponse tells a connection with OSCORE which tokens
+	// belong to requests that were sent without protection outside the
+	// connection, such as a discovery of a server: a plaintext response with
+	// such a token is accepted and passed to UnmatchedResponseHandler, never
+	// to a request or an observation of the connection. Any other plaintext
+	// response that answers no request is refused, or, unless the plaintext
+	// policy is oscore.PlaintextDisabled, passed to UnmatchedResponseHandler.
+	// It may be called concurrently. Nil means that there is no such token.
+	AwaitsPlaintextResponse             func(token message.Token) bool
 	Net                                 string
 	GetMID                              GetMIDFunc
 	Handler                             HandlerFunc

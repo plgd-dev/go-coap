@@ -19,6 +19,7 @@ import (
 	"github.com/plgd-dev/go-coap/v3/internal/protectedtokens"
 	"github.com/plgd-dev/go-coap/v3/internal/requestnotsent"
 	"github.com/plgd-dev/go-coap/v3/internal/responseadmission"
+	"github.com/plgd-dev/go-coap/v3/internal/responseprotection"
 	"github.com/plgd-dev/go-coap/v3/internal/unverifiedresponse"
 	"github.com/plgd-dev/go-coap/v3/internal/writecontext"
 	"github.com/plgd-dev/go-coap/v3/message"
@@ -545,6 +546,7 @@ type Conn struct {
 
 	processReceivedMessage   config.ProcessReceivedMessageFunc[*Conn]
 	unmatchedResponseHandler func(*responsewriter.ResponseWriter[*Conn], *pool.Message) bool
+	awaitsPlaintextResponse  func(message.Token) bool
 	errors                   ErrorFunc
 	debug                    config.DebugFunc
 	responseMsgCache         MessageCache
@@ -916,6 +918,7 @@ func newConn(session Session, cfg *Config, cfgOpts ConnOptions) *Conn {
 		midHandlerContainer:                           coapSync.NewMap[int32, *midElement](),
 		processReceivedMessage:                        cfg.ProcessReceivedMessage,
 		unmatchedResponseHandler:                      cfg.UnmatchedResponseHandler,
+		awaitsPlaintextResponse:                       cfg.AwaitsPlaintextResponse,
 		oscoreProcessor:                               cfg.OSCORE,
 		oscoreProxy:                                   cfg.OSCOREProxy,
 		oscoreErrorResponses:                          cfg.OSCOREErrorResponses,
@@ -1241,12 +1244,16 @@ func (cc *Conn) doOuterBlockwise(req *pool.Message) (*pool.Message, error) {
 	if blockwiseErr != nil {
 		return nil, blockwiseErr
 	}
-	if cc.oscoreProcessor != nil && !isOSCOREResponseAlreadyProcessed(resp) &&
-		(resp.HasOption(message.OSCORE) || cc.requiresOSCOREResponse(resp.Token())) {
+	if cc.oscoreProcessor != nil && !isOSCOREResponseDecided(resp) {
 		if err = cc.unprotectIncomingResponse(resp); err != nil {
 			cc.ReleaseMessage(resp)
 			return nil, fmt.Errorf("cannot unprotect reassembled OSCORE response: %w", err)
 		}
+	}
+	if plaintextResponseOf(resp).Plaintext() {
+		// The request was protected.
+		cc.ReleaseMessage(resp)
+		return nil, fmt.Errorf("%w: plaintext response to a protected request", oscore.ErrOSCORERequired)
 	}
 	return resp, nil
 }
@@ -2100,15 +2107,20 @@ func (cc *Conn) sendPong(w *responsewriter.ResponseWriter[*Conn], r *pool.Messag
 
 func (cc *Conn) handle(w *responsewriter.ResponseWriter[*Conn], m *pool.Message) bool {
 	setReplyProtected(m.Context())
+	markResponseProtection(m)
 	cc.forgetQNotificationsOnObserveRequest(m)
 	if m.IsSeparateMessage() {
 		// msg was processed by token handler - just drop it.
 		return true
 	}
-	if cc.routeQBlockResponse(m) {
-		return true
+	refused := cc.markUnverifiedOSCOREResponse(m)
+	plaintext := plaintextResponseOf(m)
+	if plaintext == responseprotection.UnsolicitedPlaintext {
+		// Its token may be that of a protected request, whose block-wise
+		// transfer must not take it.
+		return cc.handleUnmatchedResponse(w, m, false, true)
 	}
-	if cc.startQBlockNotification(m) {
+	if !refused && !plaintext.Plaintext() && (cc.routeQBlockResponse(m) || cc.startQBlockNotification(m)) {
 		return true
 	}
 	if probeSZX, ok := cc.qDiscoveryRequestSZX(m); ok && cc.qBlockAllowed() {
@@ -2168,6 +2180,9 @@ func (cc *Conn) handleResponse(rw *responsewriter.ResponseWriter[*Conn], rm *poo
 }
 
 func (cc *Conn) handleResponseClass(rw *responsewriter.ResponseWriter[*Conn], rm *pool.Message) bool {
+	if plaintextResponseOf(rm).Plaintext() {
+		return cc.handleUnmatchedResponse(rw, rm, false, true)
+	}
 	return cc.handleResponseClassWithRequestHandlers(rw, rm, true, false)
 }
 
@@ -2231,8 +2246,8 @@ func (cc *Conn) handleTokenResponse(rw *responsewriter.ResponseWriter[*Conn], rm
 		return false
 	}
 	if cc.debug != nil {
-		// TestOSCOREUDPUnprotectedResponseWithCollidingTokenIsRejected waits for this
-		// line (its text and the token=%x format) before it sends its control response.
+		// TestOSCOREUDPUnprotectedResponseWithCollidingTokenIsRejected looks for this
+		// line (its text and the token=%x format).
 		cc.debugf("udp receive: response matched token handler: code=%v type=%v mid=%d token=%x", rm.Code(), rm.Type(), rm.MessageID(), rm.Token())
 	}
 	h(rw, rm)
@@ -2246,11 +2261,13 @@ func (cc *Conn) handleUnmatchedResponse(
 ) bool {
 	code, typ, messageID, token := rm.Code(), rm.Type(), rm.MessageID(), rm.Token()
 	if cc.debug != nil {
-		// TestOSCOREUDPUnprotectedResponseWithCollidingTokenIsRejected waits for this
-		// line (its text and the token=%x format) before it sends its control response.
 		cc.debugf("udp receive: response observation dispatch: code=%v type=%v mid=%d token=%x", code, typ, messageID, token)
 	}
 	var matched bool
+	if plaintextResponseOf(rm).Plaintext() {
+		// The observations of the connection are protected.
+		checkObservationPeer, allowObservation = false, false
+	}
 	if checkObservationPeer {
 		matched = cc.observationHandler.HandleNotificationFrom(rm, cc.peerEndpoint())
 	} else if allowObservation {
@@ -2268,27 +2285,48 @@ func (cc *Conn) handleUnmatchedResponse(
 	return matched
 }
 
-// awaitsOSCOREVerification reports whether m, a response, is one that OSCORE
-// Outer Block-wise reassembles before it is verified: it is protected, or it
-// answers a protected request unprotected.
+// awaitsOSCOREVerification reports whether m is a message that OSCORE Outer
+// Block-wise handles before it is verified: it is protected, or it is a
+// response that comes unprotected.
 func (cc *Conn) awaitsOSCOREVerification(m *pool.Message) bool {
+	if !m.HasOption(message.OSCORE) && !codes.IsResponseClassCode(m.Code()) {
+		return false
+	}
 	return cc.oscoreOuterBlockwise && cc.oscoreProcessor != nil &&
-		!isOSCOREResponseAlreadyProcessed(m) && (m.HasOption(message.OSCORE) || cc.requiresOSCOREResponse(m.Token()))
+		!isOSCOREResponseAlreadyProcessed(m) && !plaintextResponseOf(m).Plaintext()
 }
 
 // refusesUnprotectedOSCOREResponse reports whether m, a response that awaits
 // verification, is not protected and is not an error that may come so: then
 // unprotectIncomingOSCOREResponse refuses it.
 func (cc *Conn) refusesUnprotectedOSCOREResponse(m *pool.Message) bool {
-	if m.HasOption(message.OSCORE) {
+	if m.HasOption(message.OSCORE) || oscore.IsUnprotectedError(m.Context()) {
 		return false
 	}
 	exchange, ok := cc.oscoreExchangeForResponse(oscore.ExchangeTrackerKey(m.Token()))
 	return cc.acceptUnprotectedResponse(m, exchange, ok) != nil
 }
 
+// markUnverifiedOSCOREResponse marks m, if it is a response that awaits
+// verification, for block-wise transfer (see unverifiedresponse), unless it is
+// accepted without protection, which its context then tells (see
+// plaintextResponseOf). It reports whether OSCORE refuses m.
+func (cc *Conn) markUnverifiedOSCOREResponse(m *pool.Message) bool {
+	if !codes.IsResponseClassCode(m.Code()) || !cc.awaitsOSCOREVerification(m) {
+		return false
+	}
+	refused := cc.refusesUnprotectedOSCOREResponse(m)
+	switch {
+	case refused:
+		m.SetContext(unverifiedresponse.WithRefused(m.Context()))
+	case !plaintextResponseOf(m).Plaintext():
+		m.SetContext(unverifiedresponse.With(m.Context()))
+	}
+	return refused
+}
+
 func (cc *Conn) unprotectIncomingOSCOREResponse(rm *pool.Message) bool {
-	if !cc.awaitsOSCOREVerification(rm) {
+	if !cc.awaitsOSCOREVerification(rm) || isOSCOREResponseDecided(rm) {
 		return true
 	}
 	if err := cc.unprotectIncomingResponse(rm); err != nil {
@@ -2313,13 +2351,6 @@ func (cc *Conn) handleBlockwise(w *responsewriter.ResponseWriter[*Conn], m *pool
 			cc.errors(responseErr)
 		}
 		return true, false
-	}
-	if codes.IsResponseClassCode(code) && cc.awaitsOSCOREVerification(m) {
-		mark := unverifiedresponse.With
-		if cc.refusesUnprotectedOSCOREResponse(m) {
-			mark = unverifiedresponse.WithRefused
-		}
-		m.SetContext(mark(m.Context()))
 	}
 	next = cc.withConnectionResponseContext(cc.outerBlockwiseRequestHandler(m, next))
 	unpairedResponseHandled := false
@@ -4187,6 +4218,9 @@ func (cc *Conn) processIncomingOSCOREResponse(req *pool.Message, datagram []byte
 		}
 	}
 	if err := cc.unprotectIncomingResponse(req); err != nil {
+		if resetErr := cc.rejectRefusedPlaintextResponse(req); resetErr != nil {
+			cc.errors(fmt.Errorf("cannot reject plaintext response: %w", resetErr))
+		}
 		cc.ReleaseMessage(req)
 		cc.errors(fmt.Errorf("cannot unprotect OSCORE response: %w", err))
 		return true

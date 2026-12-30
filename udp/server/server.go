@@ -1477,6 +1477,11 @@ func (s *Server) newConnConfig() client.Config {
 		}
 		return h.handle(w, r)
 	}
+	cfg.AwaitsPlaintextResponse = func(token message.Token) bool {
+		// A discovery is sent by the server, without protection.
+		h, ok := s.multicastHandler.Load(string(token))
+		return ok && h.accepting()
+	}
 	cfg.BlockwiseSZX = s.cfg.BlockwiseSZX
 	cfg.Errors = s.cfg.Errors
 	cfg.Debug = s.cfg.Debug

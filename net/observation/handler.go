@@ -540,6 +540,13 @@ func (h *Handler[C]) HoldsToken(token message.Token, instance any) bool {
 	return ok && any(o) == instance
 }
 
+// TokenInUse reports whether an observation holds token: it is active, or it
+// has ended and keeps its token while Cancel deregisters it.
+func (h *Handler[C]) TokenInUse(token message.Token) bool {
+	_, ok := h.observations.Load(string(token))
+	return ok
+}
+
 // HandleNotificationOfOrNext is HandleNotificationOrNext for r, which the
 // transport has verified as a message of the observation instance: only
 // instance takes it. When another observation holds its token, e.g. a later

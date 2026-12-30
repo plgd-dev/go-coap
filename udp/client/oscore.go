@@ -14,6 +14,7 @@ import (
 	"github.com/plgd-dev/go-coap/v3/internal/observationinstance"
 	"github.com/plgd-dev/go-coap/v3/internal/protectedtokens"
 	"github.com/plgd-dev/go-coap/v3/internal/responseadmission"
+	"github.com/plgd-dev/go-coap/v3/internal/responseprotection"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
@@ -633,7 +634,7 @@ func (cc *Conn) unprotectIncomingResponse(resp *pool.Message) error {
 		observation.SetAuthenticatedSequenceNumber(resp, oscore.PartialIVNumber(responseOption.PartialIV))
 	}
 	setMessagePreservingControlMessage(resp, plaintext)
-	resp.SetContext(context.WithValue(resp.Context(), oscoreResponseAlreadyProcessedContextKey{}, true))
+	setResponseProtection(resp, responseprotection.Verified)
 	if exchange.registration != nil && !usedCancelExchange {
 		resp.SetContext(context.WithValue(
 			observationinstance.WithRegistrationAnswer(resp.Context()),
@@ -643,27 +644,168 @@ func (cc *Conn) unprotectIncomingResponse(resp *pool.Message) error {
 	return nil
 }
 
+// plaintextResponseContextKey is the key of the responseprotection.State, in the
+// context of a response that was accepted without OSCORE protection although
+// it answers no protected request.
+type plaintextResponseContextKey struct{}
+
+// plaintextResponseOf returns how resp was accepted without protection, or
+// responseprotection.Undecided for any other response. Such a response is given
+// only to the UnmatchedResponseHandler, never to a request or an observation of
+// the connection: they are all protected.
+func plaintextResponseOf(resp *pool.Message) responseprotection.State {
+	if resp.Context() == nil {
+		return responseprotection.Undecided
+	}
+	accepted, _ := resp.Context().Value(plaintextResponseContextKey{}).(responseprotection.State)
+	return accepted
+}
+
+// isOSCOREResponseDecided reports whether resp needs no further OSCORE
+// processing: it was verified, or accepted without protection.
+func isOSCOREResponseDecided(resp *pool.Message) bool {
+	return isOSCOREResponseAlreadyProcessed(resp) || oscore.IsUnprotectedError(resp.Context()) || plaintextResponseOf(resp).Plaintext()
+}
+
+// setResponseProtection records in resp how it was accepted, and in its
+// context, which a message that block-wise transfer assembles takes over.
+func setResponseProtection(resp *pool.Message, state responseprotection.State) {
+	resp.SetResponseProtection(state)
+	markResponseProtection(resp)
+}
+
+// markResponseProtection marks the context of resp with how resp was accepted,
+// unless it is marked so already. It is called again once resp is handled, as
+// the processor set by WithProcessReceivedMessageFunc may have replaced the
+// context.
+func markResponseProtection(resp *pool.Message) {
+	ctx := resp.Context()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	switch state := resp.ResponseProtection(); state {
+	case responseprotection.Undecided:
+	case responseprotection.Verified:
+		if !isOSCOREResponseAlreadyProcessed(resp) {
+			resp.SetContext(context.WithValue(ctx, oscoreResponseAlreadyProcessedContextKey{}, true))
+		}
+	case responseprotection.UnprotectedError:
+		if !oscore.IsUnprotectedError(ctx) {
+			resp.SetContext(oscore.ContextWithUnprotectedProcessingError(ctx))
+		}
+	case responseprotection.UnprotectedProxyError:
+		if !oscore.IsUnprotectedError(ctx) {
+			resp.SetContext(oscore.ContextWithUnprotectedProxyError(ctx))
+		}
+	case responseprotection.UnsolicitedPlaintext, responseprotection.ExpectedPlaintext:
+		if plaintextResponseOf(resp) != state {
+			resp.SetContext(context.WithValue(ctx, plaintextResponseContextKey{}, state))
+		}
+	}
+}
+
 // acceptUnprotectedResponse decides whether resp, which carries no OSCORE
-// option, may be handled. Without an exchange it is accepted unless its token
-// still requires a protected response. For an exchange only the unprotected
-// error responses RFC 8613 section 8.3 allows (and, for a proxied exchange,
-// proxy errors) are accepted; their context records that.
+// option, may be handled. For an exchange only the unprotected error responses
+// RFC 8613 section 8.3 allows (and, for a proxied exchange, proxy errors) are
+// accepted; their context records that. Without an exchange see
+// acceptPlaintextResponse.
 func (cc *Conn) acceptUnprotectedResponse(resp *pool.Message, exchange udpOSCOREExchange, hasExchange bool) error {
 	if !hasExchange {
-		if cc.requiresOSCOREResponse(resp.Token()) {
-			return oscore.ErrOSCORERequired
-		}
-		return nil
+		return cc.acceptPlaintextResponse(resp)
 	}
 	if exchange.proxied && oscore.IsUnprotectedProxyErrorCode(resp.Code()) {
-		resp.SetContext(oscore.ContextWithUnprotectedProxyError(resp.Context()))
+		setResponseProtection(resp, responseprotection.UnprotectedProxyError)
 		return nil
 	}
 	if oscore.IsUnprotectedProcessingErrorCode(resp.Code()) {
-		resp.SetContext(oscore.ContextWithUnprotectedProcessingError(resp.Context()))
+		setResponseProtection(resp, responseprotection.UnprotectedError)
 		return nil
 	}
 	return oscore.ErrOSCORERequired
+}
+
+// acceptPlaintextResponse decides whether resp, a plaintext response whose
+// token has no exchange, may be handled, and marks it with the reason. This is
+// the one place that tells which tokens expect a plaintext response. A
+// protected request may still wait with the token: it has no exchange from the
+// time a response to it was verified until that is delivered, or until the
+// request for the next block is protected.
+func (cc *Conn) acceptPlaintextResponse(resp *pool.Message) error {
+	var accepted responseprotection.State
+	switch {
+	case cc.requiresOSCOREResponse(resp.Token()):
+		return oscore.ErrOSCORERequired
+	case cc.awaitsPlaintextResponse != nil && cc.awaitsPlaintextResponse(resp.Token()):
+		accepted = responseprotection.ExpectedPlaintext
+	case cc.oscoreProcessor.PlaintextPolicy() != oscore.PlaintextDisabled:
+		accepted = responseprotection.UnsolicitedPlaintext
+	default:
+		return fmt.Errorf("%w: plaintext response to no request", oscore.ErrOSCORERequired)
+	}
+	setResponseProtection(resp, accepted)
+	return nil
+}
+
+// rejectRefusedPlaintextResponse sends a Reset for resp, a plaintext response
+// that was refused, if it is Confirmable, as for any other response that matches
+// nothing (RFC 7252 section 5.3.2). The peer stops retransmitting it, and ends an
+// observation it still notifies, such as one registered without protection
+// before a restart (RFC 7641 section 3.6). No Reset is sent when the peer could
+// take it for the rejection of a protected exchange: the token is in use, or
+// the Message ID is that of a message received before. It returns the error of
+// the write.
+func (cc *Conn) rejectRefusedPlaintextResponse(resp *pool.Message) error {
+	if resp.Type() != message.Confirmable || resp.HasOption(message.OSCORE) || resp.ControlMessage().IsGroup() ||
+		cc.isTokenInUse(resp.Token()) || cc.isMessageIDReceived(resp.MessageID()) {
+		return nil
+	}
+	reset := cc.AcquireMessage(cc.Context())
+	defer cc.ReleaseMessage(reset)
+	reset.SetCode(codes.Empty)
+	reset.SetType(message.Reset)
+	reset.SetMessageID(resp.MessageID())
+	reset.SetControlMessage(cc.responseControlMessage(resp.ControlMessage()))
+	return cc.session.WriteMessage(reset)
+}
+
+// isTokenInUse reports whether a request, an observation or a transfer of the
+// connection has token, also while it has no OSCORE exchange. Without a token
+// it is not known, so an empty one counts as in use.
+func (cc *Conn) isTokenInUse(token message.Token) bool {
+	if len(token) == 0 || cc.requiresOSCOREResponse(token) || cc.observationHandler.TokenInUse(token) {
+		return true
+	}
+	if _, waits := cc.tokenHandlerContainer.Load(string(token)); waits {
+		return true
+	}
+	if cc.blockWise != nil && cc.blockWise.TokenInUse(token) {
+		return true
+	}
+	cc.qRoutesMu.Lock()
+	defer cc.qRoutesMu.Unlock()
+	return cc.qRoutes[string(token)] != nil
+}
+
+// isMessageIDReceived reports whether a message with mid is being handled, or
+// was handled and is still known.
+func (cc *Conn) isMessageIDReceived(mid int32) bool {
+	now := time.Now()
+	if cc.responseStateOf(mid, now) != responseUnknown {
+		return true
+	}
+	cc.pendingMessagesMutex.Lock()
+	pending, ok := cc.pendingMessages[mid]
+	cc.pendingMessagesMutex.Unlock()
+	if ok && now.Before(pending.expires) {
+		return true
+	}
+	cc.oscoreMu.Lock()
+	defer cc.oscoreMu.Unlock()
+	if response, exists := cc.oscoreResponses[mid]; exists && now.Before(response.expires) {
+		return true
+	}
+	request, exists := cc.oscoreRequests[mid]
+	return exists && now.Before(request.expires)
 }
 
 func (cc *Conn) oscoreExchangeForResponse(key string) (udpOSCOREExchange, bool) {
