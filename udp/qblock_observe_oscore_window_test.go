@@ -117,7 +117,7 @@ func TestQBlockObservePlaintextIgnoresOSCOREReplayWindow(t *testing.T) {
 		Contexts: []*oscore.Context{securityContext},
 		PlaintextAllowlist: func(request message.Message) bool {
 			path, pathErr := request.Options.Path()
-			return pathErr == nil && request.Code == codes.GET && path == "/plain"
+			return pathErr == nil && request.Code == codes.GET && path == plainPath
 		},
 	})
 	require.NoError(t, err)

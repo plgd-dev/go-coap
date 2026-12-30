@@ -70,8 +70,15 @@ type Engine[C Client] struct {
 	q2SendMu              sync.Mutex
 	q2Senders             map[string]*q2SendTransfer
 	qObservations         map[string]*qObservation
-	qCanceledObservations map[string]time.Time
-	q2SendBytes           int64
+	qCanceledObservations map[string]qCancellation
+	// qRegistrations counts the registrations with Q-Block (see
+	// RegistrationOrder).
+	qRegistrations atomic.Uint64
+	// qRenewals holds, by registration key, the claims of the registrations
+	// being handled that replace an observation: its client is still an
+	// observer until they end (see endQRenewalLocked).
+	qRenewals   map[string]map[*qObservationClaim]struct{}
+	q2SendBytes int64
 	// q2AsyncRecoveryWaiters counts the recovery jobs parked behind a pending
 	// CON payload in all transfers.
 	q2AsyncRecoveryWaiters int
@@ -91,6 +98,8 @@ type Engine[C Client] struct {
 type qTerminalObservation struct {
 	key      string
 	transfer *q2SendTransfer
+	// observation is the registration that the notification ended.
+	observation *qObservation
 }
 
 // New creates an engine. reportError must be non-nil when using server request
@@ -148,12 +157,7 @@ func (b *Engine[C]) CheckExpirations(now time.Time) {
 	b.q2SendMu.Lock()
 	for key, transfer := range b.q2Senders {
 		if !transfer.expires.After(now) {
-			delete(b.q2Senders, key)
-			b.cancelQ2PendingSendsLocked(transfer)
-			b.cancelQ2JobLocked(key)
-			b.q2SendBytes -= transfer.size
-			b.qReleaseResponse(transfer)
-			b.cc.ReleaseMessage(transfer.message)
+			b.expireQ2SenderLocked(key, transfer)
 		}
 	}
 	b.q2SendMu.Unlock()

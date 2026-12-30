@@ -322,6 +322,9 @@ type ProcessorConfig struct {
 	// the OSCORE option (RFC 9668, Section 3.2). It is not asked for the
 	// deregistration of an observation whose registration was protected,
 	// which the UDP and TCP clients always protect.
+	// Under PlaintextDisabled, a response to an accepted request that is
+	// written outside its handler, such as a notification, is sent only when
+	// it has the context of that request.
 	// It must not modify the message and must be safe for concurrent use.
 	PlaintextAllowlist func(request message.Message) bool
 	// SessionContextLimit bounds the number of contexts added with

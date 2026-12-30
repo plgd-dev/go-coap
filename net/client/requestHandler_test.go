@@ -77,7 +77,7 @@ func TestRegisterResponseHandlerTokenlessNotSent(t *testing.T) {
 	require.NotErrorIs(t, remove(refused), ErrTokenlessRequestsBlocked)
 	remove, err = register(&tokenless)
 	require.NoError(t, err)
-	err = remove(&requestnotsent.AfterSendError{Err: refused})
+	err = remove(requestnotsent.MaybeSent(refused))
 	require.ErrorIs(t, err, refused)
 	require.ErrorIs(t, err, ErrTokenlessRequestsBlocked)
 	_, err = register(&tokenless)

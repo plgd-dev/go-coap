@@ -273,27 +273,33 @@ func TestOSCOREContinueIsNoNotification(t *testing.T) {
 		return response
 	}
 
-	response := newContinue(context.Background(), message.Block1)
-	require.NoError(t, p.cc.protectObservationResponse(response))
+	protect := func(response *pool.Message) {
+		_, err := p.cc.protectObservationResponse(response)
+		require.NoError(t, err)
+	}
+
+	// The reply to a block has the context of a response of the handler.
+	response := newContinue(context.WithValue(context.Background(), handlerResponseContextKey{}, true), message.Block1)
+	protect(response)
 	require.Equal(t, codes.Continue, response.Code())
 	require.False(t, response.HasOption(message.OSCORE))
 	require.Contains(t, p.cc.oscoreObservations, key)
 
 	response = newContinue(context.WithValue(context.Background(), udpOSCORERequestContextKey{}, binding), message.QBlock1)
-	require.NoError(t, p.cc.protectObservationResponse(response))
+	protect(response)
 	require.True(t, response.HasOption(message.OSCORE), "Q-Block1 is an inner option")
 
 	// A 2.31 with a payload, or one that acknowledges no block, is not such
 	// an acknowledgement.
 	response = newContinue(context.Background(), message.Block1)
 	response.SetBody(bytes.NewReader([]byte("state")))
-	require.NoError(t, p.cc.protectObservationResponse(response))
+	protect(response)
 	require.True(t, response.HasOption(message.OSCORE), "a 2.31 with a payload")
 
 	p.cc.oscoreObservations[key] = binding
 	response = pool.NewMessage(context.Background())
 	response.SetCode(codes.Continue)
 	response.SetToken(p.token)
-	require.NoError(t, p.cc.protectObservationResponse(response))
+	protect(response)
 	require.True(t, response.HasOption(message.OSCORE), "a 2.31 without Block1")
 }

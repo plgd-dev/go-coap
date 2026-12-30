@@ -25,6 +25,9 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// plainPath is the path of a resource that is requested in plaintext.
+const plainPath = "/plain"
+
 // The deregistration of an observation is protected with the context that
 // protected its registration, in every message it is sent in.
 func TestOSCOREUDPDeregistrationUsesContextOfRegistration(t *testing.T) {
@@ -226,7 +229,6 @@ func TestOSCOREUDPDeregistrationQBlock2FirstPayloadLate(t *testing.T) {
 }
 
 func testDeregistrationFirstPayloadLate(t *testing.T, response []byte, after int) {
-	const plainPath = "/plain"
 	clientContext, serverContext := newUDPOSCOREContextPair(t, "client", "server")
 	serverProcessor, err := oscore.NewProcessor(oscore.ProcessorConfig{
 		Contexts: []*oscore.Context{serverContext}, PlaintextPolicy: oscore.PlaintextAllowed,

@@ -709,7 +709,7 @@ func TestTCPPlaintextResponseOfEndedObservationDoesNotAnswerLaterDo(t *testing.T
 		// response that is held.
 		registered, observe bool
 	}{
-		{"notification", true, true},
+		{"later notification", true, true},
 		{"final response", true, false},
 		{"first notification of a registration that timed out", false, true},
 		{"refusal of a registration that timed out", false, false},

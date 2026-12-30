@@ -15,28 +15,41 @@ func (e *Error) Unwrap() error {
 	return e.Err
 }
 
-// AfterSendError marks the error of a write that failed after the first
-// datagram of the message was sent, or counts as sent since it may be
-// retransmitted, such as while the write waited for the acknowledgement, or
-// after one of the messages that carry its body was sent. An Error in its
-// chain then tells only that a later attempt, such as a retransmission, or a
-// later message was not sent. The chain itself is kept as it is.
-type AfterSendError struct {
-	Err error
-}
-
-func (e *AfterSendError) Error() string {
-	return e.Err.Error()
-}
-
-func (e *AfterSendError) Unwrap() error {
-	return e.Err
-}
-
 // NothingSent reports whether err, the error of the whole write of a message,
 // tells that nothing of the message was sent.
 func NothingSent(err error) bool {
 	var notSent *Error
-	var afterSend *AfterSendError
-	return errors.As(err, &notSent) && !errors.As(err, &afterSend)
+	return errors.As(err, &notSent)
+}
+
+// MaybeSent returns err without its mark as an Error: for a message of an
+// exchange that follows one that was sent, as the exchange as a whole may then
+// have reached the peer. The returned error has the text of err, and errors.Is
+// and errors.As find everything else that err wraps.
+func MaybeSent(err error) error {
+	if !NothingSent(err) {
+		return err
+	}
+	return &maybeSentError{err: err}
+}
+
+// maybeSentError hides an Error in err, wherever err wraps it. It has no
+// Unwrap, which would show it.
+type maybeSentError struct {
+	err error
+}
+
+func (e *maybeSentError) Error() string {
+	return e.err.Error()
+}
+
+func (e *maybeSentError) Is(target error) bool {
+	return errors.Is(e.err, target)
+}
+
+func (e *maybeSentError) As(target any) bool {
+	if _, ok := target.(**Error); ok {
+		return false
+	}
+	return errors.As(e.err, target)
 }

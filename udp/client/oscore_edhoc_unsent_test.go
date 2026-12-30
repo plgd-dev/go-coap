@@ -473,7 +473,7 @@ func TestEDHOCCombinedObserveCancellationHoldsRequestsBackAfterFinalResponse(t *
 	for _, sent := range []bool{true, false} {
 		name := "sent"
 		if !sent {
-			name = "not sent"
+			name = "unsent"
 		}
 		t.Run(name, func(t *testing.T) {
 			cc, processor, _ := newEDHOCMessage3Conn(t)

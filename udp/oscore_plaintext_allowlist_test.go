@@ -3,6 +3,7 @@ package udp_test
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"testing"
 	"time"
@@ -11,6 +12,7 @@ import (
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
 	coapNet "github.com/plgd-dev/go-coap/v3/net"
+	"github.com/plgd-dev/go-coap/v3/net/blockwise"
 	"github.com/plgd-dev/go-coap/v3/net/oscore"
 	"github.com/plgd-dev/go-coap/v3/net/responsewriter"
 	"github.com/plgd-dev/go-coap/v3/options"
@@ -115,4 +117,156 @@ func testOSCOREUDPPlaintextAllowlist(t *testing.T, outerBlockwise bool) {
 		require.NoError(t, err)
 		require.Equal(t, "protected", string(body))
 	})
+}
+
+// TestOSCOREUDPPlaintextAllowlistSeparateResponse answers a plaintext request
+// that the allowlist accepted after its handler returned: the response is sent
+// only with the context of the request.
+func TestOSCOREUDPPlaintextAllowlistSeparateResponse(t *testing.T) {
+	newProcessor := func(securityContext *oscore.Context) *oscore.Processor {
+		processor, err := oscore.NewProcessor(oscore.ProcessorConfig{
+			Contexts:           []*oscore.Context{securityContext},
+			PlaintextAllowlist: oscore.IsWellKnownEDHOC,
+		})
+		require.NoError(t, err)
+		return processor
+	}
+	clientContext, serverContext := newUDPOSCOREContextPair(t, "client", "server")
+	listener, err := coapNet.NewListenUDP("udp", "127.0.0.1:0")
+	require.NoError(t, err)
+	written := make(chan error, 2)
+	server := udp.NewServer(
+		options.WithOSCORE(newProcessor(serverContext)),
+		options.WithHandlerFunc(func(w *responsewriter.ResponseWriter[*client.Conn], r *pool.Message) {
+			cc, token := w.Conn(), append(message.Token(nil), r.Token()...)
+			ctx := context.WithoutCancel(r.Context())
+			go func() {
+				time.Sleep(20 * time.Millisecond)
+				for _, ctx := range []context.Context{cc.Context(), ctx} {
+					resp := cc.AcquireMessage(ctx)
+					resp.SetCode(codes.Changed)
+					resp.SetToken(token)
+					resp.SetBody(bytes.NewReader([]byte("separate")))
+					written <- cc.WriteMessage(resp)
+					cc.ReleaseMessage(resp)
+				}
+			}()
+		}),
+	)
+	serverDone := make(chan error, 1)
+	go func() { serverDone <- server.Serve(listener) }()
+	t.Cleanup(func() {
+		server.Stop()
+		require.NoError(t, <-serverDone)
+	})
+	cc, err := udp.Dial(listener.LocalAddr().String(), options.WithOSCORE(newProcessor(clientContext)))
+	require.NoError(t, err)
+	defer func() { require.NoError(t, cc.Close()) }()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	resp, err := cc.Post(ctx, "/.well-known/edhoc", message.AppOctets, bytes.NewReader([]byte("message_1")))
+	require.ErrorIs(t, <-written, oscore.ErrOSCORERequired)
+	require.NoError(t, <-written)
+	require.NoError(t, err)
+	defer cc.ReleaseMessage(resp)
+	body, err := resp.ReadBody()
+	require.NoError(t, err)
+	require.Equal(t, "separate", string(body))
+}
+
+// TestOSCOREUDPPlaintextAllowlistSplitFETCHObserve registers an observation in
+// plaintext with a FETCH body in several Q-Block1 payloads: the response, also
+// one in several blocks, and a notification with the context of the
+// registration are sent.
+func TestOSCOREUDPPlaintextAllowlistSplitFETCHObserve(t *testing.T) {
+	for _, size := range []int{10, 1000} {
+		t.Run(fmt.Sprintf("size=%d", size), func(t *testing.T) {
+			newProcessor := func(securityContext *oscore.Context) *oscore.Processor {
+				processor, err := oscore.NewProcessor(oscore.ProcessorConfig{
+					Contexts: []*oscore.Context{securityContext},
+					PlaintextAllowlist: func(request message.Message) bool {
+						return request.Code == codes.FETCH
+					},
+				})
+				require.NoError(t, err)
+				return processor
+			}
+			clientContext, serverContext := newUDPOSCOREContextPair(t, "client", "server")
+			listener, err := coapNet.NewListenUDP("udp", "127.0.0.1:0")
+			require.NoError(t, err)
+			written := make(chan error, 1)
+			registered := make(chan struct{})
+			server := udp.NewServer(
+				options.WithQBlockwise(options.QBlockwiseOnly),
+				options.WithBlockwise(true, blockwise.SZX128, 5*time.Second),
+				options.WithOSCORE(newProcessor(serverContext)),
+				options.WithHandlerFunc(func(w *responsewriter.ResponseWriter[*client.Conn], r *pool.Message) {
+					observe, errObserve := r.Observe()
+					if errSet := w.SetResponse(codes.Content, message.AppOctets, bytes.NewReader(make([]byte, size))); errSet != nil {
+						t.Errorf("set response: %v", errSet)
+					}
+					if errObserve != nil || observe != 0 {
+						return
+					}
+					w.Message().SetObserve(1)
+					cc, token := w.Conn(), bytes.Clone(r.Token())
+					ctx := context.WithoutCancel(r.Context())
+					go func() {
+						<-registered
+						notification := cc.AcquireMessage(ctx)
+						defer cc.ReleaseMessage(notification)
+						notification.SetCode(codes.Content)
+						notification.SetToken(token)
+						notification.SetObserve(2)
+						notification.SetBody(bytes.NewReader(make([]byte, size+1)))
+						written <- cc.WriteMessage(notification)
+					}()
+				}),
+			)
+			serverDone := make(chan error, 1)
+			go func() { serverDone <- server.Serve(listener) }()
+			t.Cleanup(func() {
+				server.Stop()
+				require.NoError(t, <-serverDone)
+			})
+			cc, err := udp.Dial(listener.LocalAddr().String(),
+				options.WithOSCORE(newProcessor(clientContext)),
+				options.WithQBlockwise(options.QBlockwiseOnly),
+				options.WithBlockwise(true, blockwise.SZX128, 5*time.Second))
+			require.NoError(t, err)
+			defer func() { require.NoError(t, cc.Close()) }()
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			req := cc.AcquireMessage(ctx)
+			defer cc.ReleaseMessage(req)
+			token, err := message.GetToken()
+			require.NoError(t, err)
+			req.SetType(message.Confirmable)
+			req.SetCode(codes.FETCH)
+			req.SetToken(token)
+			require.NoError(t, req.SetPath("/plain"))
+			req.SetObserve(0)
+			req.SetContentFormat(message.AppOctets)
+			req.SetBody(bytes.NewReader(make([]byte, 300)))
+			sizes := make(chan int, 4)
+			obs, err := cc.DoObserve(req, func(notification *pool.Message) {
+				body, errRead := notification.ReadBody()
+				if errRead != nil {
+					t.Errorf("read notification: %v", errRead)
+				}
+				sizes <- len(body)
+			})
+			require.NoError(t, err)
+			require.Equal(t, size, <-sizes)
+			close(registered)
+			require.NoError(t, <-written)
+			select {
+			case got := <-sizes:
+				require.Equal(t, size+1, got)
+			case <-ctx.Done():
+				require.FailNow(t, "no notification")
+			}
+			require.NoError(t, obs.Cancel(ctx))
+		})
+	}
 }

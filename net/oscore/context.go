@@ -128,8 +128,27 @@ type ContextConfig struct {
 	// Appendix B.2. Use only when this risk is acceptable.
 	UnsafeVolatileSenderSequence bool
 	// AcceptReplayStateLoss explicitly accepts that replay protection resets
-	// after a restart when no ReplayWindowStore is configured.
+	// after a restart when no ReplayWindowStore is configured: a request that
+	// was answered before the restart may be accepted again. The nonce of the
+	// request must then not protect the second response too, so set
+	// SenderSequenceStore or FreshResponsePartialIV with it. Without either,
+	// the nonce of such a request is reused.
 	AcceptReplayStateLoss bool
+	// FreshResponsePartialIV protects every response with a sender Partial IV
+	// of its own instead of the nonce of its request (RFC 8613 Section 8.3),
+	// so that a request accepted again after a restart does not lead to nonce
+	// reuse. It costs one sender sequence number per response. It is always on
+	// with a SenderSequenceStore when neither ReplayWindowStore nor
+	// RequireEchoRecovery is set. Without a store, set it only when
+	// SenderSequenceNumber is restored to a value above every number used
+	// before, or to zero when none was: a sequence that starts over, or too
+	// low, reuses the nonces of other responses. The application cannot count
+	// the numbers itself, as the library also protects messages the
+	// application does not see, such as the blocks of a response. Once the
+	// Context is no longer used, NextPartialIV tells the last one: restore
+	// that value plus one. After a crash it is not known, so use a
+	// SenderSequenceStore if that may happen.
+	FreshResponsePartialIV bool
 	// RequireEchoRecovery challenges requests with a fresh, context-specific
 	// Echo option after a receiver restart. The authenticated request carrying
 	// the challenge seeds the replay window before application dispatch. Use
@@ -207,6 +226,9 @@ type Context struct {
 	senderAEAD               contextAEAD
 	recipientAEAD            contextAEAD
 	replay                   *ReplayWindow
+	// freshResponseNonce reports that the nonce of a request must not protect
+	// its response (see needsFreshResponseNonce).
+	freshResponseNonce       bool
 	replayRecoveryMu         sync.Mutex
 	replayRecoveryEcho       []byte
 	replayRecoveryPending    bool
@@ -414,6 +436,7 @@ func NewContext(cfg ContextConfig) (*Context, error) {
 		senderAEAD:               senderAEAD,
 		recipientAEAD:            recipientAEAD,
 		replay:                   replay,
+		freshResponseNonce:       needsFreshResponseNonce(cfg),
 		replayRecoveryEcho:       replayRecoveryEcho,
 		replayRecoveryPending:    cfg.RequireEchoRecovery,
 		qBlock2ObserveWindowSize: cfg.QBlock2ObserveWindowSize,
@@ -491,6 +514,17 @@ func validateContextAlgorithms(cfg *ContextConfig) error {
 		return fmt.Errorf("%w: %v", ErrUnsupportedHKDFHash, cfg.HKDFHash)
 	}
 	return nil
+}
+
+// needsFreshResponseNonce reports whether each response needs a sender Partial
+// IV of its own instead of the nonce of its request: a restart loses the replay
+// window, so the same request may be answered again. Without a
+// SenderSequenceStore only the application knows whether the sender sequence
+// goes on after a restart. If it does not, own Partial IVs would repeat for
+// every response, not only for a request that is received again.
+func needsFreshResponseNonce(cfg ContextConfig) bool {
+	return cfg.FreshResponsePartialIV ||
+		cfg.SenderSequenceStore != nil && cfg.ReplayWindowStore == nil && !cfg.RequireEchoRecovery
 }
 
 func validateQBlock2ObserveWindowSize(cfg *ContextConfig) error {

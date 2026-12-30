@@ -14,6 +14,8 @@ import (
 	"github.com/plgd-dev/go-coap/v3/internal/observationinstance"
 	"github.com/plgd-dev/go-coap/v3/internal/oscoreorigin"
 	"github.com/plgd-dev/go-coap/v3/internal/oscoreregistration"
+	"github.com/plgd-dev/go-coap/v3/internal/protectedtokens"
+	"github.com/plgd-dev/go-coap/v3/internal/responseadmission"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
@@ -147,10 +149,32 @@ const (
 
 type udpOSCORERequestContextKey struct{}
 
+// udpPlaintextRequestContextKey is the key of a plaintext request in its context:
+// a udpOSCORERequestContext without context and exchange.
+type udpPlaintextRequestContextKey struct{}
+
 type udpOSCORERequestContext struct {
 	context  *oscore.Context
 	exchange oscore.Exchange
 	options  message.Options
+	// generation tells an observation stored in oscoreObservations from the
+	// same observation after a response was let through for it (see
+	// storeObservationLocked).
+	generation uint64
+	// arrival numbers the request among the requests of the
+	// connection in the order they arrive, so that a late handler response
+	// tells a later request with its token from an earlier one (see
+	// handlerResponseOwnsTokenLocked).
+	arrival uint64
+	// conn and token are those the request came with: a context with the
+	// request may be used for a response to another one (see
+	// withObservationRequestInfo).
+	conn  *Conn
+	token string
+	// final is set in the context of the final notification of the
+	// observation that the request registered: its payloads are protected for
+	// the observation, which the first of them ends.
+	final bool
 }
 
 type udpOSCORERequest struct {
@@ -461,25 +485,35 @@ func isOSCOREResponseAlreadyProcessed(resp *pool.Message) bool {
 }
 
 func (cc *Conn) protectOutgoingRequest(req *pool.Message) (*pool.Message, func(bool), error) {
+	wireReq, finish, _, err := cc.protectOutgoingMessage(req)
+	return wireReq, finish, err
+}
+
+// protectOutgoingMessage is protectOutgoingRequest that also returns, for a
+// response, the function to call, unless nil, when the response is certainly
+// not sent (see protectObservationResponse).
+func (cc *Conn) protectOutgoingMessage(req *pool.Message) (*pool.Message, func(bool), func() bool, error) {
 	if cc.oscoreProcessor == nil {
-		return req, nil, nil
+		return req, nil, nil, nil
 	}
 	if cc.isOuterBlockwiseContinuation(req) {
-		return req, nil, nil
+		return req, nil, nil, nil
 	}
 	if codes.IsResponseClassCode(req.Code()) {
-		if err := cc.protectObservationResponse(req); err != nil {
-			return nil, nil, err
+		notSent, err := cc.protectObservationResponse(req)
+		if err != nil {
+			return nil, nil, nil, err
 		}
-		return req, nil, nil
+		return req, nil, notSent, nil
 	}
 	if req.Code() == codes.Empty {
-		return req, nil, nil
+		return req, nil, nil, nil
 	}
 	// Any other code is protected as a request: a message whose code has a
 	// reserved class, which OSCORE does not protect, fails rather than being
 	// sent in plaintext.
-	return cc.protectRequestMessage(req)
+	wireReq, finish, err := cc.protectRequestMessage(req)
+	return wireReq, finish, nil, err
 }
 
 func (cc *Conn) isOuterBlockwiseContinuation(req *pool.Message) bool {
@@ -1541,10 +1575,23 @@ func (cc *Conn) processIncomingOSCORERequest(req *pool.Message, datagram []byte)
 	if securityContext != nil {
 		processed = protected
 		requestInfo = securityContext.RequestInfo()
-		req.SetContext(context.WithValue(req.Context(), udpOSCORERequestContextKey{}, udpOSCORERequestContext{
+		arrival := cc.oscoreRequestArrivals.Add(1)
+		ctx := observationidentity.WithRequestArrival(req.Context(), arrival)
+		req.SetContext(context.WithValue(ctx, udpOSCORERequestContextKey{}, udpOSCORERequestContext{
 			context:  securityContext,
 			exchange: exchange,
 			options:  oscore.CloneOptions(plaintext.Options),
+			arrival:  arrival,
+			conn:     cc,
+			token:    oscore.ExchangeTrackerKey(req.Token()),
+		}))
+	}
+	if securityContext == nil {
+		req.SetContext(context.WithValue(req.Context(), udpPlaintextRequestContextKey{}, udpOSCORERequestContext{
+			options: oscore.CloneOptions(plaintext.Options),
+			arrival: cc.oscoreRequestArrivals.Add(1),
+			conn:    cc,
+			token:   oscore.ExchangeTrackerKey(req.Token()),
 		}))
 	}
 	req.SetContext(oscore.ContextWithRequestInfo(req.Context(), requestInfo))
@@ -1934,6 +1981,11 @@ func (cc *Conn) protectResponseForRequestData(
 	if !ok || !codes.IsResponseClassCode(resp.Code()) {
 		return nil
 	}
+	first, hasFirst := cc.firstPayloadAnswered(resp, binding)
+	if hasFirst && first.isOf(cc, resp.Token()) {
+		binding = first
+	}
+	removeObserveOfContinuedQBlock(resp, binding.exchange)
 	response, err := udpPoolMessageToOSCOREMessage(resp)
 	if err != nil {
 		return fmt.Errorf("read response for OSCORE: %w", err)
@@ -1943,7 +1995,53 @@ func (cc *Conn) protectResponseForRequestData(
 		return fmt.Errorf("protect OSCORE response: %w", err)
 	}
 	setMessagePreservingControlMessage(resp, protected)
+	if observationidentity.IsRepeatedAnswer(resp.Context()) {
+		return nil
+	}
+	if hasFirst {
+		if err := cc.updateOSCOREObservationForResponseData(message.Token(first.token), reqObserve, hasObserve, resp, first); err != nil {
+			return err
+		}
+		cc.endPendingOSCOREResponse(message.Token(first.token), first.exchange, true)
+		return nil
+	}
 	return cc.updateOSCOREObservationForResponseData(reqToken, reqObserve, hasObserve, resp, binding)
+}
+
+// firstPayloadAnswered returns the first payload of the Q-Block1 body that the
+// request of binding completed, when resp is the response to a registration or
+// deregistration sent in several payloads, each with its own token: the
+// observation has the token and exchange of the first one.
+func (cc *Conn) firstPayloadAnswered(resp *pool.Message, binding udpOSCORERequestContext) (udpOSCORERequestContext, bool) {
+	firstContext := observationidentity.FirstPayload(resp.Context())
+	if firstContext == nil {
+		return udpOSCORERequestContext{}, false
+	}
+	// A handler may set a response with the context of another request.
+	completed, ok := resp.Context().Value(udpOSCORERequestContextKey{}).(udpOSCORERequestContext)
+	if !ok || completed.exchange != binding.exchange {
+		return udpOSCORERequestContext{}, false
+	}
+	first, ok := firstContext.Value(udpOSCORERequestContextKey{}).(udpOSCORERequestContext)
+	return first, ok && first.token != completed.token
+}
+
+// requestOf returns the protected request in the context of resp. When a
+// Q-Block1 body was sent in several payloads and resp has the token of the
+// first one, it is that payload rather than the one that completed the body.
+func (cc *Conn) requestOf(resp *pool.Message) (udpOSCORERequestContext, bool) {
+	ctx := resp.Context()
+	if ctx == nil {
+		return udpOSCORERequestContext{}, false
+	}
+	binding, ok := ctx.Value(udpOSCORERequestContextKey{}).(udpOSCORERequestContext)
+	if !ok {
+		return binding, false
+	}
+	if first, hasFirst := cc.firstPayloadAnswered(resp, binding); hasFirst && first.isOf(cc, resp.Token()) {
+		return first, true
+	}
+	return binding, true
 }
 
 // protectBadOptionResponse protects resp, a 4.02 Bad Option reply, when req
@@ -1983,15 +2081,15 @@ func (cc *Conn) protectBadOptionResponse(req, resp *pool.Message) (bool, error) 
 	return true, nil
 }
 
-func (cc *Conn) oscoreResponseExceedsOuterBlockwiseLimit(req, resp *pool.Message) (bool, error) {
+func (cc *Conn) oscoreResponseExceedsOuterBlockwiseLimit(reqContext context.Context, resp *pool.Message) (bool, error) {
 	limit := int64(cc.oscoreOuterBlockwiseMaxReassembledPayloadSize)
 	if limit <= 0 {
 		return false, nil
 	}
-	if req.Context() == nil {
+	if reqContext == nil {
 		return false, nil
 	}
-	binding, ok := req.Context().Value(udpOSCORERequestContextKey{}).(udpOSCORERequestContext)
+	binding, ok := reqContext.Value(udpOSCORERequestContextKey{}).(udpOSCORERequestContext)
 	if !ok {
 		return false, nil
 	}
@@ -2038,97 +2136,1048 @@ func (cc *Conn) updateOSCOREObservationForResponseData(
 	resp *pool.Message,
 	binding udpOSCORERequestContext,
 ) error {
-	key := oscore.ExchangeTrackerKey(reqToken)
 	cc.oscoreMu.Lock()
 	defer cc.oscoreMu.Unlock()
+	key := oscore.ExchangeTrackerKey(reqToken)
+	if !cc.handlerResponseOwnsTokenLocked(key, binding) {
+		return nil
+	}
+	cc.updateOSCOREObservationForResponseDataLocked(key, reqObserve, hasObserve, resp, binding)
+	return nil
+}
+
+// handlerResponseOwnsTokenLocked reports whether the response of a handler,
+// or a late separate response, protected for binding, the request with key,
+// may still change the record and observation of key. The request may have
+// been answered by a separate response already, and the peer may then have
+// reused the token for a later request: the record of that request, which
+// waits for its answer or was answered, and an observation that it registered,
+// stay. While the request itself waits, it owns the token. Otherwise the
+// arrival of the request that set the record or registered the observation
+// tells whether that request came later: an observation of an earlier request,
+// such as one that a registration refreshes or a deregistration ends, is
+// replaced or ended.
+// oscoreMu must be held.
+func (cc *Conn) handlerResponseOwnsTokenLocked(key string, binding udpOSCORERequestContext) bool {
+	state, record := cc.protectedTokensLocked().Get(key, time.Now())
+	switch state {
+	case protectedtokens.Pending:
+		return record.binding.exchange == binding.exchange
+	case protectedtokens.PlaintextPending:
+		// A plaintext request waits. Once it was answered, it leaves no
+		// record, so the late answer may still register its observation,
+		// and later plaintext requests with the token are then not
+		// handled. Nothing protected is sent in plaintext.
+		return false
+	}
+	if max(record.binding.arrival, record.plaintextArrival) > binding.arrival {
+		// A later request was answered or ended the observation, or a later
+		// plaintext one came since.
+		return false
+	}
+	observation, observed := cc.oscoreObservations[key]
+	return !observed || observation.exchange == binding.exchange || observation.arrival < binding.arrival
+}
+
+// updateOSCOREObservationForResponseDataLocked is
+// updateOSCOREObservationForResponseData with oscoreMu held.
+func (cc *Conn) updateOSCOREObservationForResponseDataLocked(
+	key string,
+	reqObserve uint32,
+	hasObserve bool,
+	resp *pool.Message,
+	binding udpOSCORERequestContext,
+) {
 	switch {
 	case hasObserve && reqObserve == 1:
 		if current, exists := cc.oscoreObservations[key]; exists &&
+			observationidentity.Same(current.context, binding.context) &&
 			oscore.MatchesObserveRegistration(current.options, binding.options) {
 			delete(cc.oscoreObservations, key)
+			_, record := cc.protectedTokensLocked().Get(key, time.Now())
+			cc.protectedTokensLocked().SetEnded(key, endedRecordOf(record, binding), time.Now())
 		}
 	case hasObserve && reqObserve == 0 &&
 		resp.Code() >= codes.Created && resp.Code() < codes.BadRequest && resp.HasOption(message.Observe):
-		cc.oscoreObservations[key] = binding
+		cc.storeObservationLocked(key, binding)
+		cc.protectedTokensLocked().Remove(key)
 	case binding.exchange.IsObserve() && !resp.HasOption(message.Observe):
-		delete(cc.oscoreObservations, key)
+		// The request of another OSCORE identity does not end it.
+		if current, exists := cc.oscoreObservations[key]; exists &&
+			observationidentity.Same(current.context, binding.context) {
+			delete(cc.oscoreObservations, key)
+			_, record := cc.protectedTokensLocked().Get(key, time.Now())
+			cc.protectedTokensLocked().SetEnded(key, endedRecordOf(record, binding), time.Now())
+		}
+	}
+}
+
+// withObservationRequestInfo decides which OSCORE identity resp, a response that
+// starts to be written, is for (see observationidentity.Recipient), and gives an
+// Observe notification the OSCORE request metadata of its registration: also a
+// final one, as blockwise forgets the registration of that identity. It returns
+// a function that restores the context of resp.
+//
+// The context may be that of another protected request, e.g. when the handler
+// of that request made the application write resp. The payloads of a Q-Block
+// notification are protected for the request in their context (see
+// protectContextQBlockResponse), so another request is removed from it: they
+// are then protected for the observation of their token. A final notification
+// gets the request that registered the observation, as its first payload ends
+// the observation; Q-Block refuses it if the observer has registered again by
+// then. A response to a request that is not known to be protected loses the
+// metadata of the other request too, which may have come over another
+// transport: it is not protected for it, so blockwise must not store it for the
+// peer that sent it.
+//
+// The context of an earlier request with the token whose answer resp is, and
+// not a notification of the observation, stays as it is, so that resp is
+// refused (see refuseAnswerToAnotherRequest).
+func (cc *Conn) withObservationRequestInfo(resp *pool.Message) func() {
+	original := resp.Context()
+	if original == nil || !codes.IsResponseClassCode(resp.Code()) {
+		return keepContext
+	}
+	restore := func() { resp.SetContext(original) }
+	target, err := cc.decideRecipient(resp)
+	if err != nil {
+		return restore
+	}
+	ctx := resp.Context()
+	// known tells that the token is that of a protected request or
+	// observation.
+	known := target.waits || target.observed
+	if known {
+		ctx = oscore.ContextWithRequestInfo(ctx, target.binding().context.RequestInfo())
+	}
+	if target.waits {
+		ctx = responseadmission.WithAnswer(ctx)
+	}
+	resp.SetContext(ctx)
+	// observed tells that resp is a notification.
+	observation, observed := target.observation, target.observed && !target.waits
+	carries, own := cc.carriesRequest(resp, observation, observed)
+	info, _ := oscore.RequestInfoFromContext(ctx)
+	switch {
+	case observed && !resp.HasOption(message.Observe):
+		observation.final = true
+		final := observationidentity.WithRequestArrival(ctx, observation.arrival)
+		resp.SetContext(context.WithValue(final, udpOSCORERequestContextKey{}, observation))
+	case own || !carries && !info.Protected:
+		// It has no other request.
+	default:
+		without := context.WithValue(ctx, udpOSCORERequestContextKey{}, nil)
+		if !known {
+			without = oscore.ContextWithRequestInfo(without, oscore.RequestInfo{})
+		}
+		resp.SetContext(without)
+	}
+	return restore
+}
+
+// decideRecipient returns what the token of resp belongs to, and sets the
+// recipient of resp in its context, or returns the error with which it is
+// refused.
+func (cc *Conn) decideRecipient(resp *pool.Message) (udpResponseTarget, error) {
+	if cc.oscoreProcessor == nil {
+		return udpResponseTarget{}, nil
+	}
+	target, err := cc.startedTargetOf(resp)
+	if !resp.HasOption(message.OSCORE) {
+		resp.SetContext(observationidentity.WithRecipient(resp.Context(), cc, resp.Token(),
+			observationidentity.Recipient{Context: target.binding().context, Err: err}))
+	}
+	return target, err
+}
+
+// carriesRequest reports whether the context of resp has a protected request,
+// and whether that is the request that registered observation, if observed, or
+// else one that came on cc with the token of resp.
+func (cc *Conn) carriesRequest(resp *pool.Message, observation udpOSCORERequestContext, observed bool) (carries, own bool) {
+	carried, carries := cc.requestOf(resp)
+	if !carries {
+		return false, false
+	}
+	if observed {
+		return true, carried.exchange == observation.exchange
+	}
+	return true, carried.isOf(cc, resp.Token())
+}
+
+func keepContext() {
+	// The context was not changed.
+}
+
+// withoutOtherRequest removes from the context of resp a protected request
+// that resp does not answer, so that resp, which has a Q-Block option set by
+// the application, is not protected for it (see protectContextQBlockResponse).
+// It returns a function that restores the context of resp.
+func (cc *Conn) withoutOtherRequest(resp *pool.Message) func() {
+	ctx := resp.Context()
+	if ctx == nil {
+		return keepContext
+	}
+	carried, ok := cc.requestOf(resp)
+	if !ok || !codes.IsResponseClassCode(resp.Code()) || carried.isOf(cc, resp.Token()) {
+		return keepContext
+	}
+	resp.SetContext(context.WithValue(ctx, udpOSCORERequestContextKey{}, nil))
+	return func() { resp.SetContext(ctx) }
+}
+
+// hasContextOfProtectedRequest reports whether resp has the context of a
+// protected request that came on cc with the token of resp.
+func (cc *Conn) hasContextOfProtectedRequest(resp *pool.Message) bool {
+	carried, ok := cc.requestOf(resp)
+	return ok && carried.isOf(cc, resp.Token())
+}
+
+// udpResponseTarget is what the token of a response belongs to at one moment.
+type udpResponseTarget struct {
+	state       protectedtokens.State
+	pending     udpPendingOSCOREResponse
+	observation udpOSCORERequestContext
+	observed    bool
+	// waits tells that the response answers pending, rather than being a
+	// notification of observation.
+	waits bool
+}
+
+// binding returns the request that the response is protected for, or the zero
+// value.
+func (t udpResponseTarget) binding() udpOSCORERequestContext {
+	if t.waits {
+		return t.pending.binding
+	}
+	return t.observation
+}
+
+// targetOf returns what the token of resp belongs to now, or the error with
+// which resp is refused for it (see answersPending).
+func (cc *Conn) targetOf(resp *pool.Message) (udpResponseTarget, error) {
+	var target udpResponseTarget
+	key := oscore.ExchangeTrackerKey(resp.Token())
+	cc.oscoreMu.Lock()
+	target.observation, target.observed = cc.oscoreObservations[key]
+	target.state, target.pending = cc.protectedTokensLocked().Get(key, time.Now())
+	cc.oscoreMu.Unlock()
+	var err error
+	target.waits, err = cc.answersPending(resp, target.state, target.pending, target.observation, target.observed)
+	return target, err
+}
+
+// startedTargetOf is targetOf for resp before it is protected. It also refuses
+// resp when its token belongs to an exchange that has ended.
+func (cc *Conn) startedTargetOf(resp *pool.Message) (udpResponseTarget, error) {
+	target, err := cc.targetOf(resp)
+	if err != nil || target.observed || resp.HasOption(message.OSCORE) {
+		return target, err
+	}
+	switch {
+	case cc.exchangeEnded(resp, target.state, target.pending):
+		err = errOSCOREExchangeEnded(resp)
+	case target.state != protectedtokens.Pending && responseadmission.RequiresProtection(resp.Context()):
+		err = errNoProtectedExchange(resp)
+	}
+	return target, err
+}
+
+// checkRecipient returns the error with which resp, for recipient, is refused as
+// its token belongs to target by now, or nil.
+func checkRecipient(resp *pool.Message, recipient observationidentity.Recipient, target udpResponseTarget) error {
+	if err := recipient.Check(target.binding().context); err != nil {
+		return fmt.Errorf("cannot send a response with token %v: %w", resp.Token(), err)
 	}
 	return nil
 }
 
-// withObservationRequestInfo gives an Observe notification the OSCORE request
-// metadata of its registration (see observationidentity.WithRequestInfo). It
-// returns a function that restores the context of resp.
-func (cc *Conn) withObservationRequestInfo(resp *pool.Message) func() {
-	return observationidentity.WithRequestInfo(resp, func(token message.Token) (*oscore.Context, bool) {
-		if cc.oscoreProcessor == nil {
-			// Without OSCORE there is no metadata to set.
-			return nil, false
-		}
-		cc.oscoreMu.Lock()
-		defer cc.oscoreMu.Unlock()
-		binding, ok := cc.oscoreObservations[oscore.ExchangeTrackerKey(token)]
-		return binding.context, ok
-	})
+// checkAnsweredRequest returns the error with which protectObservationResponse
+// refuses resp for what its token belongs to now: a later request, an
+// exchange that has ended, or one of another OSCORE identity than when the
+// write of resp started. Block-wise then leaves the transfers and the
+// registration of the token as they are.
+func (cc *Conn) checkAnsweredRequest(resp *pool.Message) error {
+	if cc.oscoreProcessor == nil || !codes.IsResponseClassCode(resp.Code()) || resp.HasOption(message.OSCORE) {
+		return nil
+	}
+	target, err := cc.startedTargetOf(resp)
+	if recipient, decided := observationidentity.RecipientOf(resp, cc); err == nil && decided {
+		err = checkRecipient(resp, recipient, target)
+	}
+	if err != nil {
+		return &client.RequestNotSentError{Err: err}
+	}
+	return nil
 }
 
-func (cc *Conn) protectObservationResponse(resp *pool.Message) error {
+// exchangeEnded reports whether resp is refused as record, that of its token
+// in state, tells that the protected exchange of the token has ended. It is
+// not when resp has the context of a plaintext request that came with the
+// token once the protected request was answered. After an observation, and for a
+// notification, it is refused also then: it may be a late one, written with
+// the context of the request that made the application notify the observer.
+func (cc *Conn) exchangeEnded(resp *pool.Message, state protectedtokens.State, record udpPendingOSCOREResponse) bool {
+	if !state.Refused() {
+		return false
+	}
+	if state != protectedtokens.Answered || resp.HasOption(message.Observe) {
+		return true
+	}
+	request := plaintextRequestOf(resp)
+	return !request.isOf(cc, resp.Token()) || request.arrival < record.binding.arrival
+}
+
+// plaintextRequestOf returns the plaintext request in the context of resp, or
+// the zero value. When a Q-Block1 body was sent in several payloads and resp
+// has the token of the first one, it is that payload (see requestOf).
+func plaintextRequestOf(resp *pool.Message) udpOSCORERequestContext {
+	if resp.Context() == nil {
+		return udpOSCORERequestContext{}
+	}
+	if first := observationidentity.FirstPayload(resp.Context()); first != nil {
+		request, ok := first.Value(udpPlaintextRequestContextKey{}).(udpOSCORERequestContext)
+		if ok && request.token == oscore.ExchangeTrackerKey(resp.Token()) {
+			return request
+		}
+	}
+	request, _ := resp.Context().Value(udpPlaintextRequestContextKey{}).(udpOSCORERequestContext)
+	return request
+}
+
+// errNoProtectedExchange is the error for resp, which the handler of a
+// protected request set with a token that belongs to no protected exchange: it
+// may be the answer to that request, so it is not sent in plaintext.
+func errNoProtectedExchange(resp *pool.Message) error {
+	return fmt.Errorf("%w: the handler of a protected request set a response with token %v, which belongs to no protected exchange", oscore.ErrOSCORERequired, resp.Token())
+}
+
+// hasProtectedExchange reports whether token belongs to a protected exchange,
+// also one that ended.
+func (cc *Conn) hasProtectedExchange(token message.Token) bool {
+	key := oscore.ExchangeTrackerKey(token)
+	cc.oscoreMu.Lock()
+	defer cc.oscoreMu.Unlock()
+	_, observed := cc.oscoreObservations[key]
+	state, _ := cc.protectedTokensLocked().Get(key, time.Now())
+	return observed || state == protectedtokens.Pending || state.Refused()
+}
+
+func errOSCOREExchangeEnded(resp *pool.Message) error {
+	return fmt.Errorf("%w: the protected exchange of token %v has ended", oscore.ErrOSCORERequired, resp.Token())
+}
+
+// answersPending reports whether resp answers pending, the record in state of
+// its token, rather than being a notification of observation, if observed, or
+// returns the error with which resp is refused (see also
+// refuseAnswerToAnotherRequest). A response of one OSCORE identity is never
+// protected for another: while the token belongs to exchanges of two of them,
+// e.g. as another identity registers with the token of an observation, the
+// context of resp tells for which it is. Without the context of a request with
+// the token, resp is not sent then, but may be written again. Nor is one with
+// Observe sent with the context of a waiting request that registers nothing.
+func (cc *Conn) answersPending(resp *pool.Message, state protectedtokens.State, pending udpPendingOSCOREResponse, observation udpOSCORERequestContext, observed bool) (bool, error) {
+	waits := pending.answers(resp, state)
+	carried, protected := cc.requestOf(resp)
+	switch {
+	case !protected || !carried.isOf(cc, resp.Token()):
+		if waits && pending.sharesToken(resp) {
+			return false, errAmbiguousToken(resp)
+		}
+	case state != protectedtokens.Pending:
+		// Only the observation may be left.
+	case !observationidentity.Same(carried.context, pending.binding.context):
+		if waits && !observed {
+			return false, errAnotherRequest(resp)
+		}
+		waits = false
+	case !waits && observed && !observationidentity.Same(carried.context, observation.context):
+		// The request that waits gets no response with Observe.
+		return false, errAmbiguousToken(resp)
+	}
+	return waits, cc.refuseAnswerToAnotherRequest(resp, waits, pending, observation, observed)
+}
+
+func errAmbiguousToken(resp *pool.Message) error {
+	return fmt.Errorf("cannot send a response with token %v: %w", resp.Token(), observationidentity.ErrAmbiguousToken)
+}
+
+func errAnotherRequest(resp *pool.Message) error {
+	return fmt.Errorf("%w: the response answers another request with token %v than the one that waits for its answer or is observed", oscore.ErrOSCORERequired, resp.Token())
+}
+
+// refuseAnswerToAnotherRequest refuses resp when its context has another
+// request with its token, protected or not, than the one that the token belongs
+// to by now: pending, if it waits for resp, or the one that
+// registered current, if observed. The peer reused the token once the exchange
+// of the earlier request was over for it, and would take resp for the answer
+// to the later request. Notifications are not refused: the context may then be
+// that of an earlier registration of the same resource, or of the request that
+// made the application notify the observer. That of a plaintext request is only
+// taken for it if resp has the Observe option. Nor is the answer to a Q-Block1
+// body of which a payload came again (see uploadedSince).
+func (cc *Conn) refuseAnswerToAnotherRequest(resp *pool.Message, waits bool, pending udpPendingOSCOREResponse, current udpOSCORERequestContext, observed bool) error {
+	carried, protected := cc.requestOf(resp)
+	if !protected {
+		carried = plaintextRequestOf(resp)
+	}
+	if !carried.isOf(cc, resp.Token()) {
+		return nil
+	}
+	if waits {
+		if carried.arrival >= pending.uploadedSince && pending.uploadedSince != 0 {
+			return nil
+		}
+		current = pending.binding
+	}
+	if !waits && !observed || carried.exchange == current.exchange ||
+		(protected || resp.HasOption(message.Observe)) && carried.mayNotify(resp, current) {
+		return nil
+	}
+	return errAnotherRequest(resp)
+}
+
+// mayNotify reports whether resp, with the context of c, may be a notification
+// for current, another request with its token that waits for its answer, or
+// that registered an observation. The context of a registration may be that of
+// its last notification, which also answers its deregistration, and that of a
+// deregistration, like that of a request without Observe, may be that of the
+// request that made the application notify. Between two Observe requests, the
+// resource must be the same: their payloads are not compared. The request must
+// be of the OSCORE identity that observes; a plaintext one has no identity.
+func (c udpOSCORERequestContext) mayNotify(resp *pool.Message, current udpOSCORERequestContext) bool {
+	if !current.options.HasOption(message.Observe) {
+		return false
+	}
+	if c.context != nil && !observationidentity.Same(c.context, current.context) {
+		return false
+	}
+	notification := resp.HasOption(message.Observe)
+	observe, err := c.options.Observe()
+	if err != nil {
+		return notification
+	}
+	return (observe == 0 || notification) && oscore.MatchesObserveRegistration(c.options, current.options)
+}
+
+// isOf reports whether the request came on cc with token.
+func (c udpOSCORERequestContext) isOf(cc *Conn, token message.Token) bool {
+	return c.conn == cc && c.token == oscore.ExchangeTrackerKey(token)
+}
+
+// protectObservationResponse protects resp, a response written outside a
+// handler, for the observation or the protected request it answers, or refuses
+// it. It returns, unless nil, the function to call when resp is then certainly
+// not sent, so that its request may still be answered, or its observation go
+// on (see answerLocked). resp is replaced by its protected form, which is
+// sent as it is if written again, without answering the request again: a
+// response that was not sent is written again from a new message.
+func (cc *Conn) protectObservationResponse(resp *pool.Message) (func() bool, error) {
 	if cc.oscoreProcessor == nil || resp.HasOption(message.OSCORE) ||
 		!codes.IsResponseClassCode(resp.Code()) {
-		return nil
+		return nothingToRestore, nil
 	}
 	key := oscore.ExchangeTrackerKey(resp.Token())
-	if handled, err := cc.protectContextQBlockResponse(resp); handled {
-		return err
+	if handled, notSent, err := cc.protectContextQBlockResponse(resp); handled {
+		return notSent, err
 	}
-	if resp.Code() == codes.Continue && resp.HasOption(message.Block1) && resp.Body() == nil {
-		// It acknowledges a block of a request with the token of the
-		// observation, such as one that carries a part of the protected
-		// deregistration with Outer Block-wise: it is no notification, and it
-		// does not end the observation.
-		return nil
+	if isHandlerResponse(resp) {
+		// The response of a handler was protected for its request, if that
+		// was protected, before it was written (see processHandlerResponse).
+		// One that is not protected answers a request that was not, as a
+		// block of an Outer Blockwise transfer or an OSCORE error.
+		return nothingToRestore, nil
 	}
-	cc.oscoreMu.Lock()
-	binding, ok := cc.oscoreObservations[key]
-	cc.oscoreMu.Unlock()
-	if !ok {
-		return nil
+	return cc.protectForToken(resp, key)
+}
+
+// protectForToken protects resp for what its token, that of key, belongs to
+// (see protectObservationResponse).
+func (cc *Conn) protectForToken(resp *pool.Message, key string) (func() bool, error) {
+	recipient, decided := observationidentity.RecipientOf(resp, cc)
+	for range maxNotificationProtectAttempts {
+		target, err := cc.targetOf(resp)
+		if err != nil {
+			return nil, err
+		}
+		if !decided {
+			recipient, decided = observationidentity.Recipient{Context: target.binding().context}, true
+		}
+		if err = checkRecipient(resp, recipient, target); err != nil {
+			return nil, err
+		}
+		if !target.observed || target.waits {
+			return cc.protectSeparateResponse(resp, key, target.state, target.pending)
+		}
+		notSent, changed, err := cc.protectNotification(resp, key, target.observation)
+		if !changed {
+			return notSent, err
+		}
 	}
+	return nil, fmt.Errorf("the observation of token %v kept changing while its notification was protected", resp.Token())
+}
+
+// maxNotificationProtectAttempts bounds how many times a notification is
+// protected again because its observation changed meanwhile.
+const maxNotificationProtectAttempts = 3
+
+// protectNotification protects resp, a notification written outside a
+// handler, for the observation of key with binding. It reports changed, and
+// leaves resp as it is, when the observation ended or changed while resp was
+// protected, e.g. as the client registered again with the token or as the
+// response that registered it was not sent after all: resp is then protected
+// again for what the token has become, never sent for an observation that is
+// no longer there. The Partial IV used meanwhile is discarded.
+func (cc *Conn) protectNotification(resp *pool.Message, key string, binding udpOSCORERequestContext) (func() bool, bool, error) {
 	response, err := udpPoolMessageToOSCOREMessage(resp)
 	if err != nil {
-		return fmt.Errorf("read Observe notification for OSCORE: %w", err)
+		return nil, false, fmt.Errorf("read Observe notification for OSCORE: %w", err)
 	}
 	protected, err := binding.context.ProtectResponseWithPartialIV(response, binding.exchange)
 	if err != nil {
-		return fmt.Errorf("protect OSCORE Observe notification: %w", err)
+		return nil, false, fmt.Errorf("protect OSCORE Observe notification: %w", err)
+	}
+	cc.oscoreMu.Lock()
+	defer cc.oscoreMu.Unlock()
+	if current, observed := cc.oscoreObservations[key]; !observed || current.exchange != binding.exchange {
+		return nil, true, nil
 	}
 	setMessagePreservingControlMessage(resp, protected)
 	if !resp.HasOption(message.Observe) {
-		cc.oscoreMu.Lock()
-		delete(cc.oscoreObservations, key)
-		cc.oscoreMu.Unlock()
+		return cc.endObservationLocked(key, binding), false, nil
 	}
-	return nil
+	cc.notificationAllowedLocked(key)
+	return nothingToRestore, false, nil
 }
 
-func (cc *Conn) protectContextQBlockResponse(resp *pool.Message) (bool, error) {
-	if resp.Context() == nil {
-		return false, nil
+// storeObservationLocked stores binding as the observation of key, with a new
+// generation, so that the response that registered the observation before is
+// no longer undone if it is not sent (see answerLocked). oscoreMu must be
+// held.
+func (cc *Conn) storeObservationLocked(key string, binding udpOSCORERequestContext) {
+	cc.oscoreObservationGeneration++
+	binding.generation = cc.oscoreObservationGeneration
+	cc.oscoreObservations[key] = binding
+}
+
+// notificationAllowedLocked records that a notification of the observation of
+// key, if any, is let through: the peer may get it, so the response that
+// registered the observation is no longer undone if it is not sent (see
+// answerLocked). oscoreMu must be held.
+func (cc *Conn) notificationAllowedLocked(key string) {
+	if binding, observed := cc.oscoreObservations[key]; observed {
+		cc.storeObservationLocked(key, binding)
 	}
-	binding, ok := resp.Context().Value(udpOSCORERequestContextKey{}).(udpOSCORERequestContext)
-	if !ok || !resp.HasOption(message.QBlock1) && !resp.HasOption(message.QBlock2) {
-		return false, nil
+}
+
+// nothingToRestore is what protectObservationResponse returns for a response
+// whose not being sent changes nothing: its exchange has not ended.
+func nothingToRestore() bool {
+	// Nothing was answered.
+	return false
+}
+
+// endObservationLocked ends the observation of key with binding, after its
+// final notification was protected. The token may have changed hands
+// meanwhile: an observation that another request registered stays, and a
+// request that waits for its answer keeps its record, so that its answer is
+// still protected (see CancelObservation). It returns the function to call
+// when the final notification is then certainly not sent, which puts the
+// observation back (see answerLocked). oscoreMu must be held.
+func (cc *Conn) endObservationLocked(key string, binding udpOSCORERequestContext) func() bool {
+	if current, observed := cc.oscoreObservations[key]; !observed || current.exchange != binding.exchange {
+		return nothingToRestore
 	}
+	return cc.answerLocked(key, binding, func() {
+		delete(cc.oscoreObservations, key)
+		cc.setObservationEndedLocked(key, binding)
+	})
+}
+
+// protectedTokensLocked returns the tokens of protected requests that the
+// connection remembers. oscoreMu must be held.
+func (cc *Conn) protectedTokensLocked() *protectedtokens.Records[udpPendingOSCOREResponse] {
+	if cc.oscoreProtectedTokens == nil {
+		cc.oscoreProtectedTokens = protectedtokens.New[udpPendingOSCOREResponse](MaxOSCOREProtectedTokens, ExchangeLifetime)
+	}
+	return cc.oscoreProtectedTokens
+}
+
+// handlerResponseContextKey marks the context of a response that a handler set
+// for the request it handled, not of one with the token of another exchange,
+// such as a notification.
+type handlerResponseContextKey struct{}
+
+// answersHandled reports whether resp, which the handler of req set, has the
+// token of req, or that of the first payload when req completed a Q-Block1 body
+// (see firstPayloadAnswered).
+func answersHandled(req handlerRequest, resp *pool.Message) bool {
+	if bytes.Equal(resp.Token(), req.token) {
+		return true
+	}
+	first := observationidentity.FirstPayload(resp.Context())
+	if first == nil {
+		return false
+	}
+	request, ok := first.Value(udpPlaintextRequestContextKey{}).(udpOSCORERequestContext)
+	return ok && request.token == oscore.ExchangeTrackerKey(resp.Token())
+}
+
+// isHandlerResponse reports whether resp has the context of a response that a
+// handler set for the request it handled. One that must be protected (see
+// responseadmission.WithProtection) is of another exchange.
+func isHandlerResponse(resp *pool.Message) bool {
+	if resp.Context() == nil || responseadmission.RequiresProtection(resp.Context()) {
+		return false
+	}
+	handler, _ := resp.Context().Value(handlerResponseContextKey{}).(bool)
+	return handler
+}
+
+// tokenRecordOf is the record of a token that the request with binding
+// answered, or whose observation ended: only the arrival of the request (see
+// handlerResponseOwnsTokenLocked) and its security context are kept.
+func tokenRecordOf(binding udpOSCORERequestContext) udpPendingOSCOREResponse {
+	return udpPendingOSCOREResponse{binding: udpOSCORERequestContext{arrival: binding.arrival, context: binding.context}}
+}
+
+// recordOf is tokenRecordOf that keeps what p, the record of the token before,
+// tells of other requests and observations with the token.
+func (p udpPendingOSCOREResponse) recordOf(binding udpOSCORERequestContext) udpPendingOSCOREResponse {
+	record := tokenRecordOf(binding)
+	record.ended, record.unanswered = p.ended, p.unanswered
+	return record
+}
+
+// endedRecordOf is the record of a token, record before, once the observation
+// of binding ended: a later request that was already answered with the token
+// stays the latest one (see handlerResponseOwnsTokenLocked).
+func endedRecordOf(record udpPendingOSCOREResponse, binding udpOSCORERequestContext) udpPendingOSCOREResponse {
+	if record.binding.arrival > binding.arrival {
+		binding = record.binding
+	}
+	return record.recordOf(binding)
+}
+
+// setObservationEndedLocked records that the observation of binding with key
+// ended (see protectedtokens.Records.EndObservation). oscoreMu must be held.
+func (cc *Conn) setObservationEndedLocked(key string, binding udpOSCORERequestContext) {
+	records := cc.protectedTokensLocked()
+	_, record := records.Get(key, time.Now())
+	records.EndObservation(key, endedRecordOf(record, binding), time.Now())
+	records.Update(key, func(record *udpPendingOSCOREResponse) { record.ended.Add(binding.context) })
+}
+
+// udpPendingOSCOREResponse is a protected request whose handler may answer
+// it with a separate response.
+type udpPendingOSCOREResponse struct {
+	// otherIdentity tells of a request that, when it came, its token
+	// belonged to a waiting request or an observation of another OSCORE
+	// identity (see sharesToken).
+	otherIdentity bool
+	// ended holds the identities whose observation with the token ended since
+	// one was last registered, and unanswered those whose request with it was
+	// followed by another one before its answer. Requests that are answered
+	// with the token since do not change them.
+	ended, unanswered observationidentity.Identities
+	binding           udpOSCORERequestContext
+	observe           uint32
+	hasObserve        bool
+	code              codes.Code
+	// uploadedSince is, for a payload of a Q-Block1 body that came while
+	// another payload of the body with the token waited for its answer, the
+	// arrival of the first of these payloads, and otherwise 0. The context of
+	// the request may be that of any of them, e.g. as the client sent a
+	// payload again after the body was complete.
+	uploadedSince uint64
+	// plaintextArrival is, in the record of a token whose protected exchange is
+	// over, the arrival of the latest plaintext request with the token since:
+	// the token is no longer that of a protected request (see
+	// handlerResponseOwnsTokenLocked).
+	plaintextArrival uint64
+}
+
+// continuesUpload sets uploadedSince of p when p is a payload of the Q-Block1
+// body of previous, a request with the token of p that waits for its answer:
+// the requests are of one client and differ in the block number only, so they have the same
+// Request-Tag, which the client must not use for two bodies at once. An
+// upload that comes when the one before was answered, or is no longer
+// remembered, is another request, whatever its options.
+func (p *udpPendingOSCOREResponse) continuesUpload(previous udpPendingOSCOREResponse) {
+	if p.binding.context != previous.binding.context || p.code != previous.code || !p.binding.options.HasOption(message.QBlock1) || !previous.binding.options.HasOption(message.QBlock1) ||
+		!slices.EqualFunc(withoutQBlock1(p.binding.options), withoutQBlock1(previous.binding.options), func(a, b message.Option) bool {
+			return a.ID == b.ID && bytes.Equal(a.Value, b.Value)
+		}) {
+		return
+	}
+	p.uploadedSince = previous.uploadedSince
+	if p.uploadedSince == 0 {
+		p.uploadedSince = previous.binding.arrival
+	}
+}
+
+func withoutQBlock1(options message.Options) message.Options {
+	return slices.DeleteFunc(slices.Clone(options), func(option message.Option) bool { return option.ID == message.QBlock1 })
+}
+
+// answeredState is the state of the token of p once p is answered: a
+// deregistration ends its observation, also one that was already canceled, so
+// that answered requests do not push the token out and a late notification is
+// still refused.
+func (p udpPendingOSCOREResponse) answeredState() protectedtokens.State {
+	if p.hasObserve && p.observe == 1 {
+		return protectedtokens.Ended
+	}
+	return protectedtokens.Answered
+}
+
+// sharesToken reports whether resp, written with the token of p but not with
+// the context of a protected request with it, may be for another OSCORE
+// identity than that of p: for its observation or waiting request, or, with
+// Observe, as a late notification of its observation that ended.
+func (p udpPendingOSCOREResponse) sharesToken(resp *pool.Message) bool {
+	return p.otherIdentity || resp.HasOption(message.Observe) && p.ended.HasOther(p.binding.context)
+}
+
+// arrivesWith sets what p, a request that just came, tells of the exchanges of
+// other OSCORE identities with its token: observation, if observed, and
+// previous, the record in state.
+func (p *udpPendingOSCOREResponse) arrivesWith(state protectedtokens.State, previous udpPendingOSCOREResponse, observation udpOSCORERequestContext, observed bool) {
+	p.ended, p.unanswered = previous.ended, previous.unanswered
+	switch state {
+	case protectedtokens.Pending:
+		p.otherIdentity = previous.otherIdentity
+		p.unanswered.Add(previous.binding.context)
+	case protectedtokens.Ended:
+		// It ended the observation, or registered one whose response was not
+		// sent, unless it only came after the end.
+		p.ended.Add(previous.binding.context)
+	}
+	if !p.unanswered.HasOther(p.binding.context) {
+		// The client itself gave up its earlier requests.
+		p.unanswered = observationidentity.Identities{}
+	}
+	p.otherIdentity = p.otherIdentity || p.unanswered.HasOther(p.binding.context) ||
+		observed && !observationidentity.Same(observation.context, p.binding.context)
+}
+
+// registers reports whether p is an Observe registration.
+func (p udpPendingOSCOREResponse) registers() bool {
+	return p.hasObserve && p.observe == 0
+}
+
+// answers reports whether resp, written with the token of p, a record in
+// state, answers the protected request of p rather than being a notification
+// of an observation with the token: a request that waits for its answer, such
+// as a deregistration, gets a response without Observe, and a registration
+// any response.
+func (p udpPendingOSCOREResponse) answers(resp *pool.Message, state protectedtokens.State) bool {
+	return state == protectedtokens.Pending &&
+		(!resp.HasOption(message.Observe) || p.registers())
+}
+
+// rememberOSCORERequest records req, a request about to be handled, so that a
+// separate response to it is protected if req was, and sent as it is if not.
+// It returns the OSCORE exchange of req and whether req was protected, and
+// reports in dispatch whether req is handled. A plaintext request with the
+// token of a protected request that waits for its answer, or of a protected
+// observation, is not: a response written for the token would be taken for
+// the answer to the protected request. When a protected and a plaintext request
+// with the token wait for their answers at once, a separate response is
+// refused.
+//
+// A request that still carries the OSCORE option, a block of an Outer
+// Block-wise transfer, is recorded only once it is reassembled and unprotected
+// (see outerBlockwiseOSCORERequestHandler): until then it is neither plaintext
+// nor known to be protected.
+func (cc *Conn) rememberOSCORERequest(reqContext context.Context, req handlerRequest, outerProtected bool) (exchange oscore.Exchange, protected, dispatch bool) {
+	if cc.oscoreProcessor == nil {
+		return oscore.Exchange{}, false, true
+	}
+	binding, protected := reqContext.Value(udpOSCORERequestContextKey{}).(udpOSCORERequestContext)
+	if !protected && outerProtected {
+		return oscore.Exchange{}, false, true
+	}
+	key := oscore.ExchangeTrackerKey(req.token)
+	now := time.Now()
+	cc.oscoreMu.Lock()
+	defer cc.oscoreMu.Unlock()
+	state, previous := cc.protectedTokensLocked().Get(key, now)
+	if !protected {
+		if _, observed := cc.oscoreObservations[key]; observed || state == protectedtokens.Pending {
+			return oscore.Exchange{}, false, false
+		}
+		if state.Refused() {
+			plaintext, _ := reqContext.Value(udpPlaintextRequestContextKey{}).(udpOSCORERequestContext)
+			cc.protectedTokensLocked().Update(key, func(record *udpPendingOSCOREResponse) {
+				record.plaintextArrival = max(record.plaintextArrival, plaintext.arrival)
+			})
+		} else {
+			cc.protectedTokensLocked().SetPlaintextPending(key, now)
+		}
+		return oscore.Exchange{}, false, true
+	}
+	if state == protectedtokens.PlaintextPending {
+		cc.protectedTokensLocked().SetAnswered(key, tokenRecordOf(binding), now)
+		return binding.exchange, true, true
+	}
+	pending := udpPendingOSCOREResponse{binding: binding, observe: req.observe, hasObserve: req.hasObserve, code: req.code}
+	if state == protectedtokens.Pending {
+		pending.continuesUpload(previous)
+	}
+	observation, observed := cc.oscoreObservations[key]
+	pending.arrivesWith(state, previous, observation, observed)
+	// The response that registered the observation of the token, if any, is no
+	// longer undone if it is not sent: the record of this request may be gone
+	// by then (see protectedtokens.Answer).
+	cc.notificationAllowedLocked(key)
+	cc.protectedTokensLocked().SetPending(key, pending, now)
+	return binding.exchange, true, true
+}
+
+// endPendingOSCOREResponse records that the handler answered the request with
+// token, protected with exchange if protected: a later response with the
+// token is refused, unless the answer made the request an observation. A
+// record of a later request with the token, which the peer may send once it
+// has the answer, is kept.
+func (cc *Conn) endPendingOSCOREResponse(token message.Token, exchange oscore.Exchange, protected bool) {
+	if cc.oscoreProcessor == nil {
+		return
+	}
+	key := oscore.ExchangeTrackerKey(token)
+	cc.oscoreMu.Lock()
+	defer cc.oscoreMu.Unlock()
+	state, pending := cc.protectedTokensLocked().Get(key, time.Now())
+	if !protected {
+		if state == protectedtokens.PlaintextPending {
+			cc.protectedTokensLocked().Remove(key)
+		}
+		return
+	}
+	if state != protectedtokens.Pending || pending.binding.exchange != exchange {
+		return
+	}
+	if _, observed := cc.oscoreObservations[key]; observed {
+		cc.protectedTokensLocked().Remove(key)
+		return
+	}
+	cc.setAnsweredLocked(key, pending)
+}
+
+// setAnsweredLocked records that pending, the request of key, is answered.
+// oscoreMu must be held.
+func (cc *Conn) setAnsweredLocked(key string, pending udpPendingOSCOREResponse) {
+	if pending.answeredState() == protectedtokens.Ended {
+		cc.protectedTokensLocked().SetEnded(key, endedRecordOf(pending, pending.binding), time.Now())
+		return
+	}
+	cc.protectedTokensLocked().SetAnswered(key, pending.recordOf(pending.binding), time.Now())
+}
+
+// protectSeparateResponse protects resp, a response written outside a handler
+// whose token has no observation or belongs to a protected request that waits
+// for its answer, with the binding of the protected request it answers (RFC
+// 8613 section 8.3). It is never sent in plaintext when that
+// request was protected: when the exchange of the request has ended, as an
+// observation that was deregistered, or when the endpoint accepts no plaintext
+// requests and the request is not known, resp is refused with
+// oscore.ErrOSCORERequired. A response to a request that the PlaintextAllowlist
+// accepted is sent as it is when it has the context of that request.
+//
+// state and pending are the record of key read together with its observation:
+// reading the record again could find it removed because the response of the
+// handler has just made the request an observation.
+func (cc *Conn) protectSeparateResponse(resp *pool.Message, key string, state protectedtokens.State, pending udpPendingOSCOREResponse) (func() bool, error) {
+	switch {
+	case state == protectedtokens.Pending && !pending.answers(resp, state):
+		// A notification whose observation has ended, while a request that
+		// is not a registration, such as its deregistration, waits for its
+		// answer: it must not take the place of that answer.
+		return nil, fmt.Errorf("%w: the observation of token %v has ended", oscore.ErrOSCORERequired, resp.Token())
+	case state == protectedtokens.Pending:
+	case cc.exchangeEnded(resp, state, pending):
+		return nil, errOSCOREExchangeEnded(resp)
+	case responseadmission.RequiresProtection(resp.Context()):
+		// The cases below send resp as it is.
+		return nil, errNoProtectedExchange(resp)
+	case cc.hasContextOfProtectedRequest(resp):
+		// The record of the request expired or was pushed out, and maybe a
+		// plaintext request came with its token since. The exchange may be
+		// answered already, so resp is not protected for it either.
+		return nil, fmt.Errorf("%w: the protected request with token %v is no longer known", oscore.ErrOSCORERequired, resp.Token())
+	case cc.answersPlaintextRequest(resp, state):
+		// It answers a plaintext request, unless a protected request with
+		// the token has come since (see rememberOSCORERequest).
+		cc.oscoreMu.Lock()
+		defer cc.oscoreMu.Unlock()
+		current, record := cc.protectedTokensLocked().Get(key, time.Now())
+		if _, observed := cc.oscoreObservations[key]; observed || current == protectedtokens.Pending || cc.exchangeEnded(resp, current, record) {
+			return nil, fmt.Errorf("%w: a protected request with token %v came while its plaintext request waited for an answer", oscore.ErrOSCORERequired, resp.Token())
+		}
+		if current == protectedtokens.PlaintextPending {
+			cc.protectedTokensLocked().Remove(key)
+		}
+		return nothingToRestore, nil
+	default:
+		if cc.oscoreProcessor.PlaintextPolicy() == oscore.PlaintextDisabled {
+			return nil, fmt.Errorf("%w: no protected request with token %v to answer", oscore.ErrOSCORERequired, resp.Token())
+		}
+		return nothingToRestore, nil
+	}
+	return cc.answerPendingRequest(resp, key, pending)
+}
+
+// answersPlaintextRequest reports whether resp, whose token has the record
+// state, answers a plaintext request that was accepted: with PlaintextDisabled,
+// one that the PlaintextAllowlist accepted, which only its context tells.
+func (cc *Conn) answersPlaintextRequest(resp *pool.Message, state protectedtokens.State) bool {
+	if plaintextRequestOf(resp).isOf(cc, resp.Token()) {
+		return true
+	}
+	return state != protectedtokens.Unknown && cc.oscoreProcessor.PlaintextPolicy() != oscore.PlaintextDisabled
+}
+
+// answerPendingRequest protects resp, the separate response to the protected
+// request of pending, and records that the request is answered (see
+// commitSeparateResponse).
+func (cc *Conn) answerPendingRequest(resp *pool.Message, key string, pending udpPendingOSCOREResponse) (func() bool, error) {
 	response, err := udpPoolMessageToOSCOREMessage(resp)
 	if err != nil {
-		return true, fmt.Errorf("read Q-Block response for OSCORE: %w", err)
+		return nil, fmt.Errorf("read separate response for OSCORE: %w", err)
+	}
+	// The nonce of the request may already have protected another response
+	// (RFC 8613 section 7.3), so the response gets its own.
+	protected, err := pending.binding.context.ProtectResponseWithPartialIV(response, pending.binding.exchange)
+	if err != nil {
+		return nil, fmt.Errorf("protect OSCORE separate response: %w", err)
+	}
+	return cc.commitSeparateResponse(resp, protected, key, pending)
+}
+
+// commitSeparateResponse replaces resp with protected, its form protected for
+// pending, and records that pending is answered, unless the token of key no
+// longer allows that (see separateResponseOwnsTokenLocked).
+func (cc *Conn) commitSeparateResponse(resp *pool.Message, protected message.Message, key string, pending udpPendingOSCOREResponse) (func() bool, error) {
+	// The request is answered: a later response with the token is refused,
+	// unless this one makes the request an observation. Both in one step, so
+	// that a concurrent notification never finds the token answered without
+	// its observation.
+	cc.oscoreMu.Lock()
+	defer cc.oscoreMu.Unlock()
+	commit, notSent, err := cc.separateResponseOwnsTokenLocked(resp, key, pending, pending.registers())
+	if err != nil {
+		return nil, err
+	}
+	setMessagePreservingControlMessage(resp, protected)
+	if !commit {
+		return notSent, nil
+	}
+	// The request is answered before resp is written, as the peer may reuse
+	// the token once it has resp. When resp is then certainly not sent, the
+	// request is not answered: its record and observation are put back, so
+	// that the response may be sent again, unless the token has changed
+	// meanwhile, e.g. for a later request with it (see protectedtokens.Answer).
+	return cc.answerLocked(key, pending.binding, func() {
+		cc.setAnsweredLocked(key, pending)
+		cc.updateOSCOREObservationForResponseDataLocked(key, pending.observe, pending.hasObserve, resp, pending.binding)
+	}), nil
+}
+
+// answerLocked calls answer, which records that a response protected for
+// binding answered its request, that of key, or ended its observation, and
+// returns the function to call when that response is then certainly not sent
+// (see protectedtokens.Answer). That function reports whether the exchange has
+// ended all the same: the request or observation was not put back, and the
+// token has neither an observation of its OSCORE identity by now nor a
+// registration of it that waits for its answer. oscoreMu must be held.
+func (cc *Conn) answerLocked(key string, binding udpOSCORERequestContext, answer func()) func() bool {
+	restore := protectedtokens.Answer(&cc.oscoreMu, cc.protectedTokensLocked(), cc.oscoreObservations, key, binding.exchange,
+		func(a, b udpOSCORERequestContext) bool {
+			return a.exchange == b.exchange && a.generation == b.generation
+		}, answer)
+	return func() bool {
+		if restore() {
+			return false
+		}
+		cc.oscoreMu.Lock()
+		defer cc.oscoreMu.Unlock()
+		if observation, observed := cc.oscoreObservations[key]; observed {
+			return !observationidentity.Same(observation.context, binding.context)
+		}
+		state, pending := cc.protectedTokensLocked().Get(key, time.Now())
+		return state != protectedtokens.Pending || !pending.registers() ||
+			!observationidentity.Same(pending.binding.context, binding.context)
+	}
+}
+
+// errNotSentAndEnded returns the error for a response that failed with err, one
+// that tells that it was not sent, although its exchange has ended (see
+// answerLocked): a later response with the token is refused.
+func errNotSentAndEnded(err error) error {
+	return &client.RequestNotSentError{
+		Err: fmt.Errorf("%w: the exchange of the token ended while its response was written: %w", oscore.ErrOSCORERequired, err),
+	}
+}
+
+// removeObserveOfContinuedQBlock removes Observe from resp, a payload of a
+// Q-Block2 transfer to be protected for exchange, unless exchange is that of a
+// registration. The payloads of a notification after its first set answer
+// the request of the client to continue, which has no Observe, with its token
+// and exchange. RFC 9177 section 4.5 repeats Observe in every payload, but a
+// client must reject a protected response with Observe to a request without
+// (RFC 8613 section 4.1.3.5.2). It knows the body by its ETag, and that it is a
+// notification by the payloads before.
+func removeObserveOfContinuedQBlock(resp *pool.Message, exchange oscore.Exchange) {
+	if resp.HasOption(message.QBlock2) && !exchange.IsObserve() {
+		resp.Remove(message.Observe)
+	}
+}
+
+// protectContextQBlockResponse protects resp, a payload of a Q-Block transfer
+// whose context has the protected request that it answers, for that request. It
+// reports whether resp is such a payload, and returns the function to call, as
+// protectObservationResponse does.
+func (cc *Conn) protectContextQBlockResponse(resp *pool.Message) (bool, func() bool, error) {
+	binding, ok := cc.requestOf(resp)
+	if !ok || !resp.HasOption(message.QBlock1) && !resp.HasOption(message.QBlock2) {
+		return false, nil, nil
+	}
+	removeObserveOfContinuedQBlock(resp, binding.exchange)
+	response, err := udpPoolMessageToOSCOREMessage(resp)
+	if err != nil {
+		return true, nil, fmt.Errorf("read Q-Block response for OSCORE: %w", err)
 	}
 	protected, err := binding.context.ProtectResponseWithPartialIV(response, binding.exchange)
 	if err != nil {
-		return true, fmt.Errorf("protect Q-Block response: %w", err)
+		return true, nil, fmt.Errorf("protect Q-Block response: %w", err)
 	}
 	setMessagePreservingControlMessage(resp, protected)
-	return true, nil
+	cc.oscoreMu.Lock()
+	defer cc.oscoreMu.Unlock()
+	key := oscore.ExchangeTrackerKey(resp.Token())
+	if binding.final {
+		// The first payload ends the observation; the others find it ended.
+		return true, cc.endObservationLocked(key, binding), nil
+	}
+	// It may be a block of a notification of the observation, so the
+	// response that registered the observation is no longer undone (see
+	// notificationAllowedLocked). The exchange tells the observation: one
+	// stored again with the same exchange is the same registration, whose
+	// generation changed only as a response was let through for it, so
+	// stamping it again only keeps more answers from being undone. Unlike a
+	// notification written without the context, resp is neither checked
+	// against the observation again nor refused: it is a block of a
+	// handler response or of a notification written with the context of the
+	// request. The window in which resp, protected before
+	// the undo of a separate response that registered the observation, is
+	// stamped after it, is only transient: WriteNotification handles only a
+	// token with a registered Q-Block observer, which is registered only
+	// after the handler returned an Observe answer, and that answer stores
+	// the observation again with a new generation, which no undo of an
+	// earlier answer then passes.
+	if observation, observed := cc.oscoreObservations[key]; observed && observation.exchange == binding.exchange {
+		cc.notificationAllowedLocked(key)
+	}
+	return true, nil, nil
 }
 
 func findOSCOREOption(options message.Options) []byte {
@@ -2145,6 +3194,7 @@ func (cc *Conn) expireOSCORERequests(now time.Time) {
 	cc.expireOSCORERequiredResponses()
 	cc.expireOSCORERequestCache(now)
 	cc.expireOSCOREResponseCache(now)
+	cc.protectedTokensLocked().Expire(now)
 	cc.oscoreMu.Unlock()
 }
 
@@ -2335,4 +3385,48 @@ func (cc *Conn) endOSCORECarrierWrite(token message.Token, exchange oscore.Excha
 		exchange.Abandoned()
 		cc.forgetEDHOCMessage3Carrier(token, exchange)
 	}
+}
+
+// separateResponseOwnsTokenLocked reports whether resp, protected for
+// pending outside oscoreMu, may still be sent, and whether it then changes the
+// state of key as the answer of pending. When resp may be sent but is not
+// committed, it also returns the function to call when resp is then certainly
+// not sent. registration tells whether pending is an Observe registration.
+// oscoreMu must be held.
+//
+// Meanwhile, the request may have been answered by its handler, and the peer
+// may then have reused the token for another request, whose record must stay.
+// When the handler's response made the request an observation, resp is sent
+// as one of its notifications: one without Observe ends the observation.
+// Otherwise, unless the request was a registration, resp is its answer: the
+// exchange of the request let resp be protected, so the handler's own answer
+// was not, and resp is committed, which for a deregistration ends the
+// observation it deregisters. When a later request with the token was answered
+// already, or registered an observation, resp is refused as well: the peer no
+// longer waits for it, and committing it would replace the state of the later
+// request, whose response could then not be undone if it is not sent (see
+// answerLocked).
+func (cc *Conn) separateResponseOwnsTokenLocked(resp *pool.Message, key string, pending udpPendingOSCOREResponse, registration bool) (bool, func() bool, error) {
+	current, currentPending := cc.protectedTokensLocked().Get(key, time.Now())
+	if current == protectedtokens.Pending && currentPending.binding.exchange == pending.binding.exchange {
+		return true, nil, nil
+	}
+	if observation, observed := cc.oscoreObservations[key]; observed && observation.exchange == pending.binding.exchange {
+		if !resp.HasOption(message.Observe) {
+			return false, cc.endObservationLocked(key, observation), nil
+		}
+		cc.notificationAllowedLocked(key)
+		return false, nothingToRestore, nil
+	}
+	if current == protectedtokens.PlaintextPending && !registration {
+		// The record of the request expired or was pushed out meanwhile, and
+		// a plaintext request came with the token: resp is still the answer
+		// of the protected request, but the record stays. A registration is
+		// refused: its observation could not be recorded.
+		return false, nothingToRestore, nil
+	}
+	if current != protectedtokens.Pending && !registration && cc.handlerResponseOwnsTokenLocked(key, pending.binding) {
+		return true, nil, nil
+	}
+	return false, nil, fmt.Errorf("%w: the protected exchange of token %v has ended", oscore.ErrOSCORERequired, resp.Token())
 }

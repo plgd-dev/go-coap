@@ -78,10 +78,10 @@ func (b *Engine[C]) DoQBlock1(r *pool.Message, szx SZX, maxBodySize int64,
 		s.delay = 0
 	}
 	response, err := s.run()
-	if s.sent && requestnotsent.NothingSent(err) {
+	if s.sent {
 		// Only a later payload, or a request for the rest of the response,
 		// was not sent.
-		err = &requestnotsent.AfterSendError{Err: err}
+		err = requestnotsent.MaybeSent(err)
 	}
 	return response, err
 }
@@ -124,7 +124,22 @@ func (s *q1BodySender[C]) sendBlock(num int64) error {
 	}
 	part.SetBody(bytes.NewReader(payload))
 	err = s.exchange.Send(part)
-	s.sent = s.sent || !requestnotsent.NothingSent(err)
+	if s.sent {
+		return requestnotsent.MaybeSent(err)
+	}
+	s.sent = !requestnotsent.NothingSent(err)
+	return err
+}
+
+// sendRequest sends part, a request of the body of exchange. later tells that
+// it follows another request of the body: an error of part then does not wrap
+// client.RequestNotSentError, as the request of the caller may have reached the
+// server even when part was not sent.
+func sendRequest(exchange Exchange, part *pool.Message, later bool) error {
+	err := exchange.Send(part)
+	if later {
+		return requestnotsent.MaybeSent(err)
+	}
 	return err
 }
 

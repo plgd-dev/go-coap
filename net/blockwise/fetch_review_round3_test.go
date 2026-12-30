@@ -51,7 +51,7 @@ func TestResponseSentInOneMessageKeepsTheTransferOfANewerRegistration(t *testing
 			w := responsewriter.New(msg, cc)
 			block, err := EncodeBlockOption(SZX1024, 0, true)
 			require.NoError(t, err)
-			_, startErr := bw.startSendingMessage(w, SZX1024, 64*1024, block, testKey(43), sendingMatch{
+			startErr := bw.startSendingMessage(w, SZX1024, 64*1024, block, testKey(43), sendingMatch{
 				code: codes.FETCH, endpoint: remote.String(), generation: older,
 				endsObservation: endsObservation, supersedesObservation: true,
 			})

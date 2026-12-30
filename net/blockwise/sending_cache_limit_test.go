@@ -243,7 +243,7 @@ func TestFetchNotificationWithoutTransferFailsWhenSendingMessagesCacheIsFull(t *
 		defer bw.cc.ReleaseMessage(w.Message())
 		block, err := EncodeBlockOption(SZX16, 0, true)
 		require.NoError(t, err)
-		_, _, err = bw.startSendingTransfer(w, SZX16, 1024, block, tokenExchangeKey(token), sendingMatch{code: codes.FETCH, endpoint: testSendingEndpoint})
+		_, err = bw.startSendingTransfer(w, SZX16, 1024, block, tokenExchangeKey(token), sendingMatch{code: codes.FETCH, endpoint: testSendingEndpoint})
 		return err
 	}
 	// The observation has no transfer to replace, and its blocks could not
@@ -959,7 +959,7 @@ func TestWriteMessageRequestNotWrittenStartsNoTransfer(t *testing.T) {
 	bw.deleteSendingMessage(tokenExchangeKey(token))
 
 	// The first datagram was sent, only a retransmission was refused.
-	retransmission := fmt.Errorf("write: %w", &requestnotsent.AfterSendError{Err: refused})
+	retransmission := fmt.Errorf("write: %w", requestnotsent.MaybeSent(refused))
 	require.ErrorIs(t, write(retransmission), refused)
 	require.NotNil(t, bw.sendingMessagesCache.Load(tokenExchangeKey(token)),
 		"a retransmission that was not sent keeps the transfer of the sent block")

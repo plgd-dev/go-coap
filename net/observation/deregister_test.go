@@ -190,7 +190,7 @@ func TestNewObservationDeregistersAfterWriteMayHaveBeenSent(t *testing.T) {
 // a retransmission of it was not sent.
 func TestNewObservationDeregistersAfterUnsentRetransmission(t *testing.T) {
 	refused := &requestnotsent.Error{Err: errors.New("refused")}
-	cc := &deregisterClient{ctx: context.Background(), writeErr: &requestnotsent.AfterSendError{Err: refused}}
+	cc := &deregisterClient{ctx: context.Background(), writeErr: requestnotsent.MaybeSent(refused)}
 	handler, sent := newDeregisterHandler(cc)
 
 	_, err := handler.NewObservation(newObserveRequest(context.Background(), t), func(*pool.Message) {})

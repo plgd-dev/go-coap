@@ -45,7 +45,7 @@ func TestDoIgnoresVerifiedResponseToEarlierRequest(t *testing.T) {
 		protected bool
 		tokenless bool
 	}{
-		{name: "plaintext request", path: "/.well-known/edhoc"},
+		{name: "plaintext EDHOC request", path: "/.well-known/edhoc"},
 		{name: "protected request", path: "/resource", protected: true},
 		{name: "protected request without a token", path: "/resource", protected: true, tokenless: true},
 	} {

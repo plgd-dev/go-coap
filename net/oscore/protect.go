@@ -47,18 +47,21 @@ type Exchange struct {
 }
 
 type exchangeResponseState struct {
-	mu                        sync.Mutex
-	requestToken              message.Token
-	hasRequestToken           bool
-	requestID                 []byte
-	requestPartialIV          []byte
-	observe                   bool
-	qBlock2Observe            bool
-	context                   *Context
-	started                   bool
-	observeComplete           bool
-	multipleResponses         bool
-	responseProtected         bool
+	mu                sync.Mutex
+	requestToken      message.Token
+	hasRequestToken   bool
+	requestID         []byte
+	requestPartialIV  []byte
+	observe           bool
+	qBlock2Observe    bool
+	context           *Context
+	started           bool
+	observeComplete   bool
+	multipleResponses bool
+	responseProtected bool
+	// responseUsedRequestNonce tells that the response that set
+	// responseProtected was protected with the nonce of the request.
+	responseUsedRequestNonce  bool
 	hasResponseSequence       bool
 	lastResponseSequence      uint64
 	hasCompletedQBlock2       bool
@@ -259,6 +262,24 @@ func (e Exchange) HasResponse() bool {
 	state.mu.Lock()
 	defer state.mu.Unlock()
 	return state.started
+}
+
+// ResponseNotSent tells the Exchange that the response last protected for it
+// was certainly not sent, so that ProtectResponseWithPartialIV may protect
+// another response for an ordinary Exchange. Call it only when no copy of
+// that response can reach the peer. A response protected with the nonce of
+// the request (ProtectResponse) is not released: another response under the
+// same nonce would reuse it.
+func (e Exchange) ResponseNotSent() {
+	state := e.responseState
+	if state == nil {
+		return
+	}
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	if state.responseProtected && !state.responseUsedRequestNonce {
+		state.responseProtected = false
+	}
 }
 
 func (e Exchange) requestBinding() ([]byte, []byte, *Context) {
@@ -856,7 +877,9 @@ func validateExchange(exchange Exchange) error {
 // ProtectResponse protects the ordinary response bound to exchange. It uses
 // the request Partial IV as its nonce and therefore succeeds at most once per
 // Exchange, including across copies and concurrent calls. Resend the returned
-// protected message for retransmission.
+// protected message for retransmission. A Context that gives
+// responses their own nonce (see ContextConfig.FreshResponsePartialIV) uses a
+// fresh sender Partial IV instead, also at most once per Exchange.
 func (c *Context) ProtectResponse(response message.Message, exchange Exchange) (message.Message, error) {
 	return c.protectResponse(response, exchange, false)
 }
@@ -888,17 +911,18 @@ func (c *Context) protectResponse(response message.Message, exchange Exchange, u
 	state := exchange.responseState
 	state.mu.Lock()
 	defer state.mu.Unlock()
-	if !state.multipleResponses || !needsPartialIV {
-		if state.responseProtected {
-			return message.Message{}, ErrReplay
-		}
+	oneShot := !state.multipleResponses || !needsPartialIV
+	needsPartialIV = needsPartialIV || c.freshResponseNonce
+	if oneShot && state.responseProtected {
+		return message.Message{}, ErrReplay
 	}
 	partialIV, ciphertext, err := c.sealResponse(plaintext, exchange, needsPartialIV)
 	if err != nil {
 		return message.Message{}, err
 	}
-	if !state.multipleResponses || !needsPartialIV {
+	if oneShot {
 		state.responseProtected = true
+		state.responseUsedRequestNonce = !needsPartialIV
 	}
 	encodedOption, err := c.responseOption(partialIV)
 	if err != nil {

@@ -832,7 +832,7 @@ func TestPlaintextRequestSupersedesAnsweredRegistration(t *testing.T) {
 		notified bool
 		waiting  bool
 	}{
-		{name: "registration"},
+		{name: "ended registration"},
 		{name: "observation that got a notification", notified: true},
 		{name: "consumer of the cancellation response waits", notified: true, waiting: true},
 	} {

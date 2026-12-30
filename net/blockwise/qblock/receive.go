@@ -12,6 +12,7 @@ import (
 	"net"
 	"time"
 
+	"github.com/plgd-dev/go-coap/v3/internal/observationidentity"
 	"github.com/plgd-dev/go-coap/v3/internal/writecontext"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
@@ -59,6 +60,9 @@ type q1ReceiveTransfer struct {
 	// it, so a transfer kept to replay its response does not keep the
 	// request's values alive.
 	reportContext q1ReportContext
+	// initialContext gives the context of the payload of initialToken, kept
+	// as reportContext is, until the body is delivered or the transfer ends.
+	initialContext q1ReportContext
 	// reportAttempt counts the attempts to schedule the report. Only the
 	// latest one records its result, so an attempt that finishes after the
 	// report it armed has run and rearmed does not overwrite the rearm's.
@@ -378,7 +382,7 @@ func (b *Engine[C]) newQ1TransferLocked(r *pool.Message, key string, p q1Paramet
 	}
 	transfer := &q1ReceiveTransfer{
 		assembly: assembly, bodySize: int64(p.bodySize), szx: p.szx, mode: r.Type(),
-		initialToken: bytes.Clone(r.Token()), continuedThrough: -1,
+		initialToken: bytes.Clone(r.Token()), initialContext: newQ1ReportContext(r.Context()), continuedThrough: -1,
 	}
 	b.q1Receivers[key] = transfer
 	return transfer, nil
@@ -445,7 +449,7 @@ func (b *Engine[C]) deleteQ1TransferLocked(key string, transfer *q1ReceiveTransf
 	}
 	transfer.bytes = 0
 	transfer.assembly, transfer.continues, transfer.response = nil, nil, nil
-	transfer.reportContext = nil
+	transfer.reportContext, transfer.initialContext = nil, nil
 }
 
 // endQ1TransferLocked ends the body of transfer, the transfer at key, after
@@ -473,7 +477,7 @@ func (b *Engine[C]) endQ1TransferLocked(r *pool.Message, key string, transfer *q
 	transfer.completionToken = string(r.Token())
 	transfer.unscheduled, transfer.unscheduledErr = false, nil
 	b.cancelQ1ReportLocked(key)
-	transfer.reportContext = nil
+	transfer.reportContext, transfer.initialContext = nil, nil
 	b.q1ReceiveBytes -= transfer.bytes
 	b.qReleaseBytes(transfer.bytes)
 	transfer.bytes = 0
@@ -585,6 +589,7 @@ func (b *Engine[C]) handleQBlock1(
 	transfer.token = bytes.Clone(r.Token())
 	if p.num == 0 {
 		transfer.initialToken = bytes.Clone(r.Token())
+		transfer.initialContext = newQ1ReportContext(r.Context())
 	}
 	transfer.lastValue = value
 	transfer.reportContext = newQ1ReportContext(r.Context())
@@ -894,6 +899,8 @@ func (b *Engine[C]) completeQ1(w *responsewriter.ResponseWriter[C], r *pool.Mess
 	b.q1ReceiveMu.Lock()
 	current := b.q1Receivers[key] == transfer
 	assembly := transfer.assembly
+	first := transfer.initialContext
+	transfer.initialContext = nil
 	b.q1ReceiveMu.Unlock()
 	if !current || assembly == nil {
 		return context.Canceled
@@ -903,21 +910,32 @@ func (b *Engine[C]) completeQ1(w *responsewriter.ResponseWriter[C], r *pool.Mess
 	// registered (registerCompletedQ1Observation).
 	var claim qObservationClaim
 	defer b.releaseQObservationClaim(&claim)
-	q2Request, err := b.prepareQ1ResponseRequest(w, r, transfer, assembly, remoteAddr, &claim, next)
+	q2Request, err := b.prepareQ1ResponseRequest(w, r, transfer, q1Body{assembly: assembly, first: first}, remoteAddr, &claim, next)
 	if err != nil {
 		return err
 	}
+	answered := q2Request.Context()
 	if err := b.completeQ1Response(w, r, transfer, q1ResponseRequest{request: q2Request, claim: &claim}, maxSZX, remoteAddr, next); err != nil {
 		return err
+	}
+	if observationidentity.FirstPayload(answered) != nil {
+		// The response answers the first payload too, whatever token it has.
+		w.Message().SetContext(answered)
 	}
 	return b.storeQ1Response(w, r, key, transfer)
 }
 
+// q1Body is a completed Q-Block1 body with the context of its first payload.
+type q1Body struct {
+	assembly *Assembly
+	first    q1ReportContext
+}
+
 func (b *Engine[C]) prepareQ1ResponseRequest(w *responsewriter.ResponseWriter[C], r *pool.Message,
-	transfer *q1ReceiveTransfer, assembly *Assembly, remoteAddr net.Addr, claim *qObservationClaim,
+	transfer *q1ReceiveTransfer, received q1Body, remoteAddr net.Addr, claim *qObservationClaim,
 	next func(*responsewriter.ResponseWriter[C], *pool.Message),
 ) (*pool.Message, error) {
-	body, err := assembly.ReadSeeker()
+	body, err := received.assembly.ReadSeeker()
 	if err != nil {
 		return nil, err
 	}
@@ -932,6 +950,7 @@ func (b *Engine[C]) prepareQ1ResponseRequest(w *responsewriter.ResponseWriter[C]
 	// Q-Block2 option.
 	if restoresInitialToken(r) {
 		request.SetToken(transfer.initialToken)
+		request.SetContext(observationidentity.WithFirstPayload(request.Context(), received.first.context()))
 	}
 	request.SetBody(body)
 	// The observation slot of a registration is decided before the handler
@@ -1001,7 +1020,7 @@ func (b *Engine[C]) prepareQBlock2Response(
 	claim *qObservationClaim, next func(*responsewriter.ResponseWriter[C], *pool.Message),
 ) error {
 	if observe, observeErr := q2Request.Observe(); observeErr == nil && observe == 0 {
-		b.CancelQBlockObservation(q2Request.Token(), remoteAddr)
+		b.cancelQObservationOf(q2Request, remoteAddr, false)
 	}
 	// The response is sent at the block size handleQBlock2 negotiates.
 	szx, err := b.q2ResponseSZX(q2Request, maxSZX)
@@ -1674,6 +1693,15 @@ func (b *Engine[C]) replayQ1CompletedUnlock(w *responsewriter.ResponseWriter[C],
 	var err error
 	if endErr == nil && transfer.response != nil {
 		replay = b.cc.AcquireMessage(r.Context())
+		// The token that names the observation of a registration (see
+		// prepareQ1ResponseRequest).
+		named := transfer.completionToken
+		if restoresInitialToken(r) {
+			named = string(transfer.initialToken)
+		}
+		if string(r.Token()) != named {
+			replay.SetContext(observationidentity.WithRepeatedAnswer(r.Context()))
+		}
 		err = transfer.response.Clone(replay)
 	}
 	b.q1ReceiveMu.Unlock()

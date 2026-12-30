@@ -122,7 +122,7 @@ func (s *q2BodyReceiver[C]) send(nums []int64, more, recovery bool) error {
 		}
 		offset += added
 		s.sentRequests++
-		err = s.exchange.Send(part)
+		err = sendRequest(s.exchange, part, s.sentRequests > 1)
 		s.b.cc.ReleaseMessage(part)
 		if err != nil {
 			return err

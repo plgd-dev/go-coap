@@ -82,3 +82,58 @@ func TestOSCORETCPPlaintextAllowlist(t *testing.T) {
 		})
 	}
 }
+
+// TestOSCORETCPPlaintextAllowlistSeparateResponse answers a plaintext request
+// that the allowlist accepted after its handler returned: the response is sent
+// only with the context of the request.
+func TestOSCORETCPPlaintextAllowlistSeparateResponse(t *testing.T) {
+	newProcessor := func(securityContext *oscore.Context) *oscore.Processor {
+		processor, err := oscore.NewProcessor(oscore.ProcessorConfig{
+			Contexts:           []*oscore.Context{securityContext},
+			PlaintextAllowlist: oscore.IsWellKnownEDHOC,
+		})
+		require.NoError(t, err)
+		return processor
+	}
+	clientContext, serverContext := newTCPOSCOREContextPair(t, "client", "server")
+	listener, err := coapNet.NewTCPListener("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	written := make(chan error, 2)
+	server := tcp.NewServer(
+		options.WithOSCORE(newProcessor(serverContext)),
+		options.WithHandlerFunc(func(w *responsewriter.ResponseWriter[*client.Conn], r *pool.Message) {
+			cc, token := w.Conn(), append(message.Token(nil), r.Token()...)
+			ctx := context.WithoutCancel(r.Context())
+			go func() {
+				time.Sleep(20 * time.Millisecond)
+				for _, ctx := range []context.Context{cc.Context(), ctx} {
+					resp := cc.AcquireMessage(ctx)
+					resp.SetCode(codes.Changed)
+					resp.SetToken(token)
+					resp.SetBody(bytes.NewReader([]byte("separate")))
+					written <- cc.WriteMessage(resp)
+					cc.ReleaseMessage(resp)
+				}
+			}()
+		}),
+	)
+	serverDone := make(chan error, 1)
+	go func() { serverDone <- server.Serve(listener) }()
+	t.Cleanup(func() {
+		server.Stop()
+		require.NoError(t, <-serverDone)
+	})
+	cc, err := tcp.Dial(listener.Addr().String(), options.WithOSCORE(newProcessor(clientContext)))
+	require.NoError(t, err)
+	defer func() { require.NoError(t, cc.Close()) }()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	resp, err := cc.Post(ctx, "/.well-known/edhoc", message.AppOctets, bytes.NewReader([]byte("message_1")))
+	require.ErrorIs(t, <-written, oscore.ErrOSCORERequired)
+	require.NoError(t, <-written)
+	require.NoError(t, err)
+	defer cc.ReleaseMessage(resp)
+	body, err := resp.ReadBody()
+	require.NoError(t, err)
+	require.Equal(t, "separate", string(body))
+}

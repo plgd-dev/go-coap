@@ -35,10 +35,8 @@ func RegisterRequestHandler[C responsewriter.Client](
 // token equals the request token (RFC 7252 section 5.3.2). Cleanup takes the
 // request error and returns it with recovery instructions if tokenless
 // requests become blocked. An error marked RequestNotSentError leaves
-// tokenless requests usable. The connections of this module mark that of a
-// retransmission, whose first datagram was sent, so that cleanup tells it
-// apart. Another caller must not pass a RequestNotSentError for a request of
-// which an earlier attempt was sent, but e.g. the error it wraps.
+// tokenless requests usable, so it must not be passed for a request of which
+// an earlier attempt was sent, but e.g. the error it wraps.
 func RegisterResponseHandler[C responsewriter.Client](
 	token message.Token,
 	tokenHandlers *coapSync.Map[string, func(*responsewriter.ResponseWriter[C], *pool.Message)],

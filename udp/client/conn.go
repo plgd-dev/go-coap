@@ -15,7 +15,10 @@ import (
 
 	"github.com/plgd-dev/go-coap/v3/internal/deregistration"
 	"github.com/plgd-dev/go-coap/v3/internal/observationinstance"
+	"github.com/plgd-dev/go-coap/v3/internal/otherexchange"
+	"github.com/plgd-dev/go-coap/v3/internal/protectedtokens"
 	"github.com/plgd-dev/go-coap/v3/internal/requestnotsent"
+	"github.com/plgd-dev/go-coap/v3/internal/responseadmission"
 	"github.com/plgd-dev/go-coap/v3/internal/unverifiedresponse"
 	"github.com/plgd-dev/go-coap/v3/internal/writecontext"
 	"github.com/plgd-dev/go-coap/v3/message"
@@ -42,6 +45,16 @@ import (
 
 // https://datatracker.ietf.org/doc/html/rfc7252#section-4.8.2
 const ExchangeLifetime = 247 * time.Second
+
+// MaxOSCOREProtectedTokens bounds the tokens of protected requests that a
+// connection remembers so that a response sent outside the handler's own
+// response, such as a separate response or a late notification, is protected
+// or refused rather than sent in plaintext (see WriteMessage): up to this many
+// requests that wait for a separate response, and as many whose exchange
+// ended. When more are needed, the oldest of that kind is forgotten; with
+// oscore.PlaintextDisabled, a response whose token is not remembered is
+// refused.
+const MaxOSCOREProtectedTokens = 1024
 
 var retransmissionRNG = pkgRand.NewRand(time.Now().UnixNano())
 
@@ -610,6 +623,16 @@ type Conn struct {
 	oscoreRequests            map[int32]udpOSCORERequest
 	oscoreResponses           map[int32]udpOSCOREResponse
 	oscoreObservations        map[string]udpOSCORERequestContext
+	// oscoreObservationGeneration is the generation of the observation
+	// stored last in oscoreObservations (see storeObservationLocked).
+	oscoreObservationGeneration uint64
+	// oscoreRequestArrivals numbers the requests in the order
+	// they arrive (see udpOSCORERequestContext.arrival).
+	oscoreRequestArrivals atomic.Uint64
+	// oscoreProtectedTokens remembers the tokens of protected requests
+	// whose responses may still be sent outside the handler's response (see
+	// protectObservationResponse).
+	oscoreProtectedTokens *protectedtokens.Records[udpPendingOSCOREResponse]
 	// oscoreWritingCarriers holds the exchanges of requests that carry EDHOC
 	// message_3 and whose finish function has not run yet (see
 	// releaseEDHOCMessage3CarriersLocked).
@@ -935,6 +958,7 @@ func newConn(session Session, cfg *Config, cfgOpts ConnOptions) *Conn {
 		oscoreRequests:                                make(map[int32]udpOSCORERequest),
 		oscoreResponses:                               make(map[int32]udpOSCOREResponse),
 		oscoreObservations:                            make(map[string]udpOSCORERequestContext),
+		oscoreProtectedTokens:                         protectedtokens.New[udpPendingOSCOREResponse](MaxOSCOREProtectedTokens, ExchangeLifetime),
 		errors:                                        cfg.Errors,
 		debug:                                         cfg.Debug,
 		msgIDMutex:                                    NewMutexMap(),
@@ -986,7 +1010,7 @@ func (cc *Conn) initializeQBlockwise(cfg *Config) {
 	limitParallelRequests := limitparallelrequests.New(cfg.LimitClientParallelRequests, cfg.LimitClientEndpointParallelRequests, cc.do, cc.doObserve,
 		limitparallelrequests.WithDestination(cc.RemoteAddr),
 		limitparallelrequests.WithBeforeWait(cc.handOffBeforeWait))
-	cc.observationHandler = observation.NewHandler(cc, cc.replacingReservedClassReplies(cfg.Handler), limitParallelRequests.Do)
+	cc.observationHandler = observation.NewHandler(cc, cc.separatingOtherExchanges(cc.replacingReservedClassReplies(cfg.Handler)), limitParallelRequests.Do)
 	cc.observationHandler.SetDebug(cc.debug)
 	cc.observationHandler.SetPeerEndpoint(cc.peerEndpoint)
 	cc.Client = client.New(cc, cc.observationHandler, cfg.GetToken, limitParallelRequests)
@@ -1671,7 +1695,7 @@ func (cc *Conn) writeMessageAsyncWithCleanup(req *pool.Message, midCleanup func(
 	cc.upsertMessageID(req)
 	midCleanup, forgetUnsentQNotification, err := cc.rememberAsyncQNotification(req, midCleanup)
 	if err != nil {
-		return err
+		return &client.RequestNotSentError{Err: err}
 	}
 	sent := false
 	defer func() {
@@ -1679,7 +1703,7 @@ func (cc *Conn) writeMessageAsyncWithCleanup(req *pool.Message, midCleanup func(
 			forgetUnsentQNotification()
 		}
 	}()
-	wireReq, releaseWireReq, err := cc.protectOutgoingRequest(req)
+	wireReq, releaseWireReq, notSent, err := cc.protectOutgoingMessage(req)
 	if err != nil {
 		return &client.RequestNotSentError{Err: err}
 	}
@@ -1687,6 +1711,23 @@ func (cc *Conn) writeMessageAsyncWithCleanup(req *pool.Message, midCleanup func(
 		defer func() { releaseWireReq(sent) }()
 	}
 	sent, err = cc.writeProtectedMessageAsync(wireReq, midCleanup, &cleanupTransferred)
+	return restoreIfNotSent(notSent, err)
+}
+
+// restoreIfNotSent calls notSent, the function protectOutgoingMessage returned
+// for a response, when err, an error wrapping client.RequestNotSentError,
+// tells that the response was certainly not sent: it failed before it was
+// registered for its acknowledgement, or before its first transmission was
+// written, which no retransmission precedes. Any other failed write may have
+// sent it, as may one left to retransmission, which counts as a lost datagram
+// (see leaveToRetransmission).
+//
+// It returns err, which also wraps oscore.ErrOSCORERequired when the exchange of
+// the response has ended although the response was not sent.
+func restoreIfNotSent(notSent func() bool, err error) error {
+	if notSent != nil && err != nil && !requestMayHaveBeenSent(err) && notSent() {
+		return errNotSentAndEnded(err)
+	}
 	return err
 }
 
@@ -1741,6 +1782,11 @@ func (cc *Conn) rememberAsyncQNotification(req *pool.Message, midCleanup func())
 // write of a confirmable message that is left to retransmission (see
 // leaveToRetransmission) counts as sent.
 func (cc *Conn) writeFirstTransmission(req *pool.Message) error {
+	// It is authorized, e.g. protected by OSCORE: a continuation may read
+	// the rest of its Block-wise transfer from now on.
+	if err := responseadmission.Admit(req.Context()); err != nil && req.HasOption(message.OSCORE) {
+		return &client.RequestNotSentError{Err: err}
+	}
 	err := cc.writeSessionMessage(req)
 	if err == nil || req.Type() == message.Confirmable && cc.leaveToRetransmission(req, err) {
 		return nil
@@ -1805,12 +1851,12 @@ func (cc *Conn) writeMessage(req *pool.Message) error {
 	respChan := make(chan error, 1)
 	forgetQNotification, err := cc.rememberQNotification(req)
 	if err != nil {
-		return err
+		return &client.RequestNotSentError{Err: err}
 	}
 	// The exchange ends when this returns, unless the notification is not
 	// sent at all; either way its record is no longer needed.
 	defer forgetQNotification()
-	wireReq, releaseWireReq, err := cc.protectOutgoingRequest(req)
+	wireReq, releaseWireReq, notSent, err := cc.protectOutgoingMessage(req)
 	if err != nil {
 		return &client.RequestNotSentError{Err: err}
 	}
@@ -1829,11 +1875,13 @@ func (cc *Conn) writeMessage(req *pool.Message) error {
 		notifyWaitForAcknowledge(respChan, responseErr)
 	}, respChan, nil)
 	if err != nil {
-		return &client.RequestNotSentError{Err: err}
+		return restoreIfNotSent(notSent, &client.RequestNotSentError{Err: err})
 	}
 	defer closeFn()
-	if err := cc.writeSessionMessage(wireReq); err != nil && !cc.leaveToRetransmission(wireReq, err) {
-		return fmt.Errorf(errFmtWriteRequest, err)
+	if err := cc.writeFirstTransmission(wireReq); err != nil {
+		// It is not retransmitted before its first write has ended, and no
+		// longer once this returns.
+		return restoreIfNotSent(notSent, err)
 	}
 	firstWriteEnded()
 	sent = true
@@ -1841,8 +1889,8 @@ func (cc *Conn) writeMessage(req *pool.Message) error {
 		// Unacknowledged, it gets no answer that would end the wait of
 		// requests held back until it is answered.
 		cc.abandonEDHOCMessage3(req.Token())
-		// A retransmission that was not sent does not undo the first send.
-		return fmt.Errorf(errFmtWriteRequest, &requestnotsent.AfterSendError{Err: err})
+		// Also when a retransmission was not sent: the first transmission was.
+		return fmt.Errorf(errFmtWriteRequest, requestnotsent.MaybeSent(err))
 	}
 	return nil
 }
@@ -1856,6 +1904,11 @@ func (cc *Conn) writeMessage(req *pool.Message) error {
 // is no longer needed, e.g. when the observation it registers ends.
 // Its body is read again for each block, so do not change, read or close it
 // until the final response came or the context is done.
+//
+// The error of a response, such as a notification, tells whether it was sent and
+// whether to write it again: see the table in docs/oscore/oscore.md. One wrapping
+// client.RequestNotSentError was not sent and may be written again from a new
+// message, unless it also wraps oscore.ErrOSCORERequired.
 func (cc *Conn) WriteMessage(req *pool.Message) error {
 	if codes.IsRequestClassCode(req.Code()) {
 		if err := limitparallelrequests.ValidateTokenlessObserve(req); err != nil {
@@ -1893,6 +1946,7 @@ func (cc *Conn) writeQBlockMessage(req *pool.Message) (bool, error) {
 	if req.HasOption(message.Block1) || req.HasOption(message.Block2) {
 		return true, blockwise.ErrInvalidOptionBlock1
 	}
+	defer cc.withoutOtherRequest(req)()
 	return true, cc.writeMessage(req)
 }
 
@@ -1943,6 +1997,13 @@ func (cc *Conn) writeOuterBlockwise(req *pool.Message) error {
 
 func (cc *Conn) writeBlockwise(req *pool.Message) error {
 	defer cc.withObservationRequestInfo(req)()
+	// Before the transfer of the later request could be replaced.
+	check := func() error { return cc.checkAnsweredRequest(req) }
+	if err := check(); err != nil {
+		return err
+	}
+	// Block-wise checks again once it found what the response supersedes.
+	defer responseadmission.Announce(req, check)()
 	return cc.blockWise.WriteMessage(req, cc.blockwiseSZX, cc.session.MaxMessageSize(), cc.peerEndpoint(), func(bwReq *pool.Message) error {
 		if bwReq.Options().HasOption(message.Block1) || bwReq.Options().HasOption(message.Block2) {
 			bwReq.SetMessageID(cc.GetMessageID())
@@ -2089,6 +2150,7 @@ func (cc *Conn) sendPong(w *responsewriter.ResponseWriter[*Conn], r *pool.Messag
 }
 
 func (cc *Conn) handle(w *responsewriter.ResponseWriter[*Conn], m *pool.Message) bool {
+	setReplyProtected(m.Context())
 	cc.forgetQNotificationsOnObserveRequest(m)
 	if m.IsSeparateMessage() {
 		// msg was processed by token handler - just drop it.
@@ -2412,24 +2474,24 @@ func (cc *Conn) outerBlockwiseProxyRequestHandler(next HandlerFunc) HandlerFunc 
 func (cc *Conn) outerBlockwiseOSCORERequestHandler(m *pool.Message, next HandlerFunc) HandlerFunc {
 	return func(rw *responsewriter.ResponseWriter[*Conn], rm *pool.Message) {
 		if !hasOSCORERequestContext(rm) {
-			processed, err := cc.processReassembledOuterOSCORERequest(rm, m.MessageID())
-			if err != nil {
-				cc.errors(err)
+			answered, ok := cc.unprotectReassembledOuterOSCORERequest(m, rm)
+			if !ok {
 				return
 			}
-			if !processed {
-				return
-			}
-			m.SetContext(rm.Context())
+			defer func() { answered(rw) }()
 			// The writer was created with the options of the outer request,
 			// which cannot carry No-Response: it is in the decrypted request.
 			rw.SetRequestOptions(rm.Options()...)
 		}
+		// The handler may take over rm with Hijack, and release or change it.
+		ctx, request := rm.Context(), handlerRequestOf(rm)
 		next(rw, rm)
-		if hasOSCORERequestContext(rm) {
-			cc.protectOuterBlockwiseResponse(rw, rm)
+		if hasOSCOREContext(ctx) {
+			cc.protectOuterBlockwiseResponse(ctx, rw, request)
 		}
-		m.SetContext(rm.Context())
+		if m != rm {
+			m.SetContext(ctx)
+		}
 	}
 }
 
@@ -2454,6 +2516,111 @@ func (cc *Conn) replacingReservedClassReplies(handler HandlerFunc) HandlerFunc {
 	}
 }
 
+// separatingOtherExchanges returns handler, wrapped so that a response to a
+// request which has the token of another exchange, such as a notification that
+// the handler set with SetMessage, is written as with WriteMessage: it is
+// protected for the exchange of its token, or refused, and its blocks are
+// served to that exchange. This happens before Q-Block and block-wise take it
+// for the response to the request, which the handler has then not answered. An
+// error is reported and keeps the connection. A response without a token
+// answers the request. One that the handler of a protected request set is
+// refused, never sent in plaintext, when its token belongs to no protected
+// exchange: it may be the answer to that request with a wrong token. The
+// message is sent under a new Message ID, confirmable or not as it says, or else
+// as the request. A confirmable one waits for its acknowledgement in another
+// goroutine. Without OSCORE, a response is sent as the handler set it.
+func (cc *Conn) separatingOtherExchanges(handler HandlerFunc) HandlerFunc {
+	if handler == nil {
+		return nil
+	}
+	return func(w *responsewriter.ResponseWriter[*Conn], r *pool.Message) {
+		if cc.oscoreProcessor == nil || !isRequestClassCode(r.Code()) {
+			handler(w, r)
+			return
+		}
+		protected, typ := hasOSCORERequestContext(r), r.Type()
+		exchange := otherexchange.Of(w, r, protected)
+		handler(w, r)
+		msg := otherexchange.Take(cc, w, exchange, func() bool { return cc.hasProtectedExchange(nil) })
+		if msg == nil {
+			if protected {
+				replaceReplyWithOSCOREOption(w, cc.errors)
+			}
+			return
+		}
+		cc.writeOtherExchange(msg, typ)
+	}
+}
+
+// writeOtherExchange writes and releases msg, a message of another exchange
+// that the handler of a request of type typ set; see separatingOtherExchanges.
+func (cc *Conn) writeOtherExchange(msg *pool.Message, typ message.Type) {
+	if err := otherexchange.Check(msg); err != nil {
+		cc.ReleaseMessage(msg)
+		cc.errors(fmt.Errorf(errFmtWriteResponse, err))
+		return
+	}
+	if msg.Type() != message.Confirmable && msg.Type() != message.NonConfirmable {
+		msg.SetType(message.NonConfirmable)
+		if typ == message.Confirmable {
+			msg.SetType(message.Confirmable)
+		}
+	}
+	msg.SetMessageID(cc.GetMessageID())
+	write := func() {
+		defer cc.ReleaseMessage(msg)
+		if err := cc.WriteMessage(msg); err != nil {
+			cc.errors(fmt.Errorf(errFmtWriteResponse, err))
+		}
+	}
+	if msg.Type() == message.Confirmable {
+		go write()
+		return
+	}
+	write()
+}
+
+// replyProtectedContextKey is the key of an *atomic.Bool in the context of a
+// protected request with Outer Block-wise. It tells that the connection handles
+// the request itself, and then protects the reply before processHandlerResponse
+// gets it: the OSCORE option of the reply is its own.
+type replyProtectedContextKey struct{}
+
+func setReplyProtected(requestContext context.Context) {
+	if mark, ok := requestContext.Value(replyProtectedContextKey{}).(*atomic.Bool); ok {
+		mark.Store(true)
+	}
+}
+
+func isReplyProtected(requestContext context.Context) bool {
+	mark, ok := requestContext.Value(replyProtectedContextKey{}).(*atomic.Bool)
+	return ok && mark.Load()
+}
+
+// replaceUnprotectedReplyWithOSCOREOption calls replaceReplyWithOSCOREOption
+// for the reply to a protected request, unless the connection protected it
+// already: the handler may not be that of the configuration.
+func (cc *Conn) replaceUnprotectedReplyWithOSCOREOption(requestContext context.Context, w *responsewriter.ResponseWriter[*Conn]) {
+	if hasOSCOREContext(requestContext) && !isReplyProtected(requestContext) {
+		replaceReplyWithOSCOREOption(w, cc.errors)
+	}
+}
+
+// replaceReplyWithOSCOREOption reports and replaces with 5.00 (Internal Server
+// Error) the reply in w that the handler of a protected request set with the
+// OSCORE option, e.g. one that came so from another server: it would be taken
+// for a reply that is protected already, and be sent as it is.
+func replaceReplyWithOSCOREOption(w *responsewriter.ResponseWriter[*Conn], report func(error)) {
+	msg := w.Message()
+	if !msg.IsModified() || !codes.IsResponseClassCode(msg.Code()) || !msg.HasOption(message.OSCORE) {
+		return
+	}
+	report(fmt.Errorf(errFmtWriteResponse, oscore.ErrNestedOSCOREOption))
+	msg.SetCode(codes.InternalServerError)
+	msg.ResetOptionsTo(nil)
+	msg.SetBody(nil)
+}
+
 // replaceReservedClassReply replaces the reply in w; see
 // replacingReservedClassReplies.
 func replaceReservedClassReply(w *responsewriter.ResponseWriter[*Conn], reqIsRequest bool, peer net.Addr, report func(error)) {
@@ -2471,8 +2638,44 @@ func replaceReservedClassReply(w *responsewriter.ResponseWriter[*Conn], reqIsReq
 	report(fmt.Errorf("cannot reply to %v with %v: a response needs a response code, %v is sent instead", peer, code, codes.InternalServerError))
 }
 
-func (cc *Conn) protectOuterBlockwiseResponse(rw *responsewriter.ResponseWriter[*Conn], req *pool.Message) {
-	oversized, err := cc.oscoreResponseExceedsOuterBlockwiseLimit(req, rw.Message())
+// unprotectReassembledOuterOSCORERequest unprotects rm, the request that the
+// Outer Block-wise blocks starting with m reassembled, and records it (see
+// rememberOSCORERequest). It reports whether rm is handled, and returns the
+// function to call with the response writer once the handler has run.
+func (cc *Conn) unprotectReassembledOuterOSCORERequest(m, rm *pool.Message) (answered func(*responsewriter.ResponseWriter[*Conn]), ok bool) {
+	processed, err := cc.processReassembledOuterOSCORERequest(rm, m.MessageID())
+	if err != nil {
+		cc.errors(err)
+		return nil, false
+	}
+	if !processed {
+		return nil, false
+	}
+	m.SetContext(rm.Context())
+	request := handlerRequestOf(rm)
+	exchange, protected, dispatch := cc.rememberOSCORERequest(rm.Context(), request, false)
+	if !dispatch {
+		cc.errors(fmt.Errorf("%v: dropped a plaintext request with the token of a protected exchange", cc.RemoteAddr()))
+		return nil, false
+	}
+	if cc.blockWise != nil {
+		cc.blockWise.RequestAccepted(rm, cc.peerEndpoint())
+	}
+	return func(rw *responsewriter.ResponseWriter[*Conn]) {
+		if protected && rw.Message().IsModified() && rw.Message().Code() != codes.Empty {
+			cc.endPendingOSCOREResponse(request.token, exchange, true)
+		}
+	}, true
+}
+
+// handlerRequestOf returns what rememberOSCORERequest needs of req.
+func handlerRequestOf(req *pool.Message) handlerRequest {
+	observe, err := req.Observe()
+	return handlerRequest{code: req.Code(), token: req.Token(), observe: observe, hasObserve: err == nil}
+}
+
+func (cc *Conn) protectOuterBlockwiseResponse(reqContext context.Context, rw *responsewriter.ResponseWriter[*Conn], req handlerRequest) {
+	oversized, err := cc.oscoreResponseExceedsOuterBlockwiseLimit(reqContext, rw.Message())
 	if err != nil {
 		cc.errors(fmt.Errorf("cannot size OSCORE response: %w", err))
 		clearResponse(rw.Message())
@@ -2484,7 +2687,7 @@ func (cc *Conn) protectOuterBlockwiseResponse(rw *responsewriter.ResponseWriter[
 		clearResponse(rw.Message())
 		rw.Message().SetCode(codes.RequestEntityTooLarge)
 	}
-	if err := cc.protectResponseForRequest(req, rw.Message()); err != nil {
+	if err := cc.protectResponseForRequestData(reqContext, req.token, req.observe, req.hasObserve, rw.Message()); err != nil {
 		cc.errors(fmt.Errorf("cannot protect response to reassembled OSCORE request: %w", err))
 		clearResponse(rw.Message())
 		return
@@ -3119,6 +3322,20 @@ func (cc *Conn) handleResponseWriteError(err error) {
 	cc.errors(fmt.Errorf(errFmtWriteResponse, err))
 }
 
+// handleHandlerWriteError handles err, if any, with which the write of the
+// message of a handler failed.
+func (cc *Conn) handleHandlerWriteError(err error) {
+	switch {
+	case err == nil:
+	case errors.Is(err, oscore.ErrOSCORERequired):
+		// A message with the token of another, protected exchange, which has
+		// ended: only that message is not sent.
+		cc.errors(fmt.Errorf(errFmtWriteResponse, err))
+	default:
+		cc.handleResponseWriteError(err)
+	}
+}
+
 func (cc *Conn) closeConnection() {
 	if errC := cc.Close(); errC != nil {
 		cc.errors(fmt.Errorf("cannot close connection: %w", errC))
@@ -3179,6 +3396,9 @@ func (cc *Conn) processReceivedMessageWithHandler(req *pool.Message, handler con
 		cc.messagePool.ReleaseMessageIfNotHijacked(req, generation)
 	}()
 	ctx, afterWrite := responsewriter.WithPostWriteCallbacks(req.Context())
+	if cc.oscoreOuterBlockwise && hasOSCOREContext(ctx) {
+		ctx = context.WithValue(ctx, replyProtectedContextKey{}, new(atomic.Bool))
+	}
 	req.SetContext(ctx)
 	request := handlerRequest{
 		code:       reqCode,
@@ -3199,13 +3419,44 @@ func (cc *Conn) processReceivedMessageWithHandler(req *pool.Message, handler con
 	defer func() {
 		cc.ReleaseMessage(w.Message())
 	}()
+	// Before the handler runs, so that a separate response that it starts is
+	// protected also when it is sent before the handler returns.
+	isRequest := isRequestCode(reqCode)
+	var (
+		requestExchange  oscore.Exchange
+		protectedRequest bool
+	)
+	if isRequest {
+		var dispatch bool
+		requestExchange, protectedRequest, dispatch = cc.rememberOSCORERequest(ctx, request, req.HasOption(message.OSCORE))
+		if !dispatch {
+			cc.errors(fmt.Errorf("%v: dropped a plaintext request with the token of a protected exchange", cc.RemoteAddr()))
+			return
+		}
+	}
 	handler(w, req)
 	// A handler that a processor passes in place of the configured one is
 	// not wrapped by replacingReservedClassReplies. Its reply with a code of
 	// a reserved class would fail to be sent as an unprotected request on an
 	// endpoint with OSCORE, and that failure closes the connection.
 	replaceReservedClassReply(w, isRequestCode(reqCode), cc.RemoteAddr(), cc.errors)
-	cc.processHandlerResponse(ctx, request, afterWrite, w)
+	// A response with code Empty is no response: a Confirmable request is
+	// then acknowledged with an Empty ACK, and the response may follow.
+	answered := w.Message().IsModified() && w.Message().Code() != codes.Empty
+	// The request stays pending until its response is protected and the
+	// observation that the response registers, ends or keeps is updated, so
+	// that a notification written meanwhile never finds the request answered
+	// without its observation. It ends before the response is written, as
+	// the peer may reuse the token once it has the response.
+	ended := !isRequest || !answered
+	endPending := func() {
+		if !ended {
+			ended = true
+			cc.endPendingOSCOREResponse(reqToken, requestExchange, protectedRequest)
+		}
+	}
+	cc.processHandlerResponse(ctx, request, afterWrite, w, endPending)
+	endPending()
 }
 
 type handlerRequest struct {
@@ -3225,6 +3476,7 @@ func (cc *Conn) processHandlerResponse(
 	req handlerRequest,
 	afterWrite func(),
 	w *responsewriter.ResponseWriter[*Conn],
+	beforeWrite func(),
 ) {
 	select {
 	case <-cc.Context().Done():
@@ -3244,6 +3496,7 @@ func (cc *Conn) processHandlerResponse(
 		}
 	}
 	if isRequestCode(req.code) {
+		cc.replaceUnprotectedReplyWithOSCOREOption(requestContext, w)
 		if !cc.protectRequestResponseOrFallback(requestContext, req, w.Message()) {
 			return
 		}
@@ -3262,7 +3515,7 @@ func (cc *Conn) processHandlerResponse(
 		// response, whatever message the handler set. A request continuation
 		// keeps the context of its exchange: ending that exchange abandons
 		// only it.
-		w.Message().SetContext(cc.Context())
+		w.Message().SetContext(context.WithValue(cc.Context(), handlerResponseContextKey{}, answersHandled(req, w.Message())))
 	}
 	if w.MessageReplaced() {
 		// The message may come from another connection: send it from the
@@ -3272,9 +3525,8 @@ func (cc *Conn) processHandlerResponse(
 	}
 	// Keep a control message the handler set on its own message.
 	cc.upsertReplyControlInformation(w.Message(), req.controlMessage)
-	if errW := cc.writeHandlerResponseForCode(req.code, w.Message(), afterWrite); errW != nil {
-		cc.handleResponseWriteError(errW)
-	}
+	beforeWrite()
+	cc.handleHandlerWriteError(cc.writeHandlerResponseForCode(req.code, w.Message(), afterWrite))
 }
 
 func (cc *Conn) writeHandlerResponse(req, response *pool.Message, afterWrite func()) error {
