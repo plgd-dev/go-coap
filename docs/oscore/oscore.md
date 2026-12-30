@@ -301,11 +301,13 @@ remembers; with `options.WithOSCOREOuterBlockwise()`, a refused Confirmable
 response with a Block option always gets a Reset. The discovery of a UDP server
 is sent without protection, so its plaintext responses are accepted: the server
 tells its connections their tokens with `AwaitsPlaintextResponse` of the UDP
-client configuration. Such a response must fit in one message: a server with
-OSCORE cannot ask for the rest of one sent in several blocks, so it refuses each
-block with `oscore.ErrOSCORERequired`. `PlaintextPolicy` is an endpoint-wide
-request policy. The UDP and TCP transport handlers receive the decrypted request
-without its outer OSCORE option, so handlers cannot use that option to identify
+client configuration. A Confirmable one that is repeated after the discovery
+ended, as its Empty ACK was lost, gets that ACK again and is not reported. Such
+a response must fit in one message: a server with OSCORE cannot ask for the rest
+of one sent in several blocks, so it refuses each block with
+`oscore.ErrOSCORERequired`. `PlaintextPolicy` is an endpoint-wide request
+policy. The UDP and TCP transport handlers receive the decrypted request without
+its outer OSCORE option, so handlers cannot use that option to identify
 protected requests. To enforce a per-resource policy on a mixed-mode endpoint,
 call `Processor.ProcessIncomingRequest` directly and check the returned context
 before dispatching: it is non-nil for a successfully authenticated OSCORE

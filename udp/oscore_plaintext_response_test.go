@@ -394,6 +394,76 @@ func TestOSCOREServerDiscoversWithoutProtection(t *testing.T) {
 	}
 }
 
+// TestOSCOREServerAcknowledgesRepeatedDiscoveryResponse checks that a device
+// whose Confirmable discovery response was accepted gets the Empty ACK again when
+// it repeats the response after the discovery ended.
+func TestOSCOREServerAcknowledgesRepeatedDiscoveryResponse(t *testing.T) {
+	for _, outer := range []bool{false, true} {
+		t.Run(fmt.Sprintf("outer=%v", outer), func(t *testing.T) {
+			var reported atomic.Int32
+			opts := []server.Option{
+				options.WithOSCORE(newUDPOSCOREProcessor(t, "server", "client", false)),
+				options.WithErrors(func(error) { reported.Add(1) }),
+			}
+			if outer {
+				opts = append(opts, options.WithOSCOREOuterBlockwise())
+			}
+			s, _ := startOSCOREUDPServer(t, opts...)
+			peer, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+			require.NoError(t, err)
+			defer func() { require.NoError(t, peer.Close()) }()
+			require.NoError(t, peer.SetDeadline(time.Now().Add(10*time.Second)))
+
+			// 2.05 Confirmable with the Message ID 0x1234, and its Empty ACK.
+			token := message.Token{1, 2, 3, 4, 5, 6, 7, 8}
+			response := append([]byte{0x48, byte(codes.Content), 0x12, 0x34}, token...)
+			ack := []byte{0x60, 0, 0x12, 0x34}
+			// exchange sends the response and returns the reply.
+			exchange := func(addr *net.UDPAddr) ([]byte, error) {
+				if _, writeErr := peer.WriteToUDP(response, addr); writeErr != nil {
+					return nil, writeErr
+				}
+				buffer := make([]byte, 1500)
+				n, _, readErr := peer.ReadFromUDP(buffer)
+				return buffer[:n], readErr
+			}
+			type result struct {
+				addr  *net.UDPAddr
+				reply []byte
+				err   error
+			}
+			first := make(chan result, 1)
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			go func() {
+				_, addr, readErr := peer.ReadFromUDP(make([]byte, 1500))
+				if readErr != nil {
+					first <- result{err: readErr}
+					return
+				}
+				reply, exchangeErr := exchange(addr)
+				first <- result{addr: addr, reply: reply, err: exchangeErr}
+				cancel()
+			}()
+			req := pool.NewMessage(ctx)
+			require.NoError(t, req.SetupGet("/oic/res", token))
+			req.SetType(message.NonConfirmable)
+			req.SetMessageID(message.GetMID())
+			var got atomic.Int32
+			require.NoError(t, s.DiscoveryRequest(req, peer.LocalAddr().String(), func(*client.Conn, *pool.Message) { got.Add(1) }))
+			accepted := <-first
+			require.NoError(t, accepted.err)
+			require.Equal(t, ack, accepted.reply)
+
+			reply, err := exchange(accepted.addr)
+			require.NoError(t, err)
+			require.Equal(t, ack, reply)
+			require.Equal(t, int32(1), got.Load())
+			require.Zero(t, reported.Load())
+		})
+	}
+}
+
 // TestOSCOREUDPUnprotectedErrorIsMarkedWithReplacedContext checks that a request
 // tells an unprotected error response from a protected one also when the
 // processor of received messages replaces their context.

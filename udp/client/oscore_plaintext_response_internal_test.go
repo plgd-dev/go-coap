@@ -253,6 +253,120 @@ func startTransferBetweenBlocks(t *testing.T, cc *Conn, token message.Token) {
 	})
 }
 
+// acknowledgeMessageID records that the message received with mid got an Empty
+// ACK.
+func acknowledgeMessageID(t *testing.T, cc *Conn, mid int32) {
+	t.Helper()
+	ack := cc.AcquireMessage(cc.Context())
+	defer cc.ReleaseMessage(ack)
+	setEmptyAcknowledgementMessage(ack, mid)
+	require.NoError(t, cc.addResponseToCache(mid, ack))
+}
+
+// receiveConfirmablePlaintext handles a Confirmable plaintext response with mid
+// and returns the only message sent for it.
+func receiveConfirmablePlaintext(t *testing.T, cc *Conn, token message.Token, mid int32, block2 []byte) *pool.Message {
+	t.Helper()
+	session, ok := cc.session.(*recordingSession)
+	require.True(t, ok)
+	before := session.writtenCount()
+	resp := newPlaintextResponse(cc, codes.Content, token)
+	resp.SetType(message.Confirmable)
+	resp.SetMessageID(mid)
+	if block2 != nil {
+		resp.SetOptionBytes(message.Block2, block2)
+	}
+	if !cc.processIncomingOSCOREMessage(resp, nil) {
+		cc.ProcessReceivedMessageWithHandler(resp, cc.handleReq)
+	}
+	require.Equal(t, before+1, session.writtenCount())
+	reply := session.lastWritten()
+	require.Equal(t, codes.Empty, reply.Code())
+	require.Equal(t, mid, reply.MessageID())
+	require.Empty(t, reply.Token())
+	return reply
+}
+
+// TestRepeatedPlaintextResponseIsAcknowledged checks that a plaintext response
+// that was accepted gets its Empty ACK again when it is repeated once it is no
+// longer expected, and is neither delivered again nor reported.
+func TestRepeatedPlaintextResponseIsAcknowledged(t *testing.T) {
+	const mid = 4242
+	token := message.Token{1, 2, 3}
+	for _, test := range []struct {
+		name  string
+		cache MessageCache
+		evict bool
+	}{
+		{name: "cached"},
+		{name: "evicted", cache: newMessageCacheWithLimit(1), evict: true},
+		{name: "custom cache", cache: newMapResponseCache()},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			cc, unmatched, refused := newPlaintextResponseConn(t, oscore.PlaintextDisabled, false, token)
+			if test.cache != nil {
+				cc.responseMsgCache = test.cache
+			}
+			require.Equal(t, message.Acknowledgement, receiveConfirmablePlaintext(t, cc, token, mid, nil).Type())
+			if test.evict {
+				acknowledgeMessageID(t, cc, mid+1)
+				require.Equal(t, responseEvictedEmptyAck, cc.responseStateOf(mid, time.Now()))
+			}
+			cc.awaitsPlaintextResponse = nil
+			for range 2 {
+				require.Equal(t, message.Acknowledgement, receiveConfirmablePlaintext(t, cc, token, mid, nil).Type())
+			}
+			require.Equal(t, int32(1), unmatched.Load())
+			require.Zero(t, refused.Load())
+
+			// Another message is no repeat.
+			require.Equal(t, message.Reset, receiveConfirmablePlaintext(t, cc, token, mid+2, nil).Type())
+			require.Equal(t, int32(1), unmatched.Load())
+			require.Equal(t, int32(1), refused.Load())
+		})
+	}
+}
+
+// TestRepeatedPlaintextBlockIsAcknowledged is
+// TestRepeatedPlaintextResponseIsAcknowledged for a response with Block2, which
+// Outer Block-wise gets before OSCORE does.
+func TestRepeatedPlaintextBlockIsAcknowledged(t *testing.T) {
+	const mid = 4242
+	token := message.Token{1, 2, 3}
+	for _, outer := range []bool{false, true} {
+		t.Run(fmt.Sprintf("outer %v", outer), func(t *testing.T) {
+			cc, unmatched, refused := newPlaintextResponseConn(t, oscore.PlaintextDisabled, outer, token)
+			for range 2 {
+				require.Equal(t, message.Acknowledgement, receiveConfirmablePlaintext(t, cc, token, mid, []byte{0x02}).Type())
+				cc.awaitsPlaintextResponse = nil
+			}
+			require.Equal(t, int32(1), unmatched.Load())
+			require.Zero(t, refused.Load())
+		})
+	}
+}
+
+// TestRepeatedAcknowledgmentWriteErrorIsReported checks that a failed write of
+// the repeated Empty ACK is reported.
+func TestRepeatedAcknowledgmentWriteErrorIsReported(t *testing.T) {
+	const mid = 4242
+	cc, _, refused := newPlaintextResponseConn(t, oscore.PlaintextDisabled, false, nil)
+	acknowledgeMessageID(t, cc, mid)
+	session, ok := cc.session.(*recordingSession)
+	require.True(t, ok)
+	writeErr := errors.New("write failed")
+	session.setWriteError(writeErr)
+	var reported []error
+	cc.errors = func(err error) { reported = append(reported, err) }
+	resp := newPlaintextResponse(cc, codes.Content, message.Token{1})
+	resp.SetType(message.Confirmable)
+	resp.SetMessageID(mid)
+	require.True(t, cc.processIncomingOSCOREMessage(resp, nil))
+	require.Len(t, reported, 1)
+	require.ErrorIs(t, reported[0], writeErr)
+	require.Zero(t, refused.Load())
+}
+
 // TestRefusedPlaintextResponseIsRejected checks that a refused Confirmable
 // plaintext response gets a Reset, so that the peer stops retransmitting it and
 // notifying, unless the peer could take the Reset for that of a protected
@@ -301,13 +415,34 @@ func TestRefusedPlaintextResponseIsRejected(t *testing.T) {
 			require.NoError(t, err)
 		}},
 		{name: "Message ID of an answered message", setup: func(cc *Conn, _ *pool.Message) {
-			answer := cc.AcquireMessage(cc.Context())
-			setEmptyAcknowledgementMessage(answer, mid)
+			answer := newPlaintextResponse(cc, codes.Content, token)
+			defer cc.ReleaseMessage(answer)
+			answer.SetType(message.Acknowledgement)
+			answer.SetMessageID(mid)
 			require.NoError(t, cc.addResponseToCache(mid, answer))
+		}},
+		{name: "Non-confirmable with the Message ID of an acknowledged message", setup: func(cc *Conn, resp *pool.Message) {
+			resp.SetType(message.NonConfirmable)
+			acknowledgeMessageID(t, cc, mid)
+		}},
+		{name: "Message ID of an acknowledged message, protected response required", setup: func(cc *Conn, _ *pool.Message) {
+			cc.oscoreRequiredResponses.Add(string(token), oscore.Exchange{}, time.Time{})
+			acknowledgeMessageID(t, cc, mid)
+		}},
+		{name: "Message ID of an answered message, custom cache", setup: func(cc *Conn, _ *pool.Message) {
+			cc.responseMsgCache = newMapResponseCache()
+			answer := newPlaintextResponse(cc, codes.Content, token)
+			defer cc.ReleaseMessage(answer)
+			answer.SetType(message.Acknowledgement)
+			answer.SetMessageID(mid)
+			require.NoError(t, cc.addResponseToCache(mid, answer))
+		}},
+		{name: "custom cache that cannot be read", reset: true, setup: func(cc *Conn, _ *pool.Message) {
+			cc.responseMsgCache = failingResponseCache{MessageCache: newMessageCache(), err: errors.New("cache read failed")}
 		}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			cc, unmatched, _ := newPlaintextResponseConn(t, oscore.PlaintextDisabled, false, message.Token{9})
+			cc, unmatched, refused := newPlaintextResponseConn(t, oscore.PlaintextDisabled, false, message.Token{9})
 			resp := newPlaintextResponse(cc, codes.Content, token)
 			resp.SetType(message.Confirmable)
 			resp.SetMessageID(mid)
@@ -317,8 +452,14 @@ func TestRefusedPlaintextResponseIsRejected(t *testing.T) {
 			session, ok := cc.session.(*recordingSession)
 			require.True(t, ok)
 			before := session.writtenCount()
+			var wantRefused int32 = 1
+			if resp.HasOption(message.OSCORE) {
+				// It is reported with another error.
+				wantRefused = 0
+			}
 			require.True(t, cc.processIncomingOSCOREMessage(resp, nil))
 			require.Zero(t, unmatched.Load())
+			require.Equal(t, wantRefused, refused.Load())
 			if !test.reset {
 				require.Equal(t, before, session.writtenCount())
 				return
@@ -439,6 +580,63 @@ func TestRefusedConfirmablePlaintextBlockIsReset(t *testing.T) {
 			require.Equal(t, codes.Empty, reply.Code())
 			require.Equal(t, messageID, reply.MessageID())
 		})
+	}
+}
+
+// TestRepeatedRefusedPlaintextBlockIsResetAgain checks that a refused block gets
+// a Reset each time it is received, also once the response is no longer expected.
+func TestRepeatedRefusedPlaintextBlockIsResetAgain(t *testing.T) {
+	const mid = 4242
+	token := message.Token{1, 2, 3}
+	for _, outer := range []bool{false, true} {
+		t.Run(fmt.Sprintf("outer %v", outer), func(t *testing.T) {
+			cc, unmatched, refused := newPlaintextResponseConn(t, oscore.PlaintextDisabled, outer, token)
+			for i := range 3 {
+				if i == 2 {
+					cc.awaitsPlaintextResponse = nil
+				}
+				require.Equal(t, message.Reset, receiveConfirmablePlaintext(t, cc, token, mid, []byte{0x0a}).Type())
+				require.Equal(t, int32(i)+1, refused.Load())
+			}
+			require.Zero(t, unmatched.Load())
+		})
+	}
+}
+
+// TestExpectedPlaintextBlockAcceptedLateIsRefused checks that a block of an
+// expected plaintext response is refused, not passed on as the whole response,
+// also when the response is accepted only after block-wise transfer handled it.
+func TestExpectedPlaintextBlockAcceptedLateIsRefused(t *testing.T) {
+	token := message.Token{1, 2, 3}
+	for _, unpaired := range []bool{false, true} {
+		for _, test := range []struct {
+			name     string
+			value    []byte
+			accepted bool
+		}{
+			{name: "whole", value: []byte{0x02}, accepted: true},
+			{name: "first of several", value: []byte{0x0a}},
+			{name: "last of several", value: []byte{0x12}},
+		} {
+			t.Run(fmt.Sprintf("%v, unpaired %v", test.name, unpaired), func(t *testing.T) {
+				cc, unmatched, refused := newPlaintextResponseConn(t, oscore.PlaintextDisabled, true, token)
+				resp := newPlaintextResponse(cc, codes.Content, token)
+				defer cc.ReleaseMessage(resp)
+				resp.SetOptionBytes(message.Block2, test.value)
+				handle := cc.handleResponse
+				if unpaired {
+					handle = cc.handleUnpairedBlock2Response
+				}
+				require.Equal(t, test.accepted, handle(responsewriter.New(cc.AcquireMessage(cc.Context()), cc), resp))
+				if test.accepted {
+					require.Equal(t, int32(1), unmatched.Load())
+					require.Zero(t, refused.Load())
+					return
+				}
+				require.Zero(t, unmatched.Load())
+				require.Equal(t, int32(1), refused.Load())
+			})
+		}
 	}
 }
 

@@ -2137,10 +2137,11 @@ func (cc *Conn) handle(w *responsewriter.ResponseWriter[*Conn], m *pool.Message)
 }
 
 // handlePlaintextResponse passes m, a plaintext response accepted as state, to
-// the UnmatchedResponseHandler, as it was received: block-wise transfer does not
-// see it. A part of the response to a request that was sent without protection is
-// refused instead, as the handler would take it for the whole response: the
-// connection protects every request, so it cannot ask for the rest.
+// the UnmatchedResponseHandler, as it was received. No request, observation or
+// transfer of the connection takes it: they are all protected. A part of the
+// response to a request that was sent without protection is refused instead, as
+// the handler would take it for the whole response: the connection protects
+// every request, so it cannot ask for the rest.
 func (cc *Conn) handlePlaintextResponse(w *responsewriter.ResponseWriter[*Conn], m *pool.Message, state responseprotection.State) bool {
 	if state == responseprotection.ExpectedPlaintext && isPartOfResponse(m) {
 		cc.errors(fmt.Errorf("%w: plaintext response in several blocks", oscore.ErrOSCORERequired))
@@ -2211,8 +2212,8 @@ func (cc *Conn) handleResponse(rw *responsewriter.ResponseWriter[*Conn], rm *poo
 }
 
 func (cc *Conn) handleResponseClass(rw *responsewriter.ResponseWriter[*Conn], rm *pool.Message) bool {
-	if plaintextResponseOf(rm).Plaintext() {
-		return cc.handleUnmatchedResponse(rw, rm, false, true)
+	if plaintext := plaintextResponseOf(rm); plaintext.Plaintext() {
+		return cc.handlePlaintextResponse(rw, rm, plaintext)
 	}
 	return cc.handleResponseClassWithRequestHandlers(rw, rm, true, false)
 }
@@ -2226,6 +2227,9 @@ func (cc *Conn) handleUnpairedBlock2Response(
 	}
 	if !codes.IsResponseClassCode(rm.Code()) {
 		return cc.observationHandler.HandleNotificationOrNext(rw, rm)
+	}
+	if plaintext := plaintextResponseOf(rm); plaintext.Plaintext() {
+		return cc.handlePlaintextResponse(rw, rm, plaintext)
 	}
 	// A Block2 response without a matching tracked request must not be claimed by
 	// a request handler alone. Keep peer-validated Observe and explicit unmatched
@@ -2295,10 +2299,6 @@ func (cc *Conn) handleUnmatchedResponse(
 		cc.debugf("udp receive: response observation dispatch: code=%v type=%v mid=%d token=%x", code, typ, messageID, token)
 	}
 	var matched bool
-	if plaintextResponseOf(rm).Plaintext() {
-		// The observations of the connection are protected.
-		checkObservationPeer, allowObservation = false, false
-	}
 	if checkObservationPeer {
 		matched = cc.observationHandler.HandleNotificationFrom(rm, cc.peerEndpoint())
 	} else if allowObservation {
@@ -4249,17 +4249,33 @@ func (cc *Conn) processIncomingOSCOREResponse(req *pool.Message, datagram []byte
 		}
 	}
 	if err := cc.unprotectIncomingResponse(req); err != nil {
-		if resetErr := cc.rejectRefusedPlaintextResponse(req); resetErr != nil {
-			cc.errors(fmt.Errorf("cannot reject plaintext response: %w", resetErr))
-		}
+		cc.refuseIncomingOSCOREResponse(req, err)
 		cc.ReleaseMessage(req)
-		cc.errors(fmt.Errorf("cannot unprotect OSCORE response: %w", err))
 		return true
 	}
 	if protectedConfirmable {
 		cc.recordIncomingOSCOREResponse(req.MessageID(), datagram)
 	}
 	return false
+}
+
+// refuseIncomingOSCOREResponse answers req, a response refused with err, if it
+// needs an answer, and reports err, unless req only repeats a plaintext response
+// that was accepted.
+func (cc *Conn) refuseIncomingOSCOREResponse(req *pool.Message, err error) {
+	if errors.Is(err, errUnexpectedPlaintextResponse) && req.Type() == message.Confirmable &&
+		cc.isAcknowledgedMessageID(req.MessageID()) {
+		// The Empty ACK of the accepted one was lost: it is sent again (RFC 7252
+		// section 4.2). A response with content is not repeated.
+		if ackErr := cc.retransmitCachedOSCOREAcknowledgment(req, true); ackErr != nil {
+			cc.errors(fmt.Errorf("cannot acknowledge duplicate plaintext response: %w", ackErr))
+		}
+		return
+	}
+	if resetErr := cc.rejectRefusedPlaintextResponse(req); resetErr != nil {
+		cc.errors(fmt.Errorf("cannot reject plaintext response: %w", resetErr))
+	}
+	cc.errors(fmt.Errorf("cannot unprotect OSCORE response: %w", err))
 }
 
 func (cc *Conn) processIncomingOSCORERequestMessage(req *pool.Message, datagram []byte) bool {

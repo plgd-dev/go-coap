@@ -724,6 +724,10 @@ func (cc *Conn) acceptUnprotectedResponse(resp *pool.Message, exchange udpOSCORE
 	return oscore.ErrOSCORERequired
 }
 
+// errUnexpectedPlaintextResponse refuses a plaintext response whose token is
+// that of no request, or no longer.
+var errUnexpectedPlaintextResponse = fmt.Errorf("%w: plaintext response to no request", oscore.ErrOSCORERequired)
+
 // acceptPlaintextResponse decides whether resp, a plaintext response whose
 // token has no exchange, may be handled, and marks it with the reason. This is
 // the one place that tells which tokens expect a plaintext response. A
@@ -740,10 +744,23 @@ func (cc *Conn) acceptPlaintextResponse(resp *pool.Message) error {
 	case cc.oscoreProcessor.PlaintextPolicy() != oscore.PlaintextDisabled:
 		accepted = responseprotection.UnsolicitedPlaintext
 	default:
-		return fmt.Errorf("%w: plaintext response to no request", oscore.ErrOSCORERequired)
+		return errUnexpectedPlaintextResponse
 	}
 	setResponseProtection(resp, accepted)
 	return nil
+}
+
+// isAcknowledgedMessageID reports whether the message received with mid was
+// answered with an Empty ACK that is still cached, or known to be evicted.
+func (cc *Conn) isAcknowledgedMessageID(mid int32) bool {
+	if cc.tracksResponses() {
+		return isEmptyAckState(cc.responseStateOf(mid, time.Now()))
+	}
+	// A custom cache tells only by a lookup.
+	cached := cc.AcquireMessage(cc.Context())
+	defer cc.ReleaseMessage(cached)
+	ok, err := cc.getResponseFromCache(mid, cached)
+	return ok && err == nil && cached.Type() == message.Acknowledgement && cached.Code() == codes.Empty
 }
 
 // rejectRefusedPlaintextResponse sends a Reset for resp, a plaintext response
@@ -790,7 +807,8 @@ func (cc *Conn) isTokenInUse(token message.Token) bool {
 // was handled and is still known.
 func (cc *Conn) isMessageIDReceived(mid int32) bool {
 	now := time.Now()
-	if cc.responseStateOf(mid, now) != responseUnknown {
+	// A custom cache tells only by a lookup.
+	if cc.responseStateOf(mid, now) != responseUnknown || cc.hasCachedResponse(mid) {
 		return true
 	}
 	cc.pendingMessagesMutex.Lock()
