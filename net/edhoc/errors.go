@@ -39,7 +39,9 @@ func (c ErrCode) String() string {
 var ErrWrongState = errors.New("edhoc: method called in the wrong state")
 
 // ErrUnknownCredential is returned by a Config.PeerCredential function when
-// the peer refers to a credential this side does not have.
+// the peer refers to a credential this side does not have. It is only for a type
+// of ID_CRED that this side supports (RFC 9528, Section 6.4): return another
+// error for one it does not support.
 var ErrUnknownCredential = errors.New("edhoc: unknown credential")
 
 // An Error is a failure found while processing an EDHOC message. The session
@@ -74,6 +76,17 @@ func (e *Error) Error() string {
 }
 
 func (e *Error) Unwrap() error { return e.err }
+
+// without returns e, or a copy of it with ErrCodeUnspecified when e has code,
+// which must not be sent in reply to the message being processed.
+func (e *Error) without(code ErrCode) *Error {
+	if e.Code != code {
+		return e
+	}
+	c := *e
+	c.Code, c.Suites = ErrCodeUnspecified, nil
+	return &c
+}
 
 func failf(format string, args ...any) *Error {
 	return &Error{Code: ErrCodeUnspecified, Info: fmt.Sprintf(format, args...)}
@@ -114,16 +127,17 @@ func (e *PeerError) Error() string {
 // ErrorMessage returns the EDHOC error message to send to the peer after err,
 // or nil if no error message should be sent. Only errors of type *Error get a
 // reply; misuse of the API and errors received from the peer do not. An
-// Error with Code 0, which means success, or ErrCodeWrongSelectedSuite without
-// Suites, since SUITES_R cannot be empty, is sent as ErrCodeUnspecified.
+// Error with a Code other than those of this package, such as 0, which means
+// success, or with ErrCodeWrongSelectedSuite without Suites, since SUITES_R
+// cannot be empty, is sent as ErrCodeUnspecified.
 func ErrorMessage(err error) []byte {
 	var e *Error
 	if !errors.As(err, &e) {
 		return nil
 	}
-	code := e.Code
-	if code == 0 || code == ErrCodeWrongSelectedSuite && len(e.Suites) == 0 {
-		code = ErrCodeUnspecified
+	code := ErrCodeUnspecified
+	if e.Code == ErrCodeUnknownCredential || e.Code == ErrCodeWrongSelectedSuite && len(e.Suites) > 0 {
+		code = e.Code
 	}
 	b := cbor.AppendInt(nil, int64(code))
 	switch code {

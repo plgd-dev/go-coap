@@ -44,6 +44,18 @@ func (h *handshake) erase() {
 	h.eph, h.prk2e, h.prk3e2m, h.prk4e3m = nil, nil, nil, nil
 }
 
+// eraseAfterMessage2 drops PRK_2e, and the ephemeral key unless message_3 needs
+// it (RFC 9528, Section 9.8). PRK_3e2m is PRK_2e when the Responder signs.
+func (h *handshake) eraseAfterMessage2(keepEphemeral bool) {
+	if !h.cfg.Method.responderSigns() {
+		clear(h.prk2e)
+	}
+	h.prk2e = nil
+	if !keepEphemeral {
+		h.eph = nil
+	}
+}
+
 // eraseBeforeMessage4 drops the keying material that message_4 does not need.
 // PRK_3e2m and PRK_2e may share memory with PRK_4e3m, which is kept.
 func (h *handshake) eraseBeforeMessage4() {
@@ -167,7 +179,8 @@ func (h *handshake) lookupPeer(ctx context.Context, id IDCred, ead []EAD, ownCon
 	}
 	var appErr *Error
 	if errors.As(err, &appErr) {
-		return nil, appErr
+		// Only message_1 may be answered with it (RFC 9528, Section 6.3).
+		return nil, appErr.without(ErrCodeWrongSelectedSuite)
 	}
 	if err != nil {
 		return nil, wrapf(err, "looking up the peer credential")

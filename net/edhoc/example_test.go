@@ -40,6 +40,9 @@ func Example() {
 	// the ID_CRED it is sent.
 	known := map[edhoc.IDCred]edhoc.Credential{credI.ID: credI, credR.ID: credR}
 	lookUp := func(_ context.Context, p *edhoc.PeerInfo) (edhoc.Credential, error) {
+		if _, ok := p.ID.KeyID(); !ok {
+			return edhoc.Credential{}, errors.New("only credentials identified by kid are supported")
+		}
 		c, ok := known[p.ID]
 		if !ok {
 			return edhoc.Credential{}, edhoc.ErrUnknownCredential
@@ -201,7 +204,7 @@ func ExampleNewX509() {
 	verify := func(_ context.Context, p *edhoc.PeerInfo) (edhoc.Credential, error) {
 		chain, ok := p.ID.X5Chain()
 		if !ok {
-			return edhoc.Credential{}, edhoc.ErrUnknownCredential
+			return edhoc.Credential{}, errors.New("only credentials sent as x5chain are supported")
 		}
 		leaf, err := x509.ParseCertificate(chain[0])
 		if err != nil {

@@ -92,6 +92,8 @@ func (r *Responder) writeMessage2(ead []EAD) ([]byte, error) {
 	clear(keystream)
 
 	h.th3 = thNext(h.suite, h.th2, pt, cred.Raw)
+	// G_IY needs the ephemeral key when the Initiator uses static DH.
+	h.eraseAfterMessage2(!h.cfg.Method.initiatorSigns())
 	return cbor.AppendBytes(nil, body), nil
 }
 
@@ -204,5 +206,6 @@ func (i *Initiator) readMessage2(ctx context.Context, msg []byte) ([]EAD, error)
 		return nil, err
 	}
 	h.th3 = thNext(h.suite, h.th2, pt, h.peer.Raw)
+	h.eraseAfterMessage2(false)
 	return accepted, nil
 }

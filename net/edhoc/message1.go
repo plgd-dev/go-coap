@@ -99,7 +99,8 @@ func (h *handshake) useGetConfig(ctx context.Context, get func(context.Context, 
 	}
 	var appErr *Error
 	if errors.As(err, &appErr) {
-		return appErr
+		// message_1 refers to no credential (RFC 9528, Section 6.4).
+		return appErr.without(ErrCodeUnknownCredential)
 	}
 	if err != nil {
 		return wrapf(err, noConfigInfo)

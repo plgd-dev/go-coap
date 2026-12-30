@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/ecdh"
 	"crypto/rand"
+	"errors"
 	"fmt"
 	"log"
 	"time"
@@ -42,6 +43,9 @@ func exampleParty(kid byte) (*edhoc.Config, edhoc.Credential) {
 // trust makes cfg accept only the peer credential cred.
 func trust(cfg *edhoc.Config, cred edhoc.Credential) {
 	cfg.PeerCredential = func(_ context.Context, p *edhoc.PeerInfo) (edhoc.Credential, error) {
+		if _, ok := p.ID.KeyID(); !ok {
+			return edhoc.Credential{}, errors.New("only credentials identified by kid are supported")
+		}
 		if !p.ID.Equal(cred.ID) {
 			return edhoc.Credential{}, edhoc.ErrUnknownCredential
 		}

@@ -17,13 +17,13 @@ One MUST was violated, in the CoAP adapter: the Responder answered a received ED
 | B-1 | high | 9528 §6, §6.1 | CoAP Responder answers a received error message (also ERR_CODE 0) with ERR_CODE 1 | #910 | fixed in #910 |
 | B-2 | medium | 9528 §5.3.3, §5.5.3; 9668 §4.1.3 | CoAP Initiator never sends an error message (message_2/message_4 failure, C_R == C_I) | #910 | fixed in #910 |
 | C-1 | low–medium | 9668 §3.3.1 step 1 | EDHOC option without OSCORE gets no 4.00 under PlaintextDisabled without OSCORE error responses, or for NON | #824 | fixed in #824 |
-| D-1 | low–medium | 9528 §9.8 | Ephemeral keys and PRK_2e kept after their last use | #862 | open |
+| D-1 | low–medium | 9528 §9.8 | Ephemeral keys and PRK_2e kept after their last use | #862 | fixed in #915 |
 | D-2 | low–medium | RFC 9052 §7.1; 9528 §9.2 | COSE_Key `alg`/`key_ops` ignored; a key declared for ECDH is accepted for signatures and vice versa | #861 | fixed in #937 |
 | C-3 | low | 9528 §3.3, A.2.3; 9668 §4.1.1 | Peer connection ID length checked only after the handshake (5.00 instead of 4.00) | #910 | fixed in #910 |
-| B-3 | low | 9528 §6.3, Table 3 | Application error codes passed through unrestricted (code 2 after message_1, code 3 at message_1, reserved codes) | #862 | open |
+| B-3 | low | 9528 §6.3, Table 3 | Application error codes passed through unrestricted (code 2 after message_1, code 3 at message_1, reserved codes) | #862 | fixed in #915 |
 | B-4 | low | 9528 §5.2.3, §9.2 | X25519 low-order G_X detected only when writing message_2 | #862 | open |
 | B-5 | low | 9528 §5.1 | Error message after a completed session when the OSCORE context cannot be added | #910 | fixed in #910 |
-| B-6 | low | 9528 §6.4 | ERR_CODE 3 not excluded for unsupported ID_CRED types; the example does it | #862 | open |
+| B-6 | low | 9528 §6.4 | ERR_CODE 3 not excluded for unsupported ID_CRED types; the example does it | #862 | fixed in #915 |
 | C-4 | low | 9668 §3.3.1 step 4 | Combined request with message_4 configured does not abort the pending session | #910 | fixed in #910 |
 | C-5 | low | 9668 §3.3.1 | Combined request failure may carry ERR_CODE 3 or an application code instead of 1 | #911 | fixed in #911 |
 | D-3 | low | 9360 §2; 9528 §9.3 | x5t always SHA-256/64; no parser for a received x5t | #861 | open |

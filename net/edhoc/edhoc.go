@@ -171,14 +171,17 @@ type Config struct {
 
 	// PeerCredential returns the peer's credential for the ID_CRED field it
 	// sent, or an error wrapping ErrUnknownCredential if there is no such
-	// credential. It is called during ReadMessage2 on the Initiator and
+	// credential, but another error if the type of the ID_CRED is not
+	// supported. It is called during ReadMessage2 on the Initiator and
 	// ReadMessage3 on the Responder, with the context passed to them, before
 	// the peer has been authenticated, so nothing in p is proof of anything.
 	// The returned credential is the one the peer must then prove it holds
 	// the key for. Its Raw and PublicKey are copied after the callback
 	// returns, so they must not be modified until the ReadMessage2 or
 	// ReadMessage3 call that asked for them returns.
-	// An *Error returned here is the one ErrorMessage sends to the peer.
+	// An *Error returned here is the one ErrorMessage sends to the peer, with
+	// ErrCodeUnspecified in place of ErrCodeWrongSelectedSuite, which only a
+	// reply to message_1 may have.
 	PeerCredential func(ctx context.Context, p *PeerInfo) (Credential, error)
 
 	// EADLabels lists the absolute values of the EAD labels the application
@@ -195,7 +198,8 @@ type Config struct {
 	// only Suites from this Config, for cipher suite negotiation, and ignores
 	// the GetConfig field of the returned Config. An Initiator ignores
 	// GetConfig. An *Error returned by GetConfig is the one ErrorMessage
-	// sends to the peer.
+	// sends to the peer, with ErrCodeUnspecified in place of
+	// ErrCodeUnknownCredential, as message_1 refers to no credential.
 	GetConfig func(ctx context.Context, m *Message1Info) (*Config, error)
 }
 

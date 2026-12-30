@@ -247,6 +247,15 @@ func newPair(t *testing.T) (*Initiator, *Responder, *Config, *Config) {
 // The connection identifiers newPair uses.
 var pairCI, pairCR = []byte{0x0e}, []byte{0xab, 0xcd}
 
+// checkErasedAfterMessage2 checks that h keeps no key that is not needed after
+// message_2: ephemeral tells whether message_3 needs the ephemeral key.
+func checkErasedAfterMessage2(t *testing.T, h *handshake, ephemeral bool) {
+	t.Helper()
+	if h.prk2e != nil || (h.eph != nil) != ephemeral {
+		t.Fatalf("after message_2: PRK_2e kept: %t, ephemeral key kept: %t, want false, %t", h.prk2e != nil, h.eph != nil, ephemeral)
+	}
+}
+
 func run(t *testing.T, i *Initiator, r *Responder, ead1, ead2, ead3 []EAD) error {
 	t.Helper()
 	msg1, err := i.WriteMessage1(ead1...)
@@ -260,9 +269,11 @@ func run(t *testing.T, i *Initiator, r *Responder, ead1, ead2, ead3 []EAD) error
 	if err != nil {
 		return err
 	}
+	checkErasedAfterMessage2(t, &r.h, !r.h.cfg.Method.initiatorSigns())
 	if _, err = i.ReadMessage2(t.Context(), msg2); err != nil {
 		return err
 	}
+	checkErasedAfterMessage2(t, &i.h, false)
 	msg3, err := i.WriteMessage3(ead3...)
 	if err != nil {
 		return err
@@ -775,6 +786,25 @@ func TestKeysErased(t *testing.T) {
 	}
 }
 
+// PRK_2e is overwritten after message_2, unless PRK_3e2m shares its memory.
+func TestPRK2eCleared(t *testing.T) {
+	for m := MethodSignSign; m <= MethodStaticStatic; m++ {
+		prk2e := []byte{1, 2, 3}
+		h := &handshake{cfg: &Config{Method: m}, prk2e: prk2e, prk3e2m: []byte{4, 5, 6}}
+		if m.responderSigns() {
+			h.prk3e2m = prk2e
+		}
+		want := bytes.Clone(h.prk3e2m)
+		h.eraseAfterMessage2(false)
+		if !bytes.Equal(h.prk3e2m, want) {
+			t.Errorf("method %d: PRK_3e2m = %x, want %x", m, h.prk3e2m, want)
+		}
+		if !m.responderSigns() && !bytes.Equal(prk2e, make([]byte, 3)) {
+			t.Errorf("method %d: PRK_2e was not cleared", m)
+		}
+	}
+}
+
 func TestHandshakeClose(t *testing.T) {
 	i, r, _, _ := newPair(t)
 	msg1, _ := i.WriteMessage1()
@@ -1123,6 +1153,53 @@ func TestApplicationErrorFromCallbacks(t *testing.T) {
 	var pe *PeerError
 	if perr := parseErrorMessage(ErrorMessage(err)); !errors.As(perr, &pe) || pe.Info != "credential revoked" {
 		t.Fatalf("error message after PeerCredential's *Error parsed as %v", perr)
+	}
+}
+
+// An ERR_CODE that must not answer the message being processed is replaced,
+// without changing the application's *Error.
+func TestApplicationErrorCodeNotAllowed(t *testing.T) {
+	const info = "app"
+	want := ErrorMessage(&Error{Code: ErrCodeUnspecified, Info: info})
+	i, r, cfgI, _ := newPair(t)
+	msg1, err := i.WriteMessage1()
+	if err != nil {
+		t.Fatal(err)
+	}
+	unknown := &Error{Code: ErrCodeUnknownCredential, Info: info}
+	r1, err := NewResponder(&Config{
+		Suites:    []Suite{Suite2},
+		GetConfig: func(context.Context, *Message1Info) (*Config, error) { return nil, unknown },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = r1.ReadMessage1(t.Context(), msg1)
+	if got := ErrorMessage(err); !bytes.Equal(got, want) {
+		t.Errorf("error message after code 3 from GetConfig = %x, want %x", got, want)
+	}
+
+	suite := &Error{Code: ErrCodeWrongSelectedSuite, Info: info, Suites: []Suite{Suite2}}
+	cfgI.PeerCredential = func(context.Context, *PeerInfo) (Credential, error) { return Credential{}, suite }
+	if _, err = r.ReadMessage1(t.Context(), msg1); err != nil {
+		t.Fatal(err)
+	}
+	msg2, err := r.WriteMessage2(pairCR)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = i.ReadMessage2(t.Context(), msg2)
+	if got := ErrorMessage(err); !bytes.Equal(got, want) {
+		t.Errorf("error message after code 2 from PeerCredential = %x, want %x", got, want)
+	}
+	if unknown.Code != ErrCodeUnknownCredential || suite.Code != ErrCodeWrongSelectedSuite || len(suite.Suites) != 1 {
+		t.Error("the error of the application was changed")
+	}
+
+	for _, code := range []ErrCode{-1, 4, 100} {
+		if got := ErrorMessage(&Error{Code: code, Info: info}); !bytes.Equal(got, want) {
+			t.Errorf("error message of code %d = %x, want %x", code, got, want)
+		}
 	}
 }
 
