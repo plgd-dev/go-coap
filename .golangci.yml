@@ -150,7 +150,7 @@ linters:
         text: 'avoid package names that conflict with Go standard library package names'
       - linters:
           - staticcheck
-        path: '^(dtls/client\.go|dtls/client_test\.go|dtls/clientoptions\.go|dtls/server_test\.go|dtls/example_test\.go|net/dtlslistener\.go|net/dtlsoptions\.go)$'
+        path: '^(dtls/client\.go|dtls/client_test\.go|dtls/clientoptions\.go|dtls/server_test\.go|dtls/example_test\.go|dtls/oversized_datagram_test\.go|net/dtlslistener\.go|net/dtlspacketlistener\.go|net/dtlsoptions\.go)$'
         text: 'SA1019: github\.com/pion/dtls/v3\.(Config|Dial) is deprecated'
       # Tests keep covering the deprecated pion/dtls v3 API of go-coap.
       - linters:

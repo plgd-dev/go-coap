@@ -144,6 +144,8 @@ failed, the server reports the error and waits before the next accept: 5 ms,
 doubling up to 1 s, reset by a successful accept. pion/dtls serves all peers
 over that one socket, and once it fails, its read loop ends for good: retrying
 does not recover it, so the server must be restarted with a new listener.
+A datagram larger than the read buffer is not such a failure: it is dropped or
+truncated, depending on the system, and the listener goes on.
 An error that matches `coapnet.ErrListenerIsClosed` means that the listener is
 closed and ends `Serve`, unless it is a `coapnet.DTLSAcceptError` or a
 `coapnet.DTLSConnectionAttemptError`.

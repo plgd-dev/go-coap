@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"runtime"
 
 	dtls "github.com/pion/dtls/v3"
 	piondtlsv4 "github.com/pion/dtls/v4"
@@ -59,6 +60,12 @@ func (e *DTLSConnectionAttemptError) Unwrap() error {
 	return e.Err
 }
 
+// ownDTLSPacketListener selects dtlsPacketListener for pion/dtls v3. On Windows
+// the listener of pion/dtls v3 ends for good when it reads a datagram larger
+// than its read buffer. Other systems truncate such a datagram, so they keep
+// the listener of pion. It is a variable only for tests.
+var ownDTLSPacketListener = runtime.GOOS == "windows"
+
 // newNetDTLSListener is the internal helper for the legacy *dtls.Config-based path.
 //
 // Deprecated: use newNetDTLSListenerWithOptions instead.
@@ -67,11 +74,15 @@ func newNetDTLSListener(network string, addr string, dtlsCfg *dtls.Config) (net.
 	if err != nil {
 		return nil, fmt.Errorf("cannot resolve address: %w", err)
 	}
-	dtls, err := dtls.Listen(network, a, dtlsCfg)
+	listen := dtls.Listen
+	if ownDTLSPacketListener {
+		listen = listenDTLS
+	}
+	l, err := listen(network, a, dtlsCfg)
 	if err != nil {
 		return nil, fmt.Errorf("cannot create new net dtls listener: %w", err)
 	}
-	return dtls, nil
+	return l, nil
 }
 
 func newNetDTLSListenerWithOptions(network string, addr string, dtlsOpts DTLSServerOptions) (net.Listener, error) {
@@ -79,7 +90,11 @@ func newNetDTLSListenerWithOptions(network string, addr string, dtlsOpts DTLSSer
 	if err != nil {
 		return nil, fmt.Errorf("cannot resolve address: %w", err)
 	}
-	l, err := dtls.ListenWithOptions(network, a, dtlsOpts.opts...)
+	listen := dtls.ListenWithOptions
+	if ownDTLSPacketListener {
+		listen = listenDTLSWithOptions
+	}
+	l, err := listen(network, a, dtlsOpts.opts...)
 	if err != nil {
 		return nil, fmt.Errorf("cannot create new net dtls listener: %w", err)
 	}
