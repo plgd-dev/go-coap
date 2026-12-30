@@ -420,6 +420,14 @@ func (s *q2BodyReceiver[C]) receive() (*pool.Message, error) {
 	return receiveQBlockResponseTo(s.req, s.exchange, s.receiveDeadline, s.b.cc.ReleaseMessage, s.isLateNotification)
 }
 
+// debugf reports a step of the Q-Block2 body receiver with the token of its
+// request.
+func (s *q2BodyReceiver[C]) debugf(format string, args ...any) {
+	if s.b.debug != nil {
+		s.b.debugf("qblock: Q-Block2 token=%x "+format, append([]any{s.req.Token()}, args...)...)
+	}
+}
+
 func (s *q2BodyReceiver[C]) recover(receiveErr error) error {
 	if s.req.Context().Err() != nil {
 		return s.req.Context().Err()
@@ -431,6 +439,7 @@ func (s *q2BodyReceiver[C]) recover(receiveErr error) error {
 		return receiveErr
 	}
 	if !s.partialExpires.IsZero() && !s.partialExpires.After(time.Now()) {
+		s.debugf("incomplete: partial body expired at %v, retries=%d", s.partialExpires, s.retries)
 		return ErrQBlockIncomplete
 	}
 	if s.abandoned {
@@ -439,10 +448,12 @@ func (s *q2BodyReceiver[C]) recover(receiveErr error) error {
 		return nil
 	}
 	if s.retries >= s.b.config.NonMaxRetransmit {
+		s.debugf("recovery exhausted after %d retries", s.retries)
 		return fmt.Errorf("Q-Block2 recovery: %w: %w", ErrQBlockRecoveryExhausted, receiveErr)
 	}
 	s.retries++
 	if s.assembly == nil {
+		s.debugf("no payload received, retry=%d repeatable=%v", s.retries, s.repeatable)
 		if !s.repeatable {
 			return nil
 		}
@@ -450,9 +461,11 @@ func (s *q2BodyReceiver[C]) recover(receiveErr error) error {
 	}
 	nums := qMissingSet(s.assembly.missingSet(s.b.config.MaxPayloads), s.b.config.MaxPayloads)
 	if len(nums) == 0 {
+		s.debugf("incomplete: no missing payload to request, retry=%d", s.retries)
 		return ErrQBlockIncomplete
 	}
 	s.requestedSet = nums[0] / s.b.config.MaxPayloads
+	s.debugf("requesting missing payloads %v, retry=%d", nums, s.retries)
 	return s.send(nums, false, true)
 }
 
@@ -633,6 +646,10 @@ func (s *q2BodyReceiver[C]) add(response *pool.Message, num int64, more bool) (b
 		return false, false, ErrQBlockTooLarge
 	}
 	complete, duplicate, err := s.assembly.Add(num, more, payload)
+	if s.b.debug != nil {
+		s.b.debugf("qblock: Q-Block2 token=%x received payload %d on token=%x more=%v complete=%v duplicate=%v err=%v",
+			s.req.Token(), num, response.Token(), more, complete, duplicate, err)
+	}
 	if duplicate || err != nil {
 		s.b.qReleaseBytes(cost)
 	} else {
@@ -936,6 +953,10 @@ func (s *q2BodyReceiver[C]) handleUnblockedResponse(response *pool.Message) (*po
 		result, err := s.unblocked(response)
 		return result, true, err
 	default:
+		if s.b.debug != nil {
+			s.b.debugf("qblock: Q-Block2 token=%x incomplete: error response code=%v on body token=%x",
+				s.req.Token(), response.Code(), response.Token())
+		}
 		s.b.cc.ReleaseMessage(response)
 		return nil, true, ErrQBlockIncomplete
 	}

@@ -15,16 +15,18 @@ import (
 )
 
 type q1BodySender[C Client] struct {
-	b               *Engine[C]
-	request         *pool.Message
-	sender          *Sender
-	exchange        Exchange
-	tag             []byte
-	size            uint32
-	szx             SZX
-	blockCount      int64
-	attempts        map[int64]int
-	sentRequests    int
+	b            *Engine[C]
+	request      *pool.Message
+	sender       *Sender
+	exchange     Exchange
+	tag          []byte
+	size         uint32
+	szx          SZX
+	blockCount   int64
+	attempts     map[int64]int
+	sentRequests int
+	// sent tells that a payload may have reached the peer.
+	sent            bool
 	next            int64
 	retries         int
 	pendingRecovery []int64
@@ -75,7 +77,13 @@ func (b *Engine[C]) DoQBlock1(r *pool.Message, szx SZX, maxBodySize int64,
 	if r.Type() == message.Confirmable {
 		s.delay = 0
 	}
-	return s.run()
+	response, err := s.run()
+	if s.sent {
+		// Only a later payload, or a request for the rest of the response,
+		// was not sent.
+		err = requestnotsent.MaybeSent(err)
+	}
+	return response, err
 }
 
 func (s *q1BodySender[C]) sendBlock(num int64) error {
@@ -115,7 +123,12 @@ func (s *q1BodySender[C]) sendBlock(num int64) error {
 		return tagErr
 	}
 	part.SetBody(bytes.NewReader(payload))
-	return sendRequest(s.exchange, part, s.sentRequests > 1)
+	err = s.exchange.Send(part)
+	if s.sent {
+		return requestnotsent.MaybeSent(err)
+	}
+	s.sent = !requestnotsent.NothingSent(err)
+	return err
 }
 
 // sendRequest sends part, a request of the body of exchange. later tells that

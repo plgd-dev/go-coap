@@ -526,6 +526,10 @@ type pendingMessage struct {
 
 // Conn represents a virtual connection to a conceptual endpoint, to perform COAPs commands.
 type Conn struct {
+	// edhocMessage3Carriers holds, by token, the exchanges of requests that
+	// carried the EDHOC message_3 of their context until their Do returns
+	// (see abandonEDHOCMessage3).
+	edhocMessage3Carriers sync.Map
 	// This field needs to be the first in the struct to ensure proper word alignment on 32-bit platforms.
 	// See: https://golang.org/pkg/sync/atomic/#pkg-note-BUG
 	sequence       atomic.Uint64
@@ -552,6 +556,14 @@ type Conn struct {
 
 	// deregistrations holds the tokens of deregistrations in flight.
 	deregistrations *deregistration.Tracker
+	// oscoreOwnResponseHandlers holds the requests that Do is sending after
+	// it registered the response handler of their token (see
+	// markOwnResponseHandler).
+	oscoreOwnResponseHandlers sync.Map
+	// oscoreResponseOwners holds, by token, how the requests of the Do that
+	// holds the response handler of the token were sent (see
+	// answersOwnRequest).
+	oscoreResponseOwners sync.Map
 
 	tokenHandlerContainer *coapSync.Map[string, HandlerFunc]
 	midHandlerContainer   *coapSync.Map[int32, *midElement]
@@ -601,9 +613,16 @@ type Conn struct {
 	oscoreMu                                      sync.Mutex
 	oscoreExchanges                               oscore.ExchangeTracker[udpOSCOREExchange]
 	oscoreRequiredResponses                       oscore.ResponseRequirements
-	oscoreRequests                                map[int32]udpOSCORERequest
-	oscoreResponses                               map[int32]udpOSCOREResponse
-	oscoreObservations                            map[string]udpOSCORERequestContext
+	// oscorePlaintextSupersedes holds, for each token, the OSCORE state that
+	// plaintext requests that are not finished yet dropped (see
+	// supersedeOSCOREExchanges). Every caller of protectOutgoingRequest
+	// must call its finish function exactly once, also when the request
+	// fails before it is written, or entries are left behind or restored
+	// early.
+	oscorePlaintextSupersedes map[string]*udpOSCOREPlaintextSupersede
+	oscoreRequests            map[int32]udpOSCORERequest
+	oscoreResponses           map[int32]udpOSCOREResponse
+	oscoreObservations        map[string]udpOSCORERequestContext
 	// oscoreObservationGeneration is the generation of the observation
 	// stored last in oscoreObservations (see storeObservationLocked).
 	oscoreObservationGeneration uint64
@@ -614,6 +633,10 @@ type Conn struct {
 	// whose responses may still be sent outside the handler's response (see
 	// protectObservationResponse).
 	oscoreProtectedTokens *protectedtokens.Records[udpPendingOSCOREResponse]
+	// oscoreWritingCarriers holds the exchanges of requests that carry EDHOC
+	// message_3 and whose finish function has not run yet (see
+	// releaseEDHOCMessage3CarriersLocked).
+	oscoreWritingCarriers map[oscore.Exchange]udpOSCOREWritingCarrier
 	// oscoreManagedRegistrations marks the tokens of the registrations that
 	// doObserve is sending.
 	oscoreManagedRegistrations oscoreRegistrationMarks
@@ -626,6 +649,10 @@ type Conn struct {
 	// published. Tests only.
 	beforeOSCORERegistrationOwnerLookup func()
 	afterOSCORERegistrationOwnerLookup  func()
+	// beforeOSCORERequestUnsent, when set, runs before a protected request
+	// that was not sent, whose exchange is given, gives its EDHOC message_3
+	// back. Tests only.
+	beforeOSCORERequestUnsent func(exchange oscore.Exchange)
 
 	localAddr atomic.Pointer[net.IP]
 
@@ -758,11 +785,16 @@ func WithInactivityMonitor(inactivityMonitor InactivityMonitor) Option {
 // point: a malformed or otherwise invalid message, a request carried in an
 // Acknowledgement or Reset that is ignored, a Q-Block request sent to a
 // multicast address, a message dropped because the received message queue is
-// full, and a protected message that OSCORE processing rejects or handles
+// full, a protected message that OSCORE processing rejects or handles
 // itself, such as a retransmission of a protected request answered from the
-// OSCORE response cache. So a retransmission of a dropped request that is not
-// protected reaches the monitor each time, while one of a protected request
-// may not.
+// OSCORE response cache, and, with an IncomingRequestHook and a plaintext
+// policy other than PlaintextOnly, a request of any request code that carries
+// the EDHOC option without the OSCORE option, also a block of one under Outer
+// Block-wise: it gets the 4.00 (Bad Request) that RFC 9668, Section 3.3.1
+// requires whatever the monitor would decide, unless it may have been sent to
+// a group. With PlaintextOnly such a request is plaintext and reaches the
+// monitor. So a retransmission of a dropped request that is not protected
+// reaches the monitor each time, while one of a protected request may not.
 //
 // If it returns an error, the connection is closed; this also applies to a
 // request with an unrecognized critical option, which was answered with 4.02
@@ -1140,10 +1172,18 @@ func (cc *Conn) doInternal(req *pool.Message) (_ *pool.Message, err error) {
 	// and until that handler is removed (see
 	// deregistration.LoadResponseHandler).
 	defer cc.deregistrations.Start(req)()
-	respChan, removeHandler, err := client.RegisterResponseHandler(req.Token(), cc.tokenHandlerContainer, &cc.tokenlessHandler)
+	// A verified response to an earlier request with the token, which ended
+	// before the handler was looked up, is not one of its responses (see
+	// answersOwnRequest). The handler is bound to the record of this Do
+	// from the start, so it accepts no verified response before a request
+	// is sent and none once Do has ended, even if it runs after Do returns.
+	owner := newResponseOwner(req)
+	respChan, removeHandler, err := client.RegisterAcceptingResponseHandler(req.Token(), cc.tokenHandlerContainer, &cc.tokenlessHandler,
+		func(resp *pool.Message) bool { return cc.answersOwnRequest(owner, resp) })
 	if err != nil {
 		return nil, err
 	}
+	defer cc.markOwnResponseHandler(req, owner)()
 	defer func() {
 		// The rest of the response that a block-wise continuation fetches
 		// is not delivered by the token once the handler is removed (see
@@ -1170,8 +1210,7 @@ func (cc *Conn) doInternal(req *pool.Message) (_ *pool.Message, err error) {
 }
 
 func requestMayHaveBeenSent(err error) bool {
-	var notSent *client.RequestNotSentError
-	return !errors.As(err, &notSent)
+	return !requestnotsent.NothingSent(err)
 }
 
 // Do sends an coap message and returns an coap response.
@@ -1181,6 +1220,13 @@ func requestMayHaveBeenSent(err error) bool {
 //
 // Caller is responsible to release request and response.
 func (cc *Conn) do(req *pool.Message) (*pool.Message, error) {
+	// Once the whole request, all its blocks included, is done, requests
+	// held back while it carried EDHOC message_3 unanswered can go.
+	defer cc.abandonEDHOCMessage3(req.Token())
+	// The requests of this Do, including the blocks that block-wise transfer
+	// sends from a copy of req, carry its mark (see
+	// recordOwnRequestProtection).
+	markDoRequest(req)
 	if cc.oscoreOuterBlockwiseErr != nil {
 		return nil, cc.oscoreOuterBlockwiseErr
 	}
@@ -1422,6 +1468,8 @@ func qOptionCount(msg *pool.Message, id message.OptionID) int {
 
 // DoObserve subscribes for every change with request.
 func (cc *Conn) doObserve(req *pool.Message, observeFunc func(req *pool.Message)) (client.Observation, error) {
+	// The registration is answered, or failed, once this returns: see do.
+	defer cc.abandonEDHOCMessage3(req.Token())
 	if cc.qConfigErr != nil {
 		return nil, cc.qConfigErr
 	}
@@ -1838,6 +1886,9 @@ func (cc *Conn) writeMessage(req *pool.Message) error {
 	firstWriteEnded()
 	sent = true
 	if err := cc.waitForAcknowledge(req, respChan); err != nil {
+		// Unacknowledged, it gets no answer that would end the wait of
+		// requests held back until it is answered.
+		cc.abandonEDHOCMessage3(req.Token())
 		// Also when a retransmission was not sent: the first transmission was.
 		return fmt.Errorf(errFmtWriteRequest, requestnotsent.MaybeSent(err))
 	}
@@ -2205,6 +2256,9 @@ func (cc *Conn) handleTokenlessResponse(rw *responsewriter.ResponseWriter[*Conn]
 	if len(rm.Token()) != 0 {
 		return false
 	}
+	if cc.dropsResponseToEarlierRequest(rm) {
+		return true
+	}
 	// The rest of the response to a tokenless Do that returned is not
 	// delivered to a later tokenless Do.
 	h, ok := cc.tokenlessHandler.LoadForResponse(rm, true)
@@ -2225,7 +2279,23 @@ func (cc *Conn) handleTokenResponse(rw *responsewriter.ResponseWriter[*Conn], rm
 		return false
 	}
 	// A late notification on the token of a deregistration is not its
-	// response: it is handled as unmatched.
+	// response: it is handled as unmatched, so that its observation, or the
+	// unmatched handler, takes it, or a Confirmable one gets a Reset. It is
+	// checked before the drop below, because a late notification verified
+	// for the exchange of the registration answers none of the requests of
+	// the deregistration Do and would otherwise be dropped and acknowledged.
+	// Handling it as unmatched gives it to no Do (LoadResponseHandler skips
+	// it too).
+	if cc.deregistrations.IsLateNotification(rm) {
+		return false
+	}
+	if cc.dropsResponseToEarlierRequest(rm) {
+		// A deregistration Do may have started after the check above. It
+		// is recorded before the record that the drop found (see
+		// doInternal), so checking again sees it, and the late
+		// notification is still handled as unmatched.
+		return !cc.deregistrations.IsLateNotification(rm)
+	}
 	h, ok := deregistration.LoadResponseHandler(cc.deregistrations, cc.tokenHandlerContainer, rm, true)
 	if !ok {
 		return false
@@ -2272,8 +2342,16 @@ func (cc *Conn) handleUnmatchedResponse(
 // Outer Block-wise reassembles before it is verified: it is protected, or it
 // answers a protected request unprotected.
 func (cc *Conn) awaitsOSCOREVerification(m *pool.Message) bool {
-	return cc.oscoreOuterBlockwise && cc.oscoreProcessor != nil &&
-		!isOSCOREResponseAlreadyProcessed(m) && (m.HasOption(message.OSCORE) || cc.requiresOSCOREResponse(m.Token()))
+	if !cc.oscoreOuterBlockwise || cc.oscoreProcessor == nil || isOSCOREResponseAlreadyProcessed(m) {
+		return false
+	}
+	if m.HasOption(message.OSCORE) {
+		return true
+	}
+	// A message without the OSCORE option is a request when its code is a
+	// request code, even when its token matches an exchange of this side
+	// (see isOSCORERequestMessage): it was already processed as a request.
+	return !codes.IsRequestClassCode(m.Code()) && cc.requiresOSCOREResponse(m.Token())
 }
 
 // refusesUnprotectedOSCOREResponse reports whether m, a response that awaits
@@ -2292,6 +2370,10 @@ func (cc *Conn) unprotectIncomingOSCOREResponse(rm *pool.Message) bool {
 		return true
 	}
 	if err := cc.unprotectIncomingResponse(rm); err != nil {
+		if cc.debug != nil {
+			cc.debugf("udp oscore: reassembled response rejected: code=%v type=%v mid=%d token=%x err=%v",
+				rm.Code(), rm.Type(), rm.MessageID(), rm.Token(), err)
+		}
 		// An unauthenticated response is treated as unmatched rather than
 		// accepted as a request/Observe response; unmatched-CON handling
 		// rejects it with RST as required by RFC 7252 §5.3.2.
@@ -3754,7 +3836,7 @@ func (cc *Conn) processUnknownCriticalOptions(req *pool.Message, requestSize int
 	if (cc.oscoreProxy || cc.oscoreOuterBlockwise) && req.HasOption(message.OSCORE) {
 		filtered := unknownCriticalOpts[:0]
 		for _, optionID := range unknownCriticalOpts {
-			if optionID != message.OSCORE {
+			if optionID != message.OSCORE && optionID != message.EDHOC {
 				filtered = append(filtered, optionID)
 			}
 		}
@@ -4093,6 +4175,16 @@ func (cc *Conn) handleOutsideQueue(req *pool.Message, bypass *fullQueueBypass) e
 	return nil
 }
 
+// debugIncomingOSCOREMessage reports how an incoming message is routed for
+// OSCORE; wireCode is its code as received.
+func (cc *Conn) debugIncomingOSCOREMessage(event string, wireCode codes.Code, req *pool.Message) {
+	if cc.debug != nil {
+		cc.debugf("udp oscore: %s: code=%v->%v type=%v mid=%d token=%x oscore=%v edhoc=%v",
+			event, wireCode, req.Code(), req.Type(), req.MessageID(), req.Token(),
+			req.HasOption(message.OSCORE), req.HasOption(message.EDHOC))
+	}
+}
+
 func (cc *Conn) processIncomingOSCOREMessage(req *pool.Message, datagram []byte) bool {
 	if cc.oscoreProcessor == nil {
 		return false
@@ -4102,17 +4194,33 @@ func (cc *Conn) processIncomingOSCOREMessage(req *pool.Message, datagram []byte)
 		// not Empty has already been ignored in process.
 		return false
 	}
-	if cc.oscoreOuterBlockwise && (req.HasOption(message.Block1) || req.HasOption(message.Block2)) {
+	// An EDHOC option without the OSCORE option skips Outer Blockwise so the
+	// Processor handles the first block: with an IncomingRequestHook it fails
+	// with ErrEDHOCWithoutOSCORE, answered 4.00 where OSCORE processing errors
+	// get responses. Every block of an Outer Blockwise OSCORE request carries the
+	// OSCORE option, so the reassembled request would fail RFC 9668
+	// Section 3.3.1 step 1 with the same code.
+	edhocWithoutOSCORE := codes.IsRequestClassCode(req.Code()) &&
+		req.HasOption(message.EDHOC) && !req.HasOption(message.OSCORE)
+	if cc.oscoreOuterBlockwise && !edhocWithoutOSCORE &&
+		(req.HasOption(message.Block1) || req.HasOption(message.Block2)) {
+		code := req.Code()
 		cc.normalizeOuterBlockwiseCode(req)
+		cc.debugIncomingOSCOREMessage("outer block-wise message left to reassembly", code, req)
 		if cc.isWholeContinuationReply(req) {
 			return cc.processIncomingOSCOREResponse(req, datagram)
 		}
 		return false
 	}
-	if cc.isOSCORERequestMessage(req) {
+	// The EDHOC option is only sent in requests, so an EDHOC request without
+	// OSCORE is a request even when its token matches an exchange of this
+	// side, which would otherwise take it for an unprotected response.
+	if edhocWithoutOSCORE || cc.isOSCORERequestMessage(req) {
+		cc.debugIncomingOSCOREMessage("incoming request", req.Code(), req)
 		return cc.processIncomingOSCORERequestMessage(req, datagram)
 	}
 	if cc.isOSCOREResponseMessage(req) {
+		cc.debugIncomingOSCOREMessage("incoming response", req.Code(), req)
 		return cc.processIncomingOSCOREResponse(req, datagram)
 	}
 	return false
@@ -4144,30 +4252,29 @@ func (cc *Conn) isOSCORERequestMessage(req *pool.Message) bool {
 		}
 		return codes.IsRequestClassCode(req.Code())
 	}
-	if cc.requiresOSCOREResponse(req.Token()) {
-		return false
-	}
+	// A message without the OSCORE option is classified by its code alone:
+	// the peer chooses the tokens of its requests, so one may match an
+	// exchange of this side and still be a request.
 	return codes.IsRequestClassCode(req.Code())
 }
 
 func (cc *Conn) normalizeOuterBlockwiseCode(req *pool.Message) {
-	if req.HasOption(message.OSCORE) {
-		start, end, err := req.Options().Find(message.OSCORE)
-		if err != nil || end-start != 1 {
-			return
-		}
-		option, err := oscore.UnmarshalOption(req.Options()[start].Value)
-		if err != nil {
-			return
-		}
-		if option.SenderIDSet && req.Code() >= codes.Created && req.Code() < 192 {
-			req.SetCode(codes.POST)
-		} else if !option.SenderIDSet && req.Code() >= codes.GET && req.Code() <= codes.IPATCH {
-			req.SetCode(codes.Content)
-		}
+	if !req.HasOption(message.OSCORE) {
+		// A block without the OSCORE option keeps its code, even when its
+		// token matches an exchange of this side (see isOSCORERequestMessage).
 		return
 	}
-	if cc.requiresOSCOREResponse(req.Token()) && req.Code() >= codes.GET && req.Code() <= codes.IPATCH {
+	start, end, err := req.Options().Find(message.OSCORE)
+	if err != nil || end-start != 1 {
+		return
+	}
+	option, err := oscore.UnmarshalOption(req.Options()[start].Value)
+	if err != nil {
+		return
+	}
+	if option.SenderIDSet && req.Code() >= codes.Created && req.Code() < 192 {
+		req.SetCode(codes.POST)
+	} else if !option.SenderIDSet && codes.IsRequestClassCode(req.Code()) {
 		req.SetCode(codes.Content)
 	}
 }

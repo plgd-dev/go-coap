@@ -15,13 +15,19 @@ func (e *Error) Unwrap() error {
 	return e.Err
 }
 
+// NothingSent reports whether err, the error of the whole write of a message,
+// tells that nothing of the message was sent.
+func NothingSent(err error) bool {
+	var notSent *Error
+	return errors.As(err, &notSent)
+}
+
 // MaybeSent returns err without its mark as an Error: for a message of an
 // exchange that follows one that was sent, as the exchange as a whole may then
 // have reached the peer. The returned error has the text of err, and errors.Is
 // and errors.As find everything else that err wraps.
 func MaybeSent(err error) error {
-	var notSent *Error
-	if !errors.As(err, &notSent) {
+	if !NothingSent(err) {
 		return err
 	}
 	return &maybeSentError{err: err}

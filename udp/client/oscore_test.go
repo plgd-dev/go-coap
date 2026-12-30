@@ -3063,7 +3063,7 @@ func TestOSCOREProcessingErrorResponseUsesRequestControlMessage(t *testing.T) {
 	}
 	request.SetControlMessage(requestControl)
 
-	responded, err := cc.respondToOSCOREProcessingError(request, oscore.ErrNoSecurityContext)
+	responded, _, err := cc.respondToOSCOREProcessingError(request, oscore.ErrNoSecurityContext)
 	require.NoError(t, err)
 	require.True(t, responded)
 
@@ -3103,7 +3103,7 @@ func TestOSCORERepliesToLinkLocalPeerUseThePinnedInterface(t *testing.T) {
 	request.SetMessageID(42)
 	request.ResetOptionsTo(message.Options{{ID: message.OSCORE}})
 	request.SetControlMessage(forged)
-	responded, err := cc.respondToOSCOREProcessingError(request, oscore.ErrNoSecurityContext)
+	responded, _, err := cc.respondToOSCOREProcessingError(request, oscore.ErrNoSecurityContext)
 	require.NoError(t, err)
 	require.True(t, responded)
 	requireLastWrittenOn("processing-error response")
@@ -4012,4 +4012,101 @@ func TestOSCOREObservationWithUnassignedSuccessCodeIsProtected(t *testing.T) {
 	body, err := protected.ReadBody()
 	require.NoError(t, err)
 	require.NotContains(t, string(body), "representation")
+}
+
+// onceFailingOSCOREReplayStore fails its first Save with saveErr.
+type onceFailingOSCOREReplayStore struct {
+	saveErr error
+	failed  atomic.Bool
+}
+
+func (s *onceFailingOSCOREReplayStore) Load() (oscore.ReplayWindowState, error) {
+	return oscore.ReplayWindowState{}, nil
+}
+
+func (s *onceFailingOSCOREReplayStore) Save(oscore.ReplayWindowState) error {
+	if s.failed.CompareAndSwap(false, true) {
+		return s.saveErr
+	}
+	return nil
+}
+
+// newReplayStoreFaultTestConn returns a client context and a connection
+// whose server context saves its replay window in store, with OSCORE error
+// responses disabled.
+func newReplayStoreFaultTestConn(t *testing.T, store oscore.ReplayWindowStore) (*oscore.Context, *Conn, *recordingSession) {
+	t.Helper()
+	const masterSecret = "UDP replay store fault origin"
+	clientContext, err := oscore.NewContext(oscore.ContextConfig{
+		UnsafeVolatileSenderSequence: true,
+		AcceptReplayStateLoss:        true,
+		MasterSecret:                 []byte(masterSecret),
+		SenderID:                     []byte("client"),
+		RecipientID:                  []byte("server"),
+	})
+	require.NoError(t, err)
+	serverContext, err := oscore.NewContext(oscore.ContextConfig{
+		UnsafeVolatileSenderSequence: true,
+		MasterSecret:                 []byte(masterSecret),
+		SenderID:                     []byte("server"),
+		RecipientID:                  []byte("client"),
+		ReplayWindowStore:            store,
+	})
+	require.NoError(t, err)
+	processor, err := oscore.NewProcessor(oscore.ProcessorConfig{Contexts: []*oscore.Context{serverContext}})
+	require.NoError(t, err)
+	cfg := DefaultConfig
+	cfg.OSCORE = processor
+	cfg.OSCOREErrorResponses = false
+	cfg.Errors = func(error) {}
+	session := newRecordingSession()
+	t.Cleanup(func() { _ = session.Close() })
+	cc := NewConnWithOpts(session, &cfg)
+	t.Cleanup(func() { _ = cc.Close() })
+	return clientContext, cc, session
+}
+
+// An error response attached to a replay store error is not one of an
+// IncomingRequestHook, so it is not sent, as OSCORE error responses are
+// disabled.
+func TestOSCOREReplayStoreErrorResponseIsNotSent(t *testing.T) {
+	storeErr := oscore.WithErrorResponse(errors.New("x"), oscore.ErrorResponse{Code: codes.Forbidden})
+	clientContext, cc, session := newReplayStoreFaultTestConn(t, failingOSCOREReplayStore{saveErr: storeErr})
+	protected, _, err := clientContext.ProtectRequest(message.Message{
+		Code: codes.GET, Type: message.Confirmable, MessageID: 0x1234,
+		Token: message.Token{0x42},
+	})
+	require.NoError(t, err)
+	request := cc.AcquireMessage(context.Background())
+	request.SetMessage(protected)
+	datagram, err := request.MarshalWithEncoder(coder.DefaultCoder)
+	require.NoError(t, err)
+
+	require.True(t, cc.processIncomingOSCORERequestMessage(request, datagram))
+	require.Zero(t, session.writtenCount(), "an error response from a replay store must not be sent")
+}
+
+// A replay store error wrapping ErrCombinedRequestFailed does not make the
+// connection keep the request recorded: no IncomingRequestHook changed its
+// state, so a retransmission is processed once the store recovers.
+func TestOSCOREReplayStoreCombinedErrorReleasesRequest(t *testing.T) {
+	store := &onceFailingOSCOREReplayStore{saveErr: fmt.Errorf("%w", oscore.ErrCombinedRequestFailed)}
+	clientContext, cc, session := newReplayStoreFaultTestConn(t, store)
+	protected, _, err := clientContext.ProtectRequest(message.Message{
+		Code: codes.GET, Type: message.Confirmable, MessageID: 0x1234,
+		Token: message.Token{0x42},
+	})
+	require.NoError(t, err)
+	process := func() bool {
+		request := cc.AcquireMessage(context.Background())
+		request.SetMessage(protected)
+		datagram, err := request.MarshalWithEncoder(coder.DefaultCoder)
+		require.NoError(t, err)
+		return cc.processIncomingOSCORERequestMessage(request, datagram)
+	}
+
+	require.True(t, process(), "the request must be dropped while the replay store fails")
+	require.True(t, store.failed.Load())
+	require.Zero(t, session.writtenCount())
+	require.False(t, process(), "the retransmitted request must be processed after the replay store recovers")
 }

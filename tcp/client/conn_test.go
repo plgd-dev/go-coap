@@ -901,6 +901,69 @@ func TestInternalTCPOSCOREReplayStoreFailureIsDropped(t *testing.T) {
 	}
 }
 
+// An error response attached to a replay store error is not one of an
+// IncomingRequestHook, so it is not sent, as OSCORE error responses are
+// disabled.
+func TestTCPOSCOREReplayStoreErrorResponseIsNotSent(t *testing.T) {
+	const masterSecret = "TCP replay store fault origin"
+	clientContext, err := oscore.NewContext(oscore.ContextConfig{
+		UnsafeVolatileSenderSequence: true,
+		AcceptReplayStateLoss:        true,
+		MasterSecret:                 []byte(masterSecret),
+		SenderID:                     []byte("client"),
+		RecipientID:                  []byte("server"),
+	})
+	require.NoError(t, err)
+	storeErr := oscore.WithErrorResponse(errors.New("x"), oscore.ErrorResponse{Code: codes.Forbidden})
+	serverContext, err := oscore.NewContext(oscore.ContextConfig{
+		UnsafeVolatileSenderSequence: true,
+		MasterSecret:                 []byte(masterSecret),
+		SenderID:                     []byte("server"),
+		RecipientID:                  []byte("client"),
+		ReplayWindowStore:            failingTCPOSCOREReplayStore{saveErr: storeErr},
+	})
+	require.NoError(t, err)
+	processor, err := oscore.NewProcessor(oscore.ProcessorConfig{Contexts: []*oscore.Context{serverContext}})
+	require.NoError(t, err)
+
+	serverConn, peerConn := net.Pipe()
+	defer serverConn.Close()
+	defer peerConn.Close()
+	session := &Session{
+		connection:  coapNet.NewConn(serverConn),
+		messagePool: pool.New(0, 0),
+		errors:      func(error) {},
+	}
+	cc := &Conn{oscoreProcessor: processor, oscoreErrorResponses: false, session: session}
+	protected, _, err := clientContext.ProtectRequest(message.Message{
+		Code: codes.GET, Token: message.Token{0x42},
+	})
+	require.NoError(t, err)
+	request := pool.NewMessage(context.Background())
+	request.SetMessage(protected)
+
+	type result struct {
+		drop bool
+		err  error
+	}
+	handled := make(chan result, 1)
+	go func() {
+		drop, handleErr := session.handleReceivedRequest(cc, request, 0)
+		handled <- result{drop: drop, err: handleErr}
+	}()
+	require.NoError(t, peerConn.SetReadDeadline(time.Now().Add(250*time.Millisecond)))
+	var responseByte [1]byte
+	_, readErr := peerConn.Read(responseByte[:])
+	require.Error(t, readErr, "an error response from a replay store must not be sent")
+	select {
+	case r := <-handled:
+		require.NoError(t, r.err)
+		require.True(t, r.drop)
+	case <-time.After(time.Second):
+		require.FailNow(t, "TCP request processing did not finish")
+	}
+}
+
 func TestFailedTCPOSCOREWriteDoesNotRollbackReplacement(t *testing.T) {
 	makeExchange := func(secret string) (*oscore.Context, oscore.Exchange) {
 		securityContext, err := oscore.NewContext(oscore.ContextConfig{
@@ -934,7 +997,7 @@ func TestFailedTCPOSCOREWriteDoesNotRollbackReplacement(t *testing.T) {
 		},
 	}
 
-	cc.rollbackTCPOSCOREWrite(key, failedExchange, tcpOSCOREExchange{}, false, false)
+	cc.rollbackTCPOSCOREWrite(key, failedExchange, tcpOSCOREExchange{}, false, false, nil)
 
 	current, exists := cc.oscoreExchanges[key]
 	require.True(t, exists)
@@ -980,7 +1043,10 @@ func TestFailedTCPOSCOREObserveCancellationRestoresOnlyOwnedExchange(t *testing.
 		},
 	}
 
-	cc.rollbackTCPOSCOREWrite(key, cancelExchange, previous, true, true)
+	do := &tcpOSCOREDoConsumer{conn: cc}
+	require.True(t, cc.addTCPOSCOREDoConsumerLocked(key, do))
+	cc.rollbackTCPOSCOREWrite(key, cancelExchange, previous, true, true, do)
+	require.Empty(t, cc.oscoreDoConsumers, "a cancellation that was not sent keeps no use of its token")
 
 	current, exists := cc.oscoreExchanges[key]
 	require.True(t, exists)
@@ -1906,7 +1972,7 @@ func TestTCPOSCOREFinalResponseKeepsPendingObserveCancellation(t *testing.T) {
 		current := f.cc.oscoreExchanges[key]
 		require.True(t, current.released)
 
-		f.cc.rollbackTCPOSCOREWrite(key, f.clientCancelExchange, f.previous, true, true)
+		f.cc.rollbackTCPOSCOREWrite(key, f.clientCancelExchange, f.previous, true, true, nil)
 		restored, ok := f.cc.oscoreExchanges[key]
 		require.True(t, ok)
 		require.True(t, restored.released, "a failed cancellation must not revive the released observation")
@@ -2002,7 +2068,7 @@ func TestTCPOSCOREFinalResponseKeepsPendingObserveCancellation(t *testing.T) {
 		newer := previous
 		newer.cancelExchange = f.serverObserveExchange
 		f.cc.oscoreExchanges[key] = newer
-		f.cc.rollbackTCPOSCOREWrite(key, newer.cancelExchange, previous, true, true)
+		f.cc.rollbackTCPOSCOREWrite(key, newer.cancelExchange, previous, true, true, nil)
 		require.False(t, f.cc.oscoreExchanges[key].cancelExpires.IsZero(),
 			"a restored cancellation whose Do ended must expire")
 		sweep(f, tcpOSCOREObserveCancelBackstop)
@@ -2016,7 +2082,7 @@ func TestTCPOSCOREFinalResponseKeepsPendingObserveCancellation(t *testing.T) {
 		finalResponse(t, f)
 		require.Contains(t, f.cc.oscoreExchanges, key)
 
-		f.cc.rollbackTCPOSCOREWrite(key, f.clientCancelExchange, f.previous, true, true)
+		f.cc.rollbackTCPOSCOREWrite(key, f.clientCancelExchange, f.previous, true, true, nil)
 		require.NotContains(t, f.cc.oscoreExchanges, key,
 			"a failed cancellation must not restore the answered exchange")
 		require.NotContains(t, f.cc.oscoreRequiredResponses, key)

@@ -1101,6 +1101,82 @@ func newTCPOSCOREContextPair(t *testing.T, clientID, serverID string) (*oscore.C
 	return clientContext, serverContext
 }
 
+func TestOSCORETCPEDHOCWithoutOSCORE(t *testing.T) {
+	for _, test := range []struct {
+		policy         oscore.PlaintextPolicy
+		errorResponses bool
+		registered     bool       // EDHOC option registered in message.CoapOptionDefs
+		want           codes.Code // codes.Empty: no response
+	}{
+		{oscore.PlaintextAllowed, false, false, codes.BadRequest},
+		{oscore.PlaintextAllowed, false, true, codes.BadRequest},
+		{oscore.PlaintextAllowed, true, false, codes.BadRequest},
+		{oscore.PlaintextDisabled, false, false, codes.BadRequest},
+		{oscore.PlaintextDisabled, true, false, codes.BadRequest},
+		{oscore.PlaintextOnly, false, false, codes.BadOption},
+		{oscore.PlaintextOnly, true, false, codes.BadOption},
+	} {
+		errorResponses := test.errorResponses
+		t.Run(fmt.Sprintf("policy %d error responses %v registered %v", test.policy, errorResponses, test.registered), func(t *testing.T) {
+			if test.registered {
+				message.CoapOptionDefs[message.EDHOC] = message.OptionDef{ValueFormat: message.ValueEmpty}
+				defer delete(message.CoapOptionDefs, message.EDHOC)
+			}
+			processor, err := oscore.NewProcessor(oscore.ProcessorConfig{
+				PlaintextPolicy: test.policy,
+				IncomingRequestHook: func(_ *oscore.Processor, request message.Message) (message.Message, error) {
+					return request, nil
+				},
+			})
+			require.NoError(t, err)
+			listener, err := coapNet.NewTCPListener("tcp", "127.0.0.1:0")
+			require.NoError(t, err)
+			var handled atomic.Int32
+			serverOptions := []tcpserver.Option{
+				options.WithOSCORE(processor),
+				options.WithHandlerFunc(func(*responsewriter.ResponseWriter[*client.Conn], *pool.Message) {
+					handled.Add(1)
+				}),
+			}
+			if errorResponses {
+				serverOptions = append(serverOptions, options.WithOSCOREErrorResponses())
+			}
+			server := tcp.NewServer(serverOptions...)
+			serverDone := make(chan error, 1)
+			go func() { serverDone <- server.Serve(listener) }()
+			defer func() {
+				server.Stop()
+				require.NoError(t, <-serverDone)
+			}()
+
+			cc, err := tcp.Dial(listener.Addr().String())
+			require.NoError(t, err)
+			defer func() { require.NoError(t, cc.Close()) }()
+			timeout := 5 * time.Second
+			if test.want == codes.Empty {
+				timeout = 500 * time.Millisecond
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), timeout)
+			defer cancel()
+			request := cc.AcquireMessage(ctx)
+			defer cc.ReleaseMessage(request)
+			request.SetCode(codes.POST)
+			request.SetToken(message.Token{0x22})
+			request.ResetOptionsTo(message.Options{{ID: message.EDHOC}})
+			request.SetBody(bytes.NewReader([]byte{0x43, 0x01, 0x02, 0x03}))
+			response, err := cc.Do(request)
+			require.Zero(t, handled.Load())
+			if test.want == codes.Empty {
+				require.ErrorIs(t, err, context.DeadlineExceeded)
+				return
+			}
+			require.NoError(t, err)
+			defer cc.ReleaseMessage(response)
+			require.Equal(t, test.want, response.Code())
+		})
+	}
+}
+
 // TestOSCOREStrictPolicyRejectsPlaintextOfAnyNonResponseCode checks that over
 // TCP every received message that is not a response, an assigned signal or
 // Empty is subject to oscore.PlaintextDisabled: requests with an unassigned
@@ -1263,11 +1339,10 @@ func TestOSCOREPlaintextPolicyAcceptsUnsolicitedResponse(t *testing.T) {
 	}
 }
 
-// TestOSCORERefusesToSendRequestOfUnassignedMethodCode checks that a request
-// with an unassigned method code is not sent in plaintext by an endpoint with
-// OSCORE: OSCORE protects only GET..iPATCH, so such a request fails, as does
-// a message whose code has a reserved class.
-func TestOSCORERefusesToSendRequestOfUnassignedMethodCode(t *testing.T) {
+// TestOSCORERefusesToSendMessageOfReservedClass checks that a message whose
+// code has a reserved class, which OSCORE does not protect, is not sent in
+// plaintext by an endpoint with OSCORE: it fails.
+func TestOSCORERefusesToSendMessageOfReservedClass(t *testing.T) {
 	listener, err := coapNet.NewTCPListener("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	var handled atomic.Int32
@@ -1302,9 +1377,8 @@ func TestOSCORERefusesToSendRequestOfUnassignedMethodCode(t *testing.T) {
 	_, err = cc.Get(ctx, "/ready")
 	require.NoError(t, err)
 	for _, code := range []codes.Code{
-		codes.IPATCH + 1, // 0.08, unassigned method
-		32,               // 1.00, reserved class
-		192,              // 6.00, reserved class
+		32,  // 1.00, reserved class
+		192, // 6.00, reserved class
 	} {
 		request, errR := cc.NewGetRequest(ctx, "/secret")
 		require.NoError(t, errR)

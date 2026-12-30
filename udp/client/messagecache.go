@@ -13,9 +13,13 @@ import (
 
 // MessageCache is a cache of CoAP messages.
 type MessageCache interface {
+	// Load must not remove the entry: it also checks that Store kept a
+	// response.
 	Load(key string, msg *pool.Message) (bool, error)
-	// Store must retain an independent representation; the message may be released
-	// or reused as soon as Store returns.
+	// Store may keep msg or not, as a cache that chooses which responses to
+	// keep does (see WithResponseMessageCache). A kept message must be an
+	// independent representation; msg may be released or reused as soon as
+	// Store returns.
 	Store(key string, msg *pool.Message) error
 	CheckExpirations(time.Time)
 }

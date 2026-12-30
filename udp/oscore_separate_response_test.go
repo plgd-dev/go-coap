@@ -180,7 +180,7 @@ func TestOSCOREPlaintextRequestKeepsProtectedSeparateResponse(t *testing.T) {
 	protectedCh := make(chan pending, 1)
 	plainHandled := make(chan struct{}, 1)
 	addr := startOSCORESeparateResponseServer(t, true, func(w *responsewriter.ResponseWriter[*client.Conn], req *pool.Message) {
-		if path, _ := req.Path(); path == "/plain" {
+		if path, _ := req.Path(); path == plainPath {
 			if errS := w.SetResponse(codes.Content, message.TextPlain, bytes.NewReader([]byte("plain"))); errS != nil {
 				t.Errorf("set response: %v", errS)
 			}
@@ -430,7 +430,7 @@ func TestOSCOREPlaintextThenProtectedRequestRefusesSeparateResponse(t *testing.T
 	plain := make(chan pendingSeparateResponse, 1)
 	protected := make(chan struct{}, 1)
 	addr := startOSCORESeparateResponseServer(t, true, func(w *responsewriter.ResponseWriter[*client.Conn], req *pool.Message) {
-		if path, _ := req.Path(); path == "/plain" {
+		if path, _ := req.Path(); path == plainPath {
 			plain <- pendingSeparateResponse{conn: w.Conn(), token: append(message.Token(nil), req.Token()...)}
 			return
 		}

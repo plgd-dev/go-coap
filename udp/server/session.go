@@ -303,6 +303,14 @@ func resetControlMessage(cm *coapNet.ControlMessage, ifIndex int) *coapNet.Contr
 	return &coapNet.ControlMessage{IfIndex: ifIndex, Src: cm.ReplySource()}
 }
 
+// MayBeGroupDestination reports whether a message received by the session
+// with cm may have been sent to a group, as its listener sees it: by the
+// destination in cm, or without one, by whether the listener is bound to a
+// group address or has joined a multicast group.
+func (s *Session) MayBeGroupDestination(cm *coapNet.ControlMessage) bool {
+	return mayBeGroupDestination(s.connection, cm, listenerLocalAddr(s.connection))
+}
+
 // rejectMalformedConfirmable replies with RST to a malformed confirmable message
 // whose header could be parsed (RFC 7252 section 4.2), unless it may have been
 // sent to a group (section 8.1). Unknown versions are silently ignored (section 3).

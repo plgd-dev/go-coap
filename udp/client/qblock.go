@@ -62,6 +62,13 @@ func (cc *Conn) selectQBlock(req *pool.Message) (bool, error) {
 	if cc.qBlockwiseMode != blockwise.QBlockwiseAuto || !cc.qBlockAllowed() || !eligible {
 		return false, nil
 	}
+	if req.Body() != nil && cc.oscoreProcessor != nil && cc.oscoreProcessor.HasPendingEDHOCMessage3() {
+		// A Q-Block1 request cannot carry a pending EDHOC message_3
+		// (oscore.ErrEDHOCMessage3QBlock1), also one that the request that
+		// took it gives back once this one is protected: Block1 is used
+		// instead.
+		return false, nil
+	}
 	supported, err := cc.qBlockCapability(req)
 	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, blockwise.ErrQBlockUnsupported) {
 		cc.errors(fmt.Errorf("Q-Block capability probe was inconclusive: %w", err))
@@ -90,6 +97,15 @@ func checkQBlockRequestBodySize(req *pool.Message) error {
 }
 
 func (cc *Conn) doQBlock(req *pool.Message) (*pool.Message, error) {
+	resp, err := cc.doQBlockBody(req)
+	if err != nil {
+		return nil, err
+	}
+	cc.releaseAnsweredOSCORECancellation(req)
+	return resp, nil
+}
+
+func (cc *Conn) doQBlockBody(req *pool.Message) (*pool.Message, error) {
 	req.UpsertType(message.Confirmable)
 	if req.Body() != nil {
 		szx, err := cc.qBlockRequestSZX(req)
@@ -130,12 +146,6 @@ func (cc *Conn) prepareQObservation(req *pool.Message) error {
 	szx, err := cc.qBlockResponseSZX()
 	if err != nil {
 		return err
-	}
-	if cc.oscoreProcessor != nil {
-		err = cc.oscoreProcessor.ValidateQBlock2ObserveWindow(cc.qBlockObserveWindowRequired(szx))
-		if err != nil {
-			return err
-		}
 	}
 	value, err := blockwise.EncodeQBlockOption(szx, 0, true)
 	if err != nil {

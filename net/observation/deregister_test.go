@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/plgd-dev/go-coap/v3/internal/oscoreregistration"
 	"github.com/plgd-dev/go-coap/v3/internal/requestnotsent"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
@@ -185,6 +186,18 @@ func TestNewObservationDeregistersAfterWriteMayHaveBeenSent(t *testing.T) {
 	requireDeregistered(t, sent)
 }
 
+// A registration whose first datagram was sent is deregistered, also when only
+// a retransmission of it was not sent.
+func TestNewObservationDeregistersAfterUnsentRetransmission(t *testing.T) {
+	refused := &requestnotsent.Error{Err: errors.New("refused")}
+	cc := &deregisterClient{ctx: context.Background(), writeErr: requestnotsent.MaybeSent(refused)}
+	handler, sent := newDeregisterHandler(cc)
+
+	_, err := handler.NewObservation(newObserveRequest(context.Background(), t), func(*pool.Message) {})
+	require.ErrorIs(t, err, refused)
+	requireDeregistered(t, sent)
+}
+
 func TestNewObservationDoesNotDeregisterUnsentRequest(t *testing.T) {
 	cc := &deregisterClient{ctx: context.Background(), writeErr: &requestnotsent.Error{Err: errors.New("cannot marshal")}}
 	handler, sent := newDeregisterHandler(cc)
@@ -302,6 +315,34 @@ func TestNewObservationDeregistersWhenAnsweredByUnprotectedOSCOREError(t *testin
 	require.Error(t, err)
 	require.Nil(t, o)
 	requireDeregistered(t, sent)
+}
+
+// An unprotected error does not accept a registration: its deregistration stays
+// bound to the context that protected it, also when its write counts as not
+// sent.
+func TestDeregistrationAfterUnprotectedOSCOREErrorKeepsContextOfRegistration(t *testing.T) {
+	cc := &deregisterClient{ctx: context.Background()}
+	bound := make(chan any, 1)
+	handler := NewHandler(cc, nil, func(req *pool.Message) (*pool.Message, error) {
+		bound <- oscoreregistration.SecurityContext(req.Context())
+		return nil, context.Canceled
+	})
+	cc.onWrite = func() {
+		o, ok := handler.GetObservationByToken(message.Token("observe"))
+		require.True(t, ok)
+		settled := oscoreregistration.Protected(o, "context")
+		failUnprotected(handler)
+		settled(false)
+	}
+
+	_, err := handler.NewObservation(newObserveRequest(context.Background(), t), func(*pool.Message) {})
+	require.ErrorContains(t, err, "unexpected return code")
+	select {
+	case securityContext := <-bound:
+		require.Equal(t, "context", securityContext)
+	case <-time.After(time.Second * 5):
+		require.Fail(t, "deregistration was not sent")
+	}
 }
 
 func TestNewObservationDeregistersWhenAnsweredByUnprotectedProxyError(t *testing.T) {

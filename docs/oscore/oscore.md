@@ -1,8 +1,8 @@
 # OSCORE (RFC 8613)
 
 OSCORE protects CoAP request and response messages end to end using
-application-provisioned security contexts. It supports the four AES-CCM
-algorithm suites with a 13-byte nonce described below. Contexts are
+application-provisioned security contexts. It supports the AES-CCM, AES-GCM
+and ChaCha20-Poly1305 algorithms described below. Contexts are
 pre-established; OSCORE does not perform key establishment or identity
 provisioning.
 
@@ -16,25 +16,46 @@ boundaries and test scope.
 Set `ContextConfig.Algorithm` to the same COSE algorithm on both peers. Its
 zero value preserves the existing AES-CCM-16-64-128 default:
 
-| Go constant | COSE ID | Key | Tag |
-|---|---:|---:|---:|
-| `AEADAlgorithmAESCCM16_64_128` | 10 | 128 bits | 64 bits |
-| `AEADAlgorithmAESCCM16_64_256` | 11 | 256 bits | 64 bits |
-| `AEADAlgorithmAESCCM16_128_128` | 30 | 128 bits | 128 bits |
-| `AEADAlgorithmAESCCM16_128_256` | 31 | 256 bits | 128 bits |
+| Go constant | COSE ID | Key | Tag | Nonce | Max ID |
+|---|---:|---:|---:|---:|---:|
+| `AEADAlgorithmA128GCM` | 1 | 128 bits | 128 bits | 12 bytes | 6 bytes |
+| `AEADAlgorithmA192GCM` | 2 | 192 bits | 128 bits | 12 bytes | 6 bytes |
+| `AEADAlgorithmA256GCM` | 3 | 256 bits | 128 bits | 12 bytes | 6 bytes |
+| `AEADAlgorithmAESCCM16_64_128` | 10 | 128 bits | 64 bits | 13 bytes | 7 bytes |
+| `AEADAlgorithmAESCCM16_64_256` | 11 | 256 bits | 64 bits | 13 bytes | 7 bytes |
+| `AEADAlgorithmAESCCM64_64_128` | 12 | 128 bits | 64 bits | 7 bytes | 1 byte |
+| `AEADAlgorithmAESCCM64_64_256` | 13 | 256 bits | 64 bits | 7 bytes | 1 byte |
+| `AEADAlgorithmChaCha20Poly1305` | 24 | 256 bits | 128 bits | 12 bytes | 6 bytes |
+| `AEADAlgorithmAESCCM16_128_128` | 30 | 128 bits | 128 bits | 13 bytes | 7 bytes |
+| `AEADAlgorithmAESCCM16_128_256` | 31 | 256 bits | 128 bits | 13 bytes | 7 bytes |
+| `AEADAlgorithmAESCCM64_128_128` | 32 | 128 bits | 128 bits | 7 bytes | 1 byte |
+| `AEADAlgorithmAESCCM64_128_256` | 33 | 256 bits | 128 bits | 7 bytes | 1 byte |
+
+The Common IV and AEAD nonce have the algorithm's nonce length, and Sender and
+Recipient IDs are at most the nonce length minus 6 bytes (RFC 8613 Section
+3.3).
 
 For example, select `oscore.AEADAlgorithmAESCCM16_128_256` in both peers'
-`ContextConfig` values. Algorithm 10 is the default. Algorithm 11 has a
-64-bit authentication tag and therefore
-offers less forgery resistance than the 128-bit-tag variants. Peers must use
-matching algorithms; mismatches fail authentication. Other COSE AEAD suites
-and AES-CCM variants that require a nonce other than 13 bytes are unsupported.
+`ContextConfig` values. Algorithm 10 is the default. Algorithms with a
+64-bit authentication tag offer less forgery resistance than the 128-bit-tag
+variants. Peers must use matching algorithms; mismatches fail authentication.
+Other COSE AEAD algorithms are unsupported.
 
-AES-256 with a 128-bit CCM tag (algorithm 31) is the strongest supported
-choice against generic quantum search over the symmetric key: Grover's
-algorithm is commonly estimated to reduce AES-256's effective key-search
-strength to about 128 bits. This is not a claim that the complete OSCORE
-deployment is post-quantum secure. OSCORE here uses HKDF-SHA-256 and
+Set `ContextConfig.HKDFHash` to the same `crypto.SHA256`, `crypto.SHA384` or
+`crypto.SHA512` on both peers to select the HKDF hash; the zero value selects SHA-256, the
+RFC 8613 default. Other hashes are rejected with `ErrUnsupportedHKDFHash`.
+SHAKE256, which EDHOC cipher suite 25 uses, is not supported.
+
+As part of the added algorithm support, `ErrPlaintextTooLarge` now describes
+an exceedance of the selected AEAD plaintext limit, rather than only an
+"AES-CCM limit". Existing code should compare the exported error with
+`errors.Is`; the human-readable string changed.
+
+Algorithms with a 256-bit key and a 128-bit tag (3, 24, 31 and 33) are the
+strongest supported choices against generic quantum search over the symmetric
+key: Grover's algorithm is commonly estimated to reduce a 256-bit key's
+effective search strength to about 128 bits. This is not a claim that the
+complete OSCORE deployment is post-quantum secure. OSCORE here uses HKDF and
 application-provisioned master secrets, not a post-quantum key-establishment
 protocol; the security of provisioning and any external key exchange remains
 separate.
@@ -103,19 +124,173 @@ temporary secret copies. `Processor.RemoveContext(recipientID, idContext)`
 prevents future context selection but is not immediate key zeroization or hard
 revocation: already-bound Exchanges and operations holding a pre-removal
 context snapshot may complete, and the original Context remains available to
-them. Removing a context does not make it safe to restart or reuse its sender
-sequence numbers.
+them. A request is refused with `oscore.ErrNoSecurityContext`, though, when its
+context, returned by the `OutgoingContextSelector`, is not configured or has
+expired at the check just before the request is protected; the same Context
+instance added again by then counts as configured. Removing a context does not
+make it safe to restart or reuse its sender sequence numbers.
 The Processor retains sender key/common-IV fingerprints after removal to
 prevent nonce reuse. Therefore, after `RemoveContext`, calling `AddContext`
 with a newly constructed Context that has the same sender security context
 fails with `ErrInvalidContext` ("duplicate sender key and common IV") by
 design. Re-adding the exact same Context instance is allowed; restarting it
 with reset sender sequence state is not.
+Contexts added with `AddSessionContext`, for keys from a key exchange such as
+EDHOC, are the exception: their state is volatile, they expire after
+`SessionContextLifetime`, at most `SessionContextLimit` are held, the oldest
+is removed at the limit, and their fingerprints are kept only for the last
+1024 removed ones (or `SessionContextLimit` if that is more), so their keys
+must never be added again, to this or any other Processor. A session context
+is removed when it expires, so `RemoveContext` then returns
+`ErrNoSecurityContext`: the context is gone. Expired session contexts are
+removed by the next `AddContext`, `AddSessionContext` or `RemoveContext` call,
+or by `RemoveExpiredSessionContexts`. The lifetime limits only the selection of
+the context: an Exchange that already uses it, such as an active observation,
+still verifies its responses with it after it expires. Every block of an Inner
+Blockwise transfer is a new request, though, so once its session context
+expires or is removed at the limit, the next block can no longer be protected
+or verified with it and the transfer is not finished; new keys must be
+established, such as by a new EDHOC exchange, and the transfer started again.
 
 `Processor.UnprotectResponse(response, context, exchange)` accepts only the
 same Context instance that created the supplied Exchange. An Exchange remains
 usable for an in-flight response after that Context is removed from the
 Processor.
+
+`ProcessorConfig.IncomingRequestHook` runs for each incoming OSCORE-protected
+request before the context lookup, so a key establishment mechanism outside
+this package can create the context from the request itself, such as the
+RFC 9668 EDHOC + OSCORE request. The hook receives the Processor, adds any new
+context with `AddContext`, and returns the request to unprotect. Only the
+returned options and payload are used; the options passed in are a copy owned
+by the hook, while the token and payload share memory with the caller and must
+not be modified in place. The context is then looked up by the returned
+request's OSCORE option. The hook runs for every request whose OSCORE option and
+outer options are valid and whose OSCORE option carries a KID, whether or not
+it carries the EDHOC option. This is before authentication: a peer can invoke
+the hook with an unauthenticated request and arbitrary payload. An
+EDHOC-specific hook should return immediately when EDHOC is absent and bound
+the work it performs on untrusted input. Hooks must be safe for concurrent
+use; a panic in the hook is not recovered. `AddContext` rejects a context whose
+recipient ID and ID Context already exist; it does not replace the existing
+context. Hook errors are returned from `ProcessIncomingRequest` and classified
+by `ProcessingErrorCode`; `ErrInvalidContext` and `ErrInvalidReplayState`, such
+as from `AddContext`, are treated as internal processing errors.
+
+The hook runs before the OSCORE replay and integrity checks, so replay
+protection for the data it acts on, such as EDHOC message_3, is the hook's
+job. A context the hook adds stays in the Processor when the later OSCORE
+processing fails: RFC 9668 Section 3.3.1 establishes the context before the
+request is decrypted and applies only the RFC 8613 error handling when
+decryption fails. The hook owner is responsible for expiring or removing such
+contexts with `RemoveContextInstance` if they are no longer useful; unlike
+`RemoveContext`, it keeps a context that has replaced it since.
+
+The Processor provides the hook point, not an RFC 9668 EDHOC implementation;
+`net/edhoc/coap` provides one in `Responder.IncomingRequestHook`, together with
+the `/.well-known/edhoc` handler and the Initiator.
+For a combined request, the hook implementer must perform the RFC 9668
+Section 3.3.1 processing, in particular:
+
+1. Validate and parse the `COMB_PAYLOAD` structure. Reject malformed payloads
+   with the required 4.00 Bad Request behavior.
+2. Use the OSCORE option's KID to identify the EDHOC connection identifier
+   (`C_R`) according to the negotiated profile.
+3. Extract `message_3`, authenticate and process it, and enforce freshness and
+   one-time processing. Reject profiles that require `message_4` when the
+   combined exchange does not support it.
+4. On successful EDHOC authentication, derive the OSCORE context and add it
+   using `AddContext`. Do not add a context for unauthenticated EDHOC input.
+5. Extract the OSCORE ciphertext and return the reconstructed CoAP request for
+   normal OSCORE processing: remove the EDHOC option, remove `message_3` from
+   the payload, and preserve the OSCORE option and remaining request fields.
+
+When the EDHOC part of a combined request fails, RFC 9668 requires an
+unprotected EDHOC error message (`application/edhoc+cbor-seq`) in a 4.00 or
+5.00 response. The hook returns it with `WithErrorResponse(err,
+ErrorResponse{...})`: TCP and UDP send that response in place of the OSCORE
+processing-error response, also when OSCORE error responses are disabled. UDP
+answers a Non-confirmable request with a Non-confirmable response, and a
+Confirmable one with an ACK. When the hook changed its state for the request,
+such as by ending an EDHOC handshake, it sets `ErrorResponse.Retain`: UDP then
+keeps the ACK in its bounded response cache and repeats it for the
+retransmissions without running the hook again, also when its first write
+failed, and ignores a duplicate of a Non-confirmable request. A retransmission
+whose response the cache did not keep, has evicted or has replaced with that of
+another exchange, gets none, and the hook does not run again. Without `Retain`,
+such as for a request that names no pending handshake, a retransmission runs
+the hook again, and the rejection is not cached. When the OSCORE processing of
+a request fails after the hook processed its EDHOC option, as for a combined
+request whose EDHOC part completed a session and whose OSCORE ciphertext is
+invalid, the error wraps `ErrCombinedRequestFailed`, and UDP treats it as a
+response with `Retain`: a retransmission gets the same OSCORE error response,
+or none if the first got none. The EDHOC hook also wraps it around its error
+for an EDHOC error message in place of `message_3` that ended a handshake, so
+that a copy cannot end a later handshake that reuses its `C_R`. A peer that
+knows the `C_R` of a pending handshake can end it this way with a request
+spoofed from the victim's address, and the retained 4.00 then takes space in
+that connection's bounded response cache. UDP keeps such
+a request recorded for `EXCHANGE_LIFETIME` (247 seconds, RFC 7252) after it was
+handled; a copy that arrives later runs the hook again. The `net/edhoc/coap`
+Responder does not hand out again, for `ResponderConfig.ConnIDQuarantine` (by
+default also 247 seconds), the `C_R` of a handshake or session that has ended,
+so such a copy, or one that reaches a new UDP connection after the first was
+closed, finds no later handshake to end. This is not a minimum: the Responder
+keeps at most four quarantined `C_R` per `MaxHandshakes` and, when full, stops
+keeping the one whose quarantine ends first, and a new Responder starts with
+none. A `ConnID` generator with few IDs to draw from needs room for running
+handshakes, sessions that may still get an error message for `message_4`, the
+Recipient IDs of the processor's contexts and quarantined `C_R`, or new
+handshakes are refused with 5.00 until one is free. Only a 4.xx or 5.xx
+code is sent. A go-coap client accepts only 4.00, 4.01 and 4.02 unprotected in
+answer to an OSCORE request (RFC 8613), so it drops an unprotected 5.00.
+
+The hook runs before a server's `RequestMonitor` sees the request. For a
+combined request, the EDHOC session and its OSCORE context therefore exist
+before the monitor runs, and a monitor that refuses the request cannot undo
+them. A server that admits EDHOC sessions selectively must decide in
+`Config.GetConfig` or `Config.PeerCredential`, or not install the hook. A
+separate `message_3` POST to `/.well-known/edhoc` is seen by the monitor first.
+With UDP Outer Blockwise, the monitor sees each protected outer block first,
+before reassembly and the hook, so it can refuse a block by its peer or outer
+options before a session exists, but not by the decrypted request. The
+reassembled request then reaches the hook without the monitor.
+
+For incoming requests using UDP Outer Blockwise, the server reassembles the
+outer blocks before OSCORE processing. The hook therefore receives the
+reassembled combined payload once, with message_3 and the OSCORE ciphertext
+together.
+
+The EDHOC option (21) is Class U. A protected request that carries it more than
+once, or still carries it after the hook, fails with
+`ErrUnprocessedEDHOCOption`, which `ProcessingErrorCode` maps to 4.02 Bad
+Option. The same 4.02 response applies if EDHOC is incorrectly encoded as an
+inner option in the encrypted request. A non-empty EDHOC option value is
+retained by option decoding, so a hook must ignore its contents as required by
+RFC 9668.
+With a hook and a plaintext policy other than `PlaintextOnly`, a request
+that carries it without the OSCORE option fails with `ErrEDHOCWithoutOSCORE`
+(4.00 Bad Request). RFC 9668 Section 3.3.1 requires that response, so TCP
+and UDP send it under every such policy, even when OSCORE error responses are
+disabled, and UDP sends it for a Non-confirmable request as a Non-confirmable
+response.
+With UDP Outer Blockwise, such a request carrying a Block option gets the same
+4.00 for its first block, without reassembly: every block of an OSCORE request
+carries the OSCORE option.
+
+A request that may have been sent to a group gets no response. That is any
+request to a multicast or broadcast address and, when the destination of the
+datagram is not known (on Windows, which gives no control messages), any
+request to a listener that is bound to a group address or has joined a
+multicast group. A broadcast to a wildcard listener that has joined no group
+cannot be told apart then, so it gets the 4.00, or the error response of an
+`IncomingRequestHook` to a protected request, such as an EDHOC error message.
+
+Without a hook, the option is not in `message.CoapOptionDefs`, so under
+`PlaintextAllowed` a plaintext request carrying it is rejected as an
+unrecognized critical option. An outer EDHOC option on a protected response is
+discarded. With a hook, `PlaintextDisabled` does not require pre-established
+contexts.
 
 Low-level primitives such as `SealResponseWithRequestNonce`,
 `OpenResponseForExchange`, `BuildAAD`, and `EncodeInner` remain exported for
@@ -283,9 +458,9 @@ DTLS a message of a reserved class is a message format error: a Confirmable one
 is answered with a Reset and a Non-confirmable one is ignored. Over TCP an
 Empty message (0.00) is ignored, and with `PlaintextDisabled` a plaintext
 response that answers no request of the endpoint is rejected rather than given
-to the handler. OSCORE protects only GET to iPATCH, so a request with another
-code is rejected when it arrives protected, and an endpoint with OSCORE does
-not send one, nor a message of a reserved class: `WriteMessage` fails. Incoming
+to the handler. A request with an unassigned method code (0.08 to 0.31) is
+protected as any other. An endpoint with OSCORE does not send a message of a
+reserved class: `WriteMessage` fails. Incoming
 responses are handled according to their originating exchange, not this
 policy; for example, a plaintext response to an outgoing request that requires
 OSCORE is rejected with `oscore.ErrOSCORERequired`. This is an endpoint-wide
@@ -296,6 +471,22 @@ endpoint, call `Processor.ProcessIncomingRequest` directly and check the
 returned context before dispatching: it is non-nil for a successfully
 authenticated OSCORE request and nil for a plaintext request. Otherwise, use
 separate endpoints when some resources must not accept plaintext.
+
+`ProcessorConfig.PlaintextAllowlist`, such as `oscore.IsWellKnownEDHOC`,
+selects requests that are exchanged without OSCORE whatever the policy: an
+outgoing request it accepts is sent unprotected, unless it carries the EDHOC
+option, which is sent only together with the OSCORE option (RFC 9668). The
+UDP and TCP clients send such a request with the token of an earlier
+protected request only once that request is over: answered, also with an
+unprotected error that its consumer takes, or expired. While it is still
+outstanding, while a consumer of its response still waits, or while an
+observation with the token is active (an Observe registration refused with an
+unprotected 4.01 is deregistered with a protected request with its token
+first), the request fails with `oscore.ErrTokenInUse` (RFC 7252, Section
+5.3.1). The check does not cover a protected response that has been verified
+but not yet handed to its handler: a plaintext request that reuses the token
+of a request sent with `WriteMessage` in that moment may get that response.
+Use a token that no request in progress has, as RFC 7252 requires.
 
 A response that the application writes with `WriteMessage` outside the
 handler, such as a separate response (RFC 7252 section 5.2.2) or an Observe
@@ -309,7 +500,9 @@ stays remembered when a later request with its token is answered. It keeps up to
 forgotten first. Such a response is never sent in plaintext: `WriteMessage`
 returns an error wrapping `oscore.ErrOSCORERequired` when the protected
 exchange of its token has ended, and, with `PlaintextDisabled`, when it
-answers no protected request the connection knows. With `PlaintextAllowed`, a
+answers no protected request the connection knows. A separate response to a
+plaintext request that the `PlaintextAllowlist` accepted is then sent only when
+it has the context of that request. With `PlaintextAllowed`, a
 response whose token the connection no longer remembers is refused too when it
 has the context of the protected request with that token, `r.Context()` in the
 handler of the request `r`. With any other context the connection cannot tell
@@ -474,9 +667,31 @@ and no protected observation with the token has ended.
 
 Once an OSCORE option is present, malformed messages, unknown contexts,
 authentication failures, and replays are rejected; they are never retried as
-plaintext. Outgoing requests with multiple configured contexts require an
+plaintext. Outgoing requests with multiple live contexts require an
 `OutgoingContextSelector`; without one, protection returns
-`oscore.ErrAmbiguousContext`.
+`oscore.ErrAmbiguousContext`. A configured selector is called for every
+protected request, even when only one context is live, because expiry or
+eviction of session contexts can leave only an unrelated peer's context; it
+must refuse a context that does not fit the request's destination. Earlier
+versions called the selector only when more than one context was live; a
+selector written on that assumption must now also handle a snapshot with a
+single context.
+
+The deregistration of an observation (`Cancel`, or the one sent when a
+registration fails but may have reached the server) follows its registration.
+When the registration was protected, every message of the deregistration is
+protected with the same context, that of the newest registration sent with the
+token, and neither the `OutgoingContextSelector` nor the `PlaintextAllowlist`
+is asked. When that context was removed, replaced, or has expired, nothing is
+sent: `Cancel` ends the observation locally and returns
+`oscore.ErrNoSecurityContext`. After a refresh of the registration with another
+context, a server can have an observer for each of the two contexts; `Cancel`
+ends only the one of the newest registration. When the registration was sent as
+plaintext, the deregistration is handled as any other request: the allowlist is
+asked, and a deregistration it refuses is protected, so a server may not match
+it to the observation. Accept the deregistration too when you allow a
+registration. This applies to observations made with `Observe` and `DoObserve`,
+not to a request with Observe 1 that an application sends itself.
 
 For an outstanding protected request, clients may receive the RFC 8613
 processing errors 4.00, 4.01, or 4.02 without OSCORE protection. Such responses
@@ -539,6 +754,12 @@ requirements that prevent nonce reuse. For durable deployments, configure a
 persists a unique value before returning it. Coordinate reservations across all
 processes and `Context` instances that share a sender key. A reserved value
 remains consumed even if protection or transmission later fails.
+
+Nonce reuse is particularly severe for AES-GCM and ChaCha20-Poly1305: AES-GCM
+nonce reuse can expose authentication-key information and enable forgery,
+while both designs can undermine confidentiality and should never reuse
+`(key, nonce)` pairs. AES-CCM also requires nonce uniqueness. Never treat
+`UnsafeVolatileSenderSequence: true` as suitable for production restart behavior.
 
 The file store reserves sender values in windows, so file locking prevents
 reuse but does not guarantee that independently active stores transmit in
@@ -776,9 +997,9 @@ timeouts, and response-size limits.
 
 ## Supported scope and limitations
 
-- HKDF-SHA-256 and AES-CCM-16-64-128, AES-CCM-16-64-256,
-  AES-CCM-16-128-128, and AES-CCM-16-128-256. The default remains
-  AES-CCM-16-64-128.
+- HKDF with SHA-256, SHA-384 or SHA-512, and the AES-CCM, AES-GCM and
+  ChaCha20-Poly1305 algorithms listed above. The defaults remain HKDF-SHA-256
+  and AES-CCM-16-64-128.
 - UDP, DTLS, TCP, and TLS transports.
 - Decrypted inner messages store at most 1,024 options
   (`message.MaxDecodedOptions`), the same library limit as for outer messages.
@@ -820,9 +1041,7 @@ timeouts, and response-size limits.
   its deregistration, which have the same token, are not combined: while the
   deregistration is in flight, its Block2 response replaces a partly received
   final response, whose later blocks are dropped, or refused if they can no
-  longer be verified. Over UDP and DTLS, a response to the deregistration that
-  arrives only after the next block of the final response was requested is
-  refused instead, and the final response completes the deregistration. If the
+  longer be verified. If the
   first block of the final response was handled before the deregistration is
   sent, but the next one is not requested yet, it is not requested anymore. If
   that deregistration was sent with `Do` and fails, the final response is lost
@@ -858,9 +1077,20 @@ timeouts, and response-size limits.
   representation freshness remains ordered by authenticated sequence. Once a
   representation is assembled, its fragment replay entries are released and
   its highest authenticated Partial IV remains as a high-water mark. The
-  number of fragments tracked before completion defaults to 1024 and can be
-  configured with `ContextConfig.QBlock2ObserveWindowSize` (maximum 1<<20);
-  exceeding the limit fails closed.
+  number of fragments tracked before completion defaults to 327680 (5<<16),
+  sized for the default Q-Block retry configuration and maximum tracked body,
+  and can be configured with `ContextConfig.QBlock2ObserveWindowSize`
+  (maximum 1<<20); exceeding the limit fails closed. A registration protected
+  with a context whose window is too small for the Q-Block configuration fails
+  with `oscore.ErrInvalidContext`. The context of each message is checked
+  before the message is protected, so a refused one uses no sender sequence
+  number, and with a single context, a registration that needs protection from
+  its first message sends nothing. The body of a FETCH registration can be
+  split into several messages, though: if the `OutgoingContextSelector` returns
+  a context with a too small window only for a later one, or the
+  `PlaintextAllowlist` lets only the earlier ones go without OSCORE, the
+  registration fails after the earlier ones were sent. Decide the same for all
+  messages of a body.
 - No-Response suppression is preserved for protected requests over UDP, DTLS,
   TCP, and TLS; the application processes each request while the suppressed
   response is not sent.
@@ -880,7 +1110,9 @@ timeouts, and response-size limits.
   UDP integration tests cover protected Q-Block2 Observe fragment loss,
   recovery, reordering, and duplication.
 - Pre-established unicast contexts only. Group OSCORE, automatic context
-  establishment (including EDHOC), and multicast OSCORE are unsupported. The
+  establishment (including EDHOC), and multicast OSCORE are unsupported;
+  `ProcessorConfig.IncomingRequestHook` lets an external mechanism establish
+  contexts from incoming requests. The
   `net/oscore/proxy` package provides only the minimal forwarding scope above;
   the surrounding UDP/DTLS Blockwise transport handles Outer Blockwise
   fragments. A `RoundTripper` forwarding large envelopes must likewise use a

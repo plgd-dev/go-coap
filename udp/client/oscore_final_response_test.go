@@ -492,9 +492,10 @@ func TestOSCORELastBlockOfFinalResponseIsNotAddedToDeregistrationResponse(t *tes
 	})
 }
 
-// A final response whose next block was requested before the response to the
-// deregistration arrives completes the deregistration, whole: the request
-// replaced the exchange that would verify the other response.
+// The request for the next block of a final response, sent before the response
+// to the deregistration arrives, keeps the exchange that verifies that
+// response: the deregistration gets it, whole, and no block of the final
+// response, whose rest is refused.
 func TestOSCOREFinalResponseContinuedBeforeDeregistrationResponseArrives(t *testing.T) {
 	forEachDeregistration(t, func(t *testing.T, deregister deregisterFunc, typ message.Type) {
 		p := newOSCOREObservePeer(t)
@@ -503,11 +504,12 @@ func TestOSCOREFinalResponseContinuedBeforeDeregistrationResponseArrives(t *test
 		p.process(t, p.block(t, p.registration, typ, finalBlock, 0, true))
 		continuation := p.requestBlock(t, 1)
 		p.process(t, p.block(t, exchange, typ, canceledBlock, 0, true))
-		require.Len(t, p.errors(), 1, "the response to the deregistration was not refused")
+		require.Empty(t, p.errors(), "the response to the deregistration was refused")
+		exchange = p.requestBlock(t, 1)
 		p.process(t, p.block(t, continuation, typ, finalBlock, 1, true))
-		p.process(t, p.block(t, p.requestBlock(t, 2), typ, "FINAL", 2, false))
-		wait(t, finalBlock+finalBlock+"FINAL")
-		require.Len(t, p.errors(), 1)
+		p.process(t, p.block(t, exchange, typ, "CANCELED", 1, false))
+		wait(t, canceledBlock+"CANCELED")
+		require.Len(t, p.errors(), 1, "the late block of the final response was not refused")
 		require.NoError(t, p.cc.Context().Err())
 	})
 }

@@ -1025,6 +1025,14 @@ func TestTCPOSCOREResponseWaitOfEndedRegistrationOwner(t *testing.T) {
 	require.False(t, tcpOSCOREResponseWait{
 		registration: &tcpOSCORERegistrationState{},
 	}.Returned())
+
+	// The response to a plaintext deregistration ends the observation when
+	// its Do has returned, unless the observation has ended too.
+	returned := &tcpOSCOREDoWait{}
+	returned.returned.Store(true)
+	require.True(t, tcpOSCOREResponseWait{request: returned, owner: endedOSCORERegistrationOwner}.Returned())
+	require.False(t, tcpOSCOREResponseWait{request: returned, owner: new(int)}.Returned())
+	require.False(t, tcpOSCOREResponseWait{request: &tcpOSCOREDoWait{}, owner: endedOSCORERegistrationOwner}.Returned())
 }
 
 // A final response to the registration, verified before Cancel sent its
@@ -2546,6 +2554,8 @@ func TestTCPOSCOREResponseWaitExpired(t *testing.T) {
 		{"request", tcpOSCOREResponseWait{request: &tcpOSCOREDoWait{}, deadline: past}, true},
 		{"request in time", tcpOSCOREResponseWait{request: &tcpOSCOREDoWait{}, deadline: future}, false},
 		{"request without deadline", tcpOSCOREResponseWait{request: &tcpOSCOREDoWait{}}, false},
+		{"plaintext deregistration", tcpOSCOREResponseWait{request: &tcpOSCOREDoWait{}, deadline: past, owner: endedOSCORERegistrationOwner}, true},
+		{"plaintext deregistration of an active observation", tcpOSCOREResponseWait{request: &tcpOSCOREDoWait{}, deadline: past, owner: new(int)}, false},
 		{"cancellation", tcpOSCOREResponseWait{registration: ended, cancelWait: &tcpOSCOREDoWait{deadline: past}}, true},
 		{"cancellation in time", tcpOSCOREResponseWait{registration: ended, cancelWait: &tcpOSCOREDoWait{deadline: future}}, false},
 		{"cancellation of an active observation", tcpOSCOREResponseWait{registration: active, cancelWait: &tcpOSCOREDoWait{deadline: past}}, false},

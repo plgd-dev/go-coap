@@ -19,6 +19,7 @@ import (
 	"github.com/plgd-dev/go-coap/v3/internal/deregistration"
 	"github.com/plgd-dev/go-coap/v3/internal/observationidentity"
 	"github.com/plgd-dev/go-coap/v3/internal/observationinstance"
+	"github.com/plgd-dev/go-coap/v3/internal/oscoreregistration"
 	"github.com/plgd-dev/go-coap/v3/internal/requestnotsent"
 	"github.com/plgd-dev/go-coap/v3/internal/responseadmission"
 	"github.com/plgd-dev/go-coap/v3/internal/unverifiedresponse"
@@ -728,6 +729,9 @@ var (
 	// is intact.
 	errReceivedBlockWaitAbandoned = errors.New("block stopped waiting for its transfer")
 	errNoPairedRequest            = errors.New("cannot request body without paired request")
+	// errBlock1Unsupported reports a Block1 transfer of a request code that
+	// the receiver does not reassemble.
+	errBlock1Unsupported = errors.New("block1 transfer of an unsupported request code")
 	// errContinuationEnded reports that the continuation a block answers
 	// has ended; see getCurrentSentRequest.
 	errContinuationEnded = errors.New("continuation ended")
@@ -793,6 +797,7 @@ func New[C Client](
 // SetDebug enables protocol diagnostics for BlockWise processing.
 func (b *BlockWise[C]) SetDebug(debug func(format string, args ...any)) {
 	b.debug = debug
+	b.qblock.SetDebug(debug)
 }
 
 func (b *BlockWise[C]) debugf(format string, args ...any) {
@@ -2936,14 +2941,19 @@ func (b *BlockWise[C]) WriteMessage(request *pool.Message, maxSZX SZX, maxMessag
 	first := w.Message().Context()
 	notSent = false
 	err = writeMessage(w.Message())
-	var errNotSent *requestnotsent.Error
-	if !isRequestCode(request.Code()) && errors.As(err, &errNotSent) {
+	if requestnotsent.NothingSent(err) {
 		// With OSCORE, the connection may not have put back what the response
 		// ended: later notifications would then be refused.
 		notSent = !errors.Is(err, oscore.ErrOSCORERequired)
 		if withdraw != nil {
-			// The first block of the response was not sent, e.g. as OSCORE
-			// refused it: a continuation must not get the rest of it.
+			// The first block was not sent. For a response, e.g. as OSCORE
+			// refused it, a continuation must not get the rest of it. A
+			// request, e.g. refused because its token is in use, starts no
+			// transfer: a later request with the token is not taken for a
+			// collision with it. Another error, such as a missing
+			// acknowledgement or a retransmission that was not sent, does not
+			// show that no block reached the peer, so the transfer stays for a
+			// late continuation. Only the transfer this call stored is removed.
 			withdraw()
 		}
 		return err
@@ -4473,6 +4483,16 @@ func isSuccessCode(code codes.Code) bool {
 	return code>>5 == 2
 }
 
+// withdrawTransfer removes the transfer stored in element under exchangeKey,
+// whose first block was not sent.
+func (b *BlockWise[C]) withdrawTransfer(exchangeKey blockwiseKey, element *cache.Element[*sendingMessage]) {
+	if element.Data().local {
+		b.dropWrittenRequest(exchangeKey, element)
+		return
+	}
+	b.deleteSendingMessageIfCurrent(exchangeKey, element)
+}
+
 // dropWrittenRequest removes the transfer of a request written with
 // WriteMessage, stored in element under exchangeKey. A continuation that
 // loaded it before finds no message, so it sends no block after the transfer
@@ -4646,6 +4666,10 @@ func (b *BlockWise[C]) handleReceiveError(w *responsewriter.ResponseWriter[C], r
 		b.sendServiceUnavailableRetryAfter(w, r.token, receivedBlockRetryAfter)
 	case errors.Is(err, ErrRequestEntityTooLarge) && r.hasBlock1:
 		b.sendEntityTooLarge(w, r.token, r.options.HasOption(message.OSCORE))
+	case errors.Is(err, errBlock1Unsupported):
+		// Block1 is critical; a server that cannot process it for the request
+		// answers 4.02 (RFC 7959 section 2.3, RFC 7252 section 5.4.1).
+		b.sendErrorCode(w, r.token, codes.BadOption)
 	case errors.Is(err, errBlockOutOfRange):
 		// E.g. a GET continuation whose transfer is gone regenerates a
 		// representation that ends before the block it asks for.
@@ -4654,6 +4678,44 @@ func (b *BlockWise[C]) handleReceiveError(w *responsewriter.ResponseWriter[C], r
 		b.sendEntityIncomplete(w, r.token)
 	}
 	b.errors(fmt.Errorf("handleReceivedMessage(code=%v, mid=%d, token=%x): %w", r.code, r.messageID, r.token, err))
+}
+
+// handleReceivedBlock2Message handles a received message other than a
+// signal or a request of a method handled by handleReceivedMessage: a
+// response, or a request of another request code. Block1 transfers are
+// reassembled only for those methods, so the handler of another request code,
+// e.g. an unassigned one in 0.08-0.31, gets a body only when it fits in one
+// block, never part of one. A request of such a code in more blocks gets 4.02
+// (Bad Option) before any handler runs, also when the application does not
+// implement the code and would answer 4.05 (Method Not Allowed): this layer
+// cannot tell these apart.
+func (b *BlockWise[C]) handleReceivedBlock2Message(
+	w *responsewriter.ResponseWriter[C],
+	r *pool.Message,
+	received receivedMessageSnapshot,
+	ctx *incomingMessageContext[C],
+) (bool, error) {
+	if codes.IsRequestClassCode(received.code) && received.hasBlock1 && !isSingleBlock1(received) {
+		return false, fmt.Errorf("%w: %v", errBlock1Unsupported, received.code)
+	}
+	if r.Code() >= codes.Created {
+		// Block1 in a response only acknowledges the request transfer (RFC 7959 §2.3).
+		r.Remove(message.Block1)
+	}
+	ctx.maxSZX = fitSZX(r, message.Block2, ctx.maxSZX)
+	return b.processReceivedMessage(w, r, ctx.maxSZX, ctx.next, ctx.remoteAddr,
+		transferKeys{exchange: ctx.exchangeKey, sendingKey: ctx.sendingExchangeKey},
+		receivedBlockOptions{block: message.Block2, size: message.Size2})
+}
+
+// isSingleBlock1 reports whether the Block1 option of received is valid and
+// marks the only block of the body: NUM 0 and no more blocks.
+func isSingleBlock1(received receivedMessageSnapshot) bool {
+	if !received.block1Valid {
+		return false
+	}
+	_, num, more, err := DecodeBlockOption(received.block1)
+	return err == nil && num == 0 && !more
 }
 
 func handleBlock2Request[C Client](w *responsewriter.ResponseWriter[C], r *pool.Message, next func(*responsewriter.ResponseWriter[C], *pool.Message), startBlock uint32) uint32 {
@@ -4726,14 +4788,7 @@ func (b *BlockWise[C]) handleReceivedMessage(
 		}
 		matchedResponse = isMatchedResponse(matchedRequest, receivedCode)
 	default:
-		if r.Code() >= codes.Created {
-			// Block1 in a response only acknowledges the request transfer (RFC 7959 §2.3).
-			r.Remove(message.Block1)
-		}
-		ctx.maxSZX = fitSZX(r, message.Block2, ctx.maxSZX)
-		matchedRequest, errP := b.processReceivedMessage(w, r, ctx.maxSZX, ctx.next, ctx.remoteAddr,
-			transferKeys{exchange: ctx.exchangeKey, sendingKey: ctx.sendingExchangeKey},
-			receivedBlockOptions{block: message.Block2, size: message.Size2})
+		matchedRequest, errP := b.handleReceivedBlock2Message(w, r, received, &ctx)
 		if errP != nil {
 			return matchedRequest, errP
 		}
@@ -5729,7 +5784,7 @@ func (b *BlockWise[C]) startSendingTransferWithdrawable(w *responsewriter.Respon
 	}
 	sending.mutex.Unlock()
 	b.bindWrittenRequest(exchangeKey, el)
-	return false, func() { b.deleteSendingMessageIfCurrent(exchangeKey, el) }, nil
+	return false, func() { b.withdrawTransfer(exchangeKey, el) }, nil
 }
 
 // storeSendingTransfer stores sending under exchangeKey; see
@@ -8204,6 +8259,9 @@ func (b *BlockWise[C]) sendReceivedBlockContinue(w *responsewriter.ResponseWrite
 	if block.blockType == message.Block2 {
 		sendMessage.SetContext(context.WithValue(continuationContext(r, r), continuationTransferKey{}, mg))
 		num = payloadSize / szx.Size()
+		// The rest of the response to a deregistration is requested with the
+		// protection of the deregistration.
+		sendMessage.SetContext(oscoreregistration.Copy(sendMessage.Context(), sentRequest.Context()))
 		sendMessage.ResetOptionsTo(sentRequest.Options())
 		sendMessage.SetCode(sentRequest.Code())
 		sendMessage.Remove(message.Observe)

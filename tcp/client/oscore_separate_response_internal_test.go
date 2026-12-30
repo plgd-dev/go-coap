@@ -3,6 +3,7 @@ package client
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"runtime"
 	"testing"
@@ -393,9 +394,15 @@ func TestOSCORESeparateResponseNotSentKeepsRequestPending(t *testing.T) {
 				return tc.cc.WriteMessage(resp)
 			}
 			if !test.notSent {
-				require.NoError(t, tc.peerConn.Close())
+				// The peer gets only the first byte of the response.
+				closed := make(chan error, 1)
+				go func() {
+					_, errRead := tc.peerConn.Read(make([]byte, 1))
+					closed <- errors.Join(errRead, tc.peerConn.Close())
+				}()
 				err := writeResponse(context.Background())
 				require.Error(t, err)
+				require.NoError(t, <-closed)
 				var notSent *requestnotsent.Error
 				require.NotErrorAs(t, err, &notSent)
 				require.Equal(t, protectedtokens.Answered, state())

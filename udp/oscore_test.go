@@ -1316,6 +1316,21 @@ func TestOSCOREUDPRejectsMalformedTransportMessages(t *testing.T) {
 			options: message.Options{{ID: message.OSCORE, Value: bytes.Repeat([]byte{0xff}, 256)}},
 			wantErr: oscore.ErrInvalidOSCOREMessage,
 		},
+		{
+			name:    "truncated OSCORE option, unassigned request code",
+			code:    8,
+			options: message.Options{{ID: message.OSCORE, Value: []byte{0x09}}},
+			wantErr: oscore.ErrInvalidOSCOREMessage,
+		},
+		{
+			name: "duplicate OSCORE options, unassigned request code",
+			code: 8,
+			options: message.Options{
+				{ID: message.OSCORE, Value: validOSCOREOption},
+				{ID: message.OSCORE, Value: validOSCOREOption},
+			},
+			wantErr: oscore.ErrInvalidOSCOREMessage,
+		},
 	}
 	for i, test := range malformedMessages {
 		t.Run(test.name, func(t *testing.T) {
@@ -2632,11 +2647,10 @@ func TestOSCOREStrictPolicyNeverDeliversReservedClassToHandler(t *testing.T) {
 		"a message of a reserved class reached the application")
 }
 
-// TestOSCORERefusesToSendRequestOfUnassignedMethodCode checks that a request
-// with an unassigned method code is not sent in plaintext by an endpoint with
-// OSCORE: OSCORE protects only GET..iPATCH, so such a request fails, as does
-// a message whose code has a reserved class.
-func TestOSCORERefusesToSendRequestOfUnassignedMethodCode(t *testing.T) {
+// TestOSCORERefusesToSendMessageOfReservedClass checks that a message whose
+// code has a reserved class, which OSCORE does not protect, is not sent in
+// plaintext by an endpoint with OSCORE: it fails.
+func TestOSCORERefusesToSendMessageOfReservedClass(t *testing.T) {
 	listener, err := coapNet.NewListenUDP("udp", "127.0.0.1:0")
 	require.NoError(t, err)
 	var handled atomic.Int32
@@ -2671,9 +2685,8 @@ func TestOSCORERefusesToSendRequestOfUnassignedMethodCode(t *testing.T) {
 	_, err = cc.Get(ctx, "/ready")
 	require.NoError(t, err)
 	for _, code := range []codes.Code{
-		codes.IPATCH + 1, // 0.08, unassigned method
-		32,               // 1.00, reserved class
-		192,              // 6.00, reserved class
+		32,  // 1.00, reserved class
+		192, // 6.00, reserved class
 	} {
 		request, errR := cc.NewGetRequest(ctx, "/secret")
 		require.NoError(t, errR)

@@ -38,7 +38,9 @@ var (
 func ClassifyOption(id message.OptionID) OptionClass {
 	switch id {
 	// Hop-Limit needs to be available to proxies to decrement it (RFC 8768).
-	case message.URIHost, message.URIPort, message.OSCORE, message.ProxyURI, message.ProxyScheme, message.HopLimit:
+	// EDHOC signals a combined EDHOC + OSCORE request (RFC 9668).
+	case message.URIHost, message.URIPort, message.OSCORE, message.ProxyURI, message.ProxyScheme, message.HopLimit,
+		message.EDHOC:
 		return ClassU
 	// Echo and Request-Tag may be Inner or Outer, with independent values (RFC 9175 §2.2.1, §3.2.1).
 	case message.Echo, message.RequestTag, message.Observe, message.MaxAge, message.Block1, message.Block2, message.Size1, message.Size2,
@@ -199,6 +201,11 @@ func DecodeInner(plaintext []byte) (message.Message, error) {
 		return message.Message{}, err
 	}
 	if len(split.Outer) != 0 {
+		for _, option := range split.Outer {
+			if option.ID == message.EDHOC {
+				return message.Message{}, ErrUnprocessedEDHOCOption
+			}
+		}
 		return message.Message{}, fmt.Errorf("%w: plaintext contains Class U option", ErrInvalidInnerMessage)
 	}
 	return decoded, nil

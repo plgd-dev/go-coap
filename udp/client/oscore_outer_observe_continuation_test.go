@@ -73,11 +73,14 @@ func observeWithOSCOREOuterBlockwise(t *testing.T, set func(req *pool.Message)) 
 	}))
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	request := c.cc.AcquireMessage(ctx)
+	returned := make(chan struct{})
 	t.Cleanup(func() {
 		cancel()
-		c.cc.ReleaseMessage(request)
 		_ = c.cc.Close()
 		_ = c.session.Close()
+		// The registration reads request until it returns.
+		<-returned
+		c.cc.ReleaseMessage(request)
 	})
 	request.SetType(message.NonConfirmable)
 	request.SetCode(codes.GET)
@@ -85,6 +88,7 @@ func observeWithOSCOREOuterBlockwise(t *testing.T, set func(req *pool.Message)) 
 	request.SetObserve(0)
 	set(request)
 	go func() {
+		defer close(returned)
 		_, errO := c.cc.doObserve(request, func(n *pool.Message) {
 			if body, errB := n.ReadBody(); errB == nil {
 				c.bodies <- body
