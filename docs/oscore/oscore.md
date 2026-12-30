@@ -297,6 +297,181 @@ returned context before dispatching: it is non-nil for a successfully
 authenticated OSCORE request and nil for a plaintext request. Otherwise, use
 separate endpoints when some resources must not accept plaintext.
 
+A response that the application writes with `WriteMessage` outside the
+handler, such as a separate response (RFC 7252 section 5.2.2) or an Observe
+notification, is protected for the protected request it answers. The
+connection remembers, for EXCHANGE_LIFETIME, the tokens of requests whose
+handler has not answered them, of protected requests that were answered, and
+of protected observations that ended: deregistered, canceled with
+`CancelObservation` or ended by a final notification. The end of an observation
+stays remembered when a later request with its token is answered. It keeps up to
+`MaxOSCOREProtectedTokens` of each kind per connection, the oldest being
+forgotten first. Such a response is never sent in plaintext: `WriteMessage`
+returns an error wrapping `oscore.ErrOSCORERequired` when the protected
+exchange of its token has ended, and, with `PlaintextDisabled`, when it
+answers no protected request the connection knows. With `PlaintextAllowed`, a
+response whose token the connection no longer remembers is refused too when it
+has the context of the protected request with that token, `r.Context()` in the
+handler of the request `r`. With any other context the connection cannot tell
+that it answers a protected request, and sends it as it is: write a separate
+response with the context of its request.
+With `options.WithOSCOREOuterBlockwise()`, a separate response that needs several
+blocks is not supported: `WriteMessage` sends it in Inner Block-wise blocks and
+may return no error, but a client that uses Outer Block-wise cannot retrieve the
+rest. A response in several blocks reaches such a client only when the handler
+sets it, e.g. with `SetResponse`, and the request came in Outer Block-wise blocks
+itself. Otherwise, keep the response within one block, or use Inner Block-wise,
+the default, at both endpoints.
+A peer may reuse the token of a request once the exchange of that request is
+over for it. A response written late with the context of the earlier request is
+refused while a later protected request with the token waits for its answer or
+is observed: it would be taken for the answer to that one. So is one without
+Observe with the context of an earlier plaintext request. With any other
+context, the response goes to the later request. A notification written with the
+context of an earlier registration of the same resource goes to the later
+registration, and one for another resource is refused. A response with the
+context of a request of one OSCORE identity, that is, its Recipient ID and ID
+Context, is never protected for another one. A request of another identity with
+the token of an observation does not end it: only a registration replaces it,
+once its handler has accepted it. Until such a request is answered, a response
+is protected for the identity whose request its context has. Without the
+context of a request with the token, a response that may be for either is not
+sent, but may be written again; nor is one with Observe and the context of a
+later request that registers nothing. A request that is never answered keeps the
+token shared: responses to later requests of the other identity are then refused
+too, until the first one sends a request again or the record expires, so write
+each response with `WriteMessage` with `r.Context()` of its request `r`. Whose response it is
+is decided when `WriteMessage` is called: it is not sent when the token comes to
+belong to another identity before the response, or a later payload of its Q-Block body,
+is written. Once the registration is accepted, a response written from then on
+without that context goes to the new observer, and one with the context of the
+earlier registration is refused: where several identities share a connection,
+write each notification with the context of its registration, `r.Context()` in
+the handler of the registration `r`, without its cancellation. The payloads of
+FETCH registrations are not compared: use the context of the later registration
+when they differ. A message with the token of another exchange that a handler sets
+with `SetMessage`, such as a notification, is written as with `WriteMessage`:
+protected for that exchange, or refused. It does not answer the request of the
+handler, which may still get a separate response; over UDP, a confirmable one
+gets an Empty ACK. A message without a token is the reply to the request. When
+the handler of a protected request sets a message whose token belongs to no
+protected exchange, the message is refused, never sent in plaintext: it may be
+the answer to that request with a wrong token. This includes a notification for
+an observer that registered in plaintext, which the connection cannot tell from
+it: write such a notification with `WriteMessage`.
+A separate response answers its request, and a final notification ends its
+observation, once it is handed to the transport. The error of `WriteMessage`
+tells what became of a response. Check it in this order; the Q-Block errors
+come only for an observation with Q-Block, also without OSCORE:
+
+| Error wraps | Was it sent? | What to do |
+|---|---|---|
+| `oscore.ErrOSCORERequired` (also wraps `client.RequestNotSentError`) | No | Do not write it again: it is refused again. The protected exchange of its token has ended, also while the response was written, or the token belongs to another request. Drop the observer that a notification was for, unless the final notification of the observation is still being written: wait for the result of that one first, as the observation goes on if it was not sent (see below). |
+| `blockwise.ErrQBlockObservationCanceled` | Maybe | Do not write it again. The client is no longer an observer: drop it. |
+| `blockwise.ErrQBlockNotificationSuperseded` | Maybe | A newer notification, or the response to a new registration of the client, took its place: a notification with Observe needs no writing again. A final one gets this error only when the client registered again: write a new final one if the new registration is to end too. |
+| `blockwise.ErrMessageNotAcknowledged`, `blockwise.ErrMessageReset` | Yes | The client did not acknowledge it, or rejected it: drop the observer. |
+| `client.RequestNotSentError` and `blockwise.ErrQBlockTooLarge` | No | The body or the datagram does not fit. The observation goes on: write the current state later, or a smaller one. |
+| `client.RequestNotSentError` otherwise | No | The request still waits for its answer, or the observation goes on: write a new response, unless the connection is closed or the context of the response is done. |
+| Anything else, such as a context or write error | Maybe | It counts as sent. The request is answered; an observation goes on unless the notification was the final one. |
+
+A context that ends is reported as `context.Canceled` or
+`context.DeadlineExceeded`. Errors of the rows above the last one may wrap these
+too: `blockwise.ErrQBlockObservationCanceled` always wraps `context.Canceled`,
+`blockwise.ErrMessageNotAcknowledged` wraps `context.DeadlineExceeded`, and a
+`client.RequestNotSentError` wraps the reason the response was not sent. The
+specific rows take precedence: treat an error as a context error only when it
+matches none of them.
+
+Write a response that was not sent from a new message: `WriteMessage` may replace
+the message it is given with its protected form. Do not write it again in a loop
+from the handler of a registration with its token: while that handler runs, a
+Q-Block notification for the observation that the registration renews is not
+sent. Once the handler has returned, it is sent for the new registration, so
+write it again only if it suits that one, which may be for another resource and
+which a final notification ends. It fails with
+`blockwise.ErrQBlockObservationCanceled`, with OSCORE maybe with
+`oscore.ErrOSCORERequired`, when the handler refused the registration.
+
+These responses are not sent and may be written again, besides those that the
+transport could not write:
+
+- a response whose first block cannot be prepared, e.g. as its body cannot be
+  read;
+- a response in Block-wise blocks, except a notification of a GET observation,
+  whose token came to belong to another OSCORE identity while it was prepared;
+- a response written without the context of its request while its token belongs
+  to exchanges of two OSCORE identities (see above): write it with that context,
+  or once the later request is answered;
+- a notification in blocks of a FETCH observation, or any notification of a
+  Q-Block observation, final or not, that the client registered again while the
+  notification was prepared: the registration dropped its blocks;
+- a notification whose observation changed during each of a few attempts to
+  protect it. One whose observation is registered again only once meanwhile is
+  protected for the new registration;
+- a notification in blocks or a final one of a FETCH observation, or any
+  notification of a Q-Block observation, that is written while the final
+  notification of the observation is being written. Wait for the result of that
+  one: only if it was not sent does the observation go on. With OSCORE, any
+  notification written meanwhile fails with `oscore.ErrOSCORERequired` instead,
+  as the final one has ended the protected exchange: do not drop the observer
+  before the result of the final one is known.
+
+When the final notification of a FETCH or Q-Block observation was not sent, the
+blocks of the next notifications can be retrieved, but the transfer of the last
+notification before is not put back: a client that still retrieves it gets 4.08
+Request Entity Incomplete, as after any notification that was not sent.
+
+A response that was not sent leaves its request or observation as it was only
+while nothing else changed the token meanwhile. When a later request with the
+token came, the observation was canceled, another response was let through for the
+observation that the response would have registered, such as a notification or
+the answer of the handler, or the record of the request expired or later
+requests took its place, as the connection remembers a limited number, the
+request stays answered, or the observation ended, as if the response had been
+sent. When nothing with the token is left then that a response could be
+protected for, neither an observation nor a waiting registration of the client,
+the error wraps `oscore.ErrOSCORERequired` besides `client.RequestNotSentError`:
+it was not sent, and none can be written instead. The registration for its
+notifications in blocks has ended too. A client that already got the final notification
+may reuse the token before the write of that notification returns, e.g. as its
+ACK was lost: the answer to that request is sent.
+Not sent refers to the response with its first block. A continuation that the
+peer sent meanwhile is a request of its own, and may have been answered with
+its block of the body before the first block failed to be written. If it has
+the token of the response, it is a later request with the token: the request
+of the response then stays answered, and a response written again is refused with
+`oscore.ErrOSCORERequired`.
+A response is protected for the request or observation that its token belongs
+to, also when it is written with the context of another request, such as one
+whose handler notifies the observers.
+A response written in Block-wise blocks serves its continuations only once
+the connection has protected its first block: a continuation that comes
+before gets 4.08 Request Entity Incomplete, and a refused response leaves
+nothing that a continuation could read. The response of a handler changes
+the state of its token only while the token still belongs to its request:
+when a separate response already answered the request and the peer reused
+the token, the record and observation of the later request stay, also once
+the later request was answered. A late separate response to the earlier
+request is then refused. Requests are ordered by their arrival on the
+connection: the observation of an earlier request with the token, such as
+one that a registration refreshes or a deregistration ends, is still replaced
+or ended.
+
+As `WriteMessage` knows a request only by its token, a separate response
+answers the latest protected request with that token, so a peer must not reuse
+a token while an earlier request with it waits for its answer. With
+`PlaintextAllowed` this also covers plaintext requests that someone injects
+from the address of the peer: use `PlaintextDisabled` where that is possible. A plaintext
+request with the token of a protected request that waits for its answer, or of
+a protected observation, is dropped and reported to the error callback, and when a
+plaintext and then a protected request with the same token both wait for their
+answers, a response written for the token is refused. After a protected
+exchange has ended, a plaintext request that reuses its token is answered by
+its handler. A separate response to it is refused until the token is
+forgotten, as it may be a late response to the protected request, unless it
+is written with the context of the plaintext request, has no Observe option
+and no protected observation with the token has ended.
+
 Once an OSCORE option is present, malformed messages, unknown contexts,
 authentication failures, and replays are rejected; they are never retried as
 plaintext. Outgoing requests with multiple configured contexts require an

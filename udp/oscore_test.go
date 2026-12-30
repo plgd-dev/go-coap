@@ -2883,3 +2883,211 @@ func TestReservedClassReplyOfProcessorHandlerKeepsConnection(t *testing.T) {
 	cc.ReleaseMessage(resp)
 	require.False(t, closed.Load(), "the server closed the connection")
 }
+
+// The payloads of an OSCORE Q-Block notification after its first set of
+// MAX_PAYLOADS answer the request of the client to continue: the client gets
+// the whole notification, in every set, and the observation goes on.
+func TestOSCOREQBlock2ObserveNotificationInSeveralSets(t *testing.T) {
+	for _, typ := range []message.Type{message.NonConfirmable, message.Confirmable} {
+		for _, final := range []bool{false, true} {
+			t.Run(fmt.Sprintf("type=%v/final=%v", typ, final), func(t *testing.T) {
+				testOSCOREQBlock2ObserveNotificationInSeveralSets(t, typ, final)
+			})
+		}
+	}
+}
+
+// The server ends an observation that a FETCH in several Q-Block1 payloads
+// registered: OSCORE takes the first payload for the registration, Q-Block the
+// one that completes the body.
+func TestOSCOREQBlock1ObserveFinalNotification(t *testing.T) {
+	for _, typ := range []message.Type{message.NonConfirmable, message.Confirmable} {
+		for _, answer := range []int{7, 3000} {
+			t.Run(fmt.Sprintf("type=%v/answer=%d", typ, answer), func(t *testing.T) {
+				testOSCOREQBlock1ObserveFinalNotification(t, typ, answer)
+			})
+		}
+	}
+}
+
+func testOSCOREQBlock1ObserveFinalNotification(t *testing.T, typ message.Type, answer int) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	listener, err := coapNet.NewListenUDP("udp", "127.0.0.1:0")
+	require.NoError(t, err)
+	registered := make(chan func(code codes.Code, observe int, body []byte) error, 1)
+	logErrors := options.WithErrors(func(err error) { t.Logf("error: %v", err) })
+	server := udp.NewServer(
+		logErrors,
+		options.WithOSCORE(newUDPOSCOREProcessor(t, "server", "client", false)),
+		options.WithQBlockwise(options.QBlockwiseAuto),
+		options.WithBlockwise(true, blockwise.SZX64, 5*time.Second),
+		options.WithHandlerFunc(func(w *responsewriter.ResponseWriter[*client.Conn], req *pool.Message) {
+			if errS := w.SetResponse(codes.Content, message.AppOctets, bytes.NewReader(bytes.Repeat([]byte("i"), answer))); errS != nil {
+				t.Errorf("set response: %v", errS)
+			}
+			if observe, errO := req.Observe(); errO != nil || observe != 0 {
+				return
+			}
+			w.Message().SetObserve(1)
+			conn, token := w.Conn(), bytes.Clone(req.Token())
+			registered <- func(code codes.Code, observe int, body []byte) error {
+				notification := conn.AcquireMessage(conn.Context())
+				defer conn.ReleaseMessage(notification)
+				notification.SetCode(code)
+				notification.SetToken(token)
+				notification.SetType(typ)
+				if observe >= 0 {
+					notification.SetObserve(uint32(observe))
+				}
+				notification.SetContentFormat(message.AppOctets)
+				notification.SetBody(bytes.NewReader(body))
+				return conn.WriteMessage(notification)
+			}
+		}),
+	)
+	serverDone := make(chan error, 1)
+	go func() { serverDone <- server.Serve(listener) }()
+	defer func() {
+		server.Stop()
+		require.NoError(t, <-serverDone)
+	}()
+	cc, err := udp.Dial(listener.LocalAddr().String(),
+		logErrors,
+		options.WithOSCORE(newUDPOSCOREProcessor(t, "client", "server", false)),
+		options.WithQBlockwise(options.QBlockwiseOnly),
+		options.WithBlockwise(true, blockwise.SZX64, 5*time.Second),
+	)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, cc.Close()) }()
+
+	received := make(chan string, 4)
+	req, err := cc.NewObserveRequest(ctx, "/observe")
+	require.NoError(t, err)
+	defer cc.ReleaseMessage(req)
+	req.SetCode(codes.FETCH)
+	req.SetType(typ)
+	req.SetContentFormat(message.AppOctets)
+	req.SetBody(bytes.NewReader(bytes.Repeat([]byte("q"), 300)))
+	_, err = cc.DoObserve(req, func(resp *pool.Message) {
+		body, errR := resp.ReadBody()
+		if errR != nil {
+			t.Errorf("read notification: %v", errR)
+		}
+		received <- fmt.Sprintf("%v %v %s", resp.Code(), resp.HasOption(message.Observe), body)
+	})
+	require.NoError(t, err)
+	next := func(code codes.Code, observe bool, body string) {
+		t.Helper()
+		select {
+		case got := <-received:
+			require.Equal(t, fmt.Sprintf("%v %v %s", code, observe, body), got)
+		case <-ctx.Done():
+			require.Fail(t, "the notification did not arrive")
+		}
+	}
+	next(codes.Content, true, strings.Repeat("i", answer))
+	write := <-registered
+	for i, body := range []string{"small", strings.Repeat("n", 200)} {
+		require.NoError(t, write(codes.Content, 2+i, []byte(body)))
+		next(codes.Content, true, body)
+	}
+	body := strings.Repeat("final", 40)
+	require.NoError(t, write(codes.NotFound, -1, []byte(body)))
+	next(codes.NotFound, false, body)
+}
+
+func testOSCOREQBlock2ObserveNotificationInSeveralSets(t *testing.T, typ message.Type, final bool) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	listener, err := coapNet.NewListenUDP("udp", "127.0.0.1:0")
+	require.NoError(t, err)
+	registered := make(chan func(code codes.Code, observe int, body []byte) error, 1)
+	server := udp.NewServer(
+		options.WithOSCORE(newUDPOSCOREProcessor(t, "server", "client", false)),
+		options.WithQBlockwise(options.QBlockwiseAuto),
+		options.WithBlockwise(true, blockwise.SZX1024, 5*time.Second),
+		options.WithHandlerFunc(func(w *responsewriter.ResponseWriter[*client.Conn], req *pool.Message) {
+			if errS := w.SetResponse(codes.Content, message.AppOctets, bytes.NewReader([]byte("initial"))); errS != nil {
+				t.Errorf("set response: %v", errS)
+			}
+			if observe, errO := req.Observe(); errO != nil || observe != 0 {
+				return
+			}
+			w.Message().SetObserve(1)
+			conn, token := w.Conn(), bytes.Clone(req.Token())
+			registered <- func(code codes.Code, observe int, body []byte) error {
+				notification := conn.AcquireMessage(conn.Context())
+				defer conn.ReleaseMessage(notification)
+				notification.SetCode(code)
+				notification.SetToken(token)
+				notification.SetType(typ)
+				if observe >= 0 {
+					notification.SetObserve(uint32(observe))
+				}
+				notification.SetContentFormat(message.AppOctets)
+				notification.SetBody(bytes.NewReader(body))
+				return conn.WriteMessage(notification)
+			}
+		}),
+	)
+	serverDone := make(chan error, 1)
+	go func() { serverDone <- server.Serve(listener) }()
+	defer func() {
+		server.Stop()
+		require.NoError(t, <-serverDone)
+	}()
+	cc, err := udp.Dial(listener.LocalAddr().String(),
+		options.WithOSCORE(newUDPOSCOREProcessor(t, "client", "server", false)),
+		options.WithQBlockwise(options.QBlockwiseOnly),
+		options.WithBlockwise(true, blockwise.SZX1024, 5*time.Second),
+	)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, cc.Close()) }()
+
+	type notification struct {
+		code    codes.Code
+		observe bool
+		body    []byte
+	}
+	received := make(chan notification, 4)
+	req, err := cc.NewObserveRequest(ctx, "/observe")
+	require.NoError(t, err)
+	defer cc.ReleaseMessage(req)
+	req.SetType(typ)
+	_, err = cc.DoObserve(req, func(resp *pool.Message) {
+		body, errR := resp.ReadBody()
+		if errR != nil {
+			t.Errorf("read notification: %v", errR)
+		}
+		received <- notification{code: resp.Code(), observe: resp.HasOption(message.Observe), body: body}
+	})
+	require.NoError(t, err)
+	next := func(want notification) {
+		t.Helper()
+		select {
+		case got := <-received:
+			require.Equal(t, want.code, got.code)
+			require.Equal(t, want.observe, got.observe)
+			require.True(t, bytes.Equal(want.body, got.body), "length %d, want %d", len(got.body), len(want.body))
+		case <-ctx.Done():
+			require.Fail(t, "the notification did not arrive")
+		}
+	}
+	next(notification{code: codes.Content, observe: true, body: []byte("initial")})
+	write := <-registered
+	// 25 payloads are three sets, 12 payloads are two.
+	if final {
+		body := bytes.Repeat([]byte("final"), 2300)
+		require.NoError(t, write(codes.NotFound, -1, body))
+		next(notification{code: codes.NotFound, body: body})
+		return
+	}
+	for i, size := range []int{25 * 1024, 11000, 10} {
+		body := bytes.Repeat([]byte{byte('a' + i)}, size)
+		require.NoError(t, write(codes.Content, 2+i, body))
+		next(notification{code: codes.Content, observe: true, body: body})
+	}
+}

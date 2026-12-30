@@ -3,12 +3,19 @@ package qblock
 import (
 	"bytes"
 	"context"
+	"errors"
+	"fmt"
+	"io"
 	"testing"
 	"time"
 
+	"github.com/plgd-dev/go-coap/v3/internal/observationidentity"
+	"github.com/plgd-dev/go-coap/v3/internal/requestnotsent"
+	"github.com/plgd-dev/go-coap/v3/internal/responseadmission"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
+	"github.com/plgd-dev/go-coap/v3/net/oscore"
 	"github.com/plgd-dev/go-coap/v3/net/responsewriter"
 	"github.com/stretchr/testify/require"
 )
@@ -737,7 +744,7 @@ func TestQBlockNotificationProgressSZXFixedBeforePublish(t *testing.T) {
 	// A missing-block request for NUM 0 at SZX16 is answered from the
 	// published transfer before the notification sends its own NUM 0.
 	require.Same(t, transfer, b.pinQ2FirstPayload(observation.key, SZX16, 0, transfer, message.NonConfirmable, false))
-	require.NoError(t, b.sendQ2Notification(notification, cc, observation.key, message.NonConfirmable, transfer))
+	require.NoError(t, b.sendQ2Notification(notification, cc, observation, message.NonConfirmable, transfer))
 	jobs := cc.jobs
 	cc.jobs = make(map[string]qBlockTestJob)
 	for _, job := range jobs {
@@ -795,4 +802,1392 @@ func TestQBlockNotificationFirstPayloadOverDatagramBudgetIsNotRecorded(t *testin
 	require.NoError(t, err)
 	claim.end(nil)
 	require.True(t, handled, "a Continue after a first payload that was not written must be dropped")
+}
+
+// unreadableBody is a body whose size is known but that cannot be read.
+type unreadableBody struct {
+	io.ReadSeeker
+}
+
+func (b unreadableBody) Read([]byte) (int, error) { return 0, errors.New("cannot read") }
+
+// A final notification whose body cannot be read is not sent, so it leaves the
+// observation registered, and may be written again.
+func TestQBlockObserveTerminalNotificationNotPrepared(t *testing.T) {
+	cc := &qTestTransport{testClient: newTestClient(), jobs: make(map[string]qBlockTestJob)}
+	b := New(cc, nil)
+	defer b.CloseQBlockTransfers()
+	request := pool.NewMessage(context.Background())
+	request.SetCode(codes.GET)
+	request.SetToken([]byte("observe"))
+	request.SetObserve(0)
+	require.NoError(t, b.registerQObservation(request, nil, SZX16, nil))
+	key := qObservationKey(request.Token(), nil)
+	registration := b.qObservations[key]
+	require.NotNil(t, registration)
+	write := func(body io.ReadSeeker) error {
+		final := pool.NewMessage(context.Background())
+		final.SetCode(codes.NotFound)
+		final.SetType(message.NonConfirmable)
+		final.SetToken(request.Token())
+		final.SetBody(body)
+		handled, err := b.WriteNotification(final, nil)
+		require.True(t, handled)
+		return err
+	}
+	body := bytes.Repeat([]byte{1}, 32)
+	require.ErrorIs(t, write(unreadableBody{bytes.NewReader(body)}), ErrQBlockInvalidSize)
+	require.Same(t, registration, b.qObservations[key], "the observation goes on")
+	require.NoError(t, write(bytes.NewReader(body)))
+	require.NotContains(t, b.qObservations, key, "the final notification written again ends it")
+}
+
+// A final notification whose first payload was certainly not sent leaves the
+// observation registered, unless the client canceled it or registered again
+// meanwhile. The budgets are released with the observation.
+func TestQBlockObserveTerminalNotificationNotSent(t *testing.T) {
+	notSent := &requestnotsent.Error{Err: context.DeadlineExceeded}
+	for _, test := range []struct {
+		name      string
+		mode      message.Type
+		err       error
+		meanwhile func(b *Engine[*qTestTransport], request *pool.Message)
+		want      error
+		// newer tells that a newer registration stays.
+		newer bool
+	}{
+		{name: "not sent, non-confirmable", mode: message.NonConfirmable, err: notSent},
+		{name: "not sent, confirmable", mode: message.Confirmable, err: notSent},
+		{name: "maybe sent", mode: message.NonConfirmable, err: errors.New("write failed"), want: ErrQBlockObservationCanceled},
+		{
+			name: "not sent, OSCORE exchange ended", mode: message.NonConfirmable, want: ErrQBlockObservationCanceled,
+			err: &requestnotsent.Error{Err: fmt.Errorf("%w: canceled", oscore.ErrOSCORERequired)},
+		},
+		{
+			name: "canceled meanwhile", mode: message.NonConfirmable, err: notSent, want: ErrQBlockObservationCanceled,
+			meanwhile: func(b *Engine[*qTestTransport], request *pool.Message) {
+				b.CancelQBlockObservation(request.Token(), nil)
+			},
+		},
+		{
+			name: "registration canceled meanwhile", mode: message.NonConfirmable, err: notSent, want: ErrQBlockObservationCanceled,
+			meanwhile: func(b *Engine[*qTestTransport], request *pool.Message) {
+				terminal := b.qTerminalObservations[qObservationKey(request.Token(), nil)]
+				require.False(t, b.CancelQBlockObservationOf(Observation{registration: terminal.observation}))
+			},
+		},
+		{
+			name: "another resource registered meanwhile", mode: message.NonConfirmable, err: notSent, newer: true,
+			meanwhile: func(b *Engine[*qTestTransport], request *pool.Message) {
+				other := pool.NewMessage(context.Background())
+				other.SetCode(codes.GET)
+				require.NoError(t, other.SetPath("/other"))
+				other.SetToken(request.Token())
+				other.SetObserve(0)
+				require.NoError(t, b.registerQObservation(other, nil, SZX16, nil))
+			},
+		},
+		{
+			name: "registered again meanwhile", mode: message.NonConfirmable, err: notSent, newer: true,
+			meanwhile: func(b *Engine[*qTestTransport], request *pool.Message) {
+				require.NoError(t, b.registerQObservation(request, nil, SZX16, nil))
+			},
+		},
+		{
+			name: "registered again and ended meanwhile", mode: message.NonConfirmable, err: notSent, want: ErrQBlockObservationCanceled,
+			meanwhile: func(b *Engine[*qTestTransport], request *pool.Message) {
+				require.NoError(t, b.registerQObservation(request, nil, SZX16, nil))
+				sendErr := b.cc.sendErr
+				b.cc.sendErr = nil
+				final := pool.NewMessage(context.Background())
+				final.SetCode(codes.NotFound)
+				final.SetType(message.NonConfirmable)
+				final.SetToken(request.Token())
+				final.SetBody(bytes.NewReader(bytes.Repeat([]byte{2}, 32)))
+				_, err := b.WriteNotification(final, nil)
+				require.NoError(t, err)
+				b.cc.sendErr = sendErr
+			},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			bytesBefore, transfersBefore := qRetainedBytes.Load(), qRetainedTransfers.Load()
+			observationsBefore := qRetainedObservations.Load()
+			cc := &qTestTransport{testClient: newTestClient(), jobs: make(map[string]qBlockTestJob)}
+			b := New(cc, nil)
+			defer b.CloseQBlockTransfers()
+			request := pool.NewMessage(context.Background())
+			request.SetCode(codes.GET)
+			request.SetToken([]byte("observe"))
+			request.SetObserve(0)
+			require.NoError(t, b.registerQObservation(request, nil, SZX16, nil))
+			transfersRegistered := qRetainedTransfers.Load()
+			registration := b.qObservations[qObservationKey(request.Token(), nil)]
+
+			write := func(code codes.Code, observe int) error {
+				notification := pool.NewMessage(context.Background())
+				notification.SetCode(code)
+				notification.SetType(test.mode)
+				notification.SetToken(request.Token())
+				if observe >= 0 {
+					notification.SetObserve(uint32(observe))
+				}
+				notification.SetBody(bytes.NewReader(bytes.Repeat([]byte{1}, 32)))
+				handled, err := b.WriteNotification(notification, nil)
+				require.True(t, handled)
+				return err
+			}
+			cc.sendErr = test.err
+			cc.sendHook = func() {
+				cc.sendHook = nil
+				if test.meanwhile != nil {
+					test.meanwhile(b, request)
+				}
+			}
+			require.ErrorIs(t, write(codes.NotFound, -1), test.err)
+			cc.sendErr, cc.sendHook = nil, nil
+			current := b.qObservations[qObservationKey(request.Token(), nil)]
+			if test.newer {
+				require.NotNil(t, current)
+				require.NotSame(t, registration, current)
+			}
+			if test.want == nil && test.meanwhile == nil {
+				require.Same(t, registration, current)
+				require.Empty(t, b.q2Senders, "the body that was not sent is dropped")
+				require.Empty(t, b.qTerminalObservations)
+				require.Empty(t, b.qCanceledObservations)
+				require.Equal(t, bytesBefore, qRetainedBytes.Load())
+				require.Equal(t, transfersRegistered, qRetainedTransfers.Load())
+				require.Equal(t, int64(1), b.qRetainedObservations.Load())
+			}
+			require.ErrorIs(t, write(codes.Content, 10), test.want)
+			b.CloseQBlockTransfers()
+			require.Equal(t, observationsBefore, qRetainedObservations.Load())
+			require.Equal(t, bytesBefore, qRetainedBytes.Load())
+			require.Equal(t, transfersBefore, qRetainedTransfers.Load())
+		})
+	}
+}
+
+// The body of a notification whose first payload was not sent is dropped, unless
+// a newer notification took its place, and the observation goes on.
+func TestQBlockObserveNotificationNotSentDropsBody(t *testing.T) {
+	notSent := &requestnotsent.Error{Err: context.DeadlineExceeded}
+	for _, mode := range []message.Type{message.NonConfirmable, message.Confirmable} {
+		for _, newer := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%v newer=%t", mode, newer), func(t *testing.T) {
+				cc := &qTestTransport{testClient: newTestClient(), jobs: make(map[string]qBlockTestJob)}
+				b := New(cc, nil)
+				defer b.CloseQBlockTransfers()
+				request := pool.NewMessage(context.Background())
+				request.SetCode(codes.GET)
+				request.SetToken([]byte("observe"))
+				request.SetObserve(0)
+				require.NoError(t, b.registerQObservation(request, nil, SZX16, nil))
+				observationKey := qObservationKey(request.Token(), nil)
+				registration := b.qObservations[observationKey]
+				key := registration.key
+				write := func(observe uint32) error {
+					notification := pool.NewMessage(context.Background())
+					notification.SetCode(codes.Content)
+					notification.SetType(mode)
+					notification.SetToken(request.Token())
+					notification.SetObserve(observe)
+					notification.SetBody(bytes.NewReader(bytes.Repeat([]byte{byte(observe)}, 32)))
+					handled, err := b.WriteNotification(notification, nil)
+					require.True(t, handled)
+					return err
+				}
+				var current *q2SendTransfer
+				cc.sendErr = notSent
+				cc.sendHook = func() {
+					cc.sendHook = nil
+					if newer {
+						cc.sendErr = nil
+						require.NoError(t, write(3))
+						current = b.q2Senders[key]
+						require.NotNil(t, current)
+						cc.sendErr = notSent
+					}
+				}
+				require.Error(t, write(2))
+				require.Same(t, current, b.q2Senders[key])
+				require.Same(t, registration, b.qObservations[observationKey])
+				cc.sendErr = nil
+				require.NoError(t, write(4))
+				require.NotNil(t, b.q2Senders[key])
+			})
+		}
+	}
+}
+
+// A notification whose observation the client registers again while its first
+// payload is written has lost its body: the connection must not admit it. One
+// that a newer notification of the same registration replaced is admitted, as is
+// one still current.
+func TestQBlockObserveNotificationAdmission(t *testing.T) {
+	for _, test := range []struct {
+		name            string
+		register, newer bool
+		refused         error
+	}{
+		{name: "current"},
+		{name: "registered again", register: true, refused: errQNotificationDropped},
+		{name: "replaced by a newer one", newer: true},
+		{name: "replaced, then registered again", newer: true, register: true, refused: errQNotificationDropped},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			cc := &qTestTransport{testClient: newTestClient(), jobs: make(map[string]qBlockTestJob)}
+			b := New(cc, nil)
+			defer b.CloseQBlockTransfers()
+			request := pool.NewMessage(context.Background())
+			request.SetCode(codes.GET)
+			request.SetToken([]byte("observe"))
+			request.SetObserve(0)
+			require.NoError(t, b.registerQObservation(request, nil, SZX16, nil))
+			observation := b.qObservations[qObservationKey(request.Token(), nil)]
+			newNotification := func(observe uint32) *pool.Message {
+				notification := pool.NewMessage(context.Background())
+				notification.SetCode(codes.Content)
+				notification.SetType(message.NonConfirmable)
+				notification.SetToken(request.Token())
+				notification.SetObserve(observe)
+				notification.SetBody(bytes.NewReader(bytes.Repeat([]byte{byte(observe)}, 32)))
+				return notification
+			}
+			var first context.Context
+			transport := admissionTransport{qTestTransport: cc, send: func(msg *pool.Message) { first = msg.Context() }}
+			response := newNotification(2)
+			transfer, err := b.cacheQBlock2Notification(response.Context(), observation.key, observation.identity,
+				response, message.NonConfirmable, observation, nil)
+			require.NoError(t, err)
+			require.NoError(t, b.sendQ2Notification(response, transport, observation, message.NonConfirmable, transfer))
+			if test.newer {
+				_, err = b.WriteNotification(newNotification(3), nil)
+				require.NoError(t, err)
+			}
+			if test.register {
+				require.NoError(t, b.registerQObservation(request, nil, SZX16, nil))
+			}
+			err = responseadmission.Admit(first)
+			if test.refused == nil {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorIs(t, err, test.refused)
+		})
+	}
+}
+
+// admissionTransport calls send for each payload it sends.
+type admissionTransport struct {
+	*qTestTransport
+	send func(*pool.Message)
+}
+
+func (c admissionTransport) SendQBlock(msg *pool.Message) error {
+	c.send(msg)
+	return c.qTestTransport.SendQBlock(msg)
+}
+
+// A final notification that the connection protects for a registration does
+// not end a later one, which the client made while it was prepared.
+func TestQBlockObserveTerminalNotificationOfEarlierRegistration(t *testing.T) {
+	for _, test := range []struct {
+		name          string
+		registration  uint64
+		notification  uint64
+		observe, want bool
+		// refused lets the connection refuse the notification.
+		refused bool
+	}{
+		{name: "same", registration: 2, notification: 2},
+		{name: "earlier", registration: 2, notification: 1, want: true},
+		{name: "earlier, not final", registration: 2, notification: 1, observe: true},
+		{name: "later", registration: 2, notification: 3},
+		{name: "not protected", registration: 2},
+		{name: "registration not protected", notification: 1},
+		{name: "earlier, not final, refused by the connection", registration: 2, notification: 1, observe: true, refused: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			cc := &qTestTransport{testClient: newTestClient(), jobs: make(map[string]qBlockTestJob)}
+			b := New(cc, nil)
+			defer b.CloseQBlockTransfers()
+			request := pool.NewMessage(observationidentity.WithRequestArrival(context.Background(), test.registration))
+			request.SetCode(codes.GET)
+			request.SetToken([]byte("observe"))
+			request.SetObserve(0)
+			require.NoError(t, b.registerQObservation(request, nil, SZX16, nil))
+			key := qObservationKey(request.Token(), nil)
+			notification := pool.NewMessage(observationidentity.WithRequestArrival(context.Background(), test.notification))
+			notification.SetCode(codes.Content)
+			notification.SetType(message.NonConfirmable)
+			notification.SetToken(request.Token())
+			if test.observe {
+				notification.SetObserve(2)
+			}
+			notification.SetBody(bytes.NewReader([]byte("last")))
+			errRefused := errors.New("refused")
+			defer responseadmission.Announce(notification, func() error {
+				if test.refused {
+					return errRefused
+				}
+				return nil
+			})()
+			handled, err := b.WriteNotification(notification, nil)
+			require.True(t, handled)
+			if test.refused {
+				require.ErrorIs(t, err, errRefused)
+				var errNotSent *requestnotsent.Error
+				require.ErrorAs(t, err, &errNotSent)
+				require.Empty(t, b.q2Senders, "it does not replace the notification of the registration")
+				return
+			}
+			if test.want {
+				var errNotSent *requestnotsent.Error
+				require.ErrorAs(t, err, &errNotSent)
+				require.ErrorIs(t, err, errQNotificationDropped)
+			} else {
+				require.NoError(t, err)
+			}
+			require.Equal(t, test.want || test.observe, b.qObservations[key] != nil)
+		})
+	}
+}
+
+// renewTransport calls validate when a payload is checked against the datagram
+// budget, before it is sent, and send, if set, to send it.
+type renewTransport struct {
+	*qTestTransport
+	validate func()
+	send     func(msg *pool.Message) error
+}
+
+func (c *renewTransport) ValidateQBlockDatagram(msg *pool.Message) error {
+	if c.validate != nil {
+		c.validate()
+	}
+	return c.qTestTransport.ValidateQBlockDatagram(msg)
+}
+
+func (c *renewTransport) SendQBlock(msg *pool.Message) error {
+	if c.send != nil {
+		return c.send(msg)
+	}
+	return c.qTestTransport.SendQBlock(msg)
+}
+
+// hookedBody calls read when it is read.
+type hookedBody struct {
+	io.ReadSeeker
+	read func()
+}
+
+func (b hookedBody) Read(p []byte) (int, error) {
+	b.read()
+	return b.ReadSeeker.Read(p)
+}
+
+// A client that registers again while a notification is prepared or sent is not
+// taken for one that canceled its observation: a notification that was not sent
+// may be written again, also while the handler of the registration runs, and
+// one that may have been sent is superseded.
+func TestQBlockObserveNotificationRegisteredAgain(t *testing.T) {
+	const (
+		reading    = "while the body is read"
+		beforeSend = "before the first payload is sent"
+		unsent     = "while the first payload waits to be sent"
+		pending    = "while the first payload waits for its acknowledgement"
+	)
+	for _, when := range []string{reading, beforeSend, unsent, pending} {
+		for _, handlerRuns := range []bool{false, true} {
+			for _, final := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s handlerRuns=%t final=%t", when, handlerRuns, final), func(t *testing.T) {
+					cc := &renewTransport{qTestTransport: &qTestTransport{testClient: newTestClient(), jobs: make(map[string]qBlockTestJob)}}
+					b := New(cc, nil)
+					defer b.CloseQBlockTransfers()
+					request := pool.NewMessage(context.Background())
+					request.SetCode(codes.GET)
+					request.SetToken([]byte("observe"))
+					request.SetObserve(0)
+					require.NoError(t, b.registerQObservation(request, nil, SZX16, nil))
+					claim := &qObservationClaim{}
+					defer b.releaseQObservationClaim(claim)
+					renewed := false
+					registerAgain := func(at string) {
+						if renewed || at != when {
+							return
+						}
+						renewed = true
+						require.True(t, b.claimQObservationSlot(request, nil, claim))
+						if !handlerRuns {
+							require.NoError(t, b.registerQObservation(request, nil, SZX16, claim))
+						}
+					}
+					cc.validate = func() { registerAgain(beforeSend) }
+					cc.send = func(msg *pool.Message) error {
+						registerAgain(unsent)
+						registerAgain(pending)
+						if err := msg.Context().Err(); err != nil {
+							if when == unsent {
+								return &requestnotsent.Error{Err: err}
+							}
+							return err
+						}
+						return cc.qTestTransport.SendQBlock(msg)
+					}
+					write := func() error {
+						notification := newTestNotification(request, 2)
+						if final {
+							notification.Remove(message.Observe)
+						}
+						notification.SetBody(hookedBody{
+							ReadSeeker: bytes.NewReader(bytes.Repeat([]byte{2}, 32)), read: func() { registerAgain(reading) },
+						})
+						handled, err := b.WriteNotification(notification, nil)
+						require.True(t, handled)
+						return err
+					}
+					err := write()
+					require.True(t, renewed)
+					require.Empty(t, cc.sent)
+					if when == pending {
+						require.ErrorIs(t, err, ErrQBlockNotificationSuperseded)
+					} else {
+						var notSent *requestnotsent.Error
+						require.ErrorAs(t, err, &notSent)
+						require.ErrorIs(t, err, errQNotificationDropped)
+						require.NotErrorIs(t, err, context.Canceled)
+					}
+					if handlerRuns {
+						require.NoError(t, b.registerQObservation(request, nil, SZX16, claim))
+					}
+					require.NoError(t, write(), "the new registration gets notifications")
+					require.NotEmpty(t, cc.sent)
+				})
+			}
+		}
+	}
+}
+
+// A notification whose observation is canceled while it is prepared fails as a
+// later one does, and one that cannot be prepared was not sent.
+func TestQBlockObserveNotificationNotPrepared(t *testing.T) {
+	cc := &qTestTransport{testClient: newTestClient(), jobs: make(map[string]qBlockTestJob)}
+	b := New(cc, nil)
+	defer b.CloseQBlockTransfers()
+	request := pool.NewMessage(context.Background())
+	request.SetCode(codes.GET)
+	request.SetToken([]byte("observe"))
+	request.SetObserve(0)
+	require.NoError(t, b.registerQObservation(request, nil, SZX16, nil))
+	write := func(body io.ReadSeeker) error {
+		notification := newTestNotification(request, 2)
+		notification.SetBody(body)
+		handled, err := b.WriteNotification(notification, nil)
+		require.True(t, handled)
+		return err
+	}
+	body := bytes.NewReader(bytes.Repeat([]byte{2}, 32))
+	var notSent *requestnotsent.Error
+	err := write(unreadableBody{body})
+	require.ErrorIs(t, err, ErrQBlockInvalidSize)
+	require.ErrorAs(t, err, &notSent)
+	require.Contains(t, b.qObservations, qObservationKey(request.Token(), nil))
+
+	err = write(hookedBody{ReadSeeker: body, read: func() { b.CancelQBlockObservation(request.Token(), nil) }})
+	require.ErrorIs(t, err, ErrQBlockObservationCanceled)
+	require.NotErrorAs(t, err, &notSent)
+	require.Empty(t, cc.sent)
+}
+
+// A notification that a newer one replaced before the client registered again is
+// superseded: it is not to be written again.
+func TestQBlockObserveNotificationReplacedThenRegisteredAgain(t *testing.T) {
+	cc := &renewTransport{qTestTransport: &qTestTransport{testClient: newTestClient(), jobs: make(map[string]qBlockTestJob)}}
+	b := New(cc, nil)
+	defer b.CloseQBlockTransfers()
+	request := pool.NewMessage(context.Background())
+	request.SetCode(codes.GET)
+	request.SetToken([]byte("observe"))
+	request.SetObserve(0)
+	require.NoError(t, b.registerQObservation(request, nil, SZX16, nil))
+	write := func(observe uint32) error {
+		notification := newTestNotification(request, observe)
+		notification.SetType(message.NonConfirmable)
+		_, err := b.WriteNotification(notification, nil)
+		return err
+	}
+	cc.send = func(msg *pool.Message) error {
+		cc.send = nil
+		require.NoError(t, write(3))
+		require.NoError(t, b.registerQObservation(request, nil, SZX16, nil))
+		// As a connection does for a protected payload.
+		return &requestnotsent.Error{Err: responseadmission.Admit(msg.Context())}
+	}
+	require.ErrorIs(t, write(2), ErrQBlockNotificationSuperseded)
+	require.Len(t, cc.sent, 1)
+}
+
+// While the handler of a registration that replaces an observation runs, a
+// notification is not sent, but the observer is not gone. Once the registration
+// has ended, in whatever way, a notification is sent for it, or fails as for a
+// canceled observation, so that writing it again comes to an end.
+func TestQBlockObserveNotificationWhileRegistrationHandled(t *testing.T) {
+	type scope struct {
+		b      *Engine[*qTestTransport]
+		handle func(observe uint32, handler func(w *responsewriter.ResponseWriter[*qTestTransport]))
+		write  func() error
+	}
+	requireNotSent := func(t *testing.T, err error) {
+		t.Helper()
+		var notSent *requestnotsent.Error
+		require.ErrorAs(t, err, &notSent)
+		require.ErrorIs(t, err, errQNotificationDropped)
+	}
+	const token = "observe"
+	key := qObservationKey(message.Token(token), nil)
+	register := func(w *responsewriter.ResponseWriter[*qTestTransport]) {
+		if err := w.SetResponse(codes.Content, message.AppOctets, bytes.NewReader(make([]byte, 32)),
+			message.Option{ID: message.Observe, Value: []byte{1}}); err != nil {
+			panic(err)
+		}
+	}
+	refuse := func(w *responsewriter.ResponseWriter[*qTestTransport]) {
+		if err := w.SetResponse(codes.NotFound, message.TextPlain, nil); err != nil {
+			panic(err)
+		}
+	}
+	for _, test := range []struct {
+		name string
+		// first tells how the observation that is registered again began, and
+		// renew registers it again.
+		final bool
+		renew func(t *testing.T, s scope)
+		want  error
+		// closed tells that the engine no longer handles the notification.
+		closed bool
+	}{
+		{name: "registered", renew: func(t *testing.T, s scope) {
+			s.handle(0, func(w *responsewriter.ResponseWriter[*qTestTransport]) {
+				requireNotSent(t, s.write())
+				register(w)
+			})
+		}},
+		{name: "registered after the final notification", final: true, renew: func(t *testing.T, s scope) {
+			s.handle(0, func(w *responsewriter.ResponseWriter[*qTestTransport]) {
+				requireNotSent(t, s.write())
+				register(w)
+			})
+		}},
+		{name: "refused", want: ErrQBlockObservationCanceled, renew: func(t *testing.T, s scope) {
+			s.handle(0, func(w *responsewriter.ResponseWriter[*qTestTransport]) {
+				requireNotSent(t, s.write())
+				refuse(w)
+			})
+		}},
+		{name: "refused after a long time", want: ErrQBlockObservationCanceled, renew: func(t *testing.T, s scope) {
+			s.handle(0, func(w *responsewriter.ResponseWriter[*qTestTransport]) {
+				// The cancellation is no longer remembered.
+				delete(s.b.qCanceledObservations, key)
+				requireNotSent(t, s.write())
+				refuse(w)
+			})
+		}},
+		{name: "not answered", want: ErrQBlockObservationCanceled, renew: func(t *testing.T, s scope) {
+			s.handle(0, func(*responsewriter.ResponseWriter[*qTestTransport]) { requireNotSent(t, s.write()) })
+		}},
+		{name: "handler panics", want: ErrQBlockObservationCanceled, renew: func(t *testing.T, s scope) {
+			require.Panics(t, func() {
+				s.handle(0, func(*responsewriter.ResponseWriter[*qTestTransport]) {
+					requireNotSent(t, s.write())
+					panic("handler")
+				})
+			})
+		}},
+		{name: "deregistered meanwhile", want: ErrQBlockObservationCanceled, renew: func(t *testing.T, s scope) {
+			s.handle(0, func(w *responsewriter.ResponseWriter[*qTestTransport]) {
+				delete(s.b.qCanceledObservations, key)
+				s.handle(1, refuse)
+				require.ErrorIs(t, s.write(), ErrQBlockObservationCanceled)
+				refuse(w)
+			})
+		}},
+		{name: "registered twice, both refused", want: ErrQBlockObservationCanceled, renew: func(t *testing.T, s scope) {
+			s.handle(0, func(w *responsewriter.ResponseWriter[*qTestTransport]) {
+				s.handle(0, func(w *responsewriter.ResponseWriter[*qTestTransport]) {
+					requireNotSent(t, s.write())
+					refuse(w)
+				})
+				requireNotSent(t, s.write())
+				refuse(w)
+			})
+		}},
+		{name: "registered twice, the later one refused", renew: func(t *testing.T, s scope) {
+			s.handle(0, func(w *responsewriter.ResponseWriter[*qTestTransport]) {
+				s.handle(0, refuse)
+				requireNotSent(t, s.write())
+				register(w)
+			})
+		}},
+		{name: "registered twice, the later one refused with a body", renew: func(t *testing.T, s scope) {
+			s.handle(0, func(w *responsewriter.ResponseWriter[*qTestTransport]) {
+				s.handle(0, func(w *responsewriter.ResponseWriter[*qTestTransport]) {
+					require.NoError(t, w.SetResponse(codes.NotFound, message.TextPlain, bytes.NewReader(make([]byte, 32))))
+				})
+				requireNotSent(t, s.write())
+				register(w)
+			})
+		}},
+		{name: "registered twice, the earlier one refused", renew: func(t *testing.T, s scope) {
+			s.handle(0, func(w *responsewriter.ResponseWriter[*qTestTransport]) {
+				s.handle(0, register)
+				require.NoError(t, s.write())
+				refuse(w)
+			})
+		}},
+		{name: "closed meanwhile", closed: true, renew: func(_ *testing.T, s scope) {
+			s.handle(0, func(w *responsewriter.ResponseWriter[*qTestTransport]) {
+				s.b.CloseQBlockTransfers()
+				refuse(w)
+			})
+		}},
+	} {
+		for _, upload := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s upload=%t", test.name, upload), func(t *testing.T) {
+				cc := &qTestTransport{testClient: newTestClient(), jobs: make(map[string]qBlockTestJob)}
+				b := New(cc, nil)
+				defer b.CloseQBlockTransfers()
+				tag := byte(0)
+				s := scope{b: b}
+				s.handle = func(observe uint32, handler func(w *responsewriter.ResponseWriter[*qTestTransport])) {
+					tag++
+					request := pool.NewMessage(context.Background())
+					request.SetCode(codes.FETCH)
+					request.SetType(message.NonConfirmable)
+					request.SetToken(message.Token(token))
+					request.SetObserve(observe)
+					block, err := EncodeQBlockOption(SZX16, 0, true)
+					require.NoError(t, err)
+					request.SetOptionUint32(message.QBlock2, block)
+					request.SetBody(bytes.NewReader([]byte{tag}))
+					if upload {
+						request.SetOptionUint32(message.QBlock1, uint32(SZX16))
+						request.SetOptionUint32(message.Size1, 1)
+						require.NoError(t, request.SetRequestTag([]byte{tag}))
+					}
+					w := responsewriter.New(cc.AcquireMessage(context.Background()), cc)
+					handled := false
+					require.True(t, b.Handle(w, request, SZX16, nil, func(w *responsewriter.ResponseWriter[*qTestTransport], _ *pool.Message) {
+						handled = true
+						handler(w)
+					}))
+					require.True(t, handled)
+				}
+				s.write = func() error {
+					notification := newTestNotification(&pool.Message{}, 2)
+					notification.SetToken(message.Token(token))
+					notification.SetType(message.NonConfirmable)
+					handled, err := b.WriteNotification(notification, nil)
+					require.True(t, handled)
+					return err
+				}
+				s.handle(0, register)
+				require.Contains(t, b.qObservations, key)
+				if test.final {
+					notification := pool.NewMessage(context.Background())
+					notification.SetCode(codes.NotFound)
+					notification.SetToken(message.Token(token))
+					notification.SetType(message.NonConfirmable)
+					notification.SetBody(bytes.NewReader(make([]byte, 32)))
+					_, err := b.WriteNotification(notification, nil)
+					require.NoError(t, err)
+				}
+				test.renew(t, s)
+				require.Empty(t, b.qRenewals)
+				if test.closed {
+					require.Empty(t, b.qCanceledObservations)
+					return
+				}
+				err := s.write()
+				if test.want != nil {
+					require.ErrorIs(t, err, test.want)
+					return
+				}
+				require.NoError(t, err)
+				require.NotContains(t, b.qCanceledObservations, key)
+			})
+		}
+	}
+}
+
+// A registration that replaces no observation renews none: a notification for
+// it is left to the caller, also after the handler refused it.
+func TestQBlockObserveNotificationWhileFirstRegistrationHandled(t *testing.T) {
+	cc := &qTestTransport{testClient: newTestClient(), jobs: make(map[string]qBlockTestJob)}
+	b := New(cc, nil)
+	defer b.CloseQBlockTransfers()
+	request := pool.NewMessage(context.Background())
+	request.SetCode(codes.GET)
+	request.SetToken([]byte("observe"))
+	request.SetObserve(0)
+	requireNotHandled := func() {
+		handled, err := b.WriteNotification(newTestNotification(request, 2), nil)
+		require.NoError(t, err)
+		require.False(t, handled)
+	}
+	claim := &qObservationClaim{}
+	require.True(t, b.claimQObservationSlot(request, nil, claim))
+	requireNotHandled()
+	b.releaseQObservationClaim(claim)
+	requireNotHandled()
+	require.Empty(t, b.qCanceledObservations)
+}
+
+// A registration renews the observation it replaces only until it is
+// registered itself, not until its handling is done.
+func TestQBlockObserveRenewalEndsWithRegistration(t *testing.T) {
+	cc := &qTestTransport{testClient: newTestClient(), jobs: make(map[string]qBlockTestJob)}
+	b := New(cc, nil)
+	defer b.CloseQBlockTransfers()
+	request := pool.NewMessage(context.Background())
+	request.SetCode(codes.GET)
+	request.SetToken([]byte("observe"))
+	request.SetObserve(0)
+	require.NoError(t, b.registerQObservation(request, nil, SZX16, nil))
+	claim := &qObservationClaim{}
+	require.True(t, b.claimQObservationSlot(request, nil, claim))
+	require.Len(t, b.qRenewals, 1)
+	require.NoError(t, b.registerQObservation(request, nil, SZX16, claim))
+	require.Empty(t, b.qRenewals)
+	require.Empty(t, b.qCanceledObservations)
+	b.releaseQObservationClaim(claim)
+}
+
+// When the earlier of two registrations handled at the same time ends first,
+// the later one still renews the observation.
+func TestQBlockObserveRenewalOutlivesEarlierRegistration(t *testing.T) {
+	cc := &qTestTransport{testClient: newTestClient(), jobs: make(map[string]qBlockTestJob)}
+	b := New(cc, nil)
+	defer b.CloseQBlockTransfers()
+	request := pool.NewMessage(context.Background())
+	request.SetCode(codes.GET)
+	request.SetToken([]byte("observe"))
+	request.SetObserve(0)
+	write := func() error {
+		handled, err := b.WriteNotification(newTestNotification(request, 2), nil)
+		require.True(t, handled)
+		return err
+	}
+	require.NoError(t, b.registerQObservation(request, nil, SZX16, nil))
+	earlier, later := &qObservationClaim{}, &qObservationClaim{}
+	require.True(t, b.claimQObservationSlot(request, nil, earlier))
+	require.True(t, b.claimQObservationSlot(request, nil, later))
+	b.releaseQObservationClaim(earlier)
+	require.ErrorIs(t, write(), errQNotificationDropped)
+	b.releaseQObservationClaim(later)
+	require.ErrorIs(t, write(), ErrQBlockObservationCanceled)
+}
+
+// While the final notification of an observation is written, another one was not
+// sent. It fails for good once the final one may have been sent, or the client
+// ended the observation, and is sent when the final one was not.
+func TestQBlockObserveNotificationWhileFinalWritten(t *testing.T) {
+	errWrite := errors.New("write failed")
+	for _, mode := range []message.Type{message.NonConfirmable, message.Confirmable} {
+		for _, test := range []struct {
+			name     string
+			err      error
+			canceled bool
+			want     error
+		}{
+			{name: "sent", want: ErrQBlockObservationCanceled},
+			{name: "maybe sent", err: errWrite, want: ErrQBlockObservationCanceled},
+			{name: "not sent", err: &requestnotsent.Error{Err: errWrite}},
+			{name: "canceled meanwhile", err: &requestnotsent.Error{Err: errWrite}, canceled: true, want: ErrQBlockObservationCanceled},
+		} {
+			t.Run(fmt.Sprintf("%s %v", test.name, mode), func(t *testing.T) {
+				cc := &qTestTransport{testClient: newTestClient(), jobs: make(map[string]qBlockTestJob)}
+				b := New(cc, nil)
+				defer b.CloseQBlockTransfers()
+				request := pool.NewMessage(context.Background())
+				request.SetCode(codes.GET)
+				request.SetToken([]byte("observe"))
+				request.SetObserve(0)
+				require.NoError(t, b.registerQObservation(request, nil, SZX16, nil))
+				registration := b.qObservations[qObservationKey(request.Token(), nil)]
+				write := func(code codes.Code) error {
+					notification := newTestNotification(request, 2)
+					notification.SetType(mode)
+					notification.SetCode(code)
+					if code != codes.Content {
+						notification.Remove(message.Observe)
+					}
+					handled, err := b.WriteNotification(notification, nil)
+					require.True(t, handled)
+					return err
+				}
+				cc.sendErr = test.err
+				cc.sendHook = func() {
+					cc.sendHook = nil
+					var notSent *requestnotsent.Error
+					require.ErrorAs(t, write(codes.Content), &notSent)
+					require.ErrorIs(t, write(codes.Content), errQFinalNotificationPending)
+					require.ErrorAs(t, write(codes.NotFound), &notSent)
+					require.ErrorIs(t, write(codes.NotFound), errQFinalNotificationPending)
+					// One that found the observation before it ended.
+					b.q2SendMu.Lock()
+					err := b.validateQNotificationLocked(registration)
+					b.q2SendMu.Unlock()
+					require.ErrorIs(t, err, errQFinalNotificationPending)
+					if test.canceled {
+						b.CancelQBlockObservation(request.Token(), nil)
+						require.ErrorIs(t, write(codes.Content), ErrQBlockObservationCanceled)
+					}
+				}
+				require.ErrorIs(t, write(codes.NotFound), test.err)
+				cc.sendErr, cc.sendHook = nil, nil
+				require.ErrorIs(t, write(codes.Content), test.want)
+			})
+		}
+	}
+}
+
+// A notification that needs protection is refused as not sent for an observation
+// that was registered in plaintext.
+func TestQBlockObserveNotificationProtectionRequired(t *testing.T) {
+	cc := &qTestTransport{testClient: newTestClient(), jobs: make(map[string]qBlockTestJob)}
+	b := New(cc, nil)
+	defer b.CloseQBlockTransfers()
+	request := pool.NewMessage(context.Background())
+	request.SetCode(codes.GET)
+	request.SetToken([]byte("observe"))
+	request.SetObserve(0)
+	require.NoError(t, b.registerQObservation(request, nil, SZX16, nil))
+	notification := newTestNotification(request, 2)
+	notification.SetContext(responseadmission.WithProtection(notification.Context()))
+	handled, err := b.WriteNotification(notification, nil)
+	require.True(t, handled)
+	var notSent *requestnotsent.Error
+	require.ErrorAs(t, err, &notSent)
+	require.ErrorIs(t, err, oscore.ErrOSCORERequired)
+	require.Empty(t, cc.sent)
+}
+
+// A final notification whose first payload cannot be built, or whose body is gone,
+// was not sent, and leaves the observation registered.
+func TestQBlockObserveFinalNotificationFirstPayloadNotBuilt(t *testing.T) {
+	for _, gone := range []bool{false, true} {
+		t.Run(fmt.Sprintf("gone=%t", gone), func(t *testing.T) {
+			cc := &qTestTransport{testClient: newTestClient(), jobs: make(map[string]qBlockTestJob)}
+			b := New(cc, nil)
+			defer b.CloseQBlockTransfers()
+			request := pool.NewMessage(context.Background())
+			request.SetCode(codes.GET)
+			request.SetToken([]byte("observe"))
+			request.SetObserve(0)
+			require.NoError(t, b.registerQObservation(request, nil, SZX16, nil))
+			key := qObservationKey(request.Token(), nil)
+			observation := b.qObservations[key]
+			response := newTestNotification(request, 2)
+			response.Remove(message.Observe)
+			transfer, err := b.cacheQBlock2Notification(response.Context(), observation.key, observation.identity,
+				response, message.NonConfirmable, observation, nil)
+			require.NoError(t, err)
+			require.NotContains(t, b.qObservations, key)
+			if gone {
+				// E.g. as the connection closes.
+				b.q2SendMu.Lock()
+				b.removeQ2SenderLocked(observation.key)
+				b.q2SendMu.Unlock()
+			} else {
+				transfer.message.SetBody(unreadableBody{bytes.NewReader(make([]byte, 64))})
+			}
+			err = b.sendQ2Notification(response, cc, observation, message.NonConfirmable, transfer)
+			var notSent *requestnotsent.Error
+			require.ErrorAs(t, err, &notSent)
+			require.Empty(t, cc.sent)
+			if !gone {
+				require.Same(t, observation, b.qObservations[key])
+			}
+		})
+	}
+}
+
+// A notification whose first payload cannot be built was not sent.
+func TestQBlockObserveNotificationFirstPayloadNotBuilt(t *testing.T) {
+	cc := &qTestTransport{testClient: newTestClient(), jobs: make(map[string]qBlockTestJob)}
+	b := New(cc, nil)
+	defer b.CloseQBlockTransfers()
+	request := pool.NewMessage(context.Background())
+	request.SetCode(codes.GET)
+	request.SetToken([]byte("observe"))
+	request.SetObserve(0)
+	require.NoError(t, b.registerQObservation(request, nil, SZX16, nil))
+	observation := b.qObservations[qObservationKey(request.Token(), nil)]
+	response := newTestNotification(request, 2)
+	transfer, err := b.cacheQBlock2Notification(response.Context(), observation.key, observation.identity,
+		response, message.NonConfirmable, observation, nil)
+	require.NoError(t, err)
+	transfer.message.SetBody(unreadableBody{bytes.NewReader(make([]byte, 64))})
+	err = b.sendQ2Notification(response, cc, observation, message.NonConfirmable, transfer)
+	var notSent *requestnotsent.Error
+	require.ErrorAs(t, err, &notSent)
+	require.Empty(t, cc.sent)
+}
+
+// The body of a final notification that expires before its first payload was
+// sent, or found not sent, is no longer served, but the observation goes on
+// when it was not sent, unless the client ended or renewed it meanwhile.
+func TestQBlockObserveFinalNotificationExpiresWhileWritten(t *testing.T) {
+	notSent := &requestnotsent.Error{Err: context.DeadlineExceeded}
+	nothing := func(*Engine[*qTestTransport], *pool.Message) {
+		// The body only expires.
+	}
+	for _, mode := range []message.Type{message.NonConfirmable, message.Confirmable} {
+		for _, test := range []struct {
+			name      string
+			err       error
+			meanwhile func(b *Engine[*qTestTransport], request *pool.Message)
+			// goesOn tells that the observation is still that of before.
+			goesOn bool
+			want   error
+		}{
+			{name: "not sent", err: notSent, goesOn: true, meanwhile: nothing},
+			{name: "sent", want: ErrQBlockObservationCanceled, meanwhile: nothing},
+			{
+				name: "canceled", err: notSent, want: ErrQBlockObservationCanceled,
+				meanwhile: func(b *Engine[*qTestTransport], request *pool.Message) {
+					b.CancelQBlockObservation(request.Token(), nil)
+				},
+			},
+			{
+				name: "registered again", err: notSent,
+				meanwhile: func(b *Engine[*qTestTransport], request *pool.Message) {
+					require.NoError(t, b.registerQObservation(request, nil, SZX16, nil))
+				},
+			},
+			{
+				name: "connection closed", err: notSent,
+				meanwhile: func(b *Engine[*qTestTransport], _ *pool.Message) { b.CloseQBlockTransfers() },
+			},
+		} {
+			t.Run(fmt.Sprintf("%s %v", test.name, mode), func(t *testing.T) {
+				bytesBefore, transfersBefore := qRetainedBytes.Load(), qRetainedTransfers.Load()
+				observationsBefore := qRetainedObservations.Load()
+				cc := &qTestTransport{testClient: newTestClient(), jobs: make(map[string]qBlockTestJob)}
+				b := New(cc, nil)
+				request := pool.NewMessage(context.Background())
+				request.SetCode(codes.GET)
+				request.SetToken([]byte("observe"))
+				request.SetObserve(0)
+				require.NoError(t, b.registerQObservation(request, nil, SZX16, nil))
+				key := qObservationKey(request.Token(), nil)
+				registration := b.qObservations[key]
+				write := func(final bool) error {
+					notification := newTestNotification(request, 2)
+					notification.SetType(mode)
+					if final {
+						notification.Remove(message.Observe)
+					}
+					_, err := b.WriteNotification(notification, nil)
+					return err
+				}
+				expired := false
+				cc.sendErr = test.err
+				cc.sendHook = func() {
+					cc.sendHook = nil
+					expired = true
+					requireExpiredQBodyNotServed(t, b, registration.key, request.Token())
+					test.meanwhile(b, request)
+				}
+				require.ErrorIs(t, write(true), test.err)
+				require.True(t, expired)
+				cc.sendErr, cc.sendHook = nil, nil
+				b.CheckExpirations(time.Now())
+				require.Empty(t, b.q2Senders, "the expired body is dropped")
+				require.Equal(t, bytesBefore, qRetainedBytes.Load())
+				if test.goesOn {
+					require.Same(t, registration, b.qObservations[key])
+				}
+				require.ErrorIs(t, write(false), test.want)
+				b.CloseQBlockTransfers()
+				require.Equal(t, observationsBefore, qRetainedObservations.Load())
+				require.Equal(t, bytesBefore, qRetainedBytes.Load())
+				require.Equal(t, transfersBefore, qRetainedTransfers.Load())
+			})
+		}
+	}
+}
+
+// requireExpiredQBodyNotServed lets the body of the final notification being
+// written under key expire.
+func requireExpiredQBodyNotServed(t *testing.T, b *Engine[*qTestTransport], key string, token message.Token) {
+	t.Helper()
+	transfer := b.q2Senders[key]
+	require.NotNil(t, transfer)
+	transfer.expires = time.Now().Add(-time.Second)
+	charged := qRetainedBytes.Load()
+	require.NotZero(t, transfer.size)
+	charged -= transfer.size
+	// While a replacement borrows the bytes, they stay charged.
+	size := transfer.size
+	transfer.quotaLent = true
+	b.CheckExpirations(time.Now())
+	require.Equal(t, size, transfer.size)
+	transfer.quotaLent = false
+	for range 2 {
+		_, _, err := b.buildQBlock2ResponseFrom(context.Background(), key, token, SZX16, 1, transfer)
+		require.ErrorIs(t, err, errQBlock2ResponseNotFound)
+		b.CheckExpirations(time.Now())
+		require.Contains(t, b.q2Senders, key, "it is kept until the write has ended")
+		require.Nil(t, transfer.message.Body(), "without its body")
+		require.Equal(t, charged, qRetainedBytes.Load())
+		require.Zero(t, b.q2SendBytes)
+	}
+}
+
+// A notification of an observation that ended is refused with the error of the
+// connection too, or with oscore.ErrOSCORERequired when it would be protected.
+func TestQBlockCanceledNotificationWrapsRefusal(t *testing.T) {
+	refused := &requestnotsent.Error{Err: errors.New("refused")}
+	for _, test := range []struct {
+		name      string
+		protected bool
+		check     error
+		// want is wrapped besides ErrQBlockObservationCanceled.
+		want error
+	}{
+		{name: "plaintext"},
+		{name: "protected", protected: true, want: oscore.ErrOSCORERequired},
+		{name: "refused by the connection", check: refused, want: refused},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			cc := &qTestTransport{testClient: newTestClient(), jobs: make(map[string]qBlockTestJob)}
+			b := New(cc, nil)
+			defer b.CloseQBlockTransfers()
+			request := pool.NewMessage(context.Background())
+			request.SetCode(codes.GET)
+			request.SetToken([]byte("observe"))
+			request.SetObserve(0)
+			if test.protected {
+				request.SetContext(oscore.ContextWithRequestInfo(request.Context(), oscore.RequestInfo{Protected: true, RecipientID: []byte("a")}))
+			}
+			for _, prepared := range []bool{false, true} {
+				require.NoError(t, b.registerQObservation(request, nil, SZX16, nil))
+				notification := newTestNotification(request, 2)
+				notification.SetContext(request.Context())
+				if prepared {
+					// It is canceled while the body is read.
+					notification.SetBody(&cancelingBody{ReadSeeker: notification.Body(), cancel: func() {
+						b.CancelQBlockObservation(request.Token(), nil)
+						responseadmission.Announce(notification, func() error { return test.check })
+					}})
+				} else {
+					b.CancelQBlockObservation(request.Token(), nil)
+					responseadmission.Announce(notification, func() error { return test.check })
+				}
+				handled, err := b.WriteNotification(notification, nil)
+				require.True(t, handled)
+				requireCanceledAndRefused(t, err, test.want)
+				require.Empty(t, cc.sent)
+			}
+		})
+	}
+}
+
+// requireCanceledAndRefused checks that err, that of a notification of a
+// canceled observation, also wraps refusal, unless it is nil.
+func requireCanceledAndRefused(t *testing.T, err, refusal error) {
+	t.Helper()
+	require.ErrorIs(t, err, ErrQBlockObservationCanceled)
+	if refusal == nil {
+		return
+	}
+	var notSent *requestnotsent.Error
+	require.ErrorAs(t, err, &notSent)
+	require.ErrorIs(t, err, refusal)
+}
+
+// cancelingBody calls cancel when it is read.
+type cancelingBody struct {
+	io.ReadSeeker
+	cancel func()
+}
+
+func (b *cancelingBody) Read(p []byte) (int, error) {
+	b.cancel()
+	return b.ReadSeeker.Read(p)
+}
+
+// What a registration with Q-Block left stays when one without Q-Block that was
+// handled before is accepted, by the arrival of the requests or, if they have
+// none, by the order in which they were handled.
+func TestQBlockObservationOfLaterRegistrationKept(t *testing.T) {
+	type scope struct {
+		cc      *qTestTransport
+		b       *Engine[*qTestTransport]
+		request *pool.Message
+		replace func()
+	}
+	notification := func(s *scope, observe bool) *pool.Message {
+		response := newTestNotification(s.request, 3)
+		response.SetType(message.NonConfirmable)
+		if !observe {
+			response.Remove(message.Observe)
+		}
+		return response
+	}
+	requireCanceled := func(t *testing.T, s *scope) {
+		t.Helper()
+		_, err := s.b.WriteNotification(notification(s, true), nil)
+		require.ErrorIs(t, err, ErrQBlockObservationCanceled)
+	}
+	for name, run := range map[string]func(t *testing.T, s *scope){
+		"registered later": func(t *testing.T, s *scope) {
+			var claim qObservationClaim
+			require.True(t, s.b.claimQObservationSlot(s.request, nil, &claim))
+			require.NoError(t, s.b.registerQObservation(s.request, nil, SZX16, &claim))
+			s.replace()
+			handled, err := s.b.WriteNotification(notification(s, true), nil)
+			require.NoError(t, err)
+			require.True(t, handled)
+		},
+		"canceled later": func(t *testing.T, s *scope) {
+			require.NoError(t, s.b.registerQObservation(s.request, nil, SZX16, nil))
+			s.b.CancelQBlockObservation(s.request.Token(), nil)
+			s.replace()
+			requireCanceled(t, s)
+		},
+		"canceled while handled": func(t *testing.T, s *scope) {
+			var claim qObservationClaim
+			require.True(t, s.b.claimQObservationSlot(s.request, nil, &claim))
+			s.b.CancelQBlockObservation(s.request.Token(), nil)
+			s.b.releaseQObservationClaim(&claim)
+			s.replace()
+			requireCanceled(t, s)
+		},
+		"refused": func(t *testing.T, s *scope) {
+			var claim qObservationClaim
+			require.True(t, s.b.claimQObservationSlot(s.request, nil, &claim))
+			s.b.releaseQObservationClaim(&claim)
+			s.replace()
+			requireCanceled(t, s)
+		},
+		"being handled": func(t *testing.T, s *scope) {
+			var claim qObservationClaim
+			require.True(t, s.b.claimQObservationSlot(s.request, nil, &claim))
+			s.replace()
+			_, err := s.b.WriteNotification(notification(s, true), nil)
+			var notSent *requestnotsent.Error
+			require.ErrorAs(t, err, &notSent)
+			s.b.releaseQObservationClaim(&claim)
+			requireCanceled(t, s)
+		},
+		"ended by its final notification": func(t *testing.T, s *scope) {
+			require.NoError(t, s.b.registerQObservation(s.request, nil, SZX16, nil))
+			_, err := s.b.WriteNotification(notification(s, false), nil)
+			require.NoError(t, err)
+			s.replace()
+			requireCanceled(t, s)
+		},
+		"final notification not sent": func(t *testing.T, s *scope) {
+			require.NoError(t, s.b.registerQObservation(s.request, nil, SZX16, nil))
+			s.cc.sendErr, s.cc.sendHook = &requestnotsent.Error{Err: errors.New("not sent")}, s.replace
+			_, err := s.b.WriteNotification(notification(s, false), nil)
+			require.Error(t, err)
+			s.cc.sendErr, s.cc.sendHook = nil, nil
+			require.NotEmpty(t, s.b.qObservations)
+		},
+	} {
+		for _, arrivals := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, arrivals %v", name, arrivals), func(t *testing.T) {
+				observations := qRetainedObservations.Load()
+				cc := &qTestTransport{testClient: newTestClient(), jobs: make(map[string]qBlockTestJob)}
+				b := New(cc, nil)
+				newRequest := func(arrival uint64) *pool.Message {
+					request := pool.NewMessage(context.Background())
+					if arrivals {
+						request.SetContext(observationidentity.WithRequestArrival(request.Context(), arrival))
+					}
+					request.SetCode(codes.GET)
+					request.SetToken([]byte("observe"))
+					request.SetObserve(0)
+					return request
+				}
+				earlier := newRequest(1)
+				require.NoError(t, b.registerQObservation(earlier, nil, SZX16, nil))
+				s := &scope{cc: cc, b: b, request: newRequest(3)}
+				order := b.RegistrationOrder(0)
+				s.replace = func() {
+					if arrivals {
+						// The later request was handled first.
+						order = b.RegistrationOrder(2)
+					}
+					b.EndReplacedQBlockObservation(earlier.Token(), nil, order)
+				}
+				run(t, s)
+				b.CloseQBlockTransfers()
+				require.Equal(t, observations, qRetainedObservations.Load())
+			})
+		}
+	}
+}
+
+func TestLatestQObservationOrder(t *testing.T) {
+	claims := make(map[*qObservationClaim]struct{})
+	require.Zero(t, latestQOrder(claims))
+	const count = 16
+	for i := range uint64(count) {
+		claims[&qObservationClaim{order: RegistrationOrder{registrations: i + 1}}] = struct{}{}
+	}
+	require.Equal(t, uint64(count), latestQOrder(claims).registrations)
+}
+
+// The arrivals decide the order when both requests have one, also when they were
+// handled in another order.
+func TestRegistrationOrderAfter(t *testing.T) {
+	for _, test := range []struct {
+		name          string
+		qBlock, other RegistrationOrder
+		after         bool
+	}{
+		{name: "came and handled later", qBlock: RegistrationOrder{2, 2}, other: RegistrationOrder{1, 1}, after: true},
+		{name: "came later, handled earlier", qBlock: RegistrationOrder{2, 1}, other: RegistrationOrder{1, 1}, after: true},
+		{name: "came earlier, handled later", qBlock: RegistrationOrder{1, 1}, other: RegistrationOrder{2, 0}},
+		{name: "came and handled earlier", qBlock: RegistrationOrder{1, 1}, other: RegistrationOrder{2, 1}},
+		{name: "no arrival, handled later", qBlock: RegistrationOrder{0, 2}, other: RegistrationOrder{0, 1}, after: true},
+		{name: "no arrival, handled earlier", qBlock: RegistrationOrder{0, 1}, other: RegistrationOrder{0, 1}},
+		{name: "answer without arrival, handled later", qBlock: RegistrationOrder{2, 2}, other: RegistrationOrder{0, 1}, after: true},
+		{name: "answer without arrival, handled earlier", qBlock: RegistrationOrder{2, 1}, other: RegistrationOrder{0, 1}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			require.Equal(t, test.after, test.qBlock.after(test.other))
+		})
+	}
+}
+
+// An observation is registered in the order in which its request was handled,
+// not in that in which it was answered.
+func TestQBlockObservationReplacedByLaterRequest(t *testing.T) {
+	b := New(&qTestTransport{testClient: newTestClient(), jobs: make(map[string]qBlockTestJob)}, nil)
+	request := pool.NewMessage(context.Background())
+	request.SetCode(codes.GET)
+	request.SetToken([]byte("observe"))
+	request.SetObserve(0)
+	var claim qObservationClaim
+	require.True(t, b.claimQObservationSlot(request, nil, &claim))
+	order := b.RegistrationOrder(0)
+	require.NoError(t, b.registerQObservation(request, nil, SZX16, &claim))
+	b.EndReplacedQBlockObservation(request.Token(), nil, order)
+	require.Empty(t, b.qObservations)
+	b.CloseQBlockTransfers()
+}
+
+// Only the answer to a later registration, and without OSCORE, replaces an
+// observation without being marked as such by the connection.
+func TestQBlockObservationAwaitsReplacement(t *testing.T) {
+	for _, test := range []struct {
+		name                      string
+		protected, later, answers bool
+	}{
+		{name: "earlier observation", answers: true},
+		{name: "protected observation", protected: true},
+		{name: "later observation", later: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			b := New(&qTestTransport{testClient: newTestClient(), jobs: make(map[string]qBlockTestJob)}, nil)
+			defer b.CloseQBlockTransfers()
+			request := pool.NewMessage(oscore.ContextWithRequestInfo(context.Background(), oscore.RequestInfo{Protected: test.protected}))
+			request.SetCode(codes.GET)
+			request.SetToken([]byte("observe"))
+			request.SetObserve(0)
+			before := b.RegistrationOrder(0)
+			require.NoError(t, b.registerQObservation(request, nil, SZX16, nil))
+			order := b.RegistrationOrder(0)
+			if test.later {
+				order = before
+			}
+			notification := newTestNotification(request, 2)
+			require.False(t, b.AnswersRegistration(notification, nil))
+			b.AwaitReplacement(request.Token(), nil, order)
+			require.Equal(t, test.answers, b.AnswersRegistration(notification, nil))
+			handled, err := b.WriteNotification(notification, nil)
+			require.NoError(t, err)
+			require.Equal(t, !test.answers, handled)
+		})
+	}
+}
+
+// A registration without Q-Block replaces the observation of its token, but the
+// token still has an observer, whose notifications are left to the caller.
+func TestQBlockObservationReplaced(t *testing.T) {
+	newRequest := func(arrival uint64) *pool.Message {
+		request := pool.NewMessage(observationidentity.WithRequestArrival(context.Background(), arrival))
+		request.SetCode(codes.GET)
+		request.SetToken([]byte("observe"))
+		request.SetObserve(0)
+		return request
+	}
+	const arrival = 2
+	requireNotHandled := func(t *testing.T, b *Engine[*qTestTransport]) {
+		t.Helper()
+		handled, err := b.WriteNotification(newTestNotification(newRequest(arrival), 2), nil)
+		require.NoError(t, err)
+		require.False(t, handled)
+	}
+	for _, test := range []struct {
+		name string
+		run  func(t *testing.T, cc *qTestTransport, b *Engine[*qTestTransport], request *pool.Message, replace func())
+	}{
+		{name: "registered", run: func(_ *testing.T, _ *qTestTransport, _ *Engine[*qTestTransport], _ *pool.Message, replace func()) {
+			replace()
+		}},
+		{name: "canceled", run: func(_ *testing.T, _ *qTestTransport, b *Engine[*qTestTransport], request *pool.Message, replace func()) {
+			b.CancelQBlockObservation(request.Token(), nil)
+			replace()
+		}},
+		{name: "being registered again", run: func(t *testing.T, _ *qTestTransport, b *Engine[*qTestTransport], request *pool.Message, replace func()) {
+			var claim qObservationClaim
+			require.True(t, b.claimQObservationSlot(request, nil, &claim))
+			replace()
+			b.releaseQObservationClaim(&claim)
+		}},
+		{name: "during a notification", run: func(t *testing.T, cc *qTestTransport, b *Engine[*qTestTransport], request *pool.Message, replace func()) {
+			requireReplacedNotSent(t, cc, b, newTestNotification(request, 2), replace)
+		}},
+		{name: "during the final notification", run: func(t *testing.T, cc *qTestTransport, b *Engine[*qTestTransport], request *pool.Message, replace func()) {
+			final := newTestNotification(request, 2)
+			final.Remove(message.Observe)
+			requireReplacedNotSent(t, cc, b, final, replace)
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			observations := qRetainedObservations.Load()
+			cc := &qTestTransport{testClient: newTestClient(), jobs: make(map[string]qBlockTestJob)}
+			b := New(cc, nil)
+			request := newRequest(arrival)
+			require.NoError(t, b.registerQObservation(request, nil, SZX16, nil))
+			b.EndReplacedQBlockObservation(request.Token(), nil, b.RegistrationOrder(arrival-1))
+			require.NotEmpty(t, b.qObservations, "that of a later request stays")
+			test.run(t, cc, b, request, func() { b.EndReplacedQBlockObservation(request.Token(), nil, b.RegistrationOrder(arrival+1)) })
+			require.Empty(t, b.qObservations)
+			requireNotHandled(t, b)
+			b.CloseQBlockTransfers()
+			require.Equal(t, observations, qRetainedObservations.Load())
+		})
+	}
+}
+
+// requireReplacedNotSent requires that notification, whose observation is
+// replaced while it is written, may be written again if it was not sent.
+func requireReplacedNotSent(t *testing.T, cc *qTestTransport, b *Engine[*qTestTransport], notification *pool.Message, replace func()) {
+	t.Helper()
+	notification.SetType(message.NonConfirmable)
+	cc.sendErr, cc.sendHook = &requestnotsent.Error{Err: context.Canceled}, replace
+	_, err := b.WriteNotification(notification, nil)
+	cc.sendErr, cc.sendHook = nil, nil
+	var notSent *requestnotsent.Error
+	require.ErrorAs(t, err, &notSent)
+	require.NotErrorIs(t, err, ErrQBlockObservationCanceled)
 }

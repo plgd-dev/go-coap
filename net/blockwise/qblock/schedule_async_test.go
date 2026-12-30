@@ -898,7 +898,7 @@ func TestQBlockConfirmableNotificationReplacedBeforeFirstPayloadIsBuilt(t *testi
 	require.NoError(t, err)
 	sent := len(cc.sent)
 
-	err = engine.sendQ2Notification(replaced, cc, key, message.Confirmable, transfer)
+	err = engine.sendQ2Notification(replaced, cc, observation, message.Confirmable, transfer)
 	require.ErrorIs(t, err, ErrQBlockNotificationSuperseded)
 	require.Len(t, cc.sent, sent, "nothing of the replaced notification is sent")
 }

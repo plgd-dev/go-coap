@@ -70,13 +70,16 @@ var (
 	ErrQBlockUnsupported       = errors.New("peer does not support Q-Block")
 	// ErrQBlockNotificationSuperseded is returned when a newer notification of
 	// the same observation replaced a notification before its first CON
-	// payload was acknowledged (RFC 7641 Section 4.5.2). It wraps
+	// payload was acknowledged (RFC 7641 Section 4.5.2), and when the client
+	// registered again after that payload may have been sent. When it registered
+	// again before, the error wraps client.RequestNotSentError instead. It wraps
 	// context.Canceled.
 	ErrQBlockNotificationSuperseded = fmt.Errorf("Q-Block notification superseded by a newer one: %w", context.Canceled)
 	// ErrQBlockObservationCanceled is returned by WriteNotification for an
-	// observation that was canceled: by the client, by a Reset, or because a
-	// CON notification was not acknowledged (RFC 7641 Section 4.5). It wraps
-	// context.Canceled.
+	// observation that ended: by the client, by a Reset, by a final
+	// notification, because a CON notification was not acknowledged (RFC 7641
+	// Section 4.5), or because the handler refused a registration that would
+	// have renewed it. It wraps context.Canceled.
 	ErrQBlockObservationCanceled = fmt.Errorf("Q-Block observation canceled: %w", context.Canceled)
 	// ErrMessageNotAcknowledged is net.ErrMessageNotAcknowledged: a Transport
 	// returns it for a Confirmable message that got neither an ACK nor a Reset

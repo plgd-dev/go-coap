@@ -8,6 +8,7 @@ import (
 	"io"
 	"time"
 
+	"github.com/plgd-dev/go-coap/v3/internal/requestnotsent"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
@@ -114,7 +115,19 @@ func (s *q1BodySender[C]) sendBlock(num int64) error {
 		return tagErr
 	}
 	part.SetBody(bytes.NewReader(payload))
-	return s.exchange.Send(part)
+	return sendRequest(s.exchange, part, s.sentRequests > 1)
+}
+
+// sendRequest sends part, a request of the body of exchange. later tells that
+// it follows another request of the body: an error of part then does not wrap
+// client.RequestNotSentError, as the request of the caller may have reached the
+// server even when part was not sent.
+func sendRequest(exchange Exchange, part *pool.Message, later bool) error {
+	err := exchange.Send(part)
+	if later {
+		return requestnotsent.MaybeSent(err)
+	}
+	return err
 }
 
 func (s *q1BodySender[C]) send(nums []int64) error {

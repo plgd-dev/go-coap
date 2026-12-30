@@ -257,15 +257,47 @@ only the larger is charged, so transiently a connection's notification bodies
 can use up to about twice the retained-body budget. The bodies are supplied by
 the application, which controls their size and how many observations it
 notifies at once. A terminal notification (one without Observe) keeps the
-observation slot until its retained body expires, is replaced, is dropped or taken over by a new registration
-with its token, or the connection closes. When a notification still cannot be
-retained, `WriteMessage` returns `qblock.ErrQBlockTooLarge` and the observation
+observation slot until its retained body expires, is replaced, is dropped or
+taken over by a new registration with its token, or the connection closes. When
+its first payload was certainly not sent (`client.RequestNotSentError`), the
+observation goes on, unless the client ended it meanwhile or, with OSCORE, the
+error also wraps `oscore.ErrOSCORERequired`. The slot is kept until that is
+known; the body and its budget are released when it expires. Another notification
+written before that is known is not sent either: wait for the result of the final
+one before writing it again. Once the final one may have been sent, it fails with
+`qblock.ErrQBlockObservationCanceled`.
+When a notification still cannot be retained, `WriteMessage` returns `qblock.ErrQBlockTooLarge` and the observation
 stays registered, but the client may not have its current state (RFC 7641
 section 1.3 aims at eventual consistency). The application should soon send
 a notification with the current state again, or end the observation with a
 non-2.xx notification, which carries no Observe option (RFC 7641 section
 3.2). A notification overtaken by a newer one returns
-`qblock.ErrQBlockNotificationSuperseded`. Q transfer state uses its own
+`qblock.ErrQBlockNotificationSuperseded`, and so does one, final or not, that may
+have been sent before the client registered again; write a new final notification
+if the new registration is to end too. A notification, final or not, that was not
+sent because the client registered again, also while the handler of the new
+registration still runs, fails with `client.RequestNotSentError`. Write it again
+only once that handler has returned, not in a loop within it:
+
+- If the handler accepted the registration, the notification is sent for the new
+  one, and a final notification ends it. Write it only if it suits that one, which
+  may be for another resource, and with OSCORE with the context of its request:
+  with that of the earlier one it fails with `oscore.ErrOSCORERequired` when
+  another OSCORE identity registered.
+- If the handler refused the registration and none that overlapped it was accepted,
+  the observation has ended, and the notification fails with
+  `qblock.ErrQBlockObservationCanceled`. A refused registration of another OSCORE
+  identity leaves the observation as it is.
+
+An accepted registration without Q-Block with the token replaces the Q-Block observation too: the payloads that are left of a
+notification are not sent, and later notifications are sent without Q-Block. A
+refused one leaves it as it is, and a Q-Block registration that comes later stays.
+Without OSCORE, the first response with Observe that is written once the handler
+of the registration returned without answering it is taken for its answer; one
+written while that handler runs is still a notification of the Q-Block
+observation. The table in
+[the OSCORE documentation](../oscore/oscore.md) lists all errors of a written
+notification, in the order to check them. Q transfer state uses its own
 recovery/retention lifetime, not the legacy `WithBlockwise` timeout.
 `options.WithBlockwiseMaxReceiveBodySize` lowers the Q-Block1 body limit as
 well as the classic Block1 limit; a nonpositive value keeps the 16 MiB Q-Block1

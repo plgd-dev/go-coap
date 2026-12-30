@@ -35,18 +35,21 @@ type Exchange struct {
 }
 
 type exchangeResponseState struct {
-	mu                        sync.Mutex
-	requestToken              message.Token
-	hasRequestToken           bool
-	requestID                 []byte
-	requestPartialIV          []byte
-	observe                   bool
-	qBlock2Observe            bool
-	context                   *Context
-	started                   bool
-	observeComplete           bool
-	multipleResponses         bool
-	responseProtected         bool
+	mu                sync.Mutex
+	requestToken      message.Token
+	hasRequestToken   bool
+	requestID         []byte
+	requestPartialIV  []byte
+	observe           bool
+	qBlock2Observe    bool
+	context           *Context
+	started           bool
+	observeComplete   bool
+	multipleResponses bool
+	responseProtected bool
+	// responseUsedRequestNonce tells that the response that set
+	// responseProtected was protected with the nonce of the request.
+	responseUsedRequestNonce  bool
 	hasResponseSequence       bool
 	lastResponseSequence      uint64
 	hasCompletedQBlock2       bool
@@ -128,6 +131,24 @@ func (e Exchange) HasResponse() bool {
 	state.mu.Lock()
 	defer state.mu.Unlock()
 	return state.started
+}
+
+// ResponseNotSent tells the Exchange that the response last protected for it
+// was certainly not sent, so that ProtectResponseWithPartialIV may protect
+// another response for an ordinary Exchange. Call it only when no copy of
+// that response can reach the peer. A response protected with the nonce of
+// the request (ProtectResponse) is not released: another response under the
+// same nonce would reuse it.
+func (e Exchange) ResponseNotSent() {
+	state := e.responseState
+	if state == nil {
+		return
+	}
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	if state.responseProtected && !state.responseUsedRequestNonce {
+		state.responseProtected = false
+	}
 }
 
 func (e Exchange) requestBinding() ([]byte, []byte, *Context) {
@@ -659,6 +680,7 @@ func (c *Context) protectResponse(response message.Message, exchange Exchange, u
 	}
 	if !state.multipleResponses || !needsPartialIV {
 		state.responseProtected = true
+		state.responseUsedRequestNonce = !needsPartialIV
 	}
 	encodedOption, err := c.responseOption(partialIV)
 	if err != nil {
