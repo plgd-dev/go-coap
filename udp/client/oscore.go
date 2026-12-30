@@ -1049,25 +1049,31 @@ func pruneOSCOREExchangeRecords(
 	return head, count, dropped
 }
 
+// markOSCOREExchangeSentLocked marks the pending record with key as sent and
+// drops the records that it superseded. It is called with oscoreMu held.
+func (cc *Conn) markOSCOREExchangeSentLocked(key string, record *udpOSCOREExchangeRecord) {
+	if record.state != udpOSCOREExchangePending {
+		return
+	}
+	previous := record.previous
+	record.state = udpOSCOREExchangeSent
+	record.previous = nil
+	for previous != nil {
+		cc.removeUnreachableOSCORERequirement(key, previous)
+		// A record superseded so, such as that of a request answered with an
+		// unprotected error whose token a protected request reused, is gone
+		// with no delete of its exchange.
+		cc.releaseDroppedEDHOCMessage3CarriersLocked(key, previous)
+		previous = previous.previous
+	}
+	cc.removeUnreachableOSCORERequirement(key, record)
+}
+
 func (cc *Conn) finishOSCOREExchange(key string, record *udpOSCOREExchangeRecord, sent bool) {
 	cc.oscoreMu.Lock()
 	defer cc.oscoreMu.Unlock()
 	if sent {
-		if record.state == udpOSCOREExchangePending {
-			previous := record.previous
-			record.state = udpOSCOREExchangeSent
-			record.previous = nil
-			for previous != nil {
-				cc.removeUnreachableOSCORERequirement(key, previous)
-				// A record superseded so, such as that of a request
-				// answered with an unprotected error whose token a
-				// protected request reused, is gone with no delete of
-				// its exchange.
-				cc.releaseDroppedEDHOCMessage3CarriersLocked(key, previous)
-				previous = previous.previous
-			}
-			cc.removeUnreachableOSCORERequirement(key, record)
-		}
+		cc.markOSCOREExchangeSentLocked(key, record)
 		return
 	}
 	record.state = udpOSCOREExchangeFailed

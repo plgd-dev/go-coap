@@ -1518,7 +1518,9 @@ func (r *tcpOSCOREPlaintextRequest) follow(previous *tcpOSCOREPlaintextRequest) 
 // function, called with oscoreMu held, undoes that when req was not sent.
 func (cc *Conn) recordTCPPlaintextRequest(req *pool.Message, key string, continuation bool) (unsent func()) {
 	if cc.oscoreProcessor.PlaintextPolicy() != oscore.PlaintextDisabled {
-		return func() {}
+		return func() {
+			// Nothing was recorded.
+		}
 	}
 	observe, err := req.Options().Observe()
 	registration := err == nil && observe == 0
@@ -2181,15 +2183,7 @@ func (cc *Conn) CancelObservationInstance(token message.Token, observation any) 
 // observation with key keeps, as CancelObservationInstance describes it.
 func (cc *Conn) releaseOSCOREObservationLocked(key string, observation any) {
 	if observation == nil {
-		delete(cc.oscoreObservations, key)
-		cc.oscoreRequiredResponses.RemoveMatching(key, func(exchange oscore.Exchange) bool {
-			return exchange.IsObserve()
-		})
-		delete(cc.oscoreRegistrationOwners, key)
-		if request, ok := cc.oscorePlaintextRequests[key]; ok && request.observe && request.owner == nil {
-			// An observation registered in plaintext with WriteMessage.
-			delete(cc.oscorePlaintextRequests, key)
-		}
+		cc.forgetOSCOREObservationsLocked(key)
 	} else {
 		cc.removeOSCORERegistrationRequirementsLocked(key, observation)
 	}
@@ -2226,6 +2220,21 @@ func (cc *Conn) releaseOSCOREObservationLocked(key string, observation any) {
 		cc.oscoreRequiredResponses.Remove(key, exchange.exchange)
 	}
 	cc.oscoreExchanges[key] = exchange
+}
+
+// forgetOSCOREObservationsLocked removes what is recorded for the observations
+// with key, whichever observation it belongs to. It is called with oscoreMu
+// held.
+func (cc *Conn) forgetOSCOREObservationsLocked(key string) {
+	delete(cc.oscoreObservations, key)
+	cc.oscoreRequiredResponses.RemoveMatching(key, func(exchange oscore.Exchange) bool {
+		return exchange.IsObserve()
+	})
+	delete(cc.oscoreRegistrationOwners, key)
+	if request, ok := cc.oscorePlaintextRequests[key]; ok && request.observe && request.owner == nil {
+		// An observation registered in plaintext with WriteMessage.
+		delete(cc.oscorePlaintextRequests, key)
+	}
 }
 
 // releasedWithOSCOREObservation reports whether the OSCORE state of an Observe
