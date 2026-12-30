@@ -414,6 +414,34 @@ func TestExpectedPlaintextBlockIsRefused(t *testing.T) {
 	}
 }
 
+// A refused Confirmable block is reset, so that the peer does not repeat it.
+func TestRefusedConfirmablePlaintextBlockIsReset(t *testing.T) {
+	token := message.Token{1, 2, 3}
+	for _, outer := range []bool{false, true} {
+		t.Run(fmt.Sprintf("outer %v", outer), func(t *testing.T) {
+			cc, unmatched, refused := newPlaintextResponseConn(t, oscore.PlaintextAllowed, outer, token)
+			session, ok := cc.session.(*recordingSession)
+			require.True(t, ok)
+			before := session.writtenCount()
+			resp := newPlaintextResponse(cc, codes.Content, token)
+			resp.SetType(message.Confirmable)
+			resp.SetOptionBytes(message.Block2, []byte{0x0a})
+			messageID := resp.MessageID()
+			require.False(t, cc.processIncomingOSCOREMessage(resp, nil))
+			cc.ProcessReceivedMessageWithHandler(resp, cc.handleReq)
+			require.Zero(t, unmatched.Load())
+			require.Equal(t, int32(1), refused.Load())
+			require.Equal(t, before+1, session.writtenCount())
+			session.mu.Lock()
+			defer session.mu.Unlock()
+			reply := session.written[before]
+			require.Equal(t, message.Reset, reply.Type())
+			require.Equal(t, codes.Empty, reply.Code())
+			require.Equal(t, messageID, reply.MessageID())
+		})
+	}
+}
+
 // TestPlaintextResponseAcceptedLateIsGivenToNoRequest checks that a response
 // that is accepted as a plaintext one only after block-wise transfer handled it
 // answers no protected request.
