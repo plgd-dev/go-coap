@@ -74,9 +74,12 @@ type Config struct {
 	// belong to requests that were sent without protection outside the
 	// connection, such as a discovery of a server: a plaintext response with
 	// such a token is accepted and passed to UnmatchedResponseHandler, never
-	// to a request or an observation of the connection. Any other plaintext
-	// response that answers no request is refused, or, unless the plaintext
-	// policy is oscore.PlaintextDisabled, passed to UnmatchedResponseHandler.
+	// to a request, a block-wise transfer or an observation of the connection.
+	// It must fit in one message: a block of a larger one is refused, as the
+	// connection cannot ask for the rest without protection. Any other
+	// plaintext response that answers no request is refused, or, unless the
+	// plaintext policy is oscore.PlaintextDisabled, passed to
+	// UnmatchedResponseHandler.
 	// It may be called concurrently. Nil means that there is no such token.
 	AwaitsPlaintextResponse             func(token message.Token) bool
 	Net                                 string

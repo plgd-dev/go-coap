@@ -2114,13 +2114,12 @@ func (cc *Conn) handle(w *responsewriter.ResponseWriter[*Conn], m *pool.Message)
 		return true
 	}
 	refused := cc.markUnverifiedOSCOREResponse(m)
-	plaintext := plaintextResponseOf(m)
-	if plaintext == responseprotection.UnsolicitedPlaintext {
+	if plaintext := plaintextResponseOf(m); plaintext.Plaintext() {
 		// Its token may be that of a protected request, whose block-wise
 		// transfer must not take it.
-		return cc.handleUnmatchedResponse(w, m, false, true)
+		return cc.handlePlaintextResponse(w, m, plaintext)
 	}
-	if !refused && !plaintext.Plaintext() && (cc.routeQBlockResponse(m) || cc.startQBlockNotification(m)) {
+	if !refused && (cc.routeQBlockResponse(m) || cc.startQBlockNotification(m)) {
 		return true
 	}
 	if probeSZX, ok := cc.qDiscoveryRequestSZX(m); ok && cc.qBlockAllowed() {
@@ -2135,6 +2134,38 @@ func (cc *Conn) handle(w *responsewriter.ResponseWriter[*Conn], m *pool.Message)
 		return responseHandled || blockwiseResponseHandled
 	}
 	return cc.handleResponse(w, m)
+}
+
+// handlePlaintextResponse passes m, a plaintext response accepted as state, to
+// the UnmatchedResponseHandler, as it was received: block-wise transfer does not
+// see it. A part of the response to a request that was sent without protection is
+// refused instead, as the handler would take it for the whole response: the
+// connection protects every request, so it cannot ask for the rest.
+func (cc *Conn) handlePlaintextResponse(w *responsewriter.ResponseWriter[*Conn], m *pool.Message, state responseprotection.State) bool {
+	if state == responseprotection.ExpectedPlaintext && isPartOfResponse(m) {
+		cc.errors(fmt.Errorf("%w: plaintext response in several blocks", oscore.ErrOSCORERequired))
+		return false
+	}
+	return cc.handleUnmatchedResponse(w, m, false, false)
+}
+
+// isPartOfResponse reports whether m is one block of several of a response, or
+// has a block option that cannot be decoded.
+func isPartOfResponse(m *pool.Message) bool {
+	for id, decode := range map[message.OptionID]func(uint32) (blockwise.SZX, int64, bool, error){
+		message.Block2:  blockwise.DecodeBlockOption,
+		message.QBlock2: blockwise.DecodeQBlockOption,
+	} {
+		value, err := m.GetOptionUint32(id)
+		if err != nil {
+			// There is no such option.
+			continue
+		}
+		if _, num, more, err := decode(value); err != nil || num != 0 || more {
+			return true
+		}
+	}
+	return false
 }
 
 // discardEmptyResponseBody drops the body of a response with code 0.00 that

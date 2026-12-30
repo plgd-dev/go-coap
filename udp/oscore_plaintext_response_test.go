@@ -5,6 +5,8 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -73,11 +75,21 @@ func requireGenuineBody(t *testing.T, cc *client.Conn, resp *pool.Message, err e
 	require.False(t, oscore.IsUnprotectedError(resp.Context()))
 }
 
+// expectPlaintextResponses is the option of a connection that expects a
+// plaintext response with any token.
+type expectPlaintextResponses struct{}
+
+func (expectPlaintextResponses) UDPClientApply(cfg *client.Config) {
+	cfg.AwaitsPlaintextResponse = func(message.Token) bool { return true }
+}
+
 // TestOSCOREUDPPlaintextResponseWithoutExchangeIsNotDelivered checks that a
 // plaintext response that arrives after a response was verified, but before it
 // is delivered or the next block is requested, answers no protected request.
 func TestOSCOREUDPPlaintextResponseWithoutExchangeIsNotDelivered(t *testing.T) {
 	block2 := message.Options{{ID: message.Block2, Value: nil}}
+	firstBlock := message.Options{{ID: message.Block2, Value: []byte{0x0d}}}
+	lastBlock := message.Options{{ID: message.Block2, Value: []byte{0x15}}}
 	for _, mode := range []struct {
 		name    string
 		common  []udp.Option
@@ -85,6 +97,9 @@ func TestOSCOREUDPPlaintextResponseWithoutExchangeIsNotDelivered(t *testing.T) {
 		plain   message.Options
 		allow   bool
 		replace bool
+		// refused reports that every plaintext response is refused although
+		// its token is expected.
+		refused bool
 	}{
 		{name: "inner"},
 		{name: "inner, plaintext requests allowed", allow: true},
@@ -111,6 +126,18 @@ func TestOSCOREUDPPlaintextResponseWithoutExchangeIsNotDelivered(t *testing.T) {
 			name:   "Q-Block",
 			common: []udp.Option{options.WithQBlockwise(options.QBlockwiseOnly)},
 			server: []server.Option{options.WithQBlockwise(options.QBlockwiseAuto)},
+		},
+		// Every token is that of a request sent without protection too.
+		{name: "inner, response expected", common: []udp.Option{expectPlaintextResponses{}}},
+		{name: "inner, response with Block2 expected", common: []udp.Option{expectPlaintextResponses{}}, plain: block2},
+		{name: "inner, first block expected", common: []udp.Option{expectPlaintextResponses{}}, plain: firstBlock, refused: true},
+		{name: "inner, last block expected", common: []udp.Option{expectPlaintextResponses{}}, plain: lastBlock, refused: true},
+		{
+			name:    "outer, first block expected",
+			common:  []udp.Option{options.WithOSCOREOuterBlockwise(), expectPlaintextResponses{}},
+			server:  []server.Option{options.WithOSCOREOuterBlockwise()},
+			plain:   firstBlock,
+			refused: true,
 		},
 		// The processor of received messages replaces their context.
 		{name: "inner, context replaced", replace: true},
@@ -226,7 +253,7 @@ func TestOSCOREUDPPlaintextResponseWithoutExchangeIsNotDelivered(t *testing.T) {
 				require.NoError(t, obs.Cancel(ctx))
 			})
 			require.Positive(t, injector.Sent())
-			if !mode.allow {
+			if mode.refused || !mode.allow && !slices.Contains(mode.common, udp.Option(expectPlaintextResponses{})) {
 				require.Equal(t, injector.Sent(), injector.Refused())
 			}
 		})
@@ -288,7 +315,8 @@ func TestOSCOREUDPOuterBlockwisePlaintextBlockBeforeVerifiedResponse(t *testing.
 
 // TestOSCOREServerDiscoversWithoutProtection checks that a server with OSCORE
 // gets the plaintext responses to its discovery, also in Outer Block-wise
-// mode, and refuses others.
+// mode, and refuses others. It also refuses a block of a larger response: it
+// neither passes it on as a whole one nor asks for the rest.
 func TestOSCOREServerDiscoversWithoutProtection(t *testing.T) {
 	for _, outer := range []bool{false, true} {
 		for _, large := range []bool{false, true} {
@@ -321,8 +349,13 @@ func TestOSCOREServerDiscoversWithoutProtection(t *testing.T) {
 						peerDone <- readErr
 						return
 					}
-					for mid, tok := range []message.Token{token, {9, 9}, token} {
-						datagram, encodeErr := injector.Datagram(tok, int32(mid)+1)
+					first := &plaintextresponse.Injector{Options: message.Options{{ID: message.Block2, Value: []byte{0x0d}}}}
+					for mid, tok := range []message.Token{token, token, {9, 9}, token} {
+						sender := injector
+						if mid == 0 {
+							sender = first
+						}
+						datagram, encodeErr := sender.Datagram(tok, int32(mid)+1)
 						if encodeErr == nil {
 							_, encodeErr = peer.WriteToUDP(datagram, addr)
 						}
@@ -352,7 +385,10 @@ func TestOSCOREServerDiscoversWithoutProtection(t *testing.T) {
 				require.NoError(t, err)
 				require.NoError(t, <-peerDone)
 				require.Equal(t, int32(2), got.Load())
-				require.Equal(t, int32(1), refused.Load())
+				require.Equal(t, int32(2), refused.Load())
+				require.NoError(t, peer.SetReadDeadline(time.Now().Add(50*time.Millisecond)))
+				_, _, err = peer.ReadFromUDP(make([]byte, 1500))
+				require.ErrorIs(t, err, os.ErrDeadlineExceeded, "the server sent only the discovery")
 			})
 		}
 	}

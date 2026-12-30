@@ -298,18 +298,19 @@ A refused Confirmable response gets a Reset over UDP and DTLS, which ends an
 observation the peer still notifies in plaintext, unless its token is in use by
 the connection or its Message ID is that of a message the connection still
 remembers; with `options.WithOSCOREOuterBlockwise()`, a refused Confirmable
-response with a Block option always gets a Reset. The discovery of a UDP
-server is sent without protection, so its plaintext responses are accepted: the
-server tells its connections their tokens with `AwaitsPlaintextResponse` of the
-UDP client configuration. Such a response must fit in one message: a server with
-OSCORE does not get the rest of one sent in several blocks. `PlaintextPolicy` is
-an endpoint-wide request policy. The UDP and TCP transport handlers receive the
-decrypted request without its outer OSCORE option, so handlers cannot use that
-option to identify protected requests. To enforce a per-resource policy on a
-mixed-mode endpoint, call `Processor.ProcessIncomingRequest` directly and check
-the returned context before dispatching: it is non-nil for a successfully
-authenticated OSCORE request and nil for a plaintext request. Otherwise, use
-separate endpoints when some resources must not accept plaintext.
+response with a Block option always gets a Reset. The discovery of a UDP server
+is sent without protection, so its plaintext responses are accepted: the server
+tells its connections their tokens with `AwaitsPlaintextResponse` of the UDP
+client configuration. Such a response must fit in one message: a server with
+OSCORE cannot ask for the rest of one sent in several blocks, so it refuses each
+block with `oscore.ErrOSCORERequired`. `PlaintextPolicy` is an endpoint-wide
+request policy. The UDP and TCP transport handlers receive the decrypted request
+without its outer OSCORE option, so handlers cannot use that option to identify
+protected requests. To enforce a per-resource policy on a mixed-mode endpoint,
+call `Processor.ProcessIncomingRequest` directly and check the returned context
+before dispatching: it is non-nil for a successfully authenticated OSCORE
+request and nil for a plaintext request. Otherwise, use separate endpoints when
+some resources must not accept plaintext.
 
 A response that the application writes with `WriteMessage` outside the
 handler, such as a separate response (RFC 7252 section 5.2.2) or an Observe

@@ -228,6 +228,31 @@ func TestAcceptedResponseKeepsProtection(t *testing.T) {
 	}
 }
 
+// startTransferBetweenBlocks starts a block-wise transfer with token that waits
+// between two blocks.
+func startTransferBetweenBlocks(t *testing.T, cc *Conn, token message.Token) {
+	t.Helper()
+	req := cc.AcquireMessage(cc.Context())
+	req.SetCode(codes.GET)
+	req.SetToken(token)
+	between, done := make(chan struct{}), make(chan struct{})
+	ctx, cancel := context.WithCancel(cc.Context())
+	go func() {
+		defer close(done)
+		_, err := cc.blockWise.Do(req, cc.blockwiseSZX, 1024, cc.peerEndpoint(), func(*pool.Message) (*pool.Message, error) {
+			close(between)
+			<-ctx.Done()
+			return nil, ctx.Err()
+		})
+		assert.Error(t, err)
+	}()
+	<-between
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+}
+
 // TestRefusedPlaintextResponseIsRejected checks that a refused Confirmable
 // plaintext response gets a Reset, so that the peer stops retransmitting it and
 // notifying, unless the peer could take the Reset for that of a protected
@@ -259,25 +284,7 @@ func TestRefusedPlaintextResponseIsRejected(t *testing.T) {
 			require.NoError(t, err)
 		}},
 		{name: "block-wise transfer", setup: func(cc *Conn, _ *pool.Message) {
-			req := cc.AcquireMessage(cc.Context())
-			req.SetCode(codes.GET)
-			req.SetToken(token)
-			between, done := make(chan struct{}), make(chan struct{})
-			ctx, cancel := context.WithCancel(cc.Context())
-			go func() {
-				defer close(done)
-				_, err := cc.blockWise.Do(req, cc.blockwiseSZX, 1024, cc.peerEndpoint(), func(*pool.Message) (*pool.Message, error) {
-					close(between)
-					<-ctx.Done()
-					return nil, ctx.Err()
-				})
-				assert.Error(t, err)
-			}()
-			<-between
-			t.Cleanup(func() {
-				cancel()
-				<-done
-			})
+			startTransferBetweenBlocks(t, cc, token)
 		}},
 		{name: "observation", setup: func(cc *Conn, _ *pool.Message) {
 			startObservationWithoutExchange(t, cc, token)
@@ -355,4 +362,82 @@ func TestOuterBlockwiseReturnsNoPlaintextResponse(t *testing.T) {
 	req.SetToken(message.Token{1})
 	_, err := cc.doOuterBlockwise(req)
 	require.ErrorIs(t, err, oscore.ErrOSCORERequired)
+}
+
+// TestExpectedPlaintextBlockIsRefused checks that a block of a plaintext response
+// that is expected is neither passed on as the whole response nor taken by the
+// transfer of a protected request with the same token. One of an unsolicited
+// response is passed on as it was received.
+func TestExpectedPlaintextBlockIsRefused(t *testing.T) {
+	token := message.Token{1, 2, 3}
+	for _, test := range []struct {
+		name     string
+		option   message.OptionID
+		value    []byte
+		expected message.Token
+		accepted bool
+	}{
+		{name: "unsolicited first block", option: message.Block2, value: []byte{0x0a}, expected: message.Token{9}, accepted: true},
+		{name: "whole", option: message.Block2, value: []byte{0x02}, accepted: true},
+		{name: "first block", option: message.Block2, value: []byte{0x0a}},
+		{name: "last block", option: message.Block2, value: []byte{0x12}},
+		{name: "invalid block", option: message.Block2, value: []byte{1, 2, 3, 4}},
+		{name: "whole with Q-Block2", option: message.QBlock2, value: []byte{0x02}, accepted: true},
+		{name: "first Q-Block2 block", option: message.QBlock2, value: []byte{0x0a}},
+		{name: "last Q-Block2 block", option: message.QBlock2, value: []byte{0x12}},
+	} {
+		for _, outer := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%v, outer %v", test.name, outer), func(t *testing.T) {
+				expected := token
+				if test.expected != nil {
+					expected = test.expected
+				}
+				cc, unmatched, refused := newPlaintextResponseConn(t, oscore.PlaintextAllowed, outer, expected)
+				startTransferBetweenBlocks(t, cc, token)
+				session, ok := cc.session.(*recordingSession)
+				require.True(t, ok)
+				before := session.writtenCount()
+				resp := newPlaintextResponse(cc, codes.Content, token)
+				resp.SetOptionBytes(test.option, test.value)
+				require.False(t, cc.processIncomingOSCOREMessage(resp, nil))
+				cc.ProcessReceivedMessageWithHandler(resp, cc.handleReq)
+				require.Equal(t, before, session.writtenCount())
+				if test.accepted {
+					require.Equal(t, int32(1), unmatched.Load())
+					require.Zero(t, refused.Load())
+					return
+				}
+				require.Zero(t, unmatched.Load())
+				require.Equal(t, int32(1), refused.Load())
+			})
+		}
+	}
+}
+
+// TestPlaintextResponseAcceptedLateIsGivenToNoRequest checks that a response
+// that is accepted as a plaintext one only after block-wise transfer handled it
+// answers no protected request.
+func TestPlaintextResponseAcceptedLateIsGivenToNoRequest(t *testing.T) {
+	token := message.Token{1, 2, 3}
+	cc, unmatched, _ := newPlaintextResponseConn(t, oscore.PlaintextAllowed, true, nil)
+	cc.tokenHandlerContainer.Store(string(token), func(*responsewriter.ResponseWriter[*Conn], *pool.Message) {
+		t.Error("the plaintext response answered a protected request")
+	})
+	resp := newPlaintextResponse(cc, codes.Content, token)
+	defer cc.ReleaseMessage(resp)
+	require.True(t, cc.handleResponse(responsewriter.New(cc.AcquireMessage(cc.Context()), cc), resp))
+	require.Equal(t, int32(1), unmatched.Load())
+}
+
+// TestPlaintextBlockAcceptedLateIsGivenToNoObservation is
+// TestPlaintextResponseAcceptedLateIsGivenToNoRequest for a block of a
+// notification.
+func TestPlaintextBlockAcceptedLateIsGivenToNoObservation(t *testing.T) {
+	token := message.Token{1, 2, 3}
+	cc, unmatched, _ := newPlaintextResponseConn(t, oscore.PlaintextAllowed, true, nil)
+	startObservationWithoutExchange(t, cc, token)
+	resp := newPlaintextResponse(cc, codes.Content, token, message.Observe, message.Block2)
+	defer cc.ReleaseMessage(resp)
+	require.True(t, cc.handleUnpairedBlock2Response(responsewriter.New(cc.AcquireMessage(cc.Context()), cc), resp))
+	require.Equal(t, int32(1), unmatched.Load())
 }
