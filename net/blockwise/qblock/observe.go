@@ -680,6 +680,11 @@ func (b *Engine[C]) WriteNotification(response *pool.Message, remote net.Addr) (
 	if mode != message.NonConfirmable {
 		mode = message.Confirmable
 	}
+	if !response.HasOption(message.ETag) {
+		// The caller may write response again with another body, which must
+		// not get the ETag made for this one.
+		defer response.Remove(message.ETag)
+	}
 	transfer, err := b.cacheQBlock2Notification(response.Context(), key, generation.identity,
 		response, mode, generation, nil)
 	if errors.Is(err, ErrQBlockObservationCanceled) {

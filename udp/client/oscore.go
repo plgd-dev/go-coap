@@ -2023,9 +2023,8 @@ func (c udpOSCORERequestContext) isOf(cc *Conn, token message.Token) bool {
 // handler, for the observation or the protected request it answers, or refuses
 // it. It returns, unless nil, the function to call when resp is then certainly
 // not sent, so that its request may still be answered, or its observation go
-// on (see answerLocked). resp is replaced by its protected form, which is
-// sent as it is if written again, without answering the request again: a
-// response that was not sent is written again from a new message.
+// on (see answerLocked). resp is replaced by its protected form, so
+// it is a copy of the message of the application (see WriteMessage).
 func (cc *Conn) protectObservationResponse(resp *pool.Message) (func() bool, error) {
 	if cc.oscoreProcessor == nil || resp.HasOption(message.OSCORE) ||
 		!codes.IsResponseClassCode(resp.Code()) {

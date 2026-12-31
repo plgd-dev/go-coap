@@ -15,6 +15,7 @@ import (
 	"github.com/plgd-dev/go-coap/v3/internal/protectedtokens"
 	"github.com/plgd-dev/go-coap/v3/internal/receivedcontext"
 	"github.com/plgd-dev/go-coap/v3/internal/responseadmission"
+	"github.com/plgd-dev/go-coap/v3/internal/responsecopy"
 	"github.com/plgd-dev/go-coap/v3/internal/responseprotection"
 	"github.com/plgd-dev/go-coap/v3/internal/writecontext"
 	"github.com/plgd-dev/go-coap/v3/message"
@@ -1901,9 +1902,8 @@ func (c tcpOSCORERequestContext) isOf(cc *Conn, token message.Token) bool {
 // handler, for the observation or the protected request it answers, or refuses
 // it. It returns, unless nil, the function to call when resp is then certainly
 // not sent, so that its request may still be answered, or its observation go
-// on (see answerLocked). resp is replaced by its protected form, which is
-// sent as it is if written again, without answering the request again: a
-// response that was not sent is written again from a new message.
+// on (see answerLocked). resp is replaced by its protected form, so
+// it is a copy of the message of the application (see WriteMessage).
 func (cc *Conn) protectObservationResponse(resp *pool.Message) (func() bool, error) {
 	if cc.oscoreProcessor == nil || resp.HasOption(message.OSCORE) {
 		return nothingToRestore, nil
@@ -2114,8 +2114,12 @@ func findTCPOSCOREOption(options message.Options) []byte {
 //
 // The error of a response, such as a notification, tells whether it was sent and
 // whether to write it again: see the table in docs/oscore/oscore.md. One wrapping
-// client.RequestNotSentError was not sent and may be written again from a new
-// message, unless it also wraps oscore.ErrOSCORERequired.
+// client.RequestNotSentError was not sent and may be written again, unless it
+// also wraps oscore.ErrOSCORERequired.
+//
+// With OSCORE a response is protected in a copy: req stays as it is, and may be
+// changed and written again, e.g. for the next notification. A response that has
+// the OSCORE option already is refused, as nothing tells that it is protected.
 //
 // Write a response with the context of the request it answers, and a
 // notification with that of the registration of its observer, without its
@@ -2129,7 +2133,13 @@ func (cc *Conn) WriteMessage(req *pool.Message) error {
 			return err
 		}
 	}
+	if cc.isOSCOREResponse(req) && req.HasOption(message.OSCORE) {
+		return &client.RequestNotSentError{Err: oscore.ErrNestedOSCOREOption}
+	}
 	if !cc.peerBlockWiseTranferEnabled.Load() || cc.blockWise == nil {
+		if cc.isOSCOREResponse(req) {
+			return cc.writeResponseCopy(req)
+		}
 		return cc.writeMessage(req)
 	}
 	defer cc.withObservationRequestInfo(req)()
@@ -2141,6 +2151,24 @@ func (cc *Conn) WriteMessage(req *pool.Message) error {
 	// Block-wise checks again once it found what the response supersedes.
 	defer responseadmission.Announce(req, check)()
 	return cc.blockWise.WriteMessage(req, cc.blockwiseSZX, cc.Session().maxMessageSize, cc.RemoteAddr(), cc.writeMessage)
+}
+
+// writeResponseCopy writes a copy of resp, a response of the application, with
+// OSCORE enabled (see responsecopy). The recipient is decided before the body
+// is read: another client may register an observation with the token meanwhile.
+func (cc *Conn) writeResponseCopy(resp *pool.Message) error {
+	if ctx := resp.Context(); ctx != nil {
+		defer resp.SetContext(ctx)
+		// A refusal is kept in the context, and returned as resp is protected.
+		_, _ = cc.decideRecipient(resp)
+	}
+	return responsecopy.Write(cc, resp, cc.writeMessage)
+}
+
+// isOSCOREResponse reports whether msg is a response on a connection with
+// OSCORE enabled.
+func (cc *Conn) isOSCOREResponse(msg *pool.Message) bool {
+	return cc.oscoreProcessor != nil && codes.IsResponseClassCode(msg.Code())
 }
 
 // Context returns the client's context.

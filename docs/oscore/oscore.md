@@ -448,9 +448,10 @@ too: `blockwise.ErrQBlockObservationCanceled` always wraps `context.Canceled`,
 specific rows take precedence: treat an error as a context error only when it
 matches none of them.
 
-Write a response that was not sent from a new message: `WriteMessage` may replace
-the message it is given with its protected form. Do not write it again in a loop
-from the handler of a registration with its token: while that handler runs, a
+`WriteMessage` protects a response in a copy, so the message may be changed and
+written again, e.g. for the next notification. A response that has the OSCORE
+option already is refused with `oscore.ErrNestedOSCOREOption`. Do not write a
+response that was not sent again in a loop from the handler of a registration with its token: while that handler runs, a
 Q-Block notification for the observation that the registration renews is not
 sent. Once the handler has returned, it is sent for the new registration, so
 write it again only if it suits that one, which may be for another resource and

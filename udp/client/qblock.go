@@ -1339,6 +1339,7 @@ func (cc *Conn) SendQBlockAsync(msg *pool.Message, done func(error)) error {
 // SendQBlock uses normal CON retransmission and NSTART handling. NON stays NON.
 // An error that comes before msg is written wraps client.RequestNotSentError. It
 // tells of msg only: earlier messages of its body may have been sent.
+// With OSCORE a response is replaced by its protected form.
 func (cc *Conn) SendQBlock(msg *pool.Message) error {
 	if err := cc.prepareQBlock(msg); err != nil {
 		return &client.RequestNotSentError{Err: err}
