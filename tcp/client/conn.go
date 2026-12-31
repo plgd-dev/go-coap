@@ -14,6 +14,7 @@ import (
 	"github.com/plgd-dev/go-coap/v3/internal/otherexchange"
 	"github.com/plgd-dev/go-coap/v3/internal/protectedtokens"
 	"github.com/plgd-dev/go-coap/v3/internal/responseadmission"
+	"github.com/plgd-dev/go-coap/v3/internal/responseprotection"
 	"github.com/plgd-dev/go-coap/v3/internal/writecontext"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
@@ -918,8 +919,27 @@ func (cc *Conn) rollbackTCPOSCOREWrite(
 	cc.clearTCPOSCOREResponseRequirementLocked(key, exchange)
 }
 
+// acceptUnprotectedError records that response, an error response without
+// protection to a protected request, was accepted.
+func acceptUnprotectedError(response *pool.Message) {
+	response.SetResponseProtection(responseprotection.UnprotectedError)
+	markUnprotectedError(response)
+}
+
+// markUnprotectedError marks the context of response, if it was accepted as an
+// unprotected error. It is called again once response is handled, as the
+// processor set by WithProcessReceivedMessageFunc may have replaced the context.
+func markUnprotectedError(response *pool.Message) {
+	if response.ResponseProtection() == responseprotection.UnprotectedError && !oscore.IsUnprotectedError(response.Context()) {
+		response.SetContext(oscore.ContextWithUnprotectedProcessingError(requestContextOrBackground(response)))
+	}
+}
+
 // acceptResponseWithoutExchange decides whether response, which matches no
-// OSCORE exchange of key, may be handled.
+// OSCORE exchange of key, may be handled. A protected request may still wait
+// with the token: it has no exchange from the time a response to it was
+// verified until that is delivered, or until the request for the next block is
+// protected.
 func (cc *Conn) acceptResponseWithoutExchange(response *pool.Message, key string) error {
 	if response.HasOption(message.OSCORE) {
 		return oscore.ErrNoSecurityContext
@@ -932,13 +952,15 @@ func (cc *Conn) acceptResponseWithoutExchange(response *pool.Message, key string
 			// not yet written does not take it either.
 			return fmt.Errorf("%w: plaintext response to no request", oscore.ErrOSCORERequired)
 		}
+		// It is passed only to the handler of the connection (see handle).
+		response.SetResponseProtection(responseprotection.UnsolicitedPlaintext)
 		return nil
 	}
 	if !oscore.IsUnprotectedProcessingErrorCode(response.Code()) {
 		return oscore.ErrOSCORERequired
 	}
 	cc.clearAllTCPOSCOREResponseRequirements(key)
-	response.SetContext(oscore.ContextWithUnprotectedProcessingError(response.Context()))
+	acceptUnprotectedError(response)
 	return nil
 }
 
@@ -1095,7 +1117,7 @@ func (cc *Conn) unprotectResponse(response *pool.Message) error {
 	if !response.HasOption(message.OSCORE) {
 		if oscore.IsUnprotectedProcessingErrorCode(response.Code()) {
 			cc.removeTCPOSCOREExchangeForProcessingError(key, exchange.exchange)
-			response.SetContext(oscore.ContextWithUnprotectedProcessingError(response.Context()))
+			acceptUnprotectedError(response)
 			return nil
 		}
 		return oscore.ErrOSCORERequired
@@ -1117,6 +1139,7 @@ func (cc *Conn) unprotectResponse(response *pool.Message) error {
 		return err
 	}
 	response.SetMessage(plaintext)
+	response.SetResponseProtection(responseprotection.Verified)
 	if exchange.observe || usedCancelExchange {
 		response.SetContext(cc.withTCPOSCOREResponseWait(response.Context(), key, exchange, usedCancelExchange))
 	} else if exchange.wait != nil {
@@ -3123,7 +3146,9 @@ func (cc *Conn) handleUnmatchedResponse(w *responsewriter.ResponseWriter[*Conn],
 }
 
 func (cc *Conn) handle(w *responsewriter.ResponseWriter[*Conn], r *pool.Message) {
-	if codes.IsResponseClassCode(r.Code()) && answersNoRequestInFlight(r.Context()) {
+	markUnprotectedError(r)
+	if codes.IsResponseClassCode(r.Code()) &&
+		(answersNoRequestInFlight(r.Context()) || r.ResponseProtection().Plaintext()) {
 		// A response that answers no request in flight goes to the handler
 		// of the connection before block-wise transfer pairs it with the
 		// request of a later Do that reuses the token (see

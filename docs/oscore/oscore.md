@@ -269,33 +269,54 @@ defer cc.Close()
 ```
 
 OSCORE is opt-in. Endpoints that do not configure it retain their existing
-behavior. `ProcessorConfig.PlaintextPolicy` controls incoming requests only:
-its zero value, `PlaintextDisabled`, rejects plaintext requests with
+behavior. `ProcessorConfig.PlaintextPolicy` controls incoming requests only: its
+zero value, `PlaintextDisabled`, rejects plaintext requests with
 `oscore.ErrPlaintextDisabled`; `PlaintextAllowed` accepts both plaintext and
 OSCORE-protected requests; and `PlaintextOnly` accepts only plaintext requests,
-rejecting protected requests with `oscore.ErrOSCOREDisabled`. Every message
-with a request code (0.01-0.31) is a request for this policy, including the
-codes no method is assigned to; over TCP, so is a message of the reserved
-classes 1.xx and 6.xx or with a 7.xx code that is not a signal. When the
-policy lets such a message through, it is handled and answered as any request,
-including with 4.02 Bad Option for an unrecognized critical option. Over UDP and
-DTLS a message of a reserved class is a message format error: a Confirmable one
-is answered with a Reset and a Non-confirmable one is ignored. Over TCP an
-Empty message (0.00) is ignored, and with `PlaintextDisabled` a plaintext
-response that answers no request of the endpoint is rejected rather than given
-to the handler. OSCORE protects only GET to iPATCH, so a request with another
-code is rejected when it arrives protected, and an endpoint with OSCORE does
-not send one, nor a message of a reserved class: `WriteMessage` fails. Incoming
-responses are handled according to their originating exchange, not this
-policy; for example, a plaintext response to an outgoing request that requires
-OSCORE is rejected with `oscore.ErrOSCORERequired`. This is an endpoint-wide
-request policy. The UDP and TCP transport handlers receive the decrypted
-request without its outer OSCORE option, so handlers cannot use that option to
-identify protected requests. To enforce a per-resource policy on a mixed-mode
-endpoint, call `Processor.ProcessIncomingRequest` directly and check the
-returned context before dispatching: it is non-nil for a successfully
-authenticated OSCORE request and nil for a plaintext request. Otherwise, use
-separate endpoints when some resources must not accept plaintext.
+rejecting protected requests with `oscore.ErrOSCOREDisabled`. Every message with
+a request code (0.01-0.31) is a request for this policy, including the codes no
+method is assigned to; over TCP, so is a message of the reserved classes 1.xx
+and 6.xx or with a 7.xx code that is not a signal. When the policy lets such a
+message through, it is handled and answered as any request, including with 4.02
+Bad Option for an unrecognized critical option. Over UDP and DTLS a message of a
+reserved class is a message format error: a Confirmable one is answered with a
+Reset and a Non-confirmable one is ignored. Over TCP an Empty message (0.00) is
+ignored. OSCORE protects only GET to iPATCH, so a request with another code is
+rejected when it arrives protected, and an endpoint with OSCORE does not send
+one, nor a message of a reserved class: `WriteMessage` fails. Incoming responses
+are handled according to their originating exchange, not this policy; for
+example, a plaintext response to an outgoing request that requires OSCORE is
+rejected with `oscore.ErrOSCORERequired`. A connection with OSCORE protects
+every request it sends, so a plaintext response never answers one, also between
+the blocks of a block-wise transfer and with
+`options.WithOSCOREOuterBlockwise()`, except for the unprotected error responses
+that `oscore.IsUnprotectedError` reports. With `PlaintextDisabled`, a plaintext
+response that answers no request is rejected with `oscore.ErrOSCORERequired`
+too; with another policy, it goes only to the handler of the connection over
+TCP, and to the `UnmatchedResponseHandler` of the connection over UDP and DTLS.
+A refused Confirmable response gets a Reset over UDP and DTLS, which ends an
+observation the peer still notifies in plaintext, unless its token is in use by
+the connection or its Message ID is that of a message the connection still
+remembers; with `options.WithOSCOREOuterBlockwise()`, a refused Confirmable
+response with a Block1 or Block2 option always gets a Reset, unless it is a 2.31
+with the token of a protected request that waits for a response, which is only
+acknowledged. The discovery of a UDP server is sent without protection, so its
+plaintext responses are accepted, unless a protected request of the connection
+waits for a response with the same token: the server tells its connections their
+tokens with `AwaitsPlaintextResponse` of the UDP client configuration. A
+Confirmable one that is repeated after the discovery ended, as its Empty ACK was
+lost, gets that ACK again; it may be reported only if a protected request uses
+its token by then. Such a response must fit in one message: a server with OSCORE
+cannot ask for the rest of one sent in several blocks, so it refuses each block
+with `oscore.ErrOSCORERequired`.
+`PlaintextPolicy` is an endpoint-wide request policy. The UDP and TCP transport
+handlers receive the decrypted request without its outer OSCORE option, so
+handlers cannot use that option to identify protected requests. To enforce a
+per-resource policy on a mixed-mode endpoint, call
+`Processor.ProcessIncomingRequest` directly and check the returned context
+before dispatching: it is non-nil for a successfully authenticated OSCORE
+request and nil for a plaintext request. Otherwise, use separate endpoints when
+some resources must not accept plaintext.
 
 A response that the application writes with `WriteMessage` outside the
 handler, such as a separate response (RFC 7252 section 5.2.2) or an Observe
@@ -879,6 +900,9 @@ timeouts, and response-size limits.
   protocol (RFC 9177); TCP/TLS use reliable-transport Blockwise instead.
   UDP integration tests cover protected Q-Block2 Observe fragment loss,
   recovery, reordering, and duplication.
+  A Q-Block transfer does not reassemble responses that a proxy splits in
+  Outer Blockwise blocks: a block of one cannot be verified alone and is
+  dropped, so the request ends with its context.
 - Pre-established unicast contexts only. Group OSCORE, automatic context
   establishment (including EDHOC), and multicast OSCORE are unsupported. The
   `net/oscore/proxy` package provides only the minimal forwarding scope above;

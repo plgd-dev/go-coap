@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 
+	"github.com/plgd-dev/go-coap/v3/internal/responseprotection"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/net"
@@ -52,6 +53,7 @@ type Message struct {
 	body               io.ReadSeeker
 	sequence           uint64
 	matchedByMessageID bool
+	responseProtection responseprotection.State
 
 	// local vars
 	bufferUnmarshal []byte
@@ -153,7 +155,9 @@ func (r *Message) SetContext(ctx context.Context) {
 // option value is capped at its length, so appending to it allocates.
 // The sequence number the transport gave the message on receipt is kept, so
 // a message that is replaced in place, such as an OSCORE request or response
-// replaced by its plaintext, keeps its place in the order of receipt.
+// replaced by its plaintext, keeps its place in the order of receipt. So is its
+// ResponseProtection: what replaces a plaintext response is not protected
+// either.
 func (r *Message) SetMessage(msg message.Message) {
 	// copy options to avoid sharing the same underlying array
 	msg.Options = append([]message.Option(nil), msg.Options...)
@@ -162,9 +166,9 @@ func (r *Message) SetMessage(msg message.Message) {
 	for i, opt := range msg.Options {
 		msg.Options[i].Value = opt.Value[:len(opt.Value):len(opt.Value)]
 	}
-	sequence := r.sequence
+	sequence, protection := r.sequence, r.responseProtection
 	r.Reset()
-	r.sequence = sequence
+	r.sequence, r.responseProtection = sequence, protection
 	r.msg = msg
 	if len(msg.Payload) > 0 {
 		r.body = bytes.NewReader(msg.Payload)
@@ -250,6 +254,7 @@ func (r *Message) Reset() {
 	r.isModified = false
 	r.controlMessage = nil
 	r.matchedByMessageID = false
+	r.responseProtection = responseprotection.Undecided
 	r.sequence = 0
 	if cap(r.bufferMarshal) > 1024 {
 		r.bufferMarshal = nil
@@ -668,6 +673,20 @@ func (r *Message) MatchedByMessageID() bool {
 	return r.matchedByMessageID
 }
 
+// SetResponseProtection stores how a connection with OSCORE accepted the
+// message, a received response.
+func (r *Message) SetResponseProtection(state responseprotection.State) {
+	r.responseProtection = state
+}
+
+// ResponseProtection returns how a connection with OSCORE accepted the message,
+// if it is a received response. Unlike a value of the context, it does not
+// change when a processor of received messages replaces the context. Clone
+// copies it, SetMessage keeps it and Reset clears it.
+func (r *Message) ResponseProtection() responseprotection.State {
+	return r.responseProtection
+}
+
 // Hijack takes ownership of a received message from the transport, which then
 // does not release it through ReleaseMessageIfNotHijacked; the new owner may
 // release it with ReleaseMessage when done. A handler must call it before it
@@ -896,6 +915,7 @@ func (r *Message) Clone(msg *Message) error {
 	msg.SetMessageID(r.MessageID())
 	msg.SetControlMessage(r.ControlMessage())
 	msg.SetSequence(r.Sequence())
+	msg.SetResponseProtection(r.ResponseProtection())
 
 	if r.Body() == nil {
 		return nil

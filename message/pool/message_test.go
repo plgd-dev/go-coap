@@ -10,6 +10,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/plgd-dev/go-coap/v3/internal/responseprotection"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
@@ -526,9 +527,11 @@ func TestPoolAcquireClearsTransientState(t *testing.T) {
 		require.False(t, msg.IsHijacked(), "a recycled message must not retain its previous owner's hijack")
 		require.False(t, msg.MatchedByMessageID(), "a recycled message must not retain its previous MID match")
 		require.Zero(t, msg.Sequence(), "a recycled message must not retain its previous sequence")
+		require.Zero(t, msg.ResponseProtection(), "a recycled message must not retain how OSCORE accepted it")
 		msg.Hijack()
 		msg.SetMatchedByMessageID(true)
 		msg.SetSequence(uint64(i + 1))
+		msg.SetResponseProtection(responseprotection.Verified)
 		p.ReleaseMessage(msg)
 	}
 }
