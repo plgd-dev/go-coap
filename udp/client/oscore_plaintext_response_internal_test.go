@@ -187,10 +187,10 @@ func TestAcceptedPlaintextResponseIsGivenToNoObservation(t *testing.T) {
 func TestAcceptedUnprotectedErrorStaysAccepted(t *testing.T) {
 	cc, _, _ := newPlaintextResponseConn(t, oscore.PlaintextDisabled, true, nil)
 	resp := newPlaintextResponse(cc, codes.Unauthorized, message.Token{1}, message.Block2)
-	require.True(t, cc.refusesUnprotectedOSCOREResponse(resp))
+	require.Error(t, cc.refuseUnprotectedOSCOREResponse(resp))
 	require.False(t, cc.unprotectIncomingOSCOREResponse(resp))
 	resp.SetContext(oscore.ContextWithUnprotectedProcessingError(resp.Context()))
-	require.False(t, cc.refusesUnprotectedOSCOREResponse(resp))
+	require.NoError(t, cc.refuseUnprotectedOSCOREResponse(resp))
 	require.True(t, cc.unprotectIncomingOSCOREResponse(resp))
 	require.True(t, cc.awaitsOSCOREVerification(resp), "it is not verified")
 }
@@ -626,31 +626,43 @@ func TestExpectedPlaintextBlockIsRefused(t *testing.T) {
 // A refused Confirmable block is reset, so that the peer does not repeat it.
 func TestRefusedConfirmablePlaintextBlockIsReset(t *testing.T) {
 	token := message.Token{1, 2, 3}
-	for _, outer := range []bool{false, true} {
-		t.Run(fmt.Sprintf("outer %v", outer), func(t *testing.T) {
-			cc, unmatched, refused := newPlaintextResponseConn(t, oscore.PlaintextAllowed, outer, token)
-			session, ok := cc.session.(*recordingSession)
-			require.True(t, ok)
-			before := session.writtenCount()
-			resp := newPlaintextResponse(cc, codes.Content, token)
-			resp.SetType(message.Confirmable)
-			resp.SetOptionBytes(message.Block2, []byte{0x0a})
-			messageID := resp.MessageID()
-			released := cc.processIncomingOSCOREMessage(resp, nil)
-			require.Equal(t, !outer, released)
-			if !released {
-				cc.ProcessReceivedMessageWithHandler(resp, cc.handleReq)
+	for _, test := range []struct {
+		policy   oscore.PlaintextPolicy
+		expected message.Token
+		option   message.OptionID
+	}{
+		{oscore.PlaintextAllowed, token, message.Block2},
+		{oscore.PlaintextDisabled, token, message.Block2},
+		{oscore.PlaintextDisabled, nil, message.Block2},
+		{oscore.PlaintextDisabled, nil, message.Block1},
+	} {
+		for _, outer := range []bool{false, true} {
+			// Block-wise drops a 2.31 that continues no upload.
+			for _, code := range []codes.Code{codes.Content, codes.Continue} {
+				t.Run(fmt.Sprintf("policy %v, expected %v, %v, outer %v, %v", test.policy, test.expected, test.option, outer, code), func(t *testing.T) {
+					cc, unmatched, refused := newPlaintextResponseConn(t, test.policy, outer, test.expected)
+					session, ok := cc.session.(*recordingSession)
+					require.True(t, ok)
+					before := session.writtenCount()
+					resp := newPlaintextResponse(cc, code, token)
+					resp.SetType(message.Confirmable)
+					resp.SetOptionBytes(test.option, []byte{0x0a})
+					messageID := resp.MessageID()
+					released := cc.processIncomingOSCOREMessage(resp, nil)
+					require.Equal(t, !outer, released)
+					if !released {
+						cc.ProcessReceivedMessageWithHandler(resp, cc.handleReq)
+					}
+					require.Zero(t, unmatched.Load())
+					require.Equal(t, int32(1), refused.Load())
+					require.Equal(t, before+1, session.writtenCount())
+					reply := session.lastWritten()
+					require.Equal(t, message.Reset, reply.Type())
+					require.Equal(t, codes.Empty, reply.Code())
+					require.Equal(t, messageID, reply.MessageID())
+				})
 			}
-			require.Zero(t, unmatched.Load())
-			require.Equal(t, int32(1), refused.Load())
-			require.Equal(t, before+1, session.writtenCount())
-			session.mu.Lock()
-			defer session.mu.Unlock()
-			reply := session.written[before]
-			require.Equal(t, message.Reset, reply.Type())
-			require.Equal(t, codes.Empty, reply.Code())
-			require.Equal(t, messageID, reply.MessageID())
-		})
+		}
 	}
 }
 

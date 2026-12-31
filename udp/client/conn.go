@@ -2112,13 +2112,20 @@ func (cc *Conn) handle(w *responsewriter.ResponseWriter[*Conn], m *pool.Message)
 		// msg was processed by token handler - just drop it.
 		return true
 	}
-	refused := cc.markUnverifiedOSCOREResponse(m)
+	refusal := cc.markUnverifiedOSCOREResponse(m)
+	if errors.Is(refusal, errPlaintextResponseInBlocks) || errors.Is(refusal, errUnexpectedPlaintextResponse) {
+		// It is no block of a transfer of the connection. Block-wise would drop
+		// one with code 2.31 without reporting it. One refused as its token
+		// requires a protected response may be of an upload in Outer Block-wise,
+		// which is answered without protection.
+		return cc.handleResponse(w, m)
+	}
 	if plaintextResponseOf(m).Plaintext() {
 		// Its token may be that of a protected request, whose block-wise
 		// transfer must not take it.
 		return cc.handlePlaintextResponse(w, m)
 	}
-	if !refused && (cc.routeQBlockResponse(m) || cc.startQBlockNotification(m)) {
+	if refusal == nil && (cc.routeQBlockResponse(m) || cc.startQBlockNotification(m)) {
 		return true
 	}
 	if probeSZX, ok := cc.qDiscoveryRequestSZX(m); ok && cc.qBlockAllowed() {
@@ -2331,33 +2338,34 @@ func (cc *Conn) awaitsOSCOREVerification(m *pool.Message) bool {
 		!isOSCOREResponseAlreadyProcessed(m) && !plaintextResponseOf(m).Plaintext()
 }
 
-// refusesUnprotectedOSCOREResponse reports whether m, a response that awaits
-// verification, is not protected and is not an error that may come so: then
-// unprotectIncomingOSCOREResponse refuses it.
-func (cc *Conn) refusesUnprotectedOSCOREResponse(m *pool.Message) bool {
+// refuseUnprotectedOSCOREResponse returns the error with which
+// unprotectIncomingOSCOREResponse refuses m, a response that awaits
+// verification, as it is not protected and is not an error that may come so.
+func (cc *Conn) refuseUnprotectedOSCOREResponse(m *pool.Message) error {
 	if m.HasOption(message.OSCORE) || oscore.IsUnprotectedError(m.Context()) {
-		return false
+		return nil
 	}
 	exchange, ok := cc.oscoreExchangeForResponse(oscore.ExchangeTrackerKey(m.Token()))
-	return cc.acceptUnprotectedResponse(m, exchange, ok) != nil
+	return cc.acceptUnprotectedResponse(m, exchange, ok)
 }
 
 // markUnverifiedOSCOREResponse marks m, if it is a response that awaits
 // verification, for block-wise transfer (see unverifiedresponse), unless it is
 // accepted without protection, which its context then tells (see
-// plaintextResponseOf). It reports whether OSCORE refuses m.
-func (cc *Conn) markUnverifiedOSCOREResponse(m *pool.Message) bool {
+// plaintextResponseOf). It returns the error with which OSCORE refuses m, if it
+// does.
+func (cc *Conn) markUnverifiedOSCOREResponse(m *pool.Message) error {
 	if !codes.IsResponseClassCode(m.Code()) || !cc.awaitsOSCOREVerification(m) {
-		return false
+		return nil
 	}
-	refused := cc.refusesUnprotectedOSCOREResponse(m)
+	refusal := cc.refuseUnprotectedOSCOREResponse(m)
 	switch {
-	case refused:
+	case refusal != nil:
 		m.SetContext(unverifiedresponse.WithRefused(m.Context()))
 	case !plaintextResponseOf(m).Plaintext():
 		m.SetContext(unverifiedresponse.With(m.Context()))
 	}
-	return refused
+	return refusal
 }
 
 func (cc *Conn) unprotectIncomingOSCOREResponse(rm *pool.Message) bool {
