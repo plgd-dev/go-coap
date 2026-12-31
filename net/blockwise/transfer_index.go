@@ -4,8 +4,14 @@ import (
 	"sync"
 	"time"
 
+	"github.com/plgd-dev/go-coap/v3/internal/shrink"
 	"github.com/plgd-dev/go-coap/v3/pkg/cache"
 )
+
+// maxVisitedTransfers is how many transfers of one position a lookup looks at.
+// The peer decides how many share a position, so one with more is ambiguous
+// instead of being walked to its end for each continuation.
+const maxVisitedTransfers = 64
 
 // transferIndex locates cached transfers by their continuation matching position.
 type transferIndex[P comparable, T comparable] struct {
@@ -13,6 +19,8 @@ type transferIndex[P comparable, T comparable] struct {
 	mutex     sync.Mutex
 	entries   map[blockwiseKey]transferIndexEntry[P, T]
 	positions map[P]map[blockwiseKey]struct{}
+	// unlinked counts the transfers removed from entries for shrink.Due.
+	unlinked int
 }
 
 type transferIndexEntry[P comparable, T comparable] struct {
@@ -33,6 +41,21 @@ func (i *transferIndex[P, T]) insert(exchangeKey blockwiseKey, transfer T, posit
 	defer i.mutex.Unlock()
 	if stored, _ := i.lookup(exchangeKey, transfer); !stored {
 		return
+	}
+	i.unlink(exchangeKey)
+	i.link(exchangeKey, transfer, position)
+}
+
+// replace is insert that also removes the other transfers at position from the
+// index, so that a lookup finds only transfer there. They stay in the cache.
+func (i *transferIndex[P, T]) replace(exchangeKey blockwiseKey, transfer T, position P) {
+	i.mutex.Lock()
+	defer i.mutex.Unlock()
+	if stored, _ := i.lookup(exchangeKey, transfer); !stored {
+		return
+	}
+	for key := range i.positions[position] {
+		i.unlink(key)
 	}
 	i.unlink(exchangeKey)
 	i.link(exchangeKey, transfer, position)
@@ -103,11 +126,17 @@ func (i *transferIndex[P, T]) findWithCurrentPosition(position P, currentPositio
 }
 
 // findLocked is find for one position, counting only the transfers that
-// accept, if not nil, reports true for. The caller must hold i.mutex.
+// accept, if not nil, reports true for. It looks at no more than
+// maxVisitedTransfers and reports two matches when there are more, as those may
+// match too. The caller must hold i.mutex.
 func (i *transferIndex[P, T]) findLocked(position P, currentPosition func(T) P, accept func(T) bool) (blockwiseKey, int) {
 	var foundKey blockwiseKey
-	matches := 0
+	matches, visited := 0, 0
 	for exchangeKey := range i.positions[position] {
+		visited++
+		if visited > maxVisitedTransfers {
+			return foundKey, 2
+		}
 		if !i.refreshIndexed(exchangeKey, position, currentPosition) {
 			continue
 		}
@@ -194,5 +223,19 @@ func (i *transferIndex[P, T]) unlink(exchangeKey blockwiseKey) {
 	delete(keys, exchangeKey)
 	if len(keys) == 0 {
 		delete(i.positions, entry.position)
+	}
+	if shrink.Due(&i.unlinked, len(i.entries)) {
+		i.shrink()
+	}
+}
+
+// shrink moves the transfers into new maps. A range over the keys of a position
+// goes on over the old ones. The caller must hold i.mutex.
+func (i *transferIndex[P, T]) shrink() {
+	entries := i.entries
+	i.entries = make(map[blockwiseKey]transferIndexEntry[P, T], len(entries))
+	i.positions = make(map[P]map[blockwiseKey]struct{})
+	for exchangeKey, entry := range entries {
+		i.link(exchangeKey, entry.transfer, entry.position)
 	}
 }

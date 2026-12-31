@@ -2267,15 +2267,41 @@ func TestBlockWiseReceiveGetBlock2ChangingToken(t *testing.T) {
 		require.Equal(t, 2, s.calls)
 	})
 
-	t.Run("ambiguous continuation regenerates", func(t *testing.T) {
+	t.Run("continuation resumes the newest transfer", func(t *testing.T) {
 		s := newServer(t)
 		s.r.get(message.Token{0x01}, nil, s.h)
 		s.version = 2
 		s.r.get(message.Token{0x02}, nil, s.h)
+		s.version = 3
 		resp := s.r.get(message.Token{0x03}, encode(1), s.h)
 		require.Equal(t, codes.Content, resp.code)
 		require.Equal(t, newRepresentation(2)[testBlock1Size:2*testBlock1Size], resp.payload)
+		// the older transfer is still read with the token that started it
+		resp = s.r.get(message.Token{0x01}, encode(1), s.h)
+		require.Equal(t, newRepresentation(1)[testBlock1Size:2*testBlock1Size], resp.payload)
+		require.Equal(t, 2, s.calls)
+	})
+
+	t.Run("restart after a regenerated block completes", func(t *testing.T) {
+		s := newServer(t)
+		s.r.get(message.Token{0x01}, nil, s.h)
+		s.r.notify(message.Token{0x10}, []byte("another resource"))
+		// The notification unindexed the transfer, so this block is generated
+		// again and has another ETag. A client such as libcoap then starts
+		// the download again from block 0, with a new token for each request.
+		s.version = 2
+		s.r.get(message.Token{0x02}, encode(1), s.h)
+		s.version = 3
+		got := s.r.get(message.Token{0x03}, encode(0), s.h).payload
+		s.version = 4
+		got = append(got, s.r.get(message.Token{0x04}, encode(1), s.h).payload...)
+		got = append(got, s.r.get(message.Token{0x05}, encode(2), s.h).payload...)
+		require.True(t, bytes.Equal(newRepresentation(3), got), "the restarted download mixes representations")
 		require.Equal(t, 3, s.calls)
+		// Once the restart completed, neither it nor the transfer the client
+		// gave up is resumed.
+		resp := s.r.get(message.Token{0x06}, encode(1), s.h)
+		require.Equal(t, newRepresentation(4)[testBlock1Size:2*testBlock1Size], resp.payload)
 	})
 
 	t.Run("notification invalidates continuation", func(t *testing.T) {

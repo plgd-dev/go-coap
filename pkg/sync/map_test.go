@@ -1,9 +1,11 @@
 package sync
 
 import (
+	"math"
 	"sync"
 	"testing"
 
+	"github.com/plgd-dev/go-coap/v3/internal/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -276,4 +278,62 @@ func TestLoadAndDelete(t *testing.T) {
 	data := m.LoadAndDeleteAll()
 	require.Equal(t, 0, m.Length())
 	require.Equal(t, src, data)
+}
+
+func TestDeleteGivesBackMemory(t *testing.T) {
+	const entries = 1 << 14
+	type testMap = Map[int, [64]byte]
+	for name, del := range map[string]func(m *testMap, key int){
+		"Delete":         (*testMap).Delete,
+		"LoadAndDelete":  func(m *testMap, key int) { m.LoadAndDelete(key) },
+		"DeleteWithFunc": func(m *testMap, key int) { m.DeleteWithFunc(key, func([64]byte) {}) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			before := testutil.LiveHeap()
+			m := NewMap[int, [64]byte]()
+			for key := range entries {
+				m.Store(key, [64]byte{})
+			}
+			// One entry stays.
+			for key := 1; key < entries; key++ {
+				del(m, key)
+			}
+			require.Less(t, testutil.LiveHeap()-before, int64(256<<10))
+			require.Equal(t, 1, m.Length())
+			_, ok := m.Load(0)
+			require.True(t, ok)
+		})
+	}
+}
+
+// Range does not pass on an entry that its callback has deleted, also when the
+// deletions have moved the entries into a new map.
+func TestRangeSkipsDeletedEntries(t *testing.T) {
+	const entries = 100
+	m := NewMap[int, int]()
+	for key := range entries {
+		m.Store(key, key)
+	}
+	seen := 0
+	m.Range(func(int, int) bool {
+		seen++
+		for key := range entries {
+			m.Delete(key)
+		}
+		return true
+	})
+	require.Equal(t, 1, seen)
+}
+
+// A lookup never finds a key with NaN, but Range visits its entry.
+func TestRangeVisitsNaNKey(t *testing.T) {
+	m := NewMap[float64, int]()
+	m.Store(math.NaN(), 7)
+	m.Store(1, 8)
+	values := make(map[int]int)
+	m.Range(func(_ float64, value int) bool {
+		values[value]++
+		return true
+	})
+	require.Equal(t, map[int]int{7: 1, 8: 1}, values)
 }

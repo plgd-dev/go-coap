@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/plgd-dev/go-coap/v3/internal/testutil"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
@@ -416,6 +417,7 @@ func TestStoreFetchNotificationKeepsBlock2IndexesConsistent(t *testing.T) {
 	require.Same(t, second, found)
 	require.Equal(t, 1, bw.block2Transfers.length())
 	require.Equal(t, 1, bw.block2PayloadTransfers.length())
+	require.Equal(t, 1, bw.block2SelectorTransfers.length())
 
 	// The notification goes under its second key while its own one holds a
 	// request with the same token.
@@ -437,4 +439,244 @@ func TestStoreFetchNotificationKeepsBlock2IndexesConsistent(t *testing.T) {
 	bw.CheckExpirations(time.Now().Add(2 * time.Minute))
 	require.Zero(t, bw.block2Transfers.length())
 	require.Zero(t, bw.block2PayloadTransfers.length())
+	require.Zero(t, bw.block2SelectorTransfers.length())
+	require.Zero(t, bw.block2PayloadSelectorTransfers.length())
+}
+
+// replace leaves only its transfer at the position and does nothing for a
+// transfer that is not stored.
+func TestTransferIndexReplaceKeepsOneTransferAtPosition(t *testing.T) {
+	c := cache.NewCache[blockwiseKey, *int]()
+	index := newTransferIndex[int](c)
+	store := func(n uint64) *int {
+		transfer := new(int)
+		_, loaded := c.LoadOrStore(testKey(n), cache.NewElement(transfer, time.Now().Add(time.Minute), nil))
+		require.False(t, loaded)
+		return transfer
+	}
+	for n, position := range map[uint64]int{1: 7, 2: 7, 3: 8} {
+		index.insert(testKey(n), store(n), position)
+	}
+	index.replace(testKey(4), new(int), 7)
+	require.Equal(t, 3, index.length())
+
+	index.replace(testKey(4), store(4), 7)
+	key, matches := index.find(7)
+	require.Equal(t, 1, matches)
+	require.Equal(t, testKey(4), key)
+	key, matches = index.find(8)
+	require.Equal(t, 1, matches)
+	require.Equal(t, testKey(3), key)
+	require.Equal(t, 2, index.length())
+	require.Equal(t, 4, c.Length(), "a replaced transfer stays stored")
+}
+
+// A lookup looks at a bounded number of transfers, rejected and expired ones
+// included, and takes a position with more of them as ambiguous.
+func TestTransferIndexLookupIsBounded(t *testing.T) {
+	fill := func(transfers int, validUntil time.Time) *transferIndex[int, *int] {
+		c := cache.NewCache[blockwiseKey, *int]()
+		index := newTransferIndex[int](c)
+		for n := range transfers {
+			key, transfer := testKey(uint64(n+1)), new(int)
+			c.Store(key, cache.NewElement(transfer, validUntil, nil))
+			index.insert(key, transfer, 7)
+		}
+		return index
+	}
+	visited := 0
+	reject := func(*int) bool {
+		visited++
+		return false
+	}
+	valid, expired := time.Now().Add(time.Minute), time.Now().Add(-time.Second)
+
+	_, _, matches := fill(DefaultSendingMessagesCacheMaxEntries, valid).findAccepted(reject, 7)
+	require.Equal(t, 2, matches)
+	require.LessOrEqual(t, visited, maxVisitedTransfers)
+
+	visited = 0
+	_, matches = fill(DefaultReceivingMessagesCacheMaxEntries, valid).findWithCurrentPosition(7, func(*int) int {
+		visited++
+		return 8
+	})
+	require.Equal(t, 2, matches)
+	require.LessOrEqual(t, visited, maxVisitedTransfers)
+
+	_, matches = fill(DefaultSendingMessagesCacheMaxEntries, expired).find(7)
+	require.Equal(t, 2, matches)
+
+	// A position that holds no more than the bound is still counted exactly.
+	_, _, matches = fill(maxVisitedTransfers, valid).findAccepted(reject, 7)
+	require.Zero(t, matches)
+	_, matches = fill(maxVisitedTransfers, expired).find(7)
+	require.Zero(t, matches)
+}
+
+// With more transfers stored than a lookup looks at, a continuation that
+// leaves out the options describing the payload is still served from the
+// transfer stored with its token.
+func TestBlock2SelectorIndexSelectsTheTransferOfTheToken(t *testing.T) {
+	const transfers = 2 * maxVisitedTransfers
+	p := newPayloadOptionsReceiver(t, codes.POST)
+	for i := range transfers {
+		p.body = bytes.Repeat([]byte{byte(i)}, 2*testBlock1Size)
+		code, _ := p.send(payloadOptionsRequest{token: message.Token{1, byte(i)}})
+		require.Equal(t, codes.Content, code)
+	}
+
+	code, _ := p.send(payloadOptionsRequest{token: message.Token{2}, continuation: true})
+	require.Equal(t, codes.RequestEntityIncomplete, code)
+	for i := range transfers {
+		code, payload := p.send(payloadOptionsRequest{token: message.Token{1, byte(i)}, continuation: true})
+		require.Equal(t, codes.Content, code)
+		require.Equal(t, bytes.Repeat([]byte{byte(i)}, testBlock1Size), payload)
+	}
+	require.Equal(t, transfers, p.calls)
+	require.Zero(t, p.r.bw.block2SelectorTransfers.length())
+}
+
+// With more observations registered than a lookup looks at, a FETCH
+// continuation that has a new token is still served from the response of the
+// observation that it tells by its Request-Tag, its payload, or both.
+func TestBlock2SelectorIndexSelectsTheObservationOfTheRequestTag(t *testing.T) {
+	const all = 2 * maxVisitedTransfers
+	own := func(i int) int { return i }
+	same := func(int) int { return all }
+	for _, tt := range []struct {
+		name string
+		// tag and query give the Request-Tag, if not 0, and the payload of
+		// an observation.
+		tag, query  func(i int) int
+		withPayload bool
+	}{
+		{name: "tags", tag: own, query: own},
+		{name: "tags, one payload", tag: own, query: same, withPayload: true},
+		{name: "payloads, no tag", tag: func(int) int { return 0 }, query: own, withPayload: true},
+		{name: "payloads, one tag", tag: same, query: own, withPayload: true},
+		{
+			// Half of them have the payload of observation 0, half its tag.
+			name: "one payload or one tag", withPayload: true,
+			tag:   func(i int) int { return 1 + i*(i%2) },
+			query: func(i int) int { return i * ((i + 1) % 2) },
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			testBlock2SelectorIndexSelectsTheObservation(t, tt.tag, tt.query, tt.withPayload)
+		})
+	}
+}
+
+func testBlock2SelectorIndexSelectsTheObservation(t *testing.T, tag, query func(i int) int, withPayload bool) {
+	const observations = 2 * maxVisitedTransfers
+	cc := newTestClient()
+	bw := New(cc, time.Minute, func(error) {}, nil)
+	remote := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5683}
+	block2, err := EncodeBlockOption(SZX16, 1, false)
+	require.NoError(t, err)
+	fetch := func(i int, continuation bool) (codes.Code, []byte) {
+		r := cc.AcquireMessage(t.Context())
+		defer cc.ReleaseMessage(r)
+		r.SetCode(codes.FETCH)
+		require.NoError(t, r.SetPath("/records"))
+		if tag(i) != 0 {
+			require.NoError(t, r.SetRequestTag([]byte{byte(tag(i))}))
+		}
+		if continuation {
+			r.SetToken(message.Token{2, byte(i)})
+			r.SetOptionUint32(message.Block2, block2)
+		} else {
+			r.SetToken(message.Token{1, byte(i)})
+			r.SetObserve(0)
+		}
+		if !continuation || withPayload {
+			r.SetBody(bytes.NewReader([]byte{byte(query(i))}))
+		}
+		w := responsewriter.New(cc.AcquireMessage(t.Context()), cc)
+		defer func() { cc.ReleaseMessage(w.Message()) }()
+		w.Message().SetToken(r.Token())
+		bw.Handle(w, r, SZX16, 1024, remote, func(w *responsewriter.ResponseWriter[*testClient], _ *pool.Message) {
+			require.NoError(t, w.SetResponse(codes.Content, message.AppOctets, bytes.NewReader(bytes.Repeat([]byte{byte(i)}, 32))))
+			w.Message().SetObserve(2)
+		})
+		payload, err := w.Message().ReadBody()
+		require.NoError(t, err)
+		return w.Message().Code(), payload
+	}
+	for i := range observations {
+		code, _ := fetch(i, false)
+		require.Equal(t, codes.Content, code)
+	}
+
+	code, _ := fetch(observations, true)
+	require.Equal(t, codes.RequestEntityIncomplete, code)
+	for i := range observations {
+		code, payload := fetch(i, true)
+		require.Equal(t, codes.Content, code)
+		require.Equal(t, bytes.Repeat([]byte{byte(i)}, 16), payload)
+	}
+	bw.CheckExpirations(time.Now().Add(2 * time.Minute))
+	require.Zero(t, bw.block2SelectorTransfers.length())
+	require.Zero(t, bw.block2PayloadSelectorTransfers.length())
+}
+
+// The cache and the index give back the memory of expired transfers while other
+// transfers are still stored and found.
+func TestTransferIndexGivesBackMemoryOfExpiredTransfers(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		rounds   uint64
+		position func(round, n uint64) int64
+	}{
+		{"one position per transfer", 1, func(_, n uint64) int64 { return int64(n) }},
+		{"one position per round", 128, func(round, _ uint64) int64 { return int64(round) }},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			c := cache.NewCache[blockwiseKey, *int]()
+			index := newTransferIndex[block1Position](c)
+			now := time.Now()
+			store := func(key blockwiseKey, received int64, expire time.Time) {
+				transfer := new(int)
+				_, loaded := c.LoadOrStore(key, cache.NewElement(transfer, expire, func(d *int) { index.remove(key, d) }))
+				require.False(t, loaded)
+				index.insert(key, transfer, block1Position{received: received})
+			}
+			// With many rounds a transfer of each one stays, which keeps the
+			// index near the size it had at its peak.
+			burst := 4096 / min(test.rounds, 16)
+			before := testutil.LiveHeap()
+			for round := range test.rounds {
+				store(testKey(1+round), test.position(round, 0), now.Add(time.Hour))
+				for n := uint64(1); n < burst; n++ {
+					store(testKey(1<<32+n), test.position(round, n), now.Add(time.Minute))
+				}
+				c.CheckExpirations(now.Add(2 * time.Minute))
+			}
+			require.Less(t, testutil.LiveHeap()-before, int64(256<<10))
+			require.Equal(t, int(test.rounds), index.length())
+			for round := range test.rounds {
+				key, matches := index.find(block1Position{received: test.position(round, 0)})
+				require.Equal(t, 1, matches)
+				require.Equal(t, testKey(1+round), key)
+			}
+		})
+	}
+}
+
+// A lookup at a position where it has to unlink most of the transfers still
+// finds the one that is left, although the index moves to new maps under it.
+func TestTransferIndexShrinksDuringLookup(t *testing.T) {
+	c := cache.NewCache[blockwiseKey, *int]()
+	index := newTransferIndex[int](c)
+	for n := uint64(1); n <= 64; n++ {
+		element, _ := c.LoadOrStore(testKey(n), cache.NewElement(new(int), time.Now().Add(time.Minute), nil))
+		index.insert(testKey(n), element.Data(), 7)
+	}
+	for n := uint64(2); n <= 64; n++ {
+		c.Delete(testKey(n))
+	}
+	key, matches := index.find(7)
+	require.Equal(t, 1, matches)
+	require.Equal(t, testKey(1), key)
+	require.Equal(t, 1, index.length())
 }

@@ -3,6 +3,7 @@ package client
 import (
 	"time"
 
+	"github.com/plgd-dev/go-coap/v3/internal/shrink"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
@@ -74,6 +75,8 @@ type qNotificationRecords struct {
 	// update it, so it may be earlier than needed, which at worst costs a
 	// forced sweep that finds nothing; the sweep then recomputes it.
 	earliest time.Time
+	// byMIDDeleted and byTokenDeleted count the deletions for shrink.Delete.
+	byMIDDeleted, byTokenDeleted int
 }
 
 func (r *qNotificationRecords) len() int {
@@ -85,7 +88,7 @@ func (r *qNotificationRecords) remove(mid int32) (qNotificationRecord, bool) {
 	if !ok {
 		return record, false
 	}
-	delete(r.byMID, mid)
+	shrink.Delete(&r.byMID, mid, &r.byMIDDeleted)
 	if record.confirmable {
 		r.conCount--
 	} else {
@@ -96,7 +99,7 @@ func (r *qNotificationRecords) remove(mid int32) (qNotificationRecord, bool) {
 	state := r.byToken[key]
 	state.count--
 	if state.count <= 0 {
-		delete(r.byToken, key)
+		shrink.Delete(&r.byToken, key, &r.byTokenDeleted)
 	} else {
 		r.byToken[key] = state
 	}
