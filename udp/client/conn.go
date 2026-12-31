@@ -2151,8 +2151,12 @@ func (cc *Conn) handlePlaintextResponse(w *responsewriter.ResponseWriter[*Conn],
 }
 
 // isPartOfResponse reports whether m is one block of several of a response, or
-// has a block option that is invalid or repeated.
+// has a block option that is invalid or repeated, or both of them, which RFC
+// 9177 does not allow in one message.
 func isPartOfResponse(m *pool.Message) bool {
+	if m.HasOption(message.Block2) && m.HasOption(message.QBlock2) {
+		return true
+	}
 	for id, decode := range map[message.OptionID]func(uint32) (blockwise.SZX, int64, bool, error){
 		message.Block2:  blockwise.DecodeBlockOption,
 		message.QBlock2: blockwise.DecodeQBlockOption,

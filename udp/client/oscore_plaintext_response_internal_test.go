@@ -116,7 +116,10 @@ func TestAcceptedPlaintextResponseIsGivenToNoRequest(t *testing.T) {
 				if !released {
 					cc.ProcessReceivedMessageWithHandler(resp, cc.handleReq)
 				}
-				if !test.accepted {
+				// A response that is expected must fit in one message, which one
+				// with both block options does not tell.
+				invalid := len(test.expected) > 0 && block2 && qBlock2
+				if !test.accepted || invalid {
 					require.Zero(t, unmatched.Load())
 					require.Equal(t, int32(1), refused.Load())
 					return
@@ -551,6 +554,8 @@ func TestExpectedPlaintextBlockIsRefused(t *testing.T) {
 		option   message.OptionID
 		value    []byte
 		repeated []byte
+		// other is a second block option with the same value.
+		other    message.OptionID
 		expected message.Token
 		accepted bool
 	}{
@@ -564,6 +569,7 @@ func TestExpectedPlaintextBlockIsRefused(t *testing.T) {
 		{name: "whole with Q-Block2", option: message.QBlock2, value: []byte{0x02}, accepted: true},
 		{name: "first Q-Block2 block", option: message.QBlock2, value: []byte{0x0a}},
 		{name: "last Q-Block2 block", option: message.QBlock2, value: []byte{0x12}},
+		{name: "both block options", option: message.Block2, value: []byte{0x02}, other: message.QBlock2},
 		{name: "Q-Block option too long", option: message.QBlock2, value: []byte{0, 0, 0, 0}},
 		{name: "repeated Q-Block option", option: message.QBlock2, value: []byte{0x02}, repeated: []byte{0x0a}},
 	} {
@@ -580,6 +586,9 @@ func TestExpectedPlaintextBlockIsRefused(t *testing.T) {
 				before := session.writtenCount()
 				resp := newPlaintextResponse(cc, codes.Content, token)
 				resp.SetOptionBytes(test.option, test.value)
+				if test.other != 0 {
+					resp.SetOptionBytes(test.other, test.value)
+				}
 				if test.repeated != nil {
 					resp.AddOptionBytes(test.option, test.repeated)
 				}
