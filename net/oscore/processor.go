@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 
 	"github.com/plgd-dev/go-coap/v3/internal/connctx"
@@ -224,8 +225,65 @@ type Processor struct {
 	// senderContexts preserves nonce-space ownership without retaining removed keys.
 	senderContexts   map[[32]byte]*senderSequenceState
 	outgoingContexts []*Context
+	// outgoing is derived from outgoingContexts, or nil after they changed.
+	outgoing         *outgoingSnapshot
 	outgoingSelector OutgoingContextSelector
 	plaintextPolicy  PlaintextPolicy
+}
+
+// outgoingSnapshot is what the processor needs to know of its contexts for each
+// message, so that a message does not walk all of them. It does not change.
+type outgoingSnapshot struct {
+	contexts []*Context
+	// maxFixedOverhead is the largest request overhead that does not depend on
+	// the options of the request.
+	maxFixedOverhead int
+	// minObserveWindow is the context with the smallest Q-Block2 Observe
+	// window, or nil without contexts.
+	minObserveWindow *Context
+}
+
+func newOutgoingSnapshot(contexts []*Context) *outgoingSnapshot {
+	s := &outgoingSnapshot{contexts: slices.Clone(contexts)}
+	for _, context := range contexts {
+		optionValueSize := 1 + 5 + len(context.senderID)
+		if context.idContextSet {
+			optionValueSize += 1 + len(context.idContext)
+		}
+		s.maxFixedOverhead = max(s.maxFixedOverhead, 3+optionValueSize+1+algorithmParameters(context.algorithm).tagSize)
+		if s.minObserveWindow == nil || context.qBlock2ObserveWindowSize < s.minObserveWindow.qBlock2ObserveWindowSize {
+			s.minObserveWindow = context
+		}
+	}
+	return s
+}
+
+func (p *Processor) outgoingSnapshot() *outgoingSnapshot {
+	p.mu.RLock()
+	snapshot := p.outgoing
+	p.mu.RUnlock()
+	if snapshot != nil {
+		return snapshot
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.outgoing == nil {
+		p.outgoing = newOutgoingSnapshot(p.outgoingContexts)
+	}
+	return p.outgoing
+}
+
+// hasContext reports whether context is one of snapshot.
+func (p *Processor) hasContext(snapshot *outgoingSnapshot, context *Context) bool {
+	key := keyForContext(context)
+	p.mu.RLock()
+	current, configured := p.outgoing, p.contexts[key]
+	p.mu.RUnlock()
+	if current == snapshot {
+		return configured == context
+	}
+	// The contexts changed since the snapshot was taken.
+	return slices.Contains(snapshot.contexts, context)
 }
 
 // PlaintextPolicy returns the plaintext policy of the processor.
@@ -307,6 +365,7 @@ func (p *Processor) AddContext(context *Context) error {
 	p.contextsByRecipient[key.recipientID] = append(p.contextsByRecipient[key.recipientID], context)
 	p.senderContexts[context.senderContextFingerprint] = context.senderSequence
 	p.outgoingContexts = append(p.outgoingContexts, context)
+	p.outgoing = nil
 	return nil
 }
 
@@ -319,12 +378,8 @@ func (p *Processor) AddContext(context *Context) error {
 // ValidateQBlock2ObserveWindow rejects a processor whose outgoing contexts
 // cannot retain the requested number of authenticated Q-Block2 fragment IDs.
 func (p *Processor) ValidateQBlock2ObserveWindow(required uint64) error {
-	p.mu.RLock()
-	defer p.mu.RUnlock()
-	for _, context := range p.outgoingContexts {
-		if err := context.ValidateQBlock2ObserveWindow(required); err != nil {
-			return err
-		}
+	if context := p.outgoingSnapshot().minObserveWindow; context != nil {
+		return context.ValidateQBlock2ObserveWindow(required)
 	}
 	return nil
 }
@@ -365,6 +420,7 @@ func (p *Processor) RemoveContext(recipientID, idContext []byte) error {
 			break
 		}
 	}
+	p.outgoing = nil
 	return nil
 }
 
@@ -377,16 +433,15 @@ func (p *Processor) contextForRequest(options message.Options) (*Context, error)
 		return nil, fmt.Errorf("%w: request has no KID", ErrInvalidOSCOREMessage)
 	}
 	p.mu.RLock()
+	defer p.mu.RUnlock()
 	if option.IDContextSet {
 		context := p.contexts[keyForOption(option)]
-		p.mu.RUnlock()
 		if context == nil {
 			return nil, ErrNoSecurityContext
 		}
 		return context, nil
 	}
-	contexts := append([]*Context(nil), p.contextsByRecipient[string(option.SenderID)]...)
-	p.mu.RUnlock()
+	contexts := p.contextsByRecipient[string(option.SenderID)]
 	if len(contexts) == 0 {
 		return nil, ErrNoSecurityContext
 	}
@@ -408,11 +463,8 @@ func (p *Processor) ProtectRequest(request message.Message) (message.Message, Ex
 // context needed to open its response. Multiple configured contexts require
 // an OutgoingContextSelector.
 func (p *Processor) ProtectRequestWithContext(request message.Message) (message.Message, *Context, Exchange, error) {
-	p.mu.RLock()
-	// Keep a stable selection snapshot after releasing the lock.
-	contexts := append([]*Context(nil), p.outgoingContexts...)
-	selector := p.outgoingSelector
-	p.mu.RUnlock()
+	snapshot := p.outgoingSnapshot()
+	contexts := snapshot.contexts
 	if len(contexts) == 0 {
 		return message.Message{}, nil, Exchange{}, ErrNoSecurityContext
 	}
@@ -420,18 +472,19 @@ func (p *Processor) ProtectRequestWithContext(request message.Message) (message.
 	switch {
 	case len(contexts) == 1:
 		context = contexts[0]
-	case selector == nil:
+	case p.outgoingSelector == nil:
 		return message.Message{}, nil, Exchange{}, ErrAmbiguousContext
 	default:
 		selectorRequest := request
 		selectorRequest.Token = append(message.Token(nil), request.Token...)
 		selectorRequest.Options = CloneOptions(request.Options)
 		selectorRequest.Payload = append([]byte(nil), request.Payload...)
-		selected, err := selector(selectorRequest, append([]*Context(nil), contexts...))
+		// The selector may modify or keep the slice.
+		selected, err := p.outgoingSelector(selectorRequest, slices.Clone(contexts))
 		if err != nil {
 			return message.Message{}, nil, Exchange{}, fmt.Errorf("select outgoing OSCORE context: %w", err)
 		}
-		if selected == nil || !containsContext(contexts, selected) {
+		if selected == nil || !p.hasContext(snapshot, selected) {
 			return message.Message{}, nil, Exchange{}, ErrNoSecurityContext
 		}
 		context = selected
@@ -448,10 +501,10 @@ func (p *Processor) ProtectRequestWithContext(request message.Message) (message.
 // the largest configured request option (including ID Context and KID), the
 // inner code, AEAD tag, and option delta growth after class splitting.
 func (p *Processor) MaxRequestOverhead(optionCount int, observes bool) uint32 {
-	p.mu.RLock()
-	contexts := append([]*Context(nil), p.outgoingContexts...)
-	p.mu.RUnlock()
-
+	snapshot := p.outgoingSnapshot()
+	if len(snapshot.contexts) == 0 {
+		return 0
+	}
 	if optionCount < 0 {
 		optionCount = 0
 	}
@@ -460,40 +513,21 @@ func (p *Processor) MaxRequestOverhead(optionCount int, observes bool) uint32 {
 	if err != nil {
 		return ^uint32(0)
 	}
-	var maxOverhead uint32
-	for _, context := range contexts {
-		idContext, idContextSet := context.IDContext()
-		optionValueSize := 1 + 5 + len(context.SenderID())
-		if idContextSet {
-			optionValueSize += 1 + len(idContext)
-		}
-		fixedOverhead, err := pkgMath.SafeCastTo[uint64](3 + optionValueSize + 1 + algorithmParameters(context.algorithm).tagSize)
-		if err != nil {
-			return ^uint32(0)
-		}
-		if observes {
-			fixedOverhead += 5
-		}
-		if optionCount64 > (maxUint32-fixedOverhead)/2 {
-			return ^uint32(0)
-		}
-		overhead := fixedOverhead + 2*optionCount64
-		safeOverhead, err := pkgMath.SafeCastTo[uint32](overhead)
-		if err != nil {
-			return ^uint32(0)
-		}
-		maxOverhead = max(maxOverhead, safeOverhead)
+	fixedOverhead, err := pkgMath.SafeCastTo[uint64](snapshot.maxFixedOverhead)
+	if err != nil {
+		return ^uint32(0)
 	}
-	return maxOverhead
-}
-
-func containsContext(contexts []*Context, selected *Context) bool {
-	for _, context := range contexts {
-		if context == selected {
-			return true
-		}
+	if observes {
+		fixedOverhead += 5
 	}
-	return false
+	if optionCount64 > (maxUint32-fixedOverhead)/2 {
+		return ^uint32(0)
+	}
+	overhead, err := pkgMath.SafeCastTo[uint32](fixedOverhead + 2*optionCount64)
+	if err != nil {
+		return ^uint32(0)
+	}
+	return overhead
 }
 
 // ProcessIncomingRequest returns plaintext requests unchanged only when the
