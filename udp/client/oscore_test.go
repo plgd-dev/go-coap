@@ -4158,3 +4158,101 @@ func TestOSCOREObservationWithUnassignedSuccessCodeIsProtected(t *testing.T) {
 	require.NoError(t, err)
 	require.NotContains(t, string(body), "representation")
 }
+
+// OSCORE does not protect the outer code, so an ACK with a protected request is
+// ignored whatever that code is, also when it matches a pending Block2 block. The
+// request is not unprotected: it is still accepted in a valid message.
+func TestOSCORERequestInAcknowledgementIsIgnored(t *testing.T) {
+	const mid = 0x4c01
+	token := message.Token{0x4c}
+	for _, outerCode := range []codes.Code{codes.POST, codes.ResponseClassMin, codes.Content, codes.BadRequest} {
+		for _, legacy := range []bool{false, true} {
+			for _, outerBlockwise := range []bool{false, true} {
+				t.Run(fmt.Sprintf("code=%v/legacy=%t/outerBlockwise=%t", outerCode, legacy, outerBlockwise), func(t *testing.T) {
+					var monitored atomic.Int32
+					tc := newBadOptionTestConn(t, oscore.PlaintextAllowed, WithRequestMonitor(func(*Conn, *pool.Message) (bool, error) {
+						monitored.Add(1)
+						return false, nil
+					}))
+					tc.cc.legacyACKBlock2Continuation = legacy
+					tc.cc.oscoreOuterBlockwise = outerBlockwise
+					acknowledged := legacyACKPendingBlock2(t, tc.cc, mid, legacyACKSentBlock2(tc.cc, token, 0x0e))
+
+					protected, _, err := tc.client.ProtectRequest(message.Message{Code: codes.GET, Token: token})
+					require.NoError(t, err)
+					request := pool.NewMessage(context.Background())
+					request.SetMessage(protected)
+					request.SetType(message.Acknowledgement)
+					request.SetMessageID(mid)
+					request.SetCode(outerCode)
+					if outerBlockwise {
+						request.SetOptionUint32(message.Block1, 0x06)
+					}
+					datagram, err := request.MarshalWithEncoder(coder.DefaultCoder)
+					require.NoError(t, err)
+					require.NoError(t, tc.cc.Process(nil, datagram))
+					require.Zero(t, monitored.Load(), "the request in the ACK was passed on")
+					require.False(t, acknowledged(), "the ACK confirmed the pending block")
+
+					request.SetType(message.NonConfirmable)
+					request.Remove(message.Block1)
+					datagram, err = request.MarshalWithEncoder(coder.DefaultCoder)
+					require.NoError(t, err)
+					require.NoError(t, tc.cc.Process(nil, datagram))
+					require.Eventually(t, func() bool { return tc.handlerCalls.Load() == 1 }, 5*time.Second, time.Millisecond)
+				})
+			}
+		}
+	}
+}
+
+// The Q-Block2 option of a protected request is known only once it is
+// unprotected. A request with it that was sent to a group is still ignored.
+func TestOSCOREQBlockMulticastRequestIsIgnored(t *testing.T) {
+	var monitored atomic.Int32
+	tc := newBadOptionTestConn(t, oscore.PlaintextDisabled, WithRequestMonitor(func(*Conn, *pool.Message) (bool, error) {
+		monitored.Add(1)
+		return true, nil
+	}))
+	process := func(mid int32, dst net.IP) {
+		datagram, _ := tc.protectedDatagram(t, message.Message{
+			Code: codes.GET, Token: message.Token{0x4d}, Type: message.NonConfirmable, MessageID: mid,
+			Options: message.Options{{ID: message.QBlock2, Value: []byte{0x0e}}},
+		})
+		require.NoError(t, tc.cc.Process(&coapNet.ControlMessage{Dst: dst}, datagram))
+	}
+	process(1, net.IPv4(224, 0, 1, 187))
+	require.Zero(t, monitored.Load(), "the group request was passed on")
+	process(2, net.IPv4(192, 0, 2, 1))
+	require.Equal(t, int32(1), monitored.Load(), "the unicast request was not passed on")
+}
+
+// With Outer Block-wise, a protected request with an outer Block option is
+// unprotected only after the monitor ran. One with Q-Block2 that was sent to a
+// group does not reach the handler either.
+func TestOSCOREQBlockMulticastRequestWithOuterBlockIsIgnored(t *testing.T) {
+	tc := newBadOptionTestConn(t, oscore.PlaintextDisabled)
+	tc.cc.oscoreOuterBlockwise = true
+	tc.cc.oscoreOuterBlockwiseMaxReassembledPayloadSize = oscore.MaxUnfragmentedSize
+	tc.cc.blockWise = blockwise.New(tc.cc, time.Minute, func(err error) { t.Error(err) }, nil)
+	process := func(mid int32, dst net.IP) {
+		protected, _, err := tc.client.ProtectRequest(message.Message{
+			Code: codes.GET, Token: message.Token{0x4e, byte(mid)},
+			Options: message.Options{{ID: message.QBlock2, Value: []byte{0x0e}}},
+		})
+		require.NoError(t, err)
+		request := pool.NewMessage(context.Background())
+		request.SetMessage(protected)
+		request.SetType(message.NonConfirmable)
+		request.SetMessageID(mid)
+		request.SetOptionUint32(message.Block2, 0x06)
+		datagram, err := request.MarshalWithEncoder(coder.DefaultCoder)
+		require.NoError(t, err)
+		require.NoError(t, tc.cc.Process(&coapNet.ControlMessage{Dst: dst}, datagram))
+	}
+	process(1, net.IPv4(224, 0, 1, 187))
+	// The unicast request is handled after the group request.
+	process(2, net.IPv4(192, 0, 2, 1))
+	require.Eventually(t, func() bool { return tc.handlerCalls.Load() > 0 }, 5*time.Second, time.Millisecond)
+	require.Never(t, func() bool { return tc.handlerCalls.Load() != 1 }, 200*time.Millisecond, 10*time.Millisecond)
+}
