@@ -97,7 +97,14 @@ func validProxyHost(authority, host string) bool {
 }
 
 func parseProxyPath(uri *url.URL) ([]string, []string, error) {
-	escapedPath := uri.EscapedPath()
+	// The received path is split before its segments are decoded (RFC 7252,
+	// Section 6.4). EscapedPath encodes the decoded path again when the path
+	// has a character that a URI does not allow, and a %2F is then a separator.
+	// RawPath is empty when EscapedPath returns the path as received.
+	escapedPath := uri.RawPath
+	if escapedPath == "" {
+		escapedPath = uri.EscapedPath()
+	}
 	if escapedPath != "" && escapedPath != "/" {
 		segments := strings.Split(strings.TrimPrefix(escapedPath, "/"), "/")
 		path := make([]string, 0, len(segments))

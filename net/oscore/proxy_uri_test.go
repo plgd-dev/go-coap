@@ -55,6 +55,27 @@ func TestParseProxyURIResolvesDotSegments(t *testing.T) {
 	}
 }
 
+func TestParseProxyURIKeepsEncodedSlashInSegment(t *testing.T) {
+	for value, want := range map[string][]string{
+		"coap://host/public/x%2F..%2F..%2Fadmin":     {"public", "x/../../admin"},
+		"coap://host/public/{%2F..%2F..%2Fadmin":     {"public", "{/../../admin"},
+		"coap://host/k\u00fcche/x%2f..%2f..%2fadmin": {"k\u00fcche", "x/../../admin"},
+		"coap://host/a b%2Fc":                        {"a b/c"},
+		"coap://host/{/a%252Fb/%2E%2E/c":             {"{", "c"},
+		"coap://host/{/a%252Fb":                      {"{", "a%2Fb"},
+	} {
+		t.Run(value, func(t *testing.T) {
+			target, err := ParseProxyURI(value)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(target.Path, want) {
+				t.Fatalf("target path = %#v, want %#v", target.Path, want)
+			}
+		})
+	}
+}
+
 func TestProtectRequestDecomposesProxyURI(t *testing.T) {
 	ctx, err := NewContext(ContextConfig{
 		UnsafeVolatileSenderSequence: true,

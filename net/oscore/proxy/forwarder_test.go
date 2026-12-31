@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -309,6 +310,8 @@ func TestAllowPublicIPLiteralTarget(t *testing.T) {
 		{host: testPublicIPv4, port: "5683", want: true},
 		{host: testPublicIPv4, port: "5684", want: true},
 		{host: "2001:4860:4860::8888", port: "5683", want: true},
+		{host: "2001:200::1", want: true},
+		{host: "2a00:1450::1", want: true},
 		{host: "::ffff:" + testPublicIPv4, port: "5683", want: true},
 		{host: testPublicIPv4, port: "8080"},
 		{host: "127.0.0.1"},
@@ -320,6 +323,13 @@ func TestAllowPublicIPLiteralTarget(t *testing.T) {
 		{host: "64:ff9b::a00:1%eth0"},
 		{host: "fec0::1"},
 		{host: "100::1"},
+		{host: "100:0:0:1::1"},
+		{host: "200::1"},
+		{host: "400::1"},
+		{host: "1fff:ffff::1"},
+		{host: "4000::1"},
+		{host: "fe00::1"},
+		{host: "::ffff:0:10.0.0.1"},
 		{host: "5f00::1"},
 		{host: "5f00:1234::1"},
 		{host: "::1.2.3.4"},
@@ -336,8 +346,11 @@ func TestAllowPublicIPLiteralTarget(t *testing.T) {
 		{host: "64:ff9b:1::a00:1"},
 		{host: "2001::1"},
 		{host: "2001:2::1"},
+		{host: "2001:10::1"},
+		{host: "2001:1ff::1"},
 		{host: "2001:db8::1"},
 		{host: "2002::1"},
+		{host: "3ffe::1"},
 		{host: "3fff::1"},
 		{host: "::ffff:192.0.2.1"},
 		{host: "::ffff:100.64.0.1"},
@@ -766,6 +779,34 @@ func TestForwarderDoesNotForwardHopLimitResponseContainingOwnID(t *testing.T) {
 	}
 }
 
+func TestForwarderLoopCheckOfLargePayload(t *testing.T) {
+	separators := strings.Repeat(" ", 1<<20)
+	for _, test := range []struct {
+		name    string
+		payload string
+		want    error
+	}{
+		{name: "separators only", payload: separators},
+		{name: "own ID first", payload: testProxyID + separators, want: ErrHopLimitLoop},
+		{name: "own ID last", payload: separators + testProxyID, want: ErrHopLimitLoop},
+		{name: "own ID within another ID", payload: separators + "x" + testProxyID + " " + testProxyID + "x"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			response := message.Message{Code: codes.HopLimitReached, Payload: []byte(test.payload)}
+			var before, after runtime.MemStats
+			runtime.ReadMemStats(&before)
+			_, err := (&Forwarder{}).prepareHopLimitResponse(response, testProxyID)
+			runtime.ReadMemStats(&after)
+			if !errors.Is(err, test.want) {
+				t.Fatalf("prepareHopLimitResponse error = %v, want %v", err, test.want)
+			}
+			if allocated := after.TotalAlloc - before.TotalAlloc; allocated >= uint64(len(separators)) {
+				t.Fatalf("allocated %d bytes for a %d-byte payload", allocated, len(test.payload))
+			}
+		})
+	}
+}
+
 func TestForwarderRespectsHopLimitDiagnosticPayloadSize(t *testing.T) {
 	for _, test := range []struct {
 		name string
@@ -903,6 +944,45 @@ func TestServeCOAPReportsExhaustedHopLimit(t *testing.T) {
 	}
 	if got, want := string(payload), testProxyID; got != want {
 		t.Fatalf("diagnostic payload = %q, want %q", got, want)
+	}
+}
+
+func TestServeCOAPErrorsHaveNoPayload(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		proxyID string
+		code    codes.Code
+		want    codes.Code
+	}{
+		{name: "unsupported method", proxyID: testProxyID, code: codes.GET, want: codes.ProxyingNotSupported},
+		{name: "invalid request", proxyID: testProxyID, code: codes.POST, want: codes.BadRequest},
+		{name: "invalid configuration", proxyID: "a b", code: codes.POST, want: codes.BadGateway},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			request := pool.NewMessage(context.Background())
+			request.SetCode(test.code)
+			response := pool.NewMessage(context.Background())
+			forwarder := Forwarder{
+				ProxyID:     test.proxyID,
+				AllowTarget: func(context.Context, oscore.ProxyTarget) bool { return true },
+				RoundTripper: RoundTripperFunc(func(
+					context.Context, oscore.ProxyTarget, message.Message,
+				) (message.Message, error) {
+					t.Fatal("round trip called for a refused request")
+					return message.Message{}, nil
+				}),
+			}
+			forwarder.ServeCOAP(
+				&forwarderTestResponseWriter{message: response, conn: forwarderTestConn{}},
+				&mux.Message{Message: request},
+			)
+			if response.Code() != test.want {
+				t.Fatalf("response code = %v, want %v", response.Code(), test.want)
+			}
+			if response.Body() != nil || len(response.Options()) != 0 {
+				t.Fatalf("error response has a payload or options: %v", response)
+			}
+		})
 	}
 }
 
