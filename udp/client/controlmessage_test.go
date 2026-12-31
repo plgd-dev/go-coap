@@ -272,7 +272,7 @@ func TestWriteEmptyAcknowledgementRepliesThroughRequestInterface(t *testing.T) {
 	linkLocal := net.IPv4(169, 254, 1, 1).To4()
 
 	// A routable peer: the ACK leaves the link of a request sent to a link-local address.
-	require.NoError(t, cc.writeEmptyAcknowledgement(41, false, &coapNet.ControlMessage{Dst: linkLocal, IfIndex: 3}))
+	require.NoError(t, cc.writeEmptyAcknowledgement(responseContext{reqMessageID: 41, reqControlMessage: &coapNet.ControlMessage{Dst: linkLocal, IfIndex: 3}}))
 	ack := session.lastWritten().ControlMessage()
 	require.NotNil(t, ack)
 	require.Equal(t, 3, ack.IfIndex)
@@ -282,7 +282,7 @@ func TestWriteEmptyAcknowledgementRepliesThroughRequestInterface(t *testing.T) {
 	// A pinned link-local peer: the ACK to a datagram from another interface leaves through the pin.
 	session.raddr = &net.UDPAddr{IP: net.IPv4(169, 254, 10, 20).To4(), Port: 5683}
 	cc.setControlInformation(&coapNet.ControlMessage{Dst: linkLocal, IfIndex: 2})
-	require.NoError(t, cc.writeEmptyAcknowledgement(42, false, &coapNet.ControlMessage{Dst: linkLocal, IfIndex: 3}))
+	require.NoError(t, cc.writeEmptyAcknowledgement(responseContext{reqMessageID: 42, reqControlMessage: &coapNet.ControlMessage{Dst: linkLocal, IfIndex: 3}}))
 	require.Equal(t, 2, session.lastWritten().ControlMessage().GetIfIndex())
 }
 

@@ -496,6 +496,9 @@ func (o ProcessReceivedMessageOpt[C]) UDPClientApply(cfg *udpClient.Config) {
 // this function yet when processing stops are released without calling it.
 // Shutdown does not wait for other work that the function starts.
 //
+// The handler passed to the function is valid only for the message passed with
+// it: do not keep it for another message.
+//
 // UDP, DTLS, TCP and TLS connections all apply the function to the messages of
 // the application: requests, responses, Observe notifications and block-wise
 // transfers, after OSCORE has unprotected them. Transport messages bypass it:

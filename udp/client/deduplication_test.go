@@ -40,7 +40,7 @@ func TestResponseCacheOnlyLooksUpPeerInitiatedMessages(t *testing.T) {
 			req.SetType(typ)
 			req.SetMessageID(42)
 			req.SetCode(codes.GET)
-			hit, err := cc.checkResponseCache(req, w)
+			hit, err := cc.checkResponseCache(cc.receivedMessageID(req), req, w)
 			require.False(t, hit)
 			if typ == message.Confirmable || typ == message.NonConfirmable {
 				require.ErrorIs(t, err, cacheErr)
@@ -1054,7 +1054,7 @@ func TestResponseCacheNonRequestLookupErrorIsMiss(t *testing.T) {
 			req.SetType(message.NonConfirmable)
 			req.SetMessageID(42)
 			req.SetCode(code)
-			hit, err := cc.checkResponseCache(req, w)
+			hit, err := cc.checkResponseCache(cc.receivedMessageID(req), req, w)
 			require.False(t, hit)
 			if codes.IsRequestClassCode(code) {
 				require.ErrorIs(t, err, cacheErr)

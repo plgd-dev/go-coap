@@ -337,10 +337,19 @@ server := udp.NewServer(options.WithResponseMessageCacheMaxEntries(4096))
 **A value of zero selects the default limit of 1024; it neither disables the
 cache nor removes the limit.** This differs from `WithMaxPendingMessages`,
 where zero disables in-flight tracking, and from `WithMaxConnections`, where
-zero means no limit. The cache is keyed by the peer's 16-bit message ID, so a
-connection never holds more than 65536 responses: a limit of 65536 or more
-never evicts a response and keeps every response for the whole exchange
-lifetime.
+zero means no limit. The cache is keyed by the peer's 16-bit message ID, so
+without OSCORE a connection never holds more than 65536 responses: a limit of
+65536 or more never evicts a response and keeps every response for the whole
+exchange lifetime.
+
+OSCORE does not protect the message ID. A request that OSCORE verified, a
+response that it verified and any other message are therefore different
+messages, never duplicates of each other, when they have the same message ID.
+What each of them was answered with is cached separately, all within the one
+limit. With OSCORE a connection can thus hold up to 196608 responses, and only
+a limit of 196608 or more never evicts. A block of an Outer Block-wise transfer
+is verified only as part of the whole message, so it counts as any other
+message: it is a duplicate of a plaintext message with its message ID.
 
 When the cache is full, it evicts the oldest response, the one that expires
 first; expired responses are always removed before a live one is evicted. An
@@ -385,12 +394,16 @@ response holds at most one block, about 1 KiB plus options, so the default limit
 about 1 MiB. This per-connection limit does not impose a process-wide memory
 budget: multiply it by the connection limit.
 
-A custom cache supplied through the lower-level `client.WithResponseMessageCache`
-replaces the default cache. It must bound its own memory, and a duplicate whose
-response it no longer holds is processed again as a new message. To recognise
-a non-confirmable message that is not a request but reuses the Message ID of a
-request, the connection looks up such a custom cache for every one of them,
-such as every non-confirmable notification and Q-Block2 block.
+A custom cache supplied through the lower-level
+`client.WithResponseMessageCache` replaces the default cache. It must bound its
+own memory, and a duplicate whose response it no longer holds is processed
+again as a new message. Its key is the message ID of the answered message in
+decimal, plus 65536 for a request and plus 131072 for a response that OSCORE
+verified. A response stored under a key that is in use is to take the place of
+the earlier one. To recognise a non-confirmable message that is not a request
+but reuses the Message ID of a request, the connection looks up such a custom
+cache for every one of them, such as every non-confirmable notification and
+Q-Block2 block.
 
 ## Interface selection
 

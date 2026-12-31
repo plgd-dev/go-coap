@@ -4,6 +4,7 @@ import (
 	"context"
 	"testing"
 
+	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
 	"github.com/plgd-dev/go-coap/v3/net/observation"
 	"github.com/plgd-dev/go-coap/v3/net/oscore"
@@ -19,8 +20,12 @@ func TestConnContextHidesMessageValuesOfSession(t *testing.T) {
 	ctx := oscore.ContextWithRequestInfo(other.Context(), oscore.RequestInfo{Protected: true})
 	ctx = oscore.ContextWithUnprotectedProcessingError(oscore.ContextWithUnprotectedProxyError(ctx))
 	ctx = context.WithValue(ctx, udpOSCORERequestContextKey{}, udpOSCORERequestContext{})
-	ctx = context.WithValue(ctx, oscoreResponseAlreadyProcessedContextKey{}, true)
+	ctx = context.WithValue(ctx, oscoreResponseAlreadyProcessedContextKey{}, &Conn{})
 	ctx = context.WithValue(ctx, oscoreOuterBlockwiseContextKey{}, true)
+	record := &repeatedReply{}
+	ctx = context.WithValue(ctx, repeatedReplyContextKey{}, record)
+	ctx = context.WithValue(ctx, receiptContextKey{}, &receipt{})
+	ctx = context.WithValue(ctx, udpOSCOREResponseArrivalContextKey{}, uint64(7))
 	session := newRecordingSession()
 	session.ctx = ctx
 	defer func() { require.NoError(t, session.Close()) }()
@@ -37,4 +42,10 @@ func TestConnContextHidesMessageValuesOfSession(t *testing.T) {
 	require.False(t, hasOSCORERequestContext(msg))
 	require.False(t, isOSCOREResponseAlreadyProcessed(msg))
 	require.False(t, cc.isOuterBlockwiseContinuation(msg))
+	msg.SetType(message.Confirmable)
+	msg.SetMessageID(1)
+	require.NoError(t, setRepeatedReply(msg.Context(), msg))
+	require.Nil(t, record.encoded, "the connection writes the record of another message")
+	require.Nil(t, msg.Context().Value(receiptContextKey{}))
+	require.Zero(t, cc.receiptOf(msg).arrival)
 }
