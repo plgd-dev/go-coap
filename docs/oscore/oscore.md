@@ -1001,7 +1001,9 @@ timeouts, and response-size limits.
   Block1 body-size limit remains independent, and the stricter cap applies to
   Block1 uploads. Protected client requests exceeding the cap are rejected
   locally, and UDP/DTLS endpoints replace oversized protected responses with
-  a protected 4.13 response. Proxies reject oversized protected responses
+  a protected 4.13 response, and responses that cannot be protected with a
+  protected 5.00 response, unless the No-Response option of the request
+  suppresses it. Proxies reject oversized protected responses
   locally because they cannot create a protected error response. The option
   does not automatically fall back to Inner Blockwise when an Outer
   reassembled payload would exceed the cap; this is a documented deviation

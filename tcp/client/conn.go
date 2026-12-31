@@ -2972,10 +2972,7 @@ func (cc *Conn) processReceivedMessageWithHandler(req *pool.Message, handler Han
 		return
 	}
 	if cc.oscoreProcessor != nil && hasRequestBinding {
-		if err := cc.protectTCPResponseWithFallback(
-			w.Message(), requestBinding, requestToken, requestObserve, requestObserveErr,
-		); err != nil {
-			cc.session.errors(err)
+		if !cc.protectTCPResponseWithFallback(w, requestBinding, requestToken, requestObserve, requestObserveErr) {
 			return
 		}
 	}
@@ -3170,33 +3167,38 @@ func isTCPSignalCode(code codes.Code) bool {
 	}
 }
 
+// protectTCPResponseWithFallback protects the response in w, or an error that
+// replaces it if it cannot be protected. It reports false if there is nothing to
+// send: the error cannot be protected either, or the No-Response option of the
+// request suppresses it, as SetResponse tells.
 func (cc *Conn) protectTCPResponseWithFallback(
-	response *pool.Message,
+	w *responsewriter.ResponseWriter[*Conn],
 	binding tcpOSCORERequestContext,
 	token string,
 	observeValue uint32,
 	observeErr error,
-) error {
-	err := cc.protectTCPResponseForRequest(response, binding, token, observeValue, observeErr)
+) bool {
+	err := cc.protectTCPResponseForRequest(w.Message(), binding, token, observeValue, observeErr)
 	if err == nil {
-		return nil
+		return true
 	}
 	cc.session.errors(err)
 	errorCode := codes.InternalServerError
 	if errors.Is(err, oscore.ErrPlaintextTooLarge) {
 		errorCode = codes.RequestEntityTooLarge
 	}
-	response.SetMessage(message.Message{
-		Code:  errorCode,
-		Token: message.Token(token),
-	})
-	if fallbackErr := cc.protectTCPResponseForRequest(
-		response, binding, token, observeValue, observeErr,
-	); fallbackErr != nil {
-		return fmt.Errorf("cannot protect OSCORE error response: %w (initial response protection failed: %w)",
-			fallbackErr, err)
+	if w.SetResponse(errorCode, message.TextPlain, nil) != nil {
+		return false
 	}
-	return nil
+	w.Message().SetToken(message.Token(token))
+	if fallbackErr := cc.protectTCPResponseForRequest(
+		w.Message(), binding, token, observeValue, observeErr,
+	); fallbackErr != nil {
+		cc.session.errors(fmt.Errorf("cannot protect OSCORE error response: %w (initial response protection failed: %w)",
+			fallbackErr, err))
+		return false
+	}
+	return true
 }
 
 // protectTCPResponse replaces response with its protected form for the

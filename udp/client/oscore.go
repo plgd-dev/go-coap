@@ -1707,11 +1707,12 @@ func (cc *Conn) oscoreResponseExceedsOuterBlockwiseLimit(reqContext context.Cont
 	if !ok {
 		return false, nil
 	}
-	response, err := udpPoolMessageToOSCOREMessage(resp)
+	// The body is not read, as one over the limit may be of any size.
+	size, err := resp.BodySize()
 	if err != nil {
-		return false, fmt.Errorf("read response: %w", err)
+		return false, fmt.Errorf("measure response body: %w", err)
 	}
-	split, err := oscore.SplitOptions(response.Options)
+	split, err := oscore.SplitOptions(resp.Options())
 	if err != nil {
 		return false, fmt.Errorf("split response options: %w", err)
 	}
@@ -1720,11 +1721,15 @@ func (cc *Conn) oscoreResponseExceedsOuterBlockwiseLimit(reqContext context.Cont
 			split.Inner[i].Value = nil
 		}
 	}
-	plaintext, err := oscore.EncodeInner(response.Code, split.Inner, response.Payload)
+	header, err := oscore.EncodeInner(resp.Code(), split.Inner, nil)
 	if err != nil {
 		return false, fmt.Errorf("encode response inner message: %w", err)
 	}
-	return int64(len(plaintext)+binding.context.TagSize()) > limit, nil
+	overhead := len(header) + binding.context.TagSize()
+	if size > 0 {
+		overhead++ // payload marker
+	}
+	return size > limit-int64(overhead), nil
 }
 
 func protectOSCOREResponse(binding udpOSCORERequestContext, response message.Message) (message.Message, error) {

@@ -1389,6 +1389,47 @@ func TestOSCOREOuterBlockwiseProxyRejectsOversizedResponse(t *testing.T) {
 	require.ErrorIs(t, reported, blockwise.ErrRequestEntityTooLarge)
 }
 
+// Nothing is sent in plaintext when the handler does not answer, or when the
+// error that replaces its response cannot be protected either.
+func TestOSCOREOuterBlockwiseResponseThatIsNotReplaced(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		handler func(*testing.T, *Conn, *responsewriter.ResponseWriter[*Conn], *pool.Message)
+		errors  int
+	}{
+		{name: "Empty", handler: func(t *testing.T, _ *Conn, w *responsewriter.ResponseWriter[*Conn], _ *pool.Message) {
+			require.NoError(t, w.SetResponse(codes.Empty, message.TextPlain, nil, message.Option{ID: message.HopLimit, Value: []byte{0}}))
+		}},
+		{name: "exchange answered before", errors: 2, handler: func(t *testing.T, cc *Conn, w *responsewriter.ResponseWriter[*Conn], r *pool.Message) {
+			answer := pool.NewMessage(context.Background())
+			answer.SetCode(codes.Content)
+			require.NoError(t, cc.protectResponseForRequest(r, answer))
+			require.NoError(t, w.SetResponse(codes.Content, message.TextPlain, bytes.NewReader([]byte("content"))))
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			tc := newBadOptionTestConn(t, oscore.PlaintextDisabled)
+			tc.cc.oscoreOuterBlockwise = true
+			tc.cc.oscoreOuterBlockwiseMaxReassembledPayloadSize = 4096
+			reported := 0
+			tc.cc.errors = func(error) { reported++ }
+			datagram, _ := tc.protectedDatagram(t, message.Message{
+				Code: codes.GET, Token: message.Token{0x4e}, Type: message.Confirmable, MessageID: 1,
+			})
+			request := pool.NewMessage(context.Background())
+			_, err := request.UnmarshalWithDecoder(coder.DefaultCoder, datagram)
+			require.NoError(t, err)
+			writer := responsewriter.New(pool.NewMessage(context.Background()), tc.cc)
+			tc.cc.outerBlockwiseRequestHandler(request, func(w *responsewriter.ResponseWriter[*Conn], r *pool.Message) {
+				test.handler(t, tc.cc, w, r)
+			})(writer, request)
+			require.Equal(t, codes.Empty, writer.Message().Code())
+			require.Nil(t, writer.Message().Body())
+			require.Equal(t, test.errors, reported)
+		})
+	}
+}
+
 func TestOSCOREOuterBlockwiseObserveResponseIsUnprotectedOnce(t *testing.T) {
 	const masterSecret = "outer blockwise observe response"
 	clientContext, err := oscore.NewContext(oscore.ContextConfig{
