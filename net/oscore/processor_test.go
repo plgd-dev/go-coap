@@ -228,6 +228,46 @@ func TestProcessorRequiresEchoRecoveryAfterVolatileReplayStateLoss(t *testing.T)
 	}
 }
 
+// Echo is elective and must not repeat: only its first occurrence counts.
+func TestUnprotectRequestIgnoresSupernumeraryEcho(t *testing.T) {
+	client := newEchoRecoveryContext(t, []byte("client"), []byte("server"), false)
+	process := func(server *Context, echos ...[]byte) error {
+		t.Helper()
+		options := make(message.Options, 0, len(echos))
+		for _, echo := range echos {
+			options = append(options, message.Option{ID: message.Echo, Value: echo})
+		}
+		request, _, err := client.ProtectRequest(message.Message{
+			Code: codes.POST, Token: message.Token{1}, Options: options,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _, err = server.UnprotectRequest(request)
+		return err
+	}
+
+	server := newEchoRecoveryContext(t, []byte("server"), []byte("client"), false)
+	if err := process(server, []byte("a"), []byte("b")); err != nil {
+		t.Fatalf("two Echo options, no recovery pending: %v", err)
+	}
+
+	server = newEchoRecoveryContext(t, []byte("server"), []byte("client"), true)
+	challenge, ok := ReplayRecoveryEcho(process(server, []byte("a"), []byte("b")))
+	if !ok {
+		t.Fatal("two Echo options while recovery is pending: no challenge returned")
+	}
+	if err := process(server, []byte("a"), challenge); !errors.Is(err, ErrReplayRecoveryRequired) {
+		t.Fatalf("challenge only in the second Echo: error = %v, want ErrReplayRecoveryRequired", err)
+	}
+	if err := process(server, challenge, []byte("b")); err != nil {
+		t.Fatalf("challenge in the first Echo, followed by another: %v", err)
+	}
+	if err := process(server, []byte("a"), []byte("b")); err != nil {
+		t.Fatalf("two Echo options after recovery: %v", err)
+	}
+}
+
 func TestProcessorLimitsReplayRecoveryChallengesPerContext(t *testing.T) {
 	client := newEchoRecoveryContext(t, []byte("client"), []byte("server"), false)
 	server := newEchoRecoveryContext(t, []byte("server"), []byte("client"), true)
