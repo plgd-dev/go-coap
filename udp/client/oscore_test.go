@@ -1560,6 +1560,136 @@ func TestOSCOREUnmatchedBlock2ResponseDoesNotUnprotectTwice(t *testing.T) {
 		"the unmatched-response handler should receive it without a second OSCORE unprotect")
 }
 
+// Block-wise saw only the outer options of a response in Outer Block-wise blocks,
+// so a block of an Inner transfer must not be taken for the whole response, and
+// its token still needs a protected one.
+func TestOSCOREOuterBlockwiseRefusesInnerBlockOfResponse(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		option    message.Option
+		delivered bool
+	}{
+		{name: "no block", option: message.Option{ID: message.MaxAge}, delivered: true},
+		{name: "only Block2", option: message.Option{ID: message.Block2}, delivered: true},
+		{name: "first Block2", option: message.Option{ID: message.Block2, Value: []byte{0x08}}},
+		{name: "last Block2", option: message.Option{ID: message.Block2, Value: []byte{0x10}}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			serverContext, cc, _ := newOSCOREControlMessageTestConn(t)
+			cc.blockWise = blockwise.New(cc, time.Minute, func(error) {}, nil)
+			cc.oscoreOuterBlockwise = true
+
+			request := cc.AcquireMessage(context.Background())
+			defer cc.ReleaseMessage(request)
+			request.SetCode(codes.GET)
+			request.SetToken(message.Token{0x48})
+			wireRequest, finish, err := cc.protectOutgoingRequest(request)
+			require.NoError(t, err)
+			outerRequest, err := udpPoolMessageToOSCOREMessage(wireRequest)
+			require.NoError(t, err)
+			finish(true)
+			_, exchange, err := serverContext.UnprotectRequest(outerRequest)
+			require.NoError(t, err)
+			protectedResponse, err := serverContext.ProtectResponse(message.Message{
+				Code:      codes.Content,
+				Type:      message.NonConfirmable,
+				MessageID: 0x4570,
+				Token:     request.Token(),
+				Options:   message.Options{test.option},
+				Payload:   make([]byte, 16),
+			}, exchange)
+			require.NoError(t, err)
+			response := cc.AcquireMessage(context.Background())
+			response.SetMessage(protectedResponse)
+			response.SetOptionUint32(message.Block1, 0)
+			datagram, err := response.MarshalWithEncoder(coder.DefaultCoder)
+			require.NoError(t, err)
+			require.False(t, cc.processIncomingOSCOREMessage(response, datagram))
+			require.False(t, isOSCOREResponseAlreadyProcessed(response))
+
+			delivered := false
+			cc.tokenHandlerContainer.Store(string(request.Token()), func(_ *responsewriter.ResponseWriter[*Conn], r *pool.Message) {
+				// A refused response only ends the wait for it.
+				delivered = responseRefusalOf(r) == nil
+			})
+			cc.ProcessReceivedMessageWithHandler(response, cc.handleReq)
+			require.Equal(t, test.delivered, delivered)
+			require.Equal(t, !test.delivered, cc.hasOSCOREExchange(request.Token()))
+		})
+	}
+}
+
+// protectedExchangeForTest sends no request, but returns the exchange that cc
+// keeps for one with token.
+func protectedExchangeForTest(t *testing.T, cc *Conn, token message.Token) udpOSCOREExchange {
+	t.Helper()
+	request := cc.AcquireMessage(t.Context())
+	defer cc.ReleaseMessage(request)
+	request.SetCode(codes.GET)
+	request.SetToken(token)
+	_, finish, err := cc.protectOutgoingRequest(request)
+	require.NoError(t, err)
+	finish(true)
+	exchange, ok := cc.oscoreExchangeForResponse(string(token))
+	require.True(t, ok)
+	return exchange
+}
+
+// A refused response ends the Q-Block transfer of the request that it answers, and
+// no other one with its token.
+func TestOSCORERefusedResponseEndsQBlockRequest(t *testing.T) {
+	errRefused := errors.New("refused")
+	token := message.Token{0x48}
+	_, other, _ := newOSCOREControlMessageTestConn(t)
+	otherExchange := protectedExchangeForTest(t, other, token)
+	for _, test := range []struct {
+		name    string
+		refused refusedResponseError
+		prepare func(*qBlockRoute)
+		ends    bool
+	}{
+		{name: "response to an earlier request with the token", refused: refusedResponseError{exchange: otherExchange}},
+		{name: "response to an earlier deregistration", refused: refusedResponseError{
+			exchange: udpOSCOREExchange{cancelExchange: otherExchange.exchange}, cancellation: true,
+		}},
+		{name: "response to a request", ends: true},
+		{name: "response to a registration", refused: refusedResponseError{registration: &udpOSCORERegistration{}}, ends: true},
+		{
+			name:    "late notification for a deregistration",
+			refused: refusedResponseError{observed: true, registration: &udpOSCORERegistration{}},
+			prepare: func(r *qBlockRoute) { r.deregisters = true },
+		},
+		{name: "response to a deregistration", prepare: func(r *qBlockRoute) { r.deregisters = true }, ends: true},
+		{name: "notifications", prepare: func(r *qBlockRoute) { r.observationToken = string(token) }},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			_, cc, _ := newOSCOREControlMessageTestConn(t)
+			route, err := cc.openQBlockExchange(t.Context(), token, nil, false)
+			require.NoError(t, err)
+			if test.prepare != nil {
+				test.prepare(route)
+			}
+			current := protectedExchangeForTest(t, cc, token)
+			if test.refused.exchange.exchange == (oscore.Exchange{}) {
+				test.refused.exchange.exchange = current.exchange
+			}
+			response := cc.AcquireMessage(t.Context())
+			defer cc.ReleaseMessage(response)
+			response.SetToken(token)
+			cc.endWaitForRefusedResponse(response, &test.refused, errRefused)
+			if test.ends {
+				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+				defer cancel()
+				_, err = route.Receive(ctx)
+				require.ErrorIs(t, err, errRefused)
+				return
+			}
+			require.False(t, route.closed)
+			route.closeWithError(nil)
+		})
+	}
+}
+
 func TestOSCOREOuterBlockwiseProxyWithoutProcessorDoesNotPanic(t *testing.T) {
 	for _, test := range []struct {
 		name string

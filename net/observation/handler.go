@@ -626,10 +626,13 @@ func (h *Handler[C]) GetObservationRequest(token message.Token) (*pool.Message, 
 	// fetches to this observation only, not to a later one that reuses the
 	// token.
 	ctx := observationinstance.With(h.cc.Context(), obs)
-	if obs.registrationState.Load() == registrationPending {
+	switch obs.registrationState.Load() {
+	case registrationPending:
 		// The block-wise layer that refuses the first response ends the
 		// wait of the registration for it, see failRegistration.
 		ctx = observationinstance.WithRegistration(ctx, registrationWait[C]{o: obs})
+	case registrationSucceeded:
+		ctx = observationinstance.WithRegistered(ctx)
 	}
 	msg := h.cc.AcquireMessage(ctx)
 	msg.ResetOptionsTo(req.Options)
@@ -1003,6 +1006,11 @@ func (r registrationWait[C]) EndFetch() {
 	if failed {
 		r.o.reportFailure(err)
 	}
+}
+
+// Failed reports whether the registration has failed.
+func (r registrationWait[C]) Failed() bool {
+	return r.o.registrationState.Load() == registrationFailed
 }
 
 // keptRefusal returns the refusal that Refuse was called with first, if any.

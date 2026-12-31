@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"sync"
 	"time"
@@ -1048,11 +1049,9 @@ func (cc *Conn) completeTCPOSCOREWrite(key string, exchange oscore.Exchange, exp
 	}
 	if awaited && !expires.IsZero() {
 		// The requirement of exchange lasts longer than theirs.
-		for earlier, earlierExpires := range requirements {
-			if !earlierExpires.IsZero() && !verifies(earlier) {
-				delete(requirements, earlier)
-			}
-		}
+		maps.DeleteFunc(requirements, func(earlier oscore.Exchange, earlierExpires time.Time) bool {
+			return !earlierExpires.IsZero() && !verifies(earlier)
+		})
 	}
 	if blocks != nil {
 		blocks.forget(key, func(earlier oscore.Exchange) bool {
