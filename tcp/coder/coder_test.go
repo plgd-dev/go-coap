@@ -463,3 +463,12 @@ func TestEncodeRejectsUnsortedOptions(t *testing.T) {
 	_, err = DefaultCoder.Encode(msg, nil)
 	require.ErrorIs(t, err, message.ErrOptionsNotSorted)
 }
+
+func TestEncodeRejectsCodeAboveOneByte(t *testing.T) {
+	for _, code := range []codes.Code{256, 256 + codes.GET, 10003} {
+		_, err := DefaultCoder.Encode(message.Message{Code: code}, make([]byte, 16))
+		require.Error(t, err)
+	}
+	_, err := DefaultCoder.Encode(message.Message{Code: 255}, make([]byte, 16))
+	require.NoError(t, err)
+}

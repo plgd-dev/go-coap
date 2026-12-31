@@ -2753,6 +2753,12 @@ func (cc *Conn) processReceivedMessageWithHandler(req *pool.Message, handler Han
 	// Also for a handler that is not that of the configuration, or that
 	// replaces its response.
 	cc.separatingOtherExchanges(handler)(w, req)
+	// A handler that a processor passes in place of the configured one is
+	// not wrapped by replacingReservedClassReplies, and its reply with a code
+	// of a reserved class would leave the request without a response.
+	if reqIsRequest {
+		replaceReservedClassReply(w, reqIsRequest, cc.RemoteAddr(), cc.session.errors)
+	}
 	defer cc.ReleaseMessage(w.Message())
 	cc.session.messagePool.ReleaseMessageIfNotHijacked(req, generation)
 	// A response with code Empty is no response: over TCP nothing is sent,
@@ -2825,9 +2831,10 @@ func isReservedCodeClass(code codes.Code) bool {
 // options or payload, as the handler had set it with SetResponse. It is
 // replaced before block-wise and OSCORE process the reply, so the peer gets an
 // answer, protected as any response to an OSCORE request, unless its
-// No-Response option suppresses 5.xx; the connection goes on. Only the
-// handler of the configuration is wrapped: a handler passed to
-// ProcessReceivedMessageWithHandler gets no replacement.
+// No-Response option suppresses 5.xx; the connection goes on. A handler
+// passed to ProcessReceivedMessageWithHandler in place of the configured one
+// gets the same replacement when it returns, see
+// processReceivedMessageWithHandler.
 func (cc *Conn) replacingReservedClassReplies(handler HandlerFunc) HandlerFunc {
 	if handler == nil {
 		return nil
