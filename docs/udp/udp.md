@@ -737,6 +737,23 @@ apart representations with the same body in different Content-Formats; an
 application that serves those, or that can identify a representation more
 cheaply, sets the ETag itself.
 
+With OSCORE, a response with any other code that is sent in more than one block
+gets an ETag in the same way. OSCORE protects each block, but not the token that
+ties a continuation to its response, so the ETag is what tells the client that a
+block belongs to another response (RFC 9175 §3.8). An application whose
+clients use the ETag of a 2.01 or 2.04 response in If-Match sets that ETag
+itself, as the added one identifies the payload, not the target resource.
+
+`Do` and `DiscoveryRequest` add a Request-Tag to a POST, PUT, FETCH, PATCH or
+iPATCH request that has none, also when its body fits in one message, and remove
+it from the request when they return. The continuation of a Block2 response
+carries no payload, so without the tag the server cannot tell apart requests
+that differ only in their payload (RFC 9175 §3.3). An application that sets the
+Request-Tag itself uses another value for each request. `WriteMessage` adds the
+Request-Tag only to a request that it sends in blocks. The Request-Tag is part
+of the cache key, so a proxy that does not know its meaning does not answer one
+FETCH from the cached response to another (RFC 9175 §3.3).
+
 An Observe callback runs for one notification at a time, in the order the
 notifications were accepted. It may send requests on the same connection and
 wait for their responses. A notification that arrives meanwhile is delivered

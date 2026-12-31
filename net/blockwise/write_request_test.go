@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -15,6 +16,7 @@ import (
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
 	"github.com/plgd-dev/go-coap/v3/net/responsewriter"
+	"github.com/plgd-dev/go-coap/v3/tcp/coder"
 	"github.com/stretchr/testify/require"
 )
 
@@ -124,6 +126,16 @@ type writtenUpload struct {
 
 var uploadReceiverAddr = &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5684}
 
+// uploadBody returns a body of size bytes, in which a block read from a wrong
+// offset differs: each 256 bytes differ from the others up to 64 KiB.
+func uploadBody(size int) []byte {
+	body := make([]byte, size)
+	for i := range body {
+		body[i] = byte(i) ^ byte(i>>8)
+	}
+	return body
+}
+
 // startWrittenUpload writes a FETCH Observe registration with a body of size
 // bytes in blocks of szx, with the context ctx.
 func startWrittenUpload(ctx context.Context, t *testing.T, szx SZX, size int) writtenUpload {
@@ -137,11 +149,7 @@ func startWrittenUpload(ctx context.Context, t *testing.T, szx SZX, size int) wr
 	req.SetType(message.Confirmable)
 	require.NoError(t, req.SetPath("/obs"))
 	req.SetObserve(0)
-	body := make([]byte, size)
-	for i := range body {
-		body[i] = byte(i)
-	}
-	req.SetBody(bytes.NewReader(body))
+	req.SetBody(bytes.NewReader(uploadBody(size)))
 	var first *pool.Message
 	err := sender.WriteMessage(req, szx, uint32(SZX1024.Size()), uploadReceiverAddr, func(r *pool.Message) error {
 		first = r
@@ -157,6 +165,12 @@ func startWrittenUpload(ctx context.Context, t *testing.T, szx SZX, size int) wr
 // application got the response.
 func (u writtenUpload) respond(t *testing.T, code codes.Code, opts ...message.Option) (*pool.Message, bool) {
 	t.Helper()
+	return u.respondWithin(t, SZX1024, uint32(SZX1024.Size()), code, opts...)
+}
+
+// respondWithin is respond with the block and message size of the connection.
+func (u writtenUpload) respondWithin(t *testing.T, maxSZX SZX, maxMessageSize uint32, code codes.Code, opts ...message.Option) (*pool.Message, bool) {
+	t.Helper()
 	resp := u.sender.cc.AcquireMessage(context.Background())
 	defer u.sender.cc.ReleaseMessage(resp)
 	resp.SetCode(code)
@@ -168,7 +182,7 @@ func (u writtenUpload) respond(t *testing.T, code codes.Code, opts ...message.Op
 	handled := false
 	w := responsewriter.New(u.sender.cc.AcquireMessage(context.Background()), u.sender.cc)
 	orig := w.Message()
-	u.sender.Handle(w, resp, SZX1024, uint32(SZX1024.Size()), uploadReceiverAddr, func(*responsewriter.ResponseWriter[*testClient], *pool.Message) {
+	u.sender.Handle(w, resp, maxSZX, maxMessageSize, uploadReceiverAddr, func(*responsewriter.ResponseWriter[*testClient], *pool.Message) {
 		handled = true
 	})
 	if w.Message() == orig {
@@ -572,7 +586,7 @@ func TestWriteMessageBindsNoContextToRemovedTransfer(t *testing.T) {
 	require.Same(t, stopContextRemoved, el.Data().stopContext.Load())
 }
 
-// doUpload sends a POST with a body of size bytes, byte i being i, in blocks
+// doUpload sends a POST with uploadBody(size) in blocks
 // of szx with Do, and runs steps with the upload while Do waits.
 func doUpload(t *testing.T, szx SZX, size int, maxMessageSize uint32, steps func(u writtenUpload)) {
 	t.Helper()
@@ -582,11 +596,7 @@ func doUpload(t *testing.T, szx SZX, size int, maxMessageSize uint32, steps func
 	req.SetCode(codes.POST)
 	req.SetToken(message.Token{7, 7})
 	require.NoError(t, req.SetPath("/do"))
-	body := make([]byte, size)
-	for i := range body {
-		body[i] = byte(i)
-	}
-	req.SetBody(bytes.NewReader(body))
+	req.SetBody(bytes.NewReader(uploadBody(size)))
 	_, err := sender.Do(req, szx, maxMessageSize, uploadReceiverAddr, func(first *pool.Message) (*pool.Message, error) {
 		steps(writtenUpload{sender: sender, token: first.Token(), first: first})
 		return nil, context.Canceled
@@ -604,11 +614,7 @@ func uploadWith(t *testing.T, szx SZX, size int, maxMessageSize uint32, steps fu
 		req.SetCode(codes.POST)
 		req.SetToken(message.Token{5, 6, 7, 8})
 		require.NoError(t, req.SetPath("/w"))
-		body := make([]byte, size)
-		for i := range body {
-			body[i] = byte(i)
-		}
-		req.SetBody(bytes.NewReader(body))
+		req.SetBody(bytes.NewReader(uploadBody(size)))
 		var first *pool.Message
 		require.NoError(t, sender.WriteMessage(req, szx, maxMessageSize, uploadReceiverAddr, func(r *pool.Message) error {
 			first = r
@@ -661,7 +667,10 @@ func TestDoContinuesOnSuccessWithBlock1(t *testing.T) {
 // next block follows them also when the message size, or the block size,
 // became smaller since (RFC 8323 section 5.3.1).
 func TestUploadContinuesAfterBERTBlock(t *testing.T) {
-	const maxMessageSize = 2048
+	const (
+		firstBlock     = 2048
+		maxMessageSize = firstBlock + 128
+	)
 	for _, tt := range []struct {
 		name    string
 		ack     SZX
@@ -675,7 +684,7 @@ func TestUploadContinuesAfterBERTBlock(t *testing.T) {
 			uploadWith(t, SZXBERT, 5000, maxMessageSize, func(t *testing.T, u writtenUpload) {
 				got, err := u.first.ReadBody()
 				require.NoError(t, err)
-				require.Len(t, got, maxMessageSize)
+				require.Len(t, got, firstBlock)
 				// respond handles the acknowledgement with a message size of
 				// 1024.
 				next, _ := u.respond(t, codes.Continue, block1Option(t, tt.ack, 0, true))
@@ -686,7 +695,64 @@ func TestUploadContinuesAfterBERTBlock(t *testing.T) {
 				require.True(t, more)
 				got, err = next.ReadBody()
 				require.NoError(t, err)
-				require.Equal(t, byte(maxMessageSize%256), got[0])
+				require.Equal(t, uploadBody(5000)[firstBlock:firstBlock+int(tt.wantSZX.Size())], got)
+			})
+		})
+	}
+}
+
+// BERT blocks leave room for the header, the token and the options, also those
+// that block-wise adds, so no message is larger than the message size (RFC 8323
+// section 5.3.1).
+func TestBERTBlocksFitInMessageSize(t *testing.T) {
+	const maxMessageSize = 2048
+	for _, size := range []int{1500, 1950, 2020, 2024, 2048, 3000, 5000} {
+		t.Run(strconv.Itoa(size), func(t *testing.T) {
+			uploadWith(t, SZXBERT, size, maxMessageSize, func(t *testing.T, u writtenUpload) {
+				var got []byte
+				for block := u.first; ; {
+					encoded, err := block.MarshalWithEncoder(coder.DefaultCoder)
+					require.NoError(t, err)
+					require.LessOrEqual(t, len(encoded)+addedProtectionOverhead, maxMessageSize)
+					body, err := block.ReadBody()
+					require.NoError(t, err)
+					if !block.HasOption(message.Block1) {
+						got = body
+						break
+					}
+					_, num, more := decodedBlock1(t, block)
+					require.Equal(t, int64(len(got)), num*SZXBERT.Size())
+					got = append(got, body...)
+					if !more {
+						break
+					}
+					block, _ = u.respondWithin(t, SZXBERT, maxMessageSize, codes.Continue, block1Option(t, SZXBERT, num, true))
+					require.NotNil(t, block)
+				}
+				require.Len(t, got, size)
+				require.True(t, bytes.Equal(uploadBody(size), got))
+			})
+		})
+	}
+}
+
+// A request in one block gets no Request-Tag when it would be larger than the
+// message size with it.
+func TestRequestTagFitsInMessageSize(t *testing.T) {
+	size := func(t *testing.T, r *pool.Message) int {
+		encoded, err := r.MarshalWithEncoder(coder.DefaultCoder)
+		require.NoError(t, err)
+		return len(encoded)
+	}
+	for _, tt := range []struct {
+		maxMessageSize uint32
+		tagged         bool
+	}{{1040, false}, {1060, false}, {1200, true}} {
+		t.Run(strconv.Itoa(int(tt.maxMessageSize)), func(t *testing.T) {
+			doUpload(t, SZX1024, 1024, tt.maxMessageSize, func(u writtenUpload) {
+				require.False(t, u.first.HasOption(message.Block1))
+				require.Equal(t, tt.tagged, u.first.HasOption(message.RequestTag))
+				require.LessOrEqual(t, size(t, u.first), int(tt.maxMessageSize))
 			})
 		})
 	}
@@ -896,7 +962,7 @@ func TestUploadEndsOnRenumberedFinalResponse(t *testing.T) {
 		})
 	})
 	t.Run("BERT", func(t *testing.T) {
-		uploadWith(t, SZXBERT, 3000, 2048, func(t *testing.T, u writtenUpload) {
+		uploadWith(t, SZXBERT, 3000, 2048+128, func(t *testing.T, u writtenUpload) {
 			// respond handles the acknowledgement with a message size of
 			// 1024: the last block holds the bytes [2048, 3000).
 			next, _ := u.respond(t, codes.Continue, block1Option(t, SZXBERT, 0, true))
