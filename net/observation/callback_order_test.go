@@ -99,6 +99,26 @@ func requireObserve(t *testing.T, want uint32, r *pool.Message) {
 	require.Equal(t, want, got)
 }
 
+// A notification kept while a callback runs keeps what the transport recorded
+// on its receipt.
+func TestKeptNotificationKeepsTransportState(t *testing.T) {
+	tt := newCallbackOrderTest(t)
+	done := make(chan bool, 1)
+	go func() { done <- tt.handler.HandleNotification(tt.response(1)) }()
+	requireObserve(t, 1, tt.next(t))
+
+	refreshed := tt.response(2)
+	refreshed.SetMatchedByMessageID(true)
+	refreshed.SetAnswersRegistration(true)
+	require.True(t, tt.handler.HandleNotification(refreshed))
+	tt.resume <- struct{}{}
+	kept := tt.next(t)
+	require.True(t, kept.MatchedByMessageID())
+	require.True(t, kept.AnswersRegistration())
+	tt.resume <- struct{}{}
+	require.True(t, <-done)
+}
+
 // A notification that arrives while a callback runs returns at once; the
 // newest one is delivered by the goroutine running the callback once it
 // returns, and an older one accepted later is rejected.

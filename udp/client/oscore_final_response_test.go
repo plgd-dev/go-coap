@@ -46,7 +46,7 @@ type oscoreObservePeer struct {
 	received chan string
 }
 
-func newOSCOREObservePeer(t *testing.T) *oscoreObservePeer {
+func newOSCOREObservePeer(t *testing.T, configure ...func(*Config)) *oscoreObservePeer {
 	t.Helper()
 	newContext := func(sender, recipient string) *oscore.Context {
 		securityContext, err := oscore.NewContext(oscore.ContextConfig{
@@ -90,11 +90,18 @@ func newOSCOREObservePeer(t *testing.T) *oscoreObservePeer {
 		}
 		cc.ProcessReceivedMessageWithHandler(req, handler)
 	}
-	p.cc = NewConnWithOpts(p.session, &cfg, WithBlockWise(func(cc *Conn) *blockwise.BlockWise[*Conn] {
-		return blockwise.New(cc, time.Minute, cfg.Errors, func(token message.Token) (*pool.Message, bool) {
-			return cc.GetObservationRequest(token)
-		})
-	}))
+	for _, c := range configure {
+		c(&cfg)
+	}
+	var opts []Option
+	if cfg.BlockwiseEnable {
+		opts = append(opts, WithBlockWise(func(cc *Conn) *blockwise.BlockWise[*Conn] {
+			return blockwise.New(cc, time.Minute, cfg.Errors, func(token message.Token) (*pool.Message, bool) {
+				return cc.GetObservationRequest(token)
+			})
+		}))
+	}
+	p.cc = NewConnWithOpts(p.session, &cfg, opts...)
 	t.Cleanup(func() { _ = p.session.Close() })
 
 	type result struct {

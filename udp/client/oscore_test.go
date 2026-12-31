@@ -3332,6 +3332,7 @@ func TestUnprotectedResponseKeepsMatchedByMessageID(t *testing.T) {
 	resp.SetType(message.Acknowledgement)
 	resp.SetCode(codes.Changed)
 	resp.SetMatchedByMessageID(true)
+	resp.SetAnswersRegistration(true)
 	cm := &coapNet.ControlMessage{IfIndex: 3}
 	resp.SetControlMessage(cm)
 
@@ -3343,6 +3344,7 @@ func TestUnprotectedResponseKeepsMatchedByMessageID(t *testing.T) {
 
 	require.Equal(t, codes.Content, resp.Code())
 	require.True(t, resp.MatchedByMessageID())
+	require.True(t, resp.AnswersRegistration())
 	require.Same(t, cm, resp.ControlMessage())
 }
 

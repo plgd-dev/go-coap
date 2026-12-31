@@ -901,11 +901,14 @@ timeouts, and response-size limits.
   final response, whose later blocks are dropped, or refused if they can no
   longer be verified. Over UDP and DTLS, a response to the deregistration that
   arrives only after the next block of the final response was requested is
-  refused instead, and the final response completes the deregistration. If the
-  first block of the final response was handled before the deregistration is
-  sent, but the next one is not requested yet, it is not requested anymore. If
-  that deregistration was sent with `Do` and fails, the final response is lost
-  and the observation stays registered at the client, so cancel it again. UDP
+  refused instead, and the final response completes the deregistration. This
+  holds only for a registration that the server accepted, with a response with
+  Observe: a response that refuses a registration not accepted yet, such as a
+  refresh of it, never completes a deregistration. If the first block of the
+  final response was handled before the deregistration is sent, but the next one
+  is not requested yet, it is not requested anymore. If that deregistration was
+  sent with `Do` and fails, the final response is lost and the observation stays
+  registered at the client, so cancel it again. UDP
   and DTLS also support opt-in Outer Blockwise fragmentation and reassembly with
   `options.WithOSCOREOuterBlockwise()`. Its blocks are verified only once they
   are reassembled, so blocks of these two responses may still be combined: the

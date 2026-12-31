@@ -710,6 +710,9 @@ type messageGuard struct {
 	// answers the registration of an observation (see
 	// observationinstance.AnswersRegistration). It does not change.
 	answersRegistration bool
+	// matchedToRegistration is pool.Message.AnswersRegistration of the block
+	// that started the transfer. It does not change.
+	matchedToRegistration bool
 	// replaced is set once the response to the deregistration of the
 	// observation took the place of the transfer (see
 	// adoptableReceivedMessageGuard and ContinuationReplaced).
@@ -1617,11 +1620,27 @@ type continuationTransferKey struct{ connctx.MessageKey }
 // this under the lock under which it stores the exchange of a request never
 // replaces the exchange of one of them.
 func ContinuationReplaced(ctx context.Context) bool {
+	transfer := continuedTransfer(ctx)
+	return transfer != nil && transfer.replaced.Load()
+}
+
+// ContinuationAnswersRegistration reports whether a request with ctx fetches
+// the next Block2 block of a response that answers the registration of an
+// observation or its refresh (see pool.Message.AnswersRegistration): so does
+// the response to that request.
+func ContinuationAnswersRegistration(ctx context.Context) bool {
+	transfer := continuedTransfer(ctx)
+	return transfer != nil && transfer.matchedToRegistration
+}
+
+// continuedTransfer returns the transfer that a request with ctx continues, or
+// nil.
+func continuedTransfer(ctx context.Context) *messageGuard {
 	if ctx == nil {
-		return false
+		return nil
 	}
-	transfer, ok := ctx.Value(continuationTransferKey{}).(*messageGuard)
-	return ok && transfer != nil && transfer.replaced.Load()
+	transfer, _ := ctx.Value(continuationTransferKey{}).(*messageGuard)
+	return transfer
 }
 
 // SentByDo reports whether ctx is the context of a request that Do sends, as
@@ -5525,8 +5544,10 @@ type observeContinuation struct {
 	observation        any
 	observe            uint32
 	matchedByMessageID bool
-	authenticated      bool
-	sequence           uint64
+	// answersRegistration is that of the first block.
+	answersRegistration bool
+	authenticated       bool
+	sequence            uint64
 	// ofRequest is set when the continuation fetches the rest of the
 	// response to a request of a Do, such as a deregistration, rather than
 	// of a notification of an observation: it is the wait of that Do, done
@@ -5606,6 +5627,7 @@ func (c *observeContinuation) markNotification(msg *pool.Message) {
 	msg.SetToken(c.token)
 	msg.SetObserve(c.observe)
 	msg.SetMatchedByMessageID(c.matchedByMessageID)
+	msg.SetAnswersRegistration(c.answersRegistration)
 	if c.authenticated {
 		observation.SetAuthenticatedSequenceNumber(msg, c.sequence)
 	}
@@ -6039,6 +6061,9 @@ type sentRequestLookup struct {
 	entry *sendingMessage
 	// released is set when the response answers no request in flight.
 	released bool
+	// partial is set when the response is a block of a late notification that
+	// cannot be completed (see requestOfLateBlock).
+	partial bool
 }
 
 // getSentRequestOfResponse is getSentRequestWithEndpointStatus for r, a
@@ -6165,12 +6190,13 @@ func (b *BlockWise[C]) handleObserveResponse(sentRequest, first *pool.Message, r
 	observe, _ := first.Observe()
 	sequence, authenticated := observation.AuthenticatedSequenceNumber(first.Context())
 	sending.continuationOf = &observeContinuation{
-		token:              append(message.Token{}, sentRequest.Token()...),
-		observation:        instance,
-		observe:            observe,
-		matchedByMessageID: first.MatchedByMessageID(),
-		authenticated:      authenticated,
-		sequence:           sequence,
+		token:               append(message.Token{}, sentRequest.Token()...),
+		observation:         instance,
+		observe:             observe,
+		matchedByMessageID:  first.MatchedByMessageID(),
+		answersRegistration: first.AnswersRegistration(),
+		authenticated:       authenticated,
+		sequence:            sequence,
 	}
 	if instance == nil {
 		sending.continuationOf.ofRequest = responseFailureOf(bwSentRequest.Context())
@@ -6413,7 +6439,12 @@ func cachedReceivedMessageGuardByToken[C Client](b *BlockWise[C], exchangeKey bl
 // is the one that Cancel waits for, and the transport may no longer accept the
 // rest of the other: it takes the place of a transfer of the other, whose
 // blocks that come later are dropped, with errOtherResponseInTransfer.
-func (b *BlockWise[C]) adoptableReceivedMessageGuard(r *pool.Message, exchangeKey blockwiseKey) (_ *messageGuard, found bool, _ error) {
+//
+// So it does with a transfer that a response matched by message ID to the
+// registration or its refresh started, once r starts the response to the
+// deregistration, as startsDeregistration tells: their blocks do not mix, also
+// with the same ETag or none.
+func (b *BlockWise[C]) adoptableReceivedMessageGuard(r *pool.Message, exchangeKey blockwiseKey, startsDeregistration bool) (_ *messageGuard, found bool, _ error) {
 	mg := cachedReceivedMessageGuardByToken(b, exchangeKey)
 	if mg == nil {
 		return nil, false, nil
@@ -6425,11 +6456,13 @@ func (b *BlockWise[C]) adoptableReceivedMessageGuard(r *pool.Message, exchangeKe
 	if answersNoRequestInFlight(r) {
 		return nil, false, errAnswersNoRequestInFlight
 	}
-	if mg.answersRegistration == observationinstance.AnswersRegistration(r.Context()) {
-		return mg, true, nil
-	}
-	if !mg.answersRegistration {
-		return nil, false, errOtherResponseInTransfer
+	if !startsDeregistration || !mg.matchedToRegistration {
+		if mg.answersRegistration == observationinstance.AnswersRegistration(r.Context()) {
+			return mg, true, nil
+		}
+		if !mg.answersRegistration {
+			return nil, false, errOtherResponseInTransfer
+		}
 	}
 	mg.replaced.Store(true)
 	b.deleteReceivedMessageIfCurrent(exchangeKey, mg)
@@ -6443,18 +6476,14 @@ func receivedMessageSendingKey(exchangeKey, sendingKey blockwiseKey) blockwiseKe
 	return sendingKey
 }
 
-// getOrCreateReceivedMessageGuard returns the transfer under exchangeKey, or
-// starts one with r. sending is the entry that the started transfer belongs to,
-// or nil (see sendingOfBlock): it is removed when the transfer expires, unless
-// another entry, e.g. of a later request with the token, replaced it.
-func (b *BlockWise[C]) getOrCreateReceivedMessageGuard(
-	r *pool.Message,
-	exchangeKey, matchingKey, sendingKey blockwiseKey,
-	sending *cache.Element[*sendingMessage],
-	validUntil time.Time,
-	registrationRequest *pool.Message,
-) (*messageGuard, bool, error) {
-	mg, found, errA := b.adoptableReceivedMessageGuard(r, exchangeKey)
+// getOrCreateReceivedMessageGuard returns the transfer that r, with block,
+// continues, or starts one with r. block.sending is the entry that the started
+// transfer belongs to, or nil (see sendingOfBlock): it is removed when the
+// transfer expires, unless another entry, e.g. of a later request with the
+// token, replaced it.
+func (b *BlockWise[C]) getOrCreateReceivedMessageGuard(r *pool.Message, block receivedBlock, validUntil time.Time) (*messageGuard, bool, error) {
+	exchangeKey, matchingKey, sending := block.exchangeKey, block.matchingKey, block.sending
+	mg, found, errA := b.adoptableReceivedMessageGuard(r, exchangeKey, block.startsDeregistration)
 	if errA != nil {
 		return nil, false, errA
 	}
@@ -6476,18 +6505,20 @@ func (b *BlockWise[C]) getOrCreateReceivedMessageGuard(
 	// options, token, type, message ID, sequence, context and control message
 	// of the block that completes it (see appendReceivedBlock).
 	msg.SetMatchedByMessageID(r.MatchedByMessageID())
+	msg.SetAnswersRegistration(r.AnswersRegistration())
 	identity := blockProtectionIdentityFor(r)
-	mg = newRequestGuard(msg, matchingKey, receivedMessageSendingKey(exchangeKey, sendingKey), identity)
+	mg = newRequestGuard(msg, matchingKey, receivedMessageSendingKey(exchangeKey, block.sendingKey), identity)
 	firstBlock := r.Context()
 	mg.firstBlockReleased = func() bool { return answersNoRequestInFlightContext(firstBlock) }
 	mg.answersRegistration = observationinstance.AnswersRegistration(firstBlock)
+	mg.matchedToRegistration = r.AnswersRegistration()
 	mg.sending = sending
 	// Lock before publishing so later blocks cannot overtake the first block.
 	if err := acquireMessageGuard(r.Context(), mg); err != nil {
 		b.cc.ReleaseMessage(msg)
 		return nil, false, err
 	}
-	mg.fetchEnded = beginRegistrationFetch(r, registrationRequest)
+	mg.fetchEnded = beginRegistrationFetch(r, block.registrationRequest)
 	_, loaded, err := b.receivingMessagesCache.LoadOrStoreWithLimit(exchangeKey, cache.NewElement(mg, validUntil, func(d *messageGuard) {
 		if d == nil {
 			return
@@ -6511,7 +6542,7 @@ func (b *BlockWise[C]) getOrCreateReceivedMessageGuard(
 		}
 		// Another block stored a transfer since the lookup above: look it
 		// up again, as it may not be one that r continues.
-		return b.getOrCreateReceivedMessageGuard(r, exchangeKey, matchingKey, sendingKey, sending, validUntil, registrationRequest)
+		return b.getOrCreateReceivedMessageGuard(r, block, validUntil)
 	}
 	if !matchingKey.isZero() {
 		b.block1Transfers.insert(exchangeKey, mg, block1Position{
@@ -6531,9 +6562,7 @@ func (b *BlockWise[C]) getCachedReceivedMessage(mg *messageGuard, r *pool.Messag
 	locked := false
 	if mg == nil {
 		var err error
-		mg, locked, err = b.getOrCreateReceivedMessageGuard(
-			r, block.exchangeKey, block.matchingKey, block.sendingKey, block.sending, validUntil, block.registrationRequest,
-		)
+		mg, locked, err = b.getOrCreateReceivedMessageGuard(r, block, validUntil)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -6612,6 +6641,10 @@ type receivedBlock struct {
 	// it; nil for the transfer of a continuation, which tells the
 	// registration itself (see beginRegistrationFetch).
 	registrationRequest *pool.Message
+	// startsDeregistration is set for a Block2 block 0 that answers a
+	// deregistration. A late notification is told before (see
+	// sentRequestOfBlock).
+	startsDeregistration bool
 }
 
 // transferKeys identify a received transfer: exchange is the cache key, matching
@@ -7013,9 +7046,35 @@ func (b *BlockWise[C]) sentRequestOfBlock(r *pool.Message, block receivedBlock) 
 	if isLateNotification(sent.request, sent.continuation, r) {
 		// Not a block of the response to the deregistration.
 		b.cc.ReleaseMessage(sent.request)
-		return sentRequestLookup{endpointMismatch: sent.endpointMismatch, continuation: sent.continuation}
+		return b.requestOfLateBlock(r, block)
 	}
 	return sent
+}
+
+// requestOfLateBlock looks up the request that r, a block of a late
+// notification on the token of a deregistration, answers: the registration of
+// the observation, if it is still active, as when the application deregisters
+// with a Do. The rest of a notification is fetched with a token of its own, so
+// it does not concern the deregistration. The rest of a response without
+// Observe would be fetched with the token that the deregistration uses, and a
+// block other than the first starts no transfer, so these are partial. Without
+// an observation, or for a whole response without Observe, it returns no
+// request, and r goes on unpaired.
+func (b *BlockWise[C]) requestOfLateBlock(r *pool.Message, block receivedBlock) sentRequestLookup {
+	request, _ := b.getSentRequestFromOutsideOrEmpty(block.token)
+	if request == nil {
+		return sentRequestLookup{}
+	}
+	if answersNoRequestInFlight(r) {
+		// As in getSentRequestOfResponse: the observation may be a later one.
+		b.cc.ReleaseMessage(request)
+		return sentRequestLookup{released: true}
+	}
+	if block.num == 0 && isObserveResponse(r) {
+		return sentRequestLookup{request: request}
+	}
+	b.cc.ReleaseMessage(request)
+	return sentRequestLookup{partial: block.num != 0 || block.more}
 }
 
 // answersNoRequestInFlight reports whether r, whose request was looked up just
@@ -7060,6 +7119,13 @@ func (b *BlockWise[C]) processReceivedBlock(w *responsewriter.ResponseWriter[C],
 		next(w, r)
 		return false, nil
 	}
+	if sent.partial {
+		// Handled, so that a confirmable one is acknowledged, not reset.
+		if b.debug != nil {
+			b.debugf("blockwise: drop block num=%d of a late notification token=%x", block.num, block.token)
+		}
+		return true, nil
+	}
 	sentRequest, endpointMismatch, continuation := sent.request, sent.endpointMismatch, sent.continuation
 	if sentRequest != nil {
 		defer b.cc.ReleaseMessage(sentRequest)
@@ -7073,6 +7139,7 @@ func (b *BlockWise[C]) processReceivedBlock(w *responsewriter.ResponseWriter[C],
 	if err := pairingError(block, sentRequest, endpointMismatch); err != nil {
 		return false, err
 	}
+	block.startsDeregistration = startsResponseToDeregistration(block, sentRequest)
 	notification, drop := b.classifyObserveBlock(r, &block, sentRequest, continuation)
 	if drop {
 		return matchedRequest, nil
@@ -7100,6 +7167,13 @@ func (b *BlockWise[C]) processReceivedBlock(w *responsewriter.ResponseWriter[C],
 		b.endRejectedContinuation(block, err)
 	}
 	return b.dropOversizedNotification(notification, matchedRequest, r, err)
+}
+
+// startsResponseToDeregistration reports whether block, which answers
+// sentRequest, if not nil, is the first one of the response to a
+// deregistration.
+func startsResponseToDeregistration(block receivedBlock, sentRequest *pool.Message) bool {
+	return block.num == 0 && sentRequest != nil && deregistration.IsRequest(sentRequest)
 }
 
 // dropOversizedNotification returns the result of processing a block of a
@@ -7594,7 +7668,7 @@ func (b *BlockWise[C]) processReceivedBlockOfTransfer(
 	w *responsewriter.ResponseWriter[C], r *pool.Message, next func(w *responsewriter.ResponseWriter[C], r *pool.Message),
 	block receivedBlock, sentRequest *pool.Message, validUntil time.Time,
 ) error {
-	cachedReceivedMessageGuard, _, errA := b.adoptableReceivedMessageGuard(r, block.exchangeKey)
+	cachedReceivedMessageGuard, _, errA := b.adoptableReceivedMessageGuard(r, block.exchangeKey, block.startsDeregistration)
 	if errA != nil {
 		return errA
 	}

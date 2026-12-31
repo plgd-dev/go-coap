@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/plgd-dev/go-coap/v3/message"
+	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
 	coapSync "github.com/plgd-dev/go-coap/v3/pkg/sync"
 	"github.com/stretchr/testify/require"
@@ -51,6 +52,37 @@ func TestIsLateNotification(t *testing.T) {
 			require.Equal(t, tt.late, IsLateNotification(newMessage("t", 1, message.Confirmable, false), tt.response))
 			require.False(t, IsLateNotification(newMessage("t", 0, message.Confirmable, false), tt.response), "not a deregistration")
 		})
+	}
+}
+
+func TestIsRegistration(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		code    codes.Code
+		observe int
+		want    bool
+	}{
+		{name: "registration", code: codes.GET, observe: 0, want: true},
+		{name: "deregistration", code: codes.GET, observe: 1},
+		{name: "request without Observe", code: codes.GET, observe: -1},
+		{name: "notification with Observe 0", code: codes.Content, observe: 0},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			msg := newMessage("t", tt.observe, message.Confirmable, false)
+			msg.SetCode(tt.code)
+			require.Equal(t, tt.want, IsRegistration(msg))
+		})
+	}
+}
+
+// A response to a registration never answers a deregistration, with or
+// without Observe.
+func TestAnswerToRegistrationIsLateNotification(t *testing.T) {
+	for _, observe := range []int{-1, 5} {
+		response := newMessage("t", observe, message.Acknowledgement, true)
+		response.SetAnswersRegistration(true)
+		require.True(t, IsLateNotification(newMessage("t", 1, message.Confirmable, false), response))
+		require.False(t, IsLateNotification(newMessage("t", 0, message.Confirmable, false), response))
 	}
 }
 

@@ -764,7 +764,10 @@ removed the observation is not matched to it. When no other handler matches it
 either, the default handler answers a confirmable one with a Reset. A request
 started later with the same token receives it like any other response, except a
 deregistration (Observe 1): a notification never answers a deregistration, so
-it is left to the other handlers.
+it is left to the other handlers. Neither does a response that refuses a refresh
+of the registration, if it is piggybacked on the acknowledgement of the refresh
+or protected with OSCORE. Any other response without Observe cannot be told from
+the response to the deregistration.
 
 Registering another observation from a callback needs a confirmable
 registration request.

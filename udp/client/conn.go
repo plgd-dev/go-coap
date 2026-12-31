@@ -365,6 +365,20 @@ func (m *midElement) carriesTokenOf(r *pool.Message) bool {
 	return m.private.msg != nil && bytes.Equal(m.private.msg.Token(), r.Token())
 }
 
+// markAnswer records on r, which has the message ID of m, whether the message
+// of m is a registration, or asks for the next block of the response to one,
+// so that a deregistration sent since does not take r (see
+// deregistration.IsLateNotification). It keeps the mark of a response that
+// OSCORE verified as such: its message ID is not protected.
+func (m *midElement) markAnswer(r *pool.Message) {
+	m.private.Lock()
+	defer m.private.Unlock()
+	msg := m.private.msg
+	if msg != nil && (deregistration.IsRegistration(msg) || blockwise.ContinuationAnswersRegistration(msg.Context())) {
+		r.SetAnswersRegistration(true)
+	}
+}
+
 // answeredByPiggybackedResponse reports whether r, an ACK with a response
 // code matched to m by message ID, is a piggybacked response to the message of
 // m: that message is a request (RFC 7252 section 5.2.1), not a confirmable
@@ -3838,6 +3852,7 @@ func (cc *Conn) handleSpecialMessages(r *pool.Message) bool {
 // midHandlerContainer, with r, which acknowledges or resets it.
 func (cc *Conn) acknowledgeMidElement(elem *midElement, r *pool.Message, matched bool) {
 	r.SetMatchedByMessageID(matched)
+	elem.markAnswer(r)
 	elem.runCleanup()
 	elem.ReleaseMessage(cc)
 	resp := cc.AcquireMessage(cc.Context())
