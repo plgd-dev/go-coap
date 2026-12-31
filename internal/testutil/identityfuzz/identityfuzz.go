@@ -159,7 +159,8 @@ type request struct {
 
 // handled is a request that the application got.
 type handled struct {
-	ctx     context.Context
+	// write writes a response with the context of the request.
+	write   func(Response) error
 	content byte
 	code    codes.Code
 	observe int
@@ -511,7 +512,7 @@ func (f *Fuzzer) body(content byte) io.ReadSeeker {
 // Handle handles r, which respond answers.
 func (f *Fuzzer) Handle(r *pool.Message, respond func(Response)) {
 	if string(r.Token()) == changedToken {
-		f.requests = append(f.requests, handled{ctx: context.WithoutCancel(r.Context()), code: r.Code(), observe: NoObserve, changes: true})
+		f.requests = append(f.requests, handled{write: f.writeWith(context.WithoutCancel(r.Context())), code: r.Code(), observe: NoObserve, changes: true})
 		respond(Response{Code: codes.Changed, Observe: NoObserve, Body: bytes.NewReader([]byte{changed})})
 		return
 	}
@@ -552,7 +553,7 @@ func (f *Fuzzer) handledRequest(r *pool.Message) handled {
 		require.NoError(f.t, errR)
 		path = strings.TrimSpace(string(payload[:blockSize]))
 	}
-	request := handled{ctx: context.WithoutCancel(r.Context()), content: contentOf(client, path), code: r.Code(), observe: NoObserve}
+	request := handled{write: f.writeWith(context.WithoutCancel(r.Context())), content: contentOf(client, path), code: r.Code(), observe: NoObserve}
 	if observe, errO := r.Observe(); errO == nil {
 		request.observe = int(observe)
 	}
@@ -593,6 +594,11 @@ func (f *Fuzzer) anyObserver() (observer, bool) {
 	return all[f.random.Intn(len(all))], true
 }
 
+// writeWith returns the function that writes a response with ctx.
+func (f *Fuzzer) writeWith(ctx context.Context) func(Response) error {
+	return func(response Response) error { return f.conn.Write(ctx, response) }
+}
+
 // write writes a response with the context of any request, or of none. Without
 // the context of a registration, a notification is for any observer that the
 // application still has.
@@ -611,7 +617,7 @@ func (f *Fuzzer) write() {
 	}
 	response := Response{Code: codes.Content, Observe: observe, Body: f.body(request.content)}
 	observed := f.conn.Observed()
-	err := f.conn.Write(request.ctx, response)
+	err := request.write(response)
 	if f.refreshing && observed && (errors.Is(err, observationidentity.ErrAmbiguousToken) || errors.Is(err, oscore.ErrOSCORERequired)) {
 		f.t.Errorf("a notification is refused: %v", err)
 	}
@@ -630,15 +636,15 @@ func (f *Fuzzer) exchangeToWrite(observe int) (handled, int, bool) {
 		request = last[f.random.Intn(len(last))]
 	}
 	switch {
-	case request.ctx == nil && !hasObserver:
+	case request.write == nil && !hasObserver:
 		content, ok := f.waiting(observe != NoObserve)
-		return handled{ctx: f.conn.Context(), content: content, observe: NoObserve}, observe, ok
-	case request.ctx == nil:
-		request = handled{ctx: f.conn.Context(), content: notified.content, code: notified.code}
+		return handled{write: f.writeWith(f.conn.Context()), content: content, observe: NoObserve}, observe, ok
+	case request.write == nil:
+		request = handled{write: f.writeWith(f.conn.Context()), content: notified.content, code: notified.code}
 	case request.changes && !hasObserver:
 		return handled{}, observe, false
 	case request.changes:
-		request = handled{ctx: request.ctx, content: notified.content, code: notified.code}
+		request = handled{write: request.write, content: notified.content, code: notified.code}
 	case observe != NoObserve && request.observe == NoObserve && hasObserver:
 		// The request made the application notify the observer.
 		request.content = notified.content

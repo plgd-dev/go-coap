@@ -2913,7 +2913,10 @@ func (cc *Conn) updateTCPOSCOREObservationLocked(
 	observeErr error,
 ) {
 	switch {
-	case observeErr == nil && observeValue == 1:
+	case observeErr == nil && observeValue == 1,
+		binding.exchange.IsObserve() && !response.HasOption(message.Observe):
+		// A request of another OSCORE identity, or for another resource, does
+		// not end it.
 		if current, exists := cc.oscoreObservations[token]; exists && current.request().Same(binding.request()) {
 			cc.removeObservationLocked(token, current, binding)
 		}
@@ -2922,12 +2925,6 @@ func (cc *Conn) updateTCPOSCOREObservationLocked(
 		response.HasOption(message.Observe):
 		cc.registerObservationLocked(token, binding)
 		cc.protectedTokensLocked().Remove(token)
-	case binding.exchange.IsObserve() && !response.HasOption(message.Observe):
-		// A request of another OSCORE identity, or for another resource, does
-		// not end it.
-		if current, exists := cc.oscoreObservations[token]; exists && current.request().Same(binding.request()) {
-			cc.removeObservationLocked(token, current, binding)
-		}
 	}
 }
 
