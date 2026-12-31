@@ -68,7 +68,9 @@ type Config struct {
 	// a request handler or active Observe registration. Returning true treats
 	// the message as handled (an unmatched CON response receives an Empty ACK);
 	// returning false leaves it unmatched (an unmatched CON response receives
-	// an Empty RST).
+	// an Empty RST). While too many handlers of the connection run (see
+	// client.ReceivedMessageReader.HandlerLimitReached), it is not called and
+	// the message stays unmatched.
 	UnmatchedResponseHandler func(*responsewriter.ResponseWriter[*Conn], *pool.Message) bool
 	// AwaitsPlaintextResponse tells a connection with OSCORE which tokens
 	// belong to requests that were sent without protection outside the

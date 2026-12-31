@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/plgd-dev/go-coap/v3/internal/deregistration"
+	"github.com/plgd-dev/go-coap/v3/internal/handlerlimit"
 	"github.com/plgd-dev/go-coap/v3/internal/observationidentity"
 	"github.com/plgd-dev/go-coap/v3/internal/observationinstance"
 	"github.com/plgd-dev/go-coap/v3/internal/otherexchange"
@@ -519,7 +520,7 @@ func NewConnWithOpts(connection *coapNet.Conn, cfg *Config, opts ...Option) *Con
 	limitParallelRequests := limitparallelrequests.New(cfg.LimitClientParallelRequests, cfg.LimitClientEndpointParallelRequests, cc.do, cc.doObserve,
 		limitparallelrequests.WithDestination(cc.RemoteAddr),
 		limitparallelrequests.WithBeforeWait(cc.handOffBeforeWait))
-	cc.unmatchedResponseHandler = cc.separatingOtherExchanges(cc.rememberingHandledRequests(cc.replacingReservedClassReplies(cfg.Handler)))
+	cc.unmatchedResponseHandler = cc.separatingOtherExchanges(cc.limitingHandlers(cc.rememberingHandledRequests(cc.replacingReservedClassReplies(cfg.Handler))))
 	cc.observationHandler = observation.NewHandler(&cc, cc.unmatchedResponseHandler, limitParallelRequests.Do)
 	cc.Client = client.New(&cc, cc.observationHandler, cfg.GetToken, limitParallelRequests)
 	cc.blockWise = cfgOpts.CreateBlockWise(&cc)
@@ -2768,6 +2769,14 @@ func (cc *Conn) replacingReservedClassReplies(handler HandlerFunc) HandlerFunc {
 		handler(w, r)
 		replaceReservedClassReply(w, reqIsRequest, cc.RemoteAddr(), func(err error) { cc.Session().errors(err) })
 	}
+}
+
+// limitingHandlers returns handler, wrapped so that it is not called while too
+// many handlers of the connection run (see handlerlimit.Wrap).
+func (cc *Conn) limitingHandlers(handler HandlerFunc) HandlerFunc {
+	return handlerlimit.Wrap(handler, func() bool {
+		return cc.receivedMessageReader != nil && cc.receivedMessageReader.HandlerLimitReached()
+	}, func(err error) { cc.Session().errors(err) })
 }
 
 // separatingOtherExchanges returns handler, wrapped so that a response to a
