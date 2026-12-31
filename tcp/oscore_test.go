@@ -23,6 +23,7 @@ import (
 	"github.com/plgd-dev/go-coap/v3/tcp"
 	"github.com/plgd-dev/go-coap/v3/tcp/client"
 	tcpserver "github.com/plgd-dev/go-coap/v3/tcp/server"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -999,6 +1000,79 @@ func TestOSCORETCPClassicBlockwise(t *testing.T) {
 	got, err := response.ReadBody()
 	require.NoError(t, err)
 	require.Equal(t, responseBody, got)
+}
+
+// A CSM is not protected by OSCORE, so the two peers may not agree on who
+// announced block-wise transfer: a body sent in blocks is still whole.
+func TestOSCORETCPCSMAtOnePeerKeepsBodiesWhole(t *testing.T) {
+	csm := []byte{0x10, 0xe1, 0x40} // Block-Wise-Transfer
+	body := bytes.Repeat([]byte("0123456789"), 300)
+	for _, toClient := range []bool{true, false} {
+		t.Run(fmt.Sprintf("to client %t", toClient), func(t *testing.T) {
+			listener, err := coapNet.NewTCPListener("tcp", "127.0.0.1:0")
+			require.NoError(t, err)
+			server := tcp.NewServer(
+				options.WithOSCORE(newTCPOSCOREProcessor(t, "server", "client", false)),
+				options.WithOnNewConn(func(cc *client.Conn) {
+					if toClient {
+						_, errW := cc.NetConn().Write(csm)
+						assert.NoError(t, errW)
+					}
+				}),
+				options.WithHandlerFunc(func(w *responsewriter.ResponseWriter[*client.Conn], r *pool.Message) {
+					if r.Code() == codes.GET {
+						_ = w.SetResponse(codes.Content, message.TextPlain, bytes.NewReader(body))
+						if observe, errO := r.Observe(); errO == nil && observe == 0 {
+							w.Message().SetObserve(2)
+						}
+						return
+					}
+					got, _ := r.ReadBody()
+					assert.Equal(t, body, got)
+					_ = w.SetResponse(codes.Changed, message.TextPlain, bytes.NewReader(got))
+				}),
+			)
+			serverDone := make(chan error, 1)
+			go func() { serverDone <- server.Serve(listener) }()
+			defer func() {
+				server.Stop()
+				require.NoError(t, <-serverDone)
+			}()
+			conn, err := tcp.Dial(listener.Addr().String(), options.WithOSCORE(newTCPOSCOREProcessor(t, "client", "server", false)))
+			require.NoError(t, err)
+			defer func() { _ = conn.Close() }()
+			if !toClient {
+				_, err = conn.NetConn().Write(csm)
+				require.NoError(t, err)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			// The Pong comes after the CSM.
+			require.NoError(t, conn.Ping(ctx))
+
+			resp, err := conn.Post(ctx, "/a", message.TextPlain, bytes.NewReader(body))
+			require.NoError(t, err)
+			require.Equal(t, codes.Changed, resp.Code())
+			got, err := resp.ReadBody()
+			require.NoError(t, err)
+			require.Equal(t, body, got)
+
+			resp, err = conn.Get(ctx, "/a")
+			require.NoError(t, err)
+			got, err = resp.ReadBody()
+			require.NoError(t, err)
+			require.Equal(t, body, got)
+
+			notifications := make(chan []byte, 1)
+			_, err = conn.Observe(ctx, "/a", func(r *pool.Message) {
+				got, errR := r.ReadBody()
+				assert.NoError(t, errR)
+				notifications <- got
+			})
+			require.NoError(t, err)
+			require.Equal(t, body, <-notifications)
+		})
+	}
 }
 
 func TestOSCORETLSExchange(t *testing.T) {

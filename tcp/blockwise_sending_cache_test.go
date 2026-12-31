@@ -158,3 +158,137 @@ func TestServerBoundsBlockwiseSendingMessagesCache(t *testing.T) {
 	firstBlock(resp)
 	require.True(t, more(resp))
 }
+
+// The Block option of a message, not the CSM of its peer, tells that it is
+// only a part of a transfer.
+func TestServerRefusesContinuationOfNoTransferWithoutPeerCSM(t *testing.T) {
+	l, err := coapNet.NewTCPListener("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer func() { _ = l.Close() }()
+	var handled atomic.Int32
+	s := NewServer(options.WithHandlerFunc(func(w *responsewriter.ResponseWriter[*client.Conn], _ *pool.Message) {
+		handled.Add(1)
+		_ = w.SetResponse(codes.Changed, message.TextPlain, nil)
+	}))
+	defer s.Stop()
+	go func() { _ = s.Serve(l) }()
+
+	conn, err := net.Dial("tcp", l.Addr().String())
+	require.NoError(t, err)
+	defer func() { _ = conn.Close() }()
+	c := &rawTCPClient{t: t, conn: conn}
+	block, err := blockwise.EncodeBlockOption(blockwise.SZX1024, 1, false)
+	require.NoError(t, err)
+	for _, option := range []message.OptionID{message.Block1, message.Block2} {
+		for _, code := range []codes.Code{codes.POST, codes.PUT, codes.FETCH, codes.PATCH, codes.IPATCH} {
+			req := pool.NewMessage(context.Background())
+			req.SetCode(code)
+			req.SetToken(message.Token{byte(code)})
+			require.NoError(t, req.SetPath("/a"))
+			req.SetOptionUint32(option, block)
+			c.write(req)
+			require.Equal(t, codes.RequestEntityIncomplete, c.read(context.Background()).Code(), "%v %v", code, option)
+		}
+	}
+	require.Zero(t, handled.Load())
+}
+
+// Without the CSM of the server: the reply that ends the fetch of the rest of
+// a notification has no Block2 option when the representation got smaller.
+func TestClientTakesUnsplitRestOfNotificationWithoutPeerCSM(t *testing.T) {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer func() { _ = l.Close() }()
+	accepted := make(chan net.Conn, 1)
+	go func() {
+		conn, errA := l.Accept()
+		if errA == nil {
+			accepted <- conn
+		}
+	}()
+	cc, err := Dial(l.Addr().String())
+	require.NoError(t, err)
+	defer func() { _ = cc.Close() }()
+	conn := <-accepted
+	defer func() { _ = conn.Close() }()
+	server := &rawTCPClient{t: t, conn: conn}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	notifications := make(chan string, 2)
+	observeDone := make(chan error, 1)
+	go func() {
+		_, errO := cc.Observe(ctx, "/a", func(r *pool.Message) {
+			got, _ := r.ReadBody()
+			notifications <- string(got)
+		})
+		observeDone <- errO
+	}()
+	reply := func(req *pool.Message, body string, block2 int64, observe uint32) {
+		resp := pool.NewMessage(ctx)
+		resp.SetCode(codes.Content)
+		resp.SetToken(req.Token())
+		if observe != 0 {
+			resp.SetObserve(observe)
+		}
+		if block2 >= 0 {
+			block, errE := blockwise.EncodeBlockOption(blockwise.SZX16, block2, true)
+			require.NoError(t, errE)
+			resp.SetOptionUint32(message.Block2, block)
+		}
+		resp.SetBody(bytes.NewReader([]byte(body)))
+		server.write(resp)
+	}
+	registration := server.read(ctx)
+	reply(registration, "first", -1, 2)
+	require.NoError(t, <-observeDone)
+	require.Equal(t, "first", <-notifications)
+
+	reply(registration, "0123456789abcdef", 0, 3)
+	rest := server.read(ctx)
+	require.True(t, rest.HasOption(message.Block2))
+	require.NotEqual(t, registration.Token(), rest.Token())
+	reply(rest, "small", -1, 0)
+	select {
+	case got := <-notifications:
+		require.Equal(t, "small", got)
+	case <-ctx.Done():
+		require.Fail(t, "the notification was not delivered")
+	}
+}
+
+// Without the CSM of the server: a response in a single block is whole, so it
+// needs no request that block-wise transfer knows.
+func TestClientHandlerGetsSingleBlockResponseWithoutPeerCSM(t *testing.T) {
+	l, err := coapNet.NewTCPListener("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer func() { _ = l.Close() }()
+	block, err := blockwise.EncodeBlockOption(blockwise.SZX1024, 0, false)
+	require.NoError(t, err)
+	s := NewServer(options.WithHandlerFunc(func(w *responsewriter.ResponseWriter[*client.Conn], _ *pool.Message) {
+		_ = w.SetResponse(codes.Content, message.TextPlain, bytes.NewReader([]byte("whole")))
+		w.Message().SetOptionUint32(message.Block2, block)
+	}))
+	defer s.Stop()
+	go func() { _ = s.Serve(l) }()
+
+	responses := make(chan string, 1)
+	cc, err := Dial(l.Addr().String(), options.WithHandlerFunc(func(_ *responsewriter.ResponseWriter[*client.Conn], r *pool.Message) {
+		got, _ := r.ReadBody()
+		responses <- string(got)
+	}))
+	require.NoError(t, err)
+	defer func() { _ = cc.Close() }()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	req, err := cc.NewGetRequest(ctx, "/a")
+	require.NoError(t, err)
+	defer cc.ReleaseMessage(req)
+	require.NoError(t, cc.WriteMessage(req))
+	select {
+	case got := <-responses:
+		require.Equal(t, "whole", got)
+	case <-ctx.Done():
+		require.Fail(t, "the response was not delivered")
+	}
+}

@@ -672,7 +672,7 @@ func (cc *Conn) doInternal(req *pool.Message) (_ *pool.Message, err error) {
 //
 // Caller is responsible to release request and response.
 func (cc *Conn) do(req *pool.Message) (*pool.Message, error) {
-	if !cc.peerBlockWiseTranferEnabled.Load() || cc.blockWise == nil {
+	if cc.blockWise == nil {
 		return cc.doInternal(req)
 	}
 	requestContext := req.Context()
@@ -685,11 +685,10 @@ func (cc *Conn) do(req *pool.Message) (*pool.Message, error) {
 		cc.releaseTCPOSCOREBlockwiseConsumer(consumer)
 		req.SetContext(requestContext)
 	}()
-	resp, err := cc.blockWise.Do(req, cc.blockwiseSZX, cc.session.maxMessageSize, cc.RemoteAddr(), cc.doInternal)
-	if err != nil {
-		return nil, err
+	if !cc.peerBlockWiseTranferEnabled.Load() {
+		return cc.blockWise.DoUnsplit(req, cc.RemoteAddr(), cc.doInternal)
 	}
-	return resp, nil
+	return cc.blockWise.Do(req, cc.blockwiseSZX, cc.session.maxMessageSize, cc.RemoteAddr(), cc.doInternal)
 }
 
 func (cc *Conn) writeMessage(req *pool.Message) error {
@@ -3587,6 +3586,32 @@ func (cc *Conn) handleUnmatchedResponse(w *responsewriter.ResponseWriter[*Conn],
 	}
 }
 
+// handledByBlockWise reports whether r goes through block-wise transfer. A
+// message that is a part of a body does also when the peer did not announce
+// Block-Wise-Transfer: the CSM is not protected by OSCORE and may not tell
+// what the peer does, and a part must not be taken for the whole body.
+func (cc *Conn) handledByBlockWise(r *pool.Message) bool {
+	if cc.blockWise == nil {
+		return false
+	}
+	if cc.peerBlockWiseTranferEnabled.Load() {
+		return true
+	}
+	if !codes.IsResponseClassCode(r.Code()) {
+		return r.HasOption(message.Block1) || r.HasOption(message.Block2)
+	}
+	if cc.blockWise.FetchesNotification(r.Token()) {
+		return true
+	}
+	block, err := r.GetOptionUint32(message.Block2)
+	if err != nil {
+		return r.HasOption(message.Block2)
+	}
+	_, num, more, err := blockwise.DecodeBlockOption(block)
+	// The only block of a response is its whole body.
+	return err != nil || num != 0 || more
+}
+
 func (cc *Conn) handle(w *responsewriter.ResponseWriter[*Conn], r *pool.Message) {
 	receivedcontext.Restore(r)
 	markUnprotectedError(r)
@@ -3602,7 +3627,7 @@ func (cc *Conn) handle(w *responsewriter.ResponseWriter[*Conn], r *pool.Message)
 		cc.handleUnmatchedResponse(w, r)
 		return
 	}
-	if cc.blockWise != nil && cc.peerBlockWiseTranferEnabled.Load() {
+	if cc.handledByBlockWise(r) {
 		cc.blockWise.Handle(w, r, cc.blockwiseSZX, cc.Session().maxMessageSize, cc.RemoteAddr(), cc.blockwiseHandle)
 		return
 	}
