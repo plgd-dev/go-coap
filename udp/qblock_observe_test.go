@@ -1203,3 +1203,33 @@ func testQBlockNONFetchBodyCompletes(t *testing.T, observe bool) {
 		t.Fatal(ctx.Err())
 	}
 }
+
+func TestQBlockNONResponseWithCode408Completes(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	responseBody := bytes.Repeat([]byte{1, 2, 3}, 301)
+	router := mux.NewRouter()
+	require.NoError(t, router.Handle("/relay", mux.HandlerFunc(func(w mux.ResponseWriter, _ *mux.Message) {
+		if err := w.SetResponse(codes.RequestEntityIncomplete, message.AppOctets, bytes.NewReader(responseBody)); err != nil {
+			t.Errorf("cannot set response: %v", err)
+		}
+	})))
+	uri := startQObserveEndpoint(t, false, router, func(*client.Conn, *pool.Message) (bool, error) {
+		return false, nil
+	})
+	cc := qDialWithOptions(t, strings.TrimPrefix(uri, "coap://"), false, options.WithQBlockwise(options.QBlockwiseOnly),
+		options.WithBlockwise(true, blockwise.SZX128, time.Second))
+	defer func() { require.NoError(t, cc.Close()) }()
+
+	req, err := cc.NewGetRequest(ctx, "/relay")
+	require.NoError(t, err)
+	defer cc.ReleaseMessage(req)
+	req.SetType(message.NonConfirmable)
+	resp, err := cc.Do(req)
+	require.NoError(t, err)
+	defer cc.ReleaseMessage(resp)
+	require.Equal(t, codes.RequestEntityIncomplete, resp.Code())
+	body, err := resp.ReadBody()
+	require.NoError(t, err)
+	require.Equal(t, responseBody, body)
+}

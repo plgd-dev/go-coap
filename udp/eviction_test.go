@@ -1,7 +1,9 @@
 package udp_test
 
 import (
+	"bytes"
 	"context"
+	"net"
 	"sync"
 	"testing"
 	"time"
@@ -138,4 +140,39 @@ func TestConnIdleSeesRequestsAndObservations(t *testing.T) {
 	require.Never(t, cc.Idle, 100*time.Millisecond, 10*time.Millisecond)
 	require.NoError(t, obs.Cancel(ctx))
 	require.Eventually(t, cc.Idle, time.Second, time.Millisecond)
+}
+
+// A Q-Block request that was acknowledged and waits for its response keeps the
+// connection busy.
+func TestConnIdleSeesAcknowledgedQBlockRequest(t *testing.T) {
+	for name, do := range map[string]func(context.Context, *client.Conn){
+		"Q-Block2": func(ctx context.Context, cc *client.Conn) { _, _ = cc.Get(ctx, "/slow") },
+		"Q-Block1": func(ctx context.Context, cc *client.Conn) {
+			_, _ = cc.Post(ctx, "/slow", message.TextPlain, bytes.NewReader([]byte("body")))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			peer, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+			require.NoError(t, err)
+			defer peer.Close()
+			cc, err := udp.Dial(peer.LocalAddr().String(), options.WithQBlockwise(options.QBlockwiseOnly))
+			require.NoError(t, err)
+			defer cc.Close()
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			go do(ctx, cc)
+			require.NoError(t, peer.SetReadDeadline(time.Now().Add(5*time.Second)))
+			buf := make([]byte, 1500)
+			_, addr, err := peer.ReadFromUDP(buf)
+			require.NoError(t, err)
+			// Only an Empty ACK: a separate response would follow later.
+			_, err = peer.WriteToUDP([]byte{0x60, 0, buf[2], buf[3]}, addr)
+			require.NoError(t, err)
+
+			require.Never(t, cc.Idle, 300*time.Millisecond, 10*time.Millisecond)
+			cancel()
+			require.Eventually(t, cc.Idle, time.Second, time.Millisecond)
+		})
+	}
 }

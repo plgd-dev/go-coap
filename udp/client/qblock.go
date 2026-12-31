@@ -454,6 +454,14 @@ func (r *qBlockRoute) observationEnded() bool {
 	return r.observation != nil && observationinstance.Ended(r.observation)
 }
 
+// hasQBlockRoutes reports whether a Q-Block exchange of this endpoint waits for
+// its response, which has no token handler. Requests of the peer open no route.
+func (cc *Conn) hasQBlockRoutes() bool {
+	cc.qRoutesMu.Lock()
+	defer cc.qRoutesMu.Unlock()
+	return cc.qActiveRoutes > 0
+}
+
 func (cc *Conn) failQBlockRoute(token message.Token, err error) {
 	cc.qRoutesMu.Lock()
 	route := cc.qRoutes[string(token)]
@@ -1546,9 +1554,11 @@ func (cc *Conn) qBlockProbeRate(msg *pool.Message) error {
 // isQBlockRecoveryControl reports a 4.08 or a GET or FETCH for Q-Block2 blocks
 // that carries no Q-Block1 body payload (RFC 9177 Section 10.3.3, Figure 15).
 // A FETCH payload carries Q-Block1 and Q-Block2 and is charged as its body.
+// A 4.08 with Q-Block2 is a payload of a response body, not a report of
+// missing payloads (RFC 9177 Section 5).
 func isQBlockRecoveryControl(msg *pool.Message) bool {
 	if msg.Code() == codes.RequestEntityIncomplete {
-		return true
+		return !msg.HasOption(message.QBlock2)
 	}
 	if (msg.Code() != codes.GET && msg.Code() != codes.FETCH) || !msg.HasOption(message.QBlock2) {
 		return false
