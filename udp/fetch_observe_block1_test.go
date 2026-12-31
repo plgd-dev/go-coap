@@ -3,6 +3,7 @@ package udp_test
 import (
 	"bytes"
 	"context"
+	"net"
 	"sync"
 	"testing"
 	"time"
@@ -109,4 +110,55 @@ func TestFetchObserveRegistrationInBlock1BlocksIsRegistered(t *testing.T) {
 	handled.Lock()
 	defer handled.Unlock()
 	require.Equal(t, [][]byte{query, query}, queries)
+}
+
+// The registration of a body sent in blocks may go on after DoObserve returned,
+// when the caller already uses its body for other data.
+func TestDoObserveDoesNotReadBodyAfterReturn(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		answer func(mid []byte) []byte
+	}{
+		{name: "2.05 with Observe", answer: func(mid []byte) []byte { return []byte{0x61, 0x45, mid[0], mid[1], 1, 0x61, 1} }},
+		{name: "4.04 with Observe", answer: func(mid []byte) []byte { return []byte{0x61, 0x84, mid[0], mid[1], 1, 0x61, 1} }},
+		{name: "Reset", answer: func(mid []byte) []byte { return []byte{0x70, 0, mid[0], mid[1]} }},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			peer, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+			require.NoError(t, err)
+			defer func() { _ = peer.Close() }()
+			require.NoError(t, peer.SetReadDeadline(time.Now().Add(5*time.Second)))
+			cc, err := udp.Dial(peer.LocalAddr().String())
+			require.NoError(t, err)
+			defer func() {
+				_ = cc.Close()
+				<-cc.Done()
+			}()
+
+			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+			defer cancel()
+			body := bytes.Repeat([]byte("A"), 2000)
+			req, err := cc.NewFetchRequest(ctx, "/obs", message.AppJSON, bytes.NewReader(body))
+			require.NoError(t, err)
+			defer cc.ReleaseMessage(req)
+			req.SetObserve(0)
+			req.SetToken(message.Token{1})
+			go func() {
+				block0 := make([]byte, 2048)
+				_, errR := peer.Read(block0)
+				assert.NoError(t, errR)
+				_, errW := peer.WriteTo(test.answer(block0[2:4]), cc.LocalAddr())
+				assert.NoError(t, errW)
+			}()
+			_, _ = cc.DoObserve(req, func(*pool.Message) {})
+			copy(body, bytes.Repeat([]byte("B"), len(body)))
+
+			_, err = peer.WriteTo([]byte{0x51, 0x5f, 0, 1, 1, 0xd1, 14, 0x0e}, cc.LocalAddr()) // NON 2.31, Block1 0/1/1024
+			require.NoError(t, err)
+			block1 := make([]byte, 2048)
+			n, err := peer.Read(block1)
+			require.NoError(t, err)
+			require.True(t, bytes.HasSuffix(block1[:n], bytes.Repeat([]byte("A"), 2000-1024)))
+		})
+	}
 }

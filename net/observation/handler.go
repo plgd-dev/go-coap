@@ -329,7 +329,8 @@ func addFetchObservationRequestTag(req *pool.Message) ([]byte, error) {
 // NewObservation registers an observation with req, which Cancel repeats to
 // deregister. A FETCH request without a Request-Tag is registered with a
 // unique one: it is sent, kept for the block-wise continuations of the
-// notifications and repeated by Cancel, but not left in req.
+// notifications and repeated by Cancel, but not left in req. The body of req is
+// not read after NewObservation returned.
 func (h *Handler[C]) NewObservation(req *pool.Message, observeFunc func(req *pool.Message)) (*Observation[C], error) {
 	return h.NewObservationWithPrepare(req, nil, observeFunc)
 }
@@ -445,7 +446,7 @@ func (h *Handler[C]) newObservation(req *pool.Message, sent, registration messag
 // A response that arrives as the wait ends is taken, so the registration is
 // either accepted with its callback or given up without it.
 func (h *Handler[C]) sendRegistration(req *pool.Message, o *Observation[C], respObservationChan <-chan respObservationMessage) (respObservationMessage, error) {
-	err := h.cc.WriteMessage(req)
+	err := h.writeRegistration(req, o.req.Payload)
 	if err == nil {
 		var resp respObservationMessage
 		resp, err = waitForInitialResponse(req.Context(), h.cc.Context(), respObservationChan)
@@ -482,6 +483,17 @@ func (h *Handler[C]) RegistrationEnd(token message.Token) context.Context {
 		return o.registrationEnd()
 	}
 	return context.Background()
+}
+
+// writeRegistration writes req with payload, the copy of its body that the
+// observation keeps: a Block1 upload may still read the body it was given after
+// NewObservation returned, when the caller already uses its own for other data.
+func (h *Handler[C]) writeRegistration(req *pool.Message, payload []byte) error {
+	if body := req.Body(); body != nil {
+		req.SetBody(bytes.NewReader(payload))
+		defer req.SetBody(body)
+	}
+	return h.cc.WriteMessage(req)
 }
 
 func registrationAccepted(code codes.Code) bool {

@@ -288,3 +288,62 @@ func TestBlockWiseDoWaitsForSendingMessage(t *testing.T) {
 	_, exists := b.getSendingMessageCode(tokenExchangeKey(token), blockProtectionIdentity{}, codes.Empty)
 	require.False(t, exists)
 }
+
+// A request that fits in one message is given to do itself, which works on it
+// without the mutex of the transfer: a reply with its token must not touch it.
+func TestBlockWiseDoDoesNotShareRequestSentInOneMessage(t *testing.T) {
+	for _, tc := range []struct {
+		request, reply codes.Code
+		blockType      message.OptionID
+	}{
+		{request: codes.POST, reply: codes.Continue, blockType: message.Block1},
+		{request: codes.GET, reply: codes.Continue, blockType: message.Block2},
+		{request: codes.GET, reply: codes.Content, blockType: message.Block2},
+	} {
+		t.Run(tc.request.String()+"/"+tc.reply.String(), func(t *testing.T) {
+			cli := newTestClient()
+			b := New(cli, time.Hour, func(err error) { assert.NoError(t, err) }, nil)
+			token := message.Token{1, 2, 3, 4}
+			request := cli.AcquireMessage(context.Background())
+			request.SetCode(tc.request)
+			request.SetToken(token)
+			request.SetBody(bytes.NewReader(make([]byte, 640)))
+
+			_, err := b.Do(request, SZX1024, 65535, nil, func(req *pool.Message) (*pool.Message, error) {
+				block, err := EncodeBlockOption(SZX16, 0, true)
+				require.NoError(t, err)
+				reply := cli.AcquireMessage(context.Background())
+				defer cli.ReleaseMessage(reply)
+				reply.SetCode(tc.reply)
+				reply.SetToken(token)
+				reply.SetOptionUint32(tc.blockType, block)
+				reply.SetBody(bytes.NewReader(make([]byte, 16)))
+				w := responsewriter.New(cli.AcquireMessage(context.Background()), cli)
+				_, err = req.Body().Seek(100, io.SeekStart)
+				require.NoError(t, err)
+
+				handled := make(chan struct{})
+				go func() {
+					defer close(handled)
+					b.Handle(w, reply, SZX1024, 65535, nil, func(*responsewriter.ResponseWriter[*testClient], *pool.Message) {})
+				}()
+				// A transport sets these before it writes the request. The race
+				// detector reports a request that is shared with Handle.
+				req.SetType(message.Confirmable)
+				req.SetMessageID(1)
+				req.SetContext(context.WithoutCancel(req.Context()))
+				<-handled
+
+				position, err := req.Body().Seek(0, io.SeekCurrent)
+				require.NoError(t, err)
+				require.Equal(t, int64(100), position)
+				// 2.31 gets no answer, a block of the response the request for
+				// the next one.
+				require.Equal(t, tc.reply != codes.Continue, w.Message().IsModified())
+				cli.ReleaseMessage(w.Message())
+				return nil, context.Canceled
+			})
+			require.ErrorIs(t, err, context.Canceled)
+		})
+	}
+}

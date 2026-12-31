@@ -1815,7 +1815,12 @@ func (b *BlockWise[C]) doPrepared(r *pool.Message, remoteAddr net.Addr, prepare 
 	r.SetContext(withResponseFailure(r.Context(), failure))
 	defer failure.finish()
 	expire, _ := r.Context().Deadline()
-	sending := newSendingMessage(r)
+	// A request that fits in one message is given to do itself, which reads and
+	// changes it without the mutex of the transfer. So the transfer keeps a copy,
+	// released once the cleanup below has taken it from the transfer.
+	stored := b.cloneMessage(r)
+	defer b.cc.ReleaseMessage(stored)
+	sending := newSendingMessage(stored)
 	sending.trackedRequest = true
 	sending.fail = failure.fail
 	sending.local = true
@@ -1861,7 +1866,9 @@ func (b *BlockWise[C]) doPrepared(r *pool.Message, remoteAddr net.Addr, prepare 
 	}()
 	req, err := prepare()
 	if err == nil && req != r {
-		// Only a body sent in more than one block is uploaded in blocks.
+		// Only a body sent in more than one block is uploaded in blocks. req
+		// has its own copy of the first one, so only the transfer reads the body.
+		stored.SetBody(r.Body())
 		sending.block1.recordFirst(req)
 	}
 	sending.mutex.Unlock()
@@ -6111,9 +6118,12 @@ func (b *BlockWise[C]) failedUploadEnder(r *pool.Message, exchangeKey blockwiseK
 func (b *BlockWise[C]) createContinuation(sending *sendingMessage, r *pool.Message, blockType message.OptionID, block uint32, maxSZX SZX, maxMessageSize uint32) (*pool.Message, bool, error) {
 	if answersNoRequestInFlight(r) {
 		// As in getSentRequestOfResponse: the transfer found may be the one
-		// of a later Do that reuses the token, which r must not advance,
-		// and whose request must not be read, as the Do may be sending it.
+		// of a later Do that reuses the token, which r must not advance.
 		return nil, false, fmt.Errorf("handleSendingMessage: cannot continue sending message for token(%v): %w", r.Token(), errAnswersNoRequestInFlight)
+	}
+	if sending.trackedRequest && !sending.block1.set {
+		// A request sent in one message has no next block.
+		return nil, false, fmt.Errorf("handleSendingMessage: cannot continue sending message for token(%v): %w", r.Token(), errBlock1NotSent)
 	}
 	var sendMessage *pool.Message
 	var more bool
@@ -6927,9 +6937,7 @@ type sentRequestLookup struct {
 // transport dispatched r. That is checked after the lookup, so if it finds
 // the request of a later Do that reuses the token, or none as the Do removed
 // it, r is found released already (see releasedWithoutRequest for a Do whose
-// request expired); and before a request found is copied,
-// which must not happen then: the Do shares it with the transfer as it sends
-// it, without the lock of the transfer.
+// request expired).
 func (b *BlockWise[C]) getSentRequestOfResponse(
 	r *pool.Message, exchangeKey blockwiseKey, token message.Token, remoteAddr net.Addr,
 ) sentRequestLookup {
