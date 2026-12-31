@@ -15,6 +15,11 @@ type ReceivedMessageReaderClient interface {
 	ReleaseMessage(req *pool.Message)
 }
 
+// maxReplacedLoops bounds the handlers that go on running after a new loop took
+// over from theirs, besides those that wait for a slot of a request limit; see
+// ReceivedMessageReader.HandlerLimitReached.
+const maxReplacedLoops = 256
+
 type ReceivedMessageReader[C ReceivedMessageReaderClient] struct {
 	queue chan *pool.Message
 	cc    C
@@ -23,6 +28,9 @@ type ReceivedMessageReader[C ReceivedMessageReaderClient] struct {
 	// waitingHandOffs counts the handlers that replaced the loop by
 	// HandOffBeforeWait and still wait; guarded by private.mutex.
 	waitingHandOffs int
+	// liveLoops counts the loops that have not ended: the current one, and the
+	// replaced ones whose handler still runs; guarded by private.mutex.
+	liveLoops int
 	// afterDequeue, if set, is called by a loop right after it has taken a
 	// message from the queue; tests use it to pause the loop there.
 	afterDequeue func()
@@ -60,6 +68,7 @@ func NewReceivedMessageReader[C ReceivedMessageReaderClient](cc C, queueSize int
 		queue:              make(chan *pool.Message, queueSize),
 		cc:                 cc,
 		maxWaitingHandOffs: max(queueSize, 1),
+		liveLoops:          1,
 		private: struct {
 			mutex           sync.Mutex
 			loopDone        chan struct{}
@@ -228,6 +237,7 @@ func (r *ReceivedMessageReader[C]) TryPush(ctx context.Context, req *pool.Messag
 // If the client is closed, the loop also closes.
 func (r *ReceivedMessageReader[C]) loop(loopDone chan struct{}, readingMessages *atomic.Bool) {
 	defer r.private.loops.Done()
+	defer r.loopEnded()
 	for {
 		// A replaced loop must not read the queue again: select picks a ready
 		// case at random, so with messages queued it could otherwise take one
@@ -277,6 +287,29 @@ func (r *ReceivedMessageReader[C]) loop(loopDone chan struct{}, readingMessages 
 	}
 }
 
+// loopEnded stops counting a loop. It counts also one that ends while it is the
+// current one, as its handler exited its goroutine: that loop can still be
+// replaced later.
+func (r *ReceivedMessageReader[C]) loopEnded() {
+	r.private.mutex.Lock()
+	defer r.private.mutex.Unlock()
+	r.liveLoops--
+}
+
+// HandlerLimitReached reports whether so many handlers run on replaced loops
+// that no further one should start. Replacing the loop lets a handler wait for a
+// message, but the handler then runs beside those of all later messages until
+// it returns, also after its wait has ended: a peer could start any number of
+// them. The loop itself is still replaced, as a handler that runs already
+// could otherwise not get the message it waits for. The hand-offs of
+// HandOffBeforeWait have their own bound, which is added to this one.
+func (r *ReceivedMessageReader[C]) HandlerLimitReached() bool {
+	r.private.mutex.Lock()
+	defer r.private.mutex.Unlock()
+	// One of the loops is the current one.
+	return r.liveLoops > maxReplacedLoops+r.maxWaitingHandOffs
+}
+
 // processReceivedMessage runs the processor for req as an active handler. The
 // handler stops being counted, first as active and then as busy, even if the
 // processor exits its goroutine, so that stopping does not wait for it forever
@@ -319,9 +352,9 @@ func (r *ReceivedMessageReader[C]) TryToReplaceLoop() {
 // it closes.
 //
 // The bound covers only these hand-offs: TryToReplaceLoop, which requests call
-// once sent, is not bounded here. HandOffBeforeWait cannot tell whether the
-// caller runs on the loop, so a caller on another goroutine may replace a busy
-// loop too; the bound applies to it as well.
+// once sent, is not bounded here (see HandlerLimitReached). HandOffBeforeWait
+// cannot tell whether the caller runs on the loop, so a caller on another
+// goroutine may replace a busy loop too; the bound applies to it as well.
 func (r *ReceivedMessageReader[C]) HandOffBeforeWait() (afterWait func()) {
 	r.private.mutex.Lock()
 	defer r.private.mutex.Unlock()
@@ -352,6 +385,7 @@ func (r *ReceivedMessageReader[C]) replaceLoopLocked() bool {
 	readingMessages := atomic.NewBool(true)
 	r.private.loopDone = loopDone
 	r.private.readingMessages = readingMessages
+	r.liveLoops++
 	r.private.loops.Add(1)
 	go r.loop(loopDone, readingMessages)
 	return true

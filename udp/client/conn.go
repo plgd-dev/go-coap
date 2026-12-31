@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/plgd-dev/go-coap/v3/internal/deregistration"
+	"github.com/plgd-dev/go-coap/v3/internal/handlerlimit"
 	"github.com/plgd-dev/go-coap/v3/internal/observationinstance"
 	"github.com/plgd-dev/go-coap/v3/internal/otherexchange"
 	"github.com/plgd-dev/go-coap/v3/internal/protectedtokens"
@@ -982,7 +983,7 @@ func (cc *Conn) initializeQBlockwise(cfg *Config) {
 	limitParallelRequests := limitparallelrequests.New(cfg.LimitClientParallelRequests, cfg.LimitClientEndpointParallelRequests, cc.do, cc.doObserve,
 		limitparallelrequests.WithDestination(cc.RemoteAddr),
 		limitparallelrequests.WithBeforeWait(cc.handOffBeforeWait))
-	cc.observationHandler = observation.NewHandler(cc, cc.separatingOtherExchanges(cc.rememberingHandledRequests(cc.replacingReservedClassReplies(cfg.Handler))), limitParallelRequests.Do)
+	cc.observationHandler = observation.NewHandler(cc, cc.separatingOtherExchanges(cc.limitingHandlers(cc.rememberingHandledRequests(cc.replacingReservedClassReplies(cfg.Handler)))), limitParallelRequests.Do)
 	cc.observationHandler.SetDebug(cc.debug)
 	cc.observationHandler.SetPeerEndpoint(cc.peerEndpoint)
 	cc.Client = client.New(cc, cc.observationHandler, cfg.GetToken, limitParallelRequests)
@@ -2373,6 +2374,10 @@ func (cc *Conn) handleUnmatchedResponse(
 		cc.debugf("udp receive: response observation match=%t", matched)
 	}
 	if !matched && cc.unmatchedResponseHandler != nil {
+		if cc.handlerLimitReached() {
+			cc.errors(fmt.Errorf("cannot handle unmatched response with code %v: %w", code, handlerlimit.ErrTooManyHandlers))
+			return false
+		}
 		matched = cc.unmatchedResponseHandler(rw, rm)
 		if matched && cc.debug != nil {
 			cc.debugf("udp receive: response matched external handler: code=%v type=%v mid=%d token=%x", code, typ, messageID, token)
@@ -2560,6 +2565,16 @@ func (cc *Conn) replacingReservedClassReplies(handler HandlerFunc) HandlerFunc {
 		handler(w, r)
 		replaceReservedClassReply(w, reqIsRequest, cc.RemoteAddr(), cc.errors)
 	}
+}
+
+// limitingHandlers returns handler, wrapped so that it is not called while too
+// many handlers of the connection run (see handlerlimit.Wrap).
+func (cc *Conn) limitingHandlers(handler HandlerFunc) HandlerFunc {
+	return handlerlimit.Wrap(handler, cc.handlerLimitReached, cc.errors)
+}
+
+func (cc *Conn) handlerLimitReached() bool {
+	return cc.receivedMessageReader != nil && cc.receivedMessageReader.HandlerLimitReached()
 }
 
 // separatingOtherExchanges returns handler, wrapped so that a response to a

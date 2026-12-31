@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/plgd-dev/go-coap/v3/internal/handlerlimit"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
@@ -604,5 +605,47 @@ func TestMatchedMIDResponseMustCarryTokenOfRequest(t *testing.T) {
 			cc.handleSpecialMessages(response)
 			require.Equal(t, tt.matched, response.MatchedByMessageID())
 		})
+	}
+}
+
+// The UnmatchedResponseHandler is not called while too many handlers of the
+// connection run, as those that waited for the peer do.
+func TestUnmatchedResponseHandlerIsBounded(t *testing.T) {
+	const queueSize = 2
+	const limit = 256 + queueSize
+	session := newRecordingSession()
+	cfg := DefaultConfig
+	cfg.ReceivedMessageQueueSize = queueSize
+	refused := make(chan error, 1)
+	cfg.Errors = func(err error) { refused <- err }
+	running, release := make(chan struct{}), make(chan struct{})
+	cfg.UnmatchedResponseHandler = func(w *responsewriter.ResponseWriter[*Conn], _ *pool.Message) bool {
+		w.Conn().receivedMessageReader.TryToReplaceLoop()
+		running <- struct{}{}
+		<-release
+		return true
+	}
+	cc := NewConnWithOpts(session, &cfg)
+	defer func() { require.NoError(t, cc.Close()) }()
+	defer close(release)
+	receive := func(mid int) {
+		require.NoError(t, cc.Process(nil, []byte{0x51, byte(codes.Content), byte(mid >> 8), byte(mid), 0xaa}))
+	}
+	for mid := range limit {
+		receive(mid)
+		select {
+		case <-running:
+		case <-time.After(5 * time.Second):
+			require.FailNow(t, "the handler was not called", "response %d", mid)
+		}
+	}
+	receive(limit)
+	select {
+	case err := <-refused:
+		require.ErrorIs(t, err, handlerlimit.ErrTooManyHandlers)
+	case <-running:
+		require.FailNow(t, "the handler was called beyond the limit")
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "the response was not refused")
 	}
 }

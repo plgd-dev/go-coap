@@ -466,6 +466,26 @@ The 4.02 Bad Option diagnostic for a Confirmable UDP/DTLS request is limited so
 the reply is no larger than the triggering datagram. The diagnostic option list
 may therefore be truncated (marked with `,...`) or omitted.
 
+## Handlers that wait for the peer
+
+The handler of a connection normally gets one message after the other. A
+handler that waits for the peer, for example with `Do` or `Ping` on the same
+connection, lets the next messages be handled meanwhile, and then goes on
+beside their handlers until it returns. At most 256 handlers, plus the size of
+the received message queue (`options.WithReceivedMessageQueueSize`), may run
+like that at once on one connection. Further requests are not passed to the
+handler until one of them returns: they get 5.03 (Service Unavailable), and
+`options.WithErrors` gets an error. A message to the handler that is no request
+is dropped, and so is a response to a discovery (a confirmable one is rejected
+with a Reset). Responses that a request of the application waits for, and
+Observe notifications of the application, are still delivered.
+
+A block-wise upload whose last block is refused has to be sent again as a whole.
+A refused Observe deregistration does not reach the handler, so the peer has to
+repeat it once handlers have returned. Goroutines that a function set with
+`options.WithProcessReceivedMessageFunc` starts are not counted: it has to bound
+them itself.
+
 ## Write deadlines and session closure
 
 Server writes use a five-second timeout by default, configurable with

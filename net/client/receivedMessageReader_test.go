@@ -951,3 +951,87 @@ func TestReceivedMessageReaderBusyBalanced(t *testing.T) {
 	require.Zero(t, reader.private.queued.Load())
 	require.True(t, reader.Idle())
 }
+
+type handlerLimitTestClient struct {
+	done    chan struct{}
+	reader  *ReceivedMessageReader[*handlerLimitTestClient]
+	reached chan bool
+	release chan struct{}
+}
+
+func (c *handlerLimitTestClient) Done() <-chan struct{} {
+	return c.done
+}
+
+func (c *handlerLimitTestClient) ProcessReceivedMessage(*pool.Message) {
+	c.reached <- c.reader.HandlerLimitReached()
+	c.reader.TryToReplaceLoop()
+	<-c.release
+}
+
+func (c *handlerLimitTestClient) ReleaseMessage(*pool.Message) {}
+
+// The handlers of replaced loops count for the limit until they return.
+func TestReceivedMessageReaderHandlerLimit(t *testing.T) {
+	const queueSize = 3
+	cc := &handlerLimitTestClient{done: make(chan struct{}), reached: make(chan bool), release: make(chan struct{})}
+	cc.reader = NewReceivedMessageReader(cc, queueSize)
+	push := func() bool {
+		require.True(t, cc.reader.Push(context.Background(), pool.NewMessage(context.Background())))
+		return <-cc.reached
+	}
+	for n := range maxReplacedLoops + queueSize {
+		require.False(t, push(), "handler %d", n)
+	}
+	require.True(t, push())
+	for range 2 {
+		cc.release <- struct{}{}
+	}
+	require.Eventually(t, func() bool { return !cc.reader.HandlerLimitReached() }, 5*time.Second, time.Millisecond)
+	require.False(t, push())
+	close(cc.release)
+	require.Eventually(t, func() bool {
+		cc.reader.private.mutex.Lock()
+		defer cc.reader.private.mutex.Unlock()
+		return cc.reader.liveLoops == 1
+	}, 5*time.Second, time.Millisecond)
+	cc.reader.StopAndWait()
+	close(cc.done)
+}
+
+type exitingTestClient struct {
+	done    chan struct{}
+	entered chan struct{}
+}
+
+func (c *exitingTestClient) Done() <-chan struct{} {
+	return c.done
+}
+
+func (c *exitingTestClient) ProcessReceivedMessage(*pool.Message) {
+	c.entered <- struct{}{}
+	runtime.Goexit()
+}
+
+func (c *exitingTestClient) ReleaseMessage(*pool.Message) {}
+
+// A loop whose handler exited its goroutine does not count for the limit once
+// another loop has replaced it.
+func TestReceivedMessageReaderHandlerLimitAfterGoexit(t *testing.T) {
+	cc := &exitingTestClient{done: make(chan struct{}), entered: make(chan struct{})}
+	reader := NewReceivedMessageReader(cc, 1)
+	liveLoops := func() int {
+		reader.private.mutex.Lock()
+		defer reader.private.mutex.Unlock()
+		return reader.liveLoops
+	}
+	for range 3 {
+		require.True(t, reader.Push(context.Background(), pool.NewMessage(context.Background())))
+		<-cc.entered
+		require.Eventually(t, func() bool { return liveLoops() == 0 }, 5*time.Second, time.Millisecond)
+		reader.TryToReplaceLoop()
+		require.Equal(t, 1, liveLoops())
+	}
+	reader.StopAndWait()
+	close(cc.done)
+}
