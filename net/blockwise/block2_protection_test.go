@@ -3,6 +3,7 @@ package blockwise
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"io"
 	"net"
 	"strconv"
@@ -1559,6 +1560,24 @@ func TestOuterBlockwiseRequestEndsEarlierExchangeOnceVerified(t *testing.T) {
 		handle(s, codes.GET, true)
 		require.Equal(t, codes.RequestEntityIncomplete, s.fetch(message.Token{0x03}, &block1, info).code)
 	})
+}
+
+func TestBlockProtectionIdentityOfInvalidOSCOREOptionsHasFixedSize(t *testing.T) {
+	identityOf := func(values ...[]byte) blockProtectionIdentity {
+		options := make(message.Options, 0, len(values))
+		for _, value := range values {
+			options = append(options, message.Option{ID: message.OSCORE, Value: value})
+		}
+		req := pool.NewMessage(t.Context())
+		req.SetMessage(message.Message{Code: codes.GET, Options: options})
+		return blockProtectionIdentityFor(req)
+	}
+	oversized := identityOf(bytes.Repeat([]byte{0xff}, 60000))
+	repeated := identityOf(make([][]byte, 1000)...)
+	require.Len(t, oversized.rawOption, sha256.Size)
+	require.Len(t, repeated.rawOption, sha256.Size)
+	require.NotEqual(t, oversized, repeated)
+	require.Equal(t, oversized, identityOf(bytes.Repeat([]byte{0xff}, 60000)))
 }
 
 func TestBlock2ConcurrentTransfersRemainScopedToOSCOREIdentity(t *testing.T) {

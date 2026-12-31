@@ -14,6 +14,7 @@ import (
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
+	"github.com/plgd-dev/go-coap/v3/net/oscore"
 	"github.com/plgd-dev/go-coap/v3/net/responsewriter"
 	"github.com/stretchr/testify/require"
 )
@@ -48,6 +49,34 @@ func TestQBlockTransferKeySizeIsIndependentOfRequestOptions(t *testing.T) {
 	require.Len(t, largeQ2Key, len(smallQ2Key))
 	require.NotEqual(t, smallQ2Key, largeQ2Key, "distinct requests must have distinct identities")
 	require.NotEqual(t, smallQ2Key, q2TransferKey(small, otherRemote))
+}
+
+func TestQBlockTransferKeySizeIsIndependentOfOSCOREOptions(t *testing.T) {
+	remote := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5683}
+	longIDContext, err := (oscore.OptionValue{
+		IDContext: bytes.Repeat([]byte{1}, 250), IDContextSet: true,
+	}).MarshalBinary()
+	require.NoError(t, err)
+	repeated := make(message.Options, 1000)
+	for i := range repeated {
+		repeated[i].ID = message.OSCORE
+	}
+	keys := make(map[string]struct{})
+	tests := map[string]message.Options{
+		"none":            nil,
+		"long ID Context": {{ID: message.OSCORE, Value: longIDContext}},
+		"oversized":       {{ID: message.OSCORE, Value: bytes.Repeat([]byte{0xff}, 60000)}},
+		"repeated":        repeated,
+	}
+	for name, options := range tests {
+		request := pool.NewMessage(context.Background())
+		request.SetMessage(message.Message{Code: codes.PUT, Options: options})
+		key := qTransferKey(request, remote, []byte("tag"), false)
+		require.Len(t, key, sha256.Size, name)
+		require.Len(t, qTransferKey(request, remote, nil, true), sha256.Size, name)
+		keys[key] = struct{}{}
+	}
+	require.Len(t, keys, len(tests), "distinct OSCORE options must have distinct identities")
 }
 
 func TestQBlockObserveRegistrationStoresConstantSizeIdentity(t *testing.T) {
