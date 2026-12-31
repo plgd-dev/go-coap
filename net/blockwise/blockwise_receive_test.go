@@ -342,7 +342,7 @@ func TestBlockWiseReceiveBlock1RejectsMixedProtection(t *testing.T) {
 
 			select {
 			case err := <-errorsCh:
-				require.ErrorIs(t, err, ErrMixedProtectionBlock1Transfer)
+				require.ErrorIs(t, err, ErrRequestEntityIncomplete)
 			case <-time.After(time.Second):
 				require.FailNow(t, "mixed-protection transfer was not reported")
 			}
@@ -581,7 +581,7 @@ func TestBlockWiseReceiveOversizedForeignBlockPreservesTransfer(t *testing.T) {
 	token := message.Token{0x51}
 
 	require.Equal(t, codes.Continue, r.sendPostBlockWithIdentity(0, true, token, firstIdentity).code)
-	require.Equal(t, codes.RequestEntityIncomplete,
+	require.Equal(t, codes.RequestEntityTooLarge,
 		r.sendPostBlockWithIdentity(1, true, token, otherIdentity, limit*2).code)
 	require.Empty(t, r.delivered, "foreign block reached the handler")
 
@@ -589,6 +589,93 @@ func TestBlockWiseReceiveOversizedForeignBlockPreservesTransfer(t *testing.T) {
 		"oversized foreign block must not discard the original transfer")
 	require.Len(t, r.delivered, 1)
 	require.Equal(t, []byte("client-a"), r.identities[0].RecipientID)
+}
+
+// TestBlockWiseReceiveBlock1IgnoresTransferOfOtherIdentity checks that a block
+// is answered the same way whether or not another identity has a transfer of a
+// request with the same method and options, and that the transfer goes on.
+func TestBlockWiseReceiveBlock1IgnoresTransferOfOtherIdentity(t *testing.T) {
+	const limit = 4 * testBlock1Size
+	owner := oscore.RequestInfo{Protected: true, RecipientID: []byte("clientA")}
+	other := oscore.RequestInfo{Protected: true, RecipientID: []byte("clientB")}
+	claimed, err := (oscore.OptionValue{
+		PartialIV: partialIVBytes(1), SenderID: owner.RecipientID, SenderIDSet: true,
+	}).MarshalBinary()
+	require.NoError(t, err)
+
+	senders := map[string]func(r *block1Receiver, num int64, token message.Token) codes.Code{
+		"unprotected block": func(r *block1Receiver, num int64, token message.Token) codes.Code {
+			return r.sendPostBlockWithIdentity(num, true, token, oscore.RequestInfo{}).code
+		},
+		"too large unprotected block": func(r *block1Receiver, num int64, token message.Token) codes.Code {
+			return r.sendPostBlockWithIdentity(num, true, token, oscore.RequestInfo{}, 2*limit).code
+		},
+		"block of client B": func(r *block1Receiver, num int64, token message.Token) codes.Code {
+			return r.sendPostBlockWithIdentity(num, true, token, other).code
+		},
+		"too large block of client B": func(r *block1Receiver, num int64, token message.Token) codes.Code {
+			return r.sendPostBlockWithIdentity(num, true, token, other, 2*limit).code
+		},
+		"outer block": func(r *block1Receiver, num int64, token message.Token) codes.Code {
+			return r.sendPostBlockWithOSCOREOption(num, true, token, claimed, 0xff).code
+		},
+	}
+	tokens := []struct {
+		name         string
+		owner, other message.Token
+		requestTag   []byte
+	}{
+		{name: "both without a token"},
+		{name: "both with one token", owner: message.Token{0x21}, other: message.Token{0x21}},
+		{name: "two tokens", owner: message.Token{0x21}, other: message.Token{0x22}},
+		{name: "two tokens with Request-Tag", owner: message.Token{0x21}, other: message.Token{0x22}, requestTag: []byte("upload1")},
+	}
+	for name, send := range senders {
+		for _, token := range tokens {
+			for num := range int64(2) {
+				t.Run(fmt.Sprintf("%v/%v/block %v", name, token.name, num), func(t *testing.T) {
+					run := func(transfer bool) (*block1Receiver, codes.Code, []string) {
+						r := newBlock1Receiver(t, time.Minute)
+						var errs []string
+						r.bw = New(r.cc, time.Minute, func(err error) { errs = append(errs, err.Error()) }, nil)
+						r.bw.SetMaxReassembledPayloadSize(limit)
+						r.requestTag = token.requestTag
+						if transfer {
+							require.Equal(t, codes.Continue, r.sendPostBlockWithIdentity(0, true, token.owner, owner).code)
+						}
+						return r, send(r, num, token.other), errs
+					}
+					_, wantCode, wantErrs := run(false)
+					r, code, errs := run(true)
+					require.Equal(t, wantCode, code)
+					require.Equal(t, wantErrs, errs)
+
+					require.Equal(t, codes.Changed, r.sendPostBlockWithIdentity(1, false, token.owner, owner).code)
+					require.Equal(t, [][]byte{append(
+						bytes.Repeat([]byte{0}, testBlock1Size),
+						bytes.Repeat([]byte{1}, testBlock1Size)...,
+					)}, r.delivered)
+				})
+			}
+		}
+	}
+}
+
+func TestBlockWiseReceiveTokenlessBlock1TransfersOfTwoIdentities(t *testing.T) {
+	owner := oscore.RequestInfo{Protected: true, RecipientID: []byte("client-a")}
+	for name, other := range map[string]oscore.RequestInfo{
+		"without protection": {},
+		"of client B":        {Protected: true, RecipientID: []byte("client-b")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := newBlock1Receiver(t, time.Minute)
+			require.Equal(t, codes.Continue, r.sendPostBlockWithIdentity(0, true, nil, other).code)
+			require.Equal(t, codes.Continue, r.sendPostBlockWithIdentity(0, true, nil, owner).code)
+			require.Equal(t, codes.Changed, r.sendPostBlockWithIdentity(1, false, nil, owner).code)
+			require.Equal(t, codes.Changed, r.sendPostBlockWithIdentity(1, false, nil, other).code)
+			require.Equal(t, []oscore.RequestInfo{owner, other}, r.identities)
+		})
+	}
 }
 
 func TestBlockWiseReceiveBlock1ChangedTokenMatchesSameOSCOREIdentity(t *testing.T) {
@@ -1084,8 +1171,8 @@ func TestBlockWiseReceiveLaterBlockRefusedAsTooLarge(t *testing.T) {
 }
 
 // TestBlockWiseReceiveTooLargeBlockOfOtherIdentityKeepsTransfer checks that a
-// block of another OSCORE identity is refused for its identity even when it
-// is too large, so that it cannot end the transfer of the first identity.
+// block of another OSCORE identity, even a too large one, is refused like a
+// block without a transfer and does not end the transfer of the first identity.
 func TestBlockWiseReceiveTooLargeBlockOfOtherIdentityKeepsTransfer(t *testing.T) {
 	const limit = 2 * testBlock1Size
 	r := newBlock1Receiver(t, time.Minute)
@@ -1099,7 +1186,7 @@ func TestBlockWiseReceiveTooLargeBlockOfOtherIdentityKeepsTransfer(t *testing.T)
 
 	require.Equal(t, codes.RequestEntityIncomplete, r.sendPostBlockWithIdentity(1, true, token, other, 2*limit).code)
 	require.Len(t, errs, 1)
-	require.ErrorIs(t, errs[0], ErrBlock1TransferIdentityMismatch)
+	require.ErrorIs(t, errs[0], ErrRequestEntityIncomplete)
 	require.Empty(t, r.delivered)
 
 	require.Equal(t, codes.Changed, r.sendPostBlockWithIdentity(1, false, token, owner).code,

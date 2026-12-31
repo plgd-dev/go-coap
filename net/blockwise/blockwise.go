@@ -184,10 +184,8 @@ type BlockWise[C Client] struct {
 	sendingReclaimedAt atomic.Int64
 	// sendingTracked counts the stored requests that the application sent,
 	// which do not count against the limit; see sendingMessage.local.
-	sendingTracked  atomic.Int64
-	block1Transfers *transferIndex[block1Position, *messageGuard]
-	// block1Positions supports foreign-identity rejection after an exact miss.
-	block1Positions      *transferIndex[block1PositionWithoutIdentity, *messageGuard]
+	sendingTracked       atomic.Int64
+	block1Transfers      *transferIndex[block1Position, *messageGuard]
 	sendingMessagesCache *cache.Cache[blockwiseKey, *sendingMessage]
 	block2Transfers      *transferIndex[block2Position, *sendingMessage]
 	// block2PayloadTransfers indexes the same transfers by the FETCH payload
@@ -1013,11 +1011,6 @@ type block1Position struct {
 	identity    blockProtectionIdentity
 }
 
-type block1PositionWithoutIdentity struct {
-	matchingKey blockwiseKey
-	received    int64
-}
-
 type block2Position struct {
 	matchingKey blockwiseKey
 	identity    blockProtectionIdentity
@@ -1114,7 +1107,6 @@ func New[C Client](
 		receivingMessagesCache:           receivingMessagesCache,
 		receivingMessagesCacheMaxEntries: atomic.NewInt64(DefaultReceivingMessagesCacheMaxEntries),
 		block1Transfers:                  newTransferIndex[block1Position](receivingMessagesCache),
-		block1Positions:                  newTransferIndex[block1PositionWithoutIdentity](receivingMessagesCache),
 		sendingMessagesCache:             sendingMessagesCache,
 		sendingMessagesCacheMaxEntries:   atomic.NewInt64(DefaultSendingMessagesCacheMaxEntries),
 		block2Transfers:                  newTransferIndex[block2Position](sendingMessagesCache),
@@ -1638,16 +1630,11 @@ func (b *BlockWise[C]) setReceived(exchangeKey blockwiseKey, mg *messageGuard, r
 		received:    received,
 		identity:    mg.identity,
 	})
-	b.block1Positions.move(exchangeKey, mg, block1PositionWithoutIdentity{
-		matchingKey: mg.matchingKey,
-		received:    received,
-	})
 }
 
 func (b *BlockWise[C]) deleteReceivedMessage(exchangeKey blockwiseKey) {
 	if element, loaded := b.receivingMessagesCache.LoadAndDelete(exchangeKey); loaded {
 		b.block1Transfers.remove(exchangeKey, element.Data())
-		b.block1Positions.remove(exchangeKey, element.Data())
 		element.Data().endRemovedFetch()
 	}
 }
@@ -1679,7 +1666,6 @@ func (b *BlockWise[C]) deleteReceivedMessageIf(exchangeKey blockwiseKey, remove 
 	})
 	if removed != nil {
 		b.block1Transfers.remove(exchangeKey, removed)
-		b.block1Positions.remove(exchangeKey, removed)
 		removed.endRemovedFetch()
 	}
 }
@@ -2498,7 +2484,12 @@ func getMessageExchangeKeyWithKeys(r *pool.Message, keys *requestKeys) (blockwis
 	if len(r.Token()) == 0 {
 		// Without a token, the request itself identifies the transfer, so tokenless
 		// requests for different resources from one endpoint do not share state.
-		return keys.matchingKey(), nil
+		requestKey := keys.matchingKey()
+		if isBodyMethod(keys.code) {
+			// The key also identifies Block1 state, see getRequestExchangeMatchingKey.
+			requestKey = scopeExchangeKeyToIdentity(requestKey, blockProtectionIdentityFor(r))
+		}
+		return requestKey, nil
 	}
 	// Token reuse must not alias cached responses for different requests.
 	// Block2 continuations omit Observe (RFC 7959 §2.4), so it is not part of
@@ -2713,6 +2704,10 @@ func getSendingMatch(keys *requestKeys, response *pool.Message, identity blockPr
 	}
 }
 
+// resolveBlock1ExchangeKey returns the key of the transfer that r, a Block1
+// block, belongs to. It only looks for transfers of the identity of r: the key
+// is derived from the decrypted method and options, so the answer to a block of
+// another identity must not depend on whether such a transfer exists.
 func (b *BlockWise[C]) resolveBlock1ExchangeKey(r *pool.Message, remoteAddr net.Addr, exchangeKey blockwiseKey, keys *requestKeys) (blockwiseKey, error) {
 	if !isBodyMethod(r.Code()) || !r.HasOption(message.Block1) {
 		return exchangeKey, nil
@@ -2728,28 +2723,17 @@ func (b *BlockWise[C]) resolveBlock1ExchangeKey(r *pool.Message, remoteAddr net.
 	if err != nil {
 		return exchangeKey, err
 	}
-	if num == 0 {
+	if num == 0 || !r.HasOption(message.RequestTag) {
+		// A continuation without a Request-Tag must not join a transfer of another
+		// token (RFC 9175 §3).
 		return exchangeKey, nil
 	}
-	expectedOffset := num * szx.Size()
-	requestKey := keys.matchingKey()
-	if r.HasOption(message.RequestTag) {
-		foundKey, matches := b.findMatchingBlock1Transfer(requestKey, expectedOffset, blockProtectionIdentityFor(r))
-		if matches > 1 {
-			return blockwiseKey{}, errors.New("cannot identify Block1 continuation: multiple transfers match")
-		}
-		if matches == 1 {
-			return foundKey, nil
-		}
+	foundKey, matches := b.findMatchingBlock1Transfer(keys.matchingKey(), num*szx.Size(), blockProtectionIdentityFor(r))
+	if matches > 1 {
+		return blockwiseKey{}, errors.New("cannot identify Block1 continuation: multiple transfers match")
 	}
-	foreignKey, foreignMatches := b.findForeignBlock1Transfer(requestKey, expectedOffset, blockProtectionIdentityFor(r))
-	if foreignMatches > 1 {
-		return blockwiseKey{}, errors.New("cannot identify foreign Block1 continuation: multiple transfers match")
-	}
-	if foreignMatches == 1 {
-		// Route the foreign block to the existing guard so processReceivedBlock
-		// rejects its identity without discarding the original transfer.
-		return foreignKey, nil
+	if matches == 1 {
+		return foundKey, nil
 	}
 	return exchangeKey, nil
 }
@@ -2771,29 +2755,6 @@ func (b *BlockWise[C]) findMatchingBlock1Transfer(
 			received:    guard.received.Load(),
 			identity:    guard.identity,
 		}
-	})
-}
-
-func (b *BlockWise[C]) findForeignBlock1Transfer(
-	requestKey blockwiseKey,
-	expectedOffset int64,
-	identity blockProtectionIdentity,
-) (blockwiseKey, int) {
-	// Only route a foreign fragment to an existing guard when it targets the
-	// guard's next expected offset. Other offsets are ordinary missing-block
-	// requests and must not be used to select (or disturb) another transfer.
-	// A transfer of the request's own identity is never foreign: an untagged
-	// continuation must not join it (RFC 9175 §3).
-	return b.block1Positions.findAcceptedWithCurrentPosition(block1PositionWithoutIdentity{
-		matchingKey: requestKey,
-		received:    expectedOffset,
-	}, func(guard *messageGuard) block1PositionWithoutIdentity {
-		return block1PositionWithoutIdentity{
-			matchingKey: guard.matchingKey,
-			received:    guard.received.Load(),
-		}
-	}, func(guard *messageGuard) bool {
-		return guard.identity != identity
 	})
 }
 
@@ -7408,7 +7369,6 @@ func (b *BlockWise[C]) getOrCreateReceivedMessageGuard(r *pool.Message, block re
 			return
 		}
 		b.block1Transfers.remove(exchangeKey, d)
-		b.block1Positions.remove(exchangeKey, d)
 		if sending != nil {
 			b.deleteSendingMessageIfCurrent(d.sendingKey, sending)
 		}
@@ -7433,10 +7393,6 @@ func (b *BlockWise[C]) getOrCreateReceivedMessageGuard(r *pool.Message, block re
 			matchingKey: matchingKey,
 			received:    mg.received.Load(),
 			identity:    identity,
-		})
-		b.block1Positions.insert(exchangeKey, mg, block1PositionWithoutIdentity{
-			matchingKey: matchingKey,
-			received:    mg.received.Load(),
 		})
 	}
 	return mg, true, nil

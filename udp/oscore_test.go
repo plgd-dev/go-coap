@@ -235,7 +235,7 @@ func TestOSCOREPlaintextAllowedRejectsMixedProtectionBlock1(t *testing.T) {
 
 	select {
 	case serverErr := <-serverErrors:
-		require.ErrorIs(t, serverErr, blockwise.ErrMixedProtectionBlock1Transfer)
+		require.ErrorIs(t, serverErr, blockwise.ErrRequestEntityIncomplete)
 	case info := <-handlerRequests:
 		require.Failf(t, "mixed-protection transfer reached handler", "RequestInfo.Protected=%t", info.Protected)
 	case <-time.After(3 * time.Second):

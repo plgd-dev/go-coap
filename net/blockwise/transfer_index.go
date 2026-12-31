@@ -97,15 +97,9 @@ func (i *transferIndex[P, T]) findAccepted(accept func(T) bool, positions ...P) 
 }
 
 func (i *transferIndex[P, T]) findWithCurrentPosition(position P, currentPosition func(T) P) (blockwiseKey, int) {
-	return i.findAcceptedWithCurrentPosition(position, currentPosition, nil)
-}
-
-// findAcceptedWithCurrentPosition is findWithCurrentPosition counting only
-// the transfers that accept, if not nil, reports true for.
-func (i *transferIndex[P, T]) findAcceptedWithCurrentPosition(position P, currentPosition func(T) P, accept func(T) bool) (blockwiseKey, int) {
 	i.mutex.Lock()
 	defer i.mutex.Unlock()
-	return i.findLocked(position, currentPosition, accept)
+	return i.findLocked(position, currentPosition, nil)
 }
 
 // findLocked is find for one position, counting only the transfers that
