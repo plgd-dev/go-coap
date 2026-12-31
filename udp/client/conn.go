@@ -2210,8 +2210,12 @@ func (cc *Conn) handleQDiscovery(w *responsewriter.ResponseWriter[*Conn], probeS
 }
 
 func (cc *Conn) handleResponse(rw *responsewriter.ResponseWriter[*Conn], rm *pool.Message) bool {
+	awaited := cc.awaitsOSCOREVerification(rm)
 	if !cc.unprotectIncomingOSCOREResponse(rm) {
 		return false
+	}
+	if awaited && cc.takeVerifiedQBlockResponse(rm) {
+		return true
 	}
 	if codes.IsResponseClassCode(rm.Code()) {
 		return cc.handleResponseClass(rw, rm)
@@ -2233,8 +2237,12 @@ func (cc *Conn) handleUnpairedBlock2Response(
 	rw *responsewriter.ResponseWriter[*Conn],
 	rm *pool.Message,
 ) bool {
+	awaited := cc.awaitsOSCOREVerification(rm)
 	if !cc.unprotectIncomingOSCOREResponse(rm) {
 		return false
+	}
+	if awaited && cc.takeVerifiedQBlockResponse(rm) {
+		return true
 	}
 	if !codes.IsResponseClassCode(rm.Code()) {
 		return cc.observationHandler.HandleNotificationOrNext(rw, rm)

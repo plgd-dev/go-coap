@@ -25,11 +25,15 @@ import (
 	"github.com/plgd-dev/go-coap/v3/options/config"
 	"github.com/plgd-dev/go-coap/v3/udp"
 	"github.com/plgd-dev/go-coap/v3/udp/client"
+	"github.com/plgd-dev/go-coap/v3/udp/coder"
 	"github.com/plgd-dev/go-coap/v3/udp/server"
 	"github.com/stretchr/testify/require"
 )
 
 var oscoreTestBody = bytes.Repeat([]byte("genuine "), 320)
+
+// oscoreTestSmallPath is the resource with a body of 8 bytes.
+const oscoreTestSmallPath = "/small"
 
 // oscoreTestHandlerFunc answers GET with a body of several blocks, or of one for
 // /small, and POST with the body it got.
@@ -42,7 +46,7 @@ func oscoreTestHandlerFunc(t *testing.T, w *responsewriter.ResponseWriter[*clien
 			return
 		}
 		body, code = got, codes.Changed
-	} else if path, err := r.Path(); err == nil && path == "/small" {
+	} else if path, err := r.Path(); err == nil && path == oscoreTestSmallPath {
 		body = body[:8]
 	}
 	if err := w.SetResponse(code, message.AppOctets, bytes.NewReader(body)); err != nil {
@@ -191,7 +195,7 @@ func TestOSCOREUDPPlaintextResponseWithoutExchangeIsNotDelivered(t *testing.T) {
 						}
 						return
 					} else if err == nil && !strings.HasPrefix(mode.name, "inner") {
-						r.MustSetPath("/small")
+						r.MustSetPath(oscoreTestSmallPath)
 					}
 					oscoreTestHandlerFunc(t, w, r)
 				}),
@@ -209,7 +213,7 @@ func TestOSCOREUDPPlaintextResponseWithoutExchangeIsNotDelivered(t *testing.T) {
 			defer cancel()
 
 			t.Run("GET of one block", func(t *testing.T) {
-				resp, getErr := cc.Get(ctx, "/small")
+				resp, getErr := cc.Get(ctx, oscoreTestSmallPath)
 				requireGenuineBody(t, cc, resp, getErr, oscoreTestBody[:8])
 			})
 			if !outer {
@@ -308,7 +312,7 @@ func TestOSCOREUDPOuterBlockwisePlaintextBlockBeforeVerifiedResponse(t *testing.
 	defer func() { require.NoError(t, cc.Close()) }()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	resp, err := cc.Get(ctx, "/small")
+	resp, err := cc.Get(ctx, oscoreTestSmallPath)
 	requireGenuineBody(t, cc, resp, err, oscoreTestBody[:8])
 	require.Eventually(t, func() bool { return injector.Refused() == 1 }, 5*time.Second, time.Millisecond)
 }
@@ -494,6 +498,247 @@ func TestOSCOREUDPUnprotectedErrorIsMarkedWithReplacedContext(t *testing.T) {
 			defer cc.ReleaseMessage(resp)
 			require.Equal(t, codes.Unauthorized, resp.Code())
 			require.True(t, oscore.IsUnprotectedError(resp.Context()))
+		})
+	}
+}
+
+// A Q-Block transfer takes a response with an outer Block option without
+// reassembling it, so it must verify a response that only claims to be
+// protected. The genuine response that follows still answers the request.
+func TestOSCOREUDPQBlockRefusesUnverifiedOuterBlock(t *testing.T) {
+	for _, block := range []message.OptionID{message.Block1, message.Block2} {
+		for _, size := range []int{8, len(oscoreTestBody)} {
+			t.Run(fmt.Sprintf("%v/%d", block, size), func(t *testing.T) {
+				_, address := startOSCOREUDPServer(t,
+					options.WithOSCORE(newUDPOSCOREProcessor(t, "server", "client", false)),
+					options.WithQBlockwise(options.QBlockwiseOnly),
+					options.WithHandlerFunc(func(w *responsewriter.ResponseWriter[*client.Conn], r *pool.Message) {
+						oscoreTestHandlerFunc(t, w, r)
+					}))
+				relay := startForgingRelay(t, address, message.Options{{ID: message.OSCORE}, {ID: block}})
+				refused := make(chan struct{}, 64)
+				cc, err := udp.Dial(relay,
+					options.WithOSCORE(newUDPOSCOREProcessor(t, "client", "server", false)),
+					options.WithOSCOREOuterBlockwise(), options.WithQBlockwise(options.QBlockwiseOnly),
+					options.WithErrors(func(err error) {
+						if strings.Contains(err.Error(), "cannot unprotect") {
+							select {
+							case refused <- struct{}{}:
+							default:
+							}
+						}
+					}))
+				require.NoError(t, err)
+				defer func() { require.NoError(t, cc.Close()) }()
+				ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+				defer cancel()
+				body := oscoreTestBody[:size]
+				resp, err := cc.Post(ctx, "/", message.AppOctets, bytes.NewReader(body))
+				requireGenuineBody(t, cc, resp, err, body)
+				// The error is reported on another goroutine.
+				select {
+				case <-refused:
+				case <-ctx.Done():
+					require.Fail(t, "no forged response was refused")
+				}
+			})
+		}
+	}
+}
+
+// startForgingRelay relays between one client and the server at address. Before
+// it forwards a request, it answers it with a 2.04 with options, without a key.
+func startForgingRelay(t *testing.T, address string, options message.Options) string {
+	t.Helper()
+	return startRelay(t, address, func(request message.Message) *message.Message {
+		return &message.Message{
+			Type: message.NonConfirmable, Code: codes.Changed, MessageID: request.MessageID ^ 0x5555,
+			Token: request.Token, Options: options, Payload: []byte("forged"),
+		}
+	}, func(message.Message) message.Options { return nil })
+}
+
+// startRelay relays between one client and the server at address. Before it
+// forwards a request, it answers it with the message that forge returns, if any.
+// It adds the options that extra returns to a response.
+func startRelay(
+	t *testing.T, address string, forge func(message.Message) *message.Message, extra func(message.Message) message.Options,
+) string {
+	t.Helper()
+	front, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	require.NoError(t, err)
+	serverAddr, err := net.ResolveUDPAddr("udp4", address)
+	require.NoError(t, err)
+	back, err := net.DialUDP("udp4", nil, serverAddr)
+	require.NoError(t, err)
+	var peer atomic.Pointer[net.UDPAddr]
+	var wg sync.WaitGroup
+	decode := func(datagram []byte) (message.Message, bool) {
+		msg := message.Message{Options: make(message.Options, 0, 16)}
+		_, errD := coder.DefaultCoder.Decode(datagram, &msg)
+		return msg, errD == nil
+	}
+	send := func(msg message.Message, to *net.UDPAddr) {
+		out := make([]byte, 4*1024)
+		size, errE := coder.DefaultCoder.Encode(msg, out)
+		if errE != nil {
+			t.Errorf("encode: %v", errE)
+			return
+		}
+		_, _ = front.WriteToUDP(out[:size], to)
+	}
+	wg.Go(func() {
+		buf := make([]byte, 64*1024)
+		for {
+			n, from, errR := front.ReadFromUDP(buf)
+			if errR != nil {
+				return
+			}
+			peer.Store(from)
+			if request, ok := decode(buf[:n]); ok && codes.IsRequestClassCode(request.Code) {
+				if forged := forge(request); forged != nil {
+					send(*forged, from)
+				}
+			}
+			_, _ = back.Write(buf[:n])
+		}
+	})
+	wg.Go(func() {
+		buf := make([]byte, 64*1024)
+		for {
+			n, errR := back.Read(buf)
+			if errR != nil {
+				return
+			}
+			if response, ok := decode(buf[:n]); ok && codes.IsResponseClassCode(response.Code) {
+				if added := extra(response); len(added) > 0 {
+					response.Options = append(response.Options, added...)
+					slices.SortStableFunc(response.Options, func(a, b message.Option) int { return int(a.ID) - int(b.ID) })
+					send(response, peer.Load())
+					continue
+				}
+			}
+			_, _ = front.WriteToUDP(buf[:n], peer.Load())
+		}
+	})
+	t.Cleanup(func() {
+		require.NoError(t, front.Close())
+		require.NoError(t, back.Close())
+		wg.Wait()
+	})
+	return front.LocalAddr().String()
+}
+
+// startQBlockObserveServer starts a server that accepts observations. The
+// function that it sends on the channel notifies the observer with a body in
+// several Q-Block2 blocks.
+func startQBlockObserveServer(t *testing.T, mode options.QBlockwiseMode) (string, <-chan func()) {
+	t.Helper()
+	notify := make(chan func(), 1)
+	_, address := startOSCOREUDPServer(t,
+		options.WithOSCORE(newUDPOSCOREProcessor(t, "server", "client", false)),
+		options.WithQBlockwise(mode),
+		options.WithHandlerFunc(func(w *responsewriter.ResponseWriter[*client.Conn], r *pool.Message) {
+			observe, err := r.Observe()
+			oscoreTestHandlerFunc(t, w, r)
+			if err != nil || observe != 0 {
+				return
+			}
+			w.Message().SetObserve(1)
+			cc, token, ctx := w.Conn(), slices.Clone(r.Token()), context.WithoutCancel(r.Context())
+			notify <- func() {
+				n := cc.AcquireMessage(ctx)
+				defer cc.ReleaseMessage(n)
+				n.SetCode(codes.Content)
+				n.SetToken(token)
+				n.SetObserve(2)
+				n.SetContentFormat(message.AppOctets)
+				n.SetBody(bytes.NewReader(oscoreTestBody))
+				if errW := cc.WriteMessage(n); errW != nil {
+					t.Errorf("notify: %v", errW)
+				}
+			}
+		}))
+	return address, notify
+}
+
+// observeBodies observes path. It sends the bodies of the notifications on the
+// channel.
+func observeBodies(ctx context.Context, t *testing.T, cc *client.Conn, path string) <-chan string {
+	t.Helper()
+	bodies := make(chan string, 16)
+	_, err := cc.Observe(ctx, path, func(n *pool.Message) {
+		body, errR := n.ReadBody()
+		if errR != nil {
+			t.Errorf("read notification: %v", errR)
+		}
+		bodies <- string(body)
+	})
+	require.NoError(t, err)
+	return bodies
+}
+
+func requireNextBody(ctx context.Context, t *testing.T, bodies <-chan string, want []byte) {
+	t.Helper()
+	select {
+	case body := <-bodies:
+		require.Equal(t, string(want), body)
+	case <-ctx.Done():
+		require.Fail(t, "the notification did not arrive")
+	}
+}
+
+// Anyone on the path can add an outer Block option to a block of a protected
+// notification. The block still belongs to its Q-Block2 body, and is not the
+// whole one.
+func TestOSCOREUDPQBlockNotificationWithAddedOuterBlock(t *testing.T) {
+	for _, block := range []message.OptionID{message.Block1, message.Block2} {
+		for _, path := range []string{"/", oscoreTestSmallPath} {
+			t.Run(fmt.Sprintf("%v%v", block, path), func(t *testing.T) {
+				address, notify := startQBlockObserveServer(t, options.QBlockwiseOnly)
+				relay := startRelay(t, address, func(message.Message) *message.Message { return nil },
+					func(message.Message) message.Options { return message.Options{{ID: block}} })
+				cc, err := udp.Dial(relay, options.WithOSCORE(newUDPOSCOREProcessor(t, "client", "server", false)),
+					options.WithOSCOREOuterBlockwise(), options.WithQBlockwise(options.QBlockwiseOnly))
+				require.NoError(t, err)
+				defer func() { require.NoError(t, cc.Close()) }()
+				ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+				defer cancel()
+				bodies := observeBodies(ctx, t, cc, path)
+				first := oscoreTestBody
+				if path == oscoreTestSmallPath {
+					first = first[:8]
+				}
+				requireNextBody(ctx, t, bodies, first)
+				(<-notify)()
+				requireNextBody(ctx, t, bodies, oscoreTestBody)
+			})
+		}
+	}
+}
+
+// The inner blocks of a protected Q-Block transfer are verified on receipt, also
+// by a client with Outer Block-wise, so its transfers and notifications go on.
+func TestOSCOREUDPQBlockWithOuterBlockwise(t *testing.T) {
+	for _, mode := range []options.QBlockwiseMode{options.QBlockwiseAuto, options.QBlockwiseOnly} {
+		t.Run(fmt.Sprintf("mode=%v", mode), func(t *testing.T) {
+			address, notify := startQBlockObserveServer(t, mode)
+			cc, err := udp.Dial(address, options.WithOSCORE(newUDPOSCOREProcessor(t, "client", "server", false)),
+				options.WithOSCOREOuterBlockwise(), options.WithQBlockwise(mode))
+			require.NoError(t, err)
+			defer func() { require.NoError(t, cc.Close()) }()
+			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+			defer cancel()
+
+			resp, err := cc.Post(ctx, "/", message.AppOctets, bytes.NewReader(oscoreTestBody))
+			requireGenuineBody(t, cc, resp, err, oscoreTestBody)
+			resp, err = cc.Get(ctx, "/")
+			requireGenuineBody(t, cc, resp, err, oscoreTestBody)
+
+			bodies := observeBodies(ctx, t, cc, oscoreTestSmallPath)
+			requireNextBody(ctx, t, bodies, oscoreTestBody[:8])
+			(<-notify)()
+			requireNextBody(ctx, t, bodies, oscoreTestBody)
 		})
 	}
 }

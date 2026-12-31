@@ -1842,7 +1842,7 @@ func TestQBlockObservationUnprotectedErrorKeepsSequence(t *testing.T) {
 	require.Equal(t, sequence, got, "an unprotected error must not change the order of notifications")
 }
 
-func TestQBlockUnprotectedErrorStartsNoNotificationTransfer(t *testing.T) {
+func TestQBlockUnauthenticatedResponseStartsNoNotificationTransfer(t *testing.T) {
 	cc, _ := newTestConnWithSession(t)
 	cc.qBlockwiseMode = blockwise.QBlockwiseOnly
 	cc.blockWise = blockwise.New(cc, time.Second, func(error) {}, nil)
@@ -1882,6 +1882,19 @@ func TestQBlockUnprotectedErrorStartsNoNotificationTransfer(t *testing.T) {
 	forged.SetOptionUint32(message.QBlock2, option)
 	require.False(t, cc.startQBlockNotification(forged),
 		"an unprotected OSCORE error must not start a Q-Block2 notification transfer")
+
+	// Nor does a response that Outer Block-wise has not verified yet.
+	_, protected, _ := newOSCOREControlMessageTestConn(t)
+	cc.oscoreProcessor, cc.oscoreOuterBlockwise = protected.oscoreProcessor, true
+	unverified := cc.AcquireMessage(ctx)
+	defer cc.ReleaseMessage(unverified)
+	unverified.SetCode(codes.Content)
+	unverified.SetToken(req.Token())
+	unverified.SetObserve(3)
+	unverified.SetOptionBytes(message.OSCORE, nil)
+	unverified.SetOptionUint32(message.QBlock2, option)
+	require.False(t, cc.startQBlockNotification(unverified),
+		"only an inner Q-Block2 option of a verified response counts")
 }
 
 // The debug log of an unprotected OSCORE error that a full route gave up is

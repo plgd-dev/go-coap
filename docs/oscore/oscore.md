@@ -900,6 +900,9 @@ timeouts, and response-size limits.
   protocol (RFC 9177); TCP/TLS use reliable-transport Blockwise instead.
   UDP integration tests cover protected Q-Block2 Observe fragment loss,
   recovery, reordering, and duplication.
+  A Q-Block transfer does not reassemble responses that a proxy splits in
+  Outer Blockwise blocks: a block of one cannot be verified alone and is
+  dropped, so the request ends with its context.
 - Pre-established unicast contexts only. Group OSCORE, automatic context
   establishment (including EDHOC), and multicast OSCORE are unsupported. The
   `net/oscore/proxy` package provides only the minimal forwarding scope above;

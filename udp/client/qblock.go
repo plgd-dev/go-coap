@@ -570,6 +570,12 @@ func (cc *Conn) routeQBlockResponse(msg *pool.Message) bool {
 		cc.qBlockPeerProgress()
 		return false
 	}
+	// The route takes a response without block-wise reassembly, after which
+	// Outer Block-wise verifies it otherwise, so it is verified here. It is
+	// dropped when that fails: the request still waits for its response.
+	if msg.HasOption(message.OSCORE) && !cc.unprotectIncomingOSCOREResponse(msg) {
+		return true
+	}
 	cc.qBlockPeerProgress()
 	// The error and debug callbacks may receive from the route or close it:
 	// they are called without route.mu.
@@ -975,11 +981,21 @@ func (cc *Conn) expireOSCOREObservationExchangesLocked(key string, observation a
 	}
 }
 
+// takeVerifiedQBlockResponse gives msg, a response that OSCORE verified only
+// after block-wise handled it, to the Q-Block transfer that it belongs to. Its
+// Q-Block2 option could not be read before. Without this, a block with an outer
+// Block option, which anyone on the path can add, would be taken for the whole
+// representation.
+func (cc *Conn) takeVerifiedQBlockResponse(msg *pool.Message) bool {
+	return msg.HasOption(message.QBlock2) && (cc.routeQBlockResponse(msg) || cc.startQBlockNotification(msg))
+}
+
 func (cc *Conn) startQBlockNotification(msg *pool.Message) bool {
 	if !cc.qBlockAllowed() || msg.Code() < codes.Created || !msg.HasOption(message.QBlock2) ||
-		oscore.IsUnprotectedError(msg.Context()) {
+		oscore.IsUnprotectedError(msg.Context()) || cc.awaitsOSCOREVerification(msg) {
 		// An unprotected OSCORE error starts no transfer: the observation
-		// ignores it.
+		// ignores it. Nor does a response that is not verified yet, as only an
+		// inner Q-Block2 option counts (see takeVerifiedQBlockResponse).
 		return false
 	}
 	req, szx, consume := cc.qBlockNotificationRequest(msg)
