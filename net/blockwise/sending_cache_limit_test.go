@@ -10,6 +10,7 @@ import (
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
+	"github.com/plgd-dev/go-coap/v3/net/oscore"
 	"github.com/plgd-dev/go-coap/v3/net/responsewriter"
 	"github.com/plgd-dev/go-coap/v3/pkg/cache"
 	"github.com/stretchr/testify/require"
@@ -675,6 +676,174 @@ func TestSeparateResponseOfHandlerIsStoredAgainstItsReservation(t *testing.T) {
 
 	// Once the handler returned, the reservation no longer covers it.
 	require.ErrorIs(t, writeSeparate(token), ErrSendingMessagesCacheFull)
+}
+
+// With Outer Block-wise, the transport verifies a request only in its handler,
+// so the separate response has an identity that the request did not have yet
+// when its entry was reserved.
+func TestSeparateResponseToOuterBlockwiseRequestIsStoredAgainstItsReservation(t *testing.T) {
+	bw := newLimitedSendingBlockWise(t, 1)
+	remote := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 6), Port: 5683}
+	token := message.Token{0x08}
+	info := oscore.RequestInfo{Protected: true, RecipientID: []byte("client")}
+	option, err := (oscore.OptionValue{PartialIV: []byte{1}, SenderID: info.RecipientID, SenderIDSet: true}).MarshalBinary()
+	require.NoError(t, err)
+
+	req := bw.cc.AcquireMessage(t.Context())
+	defer bw.cc.ReleaseMessage(req)
+	req.SetCode(codes.POST)
+	req.SetToken(token)
+	req.SetOptionBytes(message.OSCORE, option)
+	req.SetBody(bytes.NewReader([]byte("q")))
+	w := responsewriter.New(bw.cc.AcquireMessage(t.Context()), bw.cc)
+	defer func() { bw.cc.ReleaseMessage(w.Message()) }()
+	handled := false
+	bw.Handle(w, req, SZX16, 1024, remote, func(*responsewriter.ResponseWriter[*testClient], *pool.Message) {
+		handled = true
+		resp := bw.cc.AcquireMessage(oscore.ContextWithRequestInfo(t.Context(), info))
+		defer bw.cc.ReleaseMessage(resp)
+		resp.SetCode(codes.Changed)
+		resp.SetToken(token)
+		resp.SetBody(bytes.NewReader(make([]byte, 2*SZX16.Size())))
+		// The request holds the only entry, which its response takes.
+		require.NoError(t, bw.WriteMessage(resp, SZX16, 1024, remote, func(m *pool.Message) error {
+			bw.cc.ReleaseMessage(m)
+			return nil
+		}))
+	})
+	require.True(t, handled)
+	require.Zero(t, bw.sendingReservations.Load())
+}
+
+// A client that gave up a response stored by WriteMessage may reuse its token.
+// The request in outer block-wise blocks removes that response only once it is
+// verified, so until then the entry of the response stands for its own.
+func TestOuterBlockwiseRequestMayUseTheEntryItReplaces(t *testing.T) {
+	remote := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 6), Port: 5683}
+	stored, other := message.Token{0x08}, message.Token{0x09}
+	client, otherClient := []byte("client"), []byte("other")
+	for _, test := range []struct {
+		name     string
+		token    message.Token
+		sender   []byte
+		verified bool
+		block2   bool
+		handled  bool
+	}{
+		{name: "token of the entry", token: stored, sender: client, verified: true, handled: true},
+		{name: "token of the entry, Block2 continuation", token: stored, sender: client, verified: true, block2: true, handled: true},
+		{name: "token of the entry, not verified", token: stored, sender: client, handled: true},
+		{name: "other token", token: other, sender: client},
+		{name: "other client", token: stored, sender: otherClient},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			bw := newLimitedSendingBlockWise(t, 1)
+			info := oscore.RequestInfo{Protected: true, RecipientID: client}
+			write := func(token message.Token) error {
+				resp := bw.cc.AcquireMessage(oscore.ContextWithRequestInfo(t.Context(), info))
+				defer bw.cc.ReleaseMessage(resp)
+				resp.SetCode(codes.Changed)
+				resp.SetToken(token)
+				resp.SetBody(bytes.NewReader(make([]byte, 2*SZX16.Size())))
+				return bw.WriteMessage(resp, SZX16, 1024, remote, func(m *pool.Message) error {
+					bw.cc.ReleaseMessage(m)
+					return nil
+				})
+			}
+			require.NoError(t, write(stored))
+
+			option, err := (oscore.OptionValue{PartialIV: []byte{1}, SenderID: test.sender, SenderIDSet: true}).MarshalBinary()
+			require.NoError(t, err)
+			req := bw.cc.AcquireMessage(t.Context())
+			defer bw.cc.ReleaseMessage(req)
+			req.SetCode(codes.POST)
+			req.SetToken(test.token)
+			req.SetOptionBytes(message.OSCORE, option)
+			req.SetBody(bytes.NewReader([]byte("q")))
+			w := responsewriter.New(bw.cc.AcquireMessage(t.Context()), bw.cc)
+			defer func() { bw.cc.ReleaseMessage(w.Message()) }()
+			handled := false
+			bw.Handle(w, req, SZX16, 1024, remote, func(_ *responsewriter.ResponseWriter[*testClient], r *pool.Message) {
+				handled = true
+				if !test.verified {
+					return
+				}
+				r.Remove(message.OSCORE)
+				r.SetContext(oscore.ContextWithRequestInfo(t.Context(), info))
+				if test.block2 {
+					block, errB := EncodeBlockOption(SZX16, 1, false)
+					require.NoError(t, errB)
+					r.SetOptionUint32(message.Block2, block)
+				}
+				bw.RequestAccepted(r, remote)
+				require.Zero(t, bw.sendingMessagesCache.Length())
+				require.NoError(t, write(test.token))
+			})
+			require.Equal(t, test.handled, handled)
+			require.Zero(t, bw.sendingReservations.Load())
+			require.Equal(t, 1, bw.sendingMessagesCache.Length(), "the limit is kept")
+		})
+	}
+}
+
+// Requests handled at the same time do not all use the entry of the response
+// that they replace: only one of them gets it.
+func TestOuterBlockwiseRequestsShareNoReplacedEntry(t *testing.T) {
+	remote := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 6), Port: 5683}
+	token, client := message.Token{0x08}, []byte("client")
+	info := oscore.RequestInfo{Protected: true, RecipientID: client}
+	bw := newLimitedSendingBlockWise(t, 1)
+	resp := bw.cc.AcquireMessage(oscore.ContextWithRequestInfo(t.Context(), info))
+	defer bw.cc.ReleaseMessage(resp)
+	resp.SetCode(codes.Changed)
+	resp.SetToken(token)
+	resp.SetBody(bytes.NewReader(make([]byte, 2*SZX16.Size())))
+	require.NoError(t, bw.WriteMessage(resp, SZX16, 1024, remote, func(m *pool.Message) error {
+		bw.cc.ReleaseMessage(m)
+		return nil
+	}))
+
+	option, err := (oscore.OptionValue{PartialIV: []byte{1}, SenderID: client, SenderIDSet: true}).MarshalBinary()
+	require.NoError(t, err)
+	// handle hands the bw a request with path; run is its handler, before it
+	// verifies the request, unless the request is a forged one.
+	handle := func(path string, forged bool, run func()) (handled bool) {
+		req := bw.cc.AcquireMessage(t.Context())
+		defer bw.cc.ReleaseMessage(req)
+		req.SetCode(codes.POST)
+		req.SetToken(token)
+		req.SetOptionBytes(message.OSCORE, option)
+		req.SetBody(bytes.NewReader([]byte(path)))
+		w := responsewriter.New(bw.cc.AcquireMessage(t.Context()), bw.cc)
+		defer func() { bw.cc.ReleaseMessage(w.Message()) }()
+		bw.Handle(w, req, SZX16, 1024, remote, func(w *responsewriter.ResponseWriter[*testClient], r *pool.Message) {
+			handled = true
+			run()
+			if forged {
+				return
+			}
+			r.Remove(message.OSCORE)
+			require.NoError(t, r.SetPath(path))
+			r.SetContext(oscore.ContextWithRequestInfo(t.Context(), info))
+			bw.RequestAccepted(r, remote)
+			require.NoError(t, w.SetResponse(codes.Changed, message.AppOctets, bytes.NewReader(make([]byte, 2*SZX16.Size()))))
+		})
+		return handled
+	}
+
+	identity := blockProtectionIdentityFor(resp)
+	key, element, ok := bw.findWriteMessageTransfer(token, remote, blockwiseKey{}, identity)
+	require.True(t, ok)
+	require.True(t, handle("/forged", true, func() {}))
+	require.True(t, handle("/first", false, func() {
+		require.False(t, handle("/second", false, func() {}), "the entry is in use")
+		require.Equal(t, int64(1), bw.sendingReservations.Load())
+	}))
+	require.Equal(t, 1, bw.sendingMessagesCache.Length(), "the limit is kept")
+	// A request that found the entry before /first replaced it comes too late.
+	_, ok = bw.lendSendingEntry(key, element)
+	require.False(t, ok, "the entry was replaced")
+	require.Zero(t, bw.sendingReservations.Load())
 }
 
 func TestFetchNotificationReservesWhenTheTransferItReplacesIsRemoved(t *testing.T) {

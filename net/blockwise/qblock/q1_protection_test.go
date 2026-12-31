@@ -132,7 +132,7 @@ func TestQBlock1RawOSCOREOptionScopesTransfersWithoutRequestInfo(t *testing.T) {
 	}, delivered)
 }
 
-func TestQBlock1RequestInfoAndRawOSCOREIdentityAreEquivalent(t *testing.T) {
+func TestQBlock1RawOSCOREIdentityDiffersFromTheVerifiedOne(t *testing.T) {
 	transport := newTestClient()
 	info := &oscore.RequestInfo{
 		Protected: true, RecipientID: []byte("clientA"), IDContext: []byte{}, IDContextSet: true,
@@ -175,9 +175,9 @@ func TestQBlock1RequestInfoAndRawOSCOREIdentityAreEquivalent(t *testing.T) {
 	defer transport.ReleaseMessage(plaintext)
 
 	key := qTransferKey(withInfo, nil, []byte("tag"), false)
-	require.Equal(t, key, qTransferKey(withRaw, nil, []byte("tag"), false),
-		"parsed OSCORE metadata and RequestInfo should identify the same context")
-	require.Equal(t, key, qTransferKey(withNextRaw, nil, []byte("tag"), false),
+	rawKey := qTransferKey(withRaw, nil, []byte("tag"), false)
+	require.NotEqual(t, key, rawKey, "the raw OSCORE option only claims an identity")
+	require.Equal(t, rawKey, qTransferKey(withNextRaw, nil, []byte("tag"), false),
 		"Partial IV must not change the transfer identity")
 	require.NotEqual(t, key, qTransferKey(withoutContext, nil, []byte("tag"), false),
 		"a present empty ID Context must differ from an absent ID Context")

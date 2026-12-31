@@ -89,6 +89,14 @@ func (b *Engine[C]) cancelQObservationOf(r *pool.Message, remote net.Addr, clien
 	}
 }
 
+// EndDeregisteredObservation ends the observation of the token of the request r
+// if r is a deregistration (Observe 1) of the same OSCORE identity.
+func (b *Engine[C]) EndDeregisteredObservation(r *pool.Message, remote net.Addr) {
+	if observe, err := r.Observe(); err == nil && observe == 1 {
+		b.cancelQObservationOf(r, remote, true)
+	}
+}
+
 // EndReplacedQBlockObservation ends the observation of token, of any OSCORE
 // identity, once a registration without Q-Block replaced it (RFC 7641 Section
 // 4.1). The token has an observer all the same: unlike after a cancellation,

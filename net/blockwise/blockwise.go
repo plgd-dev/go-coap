@@ -469,6 +469,9 @@ type sendingMessage struct {
 	// protectedRequest marks a request that carries the OSCORE option; see
 	// continuesUpload. It is set before the transfer is stored.
 	protectedRequest bool
+	// lent is set while a request that replaces this response of WriteMessage
+	// uses its entry; see reserveReplacedTransfer.
+	lent atomic.Bool
 	// stopContext unregisters the function that removes a request written
 	// with WriteMessage once its context is done; see bindWrittenRequest.
 	// forgetSendingMessage sets it to stopContextRemoved.
@@ -748,6 +751,11 @@ type blockProtectionIdentity struct {
 	idContext     string
 	idContextSet  bool
 	rawOption     string
+	// verified is set only for an identity OSCORE has authenticated. An
+	// identity taken from the raw OSCORE option is merely claimed, since any
+	// sender can write that option: it groups outer blocks of ciphertext and
+	// must never compare equal to a verified one, which may guard plaintext.
+	verified bool
 }
 
 func newRequestGuard(request *pool.Message, matchingKey, sendingKey blockwiseKey, identity blockProtectionIdentity) *messageGuard {
@@ -940,6 +948,46 @@ func (b *BlockWise[C]) reserveSendingTransfer() (release func(), ok bool) {
 	}
 }
 
+// reserveReplacedTransfer is reserveSendingTransfer for a request in outer
+// block-wise blocks, which the transport verifies as one of identity only after
+// the reservation. With no free entry, it may use the entry of the response
+// that WriteMessage stored for that identity with token: once verified, the
+// request removes it before its handler runs (see RequestAccepted). Only one
+// request at a time uses the entry, and one that fails the verification stores
+// nothing, so the number of stored transfers keeps the limit.
+func (b *BlockWise[C]) reserveReplacedTransfer(remoteAddr net.Addr, token message.Token, identity blockProtectionIdentity) (release func(), ok bool) {
+	if release, ok = b.reserveSendingTransfer(); ok {
+		return release, true
+	}
+	key, element, ok := b.findWriteMessageTransfer(token, remoteAddr, blockwiseKey{}, identity)
+	if !ok {
+		return nil, false
+	}
+	return b.lendSendingEntry(key, element)
+}
+
+// lendSendingEntry reserves the entry element, found with key, for a request
+// that replaces it, unless another request has it or already replaced it.
+func (b *BlockWise[C]) lendSendingEntry(key blockwiseKey, element *cache.Element[*sendingMessage]) (release func(), ok bool) {
+	replaced := element.Data()
+	if !replaced.lent.CompareAndSwap(false, true) {
+		return nil, false
+	}
+	b.sendingReservations.Add(1)
+	release = func() {
+		b.sendingReservations.Add(-1)
+		replaced.lent.Store(false)
+	}
+	// The request that had the entry before may have removed it since it was
+	// found. This is checked once the reservation is counted: from then on no
+	// other request gets the place of element when it is removed.
+	if b.sendingMessagesCache.Load(key) != element {
+		release()
+		return nil, false
+	}
+	return release, true
+}
+
 // sendingReservation is the entry reserved for the transfer of the response
 // to a request; see reserveSendingTransfer.
 type sendingReservation struct {
@@ -982,6 +1030,15 @@ func (reservation *sendingReservation) acquire(r *pool.Message) bool {
 func (b *BlockWise[C]) newSendingReservation(remoteAddr net.Addr, token message.Token, identity blockProtectionIdentity) sendingReservation {
 	reservation := sendingReservation{reserve: b.reserveSendingTransfer}
 	if remoteAddr != nil {
+		// The identity of an outer block-wise request is taken before the
+		// transport verifies it, and its handler runs only once it did, so the
+		// separate response of the handler is written for the verified one.
+		if identity.protected && !identity.verified {
+			identity.verified = true
+			reservation.reserve = func() (func(), bool) {
+				return b.reserveReplacedTransfer(remoteAddr, token, identity)
+			}
+		}
 		exchange := newFetchObservation(remoteAddr.String(), token, identity)
 		reservation.track = func(release func()) (*handlerReservation, func() bool) {
 			return b.handlerReservations.add(exchange, release)
@@ -1971,6 +2028,9 @@ func scopeExchangeKeyToIdentity(exchangeKey blockwiseKey, identity blockProtecti
 	}
 	if identity.idContextSet {
 		flags |= 4
+	}
+	if identity.verified {
+		flags |= 8
 	}
 	var stack [keyBufferSize]byte
 	buf := appendKeyPartString(stack[:0], "oscore-identity")
@@ -3443,16 +3503,40 @@ func (b *BlockWise[C]) settleEndingFetchObservation(match sendingMatch, notSent 
 	}
 }
 
-// RequestAccepted tells that the handler is about to get r, which came from
+// RequestAccepted tells that the handler is about to get r, a request from
+// remoteAddr that a transport unprotected only once block-wise reassembled it
+// (OSCORE Outer Block-wise). Only then is it known which client sent it, so
+// what a new request of that client ends is ended here: the response that
+// WriteMessage stored with its token, the FETCH observation of its token (RFC
+// 7641 section 4.1) and, for a deregistration, the Q-Block one. Handling the
+// blocks did none of it, as anyone could have sent them.
+func (b *BlockWise[C]) RequestAccepted(r *pool.Message, remoteAddr net.Addr) {
+	if remoteAddr != nil && !r.HasOption(message.OSCORE) && isRequestCode(r.Code()) {
+		// Whatever its Block2 option asks for: r goes to the handler and not to
+		// that response, whose entry it may have reserved (see
+		// reserveReplacedTransfer).
+		b.removeWriteMessageTransfer(r.Token(), remoteAddr, blockwiseKey{}, blockProtectionIdentityFor(r))
+	}
+	if remoteAddr != nil && !r.HasOption(message.OSCORE) && isInitialBlockRequest(r) {
+		identity := blockProtectionIdentityFor(r)
+		if r.Code() == codes.GET || r.Code() == codes.FETCH {
+			b.endFetchObservation(newFetchObservation(remoteAddr.String(), r.Token(), identity))
+		}
+		b.qblock.EndDeregisteredObservation(r, remoteAddr)
+	}
+	b.requestAccepted(r, remoteAddr)
+}
+
+// requestAccepted tells that the handler is about to get r, which came from
 // remoteAddr: it was not refused, and is no continuation served from a stored
 // transfer. The peer may reuse the token of a FETCH observation as soon as it
 // has the final response, before the write of that response returns, e.g. as
 // its ACK was lost. The token then belongs to r: the responses written with it
 // are not refused with errFetchObservationEnding, and the registration is not
 // put back when the final response was not sent. Handling a message calls it,
-// except for a request with the OSCORE option: a transport that unprotects such
-// a request only once block-wise reassembled it calls it then.
-func (b *BlockWise[C]) RequestAccepted(r *pool.Message, remoteAddr net.Addr) {
+// except for a request with the OSCORE option, for which the transport calls
+// RequestAccepted.
+func (b *BlockWise[C]) requestAccepted(r *pool.Message, remoteAddr net.Addr) {
 	if remoteAddr == nil || !isRequestCode(r.Code()) || r.HasOption(message.OSCORE) || !b.hasEndingFetchObservations() {
 		return
 	}
@@ -3470,10 +3554,10 @@ func (b *BlockWise[C]) hasEndingFetchObservations() bool {
 	return len(b.endingFetchObservations) > 0
 }
 
-// acceptingRequests returns next, preceded by RequestAccepted.
+// acceptingRequests returns next, preceded by requestAccepted.
 func (b *BlockWise[C]) acceptingRequests(remoteAddr net.Addr, next func(*responsewriter.ResponseWriter[C], *pool.Message)) func(*responsewriter.ResponseWriter[C], *pool.Message) {
 	return func(w *responsewriter.ResponseWriter[C], r *pool.Message) {
-		b.RequestAccepted(r, remoteAddr)
+		b.requestAccepted(r, remoteAddr)
 		next(w, r)
 	}
 }
@@ -6798,6 +6882,7 @@ func blockProtectionIdentityFromRequestInfo(info oscore.RequestInfo) blockProtec
 		recipientID:   string(info.RecipientID),
 		idContext:     string(info.IDContext),
 		idContextSet:  info.IDContextSet,
+		verified:      true,
 	}
 }
 

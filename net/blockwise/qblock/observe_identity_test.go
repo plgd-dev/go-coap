@@ -2,11 +2,14 @@ package qblock
 
 import (
 	"context"
+	"net"
 	"testing"
 
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
+	"github.com/plgd-dev/go-coap/v3/net/oscore"
+	"github.com/plgd-dev/go-coap/v3/net/responsewriter"
 	"github.com/stretchr/testify/require"
 )
 
@@ -47,4 +50,39 @@ func TestQBlockCancelObservationOfOnlyCurrent(t *testing.T) {
 	require.True(t, b.CancelQBlockObservationOf(newerID))
 	require.Empty(t, b.qObservations)
 	require.False(t, b.CancelQBlockObservationOf(newerID))
+}
+
+// A deregistration in Outer Block-wise blocks comes before OSCORE verifies it,
+// so it ends the observation only once the transport reports it as verified.
+func TestQBlockUnverifiedDeregistrationKeepsObservation(t *testing.T) {
+	cc := &qTestTransport{testClient: newTestClient(), jobs: make(map[string]qBlockTestJob)}
+	b := New(cc, nil)
+	defer b.CloseQBlockTransfers()
+	remote := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5683}
+	info := oscore.RequestInfo{Protected: true, RecipientID: []byte("client")}
+	option, err := (oscore.OptionValue{PartialIV: []byte{1}, SenderID: info.RecipientID, SenderIDSet: true}).MarshalBinary()
+	require.NoError(t, err)
+	request := func(observe uint32) *pool.Message {
+		r := pool.NewMessage(context.Background())
+		r.SetCode(codes.FETCH)
+		r.SetToken([]byte("observe"))
+		r.SetObserve(observe)
+		return r
+	}
+	registration := request(0)
+	registration.SetContext(oscore.ContextWithRequestInfo(registration.Context(), info))
+	require.NoError(t, b.registerQObservation(registration, remote, SZX16, nil))
+
+	unverified := request(1)
+	unverified.SetOptionBytes(message.OSCORE, option)
+	unverified.SetOptionUint32(message.Block2, 0)
+	w := responsewriter.New(cc.AcquireMessage(context.Background()), cc)
+	defer cc.ReleaseMessage(w.Message())
+	require.False(t, b.Handle(w, unverified, SZX1024, remote, nil))
+	require.Len(t, b.qObservations, 1)
+
+	verified := request(1)
+	verified.SetContext(oscore.ContextWithRequestInfo(verified.Context(), info))
+	b.EndDeregisteredObservation(verified, remote)
+	require.Empty(t, b.qObservations)
 }
