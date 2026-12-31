@@ -4,10 +4,10 @@ import (
 	"context"
 	"fmt"
 	"net"
-	"runtime"
 
 	dtls "github.com/pion/dtls/v3"
 	piondtlsv4 "github.com/pion/dtls/v4"
+	dtlsv4net "github.com/pion/dtls/v4/pkg/net"
 	"github.com/plgd-dev/go-coap/v3/pkg/sync/atomic"
 )
 
@@ -60,11 +60,21 @@ func (e *DTLSConnectionAttemptError) Unwrap() error {
 	return e.Err
 }
 
-// ownDTLSPacketListener selects dtlsPacketListener for pion/dtls v3. On Windows
-// the listener of pion/dtls v3 ends for good when it reads a datagram larger
-// than its read buffer. Other systems truncate such a datagram, so they keep
-// the listener of pion. It is a variable only for tests.
-var ownDTLSPacketListener = runtime.GOOS == "windows"
+// maxDTLSv4QueuedDatagrams bounds the datagrams that wait for the reader of a
+// connection of a pion/dtls v4 listener; more are lost, as when the buffer of a
+// socket is full. pion/dtls keeps the memory of each place in the queue for the
+// next datagram there and uses the places in turn, so this is also the number
+// of datagrams that every connection keeps memory for while it is open.
+const maxDTLSv4QueuedDatagrams = 64
+
+// pion/dtls v4 has one setting for all its listeners, which is not safe to
+// change once one is used. By default, a peer that sends datagrams faster than
+// they are handled makes the queue of its connection grow without a bound.
+func init() {
+	if dtlsv4net.PacketBufferRingbufferSize == 0 {
+		dtlsv4net.PacketBufferRingbufferSize = maxDTLSv4QueuedDatagrams
+	}
+}
 
 // newNetDTLSListener is the internal helper for the legacy *dtls.Config-based path.
 //
@@ -74,11 +84,7 @@ func newNetDTLSListener(network string, addr string, dtlsCfg *dtls.Config) (net.
 	if err != nil {
 		return nil, fmt.Errorf("cannot resolve address: %w", err)
 	}
-	listen := dtls.Listen
-	if ownDTLSPacketListener {
-		listen = listenDTLS
-	}
-	l, err := listen(network, a, dtlsCfg)
+	l, err := listenDTLS(network, a, dtlsCfg)
 	if err != nil {
 		return nil, fmt.Errorf("cannot create new net dtls listener: %w", err)
 	}
@@ -90,11 +96,7 @@ func newNetDTLSListenerWithOptions(network string, addr string, dtlsOpts DTLSSer
 	if err != nil {
 		return nil, fmt.Errorf("cannot resolve address: %w", err)
 	}
-	listen := dtls.ListenWithOptions
-	if ownDTLSPacketListener {
-		listen = listenDTLSWithOptions
-	}
-	l, err := listen(network, a, dtlsOpts.opts...)
+	l, err := listenDTLSWithOptions(network, a, dtlsOpts.opts...)
 	if err != nil {
 		return nil, fmt.Errorf("cannot create new net dtls listener: %w", err)
 	}
