@@ -247,6 +247,32 @@ func TestNewHighWaterFileStoreRejectsAllowedSymlinkInWritableDirectory(t *testin
 	}
 }
 
+// The parent that is checked is the one the walk found the symlink in, also when
+// it was replaced by a symlink to a trusted directory since.
+func TestWalkSymlinkRejectsParentReplacedBySymlink(t *testing.T) {
+	root := resolvedPath(t, privateTempDir(t))
+	trusted, trustedLink := makeAllowedSymlinkIn(t, root, 0o700)
+	info, err := os.Lstat(trustedLink)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writable := filepath.Join(root, "writable")
+	if err = os.Mkdir(writable, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.Chmod(writable, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	parent := filepath.Join(writable, "parent")
+	if err = os.Symlink(trusted, parent); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(parent, filepath.Base(trustedLink))
+	w := &storeSymlinkWalker{allowed: []string{link}, validated: make(map[storeSymlinkID]validatedStoreSymlink)}
+	_, err = w.walkSymlink(link, parent, storePathAlias{}, info, 0)
+	requireErrorContains(t, err, "parent of allowed OSCORE store symlink", writable, "world-writable without the sticky bit")
+}
+
 func TestNewHighWaterFileStoreRejectsAllowedSymlinkInGroupWritableDirectoryOfAnotherGroup(t *testing.T) {
 	creds := currentCredentials()
 	otherGID := uint32(54321)
