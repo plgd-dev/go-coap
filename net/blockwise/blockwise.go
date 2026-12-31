@@ -7881,17 +7881,6 @@ func isRestartableBlock2Request(request *pool.Message) bool {
 	return request != nil && request.Code() == codes.GET
 }
 
-// mayRequestBlock0 reports whether the client may answer block, a Block2
-// block of the response to request received while less than one block of the
-// body is held, by asking for block 0. The server takes a request for block 0
-// as a new request and runs it once more, this time with no payload. That is
-// harmless for a GET. The only other case let through is the continuation of
-// a FETCH notification: FETCH is safe (RFC 8132 section 2) and the
-// continuation runs under its own token.
-func mayRequestBlock0(request *pool.Message, block receivedBlock) bool {
-	return isRestartableBlock2Request(request) || block.continuation != nil && request.Code() == codes.FETCH
-}
-
 // checkBlock2Representation checks that block r of a response received in
 // Block2 blocks comes from the representation of the blocks received before
 // it, held in mg (RFC 7959 section 2.4). Every block must keep the OSCORE
@@ -8298,6 +8287,36 @@ func (b *BlockWise[C]) refreshReceiveExpiration(block receivedBlock, mg *message
 	}
 }
 
+// refuseBlock2Restart handles Block2 block r of the response to sentRequest,
+// received while less than one block of the body is held. Only block 0 could
+// follow, but the server takes a request for block 0 as a new request and runs
+// it once more, this time without the payload, so it is made only for a GET
+// (see isRestartableBlock2Request).
+//
+// A block 0 that is not a full block though more follow, and any block of a
+// continuation, end the wait for the response or the continuation. Another
+// block may be a late copy of one of a response that was already delivered: it
+// is dropped without an error, which would reject a confirmable block with RST.
+func (b *BlockWise[C]) refuseBlock2Restart(r *pool.Message, mg *messageGuard, block receivedBlock, sentRequest *pool.Message, payloadSize int64) error {
+	err := fmt.Errorf("%w: not asking again for block 0 of the response to %v", ErrRequestEntityIncomplete, sentRequest.Code())
+	if block.num == 0 && isUnverifiedBlock(r, sentRequest) {
+		return err
+	}
+	if block.num == 0 || block.continuation != nil {
+		b.rejectBlock2Transfer(r, block, sentRequest, err)
+	}
+	if block.num == 0 {
+		return err
+	}
+	if mg != nil && payloadSize == 0 {
+		// The transfer that the block itself opened, not one that waits for
+		// its next block, of a smaller size than this one.
+		b.deleteReceivedMessageIfCurrent(block.exchangeKey, mg)
+	}
+	b.errors(err)
+	return nil
+}
+
 // sendReceivedBlockContinue asks for the next block of the transfer of mg, or for
 // the first one when mg is nil, as r started no transfer.
 func (b *BlockWise[C]) sendReceivedBlockContinue(w *responsewriter.ResponseWriter[C], r *pool.Message, mg *messageGuard, block receivedBlock, sentRequest *pool.Message, payloadSize int64) error {
@@ -8314,11 +8333,8 @@ func (b *BlockWise[C]) sendReceivedBlockContinue(w *responsewriter.ResponseWrite
 		return nil
 	}
 	szx := getSzx(block.szx, block.maxSzx)
-	if block.blockType == message.Block2 && payloadSize < szx.Size() && !mayRequestBlock0(sentRequest, block) {
-		// Only the block is refused. A Do that waits for this response is
-		// left alone, since the block may be a late copy of the response it
-		// has just been given.
-		return fmt.Errorf("%w: not asking again for block 0 of the response to %v", ErrRequestEntityIncomplete, sentRequest.Code())
+	if block.blockType == message.Block2 && payloadSize < szx.Size() && !isRestartableBlock2Request(sentRequest) {
+		return b.refuseBlock2Restart(r, mg, block, sentRequest, payloadSize)
 	}
 	num := block.num
 	sendMessage := b.cc.AcquireMessage(r.Context())

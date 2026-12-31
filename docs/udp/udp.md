@@ -675,10 +675,14 @@ on their representation (RFC 7959 §2.4):
   method, FETCH included, is not asked for again: its continuation carries no
   payload, so it would not repeat the request.
 - For the same reason, a block that arrives while less than one block of the
-  body is held, for example a late duplicate of the last block, makes the
-  client ask for block 0 only when the request was a GET or when the block
-  belongs to the rest of a FETCH notification. In every other case the block
-  is dropped and reported through the errors callback of the connection.
+  body is held makes the client ask for block 0 only when the request was a
+  GET. For another method, a block 0 that announces more blocks but is not full
+  ends the wait of `Do` with `blockwise.ErrRequestEntityIncomplete`, unless
+  OSCORE has yet to verify it (Outer Block-wise), and a later
+  block, for example a late duplicate of the last one, is acknowledged, dropped
+  and reported through the errors callback of the connection. The rest of a
+  FETCH notification whose transfer was lost is not fetched again either: the
+  notification is dropped and the next one brings the current state.
 - Every block must be protected the way block 0 was: a transfer that mixes
   blocks verified by OSCORE with plaintext blocks, or blocks protected under
   different OSCORE security contexts, is rejected with

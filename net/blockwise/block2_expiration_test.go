@@ -3,9 +3,12 @@ package blockwise
 import (
 	"bytes"
 	"context"
+	"fmt"
+	"net"
 	"testing"
 	"time"
 
+	"github.com/plgd-dev/go-coap/v3/internal/unverifiedresponse"
 	"github.com/plgd-dev/go-coap/v3/message"
 	"github.com/plgd-dev/go-coap/v3/message/codes"
 	"github.com/plgd-dev/go-coap/v3/message/pool"
@@ -91,6 +94,7 @@ func TestBlock2DoesNotRepeatRequest(t *testing.T) {
 	}{
 		{name: "final block without transfer", num: 1},
 		{name: "later block without transfer", num: 1, more: true, payload: 16},
+		{name: "short later block without transfer", num: 1, more: true, payload: 5},
 		{name: "empty block 0", more: true},
 		{name: "short block 0", more: true, payload: 15},
 		{name: "empty block 0 with Observe", more: true, observe: true},
@@ -99,10 +103,6 @@ func TestBlock2DoesNotRepeatRequest(t *testing.T) {
 	}
 	for _, tt := range tests {
 		for _, method := range []codes.Code{codes.POST, codes.PUT, codes.DELETE, codes.FETCH, codes.PATCH, codes.IPATCH} {
-			if tt.observe && method == codes.FETCH {
-				// A FETCH notification may restart its continuation.
-				continue
-			}
 			t.Run(tt.name+"/"+method.String(), func(t *testing.T) {
 				cc := newTestClient()
 				token := message.Token{1}
@@ -211,4 +211,90 @@ func TestBlock2ExpiredObserveResponseRestarts(t *testing.T) {
 	cc.ReleaseMessage(response)
 	require.Equal(t, [][]byte{append(first, last...)}, delivered)
 	require.Equal(t, []message.MediaType{message.TextPlain}, contentFormats)
+}
+
+// A block that is not verified yet does not end the wait of Do, which may
+// still get the authentic response.
+func TestUnverifiedShortBlock0LeavesDoWaiting(t *testing.T) {
+	for _, unverified := range []bool{false, true} {
+		t.Run(fmt.Sprintf("unverified=%v", unverified), func(t *testing.T) {
+			cc := newTestClient()
+			bw := New(cc, time.Minute, func(error) {}, nil)
+			remote := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5683}
+			request := cc.AcquireMessage(t.Context())
+			defer cc.ReleaseMessage(request)
+			request.SetCode(codes.POST)
+			request.SetToken(message.Token{1})
+			_, err := bw.Do(request, SZX16, 1152, remote, func(req *pool.Message) (*pool.Message, error) {
+				ctx := t.Context()
+				if unverified {
+					ctx = unverifiedresponse.With(ctx)
+				}
+				handleBlock2(ctx, t, bw, remote, 0, 15)
+				select {
+				case <-ResponseFailed(req.Context()):
+					require.False(t, unverified, "an unverified block ended Do")
+					return nil, ResponseError(req.Context())
+				default:
+					require.True(t, unverified, "Do goes on waiting")
+					return nil, context.Canceled
+				}
+			})
+			if unverified {
+				require.ErrorIs(t, err, context.Canceled)
+				return
+			}
+			require.ErrorIs(t, err, ErrRequestEntityIncomplete)
+		})
+	}
+}
+
+// A block of a larger size than the transfer uses is dropped, and the transfer
+// goes on.
+func TestLargerBlockLeavesTransfer(t *testing.T) {
+	cc := newTestClient()
+	var errs []error
+	bw := New(cc, time.Minute, func(err error) { errs = append(errs, err) }, func(message.Token) (*pool.Message, bool) {
+		req := cc.AcquireMessage(t.Context())
+		req.SetCode(codes.POST)
+		req.SetToken(message.Token{1})
+		return req, true
+	})
+	remote := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 5683}
+	handleBlock2(t.Context(), t, bw, remote, 0, 16)
+	require.Equal(t, 1, bw.receivingMessagesCache.Length())
+	require.Empty(t, errs)
+
+	resp := cc.AcquireMessage(t.Context())
+	defer cc.ReleaseMessage(resp)
+	resp.SetCode(codes.Changed)
+	resp.SetToken(message.Token{1})
+	value, err := EncodeBlockOption(SZX64, 1, true)
+	require.NoError(t, err)
+	resp.SetOptionUint32(message.Block2, value)
+	resp.SetBody(bytes.NewReader(make([]byte, 64)))
+	w := responsewriter.New(cc.AcquireMessage(t.Context()), cc)
+	defer func() { cc.ReleaseMessage(w.Message()) }()
+	bw.Handle(w, resp, SZX64, 1024, remote, func(*responsewriter.ResponseWriter[*testClient], *pool.Message) {
+		t.Error("the block was delivered")
+	})
+	require.Len(t, errs, 1)
+	require.Equal(t, 1, bw.receivingMessagesCache.Length(), "the transfer goes on")
+}
+
+// handleBlock2 hands bw a 2.04 block num, with more to follow, of size bytes.
+func handleBlock2(ctx context.Context, t *testing.T, bw *BlockWise[*testClient], remote net.Addr, num int64, size int) {
+	resp := bw.cc.AcquireMessage(ctx)
+	defer bw.cc.ReleaseMessage(resp)
+	resp.SetCode(codes.Changed)
+	resp.SetToken(message.Token{1})
+	value, err := EncodeBlockOption(SZX16, num, true)
+	require.NoError(t, err)
+	resp.SetOptionUint32(message.Block2, value)
+	resp.SetBody(bytes.NewReader(make([]byte, size)))
+	w := responsewriter.New(bw.cc.AcquireMessage(ctx), bw.cc)
+	defer func() { bw.cc.ReleaseMessage(w.Message()) }()
+	bw.Handle(w, resp, SZX16, 1024, remote, func(*responsewriter.ResponseWriter[*testClient], *pool.Message) {
+		t.Error("the block was delivered")
+	})
 }
