@@ -469,6 +469,9 @@ type sendingMessage struct {
 	// protectedRequest marks a request that carries the OSCORE option; see
 	// continuesUpload. It is set before the transfer is stored.
 	protectedRequest bool
+	// lent is set while a request that replaces this response of WriteMessage
+	// uses its entry; see reserveReplacedTransfer.
+	lent atomic.Bool
 	// stopContext unregisters the function that removes a request written
 	// with WriteMessage once its context is done; see bindWrittenRequest.
 	// forgetSendingMessage sets it to stopContextRemoved.
@@ -949,18 +952,40 @@ func (b *BlockWise[C]) reserveSendingTransfer() (release func(), ok bool) {
 // block-wise blocks, which the transport verifies as one of identity only after
 // the reservation. With no free entry, it may use the entry of the response
 // that WriteMessage stored for that identity with token: once verified, the
-// request removes it before its handler runs (see RequestAccepted). A request
-// that fails the verification stores nothing, so only such requests that are
-// handled at the same time can exceed the limit.
+// request removes it before its handler runs (see RequestAccepted). Only one
+// request at a time uses the entry, and one that fails the verification stores
+// nothing, so the number of stored transfers keeps the limit.
 func (b *BlockWise[C]) reserveReplacedTransfer(remoteAddr net.Addr, token message.Token, identity blockProtectionIdentity) (release func(), ok bool) {
 	if release, ok = b.reserveSendingTransfer(); ok {
 		return release, true
 	}
-	if _, _, ok = b.findWriteMessageTransfer(token, remoteAddr, blockwiseKey{}, identity); !ok {
+	key, element, ok := b.findWriteMessageTransfer(token, remoteAddr, blockwiseKey{}, identity)
+	if !ok {
+		return nil, false
+	}
+	return b.lendSendingEntry(key, element)
+}
+
+// lendSendingEntry reserves the entry element, found with key, for a request
+// that replaces it, unless another request has it or already replaced it.
+func (b *BlockWise[C]) lendSendingEntry(key blockwiseKey, element *cache.Element[*sendingMessage]) (release func(), ok bool) {
+	replaced := element.Data()
+	if !replaced.lent.CompareAndSwap(false, true) {
 		return nil, false
 	}
 	b.sendingReservations.Add(1)
-	return func() { b.sendingReservations.Add(-1) }, true
+	release = func() {
+		b.sendingReservations.Add(-1)
+		replaced.lent.Store(false)
+	}
+	// The request that had the entry before may have removed it since it was
+	// found. This is checked once the reservation is counted: from then on no
+	// other request gets the place of element when it is removed.
+	if b.sendingMessagesCache.Load(key) != element {
+		release()
+		return nil, false
+	}
+	return release, true
 }
 
 // sendingReservation is the entry reserved for the transfer of the response
