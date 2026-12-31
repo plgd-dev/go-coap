@@ -461,7 +461,11 @@ func (f *Fuzzer) request() {
 // content of the response to it.
 func (f *Fuzzer) newRequest(from *client) (message.Message, byte) {
 	msg := message.Message{Code: codes.GET, Token: message.Token(Token)}
-	path, observe := paths[f.random.Intn(len(paths))], f.random.Intn(5)
+	path := paths[0]
+	if f.random.Intn(len(paths)) != 0 {
+		path = paths[1]
+	}
+	observe := f.random.Intn(5)
 	if f.refreshing {
 		path, observe = paths[0], 0
 	}
