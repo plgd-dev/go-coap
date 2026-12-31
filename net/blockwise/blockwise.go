@@ -5642,7 +5642,14 @@ func (b *BlockWise[C]) requestHandler(code codes.Code, reservation *sendingReser
 // stored, its block is sent anyway: a continuation, which handleBlock2Request
 // passes to the handler, regenerates the representation from the block it
 // asks for (RFC 7959 section 2.4).
+//
+// The transports do not send what a handler replies to a message that is not a
+// request, so no transfer is stored for it: a continuation with its token would
+// read it. A request in w is sent also then.
 func (b *BlockWise[C]) startSendingResponse(w *responsewriter.ResponseWriter[C], ctx incomingMessageContext[C], block uint32, match sendingMatch, requestCode codes.Code) error {
+	if !isRequestCode(requestCode) && !isRequestCode(w.Message().Code()) {
+		return nil
+	}
 	err := b.startSendingMessage(w, ctx.maxSZX, ctx.maxMessageSize, block, ctx.sendingExchangeKey, match)
 	if errors.Is(err, ErrSendingMessagesCacheFull) && requestCode == codes.GET && w.Message().Code() == codes.Content {
 		return nil
